@@ -2,7 +2,10 @@
 
 `crossverify` compiles into a single zero-dependency Windows executable (`crossverify.exe`) providing:
 - **Stdio MCP Server** (`crossverify mcp`) for Antigravity, Codex, and Claude;
-- **Universal PreToolUse & Git Commit Gate Hook** (`crossverify hook pre-tool` / `crossverify hook git-pre-commit`) that blocks `git commit` until the current workspace has a fresh `PASS` verdict (with `CROSSVERIFY_SKIP_HOOK=1` escape hatch);
+- **Universal PreToolUse & Git Gate Hook** (`crossverify hook pre-tool` / `crossverify hook git-pre-commit`):
+  - **Default mode**: gates `git push` (all branches) and direct `git commit`/`git merge` on protected trunk branches (`main`/`master`), while allowing free local WIP commits on feature/WIP branches; also unconditionally blocks agents from running `crossverify approve`.
+  - **Optional strict mode**: set `CROSSVERIFY_HOOK_MODE=strict` (or `CROSSVERIFY_STRICT_COMMIT_GATE=1`) to gate every `git commit` on every branch.
+  - **Human sign-off & escape hatch**: humans can sign off interactively in a local terminal via `crossverify approve --id <audit_id> --reason "..."`, or bypass explicitly with `CROSSVERIFY_SKIP_HOOK=1`.
 - **Always-on Timing Rule** (`rules/AGENTS.md`) + **Portable Workflow Skill** (`skills/crossverify/SKILL.md`).
 
 ---
@@ -113,7 +116,7 @@ Use the exact `provider/model` IDs exposed by your running local **Magpie** gate
 magpie:
   base_url: "http://127.0.0.1:3425/v1"
   api_key: "magpie" # or ${MAGPIE_GATEWAY_KEY}
-  request_timeout_seconds: 180
+  request_timeout_seconds: 360
 
 defaults:
   wait_seconds: 25

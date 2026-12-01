@@ -81,14 +81,98 @@ func splitShellSegments(cmdLine string) []string {
 
 // IsGitCommitCommand reports whether any command segment executes `git commit`.
 func IsGitCommitCommand(cmdLine string) bool {
-	return len(parseGitCommitTargets(cmdLine, "")) > 0
+	for _, t := range parseGitGateTargets(cmdLine, "") {
+		if t.action == "commit" {
+			return true
+		}
+	}
+	return false
+}
+
+// isCrossVerifyApproveCommand reports whether any shell segment invokes `crossverify approve`.
+// Agents are unconditionally forbidden from self-approving audits via PreToolUse.
+func isCrossVerifyApproveCommand(cmdLine string) bool {
+	for _, seg := range splitShellSegments(cmdLine) {
+		workSeg := strings.TrimSpace(seg)
+		if workSeg == "" {
+			continue
+		}
+		for strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
+			workSeg = strings.TrimSpace(workSeg[1:])
+		}
+		tokens := tokenizeSegment(workSeg)
+		i := 0
+		for i < len(tokens) {
+			tok := tokens[i]
+			if tok == "&" || strings.EqualFold(tok, "call") || strings.EqualFold(tok, "env") {
+				i++
+				continue
+			}
+			if eq := strings.IndexByte(tok, '='); eq > 0 && !strings.HasPrefix(tok, "-") && isEnvAssignKey(tok[:eq]) {
+				i++
+				continue
+			}
+			break
+		}
+		if i >= len(tokens) {
+			continue
+		}
+		exe := strings.ToLower(filepath.Base(strings.Trim(tokens[i], `"'`)))
+		if exe != "crossverify" && exe != "crossverify.exe" {
+			continue
+		}
+		for j := i + 1; j < len(tokens); j++ {
+			tok := strings.Trim(tokens[j], `"'`)
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			if strings.EqualFold(tok, "approve") {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+// isStrictCommitGateMode reports whether every-commit gating (on all branches, including feature/WIP
+// branches) is explicitly enabled via CROSSVERIFY_HOOK_MODE=strict or CROSSVERIFY_STRICT_COMMIT_GATE=1.
+func isStrictCommitGateMode() bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MODE")), "strict") {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv("CROSSVERIFY_STRICT_COMMIT_GATE")) == "1"
+}
+
+func isProtectedTrunkBranch(branch string) bool {
+	b := strings.TrimSpace(branch)
+	return strings.EqualFold(b, "main") || strings.EqualFold(b, "master")
+}
+
+func currentGitBranchWithOptions(dir string, opts sandbox.GitRunOptions) string {
+	if strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err == nil && code == 0 {
+		if b := strings.TrimSpace(out); b != "" {
+			return b
+		}
+	}
+	out2, _, code2, err2 := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--abbrev-ref", "HEAD")
+	if err2 == nil && code2 == 0 {
+		return strings.TrimSpace(out2)
+	}
+	return ""
 }
 
 type commitTarget struct {
+	action           string // "commit" | "push" | "merge"
 	workDir          string
 	gitDir           string
 	workTree         string
 	indexFile        string
+	branchHint       string // set if an earlier segment in the same command checked out a branch
 	partialPathspecs bool
 }
 
@@ -284,21 +368,22 @@ func parseStandaloneGitEnvAssigns(seg string) ([]gitEnvUpdate, bool) {
 	return nil, false
 }
 
-// parseGitCommitTargets detects ALL `git [global opts] commit` invocations across chained shell
-// segments, tracking directory changes (`cd`/`Set-Location`/`pushd`/`popd`, repeated `-C`),
-// explicit `--git-dir`/`GIT_DIR` and `--work-tree`/`GIT_WORK_TREE`, and active `GIT_INDEX_FILE`
-// overrides (inherited env, shell-level assignments, and per-command prefix assignments) (F-001).
-func parseGitCommitTargets(cmdLine, baseDir string) []commitTarget {
+// parseGitGateTargets detects all gated Git invocations (`commit`, `push`, `merge`) across chained
+// shell segments, tracking directory changes, branch switches (`checkout`/`switch`), explicit
+// `--git-dir`/`--work-tree`, and active `GIT_INDEX_FILE` overrides.
+func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 	type shellFrame struct {
-		dir      string
-		indexVal string
-		gitDir   string
-		workTree string
+		dir        string
+		indexVal   string
+		gitDir     string
+		workTree   string
+		branchHint string
 	}
 	curDir := baseDir
 	sessionIndex := os.Getenv("GIT_INDEX_FILE")
 	sessionGitDir := os.Getenv("GIT_DIR")
 	sessionWorkTree := os.Getenv("GIT_WORK_TREE")
+	sessionBranchHint := ""
 	var dirStack []string
 	var subshellStack []shellFrame
 	var targets []commitTarget
@@ -323,10 +408,11 @@ func parseGitCommitTargets(cmdLine, baseDir string) []commitTarget {
 		// Track simple subshell grouping `(cd other && git commit) && git commit`.
 		for strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
 			subshellStack = append(subshellStack, shellFrame{
-				dir:      curDir,
-				indexVal: sessionIndex,
-				gitDir:   sessionGitDir,
-				workTree: sessionWorkTree,
+				dir:        curDir,
+				indexVal:   sessionIndex,
+				gitDir:     sessionGitDir,
+				workTree:   sessionWorkTree,
+				branchHint: sessionBranchHint,
 			})
 			workSeg = strings.TrimSpace(workSeg[1:])
 		}
@@ -351,6 +437,7 @@ func parseGitCommitTargets(cmdLine, baseDir string) []commitTarget {
 				sessionIndex = top.indexVal
 				sessionGitDir = top.gitDir
 				sessionWorkTree = top.workTree
+				sessionBranchHint = top.branchHint
 			}
 		}
 
@@ -517,7 +604,43 @@ func parseGitCommitTargets(cmdLine, baseDir string) []commitTarget {
 				i++
 				continue
 			}
-			if strings.EqualFold(tok, "commit") {
+			if strings.EqualFold(tok, "checkout") || strings.EqualFold(tok, "switch") {
+				// Track chained branch switches (e.g. `git checkout main && git merge feat`).
+				for j := i + 1; j < len(tokens); j++ {
+					arg := strings.Trim(tokens[j], `"'`)
+					if arg == "--" {
+						break
+					}
+					if arg == "-b" || arg == "-B" || arg == "-c" || arg == "-C" {
+						if j+1 < len(tokens) {
+							sessionBranchHint = strings.Trim(tokens[j+1], `"'`)
+						}
+						break
+					}
+					if strings.HasPrefix(arg, "-") {
+						continue
+					}
+					sessionBranchHint = arg
+					break
+				}
+				break
+			}
+			if strings.EqualFold(tok, "commit") || strings.EqualFold(tok, "push") || strings.EqualFold(tok, "merge") {
+				action := strings.ToLower(tok)
+				subArgs := tokens[i+1:]
+				if action == "merge" {
+					// Never gate `git merge --abort` or `--quit`.
+					isAbort := false
+					for _, a := range subArgs {
+						if a == "--abort" || a == "--quit" {
+							isAbort = true
+							break
+						}
+					}
+					if isAbort {
+						break
+					}
+				}
 				resolvedGitDir := ""
 				if explicitGitDir != "" {
 					resolvedGitDir = resolveDirStep(segDir, explicitGitDir)
@@ -527,11 +650,13 @@ func parseGitCommitTargets(cmdLine, baseDir string) []commitTarget {
 					resolvedWorkTree = resolveDirStep(segDir, explicitWorkTree)
 				}
 				targets = append(targets, commitTarget{
+					action:           action,
 					workDir:          segDir,
 					gitDir:           resolvedGitDir,
 					workTree:         resolvedWorkTree,
 					indexFile:        segIndex,
-					partialPathspecs: hasPartialCommitArgs(tokens[i+1:]),
+					branchHint:       sessionBranchHint,
+					partialPathspecs: action == "commit" && hasPartialCommitArgs(subArgs),
 				})
 				break
 			}
@@ -723,19 +848,47 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 		baseDir, _ = os.Getwd()
 	}
 
-	targets := parseGitCommitTargets(cmdLine, baseDir)
+	// Unconditionally block agents from self-approving via `crossverify approve` (human terminal only).
+	if isCrossVerifyApproveCommand(cmdLine) {
+		return reply(false, "CrossVerify policy: 'crossverify approve' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve audits.")
+	}
+
+	targets := parseGitGateTargets(cmdLine, baseDir)
 	if len(targets) == 0 || hasSkipHatch(cmdLine) {
 		return reply(true, "")
 	}
 
+	strictMode := isStrictCommitGateMode()
 	now := time.Now().UTC()
 	for _, tgt := range targets {
 		activeIndex := resolveActiveGitIndexPath(tgt.indexFile, tgt.workDir)
+		branch := tgt.branchHint
+		if branch == "" {
+			branch = currentGitBranchWithOptions(tgt.workDir, sandbox.GitRunOptions{
+				GitDir:   tgt.gitDir,
+				WorkTree: tgt.workTree,
+			})
+		}
+		// Default mode gates: (1) all `git push`, (2) direct `git commit` / `git merge` on `main`/`master`.
+		// Feature/WIP branches allow free local WIP commits unless strict mode is enabled via
+		// CROSSVERIFY_HOOK_MODE=strict (or CROSSVERIFY_STRICT_COMMIT_GATE=1).
+		gated := false
+		switch tgt.action {
+		case "push":
+			gated = true
+		case "commit":
+			gated = strictMode || isProtectedTrunkBranch(branch)
+		case "merge":
+			gated = isProtectedTrunkBranch(branch)
+		}
+		if !gated {
+			continue
+		}
 		ok, reason := CheckWorkspacePassWithGitOptions(sessionsDir, tgt.workDir, now, tgt.gitDir, tgt.workTree, activeIndex)
 		if !ok {
 			return reply(false, reason)
 		}
-		if tgt.partialPathspecs {
+		if tgt.action == "commit" && tgt.partialPathspecs {
 			return reply(false, "CrossVerify commit gate: partial-path git commit (explicit pathspecs, --only, --include, or --pathspec-from-file) is not allowed after full-workspace PASS; stage all reviewed changes and commit the full audited set, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.")
 		}
 	}
@@ -782,6 +935,15 @@ func RunGitPreCommit(workspaceDir string, stdout, stderr io.Writer, sessionsDir 
 	activeIndex := resolveActiveGitIndexPath(os.Getenv("GIT_INDEX_FILE"), workspaceDir)
 	activeGitDir := resolveActiveGitIndexPath(os.Getenv("GIT_DIR"), workspaceDir)
 	activeWorkTree := resolveActiveGitIndexPath(os.Getenv("GIT_WORK_TREE"), workspaceDir)
+	if !isStrictCommitGateMode() {
+		branch := currentGitBranchWithOptions(workspaceDir, sandbox.GitRunOptions{
+			GitDir:   activeGitDir,
+			WorkTree: activeWorkTree,
+		})
+		if !isProtectedTrunkBranch(branch) {
+			return 0
+		}
+	}
 	ok, reason := CheckWorkspacePassWithGitOptions(sessionsDir, workspaceDir, time.Now().UTC(), activeGitDir, activeWorkTree, activeIndex)
 	if !ok {
 		fmt.Fprintln(stderr, reason)
@@ -927,10 +1089,13 @@ func CheckWorkspacePassWithGitOptions(sessionsDir, workDir string, now time.Time
 		if json.Unmarshal(raw, &sess) != nil {
 			continue
 		}
-		if sess.Status != types.JobCompleted || sess.LatestVerdict != types.VerdictPass {
+		isPass := sess.Status == types.JobCompleted && sess.LatestVerdict == types.VerdictPass
+		isHumanApproved := sess.Status != types.JobRunning && sess.HumanApproval != nil &&
+			sess.HumanApproval.ApprovedByTTY && strings.TrimSpace(sess.HumanApproval.Reason) != ""
+		if !isPass && !isHumanApproved {
 			continue
 		}
-		// Only code_delivery audits (or legacy sessions without AuditType) can authorize git commit.
+		// Only code_delivery audits (or legacy sessions without AuditType) can authorize git commit/push.
 		// option_selection, design_or_plan, and general_artifact PASS verdicts never unlock commits.
 		if sess.AuditType != "" && sess.AuditType != types.AuditCodeDelivery {
 			continue
@@ -946,17 +1111,22 @@ func CheckWorkspacePassWithGitOptions(sessionsDir, workDir string, now time.Time
 				continue
 			}
 		}
-		if now.Sub(sess.UpdatedAt) > maxAge {
+		authAt := sess.UpdatedAt
+		if isHumanApproved && sess.HumanApproval.ApprovedAt.After(authAt) {
+			authAt = sess.HumanApproval.ApprovedAt
+		}
+		if now.Sub(authAt) > maxAge {
 			continue
 		}
-		if best == nil || sess.UpdatedAt.After(best.UpdatedAt) {
+		if best == nil || authAt.After(best.UpdatedAt) {
 			cp := sess
+			cp.UpdatedAt = authAt
 			best = &cp
 		}
 	}
 
 	if best == nil {
-		return false, fmt.Sprintf("CrossVerify commit gate: no recent PASS audit (within %dm) found for %s (git-dir=%s). Run crossverify (verify_start) and obtain a PASS verdict before git commit, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", int(maxAge.Minutes()), normRepo, normSelectedGitDir)
+		return false, fmt.Sprintf("CrossVerify gate: no recent PASS audit or human terminal approval (within %dm) found for %s (git-dir=%s). Run crossverify (verify_start), have a human run `crossverify approve --id <audit_id> --reason \"...\"` in a terminal, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", int(maxAge.Minutes()), normRepo, normSelectedGitDir)
 	}
 	// F-006: A current-version PASS completed without Git observation must NEVER fall back to legacy mtime checks.
 	if best.VerifiedGitUnavailable {

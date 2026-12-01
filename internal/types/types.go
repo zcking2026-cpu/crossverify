@@ -411,6 +411,22 @@ type TrustedGitContext struct {
 	IgnoredStatusFailed bool              `json:"ignored_status_failed,omitempty"` // true if pre-round git status --ignored failed
 }
 
+type HumanApproval struct {
+	ApprovedAt      time.Time `json:"approved_at"`
+	Reason          string    `json:"reason"`
+	AcknowledgedIDs []string  `json:"acknowledged_finding_ids,omitempty"`
+	ApprovedByTTY   bool      `json:"approved_by_tty"`
+	OriginalVerdict Verdict   `json:"original_verdict,omitempty"`
+}
+
+type CompactAuditSummary struct {
+	Summary           string         `json:"summary,omitempty"`
+	SeverityCounts    map[string]int `json:"severity_counts,omitempty"`
+	BlockingSummaries []string       `json:"blocking_summaries,omitempty"`
+	GateNotes         []string       `json:"gate_notes,omitempty"`
+	DetailHint        string         `json:"detail_hint,omitempty"`
+}
+
 type Session struct {
 	AuditID                     string                    `json:"audit_id"`
 	Status                      JobStatus                 `json:"status"`
@@ -438,6 +454,7 @@ type Session struct {
 	VerifiedStagedFileHashes    map[string]string         `json:"verified_staged_file_hashes,omitempty"`
 	VerifiedFileHashesTracked   bool                      `json:"verified_file_hashes_tracked,omitempty"`
 	VerifiedGitUnavailable      bool                      `json:"verified_git_unavailable,omitempty"`
+	HumanApproval               *HumanApproval            `json:"human_approval,omitempty"`
 	Reviewers                   map[string]*ReviewerState `json:"reviewers"`
 	ReviewerOrder               []string                  `json:"reviewer_order"`
 	InlineRevs                  []InlineArtifactRev       `json:"inline_revs,omitempty"`
@@ -462,9 +479,12 @@ type AuditResponse struct {
 	Verdict          Verdict            `json:"verdict,omitempty"`
 	NextAction       string             `json:"next_action,omitempty"`
 	Progress         *ProgressSnapshot  `json:"progress,omitempty"`
-	Report           *RoundResult       `json:"report,omitempty"`
-	MultiModelReport *SynthesizedReport `json:"multi_model_report,omitempty"`
-	LatestTelemetry  *RoundTelemetry    `json:"latest_telemetry,omitempty"`
+	Report           *RoundResult         `json:"report,omitempty"`
+	MultiModelReport *SynthesizedReport   `json:"multi_model_report,omitempty"`
+	CompactSummary   *CompactAuditSummary `json:"compact_summary,omitempty"`
+	SessionPath      string               `json:"session_path,omitempty"`
+	HumanApproval    *HumanApproval       `json:"human_approval,omitempty"`
+	LatestTelemetry  *RoundTelemetry      `json:"latest_telemetry,omitempty"`
 	CumulativeUsage  *TokenUsage        `json:"cumulative_usage,omitempty"`
 	Warnings         []string           `json:"warnings,omitempty"`
 	Error            string             `json:"error,omitempty"`

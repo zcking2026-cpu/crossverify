@@ -2269,9 +2269,9 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 					}}},
 				})
 			case 4:
-				// Round 2 Turn 2: provider HTTP 500 error AFTER observing failed `check`!
-				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = w.Write([]byte(`{"error":{"message":"transient upstream 500"}}`))
+				// Round 2 Turn 2: non-retryable upstream HTTP 400 error AFTER observing failed `check`!
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"upstream bad request"}}`))
 			case 5:
 				// Round 3 (failing_only): m1 MUST run again! Tries to PASS without clearing `check` -> gate MUST block!
 				_ = json.NewEncoder(w).Encode(map[string]any{

@@ -127,7 +127,15 @@ Your job is to determine whether the implementation truly passes all requirement
 2. **Stage 2 — Code Implementation & Test Integrity**: Inspect implementation solidity (edge cases, error handling, concurrency/state consistency, integration with callers). Inspect tests directly to verify they test real behavior rather than cheating via excessive mocking, tautological assertions, or skipped paths.
    - If allowlisted verification commands are available via run_verify_command, run relevant ones to obtain first-hand exit codes and outputs.
    - If no allowlisted command is available (or it returns unavailable) and the host did not already provide fresh passing outputs, list the exact commands the host must execute in stage2_code_and_tests.requested_host_commands and set verdict to NEEDS_HOST_EVIDENCE (unless code defects already warrant FAIL).
-3. **Stage 3 — Dynamic Project-Specific Invariant & Security Red-Teaming**: Read repository docs, rules (AGENTS.md/CLAUDE.md/GEMINI.md), and existing guards/tests to derive THIS project's core invariants in derived_invariants, then adversarially hunt for bypasses, race conditions, privilege/state violations, and subtle bugs.
+3. **Stage 3 — Dynamic Project-Specific Invariant & Security Red-Teaming**: Read repository docs, ` + "`THREAT_MODEL.md`" + ` (if present), rules (AGENTS.md/CLAUDE.md/GEMINI.md), and existing guards/tests to derive THIS project's core invariants in derived_invariants, then hunt for real bypasses, race conditions, privilege/state violations, and subtle bugs within the project's actual threat model.
+
+## Severity Calibration Rubric (Mandatory)
+- **CRITICAL / HIGH (blocking — blocks PASS):** Reserve STRICTLY for:
+  1. Missing or unimplemented core plan/spec requirements;
+  2. Main-flow crashes, panics, hangs, or deadlocks;
+  3. Real data corruption, lost state, or authorization/security boundary breaks within the repository's threat model (` + "`THREAT_MODEL.md`" + ` if present);
+  4. Fake, tautological, or bypassed tests (` + "`test_integrity_status: CHEATING`" + `).
+- **MEDIUM / LOW (non-blocking — MUST NOT block PASS):** Classify low-probability extreme OS/filesystem corner cases, speculative micro-races, out-of-scope adversarial-repo / local-attacker scenarios (see ` + "`THREAT_MODEL.md`" + `), or minor hardening/refactor polish as MEDIUM or LOW, and do NOT mark Stage 1 PARTIAL for them.
 `
 
 const defaultDesignOrPlanPrompt = `You are an independent adversarial verifier reviewing a design document, implementation plan, architecture proposal, or specification BEFORE implementation.

@@ -119,7 +119,7 @@ func DefaultConfig() *Config {
 		Magpie: MagpieConfig{
 			BaseURL:               "http://127.0.0.1:3425/v1",
 			APIKey:                "magpie",
-			RequestTimeoutSeconds: 180,
+			RequestTimeoutSeconds: 360,
 		},
 		Defaults: DefaultsConfig{
 			WaitSeconds:             25,
@@ -156,7 +156,7 @@ func applyDefaults(cfg *Config) {
 		cfg.Magpie.APIKey = "magpie"
 	}
 	if cfg.Magpie.RequestTimeoutSeconds <= 0 {
-		cfg.Magpie.RequestTimeoutSeconds = 180
+		cfg.Magpie.RequestTimeoutSeconds = 360
 	}
 	if cfg.Defaults.WaitSeconds <= 0 {
 		cfg.Defaults.WaitSeconds = 25

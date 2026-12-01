@@ -45,8 +45,8 @@ models:
 	if cfg.Magpie.APIKey != "secret-123" {
 		t.Fatalf("APIKey = %q, want secret-123", cfg.Magpie.APIKey)
 	}
-	if cfg.Magpie.RequestTimeoutSeconds != 180 {
-		t.Fatalf("RequestTimeoutSeconds = %d, want 180", cfg.Magpie.RequestTimeoutSeconds)
+	if cfg.Magpie.RequestTimeoutSeconds != 360 {
+		t.Fatalf("RequestTimeoutSeconds = %d, want 360", cfg.Magpie.RequestTimeoutSeconds)
 	}
 	if cfg.PromptsDir != "custom-prompts" {
 		t.Fatalf("PromptsDir = %q, want custom-prompts", cfg.PromptsDir)

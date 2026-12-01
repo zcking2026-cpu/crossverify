@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
@@ -17,6 +20,7 @@ import (
 	"crossverify/internal/mcp"
 	"crossverify/internal/orchestrator"
 	"crossverify/internal/prompts"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
@@ -57,6 +61,7 @@ Usage:
   crossverify audit [flags]               Run a 3-stage verification audit from the terminal
   crossverify reverify [flags]            Continue an existing audit session for re-verification
   crossverify status --id <id> [flags]    Inspect status/report of an audit session
+  crossverify approve --id <id> --reason "..."  Human-only interactive terminal sign-off for an audit
   crossverify cancel --id <id>            Cancel a running audit session
   crossverify doctor                      Verify config, Magpie connectivity, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
@@ -95,6 +100,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runReverify(ctx, rest, stdout, stderr)
 	case "status":
 		return runStatus(ctx, rest, stdout, stderr)
+	case "approve":
+		return runApprove(ctx, rest, stdin, stdout, stderr)
 	case "cancel":
 		return runCancel(rest, stdout, stderr)
 	default:
@@ -377,6 +384,13 @@ func printAuditResult(w io.Writer, resp *types.AuditResponse, asJSON bool) {
 	}
 	fmt.Fprintf(w, "Audit ID: %s | Type: %s | Status: %s | Verdict: %s | Round: %d (substantive %d/%d)\n",
 		resp.AuditID, resp.AuditType, resp.Status, resp.Verdict, resp.Round, resp.SubstantiveRound, resp.MaxRounds)
+	if resp.HumanApproval != nil {
+		fmt.Fprintf(w, "Human Approval: approved at %s | reason: %s", resp.HumanApproval.ApprovedAt.Format(time.RFC3339), resp.HumanApproval.Reason)
+		if len(resp.HumanApproval.AcknowledgedIDs) > 0 {
+			fmt.Fprintf(w, " | acknowledged: %v", resp.HumanApproval.AcknowledgedIDs)
+		}
+		fmt.Fprintln(w)
+	}
 	if resp.LatestTelemetry != nil {
 		fmt.Fprintf(w, "Round telemetry: %dms | usage: %s\n", resp.LatestTelemetry.DurationMs, formatUsageSummary(resp.LatestTelemetry.TotalUsage))
 	}
@@ -629,5 +643,174 @@ func runCancel(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	printAuditResult(stdout, resp, false)
+	return 0
+}
+
+// isInteractiveTerminalHook allows deterministic unit tests of TTY enforcement in runApprove.
+var isInteractiveTerminalHook func(r io.Reader) bool
+
+func isInteractiveTerminal(r io.Reader) bool {
+	if isInteractiveTerminalHook != nil {
+		return isInteractiveTerminalHook(r)
+	}
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func collectOpenFindingIDs(sess *types.Session) []string {
+	if sess == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var ids []string
+	addFrom := func(findings []types.Finding) {
+		for _, f := range findings {
+			if f.ID == "" || seen[f.ID] {
+				continue
+			}
+			if f.Status == types.StatusOpen || f.Status == types.StatusDisputed {
+				seen[f.ID] = true
+				ids = append(ids, f.ID)
+			}
+		}
+	}
+	if sess.LatestSingle != nil {
+		addFrom(sess.LatestSingle.Findings)
+	}
+	for _, st := range sess.Reviewers {
+		if st != nil && st.LatestResult != nil {
+			addFrom(st.LatestResult.Findings)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// runApprove implements `crossverify approve --id <audit_id> --reason "..."`, a strictly human-only
+// interactive terminal sign-off that records approval metadata and binds it to the current Git tree.
+func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "Audit ID to approve (required)")
+	reason := fs.String("reason", "", "Human approval rationale (required)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	auditID := strings.TrimSpace(*id)
+	reasonText := strings.TrimSpace(*reason)
+	if auditID == "" || reasonText == "" {
+		fmt.Fprintln(stderr, "approve error: both --id and non-empty --reason are required")
+		return 2
+	}
+	if !isInteractiveTerminal(stdin) {
+		fmt.Fprintln(stderr, "approve error: crossverify approve must be run interactively by a human in a terminal (TTY required)")
+		return 1
+	}
+
+	store, err := session.NewStore(sessionsDir())
+	if err != nil {
+		fmt.Fprintf(stderr, "approve error: %v\n", err)
+		return 1
+	}
+	sess, err := store.Load(auditID)
+	if err != nil {
+		fmt.Fprintf(stderr, "approve error: load audit %s: %v\n", auditID, err)
+		return 1
+	}
+	if sess.Status == types.JobRunning {
+		fmt.Fprintf(stderr, "approve error: audit %s is currently running; wait for completion or cancel first\n", auditID)
+		return 1
+	}
+	if sess.AuditType != "" && sess.AuditType != types.AuditCodeDelivery {
+		fmt.Fprintf(stderr, "approve error: only code_delivery audits can unlock git commit/push (got audit_type=%s)\n", sess.AuditType)
+		return 1
+	}
+
+	openIDs := collectOpenFindingIDs(sess)
+	fmt.Fprintf(stdout, "CrossVerify Human Sign-Off\n")
+	fmt.Fprintf(stdout, "  Audit ID:         %s\n", sess.AuditID)
+	fmt.Fprintf(stdout, "  Workspace:        %s\n", sess.WorkspacePath)
+	fmt.Fprintf(stdout, "  Original Verdict: %s\n", sess.LatestVerdict)
+	if len(openIDs) > 0 {
+		fmt.Fprintf(stdout, "  Open Findings:    %s\n", strings.Join(openIDs, ", "))
+	} else {
+		fmt.Fprintf(stdout, "  Open Findings:    (none)\n")
+	}
+	fmt.Fprintf(stdout, "  Reason:           %s\n", reasonText)
+	fmt.Fprintf(stdout, `Type "APPROVE" to sign off and unlock git commit/push for the current workspace state: `)
+
+	br := bufio.NewReader(stdin)
+	line, readErr := br.ReadString('\n')
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		fmt.Fprintf(stderr, "approve error: failed to read confirmation: %v\n", readErr)
+		return 1
+	}
+	if strings.TrimSpace(line) != "APPROVE" {
+		fmt.Fprintln(stderr, "Approval cancelled (confirmation did not match \"APPROVE\").")
+		return 1
+	}
+
+	// Bind approval strictly to the current workspace Git state so any subsequent edit invalidates it.
+	ws := sess.Request.WorkspacePath
+	if ws == "" {
+		ws = sess.WorkspacePath
+	}
+	sess.VerifiedDeletedFiles = nil
+	sess.VerifiedDeletedFilesTracked = false
+	sess.VerifiedHeadSHA = ""
+	sess.VerifiedFileHashes = nil
+	sess.VerifiedStagedFileHashes = nil
+	sess.VerifiedFileHashesTracked = false
+	sess.VerifiedGitUnavailable = false
+	if sb, sberr := sandbox.New(ws, nil, nil); sberr == nil {
+		gc := sb.CollectTrustedGitContext(ctx, "", types.DeliveryPreCommit)
+		if gc.Available {
+			delCopy := append([]string{}, gc.DeletedFiles...)
+			slices.Sort(delCopy)
+			sess.VerifiedDeletedFiles = delCopy
+			sess.VerifiedDeletedFilesTracked = true
+			sess.VerifiedHeadSHA = gc.HeadFullSHA
+			fh := make(map[string]string, len(gc.FileHashes))
+			for k, v := range gc.FileHashes {
+				fh[k] = v
+			}
+			sess.VerifiedFileHashes = fh
+			if len(gc.StagedFileHashes) > 0 {
+				sfh := make(map[string]string, len(gc.StagedFileHashes))
+				for k, v := range gc.StagedFileHashes {
+					sfh[k] = v
+				}
+				sess.VerifiedStagedFileHashes = sfh
+			}
+			sess.VerifiedFileHashesTracked = true
+		} else {
+			sess.VerifiedGitUnavailable = true
+		}
+	} else {
+		sess.VerifiedGitUnavailable = true
+	}
+
+	now := time.Now().UTC()
+	sess.HumanApproval = &types.HumanApproval{
+		ApprovedAt:      now,
+		Reason:          reasonText,
+		AcknowledgedIDs: openIDs,
+		ApprovedByTTY:   true,
+		OriginalVerdict: sess.LatestVerdict,
+	}
+	sess.UpdatedAt = now
+	if err := store.Save(sess); err != nil {
+		fmt.Fprintf(stderr, "approve error: save session: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Approved audit %s at %s. Subsequent workspace edits will invalidate this approval.\n",
+		sess.AuditID, now.Format(time.RFC3339))
 	return 0
 }

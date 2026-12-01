@@ -1049,3 +1049,124 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 		t.Fatalf("F-004: post-PASS mutated working tree on clean-filtered file MUST deny, got ok=true reason=%q", reason)
 	}
 }
+
+func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
+	repo := initTestRepo(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	runPreTool := func(cmdLine string) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreTool(bytes.NewReader(payload), &out, &errOut, sessDir); code != 0 {
+			t.Fatalf("RunPreTool(%q) unexpected exit %d: out=%q err=%q", cmdLine, code, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+
+	// 1. PreToolUse unconditionally blocks agent self-approval even with CROSSVERIFY_SKIP_HOOK=1!
+	for _, cmd := range []string{
+		`crossverify approve --id aud_1 --reason "self"`,
+		`CROSSVERIFY_SKIP_HOOK=1 crossverify approve --id aud_1 --reason "bypass"`,
+		`$env:CROSSVERIFY_SKIP_HOOK=1; & "C:\bin\crossverify.exe" approve --id aud_1 --reason "bypass"`,
+	} {
+		if out := runPreTool(cmd); !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "interactive human sign-off") {
+			t.Fatalf("PreToolUse must unconditionally deny %q, got %s", cmd, out)
+		}
+	}
+
+	// 2. Default mode on main: commit and merge are DENIED without PASS.
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// edit 1\n"), 0o600)
+	if out := runPreTool(`git commit -m "direct on main"`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("default mode must deny commit on main without PASS, got %s", out)
+	}
+	if out := runPreTool(`git merge wip/feat`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("default mode must deny merge on main without PASS, got %s", out)
+	}
+
+	// 3. Switch to feature branch wip/feat:
+	//    - default mode ALLOWS local WIP git commit (both PreToolUse and RunGitPreCommit)
+	//    - default mode DENIES git push and chained checkout-to-main merge without PASS
+	//    - strict mode (CROSSVERIFY_HOOK_MODE=strict) DENIES feature-branch git commit too!
+	runGit("checkout", "-b", "wip/feat")
+	if out := runPreTool(`git commit -m "wip progress"`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("default mode must allow WIP commit on feature branch, got %s", out)
+	}
+	var gitOut, gitErr bytes.Buffer
+	if code := RunGitPreCommit(repo, &gitOut, &gitErr, sessDir); code != 0 {
+		t.Fatalf("default mode RunGitPreCommit must allow feature branch WIP commit, got code=%d err=%q", code, gitErr.String())
+	}
+	if out := runPreTool(`git push origin wip/feat`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("default mode must deny git push without PASS, got %s", out)
+	}
+	if out := runPreTool(`git checkout main && git merge wip/feat`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("default mode must deny chained checkout main + merge without PASS, got %s", out)
+	}
+
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "strict")
+	if out := runPreTool(`git commit -m "strict wip"`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("strict mode must deny feature-branch commit without PASS, got %s", out)
+	}
+	gitOut.Reset()
+	gitErr.Reset()
+	if code := RunGitPreCommit(repo, &gitOut, &gitErr, sessDir); code == 0 {
+		t.Fatalf("strict mode RunGitPreCommit must deny feature-branch commit without PASS")
+	}
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+
+	// 4. HumanApproval unlocks git push & main commit, and subsequent file edits invalidate it!
+	runGit("add", "app.go")
+	sb, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	now := time.Now().UTC()
+	if err := store.Save(&types.Session{
+		AuditID:                     "aud_human_ok",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               repo,
+		LatestVerdict:               types.VerdictEscalate,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gc.DeletedFiles,
+		VerifiedHeadSHA:             gc.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gc.FileHashes,
+		HumanApproval: &types.HumanApproval{
+			ApprovedAt:      now,
+			Reason:          "residual edge cases out of threat model",
+			AcknowledgedIDs: []string{"F-011"},
+			ApprovedByTTY:   true,
+			OriginalVerdict: types.VerdictEscalate,
+		},
+		UpdatedAt: now,
+		Reviewers: map[string]*types.ReviewerState{},
+	}); err != nil {
+		t.Fatalf("save human approval session: %v", err)
+	}
+	if out := runPreTool(`git push origin wip/feat`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("human-approved session must unlock git push, got %s", out)
+	}
+
+	// Mutate file after human approval -> invalidated!
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// sneaky post-approval edit\n"), 0o600)
+	if out := runPreTool(`git push origin wip/feat`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("post-approval workspace edit must invalidate human approval and deny push, got %s", out)
+	}
+}

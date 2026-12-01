@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -47,9 +48,11 @@ func isFailoverEligible(err error) bool {
 }
 
 type MagpieAPIEngine struct {
-	cfg           config.MagpieConfig
-	client        *http.Client
-	promptBuilder *prompts.Builder
+	cfg              config.MagpieConfig
+	client           *http.Client
+	promptBuilder    *prompts.Builder
+	maxHTTPRetries   int
+	retryBackoffBase time.Duration
 
 	// disablePriorCompactionForTest disables prior-round transcript compaction exclusively for
 	// white-box warm-resume parity tests (F-011). Always false in production.
@@ -59,7 +62,7 @@ type MagpieAPIEngine struct {
 func NewMagpieAPIEngine(cfg config.MagpieConfig, promptBuilder *prompts.Builder) *MagpieAPIEngine {
 	timeout := cfg.RequestTimeoutSeconds
 	if timeout <= 0 {
-		timeout = 180
+		timeout = 360
 	}
 	if promptBuilder == nil {
 		promptBuilder = prompts.NewBuilder("")
@@ -69,8 +72,115 @@ func NewMagpieAPIEngine(cfg config.MagpieConfig, promptBuilder *prompts.Builder)
 		client: &http.Client{
 			Timeout: time.Duration(timeout) * time.Second,
 		},
-		promptBuilder: promptBuilder,
+		promptBuilder:    promptBuilder,
+		maxHTTPRetries:   2,
+		retryBackoffBase: 2 * time.Second,
 	}
+}
+
+func isTransientHTTPRetryError(parentCtx context.Context, err error) bool {
+	if err == nil || parentCtx.Err() != nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "client.timeout") ||
+		strings.Contains(msg, "timeout awaiting response headers") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "eof")
+}
+
+func isTransientHTTPStatus(code int) bool {
+	return code == http.StatusInternalServerError ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
+// doPostJSONWithRetry posts a JSON payload to Magpie with bounded exponential backoff retries
+// on transient timeouts, unexpected EOFs, and 5xx gateway errors (never retrying user cancellation
+// or deterministic 4xx client errors).
+func (m *MagpieAPIEngine) doPostJSONWithRetry(ctx context.Context, url string, rawBody []byte, headers map[string]string) ([]byte, error) {
+	retries := m.maxHTTPRetries
+	if retries < 0 {
+		retries = 0
+	}
+	backoff := m.retryBackoffBase
+	if backoff <= 0 {
+		backoff = 2 * time.Second
+	}
+
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := m.client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("POST %s failed: %w", url, err)
+			if attempt < retries && isTransientHTTPRetryError(ctx, err) {
+				delay := backoff * time.Duration(1<<attempt)
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("read response from %s failed: %w", url, readErr)
+			if attempt < retries && isTransientHTTPRetryError(ctx, readErr) {
+				delay := backoff * time.Duration(1<<attempt)
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		if resp.StatusCode >= 400 {
+			httpErr := &httpStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+			if attempt < retries && isTransientHTTPStatus(resp.StatusCode) && ctx.Err() == nil {
+				lastErr = httpErr
+				delay := backoff * time.Duration(1<<attempt)
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			return nil, httpErr
+		}
+		return body, nil
+	}
+	return nil, lastErr
 }
 
 func (m *MagpieAPIEngine) Kind() string {
@@ -1427,23 +1537,13 @@ func buildOpenAIRequestBody(target types.ModelConfig, msgs []openAIMsg, tools []
 func (m *MagpieAPIEngine) callOpenAIRaw(ctx context.Context, rawBody []byte) (string, []openAIToolCall, openAIMsg, types.TokenUsage, error) {
 	usage := types.TokenUsage{Calls: 1}
 	url := strings.TrimRight(m.cfg.BaseURL, "/") + "/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
+	headers := map[string]string{"Content-Type": "application/json"}
+	if m.cfg.APIKey != "" {
+		headers["Authorization"] = "Bearer " + m.cfg.APIKey
+	}
+	body, err := m.doPostJSONWithRetry(ctx, url, rawBody, headers)
 	if err != nil {
 		return "", nil, openAIMsg{}, usage, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if m.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+m.cfg.APIKey)
-	}
-
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return "", nil, openAIMsg{}, usage, fmt.Errorf("POST %s failed: %w", url, err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if resp.StatusCode >= 400 {
-		return "", nil, openAIMsg{}, usage, &httpStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
 
 	var parsed struct {
@@ -1528,24 +1628,16 @@ func buildAnthropicRequestBody(target types.ModelConfig, systemPrompt string, ms
 func (m *MagpieAPIEngine) callAnthropicRaw(ctx context.Context, rawBody []byte) (string, []anthCall, anthropicMsg, types.TokenUsage, error) {
 	usage := types.TokenUsage{Calls: 1}
 	url := strings.TrimRight(m.cfg.BaseURL, "/") + "/messages"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
+	headers := map[string]string{
+		"Content-Type":      "application/json",
+		"anthropic-version": "2023-06-01",
+	}
+	if m.cfg.APIKey != "" {
+		headers["x-api-key"] = m.cfg.APIKey
+	}
+	body, err := m.doPostJSONWithRetry(ctx, url, rawBody, headers)
 	if err != nil {
 		return "", nil, anthropicMsg{}, usage, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-	if m.cfg.APIKey != "" {
-		req.Header.Set("x-api-key", m.cfg.APIKey)
-	}
-
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return "", nil, anthropicMsg{}, usage, fmt.Errorf("POST %s failed: %w", url, err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if resp.StatusCode >= 400 {
-		return "", nil, anthropicMsg{}, usage, &httpStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
 
 	var parsed struct {

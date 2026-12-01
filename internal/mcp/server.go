@@ -242,6 +242,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		var arg struct {
 			AuditID     string `json:"audit_id"`
 			WaitSeconds *int   `json:"wait_seconds,omitempty"`
+			Detail      string `json:"detail,omitempty"`
 		}
 		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
 			replyTool(nil, fmt.Errorf("invalid verify_status arguments: %w", err))
@@ -251,7 +252,11 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		if arg.WaitSeconds != nil {
 			wait = *arg.WaitSeconds
 		}
-		resp, err := s.svc.GetStatus(ctx, arg.AuditID, wait, onProgress)
+		detail := strings.TrimSpace(arg.Detail)
+		if detail == "" {
+			detail = "compact"
+		}
+		resp, err := s.svc.GetStatusWithDetail(ctx, arg.AuditID, wait, detail, onProgress)
 		replyTool(resp, err)
 
 	case "verify_reverify":
@@ -349,12 +354,13 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_status",
-			"description": "Poll an active or completed verification audit by audit_id. Waits up to wait_seconds (default 25s) before returning live progress or final report.",
+			"description": "Poll an active or completed verification audit by audit_id. Waits up to wait_seconds (default 25s). Defaults to detail='compact' to protect host context (returning status, verdict, severity counts, one-line blocker summaries, telemetry, and session_path); pass detail='full' for the complete report.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"audit_id":     map[string]any{"type": "string"},
 					"wait_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 50},
+					"detail":       map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'compact' (default) or 'full'."},
 				},
 				"required": []string{"audit_id"},
 			},

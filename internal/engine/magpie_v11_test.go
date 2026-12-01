@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/prompts"
@@ -1207,5 +1209,75 @@ func TestV11CodeDeliveryMissingTestIntegrityTriggersParserCorrection(t *testing.
 	gotAnthText, _ := anthBlocks[0]["text"].(string)
 	if len(gotAnthText) >= len(hugePreamble) || !strings.Contains(gotAnthText, "compacted") || anthBlocks[1]["type"] != "tool_use" {
 		t.Fatalf("F-007: Anthropic assistant text accompanying tool_use MUST be compacted while preserving tool_use, got len=%d blk1=%+v", len(gotAnthText), anthBlocks[1])
+	}
+}
+
+func TestV11MagpieTransientHTTPRetryAndTimeoutDefault(t *testing.T) {
+	// 1. Default request timeout is raised to 360s.
+	defaultEng := NewMagpieAPIEngine(config.MagpieConfig{}, nil)
+	if defaultEng.client.Timeout != 360*time.Second {
+		t.Fatalf("expected default timeout 360s, got %v", defaultEng.client.Timeout)
+	}
+
+	// 2. Transient 503 twice -> recovers on 3rd attempt.
+	var attempts503 atomic.Int32
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts503.Add(1)
+		if n <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"upstream 503"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv503.Close()
+
+	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv503.URL}, nil)
+	eng.retryBackoffBase = 5 * time.Millisecond
+	body, err := eng.doPostJSONWithRetry(context.Background(), srv503.URL, []byte(`{}`), map[string]string{"Content-Type": "application/json"})
+	if err != nil || string(body) != `{"ok":true}` || attempts503.Load() != 3 {
+		t.Fatalf("503 retry failed: body=%q err=%v attempts=%d", string(body), err, attempts503.Load())
+	}
+
+	// 3. Transient client timeout on 1st attempt -> recovers on 2nd attempt.
+	var attemptsTimeout atomic.Int32
+	srvTimeout := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attemptsTimeout.Add(1)
+		if n == 1 {
+			time.Sleep(120 * time.Millisecond)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"recovered":true}`))
+	}))
+	defer srvTimeout.Close()
+
+	engTO := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srvTimeout.URL}, nil)
+	engTO.client.Timeout = 40 * time.Millisecond
+	engTO.retryBackoffBase = 5 * time.Millisecond
+	body, err = engTO.doPostJSONWithRetry(context.Background(), srvTimeout.URL, []byte(`{}`), map[string]string{"Content-Type": "application/json"})
+	if err != nil || string(body) != `{"recovered":true}` || attemptsTimeout.Load() != 2 {
+		t.Fatalf("timeout retry failed: body=%q err=%v attempts=%d", string(body), err, attemptsTimeout.Load())
+	}
+
+	// 4. Deterministic 400 client error is NEVER retried, and cancelled parent ctx aborts immediately.
+	var attempts400 atomic.Int32
+	srv400 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts400.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"bad request"}`))
+	}))
+	defer srv400.Close()
+
+	eng400 := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv400.URL}, nil)
+	eng400.retryBackoffBase = 5 * time.Millisecond
+	if _, err := eng400.doPostJSONWithRetry(context.Background(), srv400.URL, []byte(`{}`), nil); err == nil || attempts400.Load() != 1 {
+		t.Fatalf("expected 400 to fail on 1st attempt without retry, got err=%v attempts=%d", err, attempts400.Load())
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := eng400.doPostJSONWithRetry(cancelCtx, srv400.URL, []byte(`{}`), nil); !errors.Is(err, context.Canceled) || attempts400.Load() != 1 {
+		t.Fatalf("expected cancelled context to abort without HTTP call, got err=%v attempts=%d", err, attempts400.Load())
 	}
 }

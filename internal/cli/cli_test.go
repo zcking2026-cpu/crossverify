@@ -8,10 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"crossverify/internal/hook"
+	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
 
@@ -376,5 +380,106 @@ func TestCLIArtifactFlagPreservesBoundaryWhitespace(t *testing.T) {
 	var cr2 types.AuditResponse
 	if err := json.Unmarshal(out.Bytes(), &cr2); err != nil || cr2.Verdict != types.VerdictPass {
 		t.Fatalf("F-015: reverify --artifact \"a,b.md\" must preserve literal comma path and PASS when only \"a,b.md\" is read, got resp=%+v err=%v", cr2, err)
+	}
+}
+
+func TestCLIApproveRequiresTTYAndUnlocksWorkspace(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "t@e.com")
+	runGit("config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc V1() {}\n"), 0o600)
+	runGit("add", "app.go")
+	runGit("commit", "-m", "init")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc V2() {}\n"), 0o600)
+
+	sessDir := t.TempDir()
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	const auditID = "aud_human_cli_test"
+	if err := store.Save(&types.Session{
+		AuditID:       auditID,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repo,
+		LatestVerdict: types.VerdictEscalate,
+		LatestSingle: &types.RoundResult{
+			Verdict: types.VerdictEscalate,
+			Findings: []types.Finding{
+				{ID: "F-011", Severity: types.SeverityHigh, Status: types.StatusOpen, Summary: "exotic edge case"},
+				{ID: "F-001", Severity: types.SeverityHigh, Status: types.StatusFixed, Summary: "already fixed"},
+			},
+		},
+		UpdatedAt: time.Now().UTC(),
+		Reviewers: map[string]*types.ReviewerState{},
+	}); err != nil {
+		t.Fatalf("save session: %v", err)
+	}
+
+	// 1. Non-TTY stdin must be rejected.
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"approve", "--id", auditID, "--reason", "accepted"}, strings.NewReader("APPROVE\n"), &out, &errOut)
+	if code == 0 || !strings.Contains(errOut.String(), "TTY") {
+		t.Fatalf("expected non-TTY approve rejection, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// 2. Simulate interactive TTY: wrong confirmation cancels without modifying session.
+	prevHook := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevHook })
+
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"approve", "--id", auditID, "--reason", "accepted"}, strings.NewReader("yes\n"), &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected wrong confirmation to cancel approve, got code=0 out=%q", out.String())
+	}
+	loaded, _ := store.Load(auditID)
+	if loaded.HumanApproval != nil {
+		t.Fatalf("cancelled approve must not write HumanApproval")
+	}
+
+	// 3. Exact "APPROVE" confirmation records HumanApproval, binds Git snapshot, and unlocks hook.
+	runGit("add", "app.go")
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"approve", "--id", auditID, "--reason", "out of threat model"}, strings.NewReader("APPROVE\n"), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("approve failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	loaded, err = store.Load(auditID)
+	if err != nil || loaded.HumanApproval == nil {
+		t.Fatalf("expected saved HumanApproval, got err=%v approval=%+v", err, loaded.HumanApproval)
+	}
+	if !loaded.HumanApproval.ApprovedByTTY || loaded.HumanApproval.Reason != "out of threat model" ||
+		len(loaded.HumanApproval.AcknowledgedIDs) != 1 || loaded.HumanApproval.AcknowledgedIDs[0] != "F-011" {
+		t.Fatalf("unexpected HumanApproval metadata: %+v", loaded.HumanApproval)
+	}
+	if ok, reason := hook.CheckWorkspacePass(sessDir, repo, time.Now().UTC()); !ok {
+		t.Fatalf("expected approved workspace to unlock commit/push gate, got ok=false reason=%q", reason)
+	}
+
+	// 4. Subsequent file modification invalidates the approval!
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc V3_unreviewed() {}\n"), 0o600)
+	if ok, _ := hook.CheckWorkspacePass(sessDir, repo, time.Now().UTC()); ok {
+		t.Fatalf("post-approval workspace edit must invalidate approval")
+	}
+
+	// 5. CLI status displays Human Approval line.
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"status", "--id", auditID}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "Human Approval:") {
+		t.Fatalf("expected status to print Human Approval, got code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }

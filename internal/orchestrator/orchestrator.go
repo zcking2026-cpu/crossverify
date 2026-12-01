@@ -2306,6 +2306,7 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 	}
 
 	resp := buildAuditResponse(sess)
+	resp.SessionPath = s.store.SessionPath(auditID)
 	if running && job != nil {
 		snap := job.snapshot()
 		resp.Status = types.JobRunning
@@ -2316,6 +2317,103 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 		resp.MultiModelReport = nil
 	}
 	return resp, nil
+}
+
+// GetStatusWithDetail returns either a compact status summary (default, protecting host context)
+// or the full report when detail == "full".
+func (s *Service) GetStatusWithDetail(ctx context.Context, auditID string, waitSeconds int, detail string, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
+	mode := strings.ToLower(strings.TrimSpace(detail))
+	if mode == "" {
+		mode = "compact"
+	}
+	if mode != "compact" && mode != "full" {
+		return nil, fmt.Errorf("invalid detail %q (allowed: compact, full)", detail)
+	}
+	resp, err := s.GetStatus(ctx, auditID, waitSeconds, onProgress)
+	if err != nil {
+		return nil, err
+	}
+	if mode == "compact" && resp.Status != types.JobRunning {
+		resp.CompactSummary = buildCompactAuditSummary(resp)
+		resp.Report = nil
+		resp.MultiModelReport = nil
+	}
+	return resp, nil
+}
+
+func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSummary {
+	if resp == nil {
+		return nil
+	}
+	counts := map[string]int{
+		"CRITICAL": 0,
+		"HIGH":     0,
+		"MEDIUM":   0,
+		"LOW":      0,
+	}
+	var blockers []string
+	var gateNotes []string
+	summary := ""
+
+	addFinding := func(prefix string, f types.Finding) {
+		if f.Status != types.StatusOpen && f.Status != types.StatusDisputed {
+			return
+		}
+		sev := strings.ToUpper(strings.TrimSpace(string(f.Severity)))
+		if _, ok := counts[sev]; ok {
+			counts[sev]++
+		}
+		if f.Severity == types.SeverityCritical || f.Severity == types.SeverityHigh {
+			loc := strings.TrimSpace(f.Location)
+			if loc == "" {
+				loc = "(no location)"
+			}
+			line := fmt.Sprintf("%s[%s][%s] %s — %s", prefix, f.ID, sev, loc, strings.TrimSpace(f.Summary))
+			blockers = append(blockers, line)
+		}
+	}
+
+	if resp.Report != nil {
+		summary = resp.Report.Summary
+		for _, f := range resp.Report.Findings {
+			addFinding("", f)
+		}
+		for _, chk := range resp.Report.Stage1PlanChecks {
+			st := strings.ToUpper(strings.TrimSpace(chk.Status))
+			if st == "MISSING" || st == "PARTIAL" || st == "DIVERGED" {
+				blockers = append(blockers, fmt.Sprintf("[Stage1:%s] %s", st, strings.TrimSpace(chk.Requirement)))
+			}
+		}
+		gateNotes = append(gateNotes, resp.Report.GateNotes...)
+	} else if resp.MultiModelReport != nil {
+		var parts []string
+		for _, alias := range resp.Reviewers {
+			if v, ok := resp.MultiModelReport.PerModelVerdicts[alias]; ok {
+				parts = append(parts, fmt.Sprintf("%s=%s", alias, v))
+			}
+			if mr := resp.MultiModelReport.PerModelResults[alias]; mr != nil {
+				for _, f := range mr.Findings {
+					addFinding(alias+":", f)
+				}
+				for _, chk := range mr.Stage1PlanChecks {
+					st := strings.ToUpper(strings.TrimSpace(chk.Status))
+					if st == "MISSING" || st == "PARTIAL" || st == "DIVERGED" {
+						blockers = append(blockers, fmt.Sprintf("[%s:Stage1:%s] %s", alias, st, strings.TrimSpace(chk.Requirement)))
+					}
+				}
+				gateNotes = append(gateNotes, mr.GateNotes...)
+			}
+		}
+		summary = strings.Join(parts, ", ")
+	}
+
+	return &types.CompactAuditSummary{
+		Summary:           summary,
+		SeverityCounts:    counts,
+		BlockingSummaries: blockers,
+		GateNotes:         gateNotes,
+		DetailHint:        "Pass detail='full' to verify_status or read session_path for the complete report.",
+	}
 }
 
 func (s *Service) Cancel(auditID string) (*types.AuditResponse, error) {
@@ -2485,6 +2583,7 @@ func buildAuditResponse(sess *types.Session) *types.AuditResponse {
 		Verdict:          sess.LatestVerdict,
 		Report:           sess.LatestSingle,
 		MultiModelReport: sess.LatestReport,
+		HumanApproval:    sess.HumanApproval,
 		LatestTelemetry:  sess.LatestTelemetry,
 		Warnings:         sess.Warnings,
 		Error:            sess.LastError,

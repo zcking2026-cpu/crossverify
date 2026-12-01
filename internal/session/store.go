@@ -64,6 +64,14 @@ func (s *Store) sessionPath(auditID string) string {
 	return filepath.Join(s.dir, auditID+".json")
 }
 
+// SessionPath returns the absolute on-disk JSON file path for auditID (when valid).
+func (s *Store) SessionPath(auditID string) string {
+	if err := validateID(auditID); err != nil {
+		return ""
+	}
+	return s.sessionPath(auditID)
+}
+
 func (s *Store) cancelPath(auditID string) string {
 	return filepath.Join(s.dir, auditID+".cancel")
 }
