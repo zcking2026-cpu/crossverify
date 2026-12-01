@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"crossverify/internal/config"
@@ -20,7 +21,7 @@ import (
 	"crossverify/internal/types"
 )
 
-const Version = "0.1.0"
+const Version = "1.1.0"
 
 func sessionsDir() string {
 	if env := strings.TrimSpace(os.Getenv("CROSSVERIFY_SESSIONS_DIR")); env != "" {
@@ -254,16 +255,170 @@ func splitCSV(s string) []string {
 	return out
 }
 
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string {
+	return strings.Join(*m, ",")
+}
+
+func (m *multiStringFlag) Set(val string) error {
+	*m = append(*m, val)
+	return nil
+}
+
+// parseArtifactPathFlags parses repeatable --artifact values while preserving literal boundary
+// whitespace (never trimming `" spec.md"` into `"spec.md"`). Supports both repeatable flags
+// (`--artifact "a.md" --artifact " spec.md"`) and legacy single-flag CSV (`--artifact a.md,b.md`) (F-008).
+func parseArtifactPathFlags(rawValues []string, workspaceRoot string) []string {
+	if len(rawValues) == 0 {
+		return nil
+	}
+	var out []string
+	if len(rawValues) > 1 {
+		for _, v := range rawValues {
+			if v != "" {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	single := rawValues[0]
+	if single == "" {
+		return nil
+	}
+	if !strings.Contains(single, ",") {
+		return []string{single}
+	}
+	// If the literal path containing a comma exists on disk, treat it as a single path.
+	if workspaceRoot != "" {
+		cand := single
+		if !filepath.IsAbs(filepath.FromSlash(cand)) {
+			cand = filepath.Join(workspaceRoot, filepath.FromSlash(cand))
+		}
+		if _, err := os.Stat(cand); err == nil {
+			return []string{single}
+		}
+	}
+	for _, p := range strings.Split(single, ",") {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// parseHostCmdJSONFlags parses repeatable --host-cmd-json values (each a JSON object,
+// JSON array of HostCommandOutput objects, or @path/to/file.json) enforcing explicit exit_code (F-019).
+func parseHostCmdJSONFlags(rawValues []string) ([]types.HostCommandOutput, error) {
+	var out []types.HostCommandOutput
+	for _, raw := range rawValues {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		var data []byte
+		if strings.HasPrefix(s, "@") {
+			path := strings.TrimSpace(s[1:])
+			if path == "" {
+				return nil, errors.New("empty @file path for --host-cmd-json")
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return nil, fmt.Errorf("read --host-cmd-json file %q: %w", path, err)
+			}
+			data = b
+		} else {
+			data = []byte(s)
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []types.HostCommandOutput
+			if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+				return nil, err
+			}
+			out = append(out, arr...)
+		} else {
+			var one types.HostCommandOutput
+			if err := json.Unmarshal([]byte(trimmed), &one); err != nil {
+				return nil, err
+			}
+			out = append(out, one)
+		}
+	}
+	return out, nil
+}
+
+func formatUsageSummary(u types.TokenUsage) string {
+	if u.ReportedCalls == 0 {
+		return fmt.Sprintf("unavailable (%d call(s))", u.Calls)
+	}
+	status := "complete"
+	if !u.UsageComplete {
+		status = fmt.Sprintf("partial %d/%d calls", u.ReportedCalls, u.Calls)
+	}
+	extra := ""
+	if u.ReasoningTokens > 0 {
+		extra += fmt.Sprintf(" reasoning=%d", u.ReasoningTokens)
+	}
+	if u.CacheReadTokens > 0 {
+		extra += fmt.Sprintf(" cache_read=%d", u.CacheReadTokens)
+	}
+	return fmt.Sprintf("prompt=%d completion=%d%s total=%d (%s)", u.PromptTokens, u.CompletionTokens, extra, u.TotalTokens, status)
+}
+
 func printAuditResult(w io.Writer, resp *types.AuditResponse, asJSON bool) {
 	if asJSON {
 		b, _ := json.MarshalIndent(resp, "", "  ")
 		fmt.Fprintln(w, string(b))
 		return
 	}
-	fmt.Fprintf(w, "Audit ID: %s | Status: %s | Verdict: %s | Round: %d (substantive %d/%d)\n",
-		resp.AuditID, resp.Status, resp.Verdict, resp.Round, resp.SubstantiveRound, resp.MaxRounds)
-	if resp.Report != nil && resp.Report.Summary != "" {
-		fmt.Fprintf(w, "Summary: %s\n", resp.Report.Summary)
+	fmt.Fprintf(w, "Audit ID: %s | Type: %s | Status: %s | Verdict: %s | Round: %d (substantive %d/%d)\n",
+		resp.AuditID, resp.AuditType, resp.Status, resp.Verdict, resp.Round, resp.SubstantiveRound, resp.MaxRounds)
+	if resp.LatestTelemetry != nil {
+		fmt.Fprintf(w, "Round telemetry: %dms | usage: %s\n", resp.LatestTelemetry.DurationMs, formatUsageSummary(resp.LatestTelemetry.TotalUsage))
+	}
+	if resp.CumulativeUsage != nil {
+		fmt.Fprintf(w, "Session cumulative usage: %s\n", formatUsageSummary(*resp.CumulativeUsage))
+	}
+	if resp.Report != nil {
+		if resp.Report.Summary != "" {
+			fmt.Fprintf(w, "Summary: %s\n", resp.Report.Summary)
+		}
+		if oe := resp.Report.OptionEvaluation; oe != nil {
+			fmt.Fprintf(w, "Recommended Option: %s | Rationale: %s\n", oe.RecommendedOption, oe.Rationale)
+			for _, opt := range oe.Options {
+				fmt.Fprintf(w, "  - Option %s [%s]: %s\n", opt.OptionID, opt.Feasibility, opt.Title)
+			}
+			if oe.SuggestedAlternative != "" {
+				fmt.Fprintf(w, "Suggested Alternative: %s\n", oe.SuggestedAlternative)
+			}
+		}
+		if len(resp.Report.Findings) > 0 {
+			fmt.Fprintf(w, "Findings (%d):\n", len(resp.Report.Findings))
+			for _, f := range resp.Report.Findings {
+				optTag := ""
+				if f.OptionID != "" {
+					optTag = " opt=" + f.OptionID
+				}
+				fmt.Fprintf(w, "  - %s [%s %s%s] %s: %s\n", f.ID, f.Severity, f.Status, optTag, f.Location, f.Summary)
+			}
+		}
+	}
+	if resp.MultiModelReport != nil {
+		fmt.Fprintf(w, "Multi-model verdicts: %v (consensus=%d, single_catches=%d, disagreements=%d)\n",
+			resp.MultiModelReport.PerModelVerdicts,
+			len(resp.MultiModelReport.ConsensusIssues),
+			len(resp.MultiModelReport.SingleModelCatches),
+			len(resp.MultiModelReport.DirectDisagreements))
+		for _, d := range resp.MultiModelReport.DirectDisagreements {
+			fmt.Fprintf(w, "  - Disagreement [%s]: %s\n", d.Area, d.Note)
+		}
+	}
+	for _, warn := range resp.Warnings {
+		fmt.Fprintf(w, "Warning: %s\n", warn)
 	}
 	if resp.NextAction != "" {
 		fmt.Fprintf(w, "Next: %s\n", resp.NextAction)
@@ -278,16 +433,36 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fs.SetOutput(stderr)
 	ws := fs.String("workspace", ".", "Workspace root path")
 	objective := fs.String("objective", "", "Neutral verification objective")
-	auditType := fs.String("type", string(types.AuditCodeDelivery), "code_delivery|design_or_plan|general_artifact")
+	auditType := fs.String("type", string(types.AuditCodeDelivery), "code_delivery|design_or_plan|general_artifact|option_selection")
+	deliveryMode := fs.String("delivery-mode", "", "For code_delivery: pre_commit (default) or committed")
 	planPath := fs.String("plan", "", "Plan/spec file path")
-	artifacts := fs.String("artifact", "", "Comma-separated artifact file paths")
+	var artifactFlags multiStringFlag
+	fs.Var(&artifactFlags, "artifact", "Artifact file path (repeatable; or comma-separated without trimming literal boundary whitespace)")
+	optionsJSON := fs.String("options-json", "", "JSON array of candidate options for option_selection")
+	var hostCmdJSONs multiStringFlag
+	fs.Var(&hostCmdJSONs, "host-cmd-json", "Host verification command output as JSON object/array or @file (repeatable; requires explicit exit_code)")
 	diffBase := fs.String("diff-base", "", "Git diff base ref")
 	modelsCSV := fs.String("models", "", "Comma-separated explicit models/aliases")
 	count := fs.Int("count", 0, "Reviewer model count")
 	callerFam := fs.String("caller-family", "", "Host model family")
 	allowSame := fs.Bool("allow-same-family", false, "Allow same-family review")
+	effort := fs.String("effort", "", "Optional one-round reasoning_effort override (low|medium|high|xhigh|none)")
+	maxTurns := fs.Int("max-turns", 0, "Optional one-round max_turns override (0 inherits; explicit non-zero in [4, 40])")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var opts []types.CandidateOption
+	if strings.TrimSpace(*optionsJSON) != "" {
+		if err := json.Unmarshal([]byte(*optionsJSON), &opts); err != nil {
+			fmt.Fprintf(stderr, "invalid --options-json: %v\n", err)
+			return 2
+		}
+	}
+	hostOutputs, err := parseHostCmdJSONFlags(hostCmdJSONs)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid --host-cmd-json: %v\n", err)
 		return 2
 	}
 
@@ -298,17 +473,22 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	wait := 25
 	resp, err := svc.StartAudit(ctx, types.StartAuditRequest{
-		WorkspacePath:   *ws,
-		Objective:       *objective,
-		AuditType:       types.AuditType(*auditType),
-		PlanPath:        *planPath,
-		ArtifactPaths:   splitCSV(*artifacts),
-		DiffBase:        *diffBase,
-		Models:          splitCSV(*modelsCSV),
-		ReviewerCount:   *count,
-		CallerFamily:    *callerFam,
-		AllowSameFamily: *allowSame,
-		WaitSeconds:     &wait,
+		WorkspacePath:      *ws,
+		Objective:          *objective,
+		AuditType:          types.AuditType(*auditType),
+		DeliveryMode:       types.DeliveryMode(*deliveryMode),
+		PlanPath:           *planPath,
+		ArtifactPaths:      parseArtifactPathFlags(artifactFlags, *ws),
+		Options:            opts,
+		HostCommandOutputs: hostOutputs,
+		DiffBase:           *diffBase,
+		Models:             splitCSV(*modelsCSV),
+		ReviewerCount:      *count,
+		CallerFamily:       *callerFam,
+		AllowSameFamily:    *allowSame,
+		ReasoningEffort:    *effort,
+		MaxTurns:           *maxTurns,
+		WaitSeconds:        &wait,
 	}, "", nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "audit error: %v\n", err)
@@ -333,11 +513,30 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	fs.SetOutput(stderr)
 	id := fs.String("id", "", "Audit ID")
 	response := fs.String("response", "", "Author response / fix summary")
-	artifacts := fs.String("artifact", "", "Comma-separated updated artifact paths")
+	var artifactFlags multiStringFlag
+	fs.Var(&artifactFlags, "artifact", "Updated artifact file path (repeatable; or comma-separated without trimming literal boundary whitespace)")
+	optionsJSON := fs.String("options-json", "", "JSON array of updated candidate options for option_selection")
+	var hostCmdJSONs multiStringFlag
+	fs.Var(&hostCmdJSONs, "host-cmd-json", "Host verification command output as JSON object/array or @file (repeatable; requires explicit exit_code)")
 	scope := fs.String("scope", "", "failing_only|all")
 	coldStart := fs.Bool("cold-start", false, "Fresh model context without prior transcript")
+	effort := fs.String("effort", "", "Optional one-round reasoning_effort override (low|medium|high|xhigh|none)")
+	maxTurns := fs.Int("max-turns", 0, "Optional one-round max_turns override (0 inherits; explicit non-zero in [4, 40])")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var opts []types.CandidateOption
+	if strings.TrimSpace(*optionsJSON) != "" {
+		if err := json.Unmarshal([]byte(*optionsJSON), &opts); err != nil {
+			fmt.Fprintf(stderr, "invalid --options-json: %v\n", err)
+			return 2
+		}
+	}
+	hostOutputs, err := parseHostCmdJSONFlags(hostCmdJSONs)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid --host-cmd-json: %v\n", err)
 		return 2
 	}
 
@@ -346,14 +545,30 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		fmt.Fprintf(stderr, "init error: %v\n", err)
 		return 1
 	}
+	wsForArtifacts := ""
+	if len(artifactFlags) == 1 && strings.Contains(artifactFlags[0], ",") && strings.TrimSpace(*id) != "" {
+		if store, serr := session.NewStore(sessionsDir()); serr == nil {
+			if sess, lerr := store.Load(strings.TrimSpace(*id)); lerr == nil {
+				wsForArtifacts = sess.Request.WorkspacePath
+				if wsForArtifacts == "" {
+					wsForArtifacts = sess.WorkspacePath
+				}
+			}
+		}
+	}
+
 	wait := 25
 	resp, err := svc.Reverify(ctx, types.ReverifyRequest{
-		AuditID:        *id,
-		AuthorResponse: *response,
-		ArtifactPaths:  splitCSV(*artifacts),
-		ReverifyScope:  types.ReverifyScope(*scope),
-		ColdStart:      *coldStart,
-		WaitSeconds:    &wait,
+		AuditID:            *id,
+		AuthorResponse:     *response,
+		ArtifactPaths:      parseArtifactPathFlags(artifactFlags, wsForArtifacts),
+		Options:            opts,
+		HostCommandOutputs: hostOutputs,
+		ReverifyScope:      types.ReverifyScope(*scope),
+		ColdStart:          *coldStart,
+		ReasoningEffort:    *effort,
+		MaxTurns:           *maxTurns,
+		WaitSeconds:        &wait,
 	}, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "reverify error: %v\n", err)

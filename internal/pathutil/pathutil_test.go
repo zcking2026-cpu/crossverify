@@ -1,0 +1,53 @@
+package pathutil
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestResolveWorkspacePathContainmentAndPunctuation(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret\n"), 0o600)
+
+	// Valid existing file and missing file inside workspace.
+	_, rel, missing, err := ResolveWorkspacePath("app.go", ws, false)
+	if err != nil || rel != "app.go" || missing {
+		t.Fatalf("expected app.go existing, got rel=%q missing=%v err=%v", rel, missing, err)
+	}
+	_, relMiss, missingMiss, err := ResolveWorkspacePath("sub/new.go", ws, false)
+	if err != nil || relMiss != "sub/new.go" || !missingMiss {
+		t.Fatalf("expected sub/new.go missing inside workspace, got rel=%q missing=%v err=%v", relMiss, missingMiss, err)
+	}
+
+	// Relative traversal and outside absolute path are rejected.
+	if _, _, _, err := ResolveWorkspacePath("../outside.go", ws, false); err == nil {
+		t.Fatalf("expected relative traversal rejection")
+	}
+	if _, _, _, err := ResolveWorkspacePath(filepath.Join(outside, "secret.txt"), ws, false); err == nil {
+		t.Fatalf("expected outside absolute path rejection")
+	}
+
+	// stripModelPunct=true strips surrounding quotes/backticks; false preserves literal punctuation.
+	_, relStrip, _, err := ResolveWorkspacePath("`app.go`", ws, true)
+	if err != nil || relStrip != "app.go" {
+		t.Fatalf("expected stripModelPunct=true to resolve app.go, got rel=%q err=%v", relStrip, err)
+	}
+	_, relNoStrip, missingNoStrip, err := ResolveWorkspacePath("`app.go`", ws, false)
+	if err != nil || relNoStrip != "`app.go`" || !missingNoStrip {
+		t.Fatalf("expected stripModelPunct=false to keep literal backticks, got rel=%q missing=%v err=%v", relNoStrip, missingNoStrip, err)
+	}
+
+	// Outward symlink inside workspace is rejected when symlink creation is permitted.
+	t.Run("outward_symlink", func(t *testing.T) {
+		link := filepath.Join(ws, "escape.txt")
+		if serr := os.Symlink(filepath.Join(outside, "secret.txt"), link); serr != nil {
+			t.Skipf("symlink unavailable: %v", serr)
+		}
+		if _, _, _, err := ResolveWorkspacePath("escape.txt", ws, false); err == nil {
+			t.Fatalf("expected outward symlink to be rejected")
+		}
+	})
+}

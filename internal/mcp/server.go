@@ -26,7 +26,7 @@ type Server struct {
 
 func NewServer(svc *orchestrator.Service, version string) *Server {
 	if version == "" {
-		version = "0.1.0"
+		version = "1.1.0"
 	}
 	return &Server{svc: svc, version: version}
 }
@@ -294,6 +294,7 @@ func toolDefinitions() []map[string]any {
 			"type": "object",
 			"properties": map[string]any{
 				"command":   map[string]any{"type": "string"},
+				"argv":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional exact argv list for unambiguous verification matching."},
 				"exit_code": map[string]any{"type": "integer"},
 				"output":    map[string]any{"type": "string"},
 			},
@@ -301,28 +302,46 @@ func toolDefinitions() []map[string]any {
 		},
 	}
 
+	optionSchema := map[string]any{
+		"type": "array",
+		"description": "Authoritative candidate options for audit_type='option_selection' (>=2 unique IDs; omit host preference for blind evaluation).",
+		"items": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":      map[string]any{"type": "string", "description": "Unique option identifier (e.g. 'A', 'B', 'C')."},
+				"title":   map[string]any{"type": "string"},
+				"summary": map[string]any{"type": "string"},
+			},
+			"required": []string{"id", "title"},
+		},
+	}
+
 	return []map[string]any{
 		{
 			"name":        "verify_start",
-			"description": "Start an independent cross-model 3-stage verification audit (code_delivery, design_or_plan, or general_artifact). Waits up to wait_seconds (default 25s) and returns either the final report or status='running' + audit_id for polling via verify_status.",
+			"description": "Start an independent cross-model verification audit (code_delivery, design_or_plan, general_artifact, or blind option_selection). Waits up to wait_seconds (default 25s) and returns either the final report or status='running' + audit_id for polling via verify_status.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"workspace_path":       map[string]any{"type": "string", "description": "Absolute path to the repository/workspace root."},
-					"objective":            map[string]any{"type": "string", "description": "Neutral 1-3 sentence statement of what is being verified."},
-					"audit_type":           map[string]any{"type": "string", "enum": []string{"code_delivery", "design_or_plan", "general_artifact"}},
+					"objective":            map[string]any{"type": "string", "description": "Neutral 1-3 sentence statement of what is being verified (never reveal host preference in option_selection)."},
+					"audit_type":           map[string]any{"type": "string", "enum": []string{"code_delivery", "design_or_plan", "general_artifact", "option_selection"}},
+					"delivery_mode":        map[string]any{"type": "string", "enum": []string{"pre_commit", "committed"}, "description": "For code_delivery: 'pre_commit' (default; audits committed + staged + working tree and exempts post-review git commit/push/PR/merge steps) or 'committed' (audits committed branch history)."},
 					"artifact_paths":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative paths of design docs/plans/artifacts under review."},
 					"artifact_text":        map[string]any{"type": "string", "description": "Inline artifact text when not yet saved to disk."},
 					"plan_path":            map[string]any{"type": "string", "description": "Workspace-relative path to plan/spec for code_delivery compliance check."},
 					"plan_text":            map[string]any{"type": "string", "description": "Inline plan or acceptance criteria for code_delivery."},
 					"diff_base":            map[string]any{"type": "string", "description": "Git base ref or 'uncommitted'/'staged' for code_delivery."},
 					"focus_paths":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional non-exhaustive starting hint paths."},
+					"options":              optionSchema,
 					"host_command_outputs": hostCmdSchema,
 					"models":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Explicit configured model aliases or provider/model IDs to run."},
 					"reviewer_count":       map[string]any{"type": "integer", "description": "Number of reviewer models for auto-selection (default 1)."},
 					"target_families":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"caller_family":        map[string]any{"type": "string"},
 					"allow_same_family":    map[string]any{"type": "boolean"},
+					"reasoning_effort":     map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "none"}, "description": "Optional one-round reasoning_effort override (empty inherits default)."},
+					"max_turns":            map[string]any{"type": "integer", "minimum": 0, "maximum": 40, "description": "Optional one-round max_turns override (0 inherits default; explicit non-zero must be in [4, 40])."},
 					"wait_seconds":         map[string]any{"type": "integer", "minimum": 0, "maximum": 50},
 				},
 				"required": []string{"workspace_path", "objective"},
@@ -342,7 +361,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_reverify",
-			"description": "Continue an existing audit session for adversarial re-verification after fixes, code-backed rebuttals, revised inline artifacts, or host command outputs.",
+			"description": "Continue an existing audit session for adversarial re-verification after fixes, code-backed rebuttals, revised inline artifacts/options, or host command outputs.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -350,9 +369,12 @@ func toolDefinitions() []map[string]any {
 					"author_response":      map[string]any{"type": "string"},
 					"artifact_text":        map[string]any{"type": "string"},
 					"artifact_paths":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"options":              optionSchema,
 					"host_command_outputs": hostCmdSchema,
 					"reverify_scope":       map[string]any{"type": "string", "enum": []string{"failing_only", "all"}},
 					"cold_start":           map[string]any{"type": "boolean"},
+					"reasoning_effort":     map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "none"}, "description": "Optional one-round reasoning_effort override (empty inherits default)."},
+					"max_turns":            map[string]any{"type": "integer", "minimum": 0, "maximum": 40, "description": "Optional one-round max_turns override (0 inherits default; explicit non-zero must be in [4, 40])."},
 					"wait_seconds":         map[string]any{"type": "integer", "minimum": 0, "maximum": 50},
 				},
 				"required": []string{"audit_id"},

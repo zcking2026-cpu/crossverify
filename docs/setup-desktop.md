@@ -7,15 +7,101 @@
 
 ---
 
-## 1. Build & Install the Single Binary
+## 1. Build, Cutover & Rollback (Single Binary)
 
-Install to an ASCII-only path (`~/.local/bin/crossverify.exe`) so Desktop apps never hit Unicode path or `PATH` issues:
+Install to an ASCII-only path (`~/.local/bin/crossverify.exe`) so Desktop apps never hit Unicode path or `PATH` issues.
 
+### Fresh Install
 ```powershell
 go build -o bin/crossverify.exe ./cmd/crossverify
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
 Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
+& "$HOME\.local\bin\crossverify.exe" version
 ```
+
+### Safe Windows Upgrade Cutover (Handles Running MCP Hosts)
+1. Validate the newly built binary before touching the installed executable:
+   ```powershell
+   go vet ./...
+   go test ./... -race -count=1
+   go build -o bin/crossverify.exe ./cmd/crossverify
+   .\bin\crossverify.exe version
+   .\bin\crossverify.exe doctor
+   ```
+2. **Quiesce active desktop clients** (Antigravity, Codex, Claude Code) and verify that **zero** audit sessions across **all** session stores — the default `%APPDATA%\crossverify\sessions\`, any shell `$env:CROSSVERIFY_SESSIONS_DIR`, and any `CROSSVERIFY_SESSIONS_DIR` env overrides configured inside desktop client MCP configs (`~/.gemini/config/plugins/crossverify/mcp_config.json`, `~/.gemini/antigravity/mcp_config.json`, `~/.codex/config.toml`, `~/.claude.json`) — currently have `"status": "running"`:
+   ```powershell
+   $dirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+   [void]$dirs.Add("$env:APPDATA\crossverify\sessions")
+   if ($env:CROSSVERIFY_SESSIONS_DIR) { [void]$dirs.Add($env:CROSSVERIFY_SESSIONS_DIR) }
+   # Automatically extract any client-only CROSSVERIFY_SESSIONS_DIR overrides from all desktop MCP configs:
+   $clientCfgs = @(
+     "$HOME\.gemini\config\plugins\crossverify\mcp_config.json",
+     "$HOME\.gemini\antigravity\mcp_config.json",
+     "$HOME\.codex\config.toml",
+     "$HOME\.claude.json"
+   )
+   foreach ($cfg in $clientCfgs) {
+     if (Test-Path $cfg) {
+       $raw = Get-Content -Raw $cfg
+       foreach ($m in [regex]::Matches($raw, '(?i)"?CROSSVERIFY_SESSIONS_DIR"?\s*[:=]\s*["'']([^"'']+)["'']')) {
+         $p = $m.Groups[1].Value -replace '\\\\', '\'
+         if ($p) { [void]$dirs.Add($p) }
+       }
+     }
+   }
+   foreach ($d in $dirs) {
+     if (Test-Path $d) {
+       Select-String -Path "$d\*.json" -Pattern '"status"\s*:\s*"running"'
+     }
+   }
+   ```
+   Once no running sessions remain, stage into the target directory and perform a guarded rename swap (Windows allows renaming a running `.exe` while locking in-place overwrites):
+   ```powershell
+   $bin = "$HOME\.local\bin\crossverify.exe"
+   Copy-Item -Force -ErrorAction Stop bin/crossverify.exe "$bin.new"
+   Move-Item -Force -ErrorAction Stop $bin "$bin.bak"
+   try {
+     Move-Item -Force -ErrorAction Stop "$bin.new" $bin
+   } catch {
+     Move-Item -Force -ErrorAction Stop "$bin.bak" $bin
+     throw
+   }
+   ```
+3. Sync updated `rules/AGENTS.md` and `skills/crossverify/SKILL.md` to Antigravity, Codex, and Claude, restart active desktop MCP hosts, and run the **post-cutover smoke checklist**:
+   - `& "$HOME\.local\bin\crossverify.exe" version` -> prints `crossverify 1.1.0`;
+   - `& "$HOME\.local\bin\crossverify.exe" doctor` -> reports reachable Magpie gateway and configured reviewer models;
+   - Call MCP `verify_models` from the restarted host -> confirms `magpie_reachable: true` and cross-family eligibility;
+   - `& "$HOME\.local\bin\crossverify.exe" status --id <old_v10_audit_id>` -> confirms backward compatibility reading legacy v1.0 sessions;
+   - Verify commit-hook audit-type isolation (`option_selection`-only `PASS` MUST be **denied**, while `code_delivery` `PASS` MUST be **allowed**):
+     ```powershell
+     $tmpRepo = Join-Path $env:TEMP ("cv_smoke_" + [guid]::NewGuid().ToString("N"))
+     $tmpSess = Join-Path $env:TEMP ("cv_sess_" + [guid]::NewGuid().ToString("N"))
+     New-Item -ItemType Directory -Force $tmpRepo, $tmpSess | Out-Null
+     git -C $tmpRepo init -q; git -C $tmpRepo config user.email t@e.com; git -C $tmpRepo config user.name T
+     "package main" | Set-Content (Join-Path $tmpRepo "app.go")
+     git -C $tmpRepo add app.go; git -C $tmpRepo commit -q -m init
+     $head = (git -C $tmpRepo rev-parse HEAD).Trim()
+     $now = (Get-Date).ToUniversalTime().ToString("o")
+     @{ audit_id="aud_opt"; status="completed"; audit_type="option_selection"; workspace_path=$tmpRepo; latest_verdict="PASS"; updated_at=$now; reviewers=@{} } | ConvertTo-Json | Set-Content (Join-Path $tmpSess "aud_opt.json")
+     $payload = @{ hookEventName="PreToolUse"; cwd=$tmpRepo; toolCall=@{ name="run_command"; args=@{ CommandLine='git commit -m "smoke"' } } } | ConvertTo-Json -Depth 5 -Compress
+     $env:CROSSVERIFY_SESSIONS_DIR = $tmpSess
+     $denyOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool   # MUST contain "decision":"deny"
+     @{ audit_id="aud_code"; status="completed"; audit_type="code_delivery"; workspace_path=$tmpRepo; latest_verdict="PASS"; verified_head_sha=$head; verified_file_hashes_tracked=$true; verified_file_hashes=@{}; verified_deleted_files_tracked=$true; verified_deleted_files=@(); updated_at=$now; reviewers=@{} } | ConvertTo-Json | Set-Content (Join-Path $tmpSess "aud_code.json")
+     $allowOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool  # MUST contain "decision":"allow"
+     Write-Host "option_selection_only=$denyOut`ncode_delivery=$allowOut"
+     Remove-Item Env:CROSSVERIFY_SESSIONS_DIR -ErrorAction SilentlyContinue
+     Remove-Item -Recurse -Force $tmpRepo, $tmpSess
+     ```
+
+### Rollback (Preserving Continuous Commit-Gate Isolation)
+If rolling back from v1.1+ to v1.0, remember that v1.0 commit hooks did **not** filter by `audit_type` — a one-time quarantine of existing sessions alone is **not** sufficient once desktop clients resume, because any newly created non-`code_delivery` `PASS` session (`option_selection`, `design_or_plan`, `general_artifact`) could still authorize a commit through a legacy v1.0 hook. Keep commit-gate protection active and audit-type-isolated across the **entire** rollback period:
+1. Quiesce all desktop clients and confirm no audit in any session directory is `status: "running"`. Move/quarantine existing non-`code_delivery` `PASS` sessions across **all** configured session directories (`%APPDATA%\crossverify\sessions\` and any custom `CROSSVERIFY_SESSIONS_DIR`).
+2. Restore prior `AGENTS.md` and `SKILL.md` from git (removing `option_selection` instructions) and choose one of these two **continuous, gated** rollback topologies:
+   - **Option A (Recommended — Pinned v1.1+ Hook Binary):** Copy the v1.1+ binary to `$HOME\.local\bin\crossverify-hook.exe` and point `PreToolUse` / `git-pre-commit` hooks to `crossverify-hook.exe` (keeping `audit_type == code_delivery` filtering active), then revert only `$HOME\.local\bin\crossverify.exe` from `crossverify.exe.bak` using `Move-Item -Force -ErrorAction Stop`; **OR**
+   - **Option B (Isolated `code_delivery`-Only Rollback Store):** Point `CROSSVERIFY_SESSIONS_DIR` to a dedicated clean rollback directory used strictly for `code_delivery` audits during the entire rollback period (never running `design_or_plan`, `option_selection`, or `general_artifact` audits against that store while v1.0 hooks are active), then restore `crossverify.exe.bak` -> `crossverify.exe` using `Move-Item -Force -ErrorAction Stop`.
+3. Restart desktop MCP hosts and run a **post-rollback smoke check**:
+   - `& "$HOME\.local\bin\crossverify.exe" version` and `& "$HOME\.local\bin\crossverify.exe" doctor`;
+   - Verify the active commit hook (`hook pre-tool` / `hook git-pre-commit`) rejects an unverified commit and denies any non-`code_delivery` session in the rollback store.
 
 ---
 

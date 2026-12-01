@@ -93,11 +93,26 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 			})
 			return
 		}
+		reqBody, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(reqBody), `"role":"tool"`) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{map[string]any{
+							"id": "r1", "type": "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{
 				"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"PASS","summary":"clean","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+					"content": `{"verdict":"PASS","summary":"clean","derived_invariants":[{"id":"INV-1","description":"tests pass","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Verify feature","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
 				},
 			}},
 		})
@@ -142,15 +157,18 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 	}
 
 	// 4. verify_start with _meta.progressToken emits notifications/progress then returns PASS
+	wsStart := t.TempDir()
+	_ = os.WriteFile(filepath.Join(wsStart, "app.go"), []byte("package app\n"), 0o600)
 	send(map[string]any{
 		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
 		"params": map[string]any{
 			"name": "verify_start",
 			"_meta": map[string]any{"progressToken": "tok-1"},
 			"arguments": map[string]any{
-				"workspace_path": t.TempDir(),
-				"objective":      "Verify feature",
-				"wait_seconds":   10,
+				"workspace_path":       wsStart,
+				"objective":            "Verify feature",
+				"host_command_outputs": []map[string]any{{"command": "go test ./...", "exit_code": 0, "output": "ok"}},
+				"wait_seconds":         10,
 			},
 		},
 	})
@@ -195,7 +213,7 @@ func TestMCPEndToEndDesignPlanAndCodeDeliveryOverStdio(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"choices": []any{map[string]any{"message": map[string]any{
 						"role":    "assistant",
-						"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"inline:sec-1","evidence":"updated draft","counterexample_or_impact":""}]}`,
+						"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"rollback covered","source_ref":"inline:sec-1"}],"stage1_plan_checks":[{"requirement":"Include rollback steps","status":"IMPLEMENTED","evidence":"inline:sec-1"}],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"inline:sec-1","evidence":"updated draft","counterexample_or_impact":""}]}`,
 					}}},
 				})
 				return
@@ -203,19 +221,36 @@ func TestMCPEndToEndDesignPlanAndCodeDeliveryOverStdio(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"FAIL","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"inline:sec-1","evidence":"missing rollback","counterexample_or_impact":"cannot recover"}]}`,
+					"content": `{"verdict":"FAIL","derived_invariants":[{"id":"INV-1","description":"rollback required","source_ref":"inline:sec-1"}],"stage1_plan_checks":[{"requirement":"Include rollback steps","status":"MISSING","evidence":"inline:sec-1"}],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"inline:sec-1","evidence":"missing rollback","counterexample_or_impact":"cannot recover"}]}`,
 				}}},
 			})
 			return
 		}
 
-		// Code delivery flow: round 1 NEEDS_HOST_EVIDENCE, round 2 PASS with host_command_outputs
+		// Code delivery flow: round 1 inspects main.go then requests host cmd -> NEEDS_HOST_EVIDENCE;
+		// round 2 receives host_command_outputs -> PASS via grounded host-only continuation.
 		n := callNum.Add(1)
 		if n == 1 {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":   "call_read_main",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "read_file",
+							"arguments": `{"path":"main.go","start_line":1,"end_line":10}`,
+						},
+					}},
+				}}},
+			})
+			return
+		}
+		if n == 2 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":["go test ./..."],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+					"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"tests required","source_ref":"main.go:1"}],"stage1_plan_checks":[{"requirement":"Verify code","status":"IMPLEMENTED","evidence":"main.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":["go test ./..."]},"stage3_security_invariants":{},"findings":[]}`,
 				}}},
 			})
 			return
@@ -223,7 +258,7 @@ func TestMCPEndToEndDesignPlanAndCodeDeliveryOverStdio(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{"message": map[string]any{
 				"role":    "assistant",
-				"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+				"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"tests pass","source_ref":"main.go:1"}],"stage1_plan_checks":[{"requirement":"Verify code","status":"IMPLEMENTED","evidence":"main.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
 			}}},
 		})
 	}))

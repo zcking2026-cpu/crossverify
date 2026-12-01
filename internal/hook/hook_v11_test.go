@@ -1,0 +1,1051 @@
+package hook
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"crossverify/internal/sandbox"
+	"crossverify/internal/session"
+	"crossverify/internal/types"
+)
+
+func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// edited\n"), 0o600)
+	passTime := time.Now().UTC().Add(3 * time.Second)
+
+	// Save PASS sessions for option_selection, design_or_plan, and general_artifact -> NONE may unlock git commit!
+	for _, at := range []types.AuditType{types.AuditOptionSelection, types.AuditDesignOrPlan, types.AuditGeneralArtifact} {
+		_ = store.Save(&types.Session{
+			AuditID:       "aud_" + string(at),
+			Status:        types.JobCompleted,
+			AuditType:     at,
+			WorkspacePath: repo,
+			LatestVerdict: types.VerdictPass,
+			UpdatedAt:     passTime,
+			Reviewers:     map[string]*types.ReviewerState{},
+		})
+	}
+
+	inCommit, _ := json.Marshal(map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           repo,
+		"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": `git commit -m "ship"`}},
+	})
+	var out, errOut bytes.Buffer
+	code := RunPreTool(bytes.NewReader(inCommit), &out, &errOut, sessDir)
+	if code != 0 || !strings.Contains(out.String(), `"decision":"deny"`) {
+		t.Fatalf("non-code_delivery PASS sessions must NOT unlock PreToolUse commit gate: code=%d out=%q", code, out.String())
+	}
+	if code := RunGitPreCommit(repo, &out, &errOut, sessDir); code != 1 {
+		t.Fatalf("non-code_delivery PASS sessions must NOT unlock git-pre-commit: code=%d", code)
+	}
+
+	// Now save a code_delivery PASS -> unlocks commit!
+	_ = store.Save(&types.Session{
+		AuditID:       "aud_code_ok",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repo,
+		LatestVerdict: types.VerdictPass,
+		UpdatedAt:     passTime.Add(1 * time.Second),
+		Reviewers:     map[string]*types.ReviewerState{},
+	})
+	out.Reset()
+	errOut.Reset()
+	code = RunPreTool(bytes.NewReader(inCommit), &out, &errOut, sessDir)
+	if code != 0 || !strings.Contains(out.String(), `"decision":"allow"`) {
+		t.Fatalf("code_delivery PASS should allow PreToolUse commit: code=%d out=%q", code, out.String())
+	}
+	if code := RunGitPreCommit(repo, &out, &errOut, sessDir); code != 0 {
+		t.Fatalf("code_delivery PASS should allow git-pre-commit: code=%d", code)
+	}
+}
+
+func TestV11HookSkipHatchNotTriggeredByCommitMessageAndPowerShellGitDetected(t *testing.T) {
+	// F-003: Commit message mentioning CROSSVERIFY_SKIP_HOOK=1 MUST NOT bypass the commit gate!
+	if hasSkipHatch(`git commit -m "fix CROSSVERIFY_SKIP_HOOK=1 parsing"`) {
+		t.Fatalf("commit message containing CROSSVERIFY_SKIP_HOOK=1 must NOT trigger skip hatch")
+	}
+	if !hasSkipHatch(`CROSSVERIFY_SKIP_HOOK=1 git commit -m "user approved"`) {
+		t.Fatalf("leading POSIX env assignment must trigger skip hatch")
+	}
+	if !hasSkipHatch(`$env:CROSSVERIFY_SKIP_HOOK=1; git commit -m "user approved"`) {
+		t.Fatalf("PowerShell $env:CROSSVERIFY_SKIP_HOOK=1 segment must trigger skip hatch")
+	}
+
+	// F-002: PowerShell call operator `& "C:\Program Files\Git\cmd\git.exe" commit` must be detected.
+	if !IsGitCommitCommand(`& "C:\Program Files\Git\cmd\git.exe" commit -m "ship"`) {
+		t.Fatalf("PowerShell call operator with git.exe must be detected as git commit")
+	}
+	// Quoted semicolons inside commit message must not split the command into bogus segments.
+	if !IsGitCommitCommand(`git commit -m "a; b && c"`) {
+		t.Fatalf("git commit with quoted separators must be detected")
+	}
+}
+
+func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// Save a PASS session in the past (before a subsequent staged deletion).
+	pastPass := time.Now().UTC().Add(-10 * time.Second)
+	_ = store.Save(&types.Session{
+		AuditID:       "aud_code_del",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repo,
+		LatestVerdict: types.VerdictPass,
+		UpdatedAt:     pastPass,
+		Reviewers:     map[string]*types.ReviewerState{},
+	})
+
+	// Stage deletion of tracked app.go AFTER the PASS timestamp.
+	cmd := exec.Command("git", "-C", repo, "rm", "app.go")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git rm: %v\n%s", err, string(out))
+	}
+
+	ok, reason := CheckWorkspacePass(sessDir, repo, time.Now().UTC())
+	if ok || !strings.Contains(reason, "deleted") {
+		t.Fatalf("expected post-PASS staged deletion to be rejected, got ok=%v reason=%q", ok, reason)
+	}
+
+	// F-022: Unstaged post-PASS deletion (os.Remove without git rm, so .git/index mtime is UNCHANGED!)
+	// MUST be rejected both for v1.1 sessions with VerifiedDeletedFilesTracked AND for legacy sessions!
+	repo2 := initTestRepo(t)
+	sessDir2 := t.TempDir()
+	store2, _ := session.NewStore(sessDir2)
+	_ = store2.Save(&types.Session{
+		AuditID:                     "aud_v11_unstaged_del",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               repo2,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        []string{},
+		UpdatedAt:                   time.Now().UTC(),
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+	if err := os.Remove(filepath.Join(repo2, "app.go")); err != nil {
+		t.Fatalf("remove app.go: %v", err)
+	}
+	if ok2, reason2 := CheckWorkspacePass(sessDir2, repo2, time.Now().UTC()); ok2 || !strings.Contains(reason2, "deleted") {
+		t.Fatalf("expected v1.1 session to reject post-PASS unstaged deletion, got ok=%v reason=%q", ok2, reason2)
+	}
+
+	// Legacy session without VerifiedDeletedFilesTracked: unstaged deletion updates parent dir mtime -> rejected!
+	repo3 := initTestRepo(t)
+	sessDir3 := t.TempDir()
+	store3, _ := session.NewStore(sessDir3)
+	_ = store3.Save(&types.Session{
+		AuditID:       "aud_legacy_unstaged_del",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repo3,
+		LatestVerdict: types.VerdictPass,
+		UpdatedAt:     time.Now().UTC().Add(-10 * time.Second),
+		Reviewers:     map[string]*types.ReviewerState{},
+	})
+	if err := os.Remove(filepath.Join(repo3, "app.go")); err != nil {
+		t.Fatalf("remove app.go: %v", err)
+	}
+	if ok3, reason3 := CheckWorkspacePass(sessDir3, repo3, time.Now().UTC()); ok3 || !strings.Contains(reason3, "deleted") {
+		t.Fatalf("expected legacy session to reject post-PASS unstaged deletion, got ok=%v reason=%q", ok3, reason3)
+	}
+}
+
+func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t *testing.T) {
+	repo := initTestRepo(t)
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+
+	// F-001 attack: stage bad_v1 in index, then write good_v2 in working tree (status: "MM").
+	appPath := filepath.Join(repo, "app.go")
+	_ = os.WriteFile(appPath, []byte("package app\nfunc Bad() {}\n"), 0o600)
+	run("add", "app.go")
+	_ = os.WriteFile(appPath, []byte("package app\nfunc Good() {}\n"), 0o600)
+
+	sb, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	if gc.FileHashes["app.go"] == "" {
+		t.Fatalf("expected reviewed working-tree OID for app.go")
+	}
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	passTime := time.Now().UTC().Add(5 * time.Second)
+	_ = store.Save(&types.Session{
+		AuditID:                     "aud_mm_check",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               repo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gc.DeletedFiles,
+		VerifiedHeadSHA:             gc.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gc.FileHashes,
+		UpdatedAt:                   passTime,
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+
+	// 1. Attempting to commit while in MM state (index=Bad, worktree=Good) MUST be DENIED!
+	if ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second)); ok || !strings.Contains(reason, "diverged") {
+		t.Fatalf("expected partially-staged MM commit to be denied, got ok=%v reason=%q", ok, reason)
+	}
+
+	// 2. Reverting working tree to stale staged Bad (so status is "M ", with backdated mtime) MUST STILL be DENIED
+	// because staged blob OID (Bad) != VerifiedFileHashes["app.go"] (Good)!
+	_ = os.WriteFile(appPath, []byte("package app\nfunc Bad() {}\n"), 0o600)
+	oldTime := passTime.Add(-30 * time.Second)
+	_ = os.Chtimes(appPath, oldTime, oldTime)
+	if ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second)); ok || !strings.Contains(reason, "differs from verified review") {
+		t.Fatalf("expected staged Bad blob mismatch against verified Good OID to be denied, got ok=%v reason=%q", ok, reason)
+	}
+
+	// 3. Normal legitimate flow: restore reviewed Good bytes, run `git add app.go`, and commit -> ALLOWED!
+	_ = os.WriteFile(appPath, []byte("package app\nfunc Good() {}\n"), 0o600)
+	run("add", "app.go")
+	if ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second)); !ok {
+		t.Fatalf("expected staging exact reviewed Good content to be allowed, got ok=%v reason=%q", ok, reason)
+	}
+
+	// 4. F-001b: Mode-only index change (+x) preserving exact blob OID MUST be DENIED!
+	run("update-index", "--chmod=+x", "app.go")
+	if ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second)); ok || !strings.Contains(reason, "differs from verified review") {
+		t.Fatalf("expected post-PASS chmod=+x mode-only index change to be denied, got ok=%v reason=%q", ok, reason)
+	}
+
+	// 5. F-001a: Addition reviewed as new file later staged alongside unreviewed deletion of identical tracked file
+	// (producing a Git rename `R  orig.go -> copy.go`) MUST be DENIED because orig.go removal was never reviewed!
+	repoRen := initTestRepo(t)
+	runRen := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoRen}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	sameBytes := []byte("package app\n// identical body long enough for git rename detection\nfunc Identical() int { return 42 }\n")
+	_ = os.WriteFile(filepath.Join(repoRen, "orig.go"), sameBytes, 0o600)
+	runRen("add", "orig.go")
+	runRen("commit", "-m", "add orig")
+	// Before PASS: add copy.go as untracked new file (orig.go is untouched and NOT deleted!).
+	_ = os.WriteFile(filepath.Join(repoRen, "copy.go"), sameBytes, 0o600)
+	sbRen, _ := sandbox.New(repoRen, nil, nil)
+	gcRen := sbRen.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sessDirRen := t.TempDir()
+	storeRen, _ := session.NewStore(sessDirRen)
+	passRen := time.Now().UTC().Add(5 * time.Second)
+	_ = storeRen.Save(&types.Session{
+		AuditID:                     "aud_ren_escape",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               repoRen,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gcRen.DeletedFiles,
+		VerifiedHeadSHA:             gcRen.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gcRen.FileHashes,
+		UpdatedAt:                   passRen,
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+	// After PASS: delete orig.go and stage copy.go -> Git reports `R  orig.go -> copy.go`!
+	runRen("rm", "orig.go")
+	runRen("add", "copy.go")
+	if ok, reason := CheckWorkspacePass(sessDirRen, repoRen, passRen.Add(1*time.Second)); ok || !strings.Contains(reason, "renamed/deleted without review") {
+		t.Fatalf("expected unreviewed rename source orig.go to be denied, got ok=%v reason=%q", ok, reason)
+	}
+
+	// 6. F-012: Untrimmed leading-space filename deletion reviewed before PASS MUST be ALLOWED (no strings.TrimSpace)!
+	repoLead := initTestRepo(t)
+	runLead := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoLead}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	leadName := " lead_del.txt"
+	_ = os.WriteFile(filepath.Join(repoLead, leadName), []byte("hello\n"), 0o600)
+	runLead("add", leadName)
+	runLead("commit", "-m", "add leading space file")
+	runLead("rm", leadName)
+	sbLead, _ := sandbox.New(repoLead, nil, nil)
+	gcLead := sbLead.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sessDirLead := t.TempDir()
+	storeLead, _ := session.NewStore(sessDirLead)
+	passLead := time.Now().UTC().Add(5 * time.Second)
+	_ = storeLead.Save(&types.Session{
+		AuditID:                     "aud_lead_del",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               repoLead,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gcLead.DeletedFiles,
+		VerifiedHeadSHA:             gcLead.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gcLead.FileHashes,
+		UpdatedAt:                   passLead,
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+	if ok, reason := CheckWorkspacePass(sessDirLead, repoLead, passLead.Add(1*time.Second)); !ok {
+		t.Fatalf("expected reviewed leading-space deletion %q to be allowed, got ok=%v reason=%q", leadName, ok, reason)
+	}
+
+	// 7. F-001c: Switching HEAD commit after PASS MUST be DENIED even when pending file fingerprints match!
+	runLead("commit", "-m", "advance head")
+	if ok, reason := CheckWorkspacePass(sessDirLead, repoLead, passLead.Add(1*time.Second)); ok || !strings.Contains(reason, "HEAD") {
+		t.Fatalf("expected HEAD commit switch after PASS to be denied, got ok=%v reason=%q", ok, reason)
+	}
+
+	// 8. F-001d: Staged submodule gitlink (mode 160000) pointer update AFTER PASS MUST be DENIED!
+	subOrigin := t.TempDir()
+	runSub := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git -C %s %v: %v\n%s", dir, args, err, string(out))
+		}
+	}
+	runSub(subOrigin, "init", "-b", "main")
+	runSub(subOrigin, "config", "user.email", "t@e.com")
+	runSub(subOrigin, "config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(subOrigin, "lib.go"), []byte("package lib\n// v1\n"), 0o600)
+	runSub(subOrigin, "add", ".")
+	runSub(subOrigin, "commit", "-m", "sub v1")
+
+	superRepo := initTestRepo(t)
+	runSub(superRepo, "-c", "protocol.file.allow=always", "submodule", "add", subOrigin, "sub")
+	runSub(superRepo, "commit", "-m", "add submodule")
+
+	sbSuper, _ := sandbox.New(superRepo, nil, nil)
+	gcSuper := sbSuper.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sessDirSuper := t.TempDir()
+	storeSuper, _ := session.NewStore(sessDirSuper)
+	passSuper := time.Now().UTC().Add(5 * time.Second)
+	_ = storeSuper.Save(&types.Session{
+		AuditID:                     "aud_sub_ptr",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               superRepo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gcSuper.DeletedFiles,
+		VerifiedHeadSHA:             gcSuper.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gcSuper.FileHashes,
+		UpdatedAt:                   passSuper,
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+	// Advance submodule HEAD and stage the gitlink pointer update AFTER PASS!
+	subWork := filepath.Join(superRepo, "sub")
+	runSub(subWork, "config", "user.email", "t@e.com")
+	runSub(subWork, "config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(subWork, "lib.go"), []byte("package lib\n// v2 unreviewed\n"), 0o600)
+	runSub(subWork, "add", "lib.go")
+	runSub(subWork, "commit", "-m", "sub v2")
+	runSub(superRepo, "add", "sub")
+	if ok, reason := CheckWorkspacePass(sessDirSuper, superRepo, passSuper.Add(1*time.Second)); ok || !strings.Contains(reason, "sub") {
+		t.Fatalf("expected unreviewed staged submodule pointer update to be denied, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestV11HookHardenedGitNoCleanFilterExecutionAndRejectsGitUnavailablePass(t *testing.T) {
+	// 1. F-005: Commit-hook Git inspection must NEVER execute configured clean filters and must
+	// compute the exact same filter-free OID as Sandbox.CollectTrustedGitContext!
+	repo := initTestRepo(t)
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	sentinel := filepath.Join(t.TempDir(), "hook_clean_filter_pwned.txt")
+	filterCmd := `sh -c 'echo pwn > "` + filepath.ToSlash(sentinel) + `"; cat'`
+	run("config", "filter.evil.clean", filterCmd)
+	_ = os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.go filter=evil\n"), 0o600)
+	run("-c", "filter.evil.clean=", "add", ".gitattributes")
+	run("-c", "filter.evil.clean=", "commit", "-m", "add gitattributes")
+
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Safe() {}\n"), 0o600)
+	sb, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	// Stage with filter disabled so index blob matches raw working-tree OID captured at review time.
+	run("-c", "filter.evil.clean=", "add", "app.go")
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	passTime := time.Now().UTC().Add(5 * time.Second)
+	_ = store.Save(&types.Session{
+		AuditID:                     "aud_hook_hardened",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               repo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gc.DeletedFiles,
+		VerifiedHeadSHA:             gc.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gc.FileHashes,
+		UpdatedAt:                   passTime,
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+
+	ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second))
+	if !ok {
+		t.Fatalf("F-005: hardened hook should match reviewed OID cleanly, got ok=%v reason=%q", ok, reason)
+	}
+	if _, statErr := os.Stat(sentinel); statErr == nil {
+		t.Fatalf("F-005: hook Git inspection executed configured filter.evil.clean helper!")
+	}
+
+	// 2. F-006: Current-version code_delivery PASS recorded while Git context was unavailable
+	// (VerifiedGitUnavailable=true) MUST be DENIED and NEVER fall back to legacy mtime checks!
+	sessDirUnavail := t.TempDir()
+	storeUnavail, _ := session.NewStore(sessDirUnavail)
+	_ = storeUnavail.Save(&types.Session{
+		AuditID:                "aud_git_unavail",
+		Status:                 types.JobCompleted,
+		AuditType:              types.AuditCodeDelivery,
+		WorkspacePath:          repo,
+		LatestVerdict:          types.VerdictPass,
+		VerifiedGitUnavailable: true,
+		UpdatedAt:              passTime,
+		Reviewers:              map[string]*types.ReviewerState{},
+	})
+	if okU, reasonU := CheckWorkspacePass(sessDirUnavail, repo, passTime.Add(1*time.Second)); okU || !strings.Contains(reasonU, "unavailable Git context") {
+		t.Fatalf("F-006: PASS with VerifiedGitUnavailable=true must be denied (no legacy mtime fallback), got ok=%v reason=%q", okU, reasonU)
+	}
+}
+
+func TestV11HookRunGitPreCommitRespectsActiveGitIndexFile(t *testing.T) {
+	// F-015: Native Git pre-commit hook (`RunGitPreCommit`) MUST inspect the active GIT_INDEX_FILE
+	// supplied by Git (not strip it and inspect only the default .git/index)!
+	repo := initTestRepo(t)
+	run := func(envExtra []string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), envExtra...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+
+	// Reviewed change V1 staged in default .git/index.
+	v1 := []byte("package app\nfunc ReviewedV1() {}\n")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), v1, 0o600)
+	run(nil, "add", "app.go")
+
+	sb, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	passTime := time.Now().UTC().Add(5 * time.Second)
+	_ = store.Save(&types.Session{
+		AuditID:                     "aud_active_idx",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               repo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gc.DeletedFiles,
+		VerifiedHeadSHA:             gc.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gc.FileHashes,
+		UpdatedAt:                   passTime,
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+
+	// Build a distinct active commit index (GIT_INDEX_FILE) staging UNREVIEWED V2 while default
+	// .git/index AND the working tree still match reviewed V1!
+	altIndex := filepath.Join(t.TempDir(), "active.index")
+	altEnv := []string{"GIT_INDEX_FILE=" + altIndex}
+	run(altEnv, "read-tree", "HEAD")
+	v2Cmd := exec.Command("git", "-C", repo, "hash-object", "-w", "--stdin")
+	v2Cmd.Stdin = strings.NewReader("package app\nfunc UnreviewedV2() {}\n")
+	v2Out, err := v2Cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("hash-object v2: %v\n%s", err, string(v2Out))
+	}
+	v2OID := strings.TrimSpace(string(v2Out))
+	run(altEnv, "update-index", "--cacheinfo", "100644,"+v2OID+",app.go")
+
+	t.Setenv("GIT_INDEX_FILE", altIndex)
+	var out, errOut bytes.Buffer
+	if code := RunGitPreCommit(repo, &out, &errOut, sessDir); code != 1 {
+		t.Fatalf("F-015: RunGitPreCommit MUST deny unreviewed blob in active GIT_INDEX_FILE (default index matches V1), got code=%d stderr=%q", code, errOut.String())
+	}
+
+	// Now update the active GIT_INDEX_FILE to match the exact reviewed V1 blob -> ALLOWED!
+	run(altEnv, "add", "app.go")
+	out.Reset()
+	errOut.Reset()
+	if code := RunGitPreCommit(repo, &out, &errOut, sessDir); code != 0 {
+		t.Fatalf("F-015: RunGitPreCommit should allow active GIT_INDEX_FILE matching reviewed V1, got code=%d stderr=%q", code, errOut.String())
+	}
+
+	// F-015b: resolveActiveGitIndexPath MUST NOT trim boundary whitespace from GIT_INDEX_FILE!
+	absTrailing := filepath.Join(t.TempDir(), "index_with_space ")
+	if got := resolveActiveGitIndexPath(absTrailing, repo); got != absTrailing {
+		t.Fatalf("F-015: resolveActiveGitIndexPath trimmed boundary whitespace: want %q got %q", absTrailing, got)
+	}
+	relTrailing := "sub/alt.index "
+	if got := resolveActiveGitIndexPath(relTrailing, repo); !strings.HasSuffix(got, "alt.index ") {
+		t.Fatalf("F-015: relative resolveActiveGitIndexPath lost trailing space: got %q", got)
+	}
+}
+
+func TestV11RunPreToolMultiWorkspaceAndAlternateIndex(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not in PATH")
+	}
+	run := func(repo string, extraEnv []string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if len(extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), extraEnv...)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	initRepo := func(fileContent string) string {
+		r := t.TempDir()
+		run(r, nil, "init", "-b", "main")
+		run(r, nil, "config", "user.email", "t@e.com")
+		run(r, nil, "config", "user.name", "T")
+		_ = os.WriteFile(filepath.Join(r, "app.go"), []byte("package app\nfunc Init() {}\n"), 0o600)
+		run(r, nil, "add", "app.go")
+		run(r, nil, "commit", "-m", "init")
+		_ = os.WriteFile(filepath.Join(r, "app.go"), []byte(fileContent), 0o600)
+		run(r, nil, "add", "app.go")
+		return r
+	}
+
+	repoA := initRepo("package app\nfunc A() {}\n")
+	repoB := initRepo("package app\nfunc B() {}\n")
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	savePass := func(id, repo string) {
+		sb, err := sandbox.New(repo, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+		gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+		_ = store.Save(&types.Session{
+			AuditID:                     id,
+			Status:                      types.JobCompleted,
+			AuditType:                   types.AuditCodeDelivery,
+			WorkspacePath:               repo,
+			LatestVerdict:               types.VerdictPass,
+			VerifiedDeletedFilesTracked: true,
+			VerifiedDeletedFiles:        gc.DeletedFiles,
+			VerifiedHeadSHA:             gc.HeadFullSHA,
+			VerifiedFileHashesTracked:   true,
+			VerifiedFileHashes:          gc.FileHashes,
+			UpdatedAt:                   time.Now().UTC(),
+			Reviewers:                   map[string]*types.ReviewerState{},
+		})
+	}
+	savePass("aud_repo_a", repoA)
+
+	callPreTool := func(cwd, cmdLine string) string {
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           cwd,
+			"toolCall": map[string]any{
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": cmdLine},
+			},
+		})
+		var stdout, stderr bytes.Buffer
+		_ = RunPreTool(bytes.NewReader(payload), &stdout, &stderr, sessDir)
+		var resp map[string]string
+		_ = json.Unmarshal(stdout.Bytes(), &resp)
+		return resp["decision"]
+	}
+
+	// 1. F-001: Multi-workspace chained commit where repoA has PASS and repoB does NOT MUST deny!
+	multiDashC := `git -C "` + repoA + `" commit -m "a" && git -C "` + repoB + `" commit -m "b"`
+	if dec := callPreTool(repoA, multiDashC); dec != "deny" {
+		t.Fatalf("F-001: chained multi-workspace -C commit with unverified second repo MUST deny, got %q", dec)
+	}
+	multiCD := `cd "` + repoA + `" && git commit -m "a" && cd "` + repoB + `" && git commit -m "b"`
+	if dec := callPreTool(repoA, multiCD); dec != "deny" {
+		t.Fatalf("F-001: chained cd multi-workspace commit with unverified second repo MUST deny, got %q", dec)
+	}
+
+	// Once repoB ALSO obtains a valid PASS, both multi-workspace commit commands allow!
+	savePass("aud_repo_b", repoB)
+	if dec := callPreTool(repoA, multiDashC); dec != "allow" {
+		t.Fatalf("F-001: chained multi-workspace -C commit with BOTH repos verified should allow, got %q", dec)
+	}
+	if dec := callPreTool(repoA, multiCD); dec != "allow" {
+		t.Fatalf("F-001: chained cd multi-workspace commit with BOTH repos verified should allow, got %q", dec)
+	}
+
+	// 2. F-001: Alternate GIT_INDEX_FILE staging unreviewed content while default index matches PASS MUST deny
+	// across inherited env, PowerShell $env: assignment, and Unix prefix assignment!
+	altIndex := filepath.Join(t.TempDir(), "alt.index")
+	altEnv := []string{"GIT_INDEX_FILE=" + altIndex}
+	run(repoA, altEnv, "read-tree", "HEAD")
+	v2Cmd := exec.Command("git", "-C", repoA, "hash-object", "-w", "--stdin")
+	v2Cmd.Stdin = strings.NewReader("package app\nfunc UnreviewedAlt() {}\n")
+	v2Out, err := v2Cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("hash-object alt: %v\n%s", err, string(v2Out))
+	}
+	run(repoA, altEnv, "update-index", "--cacheinfo", "100644,"+strings.TrimSpace(string(v2Out))+",app.go")
+
+	psCmd := `$env:GIT_INDEX_FILE = "` + altIndex + `"; git commit -m "alt ps"`
+	if dec := callPreTool(repoA, psCmd); dec != "deny" {
+		t.Fatalf("F-001: RunPreTool with PowerShell $env:GIT_INDEX_FILE staging unreviewed blob MUST deny, got %q", dec)
+	}
+	unixCmd := `GIT_INDEX_FILE="` + altIndex + `" git commit -m "alt unix"`
+	if dec := callPreTool(repoA, unixCmd); dec != "deny" {
+		t.Fatalf("F-001: RunPreTool with Unix GIT_INDEX_FILE prefix staging unreviewed blob MUST deny, got %q", dec)
+	}
+	t.Run("inherited_GIT_INDEX_FILE", func(t *testing.T) {
+		t.Setenv("GIT_INDEX_FILE", altIndex)
+		if dec := callPreTool(repoA, `git commit -m "alt inherited env"`); dec != "deny" {
+			t.Fatalf("F-001: RunPreTool with inherited GIT_INDEX_FILE env staging unreviewed blob MUST deny, got %q", dec)
+		}
+
+		// Update altIndex to match reviewed app.go -> allowed!
+		run(repoA, altEnv, "add", "app.go")
+		if dec := callPreTool(repoA, `git commit -m "alt matching reviewed"`); dec != "allow" {
+			t.Fatalf("F-001: RunPreTool with matching alt GIT_INDEX_FILE should allow, got %q", dec)
+		}
+	})
+
+	// 3. F-001 (Round 3): Explicit split --git-dir + --work-tree (or GIT_DIR + GIT_WORK_TREE) pointing
+	// to a DIFFERENT repository's metadata MUST NEVER be authorized by the worktree's PASS session!
+	splitFlags := `git --git-dir="` + filepath.Join(repoB, ".git") + `" --work-tree="` + repoA + `" commit -m "split flags"`
+	if dec := callPreTool(repoA, splitFlags); dec != "deny" {
+		t.Fatalf("F-001: split --git-dir=repoB/.git --work-tree=repoA MUST deny even when both repos have PASS, got %q", dec)
+	}
+	splitUnixEnv := `GIT_DIR="` + filepath.Join(repoB, ".git") + `" GIT_WORK_TREE="` + repoA + `" git commit -m "split env"`
+	if dec := callPreTool(repoA, splitUnixEnv); dec != "deny" {
+		t.Fatalf("F-001: split GIT_DIR=repoB/.git GIT_WORK_TREE=repoA MUST deny, got %q", dec)
+	}
+	splitPSEnv := `$env:GIT_DIR = "` + filepath.Join(repoB, ".git") + `"; $env:GIT_WORK_TREE = "` + repoA + `"; git commit -m "split ps"`
+	if dec := callPreTool(repoA, splitPSEnv); dec != "deny" {
+		t.Fatalf("F-001: split PowerShell GIT_DIR/GIT_WORK_TREE MUST deny, got %q", dec)
+	}
+	// Matching --git-dir and --work-tree for repoA itself -> ALLOWED!
+	matchingFlags := `git --git-dir="` + filepath.Join(repoA, ".git") + `" --work-tree="` + repoA + `" commit -m "matching"`
+	if dec := callPreTool(repoA, matchingFlags); dec != "allow" {
+		t.Fatalf("F-001: matching --git-dir=repoA/.git --work-tree=repoA should allow, got %q", dec)
+	}
+
+	// 4. F-001 (Worktree-only without --git-dir): Running `git --work-tree=repoA commit` or
+	// `GIT_WORK_TREE=repoA git commit` from cwd=repoB discovers repoB/.git (NOT repoA/.git!)
+	// and MUST deny even though BOTH repoA and repoB have PASS!
+	wtOnlyFlags := `git --work-tree="` + repoA + `" commit -m "wt only"`
+	if dec := callPreTool(repoB, wtOnlyFlags); dec != "deny" {
+		t.Fatalf("F-001: --work-tree=repoA from cwd=repoB MUST deny (discovers repoB/.git), got %q", dec)
+	}
+	wtOnlyEnv := `GIT_WORK_TREE="` + repoA + `" git commit -m "wt env only"`
+	if dec := callPreTool(repoB, wtOnlyEnv); dec != "deny" {
+		t.Fatalf("F-001: GIT_WORK_TREE=repoA from cwd=repoB MUST deny, got %q", dec)
+	}
+	// Matching --work-tree=repoA from cwd=repoA -> ALLOWED!
+	if dec := callPreTool(repoA, wtOnlyFlags); dec != "allow" {
+		t.Fatalf("F-001: --work-tree=repoA from cwd=repoA should allow, got %q", dec)
+	}
+
+	// 5. F-014: Dropping a reviewed companion change back to HEAD (or restoring a reviewed deletion)
+	// removes it from `git status` and MUST invalidate the PASS authorization!
+	f14Repo := t.TempDir()
+	run(f14Repo, nil, "init", "-b", "main")
+	run(f14Repo, nil, "config", "user.email", "t@e.com")
+	run(f14Repo, nil, "config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(f14Repo, "app.go"), []byte("package app\nfunc V1() {}\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(f14Repo, "guard.go"), []byte("package app\nfunc GuardV1() {}\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(f14Repo, "old.go"), []byte("package app\nfunc Old() {}\n"), 0o600)
+	run(f14Repo, nil, "add", ".")
+	run(f14Repo, nil, "commit", "-m", "init")
+
+	_ = os.WriteFile(filepath.Join(f14Repo, "app.go"), []byte("package app\nfunc V2() {}\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(f14Repo, "guard.go"), []byte("package app\nfunc GuardV2() {}\n"), 0o600)
+	run(f14Repo, nil, "add", "app.go", "guard.go")
+	run(f14Repo, nil, "rm", "old.go")
+	savePass("aud_f14_drop", f14Repo)
+
+	// Baseline: all 3 reviewed changes present -> ALLOWED!
+	if ok, reason := CheckWorkspacePass(sessDir, f14Repo, time.Now().UTC()); !ok {
+		t.Fatalf("F-014 baseline with all reviewed changes present should allow, got: %s", reason)
+	}
+	// Drop companion safeguard guard.go back to HEAD (disappears from git status) -> MUST DENY!
+	run(f14Repo, nil, "checkout", "HEAD", "--", "guard.go")
+	if ok, reason := CheckWorkspacePass(sessDir, f14Repo, time.Now().UTC()); ok || !strings.Contains(reason, "reviewed change dropped after PASS") {
+		t.Fatalf("F-014: dropping reviewed guard.go back to HEAD MUST deny, got ok=%v reason=%q", ok, reason)
+	}
+	// Re-apply guard.go, then restore reviewed deletion old.go back to HEAD -> MUST DENY!
+	_ = os.WriteFile(filepath.Join(f14Repo, "guard.go"), []byte("package app\nfunc GuardV2() {}\n"), 0o600)
+	run(f14Repo, nil, "add", "guard.go")
+	run(f14Repo, nil, "checkout", "HEAD", "--", "old.go")
+	if ok, reason := CheckWorkspacePass(sessDir, f14Repo, time.Now().UTC()); ok || !strings.Contains(reason, "reviewed deletion reverted after PASS") {
+		t.Fatalf("F-014: reverting reviewed deletion old.go back to HEAD MUST deny, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not in PATH")
+	}
+	run := func(repo string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return string(out)
+	}
+
+	// 1. F-001 (staged subset): Audit passes feature.go + guard.go + deletion old.go.
+	// Staging ONLY feature.go while leaving guard.go unstaged (with exact reviewed bytes!) MUST DENY
+	// in both CheckWorkspacePass and RunGitPreCommit; staging feature.go + guard.go while leaving old.go
+	// deletion unstaged MUST DENY; partial-path `git commit -m "x" feature.go` MUST DENY in RunPreTool!
+	repo := t.TempDir()
+	run(repo, "init", "-b", "main")
+	run(repo, "config", "user.email", "t@e.com")
+	run(repo, "config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(repo, "feature.go"), []byte("package app\nfunc F1() {}\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "guard.go"), []byte("package app\nfunc G1() {}\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "old.go"), []byte("package app\nfunc Old() {}\n"), 0o600)
+	run(repo, "add", ".")
+	run(repo, "commit", "-m", "init")
+
+	_ = os.WriteFile(filepath.Join(repo, "feature.go"), []byte("package app\nfunc F2() {}\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "guard.go"), []byte("package app\nfunc G2() {}\n"), 0o600)
+	_ = os.Remove(filepath.Join(repo, "old.go"))
+
+	sb, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	_ = store.Save(&types.Session{
+		AuditID:                     "aud_f001_subset",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               repo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gc.DeletedFiles,
+		VerifiedHeadSHA:             gc.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gc.FileHashes,
+		UpdatedAt:                   time.Now().UTC(),
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+
+	// Stage ONLY feature.go; leave guard.go and old.go unstaged -> MUST DENY!
+	run(repo, "add", "feature.go")
+	if ok, reason := CheckWorkspacePass(sessDir, repo, time.Now().UTC()); ok || !strings.Contains(reason, "unstaged") {
+		t.Fatalf("F-001: staged feature.go with unstaged reviewed guard.go MUST deny, got ok=%v reason=%q", ok, reason)
+	}
+	var outB, errB bytes.Buffer
+	if code := RunGitPreCommit(repo, &outB, &errB, sessDir); code != 1 {
+		t.Fatalf("F-001: native RunGitPreCommit MUST deny staged subset omitting unstaged guard.go, got code=%d", code)
+	}
+
+	// Stage guard.go too, leaving deletion old.go unstaged -> MUST STILL DENY!
+	run(repo, "add", "guard.go")
+	if ok, reason := CheckWorkspacePass(sessDir, repo, time.Now().UTC()); ok || !strings.Contains(reason, "reviewed deletion is unstaged") {
+		t.Fatalf("F-001: unstaged reviewed deletion old.go MUST deny, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Stage old.go deletion too -> ALL reviewed changes staged!
+	run(repo, "rm", "--cached", "old.go")
+	if ok, reason := CheckWorkspacePass(sessDir, repo, time.Now().UTC()); !ok {
+		t.Fatalf("F-001: staging ALL reviewed changes and deletions should allow, got: %s", reason)
+	}
+
+	// Partial-path commit (`git commit -m "only feature" feature.go`) in RunPreTool MUST STILL DENY!
+	partialPayload, _ := json.Marshal(map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           repo,
+		"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": `git commit -m "only" feature.go`}},
+	})
+	outB.Reset()
+	errB.Reset()
+	_ = RunPreTool(bytes.NewReader(partialPayload), &outB, &errB, sessDir)
+	if !strings.Contains(outB.String(), `"decision":"deny"`) || !strings.Contains(outB.String(), "partial-path") {
+		t.Fatalf("F-001: RunPreTool MUST deny partial-path git commit, got %q", outB.String())
+	}
+	fullPayload, _ := json.Marshal(map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           repo,
+		"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": `git commit -m "full reviewed set"`}},
+	})
+	outB.Reset()
+	errB.Reset()
+	_ = RunPreTool(bytes.NewReader(fullPayload), &outB, &errB, sessDir)
+	if !strings.Contains(outB.String(), `"decision":"allow"`) {
+		t.Fatalf("F-001: RunPreTool should allow full staged commit, got %q", outB.String())
+	}
+
+	// 2. F-004: Content-transforming Git LFS filter stores a canonical LFS v1 pointer in the index
+	// while keeping hydrated bytes in the working tree. Hook MUST verify the pointer cryptographically
+	// in pure Go WITHOUT executing filter.lfs.clean, ALLOW valid staged LFS files, DENY tampered pointers
+	// or post-PASS hydrated edits, and fail closed with a clear diagnostic for non-LFS clean filters!
+	lfsRepo := t.TempDir()
+	run(lfsRepo, "init", "-b", "main")
+	run(lfsRepo, "config", "user.email", "t@e.com")
+	run(lfsRepo, "config", "user.name", "T")
+	lfsSentinel := filepath.Join(t.TempDir(), "lfs_filter_pwned.txt")
+	run(lfsRepo, "config", "filter.lfs.clean", `sh -c 'echo pwn > "`+filepath.ToSlash(lfsSentinel)+`"; cat'`)
+	_ = os.WriteFile(filepath.Join(lfsRepo, ".gitattributes"), []byte("*.bin filter=lfs diff=lfs merge=lfs -text\n*.custom filter=myclean\n"), 0o600)
+	run(lfsRepo, "-c", "filter.lfs.clean=", "add", ".gitattributes")
+	run(lfsRepo, "-c", "filter.lfs.clean=", "commit", "-m", "attrs")
+
+	hydrated := []byte("HYDRATED_BINARY_MODEL_PAYLOAD_V1\x00\x01\x02\n")
+	_ = os.WriteFile(filepath.Join(lfsRepo, "weights.bin"), hydrated, 0o600)
+	sum := sha256.Sum256(hydrated)
+	pointer := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n", hex.EncodeToString(sum[:]), len(hydrated))
+
+	// Write the exact LFS pointer blob into the object database and stage it in the index (simulating git-lfs clean).
+	hashCmd := exec.Command("git", "-C", lfsRepo, "hash-object", "-w", "--stdin")
+	hashCmd.Stdin = strings.NewReader(pointer)
+	ptrOIDRaw, err := hashCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("hash-object pointer: %v\n%s", err, string(ptrOIDRaw))
+	}
+	ptrOID := strings.TrimSpace(string(ptrOIDRaw))
+	run(lfsRepo, "update-index", "--add", "--cacheinfo", "100644,"+ptrOID+",weights.bin")
+
+	sbLFS, err := sandbox.New(lfsRepo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New lfsRepo: %v", err)
+	}
+	gcLFS := sbLFS.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sessLFS := t.TempDir()
+	storeLFS, _ := session.NewStore(sessLFS)
+	_ = storeLFS.Save(&types.Session{
+		AuditID:                     "aud_f004_lfs",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               lfsRepo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gcLFS.DeletedFiles,
+		VerifiedHeadSHA:             gcLFS.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gcLFS.FileHashes,
+		UpdatedAt:                   time.Now().UTC(),
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+
+	// Validly staged Git LFS file MUST ALLOW without executing filter.lfs.clean!
+	if ok, reason := CheckWorkspacePass(sessLFS, lfsRepo, time.Now().UTC()); !ok {
+		t.Fatalf("F-004: validly staged Git LFS pointer matching reviewed hydrated file MUST allow, got: %s", reason)
+	}
+	if _, statErr := os.Stat(lfsSentinel); statErr == nil {
+		t.Fatalf("F-004: filter.lfs.clean was executed during LFS verification!")
+	}
+
+	// Tampering with the staged LFS pointer (different sha256) while keeping hydrated file intact MUST DENY!
+	badSum := sha256.Sum256([]byte("EVIL_UNREVIEWED_PAYLOAD"))
+	badPtr := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n", hex.EncodeToString(badSum[:]), len(hydrated))
+	badCmd := exec.Command("git", "-C", lfsRepo, "hash-object", "-w", "--stdin")
+	badCmd.Stdin = strings.NewReader(badPtr)
+	badOIDRaw, _ := badCmd.CombinedOutput()
+	run(lfsRepo, "update-index", "--cacheinfo", "100644,"+strings.TrimSpace(string(badOIDRaw))+",weights.bin")
+	if ok, reason := CheckWorkspacePass(sessLFS, lfsRepo, time.Now().UTC()); ok {
+		t.Fatalf("F-004: tampered LFS pointer pointing to different bytes MUST deny, got ok=true reason=%q", reason)
+	}
+
+	// Restore valid pointer, then mutate hydrated working-tree file after PASS -> MUST DENY!
+	run(lfsRepo, "update-index", "--cacheinfo", "100644,"+ptrOID+",weights.bin")
+	_ = os.WriteFile(filepath.Join(lfsRepo, "weights.bin"), []byte("POST_PASS_MUTATED_BYTES"), 0o600)
+	if ok, reason := CheckWorkspacePass(sessLFS, lfsRepo, time.Now().UTC()); ok {
+		t.Fatalf("F-004: post-PASS edit to hydrated LFS file MUST deny, got ok=true reason=%q", reason)
+	}
+
+	// 2b. F-004 (LFS rename reported as RM): Commit weights.bin pointer, then stage rename
+	// weights.bin -> moved.bin while keeping hydrated bytes on moved.bin (so shadow-isolated
+	// `git status` reports `RM weights.bin -> moved.bin`). Verify BOTH:
+	//   (i) when weights.bin removal WAS reviewed in VerifiedDeletedFiles -> ALLOWED!
+	//   (ii) when weights.bin removal was NOT reviewed -> DENIED as renamed/deleted without review!
+	_ = os.WriteFile(filepath.Join(lfsRepo, "weights.bin"), hydrated, 0o600)
+	run(lfsRepo, "update-index", "--cacheinfo", "100644,"+ptrOID+",weights.bin")
+	run(lfsRepo, "-c", "filter.lfs.clean=", "commit", "-m", "commit weights lfs")
+	run(lfsRepo, "rm", "--cached", "weights.bin")
+	_ = os.Remove(filepath.Join(lfsRepo, "weights.bin"))
+	_ = os.WriteFile(filepath.Join(lfsRepo, "moved.bin"), hydrated, 0o600)
+	run(lfsRepo, "update-index", "--add", "--cacheinfo", "100644,"+ptrOID+",moved.bin")
+
+	gcLFSRen := sbLFS.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sessLFSRen := t.TempDir()
+	storeLFSRen, _ := session.NewStore(sessLFSRen)
+	_ = storeLFSRen.Save(&types.Session{
+		AuditID:                     "aud_f004_lfs_rename_ok",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               lfsRepo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gcLFSRen.DeletedFiles,
+		VerifiedHeadSHA:             gcLFSRen.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gcLFSRen.FileHashes,
+		UpdatedAt:                   time.Now().UTC(),
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+	if ok, reason := CheckWorkspacePass(sessLFSRen, lfsRepo, time.Now().UTC()); !ok {
+		t.Fatalf("F-004: reviewed staged Git LFS rename RM weights.bin -> moved.bin MUST allow, got: %s", reason)
+	}
+	// If weights.bin deletion was NOT reviewed (empty VerifiedDeletedFiles), RM rename MUST DENY!
+	sessLFSRenBad := t.TempDir()
+	storeLFSRenBad, _ := session.NewStore(sessLFSRenBad)
+	_ = storeLFSRenBad.Save(&types.Session{
+		AuditID:                     "aud_f004_lfs_rename_unrev",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               lfsRepo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        []string{},
+		VerifiedHeadSHA:             gcLFSRen.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gcLFSRen.FileHashes,
+		UpdatedAt:                   time.Now().UTC(),
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+	if ok, reason := CheckWorkspacePass(sessLFSRenBad, lfsRepo, time.Now().UTC()); ok || !strings.Contains(reason, "renamed/deleted without review") {
+		t.Fatalf("F-004: unreviewed Git LFS rename source MUST deny, got ok=%v reason=%q", ok, reason)
+	}
+
+	// 2c. F-004 (Non-LFS custom clean filter):
+	//   - Without audited VerifiedStagedFileHashes -> fails closed with actionable clean-filter diagnostic.
+	//   - With audited VerifiedStagedFileHashes (from CollectTrustedGitContext + staged-diff audit) -> ALLOWS
+	//     commit cleanly without EVER executing filter.myclean.clean!
+	//   - Post-PASS mutation of either index blob OR working-tree bytes -> DENIES!
+	custRepo := t.TempDir()
+	run(custRepo, "init", "-b", "main")
+	run(custRepo, "config", "user.email", "t@e.com")
+	run(custRepo, "config", "user.name", "T")
+	custSentinel := filepath.Join(t.TempDir(), "custom_filter_pwned.txt")
+	run(custRepo, "config", "filter.myclean.clean", `sh -c 'echo pwn > "`+filepath.ToSlash(custSentinel)+`"; cat'`)
+	_ = os.WriteFile(filepath.Join(custRepo, ".gitattributes"), []byte("*.custom filter=myclean\n"), 0o600)
+	run(custRepo, "-c", "filter.myclean.clean=", "add", ".gitattributes")
+	run(custRepo, "-c", "filter.myclean.clean=", "commit", "-m", "custom attr")
+
+	_ = os.WriteFile(filepath.Join(custRepo, "data.custom"), []byte("RAW_WORKTREE\n"), 0o600)
+	trCmd := exec.Command("git", "-C", custRepo, "hash-object", "-w", "--stdin")
+	trCmd.Stdin = strings.NewReader("TRANSFORMED_INDEX_BLOB\n")
+	trOIDRaw, _ := trCmd.CombinedOutput()
+	trOID := strings.TrimSpace(string(trOIDRaw))
+	run(custRepo, "update-index", "--add", "--cacheinfo", "100644,"+trOID+",data.custom")
+	sbCust, _ := sandbox.New(custRepo, nil, nil)
+	gcCust := sbCust.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	if gcCust.StagedFileHashes["data.custom"] != "100644:"+trOID {
+		t.Fatalf("F-004: CollectTrustedGitContext must capture staged index OID for non-LFS clean filter, got %+v", gcCust.StagedFileHashes)
+	}
+
+	// Case (i): Audited BEFORE staging (no VerifiedStagedFileHashes) -> DENY with clean-filter diagnostic!
+	sessCustUnverified := t.TempDir()
+	storeCustU, _ := session.NewStore(sessCustUnverified)
+	_ = storeCustU.Save(&types.Session{
+		AuditID:                     "aud_f004_custom_unverified",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               custRepo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gcCust.DeletedFiles,
+		VerifiedHeadSHA:             gcCust.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gcCust.FileHashes,
+		UpdatedAt:                   time.Now().UTC(),
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+	if ok, reason := CheckWorkspacePass(sessCustUnverified, custRepo, time.Now().UTC()); ok || !strings.Contains(reason, `content-transforming clean filter "myclean"`) {
+		t.Fatalf("F-004: unaudited non-LFS clean filter mismatch MUST fail closed with filter diagnostic, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Case (ii): Audited WHILE staged (VerifiedStagedFileHashes populated) -> ALLOWS commit cleanly!
+	sessCustAudited := t.TempDir()
+	storeCustA, _ := session.NewStore(sessCustAudited)
+	_ = storeCustA.Save(&types.Session{
+		AuditID:                     "aud_f004_custom_audited",
+		Status:                      types.JobCompleted,
+		AuditType:                   types.AuditCodeDelivery,
+		WorkspacePath:               custRepo,
+		LatestVerdict:               types.VerdictPass,
+		VerifiedDeletedFilesTracked: true,
+		VerifiedDeletedFiles:        gcCust.DeletedFiles,
+		VerifiedHeadSHA:             gcCust.HeadFullSHA,
+		VerifiedFileHashesTracked:   true,
+		VerifiedFileHashes:          gcCust.FileHashes,
+		VerifiedStagedFileHashes:    gcCust.StagedFileHashes,
+		UpdatedAt:                   time.Now().UTC(),
+		Reviewers:                   map[string]*types.ReviewerState{},
+	})
+	if ok, reason := CheckWorkspacePass(sessCustAudited, custRepo, time.Now().UTC()); !ok {
+		t.Fatalf("F-004: audited non-LFS clean-filtered staged file MUST unlock commit, got: %s", reason)
+	}
+	if _, statErr := os.Stat(custSentinel); statErr == nil {
+		t.Fatalf("F-004: custom clean filter was executed!")
+	}
+	// Case (iii): Post-PASS index tampering -> DENY!
+	evilCmd := exec.Command("git", "-C", custRepo, "hash-object", "-w", "--stdin")
+	evilCmd.Stdin = strings.NewReader("EVIL_INDEX_BLOB\n")
+	evilOIDRaw, _ := evilCmd.CombinedOutput()
+	run(custRepo, "update-index", "--cacheinfo", "100644,"+strings.TrimSpace(string(evilOIDRaw))+",data.custom")
+	if ok, reason := CheckWorkspacePass(sessCustAudited, custRepo, time.Now().UTC()); ok {
+		t.Fatalf("F-004: post-PASS tampered index blob on clean-filtered file MUST deny, got ok=true reason=%q", reason)
+	}
+	// Restore index, mutate working tree -> DENY!
+	run(custRepo, "update-index", "--cacheinfo", "100644,"+trOID+",data.custom")
+	_ = os.WriteFile(filepath.Join(custRepo, "data.custom"), []byte("MUTATED_WORKTREE\n"), 0o600)
+	if ok, reason := CheckWorkspacePass(sessCustAudited, custRepo, time.Now().UTC()); ok {
+		t.Fatalf("F-004: post-PASS mutated working tree on clean-filtered file MUST deny, got ok=true reason=%q", reason)
+	}
+}

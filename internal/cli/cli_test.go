@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,11 +27,36 @@ func TestCLIDoctorTrustAndAuditReverifyFlow(t *testing.T) {
 			})
 			return
 		}
+		if strings.Contains(r.URL.Path, "chat/completions") {
+			body, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(body), `"role":"tool"`) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{
+							map[string]any{
+								"id":       "c1",
+								"type":     "function",
+								"function": map[string]any{"name": "read_file", "arguments": `{"path":".crossverify.yaml"}`},
+							},
+							map[string]any{
+								"id":       "c2",
+								"type":     "function",
+								"function": map[string]any{"name": "run_verify_command", "arguments": `{"command_id":"test"}`},
+							},
+						},
+					}}},
+					"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+				})
+				return
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{"message": map[string]any{
 				"role":    "assistant",
-				"content": `{"verdict":"PASS","summary":"all good","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+				"content": `{"verdict":"PASS","summary":"all good","derived_invariants":[{"id":"INV-1","description":"go toolchain passes","source_ref":".crossverify.yaml:1"}],"stage1_plan_checks":[{"requirement":"Verify feature","status":"IMPLEMENTED","evidence":"inline:verified"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
 			}}},
+			"usage": map[string]any{"prompt_tokens": 150, "completion_tokens": 40, "total_tokens": 190},
 		})
 	}))
 	defer mock.Close()
@@ -102,5 +128,253 @@ func TestCLIDoctorTrustAndAuditReverifyFlow(t *testing.T) {
 	code = Run(context.Background(), []string{"cancel", "--id", auditResp.AuditID}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("cancel failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+}
+
+func TestCLICodeDeliveryNeedsHostEvidenceAndReverifyHostCmdJSON(t *testing.T) {
+	// F-019: CLI-only caller without trusted verify_commands can drive a deferred
+	// NEEDS_HOST_EVIDENCE audit to PASS by supplying --host-cmd-json on reverify!
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodyStr := string(body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(bodyStr, "Adversarial Re-Verification Round") {
+			// Round 2: host supplied passing go test output -> return PASS!
+			if !strings.Contains(bodyStr, "go test ./...") {
+				t.Fatalf("expected reverify prompt to include --host-cmd-json output")
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"host test output verified","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Verify app","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+			return
+		}
+		if !strings.Contains(bodyStr, `"role":"tool"`) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "h1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}}},
+				}}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{
+				"role":    "assistant",
+				"content": `{"verdict":"NEEDS_HOST_EVIDENCE","summary":"need go test","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Verify app","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":["go test ./..."]},"stage3_security_invariants":{},"findings":[]}`,
+			}}},
+		})
+	}))
+	defer mock.Close()
+
+	base := t.TempDir()
+	ws := filepath.Join(base, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	_ = os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Ok() {}\n"), 0o600)
+
+	cfgPath := filepath.Join(base, "config.yaml")
+	cfgYAML := "magpie:\n  base_url: " + mock.URL + "/v1\n  api_key: magpie\nmodels:\n  - alias: codex-gpt\n    family: openai\n    engine: magpie-api\n    model: codex/gpt-5.4\n"
+	_ = os.WriteFile(cfgPath, []byte(cfgYAML), 0o600)
+	t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", filepath.Join(base, "sessions"))
+
+	// Round 1: audit defers to NEEDS_HOST_EVIDENCE.
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{
+		"audit", "--workspace", ws, "--objective", "Verify app", "--caller-family", "google", "--json",
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("audit failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	var r1 types.AuditResponse
+	if err := json.Unmarshal(out.Bytes(), &r1); err != nil || r1.Verdict != types.VerdictNeedsHostEvidence {
+		t.Fatalf("Round 1 want NEEDS_HOST_EVIDENCE, got resp=%+v err=%v", r1, err)
+	}
+
+	// Missing exit_code in --host-cmd-json must fail validation (exit 2).
+	out.Reset()
+	errOut.Reset()
+	badCode := Run(context.Background(), []string{
+		"reverify", "--id", r1.AuditID, "--host-cmd-json", `{"command":"go test ./...","output":"ok"}`,
+	}, strings.NewReader(""), &out, &errOut)
+	if badCode != 2 {
+		t.Fatalf("expected exit 2 for --host-cmd-json missing exit_code, got %d stderr=%q", badCode, errOut.String())
+	}
+
+	// Round 2: supply passing host output via @file JSON -> PASS!
+	hostFile := filepath.Join(base, "host_out.json")
+	_ = os.WriteFile(hostFile, []byte(`[{"command":"go test ./...","exit_code":0,"output":"ok crossverify/app"}]`), 0o600)
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{
+		"reverify", "--id", r1.AuditID, "--response", "ran go test", "--host-cmd-json", "@" + hostFile, "--json",
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("reverify failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	var r2 types.AuditResponse
+	if err := json.Unmarshal(out.Bytes(), &r2); err != nil || r2.Verdict != types.VerdictPass {
+		t.Fatalf("F-019: CLI reverify with --host-cmd-json want PASS, got resp=%+v err=%v", r2, err)
+	}
+}
+
+func TestCLIArtifactFlagPreservesBoundaryWhitespace(t *testing.T) {
+	// F-008: CLI --artifact MUST preserve literal boundary whitespace (" spec.md" != "spec.md")
+	// on both `audit` and `reverify` rather than trimming via splitCSV!
+	var reqCount int
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		w.Header().Set("Content-Type", "application/json")
+		switch reqCount {
+		case 1:
+			// Round 1: reads wrong file "spec.md" instead of requested " spec.md"!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"spec.md"}`}}},
+				}}},
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"read wrong file","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"spec.md:1"}],"stage1_plan_checks":[{"requirement":"check spec","status":"IMPLEMENTED","evidence":"spec.md:1"}],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+		case 3:
+			// Round 2: reads actual requested " spec.md"!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "c3", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":" spec.md"}`}}},
+				}}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"read actual leading-space spec","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":" spec.md:1"}],"stage1_plan_checks":[{"requirement":"check spec","status":"IMPLEMENTED","evidence":" spec.md:1"}],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+		}
+	}))
+	defer mock.Close()
+
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	_ = os.MkdirAll(ws, 0o755)
+	_ = os.WriteFile(filepath.Join(ws, "spec.md"), []byte("# Plain\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(ws, " spec.md"), []byte("# Leading Space\n"), 0o600)
+
+	cfgPath := filepath.Join(base, "config.yaml")
+	cfgYAML := "magpie:\n  base_url: " + mock.URL + "/v1\n  api_key: magpie\nmodels:\n  - alias: codex-gpt\n    family: openai\n    engine: magpie-api\n    model: codex/gpt-5.4\n"
+	_ = os.WriteFile(cfgPath, []byte(cfgYAML), 0o600)
+	t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", filepath.Join(base, "sessions"))
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{
+		"audit", "--workspace", ws, "--type", "design_or_plan", "--artifact", " spec.md",
+		"--objective", "Check leading-space artifact", "--caller-family", "google", "--json",
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("audit failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	var r1 types.AuditResponse
+	if err := json.Unmarshal(out.Bytes(), &r1); err != nil || r1.Verdict != types.VerdictFail {
+		t.Fatalf("F-008: CLI --artifact \" spec.md\" must FAIL when reviewer only reads \"spec.md\", got resp=%+v err=%v", r1, err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{
+		"reverify", "--id", r1.AuditID, "--artifact", " spec.md", "--response", "read leading-space spec", "--json",
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("reverify failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	var r2 types.AuditResponse
+	if err := json.Unmarshal(out.Bytes(), &r2); err != nil || r2.Verdict != types.VerdictPass {
+		t.Fatalf("F-008: CLI reverify --artifact \" spec.md\" should PASS once \" spec.md\" is inspected, got resp=%+v err=%v", r2, err)
+	}
+
+	// F-015: Literal comma-bearing filename "a,b.md" MUST remain intact (NOT split into "a" and "b.md")
+	// on BOTH `audit` AND `reverify` even when files named "a" and "b.md" also exist!
+	_ = os.WriteFile(filepath.Join(ws, "a,b.md"), []byte("# Literal Comma File\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(ws, "a"), []byte("decoy a\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(ws, "b.md"), []byte("decoy b\n"), 0o600)
+	var commaReqs int
+	commaMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		commaReqs++
+		w.Header().Set("Content-Type", "application/json")
+		switch commaReqs {
+		case 1:
+			// Round 1: reads decoys "a" and "b.md", NOT "a,b.md"!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{
+						map[string]any{"id": "cm1a", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"a"}`}},
+						map[string]any{"id": "cm1b", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"b.md"}`}},
+					},
+				}}},
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"read decoys","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"a:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"a:1"}],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+		case 3:
+			// Round 2 (CLI reverify --artifact "a,b.md"): reads ONLY "a,b.md"!
+			// If CLI reverify split "a,b.md" into ["a","b.md"], reading only "a,b.md" would FAIL!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "cm3", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"a,b.md"}`}}},
+				}}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"read literal comma file","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"a,b.md:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"a,b.md:1"}],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+		}
+	}))
+	defer commaMock.Close()
+
+	commaCfgPath := filepath.Join(base, "config_comma.yaml")
+	_ = os.WriteFile(commaCfgPath, []byte("magpie:\n  base_url: "+commaMock.URL+"/v1\n  api_key: magpie\nmodels:\n  - alias: codex-gpt\n    family: openai\n    engine: magpie-api\n    model: codex/gpt-5.4\n"), 0o600)
+	t.Setenv("CROSSVERIFY_CONFIG", commaCfgPath)
+
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{
+		"audit", "--workspace", ws, "--type", "design_or_plan", "--artifact", "a,b.md",
+		"--objective", "Check comma artifact", "--caller-family", "google", "--json",
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("F-015 audit failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	var cr1 types.AuditResponse
+	if err := json.Unmarshal(out.Bytes(), &cr1); err != nil || cr1.Verdict != types.VerdictFail {
+		t.Fatalf("F-015: audit --artifact \"a,b.md\" must FAIL when only decoys read, got resp=%+v err=%v", cr1, err)
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{
+		"reverify", "--id", cr1.AuditID, "--artifact", "a,b.md", "--response", "read a,b.md", "--json",
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("F-015 reverify failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	var cr2 types.AuditResponse
+	if err := json.Unmarshal(out.Bytes(), &cr2); err != nil || cr2.Verdict != types.VerdictPass {
+		t.Fatalf("F-015: reverify --artifact \"a,b.md\" must preserve literal comma path and PASS when only \"a,b.md\" is read, got resp=%+v err=%v", cr2, err)
 	}
 }

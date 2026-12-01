@@ -48,9 +48,13 @@ func TestRule1FreshReadAndInlineHashEnforcement(t *testing.T) {
 		MaxRounds:               3,
 		PriorFindings:           prior,
 		FilesInspectedThisRound: []string{"internal/auth.go"},
+		HostCommandOutputs:      []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 		Result: &types.RoundResult{
-			Verdict:  types.VerdictPass,
-			Findings: []types.Finding{{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "internal/auth.go:42"}},
+			Verdict:            types.VerdictPass,
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "Auth verified", SourceRef: "internal/auth.go:42"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Auth guard", Status: "IMPLEMENTED", Evidence: "internal/auth.go:42"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings:           []types.Finding{{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "internal/auth.go:42"}},
 		},
 	})
 	if outOK.NeedsRule1Retry || outOK.Result.Verdict != types.VerdictPass {
@@ -68,8 +72,10 @@ func TestRule1FreshReadAndInlineHashEnforcement(t *testing.T) {
 		PriorFindings:    inlinePrior,
 		InlineRev:        &types.InlineArtifactRev{Round: 2, SHA256: "abc", Changed: false},
 		Result: &types.RoundResult{
-			Verdict:  types.VerdictPass,
-			Findings: []types.Finding{{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:section-2"}},
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "Design consistent", SourceRef: "inline:section-2"}},
+			Stage1PlanChecks:  []types.Stage1Check{{Requirement: "Section 2", Status: "IMPLEMENTED", Evidence: "inline:section-2"}},
+			Findings:          []types.Finding{{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:section-2"}},
 		},
 	})
 	if !outInlineFail.NeedsRule1Retry {
@@ -82,8 +88,10 @@ func TestRule1FreshReadAndInlineHashEnforcement(t *testing.T) {
 		PriorFindings:    inlinePrior,
 		InlineRev:        &types.InlineArtifactRev{Round: 2, SHA256: "def", Changed: true},
 		Result: &types.RoundResult{
-			Verdict:  types.VerdictPass,
-			Findings: []types.Finding{{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:section-2"}},
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "Design consistent", SourceRef: "inline:section-2"}},
+			Stage1PlanChecks:  []types.Stage1Check{{Requirement: "Section 2", Status: "IMPLEMENTED", Evidence: "inline:section-2"}},
+			Findings:          []types.Finding{{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:section-2"}},
 		},
 	})
 	if outInlineOK.NeedsRule1Retry || outInlineOK.Result.Verdict != types.VerdictPass {
@@ -164,12 +172,15 @@ func TestRule2HardPassPreconditionsAndStrictHostEvidence(t *testing.T) {
 
 	// 6. code_delivery clean code + requested_host_commands -> NEEDS_HOST_EVIDENCE & ConsumesSubstantiveRound == false
 	out = EvaluateRound(EvalInput{
-		AuditType:        types.AuditCodeDelivery,
-		SubstantiveRound: 1,
-		MaxRounds:        3,
+		AuditType:               types.AuditCodeDelivery,
+		SubstantiveRound:        1,
+		MaxRounds:               3,
+		FilesInspectedThisRound: []string{"internal/app.go"},
 		Result: &types.RoundResult{
 			Verdict:            types.VerdictPass,
-			Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go test ./..."}},
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "Tests required", SourceRef: "internal/app.go:1"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Implement app", Status: "IMPLEMENTED", Evidence: "internal/app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID", RequestedHostCommands: []string{"go test ./..."}},
 		},
 	})
 	if out.Result.Verdict != types.VerdictNeedsHostEvidence || out.ConsumesSubstantiveRound {
@@ -178,12 +189,18 @@ func TestRule2HardPassPreconditionsAndStrictHostEvidence(t *testing.T) {
 
 	// 7. Whitespace variant in host_command_outputs matches PriorRequestedCommands -> PASS
 	out = EvaluateRound(EvalInput{
-		AuditType:              types.AuditCodeDelivery,
-		SubstantiveRound:       1,
-		MaxRounds:              3,
-		PriorRequestedCommands: []string{"go test ./..."},
-		HostCommandOutputs:     []types.HostCommandOutput{{Command: "go   test   ./... ", ExitCode: 0}},
-		Result:                 &types.RoundResult{Verdict: types.VerdictPass},
+		AuditType:               types.AuditCodeDelivery,
+		SubstantiveRound:        1,
+		MaxRounds:               3,
+		PriorRequestedCommands:  []string{"go test ./..."},
+		HostCommandOutputs:      []types.HostCommandOutput{{Command: "go   test   ./... ", ExitCode: 0}},
+		FilesInspectedThisRound: []string{"internal/app.go"},
+		Result: &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "Tests pass", SourceRef: "internal/app.go:1"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Implement app", Status: "IMPLEMENTED", Evidence: "internal/app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
 	})
 	if out.Result.Verdict != types.VerdictPass {
 		t.Fatalf("whitespace-normalized host cmd match: want PASS, got %+v", out)
@@ -191,12 +208,18 @@ func TestRule2HardPassPreconditionsAndStrictHostEvidence(t *testing.T) {
 
 	// 8. Omitting one of PriorRequestedCommands blocks at NEEDS_HOST_EVIDENCE
 	out = EvaluateRound(EvalInput{
-		AuditType:              types.AuditCodeDelivery,
-		SubstantiveRound:       1,
-		MaxRounds:              3,
-		PriorRequestedCommands: []string{"go test ./...", "go vet ./..."},
-		HostCommandOutputs:     []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
-		Result:                 &types.RoundResult{Verdict: types.VerdictPass},
+		AuditType:               types.AuditCodeDelivery,
+		SubstantiveRound:        1,
+		MaxRounds:               3,
+		PriorRequestedCommands:  []string{"go test ./...", "go vet ./..."},
+		HostCommandOutputs:      []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		FilesInspectedThisRound: []string{"internal/app.go"},
+		Result: &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "Checks required", SourceRef: "internal/app.go:1"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Implement app", Status: "IMPLEMENTED", Evidence: "internal/app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
 	})
 	if out.Result.Verdict != types.VerdictNeedsHostEvidence || out.ConsumesSubstantiveRound {
 		t.Fatalf("omitted requested cmd: want NEEDS_HOST_EVIDENCE, got %+v", out)
@@ -209,6 +232,8 @@ func TestRule2HardPassPreconditionsAndStrictHostEvidence(t *testing.T) {
 		MaxRounds:        3,
 		Result: &types.RoundResult{
 			Verdict:            types.VerdictPass,
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "Design sound", SourceRef: "inline:arch"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Architecture complete", Status: "IMPLEMENTED", Evidence: "inline:arch"}},
 			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "N/A"},
 		},
 	})

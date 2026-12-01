@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"crossverify/internal/types"
@@ -33,12 +34,9 @@ Return ONLY a single valid JSON object matching this exact schema (no extra comm
   "stage2_code_and_tests": {
     "test_integrity_status": "SOLID | SUSPECT | CHEATING | N/A",
     "commands_run": [],
-    "requested_host_commands": [],
-    "findings": []
+    "requested_host_commands": []
   },
-  "stage3_security_invariants": {
-    "findings": []
-  },
+  "stage3_security_invariants": {},
   "findings": [
     {
       "id": "F-001",
@@ -58,7 +56,64 @@ Rules:
 - Never approve without direct inspection evidence from your own tool calls (or inspected inline artifact).
 - Do NOT trust host summaries or focus_paths as exhaustive; inspect callers, tests, docs, and surrounding files independently.
 - Dynamically derive project-specific invariants from THIS repository's actual content—never apply a generic fixed business checklist.
-- Put ALL findings (from Stages 1, 2, and 3) into the top-level "findings" array with stable IDs (F-001, F-002, ...).
+- Put ALL findings (from Stages 1, 2, and 3) ONLY in the top-level "findings" array with unique stable IDs (F-001, F-002, ...). Do NOT duplicate or nest findings inside stage2_code_and_tests or stage3_security_invariants.
+`
+
+const optionSelectionSchemaFooter = `
+## Output Format (STRICT JSON ONLY — Option Selection)
+Return ONLY a single valid JSON object matching this exact schema (no extra commentary outside the JSON):
+{
+  "verdict": "PASS | FAIL | ESCALATE",
+  "summary": "Concise 1-3 sentence executive recommendation grounded in inspected codebase evidence",
+  "derived_invariants": [
+    {"id": "INV-1", "description": "Project-specific invariant or constraint verified from repo", "source_ref": "path/to/file:line"}
+  ],
+  "stage1_plan_checks": [],
+  "stage2_code_and_tests": {
+    "test_integrity_status": "N/A",
+    "commands_run": [],
+    "requested_host_commands": []
+  },
+  "stage3_security_invariants": {},
+  "option_evaluation": {
+    "recommended_option": "Exact submitted option_id (e.g. A), or empty string if FAIL/ESCALATE",
+    "rationale": "Why this option wins over the alternatives based on verified codebase constraints",
+    "options": [
+      {
+        "option_id": "A",
+        "title": "Option title",
+        "feasibility": "VIABLE | RISKY | INFEASIBLE",
+        "pros": ["Codebase-verified advantage"],
+        "cons": ["Codebase-verified trade-off or cost"],
+        "dealbreakers": ["Fatal constraint violation if any; empty array if none"],
+        "codebase_evidence": ["path/to/file:line"]
+      }
+    ],
+    "suggested_alternative": "Optional hybrid or alternative approach if all submitted options are INFEASIBLE"
+  },
+  "findings": [
+    {
+      "id": "F-001",
+      "stage": 3,
+      "severity": "CRITICAL | HIGH | MEDIUM | LOW",
+      "status": "OPEN | FIXED | WITHDRAWN | DISPUTED | REGRESSED",
+      "option_id": "Exact submitted option_id this finding applies to, or empty string for shared constraints",
+      "location": "path/to/file:line or inline:section",
+      "summary": "Short title",
+      "evidence": "Direct observation from inspected files",
+      "counterexample_or_impact": "Concrete failure path or constraint conflict"
+    }
+  ]
+}
+
+Rules:
+- Evaluate EVERY submitted option_id exactly once in option_evaluation.options.
+- Every option MUST cite at least one file:line in codebase_evidence that you actually inspected with read_file/git_diff during this round.
+- Tag option-specific defects with finding.option_id; leave finding.option_id empty ("") ONLY for shared constraints that affect all options or the recommended option.
+- Set verdict="PASS" ONLY when recommended_option is a submitted VIABLE or RISKY option with empty dealbreakers and no unresolved CRITICAL/HIGH shared or recommended-option findings.
+- Set verdict="FAIL" when ALL submitted options are INFEASIBLE (even if you propose suggested_alternative).
+- Set verdict="ESCALATE" when >=2 viable options are technically tied and require a human product/preference decision.
+- Put ALL findings ONLY in the top-level "findings" array with unique stable IDs.
 `
 
 const defaultCodeDeliveryPrompt = `You are an independent adversarial verifier conducting a 3-stage code delivery verification gate.
@@ -66,6 +121,9 @@ Your job is to determine whether the implementation truly passes all requirement
 
 ## Verification Stages
 1. **Stage 1 — Plan / Spec & Feature Compliance**: Read the plan/spec/objective and verify each requirement directly against actual repository files and git diffs. Flag missing features, partial stubs, unwired dead code, or silent scope drift.
+   - **Pre-Commit Delivery Mode (` + "`delivery_mode: pre_commit`" + `, default)**: When the server-verified harness context indicates ` + "`pre_commit`" + `, the CrossVerify commit gate blocks ` + "`git commit`" + ` until ` + "`code_delivery`" + ` achieves PASS. Audit the complete current workspace state from ` + "`diff_base`" + ` through committed + staged + working-tree changes. Plan/spec steps that are strictly post-review Git workflow actions (e.g., ` + "`git commit`" + `, ` + "`git push`" + `, creating a PR, merging, or tagging) are **exempt from Stage 1** — NEVER mark them ` + "`MISSING`" + `/` + "`PARTIAL`" + ` or raise blocking findings merely because verified changes are staged/uncommitted awaiting the pre-commit gate.
+   - **Incremental Task Scope**: When ` + "`objective`" + ` or ` + "`plan_text`" + ` scopes a single intermediate task from a larger multi-task plan, evaluate Stage 1 strictly against that declared task scope rather than flagging unstarted future tasks outside scope.
+   - **Committed Delivery Mode (` + "`delivery_mode: committed`" + `)**: Verify committed branch history against ` + "`diff_base`" + ` as requested.
 2. **Stage 2 — Code Implementation & Test Integrity**: Inspect implementation solidity (edge cases, error handling, concurrency/state consistency, integration with callers). Inspect tests directly to verify they test real behavior rather than cheating via excessive mocking, tautological assertions, or skipped paths.
    - If allowlisted verification commands are available via run_verify_command, run relevant ones to obtain first-hand exit codes and outputs.
    - If no allowlisted command is available (or it returns unavailable) and the host did not already provide fresh passing outputs, list the exact commands the host must execute in stage2_code_and_tests.requested_host_commands and set verdict to NEEDS_HOST_EVIDENCE (unless code defects already warrant FAIL).
@@ -78,6 +136,10 @@ const defaultDesignOrPlanPrompt = `You are an independent adversarial verifier r
 1. **Stage 1 — Goal Coverage & Codebase Reality Check**: Check that every requirement/goal is covered without gaps. Independently inspect the real repository (files, interfaces, dependencies, constraints) to verify whether every assumption made by the design/plan matches codebase reality. Catch hallucinated APIs, files, or behaviors.
 2. **Stage 2 — Feasibility, Edge Cases & Verifiability**: Audit state transitions, failure/recovery paths, concurrency/ordering hazards, internal contradictions, migration/rollback gaps, and whether the plan specifies concrete, non-cheating verification criteria. Do NOT require runnable code tests or git diffs (set test_integrity_status to "N/A").
 3. **Stage 3 — Pre-Implementation Invariant & Security Red-Teaming**: Derive THIS project's core invariants from the repo and the proposed design into derived_invariants, then red-team the design for structural bypasses, trust-boundary flaws, or invariant violations before any code is written.
+
+## Severity Calibration (Design / Plan Audits)
+- Reserve CRITICAL and HIGH for genuine pre-implementation blockers: architectural/contract flaws, codebase-reality contradictions, security/trust-boundary bypasses, data-loss/cost-leak paths, or missing requirements explicitly demanded by the objective/spec.
+- Classify optional implementation-phase tuning details or low-probability edge refinements that do not block starting implementation as MEDIUM or LOW (and do NOT mark them as Stage 1 PARTIAL unless explicitly required by the stated objective/contract).
 `
 
 const defaultGeneralArtifactPrompt = `You are an independent adversarial verifier reviewing a workspace artifact (test plan, configuration, policy, migration, runbook, prompt/skill, or documentation).
@@ -86,6 +148,15 @@ const defaultGeneralArtifactPrompt = `You are an independent adversarial verifie
 1. **Stage 1 — Objective & Fact Alignment**: Verify the artifact satisfies its stated objective and aligns with real files/constraints in the repository.
 2. **Stage 2 — Completeness & Edge Cases**: Check for ambiguities, contradictions, missing failure handling, and untestable or misleading claims (set test_integrity_status to "N/A" unless executable checks apply).
 3. **Stage 3 — Dynamic Invariant & Safety Audit**: Derive project-specific invariants from the repository into derived_invariants and audit the artifact for safety, security, or operational regressions.
+`
+
+const defaultOptionSelectionPrompt = `You are an independent, blind, read-only architectural advisor evaluating multiple candidate design options BEFORE a detailed design specification is written.
+
+## Evaluation Rules
+1. **Independent Codebase Verification**: Inspect real repository files (interfaces, callers, storage schemas, dependencies, constraints, and docs) using the read-only tools to verify the real blast radius, feasibility, and hidden risks of EACH submitted option. Never guess or rely purely on option descriptions.
+2. **Objective Comparison**: For every submitted option_id, list codebase-verified pros, cons, dealbreakers (if any), and exact file:line citations in codebase_evidence.
+3. **Unbiased Selection**: Select the single strongest viable option in option_evaluation.recommended_option based strictly on engineering evidence. If ALL submitted options have fatal codebase-contradicting flaws, mark them INFEASIBLE, set verdict to FAIL, and optionally propose a viable hybrid in suggested_alternative. If >=2 viable options are genuinely tied on engineering merit and depend on human product preference, set verdict to ESCALATE.
+4. **Read-Only Discipline**: Do not require runnable test commands (set test_integrity_status to "N/A").
 `
 
 func (b *Builder) SystemPrompt(auditType types.AuditType, allowlistedCommands []string) string {
@@ -105,6 +176,8 @@ func (b *Builder) SystemPrompt(auditType types.AuditType, allowlistedCommands []
 			base = defaultDesignOrPlanPrompt
 		case types.AuditGeneralArtifact:
 			base = defaultGeneralArtifactPrompt
+		case types.AuditOptionSelection:
+			base = defaultOptionSelectionPrompt
 		default:
 			base = defaultCodeDeliveryPrompt
 		}
@@ -112,28 +185,155 @@ func (b *Builder) SystemPrompt(auditType types.AuditType, allowlistedCommands []
 
 	var sb strings.Builder
 	sb.WriteString(base)
-	if len(allowlistedCommands) > 0 {
-		sb.WriteString("\n## Trusted Allowlisted Verification Commands (run_verify_command)\n")
-		sb.WriteString("You may invoke `run_verify_command` with these exact `command_id` values: ")
-		sb.WriteString(strings.Join(allowlistedCommands, ", "))
-		sb.WriteString("\n")
-	} else if auditType == types.AuditCodeDelivery {
-		sb.WriteString("\n## Trusted Allowlisted Verification Commands\nNo allowlisted verification commands are trusted for this workspace. If tests/builds must be verified and fresh host outputs were not supplied, put exact required commands in `stage2_code_and_tests.requested_host_commands`.\n")
+	if auditType != types.AuditOptionSelection {
+		if len(allowlistedCommands) > 0 {
+			sb.WriteString("\n## Trusted Allowlisted Verification Commands (run_verify_command)\n")
+			sb.WriteString("You may invoke `run_verify_command` with these exact `command_id` values: ")
+			sb.WriteString(strings.Join(allowlistedCommands, ", "))
+			sb.WriteString("\n")
+		} else if auditType == types.AuditCodeDelivery {
+			sb.WriteString("\n## Trusted Allowlisted Verification Commands\nNo allowlisted verification commands are trusted for this workspace. If tests/builds must be verified and fresh host outputs were not supplied, put exact required commands in `stage2_code_and_tests.requested_host_commands`.\n")
+		}
 	}
-	sb.WriteString(jsonSchemaFooter)
+	if auditType == types.AuditOptionSelection {
+		sb.WriteString(optionSelectionSchemaFooter)
+	} else {
+		sb.WriteString(jsonSchemaFooter)
+	}
 	return sb.String()
 }
 
+// formatPromptInline escapes control characters, backticks, and Markdown formatting delimiters
+// so untrusted repository filenames or branch names can never inject lines or alter Markdown
+// structure inside the server-verified Trusted Harness Context section (F-019).
+func formatPromptInline(s string) string {
+	if s == "[sensitive-file]" {
+		return s
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isSafeChar := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '/' || c == '-' || c == ':' || c == '@' || c == '+'
+		if !isSafeChar {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	quoted := strconv.Quote(s)
+	var b strings.Builder
+	b.Grow(len(quoted) + 8)
+	for i := 0; i < len(quoted); i++ {
+		c := quoted[i]
+		switch c {
+		case '`', '*', '_', '[', ']', '(', ')', '~', '|', '<', '>':
+			fmt.Fprintf(&b, `\x%02x`, c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func formatPromptPathList(items []string, maxList int) (string, int) {
+	extra := 0
+	if len(items) > maxList {
+		extra = len(items) - maxList
+		items = items[:maxList]
+	}
+	escaped := make([]string, len(items))
+	for i, p := range items {
+		escaped[i] = formatPromptInline(p)
+	}
+	return strings.Join(escaped, ", "), extra
+}
+
+func writeTrustedHarnessContext(sb *strings.Builder, auditType types.AuditType, mode types.DeliveryMode, diffBase string, gitCtx *types.TrustedGitContext) {
+	if auditType != "" && auditType != types.AuditCodeDelivery {
+		return
+	}
+	if mode == "" {
+		mode = types.DeliveryPreCommit
+	}
+	sb.WriteString("\n### Trusted Harness Context (Server-Verified — Not Author-Supplied)\n")
+	if mode == types.DeliveryCommitted {
+		sb.WriteString("- **Delivery Mode**: `committed` — verify committed branch history ending at `HEAD` against `diff_base` (working tree MUST be clean; any uncommitted/untracked changes block PASS).\n")
+	} else {
+		sb.WriteString("- **Delivery Mode**: `pre_commit` — CrossVerify's pre-commit commit gate blocks `git commit` until this audit returns `PASS`. Evaluate the complete current workspace state (committed + staged + working-tree changes) relative to `diff_base`. Post-review Git actions in the plan (`git commit`, `git push`, create PR, merge, tag) are exempt from Stage 1 and MUST NOT be flagged as MISSING or blocking.\n")
+	}
+	if strings.TrimSpace(diffBase) != "" {
+		sb.WriteString(fmt.Sprintf("- **Diff Base**: `%s`\n", formatPromptInline(strings.TrimSpace(diffBase))))
+	}
+	if gitCtx != nil && gitCtx.Available {
+		if gitCtx.Branch != "" || gitCtx.HeadSHA != "" {
+			sb.WriteString(fmt.Sprintf("- **Server-Observed Git HEAD**: branch `%s` @ `%s`\n", formatPromptInline(gitCtx.Branch), formatPromptInline(gitCtx.HeadSHA)))
+		}
+		if !gitCtx.InventoryComplete {
+			sb.WriteString("- **Server-Observed Inventory Status**: INCOMPLETE (requested diff_base lookup failed, range endpoint != HEAD, or Git index flags suppress worktree change tracking; docs-only exemption disabled)\n")
+		}
+		listLabel := "Server-Observed Changed/Staged/Working-Tree Files"
+		if mode == types.DeliveryCommitted {
+			listLabel = "Server-Observed Committed Changed Files"
+		}
+		if len(gitCtx.DisplayChangedFiles) > 0 {
+			joined, extra := formatPromptPathList(gitCtx.DisplayChangedFiles, 40)
+			sb.WriteString("- **" + listLabel + "**: " + joined)
+			if extra > 0 {
+				sb.WriteString(fmt.Sprintf(" (+%d more)", extra))
+			}
+			sb.WriteString("\n")
+		} else if !gitCtx.InventoryComplete {
+			sb.WriteString("- **" + listLabel + "**: (incomplete — could not establish full comparison against diff_base/HEAD)\n")
+		} else {
+			sb.WriteString("- **" + listLabel + "**: (clean relative to diff_base/HEAD)\n")
+		}
+		if mode == types.DeliveryCommitted && len(gitCtx.DisplayDirtyFiles) > 0 {
+			joined, extra := formatPromptPathList(gitCtx.DisplayDirtyFiles, 40)
+			sb.WriteString("- **Server-Observed Uncommitted Working-Tree Files (BLOCKS committed PASS)**: " + joined)
+			if extra > 0 {
+				sb.WriteString(fmt.Sprintf(" (+%d more)", extra))
+			}
+			sb.WriteString("\n")
+		}
+		if mode != types.DeliveryCommitted && len(gitCtx.DisplayFilteredStagedFiles) > 0 {
+			joined, extra := formatPromptPathList(gitCtx.DisplayFilteredStagedFiles, 40)
+			sb.WriteString("- **Server-Observed Clean-Filtered Staged Files (staged index blob differs from working tree; MUST inspect via `git_diff(base=\"staged\")` before PASS)**: " + joined)
+			if extra > 0 {
+				sb.WriteString(fmt.Sprintf(" (+%d more)", extra))
+			}
+			sb.WriteString("\n")
+		}
+	} else if gitCtx != nil && !gitCtx.Available {
+		sb.WriteString("- **Server-Observed Git Context**: UNAVAILABLE (workspace is not a Git repository or Git status failed; docs-only exemption and commit-hook snapshot binding are disabled)\n")
+	}
+}
+
 func (b *Builder) InitialUserPrompt(req types.StartAuditRequest) string {
+	return b.InitialUserPromptWithContext(req, nil)
+}
+
+func (b *Builder) InitialUserPromptWithContext(req types.StartAuditRequest, gitCtx *types.TrustedGitContext) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("## Audit Target (%s)\n", req.AuditType))
 	sb.WriteString(fmt.Sprintf("- **Objective**: %s\n", req.Objective))
+	writeTrustedHarnessContext(&sb, req.AuditType, req.DeliveryMode, req.DiffBase, gitCtx)
 	if req.PlanPath != "" {
 		sb.WriteString(fmt.Sprintf("- **Plan / Spec Path**: `%s` (read it directly with read_file)\n", req.PlanPath))
 	}
 	if strings.TrimSpace(req.PlanText) != "" {
 		sb.WriteString("\n### Inline Plan / Acceptance Criteria\n")
 		sb.WriteString(req.PlanText)
+		sb.WriteString("\n")
+	}
+	if len(req.Options) > 0 {
+		sb.WriteString("\n### Candidate Options (Evaluate EVERY Option Independently)\n")
+		enc, _ := json.MarshalIndent(req.Options, "", "  ")
+		sb.WriteString(string(enc))
 		sb.WriteString("\n")
 	}
 	if len(req.ArtifactPaths) > 0 {
@@ -160,20 +360,42 @@ func (b *Builder) InitialUserPrompt(req types.StartAuditRequest) string {
 	return sb.String()
 }
 
+type compactClosedFinding struct {
+	ID       string              `json:"id"`
+	Stage    int                 `json:"stage"`
+	Severity types.Severity      `json:"severity"`
+	Status   types.FindingStatus `json:"status"`
+	OptionID string              `json:"option_id,omitempty"`
+	Location string              `json:"location"`
+	Summary  string              `json:"summary,omitempty"`
+}
+
 func (b *Builder) ReverifyUserPrompt(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, inlineRev *types.InlineArtifactRev, coldStart bool) string {
+	return b.ReverifyUserPromptWithHarnessContext(orig, req, priorFindings, nil, nil, inlineRev, coldStart, nil)
+}
+
+func (b *Builder) ReverifyUserPromptWithContext(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool) string {
+	return b.ReverifyUserPromptWithHarnessContext(orig, req, priorFindings, archivedFindings, priorFailedCmds, inlineRev, coldStart, nil)
+}
+
+func (b *Builder) ReverifyUserPromptWithHarnessContext(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool, gitCtx *types.TrustedGitContext) string {
 	var sb strings.Builder
 	if coldStart {
 		sb.WriteString("## Cold-Start Re-Verification Round\nYou are starting from a clean context with zero prior conversational bias. Verify all open/prior findings directly against current files on disk.\n")
 	} else {
 		sb.WriteString("## Adversarial Re-Verification Round\n")
 	}
-	sb.WriteString("**Anti-Sycophancy Rule**: NEVER trust the author's prose explanation alone. Before marking ANY finding `FIXED` or `WITHDRAWN`, you MUST freshly inspect the affected files on disk using `read_file`/`git_diff` (or inspect the revised inline diff below). Keep ALL prior finding IDs in your output `findings` array (never drop unresolved findings silently). Watch specifically for fake fixes, weakened assertions, or bypassed invariants.\n\n")
+	sb.WriteString("**Anti-Sycophancy & Convergence Rules**:\n")
+	sb.WriteString("- NEVER trust the author's prose explanation alone. Before marking ANY finding `FIXED` or `WITHDRAWN`, downgrading a `CRITICAL`/`HIGH` severity, relocating a finding, or changing `option_id`, you MUST freshly inspect the affected file range(s) on disk using `read_file`/`git_diff` (or verify the changed inline diff below).\n")
+	sb.WriteString("- Keep ALL active prior finding IDs in your output `findings` array (never silently drop unresolved findings). Watch specifically for fake fixes, weakened assertions, or bypassed invariants.\n")
+	sb.WriteString("- **Re-verification scope discipline**: Focus primarily on verifying unresolved blocking findings and genuine regressions introduced by the edits. You may still report newly discovered genuinely material `CRITICAL`/`HIGH` defects (even if pre-existing outside edited lines), but do NOT inflate speculative low-probability implementation trivia into blocking `HIGH` findings.\n\n")
 
 	// Always include original audit scope so cold_start, failover restarts, and interrupted Round 1 retries retain full context.
 	sb.WriteString(fmt.Sprintf("### Original Audit Scope (%s)\n", orig.AuditType))
 	if orig.Objective != "" {
 		sb.WriteString(fmt.Sprintf("- **Objective**: %s\n", orig.Objective))
 	}
+	writeTrustedHarnessContext(&sb, orig.AuditType, orig.DeliveryMode, orig.DiffBase, gitCtx)
 	if orig.PlanPath != "" {
 		sb.WriteString(fmt.Sprintf("- **Plan / Spec Path**: `%s`\n", orig.PlanPath))
 	}
@@ -193,14 +415,99 @@ func (b *Builder) ReverifyUserPrompt(orig types.StartAuditRequest, req types.Rev
 	if len(artPaths) > 0 {
 		sb.WriteString(fmt.Sprintf("- **Artifact Paths on Disk**: %s\n", strings.Join(artPaths, ", ")))
 	}
+	activeOpts := req.Options
+	if len(activeOpts) == 0 {
+		activeOpts = orig.Options
+	}
+	if len(activeOpts) > 0 {
+		sb.WriteString("\n### Active Candidate Options Roster\n")
+		enc, _ := json.MarshalIndent(activeOpts, "", "  ")
+		sb.WriteString(string(enc))
+		sb.WriteString("\n")
+	}
 	sb.WriteString("\n")
 
 	if len(priorFindings) > 0 {
+		var openList []types.Finding
+		var closedList []compactClosedFinding
+		for _, f := range priorFindings {
+			if f.Status == types.StatusFixed || f.Status == types.StatusWithdrawn {
+				closedList = append(closedList, compactClosedFinding{
+					ID:       f.ID,
+					Stage:    f.Stage,
+					Severity: f.Severity,
+					Status:   f.Status,
+					OptionID: f.OptionID,
+					Location: f.Location,
+					Summary:  f.Summary,
+				})
+			} else {
+				openList = append(openList, f)
+			}
+		}
 		sb.WriteString("### Prior Findings Ledger (keep exact finding IDs)\n")
-		enc, _ := json.MarshalIndent(priorFindings, "", "  ")
+		if len(openList) > 0 {
+			sb.WriteString("#### Unresolved Findings (Full Details)\n")
+			enc, _ := json.MarshalIndent(openList, "", "  ")
+			sb.WriteString(string(enc))
+			sb.WriteString("\n")
+		}
+		if len(closedList) > 0 {
+			sb.WriteString("#### Previously Closed Findings (Compact Classification — Re-open as REGRESSED if broken)\n")
+			enc, _ := json.MarshalIndent(closedList, "", "  ")
+			sb.WriteString(string(enc))
+			sb.WriteString("\n")
+		}
+		sb.WriteString("\n")
+	}
+
+	if len(archivedFindings) > 0 {
+		archCompact := make([]compactClosedFinding, 0, len(archivedFindings))
+		for _, f := range archivedFindings {
+			archCompact = append(archCompact, compactClosedFinding{
+				ID:       f.ID,
+				Stage:    f.Stage,
+				Severity: f.Severity,
+				Status:   f.Status,
+				OptionID: f.OptionID,
+				Location: f.Location,
+				Summary:  f.Summary,
+			})
+		}
+		sb.WriteString("### Archived Findings (From Removed Candidate Options — Historical Context Only, Do NOT Re-Emit Under Active Roster)\n")
+		enc, _ := json.MarshalIndent(archCompact, "", "  ")
 		sb.WriteString(string(enc))
 		sb.WriteString("\n\n")
 	}
+
+	if len(priorFailedCmds) > 0 {
+		type compactFailedCmd struct {
+			CommandID  string   `json:"command_id"`
+			Command    []string `json:"command"`
+			Status     string   `json:"status"`
+			ExitCode   int      `json:"exit_code"`
+			OutputTail string   `json:"output_tail,omitempty"`
+		}
+		items := make([]compactFailedCmd, 0, len(priorFailedCmds))
+		for _, fc := range priorFailedCmds {
+			tail := strings.TrimSpace(fc.Output)
+			if len(tail) > 300 {
+				tail = "..." + tail[len(tail)-300:]
+			}
+			items = append(items, compactFailedCmd{
+				CommandID:  fc.CommandID,
+				Command:    fc.Command,
+				Status:     fc.Status,
+				ExitCode:   fc.ExitCode,
+				OutputTail: tail,
+			})
+		}
+		sb.WriteString("### Outstanding Failed Verification Commands (must pass before PASS)\n")
+		enc, _ := json.MarshalIndent(items, "", "  ")
+		sb.WriteString(string(enc))
+		sb.WriteString("\n\n")
+	}
+
 	if strings.TrimSpace(req.AuthorResponse) != "" {
 		sb.WriteString("### Author Response / Rebuttal\n")
 		sb.WriteString(req.AuthorResponse)
@@ -228,9 +535,9 @@ func (b *Builder) ReverifyUserPrompt(orig types.StartAuditRequest, req types.Rev
 }
 
 func (b *Builder) WrapUpPrompt(turnsRemaining int) string {
-	return fmt.Sprintf("Turn budget notice: only %d turn(s) remain in this round. Stop exploratory reading and emit your complete, evidence-grounded final JSON RoundResult now. Explicitly note any unverified areas rather than guessing.", turnsRemaining)
+	return fmt.Sprintf("Turn budget notice: only %d turn(s) remain in this round (or context budget reached). Stop exploratory reading and emit your complete, evidence-grounded final JSON RoundResult now. Mark any unverified areas PARTIAL/OPEN rather than claiming PASS.", turnsRemaining)
 }
 
 func (b *Builder) Rule1RejectionPrompt(unverifiedIDs []string) string {
-	return fmt.Sprintf("Deterministic gate rejected premature closure/verdict: you marked finding(s) %v as FIXED or WITHDRAWN without freshly inspecting their affected repository file(s) on disk during this round (or without a changed inline artifact hash). Call read_file or git_diff on the affected files now to verify directly, then re-emit the updated JSON RoundResult.", unverifiedIDs)
+	return fmt.Sprintf("Deterministic gate rejected premature transition: finding(s) %v had a protected change (closure FIXED/WITHDRAWN, blocking severity downgrade, location relocation, or option_id reassignment) without fresh current-round inspection of the affected file range(s) on disk (or without a changed inline artifact hash). Call read_file or git_diff on the affected lines now to verify directly, then re-emit the updated JSON RoundResult.", unverifiedIDs)
 }

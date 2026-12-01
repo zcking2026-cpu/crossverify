@@ -3,25 +3,31 @@ package sandbox
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
+	"strconv"
 	"strings"
-	"unicode/utf8"
 
+	"crossverify/internal/pathutil"
 	"crossverify/internal/types"
 )
 
 const (
-	MaxReadLines   = 250
-	MaxOutputBytes = 32 * 1024
+	MaxReadLines           = 250
+	MaxOutputBytes         = 32 * 1024
+	MaxReadFileBytes       = 10 * 1024 * 1024
+	MaxLineBytes           = 4096
+	paginationReserveBytes = 128
 )
 
 var defaultDenyPatterns = []string{
@@ -50,10 +56,11 @@ type GrepMatch struct {
 }
 
 type Sandbox struct {
-	root        string
-	trustedCmds map[string]types.VerifyCommand
-	denyGlobs   []string
-	gitIgnore   []string
+	root                    string
+	trustedCmds             map[string]types.VerifyCommand
+	denyGlobs               []string
+	gitIgnore               []string
+	onBeforeIsolatedGitExec func()
 }
 
 func New(workspacePath string, trustedCmds map[string]types.VerifyCommand, extraDenyGlobs []string) (*Sandbox, error) {
@@ -125,54 +132,35 @@ func loadSimpleGitIgnore(root string) []string {
 }
 
 func (s *Sandbox) resolveSafePath(relPath string) (string, string, error) {
-	cleaned := strings.TrimSpace(relPath)
-	var candidate string
-	if cleaned == "" || cleaned == "." {
-		candidate = s.root
-	} else {
-		p := filepath.FromSlash(cleaned)
-		if filepath.IsAbs(p) {
-			candidate = filepath.Clean(p)
-		} else {
-			candidate = filepath.Join(s.root, p)
-		}
-	}
-
-	if err := s.assertWithinRoot(candidate); err != nil {
-		return "", "", err
-	}
-
-	resolved, err := filepath.EvalSymlinks(candidate)
+	resolved, relSlash, missing, err := s.resolveSafePathAllowMissing(relPath)
 	if err != nil {
 		return "", "", err
 	}
-	if err := s.assertWithinRoot(resolved); err != nil {
-		return "", "", fmt.Errorf("symlink escapes workspace root: %s", relPath)
+	if missing {
+		return "", "", os.ErrNotExist
 	}
-	rel, err := filepath.Rel(s.root, resolved)
-	if err != nil {
-		return "", "", err
+	return resolved, relSlash, nil
+}
+
+// resolveSafePathAllowMissing delegates to the single shared pathutil.ResolveWorkspacePath
+// containment and canonical identity implementation used by both sandbox and gate (F-009).
+func (s *Sandbox) resolveSafePathAllowMissing(relPath string) (string, string, bool, error) {
+	if relPath == "" || relPath == "." {
+		return s.root, ".", false, nil
 	}
-	return resolved, filepath.ToSlash(rel), nil
+	return pathutil.ResolveWorkspacePath(relPath, s.root, false)
 }
 
 func (s *Sandbox) assertWithinRoot(target string) error {
-	root := filepath.Clean(s.root)
-	cand := filepath.Clean(target)
-	if runtime.GOOS == "windows" {
-		rootLow := strings.ToLower(root)
-		candLow := strings.ToLower(cand)
-		rel, err := filepath.Rel(rootLow, candLow)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return fmt.Errorf("path %q escapes workspace root", target)
-		}
-		return nil
-	}
-	rel, err := filepath.Rel(root, cand)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if !pathutil.IsWithinCanonicalRoot(s.root, target) {
 		return fmt.Errorf("path %q escapes workspace root", target)
 	}
 	return nil
+}
+
+// IsSensitivePath reports whether relPath matches the sandbox sensitive-file denylist.
+func (s *Sandbox) IsSensitivePath(relPath string) bool {
+	return s.isSensitive(relPath)
 }
 
 func (s *Sandbox) isSensitive(relPath string) bool {
@@ -216,75 +204,589 @@ func (s *Sandbox) shouldSkipDir(relSlash, name string) bool {
 	return false
 }
 
-func (s *Sandbox) ReadFile(relPath string, startLine, endLine int) (string, bool, error) {
+func (s *Sandbox) HashWorkspaceFile(relPath string) (string, error) {
 	resolved, relSlash, err := s.resolveSafePath(relPath)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	if s.isSensitive(relSlash) {
-		return "", false, fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
+		return "", fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
-	if info.IsDir() {
-		return "", false, fmt.Errorf("%q is a directory, use list_dir", relSlash)
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", relSlash)
 	}
-	if !info.Mode().IsRegular() {
-		return "", false, fmt.Errorf("access denied: %q is not a regular file", relSlash)
+	if info.Size() > MaxReadFileBytes {
+		return "", fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
 	}
-
-	raw, err := os.ReadFile(resolved)
+	f, err := os.Open(resolved)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
-	if !utf8.Valid(raw) && len(raw) > 0 {
-		// Detect likely binary content (NUL bytes).
-		for _, b := range raw[:min(len(raw), 512)] {
-			if b == 0 {
-				return "", false, fmt.Errorf("file %q appears to be binary (%d bytes)", relSlash, len(raw))
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, MaxReadFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if n > MaxReadFileBytes {
+		return "", fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// HashWorkspaceTree computes a bounded deterministic SHA-256 digest of non-ignored files
+// inside s.root (used for non-Git code_delivery revision invalidation). Fails closed with
+// an error if the workspace exceeds file/byte bounds or any entry cannot be read.
+func (s *Sandbox) HashWorkspaceTree() (string, error) {
+	const (
+		maxTreeFiles = 2000
+		maxTreeBytes = 50 * 1024 * 1024
+	)
+	type entry struct {
+		rel   string
+		full  string
+		isSym bool
+		mode  fs.FileMode
+	}
+	var entries []entry
+	err := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == s.root {
+			return nil
+		}
+		rel, err := filepath.Rel(s.root, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if s.shouldSkipDir(relSlash, d.Name()) {
+				return filepath.SkipDir
 			}
+			return nil
+		}
+		if len(entries) >= maxTreeFiles {
+			return fmt.Errorf("workspace tree exceeds %d files for non-git revision hashing", maxTreeFiles)
+		}
+		info, lerr := os.Lstat(p)
+		if lerr != nil {
+			return lerr
+		}
+		entries = append(entries, entry{
+			rel:   relSlash,
+			full:  p,
+			isSym: info.Mode()&os.ModeSymlink != 0,
+			mode:  info.Mode(),
+		})
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].rel < entries[j].rel })
+
+	h := sha256.New()
+	var totalBytes int64
+	for _, e := range entries {
+		h.Write([]byte("F:"))
+		h.Write([]byte(e.rel))
+		h.Write([]byte("|m:"))
+		h.Write([]byte(strconv.FormatUint(uint64(e.mode.Perm()), 8)))
+		if e.isSym {
+			target, rerr := os.Readlink(e.full)
+			if rerr != nil {
+				return "", rerr
+			}
+			h.Write([]byte("|sym:"))
+			h.Write([]byte(target))
+			h.Write([]byte("\n"))
+			continue
+		}
+		if !e.mode.IsRegular() {
+			return "", fmt.Errorf("non-regular file %q cannot be hashed", e.rel)
+		}
+		f, oerr := os.Open(e.full)
+		if oerr != nil {
+			return "", oerr
+		}
+		fh := sha256.New()
+		n, cerr := io.Copy(fh, io.LimitReader(f, maxTreeBytes-totalBytes+1))
+		_ = f.Close()
+		if cerr != nil {
+			return "", cerr
+		}
+		totalBytes += n
+		if totalBytes > maxTreeBytes {
+			return "", fmt.Errorf("workspace tree exceeds %d bytes for non-git revision hashing", maxTreeBytes)
+		}
+		h.Write([]byte("|sha:"))
+		h.Write([]byte(hex.EncodeToString(fh.Sum(nil))))
+		h.Write([]byte("\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// lfNormHashWriter hashes bytes with CRLF (\r\n) normalized to LF (\n) for Windows autocrlf comparison.
+type lfNormHashWriter struct {
+	h          io.Writer
+	pendingCR  bool
+}
+
+func (w *lfNormHashWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for _, b := range p {
+		if w.pendingCR {
+			if b == '\n' {
+				_, _ = w.h.Write([]byte{'\n'})
+				w.pendingCR = false
+				continue
+			}
+			_, _ = w.h.Write([]byte{'\r'})
+			w.pendingCR = false
+		}
+		if b == '\r' {
+			w.pendingCR = true
+			continue
+		}
+		_, _ = w.h.Write([]byte{b})
+	}
+	return n, nil
+}
+
+func (w *lfNormHashWriter) Flush() {
+	if w.pendingCR {
+		_, _ = w.h.Write([]byte{'\r'})
+		w.pendingCR = false
+	}
+}
+
+// hashFileVerifyingDiffLines opens relPath ONCE, verifies every delivered diff hunk line matches
+// the exact corresponding line in that open file handle, and returns (rawSHA256, lfSHA256, true)
+// ONLY when all expected lines match (preventing F-005 post-diff mutation TOCTOU fingerprinting).
+func (s *Sandbox) hashFileVerifyingDiffLines(relPath string, expectedLines map[int]string) (rawSHA, lfSHA string, ok bool) {
+	resolved, relSlash, err := s.resolveSafePath(relPath)
+	if err != nil || s.isSensitive(relSlash) {
+		return "", "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxReadFileBytes {
+		return "", "", false
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+
+	rawHasher := sha256.New()
+	lfHasher := sha256.New()
+	lfW := &lfNormHashWriter{h: lfHasher}
+	br := bufio.NewReaderSize(io.TeeReader(io.LimitReader(f, MaxReadFileBytes+1), io.MultiWriter(rawHasher, lfW)), 8192)
+
+	var totalBytes int64
+	matched := 0
+	lineNo := 0
+	for {
+		var lineBuf []byte
+		sawEOF := false
+		for {
+			chunk, rerr := br.ReadSlice('\n')
+			if len(chunk) > 0 {
+				totalBytes += int64(len(chunk))
+				if totalBytes > MaxReadFileBytes {
+					return "", "", false
+				}
+				lineBuf = append(lineBuf, chunk...)
+			}
+			if rerr == nil {
+				break
+			}
+			if errors.Is(rerr, bufio.ErrBufferFull) {
+				continue
+			}
+			if errors.Is(rerr, io.EOF) {
+				sawEOF = true
+				break
+			}
+			return "", "", false
+		}
+		if len(lineBuf) == 0 && sawEOF {
+			break
+		}
+		lineNo++
+		if exp, want := expectedLines[lineNo]; want {
+			got := string(lineBuf)
+			got = strings.TrimSuffix(got, "\n")
+			got = strings.TrimSuffix(got, "\r")
+			if got != exp {
+				return "", "", false
+			}
+			matched++
+		}
+		if sawEOF {
+			break
 		}
 	}
-
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	if matched != len(expectedLines) {
+		return "", "", false
 	}
-	total := len(lines)
+	lfW.Flush()
+	return hex.EncodeToString(rawHasher.Sum(nil)), hex.EncodeToString(lfHasher.Sum(nil)), true
+}
+
+// hashEmptyFileVerified confirms relPath is a regular non-sensitive 0-byte file on disk and
+// returns its exact SHA-256 digests so +0,0 pure-deletion diffs retain fingerprint credit (F-006).
+func (s *Sandbox) hashEmptyFileVerified(relPath string) (string, string, bool) {
+	resolved, relSlash, err := s.resolveSafePath(relPath)
+	if err != nil || s.isSensitive(relSlash) {
+		return "", "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() || info.Size() != 0 {
+		return "", "", false
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+	var probe [1]byte
+	n, rerr := f.Read(probe[:])
+	if n != 0 || (rerr != nil && !errors.Is(rerr, io.EOF)) {
+		return "", "", false
+	}
+	emptySum := sha256.Sum256(nil)
+	emptyHex := hex.EncodeToString(emptySum[:])
+	return emptyHex, emptyHex, true
+}
+
+// hashFileVerifyingMinLines confirms relPath is a regular non-sensitive file with at least
+// minLines lines and returns its exact raw & LF-normalized SHA-256 digests (F-006).
+func (s *Sandbox) hashFileVerifyingMinLines(relPath string, minLines int) (string, string, bool) {
+	resolved, relSlash, err := s.resolveSafePath(relPath)
+	if err != nil || s.isSensitive(relSlash) {
+		return "", "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() || info.Size() > MaxReadFileBytes {
+		return "", "", false
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+
+	rawHasher := sha256.New()
+	lfHasher := sha256.New()
+	lfW := &lfNormHashWriter{h: lfHasher}
+	br := bufio.NewReaderSize(io.TeeReader(io.LimitReader(f, MaxReadFileBytes+1), io.MultiWriter(rawHasher, lfW)), 8192)
+
+	var totalBytes int64
+	lineNo := 0
+	for {
+		sawEOF := false
+		lineBytes := 0
+		for {
+			chunk, rerr := br.ReadSlice('\n')
+			if len(chunk) > 0 {
+				totalBytes += int64(len(chunk))
+				if totalBytes > MaxReadFileBytes {
+					return "", "", false
+				}
+				lineBytes += len(chunk)
+			}
+			if rerr == nil {
+				break
+			}
+			if errors.Is(rerr, bufio.ErrBufferFull) {
+				continue
+			}
+			if errors.Is(rerr, io.EOF) {
+				sawEOF = true
+				break
+			}
+			return "", "", false
+		}
+		if lineBytes == 0 && sawEOF {
+			break
+		}
+		lineNo++
+		if sawEOF {
+			break
+		}
+	}
+	if lineNo < minLines {
+		return "", "", false
+	}
+	lfW.Flush()
+	return hex.EncodeToString(rawHasher.Sum(nil)), hex.EncodeToString(lfHasher.Sum(nil)), true
+}
+
+func (s *Sandbox) ReadFile(relPath string, startLine, endLine int) (string, bool, error) {
+	content, truncated, _, _, _, _, _, _, err := s.readFileWithMeta(relPath, startLine, endLine)
+	return content, truncated, err
+}
+
+func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (content string, truncated bool, firstLine int, lastLine int, totalLines int, canonicalRel string, contentSHA string, contentLFSHA string, err error) {
+	resolved, relSlash, err := s.resolveSafePath(relPath)
+	if err != nil {
+		return "", false, 0, 0, 0, "", "", "", err
+	}
+	if s.isSensitive(relSlash) {
+		return "", false, 0, 0, 0, "", "", "", fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", false, 0, 0, 0, "", "", "", err
+	}
+	if info.IsDir() {
+		return "", false, 0, 0, 0, "", "", "", fmt.Errorf("%q is a directory, use list_dir", relSlash)
+	}
+	if !info.Mode().IsRegular() {
+		return "", false, 0, 0, 0, "", "", "", fmt.Errorf("access denied: %q is not a regular file", relSlash)
+	}
+	if info.Size() > MaxReadFileBytes {
+		return "", false, 0, 0, 0, "", "", "", fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+	}
+
+	f, err := os.Open(resolved)
+	if err != nil {
+		return "", false, 0, 0, 0, "", "", "", err
+	}
+	defer f.Close()
+
 	if startLine <= 0 {
 		startLine = 1
 	}
-	if endLine <= 0 || endLine > total {
-		endLine = total
+	reqEnd := endLine
+	if reqEnd > 0 && reqEnd < startLine {
+		reqEnd = startLine
 	}
-	if startLine > total && total > 0 {
-		return fmt.Sprintf("[file %s has %d lines; start_line=%d is past EOF]", relSlash, total, startLine), false, nil
+	maxEnd := startLine + MaxReadLines - 1
+	if reqEnd > 0 && reqEnd < maxEnd {
+		maxEnd = reqEnd
 	}
 
-	truncated := false
-	if endLine-startLine+1 > MaxReadLines {
-		endLine = startLine + MaxReadLines - 1
+	fileHasher := sha256.New()
+	lfHasher := sha256.New()
+	lfW := &lfNormHashWriter{h: lfHasher}
+	limited := io.TeeReader(io.LimitReader(f, MaxReadFileBytes+1), io.MultiWriter(fileHasher, lfW))
+	br := bufio.NewReaderSize(limited, 8192)
+
+	var totalBytes int64
+	var binaryProbe []byte
+	var captured []struct {
+		no   int
+		text string
+	}
+
+	lineNo := 0
+	for {
+		var lineBuf []byte
+		totalLineBytes := 0
+		sawEOF := false
+		for {
+			chunk, rerr := br.ReadSlice('\n')
+			if len(chunk) > 0 {
+				totalBytes += int64(len(chunk))
+				if totalBytes > MaxReadFileBytes {
+					return "", false, 0, 0, 0, "", "", "", fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+				}
+				if len(binaryProbe) < 512 {
+					need := 512 - len(binaryProbe)
+					if len(chunk) < need {
+						need = len(chunk)
+					}
+					binaryProbe = append(binaryProbe, chunk[:need]...)
+					for _, b := range chunk[:need] {
+						if b == 0 {
+							return "", false, 0, 0, 0, "", "", "", fmt.Errorf("file %q appears to be binary", relSlash)
+						}
+					}
+				}
+				totalLineBytes += len(chunk)
+				if len(lineBuf) < MaxLineBytes+2 {
+					rem := (MaxLineBytes + 2) - len(lineBuf)
+					if len(chunk) < rem {
+						lineBuf = append(lineBuf, chunk...)
+					} else {
+						lineBuf = append(lineBuf, chunk[:rem]...)
+					}
+				}
+			}
+			if rerr == nil {
+				break
+			}
+			if errors.Is(rerr, bufio.ErrBufferFull) {
+				continue
+			}
+			if errors.Is(rerr, io.EOF) {
+				sawEOF = true
+				break
+			}
+			return "", false, 0, 0, 0, "", "", "", rerr
+		}
+
+		if totalLineBytes == 0 && sawEOF {
+			break
+		}
+		lineNo++
+		// Trim trailing \r\n or \n from captured line prefix when line wasn't truncated past newline.
+		lineTruncated := totalLineBytes > MaxLineBytes+2
+		trimmed := lineBuf
+		if !lineTruncated {
+			if len(trimmed) > 0 && trimmed[len(trimmed)-1] == '\n' {
+				trimmed = trimmed[:len(trimmed)-1]
+				totalLineBytes--
+			}
+			if len(trimmed) > 0 && trimmed[len(trimmed)-1] == '\r' {
+				trimmed = trimmed[:len(trimmed)-1]
+				totalLineBytes--
+			}
+		} else {
+			// Best-effort subtract trailing newline from totalLineBytes if EOF didn't cut before newline.
+			if !sawEOF && totalLineBytes > 0 {
+				totalLineBytes--
+			}
+		}
+		if len(trimmed) > MaxLineBytes {
+			lineTruncated = true
+		}
+
+		if lineNo >= startLine && lineNo <= maxEnd {
+			var lineStr string
+			if lineTruncated {
+				prefix := trimHeadUTF8(string(trimmed), MaxLineBytes)
+				lineStr = fmt.Sprintf("%s... [line %d truncated: %d bytes total]", prefix, lineNo, totalLineBytes)
+			} else {
+				lineStr = string(trimmed)
+			}
+			captured = append(captured, struct {
+				no   int
+				text string
+			}{no: lineNo, text: lineStr})
+		}
+
+		if sawEOF {
+			break
+		}
+	}
+
+	lfW.Flush()
+	contentSHA = hex.EncodeToString(fileHasher.Sum(nil))
+	contentLFSHA = hex.EncodeToString(lfHasher.Sum(nil))
+	total := lineNo
+	if total == 0 {
+		// Genuinely empty 0-byte file inspected from line 1.
+		if startLine <= 1 {
+			return "", false, 1, 1, 0, relSlash, contentSHA, contentLFSHA, nil
+		}
+		return fmt.Sprintf("[file %s has 0 lines; start_line=%d is past EOF]", relSlash, startLine), false, 0, 0, 0, relSlash, contentSHA, contentLFSHA, nil
+	}
+	if startLine > total {
+		return fmt.Sprintf("[file %s has %d lines; start_line=%d is past EOF]", relSlash, total, startLine), false, 0, 0, total, relSlash, contentSHA, contentLFSHA, nil
+	}
+
+	effEnd := endLine
+	if effEnd <= 0 || effEnd > total {
+		effEnd = total
+	}
+	if effEnd > startLine+MaxReadLines-1 {
+		effEnd = startLine + MaxReadLines - 1
 		truncated = true
 	}
 
+	budget := MaxOutputBytes - paginationReserveBytes
+	if budget < 256 {
+		budget = MaxOutputBytes
+	}
+
 	var out strings.Builder
+	firstWritten := 0
 	lastWritten := startLine - 1
-	for i := startLine; i <= endLine && i <= total; i++ {
-		entry := fmt.Sprintf("%d: %s\n", i, lines[i-1])
-		if out.Len()+len(entry) > MaxOutputBytes {
+	for _, item := range captured {
+		if item.no > effEnd {
+			break
+		}
+		entry := fmt.Sprintf("%d: %s\n", item.no, item.text)
+		if out.Len()+len(entry) > budget {
+			if firstWritten == 0 {
+				// Always emit at least startLine so pagination strictly advances.
+				prefix := fmt.Sprintf("%d: ", item.no)
+				suffix := "... [truncated]\n"
+				avail := budget - len(prefix) - len(suffix)
+				if avail < 0 {
+					avail = 0
+				}
+				out.WriteString(prefix)
+				out.WriteString(trimHeadUTF8(item.text, avail))
+				out.WriteString(suffix)
+				firstWritten = item.no
+				lastWritten = item.no
+			}
 			truncated = true
 			break
 		}
 		out.WriteString(entry)
-		lastWritten = i
+		if firstWritten == 0 {
+			firstWritten = item.no
+		}
+		lastWritten = item.no
 	}
 	if truncated && lastWritten < total {
 		out.WriteString(fmt.Sprintf("[truncated at line %d of %d; call read_file with start_line=%d end_line=%d]\n",
 			lastWritten, total, lastWritten+1, min(total, lastWritten+MaxReadLines)))
 	}
-	return out.String(), truncated, nil
+	return out.String(), truncated, firstWritten, lastWritten, total, relSlash, contentSHA, contentLFSHA, nil
+}
+
+// ExtractReadFileEvidence recomputes exact line evidence from delivered read_file text
+// (e.g. after a grace-turn cap trims tool output).
+func ExtractReadFileEvidence(delivered, canonicalRel string) []types.FileEvidence {
+	if strings.TrimSpace(canonicalRel) == "" {
+		return nil
+	}
+	firstLine, lastLine := 0, 0
+	sc := bufio.NewScanner(strings.NewReader(delivered))
+	sc.Buffer(make([]byte, 16*1024), 512*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		colon := strings.Index(line, ": ")
+		if colon <= 0 {
+			continue
+		}
+		n, err := strconv.Atoi(line[:colon])
+		if err != nil || n <= 0 {
+			continue
+		}
+		body := strings.TrimSpace(line[colon+2:])
+		// Require actual surviving non-marker content on the line (prevent crediting a line cut right after its label).
+		if body == "" || body == "... [truncated]" || strings.HasPrefix(body, "[grace-turn output cap reached") {
+			continue
+		}
+		if firstLine == 0 || n < firstLine {
+			firstLine = n
+		}
+		if n > lastLine {
+			lastLine = n
+		}
+	}
+	if firstLine == 0 {
+		return nil
+	}
+	return []types.FileEvidence{{
+		Path:      filepath.ToSlash(canonicalRel),
+		StartLine: firstLine,
+		EndLine:   lastLine,
+		Source:    "read_file",
+	}}
 }
 
 func (s *Sandbox) ListDir(relPath string, maxDepth int) ([]string, error) {
@@ -507,6 +1009,24 @@ func (s *Sandbox) GrepSearch(pattern, relPath, fileGlob string, maxMatches int) 
 
 // ExecuteTool dispatches reviewer tool calls by name and returns (outputText, inspectedPaths, error).
 func (s *Sandbox) ExecuteTool(ctx context.Context, name string, argsJSON string) (string, []string, error) {
+	out, evs, err := s.ExecuteToolWithEvidence(ctx, name, argsJSON)
+	if err != nil {
+		return "", nil, err
+	}
+	seen := map[string]bool{}
+	var paths []string
+	for _, ev := range evs {
+		if ev.Path != "" && !seen[ev.Path] {
+			seen[ev.Path] = true
+			paths = append(paths, ev.Path)
+		}
+	}
+	return out, paths, nil
+}
+
+// ExecuteToolWithEvidence dispatches reviewer tool calls and returns exact range-aware
+// current working-tree evidence derived strictly from delivered content.
+func (s *Sandbox) ExecuteToolWithEvidence(ctx context.Context, name string, argsJSON string) (string, []types.FileEvidence, error) {
 	if strings.TrimSpace(argsJSON) == "" {
 		argsJSON = "{}"
 	}
@@ -542,7 +1062,7 @@ func (s *Sandbox) ExecuteTool(ctx context.Context, name string, argsJSON string)
 		}
 		var out []string
 		for _, item := range arr {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			if s, ok := item.(string); ok && s != "" {
 				out = append(out, s)
 			}
 		}
@@ -552,12 +1072,22 @@ func (s *Sandbox) ExecuteTool(ctx context.Context, name string, argsJSON string)
 	switch name {
 	case "read_file":
 		p := strArg("path")
-		content, _, err := s.ReadFile(p, intArg("start_line"), intArg("end_line"))
+		content, _, firstLine, lastLine, _, canonicalRel, contentSHA, contentLFSHA, err := s.readFileWithMeta(p, intArg("start_line"), intArg("end_line"))
 		if err != nil {
 			return "", nil, err
 		}
-		_, relSlash, _ := s.resolveSafePath(p)
-		return content, []string{relSlash}, nil
+		var evs []types.FileEvidence
+		if firstLine > 0 && lastLine >= firstLine && canonicalRel != "" {
+			evs = []types.FileEvidence{{
+				Path:            canonicalRel,
+				StartLine:       firstLine,
+				EndLine:         lastLine,
+				Source:          "read_file",
+				ContentSHA256:   contentSHA,
+				ContentLFSHA256: contentLFSHA,
+			}}
+		}
+		return content, evs, nil
 
 	case "list_dir":
 		entries, err := s.ListDir(strArg("path"), intArg("max_depth"))
@@ -592,13 +1122,51 @@ func (s *Sandbox) ExecuteTool(ctx context.Context, name string, argsJSON string)
 		return string(b), nil, nil
 
 	case "git_diff":
-		res, err := s.GitDiff(ctx, strArg("base"), strSliceArg("paths"))
+		base := strArg("base")
+		res, err := s.GitDiff(ctx, base, strSliceArg("paths"))
 		if err != nil {
 			return "", nil, err
 		}
-		inspected := extractDiffPaths(res.Output)
+		var evs []types.FileEvidence
+		if res.Available && s.isEligibleWorkingTreeDiffBase(ctx, base) {
+			var linesByFile map[string]map[int]string
+			var pureEmptyFiles map[string]bool
+			var pureDelAnchors map[string]int
+			evs, linesByFile, pureEmptyFiles, pureDelAnchors = ExtractDiffEvidenceWithMeta(res.Output, s.root)
+			type shaPair struct {
+				raw string
+				lf  string
+				ok  bool
+			}
+			shaCache := map[string]shaPair{}
+			for i := range evs {
+				if evs[i].IsDeletion || evs[i].Path == "" {
+					continue
+				}
+				sp, cached := shaCache[evs[i].Path]
+				if !cached {
+					// F-005 & F-006: Fingerprint git_diff evidence when open file verifies EVERY delivered
+					// hunk line matches, OR for genuine pure-deletion hunks (+0,0 empty file or verified anchor).
+					if expLines := linesByFile[evs[i].Path]; len(expLines) > 0 {
+						rawH, lfH, matched := s.hashFileVerifyingDiffLines(evs[i].Path, expLines)
+						sp = shaPair{raw: rawH, lf: lfH, ok: matched}
+					} else if pureEmptyFiles[evs[i].Path] {
+						rawH, lfH, matched := s.hashEmptyFileVerified(evs[i].Path)
+						sp = shaPair{raw: rawH, lf: lfH, ok: matched}
+					} else if minLines := pureDelAnchors[evs[i].Path]; minLines > 0 {
+						rawH, lfH, matched := s.hashFileVerifyingMinLines(evs[i].Path, minLines)
+						sp = shaPair{raw: rawH, lf: lfH, ok: matched}
+					}
+					shaCache[evs[i].Path] = sp
+				}
+				if sp.ok {
+					evs[i].ContentSHA256 = sp.raw
+					evs[i].ContentLFSHA256 = sp.lf
+				}
+			}
+		}
 		b, _ := json.Marshal(res)
-		return string(b), inspected, nil
+		return string(b), evs, nil
 
 	case "git_log":
 		res, err := s.GitLog(ctx, intArg("limit"), strArg("path"))
@@ -614,12 +1182,9 @@ func (s *Sandbox) ExecuteTool(ctx context.Context, name string, argsJSON string)
 		if err != nil {
 			return "", nil, err
 		}
-		var inspected []string
-		if p != "" && res.Available {
-			inspected = []string{filepath.ToSlash(filepath.Clean(p))}
-		}
+		// Historical git revision output never establishes live working-tree freshness.
 		b, _ := json.Marshal(res)
-		return string(b), inspected, nil
+		return string(b), nil, nil
 
 	case "run_verify_command":
 		res, err := s.RunVerifyCommand(ctx, strArg("command_id"))
@@ -634,19 +1199,4 @@ func (s *Sandbox) ExecuteTool(ctx context.Context, name string, argsJSON string)
 	}
 }
 
-func extractDiffPaths(diffOut string) []string {
-	seen := map[string]bool{}
-	var paths []string
-	sc := bufio.NewScanner(strings.NewReader(diffOut))
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "+++ b/") {
-			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ b/"))
-			if p != "" && p != "/dev/null" && !seen[p] {
-				seen[p] = true
-				paths = append(paths, filepath.ToSlash(p))
-			}
-		}
-	}
-	return paths
-}
+// End of Sandbox tool dispatchers.

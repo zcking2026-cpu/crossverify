@@ -83,7 +83,7 @@ func TestMagpieOpenAIChatToolLoopAndEmptyArgsTolerance(t *testing.T) {
 			"choices": []any{map[string]any{
 				"message": map[string]any{
 					"role":    "assistant",
-					"content": "Done.\n```json\n{\"verdict\":\"PASS\",\"summary\":\"Verified\",\"derived_invariants\":[],\"stage1_plan_checks\":[],\"stage2_code_and_tests\":{\"test_integrity_status\":\"SOLID\",\"commands_run\":[],\"requested_host_commands\":[],\"findings\":[]},\"stage3_security_invariants\":{\"findings\":[]},\"findings\":[]}\n```",
+					"content": "Done.\n```json\n{\"verdict\":\"PASS\",\"summary\":\"Verified\",\"derived_invariants\":[{\"id\":\"INV-1\",\"description\":\"Verify returns bool\",\"source_ref\":\"internal/auth.go:2\"}],\"stage1_plan_checks\":[{\"requirement\":\"Verify auth\",\"status\":\"IMPLEMENTED\",\"evidence\":\"internal/auth.go:2\"}],\"stage2_code_and_tests\":{\"test_integrity_status\":\"SOLID\",\"commands_run\":[],\"requested_host_commands\":[]},\"stage3_security_invariants\":{},\"findings\":[]}\n```",
 				},
 			}},
 		})
@@ -92,15 +92,16 @@ func TestMagpieOpenAIChatToolLoopAndEmptyArgsTolerance(t *testing.T) {
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:          "aud_1",
-		AuditType:        types.AuditCodeDelivery,
-		Target:           types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-		Sandbox:          sb,
-		SystemPrompt:     "sys",
-		UserPrompt:       "user",
-		MaxTurns:         10,
-		SubstantiveRound: 1,
-		MaxRounds:        3,
+		AuditID:            "aud_1",
+		AuditType:          types.AuditCodeDelivery,
+		Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		Sandbox:            sb,
+		SystemPrompt:       "sys",
+		UserPrompt:         "user",
+		MaxTurns:           10,
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 	}, nil)
 	if err != nil {
 		t.Fatalf("RunRound failed: %v", err)
@@ -141,7 +142,7 @@ func TestMagpieMalformedToolJSONRetryAndRule1CorrectiveTurn(t *testing.T) {
 				"choices": []any{map[string]any{
 					"message": map[string]any{
 						"role":    "assistant",
-						"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[{"id":"F-001","stage":3,"severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"author says fixed","counterexample_or_impact":""}]}`,
+						"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"auth ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"fix auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":3,"severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"author says fixed","counterexample_or_impact":""}]}`,
 					},
 				}},
 			})
@@ -164,7 +165,7 @@ func TestMagpieMalformedToolJSONRetryAndRule1CorrectiveTurn(t *testing.T) {
 				"choices": []any{map[string]any{
 					"message": map[string]any{
 						"role":    "assistant",
-						"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[{"id":"F-001","stage":3,"severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified directly","counterexample_or_impact":""}]}`,
+						"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"auth ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"fix auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":3,"severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified directly","counterexample_or_impact":""}]}`,
 					},
 				}},
 			})
@@ -174,16 +175,17 @@ func TestMagpieMalformedToolJSONRetryAndRule1CorrectiveTurn(t *testing.T) {
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:          "aud_r1",
-		AuditType:        types.AuditCodeDelivery,
-		Target:           types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-		Sandbox:          sb,
-		SystemPrompt:     "sys",
-		UserPrompt:       "reverify",
-		MaxTurns:         10,
-		SubstantiveRound: 2,
-		MaxRounds:        3,
-		PriorFindings:    []types.Finding{{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}},
+		AuditID:            "aud_r1",
+		AuditType:          types.AuditCodeDelivery,
+		Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		Sandbox:            sb,
+		SystemPrompt:       "sys",
+		UserPrompt:         "reverify",
+		MaxTurns:           10,
+		SubstantiveRound:   2,
+		MaxRounds:          3,
+		PriorFindings:      []types.Finding{{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 	}, nil)
 	if err != nil {
 		t.Fatalf("RunRound failed: %v", err)
@@ -206,6 +208,12 @@ func TestMagpieWrapUpNudgeAtMaxTurnsMinus2(t *testing.T) {
 		n := turn.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if n <= 2 {
+			toolName := "read_file"
+			toolArgs := `{"path":"internal/auth.go"}`
+			if n == 2 {
+				toolName = "list_dir"
+				toolArgs = `{}`
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{
 					"message": map[string]any{
@@ -213,7 +221,7 @@ func TestMagpieWrapUpNudgeAtMaxTurnsMinus2(t *testing.T) {
 						"tool_calls": []any{map[string]any{
 							"id":       "c",
 							"type":     "function",
-							"function": map[string]any{"name": "list_dir", "arguments": `{}`},
+							"function": map[string]any{"name": toolName, "arguments": toolArgs},
 						}},
 					},
 				}},
@@ -224,7 +232,7 @@ func TestMagpieWrapUpNudgeAtMaxTurnsMinus2(t *testing.T) {
 			"choices": []any{map[string]any{
 				"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+					"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"verified","source_ref":"inline:scope"}],"stage1_plan_checks":[{"requirement":"check workspace","status":"IMPLEMENTED","evidence":"inline:scope"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
 				},
 			}},
 		})
@@ -233,15 +241,16 @@ func TestMagpieWrapUpNudgeAtMaxTurnsMinus2(t *testing.T) {
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:          "aud_wrap",
-		AuditType:        types.AuditCodeDelivery,
-		Target:           types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-		Sandbox:          sb,
-		SystemPrompt:     "sys",
-		UserPrompt:       "user",
-		MaxTurns:         4,
-		SubstantiveRound: 1,
-		MaxRounds:        3,
+		AuditID:            "aud_wrap",
+		AuditType:          types.AuditCodeDelivery,
+		Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		Sandbox:            sb,
+		SystemPrompt:       "sys",
+		UserPrompt:         "user",
+		MaxTurns:           4,
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 	}, nil)
 	if err != nil {
 		t.Fatalf("RunRound failed: %v", err)
@@ -284,24 +293,26 @@ func TestMagpieAnthropicMessagesDialect(t *testing.T) {
 			"content": []any{
 				map[string]any{
 					"type": "text",
-					"text": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+					"text": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"auth ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"verify auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
 				},
 			},
+			"usage": map[string]any{"input_tokens": 120, "output_tokens": 30},
 		})
 	}))
 	defer srv.Close()
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:          "aud_anth",
-		AuditType:        types.AuditCodeDelivery,
-		Target:           types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
-		Sandbox:          sb,
-		SystemPrompt:     "sys",
-		UserPrompt:       "user",
-		MaxTurns:         10,
-		SubstantiveRound: 1,
-		MaxRounds:        3,
+		AuditID:            "aud_anth",
+		AuditType:          types.AuditCodeDelivery,
+		Target:             types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
+		Sandbox:            sb,
+		SystemPrompt:       "sys",
+		UserPrompt:         "user",
+		MaxTurns:           10,
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 	}, nil)
 	if err != nil {
 		t.Fatalf("anthropic RunRound failed: %v", err)
@@ -327,11 +338,26 @@ func TestMagpieFailoverAutoVsExplicitAndColdRestart(t *testing.T) {
 			t.Fatalf("expected cold restart on failover without prior dialect transcript")
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if !strings.Contains(string(body), `"role":"tool"`) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{map[string]any{
+							"id":       "fb_r",
+							"type":     "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"internal/auth.go"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{
 				"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+					"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"verified","source_ref":"internal/auth.go:1"}],"stage1_plan_checks":[{"requirement":"verify","status":"IMPLEMENTED","evidence":"internal/auth.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
 				},
 			}},
 		})
@@ -360,17 +386,18 @@ func TestMagpieFailoverAutoVsExplicitAndColdRestart(t *testing.T) {
 
 	// 2. Auto-routing (AllowFailover=true) -> fails over to fallback with cold restart (drops prior transcript).
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:         "aud_auto",
-		AuditType:       types.AuditCodeDelivery,
-		Target:          primary,
-		FallbackTargets: []types.ModelConfig{fallback},
-		AllowFailover:   true,
-		Sandbox:         sb,
-		SystemPrompt:    "sys",
-		UserPrompt:      "user",
-		PriorTranscript: []byte(`[{"role":"user","content":"STALE_PRIOR_MARKER"}]`),
-		PriorDialect:    "openai_chat",
-		MaxTurns:        5,
+		AuditID:            "aud_auto",
+		AuditType:          types.AuditCodeDelivery,
+		Target:             primary,
+		FallbackTargets:    []types.ModelConfig{fallback},
+		AllowFailover:      true,
+		Sandbox:            sb,
+		SystemPrompt:       "sys",
+		UserPrompt:         "user",
+		PriorTranscript:    []byte(`[{"role":"user","content":"STALE_PRIOR_MARKER"}]`),
+		PriorDialect:       "openai_chat",
+		MaxTurns:           5,
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 	}, nil)
 	if err != nil {
 		t.Fatalf("AllowFailover=true failed: %v", err)
@@ -426,12 +453,18 @@ func TestMagpieAnthropicWrapUpMergesConsecutiveUserMessages(t *testing.T) {
 		n := turn.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if n <= 2 {
+			toolName := "read_file"
+			toolInput := map[string]any{"path": "internal/auth.go"}
+			if n == 2 {
+				toolName = "list_dir"
+				toolInput = map[string]any{}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"content": []any{map[string]any{
 					"type":  "tool_use",
 					"id":    "tu_x",
-					"name":  "list_dir",
-					"input": map[string]any{},
+					"name":  toolName,
+					"input": toolInput,
 				}},
 			})
 			return
@@ -439,7 +472,7 @@ func TestMagpieAnthropicWrapUpMergesConsecutiveUserMessages(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"content": []any{map[string]any{
 				"type": "text",
-				"text": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+				"text": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"verified","source_ref":"inline:scope"}],"stage1_plan_checks":[{"requirement":"verify","status":"IMPLEMENTED","evidence":"inline:scope"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
 			}},
 		})
 	}))
@@ -447,15 +480,16 @@ func TestMagpieAnthropicWrapUpMergesConsecutiveUserMessages(t *testing.T) {
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:          "aud_anth_wrap",
-		AuditType:        types.AuditCodeDelivery,
-		Target:           types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
-		Sandbox:          sb,
-		SystemPrompt:     "sys",
-		UserPrompt:       "user",
-		MaxTurns:         4,
-		SubstantiveRound: 1,
-		MaxRounds:        3,
+		AuditID:            "aud_anth_wrap",
+		AuditType:          types.AuditCodeDelivery,
+		Target:             types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
+		Sandbox:            sb,
+		SystemPrompt:       "sys",
+		UserPrompt:         "user",
+		MaxTurns:           4,
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 	}, nil)
 	if err != nil || out.Eval.Result.Verdict != types.VerdictPass {
 		t.Fatalf("anthropic wrap-up failed: out=%+v err=%v", out, err)

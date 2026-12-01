@@ -21,6 +21,7 @@ type EngineHealth struct {
 type RoundRequest struct {
 	AuditID                string
 	AuditType              types.AuditType
+	DeliveryMode           types.DeliveryMode
 	Target                 types.ModelConfig
 	FallbackTargets        []types.ModelConfig
 	AllowFailover          bool
@@ -31,22 +32,42 @@ type RoundRequest struct {
 	PriorDialect           string
 	ColdStart              bool
 	MaxTurns               int
+	SoftContextBytes       int
+	HardContextBytes       int
 	SubstantiveRound       int
 	MaxRounds              int
+	PriorVerdict           types.Verdict
+	PriorStage1Checks      []types.Stage1Check
 	PriorFindings          []types.Finding
 	PriorRequestedCommands []string
+	PriorFailedCommands    []types.ExecutedCommandResult
+	TrustedCommands        map[string]types.VerifyCommand
+	RequiredInspectPaths      []string
+	WorkspaceChangedFiles     []string
+	WorkspaceChangedKnown     bool
+	WorkspaceDocsOnlyEligible bool
+	WorkspaceNonDocModePaths  []string
+	WorkspaceDirtyFiles       []string
+	FilteredStagedFiles       []string
+	CodeRevisionChanged       bool
+	SubmittedOptionIDs        []string
 	HostCommandOutputs     []types.HostCommandOutput
 	InlineRev              *types.InlineArtifactRev
 	IsCancelled            func() bool
 }
 
 type RoundOutcome struct {
-	Eval       gate.EvalOutput
-	UsedModel  types.ModelConfig
-	Transcript []byte
-	Dialect    string
-	TurnsUsed  int
-	ToolCalls  []types.ToolCallRecord
+	Eval              gate.EvalOutput
+	UsedModel         types.ModelConfig
+	Transcript        []byte
+	Dialect           string
+	TurnsUsed         int
+	ToolCalls         []types.ToolCallRecord
+	InspectedEvidence []types.FileEvidence
+	ExecutedCmds      []types.ExecutedCommandResult
+	Attempts          []types.AttemptTelemetry
+	Warnings          []string
+	DurationMs        int64
 }
 
 // ReviewerEngine is the pluggable V1/V2 backend boundary (V1: magpie-api, V2: native-cli).

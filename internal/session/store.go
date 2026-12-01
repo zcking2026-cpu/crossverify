@@ -78,6 +78,10 @@ func NewAuditID() string {
 	return "aud_" + randomHex(8)
 }
 
+func NewAttemptID() string {
+	return "att_" + randomHex(6)
+}
+
 func (s *Store) Save(sess *types.Session) error {
 	if sess == nil {
 		return errors.New("session is nil")
@@ -153,18 +157,60 @@ func (s *Store) Load(auditID string) (*types.Session, error) {
 }
 
 func (s *Store) WriteCancelMarker(auditID string) error {
+	return s.WriteCancelMarkerForAttempt(auditID, "")
+}
+
+// WriteCancelMarkerForAttempt writes a cancel marker scoped to attemptID (when non-empty) so a
+// cancellation targeting Attempt A can never cancel a newer concurrent Attempt B (F-003).
+func (s *Store) WriteCancelMarkerForAttempt(auditID, attemptID string) error {
 	if err := validateID(auditID); err != nil {
 		return err
 	}
-	return os.WriteFile(s.cancelPath(auditID), []byte("cancel\n"), 0o600)
+	l := s.lockFor(auditID)
+	l.Lock()
+	defer l.Unlock()
+
+	content := "cancel\n"
+	if strings.TrimSpace(attemptID) != "" {
+		content = strings.TrimSpace(attemptID) + "\n"
+	}
+	target := s.cancelPath(auditID)
+	tmp := target + ".tmp." + randomHex(4)
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(target)
+		if err2 := os.Rename(tmp, target); err2 != nil {
+			_ = os.Remove(tmp)
+			return err2
+		}
+	}
+	return nil
 }
 
 func (s *Store) IsCancelRequested(auditID string) bool {
+	return s.IsCancelRequestedForAttempt(auditID, "")
+}
+
+// IsCancelRequestedForAttempt reports whether a cancel marker exists that applies to attemptID.
+// A marker scoped to a different attemptID returns false so Attempt B is immune to Attempt A's marker (F-003).
+func (s *Store) IsCancelRequestedForAttempt(auditID, attemptID string) bool {
 	if err := validateID(auditID); err != nil {
 		return false
 	}
-	_, err := os.Stat(s.cancelPath(auditID))
-	return err == nil
+	raw, err := os.ReadFile(s.cancelPath(auditID))
+	if err != nil {
+		return false
+	}
+	marker := strings.TrimSpace(string(raw))
+	if marker == "" || marker == "cancel" {
+		return true
+	}
+	if strings.TrimSpace(attemptID) == "" {
+		return true
+	}
+	return marker == strings.TrimSpace(attemptID)
 }
 
 func (s *Store) ClearCancelMarker(auditID string) error {

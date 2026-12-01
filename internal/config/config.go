@@ -23,13 +23,57 @@ type MagpieConfig struct {
 	RequestTimeoutSeconds int    `yaml:"request_timeout_seconds"`
 }
 
+const (
+	DefaultOptionSelectionMaxTurns = 12
+	DefaultSoftContextBytes        = 262144
+	DefaultHardContextBytes        = 524288
+	MinOverrideMaxTurns            = 4
+	MaxOverrideMaxTurns            = 40
+)
+
 type DefaultsConfig struct {
-	WaitSeconds      int                 `yaml:"wait_seconds"`
-	MaxRounds        int                 `yaml:"max_rounds"`
-	MaxTurnsPerRound int                 `yaml:"max_turns_per_round"`
-	ReviewerCount    int                 `yaml:"reviewer_count"`
-	ReverifyScope    types.ReverifyScope `yaml:"reverify_scope"`
-	AllowSameFamily  bool                `yaml:"allow_same_family"`
+	WaitSeconds                    int                 `yaml:"wait_seconds"`
+	MaxRounds                      int                 `yaml:"max_rounds"`
+	MaxTurnsPerRound               int                 `yaml:"max_turns_per_round"`
+	DesignMaxTurns                 int                 `yaml:"design_max_turns,omitempty"`
+	OptionSelectionMaxTurns        int                 `yaml:"option_selection_max_turns,omitempty"`
+	ReverifyMaxTurns               int                 `yaml:"reverify_max_turns,omitempty"`
+	DesignReasoningEffort          string              `yaml:"design_reasoning_effort,omitempty"`
+	OptionSelectionReasoningEffort string              `yaml:"option_selection_reasoning_effort,omitempty"`
+	ReverifyReasoningEffort        string              `yaml:"reverify_reasoning_effort,omitempty"`
+	SoftContextBytes               int                 `yaml:"soft_context_bytes,omitempty"`
+	HardContextBytes               int                 `yaml:"hard_context_bytes,omitempty"`
+	ReviewerCount                  int                 `yaml:"reviewer_count"`
+	ReverifyScope                  types.ReverifyScope `yaml:"reverify_scope"`
+	AllowSameFamily                bool                `yaml:"allow_same_family"`
+}
+
+// ValidateReasoningEffort validates an optional reasoning_effort string ("" = inherit).
+func ValidateReasoningEffort(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", nil
+	}
+	switch v {
+	case "low", "medium", "high", "xhigh", "none":
+		return v, nil
+	default:
+		return "", fmt.Errorf("invalid reasoning_effort %q (allowed: low, medium, high, xhigh, none)", raw)
+	}
+}
+
+// ValidateOverrideMaxTurns validates an optional new max_turns override (0 = inherit).
+func ValidateOverrideMaxTurns(n int) error {
+	if n == 0 {
+		return nil
+	}
+	if n < 0 {
+		return fmt.Errorf("invalid max_turns %d: must be >= 0 (0 inherits default)", n)
+	}
+	if n < MinOverrideMaxTurns || n > MaxOverrideMaxTurns {
+		return fmt.Errorf("invalid max_turns %d: explicit override must be in [%d, %d]", n, MinOverrideMaxTurns, MaxOverrideMaxTurns)
+	}
+	return nil
 }
 
 type ProjectConfig struct {
@@ -78,12 +122,15 @@ func DefaultConfig() *Config {
 			RequestTimeoutSeconds: 180,
 		},
 		Defaults: DefaultsConfig{
-			WaitSeconds:      25,
-			MaxRounds:        3,
-			MaxTurnsPerRound: 20,
-			ReviewerCount:    1,
-			ReverifyScope:    types.ScopeFailingOnly,
-			AllowSameFamily:  false,
+			WaitSeconds:             25,
+			MaxRounds:               3,
+			MaxTurnsPerRound:        20,
+			OptionSelectionMaxTurns: DefaultOptionSelectionMaxTurns,
+			SoftContextBytes:        DefaultSoftContextBytes,
+			HardContextBytes:        DefaultHardContextBytes,
+			ReviewerCount:           1,
+			ReverifyScope:           types.ScopeFailingOnly,
+			AllowSameFamily:         false,
 		},
 		Models:   []types.ModelConfig{},
 		Projects: map[string]ProjectConfig{},
@@ -123,6 +170,29 @@ func applyDefaults(cfg *Config) {
 	if cfg.Defaults.MaxTurnsPerRound <= 0 {
 		cfg.Defaults.MaxTurnsPerRound = 20
 	}
+	if cfg.Defaults.OptionSelectionMaxTurns == 0 {
+		cfg.Defaults.OptionSelectionMaxTurns = DefaultOptionSelectionMaxTurns
+	}
+	if cfg.Defaults.SoftContextBytes == 0 {
+		if cfg.Defaults.HardContextBytes > 0 && cfg.Defaults.HardContextBytes < DefaultSoftContextBytes {
+			cfg.Defaults.SoftContextBytes = cfg.Defaults.HardContextBytes / 2
+			if cfg.Defaults.SoftContextBytes <= 0 {
+				cfg.Defaults.SoftContextBytes = cfg.Defaults.HardContextBytes
+			}
+		} else {
+			cfg.Defaults.SoftContextBytes = DefaultSoftContextBytes
+		}
+	}
+	if cfg.Defaults.HardContextBytes == 0 {
+		cfg.Defaults.HardContextBytes = DefaultHardContextBytes
+		if cfg.Defaults.HardContextBytes < cfg.Defaults.SoftContextBytes {
+			cfg.Defaults.HardContextBytes = cfg.Defaults.SoftContextBytes * 2
+		}
+	}
+	// Never silently raise an explicitly configured HardContextBytes ceiling.
+	if cfg.Defaults.HardContextBytes < cfg.Defaults.SoftContextBytes {
+		cfg.Defaults.SoftContextBytes = cfg.Defaults.HardContextBytes
+	}
 	if cfg.Defaults.ReviewerCount <= 0 {
 		cfg.Defaults.ReviewerCount = 1
 	}
@@ -158,8 +228,52 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	if err := validateDefaults(cfg); err != nil {
+		return nil, fmt.Errorf("invalid config %s: %w", path, err)
+	}
 	applyDefaults(cfg)
 	return cfg, nil
+}
+
+func validateDefaults(cfg *Config) error {
+	if cfg == nil {
+		return nil
+	}
+	d := &cfg.Defaults
+	if err := ValidateOverrideMaxTurns(d.DesignMaxTurns); err != nil {
+		return fmt.Errorf("defaults.design_max_turns: %w", err)
+	}
+	if err := ValidateOverrideMaxTurns(d.OptionSelectionMaxTurns); err != nil {
+		return fmt.Errorf("defaults.option_selection_max_turns: %w", err)
+	}
+	if err := ValidateOverrideMaxTurns(d.ReverifyMaxTurns); err != nil {
+		return fmt.Errorf("defaults.reverify_max_turns: %w", err)
+	}
+	if d.SoftContextBytes < 0 {
+		return fmt.Errorf("defaults.soft_context_bytes must be >= 0")
+	}
+	if d.HardContextBytes < 0 {
+		return fmt.Errorf("defaults.hard_context_bytes must be >= 0")
+	}
+	if d.SoftContextBytes > 0 && d.HardContextBytes > 0 && d.HardContextBytes < d.SoftContextBytes {
+		return fmt.Errorf("defaults.hard_context_bytes (%d) must be >= soft_context_bytes (%d)", d.HardContextBytes, d.SoftContextBytes)
+	}
+	var err error
+	if d.DesignReasoningEffort, err = ValidateReasoningEffort(d.DesignReasoningEffort); err != nil {
+		return fmt.Errorf("defaults.design_reasoning_effort: %w", err)
+	}
+	if d.OptionSelectionReasoningEffort, err = ValidateReasoningEffort(d.OptionSelectionReasoningEffort); err != nil {
+		return fmt.Errorf("defaults.option_selection_reasoning_effort: %w", err)
+	}
+	if d.ReverifyReasoningEffort, err = ValidateReasoningEffort(d.ReverifyReasoningEffort); err != nil {
+		return fmt.Errorf("defaults.reverify_reasoning_effort: %w", err)
+	}
+	for i := range cfg.Models {
+		// Preserve backward compatibility with existing configs that specify provider-specific
+		// baseline reasoning_effort values outside the v1.1 override enum (F-007).
+		cfg.Models[i].ReasoningEffort = strings.TrimSpace(cfg.Models[i].ReasoningEffort)
+	}
+	return nil
 }
 
 func Save(path string, cfg *Config) error {

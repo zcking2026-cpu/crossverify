@@ -3,38 +3,15 @@ package gate
 import (
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"crossverify/internal/types"
 )
 
-type parsedLoc struct {
-	file      string
-	startLine int
-	endLine   int
-}
-
-func parseLocationRange(loc string) parsedLoc {
-	loc = strings.TrimSpace(loc)
-	file, isInline := extractLocationFile(loc)
-	if isInline {
-		return parsedLoc{file: strings.ToLower(loc)}
-	}
-	pl := parsedLoc{file: file}
-	if idx := strings.LastIndex(loc, ":"); idx > 1 {
-		tail := loc[idx+1:]
-		if dash := strings.Index(tail, "-"); dash > 0 {
-			s, err1 := strconv.Atoi(tail[:dash])
-			e, err2 := strconv.Atoi(tail[dash+1:])
-			if err1 == nil && err2 == nil {
-				pl.startLine = s
-				pl.endLine = e
-			}
-		} else if n, err := strconv.Atoi(tail); err == nil {
-			pl.startLine = n
-			pl.endLine = n
-		}
+func parseLocationRange(loc, workspaceRoot string) parsedLoc {
+	pl, ok := parseLocation(loc, workspaceRoot)
+	if !ok {
+		return parsedLoc{file: strings.ToLower(strings.TrimSpace(loc))}
 	}
 	return pl
 }
@@ -74,6 +51,12 @@ func namespaceFindingID(alias, id string) string {
 // SynthesizeMultiModel performs deterministic Go correlation across multiple reviewer results
 // without an extra LLM call, preserving 100% of raw per-model verdicts and single-model catches.
 func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []string, failedModels map[string]string) types.SynthesizedReport {
+	return SynthesizeMultiModelForWorkspace(perModel, modelOrder, failedModels, "", nil)
+}
+
+// SynthesizeMultiModelForWorkspace adds canonical workspace-root location normalization,
+// effective-model deduplication after failover, and option_selection recommendation consensus.
+func SynthesizeMultiModelForWorkspace(perModel map[string]*types.RoundResult, modelOrder []string, failedModels map[string]string, workspaceRoot string, usedModels map[string]string) types.SynthesizedReport {
 	order := modelOrder
 	if len(order) == 0 {
 		for k := range perModel {
@@ -95,14 +78,30 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 		SingleModelCatches:  []types.SingleModelCatch{},
 		DirectDisagreements: []types.Disagreement{},
 	}
+	if len(usedModels) > 0 {
+		report.UsedModels = map[string]string{}
+		for k, v := range usedModels {
+			report.UsedModels[k] = v
+		}
+	}
+
+	effectiveModelFor := func(alias string) string {
+		if m := strings.TrimSpace(usedModels[alias]); m != "" {
+			return strings.ToLower(m)
+		}
+		return strings.ToLower(alias)
+	}
 
 	type taggedFinding struct {
-		model   string
-		finding types.Finding
-		loc     parsedLoc
+		model          string
+		effectiveModel string
+		finding        types.Finding
+		loc            parsedLoc
 	}
 	var all []taggedFinding
 	reqCmdSeen := map[string]bool{}
+	seenEffective := map[string]string{} // effectiveModel -> first alias
+	duplicateEffective := false
 
 	for _, alias := range order {
 		if errMsg, failed := failedModels[alias]; failed {
@@ -113,6 +112,17 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 		if !ok || res == nil {
 			continue
 		}
+		eff := effectiveModelFor(alias)
+		if firstAlias, dup := seenEffective[eff]; dup {
+			duplicateEffective = true
+			report.DirectDisagreements = append(report.DirectDisagreements, types.Disagreement{
+				Area: "duplicate_effective_model",
+				Note: fmt.Sprintf("Reviewer slots %q and %q both evaluated using effective model %q after failover; results cannot count as independent multi-model consensus.", firstAlias, alias, eff),
+			})
+		} else {
+			seenEffective[eff] = alias
+		}
+
 		// Copy findings with namespaced IDs for unambiguous multi-model attribution.
 		cp := *res
 		cp.Findings = make([]types.Finding, len(res.Findings))
@@ -120,9 +130,10 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 			f.ID = namespaceFindingID(alias, f.ID)
 			cp.Findings[i] = f
 			all = append(all, taggedFinding{
-				model:   alias,
-				finding: f,
-				loc:     parseLocationRange(f.Location),
+				model:          alias,
+				effectiveModel: eff,
+				finding:        f,
+				loc:            parseLocationRange(f.Location, workspaceRoot),
 			})
 		}
 		report.PerModelVerdicts[alias] = cp.Verdict
@@ -136,7 +147,7 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 		}
 	}
 
-	// Deterministic clustering of overlapping findings across >=2 distinct models.
+	// Deterministic clustering of overlapping findings across >=2 distinct effective models.
 	used := make([]bool, len(all))
 	consensusSeq := 0
 	for i := 0; i < len(all); i++ {
@@ -144,17 +155,17 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 			continue
 		}
 		cluster := []int{i}
-		modelsInCluster := map[string]bool{all[i].model: true}
+		effInCluster := map[string]bool{all[i].effectiveModel: true}
 		for j := i + 1; j < len(all); j++ {
-			if used[j] || modelsInCluster[all[j].model] {
+			if used[j] || effInCluster[all[j].effectiveModel] {
 				continue
 			}
 			if all[i].finding.Stage == all[j].finding.Stage && locationsOverlap(all[i].loc, all[j].loc) {
 				cluster = append(cluster, j)
-				modelsInCluster[all[j].model] = true
+				effInCluster[all[j].effectiveModel] = true
 			}
 		}
-		if len(modelsInCluster) >= 2 {
+		if len(effInCluster) >= 2 {
 			consensusSeq++
 			var ids []string
 			var models []string
@@ -187,12 +198,18 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 		}
 	}
 
-	// Detect direct disagreements across participating models.
+	// Detect direct disagreements across participating models (verdict split OR option recommendation split).
 	hasPass := false
 	hasFail := false
 	hasNeedsEvidence := false
 	hasEscalate := false
-	for _, v := range report.PerModelVerdicts {
+	optionPicks := map[string]string{} // alias -> recommended_option
+	uniquePicks := map[string]bool{}
+	for _, alias := range order {
+		v, ok := report.PerModelVerdicts[alias]
+		if !ok {
+			continue
+		}
 		switch v {
 		case types.VerdictPass:
 			hasPass = true
@@ -202,6 +219,12 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 			hasNeedsEvidence = true
 		case types.VerdictEscalate:
 			hasEscalate = true
+		}
+		if res := report.PerModelResults[alias]; res != nil && res.OptionEvaluation != nil {
+			if pick := strings.TrimSpace(res.OptionEvaluation.RecommendedOption); pick != "" && v == types.VerdictPass {
+				optionPicks[alias] = pick
+				uniquePicks[pick] = true
+			}
 		}
 	}
 	if hasPass && (hasFail || hasEscalate) {
@@ -215,10 +238,26 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 			Note:          "Models disagreed on overall PASS vs FAIL/ESCALATE verdict; unanimous gate requires resolving all blocking findings.",
 		})
 	}
+	optionSplit := len(uniquePicks) >= 2
+	if optionSplit {
+		mv := map[string]types.Verdict{}
+		var parts []string
+		for _, alias := range order {
+			if pick, ok := optionPicks[alias]; ok {
+				mv[alias] = report.PerModelVerdicts[alias]
+				parts = append(parts, fmt.Sprintf("%s=%s", alias, pick))
+			}
+		}
+		report.DirectDisagreements = append(report.DirectDisagreements, types.Disagreement{
+			Area:          "recommended_option",
+			ModelVerdicts: mv,
+			Note:          fmt.Sprintf("Reviewers recommended different options (%s); escalating to human for final choice.", strings.Join(parts, ", ")),
+		})
+	}
 
-	// Unanimous gate precedence: ESCALATE (or failed model) > FAIL > NEEDS_HOST_EVIDENCE > PASS.
+	// Unanimous gate precedence: ESCALATE (or failed/duplicate/option-split model) > FAIL > NEEDS_HOST_EVIDENCE > PASS.
 	switch {
-	case len(report.FailedModels) > 0 || hasEscalate || len(report.PerModelVerdicts) == 0:
+	case len(report.FailedModels) > 0 || hasEscalate || optionSplit || duplicateEffective || len(report.PerModelVerdicts) == 0:
 		report.AggregateVerdict = types.VerdictEscalate
 	case hasFail:
 		report.AggregateVerdict = types.VerdictFail
