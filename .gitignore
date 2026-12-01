@@ -1,0 +1,5 @@
+bin/
+.superpowers/
+*.exe
+*.test
+*.out
