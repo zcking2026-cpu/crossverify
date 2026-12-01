@@ -272,6 +272,27 @@ type anthropicMsg struct {
 	Content any    `json:"content"`
 }
 
+// appendAnthropicUserText appends a user text instruction without creating two consecutive
+// role="user" messages (which Anthropic's /v1/messages rejects with HTTP 400).
+func appendAnthropicUserText(msgs []anthropicMsg, text string) []anthropicMsg {
+	if len(msgs) > 0 && msgs[len(msgs)-1].Role == "user" {
+		last := &msgs[len(msgs)-1]
+		block := map[string]any{"type": "text", "text": text}
+		switch c := last.Content.(type) {
+		case string:
+			last.Content = []map[string]any{{"type": "text", "text": c}, block}
+		case []map[string]any:
+			last.Content = append(c, block)
+		case []any:
+			last.Content = append(c, block)
+		default:
+			last.Content = []map[string]any{block}
+		}
+		return msgs
+	}
+	return append(msgs, anthropicMsg{Role: "user", Content: text})
+}
+
 func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundRequest, onProgress ProgressCallback) (RoundOutcome, error) {
 	dialect := req.Target.APIFormat
 	if dialect == "" {
@@ -293,7 +314,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 		if canResume {
 			_ = json.Unmarshal(req.PriorTranscript, &anthMsgs)
 		}
-		anthMsgs = append(anthMsgs, anthropicMsg{Role: "user", Content: req.UserPrompt})
+		anthMsgs = appendAnthropicUserText(anthMsgs, req.UserPrompt)
 	} else {
 		if canResume {
 			_ = json.Unmarshal(req.PriorTranscript, &oaiMsgs)
@@ -340,7 +361,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			wrapUpInjected = true
 			nudge := m.promptBuilder.WrapUpPrompt(maxTurns - turn + 1)
 			if dialect == "anthropic_messages" {
-				anthMsgs = append(anthMsgs, anthropicMsg{Role: "user", Content: nudge})
+				anthMsgs = appendAnthropicUserText(anthMsgs, nudge)
 			} else {
 				oaiMsgs = append(oaiMsgs, openAIMsg{Role: "user", Content: nudge})
 			}
@@ -371,6 +392,13 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			if err != nil {
 				return RoundOutcome{}, err
 			}
+			// Synthesize stable non-empty tool_call IDs when an upstream omits id (prevents HTTP 400).
+			for i := range calls {
+				if strings.TrimSpace(calls[i].ID) == "" {
+					calls[i].ID = fmt.Sprintf("call_%d_%d", turn, i+1)
+				}
+			}
+			rawAssistant.ToolCalls = calls
 			oaiMsgs = append(oaiMsgs, rawAssistant)
 			assistantText = text
 			for _, c := range calls {
@@ -463,7 +491,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 				parseRetries++
 				fixMsg := fmt.Sprintf("Your response could not be parsed as a valid RoundResult JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", err)
 				if dialect == "anthropic_messages" {
-					anthMsgs = append(anthMsgs, anthropicMsg{Role: "user", Content: fixMsg})
+					anthMsgs = appendAnthropicUserText(anthMsgs, fixMsg)
 				} else {
 					oaiMsgs = append(oaiMsgs, openAIMsg{Role: "user", Content: fixMsg})
 				}
@@ -472,10 +500,12 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			return RoundOutcome{}, fmt.Errorf("failed to parse reviewer RoundResult after turn %d: %w", turn, err)
 		}
 
-		// Merge deterministically observed verify command executions so model cannot hide failed runs.
-		if len(executedCmds) > 0 {
-			parsed.Stage2CodeAndTests.CommandsRun = executedCmds
+		// Unconditionally replace commands_run with deterministically observed executions
+		// so models can neither hide failed runs nor hallucinate unexecuted command passes.
+		if executedCmds == nil {
+			executedCmds = []types.ExecutedCommandResult{}
 		}
+		parsed.Stage2CodeAndTests.CommandsRun = executedCmds
 
 		evalOut := gate.EvaluateRound(gate.EvalInput{
 			AuditType:               req.AuditType,
@@ -494,7 +524,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			rule1Retried = true
 			rej := m.promptBuilder.Rule1RejectionPrompt(evalOut.UnverifiedFindingIDs)
 			if dialect == "anthropic_messages" {
-				anthMsgs = append(anthMsgs, anthropicMsg{Role: "user", Content: rej})
+				anthMsgs = appendAnthropicUserText(anthMsgs, rej)
 			} else {
 				oaiMsgs = append(oaiMsgs, openAIMsg{Role: "user", Content: rej})
 			}

@@ -139,7 +139,7 @@ func applyDefaults(cfg *Config) {
 		if cfg.Models[i].Alias == "" {
 			cfg.Models[i].Alias = cfg.Models[i].Model
 		}
-		cfg.Models[i].Family = strings.ToLower(strings.TrimSpace(cfg.Models[i].Family))
+		cfg.Models[i].Family = normalizeFamily(cfg.Models[i].Family)
 	}
 	if cfg.Projects == nil {
 		cfg.Projects = map[string]ProjectConfig{}
@@ -285,13 +285,14 @@ func TrustWorkspaceCommands(cfgPath, workspacePath string) (string, []string, er
 	if err != nil {
 		return "", nil, err
 	}
-	cfg, err := Load(cfgPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			cfg = DefaultConfig()
-		} else {
-			return "", nil, err
+	// Load raw config WITHOUT env expansion or default mutation so ${VAR} placeholders stay intact.
+	cfg := &Config{}
+	if rawData, readErr := os.ReadFile(cfgPath); readErr == nil {
+		if err := yaml.Unmarshal(rawData, cfg); err != nil {
+			return "", nil, fmt.Errorf("parse config %s: %w", cfgPath, err)
 		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return "", nil, fmt.Errorf("read config %s: %w", cfgPath, readErr)
 	}
 	if cfg.Projects == nil {
 		cfg.Projects = map[string]ProjectConfig{}

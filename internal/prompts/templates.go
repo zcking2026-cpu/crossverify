@@ -160,14 +160,40 @@ func (b *Builder) InitialUserPrompt(req types.StartAuditRequest) string {
 	return sb.String()
 }
 
-func (b *Builder) ReverifyUserPrompt(req types.ReverifyRequest, priorFindings []types.Finding, inlineRev *types.InlineArtifactRev, coldStart bool) string {
+func (b *Builder) ReverifyUserPrompt(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, inlineRev *types.InlineArtifactRev, coldStart bool) string {
 	var sb strings.Builder
 	if coldStart {
 		sb.WriteString("## Cold-Start Re-Verification Round\nYou are starting from a clean context with zero prior conversational bias. Verify all open/prior findings directly against current files on disk.\n")
 	} else {
 		sb.WriteString("## Adversarial Re-Verification Round\n")
 	}
-	sb.WriteString("**Anti-Sycophancy Rule**: NEVER trust the author's prose explanation alone. Before marking ANY finding `FIXED` or `WITHDRAWN`, you MUST freshly inspect the affected files on disk using `read_file`/`git_diff` (or inspect the revised inline diff below). Watch specifically for fake fixes, weakened assertions, or bypassed invariants.\n\n")
+	sb.WriteString("**Anti-Sycophancy Rule**: NEVER trust the author's prose explanation alone. Before marking ANY finding `FIXED` or `WITHDRAWN`, you MUST freshly inspect the affected files on disk using `read_file`/`git_diff` (or inspect the revised inline diff below). Keep ALL prior finding IDs in your output `findings` array (never drop unresolved findings silently). Watch specifically for fake fixes, weakened assertions, or bypassed invariants.\n\n")
+
+	// Always include original audit scope so cold_start, failover restarts, and interrupted Round 1 retries retain full context.
+	sb.WriteString(fmt.Sprintf("### Original Audit Scope (%s)\n", orig.AuditType))
+	if orig.Objective != "" {
+		sb.WriteString(fmt.Sprintf("- **Objective**: %s\n", orig.Objective))
+	}
+	if orig.PlanPath != "" {
+		sb.WriteString(fmt.Sprintf("- **Plan / Spec Path**: `%s`\n", orig.PlanPath))
+	}
+	if strings.TrimSpace(orig.PlanText) != "" {
+		sb.WriteString("- **Inline Plan / Acceptance Criteria**:\n" + orig.PlanText + "\n")
+	}
+	if orig.DiffBase != "" {
+		sb.WriteString(fmt.Sprintf("- **Git Diff Base**: `%s`\n", orig.DiffBase))
+	}
+	if len(orig.FocusPaths) > 0 {
+		sb.WriteString(fmt.Sprintf("- **Starting Hint Paths**: %s\n", strings.Join(orig.FocusPaths, ", ")))
+	}
+	artPaths := req.ArtifactPaths
+	if len(artPaths) == 0 {
+		artPaths = orig.ArtifactPaths
+	}
+	if len(artPaths) > 0 {
+		sb.WriteString(fmt.Sprintf("- **Artifact Paths on Disk**: %s\n", strings.Join(artPaths, ", ")))
+	}
+	sb.WriteString("\n")
 
 	if len(priorFindings) > 0 {
 		sb.WriteString("### Prior Findings Ledger (keep exact finding IDs)\n")
@@ -179,9 +205,6 @@ func (b *Builder) ReverifyUserPrompt(req types.ReverifyRequest, priorFindings []
 		sb.WriteString("### Author Response / Rebuttal\n")
 		sb.WriteString(req.AuthorResponse)
 		sb.WriteString("\n\n")
-	}
-	if len(req.ArtifactPaths) > 0 {
-		sb.WriteString(fmt.Sprintf("### Updated Artifact Paths on Disk\nRead directly: %s\n\n", strings.Join(req.ArtifactPaths, ", ")))
 	}
 	if inlineRev != nil {
 		sb.WriteString(fmt.Sprintf("### Revised Inline Artifact (Round %d, sha256=%s, changed=%v)\n", inlineRev.Round, inlineRev.SHA256, inlineRev.Changed))

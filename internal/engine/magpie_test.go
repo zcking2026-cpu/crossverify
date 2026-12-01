@@ -402,3 +402,118 @@ func TestMagpieHealthProbeModelsEndpoint(t *testing.T) {
 		t.Fatalf("unexpected health: %+v", h)
 	}
 }
+
+func TestMagpieAnthropicWrapUpMergesConsecutiveUserMessages(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	var turn atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("unmarshal anthropic req: %v", err)
+		}
+		for i := 1; i < len(payload.Messages); i++ {
+			if payload.Messages[i].Role == payload.Messages[i-1].Role {
+				t.Fatalf("consecutive %q messages sent to Anthropic API at turn %d: %s", payload.Messages[i].Role, turn.Load()+1, string(body))
+			}
+		}
+
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n <= 2 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": []any{map[string]any{
+					"type":  "tool_use",
+					"id":    "tu_x",
+					"name":  "list_dir",
+					"input": map[string]any{},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content": []any{map[string]any{
+				"type": "text",
+				"text": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+	out, err := eng.RunRound(context.Background(), RoundRequest{
+		AuditID:          "aud_anth_wrap",
+		AuditType:        types.AuditCodeDelivery,
+		Target:           types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
+		Sandbox:          sb,
+		SystemPrompt:     "sys",
+		UserPrompt:       "user",
+		MaxTurns:         4,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+	}, nil)
+	if err != nil || out.Eval.Result.Verdict != types.VerdictPass {
+		t.Fatalf("anthropic wrap-up failed: out=%+v err=%v", out, err)
+	}
+}
+
+func TestMagpieOpenAIEmptyToolCallIDAndUnguardedCommandsRun(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	var turn atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// Upstream emits empty tool_call id ""
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":       "",
+						"type":     "function",
+						"function": map[string]any{"name": "list_dir", "arguments": `{}`},
+					}},
+				}}},
+			})
+			return
+		}
+		// Verify role="tool" message includes non-empty tool_call_id
+		if !strings.Contains(string(body), `"tool_call_id":"call_`) {
+			t.Fatalf("expected synthetic non-empty tool_call_id on wire, got:\n%s", string(body))
+		}
+		// Model hallucinates commands_run despite never calling run_verify_command
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{
+				"role":    "assistant",
+				"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[{"command_id":"fake","status":"executed","exit_code":0}],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]},"findings":[]}`,
+			}}},
+		})
+	}))
+	defer srv.Close()
+
+	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+	out, err := eng.RunRound(context.Background(), RoundRequest{
+		AuditID:          "aud_id_cmd",
+		AuditType:        types.AuditCodeDelivery,
+		Target:           types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		Sandbox:          sb,
+		SystemPrompt:     "sys",
+		UserPrompt:       "user",
+		MaxTurns:         5,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunRound failed: %v", err)
+	}
+	if len(out.Eval.Result.Stage2CodeAndTests.CommandsRun) != 0 {
+		t.Fatalf("model-hallucinated commands_run should have been wiped, got %+v", out.Eval.Result.Stage2CodeAndTests.CommandsRun)
+	}
+}

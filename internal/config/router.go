@@ -82,7 +82,7 @@ func SelectReviewers(cfg *Config, req SelectionRequest) ([]types.ModelConfig, er
 			if !ok {
 				return nil, fmt.Errorf("requested model %q is not configured in config.yaml; add it under models: or run `crossverify doctor`", q)
 			}
-			if hostFamily != "" && strings.EqualFold(m.Family, hostFamily) && !allowSame {
+			if hostFamily != "" && strings.EqualFold(normalizeFamily(m.Family), hostFamily) && !allowSame {
 				return nil, fmt.Errorf("model %q belongs to host family %q (same-family review blocked); pick a different family or set allow_same_family=true", m.Alias, hostFamily)
 			}
 			key := strings.ToLower(m.Alias)
@@ -115,10 +115,11 @@ func SelectReviewers(cfg *Config, req SelectionRequest) ([]types.ModelConfig, er
 
 	eligible := make([]types.ModelConfig, 0, len(cfg.Models))
 	for _, m := range cfg.Models {
-		if hostFamily != "" && strings.EqualFold(m.Family, hostFamily) && !allowSame {
+		mFam := normalizeFamily(m.Family)
+		if hostFamily != "" && strings.EqualFold(mFam, hostFamily) && !allowSame {
 			continue
 		}
-		if len(targetFamSet) > 0 && !targetFamSet[strings.ToLower(m.Family)] {
+		if len(targetFamSet) > 0 && !targetFamSet[mFam] {
 			continue
 		}
 		eligible = append(eligible, m)
@@ -139,7 +140,7 @@ func SelectReviewers(cfg *Config, req SelectionRequest) ([]types.ModelConfig, er
 		if len(selected) >= count {
 			break
 		}
-		fam := strings.ToLower(m.Family)
+		fam := normalizeFamily(m.Family)
 		if !usedFamily[fam] {
 			usedFamily[fam] = true
 			usedIdx[i] = true
@@ -159,28 +160,39 @@ func SelectReviewers(cfg *Config, req SelectionRequest) ([]types.ModelConfig, er
 }
 
 // FallbackCandidates returns ordered failover candidates for auto-routing (same target family first,
-// then other eligible non-host families, never including hostFamily unless allowSame).
-func FallbackCandidates(cfg *Config, primary types.ModelConfig, hostFamily string, targetFamilies []string, allowSame bool) []types.ModelConfig {
+// then other eligible non-host families, never including hostFamily or active peer models).
+func FallbackCandidates(cfg *Config, primary types.ModelConfig, hostFamily string, targetFamilies []string, allowSame bool, excludeAliases []string) []types.ModelConfig {
 	hostFamily = normalizeFamily(hostFamily)
+	primaryFam := normalizeFamily(primary.Family)
 	targetFamSet := map[string]bool{}
 	for _, tf := range targetFamilies {
 		if nf := normalizeFamily(tf); nf != "" {
 			targetFamSet[nf] = true
 		}
 	}
+	excluded := map[string]bool{
+		strings.ToLower(primary.Alias): true,
+		strings.ToLower(primary.Model): true,
+	}
+	for _, ex := range excludeAliases {
+		if ex = strings.ToLower(strings.TrimSpace(ex)); ex != "" {
+			excluded[ex] = true
+		}
+	}
 
 	var sameFam, otherFam []types.ModelConfig
 	for _, m := range cfg.Models {
-		if strings.EqualFold(m.Alias, primary.Alias) || strings.EqualFold(m.Model, primary.Model) {
+		if excluded[strings.ToLower(m.Alias)] || excluded[strings.ToLower(m.Model)] {
 			continue
 		}
-		if hostFamily != "" && strings.EqualFold(m.Family, hostFamily) && !allowSame {
+		mFam := normalizeFamily(m.Family)
+		if hostFamily != "" && strings.EqualFold(mFam, hostFamily) && !allowSame {
 			continue
 		}
-		if len(targetFamSet) > 0 && !targetFamSet[strings.ToLower(m.Family)] {
+		if len(targetFamSet) > 0 && !targetFamSet[mFam] {
 			continue
 		}
-		if strings.EqualFold(m.Family, primary.Family) {
+		if strings.EqualFold(mFam, primaryFam) {
 			sameFam = append(sameFam, m)
 		} else {
 			otherFam = append(otherFam, m)

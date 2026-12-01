@@ -249,3 +249,66 @@ func TestTrustedCommandsAndWindowsUnicodePathNormalization(t *testing.T) {
 		t.Fatalf("after mutation: want 0 cmds and warning, got cmds=%v warns=%v", cmds, warns)
 	}
 }
+
+func TestTrustWorkspaceCommandsPreservesEnvPlaceholders(t *testing.T) {
+	t.Setenv("MY_SECRET_KEY", "actual-secret-value")
+	base := t.TempDir()
+	ws := filepath.Join(base, "repo")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("verify_commands:\n  test:\n    cmd: [\"go\", \"version\"]\n"), 0o600); err != nil {
+		t.Fatalf("write repo cfg: %v", err)
+	}
+	cfgPath := filepath.Join(base, "config.yaml")
+	initial := "magpie:\n  api_key: \"${MY_SECRET_KEY}\"\nmodels: []\n"
+	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, _, err := TrustWorkspaceCommands(cfgPath, ws); err != nil {
+		t.Fatalf("TrustWorkspaceCommands: %v", err)
+	}
+	after, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if strings.Contains(string(after), "actual-secret-value") || !strings.Contains(string(after), "${MY_SECRET_KEY}") {
+		t.Fatalf("TrustWorkspaceCommands expanded or destroyed env placeholder:\n%s", string(after))
+	}
+}
+
+func TestSelectReviewersNormalizesModelFamilyAliases(t *testing.T) {
+	cfg := &Config{
+		Defaults: DefaultsConfig{ReviewerCount: 1, AllowSameFamily: false},
+		Models: []types.ModelConfig{
+			{Alias: "claude-opus", Family: "claude", Engine: "magpie-api", Model: "claude/claude-opus-4-6"},
+			{Alias: "codex-gpt", Family: "codex", Engine: "magpie-api", Model: "codex/gpt-5.4"},
+		},
+	}
+	applyDefaults(cfg)
+
+	got, err := SelectReviewers(cfg, SelectionRequest{HostFamily: "anthropic"})
+	if err != nil {
+		t.Fatalf("SelectReviewers: %v", err)
+	}
+	if len(got) != 1 || got[0].Alias != "codex-gpt" {
+		t.Fatalf("family alias 'claude' should be excluded for host 'anthropic', got %+v", got)
+	}
+	if _, err := SelectReviewers(cfg, SelectionRequest{HostFamily: "anthropic", Models: []string{"claude-opus"}}); err == nil {
+		t.Fatalf("explicit same-family alias 'claude' should be blocked for host 'anthropic'")
+	}
+}
+
+func TestFallbackCandidatesExcludesActivePeers(t *testing.T) {
+	cfg := &Config{
+		Models: []types.ModelConfig{
+			{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6"},
+			{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4"},
+			{Alias: "deepseek-r1", Family: "deepseek", Engine: "magpie-api", Model: "deepseek/r1"},
+		},
+	}
+	cands := FallbackCandidates(cfg, cfg.Models[0], "google", nil, false, []string{"claude-opus", "codex-gpt"})
+	if len(cands) != 1 || cands[0].Alias != "deepseek-r1" {
+		t.Fatalf("expected active peer codex-gpt excluded from fallbacks, got %+v", cands)
+	}
+}

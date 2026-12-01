@@ -97,3 +97,25 @@ func TestParseRoundResultVariants(t *testing.T) {
 		t.Fatalf("expected error for plain prose without JSON")
 	}
 }
+
+func TestParseRoundResultSkipsIncidentalJSONInProse(t *testing.T) {
+	raw := `I checked config {"port": 8080, "debug": true} first.
+
+` + "```json\n" + `{
+  "verdict": "PASS",
+  "summary": "verified",
+  "derived_invariants": [],
+  "stage1_plan_checks": [],
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": []},
+  "stage3_security_invariants": {"findings": []},
+  "findings": []
+}` + "\n```\n\nExample payload referenced earlier:\n```json\n{\"example\": 123}\n```"
+
+	res, err := ParseRoundResult(raw)
+	if err != nil {
+		t.Fatalf("ParseRoundResult failed on incidental JSON in prose: %v", err)
+	}
+	if res.Verdict != types.VerdictPass || res.Summary != "verified" {
+		t.Fatalf("unexpected parsed result: %+v", res)
+	}
+}

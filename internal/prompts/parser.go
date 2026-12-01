@@ -12,28 +12,37 @@ import (
 
 var jsonFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
 
-func extractJSONObject(raw string) (string, error) {
+func collectJSONCandidates(raw string) []string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", errors.New("empty model response")
+		return nil
 	}
-	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
-		return trimmed, nil
-	}
-	// Check fenced blocks (prefer last valid fenced JSON block if model reasoned before emitting final block).
-	matches := jsonFenceRe.FindAllStringSubmatch(trimmed, -1)
-	for i := len(matches) - 1; i >= 0; i-- {
-		cand := strings.TrimSpace(matches[i][1])
-		if json.Valid([]byte(cand)) {
-			return cand, nil
+	var cands []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] && json.Valid([]byte(s)) {
+			seen[s] = true
+			cands = append(cands, s)
 		}
 	}
-	// Scan for outermost balanced JSON object.
+
+	if strings.HasPrefix(trimmed, "{") {
+		add(trimmed)
+	}
+	// Prefer fenced JSON blocks (reverse order so final summary block wins when multiple valid RoundResults exist).
+	matches := jsonFenceRe.FindAllStringSubmatch(trimmed, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		add(matches[i][1])
+	}
+	// Scan all balanced top-level JSON objects in raw prose.
+	var balanced []string
 	start := strings.IndexByte(trimmed, '{')
 	for start >= 0 {
 		depth := 0
 		inStr := false
 		escaped := false
+		endIdx := -1
 		for i := start; i < len(trimmed); i++ {
 			ch := trimmed[i]
 			if inStr {
@@ -54,27 +63,51 @@ func extractJSONObject(raw string) (string, error) {
 			case '}':
 				depth--
 				if depth == 0 {
-					cand := trimmed[start : i+1]
-					if json.Valid([]byte(cand)) {
-						return cand, nil
-					}
+					endIdx = i
 				}
 			}
+			if endIdx >= 0 {
+				break
+			}
 		}
-		next := strings.IndexByte(trimmed[start+1:], '{')
-		if next < 0 {
-			break
+		if endIdx > start {
+			balanced = append(balanced, trimmed[start:endIdx+1])
+			next := strings.IndexByte(trimmed[endIdx+1:], '{')
+			if next < 0 {
+				break
+			}
+			start = endIdx + 1 + next
+		} else {
+			next := strings.IndexByte(trimmed[start+1:], '{')
+			if next < 0 {
+				break
+			}
+			start = start + 1 + next
 		}
-		start = start + 1 + next
 	}
-	return "", errors.New("no valid JSON object found in model output")
+	for i := len(balanced) - 1; i >= 0; i-- {
+		add(balanced[i])
+	}
+	return cands
 }
 
 func ParseRoundResult(raw string) (*types.RoundResult, error) {
-	jsonStr, err := extractJSONObject(raw)
-	if err != nil {
-		return nil, err
+	cands := collectJSONCandidates(raw)
+	if len(cands) == 0 {
+		return nil, errors.New("no valid JSON object found in model output")
 	}
+	var lastErr error
+	for _, jsonStr := range cands {
+		res, err := parseRoundResultCandidate(jsonStr)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 	var res types.RoundResult
 	if err := json.Unmarshal([]byte(jsonStr), &res); err != nil {
 		return nil, fmt.Errorf("unmarshal RoundResult: %w", err)

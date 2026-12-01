@@ -89,39 +89,60 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		}
 	}
 
-	// Rule 1: Evidence & anti-sycophancy verification on re-verification closures (FIXED / WITHDRAWN).
+	// Rule 1: Evidence & anti-sycophancy verification on re-verification closures (FIXED / WITHDRAWN)
+	// AND protection against silently omitting prior unresolved findings or rewriting repo locations to inline:.
 	if len(in.PriorFindings) > 0 {
-		priorMap := map[string]types.Finding{}
-		for _, pf := range in.PriorFindings {
-			priorMap[pf.ID] = pf
+		curMap := map[string]types.Finding{}
+		for _, cf := range res.Findings {
+			curMap[cf.ID] = cf
 		}
-		for _, cur := range res.Findings {
-			prev, existed := priorMap[cur.ID]
-			if !existed {
-				continue
+		unverifiedSet := map[string]bool{}
+		markUnverified := func(id string) {
+			if !unverifiedSet[id] {
+				unverifiedSet[id] = true
+				unverified = append(unverified, id)
 			}
-			wasOpenish := prev.Status != types.StatusFixed && prev.Status != types.StatusWithdrawn
-			nowClosed := cur.Status == types.StatusFixed || cur.Status == types.StatusWithdrawn
-			if !wasOpenish || !nowClosed {
-				continue
-			}
-			loc := cur.Location
-			if strings.TrimSpace(loc) == "" {
-				loc = prev.Location
-			}
+		}
+
+		checkLocationVerified := func(loc string, newStatus types.FindingStatus) bool {
 			filePath, isInline := extractLocationFile(loc)
 			if isInline {
-				// Inline document finding closed as FIXED requires changed SHA-256 hash.
-				// WITHDRAWN on inline finding without repo file still requires either changed inline or disk check.
-				if cur.Status == types.StatusFixed {
-					if in.InlineRev == nil || !in.InlineRev.Changed {
-						unverified = append(unverified, cur.ID)
-					}
+				if newStatus == types.StatusFixed {
+					return in.InlineRev != nil && in.InlineRev.Changed
 				}
-			} else if filePath != "" {
-				if !inspectedSet[filePath] {
-					unverified = append(unverified, cur.ID)
-				}
+				return true
+			}
+			if filePath != "" {
+				return inspectedSet[filePath]
+			}
+			return true
+		}
+
+		for _, prev := range in.PriorFindings {
+			wasOpenish := prev.Status != types.StatusFixed && prev.Status != types.StatusWithdrawn
+			if !wasOpenish {
+				continue
+			}
+			cur, present := curMap[prev.ID]
+			if !present {
+				// Model silently omitted an unresolved prior finding; preserve it as OPEN and require verification!
+				markUnverified(prev.ID)
+				carried := prev
+				carried.Status = types.StatusOpen
+				res.Findings = append(res.Findings, carried)
+				continue
+			}
+			nowClosed := cur.Status == types.StatusFixed || cur.Status == types.StatusWithdrawn
+			if !nowClosed {
+				continue
+			}
+			// Always validate original prev.Location (prevents rewriting a repo file location to "inline:..." to dodge disk read).
+			if strings.TrimSpace(prev.Location) != "" && !checkLocationVerified(prev.Location, cur.Status) {
+				markUnverified(cur.ID)
+				continue
+			}
+			if strings.TrimSpace(cur.Location) != "" && cur.Location != prev.Location && !checkLocationVerified(cur.Location, cur.Status) {
+				markUnverified(cur.ID)
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -295,5 +296,156 @@ func TestNeedsHostEvidenceDoesNotConsumeMaxRounds(t *testing.T) {
 	}, nil)
 	if err != nil || r2.Verdict != types.VerdictPass || r2.SubstantiveRound != 1 {
 		t.Fatalf("expected PASS with SubstantiveRound=1, got %+v err=%v", r2, err)
+	}
+}
+
+func TestConcurrentReverifyRejectsSecondCallAtomically(t *testing.T) {
+	store, _ := session.NewStore(t.TempDir())
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if req.SubstantiveRound > 1 {
+				started <- struct{}{}
+				<-release
+			}
+			v := types.VerdictFail
+			if req.SubstantiveRound > 1 {
+				v = types.VerdictPass
+			}
+			return engine.RoundOutcome{
+				Eval:      gate.EvalOutput{Result: &types.RoundResult{Verdict: v}, ConsumesSubstantiveRound: true},
+				UsedModel: req.Target,
+			}, nil
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath: t.TempDir(),
+		Objective:     "Race check",
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(5),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = svc.Reverify(context.Background(), types.ReverifyRequest{
+				AuditID:        r1.AuditID,
+				AuthorResponse: "fix",
+				WaitSeconds:    intPtr(0),
+			}, nil)
+		}(i)
+	}
+	wg.Wait()
+	close(release)
+
+	okCount, errCount := 0, 0
+	for _, e := range errs {
+		if e == nil {
+			okCount++
+		} else {
+			errCount++
+		}
+	}
+	if okCount != 1 || errCount != 1 {
+		t.Fatalf("expected exactly 1 Reverify accepted and 1 rejected atomically, got ok=%d err=%d (%v)", okCount, errCount, errs)
+	}
+	_, _ = svc.GetStatus(context.Background(), r1.AuditID, 5, nil)
+}
+
+func TestColdStartPreservesOriginalScopeAndInterruptedInlineHash(t *testing.T) {
+	store, _ := session.NewStore(t.TempDir())
+	var capturedPrompts []string
+	var mu sync.Mutex
+	failRound2 := true
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			mu.Lock()
+			capturedPrompts = append(capturedPrompts, req.UserPrompt)
+			shouldFail := failRound2 && req.SubstantiveRound == 2
+			mu.Unlock()
+			if shouldFail {
+				return engine.RoundOutcome{}, context.DeadlineExceeded
+			}
+			if req.SubstantiveRound == 1 {
+				res := &types.RoundResult{
+					Verdict: types.VerdictFail,
+					Findings: []types.Finding{
+						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline:sec-1"},
+					},
+				}
+				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			}
+			// Verify InlineRev.Changed is STILL true after retrying an interrupted/failed Round 2!
+			if req.InlineRev == nil || !req.InlineRev.Changed {
+				t.Errorf("expected InlineRev.Changed=true relative to last completed round, got %+v", req.InlineRev)
+			}
+			res := &types.RoundResult{
+				Verdict: types.VerdictPass,
+				Findings: []types.Finding{
+					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:sec-1"},
+				},
+			}
+			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath: t.TempDir(),
+		Objective:     "UNIQUE_OBJECTIVE_XYZ",
+		AuditType:     types.AuditDesignOrPlan,
+		PlanPath:      "docs/plan.md",
+		ArtifactText:  "# Draft v1",
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(5),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+
+	// Attempt 1 of Round 2 fails mid-round with revised Draft v2.
+	r2Fail, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:        r1.AuditID,
+		AuthorResponse: "updated draft",
+		ArtifactText:   "# Draft v2",
+		ColdStart:      true,
+		WaitSeconds:    intPtr(5),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Reverify fail attempt: %v", err)
+	}
+	if r2Fail.Status != types.JobFailed || r2Fail.Round != 1 {
+		t.Fatalf("failed Round 2 should NOT inflate Round counter and should report failed: %+v", r2Fail)
+	}
+
+	// Retry Round 2 with the same Draft v2 -> must STILL see Changed=true against completed Draft v1 AND include UNIQUE_OBJECTIVE_XYZ!
+	mu.Lock()
+	failRound2 = false
+	mu.Unlock()
+	r2OK, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:        r1.AuditID,
+		AuthorResponse: "retrying updated draft",
+		ArtifactText:   "# Draft v2",
+		ColdStart:      true,
+		WaitSeconds:    intPtr(5),
+	}, nil)
+	if err != nil || r2OK.Verdict != types.VerdictPass {
+		t.Fatalf("Reverify retry failed: %+v err=%v", r2OK, err)
+	}
+	mu.Lock()
+	lastPrompt := capturedPrompts[len(capturedPrompts)-1]
+	mu.Unlock()
+	if !strings.Contains(lastPrompt, "UNIQUE_OBJECTIVE_XYZ") || !strings.Contains(lastPrompt, "docs/plan.md") {
+		t.Fatalf("cold_start Reverify prompt missing original scope (objective/plan_path):\n%s", lastPrompt)
 	}
 }

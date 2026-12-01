@@ -8,8 +8,26 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (lb *lockedBuffer) Write(p []byte) (int, error) {
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	return lb.buf.Write(p)
+}
+
+func (lb *lockedBuffer) String() string {
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	return lb.buf.String()
+}
 
 type VerifyExecResult struct {
 	CommandID string   `json:"command_id"`
@@ -49,7 +67,7 @@ func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (Verif
 
 	cmd := exec.Command(spec.Cmd[0], spec.Cmd[1:]...)
 	cmd.Dir = s.root
-	var outBuf bytes.Buffer
+	var outBuf lockedBuffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
 

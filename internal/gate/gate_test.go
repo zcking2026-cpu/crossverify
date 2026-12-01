@@ -299,3 +299,41 @@ func TestSynthesizeMultiModelCorrelationAndUnanimousGate(t *testing.T) {
 		t.Fatalf("failed model aggregate = %q, want ESCALATE", synErr.AggregateVerdict)
 	}
 }
+
+func TestRule1And2BlockOmittedFindingsAndLocationRewrite(t *testing.T) {
+	prior := []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:42"},
+	}
+
+	// 1. Omitting prior OPEN HIGH finding F-001 completely from res.Findings MUST NOT PASS!
+	outOmit := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings:    prior,
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictPass,
+			Findings: []types.Finding{},
+		},
+	})
+	if !outOmit.NeedsRule1Retry || outOmit.Result.Verdict == types.VerdictPass {
+		t.Fatalf("omitting prior OPEN finding F-001 bypassed Rule 1/2: %+v", outOmit)
+	}
+
+	// 2. Rewriting location from internal/auth.go:42 -> inline:rebuttal and marking WITHDRAWN MUST still require reading internal/auth.go!
+	outRewrite := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings:    prior,
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			Findings: []types.Finding{
+				{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusWithdrawn, Location: "inline:rebuttal"},
+			},
+		},
+	})
+	if !outRewrite.NeedsRule1Retry || outRewrite.Result.Verdict == types.VerdictPass {
+		t.Fatalf("rewriting location to inline:rebuttal bypassed Rule 1 disk check: %+v", outRewrite)
+	}
+}

@@ -177,8 +177,10 @@ func (s *Service) StartAudit(ctx context.Context, req types.StartAuditRequest, h
 		sess.ReviewerOrder = append(sess.ReviewerOrder, m.Alias)
 		sess.Reviewers[m.Alias] = &types.ReviewerState{Model: m}
 	}
+	var pendingInline *types.InlineArtifactRev
 	if strings.TrimSpace(req.ArtifactText) != "" {
-		sess.InlineRevs = append(sess.InlineRevs, session.ComputeInlineRev(1, "", req.ArtifactText))
+		rev := session.ComputeInlineRev(1, "", req.ArtifactText)
+		pendingInline = &rev
 	}
 
 	if err := s.store.ClearCancelMarker(auditID); err != nil {
@@ -193,7 +195,7 @@ func (s *Service) StartAudit(ctx context.Context, req types.StartAuditRequest, h
 
 	job := s.launchRound(sess, sb, sess.ReviewerOrder, sysPrompt, func(alias string, st *types.ReviewerState) string {
 		return userPrompt
-	}, req.HostCommandOutputs, nil, false, "")
+	}, req.HostCommandOutputs, pendingInline, true, false, "", nil)
 
 	return s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
 }
@@ -203,12 +205,36 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		return nil, errors.New("audit_id is required")
 	}
 
+	// Atomically reserve req.AuditID in s.active BEFORE loading/mutating session to prevent TOCTOU races.
+	placeholder := &activeJob{
+		cancel: func() {},
+		done:   make(chan struct{}),
+		progress: types.ProgressSnapshot{
+			AuditID:   req.AuditID,
+			Status:    types.JobRunning,
+			Activity:  "preparing re-verification round",
+			UpdatedAt: time.Now().UTC(),
+		},
+	}
 	s.mu.Lock()
 	if _, running := s.active[req.AuditID]; running {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("audit %s is currently running; wait for completion or cancel before reverifying", req.AuditID)
 	}
+	s.active[req.AuditID] = placeholder
 	s.mu.Unlock()
+
+	launched := false
+	defer func() {
+		if !launched {
+			s.mu.Lock()
+			if s.active[req.AuditID] == placeholder {
+				delete(s.active, req.AuditID)
+			}
+			s.mu.Unlock()
+			close(placeholder.done)
+		}
+	}()
 
 	sess, err := s.store.Load(req.AuditID)
 	if err != nil {
@@ -226,18 +252,18 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	}
 	sess.Warnings = trustWarnings
 
-	// Track inline artifact revisions or disk promotion.
+	// Compare inline artifact against the last COMPLETED round's revision; only persist into sess.InlineRevs upon completion.
 	var inlineRev *types.InlineArtifactRev
+	commitInlineRev := false
 	if strings.TrimSpace(req.ArtifactText) != "" {
 		prevText := ""
 		if len(sess.InlineRevs) > 0 {
 			prevText = sess.InlineRevs[len(sess.InlineRevs)-1].Text
 		}
 		rev := session.ComputeInlineRev(sess.TotalRounds+1, prevText, req.ArtifactText)
-		sess.InlineRevs = append(sess.InlineRevs, rev)
 		inlineRev = &rev
+		commitInlineRev = true
 	} else if len(sess.InlineRevs) > 0 {
-		// Unchanged inline artifact when reverifying without supplying updated artifact_text.
 		prev := sess.InlineRevs[len(sess.InlineRevs)-1]
 		rev := types.InlineArtifactRev{
 			Round:   sess.TotalRounds + 1,
@@ -246,6 +272,11 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 			Text:    prev.Text,
 		}
 		inlineRev = &rev
+	} else if strings.TrimSpace(sess.Request.ArtifactText) != "" {
+		// Interrupted Round 1 retry where initial inline text was never committed yet.
+		rev := session.ComputeInlineRev(1, "", sess.Request.ArtifactText)
+		inlineRev = &rev
+		commitInlineRev = true
 	}
 	if len(req.ArtifactPaths) > 0 {
 		sess.Request.ArtifactPaths = req.ArtifactPaths
@@ -265,12 +296,11 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		if st == nil {
 			continue
 		}
-		if scope == types.ScopeAll || st.LatestVerdict != types.VerdictPass || sess.Status == types.JobInterrupted {
+		if scope == types.ScopeAll || st.LatestVerdict != types.VerdictPass || sess.Status == types.JobInterrupted || sess.Status == types.JobFailed {
 			toRun = append(toRun, alias)
 		}
 	}
 	if len(toRun) == 0 {
-		// Everything already passed; if explicitly reverifying, re-run all so the request does meaningful work.
 		toRun = append(toRun, sess.ReviewerOrder...)
 	}
 
@@ -298,8 +328,9 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		if st.LatestResult != nil {
 			priorFindings = st.LatestResult.Findings
 		}
-		return s.prompts.ReverifyUserPrompt(req, priorFindings, inlineRev, req.ColdStart)
-	}, req.HostCommandOutputs, inlineRev, req.ColdStart, req.AuthorResponse)
+		return s.prompts.ReverifyUserPrompt(sess.Request, req, priorFindings, inlineRev, req.ColdStart)
+	}, req.HostCommandOutputs, inlineRev, commitInlineRev, req.ColdStart, req.AuthorResponse, placeholder)
+	launched = true
 
 	return s.waitForJob(ctx, sess.AuditID, job, s.clampWait(req.WaitSeconds), onProgress)
 }
@@ -312,25 +343,36 @@ func (s *Service) launchRound(
 	userPromptFor func(alias string, st *types.ReviewerState) string,
 	hostOutputs []types.HostCommandOutput,
 	inlineRev *types.InlineArtifactRev,
+	commitInlineRev bool,
 	coldStart bool,
 	authorResp string,
+	existingJob *activeJob,
 ) *activeJob {
 	jobCtx, cancel := context.WithCancel(context.Background())
-	job := &activeJob{
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		progress: sess.Progress,
+	job := existingJob
+	if job == nil {
+		job = &activeJob{
+			cancel:   cancel,
+			done:     make(chan struct{}),
+			progress: sess.Progress,
+		}
+		s.mu.Lock()
+		s.active[sess.AuditID] = job
+		s.mu.Unlock()
+	} else {
+		job.mu.Lock()
+		job.cancel = cancel
+		job.progress = sess.Progress
+		job.mu.Unlock()
 	}
-
-	s.mu.Lock()
-	s.active[sess.AuditID] = job
-	s.mu.Unlock()
 
 	go func() {
 		defer func() {
 			cancel()
 			s.mu.Lock()
-			delete(s.active, sess.AuditID)
+			if s.active[sess.AuditID] == job {
+				delete(s.active, sess.AuditID)
+			}
 			s.mu.Unlock()
 			close(job.done)
 		}()
@@ -372,7 +414,7 @@ func (s *Service) launchRound(
 				var fallbacks []types.ModelConfig
 				allowFailover := !sess.ExplicitTargets
 				if allowFailover {
-					fallbacks = config.FallbackCandidates(s.cfg, target, sess.HostFamily, sess.Request.TargetFamilies, sess.Request.AllowSameFamily)
+					fallbacks = config.FallbackCandidates(s.cfg, target, sess.HostFamily, sess.Request.TargetFamilies, sess.Request.AllowSameFamily, sess.ReviewerOrder)
 				}
 				out, err := eng.RunRound(jobCtx, engine.RoundRequest{
 					AuditID:                sess.AuditID,
@@ -447,7 +489,6 @@ func (s *Service) launchRound(
 			}
 		}
 
-		sess.TotalRounds++
 		now := time.Now().UTC()
 
 		if len(sess.ReviewerOrder) == 1 {
@@ -456,6 +497,13 @@ func (s *Service) launchRound(
 				sess.Status = types.JobFailed
 				sess.LastError = errMsg
 				sess.UpdatedAt = now
+				sess.Progress = types.ProgressSnapshot{
+					AuditID:   sess.AuditID,
+					Status:    types.JobFailed,
+					Round:     sess.TotalRounds,
+					Activity:  "failed: " + errMsg,
+					UpdatedAt: now,
+				}
 				_ = s.store.Save(sess)
 				return
 			}
@@ -483,6 +531,12 @@ func (s *Service) launchRound(
 			}
 		}
 
+		sess.TotalRounds++
+		if commitInlineRev && inlineRev != nil {
+			committed := *inlineRev
+			committed.Round = sess.TotalRounds
+			sess.InlineRevs = append(sess.InlineRevs, committed)
+		}
 		sess.Status = types.JobCompleted
 		sess.UpdatedAt = now
 		sess.History = append(sess.History, types.RoundHistoryEntry{
@@ -587,7 +641,12 @@ func (s *Service) Cancel(auditID string) (*types.AuditResponse, error) {
 	s.mu.Unlock()
 
 	if running && job != nil {
-		job.cancel()
+		job.mu.Lock()
+		cancelFn := job.cancel
+		job.mu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
 		select {
 		case <-job.done:
 		case <-time.After(2 * time.Second):

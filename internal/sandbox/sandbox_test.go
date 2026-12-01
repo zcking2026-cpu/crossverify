@@ -253,3 +253,143 @@ func TestRunVerifyCommandAllowlistUnavailableAndTimeoutKill(t *testing.T) {
 		t.Fatalf("timeout took too long: %v", elapsed)
 	}
 }
+
+func TestGrepSearchBlocksSymlinkEscapeAndSecretSymlink(t *testing.T) {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	outside := filepath.Join(parent, "outside_secret.txt")
+	if err := os.WriteFile(outside, []byte("OUTSIDE_NEEDLE_999\n"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("ENV_NEEDLE_999\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "ok.txt"), []byte("OK_NEEDLE_999\n"), 0o600); err != nil {
+		t.Fatalf("write ok.txt: %v", err)
+	}
+
+	// Create symlinks inside workspace pointing outside and to .env.
+	// If OS refuses symlink creation (unprivileged Windows), verify sensitive dir segment blocking directly too.
+	symOutOK := os.Symlink(outside, filepath.Join(ws, "link_outside.txt")) == nil
+	symEnvOK := os.Symlink(filepath.Join(ws, ".env"), filepath.Join(ws, "innocent.txt")) == nil
+
+	if err := os.MkdirAll(filepath.Join(ws, "secrets"), 0o755); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "secrets", "token.txt"), []byte("DIR_SECRET_NEEDLE_999\n"), 0o600); err != nil {
+		t.Fatalf("write secrets/token.txt: %v", err)
+	}
+
+	sb, err := New(ws, nil, []string{"custom_private/**"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	matches, _, err := sb.GrepSearch("NEEDLE_999", "", "", 50)
+	if err != nil {
+		t.Fatalf("GrepSearch: %v", err)
+	}
+	for _, m := range matches {
+		if m.Path == "link_outside.txt" || m.Path == "innocent.txt" || strings.Contains(m.Path, "secrets") || m.Path == ".env" {
+			t.Fatalf("GrepSearch leaked forbidden file: %+v (symOut=%v symEnv=%v)", m, symOutOK, symEnvOK)
+		}
+	}
+	if len(matches) != 1 || matches[0].Path != "ok.txt" {
+		t.Fatalf("expected only ok.txt match, got %+v", matches)
+	}
+}
+
+func TestGitSensitiveFileBypassBlockedAndUTF8Safe(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "test")
+	runGit("config", "user.email", "test@example.com")
+
+	if err := os.MkdirAll(filepath.Join(repo, "config"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "模块"), 0o755); err != nil {
+		t.Fatalf("mkdir cjk: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(repo, ".env"), []byte("TOP_SECRET_ROOT=1\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "config", ".env"), []byte("TOP_SECRET_NESTED=1\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "模块", "业务.go"), []byte("package m\n// v1\n"), 0o600)
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	// Modify both .env and CJK file
+	_ = os.WriteFile(filepath.Join(repo, ".env"), []byte("TOP_SECRET_ROOT=2\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "模块", "业务.go"), []byte("package m\n// v2\n"), 0o600)
+
+	sb, err := New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// 1. git_show(rev="HEAD:.env", path="") must be denied
+	if _, err := sb.GitShow(ctx, "HEAD:.env", ""); err == nil {
+		t.Fatalf("expected git_show(rev='HEAD:.env') to be denied")
+	}
+	// 2. git_show(rev="HEAD", path="config\\.env") backslash bypass must be denied
+	if _, err := sb.GitShow(ctx, "HEAD", `config\.env`); err == nil {
+		t.Fatalf("expected git_show backslash path to .env to be denied")
+	}
+	// 3. Commit-level git_show(rev="HEAD", path="") must not leak .env contents
+	showHead, err := sb.GitShow(ctx, "HEAD", "")
+	if err != nil {
+		t.Fatalf("GitShow HEAD: %v", err)
+	}
+	if strings.Contains(showHead.Output, "TOP_SECRET_ROOT") || strings.Contains(showHead.Output, "TOP_SECRET_NESTED") {
+		t.Fatalf("commit-level git_show leaked .env secret:\n%s", showHead.Output)
+	}
+	// 4. git_diff with ONLY sensitive paths must NOT fall back to diffing entire repo
+	diffOnlySecret, err := sb.GitDiff(ctx, "uncommitted", []string{".env"})
+	if err == nil && strings.Contains(diffOnlySecret.Output, "v2") {
+		t.Fatalf("git_diff with only sensitive paths leaked unrelated repo diff:\n%s", diffOnlySecret.Output)
+	}
+	// 5. git_diff uncommitted must filter out .env AND preserve unescaped CJK path for Rule 1
+	_, inspected, err := sb.ExecuteTool(ctx, "git_diff", `{"base":"uncommitted"}`)
+	if err != nil {
+		t.Fatalf("ExecuteTool git_diff: %v", err)
+	}
+	foundCJK := false
+	for _, p := range inspected {
+		if p == "模块/业务.go" {
+			foundCJK = true
+		}
+		if strings.Contains(p, ".env") {
+			t.Fatalf("git_diff inspected leaked .env path: %v", inspected)
+		}
+	}
+	if !foundCJK {
+		t.Fatalf("expected unescaped CJK path '模块/业务.go' in git_diff inspected paths, got %v", inspected)
+	}
+
+	// 6. capText must produce valid UTF-8 even on multi-byte CJK strings
+	cjkBig := strings.Repeat("中文测试字符", 1000)
+	capped, trunc := capText(cjkBig, 101, "hint")
+	if !trunc || !utf8Valid(capped) {
+		t.Fatalf("capText corrupted UTF-8 or failed to truncate: trunc=%v valid=%v", trunc, utf8Valid(capped))
+	}
+}
+
+func utf8Valid(s string) bool {
+	for i := 0; i < len(s); {
+		r := []rune(s[i:])[0]
+		if r == 0xFFFD {
+			return false
+		}
+		i += len(string(r))
+	}
+	return true
+}

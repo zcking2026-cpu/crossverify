@@ -175,16 +175,27 @@ func (s *Sandbox) assertWithinRoot(target string) error {
 	return nil
 }
 
-func (s *Sandbox) isSensitive(relSlash string) bool {
-	low := strings.ToLower(strings.TrimPrefix(relSlash, "./"))
-	base := path.Base(low)
+func (s *Sandbox) isSensitive(relPath string) bool {
+	slashed := filepath.ToSlash(strings.TrimSpace(relPath))
+	cleaned := path.Clean(strings.ReplaceAll(slashed, "\\", "/"))
+	low := strings.ToLower(strings.TrimPrefix(cleaned, "./"))
+	low = strings.TrimPrefix(low, "/")
+	if low == "" || low == "." {
+		return false
+	}
+	segments := strings.Split(low, "/")
 	for _, pat := range s.denyGlobs {
-		p := strings.ToLower(pat)
-		if ok, _ := path.Match(p, base); ok {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p == "" {
+			continue
+		}
+		if matchGlob(p, low) {
 			return true
 		}
-		if ok, _ := path.Match(p, low); ok {
-			return true
+		for _, seg := range segments {
+			if ok, _ := path.Match(p, seg); ok {
+				return true
+			}
 		}
 	}
 	return false
@@ -219,6 +230,9 @@ func (s *Sandbox) ReadFile(relPath string, startLine, endLine int) (string, bool
 	}
 	if info.IsDir() {
 		return "", false, fmt.Errorf("%q is a directory, use list_dir", relSlash)
+	}
+	if !info.Mode().IsRegular() {
+		return "", false, fmt.Errorf("access denied: %q is not a regular file", relSlash)
 	}
 
 	raw, err := os.ReadFile(resolved)
@@ -416,14 +430,19 @@ func (s *Sandbox) GrepSearch(pattern, relPath, fileGlob string, maxMatches int) 
 		if s.isSensitive(relSlash) {
 			return nil
 		}
+		// Resolve symlinks per file so symlinks pointing outside workspace or to sensitive files cannot bypass jail.
+		safeFull, safeRel, err := s.resolveSafePath(relSlash)
+		if err != nil || s.isSensitive(safeRel) {
+			return nil
+		}
 		if fileGlob != "" && !matchGlob(fileGlob, relSlash) {
 			return nil
 		}
-		info, err := os.Stat(fullPath)
-		if err != nil || info.IsDir() || info.Size() > 2*1024*1024 {
+		info, err := os.Stat(safeFull)
+		if err != nil || info.IsDir() || !info.Mode().IsRegular() || info.Size() > 2*1024*1024 {
 			return nil
 		}
-		f, err := os.Open(fullPath)
+		f, err := os.Open(safeFull)
 		if err != nil {
 			return nil
 		}
