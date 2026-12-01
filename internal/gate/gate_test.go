@@ -1,0 +1,301 @@
+package gate
+
+import (
+	"testing"
+
+	"crossverify/internal/types"
+)
+
+func TestRule1FreshReadAndInlineHashEnforcement(t *testing.T) {
+	prior := []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:42"},
+	}
+
+	// 1. Closing repo finding FIXED without reading internal/auth.go -> NeedsRule1Retry=true
+	out := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings:    prior,
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictPass,
+			Findings: []types.Finding{{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "internal/auth.go:42"}},
+		},
+	})
+	if !out.NeedsRule1Retry || len(out.UnverifiedFindingIDs) != 1 || out.UnverifiedFindingIDs[0] != "F-001" {
+		t.Fatalf("expected NeedsRule1Retry for F-001 FIXED without read, got %+v", out)
+	}
+
+	// 2. Retracting as WITHDRAWN without reading -> NeedsRule1Retry=true
+	outW := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings:    prior,
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictPass,
+			Findings: []types.Finding{{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusWithdrawn, Location: "internal/auth.go:42"}},
+		},
+	})
+	if !outW.NeedsRule1Retry {
+		t.Fatalf("expected NeedsRule1Retry for WITHDRAWN without disk read")
+	}
+
+	// 3. Reading internal/auth.go clears Rule 1
+	outOK := EvaluateRound(EvalInput{
+		AuditType:               types.AuditCodeDelivery,
+		SubstantiveRound:        2,
+		MaxRounds:               3,
+		PriorFindings:           prior,
+		FilesInspectedThisRound: []string{"internal/auth.go"},
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictPass,
+			Findings: []types.Finding{{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "internal/auth.go:42"}},
+		},
+	})
+	if outOK.NeedsRule1Retry || outOK.Result.Verdict != types.VerdictPass {
+		t.Fatalf("expected clean PASS after reading file, got %+v", outOK)
+	}
+
+	// 4. Inline finding FIXED requires changed inline SHA-256
+	inlinePrior := []types.Finding{
+		{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline:section-2"},
+	}
+	outInlineFail := EvaluateRound(EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings:    inlinePrior,
+		InlineRev:        &types.InlineArtifactRev{Round: 2, SHA256: "abc", Changed: false},
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictPass,
+			Findings: []types.Finding{{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:section-2"}},
+		},
+	})
+	if !outInlineFail.NeedsRule1Retry {
+		t.Fatalf("expected NeedsRule1Retry when inline artifact hash unchanged")
+	}
+	outInlineOK := EvaluateRound(EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings:    inlinePrior,
+		InlineRev:        &types.InlineArtifactRev{Round: 2, SHA256: "def", Changed: true},
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictPass,
+			Findings: []types.Finding{{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:section-2"}},
+		},
+	})
+	if outInlineOK.NeedsRule1Retry || outInlineOK.Result.Verdict != types.VerdictPass {
+		t.Fatalf("expected PASS when inline artifact changed, got %+v", outInlineOK)
+	}
+}
+
+func TestRule2HardPassPreconditionsAndStrictHostEvidence(t *testing.T) {
+	// 1. Stage 1 PARTIAL downgrades PASS -> FAIL
+	out := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result: &types.RoundResult{
+			Verdict:          types.VerdictPass,
+			Stage1PlanChecks: []types.Stage1Check{{Requirement: "X", Status: "PARTIAL"}},
+		},
+	})
+	if out.Result.Verdict != types.VerdictFail {
+		t.Fatalf("Stage1 PARTIAL: want FAIL, got %q", out.Result.Verdict)
+	}
+
+	// 2. HIGH DISPUTED blocks PASS -> FAIL
+	out = EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictPass,
+			Findings: []types.Finding{{ID: "F-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusDisputed}},
+		},
+	})
+	if out.Result.Verdict != types.VerdictFail {
+		t.Fatalf("HIGH DISPUTED: want FAIL, got %q", out.Result.Verdict)
+	}
+
+	// 3. code_delivery CHEATING test integrity -> FAIL
+	out = EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result: &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "CHEATING"},
+		},
+	})
+	if out.Result.Verdict != types.VerdictFail {
+		t.Fatalf("CHEATING test integrity: want FAIL, got %q", out.Result.Verdict)
+	}
+
+	// 4. code_delivery non-zero verifier-executed command -> FAIL
+	out = EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			Stage2CodeAndTests: types.Stage2Result{
+				CommandsRun: []types.ExecutedCommandResult{{CommandID: "test", Status: "executed", ExitCode: 1}},
+			},
+		},
+	})
+	if out.Result.Verdict != types.VerdictFail {
+		t.Fatalf("non-zero verifier cmd: want FAIL, got %q", out.Result.Verdict)
+	}
+
+	// 5. code_delivery non-zero host command output -> FAIL
+	out = EvaluateRound(EvalInput{
+		AuditType:          types.AuditCodeDelivery,
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 1}},
+		Result:             &types.RoundResult{Verdict: types.VerdictPass},
+	})
+	if out.Result.Verdict != types.VerdictFail {
+		t.Fatalf("non-zero host cmd: want FAIL, got %q", out.Result.Verdict)
+	}
+
+	// 6. code_delivery clean code + requested_host_commands -> NEEDS_HOST_EVIDENCE & ConsumesSubstantiveRound == false
+	out = EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result: &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go test ./..."}},
+		},
+	})
+	if out.Result.Verdict != types.VerdictNeedsHostEvidence || out.ConsumesSubstantiveRound {
+		t.Fatalf("requested host cmd: want NEEDS_HOST_EVIDENCE + ConsumesSubstantiveRound=false, got %+v", out)
+	}
+
+	// 7. Whitespace variant in host_command_outputs matches PriorRequestedCommands -> PASS
+	out = EvaluateRound(EvalInput{
+		AuditType:              types.AuditCodeDelivery,
+		SubstantiveRound:       1,
+		MaxRounds:              3,
+		PriorRequestedCommands: []string{"go test ./..."},
+		HostCommandOutputs:     []types.HostCommandOutput{{Command: "go   test   ./... ", ExitCode: 0}},
+		Result:                 &types.RoundResult{Verdict: types.VerdictPass},
+	})
+	if out.Result.Verdict != types.VerdictPass {
+		t.Fatalf("whitespace-normalized host cmd match: want PASS, got %+v", out)
+	}
+
+	// 8. Omitting one of PriorRequestedCommands blocks at NEEDS_HOST_EVIDENCE
+	out = EvaluateRound(EvalInput{
+		AuditType:              types.AuditCodeDelivery,
+		SubstantiveRound:       1,
+		MaxRounds:              3,
+		PriorRequestedCommands: []string{"go test ./...", "go vet ./..."},
+		HostCommandOutputs:     []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result:                 &types.RoundResult{Verdict: types.VerdictPass},
+	})
+	if out.Result.Verdict != types.VerdictNeedsHostEvidence || out.ConsumesSubstantiveRound {
+		t.Fatalf("omitted requested cmd: want NEEDS_HOST_EVIDENCE, got %+v", out)
+	}
+
+	// 9. design_or_plan ignores test integrity & requested commands -> PASS
+	out = EvaluateRound(EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result: &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "N/A"},
+		},
+	})
+	if out.Result.Verdict != types.VerdictPass {
+		t.Fatalf("design_or_plan clean: want PASS, got %q", out.Result.Verdict)
+	}
+}
+
+func TestRule3MaxRoundsAndEarlyEscalate(t *testing.T) {
+	// 1. SubstantiveRound == MaxRounds with OPEN HIGH finding -> ESCALATE
+	out := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 3,
+		MaxRounds:        3,
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictFail,
+			Findings: []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen}},
+		},
+	})
+	if out.Result.Verdict != types.VerdictEscalate {
+		t.Fatalf("at max rounds: want ESCALATE, got %q", out.Result.Verdict)
+	}
+
+	// 2. Early ESCALATE on Round 1 preserved
+	outEarly := EvaluateRound(EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           &types.RoundResult{Verdict: types.VerdictEscalate},
+	})
+	if outEarly.Result.Verdict != types.VerdictEscalate {
+		t.Fatalf("early escalate: want ESCALATE, got %q", outEarly.Result.Verdict)
+	}
+}
+
+func TestSynthesizeMultiModelCorrelationAndUnanimousGate(t *testing.T) {
+	resA := &types.RoundResult{
+		Verdict: types.VerdictPass,
+		Findings: []types.Finding{
+			{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:40-45"},
+		},
+	}
+	resB := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			{ID: "F-001", Stage: 3, Severity: types.SeverityCritical, Status: types.StatusOpen, Location: "internal/auth.go:42"},
+			{ID: "F-002", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/cache.go:10"},
+		},
+	}
+
+	syn := SynthesizeMultiModel(map[string]*types.RoundResult{"claude-opus": resA, "codex-gpt": resB}, []string{"claude-opus", "codex-gpt"}, nil)
+	if syn.AggregateVerdict != types.VerdictFail {
+		t.Fatalf("PASS + FAIL aggregate = %q, want FAIL", syn.AggregateVerdict)
+	}
+	if len(syn.ConsensusIssues) != 1 || syn.ConsensusIssues[0].ID != "C-001" || len(syn.ConsensusIssues[0].FindingIDs) != 2 {
+		t.Fatalf("expected 1 consensus group C-001 with 2 findings, got %+v", syn.ConsensusIssues)
+	}
+	if len(syn.SingleModelCatches) != 1 || syn.SingleModelCatches[0].ModelAlias != "codex-gpt" {
+		t.Fatalf("expected 1 single-model catch from codex-gpt, got %+v", syn.SingleModelCatches)
+	}
+	if len(syn.DirectDisagreements) == 0 {
+		t.Fatalf("expected DirectDisagreements when one model PASS and another FAIL")
+	}
+
+	// PASS + NEEDS_HOST_EVIDENCE -> NEEDS_HOST_EVIDENCE
+	synWait := SynthesizeMultiModel(map[string]*types.RoundResult{
+		"m1": {Verdict: types.VerdictPass},
+		"m2": {Verdict: types.VerdictNeedsHostEvidence, Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go test ./..."}}},
+	}, []string{"m1", "m2"}, nil)
+	if synWait.AggregateVerdict != types.VerdictNeedsHostEvidence {
+		t.Fatalf("PASS + NEEDS_HOST_EVIDENCE = %q, want NEEDS_HOST_EVIDENCE", synWait.AggregateVerdict)
+	}
+
+	// All PASS -> PASS
+	synPass := SynthesizeMultiModel(map[string]*types.RoundResult{
+		"m1": {Verdict: types.VerdictPass},
+		"m2": {Verdict: types.VerdictPass},
+	}, []string{"m1", "m2"}, nil)
+	if synPass.AggregateVerdict != types.VerdictPass {
+		t.Fatalf("all PASS = %q, want PASS", synPass.AggregateVerdict)
+	}
+
+	// Unrecoverable failed model -> ESCALATE
+	synErr := SynthesizeMultiModel(map[string]*types.RoundResult{
+		"m1": {Verdict: types.VerdictPass},
+	}, []string{"m1", "m2"}, map[string]string{"m2": "gateway 503"})
+	if synErr.AggregateVerdict != types.VerdictEscalate {
+		t.Fatalf("failed model aggregate = %q, want ESCALATE", synErr.AggregateVerdict)
+	}
+}
