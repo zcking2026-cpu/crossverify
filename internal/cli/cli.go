@@ -12,6 +12,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/hook"
 	"crossverify/internal/mcp"
 	"crossverify/internal/orchestrator"
 	"crossverify/internal/prompts"
@@ -58,6 +59,8 @@ Usage:
   crossverify cancel --id <id>            Cancel a running audit session
   crossverify doctor                      Verify config, Magpie connectivity, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
+  crossverify hook pre-tool               PreToolUse commit gate (Antigravity / Codex / Claude Code)
+  crossverify hook git-pre-commit [dir]   Universal Git pre-commit hook check
   crossverify --help | --version
 `, Version)
 }
@@ -83,6 +86,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runDoctor(ctx, stdout, stderr)
 	case "trust":
 		return runTrust(rest, stdout, stderr)
+	case "hook":
+		return runHook(rest, stdin, stdout, stderr)
 	case "audit":
 		return runAudit(ctx, rest, stdout, stderr)
 	case "reverify":
@@ -213,6 +218,26 @@ func runTrust(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Trusted .crossverify.yaml for %s\n  Commands: %s\n  SHA-256:  %s\n  Saved to: %s\n", ws, strings.Join(names, ", "), sha, cfgPath)
 	return 0
+}
+
+func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintf(stderr, "Usage: crossverify hook <pre-tool|git-pre-commit> [workspace_dir]\n")
+		return 2
+	}
+	switch args[0] {
+	case "pre-tool":
+		return hook.RunPreTool(stdin, stdout, stderr, sessionsDir())
+	case "git-pre-commit":
+		ws := ""
+		if len(args) > 1 {
+			ws = args[1]
+		}
+		return hook.RunGitPreCommit(ws, stdout, stderr, sessionsDir())
+	default:
+		fmt.Fprintf(stderr, "unknown hook mode %q (expected pre-tool or git-pre-commit)\n", args[0])
+		return 2
+	}
 }
 
 func splitCSV(s string) []string {

@@ -1,26 +1,27 @@
 # `crossverify` Desktop Setup Guide (Windows)
 
-`crossverify` compiles into a single zero-dependency Windows executable (`bin/crossverify.exe`) so Antigravity Desktop, Codex Desktop, and Claude Desktop can launch it cleanly via Stdio MCP without PATH/venv issues.
+`crossverify` compiles into a single zero-dependency Windows executable (`crossverify.exe`) providing:
+- **Stdio MCP Server** (`crossverify mcp`) for Antigravity, Codex, and Claude;
+- **Universal PreToolUse & Git Commit Gate Hook** (`crossverify hook pre-tool` / `crossverify hook git-pre-commit`) that blocks `git commit` until the current workspace has a fresh `PASS` verdict (with `CROSSVERIFY_SKIP_HOOK=1` escape hatch);
+- **Always-on Timing Rule** (`rules/AGENTS.md`) + **Portable Workflow Skill** (`skills/crossverify/SKILL.md`).
 
 ---
 
-## 1. Build the Single Binary
+## 1. Build & Install the Single Binary
+
+Install to an ASCII-only path (`~/.local/bin/crossverify.exe`) so Desktop apps never hit Unicode path or `PATH` issues:
 
 ```powershell
 go build -o bin/crossverify.exe ./cmd/crossverify
-```
-
-Verify installation:
-
-```powershell
-.\bin\crossverify.exe --help
+New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
+Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
 ```
 
 ---
 
-## 2. Configure `config.yaml`
+## 2. Configure `%APPDATA%\crossverify\config.yaml`
 
-Create `%APPDATA%\crossverify\config.yaml` (or point `CROSSVERIFY_CONFIG` to a custom file). Model IDs must match the `provider/model` names exposed by your running local **Magpie** gateway (`http://127.0.0.1:3425/v1`):
+Use the exact `provider/model` IDs exposed by your running local **Magpie** gateway (`http://127.0.0.1:3425/v1`):
 
 ```yaml
 magpie:
@@ -32,84 +33,137 @@ defaults:
   wait_seconds: 25
   max_rounds: 3
   max_turns_per_round: 20
-  reviewer_count: 1            # Default 1 model to save tokens; pass models[] or reviewer_count=2+ anytime
+  reviewer_count: 1            # Default 1 model to save tokens; override per call anytime
   reverify_scope: failing_only # failing_only (saves tokens) | all
   allow_same_family: false
 
-# Ordered by auto-selection priority; auto-routing strictly skips host_family
 models:
-  - alias: claude-opus
-    family: anthropic
-    engine: magpie-api
-    model: "claude/claude-opus-4-6"
-    reasoning_effort: "high"
-  - alias: codex-gpt
+  - alias: gpt-sol62
     family: openai
     engine: magpie-api
-    model: "codex/gpt-5.4"
+    model: "codex/gpt-6.2-sol"
     reasoning_effort: "high"
-  - alias: agy-gemini
+  - alias: agy-gemini4-neon
     family: google
     engine: magpie-api
-    model: "antigravity/gemini-2.5-pro"
+    model: "agy-cli/gemini-4-neon"
     reasoning_effort: "high"
 ```
 
-Run `doctor` while Magpie is running to verify gateway reachability and confirm every configured model appears in Magpie's `/v1/models`:
+Verify connectivity and model names:
 
 ```powershell
-.\bin\crossverify.exe doctor
+& "$HOME\.local\bin\crossverify.exe" doctor
 ```
 
 ---
 
-## 3. Connect Desktop Clients (Set `CROSSVERIFY_HOST_FAMILY` per Client)
+## 3. Connect Desktop Clients (MCP + Always-On Rule + PreToolUse Commit Hook)
 
-Setting `CROSSVERIFY_HOST_FAMILY` guarantees deterministic cross-family exclusion in each Desktop app.
-
-### Antigravity Desktop (`~/.gemini/config/mcp_config.json`)
-```json
-{
-  "mcpServers": {
-    "crossverify": {
-      "command": "D:/Project/ai程序插件/互相审查/bin/crossverify.exe",
-      "args": ["mcp"],
-      "env": {
-        "CROSSVERIFY_HOST_FAMILY": "google"
+### Antigravity (Native Plugin Bundle: `~/.gemini/config/plugins/crossverify/`)
+Place all four files inside `~/.gemini/config/plugins/crossverify/`:
+- `plugin.json`: plugin manifest
+- `mcp_config.json`:
+  ```json
+  {
+    "mcpServers": {
+      "crossverify": {
+        "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe",
+        "args": ["mcp"],
+        "env": {
+          "CROSSVERIFY_HOST_FAMILY": "google"
+        }
       }
     }
   }
-}
-```
-Copy `skills/crossverify/SKILL.md` into `~/.gemini/config/skills/crossverify/SKILL.md` so Antigravity knows the neutral handoff and polling workflow.
-
-### Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`)
-```json
-{
-  "mcpServers": {
-    "crossverify": {
-      "command": "D:/Project/ai程序插件/互相审查/bin/crossverify.exe",
-      "args": ["mcp"],
-      "env": {
-        "CROSSVERIFY_HOST_FAMILY": "anthropic"
-      }
+  ```
+- `rules/AGENTS.md`: copy from `rules/AGENTS.md` (always active while plugin is enabled)
+- `skills/crossverify/SKILL.md`: copy from `skills/crossverify/SKILL.md`
+- `hooks.json`:
+  ```json
+  {
+    "crossverify-commit-gate": {
+      "PreToolUse": [
+        {
+          "matcher": "run_command",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool",
+              "timeout": 10
+            }
+          ]
+        }
+      ]
     }
   }
-}
-```
+  ```
 
-### Codex Desktop / Magpie Shared MCP Library
-You can register `crossverify` directly in Codex's MCP config with `CROSSVERIFY_HOST_FAMILY=openai`, or sync it via Magpie's MCP library:
+### Codex Desktop (`~/.codex/`)
+1. **MCP** — append to `~/.codex/config.toml`:
+   ```toml
+   [mcp_servers.crossverify]
+   command = 'C:\Users\Administrator\.local\bin\crossverify.exe'
+   args = ["mcp"]
 
-```powershell
-magpie library mcp add crossverify "D:/Project/ai程序插件/互相审查/bin/crossverify.exe" mcp agents=codex env=CROSSVERIFY_HOST_FAMILY=openai
+   [mcp_servers.crossverify.env]
+   CROSSVERIFY_HOST_FAMILY = "openai"
+   ```
+2. **Always-on Rule & Skill** — copy `rules/AGENTS.md` to `~/.codex/AGENTS.md` and `skills/crossverify/SKILL.md` to `~/.codex/skills/crossverify/SKILL.md`.
+3. **Commit Gate Hook** — `~/.codex/hooks.json`:
+   ```json
+   {
+     "hooks": {
+       "PreToolUse": [
+         {
+           "matcher": "shell|exec_command",
+           "hooks": [
+             {
+               "type": "command",
+               "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool",
+               "timeout": 10
+             }
+           ]
+         }
+       ]
+     }
+   }
+   ```
+
+### Claude Code / Claude Desktop Code (`~/.claude/`)
+1. **MCP** — register via `magpie library mcp add crossverify "C:\Users\Administrator\.local\bin\crossverify.exe" mcp agents=claude env=CROSSVERIFY_HOST_FAMILY=anthropic` (or `claude mcp add`).
+2. **Always-on Rule & Skill** — append `rules/AGENTS.md` to `~/.claude/CLAUDE.md` and copy `skills/crossverify/SKILL.md` to `~/.claude/skills/crossverify/SKILL.md`.
+3. **Commit Gate Hook** — merge into `~/.claude/settings.json`:
+   ```json
+   {
+     "hooks": {
+       "PreToolUse": [
+         {
+           "matcher": "Bash",
+           "hooks": [
+             {
+               "type": "command",
+               "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool",
+               "timeout": 10
+             }
+           ]
+         }
+       ]
+     }
+   }
+   ```
+
+### Universal Fallback (Any Git Client)
+In any repository's `.git/hooks/pre-commit`:
+```sh
+#!/bin/sh
+"C:/Users/Administrator/.local/bin/crossverify.exe" hook git-pre-commit
 ```
+Humans can bypass with `git commit --no-verify` or `CROSSVERIFY_SKIP_HOOK=1`.
 
 ---
 
 ## 4. Optional: Enable Trusted Self-Run Verification Commands (Per Project)
-
-By default, `crossverify` runs in strictly read-only mode and asks the host agent to run tests (`NEEDS_HOST_EVIDENCE`). To let the verifier execute project test commands directly:
 
 1. Add `.crossverify.yaml` to the repository root:
    ```yaml
@@ -117,11 +171,8 @@ By default, `crossverify` runs in strictly read-only mode and asks the host agen
      test:
        cmd: ["go", "test", "./..."]
        timeout_seconds: 120
-     vet:
-       cmd: ["go", "vet", "./..."]
-       timeout_seconds: 60
    ```
-2. Explicitly trust its SHA-256 hash once from your terminal (untrusted or modified `.crossverify.yaml` files are always ignored):
+2. Explicitly trust its SHA-256 hash once:
    ```powershell
-   .\bin\crossverify.exe trust add "D:\Project\your-repo"
+   & "$HOME\.local\bin\crossverify.exe" trust add "D:\Project\your-repo"
    ```
