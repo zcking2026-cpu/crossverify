@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,7 @@ type pushTargetSpec struct {
 	hasTags    bool
 	hasMirror  bool
 	hasDelete  bool
+	followTags int // 0 = unset, 1 = --follow-tags, -1 = --no-follow-tags
 	deleteOnly bool
 	implicit   bool
 	invalidErr string
@@ -36,7 +38,7 @@ type commitTarget struct {
 	targetRefs         []string
 	pushSpec           pushTargetSpec
 	pushDeleteOnly     bool     // F-001: true when push only deletes remote refs (no commit pushed)
-	configOverrides    []string // -c push.*/remote.*/branch.* overrides passed to git
+	configOverrides    []string // -c / --config-env overrides passed to git
 }
 
 type branchHintState struct {
@@ -45,17 +47,47 @@ type branchHintState struct {
 	detached bool
 }
 
-type gitEnvUpdate struct {
-	name string // canonical uppercase: GIT_INDEX_FILE, GIT_DIR, or GIT_WORK_TREE
-	val  string
+type trackedEnvValue struct {
+	val     string
+	set     bool // false means explicitly unset
+	dynamic bool // true means value came from shell expansion
+}
+
+type shellEnvUpdate struct {
+	name    string // env var name (empty prefix stripped)
+	val     string
+	set     bool
+	dynamic bool
+}
+
+type shellSegment struct {
+	text   string
+	prevOr bool // true when immediately preceded by `||`
 }
 
 // splitShellSegments splits a shell command line on ;, &&, ||, |, and newlines
 // ONLY outside single/double quotes.
 func splitShellSegments(cmdLine string) []string {
-	var segs []string
+	segs := splitShellSegmentsWithOp(cmdLine)
+	out := make([]string, len(segs))
+	for i, s := range segs {
+		out[i] = s.text
+	}
+	return out
+}
+
+func splitShellSegmentsWithOp(cmdLine string) []shellSegment {
+	var segs []shellSegment
 	var cur strings.Builder
 	var quote byte
+	prevOr := false
+	flush := func(nextPrevOr bool) {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			segs = append(segs, shellSegment{text: s, prevOr: prevOr})
+		}
+		cur.Reset()
+		prevOr = nextPrevOr
+	}
 	for i := 0; i < len(cmdLine); i++ {
 		ch := cmdLine[i]
 		if quote != 0 {
@@ -71,35 +103,25 @@ func splitShellSegments(cmdLine string) []string {
 			continue
 		}
 		if ch == '\n' || ch == '\r' || ch == ';' {
-			if s := strings.TrimSpace(cur.String()); s != "" {
-				segs = append(segs, s)
-			}
-			cur.Reset()
+			flush(false)
 			continue
 		}
 		if ch == '&' && i+1 < len(cmdLine) && cmdLine[i+1] == '&' {
-			if s := strings.TrimSpace(cur.String()); s != "" {
-				segs = append(segs, s)
-			}
-			cur.Reset()
+			flush(false)
 			i++
 			continue
 		}
 		if ch == '|' {
-			if s := strings.TrimSpace(cur.String()); s != "" {
-				segs = append(segs, s)
-			}
-			cur.Reset()
-			if i+1 < len(cmdLine) && cmdLine[i+1] == '|' {
+			isOr := i+1 < len(cmdLine) && cmdLine[i+1] == '|'
+			flush(isOr)
+			if isOr {
 				i++
 			}
 			continue
 		}
 		cur.WriteByte(ch)
 	}
-	if s := strings.TrimSpace(cur.String()); s != "" {
-		segs = append(segs, s)
-	}
+	flush(false)
 	return segs
 }
 
@@ -107,16 +129,27 @@ func splitShellSegments(cmdLine string) []string {
 // &, &&, |, ||, and newlines while respecting double quotes, `^` caret escapes,
 // and >& / <& stream redirections (F-004).
 func splitCmdSegments(cmdLine string) []string {
-	var segs []string
+	segs := splitCmdSegmentsWithOp(cmdLine)
+	out := make([]string, len(segs))
+	for i, s := range segs {
+		out[i] = s.text
+	}
+	return out
+}
+
+func splitCmdSegmentsWithOp(cmdLine string) []shellSegment {
+	var segs []shellSegment
 	var cur strings.Builder
 	inQuotes := false
 	prevRedir := false
-	flush := func() {
+	prevOr := false
+	flush := func(nextPrevOr bool) {
 		if s := strings.TrimSpace(cur.String()); s != "" {
-			segs = append(segs, s)
+			segs = append(segs, shellSegment{text: s, prevOr: prevOr})
 		}
 		cur.Reset()
 		prevRedir = false
+		prevOr = nextPrevOr
 	}
 	for i := 0; i < len(cmdLine); i++ {
 		ch := cmdLine[i]
@@ -143,12 +176,13 @@ func splitCmdSegments(cmdLine string) []string {
 			continue
 		}
 		if ch == '\n' || ch == '\r' {
-			flush()
+			flush(false)
 			continue
 		}
 		if ch == '|' {
-			flush()
-			if i+1 < len(cmdLine) && cmdLine[i+1] == '|' {
+			isOr := i+1 < len(cmdLine) && cmdLine[i+1] == '|'
+			flush(isOr)
+			if isOr {
 				i++
 			}
 			continue
@@ -159,7 +193,7 @@ func splitCmdSegments(cmdLine string) []string {
 				prevRedir = false
 				continue
 			}
-			flush()
+			flush(false)
 			if i+1 < len(cmdLine) && cmdLine[i+1] == '&' {
 				i++
 			}
@@ -168,7 +202,7 @@ func splitCmdSegments(cmdLine string) []string {
 		prevRedir = ch == '>' || ch == '<'
 		cur.WriteByte(ch)
 	}
-	flush()
+	flush(false)
 	return segs
 }
 
@@ -176,6 +210,8 @@ func tokenizeSegment(seg string) []string {
 	var tokens []string
 	var cur strings.Builder
 	var quote byte
+	substDepth := 0
+	var subQuote byte
 	for i := 0; i < len(seg); i++ {
 		ch := seg[i]
 		if quote != 0 {
@@ -184,6 +220,33 @@ func tokenizeSegment(seg string) []string {
 			} else {
 				cur.WriteByte(ch)
 			}
+			continue
+		}
+		if substDepth > 0 {
+			cur.WriteByte(ch)
+			if subQuote != 0 {
+				if ch == subQuote {
+					subQuote = 0
+				}
+				continue
+			}
+			if ch == '"' || ch == '\'' {
+				subQuote = ch
+			} else if ch == '$' && i+1 < len(seg) && seg[i+1] == '(' {
+				substDepth++
+				cur.WriteByte('(')
+				i++
+			} else if ch == '(' {
+				substDepth++
+			} else if ch == ')' {
+				substDepth--
+			}
+			continue
+		}
+		if ch == '$' && i+1 < len(seg) && seg[i+1] == '(' {
+			substDepth = 1
+			cur.WriteString("$(")
+			i++
 			continue
 		}
 		if ch == '"' || ch == '\'' {
@@ -289,11 +352,65 @@ func scanApproveCommand(cmdLine string, isCmdSyntax bool, depth int) bool {
 	return false
 }
 
+func valueHasDynamicExpansion(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if strings.EqualFold(trimmed, "$null") {
+		return false
+	}
+	return strings.Contains(trimmed, "$(") || strings.ContainsRune(trimmed, '`') || strings.ContainsRune(trimmed, '$')
+}
+
+func stripEnvPrefix(key string) string {
+	low := strings.ToLower(key)
+	if strings.HasPrefix(low, "$env:") {
+		return key[len("$env:"):]
+	}
+	if strings.HasPrefix(low, "env:") {
+		return key[len("env:"):]
+	}
+	return key
+}
+
+func copyEnvMap(src map[string]trackedEnvValue) map[string]trackedEnvValue {
+	dst := make(map[string]trackedEnvValue, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func lookupTrackedEnv(envMap map[string]trackedEnvValue, name string) (trackedEnvValue, bool) {
+	if v, ok := envMap[name]; ok {
+		return v, true
+	}
+	if runtime.GOOS == "windows" {
+		for k, v := range envMap {
+			if strings.EqualFold(k, name) {
+				return v, true
+			}
+		}
+	}
+	return trackedEnvValue{}, false
+}
+
 func scanLeadingEnvAndCall(tokens []string, initIndex, initGitDir, initWorkTree string, initSkip bool) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, skipVal bool) {
+	cmdIdx, indexVal, gitDirVal, workTreeVal, skipVal, _, _ = scanLeadingEnvAndCallWithEnv(tokens, initIndex, initGitDir, initWorkTree, initSkip, nil, false)
+	return
+}
+
+func scanLeadingEnvAndCallWithEnv(
+	tokens []string,
+	initIndex, initGitDir, initWorkTree string,
+	initSkip bool,
+	initEnv map[string]trackedEnvValue,
+	initIgnoreEnv bool,
+) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, skipVal bool, segEnv map[string]trackedEnvValue, ignoreProcEnv bool) {
 	indexVal = initIndex
 	gitDirVal = initGitDir
 	workTreeVal = initWorkTree
 	skipVal = initSkip
+	segEnv = copyEnvMap(initEnv)
+	ignoreProcEnv = initIgnoreEnv
 
 	applyEnv := func(name, val string) {
 		switch name {
@@ -322,36 +439,51 @@ func scanLeadingEnvAndCall(tokens []string, initIndex, initGitDir, initWorkTree 
 					gitDirVal = ""
 					workTreeVal = ""
 					skipVal = false
+					segEnv = map[string]trackedEnvValue{}
+					ignoreProcEnv = true
 					i++
 					continue
 				}
 				if (et == "-u" || et == "--unset") && i+1 < len(tokens) {
-					if canon := canonicalGitEnvKey(tokens[i+1]); canon != "" {
-						applyEnv(canon, "")
-					}
-					if isSkipHookEnvKey(tokens[i+1]) {
-						skipVal = false
-					}
-					i += 2
-					continue
-				}
-				if strings.HasPrefix(et, "--unset=") {
-					key := et[len("--unset="):]
+					key := stripEnvPrefix(tokens[i+1])
 					if canon := canonicalGitEnvKey(key); canon != "" {
 						applyEnv(canon, "")
 					}
 					if isSkipHookEnvKey(key) {
 						skipVal = false
 					}
+					if key != "" {
+						segEnv[key] = trackedEnvValue{set: false}
+					}
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(et, "--unset=") {
+					key := stripEnvPrefix(et[len("--unset="):])
+					if canon := canonicalGitEnvKey(key); canon != "" {
+						applyEnv(canon, "")
+					}
+					if isSkipHookEnvKey(key) {
+						skipVal = false
+					}
+					if key != "" {
+						segEnv[key] = trackedEnvValue{set: false}
+					}
 					i++
 					continue
 				}
 				if eq := strings.IndexByte(et, '='); eq > 0 && !strings.HasPrefix(et, "-") {
-					if canon := canonicalGitEnvKey(et[:eq]); canon != "" {
-						applyEnv(canon, et[eq+1:])
+					key := stripEnvPrefix(et[:eq])
+					rawVal := et[eq+1:]
+					val := unwrapEnvAssignmentValue(rawVal)
+					if canon := canonicalGitEnvKey(key); canon != "" {
+						applyEnv(canon, rawVal)
 					}
-					if isSkipHookEnvKey(et[:eq]) {
-						skipVal = unwrapEnvAssignmentValue(et[eq+1:]) == "1"
+					if isSkipHookEnvKey(key) {
+						skipVal = val == "1"
+					}
+					if key != "" {
+						segEnv[key] = trackedEnvValue{val: val, set: true, dynamic: valueHasDynamicExpansion(rawVal)}
 					}
 					i++
 					continue
@@ -361,18 +493,24 @@ func scanLeadingEnvAndCall(tokens []string, initIndex, initGitDir, initWorkTree 
 			continue
 		}
 		if eq := strings.IndexByte(tok, '='); eq > 0 && isEnvAssignKey(tok[:eq]) {
-			if canon := canonicalGitEnvKey(tok[:eq]); canon != "" {
-				applyEnv(canon, tok[eq+1:])
+			key := stripEnvPrefix(tok[:eq])
+			rawVal := tok[eq+1:]
+			val := unwrapEnvAssignmentValue(rawVal)
+			if canon := canonicalGitEnvKey(key); canon != "" {
+				applyEnv(canon, rawVal)
 			}
-			if isSkipHookEnvKey(tok[:eq]) {
-				skipVal = unwrapEnvAssignmentValue(tok[eq+1:]) == "1"
+			if isSkipHookEnvKey(key) {
+				skipVal = val == "1"
+			}
+			if key != "" {
+				segEnv[key] = trackedEnvValue{val: val, set: true, dynamic: valueHasDynamicExpansion(rawVal)}
 			}
 			i++
 			continue
 		}
 		break
 	}
-	return i, indexVal, gitDirVal, workTreeVal, skipVal
+	return i, indexVal, gitDirVal, workTreeVal, skipVal, segEnv, ignoreProcEnv
 }
 
 func unwrapShellWrapper(tokens []string) (wrapped string, isCmd bool, ok bool) {
@@ -482,14 +620,6 @@ func branchHintRepoKey(segDir, explicitGitDir string) string {
 	return k
 }
 
-func copyHintMap(src map[string]branchHintState) map[string]branchHintState {
-	dst := make(map[string]branchHintState, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
-}
-
 // parsePushSourceRefs extracts remote, explicit source refspecs, and push flags
 // (--all, --tags, --mirror, --delete/-d) from `git push` arguments.
 func parsePushSourceRefs(args []string) pushTargetSpec {
@@ -529,14 +659,32 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 		case "--all":
 			spec.hasAll = true
 			continue
+		case "--no-all":
+			spec.hasAll = false
+			continue
 		case "--tags":
 			spec.hasTags = true
+			continue
+		case "--no-tags":
+			spec.hasTags = false
 			continue
 		case "--mirror":
 			spec.hasMirror = true
 			continue
+		case "--no-mirror":
+			spec.hasMirror = false
+			continue
 		case "-d", "--delete":
 			spec.hasDelete = true
+			continue
+		case "--no-delete":
+			spec.hasDelete = false
+			continue
+		case "--follow-tags":
+			spec.followTags = 1
+			continue
+		case "--no-follow-tags":
+			spec.followTags = -1
 			continue
 		}
 		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
@@ -680,69 +828,17 @@ func isSkipHookEnvKey(key string) bool {
 // (e.g. `$env:CROSSVERIFY_SKIP_HOOK=1`, `export CROSSVERIFY_SKIP_HOOK=1`, `unset CROSSVERIFY_SKIP_HOOK`,
 // `set CROSSVERIFY_SKIP_HOOK=1`, `Set-Item Env:CROSSVERIFY_SKIP_HOOK 1`) affecting subsequent segments (F-006).
 func parseStandaloneSkipEnvUpdate(seg string) (val bool, matched bool) {
-	trimmed := strings.TrimSpace(seg)
-	if trimmed == "" {
+	updates, ok := parseStandaloneEnvUpdates(seg)
+	if !ok {
 		return false, false
 	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "$env:") {
-		if eq := strings.IndexByte(trimmed, '='); eq > len("$env:") {
-			if isSkipHookEnvKey(strings.TrimSpace(trimmed[:eq])) {
-				return unwrapEnvAssignmentValue(trimmed[eq+1:]) == "1", true
-			}
+	for _, u := range updates {
+		if isSkipHookEnvKey(u.name) {
+			val = u.set && !u.dynamic && u.val == "1"
+			matched = true
 		}
 	}
-	tokens := tokenizeSegment(trimmed)
-	if len(tokens) == 0 {
-		return false, false
-	}
-	cmd := strings.ToLower(tokens[0])
-	switch cmd {
-	case "export":
-		for _, tok := range tokens[1:] {
-			if eq := strings.IndexByte(tok, '='); eq > 0 && isSkipHookEnvKey(tok[:eq]) {
-				return unwrapEnvAssignmentValue(tok[eq+1:]) == "1", true
-			}
-		}
-	case "unset":
-		for _, tok := range tokens[1:] {
-			if isSkipHookEnvKey(tok) {
-				return false, true
-			}
-		}
-	case "set":
-		if len(tokens) >= 2 {
-			if eq := strings.IndexByte(tokens[1], '='); eq > 0 && isSkipHookEnvKey(tokens[1][:eq]) {
-				return unwrapEnvAssignmentValue(tokens[1][eq+1:]) == "1", true
-			}
-		}
-	case "set-item":
-		if len(tokens) >= 3 && isSkipHookEnvKey(tokens[1]) {
-			return unwrapEnvAssignmentValue(tokens[2]) == "1", true
-		}
-	case "remove-item", "del", "rm":
-		if len(tokens) >= 2 && isSkipHookEnvKey(tokens[1]) {
-			return false, true
-		}
-	}
-	// Standalone `KEY=VAL` assignment with no command following.
-	allAssign := true
-	foundSkip := false
-	skipVal := false
-	for _, tok := range tokens {
-		eq := strings.IndexByte(tok, '=')
-		if eq <= 0 || !isEnvAssignKey(tok[:eq]) {
-			allAssign = false
-			break
-		}
-		if isSkipHookEnvKey(tok[:eq]) {
-			foundSkip = true
-			skipVal = unwrapEnvAssignmentValue(tok[eq+1:]) == "1"
-		}
-	}
-	if allAssign && foundSkip {
-		return skipVal, true
-	}
-	return false, false
+	return val, matched
 }
 
 // hasPartialCommitArgs reports whether arguments following `git commit` narrow the commit
@@ -842,10 +938,10 @@ func unwrapEnvAssignmentValue(raw string) string {
 	return s
 }
 
-// parseStandaloneGitEnvAssigns detects shell-level GIT_INDEX_FILE, GIT_DIR, and GIT_WORK_TREE
-// assignments or removals (PowerShell `$env:KEY = ...`, `Set-Item Env:KEY ...`, `Remove-Item Env:KEY`,
-// POSIX `export KEY=...`, `unset KEY`, cmd `set KEY=...`, or standalone `KEY=...` with no command) (F-001).
-func parseStandaloneGitEnvAssigns(seg string) ([]gitEnvUpdate, bool) {
+// parseStandaloneEnvUpdates detects shell-level environment assignments or removals
+// (PowerShell `$env:KEY = ...`, `Set-Item Env:KEY ...`, `Remove-Item Env:KEY`,
+// POSIX `export KEY=...`, `unset KEY`, cmd `set KEY=...`, or standalone `KEY=...` with no command).
+func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
 	trimmed := strings.TrimSpace(seg)
 	if trimmed == "" {
 		return nil, false
@@ -853,8 +949,14 @@ func parseStandaloneGitEnvAssigns(seg string) ([]gitEnvUpdate, bool) {
 	if strings.HasPrefix(strings.ToLower(trimmed), "$env:") {
 		if eq := strings.IndexByte(trimmed, '='); eq > len("$env:") {
 			lhs := strings.TrimSpace(trimmed[:eq])
-			if canon := canonicalGitEnvKey(lhs); canon != "" {
-				return []gitEnvUpdate{{name: canon, val: unwrapEnvAssignmentValue(trimmed[eq+1:])}}, true
+			if isEnvAssignKey(lhs) {
+				rawVal := trimmed[eq+1:]
+				return []shellEnvUpdate{{
+					name:    stripEnvPrefix(lhs),
+					val:     unwrapEnvAssignmentValue(rawVal),
+					set:     true,
+					dynamic: valueHasDynamicExpansion(rawVal),
+				}}, true
 			}
 		}
 	}
@@ -862,51 +964,69 @@ func parseStandaloneGitEnvAssigns(seg string) ([]gitEnvUpdate, bool) {
 	if len(tokens) == 0 {
 		return nil, false
 	}
-	var updates []gitEnvUpdate
+	var updates []shellEnvUpdate
 	cmd := strings.ToLower(tokens[0])
 	switch cmd {
 	case "export":
 		for _, tok := range tokens[1:] {
-			if eq := strings.IndexByte(tok, '='); eq > 0 {
-				if canon := canonicalGitEnvKey(tok[:eq]); canon != "" {
-					updates = append(updates, gitEnvUpdate{name: canon, val: tok[eq+1:]})
-				}
+			if eq := strings.IndexByte(tok, '='); eq > 0 && isEnvAssignKey(tok[:eq]) {
+				rawVal := tok[eq+1:]
+				updates = append(updates, shellEnvUpdate{
+					name:    stripEnvPrefix(tok[:eq]),
+					val:     unwrapEnvAssignmentValue(rawVal),
+					set:     true,
+					dynamic: valueHasDynamicExpansion(rawVal),
+				})
 			}
 		}
 		return updates, len(updates) > 0
 	case "unset":
 		for _, tok := range tokens[1:] {
-			if canon := canonicalGitEnvKey(tok); canon != "" {
-				updates = append(updates, gitEnvUpdate{name: canon, val: ""})
+			if isEnvAssignKey(tok) {
+				updates = append(updates, shellEnvUpdate{name: stripEnvPrefix(tok), set: false})
 			}
 		}
 		return updates, len(updates) > 0
 	case "set":
 		if len(tokens) >= 2 {
 			rawRest := strings.TrimSpace(trimmed[len(tokens[0]):])
-			if eq := strings.IndexByte(tokens[1], '='); eq > 0 {
-				if canon := canonicalGitEnvKey(tokens[1][:eq]); canon != "" {
-					if len(tokens) == 2 {
-						return []gitEnvUpdate{{name: canon, val: tokens[1][eq+1:]}}, true
-					}
+			if eq := strings.IndexByte(tokens[1], '='); eq > 0 && isEnvAssignKey(tokens[1][:eq]) {
+				name := stripEnvPrefix(tokens[1][:eq])
+				rawVal := tokens[1][eq+1:]
+				if len(tokens) > 2 {
 					if rawEq := strings.IndexByte(rawRest, '='); rawEq > 0 {
-						return []gitEnvUpdate{{name: canon, val: unwrapEnvAssignmentValue(rawRest[rawEq+1:])}}, true
+						rawVal = rawRest[rawEq+1:]
 					}
 				}
+				return []shellEnvUpdate{{
+					name:    name,
+					val:     unwrapEnvAssignmentValue(rawVal),
+					set:     true,
+					dynamic: valueHasDynamicExpansion(rawVal),
+				}}, true
 			}
 		}
 		return nil, false
 	case "set-item":
 		if len(tokens) >= 3 {
-			if canon := canonicalGitEnvKey(tokens[1]); canon != "" {
-				return []gitEnvUpdate{{name: canon, val: tokens[2]}}, true
+			lowKey := strings.ToLower(tokens[1])
+			if strings.HasPrefix(lowKey, "env:") || canonicalGitEnvKey(tokens[1]) != "" || isSkipHookEnvKey(tokens[1]) {
+				rawVal := tokens[2]
+				return []shellEnvUpdate{{
+					name:    stripEnvPrefix(tokens[1]),
+					val:     unwrapEnvAssignmentValue(rawVal),
+					set:     true,
+					dynamic: valueHasDynamicExpansion(rawVal),
+				}}, true
 			}
 		}
 		return nil, false
 	case "remove-item", "del", "rm":
 		if len(tokens) >= 2 {
-			if canon := canonicalGitEnvKey(tokens[1]); canon != "" {
-				return []gitEnvUpdate{{name: canon, val: ""}}, true
+			lowKey := strings.ToLower(tokens[1])
+			if strings.HasPrefix(lowKey, "env:") || strings.HasPrefix(lowKey, "$env:") ||
+				canonicalGitEnvKey(tokens[1]) != "" || isSkipHookEnvKey(tokens[1]) {
+				return []shellEnvUpdate{{name: stripEnvPrefix(tokens[1]), set: false}}, true
 			}
 		}
 		return nil, false
@@ -918,14 +1038,55 @@ func parseStandaloneGitEnvAssigns(seg string) ([]gitEnvUpdate, bool) {
 			allAssign = false
 			break
 		}
-		if canon := canonicalGitEnvKey(tok[:eq]); canon != "" {
-			updates = append(updates, gitEnvUpdate{name: canon, val: tok[eq+1:]})
-		}
+		rawVal := tok[eq+1:]
+		updates = append(updates, shellEnvUpdate{
+			name:    stripEnvPrefix(tok[:eq]),
+			val:     unwrapEnvAssignmentValue(rawVal),
+			set:     true,
+			dynamic: valueHasDynamicExpansion(rawVal),
+		})
 	}
 	if allAssign && len(updates) > 0 {
 		return updates, true
 	}
 	return nil, false
+}
+
+func resolveConfigEnvSpec(specArg string, segEnv map[string]trackedEnvValue, ignoreProcEnv bool) (override string, ok bool, errMsg string) {
+	eq := strings.IndexByte(specArg, '=')
+	if eq <= 0 || eq+1 >= len(specArg) {
+		return "", false, fmt.Sprintf("CrossVerify push gate: malformed --config-env specification %q; failing closed.", specArg)
+	}
+	key := strings.TrimSpace(specArg[:eq])
+	envName := strings.TrimSpace(specArg[eq+1:])
+	if key == "" || envName == "" {
+		return "", false, fmt.Sprintf("CrossVerify push gate: malformed --config-env specification %q; failing closed.", specArg)
+	}
+	var val string
+	found := false
+	if b, tracked := lookupTrackedEnv(segEnv, envName); tracked {
+		if !b.set {
+			return "", false, fmt.Sprintf("CrossVerify push gate: --config-env %q references unset environment variable %q; failing closed.", key, envName)
+		}
+		if b.dynamic {
+			return "", false, fmt.Sprintf("CrossVerify push gate: --config-env %q references dynamically assigned environment variable %q; failing closed.", key, envName)
+		}
+		val = b.val
+		found = true
+	} else if !ignoreProcEnv {
+		val, found = os.LookupEnv(envName)
+	}
+	if !found {
+		return "", false, fmt.Sprintf("CrossVerify push gate: --config-env %q references unset environment variable %q; failing closed.", key, envName)
+	}
+	if strings.ContainsRune(val, '\x00') {
+		return "", false, fmt.Sprintf("CrossVerify push gate: --config-env %q value contains NUL byte; failing closed.", key)
+	}
+	kv := key + "=" + val
+	if isAllowedPushConfigOverride(kv) {
+		return kv, true, ""
+	}
+	return "", false, ""
 }
 
 func isAllowedPushConfigOverride(kv string) bool {
@@ -948,6 +1109,8 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 		os.Getenv("GIT_DIR"),
 		os.Getenv("GIT_WORK_TREE"),
 		map[string]branchHintState{},
+		nil,
+		false,
 		false,
 		strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1",
 		0,
@@ -957,23 +1120,31 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 func parseGitGateTargetsWithState(
 	cmdLine, baseDir, initIndex, initGitDir, initWorkTree string,
 	initHints map[string]branchHintState,
+	initEnv map[string]trackedEnvValue,
+	initIgnoreEnv bool,
 	isCmdSyntax bool,
 	initSkip bool,
 	depth int,
 ) []commitTarget {
 	type shellFrame struct {
-		dir         string
-		indexVal    string
-		gitDir      string
-		workTree    string
-		branchHints map[string]branchHintState
-		skipHook    bool
+		dir           string
+		indexVal      string
+		gitDir        string
+		workTree      string
+		envOverrides  map[string]trackedEnvValue
+		ignoreProcEnv bool
+		skipHook      bool
 	}
 	curDir := baseDir
 	sessionIndex := initIndex
 	sessionGitDir := initGitDir
 	sessionWorkTree := initWorkTree
-	sessionBranchHints := copyHintMap(initHints)
+	sessionBranchHints := initHints
+	if sessionBranchHints == nil {
+		sessionBranchHints = map[string]branchHintState{}
+	}
+	sessionEnv := copyEnvMap(initEnv)
+	sessionIgnoreEnv := initIgnoreEnv
 	sessionSkip := initSkip
 	var dirStack []string
 	var subshellStack []shellFrame
@@ -990,23 +1161,24 @@ func parseGitGateTargetsWithState(
 		}
 	}
 
-	segments := splitShellSegments(cmdLine)
+	segments := splitShellSegmentsWithOp(cmdLine)
 	if isCmdSyntax {
-		segments = splitCmdSegments(cmdLine)
+		segments = splitCmdSegmentsWithOp(cmdLine)
 	}
 	for _, seg := range segments {
-		workSeg := strings.TrimSpace(seg)
+		workSeg := strings.TrimSpace(seg.text)
 		if workSeg == "" {
 			continue
 		}
 		for strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
 			subshellStack = append(subshellStack, shellFrame{
-				dir:         curDir,
-				indexVal:    sessionIndex,
-				gitDir:      sessionGitDir,
-				workTree:    sessionWorkTree,
-				branchHints: copyHintMap(sessionBranchHints),
-				skipHook:    sessionSkip,
+				dir:           curDir,
+				indexVal:      sessionIndex,
+				gitDir:        sessionGitDir,
+				workTree:      sessionWorkTree,
+				envOverrides:  copyEnvMap(sessionEnv),
+				ignoreProcEnv: sessionIgnoreEnv,
+				skipHook:      sessionSkip,
 			})
 			workSeg = strings.TrimSpace(workSeg[1:])
 		}
@@ -1029,23 +1201,30 @@ func parseGitGateTargetsWithState(
 				sessionIndex = top.indexVal
 				sessionGitDir = top.gitDir
 				sessionWorkTree = top.workTree
-				sessionBranchHints = top.branchHints
+				sessionEnv = top.envOverrides
+				sessionIgnoreEnv = top.ignoreProcEnv
 				sessionSkip = top.skipHook
 			}
 		}
 
-		handledStandalone := false
-		if updates, ok := parseStandaloneGitEnvAssigns(workSeg); ok {
+		if updates, ok := parseStandaloneEnvUpdates(workSeg); ok {
 			for _, u := range updates {
-				applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, u.name, u.val)
+				if canon := canonicalGitEnvKey(u.name); canon != "" {
+					if u.set {
+						applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, canon, u.val)
+					} else {
+						applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, canon, "")
+					}
+				}
+				if isSkipHookEnvKey(u.name) {
+					sessionSkip = u.set && !u.dynamic && u.val == "1"
+				}
+				if u.set {
+					sessionEnv[u.name] = trackedEnvValue{val: u.val, set: true, dynamic: u.dynamic}
+				} else {
+					sessionEnv[u.name] = trackedEnvValue{set: false}
+				}
 			}
-			handledStandalone = true
-		}
-		if skipVal, ok := parseStandaloneSkipEnvUpdate(workSeg); ok {
-			sessionSkip = skipVal
-			handledStandalone = true
-		}
-		if handledStandalone {
 			popSubshells()
 			continue
 		}
@@ -1095,7 +1274,7 @@ func parseGitGateTargetsWithState(
 			continue
 		}
 
-		i, segIndex, segGitDir, segWorkTree, segSkip := scanLeadingEnvAndCall(tokens, sessionIndex, sessionGitDir, sessionWorkTree, sessionSkip)
+		i, segIndex, segGitDir, segWorkTree, segSkip, segEnv, segIgnoreEnv := scanLeadingEnvAndCallWithEnv(tokens, sessionIndex, sessionGitDir, sessionWorkTree, sessionSkip, sessionEnv, sessionIgnoreEnv)
 		if i >= len(tokens) {
 			popSubshells()
 			continue
@@ -1110,6 +1289,8 @@ func parseGitGateTargetsWithState(
 					segGitDir,
 					segWorkTree,
 					sessionBranchHints,
+					segEnv,
+					segIgnoreEnv,
 					childIsCmd,
 					segSkip,
 					depth+1,
@@ -1130,6 +1311,7 @@ func parseGitGateTargetsWithState(
 		explicitWorkTree := segWorkTree
 		explicitGitDir := segGitDir
 		var cfgOverrides []string
+		configEnvErr := ""
 		for i < len(tokens) {
 			tok := tokens[i]
 			if tok == "-C" && i+1 < len(tokens) {
@@ -1178,7 +1360,34 @@ func parseGitGateTargetsWithState(
 				i++
 				continue
 			}
-			if (tok == "--namespace" || tok == "--super-prefix" || tok == "--config-env") && i+1 < len(tokens) {
+			if tok == "--config-env" {
+				if i+1 >= len(tokens) {
+					if configEnvErr == "" {
+						configEnvErr = "CrossVerify push gate: malformed --config-env option; failing closed."
+					}
+					i++
+					continue
+				}
+				ov, ok, cerr := resolveConfigEnvSpec(strings.Trim(tokens[i+1], `"'`), segEnv, segIgnoreEnv)
+				if cerr != "" && configEnvErr == "" {
+					configEnvErr = cerr
+				} else if ok {
+					cfgOverrides = append(cfgOverrides, ov)
+				}
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(tok, "--config-env=") {
+				ov, ok, cerr := resolveConfigEnvSpec(strings.Trim(tok[len("--config-env="):], `"'`), segEnv, segIgnoreEnv)
+				if cerr != "" && configEnvErr == "" {
+					configEnvErr = cerr
+				} else if ok {
+					cfgOverrides = append(cfgOverrides, ov)
+				}
+				i++
+				continue
+			}
+			if (tok == "--namespace" || tok == "--super-prefix") && i+1 < len(tokens) {
 				i += 2
 				continue
 			}
@@ -1230,6 +1439,13 @@ func parseGitGateTargetsWithState(
 						}
 					}
 					if !pathCheckout {
+						if seg.prevOr {
+							prev, hasPrev := sessionBranchHints[repoKey]
+							if !hasPrev || prev.detached || prev.branch != candBranch {
+								sessionBranchHints[repoKey] = branchHintState{detached: true}
+								break
+							}
+						}
 						sessionBranchHints[repoKey] = branchHintState{
 							branch:  candBranch,
 							created: sawCreate,
@@ -1265,6 +1481,9 @@ func parseGitGateTargetsWithState(
 				var targetRefs []string
 				if action == "push" {
 					pSpec = parsePushSourceRefs(subArgs)
+					if configEnvErr != "" && pSpec.invalidErr == "" {
+						pSpec.invalidErr = configEnvErr
+					}
 					targetRefs = pSpec.sourceRefs
 				} else if action == "merge" {
 					targetRefs = parseMergeSourceRefs(subArgs)

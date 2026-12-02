@@ -476,21 +476,112 @@ func queryConfiguredRemotes(dir string, gitOpts sandbox.GitRunOptions, overrides
 }
 
 func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverrides []string) {
-	if spec.invalidErr != "" {
-		res.ResolutionErr = spec.invalidErr
-		return
-	}
-	if spec.deleteOnly {
-		res.DeleteOnly = true
-		return
-	}
-
 	seen := map[string]bool{}
 	addRef := func(r string) {
 		if r != "" && !seen[r] {
 			seen[r] = true
 			res.TargetRefs = append(res.TargetRefs, r)
 		}
+	}
+	usedMirrorConfig := resolveBasePushTargets(res, spec, configOverrides, addRef)
+	if res.ResolutionErr != "" || res.DeleteOnly || len(res.TargetRefs) == 0 || spec.hasTags || spec.hasMirror || usedMirrorConfig {
+		return
+	}
+	appendFollowedAnnotatedTags(res, spec, configOverrides, addRef)
+}
+
+func appendFollowedAnnotatedTags(res *ResolvedGitTarget, spec pushTargetSpec, configOverrides []string, addRef func(string)) {
+	follow := false
+	switch {
+	case spec.followTags > 0:
+		follow = true
+	case spec.followTags < 0:
+		follow = false
+	default:
+		cfgVal, ok, err := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, configOverrides, "push.followTags")
+		if err != nil {
+			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading push.followTags: %v; failing closed.", err)
+			return
+		}
+		follow = ok && cfgVal
+	}
+	if !follow {
+		return
+	}
+
+	outgoingCommits := make([]string, 0, len(res.TargetRefs))
+	for _, ref := range res.TargetRefs {
+		sha := gitResolveCommitSHA(res.RepoRoot, res.GitOpts, ref)
+		if sha == "" {
+			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: could not resolve push target %q while checking --follow-tags; failing closed.", ref)
+			return
+		}
+		outgoingCommits = append(outgoingCommits, sha)
+	}
+
+	out, errOut, code, err := sandbox.RunHardenedGitWithOptions(
+		context.Background(),
+		res.RepoRoot,
+		res.GitOpts,
+		nil,
+		"for-each-ref",
+		"--format=%(objecttype)%00%(refname)%00%(*objectname)",
+		"refs/tags",
+	)
+	if err != nil || code != 0 {
+		res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: could not enumerate tags for --follow-tags (code=%d err=%v stderr=%s); failing closed.", code, err, strings.TrimSpace(errOut))
+		return
+	}
+
+	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.SplitN(line, "\x00", 3)
+		if len(fields) != 3 {
+			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: malformed git for-each-ref tag entry %q while checking --follow-tags; failing closed.", line)
+			return
+		}
+		objType, refName, peeledOID := fields[0], fields[1], fields[2]
+		if objType != "tag" {
+			// Lightweight tags (`commit`, etc.) are not pushed by Git --follow-tags.
+			continue
+		}
+		tagCommit := gitResolveCommitSHA(res.RepoRoot, res.GitOpts, refName)
+		if peeledOID == "" || tagCommit == "" {
+			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: annotated tag %q cannot be verified as a commit for --follow-tags; failing closed.", refName)
+			return
+		}
+		reachable := false
+		for _, outSHA := range outgoingCommits {
+			_, mErrOut, mCode, mErr := sandbox.RunHardenedGitWithOptions(context.Background(), res.RepoRoot, res.GitOpts, nil, "merge-base", "--is-ancestor", tagCommit, outSHA)
+			if mErr != nil {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed checking reachability for annotated tag %q: %v; failing closed.", refName, mErr)
+				return
+			}
+			if mCode == 0 {
+				reachable = true
+				break
+			}
+			if mCode != 1 {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: git merge-base --is-ancestor failed for %q (exit %d: %s); failing closed.", refName, mCode, strings.TrimSpace(mErrOut))
+				return
+			}
+		}
+		if reachable {
+			addRef(refName)
+		}
+	}
+}
+
+func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverrides []string, addRef func(string)) (usedMirrorConfig bool) {
+	if spec.invalidErr != "" {
+		res.ResolutionErr = spec.invalidErr
+		return false
+	}
+	if spec.deleteOnly {
+		res.DeleteOnly = true
+		return false
 	}
 
 	forEachRef := func(patterns ...string) ([]string, error) {
@@ -549,7 +640,7 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 			refs, err := forEachRef("refs/heads")
 			if err != nil || len(refs) == 0 {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: could not enumerate local branches for --all (err=%v); failing closed.", err)
-				return
+				return false
 			}
 			for _, r := range refs {
 				addRef(r)
@@ -559,7 +650,7 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 			refs, err := forEachRef("refs/tags")
 			if err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: could not enumerate tags for --tags: %v; failing closed.", err)
-				return
+				return false
 			}
 			for _, r := range refs {
 				addRef(r)
@@ -569,7 +660,7 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 			refs, err := forEachRef("refs")
 			if err != nil || len(refs) == 0 {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: could not enumerate all refs for --mirror (err=%v); failing closed.", err)
-				return
+				return false
 			}
 			for _, r := range refs {
 				addRef(r)
@@ -578,33 +669,48 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 		for _, src := range spec.sourceRefs {
 			if err := resolveRefspecSource(src); err != nil {
 				res.ResolutionErr = err.Error()
-				return
+				return false
 			}
 		}
 		if len(res.TargetRefs) == 0 {
 			res.ResolutionErr = "CrossVerify push gate: push resolved to zero verifiable refs; failing closed."
-			return
+			return false
 		}
-		return
+		return false
 	}
 
 	// Implicit push (`git push` or `git push <remote>` with no explicit refspecs).
+	var cachedRemotes []string
+	var remotesCached bool
+	getConfiguredRemotes := func() ([]string, error) {
+		if remotesCached {
+			return cachedRemotes, nil
+		}
+		remotes, rerr := queryConfiguredRemotes(res.RepoRoot, res.GitOpts, configOverrides)
+		if rerr != nil {
+			return nil, rerr
+		}
+		cachedRemotes = remotes
+		remotesCached = true
+		return cachedRemotes, nil
+	}
+
 	remote := spec.remote
 	if remote == "" {
 		if !res.BranchKnown || res.Branch == "" {
 			res.ResolutionErr = "CrossVerify push gate: cannot determine implicit push target on detached HEAD or unknown branch; failing closed."
-			return
+			return false
 		}
 		if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, configOverrides, "branch."+res.Branch+".pushRemote"); err != nil {
 			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading branch.%s.pushRemote: %v; failing closed.", res.Branch, err)
-			return
+			return false
 		} else if ok && v != "" {
 			remote = v
 		}
 		if remote == "" {
 			if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, configOverrides, "remote.pushDefault"); err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.pushDefault: %v; failing closed.", err)
-				return
+				return false
 			} else if ok && v != "" {
 				remote = v
 			}
@@ -612,16 +718,16 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 		if remote == "" {
 			if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, configOverrides, "branch."+res.Branch+".remote"); err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading branch.%s.remote: %v; failing closed.", res.Branch, err)
-				return
+				return false
 			} else if ok && v != "" {
 				remote = v
 			}
 		}
 		if remote == "" {
-			remotes, rerr := queryConfiguredRemotes(res.RepoRoot, res.GitOpts, configOverrides)
+			remotes, rerr := getConfiguredRemotes()
 			if rerr != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed querying configured remotes: %v; failing closed.", rerr)
-				return
+				return false
 			}
 			for _, candidate := range remotes {
 				if candidate == "origin" {
@@ -637,83 +743,99 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 					remote = remotes[0]
 				default:
 					res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: multiple non-origin remotes (%s) configured with no default push remote; failing closed.", strings.Join(remotes, ", "))
-					return
+					return false
 				}
 			}
 		}
 	}
 
-	if remote != "" && !strings.ContainsAny(remote, "/\\:\n\x00") {
-		mirror, hasMirror, merr := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, configOverrides, "remote."+remote+".mirror")
-		if merr != nil {
-			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.mirror: %v; failing closed.", remote, merr)
-			return
-		}
-		if hasMirror && mirror {
-			refs, err := forEachRef("refs")
-			if err != nil || len(refs) == 0 {
-				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: could not enumerate all refs for remote.%s.mirror (err=%v); failing closed.", remote, err)
-				return
+	if remote != "" && !strings.ContainsAny(remote, "\n\x00") {
+		queryRemoteConfig := !strings.ContainsAny(remote, "/\\:")
+		if !queryRemoteConfig {
+			remotes, rerr := getConfiguredRemotes()
+			if rerr != nil {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed querying configured remotes: %v; failing closed.", rerr)
+				return false
 			}
-			for _, r := range refs {
-				addRef(r)
+			for _, r := range remotes {
+				if r == remote {
+					queryRemoteConfig = true
+					break
+				}
 			}
-			return
 		}
-		pushSpecs, err := queryGitConfigGetAll(res.RepoRoot, res.GitOpts, configOverrides, "remote."+remote+".push")
-		if err != nil {
-			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.push: %v; failing closed.", remote, err)
-			return
-		}
-		if len(pushSpecs) > 0 {
-			sawDeleteSpec := false
-			for _, rawSpec := range pushSpecs {
-				if rawSpec == "" || strings.HasPrefix(rawSpec, "^") || strings.Count(rawSpec, ":") > 1 {
-					res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: ambiguous or unsupported remote.%s.push refspec %q; failing closed.", remote, rawSpec)
-					return
+		if queryRemoteConfig {
+			mirror, hasMirror, merr := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, configOverrides, "remote."+remote+".mirror")
+			if merr != nil {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.mirror: %v; failing closed.", remote, merr)
+				return false
+			}
+			if hasMirror && mirror {
+				refs, err := forEachRef("refs")
+				if err != nil || len(refs) == 0 {
+					res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: could not enumerate all refs for remote.%s.mirror (err=%v); failing closed.", remote, err)
+					return false
 				}
-				colon := strings.IndexByte(rawSpec, ':')
-				hasColon := colon >= 0
-				src := rawSpec
-				dst := ""
-				if hasColon {
-					src = rawSpec[:colon]
-					dst = rawSpec[colon+1:]
+				for _, r := range refs {
+					addRef(r)
 				}
-				src = strings.TrimPrefix(src, "+")
-				if src == "" {
-					if hasColon && dst == "" {
-						res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: remote.%s.push contains matching refspec %q; failing closed.", remote, rawSpec)
-						return
+				return true
+			}
+			pushSpecs, err := queryGitConfigGetAll(res.RepoRoot, res.GitOpts, configOverrides, "remote."+remote+".push")
+			if err != nil {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.push: %v; failing closed.", remote, err)
+				return false
+			}
+			if len(pushSpecs) > 0 {
+				sawDeleteSpec := false
+				for _, rawSpec := range pushSpecs {
+					if rawSpec == "" || strings.HasPrefix(rawSpec, "^") || strings.Count(rawSpec, ":") > 1 {
+						res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: ambiguous or unsupported remote.%s.push refspec %q; failing closed.", remote, rawSpec)
+						return false
 					}
-					if hasColon && dst != "" {
-						sawDeleteSpec = true
-						continue
+					colon := strings.IndexByte(rawSpec, ':')
+					hasColon := colon >= 0
+					src := rawSpec
+					dst := ""
+					if hasColon {
+						src = rawSpec[:colon]
+						dst = rawSpec[colon+1:]
 					}
-					res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: remote.%s.push contains invalid empty refspec %q; failing closed.", remote, rawSpec)
-					return
+					src = strings.TrimPrefix(src, "+")
+					if src == "" {
+						if hasColon && dst == "" {
+							res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: remote.%s.push contains matching refspec %q; failing closed.", remote, rawSpec)
+							return false
+						}
+						if hasColon && dst != "" {
+							sawDeleteSpec = true
+							continue
+						}
+						res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: remote.%s.push contains invalid empty refspec %q; failing closed.", remote, rawSpec)
+						return false
+					}
+					if err := resolveRefspecSource(src); err != nil {
+						res.ResolutionErr = err.Error()
+						return false
+					}
 				}
-				if err := resolveRefspecSource(src); err != nil {
-					res.ResolutionErr = err.Error()
-					return
+				if len(res.TargetRefs) == 0 {
+					if sawDeleteSpec {
+						res.DeleteOnly = true
+						return false
+					}
+					res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: remote.%s.push yielded no verifiable local source refs; failing closed.", remote)
+					return false
 				}
+				return false
 			}
-			if len(res.TargetRefs) == 0 {
-				if sawDeleteSpec {
-					res.DeleteOnly = true
-					return
-				}
-				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: remote.%s.push yielded no verifiable local source refs; failing closed.", remote)
-				return
-			}
-			return
 		}
 	}
 
 	pushDefaultRaw, hasPD, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, configOverrides, "push.default")
 	if err != nil {
 		res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading push.default: %v; failing closed.", err)
-		return
+		return false
 	}
 	pushDefault := "simple"
 	if hasPD && pushDefaultRaw != "" {
@@ -723,22 +845,23 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 	switch pushDefault {
 	case "nothing":
 		res.ResolutionErr = "CrossVerify push gate: push.default is 'nothing'; specify an explicit verified refspec before pushing."
-		return
+		return false
 	case "matching":
 		res.ResolutionErr = "CrossVerify push gate: push.default is 'matching', which depends on remote refs and cannot be verified unambiguously before push. Specify an explicit refspec and audit before pushing."
-		return
+		return false
 	case "current", "simple", "upstream", "tracking":
 		if !res.BranchKnown || res.Branch == "" {
 			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: push.default=%q cannot resolve branch on detached HEAD or unknown branch; failing closed.", pushDefault)
-			return
+			return false
 		}
 		ref := "refs/heads/" + res.Branch
 		if gitResolveCommitSHA(res.RepoRoot, res.GitOpts, ref) == "" {
 			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: branch %q has no resolvable commit to push; failing closed.", res.Branch)
-			return
+			return false
 		}
 		addRef(ref)
 	default:
 		res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: unsupported push.default=%q; failing closed.", pushDefault)
 	}
+	return false
 }

@@ -1352,3 +1352,181 @@ func TestHookMergeFetchHeadMultiEntryResolution(t *testing.T) {
 		}
 	}
 }
+
+// Fix Round 2 Test 1 (F-001): Last-flag-wins semantics for --delete / --no-delete (and --no-tags / --no-all / --no-mirror).
+func TestHookNegatedPushFlagsLastFlagWins(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	// Unreviewed commit on main so non-delete push MUST deny.
+	_ = os.WriteFile(filepath.Join(repo, "main.go"), []byte("package app\nfunc MainUnrev() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "main.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed main")
+
+	// --delete followed by --no-delete performs a real push of main -> MUST DENY when main is unreviewed!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --delete --no-delete origin main`); dec != "deny" {
+		t.Fatalf("expected `git push --delete --no-delete origin main` on unreviewed branch to DENY, got %s", raw)
+	}
+
+	// --no-delete followed by --delete is a genuine delete -> ALLOW!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --no-delete --delete origin old-branch`); dec != "allow" {
+		t.Fatalf("expected `git push --no-delete --delete origin old-branch` to ALLOW, got %s", raw)
+	}
+
+	// --delete --tags --no-tags recovers pure --delete without invalid --tags conflict -> ALLOW!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --delete --tags --no-tags origin old-branch`); dec != "allow" {
+		t.Fatalf("expected `git push --delete --tags --no-tags origin old-branch` to ALLOW, got %s", raw)
+	}
+
+	// After recording PASS on main, --delete --no-delete origin main now resolves main and ALLOWS.
+	saveV2PassSessionForRepo(t, store, "aud_nodelete_ok", repo, time.Now().UTC())
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --delete --no-delete origin main`); dec != "allow" {
+		t.Fatalf("expected `git push --delete --no-delete origin main` with valid PASS to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 2 Test 2 (F-002): Slash-named configured remotes (`team/origin`) and `--config-env` overrides.
+func TestHookSlashNamedRemoteAndConfigEnvOverrides(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	// Create unreviewed `other` branch and custom ref `refs/custom/x`.
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other")
+	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed other")
+	otherSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, repo, nil, "update-ref", "refs/custom/x", otherSHA)
+
+	// Switch back to main and record PASS only for main.
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	saveV2PassSessionForRepo(t, store, "aud_main_pass", repo, time.Now().UTC())
+
+	// 1. Slash-named remote `team/origin` with remote.team/origin.push -> MUST DENY!
+	runGitTestCmd(t, repo, nil, "remote", "add", "team/origin", "https://example.com/team/origin.git")
+	runGitTestCmd(t, repo, nil, "config", "remote.team/origin.push", "refs/heads/other:refs/heads/main")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push team/origin`); dec != "deny" {
+		t.Fatalf("expected `git push team/origin` with unreviewed push refspec to DENY, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "config", "--unset", "remote.team/origin.push")
+
+	// 2. Slash-named remote `team/origin` with remote.team/origin.mirror = true -> MUST DENY!
+	runGitTestCmd(t, repo, nil, "config", "remote.team/origin.mirror", "true")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push team/origin`); dec != "deny" {
+		t.Fatalf("expected `git push team/origin` with mirror=true and unreviewed refs/custom/x to DENY, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "config", "--unset", "remote.team/origin.mirror")
+	runGitTestCmd(t, repo, nil, "config", "remote.team/origin.push", "refs/heads/main:refs/heads/main")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push team/origin`); dec != "allow" {
+		t.Fatalf("expected `git push team/origin` with reviewed main push refspec to ALLOW, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "remote", "remove", "team/origin")
+
+	// 3. `--config-env=remote.origin.push=CV_TEST_PUSH` (both process env and inline shell env) -> MUST DENY!
+	t.Setenv("CV_TEST_PUSH", "refs/heads/other:refs/heads/main")
+	for _, cmdLine := range []string{
+		`git --config-env=remote.origin.push=CV_TEST_PUSH push`,
+		`git --config-env remote.origin.push=CV_TEST_PUSH push`,
+		`CV_INLINE_PUSH=refs/heads/other:refs/heads/main git --config-env=remote.origin.push=CV_INLINE_PUSH push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// 4. Unset / malformed / dynamic `--config-env` on push MUST fail closed (DENY)!
+	for _, cmdLine := range []string{
+		`git --config-env=push.default=UNSET_CV_VAR_XYZ push`,
+		`git --config-env=malformed push`,
+		`CV_DYN=$(echo current) git --config-env=push.default=CV_DYN push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected unresolvable %q to fail closed (DENY), got %s", cmdLine, raw)
+		}
+	}
+
+	// 5. Valid `--config-env=push.default=CV_TEST_PD` resolving to `current` on reviewed main -> ALLOW!
+	t.Setenv("CV_TEST_PD", "current")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git --config-env=push.default=CV_TEST_PD push`); dec != "allow" {
+		t.Fatalf("expected valid `--config-env=push.default=CV_TEST_PD` on reviewed branch to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 2 Test 3 (F-003): Detached HEAD inside wrapper or parenthesized subshell persists into outer commit.
+func TestHookDetachInsideWrapperOrSubshellPersistsToOuterCommit(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "wip/feat")
+
+	sessDir := t.TempDir()
+	for _, cmdLine := range []string{
+		`sh -c "git checkout --detach HEAD" && git commit -m "sneaky"`,
+		`(git checkout --detach HEAD) && git commit -m "sneaky"`,
+		`bash -lc "git switch -d HEAD" && git commit -m "sneaky"`,
+		`(false || git checkout --detach HEAD) && git commit -m "sneaky"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected detached wrapper/subshell chain %q on feature branch to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// Explicit switch back to feature branch after wrapper detach restores feature exemption.
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `sh -c "git checkout --detach HEAD" && git checkout wip/feat && git commit -m "back on feat"`); dec != "allow" {
+		t.Fatalf("expected commit after explicit branch restore to ALLOW in default mode, got %s", raw)
+	}
+}
+
+// Fix Round 2 Test 4 (F-010): `--follow-tags` / `push.followTags` checks reachable annotated tags.
+func TestHookPushFollowTagsChecksReachableAnnotatedTags(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	// Commit c1 + annotated tag v1.0 pointing to c1 (unreviewed ancestor).
+	runGitTestCmd(t, repo, nil, "tag", "-a", "v1.0", "-m", "v1 release")
+	c1SHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+
+	// Commit c2 on main, and record v2 PASS ONLY for c2.
+	if err := os.WriteFile(filepath.Join(repo, "c2.go"), []byte("package app\nfunc C2() {}\n"), 0o600); err != nil {
+		t.Fatalf("write c2.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "c2.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "c2 reviewed")
+	saveV2PassSessionForRepo(t, store, "aud_c2_only", repo, time.Now().UTC())
+
+	// 1. `git push --follow-tags origin main` MUST DENY because reachable annotated tag v1.0 -> unreviewed c1!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --follow-tags origin main`); dec != "deny" {
+		t.Fatalf("expected `git push --follow-tags origin main` with unreviewed reachable annotated tag v1.0 to DENY, got %s", raw)
+	}
+
+	// 2. `push.followTags = true` + `git push origin main` MUST DENY!
+	runGitTestCmd(t, repo, nil, "config", "push.followTags", "true")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push origin main`); dec != "deny" {
+		t.Fatalf("expected `git push origin main` with push.followTags=true to DENY, got %s", raw)
+	}
+
+	// 3. `git push --no-follow-tags origin main` overrides push.followTags=true -> ALLOW!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --no-follow-tags origin main`); dec != "allow" {
+		t.Fatalf("expected `git push --no-follow-tags origin main` to ALLOW, got %s", raw)
+	}
+
+	// 4. Delete annotated tag v1.0, add lightweight tag on c1 + annotated tag v2.0 on c2 -> ALLOW!
+	runGitTestCmd(t, repo, nil, "tag", "-d", "v1.0")
+	runGitTestCmd(t, repo, nil, "tag", "light-v1", c1SHA)
+	runGitTestCmd(t, repo, nil, "tag", "-a", "v2.0", "-m", "v2 release")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --follow-tags origin main`); dec != "allow" {
+		t.Fatalf("expected `git push --follow-tags origin main` with only lightweight ancestor tag + reviewed v2.0 to ALLOW, got %s", raw)
+	}
+}

@@ -283,10 +283,21 @@ In any repository's `.git/hooks/pre-commit`:
 #!/bin/sh
 "C:/Users/Administrator/.local/bin/crossverify.exe" hook git-pre-commit
 ```
-And in `.git/hooks/pre-push` (reads `<local_ref> <local_sha> <remote_ref> <remote_sha>` from Git stdin and enforces the same v2 `Authorizer` on every non-delete pushed commit SHA):
+And in `.git/hooks/pre-push` — **only for repositories without an existing `pre-push` hook** (reads `<local_ref> <local_sha> <remote_ref> <remote_sha>` from Git stdin and enforces the same v2 `Authorizer` on every non-delete pushed commit SHA):
 ```sh
 #!/bin/sh
 "C:/Users/Administrator/.local/bin/crossverify.exe" hook git-pre-push
+```
+**Repositories with an existing `pre-push` hook (e.g., Git LFS):** do **not** overwrite the existing hook (replacing `git lfs pre-push "$@"` silently skips LFS object uploads and breaks pushes). Preserve the existing hook first (e.g., rename `.git/hooks/pre-push` to `.git/hooks/pre-push.orig`, or call `git lfs pre-push "$@"` directly for Git LFS), then buffer stdin once so both hooks receive the exact original update lines and remote arguments (`"$@"`):
+```sh
+#!/bin/sh
+tmp=$(mktemp) || exit 1
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp" || exit 1
+"C:/Users/Administrator/.local/bin/crossverify.exe" hook git-pre-push < "$tmp" || exit $?
+"$(dirname "$0")/pre-push.orig" "$@" < "$tmp" || exit $?
+# Or, if invoking Git LFS directly instead of pre-push.orig:
+# git lfs pre-push "$@" < "$tmp" || exit $?
 ```
 Humans can bypass with `git commit --no-verify` / `git push --no-verify` or `CROSSVERIFY_SKIP_HOOK=1`.
 
