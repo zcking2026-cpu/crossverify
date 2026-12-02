@@ -25,12 +25,23 @@ type Store struct {
 	locks map[string]*sync.Mutex
 }
 
-// StoreTx provides lock-reentrant cancel-marker operations inside Store.UpdateTx.
-// Callers must NOT invoke Store.Save, Store.Load, Store.Update, or Store.UpdateTx
-// from within an active transaction callback.
+type cancelMarkerOp uint8
+
+const (
+	cancelOpNone cancelMarkerOp = iota
+	cancelOpWrite
+	cancelOpClear
+)
+
+// StoreTx provides transaction-scoped cancel-marker operations inside Store.UpdateTx.
+// Cancel-marker mutations are buffered in memory and committed only after the session
+// save succeeds. Callers must NOT invoke Store.Save, Store.Load, Store.Update, or
+// Store.UpdateTx from within an active transaction callback.
 type StoreTx struct {
-	store   *Store
-	auditID string
+	store            *Store
+	auditID          string
+	pendingOp        cancelMarkerOp
+	pendingAttemptID string
 }
 
 func DefaultSessionsDir() string {
@@ -244,6 +255,16 @@ func (s *Store) UpdateTx(auditID string, fn func(*types.Session, *StoreTx) error
 		if err := s.saveLocked(sess); err != nil {
 			return err
 		}
+		switch tx.pendingOp {
+		case cancelOpWrite:
+			if err := s.writeCancelMarkerLocked(auditID, tx.pendingAttemptID); err != nil {
+				return err
+			}
+		case cancelOpClear:
+			if err := s.clearCancelMarkerLocked(auditID); err != nil {
+				return err
+			}
+		}
 		updated = sess
 		return nil
 	})
@@ -285,7 +306,7 @@ func (s *Store) ListSessions() ([]*types.Session, error) {
 			continue
 		}
 		sess, err := s.Load(auditID)
-		if err != nil {
+		if err != nil || sess.AuditID != auditID {
 			continue
 		}
 		out = append(out, sess)
@@ -297,21 +318,42 @@ func (tx *StoreTx) WriteCancelMarker(attemptID string) error {
 	if tx == nil || tx.store == nil {
 		return errors.New("invalid StoreTx")
 	}
-	return tx.store.writeCancelMarkerLocked(tx.auditID, attemptID)
+	tx.pendingOp = cancelOpWrite
+	tx.pendingAttemptID = strings.TrimSpace(attemptID)
+	return nil
 }
 
 func (tx *StoreTx) IsCancelRequested(attemptID string) bool {
 	if tx == nil || tx.store == nil {
 		return false
 	}
-	return tx.store.isCancelRequestedLocked(tx.auditID, attemptID)
+	switch tx.pendingOp {
+	case cancelOpWrite:
+		return cancelMarkerMatches(tx.pendingAttemptID, attemptID)
+	case cancelOpClear:
+		return false
+	default:
+		return tx.store.isCancelRequestedLocked(tx.auditID, attemptID)
+	}
 }
 
 func (tx *StoreTx) ClearCancelMarker() error {
 	if tx == nil || tx.store == nil {
 		return errors.New("invalid StoreTx")
 	}
-	return tx.store.clearCancelMarkerLocked(tx.auditID)
+	tx.pendingOp = cancelOpClear
+	tx.pendingAttemptID = ""
+	return nil
+}
+
+func cancelMarkerMatches(marker, attemptID string) bool {
+	if marker == "" || marker == "cancel" {
+		return true
+	}
+	if strings.TrimSpace(attemptID) == "" {
+		return true
+	}
+	return marker == strings.TrimSpace(attemptID)
 }
 
 func (s *Store) writeCancelMarkerLocked(auditID, attemptID string) error {
@@ -328,13 +370,7 @@ func (s *Store) isCancelRequestedLocked(auditID, attemptID string) bool {
 		return false
 	}
 	marker := strings.TrimSpace(string(raw))
-	if marker == "" || marker == "cancel" {
-		return true
-	}
-	if strings.TrimSpace(attemptID) == "" {
-		return true
-	}
-	return marker == strings.TrimSpace(attemptID)
+	return cancelMarkerMatches(marker, attemptID)
 }
 
 func (s *Store) clearCancelMarkerLocked(auditID string) error {

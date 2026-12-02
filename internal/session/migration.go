@@ -49,18 +49,27 @@ func MigrateSessionRaw(raw []byte) (sess *types.Session, migrated bool, err erro
 
 	completeSnapshot := !s.VerifiedGitUnavailable &&
 		((s.VerifiedFileHashesTracked && s.VerifiedDeletedFilesTracked) || s.VerifiedTreeSHA != "")
-
-	if s.LatestVerdict == types.VerdictPass && completeSnapshot {
-		s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)
-	}
-
-	if s.HumanApproval != nil &&
+	hasTTYApproval := s.HumanApproval != nil &&
 		s.HumanApproval.ApprovedByTTY &&
-		!s.HumanApproval.ApprovedAt.IsZero() &&
-		completeSnapshot &&
-		s.LatestVerdict != types.VerdictPass &&
-		!hasPassAfter(s.History, s.HumanApproval.ApprovedAt) {
-		s.HumanApproval.Binding = synthesizeLegacyBinding(&s, s.HumanApproval.ApprovedAt)
+		!s.HumanApproval.ApprovedAt.IsZero()
+
+	if completeSnapshot {
+		switch {
+		case s.LatestVerdict == types.VerdictPass && hasTTYApproval:
+			// Legacy v1.1 shares a single Verified* snapshot between PASS and HumanApproval;
+			// resolve strictly from History timestamps, failing closed if ordering is ambiguous.
+			if lastPass, ok := latestPassHistory(s.History); ok {
+				if lastPass.CompletedAt.After(s.HumanApproval.ApprovedAt) {
+					s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)
+				} else if s.HumanApproval.ApprovedAt.After(lastPass.CompletedAt) {
+					s.HumanApproval.Binding = synthesizeLegacyBinding(&s, s.HumanApproval.ApprovedAt)
+				}
+			}
+		case s.LatestVerdict == types.VerdictPass:
+			s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)
+		case hasTTYApproval && !hasPassAfter(s.History, s.HumanApproval.ApprovedAt):
+			s.HumanApproval.Binding = synthesizeLegacyBinding(&s, s.HumanApproval.ApprovedAt)
+		}
 	}
 
 	return &s, true, nil
@@ -79,6 +88,24 @@ func synthesizeLegacyBinding(s *types.Session, boundAt time.Time) *types.PassBin
 		GitUnavailable:      false,
 		BoundAt:             boundAt,
 	}
+}
+
+func latestPassHistory(history []types.RoundHistoryEntry) (types.RoundHistoryEntry, bool) {
+	var latest types.RoundHistoryEntry
+	found := false
+	for _, entry := range history {
+		if entry.Verdict != types.VerdictPass {
+			continue
+		}
+		if entry.CompletedAt.IsZero() {
+			return types.RoundHistoryEntry{}, false
+		}
+		if !found || entry.CompletedAt.After(latest.CompletedAt) {
+			latest = entry
+			found = true
+		}
+	}
+	return latest, found
 }
 
 func hasPassAfter(history []types.RoundHistoryEntry, after time.Time) bool {

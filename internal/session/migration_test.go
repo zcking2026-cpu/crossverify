@@ -217,7 +217,7 @@ func TestMigrateLegacyHumanApprovalWithCompleteSnapshotAndAmbiguousFallback(t *t
 		t.Fatalf("partial snapshot must leave HumanApproval.Binding == nil, got %+v", sessPartial.HumanApproval.Binding)
 	}
 
-	// 3. LatestVerdict == VerdictPass sharing legacy Verified* -> Binding == nil.
+	// 3. LatestVerdict == VerdictPass + HumanApproval with empty History -> ambiguous, BOTH nil.
 	sharedPassRaw, _ := json.Marshal(map[string]any{
 		"audit_id":                       "aud_ha_shared_pass",
 		"schema_version":                 1,
@@ -236,8 +236,9 @@ func TestMigrateLegacyHumanApprovalWithCompleteSnapshotAndAmbiguousFallback(t *t
 	if err != nil {
 		t.Fatalf("MigrateSessionRaw shared pass: %v", err)
 	}
-	if sessShared.HumanApproval.Binding != nil {
-		t.Fatalf("LatestVerdict==PASS sharing Verified* must leave HumanApproval.Binding == nil")
+	if sessShared.HumanApproval.Binding != nil || sessShared.PassBinding != nil {
+		t.Fatalf("LatestVerdict==PASS + HumanApproval with empty History must leave both bindings nil, got pass=%+v ha=%+v",
+			sessShared.PassBinding, sessShared.HumanApproval.Binding)
 	}
 
 	// 4. Approve -> PASS in History after ApprovedAt -> subsequent FAIL overwriting nothing -> Binding == nil.
@@ -363,9 +364,11 @@ func TestListSessionsSkipsCorruptAndNonSessionFiles(t *testing.T) {
 	if err := store.Save(v2Sess); err != nil {
 		t.Fatalf("Save v2: %v", err)
 	}
-	// 3. Corrupt/truncated JSON, .cancel, .lock, .tmp, non-session files.
+	// 3. Corrupt/truncated JSON, .cancel, .lock, .tmp, non-session files, unrelated JSON, mismatched audit_id.
 	_ = os.WriteFile(filepath.Join(dir, "aud_corrupt.json"), []byte(`{"audit_id":"aud_corrupt"`), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "aud_future.json"), []byte(`{"audit_id":"aud_future","schema_version":99}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "aud_copy.json"), []byte(`{"audit_id":"aud_real","status":"completed"}`), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "aud_list_v1.cancel"), []byte("cancel\n"), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "aud_list_v1.lock"), []byte(""), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "aud_list_v1.json.tmp.abcd"), []byte("{}"), 0o600)
@@ -529,5 +532,123 @@ func TestBindPassSnapshotAndNonGitUnavailable(t *testing.T) {
 	}
 	if sess.VerifiedTreeSHA != "tree_ha" || sess.VerifiedHeadSHA != "head_ha" || sess.VerifiedGitUnavailable {
 		t.Fatalf("BindHumanApproval did not dual-write Verified* fields: %+v", sess)
+	}
+}
+
+func TestMigrateLegacyPassAndHumanApprovalOrdering(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 1, 10, 5, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 1, 10, 10, 0, 0, time.UTC)
+
+	makeLegacy := func(approvedAt time.Time, history []map[string]any) []byte {
+		raw, _ := json.Marshal(map[string]any{
+			"audit_id":                       "aud_pass_ha_order",
+			"schema_version":                 1,
+			"status":                         "completed",
+			"audit_type":                     "code_delivery",
+			"latest_verdict":                 "PASS",
+			"verified_head_sha":              "head_1",
+			"verified_file_hashes":           map[string]string{"main.go": "100644:cafe"},
+			"verified_file_hashes_tracked":   true,
+			"verified_deleted_files_tracked": true,
+			"human_approval": map[string]any{
+				"approved_at":      approvedAt.Format(time.RFC3339),
+				"reason":           "manual sign-off",
+				"approved_by_tty":  true,
+				"original_verdict": "PASS",
+			},
+			"history":    history,
+			"updated_at": t3.Format(time.RFC3339),
+		})
+		return raw
+	}
+
+	// (a) PASS at T1 followed by HumanApproval at T2 -> attributes snapshot to HumanApproval.Binding, PassBinding == nil.
+	sApproveLater, migrated, err := MigrateSessionRaw(makeLegacy(t2, []map[string]any{
+		{"round_number": 1, "verdict": "PASS", "completed_at": t1.Format(time.RFC3339)},
+	}))
+	if err != nil || !migrated {
+		t.Fatalf("PASS@T1 + HA@T2 MigrateSessionRaw failed: migrated=%v err=%v", migrated, err)
+	}
+	if sApproveLater.PassBinding != nil {
+		t.Fatalf("PASS@T1 + HA@T2 must leave PassBinding == nil, got %+v", sApproveLater.PassBinding)
+	}
+	if sApproveLater.HumanApproval == nil || sApproveLater.HumanApproval.Binding == nil ||
+		!sApproveLater.HumanApproval.Binding.BoundAt.Equal(t2) ||
+		sApproveLater.HumanApproval.Binding.PolicyVersion != LegacyPolicyVersion {
+		t.Fatalf("PASS@T1 + HA@T2 must synthesize HumanApproval.Binding with BoundAt=T2: %+v", sApproveLater.HumanApproval)
+	}
+
+	// (b) HumanApproval at T1 followed by PASS at T2 -> attributes snapshot to PassBinding, HumanApproval.Binding == nil.
+	sPassLater, migrated, err := MigrateSessionRaw(makeLegacy(t1, []map[string]any{
+		{"round_number": 1, "verdict": "FAIL", "completed_at": t1.Add(-time.Minute).Format(time.RFC3339)},
+		{"round_number": 2, "verdict": "PASS", "completed_at": t2.Format(time.RFC3339)},
+	}))
+	if err != nil || !migrated {
+		t.Fatalf("HA@T1 + PASS@T2 MigrateSessionRaw failed: migrated=%v err=%v", migrated, err)
+	}
+	if sPassLater.HumanApproval.Binding != nil {
+		t.Fatalf("HA@T1 + PASS@T2 must leave HumanApproval.Binding == nil, got %+v", sPassLater.HumanApproval.Binding)
+	}
+	if sPassLater.PassBinding == nil || !sPassLater.PassBinding.BoundAt.Equal(t3) ||
+		sPassLater.PassBinding.PolicyVersion != LegacyPolicyVersion {
+		t.Fatalf("HA@T1 + PASS@T2 must synthesize PassBinding with BoundAt=UpdatedAt: %+v", sPassLater.PassBinding)
+	}
+
+	// (c) PASS + HumanApproval with empty History or equal timestamps -> both nil (fail-closed).
+	sEmptyHist, _, err := MigrateSessionRaw(makeLegacy(t2, nil))
+	if err != nil {
+		t.Fatalf("empty History failed: %v", err)
+	}
+	if sEmptyHist.PassBinding != nil || sEmptyHist.HumanApproval.Binding != nil {
+		t.Fatalf("empty History must leave both bindings nil, got pass=%+v ha=%+v",
+			sEmptyHist.PassBinding, sEmptyHist.HumanApproval.Binding)
+	}
+
+	sEqualTS, _, err := MigrateSessionRaw(makeLegacy(t2, []map[string]any{
+		{"round_number": 1, "verdict": "PASS", "completed_at": t2.Format(time.RFC3339)},
+	}))
+	if err != nil {
+		t.Fatalf("equal timestamp failed: %v", err)
+	}
+	if sEqualTS.PassBinding != nil || sEqualTS.HumanApproval.Binding != nil {
+		t.Fatalf("equal timestamps must leave both bindings nil, got pass=%+v ha=%+v",
+			sEqualTS.PassBinding, sEqualTS.HumanApproval.Binding)
+	}
+}
+
+func TestMigratePreV2StripsForgedBindings(t *testing.T) {
+	raw := []byte(`{
+		"audit_id": "aud_forged_v1",
+		"schema_version": 1,
+		"status": "completed",
+		"latest_verdict": "FAIL",
+		"pass_binding": {
+			"policy_version": "v2.0",
+			"evidence_digest": "forged_digest",
+			"file_hashes_tracked": true,
+			"deleted_files_tracked": true
+		},
+		"human_approval": {
+			"approved_at": "2026-12-01T10:00:00Z",
+			"reason": "spoof",
+			"approved_by_tty": true,
+			"binding": {
+				"policy_version": "v2.0",
+				"evidence_digest": "forged_ha_digest",
+				"file_hashes_tracked": true,
+				"deleted_files_tracked": true
+			}
+		}
+	}`)
+	sess, migrated, err := MigrateSessionRaw(raw)
+	if err != nil || !migrated {
+		t.Fatalf("MigrateSessionRaw forged v1 failed: migrated=%v err=%v", migrated, err)
+	}
+	if sess.PassBinding != nil {
+		t.Fatalf("forged pre-v2 pass_binding must be stripped, got %+v", sess.PassBinding)
+	}
+	if sess.HumanApproval == nil || sess.HumanApproval.Binding != nil {
+		t.Fatalf("forged pre-v2 human_approval.binding must be stripped, got %+v", sess.HumanApproval)
 	}
 }

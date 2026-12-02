@@ -47,7 +47,9 @@ func atomicReplaceFile(src, dst string) error {
 		if !errors.Is(callErr, errSharingViolation) && !errors.Is(callErr, errAccessDenied) {
 			break
 		}
-		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+		if attempt < 4 {
+			time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+		}
 	}
 	return fmt.Errorf("MoveFileExW %s -> %s: %w", src, dst, lastErr)
 }

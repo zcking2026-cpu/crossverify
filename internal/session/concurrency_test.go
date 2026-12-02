@@ -196,3 +196,127 @@ func TestStoreCrossProcessUpdateAndLoadNoENOENT(t *testing.T) {
 		t.Fatalf("final TotalRounds = %d, want %d", final.TotalRounds, want)
 	}
 }
+
+func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	auditID := "aud_tx_rollback"
+	if err := store.Save(&types.Session{
+		AuditID:       auditID,
+		SchemaVersion: types.CurrentSessionSchemaVersion,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		Reviewers:     map[string]*types.ReviewerState{},
+	}); err != nil {
+		t.Fatalf("Save initial: %v", err)
+	}
+
+	// Seed an existing prior cancel marker on disk.
+	if err := store.WriteCancelMarkerForAttempt(auditID, "att_prior"); err != nil {
+		t.Fatalf("WriteCancelMarkerForAttempt prior: %v", err)
+	}
+	cancelFile := filepath.Join(dir, auditID+".cancel")
+	priorBytes, err := os.ReadFile(cancelFile)
+	if err != nil {
+		t.Fatalf("read prior cancel marker: %v", err)
+	}
+
+	// (a1) Callback error after tx.ClearCancelMarker must leave prior on-disk marker untouched.
+	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		if err := tx.ClearCancelMarker(); err != nil {
+			return err
+		}
+		if tx.IsCancelRequested("att_prior") {
+			t.Fatalf("expected in-tx IsCancelRequested == false immediately after tx.ClearCancelMarker")
+		}
+		return fmt.Errorf("simulated callback abort after clear")
+	})
+	if err == nil {
+		t.Fatalf("expected UpdateTx error on callback abort")
+	}
+	gotBytes, err := os.ReadFile(cancelFile)
+	if err != nil || string(gotBytes) != string(priorBytes) {
+		t.Fatalf("callback abort after ClearCancelMarker mutated disk marker: got %q err=%v, want %q", string(gotBytes), err, string(priorBytes))
+	}
+
+	// (a2) Callback error after tx.WriteCancelMarker must leave prior on-disk marker untouched.
+	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		if err := tx.WriteCancelMarker("att_new"); err != nil {
+			return err
+		}
+		if !tx.IsCancelRequested("att_new") || tx.IsCancelRequested("att_prior") {
+			t.Fatalf("expected in-tx IsCancelRequested to reflect buffered att_new marker")
+		}
+		return fmt.Errorf("simulated callback abort after write")
+	})
+	if err == nil {
+		t.Fatalf("expected UpdateTx error on callback abort")
+	}
+	gotBytes, err = os.ReadFile(cancelFile)
+	if err != nil || string(gotBytes) != string(priorBytes) {
+		t.Fatalf("callback abort after WriteCancelMarker mutated disk marker: got %q err=%v, want %q", string(gotBytes), err, string(priorBytes))
+	}
+
+	// (b1) AuditID mismatch before saveLocked must leave prior on-disk marker untouched.
+	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		s.AuditID = "aud_tampered"
+		return tx.ClearCancelMarker()
+	})
+	if err == nil {
+		t.Fatalf("expected UpdateTx error on audit_id mismatch")
+	}
+	gotBytes, err = os.ReadFile(cancelFile)
+	if err != nil || string(gotBytes) != string(priorBytes) {
+		t.Fatalf("audit_id mismatch mutated disk marker: got %q err=%v, want %q", string(gotBytes), err, string(priorBytes))
+	}
+
+	// (b2) Failed saveLocked (invalid SchemaVersion) must leave prior on-disk marker untouched.
+	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		s.SchemaVersion = 999
+		return tx.WriteCancelMarker("att_save_fail")
+	})
+	if err == nil {
+		t.Fatalf("expected UpdateTx error when saveLocked fails")
+	}
+	gotBytes, err = os.ReadFile(cancelFile)
+	if err != nil || string(gotBytes) != string(priorBytes) {
+		t.Fatalf("saveLocked failure mutated disk marker: got %q err=%v, want %q", string(gotBytes), err, string(priorBytes))
+	}
+
+	// (c) Successful UpdateTx commits buffered write, then subsequent successful UpdateTx commits buffered clear.
+	if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		s.TotalRounds++
+		return tx.WriteCancelMarker("att_committed")
+	}); err != nil {
+		t.Fatalf("successful UpdateTx write failed: %v", err)
+	}
+	if !store.IsCancelRequestedForAttempt(auditID, "att_committed") || store.IsCancelRequestedForAttempt(auditID, "att_prior") {
+		t.Fatalf("committed cancel marker not applied to disk")
+	}
+	if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		return tx.ClearCancelMarker()
+	}); err != nil {
+		t.Fatalf("successful UpdateTx clear failed: %v", err)
+	}
+	if store.IsCancelRequested(auditID) {
+		t.Fatalf("committed ClearCancelMarker did not remove cancel marker")
+	}
+
+	// (d) When no cancel marker exists beforehand, callback abort after tx.WriteCancelMarker must not create one.
+	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		if err := tx.WriteCancelMarker("att_never_created"); err != nil {
+			return err
+		}
+		return fmt.Errorf("abort before commit")
+	})
+	if err == nil {
+		t.Fatalf("expected UpdateTx error")
+	}
+	if _, statErr := os.Stat(cancelFile); !os.IsNotExist(statErr) {
+		t.Fatalf("aborted tx created cancel marker unexpectedly: statErr=%v", statErr)
+	}
+}
