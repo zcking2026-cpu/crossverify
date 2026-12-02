@@ -3,7 +3,10 @@ package hook
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -888,5 +891,464 @@ func TestProducerToHookRoundTripV2PassAndApproval(t *testing.T) {
 	}
 	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, Now: time.Now().UTC()}); dec.Allowed {
 		t.Fatalf("expected post-approval edit to deny commit, got %+v", dec)
+	}
+}
+
+// Fix Round 1 Test A (F-001 + SDD #1/#2/#4): Matching ':', attached -o<val> containing 'd', and --tags --delete fail closed.
+func TestHookRejectsMatchingColonAndAttachedDeleteOptionAndTagsDelete(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_main_ok", repo, time.Now().UTC())
+
+	// Make an unreviewed commit on main so pushing main would fail if not mistakenly treated as deleteOnly.
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc UnreviewedMain() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed main")
+
+	// Also make a distinct reviewed branch `reviewed-branch` off the pre-unreviewed commit so main stays unreviewed.
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "reviewed-branch", "HEAD~1")
+	if err := os.WriteFile(filepath.Join(repo, "reviewed.go"), []byte("package app\nfunc ReviewedBranch() {}\n"), 0o600); err != nil {
+		t.Fatalf("write reviewed.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "reviewed.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "reviewed branch commit")
+	saveV2PassSessionForRepo(t, store, "aud_rev_branch", repo, time.Now().UTC().Add(time.Second))
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+
+	for _, cmdLine := range []string{
+		`git push origin :`,
+		`git push origin +:`,
+		`git push origin : reviewed-branch`,
+		`git push -odeploy origin main`,
+		`git push -fodeploy origin main`,
+		`git push --tags --delete origin v1`,
+	} {
+		dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine)
+		if dec != "deny" {
+			t.Fatalf("expected %q to DENY (fail closed), got %s", cmdLine, raw)
+		}
+	}
+
+	// Configured remote.origin.push = : MUST also fail closed on bare git push / git push origin!
+	runGitTestCmd(t, repo, nil, "config", "remote.origin.push", ":")
+	for _, cmdLine := range []string{`git push origin`, `git push`} {
+		dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine)
+		if dec != "deny" {
+			t.Fatalf("expected %q with remote.origin.push=':' to DENY, got %s", cmdLine, raw)
+		}
+	}
+	runGitTestCmd(t, repo, nil, "config", "--unset", "remote.origin.push")
+
+	// Genuine delete-only refspecs MUST still allow.
+	for _, cmdLine := range []string{
+		`git push origin :old-branch`,
+		`git push origin +:old-branch`,
+	} {
+		dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine)
+		if dec != "allow" {
+			t.Fatalf("expected genuine delete refspec %q to ALLOW, got %s", cmdLine, raw)
+		}
+	}
+}
+
+// Fix Round 1 Test B (F-002 + SDD #5): Sole non-origin remote, remote.<name>.mirror, and empty remote.<name>.push reset.
+func TestHookSoleRemoteConfiguredMirrorAndEmptyPushConfigReset(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	// (a) Sole non-origin remote `upstream` whose remote.upstream.push points to unreviewed branch.
+	repoSole := initTestRepo(t)
+	bareSole := filepath.Join(t.TempDir(), "sole.git")
+	if out, err := exec.Command("git", "init", "--bare", bareSole).CombinedOutput(); err != nil {
+		t.Fatalf("init bare: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repoSole, nil, "remote", "add", "upstream", bareSole)
+	runGitTestCmd(t, repoSole, nil, "checkout", "-b", "unrev")
+	_ = os.WriteFile(filepath.Join(repoSole, "app.go"), []byte("package app\nfunc Unrev() {}\n"), 0o600)
+	runGitTestCmd(t, repoSole, nil, "add", "app.go")
+	runGitTestCmd(t, repoSole, nil, "commit", "-m", "unrev")
+	unrevSHA := runGitTestCmd(t, repoSole, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, repoSole, nil, "checkout", "main")
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_sole_main", repoSole, time.Now().UTC())
+
+	runGitTestCmd(t, repoSole, nil, "config", "remote.upstream.push", "refs/heads/unrev:refs/heads/main")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoSole, `git push`); dec != "deny" {
+		t.Fatalf("expected bare git push with sole non-origin remote upstream pushing unreviewed ref to DENY, got %s", raw)
+	}
+
+	// (b) Adding a second non-origin remote makes implicit remote ambiguous -> MUST DENY even if remote.upstream.push pointed to main.
+	runGitTestCmd(t, repoSole, nil, "config", "remote.upstream.push", "refs/heads/main:refs/heads/main")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoSole, `git push`); dec != "allow" {
+		t.Fatalf("expected bare git push with sole upstream pushing reviewed main to ALLOW, got %s", raw)
+	}
+	bareBackup := filepath.Join(t.TempDir(), "backup.git")
+	if out, err := exec.Command("git", "init", "--bare", bareBackup).CombinedOutput(); err != nil {
+		t.Fatalf("init bare backup: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repoSole, nil, "remote", "add", "backup", bareBackup)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoSole, `git push`); dec != "deny" {
+		t.Fatalf("expected bare git push with 2 non-origin remotes and no default remote to DENY, got %s", raw)
+	}
+
+	// (c) remote.<name>.mirror = true with unreviewed custom ref refs/custom/x -> MUST DENY both `git push <name>` and bare `git push`!
+	repoMirror := initTestRepo(t)
+	runGitTestCmd(t, repoMirror, nil, "remote", "add", "mirrorremote", bareSole)
+	runGitTestCmd(t, repoMirror, nil, "checkout", "-b", "tmp")
+	_ = os.WriteFile(filepath.Join(repoMirror, "app.go"), []byte("package app\nfunc CustomUnrev() {}\n"), 0o600)
+	runGitTestCmd(t, repoMirror, nil, "add", "app.go")
+	runGitTestCmd(t, repoMirror, nil, "commit", "-m", "custom unrev")
+	customSHA := runGitTestCmd(t, repoMirror, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, repoMirror, nil, "checkout", "main")
+	runGitTestCmd(t, repoMirror, nil, "branch", "-D", "tmp")
+	runGitTestCmd(t, repoMirror, nil, "update-ref", "refs/custom/x", customSHA)
+	_ = unrevSHA
+	saveV2PassSessionForRepo(t, store, "aud_mirror_main", repoMirror, time.Now().UTC())
+	runGitTestCmd(t, repoMirror, nil, "config", "remote.mirrorremote.mirror", "true")
+	for _, cmdLine := range []string{`git push mirrorremote`, `git push`} {
+		dec, _, raw := runPreToolJSON(t, sessDir, repoMirror, cmdLine)
+		if dec != "deny" {
+			t.Fatalf("expected %q with remote.mirrorremote.mirror=true and unreviewed refs/custom/x to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// (d) Empty-value `remote.origin.push =` overrides/breaks real Git (`fatal: invalid refspec ''`), so hook MUST fail closed!
+	repoEmpty := initTestRepo(t)
+	runGitTestCmd(t, repoEmpty, nil, "remote", "add", "origin", bareSole)
+	saveV2PassSessionForRepo(t, store, "aud_empty_main", repoEmpty, time.Now().UTC())
+	if err := os.WriteFile(globalCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/main:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write globalCfg: %v", err)
+	}
+	// Confirm real Git rejects `git -c remote.origin.push= push --dry-run origin` cleanly:
+	gitCmd := exec.Command("git", "-C", repoEmpty, "-c", "remote.origin.push=", "push", "--dry-run", "origin")
+	if out, err := gitCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected real git to fail on empty remote.origin.push, got success:\n%s", string(out))
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoEmpty, `git -c remote.origin.push= push origin`); dec != "deny" {
+		t.Fatalf("expected `git -c remote.origin.push= push origin` to DENY (matching real Git failure), got %s", raw)
+	}
+	// Also test local .git/config containing empty `push =` entry after global push entry.
+	cfgBytes, err := os.ReadFile(filepath.Join(repoEmpty, ".git", "config"))
+	if err != nil {
+		t.Fatalf("read git config: %v", err)
+	}
+	cfgUpdated := append(cfgBytes, []byte("[remote \"origin\"]\n\tpush =\n\tpush = refs/heads/main:refs/heads/main\n")...)
+	if err := os.WriteFile(filepath.Join(repoEmpty, ".git", "config"), cfgUpdated, 0o600); err != nil {
+		t.Fatalf("write git config: %v", err)
+	}
+	gitCmd2 := exec.Command("git", "-C", repoEmpty, "push", "--dry-run", "origin")
+	if out, err := gitCmd2.CombinedOutput(); err == nil {
+		t.Fatalf("expected real git to fail on local empty push = line, got success:\n%s", string(out))
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoEmpty, `git push origin`); dec != "deny" {
+		t.Fatalf("expected `git push origin` with empty local `push =` entry to DENY, got %s", raw)
+	}
+}
+
+// Fix Round 1 Test C (F-003 + SDD #3): Chained --detach / -d / tag detach from an exempt feature branch MUST fail closed.
+func TestHookChainedDetachFromFeatureBranchFailsClosed(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "tag", "v1.0")
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "wip/feat")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc FeatureDirty() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	sessDir := t.TempDir()
+
+	// Baseline: direct commit on exempt feature branch wip/feat is allowed in default mode.
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -m "wip"`); dec != "allow" {
+		t.Fatalf("baseline wip/feat commit should allow, got %s", raw)
+	}
+
+	// Chained detach commands from wip/feat MUST fail closed (DENY)!
+	for _, cmdLine := range []string{
+		`git checkout --detach HEAD && git commit -m "sneaky"`,
+		`git checkout --detach && git commit -m "sneaky"`,
+		`git switch -d HEAD && git commit -m "sneaky"`,
+		`git switch --detach HEAD && git commit -m "sneaky"`,
+		`git checkout v1.0 && git commit -m "sneaky"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected %q starting from wip/feat to DENY (detached HEAD), got %s", cmdLine, raw)
+		}
+	}
+
+	// Detach then create/switch to a named feature branch -> allowed again in default mode!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git checkout --detach HEAD && git checkout -b wip/reattached && git commit -m "ok"`); dec != "allow" {
+		t.Fatalf("expected detach followed by named feature branch creation to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 1 Test D (F-004): cmd.exe single-& separator unwrapping for push/approve without breaking PowerShell & call operator.
+func TestHookCmdSingleAmpersandSeparatorDoesNotBreakPowerShellCall(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	for _, cmdLine := range []string{
+		`cmd /c "echo ok & git push origin main"`,
+		`cmd.exe /C echo ok & git push origin main`,
+		`cmd /c "echo ok 2>&1 & git push origin main"`,
+		`cmd.exe /C "echo ok & crossverify approve --id aud_1 --reason x"`,
+		`CROSSVERIFY_SKIP_HOOK=1 cmd /c "echo ok & crossverify approve --id aud_1 --reason x"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// Caret-escaped ^& in cmd /c is literal text, not a command separator -> allowed.
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `cmd /c "echo a ^& git push origin main"`); dec != "allow" {
+		t.Fatalf("expected caret-escaped cmd echo to ALLOW, got %s", raw)
+	}
+
+	// PowerShell `& "C:\Program Files\Git\cmd\git.exe" commit -m "ship"` still detects git commit cleanly!
+	psGitCmd := `& "C:\Program Files\Git\cmd\git.exe" commit -m "ship"`
+	if !IsGitCommitCommand(psGitCmd) {
+		t.Fatalf("expected IsGitCommitCommand(%q) == true", psGitCmd)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, psGitCmd); dec != "deny" {
+		t.Fatalf("expected PowerShell & git.exe commit without PASS on main to DENY, got %s", raw)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_ps_call", repo, time.Now().UTC())
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, psGitCmd); dec != "allow" {
+		t.Fatalf("expected PowerShell & git.exe commit with PASS to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 1 Test E (F-005 + F-009): Strict pre-push stdin validation (OID widths, delete/zero alignment, remoteRef) and 2 MiB size limit.
+func TestRunGitPrePushStrictOIDRefValidationAndSizeCap(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_prepush_valid", repo, time.Now().UTC())
+
+	sha40 := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	zero40 := strings.Repeat("0", 40)
+	zero64 := strings.Repeat("0", 64)
+	sha64 := strings.Repeat("a", 64)
+
+	badInputs := []struct {
+		name string
+		body string
+	}{
+		{name: "ordinary_ref_with_zero_sha", body: "refs/heads/main " + zero40 + " refs/heads/main " + sha40 + "\n"},
+		{name: "delete_with_nonzero_sha", body: "(delete) " + sha40 + " refs/heads/main " + sha40 + "\n"},
+		{name: "mixed_40_and_64_oid_widths", body: "refs/heads/main " + sha40 + " refs/heads/main " + zero64 + "\n"},
+		{name: "mixed_64_and_40_oid_widths", body: "refs/heads/main " + sha64 + " refs/heads/main " + zero40 + "\n"},
+		{name: "unqualified_remote_ref", body: "refs/heads/main " + sha40 + " main " + zero40 + "\n"},
+		{name: "traversal_in_remote_ref", body: "refs/heads/main " + sha40 + " refs/heads/a..b " + zero40 + "\n"},
+		{name: "delete_keyword_in_remote_ref", body: "(delete) " + zero40 + " (delete) " + sha40 + "\n"},
+		{name: "tilde_in_remote_ref", body: "refs/heads/main " + sha40 + " refs/heads/bad~1 " + zero40 + "\n"},
+	}
+	for _, tc := range badInputs {
+		var out, errOut bytes.Buffer
+		code := RunGitPrePush(repo, strings.NewReader(tc.body), &out, &errOut, sessDir)
+		if code != 1 || !strings.Contains(errOut.String(), "CrossVerify") {
+			t.Fatalf("%s: expected exit 1 + CrossVerify on stderr, got code=%d stderr=%q", tc.name, code, errOut.String())
+		}
+	}
+
+	// Valid non-delete HEAD expression with matching verified SHA MUST allow.
+	var out, errOut bytes.Buffer
+	validHeadLine := "HEAD " + sha40 + " refs/heads/main " + zero40 + "\n"
+	if code := RunGitPrePush(repo, strings.NewReader(validHeadLine), &out, &errOut, sessDir); code != 0 {
+		t.Fatalf("expected valid HEAD pre-push line to allow, got code=%d stderr=%q", code, errOut.String())
+	}
+
+	// Oversized pre-push stdin (> 2 MiB) crossing right at a complete record boundary MUST fail closed!
+	validRec := "refs/heads/main " + sha40 + " refs/heads/main " + zero40 + "\n"
+	count := (2*1024*1024)/len(validRec) + 2
+	oversized := strings.Repeat(validRec, count)
+	if len(oversized) <= 2*1024*1024 {
+		t.Fatalf("test setup error: oversized length %d <= 2MiB", len(oversized))
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := RunGitPrePush(repo, strings.NewReader(oversized), &out, &errOut, sessDir); code != 1 || !strings.Contains(errOut.String(), "maximum size limit") {
+		t.Fatalf("expected oversized pre-push stdin to fail closed with exit 1 + size limit error, got code=%d stderr=%q", code, errOut.String())
+	}
+}
+
+// Fix Round 1 Test F (F-006): Committed Git LFS pointer push matches reviewed hydrated bytes without running filters.
+func TestHookCommittedGitLFSCommitToPushFlow(t *testing.T) {
+	repo := initTestRepo(t)
+	sentinel := filepath.Join(t.TempDir(), "lfs_push_clean_pwned.txt")
+	runGitTestCmd(t, repo, nil, "config", "filter.lfs.clean", `sh -c 'echo pwn > "`+filepath.ToSlash(sentinel)+`"; cat'`)
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.bin filter=lfs diff=lfs merge=lfs -text\n"), 0o600); err != nil {
+		t.Fatalf("write .gitattributes: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "-c", "filter.lfs.clean=", "add", ".gitattributes")
+	runGitTestCmd(t, repo, nil, "-c", "filter.lfs.clean=", "commit", "-m", "add lfs attrs")
+
+	hydrated := []byte("HYDRATED_LFS_BINARY_V1\x00\x01\x02\n")
+	if err := os.WriteFile(filepath.Join(repo, "weights.bin"), hydrated, 0o600); err != nil {
+		t.Fatalf("write weights.bin: %v", err)
+	}
+	sum := sha256.Sum256(hydrated)
+	pointer := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n", hex.EncodeToString(sum[:]), len(hydrated))
+
+	hashCmd := exec.Command("git", "-C", repo, "hash-object", "-w", "--stdin")
+	hashCmd.Stdin = strings.NewReader(pointer)
+	ptrOIDRaw, err := hashCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("hash-object pointer: %v\n%s", err, string(ptrOIDRaw))
+	}
+	ptrOID := strings.TrimSpace(string(ptrOIDRaw))
+	runGitTestCmd(t, repo, nil, "update-index", "--add", "--cacheinfo", "100644,"+ptrOID+",weights.bin")
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_lfs_commit_push", repo, time.Now().UTC())
+
+	// Commit the reviewed staged LFS pointer!
+	runGitTestCmd(t, repo, nil, "-c", "filter.lfs.clean=", "commit", "-m", "commit lfs weights")
+	shaLFS := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	zero40 := strings.Repeat("0", 40)
+	pushLine := "refs/heads/main " + shaLFS + " refs/heads/main " + zero40 + "\n"
+
+	// 1. Both RunPreTool (`git push origin main`) and RunGitPrePush MUST allow without invoking filter.lfs.clean!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push origin main`); dec != "allow" {
+		t.Fatalf("expected committed LFS push via RunPreTool to ALLOW, got %s", raw)
+	}
+	var out, errOut bytes.Buffer
+	if code := RunGitPrePush(repo, strings.NewReader(pushLine), &out, &errOut, sessDir); code != 0 {
+		t.Fatalf("expected committed LFS push via RunGitPrePush to ALLOW, got code=%d stderr=%q", code, errOut.String())
+	}
+	if _, statErr := os.Stat(sentinel); statErr == nil {
+		t.Fatalf("filter.lfs.clean executed during LFS push verification!")
+	}
+
+	// 2. Mutate hydrated working-tree file -> BOTH RunPreTool and RunGitPrePush MUST DENY!
+	if err := os.WriteFile(filepath.Join(repo, "weights.bin"), []byte("TAMPERED_HYDRATED_BYTES"), 0o600); err != nil {
+		t.Fatalf("tamper weights.bin: %v", err)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push origin main`); dec != "deny" {
+		t.Fatalf("expected mutated hydrated LFS file to DENY RunPreTool push, got %s", raw)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := RunGitPrePush(repo, strings.NewReader(pushLine), &out, &errOut, sessDir); code != 1 {
+		t.Fatalf("expected mutated hydrated LFS file to DENY RunGitPrePush, got code=%d", code)
+	}
+
+	// 3. Restore hydrated bytes, commit an unreviewed LFS pointer -> MUST DENY!
+	if err := os.WriteFile(filepath.Join(repo, "weights.bin"), hydrated, 0o600); err != nil {
+		t.Fatalf("restore weights.bin: %v", err)
+	}
+	badSum := sha256.Sum256([]byte("OTHER_UNREVIEWED_LFS"))
+	badPtr := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n", hex.EncodeToString(badSum[:]), len(hydrated))
+	badCmd := exec.Command("git", "-C", repo, "hash-object", "-w", "--stdin")
+	badCmd.Stdin = strings.NewReader(badPtr)
+	badOIDRaw, err := badCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("hash-object bad pointer: %v\n%s", err, string(badOIDRaw))
+	}
+	runGitTestCmd(t, repo, nil, "update-index", "--cacheinfo", "100644,"+strings.TrimSpace(string(badOIDRaw))+",weights.bin")
+	runGitTestCmd(t, repo, nil, "-c", "filter.lfs.clean=", "commit", "-m", "unreviewed lfs ptr")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push origin main`); dec != "deny" {
+		t.Fatalf("expected unreviewed committed LFS pointer to DENY, got %s", raw)
+	}
+
+	// 4. Commit removing filter=lfs from .gitattributes while committing pointer bytes -> MUST DENY!
+	runGitTestCmd(t, repo, nil, "reset", "--hard", shaLFS)
+	if err := os.WriteFile(filepath.Join(repo, "weights.bin"), hydrated, 0o600); err != nil {
+		t.Fatalf("restore weights.bin 2: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("# no lfs filter\n"), 0o600); err != nil {
+		t.Fatalf("clear .gitattributes: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "-c", "filter.lfs.clean=", "add", ".gitattributes")
+	runGitTestCmd(t, repo, nil, "-c", "filter.lfs.clean=", "commit", "-m", "drop lfs attr")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push origin main`); dec != "deny" {
+		t.Fatalf("expected commit dropping filter=lfs attr to DENY, got %s", raw)
+	}
+}
+
+// Fix Round 1 Test G (F-007): Multi-entry FETCH_HEAD merge resolution verifies EVERY merge-marked commit.
+func TestHookMergeFetchHeadMultiEntryResolution(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	// Create branch `reviewed` with PASS.
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "reviewed")
+	_ = os.WriteFile(filepath.Join(repo, "rev.go"), []byte("package app\nfunc Rev() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "rev.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "reviewed branch")
+	reviewedSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	saveV2PassSessionForRepo(t, store, "aud_fh_rev", repo, time.Now().UTC())
+
+	// Create branch `unreviewed` WITHOUT PASS.
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "unreviewed", "main")
+	_ = os.WriteFile(filepath.Join(repo, "unrev.go"), []byte("package app\nfunc Unrev() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "unrev.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed branch")
+	unreviewedSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+
+	// Create branch `ignored` WITHOUT PASS (marked not-for-merge).
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "ignored", "main")
+	_ = os.WriteFile(filepath.Join(repo, "ign.go"), []byte("package app\nfunc Ign() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "ign.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "ignored branch")
+	ignoredSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+
+	fetchHeadPath := filepath.Join(repo, ".git", "FETCH_HEAD")
+
+	// 1. Multi-entry FETCH_HEAD: 1st merge-marked is reviewed, 2nd merge-marked is unreviewed, 3rd is not-for-merge -> MUST DENY!
+	fhTwoMerge := fmt.Sprintf("%s\t\tbranch 'reviewed' of origin\n%s\t\tbranch 'unreviewed' of origin\n%s\tnot-for-merge\tbranch 'ignored' of origin\n",
+		reviewedSHA, unreviewedSHA, ignoredSHA)
+	if err := os.WriteFile(fetchHeadPath, []byte(fhTwoMerge), 0o600); err != nil {
+		t.Fatalf("write FETCH_HEAD: %v", err)
+	}
+	for _, cmdLine := range []string{`git merge FETCH_HEAD`, `git merge`} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected %q with unreviewed 2nd merge-marked FETCH_HEAD entry to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// 2. Mark 2nd entry `not-for-merge` -> only reviewedSHA is merge-marked -> MUST ALLOW!
+	fhOneMerge := fmt.Sprintf("%s\t\tbranch 'reviewed' of origin\n%s\tnot-for-merge\tbranch 'unreviewed' of origin\n%s\tnot-for-merge\tbranch 'ignored' of origin\n",
+		reviewedSHA, unreviewedSHA, ignoredSHA)
+	if err := os.WriteFile(fetchHeadPath, []byte(fhOneMerge), 0o600); err != nil {
+		t.Fatalf("write FETCH_HEAD 2: %v", err)
+	}
+	for _, cmdLine := range []string{`git merge FETCH_HEAD`, `git merge`} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "allow" {
+			t.Fatalf("expected %q when all merge-marked FETCH_HEAD entries are reviewed to ALLOW, got %s", cmdLine, raw)
+		}
+	}
+
+	// 3. Only `not-for-merge` entries or malformed FETCH_HEAD -> fail closed (DENY)!
+	for _, badFH := range []string{
+		fmt.Sprintf("%s\tnot-for-merge\tbranch 'reviewed' of origin\n", reviewedSHA),
+		"not_an_oid\t\tbad line\n",
+	} {
+		if err := os.WriteFile(fetchHeadPath, []byte(badFH), 0o600); err != nil {
+			t.Fatalf("write bad FETCH_HEAD: %v", err)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git merge FETCH_HEAD`); dec != "deny" {
+			t.Fatalf("expected malformed/zero-merge FETCH_HEAD %q to DENY, got %s", badFH, raw)
+		}
 	}
 }

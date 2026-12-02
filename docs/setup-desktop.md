@@ -31,7 +31,16 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
    .\bin\crossverify.exe version
    .\bin\crossverify.exe doctor
    ```
-   Optional staging check in an isolated directory (`$env:CROSSVERIFY_SESSIONS_DIR = "$env:TEMP\cv_stage_sessions"`): run a quick `audit` / `hook pre-tool` / `hook git-pre-push` smoke pass before cutting over production stores.
+   Optional staging check in an isolated directory (capture any existing production-store `$env:CROSSVERIFY_SESSIONS_DIR` and Step 2's inventory **before** applying any staging override, then scope the staging override in `try` / `finally` or a child `pwsh` process so the original value is restored):
+   ```powershell
+   $origSessDir = $env:CROSSVERIFY_SESSIONS_DIR
+   try {
+     $env:CROSSVERIFY_SESSIONS_DIR = "$env:TEMP\cv_stage_sessions"
+     # Run a quick audit / hook pre-tool / hook git-pre-push smoke pass before cutting over production stores.
+   } finally {
+     if ($null -ne $origSessDir) { $env:CROSSVERIFY_SESSIONS_DIR = $origSessDir } else { Remove-Item Env:CROSSVERIFY_SESSIONS_DIR -ErrorAction SilentlyContinue }
+   }
+   ```
 2. **Quiesce ALL desktop clients and session stores** (Antigravity, Codex, Claude Code) so unlocked v1.1.0 and file-locked v2 binaries **never** share a store concurrently. Inventory `%APPDATA%\crossverify\sessions\`, any shell `$env:CROSSVERIFY_SESSIONS_DIR`, and any `CROSSVERIFY_SESSIONS_DIR` overrides across desktop client MCP configs (`~/.gemini/config/plugins/crossverify/mcp_config.json`, `~/.gemini/antigravity/mcp_config.json`, `~/.codex/config.toml`, `~/.claude.json`), and confirm **zero** sessions currently have `"status": "running"`:
    ```powershell
    $dirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -82,6 +91,7 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
      $tmpSess = Join-Path $env:TEMP ("cv_sess_" + [guid]::NewGuid().ToString("N"))
      $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
      New-Item -ItemType Directory -Force $tmpRepo, $tmpSess | Out-Null
+     $origSessDir = $env:CROSSVERIFY_SESSIONS_DIR
      try {
        git -C $tmpRepo init -b main -q; git -C $tmpRepo config user.email t@e.com; git -C $tmpRepo config user.name T
        [System.IO.File]::WriteAllText((Join-Path $tmpRepo "app.go"), "package main`n", $utf8NoBom)
@@ -112,7 +122,7 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
        if ($LASTEXITCODE -ne 0) { throw "Expected git-pre-push allow for code_delivery v2 PASS" }
        Write-Host "Smoke assertions passed across pre-tool, git-pre-commit, and git-pre-push."
      } finally {
-       Remove-Item Env:CROSSVERIFY_SESSIONS_DIR -ErrorAction SilentlyContinue
+       if ($null -ne $origSessDir) { $env:CROSSVERIFY_SESSIONS_DIR = $origSessDir } else { Remove-Item Env:CROSSVERIFY_SESSIONS_DIR -ErrorAction SilentlyContinue }
        Remove-Item -Recurse -Force $tmpRepo, $tmpSess -ErrorAction SilentlyContinue
      }
      ```

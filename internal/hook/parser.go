@@ -17,26 +17,32 @@ type pushTargetSpec struct {
 	hasTags    bool
 	hasMirror  bool
 	hasDelete  bool
-	hasDryRun  bool
 	deleteOnly bool
 	implicit   bool
 	invalidErr string
 }
 
 type commitTarget struct {
-	action            string // "commit" | "push" | "merge"
-	workDir           string
-	gitDir            string
-	workTree          string
-	indexFile         string
-	branchHint        string // set if an earlier segment in the same repo checked out a branch
-	branchHintCreated bool   // true when created via -b/-B/-c/-C
-	partialPathspecs  bool
-	skipHook          bool // F-006: CROSSVERIFY_SKIP_HOOK=1 scoped to this specific command segment
-	targetRefs        []string
-	pushSpec          pushTargetSpec
-	pushDeleteOnly    bool     // F-001: true when push only deletes remote refs (no commit pushed)
-	configOverrides   []string // -c push.*/remote.*/branch.* overrides passed to git
+	action             string // "commit" | "push" | "merge"
+	workDir            string
+	gitDir             string
+	workTree           string
+	indexFile          string
+	branchHint         string // set if an earlier segment in the same repo checked out a branch
+	branchHintCreated  bool   // true when created via -b/-B/-c/-C
+	branchHintDetached bool   // true when an earlier segment detached HEAD via --detach / switch -d
+	partialPathspecs   bool
+	skipHook           bool // F-006: CROSSVERIFY_SKIP_HOOK=1 scoped to this specific command segment
+	targetRefs         []string
+	pushSpec           pushTargetSpec
+	pushDeleteOnly     bool     // F-001: true when push only deletes remote refs (no commit pushed)
+	configOverrides    []string // -c push.*/remote.*/branch.* overrides passed to git
+}
+
+type branchHintState struct {
+	branch   string
+	created  bool
+	detached bool
 }
 
 type gitEnvUpdate struct {
@@ -97,6 +103,75 @@ func splitShellSegments(cmdLine string) []string {
 	return segs
 }
 
+// splitCmdSegments splits a cmd.exe command payload on unquoted, unescaped
+// &, &&, |, ||, and newlines while respecting double quotes, `^` caret escapes,
+// and >& / <& stream redirections (F-004).
+func splitCmdSegments(cmdLine string) []string {
+	var segs []string
+	var cur strings.Builder
+	inQuotes := false
+	prevRedir := false
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			segs = append(segs, s)
+		}
+		cur.Reset()
+		prevRedir = false
+	}
+	for i := 0; i < len(cmdLine); i++ {
+		ch := cmdLine[i]
+		if inQuotes {
+			cur.WriteByte(ch)
+			if ch == '"' {
+				inQuotes = false
+			}
+			prevRedir = false
+			continue
+		}
+		if ch == '"' {
+			inQuotes = true
+			prevRedir = false
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '^' {
+			if i+1 < len(cmdLine) {
+				cur.WriteByte(cmdLine[i+1])
+				i++
+			}
+			prevRedir = false
+			continue
+		}
+		if ch == '\n' || ch == '\r' {
+			flush()
+			continue
+		}
+		if ch == '|' {
+			flush()
+			if i+1 < len(cmdLine) && cmdLine[i+1] == '|' {
+				i++
+			}
+			continue
+		}
+		if ch == '&' {
+			if prevRedir {
+				cur.WriteByte(ch)
+				prevRedir = false
+				continue
+			}
+			flush()
+			if i+1 < len(cmdLine) && cmdLine[i+1] == '&' {
+				i++
+			}
+			continue
+		}
+		prevRedir = ch == '>' || ch == '<'
+		cur.WriteByte(ch)
+	}
+	flush()
+	return segs
+}
+
 func tokenizeSegment(seg string) []string {
 	var tokens []string
 	var cur strings.Builder
@@ -137,7 +212,7 @@ func quoteJoinArgs(args []string) string {
 			parts = append(parts, `""`)
 			continue
 		}
-		if strings.ContainsAny(a, " \t;&|\"'") {
+		if strings.ContainsAny(a, " \t\"'") {
 			if !strings.ContainsRune(a, '"') {
 				parts = append(parts, `"`+a+`"`)
 			} else if !strings.ContainsRune(a, '\'') {
@@ -166,11 +241,15 @@ func IsGitCommitCommand(cmdLine string) bool {
 // including through single-level POSIX/cmd/PowerShell wrappers.
 // Agents are unconditionally forbidden from self-approving audits via PreToolUse.
 func isCrossVerifyApproveCommand(cmdLine string) bool {
-	return scanApproveCommand(cmdLine, 0)
+	return scanApproveCommand(cmdLine, false, 0)
 }
 
-func scanApproveCommand(cmdLine string, depth int) bool {
-	for _, seg := range splitShellSegments(cmdLine) {
+func scanApproveCommand(cmdLine string, isCmdSyntax bool, depth int) bool {
+	segments := splitShellSegments(cmdLine)
+	if isCmdSyntax {
+		segments = splitCmdSegments(cmdLine)
+	}
+	for _, seg := range segments {
 		workSeg := strings.TrimSpace(seg)
 		if workSeg == "" {
 			continue
@@ -185,8 +264,8 @@ func scanApproveCommand(cmdLine string, depth int) bool {
 			continue
 		}
 		if depth < 2 {
-			if wrapped, ok := unwrapShellWrapper(tokens[i:]); ok {
-				if scanApproveCommand(wrapped, depth+1) {
+			if wrapped, childIsCmd, ok := unwrapShellWrapper(tokens[i:]); ok {
+				if scanApproveCommand(wrapped, childIsCmd, depth+1) {
 					return true
 				}
 				continue
@@ -296,9 +375,9 @@ func scanLeadingEnvAndCall(tokens []string, initIndex, initGitDir, initWorkTree 
 	return i, indexVal, gitDirVal, workTreeVal, skipVal
 }
 
-func unwrapShellWrapper(tokens []string) (string, bool) {
+func unwrapShellWrapper(tokens []string) (wrapped string, isCmd bool, ok bool) {
 	if len(tokens) < 2 {
-		return "", false
+		return "", false, false
 	}
 	exe := strings.ToLower(filepath.Base(strings.Trim(tokens[0], `"'`)))
 	switch exe {
@@ -306,7 +385,7 @@ func unwrapShellWrapper(tokens []string) (string, bool) {
 		for j := 1; j < len(tokens); j++ {
 			tok := tokens[j]
 			if tok == "--" {
-				return "", false
+				return "", false, false
 			}
 			if strings.HasPrefix(tok, "--") {
 				if tok == "--rcfile" || tok == "--init-file" {
@@ -318,9 +397,9 @@ func unwrapShellWrapper(tokens []string) (string, bool) {
 				flags := tok[1:]
 				if strings.ContainsRune(flags, 'c') {
 					if j+1 < len(tokens) {
-						return tokens[j+1], true
+						return tokens[j+1], false, true
 					}
-					return "", false
+					return "", false, false
 				}
 				if strings.HasSuffix(flags, "o") || strings.HasSuffix(flags, "O") {
 					j++
@@ -334,44 +413,44 @@ func unwrapShellWrapper(tokens []string) (string, bool) {
 				}
 				continue
 			}
-			return "", false
+			return "", false, false
 		}
-		return "", false
+		return "", false, false
 
 	case "cmd", "cmd.exe":
 		for j := 1; j < len(tokens); j++ {
 			low := strings.ToLower(tokens[j])
 			if low == "/c" || low == "/k" || low == "//c" || low == "//k" {
 				if j+1 >= len(tokens) {
-					return "", false
+					return "", false, false
 				}
 				if j+2 == len(tokens) {
-					return tokens[j+1], true
+					return tokens[j+1], true, true
 				}
-				return quoteJoinArgs(tokens[j+1:]), true
+				return quoteJoinArgs(tokens[j+1:]), true, true
 			}
 			if strings.HasPrefix(low, "/") {
 				continue
 			}
-			return "", false
+			return "", false, false
 		}
-		return "", false
+		return "", false, false
 
 	case "pwsh", "pwsh.exe", "powershell", "powershell.exe":
 		for j := 1; j < len(tokens); j++ {
 			low := strings.ToLower(tokens[j])
 			if low == "-command" || low == "-c" {
 				if j+1 >= len(tokens) || tokens[j+1] == "-" {
-					return "", false
+					return "", false, false
 				}
 				if j+2 == len(tokens) {
-					return tokens[j+1], true
+					return tokens[j+1], false, true
 				}
-				return quoteJoinArgs(tokens[j+1:]), true
+				return quoteJoinArgs(tokens[j+1:]), false, true
 			}
 			switch low {
 			case "-file", "-f":
-				return "", false
+				return "", false, false
 			case "-executionpolicy", "-ep", "-inputformat", "-if", "-outputformat", "-of",
 				"-settingsfile", "-workingdirectory", "-wd", "-configurationname", "-config",
 				"-custompipename", "-windowstyle", "-w":
@@ -381,11 +460,11 @@ func unwrapShellWrapper(tokens []string) (string, bool) {
 			if strings.HasPrefix(low, "-") {
 				continue
 			}
-			return "", false
+			return "", false, false
 		}
-		return "", false
+		return "", false, false
 	}
-	return "", false
+	return "", false, false
 }
 
 func branchHintRepoKey(segDir, explicitGitDir string) string {
@@ -403,8 +482,8 @@ func branchHintRepoKey(segDir, explicitGitDir string) string {
 	return k
 }
 
-func copyStringMap(src map[string]string) map[string]string {
-	dst := make(map[string]string, len(src))
+func copyHintMap(src map[string]branchHintState) map[string]branchHintState {
+	dst := make(map[string]branchHintState, len(src))
 	for k, v := range src {
 		dst[k] = v
 	}
@@ -412,7 +491,7 @@ func copyStringMap(src map[string]string) map[string]string {
 }
 
 // parsePushSourceRefs extracts remote, explicit source refspecs, and push flags
-// (--all, --tags, --mirror, --delete/-d, --dry-run/-n) from `git push` arguments.
+// (--all, --tags, --mirror, --delete/-d) from `git push` arguments.
 func parsePushSourceRefs(args []string) pushTargetSpec {
 	takesNext := func(f string) bool {
 		switch f {
@@ -459,16 +538,23 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 		case "-d", "--delete":
 			spec.hasDelete = true
 			continue
-		case "-n", "--dry-run":
-			spec.hasDryRun = true
-			continue
 		}
 		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
-			if strings.ContainsRune(tok[1:], 'd') {
-				spec.hasDelete = true
+			flags := tok[1:]
+			takesFollowingArg := false
+			for idx, r := range flags {
+				if r == 'o' {
+					if idx == len(flags)-1 {
+						takesFollowingArg = true
+					}
+					break
+				}
+				if r == 'd' {
+					spec.hasDelete = true
+				}
 			}
-			if strings.ContainsRune(tok[1:], 'n') {
-				spec.hasDryRun = true
+			if takesFollowingArg && i+1 < len(args) {
+				i++
 			}
 			continue
 		}
@@ -484,8 +570,8 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 		spec.remote = repoFlagRemote
 	}
 
-	if spec.hasDelete && (spec.hasAll || spec.hasMirror) {
-		spec.invalidErr = "CrossVerify push gate: invalid git push option combination (--delete with --all/--mirror); failing closed."
+	if spec.hasDelete && (spec.hasAll || spec.hasMirror || spec.hasTags) {
+		spec.invalidErr = "CrossVerify push gate: invalid git push option combination (--delete with --all/--mirror/--tags); failing closed."
 		return spec
 	}
 	if (spec.hasAll || spec.hasMirror) && len(pos) >= 2 {
@@ -512,14 +598,26 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				spec.invalidErr = "CrossVerify push gate: malformed push refspec; failing closed."
 				return spec
 			}
+			colon := strings.IndexByte(rawSpec, ':')
+			hasColon := colon >= 0
 			src := rawSpec
-			if colon := strings.IndexByte(rawSpec, ':'); colon >= 0 {
+			dst := ""
+			if hasColon {
 				src = rawSpec[:colon]
+				dst = rawSpec[colon+1:]
 			}
 			src = strings.TrimPrefix(src, "+")
 			if src == "" {
-				sawDeleteSpec = true
-				continue
+				if hasColon && dst == "" {
+					spec.invalidErr = "CrossVerify push gate: matching push refspec ':' pushes all matching branches; failing closed."
+					return spec
+				}
+				if hasColon && dst != "" {
+					sawDeleteSpec = true
+					continue
+				}
+				spec.invalidErr = "CrossVerify push gate: malformed empty push refspec; failing closed."
+				return spec
 			}
 			spec.sourceRefs = append(spec.sourceRefs, src)
 		}
@@ -849,8 +947,8 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 		os.Getenv("GIT_INDEX_FILE"),
 		os.Getenv("GIT_DIR"),
 		os.Getenv("GIT_WORK_TREE"),
-		map[string]string{},
-		map[string]bool{},
+		map[string]branchHintState{},
+		false,
 		strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1",
 		0,
 	)
@@ -858,29 +956,24 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 
 func parseGitGateTargetsWithState(
 	cmdLine, baseDir, initIndex, initGitDir, initWorkTree string,
-	initHints map[string]string,
-	initHintCreated map[string]bool,
+	initHints map[string]branchHintState,
+	isCmdSyntax bool,
 	initSkip bool,
 	depth int,
 ) []commitTarget {
 	type shellFrame struct {
-		dir                string
-		indexVal           string
-		gitDir             string
-		workTree           string
-		branchHints        map[string]string
-		branchHintsCreated map[string]bool
-		skipHook           bool
+		dir         string
+		indexVal    string
+		gitDir      string
+		workTree    string
+		branchHints map[string]branchHintState
+		skipHook    bool
 	}
 	curDir := baseDir
 	sessionIndex := initIndex
 	sessionGitDir := initGitDir
 	sessionWorkTree := initWorkTree
-	sessionBranchHints := copyStringMap(initHints)
-	sessionBranchCreated := make(map[string]bool, len(initHintCreated))
-	for k, v := range initHintCreated {
-		sessionBranchCreated[k] = v
-	}
+	sessionBranchHints := copyHintMap(initHints)
 	sessionSkip := initSkip
 	var dirStack []string
 	var subshellStack []shellFrame
@@ -897,15 +990,10 @@ func parseGitGateTargetsWithState(
 		}
 	}
 
-	copyBoolMap := func(src map[string]bool) map[string]bool {
-		dst := make(map[string]bool, len(src))
-		for k, v := range src {
-			dst[k] = v
-		}
-		return dst
-	}
-
 	segments := splitShellSegments(cmdLine)
+	if isCmdSyntax {
+		segments = splitCmdSegments(cmdLine)
+	}
 	for _, seg := range segments {
 		workSeg := strings.TrimSpace(seg)
 		if workSeg == "" {
@@ -913,13 +1001,12 @@ func parseGitGateTargetsWithState(
 		}
 		for strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
 			subshellStack = append(subshellStack, shellFrame{
-				dir:                curDir,
-				indexVal:           sessionIndex,
-				gitDir:             sessionGitDir,
-				workTree:           sessionWorkTree,
-				branchHints:        copyStringMap(sessionBranchHints),
-				branchHintsCreated: copyBoolMap(sessionBranchCreated),
-				skipHook:           sessionSkip,
+				dir:         curDir,
+				indexVal:    sessionIndex,
+				gitDir:      sessionGitDir,
+				workTree:    sessionWorkTree,
+				branchHints: copyHintMap(sessionBranchHints),
+				skipHook:    sessionSkip,
 			})
 			workSeg = strings.TrimSpace(workSeg[1:])
 		}
@@ -943,7 +1030,6 @@ func parseGitGateTargetsWithState(
 				sessionGitDir = top.gitDir
 				sessionWorkTree = top.workTree
 				sessionBranchHints = top.branchHints
-				sessionBranchCreated = top.branchHintsCreated
 				sessionSkip = top.skipHook
 			}
 		}
@@ -1016,7 +1102,7 @@ func parseGitGateTargetsWithState(
 		}
 
 		if depth < 2 {
-			if wrapped, ok := unwrapShellWrapper(tokens[i:]); ok {
+			if wrapped, childIsCmd, ok := unwrapShellWrapper(tokens[i:]); ok {
 				nested := parseGitGateTargetsWithState(
 					wrapped,
 					curDir,
@@ -1024,7 +1110,7 @@ func parseGitGateTargetsWithState(
 					segGitDir,
 					segWorkTree,
 					sessionBranchHints,
-					sessionBranchCreated,
+					childIsCmd,
 					segSkip,
 					depth+1,
 				)
@@ -1130,8 +1216,7 @@ func parseGitGateTargetsWithState(
 					break
 				}
 				if sawDetach {
-					delete(sessionBranchHints, repoKey)
-					delete(sessionBranchCreated, repoKey)
+					sessionBranchHints[repoKey] = branchHintState{detached: true}
 				} else if candBranch != "" && (!sawDashDash || sawCreate) {
 					// If `--` follows a positional arg (e.g. `git checkout ref -- file.go`),
 					// it checks out paths rather than switching branches; wait — check for `--` after candBranch:
@@ -1145,8 +1230,10 @@ func parseGitGateTargetsWithState(
 						}
 					}
 					if !pathCheckout {
-						sessionBranchHints[repoKey] = candBranch
-						sessionBranchCreated[repoKey] = sawCreate
+						sessionBranchHints[repoKey] = branchHintState{
+							branch:  candBranch,
+							created: sawCreate,
+						}
 					}
 				}
 				break
@@ -1183,20 +1270,22 @@ func parseGitGateTargetsWithState(
 					targetRefs = parseMergeSourceRefs(subArgs)
 				}
 				repoKey := branchHintRepoKey(segDir, explicitGitDir)
+				hintState := sessionBranchHints[repoKey]
 				targets = append(targets, commitTarget{
-					action:            action,
-					workDir:           segDir,
-					gitDir:            resolvedGitDir,
-					workTree:          resolvedWorkTree,
-					indexFile:         segIndex,
-					branchHint:        sessionBranchHints[repoKey],
-					branchHintCreated: sessionBranchCreated[repoKey],
-					partialPathspecs:  action == "commit" && hasPartialCommitArgs(subArgs),
-					skipHook:          segSkip,
-					targetRefs:        targetRefs,
-					pushSpec:          pSpec,
-					pushDeleteOnly:    pSpec.deleteOnly,
-					configOverrides:   cfgOverrides,
+					action:             action,
+					workDir:            segDir,
+					gitDir:             resolvedGitDir,
+					workTree:           resolvedWorkTree,
+					indexFile:          segIndex,
+					branchHint:         hintState.branch,
+					branchHintCreated:  hintState.created,
+					branchHintDetached: hintState.detached,
+					partialPathspecs:   action == "commit" && hasPartialCommitArgs(subArgs),
+					skipHook:           segSkip,
+					targetRefs:         targetRefs,
+					pushSpec:           pSpec,
+					pushDeleteOnly:     pSpec.deleteOnly,
+					configOverrides:    cfgOverrides,
 				})
 				break
 			}
@@ -1213,12 +1302,16 @@ func hasSkipHatch(cmdLine string) bool {
 	if strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1" {
 		return true
 	}
-	return hasSkipHatchInCmd(cmdLine, false, 0)
+	return hasSkipHatchInCmd(cmdLine, false, false, 0)
 }
 
-func hasSkipHatchInCmd(cmdLine string, initSkip bool, depth int) bool {
+func hasSkipHatchInCmd(cmdLine string, isCmdSyntax bool, initSkip bool, depth int) bool {
 	sessionSkip := initSkip
-	for _, seg := range splitShellSegments(cmdLine) {
+	segments := splitShellSegments(cmdLine)
+	if isCmdSyntax {
+		segments = splitCmdSegments(cmdLine)
+	}
+	for _, seg := range segments {
 		trimmed := strings.TrimSpace(seg)
 		if trimmed == "" {
 			continue
@@ -1242,8 +1335,8 @@ func hasSkipHatchInCmd(cmdLine string, initSkip bool, depth int) bool {
 			return true
 		}
 		if depth < 2 && i < len(tokens) {
-			if wrapped, ok := unwrapShellWrapper(tokens[i:]); ok {
-				if hasSkipHatchInCmd(wrapped, segSkip, depth+1) {
+			if wrapped, childIsCmd, ok := unwrapShellWrapper(tokens[i:]); ok {
+				if hasSkipHatchInCmd(wrapped, childIsCmd, segSkip, depth+1) {
 					return true
 				}
 			}

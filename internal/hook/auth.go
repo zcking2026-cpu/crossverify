@@ -73,15 +73,10 @@ func maxAgeDuration() time.Duration {
 	return defaultMaxAgeMinutes * time.Minute
 }
 
-// sameWorkspace compares two workspace or Git directory paths after canonical normalization,
-// failing closed if either path cannot be normalized.
-func sameWorkspace(a, b string) bool {
-	na, errA := config.NormalizeWorkspacePath(a)
-	if errA != nil || na == "" {
-		return false
-	}
-	nb, errB := config.NormalizeWorkspacePath(b)
-	if errB != nil || nb == "" {
+// equalNormalizedPaths compares two already-normalized workspace or Git directory paths,
+// failing closed if either path is empty.
+func equalNormalizedPaths(na, nb string) bool {
+	if na == "" || nb == "" {
 		return false
 	}
 	if runtime.GOOS == "windows" {
@@ -142,7 +137,7 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 
 	targetRefs := req.TargetRefs
 	deleteOnly := req.DeleteOnly
-	if req.Action == DeliveryPush && len(req.PushPreHookLines) > 0 {
+	if req.Action == DeliveryPush && len(req.PushPreHookLines) > 0 && len(targetRefs) == 0 && !deleteOnly {
 		parsedRefs, parsedDelOnly, parseErr := parseGitPrePushLines(req.PushPreHookLines)
 		if parseErr != "" {
 			return AuthDecision{Allowed: false, Reason: parseErr}
@@ -176,12 +171,21 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 		normSelectedGitDir = ng
 	}
 
-	if req.Action == DeliveryMerge && len(targetRefs) == 0 {
-		resolveMergeTargets(&resolved, nil)
-		if resolved.ResolutionErr != "" {
-			return AuthDecision{Allowed: false, Reason: resolved.ResolutionErr}
+	if req.Action == DeliveryMerge {
+		hasFetchHead := false
+		for _, r := range targetRefs {
+			if r == "FETCH_HEAD" {
+				hasFetchHead = true
+				break
+			}
 		}
-		targetRefs = resolved.TargetRefs
+		if len(targetRefs) == 0 || hasFetchHead {
+			resolveMergeTargets(&resolved, targetRefs)
+			if resolved.ResolutionErr != "" {
+				return AuthDecision{Allowed: false, Reason: resolved.ResolutionErr}
+			}
+			targetRefs = resolved.TargetRefs
+		}
 	}
 	if (req.Action == DeliveryPush || req.Action == DeliveryMerge) && len(targetRefs) == 0 {
 		return AuthDecision{
@@ -227,13 +231,13 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 			continue
 		}
 		sessNorm, werr := config.NormalizeWorkspacePath(sess.WorkspacePath)
-		if werr != nil || !sameWorkspace(sessNorm, normRepo) {
+		if werr != nil || !equalNormalizedPaths(sessNorm, normRepo) {
 			continue
 		}
 		if normSelectedGitDir != "" {
 			sessGitDir := resolveGitDirWithOptions(sess.WorkspacePath, sandbox.GitRunOptions{})
 			sessGitNorm, gerr := config.NormalizeWorkspacePath(sessGitDir)
-			if gerr != nil || sessGitNorm == "" || !sameWorkspace(sessGitNorm, normSelectedGitDir) {
+			if gerr != nil || !equalNormalizedPaths(sessGitNorm, normSelectedGitDir) {
 				continue
 			}
 		}
@@ -506,14 +510,32 @@ func commitMatchesBinding(repoRoot string, gitOpts sandbox.GitRunOptions, bindin
 			verifiedDeleted[filepath.ToSlash(p)] = true
 		}
 	}
+	var filemodeChecked bool
+	var useFilemode bool
 	matchesExpectedFile := func(path, actualSig string) bool {
 		if expStaged, ok := binding.StagedFileHashes[path]; ok && expStaged != "" {
 			return actualSig == expStaged
 		}
-		if exp, ok := binding.FileHashes[path]; ok && exp != "" && actualSig == exp {
+		exp, ok := binding.FileHashes[path]
+		if !ok || exp == "" {
+			return false
+		}
+		if actualSig == exp {
 			return true
 		}
-		return false
+		colon := strings.IndexByte(actualSig, ':')
+		if colon <= 0 || colon+1 >= len(actualSig) {
+			return false
+		}
+		commitMode, commitOID := actualSig[:colon], actualSig[colon+1:]
+		if checkGitFilterAttrAtCommit(repoRoot, gitOpts, targetCommitSHA, path) != "lfs" {
+			return false
+		}
+		if !filemodeChecked {
+			useFilemode = gitUseFilemode(repoRoot, gitOpts)
+			filemodeChecked = true
+		}
+		return verifyLFSPointerAgainstWorkingTree(repoRoot, gitOpts, path, commitMode, commitOID, exp, useFilemode)
 	}
 
 	matchedFiles := map[string]bool{}
@@ -692,49 +714,70 @@ func gitWorkingTreeModeAndOID(repoRoot string, gitOpts sandbox.GitRunOptions, re
 	return gm + ":" + oid
 }
 
+// checkGitFilterAttrAtCommit queries `.gitattributes` `filter` at commitSHA via --source
+// without ever executing repository clean/smudge filters. Fails closed to "" on error.
+func checkGitFilterAttrAtCommit(repoRoot string, gitOpts sandbox.GitRunOptions, commitSHA, relSlash string) string {
+	if commitSHA == "" || relSlash == "" {
+		return ""
+	}
+	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "check-attr", "--source", commitSHA, "filter", "-z", "--", relSlash)
+	if err != nil || code != 0 {
+		return ""
+	}
+	parts := bytes.Split([]byte(out), []byte{0})
+	if len(parts) < 3 || string(parts[1]) != "filter" {
+		return ""
+	}
+	return string(parts[2])
+}
+
+// verifyLFSPointerAgainstWorkingTree cryptographically verifies an LFS pointer object in Git
+// against the live hydrated working-tree file without ever executing filter.lfs.clean (F-004/F-006).
+func verifyLFSPointerAgainstWorkingTree(repoRoot string, gitOpts sandbox.GitRunOptions, relSlash, ptrMode, ptrOID, expectedSig string, useFilemode bool) bool {
+	if ptrMode == "" || ptrOID == "" {
+		return false
+	}
+	if expectedSig != "" {
+		colon := strings.IndexByte(expectedSig, ':')
+		if colon <= 0 || ptrMode != expectedSig[:colon] {
+			return false
+		}
+	}
+	sizeOut, _, sCode, sErr := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "cat-file", "-s", ptrOID)
+	if sErr != nil || sCode != 0 {
+		return false
+	}
+	blobSize, perr := strconv.ParseInt(strings.TrimSpace(sizeOut), 10, 64)
+	if perr != nil || blobSize <= 0 || blobSize > 1024 {
+		return false
+	}
+	blobOut, _, bCode, bErr := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "cat-file", "blob", ptrOID)
+	if bErr != nil || bCode != 0 {
+		return false
+	}
+	ptrSHA256, ptrSize, ok := sandbox.ParseGitLFSPointer([]byte(blobOut))
+	if !ok {
+		return false
+	}
+	wtSig, wtSHA256, wtSize, ok := sandbox.HashWorkingTreeFileForHook(context.Background(), repoRoot, gitOpts, relSlash, useFilemode, ptrMode)
+	if !ok {
+		return false
+	}
+	if (expectedSig != "" && wtSig != expectedSig) || wtSHA256 != ptrSHA256 || wtSize != ptrSize {
+		return false
+	}
+	return true
+}
+
 // isVerifiedGitLFSMatch cryptographically verifies a Git LFS pointer blob in the index against
 // the live hydrated working-tree file in pure Go without ever executing filter.lfs.clean (F-004).
 func isVerifiedGitLFSMatch(repoRoot string, gitOpts sandbox.GitRunOptions, relSlash, expectedSig string, useFilemode bool) (matched bool, filterAttr string) {
-	expectedMode := ""
-	if expectedSig != "" {
-		colon := strings.IndexByte(expectedSig, ':')
-		if colon <= 0 {
-			return false, ""
-		}
-		expectedMode = expectedSig[:colon]
-	}
 	filterAttr = sandbox.CheckGitFilterAttr(context.Background(), repoRoot, gitOpts, relSlash)
 	if filterAttr != "lfs" {
 		return false, filterAttr
 	}
 	idxMode, idxOID := gitStagedModeAndOID(repoRoot, gitOpts, relSlash)
-	if idxMode == "" || idxOID == "" || (expectedMode != "" && idxMode != expectedMode) {
-		return false, filterAttr
-	}
-	sizeOut, _, sCode, sErr := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "cat-file", "-s", idxOID)
-	if sErr != nil || sCode != 0 {
-		return false, filterAttr
-	}
-	blobSize, perr := strconv.ParseInt(strings.TrimSpace(sizeOut), 10, 64)
-	if perr != nil || blobSize <= 0 || blobSize > 1024 {
-		return false, filterAttr
-	}
-	blobOut, _, bCode, bErr := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "cat-file", "blob", idxOID)
-	if bErr != nil || bCode != 0 {
-		return false, filterAttr
-	}
-	ptrSHA256, ptrSize, ok := sandbox.ParseGitLFSPointer([]byte(blobOut))
-	if !ok {
-		return false, filterAttr
-	}
-	wtSig, wtSHA256, wtSize, ok := sandbox.HashWorkingTreeFileForHook(context.Background(), repoRoot, gitOpts, relSlash, useFilemode, idxMode)
-	if !ok {
-		return false, filterAttr
-	}
-	if (expectedSig != "" && wtSig != expectedSig) || wtSHA256 != ptrSHA256 || wtSize != ptrSize {
-		return false, filterAttr
-	}
-	return true, filterAttr
+	return verifyLFSPointerAgainstWorkingTree(repoRoot, gitOpts, relSlash, idxMode, idxOID, expectedSig, useFilemode), filterAttr
 }
 
 // isVerifiedFilteredStagedMatch verifies a staged non-LFS clean-filtered file against BOTH its

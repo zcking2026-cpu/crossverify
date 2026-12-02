@@ -200,7 +200,7 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 			WorkTree:        tgt.workTree,
 			IndexFile:       tgt.indexFile,
 			ConfigOverrides: tgt.configOverrides,
-		}, action, tgt.pushSpec, tgt.targetRefs, tgt.branchHint, tgt.branchHintCreated)
+		}, action, tgt.pushSpec, tgt.targetRefs, tgt.branchHint, tgt.branchHintCreated, tgt.branchHintDetached)
 
 		gated := false
 		switch action {
@@ -260,7 +260,7 @@ func RunGitPreCommit(workspaceDir string, stdout, stderr io.Writer, sessionsDir 
 		GitDir:    activeGitDir,
 		WorkTree:  activeWorkTree,
 		IndexFile: activeIndex,
-	}, DeliveryCommit, pushTargetSpec{}, nil, "", false)
+	}, DeliveryCommit, pushTargetSpec{}, nil, "", false, false)
 
 	if !isStrictCommitGateMode() && resolved.ResolutionErr == "" && resolved.BranchKnown && !isProtectedTrunkBranch(resolved.Branch) {
 		return 0
@@ -310,8 +310,34 @@ func isAllZeroOID(s string) bool {
 	return true
 }
 
+const maxPrePushBytes = 2 * 1024 * 1024
+
+func isValidPrePushRemoteRef(ref string) bool {
+	if ref == "(delete)" || !strings.HasPrefix(ref, "refs/") || len(ref) <= len("refs/") {
+		return false
+	}
+	if strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") || strings.HasSuffix(ref, ".lock") {
+		return false
+	}
+	if strings.Contains(ref, "..") || strings.Contains(ref, "//") || strings.Contains(ref, "@{") ||
+		strings.Contains(ref, "/.") || strings.Contains(ref, ".lock/") {
+		return false
+	}
+	for _, r := range ref {
+		if r <= ' ' || r == 0x7f {
+			return false
+		}
+		switch r {
+		case '~', '^', ':', '?', '*', '[', '\\':
+			return false
+		}
+	}
+	return true
+}
+
 func parseGitPrePushLines(lines []string) (refs []string, deleteOnly bool, errMsg string) {
 	sawDelete := false
+	expectedOIDLen := 0
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -321,16 +347,28 @@ func parseGitPrePushLines(lines []string) (refs []string, deleteOnly bool, errMs
 		if len(fields) != 4 {
 			return nil, false, "CrossVerify push gate: malformed git pre-push stdin line (expected '<local_ref> <local_sha> <remote_ref> <remote_sha>'); failing closed."
 		}
-		localRef, localSHA, _, remoteSHA := fields[0], fields[1], fields[2], fields[3]
-		if !isValidHexOID(localSHA) || !isValidHexOID(remoteSHA) {
-			return nil, false, "CrossVerify push gate: invalid object SHA in git pre-push stdin; failing closed."
+		localRef, localSHA, remoteRef, remoteSHA := fields[0], fields[1], fields[2], fields[3]
+		if !isValidHexOID(localSHA) || !isValidHexOID(remoteSHA) || len(localSHA) != len(remoteSHA) {
+			return nil, false, "CrossVerify push gate: invalid or mismatched object SHA in git pre-push stdin; failing closed."
 		}
-		if isAllZeroOID(localSHA) {
+		if expectedOIDLen == 0 {
+			expectedOIDLen = len(localSHA)
+		} else if len(localSHA) != expectedOIDLen {
+			return nil, false, "CrossVerify push gate: inconsistent object SHA width in git pre-push stdin; failing closed."
+		}
+		if !isValidPrePushRemoteRef(remoteRef) {
+			return nil, false, fmt.Sprintf("CrossVerify push gate: invalid remote ref %q in git pre-push stdin; failing closed.", remoteRef)
+		}
+		localZero := isAllZeroOID(localSHA)
+		if localRef == "(delete)" {
+			if !localZero {
+				return nil, false, "CrossVerify push gate: malformed delete entry with non-zero local SHA in git pre-push stdin; failing closed."
+			}
 			sawDelete = true
 			continue
 		}
-		if localRef == "(delete)" {
-			return nil, false, "CrossVerify push gate: malformed delete entry with non-zero local SHA in git pre-push stdin; failing closed."
+		if localZero {
+			return nil, false, fmt.Sprintf("CrossVerify push gate: zero local SHA with non-delete local ref %q in git pre-push stdin; failing closed.", localRef)
 		}
 		refs = append(refs, localSHA)
 	}
@@ -351,9 +389,13 @@ func RunGitPrePush(workspaceDir string, stdin io.Reader, stdout, stderr io.Write
 	var raw []byte
 	if stdin != nil {
 		var err error
-		raw, err = io.ReadAll(io.LimitReader(stdin, 2*1024*1024))
+		raw, err = io.ReadAll(io.LimitReader(stdin, maxPrePushBytes+1))
 		if err != nil {
 			fmt.Fprintf(stderr, "CrossVerify push gate: failed reading git pre-push stdin: %v\n", err)
+			return 1
+		}
+		if len(raw) > maxPrePushBytes {
+			fmt.Fprintln(stderr, "CrossVerify push gate: git pre-push stdin exceeds maximum size limit; failing closed.")
 			return 1
 		}
 	}
@@ -381,15 +423,14 @@ func RunGitPrePush(workspaceDir string, stdin io.Reader, stdout, stderr io.Write
 	activeWorkTree := resolveActiveGitIndexPath(os.Getenv("GIT_WORK_TREE"), workspaceDir)
 
 	dec := NewAuthorizer(sessionsDir).AuthorizeDelivery(DeliveryRequest{
-		Action:           DeliveryPush,
-		WorkDir:          workspaceDir,
-		GitDir:           activeGitDir,
-		WorkTree:         activeWorkTree,
-		IndexFile:        activeIndex,
-		PushPreHookLines: lines,
-		TargetRefs:       refs,
-		DeleteOnly:       deleteOnly,
-		Now:              time.Now().UTC(),
+		Action:     DeliveryPush,
+		WorkDir:    workspaceDir,
+		GitDir:     activeGitDir,
+		WorkTree:   activeWorkTree,
+		IndexFile:  activeIndex,
+		TargetRefs: refs,
+		DeleteOnly: deleteOnly,
+		Now:        time.Now().UTC(),
 	})
 	if !dec.Allowed {
 		fmt.Fprintln(stderr, dec.Reason)

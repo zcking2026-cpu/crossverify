@@ -186,7 +186,7 @@ func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTa
 // ResolveGitTarget resolves repository paths, branch identity, and target refs for a gated
 // Git action, failing closed on path normalization errors, detached/unknown branches, or
 // ambiguous push/merge targets.
-func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pushTargetSpec, mergeRefs []string, branchHint string, branchHintCreated bool) ResolvedGitTarget {
+func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pushTargetSpec, mergeRefs []string, branchHint string, branchHintCreated, branchHintDetached bool) ResolvedGitTarget {
 	actionLabel := string(action)
 	if actionLabel == "" {
 		actionLabel = "delivery"
@@ -196,10 +196,16 @@ func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pus
 		return res
 	}
 
-	if branchHint != "" {
+	if branchHintDetached {
+		res.Branch = ""
+		res.BranchKnown = false
+	} else if branchHint != "" {
 		if branchHintCreated || isProtectedTrunkBranch(branchHint) || gitLocalBranchExists(res.RepoRoot, res.GitOpts, branchHint) {
 			res.Branch = branchHint
 			res.BranchKnown = true
+		} else {
+			res.Branch = ""
+			res.BranchKnown = false
 		}
 	}
 
@@ -218,14 +224,82 @@ func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pus
 	}
 }
 
+func parseFetchHeadFile(selectedGitDir string) ([]string, error) {
+	if strings.TrimSpace(selectedGitDir) == "" {
+		return nil, fmt.Errorf("missing Git directory for FETCH_HEAD")
+	}
+	raw, err := os.ReadFile(filepath.Join(selectedGitDir, "FETCH_HEAD"))
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var refs []string
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) < 3 || !isValidHexOID(parts[0]) {
+			return nil, fmt.Errorf("malformed FETCH_HEAD entry %q", line)
+		}
+		if parts[1] == "not-for-merge" {
+			continue
+		}
+		if !seen[parts[0]] {
+			seen[parts[0]] = true
+			refs = append(refs, parts[0])
+		}
+	}
+	if len(refs) == 0 {
+		return nil, fmt.Errorf("FETCH_HEAD contains zero merge-marked entries")
+	}
+	return refs, nil
+}
+
 func resolveMergeTargets(res *ResolvedGitTarget, mergeRefs []string) {
 	if len(mergeRefs) > 0 {
-		res.TargetRefs = append([]string(nil), mergeRefs...)
+		seen := map[string]bool{}
+		var expanded []string
+		for _, r := range mergeRefs {
+			if r == "FETCH_HEAD" {
+				fhRefs, err := parseFetchHeadFile(res.SelectedGitDir)
+				if err != nil {
+					res.ResolutionErr = fmt.Sprintf("CrossVerify merge gate: failed resolving FETCH_HEAD (%v); failing closed.", err)
+					return
+				}
+				for _, fh := range fhRefs {
+					if !seen[fh] {
+						seen[fh] = true
+						expanded = append(expanded, fh)
+					}
+				}
+				continue
+			}
+			if !seen[r] {
+				seen[r] = true
+				expanded = append(expanded, r)
+			}
+		}
+		res.TargetRefs = expanded
 		return
 	}
-	for _, fallbackRef := range []string{"@{u}", "FETCH_HEAD"} {
-		if gitResolveCommitSHA(res.RepoRoot, res.GitOpts, fallbackRef) != "" {
-			res.TargetRefs = []string{fallbackRef}
+	if gitResolveCommitSHA(res.RepoRoot, res.GitOpts, "@{u}") != "" {
+		res.TargetRefs = []string{"@{u}"}
+		return
+	}
+	fetchHeadPath := ""
+	if strings.TrimSpace(res.SelectedGitDir) != "" {
+		fetchHeadPath = filepath.Join(res.SelectedGitDir, "FETCH_HEAD")
+	}
+	if fetchHeadPath != "" {
+		if _, statErr := os.Stat(fetchHeadPath); statErr == nil {
+			fhRefs, err := parseFetchHeadFile(res.SelectedGitDir)
+			if err != nil {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify merge gate: failed resolving FETCH_HEAD (%v); failing closed.", err)
+				return
+			}
+			res.TargetRefs = fhRefs
 			return
 		}
 	}
@@ -324,7 +398,7 @@ func queryGitConfigGet(dir string, gitOpts sandbox.GitRunOptions, overrides []st
 }
 
 func queryGitConfigGetAll(dir string, gitOpts sandbox.GitRunOptions, overrides []string, key string) ([]string, error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, overrides, "--get-all", key)
+	out, code, err := runGitConfigQuery(dir, gitOpts, overrides, "-z", "--get-all", key)
 	if err != nil {
 		return nil, err
 	}
@@ -334,13 +408,71 @@ func queryGitConfigGetAll(dir string, gitOpts sandbox.GitRunOptions, overrides [
 	if code != 0 {
 		return nil, fmt.Errorf("git config --get-all %s exited %d", key, code)
 	}
-	var vals []string
-	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
-		if t := strings.TrimSpace(line); t != "" {
-			vals = append(vals, t)
-		}
+	parts := strings.Split(out, "\x00")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	vals := make([]string, 0, len(parts))
+	for _, p := range parts {
+		vals = append(vals, strings.TrimSpace(p))
 	}
 	return vals, nil
+}
+
+func queryGitConfigBoolGet(dir string, gitOpts sandbox.GitRunOptions, overrides []string, key string) (val bool, ok bool, err error) {
+	out, code, err := runGitConfigQuery(dir, gitOpts, overrides, "--bool", "--get", key)
+	if err != nil {
+		return false, false, err
+	}
+	if code == 1 {
+		return false, false, nil
+	}
+	if code != 0 {
+		return false, false, fmt.Errorf("git config --bool --get %s exited %d", key, code)
+	}
+	switch strings.ToLower(strings.TrimSpace(out)) {
+	case "true":
+		return true, true, nil
+	case "false":
+		return false, true, nil
+	default:
+		return false, false, fmt.Errorf("git config --bool --get %s returned unexpected value %q", key, strings.TrimSpace(out))
+	}
+}
+
+func queryConfiguredRemotes(dir string, gitOpts sandbox.GitRunOptions, overrides []string) ([]string, error) {
+	out, code, err := runGitConfigQuery(dir, gitOpts, overrides, "-z", "--get-regexp", `^remote\..+\.(url|pushurl|push|mirror)$`)
+	if err != nil {
+		return nil, err
+	}
+	if code == 1 {
+		return nil, nil
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("git config --get-regexp remote.* exited %d", code)
+	}
+	seen := map[string]bool{}
+	var remotes []string
+	for _, rec := range strings.Split(out, "\x00") {
+		if rec == "" {
+			continue
+		}
+		key := rec
+		if nl := strings.IndexByte(rec, '\n'); nl >= 0 {
+			key = rec[:nl]
+		}
+		dotFirst := strings.IndexByte(key, '.')
+		dotLast := strings.LastIndexByte(key, '.')
+		if dotFirst <= 0 || dotLast <= dotFirst+1 {
+			continue
+		}
+		name := key[dotFirst+1 : dotLast]
+		if !seen[name] {
+			seen[name] = true
+			remotes = append(remotes, name)
+		}
+	}
+	return remotes, nil
 }
 
 func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverrides []string) {
@@ -486,11 +618,48 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 			}
 		}
 		if remote == "" {
-			remote = "origin"
+			remotes, rerr := queryConfiguredRemotes(res.RepoRoot, res.GitOpts, configOverrides)
+			if rerr != nil {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed querying configured remotes: %v; failing closed.", rerr)
+				return
+			}
+			for _, candidate := range remotes {
+				if candidate == "origin" {
+					remote = "origin"
+					break
+				}
+			}
+			if remote == "" {
+				switch len(remotes) {
+				case 0:
+					remote = "origin"
+				case 1:
+					remote = remotes[0]
+				default:
+					res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: multiple non-origin remotes (%s) configured with no default push remote; failing closed.", strings.Join(remotes, ", "))
+					return
+				}
+			}
 		}
 	}
 
 	if remote != "" && !strings.ContainsAny(remote, "/\\:\n\x00") {
+		mirror, hasMirror, merr := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, configOverrides, "remote."+remote+".mirror")
+		if merr != nil {
+			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.mirror: %v; failing closed.", remote, merr)
+			return
+		}
+		if hasMirror && mirror {
+			refs, err := forEachRef("refs")
+			if err != nil || len(refs) == 0 {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: could not enumerate all refs for remote.%s.mirror (err=%v); failing closed.", remote, err)
+				return
+			}
+			for _, r := range refs {
+				addRef(r)
+			}
+			return
+		}
 		pushSpecs, err := queryGitConfigGetAll(res.RepoRoot, res.GitOpts, configOverrides, "remote."+remote+".push")
 		if err != nil {
 			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.push: %v; failing closed.", remote, err)
@@ -503,14 +672,26 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 					res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: ambiguous or unsupported remote.%s.push refspec %q; failing closed.", remote, rawSpec)
 					return
 				}
+				colon := strings.IndexByte(rawSpec, ':')
+				hasColon := colon >= 0
 				src := rawSpec
-				if colon := strings.IndexByte(rawSpec, ':'); colon >= 0 {
+				dst := ""
+				if hasColon {
 					src = rawSpec[:colon]
+					dst = rawSpec[colon+1:]
 				}
 				src = strings.TrimPrefix(src, "+")
 				if src == "" {
-					sawDeleteSpec = true
-					continue
+					if hasColon && dst == "" {
+						res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: remote.%s.push contains matching refspec %q; failing closed.", remote, rawSpec)
+						return
+					}
+					if hasColon && dst != "" {
+						sawDeleteSpec = true
+						continue
+					}
+					res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: remote.%s.push contains invalid empty refspec %q; failing closed.", remote, rawSpec)
+					return
 				}
 				if err := resolveRefspecSource(src); err != nil {
 					res.ResolutionErr = err.Error()
