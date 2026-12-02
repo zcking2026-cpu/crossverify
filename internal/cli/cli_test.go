@@ -939,3 +939,102 @@ func TestCLIOverrideInitCreateRotateAndRevoke(t *testing.T) {
 		t.Fatalf("token after auth rotation expected ErrOverrideAuthMismatch, got %v", err)
 	}
 }
+
+func TestCLIHookPreToolFormatFlagAndEnv(t *testing.T) {
+	sessDir := t.TempDir()
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	t.Setenv("CROSSVERIFY_PRETOOL_FORMAT", "")
+
+	var out, errOut bytes.Buffer
+
+	// 1. Usage documents --format on hook pre-tool.
+	if code := Run(context.Background(), []string{"--help"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("--help failed: %d", code)
+	}
+	if !strings.Contains(out.String(), "hook pre-tool") || !strings.Contains(out.String(), "--format") {
+		t.Fatalf("--help should document hook pre-tool --format:\n%s", out.String())
+	}
+
+	// 2. --format antigravity fails closed in Antigravity JSON (exit 0 + stdout decision=deny) on markerless invalid inputs.
+	for _, bad := range []string{"", "{bad"} {
+		out.Reset()
+		errOut.Reset()
+		code := Run(context.Background(), []string{"hook", "pre-tool", "--format", "antigravity"}, strings.NewReader(bad), &out, &errOut)
+		if code != 0 || errOut.Len() != 0 {
+			t.Fatalf("hook pre-tool --format antigravity on %q want exit 0 + empty stderr, got code=%d out=%q err=%q", bad, code, out.String(), errOut.String())
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp["decision"] != "deny" || !strings.Contains(resp["reason"], string(hook.DenialMalformedPayload)) {
+			t.Fatalf("hook pre-tool --format antigravity on %q want JSON deny with MALFORMED_PAYLOAD, got out=%q err=%v", bad, out.String(), err)
+		}
+	}
+
+	// 3. --format claude and --format codex fail closed on stderr + exit 2 even on empty, {bad, or Antigravity-marked invalid input.
+	for _, fmtName := range []string{"claude", "codex"} {
+		for _, bad := range []string{"", "{bad", `{"hookEventName":"PreToolUse"`} {
+			out.Reset()
+			errOut.Reset()
+			code := Run(context.Background(), []string{"hook", "pre-tool", "--format", fmtName}, strings.NewReader(bad), &out, &errOut)
+			if code != 2 || out.Len() != 0 || !strings.Contains(errOut.String(), string(hook.DenialMalformedPayload)) {
+				t.Fatalf("hook pre-tool --format %s on %q want exit 2 + stderr MALFORMED_PAYLOAD, got code=%d out=%q err=%q", fmtName, bad, code, out.String(), errOut.String())
+			}
+		}
+	}
+
+	// 4. Invalid --format value and unexpected positional args exit 2 with error on stderr.
+	for _, args := range [][]string{
+		{"hook", "pre-tool", "--format", "bogus"},
+		{"hook", "pre-tool", "--format", "antigravity", "extra-arg"},
+		{"hook", "pre-tool", "--unknown-flag"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		code := Run(context.Background(), args, strings.NewReader("{}"), &out, &errOut)
+		if code != 2 || errOut.Len() == 0 {
+			t.Fatalf("%v want exit 2 + stderr error, got code=%d out=%q err=%q", args, code, out.String(), errOut.String())
+		}
+	}
+
+	// 5. CROSSVERIFY_PRETOOL_FORMAT env support: antigravity, claude, invalid (exit 2), and flag overrides env.
+	t.Run("env_antigravity", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_PRETOOL_FORMAT", "antigravity")
+		out.Reset()
+		errOut.Reset()
+		code := Run(context.Background(), []string{"hook", "pre-tool"}, strings.NewReader("{bad"), &out, &errOut)
+		if code != 0 || !strings.Contains(out.String(), `"decision":"deny"`) || errOut.Len() != 0 {
+			t.Fatalf("env antigravity on {bad want JSON deny + exit 0, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+	})
+	t.Run("env_invalid_exits_2", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_PRETOOL_FORMAT", "invalid_proto")
+		out.Reset()
+		errOut.Reset()
+		code := Run(context.Background(), []string{"hook", "pre-tool"}, strings.NewReader(`{"tool_name":"Read","tool_input":{"file_path":"README.md"}}`), &out, &errOut)
+		if code != 2 || !strings.Contains(errOut.String(), "invalid PreToolUse format") {
+			t.Fatalf("invalid env format want exit 2 + stderr error, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+	})
+	t.Run("flag_overrides_env", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_PRETOOL_FORMAT", "claude")
+		out.Reset()
+		errOut.Reset()
+		code := Run(context.Background(), []string{"hook", "pre-tool", "--format", "antigravity"}, strings.NewReader("{bad"), &out, &errOut)
+		if code != 0 || !strings.Contains(out.String(), `"decision":"deny"`) || errOut.Len() != 0 {
+			t.Fatalf("--format antigravity should override env=claude, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+	})
+
+	// 6. Valid non-shell tool payloads allow cleanly in both Antigravity and Claude/Codex formats.
+	out.Reset()
+	errOut.Reset()
+	agRead := `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"README.md"}}}`
+	if code := Run(context.Background(), []string{"hook", "pre-tool", "--format", "antigravity"}, strings.NewReader(agRead), &out, &errOut); code != 0 || !strings.Contains(out.String(), `"decision":"allow"`) {
+		t.Fatalf("valid Antigravity read_file want allow JSON + exit 0, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	claudeRead := `{"tool_name":"Read","tool_input":{"file_path":"README.md"}}`
+	if code := Run(context.Background(), []string{"hook", "pre-tool", "--format", "claude"}, strings.NewReader(claudeRead), &out, &errOut); code != 0 || out.Len() != 0 || errOut.Len() != 0 {
+		t.Fatalf("valid Claude Read want exit 0 + empty stdout/stderr, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}

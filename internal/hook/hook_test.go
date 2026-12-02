@@ -306,3 +306,30 @@ func TestPreToolCodexClaudeAndGitPreCommitFormats(t *testing.T) {
 		t.Fatalf("git-pre-commit with PASS want exit 0, got code=%d err=%q", code, errOut.String())
 	}
 }
+
+func TestParsePreToolInputAndExplicitFormats(t *testing.T) {
+	// Antigravity explicit format resolves wire protocol before reading stdin.
+	_, _, isAG, code, reason := parsePreToolInput(strings.NewReader(""), PreToolFormatAntigravity)
+	if !isAG || code != DenialMalformedPayload || !strings.Contains(reason, string(DenialMalformedPayload)) {
+		t.Fatalf("parsePreToolInput(empty, antigravity) = (isAG=%v, code=%q, reason=%q)", isAG, code, reason)
+	}
+
+	// Claude/Codex explicit formats never switch to Antigravity wire format even when stdin contains Antigravity markers.
+	agMarkedBad := `{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{}}`
+	for _, fmtMode := range []PreToolFormat{PreToolFormatClaude, PreToolFormatCodex} {
+		_, _, isAG, code, _ = parsePreToolInput(strings.NewReader(agMarkedBad), fmtMode)
+		if isAG || code != DenialMalformedPayload {
+			t.Fatalf("parsePreToolInput(agMarkedBad, %s) = (isAG=%v, code=%q), want (false, MALFORMED_PAYLOAD)", fmtMode, isAG, code)
+		}
+	}
+
+	// Auto mode preserves Antigravity wire protocol when marker is present in malformed prefix, otherwise falls back to stderr.
+	_, _, isAG, code, _ = parsePreToolInput(strings.NewReader(agMarkedBad), PreToolFormatAuto)
+	if !isAG || code != DenialMalformedPayload {
+		t.Fatalf("parsePreToolInput(agMarkedBad, auto) = (isAG=%v, code=%q), want (true, MALFORMED_PAYLOAD)", isAG, code)
+	}
+	_, _, isAG, code, _ = parsePreToolInput(strings.NewReader("{bad"), PreToolFormatAuto)
+	if isAG || code != DenialMalformedPayload {
+		t.Fatalf("parsePreToolInput({bad, auto) = (isAG=%v, code=%q), want (false, MALFORMED_PAYLOAD)", isAG, code)
+	}
+}

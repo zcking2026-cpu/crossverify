@@ -53,6 +53,11 @@ const (
 	DenialSyntaxDialectAmbiguity DenialCode = "SYNTAX_DIALECT_AMBIGUITY"
 	DenialChainedMutation        DenialCode = "CHAINED_MUTATION"
 
+	// PreToolUse payload validation denial codes
+	DenialPayloadUnreadable DenialCode = "PAYLOAD_UNREADABLE"
+	DenialPayloadTruncated  DenialCode = "PAYLOAD_TRUNCATED"
+	DenialMalformedPayload  DenialCode = "MALFORMED_PAYLOAD"
+
 	// Authorization / verification denial codes (Authorizer)
 	DenialUnsupportedAction      DenialCode = "UNSUPPORTED_ACTION"
 	DenialGitTargetError         DenialCode = "GIT_TARGET_ERROR"

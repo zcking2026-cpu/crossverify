@@ -2,7 +2,7 @@
 
 `crossverify` compiles into a single zero-dependency Windows executable (`crossverify.exe`) providing:
 - **Stdio MCP Server** (`crossverify mcp`) for Antigravity, Codex, and Claude;
-- **Universal PreToolUse & Git Gate Hook** (`crossverify hook pre-tool` / `crossverify hook git-pre-commit` / `crossverify hook git-pre-push`):
+- **Universal PreToolUse & Git Gate Hook** (`crossverify hook pre-tool --format <antigravity|codex|claude>` / `crossverify hook git-pre-commit` / `crossverify hook git-pre-push`):
   - **Default mode**: gates `git push` (all branches) and direct `git commit`/`git merge` on protected trunk branches (`main`/`master`), while allowing free local WIP commits on feature/WIP branches; also unconditionally blocks agents from running `crossverify approve`.
   - **Optional strict mode**: set `CROSSVERIFY_HOOK_MODE=strict` (or `CROSSVERIFY_STRICT_COMMIT_GATE=1`) to gate every `git commit` on every branch.
   - **Human sign-off & verified emergency override**: humans can sign off on an audited session interactively in a local terminal via `crossverify approve --id <audit_id> --reason "..."`, or issue a cryptographically bound, short-lived override token via `crossverify override --action <commit|push|merge> --reason "..."` after one-time workstation passphrase enrollment (`crossverify override init`). (`CROSSVERIFY_SKIP_HOOK=1` is removed and ignored.)
@@ -91,11 +91,33 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
      throw
    }
    ```
+   **Mandatory Pre-Activation Step — Update Existing PreToolUse Launchers to Explicit `--format`:** BEFORE restarting or enabling any desktop client with the upgraded binary, update every existing `PreToolUse` hook launcher config to pass its host-specific `--format` flag explicitly (so the reply wire protocol is selected by trusted launcher config before reading stdin, ensuring fail-closed denials on unreadable, empty, truncated, or markerless malformed payloads always use the host's exact wire protocol):
+   - Antigravity (`~/.gemini/config/plugins/crossverify/hooks.json`): `crossverify.exe hook pre-tool --format antigravity`
+   - Codex (`~/.codex/hooks.json`): `crossverify.exe hook pre-tool --format codex`
+   - Claude Code (`~/.claude/settings.json`): `crossverify.exe hook pre-tool --format claude`
+   *(Alternatively, set `CROSSVERIFY_PRETOOL_FORMAT=antigravity|codex|claude` in the launcher environment if arguments cannot be customized. Do not leave production launchers on implicit `auto` mode.)*
 3. Sync updated `rules/AGENTS.md` and `skills/crossverify/SKILL.md` to Antigravity, Codex, and Claude, restart active desktop MCP hosts, and run the **post-cutover smoke checklist** across **all** hook entry points (`pre-tool`, `git-pre-commit`, `git-pre-push`):
    - `& "$HOME\.local\bin\crossverify.exe" version` -> prints current version;
    - `& "$HOME\.local\bin\crossverify.exe" doctor` -> reports reachable Magpie gateway and configured reviewer models;
    - Call MCP `verify_models` from the restarted host -> confirms `magpie_reachable: true` and cross-family eligibility;
    - `& "$HOME\.local\bin\crossverify.exe" status --id <old_v1_audit_id>` -> confirms backward compatibility reading legacy v1.0/v1.1 sessions;
+   - **Mandatory Post-Cutover Fail-Closed Protocol Smoke Check (Markerless Invalid Payloads):** pipe markerless invalid inputs (`""` and `"{bad"`) through the installed launcher for every configured client format and confirm fail-closed wire responses (`--format antigravity` -> stdout `"decision":"deny"` with exit `0`; `--format claude` and `--format codex` -> stderr denial reason with exit `2`):
+     ```powershell
+     $bin = "$HOME\.local\bin\crossverify.exe"
+     foreach ($bad in @("", "{bad")) {
+       $agOut = ($bad | & $bin hook pre-tool --format antigravity) | Out-String
+       if ($LASTEXITCODE -ne 0 -or $agOut -notmatch '"decision":"deny"') {
+         throw "Expected Antigravity JSON deny (exit 0) for invalid input '$bad', got exit=$LASTEXITCODE out=$agOut"
+       }
+       foreach ($fmt in @("claude", "codex")) {
+         $errText = ($bad | & $bin hook pre-tool --format $fmt 2>&1) | Out-String
+         if ($LASTEXITCODE -ne 2 -or $errText -notmatch 'CrossVerify') {
+           throw "Expected $fmt stderr deny (exit 2) for invalid input '$bad', got exit=$LASTEXITCODE out=$errText"
+         }
+       }
+     }
+     Write-Host "Fail-closed PreToolUse wire-protocol smoke checks passed for antigravity, claude, and codex."
+     ```
    - Verify v2 `Authorizer` isolation across `hook pre-tool`, `hook git-pre-commit`, and `hook git-pre-push` (`option_selection`-only `PASS` and unreviewed SHAs MUST be **denied**, while native v2 `code_delivery` `PASS` with `pass_binding` MUST be **allowed**):
      ```powershell
      $tmpRepo = Join-Path $env:TEMP ("cv_smoke_" + [guid]::NewGuid().ToString("N"))
@@ -114,7 +136,7 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
        [System.IO.File]::WriteAllText((Join-Path $tmpSess "aud_opt.json"), $optJson, $utf8NoBom)
        $payload = @{ hookEventName="PreToolUse"; cwd=$tmpRepo; toolCall=@{ name="run_command"; args=@{ CommandLine='git commit -m "smoke"' } } } | ConvertTo-Json -Depth 5 -Compress
        $env:CROSSVERIFY_SESSIONS_DIR = $tmpSess
-       $denyOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool
+       $denyOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool --format antigravity
        if ($denyOut -notmatch '"decision":"deny"') { throw "Expected deny for option_selection-only PASS, got: $denyOut" }
        & "$HOME\.local\bin\crossverify.exe" hook git-pre-commit $tmpRepo
        if ($LASTEXITCODE -eq 0) { throw "Expected git-pre-commit deny for option_selection-only PASS" }
@@ -127,7 +149,7 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
          verified_head_sha=$head; verified_tree_sha=$tree; verified_file_hashes_tracked=$true; verified_file_hashes=@{}; verified_deleted_files_tracked=$true; verified_deleted_files=@(); updated_at=$now; reviewers=@{}
        } | ConvertTo-Json -Depth 5 -Compress
        [System.IO.File]::WriteAllText((Join-Path $tmpSess "aud_code.json"), $codeJson, $utf8NoBom)
-       $allowOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool
+       $allowOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool --format antigravity
        if ($allowOut -notmatch '"decision":"allow"') { throw "Expected allow for code_delivery v2 PASS, got: $allowOut" }
        & "$HOME\.local\bin\crossverify.exe" hook git-pre-commit $tmpRepo
        if ($LASTEXITCODE -ne 0) { throw "Expected git-pre-commit allow for code_delivery v2 PASS" }
@@ -226,7 +248,7 @@ Place all four files inside `~/.gemini/config/plugins/crossverify/`:
           "hooks": [
             {
               "type": "command",
-              "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool",
+              "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool --format antigravity",
               "timeout": 10
             }
           ]
@@ -257,7 +279,7 @@ Place all four files inside `~/.gemini/config/plugins/crossverify/`:
            "hooks": [
              {
                "type": "command",
-               "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool",
+               "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool --format codex",
                "timeout": 10
              }
            ]
@@ -280,7 +302,7 @@ Place all four files inside `~/.gemini/config/plugins/crossverify/`:
            "hooks": [
              {
                "type": "command",
-               "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool",
+               "command": "C:\\Users\\Administrator\\.local\\bin\\crossverify.exe hook pre-tool --format claude",
                "timeout": 10
              }
            ]

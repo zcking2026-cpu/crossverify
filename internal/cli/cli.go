@@ -69,7 +69,7 @@ Usage:
   crossverify cancel --id <id>            Cancel a running audit session
   crossverify doctor                      Verify config, Magpie connectivity, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
-  crossverify hook pre-tool               PreToolUse commit/push/merge gate (Antigravity / Codex / Claude Code)
+  crossverify hook pre-tool [--format <auto|antigravity|claude|codex>]  PreToolUse commit/push/merge gate (Antigravity / Codex / Claude Code)
   crossverify hook git-pre-commit [dir]   Universal Git pre-commit hook check
   crossverify hook git-pre-push [dir]     Universal Git pre-push hook check
   crossverify --help | --version
@@ -255,12 +255,39 @@ func runTrust(args []string, stdout, stderr io.Writer) int {
 
 func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintf(stderr, "Usage: crossverify hook <pre-tool|git-pre-commit|git-pre-push> [workspace_dir]\n")
+		fmt.Fprintf(stderr, "Usage: crossverify hook <pre-tool [--format auto|antigravity|claude|codex]|git-pre-commit [workspace_dir]|git-pre-push [workspace_dir]>\n")
 		return 2
 	}
 	switch args[0] {
 	case "pre-tool":
-		return hook.RunPreTool(stdin, stdout, stderr, sessionsDir())
+		fs := flag.NewFlagSet("hook pre-tool", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		formatFlag := fs.String("format", "", "PreToolUse wire protocol format (auto|antigravity|claude|codex)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(stderr, "hook pre-tool error: unexpected arguments: %v\n", fs.Args())
+			return 2
+		}
+		formatPassed := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "format" {
+				formatPassed = true
+			}
+		})
+		rawFormat := ""
+		if formatPassed {
+			rawFormat = *formatFlag
+		} else {
+			rawFormat = os.Getenv("CROSSVERIFY_PRETOOL_FORMAT")
+		}
+		format, err := hook.ParsePreToolFormat(rawFormat)
+		if err != nil {
+			fmt.Fprintf(stderr, "hook pre-tool error: %v\n", err)
+			return 2
+		}
+		return hook.RunPreToolWithFormat(stdin, stdout, stderr, sessionsDir(), format)
 	case "git-pre-commit":
 		ws := ""
 		if len(args) > 1 {

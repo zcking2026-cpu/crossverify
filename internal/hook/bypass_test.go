@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -4236,5 +4238,392 @@ func TestHookTagsPrecedenceParityWithRealGit(t *testing.T) {
 	}
 	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --tags origin other`); dec != "deny" {
 		t.Fatalf("expected `git push --tags origin other` (unreviewed other) to DENY, got %s", raw)
+	}
+}
+
+type failingReader struct {
+	prefix []byte
+	sent   bool
+	err    error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent && len(f.prefix) > 0 {
+		f.sent = true
+		n := copy(p, f.prefix)
+		return n, nil
+	}
+	return 0, f.err
+}
+
+// Task 4 (P0 #5 + F-006): Launcher-configured fail-closed PreToolUse payload handling across all formats.
+func TestPreToolFailClosedInputHandlingAcrossFormats(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+
+	// 1. ParsePreToolFormat validation.
+	for _, tc := range []struct {
+		raw  string
+		want PreToolFormat
+	}{
+		{"", PreToolFormatAuto},
+		{"   ", PreToolFormatAuto},
+		{"auto", PreToolFormatAuto},
+		{" AUTO ", PreToolFormatAuto},
+		{"antigravity", PreToolFormatAntigravity},
+		{"Antigravity", PreToolFormatAntigravity},
+		{"claude", PreToolFormatClaude},
+		{"CLAUDE", PreToolFormatClaude},
+		{"codex", PreToolFormatCodex},
+		{" Codex ", PreToolFormatCodex},
+	} {
+		got, err := ParsePreToolFormat(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParsePreToolFormat(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"bogus", "json", "gemini", "antigravity claude"} {
+		if got, err := ParsePreToolFormat(bad); err == nil {
+			t.Fatalf("ParsePreToolFormat(%q) = (%q, nil), want error", bad, got)
+		}
+	}
+
+	assertDeny := func(t *testing.T, label string, format PreToolFormat, expectAntigravityWire bool, wantCode DenialCode, stdin io.Reader) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		code := RunPreToolWithFormat(stdin, &out, &errOut, sessDir, format)
+		if expectAntigravityWire {
+			if code != 0 {
+				t.Fatalf("%s (format=%s): expected exit 0 for Antigravity JSON deny, got code=%d out=%q err=%q", label, format, code, out.String(), errOut.String())
+			}
+			if errOut.Len() != 0 {
+				t.Fatalf("%s (format=%s): expected empty stderr for Antigravity JSON deny, got err=%q", label, format, errOut.String())
+			}
+			var resp map[string]string
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatalf("%s (format=%s): invalid Antigravity JSON stdout %q: %v", label, format, out.String(), err)
+			}
+			if resp["decision"] != "deny" {
+				t.Fatalf("%s (format=%s): expected decision=deny, got %+v", label, format, resp)
+			}
+			if wantCode != DenialNone && !strings.Contains(resp["reason"], string(wantCode)) {
+				t.Fatalf("%s (format=%s): expected reason to contain %q, got %q", label, format, wantCode, resp["reason"])
+			}
+			return
+		}
+		if code != 2 {
+			t.Fatalf("%s (format=%s): expected exit 2 for stderr deny, got code=%d out=%q err=%q", label, format, code, out.String(), errOut.String())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("%s (format=%s): expected empty stdout for stderr deny, got out=%q", label, format, out.String())
+		}
+		if !strings.Contains(errOut.String(), "CrossVerify") {
+			t.Fatalf("%s (format=%s): expected CrossVerify reason on stderr, got %q", label, format, errOut.String())
+		}
+		if wantCode != DenialNone && !strings.Contains(errOut.String(), string(wantCode)) {
+			t.Fatalf("%s (format=%s): expected stderr to contain %q, got %q", label, format, wantCode, errOut.String())
+		}
+	}
+
+	assertAllow := func(t *testing.T, label string, format PreToolFormat, expectAntigravityWire bool, payload string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		code := RunPreToolWithFormat(strings.NewReader(payload), &out, &errOut, sessDir, format)
+		if code != 0 {
+			t.Fatalf("%s (format=%s): expected exit 0 allow, got code=%d out=%q err=%q", label, format, code, out.String(), errOut.String())
+		}
+		if errOut.Len() != 0 {
+			t.Fatalf("%s (format=%s): expected empty stderr on allow, got %q", label, format, errOut.String())
+		}
+		if expectAntigravityWire {
+			var resp map[string]string
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp["decision"] != "allow" {
+				t.Fatalf("%s (format=%s): expected Antigravity allow JSON, got out=%q err=%v", label, format, out.String(), err)
+			}
+		} else if out.Len() != 0 {
+			t.Fatalf("%s (format=%s): expected empty stdout on Claude/Codex allow, got %q", label, format, out.String())
+		}
+	}
+
+	allFormats := []PreToolFormat{PreToolFormatAntigravity, PreToolFormatClaude, PreToolFormatCodex, PreToolFormatAuto}
+
+	// 2. nil stdin & 0-byte / partial failing io.Reader across ALL 4 formats.
+	for _, fmtMode := range allFormats {
+		wantAG := fmtMode == PreToolFormatAntigravity
+		assertDeny(t, "nil_stdin", fmtMode, wantAG, DenialPayloadUnreadable, nil)
+		assertDeny(t, "failing_reader_0bytes", fmtMode, wantAG, DenialPayloadUnreadable, &failingReader{err: errors.New("boom stdin")})
+		wantAGPartial := fmtMode == PreToolFormatAntigravity || fmtMode == PreToolFormatAuto
+		assertDeny(t, "failing_reader_with_ag_prefix", fmtMode, wantAGPartial, DenialPayloadUnreadable, &failingReader{
+			prefix: []byte(`{"hookEventName":"PreToolUse"`),
+			err:    errors.New("broken pipe"),
+		})
+	}
+
+	// 3. Empty & whitespace-only stdin across ALL 4 formats.
+	for _, fmtMode := range allFormats {
+		wantAG := fmtMode == PreToolFormatAntigravity
+		assertDeny(t, "empty_stdin", fmtMode, wantAG, DenialMalformedPayload, strings.NewReader(""))
+		assertDeny(t, "whitespace_stdin", fmtMode, wantAG, DenialMalformedPayload, strings.NewReader("   \t\r\n  "))
+	}
+
+	// 4. Oversized / truncated payload (> 2 MiB) WITH and WITHOUT early "hookEventName" marker across ALL 4 formats.
+	oversizedWithMarker := `{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"` + strings.Repeat("a", maxPreToolBytes+128) + `"}}}`
+	oversizedWithoutMarker := `{"tool_name":"Bash","tool_input":{"command":"` + strings.Repeat("b", maxPreToolBytes+128) + `"}}`
+	for _, fmtMode := range allFormats {
+		wantAGWithMarker := fmtMode == PreToolFormatAntigravity || fmtMode == PreToolFormatAuto
+		assertDeny(t, "oversized_with_marker", fmtMode, wantAGWithMarker, DenialPayloadTruncated, strings.NewReader(oversizedWithMarker))
+
+		wantAGWithoutMarker := fmtMode == PreToolFormatAntigravity
+		assertDeny(t, "oversized_without_marker", fmtMode, wantAGWithoutMarker, DenialPayloadTruncated, strings.NewReader(oversizedWithoutMarker))
+	}
+
+	// 5. Malformed JSON, non-object JSON, trailing garbage, unrecognized empty objects across ALL 4 formats.
+	markerlessBadPayloads := []struct {
+		name string
+		body string
+	}{
+		{"malformed_json", `{bad`},
+		{"json_array", `[]`},
+		{"json_string", `"str"`},
+		{"json_null", `null`},
+		{"json_number", `123`},
+		{"json_bool", `true`},
+		{"empty_object", `{}`},
+		{"unrecognized_object", `{"foo":"bar"}`},
+		{"trailing_second_object", `{"tool_name":"Read","tool_input":{"file_path":"README.md"}} {"extra":1}`},
+		{"trailing_garbage_non_ag", `{"tool_name":"Read","tool_input":{"file_path":"README.md"}} trailing`},
+	}
+	for _, tc := range markerlessBadPayloads {
+		for _, fmtMode := range allFormats {
+			wantAG := fmtMode == PreToolFormatAntigravity
+			assertDeny(t, tc.name, fmtMode, wantAG, DenialMalformedPayload, strings.NewReader(tc.body))
+		}
+	}
+
+	// Trailing garbage WITH Antigravity marker: antigravity & auto emit Antigravity JSON deny; claude & codex emit stderr + exit 2.
+	trailingAG := `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{}}} trailing`
+	for _, fmtMode := range allFormats {
+		wantAG := fmtMode == PreToolFormatAntigravity || fmtMode == PreToolFormatAuto
+		assertDeny(t, "trailing_garbage_ag", fmtMode, wantAG, DenialMalformedPayload, strings.NewReader(trailingAG))
+	}
+
+	// 6. Malformed `arguments`, wrong-typed command fields, conflicting command fields, and missing/empty shell commands.
+	badHostPayloads := []struct {
+		name   string
+		body   string
+		format PreToolFormat
+		wantAG bool
+	}{
+		{
+			name:   "malformed_arguments_string",
+			body:   `{"tool_name":"shell","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","arguments":"{bad"}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "non_object_arguments_string_null",
+			body:   `{"tool_name":"Read","arguments":"null"}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "non_object_arguments_string_array",
+			body:   `{"tool_name":"Read","arguments":"[1,2]"}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "trailing_garbage_arguments_string",
+			body:   `{"tool_name":"shell","arguments":"{\"command\":\"go version\"} trailing"}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "wrong_type_arguments_number",
+			body:   `{"tool_name":"Read","arguments":123}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "wrong_type_arguments_array",
+			body:   `{"tool_name":"shell","arguments":["git","push"]}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "wrong_type_arguments_bool",
+			body:   `{"tool_name":"Read","arguments":true}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "wrong_type_CommandLine_number",
+			body:   `{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":123}}}`,
+			format: PreToolFormatAntigravity,
+			wantAG: true,
+		},
+		{
+			name:   "wrong_type_command_bool",
+			body:   `{"tool_name":"Bash","tool_input":{"command":true}}`,
+			format: PreToolFormatClaude,
+			wantAG: false,
+		},
+		{
+			name:   "wrong_type_cmd_object",
+			body:   `{"tool_name":"shell","tool_input":{"cmd":{"nested":"git push"}}}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "wrong_type_command_array_mixed_int",
+			body:   `{"tool_name":"shell","tool_input":{"command":["git",42]}}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "wrong_type_command_array_empty",
+			body:   `{"tool_name":"shell","tool_input":{"command":[]}}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "wrong_type_command_array_empty_exec",
+			body:   `{"tool_name":"shell","tool_input":{"command":[""]}}`,
+			format: PreToolFormatCodex,
+			wantAG: false,
+		},
+		{
+			name:   "non_shell_tool_with_malformed_command_key",
+			body:   `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"README.md","command":123}}}`,
+			format: PreToolFormatAntigravity,
+			wantAG: true,
+		},
+		{
+			name:   "conflicting_command_keys",
+			body:   `{"tool_name":"Bash","tool_input":{"CommandLine":"echo ok","command":"git push origin main"}}`,
+			format: PreToolFormatClaude,
+			wantAG: false,
+		},
+		{
+			name:   "pretooluse_event_missing_tool_fields",
+			body:   `{"hookEventName":"PreToolUse"}`,
+			format: PreToolFormatAntigravity,
+			wantAG: true,
+		},
+	}
+	for _, tc := range badHostPayloads {
+		assertDeny(t, tc.name, tc.format, tc.wantAG, DenialMalformedPayload, strings.NewReader(tc.body))
+	}
+
+	// Shell execution tools with missing / empty / whitespace / null command MUST FAIL CLOSED.
+	shellTools := []string{
+		"run_command", "Bash", "bash.exe", "sh", "sh.exe", "zsh", "zsh.exe", "dash", "dash.exe",
+		"shell", "exec_command", "execute_command", "run_shell_command", "terminal",
+		"powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe",
+	}
+	for _, tool := range shellTools {
+		agMissing, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": tool, "args": map[string]any{}},
+		})
+		assertDeny(t, "ag_missing_cmd_"+tool, PreToolFormatAntigravity, true, DenialMalformedPayload, bytes.NewReader(agMissing))
+
+		agEmpty, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": tool, "args": map[string]any{"CommandLine": "   "}},
+		})
+		assertDeny(t, "ag_empty_cmd_"+tool, PreToolFormatAntigravity, true, DenialMalformedPayload, bytes.NewReader(agEmpty))
+
+		claudeMissing, _ := json.Marshal(map[string]any{
+			"tool_name":  tool,
+			"cwd":        repo,
+			"tool_input": map[string]any{},
+		})
+		assertDeny(t, "claude_missing_cmd_"+tool, PreToolFormatClaude, false, DenialMalformedPayload, bytes.NewReader(claudeMissing))
+
+		codexNullCmd, _ := json.Marshal(map[string]any{
+			"tool_name":  tool,
+			"cwd":        repo,
+			"tool_input": map[string]any{"command": nil},
+		})
+		assertDeny(t, "codex_null_cmd_"+tool, PreToolFormatCodex, false, DenialMalformedPayload, bytes.NewReader(codexNullCmd))
+	}
+
+	// 7. Valid non-shell tools without command keys MUST ALLOW across Antigravity and Claude/Codex.
+	agRead, _ := json.Marshal(map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           repo,
+		"toolCall":      map[string]any{"name": "read_file", "args": map[string]any{"Path": "README.md"}},
+	})
+	assertAllow(t, "ag_read_file_explicit", PreToolFormatAntigravity, true, string(agRead))
+	assertAllow(t, "ag_read_file_auto", PreToolFormatAuto, true, string(agRead))
+
+	claudeRead, _ := json.Marshal(map[string]any{
+		"tool_name":  "Read",
+		"cwd":        repo,
+		"tool_input": map[string]any{"file_path": "README.md"},
+	})
+	assertAllow(t, "claude_read_explicit", PreToolFormatClaude, false, string(claudeRead))
+	assertAllow(t, "claude_read_auto", PreToolFormatAuto, false, string(claudeRead))
+
+	codexEdit, _ := json.Marshal(map[string]any{
+		"tool_name": "edit_file",
+		"cwd":       repo,
+		"arguments": `{"path":"app.go","content":"ok"}`,
+	})
+	assertAllow(t, "codex_edit_explicit", PreToolFormatCodex, false, string(codexEdit))
+	assertAllow(t, "codex_edit_auto", PreToolFormatAuto, false, string(codexEdit))
+
+	// 8. Valid string-array command with whitespace/quotes: benign echo allows, gated git commit denies!
+	codexBenignArr, _ := json.Marshal(map[string]any{
+		"tool_name":  "shell",
+		"cwd":        repo,
+		"tool_input": map[string]any{"command": []string{"echo", "it's ok"}},
+	})
+	assertAllow(t, "codex_benign_single_quote_array", PreToolFormatCodex, false, string(codexBenignArr))
+
+	codexQuotedArr, _ := json.Marshal(map[string]any{
+		"tool_name":  "shell",
+		"cwd":        repo,
+		"tool_input": map[string]any{"command": []string{"bash", "-lc", `git commit -m "sneaky fix"`}},
+	})
+	assertDeny(t, "codex_quoted_array_commit", PreToolFormatCodex, false, DenialNone, bytes.NewReader(codexQuotedArr))
+
+	// Valid JSON object string arguments with workdir targeting unreviewed repo still denies commit!
+	argsStr, _ := json.Marshal(map[string]any{"command": `git commit -m "via arguments"`, "workdir": repo})
+	codexArgsCommit, _ := json.Marshal(map[string]any{
+		"tool_name": "shell",
+		"cwd":       t.TempDir(),
+		"arguments": string(argsStr),
+	})
+	assertDeny(t, "codex_valid_string_arguments_workdir", PreToolFormatCodex, false, DenialNone, bytes.NewReader(codexArgsCommit))
+
+	// 9. CROSSVERIFY_PRETOOL_FORMAT env handling on RunPreTool / RunPreToolWithOverrideAuth (valid + invalid fail-closed).
+	t.Run("env_format_antigravity_and_invalid_fail_closed", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_PRETOOL_FORMAT", "antigravity")
+		var out, errOut bytes.Buffer
+		code := RunPreTool(strings.NewReader("{bad"), &out, &errOut, sessDir)
+		if code != 0 || !strings.Contains(out.String(), `"decision":"deny"`) || errOut.Len() != 0 {
+			t.Fatalf("CROSSVERIFY_PRETOOL_FORMAT=antigravity on {bad want JSON deny + exit 0, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+
+		t.Setenv("CROSSVERIFY_PRETOOL_FORMAT", "not_a_real_format")
+		out.Reset()
+		errOut.Reset()
+		code = RunPreTool(bytes.NewReader(claudeRead), &out, &errOut, sessDir)
+		if code != 2 || !strings.Contains(errOut.String(), "invalid PreToolUse format") {
+			t.Fatalf("invalid CROSSVERIFY_PRETOOL_FORMAT must fail closed (exit 2 + stderr), got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+	})
+
+	// 10. Direct call with invalid PreToolFormat fails closed.
+	{
+		var out, errOut bytes.Buffer
+		code := RunPreToolWithFormat(bytes.NewReader(claudeRead), &out, &errOut, sessDir, PreToolFormat("bogus"))
+		if code != 2 || !strings.Contains(errOut.String(), "invalid PreToolUse format") {
+			t.Fatalf("RunPreToolWithFormat(bogus) must fail closed (exit 2), got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
 	}
 }
