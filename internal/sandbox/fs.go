@@ -1200,7 +1200,8 @@ func (s *Sandbox) ExecuteToolWithEvidence(ctx context.Context, name string, args
 }
 
 // ExtractDiffStagedDigests computes per-path SHA-256 digests for each staged diff
-// section actually delivered before any truncation splice in git_diff(base="staged") output.
+// section delivered in git_diff(base="staged") output, flushing at truncation splices
+// and continuing to scan retained tail sections.
 func ExtractDiffStagedDigests(deliveredDiff, workspaceRoot string) []types.StagedEvidenceDigest {
 	if strings.TrimSpace(deliveredDiff) == "" {
 		return nil
@@ -1272,7 +1273,8 @@ func ExtractDiffStagedDigests(deliveredDiff, workspaceRoot string) []types.Stage
 		line := strings.TrimRight(deliveredDiff[offset:lineEnd], "\r")
 		if strings.HasPrefix(line, "... [truncated") {
 			flushSection(offset)
-			break
+			offset = nextOffset
+			continue
 		}
 		if line == "[sensitive file diff omitted]" {
 			flushSection(offset)

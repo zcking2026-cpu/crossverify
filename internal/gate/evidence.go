@@ -384,7 +384,6 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 		status    string
 		exitCode  int
 		outputSHA string
-		cmdKey    string
 	}
 	cmds := make([]canonExecCmd, 0, len(in.ExecutedCmds))
 	for _, cr := range in.ExecutedCmds {
@@ -394,7 +393,6 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 			status:    cr.Status,
 			exitCode:  cr.ExitCode,
 			outputSHA: sha256Hex(cr.Output),
-			cmdKey:    strings.Join(cr.Command, "\x00"),
 		})
 	}
 	sort.Slice(cmds, func(i, j int) bool {
@@ -411,7 +409,7 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 		if a.outputSHA != b.outputSHA {
 			return a.outputSHA < b.outputSHA
 		}
-		return a.cmdKey < b.cmdKey
+		return slices.Compare(a.cmd, b.cmd) < 0
 	})
 	dedupCmds := make([]canonExecCmd, 0, len(cmds))
 	for _, c := range cmds {
@@ -443,7 +441,6 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 		argv      []string
 		exitCode  int
 		outputSHA string
-		argvKey   string
 	}
 	hostCmds := make([]canonHostCmd, 0, len(in.HostCommandOutputs))
 	for _, hco := range in.HostCommandOutputs {
@@ -452,7 +449,6 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 			argv:      slices.Clone(hco.Argv),
 			exitCode:  hco.ExitCode,
 			outputSHA: sha256Hex(hco.Output),
-			argvKey:   strings.Join(hco.Argv, "\x00"),
 		})
 	}
 	sort.Slice(hostCmds, func(i, j int) bool {
@@ -466,7 +462,7 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 		if a.outputSHA != b.outputSHA {
 			return a.outputSHA < b.outputSHA
 		}
-		return a.argvKey < b.argvKey
+		return slices.Compare(a.argv, b.argv) < 0
 	})
 	dedupHost := make([]canonHostCmd, 0, len(hostCmds))
 	for _, hc := range hostCmds {
@@ -491,56 +487,56 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 		writeLenStr(h, hc.outputSHA)
 	}
 
-	// Class 4: InspectedStagedDigests (or legacy InspectedStagedPaths fallback)
+	// Class 4: InspectedStagedDigests + any InspectedStagedPaths not covered by InspectedStagedDigests
 	_, _ = io.WriteString(h, "class4:staged_evidence\n")
-	if len(in.InspectedStagedDigests) > 0 {
-		writeLenStr(h, "digests")
-		digests := make([]types.StagedEvidenceDigest, 0, len(in.InspectedStagedDigests))
-		for _, sd := range in.InspectedStagedDigests {
-			digests = append(digests, types.StagedEvidenceDigest{
-				Path:       normDigestPath(sd.Path),
-				DiffSHA256: sd.DiffSHA256,
-			})
-		}
-		sort.Slice(digests, func(i, j int) bool {
-			if digests[i].Path != digests[j].Path {
-				return digests[i].Path < digests[j].Path
-			}
-			return digests[i].DiffSHA256 < digests[j].DiffSHA256
+	digests := make([]types.StagedEvidenceDigest, 0, len(in.InspectedStagedDigests))
+	coveredByDigest := map[string]bool{}
+	for _, sd := range in.InspectedStagedDigests {
+		norm := normDigestPath(sd.Path)
+		digests = append(digests, types.StagedEvidenceDigest{
+			Path:       norm,
+			DiffSHA256: sd.DiffSHA256,
 		})
-		dedupDigests := make([]types.StagedEvidenceDigest, 0, len(digests))
-		for _, sd := range digests {
-			if len(dedupDigests) > 0 && dedupDigests[len(dedupDigests)-1] == sd {
-				continue
-			}
-			dedupDigests = append(dedupDigests, sd)
+		if norm != "" {
+			coveredByDigest[norm] = true
 		}
-		writeIntLine(h, len(dedupDigests))
-		for _, sd := range dedupDigests {
-			writeLenStr(h, sd.Path)
-			writeLenStr(h, sd.DiffSHA256)
+	}
+	sort.Slice(digests, func(i, j int) bool {
+		if digests[i].Path != digests[j].Path {
+			return digests[i].Path < digests[j].Path
 		}
-	} else if len(in.InspectedStagedPaths) > 0 {
-		writeLenStr(h, "legacy_paths")
-		paths := make([]string, 0, len(in.InspectedStagedPaths))
-		for _, p := range in.InspectedStagedPaths {
-			paths = append(paths, normDigestPath(p))
+		return digests[i].DiffSHA256 < digests[j].DiffSHA256
+	})
+	dedupDigests := make([]types.StagedEvidenceDigest, 0, len(digests))
+	for _, sd := range digests {
+		if len(dedupDigests) > 0 && dedupDigests[len(dedupDigests)-1] == sd {
+			continue
 		}
-		sort.Strings(paths)
-		dedupPaths := make([]string, 0, len(paths))
-		for _, p := range paths {
-			if len(dedupPaths) > 0 && dedupPaths[len(dedupPaths)-1] == p {
-				continue
-			}
-			dedupPaths = append(dedupPaths, p)
+		dedupDigests = append(dedupDigests, sd)
+	}
+	uncoveredPaths := make([]string, 0, len(in.InspectedStagedPaths))
+	for _, p := range in.InspectedStagedPaths {
+		norm := normDigestPath(p)
+		if !coveredByDigest[norm] {
+			uncoveredPaths = append(uncoveredPaths, norm)
 		}
-		writeIntLine(h, len(dedupPaths))
-		for _, p := range dedupPaths {
-			writeLenStr(h, p)
+	}
+	sort.Strings(uncoveredPaths)
+	dedupUncovered := make([]string, 0, len(uncoveredPaths))
+	for _, p := range uncoveredPaths {
+		if len(dedupUncovered) > 0 && dedupUncovered[len(dedupUncovered)-1] == p {
+			continue
 		}
-	} else {
-		writeLenStr(h, "none")
-		writeIntLine(h, 0)
+		dedupUncovered = append(dedupUncovered, p)
+	}
+	writeIntLine(h, len(dedupDigests))
+	for _, sd := range dedupDigests {
+		writeLenStr(h, sd.Path)
+		writeLenStr(h, sd.DiffSHA256)
+	}
+	writeIntLine(h, len(dedupUncovered))
+	for _, p := range dedupUncovered {
+		writeLenStr(h, p)
 	}
 
 	// Class 5: VerifiedStage1Citations

@@ -588,23 +588,43 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 		notes = append(notes, priorFailedNotes...)
 
 		// Check any prior requested commands omitted from HostCommandOutputs, plus newly requested commands not already satisfied.
-		missingSeen := map[string]bool{}
-		addMissing := func(cmd string) {
-			nc := normalizeCmd(cmd)
-			if nc == "" || missingSeen[nc] {
-				return
+		// Pick a deterministic canonical representative per normalized command within each request list while retaining prior-round precedence.
+		missingByNorm := map[string]string{}
+		for _, pc := range in.PriorRequestedCommands {
+			nc := normalizeCmd(pc)
+			if nc == "" {
+				continue
 			}
 			if _, ok := hostCmdRan[nc]; ok {
-				return
+				continue
 			}
-			missingSeen[nc] = true
-			missingHostCmds = append(missingHostCmds, strings.TrimSpace(cmd))
+			trimmed := strings.TrimSpace(pc)
+			if cur, exists := missingByNorm[nc]; !exists || trimmed < cur {
+				missingByNorm[nc] = trimmed
+			}
 		}
-		for _, pc := range in.PriorRequestedCommands {
-			addMissing(pc)
-		}
+		newByNorm := map[string]string{}
 		for _, rc := range res.Stage2CodeAndTests.RequestedHostCommands {
-			addMissing(rc)
+			nc := normalizeCmd(rc)
+			if nc == "" {
+				continue
+			}
+			if _, ok := hostCmdRan[nc]; ok {
+				continue
+			}
+			if _, fromPrior := missingByNorm[nc]; fromPrior {
+				continue
+			}
+			trimmed := strings.TrimSpace(rc)
+			if cur, exists := newByNorm[nc]; !exists || trimmed < cur {
+				newByNorm[nc] = trimmed
+			}
+		}
+		for nc, rep := range newByNorm {
+			missingByNorm[nc] = rep
+		}
+		for _, rep := range missingByNorm {
+			missingHostCmds = append(missingHostCmds, rep)
 		}
 		sort.Strings(missingHostCmds)
 		res.Stage2CodeAndTests.RequestedHostCommands = missingHostCmds

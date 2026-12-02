@@ -114,6 +114,25 @@ func TestDecisionEnginePureNonMutatingAndOrderIndependent(t *testing.T) {
 		Result: callerResult,
 	}
 
+	in1.HostCommandOutputs = []types.HostCommandOutput{
+		{Command: "lint", ExitCode: 2, Output: "lint fail"},
+		{Command: "fmt", ExitCode: 1, Output: "fmt fail"},
+		{Command: "go test ./...", ExitCode: 0, Output: "pass"},
+	}
+	in1.Result = callerResult
+
+	// Also test equivalent pending command spellings in RequestedHostCommands (F-002):
+	// reversing ["go test ./...", "go  test ./..."] must pick the same canonical representative.
+	callerResult.Stage2CodeAndTests.RequestedHostCommands = []string{"go vet ./...", "go test ./...", "go  test ./..."}
+	beforeJSON, err = json.Marshal(callerResult)
+	if err != nil {
+		t.Fatalf("marshal before (with equiv cmds): %v", err)
+	}
+
+	resReversedCmds := &types.RoundResult{}
+	*resReversedCmds = *callerResult
+	resReversedCmds.Stage2CodeAndTests.RequestedHostCommands = []string{"go  test ./...", "go test ./...", "go vet ./..."}
+
 	in2 := in1
 	in2.RequiredInspectPaths = []string{"docs/missing.md", "docs/plan.md"}
 	in2.FilteredStagedFiles = []string{"staged_b.go", "staged_a.go"}
@@ -126,6 +145,7 @@ func TestDecisionEnginePureNonMutatingAndOrderIndependent(t *testing.T) {
 		{Command: "fmt", ExitCode: 1, Output: "fmt fail"},
 		{Command: "lint", ExitCode: 2, Output: "lint fail"},
 	}
+	in2.Result = resReversedCmds
 
 	out1 := eng.Evaluate(in1, facts)
 	out2 := eng.Evaluate(in2, facts)
@@ -154,6 +174,47 @@ func TestDecisionEnginePureNonMutatingAndOrderIndependent(t *testing.T) {
 		t.Fatalf("Result.GateNotes not byte-identical across shuffled inputs:\nout1: %#v\nout2: %#v", out1.Result.GateNotes, out2.Result.GateNotes)
 	}
 
+	// Verify equivalent pending command spellings in RequestedHostCommands deduplicate deterministically
+	// AND PriorRequestedCommands retains precedence over new RequestedHostCommands spellings.
+	equivA := &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "A", Status: "IMPLEMENTED", Evidence: "app.go:10"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID", RequestedHostCommands: []string{"go test ./...", "go  test ./..."}},
+	}
+	equivB := &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "A", Status: "IMPLEMENTED", Evidence: "app.go:10"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID", RequestedHostCommands: []string{"go  test ./...", "go test ./..."}},
+	}
+	equivBaseIn := EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		WorkspaceRoot:    "/virtual/repo",
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		InspectedEvidence: []types.FileEvidence{
+			{Path: "app.go", StartLine: 1, EndLine: 25, Source: "read_file", ContentSHA256: "sha-app"},
+		},
+		Result: equivA,
+	}
+	outEquivA := eng.Evaluate(equivBaseIn, facts)
+	equivBaseIn.Result = equivB
+	outEquivB := eng.Evaluate(equivBaseIn, facts)
+	if !slices.Equal(outEquivA.Result.Stage2CodeAndTests.RequestedHostCommands, outEquivB.Result.Stage2CodeAndTests.RequestedHostCommands) ||
+		!slices.Equal(outEquivA.GateNotes, outEquivB.GateNotes) {
+		t.Fatalf("equivalent RequestedHostCommands spellings were order-dependent:\nA cmds=%v notes=%v\nB cmds=%v notes=%v",
+			outEquivA.Result.Stage2CodeAndTests.RequestedHostCommands, outEquivA.GateNotes,
+			outEquivB.Result.Stage2CodeAndTests.RequestedHostCommands, outEquivB.GateNotes)
+	}
+	// PriorRequestedCommands retains precedence over newer spelling in RequestedHostCommands.
+	equivBaseIn.PriorRequestedCommands = []string{"go   test   ./..."}
+	equivBaseIn.Result = equivA
+	outPriorPrec := eng.Evaluate(equivBaseIn, facts)
+	if !slices.Equal(outPriorPrec.Result.Stage2CodeAndTests.RequestedHostCommands, []string{"go   test   ./..."}) {
+		t.Fatalf("expected PriorRequestedCommands spelling precedence, got %v", outPriorPrec.Result.Stage2CodeAndTests.RequestedHostCommands)
+	}
+
 	// Verify option_selection determinism as well (including PolicyVersion, EvidenceDigest, and non-mutation).
 	optRes := &types.RoundResult{
 		Verdict: types.VerdictPass,
@@ -165,6 +226,8 @@ func TestDecisionEnginePureNonMutatingAndOrderIndependent(t *testing.T) {
 		},
 	}
 	optBefore, _ := json.Marshal(optRes)
+	var firstNotes []string
+	var firstDigest string
 	for iter := 0; iter < 5; iter++ {
 		optOut := eng.Evaluate(EvalInput{
 			AuditType:            types.AuditOptionSelection,
@@ -182,9 +245,11 @@ func TestDecisionEnginePureNonMutatingAndOrderIndependent(t *testing.T) {
 			t.Fatalf("option_selection missing PolicyVersion or EvidenceDigest: %+v", optOut)
 		}
 		if iter == 0 {
-			// Compare subsequent runs against first run to detect Go map-iteration non-determinism.
-			firstNotes := optOut.GateNotes
-			_ = firstNotes
+			firstNotes = optOut.GateNotes
+			firstDigest = optOut.EvidenceDigest
+		} else if !slices.Equal(optOut.GateNotes, firstNotes) || optOut.EvidenceDigest != firstDigest {
+			t.Fatalf("option_selection non-deterministic across iterations (iter=%d):\nfirst: %#v (%s)\ncur:   %#v (%s)",
+				iter, firstNotes, firstDigest, optOut.GateNotes, optOut.EvidenceDigest)
 		}
 		optOutAgain := eng.Evaluate(EvalInput{
 			AuditType:            types.AuditOptionSelection,
@@ -401,7 +466,8 @@ func TestEvidenceDigestSensitiveToAllFiveEvidenceClasses(t *testing.T) {
 		t.Fatalf("Class 4 staged DiffSHA256 mutation with identical path and worktree hash did not change EvidenceDigest")
 	}
 
-	// Legacy InspectedStagedPaths fallback (when InspectedStagedDigests is empty) must also be distinct.
+	// Legacy InspectedStagedPaths fallback (when InspectedStagedDigests is empty) AND mixed
+	// uncovered InspectedStagedPaths alongside InspectedStagedDigests must each be distinct.
 	legacyA := base
 	legacyA.InspectedStagedDigests = nil
 	legacyA.InspectedStagedPaths = []string{"app.go"}
@@ -414,6 +480,13 @@ func TestEvidenceDigestSensitiveToAllFiveEvidenceClasses(t *testing.T) {
 	dLegA, dLegB, dLegEmpty := ComputeEvidenceDigest(legacyA), ComputeEvidenceDigest(legacyB), ComputeEvidenceDigest(legacyEmpty)
 	if dLegA == dLegB || dLegA == dLegEmpty || dLegA == baseDigest {
 		t.Fatalf("legacy InspectedStagedPaths fallback failed distinctness: A=%s B=%s empty=%s base=%s", dLegA, dLegB, dLegEmpty, baseDigest)
+	}
+	mixedCovered := base
+	mixedCovered.InspectedStagedPaths = []string{"app.go", "util.go"}
+	mixedUncovered := base
+	mixedUncovered.InspectedStagedPaths = []string{"app.go", "extra_staged.go"}
+	if gotCov, gotUncov := ComputeEvidenceDigest(mixedCovered), ComputeEvidenceDigest(mixedUncovered); gotCov != baseDigest || gotUncov == baseDigest {
+		t.Fatalf("mixed InspectedStagedDigests + InspectedStagedPaths handling failed: covered=%s uncovered=%s base=%s", gotCov, gotUncov, baseDigest)
 	}
 
 	// 5. Mutate Class 5 (VerifiedStage1Citations)
