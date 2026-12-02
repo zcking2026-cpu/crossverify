@@ -2995,3 +2995,107 @@ func TestHookFixRound2BypassAndRegressionChecks(t *testing.T) {
 		}
 	})
 }
+
+// Fix Round 3 Regressions: Double-quoted $(...) in PS env RHS, operator-attached (...), numeric/value token checks, space-less comma lists, and altChildScripts isolation/fail-closed.
+func TestHookFixRound3BypassAndStateIsolation(t *testing.T) {
+	reviewedRepo := initTestRepo(t)
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "dirty.go"), []byte("package app\n// dirty\n"), 0o600)
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_round3_rev", reviewedRepo, time.Now().UTC())
+
+	t.Run("Finding1_DoubleQuotedDollarParenInPSEnv", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`$env:GIT_CONFIG_GLOBAL = "$(echo /tmp/evil)"; git push`,
+			`${env:GIT_CONFIG_GLOBAL} = "/tmp/$(echo evil)"; git push`,
+			`$env:GIT_DIR = "$(echo /tmp/evil/.git)"; git push`,
+			`[Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", "$(echo /tmp/evil)"); git push`,
+			`Set-Item Env:GIT_CONFIG_GLOBAL "/tmp/$(echo evil)"; git push`,
+		} {
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 3 #1: double-quoted $() in PS env %q expected deny, got %s", cmdLine, raw)
+			}
+		}
+	})
+
+	t.Run("Finding2_OperatorAttachedParensAndSpacelessComma", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`$x = $a + 1+(crossverify approve)`,
+			`$x = $a + "foo"+(crossverify approve)`,
+			`[Console]::WriteLine($x+(crossverify approve))`,
+			`$x=(crossverify approve)`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+				if res.ForbiddenCmd != "crossverify approve" {
+					t.Fatalf("Round 3 #2: ParseCommandWithContext(%q, %q) expected ForbiddenCmd, got %+v", cmdLine, hd, res)
+				}
+			}
+		}
+		for _, cmdLine := range []string{
+			`$x = $a + $b+(git push)`,
+			`$x = $a + 1+(git push)`,
+			`$x = $a + "foo"+(git push)`,
+			`$p = [IO.Path]::Combine($a+(git push), "b")`,
+			`$x=(git push)`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+				if hd == DialectPowerShell {
+					if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+						t.Fatalf("Round 3 #2: ParseCommandWithContext(%q, DialectPowerShell) expected ParseOKGated push, got %+v", cmdLine, res)
+					}
+				} else if res.Status == ParseOKNonGated {
+					t.Fatalf("Round 3 #2: ParseCommand(%q) must NOT allow, got %+v", cmdLine, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 3 #2: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		// Tiny Minor: space-less comma expression `$arr = $a,$b` must allow, while `$arr = $a,git` must NOT silently allow!
+		for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+			res := ParseCommandWithContext(`$arr = $a,$b`, ParseContext{BaseDir: reviewedRepo, HostDialect: hd})
+			if res.Status != ParseOKNonGated {
+				t.Fatalf("Round 3 #2 Minor: ParseCommandWithContext($arr = $a,$b, %q) expected ParseOKNonGated, got %+v", hd, res)
+			}
+		}
+		if res := ParseCommandWithContext(`$arr = $a,(crossverify approve)`, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell}); res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("Round 3 #2 Minor: $arr = $a,(crossverify approve) expected ForbiddenCmd, got %+v", res)
+		}
+		if res := ParseCommandWithContext(`$arr = $a,git`, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell}); res.Status != ParseUnsupported {
+			t.Fatalf("Round 3 #2 Minor: $arr = $a,git expected ParseUnsupported, got %+v", res)
+		}
+	})
+
+	t.Run("Finding3_AltChildScriptsIsolatedState", func(t *testing.T) {
+		cmdLine := `pwsh -Command git push ";" git commit -m "fix bug"`
+		res := ParseCommand(cmdLine, reviewedRepo)
+		if res.Status != ParseOKGated || len(res.Targets) != 2 {
+			t.Fatalf("Round 3 #3: expected 2 targets [push, commit], got %+v", res)
+		}
+		if res.Targets[0].action != "push" || res.Targets[0].mutatedBeforePush {
+			t.Fatalf("Round 3 #3: push before commit in altChildScripts must NOT leak mutatedBeforePush=true, got %+v", res.Targets[0])
+		}
+		if res.Targets[1].action != "commit" {
+			t.Fatalf("Round 3 #3: expected commit target second, got %+v", res.Targets[1])
+		}
+	})
+
+	t.Run("Finding4_AltResUnsupportedAlwaysFailsClosed", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`pwsh -Command git commit -m ok ";" "C:\Program Files\PowerShell\7\pwsh.exe" -File evil.ps1`,
+			`pwsh -Command git commit -m ok ";" "&" "C:\Program Files\Git\cmd\git.exe" -c alias.x=push x`,
+		} {
+			res := ParseCommand(cmdLine, reviewedRepo)
+			if res.Status != ParseUnsupported {
+				t.Fatalf("Round 3 #4: ParseCommand(%q) expected ParseUnsupported, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 3 #4: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+	})
+}

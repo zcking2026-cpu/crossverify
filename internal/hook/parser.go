@@ -840,6 +840,7 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 	var quote byte
 
 	tokStart := 0
+	elemStart := 0
 	hasToken := false
 	tokQuoted := false
 	tokExpand := false
@@ -856,12 +857,17 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 	var elemCmdSubs []cmdSubst
 	sawComma := false
 
-	flushElem := func() {
+	flushElem := func(endIdx int) {
 		if !elemHas && elemCur.Len() == 0 && !elemQuoted {
 			return
 		}
+		rawElem := ""
+		if elemStart >= 0 && elemStart <= endIdx && endIdx <= len(seg) {
+			rawElem = strings.TrimSpace(seg[elemStart:endIdx])
+		}
 		commaElems = append(commaElems, shellToken{
 			val:          elemCur.String(),
+			raw:          rawElem,
 			quoted:       elemQuoted,
 			hasExpand:    elemExpand,
 			hasPctExpand: elemPctExpand,
@@ -882,7 +888,7 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			return
 		}
 		if sawComma {
-			flushElem()
+			flushElem(endIdx)
 		}
 		val := cur.String()
 		if dialect == DialectCmd {
@@ -1121,6 +1127,9 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 		}
 		if !hasToken {
 			tokStart = i
+			elemStart = i
+		} else if !elemHas && !elemQuoted {
+			elemStart = i
 		}
 		if (dialect == DialectPowerShell || autoCompat) && cur.Len() == 0 && !tokQuoted && (ch == '&' || ch == '.') {
 			var nxt byte
@@ -1139,7 +1148,8 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 		}
 		if (dialect == DialectPowerShell || autoCompat) && ch == ',' {
 			sawComma = true
-			flushElem()
+			flushElem(i)
+			elemStart = i + 1
 			cur.WriteByte(ch)
 			hasToken = true
 			continue
@@ -1261,29 +1271,41 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			if c != DenialNone {
 				return nil, c, msg
 			}
-			// Scan command substitutions / expansions inside POSIX array literals or PowerShell calls.
 			inner := seg[i+1 : endIdx]
-			needSubScan := (dialect == DialectPOSIX || dialect == DialectPowerShell) &&
-				(strings.ContainsRune(inner, '$') ||
-					(dialect == DialectPOSIX && strings.ContainsRune(inner, '`')) ||
-					(dialect == DialectPowerShell && strings.ContainsRune(inner, '(')))
-			if needSubScan {
-				if subToks, sc, smsg := tokenizeSegmentForDialect(inner, dialect, autoCompat); sc == DenialNone {
-					isAssignParen := strings.ContainsRune(cur.String(), '=')
-					for _, st := range subToks {
-						if st.hasExpand && isAssignParen {
-							tokExpand = true
-							elemExpand = true
+			prevByte := seg[i-1]
+			isCallArgList := isIdentContByte(prevByte) || prevByte == ']'
+			if dialect == DialectPowerShell && !isCallArgList {
+				cs := cmdSubst{body: inner}
+				tokCmdSub = true
+				tokExpand = true
+				tokCmdSubs = append(tokCmdSubs, cs)
+				elemCmdSub = true
+				elemExpand = true
+				elemCmdSubs = append(elemCmdSubs, cs)
+			} else {
+				// Scan command substitutions / expansions inside POSIX array literals or PowerShell .NET/method calls.
+				needSubScan := (dialect == DialectPOSIX || dialect == DialectPowerShell) &&
+					(strings.ContainsRune(inner, '$') ||
+						(dialect == DialectPOSIX && strings.ContainsRune(inner, '`')) ||
+						(dialect == DialectPowerShell && strings.ContainsRune(inner, '(')))
+				if needSubScan {
+					if subToks, sc, smsg := tokenizeSegmentForDialect(inner, dialect, autoCompat); sc == DenialNone {
+						isAssignParen := strings.ContainsRune(cur.String(), '=')
+						for _, st := range subToks {
+							if st.hasExpand && isAssignParen {
+								tokExpand = true
+								elemExpand = true
+							}
+							if st.hasCmdSub {
+								tokCmdSub = true
+								tokCmdSubs = append(tokCmdSubs, st.cmdSubs...)
+								elemCmdSub = true
+								elemCmdSubs = append(elemCmdSubs, st.cmdSubs...)
+							}
 						}
-						if st.hasCmdSub {
-							tokCmdSub = true
-							tokCmdSubs = append(tokCmdSubs, st.cmdSubs...)
-							elemCmdSub = true
-							elemCmdSubs = append(elemCmdSubs, st.cmdSubs...)
-						}
+					} else {
+						return nil, sc, smsg
 					}
-				} else {
-					return nil, sc, smsg
 				}
 			}
 			writeStrBoth(seg[i : endIdx+1])
@@ -3056,7 +3078,7 @@ func isStaticPowerShellEnvRHS(rawVal string) (string, bool) {
 				i++
 				continue
 			}
-			if ch == '$' && isDollarVarStart(s, i) {
+			if ch == '$' && (isDollarVarStart(s, i) || (i+1 < len(s) && s[i+1] == '(')) {
 				return "", false
 			}
 			if ch == '"' {
@@ -4207,30 +4229,314 @@ func isPSNumberLiteral(s string) bool {
 			return false
 		}
 	}
-	return s[0] >= '0' && s[0] <= '9'
+	if len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		hex := s[2:]
+		for i := 0; i < len(hex); i++ {
+			c := hex[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	sawDigit := false
+	sawDot := false
+	sawExp := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			sawDigit = true
+			continue
+		}
+		if c == '.' && !sawDot && !sawExp {
+			sawDot = true
+			continue
+		}
+		if (c == 'e' || c == 'E') && sawDigit && !sawExp {
+			sawExp = true
+			if i+1 < len(s) && (s[i+1] == '+' || s[i+1] == '-') {
+				i++
+			}
+			sawDigit = false
+			continue
+		}
+		return false
+	}
+	return sawDigit
 }
 
-func isSafePSValueToken(t shellToken) bool {
+func isSafePSQuotedLiteral(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) < 2 {
+		return false
+	}
+	if s[0] == '\'' {
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				return i == len(s)-1
+			}
+		}
+		return false
+	}
+	if s[0] == '"' {
+		for i := 1; i < len(s); i++ {
+			if s[i] == '`' {
+				if i+1 >= len(s) {
+					return false
+				}
+				i++
+				continue
+			}
+			if s[i] == '"' && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
+			if s[i] == '$' && i+1 < len(s) && s[i+1] == '(' {
+				return false
+			}
+			if s[i] == '"' {
+				return i == len(s)-1
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func isSafePSVarName(v string) bool {
+	if len(v) < 2 || v[0] != '$' {
+		return false
+	}
+	if v[1] == '{' {
+		if v[len(v)-1] != '}' || len(v) < 4 {
+			return false
+		}
+		inner := v[2 : len(v)-1]
+		return !strings.ContainsAny(inner, "$(){};&|<>\"'`+-*/%")
+	}
+	rest := v[1:]
+	if colon := strings.IndexByte(rest, ':'); colon > 0 {
+		scope := strings.ToLower(rest[:colon])
+		if scope != "env" && scope != "global" && scope != "script" && scope != "local" && scope != "private" {
+			return false
+		}
+		rest = rest[colon+1:]
+		if rest == "" {
+			return false
+		}
+	}
+	for i := 0; i < len(rest); i++ {
+		if !isIdentContByte(rest[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeStaticDotNetCall(t shellToken, allowAlreadyScannedCmdSub bool) bool {
+	if t.hasExpand || ((t.hasCmdSub || len(t.cmdSubs) > 0) && !allowAlreadyScannedCmdSub) {
+		return false
+	}
+	v := strings.TrimSpace(t.val)
+	if !strings.HasPrefix(v, "[") || !strings.HasSuffix(v, ")") {
+		return false
+	}
+	sep := strings.Index(v, "::")
+	if sep < 3 || v[sep-1] != ']' {
+		return false
+	}
+	typePart := v[1 : sep-1]
+	if typePart == "" || strings.ContainsAny(typePart, "$();&|<>\"'`") {
+		return false
+	}
+	afterSep := v[sep+2:]
+	paren := strings.IndexByte(afterSep, '(')
+	if paren <= 0 {
+		return false
+	}
+	methodName := afterSep[:paren]
+	if !isIdentStartByte(methodName[0]) {
+		return false
+	}
+	for i := 1; i < len(methodName); i++ {
+		if !isIdentContByte(methodName[i]) {
+			return false
+		}
+	}
+	closeIdx, code, _ := consumeBalancedParen(afterSep, paren, DialectPowerShell)
+	return code == DenialNone && closeIdx == len(afterSep)-1
+}
+
+func isSafePSCompositeToken(raw string, allowScannedParen bool) bool {
+	s := strings.TrimSpace(strings.TrimSuffix(raw, ","))
+	if s == "" || !allowScannedParen {
+		return false
+	}
+	var parts []string
+	start := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if quote == '\'' {
+				if ch == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				if ch == '\'' {
+					quote = 0
+				}
+				continue
+			}
+			if ch == '`' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == '"' && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
+			if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+				endIdx, c, _ := consumeBalancedParen(s, i+1, DialectPowerShell)
+				if c != DenialNone {
+					return false
+				}
+				i = endIdx
+				continue
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if (ch == '$' || ch == '@') && i+1 < len(s) && s[i+1] == '(' {
+			endIdx, c, _ := consumeBalancedParen(s, i+1, DialectPowerShell)
+			if c != DenialNone {
+				return false
+			}
+			i = endIdx
+			continue
+		}
+		if ch == '(' {
+			endIdx, c, _ := consumeBalancedParen(s, i, DialectPowerShell)
+			if c != DenialNone {
+				return false
+			}
+			i = endIdx
+			continue
+		}
+		if ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' {
+			if i == start {
+				return false
+			}
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	if quote != 0 || start >= len(s) || len(parts) == 0 {
+		return false
+	}
+	parts = append(parts, s[start:])
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if strings.HasPrefix(p, "$(") || strings.HasPrefix(p, "@(") || strings.HasPrefix(p, "(") {
+			openIdx := strings.IndexByte(p, '(')
+			endIdx, c, _ := consumeBalancedParen(p, openIdx, DialectPowerShell)
+			if c != DenialNone || endIdx != len(p)-1 {
+				return false
+			}
+			continue
+		}
+		if p[0] == '\'' || p[0] == '"' {
+			if !isSafePSQuotedLiteral(p) {
+				return false
+			}
+			continue
+		}
+		if !isSafePSVarName(p) && !isPSNumberLiteral(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafePSValueToken(t shellToken, allowAlreadyScannedCmdSub bool) bool {
 	if t.isBlock {
+		return false
+	}
+	if (t.hasCmdSub || len(t.cmdSubs) > 0) && !allowAlreadyScannedCmdSub {
 		return false
 	}
 	if !t.leadQuoted() && (t.val == "&" || t.val == "." || t.val == "|") {
 		return false
 	}
+	if len(t.commaElems) > 0 {
+		nonEmpty := 0
+		for _, ce := range t.commaElems {
+			if ce.val == "" && !ce.quoted {
+				continue
+			}
+			nonEmpty++
+			if !isSafePSValueToken(ce, allowAlreadyScannedCmdSub) {
+				return false
+			}
+		}
+		return nonEmpty > 0
+	}
+	if t.isParenExpr {
+		return !strings.HasPrefix(t.val, "(") || allowAlreadyScannedCmdSub
+	}
+	if t.leadQuoted() {
+		rawCheck := strings.TrimSuffix(strings.TrimSpace(t.raw), ",")
+		if rawCheck != "" {
+			if isSafePSQuotedLiteral(rawCheck) {
+				return true
+			}
+			return allowAlreadyScannedCmdSub && isSafePSCompositeToken(rawCheck, true)
+		}
+		return !strings.ContainsAny(t.val, "+()$`;|&")
+	}
 	v := strings.TrimSuffix(t.val, ",")
-	if t.leadQuoted() || t.isParenExpr {
+	if strings.ContainsAny(v, "+*/%&|;<>{}") && !isSafeStaticDotNetCall(t, allowAlreadyScannedCmdSub) {
+		if allowAlreadyScannedCmdSub && t.raw != "" {
+			return isSafePSCompositeToken(t.raw, true)
+		}
+		return false
+	}
+	if isSafePSVarName(v) || isPSNumberLiteral(v) || isSafeStaticDotNetCall(t, allowAlreadyScannedCmdSub) {
 		return true
 	}
-	if strings.HasPrefix(v, "$") || strings.HasPrefix(v, "@(") || strings.HasPrefix(v, "@{") || isPSNumberLiteral(v) {
-		return true
-	}
-	if strings.HasPrefix(v, "[") && strings.Contains(v, "::") && !t.hasExpand {
-		return true
-	}
-	return false
+	return allowAlreadyScannedCmdSub && t.raw != "" && isSafePSCompositeToken(t.raw, true)
 }
 
-func isSafePowerShellExprRHS(toks []shellToken) bool {
+func allCmdSubsCoveredByParent(parentToks, rhsToks []shellToken) bool {
+	covered := make(map[string]bool)
+	for _, pt := range parentToks {
+		for _, cs := range pt.cmdSubs {
+			covered[cs.body] = true
+		}
+	}
+	for _, rt := range rhsToks {
+		for _, cs := range rt.cmdSubs {
+			if !covered[cs.body] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSafePowerShellExprRHS(toks []shellToken, allowAlreadyScannedCmdSub bool) bool {
 	if len(toks) == 0 {
 		return true
 	}
@@ -4247,10 +4553,10 @@ func isSafePowerShellExprRHS(toks []shellToken) bool {
 			if !t.leadQuoted() && (low == "-not" || low == "-bnot" || t.val == "!") {
 				continue
 			}
-			if !isSafePSValueToken(t) {
+			if !isSafePSValueToken(t, allowAlreadyScannedCmdSub) {
 				return false
 			}
-			if len(t.commaElems) > 0 || strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",") {
+			if strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",") {
 				expectOperand = true
 			} else {
 				expectOperand = false
@@ -4322,7 +4628,8 @@ func isPowerShellScalarAssign(tokens []shellToken) (rhsStart string, isScalarLit
 	if code != DenialNone {
 		return rhsStr, false, true
 	}
-	return rhsStr, isSafePowerShellExprRHS(rhsToks), true
+	covered := allCmdSubsCoveredByParent(tokens, rhsToks)
+	return rhsStr, isSafePowerShellExprRHS(rhsToks, covered), true
 }
 
 func checkAliasConfigOverride(kv string) bool {
@@ -4362,6 +4669,22 @@ func segEnvHasDynamicGitEnv(segEnv map[string]trackedEnvValue, caseInsensitive b
 		}
 	}
 	return ""
+}
+
+func cloneBranchHints(src map[string]branchHintState) map[string]branchHintState {
+	dst := make(map[string]branchHintState, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 const maxSubstDepth = 16
@@ -4757,17 +5080,39 @@ func parseCommandRecursive(
 				continue
 			}
 			passPipe := pipedInto && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start"
-			runChild := func(script string) ParseResult {
-				return parseCommandRecursive(
+			variants := make([]string, 0, 1+len(w.altChildScripts))
+			variants = append(variants, w.childScript)
+			variants = append(variants, w.altChildScripts...)
+
+			baseHints := cloneBranchHints(sessionBranchHints)
+			baseUnknownBranch := *unknownBranchTainted
+			baseMutated := cloneBoolMap(mutatedRepos)
+			baseUnknownMutated := *unknownRepoMutated
+
+			mergedHints := cloneBranchHints(baseHints)
+			mergedUnknownBranch := baseUnknownBranch
+			mergedMutated := cloneBoolMap(baseMutated)
+			mergedUnknownMutated := baseUnknownMutated
+
+			var combinedTargets []commitTarget
+			var firstUnsupported *ParseResult
+
+			for _, script := range variants {
+				vHints := cloneBranchHints(baseHints)
+				vUnknownBranch := baseUnknownBranch
+				vMutated := cloneBoolMap(baseMutated)
+				vUnknownMutated := baseUnknownMutated
+
+				vRes := parseCommandRecursive(
 					script,
 					w.childDir,
 					w.childIndex,
 					w.childGitDir,
 					w.childWorkTree,
-					sessionBranchHints,
-					unknownBranchTainted,
-					mutatedRepos,
-					unknownRepoMutated,
+					vHints,
+					&vUnknownBranch,
+					vMutated,
+					&vUnknownMutated,
 					repoKeyCache,
 					w.childEnv,
 					w.childIgnoreEnv,
@@ -4779,22 +5124,18 @@ func parseCommandRecursive(
 					passPipe,
 					w.childCmdDelayed,
 				)
-			}
-			childRes := runChild(w.childScript)
-			if childRes.ForbiddenCmd != "" {
-				return childRes
-			}
-			var combinedTargets []commitTarget
-			if childRes.Status == ParseOKGated {
-				combinedTargets = append(combinedTargets, childRes.Targets...)
-			}
-			for _, altScript := range w.altChildScripts {
-				altRes := runChild(altScript)
-				if altRes.ForbiddenCmd != "" {
-					return altRes
+				if vRes.ForbiddenCmd != "" {
+					return vRes
 				}
-				if altRes.Status == ParseOKGated {
-					for _, at := range altRes.Targets {
+				if vRes.Status == ParseUnsupported {
+					if firstUnsupported == nil {
+						u := vRes
+						firstUnsupported = &u
+					}
+					continue
+				}
+				if vRes.Status == ParseOKGated {
+					for _, at := range vRes.Targets {
 						merged := false
 						for idx := range combinedTargets {
 							ct := &combinedTargets[idx]
@@ -4816,12 +5157,44 @@ func parseCommandRecursive(
 							combinedTargets = append(combinedTargets, at)
 						}
 					}
-				} else if altRes.Status == ParseUnsupported && childRes.Status != ParseUnsupported && len(combinedTargets) == 0 {
-					childRes = altRes
+				}
+				mergedUnknownBranch = mergedUnknownBranch || vUnknownBranch
+				mergedUnknownMutated = mergedUnknownMutated || vUnknownMutated
+				for k, v := range vMutated {
+					if v {
+						mergedMutated[k] = true
+					}
+				}
+				for k, v := range vHints {
+					baseVal, hadBase := baseHints[k]
+					if hadBase && v == baseVal {
+						continue
+					}
+					if prev, exists := mergedHints[k]; exists && (!hadBase || prev != baseVal) && prev != v {
+						mergedHints[k] = branchHintState{detached: true}
+					} else {
+						mergedHints[k] = v
+					}
 				}
 			}
-			if childRes.Status == ParseUnsupported {
-				return childRes
+
+			for k := range sessionBranchHints {
+				delete(sessionBranchHints, k)
+			}
+			for k, v := range mergedHints {
+				sessionBranchHints[k] = v
+			}
+			*unknownBranchTainted = mergedUnknownBranch
+			for k := range mutatedRepos {
+				delete(mutatedRepos, k)
+			}
+			for k, v := range mergedMutated {
+				mutatedRepos[k] = v
+			}
+			*unknownRepoMutated = mergedUnknownMutated
+
+			if firstUnsupported != nil {
+				return *firstUnsupported
 			}
 			targets = append(targets, combinedTargets...)
 			popSubshells()
