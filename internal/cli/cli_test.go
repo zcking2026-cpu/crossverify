@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -714,5 +715,227 @@ func TestCLIApprovePrefersCanonicalWorkspacePathOverRelativeRequest(t *testing.T
 	}
 	if ok, _ := hook.CheckWorkspacePass(sessDir, repoB, time.Now().UTC()); ok {
 		t.Fatalf("expected CheckWorkspacePass(repoB) == false")
+	}
+}
+
+func TestCLIOverrideInitCreateRotateAndRevoke(t *testing.T) {
+	sessDir := t.TempDir()
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+
+	prevAuthHook := overrideAuthPathHook
+	overrideAuthPathHook = func() (string, error) { return authPath, nil }
+	t.Cleanup(func() { overrideAuthPathHook = prevAuthHook })
+
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "T")
+	runGit("config", "user.email", "t@e.com")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Base() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGit("add", "app.go")
+	runGit("commit", "-m", "init")
+	runGit("checkout", "-b", "feat")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Feat() {}\n"), 0o600); err != nil {
+		t.Fatalf("write feat app.go: %v", err)
+	}
+	runGit("add", "app.go")
+	runGit("commit", "-m", "feat commit")
+	featSHA := runGit("rev-parse", "HEAD")
+	featTree := runGit("rev-parse", "HEAD^{tree}")
+	runGit("tag", "-a", "v1.0", "-m", "release v1.0")
+
+	var out, errOut bytes.Buffer
+
+	// 0. Usage documents override commands.
+	if code := Run(context.Background(), []string{"--help"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("--help failed: %d", code)
+	}
+	for _, want := range []string{"override init", "override --action", "override revoke"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("--help missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// 1. Non-TTY rejected for init, create, revoke.
+	for _, args := range [][]string{
+		{"override", "init"},
+		{"override", "--action", "commit", "--reason", "hotfix", "--workspace", repo},
+		{"override", "revoke", "--id", "ovr_0123456789abcdef"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := Run(context.Background(), args, strings.NewReader("secret1234\nsecret1234\n"), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "TTY") {
+			t.Fatalf("non-TTY %v expected TTY failure, got code=%d out=%q err=%q", args, code, out.String(), errOut.String())
+		}
+	}
+
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	// 2. Uninitialized override_auth.json fails closed on create.
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "--action", "commit", "--reason", "hotfix", "--workspace", repo}, strings.NewReader("secret1234\nOVERRIDE\n"), &out, &errOut); code == 0 {
+		t.Fatalf("create before init expected non-zero, got 0 out=%q", out.String())
+	}
+
+	// 3. Reject passing passphrase via flag on init; reject mismatch; init succeeds cleanly.
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "init", "--passphrase", "secret1234"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatalf("init with --passphrase flag must fail")
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "init"}, strings.NewReader("secret1234\ndifferent1234\n"), &out, &errOut); code == 0 {
+		t.Fatalf("init with mismatched passphrases must fail")
+	}
+
+	const pass1 = "human-override-pass-1"
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "init"}, strings.NewReader(pass1+"\n"+pass1+"\n"), &out, &errOut); code != 0 {
+		t.Fatalf("override init failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if strings.Contains(out.String(), pass1) {
+		t.Fatalf("override init must not echo passphrase")
+	}
+
+	// Second init without --rotate refuses overwrite.
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "init"}, strings.NewReader(pass1+"\n"+pass1+"\n"), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "--rotate") {
+		t.Fatalf("second init expected --rotate error, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// 4. Flag/validation errors on override create.
+	badArgs := [][]string{
+		{"override", "--action", "all", "--reason", "r", "--workspace", repo},
+		{"override", "--action", "commit", "--reason", "   ", "--workspace", repo},
+		{"override", "--action", "commit", "--reason", "r", "--workspace", repo, "--ttl", "61m"},
+		{"override", "--action", "commit", "--reason", "r", "--workspace", repo, "--ttl", "0s"},
+		{"override", "--action", "commit", "--reason", "r", "--workspace", repo, "--ref", "HEAD"},
+		{"override", "--action", "commit", "--reason", "r", "--workspace", t.TempDir()},
+		{"override", "--action", "push", "--reason", "r", "--workspace", repo, "--ref", "refs/heads/does-not-exist"},
+	}
+	for _, args := range badArgs {
+		out.Reset()
+		errOut.Reset()
+		if code := Run(context.Background(), args, strings.NewReader(pass1+"\nOVERRIDE\n"), &out, &errOut); code == 0 {
+			t.Fatalf("expected failure for %v, got code=0 out=%q", args, out.String())
+		}
+	}
+
+	// Wrong passphrase & wrong confirmation fail closed.
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "--action", "commit", "--reason", "hotfix", "--workspace", repo}, strings.NewReader("wrong-pass-1\nOVERRIDE\n"), &out, &errOut); code == 0 {
+		t.Fatalf("wrong passphrase must fail")
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "--action", "commit", "--reason", "hotfix", "--workspace", repo}, strings.NewReader(pass1+"\nYES\n"), &out, &errOut); code == 0 {
+		t.Fatalf("non-OVERRIDE confirmation must fail")
+	}
+
+	// 5. Commit override using readSecretHook + staged file snapshot.
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc StagedOverride() {}\n"), 0o600); err != nil {
+		t.Fatalf("write staged app.go: %v", err)
+	}
+	runGit("add", "app.go")
+	prevSecretHook := readSecretHook
+	readSecretHook = func(prompt string, _ io.Reader, _ io.Writer) (string, error) {
+		return pass1, nil
+	}
+	t.Cleanup(func() { readSecretHook = prevSecretHook })
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "--action", "commit", "--reason", "urgent commit", "--workspace", repo}, strings.NewReader("OVERRIDE\n"), &out, &errOut); code != 0 {
+		t.Fatalf("override commit failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	readSecretHook = prevSecretHook
+	if !strings.Contains(out.String(), "CROSSVERIFY_OVERRIDE_TOKEN=ovr_") {
+		t.Fatalf("expected CROSSVERIFY_OVERRIDE_TOKEN output, got %q", out.String())
+	}
+	var commitTok string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN=") {
+			commitTok = strings.TrimSpace(strings.TrimPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN="))
+			break
+		}
+	}
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	commitRec, err := store.VerifyHumanOverrideToken(commitTok, authPath, time.Now().UTC())
+	if err != nil || commitRec.Action != "commit" || commitRec.CommitBinding == nil || commitRec.CommitBinding.FileHashes["app.go"] == "" {
+		t.Fatalf("VerifyHumanOverrideToken(commitTok) failed: rec=%+v err=%v", commitRec, err)
+	}
+
+	// 6. Push override with explicit branch + annotated tag refs (multi-line stdin without readSecretHook).
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "--action", "push", "--reason", "ship feat and tag", "--workspace", repo, "--ref", "feat", "--ref", "v1.0", "--ttl", "30m"}, strings.NewReader(pass1+"\nOVERRIDE\n"), &out, &errOut); code != 0 {
+		t.Fatalf("override push failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "refs/heads/feat") || !strings.Contains(out.String(), "refs/tags/v1.0") || !strings.Contains(out.String(), featSHA) || !strings.Contains(out.String(), featTree) {
+		t.Fatalf("push summary missing ref/commit/tree details:\n%s", out.String())
+	}
+	var pushTok string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN=") {
+			pushTok = strings.TrimSpace(strings.TrimPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN="))
+			break
+		}
+	}
+	pushRec, err := store.VerifyHumanOverrideToken(pushTok, authPath, time.Now().UTC())
+	if err != nil || pushRec.Action != "push" || len(pushRec.AuthorizedRefs) != 2 {
+		t.Fatalf("VerifyHumanOverrideToken(pushTok) failed: rec=%+v err=%v", pushRec, err)
+	}
+	if pushRec.AuthorizedRefs[0].Ref != "refs/heads/feat" || pushRec.AuthorizedRefs[0].CommitSHA != featSHA || pushRec.AuthorizedRefs[0].TreeSHA != featTree {
+		t.Fatalf("unexpected feat ref snapshot: %+v", pushRec.AuthorizedRefs[0])
+	}
+	if pushRec.AuthorizedRefs[1].Ref != "refs/tags/v1.0" || pushRec.AuthorizedRefs[1].CommitSHA != featSHA || pushRec.AuthorizedRefs[1].TreeSHA != featTree {
+		t.Fatalf("unexpected v1.0 tag ref snapshot (must peel annotated tag to commit/tree): %+v", pushRec.AuthorizedRefs[1])
+	}
+
+	// 7. Revoke fails on wrong passphrase, succeeds on right passphrase, and invalidates token.
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "revoke", "--id", pushRec.OverrideID}, strings.NewReader("wrong-pass\n"), &out, &errOut); code == 0 {
+		t.Fatalf("revoke with wrong passphrase must fail")
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "revoke", "--id", pushRec.OverrideID}, strings.NewReader(pass1+"\n"), &out, &errOut); code != 0 {
+		t.Fatalf("override revoke failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if _, err := store.VerifyHumanOverrideToken(pushTok, authPath, time.Now().UTC()); !errors.Is(err, session.ErrOverrideRevoked) {
+		t.Fatalf("revoked token expected ErrOverrideRevoked, got %v", err)
+	}
+
+	// 8. Rotate passphrase invalidates prior commit token (ErrOverrideAuthMismatch).
+	const pass2 = "human-override-pass-2"
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"override", "init", "--rotate"}, strings.NewReader(pass1+"\n"+pass2+"\n"+pass2+"\n"), &out, &errOut); code != 0 {
+		t.Fatalf("override init --rotate failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if _, err := store.VerifyHumanOverrideToken(commitTok, authPath, time.Now().UTC()); !errors.Is(err, session.ErrOverrideAuthMismatch) {
+		t.Fatalf("token after auth rotation expected ErrOverrideAuthMismatch, got %v", err)
 	}
 }

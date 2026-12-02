@@ -168,6 +168,12 @@ func hostDialectFromToolName(toolName string) ShellDialect {
 
 // RunPreTool handles PreToolUse hook payloads from Antigravity, Codex, and Claude Code.
 func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) int {
+	return RunPreToolWithOverrideAuth(stdin, stdout, stderr, sessionsDir, "")
+}
+
+// RunPreToolWithOverrideAuth handles PreToolUse hook payloads using an explicit overrideAuthPath
+// (empty overrideAuthPath resolves the OS-homed DefaultOverrideAuthPath in production).
+func RunPreToolWithOverrideAuth(stdin io.Reader, stdout, stderr io.Writer, sessionsDir, overrideAuthPath string) int {
 	raw, err := io.ReadAll(io.LimitReader(stdin, 2*1024*1024))
 	if err != nil {
 		return 0
@@ -204,7 +210,7 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 	})
 
 	// Unconditionally block agents from self-approving or self-overriding via `crossverify approve` / `crossverify override`
-	// (even through shell wrappers or CROSSVERIFY_SKIP_HOOK=1).
+	// (even through shell wrappers).
 	if parseRes.ForbiddenCmd != "" {
 		if strings.Contains(strings.ToLower(parseRes.ForbiddenCmd), "override") {
 			return reply(false, "CrossVerify policy: 'crossverify override' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve or self-override audits.")
@@ -230,12 +236,9 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 
 	strictMode := isStrictCommitGateMode()
 	now := time.Now().UTC()
-	auth := NewAuthorizer(sessionsDir)
+	auth := NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath)
 
 	for _, tgt := range parseRes.Targets {
-		if tgt.skipHook {
-			continue
-		}
 		action := DeliveryAction(tgt.action)
 		if action == DeliveryPush && tgt.mutatedBeforePush {
 			return reply(false, "CrossVerify push gate: chained ref-changing Git commands cannot be verified before execution because they modify target commits mid-chain. Run git push in a separate command after the ref changes complete and are audited.")
@@ -272,15 +275,17 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 		}
 
 		dec := auth.AuthorizeDelivery(DeliveryRequest{
-			Action:        action,
-			WorkDir:       tgt.workDir,
-			GitDir:        tgt.gitDir,
-			WorkTree:      tgt.workTree,
-			IndexFile:     tgt.indexFile,
-			TargetRefs:    resolved.TargetRefs,
-			DeleteOnly:    resolved.DeleteOnly,
-			PartialCommit: tgt.partialPathspecs,
-			Now:           now,
+			Action:         action,
+			WorkDir:        tgt.workDir,
+			GitDir:         tgt.gitDir,
+			WorkTree:       tgt.workTree,
+			IndexFile:      tgt.indexFile,
+			TargetRefs:     resolved.TargetRefs,
+			TargetRefSpecs: resolved.TargetRefSpecs,
+			DeleteOnly:     resolved.DeleteOnly,
+			PartialCommit:  tgt.partialPathspecs,
+			OverrideToken:  tgt.overrideToken,
+			Now:            now,
 		})
 		if !dec.Allowed {
 			return reply(false, dec.Reason)
@@ -292,10 +297,13 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 // RunGitPreCommit implements a universal Git pre-commit hook check (exit 0 allow, exit 1 block).
 // Preserves verbatim active GIT_INDEX_FILE, GIT_DIR, and GIT_WORK_TREE passed by Git.
 func RunGitPreCommit(workspaceDir string, stdout, stderr io.Writer, sessionsDir string) int {
+	return RunGitPreCommitWithOverrideAuth(workspaceDir, stdout, stderr, sessionsDir, "")
+}
+
+// RunGitPreCommitWithOverrideAuth enforces the commit gate using an explicit overrideAuthPath
+// (empty overrideAuthPath resolves the OS-homed DefaultOverrideAuthPath in production).
+func RunGitPreCommitWithOverrideAuth(workspaceDir string, stdout, stderr io.Writer, sessionsDir, overrideAuthPath string) int {
 	_ = stdout
-	if strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1" {
-		return 0
-	}
 	if strings.TrimSpace(workspaceDir) == "" {
 		wd, err := os.Getwd()
 		if err != nil || strings.TrimSpace(wd) == "" {
@@ -323,13 +331,14 @@ func RunGitPreCommit(workspaceDir string, stdout, stderr io.Writer, sessionsDir 
 		return 1
 	}
 
-	dec := NewAuthorizer(sessionsDir).AuthorizeDelivery(DeliveryRequest{
-		Action:    DeliveryCommit,
-		WorkDir:   workspaceDir,
-		GitDir:    activeGitDir,
-		WorkTree:  activeWorkTree,
-		IndexFile: activeIndex,
-		Now:       time.Now().UTC(),
+	dec := NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath).AuthorizeDelivery(DeliveryRequest{
+		Action:        DeliveryCommit,
+		WorkDir:       workspaceDir,
+		GitDir:        activeGitDir,
+		WorkTree:      activeWorkTree,
+		IndexFile:     activeIndex,
+		OverrideToken: strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN")),
+		Now:           time.Now().UTC(),
 	})
 	if !dec.Allowed {
 		fmt.Fprintln(stderr, dec.Reason)
@@ -388,7 +397,7 @@ func isValidPrePushRemoteRef(ref string) bool {
 	return true
 }
 
-func parseGitPrePushLines(lines []string) (refs []string, deleteOnly bool, errMsg string) {
+func parseGitPrePushLines(lines []string) (specs []TargetRefSpec, deleteOnly bool, errMsg string) {
 	sawDelete := false
 	expectedOIDLen := 0
 	for _, line := range lines {
@@ -423,22 +432,32 @@ func parseGitPrePushLines(lines []string) (refs []string, deleteOnly bool, errMs
 		if localZero {
 			return nil, false, fmt.Sprintf("CrossVerify push gate: zero local SHA with non-delete local ref %q in git pre-push stdin; failing closed.", localRef)
 		}
-		refs = append(refs, localSHA)
+		canonicalRef := ""
+		if strings.HasPrefix(localRef, "refs/") {
+			canonicalRef = localRef
+		}
+		specs = append(specs, TargetRefSpec{
+			Ref:       canonicalRef,
+			CommitSHA: localSHA,
+		})
 	}
-	if len(refs) == 0 && sawDelete {
+	if len(specs) == 0 && sawDelete {
 		return nil, true, ""
 	}
-	return refs, false, ""
+	return specs, false, ""
 }
 
 // RunGitPrePush implements a universal Git pre-push hook check (exit 0 allow, exit 1 block).
 // Reads `<local_ref> <local_sha> <remote_ref> <remote_sha>` lines from stdin and enforces the
 // authoritative v2 Authorizer on every non-delete outgoing commit SHA.
 func RunGitPrePush(workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) int {
+	return RunGitPrePushWithOverrideAuth(workspaceDir, stdin, stdout, stderr, sessionsDir, "")
+}
+
+// RunGitPrePushWithOverrideAuth enforces the push gate using an explicit overrideAuthPath
+// (empty overrideAuthPath resolves the OS-homed DefaultOverrideAuthPath in production).
+func RunGitPrePushWithOverrideAuth(workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, sessionsDir, overrideAuthPath string) int {
 	_ = stdout
-	if strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1" {
-		return 0
-	}
 	var raw []byte
 	if stdin != nil {
 		var err error
@@ -453,13 +472,13 @@ func RunGitPrePush(workspaceDir string, stdin io.Reader, stdout, stderr io.Write
 		}
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	refs, deleteOnly, parseErr := parseGitPrePushLines(lines)
+	specs, deleteOnly, parseErr := parseGitPrePushLines(lines)
 	if parseErr != "" {
 		fmt.Fprintln(stderr, parseErr)
 		return 1
 	}
 	// Git passes empty stdin to pre-push when 0 refs need updating (already up-to-date).
-	if len(refs) == 0 && !deleteOnly {
+	if len(specs) == 0 && !deleteOnly {
 		return 0
 	}
 
@@ -475,15 +494,16 @@ func RunGitPrePush(workspaceDir string, stdin io.Reader, stdout, stderr io.Write
 	activeGitDir := resolveActiveGitIndexPath(os.Getenv("GIT_DIR"), workspaceDir)
 	activeWorkTree := resolveActiveGitIndexPath(os.Getenv("GIT_WORK_TREE"), workspaceDir)
 
-	dec := NewAuthorizer(sessionsDir).AuthorizeDelivery(DeliveryRequest{
-		Action:     DeliveryPush,
-		WorkDir:    workspaceDir,
-		GitDir:     activeGitDir,
-		WorkTree:   activeWorkTree,
-		IndexFile:  activeIndex,
-		TargetRefs: refs,
-		DeleteOnly: deleteOnly,
-		Now:        time.Now().UTC(),
+	dec := NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath).AuthorizeDelivery(DeliveryRequest{
+		Action:         DeliveryPush,
+		WorkDir:        workspaceDir,
+		GitDir:         activeGitDir,
+		WorkTree:       activeWorkTree,
+		IndexFile:      activeIndex,
+		TargetRefSpecs: specs,
+		DeleteOnly:     deleteOnly,
+		OverrideToken:  strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN")),
+		Now:            time.Now().UTC(),
 	})
 	if !dec.Allowed {
 		fmt.Fprintln(stderr, dec.Reason)

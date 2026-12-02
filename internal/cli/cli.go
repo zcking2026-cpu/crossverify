@@ -63,6 +63,9 @@ Usage:
   crossverify reverify [flags]            Continue an existing audit session for re-verification
   crossverify status --id <id> [flags]    Inspect status/report of an audit session
   crossverify approve --id <id> --reason "..."  Human-only interactive terminal sign-off for an audit
+  crossverify override init [--rotate]    Initialize or rotate human override passphrase (TTY only)
+  crossverify override --action <commit|push|merge> --reason "..." [flags]  Issue short-lived human override token (TTY only)
+  crossverify override revoke --id <id>   Revoke an issued human override token (TTY only)
   crossverify cancel --id <id>            Cancel a running audit session
   crossverify doctor                      Verify config, Magpie connectivity, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
@@ -104,6 +107,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runStatus(ctx, rest, stdout, stderr)
 	case "approve":
 		return runApprove(ctx, rest, stdin, stdout, stderr)
+	case "override":
+		return runOverride(ctx, rest, stdin, stdout, stderr)
 	case "cancel":
 		return runCancel(rest, stdout, stderr)
 	default:
@@ -831,5 +836,381 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	}
 	fmt.Fprintf(stdout, "Approved audit %s at %s. Subsequent workspace edits will invalidate this approval.\n",
 		updated.AuditID, approvedAt.Format(time.RFC3339))
+	return 0
+}
+
+// overrideAuthPathHook and readSecretHook are unexported unit-test seams so cli_test.go
+// never touches the developer's real ~/.config/crossverify/override_auth.json.
+var (
+	overrideAuthPathHook func() (string, error)
+	readSecretHook       func(prompt string, stdin io.Reader, out io.Writer) (string, error)
+)
+
+func resolveOverrideAuthPath() (string, error) {
+	if overrideAuthPathHook != nil {
+		return overrideAuthPathHook()
+	}
+	return session.DefaultOverrideAuthPath()
+}
+
+func readPromptLine(prompt string, br *bufio.Reader, out io.Writer) (string, error) {
+	if prompt != "" && out != nil {
+		fmt.Fprint(out, prompt)
+	}
+	line, err := br.ReadString('\n')
+	if err != nil && (!errors.Is(err, io.EOF) || len(line) == 0) {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func readSecretLine(prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer) (string, error) {
+	if readSecretHook != nil {
+		return readSecretHook(prompt, stdin, out)
+	}
+	return readPromptLine(prompt, br, out)
+}
+
+func runOverride(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "init":
+			return runOverrideInit(args[1:], stdin, stdout, stderr)
+		case "revoke":
+			return runOverrideRevoke(args[1:], stdin, stdout, stderr)
+		}
+	}
+	return runOverrideCreate(ctx, args, stdin, stdout, stderr)
+}
+
+func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("override init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	rotate := fs.Bool("rotate", false, "Rotate existing override passphrase")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "override init error: unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if !isInteractiveTerminal(stdin) {
+		fmt.Fprintln(stderr, "override init error: crossverify override init must be run interactively by a human in a terminal (TTY required)")
+		return 1
+	}
+	authPath, err := resolveOverrideAuthPath()
+	if err != nil {
+		fmt.Fprintf(stderr, "override init error: %v\n", err)
+		return 1
+	}
+	br := bufio.NewReader(stdin)
+	now := time.Now().UTC()
+	if *rotate {
+		oldPass, err := readSecretLine("Enter current human override passphrase: ", br, stdin, stdout)
+		if err != nil {
+			fmt.Fprintf(stderr, "override init error: failed reading current passphrase: %v\n", err)
+			return 1
+		}
+		newPass, err := readSecretLine("Enter new human override passphrase (min 8 chars): ", br, stdin, stdout)
+		if err != nil {
+			fmt.Fprintf(stderr, "override init error: failed reading new passphrase: %v\n", err)
+			return 1
+		}
+		confirmPass, err := readSecretLine("Confirm new human override passphrase: ", br, stdin, stdout)
+		if err != nil {
+			fmt.Fprintf(stderr, "override init error: failed reading confirmation passphrase: %v\n", err)
+			return 1
+		}
+		if newPass != confirmPass {
+			fmt.Fprintln(stderr, "override init error: passphrases do not match")
+			return 1
+		}
+		if err := session.RotateHumanOverrideAuth(authPath, oldPass, newPass, now); err != nil {
+			fmt.Fprintf(stderr, "override init error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Rotated human override passphrase at %s.\n", authPath)
+		return 0
+	}
+
+	pass, err := readSecretLine("Enter new human override passphrase (min 8 chars): ", br, stdin, stdout)
+	if err != nil {
+		fmt.Fprintf(stderr, "override init error: failed reading passphrase: %v\n", err)
+		return 1
+	}
+	confirmPass, err := readSecretLine("Confirm human override passphrase: ", br, stdin, stdout)
+	if err != nil {
+		fmt.Fprintf(stderr, "override init error: failed reading confirmation passphrase: %v\n", err)
+		return 1
+	}
+	if pass != confirmPass {
+		fmt.Fprintln(stderr, "override init error: passphrases do not match")
+		return 1
+	}
+	if err := session.InitHumanOverrideAuth(authPath, pass, now); err != nil {
+		fmt.Fprintf(stderr, "override init error: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Initialized human override auth at %s.\n", authPath)
+	return 0
+}
+
+func runOverrideRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("override revoke", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	id := fs.String("id", "", "Override ID to revoke (required)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "override revoke error: unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	overrideID := strings.TrimSpace(*id)
+	if overrideID == "" {
+		fmt.Fprintln(stderr, "override revoke error: --id is required")
+		return 2
+	}
+	if !isInteractiveTerminal(stdin) {
+		fmt.Fprintln(stderr, "override revoke error: crossverify override revoke must be run interactively by a human in a terminal (TTY required)")
+		return 1
+	}
+	authPath, err := resolveOverrideAuthPath()
+	if err != nil {
+		fmt.Fprintf(stderr, "override revoke error: %v\n", err)
+		return 1
+	}
+	if _, err := session.LoadOverrideAuthFingerprint(authPath); err != nil {
+		fmt.Fprintf(stderr, "override revoke error: override auth is not initialized (%v); run `crossverify override init` first\n", err)
+		return 1
+	}
+	br := bufio.NewReader(stdin)
+	pass, err := readSecretLine("Enter human override passphrase: ", br, stdin, stdout)
+	if err != nil {
+		fmt.Fprintf(stderr, "override revoke error: failed reading passphrase: %v\n", err)
+		return 1
+	}
+	if _, err := session.VerifyHumanOverridePassphrase(authPath, pass); err != nil {
+		fmt.Fprintf(stderr, "override revoke error: %v\n", err)
+		return 1
+	}
+	store, err := session.NewStore(sessionsDir())
+	if err != nil {
+		fmt.Fprintf(stderr, "override revoke error: %v\n", err)
+		return 1
+	}
+	if err := store.RevokeHumanOverride(overrideID, time.Now().UTC()); err != nil {
+		fmt.Fprintf(stderr, "override revoke error: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Revoked override %s.\n", overrideID)
+	return 0
+}
+
+func resolveOverrideGitRepoAndDir(ctx context.Context, ws string) (normRepo, normGitDir, rawRepo string, err error) {
+	topOut, _, topCode, topErr := sandbox.RunHardenedGitWithOptions(ctx, ws, sandbox.GitRunOptions{}, nil, "rev-parse", "--show-toplevel")
+	if topErr != nil || topCode != 0 || strings.TrimSpace(topOut) == "" {
+		return "", "", "", fmt.Errorf("workspace %q is not a valid Git working tree", ws)
+	}
+	rawRepo = filepath.FromSlash(strings.TrimSpace(topOut))
+	normRepo, err = config.NormalizeWorkspacePath(rawRepo)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	gdOut, _, gdCode, gdErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--path-format=absolute", "--git-dir")
+	if gdErr != nil || gdCode != 0 || strings.TrimSpace(gdOut) == "" {
+		gdOut, _, gdCode, gdErr = sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--absolute-git-dir")
+		if gdErr != nil || gdCode != 0 || strings.TrimSpace(gdOut) == "" {
+			return "", "", "", fmt.Errorf("could not resolve Git directory for %q", rawRepo)
+		}
+	}
+	gd := filepath.FromSlash(strings.TrimSpace(gdOut))
+	if !filepath.IsAbs(gd) {
+		gd = filepath.Join(rawRepo, gd)
+	}
+	normGitDir, err = config.NormalizeWorkspacePath(gd)
+	if err != nil {
+		return "", "", "", err
+	}
+	return normRepo, normGitDir, rawRepo, nil
+}
+
+func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("override", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	action := fs.String("action", "", "Delivery action: commit, push, or merge (required)")
+	reason := fs.String("reason", "", "Human override rationale (required)")
+	workspace := fs.String("workspace", ".", "Workspace directory")
+	var refs multiStringFlag
+	fs.Var(&refs, "ref", "Target ref for push/merge (repeatable; defaults to HEAD)")
+	ttl := fs.Duration("ttl", session.DefaultOverrideTTL, "Override token TTL (max 60m)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "override error: unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	act := strings.ToLower(strings.TrimSpace(*action))
+	switch act {
+	case "commit", "push", "merge":
+	default:
+		fmt.Fprintf(stderr, "override error: --action must be one of commit, push, or merge (got %q)\n", *action)
+		return 2
+	}
+	reasonText := strings.TrimSpace(*reason)
+	if reasonText == "" {
+		fmt.Fprintln(stderr, "override error: non-empty --reason is required")
+		return 2
+	}
+	if *ttl <= 0 || *ttl > session.MaxOverrideTTL {
+		fmt.Fprintf(stderr, "override error: --ttl must be > 0 and <= %s (got %s)\n", session.MaxOverrideTTL, *ttl)
+		return 2
+	}
+	if act == "commit" && len(refs) > 0 {
+		fmt.Fprintln(stderr, "override error: --ref is only valid with --action push or merge")
+		return 2
+	}
+	if !isInteractiveTerminal(stdin) {
+		fmt.Fprintln(stderr, "override error: crossverify override must be run interactively by a human in a terminal (TTY required)")
+		return 1
+	}
+
+	authPath, err := resolveOverrideAuthPath()
+	if err != nil {
+		fmt.Fprintf(stderr, "override error: %v\n", err)
+		return 1
+	}
+	if _, err := session.LoadOverrideAuthFingerprint(authPath); err != nil {
+		fmt.Fprintf(stderr, "override error: override auth is not initialized (%v); run `crossverify override init` first\n", err)
+		return 1
+	}
+
+	br := bufio.NewReader(stdin)
+	pass, err := readSecretLine("Enter human override passphrase: ", br, stdin, stdout)
+	if err != nil {
+		fmt.Fprintf(stderr, "override error: failed reading passphrase: %v\n", err)
+		return 1
+	}
+	authFP, err := session.VerifyHumanOverridePassphrase(authPath, pass)
+	if err != nil {
+		fmt.Fprintf(stderr, "override error: %v\n", err)
+		return 1
+	}
+
+	ws := strings.TrimSpace(*workspace)
+	if ws == "" {
+		ws = "."
+	}
+	normRepo, normGitDir, rawRepo, err := resolveOverrideGitRepoAndDir(ctx, ws)
+	if err != nil {
+		fmt.Fprintf(stderr, "override error: %v\n", err)
+		return 1
+	}
+
+	now := time.Now().UTC()
+	var commitBinding *types.PassBinding
+	var authRefs []types.AuthorizedRefSnapshot
+
+	if act == "commit" {
+		sb, sberr := sandbox.New(rawRepo, nil, nil)
+		if sberr != nil {
+			fmt.Fprintf(stderr, "override error: workspace %q unavailable: %v\n", rawRepo, sberr)
+			return 1
+		}
+		gc := sb.CollectTrustedGitContext(ctx, "", types.DeliveryPreCommit)
+		if !gc.Available {
+			fmt.Fprintf(stderr, "override error: Git workspace snapshot unavailable for %q\n", rawRepo)
+			return 1
+		}
+		commitBinding = session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", now)
+	} else {
+		targetRefs := []string(refs)
+		if len(targetRefs) == 0 {
+			targetRefs = []string{"HEAD"}
+		}
+		for _, r := range targetRefs {
+			refArg := strings.TrimSpace(r)
+			if refArg == "" {
+				fmt.Fprintln(stderr, "override error: empty --ref value")
+				return 1
+			}
+			cOut, _, cCode, cErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", refArg+"^{commit}")
+			if cErr != nil || cCode != 0 || strings.TrimSpace(cOut) == "" {
+				fmt.Fprintf(stderr, "override error: could not resolve ref %q to a commit\n", refArg)
+				return 1
+			}
+			commitSHA := strings.TrimSpace(cOut)
+			tOut, _, tCode, tErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", commitSHA+"^{tree}")
+			if tErr != nil || tCode != 0 || strings.TrimSpace(tOut) == "" {
+				fmt.Fprintf(stderr, "override error: could not resolve ref %q commit %s to a tree\n", refArg, commitSHA)
+				return 1
+			}
+			treeSHA := strings.TrimSpace(tOut)
+			symOut, _, symCode, symErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--symbolic-full-name", refArg)
+			symRef := ""
+			if symErr == nil && symCode == 0 {
+				if cand := strings.TrimSpace(symOut); strings.HasPrefix(cand, "refs/") {
+					symRef = cand
+				}
+			}
+			authRefs = append(authRefs, types.AuthorizedRefSnapshot{
+				Ref:       symRef,
+				CommitSHA: commitSHA,
+				TreeSHA:   treeSHA,
+			})
+		}
+	}
+
+	fmt.Fprintf(stdout, "CrossVerify Human Override\n")
+	fmt.Fprintf(stdout, "  Action:    %s\n", act)
+	fmt.Fprintf(stdout, "  Workspace: %s\n", normRepo)
+	fmt.Fprintf(stdout, "  GitDir:    %s\n", normGitDir)
+	fmt.Fprintf(stdout, "  TTL:       %s\n", *ttl)
+	fmt.Fprintf(stdout, "  Reason:    %s\n", reasonText)
+	for _, snap := range authRefs {
+		label := snap.Ref
+		if label == "" {
+			label = "(detached)"
+		}
+		fmt.Fprintf(stdout, "  Ref:       %s -> %s (tree %s)\n", label, snap.CommitSHA, snap.TreeSHA)
+	}
+
+	confirm, err := readPromptLine(`Type "OVERRIDE" to issue token: `, br, stdout)
+	if err != nil {
+		fmt.Fprintf(stderr, "override error: failed reading confirmation: %v\n", err)
+		return 1
+	}
+	if strings.TrimSpace(confirm) != "OVERRIDE" {
+		fmt.Fprintln(stderr, `Override cancelled (confirmation did not match "OVERRIDE").`)
+		return 1
+	}
+
+	store, err := session.NewStore(sessionsDir())
+	if err != nil {
+		fmt.Fprintf(stderr, "override error: %v\n", err)
+		return 1
+	}
+	rec := &types.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              act,
+		Reason:              reasonText,
+		AuthFingerprint:     authFP,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(*ttl),
+		CommitBinding:       commitBinding,
+		AuthorizedRefs:      authRefs,
+	}
+	rawToken, err := store.CreateHumanOverride(rec)
+	if err != nil {
+		fmt.Fprintf(stderr, "override error: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "\nCROSSVERIFY_OVERRIDE_TOKEN=%s\n", rawToken)
+	fmt.Fprintf(stdout, "Override ID: %s (expires %s)\n", rec.OverrideID, rec.ExpiresAt.Format(time.RFC3339))
 	return 0
 }

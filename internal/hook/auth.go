@@ -3,6 +3,7 @@ package hook
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,25 +37,38 @@ type DeliveryRequest struct {
 	WorkTree         string
 	IndexFile        string
 	TargetRefs       []string
+	TargetRefSpecs   []TargetRefSpec
 	PushPreHookLines []string
 	DeleteOnly       bool
 	PartialCommit    bool
+	OverrideToken    string
 	Now              time.Time
 }
 
 type AuthDecision struct {
 	Allowed      bool
+	Code         DenialCode
 	Reason       string
 	AuditID      string
 	AuthorizedBy string
 }
 
 type Authorizer struct {
-	sessionsDir string
+	sessionsDir      string
+	overrideAuthPath string
 }
 
 func NewAuthorizer(sessionsDir string) *Authorizer {
 	return &Authorizer{sessionsDir: sessionsDir}
+}
+
+// NewAuthorizerWithOverrideAuth constructs an Authorizer pointing at an explicit override_auth.json
+// path (used by tests to avoid touching the user's real OS-homed override_auth.json).
+func NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath string) *Authorizer {
+	return &Authorizer{
+		sessionsDir:      sessionsDir,
+		overrideAuthPath: overrideAuthPath,
+	}
 }
 
 type authCandidate struct {
@@ -108,8 +122,133 @@ func isBindingEligible(sess *types.Session, b *types.PassBinding, now time.Time,
 	return b.PolicyVersion == session.LegacyPolicyVersion
 }
 
+func (a *Authorizer) authorizeWithOverride(
+	store *session.Store,
+	req DeliveryRequest,
+	resolved ResolvedGitTarget,
+	normRepo, normSelectedGitDir string,
+	targetSpecs []TargetRefSpec,
+	now time.Time,
+) (AuthDecision, *AuthDecision) {
+	fail := func(code DenialCode, reason string) (AuthDecision, *AuthDecision) {
+		return AuthDecision{}, &AuthDecision{
+			Allowed: false,
+			Code:    code,
+			Reason:  reason,
+		}
+	}
+
+	authPath := strings.TrimSpace(a.overrideAuthPath)
+	if authPath == "" {
+		var err error
+		authPath, err = session.DefaultOverrideAuthPath()
+		if err != nil {
+			return fail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify %s gate: failed resolving human override auth path (%v).", req.Action, err))
+		}
+	}
+
+	rec, err := store.VerifyHumanOverrideToken(req.OverrideToken, authPath, now)
+	if err != nil {
+		switch {
+		case errors.Is(err, session.ErrOverrideRevoked):
+			return fail(DenialOverrideRevoked, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		case errors.Is(err, session.ErrOverrideExpired):
+			return fail(DenialOverrideExpired, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		case errors.Is(err, session.ErrOverrideAuthMismatch):
+			return fail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		default:
+			return fail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		}
+	}
+
+	recNormWS, werr := config.NormalizeWorkspacePath(rec.WorkspacePath)
+	recNormGD, gerr := config.NormalizeWorkspacePath(rec.GitDir)
+	if werr != nil || gerr != nil || !equalNormalizedPaths(recNormWS, normRepo) || !equalNormalizedPaths(recNormGD, normSelectedGitDir) {
+		return fail(DenialOverrideRepoMismatch, fmt.Sprintf("CrossVerify %s gate: human override %s is bound to workspace %q (git-dir=%q), not %q (git-dir=%q).",
+			req.Action, rec.OverrideID, rec.WorkspacePath, rec.GitDir, normRepo, normSelectedGitDir))
+	}
+
+	if rec.Action != string(req.Action) {
+		return fail(DenialOverrideActionMismatch, fmt.Sprintf("CrossVerify %s gate: human override %s is scoped to action %q and cannot authorize %q.",
+			req.Action, rec.OverrideID, rec.Action, req.Action))
+	}
+
+	if req.Action == DeliveryCommit {
+		stale, _ := workspaceMatchesBindingDetailed(resolved.RepoRoot, resolved.SelectedGitDir, resolved.GitOpts, rec.CommitBinding)
+		if len(stale) > 0 {
+			return fail(DenialOverrideSnapshotStale, fmt.Sprintf("CrossVerify commit gate: workspace changed after human override %s was issued: %s. Issue a fresh `crossverify override` or re-run crossverify.",
+				rec.OverrideID, strings.Join(stale, ", ")))
+		}
+		if req.PartialCommit {
+			return fail(DenialPartialCommit, "CrossVerify commit gate: partial-path git commit (explicit pathspecs, --only, --include, or --pathspec-from-file) is not allowed under a full-workspace commit override; stage all reviewed changes and commit the full audited set, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.")
+		}
+		return AuthDecision{
+			Allowed:      true,
+			Code:         DenialNone,
+			AuditID:      rec.OverrideID,
+			AuthorizedBy: "human_override",
+		}, nil
+	}
+
+	for _, spec := range targetSpecs {
+		lookup := spec.CommitSHA
+		if lookup == "" {
+			lookup = spec.Ref
+		}
+		commitSHA := gitResolveCommitSHA(resolved.RepoRoot, resolved.GitOpts, lookup)
+		if commitSHA == "" {
+			label := spec.Ref
+			if label == "" {
+				label = lookup
+			}
+			return fail(DenialRefUnresolvable, fmt.Sprintf("CrossVerify %s gate: could not resolve target ref %q to a local commit.", req.Action, label))
+		}
+		treeSHA := gitResolveTreeSHA(resolved.RepoRoot, resolved.GitOpts, commitSHA)
+		if treeSHA == "" {
+			label := spec.Ref
+			if label == "" {
+				label = lookup
+			}
+			return fail(DenialRefUnresolvable, fmt.Sprintf("CrossVerify %s gate: could not resolve target ref %q commit %s to a tree.", req.Action, label, commitSHA[:min(12, len(commitSHA))]))
+		}
+		matched := false
+		refKnownInOverride := false
+		for _, authRef := range rec.AuthorizedRefs {
+			if authRef.Ref == "" || authRef.Ref == spec.Ref {
+				refKnownInOverride = true
+			}
+			if strings.EqualFold(authRef.CommitSHA, commitSHA) &&
+				strings.EqualFold(authRef.TreeSHA, treeSHA) &&
+				(authRef.Ref == "" || authRef.Ref == spec.Ref) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			shortSHA := commitSHA[:min(12, len(commitSHA))]
+			label := spec.Ref
+			if label == "" {
+				label = shortSHA
+			}
+			if refKnownInOverride {
+				return fail(DenialOverrideSnapshotStale, fmt.Sprintf("CrossVerify %s gate: target ref %q (%s) moved after human override %s was issued.",
+					req.Action, label, shortSHA, rec.OverrideID))
+			}
+			return fail(DenialRefMismatch, fmt.Sprintf("CrossVerify %s gate: target ref %q (%s) is not authorized by human override %s.",
+				req.Action, label, shortSHA, rec.OverrideID))
+		}
+	}
+
+	return AuthDecision{
+		Allowed:      true,
+		Code:         DenialNone,
+		AuditID:      rec.OverrideID,
+		AuthorizedBy: "human_override",
+	}, nil
+}
+
 // AuthorizeDelivery evaluates a commit, push, or merge request fail-closed against v2
-// PassBinding and HumanApproval.Binding records loaded via session.Store.ListSessions().
+// PassBinding, HumanApproval.Binding, and HumanOverride records loaded via session.Store.
 func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 	now := req.Now
 	if now.IsZero() {
@@ -121,6 +260,7 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 	default:
 		return AuthDecision{
 			Allowed: false,
+			Code:    DenialUnsupportedAction,
 			Reason:  fmt.Sprintf("CrossVerify gate: unsupported delivery action %q; failing closed.", req.Action),
 		}
 	}
@@ -132,22 +272,24 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 		IndexFile: req.IndexFile,
 	}, string(req.Action))
 	if resolved.ResolutionErr != "" {
-		return AuthDecision{Allowed: false, Reason: resolved.ResolutionErr}
+		return AuthDecision{Allowed: false, Code: DenialGitTargetError, Reason: resolved.ResolutionErr}
 	}
 
+	targetSpecs := append([]TargetRefSpec(nil), req.TargetRefSpecs...)
 	targetRefs := req.TargetRefs
 	deleteOnly := req.DeleteOnly
-	if req.Action == DeliveryPush && len(req.PushPreHookLines) > 0 && len(targetRefs) == 0 && !deleteOnly {
-		parsedRefs, parsedDelOnly, parseErr := parseGitPrePushLines(req.PushPreHookLines)
+	if req.Action == DeliveryPush && len(req.PushPreHookLines) > 0 && len(targetSpecs) == 0 && len(targetRefs) == 0 && !deleteOnly {
+		parsedSpecs, parsedDelOnly, parseErr := parseGitPrePushLines(req.PushPreHookLines)
 		if parseErr != "" {
-			return AuthDecision{Allowed: false, Reason: parseErr}
+			return AuthDecision{Allowed: false, Code: DenialGitTargetError, Reason: parseErr}
 		}
 		deleteOnly = parsedDelOnly
-		targetRefs = parsedRefs
+		targetSpecs = parsedSpecs
 	}
-	if req.Action == DeliveryPush && deleteOnly && len(targetRefs) == 0 {
+	if req.Action == DeliveryPush && deleteOnly && len(targetSpecs) == 0 && len(targetRefs) == 0 {
 		return AuthDecision{
 			Allowed:      true,
+			Code:         DenialNone,
 			AuthorizedBy: "delete_only",
 		}
 	}
@@ -156,6 +298,7 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 	if err != nil {
 		return AuthDecision{
 			Allowed: false,
+			Code:    DenialGitTargetError,
 			Reason:  fmt.Sprintf("CrossVerify %s gate: could not normalize workspace path %q: %v", req.Action, resolved.RepoRoot, err),
 		}
 	}
@@ -165,6 +308,7 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 		if gerr != nil {
 			return AuthDecision{
 				Allowed: false,
+				Code:    DenialGitTargetError,
 				Reason:  fmt.Sprintf("CrossVerify %s gate: could not normalize selected Git directory %q: %v", req.Action, resolved.SelectedGitDir, gerr),
 			}
 		}
@@ -179,17 +323,37 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 				break
 			}
 		}
-		if len(targetRefs) == 0 || hasFetchHead {
+		for _, sp := range targetSpecs {
+			if sp.Ref == "FETCH_HEAD" || sp.CommitSHA == "FETCH_HEAD" {
+				hasFetchHead = true
+				break
+			}
+		}
+		if (len(targetRefs) == 0 && len(targetSpecs) == 0) || hasFetchHead {
 			resolveMergeTargets(&resolved, targetRefs)
 			if resolved.ResolutionErr != "" {
-				return AuthDecision{Allowed: false, Reason: resolved.ResolutionErr}
+				return AuthDecision{Allowed: false, Code: DenialGitTargetError, Reason: resolved.ResolutionErr}
 			}
+			populateTargetRefSpecs(&resolved)
 			targetRefs = resolved.TargetRefs
+			targetSpecs = resolved.TargetRefSpecs
 		}
 	}
-	if (req.Action == DeliveryPush || req.Action == DeliveryMerge) && len(targetRefs) == 0 {
+	if len(targetSpecs) == 0 && len(targetRefs) > 0 {
+		for _, r := range targetRefs {
+			symRef := gitResolveSymbolicFullRef(resolved.RepoRoot, resolved.GitOpts, r)
+			commitSHA := gitResolveCommitSHA(resolved.RepoRoot, resolved.GitOpts, r)
+			if commitSHA == "" {
+				targetSpecs = append(targetSpecs, TargetRefSpec{Ref: symRef, CommitSHA: r})
+			} else {
+				targetSpecs = append(targetSpecs, TargetRefSpec{Ref: symRef, CommitSHA: commitSHA})
+			}
+		}
+	}
+	if (req.Action == DeliveryPush || req.Action == DeliveryMerge) && len(targetSpecs) == 0 {
 		return AuthDecision{
 			Allowed: false,
+			Code:    DenialGitTargetError,
 			Reason:  fmt.Sprintf("CrossVerify %s gate: no target refs provided for verification; failing closed.", req.Action),
 		}
 	}
@@ -198,13 +362,28 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 	if serr != nil {
 		return AuthDecision{
 			Allowed: false,
+			Code:    DenialGitTargetError,
 			Reason:  fmt.Sprintf("CrossVerify %s gate: failed to open sessions store: %v", req.Action, serr),
 		}
 	}
+
+	var overrideDenial *AuthDecision
+	if strings.TrimSpace(req.OverrideToken) != "" {
+		ovrDec, ovrErr := a.authorizeWithOverride(store, req, resolved, normRepo, normSelectedGitDir, targetSpecs, now)
+		if ovrDec.Allowed {
+			return ovrDec
+		}
+		overrideDenial = ovrErr
+	}
+
 	sessions, lerr := store.ListSessions()
 	if lerr != nil {
+		if overrideDenial != nil {
+			return *overrideDenial
+		}
 		return AuthDecision{
 			Allowed: false,
+			Code:    DenialGitTargetError,
 			Reason:  fmt.Sprintf("CrossVerify %s gate: failed to load audit sessions: %v", req.Action, lerr),
 		}
 	}
@@ -289,32 +468,43 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 	})
 
 	if len(candidates) == 0 {
+		if overrideDenial != nil {
+			return *overrideDenial
+		}
 		if sawGitUnavailable {
 			return AuthDecision{
 				Allowed: false,
-				Reason:  fmt.Sprintf("CrossVerify %s gate: PASS audit (%s) completed with unavailable Git context and cannot authorize git %s. Re-run crossverify (verify_start) in a valid Git workspace, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", req.Action, gitUnavailAuditID, req.Action),
+				Code:    DenialGitUnavailablePass,
+				Reason:  fmt.Sprintf("CrossVerify %s gate: PASS audit (%s) completed with unavailable Git context and cannot authorize git %s. Re-run crossverify (verify_start) in a valid Git workspace, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", req.Action, gitUnavailAuditID, req.Action),
 			}
 		}
 		return AuthDecision{
 			Allowed: false,
-			Reason:  fmt.Sprintf("CrossVerify gate: no recent valid v2 PASS audit or human terminal approval (within %dm) found for %s (git-dir=%s). Run crossverify (verify_start), have a human run `crossverify approve --id <audit_id> --reason \"...\"` in a terminal, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", int(maxAge.Minutes()), normRepo, normSelectedGitDir),
+			Code:    DenialNoValidPass,
+			Reason:  fmt.Sprintf("CrossVerify gate: no recent valid v2 PASS audit or human terminal approval (within %dm) found for %s (git-dir=%s). Run crossverify (verify_start), or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", int(maxAge.Minutes()), normRepo, normSelectedGitDir),
 		}
 	}
 
 	if req.Action == DeliveryCommit {
 		var firstAuditID string
 		var firstStale []string
+		var firstCode DenialCode
 		for _, cand := range candidates {
-			stale := workspaceMatchesBinding(resolved.RepoRoot, resolved.SelectedGitDir, resolved.GitOpts, cand.binding)
+			stale, staleCode := workspaceMatchesBindingDetailed(resolved.RepoRoot, resolved.SelectedGitDir, resolved.GitOpts, cand.binding)
 			if len(stale) == 0 {
 				if req.PartialCommit {
+					if overrideDenial != nil {
+						return *overrideDenial
+					}
 					return AuthDecision{
 						Allowed: false,
-						Reason:  "CrossVerify commit gate: partial-path git commit (explicit pathspecs, --only, --include, or --pathspec-from-file) is not allowed after full-workspace PASS; stage all reviewed changes and commit the full audited set, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.",
+						Code:    DenialPartialCommit,
+						Reason:  "CrossVerify commit gate: partial-path git commit (explicit pathspecs, --only, --include, or --pathspec-from-file) is not allowed after full-workspace PASS; stage all reviewed changes and commit the full audited set, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.",
 					}
 				}
 				return AuthDecision{
 					Allowed:      true,
+					Code:         DenialNone,
 					AuditID:      cand.sess.AuditID,
 					AuthorizedBy: cand.authorizedBy,
 				}
@@ -322,29 +512,50 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 			if firstAuditID == "" {
 				firstAuditID = cand.sess.AuditID
 				firstStale = stale
+				firstCode = staleCode
 			}
+		}
+		if overrideDenial != nil {
+			return *overrideDenial
+		}
+		if firstCode == DenialNone {
+			firstCode = DenialSnapshotMismatch
 		}
 		return AuthDecision{
 			Allowed: false,
-			Reason: fmt.Sprintf("CrossVerify commit gate: files were modified after the last PASS audit (%s): %s. Re-run crossverify (verify_reverify or verify_start) before committing, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.",
+			Code:    firstCode,
+			Reason: fmt.Sprintf("CrossVerify commit gate: files were modified after the last PASS audit (%s): %s. Re-run crossverify (verify_reverify or verify_start) before committing, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.",
 				firstAuditID, strings.Join(firstStale, ", ")),
 		}
 	}
 
 	// DeliveryPush / DeliveryMerge: every outgoing/incoming target ref's exact commit tree must match an authorized binding.
 	var lastAuditID, lastAuthBy string
-	for _, ref := range targetRefs {
-		commitSHA := gitResolveCommitSHA(resolved.RepoRoot, resolved.GitOpts, ref)
+	for _, spec := range targetSpecs {
+		lookup := spec.CommitSHA
+		if lookup == "" {
+			lookup = spec.Ref
+		}
+		commitSHA := gitResolveCommitSHA(resolved.RepoRoot, resolved.GitOpts, lookup)
 		if commitSHA == "" {
+			if overrideDenial != nil {
+				return *overrideDenial
+			}
+			refLabel := spec.Ref
+			if refLabel == "" {
+				refLabel = lookup
+			}
 			if req.Action == DeliveryPush {
 				return AuthDecision{
 					Allowed: false,
-					Reason:  fmt.Sprintf("CrossVerify push gate: could not resolve push ref %q to a local commit. Verify the target branch/ref with crossverify before pushing, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", ref),
+					Code:    DenialRefUnresolvable,
+					Reason:  fmt.Sprintf("CrossVerify push gate: could not resolve push ref %q to a local commit. Verify the target branch/ref with crossverify before pushing, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", refLabel),
 				}
 			}
 			return AuthDecision{
 				Allowed: false,
-				Reason:  fmt.Sprintf("CrossVerify merge gate: could not resolve merge source ref %q to a commit. Verify the source branch with crossverify before merging into trunk, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", ref),
+				Code:    DenialRefUnresolvable,
+				Reason:  fmt.Sprintf("CrossVerify merge gate: could not resolve merge source ref %q to a commit. Verify the source branch with crossverify before merging into trunk, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", refLabel),
 			}
 		}
 
@@ -358,34 +569,57 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 			}
 		}
 		if !matched {
+			if overrideDenial != nil {
+				return *overrideDenial
+			}
 			shortSHA := commitSHA[:min(12, len(commitSHA))]
+			refLabel := spec.Ref
+			if refLabel == "" {
+				refLabel = lookup
+			}
 			if req.Action == DeliveryPush {
 				return AuthDecision{
 					Allowed: false,
-					Reason:  fmt.Sprintf("CrossVerify push gate: ref %q (%s) does not match any recent verified code_delivery PASS or human approval tree. Commit/audit the reviewed changes before pushing, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", ref, shortSHA),
+					Code:    DenialRefMismatch,
+					Reason:  fmt.Sprintf("CrossVerify push gate: ref %q (%s) does not match any recent verified code_delivery PASS or human approval tree. Commit/audit the reviewed changes before pushing, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", refLabel, shortSHA),
 				}
 			}
 			return AuthDecision{
 				Allowed: false,
-				Reason:  fmt.Sprintf("CrossVerify merge gate: merge source ref %q (%s) has no matching recent code_delivery PASS or human approval. Audit the source branch before merging into trunk, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", ref, shortSHA),
+				Code:    DenialRefMismatch,
+				Reason:  fmt.Sprintf("CrossVerify merge gate: merge source ref %q (%s) has no matching recent code_delivery PASS or human approval. Audit the source branch before merging into trunk, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", refLabel, shortSHA),
 			}
 		}
 	}
 
 	return AuthDecision{
 		Allowed:      true,
+		Code:         DenialNone,
 		AuditID:      lastAuditID,
 		AuthorizedBy: lastAuthBy,
 	}
 }
 
-// CheckWorkspacePass verifies that a valid CrossVerify PASS or human approval exists for workspaceDir
-// and matches the current working tree and index.
-func CheckWorkspacePass(sessionsDir, workspaceDir string, now time.Time) (bool, string) {
+// CheckWorkspacePassDecision evaluates commit authorization for workspaceDir and returns the full AuthDecision.
+func CheckWorkspacePassDecision(sessionsDir, workspaceDir string, now time.Time) AuthDecision {
 	activeIndex := resolveActiveGitIndexPath(os.Getenv("GIT_INDEX_FILE"), workspaceDir)
 	activeGitDir := resolveActiveGitIndexPath(os.Getenv("GIT_DIR"), workspaceDir)
 	activeWorkTree := resolveActiveGitIndexPath(os.Getenv("GIT_WORK_TREE"), workspaceDir)
-	return CheckWorkspacePassWithGitOptions(sessionsDir, workspaceDir, now, activeGitDir, activeWorkTree, activeIndex)
+	return NewAuthorizer(sessionsDir).AuthorizeDelivery(DeliveryRequest{
+		Action:    DeliveryCommit,
+		WorkDir:   workspaceDir,
+		GitDir:    activeGitDir,
+		WorkTree:  activeWorkTree,
+		IndexFile: activeIndex,
+		Now:       now,
+	})
+}
+
+// CheckWorkspacePass verifies that a valid CrossVerify PASS or human approval exists for workspaceDir
+// and matches the current working tree and index.
+func CheckWorkspacePass(sessionsDir, workspaceDir string, now time.Time) (bool, string) {
+	dec := CheckWorkspacePassDecision(sessionsDir, workspaceDir, now)
+	return dec.Allowed, dec.Reason
 }
 
 // CheckWorkspacePassWithIndex verifies commit authorization against activeIndexFile (F-015).
@@ -824,9 +1058,14 @@ func verifyStagedFilteredEntry(repoRoot string, gitOpts sandbox.GitRunOptions, b
 // workspaceMatchesBinding compares the live Git HEAD, index, and working tree strictly against
 // binding's cryptographic snapshot with zero filesystem mtime fallback.
 func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.GitRunOptions, binding *types.PassBinding) []string {
+	stale, _ := workspaceMatchesBindingDetailed(repoRoot, selectedGitDir, gitOpts, binding)
+	return stale
+}
+
+func workspaceMatchesBindingDetailed(repoRoot, selectedGitDir string, gitOpts sandbox.GitRunOptions, binding *types.PassBinding) ([]string, DenialCode) {
 	_ = selectedGitDir
 	if binding == nil || binding.GitUnavailable || !hasCompleteSnapshot(binding) {
-		return []string{"<incomplete binding snapshot>"}
+		return []string{"<incomplete binding snapshot>"}, DenialSnapshotMismatch
 	}
 
 	hasFullTracked := binding.FileHashesTracked && binding.DeletedFilesTracked
@@ -834,13 +1073,20 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 		// Legacy clean-tree snapshot with TreeSHA only: HEAD tree must match TreeSHA and status must be clean.
 		curTree := gitResolveTreeSHA(repoRoot, gitOpts, "HEAD")
 		if curTree == "" || curTree != binding.TreeSHA {
-			return []string{"HEAD (tree changed after verified review)"}
+			return []string{"HEAD (tree changed after verified review)"}, DenialSnapshotMismatch
 		}
 		out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty")
 		if err != nil || code != 0 {
-			return []string{"<git status unavailable>"}
+			return []string{"<git status unavailable>"}, DenialGitTargetError
 		}
 		var stale []string
+		firstCode := DenialNone
+		addLegacy := func(msg string, dc DenialCode) {
+			if firstCode == DenialNone {
+				firstCode = dc
+			}
+			stale = append(stale, msg)
+		}
 		for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
 			statusCode, _, rel, ok := sandbox.ParseGitPorcelainLine(line)
 			if !ok || rel == "" {
@@ -848,30 +1094,30 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 			}
 			relSlash := filepath.ToSlash(rel)
 			if statusCode[0] == 'D' || statusCode[1] == 'D' {
-				stale = append(stale, relSlash+" (deleted)")
+				addLegacy(relSlash+" (deleted)", DenialFileDeleted)
 			} else if statusCode[0] != ' ' && statusCode[0] != '?' && statusCode[1] != ' ' {
-				stale = append(stale, relSlash+" (index/worktree diverged)")
+				addLegacy(relSlash+" (index/worktree diverged)", DenialIndexWorktreeDiverged)
 			} else {
-				stale = append(stale, relSlash+" (content or mode differs from verified review)")
+				addLegacy(relSlash+" (content or mode differs from verified review)", DenialSnapshotMismatch)
 			}
 			if len(stale) >= 5 {
 				break
 			}
 		}
 		if len(stale) == 0 && strings.TrimSpace(out) != "" {
-			return []string{"<unreviewed workspace changes>"}
+			return []string{"<unreviewed workspace changes>"}, DenialSnapshotMismatch
 		}
-		return stale
+		return stale, firstCode
 	}
 
 	curHead := gitCurrentHeadFullSHA(repoRoot, gitOpts)
 	if curHead != binding.HeadSHA {
-		return []string{"HEAD (commit/branch changed after verified review)"}
+		return []string{"HEAD (commit/branch changed after verified review)"}, DenialSnapshotMismatch
 	}
 
 	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty")
 	if err != nil || code != 0 {
-		return []string{"<git status unavailable>"}
+		return []string{"<git status unavailable>"}, DenialGitTargetError
 	}
 
 	verifiedDeleted := map[string]bool{}
@@ -883,7 +1129,11 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 	useFilemode := gitUseFilemode(repoRoot, gitOpts)
 
 	var stale []string
-	addStale := func(msg string) bool {
+	firstCode := DenialNone
+	addStale := func(msg string, dc DenialCode) bool {
+		if firstCode == DenialNone {
+			firstCode = dc
+		}
 		stale = append(stale, msg)
 		return len(stale) >= 5
 	}
@@ -897,7 +1147,7 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 		seenCurrentDeleted[oldSlash] = true
 		seenStagedDeleted[oldSlash] = true
 		if !verifiedDeleted[oldSlash] {
-			return true, addStale(oldSlash + " (renamed/deleted without review)")
+			return true, addStale(oldSlash+" (renamed/deleted without review)", DenialRenameUnreviewed)
 		}
 		return false, false
 	}
@@ -930,14 +1180,14 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 						continue
 					}
 					if filtErr != "" && strings.Contains(filtErr, "content-transforming clean filter") {
-						if addStale(filtErr) {
+						if addStale(filtErr, DenialSnapshotMismatch) {
 							break
 						}
 						continue
 					}
 				}
 			}
-			if addStale(relSlash + " (index/worktree diverged)") {
+			if addStale(relSlash+" (index/worktree diverged)", DenialIndexWorktreeDiverged) {
 				break
 			}
 			continue
@@ -959,7 +1209,7 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 				seenStagedDeleted[relSlash] = true
 			}
 			if !verifiedDeleted[relSlash] {
-				if addStale(relSlash + " (deleted)") {
+				if addStale(relSlash+" (deleted)", DenialFileDeleted) {
 					break
 				}
 			}
@@ -981,13 +1231,13 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 					seenCurrentHashes[relSlash] = true
 					seenStagedHashes[relSlash] = true
 				} else if filtErr != "" {
-					if addStale(filtErr) {
+					if addStale(filtErr, DenialSnapshotMismatch) {
 						break
 					}
-				} else if addStale(relSlash + " (content or mode differs from verified review)") {
+				} else if addStale(relSlash+" (content or mode differs from verified review)", DenialSnapshotMismatch) {
 					break
 				}
-			} else if addStale(relSlash + " (content or mode differs from verified review)") {
+			} else if addStale(relSlash+" (content or mode differs from verified review)", DenialSnapshotMismatch) {
 				break
 			}
 		} else {
@@ -1007,7 +1257,7 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 				}
 			}
 			if !exists || expectedSig == "" || actualSig == "" || actualSig != expectedSig {
-				if addStale(relSlash + " (content or mode differs from verified review)") {
+				if addStale(relSlash+" (content or mode differs from verified review)", DenialSnapshotMismatch) {
 					break
 				}
 			} else {
@@ -1030,11 +1280,11 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 				continue
 			}
 			if seenCurrentHashes[p] {
-				if addStale(p + " (reviewed change is unstaged; stage all reviewed changes before committing)") {
+				if addStale(p+" (reviewed change is unstaged; stage all reviewed changes before committing)", DenialReviewedChangeUnstaged) {
 					break
 				}
 			} else {
-				if addStale(p + " (reviewed change dropped after PASS)") {
+				if addStale(p+" (reviewed change dropped after PASS)", DenialReviewedChangeDropped) {
 					break
 				}
 			}
@@ -1052,16 +1302,16 @@ func workspaceMatchesBinding(repoRoot, selectedGitDir string, gitOpts sandbox.Gi
 				continue
 			}
 			if seenCurrentDeleted[p] {
-				if addStale(p + " (reviewed deletion is unstaged; stage all reviewed deletions before committing)") {
+				if addStale(p+" (reviewed deletion is unstaged; stage all reviewed deletions before committing)", DenialReviewedChangeUnstaged) {
 					break
 				}
 			} else {
-				if addStale(p + " (reviewed deletion reverted after PASS)") {
+				if addStale(p+" (reviewed deletion reverted after PASS)", DenialReviewedChangeDropped) {
 					break
 				}
 			}
 		}
 	}
 
-	return stale
+	return stale, firstCode
 }

@@ -5,7 +5,7 @@
 - **Universal PreToolUse & Git Gate Hook** (`crossverify hook pre-tool` / `crossverify hook git-pre-commit` / `crossverify hook git-pre-push`):
   - **Default mode**: gates `git push` (all branches) and direct `git commit`/`git merge` on protected trunk branches (`main`/`master`), while allowing free local WIP commits on feature/WIP branches; also unconditionally blocks agents from running `crossverify approve`.
   - **Optional strict mode**: set `CROSSVERIFY_HOOK_MODE=strict` (or `CROSSVERIFY_STRICT_COMMIT_GATE=1`) to gate every `git commit` on every branch.
-  - **Human sign-off & escape hatch**: humans can sign off interactively in a local terminal via `crossverify approve --id <audit_id> --reason "..."`, or bypass explicitly with `CROSSVERIFY_SKIP_HOOK=1`.
+  - **Human sign-off & verified emergency override**: humans can sign off on an audited session interactively in a local terminal via `crossverify approve --id <audit_id> --reason "..."`, or issue a cryptographically bound, short-lived override token via `crossverify override --action <commit|push|merge> --reason "..."` after one-time workstation passphrase enrollment (`crossverify override init`). (`CROSSVERIFY_SKIP_HOOK=1` is removed and ignored.)
 - **Always-on Timing Rule** (`rules/AGENTS.md`) + **Portable Workflow Skill** (`skills/crossverify/SKILL.md`).
 
 ---
@@ -140,7 +140,7 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
      }
      ```
 
-> **Note on custom `CROSSVERIFY_SESSIONS_DIR`:** If you customize the session store via `CROSSVERIFY_SESSIONS_DIR`, keep the exact same path configured consistently across the MCP server `env`, PreToolUse/Git hook environment (`pre-tool`, `git-pre-commit`, `git-pre-push`), and any local terminal running `crossverify approve`. Otherwise hooks and `approve` will inspect a different directory than the MCP server.
+> **Note on custom `CROSSVERIFY_SESSIONS_DIR`:** If you customize the session store via `CROSSVERIFY_SESSIONS_DIR`, keep the exact same path configured consistently across the MCP server `env`, PreToolUse/Git hook environment (`pre-tool`, `git-pre-commit`, `git-pre-push`), and any local terminal running `crossverify approve` or `crossverify override`. Otherwise hooks and `approve`/`override` will inspect a different directory than the MCP server. (Note: `override_auth.json` is ALWAYS read from your OS user profile directory — `%APPDATA%\crossverify\override_auth.json` on Windows, `~/.config/crossverify/override_auth.json` on macOS/Linux — ignoring environment overrides.)
 
 ### Rollback (v2 Pairing Rules & Continuous Hook Enforcement)
 Never mix an unlocked v1.1.0 writer with a file-locked v2 binary on the same session store, and never silently drop `git-pre-push` or commit-gate enforcement during rollback:
@@ -312,7 +312,7 @@ cat > "$tmp" || exit 1
 # Or, if invoking Git LFS directly instead of pre-push.orig:
 # git lfs pre-push "$@" < "$tmp" || exit $?
 ```
-Humans can bypass with `git commit --no-verify` / `git push --no-verify` or `CROSSVERIFY_SKIP_HOOK=1`.
+Humans can bypass with `git commit --no-verify` / `git push --no-verify` directly in a local terminal, or use the human-only override workflow (`crossverify override init` once per workstation, then `crossverify override --action <commit|push|merge> --reason "..."` to mint a short-lived `CROSSVERIFY_OVERRIDE_TOKEN=...` bound to the exact workspace snapshot/refs). `CROSSVERIFY_SKIP_HOOK=1` has no bypass effect.
 
 ---
 

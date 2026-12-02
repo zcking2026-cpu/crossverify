@@ -15,8 +15,6 @@ import (
 	"crossverify/internal/sandbox"
 )
 
-var skipEnvAssignRe = regexp.MustCompile(`^(?:\$env:)?CROSSVERIFY_SKIP_HOOK\s*=\s*['"]?1['"]?$`)
-
 type ShellDialect string
 
 const (
@@ -54,6 +52,27 @@ const (
 	DenialSyntaxPipeToShell      DenialCode = "SYNTAX_PIPE_TO_SHELL"
 	DenialSyntaxDialectAmbiguity DenialCode = "SYNTAX_DIALECT_AMBIGUITY"
 	DenialChainedMutation        DenialCode = "CHAINED_MUTATION"
+
+	// Authorization / verification denial codes (Authorizer)
+	DenialUnsupportedAction      DenialCode = "UNSUPPORTED_ACTION"
+	DenialGitTargetError         DenialCode = "GIT_TARGET_ERROR"
+	DenialNoValidPass            DenialCode = "NO_VALID_PASS"
+	DenialGitUnavailablePass     DenialCode = "GIT_UNAVAILABLE_PASS"
+	DenialPartialCommit          DenialCode = "PARTIAL_COMMIT"
+	DenialIndexWorktreeDiverged  DenialCode = "INDEX_WORKTREE_DIVERGED"
+	DenialSnapshotMismatch       DenialCode = "SNAPSHOT_MISMATCH"
+	DenialFileDeleted            DenialCode = "FILE_DELETED"
+	DenialRenameUnreviewed       DenialCode = "RENAME_UNREVIEWED"
+	DenialReviewedChangeUnstaged DenialCode = "REVIEWED_CHANGE_UNSTAGED"
+	DenialReviewedChangeDropped  DenialCode = "REVIEWED_CHANGE_DROPPED"
+	DenialRefUnresolvable        DenialCode = "REF_UNRESOLVABLE"
+	DenialRefMismatch            DenialCode = "REF_MISMATCH"
+	DenialOverrideInvalid        DenialCode = "OVERRIDE_INVALID"
+	DenialOverrideExpired        DenialCode = "OVERRIDE_EXPIRED"
+	DenialOverrideRevoked        DenialCode = "OVERRIDE_REVOKED"
+	DenialOverrideActionMismatch DenialCode = "OVERRIDE_ACTION_MISMATCH"
+	DenialOverrideRepoMismatch   DenialCode = "OVERRIDE_REPO_MISMATCH"
+	DenialOverrideSnapshotStale  DenialCode = "OVERRIDE_SNAPSHOT_STALE"
 )
 
 type ParseResult struct {
@@ -91,7 +110,7 @@ type commitTarget struct {
 	branchHintDetached  bool   // true when an earlier segment detached HEAD via --detach / switch -d
 	mutatedBeforePush   bool   // true when an earlier ref-mutating command touched the repo before push
 	partialPathspecs    bool
-	skipHook            bool // F-006: CROSSVERIFY_SKIP_HOOK=1 scoped to this specific command segment
+	overrideToken       string // CROSSVERIFY_OVERRIDE_TOKEN scoped to this specific command segment
 	targetRefs          []string
 	pushSpec            pushTargetSpec
 	pushDeleteOnly      bool              // F-001: true when push only deletes remote refs (no commit pushed)
@@ -1207,6 +1226,9 @@ func isPowerShellMethodCallPrefixWithMode(prefix string, exprMode, allowInlineAs
 	}
 	end := len(prefix)
 	if prefix[end-1] == ']' {
+		if !exprMode {
+			return false
+		}
 		openBr, ok := findPSOpenDelim(prefix, end-1)
 		if !ok || openBr+1 >= end-1 {
 			return false
@@ -1216,7 +1238,7 @@ func isPowerShellMethodCallPrefixWithMode(prefix string, exprMode, allowInlineAs
 			return false
 		}
 		first := typeArgs[0]
-		if !isIdentStartByte(first) && first != '[' {
+		if !isIdentStartByte(first) {
 			return false
 		}
 		end = openBr
@@ -1272,14 +1294,31 @@ func psMethodCallContext(tokens []shellToken, psMode psTokenMode) (exprMode, all
 	if len(tokens) == 0 {
 		return true, true, false
 	}
-	if rhsIdx, _, ok := extractPSScalarAssignPrefix(tokens); ok {
-		if rhsIdx == len(tokens) {
+	if rhsIdx, rhsRawFirst, ok := extractPSScalarAssignPrefix(tokens); ok {
+		var rhsToks []shellToken
+		if rhsRawFirst != "" {
+			firstToks, code, _ := tokenizeSegmentForDialectWithMode(rhsRawFirst, DialectPowerShell, false, psModeAssignRHS)
+			if code != DenialNone {
+				return false, false, false
+			}
+			rhsToks = make([]shellToken, 0, len(firstToks)+len(tokens)-rhsIdx)
+			rhsToks = append(rhsToks, firstToks...)
+			rhsToks = append(rhsToks, tokens[rhsIdx:]...)
+		} else {
+			rhsToks = tokens[rhsIdx:]
+		}
+		if len(rhsToks) == 0 {
 			return true, false, true
 		}
-		valid, expectOp := evalPSSafeExprPrefix(tokens[rhsIdx:], true)
+		valid, expectOp := evalPSSafeExprPrefix(rhsToks, true)
 		if valid && expectOp {
 			return true, false, true
 		}
+		return false, false, false
+	}
+	valid, expectOp := evalPSSafeExprPrefix(tokens, true)
+	if valid && expectOp {
+		return true, false, false
 	}
 	return false, false, false
 }
@@ -1738,7 +1777,7 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 				isCallArgList = isPowerShellMethodCallPrefixWithMode(rawPrefix, exprMode, allowInlineAssign, allowComma)
 			} else if dialect == DialectPOSIX {
 				prevByte := seg[i-1]
-				isCallArgList = isIdentContByte(prevByte) || prevByte == ']'
+				isCallArgList = isIdentContByte(prevByte)
 			}
 			if dialect == DialectPowerShell && !isCallArgList {
 				cs := cmdSubst{body: inner}
@@ -1974,30 +2013,19 @@ func lookupTrackedEnv(envMap map[string]trackedEnvValue, name string, caseInsens
 	return trackedEnvValue{}, false
 }
 
-func scanLeadingEnvAndCall(tokens []string, initIndex, initGitDir, initWorkTree string, initSkip bool) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, skipVal bool) {
-	st := make([]shellToken, len(tokens))
-	for i, s := range tokens {
-		st[i] = shellToken{val: s, hasExpand: valueHasDynamicExpansion(s)}
-	}
-	cmdIdx, indexVal, gitDirVal, workTreeVal, skipVal, _, _, _ = scanLeadingEnvAndCallWithTokens(
-		st, DialectPOSIX, true, initIndex, initGitDir, initWorkTree, initSkip, nil, false,
-	)
-	return
-}
-
 func scanLeadingEnvAndCallWithTokens(
 	tokens []shellToken,
 	dialect ShellDialect,
 	autoCompat bool,
 	initIndex, initGitDir, initWorkTree string,
-	initSkip bool,
+	initOverrideToken string,
 	initEnv map[string]trackedEnvValue,
 	initIgnoreEnv bool,
-) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, skipVal bool, segEnv map[string]trackedEnvValue, ignoreProcEnv bool, dynGitEnvErr string) {
+) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, overrideTokenVal string, segEnv map[string]trackedEnvValue, ignoreProcEnv bool, dynGitEnvErr string) {
 	indexVal = initIndex
 	gitDirVal = initGitDir
 	workTreeVal = initWorkTree
-	skipVal = initSkip
+	overrideTokenVal = initOverrideToken
 	segEnv = copyEnvMap(initEnv)
 	ignoreProcEnv = initIgnoreEnv
 
@@ -2041,8 +2069,12 @@ func scanLeadingEnvAndCallWithTokens(
 				if canon := canonicalGitEnvKeyWithCase(key, tokCI); canon != "" {
 					applyEnv(canon, val, dyn)
 				}
-				if isSkipHookEnvKey(key) {
-					skipVal = val == "1" && !dyn
+				if canon := canonicalOverrideTokenEnvKeyWithCase(key, tokCI); canon != "" {
+					if dyn {
+						overrideTokenVal = ""
+					} else {
+						overrideTokenVal = strings.TrimSpace(val)
+					}
 				}
 				if key != "" {
 					segEnv[key] = trackedEnvValue{val: val, set: true, dynamic: dyn}
@@ -2053,26 +2085,26 @@ func scanLeadingEnvAndCallWithTokens(
 		}
 		break
 	}
-	return i, indexVal, gitDirVal, workTreeVal, skipVal, segEnv, ignoreProcEnv, dynGitEnvErr
+	return i, indexVal, gitDirVal, workTreeVal, overrideTokenVal, segEnv, ignoreProcEnv, dynGitEnvErr
 }
 
 type wrapperSpec struct {
-	isWrapper       bool
-	childScript     string
-	altChildScripts []string
-	childDialect    ShellDialect
-	childDir        string
-	childEnv        map[string]trackedEnvValue
-	childIndex      string
-	childGitDir     string
-	childWorkTree   string
-	childSkip       bool
-	childIgnoreEnv  bool
-	childDynEnvErr  string
-	childCmdDelayed bool
-	failCode        DenialCode
-	failErr         string
-	noCommand       bool
+	isWrapper          bool
+	childScript        string
+	altChildScripts    []string
+	childDialect       ShellDialect
+	childDir           string
+	childEnv           map[string]trackedEnvValue
+	childIndex         string
+	childGitDir        string
+	childWorkTree      string
+	childOverrideToken string
+	childIgnoreEnv     bool
+	childDynEnvErr     string
+	childCmdDelayed    bool
+	failCode           DenialCode
+	failErr            string
+	noCommand          bool
 }
 
 func isShellExeName(exe string) bool {
@@ -2211,7 +2243,7 @@ func unwrapSimplePrefixWrapper(exe string, spec simplePrefixSpec, tokens []shell
 			res.childIndex = ""
 			res.childGitDir = ""
 			res.childWorkTree = ""
-			res.childSkip = false
+			res.childOverrideToken = ""
 			res.childEnv = map[string]trackedEnvValue{}
 			res.childIgnoreEnv = true
 			continue
@@ -2281,18 +2313,19 @@ func unwrapWrapperOrSubshell(
 	curDir string,
 	segEnv map[string]trackedEnvValue,
 	segIndex, segGitDir, segWorkTree string,
-	segSkip, segIgnoreEnv bool,
+	segOverrideToken string,
+	segIgnoreEnv bool,
 	segDynErr string,
 ) wrapperSpec {
 	res := wrapperSpec{
-		childDir:       curDir,
-		childEnv:       copyEnvMap(segEnv),
-		childIndex:     segIndex,
-		childGitDir:    segGitDir,
-		childWorkTree:  segWorkTree,
-		childSkip:      segSkip,
-		childIgnoreEnv: segIgnoreEnv,
-		childDynEnvErr: segDynErr,
+		childDir:           curDir,
+		childEnv:           copyEnvMap(segEnv),
+		childIndex:         segIndex,
+		childGitDir:        segGitDir,
+		childWorkTree:      segWorkTree,
+		childOverrideToken: segOverrideToken,
+		childIgnoreEnv:     segIgnoreEnv,
+		childDynEnvErr:     segDynErr,
 	}
 	if len(tokens) == 0 {
 		return res
@@ -2331,8 +2364,12 @@ func unwrapWrapperOrSubshell(
 				res.childWorkTree = newVal
 			}
 		}
-		if isSkipHookEnvKey(key) {
-			res.childSkip = set && !dyn && val == "1"
+		if canon := canonicalOverrideTokenEnvKeyWithCase(key, ci); canon != "" {
+			if set && !dyn {
+				res.childOverrideToken = strings.TrimSpace(val)
+			} else {
+				res.childOverrideToken = ""
+			}
 		}
 		if key != "" {
 			if set {
@@ -2388,7 +2425,7 @@ func unwrapWrapperOrSubshell(
 					res.childIndex = ""
 					res.childGitDir = ""
 					res.childWorkTree = ""
-					res.childSkip = false
+					res.childOverrideToken = ""
 					res.childEnv = map[string]trackedEnvValue{}
 					res.childIgnoreEnv = true
 					continue
@@ -2990,7 +3027,7 @@ func unwrapWrapperOrSubshell(
 					res.childIndex = ""
 					res.childGitDir = ""
 					res.childWorkTree = ""
-					res.childSkip = false
+					res.childOverrideToken = ""
 					res.childEnv = map[string]trackedEnvValue{}
 					res.childIgnoreEnv = true
 				default:
@@ -3383,25 +3420,15 @@ func parseMergeSourceRefs(args []string) []string {
 	return refs
 }
 
-func isSkipHookEnvKey(key string) bool {
-	return strings.EqualFold(stripEnvPrefix(key), "CROSSVERIFY_SKIP_HOOK")
-}
-
-// parseStandaloneSkipEnvUpdate detects standalone shell assignments/unsets for CROSSVERIFY_SKIP_HOOK
-// (e.g. `$env:CROSSVERIFY_SKIP_HOOK=1`, `export CROSSVERIFY_SKIP_HOOK=1`, `unset CROSSVERIFY_SKIP_HOOK`,
-// `set CROSSVERIFY_SKIP_HOOK=1`, `Set-Item Env:CROSSVERIFY_SKIP_HOOK 1`) affecting subsequent segments (F-006).
-func parseStandaloneSkipEnvUpdate(seg string) (val bool, matched bool) {
-	updates, ok := parseStandaloneEnvUpdates(seg)
-	if !ok {
-		return false, false
+func canonicalOverrideTokenEnvKeyWithCase(key string, caseInsensitive bool) string {
+	k := stripEnvPrefix(key)
+	if caseInsensitive || hasPowerShellEnvPrefix(key) {
+		k = strings.ToUpper(k)
 	}
-	for _, u := range updates {
-		if isSkipHookEnvKey(u.name) {
-			val = u.set && !u.dynamic && u.val == "1"
-			matched = true
-		}
+	if k == "CROSSVERIFY_OVERRIDE_TOKEN" {
+		return "CROSSVERIFY_OVERRIDE_TOKEN"
 	}
-	return val, matched
+	return ""
 }
 
 // hasPartialCommitArgs reports whether arguments following `git commit` narrow the commit
@@ -3905,7 +3932,7 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 					// If canonical env key matches directly without Env: (legacy compatibility), allow only if static
 					if canonicalGitEnvKeyWithCase(targetPath, true) == "" &&
 						canonicalGitConfigEnvKeyWithCase(targetPath, true) == "" &&
-						!isSkipHookEnvKey(targetPath) {
+						canonicalOverrideTokenEnvKeyWithCase(targetPath, true) == "" {
 						return nil, false
 					}
 					stripped = stripEnvPrefix(targetPath)
@@ -3985,7 +4012,7 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 					if !isEnvProv {
 						if canonicalGitEnvKeyWithCase(pt.val, true) == "" &&
 							canonicalGitConfigEnvKeyWithCase(pt.val, true) == "" &&
-							!isSkipHookEnvKey(pt.val) {
+							canonicalOverrideTokenEnvKeyWithCase(pt.val, true) == "" {
 							continue
 						}
 						stripped = stripEnvPrefix(pt.val)
@@ -4106,6 +4133,9 @@ func canonicalTrackedEnvKeyWithCase(key string, caseInsensitive bool) string {
 		return canon
 	}
 	if canon := canonicalGitEnvKeyWithCase(key, caseInsensitive); canon != "" {
+		return canon
+	}
+	if canon := canonicalOverrideTokenEnvKeyWithCase(key, caseInsensitive); canon != "" {
 		return canon
 	}
 	if caseInsensitive {
@@ -4394,7 +4424,7 @@ func sameTargetCore(a, b commitTarget) bool {
 		a.indexFile != b.indexFile ||
 		a.mutatedBeforePush != b.mutatedBeforePush ||
 		a.partialPathspecs != b.partialPathspecs ||
-		a.skipHook != b.skipHook ||
+		a.overrideToken != b.overrideToken ||
 		a.pushDeleteOnly != b.pushDeleteOnly ||
 		a.configEnvIgnoreProc != b.configEnvIgnoreProc ||
 		a.configEnvErr != b.configEnvErr {
@@ -4666,7 +4696,7 @@ func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect,
 		false,
 		dialect,
 		autoCompat,
-		strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1",
+		strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN")),
 		0,
 		0,
 		false,
@@ -5397,7 +5427,7 @@ func parseCommandRecursive(
 	initIgnoreEnv bool,
 	dialect ShellDialect,
 	autoCompat bool,
-	initSkip bool,
+	initOverrideToken string,
 	depth int,
 	substDepth int,
 	inheritedPipedInto bool,
@@ -5410,7 +5440,7 @@ func parseCommandRecursive(
 		workTree          string
 		envOverrides      map[string]trackedEnvValue
 		ignoreProcEnv     bool
-		skipHook          bool
+		overrideToken     string
 		dynUnknownEnv     bool
 		unknownDirTainted bool
 	}
@@ -5436,7 +5466,7 @@ func parseCommandRecursive(
 	}
 	sessionEnv := copyEnvMap(initEnv)
 	sessionIgnoreEnv := initIgnoreEnv
-	sessionSkip := initSkip
+	sessionOverrideToken := initOverrideToken
 	sessionDynUnknownEnv := false
 	var dirStack []string
 	var subshellStack []shellFrame
@@ -5495,7 +5525,7 @@ func parseCommandRecursive(
 					workTree:          sessionWorkTree,
 					envOverrides:      copyEnvMap(sessionEnv),
 					ignoreProcEnv:     sessionIgnoreEnv,
-					skipHook:          sessionSkip,
+					overrideToken:     sessionOverrideToken,
 					dynUnknownEnv:     sessionDynUnknownEnv,
 					unknownDirTainted: unknownDirTainted,
 				})
@@ -5525,7 +5555,7 @@ func parseCommandRecursive(
 				sessionWorkTree = top.workTree
 				sessionEnv = top.envOverrides
 				sessionIgnoreEnv = top.ignoreProcEnv
-				sessionSkip = top.skipHook
+				sessionOverrideToken = top.overrideToken
 				sessionDynUnknownEnv = top.dynUnknownEnv
 				unknownDirTainted = top.unknownDirTainted
 			}
@@ -5570,7 +5600,7 @@ func parseCommandRecursive(
 						sessionIgnoreEnv,
 						subDialect,
 						autoCompat,
-						sessionSkip,
+						sessionOverrideToken,
 						depth,
 						substDepth+1,
 						false,
@@ -5597,6 +5627,7 @@ func parseCommandRecursive(
 			for _, u := range updates {
 				if u.dynamicUnknown {
 					sessionDynUnknownEnv = true
+					sessionOverrideToken = ""
 					continue
 				}
 				ci := caseInsensitive || u.caseInsensitive
@@ -5608,8 +5639,12 @@ func parseCommandRecursive(
 						applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, canon, "")
 					}
 				}
-				if isSkipHookEnvKey(key) {
-					sessionSkip = u.set && !u.dynamic && u.val == "1"
+				if canon := canonicalOverrideTokenEnvKeyWithCase(key, ci); canon != "" {
+					if u.set && !u.dynamic {
+						sessionOverrideToken = strings.TrimSpace(u.val)
+					} else {
+						sessionOverrideToken = ""
+					}
 				}
 				if key != "" {
 					if u.set {
@@ -5630,6 +5665,13 @@ func parseCommandRecursive(
 
 		if dialect == DialectPowerShell || autoCompat {
 			if rhsStr, isSafe, isAssign := isPowerShellScalarAssign(tokens); isAssign {
+				if dialect != DialectPowerShell {
+					if forb, unsup := scanCmdSubs(tokens); forb != nil {
+						return *forb
+					} else if unsup != nil {
+						return *unsup
+					}
+				}
 				if !isSafe && rhsStr != "" {
 					if depth >= maxWrapperDepth {
 						return failUnsupported(DenialSyntaxWrapperDepth, "wrapper depth exceeded during assignment evaluation")
@@ -5649,7 +5691,7 @@ func parseCommandRecursive(
 						sessionIgnoreEnv,
 						DialectPowerShell,
 						autoCompat,
-						sessionSkip,
+						sessionOverrideToken,
 						depth+1,
 						substDepth,
 						false,
@@ -5662,10 +5704,12 @@ func parseCommandRecursive(
 					popSubshells()
 					continue
 				}
-				if forb, unsup := scanCmdSubs(tokens); forb != nil {
-					return *forb
-				} else if unsup != nil {
-					return *unsup
+				if dialect == DialectPowerShell {
+					if forb, unsup := scanCmdSubs(tokens); forb != nil {
+						return *forb
+					} else if unsup != nil {
+						return *unsup
+					}
 				}
 				popSubshells()
 				continue
@@ -5739,8 +5783,8 @@ func parseCommandRecursive(
 			continue
 		}
 
-		i, segIndex, segGitDir, segWorkTree, segSkip, segEnv, segIgnoreEnv, segDynGitErr := scanLeadingEnvAndCallWithTokens(
-			tokens, dialect, autoCompat, sessionIndex, sessionGitDir, sessionWorkTree, sessionSkip, sessionEnv, sessionIgnoreEnv,
+		i, segIndex, segGitDir, segWorkTree, segOverrideToken, segEnv, segIgnoreEnv, segDynGitErr := scanLeadingEnvAndCallWithTokens(
+			tokens, dialect, autoCompat, sessionIndex, sessionGitDir, sessionWorkTree, sessionOverrideToken, sessionEnv, sessionIgnoreEnv,
 		)
 		if i >= len(tokens) {
 			// Bare call operator '&' or '.' with no command
@@ -5768,7 +5812,7 @@ func parseCommandRecursive(
 			segIndex,
 			segGitDir,
 			segWorkTree,
-			segSkip,
+			segOverrideToken,
 			segIgnoreEnv,
 			segDynGitErr,
 		)
@@ -5824,7 +5868,7 @@ func parseCommandRecursive(
 					w.childIgnoreEnv,
 					w.childDialect,
 					autoCompat && w.childDialect == dialect,
-					w.childSkip,
+					w.childOverrideToken,
 					depth+1,
 					substDepth,
 					passPipe,
@@ -6451,7 +6495,7 @@ func parseCommandRecursive(
 					branchHintDetached:  hintState.detached,
 					mutatedBeforePush:   mutatedBeforePush,
 					partialPathspecs:    action == "commit" && hasPartialCommitArgs(subArgVals),
-					skipHook:            segSkip,
+					overrideToken:       segOverrideToken,
 					targetRefs:          targetRefs,
 					pushSpec:            pSpec,
 					pushDeleteOnly:      pSpec.deleteOnly,
@@ -6496,61 +6540,4 @@ func parseCommandRecursive(
 		Status:  ParseOKNonGated,
 		Dialect: dialect,
 	}
-}
-
-// hasSkipHatch reports whether CROSSVERIFY_SKIP_HOOK=1 is active in the environment
-// or in a leading/standalone shell assignment for cmdLine.
-func hasSkipHatch(cmdLine string) bool {
-	if strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1" {
-		return true
-	}
-	return hasSkipHatchInCmd(cmdLine, DialectAuto, false, 0)
-}
-
-func hasSkipHatchInCmd(cmdLine string, dialect ShellDialect, initSkip bool, depth int) bool {
-	sessionSkip := initSkip
-	splitD := dialect
-	if splitD == DialectAuto {
-		splitD = DialectPOSIX
-	}
-	segments, code, _ := splitSegmentsForDialect(cmdLine, splitD)
-	if code != DenialNone {
-		return false
-	}
-	for _, seg := range segments {
-		trimmed := strings.TrimSpace(seg.text)
-		if dialect == DialectCmd {
-			trimmed = stripCmdEchoPrefix(trimmed)
-		}
-		if trimmed == "" {
-			continue
-		}
-		if skipEnvAssignRe.MatchString(trimmed) {
-			return true
-		}
-		if skipVal, ok := parseStandaloneSkipEnvUpdate(trimmed); ok {
-			sessionSkip = skipVal
-			if sessionSkip {
-				return true
-			}
-			continue
-		}
-		tokens, tcode, _ := tokenizeSegmentForDialect(trimmed, splitD, dialect == DialectAuto)
-		if tcode != DenialNone || len(tokens) == 0 {
-			continue
-		}
-		i, _, _, _, segSkip, _, _, _ := scanLeadingEnvAndCallWithTokens(tokens, splitD, dialect == DialectAuto, "", "", "", sessionSkip, nil, false)
-		if segSkip {
-			return true
-		}
-		if depth < maxWrapperDepth && i < len(tokens) {
-			w := unwrapWrapperOrSubshell(tokens[i:], splitD, dialect == DialectAuto, "", nil, "", "", "", segSkip, false, "")
-			if w.isWrapper && w.failCode == DenialNone && !w.noCommand {
-				if hasSkipHatchInCmd(w.childScript, w.childDialect, w.childSkip, depth+1) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }

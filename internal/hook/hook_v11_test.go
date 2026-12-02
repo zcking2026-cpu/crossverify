@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/config"
 	"crossverify/internal/gate"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
@@ -92,15 +93,107 @@ func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
 }
 
 func TestV11HookSkipHatchNotTriggeredByCommitMessageAndPowerShellGitDetected(t *testing.T) {
-	// F-003: Commit message mentioning CROSSVERIFY_SKIP_HOOK=1 MUST NOT bypass the commit gate!
-	if hasSkipHatch(`git commit -m "fix CROSSVERIFY_SKIP_HOOK=1 parsing"`) {
-		t.Fatalf("commit message containing CROSSVERIFY_SKIP_HOOK=1 must NOT trigger skip hatch")
+	repo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// override test\n"), 0o600)
+	if out, err := exec.Command("git", "-C", repo, "add", "app.go").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, string(out))
 	}
-	if !hasSkipHatch(`CROSSVERIFY_SKIP_HOOK=1 git commit -m "user approved"`) {
-		t.Fatalf("leading POSIX env assignment must trigger skip hatch")
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
 	}
-	if !hasSkipHatch(`$env:CROSSVERIFY_SKIP_HOOK=1; git commit -m "user approved"`) {
-		t.Fatalf("PowerShell $env:CROSSVERIFY_SKIP_HOOK=1 segment must trigger skip hatch")
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	now := time.Now().UTC()
+	if err := session.InitHumanOverrideAuth(authPath, "human-pass-v11", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	normRepo, err := config.NormalizeWorkspacePath(repo)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath: %v", err)
+	}
+	normGitDir, err := config.NormalizeWorkspacePath(filepath.Join(repo, ".git"))
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath git: %v", err)
+	}
+	sb, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	validTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "commit",
+		Reason:              "v11 override test",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		CommitBinding:       session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", now),
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride: %v", err)
+	}
+
+	runPreToolOverride := func(cmdLine string) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithOverrideAuth(bytes.NewReader(payload), &out, &errOut, sessDir, authPath); code != 0 {
+			t.Fatalf("RunPreToolWithOverrideAuth(%q) exit %d: out=%q err=%q", cmdLine, code, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+
+	// 1. CROSSVERIFY_SKIP_HOOK=1 NEVER bypasses (commit message, leading POSIX, PowerShell $env:, or process env).
+	t.Setenv("CROSSVERIFY_SKIP_HOOK", "1")
+	for _, cmdLine := range []string{
+		`git commit -m "fix CROSSVERIFY_SKIP_HOOK=1 parsing"`,
+		`CROSSVERIFY_SKIP_HOOK=1 git commit -m "user approved"`,
+		`$env:CROSSVERIFY_SKIP_HOOK=1; git commit -m "user approved"`,
+	} {
+		if out := runPreToolOverride(cmdLine); !strings.Contains(out, `"decision":"deny"`) {
+			t.Fatalf("CROSSVERIFY_SKIP_HOOK=1 (%q) must NEVER bypass, got %s", cmdLine, out)
+		}
+	}
+
+	// 2. CROSSVERIFY_OVERRIDE_TOKEN inside commit message MUST NOT trigger override; forged token MUST DENY!
+	msgCmd := fmt.Sprintf(`git commit -m "fix CROSSVERIFY_OVERRIDE_TOKEN=%s parsing"`, validTok)
+	if res := ParseCommand(msgCmd, repo); len(res.Targets) != 1 || res.Targets[0].overrideToken != "" {
+		t.Fatalf("commit message must NOT populate overrideToken, got %+v", res.Targets)
+	}
+	if out := runPreToolOverride(msgCmd); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("commit message containing valid CROSSVERIFY_OVERRIDE_TOKEN must DENY, got %s", out)
+	}
+	if out := runPreToolOverride(`CROSSVERIFY_OVERRIDE_TOKEN=ovr_0123456789abcdef.` + strings.Repeat("0", 64) + ` git commit -m "forged"`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("forged CROSSVERIFY_OVERRIDE_TOKEN must DENY, got %s", out)
+	}
+
+	// 3. Leading POSIX and PowerShell $env:CROSSVERIFY_OVERRIDE_TOKEN=<valid> verify cleanly and ALLOW!
+	posixCmd := fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git commit -m "user approved"`, validTok)
+	if res := ParseCommand(posixCmd, repo); len(res.Targets) != 1 || res.Targets[0].overrideToken != validTok {
+		t.Fatalf("leading POSIX CROSSVERIFY_OVERRIDE_TOKEN not extracted: %+v", res.Targets)
+	}
+	if out := runPreToolOverride(posixCmd); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("leading POSIX valid CROSSVERIFY_OVERRIDE_TOKEN must ALLOW, got %s", out)
+	}
+	psCmd := fmt.Sprintf(`$env:CROSSVERIFY_OVERRIDE_TOKEN=%q; git commit -m "user approved"`, validTok)
+	if res := ParseCommand(psCmd, repo); len(res.Targets) != 1 || res.Targets[0].overrideToken != validTok {
+		t.Fatalf("PowerShell $env:CROSSVERIFY_OVERRIDE_TOKEN not extracted: %+v", res.Targets)
+	}
+	if out := runPreToolOverride(psCmd); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("PowerShell valid CROSSVERIFY_OVERRIDE_TOKEN must ALLOW, got %s", out)
 	}
 
 	// F-002: PowerShell call operator `& "C:\Program Files\Git\cmd\git.exe" commit` must be detected.
@@ -245,8 +338,8 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 	})
 
 	// 1. Attempting to commit while in MM state (index=Bad, worktree=Good) MUST be DENIED!
-	if ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second)); ok || !strings.Contains(reason, "diverged") {
-		t.Fatalf("expected partially-staged MM commit to be denied, got ok=%v reason=%q", ok, reason)
+	if dec := CheckWorkspacePassDecision(sessDir, repo, passTime.Add(1*time.Second)); dec.Allowed || dec.Code != DenialIndexWorktreeDiverged {
+		t.Fatalf("expected partially-staged MM commit to be denied with DenialIndexWorktreeDiverged, got %+v", dec)
 	}
 
 	// 2. Reverting working tree to stale staged Bad (so status is "M ", with backdated mtime) MUST STILL be DENIED
@@ -254,21 +347,36 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 	_ = os.WriteFile(appPath, []byte("package app\nfunc Bad() {}\n"), 0o600)
 	oldTime := passTime.Add(-30 * time.Second)
 	_ = os.Chtimes(appPath, oldTime, oldTime)
-	if ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second)); ok || !strings.Contains(reason, "differs from verified review") {
-		t.Fatalf("expected staged Bad blob mismatch against verified Good OID to be denied, got ok=%v reason=%q", ok, reason)
+	if dec := CheckWorkspacePassDecision(sessDir, repo, passTime.Add(1*time.Second)); dec.Allowed || dec.Code != DenialSnapshotMismatch {
+		t.Fatalf("expected staged Bad blob mismatch against verified Good OID to be denied with DenialSnapshotMismatch, got %+v", dec)
 	}
 
 	// 3. Normal legitimate flow: restore reviewed Good bytes, run `git add app.go`, and commit -> ALLOWED!
 	_ = os.WriteFile(appPath, []byte("package app\nfunc Good() {}\n"), 0o600)
 	run("add", "app.go")
-	if ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second)); !ok {
-		t.Fatalf("expected staging exact reviewed Good content to be allowed, got ok=%v reason=%q", ok, reason)
+	if dec := CheckWorkspacePassDecision(sessDir, repo, passTime.Add(1*time.Second)); !dec.Allowed || dec.Code != DenialNone {
+		t.Fatalf("expected staging exact reviewed Good content to be allowed, got %+v", dec)
 	}
 
-	// 4. F-001b: Mode-only index change (+x) preserving exact blob OID MUST be DENIED!
+	// 4a. F-001b: Mode-only index change (+x) without disk chmod MUST be DENIED
+	// (core.filemode=true -> DenialIndexWorktreeDiverged; core.filemode=false -> DenialSnapshotMismatch).
 	run("update-index", "--chmod=+x", "app.go")
-	if ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second)); ok || !strings.Contains(reason, "differs from verified review") {
-		t.Fatalf("expected post-PASS chmod=+x mode-only index change to be denied, got ok=%v reason=%q", ok, reason)
+	dec4a := CheckWorkspacePassDecision(sessDir, repo, passTime.Add(1*time.Second))
+	wantCode4a := DenialSnapshotMismatch
+	if gitUseFilemode(repo, sandbox.GitRunOptions{}) {
+		wantCode4a = DenialIndexWorktreeDiverged
+	}
+	if dec4a.Allowed || dec4a.Code != wantCode4a {
+		t.Fatalf("expected post-PASS chmod=+x without disk chmod to be denied with %s, got %+v", wantCode4a, dec4a)
+	}
+
+	// 4b. Mode-only change where index AND worktree agree on 100755 with identical blob OID MUST be DENIED with DenialSnapshotMismatch on ALL platforms!
+	if err := os.Chmod(appPath, 0o755); err != nil {
+		t.Fatalf("os.Chmod 0755: %v", err)
+	}
+	run("update-index", "--chmod=+x", "app.go")
+	if dec4b := CheckWorkspacePassDecision(sessDir, repo, passTime.Add(1*time.Second)); dec4b.Allowed || dec4b.Code != DenialSnapshotMismatch {
+		t.Fatalf("expected post-PASS aligned 100755 mode change to be denied with DenialSnapshotMismatch, got %+v", dec4b)
 	}
 
 	// 5. F-001a: Addition reviewed as new file later staged alongside unreviewed deletion of identical tracked file
@@ -309,8 +417,8 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 	// After PASS: delete orig.go and stage copy.go -> Git reports `R  orig.go -> copy.go`!
 	runRen("rm", "orig.go")
 	runRen("add", "copy.go")
-	if ok, reason := CheckWorkspacePass(sessDirRen, repoRen, passRen.Add(1*time.Second)); ok || !strings.Contains(reason, "renamed/deleted without review") {
-		t.Fatalf("expected unreviewed rename source orig.go to be denied, got ok=%v reason=%q", ok, reason)
+	if decRen := CheckWorkspacePassDecision(sessDirRen, repoRen, passRen.Add(1*time.Second)); decRen.Allowed || decRen.Code != DenialRenameUnreviewed {
+		t.Fatalf("expected unreviewed rename source orig.go to be denied with DenialRenameUnreviewed, got %+v", decRen)
 	}
 
 	// 6. F-012: Untrimmed leading-space filename deletion reviewed before PASS MUST be ALLOWED (no strings.TrimSpace)!
@@ -1353,15 +1461,56 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 		t.Fatalf("F-005: checkout in repo A must not leak feature branch hint to -C repo B commit on main, got %s", out)
 	}
 
-	// 6. F-006: CROSSVERIFY_SKIP_HOOK=1 must stay strictly scoped to its segment / subsequent segments!
-	if out := runPreTool(unreviewedRepo, `CROSSVERIFY_SKIP_HOOK=1 git commit -m "skip commit" && git push origin main`); !strings.Contains(out, `"decision":"deny"`) {
-		t.Fatalf("F-006: leading CROSSVERIFY_SKIP_HOOK=1 on commit must NOT exempt following git push, got %s", out)
+	// 6. CROSSVERIFY_SKIP_HOOK=1 NEVER bypasses, and CROSSVERIFY_OVERRIDE_TOKEN stays strictly scoped to its segment / subsequent segments!
+	if out := runPreTool(unreviewedRepo, `$env:CROSSVERIFY_SKIP_HOOK=1; git push origin main`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("CROSSVERIFY_SKIP_HOOK=1 must NEVER exempt git push, got %s", out)
 	}
-	if out := runPreTool(unreviewedRepo, `git push origin main; $env:CROSSVERIFY_SKIP_HOOK=1; git commit -m "skip later"`); !strings.Contains(out, `"decision":"deny"`) {
-		t.Fatalf("F-006: later $env:CROSSVERIFY_SKIP_HOOK=1 must NOT retroactively exempt earlier git push, got %s", out)
+	ovrAuthPath := filepath.Join(t.TempDir(), "override_auth.json")
+	ovrNow := time.Now().UTC()
+	if err := session.InitHumanOverrideAuth(ovrAuthPath, "human-v11-pass", ovrNow); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
 	}
-	if out := runPreTool(unreviewedRepo, `$env:CROSSVERIFY_SKIP_HOOK=1; git push origin main`); !strings.Contains(out, `"decision":"allow"`) {
-		t.Fatalf("F-006: standalone $env:CROSSVERIFY_SKIP_HOOK=1 must exempt subsequent git push, got %s", out)
+	ovrFP, _ := session.LoadOverrideAuthFingerprint(ovrAuthPath)
+	normUnrev, _ := config.NormalizeWorkspacePath(unreviewedRepo)
+	normUnrevGit, _ := config.NormalizeWorkspacePath(filepath.Join(unreviewedRepo, ".git"))
+	unrevHead := runGit(unreviewedRepo, "rev-parse", "HEAD")
+	unrevTree := runGit(unreviewedRepo, "rev-parse", "HEAD^{tree}")
+	pushOvrTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       normUnrev,
+		GitDir:              normUnrevGit,
+		Action:              "push",
+		Reason:              "segment-scoping check",
+		AuthFingerprint:     ovrFP,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           ovrNow,
+		ExpiresAt:           ovrNow.Add(15 * time.Minute),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: unrevHead, TreeSHA: unrevTree}},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride push: %v", err)
+	}
+	runPreToolWithOverride := func(cwd, cmdLine string) string {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           cwd,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithOverrideAuth(bytes.NewReader(raw), &out, &errOut, sessDir, ovrAuthPath); code != 0 {
+			t.Fatalf("RunPreToolWithOverrideAuth(%q) exit %d: out=%q err=%q", cmdLine, code, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+	if out := runPreToolWithOverride(unreviewedRepo, fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin main && git push origin main`, pushOvrTok)); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("leading CROSSVERIFY_OVERRIDE_TOKEN on first segment must NOT exempt second git push, got %s", out)
+	}
+	if out := runPreToolWithOverride(unreviewedRepo, fmt.Sprintf(`git push origin main; $env:CROSSVERIFY_OVERRIDE_TOKEN=%q; git commit -m "later"`, pushOvrTok)); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("later $env:CROSSVERIFY_OVERRIDE_TOKEN must NOT retroactively exempt earlier git push, got %s", out)
+	}
+	if out := runPreToolWithOverride(unreviewedRepo, fmt.Sprintf(`$env:CROSSVERIFY_OVERRIDE_TOKEN=%q; git push origin main`, pushOvrTok)); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("standalone $env:CROSSVERIFY_OVERRIDE_TOKEN must authorize subsequent matching git push, got %s", out)
 	}
 }
 

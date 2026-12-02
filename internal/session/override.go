@@ -1,0 +1,512 @@
+package session
+
+import (
+	"bytes"
+	"context"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"crossverify/internal/types"
+)
+
+const (
+	OverridePBKDF2Iterations = 600000
+	MinOverridePassphraseLen = 8
+	DefaultOverrideTTL       = 15 * time.Minute
+	MaxOverrideTTL           = 60 * time.Minute
+)
+
+var (
+	ErrOverrideInvalid      = errors.New("human override token is invalid")
+	ErrOverrideExpired      = errors.New("human override token has expired")
+	ErrOverrideRevoked      = errors.New("human override token has been revoked")
+	ErrOverrideAuthMismatch = errors.New("human override token does not match current override_auth.json")
+
+	validOverrideID = regexp.MustCompile(`^ovr_[0-9a-f]{16}$`)
+)
+
+func parseDarwinDSCacheDir(out string) (string, error) {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "dir:") {
+			continue
+		}
+		dir := strings.TrimSpace(strings.TrimPrefix(line, "dir:"))
+		if dir == "" || !strings.HasPrefix(dir, "/") {
+			return "", fmt.Errorf("dscacheutil returned invalid home dir %q", dir)
+		}
+		return dir, nil
+	}
+	return "", errors.New("dscacheutil output missing dir entry")
+}
+
+func resolveDarwinHomeDir(uid int) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/dscacheutil", "-q", "user", "-a", "uid", strconv.Itoa(uid))
+	var outB, errB bytes.Buffer
+	cmd.Stdout = &outB
+	cmd.Stderr = &errB
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("dscacheutil failed: %w (%s)", err, strings.TrimSpace(errB.String()))
+	}
+	return parseDarwinDSCacheDir(outB.String())
+}
+
+func resolveOSHomeDir() (string, error) {
+	u, err := user.Current()
+	if err == nil && strings.TrimSpace(u.HomeDir) != "" {
+		return strings.TrimSpace(u.HomeDir), nil
+	}
+	if runtime.GOOS == "darwin" {
+		home, derr := resolveDarwinHomeDir(os.Getuid())
+		if derr == nil && strings.TrimSpace(home) != "" {
+			return strings.TrimSpace(home), nil
+		}
+		if derr != nil {
+			return "", fmt.Errorf("resolve OS user home directory (user.Current: %v; dscacheutil: %w)", err, derr)
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve OS user home directory: %w", err)
+	}
+	return "", errors.New("resolved OS user home directory is empty")
+}
+
+// DefaultOverrideAuthPath returns the environment-independent OS-homed path for override_auth.json.
+// Never reads HOME, XDG_CONFIG_HOME, APPDATA, USERPROFILE, or CROSSVERIFY_* environment variables.
+func DefaultOverrideAuthPath() (string, error) {
+	homeDir, err := resolveOSHomeDir()
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(homeDir, "AppData", "Roaming", "crossverify", "override_auth.json"), nil
+	}
+	return filepath.Join(homeDir, ".config", "crossverify", "override_auth.json"), nil
+}
+
+func isValidHexLen(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitHexOID(s string) bool {
+	return isValidHexLen(s, 40) || isValidHexLen(s, 64)
+}
+
+// ComputeOverrideAuthFingerprint computes sha256(SaltHex + ":" + HashHex).
+func ComputeOverrideAuthFingerprint(auth *types.HumanOverrideAuth) string {
+	if auth == nil {
+		return ""
+	}
+	material := strings.ToLower(strings.TrimSpace(auth.SaltHex)) + ":" + strings.ToLower(strings.TrimSpace(auth.HashHex))
+	sum := sha256.Sum256([]byte(material))
+	return hex.EncodeToString(sum[:])
+}
+
+func validateOverridePassphrase(passphrase string) error {
+	if len(passphrase) < MinOverridePassphraseLen || strings.TrimSpace(passphrase) == "" {
+		return fmt.Errorf("override passphrase must be at least %d characters and non-blank", MinOverridePassphraseLen)
+	}
+	return nil
+}
+
+func buildOverrideAuthRecord(passphrase string, now time.Time) ([]byte, error) {
+	if err := validateOverridePassphrase(passphrase); err != nil {
+		return nil, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	salt := make([]byte, 32)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, fmt.Errorf("generate override salt: %w", err)
+	}
+	hash, err := pbkdf2.Key(sha256.New, passphrase, salt, OverridePBKDF2Iterations, 32)
+	if err != nil {
+		return nil, fmt.Errorf("derive pbkdf2 key: %w", err)
+	}
+	rec := types.HumanOverrideAuth{
+		SchemaVersion: types.CurrentOverrideSchemaVersion,
+		Algorithm:     "pbkdf2-sha256",
+		Iterations:    OverridePBKDF2Iterations,
+		SaltHex:       hex.EncodeToString(salt),
+		HashHex:       hex.EncodeToString(hash),
+		UpdatedAt:     now.UTC(),
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal override auth: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
+// InitHumanOverrideAuth initializes override_auth.json atomically and refuses to overwrite if it exists.
+func InitHumanOverrideAuth(authPath, passphrase string, now time.Time) error {
+	if strings.TrimSpace(authPath) == "" {
+		return errors.New("override auth path is empty")
+	}
+	if _, err := os.Lstat(authPath); err == nil {
+		return fmt.Errorf("%w: override auth already initialized at %s (use --rotate to change passphrase)", os.ErrExist, authPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat override auth %s: %w", authPath, err)
+	}
+	data, err := buildOverrideAuthRecord(passphrase, now)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
+		return fmt.Errorf("create override auth dir: %w", err)
+	}
+	f, err := os.OpenFile(authPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%w: override auth already initialized at %s (use --rotate to change passphrase)", os.ErrExist, authPath)
+		}
+		return fmt.Errorf("create override auth %s: %w", authPath, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(authPath)
+		return fmt.Errorf("write override auth %s: %w", authPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(authPath)
+		return fmt.Errorf("sync override auth %s: %w", authPath, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(authPath)
+		return fmt.Errorf("close override auth %s: %w", authPath, err)
+	}
+	return nil
+}
+
+func loadAndValidateOverrideAuth(authPath string) (*types.HumanOverrideAuth, []byte, []byte, error) {
+	if strings.TrimSpace(authPath) == "" {
+		return nil, nil, nil, errors.New("override auth path is empty")
+	}
+	raw, err := os.ReadFile(authPath)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read override auth %s: %w", authPath, err)
+	}
+	var auth types.HumanOverrideAuth
+	if err := json.Unmarshal(raw, &auth); err != nil {
+		return nil, nil, nil, fmt.Errorf("parse override auth %s: %w", authPath, err)
+	}
+	if auth.SchemaVersion != types.CurrentOverrideSchemaVersion {
+		return nil, nil, nil, fmt.Errorf("unsupported override auth schema_version %d", auth.SchemaVersion)
+	}
+	if auth.Algorithm != "pbkdf2-sha256" {
+		return nil, nil, nil, fmt.Errorf("unsupported override auth algorithm %q", auth.Algorithm)
+	}
+	if auth.Iterations < OverridePBKDF2Iterations {
+		return nil, nil, nil, fmt.Errorf("override auth iterations %d below minimum %d", auth.Iterations, OverridePBKDF2Iterations)
+	}
+	if !isValidHexLen(auth.SaltHex, 64) || !isValidHexLen(auth.HashHex, 64) {
+		return nil, nil, nil, errors.New("override auth salt_hex or hash_hex invalid")
+	}
+	salt, err := hex.DecodeString(auth.SaltHex)
+	if err != nil || len(salt) != 32 {
+		return nil, nil, nil, errors.New("override auth salt_hex decode failed")
+	}
+	hash, err := hex.DecodeString(auth.HashHex)
+	if err != nil || len(hash) != 32 {
+		return nil, nil, nil, errors.New("override auth hash_hex decode failed")
+	}
+	return &auth, salt, hash, nil
+}
+
+// LoadOverrideAuthFingerprint loads and validates override_auth.json and returns its fingerprint.
+func LoadOverrideAuthFingerprint(authPath string) (string, error) {
+	auth, _, _, err := loadAndValidateOverrideAuth(authPath)
+	if err != nil {
+		return "", err
+	}
+	return ComputeOverrideAuthFingerprint(auth), nil
+}
+
+// VerifyHumanOverridePassphrase verifies passphrase against override_auth.json in constant time.
+func VerifyHumanOverridePassphrase(authPath, passphrase string) (string, error) {
+	auth, salt, wantHash, err := loadAndValidateOverrideAuth(authPath)
+	if err != nil {
+		return "", err
+	}
+	cand, err := pbkdf2.Key(sha256.New, passphrase, salt, auth.Iterations, 32)
+	if err != nil {
+		return "", fmt.Errorf("derive pbkdf2 key: %w", err)
+	}
+	if subtle.ConstantTimeCompare(cand, wantHash) != 1 {
+		return "", errors.New("invalid human override passphrase")
+	}
+	return ComputeOverrideAuthFingerprint(auth), nil
+}
+
+// RotateHumanOverrideAuth verifies oldPassphrase, derives a fresh salt/hash for newPassphrase,
+// and atomically replaces override_auth.json.
+func RotateHumanOverrideAuth(authPath, oldPassphrase, newPassphrase string, now time.Time) error {
+	if _, err := VerifyHumanOverridePassphrase(authPath, oldPassphrase); err != nil {
+		return err
+	}
+	data, err := buildOverrideAuthRecord(newPassphrase, now)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
+		return fmt.Errorf("create override auth dir: %w", err)
+	}
+	return writeAtomicFile(authPath, data)
+}
+
+func (s *Store) overridesDir() string {
+	return filepath.Join(s.dir, "overrides")
+}
+
+func (s *Store) overridePath(overrideID string) string {
+	return filepath.Join(s.overridesDir(), overrideID+".json")
+}
+
+func validateOverrideActionAndSnapshot(rec *types.HumanOverride) error {
+	if rec == nil {
+		return errors.New("override record is nil")
+	}
+	switch rec.Action {
+	case "commit":
+		if rec.CommitBinding == nil {
+			return errors.New("commit override requires non-nil CommitBinding")
+		}
+		if rec.CommitBinding.GitUnavailable {
+			return errors.New("commit override cannot have GitUnavailable=true")
+		}
+		if !((rec.CommitBinding.FileHashesTracked && rec.CommitBinding.DeletedFilesTracked) || rec.CommitBinding.TreeSHA != "") {
+			return errors.New("commit override requires a complete snapshot")
+		}
+		if len(rec.AuthorizedRefs) != 0 {
+			return errors.New("commit override must not carry AuthorizedRefs")
+		}
+		return nil
+	case "push", "merge":
+		if rec.CommitBinding != nil {
+			return fmt.Errorf("%s override must not carry CommitBinding", rec.Action)
+		}
+		if len(rec.AuthorizedRefs) == 0 {
+			return fmt.Errorf("%s override requires at least one AuthorizedRefs snapshot", rec.Action)
+		}
+		for _, snap := range rec.AuthorizedRefs {
+			if !isValidGitHexOID(snap.CommitSHA) || !isValidGitHexOID(snap.TreeSHA) {
+				return fmt.Errorf("%s override AuthorizedRefs entry has invalid commit/tree SHA", rec.Action)
+			}
+			if snap.Ref != "" && !strings.HasPrefix(snap.Ref, "refs/") {
+				return fmt.Errorf("%s override AuthorizedRefs ref %q must be empty or canonical refs/*", rec.Action, snap.Ref)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported override action %q (allowed: commit, push, merge)", rec.Action)
+	}
+}
+
+func validateOverrideMetadata(rec *types.HumanOverride) error {
+	if rec == nil {
+		return errors.New("override record is nil")
+	}
+	if !rec.CreatedByTTY {
+		return errors.New("override must be created from an interactive TTY")
+	}
+	if !rec.HumanSecretVerified {
+		return errors.New("override requires verified human passphrase")
+	}
+	if strings.TrimSpace(rec.Reason) == "" {
+		return errors.New("override reason must be non-empty")
+	}
+	if !isValidHexLen(rec.AuthFingerprint, 64) {
+		return errors.New("override auth_fingerprint must be 64 hex chars")
+	}
+	if strings.TrimSpace(rec.WorkspacePath) == "" {
+		return errors.New("override workspace_path must be non-empty")
+	}
+	if strings.TrimSpace(rec.GitDir) == "" {
+		return errors.New("override git_dir must be non-empty")
+	}
+	if rec.CreatedAt.IsZero() {
+		return errors.New("override created_at must be set")
+	}
+	if !rec.ExpiresAt.After(rec.CreatedAt) {
+		return errors.New("override expires_at must be after created_at")
+	}
+	if rec.ExpiresAt.Sub(rec.CreatedAt) > MaxOverrideTTL {
+		return fmt.Errorf("override TTL exceeds maximum %s", MaxOverrideTTL)
+	}
+	return validateOverrideActionAndSnapshot(rec)
+}
+
+// CreateHumanOverride validates and persists a human override record under lock, returning
+// the one-time raw bearer token `<overrideID>.<secret>` while storing ONLY its SHA-256 digest.
+func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
+	if rec == nil {
+		return "", errors.New("override record is nil")
+	}
+	if rec.RevokedAt != nil {
+		return "", errors.New("cannot create an already-revoked override")
+	}
+	if err := validateOverrideMetadata(rec); err != nil {
+		return "", err
+	}
+	overrideID := "ovr_" + randomHex(8)
+	secret := randomHex(32)
+	rawToken := overrideID + "." + secret
+	sum := sha256.Sum256([]byte(rawToken))
+	tokenHash := hex.EncodeToString(sum[:])
+
+	cp := *rec
+	cp.SchemaVersion = types.CurrentOverrideSchemaVersion
+	cp.OverrideID = overrideID
+	cp.TokenSHA256 = tokenHash
+	cp.AuthFingerprint = strings.ToLower(cp.AuthFingerprint)
+	if rec.AuthorizedRefs != nil {
+		cp.AuthorizedRefs = append([]types.AuthorizedRefSnapshot(nil), rec.AuthorizedRefs...)
+	}
+
+	err := s.withAuditLock(overrideID, func() error {
+		if err := os.MkdirAll(s.overridesDir(), 0o700); err != nil {
+			return fmt.Errorf("create overrides dir: %w", err)
+		}
+		data, err := json.MarshalIndent(cp, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal override: %w", err)
+		}
+		return writeAtomicFile(s.overridePath(overrideID), append(data, '\n'))
+	})
+	if err != nil {
+		return "", err
+	}
+
+	rec.SchemaVersion = cp.SchemaVersion
+	rec.OverrideID = cp.OverrideID
+	rec.TokenSHA256 = cp.TokenSHA256
+	return rawToken, nil
+}
+
+func (s *Store) loadHumanOverrideLocked(overrideID string) (*types.HumanOverride, error) {
+	raw, err := os.ReadFile(s.overridePath(overrideID))
+	if err != nil {
+		return nil, err
+	}
+	var rec types.HumanOverride
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, fmt.Errorf("parse override %s: %w", overrideID, err)
+	}
+	if rec.OverrideID != overrideID {
+		return nil, fmt.Errorf("override_id mismatch in %s", overrideID)
+	}
+	return &rec, nil
+}
+
+// LoadHumanOverride loads an override record by ID under lock.
+func (s *Store) LoadHumanOverride(overrideID string) (*types.HumanOverride, error) {
+	if !validOverrideID.MatchString(overrideID) {
+		return nil, fmt.Errorf("invalid override_id %q", overrideID)
+	}
+	var rec *types.HumanOverride
+	err := s.withAuditLock(overrideID, func() error {
+		var lerr error
+		rec, lerr = s.loadHumanOverrideLocked(overrideID)
+		return lerr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// RevokeHumanOverride marks an override record revoked atomically under lock.
+func (s *Store) RevokeHumanOverride(overrideID string, now time.Time) error {
+	if !validOverrideID.MatchString(overrideID) {
+		return fmt.Errorf("invalid override_id %q", overrideID)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return s.withAuditLock(overrideID, func() error {
+		rec, err := s.loadHumanOverrideLocked(overrideID)
+		if err != nil {
+			return err
+		}
+		if rec.RevokedAt == nil {
+			t := now.UTC()
+			rec.RevokedAt = &t
+			data, err := json.MarshalIndent(rec, "", "  ")
+			if err != nil {
+				return fmt.Errorf("marshal override: %w", err)
+			}
+			return writeAtomicFile(s.overridePath(overrideID), append(data, '\n'))
+		}
+		return nil
+	})
+}
+
+// VerifyHumanOverrideToken cryptographically verifies rawToken against stored digest,
+// metadata invariants, revocation, expiry, and the live override_auth.json fingerprint.
+func (s *Store) VerifyHumanOverrideToken(rawToken, authPath string, now time.Time) (*types.HumanOverride, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tok := strings.TrimSpace(rawToken)
+	overrideID, secret, ok := strings.Cut(tok, ".")
+	if !ok || !validOverrideID.MatchString(overrideID) || !isValidHexLen(secret, 64) {
+		return nil, fmt.Errorf("%w: malformed override token", ErrOverrideInvalid)
+	}
+	rec, err := s.LoadHumanOverride(overrideID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOverrideInvalid, err)
+	}
+	sum := sha256.Sum256([]byte(tok))
+	gotHash := hex.EncodeToString(sum[:])
+	if !isValidHexLen(rec.TokenSHA256, 64) || subtle.ConstantTimeCompare([]byte(gotHash), []byte(strings.ToLower(rec.TokenSHA256))) != 1 {
+		return nil, fmt.Errorf("%w: token digest mismatch", ErrOverrideInvalid)
+	}
+	if rec.SchemaVersion != types.CurrentOverrideSchemaVersion {
+		return nil, fmt.Errorf("%w: unsupported override schema version %d", ErrOverrideInvalid, rec.SchemaVersion)
+	}
+	if err := validateOverrideMetadata(rec); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOverrideInvalid, err)
+	}
+	if rec.RevokedAt != nil {
+		return nil, fmt.Errorf("%w: revoked at %s", ErrOverrideRevoked, rec.RevokedAt.UTC().Format(time.RFC3339))
+	}
+	if now.After(rec.ExpiresAt) {
+		return nil, fmt.Errorf("%w: expired at %s", ErrOverrideExpired, rec.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	liveFP, err := LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOverrideAuthMismatch, err)
+	}
+	if subtle.ConstantTimeCompare([]byte(liveFP), []byte(strings.ToLower(rec.AuthFingerprint))) != 1 {
+		return nil, fmt.Errorf("%w: override_auth.json fingerprint mismatch (passphrase rotated or reinitialized)", ErrOverrideAuthMismatch)
+	}
+	return rec, nil
+}

@@ -13,7 +13,7 @@ An independent cross-model verifier MCP server (`crossverify`) is installed to c
 ## Token-Saving Exemptions (Do NOT Trigger)
 - Pure Q&A, code explanation, single-obvious-path brainstorming, or exploratory searches with no deliverable.
 - Trivial 1–2 line edits (typos, comments, formatting, single config tweak) unless the user explicitly asks to verify.
-- If the user explicitly instructs you to skip CrossVerify for a gated Git operation, run it with `CROSSVERIFY_SKIP_HOOK=1` as a leading environment assignment (never inside commit message text).
+- **Human-only emergency overrides (`CROSSVERIFY_OVERRIDE_TOKEN`):** `CROSSVERIFY_SKIP_HOOK=1` is completely disabled. Only if the human explicitly supplies a verified short-lived token issued in their own local terminal via `crossverify override` (after one-time workstation enrollment with `crossverify override init`) may you pass `CROSSVERIFY_OVERRIDE_TOKEN=<token>` as a leading environment assignment (never inside commit message text). Agents must NEVER run `crossverify approve` or `crossverify override` themselves (blocked by `PreToolUse`).
 
 ## Handoff, Anti-Bloat & Stop-Loss Rules
 - Keep `reviewer_count` at default (`1`) unless the user requests multi-model verification or explicit `models`.

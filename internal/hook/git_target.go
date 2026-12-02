@@ -34,6 +34,11 @@ type configQueryOptions struct {
 	EnvIgnoreProc bool
 }
 
+type TargetRefSpec struct {
+	Ref       string
+	CommitSHA string
+}
+
 type ResolvedGitTarget struct {
 	RepoRoot       string
 	SelectedGitDir string
@@ -41,6 +46,7 @@ type ResolvedGitTarget struct {
 	Branch         string
 	BranchKnown    bool
 	TargetRefs     []string
+	TargetRefSpecs []TargetRefSpec
 	DeleteOnly     bool
 	ResolutionErr  string
 }
@@ -265,6 +271,7 @@ func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pus
 			EnvUnset:      opts.ConfigEnvUnset,
 			EnvIgnoreProc: opts.ConfigEnvIgnoreProc,
 		})
+		populateTargetRefSpecs(&res)
 		return res
 	case DeliveryMerge:
 		if opts.ConfigEnvErr != "" {
@@ -277,6 +284,7 @@ func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pus
 			EnvUnset:      opts.ConfigEnvUnset,
 			EnvIgnoreProc: opts.ConfigEnvIgnoreProc,
 		})
+		populateTargetRefSpecs(&res)
 		return res
 	default:
 		res.ResolutionErr = fmt.Sprintf("CrossVerify gate: unsupported delivery action %q; failing closed.", action)
@@ -888,7 +896,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 			return nil
 		}
 		if gitResolveCommitSHA(res.RepoRoot, res.GitOpts, src) == "" {
-			return fmt.Errorf("CrossVerify push gate: could not resolve push ref %q to a local commit. Verify the target branch/ref with crossverify before pushing, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", src)
+			return fmt.Errorf("CrossVerify push gate: could not resolve push ref %q to a local commit. Verify the target branch/ref with crossverify before pushing, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", src)
 		}
 		addRef(src)
 		return nil
@@ -1123,4 +1131,39 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 		res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: unsupported push.default=%q; failing closed.", pushDefault)
 	}
 	return false
+}
+
+func gitResolveSymbolicFullRef(repoRoot string, gitOpts sandbox.GitRunOptions, ref string) string {
+	if strings.TrimSpace(ref) == "" {
+		return ""
+	}
+	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "rev-parse", "--symbolic-full-name", ref)
+	if err != nil || code != 0 {
+		return ""
+	}
+	s := strings.TrimSpace(out)
+	if strings.HasPrefix(s, "refs/") {
+		return s
+	}
+	return ""
+}
+
+func populateTargetRefSpecs(res *ResolvedGitTarget) {
+	if res == nil || res.ResolutionErr != "" || len(res.TargetRefs) == 0 {
+		if res != nil {
+			res.TargetRefSpecs = nil
+		}
+		return
+	}
+	specs := make([]TargetRefSpec, 0, len(res.TargetRefs))
+	for _, r := range res.TargetRefs {
+		symRef := gitResolveSymbolicFullRef(res.RepoRoot, res.GitOpts, r)
+		commitSHA := gitResolveCommitSHA(res.RepoRoot, res.GitOpts, r)
+		if commitSHA == "" {
+			specs = append(specs, TargetRefSpec{Ref: symRef, CommitSHA: r})
+			continue
+		}
+		specs = append(specs, TargetRefSpec{Ref: symRef, CommitSHA: commitSHA})
+	}
+	res.TargetRefSpecs = specs
 }

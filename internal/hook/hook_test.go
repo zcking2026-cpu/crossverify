@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/config"
 	"crossverify/internal/gate"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
@@ -145,7 +146,7 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 		t.Fatalf("commit after post-PASS edit want stale deny, got code=%d out=%q", code, out.String())
 	}
 
-	// 5. Explicit CROSSVERIFY_SKIP_HOOK=1 escape hatch in command -> allow!
+	// 5. CROSSVERIFY_SKIP_HOOK=1 MUST NEVER bypass (leading POSIX or process env)!
 	inSkip, _ := json.Marshal(map[string]any{
 		"hookEventName": "PreToolUse",
 		"cwd":           repo,
@@ -154,8 +155,78 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 	out.Reset()
 	errOut.Reset()
 	code = RunPreTool(bytes.NewReader(inSkip), &out, &errOut, sessDir)
+	if code != 0 || !strings.Contains(out.String(), `"decision":"deny"`) {
+		t.Fatalf("CROSSVERIFY_SKIP_HOOK=1 must NEVER bypass, got code=%d out=%q", code, out.String())
+	}
+	t.Setenv("CROSSVERIFY_SKIP_HOOK", "1")
+	out.Reset()
+	errOut.Reset()
+	if code := RunGitPreCommit(repo, &out, &errOut, sessDir); code != 1 {
+		t.Fatalf("CROSSVERIFY_SKIP_HOOK=1 git-pre-commit must deny (exit 1), got code=%d err=%q", code, errOut.String())
+	}
+
+	// 6. Valid TTY/secret-verified CROSSVERIFY_OVERRIDE_TOKEN allows exact snapshot, then denies after edit!
+	if out, err := exec.Command("git", "-C", repo, "add", "app.go").CombinedOutput(); err != nil {
+		t.Fatalf("git add pre-override: %v\n%s", err, string(out))
+	}
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	now := time.Now().UTC()
+	if err := session.InitHumanOverrideAuth(authPath, "human-secret-1", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	normRepo, err := config.NormalizeWorkspacePath(repo)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath: %v", err)
+	}
+	normGitDir, err := config.NormalizeWorkspacePath(filepath.Join(repo, ".git"))
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath git: %v", err)
+	}
+	sbOvr, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gcOvr := sbOvr.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	rawTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "commit",
+		Reason:              "human override verified",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		CommitBinding:       session.BuildPassBinding(&gcOvr, gate.CurrentPolicyVersion, "", now),
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride: %v", err)
+	}
+	inOvr, _ := json.Marshal(map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           repo,
+		"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": `CROSSVERIFY_OVERRIDE_TOKEN=` + rawTok + ` git commit -m "human override"`}},
+	})
+	out.Reset()
+	errOut.Reset()
+	code = RunPreToolWithOverrideAuth(bytes.NewReader(inOvr), &out, &errOut, sessDir, authPath)
 	if code != 0 || !strings.Contains(out.String(), `"decision":"allow"`) {
-		t.Fatalf("explicit skip hatch want allow, got code=%d out=%q", code, out.String())
+		t.Fatalf("valid CROSSVERIFY_OVERRIDE_TOKEN want allow, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// Post-override workspace edit invalidates the override snapshot!
+	if err := os.WriteFile(f, []byte("package app\n// edited after override\n"), 0o600); err != nil {
+		t.Fatalf("post-override edit: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	code = RunPreToolWithOverrideAuth(bytes.NewReader(inOvr), &out, &errOut, sessDir, authPath)
+	if code != 0 || !strings.Contains(out.String(), `"decision":"deny"`) {
+		t.Fatalf("post-override edit want deny, got code=%d out=%q", code, out.String())
 	}
 }
 

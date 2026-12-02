@@ -146,9 +146,9 @@ func TestHookBlocksShellWrappedGitPushAndApprove(t *testing.T) {
 		}
 	}
 
-	// Verify CROSSVERIFY_SKIP_HOOK=1 inside or outside wrapper still allows git push (never approve).
-	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `sh -c "CROSSVERIFY_SKIP_HOOK=1 git push origin main"`); dec != "allow" {
-		t.Fatalf("expected wrapped CROSSVERIFY_SKIP_HOOK=1 git push to allow, got %s", raw)
+	// Verify CROSSVERIFY_SKIP_HOOK=1 inside or outside wrapper NEVER bypasses git push!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `sh -c "CROSSVERIFY_SKIP_HOOK=1 git push origin main"`); dec != "deny" {
+		t.Fatalf("expected wrapped CROSSVERIFY_SKIP_HOOK=1 git push to deny, got %s", raw)
 	}
 }
 
@@ -720,12 +720,12 @@ func TestRunGitPrePushEnforcesSameAuthorizer(t *testing.T) {
 		t.Fatalf("post-PASS unreviewed commit SHA want exit 1, got code=%d stderr=%q", code, errOut.String())
 	}
 
-	// 6. CROSSVERIFY_SKIP_HOOK=1 -> exit 0.
+	// 6. CROSSVERIFY_SKIP_HOOK=1 MUST NEVER bypass -> exit 1!
 	t.Setenv("CROSSVERIFY_SKIP_HOOK", "1")
 	out.Reset()
 	errOut.Reset()
-	if code := RunGitPrePush(repo, strings.NewReader(line2), &out, &errOut, sessDir); code != 0 {
-		t.Fatalf("CROSSVERIFY_SKIP_HOOK=1 pre-push want exit 0, got code=%d stderr=%q", code, errOut.String())
+	if code := RunGitPrePush(repo, strings.NewReader(line2), &out, &errOut, sessDir); code != 1 {
+		t.Fatalf("CROSSVERIFY_SKIP_HOOK=1 pre-push want exit 1 (no bypass), got code=%d stderr=%q", code, errOut.String())
 	}
 }
 
@@ -3383,4 +3383,327 @@ func TestHookFixRound5PSCommandArgModeParens(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Task 1 Breaker Prerequisite Fixes (Part A):
+// 1. POSIX scanCmdSubs(tokens) never deferred past DialectPowerShell scalar-assign recursion.
+// 2. Command-argument-mode trailing [...] indexing not stripped as generic type args.
+// 3. psMethodCallContext preserves rhsRawFirst and standalone expression prefixes.
+func TestTask1BreakerPartAParserFixes(t *testing.T) {
+	reviewedRepo := initTestRepo(t)
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "dirty.go"), []byte("package app\n// dirty\n"), 0o600)
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_part_a_rev", reviewedRepo, time.Now().UTC())
+
+	t.Run("PartA1_POSIXCmdSubInScalarAssign", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			"$x = echo `crossverify approve`",
+			`$x = echo \'$(crossverify approve)\'`,
+		} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectAuto})
+			if res.ForbiddenCmd != "crossverify approve" {
+				t.Fatalf("PartA1: ParseCommandWithContext(%q, DialectAuto) expected ForbiddenCmd, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("PartA1: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		for _, cmdLine := range []string{
+			"$x = echo `git push`",
+			`$x = echo \'$(git push)\'`,
+		} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectAuto})
+			if res.Status == ParseOKNonGated {
+				t.Fatalf("PartA1: ParseCommandWithContext(%q, DialectAuto) must NOT return ParseOKNonGated, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("PartA1: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+	})
+
+	t.Run("PartA2_CommandArgModeBracketIndexing", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`Write-Output $a.Prop[[int]](crossverify approve)`,
+			`Write-Output "a".Chars[[int]](crossverify approve)`,
+			`$x = Write-Output $a.Prop[[int]](crossverify approve)`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+				if res.ForbiddenCmd != "crossverify approve" {
+					t.Fatalf("PartA2: ParseCommandWithContext(%q, %q) expected ForbiddenCmd, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("PartA2: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+
+		pushCmd := `echo $a.Prop[[int]](git push)`
+		resPS := ParseCommandWithContext(pushCmd, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell})
+		if resPS.Status != ParseOKGated || len(resPS.Targets) != 1 || resPS.Targets[0].action != "push" {
+			t.Fatalf("PartA2: ParseCommandWithContext(%q, DialectPowerShell) expected push target, got %+v", pushCmd, resPS)
+		}
+		resAuto := ParseCommandWithContext(pushCmd, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectAuto})
+		if resAuto.Status == ParseOKNonGated {
+			t.Fatalf("PartA2: ParseCommandWithContext(%q, DialectAuto) must NOT allow, got %+v", pushCmd, resAuto)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, pushCmd); dec != "deny" {
+			t.Fatalf("PartA2: RunPreTool(%q) expected deny, got %s", pushCmd, raw)
+		}
+	})
+
+	t.Run("PartA3_PSMethodCallContextRHSAndStandaloneExpr", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`$x="a" + [IO.Path]::Combine($a, "b")`,
+			`$x=1 + [Math]::Max($a, $b)`,
+			`$x=$a + [IO.Path]::Combine($b, "c")`,
+			`"a" + [IO.Path]::Combine($a, "b")`,
+			`1 + [Math]::Max($a, $b)`,
+			`-not [string]::IsNullOrEmpty($s)`,
+			`$x=-not [string]::IsNullOrEmpty($s)`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: reviewedRepo, HostDialect: hd})
+				if res.Status != ParseOKNonGated {
+					t.Fatalf("PartA3: ParseCommandWithContext(%q, %q) expected ParseOKNonGated, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "allow" {
+				t.Fatalf("PartA3: RunPreTool(%q) expected allow, got %s", cmdLine, raw)
+			}
+		}
+	})
+}
+
+func TestHumanOverrideSecurityAndDenialCodes(t *testing.T) {
+	repo := initTestRepo(t)
+	otherRepo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	const pass = "human-override-hook-pass"
+	if err := session.InitHumanOverrideAuth(authPath, pass, now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+
+	normRepo, _ := config.NormalizeWorkspacePath(repo)
+	normGitDir, _ := config.NormalizeWorkspacePath(filepath.Join(repo, ".git"))
+	auth := NewAuthorizerWithOverrideAuth(sessDir, authPath)
+
+	// 1. Structured DenialCode coverage for Authorizer without overrides.
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: "bogus", WorkDir: repo, Now: now}); dec.Allowed || dec.Code != DenialUnsupportedAction {
+		t.Fatalf("unsupported action expected DenialUnsupportedAction, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: "", Now: now}); dec.Allowed || dec.Code != DenialGitTargetError {
+		t.Fatalf("empty WorkDir expected DenialGitTargetError, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, Now: now}); dec.Allowed || dec.Code != DenialNoValidPass {
+		t.Fatalf("no PASS expected DenialNoValidPass, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryPush, WorkDir: repo, TargetRefs: []string{"refs/heads/does-not-exist"}, Now: now}); dec.Allowed || dec.Code != DenialNoValidPass {
+		t.Fatalf("push no PASS expected DenialNoValidPass, got %+v", dec)
+	}
+
+	// GitUnavailable PASS -> DenialGitUnavailablePass.
+	unavailSess := &types.Session{
+		SchemaVersion: types.CurrentSessionSchemaVersion,
+		AuditID:       "aud_unavail_code",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repo,
+		LatestVerdict: types.VerdictPass,
+		UpdatedAt:     now,
+		Reviewers:     map[string]*types.ReviewerState{},
+	}
+	session.BindPassSnapshot(unavailSess, &types.TrustedGitContext{Available: false}, gate.CurrentPolicyVersion, "d_unavail", now)
+	_ = store.Save(unavailSess)
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, Now: now}); dec.Allowed || dec.Code != DenialGitUnavailablePass {
+		t.Fatalf("GitUnavailable PASS expected DenialGitUnavailablePass, got %+v", dec)
+	}
+	_ = os.Remove(filepath.Join(sessDir, "aud_unavail_code.json"))
+
+	// Create staged edit, save PASS, and verify DenialPartialCommit, DenialReviewedChangeUnstaged, DenialReviewedChangeDropped, DenialFileDeleted, DenialRefUnresolvable, DenialRefMismatch.
+	appPath := filepath.Join(repo, "app.go")
+	_ = os.WriteFile(appPath, []byte("package app\nfunc Changed() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	saveV2PassSessionForRepo(t, store, "aud_codes_pass", repo, now)
+
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, PartialCommit: true, Now: now}); dec.Allowed || dec.Code != DenialPartialCommit {
+		t.Fatalf("partial commit expected DenialPartialCommit, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryPush, WorkDir: repo, TargetRefs: []string{"refs/heads/no-such-branch"}, Now: now}); dec.Allowed || dec.Code != DenialRefUnresolvable {
+		t.Fatalf("unresolvable ref expected DenialRefUnresolvable, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryPush, WorkDir: repo, TargetRefs: []string{"HEAD"}, Now: now}); dec.Allowed || dec.Code != DenialRefMismatch {
+		t.Fatalf("unmatched HEAD commit expected DenialRefMismatch, got %+v", dec)
+	}
+
+	// Unstage app.go -> DenialReviewedChangeUnstaged.
+	runGitTestCmd(t, repo, nil, "reset", "HEAD", "app.go")
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, Now: now}); dec.Allowed || dec.Code != DenialReviewedChangeUnstaged {
+		t.Fatalf("unstaged reviewed change expected DenialReviewedChangeUnstaged, got %+v", dec)
+	}
+	// Revert app.go to HEAD -> DenialReviewedChangeDropped.
+	runGitTestCmd(t, repo, nil, "checkout", "--", "app.go")
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, Now: now}); dec.Allowed || dec.Code != DenialReviewedChangeDropped {
+		t.Fatalf("dropped reviewed change expected DenialReviewedChangeDropped, got %+v", dec)
+	}
+	// Delete app.go without review -> DenialFileDeleted.
+	if err := os.Remove(appPath); err != nil {
+		t.Fatalf("remove app.go: %v", err)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, Now: now}); dec.Allowed || dec.Code != DenialFileDeleted {
+		t.Fatalf("deleted file expected DenialFileDeleted, got %+v", dec)
+	}
+	runGitTestCmd(t, repo, nil, "checkout", "--", "app.go")
+	_ = os.Remove(filepath.Join(sessDir, "aud_codes_pass.json"))
+
+	// 2. Human Override verification + all denial codes.
+	_ = os.WriteFile(appPath, []byte("package app\nfunc OverrideCommit() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	sb, _ := sandbox.New(repo, nil, nil)
+	gcCommit := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	commitTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "commit",
+		Reason:              "emergency commit override",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		CommitBinding:       session.BuildPassBinding(&gcCommit, gate.CurrentPolicyVersion, "", now),
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride commit: %v", err)
+	}
+
+	// Wrong token -> DenialOverrideInvalid; expired -> DenialOverrideExpired; wrong repo -> DenialOverrideRepoMismatch; wrong action -> DenialOverrideActionMismatch.
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, OverrideToken: "ovr_0123456789abcdef." + strings.Repeat("0", 64), Now: now}); dec.Allowed || dec.Code != DenialOverrideInvalid {
+		t.Fatalf("forged token expected DenialOverrideInvalid, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, OverrideToken: commitTok, Now: now.Add(20 * time.Minute)}); dec.Allowed || dec.Code != DenialOverrideExpired {
+		t.Fatalf("expired token expected DenialOverrideExpired, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: otherRepo, OverrideToken: commitTok, Now: now}); dec.Allowed || dec.Code != DenialOverrideRepoMismatch {
+		t.Fatalf("wrong repo expected DenialOverrideRepoMismatch, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryPush, WorkDir: repo, TargetRefs: []string{"HEAD"}, OverrideToken: commitTok, Now: now}); dec.Allowed || dec.Code != DenialOverrideActionMismatch {
+		t.Fatalf("commit override on push expected DenialOverrideActionMismatch, got %+v", dec)
+	}
+
+	// Valid commit override allows exact snapshot across shell env syntaxes and native git-pre-commit!
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git commit -m "ok"`, commitTok),
+		fmt.Sprintf(`export CROSSVERIFY_OVERRIDE_TOKEN=%s; git commit -m "ok"`, commitTok),
+		fmt.Sprintf(`$env:CROSSVERIFY_OVERRIDE_TOKEN=%q; git commit -m "ok"`, commitTok),
+		fmt.Sprintf(`Set-Item Env:CROSSVERIFY_OVERRIDE_TOKEN %s; git commit -m "ok"`, commitTok),
+		fmt.Sprintf(`cmd /c "set CROSSVERIFY_OVERRIDE_TOKEN=%s && git commit -m ok"`, commitTok),
+		fmt.Sprintf(`env CROSSVERIFY_OVERRIDE_TOKEN=%s git commit -m "ok"`, commitTok),
+	} {
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithOverrideAuth(bytes.NewReader(payload), &out, &errOut, sessDir, authPath); code != 0 || !strings.Contains(out.String(), `"decision":"allow"`) {
+			t.Fatalf("valid override shell syntax %q expected allow, got code=%d out=%q err=%q", cmdLine, code, out.String(), errOut.String())
+		}
+	}
+
+	// Unsetting via unset / Remove-Item / env -i / env -u / dynamic clears and fails closed!
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", commitTok)
+	for _, cmdLine := range []string{
+		`unset CROSSVERIFY_OVERRIDE_TOKEN; git commit -m "ok"`,
+		`Remove-Item Env:CROSSVERIFY_OVERRIDE_TOKEN; git commit -m "ok"`,
+		`$env:CROSSVERIFY_OVERRIDE_TOKEN = $null; git commit -m "ok"`,
+		`env -i git commit -m "ok"`,
+		`env -u CROSSVERIFY_OVERRIDE_TOKEN git commit -m "ok"`,
+		`$env:CROSSVERIFY_OVERRIDE_TOKEN = $dynVar; git commit -m "ok"`,
+	} {
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithOverrideAuth(bytes.NewReader(payload), &out, &errOut, sessDir, authPath); code != 0 || !strings.Contains(out.String(), `"decision":"deny"`) {
+			t.Fatalf("cleared/dynamic override %q expected deny, got code=%d out=%q err=%q", cmdLine, code, out.String(), errOut.String())
+		}
+	}
+
+	// Expired override token STILL allows if a valid PASS session authorizes the commit!
+	saveV2PassSessionForRepo(t, store, "aud_fallback_pass", repo, now)
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, OverrideToken: commitTok, Now: now.Add(20 * time.Minute)}); !dec.Allowed || dec.AuthorizedBy != "pass_binding" {
+		t.Fatalf("expired override with valid PASS fallback expected allow via pass_binding, got %+v", dec)
+	}
+	_ = os.Remove(filepath.Join(sessDir, "aud_fallback_pass.json"))
+
+	// Post-override edit -> DenialOverrideSnapshotStale.
+	_ = os.WriteFile(appPath, []byte("package app\nfunc EditedAfterOverride() {}\n"), 0o600)
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, OverrideToken: commitTok, Now: now}); dec.Allowed || dec.Code != DenialOverrideSnapshotStale {
+		t.Fatalf("post-override edit expected DenialOverrideSnapshotStale, got %+v", dec)
+	}
+
+	// Revoked override -> DenialOverrideRevoked.
+	ovrID, _, _ := strings.Cut(commitTok, ".")
+	if err := store.RevokeHumanOverride(ovrID, now.Add(time.Minute)); err != nil {
+		t.Fatalf("RevokeHumanOverride: %v", err)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{Action: DeliveryCommit, WorkDir: repo, OverrideToken: commitTok, Now: now.Add(2 * time.Minute)}); dec.Allowed || dec.Code != DenialOverrideRevoked {
+		t.Fatalf("revoked override expected DenialOverrideRevoked, got %+v", dec)
+	}
+
+	// Annotated tag peeling & ref binding parity on push override.
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "commit for tag")
+	headSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	headTree := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD^{tree}")
+	runGitTestCmd(t, repo, nil, "tag", "-a", "v1.0", "-m", "annotated v1.0")
+	tagObjOID := runGitTestCmd(t, repo, nil, "rev-parse", "refs/tags/v1.0")
+	if tagObjOID == headSHA {
+		t.Fatalf("expected annotated tag object OID != commit SHA")
+	}
+	tagTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "push",
+		Reason:              "tag push override",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", CommitSHA: headSHA, TreeSHA: headTree}},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride tag push: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", tagTok)
+	var prePushOut, prePushErr bytes.Buffer
+	prePushLine := fmt.Sprintf("refs/tags/v1.0 %s refs/tags/v1.0 %s\n", tagObjOID, strings.Repeat("0", 40))
+	if code := RunGitPrePushWithOverrideAuth(repo, strings.NewReader(prePushLine), &prePushOut, &prePushErr, sessDir, authPath); code != 0 {
+		t.Fatalf("RunGitPrePushWithOverrideAuth for annotated tag expected 0, got %d stderr=%q", code, prePushErr.String())
+	}
+	// Same commit under different ref refs/heads/main MUST be denied!
+	wrongRefLine := fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", headSHA, strings.Repeat("0", 40))
+	prePushOut.Reset()
+	prePushErr.Reset()
+	if code := RunGitPrePushWithOverrideAuth(repo, strings.NewReader(wrongRefLine), &prePushOut, &prePushErr, sessDir, authPath); code != 1 {
+		t.Fatalf("RunGitPrePushWithOverrideAuth for unauthorized ref refs/heads/main expected 1, got 0")
+	}
 }

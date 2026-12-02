@@ -1,8 +1,10 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,17 +15,22 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/gate"
+	"crossverify/internal/hook"
 	"crossverify/internal/orchestrator"
 	"crossverify/internal/prompts"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
 
 var blockedE2EEnvVars = map[string]bool{
 	"CROSSVERIFY_SKIP_HOOK":            true,
+	"CROSSVERIFY_OVERRIDE_TOKEN":       true,
 	"CROSSVERIFY_HOOK_MODE":            true,
 	"CROSSVERIFY_STRICT_COMMIT_GATE":   true,
 	"CROSSVERIFY_HOOK_MAX_AGE_MINUTES": true,
@@ -295,11 +302,21 @@ func TestE2EInstalledPreCommitAndPrePushAgainstBareRemote(t *testing.T) {
 		t.Fatalf("Step C: expected HEAD to remain at c2 (%s), got %s", c2, head)
 	}
 
-	// Step D: Commit with CROSSVERIFY_SKIP_HOOK=1 creates c3, then push WITHOUT skip hatch MUST be denied and remote stays at c2.
-	mustGit(t, repoDir, sessDir, []string{"CROSSVERIFY_SKIP_HOOK=1"}, "commit", "-m", "unreviewed c3")
+	// Step D: CROSSVERIFY_SKIP_HOOK=1 MUST FAIL to bypass pre-commit AND pre-push hooks!
+	// Use git commit --no-verify to create unreviewed c3 locally, then verify pre-push denies both with and without CROSSVERIFY_SKIP_HOOK=1.
+	if out, err := runGitCmd(repoDir, sessDir, []string{"CROSSVERIFY_SKIP_HOOK=1"}, "commit", "-m", "skip must fail"); err == nil || !strings.Contains(out, "CrossVerify") {
+		t.Fatalf("Step D: CROSSVERIFY_SKIP_HOOK=1 must fail pre-commit hook, err=%v out=%q", err, out)
+	}
+	if head := mustGit(t, repoDir, sessDir, nil, "rev-parse", "HEAD"); head != c2 {
+		t.Fatalf("Step D: expected HEAD to remain at c2 (%s) after denied CROSSVERIFY_SKIP_HOOK=1 commit, got %s", c2, head)
+	}
+	mustGit(t, repoDir, sessDir, nil, "commit", "--no-verify", "-m", "unreviewed c3")
 	c3 := mustGit(t, repoDir, sessDir, nil, "rev-parse", "HEAD")
 	if c3 == c2 {
 		t.Fatalf("Step D: expected distinct c3 != c2 (%s)", c2)
+	}
+	if out, err := runGitCmd(repoDir, sessDir, []string{"CROSSVERIFY_SKIP_HOOK=1"}, "push", "origin", "main"); err == nil || !strings.Contains(out, "CrossVerify") {
+		t.Fatalf("Step D: CROSSVERIFY_SKIP_HOOK=1 must fail pre-push hook, err=%v out=%q", err, out)
 	}
 	if out, err := runGitCmd(repoDir, sessDir, nil, "push", "origin", "main"); err == nil || !strings.Contains(out, "CrossVerify") {
 		t.Fatalf("Step D: expected CrossVerify denial on push of unreviewed c3, err=%v out=%q", err, out)
@@ -357,11 +374,18 @@ func TestE2ELinkedGitWorktreeRealHookInvocation(t *testing.T) {
 		t.Fatalf("Step A: expected worktree HEAD to remain at c0 (%s), got %s", c0, head)
 	}
 
-	// Step B: Skip-hatched commit in linked worktree -> push without skip hatch MUST be denied.
-	mustGit(t, wtPath, sessDir, []string{"CROSSVERIFY_SKIP_HOOK=1"}, "commit", "-m", "wt skip c1")
+	// Step B: CROSSVERIFY_SKIP_HOOK=1 MUST FAIL to bypass pre-commit/pre-push in linked worktree;
+	// use git commit --no-verify to create unreviewed c1, then push MUST be denied (with and without CROSSVERIFY_SKIP_HOOK=1).
+	if out, err := runGitCmd(wtPath, sessDir, []string{"CROSSVERIFY_SKIP_HOOK=1"}, "commit", "-m", "wt skip must fail"); err == nil || !strings.Contains(out, "CrossVerify") {
+		t.Fatalf("Step B: CROSSVERIFY_SKIP_HOOK=1 must fail worktree pre-commit hook, err=%v out=%q", err, out)
+	}
+	mustGit(t, wtPath, sessDir, nil, "commit", "--no-verify", "-m", "wt unreviewed c1")
 	c1 := mustGit(t, wtPath, sessDir, nil, "rev-parse", "HEAD")
 	if c1 == c0 {
 		t.Fatalf("Step B: expected distinct worktree commit c1 != c0 (%s)", c0)
+	}
+	if out, err := runGitCmd(wtPath, sessDir, []string{"CROSSVERIFY_SKIP_HOOK=1"}, "push", "origin", "main"); err == nil || !strings.Contains(out, "CrossVerify") {
+		t.Fatalf("Step B: CROSSVERIFY_SKIP_HOOK=1 must fail worktree pre-push hook, err=%v out=%q", err, out)
 	}
 	if out, err := runGitCmd(wtPath, sessDir, nil, "push", "origin", "main"); err == nil || !strings.Contains(out, "CrossVerify") {
 		t.Fatalf("Step B: expected CrossVerify denial on unreviewed worktree push, err=%v out=%q", err, out)
@@ -395,5 +419,260 @@ func TestE2ELinkedGitWorktreeRealHookInvocation(t *testing.T) {
 	}
 	if head := mustGit(t, wtPath, sessDir, nil, "rev-parse", "HEAD"); head != wtHead {
 		t.Fatalf("Step D: expected worktree HEAD to remain at wtHead (%s), got %s", wtHead, head)
+	}
+}
+
+func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
+	root := t.TempDir()
+	bareDir := filepath.Join(root, "remote.git")
+	repoDir := filepath.Join(root, "repo")
+	sessDir := t.TempDir()
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	for _, dir := range []string{bareDir, repoDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	mustGit(t, bareDir, sessDir, nil, "init", "--bare")
+	mustGit(t, repoDir, sessDir, nil, "init", "-b", "main")
+	mustGit(t, repoDir, sessDir, nil, "config", "user.name", "E2E Tester")
+	mustGit(t, repoDir, sessDir, nil, "config", "user.email", "e2e@example.com")
+	mustGit(t, repoDir, sessDir, nil, "remote", "add", "origin", bareDir)
+
+	appPath := filepath.Join(repoDir, "app.go")
+	if err := os.WriteFile(appPath, []byte("package app\nfunc Base() string { return \"c0\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go c0: %v", err)
+	}
+	mustGit(t, repoDir, sessDir, nil, "add", "app.go")
+	mustGit(t, repoDir, sessDir, nil, "commit", "-m", "initial c0")
+
+	now := time.Now().UTC()
+	if err := session.InitHumanOverrideAuth(authPath, "e2e-override-passphrase", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	normRepo, err := config.NormalizeWorkspacePath(repoDir)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath repo: %v", err)
+	}
+	normGitDir, err := config.NormalizeWorkspacePath(filepath.Join(repoDir, ".git"))
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath gitdir: %v", err)
+	}
+	auth := hook.NewAuthorizerWithOverrideAuth(sessDir, authPath)
+
+	runPreTool := func(cmdLine string) (string, string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repoDir,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := hook.RunPreToolWithOverrideAuth(bytes.NewReader(payload), &out, &errOut, sessDir, authPath); code != 0 {
+			t.Fatalf("RunPreToolWithOverrideAuth(%q) exit %d: out=%q err=%q", cmdLine, code, out.String(), errOut.String())
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal PreToolUse output %q: %v", out.String(), err)
+		}
+		return resp["decision"], resp["reason"]
+	}
+
+	// 1. Commit override: allows PreToolUse + RunGitPreCommitWithOverrideAuth on exact snapshot,
+	// denies after edit, and denies push (DenialOverrideActionMismatch).
+	if err := os.WriteFile(appPath, []byte("package app\nfunc Base() string { return \"c1_override\" }\n"), 0o600); err != nil {
+		t.Fatalf("write c1: %v", err)
+	}
+	mustGit(t, repoDir, sessDir, nil, "add", "app.go")
+	sb, err := sandbox.New(repoDir, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gcCommit := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	commitTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "commit",
+		Reason:              "e2e commit override",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		CommitBinding:       session.BuildPassBinding(&gcCommit, gate.CurrentPolicyVersion, "", now),
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride commit: %v", err)
+	}
+
+	if dec, reason := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git commit -m "c1"`, commitTok)); dec != "allow" {
+		t.Fatalf("commit override PreToolUse expected allow, got %s (%s)", dec, reason)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", commitTok)
+	var preCommitOut, preCommitErr bytes.Buffer
+	if code := hook.RunGitPreCommitWithOverrideAuth(repoDir, &preCommitOut, &preCommitErr, sessDir, authPath); code != 0 {
+		t.Fatalf("RunGitPreCommitWithOverrideAuth expected exit 0, got %d stderr=%q", code, preCommitErr.String())
+	}
+
+	// Denies push with DenialOverrideActionMismatch.
+	if dec := auth.AuthorizeDelivery(hook.DeliveryRequest{
+		Action:        hook.DeliveryPush,
+		WorkDir:       repoDir,
+		TargetRefs:    []string{"HEAD"},
+		OverrideToken: commitTok,
+		Now:           now,
+	}); dec.Allowed || dec.Code != hook.DenialOverrideActionMismatch {
+		t.Fatalf("commit override used for push expected DenialOverrideActionMismatch, got %+v", dec)
+	}
+	if dec, _ := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin main`, commitTok)); dec != "deny" {
+		t.Fatalf("commit override used for PreToolUse push expected deny, got %s", dec)
+	}
+
+	// Post-override edit invalidates commit override on both PreToolUse and RunGitPreCommitWithOverrideAuth!
+	if err := os.WriteFile(appPath, []byte("package app\nfunc Base() string { return \"c1_tampered\" }\n"), 0o600); err != nil {
+		t.Fatalf("write c1 tampered: %v", err)
+	}
+	if dec, _ := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git commit -m "c1"`, commitTok)); dec != "deny" {
+		t.Fatalf("post-override edit PreToolUse expected deny, got %s", dec)
+	}
+	preCommitOut.Reset()
+	preCommitErr.Reset()
+	if code := hook.RunGitPreCommitWithOverrideAuth(repoDir, &preCommitOut, &preCommitErr, sessDir, authPath); code != 1 {
+		t.Fatalf("post-override edit RunGitPreCommitWithOverrideAuth expected exit 1, got 0")
+	}
+
+	// Restore clean c1_override, commit with --no-verify, then test push override bound to refs/heads/feat!
+	if err := os.WriteFile(appPath, []byte("package app\nfunc Base() string { return \"c1_override\" }\n"), 0o600); err != nil {
+		t.Fatalf("restore c1: %v", err)
+	}
+	mustGit(t, repoDir, sessDir, nil, "add", "app.go")
+	mustGit(t, repoDir, sessDir, nil, "commit", "--no-verify", "-m", "c1 committed")
+	mustGit(t, repoDir, sessDir, nil, "checkout", "-b", "feat")
+	mustGit(t, repoDir, sessDir, nil, "branch", "other", "feat")
+	featSHA := mustGit(t, repoDir, sessDir, nil, "rev-parse", "refs/heads/feat")
+	featTree := mustGit(t, repoDir, sessDir, nil, "rev-parse", "refs/heads/feat^{tree}")
+
+	pushTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "push",
+		Reason:              "e2e push feat override",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride push feat: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", pushTok)
+	zeroSHA := strings.Repeat("0", 40)
+
+	// Allowed for feat on PreToolUse + native RunGitPrePushWithOverrideAuth.
+	if dec, reason := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat`, pushTok)); dec != "allow" {
+		t.Fatalf("push override for feat PreToolUse expected allow, got %s (%s)", dec, reason)
+	}
+	var prePushOut, prePushErr bytes.Buffer
+	featPushLine := fmt.Sprintf("refs/heads/feat %s refs/heads/feat %s\n", featSHA, zeroSHA)
+	if code := hook.RunGitPrePushWithOverrideAuth(repoDir, strings.NewReader(featPushLine), &prePushOut, &prePushErr, sessDir, authPath); code != 0 {
+		t.Fatalf("RunGitPrePushWithOverrideAuth(feat) expected 0, got %d stderr=%q", code, prePushErr.String())
+	}
+
+	// Denied for same-commit different-ref refs/heads/other on BOTH PreToolUse and native RunGitPrePushWithOverrideAuth!
+	if dec, _ := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin other`, pushTok)); dec != "deny" {
+		t.Fatalf("same-commit unauthorized ref other PreToolUse expected deny, got %s", dec)
+	}
+	otherPushLine := fmt.Sprintf("refs/heads/other %s refs/heads/other %s\n", featSHA, zeroSHA)
+	prePushOut.Reset()
+	prePushErr.Reset()
+	if code := hook.RunGitPrePushWithOverrideAuth(repoDir, strings.NewReader(otherPushLine), &prePushOut, &prePushErr, sessDir, authPath); code != 1 {
+		t.Fatalf("same-commit unauthorized ref other RunGitPrePushWithOverrideAuth expected 1, got 0")
+	}
+
+	// Denied for multi-ref push containing authorized feat + unauthorized other!
+	if dec, _ := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat other`, pushTok)); dec != "deny" {
+		t.Fatalf("multi-ref push with unauthorized other PreToolUse expected deny, got %s", dec)
+	}
+	prePushOut.Reset()
+	prePushErr.Reset()
+	if code := hook.RunGitPrePushWithOverrideAuth(repoDir, strings.NewReader(featPushLine+otherPushLine), &prePushOut, &prePushErr, sessDir, authPath); code != 1 {
+		t.Fatalf("multi-ref push with unauthorized other RunGitPrePushWithOverrideAuth expected 1, got 0")
+	}
+
+	// Advance feat -> pushTok is now stale and MUST deny on BOTH PreToolUse and RunGitPrePushWithOverrideAuth!
+	if err := os.WriteFile(appPath, []byte("package app\nfunc Base() string { return \"c2_feat\" }\n"), 0o600); err != nil {
+		t.Fatalf("write c2_feat: %v", err)
+	}
+	mustGit(t, repoDir, sessDir, nil, "add", "app.go")
+	mustGit(t, repoDir, sessDir, nil, "commit", "--no-verify", "-m", "c2 feat")
+	featSHA2 := mustGit(t, repoDir, sessDir, nil, "rev-parse", "refs/heads/feat")
+	featTree2 := mustGit(t, repoDir, sessDir, nil, "rev-parse", "refs/heads/feat^{tree}")
+	if dec, _ := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat`, pushTok)); dec != "deny" {
+		t.Fatalf("advanced feat PreToolUse expected deny, got %s", dec)
+	}
+	prePushOut.Reset()
+	prePushErr.Reset()
+	featPushLine2 := fmt.Sprintf("refs/heads/feat %s refs/heads/feat %s\n", featSHA2, zeroSHA)
+	if code := hook.RunGitPrePushWithOverrideAuth(repoDir, strings.NewReader(featPushLine2), &prePushOut, &prePushErr, sessDir, authPath); code != 1 {
+		t.Fatalf("advanced feat RunGitPrePushWithOverrideAuth expected 1, got 0")
+	}
+
+	// 3. Annotated tag override parity: RunGitPrePushWithOverrideAuth receives raw annotated tag object OID!
+	mustGit(t, repoDir, sessDir, nil, "tag", "-a", "v1.0", "-m", "release v1.0")
+	mustGit(t, repoDir, sessDir, nil, "tag", "-a", "v2.0", "-m", "same commit different tag")
+	tagObjOID := mustGit(t, repoDir, sessDir, nil, "rev-parse", "refs/tags/v1.0")
+	tag2ObjOID := mustGit(t, repoDir, sessDir, nil, "rev-parse", "refs/tags/v2.0")
+	if tagObjOID == featSHA2 {
+		t.Fatalf("expected annotated tag object OID != commit SHA (%s)", featSHA2)
+	}
+	tagTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "push",
+		Reason:              "e2e annotated tag v1.0 override",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", CommitSHA: featSHA2, TreeSHA: featTree2}},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride tag v1.0: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", tagTok)
+	if dec, reason := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin v1.0`, tagTok)); dec != "allow" {
+		t.Fatalf("annotated tag v1.0 PreToolUse expected allow, got %s (%s)", dec, reason)
+	}
+	prePushOut.Reset()
+	prePushErr.Reset()
+	tagLine := fmt.Sprintf("refs/tags/v1.0 %s refs/tags/v1.0 %s\n", tagObjOID, zeroSHA)
+	if code := hook.RunGitPrePushWithOverrideAuth(repoDir, strings.NewReader(tagLine), &prePushOut, &prePushErr, sessDir, authPath); code != 0 {
+		t.Fatalf("RunGitPrePushWithOverrideAuth(v1.0 tag OID %s) expected 0, got %d stderr=%q", tagObjOID, code, prePushErr.String())
+	}
+	// Same commit via unauthorized tag v2.0 MUST deny on both!
+	if dec, _ := runPreTool(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin v2.0`, tagTok)); dec != "deny" {
+		t.Fatalf("unauthorized tag v2.0 PreToolUse expected deny, got %s", dec)
+	}
+	prePushOut.Reset()
+	prePushErr.Reset()
+	tag2Line := fmt.Sprintf("refs/tags/v2.0 %s refs/tags/v2.0 %s\n", tag2ObjOID, zeroSHA)
+	if code := hook.RunGitPrePushWithOverrideAuth(repoDir, strings.NewReader(tag2Line), &prePushOut, &prePushErr, sessDir, authPath); code != 1 {
+		t.Fatalf("unauthorized tag v2.0 RunGitPrePushWithOverrideAuth expected 1, got 0")
 	}
 }
