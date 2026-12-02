@@ -319,4 +319,65 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	if _, statErr := os.Stat(cancelFile); !os.IsNotExist(statErr) {
 		t.Fatalf("aborted tx created cancel marker unexpectedly: statErr=%v", statErr)
 	}
+
+	// (e) If applying the buffered cancel-marker write or clear fails AFTER saveLocked,
+	// UpdateTx must atomically roll back the session JSON to pre-transaction bytes.
+	blockerDir := cancelFile
+	if err := os.MkdirAll(blockerDir, 0o755); err != nil {
+		t.Fatalf("mkdir blocker cancel dir: %v", err)
+	}
+	blockerFile := filepath.Join(blockerDir, "keep")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+	preTxSess, err := store.Load(auditID)
+	if err != nil {
+		t.Fatalf("Load preTx: %v", err)
+	}
+	preTxRaw, err := os.ReadFile(store.SessionPath(auditID))
+	if err != nil {
+		t.Fatalf("ReadFile preTx session: %v", err)
+	}
+
+	if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		s.TotalRounds = 99
+		return tx.WriteCancelMarker("att_marker_write_fail")
+	}); err == nil {
+		t.Fatalf("expected UpdateTx failure when writeCancelMarkerLocked fails")
+	}
+	afterWriteFail, err := store.Load(auditID)
+	if err != nil {
+		t.Fatalf("Load after writeCancelMarker failure: %v", err)
+	}
+	if afterWriteFail.TotalRounds != preTxSess.TotalRounds {
+		t.Fatalf("session TotalRounds not rolled back on marker write failure: got %d, want %d",
+			afterWriteFail.TotalRounds, preTxSess.TotalRounds)
+	}
+	if gotRaw, err := os.ReadFile(store.SessionPath(auditID)); err != nil || string(gotRaw) != string(preTxRaw) {
+		t.Fatalf("session JSON bytes not restored verbatim on marker write failure: err=%v", err)
+	}
+	if _, err := os.Stat(blockerFile); err != nil {
+		t.Fatalf("marker path blocker unexpectedly modified: %v", err)
+	}
+
+	if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		s.TotalRounds = 77
+		return tx.ClearCancelMarker()
+	}); err == nil {
+		t.Fatalf("expected UpdateTx failure when clearCancelMarkerLocked fails")
+	}
+	afterClearFail, err := store.Load(auditID)
+	if err != nil {
+		t.Fatalf("Load after clearCancelMarker failure: %v", err)
+	}
+	if afterClearFail.TotalRounds != preTxSess.TotalRounds {
+		t.Fatalf("session TotalRounds not rolled back on marker clear failure: got %d, want %d",
+			afterClearFail.TotalRounds, preTxSess.TotalRounds)
+	}
+	if gotRaw, err := os.ReadFile(store.SessionPath(auditID)); err != nil || string(gotRaw) != string(preTxRaw) {
+		t.Fatalf("session JSON bytes not restored verbatim on marker clear failure: err=%v", err)
+	}
+	if _, err := os.Stat(blockerFile); err != nil {
+		t.Fatalf("marker path blocker unexpectedly modified on clear failure: %v", err)
+	}
 }

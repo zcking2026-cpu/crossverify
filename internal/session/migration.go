@@ -57,13 +57,10 @@ func MigrateSessionRaw(raw []byte) (sess *types.Session, migrated bool, err erro
 		switch {
 		case s.LatestVerdict == types.VerdictPass && hasTTYApproval:
 			// Legacy v1.1 shares a single Verified* snapshot between PASS and HumanApproval;
-			// resolve strictly from History timestamps, failing closed if ordering is ambiguous.
-			if lastPass, ok := latestPassHistory(s.History); ok {
-				if lastPass.CompletedAt.After(s.HumanApproval.ApprovedAt) {
-					s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)
-				} else if s.HumanApproval.ApprovedAt.After(lastPass.CompletedAt) {
-					s.HumanApproval.Binding = synthesizeLegacyBinding(&s, s.HumanApproval.ApprovedAt)
-				}
+			// only attribute to PassBinding when History proves PASS happened after approval.
+			// HumanApproval.Binding migration strictly requires LatestVerdict != VerdictPass.
+			if lastPass, ok := latestPassHistory(s.History); ok && lastPass.CompletedAt.After(s.HumanApproval.ApprovedAt) {
+				s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)
 			}
 		case s.LatestVerdict == types.VerdictPass:
 			s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)

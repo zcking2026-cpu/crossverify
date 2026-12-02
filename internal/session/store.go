@@ -191,14 +191,14 @@ func (s *Store) saveLocked(sess *types.Session) error {
 	return writeAtomicFile(s.sessionPath(sess.AuditID), data)
 }
 
-func (s *Store) loadLocked(auditID string) (*types.Session, error) {
+func (s *Store) loadRawLocked(auditID string) (*types.Session, []byte, error) {
 	data, err := os.ReadFile(s.sessionPath(auditID))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sess, _, err := MigrateSessionRaw(data)
 	if err != nil {
-		return nil, fmt.Errorf("parse session %s: %w", auditID, err)
+		return nil, nil, fmt.Errorf("parse session %s: %w", auditID, err)
 	}
 	if sess.Reviewers == nil {
 		sess.Reviewers = map[string]*types.ReviewerState{}
@@ -208,7 +208,12 @@ func (s *Store) loadLocked(auditID string) (*types.Session, error) {
 		sess.Status = types.JobInterrupted
 		sess.LastError = fmt.Sprintf("previous process (pid %d) exited before round completed", sess.OwnerPID)
 	}
-	return sess, nil
+	return sess, data, nil
+}
+
+func (s *Store) loadLocked(auditID string) (*types.Session, error) {
+	sess, _, err := s.loadRawLocked(auditID)
+	return sess, err
 }
 
 func (s *Store) Save(sess *types.Session) error {
@@ -241,7 +246,7 @@ func (s *Store) UpdateTx(auditID string, fn func(*types.Session, *StoreTx) error
 	}
 	var updated *types.Session
 	err := s.withAuditLock(auditID, func() error {
-		sess, err := s.loadLocked(auditID)
+		sess, origRaw, err := s.loadRawLocked(auditID)
 		if err != nil {
 			return err
 		}
@@ -255,15 +260,18 @@ func (s *Store) UpdateTx(auditID string, fn func(*types.Session, *StoreTx) error
 		if err := s.saveLocked(sess); err != nil {
 			return err
 		}
+		var markerErr error
 		switch tx.pendingOp {
 		case cancelOpWrite:
-			if err := s.writeCancelMarkerLocked(auditID, tx.pendingAttemptID); err != nil {
-				return err
-			}
+			markerErr = s.writeCancelMarkerLocked(auditID, tx.pendingAttemptID)
 		case cancelOpClear:
-			if err := s.clearCancelMarkerLocked(auditID); err != nil {
-				return err
+			markerErr = s.clearCancelMarkerLocked(auditID)
+		}
+		if markerErr != nil {
+			if rbErr := writeAtomicFile(s.sessionPath(auditID), origRaw); rbErr != nil {
+				return fmt.Errorf("apply cancel marker: %w (rollback session failed: %v)", markerErr, rbErr)
 			}
+			return markerErr
 		}
 		updated = sess
 		return nil

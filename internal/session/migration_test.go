@@ -563,20 +563,17 @@ func TestMigrateLegacyPassAndHumanApprovalOrdering(t *testing.T) {
 		return raw
 	}
 
-	// (a) PASS at T1 followed by HumanApproval at T2 -> attributes snapshot to HumanApproval.Binding, PassBinding == nil.
+	// (a) PASS at T1 followed by HumanApproval at T2 -> HumanApproval overwrote shared Verified* on a VerdictPass record;
+	// Task 1 spec requires LatestVerdict != VerdictPass to migrate HumanApproval.Binding, so BOTH bindings stay nil.
 	sApproveLater, migrated, err := MigrateSessionRaw(makeLegacy(t2, []map[string]any{
 		{"round_number": 1, "verdict": "PASS", "completed_at": t1.Format(time.RFC3339)},
 	}))
 	if err != nil || !migrated {
 		t.Fatalf("PASS@T1 + HA@T2 MigrateSessionRaw failed: migrated=%v err=%v", migrated, err)
 	}
-	if sApproveLater.PassBinding != nil {
-		t.Fatalf("PASS@T1 + HA@T2 must leave PassBinding == nil, got %+v", sApproveLater.PassBinding)
-	}
-	if sApproveLater.HumanApproval == nil || sApproveLater.HumanApproval.Binding == nil ||
-		!sApproveLater.HumanApproval.Binding.BoundAt.Equal(t2) ||
-		sApproveLater.HumanApproval.Binding.PolicyVersion != LegacyPolicyVersion {
-		t.Fatalf("PASS@T1 + HA@T2 must synthesize HumanApproval.Binding with BoundAt=T2: %+v", sApproveLater.HumanApproval)
+	if sApproveLater.PassBinding != nil || sApproveLater.HumanApproval == nil || sApproveLater.HumanApproval.Binding != nil {
+		t.Fatalf("PASS@T1 + HA@T2 must leave BOTH PassBinding and HumanApproval.Binding nil, got pass=%+v ha=%+v",
+			sApproveLater.PassBinding, sApproveLater.HumanApproval)
 	}
 
 	// (b) HumanApproval at T1 followed by PASS at T2 -> attributes snapshot to PassBinding, HumanApproval.Binding == nil.
