@@ -1850,6 +1850,7 @@ func parseGitGateTargetsWithState(
 				sawDetach := false
 				sawCreate := false
 				sawDashDash := false
+				sawPathspecAfterDashDash := false
 				sawPathOnlyFlag := false
 				sawMergeFlag := false
 				sawPrevBranchRef := false
@@ -1859,6 +1860,9 @@ func parseGitGateTargetsWithState(
 					arg := strings.Trim(tokens[j], `"'`)
 					if arg == "--" {
 						sawDashDash = true
+						if j+1 < len(tokens) {
+							sawPathspecAfterDashDash = true
+						}
 						break
 					}
 					if arg == "-" {
@@ -1975,7 +1979,7 @@ func parseGitGateTargetsWithState(
 					positional = append(positional, arg)
 				}
 
-				isPurePathCheckout := isCheckout && !sawCreate && !sawDetach && (sawDashDash || sawPathOnlyFlag || len(positional) >= 2)
+				isPurePathCheckout := isCheckout && !sawCreate && !sawDetach && (sawPathspecAfterDashDash || sawPathOnlyFlag || len(positional) >= 2)
 				canChangeHead := isSwitch || (isCheckout && !isPurePathCheckout)
 				if canChangeHead {
 					if mutOK {
@@ -2004,7 +2008,7 @@ func parseGitGateTargetsWithState(
 					isBranchSwitch = candBranch != ""
 				}
 
-				if candBranch == "-" || (isSwitch && sawPrevBranchRef && !sawCreate) || (sawMergeFlag && !isPurePathCheckout) {
+				if candBranch == "-" || (isSwitch && sawPrevBranchRef && !sawCreate) || (sawMergeFlag && !isPurePathCheckout) || (sawDashDash && !sawPathspecAfterDashDash && !isPurePathCheckout) {
 					sessionBranchHints[repoKey] = branchHintState{detached: true}
 					break
 				}

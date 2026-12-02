@@ -2183,6 +2183,13 @@ func TestHookCheckoutOrSwitchBeforePushInSameChainFailsClosed(t *testing.T) {
 		t.Fatalf("expected standalone `git push origin HEAD` on reviewed main to ALLOW, got %s", raw)
 	}
 
+	// Prove real Git switches branches on `git checkout --merge other --` (trailing `--` with no pathspecs).
+	runGitTestCmd(t, repo, nil, "checkout", "--merge", "other", "--")
+	if got := runGitTestCmd(t, repo, nil, "symbolic-ref", "--short", "HEAD"); got != "other" {
+		t.Fatalf("expected real git `checkout --merge other --` to switch HEAD to other, got %q", got)
+	}
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+
 	for _, cmdLine := range []string{
 		`git checkout other && git push origin HEAD:refs/heads/other`,
 		`git switch other && git push origin HEAD`,
@@ -2193,6 +2200,8 @@ func TestHookCheckoutOrSwitchBeforePushInSameChainFailsClosed(t *testing.T) {
 		`git checkout --conflict=diff3 other && git push origin HEAD`,
 		`git checkout --conflict diff3 other && git push origin HEAD`,
 		`git checkout --merge --conflict=diff3 other && git push origin HEAD`,
+		`git checkout --merge other -- && git push origin HEAD`,
+		`git checkout other -- && git push origin HEAD`,
 	} {
 		if dec, reason, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" || !strings.Contains(reason, "chained ref-changing") {
 			t.Fatalf("expected %q to DENY with chained ref-changing reason, got %s", cmdLine, raw)
