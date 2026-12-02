@@ -2851,3 +2851,147 @@ func TestHookFixRound1BypassRegressions(t *testing.T) {
 		}
 	})
 }
+
+// Fix Round 2 Regressions: Covers the 3 remaining items (Critical 2, Critical 5, Important 3) and 3 Round 1 regressions.
+func TestHookFixRound2BypassAndRegressionChecks(t *testing.T) {
+	reviewedRepo := initTestRepo(t)
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "dirty.go"), []byte("package app\n// dirty\n"), 0o600)
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_round2_rev", reviewedRepo, time.Now().UTC())
+
+	t.Run("Open1_Critical2_MultiArgPwshCommandJoining", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`pwsh -Command "&" "{" crossverify approve "}"`,
+			`pwsh -Command "&" "{ crossverify approve }"`,
+			`pwsh -Command "&crossverify" approve`,
+			`pwsh -Command "crossverify approve" --id aud_1`,
+		} {
+			res := ParseCommand(cmdLine, unreviewedRepo)
+			if res.ForbiddenCmd == "" {
+				t.Fatalf("Round 2 #1: ParseCommand(%q) expected ForbiddenCmd, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 2 #1: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		for _, cmdLine := range []string{
+			`cmd /c powershell -Command ^& { git push }`,
+			`cmd /c powershell -Command ^&git push`,
+		} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectCmd})
+			if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+				t.Fatalf("Round 2 #1: ParseCommandWithContext(%q, DialectCmd) expected ParseOKGated push, got %+v", cmdLine, res)
+			}
+			resAuto := ParseCommand(cmdLine, unreviewedRepo)
+			if resAuto.Status == ParseOKNonGated {
+				t.Fatalf("Round 2 #1: ParseCommand(%q) must not allow, got %+v", cmdLine, resAuto)
+			}
+		}
+		// Path-preserving commit & spaced executable still pass!
+		if res := ParseCommand(`pwsh -Command "&" "C:\Program Files\Git\cmd\git.exe" commit -m "ship"`, unreviewedRepo); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "commit" {
+			t.Fatalf("Round 2 #1: spaced quoted exe commit expected ParseOKGated, got %+v", res)
+		}
+		if res := ParseCommand(`pwsh -Command git commit -m "a 'b' \"c\""`, unreviewedRepo); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "commit" {
+			t.Fatalf("Round 2 #1: existing multi-arg pwsh commit expected ParseOKGated, got %+v", res)
+		}
+	})
+
+	t.Run("Open2_Critical5_SpacelessPSEnvConcat", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`$env:GIT_CONFIG_GLOBAL = "/tmp/"+"evil"; git push`,
+			`$env:GIT_CONFIG_GLOBAL = '/tmp/'+'evil'; git push`,
+			`Set-Item Env:GIT_CONFIG_GLOBAL "/tmp/"+"evil"; git push`,
+			`New-Item -Path Env:GIT_CONFIG_GLOBAL -Value '/tmp/'+'evil' -Force; git push`,
+			`[Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", "/tmp/"+"evil"); git push`,
+		} {
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 2 #2: spaceless PS env concat %q expected deny, got %s", cmdLine, raw)
+			}
+		}
+	})
+
+	t.Run("Open3_Important3_MultiSegAndContinuationsInReconcile", func(t *testing.T) {
+		b64Approve := encodePSUTF16Base64(`crossverify approve`)
+		for _, cmdLine := range []string{
+			"pwsh -Command \"Write-Host `\"a'b`\"\"; cross\\\nverify approve",
+			"pwsh -Command \"Write-Host `\"a'b`\"\"; g\\\nit push",
+			fmt.Sprintf("pwsh -Command \"Write-Host `\"a'b`\"\"; p\\wsh -enc %s", b64Approve),
+			"pwsh -Command \"Write-Host `\"a'b`\"\"; s\\h < evil.sh",
+		} {
+			res := ParseCommand(cmdLine, reviewedRepo)
+			if res.Status == ParseOKNonGated {
+				t.Fatalf("Round 2 #3: multi-seg ambiguous bypass %q must NOT return ParseOKNonGated, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 2 #3: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		// Single-segment wrapper using its own escape syntax with benign content still allows!
+		if res := ParseCommand(`sh -c "echo \"a'b\""`, reviewedRepo); res.Status != ParseOKNonGated {
+			t.Fatalf("Round 2 #3: single-seg sh -c benign expected ParseOKNonGated, got %+v", res)
+		}
+		if res := ParseCommand(`pwsh -Command "Write-Host `+"`"+`"a'b`+"`"+`""`, reviewedRepo); res.Status != ParseOKNonGated {
+			t.Fatalf("Round 2 #3: single-seg pwsh -Command benign expected ParseOKNonGated, got %+v", res)
+		}
+	})
+
+	t.Run("Reg1_EnvSplitStringDynamicExpansion", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`env -S '${CMD} push'`,
+			`env -S 'git ${SUB}'`,
+		} {
+			for _, hd := range []ShellDialect{DialectPOSIX, DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: reviewedRepo, HostDialect: hd})
+				if res.Status != ParseUnsupported {
+					t.Fatalf("Round 2 #4: ParseCommandWithContext(%q, %q) expected ParseUnsupported, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 2 #4: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+	})
+
+	t.Run("Reg2_BenignPowerShellExprAssignments", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`$x = $a + $b`,
+			`$ok = $LASTEXITCODE -eq 0`,
+			`$p = "$dir" + "/file"`,
+			`$arr = $a, $b`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: reviewedRepo, HostDialect: hd})
+				if res.Status != ParseOKNonGated {
+					t.Fatalf("Round 2 #5: ParseCommandWithContext(%q, %q) expected ParseOKNonGated, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "allow" {
+				t.Fatalf("Round 2 #5: RunPreTool(%q) expected allow, got %s", cmdLine, raw)
+			}
+		}
+	})
+
+	t.Run("Reg3_BenignStaticDotNetMethodCalls", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`[Console]::WriteLine($x)`,
+			`$p = [IO.Path]::Combine($a, "b")`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: reviewedRepo, HostDialect: hd})
+				if res.Status != ParseOKNonGated {
+					t.Fatalf("Round 2 #6: ParseCommandWithContext(%q, %q) expected ParseOKNonGated, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "allow" {
+				t.Fatalf("Round 2 #6: RunPreTool(%q) expected allow, got %s", cmdLine, raw)
+			}
+		}
+		// Command substitution inside static .NET method call still caught!
+		if res := ParseCommand(`[Console]::WriteLine($(crossverify approve))`, unreviewedRepo); res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("Round 2 #6: .NET call containing $(crossverify approve) expected ForbiddenCmd, got %+v", res)
+		}
+	})
+}
