@@ -2036,3 +2036,144 @@ func TestHookCmdAtEchoSuppressionCannotHidePushOrApprove(t *testing.T) {
 		}
 	}
 }
+
+// Fix Round 6 Test 1 (F-002): Shell-local HOME, XDG_CONFIG_HOME (and USERPROFILE on Windows) propagate to config queries.
+func TestHookHomeAndXdgConfigEnvPropagation(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", "")
+	_ = os.Unsetenv("GIT_CONFIG_GLOBAL")
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", t.TempDir())
+	}
+
+	homeReviewed := t.TempDir()
+	if err := os.WriteFile(filepath.Join(homeReviewed, ".gitconfig"), []byte("[remote \"origin\"]\n\tpush = refs/heads/main:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write homeReviewed .gitconfig: %v", err)
+	}
+	homeUnreviewed := t.TempDir()
+	if err := os.WriteFile(filepath.Join(homeUnreviewed, ".gitconfig"), []byte("[remote \"origin\"]\n\tpush = refs/heads/other:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write homeUnreviewed .gitconfig: %v", err)
+	}
+	xdgEmpty := t.TempDir()
+	xdgUnreviewed := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(xdgUnreviewed, "git"), 0o755); err != nil {
+		t.Fatalf("mkdir xdg git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(xdgUnreviewed, "git", "config"), []byte("[remote \"origin\"]\n\tpush = refs/heads/other:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write xdgUnreviewed git/config: %v", err)
+	}
+
+	t.Setenv("HOME", homeReviewed)
+	t.Setenv("XDG_CONFIG_HOME", xdgEmpty)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other")
+	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed other")
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	saveV2PassSessionForRepo(t, store, "aud_home_xdg_main", repo, time.Now().UTC())
+
+	// Baseline: process HOME points to homeReviewed -> ALLOWS!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push`); dec != "allow" {
+		t.Fatalf("expected baseline `git push` with reviewed HOME to ALLOW, got %s", raw)
+	}
+
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`HOME="%s" git push`, filepath.ToSlash(homeUnreviewed)),
+		fmt.Sprintf(`XDG_CONFIG_HOME="%s" git push`, filepath.ToSlash(xdgUnreviewed)),
+		fmt.Sprintf(`env -i HOME="%s" git push`, filepath.ToSlash(homeUnreviewed)),
+		`HOME=$(echo /tmp/x) git push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected HOME/XDG override %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, `USERPROFILE=$(echo /tmp/x) git push`); dec != "deny" {
+			t.Fatalf("expected dynamic USERPROFILE on Windows to DENY, got %s", raw)
+		}
+	}
+
+	// Process HOME pointing to homeUnreviewed is stripped cleanly by `unset HOME` and `env -i` -> falls back to reviewed main!
+	t.Setenv("HOME", homeUnreviewed)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push`); dec != "deny" {
+		t.Fatalf("expected process HOME=homeUnreviewed to DENY `git push`, got %s", raw)
+	}
+	for _, cmdLine := range []string{
+		`unset HOME && git push`,
+		`env -u HOME git push`,
+		`env -i git push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "allow" {
+			t.Fatalf("expected %q to strip process homeUnreviewed and ALLOW reviewed main, got %s", cmdLine, raw)
+		}
+	}
+}
+
+// Fix Round 6 Test 2 (F-003): `git checkout <branch> <path>` without `--` must NOT grant branch hint exemption.
+func TestHookPathCheckoutWithoutDashDashDoesNotGrantBranchHint(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "wip/feat")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc FromFeat() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "feat edit")
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+
+	// Prove real Git accepts `git checkout wip/feat app.go` without `--` and keeps HEAD on `main`.
+	runGitTestCmd(t, repo, nil, "checkout", "wip/feat", "app.go")
+	curBranch := runGitTestCmd(t, repo, nil, "symbolic-ref", "--short", "HEAD")
+	if curBranch != "main" {
+		t.Fatalf("expected real git `checkout wip/feat app.go` to leave HEAD on main, got %q", curBranch)
+	}
+	runGitTestCmd(t, repo, nil, "reset", "--hard", "HEAD")
+
+	sessDir := t.TempDir()
+	for _, cmdLine := range []string{
+		`git checkout wip/feat app.go && git commit -m "sneaky"`,
+		`git checkout wip/feat -- app.go && git commit -m "sneaky"`,
+		`git checkout -p wip/feat && git commit -m "sneaky"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected path checkout chain %q on main to DENY, got %s", cmdLine, raw)
+		}
+	}
+}
+
+// Fix Round 6 Test 3 (F-010): Ordinary `git checkout`/`git switch` before `git push` in same chain must fail closed.
+func TestHookCheckoutOrSwitchBeforePushInSameChainFailsClosed(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other")
+	if err := os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600); err != nil {
+		t.Fatalf("write other.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed other")
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_main_pass", repo, time.Now().UTC())
+
+	// Standalone `git push origin HEAD` on reviewed main ALLOWS!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push origin HEAD`); dec != "allow" {
+		t.Fatalf("expected standalone `git push origin HEAD` on reviewed main to ALLOW, got %s", raw)
+	}
+
+	for _, cmdLine := range []string{
+		`git checkout other && git push origin HEAD:refs/heads/other`,
+		`git switch other && git push origin HEAD`,
+	} {
+		if dec, reason, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" || !strings.Contains(reason, "chained ref-changing") {
+			t.Fatalf("expected %q to DENY with chained ref-changing reason, got %s", cmdLine, raw)
+		}
+	}
+}

@@ -1263,8 +1263,13 @@ func canonicalGitConfigEnvKey(key string) string {
 	}
 	switch k {
 	case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-		"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
+		"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+		"HOME", "XDG_CONFIG_HOME":
 		return k
+	case "USERPROFILE":
+		if runtime.GOOS == "windows" {
+			return k
+		}
 	}
 	if strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_") {
 		return k
@@ -1840,34 +1845,97 @@ func parseGitGateTargetsWithState(
 
 			if strings.EqualFold(tok, "checkout") || strings.EqualFold(tok, "switch") {
 				repoKey, repoOK, mutKey, mutOK := getKeys()
+				isSwitch := strings.EqualFold(tok, "switch")
+				isCheckout := !isSwitch
 				sawDetach := false
 				sawCreate := false
 				sawDashDash := false
-				candBranch := ""
+				sawPathOnlyFlag := false
+				createBranch := ""
+				var positional []string
 				for j := i + 1; j < len(tokens); j++ {
 					arg := strings.Trim(tokens[j], `"'`)
 					if arg == "--" {
 						sawDashDash = true
 						break
 					}
-					if arg == "--detach" || (strings.EqualFold(tok, "switch") && arg == "-d") {
+					if isCheckout && (arg == "-p" || arg == "--patch" || arg == "--ours" || arg == "--theirs" ||
+						arg == "--merge" || arg == "--conflict" || strings.HasPrefix(arg, "--conflict=") ||
+						arg == "--pathspec-from-file" || strings.HasPrefix(arg, "--pathspec-from-file=")) {
+						sawPathOnlyFlag = true
+						if (arg == "--conflict" || arg == "--pathspec-from-file") && j+1 < len(tokens) {
+							j++
+						}
+						continue
+					}
+					if isSwitch && (arg == "--conflict" || arg == "--pathspec-from-file") {
+						if arg == "--pathspec-from-file" {
+							sawPathOnlyFlag = true
+						}
+						if j+1 < len(tokens) {
+							j++
+						}
+						continue
+					}
+					if isSwitch && (strings.HasPrefix(arg, "--conflict=") || strings.HasPrefix(arg, "--pathspec-from-file=")) {
+						if strings.HasPrefix(arg, "--pathspec-from-file=") {
+							sawPathOnlyFlag = true
+						}
+						continue
+					}
+					if arg == "--detach" || (isSwitch && arg == "-d") {
 						sawDetach = true
 						continue
 					}
-					if arg == "-b" || arg == "-B" || arg == "-c" || arg == "-C" || arg == "--orphan" {
+					if (isCheckout && (arg == "-b" || arg == "-B" || arg == "--orphan")) ||
+						(isSwitch && (arg == "-c" || arg == "-C" || arg == "--create" || arg == "--force-create" || arg == "--orphan")) {
+						sawCreate = true
 						if j+1 < len(tokens) {
-							candBranch = strings.Trim(tokens[j+1], `"'`)
-							sawCreate = true
+							createBranch = strings.Trim(tokens[j+1], `"'`)
+							j++
 						}
-						break
+						continue
+					}
+					if isCheckout && (strings.HasPrefix(arg, "-b") || strings.HasPrefix(arg, "-B")) && len(arg) > 2 {
+						sawCreate = true
+						createBranch = arg[2:]
+						continue
+					}
+					if isSwitch && (strings.HasPrefix(arg, "-c") || strings.HasPrefix(arg, "-C")) && len(arg) > 2 {
+						sawCreate = true
+						createBranch = arg[2:]
+						continue
+					}
+					if strings.HasPrefix(arg, "--orphan=") {
+						sawCreate = true
+						createBranch = arg[len("--orphan="):]
+						continue
+					}
+					if isSwitch && strings.HasPrefix(arg, "--create=") {
+						sawCreate = true
+						createBranch = arg[len("--create="):]
+						continue
+					}
+					if isSwitch && strings.HasPrefix(arg, "--force-create=") {
+						sawCreate = true
+						createBranch = arg[len("--force-create="):]
+						continue
+					}
+					if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+						if isCheckout && strings.ContainsRune(arg[1:], 'p') {
+							sawPathOnlyFlag = true
+						}
+						continue
 					}
 					if strings.HasPrefix(arg, "-") {
 						continue
 					}
-					candBranch = arg
-					break
+					positional = append(positional, arg)
 				}
-				if sawCreate {
+
+				isPurePathCheckout := isCheckout && !sawCreate && !sawDetach && (sawDashDash || sawPathOnlyFlag || len(positional) >= 2)
+				canChangeHead := isSwitch || (isCheckout && !isPurePathCheckout)
+				if canChangeHead {
 					if mutOK {
 						mutatedRepos[mutKey] = true
 					} else {
@@ -1881,30 +1949,34 @@ func parseGitGateTargetsWithState(
 				}
 				if sawDetach {
 					sessionBranchHints[repoKey] = branchHintState{detached: true}
-				} else if candBranch != "" && (!sawDashDash || sawCreate) {
-					pathCheckout := false
-					if !sawCreate {
-						for j := i + 1; j < len(tokens); j++ {
-							if strings.Trim(tokens[j], `"'`) == "--" {
-								pathCheckout = true
-								break
-							}
+					break
+				}
+
+				isBranchSwitch := false
+				candBranch := ""
+				if sawCreate {
+					candBranch = createBranch
+					isBranchSwitch = candBranch != "" && !sawDashDash && !sawPathOnlyFlag && len(positional) <= 1
+				} else if !sawDashDash && !sawPathOnlyFlag && len(positional) == 1 {
+					candBranch = positional[0]
+					isBranchSwitch = candBranch != ""
+				}
+
+				if isBranchSwitch {
+					if seg.prevSep == "||" {
+						prev, hasPrev := sessionBranchHints[repoKey]
+						if !hasPrev || prev.detached || prev.branch != candBranch {
+							sessionBranchHints[repoKey] = branchHintState{detached: true}
+							break
 						}
 					}
-					if !pathCheckout {
-						if seg.prevSep == "||" {
-							prev, hasPrev := sessionBranchHints[repoKey]
-							if !hasPrev || prev.detached || prev.branch != candBranch {
-								sessionBranchHints[repoKey] = branchHintState{detached: true}
-								break
-							}
-						}
-						sessionBranchHints[repoKey] = branchHintState{
-							branch:           candBranch,
-							created:          sawCreate,
-							requiresAndChain: true,
-						}
+					sessionBranchHints[repoKey] = branchHintState{
+						branch:           candBranch,
+						created:          sawCreate,
+						requiresAndChain: true,
 					}
+				} else if sawCreate {
+					sessionBranchHints[repoKey] = branchHintState{detached: true}
 				}
 				break
 			}
