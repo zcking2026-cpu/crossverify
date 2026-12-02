@@ -624,7 +624,7 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 			cur.WriteByte(ch)
 			continue
 		}
-		if (ch == '$' || (dialect == DialectPowerShell && ch == '@')) && i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
+		if (ch == '$' || ((dialect == DialectPowerShell || autoCompat) && ch == '@')) && i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
 			endIdx, c, msg := consumeBalancedParen(cmdLine, i+1, dialect)
 			if c != DenialNone {
 				return nil, c, msg
@@ -827,6 +827,292 @@ func unescapePSChar(ch byte) byte {
 	default:
 		return ch
 	}
+}
+
+func stripPSLineCont(s string) string {
+	if !strings.ContainsRune(s, '`') {
+		return s
+	}
+	var b strings.Builder
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			b.WriteByte(ch)
+			if quote == '\'' {
+				if ch == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					b.WriteByte(s[i])
+					continue
+				}
+				if ch == '\'' {
+					quote = 0
+				}
+				continue
+			}
+			if ch == '`' && i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+				continue
+			}
+			if ch == '"' && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				b.WriteByte(s[i])
+				continue
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '`' {
+			if step := matchLineCont(s, i); step > 0 {
+				i += step - 1
+				continue
+			}
+			b.WriteByte(ch)
+			if i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+			}
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func isPSBoundaryByte(ch byte) bool {
+	return ch == '=' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' ||
+		ch == ',' || ch == '(' || ch == '[' || ch == '!' || ch == ':'
+}
+
+func findPSOpenDelim(s string, closeIdx int) (int, bool) {
+	if closeIdx < 0 || closeIdx >= len(s) {
+		return -1, false
+	}
+	type delimEntry struct {
+		ch  byte
+		idx int
+	}
+	var stack []delimEntry
+	var quote byte
+	quoteStart := -1
+	for i := 0; i <= closeIdx; i++ {
+		ch := s[i]
+		if quote != 0 {
+			if quote == '\'' {
+				if ch == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				if ch == '\'' {
+					if i == closeIdx {
+						return quoteStart, true
+					}
+					quote = 0
+					quoteStart = -1
+				}
+				continue
+			}
+			if ch == '`' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == '"' && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
+			if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+				endIdx, c, _ := consumeBalancedParen(s, i+1, DialectPowerShell)
+				if c != DenialNone || endIdx > closeIdx {
+					return -1, false
+				}
+				i = endIdx
+				continue
+			}
+			if ch == '"' {
+				if i == closeIdx {
+					return quoteStart, true
+				}
+				quote = 0
+				quoteStart = -1
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			quoteStart = i
+			continue
+		}
+		if ch == '`' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if ch == '[' || ch == '(' || ch == '{' {
+			stack = append(stack, delimEntry{ch: ch, idx: i})
+			continue
+		}
+		if ch == ']' || ch == ')' || ch == '}' {
+			if len(stack) == 0 {
+				return -1, false
+			}
+			top := stack[len(stack)-1]
+			want := byte('[')
+			if ch == ')' {
+				want = '('
+			} else if ch == '}' {
+				want = '{'
+			}
+			if top.ch != want {
+				return -1, false
+			}
+			stack = stack[:len(stack)-1]
+			if i == closeIdx {
+				return top.idx, true
+			}
+		}
+	}
+	return -1, false
+}
+
+func hasValidPSStaticTypePrefix(s string, typeEnd int) bool {
+	if typeEnd <= 0 || s[typeEnd-1] != ']' {
+		return false
+	}
+	openBr, ok := findPSOpenDelim(s, typeEnd-1)
+	if !ok || openBr+1 >= typeEnd-1 {
+		return false
+	}
+	inner := s[openBr+1 : typeEnd-1]
+	if strings.ContainsAny(inner, "$();&|<>\"'") {
+		return false
+	}
+	return openBr == 0 || isPSBoundaryByte(s[openBr-1])
+}
+
+func hasValidPSMemberReceiver(s string, dotIdx int) bool {
+	pos := dotIdx
+	for pos > 0 {
+		ch := s[pos-1]
+		switch ch {
+		case '"', '\'':
+			openQ, ok := findPSOpenDelim(s, pos-1)
+			return ok && (openQ == 0 || isPSBoundaryByte(s[openQ-1]))
+		case '}':
+			openBrace, ok := findPSOpenDelim(s, pos-1)
+			return ok && openBrace >= 1 && s[openBrace-1] == '$' && (openBrace-1 == 0 || isPSBoundaryByte(s[openBrace-2]))
+		case ']':
+			openBr, ok := findPSOpenDelim(s, pos-1)
+			if !ok || openBr+1 >= pos-1 {
+				return false
+			}
+			if openBr == 0 || isPSBoundaryByte(s[openBr-1]) {
+				inner := s[openBr+1 : pos-1]
+				return !strings.ContainsAny(inner, "$();&|<>\"'")
+			}
+			pos = openBr
+			continue
+		case ')':
+			openParen, ok := findPSOpenDelim(s, pos-1)
+			if !ok {
+				return false
+			}
+			if openParen == 0 {
+				return true
+			}
+			prev := s[openParen-1]
+			if prev == '$' || prev == '@' || isPSBoundaryByte(prev) {
+				return true
+			}
+			return isPowerShellMethodCallPrefix(s[:openParen])
+		default:
+			if !isIdentContByte(ch) {
+				return false
+			}
+			identStart := pos
+			for identStart > 0 && isIdentContByte(s[identStart-1]) {
+				identStart--
+			}
+			if identStart > 0 && s[identStart-1] == '$' {
+				return identStart-1 == 0 || isPSBoundaryByte(s[identStart-2])
+			}
+			if identStart >= 2 && s[identStart-2:identStart] == "::" {
+				return hasValidPSStaticTypePrefix(s, identStart-2)
+			}
+			if identStart >= 2 && s[identStart-1] == ':' {
+				scopeEnd := identStart - 1
+				scopeStart := scopeEnd
+				for scopeStart > 0 && isIdentContByte(s[scopeStart-1]) {
+					scopeStart--
+				}
+				if scopeStart > 0 && s[scopeStart-1] == '$' && (scopeStart-1 == 0 || isPSBoundaryByte(s[scopeStart-2])) {
+					scope := strings.ToLower(s[scopeStart:scopeEnd])
+					return scope == "env" || scope == "global" || scope == "script" || scope == "local" || scope == "private"
+				}
+				return false
+			}
+			if identStart > 0 && s[identStart-1] == '.' {
+				if identStart >= 2 && s[identStart-2] == '.' {
+					return false
+				}
+				pos = identStart - 1
+				continue
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// isPowerShellMethodCallPrefix returns true ONLY when prefix ends with a valid
+// PowerShell member (.Method) or static (::Method) method access (optionally
+// followed by generic type arguments [TypeArg,...]), anchored on a valid receiver.
+func isPowerShellMethodCallPrefix(prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	end := len(prefix)
+	if prefix[end-1] == ']' {
+		openBr, ok := findPSOpenDelim(prefix, end-1)
+		if !ok || openBr+1 >= end-1 {
+			return false
+		}
+		typeArgs := prefix[openBr+1 : end-1]
+		if strings.ContainsAny(typeArgs, "$();&|<>\"'") {
+			return false
+		}
+		first := typeArgs[0]
+		if !isIdentStartByte(first) && first != '[' {
+			return false
+		}
+		end = openBr
+	}
+	if end <= 0 {
+		return false
+	}
+	identStart := end
+	for identStart > 0 && isIdentContByte(prefix[identStart-1]) {
+		identStart--
+	}
+	if identStart == end || !isIdentStartByte(prefix[identStart]) {
+		return false
+	}
+	if identStart >= 2 && prefix[identStart-2:identStart] == "::" {
+		return hasValidPSStaticTypePrefix(prefix, identStart-2)
+	}
+	if identStart >= 1 && prefix[identStart-1] == '.' {
+		if identStart >= 2 && prefix[identStart-2] == '.' {
+			return false
+		}
+		return hasValidPSMemberReceiver(prefix, identStart-1)
+	}
+	return false
 }
 
 func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool) ([]shellToken, DenialCode, string) {
@@ -1217,7 +1503,7 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			i++
 			continue
 		}
-		if (ch == '$' || (dialect == DialectPowerShell && ch == '@')) && i+1 < len(seg) && seg[i+1] == '(' {
+		if (ch == '$' || ((dialect == DialectPowerShell || autoCompat) && ch == '@')) && i+1 < len(seg) && seg[i+1] == '(' {
 			endIdx, c, msg := consumeBalancedParen(seg, i+1, dialect)
 			if c != DenialNone {
 				return nil, c, msg
@@ -1272,8 +1558,14 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 				return nil, c, msg
 			}
 			inner := seg[i+1 : endIdx]
-			prevByte := seg[i-1]
-			isCallArgList := isIdentContByte(prevByte) || prevByte == ']'
+			isCallArgList := false
+			if dialect == DialectPowerShell {
+				rawPrefix := stripPSLineCont(seg[tokStart:i])
+				isCallArgList = isPowerShellMethodCallPrefix(rawPrefix)
+			} else if dialect == DialectPOSIX {
+				prevByte := seg[i-1]
+				isCallArgList = isIdentContByte(prevByte) || prevByte == ']'
+			}
 			if dialect == DialectPowerShell && !isCallArgList {
 				cs := cmdSubst{body: inner}
 				tokCmdSub = true
@@ -4265,7 +4557,7 @@ func isPSNumberLiteral(s string) bool {
 	return sawDigit
 }
 
-func isSafePSQuotedLiteral(raw string) bool {
+func isSafePSQuotedLiteral(raw string, allowScannedCmdSub bool) bool {
 	s := strings.TrimSpace(raw)
 	if len(s) < 2 {
 		return false
@@ -4296,7 +4588,15 @@ func isSafePSQuotedLiteral(raw string) bool {
 				continue
 			}
 			if s[i] == '$' && i+1 < len(s) && s[i+1] == '(' {
-				return false
+				if !allowScannedCmdSub {
+					return false
+				}
+				endIdx, c, _ := consumeBalancedParen(s, i+1, DialectPowerShell)
+				if c != DenialNone {
+					return false
+				}
+				i = endIdx
+				continue
 			}
 			if s[i] == '"' {
 				return i == len(s)-1
@@ -4307,30 +4607,160 @@ func isSafePSQuotedLiteral(raw string) bool {
 	return false
 }
 
-func isSafePSVarName(v string) bool {
+func isSafePSSubExprToken(raw string) bool {
+	s := strings.TrimSpace(strings.TrimSuffix(raw, ","))
+	if strings.HasPrefix(s, "$(") || strings.HasPrefix(s, "@(") {
+		endIdx, c, _ := consumeBalancedParen(s, 1, DialectPowerShell)
+		return c == DenialNone && endIdx == len(s)-1
+	}
+	if strings.HasPrefix(s, "(") {
+		endIdx, c, _ := consumeBalancedParen(s, 0, DialectPowerShell)
+		return c == DenialNone && endIdx == len(s)-1
+	}
+	return false
+}
+
+func isSafePSVarName(v string, allowScannedParen bool) bool {
 	if len(v) < 2 || v[0] != '$' {
 		return false
 	}
+	pos := 1
 	if v[1] == '{' {
-		if v[len(v)-1] != '}' || len(v) < 4 {
+		closeBrace := strings.IndexByte(v[2:], '}')
+		if closeBrace <= 0 {
 			return false
 		}
-		inner := v[2 : len(v)-1]
-		return !strings.ContainsAny(inner, "$(){};&|<>\"'`+-*/%")
+		inner := v[2 : 2+closeBrace]
+		if strings.ContainsAny(inner, "$(){};&|<>\"'`+-*/%") {
+			return false
+		}
+		pos = 2 + closeBrace + 1
+	} else {
+		identStart := pos
+		for pos < len(v) && isIdentContByte(v[pos]) {
+			pos++
+		}
+		if pos == identStart {
+			return false
+		}
+		if pos < len(v) && v[pos] == ':' {
+			scope := strings.ToLower(v[identStart:pos])
+			if scope != "env" && scope != "global" && scope != "script" && scope != "local" && scope != "private" {
+				return false
+			}
+			pos++
+			nameStart := pos
+			for pos < len(v) && isIdentContByte(v[pos]) {
+				pos++
+			}
+			if pos == nameStart {
+				return false
+			}
+		}
 	}
-	rest := v[1:]
-	if colon := strings.IndexByte(rest, ':'); colon > 0 {
-		scope := strings.ToLower(rest[:colon])
-		if scope != "env" && scope != "global" && scope != "script" && scope != "local" && scope != "private" {
-			return false
-		}
-		rest = rest[colon+1:]
-		if rest == "" {
-			return false
-		}
-	}
-	for i := 0; i < len(rest); i++ {
-		if !isIdentContByte(rest[i]) {
+	for pos < len(v) {
+		switch v[pos] {
+		case '.':
+			pos++
+			propStart := pos
+			for pos < len(v) && isIdentContByte(v[pos]) {
+				pos++
+			}
+			if pos == propStart {
+				return false
+			}
+		case '[':
+			if pos+1 >= len(v) {
+				return false
+			}
+			bracketDepth := 1
+			var quote byte
+			i := pos + 1
+			for ; i < len(v); i++ {
+				ch := v[i]
+				if quote != 0 {
+					if quote == '\'' {
+						if ch == '\'' && i+1 < len(v) && v[i+1] == '\'' {
+							i++
+							continue
+						}
+						if ch == '\'' {
+							quote = 0
+						}
+						continue
+					}
+					if ch == '`' {
+						if i+1 >= len(v) {
+							return false
+						}
+						i++
+						continue
+					}
+					if ch == '"' && i+1 < len(v) && v[i+1] == '"' {
+						i++
+						continue
+					}
+					if ch == '$' && i+1 < len(v) && v[i+1] == '(' {
+						if !allowScannedParen {
+							return false
+						}
+						endIdx, c, _ := consumeBalancedParen(v, i+1, DialectPowerShell)
+						if c != DenialNone {
+							return false
+						}
+						i = endIdx
+						continue
+					}
+					if ch == '"' {
+						quote = 0
+					}
+					continue
+				}
+				if ch == '\'' || ch == '"' {
+					quote = ch
+					continue
+				}
+				if (ch == '$' || ch == '@') && i+1 < len(v) && v[i+1] == '(' {
+					if !allowScannedParen {
+						return false
+					}
+					endIdx, c, _ := consumeBalancedParen(v, i+1, DialectPowerShell)
+					if c != DenialNone {
+						return false
+					}
+					i = endIdx
+					continue
+				}
+				if ch == '(' {
+					if !allowScannedParen {
+						return false
+					}
+					endIdx, c, _ := consumeBalancedParen(v, i, DialectPowerShell)
+					if c != DenialNone {
+						return false
+					}
+					i = endIdx
+					continue
+				}
+				if ch == ')' || ch == ';' || ch == '&' || ch == '|' || ch == '<' || ch == '>' || ch == '{' || ch == '}' || ch == '`' {
+					return false
+				}
+				if ch == '[' {
+					bracketDepth++
+					continue
+				}
+				if ch == ']' {
+					bracketDepth--
+					if bracketDepth == 0 {
+						break
+					}
+				}
+			}
+			if quote != 0 || bracketDepth != 0 || i >= len(v) || i == pos+1 {
+				return false
+			}
+			pos = i + 1
+		default:
 			return false
 		}
 	}
@@ -4378,6 +4808,7 @@ func isSafePSCompositeToken(raw string, allowScannedParen bool) bool {
 	}
 	var parts []string
 	start := 0
+	bracketDepth := 0
 	var quote byte
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
@@ -4433,7 +4864,17 @@ func isSafePSCompositeToken(raw string, allowScannedParen bool) bool {
 			i = endIdx
 			continue
 		}
-		if ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' {
+		if ch == '[' {
+			bracketDepth++
+			continue
+		}
+		if ch == ']' {
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			continue
+		}
+		if bracketDepth == 0 && (ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%') {
 			if i == start {
 				return false
 			}
@@ -4441,7 +4882,7 @@ func isSafePSCompositeToken(raw string, allowScannedParen bool) bool {
 			start = i + 1
 		}
 	}
-	if quote != 0 || start >= len(s) || len(parts) == 0 {
+	if quote != 0 || bracketDepth != 0 || start >= len(s) {
 		return false
 	}
 	parts = append(parts, s[start:])
@@ -4450,20 +4891,21 @@ func isSafePSCompositeToken(raw string, allowScannedParen bool) bool {
 			return false
 		}
 		if strings.HasPrefix(p, "$(") || strings.HasPrefix(p, "@(") || strings.HasPrefix(p, "(") {
-			openIdx := strings.IndexByte(p, '(')
-			endIdx, c, _ := consumeBalancedParen(p, openIdx, DialectPowerShell)
-			if c != DenialNone || endIdx != len(p)-1 {
+			if !isSafePSSubExprToken(p) {
 				return false
 			}
+			continue
+		}
+		if isSafePSAttachedUnaryOrCast(p, allowScannedParen) {
 			continue
 		}
 		if p[0] == '\'' || p[0] == '"' {
-			if !isSafePSQuotedLiteral(p) {
+			if !isSafePSQuotedLiteral(p, allowScannedParen) {
 				return false
 			}
 			continue
 		}
-		if !isSafePSVarName(p) && !isPSNumberLiteral(p) {
+		if !isSafePSVarName(p, allowScannedParen) && !isPSNumberLiteral(p) {
 			return false
 		}
 	}
@@ -4499,7 +4941,7 @@ func isSafePSValueToken(t shellToken, allowAlreadyScannedCmdSub bool) bool {
 	if t.leadQuoted() {
 		rawCheck := strings.TrimSuffix(strings.TrimSpace(t.raw), ",")
 		if rawCheck != "" {
-			if isSafePSQuotedLiteral(rawCheck) {
+			if isSafePSQuotedLiteral(rawCheck, allowAlreadyScannedCmdSub) {
 				return true
 			}
 			return allowAlreadyScannedCmdSub && isSafePSCompositeToken(rawCheck, true)
@@ -4507,16 +4949,63 @@ func isSafePSValueToken(t shellToken, allowAlreadyScannedCmdSub bool) bool {
 		return !strings.ContainsAny(t.val, "+()$`;|&")
 	}
 	v := strings.TrimSuffix(t.val, ",")
-	if strings.ContainsAny(v, "+*/%&|;<>{}") && !isSafeStaticDotNetCall(t, allowAlreadyScannedCmdSub) {
-		if allowAlreadyScannedCmdSub && t.raw != "" {
-			return isSafePSCompositeToken(t.raw, true)
+	if allowAlreadyScannedCmdSub {
+		subCheck := strings.TrimSuffix(strings.TrimSpace(t.raw), ",")
+		if subCheck == "" {
+			subCheck = v
 		}
-		return false
+		if isSafePSSubExprToken(subCheck) {
+			return true
+		}
 	}
-	if isSafePSVarName(v) || isPSNumberLiteral(v) || isSafeStaticDotNetCall(t, allowAlreadyScannedCmdSub) {
+	if isSafePSVarName(v, allowAlreadyScannedCmdSub) || isPSNumberLiteral(v) || isSafeStaticDotNetCall(t, allowAlreadyScannedCmdSub) {
 		return true
 	}
 	return allowAlreadyScannedCmdSub && t.raw != "" && isSafePSCompositeToken(t.raw, true)
+}
+
+func splitPSAttachedSubExpr(raw string) (prefix string, ok bool) {
+	s := strings.TrimSpace(strings.TrimSuffix(raw, ","))
+	parenIdx := strings.IndexByte(s, '(')
+	if parenIdx <= 0 {
+		return "", false
+	}
+	if strings.HasSuffix(s[:parenIdx], "$") || strings.HasSuffix(s[:parenIdx], "@") {
+		parenIdx--
+	}
+	if parenIdx <= 0 || !isSafePSSubExprToken(s[parenIdx:]) {
+		return "", false
+	}
+	return s[:parenIdx], true
+}
+
+func isSafePSAttachedUnaryOrCast(raw string, allowAlreadyScannedCmdSub bool) bool {
+	if !allowAlreadyScannedCmdSub {
+		return false
+	}
+	prefix, ok := splitPSAttachedSubExpr(raw)
+	if !ok {
+		return false
+	}
+	low := strings.ToLower(prefix)
+	if low == "-not" || low == "-bnot" || prefix == "!" {
+		return true
+	}
+	if strings.HasPrefix(prefix, "[") && strings.HasSuffix(prefix, "]") {
+		return hasValidPSStaticTypePrefix(prefix, len(prefix))
+	}
+	return false
+}
+
+func isSafePSAttachedBinaryOp(raw string, allowAlreadyScannedCmdSub bool) bool {
+	if !allowAlreadyScannedCmdSub {
+		return false
+	}
+	prefix, ok := splitPSAttachedSubExpr(raw)
+	if !ok {
+		return false
+	}
+	return psExprOperators[strings.ToLower(prefix)]
 }
 
 func allCmdSubsCoveredByParent(parentToks, rhsToks []shellToken) bool {
@@ -4553,6 +5042,14 @@ func isSafePowerShellExprRHS(toks []shellToken, allowAlreadyScannedCmdSub bool) 
 			if !t.leadQuoted() && (low == "-not" || low == "-bnot" || t.val == "!") {
 				continue
 			}
+			rawCheck := t.raw
+			if rawCheck == "" {
+				rawCheck = t.val
+			}
+			if !t.leadQuoted() && isSafePSAttachedUnaryOrCast(rawCheck, allowAlreadyScannedCmdSub) {
+				expectOperand = strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",")
+				continue
+			}
 			if !isSafePSValueToken(t, allowAlreadyScannedCmdSub) {
 				return false
 			}
@@ -4565,6 +5062,14 @@ func isSafePowerShellExprRHS(toks []shellToken, allowAlreadyScannedCmdSub bool) 
 		}
 		if !t.leadQuoted() && psExprOperators[low] {
 			expectOperand = true
+			continue
+		}
+		rawCheck := t.raw
+		if rawCheck == "" {
+			rawCheck = t.val
+		}
+		if !t.leadQuoted() && isSafePSAttachedBinaryOp(rawCheck, allowAlreadyScannedCmdSub) {
+			expectOperand = strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",")
 			continue
 		}
 		return false
@@ -5093,6 +5598,8 @@ func parseCommandRecursive(
 			mergedUnknownBranch := baseUnknownBranch
 			mergedMutated := cloneBoolMap(baseMutated)
 			mergedUnknownMutated := baseUnknownMutated
+			deletedFromBase := make(map[string]bool)
+			anyVariantBecameUnknown := false
 
 			var combinedTargets []commitTarget
 			var firstUnsupported *ParseResult
@@ -5158,22 +5665,62 @@ func parseCommandRecursive(
 						}
 					}
 				}
-				mergedUnknownBranch = mergedUnknownBranch || vUnknownBranch
-				mergedUnknownMutated = mergedUnknownMutated || vUnknownMutated
-				for k, v := range vMutated {
-					if v {
-						mergedMutated[k] = true
+				if len(variants) == 1 {
+					mergedHints = vHints
+					mergedUnknownBranch = vUnknownBranch
+					mergedMutated = vMutated
+					mergedUnknownMutated = vUnknownMutated
+				} else {
+					variantBecameUnknown := !baseUnknownBranch && vUnknownBranch
+					if variantBecameUnknown {
+						anyVariantBecameUnknown = true
 					}
-				}
-				for k, v := range vHints {
-					baseVal, hadBase := baseHints[k]
-					if hadBase && v == baseVal {
-						continue
+					mergedUnknownBranch = mergedUnknownBranch || vUnknownBranch
+					mergedUnknownMutated = mergedUnknownMutated || vUnknownMutated
+					for k, v := range vMutated {
+						if v {
+							mergedMutated[k] = true
+						}
 					}
-					if prev, exists := mergedHints[k]; exists && (!hadBase || prev != baseVal) && prev != v {
-						mergedHints[k] = branchHintState{detached: true}
-					} else {
-						mergedHints[k] = v
+					for k := range baseHints {
+						if _, ok := vHints[k]; !ok {
+							deletedFromBase[k] = true
+							if prev, exists := mergedHints[k]; exists && prev == baseHints[k] {
+								delete(mergedHints, k)
+							} else if exists {
+								mergedHints[k] = branchHintState{detached: true}
+							}
+						}
+					}
+					if variantBecameUnknown {
+						for k, prev := range mergedHints {
+							if _, ok := vHints[k]; !ok {
+								if baseVal, hadBase := baseHints[k]; hadBase && prev == baseVal {
+									delete(mergedHints, k)
+								} else {
+									mergedHints[k] = branchHintState{detached: true}
+								}
+							}
+						}
+					}
+					for k, v := range vHints {
+						baseVal, hadBase := baseHints[k]
+						if hadBase && v == baseVal {
+							continue
+						}
+						if hadBase && deletedFromBase[k] {
+							mergedHints[k] = branchHintState{detached: true}
+							continue
+						}
+						if !hadBase && anyVariantBecameUnknown {
+							mergedHints[k] = branchHintState{detached: true}
+							continue
+						}
+						if prev, exists := mergedHints[k]; exists && (!hadBase || prev != baseVal) && prev != v {
+							mergedHints[k] = branchHintState{detached: true}
+						} else {
+							mergedHints[k] = v
+						}
 					}
 				}
 			}

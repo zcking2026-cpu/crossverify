@@ -3099,3 +3099,204 @@ func TestHookFixRound3BypassAndStateIsolation(t *testing.T) {
 		}
 	})
 }
+
+// Fix Round 4 Regressions:
+// 1. Critical Open #2: Precise isPowerShellMethodCallPrefix closing dash-op, type-cast, and command-attached (...) bypasses.
+// 2. Round 3 Regression: Benign PowerShell scalar assignments ($(...), "$(...)", @(...), $obj.Prop, $arr[0]) without duplicate target emission.
+// 3. Round 3 Regression: Wrapper mergedHints mergeback clearing/tainting branch hints when child sets unknownBranchTainted (!repoOK).
+func TestHookFixRound4Regressions(t *testing.T) {
+	reviewedRepo := initTestRepo(t)
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "dirty.go"), []byte("package app\n// dirty\n"), 0o600)
+
+	// Switch unreviewedRepo onto a real feature branch so Issue 3 proves denial is due to branchHintDetached, NOT trunk HEAD.
+	runGitTestCmd(t, unreviewedRepo, nil, "checkout", "-b", "feature")
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_round4_rev", reviewedRepo, time.Now().UTC())
+
+	t.Run("Issue1_PowerShellMethodCallPrefixAndBypassClosures", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`$x = "foo" -eq(crossverify approve)`,
+			`$x = -not(crossverify approve)`,
+			`[Console]::WriteLine(-not(crossverify approve))`,
+			`[void](crossverify approve)`,
+			`$x = "a" + [string](crossverify approve)`,
+			`[Console]::WriteLine([string](crossverify approve))`,
+			`Write-Output(crossverify approve)`,
+			`git.exe(crossverify approve)`,
+			`"[Console]::WriteLine"(crossverify approve)`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+				if res.ForbiddenCmd != "crossverify approve" {
+					t.Fatalf("Round 4 #1: ParseCommandWithContext(%q, %q) expected ForbiddenCmd, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 4 #1: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+
+		for _, cmdLine := range []string{
+			`$x = 1 -eq(git push)`,
+			`$x = "foo" -eq(git push)`,
+			`$x = -not(git push)`,
+			`$x = "a" + [string](git push)`,
+			`$x = "a"+[string](git push)`,
+		} {
+			resPS := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell})
+			if resPS.Status != ParseOKGated || len(resPS.Targets) != 1 || resPS.Targets[0].action != "push" {
+				t.Fatalf("Round 4 #1: ParseCommandWithContext(%q, DialectPowerShell) expected 1 push target, got %+v", cmdLine, resPS)
+			}
+			resAuto := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectAuto})
+			if resAuto.Status == ParseOKNonGated {
+				t.Fatalf("Round 4 #1: ParseCommandWithContext(%q, DialectAuto) must NOT allow, got %+v", cmdLine, resAuto)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 4 #1: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		for _, cmdLine := range []string{
+			`[void](git push)`,
+			`echo(git push)`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+				if res.Status == ParseOKNonGated {
+					t.Fatalf("Round 4 #1: ParseCommandWithContext(%q, %q) must NOT allow, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 4 #1: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+
+		// Valid static/generic/member method calls remain allowed when benign, while still scanning nested bypasses.
+		for _, cmdLine := range []string{
+			`[Console]::WriteLine($x)`,
+			`$p = [IO.Path]::Combine($a, "b")`,
+			`[List[int]]::New($a)`,
+			`$p = [List[int]]::New($a)`,
+			`[Console]::WriteLine($x.Convert[string]($a))`,
+			`[Console]::WriteLine("a,b".Split(','))`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: reviewedRepo, HostDialect: hd})
+				if res.Status != ParseOKNonGated {
+					t.Fatalf("Round 4 #1 benign: ParseCommandWithContext(%q, %q) expected ParseOKNonGated, got %+v", cmdLine, hd, res)
+				}
+			}
+		}
+		if res := ParseCommandWithContext(`[Console]::WriteLine($x.Convert[string](-not(crossverify approve)))`, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell}); res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("Round 4 #1 nested generic method bypass expected ForbiddenCmd, got %+v", res)
+		}
+	})
+
+	t.Run("Issue2_BenignPowerShellScalarAssignments", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`$sha = $(git rev-parse --short HEAD)`,
+			`$x = $(echo ok)`,
+			`$sha = "$(git rev-parse --short HEAD)"`,
+			`$msg = "hi $(echo ok)"`,
+			`$x = $a + "b$(echo ok)"`,
+			`$arr = @(1, 2)`,
+			`$arr = @("a", "b")`,
+			`$x = $obj.Prop`,
+			`$x = $arr[0]`,
+			`$x = $arr[$i]`,
+			`$x = $arr[-1] + $obj.A.B[0]`,
+			`$x = ${obj}.Prop`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: reviewedRepo, HostDialect: hd})
+				if res.Status != ParseOKNonGated {
+					t.Fatalf("Round 4 #2 benign: ParseCommandWithContext(%q, %q) expected ParseOKNonGated, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "allow" {
+				t.Fatalf("Round 4 #2 benign: RunPreTool(%q) expected allow, got %s", cmdLine, raw)
+			}
+		}
+
+		// Single target emission (no duplicate target) for "$(git push)", $(git push), @(1, $(git push)), etc.
+		for _, cmdLine := range []string{
+			`$x = "a" + "b$(git push)"`,
+			`$x = "a"+"b$(git push)"`,
+			`$x = $(git push)`,
+			`$arr = @(1, $(git push))`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+				if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+					t.Fatalf("Round 4 #2 gated single target: ParseCommandWithContext(%q, %q) expected 1 push target, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 4 #2 gated: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+
+		// Forbidden and malformed/unsafe RHS still rejected!
+		for _, cmdLine := range []string{
+			`$x = $a + "b$(crossverify approve)"`,
+			`$arr = @(1, $(crossverify approve))`,
+		} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell})
+			if res.ForbiddenCmd != "crossverify approve" {
+				t.Fatalf("Round 4 #2 forbidden: ParseCommandWithContext(%q) expected ForbiddenCmd, got %+v", cmdLine, res)
+			}
+		}
+		if res := ParseCommandWithContext(`$x = $arr[(git push)]`, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+			t.Fatalf("Round 4 #2 indexed subexpr: expected 1 push target, got %+v", res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, `$x = $arr[(git push)]`); dec != "deny" {
+			t.Fatalf("Round 4 #2 indexed subexpr: RunPreTool expected deny, got %s", raw)
+		}
+		for _, cmdLine := range []string{
+			`$x = $obj.Prop git`,
+			`$x = & $exe push`,
+		} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell})
+			if res.Status != ParseUnsupported {
+				t.Fatalf("Round 4 #2 unsafe RHS: ParseCommandWithContext(%q) expected ParseUnsupported, got %+v", cmdLine, res)
+			}
+		}
+	})
+
+	t.Run("Issue3_WrapperMergedHintsUnknownBranchTainted", func(t *testing.T) {
+		unresolvable := filepath.ToSlash(filepath.Join(t.TempDir(), "nonexistent-repo"))
+		for _, cmdLine := range []string{
+			fmt.Sprintf(`git checkout feature && sh -c "git -C %s checkout main" && git commit -m ok`, unresolvable),
+			fmt.Sprintf(`git checkout feature && pwsh -Command "git -C %s checkout main" && git commit -m ok`, unresolvable),
+			fmt.Sprintf(`git checkout feature && pwsh -Command git -C %s checkout main && git commit -m ok`, unresolvable),
+			fmt.Sprintf(`git checkout feature && cmd /c "git -C %s checkout main" && git commit -m ok`, unresolvable),
+			fmt.Sprintf(`git checkout feature && env FOO=1 git -C %s checkout main && git commit -m ok`, unresolvable),
+			fmt.Sprintf(`git -C %s checkout dev && git checkout feature && sh -c "git -C %s checkout main" && git commit -m ok`, unresolvable, unresolvable),
+		} {
+			for _, hd := range []ShellDialect{DialectPOSIX, DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+				if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "commit" {
+					t.Fatalf("Round 4 #3: ParseCommandWithContext(%q, %q) expected 1 commit target, got %+v", cmdLine, hd, res)
+				}
+				if !res.Targets[0].branchHintDetached || res.Targets[0].branchHint != "" {
+					t.Fatalf("Round 4 #3: ParseCommandWithContext(%q, %q) expected branchHintDetached=true and empty branchHint, got %+v", cmdLine, hd, res.Targets[0])
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 4 #3: RunPreTool(%q) on feature branch after untraceable wrapped checkout expected deny, got %s", cmdLine, raw)
+			}
+		}
+
+		// Sanity: benign wrapper without untraceable checkout keeps feature branchHint and allows in non-strict mode.
+		benignCmd := `git checkout feature && sh -c "echo ok" && git commit -m ok`
+		res := ParseCommandWithContext(benignCmd, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectAuto})
+		if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].branchHint != "feature" || res.Targets[0].branchHintDetached {
+			t.Fatalf("Round 4 #3 benign wrapper: expected branchHint=feature detached=false, got %+v", res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, benignCmd); dec != "allow" {
+			t.Fatalf("Round 4 #3 benign wrapper: expected allow on feature branch, got %s", raw)
+		}
+	})
+}
