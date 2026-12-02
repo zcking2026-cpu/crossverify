@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -87,33 +88,63 @@ func resolveGitRootWithOptions(dir string, opts sandbox.GitRunOptions) string {
 }
 
 func resolveGitDirWithOptions(dir string, opts sandbox.GitRunOptions) string {
+	gitDir, _ := resolveGitDirAndCommonDirWithOptions(dir, opts)
+	return gitDir
+}
+
+func resolveGitDirAndCommonDirWithOptions(dir string, opts sandbox.GitRunOptions) (gitDir string, commonDir string) {
 	if strings.TrimSpace(dir) == "" {
-		return ""
+		return "", ""
 	}
-	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--absolute-git-dir")
+	resolveOne := func(p string) string {
+		p = filepath.FromSlash(strings.TrimSpace(p))
+		if p == "" {
+			return ""
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(dir, p)
+		}
+		return filepath.Clean(p)
+	}
+	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	if err == nil && code == 0 {
+		lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(out, "\r\n", "\n")), "\n")
+		if len(lines) >= 2 {
+			gd := resolveOne(lines[0])
+			cd := resolveOne(lines[1])
+			if gd != "" && cd != "" {
+				return gd, cd
+			}
+		}
+	}
+	out, _, code, err = sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--absolute-git-dir", "--git-common-dir")
 	if err != nil || code != 0 {
-		return ""
+		return "", ""
 	}
-	gd := strings.TrimSpace(out)
-	if gd == "" {
-		return ""
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(out, "\r\n", "\n")), "\n")
+	if len(lines) < 2 {
+		return "", ""
 	}
-	return filepath.FromSlash(gd)
+	return resolveOne(lines[0]), resolveOne(lines[1])
 }
 
 // currentGitBranchWithOptions returns the positively identified local branch name and known=true.
-// On detached HEAD, empty branch, non-Git workspace, or Git error, it returns ("", false) so
-// callers fail closed instead of treating unknown/detached HEAD as an exempt feature branch.
+// On detached HEAD, empty branch, non-branch symbolic ref, non-Git workspace, or Git error, it
+// returns ("", false) so callers fail closed instead of treating unknown/detached HEAD as exempt.
 func currentGitBranchWithOptions(dir string, opts sandbox.GitRunOptions) (string, bool) {
 	if strings.TrimSpace(dir) == "" {
 		return "", false
 	}
-	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "symbolic-ref", "--quiet", "--short", "HEAD")
+	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil || code != 0 {
 		return "", false
 	}
-	b := strings.TrimSpace(out)
-	if b == "" || b == "HEAD" {
+	ref := strings.TrimSpace(out)
+	if !strings.HasPrefix(ref, "refs/heads/") {
+		return "", false
+	}
+	b := strings.TrimPrefix(ref, "refs/heads/")
+	if b == "" {
 		return "", false
 	}
 	return b, true
@@ -236,7 +267,16 @@ func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pus
 		})
 		return res
 	case DeliveryMerge:
-		resolveMergeTargets(&res, mergeRefs)
+		if opts.ConfigEnvErr != "" {
+			res.ResolutionErr = opts.ConfigEnvErr
+			return res
+		}
+		resolveMergeTargetsWithConfig(&res, mergeRefs, configQueryOptions{
+			Overrides:     opts.ConfigOverrides,
+			EnvOverrides:  opts.ConfigEnvOverrides,
+			EnvUnset:      opts.ConfigEnvUnset,
+			EnvIgnoreProc: opts.ConfigEnvIgnoreProc,
+		})
 		return res
 	default:
 		res.ResolutionErr = fmt.Sprintf("CrossVerify gate: unsupported delivery action %q; failing closed.", action)
@@ -277,7 +317,146 @@ func parseFetchHeadFile(selectedGitDir string) ([]string, error) {
 	return refs, nil
 }
 
+func mapRemoteFetchRef(remoteName, fullMergeRef string, fetchSpecs []string) (string, error) {
+	matchRefspec := func(pattern, ref string) (captured string, hasWild bool, matched bool) {
+		if !strings.ContainsRune(pattern, '*') {
+			return "", false, pattern == ref
+		}
+		star := strings.IndexByte(pattern, '*')
+		if strings.IndexByte(pattern[star+1:], '*') >= 0 {
+			return "", true, false
+		}
+		prefix, suffix := pattern[:star], pattern[star+1:]
+		if strings.HasPrefix(ref, prefix) && strings.HasSuffix(ref, suffix) && len(ref) >= len(prefix)+len(suffix) {
+			return ref[len(prefix) : len(ref)-len(suffix)], true, true
+		}
+		return "", true, false
+	}
+
+	effectiveSpecs := make([]string, 0, len(fetchSpecs))
+	for _, raw := range fetchSpecs {
+		if raw == "" {
+			effectiveSpecs = nil
+			continue
+		}
+		effectiveSpecs = append(effectiveSpecs, raw)
+	}
+
+	for _, raw := range effectiveSpecs {
+		if strings.HasPrefix(raw, "^") {
+			negPat := strings.TrimPrefix(raw, "^")
+			if _, _, ok := matchRefspec(negPat, fullMergeRef); ok {
+				return "", fmt.Errorf("remote.%s.fetch negative refspec %q excludes %q", remoteName, raw, fullMergeRef)
+			}
+		}
+	}
+
+	var matches []string
+	seen := map[string]bool{}
+	for _, raw := range effectiveSpecs {
+		if strings.HasPrefix(raw, "^") {
+			continue
+		}
+		colon := strings.IndexByte(raw, ':')
+		if colon <= 0 {
+			continue
+		}
+		src := strings.TrimPrefix(raw[:colon], "+")
+		dst := raw[colon+1:]
+		if dst == "" {
+			continue
+		}
+		captured, hasWild, ok := matchRefspec(src, fullMergeRef)
+		if !ok {
+			continue
+		}
+		mapped := dst
+		if hasWild {
+			if strings.Count(dst, "*") != 1 {
+				return "", fmt.Errorf("ambiguous remote.%s.fetch destination %q", remoteName, dst)
+			}
+			mapped = strings.Replace(dst, "*", captured, 1)
+		}
+		if !seen[mapped] {
+			seen[mapped] = true
+			matches = append(matches, mapped)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("multiple remote.%s.fetch refspecs matched %q", remoteName, fullMergeRef)
+	}
+	if len(effectiveSpecs) == 0 && strings.HasPrefix(fullMergeRef, "refs/heads/") {
+		return "refs/remotes/" + remoteName + "/" + strings.TrimPrefix(fullMergeRef, "refs/heads/"), nil
+	}
+	return "", fmt.Errorf("no remote.%s.fetch refspec maps %q to a local tracking ref", remoteName, fullMergeRef)
+}
+
+func resolveBranchUpstreamRefs(res *ResolvedGitTarget, cfgOpts configQueryOptions) (refs []string, configured bool, errMsg string) {
+	if !res.BranchKnown || res.Branch == "" {
+		return nil, false, "CrossVerify merge gate: cannot determine upstream merge ref on detached HEAD or unknown branch; failing closed."
+	}
+	mergeVals, err := queryGitConfigGetAll(res.RepoRoot, res.GitOpts, cfgOpts, "branch."+res.Branch+".merge")
+	if err != nil {
+		return nil, false, fmt.Sprintf("CrossVerify merge gate: failed reading branch.%s.merge: %v; failing closed.", res.Branch, err)
+	}
+	if len(mergeVals) == 0 {
+		return nil, false, ""
+	}
+	remoteName, hasRemote, rerr := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "branch."+res.Branch+".remote")
+	if rerr != nil {
+		return nil, true, fmt.Sprintf("CrossVerify merge gate: failed reading branch.%s.remote: %v; failing closed.", res.Branch, rerr)
+	}
+	if !hasRemote || strings.TrimSpace(remoteName) == "" {
+		return nil, true, fmt.Sprintf("CrossVerify merge gate: branch.%s.merge is configured without branch.%s.remote; failing closed.", res.Branch, res.Branch)
+	}
+	var fetchSpecs []string
+	if remoteName != "." {
+		var ferr error
+		fetchSpecs, ferr = queryGitConfigGetAll(res.RepoRoot, res.GitOpts, cfgOpts, "remote."+remoteName+".fetch")
+		if ferr != nil {
+			return nil, true, fmt.Sprintf("CrossVerify merge gate: failed reading remote.%s.fetch: %v; failing closed.", remoteName, ferr)
+		}
+	}
+	seen := map[string]bool{}
+	for _, rawMerge := range mergeVals {
+		m := strings.TrimSpace(rawMerge)
+		if m == "" {
+			return nil, true, fmt.Sprintf("CrossVerify merge gate: empty branch.%s.merge entry; failing closed.", res.Branch)
+		}
+		fullMerge := m
+		if !strings.HasPrefix(fullMerge, "refs/") {
+			fullMerge = "refs/heads/" + fullMerge
+		}
+		tracked := fullMerge
+		if remoteName != "." {
+			var merr error
+			tracked, merr = mapRemoteFetchRef(remoteName, fullMerge, fetchSpecs)
+			if merr != nil {
+				return nil, true, fmt.Sprintf("CrossVerify merge gate: could not map upstream %q (%v); failing closed.", m, merr)
+			}
+		}
+		if gitResolveCommitSHA(res.RepoRoot, res.GitOpts, tracked) == "" {
+			return nil, true, fmt.Sprintf("CrossVerify merge gate: configured upstream tracking ref %q could not be resolved to a local commit; failing closed.", tracked)
+		}
+		if !seen[tracked] {
+			seen[tracked] = true
+			refs = append(refs, tracked)
+		}
+	}
+	if len(refs) == 0 {
+		return nil, true, fmt.Sprintf("CrossVerify merge gate: branch.%s.merge yielded zero resolvable upstream refs; failing closed.", res.Branch)
+	}
+	return refs, true, ""
+}
+
 func resolveMergeTargets(res *ResolvedGitTarget, mergeRefs []string) {
+	resolveMergeTargetsWithConfig(res, mergeRefs, configQueryOptions{})
+}
+
+func resolveMergeTargetsWithConfig(res *ResolvedGitTarget, mergeRefs []string, cfgOpts configQueryOptions) {
 	if len(mergeRefs) > 0 {
 		seen := map[string]bool{}
 		var expanded []string
@@ -296,6 +475,24 @@ func resolveMergeTargets(res *ResolvedGitTarget, mergeRefs []string) {
 				}
 				continue
 			}
+			if r == "@{u}" || r == "@{upstream}" {
+				upRefs, configured, errMsg := resolveBranchUpstreamRefs(res, cfgOpts)
+				if errMsg != "" {
+					res.ResolutionErr = errMsg
+					return
+				}
+				if !configured {
+					res.ResolutionErr = fmt.Sprintf("CrossVerify merge gate: %q requested but branch %q has no upstream configured; failing closed.", r, res.Branch)
+					return
+				}
+				for _, ur := range upRefs {
+					if !seen[ur] {
+						seen[ur] = true
+						expanded = append(expanded, ur)
+					}
+				}
+				continue
+			}
 			if !seen[r] {
 				seen[r] = true
 				expanded = append(expanded, r)
@@ -304,8 +501,13 @@ func resolveMergeTargets(res *ResolvedGitTarget, mergeRefs []string) {
 		res.TargetRefs = expanded
 		return
 	}
-	if gitResolveCommitSHA(res.RepoRoot, res.GitOpts, "@{u}") != "" {
-		res.TargetRefs = []string{"@{u}"}
+	upRefs, configured, errMsg := resolveBranchUpstreamRefs(res, cfgOpts)
+	if errMsg != "" {
+		res.ResolutionErr = errMsg
+		return
+	}
+	if configured {
+		res.TargetRefs = upRefs
 		return
 	}
 	fetchHeadPath := ""
@@ -326,7 +528,15 @@ func resolveMergeTargets(res *ResolvedGitTarget, mergeRefs []string) {
 	res.ResolutionErr = "CrossVerify merge gate: could not resolve merge source ref; specify an explicit verified branch before merging."
 }
 
+func normalizeEnvVarName(name string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(name)
+	}
+	return name
+}
+
 var blockedConfigQueryEnv = map[string]bool{
+	"GIT_CONFIG":                       true,
 	"GIT_EXTERNAL_DIFF":                true,
 	"GIT_PAGER":                        true,
 	"GIT_SSH_COMMAND":                  true,
@@ -351,12 +561,16 @@ func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, cfgOpts config
 
 	overrideKeys := make(map[string]string, len(cfgOpts.EnvOverrides))
 	for k, v := range cfgOpts.EnvOverrides {
-		overrideKeys[strings.ToUpper(k)] = v
+		nk := normalizeEnvVarName(k)
+		if blockedConfigQueryEnv[nk] {
+			continue
+		}
+		overrideKeys[nk] = v
 	}
 	unsetKeys := make(map[string]bool, len(cfgOpts.EnvUnset))
 	for k, v := range cfgOpts.EnvUnset {
 		if v {
-			unsetKeys[strings.ToUpper(k)] = true
+			unsetKeys[normalizeEnvVarName(k)] = true
 		}
 	}
 
@@ -366,17 +580,18 @@ func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, cfgOpts config
 		if eq <= 0 {
 			continue
 		}
-		upKey := strings.ToUpper(kv[:eq])
-		if blockedConfigQueryEnv[upKey] {
+		rawKey := kv[:eq]
+		nk := normalizeEnvVarName(rawKey)
+		if blockedConfigQueryEnv[nk] {
 			continue
 		}
-		if cfgOpts.EnvIgnoreProc && isGitConfigEnvKey(upKey) {
+		if cfgOpts.EnvIgnoreProc && isGitConfigEnvKey(rawKey) {
 			continue
 		}
-		if unsetKeys[upKey] {
+		if unsetKeys[nk] {
 			continue
 		}
-		if _, replaced := overrideKeys[upKey]; replaced {
+		if _, replaced := overrideKeys[nk]; replaced {
 			continue
 		}
 		env = append(env, kv)

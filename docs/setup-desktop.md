@@ -33,12 +33,23 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
    ```
    Optional staging check in an isolated directory (capture any existing production-store `$env:CROSSVERIFY_SESSIONS_DIR` and Step 2's inventory **before** applying any staging override, then scope the staging override in `try` / `finally` or a child `pwsh` process so the original value is restored):
    ```powershell
+   $stageRepo = Join-Path $env:TEMP ("cv_stage_repo_" + [guid]::NewGuid().ToString("N"))
+   $stageDir = Join-Path $env:TEMP ("cv_stage_sess_" + [guid]::NewGuid().ToString("N"))
+   New-Item -ItemType Directory -Force $stageRepo, $stageDir | Out-Null
    $origSessDir = $env:CROSSVERIFY_SESSIONS_DIR
    try {
-     $env:CROSSVERIFY_SESSIONS_DIR = "$env:TEMP\cv_stage_sessions"
-     # Run a quick audit / hook pre-tool / hook git-pre-push smoke pass before cutting over production stores.
+     $env:CROSSVERIFY_SESSIONS_DIR = $stageDir
+     git -C $stageRepo init -b main -q; git -C $stageRepo config user.email t@e.com; git -C $stageRepo config user.name T
+     [System.IO.File]::WriteAllText((Join-Path $stageRepo "app.go"), "package main`n", [System.Text.UTF8Encoding]::new($false))
+     git -C $stageRepo add app.go; git -C $stageRepo commit -q -m init
+     $stageHead = (git -C $stageRepo rev-parse HEAD).Trim()
+     .\bin\crossverify.exe hook git-pre-commit $stageRepo
+     if ($LASTEXITCODE -eq 0) { throw "Expected staging git-pre-commit deny on unreviewed repo" }
+     "refs/heads/main $stageHead refs/heads/main 0000000000000000000000000000000000000000" | .\bin\crossverify.exe hook git-pre-push $stageRepo
+     if ($LASTEXITCODE -eq 0) { throw "Expected staging git-pre-push deny on unreviewed SHA" }
    } finally {
      if ($null -ne $origSessDir) { $env:CROSSVERIFY_SESSIONS_DIR = $origSessDir } else { Remove-Item Env:CROSSVERIFY_SESSIONS_DIR -ErrorAction SilentlyContinue }
+     Remove-Item -Recurse -Force $stageRepo, $stageDir -ErrorAction SilentlyContinue
    }
    ```
 2. **Quiesce ALL desktop clients and session stores** (Antigravity, Codex, Claude Code) so unlocked v1.1.0 and file-locked v2 binaries **never** share a store concurrently. Inventory `%APPDATA%\crossverify\sessions\`, any shell `$env:CROSSVERIFY_SESSIONS_DIR`, and any `CROSSVERIFY_SESSIONS_DIR` overrides across desktop client MCP configs (`~/.gemini/config/plugins/crossverify/mcp_config.json`, `~/.gemini/antigravity/mcp_config.json`, `~/.codex/config.toml`, `~/.claude.json`), and confirm **zero** sessions currently have `"status": "running"`:
@@ -105,6 +116,8 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
        $env:CROSSVERIFY_SESSIONS_DIR = $tmpSess
        $denyOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool
        if ($denyOut -notmatch '"decision":"deny"') { throw "Expected deny for option_selection-only PASS, got: $denyOut" }
+       & "$HOME\.local\bin\crossverify.exe" hook git-pre-commit $tmpRepo
+       if ($LASTEXITCODE -eq 0) { throw "Expected git-pre-commit deny for option_selection-only PASS" }
        $pushLine = "refs/heads/main $head refs/heads/main 0000000000000000000000000000000000000000"
        $pushLine | & "$HOME\.local\bin\crossverify.exe" hook git-pre-push $tmpRepo
        if ($LASTEXITCODE -eq 0) { throw "Expected git-pre-push deny for unreviewed SHA" }

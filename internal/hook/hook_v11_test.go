@@ -32,10 +32,15 @@ func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
 		t.Fatalf("git add: %v\n%s", err, string(out))
 	}
 	passTime := time.Now().UTC().Add(3 * time.Second)
+	sbCodeOK, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gcCodeOK := sbCodeOK.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 
-	// Save PASS sessions for option_selection, design_or_plan, and general_artifact -> NONE may unlock git commit!
+	// Save PASS sessions for option_selection, design_or_plan, and general_artifact with matching v2 PassBindings -> ONLY AuditType differs!
 	for _, at := range []types.AuditType{types.AuditOptionSelection, types.AuditDesignOrPlan, types.AuditGeneralArtifact} {
-		_ = store.Save(&types.Session{
+		s := &types.Session{
 			AuditID:       "aud_" + string(at),
 			Status:        types.JobCompleted,
 			AuditType:     at,
@@ -43,7 +48,9 @@ func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
 			LatestVerdict: types.VerdictPass,
 			UpdatedAt:     passTime,
 			Reviewers:     map[string]*types.ReviewerState{},
-		})
+		}
+		session.BindPassSnapshot(s, &gcCodeOK, gate.CurrentPolicyVersion, "digest_"+string(at), passTime)
+		_ = store.Save(s)
 	}
 
 	inCommit, _ := json.Marshal(map[string]any{
@@ -61,11 +68,6 @@ func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
 	}
 
 	// Now save a snapshot-bound v2 code_delivery PASS -> unlocks commit!
-	sbCodeOK, err := sandbox.New(repo, nil, nil)
-	if err != nil {
-		t.Fatalf("sandbox.New: %v", err)
-	}
-	gcCodeOK := sbCodeOK.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	passCodeOK := passTime.Add(1 * time.Second)
 	sessCodeOK := &types.Session{
 		AuditID:       "aud_code_ok",

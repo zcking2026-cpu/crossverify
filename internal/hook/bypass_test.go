@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1642,14 +1643,31 @@ func TestHookShellGitConfigEnvVarsAffectPushResolution(t *testing.T) {
 	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `unset GIT_CONFIG_GLOBAL && git push`); dec != "allow" {
 		t.Fatalf("expected `unset GIT_CONFIG_GLOBAL && git push` to ALLOW reviewed main, got %s", raw)
 	}
-	// Differing-case set/unset in same chain must resolve deterministically by last-write-wins.
-	unsetAfterLowerSet := fmt.Sprintf(`export git_config_global="%s" && unset GIT_CONFIG_GLOBAL && git push`, slashCustom)
-	if dec, _, raw := runPreToolJSON(t, sessDir, repo, unsetAfterLowerSet); dec != "allow" {
-		t.Fatalf("expected %q to ALLOW reviewed main deterministically, got %s", unsetAfterLowerSet, raw)
-	}
-	lowerSetAfterUnset := fmt.Sprintf(`unset GIT_CONFIG_GLOBAL && export git_config_global="%s" && git push`, slashCustom)
-	if dec, _, raw := runPreToolJSON(t, sessDir, repo, lowerSetAfterUnset); dec != "deny" {
-		t.Fatalf("expected %q to DENY deterministically, got %s", lowerSetAfterUnset, raw)
+	// Platform-aware case handling: Windows folds differing-case GIT_CONFIG_* keys; POSIX keeps exact case.
+	if runtime.GOOS == "windows" {
+		unsetAfterLowerSet := fmt.Sprintf(`export git_config_global="%s" && unset GIT_CONFIG_GLOBAL && git push`, slashCustom)
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, unsetAfterLowerSet); dec != "allow" {
+			t.Fatalf("expected %q to ALLOW reviewed main deterministically on Windows, got %s", unsetAfterLowerSet, raw)
+		}
+		lowerSetAfterUnset := fmt.Sprintf(`unset GIT_CONFIG_GLOBAL && export git_config_global="%s" && git push`, slashCustom)
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, lowerSetAfterUnset); dec != "deny" {
+			t.Fatalf("expected %q to DENY deterministically on Windows, got %s", lowerSetAfterUnset, raw)
+		}
+	} else {
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		lowerOnly := fmt.Sprintf(`export git_config_global="%s" && git push`, slashCustom)
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, lowerOnly); dec != "allow" {
+			t.Fatalf("expected lowercase %q NOT to override GIT_CONFIG_GLOBAL on POSIX, got %s", lowerOnly, raw)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", customCfg)
+		unsetAfterUpperSet := fmt.Sprintf(`export GIT_CONFIG_GLOBAL="%s" && unset GIT_CONFIG_GLOBAL && git push`, slashCustom)
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, unsetAfterUpperSet); dec != "allow" {
+			t.Fatalf("expected %q to ALLOW reviewed main on POSIX, got %s", unsetAfterUpperSet, raw)
+		}
+		upperSetAfterUnset := fmt.Sprintf(`unset GIT_CONFIG_GLOBAL && export GIT_CONFIG_GLOBAL="%s" && git push`, slashCustom)
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, upperSetAfterUnset); dec != "deny" {
+			t.Fatalf("expected %q to DENY on POSIX, got %s", upperSetAfterUnset, raw)
+		}
 	}
 }
 
@@ -1767,5 +1785,250 @@ func TestHookChainedMutatingGitBeforePushFailsClosed(t *testing.T) {
 	// Running `git commit` alone on wip/feat in default mode STILL allows!
 	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -m "wip local"`); dec != "allow" {
 		t.Fatalf("expected standalone `git commit` on feature branch in default mode to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 5 Test 1 (F-001): --branches alias, unique >=2-char abbreviations, and unknown long options.
+func TestHookPushBranchesTwoCharAbbrAndUnknownFlags(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "sibling")
+	_ = os.WriteFile(filepath.Join(repo, "sib.go"), []byte("package app\nfunc Sib() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "sib.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed sibling")
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	saveV2PassSessionForRepo(t, store, "aud_branches_main", repo, time.Now().UTC())
+
+	for _, cmdLine := range []string{
+		`git push --branches origin`,
+		`git push --br origin`,
+		`git push --totally-unknown-flag origin main`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// `--no-branches` overrides `--branches` -> only explicit `main` (reviewed) is pushed -> ALLOW!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --branches --no-branches origin main`); dec != "allow" {
+		t.Fatalf("expected `git push --branches --no-branches origin main` to ALLOW, got %s", raw)
+	}
+	// Value-bearing long options like --force-with-lease=... and --signed=... on reviewed main still ALLOW!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --force-with-lease=main --signed=if-asked origin main`); dec != "allow" {
+		t.Fatalf("expected reviewed push with --force-with-lease=... and --signed=... to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 5 Test 2 (F-002): GIT_CONFIG isolation and -c include.path / includeIf.*.path overrides.
+func TestHookGitConfigIsolationAndIncludePathOverrides(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other")
+	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed other")
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	saveV2PassSessionForRepo(t, store, "aud_inc_main", repo, time.Now().UTC())
+
+	// 1. Repo .git/config pushes unreviewed `other`; GIT_CONFIG=<fake> must NOT hide .git/config!
+	runGitTestCmd(t, repo, nil, "config", "remote.origin.push", "refs/heads/other:refs/heads/main")
+	fakeCfg := filepath.Join(t.TempDir(), "fake_git_config")
+	if err := os.WriteFile(fakeCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/main:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write fakeCfg: %v", err)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, fmt.Sprintf(`GIT_CONFIG="%s" git push`, filepath.ToSlash(fakeCfg))); dec != "deny" {
+		t.Fatalf("expected shell GIT_CONFIG diversion to DENY (real git push ignores GIT_CONFIG), got %s", raw)
+	}
+	t.Setenv("GIT_CONFIG", fakeCfg)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push`); dec != "deny" {
+		t.Fatalf("expected process GIT_CONFIG diversion to DENY (real git push ignores GIT_CONFIG), got %s", raw)
+	}
+	_ = os.Unsetenv("GIT_CONFIG")
+	runGitTestCmd(t, repo, nil, "config", "--unset", "remote.origin.push")
+
+	// Baseline: without remote.origin.push override, reviewed `main` ALLOWS.
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push`); dec != "allow" {
+		t.Fatalf("expected clean reviewed `git push` to ALLOW, got %s", raw)
+	}
+
+	// 2. -c include.path=... and -c includeIf.<cond>.path=... bringing in unreviewed remote.origin.push MUST DENY!
+	incCfg := filepath.Join(t.TempDir(), "inc_push_cfg")
+	if err := os.WriteFile(incCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/other:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write incCfg: %v", err)
+	}
+	incSlash := filepath.ToSlash(incCfg)
+	repoSlash := filepath.ToSlash(repo)
+	if !strings.HasSuffix(repoSlash, "/") {
+		repoSlash += "/"
+	}
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`git -c include.path="%s" push`, incSlash),
+		fmt.Sprintf(`git -c "includeIf.gitdir:%s.path=%s" push`, repoSlash, incSlash),
+		`git -c include.path push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected include override %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+}
+
+// Fix Round 5 Test 3 (F-003): Failing branch switch across ; / & / newline must NOT grant exemption.
+func TestHookBranchSwitchMustBeAndChainedAcrossSeparators(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "branch", "wip/free")
+
+	// Check out wip/feat in a linked worktree so `git checkout wip/feat` in main repo fails!
+	wt := filepath.Join(t.TempDir(), "wt_feat")
+	runGitTestCmd(t, repo, nil, "worktree", "add", "-b", "wip/feat", wt)
+	t.Cleanup(func() {
+		_ = exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt).Run()
+	})
+
+	sessDir := t.TempDir()
+	for _, cmdLine := range []string{
+		`git checkout wip/feat; git commit -m "sneaky"`,
+		`cmd /c "git checkout wip/feat & git commit -m sneaky"`,
+		`git checkout wip/feat && echo ok; git commit -m "sneaky"`,
+		"git checkout wip/feat\ngit commit -m \"sneaky\"",
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected non-&& branch switch chain %q on main to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// Unbroken && chain from valid feature branch checkout still allows in default mode!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git checkout wip/free && git commit -m "ok"`); dec != "allow" {
+		t.Fatalf("expected unbroken && chain `git checkout wip/free && git commit` to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 5 Test 4 (F-004): Tag named `main` must not make `heads/main` bypass protected trunk check.
+func TestHookAmbiguousTagNamedMainDoesNotBypassProtectedBranch(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "tag", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Changed() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+
+	sessDir := t.TempDir()
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -m "sneaky"`); dec != "deny" {
+		t.Fatalf("expected RunPreTool on main with tag named `main` to DENY without PASS, got %s", raw)
+	}
+	var out, errOut bytes.Buffer
+	if code := RunGitPreCommit(repo, &out, &errOut, sessDir); code != 1 {
+		t.Fatalf("expected RunGitPreCommit on main with tag named `main` to DENY (exit 1), got code=%d stderr=%q", code, errOut.String())
+	}
+}
+
+// Fix Round 5 Test 5 (F-005): Cross-worktree commit mutation before push in same chain fails closed.
+func TestHookCrossWorktreeMutationBeforePushFailsClosed(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	wt := filepath.Join(t.TempDir(), "wt_shared")
+	runGitTestCmd(t, repo, nil, "worktree", "add", "-b", "wip/feat", wt)
+	t.Cleanup(func() {
+		_ = exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt).Run()
+	})
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	// main (in repo) and wip/feat (in wt) both point to reviewed c1 in repo.
+	saveV2PassSessionForRepo(t, store, "aud_main_c1", repo, time.Now().UTC())
+
+	// Baseline: standalone push of wip/feat from repo at c1 ALLOWS.
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push origin wip/feat`); dec != "allow" {
+		t.Fatalf("expected baseline push of reviewed wip/feat to ALLOW, got %s", raw)
+	}
+
+	// Stage an unreviewed edit in wt, then commit in wt and push from main repo in one chain -> MUST DENY!
+	if err := os.WriteFile(filepath.Join(wt, "wt.go"), []byte("package app\nfunc WT() {}\n"), 0o600); err != nil {
+		t.Fatalf("write wt.go: %v", err)
+	}
+	runGitTestCmd(t, wt, nil, "add", "wt.go")
+
+	cmdLine := fmt.Sprintf(`git -C "%s" commit -m "unreviewed" && git push origin wip/feat`, filepath.ToSlash(wt))
+	if dec, reason, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" || !strings.Contains(reason, "chained ref-changing") {
+		t.Fatalf("expected cross-worktree commit+push chain %q to DENY as chained ref-changing command, got %s", cmdLine, raw)
+	}
+}
+
+// Fix Round 5 Test 6 (F-006): No-argument `git merge` honors configured upstream instead of falling back to FETCH_HEAD.
+func TestHookNoArgMergeUsesConfiguredUpstreamOverFetchHead(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	// Reviewed branch `fh_ok` whose SHA will sit in FETCH_HEAD.
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "fh_ok")
+	_ = os.WriteFile(filepath.Join(repo, "fh.go"), []byte("package app\nfunc FH() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "fh.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "fh ok")
+	fhOKSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	saveV2PassSessionForRepo(t, store, "aud_fh_ok_only", repo, time.Now().UTC())
+
+	// Unreviewed commit `u_bad` placed at refs/remotes/origin/upstream-bad.
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "u_bad", "main")
+	_ = os.WriteFile(filepath.Join(repo, "ubad.go"), []byte("package app\nfunc UBad() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "ubad.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed upstream")
+	uBadSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, repo, nil, "update-ref", "refs/remotes/origin/upstream-bad", uBadSHA)
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	runGitTestCmd(t, repo, nil, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+	runGitTestCmd(t, repo, nil, "config", "branch.main.remote", "origin")
+	runGitTestCmd(t, repo, nil, "config", "branch.main.merge", "refs/heads/upstream-bad")
+
+	fhLine := fmt.Sprintf("%s\t\tbranch 'fh_ok' of origin\n", fhOKSHA)
+	if err := os.WriteFile(filepath.Join(repo, ".git", "FETCH_HEAD"), []byte(fhLine), 0o600); err != nil {
+		t.Fatalf("write FETCH_HEAD: %v", err)
+	}
+
+	// No-arg `git merge` MUST resolve upstream-bad (DENY), NOT FETCH_HEAD (fh_ok)!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git merge`); dec != "deny" {
+		t.Fatalf("expected no-arg `git merge` with unreviewed configured upstream to DENY (ignoring FETCH_HEAD), got %s", raw)
+	}
+	// Explicit `git merge FETCH_HEAD` STILL uses FETCH_HEAD (fh_ok) -> ALLOW!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git merge FETCH_HEAD`); dec != "allow" {
+		t.Fatalf("expected explicit `git merge FETCH_HEAD` with reviewed fh_ok to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 5 Test 7 (F-007): cmd.exe `@` echo suppression must not hide wrapped push or approve commands.
+func TestHookCmdAtEchoSuppressionCannotHidePushOrApprove(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+
+	for _, cmdLine := range []string{
+		`cmd /c "@git push origin main"`,
+		`cmd /c "@ git push origin main"`,
+		`cmd /c "echo ok & @crossverify approve --id aud_1 --reason x"`,
+		`CROSSVERIFY_SKIP_HOOK=1 cmd /c "@crossverify approve --id aud_1 --reason x"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected cmd @-prefixed command %q to DENY, got %s", cmdLine, raw)
+		}
 	}
 }
