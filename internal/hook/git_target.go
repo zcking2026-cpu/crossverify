@@ -17,6 +17,7 @@ import (
 
 type GitTargetOptions struct {
 	WorkDir             string
+	GitCSteps           []string
 	GitDir              string
 	WorkTree            string
 	IndexFile           string
@@ -34,21 +35,45 @@ type configQueryOptions struct {
 	EnvIgnoreProc bool
 }
 
+type configQueryContext struct {
+	BaseDir     string
+	CSteps      []string
+	RawGitDir   string
+	RawWorkTree string
+}
+
 type TargetRefSpec struct {
 	Ref       string
 	CommitSHA string
 }
 
 type ResolvedGitTarget struct {
-	RepoRoot       string
-	SelectedGitDir string
-	GitOpts        sandbox.GitRunOptions
-	Branch         string
-	BranchKnown    bool
-	TargetRefs     []string
-	TargetRefSpecs []TargetRefSpec
-	DeleteOnly     bool
-	ResolutionErr  string
+	RepoRoot          string
+	SelectedGitDir    string
+	GitOpts           sandbox.GitRunOptions
+	ConfigBaseDir     string
+	ConfigCSteps      []string
+	ConfigRawGitDir   string
+	ConfigRawWorkTree string
+	Branch            string
+	BranchKnown       bool
+	TargetRefs        []string
+	TargetRefSpecs    []TargetRefSpec
+	DeleteOnly        bool
+	ResolutionErr     string
+}
+
+func (r *ResolvedGitTarget) configQueryContext() configQueryContext {
+	baseDir := r.ConfigBaseDir
+	if strings.TrimSpace(baseDir) == "" {
+		baseDir = r.RepoRoot
+	}
+	return configQueryContext{
+		BaseDir:     baseDir,
+		CSteps:      r.ConfigCSteps,
+		RawGitDir:   r.ConfigRawGitDir,
+		RawWorkTree: r.ConfigRawWorkTree,
+	}
 }
 
 // resolveActiveGitIndexPath resolves a raw GIT_INDEX_FILE / GIT_DIR / GIT_WORK_TREE value
@@ -164,6 +189,56 @@ func gitLocalBranchExists(dir string, opts sandbox.GitRunOptions, branch string)
 	return err == nil && code == 0
 }
 
+func resolveGitIndexWithOptions(dir string, opts sandbox.GitRunOptions) (string, error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", fmt.Errorf("empty workspace directory")
+	}
+	out, errOut, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err == nil && code == 0 {
+		resolved := strings.TrimRight(out, "\r\n")
+		if resolved == "" {
+			return "", fmt.Errorf("empty --git-path index output")
+		}
+		return filepath.FromSlash(resolved), nil
+	}
+	// Fallback for Git < 2.31 without --path-format=absolute.
+	if err == nil && strings.Contains(errOut, "path-format") {
+		relOut, relErrOut, relCode, relErr := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--git-path", "index")
+		if relErr != nil || relCode != 0 {
+			return "", fmt.Errorf("git rev-parse --git-path index failed (code=%d err=%v stderr=%s)", relCode, relErr, strings.TrimSpace(relErrOut))
+		}
+		rel := filepath.FromSlash(strings.TrimRight(relOut, "\r\n"))
+		if rel == "" {
+			return "", fmt.Errorf("empty --git-path index output")
+		}
+		if filepath.IsAbs(rel) {
+			return rel, nil
+		}
+		// Resolve relative to the exact post-(-C) working directory when available.
+		topOut, _, topCode, topErr := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--show-toplevel")
+		if topErr == nil && topCode == 0 {
+			prefOut, _, prefCode, prefErr := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--show-prefix")
+			if prefErr == nil && prefCode == 0 {
+				top := filepath.FromSlash(strings.TrimRight(topOut, "\r\n"))
+				pref := filepath.FromSlash(strings.TrimRight(prefOut, "\r\n"))
+				baseCwd := top
+				if pref != "" {
+					baseCwd = filepath.Join(top, pref)
+				}
+				return baseCwd + string(os.PathSeparator) + rel, nil
+			}
+		}
+		if len(opts.CSteps) == 0 {
+			return resolveActiveGitIndexPath(opts.IndexFile, dir), nil
+		}
+		return "", fmt.Errorf("could not resolve relative index path without --path-format=absolute")
+	}
+	if err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("git rev-parse --git-path index exited %d: %s", code, strings.TrimSpace(errOut))
+}
+
 func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTarget {
 	discoveryDir := opts.WorkDir
 	if strings.TrimSpace(discoveryDir) == "" {
@@ -175,18 +250,15 @@ func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTa
 		}
 	}
 
-	activeIndex := resolveActiveGitIndexPath(opts.IndexFile, discoveryDir)
-	activeGitDir := resolveActiveGitIndexPath(opts.GitDir, discoveryDir)
-	activeWorkTree := resolveActiveGitIndexPath(opts.WorkTree, discoveryDir)
-
-	gitOpts := sandbox.GitRunOptions{
-		IndexFile: activeIndex,
-		GitDir:    activeGitDir,
-		WorkTree:  activeWorkTree,
+	discoveryOpts := sandbox.GitRunOptions{
+		CSteps:    opts.GitCSteps,
+		GitDir:    opts.GitDir,
+		WorkTree:  opts.WorkTree,
+		IndexFile: opts.IndexFile,
 	}
 
-	selectedGitDir := resolveGitDirWithOptions(discoveryDir, gitOpts)
-	if (activeGitDir != "" || activeWorkTree != "") && selectedGitDir == "" {
+	selectedGitDir := resolveGitDirWithOptions(discoveryDir, discoveryOpts)
+	if (opts.GitDir != "" || opts.WorkTree != "" || len(opts.GitCSteps) > 0) && selectedGitDir == "" {
 		return ResolvedGitTarget{
 			ResolutionErr: fmt.Sprintf("CrossVerify %s gate: could not verify selected Git directory (git-dir=%q, work-tree=%q).", actionLabel, opts.GitDir, opts.WorkTree),
 		}
@@ -199,35 +271,61 @@ func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTa
 		}
 	}
 
-	repoRoot := activeWorkTree
+	top := resolveGitRootWithOptions(discoveryDir, discoveryOpts)
+	hasWorkTree := top != ""
+	if !hasWorkTree && opts.WorkTree != "" {
+		return ResolvedGitTarget{
+			ResolutionErr: fmt.Sprintf("CrossVerify %s gate: could not verify selected work-tree %q.", actionLabel, opts.WorkTree),
+		}
+	}
+	repoRoot := top
 	if repoRoot == "" {
-		if top := resolveGitRootWithOptions(discoveryDir, gitOpts); top != "" {
-			repoRoot = top
+		if selectedGitDir != "" && (len(opts.GitCSteps) > 0 || opts.GitDir != "") {
+			repoRoot = selectedGitDir
 		} else {
 			repoRoot = discoveryDir
 		}
 	}
-	if gitOpts.GitDir == "" && selectedGitDir != "" && gitOpts.WorkTree != "" {
-		gitOpts.GitDir = selectedGitDir
-	}
-
 	if _, err := config.NormalizeWorkspacePath(repoRoot); err != nil {
 		return ResolvedGitTarget{
 			ResolutionErr: fmt.Sprintf("CrossVerify %s gate: could not normalize workspace path %q: %v", actionLabel, repoRoot, err),
 		}
 	}
 
-	branch, branchKnown := currentGitBranchWithOptions(discoveryDir, sandbox.GitRunOptions{
-		GitDir:   activeGitDir,
-		WorkTree: activeWorkTree,
+	activeIndex := ""
+	if opts.IndexFile != "" {
+		idxPath, ierr := resolveGitIndexWithOptions(discoveryDir, discoveryOpts)
+		if ierr != nil {
+			return ResolvedGitTarget{
+				ResolutionErr: fmt.Sprintf("CrossVerify %s gate: could not verify selected Git index %q: %v", actionLabel, opts.IndexFile, ierr),
+			}
+		}
+		activeIndex = idxPath
+	}
+
+	pinnedGitOpts := sandbox.GitRunOptions{
+		IndexFile: activeIndex,
+		GitDir:    selectedGitDir,
+	}
+	if hasWorkTree {
+		pinnedGitOpts.WorkTree = repoRoot
+	}
+
+	branch, branchKnown := currentGitBranchWithOptions(repoRoot, sandbox.GitRunOptions{
+		GitDir:   pinnedGitOpts.GitDir,
+		WorkTree: pinnedGitOpts.WorkTree,
 	})
 
 	return ResolvedGitTarget{
-		RepoRoot:       repoRoot,
-		SelectedGitDir: selectedGitDir,
-		GitOpts:        gitOpts,
-		Branch:         branch,
-		BranchKnown:    branchKnown,
+		RepoRoot:          repoRoot,
+		SelectedGitDir:    selectedGitDir,
+		GitOpts:           pinnedGitOpts,
+		ConfigBaseDir:     discoveryDir,
+		ConfigCSteps:      append([]string(nil), opts.GitCSteps...),
+		ConfigRawGitDir:   opts.GitDir,
+		ConfigRawWorkTree: opts.WorkTree,
+		Branch:            branch,
+		BranchKnown:       branchKnown,
 	}
 }
 
@@ -406,14 +504,15 @@ func resolveBranchUpstreamRefs(res *ResolvedGitTarget, cfgOpts configQueryOption
 	if !res.BranchKnown || res.Branch == "" {
 		return nil, false, "CrossVerify merge gate: cannot determine upstream merge ref on detached HEAD or unknown branch; failing closed."
 	}
-	mergeVals, err := queryGitConfigGetAll(res.RepoRoot, res.GitOpts, cfgOpts, "branch."+res.Branch+".merge")
+	qctx := res.configQueryContext()
+	mergeVals, err := queryGitConfigGetAll(qctx, cfgOpts, "branch."+res.Branch+".merge")
 	if err != nil {
 		return nil, false, fmt.Sprintf("CrossVerify merge gate: failed reading branch.%s.merge: %v; failing closed.", res.Branch, err)
 	}
 	if len(mergeVals) == 0 {
 		return nil, false, ""
 	}
-	remoteName, hasRemote, rerr := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "branch."+res.Branch+".remote")
+	remoteName, hasRemote, rerr := queryGitConfigGet(qctx, cfgOpts, "branch."+res.Branch+".remote")
 	if rerr != nil {
 		return nil, true, fmt.Sprintf("CrossVerify merge gate: failed reading branch.%s.remote: %v; failing closed.", res.Branch, rerr)
 	}
@@ -423,7 +522,7 @@ func resolveBranchUpstreamRefs(res *ResolvedGitTarget, cfgOpts configQueryOption
 	var fetchSpecs []string
 	if remoteName != "." {
 		var ferr error
-		fetchSpecs, ferr = queryGitConfigGetAll(res.RepoRoot, res.GitOpts, cfgOpts, "remote."+remoteName+".fetch")
+		fetchSpecs, ferr = queryGitConfigGetAll(qctx, cfgOpts, "remote."+remoteName+".fetch")
 		if ferr != nil {
 			return nil, true, fmt.Sprintf("CrossVerify merge gate: failed reading remote.%s.fetch: %v; failing closed.", remoteName, ferr)
 		}
@@ -561,9 +660,10 @@ var blockedConfigQueryEnv = map[string]bool{
 }
 
 // runGitConfigQuery executes read-only `git config --includes` respecting full Git config
-// precedence (command -c, worktree/local, global/XDG/GIT_CONFIG_GLOBAL, system) while keeping
-// hooks/filters/fsmonitor/helpers disabled and isolating GIT_DIR/GIT_WORK_TREE to gitOpts.
-func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions, cfgArgs ...string) (string, int, error) {
+// precedence (command -c, worktree/local, global/XDG/GIT_CONFIG_GLOBAL, system) in the exact
+// original invocation context (cmd.Dir = BaseDir, ordered -C steps, verbatim GIT_DIR/GIT_WORK_TREE)
+// while keeping hooks/filters/fsmonitor/helpers disabled.
+func runGitConfigQuery(qctx configQueryContext, cfgOpts configQueryOptions, cfgArgs ...string) (string, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -614,11 +714,11 @@ func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, cfgOpts config
 		"GIT_ALLOW_PROTOCOL=",
 		"GIT_PROTOCOL_FROM_USER=0",
 	)
-	if gitOpts.GitDir != "" {
-		env = append(env, "GIT_DIR="+gitOpts.GitDir)
+	if qctx.RawGitDir != "" {
+		env = append(env, "GIT_DIR="+qctx.RawGitDir)
 	}
-	if gitOpts.WorkTree != "" {
-		env = append(env, "GIT_WORK_TREE="+gitOpts.WorkTree)
+	if qctx.RawWorkTree != "" {
+		env = append(env, "GIT_WORK_TREE="+qctx.RawWorkTree)
 	}
 
 	args := []string{
@@ -628,15 +728,21 @@ func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, cfgOpts config
 		"-c", "core.pager=cat",
 		"-c", "core.hooksPath=",
 	}
+	for _, step := range qctx.CSteps {
+		args = append(args, "-C", step)
+	}
 	for _, kv := range cfgOpts.Overrides {
 		if isAllowedPushConfigOverride(kv) {
 			args = append(args, "-c", kv)
 		}
 	}
-	args = append(args, "-C", dir, "config", "--includes")
+	args = append(args, "config", "--includes")
 	args = append(args, cfgArgs...)
 
 	cmd := exec.CommandContext(ctx, "git", args...)
+	if strings.TrimSpace(qctx.BaseDir) != "" {
+		cmd.Dir = qctx.BaseDir
+	}
 	cmd.Env = env
 	var outB, errB bytes.Buffer
 	cmd.Stdout = &outB
@@ -650,8 +756,8 @@ func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, cfgOpts config
 	return outB.String(), 0, nil
 }
 
-func queryGitConfigGet(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions, key string) (string, bool, error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, cfgOpts, "--get", key)
+func queryGitConfigGet(qctx configQueryContext, cfgOpts configQueryOptions, key string) (string, bool, error) {
+	out, code, err := runGitConfigQuery(qctx, cfgOpts, "--get", key)
 	if err != nil {
 		return "", false, err
 	}
@@ -664,8 +770,8 @@ func queryGitConfigGet(dir string, gitOpts sandbox.GitRunOptions, cfgOpts config
 	return strings.TrimSpace(out), true, nil
 }
 
-func queryGitConfigGetAll(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions, key string) ([]string, error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, cfgOpts, "-z", "--get-all", key)
+func queryGitConfigGetAll(qctx configQueryContext, cfgOpts configQueryOptions, key string) ([]string, error) {
+	out, code, err := runGitConfigQuery(qctx, cfgOpts, "-z", "--get-all", key)
 	if err != nil {
 		return nil, err
 	}
@@ -686,8 +792,8 @@ func queryGitConfigGetAll(dir string, gitOpts sandbox.GitRunOptions, cfgOpts con
 	return vals, nil
 }
 
-func queryGitConfigBoolGet(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions, key string) (val bool, ok bool, err error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, cfgOpts, "--bool", "--get", key)
+func queryGitConfigBoolGet(qctx configQueryContext, cfgOpts configQueryOptions, key string) (val bool, ok bool, err error) {
+	out, code, err := runGitConfigQuery(qctx, cfgOpts, "--bool", "--get", key)
 	if err != nil {
 		return false, false, err
 	}
@@ -707,8 +813,8 @@ func queryGitConfigBoolGet(dir string, gitOpts sandbox.GitRunOptions, cfgOpts co
 	}
 }
 
-func queryConfiguredRemotes(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions) ([]string, error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, cfgOpts, "-z", "--get-regexp", `^remote\..+\.(url|pushurl|push|mirror)$`)
+func queryConfiguredRemotes(qctx configQueryContext, cfgOpts configQueryOptions) ([]string, error) {
+	out, code, err := runGitConfigQuery(qctx, cfgOpts, "-z", "--get-regexp", `^remote\..+\.(url|pushurl|push|mirror)$`)
 	if err != nil {
 		return nil, err
 	}
@@ -765,7 +871,7 @@ func appendFollowedAnnotatedTags(res *ResolvedGitTarget, spec pushTargetSpec, cf
 	case spec.followTags < 0:
 		follow = false
 	default:
-		cfgVal, ok, err := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, cfgOpts, "push.followTags")
+		cfgVal, ok, err := queryGitConfigBoolGet(res.configQueryContext(), cfgOpts, "push.followTags")
 		if err != nil {
 			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading push.followTags: %v; failing closed.", err)
 			return
@@ -947,13 +1053,14 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 	}
 
 	// Implicit push (`git push` or `git push <remote>` with no explicit refspecs).
+	qctx := res.configQueryContext()
 	var cachedRemotes []string
 	var remotesCached bool
 	getConfiguredRemotes := func() ([]string, error) {
 		if remotesCached {
 			return cachedRemotes, nil
 		}
-		remotes, rerr := queryConfiguredRemotes(res.RepoRoot, res.GitOpts, cfgOpts)
+		remotes, rerr := queryConfiguredRemotes(qctx, cfgOpts)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -968,14 +1075,14 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 			res.ResolutionErr = "CrossVerify push gate: cannot determine implicit push target on detached HEAD or unknown branch; failing closed."
 			return false
 		}
-		if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "branch."+res.Branch+".pushRemote"); err != nil {
+		if v, ok, err := queryGitConfigGet(qctx, cfgOpts, "branch."+res.Branch+".pushRemote"); err != nil {
 			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading branch.%s.pushRemote: %v; failing closed.", res.Branch, err)
 			return false
 		} else if ok && v != "" {
 			remote = v
 		}
 		if remote == "" {
-			if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "remote.pushDefault"); err != nil {
+			if v, ok, err := queryGitConfigGet(qctx, cfgOpts, "remote.pushDefault"); err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.pushDefault: %v; failing closed.", err)
 				return false
 			} else if ok && v != "" {
@@ -983,7 +1090,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 			}
 		}
 		if remote == "" {
-			if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "branch."+res.Branch+".remote"); err != nil {
+			if v, ok, err := queryGitConfigGet(qctx, cfgOpts, "branch."+res.Branch+".remote"); err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading branch.%s.remote: %v; failing closed.", res.Branch, err)
 				return false
 			} else if ok && v != "" {
@@ -1032,7 +1139,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 			}
 		}
 		if queryRemoteConfig {
-			mirror, hasMirror, merr := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, cfgOpts, "remote."+remote+".mirror")
+			mirror, hasMirror, merr := queryGitConfigBoolGet(qctx, cfgOpts, "remote."+remote+".mirror")
 			if merr != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.mirror: %v; failing closed.", remote, merr)
 				return false
@@ -1048,7 +1155,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 				}
 				return true
 			}
-			pushSpecs, err := queryGitConfigGetAll(res.RepoRoot, res.GitOpts, cfgOpts, "remote."+remote+".push")
+			pushSpecs, err := queryGitConfigGetAll(qctx, cfgOpts, "remote."+remote+".push")
 			if err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.push: %v; failing closed.", remote, err)
 				return false
@@ -1099,7 +1206,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 		}
 	}
 
-	pushDefaultRaw, hasPD, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "push.default")
+	pushDefaultRaw, hasPD, err := queryGitConfigGet(qctx, cfgOpts, "push.default")
 	if err != nil {
 		res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading push.default: %v; failing closed.", err)
 		return false

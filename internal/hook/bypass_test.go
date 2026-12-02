@@ -1890,13 +1890,45 @@ func TestHookGitConfigIsolationAndIncludePathOverrides(t *testing.T) {
 		t.Fatalf("write incCfg: %v", err)
 	}
 	incSlash := filepath.ToSlash(incCfg)
-	repoSlash := filepath.ToSlash(repo)
-	if !strings.HasSuffix(repoSlash, "/") {
-		repoSlash += "/"
+	canonicalRepo := filepath.ToSlash(runGitTestCmd(t, repo, nil, "rev-parse", "--show-toplevel"))
+	if !strings.HasSuffix(canonicalRepo, "/") {
+		canonicalRepo += "/"
 	}
+	// Verify real Git actually matches the includeIf.gitdir condition (catches 8.3/symlink alias mismatches).
+	if matched := runGitTestCmd(t, repo, nil, "-c", fmt.Sprintf("includeIf.gitdir:%s.path=%s", canonicalRepo, incSlash), "config", "--includes", "--get-all", "remote.origin.push"); matched != "refs/heads/other:refs/heads/main" {
+		t.Fatalf("expected real git to match includeIf.gitdir:%s, got %q", canonicalRepo, matched)
+	}
+	invertASCII := func(s string) string {
+		b := []byte(s)
+		for idx, ch := range b {
+			switch {
+			case ch >= 'a' && ch <= 'z':
+				b[idx] = ch - ('a' - 'A')
+			case ch >= 'A' && ch <= 'Z':
+				b[idx] = ch + ('a' - 'A')
+			}
+		}
+		return string(b)
+	}
+	invertedCanonicalRepo := invertASCII(canonicalRepo)
+	if matched := runGitTestCmd(t, repo, nil, "-c", fmt.Sprintf("includeIf.gitdir/i:%s.path=%s", invertedCanonicalRepo, incSlash), "config", "--includes", "--get-all", "remote.origin.push"); matched != "refs/heads/other:refs/heads/main" {
+		t.Fatalf("expected real git to match includeIf.gitdir/i:%s, got %q", invertedCanonicalRepo, matched)
+	}
+	// Relative -c include.path=rel.cfg (even if file exists inside repo with reviewed main) is rejected by real Git -> MUST DENY!
+	relCfg := filepath.Join(repo, "rel_push_cfg")
+	if err := os.WriteFile(relCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/main:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write relCfg: %v", err)
+	}
+	relCmd := exec.Command("git", "-C", repo, "-c", "include.path=rel_push_cfg", "config", "--includes", "--get-all", "remote.origin.push")
+	if out, err := relCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected real git to reject relative -c include.path=rel_push_cfg, got success:\n%s", string(out))
+	}
+
 	for _, cmdLine := range []string{
 		fmt.Sprintf(`git -c include.path="%s" push`, incSlash),
-		fmt.Sprintf(`git -c "includeIf.gitdir:%s.path=%s" push`, repoSlash, incSlash),
+		fmt.Sprintf(`git -c "includeIf.gitdir:%s.path=%s" push`, canonicalRepo, incSlash),
+		fmt.Sprintf(`git -c "includeIf.gitdir/i:%s.path=%s" push`, invertedCanonicalRepo, incSlash),
+		`git -c include.path=rel_push_cfg push`,
 		`git -c include.path push`,
 	} {
 		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
@@ -3705,5 +3737,504 @@ func TestHumanOverrideSecurityAndDenialCodes(t *testing.T) {
 	prePushErr.Reset()
 	if code := RunGitPrePushWithOverrideAuth(repo, strings.NewReader(wrongRefLine), &prePushOut, &prePushErr, sessDir, authPath); code != 1 {
 		t.Fatalf("RunGitPrePushWithOverrideAuth for unauthorized ref refs/heads/main expected 1, got 0")
+	}
+}
+
+func makeTestDirLink(t *testing.T, linkPath, targetDir string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		cmd := exec.Command("cmd", "/c", "mklink", "/J", linkPath, targetDir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J %s -> %s failed: %v\n%s", linkPath, targetDir, err, string(out))
+		}
+	} else {
+		if err := os.Symlink(targetDir, linkPath); err != nil {
+			t.Fatalf("symlink %s -> %s failed: %v", linkPath, targetDir, err)
+		}
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(linkPath)
+	})
+}
+
+// Task 3 Test 1 (P0 #3 + Baseline CI #5): Verbatim forward-slash GIT_DIR alias parity for includeIf.gitdir:.
+func TestHookIncludeIfGitdirSlashAndAliasParity(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	if err := os.WriteFile(globalCfg, []byte(""), 0o600); err != nil {
+		t.Fatalf("write empty_global: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	bareRemote := filepath.Join(t.TempDir(), "origin.git")
+	if out, err := exec.Command("git", "init", "--bare", bareRemote).CombinedOutput(); err != nil {
+		t.Fatalf("init bare: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareRemote)
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other")
+	if err := os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc OtherAlias() {}\n"), 0o600); err != nil {
+		t.Fatalf("write other.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed other")
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_alias_main", repo, time.Now().UTC())
+
+	aliasParent := filepath.Dir(repo)
+	aliasDir := filepath.Join(aliasParent, "JuncRepo_"+filepath.Base(repo))
+	makeTestDirLink(t, aliasDir, repo)
+
+	aliasSlash := strings.TrimRight(filepath.ToSlash(aliasDir), "/")
+	aliasGitDirSlash := aliasSlash + "/.git"
+	aliasGitdirCond := aliasSlash + "/"
+	relAliasGitDir := filepath.Base(aliasDir) + "/.git"
+	relWorkTree := filepath.Base(repo)
+
+	incCfg := filepath.Join(t.TempDir(), "inc_alias.cfg")
+	if err := os.WriteFile(incCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/other:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write incCfg: %v", err)
+	}
+	incSlash := filepath.ToSlash(incCfg)
+
+	// Confirm real `git push --dry-run` with forward-slash GIT_DIR matches `includeIf.gitdir:<aliasSlash>/` and pushes `other`!
+	dryCmd := exec.Command("git", "-c", fmt.Sprintf("includeIf.gitdir:%s.path=%s", aliasGitdirCond, incSlash), "push", "--dry-run", "--porcelain", "origin")
+	dryCmd.Dir = aliasDir
+	dryCmd.Env = append(os.Environ(), "GIT_DIR="+aliasGitDirSlash)
+	dryOut, dryErr := dryCmd.CombinedOutput()
+	if dryErr != nil {
+		t.Fatalf("real git push --dry-run with GIT_DIR=%s failed: %v\n%s", aliasGitDirSlash, dryErr, string(dryOut))
+	}
+	if !strings.Contains(string(dryOut), "refs/heads/other") {
+		t.Fatalf("expected real git push --dry-run with includeIf.gitdir:%s to push refs/heads/other, got:\n%s", aliasGitdirCond, string(dryOut))
+	}
+	// Also confirm relative forward-slash GIT_DIR from aliasParent matches `includeIf.gitdir:<aliasSlash>/` in real Git!
+	dryRelCmd := exec.Command("git", "-c", fmt.Sprintf("includeIf.gitdir:%s.path=%s", aliasGitdirCond, incSlash), "push", "--dry-run", "--porcelain", "origin")
+	dryRelCmd.Dir = aliasParent
+	dryRelCmd.Env = append(os.Environ(), "GIT_DIR="+relAliasGitDir, "GIT_WORK_TREE="+relWorkTree)
+	if out, err := dryRelCmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "refs/heads/other") {
+		t.Fatalf("expected real git with relative forward-slash GIT_DIR=%s to match includeIf.gitdir:%s, err=%v\n%s", relAliasGitDir, aliasGitdirCond, err, string(out))
+	}
+
+	// Hook MUST match real Git and DENY all invocations using the alias GIT_DIR + includeIf.gitdir!
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`GIT_DIR="%s" git -c "includeIf.gitdir:%s.path=%s" push`, aliasGitDirSlash, aliasGitdirCond, incSlash),
+		fmt.Sprintf(`git --git-dir="%s" -c "includeIf.gitdir:%s.path=%s" push`, aliasGitDirSlash, aliasGitdirCond, incSlash),
+		fmt.Sprintf(`$env:GIT_DIR = "%s"; git -c "includeIf.gitdir:%s.path=%s" push`, aliasGitDirSlash, aliasGitdirCond, incSlash),
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, aliasDir, cmdLine); dec != "deny" {
+			t.Fatalf("expected alias GIT_DIR includeIf push %q to DENY (matching real git push), got %s", cmdLine, raw)
+		}
+	}
+	// Relative forward-slash GIT_DIR + GIT_WORK_TREE from aliasParent MUST preserve forward slashes and DENY!
+	if dec, _, raw := runPreToolJSON(t, sessDir, aliasParent, fmt.Sprintf(`GIT_DIR="%s" GIT_WORK_TREE="%s" git -c "includeIf.gitdir:%s.path=%s" push`, relAliasGitDir, relWorkTree, aliasGitdirCond, incSlash)); dec != "deny" {
+		t.Fatalf("expected relative forward-slash GIT_DIR includeIf push to DENY, got %s", raw)
+	}
+
+	// Also verify includeIf.gitdir in global config file (not just -c) with GIT_DIR=<aliasSlash>/.git!
+	if err := os.WriteFile(globalCfg, []byte(fmt.Sprintf("[includeIf \"gitdir:%s\"]\n\tpath = %s\n", aliasGitdirCond, incSlash)), 0o600); err != nil {
+		t.Fatalf("write globalCfg includeIf: %v", err)
+	}
+	dryGlobalCmd := exec.Command("git", "push", "--dry-run", "--porcelain", "origin")
+	dryGlobalCmd.Dir = aliasDir
+	dryGlobalCmd.Env = append(os.Environ(), "GIT_DIR="+aliasGitDirSlash)
+	if out, err := dryGlobalCmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "refs/heads/other") {
+		t.Fatalf("expected real git with global includeIf.gitdir:%s to push other, err=%v\n%s", aliasGitdirCond, err, string(out))
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, aliasDir, fmt.Sprintf(`GIT_DIR="%s" git push`, aliasGitDirSlash)); dec != "deny" {
+		t.Fatalf("expected GIT_DIR=%s with global includeIf.gitdir to DENY, got %s", aliasGitDirSlash, raw)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, aliasParent, fmt.Sprintf(`GIT_DIR="%s" GIT_WORK_TREE="%s" git push`, relAliasGitDir, relWorkTree)); dec != "deny" {
+		t.Fatalf("expected relative forward-slash GIT_DIR=%s with global includeIf.gitdir to DENY, got %s", relAliasGitDir, raw)
+	}
+
+	// Sanity check: without matching includeIf, clean main via GIT_DIR=<aliasSlash>/.git AND relative GIT_DIR ALLOW!
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	if dec, _, raw := runPreToolJSON(t, sessDir, aliasDir, fmt.Sprintf(`GIT_DIR="%s" git push`, aliasGitDirSlash)); dec != "allow" {
+		t.Fatalf("expected clean main push with GIT_DIR=%s to ALLOW, got %s", aliasGitDirSlash, raw)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, aliasParent, fmt.Sprintf(`GIT_DIR="%s" GIT_WORK_TREE="%s" git push`, relAliasGitDir, relWorkTree)); dec != "allow" {
+		t.Fatalf("expected clean main push with relative forward-slash GIT_DIR=%s to ALLOW, got %s", relAliasGitDir, raw)
+	}
+}
+
+// Task 3 Test 2 (F-005): Ordered -C symlink/junction traversal, branch-hint keying, relative GIT_INDEX_FILE, and relative --git-dir parity.
+func TestHookOrderedGitCSymlinkAndIndexParity(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// repoA has PASS on main; repoB has NO PASS (plus subdir sub/, branch wip, bare remote).
+	repoA := initTestRepo(t)
+	bareA := filepath.Join(t.TempDir(), "bareA.git")
+	if out, err := exec.Command("git", "init", "--bare", bareA).CombinedOutput(); err != nil {
+		t.Fatalf("init bareA: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repoA, nil, "remote", "add", "origin", bareA)
+	saveV2PassSessionForRepo(t, store, "aud_ord_a", repoA, time.Now().UTC())
+
+	repoB := initTestRepo(t)
+	bareB := filepath.Join(t.TempDir(), "bareB.git")
+	if out, err := exec.Command("git", "init", "--bare", bareB).CombinedOutput(); err != nil {
+		t.Fatalf("init bareB: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repoB, nil, "remote", "add", "origin", bareB)
+	runGitTestCmd(t, repoB, nil, "branch", "wip")
+	repoBSub := filepath.Join(repoB, "sub")
+	if err := os.MkdirAll(repoBSub, 0o755); err != nil {
+		t.Fatalf("mkdir repoB/sub: %v", err)
+	}
+	canonRepoA := filepath.ToSlash(runGitTestCmd(t, repoA, nil, "rev-parse", "--show-toplevel"))
+	canonRepoB := filepath.ToSlash(runGitTestCmd(t, repoB, nil, "rev-parse", "--show-toplevel"))
+
+	linkInA := filepath.Join(repoA, "linkToRepoBSub")
+	makeTestDirLink(t, linkInA, repoBSub)
+
+	// Unreviewed repoAUnrev with dirty main and link to repoB/sub to test branch-hint keying isolation.
+	repoAUnrev := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repoAUnrev, "app.go"), []byte("package app\nfunc DirtyMain() {}\n"), 0o600); err != nil {
+		t.Fatalf("write dirty repoAUnrev: %v", err)
+	}
+	linkInUnrev := filepath.Join(repoAUnrev, "linkToRepoBSub")
+	makeTestDirLink(t, linkInUnrev, repoBSub)
+
+	if runtime.GOOS != "windows" {
+		// On POSIX, real `git -C linkToRepoBSub -C ..` resolves symlink then traverses `..` -> repoB!
+		realTop := filepath.ToSlash(runGitTestCmd(t, repoA, nil, "-C", "linkToRepoBSub", "-C", "..", "rev-parse", "--show-toplevel"))
+		if realTop != canonRepoB {
+			t.Fatalf("expected real git -C linkToRepoBSub -C .. to land in repoB (%s), got %s", canonRepoB, realTop)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git -C linkToRepoBSub -C .. push origin main`); dec != "deny" {
+			t.Fatalf("F-005: git -C linkToRepoBSub -C .. push origin main (lands in unreviewed repoB) MUST DENY, got %s", raw)
+		}
+		// Chained checkout wip in repoB must NOT grant wip branch hint to repoAUnrev!
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoAUnrev, `git -C linkToRepoBSub -C .. checkout wip && git commit -m "sneaky on repoAUnrev main"`); dec != "deny" {
+			t.Fatalf("F-005: checkout wip in -C linkToRepoBSub -C .. (repoB) must NOT exempt repoAUnrev commit on main, got %s", raw)
+		}
+		// Chained checkout wip + commit BOTH inside repoB via -C linkToRepoBSub -C .. keys on repoB and allows in default mode,
+		// and denies in strict mode because repoB has no PASS!
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git -C linkToRepoBSub -C .. checkout wip && git -C linkToRepoBSub -C .. commit -m "wip in repoB"`); dec != "allow" {
+			t.Fatalf("F-005: chained checkout wip + commit on repoB via -C linkToRepoBSub -C .. expected allow in default mode, got %s", raw)
+		}
+		t.Setenv("CROSSVERIFY_HOOK_MODE", "strict")
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git -C linkToRepoBSub -C .. checkout wip && git -C linkToRepoBSub -C .. commit -m "strict repoB"`); dec != "deny" {
+			t.Fatalf("F-005: strict mode commit on repoB via -C linkToRepoBSub -C .. MUST DENY, got %s", raw)
+		}
+		t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	} else {
+		// On Windows:
+		// (1) Single `-C linkToRepoBSub` traverses junction into repoB -> MUST DENY!
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git -C linkToRepoBSub push origin main`); dec != "deny" {
+			t.Fatalf("F-005 (Windows): git -C linkToRepoBSub push origin main (lands in repoB) MUST DENY, got %s", raw)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoAUnrev, `git -C linkToRepoBSub checkout wip && git commit -m "sneaky on repoAUnrev main"`); dec != "deny" {
+			t.Fatalf("F-005 (Windows): checkout wip via -C linkToRepoBSub must NOT exempt repoAUnrev commit, got %s", raw)
+		}
+		// (2) BaseDir = junction inside unreviewed repoC pointing to reviewed repoB/sub + `git -C ..`!
+		// Real `git` with cmd.Dir=junction + `-C ..` on Windows lands in repoC (NO PASS), whereas pre-EvalSymlinks would land in repoB (HAS PASS)!
+		repoC := initTestRepo(t)
+		bareC := filepath.Join(t.TempDir(), "bareC.git")
+		if out, err := exec.Command("git", "init", "--bare", bareC).CombinedOutput(); err != nil {
+			t.Fatalf("init bareC: %v\n%s", err, string(out))
+		}
+		runGitTestCmd(t, repoC, nil, "remote", "add", "origin", bareC)
+		canonRepoC := filepath.ToSlash(runGitTestCmd(t, repoC, nil, "rev-parse", "--show-toplevel"))
+		saveV2PassSessionForRepo(t, store, "aud_ord_b_win", repoB, time.Now().UTC())
+		juncInC := filepath.Join(repoC, "juncToBSub")
+		makeTestDirLink(t, juncInC, repoBSub)
+
+		chkCmd := exec.Command("git", "-C", "..", "rev-parse", "--show-toplevel")
+		chkCmd.Dir = juncInC
+		chkOut, chkErr := chkCmd.CombinedOutput()
+		if chkErr != nil {
+			t.Fatalf("git -C .. from juncInC failed: %v\n%s", chkErr, string(chkOut))
+		}
+		if got := filepath.ToSlash(strings.TrimSpace(string(chkOut))); got != canonRepoC {
+			t.Fatalf("expected real git -C .. from junction in repoC to resolve to repoC (%s), got %s", canonRepoC, got)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, juncInC, `git -C .. push origin main`); dec != "deny" {
+			t.Fatalf("F-005 (Windows): BaseDir=junction + git -C .. (lands in unreviewed repoC, not repoB) MUST DENY, got %s", raw)
+		}
+		_ = canonRepoA
+	}
+
+	// Relative GIT_INDEX_FILE resolved relative to effective -C worktree root (NOT BaseDir and NOT -C sub)!
+	idxRepoA := initTestRepo(t)
+	idxRepoB := initTestRepo(t)
+	// Commit .gitignore ignoring *.idx and custom.git so alternate index files & bare custom.git don't look like dirty untracked files.
+	if err := os.WriteFile(filepath.Join(idxRepoB, ".gitignore"), []byte("*.idx\nsub/custom.git/\n"), 0o600); err != nil {
+		t.Fatalf("write .gitignore: %v", err)
+	}
+	runGitTestCmd(t, idxRepoB, nil, "add", ".gitignore")
+	runGitTestCmd(t, idxRepoB, nil, "commit", "-m", "ignore idx files")
+	idxRepoBSub := filepath.Join(idxRepoB, "sub")
+	if err := os.MkdirAll(idxRepoBSub, 0o755); err != nil {
+		t.Fatalf("mkdir idxRepoB/sub: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_idx_a", idxRepoA, time.Now().UTC())
+	saveV2PassSessionForRepo(t, store, "aud_idx_b", idxRepoB, time.Now().UTC())
+
+	// Stage reviewed V1 into idxRepoA/alt.idx AND idxRepoB/sub/alt.idx, and stage UNREVIEWED V2 into idxRepoB/alt.idx!
+	v1Bytes, err := os.ReadFile(filepath.Join(idxRepoB, "app.go"))
+	if err != nil {
+		t.Fatalf("read app.go: %v", err)
+	}
+	_ = v1Bytes
+	runGitTestCmd(t, idxRepoA, []string{"GIT_INDEX_FILE=alt.idx"}, "read-tree", "HEAD")
+	runGitTestCmd(t, idxRepoA, []string{"GIT_INDEX_FILE=alt.idx"}, "add", "app.go")
+	runGitTestCmd(t, idxRepoB, []string{"GIT_INDEX_FILE=" + filepath.Join(idxRepoBSub, "alt.idx")}, "read-tree", "HEAD")
+	runGitTestCmd(t, idxRepoB, []string{"GIT_INDEX_FILE=" + filepath.Join(idxRepoBSub, "alt.idx")}, "add", "app.go")
+
+	v2HashCmd := exec.Command("git", "-C", idxRepoB, "hash-object", "-w", "--stdin")
+	v2HashCmd.Stdin = strings.NewReader("package app\nfunc UnreviewedIdxB() {}\n")
+	v2HashOut, err := v2HashCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("hash-object v2: %v\n%s", err, string(v2HashOut))
+	}
+	v2OID := strings.TrimSpace(string(v2HashOut))
+	runGitTestCmd(t, idxRepoB, []string{"GIT_INDEX_FILE=alt.idx"}, "read-tree", "HEAD")
+	runGitTestCmd(t, idxRepoB, []string{"GIT_INDEX_FILE=alt.idx"}, "update-index", "--cacheinfo", "100644,"+v2OID+",app.go")
+
+	// Confirm real `git -C idxRepoB -C sub` with GIT_INDEX_FILE=alt.idx uses idxRepoB/alt.idx (NOT idxRepoB/sub/alt.idx)!
+	realIdx := filepath.ToSlash(runGitTestCmd(t, idxRepoA, []string{"GIT_INDEX_FILE=alt.idx"}, "-C", idxRepoB, "-C", "sub", "rev-parse", "--path-format=absolute", "--git-path", "index"))
+	wantIdxB := filepath.ToSlash(runGitTestCmd(t, idxRepoB, nil, "rev-parse", "--show-toplevel")) + "/alt.idx"
+	if realIdx != wantIdxB {
+		t.Fatalf("expected real git -C idxRepoB -C sub GIT_INDEX_FILE=alt.idx to use %s, got %s", wantIdxB, realIdx)
+	}
+	cmdIdxDeny := fmt.Sprintf(`GIT_INDEX_FILE=alt.idx git -C "%s" -C sub commit -m "sneaky alt"`, filepath.ToSlash(idxRepoB))
+	if dec, _, raw := runPreToolJSON(t, sessDir, idxRepoA, cmdIdxDeny); dec != "deny" {
+		t.Fatalf("F-005: GIT_INDEX_FILE=alt.idx with -C idxRepoB -C sub MUST inspect idxRepoB/alt.idx (unreviewed) and DENY, got %s", raw)
+	}
+	// Now swap: idxRepoB/alt.idx has reviewed V1, idxRepoB/sub/alt.idx has unreviewed V2 -> MUST ALLOW!
+	runGitTestCmd(t, idxRepoB, []string{"GIT_INDEX_FILE=alt.idx"}, "add", "app.go")
+	runGitTestCmd(t, idxRepoB, []string{"GIT_INDEX_FILE=" + filepath.Join(idxRepoBSub, "alt.idx")}, "update-index", "--cacheinfo", "100644,"+v2OID+",app.go")
+	if dec, _, raw := runPreToolJSON(t, sessDir, idxRepoA, cmdIdxDeny); dec != "allow" {
+		t.Fatalf("F-005: GIT_INDEX_FILE=alt.idx matching idxRepoB/alt.idx (reviewed) should ALLOW, got %s", raw)
+	}
+
+	// Relative --git-dir resolved AFTER -C steps (not relative to BaseDir)!
+	customGit := filepath.Join(idxRepoBSub, "custom.git")
+	if out, err := exec.Command("git", "init", "--bare", customGit).CombinedOutput(); err != nil {
+		t.Fatalf("init custom.git: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, idxRepoBSub, []string{"GIT_DIR=custom.git", "GIT_WORK_TREE=.."}, "remote", "add", "origin", bareB)
+	runGitTestCmd(t, idxRepoBSub, []string{"GIT_DIR=custom.git", "GIT_WORK_TREE=.."}, "add", "../app.go")
+	runGitTestCmd(t, idxRepoBSub, []string{"GIT_DIR=custom.git", "GIT_WORK_TREE=.."}, "config", "user.email", "t@e.com")
+	runGitTestCmd(t, idxRepoBSub, []string{"GIT_DIR=custom.git", "GIT_WORK_TREE=.."}, "config", "user.name", "T")
+	runGitTestCmd(t, idxRepoBSub, []string{"GIT_DIR=custom.git", "GIT_WORK_TREE=.."}, "commit", "-m", "unreviewed in custom.git")
+	cmdRelGD := fmt.Sprintf(`git -C "%s" -C sub --git-dir=custom.git --work-tree=.. push origin HEAD`, filepath.ToSlash(idxRepoB))
+	if dec, _, raw := runPreToolJSON(t, sessDir, idxRepoA, cmdRelGD); dec != "deny" {
+		t.Fatalf("F-005: relative --git-dir=custom.git after -C idxRepoB -C sub MUST resolve to idxRepoB/sub/custom.git and DENY, got %s", raw)
+	}
+	cmdRelGDCommit := fmt.Sprintf(`git -C "%s" -C sub --git-dir=custom.git --work-tree=.. commit -m "unreviewed"`, filepath.ToSlash(idxRepoB))
+	if dec, _, raw := runPreToolJSON(t, sessDir, idxRepoA, cmdRelGDCommit); dec != "deny" {
+		t.Fatalf("F-005: relative --git-dir=custom.git commit after -C idxRepoB -C sub MUST resolve to idxRepoB/sub/custom.git and DENY, got %s", raw)
+	}
+}
+
+// Task 3 Test 3: Windows HOMEDRIVE/HOMEPATH config tracking & includeIf.gitdir:~/... parity.
+func TestHookWindowsHomeDriveHomePathForwarding(t *testing.T) {
+	// Parser tracks HOMEDRIVE and HOMEPATH across dialects and fails closed on dynamic expansion.
+	repo := initTestRepo(t)
+	if res := ParseCommand(`HOMEDRIVE=D: HOMEPATH='\fake' git push`, repo); len(res.Targets) != 1 ||
+		res.Targets[0].configEnvOverrides["HOMEDRIVE"] != "D:" ||
+		res.Targets[0].configEnvOverrides["HOMEPATH"] != `\fake` {
+		t.Fatalf("expected POSIX HOMEDRIVE/HOMEPATH tracking, got %+v", res.Targets)
+	}
+	if res := ParseCommand(`$env:homedrive = "D:"; $env:homepath = "\fake"; git push`, repo); len(res.Targets) != 1 ||
+		res.Targets[0].configEnvOverrides["HOMEDRIVE"] != "D:" ||
+		res.Targets[0].configEnvOverrides["HOMEPATH"] != `\fake` {
+		t.Fatalf("expected PowerShell case-insensitive HOMEDRIVE/HOMEPATH tracking, got %+v", res.Targets)
+	}
+	if res := ParseCommand(`cmd /c "set HOMEDRIVE=D:& set HOMEPATH=\fake& git push"`, repo); len(res.Targets) != 1 ||
+		res.Targets[0].configEnvOverrides["HOMEDRIVE"] != "D:" ||
+		res.Targets[0].configEnvOverrides["HOMEPATH"] != `\fake` {
+		t.Fatalf("expected cmd HOMEDRIVE/HOMEPATH tracking, got %+v", res.Targets)
+	}
+	if res := ParseCommand(`HOMEDRIVE=$(echo C:) git push`, repo); len(res.Targets) != 1 || res.Targets[0].configEnvErr == "" {
+		t.Fatalf("expected dynamic HOMEDRIVE to set configEnvErr, got %+v", res.Targets)
+	}
+
+	if runtime.GOOS != "windows" {
+		return
+	}
+
+	t.Setenv("GIT_CONFIG_GLOBAL", "")
+	_ = os.Unsetenv("GIT_CONFIG_GLOBAL")
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("HOME", "")
+	_ = os.Unsetenv("HOME")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+
+	rawHome := t.TempDir()
+	// Canonicalize rawHome via Git / EvalSymlinks so `~/` matches canonical rev-parse even on 8.3 RUNNER~1 paths.
+	canonHome, err := filepath.EvalSymlinks(rawHome)
+	if err != nil {
+		canonHome = rawHome
+	}
+	canonHome = filepath.Clean(canonHome)
+	subRepo := filepath.Join(canonHome, "subrepo")
+	if err := os.MkdirAll(subRepo, 0o755); err != nil {
+		t.Fatalf("mkdir subRepo: %v", err)
+	}
+	runGitTestCmd(t, subRepo, nil, "init", "-b", "main")
+	runGitTestCmd(t, subRepo, nil, "config", "user.email", "t@e.com")
+	runGitTestCmd(t, subRepo, nil, "config", "user.name", "T")
+	if err := os.WriteFile(filepath.Join(subRepo, "app.go"), []byte("package app\nfunc HomeDrive() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGitTestCmd(t, subRepo, nil, "add", "app.go")
+	runGitTestCmd(t, subRepo, nil, "commit", "-m", "init")
+	runGitTestCmd(t, subRepo, nil, "checkout", "-b", "other")
+	if err := os.WriteFile(filepath.Join(subRepo, "other.go"), []byte("package app\nfunc OtherHomeDrive() {}\n"), 0o600); err != nil {
+		t.Fatalf("write other.go: %v", err)
+	}
+	runGitTestCmd(t, subRepo, nil, "add", "other.go")
+	runGitTestCmd(t, subRepo, nil, "commit", "-m", "unrev other")
+	runGitTestCmd(t, subRepo, nil, "checkout", "main")
+
+	incCfg := filepath.Join(t.TempDir(), "inc_hd.cfg")
+	if err := os.WriteFile(incCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/other:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write incCfg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(canonHome, ".gitconfig"), []byte(fmt.Sprintf("[includeIf \"gitdir:~/subrepo/\"]\n\tpath = %s\n", filepath.ToSlash(incCfg))), 0o600); err != nil {
+		t.Fatalf("write .gitconfig: %v", err)
+	}
+
+	vol := filepath.VolumeName(canonHome)
+	rest := strings.TrimPrefix(canonHome, vol)
+	if vol == "" || rest == "" {
+		t.Fatalf("unexpected Windows home path %q", canonHome)
+	}
+
+	emptyHome := t.TempDir()
+	if canonEmpty, e := filepath.EvalSymlinks(emptyHome); e == nil {
+		emptyHome = canonEmpty
+	}
+	emptyVol := filepath.VolumeName(emptyHome)
+	emptyRest := strings.TrimPrefix(emptyHome, emptyVol)
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_hd_main", subRepo, time.Now().UTC())
+
+	// 1. Shell-local HOMEDRIVE + HOMEPATH override must match includeIf.gitdir:~/subrepo/ and DENY!
+	t.Setenv("HOMEDRIVE", emptyVol)
+	t.Setenv("HOMEPATH", emptyRest)
+	if dec, _, raw := runPreToolJSON(t, sessDir, subRepo, `git push`); dec != "allow" {
+		t.Fatalf("expected clean empty HOMEDRIVE/HOMEPATH to ALLOW, got %s", raw)
+	}
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`HOMEDRIVE="%s" HOMEPATH="%s" git push`, vol, filepath.ToSlash(rest)),
+		fmt.Sprintf(`$env:HOMEDRIVE = "%s"; $env:HOMEPATH = "%s"; git push`, vol, rest),
+		`HOMEDRIVE=$(echo C:) git push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, subRepo, cmdLine); dec != "deny" {
+			t.Fatalf("expected HOMEDRIVE/HOMEPATH override %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// 2. Process HOMEDRIVE + HOMEPATH matching fakeHome DENIES, and unset / env -i strips it back to ALLOW!
+	t.Setenv("HOMEDRIVE", vol)
+	t.Setenv("HOMEPATH", rest)
+	if matched := runGitTestCmd(t, subRepo, nil, "config", "--includes", "--get-all", "remote.origin.push"); matched != "refs/heads/other:refs/heads/main" {
+		t.Fatalf("expected real git with HOMEDRIVE=%s HOMEPATH=%s to match includeIf.gitdir:~/subrepo/, got %q", vol, rest, matched)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, subRepo, `git push`); dec != "deny" {
+		t.Fatalf("expected process HOMEDRIVE+HOMEPATH includeIf.gitdir:~/subrepo/ to DENY, got %s", raw)
+	}
+	for _, cmdLine := range []string{
+		`unset HOMEPATH && git push`,
+		`unset HOMEDRIVE HOMEPATH && git push`,
+		`env -i git push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, subRepo, cmdLine); dec != "allow" {
+			t.Fatalf("expected %q to clear process HOMEDRIVE/HOMEPATH and ALLOW, got %s", cmdLine, raw)
+		}
+	}
+	// When only HOMEDRIVE is unset while HOMEPATH remains set on current drive, real Git still resolves HOMEPATH -> MUST DENY!
+	if dec, _, raw := runPreToolJSON(t, sessDir, subRepo, `unset HOMEDRIVE && git push`); dec != "deny" {
+		t.Fatalf("expected `unset HOMEDRIVE && git push` with HOMEPATH still set on current drive to DENY (matching real Git), got %s", raw)
+	}
+}
+
+// Task 3 Test 4: Real-Git --tags precedence parity (`git -c remote.origin.push=... push --tags origin` vs `push --tags origin other`).
+func TestHookTagsPrecedenceParityWithRealGit(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	bareRemote := filepath.Join(t.TempDir(), "tags_origin.git")
+	if out, err := exec.Command("git", "init", "--bare", bareRemote).CombinedOutput(); err != nil {
+		t.Fatalf("init bare: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareRemote)
+	runGitTestCmd(t, repo, nil, "tag", "-a", "v1.0", "-m", "reviewed tag on main")
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other")
+	if err := os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc OtherTag() {}\n"), 0o600); err != nil {
+		t.Fatalf("write other.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed other")
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_tags_main", repo, time.Now().UTC())
+
+	// 1. Real git: `git -c remote.origin.push=refs/heads/other:refs/heads/main push --tags --dry-run origin`
+	// pushes ONLY refs/tags/v1.0 (overriding remote.origin.push) -> hook MUST ALLOW!
+	dryTags := exec.Command("git", "-C", repo, "-c", "remote.origin.push=refs/heads/other:refs/heads/main", "push", "--tags", "--dry-run", "--porcelain", "origin")
+	dryTagsOut, dryTagsErr := dryTags.CombinedOutput()
+	if dryTagsErr != nil {
+		t.Fatalf("real git push --tags --dry-run failed: %v\n%s", dryTagsErr, string(dryTagsOut))
+	}
+	if !strings.Contains(string(dryTagsOut), "refs/tags/v1.0") || strings.Contains(string(dryTagsOut), "refs/heads/other") {
+		t.Fatalf("expected real git push --tags to push ONLY refs/tags/v1.0, got:\n%s", string(dryTagsOut))
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git -c remote.origin.push=refs/heads/other:refs/heads/main push --tags origin`); dec != "allow" {
+		t.Fatalf("expected `git -c remote.origin.push=... push --tags origin` (only reviewed v1.0 pushed) to ALLOW, got %s", raw)
+	}
+
+	// 2. Without --tags, remote.origin.push=refs/heads/other:refs/heads/main pushes unreviewed `other` -> DENY!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git -c remote.origin.push=refs/heads/other:refs/heads/main push origin`); dec != "deny" {
+		t.Fatalf("expected `git -c remote.origin.push=... push origin` without --tags to DENY, got %s", raw)
+	}
+
+	// 3. Explicit refspec alongside --tags: `push --tags origin main` pushes main + v1.0 (both reviewed -> ALLOW),
+	// while `push --tags origin other` pushes unreviewed `other` + v1.0 (matching real git --dry-run) -> DENY!
+	dryTagsMain := exec.Command("git", "-C", repo, "-c", "remote.origin.push=refs/heads/other:refs/heads/main", "push", "--tags", "--dry-run", "--porcelain", "origin", "main")
+	dryTagsMainOut, dryTagsMainErr := dryTagsMain.CombinedOutput()
+	if dryTagsMainErr != nil {
+		t.Fatalf("real git push --tags origin main --dry-run failed: %v\n%s", dryTagsMainErr, string(dryTagsMainOut))
+	}
+	if !strings.Contains(string(dryTagsMainOut), "refs/heads/main") || !strings.Contains(string(dryTagsMainOut), "refs/tags/v1.0") {
+		t.Fatalf("expected real git push --tags origin main to push main and v1.0, got:\n%s", string(dryTagsMainOut))
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git -c remote.origin.push=refs/heads/other:refs/heads/main push --tags origin main`); dec != "allow" {
+		t.Fatalf("expected `git -c remote.origin.push=... push --tags origin main` (both reviewed) to ALLOW, got %s", raw)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --tags origin other`); dec != "deny" {
+		t.Fatalf("expected `git push --tags origin other` (unreviewed other) to DENY, got %s", raw)
 	}
 }

@@ -102,6 +102,7 @@ type pushTargetSpec struct {
 type commitTarget struct {
 	action              string // "commit" | "push" | "merge"
 	workDir             string
+	gitCSteps           []string
 	gitDir              string
 	workTree            string
 	indexFile           string
@@ -3084,13 +3085,19 @@ func unwrapWrapperOrSubshell(
 	return res
 }
 
+func encodeRepoKeyPart(s string) string {
+	return fmt.Sprintf("%d:%s", len(s), s)
+}
+
 func resolveRepoKeys(
-	segDir, resolvedGitDir, resolvedWorkTree string,
+	segDir string,
+	gitCSteps []string,
+	rawGitDir, rawWorkTree string,
 	cache map[string]string,
 ) (repoKey string, repoOK bool, mutKey string, mutOK bool) {
 	discoveryDir := segDir
 	if strings.TrimSpace(discoveryDir) == "" {
-		discoveryDir = resolvedWorkTree
+		discoveryDir = rawWorkTree
 	}
 	if strings.TrimSpace(discoveryDir) == "" {
 		if wd, err := os.Getwd(); err == nil {
@@ -3100,10 +3107,13 @@ func resolveRepoKeys(
 	if strings.TrimSpace(discoveryDir) == "" {
 		return "", false, "", false
 	}
-	activeGitDir := resolveActiveGitIndexPath(resolvedGitDir, discoveryDir)
-	activeWorkTree := resolveActiveGitIndexPath(resolvedWorkTree, discoveryDir)
-	gdCacheKey := "gitdir\x00" + discoveryDir + "\x00" + activeGitDir + "\x00" + activeWorkTree
-	cdCacheKey := "commondir\x00" + discoveryDir + "\x00" + activeGitDir + "\x00" + activeWorkTree
+	var cKeyB strings.Builder
+	for _, step := range gitCSteps {
+		cKeyB.WriteString(encodeRepoKeyPart(step))
+	}
+	baseKey := encodeRepoKeyPart(discoveryDir) + cKeyB.String() + encodeRepoKeyPart(rawGitDir) + encodeRepoKeyPart(rawWorkTree)
+	gdCacheKey := "gitdir\x00" + baseKey
+	cdCacheKey := "commondir\x00" + baseKey
 	if cache != nil {
 		gdCached, gdOK := cache[gdCacheKey]
 		cdCached, cdOK := cache[cdCacheKey]
@@ -3111,9 +3121,10 @@ func resolveRepoKeys(
 			return gdCached, true, cdCached, true
 		}
 	}
-	rawGitDir, rawCommonDir := resolveGitDirAndCommonDirWithOptions(discoveryDir, sandbox.GitRunOptions{
-		GitDir:   activeGitDir,
-		WorkTree: activeWorkTree,
+	rawGitDirOut, rawCommonDir := resolveGitDirAndCommonDirWithOptions(discoveryDir, sandbox.GitRunOptions{
+		CSteps:   gitCSteps,
+		GitDir:   rawGitDir,
+		WorkTree: rawWorkTree,
 	})
 	normalizeDir := func(p string) (string, bool) {
 		if p == "" {
@@ -3128,7 +3139,7 @@ func resolveRepoKeys(
 		}
 		return norm, true
 	}
-	repoKey, repoOK = normalizeDir(rawGitDir)
+	repoKey, repoOK = normalizeDir(rawGitDirOut)
 	mutKey, mutOK = normalizeDir(rawCommonDir)
 	if cache != nil {
 		if repoOK {
@@ -4114,7 +4125,7 @@ func canonicalGitConfigEnvKeyWithCase(key string, caseInsensitive bool) string {
 	switch k {
 	case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
 		"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-		"HOME", "XDG_CONFIG_HOME", "USERPROFILE":
+		"HOME", "XDG_CONFIG_HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH":
 		return k
 	}
 	if strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_") {
@@ -4181,23 +4192,6 @@ func extractGitConfigEnvState(segEnv map[string]trackedEnvValue, caseInsensitive
 
 func isIncludePathConfigKey(lowKey string) bool {
 	return lowKey == "include.path" || (strings.HasPrefix(lowKey, "includeif.") && strings.HasSuffix(lowKey, ".path"))
-}
-
-func resolveIncludeConfigOverride(kv, segDir string) string {
-	eq := strings.IndexByte(kv, '=')
-	if eq <= 0 {
-		return kv
-	}
-	keyPart := kv[:eq]
-	lowKey := strings.ToLower(strings.TrimSpace(keyPart))
-	if !isIncludePathConfigKey(lowKey) {
-		return kv
-	}
-	val := kv[eq+1:]
-	if val == "" || filepath.IsAbs(val) || strings.HasPrefix(val, "~/") || strings.HasPrefix(val, "~\\") || strings.TrimSpace(segDir) == "" {
-		return kv
-	}
-	return keyPart + "=" + resolveDirStep(segDir, val)
 }
 
 func normalizePushConfigOverride(raw string) (kv string, allowed bool, errMsg string) {
@@ -4429,6 +4423,14 @@ func sameTargetCore(a, b commitTarget) bool {
 		a.configEnvIgnoreProc != b.configEnvIgnoreProc ||
 		a.configEnvErr != b.configEnvErr {
 		return false
+	}
+	if len(a.gitCSteps) != len(b.gitCSteps) {
+		return false
+	}
+	for i := range a.gitCSteps {
+		if a.gitCSteps[i] != b.gitCSteps[i] {
+			return false
+		}
 	}
 	if len(a.targetRefs) != len(b.targetRefs) {
 		return false
@@ -6072,6 +6074,7 @@ func parseCommandRecursive(
 
 		i++
 		segDir := curDir
+		var gitCSteps []string
 		explicitWorkTree := segWorkTree
 		explicitGitDir := segGitDir
 		var cfgOverrides []string
@@ -6094,7 +6097,7 @@ func parseCommandRecursive(
 						configEnvErr = "CrossVerify gate: dynamic git -C path cannot be verified statically; failing closed."
 					}
 				} else {
-					segDir = resolveDirStep(segDir, tokens[i+1].val)
+					gitCSteps = append(gitCSteps, tokens[i+1].val)
 				}
 				i += 2
 				continue
@@ -6106,7 +6109,7 @@ func parseCommandRecursive(
 						configEnvErr = "CrossVerify gate: dynamic git -C path cannot be verified statically; failing closed."
 					}
 				} else {
-					segDir = resolveDirStep(segDir, val)
+					gitCSteps = append(gitCSteps, val)
 				}
 				i++
 				continue
@@ -6164,7 +6167,7 @@ func parseCommandRecursive(
 				if cerr != "" && configEnvErr == "" {
 					configEnvErr = cerr
 				} else if ok {
-					cfgOverrides = append(cfgOverrides, resolveIncludeConfigOverride(ov, segDir))
+					cfgOverrides = append(cfgOverrides, ov)
 				}
 				i += 2
 				continue
@@ -6178,7 +6181,7 @@ func parseCommandRecursive(
 				if cerr != "" && configEnvErr == "" {
 					configEnvErr = cerr
 				} else if ok {
-					cfgOverrides = append(cfgOverrides, resolveIncludeConfigOverride(ov, segDir))
+					cfgOverrides = append(cfgOverrides, ov)
 				}
 				i++
 				continue
@@ -6199,7 +6202,7 @@ func parseCommandRecursive(
 				if cerr != "" && configEnvErr == "" {
 					configEnvErr = cerr
 				} else if ok {
-					cfgOverrides = append(cfgOverrides, resolveIncludeConfigOverride(ov, segDir))
+					cfgOverrides = append(cfgOverrides, ov)
 				}
 				i += 2
 				continue
@@ -6213,7 +6216,7 @@ func parseCommandRecursive(
 				if cerr != "" && configEnvErr == "" {
 					configEnvErr = cerr
 				} else if ok {
-					cfgOverrides = append(cfgOverrides, resolveIncludeConfigOverride(ov, segDir))
+					cfgOverrides = append(cfgOverrides, ov)
 				}
 				i++
 				continue
@@ -6237,16 +6240,8 @@ func parseCommandRecursive(
 				return failUnsupported(DenialSyntaxDynamicAlias, "git alias override via GIT_CONFIG_* environment variable; failing closed")
 			}
 
-			resolvedGitDir := ""
-			if explicitGitDir != "" {
-				resolvedGitDir = resolveDirStep(segDir, explicitGitDir)
-			}
-			resolvedWorkTree := ""
-			if explicitWorkTree != "" {
-				resolvedWorkTree = resolveDirStep(segDir, explicitWorkTree)
-			}
 			getKeys := func() (string, bool, string, bool) {
-				return resolveRepoKeys(segDir, resolvedGitDir, resolvedWorkTree, repoKeyCache)
+				return resolveRepoKeys(segDir, gitCSteps, explicitGitDir, explicitWorkTree, repoKeyCache)
 			}
 
 			subArgVals := tokenSliceValues(tokens[i+1:])
@@ -6487,8 +6482,9 @@ func parseCommandRecursive(
 				targets = append(targets, commitTarget{
 					action:              action,
 					workDir:             segDir,
-					gitDir:              resolvedGitDir,
-					workTree:            resolvedWorkTree,
+					gitCSteps:           append([]string(nil), gitCSteps...),
+					gitDir:              explicitGitDir,
+					workTree:            explicitWorkTree,
 					indexFile:           segIndex,
 					branchHint:          hintState.branch,
 					branchHintCreated:   hintState.created,

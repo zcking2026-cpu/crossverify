@@ -33,6 +33,7 @@ const (
 type DeliveryRequest struct {
 	Action           DeliveryAction
 	WorkDir          string
+	GitCSteps        []string
 	GitDir           string
 	WorkTree         string
 	IndexFile        string
@@ -267,6 +268,7 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 
 	resolved := resolveRepoContext(GitTargetOptions{
 		WorkDir:   req.WorkDir,
+		GitCSteps: req.GitCSteps,
 		GitDir:    req.GitDir,
 		WorkTree:  req.WorkTree,
 		IndexFile: req.IndexFile,

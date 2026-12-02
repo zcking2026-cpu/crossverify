@@ -95,11 +95,12 @@ func sanitizedGitEnv() []string {
 	)
 }
 
-// GitRunOptions configures explicit Git metadata/worktree/index overrides for hardened hook commands.
+// GitRunOptions configures explicit Git metadata/worktree/index/directory overrides for hardened hook commands.
 type GitRunOptions struct {
 	IndexFile string
 	GitDir    string
 	WorkTree  string
+	CSteps    []string
 }
 
 // allowedShadowGitConfigKeys is the strict allowlist of non-executable repository settings copied
@@ -165,11 +166,87 @@ func isGitPathDiscoveryArgs(args []string) bool {
 	}
 	for _, a := range args[1:] {
 		switch a {
-		case "--git-dir", "--absolute-git-dir", "--git-common-dir", "--show-toplevel":
+		case "--git-dir", "--absolute-git-dir", "--git-common-dir", "--show-toplevel", "--git-path":
 			return true
 		}
 	}
 	return false
+}
+
+func hardenedGitBaseFlags() []string {
+	return []string{
+		"--no-optional-locks",
+		"--no-replace-objects",
+		"-c", "core.quotepath=false",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.pager=cat",
+		"-c", "core.hooksPath=",
+		"-c", "core.sshCommand=false",
+		"-c", "core.askPass=",
+		"-c", "core.gitProxy=",
+		"-c", "credential.helper=",
+		"-c", "protocol.allow=never",
+		"-c", "log.showSignature=false",
+		"-c", "gpg.program=false",
+		"-c", "gpg.ssh.program=false",
+		"-c", "gpg.x509.program=false",
+		"-c", "gpg.openpgp.program=false",
+		"-c", "diff.external=",
+		"-c", "diff.noprefix=false",
+		"-c", "diff.mnemonicPrefix=false",
+		"-c", "diff.context=3",
+		"-c", "diff.ignoreSubmodules=dirty",
+		"-c", "status.submoduleSummary=false",
+		"-c", "filter.lfs.clean=",
+		"-c", "filter.lfs.smudge=",
+		"-c", "filter.lfs.process=",
+		"-c", "filter.lfs.required=false",
+	}
+}
+
+func appendGitCSteps(args []string, steps []string) []string {
+	for _, step := range steps {
+		args = append(args, "-C", step)
+	}
+	return args
+}
+
+func buildDiscoveryGitEnv(opts GitRunOptions) []string {
+	env := sanitizedGitEnv()
+	if opts.GitDir != "" {
+		env = append(env, "GIT_DIR="+opts.GitDir)
+	}
+	if opts.WorkTree != "" {
+		env = append(env, "GIT_WORK_TREE="+opts.WorkTree)
+	}
+	if opts.IndexFile != "" {
+		env = append(env, "GIT_INDEX_FILE="+opts.IndexFile)
+	}
+	return env
+}
+
+func execHardenedGitCmd(ctx context.Context, workDir string, env []string, stdinData []byte, fullArgs []string) (string, string, int, error) {
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.Env = env
+	if stdinData != nil {
+		cmd.Stdin = bytes.NewReader(stdinData)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			code = exitErr.ExitCode()
+		} else {
+			return "", stderr.String(), -1, err
+		}
+	}
+	return stdout.String(), stderr.String(), code, nil
 }
 
 func copyRegularFileBounded(src, dst string, maxBytes int64) error {
@@ -232,15 +309,18 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 		discEnv = append(discEnv, "GIT_WORK_TREE="+opts.WorkTree)
 	}
 	runRevParse := func(rpArgs ...string) (string, string, int, error) {
-		c := exec.CommandContext(tctx, "git", append([]string{
+		args := []string{
 			"--no-optional-locks",
 			"--no-replace-objects",
 			"-c", "core.fsmonitor=false",
 			"-c", "core.pager=cat",
 			"-c", "core.hooksPath=",
 			"-C", s.root,
-			"rev-parse",
-		}, rpArgs...)...)
+		}
+		args = appendGitCSteps(args, opts.CSteps)
+		args = append(args, "rev-parse")
+		args = append(args, rpArgs...)
+		c := exec.CommandContext(tctx, "git", args...)
 		c.Env = discEnv
 		var outB, errB bytes.Buffer
 		c.Stdout = &outB
@@ -314,14 +394,16 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 	// Read effective system/global/local config here so platform defaults (such as Git for Windows
 	// core.autocrlf=true) are preserved accurately in shadow/config, while EVERY executable/helper
 	// key is stripped by allowedShadowGitConfigKeys and target execution isolates via empty system/global configs.
-	cfgCmd := exec.CommandContext(tctx, "git",
+	cfgArgs := []string{
 		"--no-optional-locks",
 		"--no-replace-objects",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.pager=cat",
 		"-C", s.root,
-		"config", "--includes", "--list", "-z",
-	)
+	}
+	cfgArgs = appendGitCSteps(cfgArgs, opts.CSteps)
+	cfgArgs = append(cfgArgs, "config", "--includes", "--list", "-z")
+	cfgCmd := exec.CommandContext(tctx, "git", cfgArgs...)
 	var cfgEnv []string
 	for _, kv := range sanitizedGitBaseEnv() {
 		if strings.HasPrefix(kv, "GIT_CONFIG_NOSYSTEM=") {
@@ -501,10 +583,38 @@ func RunHardenedGitWithStdin(ctx context.Context, repoRoot, indexFile string, st
 	return RunHardenedGitWithOptions(ctx, repoRoot, GitRunOptions{IndexFile: indexFile}, stdinData, args...)
 }
 
+// runHardenedGitDiscovery executes read-only metadata discovery (`git rev-parse ...`) with
+// cmd.Dir set to the unresolved baseDir (preserving symlinks/junctions and exact -C traversal),
+// ordered opts.CSteps, and verbatim GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE.
+func runHardenedGitDiscovery(ctx context.Context, baseDir string, opts GitRunOptions, stdinData []byte, args ...string) (string, string, int, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		err := fmt.Errorf("workspace_path is required")
+		return "", err.Error(), -1, err
+	}
+	abs, err := filepath.Abs(filepath.FromSlash(baseDir))
+	if err != nil {
+		werr := fmt.Errorf("resolve workspace_path: %w", err)
+		return "", werr.Error(), -1, werr
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		derr := fmt.Errorf("workspace_path is not a directory: %s", abs)
+		return "", derr.Error(), -1, derr
+	}
+	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	fullArgs := appendGitCSteps(hardenedGitBaseFlags(), opts.CSteps)
+	fullArgs = append(fullArgs, args...)
+	return execHardenedGitCmd(tctx, abs, buildDiscoveryGitEnv(opts), stdinData, fullArgs)
+}
+
 // RunHardenedGitWithOptions runs a hardened read-only Git command inside repoRoot with explicit
 // hook-supplied GIT_DIR, GIT_WORK_TREE, and/or GIT_INDEX_FILE overrides while still neutralizing
 // all configured filters, diff helpers, protocols, hooks, and replace objects (F-001).
 func RunHardenedGitWithOptions(ctx context.Context, repoRoot string, opts GitRunOptions, stdinData []byte, args ...string) (string, string, int, error) {
+	if isGitPathDiscoveryArgs(args) {
+		return runHardenedGitDiscovery(ctx, repoRoot, opts, stdinData, args...)
+	}
 	sb, err := New(repoRoot, nil, nil)
 	if err != nil {
 		return "", err.Error(), -1, err
@@ -526,18 +636,9 @@ func (s *Sandbox) runGitWithOptions(ctx context.Context, opts GitRunOptions, std
 
 	var env []string
 	if isGitPathDiscoveryArgs(args) {
-		// Metadata path discovery (rev-parse --git-dir / --show-toplevel) never runs filters,
+		// Metadata path discovery (rev-parse --git-dir / --show-toplevel / --git-path) never runs filters,
 		// diff helpers, textconv, or hooks, and must return real repository paths rather than shadow paths.
-		env = sanitizedGitEnv()
-		if opts.GitDir != "" {
-			env = append(env, "GIT_DIR="+opts.GitDir)
-		}
-		if opts.WorkTree != "" {
-			env = append(env, "GIT_WORK_TREE="+opts.WorkTree)
-		}
-		if opts.IndexFile != "" {
-			env = append(env, "GIT_INDEX_FILE="+opts.IndexFile)
-		}
+		env = buildDiscoveryGitEnv(opts)
 	} else {
 		var cleanupShadow func()
 		var nonGitStderr string
@@ -556,54 +657,10 @@ func (s *Sandbox) runGitWithOptions(ctx context.Context, opts GitRunOptions, std
 		}
 	}
 
-	baseArgs := []string{
-		"--no-optional-locks",
-		"--no-replace-objects",
-		"-c", "core.quotepath=false",
-		"-c", "core.fsmonitor=false",
-		"-c", "core.pager=cat",
-		"-c", "core.hooksPath=",
-		"-c", "core.sshCommand=false",
-		"-c", "core.askPass=",
-		"-c", "core.gitProxy=",
-		"-c", "credential.helper=",
-		"-c", "protocol.allow=never",
-		"-c", "log.showSignature=false",
-		"-c", "gpg.program=false",
-		"-c", "gpg.ssh.program=false",
-		"-c", "gpg.x509.program=false",
-		"-c", "gpg.openpgp.program=false",
-		"-c", "diff.external=",
-		"-c", "diff.noprefix=false",
-		"-c", "diff.mnemonicPrefix=false",
-		"-c", "diff.context=3",
-		"-c", "diff.ignoreSubmodules=dirty",
-		"-c", "status.submoduleSummary=false",
-		"-c", "filter.lfs.clean=",
-		"-c", "filter.lfs.smudge=",
-		"-c", "filter.lfs.process=",
-		"-c", "filter.lfs.required=false",
-	}
-	baseArgs = append(baseArgs, "-C", s.root)
+	baseArgs := append(hardenedGitBaseFlags(), "-C", s.root)
+	baseArgs = appendGitCSteps(baseArgs, opts.CSteps)
 	fullArgs := append(baseArgs, args...)
-	cmd := exec.CommandContext(tctx, "git", fullArgs...)
-	cmd.Env = env
-	if stdinData != nil {
-		cmd.Stdin = bytes.NewReader(stdinData)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	code := 0
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			code = exitErr.ExitCode()
-		} else {
-			return "", stderr.String(), -1, err
-		}
-	}
-	return stdout.String(), stderr.String(), code, nil
+	return execHardenedGitCmd(tctx, "", env, stdinData, fullArgs)
 }
 
 func (s *Sandbox) gitRepoPrefix(ctx context.Context) (string, error) {

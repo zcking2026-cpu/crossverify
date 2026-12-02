@@ -248,6 +248,7 @@ func RunPreToolWithOverrideAuth(stdin io.Reader, stdout, stderr io.Writer, sessi
 		}
 		resolved := ResolveGitTarget(GitTargetOptions{
 			WorkDir:             tgt.workDir,
+			GitCSteps:           tgt.gitCSteps,
 			GitDir:              tgt.gitDir,
 			WorkTree:            tgt.workTree,
 			IndexFile:           tgt.indexFile,
@@ -277,6 +278,7 @@ func RunPreToolWithOverrideAuth(stdin io.Reader, stdout, stderr io.Writer, sessi
 		dec := auth.AuthorizeDelivery(DeliveryRequest{
 			Action:         action,
 			WorkDir:        tgt.workDir,
+			GitCSteps:      tgt.gitCSteps,
 			GitDir:         tgt.gitDir,
 			WorkTree:       tgt.workTree,
 			IndexFile:      tgt.indexFile,
