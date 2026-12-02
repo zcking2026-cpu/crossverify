@@ -599,27 +599,50 @@ func TestCodeDeliveryInlineLocationUnblockedWithFreshHostEvidence(t *testing.T) 
 		{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline: Trusted Harness Context", Summary: "stale host test evidence"},
 	}
 
-	// 1. Fresh host_command_outputs (with InlineRev == nil) unblocks closing inline: finding in code_delivery!
-	outHostOK := EvaluateRound(EvalInput{
+	// 1a. Host-only evidence (HostCommandOutputs only, InspectedEvidence nil, InlineRev nil):
+	//     Rule 1 MUST accept closing an existing code_delivery inline: finding independently of Rule 2 verdict.
+	outHostOnly := EvaluateRound(EvalInput{
 		AuditType:          types.AuditCodeDelivery,
 		SubstantiveRound:   2,
 		MaxRounds:          3,
 		PriorFindings:      prior,
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "pnpm test", ExitCode: 0}},
-		InspectedEvidence:  []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
 		Result: &types.RoundResult{
 			Verdict:            types.VerdictPass,
-			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "tests pass", SourceRef: "app.go:1"}},
-			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "core feature", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "tests pass", SourceRef: "inline: Trusted Harness Context"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "core feature", Status: "IMPLEMENTED", Evidence: "inline: Trusted Harness Context"}},
 			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 			Findings: []types.Finding{
 				{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline: Trusted Harness Context", Summary: "fresh pnpm test passed"},
 			},
 		},
 	})
-	if outHostOK.NeedsRule1Retry || outHostOK.Result.Verdict != types.VerdictPass || outHostOK.Result.Findings[0].Status != types.StatusFixed {
-		t.Fatalf("code_delivery inline: finding must close cleanly with fresh host_command_outputs, got retry=%v verdict=%q finding=%+v notes=%v",
-			outHostOK.NeedsRule1Retry, outHostOK.Result.Verdict, outHostOK.Result.Findings[0], outHostOK.GateNotes)
+	if outHostOnly.NeedsRule1Retry || outHostOnly.Result.Findings[0].Status != types.StatusFixed {
+		t.Fatalf("host-only evidence must allow Rule 1 closure of prior code_delivery inline: finding, got retry=%v finding=%+v notes=%v",
+			outHostOnly.NeedsRule1Retry, outHostOnly.Result.Findings[0], outHostOnly.GateNotes)
+	}
+
+	// 1b. Workspace-only evidence (InspectedEvidence only, HostCommandOutputs nil, InlineRev nil):
+	//     Rule 1 MUST accept downgrading severity (HIGH -> MEDIUM) of an existing code_delivery inline: finding.
+	outWSOnly := EvaluateRound(EvalInput{
+		AuditType:         types.AuditCodeDelivery,
+		SubstantiveRound:  2,
+		MaxRounds:         3,
+		PriorFindings:     prior,
+		InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		Result: &types.RoundResult{
+			Verdict:            types.VerdictFail,
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "checked app", SourceRef: "app.go:1"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "core feature", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings: []types.Finding{
+				{ID: "F-007", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "inline: Trusted Harness Context", Summary: "downgraded after reading app.go"},
+			},
+		},
+	})
+	if outWSOnly.NeedsRule1Retry || outWSOnly.Result.Findings[0].Severity != types.SeverityMedium {
+		t.Fatalf("workspace-only evidence must allow Rule 1 severity downgrade of prior code_delivery inline: finding, got retry=%v finding=%+v notes=%v",
+			outWSOnly.NeedsRule1Retry, outWSOnly.Result.Findings[0], outWSOnly.GateNotes)
 	}
 
 	// 2. Zero evidence (no HostCommandOutputs AND no InspectedEvidence) must STILL block Rule 1 closure!
@@ -657,5 +680,94 @@ func TestCodeDeliveryInlineLocationUnblockedWithFreshHostEvidence(t *testing.T) 
 	})
 	if !outReloc.NeedsRule1Retry || outReloc.Result.Findings[0].Location != "app.go:10" {
 		t.Fatalf("relocating code finding to inline: must still fail Rule 1, got retry=%v finding=%+v", outReloc.NeedsRule1Retry, outReloc.Result.Findings[0])
+	}
+}
+
+func TestRule2AuthoritativeEmptyPriorUnchangedBlocksRevertedStage1Citation(t *testing.T) {
+	priorS1 := []types.Stage1Check{
+		{Requirement: "app feature", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+		{Requirement: "stable feature", Status: "IMPLEMENTED", Evidence: "stable.go:1"},
+	}
+
+	// 1. Authoritative empty PriorUnchangedPaths (PriorUnchangedKnown=true, PriorUnchangedPaths=nil)
+	//    even when app.go disappeared from base-relative WorkspaceChangedFiles after a revert:
+	//    Rule 2 MUST block reusing stale app.go:1 without freshly re-reading app.go!
+	outReverted := EvaluateRound(EvalInput{
+		AuditType:             types.AuditCodeDelivery,
+		SubstantiveRound:      2,
+		MaxRounds:             3,
+		PriorStage1Checks:     priorS1[:1],
+		PriorUnchangedKnown:   true,
+		PriorUnchangedPaths:   nil,
+		WorkspaceChangedKnown: true,
+		WorkspaceChangedFiles: []string{"other.go"},
+		InspectedEvidence:     []types.FileEvidence{{Path: "other.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		HostCommandOutputs:    []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "other.go:1"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "app feature", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				{Requirement: "other feature", Status: "IMPLEMENTED", Evidence: "other.go:1"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outReverted.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(outReverted.GateNotes, "\n"), "app.go") {
+		t.Fatalf("authoritative empty PriorUnchangedPaths must block stale app.go Stage 1 citation after revert, got verdict=%q notes=%v",
+			outReverted.Result.Verdict, outReverted.GateNotes)
+	}
+
+	// 2. Even without PriorUnchangedKnown, code_delivery MUST NOT fall back to base-relative WorkspaceChangedFiles!
+	outNoFP := EvaluateRound(EvalInput{
+		AuditType:             types.AuditCodeDelivery,
+		SubstantiveRound:      2,
+		MaxRounds:             3,
+		PriorStage1Checks:     priorS1[:1],
+		PriorUnchangedKnown:   false,
+		PriorUnchangedPaths:   nil,
+		WorkspaceChangedKnown: true,
+		WorkspaceChangedFiles: []string{"other.go"},
+		InspectedEvidence:     []types.FileEvidence{{Path: "other.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		HostCommandOutputs:    []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "other.go:1"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "app feature", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outNoFP.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(outNoFP.GateNotes, "\n"), "app.go") {
+		t.Fatalf("code_delivery without fingerprint data must not fall back to base-relative WorkspaceChangedFiles, got verdict=%q notes=%v",
+			outNoFP.Result.Verdict, outNoFP.GateNotes)
+	}
+
+	// 3. Partial fingerprint match: unchanged stable.go can be reused, while reverted app.go MUST be re-read.
+	outMixed := EvaluateRound(EvalInput{
+		AuditType:             types.AuditCodeDelivery,
+		SubstantiveRound:      2,
+		MaxRounds:             3,
+		PriorStage1Checks:     priorS1,
+		PriorUnchangedKnown:   true,
+		PriorUnchangedPaths:   []string{"stable.go"},
+		WorkspaceChangedKnown: true,
+		WorkspaceChangedFiles: []string{"other.go"},
+		InspectedEvidence:     []types.FileEvidence{{Path: "other.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		HostCommandOutputs:    []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "other.go:1"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "app feature", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				{Requirement: "stable feature", Status: "IMPLEMENTED", Evidence: "stable.go:1"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	notesJoined := strings.Join(outMixed.GateNotes, "\n")
+	if outMixed.Result.Verdict != types.VerdictFail || !strings.Contains(notesJoined, "app.go") || strings.Contains(notesJoined, "stable.go") {
+		t.Fatalf("expected stable.go reuse and app.go block, got verdict=%q notes=%v", outMixed.Result.Verdict, outMixed.GateNotes)
 	}
 }

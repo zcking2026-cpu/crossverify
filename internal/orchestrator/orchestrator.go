@@ -652,6 +652,7 @@ type roundLaunchOptions struct {
 	trustedCmds       map[string]types.VerifyCommand
 	requiredPathsBy   map[string][]string
 	unchangedPriorBy  map[string][]string
+	unchangedKnownBy  map[string]bool
 	codeRevChangedBy  map[string]bool
 	artifactHashes    map[string]string
 	gitCtx            *types.TrustedGitContext
@@ -1273,12 +1274,14 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	}
 
 	unchangedPriorBy := map[string][]string{}
+	unchangedKnownBy := map[string]bool{}
 	if !req.ColdStart && sess.SubstantiveRound > 0 {
 		for _, alias := range toRun {
 			st := sess.Reviewers[alias]
 			if st == nil || len(st.EvaluatedCitedHashes) == 0 {
 				continue
 			}
+			unchangedKnownBy[alias] = true
 			reqSet := map[string]bool{}
 			for _, rp := range reqPathsBy[alias] {
 				if _, rel, _, rerr := pathutil.ResolveWorkspacePath(rp, sb.Root(), false); rerr == nil {
@@ -1358,6 +1361,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		trustedCmds:       trustedCmds,
 		requiredPathsBy:   reqPathsBy,
 		unchangedPriorBy:  unchangedPriorBy,
+		unchangedKnownBy:  unchangedKnownBy,
 		codeRevChangedBy:  codeRevChangedBy,
 		artifactHashes:    artifactHashes,
 		gitCtx:            gitCtx,
@@ -1473,6 +1477,7 @@ func (s *Service) launchRound(
 			}
 			reqPathsForAlias := append([]string{}, opts.requiredPathsBy[alias]...)
 			unchangedForAlias := append([]string{}, opts.unchangedPriorBy[alias]...)
+			unchangedKnown := opts.unchangedKnownBy != nil && opts.unchangedKnownBy[alias]
 			codeRevChanged := opts.codeRevChangedBy != nil && opts.codeRevChangedBy[alias]
 			promptText := userPromptFor(alias, st, priorFindings, priorFailed)
 			priorTranscript := append([]byte{}, st.Transcript...)
@@ -1497,7 +1502,7 @@ func (s *Service) launchRound(
 			}
 
 			wg.Add(1)
-			go func(idx int, alias string, target types.ModelConfig, origEff string, priorV types.Verdict, priorS1 []types.Stage1Check, priorF []types.Finding, priorCmds []string, pFailed []types.ExecutedCommandResult, reqPaths []string, unchangedPaths []string, codeRevChg bool, wsCh []string, wsChKnown bool, wsDocsOK bool, wsNonDoc []string, wsDr []string, wsFiltStaged []string, prompt string, transcript []byte, dialect string) {
+			go func(idx int, alias string, target types.ModelConfig, origEff string, priorV types.Verdict, priorS1 []types.Stage1Check, priorF []types.Finding, priorCmds []string, pFailed []types.ExecutedCommandResult, reqPaths []string, unchangedPaths []string, unchangedKnownFlag bool, codeRevChg bool, wsCh []string, wsChKnown bool, wsDocsOK bool, wsNonDoc []string, wsDr []string, wsFiltStaged []string, prompt string, transcript []byte, dialect string) {
 				defer wg.Done()
 				eng, err := s.engines.Get(target.Engine)
 				if err != nil {
@@ -1538,6 +1543,7 @@ func (s *Service) launchRound(
 					PriorRequestedCommands:    priorCmds,
 					PriorFailedCommands:       pFailed,
 					PriorUnchangedPaths:       unchangedPaths,
+					PriorUnchangedKnown:       unchangedKnownFlag,
 					TrustedCommands:           opts.trustedCmds,
 					RequiredInspectPaths:      reqPaths,
 					WorkspaceChangedFiles:     wsCh,
@@ -1557,7 +1563,7 @@ func (s *Service) launchRound(
 					job.publish(snap)
 				})
 				results[idx] = modelExecResult{alias: alias, origBaseline: origEff, priorFindings: priorF, priorFailed: pFailed, outcome: out, err: err}
-			}(i, alias, targetModel, origEffort, priorVerdict, priorStage1, priorFindings, priorReqCmds, priorFailed, reqPathsForAlias, unchangedForAlias, codeRevChanged, wsChanged, wsChangedKnown, wsDocsOnlyEligible, wsNonDocModes, wsDirty, wsFilteredStaged, promptText, priorTranscript, priorDialect)
+			}(i, alias, targetModel, origEffort, priorVerdict, priorStage1, priorFindings, priorReqCmds, priorFailed, reqPathsForAlias, unchangedForAlias, unchangedKnown, codeRevChanged, wsChanged, wsChangedKnown, wsDocsOnlyEligible, wsNonDocModes, wsDirty, wsFilteredStaged, promptText, priorTranscript, priorDialect)
 		}
 		wg.Wait()
 

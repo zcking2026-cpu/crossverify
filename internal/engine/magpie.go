@@ -1500,6 +1500,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			PriorRequestedCommands: req.PriorRequestedCommands,
 			PriorFailedCommands:    req.PriorFailedCommands,
 			PriorUnchangedPaths:    req.PriorUnchangedPaths,
+			PriorUnchangedKnown:    req.PriorUnchangedKnown,
 			TrustedCommands:        req.TrustedCommands,
 			HostCommandOutputs:     req.HostCommandOutputs,
 			InspectedEvidence:      inspectedEvs,

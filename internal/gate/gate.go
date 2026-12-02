@@ -35,6 +35,7 @@ type EvalInput struct {
 	PriorRequestedCommands  []string
 	PriorFailedCommands     []types.ExecutedCommandResult
 	PriorUnchangedPaths     []string
+	PriorUnchangedKnown     bool // true when PriorUnchangedPaths is an authoritative fingerprint check (even if empty)
 	TrustedCommands         map[string]types.VerifyCommand
 	HostCommandOutputs      []types.HostCommandOutput
 	FilesInspectedThisRound []string             // legacy whole-file fallback for callers/tests
@@ -909,10 +910,10 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		if !priorImplementedFiles[pl.file] {
 			return false
 		}
-		if len(unchangedPriorSet) > 0 {
+		if in.PriorUnchangedKnown || len(unchangedPriorSet) > 0 {
 			return unchangedPriorSet[pl.file]
 		}
-		if in.WorkspaceChangedKnown {
+		if in.WorkspaceChangedKnown && auditType != types.AuditCodeDelivery {
 			return !wsChangedSet[pl.file]
 		}
 		return false

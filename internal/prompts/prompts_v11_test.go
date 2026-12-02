@@ -361,4 +361,18 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 	if err != nil || len(parsedInferred.Findings) != 1 || parsedInferred.Findings[0].Stage != 2 {
 		t.Fatalf("F-022: single nested stage2 object should persist Stage=2 onto canonical finding, got res=%+v err=%v", parsedInferred, err)
 	}
+
+	// Reverify prompt documents code_delivery Rule 1 evidence option for prior inline: findings
+	// while retaining fresh range inspection for real files.
+	reverifyPrompt := b.ReverifyUserPromptWithDeltaHints(
+		types.StartAuditRequest{AuditType: types.AuditCodeDelivery, DeliveryMode: types.DeliveryPreCommit, Objective: "Check inline Rule 1"},
+		types.ReverifyRequest{AuditID: "aud_inline", AuthorResponse: "ran fresh tests"},
+		[]types.Finding{{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline: Trusted Harness Context"}},
+		nil, nil, nil, false, nil, []string{"internal/gate/gate.go"},
+	)
+	if !strings.Contains(reverifyPrompt, "code_delivery") ||
+		!strings.Contains(reverifyPrompt, "host_command_outputs") ||
+		!strings.Contains(reverifyPrompt, "findings anchored to real files still require fresh range inspection") {
+		t.Fatalf("reverify prompt must state code_delivery inline: Rule 1 option while keeping real-file range requirement:\n%s", reverifyPrompt)
+	}
 }
