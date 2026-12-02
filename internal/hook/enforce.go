@@ -194,12 +194,19 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 			continue
 		}
 		action := DeliveryAction(tgt.action)
+		if action == DeliveryPush && tgt.mutatedBeforePush {
+			return reply(false, "CrossVerify push gate: chained ref-changing Git commands cannot be verified before execution because they modify target commits mid-chain. Run git push in a separate command after the ref changes complete and are audited.")
+		}
 		resolved := ResolveGitTarget(GitTargetOptions{
-			WorkDir:         tgt.workDir,
-			GitDir:          tgt.gitDir,
-			WorkTree:        tgt.workTree,
-			IndexFile:       tgt.indexFile,
-			ConfigOverrides: tgt.configOverrides,
+			WorkDir:             tgt.workDir,
+			GitDir:              tgt.gitDir,
+			WorkTree:            tgt.workTree,
+			IndexFile:           tgt.indexFile,
+			ConfigOverrides:     tgt.configOverrides,
+			ConfigEnvOverrides:  tgt.configEnvOverrides,
+			ConfigEnvUnset:      tgt.configEnvUnset,
+			ConfigEnvIgnoreProc: tgt.configEnvIgnoreProc,
+			ConfigEnvErr:        tgt.configEnvErr,
 		}, action, tgt.pushSpec, tgt.targetRefs, tgt.branchHint, tgt.branchHintCreated, tgt.branchHintDetached)
 
 		gated := false

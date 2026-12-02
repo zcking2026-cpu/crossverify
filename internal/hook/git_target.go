@@ -15,11 +15,22 @@ import (
 )
 
 type GitTargetOptions struct {
-	WorkDir         string
-	GitDir          string
-	WorkTree        string
-	IndexFile       string
-	ConfigOverrides []string
+	WorkDir             string
+	GitDir              string
+	WorkTree            string
+	IndexFile           string
+	ConfigOverrides     []string
+	ConfigEnvOverrides  map[string]string
+	ConfigEnvUnset      map[string]bool
+	ConfigEnvIgnoreProc bool
+	ConfigEnvErr        string
+}
+
+type configQueryOptions struct {
+	Overrides     []string
+	EnvOverrides  map[string]string
+	EnvUnset      map[string]bool
+	EnvIgnoreProc bool
 }
 
 type ResolvedGitTarget struct {
@@ -213,7 +224,16 @@ func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pus
 	case DeliveryCommit:
 		return res
 	case DeliveryPush:
-		resolvePushTargets(&res, pushSpec, opts.ConfigOverrides)
+		if opts.ConfigEnvErr != "" {
+			res.ResolutionErr = opts.ConfigEnvErr
+			return res
+		}
+		resolvePushTargets(&res, pushSpec, configQueryOptions{
+			Overrides:     opts.ConfigOverrides,
+			EnvOverrides:  opts.ConfigEnvOverrides,
+			EnvUnset:      opts.ConfigEnvUnset,
+			EnvIgnoreProc: opts.ConfigEnvIgnoreProc,
+		})
 		return res
 	case DeliveryMerge:
 		resolveMergeTargets(&res, mergeRefs)
@@ -325,9 +345,20 @@ var blockedConfigQueryEnv = map[string]bool{
 // runGitConfigQuery executes read-only `git config --includes` respecting full Git config
 // precedence (command -c, worktree/local, global/XDG/GIT_CONFIG_GLOBAL, system) while keeping
 // hooks/filters/fsmonitor/helpers disabled and isolating GIT_DIR/GIT_WORK_TREE to gitOpts.
-func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, configOverrides []string, cfgArgs ...string) (string, int, error) {
+func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions, cfgArgs ...string) (string, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+
+	overrideKeys := make(map[string]string, len(cfgOpts.EnvOverrides))
+	for k, v := range cfgOpts.EnvOverrides {
+		overrideKeys[strings.ToUpper(k)] = v
+	}
+	unsetKeys := make(map[string]bool, len(cfgOpts.EnvUnset))
+	for k, v := range cfgOpts.EnvUnset {
+		if v {
+			unsetKeys[strings.ToUpper(k)] = true
+		}
+	}
 
 	var env []string
 	for _, kv := range os.Environ() {
@@ -335,10 +366,23 @@ func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, configOverride
 		if eq <= 0 {
 			continue
 		}
-		if blockedConfigQueryEnv[strings.ToUpper(kv[:eq])] {
+		upKey := strings.ToUpper(kv[:eq])
+		if blockedConfigQueryEnv[upKey] {
+			continue
+		}
+		if cfgOpts.EnvIgnoreProc && isGitConfigEnvKey(upKey) {
+			continue
+		}
+		if unsetKeys[upKey] {
+			continue
+		}
+		if _, replaced := overrideKeys[upKey]; replaced {
 			continue
 		}
 		env = append(env, kv)
+	}
+	for k, v := range overrideKeys {
+		env = append(env, k+"="+v)
 	}
 	env = append(env,
 		"LC_ALL=C",
@@ -361,7 +405,7 @@ func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, configOverride
 		"-c", "core.pager=cat",
 		"-c", "core.hooksPath=",
 	}
-	for _, kv := range configOverrides {
+	for _, kv := range cfgOpts.Overrides {
 		if isAllowedPushConfigOverride(kv) {
 			args = append(args, "-c", kv)
 		}
@@ -383,8 +427,8 @@ func runGitConfigQuery(dir string, gitOpts sandbox.GitRunOptions, configOverride
 	return outB.String(), 0, nil
 }
 
-func queryGitConfigGet(dir string, gitOpts sandbox.GitRunOptions, overrides []string, key string) (string, bool, error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, overrides, "--get", key)
+func queryGitConfigGet(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions, key string) (string, bool, error) {
+	out, code, err := runGitConfigQuery(dir, gitOpts, cfgOpts, "--get", key)
 	if err != nil {
 		return "", false, err
 	}
@@ -397,8 +441,8 @@ func queryGitConfigGet(dir string, gitOpts sandbox.GitRunOptions, overrides []st
 	return strings.TrimSpace(out), true, nil
 }
 
-func queryGitConfigGetAll(dir string, gitOpts sandbox.GitRunOptions, overrides []string, key string) ([]string, error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, overrides, "-z", "--get-all", key)
+func queryGitConfigGetAll(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions, key string) ([]string, error) {
+	out, code, err := runGitConfigQuery(dir, gitOpts, cfgOpts, "-z", "--get-all", key)
 	if err != nil {
 		return nil, err
 	}
@@ -419,8 +463,8 @@ func queryGitConfigGetAll(dir string, gitOpts sandbox.GitRunOptions, overrides [
 	return vals, nil
 }
 
-func queryGitConfigBoolGet(dir string, gitOpts sandbox.GitRunOptions, overrides []string, key string) (val bool, ok bool, err error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, overrides, "--bool", "--get", key)
+func queryGitConfigBoolGet(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions, key string) (val bool, ok bool, err error) {
+	out, code, err := runGitConfigQuery(dir, gitOpts, cfgOpts, "--bool", "--get", key)
 	if err != nil {
 		return false, false, err
 	}
@@ -440,8 +484,8 @@ func queryGitConfigBoolGet(dir string, gitOpts sandbox.GitRunOptions, overrides 
 	}
 }
 
-func queryConfiguredRemotes(dir string, gitOpts sandbox.GitRunOptions, overrides []string) ([]string, error) {
-	out, code, err := runGitConfigQuery(dir, gitOpts, overrides, "-z", "--get-regexp", `^remote\..+\.(url|pushurl|push|mirror)$`)
+func queryConfiguredRemotes(dir string, gitOpts sandbox.GitRunOptions, cfgOpts configQueryOptions) ([]string, error) {
+	out, code, err := runGitConfigQuery(dir, gitOpts, cfgOpts, "-z", "--get-regexp", `^remote\..+\.(url|pushurl|push|mirror)$`)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +519,7 @@ func queryConfiguredRemotes(dir string, gitOpts sandbox.GitRunOptions, overrides
 	return remotes, nil
 }
 
-func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverrides []string) {
+func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions) {
 	seen := map[string]bool{}
 	addRef := func(r string) {
 		if r != "" && !seen[r] {
@@ -483,14 +527,14 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverr
 			res.TargetRefs = append(res.TargetRefs, r)
 		}
 	}
-	usedMirrorConfig := resolveBasePushTargets(res, spec, configOverrides, addRef)
+	usedMirrorConfig := resolveBasePushTargets(res, spec, cfgOpts, addRef)
 	if res.ResolutionErr != "" || res.DeleteOnly || len(res.TargetRefs) == 0 || spec.hasTags || spec.hasMirror || usedMirrorConfig {
 		return
 	}
-	appendFollowedAnnotatedTags(res, spec, configOverrides, addRef)
+	appendFollowedAnnotatedTags(res, spec, cfgOpts, addRef)
 }
 
-func appendFollowedAnnotatedTags(res *ResolvedGitTarget, spec pushTargetSpec, configOverrides []string, addRef func(string)) {
+func appendFollowedAnnotatedTags(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions, addRef func(string)) {
 	follow := false
 	switch {
 	case spec.followTags > 0:
@@ -498,7 +542,7 @@ func appendFollowedAnnotatedTags(res *ResolvedGitTarget, spec pushTargetSpec, co
 	case spec.followTags < 0:
 		follow = false
 	default:
-		cfgVal, ok, err := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, configOverrides, "push.followTags")
+		cfgVal, ok, err := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, cfgOpts, "push.followTags")
 		if err != nil {
 			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading push.followTags: %v; failing closed.", err)
 			return
@@ -574,7 +618,7 @@ func appendFollowedAnnotatedTags(res *ResolvedGitTarget, spec pushTargetSpec, co
 	}
 }
 
-func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configOverrides []string, addRef func(string)) (usedMirrorConfig bool) {
+func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions, addRef func(string)) (usedMirrorConfig bool) {
 	if spec.invalidErr != "" {
 		res.ResolutionErr = spec.invalidErr
 		return false
@@ -686,7 +730,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configO
 		if remotesCached {
 			return cachedRemotes, nil
 		}
-		remotes, rerr := queryConfiguredRemotes(res.RepoRoot, res.GitOpts, configOverrides)
+		remotes, rerr := queryConfiguredRemotes(res.RepoRoot, res.GitOpts, cfgOpts)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -701,14 +745,14 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configO
 			res.ResolutionErr = "CrossVerify push gate: cannot determine implicit push target on detached HEAD or unknown branch; failing closed."
 			return false
 		}
-		if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, configOverrides, "branch."+res.Branch+".pushRemote"); err != nil {
+		if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "branch."+res.Branch+".pushRemote"); err != nil {
 			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading branch.%s.pushRemote: %v; failing closed.", res.Branch, err)
 			return false
 		} else if ok && v != "" {
 			remote = v
 		}
 		if remote == "" {
-			if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, configOverrides, "remote.pushDefault"); err != nil {
+			if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "remote.pushDefault"); err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.pushDefault: %v; failing closed.", err)
 				return false
 			} else if ok && v != "" {
@@ -716,7 +760,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configO
 			}
 		}
 		if remote == "" {
-			if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, configOverrides, "branch."+res.Branch+".remote"); err != nil {
+			if v, ok, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "branch."+res.Branch+".remote"); err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading branch.%s.remote: %v; failing closed.", res.Branch, err)
 				return false
 			} else if ok && v != "" {
@@ -765,7 +809,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configO
 			}
 		}
 		if queryRemoteConfig {
-			mirror, hasMirror, merr := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, configOverrides, "remote."+remote+".mirror")
+			mirror, hasMirror, merr := queryGitConfigBoolGet(res.RepoRoot, res.GitOpts, cfgOpts, "remote."+remote+".mirror")
 			if merr != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.mirror: %v; failing closed.", remote, merr)
 				return false
@@ -781,7 +825,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configO
 				}
 				return true
 			}
-			pushSpecs, err := queryGitConfigGetAll(res.RepoRoot, res.GitOpts, configOverrides, "remote."+remote+".push")
+			pushSpecs, err := queryGitConfigGetAll(res.RepoRoot, res.GitOpts, cfgOpts, "remote."+remote+".push")
 			if err != nil {
 				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.push: %v; failing closed.", remote, err)
 				return false
@@ -832,7 +876,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, configO
 		}
 	}
 
-	pushDefaultRaw, hasPD, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, configOverrides, "push.default")
+	pushDefaultRaw, hasPD, err := queryGitConfigGet(res.RepoRoot, res.GitOpts, cfgOpts, "push.default")
 	if err != nil {
 		res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading push.default: %v; failing closed.", err)
 		return false

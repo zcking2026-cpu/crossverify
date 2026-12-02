@@ -1530,3 +1530,228 @@ func TestHookPushFollowTagsChecksReachableAnnotatedTags(t *testing.T) {
 		t.Fatalf("expected `git push --follow-tags origin main` with only lightweight ancestor tag + reviewed v2.0 to ALLOW, got %s", raw)
 	}
 }
+
+// Fix Round 3 Test 1 (F-001): Git long-option prefix abbreviations and unknown flags with deleteOnly.
+func TestHookPushAbbreviatedLongOptionsAndUnknownFlagWithDelete(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	// Commit c1 with annotated tag v1.0 (unreviewed ancestor).
+	runGitTestCmd(t, repo, nil, "tag", "-a", "v1.0", "-m", "v1")
+
+	// Branch `reviewed-branch` has c2 with valid PASS; custom ref points to c1 (unreviewed).
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "reviewed-branch")
+	_ = os.WriteFile(filepath.Join(repo, "rev.go"), []byte("package app\nfunc Rev() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "rev.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "reviewed c2")
+	saveV2PassSessionForRepo(t, store, "aud_abbr_rev", repo, time.Now().UTC())
+	c1SHA := runGitTestCmd(t, repo, nil, "rev-parse", "main")
+	runGitTestCmd(t, repo, nil, "update-ref", "refs/custom/unrev", c1SHA)
+
+	// Verify real Git accepts `--no-del` syntax on `git push` against a local bare remote.
+	bareRemote := t.TempDir()
+	runGitTestCmd(t, bareRemote, nil, "init", "--bare")
+	runGitTestCmd(t, repo, nil, "remote", "add", "localremote", bareRemote)
+	runGitTestCmd(t, repo, nil, "push", "--delete", "--no-del", "localremote", "reviewed-branch")
+
+	// Back on main: make unreviewed c3.
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	_ = os.WriteFile(filepath.Join(repo, "unrev.go"), []byte("package app\nfunc Unrev() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "unrev.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed c3")
+
+	for _, cmdLine := range []string{
+		`git push --delete --no-del origin main`,
+		`git push --delete --no-de origin main`,
+		`git push --delete --no-d origin main`,
+		`git push --delete --unknown-opt origin old-branch`,
+		`git push origin --unknown-opt :old-branch`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected %q to DENY (fail closed), got %s", cmdLine, raw)
+		}
+	}
+
+	// Switch to `reviewed-branch` (c2 PASS, but unreviewed ancestor v1.0 & custom ref refs/custom/unrev):
+	// `--fol` -> `--follow-tags` (DENY due to v1.0); `--mir` -> `--mirror` (DENY due to refs/custom/unrev).
+	runGitTestCmd(t, repo, nil, "checkout", "reviewed-branch")
+	for _, cmdLine := range []string{
+		`git push --fol origin reviewed-branch`,
+		`git push --mir origin`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected abbreviated flag %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// `--no-fol` overrides `push.followTags=true` and `--del` alone deletes old-branch -> ALLOW!
+	runGitTestCmd(t, repo, nil, "config", "push.followTags", "true")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --no-fol origin reviewed-branch`); dec != "allow" {
+		t.Fatalf("expected `git push --no-fol origin reviewed-branch` to ALLOW, got %s", raw)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push --del origin old-branch`); dec != "allow" {
+		t.Fatalf("expected `git push --del origin old-branch` to ALLOW, got %s", raw)
+	}
+}
+
+// Fix Round 3 Test 2 (F-002): Shell-local GIT_CONFIG_* / GIT_CONFIG env overrides affect push resolution.
+func TestHookShellGitConfigEnvVarsAffectPushResolution(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other")
+	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed other")
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	saveV2PassSessionForRepo(t, store, "aud_gitcfg_main", repo, time.Now().UTC())
+
+	customCfg := filepath.Join(t.TempDir(), "custom_gitconfig")
+	if err := os.WriteFile(customCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/other:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write customCfg: %v", err)
+	}
+	slashCustom := filepath.ToSlash(customCfg)
+
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`GIT_CONFIG_GLOBAL="%s" git push`, slashCustom),
+		fmt.Sprintf(`export GIT_CONFIG_GLOBAL="%s" && git push`, slashCustom),
+		`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.push GIT_CONFIG_VALUE_0=refs/heads/other:refs/heads/main git push`,
+		`GIT_CONFIG_PARAMETERS="'remote.origin.push=refs/heads/other:refs/heads/main'" git push`,
+		`GIT_CONFIG_GLOBAL=$(echo /tmp/x) git push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected shell GIT_CONFIG* command %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// Process GIT_CONFIG_GLOBAL overridden via `unset GIT_CONFIG_GLOBAL` -> falls back cleanly to PASS main!
+	t.Setenv("GIT_CONFIG_GLOBAL", customCfg)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `unset GIT_CONFIG_GLOBAL && git push`); dec != "allow" {
+		t.Fatalf("expected `unset GIT_CONFIG_GLOBAL && git push` to ALLOW reviewed main, got %s", raw)
+	}
+}
+
+// Fix Round 3 Test 3 (F-003): Subdirectory and subshell detach share per-worktree Git directory key.
+func TestHookSubdirAndSubshellDetachShareGitDirKey(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "wip/feat")
+	subDir := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "sub.go"), []byte("package sub\n"), 0o600); err != nil {
+		t.Fatalf("write sub.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "sub/sub.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "add sub")
+
+	sessDir := t.TempDir()
+	for _, cmdLine := range []string{
+		`cd sub && git checkout --detach HEAD && cd .. && git commit -m "sneaky"`,
+		`(cd sub && git checkout --detach HEAD) && git commit -m "sneaky"`,
+		`git -C sub switch -d HEAD && git commit -m "sneaky"`,
+		`cd missing_dir && git checkout --detach HEAD && cd .. && git commit -m "sneaky"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected subdir/subshell detach %q to DENY in default mode, got %s", cmdLine, raw)
+		}
+	}
+
+	// Separate linked worktree on its own branch must NOT taint main repo's wip/feat!
+	wt2 := filepath.Join(t.TempDir(), "wt2")
+	runGitTestCmd(t, repo, nil, "worktree", "add", "-b", "wt-branch", wt2)
+	t.Cleanup(func() {
+		_ = exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt2).Run()
+	})
+	wtCmd := fmt.Sprintf(`git -C "%s" checkout --detach HEAD && git commit -m "ok on wip/feat"`, filepath.ToSlash(wt2))
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, wtCmd); dec != "allow" {
+		t.Fatalf("expected detach in separate worktree (%q) NOT to block wip/feat commit, got %s", wtCmd, raw)
+	}
+}
+
+// Fix Round 3 Test 4 (F-010): Valueless `-c <key>` boolean overrides (push.followTags / remote.<name>.mirror).
+func TestHookValuelessGitConfigBooleanOverrides(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	// c1 has annotated tag v1.0 + custom ref refs/custom/x; c2 has PASS.
+	runGitTestCmd(t, repo, nil, "tag", "-a", "v1.0", "-m", "v1")
+	c1SHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, repo, nil, "update-ref", "refs/custom/x", c1SHA)
+
+	if err := os.WriteFile(filepath.Join(repo, "c2.go"), []byte("package app\nfunc C2() {}\n"), 0o600); err != nil {
+		t.Fatalf("write c2.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "c2.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "c2")
+	saveV2PassSessionForRepo(t, store, "aud_valueless_c2", repo, time.Now().UTC())
+
+	for _, cmdLine := range []string{
+		`git -c push.followTags push origin main`,
+		`git -c remote.origin.mirror push origin`,
+		`git -c push.default push origin`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected valueless `-c` override %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+}
+
+// Fix Round 3 Test 5 (F-012): Chained ref-mutating Git command + git push in one tool call fails closed.
+func TestHookChainedMutatingGitBeforePushFailsClosed(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "wip/feat")
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_c1_feat", repo, time.Now().UTC())
+
+	// Standalone read-only tag list + push on reviewed c1 -> ALLOW!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git tag -l && git push origin wip/feat`); dec != "allow" {
+		t.Fatalf("expected read-only `git tag -l && git push` on reviewed c1 to ALLOW, got %s", raw)
+	}
+
+	// Stage an unreviewed edit on wip/feat.
+	if err := os.WriteFile(filepath.Join(repo, "new.go"), []byte("package app\nfunc NewUnreviewed() {}\n"), 0o600); err != nil {
+		t.Fatalf("write new.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "new.go")
+
+	for _, cmdLine := range []string{
+		`git commit -m "unreviewed" && git push origin wip/feat`,
+		`(git commit -m "unreviewed") && git push origin wip/feat`,
+		`sh -c "git commit -m unreviewed" && git push origin wip/feat`,
+		`git tag -a v_new -m "tag" && git push --tags origin`,
+		`git update-ref refs/heads/wip/feat HEAD && git push origin wip/feat`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected chained mutating+push %q to DENY (fail closed), got %s", cmdLine, raw)
+		}
+	}
+
+	// Running `git commit` alone on wip/feat in default mode STILL allows!
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -m "wip local"`); dec != "allow" {
+		t.Fatalf("expected standalone `git commit` on feature branch in default mode to ALLOW, got %s", raw)
+	}
+}
