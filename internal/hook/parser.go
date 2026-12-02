@@ -115,9 +115,19 @@ func splitShellSegmentsWithOp(cmdLine string) []shellSegment {
 			flush(";")
 			continue
 		}
-		if ch == '&' && i+1 < len(cmdLine) && cmdLine[i+1] == '&' {
-			flush("&&")
-			i++
+		if ch == '&' {
+			if i+1 < len(cmdLine) && cmdLine[i+1] == '&' {
+				flush("&&")
+				i++
+				continue
+			}
+			prevIsRedir := i > 0 && (cmdLine[i-1] == '>' || cmdLine[i-1] == '<')
+			nextIsRedir := i+1 < len(cmdLine) && cmdLine[i+1] == '>'
+			if !prevIsRedir && !nextIsRedir && strings.TrimSpace(strings.TrimLeft(cur.String(), "(")) != "" {
+				flush("&")
+				continue
+			}
+			cur.WriteByte(ch)
 			continue
 		}
 		if ch == '|' {
@@ -334,15 +344,22 @@ func scanApproveCommand(cmdLine string, isCmdSyntax bool, depth int) bool {
 		if workSeg == "" {
 			continue
 		}
-		for strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
-			workSeg = strings.TrimSpace(workSeg[1:])
+		for {
+			if isCmdSyntax {
+				workSeg = stripCmdEchoPrefix(workSeg)
+			}
+			if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
+				workSeg = strings.TrimSpace(workSeg[1:])
+				continue
+			}
+			break
 		}
 		workSeg = strings.TrimRight(workSeg, ")")
 		if isCmdSyntax {
 			workSeg = stripCmdEchoPrefix(workSeg)
-			if workSeg == "" {
-				continue
-			}
+		}
+		if workSeg == "" {
+			continue
 		}
 		tokens := tokenizeSegment(workSeg)
 		i, _, _, _, _ := scanLeadingEnvAndCall(tokens, "", "", "", false)
@@ -1556,17 +1573,24 @@ func parseGitGateTargetsWithState(
 		if workSeg == "" {
 			continue
 		}
-		for strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
-			subshellStack = append(subshellStack, shellFrame{
-				dir:           curDir,
-				indexVal:      sessionIndex,
-				gitDir:        sessionGitDir,
-				workTree:      sessionWorkTree,
-				envOverrides:  copyEnvMap(sessionEnv),
-				ignoreProcEnv: sessionIgnoreEnv,
-				skipHook:      sessionSkip,
-			})
-			workSeg = strings.TrimSpace(workSeg[1:])
+		for {
+			if isCmdSyntax {
+				workSeg = stripCmdEchoPrefix(workSeg)
+			}
+			if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
+				subshellStack = append(subshellStack, shellFrame{
+					dir:           curDir,
+					indexVal:      sessionIndex,
+					gitDir:        sessionGitDir,
+					workTree:      sessionWorkTree,
+					envOverrides:  copyEnvMap(sessionEnv),
+					ignoreProcEnv: sessionIgnoreEnv,
+					skipHook:      sessionSkip,
+				})
+				workSeg = strings.TrimSpace(workSeg[1:])
+				continue
+			}
+			break
 		}
 		trailingParens := 0
 		for strings.HasSuffix(workSeg, ")") {
@@ -1594,10 +1618,10 @@ func parseGitGateTargetsWithState(
 		}
 		if isCmdSyntax {
 			workSeg = stripCmdEchoPrefix(workSeg)
-			if workSeg == "" {
-				popSubshells()
-				continue
-			}
+		}
+		if workSeg == "" {
+			popSubshells()
+			continue
 		}
 
 		if updates, ok := parseStandaloneEnvUpdates(workSeg); ok {

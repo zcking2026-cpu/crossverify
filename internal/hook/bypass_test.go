@@ -1904,9 +1904,11 @@ func TestHookBranchSwitchMustBeAndChainedAcrossSeparators(t *testing.T) {
 	sessDir := t.TempDir()
 	for _, cmdLine := range []string{
 		`git checkout wip/feat; git commit -m "sneaky"`,
+		`git checkout wip/feat & git commit -m "sneaky"`,
 		`cmd /c "git checkout wip/feat & git commit -m sneaky"`,
 		`git checkout wip/feat && echo ok; git commit -m "sneaky"`,
 		"git checkout wip/feat\ngit commit -m \"sneaky\"",
+		`echo ok & git push origin main`,
 	} {
 		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
 			t.Fatalf("expected non-&& branch switch chain %q on main to DENY, got %s", cmdLine, raw)
@@ -2024,7 +2026,9 @@ func TestHookCmdAtEchoSuppressionCannotHidePushOrApprove(t *testing.T) {
 	for _, cmdLine := range []string{
 		`cmd /c "@git push origin main"`,
 		`cmd /c "@ git push origin main"`,
+		`cmd /c "@(git push origin main)"`,
 		`cmd /c "echo ok & @crossverify approve --id aud_1 --reason x"`,
+		`cmd /c "@(crossverify approve --id aud_1 --reason x)"`,
 		`CROSSVERIFY_SKIP_HOOK=1 cmd /c "@crossverify approve --id aud_1 --reason x"`,
 	} {
 		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
