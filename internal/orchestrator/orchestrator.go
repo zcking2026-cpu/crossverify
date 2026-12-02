@@ -2224,6 +2224,7 @@ func (s *Service) launchRound(
 			persisted.VerifiedDeletedFiles = nil
 			persisted.VerifiedDeletedFilesTracked = false
 			persisted.VerifiedHeadSHA = ""
+			persisted.VerifiedTreeSHA = ""
 			persisted.VerifiedFileHashes = nil
 			persisted.VerifiedStagedFileHashes = nil
 			persisted.VerifiedFileHashesTracked = false
@@ -2234,6 +2235,9 @@ func (s *Service) launchRound(
 				persisted.VerifiedDeletedFiles = verifiedDel
 				persisted.VerifiedDeletedFilesTracked = true
 				persisted.VerifiedHeadSHA = opts.gitCtx.HeadFullSHA
+				if len(opts.gitCtx.FileHashes) == 0 && len(verifiedDel) == 0 {
+					persisted.VerifiedTreeSHA = opts.gitCtx.HeadTreeSHA
+				}
 
 				verifiedHashes := make(map[string]string, len(opts.gitCtx.FileHashes))
 				for k, v := range opts.gitCtx.FileHashes {
@@ -2423,6 +2427,9 @@ func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSumm
 		"LOW":      0,
 	}
 	var blockers []string
+	var requestedHostCmds []string
+	var optionEval *types.OptionEvaluation
+	var perModelOptEvals map[string]*types.OptionEvaluation
 	var gateNotes []string
 	summary := ""
 
@@ -2458,6 +2465,12 @@ func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSumm
 				blockers = append(blockers, fmt.Sprintf("[Stage1:%s] %s", st, strings.TrimSpace(chk.Requirement)))
 			}
 		}
+		if len(resp.Report.Stage2CodeAndTests.RequestedHostCommands) > 0 {
+			requestedHostCmds = append([]string{}, resp.Report.Stage2CodeAndTests.RequestedHostCommands...)
+		}
+		if resp.AuditType == types.AuditOptionSelection && resp.Report.OptionEvaluation != nil {
+			optionEval = resp.Report.OptionEvaluation
+		}
 		gateNotes = append(gateNotes, resp.Report.GateNotes...)
 	} else if resp.MultiModelReport != nil {
 		var parts []string
@@ -2475,18 +2488,30 @@ func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSumm
 						blockers = append(blockers, fmt.Sprintf("[%s:Stage1:%s] %s", alias, st, strings.TrimSpace(chk.Requirement)))
 					}
 				}
+				if resp.AuditType == types.AuditOptionSelection && mr.OptionEvaluation != nil {
+					if perModelOptEvals == nil {
+						perModelOptEvals = map[string]*types.OptionEvaluation{}
+					}
+					perModelOptEvals[alias] = mr.OptionEvaluation
+				}
 				gateNotes = append(gateNotes, mr.GateNotes...)
 			}
+		}
+		if len(resp.MultiModelReport.AllRequestedHostCmds) > 0 {
+			requestedHostCmds = append([]string{}, resp.MultiModelReport.AllRequestedHostCmds...)
 		}
 		summary = strings.Join(parts, ", ")
 	}
 
 	return &types.CompactAuditSummary{
-		Summary:           summary,
-		SeverityCounts:    counts,
-		BlockingSummaries: blockers,
-		GateNotes:         gateNotes,
-		DetailHint:        "Pass detail='full' to verify_status or read session_path for the complete report.",
+		Summary:                   summary,
+		SeverityCounts:            counts,
+		BlockingSummaries:         blockers,
+		RequestedHostCommands:     requestedHostCmds,
+		OptionEvaluation:          optionEval,
+		PerModelOptionEvaluations: perModelOptEvals,
+		GateNotes:                 gateNotes,
+		DetailHint:                "Pass detail='full' to verify_status or read session_path for the complete report.",
 	}
 }
 
@@ -2628,7 +2653,7 @@ func (s *Service) ListModels(ctx context.Context, explicitCaller, hostClientName
 	}
 	for _, m := range s.cfg.Models {
 		same := hostFamily != "" && strings.EqualFold(m.Family, hostFamily)
-		eligible := !same || s.cfg.Defaults.AllowSameFamily
+		eligible := s.cfg.Defaults.AllowSameFamily || (hostFamily != "" && !same)
 		out.Models = append(out.Models, types.ModelStatusInfo{
 			Alias:              m.Alias,
 			Family:             m.Family,

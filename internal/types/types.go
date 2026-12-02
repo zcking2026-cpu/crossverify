@@ -398,6 +398,7 @@ type TrustedGitContext struct {
 	Branch              string            `json:"branch,omitempty"`
 	HeadSHA             string            `json:"head_sha,omitempty"`
 	HeadFullSHA         string            `json:"head_full_sha,omitempty"`
+	HeadTreeSHA         string            `json:"head_tree_sha,omitempty"`
 	ChangedFiles        []string          `json:"changed_files,omitempty"`         // full workspace-relative paths for gate checks
 	DisplayChangedFiles []string          `json:"display_changed_files,omitempty"` // sensitive-masked paths for prompt display
 	DeletedFiles        []string          `json:"deleted_files,omitempty"`         // tracked deleted paths (staged, unstaged, or rename sources)
@@ -424,11 +425,14 @@ type HumanApproval struct {
 }
 
 type CompactAuditSummary struct {
-	Summary           string         `json:"summary,omitempty"`
-	SeverityCounts    map[string]int `json:"severity_counts,omitempty"`
-	BlockingSummaries []string       `json:"blocking_summaries,omitempty"`
-	GateNotes         []string       `json:"gate_notes,omitempty"`
-	DetailHint        string         `json:"detail_hint,omitempty"`
+	Summary                   string                       `json:"summary,omitempty"`
+	SeverityCounts            map[string]int               `json:"severity_counts,omitempty"`
+	BlockingSummaries         []string                     `json:"blocking_summaries,omitempty"`
+	RequestedHostCommands     []string                     `json:"requested_host_commands,omitempty"`
+	OptionEvaluation          *OptionEvaluation            `json:"option_evaluation,omitempty"`
+	PerModelOptionEvaluations map[string]*OptionEvaluation `json:"per_model_option_evaluations,omitempty"`
+	GateNotes                 []string                     `json:"gate_notes,omitempty"`
+	DetailHint                string                       `json:"detail_hint,omitempty"`
 }
 
 type Session struct {
@@ -455,6 +459,7 @@ type Session struct {
 	VerifiedDeletedFiles        []string                  `json:"verified_deleted_files,omitempty"`
 	VerifiedDeletedFilesTracked bool                      `json:"verified_deleted_files_tracked,omitempty"`
 	VerifiedHeadSHA             string                    `json:"verified_head_sha,omitempty"`
+	VerifiedTreeSHA             string                    `json:"verified_tree_sha,omitempty"`
 	VerifiedFileHashes          map[string]string         `json:"verified_file_hashes,omitempty"`
 	VerifiedStagedFileHashes    map[string]string         `json:"verified_staged_file_hashes,omitempty"`
 	VerifiedFileHashesTracked   bool                      `json:"verified_file_hashes_tracked,omitempty"`

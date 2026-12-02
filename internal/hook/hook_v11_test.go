@@ -1170,3 +1170,157 @@ func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
 		t.Fatalf("post-approval workspace edit must invalidate human approval and deny push, got %s", out)
 	}
 }
+
+func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git -C %s %v: %v\n%s", dir, args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	savePreCommitPass := func(auditID, repoDir string) {
+		t.Helper()
+		sb, serr := sandbox.New(repoDir, nil, nil)
+		if serr != nil {
+			t.Fatalf("sandbox.New: %v", serr)
+		}
+		gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+		treeSHA := ""
+		if len(gc.FileHashes) == 0 && len(gc.DeletedFiles) == 0 {
+			treeSHA = gc.HeadTreeSHA
+		}
+		now := time.Now().UTC()
+		if err := store.Save(&types.Session{
+			AuditID:                     auditID,
+			Status:                      types.JobCompleted,
+			AuditType:                   types.AuditCodeDelivery,
+			WorkspacePath:               repoDir,
+			LatestVerdict:               types.VerdictPass,
+			VerifiedDeletedFilesTracked: true,
+			VerifiedDeletedFiles:        gc.DeletedFiles,
+			VerifiedHeadSHA:             gc.HeadFullSHA,
+			VerifiedTreeSHA:             treeSHA,
+			VerifiedFileHashesTracked:   true,
+			VerifiedFileHashes:          gc.FileHashes,
+			VerifiedStagedFileHashes:    gc.StagedFileHashes,
+			UpdatedAt:                   now,
+			Reviewers:                   map[string]*types.ReviewerState{},
+		}); err != nil {
+			t.Fatalf("save PASS %s: %v", auditID, err)
+		}
+	}
+	runPreToolPayload := func(payload map[string]any) (int, string, string) {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		var out, errOut bytes.Buffer
+		code := RunPreTool(bytes.NewReader(raw), &out, &errOut, sessDir)
+		return code, out.String(), errOut.String()
+	}
+	runPreTool := func(cwd, cmdLine string) string {
+		t.Helper()
+		code, out, errOut := runPreToolPayload(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           cwd,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		if code != 0 {
+			t.Fatalf("RunPreTool(%q) exit %d: out=%q err=%q", cmdLine, code, out, errOut)
+		}
+		return out
+	}
+
+	// 1. F-003: pre_commit PASS -> git commit -> git push MUST succeed seamlessly without re-auditing!
+	repo := initTestRepo(t)
+	runGit(repo, "checkout", "-b", "wip/feat")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Reviewed() {}\n"), 0o600)
+	runGit(repo, "add", "app.go")
+	savePreCommitPass("aud_f003_feat", repo)
+	// Now commit the reviewed changes (advancing HEAD) -> working tree is clean!
+	runGit(repo, "commit", "-m", "feat: reviewed change")
+	if out := runPreTool(repo, `git push`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("F-003: git push immediately after pre_commit PASS + commit must be allowed, got %s", out)
+	}
+	if out := runPreTool(repo, `git push origin wip/feat`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("F-003: git push origin wip/feat after pre_commit PASS + commit must be allowed, got %s", out)
+	}
+	// Make an unreviewed follow-up commit -> git push MUST be denied!
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Unreviewed() {}\n"), 0o600)
+	runGit(repo, "add", "app.go")
+	runGit(repo, "commit", "-m", "unreviewed follow-up")
+	if out := runPreTool(repo, `git push`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("F-003: unreviewed commit after PASS must deny git push, got %s", out)
+	}
+
+	// 2. F-001: Explicit refspec pushing another unreviewed branch while on clean PASS main MUST be denied!
+	runGit(repo, "checkout", "main")
+	savePreCommitPass("aud_f001_main", repo)
+	if out := runPreTool(repo, `git push origin wip/feat`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("F-001: pushing unreviewed wip/feat while on clean PASS main must be denied, got %s", out)
+	}
+	if out := runPreTool(repo, `git push origin +wip/feat:main`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("F-001: pushing +wip/feat:main must be denied, got %s", out)
+	}
+	if out := runPreTool(repo, `git push origin :old-branch`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("F-001: remote-only branch deletion push (:old-branch) should be allowed, got %s", out)
+	}
+
+	// 3. F-002: Protected trunk `git merge <ref>` MUST verify the merged source ref (not just clean main)!
+	if out := runPreTool(repo, `git merge wip/feat`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("F-002: merging unreviewed wip/feat into clean PASS main must be denied, got %s", out)
+	}
+	// Now create a reviewed branch and merge it into main -> ALLOWED!
+	runGit(repo, "checkout", "-b", "reviewed-feat")
+	_ = os.WriteFile(filepath.Join(repo, "ok.go"), []byte("package app\nfunc Ok() {}\n"), 0o600)
+	runGit(repo, "add", "ok.go")
+	savePreCommitPass("aud_f002_reviewed", repo)
+	runGit(repo, "commit", "-m", "reviewed feature")
+	runGit(repo, "checkout", "main")
+	if out := runPreTool(repo, `git merge reviewed-feat`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("F-002: merging verified reviewed-feat into main must be allowed, got %s", out)
+	}
+
+	// 4. F-004: tool_input.workdir / toolCall.args.WorkingDirectory overrides top-level cwd!
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "app.go"), []byte("package app\n// dirty unreviewed\n"), 0o600)
+	code, _, errOut := runPreToolPayload(map[string]any{
+		"cwd":        repo, // audited main repo
+		"tool_name":  "Bash",
+		"tool_input": map[string]any{"command": `git commit -m "sneaky"`, "workdir": unreviewedRepo},
+	})
+	if code == 0 {
+		t.Fatalf("F-004: tool_input.workdir targeting unreviewed main repo must be denied, got code=0 err=%q", errOut)
+	}
+	_, outWD, _ := runPreToolPayload(map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           repo,
+		"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": `git commit -m "sneaky"`, "WorkingDirectory": unreviewedRepo}},
+	})
+	if !strings.Contains(outWD, `"decision":"deny"`) {
+		t.Fatalf("F-004: toolCall.args.WorkingDirectory targeting unreviewed main repo must be denied, got %s", outWD)
+	}
+
+	// 5. F-005: Branch hint from `git checkout -b feat` in repo A MUST NOT leak into `git -C repoB commit`!
+	chainCmd := fmt.Sprintf(`git checkout -b local-feat && git -C "%s" commit -m "direct on main"`, unreviewedRepo)
+	if out := runPreTool(repo, chainCmd); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("F-005: checkout in repo A must not leak feature branch hint to -C repo B commit on main, got %s", out)
+	}
+
+	// 6. F-006: CROSSVERIFY_SKIP_HOOK=1 must stay strictly scoped to its segment / subsequent segments!
+	if out := runPreTool(unreviewedRepo, `CROSSVERIFY_SKIP_HOOK=1 git commit -m "skip commit" && git push origin main`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("F-006: leading CROSSVERIFY_SKIP_HOOK=1 on commit must NOT exempt following git push, got %s", out)
+	}
+	if out := runPreTool(unreviewedRepo, `git push origin main; $env:CROSSVERIFY_SKIP_HOOK=1; git commit -m "skip later"`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("F-006: later $env:CROSSVERIFY_SKIP_HOOK=1 must NOT retroactively exempt earlier git push, got %s", out)
+	}
+	if out := runPreTool(unreviewedRepo, `$env:CROSSVERIFY_SKIP_HOOK=1; git push origin main`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("F-006: standalone $env:CROSSVERIFY_SKIP_HOOK=1 must exempt subsequent git push, got %s", out)
+	}
+}

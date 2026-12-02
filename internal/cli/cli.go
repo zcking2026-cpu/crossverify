@@ -168,6 +168,7 @@ func runDoctor(ctx context.Context, stdout, stderr io.Writer) int {
 		availSet[strings.ToLower(id)] = true
 	}
 
+	usableModels := 0
 	if len(cfg.Models) == 0 {
 		fmt.Fprintf(stdout, "\nNo models configured yet. Create %s with a starter config:\n\n", cfgPath)
 		fmt.Fprintf(stdout, `magpie:
@@ -196,17 +197,34 @@ models:
 	} else {
 		fmt.Fprintf(stdout, "\nConfigured models (default reviewer_count=%d, reverify_scope=%s):\n", cfg.Defaults.ReviewerCount, cfg.Defaults.ReverifyScope)
 		for _, m := range cfg.Models {
+			inMagpie := health.Reachable && availSet[strings.ToLower(m.Model)]
 			presence := "not in /v1/models"
 			if !health.Reachable {
 				presence = "unchecked (magpie unreachable)"
-			} else if availSet[strings.ToLower(m.Model)] {
+			} else if inMagpie {
 				presence = "available in magpie"
+				sameFam := hostFam != "" && strings.EqualFold(m.Family, hostFam)
+				if cfg.Defaults.AllowSameFamily || !sameFam {
+					usableModels++
+				}
 			}
 			fmt.Fprintf(stdout, "  - %-16s family=%-10s model=%-32s [%s]\n", m.Alias, m.Family, m.Model, presence)
 		}
 	}
 
 	if !health.Reachable || cfgMissing {
+		return 1
+	}
+	if len(cfg.Models) == 0 {
+		fmt.Fprintln(stderr, "doctor error: no reviewer models are configured in config.yaml")
+		return 1
+	}
+	if usableModels == 0 {
+		if hostFam != "" && !cfg.Defaults.AllowSameFamily {
+			fmt.Fprintf(stderr, "doctor error: no online cross-family reviewer model is available in Magpie for host family %q\n", hostFam)
+		} else {
+			fmt.Fprintln(stderr, "doctor error: none of the configured reviewer models are online in Magpie /v1/models")
+		}
 		return 1
 	}
 	return 0
@@ -738,6 +756,8 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 
+	origTotalRounds := sess.TotalRounds
+	origUpdatedAt := sess.UpdatedAt
 	openIDs := collectOpenFindingIDs(sess)
 	fmt.Fprintf(stdout, "CrossVerify Human Sign-Off\n")
 	fmt.Fprintf(stdout, "  Audit ID:         %s\n", sess.AuditID)
@@ -762,60 +782,78 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 
-	// Bind approval strictly to the current workspace Git state so any subsequent edit invalidates it.
-	ws := sess.Request.WorkspacePath
-	if ws == "" {
-		ws = sess.WorkspacePath
+	// F-007: Re-load session after interactive confirmation so concurrent verify_reverify rounds
+	// or running jobs are never silently overwritten.
+	fresh, err := store.Load(auditID)
+	if err != nil {
+		fmt.Fprintf(stderr, "approve error: reload audit %s: %v\n", auditID, err)
+		return 1
 	}
-	sess.VerifiedDeletedFiles = nil
-	sess.VerifiedDeletedFilesTracked = false
-	sess.VerifiedHeadSHA = ""
-	sess.VerifiedFileHashes = nil
-	sess.VerifiedStagedFileHashes = nil
-	sess.VerifiedFileHashesTracked = false
-	sess.VerifiedGitUnavailable = false
-	if sb, sberr := sandbox.New(ws, nil, nil); sberr == nil {
-		gc := sb.CollectTrustedGitContext(ctx, "", types.DeliveryPreCommit)
-		if gc.Available {
-			delCopy := append([]string{}, gc.DeletedFiles...)
-			slices.Sort(delCopy)
-			sess.VerifiedDeletedFiles = delCopy
-			sess.VerifiedDeletedFilesTracked = true
-			sess.VerifiedHeadSHA = gc.HeadFullSHA
-			fh := make(map[string]string, len(gc.FileHashes))
-			for k, v := range gc.FileHashes {
-				fh[k] = v
-			}
-			sess.VerifiedFileHashes = fh
-			if len(gc.StagedFileHashes) > 0 {
-				sfh := make(map[string]string, len(gc.StagedFileHashes))
-				for k, v := range gc.StagedFileHashes {
-					sfh[k] = v
-				}
-				sess.VerifiedStagedFileHashes = sfh
-			}
-			sess.VerifiedFileHashesTracked = true
-		} else {
-			sess.VerifiedGitUnavailable = true
-		}
-	} else {
-		sess.VerifiedGitUnavailable = true
+	if fresh.Status == types.JobRunning {
+		fmt.Fprintf(stderr, "approve error: audit %s started running while awaiting confirmation; aborting approval\n", auditID)
+		return 1
+	}
+	if fresh.TotalRounds != origTotalRounds || !fresh.UpdatedAt.Equal(origUpdatedAt) {
+		fmt.Fprintf(stderr, "approve error: audit %s changed while awaiting confirmation (rounds %d->%d); inspect latest status and re-run crossverify approve\n",
+			auditID, origTotalRounds, fresh.TotalRounds)
+		return 1
 	}
 
+	// F-008: Bind approval strictly to the current workspace Git state; fail cleanly if Git is unavailable.
+	ws := fresh.Request.WorkspacePath
+	if ws == "" {
+		ws = fresh.WorkspacePath
+	}
+	sb, sberr := sandbox.New(ws, nil, nil)
+	if sberr != nil {
+		fmt.Fprintf(stderr, "approve error: cannot bind approval because workspace %q is unavailable: %v\n", ws, sberr)
+		return 1
+	}
+	gc := sb.CollectTrustedGitContext(ctx, "", types.DeliveryPreCommit)
+	if !gc.Available {
+		fmt.Fprintf(stderr, "approve error: cannot bind approval because Git workspace snapshot is unavailable for %q\n", ws)
+		return 1
+	}
+
+	delCopy := append([]string{}, gc.DeletedFiles...)
+	slices.Sort(delCopy)
+	fresh.VerifiedDeletedFiles = delCopy
+	fresh.VerifiedDeletedFilesTracked = true
+	fresh.VerifiedHeadSHA = gc.HeadFullSHA
+	fresh.VerifiedTreeSHA = ""
+	if len(gc.FileHashes) == 0 && len(delCopy) == 0 {
+		fresh.VerifiedTreeSHA = gc.HeadTreeSHA
+	}
+	fh := make(map[string]string, len(gc.FileHashes))
+	for k, v := range gc.FileHashes {
+		fh[k] = v
+	}
+	fresh.VerifiedFileHashes = fh
+	fresh.VerifiedStagedFileHashes = nil
+	if len(gc.StagedFileHashes) > 0 {
+		sfh := make(map[string]string, len(gc.StagedFileHashes))
+		for k, v := range gc.StagedFileHashes {
+			sfh[k] = v
+		}
+		fresh.VerifiedStagedFileHashes = sfh
+	}
+	fresh.VerifiedFileHashesTracked = true
+	fresh.VerifiedGitUnavailable = false
+
 	now := time.Now().UTC()
-	sess.HumanApproval = &types.HumanApproval{
+	fresh.HumanApproval = &types.HumanApproval{
 		ApprovedAt:      now,
 		Reason:          reasonText,
 		AcknowledgedIDs: openIDs,
 		ApprovedByTTY:   true,
-		OriginalVerdict: sess.LatestVerdict,
+		OriginalVerdict: fresh.LatestVerdict,
 	}
-	sess.UpdatedAt = now
-	if err := store.Save(sess); err != nil {
+	fresh.UpdatedAt = now
+	if err := store.Save(fresh); err != nil {
 		fmt.Fprintf(stderr, "approve error: save session: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Approved audit %s at %s. Subsequent workspace edits will invalidate this approval.\n",
-		sess.AuditID, now.Format(time.RFC3339))
+		fresh.AuditID, now.Format(time.RFC3339))
 	return 0
 }

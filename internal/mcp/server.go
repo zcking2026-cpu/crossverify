@@ -308,16 +308,17 @@ func toolDefinitions() []map[string]any {
 	}
 
 	optionSchema := map[string]any{
-		"type": "array",
-		"description": "Authoritative candidate options for audit_type='option_selection' (>=2 unique IDs; omit host preference for blind evaluation).",
+		"type":        "array",
+		"minItems":    2,
+		"description": "Authoritative candidate options for audit_type='option_selection' (>=2 unique IDs; each requires at least one of title or summary; omit host preference for blind evaluation).",
 		"items": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"id":      map[string]any{"type": "string", "description": "Unique option identifier (e.g. 'A', 'B', 'C')."},
-				"title":   map[string]any{"type": "string"},
-				"summary": map[string]any{"type": "string"},
+				"title":   map[string]any{"type": "string", "description": "Short option title (optional if summary is provided)."},
+				"summary": map[string]any{"type": "string", "description": "Option summary (optional if title is provided)."},
 			},
-			"required": []string{"id", "title"},
+			"required": []string{"id"},
 		},
 	}
 

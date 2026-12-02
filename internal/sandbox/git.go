@@ -1185,6 +1185,11 @@ func (s *Sandbox) CollectTrustedGitContext(ctx context.Context, diffBase string,
 	if fsErr == nil && fsCode == 0 {
 		headFullSHA = strings.TrimSpace(fullShaOut)
 	}
+	treeShaOut, _, tsCode, tsErr := s.runGit(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
+	headTreeSHA := ""
+	if tsErr == nil && tsCode == 0 {
+		headTreeSHA = strings.TrimSpace(treeShaOut)
+	}
 
 	normRel := func(p string) string {
 		if runtime.GOOS == "windows" {
@@ -1597,6 +1602,7 @@ func (s *Sandbox) CollectTrustedGitContext(ctx context.Context, diffBase string,
 		Branch:                     branch,
 		HeadSHA:                    headSHA,
 		HeadFullSHA:                headFullSHA,
+		HeadTreeSHA:                headTreeSHA,
 		ChangedFiles:               changed,
 		DisplayChangedFiles:        display,
 		DeletedFiles:               deleted,

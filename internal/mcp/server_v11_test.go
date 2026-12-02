@@ -184,3 +184,132 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 		t.Fatalf("full verify_status should return full Report and nil CompactSummary, got report=%+v compact=%+v", fullResp.Report, fullResp.CompactSummary)
 	}
 }
+
+func TestV11MCPCompactHostCmdsOptionEvalSchemaAndModelsEligibility(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []any{
+				map[string]any{"id": "claude/claude-opus-4-6"},
+				map[string]any{"id": "codex/gpt-5.4"},
+			},
+		})
+	}))
+	defer mock.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Magpie.BaseURL = mock.URL + "/v1"
+	cfg.Models = []types.ModelConfig{
+		{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "openai_chat"},
+		{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+	}
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	// Seed NEEDS_HOST_EVIDENCE session and option_selection PASS session (F-010).
+	_ = store.Save(&types.Session{
+		AuditID:       "aud_needs_host_compact",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: t.TempDir(),
+		LatestVerdict: types.VerdictNeedsHostEvidence,
+		LatestSingle: &types.RoundResult{
+			Verdict: types.VerdictNeedsHostEvidence,
+			Summary: "Need tests",
+			Stage2CodeAndTests: types.Stage2Result{
+				RequestedHostCommands: []string{"go test ./... -race"},
+			},
+		},
+		Reviewers: map[string]*types.ReviewerState{},
+	})
+	_ = store.Save(&types.Session{
+		AuditID:       "aud_opt_compact",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditOptionSelection,
+		WorkspacePath: t.TempDir(),
+		LatestVerdict: types.VerdictPass,
+		LatestSingle: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			Summary: "Recommend option A",
+			OptionEvaluation: &types.OptionEvaluation{
+				RecommendedOption: "A",
+				Rationale:         "Lower coupling",
+				Options: []types.OptionAssessment{
+					{OptionID: "A", Feasibility: "VIABLE", CodebaseEvidence: []string{"app.go:1"}},
+					{OptionID: "B", Feasibility: "RISKY", CodebaseEvidence: []string{"app.go:2"}},
+				},
+			},
+		},
+		Reviewers: map[string]*types.ReviewerState{},
+	})
+
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+	pb := prompts.NewBuilder("")
+	reg := engine.NewRegistry()
+	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
+	svc := orchestrator.New(cfg, store, reg, pb)
+	send, recv, shutdown := startTestServer(t, svc)
+	defer shutdown()
+
+	// 1. F-011: tools/list exposes options.minItems=2 and items.required=["id"] (title optional).
+	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	tools := recv()["result"].(map[string]any)["tools"].([]any)
+	for _, rawT := range tools {
+		tm := rawT.(map[string]any)
+		if tm["name"] == "verify_start" || tm["name"] == "verify_reverify" {
+			optSchema := tm["inputSchema"].(map[string]any)["properties"].(map[string]any)["options"].(map[string]any)
+			if minItems, _ := optSchema["minItems"].(float64); minItems != 2 {
+				t.Fatalf("F-011: %s options.minItems = %v, want 2", tm["name"], optSchema["minItems"])
+			}
+			reqFields := optSchema["items"].(map[string]any)["required"].([]any)
+			if len(reqFields) != 1 || reqFields[0] != "id" {
+				t.Fatalf("F-011: %s options.items.required = %v, want [id]", tm["name"], reqFields)
+			}
+		}
+	}
+
+	// 2. F-010: compact status exposes requested_host_commands on NEEDS_HOST_EVIDENCE.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "verify_status", "arguments": map[string]any{"audit_id": "aud_needs_host_compact"}},
+	})
+	var respHost types.AuditResponse
+	if err := json.Unmarshal([]byte(extractMCPText(t, recv())), &respHost); err != nil {
+		t.Fatalf("unmarshal compact host cmds: %v", err)
+	}
+	if respHost.CompactSummary == nil || len(respHost.CompactSummary.RequestedHostCommands) != 1 || respHost.CompactSummary.RequestedHostCommands[0] != "go test ./... -race" {
+		t.Fatalf("F-010: compact verify_status missing requested_host_commands: %+v", respHost.CompactSummary)
+	}
+
+	// 3. F-010: compact status exposes option_evaluation on option_selection PASS.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "verify_status", "arguments": map[string]any{"audit_id": "aud_opt_compact"}},
+	})
+	var respOpt types.AuditResponse
+	if err := json.Unmarshal([]byte(extractMCPText(t, recv())), &respOpt); err != nil {
+		t.Fatalf("unmarshal compact option_eval: %v", err)
+	}
+	if respOpt.CompactSummary == nil || respOpt.CompactSummary.OptionEvaluation == nil || respOpt.CompactSummary.OptionEvaluation.RecommendedOption != "A" {
+		t.Fatalf("F-010: compact verify_status missing option_evaluation: %+v", respOpt.CompactSummary)
+	}
+
+	// 4. F-012: verify_models with empty host_family and allow_same_family=false MUST mark eligible=false!
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": "verify_models", "arguments": map[string]any{}},
+	})
+	var respModels types.ModelsResponse
+	if err := json.Unmarshal([]byte(extractMCPText(t, recv())), &respModels); err != nil {
+		t.Fatalf("unmarshal verify_models: %v", err)
+	}
+	if respModels.HostFamily != "" {
+		t.Fatalf("expected empty HostFamily, got %q", respModels.HostFamily)
+	}
+	for _, m := range respModels.Models {
+		if m.Eligible {
+			t.Fatalf("F-012: model %s must NOT be marked eligible=true when host_family is empty and allow_same_family=false", m.Alias)
+		}
+	}
+}

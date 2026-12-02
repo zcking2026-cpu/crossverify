@@ -483,3 +483,127 @@ func TestCLIApproveRequiresTTYAndUnlocksWorkspace(t *testing.T) {
 		t.Fatalf("expected status to print Human Approval and minimal_fix, got code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }
+
+type hookBeforeReadReader struct {
+	before func()
+	fired  bool
+	r      *strings.Reader
+}
+
+func (h *hookBeforeReadReader) Read(p []byte) (int, error) {
+	if !h.fired && h.before != nil {
+		h.fired = true
+		h.before()
+	}
+	return h.r.Read(p)
+}
+
+func TestCLIApproveConcurrencyGitUnavailableAndDoctorEligibility(t *testing.T) {
+	prevHook := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevHook })
+
+	sessDir := t.TempDir()
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// 1. F-007: Concurrent reverify update during interactive prompt MUST abort approval without overwriting!
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "t@e.com")
+	runGit("config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o600)
+	runGit("add", "app.go")
+	runGit("commit", "-m", "init")
+
+	t0 := time.Now().UTC().Truncate(time.Second)
+	const concID = "aud_approve_concurrent"
+	_ = store.Save(&types.Session{
+		AuditID:       concID,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repo,
+		TotalRounds:   1,
+		LatestVerdict: types.VerdictEscalate,
+		UpdatedAt:     t0,
+		Reviewers:     map[string]*types.ReviewerState{},
+	})
+
+	mutatingReader := &hookBeforeReadReader{
+		r: strings.NewReader("APPROVE\n"),
+		before: func() {
+			s, _ := store.Load(concID)
+			s.TotalRounds = 2
+			s.UpdatedAt = t0.Add(5 * time.Second)
+			_ = store.Save(s)
+		},
+	}
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"approve", "--id", concID, "--reason", "accepted"}, mutatingReader, &out, &errOut)
+	if code == 0 || !strings.Contains(errOut.String(), "changed while awaiting confirmation") {
+		t.Fatalf("F-007: concurrent session update during approve must fail, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	reloaded, _ := store.Load(concID)
+	if reloaded.TotalRounds != 2 || reloaded.HumanApproval != nil {
+		t.Fatalf("F-007: aborted approve must preserve newer round 2 and write no approval, got rounds=%d approval=%+v", reloaded.TotalRounds, reloaded.HumanApproval)
+	}
+
+	// 2. F-008: Non-Git workspace MUST fail approve with non-zero exit (never print fake "Approved")!
+	nonGitDir := t.TempDir()
+	const nonGitID = "aud_approve_nongit"
+	_ = store.Save(&types.Session{
+		AuditID:       nonGitID,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: nonGitDir,
+		LatestVerdict: types.VerdictEscalate,
+		UpdatedAt:     t0,
+		Reviewers:     map[string]*types.ReviewerState{},
+	})
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"approve", "--id", nonGitID, "--reason", "accepted"}, strings.NewReader("APPROVE\n"), &out, &errOut)
+	if code == 0 || strings.Contains(out.String(), "Approved audit") || !strings.Contains(errOut.String(), "Git workspace snapshot is unavailable") {
+		t.Fatalf("F-008: approve in non-Git workspace must fail closed, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// 3. F-012: doctor fails on empty models and when no online cross-family model exists for known host family!
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []any{map[string]any{"id": "codex/gpt-5.4"}},
+		})
+	}))
+	defer mock.Close()
+
+	base := t.TempDir()
+	emptyCfg := filepath.Join(base, "empty.yaml")
+	_ = os.WriteFile(emptyCfg, []byte("magpie:\n  base_url: "+mock.URL+"/v1\n  api_key: magpie\nmodels: []\n"), 0o600)
+	t.Setenv("CROSSVERIFY_CONFIG", emptyCfg)
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatalf("F-012: doctor with empty models must return non-zero, got 0 out=%q", out.String())
+	}
+
+	sameFamCfg := filepath.Join(base, "same.yaml")
+	_ = os.WriteFile(sameFamCfg, []byte("magpie:\n  base_url: "+mock.URL+"/v1\n  api_key: magpie\nmodels:\n  - alias: codex-gpt\n    family: openai\n    engine: magpie-api\n    model: codex/gpt-5.4\n"), 0o600)
+	t.Setenv("CROSSVERIFY_CONFIG", sameFamCfg)
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "openai")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "cross-family") {
+		t.Fatalf("F-012: doctor with only same-family online model must fail citing cross-family, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}

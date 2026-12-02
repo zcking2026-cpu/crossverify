@@ -167,13 +167,211 @@ func currentGitBranchWithOptions(dir string, opts sandbox.GitRunOptions) string 
 }
 
 type commitTarget struct {
-	action           string // "commit" | "push" | "merge"
+	action           string   // "commit" | "push" | "merge"
 	workDir          string
 	gitDir           string
 	workTree         string
 	indexFile        string
-	branchHint       string // set if an earlier segment in the same command checked out a branch
+	branchHint       string   // set if an earlier segment in the same repo checked out a branch
 	partialPathspecs bool
+	skipHook         bool     // F-006: CROSSVERIFY_SKIP_HOOK=1 scoped to this specific command segment
+	targetRefs       []string // F-001/F-002: explicit push source refs or merge source refs
+	pushDeleteOnly   bool     // F-001: true when push only deletes remote refs (no commit pushed)
+}
+
+func branchHintRepoKey(segDir, explicitGitDir string) string {
+	k := segDir
+	if explicitGitDir != "" {
+		k = resolveDirStep(segDir, explicitGitDir)
+	}
+	if k == "" {
+		return ""
+	}
+	k = filepath.Clean(k)
+	if runtime.GOOS == "windows" {
+		k = strings.ToLower(k)
+	}
+	return k
+}
+
+func copyStringMap(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// parsePushSourceRefs extracts explicit source refspecs from `git push` arguments (F-001).
+// Returns deleteOnly=true when the push only deletes remote refs (e.g. `--delete` or `:branch`).
+func parsePushSourceRefs(args []string) (refs []string, deleteOnly bool) {
+	takesNext := func(f string) bool {
+		switch f {
+		case "-o", "--push-option", "--repo", "--receive-pack", "--exec", "--upload-pack":
+			return true
+		}
+		return false
+	}
+	isDelete := false
+	var pos []string
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		tok := strings.Trim(args[i], `"'`)
+		if afterDash {
+			pos = append(pos, tok)
+			continue
+		}
+		if tok == "--" {
+			afterDash = true
+			continue
+		}
+		if tok == "-d" || tok == "--delete" {
+			isDelete = true
+			continue
+		}
+		if takesNext(tok) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		pos = append(pos, tok)
+	}
+	if isDelete {
+		return nil, true
+	}
+	if len(pos) < 2 {
+		return nil, false
+	}
+	// pos[0] is the remote name/URL; pos[1:] are refspecs.
+	for _, spec := range pos[1:] {
+		src := spec
+		if colon := strings.IndexByte(spec, ':'); colon >= 0 {
+			src = spec[:colon]
+		}
+		src = strings.TrimPrefix(src, "+")
+		if src == "" {
+			continue
+		}
+		refs = append(refs, src)
+	}
+	if len(refs) == 0 {
+		return nil, true
+	}
+	return refs, false
+}
+
+// parseMergeSourceRefs extracts source branch/commit refs from `git merge` arguments (F-002).
+func parseMergeSourceRefs(args []string) []string {
+	takesNext := func(f string) bool {
+		switch f {
+		case "-s", "--strategy", "-X", "--strategy-option", "-m", "-F", "--file", "--cleanup", "--into-name":
+			return true
+		}
+		return false
+	}
+	var refs []string
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		tok := strings.Trim(args[i], `"'`)
+		if afterDash {
+			refs = append(refs, tok)
+			continue
+		}
+		if tok == "--" {
+			afterDash = true
+			continue
+		}
+		if takesNext(tok) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		refs = append(refs, tok)
+	}
+	return refs
+}
+
+func isSkipHookEnvKey(key string) bool {
+	k := key
+	if strings.HasPrefix(strings.ToLower(k), "$env:") {
+		k = k[len("$env:"):]
+	} else if strings.HasPrefix(strings.ToLower(k), "env:") {
+		k = k[len("env:"):]
+	}
+	return strings.EqualFold(k, "CROSSVERIFY_SKIP_HOOK")
+}
+
+// parseStandaloneSkipEnvUpdate detects standalone shell assignments/unsets for CROSSVERIFY_SKIP_HOOK
+// (e.g. `$env:CROSSVERIFY_SKIP_HOOK=1`, `export CROSSVERIFY_SKIP_HOOK=1`, `unset CROSSVERIFY_SKIP_HOOK`,
+// `set CROSSVERIFY_SKIP_HOOK=1`, `Set-Item Env:CROSSVERIFY_SKIP_HOOK 1`) affecting subsequent segments (F-006).
+func parseStandaloneSkipEnvUpdate(seg string) (val bool, matched bool) {
+	trimmed := strings.TrimSpace(seg)
+	if trimmed == "" {
+		return false, false
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "$env:") {
+		if eq := strings.IndexByte(trimmed, '='); eq > len("$env:") {
+			if isSkipHookEnvKey(strings.TrimSpace(trimmed[:eq])) {
+				return unwrapEnvAssignmentValue(trimmed[eq+1:]) == "1", true
+			}
+		}
+	}
+	tokens := tokenizeSegment(trimmed)
+	if len(tokens) == 0 {
+		return false, false
+	}
+	cmd := strings.ToLower(tokens[0])
+	switch cmd {
+	case "export":
+		for _, tok := range tokens[1:] {
+			if eq := strings.IndexByte(tok, '='); eq > 0 && isSkipHookEnvKey(tok[:eq]) {
+				return unwrapEnvAssignmentValue(tok[eq+1:]) == "1", true
+			}
+		}
+	case "unset":
+		for _, tok := range tokens[1:] {
+			if isSkipHookEnvKey(tok) {
+				return false, true
+			}
+		}
+	case "set":
+		if len(tokens) >= 2 {
+			if eq := strings.IndexByte(tokens[1], '='); eq > 0 && isSkipHookEnvKey(tokens[1][:eq]) {
+				return unwrapEnvAssignmentValue(tokens[1][eq+1:]) == "1", true
+			}
+		}
+	case "set-item":
+		if len(tokens) >= 3 && isSkipHookEnvKey(tokens[1]) {
+			return unwrapEnvAssignmentValue(tokens[2]) == "1", true
+		}
+	case "remove-item", "del", "rm":
+		if len(tokens) >= 2 && isSkipHookEnvKey(tokens[1]) {
+			return false, true
+		}
+	}
+	// Standalone `KEY=VAL` assignment with no command following.
+	allAssign := true
+	foundSkip := false
+	skipVal := false
+	for _, tok := range tokens {
+		eq := strings.IndexByte(tok, '=')
+		if eq <= 0 || !isEnvAssignKey(tok[:eq]) {
+			allAssign = false
+			break
+		}
+		if isSkipHookEnvKey(tok[:eq]) {
+			foundSkip = true
+			skipVal = unwrapEnvAssignmentValue(tok[eq+1:]) == "1"
+		}
+	}
+	if allAssign && foundSkip {
+		return skipVal, true
+	}
+	return false, false
 }
 
 // hasPartialCommitArgs reports whether arguments following `git commit` narrow the commit
@@ -373,17 +571,19 @@ func parseStandaloneGitEnvAssigns(seg string) ([]gitEnvUpdate, bool) {
 // `--git-dir`/`--work-tree`, and active `GIT_INDEX_FILE` overrides.
 func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 	type shellFrame struct {
-		dir        string
-		indexVal   string
-		gitDir     string
-		workTree   string
-		branchHint string
+		dir         string
+		indexVal    string
+		gitDir      string
+		workTree    string
+		branchHints map[string]string
+		skipHook    bool
 	}
 	curDir := baseDir
 	sessionIndex := os.Getenv("GIT_INDEX_FILE")
 	sessionGitDir := os.Getenv("GIT_DIR")
 	sessionWorkTree := os.Getenv("GIT_WORK_TREE")
-	sessionBranchHint := ""
+	sessionBranchHints := map[string]string{}
+	sessionSkip := strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1"
 	var dirStack []string
 	var subshellStack []shellFrame
 	var targets []commitTarget
@@ -408,11 +608,12 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 		// Track simple subshell grouping `(cd other && git commit) && git commit`.
 		for strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
 			subshellStack = append(subshellStack, shellFrame{
-				dir:        curDir,
-				indexVal:   sessionIndex,
-				gitDir:     sessionGitDir,
-				workTree:   sessionWorkTree,
-				branchHint: sessionBranchHint,
+				dir:         curDir,
+				indexVal:    sessionIndex,
+				gitDir:      sessionGitDir,
+				workTree:    sessionWorkTree,
+				branchHints: copyStringMap(sessionBranchHints),
+				skipHook:    sessionSkip,
 			})
 			workSeg = strings.TrimSpace(workSeg[1:])
 		}
@@ -437,14 +638,23 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 				sessionIndex = top.indexVal
 				sessionGitDir = top.gitDir
 				sessionWorkTree = top.workTree
-				sessionBranchHint = top.branchHint
+				sessionBranchHints = top.branchHints
+				sessionSkip = top.skipHook
 			}
 		}
 
+		handledStandalone := false
 		if updates, ok := parseStandaloneGitEnvAssigns(workSeg); ok {
 			for _, u := range updates {
 				applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, u.name, u.val)
 			}
+			handledStandalone = true
+		}
+		if skipVal, ok := parseStandaloneSkipEnvUpdate(workSeg); ok {
+			sessionSkip = skipVal
+			handledStandalone = true
+		}
+		if handledStandalone {
 			popSubshells()
 			continue
 		}
@@ -498,6 +708,7 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 		segIndex := sessionIndex
 		segGitDir := sessionGitDir
 		segWorkTree := sessionWorkTree
+		segSkip := sessionSkip
 		i := 0
 		// Scan leading `env` and KEY=VAL env assignments (Unix) or $env:KEY=VAL (PowerShell).
 		for i < len(tokens) {
@@ -510,6 +721,7 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 						segIndex = ""
 						segGitDir = ""
 						segWorkTree = ""
+						segSkip = false
 						i++
 						continue
 					}
@@ -517,12 +729,19 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 						if canon := canonicalGitEnvKey(tokens[i+1]); canon != "" {
 							applyEnv(&segIndex, &segGitDir, &segWorkTree, canon, "")
 						}
+						if isSkipHookEnvKey(tokens[i+1]) {
+							segSkip = false
+						}
 						i += 2
 						continue
 					}
 					if strings.HasPrefix(et, "--unset=") {
-						if canon := canonicalGitEnvKey(et[len("--unset="):]); canon != "" {
+						key := et[len("--unset="):]
+						if canon := canonicalGitEnvKey(key); canon != "" {
 							applyEnv(&segIndex, &segGitDir, &segWorkTree, canon, "")
+						}
+						if isSkipHookEnvKey(key) {
+							segSkip = false
 						}
 						i++
 						continue
@@ -530,6 +749,9 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 					if eq := strings.IndexByte(et, '='); eq > 0 && !strings.HasPrefix(et, "-") {
 						if canon := canonicalGitEnvKey(et[:eq]); canon != "" {
 							applyEnv(&segIndex, &segGitDir, &segWorkTree, canon, et[eq+1:])
+						}
+						if isSkipHookEnvKey(et[:eq]) {
+							segSkip = unwrapEnvAssignmentValue(et[eq+1:]) == "1"
 						}
 						i++
 						continue
@@ -541,6 +763,9 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 			if eq := strings.IndexByte(tok, '='); eq > 0 && isEnvAssignKey(tok[:eq]) {
 				if canon := canonicalGitEnvKey(tok[:eq]); canon != "" {
 					applyEnv(&segIndex, &segGitDir, &segWorkTree, canon, tok[eq+1:])
+				}
+				if isSkipHookEnvKey(tok[:eq]) {
+					segSkip = unwrapEnvAssignmentValue(tok[eq+1:]) == "1"
 				}
 				i++
 				continue
@@ -605,7 +830,8 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 				continue
 			}
 			if strings.EqualFold(tok, "checkout") || strings.EqualFold(tok, "switch") {
-				// Track chained branch switches (e.g. `git checkout main && git merge feat`).
+				// Track per-repo chained branch switches (F-005: isolated by repo path so `-C other-repo` never leaks).
+				repoKey := branchHintRepoKey(segDir, explicitGitDir)
 				for j := i + 1; j < len(tokens); j++ {
 					arg := strings.Trim(tokens[j], `"'`)
 					if arg == "--" {
@@ -613,14 +839,14 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 					}
 					if arg == "-b" || arg == "-B" || arg == "-c" || arg == "-C" {
 						if j+1 < len(tokens) {
-							sessionBranchHint = strings.Trim(tokens[j+1], `"'`)
+							sessionBranchHints[repoKey] = strings.Trim(tokens[j+1], `"'`)
 						}
 						break
 					}
 					if strings.HasPrefix(arg, "-") {
 						continue
 					}
-					sessionBranchHint = arg
+					sessionBranchHints[repoKey] = arg
 					break
 				}
 				break
@@ -649,14 +875,25 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 				if explicitWorkTree != "" {
 					resolvedWorkTree = resolveDirStep(segDir, explicitWorkTree)
 				}
+				var targetRefs []string
+				pushDelOnly := false
+				if action == "push" {
+					targetRefs, pushDelOnly = parsePushSourceRefs(subArgs)
+				} else if action == "merge" {
+					targetRefs = parseMergeSourceRefs(subArgs)
+				}
+				repoKey := branchHintRepoKey(segDir, explicitGitDir)
 				targets = append(targets, commitTarget{
 					action:           action,
 					workDir:          segDir,
 					gitDir:           resolvedGitDir,
 					workTree:         resolvedWorkTree,
 					indexFile:        segIndex,
-					branchHint:       sessionBranchHint,
+					branchHint:       sessionBranchHints[repoKey],
 					partialPathspecs: action == "commit" && hasPartialCommitArgs(subArgs),
+					skipHook:         segSkip,
+					targetRefs:       targetRefs,
+					pushDeleteOnly:   pushDelOnly,
 				})
 				break
 			}
@@ -810,6 +1047,54 @@ func extractCommandLine(p *preToolPayload) (cmdLine string, isAntigravity bool) 
 	return cmdLine, isAntigravity
 }
 
+func extractWorkDirFromMap(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	for _, key := range []string{"workdir", "WorkingDirectory", "working_directory", "cwd", "Cwd"} {
+		if v, ok := m[key]; ok {
+			if s, okStr := v.(string); okStr && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func extractWorkDir(p *preToolPayload) string {
+	topDir := strings.TrimSpace(p.Cwd)
+	if topDir == "" && len(p.WorkspacePaths) > 0 {
+		topDir = strings.TrimSpace(p.WorkspacePaths[0])
+	}
+	if topDir == "" {
+		topDir, _ = os.Getwd()
+	}
+
+	// F-004: Prefer tool-level workdir/WorkingDirectory/cwd over top-level cwd/workspacePaths.
+	toolDir := ""
+	if p.ToolCall != nil {
+		toolDir = extractWorkDirFromMap(p.ToolCall.Args)
+	}
+	if toolDir == "" && p.ToolInput != nil {
+		toolDir = extractWorkDirFromMap(p.ToolInput)
+	}
+	if toolDir == "" && p.Arguments != nil {
+		switch a := p.Arguments.(type) {
+		case map[string]any:
+			toolDir = extractWorkDirFromMap(a)
+		case string:
+			var m map[string]any
+			if json.Unmarshal([]byte(a), &m) == nil {
+				toolDir = extractWorkDirFromMap(m)
+			}
+		}
+	}
+	if toolDir != "" {
+		return resolveDirStep(topDir, toolDir)
+	}
+	return topDir
+}
+
 // RunPreTool handles PreToolUse hook payloads from Antigravity, Codex, and Claude Code.
 func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) int {
 	raw, err := io.ReadAll(io.LimitReader(stdin, 2*1024*1024))
@@ -840,13 +1125,7 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 		return 0
 	}
 
-	baseDir := strings.TrimSpace(payload.Cwd)
-	if baseDir == "" && len(payload.WorkspacePaths) > 0 {
-		baseDir = strings.TrimSpace(payload.WorkspacePaths[0])
-	}
-	if baseDir == "" {
-		baseDir, _ = os.Getwd()
-	}
+	baseDir := extractWorkDir(&payload)
 
 	// Unconditionally block agents from self-approving via `crossverify approve` (human terminal only).
 	if isCrossVerifyApproveCommand(cmdLine) {
@@ -854,13 +1133,16 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 	}
 
 	targets := parseGitGateTargets(cmdLine, baseDir)
-	if len(targets) == 0 || hasSkipHatch(cmdLine) {
+	if len(targets) == 0 {
 		return reply(true, "")
 	}
 
 	strictMode := isStrictCommitGateMode()
 	now := time.Now().UTC()
 	for _, tgt := range targets {
+		if tgt.skipHook {
+			continue
+		}
 		activeIndex := resolveActiveGitIndexPath(tgt.indexFile, tgt.workDir)
 		branch := tgt.branchHint
 		if branch == "" {
@@ -869,13 +1151,13 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 				WorkTree: tgt.workTree,
 			})
 		}
-		// Default mode gates: (1) all `git push`, (2) direct `git commit` / `git merge` on `main`/`master`.
+		// Default mode gates: (1) all `git push` (except pure remote deletes), (2) direct `git commit` / `git merge` on `main`/`master`.
 		// Feature/WIP branches allow free local WIP commits unless strict mode is enabled via
 		// CROSSVERIFY_HOOK_MODE=strict (or CROSSVERIFY_STRICT_COMMIT_GATE=1).
 		gated := false
 		switch tgt.action {
 		case "push":
-			gated = true
+			gated = !tgt.pushDeleteOnly
 		case "commit":
 			gated = strictMode || isProtectedTrunkBranch(branch)
 		case "merge":
@@ -884,7 +1166,13 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 		if !gated {
 			continue
 		}
-		ok, reason := CheckWorkspacePassWithGitOptions(sessionsDir, tgt.workDir, now, tgt.gitDir, tgt.workTree, activeIndex)
+		var ok bool
+		var reason string
+		if tgt.action == "push" || tgt.action == "merge" {
+			ok, reason = CheckTargetRefsPassWithGitOptions(sessionsDir, tgt.workDir, now, tgt.gitDir, tgt.workTree, activeIndex, tgt.action, tgt.targetRefs)
+		} else {
+			ok, reason = CheckWorkspacePassWithGitOptions(sessionsDir, tgt.workDir, now, tgt.gitDir, tgt.workTree, activeIndex)
+		}
 		if !ok {
 			return reply(false, reason)
 		}
@@ -1140,6 +1428,339 @@ func CheckWorkspacePassWithGitOptions(sessionsDir, workDir string, now time.Time
 			best.AuditID, strings.Join(stale, ", "))
 	}
 
+	return true, ""
+}
+
+func gitResolveCommitSHA(repoRoot string, gitOpts sandbox.GitRunOptions, ref string) string {
+	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err != nil || code != 0 {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+func gitResolveTreeSHA(repoRoot string, gitOpts sandbox.GitRunOptions, commitOrRef string) string {
+	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "rev-parse", "--verify", "--quiet", commitOrRef+"^{tree}")
+	if err != nil || code != 0 {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+func gitCommitPathModeAndOID(repoRoot string, gitOpts sandbox.GitRunOptions, commitSHA, relSlash string) string {
+	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "ls-tree", "-z", commitSHA, "--", relSlash)
+	if err != nil || code != 0 || len(out) == 0 {
+		return ""
+	}
+	for _, rec := range bytes.Split([]byte(out), []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		tab := bytes.IndexByte(rec, '\t')
+		if tab <= 0 {
+			continue
+		}
+		if filepath.ToSlash(string(rec[tab+1:])) != relSlash {
+			continue
+		}
+		meta := strings.Fields(string(rec[:tab]))
+		if len(meta) >= 3 {
+			return meta[0] + ":" + meta[2]
+		}
+	}
+	return ""
+}
+
+// commitMatchesReviewedSnapshot verifies whether targetCommitSHA's exact Git tree matches
+// a verified code_delivery PASS or TTY human-approved snapshot (including seamlessly matching
+// the commit produced immediately after a pre_commit PASS without requiring re-audit) (F-003).
+func commitMatchesReviewedSnapshot(repoRoot string, gitOpts sandbox.GitRunOptions, sess *types.Session, targetCommitSHA string) bool {
+	if sess == nil || sess.VerifiedGitUnavailable || targetCommitSHA == "" {
+		return false
+	}
+	targetTree := gitResolveTreeSHA(repoRoot, gitOpts, targetCommitSHA)
+	if targetTree == "" {
+		return false
+	}
+
+	// Clean-tree reviewed snapshot (committed or clean pre_commit): match commit or tree directly.
+	if len(sess.VerifiedFileHashes) == 0 && len(sess.VerifiedDeletedFiles) == 0 {
+		if sess.VerifiedTreeSHA != "" {
+			return targetTree == sess.VerifiedTreeSHA
+		}
+		if sess.VerifiedHeadSHA != "" {
+			if targetCommitSHA == sess.VerifiedHeadSHA {
+				return true
+			}
+			if reviewedTree := gitResolveTreeSHA(repoRoot, gitOpts, sess.VerifiedHeadSHA); reviewedTree != "" && reviewedTree == targetTree {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Pre-commit dirty/staged reviewed snapshot: prove targetCommitSHA's tree equals
+	// applying VerifiedFileHashes (or VerifiedStagedFileHashes) + VerifiedDeletedFiles onto VerifiedHeadSHA.
+	if !sess.VerifiedFileHashesTracked {
+		return false
+	}
+	verifiedDeleted := map[string]bool{}
+	for _, p := range sess.VerifiedDeletedFiles {
+		if p != "" {
+			verifiedDeleted[filepath.ToSlash(p)] = true
+		}
+	}
+	matchesExpectedFile := func(path, actualSig string) bool {
+		if exp, ok := sess.VerifiedFileHashes[path]; ok && exp != "" && actualSig == exp {
+			return true
+		}
+		if expStaged, ok := sess.VerifiedStagedFileHashes[path]; ok && expStaged != "" && actualSig == expStaged {
+			return true
+		}
+		return false
+	}
+
+	matchedFiles := map[string]bool{}
+	matchedDeleted := map[string]bool{}
+	if sess.VerifiedHeadSHA == "" {
+		// Unborn root commit at review time: inspect full target tree via ls-tree.
+		out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "ls-tree", "-r", "-z", targetCommitSHA)
+		if err != nil || code != 0 {
+			return false
+		}
+		for _, rec := range bytes.Split([]byte(out), []byte{0}) {
+			if len(rec) == 0 {
+				continue
+			}
+			tab := bytes.IndexByte(rec, '\t')
+			if tab <= 0 {
+				return false
+			}
+			meta := strings.Fields(string(rec[:tab]))
+			if len(meta) < 3 {
+				return false
+			}
+			p := filepath.ToSlash(string(rec[tab+1:]))
+			if !matchesExpectedFile(p, meta[0]+":"+meta[2]) {
+				return false
+			}
+			matchedFiles[p] = true
+		}
+	} else {
+		out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "diff-tree", "-r", "--raw", "--no-renames", "-z", sess.VerifiedHeadSHA, targetCommitSHA)
+		if err != nil || code != 0 {
+			return false
+		}
+		parts := bytes.Split([]byte(out), []byte{0})
+		for i := 0; i+1 < len(parts); i += 2 {
+			if len(parts[i]) == 0 {
+				continue
+			}
+			meta := strings.Fields(strings.TrimPrefix(string(parts[i]), ":"))
+			if len(meta) < 5 {
+				return false
+			}
+			dstMode, dstOID, status := meta[1], meta[3], meta[4]
+			p := filepath.ToSlash(string(parts[i+1]))
+			if strings.HasPrefix(status, "D") {
+				if !verifiedDeleted[p] {
+					return false
+				}
+				matchedDeleted[p] = true
+			} else {
+				if !matchesExpectedFile(p, dstMode+":"+dstOID) {
+					return false
+				}
+				matchedFiles[p] = true
+			}
+		}
+	}
+
+	for p := range sess.VerifiedFileHashes {
+		if matchedFiles[p] {
+			continue
+		}
+		actualSig := gitCommitPathModeAndOID(repoRoot, gitOpts, targetCommitSHA, p)
+		if actualSig == "" || !matchesExpectedFile(p, actualSig) {
+			return false
+		}
+	}
+	for p := range verifiedDeleted {
+		if matchedDeleted[p] {
+			continue
+		}
+		if gitCommitPathModeAndOID(repoRoot, gitOpts, targetCommitSHA, p) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func collectRecentAuthorizedSessions(sessionsDir, normRepo, normSelectedGitDir string, now time.Time, maxAge time.Duration) []*types.Session {
+	entries, err := os.ReadDir(sessionsDir)
+	if err != nil {
+		return nil
+	}
+	var out []*types.Session
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(sessionsDir, ent.Name()))
+		if err != nil {
+			continue
+		}
+		var sess types.Session
+		if json.Unmarshal(raw, &sess) != nil {
+			continue
+		}
+		isPass := sess.Status == types.JobCompleted && sess.LatestVerdict == types.VerdictPass
+		isHumanApproved := sess.Status != types.JobRunning && sess.HumanApproval != nil &&
+			sess.HumanApproval.ApprovedByTTY && strings.TrimSpace(sess.HumanApproval.Reason) != ""
+		if !isPass && !isHumanApproved {
+			continue
+		}
+		if sess.AuditType != "" && sess.AuditType != types.AuditCodeDelivery {
+			continue
+		}
+		sessNorm, err := config.NormalizeWorkspacePath(sess.WorkspacePath)
+		if err != nil || !sameWorkspace(sessNorm, normRepo) {
+			continue
+		}
+		if normSelectedGitDir != "" {
+			sessGitDir := resolveGitDirWithOptions(sess.WorkspacePath, sandbox.GitRunOptions{})
+			sessGitNorm, gerr := config.NormalizeWorkspacePath(sessGitDir)
+			if gerr != nil || sessGitNorm == "" || !sameWorkspace(sessGitNorm, normSelectedGitDir) {
+				continue
+			}
+		}
+		authAt := sess.UpdatedAt
+		if isHumanApproved && sess.HumanApproval.ApprovedAt.After(authAt) {
+			authAt = sess.HumanApproval.ApprovedAt
+		}
+		if now.Sub(authAt) > maxAge {
+			continue
+		}
+		cp := sess
+		cp.UpdatedAt = authAt
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out
+}
+
+// CheckTargetRefsPassWithGitOptions verifies `git push` (F-001, F-003) and protected-branch
+// `git merge` (F-002) against the exact commit/tree being pushed or merged.
+func CheckTargetRefsPassWithGitOptions(sessionsDir, workDir string, now time.Time, gitDir, workTree, activeIndexFile, action string, targetRefs []string) (bool, string) {
+	discoveryDir := workDir
+	if discoveryDir == "" {
+		discoveryDir = workTree
+	}
+	gitOpts := sandbox.GitRunOptions{
+		IndexFile: activeIndexFile,
+		GitDir:    gitDir,
+		WorkTree:  workTree,
+	}
+	selectedGitDir := resolveGitDirWithOptions(discoveryDir, gitOpts)
+	if (gitDir != "" || workTree != "") && selectedGitDir == "" {
+		return false, fmt.Sprintf("CrossVerify %s gate: could not verify selected Git directory (git-dir=%q, work-tree=%q).", action, gitDir, workTree)
+	}
+	normSelectedGitDir := ""
+	if selectedGitDir != "" {
+		if ng, nerr := config.NormalizeWorkspacePath(selectedGitDir); nerr == nil {
+			normSelectedGitDir = ng
+		} else {
+			return false, fmt.Sprintf("CrossVerify %s gate: could not normalize selected Git directory %q.", action, selectedGitDir)
+		}
+	}
+	repoRoot := workTree
+	if repoRoot == "" {
+		if top := resolveGitRootWithOptions(discoveryDir, gitOpts); top != "" {
+			repoRoot = top
+		} else {
+			repoRoot = discoveryDir
+		}
+	}
+	if gitOpts.GitDir == "" && selectedGitDir != "" && gitOpts.WorkTree != "" {
+		gitOpts.GitDir = selectedGitDir
+	}
+	normRepo, err := config.NormalizeWorkspacePath(repoRoot)
+	if err != nil {
+		return true, ""
+	}
+
+	maxAge := maxAgeDuration()
+	authorized := collectRecentAuthorizedSessions(sessionsDir, normRepo, normSelectedGitDir, now, maxAge)
+	if len(authorized) == 0 {
+		return false, fmt.Sprintf("CrossVerify gate: no recent PASS audit or human terminal approval (within %dm) found for %s (git-dir=%s). Run crossverify (verify_start), have a human run `crossverify approve --id <audit_id> --reason \"...\"` in a terminal, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", int(maxAge.Minutes()), normRepo, normSelectedGitDir)
+	}
+
+	matchesAnySession := func(commitSHA string) bool {
+		for _, sess := range authorized {
+			if commitMatchesReviewedSnapshot(repoRoot, gitOpts, sess, commitSHA) {
+				return true
+			}
+		}
+		return false
+	}
+
+	curHead := gitCurrentHeadFullSHA(repoRoot, gitOpts)
+	if action == "push" {
+		refs := targetRefs
+		if len(refs) == 0 {
+			refs = []string{"HEAD"}
+		}
+		for _, ref := range refs {
+			commitSHA := gitResolveCommitSHA(repoRoot, gitOpts, ref)
+			if commitSHA == "" {
+				return false, fmt.Sprintf("CrossVerify push gate: could not resolve push ref %q to a local commit. Verify the target branch/ref with crossverify before pushing, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", ref)
+			}
+			if commitSHA == curHead {
+				statusOut, _, sCode, sErr := sandbox.RunHardenedGitWithOptions(context.Background(), repoRoot, gitOpts, nil, "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty")
+				if sErr == nil && sCode == 0 && strings.TrimSpace(statusOut) == "" {
+					if matchesAnySession(commitSHA) {
+						continue
+					}
+					return false, fmt.Sprintf("CrossVerify push gate: HEAD commit %s does not match any recent verified code_delivery PASS or human approval tree. Run crossverify (verify_start) before pushing, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", commitSHA[:min(12, len(commitSHA))])
+				}
+				// Working tree has staged/dirty changes: fall back to full workspace freshness check.
+				if ok, reason := CheckWorkspacePassWithGitOptions(sessionsDir, workDir, now, gitDir, workTree, activeIndexFile); !ok {
+					return false, reason
+				}
+				continue
+			}
+			// Explicit refspec pushing a different commit/branch: require exact PASS match for that commit!
+			if !matchesAnySession(commitSHA) {
+				return false, fmt.Sprintf("CrossVerify push gate: ref %q (%s) does not match any recent verified code_delivery PASS or human approval. Audit that branch/commit before pushing, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", ref, commitSHA[:min(12, len(commitSHA))])
+			}
+		}
+		return true, ""
+	}
+
+	// action == "merge" on protected trunk branch (`main`/`master`): verify every merged source ref!
+	refs := targetRefs
+	if len(refs) == 0 {
+		for _, fallbackRef := range []string{"@{u}", "FETCH_HEAD"} {
+			if gitResolveCommitSHA(repoRoot, gitOpts, fallbackRef) != "" {
+				refs = []string{fallbackRef}
+				break
+			}
+		}
+		if len(refs) == 0 {
+			return CheckWorkspacePassWithGitOptions(sessionsDir, workDir, now, gitDir, workTree, activeIndexFile)
+		}
+	}
+	for _, ref := range refs {
+		commitSHA := gitResolveCommitSHA(repoRoot, gitOpts, ref)
+		if commitSHA == "" {
+			return false, fmt.Sprintf("CrossVerify merge gate: could not resolve merge source ref %q to a commit. Verify the source branch with crossverify before merging into trunk, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", ref)
+		}
+		if !matchesAnySession(commitSHA) {
+			return false, fmt.Sprintf("CrossVerify merge gate: merge source ref %q (%s) has no matching recent code_delivery PASS or human approval. Audit the source branch before merging into trunk, or set CROSSVERIFY_SKIP_HOOK=1 if the user explicitly asked to skip.", ref, commitSHA[:min(12, len(commitSHA))])
+		}
+	}
 	return true, ""
 }
 

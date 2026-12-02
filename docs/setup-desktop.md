@@ -79,22 +79,32 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
      ```powershell
      $tmpRepo = Join-Path $env:TEMP ("cv_smoke_" + [guid]::NewGuid().ToString("N"))
      $tmpSess = Join-Path $env:TEMP ("cv_sess_" + [guid]::NewGuid().ToString("N"))
+     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
      New-Item -ItemType Directory -Force $tmpRepo, $tmpSess | Out-Null
-     git -C $tmpRepo init -q; git -C $tmpRepo config user.email t@e.com; git -C $tmpRepo config user.name T
-     "package main" | Set-Content (Join-Path $tmpRepo "app.go")
-     git -C $tmpRepo add app.go; git -C $tmpRepo commit -q -m init
-     $head = (git -C $tmpRepo rev-parse HEAD).Trim()
-     $now = (Get-Date).ToUniversalTime().ToString("o")
-     @{ audit_id="aud_opt"; status="completed"; audit_type="option_selection"; workspace_path=$tmpRepo; latest_verdict="PASS"; updated_at=$now; reviewers=@{} } | ConvertTo-Json | Set-Content (Join-Path $tmpSess "aud_opt.json")
-     $payload = @{ hookEventName="PreToolUse"; cwd=$tmpRepo; toolCall=@{ name="run_command"; args=@{ CommandLine='git commit -m "smoke"' } } } | ConvertTo-Json -Depth 5 -Compress
-     $env:CROSSVERIFY_SESSIONS_DIR = $tmpSess
-     $denyOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool   # MUST contain "decision":"deny"
-     @{ audit_id="aud_code"; status="completed"; audit_type="code_delivery"; workspace_path=$tmpRepo; latest_verdict="PASS"; verified_head_sha=$head; verified_file_hashes_tracked=$true; verified_file_hashes=@{}; verified_deleted_files_tracked=$true; verified_deleted_files=@(); updated_at=$now; reviewers=@{} } | ConvertTo-Json | Set-Content (Join-Path $tmpSess "aud_code.json")
-     $allowOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool  # MUST contain "decision":"allow"
-     Write-Host "option_selection_only=$denyOut`ncode_delivery=$allowOut"
-     Remove-Item Env:CROSSVERIFY_SESSIONS_DIR -ErrorAction SilentlyContinue
-     Remove-Item -Recurse -Force $tmpRepo, $tmpSess
+     try {
+       git -C $tmpRepo init -b main -q; git -C $tmpRepo config user.email t@e.com; git -C $tmpRepo config user.name T
+       [System.IO.File]::WriteAllText((Join-Path $tmpRepo "app.go"), "package main`n", $utf8NoBom)
+       git -C $tmpRepo add app.go; git -C $tmpRepo commit -q -m init
+       $head = (git -C $tmpRepo rev-parse HEAD).Trim()
+       $now = (Get-Date).ToUniversalTime().ToString("o")
+       $optJson = @{ audit_id="aud_opt"; status="completed"; audit_type="option_selection"; workspace_path=$tmpRepo; latest_verdict="PASS"; updated_at=$now; reviewers=@{} } | ConvertTo-Json -Compress
+       [System.IO.File]::WriteAllText((Join-Path $tmpSess "aud_opt.json"), $optJson, $utf8NoBom)
+       $payload = @{ hookEventName="PreToolUse"; cwd=$tmpRepo; toolCall=@{ name="run_command"; args=@{ CommandLine='git commit -m "smoke"' } } } | ConvertTo-Json -Depth 5 -Compress
+       $env:CROSSVERIFY_SESSIONS_DIR = $tmpSess
+       $denyOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool
+       if ($denyOut -notmatch '"decision":"deny"') { throw "Expected deny for option_selection-only PASS, got: $denyOut" }
+       $codeJson = @{ audit_id="aud_code"; status="completed"; audit_type="code_delivery"; workspace_path=$tmpRepo; latest_verdict="PASS"; verified_head_sha=$head; verified_file_hashes_tracked=$true; verified_file_hashes=@{}; verified_deleted_files_tracked=$true; verified_deleted_files=@(); updated_at=$now; reviewers=@{} } | ConvertTo-Json -Compress
+       [System.IO.File]::WriteAllText((Join-Path $tmpSess "aud_code.json"), $codeJson, $utf8NoBom)
+       $allowOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool
+       if ($allowOut -notmatch '"decision":"allow"') { throw "Expected allow for code_delivery PASS, got: $allowOut" }
+       Write-Host "Smoke assertions passed: option_selection_only=$denyOut | code_delivery=$allowOut"
+     } finally {
+       Remove-Item Env:CROSSVERIFY_SESSIONS_DIR -ErrorAction SilentlyContinue
+       Remove-Item -Recurse -Force $tmpRepo, $tmpSess -ErrorAction SilentlyContinue
+     }
      ```
+
+> **Note on custom `CROSSVERIFY_SESSIONS_DIR`:** If you customize the session store via `CROSSVERIFY_SESSIONS_DIR`, keep the exact same path configured consistently across the MCP server `env`, PreToolUse/Git hook environment, and any local terminal running `crossverify approve`. Otherwise hooks and `approve` will inspect a different directory than the MCP server.
 
 ### Rollback (Preserving Continuous Commit-Gate Isolation)
 If rolling back from v1.1+ to v1.0, remember that v1.0 commit hooks did **not** filter by `audit_type` — a one-time quarantine of existing sessions alone is **not** sufficient once desktop clients resume, because any newly created non-`code_delivery` `PASS` session (`option_selection`, `design_or_plan`, `general_artifact`) could still authorize a commit through a legacy v1.0 hook. Keep commit-gate protection active and audit-type-isolated across the **entire** rollback period:

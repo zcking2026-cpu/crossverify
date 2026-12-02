@@ -23,7 +23,7 @@ Use the `crossverify` MCP tools to get an independent, evidence-backed `PASS` / 
 5. **Anti-Bloat Pushback on Over-Engineered Edge Cases:** When a reviewer raises an out-of-scope or low-probability corner-case `HIGH` finding, FIRST rebut it in `author_response` using `THREAT_MODEL.md` (if present) and exact `file:line` facts to request downgrading to `MEDIUM`/`LOW` (non-blocking). **NEVER** add hundreds of lines of heavy defensive plumbing purely to chase a `PASS` on out-of-scope edge cases.
 6. **Cross-Audit Stop-Loss (2-Session Cap):** If the same batch of changes fails to converge across **2 consecutive audit sessions** due to derivative/edge-case findings, **MUST STOP proactively**, report total elapsed time, rounds spent, and remaining items, and ask the user to choose among:
    - **Narrow scope / defer edge cases**,
-   - **Human sign-off** in their own terminal via `crossverify approve --id <audit_id> --reason "..."` (agents must NEVER attempt to execute `crossverify approve`), or
+   - **Human sign-off / decision:** for `code_delivery` commit/push gate sign-off, the human runs `crossverify approve --id <audit_id> --reason "..."` in their own terminal (agents must NEVER execute `crossverify approve`); for `design_or_plan`, `option_selection`, or `general_artifact`, the human simply decides directly in chat without `crossverify approve`, or
    - **Explicitly authorize continuing** another audit.
    Never automatically steer the user into opening a 3rd audit.
 
@@ -44,5 +44,5 @@ Use the `crossverify` MCP tools to get an independent, evidence-backed `PASS` / 
     - **Step 3 — Unified Diff Review, Full Tests & Single Formal `verify_reverify`:**
       - After subagents finish, inspect the unified `git diff` yourself (catching shortcuts, fake fixes, or unintended bloat) and run the full project test suite.
       - Issue **one** formal `verify_reverify(audit_id, triage_only=false, author_response=..., artifact_text=..., options=..., host_command_outputs=...)` with fresh passing `host_command_outputs` to earn `PASS` (default `reverify_scope: "failing_only"` saves tokens; pass `reverify_scope: "all"` when shared behavior/assumptions changed in multi-model audits; `cold_start: true` resets conversation transcript while retaining the findings ledger).
-  - **`verdict: "ESCALATE"`:** Stop the loop immediately and present both sides' findings/recommendations, total elapsed time/rounds, and options (fix / narrow scope / human `crossverify approve`) clearly to the user.
+  - **`verdict: "ESCALATE"`:** Stop the loop immediately and present both sides' findings/recommendations, total elapsed time/rounds, and options clearly to the user (for `code_delivery`: fix / narrow scope / human terminal `crossverify approve`; for `design_or_plan`, `option_selection`, or `general_artifact`: direct user decision in chat).
   - **`verdict: "PASS"`:** Proceed to deliver / push / merge (or present side-by-side option recommendations for `option_selection`) with the verification summary and telemetry attached.
