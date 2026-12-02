@@ -1199,4 +1199,100 @@ func (s *Sandbox) ExecuteToolWithEvidence(ctx context.Context, name string, args
 	}
 }
 
+// ExtractDiffStagedDigests computes per-path SHA-256 digests for each staged diff
+// section actually delivered before any truncation splice in git_diff(base="staged") output.
+func ExtractDiffStagedDigests(deliveredDiff, workspaceRoot string) []types.StagedEvidenceDigest {
+	if strings.TrimSpace(deliveredDiff) == "" {
+		return nil
+	}
+	var out []types.StagedEvidenceDigest
+	seen := map[string]bool{}
+
+	secStart := -1
+	var secPathA, secPathB string
+	secOK := false
+
+	flushSection := func(secEnd int) {
+		if secStart < 0 || !secOK || secEnd <= secStart {
+			secStart = -1
+			secOK = false
+			secPathA = ""
+			secPathB = ""
+			return
+		}
+		secBytes := deliveredDiff[secStart:secEnd]
+		sum := sha256.Sum256([]byte(secBytes))
+		diffSHA := hex.EncodeToString(sum[:])
+
+		addDigest := func(raw string) {
+			if raw == "" || raw == "/dev/null" {
+				return
+			}
+			if workspaceRoot != "" {
+				if _, rel, _, err := pathutil.ResolveWorkspacePath(raw, workspaceRoot, false); err == nil && rel != "" {
+					raw = rel
+				}
+			}
+			raw = filepath.ToSlash(raw)
+			if raw == "" {
+				return
+			}
+			key := raw + "\x00" + diffSHA
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, types.StagedEvidenceDigest{
+					Path:       raw,
+					DiffSHA256: diffSHA,
+				})
+			}
+		}
+
+		addDigest(secPathB)
+		if secPathA != "" && secPathA != secPathB {
+			addDigest(secPathA)
+		}
+
+		secStart = -1
+		secOK = false
+		secPathA = ""
+		secPathB = ""
+	}
+
+	offset := 0
+	for offset < len(deliveredDiff) {
+		relNL := strings.IndexByte(deliveredDiff[offset:], '\n')
+		var lineEnd, nextOffset int
+		if relNL < 0 {
+			lineEnd = len(deliveredDiff)
+			nextOffset = len(deliveredDiff)
+		} else {
+			lineEnd = offset + relNL
+			nextOffset = lineEnd + 1
+		}
+		line := strings.TrimRight(deliveredDiff[offset:lineEnd], "\r")
+		if strings.HasPrefix(line, "... [truncated") {
+			flushSection(offset)
+			break
+		}
+		if line == "[sensitive file diff omitted]" {
+			flushSection(offset)
+			offset = nextOffset
+			continue
+		}
+		if strings.HasPrefix(line, "diff --git ") {
+			flushSection(offset)
+			pa, pb, ok := parseGitDiffHeaderPaths(line)
+			if ok {
+				secStart = offset
+				secPathA = pa
+				secPathB = pb
+				secOK = true
+			}
+		}
+		offset = nextOffset
+	}
+	flushSection(len(deliveredDiff))
+	return out
+}
+
 // End of Sandbox tool dispatchers.

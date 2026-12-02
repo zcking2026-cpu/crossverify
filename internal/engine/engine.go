@@ -62,17 +62,18 @@ type RoundRequest struct {
 }
 
 type RoundOutcome struct {
-	Eval              gate.EvalOutput
-	UsedModel         types.ModelConfig
-	Transcript        []byte
-	Dialect           string
-	TurnsUsed         int
-	ToolCalls         []types.ToolCallRecord
-	InspectedEvidence []types.FileEvidence
-	ExecutedCmds      []types.ExecutedCommandResult
-	Attempts          []types.AttemptTelemetry
-	Warnings          []string
-	DurationMs        int64
+	Eval                   gate.EvalOutput
+	UsedModel              types.ModelConfig
+	Transcript             []byte
+	Dialect                string
+	TurnsUsed              int
+	ToolCalls              []types.ToolCallRecord
+	InspectedEvidence      []types.FileEvidence
+	InspectedStagedDigests []types.StagedEvidenceDigest
+	ExecutedCmds           []types.ExecutedCommandResult
+	Attempts               []types.AttemptTelemetry
+	Warnings               []string
+	DurationMs             int64
 }
 
 // ReviewerEngine is the pluggable V1/V2 backend boundary (V1: magpie-api, V2: native-cli).

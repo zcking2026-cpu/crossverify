@@ -1,12 +1,43 @@
 package gate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 
 	"crossverify/internal/types"
 )
+
+// ReviewerProvenance captures a participating reviewer's policy version and evidence digest.
+type ReviewerProvenance struct {
+	Alias          string
+	PolicyVersion  string
+	EvidenceDigest string
+}
+
+// ComputeMultiModelEvidenceDigest returns a canonical SHA-256 hex digest over
+// participating reviewers' provenance records, sorted by alias.
+func ComputeMultiModelEvidenceDigest(provenances map[string]ReviewerProvenance) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, "crossverify:multi_model_provenance:v1\n")
+	keys := make([]string, 0, len(provenances))
+	for k := range provenances {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	writeIntLine(h, len(keys))
+	for _, k := range keys {
+		p := provenances[k]
+		writeLenStr(h, k)
+		writeLenStr(h, p.Alias)
+		writeLenStr(h, p.PolicyVersion)
+		writeLenStr(h, p.EvidenceDigest)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 func parseLocationRange(loc, workspaceRoot string) parsedLoc {
 	pl, ok := parseLocation(loc, workspaceRoot)

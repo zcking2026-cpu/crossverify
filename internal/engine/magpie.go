@@ -1038,6 +1038,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 	var toolCalls []types.ToolCallRecord
 	var inspectedEvs []types.FileEvidence
 	var inspectedStagedPaths []string
+	var inspectedStagedDigests []types.StagedEvidenceDigest
 	var executedCmds []types.ExecutedCommandResult
 	var candUsage types.TokenUsage
 	malformedRetries := 0
@@ -1435,6 +1436,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 						var gr sandbox.GitResult
 						if json.Unmarshal([]byte(resultText), &gr) == nil && gr.Available {
 							inspectedStagedPaths = append(inspectedStagedPaths, sandbox.ExtractDiffStagedPaths(gr.Output, req.Sandbox.Root())...)
+							inspectedStagedDigests = append(inspectedStagedDigests, sandbox.ExtractDiffStagedDigests(gr.Output, req.Sandbox.Root())...)
 						}
 					}
 				}
@@ -1514,6 +1516,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			WorkspaceDirtyFiles:       req.WorkspaceDirtyFiles,
 			FilteredStagedFiles:       req.FilteredStagedFiles,
 			InspectedStagedPaths:      inspectedStagedPaths,
+			InspectedStagedDigests:    inspectedStagedDigests,
 			CodeRevisionChanged:       req.CodeRevisionChanged,
 			SubmittedOptionIDs:        req.SubmittedOptionIDs,
 			BudgetExhausted:        budgetExhausted,
@@ -1562,17 +1565,18 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 		}
 
 		return RoundOutcome{
-			Eval:              evalOut,
-			UsedModel:         req.Target,
-			Transcript:        transcript,
-			Dialect:           dialect,
-			TurnsUsed:         turn,
-			ToolCalls:         toolCalls,
-			InspectedEvidence: inspectedEvs,
-			ExecutedCmds:      executedCmds,
-			Attempts:          []types.AttemptTelemetry{makeAttempt(true, nil)},
-			Warnings:          warnings,
-			DurationMs:        time.Since(candStart).Milliseconds(),
+			Eval:                   evalOut,
+			UsedModel:              req.Target,
+			Transcript:             transcript,
+			Dialect:                dialect,
+			TurnsUsed:              turn,
+			ToolCalls:              toolCalls,
+			InspectedEvidence:      inspectedEvs,
+			InspectedStagedDigests: inspectedStagedDigests,
+			ExecutedCmds:           executedCmds,
+			Attempts:               []types.AttemptTelemetry{makeAttempt(true, nil)},
+			Warnings:               warnings,
+			DurationMs:             time.Since(candStart).Milliseconds(),
 		}, nil
 	}
 
