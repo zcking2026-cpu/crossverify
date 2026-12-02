@@ -3941,3 +3941,112 @@ func TestRule2FailedPartialReadCitationNotReusableOnNextRound(t *testing.T) {
 		t.Fatalf("Round 3 should PASS after inspecting app.go:95-105 (with other.go:1 reused), got resp=%+v err=%v", r3, err)
 	}
 }
+
+func TestCompactSummarySuggestedFixGroupsAndDynamicNextAction(t *testing.T) {
+	// 1. Module grouping normalization checks
+	groupCases := []struct {
+		loc  string
+		want string
+	}{
+		{"packages/evolution/src/engine.ts:42", "packages/evolution"},
+		{"apps/cli/index.ts#L10-L20", "apps/cli"},
+		{"internal/hook/hook.go:100-120", "internal/hook"},
+		{"tests/e2e/smoke.spec.ts:5:3", "tests/e2e"},
+		{"src/index.ts:8", "src"},
+		{"inline: Trusted Harness Context", "inline"},
+		{"README.md:1", "root"},
+	}
+	for _, tc := range groupCases {
+		if got := findingModuleGroup(tc.loc); got != tc.want {
+			t.Fatalf("findingModuleGroup(%q) = %q, want %q", tc.loc, got, tc.want)
+		}
+	}
+
+	// 2. Single-module FAIL with <3 blockers: SuggestedFixGroups is nil and NextAction stays concise.
+	sessSingle := &types.Session{
+		AuditID:       "aud_single",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		LatestVerdict: types.VerdictFail,
+		LatestSingle: &types.RoundResult{
+			Verdict: types.VerdictFail,
+			Summary: "single module bug",
+			Findings: []types.Finding{
+				{ID: "F-001", Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/hook/hook.go:10", Summary: "bug 1"},
+				{ID: "F-002", Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/gate/gate.go:20", Summary: "non-blocking"},
+				{ID: "F-003", Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "apps/cli/main.ts:1", Summary: "already fixed"},
+			},
+		},
+	}
+	respSingle := buildAuditResponse(sessSingle)
+	csSingle := buildCompactAuditSummary(respSingle)
+	if len(csSingle.SuggestedFixGroups) != 0 {
+		t.Fatalf("single-module FAIL must omit suggested_fix_groups, got %+v", csSingle.SuggestedFixGroups)
+	}
+	if respSingle.NextAction != "fix findings or gather code-backed evidence, then call verify_reverify" {
+		t.Fatalf("single-module <3 blockers want default next_action, got %q", respSingle.NextAction)
+	}
+
+	// 3. Single-module FAIL with >=3 CRITICAL/HIGH blockers (OPEN/DISPUTED/REGRESSED):
+	//    SuggestedFixGroups stays nil, NextAction recommends 1 round of triage_only=true first.
+	sessSingleMany := &types.Session{
+		AuditID:       "aud_single_many",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		LatestVerdict: types.VerdictFail,
+		LatestSingle: &types.RoundResult{
+			Verdict: types.VerdictFail,
+			Summary: "many issues in one module",
+			Findings: []types.Finding{
+				{ID: "F-001", Severity: types.SeverityCritical, Status: types.StatusOpen, Location: "internal/hook/hook.go:10"},
+				{ID: "F-002", Severity: types.SeverityHigh, Status: types.StatusDisputed, Location: "internal/hook/hook.go:55"},
+				{ID: "F-003", Severity: types.SeverityHigh, Status: types.StatusRegressed, Location: "internal/hook/extra.go:8"},
+			},
+		},
+	}
+	respSingleMany := buildAuditResponse(sessSingleMany)
+	csSingleMany := buildCompactAuditSummary(respSingleMany)
+	if len(csSingleMany.SuggestedFixGroups) != 0 {
+		t.Fatalf("single-module 3+ blockers must still omit suggested_fix_groups, got %+v", csSingleMany.SuggestedFixGroups)
+	}
+	if !strings.Contains(respSingleMany.NextAction, "triage_only=true") {
+		t.Fatalf("single-module 3+ blockers should suggest triage_only=true in next_action, got %q", respSingleMany.NextAction)
+	}
+	if csSingleMany.SeverityCounts["CRITICAL"] != 1 || csSingleMany.SeverityCounts["HIGH"] != 2 {
+		t.Fatalf("expected REGRESSED finding counted in SeverityCounts, got %+v", csSingleMany.SeverityCounts)
+	}
+
+	// 4. Multi-module FAIL (>=2 disjoint groups): populates SuggestedFixGroups and dynamic parallel dispatch NextAction.
+	sessMulti := &types.Session{
+		AuditID:       "aud_multi",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		LatestVerdict: types.VerdictFail,
+		LatestSingle: &types.RoundResult{
+			Verdict: types.VerdictFail,
+			Summary: "multiple module issues",
+			Findings: []types.Finding{
+				{ID: "F-001", Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "packages/evolution/src/a.ts:12"},
+				{ID: "F-002", Severity: types.SeverityCritical, Status: types.StatusRegressed, Location: "packages/evolution/src/b.ts:88"},
+				{ID: "F-003", Severity: types.SeverityHigh, Status: types.StatusDisputed, Location: "apps/cli/index.ts:40"},
+				{ID: "F-004", Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline: Trusted Harness Context"},
+				{ID: "F-005", Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "tests/e2e/done.ts:1"},
+				{ID: "F-006", Severity: types.SeverityLow, Status: types.StatusOpen, Location: "docs/readme.md:3"},
+			},
+		},
+	}
+	respMulti := buildAuditResponse(sessMulti)
+	csMulti := buildCompactAuditSummary(respMulti)
+	wantNext := "triage findings first (use verify_reverify with triage_only=true for disputed/large items), dispatch disjoint module groups to parallel subagents with complexity-matched model tiers, then review unified diff, run full tests, and call verify_reverify"
+	if respMulti.NextAction != wantNext {
+		t.Fatalf("multi-module FAIL next_action mismatch:\ngot:  %q\nwant: %q", respMulti.NextAction, wantNext)
+	}
+	if len(csMulti.SuggestedFixGroups) != 3 {
+		t.Fatalf("expected 3 suggested_fix_groups (packages/evolution, apps/cli, inline), got %+v", csMulti.SuggestedFixGroups)
+	}
+	if strings.Join(csMulti.SuggestedFixGroups["packages/evolution"], ",") != "F-001,F-002" ||
+		strings.Join(csMulti.SuggestedFixGroups["apps/cli"], ",") != "F-003" ||
+		strings.Join(csMulti.SuggestedFixGroups["inline"], ",") != "F-004" {
+		t.Fatalf("unexpected suggested_fix_groups contents: %+v", csMulti.SuggestedFixGroups)
+	}
+}

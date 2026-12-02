@@ -2480,6 +2480,118 @@ func (s *Service) GetStatusWithDetail(ctx context.Context, auditID string, waitS
 	return resp, nil
 }
 
+func isUnresolvedFindingStatus(st types.FindingStatus) bool {
+	return st == types.StatusOpen || st == types.StatusDisputed || st == types.StatusRegressed
+}
+
+func findingModuleGroup(loc string) string {
+	s := strings.TrimSpace(loc)
+	if s == "" {
+		return "root"
+	}
+	lower := strings.ToLower(s)
+	if lower == "inline" || strings.HasPrefix(lower, "inline:") {
+		return "inline"
+	}
+	// Take the leading path token before any comma/whitespace prose.
+	if idx := strings.IndexAny(s, " \t\r\n,"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.Trim(s, "`'\"")
+	if idx := strings.Index(s, "#"); idx >= 0 {
+		s = s[:idx]
+	}
+	// Strip trailing :line / :start-end / :line:col suffixes while preserving Windows drive letters if any.
+	for {
+		colon := strings.LastIndex(s, ":")
+		if colon <= 1 {
+			break
+		}
+		tail := s[colon+1:]
+		allLineChars := len(tail) > 0
+		for i := 0; i < len(tail); i++ {
+			ch := tail[i]
+			if (ch < '0' || ch > '9') && ch != '-' {
+				allLineChars = false
+				break
+			}
+		}
+		if !allLineChars {
+			break
+		}
+		s = s[:colon]
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	isDirHint := strings.HasSuffix(s, "/")
+	s = strings.TrimLeft(s, "/")
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
+	}
+	s = strings.TrimSuffix(s, "/")
+	if s == "" || s == "." {
+		return "root"
+	}
+	dir := s
+	if !isDirHint {
+		dir = filepath.ToSlash(filepath.Dir(s))
+	}
+	if dir == "" || dir == "." || dir == "/" {
+		return "root"
+	}
+	parts := strings.Split(dir, "/")
+	if len(parts) >= 2 {
+		return parts[0] + "/" + parts[1]
+	}
+	return parts[0]
+}
+
+func summarizeUnresolvedBlockers(report *types.RoundResult, multi *types.SynthesizedReport, reviewers []string) (int, map[string][]string) {
+	blockingCount := 0
+	rawGroups := map[string][]string{}
+	seenInGroup := map[string]map[string]bool{}
+	record := func(prefix string, f types.Finding) {
+		if !isUnresolvedFindingStatus(f.Status) {
+			return
+		}
+		if f.Severity != types.SeverityCritical && f.Severity != types.SeverityHigh {
+			return
+		}
+		blockingCount++
+		grp := findingModuleGroup(f.Location)
+		id := strings.TrimSpace(f.ID)
+		if prefix != "" {
+			id = prefix + id
+		}
+		if id == "" {
+			id = "(unnamed)"
+		}
+		if seenInGroup[grp] == nil {
+			seenInGroup[grp] = map[string]bool{}
+		}
+		if !seenInGroup[grp][id] {
+			seenInGroup[grp][id] = true
+			rawGroups[grp] = append(rawGroups[grp], id)
+		}
+	}
+	if report != nil {
+		for _, f := range report.Findings {
+			record("", f)
+		}
+	} else if multi != nil {
+		for _, alias := range reviewers {
+			if mr := multi.PerModelResults[alias]; mr != nil {
+				for _, f := range mr.Findings {
+					record(alias+":", f)
+				}
+			}
+		}
+	}
+	if len(rawGroups) < 2 {
+		return blockingCount, nil
+	}
+	return blockingCount, rawGroups
+}
+
 func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSummary {
 	if resp == nil {
 		return nil
@@ -2498,7 +2610,7 @@ func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSumm
 	summary := ""
 
 	addFinding := func(prefix string, f types.Finding) {
-		if f.Status != types.StatusOpen && f.Status != types.StatusDisputed {
+		if !isUnresolvedFindingStatus(f.Status) {
 			return
 		}
 		sev := strings.ToUpper(strings.TrimSpace(string(f.Severity)))
@@ -2567,10 +2679,16 @@ func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSumm
 		summary = strings.Join(parts, ", ")
 	}
 
+	var fixGroups map[string][]string
+	if resp.Status == types.JobCompleted && resp.Verdict == types.VerdictFail {
+		_, fixGroups = summarizeUnresolvedBlockers(resp.Report, resp.MultiModelReport, resp.Reviewers)
+	}
+
 	return &types.CompactAuditSummary{
 		Summary:                   summary,
 		SeverityCounts:            counts,
 		BlockingSummaries:         blockers,
+		SuggestedFixGroups:        fixGroups,
 		RequestedHostCommands:     requestedHostCmds,
 		OptionEvaluation:          optionEval,
 		PerModelOptionEvaluations: perModelOptEvals,
@@ -2769,7 +2887,14 @@ func buildAuditResponse(sess *types.Session) *types.AuditResponse {
 			if sess.LastRoundTriageOnly {
 				resp.NextAction = "triage alignment complete: implement the agreed minimal fixes, run verification tests, then call formal verify_reverify (triage_only=false) with fresh host_command_outputs to obtain PASS"
 			} else {
-				resp.NextAction = "fix findings or gather code-backed evidence, then call verify_reverify"
+				blockingCount, fixGroups := summarizeUnresolvedBlockers(sess.LatestSingle, sess.LatestReport, sess.ReviewerOrder)
+				if len(fixGroups) >= 2 {
+					resp.NextAction = "triage findings first (use verify_reverify with triage_only=true for disputed/large items), dispatch disjoint module groups to parallel subagents with complexity-matched model tiers, then review unified diff, run full tests, and call verify_reverify"
+				} else if blockingCount >= 3 {
+					resp.NextAction = "3+ blocking findings detected: evaluate using 1 round of verify_reverify with triage_only=true to align on downgrades and minimal_fix before coding, then implement minimal fixes, run tests, and call verify_reverify"
+				} else {
+					resp.NextAction = "fix findings or gather code-backed evidence, then call verify_reverify"
+				}
 			}
 		case types.VerdictEscalate:
 			resp.NextAction = "stop and present both sides' evidence to the human for a decision"

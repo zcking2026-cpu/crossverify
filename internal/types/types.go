@@ -436,6 +436,7 @@ type CompactAuditSummary struct {
 	Summary                   string                       `json:"summary,omitempty"`
 	SeverityCounts            map[string]int               `json:"severity_counts,omitempty"`
 	BlockingSummaries         []string                     `json:"blocking_summaries,omitempty"`
+	SuggestedFixGroups        map[string][]string          `json:"suggested_fix_groups,omitempty"`
 	RequestedHostCommands     []string                     `json:"requested_host_commands,omitempty"`
 	OptionEvaluation          *OptionEvaluation            `json:"option_evaluation,omitempty"`
 	PerModelOptionEvaluations map[string]*OptionEvaluation `json:"per_model_option_evaluations,omitempty"`
