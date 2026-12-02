@@ -1642,6 +1642,15 @@ func TestHookShellGitConfigEnvVarsAffectPushResolution(t *testing.T) {
 	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `unset GIT_CONFIG_GLOBAL && git push`); dec != "allow" {
 		t.Fatalf("expected `unset GIT_CONFIG_GLOBAL && git push` to ALLOW reviewed main, got %s", raw)
 	}
+	// Differing-case set/unset in same chain must resolve deterministically by last-write-wins.
+	unsetAfterLowerSet := fmt.Sprintf(`export git_config_global="%s" && unset GIT_CONFIG_GLOBAL && git push`, slashCustom)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, unsetAfterLowerSet); dec != "allow" {
+		t.Fatalf("expected %q to ALLOW reviewed main deterministically, got %s", unsetAfterLowerSet, raw)
+	}
+	lowerSetAfterUnset := fmt.Sprintf(`unset GIT_CONFIG_GLOBAL && export git_config_global="%s" && git push`, slashCustom)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, lowerSetAfterUnset); dec != "deny" {
+		t.Fatalf("expected %q to DENY deterministically, got %s", lowerSetAfterUnset, raw)
+	}
 }
 
 // Fix Round 3 Test 3 (F-003): Subdirectory and subshell detach share per-worktree Git directory key.
@@ -1665,10 +1674,15 @@ func TestHookSubdirAndSubshellDetachShareGitDirKey(t *testing.T) {
 		`(cd sub && git checkout --detach HEAD) && git commit -m "sneaky"`,
 		`git -C sub switch -d HEAD && git commit -m "sneaky"`,
 		`cd missing_dir && git checkout --detach HEAD && cd .. && git commit -m "sneaky"`,
+		`git checkout wip/feat && (cd missing_dir; git checkout --detach HEAD) && git commit -m "sneaky"`,
+		`git checkout wip/feat && GIT_DIR=$DYN git checkout --detach HEAD && git commit -m "sneaky"`,
 	} {
 		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
 			t.Fatalf("expected subdir/subshell detach %q to DENY in default mode, got %s", cmdLine, raw)
 		}
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git checkout wip/feat && GIT_DIR=$DYN git checkout --detach HEAD && git checkout wip/feat && git commit -m "ok on wip/feat"`); dec != "allow" {
+		t.Fatalf("expected subsequent resolved explicit branch checkout to re-establish wip/feat hint, got %s", raw)
 	}
 
 	// Separate linked worktree on its own branch must NOT taint main repo's wip/feat!

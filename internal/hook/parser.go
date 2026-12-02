@@ -453,7 +453,7 @@ func scanLeadingEnvAndCallWithEnv(
 					continue
 				}
 				if (et == "-u" || et == "--unset") && i+1 < len(tokens) {
-					key := stripEnvPrefix(tokens[i+1])
+					key := canonicalTrackedEnvKey(tokens[i+1])
 					if canon := canonicalGitEnvKey(key); canon != "" {
 						applyEnv(canon, "")
 					}
@@ -467,7 +467,7 @@ func scanLeadingEnvAndCallWithEnv(
 					continue
 				}
 				if strings.HasPrefix(et, "--unset=") {
-					key := stripEnvPrefix(et[len("--unset="):])
+					key := canonicalTrackedEnvKey(et[len("--unset="):])
 					if canon := canonicalGitEnvKey(key); canon != "" {
 						applyEnv(canon, "")
 					}
@@ -481,7 +481,7 @@ func scanLeadingEnvAndCallWithEnv(
 					continue
 				}
 				if eq := strings.IndexByte(et, '='); eq > 0 && !strings.HasPrefix(et, "-") {
-					key := stripEnvPrefix(et[:eq])
+					key := canonicalTrackedEnvKey(et[:eq])
 					rawVal := et[eq+1:]
 					val := unwrapEnvAssignmentValue(rawVal)
 					if canon := canonicalGitEnvKey(key); canon != "" {
@@ -501,7 +501,7 @@ func scanLeadingEnvAndCallWithEnv(
 			continue
 		}
 		if eq := strings.IndexByte(tok, '='); eq > 0 && isEnvAssignKey(tok[:eq]) {
-			key := stripEnvPrefix(tok[:eq])
+			key := canonicalTrackedEnvKey(tok[:eq])
 			rawVal := tok[eq+1:]
 			val := unwrapEnvAssignmentValue(rawVal)
 			if canon := canonicalGitEnvKey(key); canon != "" {
@@ -1065,7 +1065,7 @@ func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
 			if isEnvAssignKey(lhs) {
 				rawVal := trimmed[eq+1:]
 				return []shellEnvUpdate{{
-					name:    stripEnvPrefix(lhs),
+					name:    canonicalTrackedEnvKey(lhs),
 					val:     unwrapEnvAssignmentValue(rawVal),
 					set:     true,
 					dynamic: valueHasDynamicExpansion(rawVal),
@@ -1085,7 +1085,7 @@ func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
 			if eq := strings.IndexByte(tok, '='); eq > 0 && isEnvAssignKey(tok[:eq]) {
 				rawVal := tok[eq+1:]
 				updates = append(updates, shellEnvUpdate{
-					name:    stripEnvPrefix(tok[:eq]),
+					name:    canonicalTrackedEnvKey(tok[:eq]),
 					val:     unwrapEnvAssignmentValue(rawVal),
 					set:     true,
 					dynamic: valueHasDynamicExpansion(rawVal),
@@ -1096,7 +1096,7 @@ func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
 	case "unset":
 		for _, tok := range tokens[1:] {
 			if isEnvAssignKey(tok) {
-				updates = append(updates, shellEnvUpdate{name: stripEnvPrefix(tok), set: false})
+				updates = append(updates, shellEnvUpdate{name: canonicalTrackedEnvKey(tok), set: false})
 			}
 		}
 		return updates, len(updates) > 0
@@ -1104,7 +1104,7 @@ func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
 		if len(tokens) >= 2 {
 			rawRest := strings.TrimSpace(trimmed[len(tokens[0]):])
 			if eq := strings.IndexByte(tokens[1], '='); eq > 0 && isEnvAssignKey(tokens[1][:eq]) {
-				name := stripEnvPrefix(tokens[1][:eq])
+				name := canonicalTrackedEnvKey(tokens[1][:eq])
 				rawVal := tokens[1][eq+1:]
 				if len(tokens) > 2 {
 					if rawEq := strings.IndexByte(rawRest, '='); rawEq > 0 {
@@ -1123,10 +1123,10 @@ func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
 	case "set-item":
 		if len(tokens) >= 3 {
 			lowKey := strings.ToLower(tokens[1])
-			if strings.HasPrefix(lowKey, "env:") || canonicalGitEnvKey(tokens[1]) != "" || isSkipHookEnvKey(tokens[1]) {
+			if strings.HasPrefix(lowKey, "env:") || canonicalGitEnvKey(tokens[1]) != "" || canonicalGitConfigEnvKey(tokens[1]) != "" || isSkipHookEnvKey(tokens[1]) {
 				rawVal := tokens[2]
 				return []shellEnvUpdate{{
-					name:    stripEnvPrefix(tokens[1]),
+					name:    canonicalTrackedEnvKey(tokens[1]),
 					val:     unwrapEnvAssignmentValue(rawVal),
 					set:     true,
 					dynamic: valueHasDynamicExpansion(rawVal),
@@ -1138,8 +1138,8 @@ func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
 		if len(tokens) >= 2 {
 			lowKey := strings.ToLower(tokens[1])
 			if strings.HasPrefix(lowKey, "env:") || strings.HasPrefix(lowKey, "$env:") ||
-				canonicalGitEnvKey(tokens[1]) != "" || isSkipHookEnvKey(tokens[1]) {
-				return []shellEnvUpdate{{name: stripEnvPrefix(tokens[1]), set: false}}, true
+				canonicalGitEnvKey(tokens[1]) != "" || canonicalGitConfigEnvKey(tokens[1]) != "" || isSkipHookEnvKey(tokens[1]) {
+				return []shellEnvUpdate{{name: canonicalTrackedEnvKey(tokens[1]), set: false}}, true
 			}
 		}
 		return nil, false
@@ -1153,7 +1153,7 @@ func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
 		}
 		rawVal := tok[eq+1:]
 		updates = append(updates, shellEnvUpdate{
-			name:    stripEnvPrefix(tok[:eq]),
+			name:    canonicalTrackedEnvKey(tok[:eq]),
 			val:     unwrapEnvAssignmentValue(rawVal),
 			set:     true,
 			dynamic: valueHasDynamicExpansion(rawVal),
@@ -1202,22 +1202,37 @@ func resolveConfigEnvSpec(specArg string, segEnv map[string]trackedEnvValue, ign
 	return "", false, ""
 }
 
-func isGitConfigEnvKey(key string) bool {
+func canonicalGitConfigEnvKey(key string) string {
 	up := strings.ToUpper(stripEnvPrefix(key))
 	switch up {
 	case "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
 		"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
-		return true
+		return up
 	}
-	return strings.HasPrefix(up, "GIT_CONFIG_KEY_") || strings.HasPrefix(up, "GIT_CONFIG_VALUE_")
+	if strings.HasPrefix(up, "GIT_CONFIG_KEY_") || strings.HasPrefix(up, "GIT_CONFIG_VALUE_") {
+		return up
+	}
+	return ""
+}
+
+func canonicalTrackedEnvKey(key string) string {
+	stripped := stripEnvPrefix(key)
+	if canon := canonicalGitConfigEnvKey(stripped); canon != "" {
+		return canon
+	}
+	return stripped
+}
+
+func isGitConfigEnvKey(key string) bool {
+	return canonicalGitConfigEnvKey(key) != ""
 }
 
 func extractGitConfigEnvState(segEnv map[string]trackedEnvValue) (overrides map[string]string, unsets map[string]bool, errMsg string) {
 	for rawKey, b := range segEnv {
-		if !isGitConfigEnvKey(rawKey) {
+		up := canonicalGitConfigEnvKey(rawKey)
+		if up == "" {
 			continue
 		}
-		up := strings.ToUpper(stripEnvPrefix(rawKey))
 		if b.dynamic {
 			return nil, nil, fmt.Sprintf("CrossVerify push gate: dynamically expanded environment variable %s cannot be resolved statically; failing closed.", up)
 		}
@@ -1509,20 +1524,23 @@ func parseGitGateTargetsWithState(
 
 		if updates, ok := parseStandaloneEnvUpdates(workSeg); ok {
 			for _, u := range updates {
-				if canon := canonicalGitEnvKey(u.name); canon != "" {
+				key := canonicalTrackedEnvKey(u.name)
+				if canon := canonicalGitEnvKey(key); canon != "" {
 					if u.set {
 						applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, canon, u.val)
 					} else {
 						applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, canon, "")
 					}
 				}
-				if isSkipHookEnvKey(u.name) {
+				if isSkipHookEnvKey(key) {
 					sessionSkip = u.set && !u.dynamic && u.val == "1"
 				}
-				if u.set {
-					sessionEnv[u.name] = trackedEnvValue{val: u.val, set: true, dynamic: u.dynamic}
-				} else {
-					sessionEnv[u.name] = trackedEnvValue{set: false}
+				if key != "" {
+					if u.set {
+						sessionEnv[key] = trackedEnvValue{val: u.val, set: true, dynamic: u.dynamic}
+					} else {
+						sessionEnv[key] = trackedEnvValue{set: false}
+					}
 				}
 			}
 			popSubshells()
@@ -1753,6 +1771,7 @@ func parseGitGateTargetsWithState(
 				}
 				if !repoOK {
 					*unknownBranchTainted = true
+					clear(sessionBranchHints)
 					break
 				}
 				if sawDetach {
