@@ -182,14 +182,7 @@ func backfillLateWorker(persisted *types.Session, results []modelExecResult, rou
 				}
 				persisted.LatestVerdict = types.VerdictFail
 				persisted.PassBinding = nil
-				persisted.VerifiedDeletedFiles = nil
-				persisted.VerifiedDeletedFilesTracked = false
-				persisted.VerifiedHeadSHA = ""
-				persisted.VerifiedTreeSHA = ""
-				persisted.VerifiedFileHashes = nil
-				persisted.VerifiedStagedFileHashes = nil
-				persisted.VerifiedFileHashesTracked = false
-				persisted.VerifiedGitUnavailable = false
+				syncLegacyVerifiedFieldsOnPassRevocation(persisted)
 				persisted.Progress.Activity = fmt.Sprintf("completed with verdict %s (invalidated by late failed verifier command)", types.VerdictFail)
 				persisted.Progress.UpdatedAt = now
 			}
@@ -199,4 +192,54 @@ func backfillLateWorker(persisted *types.Session, results []modelExecResult, rou
 		persisted.UpdatedAt = now
 	}
 	return updatedLate
+}
+
+func syncLegacyVerifiedFieldsOnPassRevocation(persisted *types.Session) {
+	if persisted == nil {
+		return
+	}
+	clearLegacy := func() {
+		persisted.VerifiedDeletedFiles = nil
+		persisted.VerifiedDeletedFilesTracked = false
+		persisted.VerifiedHeadSHA = ""
+		persisted.VerifiedTreeSHA = ""
+		persisted.VerifiedFileHashes = nil
+		persisted.VerifiedStagedFileHashes = nil
+		persisted.VerifiedFileHashesTracked = false
+		persisted.VerifiedGitUnavailable = false
+	}
+
+	if persisted.HumanApproval == nil {
+		clearLegacy()
+		return
+	}
+	if persisted.HumanApproval.Binding == nil {
+		// Preserve legacy snapshot compatibility fields when HumanApproval predates v2 Binding.
+		return
+	}
+	b := persisted.HumanApproval.Binding
+	clearLegacy()
+	if b.GitUnavailable {
+		persisted.VerifiedGitUnavailable = true
+		return
+	}
+	if b.DeletedFiles != nil {
+		persisted.VerifiedDeletedFiles = append([]string{}, b.DeletedFiles...)
+	}
+	persisted.VerifiedDeletedFilesTracked = b.DeletedFilesTracked
+	persisted.VerifiedHeadSHA = b.HeadSHA
+	persisted.VerifiedTreeSHA = b.TreeSHA
+	if b.FileHashes != nil {
+		persisted.VerifiedFileHashes = make(map[string]string, len(b.FileHashes))
+		for k, v := range b.FileHashes {
+			persisted.VerifiedFileHashes[k] = v
+		}
+	}
+	if len(b.StagedFileHashes) > 0 {
+		persisted.VerifiedStagedFileHashes = make(map[string]string, len(b.StagedFileHashes))
+		for k, v := range b.StagedFileHashes {
+			persisted.VerifiedStagedFileHashes[k] = v
+		}
+	}
+	persisted.VerifiedFileHashesTracked = b.FileHashesTracked
 }

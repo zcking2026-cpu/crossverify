@@ -297,6 +297,19 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	}()
 
 	abortPreLaunchCancel := func(attemptID string, attemptStart time.Time) (*types.AuditResponse, error) {
+		if attemptID == "" {
+			// Cancelled before Step A claimed an attempt on disk: return a read-only cancelled view
+			// without opening UpdateTx or mutating persisted disk state.
+			clean, lerr := s.store.Load(req.AuditID)
+			if lerr != nil {
+				return nil, fmt.Errorf("load audit %s during cancellation: %w", req.AuditID, lerr)
+			}
+			resp := buildAuditResponse(clean)
+			resp.Status = types.JobCancelled
+			resp.Error = "cancelled by user"
+			return resp, nil
+		}
+
 		auditLock := s.auditLockFor(req.AuditID)
 		auditLock.Lock()
 		defer auditLock.Unlock()
@@ -304,31 +317,10 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		var snapshot *types.Session
 		updated, txErr := s.store.UpdateTx(req.AuditID, func(clean *types.Session, _ *session.StoreTx) error {
 			nowC := time.Now().UTC()
-			if attemptID != "" {
-				if clean.ActiveAttempt != nil && clean.ActiveAttempt.AttemptID == attemptID && !hasAttemptRecord(clean, attemptID) {
-					finalizeAttempt(clean, attemptID, attemptStart, nowC, string(types.JobCancelled), 0, "cancelled by user", types.RoundTelemetry{
-						DurationMs: nowC.Sub(attemptStart).Milliseconds(),
-					})
-					clean.Status = types.JobCancelled
-					clean.LastError = "cancelled by user"
-					clean.UpdatedAt = nowC
-					clean.Progress = types.ProgressSnapshot{
-						AuditID:   clean.AuditID,
-						Status:    types.JobCancelled,
-						Round:     clean.TotalRounds,
-						Activity:  "cancelled",
-						UpdatedAt: nowC,
-					}
-					return nil
-				}
-				snapshot = clean
-				return errTxNoChange
-			}
-			// Cancelled before Step A claimed an attemptID: never clobber another process's active run.
-			if clean.Status == types.JobRunning {
-				return fmt.Errorf("audit %s is currently running in another process (pid %d)", req.AuditID, clean.OwnerPID)
-			}
-			if clean.Status != types.JobCancelled {
+			if clean.ActiveAttempt != nil && clean.ActiveAttempt.AttemptID == attemptID && !hasAttemptRecord(clean, attemptID) {
+				finalizeAttempt(clean, attemptID, attemptStart, nowC, string(types.JobCancelled), 0, "cancelled by user", types.RoundTelemetry{
+					DurationMs: nowC.Sub(attemptStart).Milliseconds(),
+				})
 				clean.Status = types.JobCancelled
 				clean.LastError = "cancelled by user"
 				clean.UpdatedAt = nowC
@@ -346,7 +338,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		})
 		if txErr != nil {
 			if errors.Is(txErr, errTxNoChange) && snapshot != nil {
-				if snapshot.Status != types.JobCancelled && attemptID != "" && hasAttemptRecord(snapshot, attemptID) {
+				if snapshot.Status != types.JobCancelled && hasAttemptRecord(snapshot, attemptID) {
 					// Attempt was cancelled earlier, then superseded by a newer attempt; return cancelled view.
 					resp := buildAuditResponse(snapshot)
 					resp.Status = types.JobCancelled

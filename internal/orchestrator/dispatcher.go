@@ -782,7 +782,6 @@ func (s *Service) launchRound(
 			}
 
 			failedModels := map[string]string{}
-			completedEvaluations := 0
 			for _, r := range results {
 				if len(r.outcome.Warnings) > 0 {
 					persisted.Warnings = appendUniqueWarnings(persisted.Warnings, r.outcome.Warnings...)
@@ -814,7 +813,6 @@ func (s *Service) launchRound(
 
 				pr := prep[r.alias]
 				if st != nil && pr != nil {
-					completedEvaluations++
 					// Capture pre-update disk failure ledger BEFORE overwriting st.LatestResult so legacy
 					// untracked fallback never mistakes the current round's CommandsRun for a late backfill.
 					diskFailed := recoverFailedVerifyCmds(persisted, r.alias, st)
@@ -937,6 +935,7 @@ func (s *Service) launchRound(
 				}
 			}
 
+			prevSubstantive := persisted.SubstantiveRound
 			if singleFailedErr, singleFailed := synthesizeRoundResults(persisted, failedModels, sb.Root(), opts.triageOnly, anyConsumesRound); singleFailed {
 				persisted.Status = types.JobFailed
 				persisted.LastError = singleFailedErr
@@ -962,10 +961,10 @@ func (s *Service) launchRound(
 			persisted.Status = types.JobCompleted
 			persisted.UpdatedAt = now
 
-			// Supersede prior HumanApproval ONLY on non-triage completion where >= 1 reviewer
-			// completed evaluation (all-provider failures yielding ESCALATE preserve HumanApproval).
+			// Supersede prior HumanApproval ONLY on non-triage completion that advances SubstantiveRound
+			// (NEEDS_HOST_EVIDENCE deferrals and all-provider failures preserve HumanApproval).
 			if !opts.triageOnly {
-				if completedEvaluations > 0 {
+				if persisted.SubstantiveRound > prevSubstantive {
 					persisted.HumanApproval = nil
 				}
 				if persisted.LatestVerdict != types.VerdictPass {

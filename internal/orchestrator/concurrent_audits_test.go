@@ -1920,3 +1920,363 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 		t.Fatalf("expected interrupted Step B claim finalized before recovered PASS, got attempts=%+v", finalSess.AttemptLog)
 	}
 }
+
+func TestCancelledUnclaimedReverifyDoesNotOverwriteCompletedPass(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	appSHA, err := sb.HashWorkspaceFile("app.go")
+	if err != nil {
+		t.Fatalf("HashWorkspaceFile: %v", err)
+	}
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			res := &types.RoundResult{
+				Verdict: types.VerdictPass,
+				Summary: "r1 pass",
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			}
+			return engine.RoundOutcome{
+				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+				UsedModel:         req.Target,
+				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
+			}, nil
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      ws,
+		Objective:          "F-001 unclaimed cancelled Reverify preserves completed PASS",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, "", nil)
+	if err != nil || r1.Status != types.JobCompleted || r1.Verdict != types.VerdictPass {
+		t.Fatalf("Round 1 PASS expected, got resp=%+v err=%v", r1, err)
+	}
+
+	// Invoke Reverify with an already-cancelled context (aborts in Step A before claiming any attempt).
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	revResp, err := svc.Reverify(cancelledCtx, types.ReverifyRequest{
+		AuditID:        r1.AuditID,
+		AuthorResponse: "cancelled before claim",
+		WaitSeconds:    intPtr(5),
+	}, nil)
+	if err != nil {
+		t.Fatalf("cancelled Reverify returned unexpected error: %v", err)
+	}
+	if revResp == nil || revResp.Status != types.JobCancelled {
+		t.Fatalf("expected cancelled response view, got %+v", revResp)
+	}
+
+	// Persisted session on disk MUST remain JobCompleted + PASS + PassBinding intact and pass hook!
+	persisted, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if persisted.Status != types.JobCompleted || persisted.LatestVerdict != types.VerdictPass || persisted.PassBinding == nil {
+		t.Fatalf("F-001: unclaimed cancelled Reverify MUST NOT overwrite completed PASS on disk, got status=%s verdict=%s binding=%+v",
+			persisted.Status, persisted.LatestVerdict, persisted.PassBinding)
+	}
+	if ok, reason := hook.CheckWorkspacePass(sessDir, ws, time.Now().UTC()); !ok {
+		t.Fatalf("F-001: hook.CheckWorkspacePass must still authorize preserved PASS, got reason=%q", reason)
+	}
+}
+
+func TestNeedsHostEvidenceDeferralPreservesHumanApproval(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	appSHA, err := sb.HashWorkspaceFile("app.go")
+	if err != nil {
+		t.Fatalf("HashWorkspaceFile: %v", err)
+	}
+
+	store, _ := session.NewStore(t.TempDir())
+	var phase atomic.Int32
+	phase.Store(1)
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if phase.Load() == 1 {
+				res := &types.RoundResult{
+					Verdict:  types.VerdictFail,
+					Summary:  "r1 fail",
+					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				}
+				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			}
+			res := &types.RoundResult{
+				Verdict: types.VerdictNeedsHostEvidence,
+				Summary: "waiting on host command",
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "SOLID",
+					RequestedHostCommands: []string{"go test -race ./..."},
+				},
+				Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+			}
+			return engine.RoundOutcome{
+				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: false, PolicyVersion: gate.CurrentPolicyVersion},
+				UsedModel:         req.Target,
+				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
+			}, nil
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      ws,
+		Objective:          "F-006 NEEDS_HOST_EVIDENCE preserves HumanApproval",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 FAIL expected, got resp=%+v err=%v", r1, err)
+	}
+
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	boundAt := time.Now().UTC().Truncate(time.Millisecond)
+	boundSess, err := store.UpdateTx(r1.AuditID, func(s *types.Session, _ *session.StoreTx) error {
+		session.BindHumanApproval(s, &gc, gate.CurrentPolicyVersion, "accepted risk", []string{"F-001"}, boundAt)
+		s.UpdatedAt = boundAt
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("BindHumanApproval: %v", err)
+	}
+	wantDigest := boundSess.HumanApproval.Binding.EvidenceDigest
+
+	phase.Store(2)
+	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:        r1.AuditID,
+		AuthorResponse: "check without host command",
+		WaitSeconds:    intPtr(5),
+	}, nil)
+	if err != nil || r2.Status != types.JobCompleted || r2.Verdict != types.VerdictNeedsHostEvidence {
+		t.Fatalf("Round 2 NEEDS_HOST_EVIDENCE expected, got resp=%+v err=%v", r2, err)
+	}
+	if r2.SubstantiveRound != 1 {
+		t.Fatalf("expected SubstantiveRound unchanged at 1 on NEEDS_HOST_EVIDENCE, got %d", r2.SubstantiveRound)
+	}
+
+	loaded, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.HumanApproval == nil || loaded.HumanApproval.Binding == nil {
+		t.Fatalf("F-006: NEEDS_HOST_EVIDENCE deferral MUST preserve HumanApproval and Binding, got %+v", loaded.HumanApproval)
+	}
+	if !loaded.HumanApproval.Binding.BoundAt.Equal(boundAt) || loaded.HumanApproval.Binding.EvidenceDigest != wantDigest {
+		t.Fatalf("F-006: HumanApproval.Binding altered across deferral: got %+v, want boundAt=%v digest=%q",
+			loaded.HumanApproval.Binding, boundAt, wantDigest)
+	}
+}
+
+func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
+	ws := t.TempDir()
+	headSHA := initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
+	normWS, _ := config.NormalizeWorkspacePath(ws)
+
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	appSHA, err := sb.HashWorkspaceFile("app.go")
+	if err != nil {
+		t.Fatalf("HashWorkspaceFile: %v", err)
+	}
+
+	cfg := testConfig()
+	cfg.Projects[normWS] = config.ProjectConfig{
+		VerifyCommands: map[string]types.VerifyCommand{
+			"late_fail_cmd": {Cmd: []string{"false"}},
+		},
+	}
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	pb := prompts.NewBuilder("")
+
+	var phase atomic.Int32
+	phase.Store(1)
+	attemptAStarted := make(chan struct{})
+	releaseAttemptA := make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseAttemptA:
+		default:
+			close(releaseAttemptA)
+		}
+	}()
+
+	fe := &fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			switch phase.Load() {
+			case 1:
+				res := &types.RoundResult{
+					Verdict:  types.VerdictFail,
+					Summary:  "r1 fail",
+					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				}
+				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			case 2:
+				close(attemptAStarted)
+				<-releaseAttemptA
+				return engine.RoundOutcome{
+					Eval:      gate.EvalOutput{Result: &types.RoundResult{Verdict: types.VerdictFail}, ConsumesSubstantiveRound: true},
+					UsedModel: req.Target,
+					ExecutedCmds: []types.ExecutedCommandResult{
+						{CommandID: "late_fail_cmd", Command: []string{"false"}, Status: "executed", ExitCode: 1, Output: "late fail"},
+					},
+				}, nil
+			default:
+				res := &types.RoundResult{
+					Verdict: types.VerdictPass,
+					Summary: "attempt B pass",
+					DerivedInvariants: []types.DerivedInvariant{
+						{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+					},
+					Stage1PlanChecks: []types.Stage1Check{
+						{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+					},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+				}
+				return engine.RoundOutcome{
+					Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+					UsedModel:         req.Target,
+					InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
+				}, nil
+			}
+		},
+	}
+	reg := engine.NewRegistry()
+	reg.Register(fe)
+	svcA := New(cfg, store, reg, pb)
+	svcA.cancelWaitTimeout = 25 * time.Millisecond
+	svcOther := New(cfg, store, reg, pb)
+
+	r1, err := svcA.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      ws,
+		Objective:          "F-007 late PASS revocation preserves HumanApproval legacy snapshot",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 FAIL expected, got resp=%+v err=%v", r1, err)
+	}
+
+	// Start and externally cancel Attempt A.
+	phase.Store(2)
+	attemptADone := make(chan struct{})
+	go func() {
+		defer close(attemptADone)
+		_, _ = svcA.Reverify(context.Background(), types.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "attempt A", WaitSeconds: intPtr(0)}, nil)
+		_, _ = svcA.GetStatus(context.Background(), r1.AuditID, 10, nil)
+	}()
+	<-attemptAStarted
+	if _, cerr := svcOther.Cancel(r1.AuditID); cerr != nil {
+		t.Fatalf("svcOther.Cancel: %v", cerr)
+	}
+
+	// Attempt B completes with PASS -> then human binds HumanApproval to the clean HEAD snapshot.
+	phase.Store(3)
+	rB, err := svcOther.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		AuthorResponse:     "attempt B pass",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, nil)
+	if err != nil || rB.Verdict != types.VerdictPass {
+		t.Fatalf("Attempt B PASS expected, got resp=%+v err=%v", rB, err)
+	}
+
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	boundAt := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := store.UpdateTx(r1.AuditID, func(s *types.Session, _ *session.StoreTx) error {
+		session.BindHumanApproval(s, &gc, gate.CurrentPolicyVersion, "human signed off", nil, boundAt)
+		s.UpdatedAt = boundAt
+		return nil
+	}); err != nil {
+		t.Fatalf("BindHumanApproval: %v", err)
+	}
+
+	// Release late Attempt A returning with a failed verifier command, revoking automated PASS!
+	close(releaseAttemptA)
+	<-attemptADone
+
+	finalSess, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load finalSess: %v", err)
+	}
+	if finalSess.LatestVerdict != types.VerdictFail || finalSess.PassBinding != nil {
+		t.Fatalf("expected automated PASS revoked (LatestVerdict=FAIL, PassBinding=nil), got verdict=%s binding=%+v",
+			finalSess.LatestVerdict, finalSess.PassBinding)
+	}
+	if finalSess.HumanApproval == nil || finalSess.HumanApproval.Binding == nil {
+		t.Fatalf("expected HumanApproval and its Binding preserved, got %+v", finalSess.HumanApproval)
+	}
+	if finalSess.VerifiedHeadSHA != headSHA || !finalSess.VerifiedFileHashesTracked || !finalSess.VerifiedDeletedFilesTracked || finalSess.VerifiedTreeSHA != gc.HeadTreeSHA {
+		t.Fatalf("F-007: legacy Verified* fields must match HumanApproval.Binding (head=%q tree=%q), got head=%q tree=%q fhTracked=%v delTracked=%v",
+			headSHA, gc.HeadTreeSHA, finalSess.VerifiedHeadSHA, finalSess.VerifiedTreeSHA, finalSess.VerifiedFileHashesTracked, finalSess.VerifiedDeletedFilesTracked)
+	}
+
+	// Hook must STILL accept the human-approved clean snapshot on both workspace and push HEAD checks!
+	if ok, reason := hook.CheckWorkspacePass(sessDir, ws, time.Now().UTC()); !ok {
+		t.Fatalf("F-007: CheckWorkspacePass must accept surviving HumanApproval snapshot, got reason=%q", reason)
+	}
+	if ok, reason := hook.CheckTargetRefsPassWithGitOptions(sessDir, ws, time.Now().UTC(), "", "", "", "push", []string{"HEAD"}); !ok {
+		t.Fatalf("F-007: CheckTargetRefsPassWithGitOptions(push HEAD) must accept surviving HumanApproval snapshot, got reason=%q", reason)
+	}
+
+	// Modifying the workspace MUST be rejected by CheckWorkspacePass!
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Unreviewed() {}\n"), 0o600); err != nil {
+		t.Fatalf("write modified app.go: %v", err)
+	}
+	if ok, _ := hook.CheckWorkspacePass(sessDir, ws, time.Now().UTC()); ok {
+		t.Fatalf("F-007: CheckWorkspacePass MUST reject modified workspace after HumanApproval")
+	}
+
+	// Committing a different HEAD MUST be rejected by CheckTargetRefsPassWithGitOptions!
+	for _, args := range [][]string{{"add", "app.go"}, {"commit", "-m", "unreviewed commit"}} {
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, gerr := cmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v: %v\n%s", args, gerr, string(out))
+		}
+	}
+	if ok, _ := hook.CheckTargetRefsPassWithGitOptions(sessDir, ws, time.Now().UTC(), "", "", "", "push", []string{"HEAD"}); ok {
+		t.Fatalf("F-007: CheckTargetRefsPassWithGitOptions(push HEAD) MUST reject a different HEAD commit")
+	}
+}
