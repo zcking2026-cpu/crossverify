@@ -713,3 +713,67 @@ func TestFindingEvaluationIsolatedUnit(t *testing.T) {
 		t.Fatalf("inspected option ownership change should succeed: out=%+v finding=%+v", outOwnerOK, resOwnerOK.Findings[0])
 	}
 }
+
+func TestFilteredStagedFilesRequiresInspectedStagedPaths(t *testing.T) {
+	facts := &memPathFactsView{
+		resolved: map[bool]map[string]struct {
+			rel     string
+			missing bool
+			ok      bool
+		}{
+			false: {
+				"app.go":      {rel: "app.go", missing: false, ok: true},
+				"filtered.go": {rel: "filtered.go", missing: false, ok: true},
+			},
+			true: {
+				"app.go":      {rel: "app.go", missing: false, ok: true},
+				"filtered.go": {rel: "filtered.go", missing: false, ok: true},
+			},
+		},
+	}
+
+	eng := NewDecisionEngine()
+	baseResult := &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+	}
+
+	// FilteredStagedFiles entry present ONLY in InspectedStagedDigests (absent from InspectedStagedPaths)
+	// MUST still block PASS under Rule 2 while still contributing its digest to EvidenceDigest.
+	outOnlyDigest := eng.Evaluate(EvalInput{
+		AuditType:              types.AuditCodeDelivery,
+		WorkspaceRoot:          "/virtual/repo",
+		SubstantiveRound:       1,
+		MaxRounds:              3,
+		FilteredStagedFiles:    []string{"filtered.go"},
+		InspectedStagedPaths:   nil,
+		InspectedStagedDigests: []types.StagedEvidenceDigest{{Path: "filtered.go", DiffSHA256: "staged-digest-1"}},
+		InspectedEvidence:      []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 10, Source: "read_file", ContentSHA256: "wt-sha"}},
+		HostCommandOutputs:     []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result:                 baseResult,
+	}, facts)
+	if outOnlyDigest.Result.Verdict != types.VerdictFail {
+		t.Fatalf("FilteredStagedFiles present only in InspectedStagedDigests (not InspectedStagedPaths) must FAIL Rule 2, got %q (notes=%v)",
+			outOnlyDigest.Result.Verdict, outOnlyDigest.GateNotes)
+	}
+
+	// Providing matching InspectedStagedPaths clears Rule 2 -> PASS.
+	outWithPath := eng.Evaluate(EvalInput{
+		AuditType:              types.AuditCodeDelivery,
+		WorkspaceRoot:          "/virtual/repo",
+		SubstantiveRound:       1,
+		MaxRounds:              3,
+		FilteredStagedFiles:    []string{"filtered.go"},
+		InspectedStagedPaths:   []string{"filtered.go"},
+		InspectedStagedDigests: []types.StagedEvidenceDigest{{Path: "filtered.go", DiffSHA256: "staged-digest-1"}},
+		InspectedEvidence:      []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 10, Source: "read_file", ContentSHA256: "wt-sha"}},
+		HostCommandOutputs:     []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result:                 baseResult,
+	}, facts)
+	if outWithPath.Result.Verdict != types.VerdictPass {
+		t.Fatalf("FilteredStagedFiles present in InspectedStagedPaths should PASS, got %q (notes=%v)",
+			outWithPath.Result.Verdict, outWithPath.GateNotes)
+	}
+}

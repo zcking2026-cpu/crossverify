@@ -495,15 +495,10 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 			// F-004: Staged files transformed by a non-LFS clean filter have index blobs differing from
 			// working-tree bytes; require explicit git_diff(base="staged") inspection so transformed index
 			// content is audited before PASS can unlock git commit!
-			stagedSeen := make(map[string]bool, len(stagedPaths)+len(stagedDigests))
+			stagedSeen := make(map[string]bool, len(stagedPaths))
 			for _, sp := range stagedPaths {
 				if sp != "" {
 					stagedSeen[sp] = true
-				}
-			}
-			for _, sd := range stagedDigests {
-				if sd.Path != "" {
-					stagedSeen[sd.Path] = true
 				}
 			}
 			var missingStagedNotes []string
