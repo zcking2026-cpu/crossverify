@@ -2,9 +2,13 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +17,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +33,11 @@ type rawMCPHarness struct {
 	reader *bufio.Reader
 	cancel context.CancelFunc
 	done   chan struct{}
+}
+
+type rpcFrame struct {
+	Raw   map[string]any
+	RawID string
 }
 
 func startRawMCPHarness(t *testing.T, svc *Server) *rawMCPHarness {
@@ -84,25 +94,36 @@ func (h *rawMCPHarness) writeJSON(t *testing.T, msg any) {
 	}
 }
 
-func (h *rawMCPHarness) readFrame(t *testing.T) (map[string]any, bool) {
+func (h *rawMCPHarness) readFrame(t *testing.T) (rpcFrame, bool) {
 	t.Helper()
-	for {
-		line, err := h.reader.ReadBytes('\n')
-		trimmed := strings.TrimSpace(string(line))
-		if trimmed != "" {
-			var out map[string]any
-			if uerr := json.Unmarshal([]byte(trimmed), &out); uerr != nil {
-				t.Fatalf("server emitted invalid JSON line %q: %v", trimmed, uerr)
-			}
-			return out, true
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, false
-			}
-			t.Fatalf("read server frame: %v", err)
-		}
+	line, err := h.reader.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("read server frame: %v", err)
 	}
+	if errors.Is(err, io.EOF) {
+		if len(line) == 0 {
+			return rpcFrame{}, false
+		}
+		t.Fatalf("server emitted unterminated trailing data before EOF: %q", string(line))
+	}
+	trimmed := strings.TrimSpace(string(line))
+	if trimmed == "" {
+		t.Fatalf("server emitted unexpected blank line %q", string(line))
+	}
+	var out map[string]any
+	if uerr := json.Unmarshal([]byte(trimmed), &out); uerr != nil {
+		t.Fatalf("server emitted invalid JSON line %q: %v", trimmed, uerr)
+	}
+	var idProbe struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if uerr := json.Unmarshal([]byte(trimmed), &idProbe); uerr != nil {
+		t.Fatalf("extract id from JSON line %q: %v", trimmed, uerr)
+	}
+	return rpcFrame{
+		Raw:   out,
+		RawID: string(bytes.TrimSpace(idProbe.ID)),
+	}, true
 }
 
 func TestMCPProtocolErrorCodesAndNotifications(t *testing.T) {
@@ -116,9 +137,9 @@ func TestMCPProtocolErrorCodesAndNotifications(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected parse error response, got EOF")
 	}
-	err1, _ := f1["error"].(map[string]any)
-	if err1 == nil || err1["code"] != float64(-32700) {
-		t.Fatalf("expected -32700 parse error, got %+v", f1)
+	err1, _ := f1.Raw["error"].(map[string]any)
+	if f1.RawID != "" || err1 == nil || err1["code"] != float64(-32700) {
+		t.Fatalf("expected omitted id and -32700 parse error, got %+v", f1.Raw)
 	}
 
 	// 2. Unknown method -> -32601 method not found.
@@ -127,9 +148,9 @@ func TestMCPProtocolErrorCodesAndNotifications(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected method not found response, got EOF")
 	}
-	err2, _ := f2["error"].(map[string]any)
-	if f2["id"] != float64(2) || err2 == nil || err2["code"] != float64(-32601) {
-		t.Fatalf("expected id=2 and -32601 error, got %+v", f2)
+	err2, _ := f2.Raw["error"].(map[string]any)
+	if f2.RawID != "2" || err2 == nil || err2["code"] != float64(-32601) {
+		t.Fatalf("expected id=2 and -32601 error, got %+v", f2.Raw)
 	}
 
 	// 3. Invalid tools/call params -> -32602 invalid params.
@@ -138,9 +159,9 @@ func TestMCPProtocolErrorCodesAndNotifications(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected invalid params response, got EOF")
 	}
-	err3, _ := f3["error"].(map[string]any)
-	if f3["id"] != float64(3) || err3 == nil || err3["code"] != float64(-32602) {
-		t.Fatalf("expected id=3 and -32602 error, got %+v", f3)
+	err3, _ := f3.Raw["error"].(map[string]any)
+	if f3.RawID != "3" || err3 == nil || err3["code"] != float64(-32602) {
+		t.Fatalf("expected id=3 and -32602 error, got %+v", f3.Raw)
 	}
 
 	// 4. Unknown tool -> id=4, result.isError=true, text contains "unknown tool".
@@ -149,11 +170,11 @@ func TestMCPProtocolErrorCodesAndNotifications(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected unknown tool response, got EOF")
 	}
-	res4, _ := f4["result"].(map[string]any)
+	res4, _ := f4.Raw["result"].(map[string]any)
 	isErr4, _ := res4["isError"].(bool)
-	txt4 := extractMCPText(t, f4)
-	if f4["id"] != float64(4) || f4["error"] != nil || !isErr4 || !strings.Contains(txt4, "unknown tool") {
-		t.Fatalf("expected id=4 isError=true citing unknown tool, got %+v", f4)
+	txt4 := extractMCPText(t, f4.Raw)
+	if f4.RawID != "4" || f4.Raw["error"] != nil || !isErr4 || !strings.Contains(txt4, "unknown tool") {
+		t.Fatalf("expected id=4 isError=true citing unknown tool, got %+v", f4.Raw)
 	}
 
 	// 5. initialize (id=5), notifications/initialized (no id), notifications/cancelled (no id),
@@ -190,7 +211,7 @@ func TestMCPProtocolErrorCodesAndNotifications(t *testing.T) {
 		_ = h.inW.Close()
 	}()
 
-	var tail []map[string]any
+	var tail []rpcFrame
 	for {
 		frame, ok := h.readFrame(t)
 		if !ok {
@@ -206,16 +227,16 @@ func TestMCPProtocolErrorCodesAndNotifications(t *testing.T) {
 	}
 
 	f5 := tail[0]
-	res5, _ := f5["result"].(map[string]any)
+	res5, _ := f5.Raw["result"].(map[string]any)
 	srvInfo5, _ := res5["serverInfo"].(map[string]any)
-	if f5["id"] != float64(5) || f5["error"] != nil || srvInfo5["name"] != "crossverify" || srvInfo5["version"] != "2.0.0-contract" {
-		t.Fatalf("unexpected initialize response: %+v", f5)
+	if f5.RawID != "5" || f5.Raw["error"] != nil || srvInfo5["name"] != "crossverify" || srvInfo5["version"] != "2.0.0-contract" {
+		t.Fatalf("unexpected initialize response: %+v", f5.Raw)
 	}
 
 	f6 := tail[1]
-	res6, _ := f6["result"].(map[string]any)
-	if f6["id"] != float64(6) || f6["error"] != nil || res6 == nil || len(res6) != 0 {
-		t.Fatalf("unexpected ping response: %+v", f6)
+	res6, _ := f6.Raw["result"].(map[string]any)
+	if f6.RawID != "6" || f6.Raw["error"] != nil || res6 == nil || len(res6) != 0 {
+		t.Fatalf("unexpected ping response: %+v", f6.Raw)
 	}
 }
 
@@ -305,7 +326,8 @@ func TestMCPConcurrentToolCallsAndPerTokenProgress(t *testing.T) {
 			}},
 		})
 	}))
-	defer mock.Close()
+	// Register mock.Close BEFORE startRawMCPHarness so LIFO cleanup cancels Serve ctx before closing mock HTTP server.
+	t.Cleanup(mock.Close)
 
 	wsA := t.TempDir()
 	wsB := t.TempDir()
@@ -374,7 +396,7 @@ func TestMCPConcurrentToolCallsAndPerTokenProgress(t *testing.T) {
 		_ = h.inW.Close()
 	}()
 
-	respCounts := map[int]int{}
+	respCounts := map[string]int{}
 	progressCounts := map[string]int{}
 
 	for {
@@ -382,43 +404,38 @@ func TestMCPConcurrentToolCallsAndPerTokenProgress(t *testing.T) {
 		if !ok {
 			break
 		}
-		if method, _ := frame["method"].(string); method == "notifications/progress" {
-			params, _ := frame["params"].(map[string]any)
+		if method, _ := frame.Raw["method"].(string); method == "notifications/progress" {
+			params, _ := frame.Raw["params"].(map[string]any)
 			if params == nil {
-				t.Fatalf("notifications/progress missing params: %+v", frame)
+				t.Fatalf("notifications/progress missing params: %+v", frame.Raw)
 			}
 			tok, _ := params["progressToken"].(string)
 			msg, _ := params["message"].(string)
 			if tok != "tok-A" && tok != "tok-B" {
-				t.Fatalf("unexpected progressToken %q in %+v", tok, frame)
+				t.Fatalf("unexpected progressToken %q in %+v", tok, frame.Raw)
 			}
 			if strings.TrimSpace(msg) == "" {
-				t.Fatalf("progress notification for %q has empty message: %+v", tok, frame)
+				t.Fatalf("progress notification for %q has empty message: %+v", tok, frame.Raw)
 			}
 			progressCounts[tok]++
 			continue
 		}
 
-		idFloat, hasID := frame["id"].(float64)
-		if !hasID {
-			t.Fatalf("unexpected non-notification frame without numeric id: %+v", frame)
+		if frame.RawID != "101" && frame.RawID != "102" {
+			t.Fatalf("unexpected non-notification frame id %q: %+v", frame.RawID, frame.Raw)
 		}
-		id := int(idFloat)
-		if id != 101 && id != 102 {
-			t.Fatalf("unexpected response id %d: %+v", id, frame)
-		}
-		respCounts[id]++
-		ar := parseAuditResp(t, frame)
+		respCounts[frame.RawID]++
+		ar := parseAuditResp(t, frame.Raw)
 		if ar.Status != types.JobCompleted || ar.Verdict != types.VerdictPass {
-			t.Fatalf("id=%d expected completed PASS, got status=%s verdict=%s (%+v)", id, ar.Status, ar.Verdict, ar)
+			t.Fatalf("id=%s expected completed PASS, got status=%s verdict=%s (%+v)", frame.RawID, ar.Status, ar.Verdict, ar)
 		}
 	}
 	if werr := <-writeErrCh; werr != nil {
 		t.Fatalf("concurrent write error: %v", werr)
 	}
 
-	if respCounts[101] != 1 || respCounts[102] != 1 {
-		t.Fatalf("expected exactly 1 terminal response for 101 and 102, got %+v", respCounts)
+	if respCounts["101"] != 1 || respCounts["102"] != 1 {
+		t.Fatalf("expected exactly 1 terminal response for raw IDs 101 and 102, got %+v", respCounts)
 	}
 	if progressCounts["tok-A"] < 1 || progressCounts["tok-B"] < 1 {
 		t.Fatalf("expected >=1 notifications/progress for both tok-A and tok-B, got %+v", progressCounts)
@@ -426,6 +443,114 @@ func TestMCPConcurrentToolCallsAndPerTokenProgress(t *testing.T) {
 	if turn1Arrivals.Load() != 2 || turn2Arrivals.Load() != 2 {
 		t.Fatalf("expected both calls to overlap across 2 turns, got turn1=%d turn2=%d", turn1Arrivals.Load(), turn2Arrivals.Load())
 	}
+}
+
+type serverDecoderBinding struct {
+	namedType string
+	fields    []string
+}
+
+func extractServerDecoderBindings(t *testing.T) map[string]serverDecoderBinding {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "server.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse server.go AST: %v", err)
+	}
+
+	var handleToolCallBody *ast.BlockStmt
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "handleToolCall" || fn.Recv == nil || len(fn.Recv.List) == 0 {
+			continue
+		}
+		star, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+		if !ok {
+			continue
+		}
+		if ident, ok := star.X.(*ast.Ident); ok && ident.Name == "Server" {
+			handleToolCallBody = fn.Body
+			break
+		}
+	}
+	if handleToolCallBody == nil {
+		t.Fatalf("could not locate (*Server).handleToolCall in server.go")
+	}
+
+	bindings := map[string]serverDecoderBinding{}
+	ast.Inspect(handleToolCallBody, func(n ast.Node) bool {
+		sw, ok := n.(*ast.SwitchStmt)
+		if !ok {
+			return true
+		}
+		sel, ok := sw.Tag.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Name" {
+			return true
+		}
+		for _, stmt := range sw.Body.List {
+			cc, ok := stmt.(*ast.CaseClause)
+			if !ok || len(cc.List) == 0 {
+				continue
+			}
+			for _, expr := range cc.List {
+				lit, ok := expr.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				toolName, uerr := strconv.Unquote(lit.Value)
+				if uerr != nil {
+					continue
+				}
+				for _, bodyStmt := range cc.Body {
+					declStmt, ok := bodyStmt.(*ast.DeclStmt)
+					if !ok {
+						continue
+					}
+					gen, ok := declStmt.Decl.(*ast.GenDecl)
+					if !ok || gen.Tok != token.VAR {
+						continue
+					}
+					for _, spec := range gen.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok || len(vs.Names) == 0 || vs.Names[0].Name != "arg" {
+							continue
+						}
+						switch typ := vs.Type.(type) {
+						case *ast.StructType:
+							var fields []string
+							for _, fl := range typ.Fields.List {
+								if fl.Tag == nil {
+									continue
+								}
+								rawTag, terr := strconv.Unquote(fl.Tag.Value)
+								if terr != nil {
+									t.Fatalf("unquote struct tag in %s: %v", toolName, terr)
+								}
+								jtag := reflect.StructTag(rawTag).Get("json")
+								if jtag == "" || jtag == "-" {
+									continue
+								}
+								name, _, _ := strings.Cut(jtag, ",")
+								if name != "" && name != "-" {
+									fields = append(fields, name)
+								}
+							}
+							sort.Strings(fields)
+							bindings[toolName] = serverDecoderBinding{fields: fields}
+						case *ast.SelectorExpr:
+							if pkgIdent, ok := typ.X.(*ast.Ident); ok {
+								bindings[toolName] = serverDecoderBinding{
+									namedType: pkgIdent.Name + "." + typ.Sel.Name,
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return false
+	})
+	return bindings
 }
 
 func structJSONFields(rt reflect.Type) []string {
@@ -487,6 +612,18 @@ func assertIntBounds(t *testing.T, prop map[string]any, wantMin, wantMax float64
 	}
 }
 
+func assertPropType(t *testing.T, props map[string]any, field, wantType, prefix string) map[string]any {
+	t.Helper()
+	prop, ok := props[field].(map[string]any)
+	if !ok {
+		t.Fatalf("%s.%s missing or not object: %+v", prefix, field, props[field])
+	}
+	if prop["type"] != wantType {
+		t.Fatalf("%s.%s.type = %v, want %q", prefix, field, prop["type"], wantType)
+	}
+	return prop
+}
+
 func assertOptionsAndHostCmdSchemas(t *testing.T, toolName string, props map[string]any) {
 	t.Helper()
 
@@ -513,6 +650,9 @@ func assertOptionsAndHostCmdSchemas(t *testing.T, toolName string, props map[str
 	if gotOptKeys := mapKeysSorted(optProps); !reflect.DeepEqual(gotOptKeys, wantOptKeys) {
 		t.Fatalf("%s.options.items.properties = %v, want %v", toolName, gotOptKeys, wantOptKeys)
 	}
+	for _, field := range []string{"id", "title", "summary"} {
+		assertPropType(t, optProps, field, "string", toolName+".options.items.properties")
+	}
 
 	hostSchema, ok := props["host_command_outputs"].(map[string]any)
 	if !ok {
@@ -534,6 +674,14 @@ func assertOptionsAndHostCmdSchemas(t *testing.T, toolName string, props map[str
 	if gotHostKeys := mapKeysSorted(hostProps); !reflect.DeepEqual(gotHostKeys, wantHostKeys) {
 		t.Fatalf("%s.host_command_outputs.items.properties = %v, want %v", toolName, gotHostKeys, wantHostKeys)
 	}
+	assertPropType(t, hostProps, "command", "string", toolName+".host_command_outputs.items.properties")
+	assertPropType(t, hostProps, "exit_code", "integer", toolName+".host_command_outputs.items.properties")
+	assertPropType(t, hostProps, "output", "string", toolName+".host_command_outputs.items.properties")
+	argvProp := assertPropType(t, hostProps, "argv", "array", toolName+".host_command_outputs.items.properties")
+	argvItems, _ := argvProp["items"].(map[string]any)
+	if argvItems == nil || argvItems["type"] != "string" {
+		t.Fatalf("%s.host_command_outputs.items.properties.argv.items = %+v, want {type: string}", toolName, argvProp["items"])
+	}
 }
 
 func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
@@ -552,10 +700,10 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected tools/list response, got EOF")
 	}
-	if resp["error"] != nil {
-		t.Fatalf("tools/list returned error: %+v", resp["error"])
+	if resp.RawID != "1" || resp.Raw["error"] != nil {
+		t.Fatalf("tools/list returned error or mismatched id: %+v", resp.Raw)
 	}
-	resMap, _ := resp["result"].(map[string]any)
+	resMap, _ := resp.Raw["result"].(map[string]any)
 	rawTools, _ := resMap["tools"].([]any)
 	if len(rawTools) != 5 {
 		t.Fatalf("expected exact count 5 tools, got %d", len(rawTools))
@@ -577,28 +725,19 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		t.Fatalf("tool names = %v, want %v", gotOrder, wantOrder)
 	}
 
-	type verifyStatusArg struct {
-		AuditID     string `json:"audit_id"`
-		WaitSeconds *int   `json:"wait_seconds,omitempty"`
-		Detail      string `json:"detail,omitempty"`
-	}
-	type verifyCancelArg struct {
-		AuditID string `json:"audit_id"`
-	}
-	type verifyModelsArg struct {
-		CallerFamily string `json:"caller_family,omitempty"`
-	}
+	decoderBindings := extractServerDecoderBindings(t)
 
 	specs := []struct {
-		name         string
-		argType      reflect.Type
-		wantRequired []string
+		name          string
+		wantNamedType string
+		reflectType   reflect.Type
+		wantRequired  []string
 	}{
-		{name: "verify_start", argType: reflect.TypeOf(types.StartAuditRequest{}), wantRequired: []string{"workspace_path", "objective"}},
-		{name: "verify_status", argType: reflect.TypeOf(verifyStatusArg{}), wantRequired: []string{"audit_id"}},
-		{name: "verify_reverify", argType: reflect.TypeOf(types.ReverifyRequest{}), wantRequired: []string{"audit_id"}},
-		{name: "verify_cancel", argType: reflect.TypeOf(verifyCancelArg{}), wantRequired: []string{"audit_id"}},
-		{name: "verify_models", argType: reflect.TypeOf(verifyModelsArg{}), wantRequired: nil},
+		{name: "verify_start", wantNamedType: "types.StartAuditRequest", reflectType: reflect.TypeOf(types.StartAuditRequest{}), wantRequired: []string{"workspace_path", "objective"}},
+		{name: "verify_status", wantRequired: []string{"audit_id"}},
+		{name: "verify_reverify", wantNamedType: "types.ReverifyRequest", reflectType: reflect.TypeOf(types.ReverifyRequest{}), wantRequired: []string{"audit_id"}},
+		{name: "verify_cancel", wantRequired: []string{"audit_id"}},
+		{name: "verify_models", wantRequired: nil},
 	}
 
 	propsByTool := map[string]map[string]any{}
@@ -619,10 +758,27 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		if props == nil {
 			t.Fatalf("%s: inputSchema.properties is nil", sp.name)
 		}
-		wantFields := structJSONFields(sp.argType)
+
+		binding, ok := decoderBindings[sp.name]
+		if !ok {
+			t.Fatalf("server.go (*Server).handleToolCall missing switch case for %q", sp.name)
+		}
+		var wantFields []string
+		if sp.wantNamedType != "" {
+			if binding.namedType != sp.wantNamedType {
+				t.Fatalf("%s decoder type in server.go = %q, want %q", sp.name, binding.namedType, sp.wantNamedType)
+			}
+			wantFields = structJSONFields(sp.reflectType)
+		} else {
+			if len(binding.fields) == 0 {
+				t.Fatalf("%s anonymous decoder struct in server.go yielded zero JSON fields", sp.name)
+			}
+			wantFields = binding.fields
+		}
+
 		gotFields := mapKeysSorted(props)
 		if !reflect.DeepEqual(gotFields, wantFields) {
-			t.Fatalf("%s property set mismatch:\n got:  %v\n want: %v", sp.name, gotFields, wantFields)
+			t.Fatalf("%s property set mismatch against server.go decoder:\n got:  %v\n want: %v", sp.name, gotFields, wantFields)
 		}
 		propsByTool[sp.name] = props
 	}

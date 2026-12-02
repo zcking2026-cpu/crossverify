@@ -26,6 +26,7 @@ var blockedE2EEnvVars = map[string]bool{
 	"CROSSVERIFY_SKIP_HOOK":            true,
 	"CROSSVERIFY_HOOK_MODE":            true,
 	"CROSSVERIFY_STRICT_COMMIT_GATE":   true,
+	"CROSSVERIFY_HOOK_MAX_AGE_MINUTES": true,
 	"CROSSVERIFY_SESSIONS_DIR":         true,
 	"CROSSVERIFY_CONFIG":               true,
 	"GIT_DIR":                          true,
@@ -36,6 +37,9 @@ var blockedE2EEnvVars = map[string]bool{
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
 	"GIT_PREFIX":                       true,
 	"GIT_QUARANTINE_PATH":              true,
+	"GIT_CONFIG":                       true,
+	"GIT_CONFIG_PARAMETERS":            true,
+	"GIT_CONFIG_COUNT":                 true,
 	"GIT_CONFIG_GLOBAL":                true,
 	"GIT_CONFIG_SYSTEM":                true,
 	"GIT_CONFIG_NOSYSTEM":              true,
@@ -63,7 +67,7 @@ func sanitizedGitEnv(sessDir string, extra ...string) []string {
 			continue
 		}
 		key := strings.ToUpper(kv[:eq])
-		if blockedE2EEnvVars[key] {
+		if blockedE2EEnvVars[key] || strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") {
 			continue
 		}
 		env = append(env, kv)
@@ -339,8 +343,9 @@ func TestE2ELinkedGitWorktreeRealHookInvocation(t *testing.T) {
 	installGitHooks(t, filepath.Join(mainRepo, ".git", "hooks"), binPath)
 
 	wtApp := filepath.Join(wtPath, "app.go")
+	c0 := mustGit(t, wtPath, sessDir, nil, "rev-parse", "HEAD")
 
-	// Step A: Unreviewed commit in linked worktree MUST be denied.
+	// Step A: Unreviewed commit in linked worktree MUST be denied and leave HEAD at c0.
 	if err := os.WriteFile(wtApp, []byte("package app\nfunc Hello() string { return \"wt_c1_unreviewed\" }\n"), 0o600); err != nil {
 		t.Fatalf("write wt app.go c1: %v", err)
 	}
@@ -348,9 +353,16 @@ func TestE2ELinkedGitWorktreeRealHookInvocation(t *testing.T) {
 	if out, err := runGitCmd(wtPath, sessDir, nil, "commit", "-m", "wt unreviewed"); err == nil || !strings.Contains(out, "CrossVerify") {
 		t.Fatalf("Step A: expected CrossVerify denial on unreviewed worktree commit, err=%v out=%q", err, out)
 	}
+	if head := mustGit(t, wtPath, sessDir, nil, "rev-parse", "HEAD"); head != c0 {
+		t.Fatalf("Step A: expected worktree HEAD to remain at c0 (%s), got %s", c0, head)
+	}
 
 	// Step B: Skip-hatched commit in linked worktree -> push without skip hatch MUST be denied.
 	mustGit(t, wtPath, sessDir, []string{"CROSSVERIFY_SKIP_HOOK=1"}, "commit", "-m", "wt skip c1")
+	c1 := mustGit(t, wtPath, sessDir, nil, "rev-parse", "HEAD")
+	if c1 == c0 {
+		t.Fatalf("Step B: expected distinct worktree commit c1 != c0 (%s)", c0)
+	}
 	if out, err := runGitCmd(wtPath, sessDir, nil, "push", "origin", "main"); err == nil || !strings.Contains(out, "CrossVerify") {
 		t.Fatalf("Step B: expected CrossVerify denial on unreviewed worktree push, err=%v out=%q", err, out)
 	}
@@ -373,12 +385,15 @@ func TestE2ELinkedGitWorktreeRealHookInvocation(t *testing.T) {
 		t.Fatalf("Step C: bare remote refs/heads/main = %s, want worktree HEAD %s", remoteMain, wtHead)
 	}
 
-	// Step D: Subsequent unreviewed commit in linked worktree MUST be denied.
+	// Step D: Subsequent unreviewed commit in linked worktree MUST be denied and leave HEAD at wtHead.
 	if err := os.WriteFile(wtApp, []byte("package app\nfunc Hello() string { return \"wt_c3_unreviewed\" }\n"), 0o600); err != nil {
 		t.Fatalf("write wt app.go c3: %v", err)
 	}
 	mustGit(t, wtPath, sessDir, nil, "add", "app.go")
 	if out, err := runGitCmd(wtPath, sessDir, nil, "commit", "-m", "wt unreviewed 2"); err == nil || !strings.Contains(out, "CrossVerify") {
 		t.Fatalf("Step D: expected CrossVerify denial on follow-up unreviewed worktree commit, err=%v out=%q", err, out)
+	}
+	if head := mustGit(t, wtPath, sessDir, nil, "rev-parse", "HEAD"); head != wtHead {
+		t.Fatalf("Step D: expected worktree HEAD to remain at wtHead (%s), got %s", wtHead, head)
 	}
 }

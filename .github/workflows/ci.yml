@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   test:
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -27,13 +28,14 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test -count=1 ./...
+        run: go test -count=1 -timeout 25m ./...
 
       - name: Test with race detector
         run: go test -race -count=1 -timeout 25m ./...
 
   cross-compile:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -44,6 +46,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Cross-compile all 6 targets
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -55,14 +58,14 @@ jobs:
             linux/amd64 \
             linux/arm64
           do
-            GOOS="${target%/*}"
-            GOARCH="${target#*/}"
+            goos="${target%/*}"
+            goarch="${target#*/}"
             ext=""
-            if [ "$GOOS" = "windows" ]; then
+            if [ "${goos}" = "windows" ]; then
               ext=".exe"
             fi
-            out="dist/crossverify-${GOOS}-${GOARCH}${ext}"
+            out="dist/crossverify-${goos}-${goarch}${ext}"
             echo "Building ${out}..."
-            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -o "${out}" ./cmd/crossverify
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -o "${out}" ./cmd/crossverify
             test -s "${out}"
           done
