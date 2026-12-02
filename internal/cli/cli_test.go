@@ -16,6 +16,7 @@ import (
 
 	"crossverify/internal/gate"
 	"crossverify/internal/hook"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
@@ -616,5 +617,102 @@ func TestCLIApproveConcurrencyGitUnavailableAndDoctorEligibility(t *testing.T) {
 	errOut.Reset()
 	if code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "cross-family") {
 		t.Fatalf("F-012: doctor with only same-family online model must fail citing cross-family, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
+func TestCLIApprovePrefersCanonicalWorkspacePathOverRelativeRequest(t *testing.T) {
+	prevHook := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevHook })
+
+	initRepo := func(file, v1, v2 string) (repoDir, headSHA, fileHash string) {
+		t.Helper()
+		repoDir = t.TempDir()
+		runGit := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		runGit("init", "-b", "main")
+		runGit("config", "user.email", "t@e.com")
+		runGit("config", "user.name", "T")
+		if err := os.WriteFile(filepath.Join(repoDir, file), []byte(v1), 0o600); err != nil {
+			t.Fatalf("write %s v1: %v", file, err)
+		}
+		runGit("add", file)
+		runGit("commit", "-m", "init "+file)
+		headSHA = runGit("rev-parse", "HEAD")
+		if err := os.WriteFile(filepath.Join(repoDir, file), []byte(v2), 0o600); err != nil {
+			t.Fatalf("write %s v2: %v", file, err)
+		}
+		runGit("add", file)
+		sb, err := sandbox.New(repoDir, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New(%s): %v", repoDir, err)
+		}
+		gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+		fileHash = gc.FileHashes[file]
+		if !gc.Available || fileHash == "" {
+			t.Fatalf("expected non-empty FileHashes[%s], got avail=%v hashes=%+v", file, gc.Available, gc.FileHashes)
+		}
+		return repoDir, headSHA, fileHash
+	}
+
+	repoA, headA, hashA := initRepo("a.go", "package a\nfunc A1() {}\n", "package a\nfunc A2() {}\n")
+	repoB, headB, _ := initRepo("b.go", "package b\nfunc B1() {}\n", "package b\nfunc B2() {}\n")
+
+	sessDir := t.TempDir()
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	const auditID = "aud_approve_canonical_ws"
+	if err := store.Save(&types.Session{
+		AuditID:       auditID,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repoA,
+		Request: types.StartAuditRequest{
+			WorkspacePath: ".",
+			AuditType:     types.AuditCodeDelivery,
+		},
+		LatestVerdict: types.VerdictEscalate,
+		UpdatedAt:     time.Now().UTC(),
+		Reviewers:     map[string]*types.ReviewerState{},
+	}); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+
+	t.Chdir(repoB)
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"approve", "--id", auditID, "--reason", "canonical ws"}, strings.NewReader("APPROVE\n"), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("approve failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	loaded, err := store.Load(auditID)
+	if err != nil || loaded.HumanApproval == nil || loaded.HumanApproval.Binding == nil {
+		t.Fatalf("expected saved HumanApproval binding, err=%v approval=%+v", err, loaded.HumanApproval)
+	}
+	binding := loaded.HumanApproval.Binding
+	if binding.HeadSHA != headA || binding.HeadSHA == headB {
+		t.Fatalf("approve bound wrong repo HEAD: got %q, want repoA=%q (not repoB=%q)", binding.HeadSHA, headA, headB)
+	}
+	if binding.FileHashes["a.go"] != hashA {
+		t.Fatalf("approve missing repoA FileHashes[a.go]=%q, got %+v", hashA, binding.FileHashes)
+	}
+	if _, hasB := binding.FileHashes["b.go"]; hasB {
+		t.Fatalf("approve leaked repoB FileHashes into binding: %+v", binding.FileHashes)
+	}
+	if ok, reason := hook.CheckWorkspacePass(sessDir, repoA, time.Now().UTC()); !ok {
+		t.Fatalf("expected CheckWorkspacePass(repoA) == true, got reason=%q", reason)
+	}
+	if ok, _ := hook.CheckWorkspacePass(sessDir, repoB, time.Now().UTC()); ok {
+		t.Fatalf("expected CheckWorkspacePass(repoB) == false")
 	}
 }

@@ -372,13 +372,17 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		validatedOpts = cleanOpts
 		req.Options = cleanOpts
 	}
+	ws := strings.TrimSpace(sess.WorkspacePath)
+	if ws == "" {
+		ws = sess.Request.WorkspacePath
+	}
 	var trustedCmds map[string]types.VerifyCommand
 	var trustWarnings []string
 	if sess.AuditType != types.AuditOptionSelection {
-		trustedCmds, trustWarnings = config.ResolveTrustedCommands(s.cfg, sess.WorkspacePath)
+		trustedCmds, trustWarnings = config.ResolveTrustedCommands(s.cfg, ws)
 	}
-	denyGlobs := config.ResolveProjectDenyGlobs(s.cfg, sess.WorkspacePath)
-	sb, err := sandbox.New(sess.Request.WorkspacePath, trustedCmds, denyGlobs)
+	denyGlobs := config.ResolveProjectDenyGlobs(s.cfg, ws)
+	sb, err := sandbox.New(ws, trustedCmds, denyGlobs)
 	if err != nil {
 		return nil, err
 	}

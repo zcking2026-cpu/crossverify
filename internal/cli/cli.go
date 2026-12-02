@@ -593,9 +593,9 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if len(artifactFlags) == 1 && strings.Contains(artifactFlags[0], ",") && strings.TrimSpace(*id) != "" {
 		if store, serr := session.NewStore(sessionsDir()); serr == nil {
 			if sess, lerr := store.Load(strings.TrimSpace(*id)); lerr == nil {
-				wsForArtifacts = sess.Request.WorkspacePath
+				wsForArtifacts = strings.TrimSpace(sess.WorkspacePath)
 				if wsForArtifacts == "" {
-					wsForArtifacts = sess.WorkspacePath
+					wsForArtifacts = sess.Request.WorkspacePath
 				}
 			}
 		}
@@ -791,9 +791,9 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	}
 
 	// F-008: Collect workspace Git snapshot outside the store transaction lock; fail closed if Git is unavailable.
-	ws := sess.Request.WorkspacePath
+	ws := strings.TrimSpace(sess.WorkspacePath)
 	if ws == "" {
-		ws = sess.WorkspacePath
+		ws = sess.Request.WorkspacePath
 	}
 	sb, sberr := sandbox.New(ws, nil, nil)
 	if sberr != nil {

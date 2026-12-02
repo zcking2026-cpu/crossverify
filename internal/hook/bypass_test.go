@@ -1097,6 +1097,20 @@ func TestHookChainedDetachFromFeatureBranchFailsClosed(t *testing.T) {
 	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git checkout --detach HEAD && git checkout -b wip/reattached && git commit -m "ok"`); dec != "allow" {
 		t.Fatalf("expected detach followed by named feature branch creation to ALLOW, got %s", raw)
 	}
+
+	// F-011: Starting from main, switching to wip/feat and back via `switch -` / `checkout -` (@{-1})
+	// MUST invalidate feature-branch exemption and DENY subsequent commits in default mode!
+	runGitTestCmd(t, repo, nil, "reset", "--hard", "HEAD")
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	for _, cmdLine := range []string{
+		`git checkout wip/feat && git switch - && git commit -m "sneaky"`,
+		`git checkout wip/feat && git checkout - && git commit -m "sneaky"`,
+		`git checkout --merge wip/feat && git commit -m "sneaky"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected %q starting from main to DENY in default mode, got %s", cmdLine, raw)
+		}
+	}
 }
 
 // Fix Round 1 Test D (F-004): cmd.exe single-& separator unwrapping for push/approve without breaking PowerShell & call operator.
@@ -2174,6 +2188,8 @@ func TestHookCheckoutOrSwitchBeforePushInSameChainFailsClosed(t *testing.T) {
 		`git switch other && git push origin HEAD`,
 		`git checkout -qB main other && git push origin HEAD`,
 		`git checkout -fb wip/feat other && git push origin HEAD`,
+		`git checkout --merge other && git push origin HEAD`,
+		`git checkout -m other && git push origin HEAD`,
 	} {
 		if dec, reason, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" || !strings.Contains(reason, "chained ref-changing") {
 			t.Fatalf("expected %q to DENY with chained ref-changing reason, got %s", cmdLine, raw)

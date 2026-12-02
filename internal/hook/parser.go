@@ -1851,6 +1851,8 @@ func parseGitGateTargetsWithState(
 				sawCreate := false
 				sawDashDash := false
 				sawPathOnlyFlag := false
+				sawMergeFlag := false
+				sawPrevBranchRef := false
 				createBranch := ""
 				var positional []string
 				for j := i + 1; j < len(tokens); j++ {
@@ -1859,13 +1861,22 @@ func parseGitGateTargetsWithState(
 						sawDashDash = true
 						break
 					}
+					if arg == "-" {
+						sawPrevBranchRef = true
+						positional = append(positional, arg)
+						continue
+					}
 					if isCheckout && (arg == "-p" || arg == "--patch" || arg == "--ours" || arg == "--theirs" ||
-						arg == "--merge" || arg == "--conflict" || strings.HasPrefix(arg, "--conflict=") ||
+						arg == "--conflict" || strings.HasPrefix(arg, "--conflict=") ||
 						arg == "--pathspec-from-file" || strings.HasPrefix(arg, "--pathspec-from-file=")) {
 						sawPathOnlyFlag = true
 						if (arg == "--conflict" || arg == "--pathspec-from-file") && j+1 < len(tokens) {
 							j++
 						}
+						continue
+					}
+					if arg == "--merge" {
+						sawMergeFlag = true
 						continue
 					}
 					if isSwitch && (arg == "--conflict" || arg == "--pathspec-from-file") {
@@ -1914,6 +1925,10 @@ func parseGitGateTargetsWithState(
 						flags := arg[1:]
 						for k := 0; k < len(flags); k++ {
 							ch := flags[k]
+							if ch == 'm' {
+								sawMergeFlag = true
+								continue
+							}
 							if isCheckout {
 								if ch == 'p' {
 									sawPathOnlyFlag = true
@@ -1983,6 +1998,10 @@ func parseGitGateTargetsWithState(
 					isBranchSwitch = candBranch != ""
 				}
 
+				if candBranch == "-" || (isSwitch && sawPrevBranchRef && !sawCreate) || (sawMergeFlag && !isPurePathCheckout) {
+					sessionBranchHints[repoKey] = branchHintState{detached: true}
+					break
+				}
 				if isBranchSwitch {
 					if seg.prevSep == "||" {
 						prev, hasPrev := sessionBranchHints[repoKey]

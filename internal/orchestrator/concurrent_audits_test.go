@@ -2280,3 +2280,107 @@ func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
 		t.Fatalf("F-007: CheckTargetRefsPassWithGitOptions(push HEAD) MUST reject a different HEAD commit")
 	}
 }
+
+func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
+	repoA := t.TempDir()
+	headA := initTestGitWorkspace(t, repoA, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
+	sbA, err := sandbox.New(repoA, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New(repoA): %v", err)
+	}
+	appSHA, err := sbA.HashWorkspaceFile("app.go")
+	if err != nil {
+		t.Fatalf("HashWorkspaceFile: %v", err)
+	}
+
+	otherDir := t.TempDir()
+	initTestGitWorkspace(t, otherDir, map[string]string{"other.go": "package other\n"})
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	var phase atomic.Int32
+	phase.Store(1)
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if phase.Load() == 1 {
+				res := &types.RoundResult{
+					Verdict:  types.VerdictFail,
+					Summary:  "r1 fail",
+					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				}
+				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			}
+			res := &types.RoundResult{
+				Verdict: types.VerdictPass,
+				Summary: "r2 pass",
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+			}
+			return engine.RoundOutcome{
+				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+				UsedModel:         req.Target,
+				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
+			}, nil
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+
+	t.Chdir(repoA)
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      ".",
+		Objective:          "Reverify uses canonical WorkspacePath when invoked from another CWD",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, "", nil)
+	if err != nil || r1.Status != types.JobCompleted || r1.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 FAIL expected, got resp=%+v err=%v", r1, err)
+	}
+
+	sess, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if sess.Request.WorkspacePath != "." || sess.WorkspacePath == "" || sess.WorkspacePath == "." {
+		t.Fatalf("expected canonical sess.WorkspacePath and raw Request.WorkspacePath=\".\", got canonical=%q req=%q",
+			sess.WorkspacePath, sess.Request.WorkspacePath)
+	}
+
+	phase.Store(2)
+	t.Chdir(otherDir)
+	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		AuthorResponse:     "fixed",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Reverify returned unexpected error: %v", err)
+	}
+	if r2.Status != types.JobCompleted || r2.Verdict != types.VerdictPass {
+		t.Fatalf("expected Reverify PASS on repoA from different CWD, got status=%s verdict=%s err=%q", r2.Status, r2.Verdict, r2.Error)
+	}
+	persisted, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load after Reverify: %v", err)
+	}
+	if persisted.PassBinding == nil || persisted.PassBinding.HeadSHA != headA {
+		t.Fatalf("expected PassBinding.HeadSHA=%q (repoA), got %+v", headA, persisted.PassBinding)
+	}
+	if ok, reason := hook.CheckWorkspacePass(sessDir, repoA, time.Now().UTC()); !ok {
+		t.Fatalf("expected CheckWorkspacePass(repoA) == true, got reason=%q", reason)
+	}
+}
