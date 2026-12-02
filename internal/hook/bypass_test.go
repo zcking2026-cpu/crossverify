@@ -3300,3 +3300,87 @@ func TestHookFixRound4Regressions(t *testing.T) {
 		}
 	})
 }
+
+// Fix Round 5 Regression: Distinguish PowerShell expression mode vs command argument mode in isPowerShellMethodCallPrefix.
+func TestHookFixRound5PSCommandArgModeParens(t *testing.T) {
+	reviewedRepo := initTestRepo(t)
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "dirty.go"), []byte("package app\n// dirty\n"), 0o600)
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_round5_rev", reviewedRepo, time.Now().UTC())
+
+	t.Run("CommandArgModeApproveBypasses", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`Write-Output [Console]::WriteLine(crossverify approve)`,
+			`git --version [Console]::WriteLine(crossverify approve)`,
+			`Write-Output [int].ToString(crossverify approve)`,
+			`Write-Output -$a.ToString(crossverify approve)`,
+			`Write-Output 1+$a.ToString(crossverify approve)`,
+			`Write-Output $a+$b.ToString(crossverify approve)`,
+			`Write-Output "a"+[Console]::WriteLine(crossverify approve)`,
+			`Write-Output foo+"a".Split(crossverify approve)`,
+			`Write-Output -foo:[Console]::WriteLine(crossverify approve)`,
+			`Write-Output a,[Console]::WriteLine(crossverify approve)`,
+			`$x = Write-Output [Console]::WriteLine(crossverify approve)`,
+			`[Console]::WriteLine([string](crossverify approve))`,
+			`Write-Output $obj.ToString(-not(crossverify approve))`,
+			`-foo:[Console]::WriteLine(crossverify approve)`,
+			`foo+"a".Split(crossverify approve)`,
+			`a,[Console]::WriteLine(crossverify approve)`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+				if res.ForbiddenCmd != "crossverify approve" {
+					t.Fatalf("Round 5: ParseCommandWithContext(%q, %q) expected ForbiddenCmd, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 5: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+	})
+
+	t.Run("CommandArgModePushBypasses", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`echo [Console]::WriteLine(git push)`,
+			`$x = Write-Output [Console]::WriteLine(git push)`,
+		} {
+			resPS := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPowerShell})
+			if resPS.Status != ParseOKGated || len(resPS.Targets) != 1 || resPS.Targets[0].action != "push" {
+				t.Fatalf("Round 5: ParseCommandWithContext(%q, DialectPowerShell) expected 1 push target, got %+v", cmdLine, resPS)
+			}
+			resAuto := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectAuto})
+			if resAuto.Status == ParseOKNonGated {
+				t.Fatalf("Round 5: ParseCommandWithContext(%q, DialectAuto) must NOT allow, got %+v", cmdLine, resAuto)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Round 5: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+	})
+
+	t.Run("BenignExpressionAndMethodCalls", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`[Console]::WriteLine($x)`,
+			`$p = [IO.Path]::Combine($a, "b")`,
+			`$p=[IO.Path]::Combine($a, "b")`,
+			`$x = "a" + [IO.Path]::Combine($a, "b")`,
+			`$x = $a + [IO.Path]::Combine($b, "c")`,
+			`Write-Output $obj.ToString()`,
+			`Write-Output "a,b".Split(',')`,
+			`Write-Output $arr[0].ToString()`,
+		} {
+			for _, hd := range []ShellDialect{DialectPowerShell, DialectAuto} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: reviewedRepo, HostDialect: hd})
+				if res.Status != ParseOKNonGated {
+					t.Fatalf("Round 5 benign: ParseCommandWithContext(%q, %q) expected ParseOKNonGated, got %+v", cmdLine, hd, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "allow" {
+				t.Fatalf("Round 5 benign: RunPreTool(%q) expected allow, got %s", cmdLine, raw)
+			}
+		}
+	})
+}

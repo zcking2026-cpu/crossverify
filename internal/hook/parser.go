@@ -887,9 +887,130 @@ func stripPSLineCont(s string) string {
 	return b.String()
 }
 
-func isPSBoundaryByte(ch byte) bool {
-	return ch == '=' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' ||
-		ch == ',' || ch == '(' || ch == '[' || ch == '!' || ch == ':'
+func hasPSInlineAssignPrefix(s string) (int, bool) {
+	if !strings.HasPrefix(s, "$") || hasPowerShellEnvPrefix(s) {
+		return 0, false
+	}
+	eq := strings.IndexByte(s, '=')
+	if eq <= 1 {
+		return 0, false
+	}
+	lhsName := s[1:eq]
+	if strings.HasPrefix(lhsName, "{") && strings.HasSuffix(lhsName, "}") {
+		lhsName = lhsName[1 : len(lhsName)-1]
+	}
+	if lhsName == "" || !isEnvAssignKey(lhsName) {
+		return 0, false
+	}
+	return eq + 1, true
+}
+
+func isSafePSExprOperandGroup(s string, allowComma bool) bool {
+	if s == "" {
+		return false
+	}
+	if !allowComma {
+		return isSafePSCompositeToken(s, true)
+	}
+	start := 0
+	var quote byte
+	parenDepth := 0
+	bracketDepth := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if quote == '\'' {
+				if ch == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				if ch == '\'' {
+					quote = 0
+				}
+				continue
+			}
+			if ch == '`' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == '"' && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
+			if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+				endIdx, c, _ := consumeBalancedParen(s, i+1, DialectPowerShell)
+				if c != DenialNone {
+					return false
+				}
+				i = endIdx
+				continue
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '(' {
+			parenDepth++
+			continue
+		}
+		if ch == ')' && parenDepth > 0 {
+			parenDepth--
+			continue
+		}
+		if ch == '[' {
+			bracketDepth++
+			continue
+		}
+		if ch == ']' && bracketDepth > 0 {
+			bracketDepth--
+			continue
+		}
+		if ch == ',' && parenDepth == 0 && bracketDepth == 0 {
+			part := strings.TrimSpace(s[start:i])
+			if part == "" || !isSafePSCompositeToken(part, true) {
+				return false
+			}
+			start = i + 1
+		}
+	}
+	lastPart := strings.TrimSpace(s[start:])
+	return lastPart != "" && isSafePSCompositeToken(lastPart, true)
+}
+
+func isSafePSExprRootPrefix(s string, rootStart int, exprMode, allowInlineAssign, allowComma bool) bool {
+	if rootStart == 0 {
+		return true
+	}
+	if !exprMode || rootStart < 0 || rootStart > len(s) {
+		return false
+	}
+	before := s[:rootStart]
+	if allowInlineAssign {
+		if rhsOff, ok := hasPSInlineAssignPrefix(before); ok {
+			before = before[rhsOff:]
+			if before == "" {
+				return true
+			}
+		}
+	}
+	if before == "-" || before == "+" || before == "!" {
+		return true
+	}
+	last := before[len(before)-1]
+	isArith := last == '+' || last == '-' || last == '*' || last == '/' || last == '%'
+	if !isArith && !(allowComma && last == ',') {
+		return false
+	}
+	left := before[:len(before)-1]
+	if left == "" {
+		return last == '+' || last == '-' || last == '!'
+	}
+	return isSafePSExprOperandGroup(left, allowComma)
 }
 
 func findPSOpenDelim(s string, closeIdx int) (int, bool) {
@@ -981,8 +1102,8 @@ func findPSOpenDelim(s string, closeIdx int) (int, bool) {
 	return -1, false
 }
 
-func hasValidPSStaticTypePrefix(s string, typeEnd int) bool {
-	if typeEnd <= 0 || s[typeEnd-1] != ']' {
+func hasValidPSStaticTypePrefix(s string, typeEnd int, exprMode, allowInlineAssign, allowComma bool) bool {
+	if !exprMode || typeEnd <= 0 || s[typeEnd-1] != ']' {
 		return false
 	}
 	openBr, ok := findPSOpenDelim(s, typeEnd-1)
@@ -993,28 +1114,31 @@ func hasValidPSStaticTypePrefix(s string, typeEnd int) bool {
 	if strings.ContainsAny(inner, "$();&|<>\"'") {
 		return false
 	}
-	return openBr == 0 || isPSBoundaryByte(s[openBr-1])
+	return isSafePSExprRootPrefix(s, openBr, exprMode, allowInlineAssign, allowComma)
 }
 
-func hasValidPSMemberReceiver(s string, dotIdx int) bool {
+func hasValidPSMemberReceiver(s string, dotIdx int, exprMode, allowInlineAssign, allowComma bool) bool {
 	pos := dotIdx
 	for pos > 0 {
 		ch := s[pos-1]
 		switch ch {
 		case '"', '\'':
 			openQ, ok := findPSOpenDelim(s, pos-1)
-			return ok && (openQ == 0 || isPSBoundaryByte(s[openQ-1]))
+			return ok && isSafePSExprRootPrefix(s, openQ, exprMode, allowInlineAssign, allowComma)
 		case '}':
 			openBrace, ok := findPSOpenDelim(s, pos-1)
-			return ok && openBrace >= 1 && s[openBrace-1] == '$' && (openBrace-1 == 0 || isPSBoundaryByte(s[openBrace-2]))
+			return ok && openBrace >= 1 && s[openBrace-1] == '$' && isSafePSExprRootPrefix(s, openBrace-1, exprMode, allowInlineAssign, allowComma)
 		case ']':
 			openBr, ok := findPSOpenDelim(s, pos-1)
 			if !ok || openBr+1 >= pos-1 {
 				return false
 			}
-			if openBr == 0 || isPSBoundaryByte(s[openBr-1]) {
+			if exprMode && isSafePSExprRootPrefix(s, openBr, true, allowInlineAssign, allowComma) {
 				inner := s[openBr+1 : pos-1]
 				return !strings.ContainsAny(inner, "$();&|<>\"'")
+			}
+			if openBr == 0 {
+				return false
 			}
 			pos = openBr
 			continue
@@ -1027,10 +1151,13 @@ func hasValidPSMemberReceiver(s string, dotIdx int) bool {
 				return true
 			}
 			prev := s[openParen-1]
-			if prev == '$' || prev == '@' || isPSBoundaryByte(prev) {
+			if prev == '$' || prev == '@' {
+				return isSafePSExprRootPrefix(s, openParen-1, exprMode, allowInlineAssign, allowComma)
+			}
+			if exprMode && isSafePSExprRootPrefix(s, openParen, true, allowInlineAssign, allowComma) {
 				return true
 			}
-			return isPowerShellMethodCallPrefix(s[:openParen])
+			return isPowerShellMethodCallPrefixWithMode(s[:openParen], exprMode, allowInlineAssign, allowComma)
 		default:
 			if !isIdentContByte(ch) {
 				return false
@@ -1040,10 +1167,10 @@ func hasValidPSMemberReceiver(s string, dotIdx int) bool {
 				identStart--
 			}
 			if identStart > 0 && s[identStart-1] == '$' {
-				return identStart-1 == 0 || isPSBoundaryByte(s[identStart-2])
+				return isSafePSExprRootPrefix(s, identStart-1, exprMode, allowInlineAssign, allowComma)
 			}
 			if identStart >= 2 && s[identStart-2:identStart] == "::" {
-				return hasValidPSStaticTypePrefix(s, identStart-2)
+				return hasValidPSStaticTypePrefix(s, identStart-2, exprMode, allowInlineAssign, allowComma)
 			}
 			if identStart >= 2 && s[identStart-1] == ':' {
 				scopeEnd := identStart - 1
@@ -1051,7 +1178,7 @@ func hasValidPSMemberReceiver(s string, dotIdx int) bool {
 				for scopeStart > 0 && isIdentContByte(s[scopeStart-1]) {
 					scopeStart--
 				}
-				if scopeStart > 0 && s[scopeStart-1] == '$' && (scopeStart-1 == 0 || isPSBoundaryByte(s[scopeStart-2])) {
+				if scopeStart > 0 && s[scopeStart-1] == '$' && isSafePSExprRootPrefix(s, scopeStart-1, exprMode, allowInlineAssign, allowComma) {
 					scope := strings.ToLower(s[scopeStart:scopeEnd])
 					return scope == "env" || scope == "global" || scope == "script" || scope == "local" || scope == "private"
 				}
@@ -1070,10 +1197,11 @@ func hasValidPSMemberReceiver(s string, dotIdx int) bool {
 	return false
 }
 
-// isPowerShellMethodCallPrefix returns true ONLY when prefix ends with a valid
+// isPowerShellMethodCallPrefixWithMode returns true ONLY when prefix ends with a valid
 // PowerShell member (.Method) or static (::Method) method access (optionally
-// followed by generic type arguments [TypeArg,...]), anchored on a valid receiver.
-func isPowerShellMethodCallPrefix(prefix string) bool {
+// followed by generic type arguments [TypeArg,...]), anchored on a valid receiver
+// permitted by the active PowerShell mode (expression mode vs command argument mode).
+func isPowerShellMethodCallPrefixWithMode(prefix string, exprMode, allowInlineAssign, allowComma bool) bool {
 	if prefix == "" {
 		return false
 	}
@@ -1104,18 +1232,63 @@ func isPowerShellMethodCallPrefix(prefix string) bool {
 		return false
 	}
 	if identStart >= 2 && prefix[identStart-2:identStart] == "::" {
-		return hasValidPSStaticTypePrefix(prefix, identStart-2)
+		return hasValidPSStaticTypePrefix(prefix, identStart-2, exprMode, allowInlineAssign, allowComma)
 	}
 	if identStart >= 1 && prefix[identStart-1] == '.' {
 		if identStart >= 2 && prefix[identStart-2] == '.' {
 			return false
 		}
-		return hasValidPSMemberReceiver(prefix, identStart-1)
+		return hasValidPSMemberReceiver(prefix, identStart-1, exprMode, allowInlineAssign, allowComma)
 	}
 	return false
 }
 
+func isPowerShellMethodCallPrefix(prefix string) bool {
+	return isPowerShellMethodCallPrefixWithMode(prefix, true, true, true)
+}
+
+type psTokenMode int
+
+const (
+	psModeDefault psTokenMode = iota
+	psModeAssignRHS
+	psModeMethodArgs
+)
+
+func psMethodCallContext(tokens []shellToken, psMode psTokenMode) (exprMode, allowInlineAssign, allowComma bool) {
+	switch psMode {
+	case psModeMethodArgs:
+		return true, false, true
+	case psModeAssignRHS:
+		if len(tokens) == 0 {
+			return true, false, true
+		}
+		valid, expectOp := evalPSSafeExprPrefix(tokens, true)
+		if valid && expectOp {
+			return true, false, true
+		}
+		return false, false, false
+	}
+	if len(tokens) == 0 {
+		return true, true, false
+	}
+	if rhsIdx, _, ok := extractPSScalarAssignPrefix(tokens); ok {
+		if rhsIdx == len(tokens) {
+			return true, false, true
+		}
+		valid, expectOp := evalPSSafeExprPrefix(tokens[rhsIdx:], true)
+		if valid && expectOp {
+			return true, false, true
+		}
+	}
+	return false, false, false
+}
+
 func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool) ([]shellToken, DenialCode, string) {
+	return tokenizeSegmentForDialectWithMode(seg, dialect, autoCompat, psModeDefault)
+}
+
+func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCompat bool, psMode psTokenMode) ([]shellToken, DenialCode, string) {
 	if dialect == "" || dialect == DialectAuto {
 		dialect = DialectPOSIX
 	}
@@ -1561,7 +1734,8 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			isCallArgList := false
 			if dialect == DialectPowerShell {
 				rawPrefix := stripPSLineCont(seg[tokStart:i])
-				isCallArgList = isPowerShellMethodCallPrefix(rawPrefix)
+				exprMode, allowInlineAssign, allowComma := psMethodCallContext(tokens, psMode)
+				isCallArgList = isPowerShellMethodCallPrefixWithMode(rawPrefix, exprMode, allowInlineAssign, allowComma)
 			} else if dialect == DialectPOSIX {
 				prevByte := seg[i-1]
 				isCallArgList = isIdentContByte(prevByte) || prevByte == ']'
@@ -1581,7 +1755,11 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 						(dialect == DialectPOSIX && strings.ContainsRune(inner, '`')) ||
 						(dialect == DialectPowerShell && strings.ContainsRune(inner, '(')))
 				if needSubScan {
-					if subToks, sc, smsg := tokenizeSegmentForDialect(inner, dialect, autoCompat); sc == DenialNone {
+					childMode := psModeDefault
+					if dialect == DialectPowerShell {
+						childMode = psModeMethodArgs
+					}
+					if subToks, sc, smsg := tokenizeSegmentForDialectWithMode(inner, dialect, autoCompat, childMode); sc == DenialNone {
 						isAssignParen := strings.ContainsRune(cur.String(), '=')
 						for _, st := range subToks {
 							if st.hasExpand && isAssignParen {
@@ -4899,6 +5077,9 @@ func isSafePSCompositeToken(raw string, allowScannedParen bool) bool {
 		if isSafePSAttachedUnaryOrCast(p, allowScannedParen) {
 			continue
 		}
+		if strings.HasPrefix(p, "[") && strings.HasSuffix(p, ")") && isSafeStaticDotNetCall(shellToken{val: p, raw: p}, allowScannedParen) {
+			continue
+		}
 		if p[0] == '\'' || p[0] == '"' {
 			if !isSafePSQuotedLiteral(p, allowScannedParen) {
 				return false
@@ -4992,7 +5173,7 @@ func isSafePSAttachedUnaryOrCast(raw string, allowAlreadyScannedCmdSub bool) boo
 		return true
 	}
 	if strings.HasPrefix(prefix, "[") && strings.HasSuffix(prefix, "]") {
-		return hasValidPSStaticTypePrefix(prefix, len(prefix))
+		return hasValidPSStaticTypePrefix(prefix, len(prefix), true, false, false)
 	}
 	return false
 }
@@ -5025,17 +5206,17 @@ func allCmdSubsCoveredByParent(parentToks, rhsToks []shellToken) bool {
 	return true
 }
 
-func isSafePowerShellExprRHS(toks []shellToken, allowAlreadyScannedCmdSub bool) bool {
+func evalPSSafeExprPrefix(toks []shellToken, allowAlreadyScannedCmdSub bool) (valid bool, expectOperand bool) {
 	if len(toks) == 0 {
-		return true
+		return true, true
 	}
 	if len(toks) == 1 && toks[0].isBlock {
-		return true
+		return true, false
 	}
-	expectOperand := true
+	expectOperand = true
 	for _, t := range toks {
 		if t.isBlock || (!t.leadQuoted() && (t.val == "&" || t.val == "." || t.val == "|")) {
-			return false
+			return false, false
 		}
 		low := strings.ToLower(t.val)
 		if expectOperand {
@@ -5051,7 +5232,7 @@ func isSafePowerShellExprRHS(toks []shellToken, allowAlreadyScannedCmdSub bool) 
 				continue
 			}
 			if !isSafePSValueToken(t, allowAlreadyScannedCmdSub) {
-				return false
+				return false, false
 			}
 			if strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",") {
 				expectOperand = true
@@ -5072,47 +5253,58 @@ func isSafePowerShellExprRHS(toks []shellToken, allowAlreadyScannedCmdSub bool) 
 			expectOperand = strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",")
 			continue
 		}
-		return false
+		return false, false
 	}
-	return !expectOperand
+	return true, expectOperand
 }
 
-func isPowerShellScalarAssign(tokens []shellToken) (rhsStart string, isScalarLiteralOrVar bool, matched bool) {
+func isSafePowerShellExprRHS(toks []shellToken, allowAlreadyScannedCmdSub bool) bool {
+	valid, expectOperand := evalPSSafeExprPrefix(toks, allowAlreadyScannedCmdSub)
+	return valid && !expectOperand
+}
+
+func extractPSScalarAssignPrefix(tokens []shellToken) (rhsStartIdx int, rhsRawFirst string, matched bool) {
 	if len(tokens) == 0 || tokens[0].leadQuoted() {
-		return "", false, false
+		return 0, "", false
 	}
 	t0 := tokens[0].val
 	if !strings.HasPrefix(t0, "$") || hasPowerShellEnvPrefix(t0) {
-		return "", false, false
+		return 0, "", false
 	}
-	var rhsRawFirst string
-	var rhsRest []shellToken
 	if eq := strings.IndexByte(t0, '='); eq > 1 {
 		lhsName := t0[1:eq]
 		if strings.HasPrefix(lhsName, "{") && strings.HasSuffix(lhsName, "}") {
 			lhsName = lhsName[1 : len(lhsName)-1]
 		}
 		if lhsName == "" || !isEnvAssignKey(lhsName) {
-			return "", false, false
+			return 0, "", false
 		}
 		if rawEq := strings.IndexByte(tokens[0].raw, '='); rawEq >= 0 {
 			rhsRawFirst = tokens[0].raw[rawEq+1:]
 		} else {
 			rhsRawFirst = t0[eq+1:]
 		}
-		rhsRest = tokens[1:]
-	} else if len(tokens) >= 2 && !tokens[1].leadQuoted() && tokens[1].val == "=" {
+		return 1, rhsRawFirst, true
+	}
+	if len(tokens) >= 2 && !tokens[1].leadQuoted() && tokens[1].val == "=" {
 		lhsName := t0[1:]
 		if strings.HasPrefix(lhsName, "{") && strings.HasSuffix(lhsName, "}") {
 			lhsName = lhsName[1 : len(lhsName)-1]
 		}
 		if lhsName == "" || !isEnvAssignKey(lhsName) {
-			return "", false, false
+			return 0, "", false
 		}
-		rhsRest = tokens[2:]
-	} else {
+		return 2, "", true
+	}
+	return 0, "", false
+}
+
+func isPowerShellScalarAssign(tokens []shellToken) (rhsStart string, isScalarLiteralOrVar bool, matched bool) {
+	rhsStartIdx, rhsRawFirst, ok := extractPSScalarAssignPrefix(tokens)
+	if !ok {
 		return "", false, false
 	}
+	rhsRest := tokens[rhsStartIdx:]
 
 	var rhsParts []string
 	if rhsRawFirst != "" {
@@ -5129,7 +5321,7 @@ func isPowerShellScalarAssign(tokens []shellToken) (rhsStart string, isScalarLit
 	if rhsStr == "" {
 		return "", true, true
 	}
-	rhsToks, code, _ := tokenizeSegmentForDialect(rhsStr, DialectPowerShell, false)
+	rhsToks, code, _ := tokenizeSegmentForDialectWithMode(rhsStr, DialectPowerShell, false, psModeAssignRHS)
 	if code != DenialNone {
 		return rhsStr, false, true
 	}
@@ -5436,13 +5628,6 @@ func parseCommandRecursive(
 			continue
 		}
 
-		// Scan all active command substitutions $(...), @(...), `...` in this segment.
-		if forb, unsup := scanCmdSubs(tokens); forb != nil {
-			return *forb
-		} else if unsup != nil {
-			return *unsup
-		}
-
 		if dialect == DialectPowerShell || autoCompat {
 			if rhsStr, isSafe, isAssign := isPowerShellScalarAssign(tokens); isAssign {
 				if !isSafe && rhsStr != "" {
@@ -5474,10 +5659,24 @@ func parseCommandRecursive(
 						return subRes
 					}
 					targets = append(targets, subRes.Targets...)
+					popSubshells()
+					continue
+				}
+				if forb, unsup := scanCmdSubs(tokens); forb != nil {
+					return *forb
+				} else if unsup != nil {
+					return *unsup
 				}
 				popSubshells()
 				continue
 			}
+		}
+
+		// Scan all active command substitutions $(...), @(...), `...` in this segment.
+		if forb, unsup := scanCmdSubs(tokens); forb != nil {
+			return *forb
+		} else if unsup != nil {
+			return *unsup
 		}
 
 		segHasInputRedir := false
