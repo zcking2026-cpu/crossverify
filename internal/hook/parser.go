@@ -464,6 +464,31 @@ func splitSegmentsForDialect(cmdLine string, dialect ShellDialect) ([]shellSegme
 	return splitSegmentsForDialectWithCompat(cmdLine, dialect, false)
 }
 
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func matchLineCont(s string, escIdx int) int {
+	if escIdx+1 >= len(s) {
+		return 0
+	}
+	if s[escIdx+1] == '\n' {
+		return 2
+	}
+	if s[escIdx+1] == '\r' && escIdx+2 < len(s) && s[escIdx+2] == '\n' {
+		return 3
+	}
+	return 0
+}
+
 func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, autoCompat bool) ([]shellSegment, DenialCode, string) {
 	if dialect == DialectCmd {
 		return splitCmdSegmentsChecked(cmdLine)
@@ -500,6 +525,10 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 			// quote == '"'
 			if dialect == DialectPOSIX {
 				if ch == '\\' && i+1 < len(cmdLine) {
+					if step := matchLineCont(cmdLine, i); step > 0 {
+						i += step - 1
+						continue
+					}
 					nxt := cmdLine[i+1]
 					if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' || nxt == '\n' {
 						cur.WriteByte(ch)
@@ -557,12 +586,20 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 
 		// Unquoted
 		if dialect == DialectPOSIX && ch == '\\' && i+1 < len(cmdLine) {
+			if step := matchLineCont(cmdLine, i); step > 0 {
+				i += step - 1
+				continue
+			}
 			cur.WriteByte(ch)
 			cur.WriteByte(cmdLine[i+1])
 			i++
 			continue
 		}
 		if dialect == DialectPowerShell && ch == '`' && i+1 < len(cmdLine) {
+			if step := matchLineCont(cmdLine, i); step > 0 {
+				i += step - 1
+				continue
+			}
 			cur.WriteByte(ch)
 			cur.WriteByte(cmdLine[i+1])
 			i++
@@ -605,7 +642,10 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 			i = endIdx
 			continue
 		}
-		if (dialect == DialectPowerShell || (autoCompat && (strings.TrimSpace(cur.String()) == "&" || strings.TrimSpace(cur.String()) == "."))) && ch == '{' {
+		trimmedCurPre := strings.TrimSpace(cur.String())
+		isPSBraceCall := dialect == DialectPowerShell || (autoCompat && (trimmedCurPre == "&" || trimmedCurPre == "." ||
+			(strings.HasPrefix(trimmedCurPre, "$") && (strings.HasSuffix(trimmedCurPre, "=&") || strings.HasSuffix(trimmedCurPre, "= &") || strings.HasSuffix(trimmedCurPre, "=.") || strings.HasSuffix(trimmedCurPre, "= .")))))
+		if isPSBraceCall && ch == '{' {
 			// Skip PowerShell ${...} variable braces here; only scriptblock '{' needs brace balancing.
 			if i == 0 || cmdLine[i-1] != '$' {
 				endIdx, c, msg := consumeBalancedBrace(cmdLine, i, DialectPowerShell)
@@ -629,7 +669,13 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 			}
 			prevIsRedir := i > 0 && (cmdLine[i-1] == '>' || cmdLine[i-1] == '<')
 			nextIsRedir := i+1 < len(cmdLine) && cmdLine[i+1] == '>'
-			if !prevIsRedir && !nextIsRedir && strings.TrimSpace(strings.TrimLeft(cur.String(), "(")) != "" {
+			trimmedCur := strings.TrimSpace(cur.String())
+			isPSCallContext := (dialect == DialectPowerShell && (strings.HasSuffix(trimmedCur, "=") ||
+				strings.HasSuffix(trimmedCur, "(") ||
+				strings.HasSuffix(trimmedCur, "{") ||
+				strings.HasSuffix(trimmedCur, ","))) ||
+				(autoCompat && strings.HasPrefix(trimmedCur, "$") && strings.HasSuffix(trimmedCur, "="))
+			if !prevIsRedir && !nextIsRedir && !isPSCallContext && strings.TrimSpace(strings.TrimLeft(cur.String(), "(")) != "" {
 				flush("&")
 				continue
 			}
@@ -685,6 +731,11 @@ func splitCmdSegmentsChecked(cmdLine string) ([]shellSegment, DenialCode, string
 			continue
 		}
 		if ch == '^' {
+			if step := matchLineCont(cmdLine, i); step > 0 {
+				prevRedir = false
+				i += step - 1
+				continue
+			}
 			if i+1 < len(cmdLine) {
 				cur.WriteByte(ch)
 				cur.WriteByte(cmdLine[i+1])
@@ -917,6 +968,10 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 				continue
 			}
 			if ch == '^' {
+				if step := matchLineCont(seg, i); step > 0 {
+					i += step - 1
+					continue
+				}
 				if !hasToken {
 					tokStart = i
 				}
@@ -926,8 +981,15 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 				}
 				continue
 			}
-			if ch == ' ' || ch == '\t' {
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
 				flushToken(i)
+				continue
+			}
+			if ch == '<' && !tokRedir && hasToken && !isAllDigits(cur.String()) {
+				flushToken(i)
+				tokStart = i
+				tokRedir = true
+				writeBoth(ch)
 				continue
 			}
 			if !hasToken {
@@ -958,6 +1020,10 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			// quote == '"'
 			if dialect == DialectPOSIX {
 				if ch == '\\' && i+1 < len(seg) {
+					if step := matchLineCont(seg, i); step > 0 {
+						i += step - 1
+						continue
+					}
 					nxt := seg[i+1]
 					if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' || nxt == '\n' {
 						writeBoth(nxt)
@@ -1049,7 +1115,7 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 		}
 
 		// Unquoted POSIX / PowerShell
-		if ch == ' ' || ch == '\t' {
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
 			flushToken(i)
 			continue
 		}
@@ -1061,7 +1127,11 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			if i+1 < len(seg) {
 				nxt = seg[i+1]
 			}
-			if nxt == '"' || nxt == '\'' || nxt == '{' || nxt == '(' || nxt == '$' {
+			splitCall := nxt == '"' || nxt == '\'' || nxt == '{' || nxt == '(' || nxt == '$'
+			if !splitCall && ch == '&' && len(tokens) == 0 && nxt != 0 && nxt != ' ' && nxt != '\t' && nxt != '\n' && nxt != '\r' && nxt != '&' && nxt != '>' {
+				splitCall = true
+			}
+			if splitCall {
 				tokens = append(tokens, shellToken{val: string(ch), raw: string(ch)})
 				hasToken = false
 				continue
@@ -1120,11 +1190,19 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			continue
 		}
 		if dialect == DialectPOSIX && ch == '\\' && i+1 < len(seg) {
+			if step := matchLineCont(seg, i); step > 0 {
+				i += step - 1
+				continue
+			}
 			writeBoth(seg[i+1])
 			i++
 			continue
 		}
 		if dialect == DialectPowerShell && ch == '`' && i+1 < len(seg) {
+			if step := matchLineCont(seg, i); step > 0 {
+				i += step - 1
+				continue
+			}
 			writeBoth(unescapePSChar(seg[i+1]))
 			i++
 			continue
@@ -1168,6 +1246,13 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			elemExpand = true
 		}
 		if ch == '<' {
+			if !tokRedir && hasToken && !isAllDigits(cur.String()) {
+				flushToken(i)
+				tokStart = i
+				tokRedir = true
+				writeBoth(ch)
+				continue
+			}
 			tokRedir = true
 		}
 		if ch == '(' && cur.Len() > 0 {
@@ -1176,10 +1261,10 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 			if c != DenialNone {
 				return nil, c, msg
 			}
-			// If PowerShell $() inside, scan subexprs
+			// Scan command substitutions / expansions inside POSIX array literals or PowerShell calls.
 			inner := seg[i+1 : endIdx]
-			if dialect == DialectPowerShell && strings.Contains(inner, "$(") {
-				// collect nested $(...) cleanly
+			if (dialect == DialectPOSIX || dialect == DialectPowerShell) &&
+				(strings.ContainsRune(inner, '$') || (dialect == DialectPOSIX && strings.ContainsRune(inner, '`'))) {
 				if subToks, sc, smsg := tokenizeSegmentForDialect(inner, dialect, autoCompat); sc == DenialNone {
 					for _, st := range subToks {
 						if st.hasExpand {
@@ -1261,6 +1346,30 @@ func quoteJoinArgsForDialect(args []string, dialect ShellDialect) string {
 
 func quoteJoinArgs(args []string) string {
 	return quoteJoinArgsForDialect(args, DialectPOSIX)
+}
+
+func quoteJoinPowerShellCommandTokens(toks []shellToken) string {
+	parts := make([]string, 0, len(toks))
+	for _, t := range toks {
+		if t.isBlock && t.raw != "" {
+			parts = append(parts, t.raw)
+			continue
+		}
+		if t.val == "&" || t.val == "." || t.val == ";" || t.val == "&&" || t.val == "||" || t.val == "|" {
+			parts = append(parts, t.val)
+			continue
+		}
+		if !t.leadQuoted() && strings.HasPrefix(t.val, "&") && len(t.val) > 1 {
+			parts = append(parts, "& "+quoteJoinArgsForDialect([]string{t.val[1:]}, DialectPowerShell))
+			continue
+		}
+		if !t.leadQuoted() && t.quoted && strings.HasPrefix(t.val, ".") && len(t.val) > 1 {
+			parts = append(parts, ". "+quoteJoinArgsForDialect([]string{t.val[1:]}, DialectPowerShell))
+			continue
+		}
+		parts = append(parts, quoteJoinArgsForDialect([]string{t.val}, DialectPowerShell))
+	}
+	return strings.Join(parts, " ")
 }
 
 func tokenSliceValues(toks []shellToken) []string {
@@ -1590,9 +1699,6 @@ func unwrapSimplePrefixWrapper(exe string, spec simplePrefixSpec, tokens []shell
 	j := 1
 	for ; j < len(tokens); j++ {
 		tok := tokens[j]
-		if tok.leadQuoted() {
-			break
-		}
 		if tok.val == "--" {
 			j++
 			break
@@ -1750,11 +1856,29 @@ func unwrapWrapperOrSubshell(
 			res.childDialect = DialectPOSIX
 		}
 		stopFlags := false
-		var splitPrefix string
+		usedSplitS := false
+		spliceSplitPayload := func(payload string, atIdx int) ([]shellToken, bool) {
+			if usedSplitS {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = "nested or repeated env -S/--split-string is not supported; failing closed"
+				return nil, false
+			}
+			usedSplitS = true
+			splitToks, sc, se := tokenizeSegmentForDialect(payload, DialectPOSIX, false)
+			if sc != DenialNone {
+				res.failCode = sc
+				res.failErr = se
+				return nil, false
+			}
+			rem := make([]shellToken, 0, len(splitToks)+len(tokens)-(atIdx+1))
+			rem = append(rem, splitToks...)
+			rem = append(rem, tokens[atIdx+1:]...)
+			return append(tokens[:atIdx+1], rem...), true
+		}
 		j := 1
 		for ; j < len(tokens); j++ {
 			tok := tokens[j]
-			if !stopFlags && !tok.leadQuoted() {
+			if !stopFlags {
 				if tok.val == "--" {
 					stopFlags = true
 					j++
@@ -1832,8 +1956,13 @@ func unwrapWrapperOrSubshell(
 						res.failErr = "env -S/--split-string missing or dynamic payload"
 						return res
 					}
-					splitPrefix = tokens[j+1].val
+					payload := tokens[j+1].val
 					j++
+					var ok bool
+					tokens, ok = spliceSplitPayload(payload, j)
+					if !ok {
+						return res
+					}
 					continue
 				}
 				if strings.HasPrefix(tok.val, "--split-string=") {
@@ -1843,7 +1972,11 @@ func unwrapWrapperOrSubshell(
 						res.failErr = "env --split-string= missing or dynamic payload"
 						return res
 					}
-					splitPrefix = sval
+					var ok bool
+					tokens, ok = spliceSplitPayload(sval, j)
+					if !ok {
+						return res
+					}
 					continue
 				}
 				if strings.HasPrefix(tok.val, "-S") && len(tok.val) > 2 {
@@ -1853,7 +1986,11 @@ func unwrapWrapperOrSubshell(
 						res.failErr = "env -S dynamic payload"
 						return res
 					}
-					splitPrefix = sval
+					var ok bool
+					tokens, ok = spliceSplitPayload(sval, j)
+					if !ok {
+						return res
+					}
 					continue
 				}
 				if tok.val == "-a" || tok.val == "--argv0" || tok.val == "--block-signal" || tok.val == "--ignore-signal" || tok.val == "--default-signal" {
@@ -1887,18 +2024,11 @@ func unwrapWrapperOrSubshell(
 			}
 			break
 		}
-		var parts []string
-		if splitPrefix != "" {
-			parts = append(parts, splitPrefix)
-		}
-		if j < len(tokens) {
-			parts = append(parts, quoteJoinArgsForDialect(tokenSliceValues(tokens[j:]), res.childDialect))
-		}
-		if len(parts) == 0 {
+		if j >= len(tokens) {
 			res.noCommand = true
 			return res
 		}
-		res.childScript = strings.Join(parts, " ")
+		res.childScript = quoteJoinArgsForDialect(tokenSliceValues(tokens[j:]), res.childDialect)
 		return res
 
 	case "sudo":
@@ -1908,7 +2038,7 @@ func unwrapWrapperOrSubshell(
 		j := 1
 		for ; j < len(tokens); j++ {
 			tok := tokens[j]
-			if !stopFlags && !tok.leadQuoted() {
+			if !stopFlags {
 				if tok.val == "--" {
 					stopFlags = true
 					j++
@@ -2111,11 +2241,6 @@ func unwrapWrapperOrSubshell(
 		res.childDialect = DialectPowerShell
 		for j := 1; j < len(tokens); j++ {
 			tok := tokens[j]
-			if tok.leadQuoted() {
-				res.failCode = DenialSyntaxOpaqueExec
-				res.failErr = "PowerShell positional script execution is opaque"
-				return res
-			}
 			low := strings.ToLower(tok.val)
 			flagName := low
 			colonVal := ""
@@ -2184,8 +2309,8 @@ func unwrapWrapperOrSubshell(
 					if j+1 == len(tokens) {
 						res.childScript = colonVal
 					} else {
-						args := append([]string{colonVal}, tokenSliceValues(tokens[j+1:])...)
-						res.childScript = quoteJoinArgsForDialect(args, DialectPowerShell)
+						args := append([]shellToken{{val: colonVal, raw: colonVal}}, tokens[j+1:]...)
+						res.childScript = quoteJoinPowerShellCommandTokens(args)
 					}
 					return res
 				}
@@ -2195,13 +2320,9 @@ func unwrapWrapperOrSubshell(
 					return res
 				}
 				if j+2 == len(tokens) {
-					if tokens[j+1].isBlock {
-						res.childScript = tokens[j+1].val
-					} else {
-						res.childScript = tokens[j+1].val
-					}
+					res.childScript = tokens[j+1].val
 				} else {
-					res.childScript = quoteJoinArgsForDialect(tokenSliceValues(tokens[j+1:]), DialectPowerShell)
+					res.childScript = quoteJoinPowerShellCommandTokens(tokens[j+1:])
 				}
 				return res
 			}
@@ -2294,12 +2415,10 @@ func unwrapWrapperOrSubshell(
 		var fileTok *shellToken
 		var argToks []shellToken
 		var pos []shellToken
-		hasUnmodeled := false
-		unmodeledName := ""
 
 		for j := 1; j < len(tokens); j++ {
 			tok := tokens[j]
-			if !tok.leadQuoted() && strings.HasPrefix(tok.val, "-") {
+			if !tok.leadQuoted() && strings.HasPrefix(tok.val, "-") && !(strings.HasPrefix(tok.val, "--") && tok.val != "--%" && (len(pos) > 0 || fileTok != nil)) {
 				low := strings.ToLower(tok.val)
 				flagName := low
 				colonVal := ""
@@ -2354,7 +2473,10 @@ func unwrapWrapperOrSubshell(
 						argToks = append(argToks, nxt)
 						j++
 					}
-				case flagName == "-wait" || flagName == "-nonewwindow" || flagName == "-passthru":
+				case flagName == "-wait" || flagName == "-nonewwindow" || flagName == "-passthru" ||
+					flagName == "-loaduserprofile" || flagName == "-verbose" || flagName == "-vb" ||
+					flagName == "-debug" || flagName == "-db" || flagName == "-whatif" || flagName == "-wi" ||
+					flagName == "-confirm" || flagName == "-cf":
 					continue
 				case flagName == "-usenewevironment" || flagName == "-usenewenvironment":
 					res.childIndex = ""
@@ -2364,11 +2486,9 @@ func unwrapWrapperOrSubshell(
 					res.childEnv = map[string]trackedEnvValue{}
 					res.childIgnoreEnv = true
 				default:
-					hasUnmodeled = true
-					unmodeledName = tok.val
-					if !hasColon && j+1 < len(tokens) && (tokens[j+1].leadQuoted() || !strings.HasPrefix(tokens[j+1].val, "-")) {
-						j++
-					}
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("Start-Process unmodeled option %q; failing closed", tok.val)
+					return res
 				}
 				continue
 			}
@@ -2390,20 +2510,6 @@ func unwrapWrapperOrSubshell(
 			res.failCode = DenialSyntaxDynamicExec
 			res.failErr = "Start-Process dynamic -FilePath"
 			return res
-		}
-		targetExe := exeBaseName(fileTok.val)
-		isSensitiveTarget := targetExe == "git" || targetExe == "git.exe" ||
-			targetExe == "crossverify" || targetExe == "crossverify.exe" ||
-			isShellExeName(targetExe) ||
-			targetExe == "env" || targetExe == "sudo" ||
-			targetExe == "eval" || targetExe == "invoke-expression" || targetExe == "iex" ||
-			targetExe == "invoke-command" || targetExe == "icm"
-		if hasUnmodeled {
-			if isSensitiveTarget || strings.EqualFold(unmodeledName, "-Credential") || strings.EqualFold(unmodeledName, "-Verb") {
-				res.failCode = DenialUnsupportedSyntax
-				res.failErr = fmt.Sprintf("Start-Process unmodeled option %q; failing closed", unmodeledName)
-				return res
-			}
 		}
 		flatArgs, ok := flattenStartProcessArgs(argToks)
 		if !ok {
@@ -2928,7 +3034,7 @@ func parsePowerShellDollarEnvAssign(trimmed string) (shellEnvUpdate, bool) {
 	}
 	// Parse value with PowerShell tokenizer to handle quotes & backtick escapes accurately.
 	toks, code, _ := tokenizeSegmentForDialect(rawVal, DialectPowerShell, false)
-	if code == DenialNone && len(toks) == 1 {
+	if code == DenialNone && len(toks) == 1 && !toks[0].isParenExpr {
 		val := toks[0].val
 		dyn := toks[0].hasExpand || toks[0].hasCmdSub || valueHasDynamicExpansionForDialect(rawVal, DialectPowerShell)
 		return shellEnvUpdate{
@@ -2943,7 +3049,7 @@ func parsePowerShellDollarEnvAssign(trimmed string) (shellEnvUpdate, bool) {
 		name:            name,
 		val:             unwrapEnvAssignmentValue(rawVal),
 		set:             true,
-		dynamic:         valueHasDynamicExpansionForDialect(rawVal, DialectPowerShell),
+		dynamic:         code != DenialNone || len(toks) != 1 || toks[0].isParenExpr || valueHasDynamicExpansionForDialect(rawVal, DialectPowerShell),
 		caseInsensitive: true,
 	}, true
 }
@@ -3255,7 +3361,7 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 					name:            key,
 					val:             valTok.val,
 					set:             true,
-					dynamic:         valTok.hasExpand || valTok.hasCmdSub,
+					dynamic:         valTok.hasExpand || valTok.hasCmdSub || valTok.isParenExpr || len(pos) > 1,
 					caseInsensitive: true,
 				}}, true
 
@@ -3679,8 +3785,12 @@ func hasCmdSensitiveSyntax(cmdLine string) bool {
 }
 
 func isExplicitWrapperNativeSyntax(cmdLine string, targetDialect ShellDialect) bool {
-	trimmed := strings.TrimSpace(cmdLine)
-	toks, code, _ := tokenizeSegmentForDialect(trimmed, targetDialect, false)
+	segs, segCode, _ := splitSegmentsForDialectWithCompat(cmdLine, targetDialect, true)
+	if segCode != DenialNone || len(segs) == 0 {
+		return false
+	}
+	firstSeg := strings.TrimSpace(segs[0].text)
+	toks, code, _ := tokenizeSegmentForDialect(firstSeg, targetDialect, false)
 	if code != DenialNone || len(toks) == 0 {
 		return false
 	}
@@ -3689,10 +3799,10 @@ func isExplicitWrapperNativeSyntax(cmdLine string, targetDialect ShellDialect) b
 	case DialectPOSIX:
 		return (exe == "sh" || exe == "sh.exe" || exe == "bash" || exe == "bash.exe" ||
 			exe == "zsh" || exe == "zsh.exe" || exe == "dash" || exe == "dash.exe") &&
-			strings.Contains(trimmed, `\"`)
+			strings.Contains(firstSeg, `\"`)
 	case DialectPowerShell:
 		return (exe == "pwsh" || exe == "pwsh.exe" || exe == "powershell" || exe == "powershell.exe") &&
-			strings.Contains(trimmed, "`\"")
+			strings.Contains(firstSeg, "`\"")
 	}
 	return false
 }
@@ -3769,22 +3879,47 @@ func targetsEqual(a, b []commitTarget) bool {
 	return true
 }
 
-func sameActionsAndDirs(a, b []commitTarget) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].action != b[i].action || a[i].workDir != b[i].workDir || a[i].gitDir != b[i].gitDir || a[i].workTree != b[i].workTree {
+func isWordIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func containsWordFolded(haystack, word string) bool {
+	start := 0
+	for {
+		idx := strings.Index(haystack[start:], word)
+		if idx < 0 {
 			return false
 		}
+		abs := start + idx
+		leftOK := abs == 0 || !isWordIdentByte(haystack[abs-1])
+		rightIdx := abs + len(word)
+		rightOK := rightIdx >= len(haystack) || !isWordIdentByte(haystack[rightIdx])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
 	}
-	return true
 }
 
 func containsSensitiveTokenWord(cmdLine string) bool {
 	low := strings.ToLower(cmdLine)
-	for _, kw := range []string{"git", "crossverify", "eval", "iex", "invoke-expression", "invoke-command", "icm"} {
-		if strings.Contains(low, kw) {
+	deobf := strings.Map(func(r rune) rune {
+		switch r {
+		case '\\', '`', '^', '\'', '"':
+			return -1
+		}
+		return r
+	}, low)
+	for _, s := range []string{low, deobf} {
+		for _, kw := range []string{
+			"git", "crossverify", "eval", "iex", "invoke-expression", "invoke-command", "icm",
+			"start-process", "saps", "sudo", "set-item", "new-item",
+		} {
+			if strings.Contains(s, kw) {
+				return true
+			}
+		}
+		if containsWordFolded(s, "env") {
 			return true
 		}
 	}
@@ -3808,7 +3943,7 @@ func reconcileAutoDialectResults(cmdLine string, posixRes, psRes ParseResult, ha
 		if posixRes.Status != ParseUnsupported && isExplicitWrapperNativeSyntax(cmdLine, DialectPOSIX) {
 			if (psRes.Status == ParseUnsupported && psRes.UnsupportedCode == DenialSyntaxUnclosedQuote &&
 				(posixRes.Status == ParseOKGated || !containsSensitiveTokenWord(cmdLine))) ||
-				(psRes.Status == posixRes.Status && sameActionsAndDirs(posixRes.Targets, psRes.Targets)) {
+				(psRes.Status == posixRes.Status && targetsEqual(posixRes.Targets, psRes.Targets)) {
 				posixRes.Dialect = DialectAuto
 				return posixRes
 			}
@@ -3816,7 +3951,7 @@ func reconcileAutoDialectResults(cmdLine string, posixRes, psRes ParseResult, ha
 		if psRes.Status != ParseUnsupported && isExplicitWrapperNativeSyntax(cmdLine, DialectPowerShell) {
 			if (posixRes.Status == ParseUnsupported && posixRes.UnsupportedCode == DenialSyntaxUnclosedQuote &&
 				(psRes.Status == ParseOKGated || !containsSensitiveTokenWord(cmdLine))) ||
-				(posixRes.Status == psRes.Status && sameActionsAndDirs(psRes.Targets, posixRes.Targets)) {
+				(posixRes.Status == psRes.Status && targetsEqual(psRes.Targets, posixRes.Targets)) {
 				psRes.Dialect = DialectAuto
 				return psRes
 			}
@@ -3936,57 +4071,71 @@ func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect,
 }
 
 func isPowerShellScalarAssign(tokens []shellToken) (rhsStart string, isScalarLiteralOrVar bool, matched bool) {
-	if len(tokens) == 0 || tokens[0].quoted {
+	if len(tokens) == 0 || tokens[0].leadQuoted() {
 		return "", false, false
 	}
 	t0 := tokens[0].val
 	if !strings.HasPrefix(t0, "$") || hasPowerShellEnvPrefix(t0) {
 		return "", false, false
 	}
-	// Check `$var = ...` or `${var} = ...` or `$var=...`
+	var rhsRawFirst string
+	var rhsRest []shellToken
 	if eq := strings.IndexByte(t0, '='); eq > 1 {
 		lhsName := t0[1:eq]
 		if strings.HasPrefix(lhsName, "{") && strings.HasSuffix(lhsName, "}") {
 			lhsName = lhsName[1 : len(lhsName)-1]
 		}
-		if lhsName != "" && isEnvAssignKey(lhsName) {
-			rhsFirst := t0[eq+1:]
-			if rhsFirst == "" && len(tokens) == 1 {
-				return "", true, true
-			}
-			// Reconstruct RHS tokens
-			var rhsParts []string
-			if rhsFirst != "" {
-				rhsParts = append(rhsParts, quoteJoinArgsForDialect([]string{rhsFirst}, DialectPowerShell))
-			}
-			if len(tokens) > 1 {
-				rhsParts = append(rhsParts, quoteJoinArgsForDialect(tokenSliceValues(tokens[1:]), DialectPowerShell))
-			}
-			rhsStr := strings.Join(rhsParts, " ")
-			if rhsFirst == "" && len(tokens) > 1 {
-				t1 := tokens[1]
-				isSafe := t1.quoted || t1.isParenExpr || t1.isBlock || strings.HasPrefix(t1.val, "$") || strings.HasPrefix(t1.val, "@(") || (len(t1.val) > 0 && t1.val[0] >= '0' && t1.val[0] <= '9')
-				return rhsStr, isSafe, true
-			}
-			return rhsStr, true, true
+		if lhsName == "" || !isEnvAssignKey(lhsName) {
+			return "", false, false
 		}
-	}
-	if len(tokens) >= 2 && !tokens[1].quoted && tokens[1].val == "=" {
+		if rawEq := strings.IndexByte(tokens[0].raw, '='); rawEq >= 0 {
+			rhsRawFirst = tokens[0].raw[rawEq+1:]
+		} else {
+			rhsRawFirst = t0[eq+1:]
+		}
+		rhsRest = tokens[1:]
+	} else if len(tokens) >= 2 && !tokens[1].leadQuoted() && tokens[1].val == "=" {
 		lhsName := t0[1:]
 		if strings.HasPrefix(lhsName, "{") && strings.HasSuffix(lhsName, "}") {
 			lhsName = lhsName[1 : len(lhsName)-1]
 		}
-		if lhsName != "" && isEnvAssignKey(lhsName) {
-			if len(tokens) == 2 {
-				return "", true, true
-			}
-			t2 := tokens[2]
-			rhsStr := quoteJoinArgsForDialect(tokenSliceValues(tokens[2:]), DialectPowerShell)
-			isSafe := t2.quoted || t2.isParenExpr || t2.isBlock || strings.HasPrefix(t2.val, "$") || strings.HasPrefix(t2.val, "@(") || (len(t2.val) > 0 && t2.val[0] >= '0' && t2.val[0] <= '9')
-			return rhsStr, isSafe, true
+		if lhsName == "" || !isEnvAssignKey(lhsName) {
+			return "", false, false
+		}
+		rhsRest = tokens[2:]
+	} else {
+		return "", false, false
+	}
+
+	var rhsParts []string
+	if rhsRawFirst != "" {
+		rhsParts = append(rhsParts, rhsRawFirst)
+	}
+	for _, rt := range rhsRest {
+		if rt.raw != "" {
+			rhsParts = append(rhsParts, rt.raw)
+		} else {
+			rhsParts = append(rhsParts, quoteJoinArgsForDialect([]string{rt.val}, DialectPowerShell))
 		}
 	}
-	return "", false, false
+	rhsStr := strings.TrimSpace(strings.Join(rhsParts, " "))
+	if rhsStr == "" {
+		return "", true, true
+	}
+	rhsToks, code, _ := tokenizeSegmentForDialect(rhsStr, DialectPowerShell, false)
+	if code != DenialNone {
+		return rhsStr, false, true
+	}
+	if len(rhsToks) == 0 {
+		return "", true, true
+	}
+	isSafe := false
+	if len(rhsToks) == 1 {
+		rt := rhsToks[0]
+		isSafe = rt.leadQuoted() || rt.isParenExpr || rt.isBlock ||
+			strings.HasPrefix(rt.val, "$") || strings.HasPrefix(rt.val, "@(") || isAllDigits(rt.val)
+	}
+	return rhsStr, isSafe, true
 }
 
 func checkAliasConfigOverride(kv string) bool {
@@ -4466,7 +4615,7 @@ func parseCommandRecursive(
 			foundSub := false
 			for j := i + 1; j < len(tokens); j++ {
 				argTok := tokens[j]
-				if !argTok.leadQuoted() && strings.HasPrefix(argTok.val, "-") {
+				if strings.HasPrefix(argTok.val, "-") {
 					if argTok.val == "-h" || argTok.val == "--help" || argTok.val == "-v" || argTok.val == "--version" {
 						continue
 					}
@@ -4681,7 +4830,7 @@ func parseCommandRecursive(
 				i += 2
 				continue
 			}
-			if !tok.leadQuoted() && strings.HasPrefix(tok.val, "-") {
+			if strings.HasPrefix(tok.val, "-") {
 				i++
 				continue
 			}

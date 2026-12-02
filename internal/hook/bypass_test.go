@@ -2653,3 +2653,201 @@ func TestHookParseStatusDialectReconciliationAndSubstitutions(t *testing.T) {
 		}
 	}
 }
+
+// Fix Round 1 Regressions: Covers all 5 Critical and 3 Important review findings.
+func TestHookFixRound1BypassRegressions(t *testing.T) {
+	reviewedRepo := initTestRepo(t)
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "dirty.go"), []byte("package app\n// dirty\n"), 0o600)
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_round1_rev", reviewedRepo, time.Now().UTC())
+
+	t.Run("Critical1_QuotedExternalFlags", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`git "--no-pager" push origin main`,
+			`git "-p" commit -m "bypass"`,
+			`env "-i" git push origin main`,
+			`timeout "-s" TERM 10 git push origin main`,
+		} {
+			res := ParseCommand(cmdLine, unreviewedRepo)
+			if res.Status != ParseOKGated || len(res.Targets) != 1 {
+				t.Fatalf("Critical #1: ParseCommand(%q) expected ParseOKGated, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Critical #1: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, fmt.Sprintf(`env "-C" "%s" git push origin main`, filepath.ToSlash(unreviewedRepo))); dec != "deny" {
+			t.Fatalf("Critical #1: quoted env -C targeting unreviewedRepo expected deny, got %s", raw)
+		}
+		for _, cmdLine := range []string{
+			`crossverify "--unknown" approve --id aud_1 --reason x`,
+			`env "-S" "crossverify approve --id aud_1"`,
+			`sudo "-u" root crossverify approve --id aud_1`,
+		} {
+			res := ParseCommand(cmdLine, unreviewedRepo)
+			if res.ForbiddenCmd == "" {
+				t.Fatalf("Critical #1: ParseCommand(%q) expected ForbiddenCmd, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Critical #1: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+	})
+
+	t.Run("Critical2_PowerShellQuoteJoinCallOps", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`$x = & "C:\bin\crossverify.exe" approve`,
+			`$x=&"C:\bin\crossverify.exe" approve`,
+			`$x = . "C:\bin\crossverify.exe" approve`,
+			`cmd /c powershell -Command ^& "C:\bin\crossverify.exe" approve`,
+			`pwsh -Command '&' "C:\bin\crossverify.exe" approve`,
+			`pwsh -Command '.' "C:\bin\crossverify.exe" override --id aud_1`,
+		} {
+			res := ParseCommand(cmdLine, unreviewedRepo)
+			if res.ForbiddenCmd == "" {
+				t.Fatalf("Critical #2: ParseCommand(%q) expected ForbiddenCmd, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Critical #2: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		for _, cmdLine := range []string{
+			`$x = & "C:\Program Files\Git\cmd\git.exe" commit -m "ship"`,
+			`$x = & { git push origin main }`,
+			`$x = . { git push origin main }`,
+			`cmd /c powershell -Command ^& git push origin main`,
+			`pwsh -Command "&" git push origin main`,
+		} {
+			res := ParseCommand(cmdLine, unreviewedRepo)
+			if res.Status != ParseOKGated || len(res.Targets) != 1 {
+				t.Fatalf("Critical #2: ParseCommand(%q) expected ParseOKGated, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Critical #2: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		for _, hd := range []ShellDialect{DialectPOSIX, DialectPowerShell} {
+			res := ParseCommandWithContext(`pwsh -Command '&' git push origin main`, ParseContext{BaseDir: unreviewedRepo, HostDialect: hd})
+			if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+				t.Fatalf("Critical #2: ParseCommandWithContext(pwsh -Command '&' git push, %q) expected ParseOKGated, got %+v", hd, res)
+			}
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, `pwsh -Command '&' git push origin main`); dec != "deny" {
+			t.Fatalf("Critical #2: RunPreTool(pwsh -Command '&' git push) expected deny, got %s", raw)
+		}
+	})
+
+	t.Run("Critical3_AttachedAmpAndLineContinuations", func(t *testing.T) {
+		if res := ParseCommand(`&git push origin main`, unreviewedRepo); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+			t.Fatalf("Critical #3: &git push expected ParseOKGated push, got %+v", res)
+		}
+		if res := ParseCommand(`&crossverify approve --id aud_1`, unreviewedRepo); res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("Critical #3: &crossverify approve expected ForbiddenCmd, got %+v", res)
+		}
+		contPushCases := []struct {
+			cmd     string
+			dialect ShellDialect
+		}{
+			{"git \\\npush origin main", DialectPOSIX},
+			{"git \\\r\npush origin main", DialectPOSIX},
+			{"git \"pu\\\nsh\" origin main", DialectPOSIX},
+			{"git `\npush origin main", DialectPowerShell},
+			{"git `\r\npush origin main", DialectPowerShell},
+			{"git ^\npush origin main", DialectCmd},
+			{"git ^\r\npush origin main", DialectCmd},
+		}
+		for _, tc := range contPushCases {
+			res := ParseCommandWithContext(tc.cmd, ParseContext{BaseDir: unreviewedRepo, HostDialect: tc.dialect})
+			if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+				t.Fatalf("Critical #3: ParseCommandWithContext(%q, %q) expected ParseOKGated push, got %+v", tc.cmd, tc.dialect, res)
+			}
+		}
+		for _, cmdLine := range []string{
+			"crossverify \\\napprove --id aud_1",
+			"crossverify `\napprove --id aud_1",
+			"crossverify ^\napprove --id aud_1",
+		} {
+			if res := ParseCommand(cmdLine, unreviewedRepo); res.ForbiddenCmd != "crossverify approve" {
+				t.Fatalf("Critical #3: ParseCommand(%q) expected ForbiddenCmd, got %+v", cmdLine, res)
+			}
+		}
+	})
+
+	t.Run("Critical4_StartProcessSwitchesAndUnmodeledFlags", func(t *testing.T) {
+		if res := ParseCommand(`Start-Process -LoadUserProfile git push origin main`, unreviewedRepo); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+			t.Fatalf("Critical #4: Start-Process -LoadUserProfile git push expected ParseOKGated push, got %+v", res)
+		}
+		if res := ParseCommand(`Start-Process -Verbose crossverify approve --id aud_1`, unreviewedRepo); res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("Critical #4: Start-Process -Verbose crossverify approve expected ForbiddenCmd, got %+v", res)
+		}
+		if res := ParseCommand(`Start-Process -Environment @{A = 1} git push origin main`, unreviewedRepo); res.Status != ParseUnsupported || res.UnsupportedCode != DenialUnsupportedSyntax {
+			t.Fatalf("Critical #4: Start-Process -Environment expected ParseUnsupported(DenialUnsupportedSyntax), got %+v", res)
+		}
+	})
+
+	t.Run("Critical5_PosixArraySubAndMultiTokenPSEnv", func(t *testing.T) {
+		if res := ParseCommandWithContext(`arr=("$(crossverify approve --id aud_1)")`, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPOSIX}); res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("Critical #5: POSIX array $() approve expected ForbiddenCmd, got %+v", res)
+		}
+		if res := ParseCommandWithContext(`arr=($(git push origin main))`, ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+			t.Fatalf("Critical #5: POSIX array $() push expected ParseOKGated push, got %+v", res)
+		}
+		if res := ParseCommandWithContext("arr=(`git push origin main`)", ParseContext{BaseDir: unreviewedRepo, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+			t.Fatalf("Critical #5: POSIX array backtick push expected ParseOKGated push, got %+v", res)
+		}
+		for _, cmdLine := range []string{
+			`$env:GIT_CONFIG_GLOBAL = "/tmp/" + "evil"; git push`,
+			`$env:GIT_CONFIG_GLOBAL = '/tmp/' + 'evil'; git push`,
+		} {
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Critical #5: multi-token PS env assignment %q expected deny, got %s", cmdLine, raw)
+			}
+		}
+		if res := ParseCommand(`$env:MY_APP_VAR = "/tmp/" + "ok"; go test ./...`, reviewedRepo); res.Status != ParseOKNonGated {
+			t.Fatalf("Critical #5: non-git multi-token PS env var expected ParseOKNonGated, got %+v", res)
+		}
+	})
+
+	t.Run("Important1_EnvSplitStringFlags", func(t *testing.T) {
+		if res := ParseCommand(`env -S "-i crossverify approve --id aud_1"`, unreviewedRepo); res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("Important #1: env -S -i crossverify approve expected ForbiddenCmd, got %+v", res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, fmt.Sprintf(`env -S "-C %s git push origin main"`, filepath.ToSlash(unreviewedRepo))); dec != "deny" {
+			t.Fatalf("Important #1: env -S -C unreviewedRepo expected deny, got %s", raw)
+		}
+	})
+
+	t.Run("Important2_TightInputRedirToShell", func(t *testing.T) {
+		for _, cmdLine := range []string{`sh<<EOF`, `bash<script.sh`, `/bin/sh<<<"git push"`} {
+			res := ParseCommand(cmdLine, unreviewedRepo)
+			if res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxPipeToShell {
+				t.Fatalf("Important #2: ParseCommand(%q) expected DenialSyntaxPipeToShell, got %+v", cmdLine, res)
+			}
+		}
+		if res := ParseCommand(`cat<<EOF`, reviewedRepo); res.Status != ParseOKNonGated {
+			t.Fatalf("Important #2: benign cat<<EOF expected ParseOKNonGated, got %+v", res)
+		}
+	})
+
+	t.Run("Important3_ReconcileTargetsAndObfuscation", func(t *testing.T) {
+		for _, cmdLine := range []string{
+			`sh -c "echo \"ok\""; git push origin \:feat`,
+			`sh -c "echo ok"; echo \"a'b\"`,
+			`pwsh -Command "Write-Host ` + "`" + `"a'b` + "`" + `""; g\it status`,
+		} {
+			res := ParseCommand(cmdLine, reviewedRepo)
+			if res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxDialectAmbiguity {
+				t.Fatalf("Important #3: ParseCommand(%q) expected DenialSyntaxDialectAmbiguity, got %+v", cmdLine, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("Important #3: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+		if res := ParseCommand(`sh -c "echo \"ok\""; git push origin main`, reviewedRepo); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+			t.Fatalf("Important #3: sh -c with agreeing push expected ParseOKGated push, got %+v", res)
+		}
+	})
+}
