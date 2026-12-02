@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/gate"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
@@ -27,6 +28,9 @@ func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// edited\n"), 0o600)
+	if out, err := exec.Command("git", "-C", repo, "add", "app.go").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, string(out))
+	}
 	passTime := time.Now().UTC().Add(3 * time.Second)
 
 	// Save PASS sessions for option_selection, design_or_plan, and general_artifact -> NONE may unlock git commit!
@@ -56,16 +60,24 @@ func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
 		t.Fatalf("non-code_delivery PASS sessions must NOT unlock git-pre-commit: code=%d", code)
 	}
 
-	// Now save a code_delivery PASS -> unlocks commit!
-	_ = store.Save(&types.Session{
+	// Now save a snapshot-bound v2 code_delivery PASS -> unlocks commit!
+	sbCodeOK, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gcCodeOK := sbCodeOK.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	passCodeOK := passTime.Add(1 * time.Second)
+	sessCodeOK := &types.Session{
 		AuditID:       "aud_code_ok",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
-		UpdatedAt:     passTime.Add(1 * time.Second),
+		UpdatedAt:     passCodeOK,
 		Reviewers:     map[string]*types.ReviewerState{},
-	})
+	}
+	session.BindPassSnapshot(sessCodeOK, &gcCodeOK, gate.CurrentPolicyVersion, "digest_code_ok", passCodeOK)
+	_ = store.Save(sessCodeOK)
 	out.Reset()
 	errOut.Reset()
 	code = RunPreTool(bytes.NewReader(inCommit), &out, &errOut, sessDir)
@@ -107,9 +119,14 @@ func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	// Save a PASS session in the past (before a subsequent staged deletion).
+	// Save a snapshot-bound v2 PASS session in the past (before a subsequent staged deletion).
 	pastPass := time.Now().UTC().Add(-10 * time.Second)
-	_ = store.Save(&types.Session{
+	sbDel, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gcDel := sbDel.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sessDel := &types.Session{
 		AuditID:       "aud_code_del",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
@@ -117,7 +134,9 @@ func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     pastPass,
 		Reviewers:     map[string]*types.ReviewerState{},
-	})
+	}
+	session.BindPassSnapshot(sessDel, &gcDel, gate.CurrentPolicyVersion, "digest_code_del", pastPass)
+	_ = store.Save(sessDel)
 
 	// Stage deletion of tracked app.go AFTER the PASS timestamp.
 	cmd := exec.Command("git", "-C", repo, "rm", "app.go")
@@ -131,29 +150,35 @@ func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
 	}
 
 	// F-022: Unstaged post-PASS deletion (os.Remove without git rm, so .git/index mtime is UNCHANGED!)
-	// MUST be rejected both for v1.1 sessions with VerifiedDeletedFilesTracked AND for legacy sessions!
+	// MUST be rejected when complete snapshot-bound PassBinding is present!
 	repo2 := initTestRepo(t)
 	sessDir2 := t.TempDir()
 	store2, _ := session.NewStore(sessDir2)
-	_ = store2.Save(&types.Session{
-		AuditID:                     "aud_v11_unstaged_del",
-		Status:                      types.JobCompleted,
-		AuditType:                   types.AuditCodeDelivery,
-		WorkspacePath:               repo2,
-		LatestVerdict:               types.VerdictPass,
-		VerifiedDeletedFilesTracked: true,
-		VerifiedDeletedFiles:        []string{},
-		UpdatedAt:                   time.Now().UTC(),
-		Reviewers:                   map[string]*types.ReviewerState{},
-	})
+	sbDel2, err := sandbox.New(repo2, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New repo2: %v", err)
+	}
+	gcDel2 := sbDel2.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	nowDel2 := time.Now().UTC()
+	sessDel2 := &types.Session{
+		AuditID:       "aud_v11_unstaged_del",
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repo2,
+		LatestVerdict: types.VerdictPass,
+		UpdatedAt:     nowDel2,
+		Reviewers:     map[string]*types.ReviewerState{},
+	}
+	session.BindPassSnapshot(sessDel2, &gcDel2, gate.CurrentPolicyVersion, "digest_v11_unstaged_del", nowDel2)
+	_ = store2.Save(sessDel2)
 	if err := os.Remove(filepath.Join(repo2, "app.go")); err != nil {
 		t.Fatalf("remove app.go: %v", err)
 	}
 	if ok2, reason2 := CheckWorkspacePass(sessDir2, repo2, time.Now().UTC()); ok2 || !strings.Contains(reason2, "deleted") {
-		t.Fatalf("expected v1.1 session to reject post-PASS unstaged deletion, got ok=%v reason=%q", ok2, reason2)
+		t.Fatalf("expected snapshot-bound session to reject post-PASS unstaged deletion, got ok=%v reason=%q", ok2, reason2)
 	}
 
-	// Legacy session without VerifiedDeletedFilesTracked: unstaged deletion updates parent dir mtime -> rejected!
+	// Timestamp-only legacy session without snapshot tracking MUST be denied outright (zero mtime fallback!).
 	repo3 := initTestRepo(t)
 	sessDir3 := t.TempDir()
 	store3, _ := session.NewStore(sessDir3)
@@ -169,8 +194,8 @@ func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
 	if err := os.Remove(filepath.Join(repo3, "app.go")); err != nil {
 		t.Fatalf("remove app.go: %v", err)
 	}
-	if ok3, reason3 := CheckWorkspacePass(sessDir3, repo3, time.Now().UTC()); ok3 || !strings.Contains(reason3, "deleted") {
-		t.Fatalf("expected legacy session to reject post-PASS unstaged deletion, got ok=%v reason=%q", ok3, reason3)
+	if ok3, reason3 := CheckWorkspacePass(sessDir3, repo3, time.Now().UTC()); ok3 || reason3 == "" {
+		t.Fatalf("expected timestamp-only legacy session to be denied outright, got ok=%v reason=%q", ok3, reason3)
 	}
 }
 
@@ -1160,14 +1185,27 @@ func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("save human approval session: %v", err)
 	}
-	if out := runPreTool(`git push origin wip/feat`); !strings.Contains(out, `"decision":"allow"`) {
-		t.Fatalf("human-approved session must unlock git push, got %s", out)
+	// Pre-commit human approval allows commit for the staged edit, but git push MUST deny
+	// until the approved edit is actually committed to wip/feat (no dirty-HEAD shortcut)!
+	if ok, reason := CheckWorkspacePass(sessDir, repo, time.Now().UTC()); !ok {
+		t.Fatalf("human-approved session must unlock commit for staged edit, got reason=%q", reason)
+	}
+	if out := runPreTool(`git push origin wip/feat`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("git push while approved edit is staged-only MUST be denied, got %s", out)
 	}
 
-	// Mutate file after human approval -> invalidated!
+	// Commit the approved edit -> git push origin wip/feat now ALLOWS!
+	runGit("commit", "-m", "approved edit")
+	if out := runPreTool(`git push origin wip/feat`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("human-approved committed snapshot must unlock git push, got %s", out)
+	}
+
+	// Unreviewed follow-up edit/commit invalidates the approval and denies push!
 	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// sneaky post-approval edit\n"), 0o600)
+	runGit("add", "app.go")
+	runGit("commit", "-m", "unreviewed follow-up")
 	if out := runPreTool(`git push origin wip/feat`); !strings.Contains(out, `"decision":"deny"`) {
-		t.Fatalf("post-approval workspace edit must invalidate human approval and deny push, got %s", out)
+		t.Fatalf("post-approval unreviewed commit must invalidate human approval and deny push, got %s", out)
 	}
 }
 

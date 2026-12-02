@@ -66,8 +66,9 @@ Usage:
   crossverify cancel --id <id>            Cancel a running audit session
   crossverify doctor                      Verify config, Magpie connectivity, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
-  crossverify hook pre-tool               PreToolUse commit gate (Antigravity / Codex / Claude Code)
+  crossverify hook pre-tool               PreToolUse commit/push/merge gate (Antigravity / Codex / Claude Code)
   crossverify hook git-pre-commit [dir]   Universal Git pre-commit hook check
+  crossverify hook git-pre-push [dir]     Universal Git pre-push hook check
   crossverify --help | --version
 `, Version)
 }
@@ -249,7 +250,7 @@ func runTrust(args []string, stdout, stderr io.Writer) int {
 
 func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintf(stderr, "Usage: crossverify hook <pre-tool|git-pre-commit> [workspace_dir]\n")
+		fmt.Fprintf(stderr, "Usage: crossverify hook <pre-tool|git-pre-commit|git-pre-push> [workspace_dir]\n")
 		return 2
 	}
 	switch args[0] {
@@ -261,8 +262,14 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			ws = args[1]
 		}
 		return hook.RunGitPreCommit(ws, stdout, stderr, sessionsDir())
+	case "git-pre-push":
+		ws := ""
+		if len(args) > 1 {
+			ws = args[1]
+		}
+		return hook.RunGitPrePush(ws, stdin, stdout, stderr, sessionsDir())
 	default:
-		fmt.Fprintf(stderr, "unknown hook mode %q (expected pre-tool or git-pre-commit)\n", args[0])
+		fmt.Fprintf(stderr, "unknown hook mode %q (expected pre-tool, git-pre-commit, or git-pre-push)\n", args[0])
 		return 2
 	}
 }

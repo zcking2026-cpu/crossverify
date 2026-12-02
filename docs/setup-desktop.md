@@ -2,7 +2,7 @@
 
 `crossverify` compiles into a single zero-dependency Windows executable (`crossverify.exe`) providing:
 - **Stdio MCP Server** (`crossverify mcp`) for Antigravity, Codex, and Claude;
-- **Universal PreToolUse & Git Gate Hook** (`crossverify hook pre-tool` / `crossverify hook git-pre-commit`):
+- **Universal PreToolUse & Git Gate Hook** (`crossverify hook pre-tool` / `crossverify hook git-pre-commit` / `crossverify hook git-pre-push`):
   - **Default mode**: gates `git push` (all branches) and direct `git commit`/`git merge` on protected trunk branches (`main`/`master`), while allowing free local WIP commits on feature/WIP branches; also unconditionally blocks agents from running `crossverify approve`.
   - **Optional strict mode**: set `CROSSVERIFY_HOOK_MODE=strict` (or `CROSSVERIFY_STRICT_COMMIT_GATE=1`) to gate every `git commit` on every branch.
   - **Human sign-off & escape hatch**: humans can sign off interactively in a local terminal via `crossverify approve --id <audit_id> --reason "..."`, or bypass explicitly with `CROSSVERIFY_SKIP_HOOK=1`.
@@ -22,16 +22,17 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
 & "$HOME\.local\bin\crossverify.exe" version
 ```
 
-### Safe Windows Upgrade Cutover (Handles Running MCP Hosts)
-1. Validate the newly built binary before touching the installed executable:
+### Safe Windows Upgrade Cutover (All-Store Quiesced v2 Procedure)
+1. Validate the newly built binary and run a **staging validation** against an isolated `CROSSVERIFY_SESSIONS_DIR` before touching any shared session store:
    ```powershell
    go vet ./...
-   go test ./... -race -count=1
+   go test -race -count=1 ./...
    go build -o bin/crossverify.exe ./cmd/crossverify
    .\bin\crossverify.exe version
    .\bin\crossverify.exe doctor
    ```
-2. **Quiesce active desktop clients** (Antigravity, Codex, Claude Code) and verify that **zero** audit sessions across **all** session stores — the default `%APPDATA%\crossverify\sessions\`, any shell `$env:CROSSVERIFY_SESSIONS_DIR`, and any `CROSSVERIFY_SESSIONS_DIR` env overrides configured inside desktop client MCP configs (`~/.gemini/config/plugins/crossverify/mcp_config.json`, `~/.gemini/antigravity/mcp_config.json`, `~/.codex/config.toml`, `~/.claude.json`) — currently have `"status": "running"`:
+   Optional staging check in an isolated directory (`$env:CROSSVERIFY_SESSIONS_DIR = "$env:TEMP\cv_stage_sessions"`): run a quick `audit` / `hook pre-tool` / `hook git-pre-push` smoke pass before cutting over production stores.
+2. **Quiesce ALL desktop clients and session stores** (Antigravity, Codex, Claude Code) so unlocked v1.1.0 and file-locked v2 binaries **never** share a store concurrently. Inventory `%APPDATA%\crossverify\sessions\`, any shell `$env:CROSSVERIFY_SESSIONS_DIR`, and any `CROSSVERIFY_SESSIONS_DIR` overrides across desktop client MCP configs (`~/.gemini/config/plugins/crossverify/mcp_config.json`, `~/.gemini/antigravity/mcp_config.json`, `~/.codex/config.toml`, `~/.claude.json`), and confirm **zero** sessions currently have `"status": "running"`:
    ```powershell
    $dirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
    [void]$dirs.Add("$env:APPDATA\crossverify\sessions")
@@ -58,7 +59,7 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
      }
    }
    ```
-   Once no running sessions remain, stage into the target directory and perform a guarded rename swap (Windows allows renaming a running `.exe` while locking in-place overwrites):
+   Stop all active MCP hosts/clients, verify zero running sessions remain, then stage into the target directory, perform the guarded rename swap (Windows allows renaming a running `.exe` while locking in-place overwrites), and update **all** hook entry points (`pre-tool`, `git-pre-commit`, and `.git/hooks/pre-push` -> `git-pre-push`) together:
    ```powershell
    $bin = "$HOME\.local\bin\crossverify.exe"
    Copy-Item -Force -ErrorAction Stop bin/crossverify.exe "$bin.new"
@@ -70,12 +71,12 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
      throw
    }
    ```
-3. Sync updated `rules/AGENTS.md` and `skills/crossverify/SKILL.md` to Antigravity, Codex, and Claude, restart active desktop MCP hosts, and run the **post-cutover smoke checklist**:
-   - `& "$HOME\.local\bin\crossverify.exe" version` -> prints `crossverify 1.1.0`;
+3. Sync updated `rules/AGENTS.md` and `skills/crossverify/SKILL.md` to Antigravity, Codex, and Claude, restart active desktop MCP hosts, and run the **post-cutover smoke checklist** across **all** hook entry points (`pre-tool`, `git-pre-commit`, `git-pre-push`):
+   - `& "$HOME\.local\bin\crossverify.exe" version` -> prints current version;
    - `& "$HOME\.local\bin\crossverify.exe" doctor` -> reports reachable Magpie gateway and configured reviewer models;
    - Call MCP `verify_models` from the restarted host -> confirms `magpie_reachable: true` and cross-family eligibility;
-   - `& "$HOME\.local\bin\crossverify.exe" status --id <old_v10_audit_id>` -> confirms backward compatibility reading legacy v1.0 sessions;
-   - Verify commit-hook audit-type isolation (`option_selection`-only `PASS` MUST be **denied**, while `code_delivery` `PASS` MUST be **allowed**):
+   - `& "$HOME\.local\bin\crossverify.exe" status --id <old_v1_audit_id>` -> confirms backward compatibility reading legacy v1.0/v1.1 sessions;
+   - Verify v2 `Authorizer` isolation across `hook pre-tool`, `hook git-pre-commit`, and `hook git-pre-push` (`option_selection`-only `PASS` and unreviewed SHAs MUST be **denied**, while native v2 `code_delivery` `PASS` with `pass_binding` MUST be **allowed**):
      ```powershell
      $tmpRepo = Join-Path $env:TEMP ("cv_smoke_" + [guid]::NewGuid().ToString("N"))
      $tmpSess = Join-Path $env:TEMP ("cv_sess_" + [guid]::NewGuid().ToString("N"))
@@ -86,35 +87,49 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
        [System.IO.File]::WriteAllText((Join-Path $tmpRepo "app.go"), "package main`n", $utf8NoBom)
        git -C $tmpRepo add app.go; git -C $tmpRepo commit -q -m init
        $head = (git -C $tmpRepo rev-parse HEAD).Trim()
+       $tree = (git -C $tmpRepo rev-parse "HEAD^{tree}").Trim()
        $now = (Get-Date).ToUniversalTime().ToString("o")
-       $optJson = @{ audit_id="aud_opt"; status="completed"; audit_type="option_selection"; workspace_path=$tmpRepo; latest_verdict="PASS"; updated_at=$now; reviewers=@{} } | ConvertTo-Json -Compress
+       $optJson = @{ schema_version=2; audit_id="aud_opt"; status="completed"; audit_type="option_selection"; workspace_path=$tmpRepo; latest_verdict="PASS"; updated_at=$now; reviewers=@{} } | ConvertTo-Json -Compress
        [System.IO.File]::WriteAllText((Join-Path $tmpSess "aud_opt.json"), $optJson, $utf8NoBom)
        $payload = @{ hookEventName="PreToolUse"; cwd=$tmpRepo; toolCall=@{ name="run_command"; args=@{ CommandLine='git commit -m "smoke"' } } } | ConvertTo-Json -Depth 5 -Compress
        $env:CROSSVERIFY_SESSIONS_DIR = $tmpSess
        $denyOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool
        if ($denyOut -notmatch '"decision":"deny"') { throw "Expected deny for option_selection-only PASS, got: $denyOut" }
-       $codeJson = @{ audit_id="aud_code"; status="completed"; audit_type="code_delivery"; workspace_path=$tmpRepo; latest_verdict="PASS"; verified_head_sha=$head; verified_file_hashes_tracked=$true; verified_file_hashes=@{}; verified_deleted_files_tracked=$true; verified_deleted_files=@(); updated_at=$now; reviewers=@{} } | ConvertTo-Json -Compress
+       $pushLine = "refs/heads/main $head refs/heads/main 0000000000000000000000000000000000000000"
+       $pushLine | & "$HOME\.local\bin\crossverify.exe" hook git-pre-push $tmpRepo
+       if ($LASTEXITCODE -eq 0) { throw "Expected git-pre-push deny for unreviewed SHA" }
+       $codeJson = @{
+         schema_version=2; audit_id="aud_code"; status="completed"; audit_type="code_delivery"; workspace_path=$tmpRepo; latest_verdict="PASS";
+         pass_binding=@{ policy_version="v2.0"; evidence_digest="smoke_digest"; head_sha=$head; tree_sha=$tree; file_hashes_tracked=$true; deleted_files_tracked=$true; bound_at=$now };
+         verified_head_sha=$head; verified_tree_sha=$tree; verified_file_hashes_tracked=$true; verified_file_hashes=@{}; verified_deleted_files_tracked=$true; verified_deleted_files=@(); updated_at=$now; reviewers=@{}
+       } | ConvertTo-Json -Depth 5 -Compress
        [System.IO.File]::WriteAllText((Join-Path $tmpSess "aud_code.json"), $codeJson, $utf8NoBom)
        $allowOut = $payload | & "$HOME\.local\bin\crossverify.exe" hook pre-tool
-       if ($allowOut -notmatch '"decision":"allow"') { throw "Expected allow for code_delivery PASS, got: $allowOut" }
-       Write-Host "Smoke assertions passed: option_selection_only=$denyOut | code_delivery=$allowOut"
+       if ($allowOut -notmatch '"decision":"allow"') { throw "Expected allow for code_delivery v2 PASS, got: $allowOut" }
+       & "$HOME\.local\bin\crossverify.exe" hook git-pre-commit $tmpRepo
+       if ($LASTEXITCODE -ne 0) { throw "Expected git-pre-commit allow for code_delivery v2 PASS" }
+       $pushLine | & "$HOME\.local\bin\crossverify.exe" hook git-pre-push $tmpRepo
+       if ($LASTEXITCODE -ne 0) { throw "Expected git-pre-push allow for code_delivery v2 PASS" }
+       Write-Host "Smoke assertions passed across pre-tool, git-pre-commit, and git-pre-push."
      } finally {
        Remove-Item Env:CROSSVERIFY_SESSIONS_DIR -ErrorAction SilentlyContinue
        Remove-Item -Recurse -Force $tmpRepo, $tmpSess -ErrorAction SilentlyContinue
      }
      ```
 
-> **Note on custom `CROSSVERIFY_SESSIONS_DIR`:** If you customize the session store via `CROSSVERIFY_SESSIONS_DIR`, keep the exact same path configured consistently across the MCP server `env`, PreToolUse/Git hook environment, and any local terminal running `crossverify approve`. Otherwise hooks and `approve` will inspect a different directory than the MCP server.
+> **Note on custom `CROSSVERIFY_SESSIONS_DIR`:** If you customize the session store via `CROSSVERIFY_SESSIONS_DIR`, keep the exact same path configured consistently across the MCP server `env`, PreToolUse/Git hook environment (`pre-tool`, `git-pre-commit`, `git-pre-push`), and any local terminal running `crossverify approve`. Otherwise hooks and `approve` will inspect a different directory than the MCP server.
 
-### Rollback (Preserving Continuous Commit-Gate Isolation)
-If rolling back from v1.1+ to v1.0, remember that v1.0 commit hooks did **not** filter by `audit_type` — a one-time quarantine of existing sessions alone is **not** sufficient once desktop clients resume, because any newly created non-`code_delivery` `PASS` session (`option_selection`, `design_or_plan`, `general_artifact`) could still authorize a commit through a legacy v1.0 hook. Keep commit-gate protection active and audit-type-isolated across the **entire** rollback period:
-1. Quiesce all desktop clients and confirm no audit in any session directory is `status: "running"`. Move/quarantine existing non-`code_delivery` `PASS` sessions across **all** configured session directories (`%APPDATA%\crossverify\sessions\` and any custom `CROSSVERIFY_SESSIONS_DIR`).
-2. Restore prior `AGENTS.md` and `SKILL.md` from git (removing `option_selection` instructions) and choose one of these two **continuous, gated** rollback topologies:
-   - **Option A (Recommended — Pinned v1.1+ Hook Binary):** Copy the v1.1+ binary to `$HOME\.local\bin\crossverify-hook.exe` and point `PreToolUse` / `git-pre-commit` hooks to `crossverify-hook.exe` (keeping `audit_type == code_delivery` filtering active), then revert only `$HOME\.local\bin\crossverify.exe` from `crossverify.exe.bak` using `Move-Item -Force -ErrorAction Stop`; **OR**
-   - **Option B (Isolated `code_delivery`-Only Rollback Store):** Point `CROSSVERIFY_SESSIONS_DIR` to a dedicated clean rollback directory used strictly for `code_delivery` audits during the entire rollback period (never running `design_or_plan`, `option_selection`, or `general_artifact` audits against that store while v1.0 hooks are active), then restore `crossverify.exe.bak` -> `crossverify.exe` using `Move-Item -Force -ErrorAction Stop`.
-3. Restart desktop MCP hosts and run a **post-rollback smoke check**:
-   - `& "$HOME\.local\bin\crossverify.exe" version` and `& "$HOME\.local\bin\crossverify.exe" doctor`;
-   - Verify the active commit hook (`hook pre-tool` / `hook git-pre-commit`) rejects an unverified commit and denies any non-`code_delivery` session in the rollback store.
+### Rollback (v2 Pairing Rules & Continuous Hook Enforcement)
+Never mix an unlocked v1.1.0 writer with a file-locked v2 binary on the same session store, and never silently drop `git-pre-push` or commit-gate enforcement during rollback:
+1. **Quiesce all desktop clients** and confirm zero `"status": "running"` sessions remain across **all** session stores (`%APPDATA%\crossverify\sessions\` and every configured `CROSSVERIFY_SESSIONS_DIR`), stopping all MCP hosts before swapping binaries.
+2. Choose the appropriate rollback pairing:
+   - **Preferred — Roll back to a v2-capable binary on the same v2 store:** Restore the prior v2 binary (`Move-Item -Force -ErrorAction Stop $bin.bak $bin`), keeping the v2 session store, file locking, `PassBinding` / `HumanApproval.Binding`, and all three hook entry points (`pre-tool`, `git-pre-commit`, `git-pre-push`) paired together.
+   - **Emergency rollback to v1.1.0:** Because v1.1.0 does **not** write native v2 `pass_binding`/`human_approval.binding`, does **not** use cross-process store locking, and lacks `hook git-pre-push`, do **not** point v1.1.0 directly at a shared v2 store or silently remove push gating. Either:
+     - **Option A (Recommended — Pinned v2 Hook Enforcer):** Copy the v2 binary to `$HOME\.local\bin\crossverify-hook.exe` and keep `pre-tool`, `git-pre-commit`, and `git-pre-push` invoking `crossverify-hook.exe` against a dedicated v2-compatible store (or keep delivery hooks blocked/disabled while quarantining any unverified stores), and ensure v1.1.0 writes only to an isolated `CROSSVERIFY_SESSIONS_DIR` if restarted; **OR**
+     - **Option B (Isolated Rollback Store with Explicit Hook Re-Pairing):** Switch `CROSSVERIFY_SESSIONS_DIR` across MCP + hooks to a clean dedicated rollback store, keep delivery hooks disabled/blocked until re-validated if `git-pre-push` is unavailable in the target binary, and restore `AGENTS.md` / `SKILL.md` to match.
+3. Restart desktop MCP hosts and run a **post-rollback smoke check** against **all installed hooks** (`pre-tool`, `git-pre-commit`, `git-pre-push`) verifying BOTH:
+   - An **unreviewed** commit/push update is **DENIED**; and
+   - A **reviewed** update is **ALLOWED** (alongside `version` and `doctor`) before reopening normal delivery.
 
 ---
 
@@ -258,7 +273,12 @@ In any repository's `.git/hooks/pre-commit`:
 #!/bin/sh
 "C:/Users/Administrator/.local/bin/crossverify.exe" hook git-pre-commit
 ```
-Humans can bypass with `git commit --no-verify` or `CROSSVERIFY_SKIP_HOOK=1`.
+And in `.git/hooks/pre-push` (reads `<local_ref> <local_sha> <remote_ref> <remote_sha>` from Git stdin and enforces the same v2 `Authorizer` on every non-delete pushed commit SHA):
+```sh
+#!/bin/sh
+"C:/Users/Administrator/.local/bin/crossverify.exe" hook git-pre-push
+```
+Humans can bypass with `git commit --no-verify` / `git push --no-verify` or `CROSSVERIFY_SKIP_HOOK=1`.
 
 ---
 

@@ -2,6 +2,7 @@ package hook
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -10,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/gate"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
@@ -70,10 +73,13 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	// Modify file so working tree is dirty.
+	// Modify and stage file so commit candidate is ready.
 	f := filepath.Join(repo, "app.go")
 	if err := os.WriteFile(f, []byte("package app\n// edited\n"), 0o600); err != nil {
 		t.Fatalf("edit: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", repo, "add", "app.go").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, string(out))
 	}
 
 	// 1. Non-commit command -> allow immediately
@@ -101,16 +107,24 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 		t.Fatalf("commit without PASS want deny JSON, got code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 
-	// 3. Save a fresh PASS session AFTER file edit -> allow!
+	// 3. Save a fresh snapshot-bound v2 PASS session AFTER file edit -> allow!
 	passTime := time.Now().UTC().Add(3 * time.Second)
-	if err := store.Save(&types.Session{
+	sb1, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc1 := sb1.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sess1 := &types.Session{
 		AuditID:       "aud_pass_1",
 		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     passTime,
 		Reviewers:     map[string]*types.ReviewerState{},
-	}); err != nil {
+	}
+	session.BindPassSnapshot(sess1, &gc1, gate.CurrentPolicyVersion, "digest_hook_test_1", passTime)
+	if err := store.Save(sess1); err != nil {
 		t.Fatalf("Save PASS: %v", err)
 	}
 	out.Reset()
@@ -120,10 +134,9 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 		t.Fatalf("commit with fresh PASS want allow, got code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 
-	// 4. Touch file AFTER PASS timestamp -> stale PASS rejected (deny)!
-	future := passTime.Add(10 * time.Second)
-	if err := os.Chtimes(f, future, future); err != nil {
-		t.Fatalf("Chtimes: %v", err)
+	// 4. Mutate file content AFTER PASS -> stale PASS rejected (deny)!
+	if err := os.WriteFile(f, []byte("package app\n// edited after PASS\n"), 0o600); err != nil {
+		t.Fatalf("post-PASS edit: %v", err)
 	}
 	out.Reset()
 	errOut.Reset()
@@ -154,6 +167,9 @@ func TestPreToolCodexClaudeAndGitPreCommitFormats(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// v2\n"), 0o600)
+	if out, err := exec.Command("git", "-C", repo, "add", "app.go").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, string(out))
+	}
 
 	// Claude Code / Codex Bash PreToolUse format: tool_input.command -> exit 2 + stderr on block
 	inClaude, _ := json.Marshal(map[string]any{
@@ -188,15 +204,26 @@ func TestPreToolCodexClaudeAndGitPreCommitFormats(t *testing.T) {
 		t.Fatalf("git-pre-commit without PASS want exit 1, got code=%d err=%q", code, errOut.String())
 	}
 
-	// Save fresh PASS -> both Claude/Codex PreToolUse and git-pre-commit exit 0!
-	_ = store.Save(&types.Session{
+	// Save fresh snapshot-bound v2 PASS -> both Claude/Codex PreToolUse and git-pre-commit exit 0!
+	sb2, err := sandbox.New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc2 := sb2.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	pass2 := time.Now().UTC().Add(3 * time.Second)
+	sess2 := &types.Session{
 		AuditID:       "aud_pass_2",
 		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
-		UpdatedAt:     time.Now().UTC().Add(3 * time.Second),
+		UpdatedAt:     pass2,
 		Reviewers:     map[string]*types.ReviewerState{},
-	})
+	}
+	session.BindPassSnapshot(sess2, &gc2, gate.CurrentPolicyVersion, "digest_hook_test_2", pass2)
+	if err := store.Save(sess2); err != nil {
+		t.Fatalf("Save PASS 2: %v", err)
+	}
 	out.Reset()
 	errOut.Reset()
 	if code := RunPreTool(bytes.NewReader(inClaude), &out, &errOut, sessDir); code != 0 {

@@ -1,0 +1,399 @@
+package hook
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+)
+
+// isStrictCommitGateMode reports whether every-commit gating (on all branches, including feature/WIP
+// branches) is explicitly enabled via CROSSVERIFY_HOOK_MODE=strict or CROSSVERIFY_STRICT_COMMIT_GATE=1.
+func isStrictCommitGateMode() bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MODE")), "strict") {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv("CROSSVERIFY_STRICT_COMMIT_GATE")) == "1"
+}
+
+func isProtectedTrunkBranch(branch string) bool {
+	b := strings.TrimSpace(branch)
+	return strings.EqualFold(b, "main") || strings.EqualFold(b, "master")
+}
+
+type preToolPayload struct {
+	HookEventName  string   `json:"hookEventName"`
+	Cwd            string   `json:"cwd"`
+	WorkspacePaths []string `json:"workspacePaths"`
+
+	// Antigravity format
+	ToolCall *struct {
+		Name string         `json:"name"`
+		Args map[string]any `json:"args"`
+	} `json:"toolCall"`
+
+	// Claude Code / Codex format
+	ToolName  string         `json:"tool_name"`
+	ToolInput map[string]any `json:"tool_input"`
+	Arguments any            `json:"arguments"`
+}
+
+func extractCommandFromMap(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	for _, key := range []string{"CommandLine", "command", "cmd"} {
+		v, ok := m[key]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if strings.TrimSpace(x) != "" {
+				return x
+			}
+		case []any:
+			parts := make([]string, 0, len(x))
+			for _, item := range x {
+				if s, ok := item.(string); ok {
+					if strings.ContainsAny(s, " \t") {
+						parts = append(parts, `"`+s+`"`)
+					} else {
+						parts = append(parts, s)
+					}
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, " ")
+			}
+		}
+	}
+	return ""
+}
+
+func extractCommandLine(p *preToolPayload) (cmdLine string, isAntigravity bool) {
+	isAntigravity = p.HookEventName != "" || p.ToolCall != nil
+	if p.ToolCall != nil {
+		cmdLine = extractCommandFromMap(p.ToolCall.Args)
+	}
+	if cmdLine == "" && p.ToolInput != nil {
+		cmdLine = extractCommandFromMap(p.ToolInput)
+	}
+	if cmdLine == "" && p.Arguments != nil {
+		switch a := p.Arguments.(type) {
+		case map[string]any:
+			cmdLine = extractCommandFromMap(a)
+		case string:
+			var m map[string]any
+			if json.Unmarshal([]byte(a), &m) == nil {
+				cmdLine = extractCommandFromMap(m)
+			}
+		}
+	}
+	return cmdLine, isAntigravity
+}
+
+func extractWorkDirFromMap(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	for _, key := range []string{"workdir", "WorkingDirectory", "working_directory", "cwd", "Cwd"} {
+		if v, ok := m[key]; ok {
+			if s, okStr := v.(string); okStr && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func extractWorkDir(p *preToolPayload) string {
+	topDir := strings.TrimSpace(p.Cwd)
+	if topDir == "" && len(p.WorkspacePaths) > 0 {
+		topDir = strings.TrimSpace(p.WorkspacePaths[0])
+	}
+	if topDir == "" {
+		topDir, _ = os.Getwd()
+	}
+
+	toolDir := ""
+	if p.ToolCall != nil {
+		toolDir = extractWorkDirFromMap(p.ToolCall.Args)
+	}
+	if toolDir == "" && p.ToolInput != nil {
+		toolDir = extractWorkDirFromMap(p.ToolInput)
+	}
+	if toolDir == "" && p.Arguments != nil {
+		switch a := p.Arguments.(type) {
+		case map[string]any:
+			toolDir = extractWorkDirFromMap(a)
+		case string:
+			var m map[string]any
+			if json.Unmarshal([]byte(a), &m) == nil {
+				toolDir = extractWorkDirFromMap(m)
+			}
+		}
+	}
+	if toolDir != "" {
+		return resolveDirStep(topDir, toolDir)
+	}
+	return topDir
+}
+
+// RunPreTool handles PreToolUse hook payloads from Antigravity, Codex, and Claude Code.
+func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) int {
+	raw, err := io.ReadAll(io.LimitReader(stdin, 2*1024*1024))
+	if err != nil {
+		return 0
+	}
+	var payload preToolPayload
+	if len(bytes.TrimSpace(raw)) > 0 {
+		_ = json.Unmarshal(raw, &payload)
+	}
+
+	cmdLine, isAntigravity := extractCommandLine(&payload)
+	reply := func(allow bool, reason string) int {
+		if isAntigravity {
+			resp := map[string]string{"decision": "allow"}
+			if !allow {
+				resp["decision"] = "deny"
+				resp["reason"] = reason
+			}
+			b, _ := json.Marshal(resp)
+			_, _ = stdout.Write(append(b, '\n'))
+			return 0
+		}
+		if !allow {
+			fmt.Fprintln(stderr, reason)
+			return 2
+		}
+		return 0
+	}
+
+	baseDir := extractWorkDir(&payload)
+
+	// Unconditionally block agents from self-approving via `crossverify approve` (even through shell wrappers or CROSSVERIFY_SKIP_HOOK=1).
+	if isCrossVerifyApproveCommand(cmdLine) {
+		return reply(false, "CrossVerify policy: 'crossverify approve' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve audits.")
+	}
+
+	targets := parseGitGateTargets(cmdLine, baseDir)
+	if len(targets) == 0 {
+		return reply(true, "")
+	}
+
+	strictMode := isStrictCommitGateMode()
+	now := time.Now().UTC()
+	auth := NewAuthorizer(sessionsDir)
+
+	for _, tgt := range targets {
+		if tgt.skipHook {
+			continue
+		}
+		action := DeliveryAction(tgt.action)
+		resolved := ResolveGitTarget(GitTargetOptions{
+			WorkDir:         tgt.workDir,
+			GitDir:          tgt.gitDir,
+			WorkTree:        tgt.workTree,
+			IndexFile:       tgt.indexFile,
+			ConfigOverrides: tgt.configOverrides,
+		}, action, tgt.pushSpec, tgt.targetRefs, tgt.branchHint, tgt.branchHintCreated)
+
+		gated := false
+		switch action {
+		case DeliveryPush:
+			gated = resolved.ResolutionErr != "" || !resolved.DeleteOnly
+		case DeliveryCommit:
+			gated = resolved.ResolutionErr != "" || strictMode || !resolved.BranchKnown || isProtectedTrunkBranch(resolved.Branch)
+		case DeliveryMerge:
+			gated = resolved.ResolutionErr != "" || !resolved.BranchKnown || isProtectedTrunkBranch(resolved.Branch)
+		}
+		if !gated {
+			continue
+		}
+		if resolved.ResolutionErr != "" {
+			return reply(false, resolved.ResolutionErr)
+		}
+
+		dec := auth.AuthorizeDelivery(DeliveryRequest{
+			Action:        action,
+			WorkDir:       tgt.workDir,
+			GitDir:        tgt.gitDir,
+			WorkTree:      tgt.workTree,
+			IndexFile:     tgt.indexFile,
+			TargetRefs:    resolved.TargetRefs,
+			DeleteOnly:    resolved.DeleteOnly,
+			PartialCommit: tgt.partialPathspecs,
+			Now:           now,
+		})
+		if !dec.Allowed {
+			return reply(false, dec.Reason)
+		}
+	}
+	return reply(true, "")
+}
+
+// RunGitPreCommit implements a universal Git pre-commit hook check (exit 0 allow, exit 1 block).
+// Preserves verbatim active GIT_INDEX_FILE, GIT_DIR, and GIT_WORK_TREE passed by Git.
+func RunGitPreCommit(workspaceDir string, stdout, stderr io.Writer, sessionsDir string) int {
+	_ = stdout
+	if strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1" {
+		return 0
+	}
+	if strings.TrimSpace(workspaceDir) == "" {
+		wd, err := os.Getwd()
+		if err != nil || strings.TrimSpace(wd) == "" {
+			fmt.Fprintln(stderr, "CrossVerify commit gate: could not determine workspace directory; failing closed.")
+			return 1
+		}
+		workspaceDir = wd
+	}
+	activeIndex := resolveActiveGitIndexPath(os.Getenv("GIT_INDEX_FILE"), workspaceDir)
+	activeGitDir := resolveActiveGitIndexPath(os.Getenv("GIT_DIR"), workspaceDir)
+	activeWorkTree := resolveActiveGitIndexPath(os.Getenv("GIT_WORK_TREE"), workspaceDir)
+
+	resolved := ResolveGitTarget(GitTargetOptions{
+		WorkDir:   workspaceDir,
+		GitDir:    activeGitDir,
+		WorkTree:  activeWorkTree,
+		IndexFile: activeIndex,
+	}, DeliveryCommit, pushTargetSpec{}, nil, "", false)
+
+	if !isStrictCommitGateMode() && resolved.ResolutionErr == "" && resolved.BranchKnown && !isProtectedTrunkBranch(resolved.Branch) {
+		return 0
+	}
+	if resolved.ResolutionErr != "" {
+		fmt.Fprintln(stderr, resolved.ResolutionErr)
+		return 1
+	}
+
+	dec := NewAuthorizer(sessionsDir).AuthorizeDelivery(DeliveryRequest{
+		Action:    DeliveryCommit,
+		WorkDir:   workspaceDir,
+		GitDir:    activeGitDir,
+		WorkTree:  activeWorkTree,
+		IndexFile: activeIndex,
+		Now:       time.Now().UTC(),
+	})
+	if !dec.Allowed {
+		fmt.Fprintln(stderr, dec.Reason)
+		return 1
+	}
+	return 0
+}
+
+func isValidHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllZeroOID(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGitPrePushLines(lines []string) (refs []string, deleteOnly bool, errMsg string) {
+	sawDelete := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) != 4 {
+			return nil, false, "CrossVerify push gate: malformed git pre-push stdin line (expected '<local_ref> <local_sha> <remote_ref> <remote_sha>'); failing closed."
+		}
+		localRef, localSHA, _, remoteSHA := fields[0], fields[1], fields[2], fields[3]
+		if !isValidHexOID(localSHA) || !isValidHexOID(remoteSHA) {
+			return nil, false, "CrossVerify push gate: invalid object SHA in git pre-push stdin; failing closed."
+		}
+		if isAllZeroOID(localSHA) {
+			sawDelete = true
+			continue
+		}
+		if localRef == "(delete)" {
+			return nil, false, "CrossVerify push gate: malformed delete entry with non-zero local SHA in git pre-push stdin; failing closed."
+		}
+		refs = append(refs, localSHA)
+	}
+	if len(refs) == 0 && sawDelete {
+		return nil, true, ""
+	}
+	return refs, false, ""
+}
+
+// RunGitPrePush implements a universal Git pre-push hook check (exit 0 allow, exit 1 block).
+// Reads `<local_ref> <local_sha> <remote_ref> <remote_sha>` lines from stdin and enforces the
+// authoritative v2 Authorizer on every non-delete outgoing commit SHA.
+func RunGitPrePush(workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) int {
+	_ = stdout
+	if strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1" {
+		return 0
+	}
+	var raw []byte
+	if stdin != nil {
+		var err error
+		raw, err = io.ReadAll(io.LimitReader(stdin, 2*1024*1024))
+		if err != nil {
+			fmt.Fprintf(stderr, "CrossVerify push gate: failed reading git pre-push stdin: %v\n", err)
+			return 1
+		}
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	refs, deleteOnly, parseErr := parseGitPrePushLines(lines)
+	if parseErr != "" {
+		fmt.Fprintln(stderr, parseErr)
+		return 1
+	}
+	// Git passes empty stdin to pre-push when 0 refs need updating (already up-to-date).
+	if len(refs) == 0 && !deleteOnly {
+		return 0
+	}
+
+	if strings.TrimSpace(workspaceDir) == "" {
+		wd, err := os.Getwd()
+		if err != nil || strings.TrimSpace(wd) == "" {
+			fmt.Fprintln(stderr, "CrossVerify push gate: could not determine workspace directory; failing closed.")
+			return 1
+		}
+		workspaceDir = wd
+	}
+	activeIndex := resolveActiveGitIndexPath(os.Getenv("GIT_INDEX_FILE"), workspaceDir)
+	activeGitDir := resolveActiveGitIndexPath(os.Getenv("GIT_DIR"), workspaceDir)
+	activeWorkTree := resolveActiveGitIndexPath(os.Getenv("GIT_WORK_TREE"), workspaceDir)
+
+	dec := NewAuthorizer(sessionsDir).AuthorizeDelivery(DeliveryRequest{
+		Action:           DeliveryPush,
+		WorkDir:          workspaceDir,
+		GitDir:           activeGitDir,
+		WorkTree:         activeWorkTree,
+		IndexFile:        activeIndex,
+		PushPreHookLines: lines,
+		TargetRefs:       refs,
+		DeleteOnly:       deleteOnly,
+		Now:              time.Now().UTC(),
+	})
+	if !dec.Allowed {
+		fmt.Fprintln(stderr, dec.Reason)
+		return 1
+	}
+	return 0
+}
