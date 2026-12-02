@@ -25,6 +25,14 @@ type Store struct {
 	locks map[string]*sync.Mutex
 }
 
+// StoreTx provides lock-reentrant cancel-marker operations inside Store.UpdateTx.
+// Callers must NOT invoke Store.Save, Store.Load, Store.Update, or Store.UpdateTx
+// from within an active transaction callback.
+type StoreTx struct {
+	store   *Store
+	auditID string
+}
+
 func DefaultSessionsDir() string {
 	return filepath.Join(config.DefaultConfigDir(), "sessions")
 }
@@ -72,8 +80,31 @@ func (s *Store) SessionPath(auditID string) string {
 	return s.sessionPath(auditID)
 }
 
+func (s *Store) lockPath(auditID string) string {
+	return filepath.Join(s.dir, auditID+".lock")
+}
+
 func (s *Store) cancelPath(auditID string) string {
 	return filepath.Join(s.dir, auditID+".cancel")
+}
+
+func (s *Store) withAuditLock(auditID string, fn func() error) error {
+	if err := validateID(auditID); err != nil {
+		return err
+	}
+	l := s.lockFor(auditID)
+	l.Lock()
+	defer l.Unlock()
+
+	fl, err := acquireFileLock(s.lockPath(auditID))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = fl.Unlock()
+	}()
+
+	return fn()
 }
 
 func randomHex(n int) string {
@@ -90,67 +121,72 @@ func NewAttemptID() string {
 	return "att_" + randomHex(6)
 }
 
-func (s *Store) Save(sess *types.Session) error {
+func writeAtomicFile(target string, data []byte) error {
+	tmp := target + ".tmp." + randomHex(4)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := atomicReplaceFile(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace file: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) saveLocked(sess *types.Session) error {
 	if sess == nil {
 		return errors.New("session is nil")
 	}
 	if err := validateID(sess.AuditID); err != nil {
 		return err
 	}
-	l := s.lockFor(sess.AuditID)
-	l.Lock()
-	defer l.Unlock()
+	if sess.SchemaVersion < 0 || sess.SchemaVersion > types.CurrentSessionSchemaVersion {
+		return fmt.Errorf("invalid schema_version %d", sess.SchemaVersion)
+	}
 
-	data, err := json.MarshalIndent(sess, "", "  ")
+	// Preserve legacy on-disk schema (< 2) without leaking synthesized in-memory
+	// bindings onto disk and without mutating the caller's Session struct.
+	toMarshal := sess
+	if sess.SchemaVersion < types.CurrentSessionSchemaVersion {
+		cp := *sess
+		cp.PassBinding = nil
+		if cp.HumanApproval != nil {
+			ha := *cp.HumanApproval
+			ha.Binding = nil
+			cp.HumanApproval = &ha
+		}
+		toMarshal = &cp
+	}
+
+	data, err := json.MarshalIndent(toMarshal, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal session: %w", err)
 	}
-	target := s.sessionPath(sess.AuditID)
-	tmp := target + ".tmp." + randomHex(4)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("create temp session file: %w", err)
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write temp session file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("sync temp session file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("close temp session file: %w", err)
-	}
-
-	if err := os.Rename(tmp, target); err != nil {
-		// On Windows, Rename over existing file can occasionally fail if briefly read; retry replace cleanly.
-		_ = os.Remove(target)
-		if err2 := os.Rename(tmp, target); err2 != nil {
-			_ = os.Remove(tmp)
-			return fmt.Errorf("rename session file: %w", err2)
-		}
-	}
-	return nil
+	return writeAtomicFile(s.sessionPath(sess.AuditID), data)
 }
 
-func (s *Store) Load(auditID string) (*types.Session, error) {
-	if err := validateID(auditID); err != nil {
-		return nil, err
-	}
-	l := s.lockFor(auditID)
-	l.Lock()
-	defer l.Unlock()
-
+func (s *Store) loadLocked(auditID string) (*types.Session, error) {
 	data, err := os.ReadFile(s.sessionPath(auditID))
 	if err != nil {
 		return nil, err
 	}
-	var sess types.Session
-	if err := json.Unmarshal(data, &sess); err != nil {
+	sess, _, err := MigrateSessionRaw(data)
+	if err != nil {
 		return nil, fmt.Errorf("parse session %s: %w", auditID, err)
 	}
 	if sess.Reviewers == nil {
@@ -161,52 +197,132 @@ func (s *Store) Load(auditID string) (*types.Session, error) {
 		sess.Status = types.JobInterrupted
 		sess.LastError = fmt.Sprintf("previous process (pid %d) exited before round completed", sess.OwnerPID)
 	}
-	return &sess, nil
+	return sess, nil
 }
 
-func (s *Store) WriteCancelMarker(auditID string) error {
-	return s.WriteCancelMarkerForAttempt(auditID, "")
-}
-
-// WriteCancelMarkerForAttempt writes a cancel marker scoped to attemptID (when non-empty) so a
-// cancellation targeting Attempt A can never cancel a newer concurrent Attempt B (F-003).
-func (s *Store) WriteCancelMarkerForAttempt(auditID, attemptID string) error {
-	if err := validateID(auditID); err != nil {
-		return err
+func (s *Store) Save(sess *types.Session) error {
+	if sess == nil {
+		return errors.New("session is nil")
 	}
-	l := s.lockFor(auditID)
-	l.Lock()
-	defer l.Unlock()
+	return s.withAuditLock(sess.AuditID, func() error {
+		return s.saveLocked(sess)
+	})
+}
 
+func (s *Store) Load(auditID string) (*types.Session, error) {
+	var sess *types.Session
+	err := s.withAuditLock(auditID, func() error {
+		var lerr error
+		sess, lerr = s.loadLocked(auditID)
+		return lerr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// UpdateTx atomically loads auditID under the in-process and cross-process lock,
+// invokes fn(sess, tx), and persists the updated session on success.
+func (s *Store) UpdateTx(auditID string, fn func(*types.Session, *StoreTx) error) (*types.Session, error) {
+	if fn == nil {
+		return nil, errors.New("update callback is nil")
+	}
+	var updated *types.Session
+	err := s.withAuditLock(auditID, func() error {
+		sess, err := s.loadLocked(auditID)
+		if err != nil {
+			return err
+		}
+		tx := &StoreTx{store: s, auditID: auditID}
+		if err := fn(sess, tx); err != nil {
+			return err
+		}
+		if sess.AuditID != auditID {
+			return fmt.Errorf("session audit_id mismatch: got %q, want %q", sess.AuditID, auditID)
+		}
+		if err := s.saveLocked(sess); err != nil {
+			return err
+		}
+		updated = sess
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// Update atomically loads, updates via fn, and saves auditID under lock.
+func (s *Store) Update(auditID string, fn func(*types.Session) error) (*types.Session, error) {
+	if fn == nil {
+		return nil, errors.New("update callback is nil")
+	}
+	return s.UpdateTx(auditID, func(sess *types.Session, _ *StoreTx) error {
+		return fn(sess)
+	})
+}
+
+// ListSessions scans the store directory for valid session JSON files, loading
+// each through Load (which applies locking, migration, and stale-PID checks) and
+// skipping non-session files or individual corrupt JSON records cleanly.
+func (s *Store) ListSessions() ([]*types.Session, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, fmt.Errorf("read sessions dir %s: %w", s.dir, err)
+	}
+	var out []*types.Session
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		auditID := strings.TrimSuffix(name, ".json")
+		if err := validateID(auditID); err != nil {
+			continue
+		}
+		sess, err := s.Load(auditID)
+		if err != nil {
+			continue
+		}
+		out = append(out, sess)
+	}
+	return out, nil
+}
+
+func (tx *StoreTx) WriteCancelMarker(attemptID string) error {
+	if tx == nil || tx.store == nil {
+		return errors.New("invalid StoreTx")
+	}
+	return tx.store.writeCancelMarkerLocked(tx.auditID, attemptID)
+}
+
+func (tx *StoreTx) IsCancelRequested(attemptID string) bool {
+	if tx == nil || tx.store == nil {
+		return false
+	}
+	return tx.store.isCancelRequestedLocked(tx.auditID, attemptID)
+}
+
+func (tx *StoreTx) ClearCancelMarker() error {
+	if tx == nil || tx.store == nil {
+		return errors.New("invalid StoreTx")
+	}
+	return tx.store.clearCancelMarkerLocked(tx.auditID)
+}
+
+func (s *Store) writeCancelMarkerLocked(auditID, attemptID string) error {
 	content := "cancel\n"
 	if strings.TrimSpace(attemptID) != "" {
 		content = strings.TrimSpace(attemptID) + "\n"
 	}
-	target := s.cancelPath(auditID)
-	tmp := target + ".tmp." + randomHex(4)
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(target)
-		if err2 := os.Rename(tmp, target); err2 != nil {
-			_ = os.Remove(tmp)
-			return err2
-		}
-	}
-	return nil
+	return writeAtomicFile(s.cancelPath(auditID), []byte(content))
 }
 
-func (s *Store) IsCancelRequested(auditID string) bool {
-	return s.IsCancelRequestedForAttempt(auditID, "")
-}
-
-// IsCancelRequestedForAttempt reports whether a cancel marker exists that applies to attemptID.
-// A marker scoped to a different attemptID returns false so Attempt B is immune to Attempt A's marker (F-003).
-func (s *Store) IsCancelRequestedForAttempt(auditID, attemptID string) bool {
-	if err := validateID(auditID); err != nil {
-		return false
-	}
+func (s *Store) isCancelRequestedLocked(auditID, attemptID string) bool {
 	raw, err := os.ReadFile(s.cancelPath(auditID))
 	if err != nil {
 		return false
@@ -221,15 +337,51 @@ func (s *Store) IsCancelRequestedForAttempt(auditID, attemptID string) bool {
 	return marker == strings.TrimSpace(attemptID)
 }
 
-func (s *Store) ClearCancelMarker(auditID string) error {
-	if err := validateID(auditID); err != nil {
-		return nil
-	}
+func (s *Store) clearCancelMarkerLocked(auditID string) error {
 	err := os.Remove(s.cancelPath(auditID))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err
+}
+
+func (s *Store) WriteCancelMarker(auditID string) error {
+	return s.WriteCancelMarkerForAttempt(auditID, "")
+}
+
+// WriteCancelMarkerForAttempt writes a cancel marker scoped to attemptID (when non-empty) so a
+// cancellation targeting Attempt A can never cancel a newer concurrent Attempt B (F-003).
+func (s *Store) WriteCancelMarkerForAttempt(auditID, attemptID string) error {
+	return s.withAuditLock(auditID, func() error {
+		return s.writeCancelMarkerLocked(auditID, attemptID)
+	})
+}
+
+func (s *Store) IsCancelRequested(auditID string) bool {
+	return s.IsCancelRequestedForAttempt(auditID, "")
+}
+
+// IsCancelRequestedForAttempt reports whether a cancel marker exists that applies to attemptID.
+// A marker scoped to a different attemptID returns false so Attempt B is immune to Attempt A's marker (F-003).
+func (s *Store) IsCancelRequestedForAttempt(auditID, attemptID string) bool {
+	var requested bool
+	err := s.withAuditLock(auditID, func() error {
+		requested = s.isCancelRequestedLocked(auditID, attemptID)
+		return nil
+	})
+	if err != nil {
+		return false
+	}
+	return requested
+}
+
+func (s *Store) ClearCancelMarker(auditID string) error {
+	if err := validateID(auditID); err != nil {
+		return nil
+	}
+	return s.withAuditLock(auditID, func() error {
+		return s.clearCancelMarkerLocked(auditID)
+	})
 }
 
 func ComputeInlineRev(round int, prevText, newText string) types.InlineArtifactRev {

@@ -1,0 +1,533 @@
+package session
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"crossverify/internal/types"
+)
+
+func TestMigrateLegacyV1SnapshotPreservesSchemaAcrossOrdinaryUpdate(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	updatedAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	legacyV0 := map[string]any{
+		"audit_id":                       "aud_legacy_v0",
+		"status":                         "completed",
+		"owner_pid":                      os.Getpid(),
+		"host_family":                    "anthropic",
+		"workspace_path":                 "d:/repo/demo",
+		"latest_verdict":                 "PASS",
+		"verified_head_sha":              "1111222233334444",
+		"verified_file_hashes":           map[string]string{"app.go": "100644:aaaa"},
+		"verified_staged_file_hashes":    map[string]string{"app.go": "100644:bbbb"},
+		"verified_deleted_files":         []string{"old.go"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"reviewers":                      map[string]any{},
+		"updated_at":                     updatedAt.Format(time.RFC3339),
+	}
+	rawBytes, err := json.MarshalIndent(legacyV0, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal legacy json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "aud_legacy_v0.json"), rawBytes, 0o600); err != nil {
+		t.Fatalf("write legacy file: %v", err)
+	}
+
+	loaded, err := store.Load("aud_legacy_v0")
+	if err != nil {
+		t.Fatalf("Load legacy v0: %v", err)
+	}
+	if !loaded.MigratedFromLegacy {
+		t.Fatalf("expected MigratedFromLegacy == true")
+	}
+	if loaded.SchemaVersion != 0 {
+		t.Fatalf("expected original SchemaVersion == 0 preserved, got %d", loaded.SchemaVersion)
+	}
+	if loaded.AuditType != types.AuditCodeDelivery {
+		t.Fatalf("expected empty audit_type defaulted to %q, got %q", types.AuditCodeDelivery, loaded.AuditType)
+	}
+	if loaded.PassBinding == nil {
+		t.Fatalf("expected synthesized PassBinding for complete legacy PASS")
+	}
+	if loaded.PassBinding.PolicyVersion != LegacyPolicyVersion {
+		t.Fatalf("PassBinding.PolicyVersion = %q, want %q", loaded.PassBinding.PolicyVersion, LegacyPolicyVersion)
+	}
+	if !loaded.PassBinding.BoundAt.Equal(updatedAt) {
+		t.Fatalf("PassBinding.BoundAt = %v, want %v", loaded.PassBinding.BoundAt, updatedAt)
+	}
+	if loaded.PassBinding.FileHashes["app.go"] != "100644:aaaa" || loaded.PassBinding.StagedFileHashes["app.go"] != "100644:bbbb" {
+		t.Fatalf("unexpected PassBinding hashes: %+v", loaded.PassBinding)
+	}
+
+	// Ordinary Store.Update without installing a v2 binding must preserve SchemaVersion < 2 on disk
+	// and keep synthesized PassBinding on returned Session without writing pass_binding to disk.
+	updated, err := store.Update("aud_legacy_v0", func(s *types.Session) error {
+		s.Warnings = append(s.Warnings, "ordinary status update")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Store.Update: %v", err)
+	}
+	if !updated.MigratedFromLegacy || updated.SchemaVersion != 0 || updated.PassBinding == nil {
+		t.Fatalf("unexpected returned session after ordinary Update: migrated=%v schema=%d binding=%v",
+			updated.MigratedFromLegacy, updated.SchemaVersion, updated.PassBinding)
+	}
+
+	diskRaw, err := os.ReadFile(filepath.Join(dir, "aud_legacy_v0.json"))
+	if err != nil {
+		t.Fatalf("read updated disk file: %v", err)
+	}
+	var diskMap map[string]any
+	if err := json.Unmarshal(diskRaw, &diskMap); err != nil {
+		t.Fatalf("unmarshal disk raw: %v", err)
+	}
+	if sv, ok := diskMap["schema_version"]; ok && sv.(float64) >= 2 {
+		t.Fatalf("ordinary update promoted on-disk schema_version to %v", sv)
+	}
+	if _, hasBinding := diskMap["pass_binding"]; hasBinding {
+		t.Fatalf("ordinary update of legacy record must not write native pass_binding to disk")
+	}
+
+	reloaded, err := store.Load("aud_legacy_v0")
+	if err != nil {
+		t.Fatalf("reload after ordinary Update: %v", err)
+	}
+	if !reloaded.MigratedFromLegacy || reloaded.SchemaVersion != 0 {
+		t.Fatalf("reloaded legacy flags wrong: migrated=%v schema=%d", reloaded.MigratedFromLegacy, reloaded.SchemaVersion)
+	}
+	if reloaded.PassBinding == nil || reloaded.PassBinding.PolicyVersion != LegacyPolicyVersion {
+		t.Fatalf("reloaded PassBinding lost after ordinary Update: %+v", reloaded.PassBinding)
+	}
+
+	// Also verify schema_version: 1 stays 1 across Save (and Save does not mutate caller's struct).
+	rawV1 := []byte(`{
+		"audit_id": "aud_legacy_v1",
+		"schema_version": 1,
+		"status": "completed",
+		"audit_type": "code_delivery",
+		"latest_verdict": "PASS",
+		"verified_tree_sha": "tree123",
+		"updated_at": "2026-12-01T11:00:00Z"
+	}`)
+	sV1, migrated, err := MigrateSessionRaw(rawV1)
+	if err != nil || !migrated || sV1.SchemaVersion != 1 || sV1.PassBinding == nil || sV1.PassBinding.TreeSHA != "tree123" {
+		t.Fatalf("MigrateSessionRaw v1 failed: sess=%+v migrated=%v err=%v", sV1, migrated, err)
+	}
+	if err := store.Save(sV1); err != nil {
+		t.Fatalf("Save sV1: %v", err)
+	}
+	if sV1.PassBinding == nil {
+		t.Fatalf("Store.Save mutated caller's in-memory PassBinding to nil")
+	}
+	reloadedV1, err := store.Load("aud_legacy_v1")
+	if err != nil {
+		t.Fatalf("Load v1: %v", err)
+	}
+	if reloadedV1.SchemaVersion != 1 || !reloadedV1.MigratedFromLegacy || reloadedV1.PassBinding == nil {
+		t.Fatalf("unexpected reloadedV1: %+v", reloadedV1)
+	}
+}
+
+func TestMigrateLegacyHumanApprovalWithCompleteSnapshotAndAmbiguousFallback(t *testing.T) {
+	approvedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	// 1. Complete v1.1 ESCALATE approval -> migrated with BoundAt == ApprovedAt.
+	completeRaw, _ := json.Marshal(map[string]any{
+		"audit_id":                       "aud_ha_ok",
+		"schema_version":                 1,
+		"status":                         "completed",
+		"audit_type":                     "code_delivery",
+		"latest_verdict":                 "ESCALATE",
+		"verified_head_sha":              "head_ok",
+		"verified_file_hashes":           map[string]string{"main.go": "100644:dead"},
+		"verified_deleted_files":         []string{"gone.go"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"human_approval": map[string]any{
+			"approved_at":      approvedAt.Format(time.RFC3339),
+			"reason":           "risk accepted",
+			"approved_by_tty":  true,
+			"original_verdict": "ESCALATE",
+		},
+		"updated_at": approvedAt.Add(time.Minute).Format(time.RFC3339),
+	})
+	sessOK, migrated, err := MigrateSessionRaw(completeRaw)
+	if err != nil || !migrated {
+		t.Fatalf("MigrateSessionRaw complete HA failed: migrated=%v err=%v", migrated, err)
+	}
+	if sessOK.HumanApproval == nil || sessOK.HumanApproval.Binding == nil {
+		t.Fatalf("expected HumanApproval.Binding synthesized, got %+v", sessOK.HumanApproval)
+	}
+	if sessOK.HumanApproval.Binding.PolicyVersion != LegacyPolicyVersion {
+		t.Fatalf("Binding.PolicyVersion = %q, want %q", sessOK.HumanApproval.Binding.PolicyVersion, LegacyPolicyVersion)
+	}
+	if !sessOK.HumanApproval.Binding.BoundAt.Equal(approvedAt) {
+		t.Fatalf("Binding.BoundAt = %v, want %v", sessOK.HumanApproval.Binding.BoundAt, approvedAt)
+	}
+
+	// Verify Store.Save on legacy HumanApproval does not mutate caller's in-memory Binding and does not write binding to disk.
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Save(sessOK); err != nil {
+		t.Fatalf("Save sessOK: %v", err)
+	}
+	if sessOK.HumanApproval.Binding == nil {
+		t.Fatalf("Store.Save mutated caller's HumanApproval.Binding")
+	}
+	rawSaved, _ := os.ReadFile(store.SessionPath("aud_ha_ok"))
+	var savedMap map[string]any
+	_ = json.Unmarshal(rawSaved, &savedMap)
+	if haMap, ok := savedMap["human_approval"].(map[string]any); ok {
+		if _, hasB := haMap["binding"]; hasB {
+			t.Fatalf("legacy Save must not serialize human_approval.binding onto disk")
+		}
+	}
+
+	// 2. Partial snapshot (missing verified_deleted_files_tracked) -> Binding == nil.
+	partialRaw, _ := json.Marshal(map[string]any{
+		"audit_id":                     "aud_ha_partial",
+		"schema_version":               1,
+		"status":                       "completed",
+		"latest_verdict":               "ESCALATE",
+		"verified_file_hashes":         map[string]string{"main.go": "100644:dead"},
+		"verified_file_hashes_tracked": true,
+		"human_approval": map[string]any{
+			"approved_at":     approvedAt.Format(time.RFC3339),
+			"reason":          "risk accepted",
+			"approved_by_tty": true,
+		},
+	})
+	sessPartial, _, err := MigrateSessionRaw(partialRaw)
+	if err != nil {
+		t.Fatalf("MigrateSessionRaw partial: %v", err)
+	}
+	if sessPartial.HumanApproval.Binding != nil {
+		t.Fatalf("partial snapshot must leave HumanApproval.Binding == nil, got %+v", sessPartial.HumanApproval.Binding)
+	}
+
+	// 3. LatestVerdict == VerdictPass sharing legacy Verified* -> Binding == nil.
+	sharedPassRaw, _ := json.Marshal(map[string]any{
+		"audit_id":                       "aud_ha_shared_pass",
+		"schema_version":                 1,
+		"status":                         "completed",
+		"latest_verdict":                 "PASS",
+		"verified_file_hashes":           map[string]string{"main.go": "100644:dead"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"human_approval": map[string]any{
+			"approved_at":     approvedAt.Format(time.RFC3339),
+			"reason":          "risk accepted",
+			"approved_by_tty": true,
+		},
+	})
+	sessShared, _, err := MigrateSessionRaw(sharedPassRaw)
+	if err != nil {
+		t.Fatalf("MigrateSessionRaw shared pass: %v", err)
+	}
+	if sessShared.HumanApproval.Binding != nil {
+		t.Fatalf("LatestVerdict==PASS sharing Verified* must leave HumanApproval.Binding == nil")
+	}
+
+	// 4. Approve -> PASS in History after ApprovedAt -> subsequent FAIL overwriting nothing -> Binding == nil.
+	approveThenPassThenFailRaw, _ := json.Marshal(map[string]any{
+		"audit_id":                       "aud_ha_ambig_hist",
+		"schema_version":                 1,
+		"status":                         "completed",
+		"latest_verdict":                 "FAIL",
+		"verified_file_hashes":           map[string]string{"main.go": "100644:later_pass"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"human_approval": map[string]any{
+			"approved_at":     approvedAt.Format(time.RFC3339),
+			"reason":          "early override",
+			"approved_by_tty": true,
+		},
+		"history": []map[string]any{
+			{
+				"round_number": 1,
+				"verdict":      "FAIL",
+				"completed_at": approvedAt.Add(-time.Minute).Format(time.RFC3339),
+			},
+			{
+				"round_number": 2,
+				"verdict":      "PASS",
+				"completed_at": approvedAt.Add(time.Minute).Format(time.RFC3339),
+			},
+			{
+				"round_number": 3,
+				"verdict":      "FAIL",
+				"completed_at": approvedAt.Add(2 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	})
+	sessHist, _, err := MigrateSessionRaw(approveThenPassThenFailRaw)
+	if err != nil {
+		t.Fatalf("MigrateSessionRaw approve->PASS->FAIL: %v", err)
+	}
+	if sessHist.HumanApproval.Binding != nil {
+		t.Fatalf("approve -> PASS -> FAIL must leave HumanApproval.Binding == nil, got %+v", sessHist.HumanApproval.Binding)
+	}
+}
+
+func TestMigrateNativeV2CannotSpoofLegacyFlag(t *testing.T) {
+	raw := []byte(`{
+		"audit_id": "aud_v2_spoof",
+		"schema_version": 2,
+		"migrated_from_legacy": true,
+		"audit_type": "code_delivery",
+		"status": "completed",
+		"latest_verdict": "PASS",
+		"pass_binding": {
+			"policy_version": "v1-legacy",
+			"file_hashes_tracked": true,
+			"deleted_files_tracked": true
+		}
+	}`)
+	sess, migrated, err := MigrateSessionRaw(raw)
+	if err != nil {
+		t.Fatalf("MigrateSessionRaw v2: %v", err)
+	}
+	if migrated || sess.MigratedFromLegacy {
+		t.Fatalf("native v2 must never set MigratedFromLegacy: migrated=%v flag=%v", migrated, sess.MigratedFromLegacy)
+	}
+	if sess.SchemaVersion != 2 {
+		t.Fatalf("SchemaVersion = %d, want 2", sess.SchemaVersion)
+	}
+}
+
+func TestMigrateLegacyTimestampOnlySessionReadable(t *testing.T) {
+	raw := []byte(`{
+		"audit_id": "aud_ts_only",
+		"status": "completed",
+		"latest_verdict": "PASS",
+		"total_rounds": 1,
+		"history": [{"round_number": 1, "verdict": "PASS"}],
+		"updated_at": "2026-12-01T08:00:00Z"
+	}`)
+	sess, migrated, err := MigrateSessionRaw(raw)
+	if err != nil {
+		t.Fatalf("MigrateSessionRaw timestamp-only: %v", err)
+	}
+	if !migrated || !sess.MigratedFromLegacy {
+		t.Fatalf("expected migrated legacy flag true")
+	}
+	if sess.PassBinding != nil {
+		t.Fatalf("timestamp-only session without snapshot tracking must have PassBinding == nil, got %+v", sess.PassBinding)
+	}
+	if len(sess.History) != 1 || sess.TotalRounds != 1 {
+		t.Fatalf("expected history/status preserved, got rounds=%d history=%d", sess.TotalRounds, len(sess.History))
+	}
+}
+
+func TestMigrateRejectsFutureSchemaVersion(t *testing.T) {
+	if _, _, err := MigrateSessionRaw([]byte(`{"audit_id":"aud_future","schema_version":999}`)); err == nil {
+		t.Fatalf("expected error for future schema_version 999")
+	}
+	if _, _, err := MigrateSessionRaw([]byte(`{"audit_id":"aud_neg","schema_version":-1}`)); err == nil {
+		t.Fatalf("expected error for negative schema_version -1")
+	}
+}
+
+func TestListSessionsSkipsCorruptAndNonSessionFiles(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// 1. Valid v1 session on disk.
+	v1Raw := []byte(`{"audit_id":"aud_list_v1","status":"completed","latest_verdict":"FAIL"}`)
+	if err := os.WriteFile(filepath.Join(dir, "aud_list_v1.json"), v1Raw, 0o600); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+	// 2. Valid v2 session on disk.
+	v2Sess := &types.Session{
+		AuditID:       "aud_list_v2",
+		SchemaVersion: types.CurrentSessionSchemaVersion,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		Reviewers:     map[string]*types.ReviewerState{},
+	}
+	if err := store.Save(v2Sess); err != nil {
+		t.Fatalf("Save v2: %v", err)
+	}
+	// 3. Corrupt/truncated JSON, .cancel, .lock, .tmp, non-session files.
+	_ = os.WriteFile(filepath.Join(dir, "aud_corrupt.json"), []byte(`{"audit_id":"aud_corrupt"`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "aud_future.json"), []byte(`{"audit_id":"aud_future","schema_version":99}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "aud_list_v1.cancel"), []byte("cancel\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "aud_list_v1.lock"), []byte(""), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "aud_list_v1.json.tmp.abcd"), []byte("{}"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "not_a_session.txt"), []byte("hello"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "bad.name.json"), []byte(`{"audit_id":"bad.name"}`), 0o600)
+	_ = os.MkdirAll(filepath.Join(dir, "subdir.json"), 0o755)
+
+	sessions, err := store.ListSessions()
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("len(ListSessions) = %d, want 2: %+v", len(sessions), sessions)
+	}
+	got := map[string]*types.Session{}
+	for _, s := range sessions {
+		got[s.AuditID] = s
+	}
+	if got["aud_list_v1"] == nil || !got["aud_list_v1"].MigratedFromLegacy {
+		t.Fatalf("expected aud_list_v1 with MigratedFromLegacy=true, got %+v", got["aud_list_v1"])
+	}
+	if got["aud_list_v2"] == nil || got["aud_list_v2"].MigratedFromLegacy {
+		t.Fatalf("expected aud_list_v2 with MigratedFromLegacy=false, got %+v", got["aud_list_v2"])
+	}
+}
+
+func TestHumanApprovalDigestDistinctForReasonAndSnapshot(t *testing.T) {
+	b1 := &types.PassBinding{
+		PolicyVersion:       "v2.0",
+		HeadSHA:             "head1",
+		FileHashes:          map[string]string{"b.go": "100644:222", "a.go": "100644:111"},
+		StagedFileHashes:    map[string]string{"s.go": "100644:333"},
+		DeletedFiles:        []string{"del2.go", "del1.go"},
+		FileHashesTracked:   true,
+		DeletedFilesTracked: true,
+	}
+	ack := []string{"F-2", "F-1"}
+	ackCopy := append([]string(nil), ack...)
+
+	d1 := ComputeHumanApprovalDigest("aud_1", 2, types.VerdictEscalate, "reason A", ack, b1)
+	if len(d1) != 64 {
+		t.Fatalf("expected 64-char hex SHA-256, got %q", d1)
+	}
+	// Caller slice must not be mutated.
+	if !reflect.DeepEqual(ack, ackCopy) {
+		t.Fatalf("ComputeHumanApprovalDigest mutated caller ackIDs: got %v want %v", ack, ackCopy)
+	}
+
+	// Reordered ackIDs and reordered DeletedFiles produce identical digest.
+	b1Reordered := &types.PassBinding{
+		PolicyVersion:       "v2.0",
+		HeadSHA:             "head1",
+		FileHashes:          map[string]string{"a.go": "100644:111", "b.go": "100644:222"},
+		StagedFileHashes:    map[string]string{"s.go": "100644:333"},
+		DeletedFiles:        []string{"del1.go", "del2.go"},
+		FileHashesTracked:   true,
+		DeletedFilesTracked: true,
+	}
+	dSame := ComputeHumanApprovalDigest("aud_1", 2, types.VerdictEscalate, "reason A", []string{"F-1", "F-2"}, b1Reordered)
+	if dSame != d1 {
+		t.Fatalf("expected order-independent digest equality: %s vs %s", dSame, d1)
+	}
+
+	// Differing reason, ackIDs, round, verdict, auditID, or snapshot hashes yield distinct digests.
+	if dReason := ComputeHumanApprovalDigest("aud_1", 2, types.VerdictEscalate, "reason B", ack, b1); dReason == d1 {
+		t.Fatalf("differing reason yielded same digest")
+	}
+	if dAck := ComputeHumanApprovalDigest("aud_1", 2, types.VerdictEscalate, "reason A", []string{"F-1"}, b1); dAck == d1 {
+		t.Fatalf("differing ackIDs yielded same digest")
+	}
+	if dRound := ComputeHumanApprovalDigest("aud_1", 3, types.VerdictEscalate, "reason A", ack, b1); dRound == d1 {
+		t.Fatalf("differing round yielded same digest")
+	}
+	b2 := *b1
+	b2.FileHashes = map[string]string{"a.go": "100644:999", "b.go": "100644:222"}
+	if dSnap := ComputeHumanApprovalDigest("aud_1", 2, types.VerdictEscalate, "reason A", ack, &b2); dSnap == d1 {
+		t.Fatalf("differing FileHashes yielded same digest")
+	}
+	b3 := *b1
+	b3.HeadSHA = "head2"
+	if dHead := ComputeHumanApprovalDigest("aud_1", 2, types.VerdictEscalate, "reason A", ack, &b3); dHead == d1 {
+		t.Fatalf("differing HeadSHA yielded same digest")
+	}
+}
+
+func TestBindPassSnapshotAndNonGitUnavailable(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	sess := &types.Session{
+		AuditID:            "aud_bind_1",
+		SchemaVersion:      1,
+		MigratedFromLegacy: true,
+		TotalRounds:        2,
+		LatestVerdict:      types.VerdictPass,
+		Reviewers:          map[string]*types.ReviewerState{},
+	}
+	gc := &types.TrustedGitContext{
+		Available:        true,
+		HeadFullSHA:      "head_full_1",
+		HeadTreeSHA:      "tree_1",
+		FileHashes:       map[string]string{"z.go": "100644:111"},
+		StagedFileHashes: map[string]string{"s.go": "100644:222"},
+		DeletedFiles:     []string{"b.go", "a.go"},
+	}
+
+	BindPassSnapshot(sess, gc, "v2.0", "ev_digest_1", now)
+
+	if sess.SchemaVersion != types.CurrentSessionSchemaVersion || sess.MigratedFromLegacy {
+		t.Fatalf("BindPassSnapshot must promote to v2 and clear MigratedFromLegacy: schema=%d migrated=%v",
+			sess.SchemaVersion, sess.MigratedFromLegacy)
+	}
+	if sess.PassBinding == nil || sess.PassBinding.PolicyVersion != "v2.0" || sess.PassBinding.EvidenceDigest != "ev_digest_1" {
+		t.Fatalf("unexpected PassBinding: %+v", sess.PassBinding)
+	}
+	if !reflect.DeepEqual(sess.PassBinding.DeletedFiles, []string{"a.go", "b.go"}) {
+		t.Fatalf("DeletedFiles not sorted: %v", sess.PassBinding.DeletedFiles)
+	}
+	if sess.PassBinding.TreeSHA != "" {
+		t.Fatalf("non-empty changes should leave TreeSHA empty, got %q", sess.PassBinding.TreeSHA)
+	}
+	// Dual-write parity.
+	if !sess.VerifiedFileHashesTracked || !sess.VerifiedDeletedFilesTracked || sess.VerifiedGitUnavailable ||
+		sess.VerifiedHeadSHA != "head_full_1" || sess.VerifiedFileHashes["z.go"] != "100644:111" ||
+		sess.VerifiedStagedFileHashes["s.go"] != "100644:222" || !reflect.DeepEqual(sess.VerifiedDeletedFiles, []string{"a.go", "b.go"}) {
+		t.Fatalf("dual-write Verified* mismatch: %+v", sess)
+	}
+
+	// Mutating VerifiedFileHashes must not alias PassBinding.FileHashes.
+	sess.VerifiedFileHashes["z.go"] = "mutated"
+	if sess.PassBinding.FileHashes["z.go"] != "100644:111" {
+		t.Fatalf("VerifiedFileHashes aliased PassBinding.FileHashes")
+	}
+
+	// Non-Git / unavailable clears all snapshot hashes & sets GitUnavailable = true.
+	BindPassSnapshot(sess, &types.TrustedGitContext{Available: false}, "v2.0", "ev_digest_ng", now.Add(time.Minute))
+	if sess.PassBinding == nil || !sess.PassBinding.GitUnavailable || sess.PassBinding.FileHashesTracked || sess.PassBinding.DeletedFilesTracked ||
+		len(sess.PassBinding.FileHashes) != 0 || len(sess.PassBinding.StagedFileHashes) != 0 || len(sess.PassBinding.DeletedFiles) != 0 ||
+		sess.PassBinding.HeadSHA != "" || sess.PassBinding.TreeSHA != "" {
+		t.Fatalf("unavailable git PassBinding not cleared: %+v", sess.PassBinding)
+	}
+	if !sess.VerifiedGitUnavailable || sess.VerifiedFileHashesTracked || sess.VerifiedDeletedFilesTracked ||
+		len(sess.VerifiedFileHashes) != 0 || len(sess.VerifiedStagedFileHashes) != 0 || len(sess.VerifiedDeletedFiles) != 0 ||
+		sess.VerifiedHeadSHA != "" || sess.VerifiedTreeSHA != "" {
+		t.Fatalf("unavailable git Verified* not cleared: %+v", sess)
+	}
+
+	// Test BindHumanApproval keeps PassBinding separate.
+	sess.LatestVerdict = types.VerdictEscalate
+	priorPassBinding := sess.PassBinding
+	BindHumanApproval(sess, &types.TrustedGitContext{
+		Available:   true,
+		HeadFullSHA: "head_ha",
+		HeadTreeSHA: "tree_ha",
+	}, "v2.0", "approved after review", []string{"F-1"}, now.Add(2*time.Minute))
+
+	if sess.PassBinding != priorPassBinding {
+		t.Fatalf("BindHumanApproval must keep PassBinding separate")
+	}
+	if sess.HumanApproval == nil || !sess.HumanApproval.ApprovedByTTY || sess.HumanApproval.OriginalVerdict != types.VerdictEscalate ||
+		sess.HumanApproval.Binding == nil || sess.HumanApproval.Binding.TreeSHA != "tree_ha" || sess.HumanApproval.Binding.EvidenceDigest == "" {
+		t.Fatalf("unexpected HumanApproval after BindHumanApproval: %+v", sess.HumanApproval)
+	}
+	if sess.VerifiedTreeSHA != "tree_ha" || sess.VerifiedHeadSHA != "head_ha" || sess.VerifiedGitUnavailable {
+		t.Fatalf("BindHumanApproval did not dual-write Verified* fields: %+v", sess)
+	}
+}
