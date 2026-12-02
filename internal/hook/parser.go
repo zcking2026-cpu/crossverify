@@ -1867,10 +1867,9 @@ func parseGitGateTargetsWithState(
 						continue
 					}
 					if isCheckout && (arg == "-p" || arg == "--patch" || arg == "--ours" || arg == "--theirs" ||
-						arg == "--conflict" || strings.HasPrefix(arg, "--conflict=") ||
 						arg == "--pathspec-from-file" || strings.HasPrefix(arg, "--pathspec-from-file=")) {
 						sawPathOnlyFlag = true
-						if (arg == "--conflict" || arg == "--pathspec-from-file") && j+1 < len(tokens) {
+						if arg == "--pathspec-from-file" && j+1 < len(tokens) {
 							j++
 						}
 						continue
@@ -1879,19 +1878,26 @@ func parseGitGateTargetsWithState(
 						sawMergeFlag = true
 						continue
 					}
-					if isSwitch && (arg == "--conflict" || arg == "--pathspec-from-file") {
-						if arg == "--pathspec-from-file" {
-							sawPathOnlyFlag = true
-						}
+					if arg == "--conflict" {
+						sawMergeFlag = true
 						if j+1 < len(tokens) {
 							j++
 						}
 						continue
 					}
-					if isSwitch && (strings.HasPrefix(arg, "--conflict=") || strings.HasPrefix(arg, "--pathspec-from-file=")) {
-						if strings.HasPrefix(arg, "--pathspec-from-file=") {
-							sawPathOnlyFlag = true
+					if strings.HasPrefix(arg, "--conflict=") {
+						sawMergeFlag = true
+						continue
+					}
+					if isSwitch && arg == "--pathspec-from-file" {
+						sawPathOnlyFlag = true
+						if j+1 < len(tokens) {
+							j++
 						}
+						continue
+					}
+					if isSwitch && strings.HasPrefix(arg, "--pathspec-from-file=") {
+						sawPathOnlyFlag = true
 						continue
 					}
 					if arg == "--detach" {

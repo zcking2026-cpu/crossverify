@@ -2190,6 +2190,9 @@ func TestHookCheckoutOrSwitchBeforePushInSameChainFailsClosed(t *testing.T) {
 		`git checkout -fb wip/feat other && git push origin HEAD`,
 		`git checkout --merge other && git push origin HEAD`,
 		`git checkout -m other && git push origin HEAD`,
+		`git checkout --conflict=diff3 other && git push origin HEAD`,
+		`git checkout --conflict diff3 other && git push origin HEAD`,
+		`git checkout --merge --conflict=diff3 other && git push origin HEAD`,
 	} {
 		if dec, reason, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" || !strings.Contains(reason, "chained ref-changing") {
 			t.Fatalf("expected %q to DENY with chained ref-changing reason, got %s", cmdLine, raw)
