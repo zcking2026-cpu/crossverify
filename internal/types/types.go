@@ -320,12 +320,20 @@ type ReviewerState struct {
 	ArchivedFindings        []Finding               `json:"archived_findings,omitempty"`
 	EvaluatedCandidateHash  string                  `json:"evaluated_candidate_hash,omitempty"`
 	EvaluatedCodeRevHash    string                  `json:"evaluated_code_rev_hash,omitempty"`
-	EvaluatedArtifactHashes map[string]string       `json:"evaluated_artifact_hashes,omitempty"`
-	EvaluatedCitedHashes    map[string]string       `json:"evaluated_cited_hashes,omitempty"`
-	EvaluatedWorktreeHashes map[string]string       `json:"evaluated_worktree_hashes,omitempty"`
+	EvaluatedArtifactHashes map[string]string        `json:"evaluated_artifact_hashes,omitempty"`
+	EvaluatedCitedHashes    map[string]string        `json:"evaluated_cited_hashes,omitempty"`
+	VerifiedStage1Citations []VerifiedStage1Citation `json:"verified_stage1_citations,omitempty"`
+	EvaluatedWorktreeHashes map[string]string        `json:"evaluated_worktree_hashes,omitempty"`
 	PendingInspectPaths     []string                `json:"pending_inspect_paths,omitempty"`
 	LastTelemetry           *RoundTelemetry         `json:"last_telemetry,omitempty"`
 	TurnsUsed              int                     `json:"turns_used"`
+}
+
+type VerifiedStage1Citation struct {
+	Path          string `json:"path"`
+	StartLine     int    `json:"start_line,omitempty"`
+	EndLine       int    `json:"end_line,omitempty"`
+	ContentSHA256 string `json:"content_sha256,omitempty"`
 }
 
 type ProgressSnapshot struct {

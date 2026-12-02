@@ -42,9 +42,11 @@ type RoundRequest struct {
 	PriorFindings          []types.Finding
 	PriorRequestedCommands []string
 	PriorFailedCommands    []types.ExecutedCommandResult
-	PriorUnchangedPaths    []string
-	PriorUnchangedKnown    bool
-	TrustedCommands        map[string]types.VerifyCommand
+	PriorUnchangedPaths      []string
+	PriorUnchangedKnown      bool
+	PriorVerifiedStage1      []types.VerifiedStage1Citation
+	PriorVerifiedStage1Known bool
+	TrustedCommands          map[string]types.VerifyCommand
 	RequiredInspectPaths      []string
 	WorkspaceChangedFiles     []string
 	WorkspaceChangedKnown     bool

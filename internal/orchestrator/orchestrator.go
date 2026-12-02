@@ -650,10 +650,12 @@ type roundLaunchOptions struct {
 	isSubstRev        bool
 	triageOnly        bool
 	trustedCmds       map[string]types.VerifyCommand
-	requiredPathsBy   map[string][]string
-	unchangedPriorBy  map[string][]string
-	unchangedKnownBy  map[string]bool
-	codeRevChangedBy  map[string]bool
+	requiredPathsBy       map[string][]string
+	unchangedPriorBy      map[string][]string
+	unchangedKnownBy      map[string]bool
+	verifiedStage1By      map[string][]types.VerifiedStage1Citation
+	verifiedStage1KnownBy map[string]bool
+	codeRevChangedBy      map[string]bool
 	artifactHashes    map[string]string
 	gitCtx            *types.TrustedGitContext
 	submittedOpts     []string
@@ -1275,13 +1277,15 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 
 	unchangedPriorBy := map[string][]string{}
 	unchangedKnownBy := map[string]bool{}
+	verifiedStage1By := map[string][]types.VerifiedStage1Citation{}
+	verifiedStage1KnownBy := map[string]bool{}
 	if !req.ColdStart && sess.SubstantiveRound > 0 {
 		for _, alias := range toRun {
+			verifiedStage1KnownBy[alias] = true
 			st := sess.Reviewers[alias]
-			if st == nil || len(st.EvaluatedCitedHashes) == 0 {
+			if st == nil {
 				continue
 			}
-			unchangedKnownBy[alias] = true
 			reqSet := map[string]bool{}
 			for _, rp := range reqPathsBy[alias] {
 				if _, rel, _, rerr := pathutil.ResolveWorkspacePath(rp, sb.Root(), false); rerr == nil {
@@ -1290,18 +1294,44 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 					reqSet[filepath.ToSlash(rp)] = true
 				}
 			}
-			var unchanged []string
-			for rel, prevH := range st.EvaluatedCitedHashes {
-				if prevH == "" || reqSet[rel] {
-					continue
+			hashCache := map[string]string{}
+			getHash := func(rel string) string {
+				if h, ok := hashCache[rel]; ok {
+					return h
 				}
-				if hashWorkspaceFileOrMissing(sb, rel) == prevH {
-					unchanged = append(unchanged, rel)
+				h := hashWorkspaceFileOrMissing(sb, rel)
+				hashCache[rel] = h
+				return h
+			}
+			if len(st.EvaluatedCitedHashes) > 0 {
+				unchangedKnownBy[alias] = true
+				var unchanged []string
+				for rel, prevH := range st.EvaluatedCitedHashes {
+					if prevH == "" || reqSet[rel] {
+						continue
+					}
+					if getHash(rel) == prevH {
+						unchanged = append(unchanged, rel)
+					}
+				}
+				if len(unchanged) > 0 {
+					slices.Sort(unchanged)
+					unchangedPriorBy[alias] = unchanged
 				}
 			}
-			if len(unchanged) > 0 {
-				slices.Sort(unchanged)
-				unchangedPriorBy[alias] = unchanged
+			if len(st.VerifiedStage1Citations) > 0 {
+				var verified []types.VerifiedStage1Citation
+				for _, vc := range st.VerifiedStage1Citations {
+					if vc.Path == "" || vc.ContentSHA256 == "" || reqSet[vc.Path] {
+						continue
+					}
+					if getHash(vc.Path) == vc.ContentSHA256 {
+						verified = append(verified, vc)
+					}
+				}
+				if len(verified) > 0 {
+					verifiedStage1By[alias] = verified
+				}
 			}
 		}
 	}
@@ -1359,10 +1389,12 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		isSubstRev:        isSubstRev,
 		triageOnly:        req.TriageOnly,
 		trustedCmds:       trustedCmds,
-		requiredPathsBy:   reqPathsBy,
-		unchangedPriorBy:  unchangedPriorBy,
-		unchangedKnownBy:  unchangedKnownBy,
-		codeRevChangedBy:  codeRevChangedBy,
+		requiredPathsBy:       reqPathsBy,
+		unchangedPriorBy:      unchangedPriorBy,
+		unchangedKnownBy:      unchangedKnownBy,
+		verifiedStage1By:      verifiedStage1By,
+		verifiedStage1KnownBy: verifiedStage1KnownBy,
+		codeRevChangedBy:      codeRevChangedBy,
 		artifactHashes:    artifactHashes,
 		gitCtx:            gitCtx,
 		submittedOpts:     optionIDs(activeOpts),
@@ -1478,6 +1510,8 @@ func (s *Service) launchRound(
 			reqPathsForAlias := append([]string{}, opts.requiredPathsBy[alias]...)
 			unchangedForAlias := append([]string{}, opts.unchangedPriorBy[alias]...)
 			unchangedKnown := opts.unchangedKnownBy != nil && opts.unchangedKnownBy[alias]
+			verifiedStage1ForAlias := append([]types.VerifiedStage1Citation{}, opts.verifiedStage1By[alias]...)
+			verifiedStage1Known := opts.verifiedStage1KnownBy != nil && opts.verifiedStage1KnownBy[alias]
 			codeRevChanged := opts.codeRevChangedBy != nil && opts.codeRevChangedBy[alias]
 			promptText := userPromptFor(alias, st, priorFindings, priorFailed)
 			priorTranscript := append([]byte{}, st.Transcript...)
@@ -1502,7 +1536,7 @@ func (s *Service) launchRound(
 			}
 
 			wg.Add(1)
-			go func(idx int, alias string, target types.ModelConfig, origEff string, priorV types.Verdict, priorS1 []types.Stage1Check, priorF []types.Finding, priorCmds []string, pFailed []types.ExecutedCommandResult, reqPaths []string, unchangedPaths []string, unchangedKnownFlag bool, codeRevChg bool, wsCh []string, wsChKnown bool, wsDocsOK bool, wsNonDoc []string, wsDr []string, wsFiltStaged []string, prompt string, transcript []byte, dialect string) {
+			go func(idx int, alias string, target types.ModelConfig, origEff string, priorV types.Verdict, priorS1 []types.Stage1Check, priorF []types.Finding, priorCmds []string, pFailed []types.ExecutedCommandResult, reqPaths []string, unchangedPaths []string, unchangedKnownFlag bool, priorVerifiedS1 []types.VerifiedStage1Citation, priorVerifiedS1Known bool, codeRevChg bool, wsCh []string, wsChKnown bool, wsDocsOK bool, wsNonDoc []string, wsDr []string, wsFiltStaged []string, prompt string, transcript []byte, dialect string) {
 				defer wg.Done()
 				eng, err := s.engines.Get(target.Engine)
 				if err != nil {
@@ -1544,6 +1578,8 @@ func (s *Service) launchRound(
 					PriorFailedCommands:       pFailed,
 					PriorUnchangedPaths:       unchangedPaths,
 					PriorUnchangedKnown:       unchangedKnownFlag,
+					PriorVerifiedStage1:       priorVerifiedS1,
+					PriorVerifiedStage1Known:  priorVerifiedS1Known,
 					TrustedCommands:           opts.trustedCmds,
 					RequiredInspectPaths:      reqPaths,
 					WorkspaceChangedFiles:     wsCh,
@@ -1563,7 +1599,7 @@ func (s *Service) launchRound(
 					job.publish(snap)
 				})
 				results[idx] = modelExecResult{alias: alias, origBaseline: origEff, priorFindings: priorF, priorFailed: pFailed, outcome: out, err: err}
-			}(i, alias, targetModel, origEffort, priorVerdict, priorStage1, priorFindings, priorReqCmds, priorFailed, reqPathsForAlias, unchangedForAlias, unchangedKnown, codeRevChanged, wsChanged, wsChangedKnown, wsDocsOnlyEligible, wsNonDocModes, wsDirty, wsFilteredStaged, promptText, priorTranscript, priorDialect)
+			}(i, alias, targetModel, origEffort, priorVerdict, priorStage1, priorFindings, priorReqCmds, priorFailed, reqPathsForAlias, unchangedForAlias, unchangedKnown, verifiedStage1ForAlias, verifiedStage1Known, codeRevChanged, wsChanged, wsChangedKnown, wsDocsOnlyEligible, wsNonDocModes, wsDirty, wsFilteredStaged, promptText, priorTranscript, priorDialect)
 		}
 		wg.Wait()
 
@@ -1849,6 +1885,40 @@ func (s *Service) launchRound(
 				} else {
 					st.EvaluatedCitedHashes = nil
 				}
+				if driftedArtifact == "" && len(r.outcome.Eval.VerifiedStage1Citations) > 0 {
+					prevVerifiedHash := map[string]string{}
+					for _, pvc := range opts.verifiedStage1By[r.alias] {
+						if pvc.Path != "" && pvc.ContentSHA256 != "" {
+							prevVerifiedHash[fmt.Sprintf("%s\x00%d\x00%d", pvc.Path, pvc.StartLine, pvc.EndLine)] = pvc.ContentSHA256
+						}
+					}
+					var nextVerified []types.VerifiedStage1Citation
+					seenNext := map[string]bool{}
+					for _, vc := range r.outcome.Eval.VerifiedStage1Citations {
+						if vc.Path == "" {
+							continue
+						}
+						k := fmt.Sprintf("%s\x00%d\x00%d", vc.Path, vc.StartLine, vc.EndLine)
+						if seenNext[k] {
+							continue
+						}
+						h := ""
+						if th, ok := toolTimeHashes[vc.Path]; ok {
+							h = th
+						} else if ph := prevVerifiedHash[k]; ph != "" {
+							h = ph
+						}
+						if h == "" {
+							continue
+						}
+						seenNext[k] = true
+						vc.ContentSHA256 = h
+						nextVerified = append(nextVerified, vc)
+					}
+					st.VerifiedStage1Citations = nextVerified
+				} else {
+					st.VerifiedStage1Citations = nil
+				}
 				st.EvaluatedWorktreeHashes = buildWorktreeStateMap(opts.gitCtx)
 				// Commit pending removed-option archived findings deduplicated by ID upon successful completion.
 				if pend := opts.pendingArchivedBy[r.alias]; len(pend) > 0 {
@@ -1952,6 +2022,7 @@ func (s *Service) launchRound(
 						restoreUnresolvedPriorFindings(st.LatestResult, r.priorFindings)
 						st.EvaluatedCodeRevHash = ""
 						st.EvaluatedCitedHashes = nil
+						st.VerifiedStage1Citations = nil
 						st.PendingInspectPaths = nil
 						if st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence {
 							st.LatestVerdict = downgraded
@@ -2133,6 +2204,7 @@ func (s *Service) launchRound(
 					restoreUnresolvedPriorFindings(st.LatestResult, r.priorFindings)
 					st.EvaluatedCodeRevHash = ""
 					st.EvaluatedCitedHashes = nil
+					st.VerifiedStage1Citations = nil
 					st.PendingInspectPaths = nil
 					if st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence {
 						st.LatestVerdict = downgraded

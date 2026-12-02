@@ -33,10 +33,12 @@ type EvalInput struct {
 	PriorStage1Checks       []types.Stage1Check
 	PriorFindings           []types.Finding
 	PriorRequestedCommands  []string
-	PriorFailedCommands     []types.ExecutedCommandResult
-	PriorUnchangedPaths     []string
-	PriorUnchangedKnown     bool // true when PriorUnchangedPaths is an authoritative fingerprint check (even if empty)
-	TrustedCommands         map[string]types.VerifyCommand
+	PriorFailedCommands      []types.ExecutedCommandResult
+	PriorUnchangedPaths      []string
+	PriorUnchangedKnown      bool                           // true when PriorUnchangedPaths is an authoritative fingerprint check (even if empty)
+	PriorVerifiedStage1      []types.VerifiedStage1Citation // authoritative range-verified IMPLEMENTED Stage 1 citations still matching disk fingerprint
+	PriorVerifiedStage1Known bool                           // true when PriorVerifiedStage1 is authoritative (even if empty)
+	TrustedCommands          map[string]types.VerifyCommand
 	HostCommandOutputs      []types.HostCommandOutput
 	FilesInspectedThisRound []string             // legacy whole-file fallback for callers/tests
 	InspectedEvidence       []types.FileEvidence // preferred range-aware evidence
@@ -61,6 +63,18 @@ type EvalOutput struct {
 	UnverifiedFindingIDs     []string
 	ConsumesSubstantiveRound bool
 	GateNotes                []string
+	VerifiedStage1Citations  []types.VerifiedStage1Citation
+}
+
+func stage1CiteKey(path string, startLine, endLine int) string {
+	return fmt.Sprintf("%s\x00%d\x00%d", path, startLine, endLine)
+}
+
+func hasValidHostCommandRecord(hco types.HostCommandOutput) bool {
+	if normalizeCmd(hco.Command) != "" {
+		return true
+	}
+	return len(hco.Argv) > 0 && strings.TrimSpace(hco.Argv[0]) != ""
 }
 
 type parsedLoc struct {
@@ -715,7 +729,14 @@ func EvaluateRound(in EvalInput) EvalOutput {
 					// host_command_outputs or workspace inspection evidence is present this round,
 					// rather than requiring every RequiredInspectPaths file on disk.
 					if allowDiskFallbackForInline {
-						return len(in.HostCommandOutputs) > 0 || len(evs) > 0
+						hasValidHostEv := false
+						for _, hco := range in.HostCommandOutputs {
+							if hasValidHostCommandRecord(hco) {
+								hasValidHostEv = true
+								break
+							}
+						}
+						return hasValidHostEv || len(evs) > 0
 					}
 					return false
 				}
@@ -845,7 +866,7 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		if hco.ExitCode != 0 {
 			hostCmdFailed = true
 			notes = append(notes, fmt.Sprintf("Rule 2: host command %q exited %d", hco.Command, hco.ExitCode))
-		} else if nc != "" || len(hco.Argv) > 0 {
+		} else if hasValidHostCommandRecord(hco) {
 			hasPassingHostCmd = true
 			passingHostOutputs = append(passingHostOutputs, hco)
 		}
@@ -891,6 +912,12 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		return false
 	}
 
+	verifiedPriorLocs := map[string]bool{}
+	for _, vc := range in.PriorVerifiedStage1 {
+		if norm, okV := normalizeEvidencePath(vc.Path, in.WorkspaceRoot); okV {
+			verifiedPriorLocs[stage1CiteKey(norm, vc.StartLine, vc.EndLine)] = true
+		}
+	}
 	unchangedPriorSet := map[string]bool{}
 	for _, up := range in.PriorUnchangedPaths {
 		if norm, okU := normalizeEvidencePath(up, in.WorkspaceRoot); okU {
@@ -907,6 +934,9 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		if in.ColdStart || in.SubstantiveRound <= 1 || pl.isInline || pl.file == "" {
 			return false
 		}
+		if in.PriorVerifiedStage1Known {
+			return verifiedPriorLocs[stage1CiteKey(pl.file, pl.startLine, pl.endLine)]
+		}
 		if !priorImplementedFiles[pl.file] {
 			return false
 		}
@@ -919,6 +949,8 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		return false
 	}
 
+	var verifiedStage1 []types.VerifiedStage1Citation
+	seenVerifiedStage1 := map[string]bool{}
 	if len(res.Stage1PlanChecks) == 0 {
 		hasBlockingDefect = true
 		notes = append(notes, "Rule 2: stage1_plan_checks is empty; cannot verify requirement compliance")
@@ -932,7 +964,7 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		// Bind repo file citations in Stage 1 Evidence to actual inspected files/ranges.
 		// Blocks BOTH PASS and premature NEEDS_HOST_EVIDENCE.
 		// Supports multi-path / natural-language evidence strings and exempts unchanged files
-		// already verified IMPLEMENTED in a prior round on non-cold-start reverifications.
+		// whose exact IMPLEMENTED citation already passed range grounding in a prior round.
 		evTrim := strings.TrimSpace(s1.Evidence)
 		locs, hasInline, okLocs := extractStage1Locations(s1.Evidence, in.WorkspaceRoot)
 		if !okLocs {
@@ -941,18 +973,34 @@ func EvaluateRound(in EvalInput) EvalOutput {
 				notes = append(notes, fmt.Sprintf("Rule 2: Stage 1 evidence %q could not be resolved within workspace", s1.Evidence))
 			}
 		} else if !hasInline {
+			var checkGrounded []parsedLoc
+			checkAllGrounded := true
 			for _, pl := range locs {
-				if pl.isInline || evidenceMatchesParsedLoc(evs, pl) {
+				if pl.isInline {
 					continue
 				}
-				if isHostCmdOnlyContinuation && len(evs) == 0 && matchesPriorStage1Citation(pl) {
+				if evidenceMatchesParsedLoc(evs, pl) ||
+					(isHostCmdOnlyContinuation && len(evs) == 0 && matchesPriorStage1Citation(pl)) ||
+					(st == "IMPLEMENTED" && isUnchangedPriorImplemented(pl)) {
+					checkGrounded = append(checkGrounded, pl)
 					continue
 				}
-				if st == "IMPLEMENTED" && isUnchangedPriorImplemented(pl) {
-					continue
-				}
+				checkAllGrounded = false
 				hasBlockingDefect = true
 				notes = append(notes, fmt.Sprintf("Rule 2: Stage 1 evidence %q (%s) was not freshly inspected this round", s1.Evidence, pl.file))
+			}
+			if st == "IMPLEMENTED" && checkAllGrounded {
+				for _, pl := range checkGrounded {
+					k := stage1CiteKey(pl.file, pl.startLine, pl.endLine)
+					if !seenVerifiedStage1[k] {
+						seenVerifiedStage1[k] = true
+						verifiedStage1 = append(verifiedStage1, types.VerifiedStage1Citation{
+							Path:      pl.file,
+							StartLine: pl.startLine,
+							EndLine:   pl.endLine,
+						})
+					}
+				}
 			}
 		}
 	}
@@ -1174,6 +1222,7 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		UnverifiedFindingIDs:     unverified,
 		ConsumesSubstantiveRound: consumesRound,
 		GateNotes:                notes,
+		VerifiedStage1Citations:  verifiedStage1,
 	}
 }
 

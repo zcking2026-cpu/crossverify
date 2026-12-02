@@ -3809,3 +3809,135 @@ func TestRule2RevertedPriorStage1CitationBlocksStalePass(t *testing.T) {
 		t.Fatalf("Round 3 should PASS after re-reading app.go without reading pnpm-lock.yaml, got resp=%+v err=%v", r3, err)
 	}
 }
+
+func TestRule2FailedPartialReadCitationNotReusableOnNextRound(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "t@e.com")
+	runGit("config", "user.name", "T")
+
+	var appBuf strings.Builder
+	appBuf.WriteString("package app\n")
+	for i := 2; i <= 110; i++ {
+		if i == 100 {
+			appBuf.WriteString("func TargetAt100() int { return 100 }\n")
+		} else {
+			appBuf.WriteString("// filler line\n")
+		}
+	}
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte(appBuf.String()), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() int { return 1 }\n"), 0o600)
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+
+	var calls atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// Round 1: partial read of app.go lines 1..10 only (does NOT cover line 100)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "pr1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go","start_line":1,"end_line":10}`}}},
+				}}},
+			})
+		case 2:
+			// Emits IMPLEMENTED citing uninspected app.go:100 -> Rule 2 rejects Round 1
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"checked","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"target at 100","status":"IMPLEMENTED","evidence":"app.go:100"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+		case 3:
+			// Round 2 (same commit, app.go unchanged): reads ONLY other.go and repeats app.go:100 -> MUST STILL FAIL!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "pr2", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"other.go"}`}}},
+				}}},
+			})
+		case 4:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"reused app.go:100","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"other.go:1"}],"stage1_plan_checks":[{"requirement":"target at 100","status":"IMPLEMENTED","evidence":"app.go:100"},{"requirement":"other","status":"IMPLEMENTED","evidence":"other.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+		case 5:
+			// Round 3: actually inspects app.go lines 95..105 -> PASS!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "pr3", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go","start_line":95,"end_line":105}`}}},
+				}}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"verified line 100","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:100"}],"stage1_plan_checks":[{"requirement":"target at 100","status":"IMPLEMENTED","evidence":"app.go:100"},{"requirement":"other","status":"IMPLEMENTED","evidence":"other.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+		}
+	}))
+	defer mock.Close()
+
+	pb := prompts.NewBuilder("")
+	cfg := config.DefaultConfig()
+	cfg.Defaults.MaxRounds = 4
+	cfg.Magpie.BaseURL = mock.URL + "/v1"
+	cfg.Models = []types.ModelConfig{{Alias: "m1", Family: "openai", Engine: "magpie-api", Model: "model-1", APIFormat: "openai_chat"}}
+	store, _ := session.NewStore(t.TempDir())
+	reg := engine.NewRegistry()
+	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
+	svc := New(cfg, store, reg, pb)
+
+	wait := 10
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      repo,
+		Objective:          "Verify ungrounded partial-read citation cannot become reusable",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryCommitted,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        &wait,
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail || r1.Report == nil || !strings.Contains(strings.Join(r1.Report.GateNotes, "\n"), "app.go") {
+		t.Fatalf("Round 1 want FAIL citing uninspected app.go:100, got resp=%+v err=%v", r1, err)
+	}
+
+	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		AuthorResponse:     "same commit retry without reading app.go:100",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        &wait,
+	}, nil)
+	if err != nil || r2.Verdict != types.VerdictFail || r2.Report == nil || !strings.Contains(strings.Join(r2.Report.GateNotes, "\n"), "app.go") {
+		t.Fatalf("Round 2 MUST STILL FAIL citing app.go instead of reusing failed Round 1 citation, got resp=%+v err=%v", r2, err)
+	}
+
+	r3, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		AuthorResponse:     "inspect app.go:100 now",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        &wait,
+	}, nil)
+	if err != nil || r3.Verdict != types.VerdictPass {
+		t.Fatalf("Round 3 should PASS after inspecting app.go:95-105 (with other.go:1 reused), got resp=%+v err=%v", r3, err)
+	}
+}

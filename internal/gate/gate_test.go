@@ -645,6 +645,29 @@ func TestCodeDeliveryInlineLocationUnblockedWithFreshHostEvidence(t *testing.T) 
 			outWSOnly.NeedsRule1Retry, outWSOnly.Result.Findings[0], outWSOnly.GateNotes)
 	}
 
+	// 1c. Argv-only valid host command record (empty Command, nonempty Argv[0], InspectedEvidence nil):
+	//     Rule 1 MUST accept closing an existing code_delivery inline: finding.
+	outArgvOnly := EvaluateRound(EvalInput{
+		AuditType:          types.AuditCodeDelivery,
+		SubstantiveRound:   2,
+		MaxRounds:          3,
+		PriorFindings:      prior,
+		HostCommandOutputs: []types.HostCommandOutput{{Argv: []string{"go", "test", "./..."}, ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "tests pass", SourceRef: "inline: Trusted Harness Context"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "core feature", Status: "IMPLEMENTED", Evidence: "inline: Trusted Harness Context"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings: []types.Finding{
+				{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline: Trusted Harness Context", Summary: "fresh go test passed"},
+			},
+		},
+	})
+	if outArgvOnly.NeedsRule1Retry || outArgvOnly.Result.Findings[0].Status != types.StatusFixed {
+		t.Fatalf("argv-only valid host record must allow Rule 1 closure of prior code_delivery inline: finding, got retry=%v finding=%+v",
+			outArgvOnly.NeedsRule1Retry, outArgvOnly.Result.Findings[0])
+	}
+
 	// 2. Zero evidence (no HostCommandOutputs AND no InspectedEvidence) must STILL block Rule 1 closure!
 	outZeroEv := EvaluateRound(EvalInput{
 		AuditType:        types.AuditCodeDelivery,
@@ -661,6 +684,29 @@ func TestCodeDeliveryInlineLocationUnblockedWithFreshHostEvidence(t *testing.T) 
 	if !outZeroEv.NeedsRule1Retry || outZeroEv.Result.Findings[0].Status != types.StatusOpen {
 		t.Fatalf("code_delivery inline: closure without any host outputs or workspace reads must still fail Rule 1, got retry=%v finding=%+v",
 			outZeroEv.NeedsRule1Retry, outZeroEv.Result.Findings[0])
+	}
+
+	// 2b. Empty/blank host command records (empty command + empty/blank argv, zero workspace reads)
+	//     MUST NOT satisfy Rule 1 and MUST keep the prior inline: finding OPEN!
+	outEmptyHostRec := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings:    prior,
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "", ExitCode: 0},
+			{Command: "   ", Argv: []string{"  "}, ExitCode: 0},
+		},
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			Findings: []types.Finding{
+				{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline: Trusted Harness Context"},
+			},
+		},
+	})
+	if !outEmptyHostRec.NeedsRule1Retry || outEmptyHostRec.Result.Findings[0].Status != types.StatusOpen {
+		t.Fatalf("empty host command record must NOT satisfy Rule 1 or retire prior inline: finding, got retry=%v finding=%+v",
+			outEmptyHostRec.NeedsRule1Retry, outEmptyHostRec.Result.Findings[0])
 	}
 
 	// 3. Relocating a real code path to inline: in code_delivery STILL fails Rule 1 even with fresh host outputs!
@@ -769,5 +815,123 @@ func TestRule2AuthoritativeEmptyPriorUnchangedBlocksRevertedStage1Citation(t *te
 	notesJoined := strings.Join(outMixed.GateNotes, "\n")
 	if outMixed.Result.Verdict != types.VerdictFail || !strings.Contains(notesJoined, "app.go") || strings.Contains(notesJoined, "stable.go") {
 		t.Fatalf("expected stable.go reuse and app.go block, got verdict=%q notes=%v", outMixed.Result.Verdict, outMixed.GateNotes)
+	}
+}
+
+func TestRule2VerifiedStage1CitationsRequirePriorRangeGrounding(t *testing.T) {
+	// 1. Round 1 reads only app.go:1-10 but cites app.go:100 as IMPLEMENTED -> fails range grounding
+	//    and MUST NOT emit app.go:100 in VerifiedStage1Citations.
+	outR1 := EvaluateRound(EvalInput{
+		AuditType:          types.AuditCodeDelivery,
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		InspectedEvidence:  []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 10, Source: "read_file"}},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "feature", Status: "IMPLEMENTED", Evidence: "app.go:100"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outR1.Result.Verdict != types.VerdictFail || len(outR1.VerifiedStage1Citations) != 0 {
+		t.Fatalf("ungrounded range citation must FAIL and emit zero VerifiedStage1Citations, got verdict=%q verified=%+v",
+			outR1.Result.Verdict, outR1.VerifiedStage1Citations)
+	}
+
+	// 2. Round 2 with PriorVerifiedStage1Known=true and empty PriorVerifiedStage1 (even if whole-file
+	//    hash matched in PriorUnchangedPaths) MUST STILL reject app.go:100!
+	outR2 := EvaluateRound(EvalInput{
+		AuditType:                types.AuditCodeDelivery,
+		SubstantiveRound:         2,
+		MaxRounds:                3,
+		PriorStage1Checks:        outR1.Result.Stage1PlanChecks,
+		PriorUnchangedKnown:      true,
+		PriorUnchangedPaths:      []string{"app.go"},
+		PriorVerifiedStage1Known: true,
+		PriorVerifiedStage1:      outR1.VerifiedStage1Citations,
+		InspectedEvidence:        []types.FileEvidence{{Path: "other.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		HostCommandOutputs:       []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "other.go:1"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "feature", Status: "IMPLEMENTED", Evidence: "app.go:100"},
+				{Requirement: "other", Status: "IMPLEMENTED", Evidence: "other.go:1"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outR2.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(outR2.GateNotes, "\n"), "app.go") {
+		t.Fatalf("failed prior citation must not become reusable on next round, got verdict=%q notes=%v",
+			outR2.Result.Verdict, outR2.GateNotes)
+	}
+
+	// 3. A grounded citation (app.go:10) IS emitted in VerifiedStage1Citations and reusable as app.go:10,
+	//    but does NOT authorize an uninspected citation to app.go:100 in the same file.
+	outGrounded := EvaluateRound(EvalInput{
+		AuditType:          types.AuditCodeDelivery,
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		InspectedEvidence:  []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictFail,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:10"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "feature", Status: "IMPLEMENTED", Evidence: "app.go:10"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if len(outGrounded.VerifiedStage1Citations) != 1 || outGrounded.VerifiedStage1Citations[0].Path != "app.go" || outGrounded.VerifiedStage1Citations[0].StartLine != 10 {
+		t.Fatalf("expected grounded app.go:10 in VerifiedStage1Citations, got %+v", outGrounded.VerifiedStage1Citations)
+	}
+
+	outReuseSame := EvaluateRound(EvalInput{
+		AuditType:                types.AuditCodeDelivery,
+		SubstantiveRound:         2,
+		MaxRounds:                3,
+		PriorStage1Checks:        outGrounded.Result.Stage1PlanChecks,
+		PriorVerifiedStage1Known: true,
+		PriorVerifiedStage1:      outGrounded.VerifiedStage1Citations,
+		InspectedEvidence:        []types.FileEvidence{{Path: "other.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		HostCommandOutputs:       []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "other.go:1"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "feature", Status: "IMPLEMENTED", Evidence: "app.go:10"},
+				{Requirement: "other", Status: "IMPLEMENTED", Evidence: "other.go:1"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outReuseSame.Result.Verdict != types.VerdictPass {
+		t.Fatalf("reusing exact verified app.go:10 should PASS, got verdict=%q notes=%v", outReuseSame.Result.Verdict, outReuseSame.GateNotes)
+	}
+
+	outShiftLine := EvaluateRound(EvalInput{
+		AuditType:                types.AuditCodeDelivery,
+		SubstantiveRound:         2,
+		MaxRounds:                3,
+		PriorStage1Checks:        outGrounded.Result.Stage1PlanChecks,
+		PriorVerifiedStage1Known: true,
+		PriorVerifiedStage1:      outGrounded.VerifiedStage1Citations,
+		InspectedEvidence:        []types.FileEvidence{{Path: "other.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		HostCommandOutputs:       []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "other.go:1"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "feature", Status: "IMPLEMENTED", Evidence: "app.go:100"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outShiftLine.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(outShiftLine.GateNotes, "\n"), "app.go") {
+		t.Fatalf("verified app.go:10 must NOT authorize uninspected app.go:100, got verdict=%q notes=%v", outShiftLine.Result.Verdict, outShiftLine.GateNotes)
 	}
 }
