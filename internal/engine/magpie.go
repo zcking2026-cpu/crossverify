@@ -255,6 +255,7 @@ func (m *MagpieAPIEngine) RunRound(ctx context.Context, req RoundRequest, onProg
 	var allExecuted []types.ExecutedCommandResult
 	carriedFailed := append([]types.ExecutedCommandResult{}, req.PriorFailedCommands...)
 	var lastErr error
+	var lastOut RoundOutcome
 
 	for idx, cand := range candidates {
 		attemptReq := req
@@ -278,8 +279,14 @@ func (m *MagpieAPIEngine) RunRound(ctx context.Context, req RoundRequest, onProg
 			return out, nil
 		}
 		lastErr = err
+		lastOut = out
 		if !req.AllowFailover || !isFailoverEligible(err) {
 			return RoundOutcome{
+				UsedModel:    out.UsedModel,
+				Transcript:   out.Transcript,
+				Dialect:      out.Dialect,
+				TurnsUsed:    out.TurnsUsed,
+				ToolCalls:    out.ToolCalls,
 				Attempts:     allAttempts,
 				ExecutedCmds: allExecuted,
 				Warnings:     out.Warnings,
@@ -298,8 +305,14 @@ func (m *MagpieAPIEngine) RunRound(ctx context.Context, req RoundRequest, onProg
 		}
 	}
 	return RoundOutcome{
+		UsedModel:    lastOut.UsedModel,
+		Transcript:   lastOut.Transcript,
+		Dialect:      lastOut.Dialect,
+		TurnsUsed:    lastOut.TurnsUsed,
+		ToolCalls:    lastOut.ToolCalls,
 		Attempts:     allAttempts,
 		ExecutedCmds: allExecuted,
+		Warnings:     lastOut.Warnings,
 		DurationMs:   time.Since(roundStart).Milliseconds(),
 	}, lastErr
 }
@@ -1032,9 +1045,11 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 	rule1Retried := false
 	rule1CorrectionToolTurnsRemaining := 0
 	wrapUpInjected := false
+	finalTurnInjected := false
 	byteNudgeInjected := false
 	graceToolTurnsUsed := 0
 	budgetExhausted := false
+	currentTurn := 0
 
 	makeAttempt := func(succeeded bool, err error) types.AttemptTelemetry {
 		at := types.AttemptTelemetry{
@@ -1050,10 +1065,39 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 		return at
 	}
 
+	serializeDebugTranscript := func() []byte {
+		if dialect == "anthropic_messages" {
+			if len(anthMsgs) == 0 {
+				return nil
+			}
+			saved := anthMsgs
+			if !m.disablePriorCompactionForTest {
+				if raw, _ := json.Marshal(saved); len(raw) > softCap {
+					saved = compactPriorAnthropicMsgs(saved, softCap)
+				}
+			}
+			b, _ := json.Marshal(saved)
+			return b
+		}
+		if len(oaiMsgs) == 0 {
+			return nil
+		}
+		saved := oaiMsgs
+		if !m.disablePriorCompactionForTest {
+			if raw, _ := json.Marshal(saved); len(raw) > softCap {
+				saved = compactPriorOpenAIMsgs(saved, softCap)
+			}
+		}
+		b, _ := json.Marshal(saved)
+		return b
+	}
+
 	failOutcome := func(err error) (RoundOutcome, error) {
 		return RoundOutcome{
 			UsedModel:    req.Target,
+			Transcript:   serializeDebugTranscript(),
 			Dialect:      dialect,
+			TurnsUsed:    currentTurn,
 			ToolCalls:    toolCalls,
 			ExecutedCmds: executedCmds,
 			Attempts:     []types.AttemptTelemetry{makeAttempt(false, err)},
@@ -1078,6 +1122,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 	}
 
 	for turn := 1; turn <= maxTurns; turn++ {
+		currentTurn = turn
 		if ctx.Err() != nil {
 			return failOutcome(ctx.Err())
 		}
@@ -1085,13 +1130,30 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			return failOutcome(context.Canceled)
 		}
 
+		isFinalTurn := turn == maxTurns
+		reqTools := tools
+		if isFinalTurn {
+			// Protocol-level forced wrap-up: omit tools on the final turn so models that tend
+			// to make serial single-tool calls (e.g. Gemini) must emit a final JSON verdict.
+			reqTools = nil
+			if !finalTurnInjected {
+				finalTurnInjected = true
+				finalNudge := m.promptBuilder.FinalTurnWrapUpPrompt()
+				if dialect == "anthropic_messages" {
+					anthMsgs = appendAnthropicUserText(anthMsgs, finalNudge)
+				} else {
+					oaiMsgs = appendOpenAIUserText(oaiMsgs, finalNudge)
+				}
+			}
+		}
+
 		// Measure exact serialized provider request payload before sending.
 		var rawBody []byte
 		var buildErr error
 		if dialect == "anthropic_messages" {
-			rawBody, buildErr = buildAnthropicRequestBody(req.Target, req.SystemPrompt, anthMsgs, tools)
+			rawBody, buildErr = buildAnthropicRequestBody(req.Target, req.SystemPrompt, anthMsgs, reqTools)
 		} else {
-			rawBody, buildErr = buildOpenAIRequestBody(req.Target, oaiMsgs, tools)
+			rawBody, buildErr = buildOpenAIRequestBody(req.Target, oaiMsgs, reqTools)
 		}
 		if buildErr != nil {
 			return failOutcome(buildErr)
@@ -1101,8 +1163,8 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			return failOutcome(fmt.Errorf("request payload (%d bytes) exceeds hard_context_bytes (%d); trim inline artifact or use cold_start", len(rawBody), hardCap))
 		}
 
-		turnTrigger := maxTurns >= 3 && turn == maxTurns-1
-		byteTrigger := len(rawBody) >= softCap && (len(toolCalls) > 0 || turn >= 2)
+		turnTrigger := !isFinalTurn && maxTurns >= 3 && turn == maxTurns-1
+		byteTrigger := !isFinalTurn && len(rawBody) >= softCap && (len(toolCalls) > 0 || turn >= 2)
 		if !wrapUpInjected && (turnTrigger || byteTrigger) {
 			wrapUpInjected = true
 			if byteTrigger {
@@ -1111,10 +1173,10 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			nudge := m.promptBuilder.WrapUpPrompt(maxTurns - turn + 1)
 			if dialect == "anthropic_messages" {
 				anthMsgs = appendAnthropicUserText(anthMsgs, nudge)
-				rawBody, buildErr = buildAnthropicRequestBody(req.Target, req.SystemPrompt, anthMsgs, tools)
+				rawBody, buildErr = buildAnthropicRequestBody(req.Target, req.SystemPrompt, anthMsgs, reqTools)
 			} else {
-				oaiMsgs = append(oaiMsgs, openAIMsg{Role: "user", Content: nudge})
-				rawBody, buildErr = buildOpenAIRequestBody(req.Target, oaiMsgs, tools)
+				oaiMsgs = appendOpenAIUserText(oaiMsgs, nudge)
+				rawBody, buildErr = buildOpenAIRequestBody(req.Target, oaiMsgs, reqTools)
 			}
 			if buildErr != nil {
 				return failOutcome(buildErr)
@@ -1172,21 +1234,18 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 				return failOutcome(fmt.Errorf("provider returned %d tool calls in a single turn (max allowed: %d)", len(invoked), maxToolCallsPerTurn))
 			}
 			allowRule1Grace := byteNudgeInjected && rule1CorrectionToolTurnsRemaining > 0
-			denyExploration := byteNudgeInjected && !allowRule1Grace && graceToolTurnsUsed >= 1
-			isGraceTurn := byteNudgeInjected && (allowRule1Grace || graceToolTurnsUsed == 0)
+			turnDenyBase := byteNudgeInjected && !allowRule1Grace && graceToolTurnsUsed >= 1
+			isGraceTurn := byteNudgeInjected && (allowRule1Grace || graceToolTurnsUsed == 0 || rule1Retried)
 			graceBytesUsed := 0
 			if allowRule1Grace {
 				rule1CorrectionToolTurnsRemaining--
 				if graceToolTurnsUsed == 0 {
 					graceToolTurnsUsed = 1
 				}
-			} else if isGraceTurn {
+			} else if byteNudgeInjected && graceToolTurnsUsed == 0 {
 				graceToolTurnsUsed++
 			} else if rule1CorrectionToolTurnsRemaining > 0 {
 				rule1CorrectionToolTurnsRemaining--
-			}
-			if denyExploration {
-				budgetExhausted = true
 			}
 
 			var anthToolResults []map[string]any
@@ -1204,7 +1263,11 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 				var evs []types.FileEvidence
 				var execErr error
 
-				if denyExploration {
+				// During Rule 1 correction, always permit targeted read_file / git_diff verification reads
+				// instead of letting the soft byte budget block corrective evidence gathering.
+				denyThisTool := turnDenyBase && !(rule1Retried && (tc.name == "read_file" || tc.name == "git_diff"))
+				if denyThisTool {
+					budgetExhausted = true
 					execErr = errors.New("context budget exhausted; stop exploring and emit your final JSON RoundResult now (mark unverified areas PARTIAL/OPEN rather than claiming PASS)")
 					resultText = "ERROR: " + execErr.Error()
 				} else if tc.name == "run_verify_command" && req.AuditType == types.AuditOptionSelection {
@@ -1427,6 +1490,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			AuditType:              req.AuditType,
 			DeliveryMode:           req.DeliveryMode,
 			TriageOnly:             req.TriageOnly,
+			ColdStart:              req.ColdStart,
 			WorkspaceRoot:          wsRoot,
 			SubstantiveRound:       req.SubstantiveRound,
 			MaxRounds:              req.MaxRounds,
@@ -1435,6 +1499,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			PriorFindings:          req.PriorFindings,
 			PriorRequestedCommands: req.PriorRequestedCommands,
 			PriorFailedCommands:    req.PriorFailedCommands,
+			PriorUnchangedPaths:    req.PriorUnchangedPaths,
 			TrustedCommands:        req.TrustedCommands,
 			HostCommandOutputs:     req.HostCommandOutputs,
 			InspectedEvidence:      inspectedEvs,
@@ -1511,23 +1576,35 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 	return failOutcome(fmt.Errorf("reviewer %s exhausted max_turns (%d) without emitting a final verdict", req.Target.Alias, maxTurns))
 }
 
-func buildOpenAIRequestBody(target types.ModelConfig, msgs []openAIMsg, tools []toolSpec) ([]byte, error) {
-	oaiTools := make([]map[string]any, 0, len(tools))
-	for _, t := range tools {
-		oaiTools = append(oaiTools, map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        t.Name,
-				"description": t.Description,
-				"parameters":  t.Parameters,
-			},
-		})
+func appendOpenAIUserText(msgs []openAIMsg, text string) []openAIMsg {
+	if len(msgs) > 0 && msgs[len(msgs)-1].Role == "user" {
+		if prev, ok := msgs[len(msgs)-1].Content.(string); ok {
+			msgs[len(msgs)-1].Content = prev + "\n\n" + text
+			return msgs
+		}
 	}
+	return append(msgs, openAIMsg{Role: "user", Content: text})
+}
+
+func buildOpenAIRequestBody(target types.ModelConfig, msgs []openAIMsg, tools []toolSpec) ([]byte, error) {
 	payload := map[string]any{
 		"model":    target.Model,
 		"messages": msgs,
-		"tools":    oaiTools,
 		"stream":   false,
+	}
+	if len(tools) > 0 {
+		oaiTools := make([]map[string]any, 0, len(tools))
+		for _, t := range tools {
+			oaiTools = append(oaiTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        t.Name,
+					"description": t.Description,
+					"parameters":  t.Parameters,
+				},
+			})
+		}
+		payload["tools"] = oaiTools
 	}
 	if eff := strings.TrimSpace(target.ReasoningEffort); eff != "" && !strings.EqualFold(eff, "none") {
 		payload["reasoning_effort"] = eff
@@ -1607,21 +1684,23 @@ type anthCall struct {
 }
 
 func buildAnthropicRequestBody(target types.ModelConfig, systemPrompt string, msgs []anthropicMsg, tools []toolSpec) ([]byte, error) {
-	anthTools := make([]map[string]any, 0, len(tools))
-	for _, t := range tools {
-		anthTools = append(anthTools, map[string]any{
-			"name":         t.Name,
-			"description":  t.Description,
-			"input_schema": t.Parameters,
-		})
-	}
 	payload := map[string]any{
 		"model":      target.Model,
 		"max_tokens": 8192,
 		"system":     systemPrompt,
 		"messages":   msgs,
-		"tools":      anthTools,
 		"stream":     false,
+	}
+	if len(tools) > 0 {
+		anthTools := make([]map[string]any, 0, len(tools))
+		for _, t := range tools {
+			anthTools = append(anthTools, map[string]any{
+				"name":         t.Name,
+				"description":  t.Description,
+				"input_schema": t.Parameters,
+			})
+		}
+		payload["tools"] = anthTools
 	}
 	return json.Marshal(payload)
 }

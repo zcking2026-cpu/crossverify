@@ -1281,3 +1281,223 @@ func TestV11MagpieTransientHTTPRetryAndTimeoutDefault(t *testing.T) {
 		t.Fatalf("expected cancelled context to abort without HTTP call, got err=%v attempts=%d", err, attempts400.Load())
 	}
 }
+
+func TestV11Rule1CorrectionAllowsMultipleReadCallsAfterByteBudget(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "a.go"), []byte("package app\n// a line 2\n// a line 3\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(ws, "b.go"), []byte("package app\n// b line 2\n// b line 3\n"), 0o600)
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// Turn 1: list_dir triggers byte wrap-up on Turn 2
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "list_dir", "arguments": `{}`}}},
+				}}},
+			})
+		case 2:
+			// Turn 2: exhausts the single normal grace turn
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "c2", "type": "function", "function": map[string]any{"name": "list_dir", "arguments": `{}`}}},
+				}}},
+			})
+		case 3:
+			// Turn 3: attempts closing F-1 (a.go:2) and F-2 (b.go:2) without reading -> triggers Rule 1 correction
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"a.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"a.go:1 and b.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-1","stage":2,"severity":"HIGH","status":"FIXED","location":"a.go:2","evidence":"ok"},{"id":"F-2","stage":2,"severity":"HIGH","status":"FIXED","location":"b.go:2","evidence":"ok"}]}`,
+				}}},
+			})
+		case 4:
+			// Turn 4 (Rule 1 correction read 1): serial read_file on a.go -> must succeed!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "c4", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"a.go"}`}}},
+				}}},
+			})
+		case 5:
+			// Turn 5 (Rule 1 correction read 2): second serial read_file on b.go -> MUST ALSO SUCCEED (not denied by byte budget)!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "c5", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"b.go"}`}}},
+				}}},
+			})
+		default:
+			// Turn 6: emits PASS -> must PASS cleanly!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"a.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"a.go:1 and b.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-1","stage":2,"severity":"HIGH","status":"FIXED","location":"a.go:2","evidence":"verified"},{"id":"F-2","stage":2,"severity":"HIGH","status":"FIXED","location":"b.go:2","evidence":"verified"}]}`,
+				}}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+	out, err := eng.RunRound(context.Background(), RoundRequest{
+		AuditID:          "aud_r1_multi_read",
+		AuditType:        types.AuditCodeDelivery,
+		Target:           types.ModelConfig{Alias: "m", Model: "codex/gpt-6.2-sol", APIFormat: "openai_chat"},
+		Sandbox:          sb,
+		SystemPrompt:     "sys",
+		UserPrompt:       "review",
+		MaxTurns:         10,
+		SoftContextBytes: 500,
+		HardContextBytes: 128 * 1024,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings: []types.Finding{
+			{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "a.go:2"},
+			{ID: "F-2", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "b.go:2"},
+		},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunRound failed: %v", err)
+	}
+	if out.Eval.Result.Verdict != types.VerdictPass {
+		t.Fatalf("expected PASS after serial Rule 1 read_file calls, got verdict=%q notes=%v", out.Eval.Result.Verdict, out.Eval.GateNotes)
+	}
+	for _, tc := range out.ToolCalls {
+		if tc.Tool == "read_file" && tc.Error != "" {
+			t.Fatalf("Rule 1 corrective read_file should never be blocked by byte budget: %+v", tc)
+		}
+	}
+}
+
+func TestV11FinalTurnOmitsToolsForOpenAIAndAnthropicAndPreservesFailedTranscript(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc OK() {}\n"), 0o600)
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	const passJSON = `{"verdict":"PASS","summary":"wrapped up cleanly","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"check app","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`
+
+	for _, dialect := range []string{"openai_chat", "anthropic_messages"} {
+		t.Run(dialect, func(t *testing.T) {
+			var reqCount atomic.Int32
+			var finalTurnHadTools atomic.Bool
+			var finalTurnSawNotice atomic.Bool
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				var payload map[string]any
+				_ = json.Unmarshal(raw, &payload)
+				n := reqCount.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+
+				if n < 4 {
+					// Turns 1..3: model keeps issuing single serial tool calls (Gemini pattern).
+					if _, hasTools := payload["tools"]; !hasTools {
+						t.Errorf("%s turn %d: expected tools present before final turn", dialect, n)
+					}
+					if dialect == "anthropic_messages" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"content": []any{map[string]any{"type": "tool_use", "id": fmt.Sprintf("tu_%d", n), "name": "read_file", "input": map[string]any{"path": "app.go"}}},
+						})
+					} else {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"choices": []any{map[string]any{"message": map[string]any{
+								"role": "assistant",
+								"tool_calls": []any{map[string]any{
+									"id": fmt.Sprintf("tc_%d", n), "type": "function",
+									"function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`},
+								}},
+							}}},
+						})
+					}
+					return
+				}
+
+				// Turn 4 == maxTurns: tools MUST be omitted from request JSON, and FINAL TURN NOTICE injected!
+				if _, hasTools := payload["tools"]; hasTools {
+					finalTurnHadTools.Store(true)
+				}
+				if strings.Contains(string(raw), "FINAL TURN NOTICE") {
+					finalTurnSawNotice.Store(true)
+				}
+				if dialect == "anthropic_messages" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"content": []any{map[string]any{"type": "text", "text": passJSON}},
+					})
+				} else {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": passJSON}}},
+					})
+				}
+			}))
+			defer srv.Close()
+
+			eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+			out, err := eng.RunRound(context.Background(), RoundRequest{
+				AuditID:            "aud_final_turn_" + dialect,
+				AuditType:          types.AuditCodeDelivery,
+				Target:             types.ModelConfig{Alias: "gem", Model: "agy-cli/gemini-4-neon", APIFormat: dialect},
+				Sandbox:            sb,
+				SystemPrompt:       "sys",
+				UserPrompt:         "review",
+				MaxTurns:           4,
+				SubstantiveRound:   1,
+				MaxRounds:          3,
+				HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+			}, nil)
+			if err != nil {
+				t.Fatalf("%s: expected final-turn no-tools wrap-up to succeed, got err=%v", dialect, err)
+			}
+			if finalTurnHadTools.Load() {
+				t.Fatalf("%s: final turn request MUST omit 'tools' field", dialect)
+			}
+			if !finalTurnSawNotice.Load() {
+				t.Fatalf("%s: final turn request missing FINAL TURN NOTICE", dialect)
+			}
+			if out.Eval.Result.Verdict != types.VerdictPass || out.TurnsUsed != 4 {
+				t.Fatalf("%s: expected PASS on turn 4, got verdict=%q turns=%d", dialect, out.Eval.Result.Verdict, out.TurnsUsed)
+			}
+		})
+	}
+
+	// Also verify a failed round still returns its accumulated transcript for post-mortem debugging.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": "not valid json"}}},
+		})
+	}))
+	defer failSrv.Close()
+
+	engFail := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: failSrv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+	outFail, errFail := engFail.RunRound(context.Background(), RoundRequest{
+		AuditID:          "aud_fail_transcript",
+		AuditType:        types.AuditCodeDelivery,
+		Target:           types.ModelConfig{Alias: "gem", Model: "agy-cli/gemini-4-neon", APIFormat: "openai_chat"},
+		Sandbox:          sb,
+		SystemPrompt:     "sys",
+		UserPrompt:       "review",
+		MaxTurns:         2,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+	}, nil)
+	if errFail == nil {
+		t.Fatalf("expected parse failure error")
+	}
+	if len(outFail.Transcript) == 0 || !strings.Contains(string(outFail.Transcript), "not valid json") {
+		t.Fatalf("failed round must preserve accumulated transcript for debugging, got %q", string(outFail.Transcript))
+	}
+}

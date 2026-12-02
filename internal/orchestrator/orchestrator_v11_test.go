@@ -3569,3 +3569,135 @@ func TestV11TriageOnlyReverifyAndMinimalFixPropagation(t *testing.T) {
 		t.Fatalf("formal Round 3 want PASS with TriageOnly=false and SubstantiveRound=2, got resp=%+v err=%v", rFinal, err)
 	}
 }
+
+func TestV11ReverifyUnchangedImplementedStage1AndFailedTranscriptSaved(t *testing.T) {
+	pb := prompts.NewBuilder("")
+	wait := 25
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "t@e.com")
+	runGit("config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(repo, "lca.go"), []byte("package app\nfunc RouteA() {}\nfunc RouteB() {}\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Broken() int { return 0 }\n"), 0o600)
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	var calls atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// Round 1: reads both lca.go and other.go
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{
+						map[string]any{"id": "t1a", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"lca.go"}`}},
+						map[string]any{"id": "t1b", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"other.go"}`}},
+					},
+				}}},
+			})
+		case 2:
+			// Round 1: lca.go IMPLEMENTED (multi-path evidence!), other.go PARTIAL + F-001 OPEN
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"FAIL","summary":"other.go broken","derived_invariants":[{"id":"INV-1","description":"non-zero","source_ref":"other.go:2"}],"stage1_plan_checks":[{"requirement":"LCA routes","status":"IMPLEMENTED","evidence":"lca.go:2 and lca.go:3"},{"requirement":"Other returns 1","status":"PARTIAL","evidence":"other.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"other.go:2","summary":"returns 0"}]}`,
+				}}},
+			})
+		case 3:
+			// Round 2: ONLY reads modified other.go (does NOT re-read unchanged lca.go!)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "t3", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"other.go"}`}}},
+				}}},
+			})
+		case 4:
+			// Round 2: PASS keeping unchanged lca.go IMPLEMENTED citation!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"all fixed","derived_invariants":[{"id":"INV-1","description":"non-zero","source_ref":"other.go:2"}],"stage1_plan_checks":[{"requirement":"LCA routes","status":"IMPLEMENTED","evidence":"lca.go:2 and lca.go:3"},{"requirement":"Other returns 1","status":"IMPLEMENTED","evidence":"other.go:2. Verified return 1."}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"other.go:2","summary":"returns 1"}]}`,
+				}}},
+			})
+		default:
+			// Round 3 (simulated abnormal provider failure after tool call): return non-retryable 400
+			if n == 5 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role":       "assistant",
+						"tool_calls": []any{map[string]any{"id": "t5", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"other.go"}`}}},
+					}}},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad upstream payload"}`))
+		}
+	}))
+	defer mock.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Magpie.BaseURL = mock.URL + "/v1"
+	cfg.Models = []types.ModelConfig{{Alias: "m1", Family: "openai", Engine: "magpie-api", Model: "model-1", APIFormat: "openai_chat"}}
+	store, _ := session.NewStore(t.TempDir())
+	reg := engine.NewRegistry()
+	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
+	svc := New(cfg, store, reg, pb)
+
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      repo,
+		Objective:          "Verify LCA and Other",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        &wait,
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 want FAIL, got resp=%+v err=%v", r1, err)
+	}
+
+	// Edit ONLY other.go; leave lca.go unchanged!
+	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Broken() int { return 1 }\n"), 0o600)
+	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		AuthorResponse:     "Fixed other.go; lca.go unchanged",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        &wait,
+	}, nil)
+	if err != nil || r2.Verdict != types.VerdictPass {
+		t.Fatalf("Round 2 should PASS without re-reading unchanged lca.go, got resp=%+v err=%v", r2, err)
+	}
+
+	// Trigger a failed round and confirm LastFailedTranscript is persisted for debugging without wiping prior Transcript!
+	r3, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:        r1.AuditID,
+		AuthorResponse: "trigger failure",
+		WaitSeconds:    &wait,
+	}, nil)
+	if err != nil || r3.Status != types.JobFailed {
+		t.Fatalf("Round 3 want JobFailed, got resp=%+v err=%v", r3, err)
+	}
+	sessAfterFail, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("load session: %v", err)
+	}
+	st := sessAfterFail.Reviewers["m1"]
+	if st == nil || len(st.LastFailedTranscript) == 0 || !strings.Contains(string(st.LastFailedTranscript), "other.go") {
+		t.Fatalf("expected failed round to persist LastFailedTranscript with tool history, got %s", string(st.LastFailedTranscript))
+	}
+	if len(st.Transcript) == 0 {
+		t.Fatalf("failed round must preserve prior completed Transcript for warm resume")
+	}
+}

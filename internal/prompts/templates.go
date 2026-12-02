@@ -56,6 +56,8 @@ Return ONLY a single valid JSON object matching this exact schema (no extra comm
 Rules:
 - Never approve without direct inspection evidence from your own tool calls (or inspected inline artifact).
 - Do NOT trust host summaries or focus_paths as exhaustive; inspect callers, tests, docs, and surrounding files independently.
+- Batch read-only tool calls in parallel per turn (e.g., call multiple read_file / git_diff tools in one turn) to conserve turn budget and avoid slow serial round-trips.
+- Location format: ONLY use "inline:<section>" when inline artifact text (artifact_text / plan_text) was supplied in the prompt; for files on disk (artifact_paths, source files, specs), ALWAYS cite the workspace-relative file path (e.g., "docs/spec.md:42").
 - Dynamically derive project-specific invariants from THIS repository's actual content—never apply a generic fixed business checklist.
 - Put ALL findings (from Stages 1, 2, and 3) ONLY in the top-level "findings" array with unique stable IDs (F-001, F-002, ...). Do NOT duplicate or nest findings inside stage2_code_and_tests or stage3_security_invariants.
 `
@@ -110,6 +112,8 @@ Return ONLY a single valid JSON object matching this exact schema (no extra comm
 
 Rules:
 - Evaluate EVERY submitted option_id exactly once in option_evaluation.options.
+- Batch read-only tool calls in parallel per turn (e.g., call multiple read_file / git_diff tools in one turn) to conserve turn budget and avoid slow serial round-trips.
+- Location format: ONLY use "inline:<section>" when inline artifact text was supplied; for files on disk (artifact_paths, source files), ALWAYS cite the workspace-relative file path (e.g., "docs/spec.md:42").
 - Every option MUST cite at least one file:line in codebase_evidence that you actually inspected with read_file/git_diff during this round.
 - Tag option-specific defects with finding.option_id; leave finding.option_id empty ("") ONLY for shared constraints that affect all options or the recommended option.
 - Set verdict="PASS" ONLY when recommended_option is a submitted VIABLE or RISKY option with empty dealbreakers and no unresolved CRITICAL/HIGH shared or recommended-option findings.
@@ -561,6 +565,10 @@ func (b *Builder) ReverifyUserPromptWithHarnessContext(orig types.StartAuditRequ
 
 func (b *Builder) WrapUpPrompt(turnsRemaining int) string {
 	return fmt.Sprintf("Turn budget notice: only %d turn(s) remain in this round (or context budget reached). Stop exploratory reading and emit your complete, evidence-grounded final JSON RoundResult now. Mark any unverified areas PARTIAL/OPEN rather than claiming PASS.", turnsRemaining)
+}
+
+func (b *Builder) FinalTurnWrapUpPrompt() string {
+	return "FINAL TURN NOTICE: Turn budget reached and tool calls are now disabled for this final turn. Emit ONLY your complete, evidence-grounded final JSON RoundResult now. Mark any unverified areas PARTIAL/OPEN rather than claiming PASS."
 }
 
 func (b *Builder) Rule1RejectionPrompt(unverifiedIDs []string) string {

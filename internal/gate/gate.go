@@ -25,6 +25,7 @@ type EvalInput struct {
 	AuditType               types.AuditType
 	DeliveryMode            types.DeliveryMode
 	TriageOnly              bool
+	ColdStart               bool
 	WorkspaceRoot           string
 	SubstantiveRound        int
 	MaxRounds               int
@@ -33,6 +34,7 @@ type EvalInput struct {
 	PriorFindings           []types.Finding
 	PriorRequestedCommands  []string
 	PriorFailedCommands     []types.ExecutedCommandResult
+	PriorUnchangedPaths     []string
 	TrustedCommands         map[string]types.VerifyCommand
 	HostCommandOutputs      []types.HostCommandOutput
 	FilesInspectedThisRound []string             // legacy whole-file fallback for callers/tests
@@ -69,8 +71,9 @@ type parsedLoc struct {
 }
 
 var (
-	anchorLineRe = regexp.MustCompile(`(?i)#L(\d+)(?:-L?(\d+))?$`)
-	colonLineRe  = regexp.MustCompile(`:(\d+)(?:-(\d+)|:(\d+))?$`)
+	anchorLineRe    = regexp.MustCompile(`(?i)#L(\d+)(?:-L?(\d+))?$`)
+	colonLineRe     = regexp.MustCompile(`:(\d+)(?:-(\d+)|:(\d+))?$`)
+	stage1LocCiteRe = regexp.MustCompile(`(?:[A-Za-z0-9_.@+-]+[/\\])*[A-Za-z0-9_.@+-]+(?:\.[A-Za-z0-9_+-]+)?(?::\d+(?:-\d+|:\d+)?|#[Ll]\d+(?:-[Ll]?\d+)?)`)
 )
 
 // normalizeCmd collapses whitespace outside double quotes while preserving
@@ -408,18 +411,143 @@ func EvidenceCoversPath(evs []types.FileEvidence, rawPath, workspaceRoot string)
 	return evidenceMatchesParsedLoc(canonEvs, parsedLoc{file: rel, missingOnDisk: missing})
 }
 
+func looksLikeWorkspacePathToken(pathPart, workspaceRoot string) bool {
+	if pathPart == "" {
+		return false
+	}
+	if strings.ContainsAny(pathPart, `/\`) {
+		return true
+	}
+	if dot := strings.LastIndexByte(pathPart, '.'); dot > 0 && dot < len(pathPart)-1 {
+		ext := pathPart[dot+1:]
+		for i := 0; i < len(ext); i++ {
+			c := ext[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				return true
+			}
+		}
+	}
+	if workspaceRoot != "" {
+		if _, missing, ok := canonicalizeWorkspacePath(pathPart, workspaceRoot, false); ok && !missing {
+			return true
+		}
+	}
+	return false
+}
+
+// extractStage1Locations extracts one or more independent workspace file citations from a
+// Stage1Check.Evidence string, supporting both exact single-file paths (including filenames
+// containing commas or spaces) and multi-path / natural-language lists (e.g. "a.ts:10 and b.ts:20"
+// or "src/index.ts:1. The diff against ...").
+func extractStage1Locations(evidence, workspaceRoot string) (locs []parsedLoc, hasInline bool, ok bool) {
+	evTrim := strings.TrimSpace(evidence)
+	if evTrim == "" {
+		return nil, false, true
+	}
+
+	// Fast path: exact inline marker, exact existing file on disk (preserving literal spaces/commas),
+	// or a single delimiter-free token (including deleted/uninspected single paths).
+	if pl, parsed := parseLocation(evidence, workspaceRoot); parsed {
+		if pl.isInline {
+			return nil, true, true
+		}
+		existsOnDisk := workspaceRoot != "" && !pl.missingOnDisk
+		if existsOnDisk || !strings.ContainsAny(evTrim, " \t,;()[]{}\n\r") {
+			return []parsedLoc{pl}, false, true
+		}
+	}
+
+	// Multi-path or prose evidence: extract independent path:line / path#L... citations.
+	seen := map[string]bool{}
+	addLoc := func(pl parsedLoc) {
+		key := fmt.Sprintf("%s|%d|%d|%v", pl.file, pl.startLine, pl.endLine, pl.missingOnDisk)
+		if !seen[key] {
+			seen[key] = true
+			locs = append(locs, pl)
+		}
+	}
+
+	matches := stage1LocCiteRe.FindAllStringIndex(evidence, -1)
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		if start >= 3 && evidence[start-3:start] == "://" {
+			continue
+		}
+		tok := evidence[start:end]
+		if strings.Contains(tok, "../") || strings.Contains(tok, `..\`) {
+			return nil, false, false
+		}
+		pathPart, _, _, suffixValid := splitLocationLineSuffix(tok)
+		if !suffixValid {
+			if looksLikeWorkspacePathToken(tok, workspaceRoot) {
+				return nil, false, false
+			}
+			continue
+		}
+		if !looksLikeWorkspacePathToken(pathPart, workspaceRoot) {
+			continue
+		}
+		pl, parsed := parseLocation(tok, workspaceRoot)
+		if !parsed {
+			return nil, false, false
+		}
+		addLoc(pl)
+	}
+	if len(locs) > 0 {
+		return locs, false, true
+	}
+
+	// Fallback for comma/whitespace-separated bare file paths without :line suffixes (must resolve to files on disk).
+	fields := strings.FieldsFunc(evidence, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', ',', ';', '(', ')', '[', ']', '{', '}', '`', '"', '\'':
+			return true
+		}
+		return false
+	})
+	for _, rawTok := range fields {
+		tok := strings.TrimRight(rawTok, ".:")
+		if tok == "" {
+			continue
+		}
+		if strings.Contains(tok, "../") || strings.Contains(tok, `..\`) {
+			return nil, false, false
+		}
+		if !looksLikeWorkspacePathToken(tok, workspaceRoot) {
+			continue
+		}
+		if rel, missing, okPath := canonicalizeWorkspacePath(tok, workspaceRoot, false); okPath && !missing {
+			addLoc(parsedLoc{file: rel, missingOnDisk: false})
+		}
+	}
+	if len(locs) > 0 {
+		return locs, false, true
+	}
+
+	low := strings.ToLower(evTrim)
+	if strings.HasPrefix(low, "inline:") || low == "inline" || strings.Contains(low, "inline:") {
+		return nil, true, true
+	}
+	return nil, false, false
+}
+
 // ExtractCitedWorkspacePaths returns unique canonical workspace-relative file paths
 // referenced in Stage1PlanChecks.Evidence.
 func ExtractCitedWorkspacePaths(checks []types.Stage1Check, workspaceRoot string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, s1 := range checks {
-		pl, ok := parseLocation(s1.Evidence, workspaceRoot)
-		if !ok || pl.isInline || pl.file == "" || seen[pl.file] {
+		locs, _, ok := extractStage1Locations(s1.Evidence, workspaceRoot)
+		if !ok {
 			continue
 		}
-		seen[pl.file] = true
-		out = append(out, pl.file)
+		for _, pl := range locs {
+			if pl.isInline || pl.file == "" || seen[pl.file] {
+				continue
+			}
+			seen[pl.file] = true
+			out = append(out, pl.file)
+		}
 	}
 	return out
 }
@@ -555,14 +683,39 @@ func EvaluateRound(in EvalInput) EvalOutput {
 			}
 		}
 
-		checkLocEvidence := func(loc string, requireInlineChange bool) bool {
+		allRequiredDiskInspected := func() bool {
+			if len(in.RequiredInspectPaths) == 0 {
+				return false
+			}
+			for _, rp := range in.RequiredInspectPaths {
+				rel, missing, okPath := canonicalizeWorkspacePath(rp, in.WorkspaceRoot, false)
+				if !okPath || !evidenceMatchesParsedLoc(evs, parsedLoc{file: rel, missingOnDisk: missing}) {
+					return false
+				}
+			}
+			return true
+		}
+
+		checkLocEvidence := func(loc string, requireInlineChange bool, allowDiskFallbackForInline bool) bool {
 			pl, ok := parseLocation(loc, in.WorkspaceRoot)
 			if !ok {
 				return false
 			}
 			if pl.isInline {
+				if in.InlineRev != nil {
+					if requireInlineChange {
+						return in.InlineRev.Changed
+					}
+					return true
+				}
+				// In pure-disk audits (no inline text) with declared RequiredInspectPaths,
+				// if a finding was mistakenly labeled `inline:...`, verify all required disk
+				// artifacts were freshly inspected this round instead of deadlocking forever.
+				if allowDiskFallbackForInline && len(in.RequiredInspectPaths) > 0 {
+					return allRequiredDiskInspected()
+				}
 				if requireInlineChange {
-					return in.InlineRev != nil && in.InlineRev.Changed
+					return false
 				}
 				return true
 			}
@@ -610,6 +763,7 @@ func EvaluateRound(in EvalInput) EvalOutput {
 			// inline FIXED, blocking downgrade, relocation, or ownership change requires InlineRev.Changed.
 			requireInlineChange := cur.Status == types.StatusFixed || isDowngrade || isRelocation || isOwnerChange
 
+			allowDiskFallback := auditType != types.AuditCodeDelivery || (prevLocOK && prevLoc.isInline)
 			verified := true
 			if isLocationErase {
 				// Never allow erasing a populated finding location into an empty string.
@@ -620,18 +774,18 @@ func EvaluateRound(in EvalInput) EvalOutput {
 				// and non-code inline closures require InlineRev.Changed.
 				if curTrim != "" {
 					if curLocOK && curLoc.isInline {
-						verified = auditType != types.AuditCodeDelivery && in.InlineRev != nil && in.InlineRev.Changed
+						verified = auditType != types.AuditCodeDelivery && ((in.InlineRev != nil && in.InlineRev.Changed) || (in.InlineRev == nil && allRequiredDiskInspected()))
 					} else {
-						verified = checkLocEvidence(cur.Location, true)
+						verified = checkLocEvidence(cur.Location, true, allowDiskFallback)
 					}
 				} else {
 					verified = auditType != types.AuditCodeDelivery && in.InlineRev != nil && in.InlineRev.Changed
 				}
 			} else {
-				if !checkLocEvidence(prev.Location, requireInlineChange) {
+				if !checkLocEvidence(prev.Location, requireInlineChange, allowDiskFallback) {
 					verified = false
 				}
-				if verified && (isRelocation || cur.Location != prev.Location) && !checkLocEvidence(cur.Location, requireInlineChange) {
+				if verified && (isRelocation || cur.Location != prev.Location) && !checkLocEvidence(cur.Location, requireInlineChange, allowDiskFallback) {
 					verified = false
 				}
 			}
@@ -697,10 +851,24 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		!in.CodeRevisionChanged
 
 	var priorStage1Locs []parsedLoc
-	if isHostCmdOnlyContinuation {
-		for _, ps1 := range in.PriorStage1Checks {
-			if ppl, ok := parseLocation(ps1.Evidence, in.WorkspaceRoot); ok && !ppl.isInline {
-				priorStage1Locs = append(priorStage1Locs, ppl)
+	priorImplementedFiles := map[string]bool{}
+	for _, ps1 := range in.PriorStage1Checks {
+		plocs, _, okP := extractStage1Locations(ps1.Evidence, in.WorkspaceRoot)
+		if !okP {
+			continue
+		}
+		if isHostCmdOnlyContinuation {
+			for _, ppl := range plocs {
+				if !ppl.isInline {
+					priorStage1Locs = append(priorStage1Locs, ppl)
+				}
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(ps1.Status), "IMPLEMENTED") {
+			for _, ppl := range plocs {
+				if !ppl.isInline && ppl.file != "" {
+					priorImplementedFiles[ppl.file] = true
+				}
 			}
 		}
 	}
@@ -709,6 +877,34 @@ func EvaluateRound(in EvalInput) EvalOutput {
 			if p.file == pl.file && p.startLine == pl.startLine && p.endLine == pl.endLine {
 				return true
 			}
+		}
+		return false
+	}
+
+	unchangedPriorSet := map[string]bool{}
+	for _, up := range in.PriorUnchangedPaths {
+		if norm, okU := normalizeEvidencePath(up, in.WorkspaceRoot); okU {
+			unchangedPriorSet[norm] = true
+		}
+	}
+	wsChangedSet := map[string]bool{}
+	for _, cp := range in.WorkspaceChangedFiles {
+		if norm, okC := normalizeEvidencePath(cp, in.WorkspaceRoot); okC {
+			wsChangedSet[norm] = true
+		}
+	}
+	isUnchangedPriorImplemented := func(pl parsedLoc) bool {
+		if in.ColdStart || in.SubstantiveRound <= 1 || pl.isInline || pl.file == "" {
+			return false
+		}
+		if !priorImplementedFiles[pl.file] {
+			return false
+		}
+		if len(unchangedPriorSet) > 0 {
+			return unchangedPriorSet[pl.file]
+		}
+		if in.WorkspaceChangedKnown {
+			return !wsChangedSet[pl.file]
 		}
 		return false
 	}
@@ -724,19 +920,30 @@ func EvaluateRound(in EvalInput) EvalOutput {
 			notes = append(notes, fmt.Sprintf("Rule 2: Stage 1 requirement %q is %s", s1.Requirement, st))
 		}
 		// Bind repo file citations in Stage 1 Evidence to actual inspected files/ranges.
-		// Blocks BOTH PASS and premature NEEDS_HOST_EVIDENCE. On a zero-read host-only continuation,
-		// Stage 1 citations must match citations already grounded in the prior NEEDS_HOST_EVIDENCE round.
+		// Blocks BOTH PASS and premature NEEDS_HOST_EVIDENCE.
+		// Supports multi-path / natural-language evidence strings and exempts unchanged files
+		// already verified IMPLEMENTED in a prior round on non-cold-start reverifications.
 		evTrim := strings.TrimSpace(s1.Evidence)
-		if pl, ok := parseLocation(s1.Evidence, in.WorkspaceRoot); ok {
-			if !pl.isInline && !evidenceMatchesParsedLoc(evs, pl) {
-				if !(isHostCmdOnlyContinuation && len(evs) == 0 && matchesPriorStage1Citation(pl)) {
-					hasBlockingDefect = true
-					notes = append(notes, fmt.Sprintf("Rule 2: Stage 1 evidence %q was not freshly inspected this round", s1.Evidence))
-				}
+		locs, hasInline, okLocs := extractStage1Locations(s1.Evidence, in.WorkspaceRoot)
+		if !okLocs {
+			if evTrim != "" {
+				hasBlockingDefect = true
+				notes = append(notes, fmt.Sprintf("Rule 2: Stage 1 evidence %q could not be resolved within workspace", s1.Evidence))
 			}
-		} else if evTrim != "" && !strings.HasPrefix(strings.ToLower(evTrim), "inline") {
-			hasBlockingDefect = true
-			notes = append(notes, fmt.Sprintf("Rule 2: Stage 1 evidence %q could not be resolved within workspace", s1.Evidence))
+		} else if !hasInline {
+			for _, pl := range locs {
+				if pl.isInline || evidenceMatchesParsedLoc(evs, pl) {
+					continue
+				}
+				if isHostCmdOnlyContinuation && len(evs) == 0 && matchesPriorStage1Citation(pl) {
+					continue
+				}
+				if st == "IMPLEMENTED" && isUnchangedPriorImplemented(pl) {
+					continue
+				}
+				hasBlockingDefect = true
+				notes = append(notes, fmt.Sprintf("Rule 2: Stage 1 evidence %q (%s) was not freshly inspected this round", s1.Evidence, pl.file))
+			}
 		}
 	}
 

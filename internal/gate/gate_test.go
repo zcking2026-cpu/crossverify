@@ -434,3 +434,162 @@ func TestEvaluateRoundTriageOnlyNeverPassesAndNeverConsumesRound(t *testing.T) {
 		t.Fatalf("Rule 1 should revert uninspected withdrawal in triage_only, got %+v", outUninspected.Result.Findings[1])
 	}
 }
+
+func TestStage1EvidenceMultiPathProseAndUnchangedReverify(t *testing.T) {
+	// 1. Multi-path ("and", commas, natural-language sentences) Stage1Check.Evidence extracts each path:line cleanly.
+	outMulti := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		InspectedEvidence: []types.FileEvidence{
+			{Path: "packages/org/src/lca-router.ts", StartLine: 2095, EndLine: 2410, Source: "read_file"},
+			{Path: "packages/runtime/src/index.ts", StartLine: 1, EndLine: 20, Source: "read_file"},
+			{Path: "a.go", StartLine: 1, EndLine: 30, Source: "read_file"},
+			{Path: "b.go", StartLine: 15, EndLine: 35, Source: "read_file"},
+		},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{
+				{ID: "INV-1", Description: "routes match", SourceRef: "packages/org/src/lca-router.ts:2102"},
+			},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "LCA routes", Status: "IMPLEMENTED", Evidence: "packages/org/src/lca-router.ts:2102 and packages/org/src/lca-router.ts:2404"},
+				{Requirement: "Runtime export", Status: "IMPLEMENTED", Evidence: "packages/runtime/src/index.ts:1. The diff against HEAD adds the runtime entry at 12:30 via http://127.0.0.1:3425."},
+				{Requirement: "Comma & anchor refs", Status: "IMPLEMENTED", Evidence: "`a.go:10`, `b.go#L20-L30` (verified)"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings:           []types.Finding{},
+		},
+	})
+	if outMulti.Result.Verdict != types.VerdictPass {
+		t.Fatalf("multi-path/prose Stage1 evidence should PASS when all cited files were inspected, got verdict=%q notes=%v", outMulti.Result.Verdict, outMulti.GateNotes)
+	}
+
+	// 2. If one file inside a multi-path evidence list was NOT inspected, Rule 2 must still block!
+	outMissingOne := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		InspectedEvidence: []types.FileEvidence{
+			{Path: "a.go", StartLine: 1, EndLine: 30, Source: "read_file"},
+		},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "a.go:10"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "Two files", Status: "IMPLEMENTED", Evidence: "a.go:10 and b.go:20"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outMissingOne.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(outMissingOne.GateNotes, "\n"), "b.go") {
+		t.Fatalf("uninspected second path in multi-path evidence must FAIL citing b.go, got verdict=%q notes=%v", outMissingOne.Result.Verdict, outMissingOne.GateNotes)
+	}
+
+	// 3. Reverify Round 2 (non-cold-start): unchanged prior IMPLEMENTED file does NOT require redundant re-read!
+	priorS1 := []types.Stage1Check{
+		{Requirement: "LCA routes", Status: "IMPLEMENTED", Evidence: "packages/org/src/lca-router.ts:2102 and packages/org/src/lca-router.ts:2404"},
+		{Requirement: "Other fix", Status: "PARTIAL", Evidence: "packages/org/src/other.ts:10"},
+	}
+	outReverifyOK := EvaluateRound(EvalInput{
+		AuditType:           types.AuditCodeDelivery,
+		SubstantiveRound:    2,
+		MaxRounds:           3,
+		PriorStage1Checks:   priorS1,
+		PriorUnchangedPaths: []string{"packages/org/src/lca-router.ts"},
+		InspectedEvidence: []types.FileEvidence{
+			{Path: "packages/org/src/other.ts", StartLine: 1, EndLine: 30, Source: "read_file"},
+		},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "packages/org/src/other.ts:10"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "LCA routes", Status: "IMPLEMENTED", Evidence: "packages/org/src/lca-router.ts:2102 and packages/org/src/lca-router.ts:2404"},
+				{Requirement: "Other fix", Status: "IMPLEMENTED", Evidence: "packages/org/src/other.ts:10"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outReverifyOK.Result.Verdict != types.VerdictPass {
+		t.Fatalf("unchanged prior IMPLEMENTED file should not require re-read on Round 2, got verdict=%q notes=%v", outReverifyOK.Result.Verdict, outReverifyOK.GateNotes)
+	}
+
+	// 4. On cold_start=true (or when file changed so not in PriorUnchangedPaths), re-read is STILL required!
+	outCold := EvaluateRound(EvalInput{
+		AuditType:           types.AuditCodeDelivery,
+		ColdStart:           true,
+		SubstantiveRound:    2,
+		MaxRounds:           3,
+		PriorStage1Checks:   priorS1,
+		PriorUnchangedPaths: []string{"packages/org/src/lca-router.ts"},
+		InspectedEvidence: []types.FileEvidence{
+			{Path: "packages/org/src/other.ts", StartLine: 1, EndLine: 30, Source: "read_file"},
+		},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "packages/org/src/other.ts:10"}},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "LCA routes", Status: "IMPLEMENTED", Evidence: "packages/org/src/lca-router.ts:2102"},
+				{Requirement: "Other fix", Status: "IMPLEMENTED", Evidence: "packages/org/src/other.ts:10"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		},
+	})
+	if outCold.Result.Verdict != types.VerdictFail {
+		t.Fatalf("cold_start must still require fresh read of prior IMPLEMENTED file, got verdict=%q", outCold.Result.Verdict)
+	}
+}
+
+func TestPureDiskAuditInlineLocationDoesNotDeadlockRule1(t *testing.T) {
+	prior := []types.Finding{
+		{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline:§1.3", Summary: "missing field"},
+	}
+
+	// 1. Pure disk design_or_plan audit (InlineRev == nil, RequiredInspectPaths == ["docs/spec.md"]):
+	//    closing `inline:§1.3` succeeds when docs/spec.md was freshly inspected this round!
+	outOK := EvaluateRound(EvalInput{
+		AuditType:            types.AuditDesignOrPlan,
+		SubstantiveRound:     2,
+		MaxRounds:            3,
+		PriorFindings:        prior,
+		RequiredInspectPaths: []string{"docs/spec.md"},
+		InspectedEvidence: []types.FileEvidence{
+			{Path: "docs/spec.md", StartLine: 1, EndLine: 120, Source: "read_file"},
+		},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "complete", SourceRef: "docs/spec.md:10"}},
+			Stage1PlanChecks:  []types.Stage1Check{{Requirement: "spec §1.3", Status: "IMPLEMENTED", Evidence: "docs/spec.md:10"}},
+			Findings: []types.Finding{
+				{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:§1.3", Summary: "added in docs/spec.md"},
+			},
+		},
+	})
+	if outOK.NeedsRule1Retry || outOK.Result.Verdict != types.VerdictPass {
+		t.Fatalf("pure-disk audit with inspected RequiredInspectPaths must close prior inline: finding cleanly, got retry=%v verdict=%q notes=%v", outOK.NeedsRule1Retry, outOK.Result.Verdict, outOK.GateNotes)
+	}
+
+	// 2. If docs/spec.md was NOT inspected this round, Rule 1 must STILL block closure!
+	outNoRead := EvaluateRound(EvalInput{
+		AuditType:            types.AuditDesignOrPlan,
+		SubstantiveRound:     2,
+		MaxRounds:            3,
+		PriorFindings:        prior,
+		RequiredInspectPaths: []string{"docs/spec.md"},
+		Result: &types.RoundResult{
+			Verdict:           types.VerdictPass,
+			DerivedInvariants: []types.DerivedInvariant{{ID: "INV-1", Description: "complete", SourceRef: "docs/spec.md:10"}},
+			Stage1PlanChecks:  []types.Stage1Check{{Requirement: "spec §1.3", Status: "IMPLEMENTED", Evidence: "docs/spec.md:10"}},
+			Findings: []types.Finding{
+				{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:§1.3"},
+			},
+		},
+	})
+	if !outNoRead.NeedsRule1Retry || outNoRead.Result.Findings[0].Status != types.StatusOpen {
+		t.Fatalf("pure-disk audit without inspecting RequiredInspectPaths must still block inline: closure, got retry=%v finding=%+v", outNoRead.NeedsRule1Retry, outNoRead.Result.Findings[0])
+	}
+}

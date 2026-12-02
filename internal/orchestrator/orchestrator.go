@@ -640,6 +640,7 @@ type roundLaunchOptions struct {
 	triageOnly        bool
 	trustedCmds       map[string]types.VerifyCommand
 	requiredPathsBy   map[string][]string
+	unchangedPriorBy  map[string][]string
 	codeRevChangedBy  map[string]bool
 	artifactHashes    map[string]string
 	gitCtx            *types.TrustedGitContext
@@ -1265,6 +1266,37 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		reqPathsBy[alias] = rpaths
 	}
 
+	unchangedPriorBy := map[string][]string{}
+	if !req.ColdStart && sess.SubstantiveRound > 0 {
+		for _, alias := range toRun {
+			st := sess.Reviewers[alias]
+			if st == nil || len(st.EvaluatedCitedHashes) == 0 {
+				continue
+			}
+			reqSet := map[string]bool{}
+			for _, rp := range reqPathsBy[alias] {
+				if _, rel, _, rerr := pathutil.ResolveWorkspacePath(rp, sb.Root(), false); rerr == nil {
+					reqSet[rel] = true
+				} else {
+					reqSet[filepath.ToSlash(rp)] = true
+				}
+			}
+			var unchanged []string
+			for rel, prevH := range st.EvaluatedCitedHashes {
+				if prevH == "" || reqSet[rel] {
+					continue
+				}
+				if hashWorkspaceFileOrMissing(sb, rel) == prevH {
+					unchanged = append(unchanged, rel)
+				}
+			}
+			if len(unchanged) > 0 {
+				slices.Sort(unchanged)
+				unchangedPriorBy[alias] = unchanged
+			}
+		}
+	}
+
 	if s.onReverifyPrep != nil {
 		s.onReverifyPrep(sess.AuditID)
 	}
@@ -1319,6 +1351,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		triageOnly:        req.TriageOnly,
 		trustedCmds:       trustedCmds,
 		requiredPathsBy:   reqPathsBy,
+		unchangedPriorBy:  unchangedPriorBy,
 		codeRevChangedBy:  codeRevChangedBy,
 		artifactHashes:    artifactHashes,
 		gitCtx:            gitCtx,
@@ -1433,6 +1466,7 @@ func (s *Service) launchRound(
 				priorStage1 = append([]types.Stage1Check{}, st.LatestResult.Stage1PlanChecks...)
 			}
 			reqPathsForAlias := append([]string{}, opts.requiredPathsBy[alias]...)
+			unchangedForAlias := append([]string{}, opts.unchangedPriorBy[alias]...)
 			codeRevChanged := opts.codeRevChangedBy != nil && opts.codeRevChangedBy[alias]
 			promptText := userPromptFor(alias, st, priorFindings, priorFailed)
 			priorTranscript := append([]byte{}, st.Transcript...)
@@ -1457,7 +1491,7 @@ func (s *Service) launchRound(
 			}
 
 			wg.Add(1)
-			go func(idx int, alias string, target types.ModelConfig, origEff string, priorV types.Verdict, priorS1 []types.Stage1Check, priorF []types.Finding, priorCmds []string, pFailed []types.ExecutedCommandResult, reqPaths []string, codeRevChg bool, wsCh []string, wsChKnown bool, wsDocsOK bool, wsNonDoc []string, wsDr []string, wsFiltStaged []string, prompt string, transcript []byte, dialect string) {
+			go func(idx int, alias string, target types.ModelConfig, origEff string, priorV types.Verdict, priorS1 []types.Stage1Check, priorF []types.Finding, priorCmds []string, pFailed []types.ExecutedCommandResult, reqPaths []string, unchangedPaths []string, codeRevChg bool, wsCh []string, wsChKnown bool, wsDocsOK bool, wsNonDoc []string, wsDr []string, wsFiltStaged []string, prompt string, transcript []byte, dialect string) {
 				defer wg.Done()
 				eng, err := s.engines.Get(target.Engine)
 				if err != nil {
@@ -1497,6 +1531,7 @@ func (s *Service) launchRound(
 					PriorFindings:             priorF,
 					PriorRequestedCommands:    priorCmds,
 					PriorFailedCommands:       pFailed,
+					PriorUnchangedPaths:       unchangedPaths,
 					TrustedCommands:           opts.trustedCmds,
 					RequiredInspectPaths:      reqPaths,
 					WorkspaceChangedFiles:     wsCh,
@@ -1516,7 +1551,7 @@ func (s *Service) launchRound(
 					job.publish(snap)
 				})
 				results[idx] = modelExecResult{alias: alias, origBaseline: origEff, priorFindings: priorF, priorFailed: pFailed, outcome: out, err: err}
-			}(i, alias, targetModel, origEffort, priorVerdict, priorStage1, priorFindings, priorReqCmds, priorFailed, reqPathsForAlias, codeRevChanged, wsChanged, wsChangedKnown, wsDocsOnlyEligible, wsNonDocModes, wsDirty, wsFilteredStaged, promptText, priorTranscript, priorDialect)
+			}(i, alias, targetModel, origEffort, priorVerdict, priorStage1, priorFindings, priorReqCmds, priorFailed, reqPathsForAlias, unchangedForAlias, codeRevChanged, wsChanged, wsChangedKnown, wsDocsOnlyEligible, wsNonDocModes, wsDirty, wsFilteredStaged, promptText, priorTranscript, priorDialect)
 		}
 		wg.Wait()
 
@@ -1655,6 +1690,15 @@ func (s *Service) launchRound(
 				failedModels[r.alias] = r.err.Error()
 				if st != nil {
 					st.LastError = r.err.Error()
+					if len(r.outcome.ToolCalls) > 0 {
+						st.ToolCalls = r.outcome.ToolCalls
+					}
+					if r.outcome.TurnsUsed > 0 {
+						st.TurnsUsed = r.outcome.TurnsUsed
+					}
+					if len(r.outcome.Transcript) > 0 && json.Valid(r.outcome.Transcript) {
+						st.LastFailedTranscript = append(json.RawMessage(nil), r.outcome.Transcript...)
+					}
 				}
 				continue
 			}
@@ -1666,6 +1710,7 @@ func (s *Service) launchRound(
 				st.LatestResult = r.outcome.Eval.Result
 				st.LatestVerdict = r.outcome.Eval.Result.Verdict
 				st.Transcript = r.outcome.Transcript
+				st.LastFailedTranscript = nil
 				st.Dialect = r.outcome.Dialect
 				st.TurnsUsed = r.outcome.TurnsUsed
 				st.ToolCalls = r.outcome.ToolCalls
@@ -1779,12 +1824,17 @@ func (s *Service) launchRound(
 					}
 				}
 				if len(citedSet) > 0 {
+					unchangedSet := map[string]bool{}
+					for _, up := range opts.unchangedPriorBy[r.alias] {
+						unchangedSet[up] = true
+					}
 					citedHashes := make(map[string]string, len(citedSet))
 					for p := range citedSet {
 						if h, ok := toolTimeHashes[p]; ok {
 							citedHashes[p] = h
-						} else if len(r.outcome.InspectedEvidence) == 0 && prevCited != nil && prevCited[p] != "" {
-							// Legitimate zero-read host-only continuation preserves previously grounded fingerprint.
+						} else if prevCited != nil && prevCited[p] != "" && (len(r.outcome.InspectedEvidence) == 0 || unchangedSet[p]) {
+							// Preserve previously grounded fingerprint on zero-read host-only continuation
+							// or when an unchanged prior IMPLEMENTED file was carried over without re-reading.
 							citedHashes[p] = prevCited[p]
 						} else {
 							// Unfingerprinted or conflicted file forces re-inspection on next NEEDS_HOST_EVIDENCE reverify.

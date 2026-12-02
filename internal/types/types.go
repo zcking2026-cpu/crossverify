@@ -310,6 +310,7 @@ type ReviewerState struct {
 	LatestVerdict          Verdict                 `json:"latest_verdict,omitempty"`
 	LatestResult           *RoundResult            `json:"latest_result,omitempty"`
 	Transcript             []byte                  `json:"transcript,omitempty"`
+	LastFailedTranscript   json.RawMessage         `json:"last_failed_transcript,omitempty"`
 	Dialect                string                  `json:"dialect,omitempty"`
 	LastError              string                  `json:"last_error,omitempty"`
 	ToolCalls              []ToolCallRecord        `json:"tool_calls,omitempty"`
