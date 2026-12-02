@@ -25,8 +25,8 @@ type MagpieConfig struct {
 
 const (
 	DefaultOptionSelectionMaxTurns = 12
-	DefaultSoftContextBytes        = 262144
-	DefaultHardContextBytes        = 524288
+	DefaultSoftContextBytes        = 524288
+	DefaultHardContextBytes        = 1048576
 	MinOverrideMaxTurns            = 4
 	MaxOverrideMaxTurns            = 40
 )

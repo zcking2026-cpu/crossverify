@@ -593,3 +593,69 @@ func TestPureDiskAuditInlineLocationDoesNotDeadlockRule1(t *testing.T) {
 		t.Fatalf("pure-disk audit without inspecting RequiredInspectPaths must still block inline: closure, got retry=%v finding=%+v", outNoRead.NeedsRule1Retry, outNoRead.Result.Findings[0])
 	}
 }
+
+func TestCodeDeliveryInlineLocationUnblockedWithFreshHostEvidence(t *testing.T) {
+	prior := []types.Finding{
+		{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline: Trusted Harness Context", Summary: "stale host test evidence"},
+	}
+
+	// 1. Fresh host_command_outputs (with InlineRev == nil) unblocks closing inline: finding in code_delivery!
+	outHostOK := EvaluateRound(EvalInput{
+		AuditType:          types.AuditCodeDelivery,
+		SubstantiveRound:   2,
+		MaxRounds:          3,
+		PriorFindings:      prior,
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "pnpm test", ExitCode: 0}},
+		InspectedEvidence:  []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		Result: &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "tests pass", SourceRef: "app.go:1"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "core feature", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings: []types.Finding{
+				{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline: Trusted Harness Context", Summary: "fresh pnpm test passed"},
+			},
+		},
+	})
+	if outHostOK.NeedsRule1Retry || outHostOK.Result.Verdict != types.VerdictPass || outHostOK.Result.Findings[0].Status != types.StatusFixed {
+		t.Fatalf("code_delivery inline: finding must close cleanly with fresh host_command_outputs, got retry=%v verdict=%q finding=%+v notes=%v",
+			outHostOK.NeedsRule1Retry, outHostOK.Result.Verdict, outHostOK.Result.Findings[0], outHostOK.GateNotes)
+	}
+
+	// 2. Zero evidence (no HostCommandOutputs AND no InspectedEvidence) must STILL block Rule 1 closure!
+	outZeroEv := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 2,
+		MaxRounds:        3,
+		PriorFindings:    prior,
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			Findings: []types.Finding{
+				{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline: Trusted Harness Context"},
+			},
+		},
+	})
+	if !outZeroEv.NeedsRule1Retry || outZeroEv.Result.Findings[0].Status != types.StatusOpen {
+		t.Fatalf("code_delivery inline: closure without any host outputs or workspace reads must still fail Rule 1, got retry=%v finding=%+v",
+			outZeroEv.NeedsRule1Retry, outZeroEv.Result.Findings[0])
+	}
+
+	// 3. Relocating a real code path to inline: in code_delivery STILL fails Rule 1 even with fresh host outputs!
+	outReloc := EvaluateRound(EvalInput{
+		AuditType:          types.AuditCodeDelivery,
+		SubstantiveRound:   2,
+		MaxRounds:          3,
+		PriorFindings:      []types.Finding{{ID: "F-008", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:10"}},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "pnpm test", ExitCode: 0}},
+		InspectedEvidence:  []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 20, Source: "read_file"}},
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			Findings: []types.Finding{
+				{ID: "F-008", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusWithdrawn, Location: "inline:rebuttal"},
+			},
+		},
+	})
+	if !outReloc.NeedsRule1Retry || outReloc.Result.Findings[0].Location != "app.go:10" {
+		t.Fatalf("relocating code finding to inline: must still fail Rule 1, got retry=%v finding=%+v", outReloc.NeedsRule1Retry, outReloc.Result.Findings[0])
+	}
+}

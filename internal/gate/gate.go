@@ -708,9 +708,18 @@ func EvaluateRound(in EvalInput) EvalOutput {
 					}
 					return true
 				}
-				// In pure-disk audits (no inline text) with declared RequiredInspectPaths,
-				// if a finding was mistakenly labeled `inline:...`, verify all required disk
-				// artifacts were freshly inspected this round instead of deadlocking forever.
+				if auditType == types.AuditCodeDelivery {
+					// In code_delivery without inline text, a finding anchored to `inline:...`
+					// (e.g. `inline: Trusted Harness Context`) may close or downgrade when fresh
+					// host_command_outputs or workspace inspection evidence is present this round,
+					// rather than requiring every RequiredInspectPaths file on disk.
+					if allowDiskFallbackForInline {
+						return len(in.HostCommandOutputs) > 0 || len(evs) > 0
+					}
+					return false
+				}
+				// In pure-disk non-code audits (design_or_plan / general_artifact / option_selection)
+				// with declared RequiredInspectPaths, verify all explicit disk artifacts were inspected.
 				if allowDiskFallbackForInline && len(in.RequiredInspectPaths) > 0 {
 					return allRequiredDiskInspected()
 				}

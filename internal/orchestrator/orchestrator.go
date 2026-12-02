@@ -156,6 +156,17 @@ func normalizeAndValidateOptions(opts []types.CandidateOption) ([]types.Candidat
 	return out, nil
 }
 
+func isCommonLockfilePath(p string) bool {
+	switch strings.ToLower(filepath.Base(filepath.ToSlash(p))) {
+	case "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "go.sum",
+		"cargo.lock", "poetry.lock", "bun.lockb", "bun.lock",
+		"composer.lock", "gemfile.lock", "uv.lock":
+		return true
+	default:
+		return false
+	}
+}
+
 func optionIDs(opts []types.CandidateOption) []string {
 	ids := make([]string, 0, len(opts))
 	for _, o := range opts {
@@ -1171,6 +1182,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	}
 
 	reqPathsBy := map[string][]string{}
+	deltaHintsBy := map[string][]string{}
 	codeRevChangedBy := map[string]bool{}
 	for _, alias := range toRun {
 		st := sess.Reviewers[alias]
@@ -1182,12 +1194,9 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 				rpaths = append(rpaths, p)
 			}
 		}
-		// F-017: Retain any unfulfilled changed-path obligations from prior rounds across retries.
-		if st != nil {
-			for _, p := range st.PendingInspectPaths {
-				addReq(p)
-			}
-		}
+		// Hard-blocking RequiredInspectPaths contains ONLY caller-declared explicit scope documents
+		// (`plan_path` and `artifact_paths`), required on Round 1, cold_start, re-passed artifact_paths,
+		// or when the explicit document itself changed on disk since prior inspection.
 		for _, p := range allScopePaths {
 			mustInspect := req.ColdStart || len(req.ArtifactPaths) > 0 || sess.SubstantiveRound == 0 || unhashableArtifacts[p]
 			if !mustInspect {
@@ -1199,27 +1208,27 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 				addReq(p)
 			}
 		}
-		// F-017: Whenever HEAD advances between ANY two code_delivery rounds (after NEEDS_HOST_EVIDENCE
-		// OR after FAIL), require inspection of every file added, modified, or deleted across the full
-		// prevHead..curHead delta (checking prevHead tree membership so multi-commit deletions are never missed).
+		// When HEAD advances between code_delivery rounds, invalidate zero-read host-only continuation
+		// and collect non-lockfile incremental changed paths as an ADVISORY prompt hint (never a hard
+		// Rule 2 blocker, so lockfiles and unrelated branch commits cannot block PASS).
 		if st != nil && sess.AuditType == types.AuditCodeDelivery && curWT != nil {
 			prevHead := st.EvaluatedWorktreeHashes["<HEAD>"]
 			curHead := curWT["<HEAD>"]
 			if prevHead != "" && curHead != "" && prevHead != curHead {
 				codeRevChangedBy[alias] = true
 				if diffNames, ok := sb.DiffNamesBetween(prepCtx, prevHead, curHead); ok {
+					seenDelta := map[string]bool{}
+					var hints []string
 					for _, p := range diffNames {
-						if sb.IsSensitivePath(p) {
+						if sb.IsSensitivePath(p) || isCommonLockfilePath(p) || seenDelta[p] {
 							continue
 						}
-						_, herr := sb.HashWorkspaceFile(p)
-						if herr == nil {
-							addReq(p)
-						} else if errors.Is(herr, os.ErrNotExist) {
-							if existedInPrev, okPrev := sb.PathExistsInCommit(prepCtx, prevHead, p); okPrev && existedInPrev {
-								addReq(p)
-							}
-						}
+						seenDelta[p] = true
+						hints = append(hints, p)
+					}
+					if len(hints) > 0 {
+						slices.Sort(hints)
+						deltaHintsBy[alias] = hints
 					}
 				}
 			}
@@ -1235,7 +1244,6 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 			for rel, prevH := range st.EvaluatedCitedHashes {
 				curH := hashWorkspaceFileOrMissing(sb, rel)
 				if prevH == "" || curH == "" || curH != prevH {
-					addReq(rel)
 					codeRevChangedBy[alias] = true
 				}
 			}
@@ -1248,7 +1256,6 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 						continue
 					}
 					if st.EvaluatedWorktreeHashes[rel] != curVal {
-						addReq(rel)
 						codeRevChangedBy[alias] = true
 					}
 				}
@@ -1257,7 +1264,6 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 						continue
 					}
 					if _, stillPresent := curWT[rel]; !stillPresent {
-						addReq(rel)
 						codeRevChangedBy[alias] = true
 					}
 				}
@@ -1367,7 +1373,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	job := s.launchRound(sess, sb, toRun, sysPrompt, func(alias string, st *types.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
 		allArch := append([]types.Finding{}, st.ArchivedFindings...)
 		allArch = append(allArch, pendingArchivedBy[alias]...)
-		return s.prompts.ReverifyUserPromptWithHarnessContext(sess.Request, req, priorF, allArch, priorFailed, inlineRev, req.ColdStart, gitCtx)
+		return s.prompts.ReverifyUserPromptWithDeltaHints(sess.Request, req, priorF, allArch, priorFailed, inlineRev, req.ColdStart, gitCtx, deltaHintsBy[alias])
 	}, req.HostCommandOutputs, inlineRev, commitInlineRev, req.ColdStart, req.AuthorResponse, placeholder, opts)
 	launched = true
 
@@ -1781,17 +1787,9 @@ func (s *Service) launchRound(
 						st.LatestResult.GateNotes = append(st.LatestResult.GateNotes, fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash; restored unresolved prior findings", driftedArtifact))
 					}
 				}
-				// F-017: Retain any unfulfilled non-artifact required inspection paths across retries.
-				var remainingPending []string
-				for _, reqP := range opts.requiredPathsBy[r.alias] {
-					if _, isArt := opts.artifactHashes[reqP]; isArt {
-						continue
-					}
-					if !gate.EvidenceCoversPath(r.outcome.InspectedEvidence, reqP, sb.Root()) {
-						remainingPending = append(remainingPending, reqP)
-					}
-				}
-				st.PendingInspectPaths = remainingPending
+				// Only explicit scope docs (tracked via EvaluatedArtifactHashes) are hard-required;
+				// clear any legacy PendingInspectPaths so unrelated branch files never block PASS.
+				st.PendingInspectPaths = nil
 				// F-005: Record tool-time content fingerprints STRICTLY from FileEvidence delivered to the reviewer
 				// (never re-reading post-round disk bytes at finalization). If the SAME path returned conflicting
 				// content fingerprints across reads within one round, invalidate its baseline ("") so host-only
@@ -1948,13 +1946,7 @@ func (s *Service) launchRound(
 						restoreUnresolvedPriorFindings(st.LatestResult, r.priorFindings)
 						st.EvaluatedCodeRevHash = ""
 						st.EvaluatedCitedHashes = nil
-						var keptPending []string
-						for _, reqP := range opts.requiredPathsBy[r.alias] {
-							if _, isArt := opts.artifactHashes[reqP]; !isArt {
-								keptPending = append(keptPending, reqP)
-							}
-						}
-						st.PendingInspectPaths = keptPending
+						st.PendingInspectPaths = nil
 						if st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence {
 							st.LatestVerdict = downgraded
 							if st.LatestResult != nil {
@@ -2135,13 +2127,7 @@ func (s *Service) launchRound(
 					restoreUnresolvedPriorFindings(st.LatestResult, r.priorFindings)
 					st.EvaluatedCodeRevHash = ""
 					st.EvaluatedCitedHashes = nil
-					var keptPending []string
-					for _, reqP := range opts.requiredPathsBy[r.alias] {
-						if _, isArt := opts.artifactHashes[reqP]; !isArt {
-							keptPending = append(keptPending, reqP)
-						}
-					}
-					st.PendingInspectPaths = keptPending
+					st.PendingInspectPaths = nil
 					if st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence {
 						st.LatestVerdict = downgraded
 						if st.LatestResult != nil {

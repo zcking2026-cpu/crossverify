@@ -18,7 +18,10 @@ func TestV11ConfigOverridesValidationAndLegacyCompat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy config failed to load: %v", err)
 	}
-	if cfg.Defaults.MaxTurnsPerRound != 60 || cfg.Defaults.OptionSelectionMaxTurns != DefaultOptionSelectionMaxTurns || cfg.Defaults.SoftContextBytes != DefaultSoftContextBytes || cfg.Defaults.HardContextBytes != DefaultHardContextBytes {
+	if DefaultSoftContextBytes != 524288 || DefaultHardContextBytes != 1048576 {
+		t.Fatalf("expected default budgets 512KB/1024KB (524288/1048576), got soft=%d hard=%d", DefaultSoftContextBytes, DefaultHardContextBytes)
+	}
+	if cfg.Defaults.MaxTurnsPerRound != 60 || cfg.Defaults.OptionSelectionMaxTurns != DefaultOptionSelectionMaxTurns || cfg.Defaults.SoftContextBytes != 524288 || cfg.Defaults.HardContextBytes != 1048576 {
 		t.Fatalf("unexpected defaults: %+v", cfg.Defaults)
 	}
 
@@ -42,8 +45,9 @@ models: []
 	if err != nil {
 		t.Fatalf("valid v1.1 config failed: %v", err)
 	}
-	if cfg.Defaults.DesignReasoningEffort != "medium" || cfg.Defaults.OptionSelectionReasoningEffort != "low" || cfg.Defaults.ReverifyReasoningEffort != "none" {
-		t.Fatalf("unexpected normalized efforts: %+v", cfg.Defaults)
+	if cfg.Defaults.DesignReasoningEffort != "medium" || cfg.Defaults.OptionSelectionReasoningEffort != "low" || cfg.Defaults.ReverifyReasoningEffort != "none" ||
+		cfg.Defaults.SoftContextBytes != 131072 || cfg.Defaults.HardContextBytes != 393216 {
+		t.Fatalf("unexpected normalized efforts or explicit context budgets: %+v", cfg.Defaults)
 	}
 
 	// 3. Out-of-range new turn override (<4 or >40) rejected.

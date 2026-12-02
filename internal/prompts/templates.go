@@ -393,6 +393,10 @@ func (b *Builder) ReverifyUserPromptWithContext(orig types.StartAuditRequest, re
 }
 
 func (b *Builder) ReverifyUserPromptWithHarnessContext(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool, gitCtx *types.TrustedGitContext) string {
+	return b.ReverifyUserPromptWithDeltaHints(orig, req, priorFindings, archivedFindings, priorFailedCmds, inlineRev, coldStart, gitCtx, nil)
+}
+
+func (b *Builder) ReverifyUserPromptWithDeltaHints(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool, gitCtx *types.TrustedGitContext, deltaHintPaths []string) string {
 	var sb strings.Builder
 	if req.TriageOnly {
 		sb.WriteString("## Triage & Plan-Alignment Round (Pre-Code — No PASS Allowed)\n")
@@ -439,6 +443,20 @@ func (b *Builder) ReverifyUserPromptWithHarnessContext(orig types.StartAuditRequ
 	}
 	if len(artPaths) > 0 {
 		sb.WriteString(fmt.Sprintf("- **Artifact Paths on Disk**: %s\n", strings.Join(artPaths, ", ")))
+	}
+	if len(deltaHintPaths) > 0 {
+		const maxShown = 40
+		shown := deltaHintPaths
+		extra := 0
+		if len(shown) > maxShown {
+			extra = len(shown) - maxShown
+			shown = shown[:maxShown]
+		}
+		sb.WriteString(fmt.Sprintf("- **Incremental Changes Since Prior Round (Advisory — prioritize reviewing relevant code; unrelated files/lockfiles are NOT mandatory reads)**: %s", strings.Join(shown, ", ")))
+		if extra > 0 {
+			sb.WriteString(fmt.Sprintf(" (+%d more)", extra))
+		}
+		sb.WriteString("\n")
 	}
 	activeOpts := req.Options
 	if len(activeOpts) == 0 {

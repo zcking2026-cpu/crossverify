@@ -1810,8 +1810,9 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 		t.Fatalf("F-016 Round 2 want PASS after re-running m1 against V1, got resp=%+v m1=%d m2=%d err=%v", or2, m1Reqs.Load(), m2Reqs.Load(), err)
 	}
 
-	// 2. F-017: Committed HEAD advance deleting gone.go and adding other.go MUST persist inspection
-	// obligations across failed retries (even after LatestVerdict transitions from NEEDS_HOST_EVIDENCE to FAIL)!
+	// 2. F-017 (updated for aud_d252b0f4): Committed HEAD advance MUST still invalidate zero-read
+	// NEEDS_HOST_EVIDENCE continuation AND inject non-lockfile delta paths as an advisory prompt hint,
+	// WITHOUT hard-blocking PASS on unrelated branch files or lockfiles (e.g. pnpm-lock.yaml).
 	pRepo := t.TempDir()
 	runGitIn(pRepo, "init", "-b", "main")
 	runGitIn(pRepo, "config", "user.email", "t@e.com")
@@ -1825,7 +1826,23 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	runGitIn(pRepo, "commit", "-m", "c1")
 
 	var pCalls atomic.Int32
+	var sawDeltaHint atomic.Bool
+	var leakedLockfileHint atomic.Bool
 	pMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodyStr := string(body)
+		if idx := strings.Index(bodyStr, "Incremental Changes Since Prior Round"); idx >= 0 {
+			hintLine := bodyStr[idx:]
+			if end := strings.Index(hintLine, `\n`); end >= 0 {
+				hintLine = hintLine[:end]
+			}
+			if strings.Contains(hintLine, "other.go") && strings.Contains(hintLine, "gone.go") {
+				sawDeltaHint.Store(true)
+			}
+			if strings.Contains(hintLine, "pnpm-lock.yaml") {
+				leakedLockfileHint.Store(true)
+			}
+		}
 		n := pCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		switch n {
@@ -1846,7 +1863,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 				}}},
 			})
 		case 3:
-			// Round 2 (after C2 adds other.go and deletes gone.go): zero-read PASS attempt -> FAILS!
+			// Round 2 (after C2 adds other.go, pnpm-lock.yaml and deletes gone.go): zero-read PASS attempt -> STILL FAILS!
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
 					"role":    "assistant",
@@ -1854,38 +1871,18 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 				}}},
 			})
 		case 4:
-			// Round 3 (after Round 2 FAIL): reads ONLY unchanged app.go — deliberately omitting other.go AND gone.go!
+			// Round 3: reads relevant app.go (skipping pnpm-lock.yaml and unrelated branch files) -> PASS!
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
 					"role":       "assistant",
 					"tool_calls": []any{map[string]any{"id": "p4", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}}},
 				}}},
 			})
-		case 5:
-			// Round 3 attempts PASS without inspecting other.go or deleted gone.go -> MUST STILL FAIL!
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []any{map[string]any{"message": map[string]any{
-					"role":    "assistant",
-					"content": `{"verdict":"PASS","summary":"only read app.go","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
-				}}},
-			})
-		case 6:
-			// Round 4: inspects app.go, other.go, AND git_diff HEAD~1 showing deletion of gone.go!
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []any{map[string]any{"message": map[string]any{
-					"role": "assistant",
-					"tool_calls": []any{
-						map[string]any{"id": "p6a", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}},
-						map[string]any{"id": "p6b", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"other.go"}`}},
-						map[string]any{"id": "p6c", "type": "function", "function": map[string]any{"name": "git_diff", "arguments": `{"base":"HEAD~1"}`}},
-					},
-				}}},
-			})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"PASS","summary":"all inspected","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"other.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"},{"requirement":"r2","status":"IMPLEMENTED","evidence":"other.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+					"content": `{"verdict":"PASS","summary":"inspected relevant scope","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
 				}}},
 			})
 		}
@@ -1903,7 +1900,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 
 	pr1, err := svcP.StartAudit(context.Background(), types.StartAuditRequest{
 		WorkspacePath: pRepo,
-		Objective:     "Persist HEAD-change inspection obligations",
+		Objective:     "Advisory HEAD-change hints without lockfile/unrelated hard-block",
 		AuditType:     types.AuditCodeDelivery,
 		DeliveryMode:  types.DeliveryCommitted,
 		CallerFamily:  "google",
@@ -1912,11 +1909,12 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	if err != nil || pr1.Verdict != types.VerdictNeedsHostEvidence {
 		t.Fatalf("F-017 Round 1 want NEEDS_HOST_EVIDENCE, got resp=%+v err=%v", pr1, err)
 	}
-	// Commit C2 adding other.go AND deleting gone.go!
+	// Commit C2 adding other.go, pnpm-lock.yaml AND deleting gone.go!
 	_ = os.WriteFile(filepath.Join(pRepo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600)
-	runGitIn(pRepo, "add", "other.go")
+	_ = os.WriteFile(filepath.Join(pRepo, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.0'\n"), 0o600)
+	runGitIn(pRepo, "add", "other.go", "pnpm-lock.yaml")
 	runGitIn(pRepo, "rm", "gone.go")
-	runGitIn(pRepo, "commit", "-m", "c2 add other and delete gone")
+	runGitIn(pRepo, "commit", "-m", "c2 add other, pnpm-lock.yaml and delete gone")
 
 	pr2, err := svcP.Reverify(context.Background(), types.ReverifyRequest{
 		AuditID:            pr1.AuditID,
@@ -1925,25 +1923,22 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 		WaitSeconds:        &wait,
 	}, nil)
 	if err != nil || pr2.Verdict != types.VerdictFail {
-		t.Fatalf("F-017 Round 2 want FAIL, got resp=%+v err=%v", pr2, err)
+		t.Fatalf("F-017 Round 2 zero-read after HEAD advance must still FAIL, got resp=%+v err=%v", pr2, err)
+	}
+	if !sawDeltaHint.Load() {
+		t.Fatalf("expected ReverifyUserPrompt to include advisory delta hint for other.go and gone.go")
+	}
+	if leakedLockfileHint.Load() {
+		t.Fatalf("expected pnpm-lock.yaml to be filtered out of advisory delta hint")
 	}
 	pr3, err := svcP.Reverify(context.Background(), types.ReverifyRequest{
 		AuditID:            pr1.AuditID,
-		AuthorResponse:     "read only app.go",
+		AuthorResponse:     "read relevant app.go (skip pnpm-lock.yaml and unrelated files)",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 		WaitSeconds:        &wait,
 	}, nil)
-	if err != nil || pr3.Verdict != types.VerdictFail {
-		t.Fatalf("F-017 Round 3 omitting persisted other.go/gone.go obligations MUST STILL FAIL, got resp=%+v err=%v", pr3, err)
-	}
-	pr4, err := svcP.Reverify(context.Background(), types.ReverifyRequest{
-		AuditID:            pr1.AuditID,
-		AuthorResponse:     "inspected other.go and gone.go deletion",
-		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
-		WaitSeconds:        &wait,
-	}, nil)
-	if err != nil || pr4.Verdict != types.VerdictPass {
-		t.Fatalf("F-017 Round 4 after inspecting other.go and gone.go deletion should PASS, got resp=%+v err=%v", pr4, err)
+	if err != nil || pr3.Verdict != types.VerdictPass {
+		t.Fatalf("F-017 Round 3 reading relevant app.go should PASS without forcing reads of pnpm-lock.yaml/other.go/gone.go, got resp=%+v err=%v", pr3, err)
 	}
 
 	// 3. F-020: Rejected pre-commit edit-then-revert round MUST roll back prior unresolved HIGH finding
@@ -2051,18 +2046,18 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 		t.Fatalf("F-020 Round 3 omitting rolled-back F-001 MUST FAIL with F-001 restored OPEN, got resp=%+v err=%v", rb3, err)
 	}
 
-	// 4. F-017b: Multi-commit intervening deletion (C2 deletes old.go, C3 adds other.go so HEAD~1..HEAD omits old.go)
-	// PLUS a subsequent HEAD advance (C4 adds third.go) AFTER a FAIL round MUST ALL be required!
+	// 4. F-017b (updated for aud_d252b0f4): Multi-commit HEAD advances with explicit plan_path:
+	//    - Unchanged plan_path is NOT forced to be re-read on Round 2, while modified plan_path IS required;
+	//    - Unrelated branch files (apps/server/tsconfig.json, pnpm-lock.yaml, old.go) do NOT hard-block PASS!
 	mcRepo := t.TempDir()
 	runGitIn(mcRepo, "init", "-b", "main")
 	runGitIn(mcRepo, "config", "user.email", "t@e.com")
 	runGitIn(mcRepo, "config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(mcRepo, "PLAN.md"), []byte("# Plan v1\n"), 0o600)
 	_ = os.WriteFile(filepath.Join(mcRepo, "app.go"), []byte("package app\nfunc A() {}\n"), 0o600)
 	_ = os.WriteFile(filepath.Join(mcRepo, "old.go"), []byte("package app\nfunc Old() {}\n"), 0o600)
 	runGitIn(mcRepo, "add", ".")
 	runGitIn(mcRepo, "commit", "-m", "c1")
-	c1Out, _ := exec.Command("git", "-C", mcRepo, "rev-parse", "HEAD").CombinedOutput()
-	c1SHA := strings.TrimSpace(string(c1Out))
 
 	var mcCalls atomic.Int32
 	mcMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2070,64 +2065,46 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 		w.Header().Set("Content-Type", "application/json")
 		switch n {
 		case 1:
+			// Round 1: reads PLAN.md and app.go
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
-					"role":       "assistant",
-					"tool_calls": []any{map[string]any{"id": "mc1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}}},
+					"role": "assistant",
+					"tool_calls": []any{
+						map[string]any{"id": "mc1a", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"PLAN.md"}`}},
+						map[string]any{"id": "mc1b", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}},
+					},
 				}}},
 			})
 		case 2:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"NEEDS_HOST_EVIDENCE","summary":"need test","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":["go test ./..."]},"stage3_security_invariants":{},"findings":[]}`,
+					"content": `{"verdict":"FAIL","summary":"need fix","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"PARTIAL","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"app.go:1","summary":"fix"}]}`,
 				}}},
 			})
 		case 3:
-			// Round 2 (at C3 after C2 deleted old.go and C3 added other.go): reads app.go & other.go, omits old.go deletion -> FAIL!
+			// Round 2 (after C2 edits PLAN.md AND adds pnpm-lock.yaml + tsconfig.json): reads ONLY app.go (omits modified PLAN.md) -> FAIL!
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
-					"role": "assistant",
-					"tool_calls": []any{
-						map[string]any{"id": "mc3a", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}},
-						map[string]any{"id": "mc3b", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"other.go"}`}},
-					},
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "mc3", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}}},
 				}}},
 			})
 		case 4:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"PASS","summary":"missed old.go deletion","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"other.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+					"content": `{"verdict":"PASS","summary":"fixed","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"app.go:1","summary":"fixed"}]}`,
 				}}},
 			})
 		case 5:
-			// Round 3 (after Round 2 FAIL AND C4 added third.go): inspects app.go and git_diff(c1SHA) covering old.go deletion,
-			// but omits third.go added in C4 -> MUST STILL FAIL!
+			// Round 3: reads modified PLAN.md + app.go (still skipping pnpm-lock.yaml + tsconfig.json!) -> PASS!
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
 					"role": "assistant",
 					"tool_calls": []any{
-						map[string]any{"id": "mc5a", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}},
-						map[string]any{"id": "mc5b", "type": "function", "function": map[string]any{"name": "git_diff", "arguments": `{"base":"` + c1SHA + `","paths":["old.go"]}`}},
-					},
-				}}},
-			})
-		case 6:
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []any{map[string]any{"message": map[string]any{
-					"role":    "assistant",
-					"content": `{"verdict":"PASS","summary":"missed third.go","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
-				}}},
-			})
-		case 7:
-			// Round 4: inspects app.go + third.go -> PASS!
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []any{map[string]any{"message": map[string]any{
-					"role": "assistant",
-					"tool_calls": []any{
-						map[string]any{"id": "mc7a", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}},
-						map[string]any{"id": "mc7b", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"third.go"}`}},
+						map[string]any{"id": "mc5a", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"PLAN.md"}`}},
+						map[string]any{"id": "mc5b", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}},
 					},
 				}}},
 			})
@@ -2135,7 +2112,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{"message": map[string]any{
 					"role":    "assistant",
-					"content": `{"verdict":"PASS","summary":"all covered","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"third.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+					"content": `{"verdict":"PASS","summary":"plan and app verified","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"r","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"app.go:1","summary":"fixed"}]}`,
 				}}},
 			})
 		}
@@ -2152,54 +2129,44 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	svcMC := New(cfgMC, storeMC, regMC, pb)
 
 	mc1, err := svcMC.StartAudit(context.Background(), types.StartAuditRequest{
-		WorkspacePath: mcRepo,
-		Objective:     "Multi-commit deletion and post-FAIL HEAD advance",
-		AuditType:     types.AuditCodeDelivery,
-		DeliveryMode:  types.DeliveryCommitted,
-		CallerFamily:  "google",
-		WaitSeconds:   &wait,
+		WorkspacePath:      mcRepo,
+		Objective:          "Explicit plan_path required when modified; lockfile/tsconfig never hard-block",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryCommitted,
+		PlanPath:           "PLAN.md",
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        &wait,
 	}, "", nil)
-	if err != nil || mc1.Verdict != types.VerdictNeedsHostEvidence {
-		t.Fatalf("F-017b Round 1 want NEEDS_HOST_EVIDENCE, got resp=%+v err=%v", mc1, err)
+	if err != nil || mc1.Verdict != types.VerdictFail {
+		t.Fatalf("F-017b Round 1 want FAIL, got resp=%+v err=%v", mc1, err)
 	}
-	// C2 deletes old.go; C3 adds other.go (default HEAD~1..HEAD omits old.go!).
+	// Advance HEAD modifying PLAN.md AND adding pnpm-lock.yaml + apps/server/tsconfig.json + deleting old.go!
+	_ = os.WriteFile(filepath.Join(mcRepo, "PLAN.md"), []byte("# Plan v2\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(mcRepo, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.0'\n"), 0o600)
+	_ = os.MkdirAll(filepath.Join(mcRepo, "apps", "server"), 0o755)
+	_ = os.WriteFile(filepath.Join(mcRepo, "apps", "server", "tsconfig.json"), []byte("{}\n"), 0o600)
 	runGitIn(mcRepo, "rm", "old.go")
-	runGitIn(mcRepo, "commit", "-m", "c2 delete old.go")
-	_ = os.WriteFile(filepath.Join(mcRepo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600)
-	runGitIn(mcRepo, "add", "other.go")
-	runGitIn(mcRepo, "commit", "-m", "c3 add other.go")
+	runGitIn(mcRepo, "add", "PLAN.md", "pnpm-lock.yaml", "apps/server/tsconfig.json")
+	runGitIn(mcRepo, "commit", "-m", "c2 update plan and unrelated lockfile/tsconfig")
 
 	mc2, err := svcMC.Reverify(context.Background(), types.ReverifyRequest{
 		AuditID:            mc1.AuditID,
-		AuthorResponse:     "tests ok",
+		AuthorResponse:     "omitted modified PLAN.md",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 		WaitSeconds:        &wait,
 	}, nil)
 	if err != nil || mc2.Verdict != types.VerdictFail {
-		t.Fatalf("F-017b Round 2 omitting earlier-commit deletion old.go MUST FAIL, got resp=%+v err=%v", mc2, err)
+		t.Fatalf("F-017b Round 2 omitting modified explicit plan_path PLAN.md MUST FAIL, got resp=%+v err=%v", mc2, err)
 	}
-	// Advance HEAD AGAIN (C4 adds third.go) after Round 2 FAIL!
-	_ = os.WriteFile(filepath.Join(mcRepo, "third.go"), []byte("package app\nfunc Third() {}\n"), 0o600)
-	runGitIn(mcRepo, "add", "third.go")
-	runGitIn(mcRepo, "commit", "-m", "c4 add third.go")
-
 	mc3, err := svcMC.Reverify(context.Background(), types.ReverifyRequest{
 		AuditID:            mc1.AuditID,
-		AuthorResponse:     "checked old.go deletion only",
+		AuthorResponse:     "inspected PLAN.md and app.go (skipping lockfile/tsconfig)",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 		WaitSeconds:        &wait,
 	}, nil)
-	if err != nil || mc3.Verdict != types.VerdictFail {
-		t.Fatalf("F-017b Round 3 omitting post-FAIL HEAD advance third.go MUST FAIL, got resp=%+v err=%v", mc3, err)
-	}
-	mc4, err := svcMC.Reverify(context.Background(), types.ReverifyRequest{
-		AuditID:            mc1.AuditID,
-		AuthorResponse:     "checked third.go too",
-		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
-		WaitSeconds:        &wait,
-	}, nil)
-	if err != nil || mc4.Verdict != types.VerdictPass {
-		t.Fatalf("F-017b Round 4 after inspecting third.go should PASS, got resp=%+v err=%v", mc4, err)
+	if err != nil || mc3.Verdict != types.VerdictPass {
+		t.Fatalf("F-017b Round 3 inspecting modified PLAN.md + app.go should PASS without reading pnpm-lock.yaml/tsconfig.json, got resp=%+v err=%v", mc3, err)
 	}
 }
 
