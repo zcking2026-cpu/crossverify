@@ -406,6 +406,16 @@ func reconcileFailedVerifyCmds(
 
 	updated = updateFailedVerifyCmds(base, observed, hostOutputs, trusted)
 	for _, bf := range midRoundBackfilled {
+		failedThisRound := false
+		for _, obs := range observed {
+			if sameCmdIdentity(bf, obs) && isFailedCmdResult(obs) {
+				failedThisRound = true
+				break
+			}
+		}
+		if failedThisRound {
+			continue
+		}
 		for _, rem := range updated {
 			if sameCmdIdentity(bf, rem) {
 				unclearedMidRound = append(unclearedMidRound, rem)

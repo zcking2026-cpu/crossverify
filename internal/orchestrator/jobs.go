@@ -142,15 +142,18 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 
 	s.mu.Lock()
 	job, running = s.active[auditID]
-	failedSave := s.failedSaves[auditID]
+	failedSave, hasFailedSave := s.failedSaves[auditID]
 	s.mu.Unlock()
-	if !running && failedSave != nil {
-		return nil, fmt.Errorf("persist audit %s: %w", auditID, failedSave)
-	}
 
 	sess, err := s.store.Load(auditID)
 	if err != nil {
 		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
+	}
+	if !running && hasFailedSave && failedSave.err != nil {
+		if matchesFailedSave(failedSave, hasFailedSave, sess) {
+			return nil, fmt.Errorf("persist audit %s: %w", auditID, failedSave.err)
+		}
+		s.clearFailedSaveIfAttempt(auditID, failedSave.attemptID)
 	}
 
 	// Durably finalize any dead-owner interrupted attempt detected on load (surfacing save failures).

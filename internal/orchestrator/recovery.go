@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"crossverify/internal/session"
@@ -58,7 +59,7 @@ func rollbackRejectedSnapshot(res *types.RoundResult, verdict *types.Verdict, pr
 	return consumedFlip
 }
 
-func (s *Service) recordSaveErr(job *activeJob, auditID string, saveErr error) {
+func (s *Service) recordSaveErr(job *activeJob, auditID, attemptID string, saveErr error) {
 	if saveErr != nil {
 		if job != nil {
 			job.mu.Lock()
@@ -66,7 +67,7 @@ func (s *Service) recordSaveErr(job *activeJob, auditID string, saveErr error) {
 			job.mu.Unlock()
 		}
 		s.mu.Lock()
-		s.failedSaves[auditID] = saveErr
+		s.failedSaves[auditID] = failedSaveState{attemptID: attemptID, err: saveErr}
 		s.mu.Unlock()
 		return
 	}
@@ -77,6 +78,24 @@ func (s *Service) clearFailedSave(auditID string) {
 	s.mu.Lock()
 	delete(s.failedSaves, auditID)
 	s.mu.Unlock()
+}
+
+func (s *Service) clearFailedSaveIfAttempt(auditID, attemptID string) {
+	s.mu.Lock()
+	if fs, ok := s.failedSaves[auditID]; ok && (attemptID == "" || fs.attemptID == attemptID) {
+		delete(s.failedSaves, auditID)
+	}
+	s.mu.Unlock()
+}
+
+func matchesFailedSave(fs failedSaveState, hasFS bool, sess *types.Session) bool {
+	if !hasFS || fs.err == nil || sess == nil {
+		return false
+	}
+	if sess.Status != types.JobRunning || sess.OwnerPID != os.Getpid() {
+		return false
+	}
+	return fs.attemptID == "" || (sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == fs.attemptID)
 }
 
 func (s *Service) finalizeInterruptedAudit(auditID string) (*types.Session, error) {
@@ -108,7 +127,9 @@ func (s *Service) finalizeInterruptedAudit(auditID string) (*types.Session, erro
 
 // backfillLateWorker reconciles a late worker whose attempt was already finalized on disk
 // (e.g. Cancel timeout or interrupted recovery) by backfilling empty-usage cancelled telemetry once
-// and merging any newly failed verifier commands without erasing newer failures.
+// and merging any newly failed verifier commands without erasing newer failures. If a late failure
+// lands on an already-completed PASS session, it invalidates automated PASS authorization so the
+// replacement cannot remain authorizing over an uncleared failed verifier command.
 func backfillLateWorker(persisted *types.Session, results []modelExecResult, roundTel types.RoundTelemetry, attemptID string, now time.Time) bool {
 	updatedLate := false
 	for i := range persisted.AttemptLog {
@@ -117,12 +138,16 @@ func backfillLateWorker(persisted *types.Session, results []modelExecResult, rou
 			rec.Telemetry = roundTel
 			rec.CompletedAt = now
 			persisted.CumulativeUsage.Add(roundTel.TotalUsage)
-			telCopy := roundTel
-			persisted.LatestTelemetry = &telCopy
+			if persisted.LatestTelemetry == nil {
+				telCopy := roundTel
+				persisted.LatestTelemetry = &telCopy
+			}
 			updatedLate = true
 			break
 		}
 	}
+	wasCompletedPass := persisted.Status == types.JobCompleted && (persisted.LatestVerdict == types.VerdictPass || persisted.PassBinding != nil)
+	const gateNote = "Rule 2: a late attempt recorded an uncleared failed verifier command and invalidated automated PASS"
 	for _, r := range results {
 		st := persisted.Reviewers[r.alias]
 		if st == nil || len(r.outcome.ExecutedCmds) == 0 {
@@ -133,6 +158,41 @@ func backfillLateWorker(persisted *types.Session, results []modelExecResult, rou
 			st.FailedVerifyCmds = merged
 			st.FailedVerifyCmdsTracked = true
 			updatedLate = true
+			if wasCompletedPass {
+				st.LatestVerdict = types.VerdictFail
+				if st.LatestResult != nil {
+					st.LatestResult.Verdict = types.VerdictFail
+					st.LatestResult.GateNotes = append(st.LatestResult.GateNotes, gateNote)
+				}
+				if persisted.LatestSingle != nil {
+					persisted.LatestSingle.Verdict = types.VerdictFail
+					if persisted.LatestSingle != st.LatestResult {
+						persisted.LatestSingle.GateNotes = append(persisted.LatestSingle.GateNotes, gateNote)
+					}
+				}
+				if persisted.LatestReport != nil {
+					persisted.LatestReport.AggregateVerdict = types.VerdictFail
+					if persisted.LatestReport.PerModelVerdicts != nil {
+						persisted.LatestReport.PerModelVerdicts[r.alias] = types.VerdictFail
+					}
+					if mr := persisted.LatestReport.PerModelResults[r.alias]; mr != nil && mr != st.LatestResult {
+						mr.Verdict = types.VerdictFail
+						mr.GateNotes = append(mr.GateNotes, gateNote)
+					}
+				}
+				persisted.LatestVerdict = types.VerdictFail
+				persisted.PassBinding = nil
+				persisted.VerifiedDeletedFiles = nil
+				persisted.VerifiedDeletedFilesTracked = false
+				persisted.VerifiedHeadSHA = ""
+				persisted.VerifiedTreeSHA = ""
+				persisted.VerifiedFileHashes = nil
+				persisted.VerifiedStagedFileHashes = nil
+				persisted.VerifiedFileHashesTracked = false
+				persisted.VerifiedGitUnavailable = false
+				persisted.Progress.Activity = fmt.Sprintf("completed with verdict %s (invalidated by late failed verifier command)", types.VerdictFail)
+				persisted.Progress.UpdatedAt = now
+			}
 		}
 	}
 	if updatedLate {

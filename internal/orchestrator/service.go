@@ -17,6 +17,11 @@ import (
 	"crossverify/internal/types"
 )
 
+type failedSaveState struct {
+	attemptID string
+	err       error
+}
+
 type Service struct {
 	cfg     *config.Config
 	store   *session.Store
@@ -31,7 +36,7 @@ type Service struct {
 	mu          sync.Mutex
 	auditLocks  map[string]*sync.Mutex
 	active      map[string]*activeJob
-	failedSaves map[string]error
+	failedSaves map[string]failedSaveState
 }
 
 func New(cfg *config.Config, store *session.Store, engines *engine.Registry, promptBuilder *prompts.Builder) *Service {
@@ -48,7 +53,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		prompts:     promptBuilder,
 		auditLocks:  map[string]*sync.Mutex{},
 		active:      map[string]*activeJob{},
-		failedSaves: map[string]error{},
+		failedSaves: map[string]failedSaveState{},
 	}
 }
 
@@ -274,7 +279,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		prepCancel()
 		return nil, fmt.Errorf("audit %s is currently running; wait for completion or cancel before reverifying", req.AuditID)
 	}
-	hadFailedSave := s.failedSaves[req.AuditID] != nil
+	failedSave, hasFailedSave := s.failedSaves[req.AuditID]
 	s.active[req.AuditID] = placeholder
 	s.mu.Unlock()
 
@@ -360,7 +365,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		return nil, fmt.Errorf("load audit %s: %w", req.AuditID, err)
 	}
 	if sess.Status == types.JobRunning {
-		if !(hadFailedSave && sess.OwnerPID == os.Getpid()) {
+		if !matchesFailedSave(failedSave, hasFailedSave, sess) {
 			return nil, fmt.Errorf("audit %s is currently running in another process (pid %d)", req.AuditID, sess.OwnerPID)
 		}
 	}
@@ -402,11 +407,11 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 			if placeholder.isCancelled() || prepCtx.Err() != nil {
 				return errPreLaunchCancelled
 			}
-			if diskSess.Status == types.JobRunning && !(hadFailedSave && diskSess.OwnerPID == os.Getpid()) {
+			if diskSess.Status == types.JobRunning && !matchesFailedSave(failedSave, hasFailedSave, diskSess) {
 				return fmt.Errorf("audit %s is currently running in another process (pid %d)", req.AuditID, diskSess.OwnerPID)
 			}
 			priorStatus = diskSess.Status
-			if hadFailedSave && diskSess.Status == types.JobRunning && diskSess.OwnerPID == os.Getpid() {
+			if matchesFailedSave(failedSave, hasFailedSave, diskSess) {
 				priorStatus = types.JobInterrupted
 			}
 			if diskSess.ActiveAttempt != nil {
@@ -488,6 +493,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		if errors.Is(preLaunchErr, errPreLaunchCancelled) {
 			return abortPreLaunchCancel(attemptID, attemptStart)
 		}
+		s.recordSaveErr(placeholder, claimSess.AuditID, attemptID, preLaunchErr)
 		return nil, preLaunchErr
 	}
 	s.clearFailedSave(launchSess.AuditID)
@@ -583,18 +589,18 @@ func (s *Service) Cancel(auditID string) (*types.AuditResponse, error) {
 
 	s.mu.Lock()
 	curActive := s.active[auditID]
-	stillActive := running && job != nil && curActive == job
 	nowLocalRunning := curActive != nil
 	s.mu.Unlock()
 
 	var snapshot *types.Session
 	var finalized bool
+	var finalizedAttemptID string
 	updated, txErr := s.store.UpdateTx(auditID, func(sess *types.Session, tx *session.StoreTx) error {
 		shouldFinalize := false
 		if running && job != nil {
-			if stillActive {
-				shouldFinalize = !(targetAttemptID == "" && sess.ActiveAttempt != nil && sess.OwnerPID != os.Getpid())
-			} else if sess.Status == types.JobRunning && sess.ActiveAttempt != nil && targetAttemptID != "" && sess.ActiveAttempt.AttemptID == targetAttemptID {
+			// Unclaimed local placeholder affects only local prep; claimed local attempts may finalize
+			// on disk ONLY when disk still holds that exact targetAttemptID as JobRunning.
+			if targetAttemptID != "" && sess.Status == types.JobRunning && sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == targetAttemptID {
 				shouldFinalize = true
 			}
 		} else if !nowLocalRunning && (sess.Status == types.JobRunning || sess.Status == types.JobInterrupted) {
@@ -621,6 +627,7 @@ func (s *Service) Cancel(auditID string) (*types.AuditResponse, error) {
 		sess.LastError = "cancelled by user"
 		sess.UpdatedAt = now
 		if sess.ActiveAttempt != nil {
+			finalizedAttemptID = sess.ActiveAttempt.AttemptID
 			finalizeAttempt(sess, sess.ActiveAttempt.AttemptID, sess.ActiveAttempt.StartedAt, now, string(types.JobCancelled), 0, sess.LastError, types.RoundTelemetry{
 				DurationMs: now.Sub(sess.ActiveAttempt.StartedAt).Milliseconds(),
 			})
@@ -642,7 +649,7 @@ func (s *Service) Cancel(auditID string) (*types.AuditResponse, error) {
 		return nil, fmt.Errorf("cancel audit %s: %w", auditID, txErr)
 	}
 	if finalized {
-		s.clearFailedSave(auditID)
+		s.clearFailedSaveIfAttempt(auditID, finalizedAttemptID)
 	}
 	return buildAuditResponse(updated), nil
 }

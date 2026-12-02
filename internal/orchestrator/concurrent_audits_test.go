@@ -1209,3 +1209,714 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 		t.Fatalf("expected new v2 PassBinding after substantive PASS, got %+v", afterPass.PassBinding)
 	}
 }
+
+func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testing.T) {
+	pb := prompts.NewBuilder("")
+
+	// (a) Unclaimed placeholder (attemptID == "") must affect ONLY local prep and never
+	// cancel or write a cancel marker against an active attempt on disk.
+	t.Run("unclaimed_placeholder_never_touches_disk_attempt", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, _ := session.NewStore(sessionsDir)
+		svc := New(testConfig(), store, engine.NewRegistry(), pb)
+		svc.cancelWaitTimeout = 20 * time.Millisecond
+
+		const auditID = "aud_cancel_unclaimed_ph"
+		now := time.Now().UTC()
+		if err := store.Save(&types.Session{
+			SchemaVersion: types.CurrentSessionSchemaVersion,
+			AuditID:       auditID,
+			Status:        types.JobRunning,
+			OwnerPID:      os.Getpid(),
+			AuditType:     types.AuditCodeDelivery,
+			WorkspacePath: t.TempDir(),
+			ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_disk_newer", StartedAt: now},
+			Reviewers:     map[string]*types.ReviewerState{},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		localCancelled := false
+		ph := &activeJob{
+			attemptID: "",
+			done:      make(chan struct{}),
+			cancel: func() {
+				localCancelled = true
+			},
+		}
+		defer close(ph.done)
+		svc.mu.Lock()
+		svc.active[auditID] = ph
+		svc.mu.Unlock()
+
+		resp, err := svc.Cancel(auditID)
+		if err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		if !localCancelled {
+			t.Fatalf("expected local placeholder cancel callback to be invoked")
+		}
+		if resp.Status != types.JobRunning {
+			t.Fatalf("unclaimed placeholder Cancel must NOT finalize disk attempt, got status=%s", resp.Status)
+		}
+		after, err := store.Load(auditID)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if after.Status != types.JobRunning || after.ActiveAttempt == nil || after.ActiveAttempt.AttemptID != "att_disk_newer" {
+			t.Fatalf("disk attempt att_disk_newer must remain untouched, got status=%s active=%+v", after.Status, after.ActiveAttempt)
+		}
+		if store.IsCancelRequestedForAttempt(auditID, "att_disk_newer") {
+			t.Fatalf("unclaimed placeholder Cancel must NOT write cancel marker for att_disk_newer")
+		}
+	})
+
+	// (b) Stale local attempt A still in s.active when disk already owns newer Attempt B
+	// must NOT finalize Attempt B or write Attempt B's cancel marker.
+	t.Run("stale_local_attempt_does_not_clobber_newer_disk_attempt", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, _ := session.NewStore(sessionsDir)
+		svc := New(testConfig(), store, engine.NewRegistry(), pb)
+		svc.cancelWaitTimeout = 20 * time.Millisecond
+
+		const auditID = "aud_cancel_stale_local"
+		now := time.Now().UTC()
+		if err := store.Save(&types.Session{
+			SchemaVersion: types.CurrentSessionSchemaVersion,
+			AuditID:       auditID,
+			Status:        types.JobRunning,
+			OwnerPID:      os.Getpid(),
+			AuditType:     types.AuditCodeDelivery,
+			WorkspacePath: t.TempDir(),
+			ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_newer_b", StartedAt: now},
+			Reviewers:     map[string]*types.ReviewerState{},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		staleJob := &activeJob{
+			attemptID: "att_stale_a",
+			done:      make(chan struct{}),
+			cancel:    func() {},
+		}
+		defer close(staleJob.done)
+		svc.mu.Lock()
+		svc.active[auditID] = staleJob
+		svc.mu.Unlock()
+
+		resp, err := svc.Cancel(auditID)
+		if err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		if resp.Status != types.JobRunning {
+			t.Fatalf("stale local Cancel(att_stale_a) must NOT finalize newer att_newer_b on disk, got status=%s", resp.Status)
+		}
+		after, err := store.Load(auditID)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if after.Status != types.JobRunning || after.ActiveAttempt == nil || after.ActiveAttempt.AttemptID != "att_newer_b" {
+			t.Fatalf("newer att_newer_b must stay running untouched, got status=%s active=%+v", after.Status, after.ActiveAttempt)
+		}
+		if store.IsCancelRequestedForAttempt(auditID, "att_newer_b") {
+			t.Fatalf("stale Cancel(att_stale_a) must NOT write cancel marker matching att_newer_b")
+		}
+	})
+}
+
+func TestMultiModelFailingOnlyBackfilledReusedReviewerWithholdsPass(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Hello() {}\n"})
+	normWS, _ := config.NormalizeWorkspacePath(ws)
+
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	appSHA, err := sb.HashWorkspaceFile("app.go")
+	if err != nil {
+		t.Fatalf("HashWorkspaceFile: %v", err)
+	}
+
+	cfg := testConfig()
+	cfg.Projects[normWS] = config.ProjectConfig{
+		VerifyCommands: map[string]types.VerifyCommand{
+			"cmd_r1_late_fail": {Cmd: []string{"go", "vet", "./..."}},
+		},
+	}
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	r2Started := make(chan struct{})
+	releaseR2 := make(chan struct{})
+	var round atomic.Int32
+	round.Store(1)
+
+	fe := &fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if round.Load() == 1 {
+				if req.Target.Alias == "claude-opus" {
+					res := &types.RoundResult{
+						Verdict: types.VerdictPass,
+						Summary: "r1 claude pass",
+						DerivedInvariants: []types.DerivedInvariant{
+							{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+						},
+						Stage1PlanChecks: []types.Stage1Check{
+							{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+						},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					}
+					return engine.RoundOutcome{
+						Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+						UsedModel:         req.Target,
+						InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
+					}, nil
+				}
+				res := &types.RoundResult{
+					Verdict:  types.VerdictFail,
+					Summary:  "r1 codex fail",
+					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				}
+				return engine.RoundOutcome{
+					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+					UsedModel: req.Target,
+				}, nil
+			}
+
+			// Round 2 (failing_only): only codex-gpt should run. Pause mid-round so late failure can backfill onto claude-opus!
+			close(r2Started)
+			<-releaseR2
+			res := &types.RoundResult{
+				Verdict: types.VerdictPass,
+				Summary: "r2 codex pass",
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+			}
+			return engine.RoundOutcome{
+				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+				UsedModel:         req.Target,
+				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
+			}, nil
+		},
+	}
+	reg := engine.NewRegistry()
+	reg.Register(fe)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      ws,
+		Objective:          "F-002 failing_only reused reviewer failure backfill",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		ReviewerCount:      2,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 FAIL expected, got resp=%+v err=%v", r1, err)
+	}
+
+	round.Store(2)
+	type revRes struct {
+		resp *types.AuditResponse
+		err  error
+	}
+	r2Ch := make(chan revRes, 1)
+	go func() {
+		resp, rerr := svc.Reverify(context.Background(), types.ReverifyRequest{
+			AuditID:            r1.AuditID,
+			AuthorResponse:     "codex fixed",
+			ReverifyScope:      types.ScopeFailingOnly,
+			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+			WaitSeconds:        intPtr(10),
+		}, nil)
+		r2Ch <- revRes{resp: resp, err: rerr}
+	}()
+
+	<-r2Started
+	// Mid-round: backfill an uncleared failed verifier command onto cached/reused claude-opus!
+	if _, uerr := store.UpdateTx(r1.AuditID, func(s *types.Session, _ *session.StoreTx) error {
+		st := s.Reviewers["claude-opus"]
+		st.FailedVerifyCmds = []types.ExecutedCommandResult{
+			{CommandID: "cmd_r1_late_fail", Command: []string{"go", "vet", "./..."}, Status: "executed", ExitCode: 1, Output: "vet failed"},
+		}
+		st.FailedVerifyCmdsTracked = true
+		return nil
+	}); uerr != nil {
+		close(releaseR2)
+		t.Fatalf("backfill claude-opus failure: %v", uerr)
+	}
+	close(releaseR2)
+
+	got := <-r2Ch
+	if got.err != nil {
+		t.Fatalf("Round 2 error: %v", got.err)
+	}
+	if fe.CallCount("claude-opus") != 1 {
+		t.Fatalf("expected claude-opus to be reused (1 call total), got %d", fe.CallCount("claude-opus"))
+	}
+	if got.resp.Verdict == types.VerdictPass {
+		t.Fatalf("F-002: aggregate verdict MUST NOT be PASS when reused reviewer has uncleared backfilled failure, got %+v", got.resp)
+	}
+	finalSess, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load finalSess: %v", err)
+	}
+	if finalSess.PassBinding != nil {
+		t.Fatalf("F-002: PassBinding MUST be nil when reused reviewer has uncleared failure, got %+v", finalSess.PassBinding)
+	}
+	r1State := finalSess.Reviewers["claude-opus"]
+	if r1State == nil || len(r1State.FailedVerifyCmds) != 1 || r1State.FailedVerifyCmds[0].CommandID != "cmd_r1_late_fail" {
+		t.Fatalf("expected claude-opus FailedVerifyCmds to preserve cmd_r1_late_fail, got %+v", r1State)
+	}
+	if r1State.LatestResult == nil || !strings.Contains(strings.Join(r1State.LatestResult.GateNotes, "\n"), "cmd_r1_late_fail") {
+		t.Fatalf("expected Rule 2 GateNote on claude-opus for cmd_r1_late_fail, got %+v", r1State.LatestResult)
+	}
+}
+
+func TestLegacyUntrackedSessionCurrentRoundFailedCmdNoSpuriousLateGateNote(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
+	normWS, _ := config.NormalizeWorkspacePath(ws)
+
+	cfg := testConfig()
+	cfg.Projects[normWS] = config.ProjectConfig{
+		VerifyCommands: map[string]types.VerifyCommand{
+			"test": {Cmd: []string{"go", "test", "./..."}},
+		},
+	}
+
+	store, _ := session.NewStore(t.TempDir())
+	const auditID = "aud_legacy_untracked_fail"
+	now := time.Now().UTC().Add(-1 * time.Minute)
+	if err := store.Save(&types.Session{
+		SchemaVersion:    1,
+		AuditID:          auditID,
+		Status:           types.JobCompleted,
+		OwnerPID:         os.Getpid(),
+		HostFamily:       "google",
+		AuditType:        types.AuditCodeDelivery,
+		DeliveryMode:     types.DeliveryPreCommit,
+		WorkspacePath:    normWS,
+		Request:          types.StartAuditRequest{WorkspacePath: ws, Objective: "legacy untracked cmd fail", AuditType: types.AuditCodeDelivery, CallerFamily: "google"},
+		TotalRounds:      1,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		LatestVerdict:    types.VerdictFail,
+		ReviewerOrder:    []string{"claude-opus"},
+		Reviewers: map[string]*types.ReviewerState{
+			"claude-opus": {
+				Model:                   cfg.Models[0],
+				LatestVerdict:           types.VerdictFail,
+				LatestResult:            &types.RoundResult{Verdict: types.VerdictFail, Summary: "r1 fail"},
+				FailedVerifyCmds:        nil,
+				FailedVerifyCmdsTracked: false,
+			},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("Save seeded session: %v", err)
+	}
+
+	fe := &fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			execCmds := []types.ExecutedCommandResult{
+				{CommandID: "test", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 1, Output: "FAIL"},
+			}
+			res := &types.RoundResult{
+				Verdict: types.VerdictFail,
+				Summary: "current round failed test",
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus: "SOLID",
+					CommandsRun:         execCmds,
+				},
+				GateNotes: []string{`Rule 2: verifier command "test" failed (status=executed exit=1)`},
+			}
+			return engine.RoundOutcome{
+				Eval:         gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+				UsedModel:    req.Target,
+				ExecutedCmds: execCmds,
+			}, nil
+		},
+	}
+	reg := engine.NewRegistry()
+	reg.Register(fe)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	resp, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:        auditID,
+		AuthorResponse: "run test",
+		WaitSeconds:    intPtr(5),
+	}, nil)
+	if err != nil || resp.Verdict != types.VerdictFail {
+		t.Fatalf("Reverify FAIL expected, got resp=%+v err=%v", resp, err)
+	}
+	loaded, err := store.Load(auditID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	st := loaded.Reviewers["claude-opus"]
+	if st == nil || !st.FailedVerifyCmdsTracked || len(st.FailedVerifyCmds) != 1 || st.FailedVerifyCmds[0].CommandID != "test" {
+		t.Fatalf("expected FailedVerifyCmds=[test] tracked, got %+v", st)
+	}
+	notes := strings.Join(st.LatestResult.GateNotes, "\n")
+	if strings.Contains(notes, "concurrent/late attempt") {
+		t.Fatalf("must NOT emit spurious concurrent/late attempt GateNote for current round's own failed command, got notes=%q", notes)
+	}
+}
+
+func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
+	normWS, _ := config.NormalizeWorkspacePath(ws)
+
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	appSHA, err := sb.HashWorkspaceFile("app.go")
+	if err != nil {
+		t.Fatalf("HashWorkspaceFile: %v", err)
+	}
+
+	cfg := testConfig()
+	cfg.Projects[normWS] = config.ProjectConfig{
+		VerifyCommands: map[string]types.VerifyCommand{
+			"late_post_pass_fail": {Cmd: []string{"false"}},
+		},
+	}
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	pb := prompts.NewBuilder("")
+
+	var phase atomic.Int32
+	phase.Store(1)
+	attemptAStarted := make(chan struct{})
+	releaseAttemptA := make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseAttemptA:
+		default:
+			close(releaseAttemptA)
+		}
+	}()
+
+	fe := &fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			switch phase.Load() {
+			case 1:
+				res := &types.RoundResult{
+					Verdict:  types.VerdictFail,
+					Summary:  "r1 fail",
+					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				}
+				return engine.RoundOutcome{
+					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+					UsedModel: req.Target,
+				}, nil
+			case 2:
+				// Attempt A: paused until after Attempt B completes PASS!
+				close(attemptAStarted)
+				<-releaseAttemptA
+				execCmds := []types.ExecutedCommandResult{
+					{CommandID: "late_post_pass_fail", Command: []string{"false"}, Status: "executed", ExitCode: 1, Output: "late fail"},
+				}
+				res := &types.RoundResult{Verdict: types.VerdictFail, Summary: "late worker A failed"}
+				return engine.RoundOutcome{
+					Eval:         gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+					UsedModel:    req.Target,
+					ExecutedCmds: execCmds,
+					Attempts: []types.AttemptTelemetry{{
+						ModelAlias: req.Target.Alias,
+						Model:      req.Target.Model,
+						Usage:      types.TokenUsage{PromptTokens: 60, CompletionTokens: 40, TotalTokens: 100, Calls: 1, ReportedCalls: 1, UsageComplete: true},
+					}},
+				}, nil
+			default:
+				// Attempt B: completes PASS with 400 tokens.
+				res := &types.RoundResult{
+					Verdict: types.VerdictPass,
+					Summary: "attempt B pass",
+					DerivedInvariants: []types.DerivedInvariant{
+						{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+					},
+					Stage1PlanChecks: []types.Stage1Check{
+						{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+					},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+				}
+				return engine.RoundOutcome{
+					Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+					UsedModel:         req.Target,
+					InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
+					Attempts: []types.AttemptTelemetry{{
+						ModelAlias: req.Target.Alias,
+						Model:      req.Target.Model,
+						Succeeded:  true,
+						Usage:      types.TokenUsage{PromptTokens: 250, CompletionTokens: 150, TotalTokens: 400, Calls: 1, ReportedCalls: 1, UsageComplete: true},
+					}},
+				}, nil
+			}
+		},
+	}
+	reg := engine.NewRegistry()
+	reg.Register(fe)
+	svcA := New(cfg, store, reg, pb)
+	svcA.cancelWaitTimeout = 25 * time.Millisecond
+	svcOther := New(cfg, store, reg, pb)
+
+	r1, err := svcA.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      ws,
+		Objective:          "F-003 post-terminal late failure invalidates PASS",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 FAIL expected, got resp=%+v err=%v", r1, err)
+	}
+
+	// Start Attempt A asynchronously, then cancel via svcOther (which times out svcA or cancels cross-process).
+	phase.Store(2)
+	attemptADone := make(chan struct{})
+	go func() {
+		defer close(attemptADone)
+		_, _ = svcA.Reverify(context.Background(), types.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "attempt A", WaitSeconds: intPtr(0)}, nil)
+		_, _ = svcA.GetStatus(context.Background(), r1.AuditID, 10, nil)
+	}()
+	<-attemptAStarted
+
+	if _, cerr := svcOther.Cancel(r1.AuditID); cerr != nil {
+		t.Fatalf("svcOther.Cancel: %v", cerr)
+	}
+
+	// Run Attempt B in svcOther to terminal PASS!
+	phase.Store(3)
+	rB, err := svcOther.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		AuthorResponse:     "attempt B pass",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, nil)
+	if err != nil || rB.Status != types.JobCompleted || rB.Verdict != types.VerdictPass {
+		t.Fatalf("Attempt B PASS expected, got resp=%+v err=%v", rB, err)
+	}
+	if ok, reason := hook.CheckWorkspacePass(sessDir, ws, time.Now().UTC()); !ok {
+		t.Fatalf("expected Attempt B PASS to authorize workspace before late worker returns, got %q", reason)
+	}
+
+	// Release late cancelled Attempt A returning with failed verifier command!
+	close(releaseAttemptA)
+	<-attemptADone
+
+	finalSess, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load finalSess: %v", err)
+	}
+	if finalSess.LatestVerdict != types.VerdictFail {
+		t.Fatalf("F-003: post-terminal late failure MUST invalidate PASS verdict to FAIL, got %s", finalSess.LatestVerdict)
+	}
+	if finalSess.PassBinding != nil || finalSess.VerifiedHeadSHA != "" || finalSess.VerifiedTreeSHA != "" ||
+		len(finalSess.VerifiedFileHashes) != 0 || len(finalSess.VerifiedStagedFileHashes) != 0 ||
+		len(finalSess.VerifiedDeletedFiles) != 0 || finalSess.VerifiedFileHashesTracked || finalSess.VerifiedDeletedFilesTracked {
+		t.Fatalf("F-003: PassBinding and legacy Verified* fields MUST be cleared after late failure invalidation, got binding=%+v head=%q files=%v",
+			finalSess.PassBinding, finalSess.VerifiedHeadSHA, finalSess.VerifiedFileHashes)
+	}
+	if finalSess.LatestSingle == nil || finalSess.LatestSingle.Verdict != types.VerdictFail {
+		t.Fatalf("expected LatestSingle downgraded to FAIL, got %+v", finalSess.LatestSingle)
+	}
+	if ok, _ := hook.CheckWorkspacePass(sessDir, ws, time.Now().UTC()); ok {
+		t.Fatalf("F-003: hook MUST deny delivery once late failure invalidated PASS")
+	}
+	st := finalSess.Reviewers[finalSess.ReviewerOrder[0]]
+	if st == nil || len(st.FailedVerifyCmds) != 1 || st.FailedVerifyCmds[0].CommandID != "late_post_pass_fail" {
+		t.Fatalf("expected late_post_pass_fail retained in FailedVerifyCmds, got %+v", st)
+	}
+	if len(finalSess.AttemptLog) != 3 || len(finalSess.History) != 2 {
+		t.Fatalf("expected 3 AttemptLog records and 2 History entries preserved, got attempts=%d history=%d", len(finalSess.AttemptLog), len(finalSess.History))
+	}
+	if finalSess.LatestTelemetry == nil || finalSess.LatestTelemetry.TotalUsage.TotalTokens != 400 {
+		t.Fatalf("late cancelled worker MUST NOT overwrite Attempt B LatestTelemetry (400 tokens), got %+v", finalSess.LatestTelemetry)
+	}
+}
+
+func TestMultiModelAllProvidersFailPreservesHumanApproval(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
+	store, _ := session.NewStore(t.TempDir())
+
+	var failAll atomic.Bool
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if failAll.Load() {
+				return engine.RoundOutcome{}, fmt.Errorf("provider %s 503 unavailable", req.Target.Alias)
+			}
+			res := &types.RoundResult{
+				Verdict:  types.VerdictFail,
+				Summary:  "r1 fail",
+				Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+			}
+			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      ws,
+		Objective:          "F-004 preserve HumanApproval when all providers fail",
+		AuditType:          types.AuditCodeDelivery,
+		ReviewerCount:      2,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 FAIL expected, got resp=%+v err=%v", r1, err)
+	}
+
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	boundAt := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := store.UpdateTx(r1.AuditID, func(s *types.Session, _ *session.StoreTx) error {
+		session.BindHumanApproval(s, &gc, gate.CurrentPolicyVersion, "accepted risk", []string{"F-001"}, boundAt)
+		s.UpdatedAt = boundAt
+		return nil
+	}); err != nil {
+		t.Fatalf("BindHumanApproval: %v", err)
+	}
+
+	failAll.Store(true)
+	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:        r1.AuditID,
+		AuthorResponse: "reverify while all providers down",
+		WaitSeconds:    intPtr(5),
+	}, nil)
+	if err != nil || r2.Status != types.JobCompleted || r2.Verdict != types.VerdictEscalate {
+		t.Fatalf("expected completed ESCALATE when all providers fail in multi-model, got resp=%+v err=%v", r2, err)
+	}
+
+	loaded, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.HumanApproval == nil || loaded.HumanApproval.Binding == nil || !loaded.HumanApproval.Binding.BoundAt.Equal(boundAt) {
+		t.Fatalf("F-004: all-provider failure MUST preserve HumanApproval and BoundAt=%v intact, got %+v", boundAt, loaded.HumanApproval)
+	}
+}
+
+func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	var round atomic.Int32
+	round.Store(1)
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if round.Load() == 1 {
+				res := &types.RoundResult{
+					Verdict:  types.VerdictFail,
+					Summary:  "r1 fail",
+					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				}
+				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			}
+			res := &types.RoundResult{
+				Verdict: types.VerdictPass,
+				Summary: "r2 recovered pass",
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+			}
+			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      ws,
+		Objective:          "F-005 Step B preLaunchErr recovery",
+		AuditType:          types.AuditCodeDelivery,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 FAIL expected, got resp=%+v err=%v", r1, err)
+	}
+
+	// Block Step B commit right after Step A succeeded!
+	sessFile := filepath.Join(sessDir, r1.AuditID+".json")
+	var unlockStepB func()
+	svc.onReverifyPrep = func(auditID string) {
+		unlockStepB = blockSessionSaveForTest(t, sessDir, sessFile)
+	}
+	defer func() {
+		if unlockStepB != nil {
+			unlockStepB()
+		}
+	}()
+
+	round.Store(2)
+	if _, rerr := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		AuthorResponse:     "fail at step B",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, nil); rerr == nil {
+		t.Fatalf("expected Step B preLaunchErr when session persistence is blocked")
+	}
+	svc.onReverifyPrep = nil
+
+	// GetStatus MUST surface the Step B persistence error while the failed claim remains active on disk!
+	if resp, gerr := svc.GetStatus(context.Background(), r1.AuditID, 0, nil); gerr == nil {
+		t.Fatalf("F-005: GetStatus MUST surface Step B save failure, got resp=%+v", resp)
+	}
+
+	// Once disk writes recover, subsequent Reverify MUST reclaim/finalize the stranded claim and PASS!
+	unlockStepB()
+	unlockStepB = nil
+
+	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		AuthorResponse:     "retry after disk recovers",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(5),
+	}, nil)
+	if err != nil || r2.Status != types.JobCompleted || r2.Verdict != types.VerdictPass {
+		t.Fatalf("F-005: subsequent Reverify after Step B recovery must PASS, got resp=%+v err=%v", r2, err)
+	}
+	finalSess, err := store.Load(r1.AuditID)
+	if err != nil {
+		t.Fatalf("Load finalSess: %v", err)
+	}
+	// Initial Round 1 + interrupted Step B claim + recovered Round 2 PASS = 3 AttemptLog records.
+	if len(finalSess.AttemptLog) != 3 || finalSess.AttemptLog[1].Status != string(types.JobInterrupted) || finalSess.AttemptLog[2].Status != string(types.JobCompleted) {
+		t.Fatalf("expected interrupted Step B claim finalized before recovered PASS, got attempts=%+v", finalSess.AttemptLog)
+	}
+}

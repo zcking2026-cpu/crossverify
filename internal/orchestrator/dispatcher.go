@@ -782,6 +782,7 @@ func (s *Service) launchRound(
 			}
 
 			failedModels := map[string]string{}
+			completedEvaluations := 0
 			for _, r := range results {
 				if len(r.outcome.Warnings) > 0 {
 					persisted.Warnings = appendUniqueWarnings(persisted.Warnings, r.outcome.Warnings...)
@@ -813,6 +814,11 @@ func (s *Service) launchRound(
 
 				pr := prep[r.alias]
 				if st != nil && pr != nil {
+					completedEvaluations++
+					// Capture pre-update disk failure ledger BEFORE overwriting st.LatestResult so legacy
+					// untracked fallback never mistakes the current round's CommandsRun for a late backfill.
+					diskFailed := recoverFailedVerifyCmds(persisted, r.alias, st)
+
 					st.Model = pr.model
 					st.LatestResult = pr.latestResult
 					st.LatestVerdict = pr.latestVerdict
@@ -850,7 +856,6 @@ func (s *Service) launchRound(
 
 					// F-003: Reconcile persisted FailedVerifyCmds against r.priorFailed so any mid-round
 					// backfilled failure from a concurrent/late attempt cannot be erased or passed over.
-					diskFailed := recoverFailedVerifyCmds(persisted, r.alias, st)
 					updatedFailed, unclearedMid := reconcileFailedVerifyCmds(diskFailed, r.priorFailed, r.outcome.ExecutedCmds, hostOutputs, opts.trustedCmds)
 					st.FailedVerifyCmds = updatedFailed
 					st.FailedVerifyCmdsTracked = true
@@ -890,6 +895,48 @@ func (s *Service) launchRound(
 				}
 			}
 
+			// Reconcile cached/reused reviewers not executed this round so a mid-round backfilled
+			// failure on a skipped reviewer still blocks aggregate PASS and PassBinding.
+			ranSet := make(map[string]bool, len(results))
+			for _, r := range results {
+				ranSet[r.alias] = true
+			}
+			for _, alias := range persisted.ReviewerOrder {
+				if ranSet[alias] {
+					continue
+				}
+				st := persisted.Reviewers[alias]
+				if st == nil {
+					continue
+				}
+				reusedDiskFailed := recoverFailedVerifyCmds(persisted, alias, st)
+				if len(reusedDiskFailed) == 0 {
+					continue
+				}
+				remaining := updateFailedVerifyCmds(reusedDiskFailed, nil, hostOutputs, opts.trustedCmds)
+				st.FailedVerifyCmds = remaining
+				st.FailedVerifyCmdsTracked = true
+				if len(remaining) > 0 {
+					if st.LatestResult != nil {
+						for _, rem := range remaining {
+							st.LatestResult.GateNotes = append(st.LatestResult.GateNotes,
+								fmt.Sprintf("Rule 2: verifier command %q failed in a concurrent/late attempt and was not cleared this round", rem.CommandID))
+						}
+					}
+					if st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence {
+						downgraded := types.VerdictFail
+						if !opts.triageOnly && persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
+							downgraded = types.VerdictEscalate
+						}
+						st.LatestVerdict = downgraded
+						if st.LatestResult != nil {
+							st.LatestResult.Verdict = downgraded
+						}
+						anyConsumesRound = true
+					}
+				}
+			}
+
 			if singleFailedErr, singleFailed := synthesizeRoundResults(persisted, failedModels, sb.Root(), opts.triageOnly, anyConsumesRound); singleFailed {
 				persisted.Status = types.JobFailed
 				persisted.LastError = singleFailedErr
@@ -915,9 +962,12 @@ func (s *Service) launchRound(
 			persisted.Status = types.JobCompleted
 			persisted.UpdatedAt = now
 
-			// Supersede prior HumanApproval on normal completion of a substantive round (!triageOnly).
+			// Supersede prior HumanApproval ONLY on non-triage completion where >= 1 reviewer
+			// completed evaluation (all-provider failures yielding ESCALATE preserve HumanApproval).
 			if !opts.triageOnly {
-				persisted.HumanApproval = nil
+				if completedEvaluations > 0 {
+					persisted.HumanApproval = nil
+				}
 				if persisted.LatestVerdict != types.VerdictPass {
 					persisted.PassBinding = nil
 				}
@@ -953,9 +1003,9 @@ func (s *Service) launchRound(
 			return nil
 		})
 		if txErr != nil && !errors.Is(txErr, errTxNoChange) {
-			s.recordSaveErr(job, auditID, txErr)
+			s.recordSaveErr(job, auditID, opts.attemptID, txErr)
 		} else {
-			s.recordSaveErr(job, auditID, nil)
+			s.recordSaveErr(job, auditID, opts.attemptID, nil)
 		}
 	}()
 
