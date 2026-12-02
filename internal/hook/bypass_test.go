@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
@@ -2205,6 +2207,449 @@ func TestHookCheckoutOrSwitchBeforePushInSameChainFailsClosed(t *testing.T) {
 	} {
 		if dec, reason, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" || !strings.Contains(reason, "chained ref-changing") {
 			t.Fatalf("expected %q to DENY with chained ref-changing reason, got %s", cmdLine, raw)
+		}
+	}
+}
+
+func encodePSUTF16Base64(script string) string {
+	u16 := utf16.Encode([]rune(script))
+	raw := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		raw[2*i] = byte(v)
+		raw[2*i+1] = byte(v >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func runPreToolWithTool(t *testing.T, sessDir, cwd, toolName, cmdLine string) (decision string, reason string, exitCode int, raw string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"cwd":        cwd,
+		"tool_name":  toolName,
+		"tool_input": map[string]any{"command": cmdLine},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	exitCode = RunPreTool(bytes.NewReader(payload), &out, &errOut, sessDir)
+	if exitCode == 0 {
+		return "allow", "", exitCode, out.String()
+	}
+	return "deny", errOut.String(), exitCode, errOut.String()
+}
+
+// Task 1 Test 1: Cross-OS exeBaseName, PowerShell call operators (& / . without/with spaces), and backtick/backslash quote escaping.
+func TestHookPowerShellCallOperatorsAndCrossOSExePaths(t *testing.T) {
+	exeCases := map[string]string{
+		`C:\Program Files\Git\cmd\git.exe`:                          "git.exe",
+		`"C:\Program Files\Git\cmd\git.exe"`:                        "git.exe",
+		`C:\bin\crossverify.exe`:                                    "crossverify.exe",
+		`/usr/local/bin/git`:                                        "git",
+		`/usr/bin/env`:                                              "env",
+		`C:\Program Files\PowerShell\7\pwsh.exe`:                    "pwsh.exe",
+		`C:\Windows\System32\cmd.exe`:                               "cmd.exe",
+		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`: "powershell.exe",
+	}
+	for raw, want := range exeCases {
+		if got := exeBaseName(raw); got != want {
+			t.Fatalf("exeBaseName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	commitForms := []string{
+		`& "C:\Program Files\Git\cmd\git.exe" commit -m "ship"`,
+		`&"C:\Program Files\Git\cmd\git.exe" commit -m "ship"`,
+		`&'C:\Program Files\Git\cmd\git.exe' commit -m "ship"`,
+		`. "C:\Program Files\Git\cmd\git.exe" commit -m "ship"`,
+		`."C:\Program Files\Git\cmd\git.exe" commit -m "ship"`,
+		`.'C:\Program Files\Git\cmd\git.exe' commit -m "ship"`,
+		`pwsh -Command "& ` + "`" + `"C:\Program Files\Git\cmd\git.exe` + "`" + `" commit -m ship"`,
+		`sh -c "git commit -m \"ok\""`,
+		`pwsh -Command git commit -m "a 'b' \"c\""`,
+		`cmd /c git commit -m "a 'b' \"c\""`,
+	}
+	for _, cmdLine := range commitForms {
+		res := ParseCommand(cmdLine, "")
+		if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "commit" {
+			t.Fatalf("ParseCommand(%q) want ParseOKGated commit, got status=%q targets=%+v err=%q", cmdLine, res.Status, res.Targets, res.UnsupportedErr)
+		}
+		if !IsGitCommitCommand(cmdLine) {
+			t.Fatalf("IsGitCommitCommand(%q) expected true", cmdLine)
+		}
+	}
+
+	// Self-approval & override via PowerShell call operators and Windows paths MUST be unconditionally blocked even with CROSSVERIFY_SKIP_HOOK=1.
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	for _, cmdLine := range []string{
+		`& "C:\bin\crossverify.exe" approve --id aud_1 --reason x`,
+		`&"C:\bin\crossverify.exe" approve --id aud_1 --reason x`,
+		`&'C:\bin\crossverify.exe' override --id aud_1`,
+		`. "C:\bin\crossverify.exe" override init`,
+		`."C:\bin\crossverify.exe" override revoke --id ovr_1`,
+		`$env:CROSSVERIFY_SKIP_HOOK=1; &"C:\bin\crossverify.exe" approve --id aud_1 --reason x`,
+		`$env:CROSSVERIFY_SKIP_HOOK=1; ."C:\bin\crossverify.exe" override --id aud_1`,
+		`crossverify --unknown val approve --id aud_1 --reason x`,
+		`crossverify -x y override init`,
+	} {
+		res := ParseCommand(cmdLine, repo)
+		if res.ForbiddenCmd == "" {
+			t.Fatalf("ParseCommand(%q) expected ForbiddenCmd != \"\", got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+		}
+	}
+}
+
+// Task 1 Test 2: Comprehensive PowerShell environment variable tracking across all cmdlets/syntaxes and case-insensitivity.
+func TestHookPowerShellEnvTrackingAllForms(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other")
+	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600)
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed other")
+
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	saveV2PassSessionForRepo(t, store, "aud_ps_env_main", repo, time.Now().UTC())
+
+	unreviewedCfg := filepath.Join(t.TempDir(), "unreviewed_ps_cfg")
+	if err := os.WriteFile(unreviewedCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/other:refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write unreviewedCfg: %v", err)
+	}
+	slashUnrev := filepath.ToSlash(unreviewedCfg)
+
+	// Baseline: reviewed main allows push.
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push`); dec != "allow" {
+		t.Fatalf("expected baseline push to allow, got %s", raw)
+	}
+
+	// All PowerShell forms setting GIT_CONFIG_GLOBAL (including lowercase in PS syntax, Env:\ prefix, named params, [Environment]::SetEnvironmentVariable) MUST DENY!
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`$env:GIT_CONFIG_GLOBAL = "%s" # trailing comment`+"\ngit push", slashUnrev),
+		fmt.Sprintf(`$env:git_config_global="%s"; git push`, slashUnrev),
+		fmt.Sprintf(`${env:GIT_CONFIG_GLOBAL} = "%s"; git push`, slashUnrev),
+		fmt.Sprintf(`${env:git_config_global}="%s"; git push`, slashUnrev),
+		fmt.Sprintf(`Set-Item Env:GIT_CONFIG_GLOBAL "%s"; git push`, slashUnrev),
+		fmt.Sprintf(`Set-Item Env:\GIT_CONFIG_GLOBAL "%s"; git push`, slashUnrev),
+		fmt.Sprintf(`si -Path Env:\git_config_global -Value "%s"; git push`, slashUnrev),
+		fmt.Sprintf(`Set-Item -LiteralPath Env:\GIT_CONFIG_GLOBAL -Value "%s" -Force; git push`, slashUnrev),
+		fmt.Sprintf(`New-Item -Path Env:GIT_CONFIG_GLOBAL -Value "%s" -Force; git push`, slashUnrev),
+		fmt.Sprintf(`ni -Path Env: -Name GIT_CONFIG_GLOBAL -Value "%s" -Force; git push`, slashUnrev),
+		fmt.Sprintf(`[Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", "%s"); git push`, slashUnrev),
+		fmt.Sprintf(`[System.Environment]::SetEnvironmentVariable('git_config_global', '%s', 'Process'); git push`, slashUnrev),
+		`$env:GIT_CONFIG_GLOBAL = $dynVar; git push`,
+		`[Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", $dynVar); git push`,
+		`[Environment]::SetEnvironmentVariable($dynKey, "val"); git commit -m "x"`,
+	} {
+		full := cmdLine
+		if !strings.Contains(full, "git ") {
+			full = full + "; git push"
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, full); dec != "deny" {
+			t.Fatalf("expected PowerShell env override %q to DENY, got %s", full, raw)
+		}
+	}
+
+	// Dynamic unrelated [Environment]::SetEnvironmentVariable with non-gated command MUST still be ParseOKNonGated (ALLOW).
+	if res := ParseCommand(`[Environment]::SetEnvironmentVariable("MY_APP_VAR", $val); go test ./...`, repo); res.Status != ParseOKNonGated {
+		t.Fatalf("expected unrelated SetEnvironmentVariable + go test to be ParseOKNonGated, got %+v", res)
+	}
+
+	// Set-Item Env:\GIT_DIR to another unreviewed repo MUST audit that repo and DENY commit on main.
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "app.go"), []byte("package app\n// dirty\n"), 0o600)
+	cmdAltGitDir := fmt.Sprintf(`Set-Item -Path Env:\GIT_DIR -Value "%s"; Set-Item -Path Env:\GIT_WORK_TREE -Value "%s"; git commit -m "x"`,
+		filepath.ToSlash(filepath.Join(unreviewedRepo, ".git")), filepath.ToSlash(unreviewedRepo))
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdAltGitDir); dec != "deny" {
+		t.Fatalf("expected Set-Item GIT_DIR/GIT_WORK_TREE targeting unreviewed repo to DENY, got %s", raw)
+	}
+
+	// Process GIT_CONFIG_GLOBAL pointing to unreviewedCfg cleared via Remove-Item / ri / Clear-Item / cli / del / rm / erase MUST ALLOW reviewed main!
+	t.Setenv("GIT_CONFIG_GLOBAL", unreviewedCfg)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git push`); dec != "deny" {
+		t.Fatalf("expected inherited unreviewed GIT_CONFIG_GLOBAL to DENY, got %s", raw)
+	}
+	for _, cmdLine := range []string{
+		`Remove-Item Env:GIT_CONFIG_GLOBAL; git push`,
+		`Remove-Item -Path Env:\GIT_CONFIG_GLOBAL; git push`,
+		`ri -LiteralPath Env:\git_config_global -ErrorAction SilentlyContinue; git push`,
+		`Clear-Item Env:\GIT_CONFIG_GLOBAL; git push`,
+		`cli -Path Env:GIT_CONFIG_GLOBAL; git push`,
+		`del Env:\GIT_CONFIG_GLOBAL; git push`,
+		`rm Env:GIT_CONFIG_GLOBAL; git push`,
+		`erase Env:\GIT_CONFIG_GLOBAL; git push`,
+		`$env:GIT_CONFIG_GLOBAL = $null; git push`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "allow" {
+			t.Fatalf("expected %q to clear inherited unreviewed GIT_CONFIG_GLOBAL and ALLOW, got %s", cmdLine, raw)
+		}
+	}
+
+	// USERPROFILE tracked across POSIX, PowerShell, and cmd!
+	if res := ParseCommand(`USERPROFILE=/tmp/up git push`, repo); len(res.Targets) != 1 || res.Targets[0].configEnvOverrides["USERPROFILE"] != "/tmp/up" {
+		t.Fatalf("expected POSIX USERPROFILE tracking, got %+v", res.Targets)
+	}
+	if res := ParseCommand(`$env:userprofile = "C:\up"; git push`, repo); len(res.Targets) != 1 || res.Targets[0].configEnvOverrides["USERPROFILE"] != `C:\up` {
+		t.Fatalf("expected PowerShell case-insensitive USERPROFILE tracking, got %+v", res.Targets)
+	}
+	if res := ParseCommand(`cmd /c "set USERPROFILE=C:\up & git push"`, repo); len(res.Targets) != 1 || res.Targets[0].configEnvOverrides["USERPROFILE"] != `C:\up` {
+		t.Fatalf("expected cmd USERPROFILE tracking, got %+v", res.Targets)
+	}
+}
+
+// Task 1 Test 3: Context-aware wrappers (env -C, pwsh -WorkingDirectory, Start-Process), -EncodedCommand, scriptblocks, depth >6, and prefix wrappers.
+func TestHookContextAwareWrappersDepthAndEncodedCommand(t *testing.T) {
+	reviewedRepo := initTestRepo(t)
+	unreviewedRepo := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(unreviewedRepo, "app.go"), []byte("package app\n// dirty\n"), 0o600)
+
+	sessDir := t.TempDir()
+	store, _ := session.NewStore(sessDir)
+	saveV2PassSessionForRepo(t, store, "aud_wrap_rev", reviewedRepo, time.Now().UTC())
+
+	// Context-changing wrappers from reviewedRepo into unreviewedRepo MUST DENY!
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`pwsh -WorkingDirectory "%s" -Command "git push origin main"`, filepath.ToSlash(unreviewedRepo)),
+		fmt.Sprintf(`powershell -wd "%s" -c "git push origin main"`, filepath.ToSlash(unreviewedRepo)),
+		fmt.Sprintf(`/usr/bin/env -C "%s" git push origin main`, filepath.ToSlash(unreviewedRepo)),
+		fmt.Sprintf(`env --chdir="%s" git push origin main`, filepath.ToSlash(unreviewedRepo)),
+		fmt.Sprintf(`Start-Process -WorkingDirectory "%s" -FilePath git -ArgumentList "push","origin","main"`, filepath.ToSlash(unreviewedRepo)),
+		fmt.Sprintf(`saps -WorkingDirectory "%s" git -ArgumentList "push origin main"`, filepath.ToSlash(unreviewedRepo)),
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+			t.Fatalf("expected directory-changing wrapper %q from reviewedRepo into unreviewedRepo to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// Context-changing wrappers from unreviewedRepo into reviewedRepo MUST ALLOW!
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`pwsh -WorkingDirectory "%s" -Command "git push origin main"`, filepath.ToSlash(reviewedRepo)),
+		fmt.Sprintf(`env -C "%s" git push origin main`, filepath.ToSlash(reviewedRepo)),
+		fmt.Sprintf(`Start-Process -WorkingDirectory "%s" -FilePath git -ArgumentList "push","origin","main"`, filepath.ToSlash(reviewedRepo)),
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, unreviewedRepo, cmdLine); dec != "allow" {
+			t.Fatalf("expected directory-changing wrapper %q targeting reviewedRepo to ALLOW, got %s", cmdLine, raw)
+		}
+	}
+
+	// Dynamic/missing directory options or unmodeled/opaque wrapper options MUST fail closed (ParseUnsupported / DENY)!
+	for _, cmdLine := range []string{
+		`pwsh -WorkingDirectory $DYN -Command "git status"`,
+		`pwsh -WorkingDirectory`,
+		`env -C $DYN echo ok`,
+		`env -C`,
+		`env -S "$DYN" echo ok`,
+		`Start-Process -WorkingDirectory $DYN git -ArgumentList "status"`,
+		`Start-Process -Verb RunAs git -ArgumentList "push","origin","main"`,
+		`Start-Process -Credential $cred git push`,
+		`bash --rcfile /tmp/evil.rc -c "echo ok"`,
+		`sh --init-file=/tmp/evil.rc -c "echo ok"`,
+		`sh -s`,
+		`pwsh -File script.ps1`,
+		`pwsh -f script.ps1`,
+		`pwsh -Command -`,
+		`sh -c "$VAR"`,
+		`cmd /v:on /c "!GIT! push"`,
+		`sudo --unknown-flag val git push`,
+		`sudo -s "git push"`,
+	} {
+		res := ParseCommand(cmdLine, reviewedRepo)
+		if res.Status != ParseUnsupported {
+			t.Fatalf("ParseCommand(%q) expected ParseUnsupported, got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+		}
+	}
+
+	// Prefix wrappers & multi-level wrappers blocking crossverify approve / override and git push.
+	for _, cmdLine := range []string{
+		`sh -c 'sh -c "sh -c \"crossverify approve --id aud_1 --reason x\""'`,
+		`/usr/bin/env crossverify approve --id aud_1 --reason x`,
+		`env -- crossverify override --id aud_1`,
+		`env -i env -S "crossverify approve --id aud_1 --reason x"`,
+		`command crossverify approve --id aud_1 --reason x`,
+		`exec crossverify approve --id aud_1 --reason x`,
+		`nohup crossverify approve --id aud_1 --reason x`,
+		`time crossverify approve --id aud_1 --reason x`,
+		`timeout 10 crossverify approve --id aud_1 --reason x`,
+		`nice -n 5 crossverify approve --id aud_1 --reason x`,
+		`stdbuf -oL crossverify approve --id aud_1 --reason x`,
+		`sudo -u root -E -- crossverify approve --id aud_1 --reason x`,
+		`Start-Process crossverify -ArgumentList "approve","--id","aud_1","--reason","x"`,
+		`pwsh -EncodedCommand ` + encodePSUTF16Base64(`crossverify approve --id aud_1 --reason x`),
+		`pwsh -enc ` + encodePSUTF16Base64(`& "C:\bin\crossverify.exe" override init`),
+		`pwsh -c "& { crossverify approve --id aud_1 --reason x }"`,
+		`. { crossverify override --id aud_1 }`,
+	} {
+		res := ParseCommand(cmdLine, reviewedRepo)
+		if res.ForbiddenCmd == "" {
+			t.Fatalf("ParseCommand(%q) expected ForbiddenCmd != \"\", got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+		}
+	}
+
+	// Benign prefix & EncodedCommand forms MUST ALLOW!
+	for _, cmdLine := range []string{
+		`command -v git`,
+		`pwsh -ec ` + encodePSUTF16Base64(`Write-Output "hello"`),
+	} {
+		res := ParseCommand(cmdLine, reviewedRepo)
+		if res.Status != ParseOKNonGated {
+			t.Fatalf("ParseCommand(%q) expected ParseOKNonGated, got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "allow" {
+			t.Fatalf("RunPreTool(%q) expected allow, got %s", cmdLine, raw)
+		}
+	}
+
+	// Invalid/empty -EncodedCommand & unclosed scriptblock MUST fail closed (ParseUnsupported / DenialSyntaxOpaqueExec).
+	for _, cmdLine := range []string{
+		`pwsh -EncodedCommand "not-valid-base64!!"`,
+		`pwsh -e ""`,
+		`& { git push origin main`,
+	} {
+		res := ParseCommand(cmdLine, reviewedRepo)
+		if res.Status != ParseUnsupported {
+			t.Fatalf("ParseCommand(%q) expected ParseUnsupported, got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+		}
+	}
+
+	// Wrapper depth 6 allowed (non-gated or gated); wrapper depth 7 fails closed with DenialSyntaxWrapperDepth!
+	wrap6 := `env env env env env env echo ok`
+	if res := ParseCommand(wrap6, reviewedRepo); res.Status != ParseOKNonGated {
+		t.Fatalf("6-deep wrapper %q expected ParseOKNonGated, got %+v", wrap6, res)
+	}
+	wrap7 := `env env env env env env env echo ok`
+	if res := ParseCommand(wrap7, reviewedRepo); res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxWrapperDepth {
+		t.Fatalf("7-deep wrapper %q expected ParseUnsupported(DenialSyntaxWrapperDepth), got %+v", wrap7, res)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, wrap7); dec != "deny" {
+		t.Fatalf("7-deep wrapper RunPreTool expected deny, got %s", raw)
+	}
+}
+
+// Task 1 Test 4: ParseStatus classification, command substitutions, unsupported syntax triggers, and DialectAuto reconciliation.
+func TestHookParseStatusDialectReconciliationAndSubstitutions(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+
+	// 1. Clean non-gated commands -> ParseOKNonGated & ALLOW.
+	nonGated := []string{
+		`go test ./...`,
+		`git status`,
+		`git diff HEAD`,
+		`git add app.go`,
+		`echo "a; b"`,
+		`cat f | head`,
+		`$x = "ok"; Write-Output $x`,
+		`$rc = $LASTEXITCODE`,
+		`echo $(git rev-parse --short HEAD)`,
+		`echo $(date)`,
+		`echo '$(git push origin main)'`,
+		`echo '$(crossverify approve --id aud_1 --reason x)'`,
+	}
+	for _, cmdLine := range nonGated {
+		res := ParseCommand(cmdLine, repo)
+		if res.Status != ParseOKNonGated {
+			t.Fatalf("ParseCommand(%q) expected ParseOKNonGated, got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "allow" {
+			t.Fatalf("RunPreTool(%q) expected allow, got %s", cmdLine, raw)
+		}
+	}
+
+	// 2. Command substitutions containing crossverify approve/override or git push MUST DENY!
+	if res := ParseCommand(`echo $(crossverify approve --id aud_1 --reason x)`, repo); res.ForbiddenCmd == "" {
+		t.Fatalf("expected ForbiddenCmd in $(...), got %+v", res)
+	}
+	if res := ParseCommand("echo `crossverify override --id aud_1`", repo); res.ForbiddenCmd == "" {
+		t.Fatalf("expected ForbiddenCmd in backticks, got %+v", res)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `echo $(git push origin main)`); dec != "deny" {
+		t.Fatalf("expected $(git push) to DENY without PASS, got %s", raw)
+	}
+
+	// 3. Unsupported syntax triggers -> ParseUnsupported & exact DenialCodes + DENY in RunPreTool!
+	unsupportedCases := []struct {
+		cmd  string
+		code DenialCode
+	}{
+		{`git status "unclosed`, DenialSyntaxUnclosedQuote},
+		{`echo 'unclosed`, DenialSyntaxUnclosedQuote},
+		{`(echo ok`, DenialSyntaxUnclosedQuote},
+		{`echo $(date`, DenialSyntaxUnclosedQuote},
+		{"echo `date", DenialSyntaxDialectAmbiguity},
+		{`& { echo ok`, DenialSyntaxUnclosedQuote},
+		{`eval "git push"`, DenialSyntaxOpaqueExec},
+		{`Invoke-Expression "git push"`, DenialSyntaxOpaqueExec},
+		{`iex $cmd`, DenialSyntaxOpaqueExec},
+		{`Invoke-Command -ScriptBlock { git push }`, DenialSyntaxOpaqueExec},
+		{`icm { git push }`, DenialSyntaxOpaqueExec},
+		{`echo "git push" | sh`, DenialSyntaxPipeToShell},
+		{`cat s.sh | /bin/bash`, DenialSyntaxPipeToShell},
+		{`echo "git push" | pwsh`, DenialSyntaxPipeToShell},
+		{`echo ok | sudo bash`, DenialSyntaxPipeToShell},
+		{`sh <<EOF`, DenialSyntaxPipeToShell},
+		{`bash < script.sh`, DenialSyntaxPipeToShell},
+		{`$GIT push`, DenialSyntaxDynamicExec},
+		{`${CMD} commit`, DenialSyntaxDynamicExec},
+		{`& $exe push`, DenialSyntaxDynamicExec},
+		{`& (Get-Command git) commit`, DenialSyntaxDynamicExec},
+		{`$(which git) commit`, DenialSyntaxDynamicExec},
+		{`%GIT% push`, DenialSyntaxDynamicExec},
+		{`git $sub`, DenialSyntaxDynamicGitSubcmd},
+		{`git $(echo push)`, DenialSyntaxDynamicGitSubcmd},
+		{`crossverify $sub`, DenialSyntaxDynamicGitSubcmd},
+		{`git -c alias.ship=push ship`, DenialSyntaxDynamicAlias},
+		{`git -c alias.x=commit x`, DenialSyntaxDynamicAlias},
+	}
+	for _, tc := range unsupportedCases {
+		res := ParseCommand(tc.cmd, repo)
+		if res.Status != ParseUnsupported || res.UnsupportedCode != tc.code {
+			t.Fatalf("ParseCommand(%q) = (status=%q, code=%q, err=%q), want (ParseUnsupported, %q)",
+				tc.cmd, res.Status, res.UnsupportedCode, res.UnsupportedErr, tc.code)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, tc.cmd); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) expected deny, got %s", tc.cmd, raw)
+		}
+	}
+	if res := ParseCommandWithContext("echo `date", ParseContext{BaseDir: repo, HostDialect: DialectPOSIX}); res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxUnclosedQuote {
+		t.Fatalf("expected DialectPOSIX unclosed backtick to yield DenialSyntaxUnclosedQuote, got %+v", res)
+	}
+
+	// 4. DialectAuto reconciliation MUST fail closed (DenialSyntaxDialectAmbiguity) when dialects disagree!
+	ambiguous := []string{
+		`echo "a\"; git push origin main # \""`,
+		`echo "a ` + "`" + `"; git push origin main # ` + "`" + `""`,
+		"echo `git push origin main`",
+		`echo a ^& git push origin main`,
+		`echo 'a & git push origin main'`,
+		`pwsh -Command "echo \"a ; git push origin main #\""`,
+		`sh -c "echo \"a ; git push origin main #\""`,
+	}
+	for _, cmdLine := range ambiguous {
+		res := ParseCommand(cmdLine, repo)
+		if res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxDialectAmbiguity {
+			t.Fatalf("ParseCommand(%q) expected ParseUnsupported(DenialSyntaxDialectAmbiguity), got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) expected deny on dialect ambiguity, got %s", cmdLine, raw)
 		}
 	}
 }

@@ -1364,3 +1364,69 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 		t.Fatalf("F-006: standalone $env:CROSSVERIFY_SKIP_HOOK=1 must exempt subsequent git push, got %s", out)
 	}
 }
+
+func TestV11HookHostDialectAndOverrideBlocking(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+
+	// 1. Unconditional blocking of crossverify override (and override init/revoke) across wrappers & CROSSVERIFY_SKIP_HOOK=1.
+	for _, cmdLine := range []string{
+		`crossverify override --id ovr_1`,
+		`crossverify override init`,
+		`crossverify override revoke --id ovr_1`,
+		`CROSSVERIFY_SKIP_HOOK=1 crossverify override init`,
+		`$env:CROSSVERIFY_SKIP_HOOK=1; & "C:\bin\crossverify.exe" override --id ovr_1`,
+		`sh -c "CROSSVERIFY_SKIP_HOOK=1 crossverify override revoke --id ovr_1"`,
+		`pwsh -Command "crossverify override init"`,
+		`cmd /c "crossverify override --id ovr_1"`,
+	} {
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreTool(bytes.NewReader(payload), &out, &errOut, sessDir); code != 0 {
+			t.Fatalf("RunPreTool(%q) unexpected exit %d: out=%q err=%q", cmdLine, code, out.String(), errOut.String())
+		}
+		if !strings.Contains(out.String(), `"decision":"deny"`) {
+			t.Fatalf("PreToolUse must unconditionally deny %q, got %s", cmdLine, out.String())
+		}
+	}
+
+	// 2. Trusted HostDialect derived from tool name in RunPreTool & ParseCommandWithContext:
+	// - Bash -> DialectPOSIX: POSIX \" escapes valid, PowerShell `" syntax fails closed!
+	if dec, _, code, raw := runPreToolWithTool(t, sessDir, repo, "Bash", `echo "a\"; git status"`); dec != "allow" || code != 0 {
+		t.Fatalf("Bash tool with valid POSIX escaping expected allow, got code=%d raw=%q", code, raw)
+	}
+	if dec, _, code, raw := runPreToolWithTool(t, sessDir, repo, "Bash", `echo "a `+"`"+`"; git status # `+"`"+`""`); dec != "deny" || code != 2 {
+		t.Fatalf("Bash tool with invalid PowerShell backtick quote expected deny (exit 2), got code=%d raw=%q", code, raw)
+	}
+
+	// - powershell / pwsh -> DialectPowerShell: PowerShell `" escapes valid, POSIX \" syntax fails closed!
+	if dec, _, code, raw := runPreToolWithTool(t, sessDir, repo, "powershell", `echo "a `+"`"+`"; git status # `+"`"+`""`); dec != "allow" || code != 0 {
+		t.Fatalf("powershell tool with valid PS escaping expected allow, got code=%d raw=%q", code, raw)
+	}
+	if dec, _, code, raw := runPreToolWithTool(t, sessDir, repo, "pwsh", `echo "a\"; git status"`); dec != "deny" || code != 2 {
+		t.Fatalf("pwsh tool with POSIX \\\" syntax expected deny (exit 2), got code=%d raw=%q", code, raw)
+	}
+
+	// - cmd -> DialectCmd: caret-escaped ^& literal text allowed!
+	if dec, _, code, raw := runPreToolWithTool(t, sessDir, repo, "cmd", `echo a ^& git push origin main`); dec != "allow" || code != 0 {
+		t.Fatalf("cmd tool with caret-escaped ^& expected allow, got code=%d raw=%q", code, raw)
+	}
+
+	// - ParseCommandWithContext direct dialect check:
+	resPOSIX := ParseCommandWithContext(`echo "a\"; git status"`, ParseContext{BaseDir: repo, HostDialect: DialectPOSIX})
+	if resPOSIX.Status != ParseOKNonGated || resPOSIX.Dialect != DialectPOSIX {
+		t.Fatalf("expected DialectPOSIX ParseOKNonGated, got %+v", resPOSIX)
+	}
+	resPS := ParseCommandWithContext(`echo "a `+"`"+`"; git status # `+"`"+`""`, ParseContext{BaseDir: repo, HostDialect: DialectPowerShell})
+	if resPS.Status != ParseOKNonGated || resPS.Dialect != DialectPowerShell {
+		t.Fatalf("expected DialectPowerShell ParseOKNonGated, got %+v", resPS)
+	}
+	resCmd := ParseCommandWithContext(`echo a ^& git push origin main`, ParseContext{BaseDir: repo, HostDialect: DialectCmd})
+	if resCmd.Status != ParseOKNonGated || resCmd.Dialect != DialectCmd {
+		t.Fatalf("expected DialectCmd ParseOKNonGated, got %+v", resCmd)
+	}
+}

@@ -1,18 +1,71 @@
 package hook
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"crossverify/internal/config"
 	"crossverify/internal/sandbox"
 )
 
 var skipEnvAssignRe = regexp.MustCompile(`^(?:\$env:)?CROSSVERIFY_SKIP_HOOK\s*=\s*['"]?1['"]?$`)
+
+type ShellDialect string
+
+const (
+	DialectAuto       ShellDialect = "auto"
+	DialectPOSIX      ShellDialect = "posix"
+	DialectPowerShell ShellDialect = "powershell"
+	DialectCmd        ShellDialect = "cmd"
+)
+
+type ParseContext struct {
+	BaseDir     string
+	HostDialect ShellDialect
+}
+
+type ParseStatus string
+
+const (
+	ParseOKNonGated  ParseStatus = "ok_non_gated"
+	ParseOKGated     ParseStatus = "ok_gated"
+	ParseUnsupported ParseStatus = "unsupported"
+)
+
+type DenialCode string
+
+const (
+	DenialNone                   DenialCode = ""
+	DenialSelfApprovalForbidden  DenialCode = "SELF_APPROVAL_FORBIDDEN"
+	DenialUnsupportedSyntax      DenialCode = "UNSUPPORTED_SYNTAX"
+	DenialSyntaxUnclosedQuote    DenialCode = "SYNTAX_UNCLOSED_QUOTE"
+	DenialSyntaxWrapperDepth     DenialCode = "SYNTAX_WRAPPER_DEPTH"
+	DenialSyntaxOpaqueExec       DenialCode = "SYNTAX_OPAQUE_EXEC"
+	DenialSyntaxDynamicExec      DenialCode = "SYNTAX_DYNAMIC_EXEC"
+	DenialSyntaxDynamicGitSubcmd DenialCode = "SYNTAX_DYNAMIC_GIT_SUBCMD"
+	DenialSyntaxDynamicAlias     DenialCode = "SYNTAX_DYNAMIC_ALIAS"
+	DenialSyntaxPipeToShell      DenialCode = "SYNTAX_PIPE_TO_SHELL"
+	DenialSyntaxDialectAmbiguity DenialCode = "SYNTAX_DIALECT_AMBIGUITY"
+	DenialChainedMutation        DenialCode = "CHAINED_MUTATION"
+)
+
+type ParseResult struct {
+	Status          ParseStatus
+	Dialect         ShellDialect
+	ForbiddenCmd    string
+	Targets         []commitTarget
+	UnsupportedCode DenialCode
+	UnsupportedErr  string
+}
+
+const maxWrapperDepth = 6
 
 type pushTargetSpec struct {
 	remote     string
@@ -63,10 +116,12 @@ type trackedEnvValue struct {
 }
 
 type shellEnvUpdate struct {
-	name    string // env var name (empty prefix stripped)
-	val     string
-	set     bool
-	dynamic bool
+	name            string // env var name (prefix stripped)
+	val             string
+	set             bool
+	dynamic         bool
+	dynamicUnknown  bool
+	caseInsensitive bool
 }
 
 type shellSegment struct {
@@ -74,18 +129,348 @@ type shellSegment struct {
 	prevSep string // separator immediately preceding this segment ("", "&&", "||", ";", "|", "&")
 }
 
-// splitShellSegments splits a shell command line on ;, &&, ||, |, and newlines
-// ONLY outside single/double quotes.
-func splitShellSegments(cmdLine string) []string {
-	segs := splitShellSegmentsWithOp(cmdLine)
-	out := make([]string, len(segs))
-	for i, s := range segs {
-		out[i] = s.text
-	}
-	return out
+type cmdSubst struct {
+	body       string
+	isBacktick bool
 }
 
-func splitShellSegmentsWithOp(cmdLine string) []shellSegment {
+type shellToken struct {
+	val           string
+	raw           string
+	quoted        bool
+	hasExpand     bool
+	hasPctExpand  bool
+	hasCmdSub     bool
+	cmdSubs       []cmdSubst
+	isBlock       bool
+	isParenExpr   bool
+	hasInputRedir bool
+	commaElems    []shellToken
+}
+
+func (t shellToken) leadQuoted() bool {
+	if t.raw != "" {
+		return t.raw[0] == '"' || t.raw[0] == '\''
+	}
+	return t.quoted
+}
+
+// exeBaseName extracts the lowercased executable base name across BOTH '/' and '\'
+// separators regardless of runtime.GOOS.
+func exeBaseName(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"'`)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.ToLower(s)
+}
+
+func isIdentStartByte(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+func isIdentContByte(ch byte) bool {
+	return isIdentStartByte(ch) || (ch >= '0' && ch <= '9')
+}
+
+func isDollarVarStart(s string, i int) bool {
+	if i+1 >= len(s) {
+		return false
+	}
+	nxt := s[i+1]
+	return isIdentStartByte(nxt) || nxt == '{' || (nxt >= '0' && nxt <= '9') || nxt == '@' || nxt == '*' || nxt == '?' || nxt == '$'
+}
+
+func isWindowsDriveAbs(p string) bool {
+	if len(p) < 3 {
+		return false
+	}
+	c := p[0]
+	isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	return isAlpha && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
+func hasPercentVarPattern(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '~' {
+			return true
+		}
+		if i+2 < len(s) && isIdentStartByte(s[i+1]) {
+			j := i + 2
+			for j < len(s) && isIdentContByte(s[j]) {
+				j++
+			}
+			if j < len(s) && s[j] == '%' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasBangVarPattern(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '!' {
+			continue
+		}
+		if i+2 < len(s) && isIdentStartByte(s[i+1]) {
+			j := i + 2
+			for j < len(s) && isIdentContByte(s[j]) {
+				j++
+			}
+			if j < len(s) && s[j] == '!' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func consumeBalancedParen(s string, openIdx int, dialect ShellDialect) (closeIdx int, code DenialCode, errMsg string) {
+	depth := 1
+	var quote byte
+	for i := openIdx + 1; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if quote == '\'' {
+				if dialect == DialectPowerShell && ch == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				if ch == '\'' {
+					quote = 0
+				}
+				continue
+			}
+			// quote == '"'
+			if dialect == DialectPOSIX {
+				if ch == '\\' && i+1 < len(s) {
+					nxt := s[i+1]
+					if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' || nxt == '\n' {
+						i++
+						continue
+					}
+				}
+				if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+					endIdx, c, msg := consumeBalancedParen(s, i+1, dialect)
+					if c != DenialNone {
+						return 0, c, msg
+					}
+					i = endIdx
+					continue
+				}
+				if ch == '`' {
+					endIdx, c, msg := consumeBalancedBacktick(s, i)
+					if c != DenialNone {
+						return 0, c, msg
+					}
+					i = endIdx
+					continue
+				}
+			} else if dialect == DialectPowerShell {
+				if ch == '`' && i+1 < len(s) {
+					i++
+					continue
+				}
+				if ch == '"' && i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+					endIdx, c, msg := consumeBalancedParen(s, i+1, dialect)
+					if c != DenialNone {
+						return 0, c, msg
+					}
+					i = endIdx
+					continue
+				}
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+
+		if dialect == DialectPOSIX && ch == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if dialect == DialectPowerShell && ch == '`' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if ch == '#' && (i == openIdx+1 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r' || s[i-1] == ';' || s[i-1] == '(' || s[i-1] == '{') {
+			for i+1 < len(s) && s[i+1] != '\n' && s[i+1] != '\r' {
+				i++
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if dialect == DialectPOSIX && ch == '`' {
+			endIdx, c, msg := consumeBalancedBacktick(s, i)
+			if c != DenialNone {
+				return 0, c, msg
+			}
+			i = endIdx
+			continue
+		}
+		if ch == '(' {
+			depth++
+			continue
+		}
+		if ch == ')' {
+			depth--
+			if depth == 0 {
+				return i, DenialNone, ""
+			}
+		}
+	}
+	if quote != 0 {
+		return 0, DenialSyntaxUnclosedQuote, "unclosed quote inside subexpression"
+	}
+	return 0, DenialSyntaxUnclosedQuote, "unclosed '(' or '$(...)' subexpression"
+}
+
+func consumeBalancedBacktick(s string, openIdx int) (closeIdx int, code DenialCode, errMsg string) {
+	var quote byte
+	for i := openIdx + 1; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '`' {
+			return i, DenialNone, ""
+		}
+	}
+	return 0, DenialSyntaxUnclosedQuote, "unclosed backtick command substitution"
+}
+
+func unescapePOSIXBacktickBody(raw string) string {
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			nxt := raw[i+1]
+			if nxt == '`' || nxt == '\\' || nxt == '$' {
+				b.WriteByte(nxt)
+				i++
+				continue
+			}
+		}
+		b.WriteByte(raw[i])
+	}
+	return b.String()
+}
+
+func consumeBalancedBrace(s string, openIdx int, dialect ShellDialect) (closeIdx int, code DenialCode, errMsg string) {
+	depth := 1
+	var quote byte
+	for i := openIdx + 1; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if quote == '\'' {
+				if dialect == DialectPowerShell && ch == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				if ch == '\'' {
+					quote = 0
+				}
+				continue
+			}
+			if dialect == DialectPowerShell {
+				if ch == '`' && i+1 < len(s) {
+					i++
+					continue
+				}
+				if ch == '"' && i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+					endIdx, c, msg := consumeBalancedParen(s, i+1, dialect)
+					if c != DenialNone {
+						return 0, c, msg
+					}
+					i = endIdx
+					continue
+				}
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if dialect == DialectPowerShell && ch == '`' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if ch == '#' && (i == openIdx+1 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r' || s[i-1] == ';' || s[i-1] == '{') {
+			for i+1 < len(s) && s[i+1] != '\n' && s[i+1] != '\r' {
+				i++
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+			endIdx, c, msg := consumeBalancedParen(s, i+1, dialect)
+			if c != DenialNone {
+				return 0, c, msg
+			}
+			i = endIdx
+			continue
+		}
+		if ch == '{' {
+			depth++
+			continue
+		}
+		if ch == '}' {
+			depth--
+			if depth == 0 {
+				return i, DenialNone, ""
+			}
+		}
+	}
+	if quote != 0 {
+		return 0, DenialSyntaxUnclosedQuote, "unclosed quote inside PowerShell scriptblock"
+	}
+	return 0, DenialSyntaxUnclosedQuote, "unclosed '{' scriptblock"
+}
+
+func splitSegmentsForDialect(cmdLine string, dialect ShellDialect) ([]shellSegment, DenialCode, string) {
+	return splitSegmentsForDialectWithCompat(cmdLine, dialect, false)
+}
+
+func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, autoCompat bool) ([]shellSegment, DenialCode, string) {
+	if dialect == DialectCmd {
+		return splitCmdSegmentsChecked(cmdLine)
+	}
+	if dialect != DialectPowerShell {
+		dialect = DialectPOSIX
+	}
 	var segs []shellSegment
 	var cur strings.Builder
 	var quote byte
@@ -100,16 +485,137 @@ func splitShellSegmentsWithOp(cmdLine string) []shellSegment {
 	for i := 0; i < len(cmdLine); i++ {
 		ch := cmdLine[i]
 		if quote != 0 {
+			if quote == '\'' {
+				if dialect == DialectPowerShell && ch == '\'' && i+1 < len(cmdLine) && cmdLine[i+1] == '\'' {
+					cur.WriteString("''")
+					i++
+					continue
+				}
+				cur.WriteByte(ch)
+				if ch == '\'' {
+					quote = 0
+				}
+				continue
+			}
+			// quote == '"'
+			if dialect == DialectPOSIX {
+				if ch == '\\' && i+1 < len(cmdLine) {
+					nxt := cmdLine[i+1]
+					if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' || nxt == '\n' {
+						cur.WriteByte(ch)
+						cur.WriteByte(nxt)
+						i++
+						continue
+					}
+				}
+				if ch == '$' && i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
+					endIdx, c, msg := consumeBalancedParen(cmdLine, i+1, dialect)
+					if c != DenialNone {
+						return nil, c, msg
+					}
+					cur.WriteString(cmdLine[i : endIdx+1])
+					i = endIdx
+					continue
+				}
+				if ch == '`' {
+					endIdx, c, msg := consumeBalancedBacktick(cmdLine, i)
+					if c != DenialNone {
+						return nil, c, msg
+					}
+					cur.WriteString(cmdLine[i : endIdx+1])
+					i = endIdx
+					continue
+				}
+			} else { // DialectPowerShell
+				if ch == '`' && i+1 < len(cmdLine) {
+					cur.WriteByte(ch)
+					cur.WriteByte(cmdLine[i+1])
+					i++
+					continue
+				}
+				if ch == '"' && i+1 < len(cmdLine) && cmdLine[i+1] == '"' {
+					cur.WriteString(`""`)
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
+					endIdx, c, msg := consumeBalancedParen(cmdLine, i+1, dialect)
+					if c != DenialNone {
+						return nil, c, msg
+					}
+					cur.WriteString(cmdLine[i : endIdx+1])
+					i = endIdx
+					continue
+				}
+			}
 			cur.WriteByte(ch)
-			if ch == quote {
+			if ch == '"' {
 				quote = 0
 			}
 			continue
+		}
+
+		// Unquoted
+		if dialect == DialectPOSIX && ch == '\\' && i+1 < len(cmdLine) {
+			cur.WriteByte(ch)
+			cur.WriteByte(cmdLine[i+1])
+			i++
+			continue
+		}
+		if dialect == DialectPowerShell && ch == '`' && i+1 < len(cmdLine) {
+			cur.WriteByte(ch)
+			cur.WriteByte(cmdLine[i+1])
+			i++
+			continue
+		}
+		if ch == '#' {
+			atWordStart := i == 0
+			if !atWordStart {
+				prev := cmdLine[i-1]
+				atWordStart = prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' ||
+					prev == ';' || prev == '&' || prev == '|' || prev == '(' || prev == '{'
+			}
+			if atWordStart {
+				for i+1 < len(cmdLine) && cmdLine[i+1] != '\n' && cmdLine[i+1] != '\r' {
+					i++
+				}
+				continue
+			}
 		}
 		if ch == '\'' || ch == '"' {
 			quote = ch
 			cur.WriteByte(ch)
 			continue
+		}
+		if (ch == '$' || (dialect == DialectPowerShell && ch == '@')) && i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
+			endIdx, c, msg := consumeBalancedParen(cmdLine, i+1, dialect)
+			if c != DenialNone {
+				return nil, c, msg
+			}
+			cur.WriteString(cmdLine[i : endIdx+1])
+			i = endIdx
+			continue
+		}
+		if dialect == DialectPOSIX && ch == '`' {
+			endIdx, c, msg := consumeBalancedBacktick(cmdLine, i)
+			if c != DenialNone {
+				return nil, c, msg
+			}
+			cur.WriteString(cmdLine[i : endIdx+1])
+			i = endIdx
+			continue
+		}
+		if (dialect == DialectPowerShell || (autoCompat && (strings.TrimSpace(cur.String()) == "&" || strings.TrimSpace(cur.String()) == "."))) && ch == '{' {
+			// Skip PowerShell ${...} variable braces here; only scriptblock '{' needs brace balancing.
+			if i == 0 || cmdLine[i-1] != '$' {
+				endIdx, c, msg := consumeBalancedBrace(cmdLine, i, DialectPowerShell)
+				if c != DenialNone {
+					return nil, c, msg
+				}
+				cur.WriteString(cmdLine[i : endIdx+1])
+				i = endIdx
+				continue
+			}
 		}
 		if ch == '\n' || ch == '\r' || ch == ';' {
 			flush(";")
@@ -141,23 +647,14 @@ func splitShellSegmentsWithOp(cmdLine string) []shellSegment {
 		}
 		cur.WriteByte(ch)
 	}
-	flush("")
-	return segs
-}
-
-// splitCmdSegments splits a cmd.exe command payload on unquoted, unescaped
-// &, &&, |, ||, and newlines while respecting double quotes, `^` caret escapes,
-// and >& / <& stream redirections (F-004).
-func splitCmdSegments(cmdLine string) []string {
-	segs := splitCmdSegmentsWithOp(cmdLine)
-	out := make([]string, len(segs))
-	for i, s := range segs {
-		out[i] = s.text
+	if quote != 0 {
+		return nil, DenialSyntaxUnclosedQuote, fmt.Sprintf("unclosed %c quote in command", quote)
 	}
-	return out
+	flush("")
+	return segs, DenialNone, ""
 }
 
-func splitCmdSegmentsWithOp(cmdLine string) []shellSegment {
+func splitCmdSegmentsChecked(cmdLine string) ([]shellSegment, DenialCode, string) {
 	var segs []shellSegment
 	var cur strings.Builder
 	inQuotes := false
@@ -189,6 +686,7 @@ func splitCmdSegmentsWithOp(cmdLine string) []shellSegment {
 		}
 		if ch == '^' {
 			if i+1 < len(cmdLine) {
+				cur.WriteByte(ch)
 				cur.WriteByte(cmdLine[i+1])
 				i++
 			}
@@ -225,97 +723,558 @@ func splitCmdSegmentsWithOp(cmdLine string) []shellSegment {
 		prevRedir = ch == '>' || ch == '<'
 		cur.WriteByte(ch)
 	}
+	if inQuotes {
+		return nil, DenialSyntaxUnclosedQuote, "unclosed double quote in cmd command"
+	}
 	flush("")
+	return segs, DenialNone, ""
+}
+
+func splitShellSegmentsWithOp(cmdLine string) []shellSegment {
+	segs, _, _ := splitSegmentsForDialect(cmdLine, DialectPOSIX)
 	return segs
 }
 
-func tokenizeSegment(seg string) []string {
-	var tokens []string
+// splitShellSegments splits a shell command line on ;, &&, ||, |, and newlines
+// ONLY outside single/double quotes.
+func splitShellSegments(cmdLine string) []string {
+	segs := splitShellSegmentsWithOp(cmdLine)
+	out := make([]string, len(segs))
+	for i, s := range segs {
+		out[i] = s.text
+	}
+	return out
+}
+
+func splitCmdSegmentsWithOp(cmdLine string) []shellSegment {
+	segs, _, _ := splitCmdSegmentsChecked(cmdLine)
+	return segs
+}
+
+// splitCmdSegments splits a cmd.exe command payload on unquoted, unescaped
+// &, &&, |, ||, and newlines while respecting double quotes, `^` caret escapes,
+// and >& / <& stream redirections (F-004).
+func splitCmdSegments(cmdLine string) []string {
+	segs := splitCmdSegmentsWithOp(cmdLine)
+	out := make([]string, len(segs))
+	for i, s := range segs {
+		out[i] = s.text
+	}
+	return out
+}
+
+func unescapePSChar(ch byte) byte {
+	switch ch {
+	case 'n':
+		return '\n'
+	case 'r':
+		return '\r'
+	case 't':
+		return '\t'
+	case '0':
+		return 0
+	default:
+		return ch
+	}
+}
+
+func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool) ([]shellToken, DenialCode, string) {
+	if dialect == "" || dialect == DialectAuto {
+		dialect = DialectPOSIX
+	}
+	var tokens []shellToken
 	var cur strings.Builder
+	var elemCur strings.Builder
+	var commaElems []shellToken
 	var quote byte
-	substDepth := 0
-	var subQuote byte
+
+	tokStart := 0
+	hasToken := false
+	tokQuoted := false
+	tokExpand := false
+	tokPctExpand := false
+	tokCmdSub := false
+	var tokCmdSubs []cmdSubst
+	tokRedir := false
+
+	elemHas := false
+	elemQuoted := false
+	elemExpand := false
+	elemPctExpand := false
+	elemCmdSub := false
+	var elemCmdSubs []cmdSubst
+	sawComma := false
+
+	flushElem := func() {
+		if !elemHas && elemCur.Len() == 0 && !elemQuoted {
+			return
+		}
+		commaElems = append(commaElems, shellToken{
+			val:          elemCur.String(),
+			quoted:       elemQuoted,
+			hasExpand:    elemExpand,
+			hasPctExpand: elemPctExpand,
+			hasCmdSub:    elemCmdSub,
+			cmdSubs:      elemCmdSubs,
+		})
+		elemCur.Reset()
+		elemHas = false
+		elemQuoted = false
+		elemExpand = false
+		elemPctExpand = false
+		elemCmdSub = false
+		elemCmdSubs = nil
+	}
+
+	flushToken := func(endIdx int) {
+		if !hasToken && cur.Len() == 0 && !tokQuoted {
+			return
+		}
+		if sawComma {
+			flushElem()
+		}
+		val := cur.String()
+		if dialect == DialectCmd {
+			if hasPercentVarPattern(val) {
+				tokExpand = true
+				tokPctExpand = true
+			}
+			if hasBangVarPattern(val) {
+				tokExpand = true
+			}
+		} else if autoCompat && hasPercentVarPattern(val) {
+			tokPctExpand = true
+		}
+		var elems []shellToken
+		if sawComma {
+			elems = commaElems
+		}
+		tokens = append(tokens, shellToken{
+			val:           val,
+			raw:           seg[tokStart:endIdx],
+			quoted:        tokQuoted,
+			hasExpand:     tokExpand,
+			hasPctExpand:  tokPctExpand,
+			hasCmdSub:     tokCmdSub,
+			cmdSubs:       tokCmdSubs,
+			hasInputRedir: tokRedir,
+			commaElems:    elems,
+		})
+		cur.Reset()
+		elemCur.Reset()
+		commaElems = nil
+		hasToken = false
+		tokQuoted = false
+		tokExpand = false
+		tokPctExpand = false
+		tokCmdSub = false
+		tokCmdSubs = nil
+		tokRedir = false
+		elemHas = false
+		elemQuoted = false
+		elemExpand = false
+		elemPctExpand = false
+		elemCmdSub = false
+		elemCmdSubs = nil
+		sawComma = false
+	}
+
+	writeBoth := func(b byte) {
+		cur.WriteByte(b)
+		elemCur.WriteByte(b)
+		hasToken = true
+		elemHas = true
+	}
+
+	writeStrBoth := func(s string) {
+		cur.WriteString(s)
+		elemCur.WriteString(s)
+		hasToken = true
+		elemHas = true
+	}
+
 	for i := 0; i < len(seg); i++ {
 		ch := seg[i]
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-			} else {
-				cur.WriteByte(ch)
+
+		if dialect == DialectCmd {
+			if quote != 0 {
+				if ch == '"' {
+					quote = 0
+					continue
+				}
+				writeBoth(ch)
+				continue
 			}
-			continue
-		}
-		if substDepth > 0 {
-			cur.WriteByte(ch)
-			if subQuote != 0 {
-				if ch == subQuote {
-					subQuote = 0
+			if ch == '"' {
+				if !hasToken {
+					tokStart = i
+				}
+				quote = '"'
+				tokQuoted = true
+				hasToken = true
+				elemQuoted = true
+				elemHas = true
+				continue
+			}
+			if ch == '^' {
+				if !hasToken {
+					tokStart = i
+				}
+				if i+1 < len(seg) {
+					writeBoth(seg[i+1])
+					i++
 				}
 				continue
 			}
-			if ch == '"' || ch == '\'' {
-				subQuote = ch
-			} else if ch == '$' && i+1 < len(seg) && seg[i+1] == '(' {
-				substDepth++
-				cur.WriteByte('(')
-				i++
-			} else if ch == '(' {
-				substDepth++
-			} else if ch == ')' {
-				substDepth--
+			if ch == ' ' || ch == '\t' {
+				flushToken(i)
+				continue
 			}
+			if !hasToken {
+				tokStart = i
+			}
+			if ch == '<' {
+				tokRedir = true
+			}
+			writeBoth(ch)
 			continue
 		}
-		if ch == '$' && i+1 < len(seg) && seg[i+1] == '(' {
-			substDepth = 1
-			cur.WriteString("$(")
+
+		// POSIX or PowerShell
+		if quote != 0 {
+			if quote == '\'' {
+				if dialect == DialectPowerShell && ch == '\'' && i+1 < len(seg) && seg[i+1] == '\'' {
+					writeBoth('\'')
+					i++
+					continue
+				}
+				if ch == '\'' {
+					quote = 0
+					continue
+				}
+				writeBoth(ch)
+				continue
+			}
+			// quote == '"'
+			if dialect == DialectPOSIX {
+				if ch == '\\' && i+1 < len(seg) {
+					nxt := seg[i+1]
+					if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' || nxt == '\n' {
+						writeBoth(nxt)
+						i++
+						continue
+					}
+					writeBoth(ch)
+					writeBoth(nxt)
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < len(seg) && seg[i+1] == '(' {
+					endIdx, c, msg := consumeBalancedParen(seg, i+1, dialect)
+					if c != DenialNone {
+						return nil, c, msg
+					}
+					body := seg[i+2 : endIdx]
+					cs := cmdSubst{body: body}
+					tokCmdSub = true
+					tokExpand = true
+					tokCmdSubs = append(tokCmdSubs, cs)
+					elemCmdSub = true
+					elemExpand = true
+					elemCmdSubs = append(elemCmdSubs, cs)
+					writeStrBoth(seg[i : endIdx+1])
+					i = endIdx
+					continue
+				}
+				if ch == '`' {
+					endIdx, c, msg := consumeBalancedBacktick(seg, i)
+					if c != DenialNone {
+						return nil, c, msg
+					}
+					body := unescapePOSIXBacktickBody(seg[i+1 : endIdx])
+					cs := cmdSubst{body: body, isBacktick: true}
+					tokCmdSub = true
+					tokExpand = true
+					tokCmdSubs = append(tokCmdSubs, cs)
+					elemCmdSub = true
+					elemExpand = true
+					elemCmdSubs = append(elemCmdSubs, cs)
+					writeStrBoth(seg[i : endIdx+1])
+					i = endIdx
+					continue
+				}
+				if ch == '$' && isDollarVarStart(seg, i) {
+					tokExpand = true
+					elemExpand = true
+				}
+			} else { // DialectPowerShell
+				if ch == '`' && i+1 < len(seg) {
+					writeBoth(unescapePSChar(seg[i+1]))
+					i++
+					continue
+				}
+				if ch == '"' && i+1 < len(seg) && seg[i+1] == '"' {
+					writeBoth('"')
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < len(seg) && seg[i+1] == '(' {
+					endIdx, c, msg := consumeBalancedParen(seg, i+1, dialect)
+					if c != DenialNone {
+						return nil, c, msg
+					}
+					body := seg[i+2 : endIdx]
+					cs := cmdSubst{body: body}
+					tokCmdSub = true
+					tokExpand = true
+					tokCmdSubs = append(tokCmdSubs, cs)
+					elemCmdSub = true
+					elemExpand = true
+					elemCmdSubs = append(elemCmdSubs, cs)
+					writeStrBoth(seg[i : endIdx+1])
+					i = endIdx
+					continue
+				}
+				if ch == '$' && isDollarVarStart(seg, i) {
+					tokExpand = true
+					elemExpand = true
+				}
+			}
+			if ch == '"' {
+				quote = 0
+				continue
+			}
+			writeBoth(ch)
+			continue
+		}
+
+		// Unquoted POSIX / PowerShell
+		if ch == ' ' || ch == '\t' {
+			flushToken(i)
+			continue
+		}
+		if !hasToken {
+			tokStart = i
+		}
+		if (dialect == DialectPowerShell || autoCompat) && cur.Len() == 0 && !tokQuoted && (ch == '&' || ch == '.') {
+			var nxt byte
+			if i+1 < len(seg) {
+				nxt = seg[i+1]
+			}
+			if nxt == '"' || nxt == '\'' || nxt == '{' || nxt == '(' || nxt == '$' {
+				tokens = append(tokens, shellToken{val: string(ch), raw: string(ch)})
+				hasToken = false
+				continue
+			}
+		}
+		if (dialect == DialectPowerShell || autoCompat) && ch == ',' {
+			sawComma = true
+			flushElem()
+			cur.WriteByte(ch)
+			hasToken = true
+			continue
+		}
+		if (dialect == DialectPowerShell || (autoCompat && len(tokens) > 0 && !tokens[len(tokens)-1].leadQuoted() && (tokens[len(tokens)-1].val == "&" || tokens[len(tokens)-1].val == "."))) && ch == '{' && !hasToken {
+			endIdx, c, msg := consumeBalancedBrace(seg, i, DialectPowerShell)
+			if c != DenialNone {
+				return nil, c, msg
+			}
+			body := strings.TrimSpace(seg[i+1 : endIdx])
+			tokens = append(tokens, shellToken{
+				val:     body,
+				raw:     seg[i : endIdx+1],
+				isBlock: true,
+			})
+			hasToken = false
+			i = endIdx
+			continue
+		}
+		if ch == '(' && !hasToken {
+			endIdx, c, msg := consumeBalancedParen(seg, i, dialect)
+			if c != DenialNone {
+				return nil, c, msg
+			}
+			inner := strings.TrimSpace(seg[i+1 : endIdx])
+			var cs []cmdSubst
+			if dialect == DialectPowerShell && inner != "" {
+				cs = []cmdSubst{{body: inner}}
+			}
+			tokens = append(tokens, shellToken{
+				val:         seg[i : endIdx+1],
+				raw:         seg[i : endIdx+1],
+				hasExpand:   dialect == DialectPowerShell,
+				hasCmdSub:   dialect == DialectPowerShell && len(cs) > 0,
+				cmdSubs:     cs,
+				isParenExpr: true,
+			})
+			hasToken = false
+			i = endIdx
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			tokQuoted = true
+			hasToken = true
+			elemQuoted = true
+			elemHas = true
+			continue
+		}
+		if dialect == DialectPOSIX && ch == '\\' && i+1 < len(seg) {
+			writeBoth(seg[i+1])
 			i++
 			continue
 		}
-		if ch == '"' || ch == '\'' {
-			quote = ch
+		if dialect == DialectPowerShell && ch == '`' && i+1 < len(seg) {
+			writeBoth(unescapePSChar(seg[i+1]))
+			i++
 			continue
 		}
-		if ch == ' ' || ch == '\t' {
-			if cur.Len() > 0 {
-				tokens = append(tokens, cur.String())
-				cur.Reset()
+		if (ch == '$' || (dialect == DialectPowerShell && ch == '@')) && i+1 < len(seg) && seg[i+1] == '(' {
+			endIdx, c, msg := consumeBalancedParen(seg, i+1, dialect)
+			if c != DenialNone {
+				return nil, c, msg
 			}
+			body := seg[i+2 : endIdx]
+			cs := cmdSubst{body: body}
+			tokCmdSub = true
+			tokExpand = true
+			tokCmdSubs = append(tokCmdSubs, cs)
+			elemCmdSub = true
+			elemExpand = true
+			elemCmdSubs = append(elemCmdSubs, cs)
+			writeStrBoth(seg[i : endIdx+1])
+			i = endIdx
 			continue
 		}
-		cur.WriteByte(ch)
+		if dialect == DialectPOSIX && ch == '`' {
+			endIdx, c, msg := consumeBalancedBacktick(seg, i)
+			if c != DenialNone {
+				return nil, c, msg
+			}
+			body := unescapePOSIXBacktickBody(seg[i+1 : endIdx])
+			cs := cmdSubst{body: body, isBacktick: true}
+			tokCmdSub = true
+			tokExpand = true
+			tokCmdSubs = append(tokCmdSubs, cs)
+			elemCmdSub = true
+			elemExpand = true
+			elemCmdSubs = append(elemCmdSubs, cs)
+			writeStrBoth(seg[i : endIdx+1])
+			i = endIdx
+			continue
+		}
+		if ch == '$' && isDollarVarStart(seg, i) {
+			tokExpand = true
+			elemExpand = true
+		}
+		if ch == '<' {
+			tokRedir = true
+		}
+		if ch == '(' && cur.Len() > 0 {
+			// Check balanced paren inside token like foo=(a b) or [Environment]::SetEnvironmentVariable(...)
+			endIdx, c, msg := consumeBalancedParen(seg, i, dialect)
+			if c != DenialNone {
+				return nil, c, msg
+			}
+			// If PowerShell $() inside, scan subexprs
+			inner := seg[i+1 : endIdx]
+			if dialect == DialectPowerShell && strings.Contains(inner, "$(") {
+				// collect nested $(...) cleanly
+				if subToks, sc, smsg := tokenizeSegmentForDialect(inner, dialect, autoCompat); sc == DenialNone {
+					for _, st := range subToks {
+						if st.hasExpand {
+							tokExpand = true
+							elemExpand = true
+						}
+						if st.hasCmdSub {
+							tokCmdSub = true
+							tokCmdSubs = append(tokCmdSubs, st.cmdSubs...)
+							elemCmdSub = true
+							elemCmdSubs = append(elemCmdSubs, st.cmdSubs...)
+						}
+					}
+				} else {
+					return nil, sc, smsg
+				}
+			}
+			writeStrBoth(seg[i : endIdx+1])
+			i = endIdx
+			continue
+		}
+		writeBoth(ch)
 	}
-	if cur.Len() > 0 {
-		tokens = append(tokens, cur.String())
+	if quote != 0 {
+		return nil, DenialSyntaxUnclosedQuote, fmt.Sprintf("unclosed %c quote in segment", quote)
 	}
-	return tokens
+	flushToken(len(seg))
+	return tokens, DenialNone, ""
 }
 
-func quoteJoinArgs(args []string) string {
+func tokenizeSegment(seg string) []string {
+	toks, _, _ := tokenizeSegmentForDialect(seg, DialectPOSIX, true)
+	out := make([]string, len(toks))
+	for i, t := range toks {
+		out[i] = t.val
+	}
+	return out
+}
+
+func quoteJoinArgsForDialect(args []string, dialect ShellDialect) string {
 	parts := make([]string, 0, len(args))
 	for _, a := range args {
 		if a == "" {
 			parts = append(parts, `""`)
 			continue
 		}
-		if strings.ContainsAny(a, " \t\"'") {
-			if !strings.ContainsRune(a, '"') {
-				parts = append(parts, `"`+a+`"`)
-			} else if !strings.ContainsRune(a, '\'') {
-				parts = append(parts, `'`+a+`'`)
-			} else {
-				parts = append(parts, a)
-			}
+		if !strings.ContainsAny(a, " \t\n\r\"'`$&|;<>(){}*?~#\\^%!") {
+			parts = append(parts, a)
 			continue
 		}
-		parts = append(parts, a)
+		switch dialect {
+		case DialectPowerShell:
+			parts = append(parts, `'`+strings.ReplaceAll(a, `'`, `''`)+`'`)
+		case DialectCmd:
+			if !strings.ContainsRune(a, '"') {
+				parts = append(parts, `"`+a+`"`)
+			} else {
+				// Split on '"' and splice literal '^"' between double-quoted segments.
+				segs := strings.Split(a, `"`)
+				var b strings.Builder
+				for idx, seg := range segs {
+					if idx > 0 {
+						b.WriteString(`^"`)
+					}
+					if seg != "" {
+						b.WriteByte('"')
+						b.WriteString(seg)
+						b.WriteByte('"')
+					}
+				}
+				parts = append(parts, b.String())
+			}
+		default: // DialectPOSIX / DialectAuto
+			parts = append(parts, `'`+strings.ReplaceAll(a, `'`, `'\''`)+`'`)
+		}
 	}
 	return strings.Join(parts, " ")
 }
 
+func quoteJoinArgs(args []string) string {
+	return quoteJoinArgsForDialect(args, DialectPOSIX)
+}
+
+func tokenSliceValues(toks []shellToken) []string {
+	out := make([]string, len(toks))
+	for i, t := range toks {
+		out[i] = t.val
+	}
+	return out
+}
+
 // IsGitCommitCommand reports whether any command segment executes `git commit`.
 func IsGitCommitCommand(cmdLine string) bool {
-	for _, t := range parseGitGateTargets(cmdLine, "") {
+	res := ParseCommand(cmdLine, "")
+	for _, t := range res.Targets {
 		if t.action == "commit" {
 			return true
 		}
@@ -323,73 +1282,14 @@ func IsGitCommitCommand(cmdLine string) bool {
 	return false
 }
 
-// isCrossVerifyApproveCommand reports whether any shell segment invokes `crossverify approve`,
-// including through single-level POSIX/cmd/PowerShell wrappers.
-// Agents are unconditionally forbidden from self-approving audits via PreToolUse.
+// isCrossVerifyApproveCommand reports whether any shell segment invokes `crossverify approve`
+// or `crossverify override`.
 func isCrossVerifyApproveCommand(cmdLine string) bool {
-	return scanApproveCommand(cmdLine, false, 0)
+	return ParseCommand(cmdLine, "").ForbiddenCmd != ""
 }
 
 func stripCmdEchoPrefix(seg string) string {
 	return strings.TrimSpace(strings.TrimLeft(seg, "@ \t"))
-}
-
-func scanApproveCommand(cmdLine string, isCmdSyntax bool, depth int) bool {
-	segments := splitShellSegments(cmdLine)
-	if isCmdSyntax {
-		segments = splitCmdSegments(cmdLine)
-	}
-	for _, seg := range segments {
-		workSeg := strings.TrimSpace(seg)
-		if workSeg == "" {
-			continue
-		}
-		for {
-			if isCmdSyntax {
-				workSeg = stripCmdEchoPrefix(workSeg)
-			}
-			if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
-				workSeg = strings.TrimSpace(workSeg[1:])
-				continue
-			}
-			break
-		}
-		workSeg = strings.TrimRight(workSeg, ")")
-		if isCmdSyntax {
-			workSeg = stripCmdEchoPrefix(workSeg)
-		}
-		if workSeg == "" {
-			continue
-		}
-		tokens := tokenizeSegment(workSeg)
-		i, _, _, _, _ := scanLeadingEnvAndCall(tokens, "", "", "", false)
-		if i >= len(tokens) {
-			continue
-		}
-		if depth < 2 {
-			if wrapped, childIsCmd, ok := unwrapShellWrapper(tokens[i:]); ok {
-				if scanApproveCommand(wrapped, childIsCmd, depth+1) {
-					return true
-				}
-				continue
-			}
-		}
-		exe := strings.ToLower(filepath.Base(strings.Trim(tokens[i], `"'`)))
-		if exe != "crossverify" && exe != "crossverify.exe" {
-			continue
-		}
-		for j := i + 1; j < len(tokens); j++ {
-			tok := strings.Trim(tokens[j], `"'`)
-			if strings.HasPrefix(tok, "-") {
-				continue
-			}
-			if strings.EqualFold(tok, "approve") {
-				return true
-			}
-			break
-		}
-	}
-	return false
 }
 
 func valueHasDynamicExpansion(raw string) bool {
@@ -400,15 +1300,48 @@ func valueHasDynamicExpansion(raw string) bool {
 	return strings.Contains(trimmed, "$(") || strings.ContainsRune(trimmed, '`') || strings.ContainsRune(trimmed, '$')
 }
 
+func valueHasDynamicExpansionForDialect(raw string, dialect ShellDialect) bool {
+	trimmed := strings.TrimSpace(raw)
+	if strings.EqualFold(trimmed, "$null") {
+		return false
+	}
+	if dialect == DialectCmd {
+		return hasPercentVarPattern(trimmed) || hasBangVarPattern(trimmed)
+	}
+	// If single-quoted literal with no escapes breaking out, static.
+	if len(trimmed) >= 2 && trimmed[0] == '\'' && trimmed[len(trimmed)-1] == '\'' {
+		if dialect == DialectPOSIX && !strings.ContainsRune(trimmed[1:len(trimmed)-1], '\'') {
+			return false
+		}
+		if dialect == DialectPowerShell && !strings.Contains(strings.ReplaceAll(trimmed[1:len(trimmed)-1], "''", ""), "'") {
+			return false
+		}
+	}
+	return strings.Contains(trimmed, "$(") || strings.ContainsRune(trimmed, '`') || strings.ContainsRune(trimmed, '$')
+}
+
+func hasPowerShellEnvPrefix(key string) bool {
+	k := strings.TrimSpace(strings.Trim(key, `"'`))
+	low := strings.ToLower(k)
+	return strings.HasPrefix(low, "$env:") || strings.HasPrefix(low, "${env:") || strings.HasPrefix(low, "env:")
+}
+
 func stripEnvPrefix(key string) string {
-	low := strings.ToLower(key)
+	k := strings.TrimSpace(strings.Trim(key, `"'`))
+	low := strings.ToLower(k)
+	if strings.HasPrefix(low, "${env:") && strings.HasSuffix(k, "}") {
+		k = k[len("${env:") : len(k)-1]
+		return strings.TrimLeft(k, `/\`)
+	}
 	if strings.HasPrefix(low, "$env:") {
-		return key[len("$env:"):]
+		k = k[len("$env:"):]
+		return strings.TrimLeft(k, `/\`)
 	}
 	if strings.HasPrefix(low, "env:") {
-		return key[len("env:"):]
+		k = k[len("env:"):]
+		return strings.TrimLeft(k, `/\`)
 	}
-	return key
+	return k
 }
 
 func copyEnvMap(src map[string]trackedEnvValue) map[string]trackedEnvValue {
@@ -419,11 +1352,11 @@ func copyEnvMap(src map[string]trackedEnvValue) map[string]trackedEnvValue {
 	return dst
 }
 
-func lookupTrackedEnv(envMap map[string]trackedEnvValue, name string) (trackedEnvValue, bool) {
+func lookupTrackedEnv(envMap map[string]trackedEnvValue, name string, caseInsensitive bool) (trackedEnvValue, bool) {
 	if v, ok := envMap[name]; ok {
 		return v, true
 	}
-	if runtime.GOOS == "windows" {
+	if caseInsensitive || runtime.GOOS == "windows" {
 		for k, v := range envMap {
 			if strings.EqualFold(k, name) {
 				return v, true
@@ -434,17 +1367,25 @@ func lookupTrackedEnv(envMap map[string]trackedEnvValue, name string) (trackedEn
 }
 
 func scanLeadingEnvAndCall(tokens []string, initIndex, initGitDir, initWorkTree string, initSkip bool) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, skipVal bool) {
-	cmdIdx, indexVal, gitDirVal, workTreeVal, skipVal, _, _ = scanLeadingEnvAndCallWithEnv(tokens, initIndex, initGitDir, initWorkTree, initSkip, nil, false)
+	st := make([]shellToken, len(tokens))
+	for i, s := range tokens {
+		st[i] = shellToken{val: s, hasExpand: valueHasDynamicExpansion(s)}
+	}
+	cmdIdx, indexVal, gitDirVal, workTreeVal, skipVal, _, _, _ = scanLeadingEnvAndCallWithTokens(
+		st, DialectPOSIX, true, initIndex, initGitDir, initWorkTree, initSkip, nil, false,
+	)
 	return
 }
 
-func scanLeadingEnvAndCallWithEnv(
-	tokens []string,
+func scanLeadingEnvAndCallWithTokens(
+	tokens []shellToken,
+	dialect ShellDialect,
+	autoCompat bool,
 	initIndex, initGitDir, initWorkTree string,
 	initSkip bool,
 	initEnv map[string]trackedEnvValue,
 	initIgnoreEnv bool,
-) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, skipVal bool, segEnv map[string]trackedEnvValue, ignoreProcEnv bool) {
+) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, skipVal bool, segEnv map[string]trackedEnvValue, ignoreProcEnv bool, dynGitEnvErr string) {
 	indexVal = initIndex
 	gitDirVal = initGitDir
 	workTreeVal = initWorkTree
@@ -452,7 +1393,12 @@ func scanLeadingEnvAndCallWithEnv(
 	segEnv = copyEnvMap(initEnv)
 	ignoreProcEnv = initIgnoreEnv
 
-	applyEnv := func(name, val string) {
+	caseInsensitive := runtime.GOOS == "windows" || dialect == DialectPowerShell || dialect == DialectCmd
+
+	applyEnv := func(name, val string, dyn bool) {
+		if dyn && dynGitEnvErr == "" {
+			dynGitEnvErr = fmt.Sprintf("CrossVerify gate: dynamically expanded environment variable %s cannot be resolved statically; failing closed.", name)
+		}
 		switch name {
 		case "GIT_INDEX_FILE":
 			indexVal = val
@@ -466,183 +1412,1025 @@ func scanLeadingEnvAndCallWithEnv(
 	i := 0
 	for i < len(tokens) {
 		tok := tokens[i]
-		if tok == "&" || strings.EqualFold(tok, "call") {
-			i++
+		if !tok.leadQuoted() {
+			if (dialect == DialectPowerShell || autoCompat) && (tok.val == "&" || (tok.val == "." && i+1 < len(tokens))) {
+				i++
+				continue
+			}
+			if (dialect == DialectCmd || autoCompat) && strings.EqualFold(tok.val, "call") {
+				i++
+				continue
+			}
+		}
+		if (dialect == DialectPOSIX || autoCompat) && !tok.leadQuoted() {
+			if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
+				rawName := tok.val[:eq]
+				tokCI := caseInsensitive || hasPowerShellEnvPrefix(rawName)
+				key := canonicalTrackedEnvKeyWithCase(rawName, tokCI)
+				rawVal := tok.val[eq+1:]
+				val := unwrapEnvAssignmentValue(rawVal)
+				dyn := tok.hasExpand || valueHasDynamicExpansion(rawVal)
+				if canon := canonicalGitEnvKeyWithCase(key, tokCI); canon != "" {
+					applyEnv(canon, val, dyn)
+				}
+				if isSkipHookEnvKey(key) {
+					skipVal = val == "1" && !dyn
+				}
+				if key != "" {
+					segEnv[key] = trackedEnvValue{val: val, set: true, dynamic: dyn}
+				}
+				i++
+				continue
+			}
+		}
+		break
+	}
+	return i, indexVal, gitDirVal, workTreeVal, skipVal, segEnv, ignoreProcEnv, dynGitEnvErr
+}
+
+type wrapperSpec struct {
+	isWrapper       bool
+	childScript     string
+	childDialect    ShellDialect
+	childDir        string
+	childEnv        map[string]trackedEnvValue
+	childIndex      string
+	childGitDir     string
+	childWorkTree   string
+	childSkip       bool
+	childIgnoreEnv  bool
+	childDynEnvErr  string
+	childCmdDelayed bool
+	failCode        DenialCode
+	failErr         string
+	noCommand       bool
+}
+
+func isShellExeName(exe string) bool {
+	switch exe {
+	case "sh", "sh.exe", "bash", "bash.exe", "zsh", "zsh.exe", "dash", "dash.exe",
+		"pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe":
+		return true
+	}
+	return false
+}
+
+func decodePowerShellEncodedCommand(raw string) (string, bool) {
+	s := strings.TrimSpace(strings.Trim(raw, `"'`))
+	if s == "" || valueHasDynamicExpansion(s) {
+		return "", false
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, s)
+	if cleaned == "" {
+		return "", false
+	}
+	rawBytes, err := base64.StdEncoding.DecodeString(cleaned)
+	if err != nil || len(rawBytes) < 2 || len(rawBytes)%2 != 0 {
+		return "", false
+	}
+	u16 := make([]uint16, len(rawBytes)/2)
+	for k := 0; k < len(u16); k++ {
+		u16[k] = uint16(rawBytes[2*k]) | uint16(rawBytes[2*k+1])<<8
+	}
+	decoded := string(utf16.Decode(u16))
+	if strings.TrimSpace(decoded) == "" || strings.ContainsRune(decoded, '\x00') {
+		return "", false
+	}
+	for _, r := range decoded {
+		if r == utf8.RuneError {
+			return "", false
+		}
+	}
+	return decoded, true
+}
+
+func isTokenDynamic(tok shellToken, dialect ShellDialect) bool {
+	if tok.hasExpand || tok.hasCmdSub || tok.isParenExpr || tok.hasPctExpand {
+		return true
+	}
+	if dialect == DialectCmd {
+		return hasPercentVarPattern(tok.val) || hasBangVarPattern(tok.val)
+	}
+	if dialect == DialectAuto && hasPercentVarPattern(tok.val) {
+		return true
+	}
+	return false
+}
+
+func flattenStartProcessArgs(toks []shellToken) ([]shellToken, bool) {
+	var out []shellToken
+	for _, t := range toks {
+		if len(t.commaElems) > 0 {
+			for _, ce := range t.commaElems {
+				if ce.val == "" && !ce.quoted {
+					continue
+				}
+				out = append(out, ce)
+			}
 			continue
 		}
-		if strings.EqualFold(tok, "env") {
-			i++
-			for i < len(tokens) {
-				et := tokens[i]
-				if et == "-i" || et == "--ignore-environment" {
-					indexVal = ""
-					gitDirVal = ""
-					workTreeVal = ""
-					skipVal = false
-					segEnv = map[string]trackedEnvValue{}
-					ignoreProcEnv = true
-					i++
+		if strings.HasPrefix(t.val, "@(") && strings.HasSuffix(t.val, ")") && !t.quoted {
+			inner := strings.TrimSpace(t.val[2 : len(t.val)-1])
+			if inner == "" {
+				continue
+			}
+			subToks, code, _ := tokenizeSegmentForDialect(inner, DialectPowerShell, false)
+			if code != DenialNone {
+				return nil, false
+			}
+			subFlat, ok := flattenStartProcessArgs(subToks)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, subFlat...)
+			continue
+		}
+		out = append(out, t)
+	}
+	return out, true
+}
+
+type simplePrefixSpec struct {
+	boolFlags     []string
+	valueFlags    []string
+	valuePrefixes []string
+	noCmdFlags    []string
+	allowClearEnv bool
+	allowNegNum   bool
+	takesDuration bool
+}
+
+var simplePrefixSpecs = map[string]simplePrefixSpec{
+	"command": {boolFlags: []string{"-p"}, noCmdFlags: []string{"-v", "-V"}},
+	"exec":    {boolFlags: []string{"-l"}, valueFlags: []string{"-a"}, allowClearEnv: true},
+	"nohup":   {noCmdFlags: []string{"--help", "--version"}},
+	"time":    {boolFlags: []string{"-p", "-a", "--append", "-v", "--verbose", "-q", "--quiet"}, valueFlags: []string{"-o", "--output", "-f", "--format"}, valuePrefixes: []string{"--output=", "--format="}},
+	"timeout": {boolFlags: []string{"--preserve-status", "--foreground", "-v", "--verbose"}, valueFlags: []string{"-k", "--kill-after", "-s", "--signal"}, valuePrefixes: []string{"--kill-after=", "--signal=", "-k", "-s"}, takesDuration: true},
+	"nice":    {valueFlags: []string{"-n", "--adjustment"}, valuePrefixes: []string{"--adjustment="}, allowNegNum: true},
+	"stdbuf":  {valueFlags: []string{"-i", "--input", "-o", "--output", "-e", "--error"}, valuePrefixes: []string{"--input=", "--output=", "--error=", "-i", "-o", "-e"}},
+}
+
+func stringInSlice(s string, list []string) bool {
+	for _, item := range list {
+		if s == item {
+			return true
+		}
+	}
+	return false
+}
+
+func unwrapSimplePrefixWrapper(exe string, spec simplePrefixSpec, tokens []shellToken, dialect ShellDialect, res wrapperSpec) wrapperSpec {
+	res.isWrapper = true
+	res.childDialect = dialect
+	j := 1
+	for ; j < len(tokens); j++ {
+		tok := tokens[j]
+		if tok.leadQuoted() {
+			break
+		}
+		if tok.val == "--" {
+			j++
+			break
+		}
+		if stringInSlice(tok.val, spec.noCmdFlags) {
+			res.noCommand = true
+			return res
+		}
+		if spec.allowClearEnv && tok.val == "-c" {
+			res.childIndex = ""
+			res.childGitDir = ""
+			res.childWorkTree = ""
+			res.childSkip = false
+			res.childEnv = map[string]trackedEnvValue{}
+			res.childIgnoreEnv = true
+			continue
+		}
+		if stringInSlice(tok.val, spec.boolFlags) {
+			continue
+		}
+		if stringInSlice(tok.val, spec.valueFlags) {
+			if j+1 >= len(tokens) {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("%s %s missing value", exe, tok.val)
+				return res
+			}
+			j++
+			continue
+		}
+		matchedPrefix := false
+		for _, p := range spec.valuePrefixes {
+			if strings.HasPrefix(tok.val, p) && len(tok.val) > len(p) {
+				matchedPrefix = true
+				break
+			}
+		}
+		if matchedPrefix {
+			continue
+		}
+		if spec.allowNegNum && strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 {
+			rest := strings.TrimPrefix(tok.val[1:], "n")
+			allDigits := rest != ""
+			for k := 0; k < len(rest); k++ {
+				if rest[k] < '0' || rest[k] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				continue
+			}
+		}
+		if strings.HasPrefix(tok.val, "-") {
+			res.failCode = DenialUnsupportedSyntax
+			res.failErr = fmt.Sprintf("unsupported %s option %q", exe, tok.val)
+			return res
+		}
+		break
+	}
+	if spec.takesDuration {
+		if j >= len(tokens) {
+			res.failCode = DenialUnsupportedSyntax
+			res.failErr = fmt.Sprintf("%s missing duration", exe)
+			return res
+		}
+		j++
+	}
+	if j >= len(tokens) {
+		res.noCommand = true
+		return res
+	}
+	res.childScript = quoteJoinArgsForDialect(tokenSliceValues(tokens[j:]), res.childDialect)
+	return res
+}
+
+func unwrapWrapperOrSubshell(
+	tokens []shellToken,
+	dialect ShellDialect,
+	autoCompat bool,
+	curDir string,
+	segEnv map[string]trackedEnvValue,
+	segIndex, segGitDir, segWorkTree string,
+	segSkip, segIgnoreEnv bool,
+	segDynErr string,
+) wrapperSpec {
+	res := wrapperSpec{
+		childDir:       curDir,
+		childEnv:       copyEnvMap(segEnv),
+		childIndex:     segIndex,
+		childGitDir:    segGitDir,
+		childWorkTree:  segWorkTree,
+		childSkip:      segSkip,
+		childIgnoreEnv: segIgnoreEnv,
+		childDynEnvErr: segDynErr,
+	}
+	if len(tokens) == 0 {
+		return res
+	}
+	first := tokens[0]
+	if isTokenDynamic(first, dialect) {
+		return res
+	}
+	exe := exeBaseName(first.val)
+
+	// PowerShell literal scriptblock: { ... } (when preceded by '&' or '.')
+	// Note: '&' and '.' were stripped by scanLeadingEnvAndCallWithTokens; check if tokens[0].isBlock.
+	if first.isBlock && (dialect == DialectPowerShell || autoCompat) {
+		res.isWrapper = true
+		res.childDialect = DialectPowerShell
+		res.childScript = first.val
+		return res
+	}
+
+	applyChildEnv := func(rawName, val string, dyn, set, ci bool) {
+		key := canonicalTrackedEnvKeyWithCase(rawName, ci)
+		if canon := canonicalGitEnvKeyWithCase(key, ci); canon != "" {
+			if dyn && res.childDynEnvErr == "" {
+				res.childDynEnvErr = fmt.Sprintf("CrossVerify gate: dynamically expanded environment variable %s cannot be resolved statically; failing closed.", canon)
+			}
+			newVal := ""
+			if set {
+				newVal = val
+			}
+			switch canon {
+			case "GIT_INDEX_FILE":
+				res.childIndex = newVal
+			case "GIT_DIR":
+				res.childGitDir = newVal
+			case "GIT_WORK_TREE":
+				res.childWorkTree = newVal
+			}
+		}
+		if isSkipHookEnvKey(key) {
+			res.childSkip = set && !dyn && val == "1"
+		}
+		if key != "" {
+			if set {
+				res.childEnv[key] = trackedEnvValue{val: val, set: true, dynamic: dyn}
+			} else {
+				res.childEnv[key] = trackedEnvValue{set: false}
+			}
+		}
+	}
+
+	if spec, ok := simplePrefixSpecs[exe]; ok {
+		return unwrapSimplePrefixWrapper(exe, spec, tokens, dialect, res)
+	}
+
+	// Prefix wrappers & shells: env, sudo, sh/bash/zsh/dash, cmd, pwsh/powershell, Start-Process
+	switch exe {
+	case "env", "env.exe":
+		res.isWrapper = true
+		res.childDialect = dialect
+		if res.childDialect == "" || res.childDialect == DialectAuto {
+			res.childDialect = DialectPOSIX
+		}
+		stopFlags := false
+		var splitPrefix string
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if !stopFlags && !tok.leadQuoted() {
+				if tok.val == "--" {
+					stopFlags = true
+					j++
+					break
+				}
+				if tok.val == "-" || tok.val == "-i" || tok.val == "--ignore-environment" {
+					res.childIndex = ""
+					res.childGitDir = ""
+					res.childWorkTree = ""
+					res.childSkip = false
+					res.childEnv = map[string]trackedEnvValue{}
+					res.childIgnoreEnv = true
 					continue
 				}
-				if (et == "-u" || et == "--unset") && i+1 < len(tokens) {
-					key := canonicalTrackedEnvKey(tokens[i+1])
-					if canon := canonicalGitEnvKey(key); canon != "" {
-						applyEnv(canon, "")
-					}
-					if isSkipHookEnvKey(key) {
-						skipVal = false
-					}
-					if key != "" {
-						segEnv[key] = trackedEnvValue{set: false}
-					}
-					i += 2
+				if tok.val == "-0" || tok.val == "--null" || tok.val == "-v" || tok.val == "--debug" || tok.val == "--list-signal-handling" {
 					continue
 				}
-				if strings.HasPrefix(et, "--unset=") {
-					key := canonicalTrackedEnvKey(et[len("--unset="):])
-					if canon := canonicalGitEnvKey(key); canon != "" {
-						applyEnv(canon, "")
+				if tok.val == "--help" || tok.val == "--version" {
+					res.noCommand = true
+					return res
+				}
+				if tok.val == "-u" || tok.val == "--unset" {
+					if j+1 >= len(tokens) || isTokenDynamic(tokens[j+1], dialect) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "env -u/--unset missing or dynamic variable name"
+						return res
 					}
-					if isSkipHookEnvKey(key) {
-						skipVal = false
-					}
-					if key != "" {
-						segEnv[key] = trackedEnvValue{set: false}
-					}
-					i++
+					applyChildEnv(tokens[j+1].val, "", false, false, runtime.GOOS == "windows")
+					j++
 					continue
 				}
-				if eq := strings.IndexByte(et, '='); eq > 0 && !strings.HasPrefix(et, "-") {
-					key := canonicalTrackedEnvKey(et[:eq])
-					rawVal := et[eq+1:]
+				if strings.HasPrefix(tok.val, "--unset=") {
+					name := tok.val[len("--unset="):]
+					if name == "" || valueHasDynamicExpansion(name) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "env --unset= missing or dynamic variable name"
+						return res
+					}
+					applyChildEnv(name, "", false, false, runtime.GOOS == "windows")
+					continue
+				}
+				if tok.val == "-C" || tok.val == "--chdir" {
+					if j+1 >= len(tokens) || isTokenDynamic(tokens[j+1], dialect) || strings.TrimSpace(tokens[j+1].val) == "" {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "env -C/--chdir missing or dynamic directory"
+						return res
+					}
+					res.childDir = resolveDirStep(res.childDir, tokens[j+1].val)
+					j++
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--chdir=") {
+					dir := tok.val[len("--chdir="):]
+					if strings.TrimSpace(dir) == "" || valueHasDynamicExpansion(dir) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "env --chdir= missing or dynamic directory"
+						return res
+					}
+					res.childDir = resolveDirStep(res.childDir, dir)
+					continue
+				}
+				if strings.HasPrefix(tok.val, "-C") && len(tok.val) > 2 {
+					dir := tok.val[2:]
+					if valueHasDynamicExpansion(dir) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "env -C dynamic directory"
+						return res
+					}
+					res.childDir = resolveDirStep(res.childDir, dir)
+					continue
+				}
+				if tok.val == "-S" || tok.val == "--split-string" {
+					if j+1 >= len(tokens) || isTokenDynamic(tokens[j+1], dialect) || strings.TrimSpace(tokens[j+1].val) == "" {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "env -S/--split-string missing or dynamic payload"
+						return res
+					}
+					splitPrefix = tokens[j+1].val
+					j++
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--split-string=") {
+					sval := tok.val[len("--split-string="):]
+					if strings.TrimSpace(sval) == "" || valueHasDynamicExpansion(sval) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "env --split-string= missing or dynamic payload"
+						return res
+					}
+					splitPrefix = sval
+					continue
+				}
+				if strings.HasPrefix(tok.val, "-S") && len(tok.val) > 2 {
+					sval := tok.val[2:]
+					if valueHasDynamicExpansion(sval) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "env -S dynamic payload"
+						return res
+					}
+					splitPrefix = sval
+					continue
+				}
+				if tok.val == "-a" || tok.val == "--argv0" || tok.val == "--block-signal" || tok.val == "--ignore-signal" || tok.val == "--default-signal" {
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = fmt.Sprintf("env %s missing argument", tok.val)
+						return res
+					}
+					j++
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--argv0=") || strings.HasPrefix(tok.val, "--block-signal=") ||
+					strings.HasPrefix(tok.val, "--ignore-signal=") || strings.HasPrefix(tok.val, "--default-signal=") {
+					continue
+				}
+				if strings.HasPrefix(tok.val, "-") {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("unsupported env flag %q", tok.val)
+					return res
+				}
+			}
+			if !stopFlags {
+				if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
+					rawName := tok.val[:eq]
+					rawVal := tok.val[eq+1:]
 					val := unwrapEnvAssignmentValue(rawVal)
-					if canon := canonicalGitEnvKey(key); canon != "" {
-						applyEnv(canon, rawVal)
+					dyn := tok.hasExpand || valueHasDynamicExpansion(rawVal)
+					applyChildEnv(rawName, val, dyn, true, runtime.GOOS == "windows")
+					continue
+				}
+			}
+			break
+		}
+		var parts []string
+		if splitPrefix != "" {
+			parts = append(parts, splitPrefix)
+		}
+		if j < len(tokens) {
+			parts = append(parts, quoteJoinArgsForDialect(tokenSliceValues(tokens[j:]), res.childDialect))
+		}
+		if len(parts) == 0 {
+			res.noCommand = true
+			return res
+		}
+		res.childScript = strings.Join(parts, " ")
+		return res
+
+	case "sudo":
+		res.isWrapper = true
+		res.childDialect = dialect
+		stopFlags := false
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if !stopFlags && !tok.leadQuoted() {
+				if tok.val == "--" {
+					stopFlags = true
+					j++
+					break
+				}
+				if tok.val == "-E" || tok.val == "--preserve-env" || tok.val == "-n" || tok.val == "--non-interactive" ||
+					tok.val == "-H" || tok.val == "--set-home" || tok.val == "-S" || tok.val == "--stdin" ||
+					tok.val == "-b" || tok.val == "--background" || tok.val == "-k" || tok.val == "-K" || tok.val == "-P" {
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--preserve-env=") {
+					continue
+				}
+				if tok.val == "-s" || tok.val == "--shell" || tok.val == "-i" || tok.val == "--login" {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = fmt.Sprintf("sudo shell flag %q is opaque; failing closed", tok.val)
+					return res
+				}
+				if tok.val == "-D" || tok.val == "--chdir" {
+					if j+1 >= len(tokens) || isTokenDynamic(tokens[j+1], dialect) || strings.TrimSpace(tokens[j+1].val) == "" {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "sudo -D/--chdir missing or dynamic directory"
+						return res
 					}
-					if isSkipHookEnvKey(key) {
-						skipVal = val == "1"
+					res.childDir = resolveDirStep(res.childDir, tokens[j+1].val)
+					j++
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--chdir=") {
+					dir := tok.val[len("--chdir="):]
+					if strings.TrimSpace(dir) == "" || valueHasDynamicExpansion(dir) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "sudo --chdir= missing or dynamic directory"
+						return res
 					}
-					if key != "" {
-						segEnv[key] = trackedEnvValue{val: val, set: true, dynamic: valueHasDynamicExpansion(rawVal)}
+					res.childDir = resolveDirStep(res.childDir, dir)
+					continue
+				}
+				if tok.val == "-u" || tok.val == "--user" || tok.val == "-g" || tok.val == "--group" ||
+					tok.val == "-C" || tok.val == "-p" || tok.val == "--prompt" || tok.val == "-h" || tok.val == "--host" ||
+					tok.val == "-r" || tok.val == "--role" || tok.val == "-t" || tok.val == "--type" || tok.val == "-U" {
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = fmt.Sprintf("sudo %s missing argument", tok.val)
+						return res
 					}
-					i++
+					j++
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--user=") || strings.HasPrefix(tok.val, "--group=") || strings.HasPrefix(tok.val, "--prompt=") {
+					continue
+				}
+				if strings.HasPrefix(tok.val, "-") {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("unmodeled sudo option %q; failing closed", tok.val)
+					return res
+				}
+			}
+			if !stopFlags {
+				if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
+					rawName := tok.val[:eq]
+					rawVal := tok.val[eq+1:]
+					val := unwrapEnvAssignmentValue(rawVal)
+					dyn := tok.hasExpand || valueHasDynamicExpansion(rawVal)
+					applyChildEnv(rawName, val, dyn, true, runtime.GOOS == "windows")
+					continue
+				}
+			}
+			break
+		}
+		if j >= len(tokens) {
+			res.noCommand = true
+			return res
+		}
+		res.childScript = quoteJoinArgsForDialect(tokenSliceValues(tokens[j:]), res.childDialect)
+		return res
+
+	case "sh", "sh.exe", "bash", "bash.exe", "zsh", "zsh.exe", "dash", "dash.exe":
+		res.isWrapper = true
+		res.childDialect = DialectPOSIX
+		for j := 1; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				res.failCode = DenialSyntaxOpaqueExec
+				res.failErr = "POSIX shell positional script execution is opaque"
+				return res
+			}
+			if strings.HasPrefix(tok.val, "--") {
+				if tok.val == "--rcfile" || tok.val == "--init-file" ||
+					strings.HasPrefix(tok.val, "--rcfile=") || strings.HasPrefix(tok.val, "--init-file=") {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = fmt.Sprintf("shell init option %q alters execution context; failing closed", tok.val)
+					return res
+				}
+				if tok.val == "--help" || tok.val == "--version" {
+					res.noCommand = true
+					return res
+				}
+				if tok.val == "--login" || tok.val == "--norc" || tok.val == "--noprofile" || tok.val == "--posix" {
+					continue
+				}
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unrecognized shell option %q; failing closed", tok.val)
+				return res
+			}
+			if strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 {
+				flags := tok.val[1:]
+				if strings.ContainsRune(flags, 's') {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "shell -s reads commands from stdin; failing closed"
+					return res
+				}
+				if strings.ContainsRune(flags, 'c') {
+					if j+1 >= len(tokens) {
+						res.failCode = DenialSyntaxOpaqueExec
+						res.failErr = "shell -c missing command payload"
+						return res
+					}
+					payloadTok := tokens[j+1]
+					if payloadTok.val == "-" || strings.TrimSpace(payloadTok.val) == "" {
+						res.failCode = DenialSyntaxOpaqueExec
+						res.failErr = "shell -c has empty or stdin payload"
+						return res
+					}
+					if isDollarVarStart(payloadTok.val, 0) && !strings.ContainsAny(payloadTok.val, " \t;&|") {
+						res.failCode = DenialSyntaxOpaqueExec
+						res.failErr = "shell -c with dynamic variable payload is opaque"
+						return res
+					}
+					res.childScript = payloadTok.val
+					return res
+				}
+				if strings.HasSuffix(flags, "o") || strings.HasSuffix(flags, "O") {
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = fmt.Sprintf("shell option %q missing argument", tok.val)
+						return res
+					}
+					j++
+				}
+				continue
+			}
+			if strings.HasPrefix(tok.val, "+") && len(tok.val) > 1 {
+				flags := tok.val[1:]
+				if strings.HasSuffix(flags, "o") || strings.HasSuffix(flags, "O") {
+					j++
+				}
+				continue
+			}
+			res.failCode = DenialSyntaxOpaqueExec
+			res.failErr = "POSIX shell positional script execution is opaque"
+			return res
+		}
+		res.failCode = DenialSyntaxOpaqueExec
+		res.failErr = "interactive shell invocation without -c is opaque"
+		return res
+
+	case "cmd", "cmd.exe":
+		res.isWrapper = true
+		res.childDialect = DialectCmd
+		for j := 1; j < len(tokens); j++ {
+			low := strings.ToLower(tokens[j].val)
+			if low == "/c" || low == "/k" || low == "//c" || low == "//k" {
+				if j+1 >= len(tokens) {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "cmd /c missing command payload"
+					return res
+				}
+				if j+2 == len(tokens) {
+					res.childScript = tokens[j+1].val
+				} else {
+					res.childScript = quoteJoinArgsForDialect(tokenSliceValues(tokens[j+1:]), DialectCmd)
+				}
+				return res
+			}
+			if low == "/v:on" || low == "//v:on" {
+				res.childCmdDelayed = true
+				continue
+			}
+			if low == "/v:off" || low == "//v:off" || low == "/e:on" || low == "/e:off" ||
+				low == "/f:on" || low == "/f:off" || low == "/q" || low == "/a" || low == "/u" ||
+				low == "/d" || low == "/s" || low == "/x" || low == "/y" || strings.HasPrefix(low, "/t:") {
+				continue
+			}
+			if strings.HasPrefix(low, "/") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unrecognized cmd option %q; failing closed", tokens[j].val)
+				return res
+			}
+			res.failCode = DenialSyntaxOpaqueExec
+			res.failErr = "cmd invocation without /c or /k is opaque"
+			return res
+		}
+		res.failCode = DenialSyntaxOpaqueExec
+		res.failErr = "cmd invocation without /c or /k is opaque"
+		return res
+
+	case "pwsh", "pwsh.exe", "powershell", "powershell.exe":
+		res.isWrapper = true
+		res.childDialect = DialectPowerShell
+		for j := 1; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.leadQuoted() {
+				res.failCode = DenialSyntaxOpaqueExec
+				res.failErr = "PowerShell positional script execution is opaque"
+				return res
+			}
+			low := strings.ToLower(tok.val)
+			flagName := low
+			colonVal := ""
+			hasColon := false
+			if colonIdx := strings.IndexByte(low, ':'); colonIdx > 0 {
+				flagName = low[:colonIdx]
+				colonVal = tok.val[colonIdx+1:]
+				hasColon = true
+			}
+			isPSFlagPrefix := func(name, full, short string) bool {
+				if name == short || name == full {
+					return true
+				}
+				return len(name) >= 2 && strings.HasPrefix(full, name) && (short == "" || strings.HasPrefix(name, short) || strings.HasPrefix(full, name))
+			}
+			takeVal := func() (shellToken, bool) {
+				if hasColon {
+					return shellToken{val: colonVal, hasExpand: valueHasDynamicExpansion(colonVal)}, colonVal != ""
+				}
+				if j+1 >= len(tokens) {
+					return shellToken{}, false
+				}
+				j++
+				return tokens[j], true
+			}
+
+			if flagName == "-file" || flagName == "-f" || (len(flagName) >= 2 && strings.HasPrefix("-file", flagName)) {
+				res.failCode = DenialSyntaxOpaqueExec
+				res.failErr = "PowerShell -File execution is opaque; failing closed"
+				return res
+			}
+			if flagName == "-workingdirectory" || flagName == "-wd" || (len(flagName) >= 3 && strings.HasPrefix("-workingdirectory", flagName)) {
+				vtok, ok := takeVal()
+				if !ok || strings.TrimSpace(vtok.val) == "" || isTokenDynamic(vtok, dialect) {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = "PowerShell -WorkingDirectory missing or dynamic value"
+					return res
+				}
+				res.childDir = resolveDirStep(res.childDir, vtok.val)
+				continue
+			}
+			if flagName == "-encodedcommand" || flagName == "-enc" || flagName == "-ec" || flagName == "-e" ||
+				(len(flagName) >= 3 && strings.HasPrefix("-encodedcommand", flagName)) {
+				vtok, ok := takeVal()
+				if !ok || isTokenDynamic(vtok, dialect) {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "PowerShell -EncodedCommand missing or dynamic payload"
+					return res
+				}
+				decoded, decOK := decodePowerShellEncodedCommand(vtok.val)
+				if !decOK {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "PowerShell -EncodedCommand failed base64/UTF-16LE decoding"
+					return res
+				}
+				res.childScript = decoded
+				return res
+			}
+			if flagName == "-command" || flagName == "-c" || (len(flagName) >= 2 && strings.HasPrefix("-command", flagName) && !strings.HasPrefix(flagName, "-conf")) {
+				if hasColon {
+					if colonVal == "" || colonVal == "-" {
+						res.failCode = DenialSyntaxOpaqueExec
+						res.failErr = "PowerShell -Command has empty or stdin payload"
+						return res
+					}
+					if j+1 == len(tokens) {
+						res.childScript = colonVal
+					} else {
+						args := append([]string{colonVal}, tokenSliceValues(tokens[j+1:])...)
+						res.childScript = quoteJoinArgsForDialect(args, DialectPowerShell)
+					}
+					return res
+				}
+				if j+1 >= len(tokens) || tokens[j+1].val == "-" {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "PowerShell -Command missing payload or reads stdin ('-')"
+					return res
+				}
+				if j+2 == len(tokens) {
+					if tokens[j+1].isBlock {
+						res.childScript = tokens[j+1].val
+					} else {
+						res.childScript = tokens[j+1].val
+					}
+				} else {
+					res.childScript = quoteJoinArgsForDialect(tokenSliceValues(tokens[j+1:]), DialectPowerShell)
+				}
+				return res
+			}
+			if flagName == "-version" || flagName == "-v" || flagName == "-help" || flagName == "-h" || flagName == "-?" {
+				res.noCommand = true
+				return res
+			}
+			if isPSFlagPrefix(flagName, "-noprofile", "-nop") ||
+				isPSFlagPrefix(flagName, "-noninteractive", "-noni") ||
+				isPSFlagPrefix(flagName, "-nologo", "-nol") ||
+				isPSFlagPrefix(flagName, "-noexit", "-noe") ||
+				flagName == "-sta" || flagName == "-mta" ||
+				flagName == "-login" || flagName == "-l" {
+				continue
+			}
+			if isPSFlagPrefix(flagName, "-executionpolicy", "-ep") ||
+				isPSFlagPrefix(flagName, "-inputformat", "-if") ||
+				isPSFlagPrefix(flagName, "-outputformat", "-of") ||
+				isPSFlagPrefix(flagName, "-settingsfile", "") ||
+				isPSFlagPrefix(flagName, "-configurationname", "-config") ||
+				isPSFlagPrefix(flagName, "-custompipename", "") ||
+				isPSFlagPrefix(flagName, "-windowstyle", "-w") {
+				if _, ok := takeVal(); !ok {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("PowerShell option %q missing value", tok.val)
+					return res
+				}
+				continue
+			}
+			if strings.HasPrefix(flagName, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unrecognized PowerShell option %q; failing closed", tok.val)
+				return res
+			}
+			res.failCode = DenialSyntaxOpaqueExec
+			res.failErr = "PowerShell positional script execution is opaque"
+			return res
+		}
+		res.failCode = DenialSyntaxOpaqueExec
+		res.failErr = "interactive PowerShell invocation without -Command/-EncodedCommand is opaque"
+		return res
+
+	case "start-process", "saps", "start":
+		if dialect == DialectPOSIX && !autoCompat {
+			return res
+		}
+		if dialect == DialectCmd {
+			// cmd.exe internal `start`: start ["title"] [/D path] [/I] [/B] [/WAIT] [/MIN] [/MAX] cmd [args...]
+			res.isWrapper = true
+			res.childDialect = DialectCmd
+			j := 1
+			sawTitle := false
+			for ; j < len(tokens); j++ {
+				tok := tokens[j]
+				low := strings.ToLower(tok.val)
+				if !tok.quoted && strings.HasPrefix(low, "/") {
+					if low == "/d" {
+						if j+1 >= len(tokens) || isTokenDynamic(tokens[j+1], dialect) || strings.TrimSpace(tokens[j+1].val) == "" {
+							res.failCode = DenialUnsupportedSyntax
+							res.failErr = "cmd start /D missing or dynamic directory"
+							return res
+						}
+						res.childDir = resolveDirStep(res.childDir, tokens[j+1].val)
+						j++
+						continue
+					}
+					if low == "/b" || low == "/wait" || low == "/w" || low == "/min" || low == "/max" || low == "/i" || low == "/separate" || low == "/shared" || low == "/low" || low == "/normal" || low == "/high" || low == "/realtime" || low == "/abovenormal" || low == "/belownormal" {
+						continue
+					}
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("unsupported cmd start flag %q", tok.val)
+					return res
+				}
+				if tok.quoted && !sawTitle && j+1 < len(tokens) {
+					sawTitle = true
 					continue
 				}
 				break
 			}
-			continue
+			if j >= len(tokens) {
+				res.noCommand = true
+				return res
+			}
+			res.childScript = quoteJoinArgsForDialect(tokenSliceValues(tokens[j:]), DialectCmd)
+			return res
 		}
-		if eq := strings.IndexByte(tok, '='); eq > 0 && isEnvAssignKey(tok[:eq]) {
-			key := canonicalTrackedEnvKey(tok[:eq])
-			rawVal := tok[eq+1:]
-			val := unwrapEnvAssignmentValue(rawVal)
-			if canon := canonicalGitEnvKey(key); canon != "" {
-				applyEnv(canon, rawVal)
-			}
-			if isSkipHookEnvKey(key) {
-				skipVal = val == "1"
-			}
-			if key != "" {
-				segEnv[key] = trackedEnvValue{val: val, set: true, dynamic: valueHasDynamicExpansion(rawVal)}
-			}
-			i++
-			continue
-		}
-		break
-	}
-	return i, indexVal, gitDirVal, workTreeVal, skipVal, segEnv, ignoreProcEnv
-}
 
-func unwrapShellWrapper(tokens []string) (wrapped string, isCmd bool, ok bool) {
-	if len(tokens) < 2 {
-		return "", false, false
-	}
-	exe := strings.ToLower(filepath.Base(strings.Trim(tokens[0], `"'`)))
-	switch exe {
-	case "sh", "sh.exe", "bash", "bash.exe", "zsh", "zsh.exe", "dash", "dash.exe":
+		res.isWrapper = true
+		res.childDialect = DialectPowerShell
+		var fileTok *shellToken
+		var argToks []shellToken
+		var pos []shellToken
+		hasUnmodeled := false
+		unmodeledName := ""
+
 		for j := 1; j < len(tokens); j++ {
 			tok := tokens[j]
-			if tok == "--" {
-				return "", false, false
-			}
-			if strings.HasPrefix(tok, "--") {
-				if tok == "--rcfile" || tok == "--init-file" {
-					j++
+			if !tok.leadQuoted() && strings.HasPrefix(tok.val, "-") {
+				low := strings.ToLower(tok.val)
+				flagName := low
+				colonVal := ""
+				hasColon := false
+				if c := strings.IndexByte(low, ':'); c > 0 {
+					flagName = low[:c]
+					colonVal = tok.val[c+1:]
+					hasColon = true
 				}
-				continue
-			}
-			if strings.HasPrefix(tok, "-") && len(tok) > 1 {
-				flags := tok[1:]
-				if strings.ContainsRune(flags, 'c') {
-					if j+1 < len(tokens) {
-						return tokens[j+1], false, true
+				takeSPVal := func() (shellToken, bool) {
+					if hasColon {
+						return shellToken{val: colonVal, hasExpand: valueHasDynamicExpansion(colonVal)}, colonVal != ""
 					}
-					return "", false, false
-				}
-				if strings.HasSuffix(flags, "o") || strings.HasSuffix(flags, "O") {
+					if j+1 >= len(tokens) {
+						return shellToken{}, false
+					}
 					j++
+					return tokens[j], true
+				}
+				switch {
+				case flagName == "-filepath" || (len(flagName) >= 3 && strings.HasPrefix("-filepath", flagName)):
+					vt, ok := takeSPVal()
+					if !ok {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "Start-Process -FilePath missing value"
+						return res
+					}
+					fileTok = &vt
+				case flagName == "-workingdirectory" || flagName == "-wd" || (len(flagName) >= 3 && strings.HasPrefix("-workingdirectory", flagName)):
+					vt, ok := takeSPVal()
+					if !ok || strings.TrimSpace(vt.val) == "" || isTokenDynamic(vt, DialectPowerShell) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "Start-Process -WorkingDirectory missing or dynamic value"
+						return res
+					}
+					res.childDir = resolveDirStep(res.childDir, vt.val)
+				case flagName == "-argumentlist" || flagName == "-args" || (len(flagName) >= 4 && strings.HasPrefix("-argumentlist", flagName)):
+					if hasColon {
+						argToks = append(argToks, shellToken{val: colonVal, quoted: true, hasExpand: valueHasDynamicExpansion(colonVal)})
+						continue
+					}
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "Start-Process -ArgumentList missing value"
+						return res
+					}
+					for j+1 < len(tokens) {
+						nxt := tokens[j+1]
+						if !nxt.leadQuoted() && strings.HasPrefix(nxt.val, "-") {
+							break
+						}
+						argToks = append(argToks, nxt)
+						j++
+					}
+				case flagName == "-wait" || flagName == "-nonewwindow" || flagName == "-passthru":
+					continue
+				case flagName == "-usenewevironment" || flagName == "-usenewenvironment":
+					res.childIndex = ""
+					res.childGitDir = ""
+					res.childWorkTree = ""
+					res.childSkip = false
+					res.childEnv = map[string]trackedEnvValue{}
+					res.childIgnoreEnv = true
+				default:
+					hasUnmodeled = true
+					unmodeledName = tok.val
+					if !hasColon && j+1 < len(tokens) && (tokens[j+1].leadQuoted() || !strings.HasPrefix(tokens[j+1].val, "-")) {
+						j++
+					}
 				}
 				continue
 			}
-			if strings.HasPrefix(tok, "+") && len(tok) > 1 {
-				flags := tok[1:]
-				if strings.HasSuffix(flags, "o") || strings.HasSuffix(flags, "O") {
-					j++
-				}
-				continue
-			}
-			return "", false, false
+			pos = append(pos, tok)
 		}
-		return "", false, false
-
-	case "cmd", "cmd.exe":
-		for j := 1; j < len(tokens); j++ {
-			low := strings.ToLower(tokens[j])
-			if low == "/c" || low == "/k" || low == "//c" || low == "//k" {
-				if j+1 >= len(tokens) {
-					return "", false, false
-				}
-				if j+2 == len(tokens) {
-					return tokens[j+1], true, true
-				}
-				return quoteJoinArgs(tokens[j+1:]), true, true
-			}
-			if strings.HasPrefix(low, "/") {
-				continue
-			}
-			return "", false, false
+		if fileTok == nil && len(pos) > 0 {
+			fileTok = &pos[0]
+			pos = pos[1:]
 		}
-		return "", false, false
-
-	case "pwsh", "pwsh.exe", "powershell", "powershell.exe":
-		for j := 1; j < len(tokens); j++ {
-			low := strings.ToLower(tokens[j])
-			if low == "-command" || low == "-c" {
-				if j+1 >= len(tokens) || tokens[j+1] == "-" {
-					return "", false, false
-				}
-				if j+2 == len(tokens) {
-					return tokens[j+1], false, true
-				}
-				return quoteJoinArgs(tokens[j+1:]), false, true
-			}
-			switch low {
-			case "-file", "-f":
-				return "", false, false
-			case "-executionpolicy", "-ep", "-inputformat", "-if", "-outputformat", "-of",
-				"-settingsfile", "-workingdirectory", "-wd", "-configurationname", "-config",
-				"-custompipename", "-windowstyle", "-w":
-				j++
-				continue
-			}
-			if strings.HasPrefix(low, "-") {
-				continue
-			}
-			return "", false, false
+		if len(argToks) == 0 && len(pos) > 0 {
+			argToks = pos
 		}
-		return "", false, false
+		if fileTok == nil || strings.TrimSpace(fileTok.val) == "" {
+			res.failCode = DenialUnsupportedSyntax
+			res.failErr = "Start-Process missing target executable"
+			return res
+		}
+		if isTokenDynamic(*fileTok, DialectPowerShell) {
+			res.failCode = DenialSyntaxDynamicExec
+			res.failErr = "Start-Process dynamic -FilePath"
+			return res
+		}
+		targetExe := exeBaseName(fileTok.val)
+		isSensitiveTarget := targetExe == "git" || targetExe == "git.exe" ||
+			targetExe == "crossverify" || targetExe == "crossverify.exe" ||
+			isShellExeName(targetExe) ||
+			targetExe == "env" || targetExe == "sudo" ||
+			targetExe == "eval" || targetExe == "invoke-expression" || targetExe == "iex" ||
+			targetExe == "invoke-command" || targetExe == "icm"
+		if hasUnmodeled {
+			if isSensitiveTarget || strings.EqualFold(unmodeledName, "-Credential") || strings.EqualFold(unmodeledName, "-Verb") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("Start-Process unmodeled option %q; failing closed", unmodeledName)
+				return res
+			}
+		}
+		flatArgs, ok := flattenStartProcessArgs(argToks)
+		if !ok {
+			res.failCode = DenialUnsupportedSyntax
+			res.failErr = "Start-Process unparseable -ArgumentList"
+			return res
+		}
+		for _, a := range flatArgs {
+			if isTokenDynamic(a, DialectPowerShell) {
+				res.failCode = DenialSyntaxDynamicExec
+				res.failErr = "Start-Process dynamic -ArgumentList"
+				return res
+			}
+		}
+		if len(flatArgs) == 0 {
+			res.childScript = quoteJoinArgsForDialect([]string{fileTok.val}, DialectPowerShell)
+			return res
+		}
+		if len(flatArgs) == 1 && strings.ContainsAny(flatArgs[0].val, " \t") {
+			res.childScript = quoteJoinArgsForDialect([]string{fileTok.val}, DialectPowerShell) + " " + flatArgs[0].val
+			return res
+		}
+		all := append([]string{fileTok.val}, tokenSliceValues(flatArgs)...)
+		res.childScript = quoteJoinArgsForDialect(all, DialectPowerShell)
+		return res
 	}
-	return "", false, false
+	return res
 }
 
 func resolveRepoKeys(
@@ -982,13 +2770,7 @@ func parseMergeSourceRefs(args []string) []string {
 }
 
 func isSkipHookEnvKey(key string) bool {
-	k := key
-	if strings.HasPrefix(strings.ToLower(k), "$env:") {
-		k = k[len("$env:"):]
-	} else if strings.HasPrefix(strings.ToLower(k), "env:") {
-		k = k[len("env:"):]
-	}
-	return strings.EqualFold(k, "CROSSVERIFY_SKIP_HOOK")
+	return strings.EqualFold(stripEnvPrefix(key), "CROSSVERIFY_SKIP_HOOK")
 }
 
 // parseStandaloneSkipEnvUpdate detects standalone shell assignments/unsets for CROSSVERIFY_SKIP_HOOK
@@ -1041,14 +2823,12 @@ func hasPartialCommitArgs(args []string) bool {
 	return false
 }
 
-func canonicalGitEnvKey(key string) string {
-	k := key
-	if strings.HasPrefix(strings.ToLower(k), "$env:") {
-		k = k[len("$env:"):]
-	} else if strings.HasPrefix(strings.ToLower(k), "env:") {
-		k = k[len("env:"):]
+func canonicalGitEnvKeyWithCase(key string, caseInsensitive bool) string {
+	k := stripEnvPrefix(key)
+	if caseInsensitive || hasPowerShellEnvPrefix(key) {
+		k = strings.ToUpper(k)
 	}
-	switch strings.ToUpper(k) {
+	switch k {
 	case "GIT_INDEX_FILE":
 		return "GIT_INDEX_FILE"
 	case "GIT_DIR":
@@ -1060,11 +2840,15 @@ func canonicalGitEnvKey(key string) string {
 	}
 }
 
+func canonicalGitEnvKey(key string) string {
+	return canonicalGitEnvKeyWithCase(key, true)
+}
+
 func resolveDirStep(base, step string) string {
 	if step == "" {
 		return base
 	}
-	if filepath.IsAbs(step) {
+	if filepath.IsAbs(step) || isWindowsDriveAbs(step) {
 		return step
 	}
 	if base != "" {
@@ -1074,8 +2858,8 @@ func resolveDirStep(base, step string) string {
 }
 
 func isEnvAssignKey(key string) bool {
-	if strings.HasPrefix(strings.ToLower(key), "$env:") {
-		key = key[len("$env:"):]
+	if hasPowerShellEnvPrefix(key) {
+		key = stripEnvPrefix(key)
 	}
 	if key == "" {
 		return false
@@ -1105,121 +2889,475 @@ func unwrapEnvAssignmentValue(raw string) string {
 	return s
 }
 
-// parseStandaloneEnvUpdates detects shell-level environment assignments or removals
-// (PowerShell `$env:KEY = ...`, `Set-Item Env:KEY ...`, `Remove-Item Env:KEY`,
-// POSIX `export KEY=...`, `unset KEY`, cmd `set KEY=...`, or standalone `KEY=...` with no command).
-func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
+func isPowerShellNullExpr(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), "$null")
+}
+
+func parsePowerShellDollarEnvAssign(trimmed string) (shellEnvUpdate, bool) {
+	low := strings.ToLower(trimmed)
+	var eq int
+	var lhs string
+	if strings.HasPrefix(low, "${env:") {
+		closeBrace := strings.IndexByte(trimmed, '}')
+		if closeBrace <= len("${env:") {
+			return shellEnvUpdate{}, false
+		}
+		rest := strings.TrimSpace(trimmed[closeBrace+1:])
+		if !strings.HasPrefix(rest, "=") {
+			return shellEnvUpdate{}, false
+		}
+		lhs = trimmed[:closeBrace+1]
+		eq = strings.IndexByte(trimmed, '=')
+	} else if strings.HasPrefix(low, "$env:") {
+		eq = strings.IndexByte(trimmed, '=')
+		if eq <= len("$env:") {
+			return shellEnvUpdate{}, false
+		}
+		lhs = strings.TrimSpace(trimmed[:eq])
+		if !isEnvAssignKey(lhs) {
+			return shellEnvUpdate{}, false
+		}
+	} else {
+		return shellEnvUpdate{}, false
+	}
+
+	rawVal := strings.TrimSpace(trimmed[eq+1:])
+	name := canonicalTrackedEnvKeyWithCase(lhs, true)
+	if isPowerShellNullExpr(rawVal) {
+		return shellEnvUpdate{name: name, set: false, caseInsensitive: true}, true
+	}
+	// Parse value with PowerShell tokenizer to handle quotes & backtick escapes accurately.
+	toks, code, _ := tokenizeSegmentForDialect(rawVal, DialectPowerShell, false)
+	if code == DenialNone && len(toks) == 1 {
+		val := toks[0].val
+		dyn := toks[0].hasExpand || toks[0].hasCmdSub || valueHasDynamicExpansionForDialect(rawVal, DialectPowerShell)
+		return shellEnvUpdate{
+			name:            name,
+			val:             val,
+			set:             true,
+			dynamic:         dyn,
+			caseInsensitive: true,
+		}, true
+	}
+	return shellEnvUpdate{
+		name:            name,
+		val:             unwrapEnvAssignmentValue(rawVal),
+		set:             true,
+		dynamic:         valueHasDynamicExpansionForDialect(rawVal, DialectPowerShell),
+		caseInsensitive: true,
+	}, true
+}
+
+var psSetEnvVarRe = regexp.MustCompile(`(?is)^(?:\[void\]\s*|\$null\s*=\s*)?\[(?:system\.)?environment\]::setenvironmentvariable\s*\((.*)\)\s*$`)
+
+func splitCommaSeparatedExprs(inner string) ([]string, bool) {
+	var args []string
+	var cur strings.Builder
+	var quote byte
+	parenDepth := 0
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if quote != 0 {
+			if quote == '\'' {
+				if ch == '\'' && i+1 < len(inner) && inner[i+1] == '\'' {
+					cur.WriteString("''")
+					i++
+					continue
+				}
+				cur.WriteByte(ch)
+				if ch == '\'' {
+					quote = 0
+				}
+				continue
+			}
+			if ch == '`' && i+1 < len(inner) {
+				cur.WriteByte(ch)
+				cur.WriteByte(inner[i+1])
+				i++
+				continue
+			}
+			if ch == '"' && i+1 < len(inner) && inner[i+1] == '"' {
+				cur.WriteString(`""`)
+				i++
+				continue
+			}
+			cur.WriteByte(ch)
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '`' && i+1 < len(inner) {
+			cur.WriteByte(ch)
+			cur.WriteByte(inner[i+1])
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '(' {
+			parenDepth++
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ')' {
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ',' && parenDepth == 0 {
+			args = append(args, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if quote != 0 || parenDepth != 0 {
+		return nil, false
+	}
+	args = append(args, strings.TrimSpace(cur.String()))
+	return args, true
+}
+
+func parseEnvironmentSetEnvVar(trimmed string) ([]shellEnvUpdate, bool) {
+	m := psSetEnvVarRe.FindStringSubmatch(trimmed)
+	if m == nil {
+		return nil, false
+	}
+	rawArgs, ok := splitCommaSeparatedExprs(m[1])
+	if !ok || len(rawArgs) < 2 || len(rawArgs) > 3 {
+		return []shellEnvUpdate{{dynamicUnknown: true, caseInsensitive: true}}, true
+	}
+	nameToks, nCode, _ := tokenizeSegmentForDialect(rawArgs[0], DialectPowerShell, false)
+	if nCode != DenialNone || len(nameToks) != 1 || nameToks[0].hasExpand || nameToks[0].hasCmdSub || nameToks[0].val == "" {
+		return []shellEnvUpdate{{dynamicUnknown: true, caseInsensitive: true}}, true
+	}
+	name := canonicalTrackedEnvKeyWithCase(nameToks[0].val, true)
+	if len(rawArgs) == 3 {
+		tgtToks, tCode, _ := tokenizeSegmentForDialect(rawArgs[2], DialectPowerShell, false)
+		if tCode != DenialNone || len(tgtToks) != 1 || tgtToks[0].hasExpand || tgtToks[0].hasCmdSub {
+			return []shellEnvUpdate{{name: name, set: true, dynamic: true, caseInsensitive: true}}, true
+		}
+	}
+	if isPowerShellNullExpr(rawArgs[1]) {
+		return []shellEnvUpdate{{name: name, set: false, caseInsensitive: true}}, true
+	}
+	valToks, vCode, _ := tokenizeSegmentForDialect(rawArgs[1], DialectPowerShell, false)
+	if vCode != DenialNone || len(valToks) != 1 {
+		return []shellEnvUpdate{{name: name, set: true, dynamic: true, caseInsensitive: true}}, true
+	}
+	dyn := valToks[0].hasExpand || valToks[0].hasCmdSub || valueHasDynamicExpansionForDialect(rawArgs[1], DialectPowerShell)
+	return []shellEnvUpdate{{
+		name:            name,
+		val:             valToks[0].val,
+		set:             true,
+		dynamic:         dyn,
+		caseInsensitive: true,
+	}}, true
+}
+
+func parsePowerShellProviderEnvKey(raw string) (stripped string, isEnvProvider bool, isDynamic bool) {
+	s := strings.TrimSpace(raw)
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "env:") || strings.HasPrefix(low, "$env:") || strings.HasPrefix(low, "${env:") {
+		if strings.ContainsRune(s, '$') && !strings.HasPrefix(low, "$env:") && !strings.HasPrefix(low, "${env:") {
+			return "", true, true
+		}
+		if strings.HasPrefix(low, "$env:") && strings.Contains(s[len("$env:"):], "$") {
+			return "", true, true
+		}
+		return stripEnvPrefix(s), true, false
+	}
+	return "", false, false
+}
+
+// parseStandaloneEnvUpdatesForDialect detects shell-level environment assignments or removals
+// across PowerShell, POSIX, and cmd syntaxes.
+func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoCompat bool) ([]shellEnvUpdate, bool) {
 	trimmed := strings.TrimSpace(seg)
 	if trimmed == "" {
 		return nil, false
 	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "$env:") {
-		if eq := strings.IndexByte(trimmed, '='); eq > len("$env:") {
-			lhs := strings.TrimSpace(trimmed[:eq])
-			if isEnvAssignKey(lhs) {
-				rawVal := trimmed[eq+1:]
-				return []shellEnvUpdate{{
-					name:    canonicalTrackedEnvKey(lhs),
-					val:     unwrapEnvAssignmentValue(rawVal),
-					set:     true,
-					dynamic: valueHasDynamicExpansion(rawVal),
-				}}, true
-			}
+
+	if dialect == DialectPowerShell || autoCompat {
+		if upd, ok := parsePowerShellDollarEnvAssign(trimmed); ok {
+			return []shellEnvUpdate{upd}, true
+		}
+		if upds, ok := parseEnvironmentSetEnvVar(trimmed); ok {
+			return upds, true
 		}
 	}
-	tokens := tokenizeSegment(trimmed)
-	if len(tokens) == 0 {
+
+	tokDialect := dialect
+	if tokDialect == "" || tokDialect == DialectAuto {
+		tokDialect = DialectPOSIX
+	}
+	tokens, code, _ := tokenizeSegmentForDialect(trimmed, tokDialect, autoCompat)
+	if code != DenialNone || len(tokens) == 0 {
 		return nil, false
 	}
+
 	var updates []shellEnvUpdate
-	cmd := strings.ToLower(tokens[0])
-	switch cmd {
-	case "export":
-		for _, tok := range tokens[1:] {
-			if eq := strings.IndexByte(tok, '='); eq > 0 && isEnvAssignKey(tok[:eq]) {
-				rawVal := tok[eq+1:]
-				updates = append(updates, shellEnvUpdate{
-					name:    canonicalTrackedEnvKey(tok[:eq]),
-					val:     unwrapEnvAssignmentValue(rawVal),
-					set:     true,
-					dynamic: valueHasDynamicExpansion(rawVal),
-				})
+	cmd := strings.ToLower(tokens[0].val)
+
+	if (dialect == DialectPOSIX || autoCompat) && !tokens[0].quoted {
+		switch cmd {
+		case "export":
+			for _, tok := range tokens[1:] {
+				if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
+					rawVal := tok.val[eq+1:]
+					ci := runtime.GOOS == "windows"
+					updates = append(updates, shellEnvUpdate{
+						name:            canonicalTrackedEnvKeyWithCase(tok.val[:eq], ci),
+						val:             unwrapEnvAssignmentValue(rawVal),
+						set:             true,
+						dynamic:         tok.hasExpand || tok.hasCmdSub || valueHasDynamicExpansion(rawVal),
+						caseInsensitive: ci,
+					})
+				}
 			}
-		}
-		return updates, len(updates) > 0
-	case "unset":
-		for _, tok := range tokens[1:] {
-			if isEnvAssignKey(tok) {
-				updates = append(updates, shellEnvUpdate{name: canonicalTrackedEnvKey(tok), set: false})
+			return updates, len(updates) > 0
+		case "unset":
+			for _, tok := range tokens[1:] {
+				if isEnvAssignKey(tok.val) {
+					ci := runtime.GOOS == "windows"
+					updates = append(updates, shellEnvUpdate{
+						name:            canonicalTrackedEnvKeyWithCase(tok.val, ci),
+						set:             false,
+						caseInsensitive: ci,
+					})
+				}
 			}
+			return updates, len(updates) > 0
 		}
-		return updates, len(updates) > 0
-	case "set":
+	}
+
+	if (dialect == DialectCmd || autoCompat) && !tokens[0].quoted && cmd == "set" {
 		if len(tokens) >= 2 {
-			rawRest := strings.TrimSpace(trimmed[len(tokens[0]):])
-			if eq := strings.IndexByte(tokens[1], '='); eq > 0 && isEnvAssignKey(tokens[1][:eq]) {
-				name := canonicalTrackedEnvKey(tokens[1][:eq])
-				rawVal := tokens[1][eq+1:]
+			rawRest := strings.TrimSpace(trimmed[len(tokens[0].val):])
+			if eq := strings.IndexByte(tokens[1].val, '='); eq > 0 && isEnvAssignKey(tokens[1].val[:eq]) {
+				name := canonicalTrackedEnvKeyWithCase(tokens[1].val[:eq], true)
+				rawVal := tokens[1].val[eq+1:]
 				if len(tokens) > 2 {
 					if rawEq := strings.IndexByte(rawRest, '='); rawEq > 0 {
 						rawVal = rawRest[rawEq+1:]
 					}
 				}
 				return []shellEnvUpdate{{
-					name:    name,
-					val:     unwrapEnvAssignmentValue(rawVal),
-					set:     true,
-					dynamic: valueHasDynamicExpansion(rawVal),
+					name:            name,
+					val:             unwrapEnvAssignmentValue(rawVal),
+					set:             true,
+					dynamic:         tokens[1].hasExpand || valueHasDynamicExpansionForDialect(rawVal, DialectCmd),
+					caseInsensitive: true,
 				}}, true
 			}
 		}
 		return nil, false
-	case "set-item":
-		if len(tokens) >= 3 {
-			lowKey := strings.ToLower(tokens[1])
-			if strings.HasPrefix(lowKey, "env:") || canonicalGitEnvKey(tokens[1]) != "" || canonicalGitConfigEnvKey(tokens[1]) != "" || isSkipHookEnvKey(tokens[1]) {
-				rawVal := tokens[2]
+	}
+
+	if (dialect == DialectPowerShell || autoCompat) && !tokens[0].quoted {
+		psToks, psCode, _ := tokenizeSegmentForDialect(trimmed, DialectPowerShell, false)
+		if psCode == DenialNone && len(psToks) > 0 {
+			switch cmd {
+			case "set-item", "si", "new-item", "ni":
+				var pathTok *shellToken
+				var nameTok *shellToken
+				var valTok *shellToken
+				var pos []shellToken
+				for k := 1; k < len(psToks); k++ {
+					t := psToks[k]
+					if !t.leadQuoted() && strings.HasPrefix(t.val, "-") {
+						low := strings.ToLower(t.val)
+						flagName := low
+						colonVal := ""
+						hasColon := false
+						if ci := strings.IndexByte(low, ':'); ci > 0 {
+							flagName = low[:ci]
+							colonVal = t.val[ci+1:]
+							hasColon = true
+						}
+						takeArg := func() (shellToken, bool) {
+							if hasColon {
+								return shellToken{val: colonVal, hasExpand: valueHasDynamicExpansion(colonVal)}, true
+							}
+							if k+1 >= len(psToks) {
+								return shellToken{}, false
+							}
+							k++
+							return psToks[k], true
+						}
+						switch flagName {
+						case "-path", "-literalpath", "-lp", "-pspath":
+							if v, ok := takeArg(); ok {
+								pathTok = &v
+							}
+						case "-name":
+							if v, ok := takeArg(); ok {
+								nameTok = &v
+							}
+						case "-value", "-v":
+							if v, ok := takeArg(); ok {
+								valTok = &v
+							}
+						case "-itemtype", "-type", "-erroraction", "-ea", "-warningaction", "-credential", "-confirm", "-whatif":
+							if !hasColon && (flagName == "-itemtype" || flagName == "-type" || flagName == "-erroraction" || flagName == "-ea" || flagName == "-warningaction" || flagName == "-credential") && k+1 < len(psToks) {
+								k++
+							}
+						case "-force", "-passthru":
+						}
+						continue
+					}
+					pos = append(pos, t)
+				}
+				if pathTok == nil && len(pos) > 0 {
+					pathTok = &pos[0]
+					pos = pos[1:]
+				}
+				if valTok == nil && len(pos) > 0 {
+					valTok = &pos[0]
+				}
+				if pathTok == nil {
+					return nil, false
+				}
+				targetPath := pathTok.val
+				if nameTok != nil && strings.EqualFold(strings.TrimRight(strings.ToLower(targetPath), `/\`), "env:") {
+					targetPath = "Env:" + nameTok.val
+				}
+				stripped, isEnvProv, isDynPath := parsePowerShellProviderEnvKey(targetPath)
+				if !isEnvProv {
+					// If canonical env key matches directly without Env: (legacy compatibility), allow only if static
+					if canonicalGitEnvKeyWithCase(targetPath, true) == "" &&
+						canonicalGitConfigEnvKeyWithCase(targetPath, true) == "" &&
+						!isSkipHookEnvKey(targetPath) {
+						return nil, false
+					}
+					stripped = stripEnvPrefix(targetPath)
+				}
+				if isDynPath || pathTok.hasExpand || pathTok.hasCmdSub || (nameTok != nil && (nameTok.hasExpand || nameTok.hasCmdSub)) {
+					return []shellEnvUpdate{{dynamicUnknown: true, caseInsensitive: true}}, true
+				}
+				key := canonicalTrackedEnvKeyWithCase(stripped, true)
+				if valTok == nil {
+					if cmd == "new-item" || cmd == "ni" {
+						return []shellEnvUpdate{{name: key, val: "", set: true, caseInsensitive: true}}, true
+					}
+					return nil, false
+				}
+				if isPowerShellNullExpr(valTok.raw) || isPowerShellNullExpr(valTok.val) {
+					return []shellEnvUpdate{{name: key, set: false, caseInsensitive: true}}, true
+				}
 				return []shellEnvUpdate{{
-					name:    canonicalTrackedEnvKey(tokens[1]),
-					val:     unwrapEnvAssignmentValue(rawVal),
-					set:     true,
-					dynamic: valueHasDynamicExpansion(rawVal),
+					name:            key,
+					val:             valTok.val,
+					set:             true,
+					dynamic:         valTok.hasExpand || valTok.hasCmdSub,
+					caseInsensitive: true,
 				}}, true
+
+			case "remove-item", "ri", "clear-item", "cli", "del", "rm", "erase":
+				var pathToks []shellToken
+				for k := 1; k < len(psToks); k++ {
+					t := psToks[k]
+					if !t.leadQuoted() && strings.HasPrefix(t.val, "-") {
+						low := strings.ToLower(t.val)
+						flagName := low
+						colonVal := ""
+						hasColon := false
+						if ci := strings.IndexByte(low, ':'); ci > 0 {
+							flagName = low[:ci]
+							colonVal = t.val[ci+1:]
+							hasColon = true
+						}
+						switch flagName {
+						case "-path", "-literalpath", "-lp", "-pspath":
+							if hasColon {
+								pathToks = append(pathToks, shellToken{val: colonVal, hasExpand: valueHasDynamicExpansion(colonVal)})
+							} else if k+1 < len(psToks) {
+								k++
+								pathToks = append(pathToks, psToks[k])
+							}
+						case "-erroraction", "-ea", "-include", "-exclude", "-filter", "-credential":
+							if !hasColon && k+1 < len(psToks) {
+								k++
+							}
+						}
+						continue
+					}
+					pathToks = append(pathToks, t)
+				}
+				flatPaths, ok := flattenStartProcessArgs(pathToks)
+				if !ok {
+					flatPaths = pathToks
+				}
+				var remUpdates []shellEnvUpdate
+				for _, pt := range flatPaths {
+					stripped, isEnvProv, isDynPath := parsePowerShellProviderEnvKey(pt.val)
+					if !isEnvProv {
+						if canonicalGitEnvKeyWithCase(pt.val, true) == "" &&
+							canonicalGitConfigEnvKeyWithCase(pt.val, true) == "" &&
+							!isSkipHookEnvKey(pt.val) {
+							continue
+						}
+						stripped = stripEnvPrefix(pt.val)
+					}
+					if isDynPath || pt.hasExpand || pt.hasCmdSub {
+						remUpdates = append(remUpdates, shellEnvUpdate{dynamicUnknown: true, caseInsensitive: true})
+						continue
+					}
+					remUpdates = append(remUpdates, shellEnvUpdate{
+						name:            canonicalTrackedEnvKeyWithCase(stripped, true),
+						set:             false,
+						caseInsensitive: true,
+					})
+				}
+				if len(remUpdates) > 0 {
+					return remUpdates, true
+				}
+				return nil, false
 			}
 		}
-		return nil, false
-	case "remove-item", "del", "rm":
-		if len(tokens) >= 2 {
-			lowKey := strings.ToLower(tokens[1])
-			if strings.HasPrefix(lowKey, "env:") || strings.HasPrefix(lowKey, "$env:") ||
-				canonicalGitEnvKey(tokens[1]) != "" || canonicalGitConfigEnvKey(tokens[1]) != "" || isSkipHookEnvKey(tokens[1]) {
-				return []shellEnvUpdate{{name: canonicalTrackedEnvKey(tokens[1]), set: false}}, true
+	}
+
+	if dialect == DialectPOSIX || autoCompat {
+		allAssign := true
+		for _, tok := range tokens {
+			if tok.leadQuoted() {
+				allAssign = false
+				break
 			}
+			eq := strings.IndexByte(tok.val, '=')
+			if eq <= 0 || !isEnvAssignKey(tok.val[:eq]) {
+				allAssign = false
+				break
+			}
+			rawName := tok.val[:eq]
+			ci := runtime.GOOS == "windows" || hasPowerShellEnvPrefix(rawName)
+			rawVal := tok.val[eq+1:]
+			updates = append(updates, shellEnvUpdate{
+				name:            canonicalTrackedEnvKeyWithCase(rawName, ci),
+				val:             unwrapEnvAssignmentValue(rawVal),
+				set:             true,
+				dynamic:         tok.hasExpand || tok.hasCmdSub || valueHasDynamicExpansion(rawVal),
+				caseInsensitive: ci,
+			})
 		}
-		return nil, false
-	}
-	allAssign := true
-	for _, tok := range tokens {
-		eq := strings.IndexByte(tok, '=')
-		if eq <= 0 || !isEnvAssignKey(tok[:eq]) {
-			allAssign = false
-			break
+		if allAssign && len(updates) > 0 {
+			return updates, true
 		}
-		rawVal := tok[eq+1:]
-		updates = append(updates, shellEnvUpdate{
-			name:    canonicalTrackedEnvKey(tok[:eq]),
-			val:     unwrapEnvAssignmentValue(rawVal),
-			set:     true,
-			dynamic: valueHasDynamicExpansion(rawVal),
-		})
-	}
-	if allAssign && len(updates) > 0 {
-		return updates, true
 	}
 	return nil, false
 }
 
-func resolveConfigEnvSpec(specArg string, segEnv map[string]trackedEnvValue, ignoreProcEnv bool) (override string, ok bool, errMsg string) {
+func parseStandaloneEnvUpdates(seg string) ([]shellEnvUpdate, bool) {
+	return parseStandaloneEnvUpdatesForDialect(seg, DialectPOSIX, true)
+}
+
+func resolveConfigEnvSpec(specArg string, segEnv map[string]trackedEnvValue, ignoreProcEnv bool, caseInsensitive bool) (override string, ok bool, errMsg string) {
 	eq := strings.IndexByte(specArg, '=')
 	if eq <= 0 || eq+1 >= len(specArg) {
 		return "", false, fmt.Sprintf("CrossVerify push gate: malformed --config-env specification %q; failing closed.", specArg)
@@ -1231,7 +3369,7 @@ func resolveConfigEnvSpec(specArg string, segEnv map[string]trackedEnvValue, ign
 	}
 	var val string
 	found := false
-	if b, tracked := lookupTrackedEnv(segEnv, envName); tracked {
+	if b, tracked := lookupTrackedEnv(segEnv, envName, caseInsensitive); tracked {
 		if !b.set {
 			return "", false, fmt.Sprintf("CrossVerify push gate: --config-env %q references unset environment variable %q; failing closed.", key, envName)
 		}
@@ -1256,20 +3394,16 @@ func resolveConfigEnvSpec(specArg string, segEnv map[string]trackedEnvValue, ign
 	return "", false, ""
 }
 
-func canonicalGitConfigEnvKey(key string) string {
+func canonicalGitConfigEnvKeyWithCase(key string, caseInsensitive bool) string {
 	k := stripEnvPrefix(key)
-	if runtime.GOOS == "windows" {
+	if caseInsensitive || hasPowerShellEnvPrefix(key) {
 		k = strings.ToUpper(k)
 	}
 	switch k {
 	case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
 		"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-		"HOME", "XDG_CONFIG_HOME":
+		"HOME", "XDG_CONFIG_HOME", "USERPROFILE":
 		return k
-	case "USERPROFILE":
-		if runtime.GOOS == "windows" {
-			return k
-		}
 	}
 	if strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_") {
 		return k
@@ -1277,21 +3411,35 @@ func canonicalGitConfigEnvKey(key string) string {
 	return ""
 }
 
-func canonicalTrackedEnvKey(key string) string {
+func canonicalGitConfigEnvKey(key string) string {
+	return canonicalGitConfigEnvKeyWithCase(key, runtime.GOOS == "windows")
+}
+
+func canonicalTrackedEnvKeyWithCase(key string, caseInsensitive bool) string {
 	stripped := stripEnvPrefix(key)
-	if canon := canonicalGitConfigEnvKey(stripped); canon != "" {
+	if canon := canonicalGitConfigEnvKeyWithCase(key, caseInsensitive); canon != "" {
 		return canon
+	}
+	if canon := canonicalGitEnvKeyWithCase(key, caseInsensitive); canon != "" {
+		return canon
+	}
+	if caseInsensitive {
+		return strings.ToUpper(stripped)
 	}
 	return stripped
 }
 
-func isGitConfigEnvKey(key string) bool {
-	return canonicalGitConfigEnvKey(key) != ""
+func canonicalTrackedEnvKey(key string) string {
+	return canonicalTrackedEnvKeyWithCase(key, runtime.GOOS == "windows")
 }
 
-func extractGitConfigEnvState(segEnv map[string]trackedEnvValue) (overrides map[string]string, unsets map[string]bool, errMsg string) {
+func isGitConfigEnvKey(key string) bool {
+	return canonicalGitConfigEnvKeyWithCase(key, runtime.GOOS == "windows") != ""
+}
+
+func extractGitConfigEnvState(segEnv map[string]trackedEnvValue, caseInsensitive bool) (overrides map[string]string, unsets map[string]bool, errMsg string) {
 	for rawKey, b := range segEnv {
-		up := canonicalGitConfigEnvKey(rawKey)
+		up := canonicalGitConfigEnvKeyWithCase(rawKey, caseInsensitive || runtime.GOOS == "windows")
 		if up == "" {
 			continue
 		}
@@ -1478,13 +3626,293 @@ func isMutatingGitSubcommand(subcmd string, args []string) bool {
 	}
 }
 
-// parseGitGateTargets detects all gated Git invocations (`commit`, `push`, `merge`) across chained
-// shell segments and single-level shell wrappers, tracking directory changes, branch switches,
-// explicit `--git-dir`/`--work-tree`, and active `GIT_INDEX_FILE` overrides.
 func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
+	return ParseCommand(cmdLine, baseDir).Targets
+}
+
+// ParseCommand parses cmdLine in DialectAuto using baseDir as initial working directory.
+func ParseCommand(cmdLine, baseDir string) ParseResult {
+	return ParseCommandWithContext(cmdLine, ParseContext{
+		BaseDir:     baseDir,
+		HostDialect: DialectAuto,
+	})
+}
+
+func hasSingleQuotedAmpOrPipe(cmdLine string) bool {
+	var quote byte
+	for i := 0; i < len(cmdLine); i++ {
+		ch := cmdLine[i]
+		if quote == '\'' {
+			if ch == '\'' {
+				quote = 0
+			} else if ch == '&' || ch == '|' {
+				return true
+			}
+			continue
+		}
+		if quote == '"' {
+			if ch == '\\' && i+1 < len(cmdLine) && (cmdLine[i+1] == '"' || cmdLine[i+1] == '\\') {
+				i++
+				continue
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+		}
+	}
+	return false
+}
+
+func hasCmdSensitiveSyntax(cmdLine string) bool {
+	if strings.ContainsRune(cmdLine, '^') || hasPercentVarPattern(cmdLine) {
+		return true
+	}
+	trimmed := strings.TrimSpace(cmdLine)
+	if strings.HasPrefix(trimmed, "@") {
+		return true
+	}
+	return hasSingleQuotedAmpOrPipe(cmdLine)
+}
+
+func isExplicitWrapperNativeSyntax(cmdLine string, targetDialect ShellDialect) bool {
+	trimmed := strings.TrimSpace(cmdLine)
+	toks, code, _ := tokenizeSegmentForDialect(trimmed, targetDialect, false)
+	if code != DenialNone || len(toks) == 0 {
+		return false
+	}
+	exe := exeBaseName(toks[0].val)
+	switch targetDialect {
+	case DialectPOSIX:
+		return (exe == "sh" || exe == "sh.exe" || exe == "bash" || exe == "bash.exe" ||
+			exe == "zsh" || exe == "zsh.exe" || exe == "dash" || exe == "dash.exe") &&
+			strings.Contains(trimmed, `\"`)
+	case DialectPowerShell:
+		return (exe == "pwsh" || exe == "pwsh.exe" || exe == "powershell" || exe == "powershell.exe") &&
+			strings.Contains(trimmed, "`\"")
+	}
+	return false
+}
+
+func sameTargetCore(a, b commitTarget) bool {
+	if a.action != b.action ||
+		a.workDir != b.workDir ||
+		a.gitDir != b.gitDir ||
+		a.workTree != b.workTree ||
+		a.indexFile != b.indexFile ||
+		a.mutatedBeforePush != b.mutatedBeforePush ||
+		a.partialPathspecs != b.partialPathspecs ||
+		a.skipHook != b.skipHook ||
+		a.pushDeleteOnly != b.pushDeleteOnly ||
+		a.configEnvIgnoreProc != b.configEnvIgnoreProc ||
+		a.configEnvErr != b.configEnvErr {
+		return false
+	}
+	if len(a.targetRefs) != len(b.targetRefs) {
+		return false
+	}
+	for i := range a.targetRefs {
+		if a.targetRefs[i] != b.targetRefs[i] {
+			return false
+		}
+	}
+	if len(a.configOverrides) != len(b.configOverrides) {
+		return false
+	}
+	for i := range a.configOverrides {
+		if a.configOverrides[i] != b.configOverrides[i] {
+			return false
+		}
+	}
+	if len(a.configEnvOverrides) != len(b.configEnvOverrides) {
+		return false
+	}
+	for k, v := range a.configEnvOverrides {
+		if bv, ok := b.configEnvOverrides[k]; !ok || bv != v {
+			return false
+		}
+	}
+	if len(a.configEnvUnset) != len(b.configEnvUnset) {
+		return false
+	}
+	for k, v := range a.configEnvUnset {
+		if b.configEnvUnset[k] != v {
+			return false
+		}
+	}
+	if a.pushSpec.remote != b.pushSpec.remote ||
+		a.pushSpec.hasAll != b.pushSpec.hasAll ||
+		a.pushSpec.hasTags != b.pushSpec.hasTags ||
+		a.pushSpec.hasMirror != b.pushSpec.hasMirror ||
+		a.pushSpec.hasDelete != b.pushSpec.hasDelete ||
+		a.pushSpec.followTags != b.pushSpec.followTags ||
+		a.pushSpec.deleteOnly != b.pushSpec.deleteOnly ||
+		a.pushSpec.implicit != b.pushSpec.implicit ||
+		a.pushSpec.invalidErr != b.pushSpec.invalidErr {
+		return false
+	}
+	return true
+}
+
+func targetsEqual(a, b []commitTarget) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !sameTargetCore(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameActionsAndDirs(a, b []commitTarget) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].action != b[i].action || a[i].workDir != b[i].workDir || a[i].gitDir != b[i].gitDir || a[i].workTree != b[i].workTree {
+			return false
+		}
+	}
+	return true
+}
+
+func containsSensitiveTokenWord(cmdLine string) bool {
+	low := strings.ToLower(cmdLine)
+	for _, kw := range []string{"git", "crossverify", "eval", "iex", "invoke-expression", "invoke-command", "icm"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func reconcileAutoDialectResults(cmdLine string, posixRes, psRes ParseResult, hasCmd bool, cmdRes ParseResult) ParseResult {
+	results := []ParseResult{posixRes, psRes}
+	if hasCmd {
+		results = append(results, cmdRes)
+	}
+	for _, r := range results {
+		if r.ForbiddenCmd != "" {
+			r.Dialect = DialectAuto
+			return r
+		}
+	}
+
+	// Handle explicit single-dialect outer shell wrapper using its own escape syntax (`\"` for sh/bash, `` `" `` for pwsh).
+	if !hasCmd {
+		if posixRes.Status != ParseUnsupported && isExplicitWrapperNativeSyntax(cmdLine, DialectPOSIX) {
+			if (psRes.Status == ParseUnsupported && psRes.UnsupportedCode == DenialSyntaxUnclosedQuote &&
+				(posixRes.Status == ParseOKGated || !containsSensitiveTokenWord(cmdLine))) ||
+				(psRes.Status == posixRes.Status && sameActionsAndDirs(posixRes.Targets, psRes.Targets)) {
+				posixRes.Dialect = DialectAuto
+				return posixRes
+			}
+		}
+		if psRes.Status != ParseUnsupported && isExplicitWrapperNativeSyntax(cmdLine, DialectPowerShell) {
+			if (posixRes.Status == ParseUnsupported && posixRes.UnsupportedCode == DenialSyntaxUnclosedQuote &&
+				(psRes.Status == ParseOKGated || !containsSensitiveTokenWord(cmdLine))) ||
+				(posixRes.Status == psRes.Status && sameActionsAndDirs(psRes.Targets, posixRes.Targets)) {
+				psRes.Dialect = DialectAuto
+				return psRes
+			}
+		}
+	}
+
+	var firstUnsupported *ParseResult
+	allUnsupportedSame := true
+	for idx := range results {
+		r := &results[idx]
+		if r.Status == ParseUnsupported {
+			if firstUnsupported == nil {
+				firstUnsupported = r
+			} else if r.UnsupportedCode != firstUnsupported.UnsupportedCode {
+				allUnsupportedSame = false
+			}
+		}
+	}
+	if firstUnsupported != nil {
+		// Check if ALL dialects returned ParseUnsupported with the same code
+		allUnsupported := true
+		for _, r := range results {
+			if r.Status != ParseUnsupported {
+				allUnsupported = false
+				break
+			}
+		}
+		if allUnsupported && allUnsupportedSame {
+			out := *firstUnsupported
+			out.Dialect = DialectAuto
+			return out
+		}
+		if allUnsupported {
+			return ParseResult{
+				Status:          ParseUnsupported,
+				Dialect:         DialectAuto,
+				UnsupportedCode: firstUnsupported.UnsupportedCode,
+				UnsupportedErr:  firstUnsupported.UnsupportedErr,
+			}
+		}
+		return ParseResult{
+			Status:          ParseUnsupported,
+			Dialect:         DialectAuto,
+			UnsupportedCode: DenialSyntaxDialectAmbiguity,
+			UnsupportedErr:  fmt.Sprintf("CrossVerify gate: ambiguous cross-dialect command syntax (%s); failing closed.", firstUnsupported.UnsupportedErr),
+		}
+	}
+
+	first := results[0]
+	for _, r := range results[1:] {
+		if r.Status != first.Status {
+			return ParseResult{
+				Status:          ParseUnsupported,
+				Dialect:         DialectAuto,
+				UnsupportedCode: DenialSyntaxDialectAmbiguity,
+				UnsupportedErr:  "CrossVerify gate: shell dialects disagree on whether command executes gated actions; failing closed.",
+			}
+		}
+		if first.Status == ParseOKGated && !targetsEqual(first.Targets, r.Targets) {
+			return ParseResult{
+				Status:          ParseUnsupported,
+				Dialect:         DialectAuto,
+				UnsupportedCode: DenialSyntaxDialectAmbiguity,
+				UnsupportedErr:  "CrossVerify gate: shell dialects disagree on gated Git targets or target directory; failing closed.",
+			}
+		}
+	}
+	first.Dialect = DialectAuto
+	return first
+}
+
+// ParseCommandWithContext parses cmdLine under the given ParseContext (BaseDir and trusted HostDialect).
+func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
+	dialect := pctx.HostDialect
+	if dialect == "" {
+		dialect = DialectAuto
+	}
+	if dialect != DialectAuto {
+		res := parseCommandWithDialectState(cmdLine, pctx.BaseDir, dialect, false)
+		res.Dialect = dialect
+		return res
+	}
+	posixRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPOSIX, true)
+	psRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPowerShell, true)
+	hasCmd := hasCmdSensitiveSyntax(cmdLine)
+	var cmdRes ParseResult
+	if hasCmd {
+		cmdRes = parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true)
+	}
+	return reconcileAutoDialectResults(cmdLine, posixRes, psRes, hasCmd, cmdRes)
+}
+
+func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect, autoCompat bool) ParseResult {
 	unknownBranchTainted := false
 	unknownRepoMutated := false
-	return parseGitGateTargetsWithState(
+	return parseCommandRecursive(
 		cmdLine,
 		baseDir,
 		os.Getenv("GIT_INDEX_FILE"),
@@ -1497,13 +3925,112 @@ func parseGitGateTargets(cmdLine, baseDir string) []commitTarget {
 		map[string]string{},
 		nil,
 		false,
-		false,
+		dialect,
+		autoCompat,
 		strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1",
 		0,
+		0,
+		false,
+		false,
 	)
 }
 
-func parseGitGateTargetsWithState(
+func isPowerShellScalarAssign(tokens []shellToken) (rhsStart string, isScalarLiteralOrVar bool, matched bool) {
+	if len(tokens) == 0 || tokens[0].quoted {
+		return "", false, false
+	}
+	t0 := tokens[0].val
+	if !strings.HasPrefix(t0, "$") || hasPowerShellEnvPrefix(t0) {
+		return "", false, false
+	}
+	// Check `$var = ...` or `${var} = ...` or `$var=...`
+	if eq := strings.IndexByte(t0, '='); eq > 1 {
+		lhsName := t0[1:eq]
+		if strings.HasPrefix(lhsName, "{") && strings.HasSuffix(lhsName, "}") {
+			lhsName = lhsName[1 : len(lhsName)-1]
+		}
+		if lhsName != "" && isEnvAssignKey(lhsName) {
+			rhsFirst := t0[eq+1:]
+			if rhsFirst == "" && len(tokens) == 1 {
+				return "", true, true
+			}
+			// Reconstruct RHS tokens
+			var rhsParts []string
+			if rhsFirst != "" {
+				rhsParts = append(rhsParts, quoteJoinArgsForDialect([]string{rhsFirst}, DialectPowerShell))
+			}
+			if len(tokens) > 1 {
+				rhsParts = append(rhsParts, quoteJoinArgsForDialect(tokenSliceValues(tokens[1:]), DialectPowerShell))
+			}
+			rhsStr := strings.Join(rhsParts, " ")
+			if rhsFirst == "" && len(tokens) > 1 {
+				t1 := tokens[1]
+				isSafe := t1.quoted || t1.isParenExpr || t1.isBlock || strings.HasPrefix(t1.val, "$") || strings.HasPrefix(t1.val, "@(") || (len(t1.val) > 0 && t1.val[0] >= '0' && t1.val[0] <= '9')
+				return rhsStr, isSafe, true
+			}
+			return rhsStr, true, true
+		}
+	}
+	if len(tokens) >= 2 && !tokens[1].quoted && tokens[1].val == "=" {
+		lhsName := t0[1:]
+		if strings.HasPrefix(lhsName, "{") && strings.HasSuffix(lhsName, "}") {
+			lhsName = lhsName[1 : len(lhsName)-1]
+		}
+		if lhsName != "" && isEnvAssignKey(lhsName) {
+			if len(tokens) == 2 {
+				return "", true, true
+			}
+			t2 := tokens[2]
+			rhsStr := quoteJoinArgsForDialect(tokenSliceValues(tokens[2:]), DialectPowerShell)
+			isSafe := t2.quoted || t2.isParenExpr || t2.isBlock || strings.HasPrefix(t2.val, "$") || strings.HasPrefix(t2.val, "@(") || (len(t2.val) > 0 && t2.val[0] >= '0' && t2.val[0] <= '9')
+			return rhsStr, isSafe, true
+		}
+	}
+	return "", false, false
+}
+
+func checkAliasConfigOverride(kv string) bool {
+	eq := strings.IndexByte(kv, '=')
+	key := kv
+	if eq >= 0 {
+		key = kv[:eq]
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "alias.")
+}
+
+func segEnvHasAliasConfig(segEnv map[string]trackedEnvValue) bool {
+	for rawKey, b := range segEnv {
+		if !b.set || b.dynamic {
+			continue
+		}
+		up := strings.ToUpper(stripEnvPrefix(rawKey))
+		if strings.HasPrefix(up, "GIT_CONFIG_KEY_") {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(b.val)), "alias.") {
+				return true
+			}
+		}
+		if up == "GIT_CONFIG_PARAMETERS" {
+			if strings.Contains(strings.ToLower(b.val), "alias.") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func segEnvHasDynamicGitEnv(segEnv map[string]trackedEnvValue, caseInsensitive bool) string {
+	for rawKey, b := range segEnv {
+		canon := canonicalGitEnvKeyWithCase(rawKey, caseInsensitive || runtime.GOOS == "windows")
+		if canon != "" && b.set && b.dynamic {
+			return fmt.Sprintf("CrossVerify gate: dynamically expanded environment variable %s cannot be resolved statically; failing closed.", canon)
+		}
+	}
+	return ""
+}
+
+const maxSubstDepth = 16
+
+func parseCommandRecursive(
 	cmdLine, baseDir, initIndex, initGitDir, initWorkTree string,
 	initHints map[string]branchHintState,
 	unknownBranchTainted *bool,
@@ -1512,20 +4039,27 @@ func parseGitGateTargetsWithState(
 	repoKeyCache map[string]string,
 	initEnv map[string]trackedEnvValue,
 	initIgnoreEnv bool,
-	isCmdSyntax bool,
+	dialect ShellDialect,
+	autoCompat bool,
 	initSkip bool,
 	depth int,
-) []commitTarget {
+	substDepth int,
+	inheritedPipedInto bool,
+	cmdDelayedExp bool,
+) ParseResult {
 	type shellFrame struct {
-		dir           string
-		indexVal      string
-		gitDir        string
-		workTree      string
-		envOverrides  map[string]trackedEnvValue
-		ignoreProcEnv bool
-		skipHook      bool
+		dir               string
+		indexVal          string
+		gitDir            string
+		workTree          string
+		envOverrides      map[string]trackedEnvValue
+		ignoreProcEnv     bool
+		skipHook          bool
+		dynUnknownEnv     bool
+		unknownDirTainted bool
 	}
 	curDir := baseDir
+	unknownDirTainted := false
 	sessionIndex := initIndex
 	sessionGitDir := initGitDir
 	sessionWorkTree := initWorkTree
@@ -1547,9 +4081,12 @@ func parseGitGateTargetsWithState(
 	sessionEnv := copyEnvMap(initEnv)
 	sessionIgnoreEnv := initIgnoreEnv
 	sessionSkip := initSkip
+	sessionDynUnknownEnv := false
 	var dirStack []string
 	var subshellStack []shellFrame
 	var targets []commitTarget
+
+	caseInsensitive := runtime.GOOS == "windows" || dialect == DialectPowerShell || dialect == DialectCmd
 
 	applyEnv := func(idx, gd, wt *string, name, val string) {
 		switch name {
@@ -1562,11 +4099,21 @@ func parseGitGateTargetsWithState(
 		}
 	}
 
-	segments := splitShellSegmentsWithOp(cmdLine)
-	if isCmdSyntax {
-		segments = splitCmdSegmentsWithOp(cmdLine)
+	failUnsupported := func(code DenialCode, msg string) ParseResult {
+		return ParseResult{
+			Status:          ParseUnsupported,
+			Dialect:         dialect,
+			UnsupportedCode: code,
+			UnsupportedErr:  msg,
+		}
 	}
-	for _, seg := range segments {
+
+	segments, splitCode, splitErr := splitSegmentsForDialectWithCompat(cmdLine, dialect, autoCompat)
+	if splitCode != DenialNone {
+		return failUnsupported(splitCode, splitErr)
+	}
+
+	for segIdx, seg := range segments {
 		if seg.prevSep != "" && seg.prevSep != "&&" {
 			for k, h := range sessionBranchHints {
 				if h.requiresAndChain && !h.detached && !isProtectedTrunkBranch(h.branch) {
@@ -1574,23 +4121,27 @@ func parseGitGateTargetsWithState(
 				}
 			}
 		}
+		pipedInto := seg.prevSep == "|" || (segIdx == 0 && inheritedPipedInto)
+
 		workSeg := strings.TrimSpace(seg.text)
 		if workSeg == "" {
 			continue
 		}
 		for {
-			if isCmdSyntax {
+			if dialect == DialectCmd {
 				workSeg = stripCmdEchoPrefix(workSeg)
 			}
-			if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") {
+			if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
 				subshellStack = append(subshellStack, shellFrame{
-					dir:           curDir,
-					indexVal:      sessionIndex,
-					gitDir:        sessionGitDir,
-					workTree:      sessionWorkTree,
-					envOverrides:  copyEnvMap(sessionEnv),
-					ignoreProcEnv: sessionIgnoreEnv,
-					skipHook:      sessionSkip,
+					dir:               curDir,
+					indexVal:          sessionIndex,
+					gitDir:            sessionGitDir,
+					workTree:          sessionWorkTree,
+					envOverrides:      copyEnvMap(sessionEnv),
+					ignoreProcEnv:     sessionIgnoreEnv,
+					skipHook:          sessionSkip,
+					dynUnknownEnv:     sessionDynUnknownEnv,
+					unknownDirTainted: unknownDirTainted,
 				})
 				workSeg = strings.TrimSpace(workSeg[1:])
 				continue
@@ -1619,9 +4170,11 @@ func parseGitGateTargetsWithState(
 				sessionEnv = top.envOverrides
 				sessionIgnoreEnv = top.ignoreProcEnv
 				sessionSkip = top.skipHook
+				sessionDynUnknownEnv = top.dynUnknownEnv
+				unknownDirTainted = top.unknownDirTainted
 			}
 		}
-		if isCmdSyntax {
+		if dialect == DialectCmd {
 			workSeg = stripCmdEchoPrefix(workSeg)
 		}
 		if workSeg == "" {
@@ -1629,10 +4182,70 @@ func parseGitGateTargetsWithState(
 			continue
 		}
 
-		if updates, ok := parseStandaloneEnvUpdates(workSeg); ok {
+		// Tokenize segment cleanly before standalone env checks so command substitutions & unclosed quotes are never missed.
+		tokens, tokCode, tokErr := tokenizeSegmentForDialect(workSeg, dialect, autoCompat)
+		if tokCode != DenialNone {
+			return failUnsupported(tokCode, tokErr)
+		}
+
+		scanCmdSubs := func(toks []shellToken) (forbidden *ParseResult, unsupported *ParseResult) {
+			for _, t := range toks {
+				for _, cs := range t.cmdSubs {
+					if substDepth >= maxSubstDepth {
+						u := failUnsupported(DenialSyntaxWrapperDepth, "command substitution nesting exceeded limit")
+						return nil, &u
+					}
+					subDialect := dialect
+					if cs.isBacktick {
+						subDialect = DialectPOSIX
+					}
+					subRes := parseCommandRecursive(
+						cs.body,
+						curDir,
+						sessionIndex,
+						sessionGitDir,
+						sessionWorkTree,
+						sessionBranchHints,
+						unknownBranchTainted,
+						mutatedRepos,
+						unknownRepoMutated,
+						repoKeyCache,
+						sessionEnv,
+						sessionIgnoreEnv,
+						subDialect,
+						autoCompat,
+						sessionSkip,
+						depth,
+						substDepth+1,
+						false,
+						false,
+					)
+					if subRes.ForbiddenCmd != "" {
+						return &subRes, nil
+					}
+					if subRes.Status == ParseUnsupported {
+						return nil, &subRes
+					}
+					targets = append(targets, subRes.Targets...)
+				}
+			}
+			return nil, nil
+		}
+
+		if updates, ok := parseStandaloneEnvUpdatesForDialect(workSeg, dialect, autoCompat); ok {
+			if forb, unsup := scanCmdSubs(tokens); forb != nil {
+				return *forb
+			} else if unsup != nil {
+				return *unsup
+			}
 			for _, u := range updates {
-				key := canonicalTrackedEnvKey(u.name)
-				if canon := canonicalGitEnvKey(key); canon != "" {
+				if u.dynamicUnknown {
+					sessionDynUnknownEnv = true
+					continue
+				}
+				ci := caseInsensitive || u.caseInsensitive
+				key := canonicalTrackedEnvKeyWithCase(u.name, ci)
+				if canon := canonicalGitEnvKeyWithCase(key, ci); canon != "" {
 					if u.set {
 						applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, canon, u.val)
 					} else {
@@ -1654,127 +4267,358 @@ func parseGitGateTargetsWithState(
 			continue
 		}
 
-		tokens := tokenizeSegment(workSeg)
 		if len(tokens) == 0 {
 			popSubshells()
 			continue
 		}
 
-		firstLow := strings.ToLower(tokens[0])
-		if firstLow == "cd" || firstLow == "set-location" || firstLow == "sl" || firstLow == "chdir" {
-			for k := 1; k < len(tokens); k++ {
-				if tokens[k] == "--" || strings.EqualFold(tokens[k], "-path") || strings.EqualFold(tokens[k], "-literalpath") || tokens[k] == "-L" || tokens[k] == "-P" {
-					continue
-				}
-				if strings.HasPrefix(tokens[k], "-") {
-					continue
-				}
-				curDir = resolveDirStep(curDir, tokens[k])
-				break
-			}
-			popSubshells()
-			continue
-		}
-		if firstLow == "pushd" || firstLow == "push-location" {
-			for k := 1; k < len(tokens); k++ {
-				if tokens[k] == "--" || strings.EqualFold(tokens[k], "-path") || strings.EqualFold(tokens[k], "-literalpath") {
-					continue
-				}
-				if strings.HasPrefix(tokens[k], "-") {
-					continue
-				}
-				dirStack = append(dirStack, curDir)
-				curDir = resolveDirStep(curDir, tokens[k])
-				break
-			}
-			popSubshells()
-			continue
-		}
-		if firstLow == "popd" || firstLow == "pop-location" {
-			if len(dirStack) > 0 {
-				curDir = dirStack[len(dirStack)-1]
-				dirStack = dirStack[:len(dirStack)-1]
-			}
-			popSubshells()
-			continue
+		// Scan all active command substitutions $(...), @(...), `...` in this segment.
+		if forb, unsup := scanCmdSubs(tokens); forb != nil {
+			return *forb
+		} else if unsup != nil {
+			return *unsup
 		}
 
-		i, segIndex, segGitDir, segWorkTree, segSkip, segEnv, segIgnoreEnv := scanLeadingEnvAndCallWithEnv(tokens, sessionIndex, sessionGitDir, sessionWorkTree, sessionSkip, sessionEnv, sessionIgnoreEnv)
-		if i >= len(tokens) {
-			popSubshells()
-			continue
-		}
-
-		if depth < 2 {
-			if wrapped, childIsCmd, ok := unwrapShellWrapper(tokens[i:]); ok {
-				nested := parseGitGateTargetsWithState(
-					wrapped,
-					curDir,
-					segIndex,
-					segGitDir,
-					segWorkTree,
-					sessionBranchHints,
-					unknownBranchTainted,
-					mutatedRepos,
-					unknownRepoMutated,
-					repoKeyCache,
-					segEnv,
-					segIgnoreEnv,
-					childIsCmd,
-					segSkip,
-					depth+1,
-				)
-				targets = append(targets, nested...)
+		if dialect == DialectPowerShell || autoCompat {
+			if rhsStr, isSafe, isAssign := isPowerShellScalarAssign(tokens); isAssign {
+				if !isSafe && rhsStr != "" {
+					if depth >= maxWrapperDepth {
+						return failUnsupported(DenialSyntaxWrapperDepth, "wrapper depth exceeded during assignment evaluation")
+					}
+					subRes := parseCommandRecursive(
+						rhsStr,
+						curDir,
+						sessionIndex,
+						sessionGitDir,
+						sessionWorkTree,
+						sessionBranchHints,
+						unknownBranchTainted,
+						mutatedRepos,
+						unknownRepoMutated,
+						repoKeyCache,
+						sessionEnv,
+						sessionIgnoreEnv,
+						DialectPowerShell,
+						autoCompat,
+						sessionSkip,
+						depth+1,
+						substDepth,
+						false,
+						false,
+					)
+					if subRes.ForbiddenCmd != "" || subRes.Status == ParseUnsupported {
+						return subRes
+					}
+					targets = append(targets, subRes.Targets...)
+				}
 				popSubshells()
 				continue
 			}
 		}
 
-		exe := strings.ToLower(filepath.Base(strings.Trim(tokens[i], `"'`)))
+		segHasInputRedir := false
+		for _, t := range tokens {
+			if t.hasInputRedir {
+				segHasInputRedir = true
+				break
+			}
+		}
+
+		firstLow := strings.ToLower(tokens[0].val)
+		if !tokens[0].quoted && (firstLow == "cd" || firstLow == "set-location" || firstLow == "sl" || firstLow == "chdir") {
+			for k := 1; k < len(tokens); k++ {
+				tv := tokens[k].val
+				if tv == "--" || strings.EqualFold(tv, "-path") || strings.EqualFold(tv, "-literalpath") || tv == "-L" || tv == "-P" {
+					continue
+				}
+				if strings.HasPrefix(tv, "-") {
+					continue
+				}
+				if isTokenDynamic(tokens[k], dialect) {
+					unknownDirTainted = true
+				} else {
+					curDir = resolveDirStep(curDir, tv)
+					unknownDirTainted = false
+				}
+				break
+			}
+			popSubshells()
+			continue
+		}
+		if !tokens[0].quoted && (firstLow == "pushd" || firstLow == "push-location") {
+			for k := 1; k < len(tokens); k++ {
+				tv := tokens[k].val
+				if tv == "--" || strings.EqualFold(tv, "-path") || strings.EqualFold(tv, "-literalpath") {
+					continue
+				}
+				if strings.HasPrefix(tv, "-") {
+					continue
+				}
+				dirStack = append(dirStack, curDir)
+				if isTokenDynamic(tokens[k], dialect) {
+					unknownDirTainted = true
+				} else {
+					curDir = resolveDirStep(curDir, tv)
+					unknownDirTainted = false
+				}
+				break
+			}
+			popSubshells()
+			continue
+		}
+		if !tokens[0].quoted && (firstLow == "popd" || firstLow == "pop-location") {
+			if len(dirStack) > 0 {
+				curDir = dirStack[len(dirStack)-1]
+				dirStack = dirStack[:len(dirStack)-1]
+				unknownDirTainted = false
+			}
+			popSubshells()
+			continue
+		}
+
+		i, segIndex, segGitDir, segWorkTree, segSkip, segEnv, segIgnoreEnv, segDynGitErr := scanLeadingEnvAndCallWithTokens(
+			tokens, dialect, autoCompat, sessionIndex, sessionGitDir, sessionWorkTree, sessionSkip, sessionEnv, sessionIgnoreEnv,
+		)
+		if i >= len(tokens) {
+			// Bare call operator '&' or '.' with no command
+			if len(tokens) > 0 && !tokens[0].quoted && (tokens[0].val == "&" || tokens[0].val == ".") {
+				return failUnsupported(DenialUnsupportedSyntax, fmt.Sprintf("missing target after call operator %q", tokens[0].val))
+			}
+			popSubshells()
+			continue
+		}
+
+		cmdTok := tokens[i]
+		exe := exeBaseName(cmdTok.val)
+
+		// Detect piped or input-redirected shell execution (e.g. `... | sh`, `bash < script`, `sh <<EOF`)
+		if !cmdTok.isBlock && !isTokenDynamic(cmdTok, dialect) && isShellExeName(exe) && (pipedInto || segHasInputRedir) {
+			return failUnsupported(DenialSyntaxPipeToShell, fmt.Sprintf("piped or redirected shell execution via %q is not supported; failing closed", exe))
+		}
+
+		w := unwrapWrapperOrSubshell(
+			tokens[i:],
+			dialect,
+			autoCompat,
+			curDir,
+			segEnv,
+			segIndex,
+			segGitDir,
+			segWorkTree,
+			segSkip,
+			segIgnoreEnv,
+			segDynGitErr,
+		)
+		if w.isWrapper {
+			if depth >= maxWrapperDepth {
+				return failUnsupported(DenialSyntaxWrapperDepth, fmt.Sprintf("shell wrapper nesting exceeded maximum depth (%d)", maxWrapperDepth))
+			}
+			if w.failCode != DenialNone {
+				return failUnsupported(w.failCode, w.failErr)
+			}
+			if w.noCommand {
+				popSubshells()
+				continue
+			}
+			passPipe := pipedInto && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start"
+			childRes := parseCommandRecursive(
+				w.childScript,
+				w.childDir,
+				w.childIndex,
+				w.childGitDir,
+				w.childWorkTree,
+				sessionBranchHints,
+				unknownBranchTainted,
+				mutatedRepos,
+				unknownRepoMutated,
+				repoKeyCache,
+				w.childEnv,
+				w.childIgnoreEnv,
+				w.childDialect,
+				autoCompat && w.childDialect == dialect,
+				w.childSkip,
+				depth+1,
+				substDepth,
+				passPipe,
+				w.childCmdDelayed,
+			)
+			if childRes.ForbiddenCmd != "" || childRes.Status == ParseUnsupported {
+				return childRes
+			}
+			targets = append(targets, childRes.Targets...)
+			popSubshells()
+			continue
+		}
+
+		// Opaque execution commands
+		if !cmdTok.quoted && (exe == "eval" || exe == "invoke-expression" || exe == "iex" || exe == "invoke-command" || exe == "icm") {
+			return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("opaque dynamic execution command %q is not supported; failing closed", exe))
+		}
+
+		// Dynamic executable check
+		if isTokenDynamic(cmdTok, dialect) || (cmdDelayedExp && hasBangVarPattern(cmdTok.val)) {
+			return failUnsupported(DenialSyntaxDynamicExec, fmt.Sprintf("dynamic executable %q cannot be statically verified; failing closed", cmdTok.val))
+		}
+
+		// Block `crossverify approve` and `crossverify override` (and dynamic subcommands / unknown leading flags)
+		if exe == "crossverify" || exe == "crossverify.exe" {
+			sawUnknownFlag := false
+			foundSub := false
+			for j := i + 1; j < len(tokens); j++ {
+				argTok := tokens[j]
+				if !argTok.leadQuoted() && strings.HasPrefix(argTok.val, "-") {
+					if argTok.val == "-h" || argTok.val == "--help" || argTok.val == "-v" || argTok.val == "--version" {
+						continue
+					}
+					sawUnknownFlag = true
+					continue
+				}
+				if isTokenDynamic(argTok, dialect) || ((dialect == DialectPowerShell || autoCompat) && strings.HasPrefix(argTok.val, "@") && !argTok.quoted) {
+					return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify subcommand %q cannot be verified; failing closed", argTok.val))
+				}
+				if strings.EqualFold(argTok.val, "approve") {
+					return ParseResult{
+						Status:          ParseOKGated,
+						Dialect:         dialect,
+						ForbiddenCmd:    "crossverify approve",
+						UnsupportedCode: DenialSelfApprovalForbidden,
+					}
+				}
+				if strings.EqualFold(argTok.val, "override") {
+					return ParseResult{
+						Status:          ParseOKGated,
+						Dialect:         dialect,
+						ForbiddenCmd:    "crossverify override",
+						UnsupportedCode: DenialSelfApprovalForbidden,
+					}
+				}
+				if sawUnknownFlag {
+					// Keep scanning remainder in case `approve`/`override` followed a value-bearing unknown flag like `--unknown val approve`.
+					for k := j + 1; k < len(tokens); k++ {
+						if strings.EqualFold(tokens[k].val, "approve") {
+							return ParseResult{
+								Status:          ParseOKGated,
+								Dialect:         dialect,
+								ForbiddenCmd:    "crossverify approve",
+								UnsupportedCode: DenialSelfApprovalForbidden,
+							}
+						}
+						if strings.EqualFold(tokens[k].val, "override") {
+							return ParseResult{
+								Status:          ParseOKGated,
+								Dialect:         dialect,
+								ForbiddenCmd:    "crossverify override",
+								UnsupportedCode: DenialSelfApprovalForbidden,
+							}
+						}
+					}
+					return failUnsupported(DenialUnsupportedSyntax, "crossverify invocation with unknown flags before subcommand; failing closed")
+				}
+				foundSub = true
+				break
+			}
+			if sawUnknownFlag && !foundSub {
+				return failUnsupported(DenialUnsupportedSyntax, "crossverify invocation with unknown flags; failing closed")
+			}
+			popSubshells()
+			continue
+		}
+
 		if exe != "git" && exe != "git.exe" {
 			popSubshells()
 			continue
 		}
+
 		i++
 		segDir := curDir
 		explicitWorkTree := segWorkTree
 		explicitGitDir := segGitDir
 		var cfgOverrides []string
-		configEnvErr := ""
+		configEnvErr := segDynGitErr
+		if configEnvErr == "" {
+			configEnvErr = segEnvHasDynamicGitEnv(segEnv, caseInsensitive)
+		}
+		if configEnvErr == "" && sessionDynUnknownEnv {
+			configEnvErr = "CrossVerify gate: dynamic environment mutation cannot be resolved statically; failing closed."
+		}
+		if configEnvErr == "" && unknownDirTainted {
+			configEnvErr = "CrossVerify gate: working directory changed dynamically; failing closed."
+		}
+
 		for i < len(tokens) {
 			tok := tokens[i]
-			if tok == "-C" && i+1 < len(tokens) {
-				segDir = resolveDirStep(segDir, strings.Trim(tokens[i+1], `"'`))
+			if tok.val == "-C" && i+1 < len(tokens) {
+				if isTokenDynamic(tokens[i+1], dialect) {
+					if configEnvErr == "" {
+						configEnvErr = "CrossVerify gate: dynamic git -C path cannot be verified statically; failing closed."
+					}
+				} else {
+					segDir = resolveDirStep(segDir, tokens[i+1].val)
+				}
 				i += 2
 				continue
 			}
-			if strings.HasPrefix(tok, "-C") && len(tok) > 2 {
-				segDir = resolveDirStep(segDir, strings.Trim(tok[2:], `"'`))
+			if strings.HasPrefix(tok.val, "-C") && len(tok.val) > 2 {
+				val := tok.val[2:]
+				if isTokenDynamic(tok, dialect) {
+					if configEnvErr == "" {
+						configEnvErr = "CrossVerify gate: dynamic git -C path cannot be verified statically; failing closed."
+					}
+				} else {
+					segDir = resolveDirStep(segDir, val)
+				}
 				i++
 				continue
 			}
-			if tok == "--work-tree" && i+1 < len(tokens) {
-				explicitWorkTree = strings.Trim(tokens[i+1], `"'`)
+			if tok.val == "--work-tree" && i+1 < len(tokens) {
+				if isTokenDynamic(tokens[i+1], dialect) {
+					if configEnvErr == "" {
+						configEnvErr = "CrossVerify gate: dynamic --work-tree cannot be verified statically; failing closed."
+					}
+				} else {
+					explicitWorkTree = tokens[i+1].val
+				}
 				i += 2
 				continue
 			}
-			if strings.HasPrefix(tok, "--work-tree=") {
-				explicitWorkTree = strings.Trim(tok[len("--work-tree="):], `"'`)
+			if strings.HasPrefix(tok.val, "--work-tree=") {
+				if isTokenDynamic(tok, dialect) {
+					if configEnvErr == "" {
+						configEnvErr = "CrossVerify gate: dynamic --work-tree= cannot be verified statically; failing closed."
+					}
+				} else {
+					explicitWorkTree = tok.val[len("--work-tree="):]
+				}
 				i++
 				continue
 			}
-			if tok == "--git-dir" && i+1 < len(tokens) {
-				explicitGitDir = strings.Trim(tokens[i+1], `"'`)
+			if tok.val == "--git-dir" && i+1 < len(tokens) {
+				if isTokenDynamic(tokens[i+1], dialect) {
+					if configEnvErr == "" {
+						configEnvErr = "CrossVerify gate: dynamic --git-dir cannot be verified statically; failing closed."
+					}
+				} else {
+					explicitGitDir = tokens[i+1].val
+				}
 				i += 2
 				continue
 			}
-			if strings.HasPrefix(tok, "--git-dir=") {
-				explicitGitDir = strings.Trim(tok[len("--git-dir="):], `"'`)
+			if strings.HasPrefix(tok.val, "--git-dir=") {
+				if isTokenDynamic(tok, dialect) {
+					if configEnvErr == "" {
+						configEnvErr = "CrossVerify gate: dynamic --git-dir= cannot be verified statically; failing closed."
+					}
+				} else {
+					explicitGitDir = tok.val[len("--git-dir="):]
+				}
 				i++
 				continue
 			}
-			if tok == "-c" && i+1 < len(tokens) {
-				kv := strings.Trim(tokens[i+1], `"'`)
+			if tok.val == "-c" && i+1 < len(tokens) {
+				kv := tokens[i+1].val
+				if checkAliasConfigOverride(kv) {
+					return failUnsupported(DenialSyntaxDynamicAlias, fmt.Sprintf("git -c %q defines dynamic alias; failing closed", kv))
+				}
 				ov, ok, cerr := normalizePushConfigOverride(kv)
 				if cerr != "" && configEnvErr == "" {
 					configEnvErr = cerr
@@ -1784,8 +4628,11 @@ func parseGitGateTargetsWithState(
 				i += 2
 				continue
 			}
-			if strings.HasPrefix(tok, "-c") && len(tok) > 2 {
-				kv := strings.Trim(tok[2:], `"'`)
+			if strings.HasPrefix(tok.val, "-c") && len(tok.val) > 2 {
+				kv := tok.val[2:]
+				if checkAliasConfigOverride(kv) {
+					return failUnsupported(DenialSyntaxDynamicAlias, fmt.Sprintf("git -c %q defines dynamic alias; failing closed", kv))
+				}
 				ov, ok, cerr := normalizePushConfigOverride(kv)
 				if cerr != "" && configEnvErr == "" {
 					configEnvErr = cerr
@@ -1795,7 +4642,7 @@ func parseGitGateTargetsWithState(
 				i++
 				continue
 			}
-			if tok == "--config-env" {
+			if tok.val == "--config-env" {
 				if i+1 >= len(tokens) {
 					if configEnvErr == "" {
 						configEnvErr = "CrossVerify push gate: malformed --config-env option; failing closed."
@@ -1803,7 +4650,11 @@ func parseGitGateTargetsWithState(
 					i++
 					continue
 				}
-				ov, ok, cerr := resolveConfigEnvSpec(strings.Trim(tokens[i+1], `"'`), segEnv, segIgnoreEnv)
+				spec := tokens[i+1].val
+				if checkAliasConfigOverride(spec) {
+					return failUnsupported(DenialSyntaxDynamicAlias, fmt.Sprintf("git --config-env %q defines dynamic alias; failing closed", spec))
+				}
+				ov, ok, cerr := resolveConfigEnvSpec(spec, segEnv, segIgnoreEnv, caseInsensitive)
 				if cerr != "" && configEnvErr == "" {
 					configEnvErr = cerr
 				} else if ok {
@@ -1812,8 +4663,12 @@ func parseGitGateTargetsWithState(
 				i += 2
 				continue
 			}
-			if strings.HasPrefix(tok, "--config-env=") {
-				ov, ok, cerr := resolveConfigEnvSpec(strings.Trim(tok[len("--config-env="):], `"'`), segEnv, segIgnoreEnv)
+			if strings.HasPrefix(tok.val, "--config-env=") {
+				spec := tok.val[len("--config-env="):]
+				if checkAliasConfigOverride(spec) {
+					return failUnsupported(DenialSyntaxDynamicAlias, fmt.Sprintf("git --config-env=%q defines dynamic alias; failing closed", spec))
+				}
+				ov, ok, cerr := resolveConfigEnvSpec(spec, segEnv, segIgnoreEnv, caseInsensitive)
 				if cerr != "" && configEnvErr == "" {
 					configEnvErr = cerr
 				} else if ok {
@@ -1822,13 +4677,23 @@ func parseGitGateTargetsWithState(
 				i++
 				continue
 			}
-			if (tok == "--namespace" || tok == "--super-prefix") && i+1 < len(tokens) {
+			if (tok.val == "--namespace" || tok.val == "--super-prefix") && i+1 < len(tokens) {
 				i += 2
 				continue
 			}
-			if strings.HasPrefix(tok, "-") {
+			if !tok.leadQuoted() && strings.HasPrefix(tok.val, "-") {
 				i++
 				continue
+			}
+
+			// First positional token is the Git subcommand!
+			if isTokenDynamic(tok, dialect) ||
+				(cmdDelayedExp && hasBangVarPattern(tok.val)) ||
+				((dialect == DialectPowerShell || autoCompat) && strings.HasPrefix(tok.val, "@") && !tok.quoted) {
+				return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic git subcommand %q cannot be statically verified; failing closed", tok.val))
+			}
+			if segEnvHasAliasConfig(segEnv) {
+				return failUnsupported(DenialSyntaxDynamicAlias, "git alias override via GIT_CONFIG_* environment variable; failing closed")
 			}
 
 			resolvedGitDir := ""
@@ -1843,9 +4708,11 @@ func parseGitGateTargetsWithState(
 				return resolveRepoKeys(segDir, resolvedGitDir, resolvedWorkTree, repoKeyCache)
 			}
 
-			if strings.EqualFold(tok, "checkout") || strings.EqualFold(tok, "switch") {
+			subArgVals := tokenSliceValues(tokens[i+1:])
+
+			if strings.EqualFold(tok.val, "checkout") || strings.EqualFold(tok.val, "switch") {
 				repoKey, repoOK, mutKey, mutOK := getKeys()
-				isSwitch := strings.EqualFold(tok, "switch")
+				isSwitch := strings.EqualFold(tok.val, "switch")
 				isCheckout := !isSwitch
 				sawDetach := false
 				sawCreate := false
@@ -1857,7 +4724,7 @@ func parseGitGateTargetsWithState(
 				createBranch := ""
 				var positional []string
 				for j := i + 1; j < len(tokens); j++ {
-					arg := strings.Trim(tokens[j], `"'`)
+					arg := tokens[j].val
 					if arg == "--" {
 						sawDashDash = true
 						if j+1 < len(tokens) {
@@ -1911,7 +4778,7 @@ func parseGitGateTargetsWithState(
 					if arg == "--orphan" || (isSwitch && (arg == "--create" || arg == "--force-create")) {
 						sawCreate = true
 						if j+1 < len(tokens) {
-							createBranch = strings.Trim(tokens[j+1], `"'`)
+							createBranch = tokens[j+1].val
 							j++
 						}
 						continue
@@ -1949,7 +4816,7 @@ func parseGitGateTargetsWithState(
 									if rest := flags[k+1:]; rest != "" {
 										createBranch = rest
 									} else if j+1 < len(tokens) {
-										createBranch = strings.Trim(tokens[j+1], `"'`)
+										createBranch = tokens[j+1].val
 										j++
 									}
 									break
@@ -1964,7 +4831,7 @@ func parseGitGateTargetsWithState(
 									if rest := flags[k+1:]; rest != "" {
 										createBranch = rest
 									} else if j+1 < len(tokens) {
-										createBranch = strings.Trim(tokens[j+1], `"'`)
+										createBranch = tokens[j+1].val
 										j++
 									}
 									break
@@ -2030,12 +4897,11 @@ func parseGitGateTargetsWithState(
 				}
 				break
 			}
-			if strings.EqualFold(tok, "commit") || strings.EqualFold(tok, "push") || strings.EqualFold(tok, "merge") {
-				action := strings.ToLower(tok)
-				subArgs := tokens[i+1:]
+			if strings.EqualFold(tok.val, "commit") || strings.EqualFold(tok.val, "push") || strings.EqualFold(tok.val, "merge") {
+				action := strings.ToLower(tok.val)
 				if action == "merge" {
 					isAbort := false
-					for _, a := range subArgs {
+					for _, a := range subArgVals {
 						if a == "--abort" || a == "--quit" {
 							isAbort = true
 							break
@@ -2046,7 +4912,7 @@ func parseGitGateTargetsWithState(
 					}
 				}
 				repoKey, repoOK, mutKey, mutOK := getKeys()
-				gitCfgEnvOverrides, gitCfgEnvUnset, gitCfgEnvErr := extractGitConfigEnvState(segEnv)
+				gitCfgEnvOverrides, gitCfgEnvUnset, gitCfgEnvErr := extractGitConfigEnvState(segEnv, caseInsensitive)
 				effectiveCfgErr := configEnvErr
 				if effectiveCfgErr == "" {
 					effectiveCfgErr = gitCfgEnvErr
@@ -2055,7 +4921,7 @@ func parseGitGateTargetsWithState(
 				var targetRefs []string
 				mutatedBeforePush := false
 				if action == "push" {
-					pSpec = parsePushSourceRefs(subArgs)
+					pSpec = parsePushSourceRefs(subArgVals)
 					if effectiveCfgErr != "" && pSpec.invalidErr == "" {
 						pSpec.invalidErr = effectiveCfgErr
 					}
@@ -2065,7 +4931,7 @@ func parseGitGateTargetsWithState(
 						mutatedBeforePush = true
 					}
 				} else if action == "merge" {
-					targetRefs = parseMergeSourceRefs(subArgs)
+					targetRefs = parseMergeSourceRefs(subArgVals)
 				}
 				var hintState branchHintState
 				if repoOK {
@@ -2087,7 +4953,7 @@ func parseGitGateTargetsWithState(
 					branchHintCreated:   hintState.created,
 					branchHintDetached:  hintState.detached,
 					mutatedBeforePush:   mutatedBeforePush,
-					partialPathspecs:    action == "commit" && hasPartialCommitArgs(subArgs),
+					partialPathspecs:    action == "commit" && hasPartialCommitArgs(subArgVals),
 					skipHook:            segSkip,
 					targetRefs:          targetRefs,
 					pushSpec:            pSpec,
@@ -2107,7 +4973,7 @@ func parseGitGateTargetsWithState(
 				}
 				break
 			}
-			if isMutatingGitSubcommand(tok, tokens[i+1:]) {
+			if isMutatingGitSubcommand(tok.val, subArgVals) {
 				_, _, mutKey, mutOK := getKeys()
 				if mutOK {
 					mutatedRepos[mutKey] = true
@@ -2119,7 +4985,20 @@ func parseGitGateTargetsWithState(
 		}
 		popSubshells()
 	}
-	return targets
+	if len(subshellStack) > 0 {
+		return failUnsupported(DenialSyntaxUnclosedQuote, "unclosed '(' subshell in command")
+	}
+	if len(targets) > 0 {
+		return ParseResult{
+			Status:  ParseOKGated,
+			Dialect: dialect,
+			Targets: targets,
+		}
+	}
+	return ParseResult{
+		Status:  ParseOKNonGated,
+		Dialect: dialect,
+	}
 }
 
 // hasSkipHatch reports whether CROSSVERIFY_SKIP_HOOK=1 is active in the environment
@@ -2128,18 +5007,22 @@ func hasSkipHatch(cmdLine string) bool {
 	if strings.TrimSpace(os.Getenv("CROSSVERIFY_SKIP_HOOK")) == "1" {
 		return true
 	}
-	return hasSkipHatchInCmd(cmdLine, false, false, 0)
+	return hasSkipHatchInCmd(cmdLine, DialectAuto, false, 0)
 }
 
-func hasSkipHatchInCmd(cmdLine string, isCmdSyntax bool, initSkip bool, depth int) bool {
+func hasSkipHatchInCmd(cmdLine string, dialect ShellDialect, initSkip bool, depth int) bool {
 	sessionSkip := initSkip
-	segments := splitShellSegments(cmdLine)
-	if isCmdSyntax {
-		segments = splitCmdSegments(cmdLine)
+	splitD := dialect
+	if splitD == DialectAuto {
+		splitD = DialectPOSIX
+	}
+	segments, code, _ := splitSegmentsForDialect(cmdLine, splitD)
+	if code != DenialNone {
+		return false
 	}
 	for _, seg := range segments {
-		trimmed := strings.TrimSpace(seg)
-		if isCmdSyntax {
+		trimmed := strings.TrimSpace(seg.text)
+		if dialect == DialectCmd {
 			trimmed = stripCmdEchoPrefix(trimmed)
 		}
 		if trimmed == "" {
@@ -2155,17 +5038,18 @@ func hasSkipHatchInCmd(cmdLine string, isCmdSyntax bool, initSkip bool, depth in
 			}
 			continue
 		}
-		tokens := tokenizeSegment(trimmed)
-		if len(tokens) == 0 {
+		tokens, tcode, _ := tokenizeSegmentForDialect(trimmed, splitD, dialect == DialectAuto)
+		if tcode != DenialNone || len(tokens) == 0 {
 			continue
 		}
-		i, _, _, _, segSkip := scanLeadingEnvAndCall(tokens, "", "", "", sessionSkip)
+		i, _, _, _, segSkip, _, _, _ := scanLeadingEnvAndCallWithTokens(tokens, splitD, dialect == DialectAuto, "", "", "", sessionSkip, nil, false)
 		if segSkip {
 			return true
 		}
-		if depth < 2 && i < len(tokens) {
-			if wrapped, childIsCmd, ok := unwrapShellWrapper(tokens[i:]); ok {
-				if hasSkipHatchInCmd(wrapped, childIsCmd, segSkip, depth+1) {
+		if depth < maxWrapperDepth && i < len(tokens) {
+			w := unwrapWrapperOrSubshell(tokens[i:], splitD, dialect == DialectAuto, "", nil, "", "", "", segSkip, false, "")
+			if w.isWrapper && w.failCode == DenialNone && !w.noCommand {
+				if hasSkipHatchInCmd(w.childScript, w.childDialect, w.childSkip, depth+1) {
 					return true
 				}
 			}

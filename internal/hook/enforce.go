@@ -143,6 +143,29 @@ func extractWorkDir(p *preToolPayload) string {
 	return topDir
 }
 
+func extractToolName(p *preToolPayload) string {
+	if p == nil {
+		return ""
+	}
+	if p.ToolCall != nil && strings.TrimSpace(p.ToolCall.Name) != "" {
+		return strings.TrimSpace(p.ToolCall.Name)
+	}
+	return strings.TrimSpace(p.ToolName)
+}
+
+func hostDialectFromToolName(toolName string) ShellDialect {
+	switch exeBaseName(toolName) {
+	case "bash", "sh", "zsh", "dash":
+		return DialectPOSIX
+	case "powershell", "powershell.exe", "pwsh", "pwsh.exe":
+		return DialectPowerShell
+	case "cmd", "cmd.exe":
+		return DialectCmd
+	default:
+		return DialectAuto
+	}
+}
+
 // RunPreTool handles PreToolUse hook payloads from Antigravity, Codex, and Claude Code.
 func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) int {
 	raw, err := io.ReadAll(io.LimitReader(stdin, 2*1024*1024))
@@ -174,14 +197,34 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 	}
 
 	baseDir := extractWorkDir(&payload)
+	hostDialect := hostDialectFromToolName(extractToolName(&payload))
+	parseRes := ParseCommandWithContext(cmdLine, ParseContext{
+		BaseDir:     baseDir,
+		HostDialect: hostDialect,
+	})
 
-	// Unconditionally block agents from self-approving via `crossverify approve` (even through shell wrappers or CROSSVERIFY_SKIP_HOOK=1).
-	if isCrossVerifyApproveCommand(cmdLine) {
+	// Unconditionally block agents from self-approving or self-overriding via `crossverify approve` / `crossverify override`
+	// (even through shell wrappers or CROSSVERIFY_SKIP_HOOK=1).
+	if parseRes.ForbiddenCmd != "" {
+		if strings.Contains(strings.ToLower(parseRes.ForbiddenCmd), "override") {
+			return reply(false, "CrossVerify policy: 'crossverify override' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve or self-override audits.")
+		}
 		return reply(false, "CrossVerify policy: 'crossverify approve' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve audits.")
 	}
 
-	targets := parseGitGateTargets(cmdLine, baseDir)
-	if len(targets) == 0 {
+	if parseRes.Status == ParseUnsupported {
+		code := parseRes.UnsupportedCode
+		if code == DenialNone {
+			code = DenialUnsupportedSyntax
+		}
+		msg := strings.TrimSpace(parseRes.UnsupportedErr)
+		if msg == "" {
+			msg = "unsupported or ambiguous shell syntax; failing closed"
+		}
+		return reply(false, fmt.Sprintf("CrossVerify gate [%s]: %s", code, msg))
+	}
+
+	if parseRes.Status == ParseOKNonGated || len(parseRes.Targets) == 0 {
 		return reply(true, "")
 	}
 
@@ -189,13 +232,16 @@ func RunPreTool(stdin io.Reader, stdout, stderr io.Writer, sessionsDir string) i
 	now := time.Now().UTC()
 	auth := NewAuthorizer(sessionsDir)
 
-	for _, tgt := range targets {
+	for _, tgt := range parseRes.Targets {
 		if tgt.skipHook {
 			continue
 		}
 		action := DeliveryAction(tgt.action)
 		if action == DeliveryPush && tgt.mutatedBeforePush {
 			return reply(false, "CrossVerify push gate: chained ref-changing Git commands cannot be verified before execution because they modify target commits mid-chain. Run git push in a separate command after the ref changes complete and are audited.")
+		}
+		if action == DeliveryCommit && tgt.configEnvErr != "" {
+			return reply(false, tgt.configEnvErr)
 		}
 		resolved := ResolveGitTarget(GitTargetOptions{
 			WorkDir:             tgt.workDir,
