@@ -1883,27 +1883,16 @@ func parseGitGateTargetsWithState(
 						}
 						continue
 					}
-					if arg == "--detach" || (isSwitch && arg == "-d") {
+					if arg == "--detach" {
 						sawDetach = true
 						continue
 					}
-					if (isCheckout && (arg == "-b" || arg == "-B" || arg == "--orphan")) ||
-						(isSwitch && (arg == "-c" || arg == "-C" || arg == "--create" || arg == "--force-create" || arg == "--orphan")) {
+					if arg == "--orphan" || (isSwitch && (arg == "--create" || arg == "--force-create")) {
 						sawCreate = true
 						if j+1 < len(tokens) {
 							createBranch = strings.Trim(tokens[j+1], `"'`)
 							j++
 						}
-						continue
-					}
-					if isCheckout && (strings.HasPrefix(arg, "-b") || strings.HasPrefix(arg, "-B")) && len(arg) > 2 {
-						sawCreate = true
-						createBranch = arg[2:]
-						continue
-					}
-					if isSwitch && (strings.HasPrefix(arg, "-c") || strings.HasPrefix(arg, "-C")) && len(arg) > 2 {
-						sawCreate = true
-						createBranch = arg[2:]
 						continue
 					}
 					if strings.HasPrefix(arg, "--orphan=") {
@@ -1922,8 +1911,40 @@ func parseGitGateTargetsWithState(
 						continue
 					}
 					if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-						if isCheckout && strings.ContainsRune(arg[1:], 'p') {
-							sawPathOnlyFlag = true
+						flags := arg[1:]
+						for k := 0; k < len(flags); k++ {
+							ch := flags[k]
+							if isCheckout {
+								if ch == 'p' {
+									sawPathOnlyFlag = true
+									continue
+								}
+								if ch == 'b' || ch == 'B' {
+									sawCreate = true
+									if rest := flags[k+1:]; rest != "" {
+										createBranch = rest
+									} else if j+1 < len(tokens) {
+										createBranch = strings.Trim(tokens[j+1], `"'`)
+										j++
+									}
+									break
+								}
+							} else {
+								if ch == 'd' {
+									sawDetach = true
+									continue
+								}
+								if ch == 'c' || ch == 'C' {
+									sawCreate = true
+									if rest := flags[k+1:]; rest != "" {
+										createBranch = rest
+									} else if j+1 < len(tokens) {
+										createBranch = strings.Trim(tokens[j+1], `"'`)
+										j++
+									}
+									break
+								}
+							}
 						}
 						continue
 					}

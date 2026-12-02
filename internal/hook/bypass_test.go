@@ -1084,6 +1084,7 @@ func TestHookChainedDetachFromFeatureBranchFailsClosed(t *testing.T) {
 		`git checkout --detach HEAD && git commit -m "sneaky"`,
 		`git checkout --detach && git commit -m "sneaky"`,
 		`git switch -d HEAD && git commit -m "sneaky"`,
+		`git switch -qd wip/feat && git commit -m "sneaky"`,
 		`git switch --detach HEAD && git commit -m "sneaky"`,
 		`git checkout v1.0 && git commit -m "sneaky"`,
 	} {
@@ -2171,6 +2172,8 @@ func TestHookCheckoutOrSwitchBeforePushInSameChainFailsClosed(t *testing.T) {
 	for _, cmdLine := range []string{
 		`git checkout other && git push origin HEAD:refs/heads/other`,
 		`git switch other && git push origin HEAD`,
+		`git checkout -qB main other && git push origin HEAD`,
+		`git checkout -fb wip/feat other && git push origin HEAD`,
 	} {
 		if dec, reason, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" || !strings.Contains(reason, "chained ref-changing") {
 			t.Fatalf("expected %q to DENY with chained ref-changing reason, got %s", cmdLine, raw)
