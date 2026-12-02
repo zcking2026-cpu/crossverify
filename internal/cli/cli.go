@@ -709,7 +709,7 @@ func runCancel(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// isInteractiveTerminalHook allows deterministic unit tests of TTY enforcement in runApprove.
+// isInteractiveTerminalHook allows deterministic unit tests of TTY enforcement in runApprove and override commands.
 var isInteractiveTerminalHook func(r io.Reader) bool
 
 func isInteractiveTerminal(r io.Reader) bool {
@@ -717,14 +717,10 @@ func isInteractiveTerminal(r io.Reader) bool {
 		return isInteractiveTerminalHook(r)
 	}
 	f, ok := r.(*os.File)
-	if !ok {
+	if !ok || f == nil {
 		return false
 	}
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	return isTerminalFile(f)
 }
 
 func collectOpenFindingIDs(sess *types.Session) []string {
@@ -910,6 +906,28 @@ func runOverride(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	return runOverrideCreate(ctx, args, stdin, stdout, stderr)
 }
 
+// overrideInitBlockedEnvVars lists AI-agent and CI automation session markers
+// that refuse first-time `crossverify override init` enrollment.
+var overrideInitBlockedEnvVars = []string{
+	"CLAUDECODE",
+	"CLAUDE_CODE_ENTRYPOINT",
+	"CODEX_CI",
+	"CODEX_SANDBOX",
+	"ANTIGRAVITY_SESSION_ID",
+	"CURSOR_AGENT",
+	"CI",
+	"GITHUB_ACTIONS",
+}
+
+func detectedOverrideInitBlockedEnv() string {
+	for _, key := range overrideInitBlockedEnvVars {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return key
+		}
+	}
+	return ""
+}
+
 func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("override init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -924,6 +942,12 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	if !isInteractiveTerminal(stdin) {
 		fmt.Fprintln(stderr, "override init error: crossverify override init must be run interactively by a human in a terminal (TTY required)")
 		return 1
+	}
+	if !*rotate {
+		if marker := detectedOverrideInitBlockedEnv(); marker != "" {
+			fmt.Fprintf(stderr, "override init error: refused because %s is set; crossverify override init must be run by a human outside an agent/CI session\n", marker)
+			return 1
+		}
 	}
 	authPath, err := resolveOverrideAuthPath()
 	if err != nil {

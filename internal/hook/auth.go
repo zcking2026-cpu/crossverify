@@ -31,19 +31,24 @@ const (
 )
 
 type DeliveryRequest struct {
-	Action           DeliveryAction
-	WorkDir          string
-	GitCSteps        []string
-	GitDir           string
-	WorkTree         string
-	IndexFile        string
-	TargetRefs       []string
-	TargetRefSpecs   []TargetRefSpec
-	PushPreHookLines []string
-	DeleteOnly       bool
-	PartialCommit    bool
-	OverrideToken    string
-	Now              time.Time
+	Action              DeliveryAction
+	WorkDir             string
+	GitCSteps           []string
+	GitDir              string
+	WorkTree            string
+	IndexFile           string
+	TargetRefs          []string
+	TargetRefSpecs      []TargetRefSpec
+	PushPreHookLines    []string
+	DeleteOnly          bool
+	PartialCommit       bool
+	OverrideToken       string
+	ConfigOverrides     []string
+	ConfigEnvOverrides  map[string]string
+	ConfigEnvUnset      map[string]bool
+	ConfigEnvIgnoreProc bool
+	ConfigEnvErr        string
+	Now                 time.Time
 }
 
 type AuthDecision struct {
@@ -267,11 +272,16 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 	}
 
 	resolved := resolveRepoContext(GitTargetOptions{
-		WorkDir:   req.WorkDir,
-		GitCSteps: req.GitCSteps,
-		GitDir:    req.GitDir,
-		WorkTree:  req.WorkTree,
-		IndexFile: req.IndexFile,
+		WorkDir:             req.WorkDir,
+		GitCSteps:           req.GitCSteps,
+		GitDir:              req.GitDir,
+		WorkTree:            req.WorkTree,
+		IndexFile:           req.IndexFile,
+		ConfigOverrides:     req.ConfigOverrides,
+		ConfigEnvOverrides:  req.ConfigEnvOverrides,
+		ConfigEnvUnset:      req.ConfigEnvUnset,
+		ConfigEnvIgnoreProc: req.ConfigEnvIgnoreProc,
+		ConfigEnvErr:        req.ConfigEnvErr,
 	}, string(req.Action))
 	if resolved.ResolutionErr != "" {
 		return AuthDecision{Allowed: false, Code: DenialGitTargetError, Reason: resolved.ResolutionErr}
@@ -332,7 +342,12 @@ func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
 			}
 		}
 		if (len(targetRefs) == 0 && len(targetSpecs) == 0) || hasFetchHead {
-			resolveMergeTargets(&resolved, targetRefs)
+			resolveMergeTargetsWithConfig(&resolved, targetRefs, configQueryOptions{
+				Overrides:     req.ConfigOverrides,
+				EnvOverrides:  req.ConfigEnvOverrides,
+				EnvUnset:      req.ConfigEnvUnset,
+				EnvIgnoreProc: req.ConfigEnvIgnoreProc,
+			})
 			if resolved.ResolutionErr != "" {
 				return AuthDecision{Allowed: false, Code: DenialGitTargetError, Reason: resolved.ResolutionErr}
 			}

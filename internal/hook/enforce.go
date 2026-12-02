@@ -71,6 +71,105 @@ type preToolPayload struct {
 	Arguments any            `json:"arguments"`
 }
 
+var knownCaseFoldedJSONKeys = map[string]bool{
+	"hookeventname":     true,
+	"cwd":               true,
+	"workspacepaths":    true,
+	"toolcall":          true,
+	"name":              true,
+	"args":              true,
+	"tool_name":         true,
+	"tool_input":        true,
+	"arguments":         true,
+	"commandline":       true,
+	"command":           true,
+	"cmd":               true,
+	"workdir":           true,
+	"workingdirectory":  true,
+	"working_directory": true,
+}
+
+func validateJSONValue(dec *json.Decoder, depth int) error {
+	if depth > 1024 {
+		return fmt.Errorf("JSON nesting depth exceeds limit")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]bool)
+		seenKnownFold := make(map[string]string)
+		for dec.More() {
+			ktok, kerr := dec.Token()
+			if kerr != nil {
+				return kerr
+			}
+			key, ok := ktok.(string)
+			if !ok {
+				return fmt.Errorf("expected string JSON object key, got %T", ktok)
+			}
+			if seen[key] {
+				return fmt.Errorf("duplicate JSON object key %q", key)
+			}
+			seen[key] = true
+			low := strings.ToLower(key)
+			if knownCaseFoldedJSONKeys[low] {
+				if prev, dup := seenKnownFold[low]; dup {
+					return fmt.Errorf("conflicting case-variant JSON key %q (collides with %q)", key, prev)
+				}
+				seenKnownFold[low] = key
+			}
+			if verr := validateJSONValue(dec, depth+1); verr != nil {
+				return verr
+			}
+		}
+		endTok, endErr := dec.Token()
+		if endErr != nil {
+			return endErr
+		}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+			return fmt.Errorf("expected closing '}', got %v", endTok)
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if verr := validateJSONValue(dec, depth+1); verr != nil {
+				return verr
+			}
+		}
+		endTok, endErr := dec.Token()
+		if endErr != nil {
+			return endErr
+		}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+			return fmt.Errorf("expected closing ']', got %v", endTok)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+func validateNoDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := validateJSONValue(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("unexpected trailing JSON value after object")
+		}
+		return fmt.Errorf("unexpected trailing tokens after JSON object: %w", err)
+	}
+	return nil
+}
+
 func decodeStrictJSONObject(raw []byte, dst any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -78,6 +177,9 @@ func decodeStrictJSONObject(raw []byte, dst any) error {
 	}
 	if trimmed[0] != '{' {
 		return fmt.Errorf("top-level JSON value must be an object")
+	}
+	if err := validateNoDuplicateJSONKeys(trimmed); err != nil {
+		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	if err := dec.Decode(dst); err != nil {
@@ -132,7 +234,7 @@ func extractCommandFromMapStrictForDialect(m map[string]any, dialect ShellDialec
 		}
 		foundKey = true
 		if v == nil {
-			continue
+			return "", true, fmt.Sprintf("command field %q must not be null", key)
 		}
 		var candidate string
 		switch x := v.(type) {
@@ -550,18 +652,23 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 		}
 
 		dec := auth.AuthorizeDelivery(DeliveryRequest{
-			Action:         action,
-			WorkDir:        tgt.workDir,
-			GitCSteps:      tgt.gitCSteps,
-			GitDir:         tgt.gitDir,
-			WorkTree:       tgt.workTree,
-			IndexFile:      tgt.indexFile,
-			TargetRefs:     resolved.TargetRefs,
-			TargetRefSpecs: resolved.TargetRefSpecs,
-			DeleteOnly:     resolved.DeleteOnly,
-			PartialCommit:  tgt.partialPathspecs,
-			OverrideToken:  tgt.overrideToken,
-			Now:            now,
+			Action:              action,
+			WorkDir:             tgt.workDir,
+			GitCSteps:           tgt.gitCSteps,
+			GitDir:              tgt.gitDir,
+			WorkTree:            tgt.workTree,
+			IndexFile:           tgt.indexFile,
+			TargetRefs:          resolved.TargetRefs,
+			TargetRefSpecs:      resolved.TargetRefSpecs,
+			DeleteOnly:          resolved.DeleteOnly,
+			PartialCommit:       tgt.partialPathspecs,
+			OverrideToken:       tgt.overrideToken,
+			ConfigOverrides:     tgt.configOverrides,
+			ConfigEnvOverrides:  tgt.configEnvOverrides,
+			ConfigEnvUnset:      tgt.configEnvUnset,
+			ConfigEnvIgnoreProc: tgt.configEnvIgnoreProc,
+			ConfigEnvErr:        tgt.configEnvErr,
+			Now:                 now,
 		})
 		if !dec.Allowed {
 			return reply(false, dec.Reason)

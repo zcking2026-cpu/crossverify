@@ -133,7 +133,7 @@ func resolveGitDirAndCommonDirWithOptions(dir string, opts sandbox.GitRunOptions
 			return ""
 		}
 		if !filepath.IsAbs(p) {
-			p = filepath.Join(dir, p)
+			return resolveDirStep(dir, p)
 		}
 		return filepath.Clean(p)
 	}
@@ -240,6 +240,11 @@ func resolveGitIndexWithOptions(dir string, opts sandbox.GitRunOptions) (string,
 }
 
 func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTarget {
+	if opts.ConfigEnvErr != "" {
+		return ResolvedGitTarget{
+			ResolutionErr: opts.ConfigEnvErr,
+		}
+	}
 	discoveryDir := opts.WorkDir
 	if strings.TrimSpace(discoveryDir) == "" {
 		discoveryDir = opts.WorkTree
@@ -247,6 +252,18 @@ func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTa
 	if strings.TrimSpace(discoveryDir) == "" {
 		return ResolvedGitTarget{
 			ResolutionErr: fmt.Sprintf("CrossVerify %s gate: workspace directory is empty; failing closed.", actionLabel),
+		}
+	}
+
+	qctx := configQueryContext{
+		BaseDir:     discoveryDir,
+		CSteps:      opts.GitCSteps,
+		RawGitDir:   opts.GitDir,
+		RawWorkTree: opts.WorkTree,
+	}
+	if cfgErr := checkInvocationConfigContext(qctx, opts, actionLabel); cfgErr != "" {
+		return ResolvedGitTarget{
+			ResolutionErr: cfgErr,
 		}
 	}
 
@@ -659,14 +676,171 @@ var blockedConfigQueryEnv = map[string]bool{
 	"GIT_WORK_TREE":                    true,
 }
 
-// runGitConfigQuery executes read-only `git config --includes` respecting full Git config
-// precedence (command -c, worktree/local, global/XDG/GIT_CONFIG_GLOBAL, system) in the exact
-// original invocation context (cmd.Dir = BaseDir, ordered -C steps, verbatim GIT_DIR/GIT_WORK_TREE)
-// while keeping hooks/filters/fsmonitor/helpers disabled.
-func runGitConfigQuery(qctx configQueryContext, cfgOpts configQueryOptions, cfgArgs ...string) (string, int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+func isDevNullConfigPath(p string) bool {
+	t := strings.TrimSpace(p)
+	if t == "" {
+		return false
+	}
+	if t == os.DevNull || t == "/dev/null" {
+		return true
+	}
+	return runtime.GOOS == "windows" && strings.EqualFold(t, "NUL")
+}
 
+func needsInvocationConfigContextCheck(opts GitTargetOptions) bool {
+	if len(opts.ConfigOverrides) > 0 || len(opts.ConfigEnvOverrides) > 0 || len(opts.ConfigEnvUnset) > 0 || opts.ConfigEnvIgnoreProc {
+		return true
+	}
+	for _, kv := range os.Environ() {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		up := strings.ToUpper(kv[:eq])
+		val := kv[eq+1:]
+		switch {
+		case up == "GIT_CONFIG_GLOBAL", up == "GIT_CONFIG_SYSTEM":
+			if strings.TrimSpace(val) != "" && !isDevNullConfigPath(val) {
+				return true
+			}
+		case up == "GIT_CONFIG_PARAMETERS", up == "GIT_CONFIG_COUNT":
+			if strings.TrimSpace(val) != "" {
+				return true
+			}
+		case strings.HasPrefix(up, "GIT_CONFIG_KEY_"):
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeGitConfigContextValue(lowKey, rawVal string, hasVal bool) string {
+	normBool := func(s string) string {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "true", "yes", "on", "1":
+			return "true"
+		case "false", "no", "off", "0", "":
+			return "false"
+		default:
+			return strings.TrimSpace(s)
+		}
+	}
+	if isBooleanContextGitConfigKey(lowKey) {
+		if !hasVal {
+			return "true"
+		}
+		return normBool(rawVal)
+	}
+	if lowKey == "core.autocrlf" {
+		if !hasVal {
+			return "true"
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(rawVal))
+		if trimmed == "input" {
+			return "input"
+		}
+		return normBool(rawVal)
+	}
+	if !hasVal {
+		return ""
+	}
+	return rawVal
+}
+
+func extractContextConfigMap(out string) map[string]string {
+	m := make(map[string]string)
+	for _, rec := range strings.Split(out, "\x00") {
+		if rec == "" {
+			continue
+		}
+		key := rec
+		val := ""
+		hasVal := false
+		if nl := strings.IndexByte(rec, '\n'); nl >= 0 {
+			key = rec[:nl]
+			val = rec[nl+1:]
+			hasVal = true
+		}
+		lowKey := strings.ToLower(strings.TrimSpace(key))
+		if isContextAffectingGitConfigKey(lowKey) {
+			m[lowKey] = normalizeGitConfigContextValue(lowKey, val, hasVal)
+		}
+	}
+	for _, defFalse := range []string{"core.bare", "core.untrackedcache", "core.splitindex", "core.fsmonitor"} {
+		if _, ok := m[defFalse]; !ok {
+			m[defFalse] = "false"
+		}
+	}
+	if _, ok := m["core.quotepath"]; !ok {
+		m["core.quotepath"] = "true"
+	}
+	return m
+}
+
+func checkInvocationConfigContext(qctx configQueryContext, opts GitTargetOptions, actionLabel string) string {
+	if !needsInvocationConfigContextCheck(opts) {
+		return ""
+	}
+	invCfg := configQueryOptions{
+		Overrides:     opts.ConfigOverrides,
+		EnvOverrides:  opts.ConfigEnvOverrides,
+		EnvUnset:      opts.ConfigEnvUnset,
+		EnvIgnoreProc: opts.ConfigEnvIgnoreProc,
+	}
+	baseEnvOverrides := map[string]string{}
+	baseEnvUnset := map[string]bool{}
+	if !opts.ConfigEnvIgnoreProc {
+		if v, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok && strings.TrimSpace(v) != "" && !isDevNullConfigPath(v) {
+			baseEnvOverrides["GIT_CONFIG_GLOBAL"] = os.DevNull
+		}
+		if v, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok && strings.TrimSpace(v) != "" && !isDevNullConfigPath(v) {
+			baseEnvOverrides["GIT_CONFIG_SYSTEM"] = os.DevNull
+		}
+		for _, kv := range os.Environ() {
+			eq := strings.IndexByte(kv, '=')
+			if eq <= 0 {
+				continue
+			}
+			up := strings.ToUpper(kv[:eq])
+			if up == "GIT_CONFIG_PARAMETERS" || up == "GIT_CONFIG_COUNT" ||
+				strings.HasPrefix(up, "GIT_CONFIG_KEY_") || strings.HasPrefix(up, "GIT_CONFIG_VALUE_") {
+				baseEnvUnset[normalizeEnvVarName(kv[:eq])] = true
+			}
+		}
+	}
+	baseCfg := configQueryOptions{
+		EnvOverrides:  baseEnvOverrides,
+		EnvUnset:      baseEnvUnset,
+		EnvIgnoreProc: opts.ConfigEnvIgnoreProc,
+	}
+
+	baseOut, baseCode, baseErr := runGitConfigListQuery(qctx, baseCfg)
+	if baseErr != nil || (baseCode != 0 && baseCode != 1) {
+		return fmt.Sprintf("CrossVerify %s gate: failed validating baseline Git configuration (code=%d err=%v); failing closed.", actionLabel, baseCode, baseErr)
+	}
+	invOut, invCode, invErr := runGitConfigListQuery(qctx, invCfg)
+	if invErr != nil || (invCode != 0 && invCode != 1) {
+		return fmt.Sprintf("CrossVerify %s gate: failed validating Git invocation configuration (code=%d err=%v); failing closed.", actionLabel, invCode, invErr)
+	}
+
+	baseMap := extractContextConfigMap(baseOut)
+	invMap := extractContextConfigMap(invOut)
+	for k, iv := range invMap {
+		bv, ok := baseMap[k]
+		if !ok || bv != iv {
+			return fmt.Sprintf("CrossVerify %s gate: Git invocation configuration overrides context-affecting setting %q; failing closed.", actionLabel, k)
+		}
+	}
+	for k, bv := range baseMap {
+		iv, ok := invMap[k]
+		if !ok || bv != iv {
+			return fmt.Sprintf("CrossVerify %s gate: Git invocation configuration overrides context-affecting setting %q; failing closed.", actionLabel, k)
+		}
+	}
+	return ""
+}
+
+func buildConfigQueryEnv(qctx configQueryContext, cfgOpts configQueryOptions) []string {
 	overrideKeys := make(map[string]string, len(cfgOpts.EnvOverrides))
 	for k, v := range cfgOpts.EnvOverrides {
 		nk := normalizeEnvVarName(k)
@@ -713,6 +887,7 @@ func runGitConfigQuery(qctx configQueryContext, cfgOpts configQueryOptions, cfgA
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_ALLOW_PROTOCOL=",
 		"GIT_PROTOCOL_FROM_USER=0",
+		"GIT_PAGER=cat",
 	)
 	if qctx.RawGitDir != "" {
 		env = append(env, "GIT_DIR="+qctx.RawGitDir)
@@ -720,19 +895,29 @@ func runGitConfigQuery(qctx configQueryContext, cfgOpts configQueryOptions, cfgA
 	if qctx.RawWorkTree != "" {
 		env = append(env, "GIT_WORK_TREE="+qctx.RawWorkTree)
 	}
+	return env
+}
+
+func execGitConfigArgs(qctx configQueryContext, cfgOpts configQueryOptions, forceHardenedDefaults bool, cfgArgs ...string) (string, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 
 	args := []string{
 		"--no-optional-locks",
 		"--no-replace-objects",
-		"-c", "core.fsmonitor=false",
-		"-c", "core.pager=cat",
-		"-c", "core.hooksPath=",
+	}
+	if forceHardenedDefaults {
+		args = append(args,
+			"-c", "core.fsmonitor=false",
+			"-c", "core.pager=cat",
+			"-c", "core.hooksPath=",
+		)
 	}
 	for _, step := range qctx.CSteps {
 		args = append(args, "-C", step)
 	}
 	for _, kv := range cfgOpts.Overrides {
-		if isAllowedPushConfigOverride(kv) {
+		if isTrackedGitConfigOverride(kv) {
 			args = append(args, "-c", kv)
 		}
 	}
@@ -743,7 +928,7 @@ func runGitConfigQuery(qctx configQueryContext, cfgOpts configQueryOptions, cfgA
 	if strings.TrimSpace(qctx.BaseDir) != "" {
 		cmd.Dir = qctx.BaseDir
 	}
-	cmd.Env = env
+	cmd.Env = buildConfigQueryEnv(qctx, cfgOpts)
 	var outB, errB bytes.Buffer
 	cmd.Stdout = &outB
 	cmd.Stderr = &errB
@@ -754,6 +939,18 @@ func runGitConfigQuery(qctx configQueryContext, cfgOpts configQueryOptions, cfgA
 		return outB.String(), -1, err
 	}
 	return outB.String(), 0, nil
+}
+
+func runGitConfigListQuery(qctx configQueryContext, cfgOpts configQueryOptions) (string, int, error) {
+	return execGitConfigArgs(qctx, cfgOpts, false, "--list", "-z")
+}
+
+// runGitConfigQuery executes read-only `git config --includes` respecting full Git config
+// precedence (command -c, worktree/local, global/XDG/GIT_CONFIG_GLOBAL, system) in the exact
+// original invocation context (cmd.Dir = BaseDir, ordered -C steps, verbatim GIT_DIR/GIT_WORK_TREE)
+// while keeping hooks/filters/fsmonitor/helpers disabled.
+func runGitConfigQuery(qctx configQueryContext, cfgOpts configQueryOptions, cfgArgs ...string) (string, int, error) {
+	return execGitConfigArgs(qctx, cfgOpts, true, cfgArgs...)
 }
 
 func queryGitConfigGet(qctx configQueryContext, cfgOpts configQueryOptions, key string) (string, bool, error) {

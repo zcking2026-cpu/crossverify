@@ -583,29 +583,61 @@ func RunHardenedGitWithStdin(ctx context.Context, repoRoot, indexFile string, st
 	return RunHardenedGitWithOptions(ctx, repoRoot, GitRunOptions{IndexFile: indexFile}, stdinData, args...)
 }
 
+func joinUncleanedDir(base, rel string) string {
+	if runtime.GOOS == "windows" {
+		return strings.TrimRight(base, "/\\") + string(os.PathSeparator) + rel
+	}
+	return strings.TrimRight(base, "/") + "/" + rel
+}
+
+func resolveDiscoveryWorkDir(baseDir string) (string, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		return "", fmt.Errorf("workspace_path is required")
+	}
+	rawDir := filepath.FromSlash(baseDir)
+	if filepath.IsAbs(rawDir) {
+		return rawDir, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace_path: %w", err)
+	}
+	if runtime.GOOS == "windows" {
+		if len(rawDir) > 0 && (rawDir[0] == '\\' || rawDir[0] == '/') {
+			return filepath.VolumeName(wd) + rawDir, nil
+		}
+		if vol := filepath.VolumeName(rawDir); vol != "" {
+			if strings.EqualFold(vol, filepath.VolumeName(wd)) {
+				rest := rawDir[len(vol):]
+				if rest == "" {
+					return wd, nil
+				}
+				return joinUncleanedDir(wd, rest), nil
+			}
+			return rawDir, nil
+		}
+	}
+	return joinUncleanedDir(wd, rawDir), nil
+}
+
 // runHardenedGitDiscovery executes read-only metadata discovery (`git rev-parse ...`) with
 // cmd.Dir set to the unresolved baseDir (preserving symlinks/junctions and exact -C traversal),
 // ordered opts.CSteps, and verbatim GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE.
 func runHardenedGitDiscovery(ctx context.Context, baseDir string, opts GitRunOptions, stdinData []byte, args ...string) (string, string, int, error) {
-	if strings.TrimSpace(baseDir) == "" {
-		err := fmt.Errorf("workspace_path is required")
+	workDir, err := resolveDiscoveryWorkDir(baseDir)
+	if err != nil {
 		return "", err.Error(), -1, err
 	}
-	abs, err := filepath.Abs(filepath.FromSlash(baseDir))
-	if err != nil {
-		werr := fmt.Errorf("resolve workspace_path: %w", err)
-		return "", werr.Error(), -1, werr
-	}
-	info, err := os.Stat(abs)
+	info, err := os.Stat(workDir)
 	if err != nil || !info.IsDir() {
-		derr := fmt.Errorf("workspace_path is not a directory: %s", abs)
+		derr := fmt.Errorf("workspace_path is not a directory: %s", workDir)
 		return "", derr.Error(), -1, derr
 	}
 	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	fullArgs := appendGitCSteps(hardenedGitBaseFlags(), opts.CSteps)
 	fullArgs = append(fullArgs, args...)
-	return execHardenedGitCmd(tctx, abs, buildDiscoveryGitEnv(opts), stdinData, fullArgs)
+	return execHardenedGitCmd(tctx, workDir, buildDiscoveryGitEnv(opts), stdinData, fullArgs)
 }
 
 // RunHardenedGitWithOptions runs a hardened read-only Git command inside repoRoot with explicit

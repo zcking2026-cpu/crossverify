@@ -383,6 +383,144 @@ func TestGitSensitiveFileBypassBlockedAndUTF8Safe(t *testing.T) {
 	}
 }
 
+func TestRunHardenedGitDiscoveryPreservesSymlinkParentTraversal(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	repoA := filepath.Join(root, "repoA")
+	repoB := filepath.Join(root, "repoB")
+	repoBSub := filepath.Join(repoB, "sub")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatalf("mkdir repoA: %v", err)
+	}
+	if err := os.MkdirAll(repoBSub, 0o755); err != nil {
+		t.Fatalf("mkdir repoB/sub: %v", err)
+	}
+	initRepo := func(dir string) {
+		t.Helper()
+		cmd := exec.Command("git", "-C", dir, "init", "-b", "main")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init %s: %v\n%s", dir, err, string(out))
+		}
+	}
+	initRepo(repoA)
+	initRepo(repoB)
+
+	linkPath := filepath.Join(repoA, "link_to_b_sub")
+	t.Cleanup(func() { _ = os.Remove(linkPath) })
+	if err := os.Symlink(repoBSub, linkPath); err != nil {
+		if runtime.GOOS == "windows" {
+			if jerr := linkShadowDir(repoBSub, linkPath); jerr != nil {
+				t.Skipf("symlink and junction creation unsupported: symlink=%v junction=%v", err, jerr)
+			}
+		} else {
+			t.Fatalf("os.Symlink: %v", err)
+		}
+	}
+
+	absBaseDir := linkPath + string(os.PathSeparator) + ".."
+	if filepath.Clean(absBaseDir) != repoA {
+		t.Fatalf("test setup invariant broken: Clean(%q) = %q, want %q", absBaseDir, filepath.Clean(absBaseDir), repoA)
+	}
+
+	// Verify resolveDiscoveryWorkDir preserves uncleaned `<link>/..` for both abs and relative inputs.
+	gotAbsWorkDir, err := resolveDiscoveryWorkDir(absBaseDir)
+	if err != nil {
+		t.Fatalf("resolveDiscoveryWorkDir(abs): %v", err)
+	}
+	if gotAbsWorkDir != absBaseDir {
+		t.Fatalf("F-003: resolveDiscoveryWorkDir(%q) = %q, must preserve uncleaned traversal", absBaseDir, gotAbsWorkDir)
+	}
+
+	t.Chdir(root)
+	relBaseDir := filepath.Join("repoA", "link_to_b_sub") + string(os.PathSeparator) + ".."
+	gotRelWorkDir, err := resolveDiscoveryWorkDir(relBaseDir)
+	if err != nil {
+		t.Fatalf("resolveDiscoveryWorkDir(rel): %v", err)
+	}
+	if !strings.HasSuffix(gotRelWorkDir, string(os.PathSeparator)+relBaseDir) || filepath.Clean(gotRelWorkDir) == gotRelWorkDir {
+		t.Fatalf("F-003: resolveDiscoveryWorkDir(%q) = %q, must preserve uncleaned relative traversal", relBaseDir, gotRelWorkDir)
+	}
+
+	if runtime.GOOS == "windows" {
+		wd, werr := os.Getwd()
+		if werr != nil {
+			t.Fatalf("Getwd: %v", werr)
+		}
+		vol := filepath.VolumeName(wd)
+		rootRel, rerr := resolveDiscoveryWorkDir(`\foo\..\bar`)
+		if rerr != nil || rootRel != vol+`\foo\..\bar` {
+			t.Fatalf("resolveDiscoveryWorkDir(root-relative) = %q, err=%v, want %q", rootRel, rerr, vol+`\foo\..\bar`)
+		}
+		sameDriveRel, serr := resolveDiscoveryWorkDir(vol + `foo\..\bar`)
+		if serr != nil || !strings.HasSuffix(sameDriveRel, `\foo\..\bar`) || filepath.Clean(sameDriveRel) == sameDriveRel {
+			t.Fatalf("resolveDiscoveryWorkDir(same-drive-relative) = %q, err=%v", sameDriveRel, serr)
+		}
+		otherVol := "Z:"
+		if strings.EqualFold(vol, "Z:") {
+			otherVol = "Y:"
+		}
+		otherDriveRel, oerr := resolveDiscoveryWorkDir(otherVol + `foo\..\bar`)
+		if oerr != nil || otherDriveRel != otherVol+`foo\..\bar` {
+			t.Fatalf("resolveDiscoveryWorkDir(other-drive-relative) = %q, err=%v, want %q", otherDriveRel, oerr, otherVol+`foo\..\bar`)
+		}
+	}
+
+	wantRepoB, err := filepath.EvalSymlinks(repoB)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(repoB): %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		baseDir string
+	}{
+		{name: "abs", baseDir: absBaseDir},
+		{name: "rel", baseDir: relBaseDir},
+	} {
+		nativeCmd := exec.Command("git", "rev-parse", "--show-toplevel")
+		nativeCmd.Dir = tc.baseDir
+		nativeOut, nativeErr := nativeCmd.CombinedOutput()
+		if nativeErr != nil {
+			t.Fatalf("%s: native git cmd.Dir=%q failed: %v\n%s", tc.name, tc.baseDir, nativeErr, string(nativeOut))
+		}
+		nativeEval, err := filepath.EvalSymlinks(filepath.Clean(filepath.FromSlash(strings.TrimSpace(string(nativeOut)))))
+		if err != nil {
+			t.Fatalf("%s: EvalSymlinks(nativeOut): %v", tc.name, err)
+		}
+
+		out, errOut, code, err := RunHardenedGitWithOptions(ctx, tc.baseDir, GitRunOptions{}, nil, "rev-parse", "--show-toplevel")
+		if err != nil || code != 0 {
+			t.Fatalf("%s: RunHardenedGitWithOptions failed: code=%d err=%v stderr=%s", tc.name, code, err, errOut)
+		}
+		gotEval, err := filepath.EvalSymlinks(filepath.Clean(filepath.FromSlash(strings.TrimSpace(out))))
+		if err != nil {
+			t.Fatalf("%s: EvalSymlinks(out): %v", tc.name, err)
+		}
+
+		if runtime.GOOS != "windows" {
+			if nativeEval != wantRepoB {
+				t.Fatalf("%s: unexpected OS chdir result %q, want %q", tc.name, nativeEval, wantRepoB)
+			}
+			if gotEval != wantRepoB {
+				t.Fatalf("%s: F-003 discovery resolved to %q, want %q (repoA=%q)", tc.name, gotEval, wantRepoB, repoA)
+			}
+		} else {
+			// On Windows, Win32 SetCurrentDirectory lexically collapses `<junction>\..` before resolving
+			// the reparse point; assert strict parity with native OS/Git cmd.Dir traversal.
+			if !strings.EqualFold(gotEval, nativeEval) {
+				t.Fatalf("%s: F-003 discovery %q diverged from native git cmd.Dir %q", tc.name, gotEval, nativeEval)
+			}
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		nonexistentParent := filepath.Join(repoA, "does_not_exist") + string(os.PathSeparator) + ".."
+		if _, _, code, err := RunHardenedGitWithOptions(ctx, nonexistentParent, GitRunOptions{}, nil, "rev-parse", "--show-toplevel"); err == nil && code == 0 {
+			t.Fatalf("F-003: nonexistent parent traversal %q must fail instead of lexically cleaning to repoA", nonexistentParent)
+		}
+	}
+}
+
 func utf8Valid(s string) bool {
 	for i := 0; i < len(s); {
 		r := []rune(s[i:])[0]

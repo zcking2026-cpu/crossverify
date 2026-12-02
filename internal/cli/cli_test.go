@@ -718,7 +718,15 @@ func TestCLIApprovePrefersCanonicalWorkspacePathOverRelativeRequest(t *testing.T
 	}
 }
 
+func clearOverrideInitEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range overrideInitBlockedEnvVars {
+		t.Setenv(key, "")
+	}
+}
+
 func TestCLIOverrideInitCreateRotateAndRevoke(t *testing.T) {
+	clearOverrideInitEnv(t)
 	sessDir := t.TempDir()
 	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
@@ -1037,4 +1045,163 @@ func TestCLIHookPreToolFormatFlagAndEnv(t *testing.T) {
 	if code := Run(context.Background(), []string{"hook", "pre-tool", "--format", "claude"}, strings.NewReader(claudeRead), &out, &errOut); code != 0 || out.Len() != 0 || errOut.Len() != 0 {
 		t.Fatalf("valid Claude Read want exit 0 + empty stdout/stderr, got code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
+}
+
+func TestIsInteractiveTerminalRejectsDevNullPipeAndRegularFile(t *testing.T) {
+	clearOverrideInitEnv(t)
+
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = nil
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	prevAuthHook := overrideAuthPathHook
+	overrideAuthPathHook = func() (string, error) { return authPath, nil }
+	t.Cleanup(func() { overrideAuthPathHook = prevAuthHook })
+
+	// 1. Null device (NUL on Windows, /dev/null on Unix) MUST NOT be treated as a TTY.
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("os.Open(%q): %v", os.DevNull, err)
+	}
+	defer devNull.Close()
+	if isInteractiveTerminal(devNull) {
+		t.Fatalf("F-002: isInteractiveTerminal(os.Open(%q)) = true, want false", os.DevNull)
+	}
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"override", "init"}, devNull, &out, &errOut)
+	if code == 0 || !strings.Contains(errOut.String(), "TTY") {
+		t.Fatalf("F-002: override init with %q stdin want non-zero + TTY error, got code=%d out=%q err=%q", os.DevNull, code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"approve", "--id", "aud_devnull", "--reason", "r"}, devNull, &out, &errOut)
+	if code == 0 || !strings.Contains(errOut.String(), "TTY") {
+		t.Fatalf("F-002: approve with %q stdin want non-zero + TTY error, got code=%d out=%q err=%q", os.DevNull, code, out.String(), errOut.String())
+	}
+
+	// 2. Pipe MUST NOT be treated as a TTY.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+	_, _ = pw.WriteString("human-pass-1\nhuman-pass-1\n")
+	_ = pw.Close()
+	if isInteractiveTerminal(pr) {
+		t.Fatalf("F-002: isInteractiveTerminal(os.Pipe()) = true, want false")
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"override", "init"}, pr, &out, &errOut)
+	if code == 0 || !strings.Contains(errOut.String(), "TTY") {
+		t.Fatalf("F-002: override init with pipe stdin want non-zero + TTY error, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// 3. Regular temp file MUST NOT be treated as a TTY.
+	tmpFilePath := filepath.Join(t.TempDir(), "stdin.txt")
+	if err := os.WriteFile(tmpFilePath, []byte("human-pass-1\nhuman-pass-1\n"), 0o600); err != nil {
+		t.Fatalf("write temp stdin file: %v", err)
+	}
+	regFile, err := os.Open(tmpFilePath)
+	if err != nil {
+		t.Fatalf("open temp stdin file: %v", err)
+	}
+	defer regFile.Close()
+	if isInteractiveTerminal(regFile) {
+		t.Fatalf("F-002: isInteractiveTerminal(regular file) = true, want false")
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"override", "init"}, regFile, &out, &errOut)
+	if code == 0 || !strings.Contains(errOut.String(), "TTY") {
+		t.Fatalf("F-002: override init with regular file stdin want non-zero + TTY error, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// 4. Nil *os.File and non-file io.Reader MUST NOT be treated as a TTY or panic.
+	var nilFile *os.File
+	if isInteractiveTerminal(nilFile) {
+		t.Fatalf("F-002: isInteractiveTerminal((*os.File)(nil)) = true, want false")
+	}
+	if isInteractiveTerminal(strings.NewReader("human-pass-1\nhuman-pass-1\n")) {
+		t.Fatalf("F-002: isInteractiveTerminal(strings.Reader) = true, want false")
+	}
+
+	if _, err := os.Stat(authPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("F-002: rejected override init attempts must not create %s (stat err=%v)", authPath, err)
+	}
+}
+
+func TestCLIOverrideInitRefusesAgentAndCIEnvMarkers(t *testing.T) {
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	markers := []struct {
+		key string
+		val string
+	}{
+		{"CLAUDECODE", "1"},
+		{"CLAUDE_CODE_ENTRYPOINT", "cli"},
+		{"CODEX_CI", "1"},
+		{"CODEX_SANDBOX", "seatbelt"},
+		{"ANTIGRAVITY_SESSION_ID", "test"},
+		{"CURSOR_AGENT", "1"},
+		{"CI", "true"},
+		{"GITHUB_ACTIONS", "true"},
+	}
+
+	for _, tc := range markers {
+		t.Run("blocks_"+tc.key, func(t *testing.T) {
+			clearOverrideInitEnv(t)
+			t.Setenv(tc.key, tc.val)
+
+			authPath := filepath.Join(t.TempDir(), "override_auth.json")
+			prevAuthHook := overrideAuthPathHook
+			overrideAuthPathHook = func() (string, error) { return authPath, nil }
+			t.Cleanup(func() { overrideAuthPathHook = prevAuthHook })
+
+			var out, errOut bytes.Buffer
+			code := Run(context.Background(), []string{"override", "init"}, strings.NewReader("human-pass-1\nhuman-pass-1\n"), &out, &errOut)
+			if code == 0 {
+				t.Fatalf("F-002: override init with %s=%q must fail even with TTY hook, got code=0 out=%q", tc.key, tc.val, out.String())
+			}
+			if !strings.Contains(errOut.String(), tc.key) || !strings.Contains(errOut.String(), "agent/CI") {
+				t.Fatalf("F-002: override init with %s=%q expected clear agent/CI error mentioning %s, got err=%q", tc.key, tc.val, tc.key, errOut.String())
+			}
+			if _, err := os.Stat(authPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("F-002: blocked override init must not create %s (stat err=%v)", authPath, err)
+			}
+		})
+	}
+
+	// Succeeds when terminal check passes and all agent/CI markers are cleared; --rotate works even if marker set.
+	t.Run("succeeds_when_cleared_and_rotate_allowed", func(t *testing.T) {
+		clearOverrideInitEnv(t)
+
+		authPath := filepath.Join(t.TempDir(), "override_auth.json")
+		prevAuthHook := overrideAuthPathHook
+		overrideAuthPathHook = func() (string, error) { return authPath, nil }
+		t.Cleanup(func() { overrideAuthPathHook = prevAuthHook })
+
+		const pass1 = "human-override-pass-1"
+		const pass2 = "human-override-pass-2"
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"override", "init"}, strings.NewReader(pass1+"\n"+pass1+"\n"), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("override init with cleared env expected exit 0, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		if _, err := os.Stat(authPath); err != nil {
+			t.Fatalf("expected override auth file created at %s: %v", authPath, err)
+		}
+
+		// Non-rotate safeguard applies ONLY to first-time enrollment; --rotate already requires current passphrase.
+		t.Setenv("CI", "true")
+		out.Reset()
+		errOut.Reset()
+		code = Run(context.Background(), []string{"override", "init", "--rotate"}, strings.NewReader(pass1+"\n"+pass2+"\n"+pass2+"\n"), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("override init --rotate should not be blocked by first-enrollment env check, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+	})
 }

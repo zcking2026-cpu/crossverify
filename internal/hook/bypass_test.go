@@ -4627,3 +4627,398 @@ func TestPreToolFailClosedInputHandlingAcrossFormats(t *testing.T) {
 		}
 	}
 }
+
+// Audit Remediation F-001: Prefix wrappers (nohup, env, sudo, time, etc.) and Start-Process must preserve token expansion metadata.
+func TestAuditF001PrefixWrapperDynamicExpansionMetadata(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+
+	dynamicCases := []struct {
+		cmd  string
+		code DenialCode
+	}{
+		{`nohup $GIT push origin main`, DenialSyntaxDynamicExec},
+		{`env $CV approve --id aud_1 --reason x`, DenialSyntaxDynamicExec},
+		{`sudo $GIT commit -m x`, DenialSyntaxDynamicExec},
+		{`time git $sub origin main`, DenialSyntaxDynamicGitSubcmd},
+		{`env git $sub`, DenialSyntaxDynamicGitSubcmd},
+		{`sudo env nohup $GIT push`, DenialSyntaxDynamicExec},
+		{`env crossverify $sub`, DenialSyntaxDynamicGitSubcmd},
+		{`Start-Process -FilePath $GIT -ArgumentList "push","origin","main"`, DenialSyntaxDynamicExec},
+		{`Start-Process -FilePath git -ArgumentList "push",$sub`, DenialSyntaxDynamicExec},
+		{`Start-Process -FilePath crossverify -ArgumentList "approve",$x`, DenialSyntaxDynamicExec},
+	}
+	for _, tc := range dynamicCases {
+		res := ParseCommand(tc.cmd, repo)
+		if res.Status != ParseUnsupported || res.UnsupportedCode != tc.code {
+			t.Fatalf("F-001: ParseCommand(%q) = (status=%q, code=%q, err=%q), want (ParseUnsupported, %q)",
+				tc.cmd, res.Status, res.UnsupportedCode, res.UnsupportedErr, tc.code)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, tc.cmd); dec != "deny" {
+			t.Fatalf("F-001: RunPreTool(%q) expected deny, got %s", tc.cmd, raw)
+		}
+	}
+
+	// Start-Process with PowerShell @args splatting in ArgumentList must also fail closed.
+	for _, cmdLine := range []string{
+		`Start-Process -FilePath git -ArgumentList @args`,
+		`Start-Process -FilePath @target -ArgumentList "push"`,
+	} {
+		res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: repo, HostDialect: DialectPowerShell})
+		if res.Status != ParseUnsupported {
+			t.Fatalf("F-001: ParseCommandWithContext(%q, PowerShell) expected ParseUnsupported, got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("F-001: RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+		}
+	}
+
+	// Benign static wrapped commands MUST still return ParseOKNonGated and allow.
+	for _, cmdLine := range []string{
+		`nohup echo hello`,
+		`env FOO=1 go test ./...`,
+		`time git status`,
+		`sudo ls -la`,
+	} {
+		res := ParseCommand(cmdLine, repo)
+		if res.Status != ParseOKNonGated {
+			t.Fatalf("F-001: benign wrapped command %q expected ParseOKNonGated, got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "allow" {
+			t.Fatalf("F-001: benign wrapped command %q expected allow, got %s", cmdLine, raw)
+		}
+	}
+}
+
+// Audit Remediation F-003 (Parser part): resolveDirStep and BaseDir/wrapper directory steps must NOT lexically collapse <symlink>/..
+func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
+	// 1. Direct unit tests for resolveDirStep preserving traversal spelling without filepath.Clean.
+	if runtime.GOOS == "windows" {
+		if got := resolveDirStep(`C:\repoA\linkToBSub\`, `..`); got != `C:\repoA\linkToBSub\..` {
+			t.Fatalf("resolveDirStep Windows trailing slash = %q, want %q", got, `C:\repoA\linkToBSub\..`)
+		}
+		if got := resolveDirStep(`C:\repoA\linkToBSub`, `..\sub`); got != `C:\repoA\linkToBSub\..\sub` {
+			t.Fatalf("resolveDirStep Windows rel = %q, want %q", got, `C:\repoA\linkToBSub\..\sub`)
+		}
+		if got := resolveDirStep(`C:\repoA`, `\foo\..\bar`); got != `C:\foo\..\bar` {
+			t.Fatalf("resolveDirStep Windows root-relative = %q, want %q", got, `C:\foo\..\bar`)
+		}
+		if got := resolveDirStep(`C:\`, `a\..\b`); got != `C:\a\..\b` {
+			t.Fatalf("resolveDirStep Windows drive root = %q, want %q", got, `C:\a\..\b`)
+		}
+		if got := resolveDirStep(`C:\repoA`, `D:\other\..\sub`); got != `D:\other\..\sub` {
+			t.Fatalf("resolveDirStep Windows abs step = %q, want %q", got, `D:\other\..\sub`)
+		}
+	} else {
+		if got := resolveDirStep(`/repoA/linkToBSub/`, `..`); got != `/repoA/linkToBSub/..` {
+			t.Fatalf("resolveDirStep POSIX trailing slash = %q, want %q", got, `/repoA/linkToBSub/..`)
+		}
+		if got := resolveDirStep(`/repoA/linkToBSub`, `../sub`); got != `/repoA/linkToBSub/../sub` {
+			t.Fatalf("resolveDirStep POSIX rel = %q, want %q", got, `/repoA/linkToBSub/../sub`)
+		}
+		if got := resolveDirStep(`/`, `a/../b`); got != `/a/../b` {
+			t.Fatalf("resolveDirStep POSIX root = %q, want %q", got, `/a/../b`)
+		}
+		if got := resolveDirStep(`/repoA`, `/other/../sub`); got != `/other/../sub` {
+			t.Fatalf("resolveDirStep POSIX abs step = %q, want %q", got, `/other/../sub`)
+		}
+	}
+
+	// Verify parser cd / env -C / pwsh -WorkingDirectory preserve unresolved <symlink>/.. in target.workDir.
+	if res := ParseCommand(`cd linkToRepoBSub && cd .. && git push origin main`, `/repoA`); res.Status != ParseOKGated || len(res.Targets) != 1 {
+		t.Fatalf("expected ParseOKGated push, got %+v", res)
+	} else {
+		wantSuffix := string(os.PathSeparator) + `linkToRepoBSub` + string(os.PathSeparator) + `..`
+		if !strings.HasSuffix(res.Targets[0].workDir, wantSuffix) {
+			t.Fatalf("F-003: cd linkToRepoBSub && cd .. must preserve traversal spelling (%q), got workDir=%q", wantSuffix, res.Targets[0].workDir)
+		}
+	}
+	if res := ParseCommand(`env -C linkToRepoBSub/.. git push origin main`, `/repoA`); res.Status != ParseOKGated || len(res.Targets) != 1 {
+		t.Fatalf("expected ParseOKGated push for env -C, got %+v", res)
+	} else if !strings.Contains(res.Targets[0].workDir, `linkToRepoBSub/..`) {
+		t.Fatalf("F-003: env -C linkToRepoBSub/.. must preserve traversal spelling, got workDir=%q", res.Targets[0].workDir)
+	}
+	if res := ParseCommand(`pwsh -WorkingDirectory linkToRepoBSub/.. -Command "git push origin main"`, `/repoA`); res.Status != ParseOKGated || len(res.Targets) != 1 {
+		t.Fatalf("expected ParseOKGated push for pwsh -WorkingDirectory, got %+v", res)
+	} else if !strings.Contains(res.Targets[0].workDir, `linkToRepoBSub/..`) {
+		t.Fatalf("F-003: pwsh -WorkingDirectory linkToRepoBSub/.. must preserve traversal spelling, got workDir=%q", res.Targets[0].workDir)
+	}
+
+	// 2. Real Git symlink traversal end-to-end tests (skip subtest on Windows if OS symlink .. traversal collapses lexically in Win32 kernel).
+	t.Run("POSIXSymlinkTraversal", func(t *testing.T) {
+		sessDir := t.TempDir()
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		repoA := initTestRepo(t)
+		bareA := filepath.Join(t.TempDir(), "bareA.git")
+		if out, err := exec.Command("git", "init", "--bare", bareA).CombinedOutput(); err != nil {
+			t.Fatalf("init bareA: %v\n%s", err, string(out))
+		}
+		runGitTestCmd(t, repoA, nil, "remote", "add", "origin", bareA)
+		saveV2PassSessionForRepo(t, store, "aud_f003_a", repoA, time.Now().UTC())
+
+		repoB := initTestRepo(t)
+		bareB := filepath.Join(t.TempDir(), "bareB.git")
+		if out, err := exec.Command("git", "init", "--bare", bareB).CombinedOutput(); err != nil {
+			t.Fatalf("init bareB: %v\n%s", err, string(out))
+		}
+		runGitTestCmd(t, repoB, nil, "remote", "add", "origin", bareB)
+		repoBSub := filepath.Join(repoB, "sub")
+		if err := os.MkdirAll(repoBSub, 0o755); err != nil {
+			t.Fatalf("mkdir repoB/sub: %v", err)
+		}
+		linkInA := filepath.Join(repoA, "linkToRepoBSub")
+		if err := os.Symlink(repoBSub, linkInA); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("skipping POSIX symlink traversal E2E on Windows without symlink privilege: %v", err)
+			}
+			t.Fatalf("os.Symlink(%s -> %s): %v", linkInA, repoBSub, err)
+		}
+		t.Cleanup(func() { _ = os.Remove(linkInA) })
+
+		canonRepoB := filepath.ToSlash(runGitTestCmd(t, repoB, nil, "rev-parse", "--show-toplevel"))
+		traversedDir := linkInA + string(os.PathSeparator) + ".."
+		chk := exec.Command("git", "rev-parse", "--show-toplevel")
+		chk.Dir = traversedDir
+		chkOut, chkErr := chk.CombinedOutput()
+		if chkErr != nil || filepath.ToSlash(strings.TrimSpace(string(chkOut))) != canonRepoB {
+			if runtime.GOOS == "windows" {
+				t.Skipf("skipping symlink .. traversal E2E on Windows where Win32 kernel lexically collapses .. before symlink (got %q err=%v)", strings.TrimSpace(string(chkOut)), chkErr)
+			}
+			t.Fatalf("expected real git in %q to resolve to repoB (%s), got %q err=%v", traversedDir, canonRepoB, strings.TrimSpace(string(chkOut)), chkErr)
+		}
+
+		// BaseDir itself containing <symlinkIntoRepoBSubdir>/.. MUST DENY push!
+		if dec, _, raw := runPreToolJSON(t, sessDir, traversedDir, `git push origin main`); dec != "deny" {
+			t.Fatalf("F-003: RunPreTool with BaseDir=%q landing in unreviewed repoB MUST DENY, got %s", traversedDir, raw)
+		}
+		// Wrapper/shell directory changes traversing <symlinkIntoRepoBSubdir>/.. MUST DENY push!
+		for _, cmdLine := range []string{
+			`cd linkToRepoBSub && cd .. && git push origin main`,
+			`env -C linkToRepoBSub/.. git push origin main`,
+			`pwsh -WorkingDirectory linkToRepoBSub/.. -Command "git push origin main"`,
+		} {
+			if dec, _, raw := runPreToolJSON(t, sessDir, repoA, cmdLine); dec != "deny" {
+				t.Fatalf("F-003: RunPreTool(%q) from repoA landing in unreviewed repoB MUST DENY, got %s", cmdLine, raw)
+			}
+		}
+	})
+}
+
+// Audit Remediation F-004: Invocation config context (-c core.*, include.path, GIT_CONFIG_*) must be validated across commit/push/merge and AuthorizeDelivery.
+func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repoA := initTestRepo(t)
+	bareA := filepath.Join(t.TempDir(), "bareA.git")
+	if out, err := exec.Command("git", "init", "--bare", bareA).CombinedOutput(); err != nil {
+		t.Fatalf("init bareA: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repoA, nil, "remote", "add", "origin", bareA)
+	runGitTestCmd(t, repoA, nil, "checkout", "-b", "feat")
+	_ = os.WriteFile(filepath.Join(repoA, "feat.go"), []byte("package app\nfunc Feat() {}\n"), 0o600)
+	runGitTestCmd(t, repoA, nil, "add", "feat.go")
+	runGitTestCmd(t, repoA, nil, "commit", "-m", "feat")
+	runGitTestCmd(t, repoA, nil, "checkout", "main")
+
+	repoB := initTestRepo(t)
+	_ = os.WriteFile(filepath.Join(repoB, "dirty.go"), []byte("package app\nfunc Dirty() {}\n"), 0o600)
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_f004_a", repoA, time.Now().UTC())
+
+	// Determine opposite core.filemode for repoA.
+	curFM := runGitTestCmd(t, repoA, nil, "config", "--bool", "--get", "core.filemode")
+	oppFM := "false"
+	if curFM == "false" {
+		oppFM = "true"
+	}
+
+	evilCfg := filepath.Join(t.TempDir(), "evil_worktree.cfg")
+	if err := os.WriteFile(evilCfg, []byte(fmt.Sprintf("[core]\n\tworktree = %s\n", filepath.ToSlash(repoB))), 0o600); err != nil {
+		t.Fatalf("write evilCfg: %v", err)
+	}
+
+	repoBSlash := filepath.ToSlash(repoB)
+	evilCfgSlash := filepath.ToSlash(evilCfg)
+
+	// 1. All context-altering config overrides MUST DENY even when outer repoA has a valid PASS.
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`git -c core.worktree="%s" commit -m "bypass"`, repoBSlash),
+		fmt.Sprintf(`git -c core.worktree="%s" push origin main`, repoBSlash),
+		fmt.Sprintf(`git -c core.worktree="%s" merge feat`, repoBSlash),
+		fmt.Sprintf(`git -c core.filemode=%s commit -m "bypass"`, oppFM),
+		`git -c core.bare=true commit -m "bypass"`,
+		`git -c core.worktree commit -m "bypass"`,
+		fmt.Sprintf(`GIT_CONFIG_GLOBAL="%s" git commit -m "bypass"`, evilCfgSlash),
+		fmt.Sprintf(`GIT_CONFIG_GLOBAL="%s" git push origin main`, evilCfgSlash),
+		fmt.Sprintf(`git -c include.path="%s" commit -m "bypass"`, evilCfgSlash),
+		fmt.Sprintf(`CV_WT="%s" git --config-env=core.worktree=CV_WT commit -m "bypass"`, repoBSlash),
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, cmdLine); dec != "deny" {
+			t.Fatalf("F-004: expected context-overriding %q to DENY, got %s", cmdLine, raw)
+		}
+	}
+
+	// Process-level GIT_CONFIG_GLOBAL setting core.worktree must also fail closed!
+	t.Setenv("GIT_CONFIG_GLOBAL", evilCfg)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git commit -m "bypass"`); dec != "deny" {
+		t.Fatalf("F-004: process GIT_CONFIG_GLOBAL setting core.worktree MUST DENY commit, got %s", raw)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git push origin main`); dec != "deny" {
+		t.Fatalf("F-004: process GIT_CONFIG_GLOBAL setting core.worktree MUST DENY push, got %s", raw)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+	// 2. Direct AuthorizeDelivery must enforce the same config-context validation.
+	decAuth := NewAuthorizer(sessDir).AuthorizeDelivery(DeliveryRequest{
+		Action:          DeliveryCommit,
+		WorkDir:         repoA,
+		ConfigOverrides: []string{"core.worktree=" + repoBSlash},
+		Now:             time.Now().UTC(),
+	})
+	if decAuth.Allowed {
+		t.Fatalf("F-004: direct AuthorizeDelivery with core.worktree override expected Allowed=false, got %+v", decAuth)
+	}
+
+	// 3. Ordinary non-changing defaults and unrelated -c keys on reviewed repoA MUST ALLOW.
+	for _, cmdLine := range []string{
+		`git -c core.bare=false commit -m "ok"`,
+		`git -c user.name="Dev" -c user.email="dev@example.com" commit -m "ok"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, cmdLine); dec != "allow" {
+			t.Fatalf("F-004: ordinary non-changing %q on reviewed repoA expected allow, got %s", cmdLine, raw)
+		}
+	}
+}
+
+// Audit Remediation F-005: PreToolUse must reject explicit null command fields and duplicate/case-colliding JSON object keys.
+func TestAuditF005PreToolNullAndDuplicateJSONKeys(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	allFormats := []PreToolFormat{PreToolFormatAntigravity, PreToolFormatClaude, PreToolFormatCodex, PreToolFormatAuto}
+
+	badPayloads := []struct {
+		name      string
+		body      string
+		hasAGMark bool
+	}{
+		{
+			name: "mixed_null_and_populated_alias",
+			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":null,"cmd":"git status"}}`,
+		},
+		{
+			name: "null_command_on_non_shell_tool",
+			body: `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":null}}`,
+		},
+		{
+			name: "duplicate_command_key_in_tool_input",
+			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":"git push origin main","command":"git status"}}`,
+		},
+		{
+			name:      "duplicate_CommandLine_in_antigravity_args",
+			body:      `{"hookEventName":"PreToolUse","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","toolCall":{"name":"run_command","args":{"CommandLine":"git push origin main","CommandLine":"git status"}}}`,
+			hasAGMark: true,
+		},
+		{
+			name: "duplicate_command_key_in_string_arguments",
+			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","arguments":"{\"command\":\"git push origin main\",\"command\":\"git status\"}"}`,
+		},
+		{
+			name: "case_colliding_top_level_tool_input",
+			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":"git push origin main"},"TOOL_INPUT":{"command":"git status"}}`,
+		},
+		{
+			name: "case_colliding_command_field",
+			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"CommandLine":"git push origin main","commandline":"git status"}}`,
+		},
+	}
+
+	for _, tc := range badPayloads {
+		for _, fmtMode := range allFormats {
+			wantAG := fmtMode == PreToolFormatAntigravity || (fmtMode == PreToolFormatAuto && tc.hasAGMark)
+			var out, errOut bytes.Buffer
+			code := RunPreToolWithFormat(strings.NewReader(tc.body), &out, &errOut, sessDir, fmtMode)
+			if wantAG {
+				if code != 0 {
+					t.Fatalf("F-005 %s (format=%s): expected exit 0 AG JSON deny, got code=%d out=%q err=%q", tc.name, fmtMode, code, out.String(), errOut.String())
+				}
+				var resp map[string]string
+				if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp["decision"] != "deny" || !strings.Contains(resp["reason"], string(DenialMalformedPayload)) {
+					t.Fatalf("F-005 %s (format=%s): expected AG deny with %s, got out=%q err=%v", tc.name, fmtMode, DenialMalformedPayload, out.String(), err)
+				}
+			} else {
+				if code != 2 || !strings.Contains(errOut.String(), string(DenialMalformedPayload)) {
+					t.Fatalf("F-005 %s (format=%s): expected exit 2 with %s, got code=%d out=%q err=%q", tc.name, fmtMode, DenialMalformedPayload, code, out.String(), errOut.String())
+				}
+			}
+		}
+	}
+
+	// Valid non-shell tool payload without command keys MUST STILL ALLOW.
+	validRead := `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"file_path":"app.go"}}`
+	for _, fmtMode := range []PreToolFormat{PreToolFormatClaude, PreToolFormatCodex, PreToolFormatAuto} {
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithFormat(strings.NewReader(validRead), &out, &errOut, sessDir, fmtMode); code != 0 || out.Len() != 0 || errOut.Len() != 0 {
+			t.Fatalf("F-005 valid read_file (format=%s) expected allow, got code=%d out=%q err=%q", fmtMode, code, out.String(), errOut.String())
+		}
+	}
+}
+
+// Audit Remediation F-002: PreToolUse unconditionally refuses agent-mediated override enrollment, including via script PTY wrapper.
+func TestAuditF002PreToolOverrideEnrollmentRefusal(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_f002_pass", repo, time.Now().UTC())
+
+	enrollmentCmds := []struct {
+		cmd       string
+		claudeTool string
+	}{
+		{`crossverify override init`, "Bash"},
+		{`sh -c "crossverify override init"`, "Bash"},
+		{`pwsh -c "crossverify override init"`, "Bash"},
+		{`pwsh -Command "crossverify override init"`, "Bash"},
+		{`env crossverify override init`, "Bash"},
+		{`& "C:\bin\crossverify.exe" override init`, "powershell"},
+		{`script -q -c "crossverify override init" /dev/null`, "Bash"},
+		{`script -qc "crossverify override init" /dev/null`, "Bash"},
+		{`script --command="crossverify override init" /dev/null`, "Bash"},
+	}
+	for _, tc := range enrollmentCmds {
+		res := ParseCommand(tc.cmd, repo)
+		if res.ForbiddenCmd == "" {
+			t.Fatalf("F-002: ParseCommand(%q) expected ForbiddenCmd != \"\", got %+v", tc.cmd, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, tc.cmd); dec != "deny" {
+			t.Fatalf("F-002: Antigravity RunPreTool(%q) expected deny, got %s", tc.cmd, raw)
+		}
+		claudePayload, _ := json.Marshal(map[string]any{
+			"tool_name":  tc.claudeTool,
+			"cwd":        repo,
+			"tool_input": map[string]any{"command": tc.cmd},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithFormat(bytes.NewReader(claudePayload), &out, &errOut, sessDir, PreToolFormatClaude); code != 2 {
+			t.Fatalf("F-002: Claude(%s) RunPreTool(%q) expected exit 2 deny, got code=%d out=%q err=%q", tc.claudeTool, tc.cmd, code, out.String(), errOut.String())
+		}
+	}
+
+	// Benign static script invocation MUST still be ParseOKNonGated and allow.
+	if res := ParseCommand(`script -q -c "echo hello" /dev/null`, repo); res.Status != ParseOKNonGated {
+		t.Fatalf("F-002: benign script invocation expected ParseOKNonGated, got %+v", res)
+	}
+}
