@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/gate"
 	"crossverify/internal/hook"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
@@ -464,6 +465,16 @@ func TestCLIApproveRequiresTTYAndUnlocksWorkspace(t *testing.T) {
 	if !loaded.HumanApproval.ApprovedByTTY || loaded.HumanApproval.Reason != "out of threat model" ||
 		len(loaded.HumanApproval.AcknowledgedIDs) != 1 || loaded.HumanApproval.AcknowledgedIDs[0] != "F-011" {
 		t.Fatalf("unexpected HumanApproval metadata: %+v", loaded.HumanApproval)
+	}
+	if loaded.SchemaVersion != types.CurrentSessionSchemaVersion || loaded.MigratedFromLegacy {
+		t.Fatalf("approve must promote to native v2 schema, got schema=%d migrated=%v", loaded.SchemaVersion, loaded.MigratedFromLegacy)
+	}
+	if loaded.HumanApproval.Binding == nil || loaded.HumanApproval.Binding.PolicyVersion != gate.CurrentPolicyVersion {
+		t.Fatalf("approve must populate v2 HumanApproval.Binding, got %+v", loaded.HumanApproval.Binding)
+	}
+	wantApprovalDigest := session.ComputeHumanApprovalDigest(loaded.AuditID, loaded.TotalRounds, loaded.HumanApproval.OriginalVerdict, loaded.HumanApproval.Reason, loaded.HumanApproval.AcknowledgedIDs, loaded.HumanApproval.Binding)
+	if loaded.HumanApproval.Binding.EvidenceDigest != wantApprovalDigest {
+		t.Fatalf("HumanApproval.Binding.EvidenceDigest = %q, want %q", loaded.HumanApproval.Binding.EvidenceDigest, wantApprovalDigest)
 	}
 	if ok, reason := hook.CheckWorkspacePass(sessDir, repo, time.Now().UTC()); !ok {
 		t.Fatalf("expected approved workspace to unlock commit/push gate, got ok=false reason=%q", reason)

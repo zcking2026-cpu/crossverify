@@ -1,0 +1,351 @@
+package orchestrator
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"crossverify/internal/gate"
+	"crossverify/internal/types"
+)
+
+func isUnresolvedFindingStatus(st types.FindingStatus) bool {
+	return st == types.StatusOpen || st == types.StatusDisputed || st == types.StatusRegressed
+}
+
+func findingModuleGroup(loc string) string {
+	s := strings.TrimSpace(loc)
+	if s == "" {
+		return "root"
+	}
+	lower := strings.ToLower(s)
+	if lower == "inline" || strings.HasPrefix(lower, "inline:") {
+		return "inline"
+	}
+	// Take the leading path token before any comma/whitespace prose.
+	if idx := strings.IndexAny(s, " \t\r\n,"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.Trim(s, "`'\"")
+	if idx := strings.Index(s, "#"); idx >= 0 {
+		s = s[:idx]
+	}
+	// Strip trailing :line / :start-end / :line:col suffixes while preserving Windows drive letters if any.
+	for {
+		colon := strings.LastIndex(s, ":")
+		if colon <= 1 {
+			break
+		}
+		tail := s[colon+1:]
+		allLineChars := len(tail) > 0
+		for i := 0; i < len(tail); i++ {
+			ch := tail[i]
+			if (ch < '0' || ch > '9') && ch != '-' {
+				allLineChars = false
+				break
+			}
+		}
+		if !allLineChars {
+			break
+		}
+		s = s[:colon]
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	isDirHint := strings.HasSuffix(s, "/")
+	s = strings.TrimLeft(s, "/")
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
+	}
+	s = strings.TrimSuffix(s, "/")
+	if s == "" || s == "." {
+		return "root"
+	}
+	dir := s
+	if !isDirHint {
+		dir = filepath.ToSlash(filepath.Dir(s))
+	}
+	if dir == "" || dir == "." || dir == "/" {
+		return "root"
+	}
+	parts := strings.Split(dir, "/")
+	if len(parts) >= 2 {
+		return parts[0] + "/" + parts[1]
+	}
+	return parts[0]
+}
+
+func summarizeUnresolvedBlockers(report *types.RoundResult, multi *types.SynthesizedReport, reviewers []string) (int, map[string][]string) {
+	blockingCount := 0
+	rawGroups := map[string][]string{}
+	seenInGroup := map[string]map[string]bool{}
+	record := func(prefix string, f types.Finding) {
+		if !isUnresolvedFindingStatus(f.Status) {
+			return
+		}
+		if f.Severity != types.SeverityCritical && f.Severity != types.SeverityHigh {
+			return
+		}
+		blockingCount++
+		grp := findingModuleGroup(f.Location)
+		id := strings.TrimSpace(f.ID)
+		if prefix != "" {
+			id = prefix + id
+		}
+		if id == "" {
+			id = "(unnamed)"
+		}
+		if seenInGroup[grp] == nil {
+			seenInGroup[grp] = map[string]bool{}
+		}
+		if !seenInGroup[grp][id] {
+			seenInGroup[grp][id] = true
+			rawGroups[grp] = append(rawGroups[grp], id)
+		}
+	}
+	if report != nil {
+		for _, f := range report.Findings {
+			record("", f)
+		}
+	} else if multi != nil {
+		for _, alias := range reviewers {
+			if mr := multi.PerModelResults[alias]; mr != nil {
+				for _, f := range mr.Findings {
+					record(alias+":", f)
+				}
+			}
+		}
+	}
+	if len(rawGroups) < 2 {
+		return blockingCount, nil
+	}
+	return blockingCount, rawGroups
+}
+
+func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSummary {
+	if resp == nil {
+		return nil
+	}
+	counts := map[string]int{
+		"CRITICAL": 0,
+		"HIGH":     0,
+		"MEDIUM":   0,
+		"LOW":      0,
+	}
+	var blockers []string
+	var requestedHostCmds []string
+	var optionEval *types.OptionEvaluation
+	var perModelOptEvals map[string]*types.OptionEvaluation
+	var gateNotes []string
+	summary := ""
+
+	addFinding := func(prefix string, f types.Finding) {
+		if !isUnresolvedFindingStatus(f.Status) {
+			return
+		}
+		sev := strings.ToUpper(strings.TrimSpace(string(f.Severity)))
+		if _, ok := counts[sev]; ok {
+			counts[sev]++
+		}
+		if f.Severity == types.SeverityCritical || f.Severity == types.SeverityHigh {
+			loc := strings.TrimSpace(f.Location)
+			if loc == "" {
+				loc = "(no location)"
+			}
+			line := fmt.Sprintf("%s[%s][%s] %s — %s", prefix, f.ID, sev, loc, strings.TrimSpace(f.Summary))
+			if mf := strings.TrimSpace(f.MinimalFix); mf != "" {
+				line += " | minimal_fix: " + mf
+			}
+			blockers = append(blockers, line)
+		}
+	}
+
+	if resp.Report != nil {
+		summary = resp.Report.Summary
+		for _, f := range resp.Report.Findings {
+			addFinding("", f)
+		}
+		for _, chk := range resp.Report.Stage1PlanChecks {
+			st := strings.ToUpper(strings.TrimSpace(chk.Status))
+			if st == "MISSING" || st == "PARTIAL" || st == "DIVERGED" {
+				blockers = append(blockers, fmt.Sprintf("[Stage1:%s] %s", st, strings.TrimSpace(chk.Requirement)))
+			}
+		}
+		if len(resp.Report.Stage2CodeAndTests.RequestedHostCommands) > 0 {
+			requestedHostCmds = append([]string{}, resp.Report.Stage2CodeAndTests.RequestedHostCommands...)
+		}
+		if resp.AuditType == types.AuditOptionSelection && resp.Report.OptionEvaluation != nil {
+			optionEval = resp.Report.OptionEvaluation
+		}
+		gateNotes = append(gateNotes, resp.Report.GateNotes...)
+	} else if resp.MultiModelReport != nil {
+		var parts []string
+		for _, alias := range resp.Reviewers {
+			if v, ok := resp.MultiModelReport.PerModelVerdicts[alias]; ok {
+				parts = append(parts, fmt.Sprintf("%s=%s", alias, v))
+			}
+			if mr := resp.MultiModelReport.PerModelResults[alias]; mr != nil {
+				for _, f := range mr.Findings {
+					addFinding(alias+":", f)
+				}
+				for _, chk := range mr.Stage1PlanChecks {
+					st := strings.ToUpper(strings.TrimSpace(chk.Status))
+					if st == "MISSING" || st == "PARTIAL" || st == "DIVERGED" {
+						blockers = append(blockers, fmt.Sprintf("[%s:Stage1:%s] %s", alias, st, strings.TrimSpace(chk.Requirement)))
+					}
+				}
+				if resp.AuditType == types.AuditOptionSelection && mr.OptionEvaluation != nil {
+					if perModelOptEvals == nil {
+						perModelOptEvals = map[string]*types.OptionEvaluation{}
+					}
+					perModelOptEvals[alias] = mr.OptionEvaluation
+				}
+				gateNotes = append(gateNotes, mr.GateNotes...)
+			}
+		}
+		if len(resp.MultiModelReport.AllRequestedHostCmds) > 0 {
+			requestedHostCmds = append([]string{}, resp.MultiModelReport.AllRequestedHostCmds...)
+		}
+		summary = strings.Join(parts, ", ")
+	}
+
+	var fixGroups map[string][]string
+	if resp.Status == types.JobCompleted && resp.Verdict == types.VerdictFail {
+		_, fixGroups = summarizeUnresolvedBlockers(resp.Report, resp.MultiModelReport, resp.Reviewers)
+	}
+
+	return &types.CompactAuditSummary{
+		Summary:                   summary,
+		SeverityCounts:            counts,
+		BlockingSummaries:         blockers,
+		SuggestedFixGroups:        fixGroups,
+		RequestedHostCommands:     requestedHostCmds,
+		OptionEvaluation:          optionEval,
+		PerModelOptionEvaluations: perModelOptEvals,
+		GateNotes:                 gateNotes,
+		DetailHint:                "Pass detail='full' to verify_status or read session_path for the complete report.",
+	}
+}
+
+func buildAuditResponse(sess *types.Session) *types.AuditResponse {
+	resp := &types.AuditResponse{
+		AuditID:          sess.AuditID,
+		Status:           sess.Status,
+		AuditType:        sess.AuditType,
+		DeliveryMode:     sess.DeliveryMode,
+		HostFamily:       sess.HostFamily,
+		Reviewers:        sess.ReviewerOrder,
+		Round:            sess.TotalRounds,
+		SubstantiveRound: sess.SubstantiveRound,
+		TriageOnly:       sess.LastRoundTriageOnly,
+		MaxRounds:        sess.MaxRounds,
+		Verdict:          sess.LatestVerdict,
+		Report:           sess.LatestSingle,
+		MultiModelReport: sess.LatestReport,
+		HumanApproval:    sess.HumanApproval,
+		LatestTelemetry:  sess.LatestTelemetry,
+		Warnings:         sess.Warnings,
+		Error:            sess.LastError,
+	}
+	if sess.CumulativeUsage.Calls > 0 {
+		cu := sess.CumulativeUsage
+		resp.CumulativeUsage = &cu
+	}
+	switch sess.Status {
+	case types.JobRunning:
+		p := sess.Progress
+		resp.Progress = &p
+		resp.NextAction = "call verify_status"
+	case types.JobCompleted:
+		switch sess.LatestVerdict {
+		case types.VerdictNeedsHostEvidence:
+			resp.NextAction = "verify requested_host_commands are authorized project checks, run them, and call verify_reverify with host_command_outputs"
+		case types.VerdictFail:
+			if sess.LastRoundTriageOnly {
+				resp.NextAction = "triage alignment complete: implement the agreed minimal fixes, run verification tests, then call formal verify_reverify (triage_only=false) with fresh host_command_outputs to obtain PASS"
+			} else {
+				blockingCount, fixGroups := summarizeUnresolvedBlockers(sess.LatestSingle, sess.LatestReport, sess.ReviewerOrder)
+				if len(fixGroups) >= 2 {
+					resp.NextAction = "triage findings first (use verify_reverify with triage_only=true for disputed/large items), dispatch disjoint module groups to parallel subagents with complexity-matched model tiers, then review unified diff, run full tests, and call verify_reverify"
+				} else if blockingCount >= 3 {
+					resp.NextAction = "3+ blocking findings detected: evaluate using 1 round of verify_reverify with triage_only=true to align on downgrades and minimal_fix before coding, then implement minimal fixes, run tests, and call verify_reverify"
+				} else {
+					resp.NextAction = "fix findings or gather code-backed evidence, then call verify_reverify"
+				}
+			}
+		case types.VerdictEscalate:
+			resp.NextAction = "stop and present both sides' evidence to the human for a decision"
+		}
+	case types.JobInterrupted:
+		resp.NextAction = "previous process exited mid-round; call verify_reverify to re-run from completed state"
+	}
+	return resp
+}
+
+// synthesizeRoundResults aggregates single- or multi-model outcomes onto persisted.
+// Returns (singleFailedErr, true) when a single-reviewer audit failed at the provider level.
+func synthesizeRoundResults(persisted *types.Session, failedModels map[string]string, workspaceRoot string, triageOnly, anyConsumesRound bool) (string, bool) {
+	if len(persisted.ReviewerOrder) == 1 {
+		onlyAlias := persisted.ReviewerOrder[0]
+		if errMsg, failed := failedModels[onlyAlias]; failed {
+			return errMsg, true
+		}
+		st := persisted.Reviewers[onlyAlias]
+		if triageOnly && (st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence) {
+			st.LatestVerdict = types.VerdictFail
+			if st.LatestResult != nil {
+				st.LatestResult.Verdict = types.VerdictFail
+			}
+		}
+		persisted.LatestSingle = st.LatestResult
+		persisted.LatestReport = nil
+		persisted.LatestVerdict = st.LatestVerdict
+		if !triageOnly && anyConsumesRound {
+			persisted.SubstantiveRound++
+		}
+		return "", false
+	}
+
+	perModel := map[string]*types.RoundResult{}
+	usedModels := map[string]string{}
+	for _, alias := range persisted.ReviewerOrder {
+		st := persisted.Reviewers[alias]
+		if st != nil && st.LatestResult != nil {
+			perModel[alias] = st.LatestResult
+			usedModels[alias] = st.Model.Model
+		}
+	}
+	syn := gate.SynthesizeMultiModelForWorkspace(perModel, persisted.ReviewerOrder, failedModels, workspaceRoot, usedModels)
+	if triageOnly && (syn.AggregateVerdict == types.VerdictPass || syn.AggregateVerdict == types.VerdictNeedsHostEvidence) {
+		syn.AggregateVerdict = types.VerdictFail
+	}
+	persisted.LatestReport = &syn
+	persisted.LatestSingle = nil
+	persisted.LatestVerdict = syn.AggregateVerdict
+	if !triageOnly && anyConsumesRound && syn.AggregateVerdict != types.VerdictNeedsHostEvidence {
+		persisted.SubstantiveRound++
+	}
+	return "", false
+}
+
+func computeAggregatePassDigest(persisted *types.Session) string {
+	if persisted == nil || len(persisted.ReviewerOrder) == 0 {
+		return ""
+	}
+	if len(persisted.ReviewerOrder) == 1 {
+		if st := persisted.Reviewers[persisted.ReviewerOrder[0]]; st != nil {
+			return st.EvaluatedEvidenceDigest
+		}
+		return ""
+	}
+	provenances := make(map[string]gate.ReviewerProvenance, len(persisted.ReviewerOrder))
+	for _, alias := range persisted.ReviewerOrder {
+		if st := persisted.Reviewers[alias]; st != nil {
+			provenances[alias] = gate.ReviewerProvenance{
+				Alias:          alias,
+				PolicyVersion:  st.EvaluatedPolicyVersion,
+				EvidenceDigest: st.EvaluatedEvidenceDigest,
+			}
+		}
+	}
+	return gate.ComputeMultiModelEvidenceDigest(provenances)
+}

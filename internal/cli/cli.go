@@ -16,6 +16,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/gate"
 	"crossverify/internal/hook"
 	"crossverify/internal/mcp"
 	"crossverify/internal/orchestrator"
@@ -782,27 +783,10 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 
-	// F-007: Re-load session after interactive confirmation so concurrent verify_reverify rounds
-	// or running jobs are never silently overwritten.
-	fresh, err := store.Load(auditID)
-	if err != nil {
-		fmt.Fprintf(stderr, "approve error: reload audit %s: %v\n", auditID, err)
-		return 1
-	}
-	if fresh.Status == types.JobRunning {
-		fmt.Fprintf(stderr, "approve error: audit %s started running while awaiting confirmation; aborting approval\n", auditID)
-		return 1
-	}
-	if fresh.TotalRounds != origTotalRounds || !fresh.UpdatedAt.Equal(origUpdatedAt) {
-		fmt.Fprintf(stderr, "approve error: audit %s changed while awaiting confirmation (rounds %d->%d); inspect latest status and re-run crossverify approve\n",
-			auditID, origTotalRounds, fresh.TotalRounds)
-		return 1
-	}
-
-	// F-008: Bind approval strictly to the current workspace Git state; fail cleanly if Git is unavailable.
-	ws := fresh.Request.WorkspacePath
+	// F-008: Collect workspace Git snapshot outside the store transaction lock; fail closed if Git is unavailable.
+	ws := sess.Request.WorkspacePath
 	if ws == "" {
-		ws = fresh.WorkspacePath
+		ws = sess.WorkspacePath
 	}
 	sb, sberr := sandbox.New(ws, nil, nil)
 	if sberr != nil {
@@ -815,45 +799,30 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 
-	delCopy := append([]string{}, gc.DeletedFiles...)
-	slices.Sort(delCopy)
-	fresh.VerifiedDeletedFiles = delCopy
-	fresh.VerifiedDeletedFilesTracked = true
-	fresh.VerifiedHeadSHA = gc.HeadFullSHA
-	fresh.VerifiedTreeSHA = ""
-	if len(gc.FileHashes) == 0 && len(delCopy) == 0 {
-		fresh.VerifiedTreeSHA = gc.HeadTreeSHA
-	}
-	fh := make(map[string]string, len(gc.FileHashes))
-	for k, v := range gc.FileHashes {
-		fh[k] = v
-	}
-	fresh.VerifiedFileHashes = fh
-	fresh.VerifiedStagedFileHashes = nil
-	if len(gc.StagedFileHashes) > 0 {
-		sfh := make(map[string]string, len(gc.StagedFileHashes))
-		for k, v := range gc.StagedFileHashes {
-			sfh[k] = v
+	// F-007: Re-load, check running/staleness, and bind HumanApproval atomically inside Store.UpdateTx.
+	var approvedAt time.Time
+	updated, err := store.UpdateTx(auditID, func(fresh *types.Session, _ *session.StoreTx) error {
+		if fresh.Status == types.JobRunning {
+			return fmt.Errorf("audit %s started running while awaiting confirmation; aborting approval", auditID)
 		}
-		fresh.VerifiedStagedFileHashes = sfh
-	}
-	fresh.VerifiedFileHashesTracked = true
-	fresh.VerifiedGitUnavailable = false
-
-	now := time.Now().UTC()
-	fresh.HumanApproval = &types.HumanApproval{
-		ApprovedAt:      now,
-		Reason:          reasonText,
-		AcknowledgedIDs: openIDs,
-		ApprovedByTTY:   true,
-		OriginalVerdict: fresh.LatestVerdict,
-	}
-	fresh.UpdatedAt = now
-	if err := store.Save(fresh); err != nil {
-		fmt.Fprintf(stderr, "approve error: save session: %v\n", err)
+		if fresh.TotalRounds != origTotalRounds || !fresh.UpdatedAt.Equal(origUpdatedAt) {
+			return fmt.Errorf("audit %s changed while awaiting confirmation (rounds %d->%d); inspect latest status and re-run crossverify approve",
+				auditID, origTotalRounds, fresh.TotalRounds)
+		}
+		if fresh.AuditType != "" && fresh.AuditType != types.AuditCodeDelivery {
+			return fmt.Errorf("only code_delivery audits can unlock git commit/push (got audit_type=%s)", fresh.AuditType)
+		}
+		now := time.Now().UTC()
+		session.BindHumanApproval(fresh, &gc, gate.CurrentPolicyVersion, reasonText, openIDs, now)
+		fresh.UpdatedAt = now
+		approvedAt = now
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "approve error: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Approved audit %s at %s. Subsequent workspace edits will invalidate this approval.\n",
-		fresh.AuditID, now.Format(time.RFC3339))
+		updated.AuditID, approvedAt.Format(time.RFC3339))
 	return 0
 }
