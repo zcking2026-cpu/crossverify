@@ -1426,6 +1426,7 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 		evalOut := gate.EvaluateRound(gate.EvalInput{
 			AuditType:              req.AuditType,
 			DeliveryMode:           req.DeliveryMode,
+			TriageOnly:             req.TriageOnly,
 			WorkspaceRoot:          wsRoot,
 			SubstantiveRound:       req.SubstantiveRound,
 			MaxRounds:              req.MaxRounds,

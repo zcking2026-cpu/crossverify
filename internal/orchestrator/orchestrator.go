@@ -637,6 +637,7 @@ type roundLaunchOptions struct {
 	maxTurns          int
 	reqEffort         string
 	isSubstRev        bool
+	triageOnly        bool
 	trustedCmds       map[string]types.VerifyCommand
 	requiredPathsBy   map[string][]string
 	codeRevChangedBy  map[string]bool
@@ -1288,11 +1289,15 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	freshSess.UpdatedAt = now
 	freshSess.Request = sess.Request
 	freshSess.Warnings = sess.Warnings
+	activityMsg := fmt.Sprintf("starting re-verification round (%d reviewer(s))", len(toRun))
+	if req.TriageOnly {
+		activityMsg = fmt.Sprintf("starting pre-code triage alignment round (%d reviewer(s))", len(toRun))
+	}
 	freshSess.Progress = types.ProgressSnapshot{
 		AuditID:   freshSess.AuditID,
 		Status:    types.JobRunning,
 		Round:     freshSess.TotalRounds + 1,
-		Activity:  fmt.Sprintf("starting re-verification round (%d reviewer(s))", len(toRun)),
+		Activity:  activityMsg,
 		UpdatedAt: now,
 	}
 	if err := s.store.Save(freshSess); err != nil {
@@ -1311,6 +1316,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 		maxTurns:          s.resolveEffectiveMaxTurns(sess.AuditType, isSubstRev, req.MaxTurns),
 		reqEffort:         effOverride,
 		isSubstRev:        isSubstRev,
+		triageOnly:        req.TriageOnly,
 		trustedCmds:       trustedCmds,
 		requiredPathsBy:   reqPathsBy,
 		codeRevChangedBy:  codeRevChangedBy,
@@ -1402,6 +1408,9 @@ func (s *Service) launchRound(
 		}
 		results := make([]modelExecResult, len(aliasesToRun))
 		nextSubstantive := sess.SubstantiveRound + 1
+		if opts.triageOnly {
+			nextSubstantive = sess.SubstantiveRound
+		}
 
 		var wg sync.WaitGroup
 		for i, alias := range aliasesToRun {
@@ -1477,6 +1486,7 @@ func (s *Service) launchRound(
 					PriorTranscript:           transcript,
 					PriorDialect:              dialect,
 					ColdStart:                 coldStart,
+					TriageOnly:                opts.triageOnly,
 					MaxTurns:                  opts.maxTurns,
 					SoftContextBytes:          s.cfg.Defaults.SoftContextBytes,
 					HardContextBytes:          s.cfg.Defaults.HardContextBytes,
@@ -1712,7 +1722,7 @@ func (s *Service) launchRound(
 					restoreUnresolvedPriorFindings(st.LatestResult, r.priorFindings)
 					if st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence {
 						downgraded := types.VerdictFail
-						if persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
+						if !opts.triageOnly && persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
 							downgraded = types.VerdictEscalate
 						}
 						reason := fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash (mid-round edit or edit-then-revert); cannot PASS or cache assessment", driftedArtifact)
@@ -1842,7 +1852,7 @@ func (s *Service) launchRound(
 					!postGit.Available || !postGit.InventoryComplete || len(postGit.DirtyFiles) > 0 ||
 					postGit.HeadFullSHA == "" || postGit.HeadFullSHA != opts.gitCtx.HeadFullSHA
 				downgraded := types.VerdictFail
-				if persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
+				if !opts.triageOnly && persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
 					downgraded = types.VerdictEscalate
 				}
 				for _, r := range results {
@@ -1940,7 +1950,7 @@ func (s *Service) launchRound(
 				preDirtySet[p] = true
 			}
 			downgraded := types.VerdictFail
-			if persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
+			if !opts.triageOnly && persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
 				downgraded = types.VerdictEscalate
 			}
 			for _, r := range results {
@@ -2114,10 +2124,16 @@ func (s *Service) launchRound(
 				return
 			}
 			st := persisted.Reviewers[onlyAlias]
+			if opts.triageOnly && (st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence) {
+				st.LatestVerdict = types.VerdictFail
+				if st.LatestResult != nil {
+					st.LatestResult.Verdict = types.VerdictFail
+				}
+			}
 			persisted.LatestSingle = st.LatestResult
 			persisted.LatestReport = nil
 			persisted.LatestVerdict = st.LatestVerdict
-			if anyConsumesRound {
+			if !opts.triageOnly && anyConsumesRound {
 				persisted.SubstantiveRound++
 			}
 		} else {
@@ -2131,15 +2147,19 @@ func (s *Service) launchRound(
 				}
 			}
 			syn := gate.SynthesizeMultiModelForWorkspace(perModel, persisted.ReviewerOrder, failedModels, sb.Root(), usedModels)
+			if opts.triageOnly && (syn.AggregateVerdict == types.VerdictPass || syn.AggregateVerdict == types.VerdictNeedsHostEvidence) {
+				syn.AggregateVerdict = types.VerdictFail
+			}
 			persisted.LatestReport = &syn
 			persisted.LatestSingle = nil
 			persisted.LatestVerdict = syn.AggregateVerdict
-			if anyConsumesRound && syn.AggregateVerdict != types.VerdictNeedsHostEvidence {
+			if !opts.triageOnly && anyConsumesRound && syn.AggregateVerdict != types.VerdictNeedsHostEvidence {
 				persisted.SubstantiveRound++
 			}
 		}
 
 		persisted.TotalRounds++
+		persisted.LastRoundTriageOnly = opts.triageOnly
 		if commitInlineRev && inlineRev != nil {
 			committed := *inlineRev
 			committed.Round = persisted.TotalRounds
@@ -2187,6 +2207,7 @@ func (s *Service) launchRound(
 		persisted.History = append(persisted.History, types.RoundHistoryEntry{
 			RoundNumber:      persisted.TotalRounds,
 			SubstantiveRound: persisted.SubstantiveRound,
+			TriageOnly:       opts.triageOnly,
 			AuthorResponse:   authorResp,
 			Verdict:          persisted.LatestVerdict,
 			Report:           persisted.LatestReport,
@@ -2369,6 +2390,9 @@ func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSumm
 				loc = "(no location)"
 			}
 			line := fmt.Sprintf("%s[%s][%s] %s — %s", prefix, f.ID, sev, loc, strings.TrimSpace(f.Summary))
+			if mf := strings.TrimSpace(f.MinimalFix); mf != "" {
+				line += " | minimal_fix: " + mf
+			}
 			blockers = append(blockers, line)
 		}
 	}
@@ -2579,6 +2603,7 @@ func buildAuditResponse(sess *types.Session) *types.AuditResponse {
 		Reviewers:        sess.ReviewerOrder,
 		Round:            sess.TotalRounds,
 		SubstantiveRound: sess.SubstantiveRound,
+		TriageOnly:       sess.LastRoundTriageOnly,
 		MaxRounds:        sess.MaxRounds,
 		Verdict:          sess.LatestVerdict,
 		Report:           sess.LatestSingle,
@@ -2602,7 +2627,11 @@ func buildAuditResponse(sess *types.Session) *types.AuditResponse {
 		case types.VerdictNeedsHostEvidence:
 			resp.NextAction = "verify requested_host_commands are authorized project checks, run them, and call verify_reverify with host_command_outputs"
 		case types.VerdictFail:
-			resp.NextAction = "fix findings or gather code-backed evidence, then call verify_reverify"
+			if sess.LastRoundTriageOnly {
+				resp.NextAction = "triage alignment complete: implement the agreed minimal fixes, run verification tests, then call formal verify_reverify (triage_only=false) with fresh host_command_outputs to obtain PASS"
+			} else {
+				resp.NextAction = "fix findings or gather code-backed evidence, then call verify_reverify"
+			}
 		case types.VerdictEscalate:
 			resp.NextAction = "stop and present both sides' evidence to the human for a decision"
 		}

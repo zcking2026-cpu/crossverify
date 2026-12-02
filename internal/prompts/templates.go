@@ -47,7 +47,8 @@ Return ONLY a single valid JSON object matching this exact schema (no extra comm
       "summary": "Short title",
       "evidence": "Direct quote or observation from inspected files/commands",
       "counterexample_or_impact": "Concrete failure path, exploit, or unmet requirement",
-      "why_tests_missed_it": "Why existing tests did not catch this (if applicable)"
+      "why_tests_missed_it": "Why existing tests did not catch this (if applicable)",
+      "minimal_fix": "Optional 1-2 sentence minimal targeted fix direction (keep scope minimal; avoid over-defensive code)"
     }
   ]
 }
@@ -101,7 +102,8 @@ Return ONLY a single valid JSON object matching this exact schema (no extra comm
       "location": "path/to/file:line or inline:section",
       "summary": "Short title",
       "evidence": "Direct observation from inspected files",
-      "counterexample_or_impact": "Concrete failure path or constraint conflict"
+      "counterexample_or_impact": "Concrete failure path or constraint conflict",
+      "minimal_fix": "Optional 1-2 sentence minimal targeted fix direction (keep scope minimal; avoid over-defensive code)"
     }
   ]
 }
@@ -388,15 +390,26 @@ func (b *Builder) ReverifyUserPromptWithContext(orig types.StartAuditRequest, re
 
 func (b *Builder) ReverifyUserPromptWithHarnessContext(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool, gitCtx *types.TrustedGitContext) string {
 	var sb strings.Builder
-	if coldStart {
-		sb.WriteString("## Cold-Start Re-Verification Round\nYou are starting from a clean context with zero prior conversational bias. Verify all open/prior findings directly against current files on disk.\n")
+	if req.TriageOnly {
+		sb.WriteString("## Triage & Plan-Alignment Round (Pre-Code — No PASS Allowed)\n")
+		sb.WriteString("This round is **pre-code plan alignment only** (`triage_only: true`). Do **NOT** expect code edits or new test runs yet.\n")
+		sb.WriteString("**Triage Alignment Rules**:\n")
+		sb.WriteString("- Evaluate each disputed or large finding against `THREAT_MODEL.md` (if present) and real inspected code facts: decide whether to keep it blocking (`OPEN` `CRITICAL`/`HIGH`), downgrade severity to non-blocking (`MEDIUM`/`LOW`), or `WITHDRAWN`.\n")
+		sb.WriteString("- Before downgrading a `CRITICAL`/`HIGH` severity or marking any finding `WITHDRAWN`, you MUST still freshly inspect the cited file range(s) via `read_file`/`git_diff` (anti-sycophancy Rule 1 still applies).\n")
+		sb.WriteString("- For every finding that remains worth fixing, confirm the agreed minimal targeted fix direction in `minimal_fix` (1–2 sentences, avoiding over-engineering) and summarize the aligned plan in `summary`.\n")
+		sb.WriteString("- Keep ALL active prior finding IDs in your output `findings` array.\n")
+		sb.WriteString("- **Hard Gate Notice**: `triage_only` rounds NEVER grant `PASS` and NEVER skip post-implementation code re-verification. Emit `verdict: \"FAIL\"` (or `\"ESCALATE\"` if genuinely deadlocked and needing a human decision); the harness will keep `verdict: \"FAIL\"` until code fixes and tests are verified in a formal `verify_reverify(triage_only=false)` round.\n\n")
 	} else {
-		sb.WriteString("## Adversarial Re-Verification Round\n")
+		if coldStart {
+			sb.WriteString("## Cold-Start Re-Verification Round\nYou are starting from a clean context with zero prior conversational bias. Verify all open/prior findings directly against current files on disk.\n")
+		} else {
+			sb.WriteString("## Adversarial Re-Verification Round\n")
+		}
+		sb.WriteString("**Anti-Sycophancy & Convergence Rules**:\n")
+		sb.WriteString("- NEVER trust the author's prose explanation alone. Before marking ANY finding `FIXED` or `WITHDRAWN`, downgrading a `CRITICAL`/`HIGH` severity, relocating a finding, or changing `option_id`, you MUST freshly inspect the affected file range(s) on disk using `read_file`/`git_diff` (or verify the changed inline diff below).\n")
+		sb.WriteString("- Keep ALL active prior finding IDs in your output `findings` array (never silently drop unresolved findings). Watch specifically for fake fixes, weakened assertions, or bypassed invariants.\n")
+		sb.WriteString("- **Re-verification scope discipline**: Focus primarily on verifying unresolved blocking findings and genuine regressions introduced by the edits. You may still report newly discovered genuinely material `CRITICAL`/`HIGH` defects (even if pre-existing outside edited lines), but do NOT inflate speculative low-probability implementation trivia into blocking `HIGH` findings.\n\n")
 	}
-	sb.WriteString("**Anti-Sycophancy & Convergence Rules**:\n")
-	sb.WriteString("- NEVER trust the author's prose explanation alone. Before marking ANY finding `FIXED` or `WITHDRAWN`, downgrading a `CRITICAL`/`HIGH` severity, relocating a finding, or changing `option_id`, you MUST freshly inspect the affected file range(s) on disk using `read_file`/`git_diff` (or verify the changed inline diff below).\n")
-	sb.WriteString("- Keep ALL active prior finding IDs in your output `findings` array (never silently drop unresolved findings). Watch specifically for fake fixes, weakened assertions, or bypassed invariants.\n")
-	sb.WriteString("- **Re-verification scope discipline**: Focus primarily on verifying unresolved blocking findings and genuine regressions introduced by the edits. You may still report newly discovered genuinely material `CRITICAL`/`HIGH` defects (even if pre-existing outside edited lines), but do NOT inflate speculative low-probability implementation trivia into blocking `HIGH` findings.\n\n")
 
 	// Always include original audit scope so cold_start, failover restarts, and interrupted Round 1 retries retain full context.
 	sb.WriteString(fmt.Sprintf("### Original Audit Scope (%s)\n", orig.AuditType))
@@ -538,7 +551,11 @@ func (b *Builder) ReverifyUserPromptWithHarnessContext(orig types.StartAuditRequ
 		sb.WriteString(string(enc))
 		sb.WriteString("\n\n")
 	}
-	sb.WriteString("Re-inspect the workspace now and emit the complete updated strict JSON RoundResult.\n")
+	if req.TriageOnly {
+		sb.WriteString("Inspect the cited code/THREAT_MODEL.md lines now and emit the complete updated strict JSON RoundResult with aligned severities/statuses and concise minimal_fix directions.\n")
+	} else {
+		sb.WriteString("Re-inspect the workspace now and emit the complete updated strict JSON RoundResult.\n")
+	}
 	return sb.String()
 }
 

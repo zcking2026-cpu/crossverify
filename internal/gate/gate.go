@@ -24,6 +24,7 @@ func IsReservedOptionID(id string) bool {
 type EvalInput struct {
 	AuditType               types.AuditType
 	DeliveryMode            types.DeliveryMode
+	TriageOnly              bool
 	WorkspaceRoot           string
 	SubstantiveRound        int
 	MaxRounds               int
@@ -931,8 +932,15 @@ func EvaluateRound(in EvalInput) EvalOutput {
 		verdict = types.VerdictFail
 	}
 
-	// Rule 3: Round cap stalemate escalation (pure NEEDS_HOST_EVIDENCE does NOT consume a substantive round).
+	// Rule 3: Round cap stalemate escalation (pure NEEDS_HOST_EVIDENCE and triage_only rounds do NOT consume a substantive round).
 	consumesRound := verdict != types.VerdictNeedsHostEvidence
+	if in.TriageOnly {
+		consumesRound = false
+		if verdict == types.VerdictPass || verdict == types.VerdictNeedsHostEvidence {
+			verdict = types.VerdictFail
+			notes = append(notes, "Triage-only alignment round: PASS is forbidden before code implementation; apply agreed minimal fixes, run verification commands, and call formal verify_reverify (triage_only=false).")
+		}
+	}
 	if consumesRound && !modelEarlyEscalate && in.SubstantiveRound >= maxRounds && (hasBlockingDefect || verdict == types.VerdictFail) {
 		verdict = types.VerdictEscalate
 		notes = append(notes, fmt.Sprintf("Rule 3: reached max_rounds (%d) with unresolved blocking issues; escalating to human", maxRounds))
@@ -1114,7 +1122,12 @@ func evaluateOptionSelectionRound(in EvalInput, res *types.RoundResult, evs []ty
 	if (hasBlocker || needsRule1Retry) && !modelEarlyEscalate {
 		verdict = types.VerdictFail
 	}
-	if !modelEarlyEscalate && in.SubstantiveRound >= maxRounds && verdict == types.VerdictFail {
+	consumesRound := !in.TriageOnly
+	if in.TriageOnly && verdict == types.VerdictPass {
+		verdict = types.VerdictFail
+		notes = append(notes, "Triage-only alignment round: PASS is forbidden in triage_only mode; call formal verify_reverify (triage_only=false) to obtain PASS.")
+	}
+	if consumesRound && !modelEarlyEscalate && in.SubstantiveRound >= maxRounds && verdict == types.VerdictFail {
 		verdict = types.VerdictEscalate
 		notes = append(notes, fmt.Sprintf("Rule 3: reached max_rounds (%d); escalating option selection to human", maxRounds))
 	}
@@ -1127,7 +1140,7 @@ func evaluateOptionSelectionRound(in EvalInput, res *types.RoundResult, evs []ty
 		Result:                   res,
 		NeedsRule1Retry:          needsRule1Retry,
 		UnverifiedFindingIDs:     unverified,
-		ConsumesSubstantiveRound: true,
+		ConsumesSubstantiveRound: consumesRound,
 		GateNotes:                notes,
 	}
 }

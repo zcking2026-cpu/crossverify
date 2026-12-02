@@ -416,7 +416,7 @@ func TestCLIApproveRequiresTTYAndUnlocksWorkspace(t *testing.T) {
 		LatestSingle: &types.RoundResult{
 			Verdict: types.VerdictEscalate,
 			Findings: []types.Finding{
-				{ID: "F-011", Severity: types.SeverityHigh, Status: types.StatusOpen, Summary: "exotic edge case"},
+				{ID: "F-011", Severity: types.SeverityHigh, Status: types.StatusOpen, Summary: "exotic edge case", MinimalFix: "defer out-of-scope edge case per THREAT_MODEL"},
 				{ID: "F-001", Severity: types.SeverityHigh, Status: types.StatusFixed, Summary: "already fixed"},
 			},
 		},
@@ -475,11 +475,11 @@ func TestCLIApproveRequiresTTYAndUnlocksWorkspace(t *testing.T) {
 		t.Fatalf("post-approval workspace edit must invalidate approval")
 	}
 
-	// 5. CLI status displays Human Approval line.
+	// 5. CLI status displays Human Approval line and finding minimal_fix.
 	out.Reset()
 	errOut.Reset()
 	code = Run(context.Background(), []string{"status", "--id", auditID}, strings.NewReader(""), &out, &errOut)
-	if code != 0 || !strings.Contains(out.String(), "Human Approval:") {
-		t.Fatalf("expected status to print Human Approval, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	if code != 0 || !strings.Contains(out.String(), "Human Approval:") || !strings.Contains(out.String(), "minimal_fix: defer out-of-scope edge case per THREAT_MODEL") {
+		t.Fatalf("expected status to print Human Approval and minimal_fix, got code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }

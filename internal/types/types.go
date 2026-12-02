@@ -239,6 +239,7 @@ type Finding struct {
 	Evidence               string        `json:"evidence"`
 	CounterexampleOrImpact string        `json:"counterexample_or_impact"`
 	WhyTestsMissedIt       string        `json:"why_tests_missed_it,omitempty"`
+	MinimalFix             string        `json:"minimal_fix,omitempty"`
 }
 
 type Stage2Result struct {
@@ -369,6 +370,7 @@ type ReverifyRequest struct {
 	HostCommandOutputs []HostCommandOutput `json:"host_command_outputs,omitempty"`
 	ReverifyScope      ReverifyScope       `json:"reverify_scope,omitempty"`
 	ColdStart          bool                `json:"cold_start,omitempty"`
+	TriageOnly         bool                `json:"triage_only,omitempty"`
 	ReasoningEffort    string              `json:"reasoning_effort,omitempty"`
 	MaxTurns           int                 `json:"max_turns,omitempty"`
 	WaitSeconds        *int                `json:"wait_seconds,omitempty"`
@@ -377,6 +379,7 @@ type ReverifyRequest struct {
 type RoundHistoryEntry struct {
 	RoundNumber      int                `json:"round_number"`
 	SubstantiveRound int                `json:"substantive_round"`
+	TriageOnly       bool               `json:"triage_only,omitempty"`
 	AuthorResponse   string             `json:"author_response,omitempty"`
 	Verdict          Verdict            `json:"verdict"`
 	Report           *SynthesizedReport `json:"report,omitempty"`
@@ -439,6 +442,7 @@ type Session struct {
 	ExplicitTargets             bool                      `json:"explicit_targets"`
 	TotalRounds                 int                       `json:"total_rounds"`
 	SubstantiveRound            int                       `json:"substantive_round"`
+	LastRoundTriageOnly         bool                      `json:"last_round_triage_only,omitempty"`
 	MaxRounds                   int                       `json:"max_rounds"`
 	LatestVerdict               Verdict                   `json:"latest_verdict,omitempty"`
 	LatestReport                *SynthesizedReport        `json:"latest_report,omitempty"`
@@ -475,6 +479,7 @@ type AuditResponse struct {
 	Reviewers        []string           `json:"reviewers,omitempty"`
 	Round            int                `json:"round"`
 	SubstantiveRound int                `json:"substantive_round"`
+	TriageOnly       bool               `json:"triage_only,omitempty"`
 	MaxRounds        int                `json:"max_rounds"`
 	Verdict          Verdict            `json:"verdict,omitempty"`
 	NextAction       string             `json:"next_action,omitempty"`

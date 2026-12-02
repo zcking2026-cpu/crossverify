@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"strings"
 	"testing"
 
 	"crossverify/internal/types"
@@ -360,5 +361,76 @@ func TestRule1And2BlockOmittedFindingsAndLocationRewrite(t *testing.T) {
 	})
 	if !outRewrite.NeedsRule1Retry || outRewrite.Result.Verdict == types.VerdictPass {
 		t.Fatalf("rewriting location to inline:rebuttal bypassed Rule 1 disk check: %+v", outRewrite)
+	}
+}
+
+func TestEvaluateRoundTriageOnlyNeverPassesAndNeverConsumesRound(t *testing.T) {
+	prior := []types.Finding{
+		{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:10", Summary: "nil guard"},
+		{ID: "F-002", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:20", Summary: "exotic corner case"},
+	}
+
+	// 1. Even when reviewer inspects app.go, downgrades/withdraws all findings, and outputs PASS
+	//    at SubstantiveRound == MaxRounds, triage_only MUST force FAIL, never PASS, never auto-ESCALATE,
+	//    and set ConsumesSubstantiveRound == false while preserving minimal_fix & aligned downgrades!
+	out := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		TriageOnly:       true,
+		SubstantiveRound: 3,
+		MaxRounds:        3,
+		PriorFindings:    prior,
+		InspectedEvidence: []types.FileEvidence{
+			{Path: "app.go", StartLine: 1, EndLine: 40, Source: "read_file"},
+		},
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			Summary: "Downgraded F-002 to LOW per THREAT_MODEL; keep minimal guard for F-001.",
+			DerivedInvariants: []types.DerivedInvariant{
+				{ID: "INV-1", Description: "non-nil guard", SourceRef: "app.go:10"},
+			},
+			Stage1PlanChecks: []types.Stage1Check{
+				{Requirement: "core feature", Status: "IMPLEMENTED", Evidence: "app.go:10"},
+			},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings: []types.Finding{
+				{ID: "F-001", Stage: 2, Severity: types.SeverityLow, Status: types.StatusOpen, Location: "app.go:10", Summary: "nil guard", MinimalFix: "add early return on empty slice"},
+				{ID: "F-002", Stage: 3, Severity: types.SeverityLow, Status: types.StatusWithdrawn, Location: "app.go:20", Summary: "out of threat model"},
+			},
+		},
+	})
+	if out.Result.Verdict != types.VerdictFail {
+		t.Fatalf("triage_only must force FAIL (never PASS or max_rounds ESCALATE), got %q notes=%v", out.Result.Verdict, out.GateNotes)
+	}
+	if out.ConsumesSubstantiveRound {
+		t.Fatalf("triage_only must NOT consume substantive round")
+	}
+	if !strings.Contains(strings.Join(out.GateNotes, "\n"), "Triage-only alignment round") {
+		t.Fatalf("expected triage-only gate note, got %v", out.GateNotes)
+	}
+	if out.Result.Findings[0].MinimalFix != "add early return on empty slice" || out.Result.Findings[1].Status != types.StatusWithdrawn {
+		t.Fatalf("triage_only must preserve aligned minimal_fix and grounded withdrawal, got %+v", out.Result.Findings)
+	}
+
+	// 2. Uninspected downgrade in triage_only STILL triggers Rule 1 rollback!
+	outUninspected := EvaluateRound(EvalInput{
+		AuditType:        types.AuditCodeDelivery,
+		TriageOnly:       true,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		PriorFindings:    prior,
+		Result: &types.RoundResult{
+			Verdict: types.VerdictFail,
+			Findings: []types.Finding{
+				{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:10", Summary: "nil guard"},
+				{ID: "F-002", Stage: 3, Severity: types.SeverityLow, Status: types.StatusWithdrawn, Location: "app.go:20", Summary: "withdrawn without reading"},
+			},
+		},
+	})
+	if !outUninspected.NeedsRule1Retry || outUninspected.ConsumesSubstantiveRound {
+		t.Fatalf("triage_only uninspected withdrawal must still trigger Rule 1 and consume 0 rounds, got %+v", outUninspected)
+	}
+	if outUninspected.Result.Findings[1].Status != types.StatusOpen || outUninspected.Result.Findings[1].Severity != types.SeverityHigh {
+		t.Fatalf("Rule 1 should revert uninspected withdrawal in triage_only, got %+v", outUninspected.Result.Findings[1])
 	}
 }

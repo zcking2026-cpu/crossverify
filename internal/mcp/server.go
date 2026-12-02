@@ -379,6 +379,7 @@ func toolDefinitions() []map[string]any {
 					"host_command_outputs": hostCmdSchema,
 					"reverify_scope":       map[string]any{"type": "string", "enum": []string{"failing_only", "all"}},
 					"cold_start":           map[string]any{"type": "boolean"},
+					"triage_only":          map[string]any{"type": "boolean", "description": "Pre-code plan-alignment mode (default false): align with the reviewer on disputed/large findings (retain, downgrade, withdraw, minimal_fix) BEFORE writing code. Never consumes substantive_round and never grants PASS; follow up with formal verify_reverify (triage_only=false) after edits and tests."},
 					"reasoning_effort":     map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "none"}, "description": "Optional one-round reasoning_effort override (empty inherits default)."},
 					"max_turns":            map[string]any{"type": "integer", "minimum": 0, "maximum": 40, "description": "Optional one-round max_turns override (0 inherits default; explicit non-zero must be in [4, 40])."},
 					"wait_seconds":         map[string]any{"type": "integer", "minimum": 0, "maximum": 50},

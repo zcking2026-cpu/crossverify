@@ -90,7 +90,7 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 				{Requirement: "Emit compact status", Status: "PARTIAL", Evidence: "server.go:10"},
 			},
 			Findings: []types.Finding{
-				{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:42", Summary: "nil deref on empty input", Evidence: "line 42"},
+				{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:42", Summary: "nil deref on empty input", Evidence: "line 42", MinimalFix: "guard empty slice before indexing"},
 				{ID: "F-002", Stage: 3, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "app.go:88", Summary: "minor log format"},
 				{ID: "F-003", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "app.go:99", Summary: "already fixed"},
 			},
@@ -106,11 +106,12 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 	send, recv, shutdown := startTestServer(t, svc)
 	defer shutdown()
 
-	// 1. tools/list advertises `detail` on verify_status.
+	// 1. tools/list advertises `detail` on verify_status and `triage_only` on verify_reverify.
 	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 	listResp := recv()
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
 	foundDetail := false
+	foundTriageOnly := false
 	for _, rawT := range tools {
 		tm := rawT.(map[string]any)
 		if tm["name"] == "verify_status" {
@@ -119,9 +120,18 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 				foundDetail = true
 			}
 		}
+		if tm["name"] == "verify_reverify" {
+			props := tm["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			if _, ok := props["triage_only"]; ok {
+				foundTriageOnly = true
+			}
+		}
 	}
 	if !foundDetail {
 		t.Fatalf("verify_status schema missing `detail` property")
+	}
+	if !foundTriageOnly {
+		t.Fatalf("verify_reverify schema missing `triage_only` property")
 	}
 
 	// 2. Default verify_status (no detail arg) returns compact summary and omits full report.
@@ -147,8 +157,8 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 		t.Fatalf("unexpected severity counts: %+v", compactResp.CompactSummary.SeverityCounts)
 	}
 	joinedBlockers := strings.Join(compactResp.CompactSummary.BlockingSummaries, "\n")
-	if !strings.Contains(joinedBlockers, "F-001") || !strings.Contains(joinedBlockers, "Stage1:PARTIAL") {
-		t.Fatalf("expected HIGH finding and PARTIAL Stage1 item in blocking_summaries, got %v", compactResp.CompactSummary.BlockingSummaries)
+	if !strings.Contains(joinedBlockers, "F-001") || !strings.Contains(joinedBlockers, "minimal_fix: guard empty slice before indexing") || !strings.Contains(joinedBlockers, "Stage1:PARTIAL") {
+		t.Fatalf("expected HIGH finding with minimal_fix and PARTIAL Stage1 item in blocking_summaries, got %v", compactResp.CompactSummary.BlockingSummaries)
 	}
 	if compactResp.SessionPath == "" {
 		t.Fatalf("compact verify_status missing session_path")

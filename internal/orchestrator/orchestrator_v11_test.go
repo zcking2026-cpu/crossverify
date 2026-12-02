@@ -3407,3 +3407,165 @@ func TestV11CleanFilteredStagedFileRequiresStagedDiffInspectionAndPersistsVerifi
 		t.Fatalf("F-004: custom clean filter executed during audit!")
 	}
 }
+
+func TestV11TriageOnlyReverifyAndMinimalFixPropagation(t *testing.T) {
+	pb := prompts.NewBuilder("")
+	wait := 25
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "t@e.com")
+	runGit("config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Handle(xs []string) int {\n\treturn len(xs)\n}\n"), 0o600)
+	runGit("add", "app.go")
+	runGit("commit", "-m", "init")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Handle(xs []string) int {\n\treturn len(xs) + 1\n}\n"), 0o600)
+
+	var calls atomic.Int32
+	var sawTriagePrompt atomic.Bool
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "Plan-Alignment Round") && strings.Contains(string(body), "triage_only: true") {
+			sawTriagePrompt.Store(true)
+		}
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// Round 1: read app.go
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}}},
+				}}},
+			})
+		case 2:
+			// Round 1: FAIL with F-001 (minimal_fix) and disputed F-002
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"FAIL","summary":"Two issues found","derived_invariants":[{"id":"INV-1","description":"exact count","source_ref":"app.go:2"}],"stage1_plan_checks":[{"requirement":"exact len","status":"PARTIAL","evidence":"app.go:3"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"app.go:3","summary":"off-by-one","evidence":"returns len(xs)+1","counterexample_or_impact":"wrong count","minimal_fix":"Return len(xs) directly without +1."},{"id":"F-002","stage":3,"severity":"HIGH","status":"OPEN","location":"app.go:2","summary":"disputed edge case","evidence":"no mutex","counterexample_or_impact":"speculative race"}]}`,
+				}}},
+			})
+		case 3:
+			// Round 2 (triage_only=true): inspect app.go
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "t3", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}}},
+				}}},
+			})
+		case 4:
+			// Round 2 (triage_only=true): reviewer agrees to downgrade F-002 to LOW, confirms minimal_fix for F-001,
+			// and tries emitting PASS — gate MUST force FAIL and consume 0 substantive rounds!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"Aligned: downgrade F-002 to LOW per THREAT_MODEL; keep minimal fix for F-001.","derived_invariants":[{"id":"INV-1","description":"exact count","source_ref":"app.go:2"}],"stage1_plan_checks":[{"requirement":"exact len","status":"IMPLEMENTED","evidence":"app.go:3"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"app.go:3","summary":"off-by-one","evidence":"returns len(xs)+1","counterexample_or_impact":"wrong count","minimal_fix":"Change line 3 to return len(xs) and add 1 unit test."},{"id":"F-002","stage":3,"severity":"LOW","status":"OPEN","location":"app.go:2","summary":"disputed edge case downgraded per THREAT_MODEL","evidence":"stateless fn","counterexample_or_impact":"non-blocking"}]}`,
+				}}},
+			})
+		case 5:
+			// Round 3 (formal reverify, triage_only=false): inspect updated app.go
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{map[string]any{"id": "t5", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`}}},
+				}}},
+			})
+		default:
+			// Round 3: PASS
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"F-001 fixed cleanly","derived_invariants":[{"id":"INV-1","description":"exact count","source_ref":"app.go:2"}],"stage1_plan_checks":[{"requirement":"exact len","status":"IMPLEMENTED","evidence":"app.go:3"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"app.go:3","summary":"off-by-one","evidence":"returns len(xs)","counterexample_or_impact":""},{"id":"F-002","stage":3,"severity":"LOW","status":"OPEN","location":"app.go:2","summary":"downgraded non-blocking","evidence":"stateless","counterexample_or_impact":""}]}`,
+				}}},
+			})
+		}
+	}))
+	defer mock.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Defaults.MaxRounds = 2
+	cfg.Magpie.BaseURL = mock.URL + "/v1"
+	cfg.Models = []types.ModelConfig{{Alias: "m1", Family: "openai", Engine: "magpie-api", Model: "model-1", APIFormat: "openai_chat"}}
+	store, _ := session.NewStore(t.TempDir())
+	reg := engine.NewRegistry()
+	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
+	svc := New(cfg, store, reg, pb)
+
+	// Round 1: initial FAIL -> SubstantiveRound = 1
+	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      repo,
+		Objective:          "Verify Handle count",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        &wait,
+	}, "", nil)
+	if err != nil || r1.Verdict != types.VerdictFail || r1.SubstantiveRound != 1 {
+		t.Fatalf("Round 1 want FAIL with SubstantiveRound=1, got resp=%+v err=%v", r1, err)
+	}
+
+	// Compact status surfaces minimal_fix on blocking findings.
+	compact1, err := svc.GetStatusWithDetail(context.Background(), r1.AuditID, 0, "compact", nil)
+	if err != nil || compact1.CompactSummary == nil {
+		t.Fatalf("compact status failed: resp=%+v err=%v", compact1, err)
+	}
+	joined1 := strings.Join(compact1.CompactSummary.BlockingSummaries, "\n")
+	if !strings.Contains(joined1, "minimal_fix: Return len(xs) directly without +1.") {
+		t.Fatalf("compact blocking_summaries missing minimal_fix: %v", compact1.CompactSummary.BlockingSummaries)
+	}
+
+	// Round 2: triage_only=true -> MUST NOT consume substantive round, MUST NOT PASS, MUST preserve downgrade & minimal_fix!
+	rTriage, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:        r1.AuditID,
+		TriageOnly:     true,
+		AuthorResponse: "Proposing downgrade of F-002 per THREAT_MODEL and minimal fix for F-001",
+		WaitSeconds:    &wait,
+	}, nil)
+	if err != nil {
+		t.Fatalf("triage_only Reverify error: %v", err)
+	}
+	if !sawTriagePrompt.Load() {
+		t.Fatalf("expected reviewer prompt to include Triage & Plan-Alignment Round header")
+	}
+	if rTriage.Verdict != types.VerdictFail || !rTriage.TriageOnly {
+		t.Fatalf("triage_only must return FAIL with TriageOnly=true, got verdict=%q triage=%v", rTriage.Verdict, rTriage.TriageOnly)
+	}
+	if rTriage.Round != 2 || rTriage.SubstantiveRound != 1 {
+		t.Fatalf("triage_only must increment Round to 2 without consuming SubstantiveRound (want 1), got round=%d subst=%d", rTriage.Round, rTriage.SubstantiveRound)
+	}
+	if !strings.Contains(rTriage.NextAction, "triage_only=false") {
+		t.Fatalf("expected triage_only NextAction requiring formal verify_reverify, got %q", rTriage.NextAction)
+	}
+	if rTriage.Report == nil || len(rTriage.Report.Findings) != 2 ||
+		rTriage.Report.Findings[0].MinimalFix != "Change line 3 to return len(xs) and add 1 unit test." ||
+		rTriage.Report.Findings[1].Severity != types.SeverityLow {
+		t.Fatalf("triage_only failed to preserve aligned minimal_fix and downgrade: %+v", rTriage.Report)
+	}
+	sessMid, _ := store.Load(r1.AuditID)
+	if sessMid.LatestVerdict == types.VerdictPass || sessMid.VerifiedFileHashesTracked {
+		t.Fatalf("triage_only must never record PASS or unlock commit gate: verdict=%q tracked=%v", sessMid.LatestVerdict, sessMid.VerifiedFileHashesTracked)
+	}
+
+	// Round 3: implement minimal fix and call formal verify_reverify (triage_only=false) -> PASS (SubstantiveRound=2 == MaxRounds, still succeeds!)
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Handle(xs []string) int {\n\treturn len(xs)\n}\n"), 0o600)
+	rFinal, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		AuditID:            r1.AuditID,
+		TriageOnly:         false,
+		AuthorResponse:     "Implemented agreed minimal fix for F-001",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        &wait,
+	}, nil)
+	if err != nil || rFinal.Verdict != types.VerdictPass || rFinal.TriageOnly || rFinal.SubstantiveRound != 2 {
+		t.Fatalf("formal Round 3 want PASS with TriageOnly=false and SubstantiveRound=2, got resp=%+v err=%v", rFinal, err)
+	}
+}

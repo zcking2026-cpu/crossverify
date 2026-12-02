@@ -418,6 +418,9 @@ func printAuditResult(w io.Writer, resp *types.AuditResponse, asJSON bool) {
 					optTag = " opt=" + f.OptionID
 				}
 				fmt.Fprintf(w, "  - %s [%s %s%s] %s: %s\n", f.ID, f.Severity, f.Status, optTag, f.Location, f.Summary)
+				if mf := strings.TrimSpace(f.MinimalFix); mf != "" {
+					fmt.Fprintf(w, "      minimal_fix: %s\n", mf)
+				}
 			}
 		}
 	}
@@ -534,6 +537,7 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	fs.Var(&hostCmdJSONs, "host-cmd-json", "Host verification command output as JSON object/array or @file (repeatable; requires explicit exit_code)")
 	scope := fs.String("scope", "", "failing_only|all")
 	coldStart := fs.Bool("cold-start", false, "Fresh model context without prior transcript")
+	triageOnly := fs.Bool("triage-only", false, "Pre-code plan-alignment mode (no substantive round consumed; never grants PASS)")
 	effort := fs.String("effort", "", "Optional one-round reasoning_effort override (low|medium|high|xhigh|none)")
 	maxTurns := fs.Int("max-turns", 0, "Optional one-round max_turns override (0 inherits; explicit non-zero in [4, 40])")
 	asJSON := fs.Bool("json", false, "Output JSON")
@@ -580,6 +584,7 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		HostCommandOutputs: hostOutputs,
 		ReverifyScope:      types.ReverifyScope(*scope),
 		ColdStart:          *coldStart,
+		TriageOnly:         *triageOnly,
 		ReasoningEffort:    *effort,
 		MaxTurns:           *maxTurns,
 		WaitSeconds:        &wait,

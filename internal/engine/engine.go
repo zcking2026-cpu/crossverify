@@ -31,6 +31,7 @@ type RoundRequest struct {
 	PriorTranscript        []byte
 	PriorDialect           string
 	ColdStart              bool
+	TriageOnly             bool
 	MaxTurns               int
 	SoftContextBytes       int
 	HardContextBytes       int
