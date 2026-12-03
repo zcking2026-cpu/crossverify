@@ -1,0 +1,1056 @@
+package hook
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+)
+
+var gitPushLongOptions = []string{
+	"--all", "--no-all",
+	"--atomic", "--no-atomic",
+	"--branches", "--no-branches",
+	"--delete", "--no-delete",
+	"--dry-run", "--no-dry-run",
+	"--exec", "--no-exec",
+	"--follow-tags", "--no-follow-tags",
+	"--force", "--no-force",
+	"--force-if-includes", "--no-force-if-includes",
+	"--force-with-lease", "--no-force-with-lease",
+	"--ipv4",
+	"--ipv6",
+	"--mirror", "--no-mirror",
+	"--porcelain", "--no-porcelain",
+	"--progress", "--no-progress",
+	"--prune", "--no-prune",
+	"--push-option",
+	"--quiet", "--no-quiet",
+	"--receive-pack",
+	"--recurse-submodules", "--no-recurse-submodules",
+	"--repo",
+	"--set-upstream", "--no-set-upstream",
+	"--signed", "--no-signed",
+	"--tags", "--no-tags",
+	"--thin", "--no-thin",
+	"--verbose", "--no-verbose",
+	"--verify", "--no-verify",
+}
+
+func resolvePushLongOption(base string) (canonical string, ambiguous bool, matched bool) {
+	for _, opt := range gitPushLongOptions {
+		if base == opt {
+			return opt, false, true
+		}
+	}
+	if len(strings.TrimPrefix(base, "--")) < 2 {
+		return "", true, false
+	}
+	var matches []string
+	for _, opt := range gitPushLongOptions {
+		if strings.HasPrefix(opt, base) {
+			matches = append(matches, opt)
+		}
+	}
+	if len(matches) > 1 {
+		return "", true, false
+	}
+	if len(matches) == 1 {
+		return matches[0], false, true
+	}
+	return "", false, false
+}
+
+// parsePushSourceRefs extracts remote, explicit source refspecs, and push flags
+// (--all/--branches, --tags, --mirror, --delete/-d, --follow-tags and --no-* negations/abbreviations) from `git push` arguments.
+func parsePushSourceRefs(args []string) pushTargetSpec {
+	takesNext := func(canonical string) bool {
+		switch canonical {
+		case "-o", "--push-option", "--repo", "--receive-pack", "--exec":
+			return true
+		}
+		return false
+	}
+	acceptsEq := func(canonical string) bool {
+		if takesNext(canonical) {
+			return true
+		}
+		switch canonical {
+		case "--force-with-lease", "--signed", "--recurse-submodules":
+			return true
+		}
+		return false
+	}
+	var spec pushTargetSpec
+	repoFlagRemote := ""
+	var pos []string
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		tok := strings.Trim(args[i], `"'`)
+		if afterDash {
+			pos = append(pos, tok)
+			continue
+		}
+		if tok == "--" {
+			afterDash = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--") && len(tok) > 2 {
+			base := tok
+			eqVal := ""
+			hasEq := false
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				base = tok[:eq]
+				eqVal = tok[eq+1:]
+				hasEq = true
+			}
+			canonical, ambiguous, matched := resolvePushLongOption(base)
+			if ambiguous {
+				spec.invalidErr = fmt.Sprintf("CrossVerify push gate: ambiguous git push long option %q; failing closed.", tok)
+				return spec
+			}
+			if !matched {
+				spec.invalidErr = fmt.Sprintf("CrossVerify push gate: unrecognized git push long option %q; failing closed.", tok)
+				return spec
+			}
+			if hasEq && !acceptsEq(canonical) {
+				spec.invalidErr = fmt.Sprintf("CrossVerify push gate: unexpected value on git push option %q; failing closed.", tok)
+				return spec
+			}
+			if takesNext(canonical) {
+				if hasEq {
+					if canonical == "--repo" {
+						repoFlagRemote = eqVal
+					}
+					continue
+				}
+				if canonical == "--repo" && i+1 < len(args) {
+					repoFlagRemote = strings.Trim(args[i+1], `"'`)
+				}
+				i++
+				continue
+			}
+			switch canonical {
+			case "--all", "--branches":
+				spec.hasAll = true
+			case "--no-all", "--no-branches":
+				spec.hasAll = false
+			case "--tags":
+				spec.hasTags = true
+			case "--no-tags":
+				spec.hasTags = false
+			case "--mirror":
+				spec.hasMirror = true
+			case "--no-mirror":
+				spec.hasMirror = false
+			case "--delete":
+				spec.hasDelete = true
+			case "--no-delete":
+				spec.hasDelete = false
+			case "--follow-tags":
+				spec.followTags = 1
+			case "--no-follow-tags":
+				spec.followTags = -1
+			}
+			continue
+		}
+		if takesNext(tok) {
+			i++
+			continue
+		}
+		if tok == "-d" {
+			spec.hasDelete = true
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
+			flags := tok[1:]
+			takesFollowingArg := false
+			for idx, r := range flags {
+				if r == 'o' {
+					if idx == len(flags)-1 {
+						takesFollowingArg = true
+					}
+					break
+				}
+				if r == 'd' {
+					spec.hasDelete = true
+				}
+			}
+			if takesFollowingArg && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		pos = append(pos, tok)
+	}
+
+	if len(pos) >= 1 {
+		spec.remote = pos[0]
+	} else if repoFlagRemote != "" {
+		spec.remote = repoFlagRemote
+	}
+
+	if spec.hasDelete && (spec.hasAll || spec.hasMirror || spec.hasTags) {
+		spec.invalidErr = "CrossVerify push gate: invalid git push option combination (--delete with --all/--mirror/--tags); failing closed."
+		return spec
+	}
+	if (spec.hasAll || spec.hasMirror) && len(pos) >= 2 {
+		spec.invalidErr = "CrossVerify push gate: ambiguous git push combining --all/--mirror with explicit refspecs; failing closed."
+		return spec
+	}
+	if spec.hasDelete {
+		if len(pos) < 2 {
+			spec.invalidErr = "CrossVerify push gate: ambiguous git push --delete without explicit remote and refspec; failing closed."
+			return spec
+		}
+		spec.deleteOnly = true
+		return spec
+	}
+
+	if len(pos) >= 2 {
+		sawDeleteSpec := false
+		for _, rawSpec := range pos[1:] {
+			if strings.HasPrefix(rawSpec, "^") {
+				spec.invalidErr = "CrossVerify push gate: negative push refspecs are not supported; failing closed."
+				return spec
+			}
+			if strings.Count(rawSpec, ":") > 1 {
+				spec.invalidErr = "CrossVerify push gate: malformed push refspec; failing closed."
+				return spec
+			}
+			colon := strings.IndexByte(rawSpec, ':')
+			hasColon := colon >= 0
+			src := rawSpec
+			dst := ""
+			if hasColon {
+				src = rawSpec[:colon]
+				dst = rawSpec[colon+1:]
+			}
+			src = strings.TrimPrefix(src, "+")
+			if src == "" {
+				if hasColon && dst == "" {
+					spec.invalidErr = "CrossVerify push gate: matching push refspec ':' pushes all matching branches; failing closed."
+					return spec
+				}
+				if hasColon && dst != "" {
+					sawDeleteSpec = true
+					continue
+				}
+				spec.invalidErr = "CrossVerify push gate: malformed empty push refspec; failing closed."
+				return spec
+			}
+			spec.sourceRefs = append(spec.sourceRefs, src)
+		}
+		if len(spec.sourceRefs) == 0 && sawDeleteSpec && !spec.hasAll && !spec.hasTags && !spec.hasMirror {
+			spec.deleteOnly = true
+		}
+		return spec
+	}
+
+	if !spec.hasAll && !spec.hasTags && !spec.hasMirror {
+		spec.implicit = true
+	}
+	return spec
+}
+
+// parseMergeSourceRefs extracts source branch/commit refs from `git merge` arguments (F-002).
+func parseMergeSourceRefs(args []string) []string {
+	takesNext := func(f string) bool {
+		switch f {
+		case "-s", "--strategy", "-X", "--strategy-option", "-m", "-F", "--file", "--cleanup", "--into-name":
+			return true
+		}
+		return false
+	}
+	var refs []string
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		tok := strings.Trim(args[i], `"'`)
+		if afterDash {
+			refs = append(refs, tok)
+			continue
+		}
+		if tok == "--" {
+			afterDash = true
+			continue
+		}
+		if takesNext(tok) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		refs = append(refs, tok)
+	}
+	return refs
+}
+
+// hasPartialCommitArgs reports whether arguments following `git commit` narrow the commit
+// to a subset of paths (explicit pathspecs, --only/-o, --include/-i, or --pathspec-from-file) (F-001).
+func hasPartialCommitArgs(args []string) bool {
+	takesNextValue := func(flag string) bool {
+		switch flag {
+		case "-m", "--message", "-F", "--file", "-C", "--reuse-message",
+			"-c", "--reedit-message", "-t", "--template", "--author",
+			"--date", "--cleanup", "--fixup", "--squash", "--trailer":
+			return true
+		}
+		return false
+	}
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			return i+1 < len(args)
+		}
+		if tok == "-o" || tok == "--only" || tok == "-i" || tok == "--include" ||
+			tok == "--pathspec-from-file" || strings.HasPrefix(tok, "--pathspec-from-file=") {
+			return true
+		}
+		if takesNextValue(tok) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isIncludePathConfigKey(lowKey string) bool {
+	return lowKey == "include.path" || (strings.HasPrefix(lowKey, "includeif.") && strings.HasSuffix(lowKey, ".path"))
+}
+
+func isContextAffectingGitConfigKey(lowKey string) bool {
+	switch lowKey {
+	case "core.worktree", "core.bare", "core.filemode",
+		"core.ignorecase", "core.precomposeunicode", "core.symlinks",
+		"core.autocrlf", "core.eol", "core.safecrlf",
+		"core.excludesfile", "core.attributesfile",
+		"core.fsmonitor", "core.untrackedcache", "core.splitindex",
+		"core.hookspath", "core.quotepath", "core.repositoryformatversion":
+		return true
+	}
+	return strings.HasPrefix(lowKey, "extensions.")
+}
+
+func isBooleanContextGitConfigKey(lowKey string) bool {
+	switch lowKey {
+	case "core.bare", "core.filemode", "core.ignorecase", "core.precomposeunicode",
+		"core.symlinks", "core.fsmonitor", "core.untrackedcache", "core.splitindex", "core.quotepath":
+		return true
+	}
+	return false
+}
+
+func isTrackedGitConfigOverride(kv string) bool {
+	eq := strings.IndexByte(kv, '=')
+	if eq <= 0 {
+		return false
+	}
+	lowKey := strings.ToLower(strings.TrimSpace(kv[:eq]))
+	return isAllowedPushConfigOverride(kv) || isContextAffectingGitConfigKey(lowKey)
+}
+
+func normalizePushConfigOverride(raw string) (kv string, allowed bool, errMsg string) {
+	if eq := strings.IndexByte(raw, '='); eq >= 0 {
+		if eq == 0 {
+			return "", false, ""
+		}
+		if isTrackedGitConfigOverride(raw) {
+			return raw, true, ""
+		}
+		return "", false, ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	lowKey := strings.ToLower(trimmed)
+	if lowKey == "push.followtags" || (strings.HasPrefix(lowKey, "remote.") && strings.HasSuffix(lowKey, ".mirror")) || isBooleanContextGitConfigKey(lowKey) {
+		return trimmed + "=true", true, ""
+	}
+	if lowKey == "push.default" || lowKey == "remote.pushdefault" ||
+		isIncludePathConfigKey(lowKey) ||
+		isContextAffectingGitConfigKey(lowKey) ||
+		(strings.HasPrefix(lowKey, "remote.") && (strings.HasSuffix(lowKey, ".push") || strings.HasSuffix(lowKey, ".pushurl"))) ||
+		(strings.HasPrefix(lowKey, "branch.") && (strings.HasSuffix(lowKey, ".remote") || strings.HasSuffix(lowKey, ".pushremote"))) {
+		return "", false, fmt.Sprintf("CrossVerify gate: valueless `-c %s` override cannot be resolved unambiguously; failing closed.", trimmed)
+	}
+	return "", false, ""
+}
+
+func isAllowedPushConfigOverride(kv string) bool {
+	eq := strings.IndexByte(kv, '=')
+	if eq <= 0 {
+		return false
+	}
+	lowKey := strings.ToLower(strings.TrimSpace(kv[:eq]))
+	return strings.HasPrefix(lowKey, "push.") ||
+		strings.HasPrefix(lowKey, "remote.") ||
+		strings.HasPrefix(lowKey, "branch.") ||
+		isIncludePathConfigKey(lowKey)
+}
+
+func isMutatingGitSubcommand(subcmd string, args []string) bool {
+	switch strings.ToLower(subcmd) {
+	case "commit", "merge", "rebase", "reset", "cherry-pick", "revert", "am", "pull", "fetch", "update-ref":
+		return true
+	case "tag":
+		readOnly := false
+		mutating := false
+		pos := 0
+		takesVal := func(f string) bool {
+			switch f {
+			case "-m", "--message", "-F", "--file", "-u", "--local-user", "--cleanup",
+				"--sort", "--format", "--color", "--contains", "--no-contains",
+				"--merged", "--no-merged", "--points-at", "-n":
+				return true
+			}
+			return false
+		}
+		afterDash := false
+		for i := 0; i < len(args); i++ {
+			tok := strings.Trim(args[i], `"'`)
+			if afterDash {
+				pos++
+				continue
+			}
+			if tok == "--" {
+				afterDash = true
+				continue
+			}
+			switch tok {
+			case "-a", "--annotate", "-s", "--sign", "-f", "--force", "-d", "--delete",
+				"-m", "--message", "-F", "--file", "-u", "--local-user", "--create-reflog", "-e", "--edit":
+				mutating = true
+			case "-l", "--list", "-v", "--verify", "--contains", "--no-contains",
+				"--merged", "--no-merged", "--points-at":
+				readOnly = true
+			}
+			if takesVal(tok) {
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			pos++
+		}
+		if mutating {
+			return true
+		}
+		if readOnly {
+			return false
+		}
+		return pos > 0
+	case "branch":
+		readOnly := false
+		mutating := false
+		pos := 0
+		takesVal := func(f string) bool {
+			switch f {
+			case "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+				"--sort", "--format", "--color", "--abbrev", "-u", "--set-upstream-to":
+				return true
+			}
+			return false
+		}
+		afterDash := false
+		for i := 0; i < len(args); i++ {
+			tok := strings.Trim(args[i], `"'`)
+			if afterDash {
+				pos++
+				continue
+			}
+			if tok == "--" {
+				afterDash = true
+				continue
+			}
+			switch tok {
+			case "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy",
+				"-f", "--force", "-u", "--set-upstream-to", "--unset-upstream", "--edit-description",
+				"--create-reflog", "-t", "--track":
+				mutating = true
+			case "-l", "--list", "-a", "--all", "-r", "--remotes", "--show-current",
+				"--contains", "--no-contains", "--merged", "--no-merged", "--points-at":
+				readOnly = true
+			}
+			if takesVal(tok) {
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			pos++
+		}
+		if mutating {
+			return true
+		}
+		if readOnly {
+			return false
+		}
+		return pos > 0
+	default:
+		return false
+	}
+}
+
+func checkAliasConfigOverride(kv string) bool {
+	eq := strings.IndexByte(kv, '=')
+	key := kv
+	if eq >= 0 {
+		key = kv[:eq]
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "alias.")
+}
+
+func checkDynamicConfigOverrideToken(tok shellToken, kv string, dialect ShellDialect) string {
+	if !isTokenDynamic(tok, dialect) {
+		return ""
+	}
+	if eq := strings.IndexByte(kv, '='); eq >= 0 {
+		keyPart := kv[:eq]
+		lowKey := strings.ToLower(strings.TrimSpace(keyPart))
+		if valueHasDynamicExpansion(keyPart) ||
+			isContextAffectingGitConfigKey(lowKey) ||
+			isIncludePathConfigKey(lowKey) ||
+			strings.HasPrefix(lowKey, "push.") ||
+			strings.HasPrefix(lowKey, "remote.") ||
+			strings.HasPrefix(lowKey, "branch.") {
+			return fmt.Sprintf("CrossVerify gate: dynamic git -c override %q cannot be resolved statically; failing closed.", kv)
+		}
+		return ""
+	}
+	return fmt.Sprintf("CrossVerify gate: dynamic git -c override %q cannot be resolved statically; failing closed.", kv)
+}
+
+func hasContextConfigOverride(overrides []string) bool {
+	for _, ov := range overrides {
+		eq := strings.IndexByte(ov, '=')
+		if eq <= 0 {
+			continue
+		}
+		lowKey := strings.ToLower(strings.TrimSpace(ov[:eq]))
+		if isContextAffectingGitConfigKey(lowKey) || isIncludePathConfigKey(lowKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateGitInvocation(
+	tokens []shellToken,
+	i int,
+	curDir, segIndex, segGitDir, segWorkTree string,
+	sessionBranchHints map[string]branchHintState,
+	unknownBranchTainted *bool,
+	mutatedRepos map[string]bool,
+	unknownRepoMutated *bool,
+	repoKeyCache map[string]string,
+	segEnv map[string]trackedEnvValue,
+	segIgnoreEnv bool,
+	segDynGitErr string,
+	dialect ShellDialect,
+	autoCompat bool,
+	segOverrideToken string,
+	cmdDelayedExp bool,
+	sessionDynUnknownEnv bool,
+	unknownDirTainted bool,
+	prevSep string,
+	onBranchSwitch func(repoKey string, repoOK bool),
+) ParseResult {
+	caseInsensitive := runtime.GOOS == "windows" || dialect == DialectPowerShell || dialect == DialectCmd
+	failUnsupported := func(code DenialCode, msg string) ParseResult {
+		return ParseResult{
+			Status:          ParseUnsupported,
+			Dialect:         dialect,
+			UnsupportedCode: code,
+			UnsupportedErr:  msg,
+		}
+	}
+	segDir := curDir
+	var gitCSteps []string
+	explicitWorkTree := segWorkTree
+	explicitGitDir := segGitDir
+	var cfgOverrides []string
+	configEnvErr := segDynGitErr
+	if configEnvErr == "" {
+		configEnvErr = segEnvHasDynamicGitEnv(segEnv, caseInsensitive)
+	}
+	if configEnvErr == "" && sessionDynUnknownEnv {
+		configEnvErr = "CrossVerify gate: dynamic environment mutation cannot be resolved statically; failing closed."
+	}
+	if configEnvErr == "" && unknownDirTainted {
+		configEnvErr = "CrossVerify gate: working directory changed dynamically; failing closed."
+	}
+
+	var targets []commitTarget
+	for i < len(tokens) {
+		tok := tokens[i]
+		if tok.val == "-C" && i+1 < len(tokens) {
+			if isTokenDynamic(tokens[i+1], dialect) {
+				if configEnvErr == "" {
+					configEnvErr = "CrossVerify gate: dynamic git -C path cannot be verified statically; failing closed."
+				}
+			} else {
+				gitCSteps = append(gitCSteps, tokens[i+1].val)
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok.val, "-C") && len(tok.val) > 2 {
+			val := tok.val[2:]
+			if isTokenDynamic(tok, dialect) {
+				if configEnvErr == "" {
+					configEnvErr = "CrossVerify gate: dynamic git -C path cannot be verified statically; failing closed."
+				}
+			} else {
+				gitCSteps = append(gitCSteps, val)
+			}
+			i++
+			continue
+		}
+		if tok.val == "--work-tree" && i+1 < len(tokens) {
+			if isTokenDynamic(tokens[i+1], dialect) {
+				if configEnvErr == "" {
+					configEnvErr = "CrossVerify gate: dynamic --work-tree cannot be verified statically; failing closed."
+				}
+			} else {
+				explicitWorkTree = tokens[i+1].val
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok.val, "--work-tree=") {
+			if isTokenDynamic(tok, dialect) {
+				if configEnvErr == "" {
+					configEnvErr = "CrossVerify gate: dynamic --work-tree= cannot be verified statically; failing closed."
+				}
+			} else {
+				explicitWorkTree = tok.val[len("--work-tree="):]
+			}
+			i++
+			continue
+		}
+		if tok.val == "--git-dir" && i+1 < len(tokens) {
+			if isTokenDynamic(tokens[i+1], dialect) {
+				if configEnvErr == "" {
+					configEnvErr = "CrossVerify gate: dynamic --git-dir cannot be verified statically; failing closed."
+				}
+			} else {
+				explicitGitDir = tokens[i+1].val
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok.val, "--git-dir=") {
+			if isTokenDynamic(tok, dialect) {
+				if configEnvErr == "" {
+					configEnvErr = "CrossVerify gate: dynamic --git-dir= cannot be verified statically; failing closed."
+				}
+			} else {
+				explicitGitDir = tok.val[len("--git-dir="):]
+			}
+			i++
+			continue
+		}
+		if tok.val == "-c" && i+1 < len(tokens) {
+			kvTok := tokens[i+1]
+			kv := kvTok.val
+			if checkAliasConfigOverride(kv) {
+				return failUnsupported(DenialSyntaxDynamicAlias, fmt.Sprintf("git -c %q defines dynamic alias; failing closed", kv))
+			}
+			if dynErr := checkDynamicConfigOverrideToken(kvTok, kv, dialect); dynErr != "" {
+				if configEnvErr == "" {
+					configEnvErr = dynErr
+				}
+			} else {
+				ov, ok, cerr := normalizePushConfigOverride(kv)
+				if cerr != "" && configEnvErr == "" {
+					configEnvErr = cerr
+				} else if ok {
+					cfgOverrides = append(cfgOverrides, ov)
+				}
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok.val, "-c") && len(tok.val) > 2 {
+			kv := tok.val[2:]
+			if checkAliasConfigOverride(kv) {
+				return failUnsupported(DenialSyntaxDynamicAlias, fmt.Sprintf("git -c %q defines dynamic alias; failing closed", kv))
+			}
+			if dynErr := checkDynamicConfigOverrideToken(tok, kv, dialect); dynErr != "" {
+				if configEnvErr == "" {
+					configEnvErr = dynErr
+				}
+			} else {
+				ov, ok, cerr := normalizePushConfigOverride(kv)
+				if cerr != "" && configEnvErr == "" {
+					configEnvErr = cerr
+				} else if ok {
+					cfgOverrides = append(cfgOverrides, ov)
+				}
+			}
+			i++
+			continue
+		}
+		if tok.val == "--config-env" {
+			if i+1 >= len(tokens) {
+				if configEnvErr == "" {
+					configEnvErr = "CrossVerify gate: malformed --config-env option; failing closed."
+				}
+				i++
+				continue
+			}
+			spec := tokens[i+1].val
+			if checkAliasConfigOverride(spec) {
+				return failUnsupported(DenialSyntaxDynamicAlias, fmt.Sprintf("git --config-env %q defines dynamic alias; failing closed", spec))
+			}
+			ov, ok, cerr := resolveConfigEnvSpec(spec, segEnv, segIgnoreEnv, caseInsensitive)
+			if cerr != "" && configEnvErr == "" {
+				configEnvErr = cerr
+			} else if ok {
+				cfgOverrides = append(cfgOverrides, ov)
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok.val, "--config-env=") {
+			spec := tok.val[len("--config-env="):]
+			if checkAliasConfigOverride(spec) {
+				return failUnsupported(DenialSyntaxDynamicAlias, fmt.Sprintf("git --config-env=%q defines dynamic alias; failing closed", spec))
+			}
+			ov, ok, cerr := resolveConfigEnvSpec(spec, segEnv, segIgnoreEnv, caseInsensitive)
+			if cerr != "" && configEnvErr == "" {
+				configEnvErr = cerr
+			} else if ok {
+				cfgOverrides = append(cfgOverrides, ov)
+			}
+			i++
+			continue
+		}
+		if (tok.val == "--namespace" || tok.val == "--super-prefix") && i+1 < len(tokens) {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok.val, "-") {
+			i++
+			continue
+		}
+
+		// First positional token is the Git subcommand!
+		if isTokenDynamic(tok, dialect) ||
+			(cmdDelayedExp && hasBangVarPattern(tok.val)) ||
+			((dialect == DialectPowerShell || autoCompat) && strings.HasPrefix(tok.val, "@") && !tok.quoted) {
+			return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic git subcommand %q cannot be statically verified; failing closed", tok.val))
+		}
+		if segEnvHasAliasConfig(segEnv) {
+			return failUnsupported(DenialSyntaxDynamicAlias, "git alias override via GIT_CONFIG_* environment variable; failing closed")
+		}
+
+		getKeys := func() (string, bool, string, bool) {
+			return resolveRepoKeys(segDir, gitCSteps, explicitGitDir, explicitWorkTree, repoKeyCache)
+		}
+
+		subArgVals := tokenSliceValues(tokens[i+1:])
+
+		if strings.EqualFold(tok.val, "checkout") || strings.EqualFold(tok.val, "switch") {
+			if configEnvErr != "" || hasContextConfigOverride(cfgOverrides) {
+				*unknownBranchTainted = true
+				*unknownRepoMutated = true
+				clear(sessionBranchHints)
+				if onBranchSwitch != nil {
+					onBranchSwitch("", false)
+				}
+				break
+			}
+			repoKey, repoOK, mutKey, mutOK := getKeys()
+			isSwitch := strings.EqualFold(tok.val, "switch")
+			isCheckout := !isSwitch
+			sawDetach := false
+			sawCreate := false
+			sawDashDash := false
+			sawPathspecAfterDashDash := false
+			sawPathOnlyFlag := false
+			sawMergeFlag := false
+			sawPrevBranchRef := false
+			createBranch := ""
+			var positional []string
+			for j := i + 1; j < len(tokens); j++ {
+				arg := tokens[j].val
+				if arg == "--" {
+					sawDashDash = true
+					if j+1 < len(tokens) {
+						sawPathspecAfterDashDash = true
+					}
+					break
+				}
+				if arg == "-" {
+					sawPrevBranchRef = true
+					positional = append(positional, arg)
+					continue
+				}
+				if isCheckout && (arg == "-p" || arg == "--patch" || arg == "--ours" || arg == "--theirs" ||
+					arg == "--pathspec-from-file" || strings.HasPrefix(arg, "--pathspec-from-file=")) {
+					sawPathOnlyFlag = true
+					if arg == "--pathspec-from-file" && j+1 < len(tokens) {
+						j++
+					}
+					continue
+				}
+				if arg == "--merge" {
+					sawMergeFlag = true
+					continue
+				}
+				if arg == "--conflict" {
+					sawMergeFlag = true
+					if j+1 < len(tokens) {
+						j++
+					}
+					continue
+				}
+				if strings.HasPrefix(arg, "--conflict=") {
+					sawMergeFlag = true
+					continue
+				}
+				if isSwitch && arg == "--pathspec-from-file" {
+					sawPathOnlyFlag = true
+					if j+1 < len(tokens) {
+						j++
+					}
+					continue
+				}
+				if isSwitch && strings.HasPrefix(arg, "--pathspec-from-file=") {
+					sawPathOnlyFlag = true
+					continue
+				}
+				if arg == "--detach" {
+					sawDetach = true
+					continue
+				}
+				if arg == "--orphan" || (isSwitch && (arg == "--create" || arg == "--force-create")) {
+					sawCreate = true
+					if j+1 < len(tokens) {
+						createBranch = tokens[j+1].val
+						j++
+					}
+					continue
+				}
+				if strings.HasPrefix(arg, "--orphan=") {
+					sawCreate = true
+					createBranch = arg[len("--orphan="):]
+					continue
+				}
+				if isSwitch && strings.HasPrefix(arg, "--create=") {
+					sawCreate = true
+					createBranch = arg[len("--create="):]
+					continue
+				}
+				if isSwitch && strings.HasPrefix(arg, "--force-create=") {
+					sawCreate = true
+					createBranch = arg[len("--force-create="):]
+					continue
+				}
+				if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+					flags := arg[1:]
+					for k := 0; k < len(flags); k++ {
+						ch := flags[k]
+						if ch == 'm' {
+							sawMergeFlag = true
+							continue
+						}
+						if isCheckout {
+							if ch == 'p' {
+								sawPathOnlyFlag = true
+								continue
+							}
+							if ch == 'b' || ch == 'B' {
+								sawCreate = true
+								if rest := flags[k+1:]; rest != "" {
+									createBranch = rest
+								} else if j+1 < len(tokens) {
+									createBranch = tokens[j+1].val
+									j++
+								}
+								break
+							}
+						} else {
+							if ch == 'd' {
+								sawDetach = true
+								continue
+							}
+							if ch == 'c' || ch == 'C' {
+								sawCreate = true
+								if rest := flags[k+1:]; rest != "" {
+									createBranch = rest
+								} else if j+1 < len(tokens) {
+									createBranch = tokens[j+1].val
+									j++
+								}
+								break
+							}
+						}
+					}
+					continue
+				}
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+				positional = append(positional, arg)
+			}
+
+			isPurePathCheckout := isCheckout && !sawCreate && !sawDetach && (sawPathspecAfterDashDash || sawPathOnlyFlag || len(positional) >= 2)
+			canChangeHead := isSwitch || (isCheckout && !isPurePathCheckout)
+			if canChangeHead {
+				if mutOK {
+					mutatedRepos[mutKey] = true
+				} else {
+					*unknownRepoMutated = true
+				}
+			}
+			if !repoOK {
+				*unknownBranchTainted = true
+				clear(sessionBranchHints)
+				if onBranchSwitch != nil {
+					onBranchSwitch("", false)
+				}
+				break
+			}
+			if onBranchSwitch != nil && canChangeHead {
+				onBranchSwitch(repoKey, true)
+			}
+			if sawDetach {
+				sessionBranchHints[repoKey] = branchHintState{detached: true}
+				break
+			}
+
+			isBranchSwitch := false
+			candBranch := ""
+			if sawCreate {
+				candBranch = createBranch
+				isBranchSwitch = candBranch != "" && !sawDashDash && !sawPathOnlyFlag && len(positional) <= 1
+			} else if !sawDashDash && !sawPathOnlyFlag && len(positional) == 1 {
+				candBranch = positional[0]
+				isBranchSwitch = candBranch != ""
+			}
+
+			if candBranch == "-" || (isSwitch && sawPrevBranchRef && !sawCreate) || (sawMergeFlag && !isPurePathCheckout) || (sawDashDash && !sawPathspecAfterDashDash && !isPurePathCheckout) {
+				sessionBranchHints[repoKey] = branchHintState{detached: true}
+				break
+			}
+			if isBranchSwitch {
+				if prevSep == "||" {
+					prev, hasPrev := sessionBranchHints[repoKey]
+					if !hasPrev || prev.detached || prev.branch != candBranch {
+						sessionBranchHints[repoKey] = branchHintState{detached: true}
+						break
+					}
+				}
+				sessionBranchHints[repoKey] = branchHintState{
+					branch:           candBranch,
+					created:          sawCreate,
+					requiresAndChain: true,
+				}
+			} else if sawCreate {
+				sessionBranchHints[repoKey] = branchHintState{detached: true}
+			}
+			break
+		}
+		if strings.EqualFold(tok.val, "commit") || strings.EqualFold(tok.val, "push") || strings.EqualFold(tok.val, "merge") {
+			action := strings.ToLower(tok.val)
+			if action == "merge" {
+				isAbort := false
+				for _, a := range subArgVals {
+					if a == "--abort" || a == "--quit" {
+						isAbort = true
+						break
+					}
+				}
+				if isAbort {
+					break
+				}
+			}
+			repoKey, repoOK, mutKey, mutOK := getKeys()
+			gitCfgEnvOverrides, gitCfgEnvUnset, gitCfgEnvErr := extractGitConfigEnvState(segEnv, runtime.GOOS == "windows")
+			effectiveCfgErr := configEnvErr
+			if effectiveCfgErr == "" {
+				effectiveCfgErr = gitCfgEnvErr
+			}
+			var pSpec pushTargetSpec
+			var targetRefs []string
+			mutatedBeforePush := false
+			if action == "push" {
+				pSpec = parsePushSourceRefs(subArgVals)
+				if effectiveCfgErr != "" && pSpec.invalidErr == "" {
+					pSpec.invalidErr = effectiveCfgErr
+				}
+				targetRefs = pSpec.sourceRefs
+				repoTainted := *unknownRepoMutated || (mutOK && mutatedRepos[mutKey]) || (!mutOK && len(mutatedRepos) > 0)
+				if repoTainted && !pSpec.deleteOnly {
+					mutatedBeforePush = true
+				}
+			} else if action == "merge" {
+				targetRefs = parseMergeSourceRefs(subArgVals)
+			}
+			var hintState branchHintState
+			if repoOK {
+				var hasHint bool
+				hintState, hasHint = sessionBranchHints[repoKey]
+				if !hasHint && *unknownBranchTainted {
+					hintState.detached = true
+				}
+			} else if *unknownBranchTainted {
+				hintState.detached = true
+			}
+			targets = append(targets, commitTarget{
+				action:              action,
+				workDir:             segDir,
+				gitCSteps:           append([]string(nil), gitCSteps...),
+				gitDir:              explicitGitDir,
+				workTree:            explicitWorkTree,
+				indexFile:           segIndex,
+				branchHint:          hintState.branch,
+				branchHintCreated:   hintState.created,
+				branchHintDetached:  hintState.detached,
+				mutatedBeforePush:   mutatedBeforePush,
+				partialPathspecs:    action == "commit" && hasPartialCommitArgs(subArgVals),
+				overrideToken:       segOverrideToken,
+				targetRefs:          targetRefs,
+				pushSpec:            pSpec,
+				pushDeleteOnly:      pSpec.deleteOnly,
+				configOverrides:     cfgOverrides,
+				configEnvOverrides:  gitCfgEnvOverrides,
+				configEnvUnset:      gitCfgEnvUnset,
+				configEnvIgnoreProc: segIgnoreEnv,
+				configEnvErr:        effectiveCfgErr,
+			})
+			if action == "commit" || action == "merge" {
+				if mutOK {
+					mutatedRepos[mutKey] = true
+				} else {
+					*unknownRepoMutated = true
+				}
+			}
+			break
+		}
+		if isMutatingGitSubcommand(tok.val, subArgVals) {
+			_, _, mutKey, mutOK := getKeys()
+			if mutOK {
+				mutatedRepos[mutKey] = true
+			} else {
+				*unknownRepoMutated = true
+			}
+		}
+		break
+	}
+
+	if len(targets) > 0 {
+		return ParseResult{
+			Status:  ParseOKGated,
+			Dialect: dialect,
+			Targets: targets,
+		}
+	}
+	return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
+}

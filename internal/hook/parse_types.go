@@ -1,0 +1,269 @@
+package hook
+
+import "strings"
+
+type ShellDialect string
+
+const (
+	DialectAuto       ShellDialect = "auto"
+	DialectPOSIX      ShellDialect = "posix"
+	DialectPowerShell ShellDialect = "powershell"
+	DialectCmd        ShellDialect = "cmd"
+)
+
+type ParseContext struct {
+	BaseDir     string
+	HostDialect ShellDialect
+}
+
+type ParseStatus string
+
+const (
+	ParseOKNonGated  ParseStatus = "ok_non_gated"
+	ParseOKGated     ParseStatus = "ok_gated"
+	ParseUnsupported ParseStatus = "unsupported"
+)
+
+type DenialCode string
+
+const (
+	DenialNone                   DenialCode = ""
+	DenialSelfApprovalForbidden  DenialCode = "SELF_APPROVAL_FORBIDDEN"
+	DenialUnsupportedSyntax      DenialCode = "UNSUPPORTED_SYNTAX"
+	DenialSyntaxUnclosedQuote    DenialCode = "SYNTAX_UNCLOSED_QUOTE"
+	DenialSyntaxWrapperDepth     DenialCode = "SYNTAX_WRAPPER_DEPTH"
+	DenialSyntaxOpaqueExec       DenialCode = "SYNTAX_OPAQUE_EXEC"
+	DenialSyntaxDynamicExec      DenialCode = "SYNTAX_DYNAMIC_EXEC"
+	DenialSyntaxDynamicGitSubcmd DenialCode = "SYNTAX_DYNAMIC_GIT_SUBCMD"
+	DenialSyntaxDynamicAlias     DenialCode = "SYNTAX_DYNAMIC_ALIAS"
+	DenialSyntaxPipeToShell      DenialCode = "SYNTAX_PIPE_TO_SHELL"
+	DenialSyntaxDialectAmbiguity DenialCode = "SYNTAX_DIALECT_AMBIGUITY"
+	DenialChainedMutation        DenialCode = "CHAINED_MUTATION"
+
+	// PreToolUse payload validation denial codes
+	DenialPayloadUnreadable DenialCode = "PAYLOAD_UNREADABLE"
+	DenialPayloadTruncated  DenialCode = "PAYLOAD_TRUNCATED"
+	DenialMalformedPayload  DenialCode = "MALFORMED_PAYLOAD"
+
+	// Authorization / verification denial codes (Authorizer)
+	DenialUnsupportedAction      DenialCode = "UNSUPPORTED_ACTION"
+	DenialGitTargetError         DenialCode = "GIT_TARGET_ERROR"
+	DenialNoValidPass            DenialCode = "NO_VALID_PASS"
+	DenialGitUnavailablePass     DenialCode = "GIT_UNAVAILABLE_PASS"
+	DenialPartialCommit          DenialCode = "PARTIAL_COMMIT"
+	DenialIndexWorktreeDiverged  DenialCode = "INDEX_WORKTREE_DIVERGED"
+	DenialSnapshotMismatch       DenialCode = "SNAPSHOT_MISMATCH"
+	DenialFileDeleted            DenialCode = "FILE_DELETED"
+	DenialRenameUnreviewed       DenialCode = "RENAME_UNREVIEWED"
+	DenialReviewedChangeUnstaged DenialCode = "REVIEWED_CHANGE_UNSTAGED"
+	DenialReviewedChangeDropped  DenialCode = "REVIEWED_CHANGE_DROPPED"
+	DenialRefUnresolvable        DenialCode = "REF_UNRESOLVABLE"
+	DenialRefMismatch            DenialCode = "REF_MISMATCH"
+	DenialOverrideInvalid        DenialCode = "OVERRIDE_INVALID"
+	DenialOverrideExpired        DenialCode = "OVERRIDE_EXPIRED"
+	DenialOverrideRevoked        DenialCode = "OVERRIDE_REVOKED"
+	DenialOverrideActionMismatch DenialCode = "OVERRIDE_ACTION_MISMATCH"
+	DenialOverrideRepoMismatch   DenialCode = "OVERRIDE_REPO_MISMATCH"
+	DenialOverrideSnapshotStale  DenialCode = "OVERRIDE_SNAPSHOT_STALE"
+)
+
+type ParseResult struct {
+	Status          ParseStatus
+	Dialect         ShellDialect
+	ForbiddenCmd    string
+	Targets         []commitTarget
+	UnsupportedCode DenialCode
+	UnsupportedErr  string
+}
+
+const maxWrapperDepth = 6
+
+type pushTargetSpec struct {
+	remote     string
+	sourceRefs []string
+	hasAll     bool
+	hasTags    bool
+	hasMirror  bool
+	hasDelete  bool
+	followTags int // 0 = unset, 1 = --follow-tags, -1 = --no-follow-tags
+	deleteOnly bool
+	implicit   bool
+	invalidErr string
+}
+
+type commitTarget struct {
+	action              string // "commit" | "push" | "merge"
+	workDir             string
+	gitCSteps           []string
+	gitDir              string
+	workTree            string
+	indexFile           string
+	branchHint          string // set if an earlier segment in the same repo checked out a branch
+	branchHintCreated   bool   // true when created via -b/-B/-c/-C
+	branchHintDetached  bool   // true when an earlier segment detached HEAD via --detach / switch -d
+	mutatedBeforePush   bool   // true when an earlier ref-mutating command touched the repo before push
+	partialPathspecs    bool
+	overrideToken       string // CROSSVERIFY_OVERRIDE_TOKEN scoped to this specific command segment
+	targetRefs          []string
+	pushSpec            pushTargetSpec
+	pushDeleteOnly      bool              // F-001: true when push only deletes remote refs (no commit pushed)
+	configOverrides     []string          // -c / --config-env overrides passed to git
+	configEnvOverrides  map[string]string // shell-local GIT_CONFIG* overrides
+	configEnvUnset      map[string]bool   // shell-local GIT_CONFIG* unsets
+	configEnvIgnoreProc bool              // env -i cleared inherited GIT_CONFIG* vars
+	configEnvErr        string
+}
+
+type branchHintState struct {
+	branch           string
+	created          bool
+	detached         bool
+	requiresAndChain bool
+}
+
+type trackedEnvValue struct {
+	val     string
+	set     bool // false means explicitly unset
+	dynamic bool // true means value came from shell expansion
+}
+
+type shellEnvUpdate struct {
+	name            string // env var name (prefix stripped)
+	val             string
+	set             bool
+	dynamic         bool
+	dynamicUnknown  bool
+	caseInsensitive bool
+}
+
+type shellSegment struct {
+	text    string
+	prevSep string // separator immediately preceding this segment ("", "&&", "||", ";", "|", "&")
+	nextSep string // separator immediately following this segment ("", "&&", "||", ";", "|", "&")
+}
+
+type cmdSubst struct {
+	body       string
+	isBacktick bool
+}
+
+type shellToken struct {
+	val           string
+	raw           string
+	quoted        bool
+	hasExpand     bool
+	hasPctExpand  bool
+	hasCmdSub     bool
+	cmdSubs       []cmdSubst
+	isBlock       bool
+	isParenExpr   bool
+	hasInputRedir bool
+	commaElems    []shellToken
+}
+
+func (t shellToken) leadQuoted() bool {
+	if t.raw != "" {
+		return t.raw[0] == '"' || t.raw[0] == '\''
+	}
+	return t.quoted
+}
+
+// exeBaseName extracts the lowercased executable base name across BOTH '/' and '\'
+// separators regardless of runtime.GOOS.
+func exeBaseName(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"'`)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.ToLower(s)
+}
+
+func isWindowsDriveAbs(p string) bool {
+	if len(p) < 3 {
+		return false
+	}
+	c := p[0]
+	isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	return isAlpha && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
+func tokenSliceValues(toks []shellToken) []string {
+	out := make([]string, len(toks))
+	for i, t := range toks {
+		out[i] = t.val
+	}
+	return out
+}
+
+func stringInSlice(s string, list []string) bool {
+	for _, item := range list {
+		if s == item {
+			return true
+		}
+	}
+	return false
+}
+
+func isWordIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func containsWordFolded(haystack, word string, allowDashPrefix bool) bool {
+	start := 0
+	for {
+		idx := strings.Index(haystack[start:], word)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		leftOK := abs == 0 || (!isWordIdentByte(haystack[abs-1]) && (allowDashPrefix || haystack[abs-1] != '-'))
+		rightIdx := abs + len(word)
+		rightOK := rightIdx >= len(haystack) || !isWordIdentByte(haystack[rightIdx])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
+	}
+}
+
+func cloneBranchHints(src map[string]branchHintState) map[string]branchHintState {
+	dst := make(map[string]branchHintState, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func mapsEqual[K comparable, V comparable](a, b map[K]V) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		if bv, ok := b[k]; !ok || av != bv {
+			return false
+		}
+	}
+	return true
+}
+
+func branchHintsEqual(a, b map[string]branchHintState) bool {
+	return mapsEqual(a, b)
+}
+
+func boolMapsEqual(a, b map[string]bool) bool {
+	return mapsEqual(a, b)
+}
+
+const maxSubstDepth = 16
