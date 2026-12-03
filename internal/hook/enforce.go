@@ -220,12 +220,13 @@ func quoteJoinPreToolArgs(args []string, dialect ShellDialect) string {
 }
 
 func extractCommandFromMapStrict(m map[string]any) (cmd string, foundKey bool, errMsg string) {
-	return extractCommandFromMapStrictForDialect(m, DialectAuto)
+	cmd, foundKey, _, errMsg = extractCommandFromMapStrictForDialect(m, DialectAuto, true)
+	return cmd, foundKey, errMsg
 }
 
-func extractCommandFromMapStrictForDialect(m map[string]any, dialect ShellDialect) (cmd string, foundKey bool, errMsg string) {
+func extractCommandFromMapStrictForDialect(m map[string]any, dialect ShellDialect, rejectEmpty bool) (cmd string, foundKey bool, foundEmpty bool, errMsg string) {
 	if m == nil {
-		return "", false, ""
+		return "", false, false, ""
 	}
 	for _, key := range []string{"CommandLine", "command", "cmd"} {
 		v, ok := m[key]
@@ -234,43 +235,51 @@ func extractCommandFromMapStrictForDialect(m map[string]any, dialect ShellDialec
 		}
 		foundKey = true
 		if v == nil {
-			return "", true, fmt.Sprintf("command field %q must not be null", key)
+			return "", true, false, fmt.Sprintf("command field %q must not be null", key)
 		}
 		var candidate string
 		switch x := v.(type) {
 		case string:
-			if strings.TrimSpace(x) != "" {
-				candidate = x
+			if strings.TrimSpace(x) == "" {
+				foundEmpty = true
+				if rejectEmpty {
+					return "", true, true, fmt.Sprintf("command field %q must not be empty", key)
+				}
+				continue
 			}
+			candidate = x
 		case []any:
 			if len(x) == 0 {
-				return "", true, fmt.Sprintf("command field %q must not be an empty array", key)
+				return "", true, false, fmt.Sprintf("command field %q must not be an empty array", key)
 			}
 			elems := make([]string, 0, len(x))
 			for idx, item := range x {
 				s, okStr := item.(string)
 				if !okStr {
-					return "", true, fmt.Sprintf("command field %q element %d has unsupported type %T (expected string)", key, idx, item)
+					return "", true, false, fmt.Sprintf("command field %q element %d has unsupported type %T (expected string)", key, idx, item)
 				}
 				elems = append(elems, s)
 			}
 			if strings.TrimSpace(elems[0]) == "" {
-				return "", true, fmt.Sprintf("command field %q array has empty executable", key)
+				return "", true, false, fmt.Sprintf("command field %q array has empty executable", key)
 			}
 			candidate = quoteJoinPreToolArgs(elems, dialect)
 		default:
-			return "", true, fmt.Sprintf("command field %q has unsupported type %T (expected string or []string)", key, v)
+			return "", true, false, fmt.Sprintf("command field %q has unsupported type %T (expected string or []string)", key, v)
 		}
 		if candidate != "" {
 			if cmd != "" && strings.TrimSpace(cmd) != strings.TrimSpace(candidate) {
-				return "", true, fmt.Sprintf("conflicting command fields in hook payload (including %q)", key)
+				return "", true, foundEmpty, fmt.Sprintf("conflicting command fields in hook payload (including %q)", key)
 			}
 			if cmd == "" {
 				cmd = candidate
 			}
 		}
 	}
-	return cmd, foundKey, ""
+	if foundEmpty && cmd != "" {
+		return "", true, true, "conflicting empty and populated command fields in hook payload"
+	}
+	return cmd, foundKey, foundEmpty, ""
 }
 
 func hasAntigravityRawMarker(raw []byte) bool {
@@ -358,8 +367,13 @@ func parsePreToolInput(stdin io.Reader, format PreToolFormat) (payload preToolPa
 			fmt.Sprintf("CrossVerify PreToolUse gate [%s]: PreToolUse payload missing tool call fields; failing closed.", DenialMalformedPayload)
 	}
 
+	toolName := extractToolName(&payload)
+	hostDialect := hostDialectFromToolName(toolName)
+	rejectEmpty := isShellExecutionTool(toolName) || toolName == ""
+
 	var foundCmdKey bool
-	mergeCmd := func(c string, found bool, errMsg string) bool {
+	var foundEmptyKey bool
+	mergeCmd := func(c string, found bool, empty bool, errMsg string) bool {
 		if errMsg != "" {
 			denialCode = DenialMalformedPayload
 			denialReason = fmt.Sprintf("CrossVerify PreToolUse gate [%s]: %s; failing closed.", DenialMalformedPayload, errMsg)
@@ -367,6 +381,9 @@ func parsePreToolInput(stdin io.Reader, format PreToolFormat) (payload preToolPa
 		}
 		if found {
 			foundCmdKey = true
+		}
+		if empty {
+			foundEmptyKey = true
 		}
 		if c != "" {
 			if cmdLine != "" && strings.TrimSpace(cmdLine) != strings.TrimSpace(c) {
@@ -378,29 +395,31 @@ func parsePreToolInput(stdin io.Reader, format PreToolFormat) (payload preToolPa
 				cmdLine = c
 			}
 		}
+		if foundEmptyKey && cmdLine != "" {
+			denialCode = DenialMalformedPayload
+			denialReason = fmt.Sprintf("CrossVerify PreToolUse gate [%s]: conflicting empty and populated command fields in hook payload; failing closed.", DenialMalformedPayload)
+			return false
+		}
 		return true
 	}
 
-	toolName := extractToolName(&payload)
-	hostDialect := hostDialectFromToolName(toolName)
-
 	if payload.ToolCall != nil {
-		c, found, errMsg := extractCommandFromMapStrictForDialect(payload.ToolCall.Args, hostDialect)
-		if !mergeCmd(c, found, errMsg) {
+		c, found, empty, errMsg := extractCommandFromMapStrictForDialect(payload.ToolCall.Args, hostDialect, rejectEmpty)
+		if !mergeCmd(c, found, empty, errMsg) {
 			return preToolPayload{}, "", isAntigravity, denialCode, denialReason
 		}
 	}
 	if payload.ToolInput != nil {
-		c, found, errMsg := extractCommandFromMapStrictForDialect(payload.ToolInput, hostDialect)
-		if !mergeCmd(c, found, errMsg) {
+		c, found, empty, errMsg := extractCommandFromMapStrictForDialect(payload.ToolInput, hostDialect, rejectEmpty)
+		if !mergeCmd(c, found, empty, errMsg) {
 			return preToolPayload{}, "", isAntigravity, denialCode, denialReason
 		}
 	}
 	if payload.Arguments != nil {
 		switch a := payload.Arguments.(type) {
 		case map[string]any:
-			c, found, errMsg := extractCommandFromMapStrictForDialect(a, hostDialect)
-			if !mergeCmd(c, found, errMsg) {
+			c, found, empty, errMsg := extractCommandFromMapStrictForDialect(a, hostDialect, rejectEmpty)
+			if !mergeCmd(c, found, empty, errMsg) {
 				return preToolPayload{}, "", isAntigravity, denialCode, denialReason
 			}
 		case string:
@@ -411,8 +430,8 @@ func parsePreToolInput(stdin io.Reader, format PreToolFormat) (payload preToolPa
 					return preToolPayload{}, "", isAntigravity, DenialMalformedPayload,
 						fmt.Sprintf("CrossVerify PreToolUse gate [%s]: invalid JSON in hook arguments field (%v); failing closed.", DenialMalformedPayload, err)
 				}
-				c, found, errMsg := extractCommandFromMapStrictForDialect(argMap, hostDialect)
-				if !mergeCmd(c, found, errMsg) {
+				c, found, empty, errMsg := extractCommandFromMapStrictForDialect(argMap, hostDialect, rejectEmpty)
+				if !mergeCmd(c, found, empty, errMsg) {
 					return preToolPayload{}, "", isAntigravity, denialCode, denialReason
 				}
 			}

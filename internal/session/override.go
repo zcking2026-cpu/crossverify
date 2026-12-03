@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/pbkdf2"
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -37,7 +39,8 @@ var (
 	ErrOverrideRevoked      = errors.New("human override token has been revoked")
 	ErrOverrideAuthMismatch = errors.New("human override token does not match current override_auth.json")
 
-	validOverrideID = regexp.MustCompile(`^ovr_[0-9a-f]{16}$`)
+	validOverrideID      = regexp.MustCompile(`^ovr_[0-9a-f]{16}$`)
+	errPasswdUIDNotFound = errors.New("uid not found in passwd database")
 )
 
 func parseDarwinDSCacheDir(out string) (string, error) {
@@ -56,9 +59,13 @@ func parseDarwinDSCacheDir(out string) (string, error) {
 }
 
 func resolveDarwinHomeDir(uid int) (string, error) {
+	if uid < 0 {
+		return "", fmt.Errorf("invalid darwin uid %d", uid)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/dscacheutil", "-q", "user", "-a", "uid", strconv.Itoa(uid))
+	cmd.Env = []string{"LC_ALL=C"}
 	var outB, errB bytes.Buffer
 	cmd.Stdout = &outB
 	cmd.Stderr = &errB
@@ -68,24 +75,187 @@ func resolveDarwinHomeDir(uid int) (string, error) {
 	return parseDarwinDSCacheDir(outB.String())
 }
 
-func resolveOSHomeDir() (string, error) {
-	u, err := user.Current()
-	if err == nil && strings.TrimSpace(u.HomeDir) != "" {
-		return strings.TrimSpace(u.HomeDir), nil
+func parsePasswdHomeByUID(r io.Reader, uid int) (string, error) {
+	if uid < 0 {
+		return "", fmt.Errorf("invalid unix uid %d", uid)
 	}
-	if runtime.GOOS == "darwin" {
-		home, derr := resolveDarwinHomeDir(os.Getuid())
-		if derr == nil && strings.TrimSpace(home) != "" {
-			return strings.TrimSpace(home), nil
+	uidStr := strconv.Itoa(uid)
+	rd := bufio.NewReader(r)
+	for {
+		line, err := rd.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("read passwd database: %w", err)
 		}
-		if derr != nil {
-			return "", fmt.Errorf("resolve OS user home directory (user.Current: %v; dscacheutil: %w)", err, derr)
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && trimmed[0] != '#' && strings.Count(trimmed, ":") >= 6 {
+			parts := strings.SplitN(trimmed, ":", 7)
+			if len(parts) == 7 && parts[0] != "" && parts[0][0] != '+' && parts[0][0] != '-' && parts[2] == uidStr {
+				if _, uidErr := strconv.Atoi(parts[2]); uidErr == nil {
+					if _, gidErr := strconv.Atoi(parts[3]); gidErr == nil {
+						home := strings.TrimSpace(parts[5])
+						if home == "" || !strings.HasPrefix(home, "/") {
+							return "", fmt.Errorf("passwd entry for uid %d has invalid home directory %q", uid, parts[5])
+						}
+						return home, nil
+					}
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
 		}
 	}
+	return "", fmt.Errorf("%w: uid %d", errPasswdUIDNotFound, uid)
+}
+
+func lookupPasswdHomeByUID(passwdPath string, uid int) (string, error) {
+	if uid < 0 {
+		return "", fmt.Errorf("invalid unix uid %d", uid)
+	}
+	f, err := os.Open(passwdPath)
 	if err != nil {
-		return "", fmt.Errorf("resolve OS user home directory: %w", err)
+		return "", fmt.Errorf("open passwd file %s: %w", passwdPath, err)
 	}
-	return "", errors.New("resolved OS user home directory is empty")
+	defer f.Close()
+	return parsePasswdHomeByUID(f, uid)
+}
+
+func resolveUnixGetentHomeDir(uid int) (string, error) {
+	if uid < 0 {
+		return "", fmt.Errorf("invalid unix uid %d", uid)
+	}
+	var getentBin string
+	for _, candidate := range []string{"/usr/bin/getent", "/bin/getent"} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			getentBin = candidate
+			break
+		}
+	}
+	if getentBin == "" {
+		return "", errors.New("getent binary not found in /usr/bin or /bin")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, getentBin, "passwd", strconv.Itoa(uid))
+	cmd.Env = []string{"LC_ALL=C"}
+	var outB, errB bytes.Buffer
+	cmd.Stdout = &outB
+	cmd.Stderr = &errB
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("getent passwd %d failed: %w (%s)", uid, err, strings.TrimSpace(errB.String()))
+	}
+	return parsePasswdHomeByUID(bytes.NewReader(outB.Bytes()), uid)
+}
+
+// resolveUnixAccountHomeDirWith resolves a Unix account home directory directly from passwdPath
+// and optionally NSS via getentLookup when the UID is absent from passwdPath.
+// Never uses os/user.Current() or os/user.LookupId() (both fall back to $HOME/$USER under
+// CGO_ENABLED=0 or -tags osusergo when the effective UID is unmapped in /etc/passwd).
+func resolveUnixAccountHomeDirWith(passwdPath string, uid int, getentLookup func(int) (string, error)) (string, error) {
+	if uid < 0 {
+		return "", fmt.Errorf("invalid unix uid %d", uid)
+	}
+	home, err := lookupPasswdHomeByUID(passwdPath, uid)
+	if err == nil {
+		return home, nil
+	}
+	if (errors.Is(err, errPasswdUIDNotFound) || errors.Is(err, os.ErrNotExist)) && getentLookup != nil {
+		ghome, gerr := getentLookup(uid)
+		if gerr != nil {
+			return "", fmt.Errorf("resolve unix account home for uid %d (passwd: %v; getent: %w)", uid, err, gerr)
+		}
+		ghome = strings.TrimSpace(ghome)
+		if ghome == "" || !strings.HasPrefix(ghome, "/") {
+			return "", fmt.Errorf("getent returned invalid home directory %q for uid %d", ghome, uid)
+		}
+		return ghome, nil
+	}
+	return "", fmt.Errorf("resolve unix account home for uid %d: %w", uid, err)
+}
+
+func resolveUnixAccountHomeDir(uid int) (string, error) {
+	return resolveUnixAccountHomeDirWith("/etc/passwd", uid, resolveUnixGetentHomeDir)
+}
+
+func resolveWindowsHomeDir() (string, error) {
+	// On Windows, Go's os/user.Current() queries OpenCurrentProcessToken + GetUserProfileDirectoryW
+	// directly via Win32 even with CGO_ENABLED=0 and never reads HOME/USERPROFILE/APPDATA.
+	u, err := user.Current()
+	if err != nil {
+		return "", fmt.Errorf("resolve Windows OS user home directory: %w", err)
+	}
+	home := strings.TrimSpace(u.HomeDir)
+	if home == "" || !filepath.IsAbs(home) {
+		return "", fmt.Errorf("resolved Windows OS user home directory %q is empty or not absolute", home)
+	}
+	return home, nil
+}
+
+func isAbsPathForOS(goos, path string) bool {
+	if goos == runtime.GOOS {
+		return filepath.IsAbs(path)
+	}
+	if goos == "windows" {
+		if len(path) >= 3 && ((path[0] >= 'a' && path[0] <= 'z') || (path[0] >= 'A' && path[0] <= 'Z')) && path[1] == ':' && (path[2] == '\\' || path[2] == '/') {
+			return true
+		}
+		if strings.HasPrefix(path, `\\`) && len(path) > 2 && strings.Contains(path[2:], `\`) {
+			return true
+		}
+		return false
+	}
+	return strings.HasPrefix(path, "/")
+}
+
+func resolveOSHomeDirForPlatform(
+	goos string,
+	getUID func() int,
+	darwinHome func(int) (string, error),
+	windowsHome func() (string, error),
+	unixHome func(int) (string, error),
+) (string, error) {
+	switch goos {
+	case "darwin":
+		home, err := darwinHome(getUID())
+		if err != nil {
+			return "", fmt.Errorf("resolve OS user home directory: %w", err)
+		}
+		home = strings.TrimSpace(home)
+		if home == "" || !strings.HasPrefix(home, "/") {
+			return "", fmt.Errorf("resolved OS user home directory %q is empty or not absolute", home)
+		}
+		return home, nil
+	case "windows":
+		home, err := windowsHome()
+		if err != nil {
+			return "", fmt.Errorf("resolve OS user home directory: %w", err)
+		}
+		home = strings.TrimSpace(home)
+		if home == "" || !isAbsPathForOS(goos, home) {
+			return "", fmt.Errorf("resolved OS user home directory %q is empty or not absolute", home)
+		}
+		return home, nil
+	default:
+		home, err := unixHome(getUID())
+		if err != nil {
+			return "", fmt.Errorf("resolve OS user home directory: %w", err)
+		}
+		home = strings.TrimSpace(home)
+		if home == "" || !strings.HasPrefix(home, "/") {
+			return "", fmt.Errorf("resolved OS user home directory %q is empty or not absolute", home)
+		}
+		return home, nil
+	}
+}
+
+func resolveOSHomeDir() (string, error) {
+	return resolveOSHomeDirForPlatform(
+		runtime.GOOS,
+		os.Getuid,
+		resolveDarwinHomeDir,
+		resolveWindowsHomeDir,
+		resolveUnixAccountHomeDir,
+	)
 }
 
 // DefaultOverrideAuthPath returns the environment-independent OS-homed path for override_auth.json.

@@ -521,6 +521,266 @@ func TestRunHardenedGitDiscoveryPreservesSymlinkParentTraversal(t *testing.T) {
 	}
 }
 
+func TestSnapshotConfigBaselineEnvPolicy(t *testing.T) {
+	unsetEnv := func(key string) {
+		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
+	}
+	hasExact := func(env []string, entry string) bool {
+		for _, kv := range env {
+			if kv == entry {
+				return true
+			}
+		}
+		return false
+	}
+	hasPrefixCI := func(env []string, prefix string) bool {
+		upPrefix := strings.ToUpper(prefix)
+		for _, kv := range env {
+			if strings.HasPrefix(strings.ToUpper(kv), upPrefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("strips_arbitrary_overrides_and_sets_pager_and_git_dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(tmp, "custom-global.cfg"))
+		t.Setenv("GIT_CONFIG_SYSTEM", filepath.Join(tmp, "custom-system.cfg"))
+		t.Setenv("GIT_CONFIG_PARAMETERS", "'core.autocrlf=false'")
+		t.Setenv("GIT_CONFIG_COUNT", "1")
+		t.Setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
+		t.Setenv("GIT_CONFIG_VALUE_0", "false")
+		t.Setenv("GIT_PAGER", "less")
+		t.Setenv("GIT_DIR", filepath.Join(tmp, "evil-gitdir"))
+		unsetEnv("GIT_CONFIG_NOSYSTEM")
+
+		// sanitizedGitBaseEnv must also strip GIT_CONFIG_KEY_* / GIT_CONFIG_VALUE_*.
+		base := sanitizedGitBaseEnv()
+		for _, blocked := range []string{"GIT_CONFIG_KEY_0=", "GIT_CONFIG_VALUE_0="} {
+			if hasPrefixCI(base, blocked) {
+				t.Fatalf("sanitizedGitBaseEnv must strip %s, got %v", blocked, base)
+			}
+		}
+
+		env := SnapshotConfigBaselineEnv("/repo/.git")
+		for _, forbidden := range []string{
+			"GIT_CONFIG_GLOBAL=",
+			"GIT_CONFIG_SYSTEM=",
+			"GIT_CONFIG_NOSYSTEM=",
+			"GIT_CONFIG_PARAMETERS=",
+			"GIT_CONFIG_COUNT=",
+			"GIT_CONFIG_KEY_0=",
+			"GIT_CONFIG_VALUE_0=",
+		} {
+			if hasPrefixCI(env, forbidden) {
+				t.Fatalf("SnapshotConfigBaselineEnv must not include %s, got %v", forbidden, env)
+			}
+		}
+		if !hasExact(env, "GIT_PAGER=cat") || hasExact(env, "GIT_PAGER=less") {
+			t.Fatalf("SnapshotConfigBaselineEnv must enforce GIT_PAGER=cat, got %v", env)
+		}
+		if !hasExact(env, "GIT_DIR=/repo/.git") || hasExact(env, "GIT_DIR="+filepath.Join(tmp, "evil-gitdir")) {
+			t.Fatalf("SnapshotConfigBaselineEnv must include explicit GIT_DIR=/repo/.git only, got %v", env)
+		}
+
+		noDirEnv := SnapshotConfigBaselineEnv("")
+		if hasPrefixCI(noDirEnv, "GIT_DIR=") {
+			t.Fatalf("SnapshotConfigBaselineEnv(\"\") must omit GIT_DIR, got %v", noDirEnv)
+		}
+	})
+
+	t.Run("preserves_safe_ambient_suppression", func(t *testing.T) {
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+		t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+
+		env := SnapshotConfigBaselineEnv("")
+		if !hasExact(env, "GIT_CONFIG_NOSYSTEM=1") {
+			t.Fatalf("expected GIT_CONFIG_NOSYSTEM=1 to be preserved, got %v", env)
+		}
+		if !hasExact(env, "GIT_CONFIG_SYSTEM="+os.DevNull) {
+			t.Fatalf("expected GIT_CONFIG_SYSTEM=%s to be preserved, got %v", os.DevNull, env)
+		}
+		if !hasExact(env, "GIT_CONFIG_GLOBAL="+os.DevNull) {
+			t.Fatalf("expected GIT_CONFIG_GLOBAL=%s to be preserved, got %v", os.DevNull, env)
+		}
+		if !hasExact(env, "GIT_PAGER=cat") {
+			t.Fatalf("expected GIT_PAGER=cat, got %v", env)
+		}
+		if hasPrefixCI(env, "GIT_DIR=") {
+			t.Fatalf("expected GIT_DIR to be omitted when empty, got %v", env)
+		}
+	})
+
+	t.Run("normalizes_devnull_aliases", func(t *testing.T) {
+		unsetEnv("GIT_CONFIG_NOSYSTEM")
+		t.Setenv("GIT_CONFIG_SYSTEM", " /dev/null ")
+		t.Setenv("GIT_CONFIG_GLOBAL", " /dev/null ")
+
+		env := SnapshotConfigBaselineEnv("")
+		if !hasExact(env, "GIT_CONFIG_SYSTEM="+os.DevNull) {
+			t.Fatalf("expected /dev/null alias to normalize to %s, got %v", os.DevNull, env)
+		}
+		if !hasExact(env, "GIT_CONFIG_GLOBAL="+os.DevNull) {
+			t.Fatalf("expected /dev/null alias to normalize to %s, got %v", os.DevNull, env)
+		}
+
+		if runtime.GOOS == "windows" {
+			t.Setenv("GIT_CONFIG_SYSTEM", " nul ")
+			t.Setenv("GIT_CONFIG_GLOBAL", " NUL ")
+			winEnv := SnapshotConfigBaselineEnv("")
+			if !hasExact(winEnv, "GIT_CONFIG_SYSTEM="+os.DevNull) {
+				t.Fatalf("expected NUL alias on Windows to normalize to %s, got %v", os.DevNull, winEnv)
+			}
+			if !hasExact(winEnv, "GIT_CONFIG_GLOBAL="+os.DevNull) {
+				t.Fatalf("expected NUL alias on Windows to normalize to %s, got %v", os.DevNull, winEnv)
+			}
+		}
+	})
+}
+
+func TestPrepareIsolatedGitEnvHonorsSuppressionAndStripsOverrides(t *testing.T) {
+	unsetEnv := func(key string) {
+		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
+	}
+	unsetEnv("GIT_CONFIG")
+	unsetEnv("GIT_CONFIG_GLOBAL")
+	unsetEnv("GIT_CONFIG_SYSTEM")
+	unsetEnv("GIT_CONFIG_NOSYSTEM")
+	unsetEnv("GIT_CONFIG_PARAMETERS")
+	unsetEnv("GIT_CONFIG_COUNT")
+	unsetEnv("GIT_CONFIG_KEY_0")
+	unsetEnv("GIT_CONFIG_VALUE_0")
+
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", repo, "init", "-b", "main").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, string(out))
+	}
+
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeHome, ".gitconfig"), []byte("[core]\n\teol = lf\n"), 0o600); err != nil {
+		t.Fatalf("write .gitconfig: %v", err)
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
+
+	evilCfg := filepath.Join(tmp, "evil.cfg")
+	if err := os.WriteFile(evilCfg, []byte("[core]\n\tsafecrlf = warn\n"), 0o600); err != nil {
+		t.Fatalf("write evil.cfg: %v", err)
+	}
+
+	sb, err := New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("New sandbox: %v", err)
+	}
+
+	readShadowConfig := func() string {
+		t.Helper()
+		env, cleanup, errOut, code, err := sb.prepareIsolatedGitEnv(context.Background(), GitRunOptions{})
+		if err != nil || code != 0 {
+			t.Fatalf("prepareIsolatedGitEnv failed: code=%d err=%v stderr=%s", code, err, errOut)
+		}
+		defer cleanup()
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "GIT_DIR=") {
+				data, rerr := os.ReadFile(filepath.Join(strings.TrimPrefix(kv, "GIT_DIR="), "config"))
+				if rerr != nil {
+					t.Fatalf("read shadow/config: %v", rerr)
+				}
+				return string(data)
+			}
+		}
+		t.Fatalf("GIT_DIR missing from prepareIsolatedGitEnv output")
+		return ""
+	}
+
+	// 1. Default global config is read, while GIT_CONFIG_KEY_*/VALUE_*/COUNT/PARAMETERS are stripped.
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "core.longpaths")
+	t.Setenv("GIT_CONFIG_VALUE_0", "true")
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.precomposeunicode=false'")
+	cfgDefault := readShadowConfig()
+	if !strings.Contains(cfgDefault, "eol = \"lf\"") {
+		t.Fatalf("expected global .gitconfig eol=\"lf\" in shadow/config, got:\n%s", cfgDefault)
+	}
+	if strings.Contains(cfgDefault, "longpaths") || strings.Contains(cfgDefault, "precomposeunicode") {
+		t.Fatalf("expected GIT_CONFIG_KEY_*/PARAMETERS overrides stripped from shadow/config, got:\n%s", cfgDefault)
+	}
+	unsetEnv("GIT_CONFIG_COUNT")
+	unsetEnv("GIT_CONFIG_KEY_0")
+	unsetEnv("GIT_CONFIG_VALUE_0")
+	unsetEnv("GIT_CONFIG_PARAMETERS")
+
+	// 2. Non-devnull GIT_CONFIG_GLOBAL is stripped.
+	t.Setenv("GIT_CONFIG_GLOBAL", evilCfg)
+	cfgNonDevNull := readShadowConfig()
+	if strings.Contains(cfgNonDevNull, "safecrlf") {
+		t.Fatalf("expected non-devnull GIT_CONFIG_GLOBAL to be stripped from shadow/config, got:\n%s", cfgNonDevNull)
+	}
+
+	// 3. Ambient GIT_CONFIG_GLOBAL=os.DevNull is honored.
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	cfgGlobalSuppressed := readShadowConfig()
+	if strings.Contains(cfgGlobalSuppressed, "eol =") {
+		t.Fatalf("expected ambient GIT_CONFIG_GLOBAL=%s to suppress global config in shadow/config, got:\n%s", os.DevNull, cfgGlobalSuppressed)
+	}
+	unsetEnv("GIT_CONFIG_GLOBAL")
+
+	// 4. Ambient GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_SYSTEM=os.DevNull are honored when system config has allowlisted keys.
+	localCfgRaw, _ := os.ReadFile(filepath.Join(repo, ".git", "config"))
+	localCfgLow := strings.ToLower(string(localCfgRaw))
+	sysCmd := exec.Command("git", "config", "--system", "--list", "-z")
+	sysOut, sysErr := sysCmd.Output()
+	if sysErr == nil {
+		var sysAllowKey string
+		for _, rec := range strings.Split(string(sysOut), "\x00") {
+			if rec == "" {
+				continue
+			}
+			k := strings.ToLower(strings.SplitN(rec, "\n", 2)[0])
+			if k == "core.repositoryformatversion" || !allowedShadowGitConfigKeys[k] {
+				continue
+			}
+			dot := strings.IndexByte(k, '.')
+			subKey := k[dot+1:]
+			if !strings.Contains(localCfgLow, subKey) {
+				sysAllowKey = subKey
+				break
+			}
+		}
+		if sysAllowKey != "" {
+			cfgWithSys := readShadowConfig()
+			if !strings.Contains(strings.ToLower(cfgWithSys), sysAllowKey) {
+				t.Fatalf("expected system config key %q in baseline shadow/config, got:\n%s", sysAllowKey, cfgWithSys)
+			}
+
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			cfgNoSys := readShadowConfig()
+			if strings.Contains(strings.ToLower(cfgNoSys), sysAllowKey) {
+				t.Fatalf("expected GIT_CONFIG_NOSYSTEM=1 to suppress system key %q in shadow/config, got:\n%s", sysAllowKey, cfgNoSys)
+			}
+			unsetEnv("GIT_CONFIG_NOSYSTEM")
+
+			t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+			cfgDevNullSys := readShadowConfig()
+			if strings.Contains(strings.ToLower(cfgDevNullSys), sysAllowKey) {
+				t.Fatalf("expected GIT_CONFIG_SYSTEM=%s to suppress system key %q in shadow/config, got:\n%s", os.DevNull, sysAllowKey, cfgDevNullSys)
+			}
+		}
+	}
+}
+
 func utf8Valid(s string) bool {
 	for i := 0; i < len(s); {
 		r := []rune(s[i:])[0]

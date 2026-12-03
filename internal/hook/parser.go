@@ -3656,6 +3656,172 @@ func resolveDirStep(base, step string) string {
 	return vol + trimmedRest + string(os.PathSeparator) + step
 }
 
+func resolveLogicalDirStep(base, step string) string {
+	if step == "" {
+		return base
+	}
+	if filepath.IsAbs(step) || isWindowsDriveAbs(step) {
+		return filepath.Clean(step)
+	}
+	if base != "" {
+		return filepath.Clean(resolveDirStep(base, step))
+	}
+	return filepath.Clean(step)
+}
+
+func resolvePhysicalDirStep(base, step string) string {
+	phys := resolveDirStep(base, step)
+	if phys == "" {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(phys); err == nil && strings.TrimSpace(real) != "" {
+		return real
+	}
+	return phys
+}
+
+type cdResolveMode int
+
+const (
+	cdModeDefault cdResolveMode = iota
+	cdModeLogical
+	cdModePhysical
+)
+
+func isPOSIXCDShortFlags(tv string) bool {
+	if len(tv) < 2 || tv[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(tv); i++ {
+		switch tv[i] {
+		case 'L', 'P', 'e':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func parsePOSIXSetPhysicalCD(tokens []shellToken, curPhys, curUnknown bool) (bool, bool) {
+	phys := curPhys
+	unknown := curUnknown
+	for k := 1; k < len(tokens); k++ {
+		tok := tokens[k]
+		if isTokenDynamic(tok, DialectPOSIX) {
+			return phys, true
+		}
+		tv := tok.val
+		if tv == "--" || tv == "-" {
+			break
+		}
+		isMinus := strings.HasPrefix(tv, "-") && len(tv) > 1
+		isPlus := strings.HasPrefix(tv, "+") && len(tv) > 1
+		if !isMinus && !isPlus {
+			break
+		}
+		for idx := 1; idx < len(tv); idx++ {
+			switch tv[idx] {
+			case 'P':
+				phys = isMinus
+				unknown = false
+			case 'o':
+				var opt string
+				var optDyn bool
+				if idx+1 < len(tv) {
+					opt = tv[idx+1:]
+					optDyn = valueHasDynamicExpansion(opt)
+					idx = len(tv)
+				} else if k+1 < len(tokens) {
+					k++
+					opt = tokens[k].val
+					optDyn = isTokenDynamic(tokens[k], DialectPOSIX)
+				}
+				if optDyn {
+					unknown = true
+				} else if opt == "physical" {
+					phys = isMinus
+					unknown = false
+				}
+			}
+		}
+	}
+	return phys, unknown
+}
+
+func parseCDFlagsAndTarget(tokens []shellToken, dialect ShellDialect, autoCompat bool) (mode cdResolveMode, targetTok *shellToken, tainted bool) {
+	afterDashDash := false
+	firstLow := ""
+	if len(tokens) > 0 {
+		firstLow = strings.ToLower(tokens[0].val)
+	}
+	isPSCmd := firstLow == "set-location" || firstLow == "sl" || firstLow == "push-location"
+	isPushd := firstLow == "pushd" || firstLow == "push-location"
+
+	for k := 1; k < len(tokens); k++ {
+		tok := tokens[k]
+		tv := tok.val
+		if !afterDashDash {
+			if tv == "--" {
+				afterDashDash = true
+				continue
+			}
+			if isTokenDynamic(tok, dialect) {
+				return mode, nil, true
+			}
+			if dialect == DialectCmd && !tok.quoted && strings.EqualFold(tv, "/d") {
+				continue
+			}
+			if tv == "-" {
+				return mode, nil, true
+			}
+			if isPushd && strings.HasPrefix(tv, "+") && len(tv) > 1 {
+				return mode, nil, true
+			}
+			if strings.HasPrefix(tv, "-") && len(tv) > 1 {
+				low := strings.ToLower(tv)
+				if isPSCmd || dialect == DialectPowerShell {
+					if low == "-path" || low == "-literalpath" || low == "-passthru" {
+						continue
+					}
+					if strings.HasPrefix(low, "-path:") || strings.HasPrefix(low, "-literalpath:") {
+						colonIdx := strings.IndexByte(tv, ':')
+						val := tv[colonIdx+1:]
+						if strings.TrimSpace(val) == "" || valueHasDynamicExpansion(val) {
+							return mode, nil, true
+						}
+						t := shellToken{val: val, raw: val, hasExpand: valueHasDynamicExpansion(val)}
+						return mode, &t, false
+					}
+				}
+				if !isPSCmd && (dialect == DialectPOSIX || autoCompat) && isPOSIXCDShortFlags(tv) {
+					for idx := 1; idx < len(tv); idx++ {
+						switch tv[idx] {
+						case 'L':
+							mode = cdModeLogical
+						case 'P':
+							mode = cdModePhysical
+						case 'e':
+						}
+					}
+					continue
+				}
+				return mode, nil, true
+			}
+		}
+		if isTokenDynamic(tok, dialect) {
+			return mode, nil, true
+		}
+		if !tok.quoted && (tv == "~" || strings.HasPrefix(tv, "~/") || strings.HasPrefix(tv, `~\`)) {
+			return mode, nil, true
+		}
+		return mode, &tokens[k], false
+	}
+	if dialect == DialectCmd && !isPushd {
+		return mode, nil, false
+	}
+	return mode, nil, true
+}
+
 func isEnvAssignKey(key string) bool {
 	if hasPowerShellEnvPrefix(key) {
 		key = stripEnvPrefix(key)
@@ -4589,9 +4755,31 @@ func isExplicitWrapperNativeSyntax(cmdLine string, targetDialect ShellDialect) b
 	return false
 }
 
+func sameExistingDir(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	ia, errA := os.Stat(a)
+	if errA != nil || !ia.IsDir() {
+		return false
+	}
+	ib, errB := os.Stat(b)
+	if errB != nil || !ib.IsDir() {
+		return false
+	}
+	return os.SameFile(ia, ib)
+}
+
+func sameTargetWorkDir(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return sameExistingDir(a, b)
+}
+
 func sameTargetCore(a, b commitTarget) bool {
 	if a.action != b.action ||
-		a.workDir != b.workDir ||
+		!sameTargetWorkDir(a.workDir, b.workDir) ||
 		a.gitDir != b.gitDir ||
 		a.workTree != b.workTree ||
 		a.indexFile != b.indexFile ||
@@ -4881,6 +5069,7 @@ func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect,
 		strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN")),
 		0,
 		0,
+		false,
 		false,
 		false,
 		false,
@@ -5617,20 +5806,30 @@ func parseCommandRecursive(
 	inheritedPipedInto bool,
 	inheritedInputRedir bool,
 	cmdDelayedExp bool,
+	initPosixPhysicalCD bool,
 ) ParseResult {
+	type dirStackEntry struct {
+		dir     string
+		tainted bool
+	}
 	type shellFrame struct {
-		dir               string
-		indexVal          string
-		gitDir            string
-		workTree          string
-		envOverrides      map[string]trackedEnvValue
-		ignoreProcEnv     bool
-		overrideToken     string
-		dynUnknownEnv     bool
-		unknownDirTainted bool
+		dir                    string
+		indexVal               string
+		gitDir                 string
+		workTree               string
+		envOverrides           map[string]trackedEnvValue
+		ignoreProcEnv          bool
+		overrideToken          string
+		dynUnknownEnv          bool
+		unknownDirTainted      bool
+		posixPhysicalCD        bool
+		posixPhysicalCDUnknown bool
+		dirStack               []dirStackEntry
 	}
 	curDir := baseDir
 	unknownDirTainted := false
+	posixPhysicalCD := initPosixPhysicalCD
+	posixPhysicalCDUnknown := false
 	sessionIndex := initIndex
 	sessionGitDir := initGitDir
 	sessionWorkTree := initWorkTree
@@ -5653,7 +5852,7 @@ func parseCommandRecursive(
 	sessionIgnoreEnv := initIgnoreEnv
 	sessionOverrideToken := initOverrideToken
 	sessionDynUnknownEnv := false
-	var dirStack []string
+	var dirStack []dirStackEntry
 	var subshellStack []shellFrame
 	var targets []commitTarget
 
@@ -5704,15 +5903,18 @@ func parseCommandRecursive(
 			}
 			if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
 				subshellStack = append(subshellStack, shellFrame{
-					dir:               curDir,
-					indexVal:          sessionIndex,
-					gitDir:            sessionGitDir,
-					workTree:          sessionWorkTree,
-					envOverrides:      copyEnvMap(sessionEnv),
-					ignoreProcEnv:     sessionIgnoreEnv,
-					overrideToken:     sessionOverrideToken,
-					dynUnknownEnv:     sessionDynUnknownEnv,
-					unknownDirTainted: unknownDirTainted,
+					dir:                    curDir,
+					indexVal:               sessionIndex,
+					gitDir:                 sessionGitDir,
+					workTree:               sessionWorkTree,
+					envOverrides:           copyEnvMap(sessionEnv),
+					ignoreProcEnv:          sessionIgnoreEnv,
+					overrideToken:          sessionOverrideToken,
+					dynUnknownEnv:          sessionDynUnknownEnv,
+					unknownDirTainted:      unknownDirTainted,
+					posixPhysicalCD:        posixPhysicalCD,
+					posixPhysicalCDUnknown: posixPhysicalCDUnknown,
+					dirStack:               append([]dirStackEntry(nil), dirStack...),
 				})
 				workSeg = strings.TrimSpace(workSeg[1:])
 				continue
@@ -5743,6 +5945,9 @@ func parseCommandRecursive(
 				sessionOverrideToken = top.overrideToken
 				sessionDynUnknownEnv = top.dynUnknownEnv
 				unknownDirTainted = top.unknownDirTainted
+				posixPhysicalCD = top.posixPhysicalCD
+				posixPhysicalCDUnknown = top.posixPhysicalCDUnknown
+				dirStack = top.dirStack
 			}
 		}
 		if dialect == DialectCmd {
@@ -5792,6 +5997,7 @@ func parseCommandRecursive(
 						false,
 						false,
 						false,
+						posixPhysicalCD && !posixPhysicalCDUnknown,
 					)
 					if subRes.ForbiddenCmd != "" {
 						return &subRes, nil
@@ -5885,6 +6091,7 @@ func parseCommandRecursive(
 						false,
 						false,
 						false,
+						false,
 					)
 					if subRes.ForbiddenCmd != "" || subRes.Status == ParseUnsupported {
 						return subRes
@@ -5913,52 +6120,42 @@ func parseCommandRecursive(
 		}
 
 		firstLow := strings.ToLower(tokens[0].val)
-		if !tokens[0].quoted && (firstLow == "cd" || firstLow == "set-location" || firstLow == "sl" || firstLow == "chdir") {
-			for k := 1; k < len(tokens); k++ {
-				tv := tokens[k].val
-				if tv == "--" || strings.EqualFold(tv, "-path") || strings.EqualFold(tv, "-literalpath") || tv == "-L" || tv == "-P" {
-					continue
-				}
-				if strings.HasPrefix(tv, "-") {
-					continue
-				}
-				if isTokenDynamic(tokens[k], dialect) {
-					unknownDirTainted = true
-				} else {
-					curDir = resolveDirStep(curDir, tv)
-					unknownDirTainted = false
-				}
-				break
-			}
+		if dialect == DialectPOSIX && !tokens[0].quoted && firstLow == "set" {
+			posixPhysicalCD, posixPhysicalCDUnknown = parsePOSIXSetPhysicalCD(tokens, posixPhysicalCD, posixPhysicalCDUnknown)
 			popSubshells()
 			continue
 		}
-		if !tokens[0].quoted && (firstLow == "pushd" || firstLow == "push-location") {
-			for k := 1; k < len(tokens); k++ {
-				tv := tokens[k].val
-				if tv == "--" || strings.EqualFold(tv, "-path") || strings.EqualFold(tv, "-literalpath") {
-					continue
-				}
-				if strings.HasPrefix(tv, "-") {
-					continue
-				}
-				dirStack = append(dirStack, curDir)
-				if isTokenDynamic(tokens[k], dialect) {
-					unknownDirTainted = true
+		isCDCmd := !tokens[0].quoted && (firstLow == "cd" || firstLow == "set-location" || firstLow == "sl" || firstLow == "chdir")
+		isPushdCmd := !tokens[0].quoted && (firstLow == "pushd" || firstLow == "push-location")
+		if isCDCmd || isPushdCmd {
+			if isPushdCmd {
+				dirStack = append(dirStack, dirStackEntry{dir: curDir, tainted: unknownDirTainted})
+			}
+			mode, targetTok, tainted := parseCDFlagsAndTarget(tokens, dialect, autoCompat)
+			isPSDirBuiltin := firstLow == "set-location" || firstLow == "sl" || firstLow == "push-location" ||
+				dialect == DialectPowerShell || dialect == DialectCmd
+			if !isPSDirBuiltin && mode == cdModeDefault && posixPhysicalCDUnknown {
+				unknownDirTainted = true
+			} else if tainted {
+				unknownDirTainted = true
+			} else if targetTok != nil {
+				usePhysical := isPSDirBuiltin || mode == cdModePhysical || (mode == cdModeDefault && posixPhysicalCD)
+				if usePhysical {
+					curDir = resolvePhysicalDirStep(curDir, targetTok.val)
 				} else {
-					curDir = resolveDirStep(curDir, tv)
-					unknownDirTainted = false
+					curDir = resolveLogicalDirStep(curDir, targetTok.val)
 				}
-				break
+				unknownDirTainted = false
 			}
 			popSubshells()
 			continue
 		}
 		if !tokens[0].quoted && (firstLow == "popd" || firstLow == "pop-location") {
 			if len(dirStack) > 0 {
-				curDir = dirStack[len(dirStack)-1]
+				top := dirStack[len(dirStack)-1]
 				dirStack = dirStack[:len(dirStack)-1]
-				unknownDirTainted = false
+				curDir = top.dir
+				unknownDirTainted = top.tainted
 			}
 			popSubshells()
 			continue
@@ -6222,6 +6419,7 @@ func evaluateCommandTokens(
 				passPipe,
 				passInputRedir,
 				w.childCmdDelayed,
+				false,
 			)
 			if vRes.ForbiddenCmd != "" {
 				return vRes

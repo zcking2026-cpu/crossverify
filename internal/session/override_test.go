@@ -17,11 +17,25 @@ import (
 func TestDefaultOverrideAuthPathIgnoresAllEnvOverrides(t *testing.T) {
 	decoy := t.TempDir()
 	t.Setenv("HOME", decoy)
+	t.Setenv("USER", "attacker")
+	t.Setenv("LOGNAME", "attacker")
+	t.Setenv("USERNAME", "attacker")
 	t.Setenv("XDG_CONFIG_HOME", decoy)
 	t.Setenv("APPDATA", decoy)
 	t.Setenv("USERPROFILE", decoy)
 	t.Setenv("CROSSVERIFY_CONFIG_DIR", decoy)
 	t.Setenv("CROSSVERIFY_OVERRIDE_AUTH", filepath.Join(decoy, "override_auth.json"))
+
+	homeDir, err := resolveOSHomeDir()
+	if err != nil {
+		t.Fatalf("resolveOSHomeDir failed: %v", err)
+	}
+	if strings.Contains(strings.ToLower(homeDir), strings.ToLower(decoy)) {
+		t.Fatalf("resolveOSHomeDir MUST ignore env vars, got %q (decoy=%q)", homeDir, decoy)
+	}
+	if !filepath.IsAbs(homeDir) {
+		t.Fatalf("resolveOSHomeDir must return absolute path, got %q", homeDir)
+	}
 
 	got, err := DefaultOverrideAuthPath()
 	if err != nil {
@@ -46,6 +60,279 @@ func TestDefaultOverrideAuthPathIgnoresAllEnvOverrides(t *testing.T) {
 		if !strings.HasSuffix(got, wantSuffix) {
 			t.Fatalf("Unix DefaultOverrideAuthPath = %q, want suffix %q", got, wantSuffix)
 		}
+	}
+}
+
+func TestParseAndLookupPasswdHomeByUID(t *testing.T) {
+	attackerDir := t.TempDir()
+	t.Setenv("HOME", attackerDir)
+	t.Setenv("USER", "attacker")
+
+	longGecos := strings.Repeat("x", 70*1024)
+	passwdContent := strings.Join([]string{
+		"# comment line",
+		"",
+		"   ",
+		"+::::::",
+		"-ghost:x:1000:1000::/home/ghost:/bin/sh",
+		":x:1000:1000::/home/emptyname:/bin/sh",
+		"badcols:x:1000:1000::/home/badcols",
+		"baduid:x:notanint:1000::/home/baduid:/bin/sh",
+		"badgid:x:1000:notanint::/home/badgid:/bin/sh",
+		"root:x:0:0:root:/root:/bin/bash",
+		"alice:x:1000:1000:Alice Smith,Room 1:/home/alice:/bin/bash",
+		"bob:x:2000:2000:Bob:/home/bob:",
+		"spaced:x:2001:2001:Spaced:/home/bob smith:/bin/sh",
+		"longline:x:2002:2002:" + longGecos + ":/home/longuser:/bin/sh",
+		"relhome:x:3000:3000:Rel:relative/home:/bin/sh",
+		"emptyhome:x:3001:3001:Empty::/bin/sh",
+		"blankhome:x:3002:3002:Blank:   :/bin/sh",
+	}, "\n") // intentionally no trailing newline on final line
+
+	passwdPath := filepath.Join(t.TempDir(), "passwd")
+	if err := os.WriteFile(passwdPath, []byte(passwdContent), 0o600); err != nil {
+		t.Fatalf("write passwd fixture: %v", err)
+	}
+
+	validCases := []struct {
+		uid  int
+		want string
+	}{
+		{0, "/root"},
+		{1000, "/home/alice"},
+		{2000, "/home/bob"},
+		{2001, "/home/bob smith"},
+		{2002, "/home/longuser"},
+	}
+	for _, tc := range validCases {
+		got, err := lookupPasswdHomeByUID(passwdPath, tc.uid)
+		if err != nil {
+			t.Fatalf("lookupPasswdHomeByUID(%d) unexpected error: %v", tc.uid, err)
+		}
+		if got != tc.want {
+			t.Fatalf("lookupPasswdHomeByUID(%d) = %q, want %q", tc.uid, got, tc.want)
+		}
+	}
+
+	// Relative/empty/blank home directories in passwd must fail closed (and NOT be treated as not-found).
+	for _, badUID := range []int{3000, 3001, 3002} {
+		got, err := lookupPasswdHomeByUID(passwdPath, badUID)
+		if err == nil {
+			t.Fatalf("lookupPasswdHomeByUID(%d) expected error, got %q", badUID, got)
+		}
+		if errors.Is(err, errPasswdUIDNotFound) {
+			t.Fatalf("lookupPasswdHomeByUID(%d) invalid home should not return errPasswdUIDNotFound: %v", badUID, err)
+		}
+		if got == attackerDir {
+			t.Fatalf("lookupPasswdHomeByUID(%d) leaked attacker HOME %q", badUID, got)
+		}
+	}
+
+	// Unmapped UID returns errPasswdUIDNotFound and never falls back to $HOME.
+	if got, err := lookupPasswdHomeByUID(passwdPath, 999999999); !errors.Is(err, errPasswdUIDNotFound) || got != "" {
+		t.Fatalf("lookupPasswdHomeByUID(999999999) = (%q, %v), want errPasswdUIDNotFound", got, err)
+	}
+
+	// Negative UID fails closed.
+	if got, err := lookupPasswdHomeByUID(passwdPath, -1); err == nil || got != "" {
+		t.Fatalf("lookupPasswdHomeByUID(-1) = (%q, %v), want error", got, err)
+	}
+}
+
+func TestResolveUnixAccountHomeDirUnmappedUIDFailsClosed(t *testing.T) {
+	attackerDir := t.TempDir()
+	t.Setenv("HOME", attackerDir)
+	t.Setenv("USER", "attacker")
+
+	// Real unmapped UID lookup must fail closed and never return attacker HOME/USER.
+	got, err := resolveUnixAccountHomeDir(999999999)
+	if err == nil {
+		t.Fatalf("resolveUnixAccountHomeDir(999999999) MUST fail closed, got %q", got)
+	}
+	if strings.Contains(strings.ToLower(got), strings.ToLower(attackerDir)) {
+		t.Fatalf("resolveUnixAccountHomeDir(999999999) leaked attacker HOME %q", got)
+	}
+
+	// On real Unix (non-Windows, non-Darwin), current UID lookup must also ignore attacker HOME/USER.
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		curHome, curErr := resolveUnixAccountHomeDir(os.Getuid())
+		if curErr != nil {
+			t.Fatalf("resolveUnixAccountHomeDir(os.Getuid()=%d) failed: %v", os.Getuid(), curErr)
+		}
+		if !strings.HasPrefix(curHome, "/") {
+			t.Fatalf("resolveUnixAccountHomeDir(os.Getuid()) = %q, want absolute Unix path", curHome)
+		}
+		if strings.Contains(curHome, attackerDir) {
+			t.Fatalf("resolveUnixAccountHomeDir(os.Getuid()) MUST ignore HOME env, got %q", curHome)
+		}
+	}
+
+	// Exercise passwd + NSS getent fallback semantics cleanly across all OSes.
+	passwdPath := filepath.Join(t.TempDir(), "passwd")
+	if err := os.WriteFile(passwdPath, []byte("alice:x:1000:1000::/home/alice:/bin/sh\nbad:x:3000:3000::relative:/bin/sh\n"), 0o600); err != nil {
+		t.Fatalf("write passwd: %v", err)
+	}
+
+	// Present in passwd -> returns passwd home without invoking getent.
+	getentCalled := false
+	home, err := resolveUnixAccountHomeDirWith(passwdPath, 1000, func(int) (string, error) {
+		getentCalled = true
+		return "/home/from-getent", nil
+	})
+	if err != nil || home != "/home/alice" || getentCalled {
+		t.Fatalf("passwd hit got (%q, %v, getentCalled=%v), want (/home/alice, nil, false)", home, err, getentCalled)
+	}
+
+	// Present in passwd with invalid/relative home -> fails closed WITHOUT invoking getent.
+	getentCalled = false
+	if home, err := resolveUnixAccountHomeDirWith(passwdPath, 3000, func(int) (string, error) {
+		getentCalled = true
+		return "/home/override", nil
+	}); err == nil || home != "" || getentCalled {
+		t.Fatalf("invalid passwd home got (%q, %v, getentCalled=%v), want error without getent", home, err, getentCalled)
+	}
+
+	// Absent in passwd, present in NSS getent -> returns NSS home (ignoring $HOME).
+	getentCalled = false
+	home, err = resolveUnixAccountHomeDirWith(passwdPath, 50001, func(uid int) (string, error) {
+		getentCalled = true
+		if uid != 50001 {
+			t.Fatalf("unexpected uid %d", uid)
+		}
+		return "/home/ldapuser", nil
+	})
+	if err != nil || home != "/home/ldapuser" || !getentCalled {
+		t.Fatalf("getent hit got (%q, %v, getentCalled=%v), want (/home/ldapuser, nil, true)", home, err, getentCalled)
+	}
+
+	// Absent in passwd AND getent returns relative/empty or error -> fails closed, never returns $HOME.
+	for _, badGetent := range []func(int) (string, error){
+		func(int) (string, error) { return "", errors.New("exit status 2") },
+		func(int) (string, error) { return "relative/nss", nil },
+		func(int) (string, error) { return "   ", nil },
+	} {
+		home, err := resolveUnixAccountHomeDirWith(passwdPath, 999999999, badGetent)
+		if err == nil || home != "" {
+			t.Fatalf("unmapped passwd+getent expected failure, got (%q, %v)", home, err)
+		}
+	}
+}
+
+func TestResolveOSHomeDirForPlatformDispatchesWithoutEnvFallback(t *testing.T) {
+	attackerDir := t.TempDir()
+	t.Setenv("HOME", attackerDir)
+	t.Setenv("USER", "attacker")
+	t.Setenv("USERPROFILE", attackerDir)
+	t.Setenv("APPDATA", attackerDir)
+
+	failIfCalled := func(name string) {
+		t.Helper()
+		t.Fatalf("%s resolver must not be called for this platform", name)
+	}
+
+	// Darwin: must call ONLY darwinHome (never user.Current / windowsHome / unixHome), fail closed on error or invalid path.
+	t.Run("darwin", func(t *testing.T) {
+		var gotUID int
+		home, err := resolveOSHomeDirForPlatform(
+			"darwin",
+			func() int { return 501 },
+			func(uid int) (string, error) { gotUID = uid; return "/Users/alice", nil },
+			func() (string, error) { failIfCalled("windows"); return "", nil },
+			func(int) (string, error) { failIfCalled("unix"); return "", nil },
+		)
+		if err != nil || home != "/Users/alice" || gotUID != 501 {
+			t.Fatalf("darwin valid got (%q, %v, uid=%d)", home, err, gotUID)
+		}
+		for _, bad := range []struct {
+			val string
+			err error
+		}{
+			{"", errors.New("dscacheutil failed")},
+			{"", nil},
+			{"Users/relative", nil},
+		} {
+			got, err := resolveOSHomeDirForPlatform(
+				"darwin",
+				func() int { return 501 },
+				func(int) (string, error) { return bad.val, bad.err },
+				func() (string, error) { failIfCalled("windows"); return "", nil },
+				func(int) (string, error) { failIfCalled("unix"); return "", nil },
+			)
+			if err == nil || got != "" {
+				t.Fatalf("darwin invalid (%q, %v) must fail closed, got (%q, %v)", bad.val, bad.err, got, err)
+			}
+		}
+	})
+
+	// Windows: must call ONLY windowsHome, validate absolute Windows path, fail closed on error or invalid path.
+	t.Run("windows", func(t *testing.T) {
+		for _, validWinHome := range []string{`C:\Users\alice`, `\\fileserver\profiles\alice`} {
+			home, err := resolveOSHomeDirForPlatform(
+				"windows",
+				func() int { failIfCalled("getUID"); return -1 },
+				func(int) (string, error) { failIfCalled("darwin"); return "", nil },
+				func() (string, error) { return validWinHome, nil },
+				func(int) (string, error) { failIfCalled("unix"); return "", nil },
+			)
+			if err != nil || home != validWinHome {
+				t.Fatalf("windows valid %q got (%q, %v)", validWinHome, home, err)
+			}
+		}
+		for _, bad := range []struct {
+			val string
+			err error
+		}{
+			{"", errors.New("token error")},
+			{"   ", nil},
+			{`Users\relative`, nil},
+		} {
+			got, err := resolveOSHomeDirForPlatform(
+				"windows",
+				func() int { failIfCalled("getUID"); return -1 },
+				func(int) (string, error) { failIfCalled("darwin"); return "", nil },
+				func() (string, error) { return bad.val, bad.err },
+				func(int) (string, error) { failIfCalled("unix"); return "", nil },
+			)
+			if err == nil || got != "" {
+				t.Fatalf("windows invalid (%q, %v) must fail closed, got (%q, %v)", bad.val, bad.err, got, err)
+			}
+		}
+	})
+
+	// Linux & other Unix: must call ONLY unixHome(uid), fail closed on error or invalid path.
+	for _, goos := range []string{"linux", "freebsd", "plan9"} {
+		t.Run(goos, func(t *testing.T) {
+			var gotUID int
+			home, err := resolveOSHomeDirForPlatform(
+				goos,
+				func() int { return 1000 },
+				func(int) (string, error) { failIfCalled("darwin"); return "", nil },
+				func() (string, error) { failIfCalled("windows"); return "", nil },
+				func(uid int) (string, error) { gotUID = uid; return "/home/alice", nil },
+			)
+			if err != nil || home != "/home/alice" || gotUID != 1000 {
+				t.Fatalf("%s valid got (%q, %v, uid=%d)", goos, home, err, gotUID)
+			}
+			for _, bad := range []struct {
+				val string
+				err error
+			}{
+				{"", errors.New("unmapped uid")},
+				{"", nil},
+				{"home/relative", nil},
+			} {
+				got, err := resolveOSHomeDirForPlatform(
+					goos,
+					func() int { return 999999999 },
+					func(int) (string, error) { failIfCalled("darwin"); return "", nil },
+					func() (string, error) { failIfCalled("windows"); return "", nil },
+					func(int) (string, error) { return bad.val, bad.err },
+				)
+				if err == nil || got != "" {
+					t.Fatalf("%s invalid (%q, %v) must fail closed, got (%q, %v)", goos, bad.val, bad.err, got, err)
+				}
+			}
+		})
 	}
 }
 

@@ -2092,7 +2092,10 @@ func TestHookCmdAtEchoSuppressionCannotHidePushOrApprove(t *testing.T) {
 func TestHookHomeAndXdgConfigEnvPropagation(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", "")
 	_ = os.Unsetenv("GIT_CONFIG_GLOBAL")
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", "")
+	_ = os.Unsetenv("GIT_CONFIG_SYSTEM")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "")
+	_ = os.Unsetenv("GIT_CONFIG_NOSYSTEM")
 	if runtime.GOOS == "windows" {
 		t.Setenv("USERPROFILE", t.TempDir())
 	}
@@ -4079,7 +4082,10 @@ func TestHookWindowsHomeDriveHomePathForwarding(t *testing.T) {
 
 	t.Setenv("GIT_CONFIG_GLOBAL", "")
 	_ = os.Unsetenv("GIT_CONFIG_GLOBAL")
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", "")
+	_ = os.Unsetenv("GIT_CONFIG_SYSTEM")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "")
+	_ = os.Unsetenv("GIT_CONFIG_NOSYSTEM")
 	t.Setenv("HOME", "")
 	_ = os.Unsetenv("HOME")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -4722,16 +4728,49 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 		if got := resolveDirStep(`/repoA`, `/other/../sub`); got != `/other/../sub` {
 			t.Fatalf("resolveDirStep POSIX abs step = %q, want %q", got, `/other/../sub`)
 		}
+		if got := resolveLogicalDirStep(`/repoA/linkToBSub/`, `..`); got != `/repoA` {
+			t.Fatalf("resolveLogicalDirStep POSIX trailing slash = %q, want %q", got, `/repoA`)
+		}
+		if got := resolveLogicalDirStep(`/repoA/linkToBSub`, `../sub`); got != `/repoA/sub` {
+			t.Fatalf("resolveLogicalDirStep POSIX rel = %q, want %q", got, `/repoA/sub`)
+		}
+		if got := resolveLogicalDirStep(`/repoA`, `/other/../sub`); got != `/other/sub` {
+			t.Fatalf("resolveLogicalDirStep POSIX abs = %q, want %q", got, `/other/sub`)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if got := resolveLogicalDirStep(`C:\repoA\linkToBSub\`, `..`); got != `C:\repoA` {
+			t.Fatalf("resolveLogicalDirStep Windows trailing slash = %q, want %q", got, `C:\repoA`)
+		}
+		if got := resolveLogicalDirStep(`C:\repoA\linkToBSub`, `..\sub`); got != `C:\repoA\sub` {
+			t.Fatalf("resolveLogicalDirStep Windows rel = %q, want %q", got, `C:\repoA\sub`)
+		}
+		if got := resolveLogicalDirStep(`C:\repoA`, `\foo\..\bar`); got != `C:\bar` {
+			t.Fatalf("resolveLogicalDirStep Windows root-rel = %q, want %q", got, `C:\bar`)
+		}
 	}
 
-	// Verify parser cd / env -C / pwsh -WorkingDirectory preserve unresolved <symlink>/.. in target.workDir.
-	if res := ParseCommand(`cd linkToRepoBSub && cd .. && git push origin main`, `/repoA`); res.Status != ParseOKGated || len(res.Targets) != 1 {
-		t.Fatalf("expected ParseOKGated push, got %+v", res)
+	// Verify logical vs physical cd, wrapper directories, and DialectAuto reconciliation.
+	if res := ParseCommandWithContext(`cd linkToRepoBSub && cd .. && git push origin main`, ParseContext{BaseDir: `/repoA`, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 {
+		t.Fatalf("expected ParseOKGated push for POSIX cd, got %+v", res)
+	} else if want := filepath.Clean(`/repoA`); res.Targets[0].workDir != want {
+		t.Fatalf("F-003: POSIX default cd linkToRepoBSub && cd .. must resolve logically to %q, got %q", want, res.Targets[0].workDir)
+	}
+	if res := ParseCommandWithContext(`cd -L linkToRepoBSub && cd -L .. && git push origin main`, ParseContext{BaseDir: `/repoA`, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 {
+		t.Fatalf("expected ParseOKGated push for POSIX cd -L, got %+v", res)
+	} else if want := filepath.Clean(`/repoA`); res.Targets[0].workDir != want {
+		t.Fatalf("F-003: POSIX cd -L linkToRepoBSub && cd -L .. must resolve logically to %q, got %q", want, res.Targets[0].workDir)
+	}
+	if res := ParseCommandWithContext(`cd linkToRepoBSub && cd -P .. && git push origin main`, ParseContext{BaseDir: `/repoA`, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 {
+		t.Fatalf("expected ParseOKGated push for POSIX cd -P .., got %+v", res)
 	} else {
 		wantSuffix := string(os.PathSeparator) + `linkToRepoBSub` + string(os.PathSeparator) + `..`
 		if !strings.HasSuffix(res.Targets[0].workDir, wantSuffix) {
-			t.Fatalf("F-003: cd linkToRepoBSub && cd .. must preserve traversal spelling (%q), got workDir=%q", wantSuffix, res.Targets[0].workDir)
+			t.Fatalf("F-003: POSIX cd linkToRepoBSub && cd -P .. must preserve physical traversal (%q), got %q", wantSuffix, res.Targets[0].workDir)
 		}
+	}
+	if res := ParseCommand(`cd linkToRepoBSub && cd .. && git push origin main`, `/repoA`); res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxDialectAmbiguity {
+		t.Fatalf("F-003: DialectAuto cd linkToRepoBSub && cd .. must fail closed with DenialSyntaxDialectAmbiguity, got %+v", res)
 	}
 	if res := ParseCommand(`env -C linkToRepoBSub/.. git push origin main`, `/repoA`); res.Status != ParseOKGated || len(res.Targets) != 1 {
 		t.Fatalf("expected ParseOKGated push for env -C, got %+v", res)
@@ -4744,8 +4783,170 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 		t.Fatalf("F-003: pwsh -WorkingDirectory linkToRepoBSub/.. must preserve traversal spelling, got workDir=%q", res.Targets[0].workDir)
 	}
 
-	// 2. Real Git symlink traversal end-to-end tests (skip subtest on Windows if OS symlink .. traversal collapses lexically in Win32 kernel).
+	// Cross-OS cd flag/mode/pushd/set -P tests using real directory link (symlink on POSIX, junction on Windows).
+	t.Run("CrossOSLogicalAndPhysicalCD", func(t *testing.T) {
+		sessDir := t.TempDir()
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		repoA := initTestRepo(t)
+		bareA := filepath.Join(t.TempDir(), "bareA.git")
+		if out, err := exec.Command("git", "init", "--bare", bareA).CombinedOutput(); err != nil {
+			t.Fatalf("init bareA: %v\n%s", err, string(out))
+		}
+		runGitTestCmd(t, repoA, nil, "remote", "add", "origin", bareA)
+		saveV2PassSessionForRepo(t, store, "aud_f003_cross_a", repoA, time.Now().UTC())
+
+		repoASub := filepath.Join(repoA, "sub")
+		if err := os.MkdirAll(repoASub, 0o755); err != nil {
+			t.Fatalf("mkdir repoA/sub: %v", err)
+		}
+
+		repoB := initTestRepo(t)
+		bareB := filepath.Join(t.TempDir(), "bareB.git")
+		if out, err := exec.Command("git", "init", "--bare", bareB).CombinedOutput(); err != nil {
+			t.Fatalf("init bareB: %v\n%s", err, string(out))
+		}
+		runGitTestCmd(t, repoB, nil, "remote", "add", "origin", bareB)
+		repoBSub := filepath.Join(repoB, "sub")
+		if err := os.MkdirAll(repoBSub, 0o755); err != nil {
+			t.Fatalf("mkdir repoB/sub: %v", err)
+		}
+
+		realB, err := filepath.EvalSymlinks(repoB)
+		if err != nil {
+			realB = repoB
+		}
+
+		runBashPreTool := func(cwd, cmdLine string) string {
+			t.Helper()
+			payload, _ := json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"cwd":        cwd,
+				"tool_input": map[string]any{"command": cmdLine},
+			})
+			var out, errOut bytes.Buffer
+			code := RunPreToolWithFormat(bytes.NewReader(payload), &out, &errOut, sessDir, PreToolFormatClaude)
+			if code == 0 {
+				return "allow"
+			}
+			return "deny"
+		}
+
+		// Normal non-symlink subdir `cd sub && cd ..` must ALLOW under DialectAuto, even through a linked parent dir (like macOS /var -> /private/var).
+		parentAliasDir := t.TempDir()
+		aliasParent := filepath.Join(parentAliasDir, "alias_parent")
+		makeTestDirLink(t, aliasParent, filepath.Dir(repoA))
+		aliasedRepoA := filepath.Join(aliasParent, filepath.Base(repoA))
+		if dec, _, raw := runPreToolJSON(t, sessDir, aliasedRepoA, `cd sub && cd .. && git push origin main`); dec != "allow" {
+			t.Fatalf("F-003: DialectAuto normal `cd sub && cd ..` via linked parent %q MUST ALLOW, got %s", aliasedRepoA, raw)
+		}
+
+		// `cd -` and bare `cd` in POSIX/PS fail closed!
+		for _, cmdLine := range []string{
+			`cd - && git push origin main`,
+			`cd && git push origin main`,
+		} {
+			if dec := runBashPreTool(repoA, cmdLine); dec != "deny" {
+				t.Fatalf("F-003: Bash(%q) must fail closed (deny), got %s", cmdLine, dec)
+			}
+		}
+
+		linkInA := filepath.Join(repoA, "linkToRepoBSub")
+		if err := os.Symlink(repoBSub, linkInA); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("skipping symlink cd -L/-P subtests on Windows without symlink privilege: %v", err)
+			}
+			t.Fatalf("os.Symlink(%s -> %s): %v", linkInA, repoBSub, err)
+		}
+		t.Cleanup(func() { _ = os.Remove(linkInA) })
+
+		// Logical default `cd` / `cd -L` / `cd -PL` in DialectPOSIX (Bash) lands in repoA -> ALLOW!
+		for _, cmdLine := range []string{
+			`cd linkToRepoBSub && cd .. && git push origin main`,
+			`cd -L linkToRepoBSub && cd -L .. && git push origin main`,
+			`cd -PL linkToRepoBSub && cd .. && git push origin main`,
+			`pushd linkToRepoBSub && cd .. && git push origin main`,
+		} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: repoA, HostDialect: DialectPOSIX})
+			if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].workDir != repoA {
+				t.Fatalf("F-003: DialectPOSIX(%q) want workDir=%q, got %+v", cmdLine, repoA, res)
+			}
+			if dec := runBashPreTool(repoA, cmdLine); dec != "allow" {
+				t.Fatalf("F-003: Bash(%q) from reviewed repoA expected allow, got %s", cmdLine, dec)
+			}
+		}
+
+		// Physical `cd -P` / `cd -LP` / `set -P` / `set -o physical` / `Set-Location` lands in unreviewed repoB -> DENY!
+		for _, cmdLine := range []string{
+			`cd -P linkToRepoBSub && cd .. && git push origin main`,
+			`cd -LP linkToRepoBSub && cd .. && git push origin main`,
+			`cd -Pe linkToRepoBSub && cd .. && git push origin main`,
+			`set -P && cd linkToRepoBSub && cd .. && git push origin main`,
+			`set -o physical && cd linkToRepoBSub && cd .. && git push origin main`,
+			`set -P && cd linkToRepoBSub && set +P && cd .. && git push origin main`,
+			`set -P && pushd linkToRepoBSub && cd .. && git push origin main`,
+		} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: repoA, HostDialect: DialectPOSIX})
+			if res.Status != ParseOKGated || len(res.Targets) != 1 {
+				t.Fatalf("F-003: DialectPOSIX(%q) expected ParseOKGated, got %+v", cmdLine, res)
+			}
+			gotReal, _ := filepath.EvalSymlinks(res.Targets[0].workDir)
+			if gotReal != realB {
+				t.Fatalf("F-003: DialectPOSIX(%q) expected target repoB (%q), got %q (real=%q)", cmdLine, realB, res.Targets[0].workDir, gotReal)
+			}
+			if dec := runBashPreTool(repoA, cmdLine); dec != "deny" {
+				t.Fatalf("F-003: Bash(%q) landing in unreviewed repoB MUST DENY, got %s", cmdLine, dec)
+			}
+		}
+
+		// `set -P` followed by `set +o physical` restores logical cd -> lands in repoA!
+		if res := ParseCommandWithContext(`set -P && set +o physical && cd linkToRepoBSub && cd .. && git push origin main`, ParseContext{BaseDir: repoA, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].workDir != repoA {
+			t.Fatalf("F-003: set +o physical must restore logical cd to repoA (%q), got %+v", repoA, res)
+		}
+
+		// PowerShell Set-Location / sl resolve physically -> unreviewed repoB -> DENY!
+		for _, cmdLine := range []string{
+			`Set-Location linkToRepoBSub; Set-Location ..; git push origin main`,
+			`sl linkToRepoBSub; sl ..; git push origin main`,
+		} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: repoA, HostDialect: DialectPowerShell})
+			if res.Status != ParseOKGated || len(res.Targets) != 1 {
+				t.Fatalf("F-003: DialectPowerShell(%q) expected ParseOKGated, got %+v", cmdLine, res)
+			}
+			gotReal, _ := filepath.EvalSymlinks(res.Targets[0].workDir)
+			if gotReal != realB {
+				t.Fatalf("F-003: PowerShell(%q) expected repoB (%q), got %q (real=%q)", cmdLine, realB, res.Targets[0].workDir, gotReal)
+			}
+		}
+
+		// DialectAuto MUST fail closed on `cd linkToRepoBSub && cd ..` (POSIX -> repoA, PowerShell -> repoB)
+		if res := ParseCommand(`cd linkToRepoBSub && cd .. && git push origin main`, repoA); res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxDialectAmbiguity {
+			t.Fatalf("F-003: DialectAuto cd linkToRepoBSub && cd .. expected DenialSyntaxDialectAmbiguity, got %+v", res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `cd linkToRepoBSub && cd .. && git push origin main`); dec != "deny" {
+			t.Fatalf("F-003: DialectAuto RunPreTool(cd linkToRepoBSub && cd ..) MUST DENY, got %s", raw)
+		}
+		// DialectAuto `cd -P linkToRepoBSub && cd ..` agrees on repoB -> DENY because repoB has NO PASS!
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `cd -P linkToRepoBSub && cd .. && git push origin main`); dec != "deny" {
+			t.Fatalf("F-003: DialectAuto RunPreTool(cd -P linkToRepoBSub && cd ..) landing in unreviewed repoB MUST DENY, got %s", raw)
+		}
+	})
+
+	// 2. Real POSIX shell (sh/bash) oracle + symlink traversal E2E tests.
 	t.Run("POSIXSymlinkTraversal", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("skipping real POSIX shell symlink oracle on Windows")
+		}
+		shellExe, err := exec.LookPath("bash")
+		if err != nil {
+			shellExe, err = exec.LookPath("sh")
+			if err != nil {
+				t.Skip("no POSIX sh/bash available on PATH")
+			}
+		}
+
 		sessDir := t.TempDir()
 		store, err := session.NewStore(sessDir)
 		if err != nil {
@@ -4771,32 +4972,115 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 		}
 		linkInA := filepath.Join(repoA, "linkToRepoBSub")
 		if err := os.Symlink(repoBSub, linkInA); err != nil {
-			if runtime.GOOS == "windows" {
-				t.Skipf("skipping POSIX symlink traversal E2E on Windows without symlink privilege: %v", err)
-			}
 			t.Fatalf("os.Symlink(%s -> %s): %v", linkInA, repoBSub, err)
 		}
 		t.Cleanup(func() { _ = os.Remove(linkInA) })
 
+		canonRepoA := filepath.ToSlash(runGitTestCmd(t, repoA, nil, "rev-parse", "--show-toplevel"))
 		canonRepoB := filepath.ToSlash(runGitTestCmd(t, repoB, nil, "rev-parse", "--show-toplevel"))
+
+		runRealShellToplevel := func(shellCmd string) string {
+			t.Helper()
+			c := exec.Command(shellExe, "-c", shellCmd)
+			c.Dir = repoA
+			out, err := c.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s -c %q failed: %v\n%s", shellExe, shellCmd, err, string(out))
+			}
+			return filepath.ToSlash(strings.TrimSpace(string(out)))
+		}
+		runBashPreTool := func(dir, cmdLine string) string {
+			t.Helper()
+			payload, _ := json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"cwd":        dir,
+				"tool_input": map[string]any{"command": cmdLine},
+			})
+			var out, errOut bytes.Buffer
+			if code := RunPreToolWithFormat(bytes.NewReader(payload), &out, &errOut, sessDir, PreToolFormatClaude); code == 0 {
+				return "allow"
+			}
+			return "deny"
+		}
+
+		// (a) Real shell logical `cd` and `cd -L` land in repoA -> Bash hook agrees (ALLOW when repoA has PASS, DENY when only repoB has PASS)!
+		for _, tc := range []struct {
+			probe string
+			push  string
+		}{
+			{`cd linkToRepoBSub && cd .. && git rev-parse --show-toplevel`, `cd linkToRepoBSub && cd .. && git push origin main`},
+			{`cd -L linkToRepoBSub && cd -L .. && git rev-parse --show-toplevel`, `cd -L linkToRepoBSub && cd -L .. && git push origin main`},
+		} {
+			if got := runRealShellToplevel(tc.probe); got != canonRepoA {
+				t.Fatalf("expected real POSIX shell %q to land in repoA (%s), got %s", tc.probe, canonRepoA, got)
+			}
+			if dec := runBashPreTool(repoA, tc.push); dec != "allow" {
+				t.Fatalf("F-003: Bash(%q) matching real shell (repoA with PASS) expected allow, got %s", tc.push, dec)
+			}
+			// Under DialectAuto, logical/physical mismatch MUST fail closed with DenialSyntaxDialectAmbiguity!
+			if res := ParseCommand(tc.push, repoA); res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxDialectAmbiguity {
+				t.Fatalf("F-003: DialectAuto(%q) expected DenialSyntaxDialectAmbiguity, got %+v", tc.push, res)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, repoA, tc.push); dec != "deny" {
+				t.Fatalf("F-003: DialectAuto RunPreTool(%q) MUST DENY, got %s", tc.push, raw)
+			}
+		}
+
+		// Reverse PASS test: repoA has NO PASS, repoB HAS PASS -> logical `cd` landing in repoA MUST DENY!
+		sessOnlyB := t.TempDir()
+		storeOnlyB, err := session.NewStore(sessOnlyB)
+		if err != nil {
+			t.Fatalf("NewStore onlyB: %v", err)
+		}
+		saveV2PassSessionForRepo(t, storeOnlyB, "aud_f003_b", repoB, time.Now().UTC())
+		for _, pushCmd := range []string{
+			`cd linkToRepoBSub && cd .. && git push origin main`,
+			`cd -L linkToRepoBSub && cd -L .. && git push origin main`,
+		} {
+			payload, _ := json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"cwd":        repoA,
+				"tool_input": map[string]any{"command": pushCmd},
+			})
+			var out, errOut bytes.Buffer
+			if code := RunPreToolWithFormat(bytes.NewReader(payload), &out, &errOut, sessOnlyB, PreToolFormatClaude); code != 2 {
+				t.Fatalf("F-003: Bash(%q) landing in unreviewed repoA (when only repoB has PASS) MUST DENY, got code=%d out=%q err=%q", pushCmd, code, out.String(), errOut.String())
+			}
+		}
+
+		// (b) Real shell physical `cd -P` / `set -P` / `set -o physical` land in repoB -> BOTH Bash and DialectAuto DENY when only repoA has PASS!
+		for _, tc := range []struct {
+			probe string
+			push  string
+		}{
+			{`cd -P linkToRepoBSub && cd .. && git rev-parse --show-toplevel`, `cd -P linkToRepoBSub && cd .. && git push origin main`},
+			{`cd linkToRepoBSub && cd -P .. && git rev-parse --show-toplevel`, `cd linkToRepoBSub && cd -P .. && git push origin main`},
+			{`set -P && cd linkToRepoBSub && cd .. && git rev-parse --show-toplevel`, `set -P && cd linkToRepoBSub && cd .. && git push origin main`},
+			{`set -o physical && cd linkToRepoBSub && cd .. && git rev-parse --show-toplevel`, `set -o physical && cd linkToRepoBSub && cd .. && git push origin main`},
+		} {
+			if got := runRealShellToplevel(tc.probe); got != canonRepoB {
+				t.Fatalf("expected real POSIX shell %q to land in repoB (%s), got %s", tc.probe, canonRepoB, got)
+			}
+			if dec := runBashPreTool(repoA, tc.push); dec != "deny" {
+				t.Fatalf("F-003: Bash(%q) landing in unreviewed repoB MUST DENY, got %s", tc.push, dec)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, repoA, tc.push); dec != "deny" {
+				t.Fatalf("F-003: DialectAuto RunPreTool(%q) landing in unreviewed repoB MUST DENY, got %s", tc.push, raw)
+			}
+		}
+
+		// (c) Direct BaseDir / env -C / pwsh -WorkingDirectory physical traversal -> repoB -> MUST DENY!
 		traversedDir := linkInA + string(os.PathSeparator) + ".."
 		chk := exec.Command("git", "rev-parse", "--show-toplevel")
 		chk.Dir = traversedDir
 		chkOut, chkErr := chk.CombinedOutput()
 		if chkErr != nil || filepath.ToSlash(strings.TrimSpace(string(chkOut))) != canonRepoB {
-			if runtime.GOOS == "windows" {
-				t.Skipf("skipping symlink .. traversal E2E on Windows where Win32 kernel lexically collapses .. before symlink (got %q err=%v)", strings.TrimSpace(string(chkOut)), chkErr)
-			}
 			t.Fatalf("expected real git in %q to resolve to repoB (%s), got %q err=%v", traversedDir, canonRepoB, strings.TrimSpace(string(chkOut)), chkErr)
 		}
-
-		// BaseDir itself containing <symlinkIntoRepoBSubdir>/.. MUST DENY push!
 		if dec, _, raw := runPreToolJSON(t, sessDir, traversedDir, `git push origin main`); dec != "deny" {
 			t.Fatalf("F-003: RunPreTool with BaseDir=%q landing in unreviewed repoB MUST DENY, got %s", traversedDir, raw)
 		}
-		// Wrapper/shell directory changes traversing <symlinkIntoRepoBSubdir>/.. MUST DENY push!
 		for _, cmdLine := range []string{
-			`cd linkToRepoBSub && cd .. && git push origin main`,
 			`env -C linkToRepoBSub/.. git push origin main`,
 			`pwsh -WorkingDirectory linkToRepoBSub/.. -Command "git push origin main"`,
 		} {
@@ -4809,10 +5093,9 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 
 // Audit Remediation F-004: Invocation config context (-c core.*, include.path, GIT_CONFIG_*) must be validated across commit/push/merge and AuthorizeDelivery.
 func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
-	globalCfg := filepath.Join(t.TempDir(), "empty_global")
-	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
-	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "")
 
 	repoA := initTestRepo(t)
 	bareA := filepath.Join(t.TempDir(), "bareA.git")
@@ -4847,11 +5130,16 @@ func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
 	if err := os.WriteFile(evilCfg, []byte(fmt.Sprintf("[core]\n\tworktree = %s\n", filepath.ToSlash(repoB))), 0o600); err != nil {
 		t.Fatalf("write evilCfg: %v", err)
 	}
+	sysCfg := filepath.Join(t.TempDir(), "custom_system.cfg")
+	if err := os.WriteFile(sysCfg, []byte("[core]\n\tautocrlf = input\n"), 0o600); err != nil {
+		t.Fatalf("write sysCfg: %v", err)
+	}
 
 	repoBSlash := filepath.ToSlash(repoB)
 	evilCfgSlash := filepath.ToSlash(evilCfg)
+	sysCfgSlash := filepath.ToSlash(sysCfg)
 
-	// 1. All context-altering config overrides MUST DENY even when outer repoA has a valid PASS.
+	// 1. All context-altering config overrides (including non-devnull GIT_CONFIG_SYSTEM) MUST DENY even when outer repoA has a valid PASS.
 	for _, cmdLine := range []string{
 		fmt.Sprintf(`git -c core.worktree="%s" commit -m "bypass"`, repoBSlash),
 		fmt.Sprintf(`git -c core.worktree="%s" push origin main`, repoBSlash),
@@ -4861,6 +5149,8 @@ func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
 		`git -c core.worktree commit -m "bypass"`,
 		fmt.Sprintf(`GIT_CONFIG_GLOBAL="%s" git commit -m "bypass"`, evilCfgSlash),
 		fmt.Sprintf(`GIT_CONFIG_GLOBAL="%s" git push origin main`, evilCfgSlash),
+		fmt.Sprintf(`GIT_CONFIG_SYSTEM="%s" git commit -m "bypass"`, sysCfgSlash),
+		fmt.Sprintf(`GIT_CONFIG_SYSTEM="%s" git push origin main`, sysCfgSlash),
 		fmt.Sprintf(`git -c include.path="%s" commit -m "bypass"`, evilCfgSlash),
 		fmt.Sprintf(`CV_WT="%s" git --config-env=core.worktree=CV_WT commit -m "bypass"`, repoBSlash),
 	} {
@@ -4869,7 +5159,7 @@ func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
 		}
 	}
 
-	// Process-level GIT_CONFIG_GLOBAL setting core.worktree must also fail closed!
+	// Process-level GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM overrides must also fail closed!
 	t.Setenv("GIT_CONFIG_GLOBAL", evilCfg)
 	if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git commit -m "bypass"`); dec != "deny" {
 		t.Fatalf("F-004: process GIT_CONFIG_GLOBAL setting core.worktree MUST DENY commit, got %s", raw)
@@ -4877,9 +5167,95 @@ func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
 	if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git push origin main`); dec != "deny" {
 		t.Fatalf("F-004: process GIT_CONFIG_GLOBAL setting core.worktree MUST DENY push, got %s", raw)
 	}
-	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+
+	t.Setenv("GIT_CONFIG_SYSTEM", sysCfg)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git commit -m "bypass"`); dec != "deny" {
+		t.Fatalf("F-004: process non-devnull GIT_CONFIG_SYSTEM setting core.autocrlf MUST DENY commit, got %s", raw)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git push origin main`); dec != "deny" {
+		t.Fatalf("F-004: process non-devnull GIT_CONFIG_SYSTEM setting core.autocrlf MUST DENY push, got %s", raw)
+	}
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	// Command-level GIT_CONFIG_NOSYSTEM=1 when system config defines a context-affecting key differing from local repo config MUST DENY!
+	t.Setenv("GIT_CONFIG_SYSTEM", "")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "")
+	_ = os.Unsetenv("GIT_CONFIG_SYSTEM")
+	_ = os.Unsetenv("GIT_CONFIG_NOSYSTEM")
+	baseSysOut, baseSysCode, baseSysErr := runGitConfigListQuery(configQueryContext{BaseDir: repoA}, configQueryOptions{})
+	noSysOut, noSysCode, noSysErr := runGitConfigListQuery(configQueryContext{BaseDir: repoA}, configQueryOptions{
+		EnvOverrides: map[string]string{"GIT_CONFIG_NOSYSTEM": "1"},
+	})
+	if baseSysErr == nil && (baseSysCode == 0 || baseSysCode == 1) && noSysErr == nil && (noSysCode == 0 || noSysCode == 1) {
+		baseSysMap := extractContextConfigMap(baseSysOut)
+		noSysMap := extractContextConfigMap(noSysOut)
+		sysDiffers := len(baseSysMap) != len(noSysMap)
+		if !sysDiffers {
+			for k, v := range baseSysMap {
+				if noSysMap[k] != v {
+					sysDiffers = true
+					break
+				}
+			}
+		}
+		if sysDiffers {
+			// Bind PASS under the unsuppressed system config baseline so snapshot matches baseline.
+			saveV2PassSessionForRepo(t, store, "aud_f004_sys", repoA, time.Now().UTC())
+			for _, cmdLine := range []string{
+				`GIT_CONFIG_NOSYSTEM=1 git commit -m "bypass"`,
+				`GIT_CONFIG_NOSYSTEM=1 git push origin main`,
+			} {
+				if dec, _, raw := runPreToolJSON(t, sessDir, repoA, cmdLine); dec != "deny" {
+					t.Fatalf("F-004: command-level %q when system config differs MUST DENY, got %s", cmdLine, raw)
+				}
+			}
+			// Non-devnull empty GIT_CONFIG_SYSTEM overrides real system config while SnapshotConfigBaselineEnv strips non-devnull GIT_CONFIG_SYSTEM -> MUST DENY!
+			emptySys := filepath.Join(t.TempDir(), "empty_system.cfg")
+			if err := os.WriteFile(emptySys, []byte(""), 0o600); err != nil {
+				t.Fatalf("write emptySys: %v", err)
+			}
+			t.Setenv("GIT_CONFIG_SYSTEM", emptySys)
+			if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git commit -m "bypass"`); dec != "deny" {
+				t.Fatalf("F-004: non-devnull empty GIT_CONFIG_SYSTEM hiding system config from SnapshotConfigBaselineEnv MUST DENY, got %s", raw)
+			}
+			t.Setenv("GIT_CONFIG_SYSTEM", "")
+			_ = os.Unsetenv("GIT_CONFIG_SYSTEM")
+			// When ambient GIT_CONFIG_NOSYSTEM=1 suppresses system config in SnapshotConfigBaselineEnv, `env -i` drops it and exposes system config -> MUST DENY!
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			saveV2PassSessionForRepo(t, store, "aud_f004_nosys_envi", repoA, time.Now().UTC())
+			if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `env -i git commit -m "bypass"`); dec != "deny" {
+				t.Fatalf("F-004: `env -i git commit` re-enabling system config while ambient GIT_CONFIG_NOSYSTEM=1 suppresses it in SnapshotConfigBaselineEnv MUST DENY, got %s", raw)
+			}
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "")
+			_ = os.Unsetenv("GIT_CONFIG_NOSYSTEM")
+		}
+	}
+
+	// Non-devnull empty GIT_CONFIG_GLOBAL hiding $HOME/.gitconfig context setting from SnapshotConfigBaselineEnv MUST DENY!
+	t.Run("NonDevNullGlobalDivergesFromHomeBaseline", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		_ = os.WriteFile(filepath.Join(fakeHome, ".gitconfig"), []byte("[core]\n\tautocrlf = input\n"), 0o600)
+		emptyGlobal := filepath.Join(t.TempDir(), "empty_global.cfg")
+		_ = os.WriteFile(emptyGlobal, []byte(""), 0o600)
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("USERPROFILE", fakeHome)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(fakeHome, ".config"))
+		t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_CONFIG_GLOBAL", "")
+		_ = os.Unsetenv("GIT_CONFIG_GLOBAL")
+		saveV2PassSessionForRepo(t, store, "aud_f004_home_baseline", repoA, time.Now().UTC())
+		t.Setenv("GIT_CONFIG_GLOBAL", emptyGlobal)
+		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git commit -m "bypass"`); dec != "deny" {
+			t.Fatalf("F-004: non-devnull GIT_CONFIG_GLOBAL hiding $HOME/.gitconfig from SnapshotConfigBaselineEnv MUST DENY, got %s", raw)
+		}
+	})
 
 	// 2. Direct AuthorizeDelivery must enforce the same config-context validation.
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	saveV2PassSessionForRepo(t, store, "aud_f004_suppressed", repoA, time.Now().UTC())
 	decAuth := NewAuthorizer(sessDir).AuthorizeDelivery(DeliveryRequest{
 		Action:          DeliveryCommit,
 		WorkDir:         repoA,
@@ -4890,7 +5266,7 @@ func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
 		t.Fatalf("F-004: direct AuthorizeDelivery with core.worktree override expected Allowed=false, got %+v", decAuth)
 	}
 
-	// 3. Ordinary non-changing defaults and unrelated -c keys on reviewed repoA MUST ALLOW.
+	// 3. Ordinary non-changing defaults and unrelated -c keys on reviewed repoA MUST ALLOW under ambient GIT_CONFIG_NOSYSTEM=1 + GIT_CONFIG_SYSTEM=os.DevNull.
 	for _, cmdLine := range []string{
 		`git -c core.bare=false commit -m "ok"`,
 		`git -c user.name="Dev" -c user.email="dev@example.com" commit -m "ok"`,
@@ -4899,9 +5275,17 @@ func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
 			t.Fatalf("F-004: ordinary non-changing %q on reviewed repoA expected allow, got %s", cmdLine, raw)
 		}
 	}
+
+	// Also verify ambient GIT_CONFIG_NOSYSTEM=1 alone (without GIT_CONFIG_SYSTEM=os.DevNull) agrees between snapshot reader and validator.
+	t.Setenv("GIT_CONFIG_SYSTEM", "")
+	_ = os.Unsetenv("GIT_CONFIG_SYSTEM")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git -c core.bare=false commit -m "ok"`); dec != "allow" {
+		t.Fatalf("F-004: ambient GIT_CONFIG_NOSYSTEM=1 with benign -c core.bare=false expected allow, got %s", raw)
+	}
 }
 
-// Audit Remediation F-005: PreToolUse must reject explicit null command fields and duplicate/case-colliding JSON object keys.
+// Audit Remediation F-005: PreToolUse must reject explicit null/empty command fields, conflicting empty+populated aliases, and duplicate/case-colliding JSON object keys.
 func TestAuditF005PreToolNullAndDuplicateJSONKeys(t *testing.T) {
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
@@ -4919,6 +5303,31 @@ func TestAuditF005PreToolNullAndDuplicateJSONKeys(t *testing.T) {
 		{
 			name: "null_command_on_non_shell_tool",
 			body: `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":null}}`,
+		},
+		{
+			name: "mixed_empty_and_populated_alias_bash",
+			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":"","cmd":"git status"}}`,
+		},
+		{
+			name: "mixed_whitespace_command_and_populated_CommandLine_bash",
+			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":"   ","CommandLine":"git status"}}`,
+		},
+		{
+			name: "cross_section_empty_tool_input_and_populated_arguments_bash",
+			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":""},"arguments":{"cmd":"git status"}}`,
+		},
+		{
+			name:      "antigravity_whitespace_CommandLine_and_populated_command",
+			body:      `{"hookEventName":"PreToolUse","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","toolCall":{"name":"run_command","args":{"CommandLine":"   ","command":"git status"}}}`,
+			hasAGMark: true,
+		},
+		{
+			name: "mixed_empty_and_populated_alias_non_shell",
+			body: `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":"","cmd":"git status"}}`,
+		},
+		{
+			name: "cross_section_empty_and_populated_non_shell",
+			body: `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":"git status"},"arguments":{"cmd":""}}`,
 		},
 		{
 			name: "duplicate_command_key_in_tool_input",

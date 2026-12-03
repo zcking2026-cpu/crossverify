@@ -69,7 +69,7 @@ func sanitizedGitBaseEnv() []string {
 			continue
 		}
 		key := strings.ToUpper(kv[:eq])
-		if blockedGitEnvVars[key] {
+		if blockedGitEnvVars[key] || strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") {
 			continue
 		}
 		env = append(env, kv)
@@ -93,6 +93,41 @@ func sanitizedGitEnv() []string {
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_CONFIG_SYSTEM="+os.DevNull,
 	)
+}
+
+func isDevNullConfigPath(p string) bool {
+	t := strings.TrimSpace(p)
+	return t == os.DevNull || t == "/dev/null" || (runtime.GOOS == "windows" && strings.EqualFold(t, "NUL"))
+}
+
+// SnapshotConfigBaselineEnv returns the exact read-only Git configuration environment
+// used by hardened shadow-config snapshot loading. It strips arbitrary config overrides
+// (non-devnull GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT,
+// GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*) while preserving safe ambient config-suppression
+// settings (GIT_CONFIG_NOSYSTEM and devnull GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM) so
+// invocation validation and hardened snapshot reads share one identical baseline.
+func SnapshotConfigBaselineEnv(gitDir string) []string {
+	var env []string
+	for _, kv := range sanitizedGitBaseEnv() {
+		if strings.HasPrefix(kv, "GIT_CONFIG_NOSYSTEM=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if v, ok := os.LookupEnv("GIT_CONFIG_NOSYSTEM"); ok && strings.TrimSpace(v) != "" {
+		env = append(env, "GIT_CONFIG_NOSYSTEM="+v)
+	}
+	if v, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok && isDevNullConfigPath(v) {
+		env = append(env, "GIT_CONFIG_SYSTEM="+os.DevNull)
+	}
+	if v, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok && isDevNullConfigPath(v) {
+		env = append(env, "GIT_CONFIG_GLOBAL="+os.DevNull)
+	}
+	env = append(env, "GIT_PAGER=cat")
+	if gitDir != "" {
+		env = append(env, "GIT_DIR="+gitDir)
+	}
+	return env
 }
 
 // GitRunOptions configures explicit Git metadata/worktree/index/directory overrides for hardened hook commands.
@@ -404,17 +439,7 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 	cfgArgs = appendGitCSteps(cfgArgs, opts.CSteps)
 	cfgArgs = append(cfgArgs, "config", "--includes", "--list", "-z")
 	cfgCmd := exec.CommandContext(tctx, "git", cfgArgs...)
-	var cfgEnv []string
-	for _, kv := range sanitizedGitBaseEnv() {
-		if strings.HasPrefix(kv, "GIT_CONFIG_NOSYSTEM=") {
-			continue
-		}
-		cfgEnv = append(cfgEnv, kv)
-	}
-	if opts.GitDir != "" {
-		cfgEnv = append(cfgEnv, "GIT_DIR="+opts.GitDir)
-	}
-	cfgCmd.Env = cfgEnv
+	cfgCmd.Env = SnapshotConfigBaselineEnv(opts.GitDir)
 	var cfgOut, cfgErr bytes.Buffer
 	cfgCmd.Stdout = &cfgOut
 	cfgCmd.Stderr = &cfgErr

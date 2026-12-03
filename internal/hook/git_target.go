@@ -703,7 +703,7 @@ func needsInvocationConfigContextCheck(opts GitTargetOptions) bool {
 			if strings.TrimSpace(val) != "" && !isDevNullConfigPath(val) {
 				return true
 			}
-		case up == "GIT_CONFIG_PARAMETERS", up == "GIT_CONFIG_COUNT":
+		case up == "GIT_CONFIG_NOSYSTEM", up == "GIT_CONFIG_PARAMETERS", up == "GIT_CONFIG_COUNT":
 			if strings.TrimSpace(val) != "" {
 				return true
 			}
@@ -787,34 +787,8 @@ func checkInvocationConfigContext(qctx configQueryContext, opts GitTargetOptions
 		EnvUnset:      opts.ConfigEnvUnset,
 		EnvIgnoreProc: opts.ConfigEnvIgnoreProc,
 	}
-	baseEnvOverrides := map[string]string{}
-	baseEnvUnset := map[string]bool{}
-	if !opts.ConfigEnvIgnoreProc {
-		if v, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok && strings.TrimSpace(v) != "" && !isDevNullConfigPath(v) {
-			baseEnvOverrides["GIT_CONFIG_GLOBAL"] = os.DevNull
-		}
-		if v, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok && strings.TrimSpace(v) != "" && !isDevNullConfigPath(v) {
-			baseEnvOverrides["GIT_CONFIG_SYSTEM"] = os.DevNull
-		}
-		for _, kv := range os.Environ() {
-			eq := strings.IndexByte(kv, '=')
-			if eq <= 0 {
-				continue
-			}
-			up := strings.ToUpper(kv[:eq])
-			if up == "GIT_CONFIG_PARAMETERS" || up == "GIT_CONFIG_COUNT" ||
-				strings.HasPrefix(up, "GIT_CONFIG_KEY_") || strings.HasPrefix(up, "GIT_CONFIG_VALUE_") {
-				baseEnvUnset[normalizeEnvVarName(kv[:eq])] = true
-			}
-		}
-	}
-	baseCfg := configQueryOptions{
-		EnvOverrides:  baseEnvOverrides,
-		EnvUnset:      baseEnvUnset,
-		EnvIgnoreProc: opts.ConfigEnvIgnoreProc,
-	}
 
-	baseOut, baseCode, baseErr := runGitConfigListQuery(qctx, baseCfg)
+	baseOut, baseCode, baseErr := runSandboxBaselineConfigListQuery(qctx)
 	if baseErr != nil || (baseCode != 0 && baseCode != 1) {
 		return fmt.Sprintf("CrossVerify %s gate: failed validating baseline Git configuration (code=%d err=%v); failing closed.", actionLabel, baseCode, baseErr)
 	}
@@ -838,6 +812,36 @@ func checkInvocationConfigContext(qctx configQueryContext, opts GitTargetOptions
 		}
 	}
 	return ""
+}
+
+func runSandboxBaselineConfigListQuery(qctx configQueryContext) (string, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	args := []string{
+		"--no-optional-locks",
+		"--no-replace-objects",
+	}
+	for _, step := range qctx.CSteps {
+		args = append(args, "-C", step)
+	}
+	args = append(args, "config", "--includes", "--list", "-z")
+
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if strings.TrimSpace(qctx.BaseDir) != "" {
+		cmd.Dir = qctx.BaseDir
+	}
+	cmd.Env = sandbox.SnapshotConfigBaselineEnv(qctx.RawGitDir)
+	var outB, errB bytes.Buffer
+	cmd.Stdout = &outB
+	cmd.Stderr = &errB
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return outB.String(), exitErr.ExitCode(), nil
+		}
+		return outB.String(), -1, err
+	}
+	return outB.String(), 0, nil
 }
 
 func buildConfigQueryEnv(qctx configQueryContext, cfgOpts configQueryOptions) []string {
