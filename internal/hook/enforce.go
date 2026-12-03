@@ -550,6 +550,7 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 
 	payload, cmdLine, isAntigravity, denialCode, denialReason := parsePreToolInput(stdin, normalizedFormat)
 	reply := func(allow bool, reason string) int {
+		reason = RedactSensitiveTokens(reason)
 		if isAntigravity {
 			resp := map[string]string{"decision": "allow"}
 			if !allow {
@@ -711,7 +712,7 @@ func RunGitPreCommitWithOverrideAuth(workspaceDir string, stdout, stderr io.Writ
 		return 0
 	}
 	if resolved.ResolutionErr != "" {
-		fmt.Fprintln(stderr, resolved.ResolutionErr)
+		fmt.Fprintln(stderr, RedactSensitiveTokens(resolved.ResolutionErr))
 		return 1
 	}
 
@@ -725,7 +726,7 @@ func RunGitPreCommitWithOverrideAuth(workspaceDir string, stdout, stderr io.Writ
 		Now:           time.Now().UTC(),
 	})
 	if !dec.Allowed {
-		fmt.Fprintln(stderr, dec.Reason)
+		fmt.Fprintln(stderr, RedactSensitiveTokens(dec.Reason))
 		return 1
 	}
 	return 0
@@ -890,7 +891,7 @@ func RunGitPrePushWithOverrideAuth(workspaceDir string, stdin io.Reader, stdout,
 		Now:            time.Now().UTC(),
 	})
 	if !dec.Allowed {
-		fmt.Fprintln(stderr, dec.Reason)
+		fmt.Fprintln(stderr, RedactSensitiveTokens(dec.Reason))
 		return 1
 	}
 	return 0

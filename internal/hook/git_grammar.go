@@ -277,6 +277,10 @@ func parseMergeSourceRefs(args []string) []string {
 			i++
 			continue
 		}
+		if tok == "-" {
+			refs = append(refs, "@{-1}")
+			continue
+		}
 		if strings.HasPrefix(tok, "-") {
 			continue
 		}
@@ -558,6 +562,7 @@ func evaluateGitInvocation(
 	unknownDirTainted bool,
 	prevSep string,
 	onBranchSwitch func(repoKey string, repoOK bool),
+	onRepoMutate func(),
 ) ParseResult {
 	caseInsensitive := runtime.GOOS == "windows" || dialect == DialectPowerShell || dialect == DialectCmd
 	failUnsupported := func(code DenialCode, msg string) ParseResult {
@@ -565,9 +570,10 @@ func evaluateGitInvocation(
 			Status:          ParseUnsupported,
 			Dialect:         dialect,
 			UnsupportedCode: code,
-			UnsupportedErr:  msg,
+			UnsupportedErr:  RedactSensitiveTokens(msg),
 		}
 	}
+	disallowedEnvErr := segEnvHasDisallowedGitEnv(segEnv, segIgnoreEnv, caseInsensitive)
 	segDir := curDir
 	var gitCSteps []string
 	explicitWorkTree := segWorkTree
@@ -730,7 +736,7 @@ func evaluateGitInvocation(
 			i++
 			continue
 		}
-		if (tok.val == "--namespace" || tok.val == "--super-prefix") && i+1 < len(tokens) {
+		if (tok.val == "--namespace" || tok.val == "--super-prefix" || tok.val == "--attr-source") && i+1 < len(tokens) {
 			i += 2
 			continue
 		}
@@ -756,12 +762,15 @@ func evaluateGitInvocation(
 		subArgVals := tokenSliceValues(tokens[i+1:])
 
 		if strings.EqualFold(tok.val, "checkout") || strings.EqualFold(tok.val, "switch") {
-			if configEnvErr != "" || hasContextConfigOverride(cfgOverrides) {
+			if configEnvErr != "" || disallowedEnvErr != "" || hasContextConfigOverride(cfgOverrides) {
 				*unknownBranchTainted = true
 				*unknownRepoMutated = true
 				clear(sessionBranchHints)
 				if onBranchSwitch != nil {
 					onBranchSwitch("", false)
+				}
+				if onRepoMutate != nil {
+					onRepoMutate()
 				}
 				break
 			}
@@ -908,6 +917,9 @@ func evaluateGitInvocation(
 				} else {
 					*unknownRepoMutated = true
 				}
+				if onRepoMutate != nil {
+					onRepoMutate()
+				}
 			}
 			if !repoOK {
 				*unknownBranchTainted = true
@@ -971,6 +983,9 @@ func evaluateGitInvocation(
 					break
 				}
 			}
+			if disallowedEnvErr != "" {
+				return failUnsupported(DenialGitTargetError, disallowedEnvErr)
+			}
 			repoKey, repoOK, mutKey, mutOK := getKeys()
 			gitCfgEnvOverrides, gitCfgEnvUnset, gitCfgEnvErr := extractGitConfigEnvState(segEnv, runtime.GOOS == "windows")
 			effectiveCfgErr := configEnvErr
@@ -1031,6 +1046,9 @@ func evaluateGitInvocation(
 				} else {
 					*unknownRepoMutated = true
 				}
+				if onRepoMutate != nil {
+					onRepoMutate()
+				}
 			}
 			break
 		}
@@ -1040,6 +1058,9 @@ func evaluateGitInvocation(
 				mutatedRepos[mutKey] = true
 			} else {
 				*unknownRepoMutated = true
+			}
+			if onRepoMutate != nil {
+				onRepoMutate()
 			}
 		}
 		break

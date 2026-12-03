@@ -62,7 +62,7 @@ func scanLeadingEnvAndCallWithTokens(
 	initOverrideToken string,
 	initEnv map[string]trackedEnvValue,
 	initIgnoreEnv bool,
-) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, overrideTokenVal string, segEnv map[string]trackedEnvValue, ignoreProcEnv bool, dynGitEnvErr string) {
+) (cmdIdx int, indexVal, gitDirVal, workTreeVal string, overrideTokenVal string, segEnv map[string]trackedEnvValue, ignoreProcEnv bool, dynGitEnvErr string, sawDotCall bool) {
 	indexVal = initIndex
 	gitDirVal = initGitDir
 	workTreeVal = initWorkTree
@@ -85,20 +85,31 @@ func scanLeadingEnvAndCallWithTokens(
 	}
 
 	i := 0
+	sawEnvOrCall := false
 	for i < len(tokens) {
 		tok := tokens[i]
+		if (dialect == DialectPOSIX || autoCompat) && !sawEnvOrCall && !tok.quoted && tok.raw == "!" {
+			i++
+			continue
+		}
 		if !tok.leadQuoted() {
 			if (dialect == DialectPowerShell || autoCompat) && (tok.val == "&" || (tok.val == "." && i+1 < len(tokens))) {
+				if tok.val == "." {
+					sawDotCall = true
+				}
+				sawEnvOrCall = true
 				i++
 				continue
 			}
 			if (dialect == DialectCmd || autoCompat) && strings.EqualFold(tok.val, "call") {
+				sawEnvOrCall = true
 				i++
 				continue
 			}
 		}
 		if (dialect == DialectPOSIX || autoCompat) && !tok.leadQuoted() {
 			if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
+				sawEnvOrCall = true
 				rawName := tok.val[:eq]
 				tokCI := runtime.GOOS == "windows" || hasPowerShellEnvPrefix(rawName)
 				key := canonicalTrackedEnvKeyWithCase(rawName, tokCI)
@@ -107,6 +118,9 @@ func scanLeadingEnvAndCallWithTokens(
 				dyn := tok.hasExpand || valueHasDynamicExpansion(rawVal)
 				if canon := canonicalGitEnvKeyWithCase(key, tokCI); canon != "" {
 					applyEnv(canon, val, dyn)
+				}
+				if canon := canonicalDisallowedGitEnvKeyWithCase(key, tokCI); canon != "" && dyn {
+					applyEnv(canon, val, true)
 				}
 				if canon := canonicalOverrideTokenEnvKeyWithCase(key, tokCI); canon != "" {
 					if dyn {
@@ -124,7 +138,7 @@ func scanLeadingEnvAndCallWithTokens(
 		}
 		break
 	}
-	return i, indexVal, gitDirVal, workTreeVal, overrideTokenVal, segEnv, ignoreProcEnv, dynGitEnvErr
+	return i, indexVal, gitDirVal, workTreeVal, overrideTokenVal, segEnv, ignoreProcEnv, dynGitEnvErr, sawDotCall
 }
 
 func canonicalOverrideTokenEnvKeyWithCase(key string, caseInsensitive bool) string {
@@ -136,6 +150,19 @@ func canonicalOverrideTokenEnvKeyWithCase(key string, caseInsensitive bool) stri
 		return "CROSSVERIFY_OVERRIDE_TOKEN"
 	}
 	return ""
+}
+
+func canonicalDisallowedGitEnvKeyWithCase(key string, caseInsensitive bool) string {
+	k := stripEnvPrefix(key)
+	if caseInsensitive || hasPowerShellEnvPrefix(key) {
+		k = strings.ToUpper(k)
+	}
+	switch k {
+	case "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+		return k
+	default:
+		return ""
+	}
 }
 
 func canonicalGitEnvKeyWithCase(key string, caseInsensitive bool) string {
@@ -284,6 +311,9 @@ func parsePowerShellDollarEnvAssign(trimmed string) (shellEnvUpdate, bool) {
 	}
 
 	rawVal := strings.TrimSpace(trimmed[eq+1:])
+	if rawVal == "" || strings.HasPrefix(rawVal, "=") {
+		return shellEnvUpdate{}, false
+	}
 	name := canonicalTrackedEnvKeyWithCase(lhs, true)
 	if isPowerShellNullExpr(rawVal) {
 		return shellEnvUpdate{name: name, set: false, caseInsensitive: true}, true
@@ -432,6 +462,55 @@ func parsePowerShellProviderEnvKey(raw string) (stripped string, isEnvProvider b
 	return "", false, false
 }
 
+// stripPSAssignPrefixForEnv removes a leading PowerShell scalar assignment prefix
+// (e.g. `$x = Set-Item Env:... -PassThru` or `[void](...)`) so inner env mutations
+// remain visible even when their return value is captured or discarded.
+func stripPSAssignPrefixForEnv(trimmed string) string {
+	s := strings.TrimSpace(trimmed)
+	for {
+		if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+			if closeIdx, code, _ := consumeBalancedParen(s, 0, DialectPowerShell); code == DenialNone && closeIdx == len(s)-1 {
+				s = strings.TrimSpace(s[1 : len(s)-1])
+				continue
+			}
+		}
+		if len(s) >= 6 && strings.EqualFold(s[:6], "[void]") {
+			s = strings.TrimSpace(s[6:])
+			continue
+		}
+		if strings.HasPrefix(s, "$") && !hasPowerShellEnvPrefix(s) {
+			i := 1
+			if i < len(s) && s[i] == '{' {
+				end := strings.IndexByte(s[i+1:], '}')
+				if end > 0 && isEnvAssignKey(s[i+1:i+1+end]) {
+					i = i + 1 + end + 1
+				} else {
+					break
+				}
+			} else {
+				nameStart := i
+				for i < len(s) && isIdentContByte(s[i]) {
+					i++
+				}
+				if i == nameStart || !isEnvAssignKey(s[nameStart:i]) {
+					break
+				}
+			}
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i++
+			}
+			if i < len(s) && s[i] == '=' && (i+1 >= len(s) || s[i+1] != '=') {
+				rhs := strings.TrimSpace(s[i+1:])
+				if rhs != "" {
+					return rhs
+				}
+			}
+		}
+		break
+	}
+	return s
+}
+
 // parseStandaloneEnvUpdatesForDialect detects shell-level environment assignments or removals
 // across PowerShell, POSIX, and cmd syntaxes.
 func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoCompat bool) ([]shellEnvUpdate, bool) {
@@ -440,11 +519,13 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 		return nil, false
 	}
 
+	psCandidate := trimmed
 	if dialect == DialectPowerShell || autoCompat {
 		if upd, ok := parsePowerShellDollarEnvAssign(trimmed); ok {
 			return []shellEnvUpdate{upd}, true
 		}
-		if upds, ok := parseEnvironmentSetEnvVar(trimmed); ok {
+		psCandidate = stripPSAssignPrefixForEnv(trimmed)
+		if upds, ok := parseEnvironmentSetEnvVar(psCandidate); ok {
 			return upds, true
 		}
 	}
@@ -461,7 +542,7 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 	var updates []shellEnvUpdate
 	cmd := strings.ToLower(tokens[0].val)
 
-	if (dialect == DialectPOSIX || autoCompat) && !tokens[0].quoted {
+	if dialect == DialectPOSIX || autoCompat {
 		switch cmd {
 		case "export":
 			for _, tok := range tokens[1:] {
@@ -516,10 +597,11 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 		return nil, false
 	}
 
-	if (dialect == DialectPowerShell || autoCompat) && !tokens[0].quoted {
-		psToks, psCode, _ := tokenizeSegmentForDialect(trimmed, DialectPowerShell, false)
-		if psCode == DenialNone && len(psToks) > 0 {
-			switch cmd {
+	if dialect == DialectPowerShell || autoCompat {
+		psToks, psCode, _ := tokenizeSegmentForDialect(psCandidate, DialectPowerShell, false)
+		if psCode == DenialNone && len(psToks) > 0 && (psCandidate != trimmed || !psToks[0].quoted) {
+			psCmd := strings.ToLower(psToks[0].val)
+			switch psCmd {
 			case "set-item", "si", "new-item", "ni":
 				var pathTok *shellToken
 				var nameTok *shellToken
@@ -532,8 +614,8 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 						flagName := low
 						colonVal := ""
 						hasColon := false
-						if ci := strings.IndexByte(low, ':'); ci > 0 {
-							flagName = low[:ci]
+						if ci := strings.IndexByte(t.val, ':'); ci > 0 {
+							flagName = strings.ToLower(t.val[:ci])
 							colonVal = t.val[ci+1:]
 							hasColon = true
 						}
@@ -603,7 +685,7 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 				}
 				key := canonicalTrackedEnvKeyWithCase(stripped, true)
 				if valTok == nil {
-					if cmd == "new-item" || cmd == "ni" {
+					if psCmd == "new-item" || psCmd == "ni" {
 						return []shellEnvUpdate{{name: key, val: "", set: true, caseInsensitive: true}}, true
 					}
 					return nil, false
@@ -641,8 +723,8 @@ func parseStandaloneEnvUpdatesForDialect(seg string, dialect ShellDialect, autoC
 						flagName := low
 						colonVal := ""
 						hasColon := false
-						if ci := strings.IndexByte(low, ':'); ci > 0 {
-							flagName = low[:ci]
+						if ci := strings.IndexByte(t.val, ':'); ci > 0 {
+							flagName = strings.ToLower(t.val[:ci])
 							colonVal = t.val[ci+1:]
 							hasColon = true
 						}
@@ -796,6 +878,9 @@ func canonicalTrackedEnvKeyWithCase(key string, caseInsensitive bool) string {
 	if canon := canonicalGitEnvKeyWithCase(key, caseInsensitive); canon != "" {
 		return canon
 	}
+	if canon := canonicalDisallowedGitEnvKeyWithCase(key, caseInsensitive); canon != "" {
+		return canon
+	}
 	if canon := canonicalOverrideTokenEnvKeyWithCase(key, caseInsensitive); canon != "" {
 		return canon
 	}
@@ -863,8 +948,42 @@ func segEnvHasAliasConfig(segEnv map[string]trackedEnvValue) bool {
 func segEnvHasDynamicGitEnv(segEnv map[string]trackedEnvValue, caseInsensitive bool) string {
 	for rawKey, b := range segEnv {
 		canon := canonicalGitEnvKeyWithCase(rawKey, caseInsensitive || runtime.GOOS == "windows")
+		if canon == "" {
+			canon = canonicalDisallowedGitEnvKeyWithCase(rawKey, caseInsensitive || runtime.GOOS == "windows")
+		}
 		if canon != "" && b.set && b.dynamic {
 			return fmt.Sprintf("CrossVerify gate: dynamically expanded environment variable %s cannot be resolved statically; failing closed.", canon)
+		}
+	}
+	return ""
+}
+
+func segEnvHasDisallowedGitEnv(segEnv map[string]trackedEnvValue, ignoreProcEnv bool, caseInsensitive bool) string {
+	disallowed := []string{
+		"GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	}
+	trackedSet := map[string]trackedEnvValue{}
+	for rawKey, b := range segEnv {
+		canon := canonicalDisallowedGitEnvKeyWithCase(rawKey, caseInsensitive || runtime.GOOS == "windows")
+		if canon == "" {
+			continue
+		}
+		trackedSet[canon] = b
+		if b.set && (b.dynamic || strings.TrimSpace(b.val) != "") {
+			return fmt.Sprintf("CrossVerify gate: %s override is not permitted on gated Git operations; failing closed.", canon)
+		}
+	}
+	if ignoreProcEnv {
+		return ""
+	}
+	for _, k := range disallowed {
+		if b, tracked := trackedSet[k]; tracked && !b.set {
+			continue
+		}
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return fmt.Sprintf("CrossVerify gate: %s environment override is not permitted on gated Git operations; failing closed.", k)
 		}
 	}
 	return ""

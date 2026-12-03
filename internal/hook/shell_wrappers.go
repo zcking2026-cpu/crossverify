@@ -31,6 +31,7 @@ type wrapperSpec struct {
 	childDynEnvErr        string
 	childCmdDelayed       bool
 	childOpaqueGitContext bool
+	childFromXargs        bool
 	failCode              DenialCode
 	failErr               string
 	noCommand             bool
@@ -68,6 +69,7 @@ func decodePowerShellEncodedCommand(raw string) (string, bool) {
 		u16[k] = uint16(rawBytes[2*k]) | uint16(rawBytes[2*k+1])<<8
 	}
 	decoded := string(utf16.Decode(u16))
+	decoded = strings.TrimPrefix(decoded, "\ufeff")
 	if strings.TrimSpace(decoded) == "" || strings.ContainsRune(decoded, '\x00') {
 		return "", false
 	}
@@ -192,7 +194,7 @@ func unwrapSimplePrefixWrapper(exe string, spec simplePrefixSpec, tokens []shell
 		}
 		if strings.HasPrefix(tok.val, "-") {
 			res.failCode = DenialUnsupportedSyntax
-			res.failErr = fmt.Sprintf("unsupported %s option %q", exe, tok.val)
+			res.failErr = fmt.Sprintf("unsupported %s option %q", exe, RedactSensitiveTokens(tok.val))
 			return res
 		}
 		break
@@ -271,6 +273,11 @@ func unwrapWrapperOrSubshell(
 				res.childWorkTree = newVal
 			}
 		}
+		if canon := canonicalDisallowedGitEnvKeyWithCase(key, ci); canon != "" {
+			if dyn && res.childDynEnvErr == "" {
+				res.childDynEnvErr = fmt.Sprintf("CrossVerify gate: dynamically expanded environment variable %s cannot be resolved statically; failing closed.", canon)
+			}
+		}
 		if canon := canonicalOverrideTokenEnvKeyWithCase(key, ci); canon != "" {
 			if set && !dyn {
 				res.childOverrideToken = strings.TrimSpace(val)
@@ -325,8 +332,7 @@ func unwrapWrapperOrSubshell(
 			if !stopFlags {
 				if tok.val == "--" {
 					stopFlags = true
-					j++
-					break
+					continue
 				}
 				if tok.val == "-" || tok.val == "-i" || tok.val == "--ignore-environment" {
 					res.childIndex = ""
@@ -452,19 +458,17 @@ func unwrapWrapperOrSubshell(
 				}
 				if strings.HasPrefix(tok.val, "-") {
 					res.failCode = DenialUnsupportedSyntax
-					res.failErr = fmt.Sprintf("unsupported env flag %q", tok.val)
+					res.failErr = fmt.Sprintf("unsupported env flag %q", RedactSensitiveTokens(tok.val))
 					return res
 				}
 			}
-			if !stopFlags {
-				if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
-					rawName := tok.val[:eq]
-					rawVal := tok.val[eq+1:]
-					val := unwrapEnvAssignmentValue(rawVal)
-					dyn := tok.hasExpand || valueHasDynamicExpansion(rawVal)
-					applyChildEnv(rawName, val, dyn, true, runtime.GOOS == "windows")
-					continue
-				}
+			if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
+				rawName := tok.val[:eq]
+				rawVal := tok.val[eq+1:]
+				val := unwrapEnvAssignmentValue(rawVal)
+				dyn := tok.hasExpand || valueHasDynamicExpansion(rawVal)
+				applyChildEnv(rawName, val, dyn, true, runtime.GOOS == "windows")
+				continue
 			}
 			break
 		}
@@ -489,8 +493,7 @@ func unwrapWrapperOrSubshell(
 			if !stopFlags {
 				if tok.val == "--" {
 					stopFlags = true
-					j++
-					break
+					continue
 				}
 				if tok.val == "-E" || tok.val == "--preserve-env" || tok.val == "-n" || tok.val == "--non-interactive" ||
 					tok.val == "-H" || tok.val == "--set-home" || tok.val == "-S" || tok.val == "--stdin" ||
@@ -541,19 +544,17 @@ func unwrapWrapperOrSubshell(
 				}
 				if strings.HasPrefix(tok.val, "-") {
 					res.failCode = DenialUnsupportedSyntax
-					res.failErr = fmt.Sprintf("unmodeled sudo option %q; failing closed", tok.val)
+					res.failErr = fmt.Sprintf("unmodeled sudo option %q; failing closed", RedactSensitiveTokens(tok.val))
 					return res
 				}
 			}
-			if !stopFlags {
-				if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
-					rawName := tok.val[:eq]
-					rawVal := tok.val[eq+1:]
-					val := unwrapEnvAssignmentValue(rawVal)
-					dyn := tok.hasExpand || valueHasDynamicExpansion(rawVal)
-					applyChildEnv(rawName, val, dyn, true, runtime.GOOS == "windows")
-					continue
-				}
+			if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
+				rawName := tok.val[:eq]
+				rawVal := tok.val[eq+1:]
+				val := unwrapEnvAssignmentValue(rawVal)
+				dyn := tok.hasExpand || valueHasDynamicExpansion(rawVal)
+				applyChildEnv(rawName, val, dyn, true, runtime.GOOS == "windows")
+				continue
 			}
 			break
 		}
@@ -677,80 +678,1002 @@ func unwrapWrapperOrSubshell(
 		res.childTokens = tokens[j+1:]
 		return res
 
-	case "sh", "sh.exe", "bash", "bash.exe", "zsh", "zsh.exe", "dash", "dash.exe":
+	case "setsid", "setsid.exe":
 		res.isWrapper = true
-		res.childDialect = DialectPOSIX
-		for j := 1; j < len(tokens); j++ {
+		res.childDialect = dialect
+		j := 1
+		for ; j < len(tokens); j++ {
 			tok := tokens[j]
 			if tok.val == "--" {
-				res.failCode = DenialSyntaxOpaqueExec
-				res.failErr = "POSIX shell positional script execution is opaque"
+				j++
+				break
+			}
+			if tok.val == "-h" || tok.val == "--help" || tok.val == "-V" || tok.val == "--version" {
+				res.noCommand = true
 				return res
 			}
+			if tok.val == "--ctty" || tok.val == "--wait" || tok.val == "--fork" {
+				continue
+			}
 			if strings.HasPrefix(tok.val, "--") {
-				if tok.val == "--rcfile" || tok.val == "--init-file" ||
-					strings.HasPrefix(tok.val, "--rcfile=") || strings.HasPrefix(tok.val, "--init-file=") {
-					res.failCode = DenialSyntaxOpaqueExec
-					res.failErr = fmt.Sprintf("shell init option %q alters execution context; failing closed", tok.val)
-					return res
-				}
-				if tok.val == "--help" || tok.val == "--version" {
-					res.noCommand = true
-					return res
-				}
-				if tok.val == "--login" || tok.val == "--norc" || tok.val == "--noprofile" || tok.val == "--posix" {
-					continue
-				}
 				res.failCode = DenialUnsupportedSyntax
-				res.failErr = fmt.Sprintf("unrecognized shell option %q; failing closed", tok.val)
+				res.failErr = fmt.Sprintf("unsupported setsid option %q", RedactSensitiveTokens(tok.val))
 				return res
 			}
 			if strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 {
-				flags := tok.val[1:]
-				if strings.ContainsRune(flags, 's') {
-					res.failCode = DenialSyntaxOpaqueExec
-					res.failErr = "shell -s reads commands from stdin; failing closed"
-					return res
-				}
-				if strings.ContainsRune(flags, 'c') {
-					if j+1 >= len(tokens) {
-						res.failCode = DenialSyntaxOpaqueExec
-						res.failErr = "shell -c missing command payload"
+				for k := 1; k < len(tok.val); k++ {
+					switch tok.val[k] {
+					case 'c', 'w', 'f':
+					case 'h', 'V':
+						res.noCommand = true
 						return res
-					}
-					payloadTok := tokens[j+1]
-					if payloadTok.val == "-" || strings.TrimSpace(payloadTok.val) == "" {
-						res.failCode = DenialSyntaxOpaqueExec
-						res.failErr = "shell -c has empty or stdin payload"
-						return res
-					}
-					if isDollarVarStart(payloadTok.val, 0) && !strings.ContainsAny(payloadTok.val, " \t;&|") {
-						res.failCode = DenialSyntaxOpaqueExec
-						res.failErr = "shell -c with dynamic variable payload is opaque"
-						return res
-					}
-					res.childScript = payloadTok.val
-					return res
-				}
-				if strings.HasSuffix(flags, "o") || strings.HasSuffix(flags, "O") {
-					if j+1 >= len(tokens) {
+					default:
 						res.failCode = DenialUnsupportedSyntax
-						res.failErr = fmt.Sprintf("shell option %q missing argument", tok.val)
+						res.failErr = fmt.Sprintf("unsupported setsid option %q", RedactSensitiveTokens(tok.val))
 						return res
 					}
-					j++
 				}
 				continue
 			}
-			if strings.HasPrefix(tok.val, "+") && len(tok.val) > 1 {
-				flags := tok.val[1:]
-				if strings.HasSuffix(flags, "o") || strings.HasSuffix(flags, "O") {
+			break
+		}
+		if j >= len(tokens) {
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "ionice":
+		res.isWrapper = true
+		res.childDialect = dialect
+		sawPID := false
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "-h" || tok.val == "--help" || tok.val == "-V" || tok.val == "--version" {
+				res.noCommand = true
+				return res
+			}
+			if tok.val == "-t" || tok.val == "--ignore" {
+				continue
+			}
+			if tok.val == "-c" || tok.val == "--class" || tok.val == "-n" || tok.val == "--classdata" || tok.val == "-p" || tok.val == "--pid" || tok.val == "-P" || tok.val == "--pgid" || tok.val == "-u" || tok.val == "--uid" {
+				if tok.val == "-p" || tok.val == "--pid" || tok.val == "-P" || tok.val == "--pgid" || tok.val == "-u" || tok.val == "--uid" {
+					sawPID = true
+				}
+				if j+1 >= len(tokens) {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("ionice %s missing value", tok.val)
+					return res
+				}
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok.val, "--class=") || strings.HasPrefix(tok.val, "--classdata=") {
+				continue
+			}
+			if strings.HasPrefix(tok.val, "--pid=") || strings.HasPrefix(tok.val, "--pgid=") || strings.HasPrefix(tok.val, "--uid=") {
+				sawPID = true
+				continue
+			}
+			if strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 && !strings.HasPrefix(tok.val, "--") {
+				handled := true
+				needArg := false
+				for k := 1; k < len(tok.val); k++ {
+					switch tok.val[k] {
+					case 't':
+					case 'c', 'n':
+						if k < len(tok.val)-1 {
+							k = len(tok.val)
+						} else {
+							needArg = true
+						}
+					case 'p', 'P', 'u':
+						sawPID = true
+						if k < len(tok.val)-1 {
+							k = len(tok.val)
+						} else {
+							needArg = true
+						}
+					default:
+						handled = false
+					}
+					if !handled {
+						break
+					}
+				}
+				if handled {
+					if needArg {
+						if j+1 >= len(tokens) {
+							res.failCode = DenialUnsupportedSyntax
+							res.failErr = fmt.Sprintf("ionice %q missing value", RedactSensitiveTokens(tok.val))
+							return res
+						}
+						j++
+					}
+					continue
+				}
+			}
+			if strings.HasPrefix(tok.val, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unsupported ionice option %q", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			break
+		}
+		if j >= len(tokens) || sawPID {
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "taskset":
+		res.isWrapper = true
+		res.childDialect = dialect
+		sawPID := false
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "-h" || tok.val == "--help" || tok.val == "-V" || tok.val == "--version" {
+				res.noCommand = true
+				return res
+			}
+			if tok.val == "-a" || tok.val == "--all-tasks" || tok.val == "-c" || tok.val == "--cpu-list" {
+				continue
+			}
+			if tok.val == "-p" || tok.val == "--pid" {
+				sawPID = true
+				continue
+			}
+			if strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 && !strings.HasPrefix(tok.val, "--") {
+				handled := true
+				for k := 1; k < len(tok.val); k++ {
+					switch tok.val[k] {
+					case 'a', 'c':
+					case 'p':
+						sawPID = true
+					default:
+						handled = false
+					}
+					if !handled {
+						break
+					}
+				}
+				if handled {
+					continue
+				}
+			}
+			if strings.HasPrefix(tok.val, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unsupported taskset option %q", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			break
+		}
+		if j >= len(tokens) || sawPID {
+			res.noCommand = true
+			return res
+		}
+		// Consume <mask> or <cpu-list>.
+		j++
+		if j >= len(tokens) {
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "chrt":
+		res.isWrapper = true
+		res.childDialect = dialect
+		sawPID := false
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "-h" || tok.val == "--help" || tok.val == "-V" || tok.val == "--version" || tok.val == "-m" || tok.val == "--max" {
+				res.noCommand = true
+				return res
+			}
+			if tok.val == "-p" || tok.val == "--pid" {
+				sawPID = true
+				continue
+			}
+			if tok.val == "-a" || tok.val == "--all-tasks" || tok.val == "-b" || tok.val == "--batch" ||
+				tok.val == "-d" || tok.val == "--deadline" || tok.val == "-f" || tok.val == "--fifo" ||
+				tok.val == "-i" || tok.val == "--idle" || tok.val == "-o" || tok.val == "--other" ||
+				tok.val == "-r" || tok.val == "--rr" || tok.val == "-R" || tok.val == "--reset-on-fork" ||
+				tok.val == "-v" || tok.val == "--verbose" {
+				continue
+			}
+			if tok.val == "--sched-runtime" || tok.val == "--sched-period" || tok.val == "--sched-deadline" || tok.val == "-T" || tok.val == "-P" || tok.val == "-D" {
+				if j+1 >= len(tokens) {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("chrt %s missing value", tok.val)
+					return res
+				}
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok.val, "--sched-runtime=") || strings.HasPrefix(tok.val, "--sched-period=") || strings.HasPrefix(tok.val, "--sched-deadline=") {
+				continue
+			}
+			if strings.HasPrefix(tok.val, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unsupported chrt option %q", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			break
+		}
+		if j >= len(tokens) || sawPID {
+			res.noCommand = true
+			return res
+		}
+		// Consume <priority>.
+		j++
+		if j >= len(tokens) {
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "flock":
+		res.isWrapper = true
+		res.childDialect = dialect
+		sawLockTarget := false
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "-h" || tok.val == "--help" || tok.val == "-V" || tok.val == "--version" {
+				res.noCommand = true
+				return res
+			}
+			if tok.val == "-s" || tok.val == "--shared" || tok.val == "-x" || tok.val == "--exclusive" ||
+				tok.val == "-u" || tok.val == "--unlock" || tok.val == "-n" || tok.val == "--nonblock" || tok.val == "--nb" ||
+				tok.val == "-F" || tok.val == "--no-fork" || tok.val == "-o" || tok.val == "--close" || tok.val == "--verbose" {
+				continue
+			}
+			if tok.val == "-w" || tok.val == "--wait" || tok.val == "--timeout" || tok.val == "-E" || tok.val == "--conflict-exit-code" {
+				if j+1 >= len(tokens) {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("flock %s missing value", tok.val)
+					return res
+				}
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok.val, "--wait=") || strings.HasPrefix(tok.val, "--timeout=") || strings.HasPrefix(tok.val, "--conflict-exit-code=") {
+				continue
+			}
+			if tok.val == "-c" || tok.val == "--command" {
+				if j+1 >= len(tokens) || isTokenDynamic(tokens[j+1], dialect) || strings.TrimSpace(tokens[j+1].val) == "" {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "flock -c missing or dynamic command payload"
+					return res
+				}
+				res.childDialect = DialectPOSIX
+				res.childScript = tokens[j+1].val
+				return res
+			}
+			if strings.HasPrefix(tok.val, "--command=") {
+				cmdStr := tok.val[len("--command="):]
+				if strings.TrimSpace(cmdStr) == "" || valueHasDynamicExpansion(cmdStr) {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "flock --command= empty or dynamic payload"
+					return res
+				}
+				res.childDialect = DialectPOSIX
+				res.childScript = cmdStr
+				return res
+			}
+			if strings.HasPrefix(tok.val, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unsupported flock option %q", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			if !sawLockTarget {
+				sawLockTarget = true
+				continue
+			}
+			break
+		}
+		if j >= len(tokens) {
+			res.noCommand = true
+			return res
+		}
+		if !sawLockTarget {
+			// Skip lockfile/fd right after `--` if present.
+			j++
+			if j >= len(tokens) {
+				res.noCommand = true
+				return res
+			}
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "caffeinate":
+		res.isWrapper = true
+		res.childDialect = dialect
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "-t" || tok.val == "-w" {
+				if j+1 >= len(tokens) {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("caffeinate %s missing value", tok.val)
+					return res
+				}
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 && !strings.HasPrefix(tok.val, "--") {
+				handled := true
+				needArg := false
+				for k := 1; k < len(tok.val); k++ {
+					switch tok.val[k] {
+					case 'd', 'i', 'm', 's', 'u':
+					case 't', 'w':
+						if k < len(tok.val)-1 {
+							k = len(tok.val)
+						} else {
+							needArg = true
+						}
+					default:
+						handled = false
+					}
+					if !handled {
+						break
+					}
+				}
+				if handled {
+					if needArg {
+						if j+1 >= len(tokens) {
+							res.failCode = DenialUnsupportedSyntax
+							res.failErr = fmt.Sprintf("caffeinate %q missing value", RedactSensitiveTokens(tok.val))
+							return res
+						}
+						j++
+					}
+					continue
+				}
+			}
+			if strings.HasPrefix(tok.val, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unsupported caffeinate option %q", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			break
+		}
+		if j >= len(tokens) {
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "fakeroot":
+		res.isWrapper = true
+		res.childDialect = dialect
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "-h" || tok.val == "--help" || tok.val == "-v" || tok.val == "--version" {
+				res.noCommand = true
+				return res
+			}
+			if tok.val == "-u" || tok.val == "--unknown-is-real" {
+				continue
+			}
+			if tok.val == "-l" || tok.val == "--lib" || tok.val == "-f" || tok.val == "--faked" ||
+				tok.val == "-s" || tok.val == "-i" || tok.val == "-b" || tok.val == "--fd-base" {
+				if j+1 >= len(tokens) {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("fakeroot %s missing value", tok.val)
+					return res
+				}
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok.val, "--lib=") || strings.HasPrefix(tok.val, "--faked=") || strings.HasPrefix(tok.val, "--fd-base=") {
+				continue
+			}
+			if strings.HasPrefix(tok.val, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unsupported fakeroot option %q", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			break
+		}
+		if j >= len(tokens) {
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "strace":
+		res.isWrapper = true
+		res.childDialect = dialect
+		sawPID := false
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "-h" || tok.val == "--help" || tok.val == "-V" || tok.val == "--version" {
+				res.noCommand = true
+				return res
+			}
+			if strings.HasPrefix(tok.val, "--") {
+				switch {
+				case tok.val == "--follow-forks" || tok.val == "--output-separately" || tok.val == "--verbose" ||
+					tok.val == "--quiet" || tok.val == "--summary" || tok.val == "--summary-only" ||
+					tok.val == "--syscall-times" || tok.val == "--seccomp-bpf" || tok.val == "--tips":
+					continue
+				case tok.val == "--user":
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "strace --user missing argument"
+						return res
+					}
+					res.childOpaqueGitContext = true
 					j++
+					continue
+				case strings.HasPrefix(tok.val, "--user="):
+					res.childOpaqueGitContext = true
+					continue
+				case tok.val == "--env":
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "strace --env missing argument"
+						return res
+					}
+					ev := tokens[j+1]
+					if eq := strings.IndexByte(ev.val, '='); eq > 0 && isEnvAssignKey(ev.val[:eq]) {
+						rawVal := ev.val[eq+1:]
+						applyChildEnv(ev.val[:eq], unwrapEnvAssignmentValue(rawVal), ev.hasExpand || valueHasDynamicExpansion(rawVal), true, runtime.GOOS == "windows")
+					} else if isEnvAssignKey(ev.val) {
+						applyChildEnv(ev.val, "", false, false, runtime.GOOS == "windows")
+					}
+					j++
+					continue
+				case strings.HasPrefix(tok.val, "--env="):
+					raw := tok.val[len("--env="):]
+					if eq := strings.IndexByte(raw, '='); eq > 0 && isEnvAssignKey(raw[:eq]) {
+						rawVal := raw[eq+1:]
+						applyChildEnv(raw[:eq], unwrapEnvAssignmentValue(rawVal), valueHasDynamicExpansion(rawVal), true, runtime.GOOS == "windows")
+					} else if isEnvAssignKey(raw) {
+						applyChildEnv(raw, "", false, false, runtime.GOOS == "windows")
+					}
+					continue
+				case tok.val == "--attach":
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = "strace --attach missing PID"
+						return res
+					}
+					sawPID = true
+					j++
+					continue
+				case strings.HasPrefix(tok.val, "--attach="):
+					sawPID = true
+					continue
+				case tok.val == "--output" || tok.val == "--trace" || tok.val == "--string-limit" ||
+					tok.val == "--columns" || tok.val == "--sort-by" || tok.val == "--trace-path" ||
+					tok.val == "--argv0":
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = fmt.Sprintf("strace %s missing argument", tok.val)
+						return res
+					}
+					j++
+					continue
+				case strings.HasPrefix(tok.val, "--output=") || strings.HasPrefix(tok.val, "--trace=") ||
+					strings.HasPrefix(tok.val, "--string-limit=") || strings.HasPrefix(tok.val, "--columns=") ||
+					strings.HasPrefix(tok.val, "--sort-by=") || strings.HasPrefix(tok.val, "--trace-path=") ||
+					strings.HasPrefix(tok.val, "--argv0="):
+					continue
+				default:
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("unsupported strace option %q", RedactSensitiveTokens(tok.val))
+					return res
+				}
+			}
+			if strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 {
+				flags := tok.val[1:]
+				for k := 0; k < len(flags); k++ {
+					fch := flags[k]
+					switch fch {
+					case 'f', 'F', 'v', 'q', 't', 'T', 'r', 'c', 'C', 'k', 'x', 'y', 'Y', 'z', 'Z', 'd', 'D', 'i', 'n', 'w', 'A', 'X':
+						continue
+					case 'h', 'V':
+						res.noCommand = true
+						return res
+					case 'e', 'o', 's', 'S', 'p', 'P', 'a', 'E', 'u', 'I', 'O', 'U':
+						var valStr string
+						var valTok shellToken
+						if k+1 < len(flags) {
+							valStr = flags[k+1:]
+							valTok = shellToken{val: valStr, hasExpand: valueHasDynamicExpansion(valStr)}
+							k = len(flags)
+						} else {
+							if j+1 >= len(tokens) {
+								res.failCode = DenialUnsupportedSyntax
+								res.failErr = fmt.Sprintf("strace -%c missing argument", fch)
+								return res
+							}
+							j++
+							valTok = tokens[j]
+							valStr = valTok.val
+							k = len(flags)
+						}
+						if fch == 'u' {
+							res.childOpaqueGitContext = true
+						} else if fch == 'p' {
+							sawPID = true
+						} else if fch == 'E' {
+							if eq := strings.IndexByte(valStr, '='); eq > 0 && isEnvAssignKey(valStr[:eq]) {
+								rawVal := valStr[eq+1:]
+								applyChildEnv(valStr[:eq], unwrapEnvAssignmentValue(rawVal), valTok.hasExpand || valueHasDynamicExpansion(rawVal), true, runtime.GOOS == "windows")
+							} else if isEnvAssignKey(valStr) {
+								applyChildEnv(valStr, "", false, false, runtime.GOOS == "windows")
+							}
+						}
+					default:
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = fmt.Sprintf("unsupported strace option %q", RedactSensitiveTokens(tok.val))
+						return res
+					}
 				}
 				continue
+			}
+			break
+		}
+		if j >= len(tokens) || sawPID {
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "busybox", "busybox.exe":
+		res.isWrapper = true
+		res.childDialect = DialectPOSIX
+		if len(tokens) < 2 {
+			res.noCommand = true
+			return res
+		}
+		appletTok := tokens[1]
+		if appletTok.val == "--help" || appletTok.val == "--list" || appletTok.val == "--list-full" || appletTok.val == "--install" {
+			res.noCommand = true
+			return res
+		}
+		if isTokenDynamic(appletTok, dialect) {
+			res.failCode = DenialSyntaxDynamicExec
+			res.failErr = "busybox dynamic applet cannot be resolved statically"
+			return res
+		}
+		applet := exeBaseName(appletTok.val)
+		if strings.HasPrefix(applet, "-") {
+			res.failCode = DenialUnsupportedSyntax
+			res.failErr = fmt.Sprintf("unsupported busybox option %q", RedactSensitiveTokens(appletTok.val))
+			return res
+		}
+		child := make([]shellToken, 0, len(tokens)-1)
+		if applet == "ash" || applet == "hush" {
+			shTok := appletTok
+			shTok.val = "sh"
+			child = append(child, shTok)
+			child = append(child, tokens[2:]...)
+		} else {
+			child = append(child, tokens[1:]...)
+		}
+		res.childTokens = child
+		return res
+
+	case "doas":
+		res.isWrapper = true
+		res.childDialect = dialect
+		res.childOpaqueGitContext = true
+		sawShell := false
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "-L" {
+				res.noCommand = true
+				return res
+			}
+			if tok.val == "-n" || tok.val == "-s" {
+				if tok.val == "-s" {
+					sawShell = true
+				}
+				continue
+			}
+			if tok.val == "-C" || tok.val == "-u" || tok.val == "-a" {
+				if j+1 >= len(tokens) {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("doas %s missing argument", tok.val)
+					return res
+				}
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok.val, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unsupported doas option %q", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			break
+		}
+		if j >= len(tokens) {
+			if sawShell {
+				res.failCode = DenialSyntaxOpaqueExec
+				res.failErr = "doas -s interactive shell is opaque; failing closed"
+				return res
+			}
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "runuser", "su":
+		res.isWrapper = true
+		res.childDialect = DialectPOSIX
+		res.childOpaqueGitContext = true
+		sawUserFlag := false
+		sawPositionalUser := false
+		var cmdPayload *shellToken
+		stopFlags := false
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if !stopFlags {
+				if tok.val == "--" {
+					stopFlags = true
+					j++
+					break
+				}
+				if exe == "su" && tok.val == "-" {
+					continue
+				}
+				if tok.val == "-h" || tok.val == "--help" || tok.val == "-V" || tok.val == "--version" {
+					res.noCommand = true
+					return res
+				}
+				if tok.val == "-l" || tok.val == "--login" || tok.val == "-m" || tok.val == "-p" ||
+					tok.val == "--preserve-environment" || tok.val == "-P" || tok.val == "--pty" {
+					continue
+				}
+				if tok.val == "-c" || tok.val == "--command" || tok.val == "--session-command" {
+					if j+1 >= len(tokens) {
+						res.failCode = DenialSyntaxOpaqueExec
+						res.failErr = fmt.Sprintf("%s %s missing command payload", exe, tok.val)
+						return res
+					}
+					j++
+					t := tokens[j]
+					cmdPayload = &t
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--command=") {
+					val := tok.val[len("--command="):]
+					t := shellToken{val: val, hasExpand: tok.hasExpand || valueHasDynamicExpansion(val)}
+					cmdPayload = &t
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--session-command=") {
+					val := tok.val[len("--session-command="):]
+					t := shellToken{val: val, hasExpand: tok.hasExpand || valueHasDynamicExpansion(val)}
+					cmdPayload = &t
+					continue
+				}
+				if tok.val == "-u" || tok.val == "--user" || tok.val == "-g" || tok.val == "--group" ||
+					tok.val == "-G" || tok.val == "--supp-group" || tok.val == "-s" || tok.val == "--shell" ||
+					tok.val == "-w" || tok.val == "--whitelist-environment" || (exe == "su" && tok.val == "-f") {
+					if tok.val == "-u" || tok.val == "--user" {
+						sawUserFlag = true
+					}
+					if j+1 >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = fmt.Sprintf("%s %s missing argument", exe, tok.val)
+						return res
+					}
+					j++
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--user=") {
+					sawUserFlag = true
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--group=") || strings.HasPrefix(tok.val, "--supp-group=") ||
+					strings.HasPrefix(tok.val, "--shell=") || strings.HasPrefix(tok.val, "--whitelist-environment=") {
+					continue
+				}
+				if strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 && !strings.HasPrefix(tok.val, "--") {
+					flags := tok.val[1:]
+					handled := true
+					sawCInCluster := false
+					needOptArg := false
+					for k := 0; k < len(flags); k++ {
+						switch flags[k] {
+						case 'l', 'm', 'p', 'P', 'f':
+						case 'h', 'V':
+							res.noCommand = true
+							return res
+						case 'c':
+							sawCInCluster = true
+							needOptArg = true
+						case 's', 'g', 'G', 'w', 'u':
+							if flags[k] == 'u' {
+								sawUserFlag = true
+							}
+							needOptArg = true
+						default:
+							handled = false
+						}
+						if !handled {
+							break
+						}
+					}
+					if handled {
+						if needOptArg {
+							if j+1 >= len(tokens) {
+								if sawCInCluster {
+									res.failCode = DenialSyntaxOpaqueExec
+									res.failErr = fmt.Sprintf("%s -c missing command payload", exe)
+									return res
+								}
+								res.failCode = DenialUnsupportedSyntax
+								res.failErr = fmt.Sprintf("%s %q missing argument", exe, RedactSensitiveTokens(tok.val))
+								return res
+							}
+							j++
+							if sawCInCluster {
+								t := tokens[j]
+								cmdPayload = &t
+							}
+						}
+						continue
+					}
+				}
+				if strings.HasPrefix(tok.val, "-") {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("unsupported %s option %q", exe, RedactSensitiveTokens(tok.val))
+					return res
+				}
+			}
+			if exe == "runuser" && sawUserFlag {
+				break
+			}
+			if !sawPositionalUser {
+				sawPositionalUser = true
+				continue
+			}
+			break
+		}
+		if cmdPayload != nil {
+			if cmdPayload.val == "-" || strings.TrimSpace(cmdPayload.val) == "" {
+				res.failCode = DenialSyntaxOpaqueExec
+				res.failErr = fmt.Sprintf("%s -c empty or stdin payload is opaque", exe)
+				return res
+			}
+			if isDollarVarStart(cmdPayload.val, 0) && !strings.ContainsAny(cmdPayload.val, " \t;&|") {
+				res.failCode = DenialSyntaxOpaqueExec
+				res.failErr = fmt.Sprintf("%s -c dynamic payload is opaque", exe)
+				return res
+			}
+			res.childScript = cmdPayload.val
+			return res
+		}
+		if exe == "runuser" && sawUserFlag && j < len(tokens) {
+			res.childTokens = tokens[j:]
+			return res
+		}
+		res.failCode = DenialSyntaxOpaqueExec
+		res.failErr = fmt.Sprintf("%s interactive session without command is opaque; failing closed", exe)
+		return res
+
+	case "xargs":
+		res.isWrapper = true
+		res.childFromXargs = true
+		res.childDialect = dialect
+		if res.childDialect == "" || res.childDialect == DialectAuto {
+			res.childDialect = DialectPOSIX
+		}
+		j := 1
+		for ; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok.val == "--" {
+				j++
+				break
+			}
+			if tok.val == "--help" || tok.val == "--version" || tok.val == "--show-limits" {
+				res.noCommand = true
+				return res
+			}
+			if tok.val == "-0" || tok.val == "--null" || tok.val == "-p" || tok.val == "--interactive" ||
+				tok.val == "-r" || tok.val == "--no-run-if-empty" || tok.val == "-t" || tok.val == "--verbose" ||
+				tok.val == "-x" || tok.val == "--exit" || tok.val == "-o" || tok.val == "--open-tty" ||
+				tok.val == "-i" || tok.val == "--replace" || tok.val == "-e" || tok.val == "--eof" {
+				continue
+			}
+			if tok.val == "-a" || tok.val == "--arg-file" || tok.val == "-d" || tok.val == "--delimiter" ||
+				tok.val == "-E" || tok.val == "-I" || tok.val == "-L" || tok.val == "--max-lines" ||
+				tok.val == "-l" || tok.val == "-n" || tok.val == "--max-args" ||
+				tok.val == "-P" || tok.val == "--max-procs" || tok.val == "-s" || tok.val == "--max-chars" {
+				if j+1 >= len(tokens) {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("xargs %s missing argument", tok.val)
+					return res
+				}
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok.val, "--arg-file=") || strings.HasPrefix(tok.val, "--delimiter=") ||
+				strings.HasPrefix(tok.val, "--eof=") || strings.HasPrefix(tok.val, "--replace=") ||
+				strings.HasPrefix(tok.val, "--max-lines=") || strings.HasPrefix(tok.val, "--max-args=") ||
+				strings.HasPrefix(tok.val, "--max-procs=") || strings.HasPrefix(tok.val, "--max-chars=") {
+				continue
+			}
+			if strings.HasPrefix(tok.val, "-") && len(tok.val) > 1 && !strings.HasPrefix(tok.val, "--") {
+				flags := tok.val[1:]
+				handled := true
+				needOptArg := false
+				for k := 0; k < len(flags); k++ {
+					switch flags[k] {
+					case '0', 'p', 'r', 't', 'x', 'o', 'e', 'i':
+					case 'a', 'd', 'E', 'I', 'L', 'l', 'n', 'P', 's':
+						if k+1 < len(flags) {
+							k = len(flags)
+						} else {
+							needOptArg = true
+						}
+					default:
+						handled = false
+					}
+					if !handled {
+						break
+					}
+				}
+				if handled {
+					if needOptArg {
+						if j+1 >= len(tokens) {
+							res.failCode = DenialUnsupportedSyntax
+							res.failErr = fmt.Sprintf("xargs %q missing argument", RedactSensitiveTokens(tok.val))
+							return res
+						}
+						j++
+					}
+					continue
+				}
+			}
+			if strings.HasPrefix(tok.val, "-") {
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unsupported xargs option %q", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			break
+		}
+		if j >= len(tokens) {
+			res.noCommand = true
+			return res
+		}
+		res.childTokens = tokens[j:]
+		return res
+
+	case "sh", "sh.exe", "bash", "bash.exe", "zsh", "zsh.exe", "dash", "dash.exe":
+		res.isWrapper = true
+		res.childDialect = DialectPOSIX
+		stopFlags := false
+		sawC := false
+		for j := 1; j < len(tokens); j++ {
+			tok := tokens[j]
+			if !stopFlags {
+				if tok.val == "--" || tok.val == "-" {
+					stopFlags = true
+					continue
+				}
+				if strings.HasPrefix(tok.val, "--") {
+					if tok.val == "--rcfile" || tok.val == "--init-file" ||
+						strings.HasPrefix(tok.val, "--rcfile=") || strings.HasPrefix(tok.val, "--init-file=") {
+						res.failCode = DenialSyntaxOpaqueExec
+						res.failErr = fmt.Sprintf("shell init option %q alters execution context; failing closed", RedactSensitiveTokens(tok.val))
+						return res
+					}
+					if tok.val == "--help" || tok.val == "--version" {
+						res.noCommand = true
+						return res
+					}
+					if tok.val == "--login" || tok.val == "--norc" || tok.val == "--noprofile" || tok.val == "--posix" {
+						continue
+					}
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = fmt.Sprintf("unrecognized shell option %q; failing closed", RedactSensitiveTokens(tok.val))
+					return res
+				}
+				if (strings.HasPrefix(tok.val, "-") || strings.HasPrefix(tok.val, "+")) && len(tok.val) > 1 {
+					prefix := tok.val[0]
+					flags := tok.val[1:]
+					needOptArgs := 0
+					for k := 0; k < len(flags); k++ {
+						fch := flags[k]
+						if prefix == '-' && fch == 's' {
+							res.failCode = DenialSyntaxOpaqueExec
+							res.failErr = "shell -s reads commands from stdin; failing closed"
+							return res
+						}
+						if prefix == '-' && fch == 'c' {
+							sawC = true
+						}
+						if fch == 'o' || fch == 'O' {
+							needOptArgs++
+						}
+					}
+					if j+needOptArgs >= len(tokens) {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = fmt.Sprintf("shell option %q missing argument", RedactSensitiveTokens(tok.val))
+						return res
+					}
+					j += needOptArgs
+					continue
+				}
+			}
+			if sawC {
+				payloadTok := tok
+				if payloadTok.val == "-" || strings.TrimSpace(payloadTok.val) == "" {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "shell -c has empty or stdin payload"
+					return res
+				}
+				if isDollarVarStart(payloadTok.val, 0) && !strings.ContainsAny(payloadTok.val, " \t;&|") {
+					res.failCode = DenialSyntaxOpaqueExec
+					res.failErr = "shell -c with dynamic variable payload is opaque"
+					return res
+				}
+				res.childScript = payloadTok.val
+				return res
 			}
 			res.failCode = DenialSyntaxOpaqueExec
 			res.failErr = "POSIX shell positional script execution is opaque"
+			return res
+		}
+		if sawC {
+			res.failCode = DenialSyntaxOpaqueExec
+			res.failErr = "shell -c missing command payload"
 			return res
 		}
 		res.failCode = DenialSyntaxOpaqueExec
@@ -806,8 +1729,8 @@ func unwrapWrapperOrSubshell(
 			flagName := low
 			colonVal := ""
 			hasColon := false
-			if colonIdx := strings.IndexByte(low, ':'); colonIdx > 0 {
-				flagName = low[:colonIdx]
+			if colonIdx := strings.IndexByte(tok.val, ':'); colonIdx > 0 {
+				flagName = strings.ToLower(tok.val[:colonIdx])
 				colonVal = tok.val[colonIdx+1:]
 				hasColon = true
 			}
@@ -895,7 +1818,25 @@ func unwrapWrapperOrSubshell(
 				}
 				return res
 			}
-			if flagName == "-version" || flagName == "-v" || flagName == "-help" || flagName == "-h" || flagName == "-?" {
+			if isPSFlagPrefix(flagName, "-version", "-v") {
+				if exe == "powershell" || exe == "powershell.exe" {
+					vtok, ok := takeVal()
+					if !ok || strings.TrimSpace(vtok.val) == "" {
+						res.failCode = DenialUnsupportedSyntax
+						res.failErr = fmt.Sprintf("PowerShell option %q missing version value", RedactSensitiveTokens(tok.val))
+						return res
+					}
+					continue
+				}
+				if !hasColon && j+1 >= len(tokens) {
+					res.noCommand = true
+					return res
+				}
+				res.failCode = DenialUnsupportedSyntax
+				res.failErr = fmt.Sprintf("unexpected arguments after pwsh option %q; failing closed", RedactSensitiveTokens(tok.val))
+				return res
+			}
+			if flagName == "-help" || flagName == "-h" || flagName == "-?" {
 				res.noCommand = true
 				return res
 			}
@@ -923,7 +1864,7 @@ func unwrapWrapperOrSubshell(
 			}
 			if strings.HasPrefix(flagName, "-") {
 				res.failCode = DenialUnsupportedSyntax
-				res.failErr = fmt.Sprintf("unrecognized PowerShell option %q; failing closed", tok.val)
+				res.failErr = fmt.Sprintf("unrecognized PowerShell option %q; failing closed", RedactSensitiveTokens(tok.val))
 				return res
 			}
 			res.failCode = DenialSyntaxOpaqueExec
@@ -938,7 +1879,7 @@ func unwrapWrapperOrSubshell(
 		if dialect == DialectPOSIX && !autoCompat {
 			return res
 		}
-		if dialect == DialectCmd {
+		if dialect == DialectCmd || (autoCompat && exe == "start" && len(tokens) > 1 && strings.HasPrefix(tokens[1].val, "/") && !tokens[1].quoted) {
 			// cmd.exe internal `start`: start ["title"] [/D path] [/I] [/B] [/WAIT] [/MIN] [/MAX] cmd [args...]
 			res.isWrapper = true
 			res.childDialect = DialectCmd
@@ -992,8 +1933,8 @@ func unwrapWrapperOrSubshell(
 				flagName := low
 				colonVal := ""
 				hasColon := false
-				if c := strings.IndexByte(low, ':'); c > 0 {
-					flagName = low[:c]
+				if c := strings.IndexByte(tok.val, ':'); c > 0 {
+					flagName = strings.ToLower(tok.val[:c])
 					colonVal = tok.val[c+1:]
 					hasColon = true
 				}
@@ -1056,7 +1997,7 @@ func unwrapWrapperOrSubshell(
 					res.childIgnoreEnv = true
 				default:
 					res.failCode = DenialUnsupportedSyntax
-					res.failErr = fmt.Sprintf("Start-Process unmodeled option %q; failing closed", tok.val)
+					res.failErr = fmt.Sprintf("Start-Process unmodeled option %q; failing closed", RedactSensitiveTokens(tok.val))
 					return res
 				}
 				continue
@@ -1136,7 +2077,7 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 			continue
 		}
 		if isTokenDynamic(argTok, dialect) || ((dialect == DialectPowerShell || autoCompat) && strings.HasPrefix(argTok.val, "@") && !argTok.quoted) {
-			return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify subcommand %q cannot be verified; failing closed", argTok.val)), true
+			return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify subcommand %q cannot be verified; failing closed", RedactSensitiveTokens(argTok.val))), true
 		}
 		if strings.EqualFold(argTok.val, "approve") {
 			return ParseResult{

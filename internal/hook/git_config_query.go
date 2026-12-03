@@ -190,6 +190,7 @@ func checkInvocationConfigContext(qctx configQueryContext, opts GitTargetOptions
 }
 
 func runSandboxBaselineConfigListQuery(qctx configQueryContext) (string, int, error) {
+	guardGitExec("runSandboxBaselineConfigListQuery")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -278,6 +279,7 @@ func buildConfigQueryEnv(qctx configQueryContext, cfgOpts configQueryOptions) []
 }
 
 func execGitConfigArgs(qctx configQueryContext, cfgOpts configQueryOptions, forceHardenedDefaults bool, cfgArgs ...string) (string, int, error) {
+	guardGitExec("execGitConfigArgs")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

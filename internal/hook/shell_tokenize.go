@@ -61,6 +61,13 @@ func hasBangVarPattern(s string) bool {
 }
 
 func consumeBalancedParen(s string, openIdx int, dialect ShellDialect) (closeIdx int, code DenialCode, errMsg string) {
+	return consumeBalancedParenWithDepth(s, openIdx, dialect, 1)
+}
+
+func consumeBalancedParenWithDepth(s string, openIdx int, dialect ShellDialect, parenDepth int) (closeIdx int, code DenialCode, errMsg string) {
+	if parenDepth > maxParenDepth {
+		return 0, DenialUnsupportedSyntax, "parenthesis nesting exceeded limit"
+	}
 	depth := 1
 	var quote byte
 	for i := openIdx + 1; i < len(s); i++ {
@@ -86,7 +93,7 @@ func consumeBalancedParen(s string, openIdx int, dialect ShellDialect) (closeIdx
 					}
 				}
 				if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
-					endIdx, c, msg := consumeBalancedParen(s, i+1, dialect)
+					endIdx, c, msg := consumeBalancedParenWithDepth(s, i+1, dialect, parenDepth+1)
 					if c != DenialNone {
 						return 0, c, msg
 					}
@@ -111,7 +118,7 @@ func consumeBalancedParen(s string, openIdx int, dialect ShellDialect) (closeIdx
 					continue
 				}
 				if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
-					endIdx, c, msg := consumeBalancedParen(s, i+1, dialect)
+					endIdx, c, msg := consumeBalancedParenWithDepth(s, i+1, dialect, parenDepth+1)
 					if c != DenialNone {
 						return 0, c, msg
 					}
@@ -153,6 +160,9 @@ func consumeBalancedParen(s string, openIdx int, dialect ShellDialect) (closeIdx
 		}
 		if ch == '(' {
 			depth++
+			if depth+parenDepth-1 > maxParenDepth {
+				return 0, DenialUnsupportedSyntax, "parenthesis nesting exceeded limit"
+			}
 			continue
 		}
 		if ch == ')' {
@@ -272,6 +282,9 @@ func consumeBalancedBrace(s string, openIdx int, dialect ShellDialect) (closeIdx
 		}
 		if ch == '{' {
 			depth++
+			if depth > maxParenDepth {
+				return 0, DenialUnsupportedSyntax, "brace nesting exceeded limit"
+			}
 			continue
 		}
 		if ch == '}' {
@@ -316,6 +329,49 @@ func matchLineCont(s string, escIdx int) int {
 	return 0
 }
 
+type segBufTracker struct {
+	buf              strings.Builder
+	firstNonWS       byte
+	lastNonWS1       byte
+	lastNonWS2       byte
+	nonWSCount       int
+	sawWS            bool
+	hasContentForAmp bool
+}
+
+func (t *segBufTracker) reset() {
+	t.buf.Reset()
+	t.firstNonWS = 0
+	t.lastNonWS1 = 0
+	t.lastNonWS2 = 0
+	t.nonWSCount = 0
+	t.sawWS = false
+	t.hasContentForAmp = false
+}
+
+func (t *segBufTracker) writeByte(b byte) {
+	t.buf.WriteByte(b)
+	if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+		t.sawWS = true
+		return
+	}
+	if t.nonWSCount == 0 {
+		t.firstNonWS = b
+	}
+	t.lastNonWS2 = t.lastNonWS1
+	t.lastNonWS1 = b
+	t.nonWSCount++
+	if b != '(' || t.sawWS {
+		t.hasContentForAmp = true
+	}
+}
+
+func (t *segBufTracker) writeString(s string) {
+	for i := 0; i < len(s); i++ {
+		t.writeByte(s[i])
+	}
+}
+
 func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, autoCompat bool) ([]shellSegment, DenialCode, string) {
 	if dialect == DialectCmd {
 		return splitCmdSegmentsChecked(cmdLine)
@@ -324,14 +380,16 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 		dialect = DialectPOSIX
 	}
 	var segs []shellSegment
-	var cur strings.Builder
+	var cur segBufTracker
 	var quote byte
 	prevSep := ""
 	flush := func(nextSep string) {
-		if s := strings.TrimSpace(cur.String()); s != "" {
-			segs = append(segs, shellSegment{text: s, prevSep: prevSep, nextSep: nextSep})
+		if cur.hasContentForAmp || cur.nonWSCount > 0 {
+			if s := strings.TrimSpace(cur.buf.String()); s != "" {
+				segs = append(segs, shellSegment{text: s, prevSep: prevSep, nextSep: nextSep})
+			}
 		}
-		cur.Reset()
+		cur.reset()
 		prevSep = nextSep
 	}
 	for i := 0; i < len(cmdLine); i++ {
@@ -339,11 +397,11 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 		if quote != 0 {
 			if quote == '\'' {
 				if dialect == DialectPowerShell && ch == '\'' && i+1 < len(cmdLine) && cmdLine[i+1] == '\'' {
-					cur.WriteString("''")
+					cur.writeString("''")
 					i++
 					continue
 				}
-				cur.WriteByte(ch)
+				cur.writeByte(ch)
 				if ch == '\'' {
 					quote = 0
 				}
@@ -358,8 +416,8 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 					}
 					nxt := cmdLine[i+1]
 					if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' || nxt == '\n' {
-						cur.WriteByte(ch)
-						cur.WriteByte(nxt)
+						cur.writeByte(ch)
+						cur.writeByte(nxt)
 						i++
 						continue
 					}
@@ -369,7 +427,7 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 					if c != DenialNone {
 						return nil, c, msg
 					}
-					cur.WriteString(cmdLine[i : endIdx+1])
+					cur.writeString(cmdLine[i : endIdx+1])
 					i = endIdx
 					continue
 				}
@@ -378,19 +436,19 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 					if c != DenialNone {
 						return nil, c, msg
 					}
-					cur.WriteString(cmdLine[i : endIdx+1])
+					cur.writeString(cmdLine[i : endIdx+1])
 					i = endIdx
 					continue
 				}
 			} else { // DialectPowerShell
 				if ch == '`' && i+1 < len(cmdLine) {
-					cur.WriteByte(ch)
-					cur.WriteByte(cmdLine[i+1])
+					cur.writeByte(ch)
+					cur.writeByte(cmdLine[i+1])
 					i++
 					continue
 				}
 				if ch == '"' && i+1 < len(cmdLine) && cmdLine[i+1] == '"' {
-					cur.WriteString(`""`)
+					cur.writeString(`""`)
 					i++
 					continue
 				}
@@ -399,12 +457,12 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 					if c != DenialNone {
 						return nil, c, msg
 					}
-					cur.WriteString(cmdLine[i : endIdx+1])
+					cur.writeString(cmdLine[i : endIdx+1])
 					i = endIdx
 					continue
 				}
 			}
-			cur.WriteByte(ch)
+			cur.writeByte(ch)
 			if ch == '"' {
 				quote = 0
 			}
@@ -417,8 +475,8 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 				i += step - 1
 				continue
 			}
-			cur.WriteByte(ch)
-			cur.WriteByte(cmdLine[i+1])
+			cur.writeByte(ch)
+			cur.writeByte(cmdLine[i+1])
 			i++
 			continue
 		}
@@ -427,8 +485,8 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 				i += step - 1
 				continue
 			}
-			cur.WriteByte(ch)
-			cur.WriteByte(cmdLine[i+1])
+			cur.writeByte(ch)
+			cur.writeByte(cmdLine[i+1])
 			i++
 			continue
 		}
@@ -448,7 +506,7 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 		}
 		if ch == '\'' || ch == '"' {
 			quote = ch
-			cur.WriteByte(ch)
+			cur.writeByte(ch)
 			continue
 		}
 		if (ch == '$' || ((dialect == DialectPowerShell || autoCompat) && ch == '@')) && i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
@@ -456,7 +514,17 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 			if c != DenialNone {
 				return nil, c, msg
 			}
-			cur.WriteString(cmdLine[i : endIdx+1])
+			cur.writeString(cmdLine[i : endIdx+1])
+			i = endIdx
+			continue
+		}
+		if (dialect == DialectPOSIX || autoCompat) && (ch == '<' || ch == '>') && i+1 < len(cmdLine) && cmdLine[i+1] == '(' &&
+			(i == 0 || (cmdLine[i-1] != '<' && cmdLine[i-1] != '>')) {
+			endIdx, c, msg := consumeBalancedParen(cmdLine, i+1, dialect)
+			if c != DenialNone {
+				return nil, c, msg
+			}
+			cur.writeString(cmdLine[i : endIdx+1])
 			i = endIdx
 			continue
 		}
@@ -465,23 +533,25 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 			if c != DenialNone {
 				return nil, c, msg
 			}
-			cur.WriteString(cmdLine[i : endIdx+1])
+			cur.writeString(cmdLine[i : endIdx+1])
 			i = endIdx
 			continue
 		}
-		trimmedCurPre := strings.TrimSpace(cur.String())
-		isPSBraceCall := dialect == DialectPowerShell || (autoCompat && (trimmedCurPre == "&" || trimmedCurPre == "." ||
-			(strings.HasPrefix(trimmedCurPre, "$") && (strings.HasSuffix(trimmedCurPre, "=&") || strings.HasSuffix(trimmedCurPre, "= &") || strings.HasSuffix(trimmedCurPre, "=.") || strings.HasSuffix(trimmedCurPre, "= .")))))
-		if isPSBraceCall && ch == '{' {
-			// Skip PowerShell ${...} variable braces here; only scriptblock '{' needs brace balancing.
-			if i == 0 || cmdLine[i-1] != '$' {
-				endIdx, c, msg := consumeBalancedBrace(cmdLine, i, DialectPowerShell)
-				if c != DenialNone {
-					return nil, c, msg
+		if ch == '{' && (dialect == DialectPowerShell || autoCompat) {
+			isPSBraceCall := dialect == DialectPowerShell ||
+				(cur.nonWSCount == 1 && (cur.lastNonWS1 == '&' || cur.lastNonWS1 == '.')) ||
+				(cur.firstNonWS == '$' && cur.lastNonWS2 == '=' && (cur.lastNonWS1 == '&' || cur.lastNonWS1 == '.'))
+			if isPSBraceCall {
+				// Skip PowerShell ${...} variable braces here; only scriptblock '{' needs brace balancing.
+				if i == 0 || cmdLine[i-1] != '$' {
+					endIdx, c, msg := consumeBalancedBrace(cmdLine, i, DialectPowerShell)
+					if c != DenialNone {
+						return nil, c, msg
+					}
+					cur.writeString(cmdLine[i : endIdx+1])
+					i = endIdx
+					continue
 				}
-				cur.WriteString(cmdLine[i : endIdx+1])
-				i = endIdx
-				continue
 			}
 		}
 		if ch == '\n' || ch == '\r' || ch == ';' {
@@ -496,17 +566,16 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 			}
 			prevIsRedir := i > 0 && (cmdLine[i-1] == '>' || cmdLine[i-1] == '<')
 			nextIsRedir := i+1 < len(cmdLine) && cmdLine[i+1] == '>'
-			trimmedCur := strings.TrimSpace(cur.String())
-			isPSCallContext := (dialect == DialectPowerShell && (strings.HasSuffix(trimmedCur, "=") ||
-				strings.HasSuffix(trimmedCur, "(") ||
-				strings.HasSuffix(trimmedCur, "{") ||
-				strings.HasSuffix(trimmedCur, ","))) ||
-				(autoCompat && strings.HasPrefix(trimmedCur, "$") && strings.HasSuffix(trimmedCur, "="))
-			if !prevIsRedir && !nextIsRedir && !isPSCallContext && strings.TrimSpace(strings.TrimLeft(cur.String(), "(")) != "" {
+			isPSCallContext := (dialect == DialectPowerShell && (cur.lastNonWS1 == '=' ||
+				cur.lastNonWS1 == '(' ||
+				cur.lastNonWS1 == '{' ||
+				cur.lastNonWS1 == ',')) ||
+				(autoCompat && cur.firstNonWS == '$' && cur.lastNonWS1 == '=')
+			if !prevIsRedir && !nextIsRedir && !isPSCallContext && cur.hasContentForAmp {
 				flush("&")
 				continue
 			}
-			cur.WriteByte(ch)
+			cur.writeByte(ch)
 			continue
 		}
 		if ch == '|' {
@@ -518,7 +587,7 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 			}
 			continue
 		}
-		cur.WriteByte(ch)
+		cur.writeByte(ch)
 	}
 	if quote != 0 {
 		return nil, DenialSyntaxUnclosedQuote, fmt.Sprintf("unclosed %c quote in command", quote)
@@ -945,6 +1014,13 @@ func hasValidPSStaticTypePrefix(s string, typeEnd int, exprMode, allowInlineAssi
 }
 
 func hasValidPSMemberReceiver(s string, dotIdx int, exprMode, allowInlineAssign, allowComma bool) bool {
+	return hasValidPSMemberReceiverWithDepth(s, dotIdx, exprMode, allowInlineAssign, allowComma, 0, -1)
+}
+
+func hasValidPSMemberReceiverWithDepth(s string, dotIdx int, exprMode, allowInlineAssign, allowComma bool, chainDepth, verifiedParenEnd int) bool {
+	if chainDepth > maxParenDepth {
+		return false
+	}
 	pos := dotIdx
 	for pos > 0 {
 		ch := s[pos-1]
@@ -970,6 +1046,9 @@ func hasValidPSMemberReceiver(s string, dotIdx int, exprMode, allowInlineAssign,
 			pos = openBr
 			continue
 		case ')':
+			if verifiedParenEnd >= 0 && pos-1 == verifiedParenEnd {
+				return true
+			}
 			openParen, ok := findPSOpenDelim(s, pos-1)
 			if !ok {
 				return false
@@ -984,7 +1063,7 @@ func hasValidPSMemberReceiver(s string, dotIdx int, exprMode, allowInlineAssign,
 			if exprMode && isSafePSExprRootPrefix(s, openParen, true, allowInlineAssign, allowComma) {
 				return true
 			}
-			return isPowerShellMethodCallPrefixWithMode(s[:openParen], exprMode, allowInlineAssign, allowComma)
+			return isPowerShellMethodCallPrefixWithDepth(s[:openParen], exprMode, allowInlineAssign, allowComma, chainDepth+1, verifiedParenEnd)
 		default:
 			if !isIdentContByte(ch) {
 				return false
@@ -1029,7 +1108,11 @@ func hasValidPSMemberReceiver(s string, dotIdx int, exprMode, allowInlineAssign,
 // followed by generic type arguments [TypeArg,...]), anchored on a valid receiver
 // permitted by the active PowerShell mode (expression mode vs command argument mode).
 func isPowerShellMethodCallPrefixWithMode(prefix string, exprMode, allowInlineAssign, allowComma bool) bool {
-	if prefix == "" {
+	return isPowerShellMethodCallPrefixWithDepth(prefix, exprMode, allowInlineAssign, allowComma, 0, -1)
+}
+
+func isPowerShellMethodCallPrefixWithDepth(prefix string, exprMode, allowInlineAssign, allowComma bool, chainDepth, verifiedParenEnd int) bool {
+	if prefix == "" || chainDepth > maxParenDepth {
 		return false
 	}
 	end := len(prefix)
@@ -1068,7 +1151,7 @@ func isPowerShellMethodCallPrefixWithMode(prefix string, exprMode, allowInlineAs
 		if identStart >= 2 && prefix[identStart-2] == '.' {
 			return false
 		}
-		return hasValidPSMemberReceiver(prefix, identStart-1, exprMode, allowInlineAssign, allowComma)
+		return hasValidPSMemberReceiverWithDepth(prefix, identStart-1, exprMode, allowInlineAssign, allowComma, chainDepth, verifiedParenEnd)
 	}
 	return false
 }
@@ -1085,50 +1168,102 @@ const (
 	psModeMethodArgs
 )
 
-func psMethodCallContext(tokens []shellToken, psMode psTokenMode) (exprMode, allowInlineAssign, allowComma bool) {
-	switch psMode {
+type psExprContextTracker struct {
+	psMode        psTokenMode
+	isAssign      bool
+	valid         bool
+	expectOperand bool
+	parenDepth    int
+}
+
+func newPSExprContextTracker(psMode psTokenMode, parenDepth int) psExprContextTracker {
+	return psExprContextTracker{
+		psMode:        psMode,
+		valid:         true,
+		expectOperand: true,
+		parenDepth:    parenDepth,
+	}
+}
+
+func (tr *psExprContextTracker) onToken(tokens []shellToken) {
+	if tr.psMode == psModeMethodArgs {
+		return
+	}
+	n := len(tokens)
+	if n == 0 {
+		return
+	}
+	if tr.psMode == psModeAssignRHS {
+		tr.valid, tr.expectOperand = stepPSSafeExprState(tokens[n-1], tr.valid, tr.expectOperand)
+		return
+	}
+	// psModeDefault
+	if n == 1 {
+		if _, rhsRawFirst, ok := extractPSScalarAssignPrefix(tokens); ok {
+			tr.isAssign = true
+			tr.valid = true
+			tr.expectOperand = true
+			if rhsRawFirst != "" {
+				firstToks, code, _ := tokenizeSegmentForDialectWithDepth(rhsRawFirst, DialectPowerShell, false, psModeAssignRHS, tr.parenDepth+1)
+				if code != DenialNone {
+					tr.valid = false
+					tr.expectOperand = false
+					return
+				}
+				for _, ft := range firstToks {
+					tr.valid, tr.expectOperand = stepPSSafeExprState(ft, tr.valid, tr.expectOperand)
+				}
+			}
+			return
+		}
+		tr.valid, tr.expectOperand = stepPSSafeExprState(tokens[0], tr.valid, tr.expectOperand)
+		return
+	}
+	if n == 2 && !tr.isAssign {
+		if rhsIdx, _, ok := extractPSScalarAssignPrefix(tokens); ok && rhsIdx == 2 {
+			tr.isAssign = true
+			tr.valid = true
+			tr.expectOperand = true
+			return
+		}
+	}
+	tr.valid, tr.expectOperand = stepPSSafeExprState(tokens[n-1], tr.valid, tr.expectOperand)
+}
+
+func (tr *psExprContextTracker) query(numTokens int) (exprMode, allowInlineAssign, allowComma bool) {
+	switch tr.psMode {
 	case psModeMethodArgs:
 		return true, false, true
 	case psModeAssignRHS:
-		if len(tokens) == 0 {
+		if numTokens == 0 {
 			return true, false, true
 		}
-		valid, expectOp := evalPSSafeExprPrefix(tokens, true)
-		if valid && expectOp {
+		if tr.valid && tr.expectOperand {
 			return true, false, true
 		}
 		return false, false, false
 	}
-	if len(tokens) == 0 {
+	if numTokens == 0 {
 		return true, true, false
 	}
-	if rhsIdx, rhsRawFirst, ok := extractPSScalarAssignPrefix(tokens); ok {
-		var rhsToks []shellToken
-		if rhsRawFirst != "" {
-			firstToks, code, _ := tokenizeSegmentForDialectWithMode(rhsRawFirst, DialectPowerShell, false, psModeAssignRHS)
-			if code != DenialNone {
-				return false, false, false
-			}
-			rhsToks = make([]shellToken, 0, len(firstToks)+len(tokens)-rhsIdx)
-			rhsToks = append(rhsToks, firstToks...)
-			rhsToks = append(rhsToks, tokens[rhsIdx:]...)
-		} else {
-			rhsToks = tokens[rhsIdx:]
-		}
-		if len(rhsToks) == 0 {
-			return true, false, true
-		}
-		valid, expectOp := evalPSSafeExprPrefix(rhsToks, true)
-		if valid && expectOp {
+	if tr.isAssign {
+		if tr.valid && tr.expectOperand {
 			return true, false, true
 		}
 		return false, false, false
 	}
-	valid, expectOp := evalPSSafeExprPrefix(tokens, true)
-	if valid && expectOp {
+	if tr.valid && tr.expectOperand {
 		return true, false, false
 	}
 	return false, false, false
+}
+
+func psMethodCallContext(tokens []shellToken, psMode psTokenMode) (exprMode, allowInlineAssign, allowComma bool) {
+	tr := newPSExprContextTracker(psMode, 0)
+	for i := 1; i <= len(tokens); i++ {
+		tr.onToken(tokens[:i])
+	}
+	return tr.query(len(tokens))
 }
 
 func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool) ([]shellToken, DenialCode, string) {
@@ -1136,10 +1271,24 @@ func tokenizeSegmentForDialect(seg string, dialect ShellDialect, autoCompat bool
 }
 
 func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCompat bool, psMode psTokenMode) ([]shellToken, DenialCode, string) {
+	return tokenizeSegmentForDialectWithDepth(seg, dialect, autoCompat, psMode, 0)
+}
+
+func tokenizeSegmentForDialectWithDepth(seg string, dialect ShellDialect, autoCompat bool, psMode psTokenMode, parenDepth int) ([]shellToken, DenialCode, string) {
+	if parenDepth > maxParenDepth {
+		return nil, DenialUnsupportedSyntax, "expression nesting exceeded limit"
+	}
 	if dialect == "" || dialect == DialectAuto {
 		dialect = DialectPOSIX
 	}
 	var tokens []shellToken
+	psCtx := newPSExprContextTracker(psMode, parenDepth)
+	pushToken := func(tok shellToken) {
+		tokens = append(tokens, tok)
+		if dialect == DialectPowerShell {
+			psCtx.onToken(tokens)
+		}
+	}
 	var cur strings.Builder
 	var elemCur strings.Builder
 	var commaElems []shellToken
@@ -1154,6 +1303,8 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 	tokCmdSub := false
 	var tokCmdSubs []cmdSubst
 	tokRedir := false
+	tokHasBacktick := false
+	verifiedPSReceiverEnd := -1
 
 	elemHas := false
 	elemQuoted := false
@@ -1212,7 +1363,7 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 		if sawComma {
 			elems = commaElems
 		}
-		tokens = append(tokens, shellToken{
+		pushToken(shellToken{
 			val:           val,
 			raw:           seg[tokStart:endIdx],
 			quoted:        tokQuoted,
@@ -1233,6 +1384,8 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 		tokCmdSub = false
 		tokCmdSubs = nil
 		tokRedir = false
+		tokHasBacktick = false
+		verifiedPSReceiverEnd = -1
 		elemHas = false
 		elemQuoted = false
 		elemExpand = false
@@ -1447,7 +1600,7 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 				splitCall = true
 			}
 			if splitCall {
-				tokens = append(tokens, shellToken{val: string(ch), raw: string(ch)})
+				pushToken(shellToken{val: string(ch), raw: string(ch)})
 				hasToken = false
 				continue
 			}
@@ -1460,13 +1613,20 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 			hasToken = true
 			continue
 		}
-		if (dialect == DialectPowerShell || (autoCompat && len(tokens) > 0 && !tokens[len(tokens)-1].leadQuoted() && (tokens[len(tokens)-1].val == "&" || tokens[len(tokens)-1].val == "."))) && ch == '{' && !hasToken {
+		if ch == '{' && (i == 0 || seg[i-1] != '$') &&
+			((dialect == DialectPowerShell) ||
+				(autoCompat && !hasToken && len(tokens) > 0 && !tokens[len(tokens)-1].leadQuoted() && (tokens[len(tokens)-1].val == "&" || tokens[len(tokens)-1].val == "."))) {
+			if hasToken {
+				flushToken(i)
+				tokStart = i
+				elemStart = i
+			}
 			endIdx, c, msg := consumeBalancedBrace(seg, i, DialectPowerShell)
 			if c != DenialNone {
 				return nil, c, msg
 			}
 			body := strings.TrimSpace(seg[i+1 : endIdx])
-			tokens = append(tokens, shellToken{
+			pushToken(shellToken{
 				val:     body,
 				raw:     seg[i : endIdx+1],
 				isBlock: true,
@@ -1485,7 +1645,7 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 			if dialect == DialectPowerShell && inner != "" {
 				cs = []cmdSubst{{body: inner}}
 			}
-			tokens = append(tokens, shellToken{
+			pushToken(shellToken{
 				val:         seg[i : endIdx+1],
 				raw:         seg[i : endIdx+1],
 				hasExpand:   dialect == DialectPowerShell,
@@ -1515,6 +1675,7 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 			continue
 		}
 		if dialect == DialectPowerShell && ch == '`' && i+1 < len(seg) {
+			tokHasBacktick = true
 			if step := matchLineCont(seg, i); step > 0 {
 				i += step - 1
 				continue
@@ -1579,15 +1740,26 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 			}
 			inner := seg[i+1 : endIdx]
 			isCallArgList := false
-			if dialect == DialectPowerShell {
-				rawPrefix := stripPSLineCont(seg[tokStart:i])
-				exprMode, allowInlineAssign, allowComma := psMethodCallContext(tokens, psMode)
-				isCallArgList = isPowerShellMethodCallPrefixWithMode(rawPrefix, exprMode, allowInlineAssign, allowComma)
-			} else if dialect == DialectPOSIX {
+			isProcessSubst := (dialect == DialectPOSIX || autoCompat) && i >= 1 && (seg[i-1] == '<' || seg[i-1] == '>') &&
+				(i < 2 || (seg[i-2] != '<' && seg[i-2] != '>' && seg[i-2] != '\\'))
+			if dialect == DialectPowerShell && !isProcessSubst {
+				rawPrefix := seg[tokStart:i]
+				vEnd := -1
+				if tokHasBacktick {
+					rawPrefix = stripPSLineCont(rawPrefix)
+				} else if verifiedPSReceiverEnd >= tokStart {
+					vEnd = verifiedPSReceiverEnd - tokStart
+				}
+				exprMode, allowInlineAssign, allowComma := psCtx.query(len(tokens))
+				isCallArgList = isPowerShellMethodCallPrefixWithDepth(rawPrefix, exprMode, allowInlineAssign, allowComma, 0, vEnd)
+				if isCallArgList {
+					verifiedPSReceiverEnd = endIdx
+				}
+			} else if dialect == DialectPOSIX && !isProcessSubst {
 				prevByte := seg[i-1]
 				isCallArgList = isIdentContByte(prevByte)
 			}
-			if dialect == DialectPowerShell && !isCallArgList {
+			if (dialect == DialectPowerShell && !isCallArgList) || isProcessSubst {
 				cs := cmdSubst{body: inner}
 				tokCmdSub = true
 				tokExpand = true
@@ -1606,7 +1778,7 @@ func tokenizeSegmentForDialectWithMode(seg string, dialect ShellDialect, autoCom
 					if dialect == DialectPowerShell {
 						childMode = psModeMethodArgs
 					}
-					if subToks, sc, smsg := tokenizeSegmentForDialectWithMode(inner, dialect, autoCompat, childMode); sc == DenialNone {
+					if subToks, sc, smsg := tokenizeSegmentForDialectWithDepth(inner, dialect, autoCompat, childMode, parenDepth+1); sc == DenialNone {
 						isAssignParen := strings.ContainsRune(cur.String(), '=')
 						for _, st := range subToks {
 							if st.hasExpand && isAssignParen {
@@ -2050,6 +2222,15 @@ func isSafeStaticDotNetCall(t shellToken, allowAlreadyScannedCmdSub bool) bool {
 	if typePart == "" || strings.ContainsAny(typePart, "$();&|<>\"'`") {
 		return false
 	}
+	baseType := typePart
+	if comma := strings.IndexByte(baseType, ','); comma >= 0 {
+		baseType = baseType[:comma]
+	}
+	baseType = strings.ToLower(strings.TrimSpace(baseType))
+	if baseType == "scriptblock" || baseType == "powershell" ||
+		strings.HasSuffix(baseType, ".scriptblock") || strings.HasSuffix(baseType, ".powershell") {
+		return false
+	}
 	afterSep := v[sep+2:]
 	paren := strings.IndexByte(afterSep, '(')
 	if paren <= 0 {
@@ -2295,54 +2476,58 @@ func allCmdSubsCoveredByParent(parentToks, rhsToks []shellToken) bool {
 	return true
 }
 
-func evalPSSafeExprPrefix(toks []shellToken, allowAlreadyScannedCmdSub bool) (valid bool, expectOperand bool) {
-	if len(toks) == 0 {
-		return true, true
+func stepPSSafeExprState(t shellToken, valid, expectOperand bool) (bool, bool) {
+	return stepPSSafeExprStateWithAllow(t, valid, expectOperand, true)
+}
+
+func stepPSSafeExprStateWithAllow(t shellToken, valid, expectOperand, allowAlreadyScannedCmdSub bool) (bool, bool) {
+	if !valid {
+		return false, false
 	}
-	if len(toks) == 1 && toks[0].isBlock {
-		return true, false
+	if t.isBlock || (!t.leadQuoted() && (t.val == "&" || t.val == "." || t.val == "|")) {
+		return false, false
 	}
-	expectOperand = true
-	for _, t := range toks {
-		if t.isBlock || (!t.leadQuoted() && (t.val == "&" || t.val == "." || t.val == "|")) {
-			return false, false
-		}
-		low := strings.ToLower(t.val)
-		if expectOperand {
-			if !t.leadQuoted() && (low == "-not" || low == "-bnot" || t.val == "!") {
-				continue
-			}
-			rawCheck := t.raw
-			if rawCheck == "" {
-				rawCheck = t.val
-			}
-			if !t.leadQuoted() && isSafePSAttachedUnaryOrCast(rawCheck, allowAlreadyScannedCmdSub) {
-				expectOperand = strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",")
-				continue
-			}
-			if !isSafePSValueToken(t, allowAlreadyScannedCmdSub) {
-				return false, false
-			}
-			if strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",") {
-				expectOperand = true
-			} else {
-				expectOperand = false
-			}
-			continue
-		}
-		if !t.leadQuoted() && psExprOperators[low] {
-			expectOperand = true
-			continue
+	low := strings.ToLower(t.val)
+	if expectOperand {
+		if !t.leadQuoted() && (low == "-not" || low == "-bnot" || t.val == "!") {
+			return true, true
 		}
 		rawCheck := t.raw
 		if rawCheck == "" {
 			rawCheck = t.val
 		}
-		if !t.leadQuoted() && isSafePSAttachedBinaryOp(rawCheck, allowAlreadyScannedCmdSub) {
-			expectOperand = strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",")
-			continue
+		if !t.leadQuoted() && isSafePSAttachedUnaryOrCast(rawCheck, allowAlreadyScannedCmdSub) {
+			return true, strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",")
 		}
-		return false, false
+		if !isSafePSValueToken(t, allowAlreadyScannedCmdSub) {
+			return false, false
+		}
+		return true, strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",")
+	}
+	if !t.leadQuoted() && psExprOperators[low] {
+		return true, true
+	}
+	rawCheck := t.raw
+	if rawCheck == "" {
+		rawCheck = t.val
+	}
+	if !t.leadQuoted() && isSafePSAttachedBinaryOp(rawCheck, allowAlreadyScannedCmdSub) {
+		return true, strings.HasSuffix(t.raw, ",") || strings.HasSuffix(t.val, ",")
+	}
+	return false, false
+}
+
+func evalPSSafeExprPrefix(toks []shellToken, allowAlreadyScannedCmdSub bool) (valid bool, expectOperand bool) {
+	if len(toks) == 0 {
+		return true, true
+	}
+	valid = true
+	expectOperand = true
+	for _, t := range toks {
+		valid, expectOperand = stepPSSafeExprStateWithAllow(t, valid, expectOperand, allowAlreadyScannedCmdSub)
+		if !valid {
+			return false, false
+		}
 	}
 	return true, expectOperand
 }
@@ -2408,7 +2593,7 @@ func isPowerShellScalarAssign(tokens []shellToken) (rhsStart string, isScalarLit
 	}
 	rhsStr := strings.TrimSpace(strings.Join(rhsParts, " "))
 	if rhsStr == "" {
-		return "", true, true
+		return "", false, false
 	}
 	rhsToks, code, _ := tokenizeSegmentForDialectWithMode(rhsStr, DialectPowerShell, false, psModeAssignRHS)
 	if code != DenialNone {
@@ -2433,10 +2618,77 @@ type posixGroupFrame struct {
 	openSegIdx   int
 	caseSawIn    bool
 	openedByPipe bool
+	isFunc       bool
 }
 
 func hasEvenQuoteParity(s string) bool {
 	return strings.Count(s, `"`)%2 == 0 && strings.Count(s, `'`)%2 == 0
+}
+
+func stripLeadingPOSIXNegation(s string) (string, bool) {
+	if s == "!" {
+		return "", true
+	}
+	if strings.HasPrefix(s, "!") && (s[1] == ' ' || s[1] == '\t' || s[1] == '\n' || s[1] == '\r') {
+		return strings.TrimSpace(s[1:]), true
+	}
+	return s, false
+}
+
+func stripLeadingPOSIXFunctionHeader(s string) (rest string, bodyKind posixGroupKind, ok bool) {
+	i := 0
+	sawFunctionKw := false
+	if strings.HasPrefix(s, "function") && len(s) > len("function") && (s[len("function")] == ' ' || s[len("function")] == '\t') {
+		sawFunctionKw = true
+		i = len("function")
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+	nameStart := i
+	for i < len(s) {
+		ch := s[i]
+		if isIdentContByte(ch) || ch == '-' || ch == '.' || ch == ':' {
+			i++
+			continue
+		}
+		break
+	}
+	if i == nameStart {
+		return s, 0, false
+	}
+	if !sawFunctionKw && i-nameStart == 1 && (s[nameStart] < 'A' || s[nameStart] > 'Z') && (s[nameStart] < 'a' || s[nameStart] > 'z') && s[nameStart] != '_' {
+		// Wait: 1-char valid POSIX names still covered below; just exclude pure digit unless preceded by function kw.
+		if s[nameStart] >= '0' && s[nameStart] <= '9' {
+			return s, 0, false
+		}
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	sawParens := false
+	if i+1 < len(s) && s[i] == '(' && s[i+1] == ')' {
+		sawParens = true
+		i += 2
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+	if !sawFunctionKw && !sawParens {
+		return s, 0, false
+	}
+	if i >= len(s) {
+		return s, 0, false
+	}
+	switch s[i] {
+	case '{':
+		if i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t' || s[i+1] == '\n' || s[i+1] == '\r' || s[i+1] == '(' || s[i+1] == '{' || s[i+1] == '!' {
+			return strings.TrimSpace(s[i+1:]), posixGroupBrace, true
+		}
+	case '(':
+		return strings.TrimSpace(s[i+1:]), posixGroupParen, true
+	}
+	return s, 0, false
 }
 
 func stripLeadingPOSIXBrace(s string) (string, bool) {
@@ -2449,8 +2701,8 @@ func stripLeadingPOSIXBrace(s string) (string, bool) {
 	return s, false
 }
 
-func stripTrailingPOSIXBrace(s string) (string, bool) {
-	if !hasEvenQuoteParity(s) {
+func stripTrailingPOSIXBraceWithParity(s string, evenQuotes bool) (string, bool) {
+	if !evenQuotes {
 		return s, false
 	}
 	if s == "}" {
@@ -2463,6 +2715,10 @@ func stripTrailingPOSIXBrace(s string) (string, bool) {
 		return strings.TrimSpace(s[:len(s)-2]), true
 	}
 	return s, false
+}
+
+func stripTrailingPOSIXBrace(s string) (string, bool) {
+	return stripTrailingPOSIXBraceWithParity(s, hasEvenQuoteParity(s))
 }
 
 func cutLeadingPOSIXKeyword(s string) (kw, rest string, ok bool) {
@@ -2601,33 +2857,49 @@ func stripPOSIXCasePattern(s string) (patPrefix, rest string, ok bool) {
 	i := 0
 	if startsWithParen {
 		i = 1
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
 	}
-	for i < len(s) {
-		ch := s[i]
-		if ch == ' ' || ch == '\t' {
+	for {
+		atomStart := i
+		for i < len(s) {
+			ch := s[i]
+			if ch == ' ' || ch == '\t' || ch == '|' || ch == ')' {
+				break
+			}
+			if ch == '\'' || ch == '"' || ch == '\\' || ch == '`' || (ch == '$' && i+1 < len(s) && s[i+1] == '(') {
+				next, stepOK := skipPOSIXQuotedOrSubst(s, i)
+				if !stepOK {
+					return "", "", false
+				}
+				i = next
+				continue
+			}
+			i++
+		}
+		if i == atomStart {
 			return "", "", false
 		}
-		if ch == '\'' || ch == '"' || ch == '\\' || ch == '`' || (ch == '$' && i+1 < len(s) && s[i+1] == '(') {
-			next, stepOK := skipPOSIXQuotedOrSubst(s, i)
-			if !stepOK {
-				return "", "", false
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i < len(s) && s[i] == '|' {
+			i++
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i++
 			}
-			i = next
 			continue
 		}
-		if ch == ')' {
-			if (startsWithParen && i == 1) || (!startsWithParen && i == 0) {
-				return "", "", false
-			}
+		if i < len(s) && s[i] == ')' {
 			after := strings.TrimSpace(s[i+1:])
 			if startsWithParen && (after == "" || startsWithPOSIXRedirection(after)) {
 				return "", "", false
 			}
 			return s[:i+1], after, true
 		}
-		i++
+		return "", "", false
 	}
-	return "", "", false
 }
 
 func matchTrailingCompoundCloser(s string, kind posixGroupKind) bool {
@@ -2649,8 +2921,19 @@ func stripPOSIXGroupDelimiters(
 	stack []posixGroupFrame,
 	segIdx int,
 	pipedInto bool,
-) (stripped string, nextStack []posixGroupFrame, opened []posixGroupKind, closed []posixGroupFrame, caseScanPrefixes []string) {
+) (stripped string, nextStack []posixGroupFrame, opened []posixGroupFrame, closed []posixGroupFrame, caseScanPrefixes []string, depthExceeded bool) {
+	if len(stack) > maxParenDepth {
+		return "", nil, nil, nil, nil, true
+	}
 	cur := append([]posixGroupFrame(nil), stack...)
+	pushFrame := func(f posixGroupFrame) bool {
+		if len(cur) >= maxParenDepth {
+			return false
+		}
+		cur = append(cur, f)
+		opened = append(opened, f)
+		return true
+	}
 	for {
 		workSeg = strings.TrimSpace(workSeg)
 		if workSeg == "" {
@@ -2663,49 +2946,70 @@ func stripPOSIXGroupDelimiters(
 				continue
 			}
 		}
+		if next, ok := stripLeadingPOSIXNegation(workSeg); ok {
+			workSeg = next
+			continue
+		}
+		if next, bodyKind, ok := stripLeadingPOSIXFunctionHeader(workSeg); ok {
+			if !pushFrame(posixGroupFrame{
+				kind:         bodyKind,
+				openSegIdx:   segIdx,
+				openedByPipe: pipedInto && len(opened) == 0,
+				isFunc:       true,
+			}) {
+				return "", nil, nil, nil, nil, true
+			}
+			workSeg = next
+			continue
+		}
 		if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
-			cur = append(cur, posixGroupFrame{kind: posixGroupParen, openSegIdx: segIdx})
-			opened = append(opened, posixGroupParen)
+			if !pushFrame(posixGroupFrame{kind: posixGroupParen, openSegIdx: segIdx}) {
+				return "", nil, nil, nil, nil, true
+			}
 			workSeg = strings.TrimSpace(workSeg[1:])
 			continue
 		}
 		if next, ok := stripLeadingPOSIXBrace(workSeg); ok {
-			cur = append(cur, posixGroupFrame{
+			if !pushFrame(posixGroupFrame{
 				kind:         posixGroupBrace,
 				openSegIdx:   segIdx,
 				openedByPipe: pipedInto && len(opened) == 0,
-			})
-			opened = append(opened, posixGroupBrace)
+			}) {
+				return "", nil, nil, nil, nil, true
+			}
 			workSeg = next
 			continue
 		}
 		if kw, rest, ok := cutLeadingPOSIXKeyword(workSeg); ok {
 			switch kw {
 			case "if":
-				cur = append(cur, posixGroupFrame{
+				if !pushFrame(posixGroupFrame{
 					kind:         posixGroupIf,
 					openSegIdx:   segIdx,
 					openedByPipe: pipedInto && len(opened) == 0,
-				})
-				opened = append(opened, posixGroupIf)
+				}) {
+					return "", nil, nil, nil, nil, true
+				}
 				workSeg = rest
 				continue
 			case "while", "until":
-				cur = append(cur, posixGroupFrame{
+				if !pushFrame(posixGroupFrame{
 					kind:         posixGroupLoop,
 					openSegIdx:   segIdx,
 					openedByPipe: pipedInto && len(opened) == 0,
-				})
-				opened = append(opened, posixGroupLoop)
+				}) {
+					return "", nil, nil, nil, nil, true
+				}
 				workSeg = rest
 				continue
 			case "for":
-				cur = append(cur, posixGroupFrame{
+				if !pushFrame(posixGroupFrame{
 					kind:         posixGroupLoop,
 					openSegIdx:   segIdx,
 					openedByPipe: pipedInto && len(opened) == 0,
-				})
-				opened = append(opened, posixGroupLoop)
+				}) {
+					return "", nil, nil, nil, nil, true
+				}
 			case "case":
 				f := posixGroupFrame{
 					kind:         posixGroupCase,
@@ -2714,16 +3018,18 @@ func stripPOSIXGroupDelimiters(
 				}
 				if wordAndIn, afterIn, sawIn := stripPOSIXCaseHeaderIn(rest); sawIn {
 					f.caseSawIn = true
-					cur = append(cur, f)
-					opened = append(opened, posixGroupCase)
+					if !pushFrame(f) {
+						return "", nil, nil, nil, nil, true
+					}
 					caseScanPrefixes = append(caseScanPrefixes, "case "+wordAndIn)
 					workSeg = afterIn
 					if workSeg != "" {
 						continue
 					}
 				} else {
-					cur = append(cur, f)
-					opened = append(opened, posixGroupCase)
+					if !pushFrame(f) {
+						return "", nil, nil, nil, nil, true
+					}
 					caseScanPrefixes = append(caseScanPrefixes, workSeg)
 					workSeg = ""
 				}
@@ -2756,23 +3062,20 @@ func stripPOSIXGroupDelimiters(
 		}
 	}
 
-	type peelStep struct {
-		kind   posixGroupKind
-		before string
-	}
-	var peeled []peelStep
+	var peeled []posixGroupKind
 	cand := workSeg
+	evenQuotes := hasEvenQuoteParity(cand)
 	peeledParens := 0
 	peeledBraces := 0
 	for {
-		if strings.HasSuffix(cand, ")") && hasEvenQuoteParity(cand) && peeledParens < openParens {
-			peeled = append(peeled, peelStep{kind: posixGroupParen, before: cand})
+		if strings.HasSuffix(cand, ")") && evenQuotes && peeledParens < openParens {
+			peeled = append(peeled, posixGroupParen)
 			peeledParens++
 			cand = strings.TrimSpace(cand[:len(cand)-1])
 			continue
 		}
-		if next, ok := stripTrailingPOSIXBrace(cand); ok && peeledBraces < openBraces {
-			peeled = append(peeled, peelStep{kind: posixGroupBrace, before: cand})
+		if next, ok := stripTrailingPOSIXBraceWithParity(cand, evenQuotes); ok && peeledBraces < openBraces {
+			peeled = append(peeled, posixGroupBrace)
 			peeledBraces++
 			cand = next
 			continue
@@ -2789,7 +3092,7 @@ func stripPOSIXGroupDelimiters(
 	}
 	matchedAll := true
 	for idx := len(peeled) - 1; idx >= 0; idx-- {
-		if len(cur) > 0 && cur[len(cur)-1].kind == peeled[idx].kind {
+		if len(cur) > 0 && cur[len(cur)-1].kind == peeled[idx] {
 			closed = append(closed, cur[len(cur)-1])
 			cur = cur[:len(cur)-1]
 		} else {
@@ -2809,5 +3112,5 @@ func stripPOSIXGroupDelimiters(
 		cand = workSeg
 	}
 
-	return cand, cur, opened, closed, caseScanPrefixes
+	return cand, cur, opened, closed, caseScanPrefixes, false
 }

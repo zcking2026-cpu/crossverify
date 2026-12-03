@@ -202,6 +202,93 @@ func hasSingleQuotedAmpOrPipe(cmdLine string) bool {
 	return false
 }
 
+func isCmdIfOrForSegment(w string) bool {
+	low := strings.ToLower(stripCmdEchoPrefix(strings.TrimSpace(w)))
+	if low == "" {
+		return false
+	}
+	if strings.HasPrefix(low, "start ") || strings.HasPrefix(low, "start\t") {
+		rest := strings.TrimSpace(low[len("start"):])
+		return strings.HasPrefix(rest, "/")
+	}
+	if strings.HasPrefix(low, "for/") {
+		return true
+	}
+	if strings.HasPrefix(low, "for ") || strings.HasPrefix(low, "for\t") {
+		rest := strings.TrimSpace(low[len("for"):])
+		return strings.HasPrefix(rest, "/f") || strings.HasPrefix(rest, "/l") ||
+			strings.HasPrefix(rest, "/r") || strings.HasPrefix(rest, "/d") ||
+			strings.HasPrefix(rest, "%")
+	}
+	if strings.HasPrefix(low, "if/") {
+		return true
+	}
+	if strings.HasPrefix(low, "if ") || strings.HasPrefix(low, "if\t") {
+		if containsWordFolded(low, "then", false) {
+			return false
+		}
+		rest := strings.TrimSpace(low[len("if"):])
+		if strings.HasPrefix(rest, "/i ") || strings.HasPrefix(rest, "/i\t") ||
+			strings.HasPrefix(rest, "errorlevel ") || strings.HasPrefix(rest, "errorlevel\t") ||
+			strings.HasPrefix(rest, "exist ") || strings.HasPrefix(rest, "exist\t") ||
+			strings.HasPrefix(rest, "defined ") || strings.HasPrefix(rest, "defined\t") ||
+			strings.HasPrefix(rest, "cmdextversion ") || strings.HasPrefix(rest, "cmdextversion\t") ||
+			strings.HasPrefix(rest, "not ") || strings.HasPrefix(rest, "not\t") {
+			return true
+		}
+		return strings.Contains(rest, "==") ||
+			strings.Contains(rest, " equ ") || strings.Contains(rest, " neq ") ||
+			strings.Contains(rest, " lss ") || strings.Contains(rest, " leq ") ||
+			strings.Contains(rest, " gtr ") || strings.Contains(rest, " geq ")
+	}
+	return false
+}
+
+func hasUnquotedHashCmdRisk(cmdLine string) bool {
+	inDQuote := false
+	inHashComment := false
+	lineStart := 0
+	hashIdx := -1
+	for i := 0; i <= len(cmdLine); i++ {
+		var ch byte
+		isEOL := i == len(cmdLine)
+		if !isEOL {
+			ch = cmdLine[i]
+			if ch == '\n' || ch == '\r' {
+				isEOL = true
+			}
+		}
+		if isEOL {
+			if inHashComment && hashIdx >= 0 {
+				beforeHash := cmdLine[lineStart:hashIdx]
+				afterHash := cmdLine[hashIdx+1 : i]
+				if containsSensitiveTokenWord(beforeHash) && containsSensitiveTokenWord(afterHash) {
+					return true
+				}
+			}
+			inHashComment = false
+			hashIdx = -1
+			lineStart = i + 1
+			continue
+		}
+		if inHashComment {
+			if ch == '&' || ch == '|' {
+				return true
+			}
+			continue
+		}
+		if ch == '"' {
+			inDQuote = !inDQuote
+			continue
+		}
+		if !inDQuote && ch == '#' {
+			inHashComment = true
+			hashIdx = i
+		}
+	}
+	return false
+}
+
 func hasCmdSensitiveSyntax(cmdLine string) bool {
 	if strings.ContainsRune(cmdLine, '^') || hasPercentVarPattern(cmdLine) {
 		return true
@@ -210,7 +297,18 @@ func hasCmdSensitiveSyntax(cmdLine string) bool {
 	if strings.HasPrefix(trimmed, "@") {
 		return true
 	}
-	return hasSingleQuotedAmpOrPipe(cmdLine)
+	if hasSingleQuotedAmpOrPipe(cmdLine) || hasUnquotedHashCmdRisk(cmdLine) {
+		return true
+	}
+	segs, code, _ := splitSegmentsForDialectWithCompat(cmdLine, DialectCmd, true)
+	if code == DenialNone {
+		for _, s := range segs {
+			if isCmdIfOrForSegment(s.text) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isExplicitWrapperNativeSyntax(cmdLine string, targetDialect ShellDialect) bool {
@@ -370,7 +468,9 @@ func containsSensitiveTokenWord(cmdLine string) bool {
 	for _, s := range []string{low, deobf} {
 		for _, kw := range []string{
 			"git", "crossverify", "eval", "iex", "invoke-expression", "invoke-command", "icm",
-			"start-process", "saps", "sudo", "set-item", "new-item",
+			"start-process", "saps", "sudo", "set-item", "new-item", "scriptblock", "doas",
+			"runuser", "strace", "busybox", "setsid", "ionice", "taskset", "chrt", "flock",
+			"caffeinate", "fakeroot", "xargs", "source",
 		} {
 			if strings.Contains(s, kw) {
 				return true
@@ -378,7 +478,7 @@ func containsSensitiveTokenWord(cmdLine string) bool {
 		}
 		for _, cmdKw := range []string{
 			"env", "sh", "bash", "zsh", "dash", "pwsh", "powershell", "cmd",
-			"timeout", "exec", "command", "nohup", "nice", "stdbuf", "script",
+			"timeout", "exec", "command", "nohup", "nice", "stdbuf", "script", "su",
 		} {
 			if containsWordFolded(s, cmdKw, false) {
 				return true
@@ -533,7 +633,331 @@ func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect,
 		false,
 		false,
 		nil,
+		nil,
+		nil,
 	)
+}
+
+func isPSCreateCallString(s string) bool {
+	low := strings.ToLower(s)
+	start := 0
+	for {
+		idx := strings.Index(low[start:], "::create")
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		after := abs + len("::create")
+		for after < len(low) && (low[after] == ' ' || low[after] == '\t') {
+			after++
+		}
+		if after < len(low) && low[after] == '(' {
+			rb := abs - 1
+			for rb >= 0 && (low[rb] == ' ' || low[rb] == '\t') {
+				rb--
+			}
+			if rb >= 0 && low[rb] == ']' {
+				lb := strings.LastIndexByte(low[:rb], '[')
+				if lb >= 0 {
+					typeName := strings.TrimSpace(low[lb+1 : rb])
+					if comma := strings.IndexByte(typeName, ','); comma >= 0 {
+						typeName = strings.TrimSpace(typeName[:comma])
+					}
+					if typeName == "scriptblock" || typeName == "powershell" ||
+						strings.HasSuffix(typeName, ".scriptblock") || strings.HasSuffix(typeName, ".powershell") {
+						return true
+					}
+				}
+			}
+		}
+		start = abs + len("::create")
+	}
+}
+
+func hasDynamicPSCreateToken(tokens []shellToken) bool {
+	for _, t := range tokens {
+		if t.quoted {
+			continue
+		}
+		if isPSCreateCallString(t.val) || isPSCreateCallString(t.raw) {
+			return true
+		}
+	}
+	return false
+}
+
+func skipCmdIfConditionEnd(tokens []shellToken) (int, bool) {
+	if len(tokens) < 2 || tokens[0].quoted || !strings.EqualFold(tokens[0].val, "if") {
+		return 0, false
+	}
+	idx := 1
+	if idx < len(tokens) && !tokens[idx].quoted && strings.EqualFold(tokens[idx].val, "/i") {
+		idx++
+	}
+	if idx < len(tokens) && !tokens[idx].quoted && strings.EqualFold(tokens[idx].val, "not") {
+		idx++
+	}
+	if idx >= len(tokens) {
+		return 0, false
+	}
+	c := strings.ToLower(tokens[idx].val)
+	if !tokens[idx].quoted && (c == "exist" || c == "defined" || c == "errorlevel" || c == "cmdextversion") {
+		if idx+1 >= len(tokens) {
+			return 0, false
+		}
+		return idx + 2, true
+	}
+	if eq := strings.Index(tokens[idx].val, "=="); eq > 0 {
+		if eq+2 < len(tokens[idx].val) {
+			return idx + 1, true
+		}
+		if idx+1 < len(tokens) {
+			return idx + 2, true
+		}
+		return 0, false
+	}
+	if idx+1 < len(tokens) {
+		op := strings.ToLower(tokens[idx+1].val)
+		if strings.HasPrefix(tokens[idx+1].val, "==") && len(tokens[idx+1].val) > 2 {
+			return idx + 2, true
+		}
+		if !tokens[idx+1].quoted && (op == "==" || op == "equ" || op == "neq" || op == "lss" || op == "leq" || op == "gtr" || op == "geq") {
+			if idx+2 >= len(tokens) {
+				return 0, false
+			}
+			return idx + 3, true
+		}
+	}
+	return 0, false
+}
+
+func joinCmdTokensRaw(toks []shellToken) string {
+	parts := make([]string, 0, len(toks))
+	for _, t := range toks {
+		if t.raw != "" {
+			parts = append(parts, t.raw)
+		} else {
+			parts = append(parts, quoteJoinArgsForDialect([]string{t.val}, DialectCmd))
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+// stripLeadingUnclosedCmdIfOrFor peeks a leading cmd `if <cond> (` or `for ... do (` when
+// `&`/`|` split occurred inside the unclosed `(` body.
+func stripLeadingUnclosedCmdIfOrFor(seg string) (string, bool) {
+	if strings.Count(seg, "(") <= strings.Count(seg, ")") {
+		return seg, false
+	}
+	// Find the first unclosed `(` outside double quotes.
+	quote := byte(0)
+	depth := 0
+	openIdx := -1
+	for i := 0; i < len(seg); i++ {
+		ch := seg[i]
+		if quote != 0 {
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '^' && i+1 < len(seg) {
+			i++
+			continue
+		}
+		if ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '(' {
+			if depth == 0 {
+				openIdx = i
+			}
+			depth++
+			continue
+		}
+		if ch == ')' && depth > 0 {
+			depth--
+			if depth == 0 {
+				openIdx = -1
+			}
+		}
+	}
+	if openIdx <= 0 || depth <= 0 {
+		return seg, false
+	}
+	prefix := strings.TrimSpace(seg[:openIdx])
+	low := strings.ToLower(prefix)
+	isIf := strings.HasPrefix(low, "if ") || strings.HasPrefix(low, "if\t") || strings.HasPrefix(low, "if/")
+	isFor := (strings.HasPrefix(low, "for ") || strings.HasPrefix(low, "for\t") || strings.HasPrefix(low, "for/")) &&
+		(strings.HasSuffix(low, " do") || strings.HasSuffix(low, "\tdo"))
+	if !isIf && !isFor {
+		return seg, false
+	}
+	return strings.TrimSpace(seg[openIdx:]), true
+}
+
+func countUnquotedParenDelta(tok shellToken) int {
+	delta := 0
+	s := tok.raw
+	if s == "" {
+		s = tok.val
+	}
+	quote := byte(0)
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '^' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '(' {
+			delta++
+		} else if ch == ')' {
+			delta--
+		}
+	}
+	return delta
+}
+
+func collectCmdParenGroup(tokens []shellToken, start int) (inner string, nextIdx int, ok bool) {
+	if start >= len(tokens) {
+		return "", start, false
+	}
+	first := tokens[start].raw
+	if first == "" {
+		first = tokens[start].val
+	}
+	if !strings.HasPrefix(strings.TrimSpace(first), "(") {
+		return "", start, false
+	}
+	bal := 0
+	for k := start; k < len(tokens); k++ {
+		bal += countUnquotedParenDelta(tokens[k])
+		if bal <= 0 {
+			joined := joinCmdTokensRaw(tokens[start : k+1])
+			if strings.HasPrefix(joined, "(") && strings.HasSuffix(joined, ")") {
+				return strings.TrimSpace(joined[1 : len(joined)-1]), k + 1, true
+			}
+			return "", start, false
+		}
+	}
+	return "", start, false
+}
+
+func unwrapCmdControlFlow(tokens []shellToken) (childScripts []string, failOpaque bool, handled bool) {
+	if len(tokens) == 0 || tokens[0].quoted {
+		return nil, false, false
+	}
+	cmd := strings.ToLower(tokens[0].val)
+	switch cmd {
+	case "if":
+		restIdx, ok := skipCmdIfConditionEnd(tokens)
+		if !ok || restIdx >= len(tokens) {
+			return nil, true, true
+		}
+		var plain []shellToken
+		flushPlain := func() {
+			if len(plain) > 0 {
+				if s := joinCmdTokensRaw(plain); s != "" {
+					childScripts = append(childScripts, s)
+				}
+				plain = nil
+			}
+		}
+		for k := restIdx; k < len(tokens); {
+			t := tokens[k]
+			if !t.quoted && strings.EqualFold(t.val, "else") {
+				flushPlain()
+				k++
+				continue
+			}
+			if inner, nxt, matched := collectCmdParenGroup(tokens, k); matched {
+				flushPlain()
+				if inner != "" {
+					childScripts = append(childScripts, inner)
+				}
+				k = nxt
+				continue
+			}
+			plain = append(plain, t)
+			k++
+		}
+		flushPlain()
+		if len(childScripts) == 0 {
+			return nil, true, true
+		}
+		return childScripts, false, true
+
+	case "for":
+		inIdx := -1
+		doIdx := -1
+		sawF := false
+		var setInner string
+		for k := 1; k < len(tokens); k++ {
+			if !tokens[k].quoted && strings.EqualFold(tokens[k].val, "/f") {
+				sawF = true
+			}
+			if !tokens[k].quoted && strings.EqualFold(tokens[k].val, "in") && k+1 < len(tokens) {
+				if inner, nxt, matched := collectCmdParenGroup(tokens, k+1); matched &&
+					nxt < len(tokens) && !tokens[nxt].quoted && strings.EqualFold(tokens[nxt].val, "do") {
+					inIdx = k
+					setInner = inner
+					doIdx = nxt
+					break
+				}
+			}
+		}
+		if inIdx < 0 || doIdx+1 >= len(tokens) {
+			return nil, true, true
+		}
+		if sawF && setInner != "" {
+			if (strings.HasPrefix(setInner, "'") && strings.HasSuffix(setInner, "'")) ||
+				(strings.HasPrefix(setInner, "`") && strings.HasSuffix(setInner, "`")) {
+				cmdInner := strings.TrimSpace(setInner[1 : len(setInner)-1])
+				if cmdInner != "" {
+					childScripts = append(childScripts, cmdInner)
+				}
+			}
+		}
+		var plain []shellToken
+		for k := doIdx + 1; k < len(tokens); {
+			if inner, nxt, matched := collectCmdParenGroup(tokens, k); matched {
+				if len(plain) > 0 {
+					if s := joinCmdTokensRaw(plain); s != "" {
+						childScripts = append(childScripts, s)
+					}
+					plain = nil
+				}
+				if inner != "" {
+					childScripts = append(childScripts, inner)
+				}
+				k = nxt
+				continue
+			}
+			plain = append(plain, tokens[k])
+			k++
+		}
+		if len(plain) > 0 {
+			if s := joinCmdTokensRaw(plain); s != "" {
+				childScripts = append(childScripts, s)
+			}
+		}
+		if len(childScripts) == 0 {
+			return nil, true, true
+		}
+		return childScripts, false, true
+	}
+	return nil, false, false
 }
 
 func parseCommandRecursive(
@@ -556,6 +980,8 @@ func parseCommandRecursive(
 	cmdDelayedExp bool,
 	initPosixPhysicalCD bool,
 	onBranchSwitch func(repoKey string, repoOK bool),
+	onRepoMutate func(),
+	onEnvMutate func(),
 ) ParseResult {
 	type dirStackEntry struct {
 		dir     string
@@ -609,13 +1035,116 @@ func parseCommandRecursive(
 	sessionIgnoreEnv := initIgnoreEnv
 	sessionOverrideToken := initOverrideToken
 	sessionDynUnknownEnv := false
+	type braceFrame struct {
+		outerSep           string
+		wasInsideCondScope bool
+		savedCurDir        string
+		savedUnknownDir    bool
+		savedPhysCD        bool
+		savedPhysCDUnknown bool
+		savedIndex         string
+		savedGitDir        string
+		savedWorkTree      string
+		savedEnv           map[string]trackedEnvValue
+		savedOverrideTok   string
+		savedDynUnknownEnv bool
+		savedHints         map[string]branchHintState
+		savedUnknownBranch bool
+	}
+	type funcSnapshot struct {
+		hints         map[string]branchHintState
+		unknownBranch bool
+	}
 	var dirStack []dirStackEntry
 	var subshellStack []shellFrame
 	var asyncStack []shellFrame
 	var posixGroupStack []posixGroupFrame
+	var braceStack []braceFrame
+	var funcStack []funcSnapshot
 	condCompoundDepth := 0
 	finalPipeCompoundDepth := 0
 	var targets []commitTarget
+
+	captureBraceFrame := func(outerSep string) braceFrame {
+		inCond := condCompoundDepth > 0 || outerSep == "||"
+		if !inCond && len(braceStack) > 0 {
+			prev := braceStack[len(braceStack)-1]
+			inCond = prev.wasInsideCondScope || prev.outerSep == "||"
+		}
+		return braceFrame{
+			outerSep:           outerSep,
+			wasInsideCondScope: inCond,
+			savedCurDir:        curDir,
+			savedUnknownDir:    unknownDirTainted,
+			savedPhysCD:        posixPhysicalCD,
+			savedPhysCDUnknown: posixPhysicalCDUnknown,
+			savedIndex:         sessionIndex,
+			savedGitDir:        sessionGitDir,
+			savedWorkTree:      sessionWorkTree,
+			savedEnv:           copyEnvMap(sessionEnv),
+			savedOverrideTok:   sessionOverrideToken,
+			savedDynUnknownEnv: sessionDynUnknownEnv,
+			savedHints:         cloneBranchHints(sessionBranchHints),
+			savedUnknownBranch: *unknownBranchTainted,
+		}
+	}
+	popBraceFrame := func(bf braceFrame) {
+		dirChanged := curDir != bf.savedCurDir || unknownDirTainted != bf.savedUnknownDir
+		physChanged := posixPhysicalCD != bf.savedPhysCD || posixPhysicalCDUnknown != bf.savedPhysCDUnknown
+		envChanged := sessionIndex != bf.savedIndex ||
+			sessionGitDir != bf.savedGitDir ||
+			sessionWorkTree != bf.savedWorkTree ||
+			sessionOverrideToken != bf.savedOverrideTok ||
+			sessionDynUnknownEnv != bf.savedDynUnknownEnv ||
+			!mapsEqual(sessionEnv, bf.savedEnv)
+		hintsChanged := *unknownBranchTainted != bf.savedUnknownBranch || !branchHintsEqual(sessionBranchHints, bf.savedHints)
+
+		if bf.outerSep == "||" || bf.wasInsideCondScope {
+			if dirChanged {
+				unknownDirTainted = true
+			}
+			if physChanged {
+				posixPhysicalCDUnknown = true
+			}
+			if envChanged {
+				sessionDynUnknownEnv = true
+				if sessionOverrideToken != bf.savedOverrideTok {
+					sessionOverrideToken = ""
+				}
+			}
+			if hintsChanged {
+				for k, v := range sessionBranchHints {
+					if prev, ok := bf.savedHints[k]; !ok || prev != v {
+						sessionBranchHints[k] = branchHintState{detached: true}
+					}
+				}
+				if *unknownBranchTainted != bf.savedUnknownBranch {
+					*unknownBranchTainted = true
+					clear(sessionBranchHints)
+				}
+			}
+			return
+		}
+		if bf.outerSep == "&&" {
+			if dirChanged && !unknownDirTainted {
+				dirRequiresAndChain = true
+			}
+			if physChanged && !posixPhysicalCDUnknown {
+				physCDRequiresAndChain = true
+			}
+			if envChanged && !sessionDynUnknownEnv {
+				envRequiresAndChain = true
+			}
+			if hintsChanged {
+				for k, v := range sessionBranchHints {
+					if prev, ok := bf.savedHints[k]; (!ok || prev != v) && !v.detached {
+						v.requiresAndChain = true
+						sessionBranchHints[k] = v
+					}
+				}
+			}
+		}
+	}
 
 	captureShellFrame := func() shellFrame {
 		return shellFrame{
@@ -685,7 +1214,7 @@ func parseCommandRecursive(
 			Status:          ParseUnsupported,
 			Dialect:         dialect,
 			UnsupportedCode: code,
-			UnsupportedErr:  msg,
+			UnsupportedErr:  RedactSensitiveTokens(msg),
 		}
 	}
 
@@ -693,6 +1222,16 @@ func parseCommandRecursive(
 	if splitCode != DenialNone {
 		return failUnsupported(splitCode, splitErr)
 	}
+	type execSegment struct {
+		shellSegment
+		psBraceClose int
+		psForceEmpty bool
+	}
+	execSegs := make([]execSegment, len(segments))
+	for idx, s := range segments {
+		execSegs[idx] = execSegment{shellSegment: s}
+	}
+	braceExpandCount := 0
 
 	var asyncListStart, asyncListEnd []int
 	var finalPipeStart, finalPipeEnd []int
@@ -721,7 +1260,10 @@ func parseCommandRecursive(
 			if isNewList {
 				listStart[d] = segIdx
 			}
-			_, nextStack, opened, closed, _ := stripPOSIXGroupDelimiters(workSeg, groupStack, segIdx, seg.prevSep == "|")
+			_, nextStack, opened, closed, _, depthExceeded := stripPOSIXGroupDelimiters(workSeg, groupStack, segIdx, seg.prevSep == "|")
+			if depthExceeded {
+				return failUnsupported(DenialUnsupportedSyntax, "POSIX compound group nesting exceeded maximum depth")
+			}
 			for i := range opened {
 				listStart[d+i+1] = segIdx
 			}
@@ -751,8 +1293,46 @@ func parseCommandRecursive(
 		}
 	}
 
-	scanCmdSubs := func(toks []shellToken) (forbidden *ParseResult, unsupported *ParseResult) {
-		for _, t := range toks {
+	isSafePSHeaderCondition := func(toks []shellToken) (handledSafe bool, extraCmdSubs []shellToken) {
+		if dialect != DialectPowerShell || len(toks) < 2 || !toks[1].isParenExpr || len(toks[1].cmdSubs) != 1 || toks[0].leadQuoted() {
+			return false, nil
+		}
+		kw := strings.ToLower(toks[0].val)
+		condBody := toks[1].cmdSubs[0].body
+		condToks, cCode, _ := tokenizeSegmentForDialect(condBody, DialectPowerShell, false)
+		if cCode != DenialNone || hasDynamicPSCreateToken(condToks) {
+			return false, nil
+		}
+		switch kw {
+		case "if", "elseif", "while", "switch":
+			if isSafePowerShellExprRHS(condToks, true) {
+				return true, condToks
+			}
+		case "foreach":
+			if len(condToks) >= 3 && strings.HasPrefix(condToks[0].val, "$") && !condToks[0].leadQuoted() &&
+				!condToks[1].leadQuoted() && strings.EqualFold(condToks[1].val, "in") {
+				rhsToks := condToks[2:]
+				if isSafePowerShellExprRHS(rhsToks, true) {
+					return true, rhsToks
+				}
+			}
+		}
+		return false, nil
+	}
+
+	var scanCmdSubs func(toks []shellToken) (forbidden *ParseResult, unsupported *ParseResult)
+	scanCmdSubs = func(toks []shellToken) (forbidden *ParseResult, unsupported *ParseResult) {
+		skipIdx := -1
+		if safeHdr, extraToks := isSafePSHeaderCondition(toks); safeHdr {
+			skipIdx = 1
+			if forb, unsup := scanCmdSubs(extraToks); forb != nil || unsup != nil {
+				return forb, unsup
+			}
+		}
+		for idx, t := range toks {
+			if idx == skipIdx {
+				continue
+			}
 			for _, cs := range t.cmdSubs {
 				if substDepth >= maxSubstDepth {
 					u := failUnsupported(DenialSyntaxWrapperDepth, "command substitution nesting exceeded limit")
@@ -786,6 +1366,8 @@ func parseCommandRecursive(
 					false,
 					posixPhysicalCD && !posixPhysicalCDUnknown,
 					recordBranchSwitch,
+					onRepoMutate,
+					nil,
 				)
 				if subRes.ForbiddenCmd != "" {
 					return &subRes, nil
@@ -799,8 +1381,9 @@ func parseCommandRecursive(
 		return nil, nil
 	}
 
-	for segIdx, seg := range segments {
-		if seg.prevSep != "" && seg.prevSep != "&&" {
+	for segIdx := 0; segIdx < len(execSegs); segIdx++ {
+		seg := execSegs[segIdx]
+		if !seg.psForceEmpty && seg.prevSep != "" && seg.prevSep != "&&" {
 			for k, h := range sessionBranchHints {
 				if h.requiresAndChain && !h.detached && !isProtectedTrunkBranch(h.branch) {
 					sessionBranchHints[k] = branchHintState{detached: true}
@@ -819,6 +1402,10 @@ func parseCommandRecursive(
 				envRequiresAndChain = false
 			}
 		}
+		if seg.psForceEmpty {
+			// Line 1330 already processed seg.prevSep when opening the outer brace block;
+			// preserve seg.prevSep only for pipedInto checks while keeping effectivePrevSep = "".
+		}
 		pipedInto := seg.prevSep == "|" || (segIdx == 0 && inheritedPipedInto)
 		isPOSIXLeftPipe := dialect == DialectPOSIX && seg.nextSep == "|"
 		isPOSIXFinalPipeStage := dialect == DialectPOSIX && pipedInto && !isPOSIXLeftPipe
@@ -826,6 +1413,46 @@ func parseCommandRecursive(
 		workSeg := strings.TrimSpace(seg.text)
 		if workSeg == "" {
 			continue
+		}
+		trailingParens := 0
+		braceJustOpened := seg.psForceEmpty
+		closingBraceCount := seg.psBraceClose
+		closingFuncFrames := 0
+		if autoCompat && dialect == DialectPowerShell &&
+			(workSeg == "{}" || strings.HasPrefix(workSeg, "{ ") || strings.HasPrefix(workSeg, "{\t")) {
+			if endIdx, bCode, _ := consumeBalancedBrace(workSeg, 0, DialectPowerShell); bCode == DenialNone && endIdx == len(workSeg)-1 {
+				braceExpandCount++
+				if braceExpandCount > maxParenDepth {
+					return failUnsupported(DenialUnsupportedSyntax, "POSIX compound brace nesting exceeded maximum depth")
+				}
+				innerBody := strings.TrimSpace(workSeg[1 : len(workSeg)-1])
+				braceStack = append(braceStack, captureBraceFrame(seg.prevSep))
+				if innerBody == "" {
+					for k := 0; k < 1+seg.psBraceClose && len(braceStack) > 0; k++ {
+						popBraceFrame(braceStack[len(braceStack)-1])
+						braceStack = braceStack[:len(braceStack)-1]
+					}
+					continue
+				}
+				innerSegs, inCode, inErr := splitSegmentsForDialectWithCompat(innerBody, DialectPOSIX, true)
+				if inCode != DenialNone {
+					return failUnsupported(inCode, inErr)
+				}
+				if len(innerSegs) > 0 {
+					expanded := make([]execSegment, len(innerSegs))
+					for k, is := range innerSegs {
+						expanded[k] = execSegment{shellSegment: is}
+					}
+					expanded[0].prevSep = seg.prevSep
+					expanded[0].psForceEmpty = true
+					expanded[len(expanded)-1].psBraceClose += 1 + seg.psBraceClose
+					expanded[len(expanded)-1].nextSep = seg.nextSep
+					tail := append([]execSegment(nil), execSegs[segIdx+1:]...)
+					execSegs = append(execSegs[:segIdx], append(expanded, tail...)...)
+					segIdx--
+					continue
+				}
+			}
 		}
 		if segIdx < len(asyncListStart) {
 			for k := 0; k < asyncListStart[segIdx]; k++ {
@@ -835,16 +1462,41 @@ func parseCommandRecursive(
 		if segIdx < len(finalPipeStart) {
 			finalPipeCompoundDepth += finalPipeStart[segIdx]
 		}
-		trailingParens := 0
 		if dialect == DialectPOSIX {
-			var opened []posixGroupKind
+			var opened []posixGroupFrame
 			var closed []posixGroupFrame
 			var caseScanPrefixes []string
-			workSeg, posixGroupStack, opened, closed, caseScanPrefixes = stripPOSIXGroupDelimiters(workSeg, posixGroupStack, segIdx, seg.prevSep == "|")
-			for _, okKind := range opened {
-				switch okKind {
+			var depthExceeded bool
+			workSeg, posixGroupStack, opened, closed, caseScanPrefixes, depthExceeded = stripPOSIXGroupDelimiters(workSeg, posixGroupStack, segIdx, seg.prevSep == "|")
+			if depthExceeded {
+				return failUnsupported(DenialUnsupportedSyntax, "POSIX compound group nesting exceeded maximum depth")
+			}
+			for okIdx, of := range opened {
+				switch of.kind {
 				case posixGroupParen:
 					subshellStack = append(subshellStack, captureShellFrame())
+					if of.isFunc {
+						funcStack = append(funcStack, funcSnapshot{
+							hints:         cloneBranchHints(sessionBranchHints),
+							unknownBranch: *unknownBranchTainted,
+						})
+						condCompoundDepth++
+					}
+				case posixGroupBrace:
+					if of.isFunc {
+						funcStack = append(funcStack, funcSnapshot{
+							hints:         cloneBranchHints(sessionBranchHints),
+							unknownBranch: *unknownBranchTainted,
+						})
+						condCompoundDepth++
+					} else {
+						outerSep := ""
+						if okIdx == 0 {
+							outerSep = seg.prevSep
+						}
+						braceStack = append(braceStack, captureBraceFrame(outerSep))
+						braceJustOpened = true
+					}
 				case posixGroupIf, posixGroupLoop, posixGroupCase:
 					condCompoundDepth++
 				}
@@ -853,6 +1505,15 @@ func parseCommandRecursive(
 				switch cf.kind {
 				case posixGroupParen:
 					trailingParens++
+					if cf.isFunc {
+						closingFuncFrames++
+					}
+				case posixGroupBrace:
+					if cf.isFunc {
+						closingFuncFrames++
+					} else {
+						closingBraceCount++
+					}
 				case posixGroupIf, posixGroupLoop, posixGroupCase:
 					condCompoundDepth--
 				}
@@ -872,6 +1533,15 @@ func parseCommandRecursive(
 			for {
 				if dialect == DialectCmd {
 					workSeg = stripCmdEchoPrefix(workSeg)
+					if stripped, peeledCmd := stripLeadingUnclosedCmdIfOrFor(workSeg); peeledCmd {
+						workSeg = stripped
+					}
+				}
+				if autoCompat && dialect == DialectPowerShell {
+					if next, ok := stripLeadingPOSIXNegation(workSeg); ok {
+						workSeg = next
+						continue
+					}
 				}
 				if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
 					subshellStack = append(subshellStack, captureShellFrame())
@@ -898,6 +1568,27 @@ func parseCommandRecursive(
 				restoreShellFrame(top)
 			}
 		}
+		popClosingBracesAndFuncs := func() {
+			for k := 0; k < closingBraceCount && len(braceStack) > 0; k++ {
+				top := braceStack[len(braceStack)-1]
+				braceStack = braceStack[:len(braceStack)-1]
+				popBraceFrame(top)
+			}
+			for k := 0; k < closingFuncFrames && len(funcStack) > 0; k++ {
+				condCompoundDepth--
+				snap := funcStack[len(funcStack)-1]
+				funcStack = funcStack[:len(funcStack)-1]
+				for hk, hv := range sessionBranchHints {
+					if prev, ok := snap.hints[hk]; !ok || prev != hv {
+						sessionBranchHints[hk] = branchHintState{detached: true}
+					}
+				}
+				if *unknownBranchTainted != snap.unknownBranch {
+					*unknownBranchTainted = true
+					clear(sessionBranchHints)
+				}
+			}
+		}
 		popAsyncFrames := func() {
 			if segIdx >= len(asyncListEnd) {
 				return
@@ -917,11 +1608,16 @@ func parseCommandRecursive(
 			}
 		}
 		finishSegment := func() {
+			popClosingBracesAndFuncs()
 			popSubshells()
 			if segIdx < len(finalPipeEnd) {
 				finalPipeCompoundDepth -= finalPipeEnd[segIdx]
 			}
 			popAsyncFrames()
+		}
+		effectivePrevSep := seg.prevSep
+		if braceJustOpened {
+			effectivePrevSep = ""
 		}
 		if dialect == DialectCmd {
 			workSeg = stripCmdEchoPrefix(workSeg)
@@ -947,7 +1643,10 @@ func parseCommandRecursive(
 				finishSegment()
 				continue
 			}
-			isConditionalScope := condCompoundDepth > 0 || seg.prevSep == "||"
+			if onEnvMutate != nil {
+				onEnvMutate()
+			}
+			isConditionalScope := condCompoundDepth > 0 || effectivePrevSep == "||"
 			isFinalPipe := isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0
 			for _, u := range updates {
 				if u.dynamicUnknown {
@@ -995,7 +1694,7 @@ func parseCommandRecursive(
 					}
 				}
 				if isGitOrCfg {
-					if seg.prevSep == "&&" {
+					if effectivePrevSep == "&&" {
 						envRequiresAndChain = true
 					} else if !sessionDynUnknownEnv {
 						envRequiresAndChain = false
@@ -1012,7 +1711,8 @@ func parseCommandRecursive(
 		}
 
 		if dialect == DialectPowerShell || autoCompat {
-			if rhsStr, isSafe, isAssign := isPowerShellScalarAssign(tokens); isAssign {
+			if rhsStr, isSafe, isAssign := isPowerShellScalarAssign(tokens); isAssign &&
+				(dialect == DialectPowerShell || isSafe || (rhsStr != "" && strings.ContainsAny(rhsStr[:1], "&.$(@{"))) {
 				if dialect != DialectPowerShell {
 					if forb, unsup := scanCmdSubs(tokens); forb != nil {
 						return *forb
@@ -1024,6 +1724,7 @@ func parseCommandRecursive(
 					if depth >= maxWrapperDepth {
 						return failUnsupported(DenialSyntaxWrapperDepth, "wrapper depth exceeded during assignment evaluation")
 					}
+					rhsEnvMutated := false
 					subRes := parseCommandRecursive(
 						rhsStr,
 						curDir,
@@ -1048,7 +1749,13 @@ func parseCommandRecursive(
 						false,
 						false,
 						recordBranchSwitch,
+						onRepoMutate,
+						func() { rhsEnvMutated = true },
 					)
+					if rhsEnvMutated {
+						sessionDynUnknownEnv = true
+						sessionOverrideToken = ""
+					}
 					if subRes.ForbiddenCmd != "" || subRes.Status == ParseUnsupported {
 						return subRes
 					}
@@ -1076,7 +1783,7 @@ func parseCommandRecursive(
 		}
 
 		firstLow := strings.ToLower(tokens[0].val)
-		if dialect == DialectPOSIX && !tokens[0].quoted && firstLow == "set" {
+		if dialect == DialectPOSIX && firstLow == "set" {
 			if isPOSIXLeftPipe {
 				finishSegment()
 				continue
@@ -1090,11 +1797,11 @@ func parseCommandRecursive(
 					if nextPhys != posixPhysicalCD || nextUnk {
 						posixPhysicalCDUnknown = true
 					}
-				} else if condCompoundDepth > 0 || seg.prevSep == "||" {
+				} else if condCompoundDepth > 0 || effectivePrevSep == "||" {
 					posixPhysicalCDUnknown = true
 				} else {
 					posixPhysicalCD, posixPhysicalCDUnknown = nextPhys, nextUnk
-					if seg.prevSep == "&&" {
+					if effectivePrevSep == "&&" {
 						physCDRequiresAndChain = true
 					} else if !posixPhysicalCDUnknown {
 						physCDRequiresAndChain = false
@@ -1104,14 +1811,14 @@ func parseCommandRecursive(
 			finishSegment()
 			continue
 		}
-		isCDCmd := !tokens[0].quoted && (firstLow == "cd" || firstLow == "set-location" || firstLow == "sl" || firstLow == "chdir")
-		isPushdCmd := !tokens[0].quoted && (firstLow == "pushd" || firstLow == "push-location")
+		isCDCmd := (dialect == DialectPOSIX || !tokens[0].quoted) && (firstLow == "cd" || firstLow == "set-location" || firstLow == "sl" || firstLow == "chdir")
+		isPushdCmd := (dialect == DialectPOSIX || !tokens[0].quoted) && (firstLow == "pushd" || firstLow == "push-location")
 		if isCDCmd || isPushdCmd {
 			if isPOSIXLeftPipe {
 				finishSegment()
 				continue
 			}
-			if isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0 || condCompoundDepth > 0 || seg.prevSep == "||" {
+			if isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0 || condCompoundDepth > 0 || effectivePrevSep == "||" {
 				unknownDirTainted = true
 				finishSegment()
 				continue
@@ -1138,7 +1845,7 @@ func parseCommandRecursive(
 						curDir = resolveLogicalDirStep(curDir, targetTok.val)
 					}
 					unknownDirTainted = false
-					if seg.prevSep == "&&" {
+					if effectivePrevSep == "&&" {
 						dirRequiresAndChain = true
 					} else {
 						dirRequiresAndChain = false
@@ -1148,12 +1855,12 @@ func parseCommandRecursive(
 			finishSegment()
 			continue
 		}
-		if !tokens[0].quoted && (firstLow == "popd" || firstLow == "pop-location") {
+		if (dialect == DialectPOSIX || !tokens[0].quoted) && (firstLow == "popd" || firstLow == "pop-location") {
 			if isPOSIXLeftPipe {
 				finishSegment()
 				continue
 			}
-			if isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0 || condCompoundDepth > 0 || seg.prevSep == "||" {
+			if isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0 || condCompoundDepth > 0 || effectivePrevSep == "||" {
 				unknownDirTainted = true
 				finishSegment()
 				continue
@@ -1168,7 +1875,7 @@ func parseCommandRecursive(
 				curDir = top.dir
 				unknownDirTainted = top.tainted
 			}
-			if seg.prevSep == "&&" {
+			if effectivePrevSep == "&&" {
 				dirRequiresAndChain = true
 			} else if !unknownDirTainted {
 				dirRequiresAndChain = false
@@ -1209,8 +1916,11 @@ func parseCommandRecursive(
 			cmdDelayedExp,
 			sessionDynUnknownEnv,
 			unknownDirTainted,
-			seg.prevSep,
+			effectivePrevSep,
+			false,
 			recordBranchSwitch,
+			onRepoMutate,
+			onEnvMutate,
 		)
 		if evRes.ForbiddenCmd != "" || evRes.Status == ParseUnsupported {
 			return evRes
@@ -1256,14 +1966,17 @@ func evaluateCommandTokens(
 	sessionDynUnknownEnv bool,
 	unknownDirTainted bool,
 	prevSep string,
+	fromXargs bool,
 	onBranchSwitch func(repoKey string, repoOK bool),
+	onRepoMutate func(),
+	onEnvMutate func(),
 ) ParseResult {
 	failUnsupported := func(code DenialCode, msg string) ParseResult {
 		return ParseResult{
 			Status:          ParseUnsupported,
 			Dialect:         dialect,
 			UnsupportedCode: code,
-			UnsupportedErr:  msg,
+			UnsupportedErr:  RedactSensitiveTokens(msg),
 		}
 	}
 
@@ -1275,7 +1988,7 @@ func evaluateCommandTokens(
 		}
 	}
 
-	i, segIndex, segGitDir, segWorkTree, segOverrideToken, segEnv, segIgnoreEnv, segDynGitErr := scanLeadingEnvAndCallWithTokens(
+	i, segIndex, segGitDir, segWorkTree, segOverrideToken, segEnv, segIgnoreEnv, segDynGitErr, sawDotCall := scanLeadingEnvAndCallWithTokens(
 		tokens, dialect, autoCompat, sessionIndex, sessionGitDir, sessionWorkTree, sessionOverrideToken, sessionEnv, sessionIgnoreEnv,
 	)
 	if segDynGitErr == "" && initDynGitErr != "" {
@@ -1291,6 +2004,84 @@ func evaluateCommandTokens(
 
 	cmdTok := tokens[i]
 	exe := exeBaseName(cmdTok.val)
+
+	if (dialect == DialectPowerShell || autoCompat) && hasDynamicPSCreateToken(tokens[i:]) {
+		return failUnsupported(DenialSyntaxOpaqueExec, "PowerShell dynamic scriptblock/PowerShell creation is opaque; failing closed")
+	}
+
+	if dialect == DialectCmd {
+		if childScripts, failOpaque, handled := unwrapCmdControlFlow(tokens[i:]); handled {
+			if failOpaque {
+				return failUnsupported(DenialSyntaxOpaqueExec, "cmd control-flow statement is opaque; failing closed")
+			}
+			subDynErr := segDynGitErr
+			if subDynErr == "" && sessionDynUnknownEnv {
+				subDynErr = "CrossVerify gate: dynamic environment mutation cannot be resolved statically; failing closed."
+			}
+			if subDynErr == "" && unknownDirTainted {
+				subDynErr = "CrossVerify gate: working directory changed dynamically; failing closed."
+			}
+			var combinedTargets []commitTarget
+			for _, script := range childScripts {
+				if depth >= maxWrapperDepth {
+					return failUnsupported(DenialSyntaxWrapperDepth, fmt.Sprintf("cmd control-flow nesting exceeded maximum depth (%d)", maxWrapperDepth))
+				}
+				subHints := cloneBranchHints(sessionBranchHints)
+				subUnknownBranch := *unknownBranchTainted
+				subRes := parseCommandRecursive(
+					script,
+					curDir,
+					segIndex,
+					segGitDir,
+					segWorkTree,
+					subHints,
+					&subUnknownBranch,
+					mutatedRepos,
+					unknownRepoMutated,
+					repoKeyCache,
+					segEnv,
+					segIgnoreEnv,
+					subDynErr,
+					DialectCmd,
+					autoCompat,
+					segOverrideToken,
+					depth+1,
+					substDepth,
+					false,
+					false,
+					cmdDelayedExp,
+					false,
+					onBranchSwitch,
+					onRepoMutate,
+					onEnvMutate,
+				)
+				if subRes.ForbiddenCmd != "" || subRes.Status == ParseUnsupported {
+					return subRes
+				}
+				if subRes.Status == ParseOKGated {
+					combinedTargets = append(combinedTargets, subRes.Targets...)
+				}
+				if subUnknownBranch != *unknownBranchTainted {
+					*unknownBranchTainted = true
+					clear(sessionBranchHints)
+				} else {
+					for hk, hv := range subHints {
+						if prev, ok := sessionBranchHints[hk]; !ok || prev != hv {
+							sessionBranchHints[hk] = branchHintState{detached: true}
+						}
+					}
+				}
+			}
+			if len(combinedTargets) > 0 {
+				return ParseResult{
+					Status:  ParseOKGated,
+					Dialect: dialect,
+					Targets: combinedTargets,
+				}
+			}
+			return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
+		}
+	}
 
 	// Detect piped or input-redirected shell execution (e.g. `... | sh`, `bash < script`, `sh <<EOF`)
 	if !cmdTok.isBlock && !isTokenDynamic(cmdTok, dialect) && isShellExeName(exe) && (pipedInto || segHasInputRedir) {
@@ -1315,22 +2106,26 @@ func evaluateCommandTokens(
 			return failUnsupported(DenialSyntaxWrapperDepth, fmt.Sprintf("shell wrapper nesting exceeded maximum depth (%d)", maxWrapperDepth))
 		}
 		if w.failCode != DenialNone {
+			if fromXargs {
+				return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking %q cannot be verified statically; failing closed", exe))
+			}
 			return failUnsupported(w.failCode, w.failErr)
 		}
 		if w.noCommand {
 			return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
 		}
-		passPipe := pipedInto && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start"
-		passInputRedir := segHasInputRedir && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start"
+		passPipe := pipedInto && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start" && exe != "xargs"
+		passInputRedir := segHasInputRedir && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start" && exe != "xargs"
+		passFromXargs := fromXargs || w.childFromXargs
 		childAutoCompat := autoCompat && w.childDialect == dialect
 		taintIfOpaqueStateChanged := func(
-			touchedBranch bool,
+			touchedBranchOrMutated bool,
 			resUnknownBranch, prevUnknownBranch bool,
 			resUnknownMutated, prevUnknownMutated bool,
 			resHints, prevHints map[string]branchHintState,
 			resMutated, prevMutated map[string]bool,
 		) {
-			if touchedBranch ||
+			if touchedBranchOrMutated ||
 				resUnknownBranch != prevUnknownBranch ||
 				resUnknownMutated != prevUnknownMutated ||
 				!branchHintsEqual(resHints, prevHints) ||
@@ -1340,6 +2135,9 @@ func evaluateCommandTokens(
 				*unknownRepoMutated = true
 				if onBranchSwitch != nil {
 					onBranchSwitch("", false)
+				}
+				if onRepoMutate != nil {
+					onRepoMutate()
 				}
 			}
 		}
@@ -1352,9 +2150,11 @@ func evaluateCommandTokens(
 			childMutatedRepos := mutatedRepos
 			childUnknownMutatedPtr := unknownRepoMutated
 			childOnBranchSwitch := onBranchSwitch
+			childOnRepoMutate := onRepoMutate
 			var childUnknownBranch bool
 			var childUnknownMutated bool
 			opaqueTouchedBranch := false
+			opaqueMutated := false
 			if w.childOpaqueGitContext {
 				childBranchHints = cloneBranchHints(sessionBranchHints)
 				childUnknownBranch = *unknownBranchTainted
@@ -1364,6 +2164,9 @@ func evaluateCommandTokens(
 				childUnknownMutatedPtr = &childUnknownMutated
 				childOnBranchSwitch = func(repoKey string, repoOK bool) {
 					opaqueTouchedBranch = true
+				}
+				childOnRepoMutate = func() {
+					opaqueMutated = true
 				}
 			}
 			childRes := evaluateCommandTokens(
@@ -1391,17 +2194,23 @@ func evaluateCommandTokens(
 				childDynUnknown,
 				childUnknownDir,
 				"",
+				passFromXargs,
 				childOnBranchSwitch,
+				childOnRepoMutate,
+				onEnvMutate,
 			)
 			if childRes.ForbiddenCmd != "" || childRes.Status == ParseUnsupported {
 				return childRes
 			}
+			if fromXargs && isShellExeName(exe) {
+				return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking shell %q cannot be verified statically; failing closed", exe))
+			}
 			if w.childOpaqueGitContext {
 				if childRes.Status == ParseOKGated {
-					return failUnsupported(DenialSyntaxOpaqueExec, "sudo alters account/home Git configuration context; failing closed on gated Git command")
+					return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("%s alters account/home Git configuration context; failing closed on gated Git command", exe))
 				}
 				taintIfOpaqueStateChanged(
-					opaqueTouchedBranch,
+					opaqueTouchedBranch || opaqueMutated,
 					childUnknownBranch, *unknownBranchTainted,
 					childUnknownMutated, *unknownRepoMutated,
 					childBranchHints, sessionBranchHints,
@@ -1427,10 +2236,15 @@ func evaluateCommandTokens(
 		deletedFromBase := make(map[string]bool)
 		anyVariantBecameUnknown := false
 		opaqueTouchedBranch := false
+		opaqueMutated := false
 		vOnBranchSwitch := onBranchSwitch
+		vOnRepoMutate := onRepoMutate
 		if w.childOpaqueGitContext {
 			vOnBranchSwitch = func(repoKey string, repoOK bool) {
 				opaqueTouchedBranch = true
+			}
+			vOnRepoMutate = func() {
+				opaqueMutated = true
 			}
 		}
 
@@ -1467,6 +2281,8 @@ func evaluateCommandTokens(
 				w.childCmdDelayed,
 				false,
 				vOnBranchSwitch,
+				vOnRepoMutate,
+				nil,
 			)
 			if vRes.ForbiddenCmd != "" {
 				return vRes
@@ -1562,15 +2378,18 @@ func evaluateCommandTokens(
 			}
 		}
 
+		if fromXargs && (isShellExeName(exe) || len(combinedTargets) > 0) {
+			return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking %q cannot be verified statically; failing closed", exe))
+		}
 		if w.childOpaqueGitContext {
 			if firstUnsupported != nil {
 				return *firstUnsupported
 			}
 			if len(combinedTargets) > 0 {
-				return failUnsupported(DenialSyntaxOpaqueExec, "sudo alters account/home Git configuration context; failing closed on gated Git command")
+				return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("%s alters account/home Git configuration context; failing closed on gated Git command", exe))
 			}
 			taintIfOpaqueStateChanged(
-				opaqueTouchedBranch,
+				opaqueTouchedBranch || opaqueMutated,
 				mergedUnknownBranch, baseUnknownBranch,
 				mergedUnknownMutated, baseUnknownMutated,
 				mergedHints, baseHints,
@@ -1607,23 +2426,160 @@ func evaluateCommandTokens(
 		return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
 	}
 
-	// Opaque execution commands
-	if !cmdTok.quoted && (exe == "eval" || exe == "invoke-expression" || exe == "iex" || exe == "invoke-command" || exe == "icm") {
+	// Opaque execution commands (including quoted forms like &'iex', &'icm', 'eval')
+	if exe == "eval" || exe == "invoke-expression" || exe == "iex" || exe == "invoke-command" || exe == "icm" {
 		return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("opaque dynamic execution command %q is not supported; failing closed", exe))
+	}
+
+	// POSIX `source` / `.` script sourcing fails closed as opaque execution.
+	if !cmdTok.isBlock && (((dialect == DialectPOSIX || autoCompat) && exe == "source") || exe == ".") {
+		return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("opaque script sourcing via %q is not supported; failing closed", exe))
+	}
+
+	var blockTargets []commitTarget
+	if dialect == DialectPowerShell {
+		blkDynErr := segDynGitErr
+		if blkDynErr == "" && sessionDynUnknownEnv {
+			blkDynErr = "CrossVerify gate: dynamic environment mutation cannot be resolved statically; failing closed."
+		}
+		if blkDynErr == "" && unknownDirTainted {
+			blkDynErr = "CrossVerify gate: working directory changed dynamically; failing closed."
+		}
+		var inspectBlockBody func(body string) (forb *ParseResult, unsup *ParseResult)
+		inspectBlockBody = func(body string) (*ParseResult, *ParseResult) {
+			if strings.TrimSpace(body) == "" {
+				return nil, nil
+			}
+			if depth >= maxWrapperDepth {
+				u := failUnsupported(DenialSyntaxWrapperDepth, fmt.Sprintf("scriptblock nesting exceeded maximum depth (%d)", maxWrapperDepth))
+				return nil, &u
+			}
+			blkHints := cloneBranchHints(sessionBranchHints)
+			blkUnknownBranch := *unknownBranchTainted
+			blkRes := parseCommandRecursive(
+				body,
+				curDir,
+				segIndex,
+				segGitDir,
+				segWorkTree,
+				blkHints,
+				&blkUnknownBranch,
+				mutatedRepos,
+				unknownRepoMutated,
+				repoKeyCache,
+				segEnv,
+				segIgnoreEnv,
+				blkDynErr,
+				DialectPowerShell,
+				autoCompat,
+				segOverrideToken,
+				depth+1,
+				substDepth,
+				false,
+				false,
+				cmdDelayedExp,
+				false,
+				onBranchSwitch,
+				onRepoMutate,
+				nil,
+			)
+			if blkRes.ForbiddenCmd != "" {
+				return &blkRes, nil
+			}
+			if blkRes.Status == ParseUnsupported {
+				return nil, &blkRes
+			}
+			blockTargets = append(blockTargets, blkRes.Targets...)
+			if blkUnknownBranch != *unknownBranchTainted {
+				*unknownBranchTainted = true
+				clear(sessionBranchHints)
+			} else {
+				for hk, hv := range blkHints {
+					if prev, ok := sessionBranchHints[hk]; !ok || prev != hv {
+						sessionBranchHints[hk] = branchHintState{detached: true}
+					}
+				}
+			}
+			return nil, nil
+		}
+		var inspectTokBlocks func(toks []shellToken) (*ParseResult, *ParseResult)
+		inspectTokBlocks = func(toks []shellToken) (*ParseResult, *ParseResult) {
+			for _, bt := range toks {
+				if bt.isBlock {
+					if forb, unsup := inspectBlockBody(bt.val); forb != nil || unsup != nil {
+						return forb, unsup
+					}
+				}
+				if len(bt.commaElems) > 0 {
+					if forb, unsup := inspectTokBlocks(bt.commaElems); forb != nil || unsup != nil {
+						return forb, unsup
+					}
+				}
+			}
+			return nil, nil
+		}
+		if forb, unsup := inspectTokBlocks(tokens[i:]); forb != nil {
+			return *forb
+		} else if unsup != nil {
+			return *unsup
+		}
+
+		// Under DialectAuto compat, recognize POSIX function header `f() { ... }` / `f() (...)`
+		// so `f()` does not trigger a false dynamic executable mismatch before block recursion.
+		if autoCompat && !cmdTok.quoted && strings.HasSuffix(cmdTok.val, "()") && len(cmdTok.val) > 2 &&
+			len(cmdTok.cmdSubs) == 1 && cmdTok.cmdSubs[0].body == "" &&
+			i+1 < len(tokens) && (tokens[i+1].isBlock || tokens[i+1].isParenExpr) {
+			fnName := cmdTok.val[:len(cmdTok.val)-2]
+			validFnName := isIdentStartByte(fnName[0])
+			for k := 1; k < len(fnName) && validFnName; k++ {
+				if !isIdentContByte(fnName[k]) && fnName[k] != '-' {
+					validFnName = false
+				}
+			}
+			if validFnName {
+				if len(blockTargets) > 0 {
+					return ParseResult{
+						Status:  ParseOKGated,
+						Dialect: dialect,
+						Targets: blockTargets,
+					}
+				}
+				return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
+			}
+		}
 	}
 
 	// Dynamic executable check
 	if isTokenDynamic(cmdTok, dialect) || (cmdDelayedExp && hasBangVarPattern(cmdTok.val)) {
-		return failUnsupported(DenialSyntaxDynamicExec, fmt.Sprintf("dynamic executable %q cannot be statically verified; failing closed", cmdTok.val))
+		if fromXargs {
+			return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs dynamic executable %q cannot be statically verified; failing closed", RedactSensitiveTokens(cmdTok.val)))
+		}
+		return failUnsupported(DenialSyntaxDynamicExec, fmt.Sprintf("dynamic executable %q cannot be statically verified; failing closed", RedactSensitiveTokens(cmdTok.val)))
 	}
 
 	if cvRes, handled := evaluateCrossVerifyCommand(tokens, i, dialect, autoCompat); handled {
+		if cvRes.ForbiddenCmd == "" && fromXargs {
+			return failUnsupported(DenialSyntaxOpaqueExec, "xargs invoking crossverify cannot be statically verified; failing closed")
+		}
 		return cvRes
 	}
 	if exe != "git" && exe != "git.exe" {
+		if len(blockTargets) > 0 {
+			return ParseResult{
+				Status:  ParseOKGated,
+				Dialect: dialect,
+				Targets: blockTargets,
+			}
+		}
+		if sawDotCall {
+			return failUnsupported(DenialSyntaxOpaqueExec, "PowerShell dot-sourced script execution is opaque; failing closed")
+		}
 		return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
 	}
-	return evaluateGitInvocation(
+	if fromXargs {
+		return failUnsupported(DenialSyntaxOpaqueExec, "xargs invoking git cannot be verified statically; failing closed")
+	}
+	gitRes := evaluateGitInvocation(
 		tokens,
 		i+1,
 		curDir,
@@ -1646,5 +2602,16 @@ func evaluateCommandTokens(
 		unknownDirTainted,
 		prevSep,
 		onBranchSwitch,
+		onRepoMutate,
 	)
+	if len(blockTargets) > 0 && gitRes.Status == ParseOKGated {
+		gitRes.Targets = append(blockTargets, gitRes.Targets...)
+	} else if len(blockTargets) > 0 && gitRes.Status == ParseOKNonGated {
+		return ParseResult{
+			Status:  ParseOKGated,
+			Dialect: dialect,
+			Targets: blockTargets,
+		}
+	}
+	return gitRes
 }

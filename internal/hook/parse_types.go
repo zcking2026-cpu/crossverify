@@ -1,6 +1,9 @@
 package hook
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 type ShellDialect string
 
@@ -266,4 +269,23 @@ func boolMapsEqual(a, b map[string]bool) bool {
 	return mapsEqual(a, b)
 }
 
-const maxSubstDepth = 16
+const (
+	maxSubstDepth = 16
+	maxParenDepth = 64
+)
+
+var (
+	redactOvrTokenRe = regexp.MustCompile(`ovr_[0-9a-fA-F]+\.[0-9a-fA-F]+`)
+	redactEnvTokenRe = regexp.MustCompile(`CROSSVERIFY_OVERRIDE_TOKEN=\S+`)
+)
+
+// RedactSensitiveTokens masks override bearer tokens and CROSSVERIFY_OVERRIDE_TOKEN
+// assignments in parser, wrapper, and hook diagnostic messages.
+func RedactSensitiveTokens(s string) string {
+	if s == "" {
+		return s
+	}
+	out := redactOvrTokenRe.ReplaceAllString(s, "ovr_[REDACTED]")
+	out = redactEnvTokenRe.ReplaceAllString(out, "CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED]")
+	return out
+}

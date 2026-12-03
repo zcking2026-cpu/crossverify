@@ -12,6 +12,17 @@ import (
 	"crossverify/internal/sandbox"
 )
 
+var (
+	repoKeyResolverHook func(segDir string, gitCSteps []string, rawGitDir, rawWorkTree string) (repoKey string, repoOK bool, mutKey string, mutOK bool)
+	gitExecGuardHook    func(op string)
+)
+
+func guardGitExec(op string) {
+	if gitExecGuardHook != nil {
+		gitExecGuardHook(op)
+	}
+}
+
 func encodeRepoKeyPart(s string) string {
 	return fmt.Sprintf("%d:%s", len(s), s)
 }
@@ -47,6 +58,18 @@ func resolveRepoKeys(
 		if gdOK && cdOK {
 			return gdCached, true, cdCached, true
 		}
+	}
+	if repoKeyResolverHook != nil {
+		repoKey, repoOK, mutKey, mutOK = repoKeyResolverHook(discoveryDir, gitCSteps, rawGitDir, rawWorkTree)
+		if cache != nil {
+			if repoOK {
+				cache[gdCacheKey] = repoKey
+			}
+			if mutOK {
+				cache[cdCacheKey] = mutKey
+			}
+		}
+		return repoKey, repoOK, mutKey, mutOK
 	}
 	rawGitDirOut, rawCommonDir := resolveGitDirAndCommonDirWithOptions(discoveryDir, sandbox.GitRunOptions{
 		CSteps:   gitCSteps,
@@ -170,6 +193,7 @@ func resolveGitRootWithOptions(dir string, opts sandbox.GitRunOptions) string {
 	if strings.TrimSpace(dir) == "" {
 		return ""
 	}
+	guardGitExec("resolveGitRootWithOptions")
 	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--show-toplevel")
 	if err != nil || code != 0 {
 		return ""
@@ -200,6 +224,7 @@ func resolveGitDirAndCommonDirWithOptions(dir string, opts sandbox.GitRunOptions
 		}
 		return filepath.Clean(p)
 	}
+	guardGitExec("resolveGitDirAndCommonDirWithOptions")
 	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
 	if err == nil && code == 0 {
 		lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(out, "\r\n", "\n")), "\n")
@@ -229,6 +254,7 @@ func currentGitBranchWithOptions(dir string, opts sandbox.GitRunOptions) (string
 	if strings.TrimSpace(dir) == "" {
 		return "", false
 	}
+	guardGitExec("currentGitBranchWithOptions")
 	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil || code != 0 {
 		return "", false
@@ -248,6 +274,7 @@ func gitLocalBranchExists(dir string, opts sandbox.GitRunOptions, branch string)
 	if strings.TrimSpace(dir) == "" || strings.TrimSpace(branch) == "" {
 		return false
 	}
+	guardGitExec("gitLocalBranchExists")
 	_, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 	return err == nil && code == 0
 }
@@ -256,6 +283,7 @@ func resolveGitIndexWithOptions(dir string, opts sandbox.GitRunOptions) (string,
 	if strings.TrimSpace(dir) == "" {
 		return "", fmt.Errorf("empty workspace directory")
 	}
+	guardGitExec("resolveGitIndexWithOptions")
 	out, errOut, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err == nil && code == 0 {
 		resolved := strings.TrimRight(out, "\r\n")
@@ -302,7 +330,27 @@ func resolveGitIndexWithOptions(dir string, opts sandbox.GitRunOptions) (string,
 	return "", fmt.Errorf("git rev-parse --git-path index exited %d: %s", code, strings.TrimSpace(errOut))
 }
 
+func checkDisallowedProcessGitEnv() string {
+	for _, k := range []string{
+		"GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return fmt.Sprintf("CrossVerify gate [%s]: %s environment override is not permitted on gated Git operations; failing closed.", DenialGitTargetError, k)
+		}
+	}
+	return ""
+}
+
 func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTarget {
+	if !opts.ConfigEnvIgnoreProc {
+		if envErr := checkDisallowedProcessGitEnv(); envErr != "" {
+			return ResolvedGitTarget{
+				ResolutionErr: envErr,
+			}
+		}
+	}
 	if opts.ConfigEnvErr != "" {
 		return ResolvedGitTarget{
 			ResolutionErr: opts.ConfigEnvErr,
