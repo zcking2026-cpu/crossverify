@@ -219,36 +219,44 @@ func FuzzParseCommand(f *testing.F) {
 				if posixRes.UnsupportedCode == DenialSyntaxDynamicExec && psRes.Status == ParseOKNonGated {
 					psSegs, sCode, _ := splitSegmentsForDialectWithCompat(strings.TrimSpace(cmdLine), DialectPowerShell, false)
 					if sCode == DenialNone && len(psSegs) > 0 {
-						allAllowed := true
 						sawPSAssign := false
-						for _, seg := range psSegs {
-							sr := ParseCommandWithContext(seg.text, fuzzParseContext(DialectPOSIX))
-							if sr.Status == ParseOKNonGated {
-								continue
+						var rebuilt strings.Builder
+						for idx, seg := range psSegs {
+							if idx > 0 {
+								if seg.prevSep != "" {
+									rebuilt.WriteByte(' ')
+									rebuilt.WriteString(seg.prevSep)
+									rebuilt.WriteByte(' ')
+								} else {
+									rebuilt.WriteString(" ; ")
+								}
 							}
-							segOK := false
+							segIsPSAssign := false
+							sr := ParseCommandWithContext(seg.text, fuzzParseContext(DialectPOSIX))
 							if sr.Status == ParseUnsupported && sr.UnsupportedCode == DenialSyntaxDynamicExec {
 								toks, tCode, _ := tokenizeSegmentForDialect(seg.text, DialectPowerShell, false)
 								if tCode == DenialNone {
 									rhsStr, isSafe, isAssign := isPowerShellScalarAssign(toks)
 									if isAssign && (isSafe || (rhsStr != "" && strings.ContainsAny(rhsStr[:1], "&.$(@{"))) {
-										segOK = true
-										sawPSAssign = true
+										segIsPSAssign = true
 									}
 								}
-								if !segOK {
+								if !segIsPSAssign {
 									if upds, ok := parseStandaloneEnvUpdatesForDialect(seg.text, DialectPowerShell, false); ok && len(upds) > 0 {
-										segOK = true
-										sawPSAssign = true
+										segIsPSAssign = true
 									}
 								}
 							}
-							if !segOK {
-								allAllowed = false
-								break
+							if segIsPSAssign {
+								sawPSAssign = true
+								rebuilt.WriteString("true")
+							} else {
+								rebuilt.WriteString(seg.text)
 							}
 						}
-						isIntentionalPSAssign = allAllowed && sawPSAssign
+						if sawPSAssign && ParseCommandWithContext(rebuilt.String(), fuzzParseContext(DialectPOSIX)).Status == ParseOKNonGated {
+							isIntentionalPSAssign = true
+						}
 					}
 				}
 				if !isIntentionalPSAssign {
