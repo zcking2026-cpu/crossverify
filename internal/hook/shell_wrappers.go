@@ -2062,7 +2062,7 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 			Status:          ParseUnsupported,
 			Dialect:         dialect,
 			UnsupportedCode: code,
-			UnsupportedErr:  msg,
+			UnsupportedErr:  RedactSensitiveTokens(msg),
 		}
 	}
 	sawUnknownFlag := false

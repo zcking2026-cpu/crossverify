@@ -824,3 +824,207 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 	}
 }
 
+func TestPhase3OverridePermissionsAndSymlinkRefusal(t *testing.T) {
+	base := t.TempDir()
+	sessDir := filepath.Join(base, "sessions")
+	store, err := NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authDir := filepath.Join(base, "authdir")
+	authPath := filepath.Join(authDir, "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	const pass1 = "phase3-perms-passphrase-1"
+	const pass2 = "phase3-perms-passphrase-2"
+	if err := InitHumanOverrideAuth(authPath, pass1, now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+
+	commitHash := strings.Repeat("a", 40)
+	treeHash := strings.Repeat("b", 40)
+	rawTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       "/tmp/repo",
+		GitDir:              "/tmp/repo/.git",
+		Action:              "commit",
+		Reason:              "permission check",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(DefaultOverrideTTL),
+		CommitBinding: &types.PassBinding{
+			HeadSHA:             commitHash,
+			TreeSHA:             treeHash,
+			FileHashesTracked:   true,
+			DeletedFilesTracked: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride: %v", err)
+	}
+	ovrID, _, _ := strings.Cut(rawTok, ".")
+	if err := store.Save(&types.Session{
+		AuditID:       "aud_perm_check",
+		SchemaVersion: types.CurrentSessionSchemaVersion,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		Reviewers:     map[string]*types.ReviewerState{},
+	}); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		checkMode := func(path string, want os.FileMode) {
+			t.Helper()
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("Stat(%s): %v", path, err)
+			}
+			got := info.Mode().Perm()
+			if got != want {
+				t.Fatalf("path %s mode = %04o, want %04o", path, got, want)
+			}
+		}
+		checkMode(sessDir, 0o700)
+		checkMode(store.overridesDir(), 0o700)
+		checkMode(authDir, 0o700)
+		checkMode(authPath, 0o600)
+		checkMode(store.overridePath(ovrID), 0o600)
+		checkMode(store.SessionPath("aud_perm_check"), 0o600)
+
+		if err := RotateHumanOverrideAuth(authPath, pass1, pass2, now.Add(time.Minute)); err != nil {
+			t.Fatalf("RotateHumanOverrideAuth: %v", err)
+		}
+		checkMode(authPath, 0o600)
+
+		// Read-only directory (0o500) must NOT break LoadOverrideAuthFingerprint or VerifyHumanOverridePassphrase.
+		roDir := filepath.Join(base, "ro_authdir")
+		roAuthPath := filepath.Join(roDir, "override_auth.json")
+		if err := InitHumanOverrideAuth(roAuthPath, pass1, now); err != nil {
+			t.Fatalf("InitHumanOverrideAuth ro: %v", err)
+		}
+		_ = os.Remove(filepath.Join(roDir, "override_auth.lock"))
+		if err := os.Chmod(roDir, 0o500); err != nil {
+			t.Fatalf("Chmod roDir 0500: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+
+		if _, err := LoadOverrideAuthFingerprint(roAuthPath); err != nil {
+			t.Fatalf("LoadOverrideAuthFingerprint in read-only 0500 dir failed: %v", err)
+		}
+		if _, err := VerifyHumanOverridePassphrase(roAuthPath, pass1); err != nil {
+			t.Fatalf("VerifyHumanOverridePassphrase in read-only 0500 dir failed: %v", err)
+		}
+		// Existing auth file in read-only dir must still return os.ErrExist on InitHumanOverrideAuth.
+		if err := InitHumanOverrideAuth(roAuthPath, pass1, now); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("InitHumanOverrideAuth on existing file in 0500 dir expected os.ErrExist, got %v", err)
+		}
+	}
+
+	// Symlink refusal on InitHumanOverrideAuth (both dangling symlink and target-exists symlink).
+	symDir := filepath.Join(base, "symdir")
+	if err := os.MkdirAll(symDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll symDir: %v", err)
+	}
+	danglingTarget := filepath.Join(base, "should_never_be_created.json")
+	danglingLink := filepath.Join(symDir, "override_auth.json")
+	if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Logf("skipping symlink test on Windows without symlink privilege: %v", err)
+			return
+		}
+		t.Fatalf("os.Symlink dangling: %v", err)
+	}
+	err = InitHumanOverrideAuth(danglingLink, pass1, now)
+	if err == nil || !errors.Is(err, os.ErrExist) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("InitHumanOverrideAuth on dangling symlink expected ErrExist mentioning symlink, got %v", err)
+	}
+	if _, statErr := os.Stat(danglingTarget); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("InitHumanOverrideAuth created symlink target %s (stat=%v)", danglingTarget, statErr)
+	}
+
+	decoyTarget := filepath.Join(base, "decoy_auth.json")
+	const decoyBody = "DO_NOT_OVERWRITE"
+	if err := os.WriteFile(decoyTarget, []byte(decoyBody), 0o600); err != nil {
+		t.Fatalf("WriteFile decoy: %v", err)
+	}
+	existingDir := filepath.Join(base, "symdir2")
+	if err := os.MkdirAll(existingDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll symdir2: %v", err)
+	}
+	existingLink := filepath.Join(existingDir, "override_auth.json")
+	if err := os.Symlink(decoyTarget, existingLink); err != nil {
+		t.Fatalf("os.Symlink existing: %v", err)
+	}
+	err = InitHumanOverrideAuth(existingLink, pass1, now)
+	if err == nil || !errors.Is(err, os.ErrExist) || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("InitHumanOverrideAuth on existing-target symlink expected ErrExist mentioning symlink, got %v", err)
+	}
+	if gotDecoy, rerr := os.ReadFile(decoyTarget); rerr != nil || string(gotDecoy) != decoyBody {
+		t.Fatalf("decoy target modified via symlink: got %q err=%v", string(gotDecoy), rerr)
+	}
+
+	// Symlink at override_auth.lock must also be refused by InitHumanOverrideAuth without touching target.
+	lockSymDir := filepath.Join(base, "locksymdir")
+	if err := os.MkdirAll(lockSymDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll locksymdir: %v", err)
+	}
+	lockLink := filepath.Join(lockSymDir, "override_auth.lock")
+	if err := os.Symlink(decoyTarget, lockLink); err != nil {
+		t.Fatalf("os.Symlink lock: %v", err)
+	}
+	lockAuthPath := filepath.Join(lockSymDir, "override_auth.json")
+	if err := InitHumanOverrideAuth(lockAuthPath, pass1, now); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("InitHumanOverrideAuth with symlinked override_auth.lock expected symlink error, got %v", err)
+	}
+	if gotDecoy, rerr := os.ReadFile(decoyTarget); rerr != nil || string(gotDecoy) != decoyBody {
+		t.Fatalf("decoy target modified via lock symlink: got %q err=%v", string(gotDecoy), rerr)
+	}
+}
+
+func TestPhase3CryptoRandHexAndAtomicWriteOEXCL(t *testing.T) {
+	if _, err := cryptoRandHex(0); err == nil {
+		t.Fatalf("cryptoRandHex(0) expected error")
+	}
+	if _, err := cryptoRandHex(-1); err == nil {
+		t.Fatalf("cryptoRandHex(-1) expected error")
+	}
+	h8, err := cryptoRandHex(8)
+	if err != nil || len(h8) != 16 {
+		t.Fatalf("cryptoRandHex(8) = (%q, %v), want 16 hex chars", h8, err)
+	}
+	h32, err := cryptoRandHex(32)
+	if err != nil || len(h32) != 64 {
+		t.Fatalf("cryptoRandHex(32) = (%q, %v), want 64 hex chars", h32, err)
+	}
+	if h8b, err := cryptoRandHex(8); err != nil || h8b == h8 {
+		t.Fatalf("cryptoRandHex(8) collided or failed: %q vs %q err=%v", h8, h8b, err)
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "atomic.json")
+	if err := writeAtomicFile(target, []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("writeAtomicFile: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "atomic.json" {
+		t.Fatalf("unexpected temp files left behind: %+v", entries)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", target, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("atomic target mode = %04o, want 0600", info.Mode().Perm())
+		}
+	}
+}
+

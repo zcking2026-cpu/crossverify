@@ -395,6 +395,14 @@ func (a *Authorizer) authorizeWithOverride(
 // AuthorizeDelivery evaluates a commit, push, or merge request fail-closed against v2
 // PassBinding, HumanApproval.Binding, and HumanOverride records loaded via session.Store.
 func (a *Authorizer) AuthorizeDelivery(req DeliveryRequest) AuthDecision {
+	dec := a.authorizeDelivery(req)
+	if dec.Reason != "" {
+		dec.Reason = RedactSensitiveTokens(dec.Reason)
+	}
+	return dec
+}
+
+func (a *Authorizer) authorizeDelivery(req DeliveryRequest) AuthDecision {
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now().UTC()

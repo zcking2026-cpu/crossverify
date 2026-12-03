@@ -3,6 +3,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -22,15 +23,30 @@ type fileLock struct {
 	f *os.File
 }
 
-func acquireFileLock(lockPath string) (*fileLock, error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+func checkNoSymlinkLock(lockPath string) error {
+	fi, err := os.Lstat(lockPath)
+	if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink lock file %s", lockPath)
+	}
+	return nil
+}
+
+func isReadOnlyLockErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission)
+}
+
+func acquireFileLockWithFlags(lockPath string, openFlags int, lockFlags uintptr) (*fileLock, error) {
+	if err := checkNoSymlinkLock(lockPath); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, openFlags, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}
 	var ol syscall.Overlapped
 	r1, _, callErr := procLockFileEx.Call(
 		f.Fd(),
-		lockfileExclusiveLock,
+		lockFlags,
 		0,
 		1,
 		0,
@@ -42,6 +58,14 @@ func acquireFileLock(lockPath string) (*fileLock, error) {
 		return nil, fmt.Errorf("LockFileEx %s: %w", lockPath, callErr)
 	}
 	return &fileLock{f: f}, nil
+}
+
+func acquireFileLock(lockPath string) (*fileLock, error) {
+	return acquireFileLockWithFlags(lockPath, os.O_CREATE|os.O_RDWR, lockfileExclusiveLock)
+}
+
+func acquireReadOnlyFileLock(lockPath string) (*fileLock, error) {
+	return acquireFileLockWithFlags(lockPath, os.O_RDONLY, 0)
 }
 
 func (l *fileLock) Unlock() error {

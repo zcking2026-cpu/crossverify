@@ -567,7 +567,7 @@ func reconcileAutoDialectResults(cmdLine string, posixRes, psRes ParseResult, ha
 			Status:          ParseUnsupported,
 			Dialect:         DialectAuto,
 			UnsupportedCode: DenialSyntaxDialectAmbiguity,
-			UnsupportedErr:  fmt.Sprintf("CrossVerify gate: ambiguous cross-dialect command syntax (%s); failing closed.", firstUnsupported.UnsupportedErr),
+			UnsupportedErr:  RedactSensitiveTokens(fmt.Sprintf("CrossVerify gate: ambiguous cross-dialect command syntax (%s); failing closed.", firstUnsupported.UnsupportedErr)),
 		}
 	}
 

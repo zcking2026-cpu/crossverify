@@ -360,45 +360,127 @@ func buildOverrideAuthRecord(passphrase string, now time.Time) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
+var overrideAuthLocks = NewKeyedMutex()
+
+func overrideAuthLockKey(authPath string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(authPath))
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if runtime.GOOS == "windows" {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func overrideAuthLockPath(authPath string) string {
+	return filepath.Join(filepath.Dir(strings.TrimSpace(authPath)), "override_auth.lock")
+}
+
+func withOverrideAuthWriteLock(authPath string, fn func() error) error {
+	trimmed := strings.TrimSpace(authPath)
+	if trimmed == "" {
+		return errors.New("override auth path is empty")
+	}
+	unlock := overrideAuthLocks.Lock(overrideAuthLockKey(trimmed))
+	defer unlock()
+
+	if err := os.MkdirAll(filepath.Dir(trimmed), 0o700); err != nil {
+		return fmt.Errorf("create override auth dir: %w", err)
+	}
+	fl, err := acquireFileLock(overrideAuthLockPath(trimmed))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = fl.Unlock()
+	}()
+	return fn()
+}
+
+func withOverrideAuthReadLock(authPath string, fn func() error) error {
+	trimmed := strings.TrimSpace(authPath)
+	if trimmed == "" {
+		return errors.New("override auth path is empty")
+	}
+	unlock := overrideAuthLocks.Lock(overrideAuthLockKey(trimmed))
+	defer unlock()
+
+	lockPath := overrideAuthLockPath(trimmed)
+	if err := checkNoSymlinkLock(lockPath); err != nil {
+		return err
+	}
+	fl, err := acquireFileLock(lockPath)
+	if err != nil {
+		if isReadOnlyLockErr(err) {
+			if flRO, roErr := acquireReadOnlyFileLock(lockPath); roErr == nil {
+				defer func() {
+					_ = flRO.Unlock()
+				}()
+			}
+			return fn()
+		}
+		return err
+	}
+	defer func() {
+		_ = fl.Unlock()
+	}()
+	return fn()
+}
+
+func checkOverrideAuthCreateTarget(authPath string) error {
+	fi, err := os.Lstat(authPath)
+	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing symlink at override auth path %s", os.ErrExist, authPath)
+		}
+		return fmt.Errorf("%w: override auth already initialized at %s (use --rotate to change passphrase)", os.ErrExist, authPath)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat override auth %s: %w", authPath, err)
+	}
+	return nil
+}
+
 // InitHumanOverrideAuth initializes override_auth.json atomically and refuses to overwrite if it exists.
 func InitHumanOverrideAuth(authPath, passphrase string, now time.Time) error {
 	if strings.TrimSpace(authPath) == "" {
 		return errors.New("override auth path is empty")
 	}
-	if _, err := os.Lstat(authPath); err == nil {
-		return fmt.Errorf("%w: override auth already initialized at %s (use --rotate to change passphrase)", os.ErrExist, authPath)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat override auth %s: %w", authPath, err)
+	if err := checkOverrideAuthCreateTarget(authPath); err != nil {
+		return err
 	}
 	data, err := buildOverrideAuthRecord(passphrase, now)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
-		return fmt.Errorf("create override auth dir: %w", err)
-	}
-	f, err := os.OpenFile(authPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("%w: override auth already initialized at %s (use --rotate to change passphrase)", os.ErrExist, authPath)
+	return withOverrideAuthWriteLock(authPath, func() error {
+		if err := checkOverrideAuthCreateTarget(authPath); err != nil {
+			return err
 		}
-		return fmt.Errorf("create override auth %s: %w", authPath, err)
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(authPath)
-		return fmt.Errorf("write override auth %s: %w", authPath, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(authPath)
-		return fmt.Errorf("sync override auth %s: %w", authPath, err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(authPath)
-		return fmt.Errorf("close override auth %s: %w", authPath, err)
-	}
-	return nil
+		f, err := os.OpenFile(authPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("%w: override auth already initialized at %s (use --rotate to change passphrase)", os.ErrExist, authPath)
+			}
+			return fmt.Errorf("create override auth %s: %w", authPath, err)
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(authPath)
+			return fmt.Errorf("write override auth %s: %w", authPath, err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(authPath)
+			return fmt.Errorf("sync override auth %s: %w", authPath, err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(authPath)
+			return fmt.Errorf("close override auth %s: %w", authPath, err)
+		}
+		return nil
+	})
 }
 
 func loadAndValidateOverrideAuth(authPath string) (*types.HumanOverrideAuth, []byte, []byte, error) {
@@ -438,15 +520,22 @@ func loadAndValidateOverrideAuth(authPath string) (*types.HumanOverrideAuth, []b
 
 // LoadOverrideAuthFingerprint loads and validates override_auth.json and returns its fingerprint.
 func LoadOverrideAuthFingerprint(authPath string) (string, error) {
-	auth, _, _, err := loadAndValidateOverrideAuth(authPath)
+	var fp string
+	err := withOverrideAuthReadLock(authPath, func() error {
+		auth, _, _, lerr := loadAndValidateOverrideAuth(authPath)
+		if lerr != nil {
+			return lerr
+		}
+		fp = ComputeOverrideAuthFingerprint(auth)
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	return ComputeOverrideAuthFingerprint(auth), nil
+	return fp, nil
 }
 
-// VerifyHumanOverridePassphrase verifies passphrase against override_auth.json in constant time.
-func VerifyHumanOverridePassphrase(authPath, passphrase string) (string, error) {
+func verifyHumanOverridePassphraseLocked(authPath, passphrase string) (string, error) {
 	auth, salt, wantHash, err := loadAndValidateOverrideAuth(authPath)
 	if err != nil {
 		return "", err
@@ -461,20 +550,36 @@ func VerifyHumanOverridePassphrase(authPath, passphrase string) (string, error) 
 	return ComputeOverrideAuthFingerprint(auth), nil
 }
 
-// RotateHumanOverrideAuth verifies oldPassphrase, derives a fresh salt/hash for newPassphrase,
-// and atomically replaces override_auth.json.
-func RotateHumanOverrideAuth(authPath, oldPassphrase, newPassphrase string, now time.Time) error {
-	if _, err := VerifyHumanOverridePassphrase(authPath, oldPassphrase); err != nil {
-		return err
-	}
-	data, err := buildOverrideAuthRecord(newPassphrase, now)
+// VerifyHumanOverridePassphrase verifies passphrase against override_auth.json in constant time.
+func VerifyHumanOverridePassphrase(authPath, passphrase string) (string, error) {
+	var fp string
+	err := withOverrideAuthReadLock(authPath, func() error {
+		var verr error
+		fp, verr = verifyHumanOverridePassphraseLocked(authPath, passphrase)
+		return verr
+	})
 	if err != nil {
-		return err
+		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
-		return fmt.Errorf("create override auth dir: %w", err)
-	}
-	return writeAtomicFile(authPath, data)
+	return fp, nil
+}
+
+// RotateHumanOverrideAuth verifies oldPassphrase, derives a fresh salt/hash for newPassphrase,
+// and atomically replaces override_auth.json under lock.
+func RotateHumanOverrideAuth(authPath, oldPassphrase, newPassphrase string, now time.Time) error {
+	return withOverrideAuthWriteLock(authPath, func() error {
+		if fi, err := os.Lstat(authPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink at override auth path %s", authPath)
+		}
+		if _, err := verifyHumanOverridePassphraseLocked(authPath, oldPassphrase); err != nil {
+			return err
+		}
+		data, err := buildOverrideAuthRecord(newPassphrase, now)
+		if err != nil {
+			return err
+		}
+		return writeAtomicFile(authPath, data)
+	})
 }
 
 func (s *Store) overridesDir() string {
@@ -613,8 +718,15 @@ func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
 	if err := validateOverrideMetadata(rec, types.CurrentOverrideRecordSchemaVersion); err != nil {
 		return "", err
 	}
-	overrideID := "ovr_" + randomHex(8)
-	secret := randomHex(32)
+	idHex, err := cryptoRandHex(8)
+	if err != nil {
+		return "", fmt.Errorf("generate override id: %w", err)
+	}
+	secret, err := cryptoRandHex(32)
+	if err != nil {
+		return "", fmt.Errorf("generate override secret: %w", err)
+	}
+	overrideID := "ovr_" + idHex
 	rawToken := overrideID + "." + secret
 	sum := sha256.Sum256([]byte(rawToken))
 	tokenHash := hex.EncodeToString(sum[:])
@@ -628,7 +740,7 @@ func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
 		cp.AuthorizedRefs = append([]types.AuthorizedRefSnapshot(nil), rec.AuthorizedRefs...)
 	}
 
-	err := s.withAuditLock(overrideID, func() error {
+	err = s.withAuditLock(overrideID, func() error {
 		if err := os.MkdirAll(s.overridesDir(), 0o700); err != nil {
 			return fmt.Errorf("create overrides dir: %w", err)
 		}

@@ -6450,3 +6450,168 @@ func writeRawOverrideJSON(t *testing.T, sessDir, rawTok string, rec types.HumanO
 	}
 }
 
+func TestPhase3CredentialRedactionAllHookWireFormats(t *testing.T) {
+	sessDir := t.TempDir()
+	repo := initTestRepo(t)
+	headSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+
+	secret := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	tok := "ovr_deadbeef01234567." + secret
+
+	// 1. All 3 PreToolUse wire formats (antigravity, claude, codex) across shell syntax errors,
+	//    disallowed git flags/targets, and malformed payloads embedding tokens.
+	payloadForFormat := func(fmtMode PreToolFormat, cmdLine string) []byte {
+		switch fmtMode {
+		case PreToolFormatAntigravity:
+			b, _ := json.Marshal(map[string]any{
+				"hookEventName": "PreToolUse",
+				"cwd":           repo,
+				"toolCall": map[string]any{
+					"name": "run_command",
+					"args": map[string]any{"CommandLine": cmdLine},
+				},
+			})
+			return b
+		case PreToolFormatClaude:
+			b, _ := json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"cwd":        repo,
+				"tool_input": map[string]any{"command": cmdLine},
+			})
+			return b
+		case PreToolFormatCodex:
+			b, _ := json.Marshal(map[string]any{
+				"tool_name": "exec_command",
+				"cwd":       repo,
+				"arguments": map[string]any{"cmd": cmdLine},
+			})
+			return b
+		default:
+			t.Fatalf("unexpected format %q", fmtMode)
+			return nil
+		}
+	}
+
+	maliciousCmds := []string{
+		fmt.Sprintf(`sh --unknown-%s git push`, tok),
+		fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git -c alias.bad=%s push`, tok, tok),
+		fmt.Sprintf(`git -C /nonexistent_%s push origin main`, tok),
+		fmt.Sprintf(`git push origin %s`, tok),
+		fmt.Sprintf(`crossverify --bad-%s`, tok),
+	}
+
+	for _, fmtMode := range []PreToolFormat{PreToolFormatAntigravity, PreToolFormatClaude, PreToolFormatCodex} {
+		t.Run(string(fmtMode), func(t *testing.T) {
+			for _, cmdLine := range maliciousCmds {
+				var out, errOut bytes.Buffer
+				code := RunPreToolWithFormat(bytes.NewReader(payloadForFormat(fmtMode, cmdLine)), &out, &errOut, sessDir, fmtMode)
+				if fmtMode == PreToolFormatAntigravity {
+					if code != 0 || errOut.Len() != 0 {
+						t.Fatalf("antigravity format want exit 0 + empty stderr, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+					}
+					var resp map[string]string
+					if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp["decision"] != "deny" {
+						t.Fatalf("antigravity expected JSON deny, got out=%q err=%v", out.String(), err)
+					}
+				} else {
+					if code != 2 || out.Len() != 0 {
+						t.Fatalf("%s format want exit 2 + empty stdout, got code=%d out=%q err=%q", fmtMode, code, out.String(), errOut.String())
+					}
+				}
+				combined := out.String() + "\n" + errOut.String()
+				if strings.Contains(combined, secret) || strings.Contains(combined, tok) {
+					t.Fatalf("%s PreToolUse leaked token/secret for cmd=%q:\nout=%q\nerr=%q", fmtMode, cmdLine, out.String(), errOut.String())
+				}
+			}
+
+			// Malformed payload embedding token in JSON key / string.
+			malformedRaw := fmt.Sprintf(`{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":123}},"bad_%s":`, tok)
+			var out, errOut bytes.Buffer
+			_ = RunPreToolWithFormat(strings.NewReader(malformedRaw), &out, &errOut, sessDir, fmtMode)
+			combined := out.String() + "\n" + errOut.String()
+			if strings.Contains(combined, secret) || strings.Contains(combined, tok) {
+				t.Fatalf("%s PreToolUse malformed payload leaked token/secret:\nout=%q\nerr=%q", fmtMode, out.String(), errOut.String())
+			}
+		})
+	}
+
+	// Invalid CROSSVERIFY_PRETOOL_FORMAT env var containing token MUST NOT leak token.
+	t.Run("invalid_pretool_format_env", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_PRETOOL_FORMAT", "badfmt_"+tok)
+		var out, errOut bytes.Buffer
+		code := RunPreTool(strings.NewReader(`{}`), &out, &errOut, sessDir)
+		if code != 2 {
+			t.Fatalf("invalid CROSSVERIFY_PRETOOL_FORMAT want exit 2, got %d", code)
+		}
+		combined := out.String() + "\n" + errOut.String()
+		if strings.Contains(combined, secret) || strings.Contains(combined, tok) {
+			t.Fatalf("RunPreTool invalid format leaked token/secret: out=%q err=%q", out.String(), errOut.String())
+		}
+	})
+
+	// 2. Native Git hook errors (RunGitPreCommit & RunGitPrePush) must redact tokens.
+	t.Run("git_pre_commit_errors", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_HOOK_MODE", "strict")
+		t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", tok)
+		t.Setenv("GIT_DIR", filepath.Join(repo, "missing_"+tok))
+		var out, errOut bytes.Buffer
+		code := RunGitPreCommit(repo, &out, &errOut, sessDir)
+		if code != 1 {
+			t.Fatalf("RunGitPreCommit invalid GIT_DIR want exit 1, got %d", code)
+		}
+		combined := out.String() + "\n" + errOut.String()
+		if strings.Contains(combined, secret) || strings.Contains(combined, tok) {
+			t.Fatalf("RunGitPreCommit leaked token/secret:\nout=%q\nerr=%q", out.String(), errOut.String())
+		}
+	})
+
+	t.Run("git_pre_push_errors", func(t *testing.T) {
+		zeroSHA := strings.Repeat("0", len(headSHA))
+		malformedLines := []string{
+			fmt.Sprintf("refs/heads/main %s %s %s\n", headSHA, tok, zeroSHA),
+			fmt.Sprintf("%s %s refs/heads/main %s\n", tok, zeroSHA, zeroSHA),
+		}
+		for _, line := range malformedLines {
+			var out, errOut bytes.Buffer
+			code := RunGitPrePush(repo, strings.NewReader(line), &out, &errOut, sessDir)
+			if code != 1 {
+				t.Fatalf("RunGitPrePush malformed line %q want exit 1, got %d", line, code)
+			}
+			combined := out.String() + "\n" + errOut.String()
+			if strings.Contains(combined, secret) || strings.Contains(combined, tok) {
+				t.Fatalf("RunGitPrePush malformed line leaked token/secret:\nline=%q\nout=%q\nerr=%q", line, out.String(), errOut.String())
+			}
+		}
+
+		// Valid pre-push line with CROSSVERIFY_OVERRIDE_TOKEN set to invalid/unrecognized token.
+		t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", tok)
+		var out, errOut bytes.Buffer
+		validLine := fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", headSHA, zeroSHA)
+		code := RunGitPrePush(repo, strings.NewReader(validLine), &out, &errOut, sessDir)
+		if code != 1 {
+			t.Fatalf("RunGitPrePush denied push want exit 1, got %d", code)
+		}
+		combined := out.String() + "\n" + errOut.String()
+		if strings.Contains(combined, secret) || strings.Contains(combined, tok) {
+			t.Fatalf("RunGitPrePush denial leaked token/secret:\nout=%q\nerr=%q", out.String(), errOut.String())
+		}
+	})
+
+	t.Run("direct_authorizer_redacts_reason", func(t *testing.T) {
+		auth := NewAuthorizer(sessDir)
+		dec := auth.AuthorizeDelivery(DeliveryRequest{
+			Action:           DeliveryPush,
+			WorkDir:          repo,
+			PushPreHookLines: []string{fmt.Sprintf("refs/heads/main %s %s %s", headSHA, tok, strings.Repeat("0", len(headSHA)))},
+			OverrideToken:    tok,
+			Now:              time.Now().UTC(),
+		})
+		if dec.Allowed {
+			t.Fatalf("expected denial for malformed push ref containing token")
+		}
+		if strings.Contains(dec.Reason, secret) || strings.Contains(dec.Reason, tok) {
+			t.Fatalf("AuthorizeDelivery leaked token/secret in Reason: %q", dec.Reason)
+		}
+	})
+}
+

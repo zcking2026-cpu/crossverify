@@ -530,3 +530,217 @@ func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 		t.Fatalf("store.ActiveLockCount() = %d after completed operations, want 0", got)
 	}
 }
+
+func TestPhase3HumanOverrideConcurrencyStress(t *testing.T) {
+	sessDir := filepath.Join(t.TempDir(), "sessions")
+	store, err := NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authPath := filepath.Join(t.TempDir(), "auth", "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Concurrent InitHumanOverrideAuth race: exactly 1 succeeds, others return os.ErrExist.
+	const initPass = "concurrent-init-pass-0"
+	const initRacers = 6
+	initErrs := make(chan error, initRacers)
+	var initWG sync.WaitGroup
+	startInit := make(chan struct{})
+	for i := 0; i < initRacers; i++ {
+		initWG.Add(1)
+		go func() {
+			defer initWG.Done()
+			<-startInit
+			initErrs <- InitHumanOverrideAuth(authPath, initPass, now)
+		}()
+	}
+	close(startInit)
+	initWG.Wait()
+	close(initErrs)
+
+	var initSuccesses, initExistErrs int
+	for ierr := range initErrs {
+		switch {
+		case ierr == nil:
+			initSuccesses++
+		case errors.Is(ierr, os.ErrExist):
+			initExistErrs++
+		default:
+			t.Fatalf("unexpected concurrent InitHumanOverrideAuth error: %v", ierr)
+		}
+	}
+	if initSuccesses != 1 || initExistErrs != initRacers-1 {
+		t.Fatalf("concurrent InitHumanOverrideAuth: successes=%d existErrs=%d (want 1 and %d)", initSuccesses, initExistErrs, initRacers-1)
+	}
+	fp0, err := VerifyHumanOverridePassphrase(authPath, initPass)
+	if err != nil {
+		t.Fatalf("VerifyHumanOverridePassphrase after concurrent init: %v", err)
+	}
+
+	// 2. Concurrent CreateHumanOverride + VerifyHumanOverrideToken + RevokeHumanOverride + RotateHumanOverrideAuth.
+	commitHash := strings.Repeat("a", 40)
+	treeHash := strings.Repeat("b", 40)
+	newCommitRec := func(fp string) *types.HumanOverride {
+		return &types.HumanOverride{
+			WorkspacePath:       "/tmp/ws",
+			GitDir:              "/tmp/ws/.git",
+			Action:              "commit",
+			Reason:              "phase3 concurrency stress",
+			AuthFingerprint:     fp,
+			CreatedByTTY:        true,
+			HumanSecretVerified: true,
+			CreatedAt:           now,
+			ExpiresAt:           now.Add(DefaultOverrideTTL),
+			CommitBinding: &types.PassBinding{
+				HeadSHA:             commitHash,
+				TreeSHA:             treeHash,
+				FileHashesTracked:   true,
+				DeletedFilesTracked: true,
+			},
+		}
+	}
+
+	const seedCount = 12
+	seedTokens := make([]string, seedCount)
+	seedIDs := make([]string, seedCount)
+	for i := 0; i < seedCount; i++ {
+		tok, err := store.CreateHumanOverride(newCommitRec(fp0))
+		if err != nil {
+			t.Fatalf("seed CreateHumanOverride %d: %v", i, err)
+		}
+		seedTokens[i] = tok
+		seedIDs[i], _, _ = strings.Cut(tok, ".")
+	}
+
+	var stopReaders sync.WaitGroup
+	done := make(chan struct{})
+	errCh := make(chan error, 256)
+
+	// Readers continuously calling LoadOverrideAuthFingerprint & VerifyHumanOverrideToken on seed tokens.
+	for r := 0; r < 6; r++ {
+		stopReaders.Add(1)
+		go func(worker int) {
+			defer stopReaders.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				fp, ferr := LoadOverrideAuthFingerprint(authPath)
+				if ferr != nil || len(fp) != 64 {
+					errCh <- fmt.Errorf("reader %d LoadOverrideAuthFingerprint failed: fp=%q err=%v", worker, fp, ferr)
+					return
+				}
+				tok := seedTokens[(worker+i)%seedCount]
+				_, verr := store.VerifyHumanOverrideToken(tok, authPath, now.Add(time.Minute))
+				if verr != nil && !errors.Is(verr, ErrOverrideRevoked) && !errors.Is(verr, ErrOverrideAuthMismatch) {
+					errCh <- fmt.Errorf("reader %d VerifyHumanOverrideToken unexpected error: %v", worker, verr)
+					return
+				}
+			}
+		}(r)
+	}
+
+	// Creators continuously minting new overrides & verifying them immediately.
+	var opsWG sync.WaitGroup
+	createdIDs := make(chan string, 64)
+	for c := 0; c < 4; c++ {
+		opsWG.Add(1)
+		go func() {
+			defer opsWG.Done()
+			for j := 0; j < 8; j++ {
+				fp, ferr := LoadOverrideAuthFingerprint(authPath)
+				if ferr != nil {
+					errCh <- fmt.Errorf("creator LoadOverrideAuthFingerprint: %w", ferr)
+					return
+				}
+				tok, cerr := store.CreateHumanOverride(newCommitRec(fp))
+				if cerr != nil {
+					errCh <- fmt.Errorf("creator CreateHumanOverride: %w", cerr)
+					return
+				}
+				id, _, _ := strings.Cut(tok, ".")
+				createdIDs <- id
+				if _, verr := store.VerifyHumanOverrideToken(tok, authPath, now.Add(time.Minute)); verr != nil && !errors.Is(verr, ErrOverrideAuthMismatch) {
+					errCh <- fmt.Errorf("creator VerifyHumanOverrideToken(%s): %w", id, verr)
+					return
+				}
+			}
+		}()
+	}
+
+	// Revokers concurrently revoking seed overrides multiple times (must be atomic & idempotent).
+	for rv := 0; rv < 3; rv++ {
+		opsWG.Add(1)
+		go func(offset int) {
+			defer opsWG.Done()
+			for i := 0; i < seedCount; i++ {
+				id := seedIDs[(i+offset)%seedCount]
+				if rerr := store.RevokeHumanOverride(id, now.Add(2*time.Minute)); rerr != nil {
+					errCh <- fmt.Errorf("RevokeHumanOverride(%s): %w", id, rerr)
+					return
+				}
+			}
+		}(rv)
+	}
+
+	// Rotator rotating pass0 -> pass1 -> pass2 -> pass3 concurrently with readers, creators, revokers,
+	// plus competing stale-passphrase rotation attempts.
+	rotPasses := []string{initPass, "concurrent-rot-pass-1", "concurrent-rot-pass-2", "concurrent-rot-pass-3"}
+	opsWG.Add(1)
+	go func() {
+		defer opsWG.Done()
+		for i := 0; i+1 < len(rotPasses); i++ {
+			if rerr := RotateHumanOverrideAuth(authPath, rotPasses[i], rotPasses[i+1], now.Add(time.Duration(i+1)*time.Minute)); rerr != nil {
+				errCh <- fmt.Errorf("RotateHumanOverrideAuth step %d: %w", i, rerr)
+				return
+			}
+		}
+	}()
+	for stale := 0; stale < 2; stale++ {
+		opsWG.Add(1)
+		go func() {
+			defer opsWG.Done()
+			// Must fail cleanly without corrupting override_auth.json.
+			_ = RotateHumanOverrideAuth(authPath, "wrong-concurrent-pass", "should-never-apply", now.Add(3*time.Minute))
+		}()
+	}
+
+	opsWG.Wait()
+	close(done)
+	stopReaders.Wait()
+	close(createdIDs)
+	close(errCh)
+
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	// Ensure all created IDs were unique.
+	seenIDs := map[string]bool{}
+	for id := range createdIDs {
+		if seenIDs[id] {
+			t.Fatalf("duplicate OverrideID generated: %s", id)
+		}
+		seenIDs[id] = true
+	}
+
+	// Verify final rotated passphrase works and pre-rotation seed tokens fail cleanly.
+	finalPass := rotPasses[len(rotPasses)-1]
+	if _, err := VerifyHumanOverridePassphrase(authPath, finalPass); err != nil {
+		t.Fatalf("VerifyHumanOverridePassphrase final pass failed: %v", err)
+	}
+	for _, tok := range seedTokens {
+		if _, err := store.VerifyHumanOverrideToken(tok, authPath, now.Add(4*time.Minute)); !errors.Is(err, ErrOverrideRevoked) && !errors.Is(err, ErrOverrideAuthMismatch) {
+			t.Fatalf("seed token after revoke+rotate expected ErrOverrideRevoked or ErrOverrideAuthMismatch, got %v", err)
+		}
+	}
+
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("store.ActiveLockCount() = %d after stress, want 0", got)
+	}
+	if got := overrideAuthLocks.Len(); got != 0 {
+		t.Fatalf("overrideAuthLocks.Len() = %d after stress, want 0", got)
+	}
+}

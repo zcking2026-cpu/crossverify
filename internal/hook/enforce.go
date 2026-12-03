@@ -528,7 +528,7 @@ func RunPreToolWithOverrideAuth(stdin io.Reader, stdout, stderr io.Writer, sessi
 	format, err := ParsePreToolFormat(os.Getenv("CROSSVERIFY_PRETOOL_FORMAT"))
 	if err != nil {
 		if stderr != nil {
-			fmt.Fprintf(stderr, "CrossVerify PreToolUse gate: %v; failing closed.\n", err)
+			fmt.Fprintf(stderr, "CrossVerify PreToolUse gate: %s; failing closed.\n", RedactSensitiveTokens(err.Error()))
 		}
 		return 2
 	}
@@ -546,7 +546,7 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 	}
 	normalizedFormat, err := ParsePreToolFormat(string(format))
 	if err != nil {
-		fmt.Fprintf(stderr, "CrossVerify PreToolUse gate: %v; failing closed.\n", err)
+		fmt.Fprintf(stderr, "CrossVerify PreToolUse gate: %s; failing closed.\n", RedactSensitiveTokens(err.Error()))
 		return 2
 	}
 
@@ -801,7 +801,7 @@ func parseGitPrePushLines(lines []string) (specs []TargetRefSpec, deleteOnly boo
 			return nil, false, "CrossVerify push gate: inconsistent object SHA width in git pre-push stdin; failing closed."
 		}
 		if !isValidPrePushRemoteRef(remoteRef) {
-			return nil, false, fmt.Sprintf("CrossVerify push gate: invalid remote ref %q in git pre-push stdin; failing closed.", remoteRef)
+			return nil, false, fmt.Sprintf("CrossVerify push gate: invalid remote ref %q in git pre-push stdin; failing closed.", RedactSensitiveTokens(remoteRef))
 		}
 		localZero := isAllZeroOID(localSHA)
 		if localRef == "(delete)" {
@@ -812,7 +812,7 @@ func parseGitPrePushLines(lines []string) (specs []TargetRefSpec, deleteOnly boo
 			continue
 		}
 		if localZero {
-			return nil, false, fmt.Sprintf("CrossVerify push gate: zero local SHA with non-delete local ref %q in git pre-push stdin; failing closed.", localRef)
+			return nil, false, fmt.Sprintf("CrossVerify push gate: zero local SHA with non-delete local ref %q in git pre-push stdin; failing closed.", RedactSensitiveTokens(localRef))
 		}
 		canonicalRef := ""
 		if strings.HasPrefix(localRef, "refs/") {
@@ -848,7 +848,7 @@ func RunGitPrePushWithOverrideAuth(workspaceDir string, stdin io.Reader, stdout,
 		var err error
 		raw, err = io.ReadAll(io.LimitReader(stdin, maxPrePushBytes+1))
 		if err != nil {
-			fmt.Fprintf(stderr, "CrossVerify push gate: failed reading git pre-push stdin: %v\n", err)
+			fmt.Fprintf(stderr, "CrossVerify push gate: failed reading git pre-push stdin: %s\n", RedactSensitiveTokens(err.Error()))
 			return 1
 		}
 		if len(raw) > maxPrePushBytes {
@@ -859,7 +859,7 @@ func RunGitPrePushWithOverrideAuth(workspaceDir string, stdin io.Reader, stdout,
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	specs, deleteOnly, parseErr := parseGitPrePushLines(lines)
 	if parseErr != "" {
-		fmt.Fprintln(stderr, parseErr)
+		fmt.Fprintln(stderr, RedactSensitiveTokens(parseErr))
 		return 1
 	}
 	// Git passes empty stdin to pre-push when 0 refs need updating (already up-to-date).

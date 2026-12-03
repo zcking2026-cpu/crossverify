@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1437,4 +1439,433 @@ func TestCLIOverrideInitRefusesAgentAndCIEnvMarkers(t *testing.T) {
 			t.Fatalf("override init --rotate should not be blocked by first-enrollment env check, got code=%d out=%q err=%q", code, out.String(), errOut.String())
 		}
 	})
+}
+
+func TestPhase3CLICredentialRedaction(t *testing.T) {
+	clearOverrideInitEnv(t)
+	sessDir := t.TempDir()
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	prevAuthHook := overrideAuthPathHook
+	overrideAuthPathHook = func() (string, error) { return authPath, nil }
+	t.Cleanup(func() { overrideAuthPathHook = prevAuthHook })
+
+	const pass = "phase3-cli-passphrase"
+	if err := session.InitHumanOverrideAuth(authPath, pass, time.Now().UTC()); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	secret := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	tok := "ovr_deadbeef01234567." + secret
+
+	cases := []struct {
+		name string
+		args []string
+		in   string
+	}{
+		{
+			name: "override_unexpected_positional_arg",
+			args: []string{"override", "--action", "push", "unexpected_" + tok},
+			in:   "",
+		},
+		{
+			name: "override_unknown_flag_with_token",
+			args: []string{"override", "--action", "push", "--bad-" + tok},
+			in:   "",
+		},
+		{
+			name: "override_bad_ttl_value_with_token",
+			args: []string{"override", "--action", "push", "--ttl", tok},
+			in:   "",
+		},
+		{
+			name: "override_invalid_action_with_token",
+			args: []string{"override", "--action", tok, "--reason", "r"},
+			in:   "",
+		},
+		{
+			name: "override_invalid_remote_ref_with_token",
+			args: []string{"override", "--action", "push", "--reason", "r", "--remote-ref", tok},
+			in:   "",
+		},
+		{
+			name: "override_init_unexpected_positional_arg",
+			args: []string{"override", "init", tok},
+			in:   "",
+		},
+		{
+			name: "override_init_unknown_flag_with_token",
+			args: []string{"override", "init", "--unknown-" + tok},
+			in:   "",
+		},
+		{
+			name: "override_revoke_unexpected_positional_arg",
+			args: []string{"override", "revoke", "--id", "ovr_0123456789abcdef", tok},
+			in:   "",
+		},
+		{
+			name: "override_revoke_store_error_invalid_id_with_token",
+			args: []string{"override", "revoke", "--id", tok},
+			in:   pass + "\n",
+		},
+		{
+			name: "unknown_subcommand_with_token",
+			args: []string{tok},
+			in:   "",
+		},
+		{
+			name: "unknown_subcommand_env_assignment_with_token",
+			args: []string{"CROSSVERIFY_OVERRIDE_TOKEN=" + tok},
+			in:   "",
+		},
+		{
+			name: "hook_pre_tool_invalid_format_with_token",
+			args: []string{"hook", "pre-tool", "--format", tok},
+			in:   "{}",
+		},
+		{
+			name: "hook_pre_tool_unknown_flag_with_token",
+			args: []string{"hook", "pre-tool", "--bad-" + tok},
+			in:   "{}",
+		},
+		{
+			name: "hook_pre_tool_unexpected_arg_with_token",
+			args: []string{"hook", "pre-tool", "--format", "claude", tok},
+			in:   "{}",
+		},
+		{
+			name: "hook_unknown_mode_with_token",
+			args: []string{"hook", "badmode_" + tok},
+			in:   "{}",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			code := Run(context.Background(), tc.args, strings.NewReader(tc.in), &out, &errOut)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for %v, got 0 (out=%q err=%q)", tc.args, out.String(), errOut.String())
+			}
+			combined := out.String() + "\n" + errOut.String()
+			if strings.Contains(combined, secret) || strings.Contains(combined, tok) {
+				t.Fatalf("CLI error leaked sensitive token/secret in output:\nargs=%v\nstdout=%q\nstderr=%q", tc.args, out.String(), errOut.String())
+			}
+		})
+	}
+}
+
+func TestHelperReadSecretPTY(t *testing.T) {
+	if os.Getenv("CROSSVERIFY_TEST_HELPER_READSECRET") != "1" {
+		return
+	}
+	mode := os.Getenv("CROSSVERIFY_TEST_HELPER_MODE")
+	if mode == "override_init" {
+		authPath := os.Getenv("CROSSVERIFY_TEST_AUTH_PATH")
+		prevAuth := overrideAuthPathHook
+		overrideAuthPathHook = func() (string, error) { return authPath, nil }
+		defer func() { overrideAuthPathHook = prevAuth }()
+		code := Run(context.Background(), []string{"override", "init"}, os.Stdin, os.Stdout, os.Stderr)
+		os.Exit(code)
+	}
+	br := bufio.NewReader(os.Stdin)
+	secret, err := readSecretLine("Passphrase: ", br, os.Stdin, os.Stdout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "readSecretLine error: %v\n", err)
+		os.Exit(2)
+	}
+	sum := sha256.Sum256([]byte(secret))
+	fmt.Fprintf(os.Stdout, "SHA256=%x\n", sum)
+	os.Exit(0)
+}
+
+func TestPhase3ReadSecretLineNoEchoRealPTY(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skipf("POSIX PTY no-echo test only applies to darwin/linux (current GOOS=%s)", runtime.GOOS)
+	}
+	python3, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("python3 not available in PATH: %v", err)
+	}
+	if err := exec.Command(python3, "-c", "import pty, termios, select").Run(); err != nil {
+		t.Skipf("python3 pty/termios/select unavailable: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	const secretPass = "PtyNoEchoSecret!9876"
+	wantSum := fmt.Sprintf("%x", sha256.Sum256([]byte(secretPass)))
+
+	t.Run("readSecretLine_no_echo_and_restores_termios", func(t *testing.T) {
+		const pyScript = `
+import fcntl, os, pty, select, subprocess, sys, termios, time
+
+exe, secret_pass, want_sha = sys.argv[1], sys.argv[2], sys.argv[3]
+master_fd, slave_fd = pty.openpty()
+try:
+    attrs = termios.tcgetattr(slave_fd)
+    attrs[3] |= termios.ECHO
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    orig_lflag = termios.tcgetattr(slave_fd)[3]
+
+    def attach_ctty():
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(
+        [exe, "-test.run=^TestHelperReadSecretPTY$"],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        start_new_session=True,
+        preexec_fn=attach_ctty,
+        close_fds=True,
+    )
+
+    out = bytearray()
+    deadline = time.monotonic() + 30.0
+    prompt_seen = False
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                chunk = b""
+            if chunk:
+                out.extend(chunk)
+                if b"Passphrase: " in out:
+                    prompt_seen = True
+                    break
+        if proc.poll() is not None:
+            break
+
+    if not prompt_seen:
+        proc.kill()
+        raise RuntimeError(f"prompt not observed on PTY master; out={bytes(out)!r}")
+
+    cur_lflag = termios.tcgetattr(slave_fd)[3]
+    if (cur_lflag & termios.ECHO) != 0:
+        proc.kill()
+        raise RuntimeError(f"ECHO flag still enabled on PTY slave while reading secret (lflag={cur_lflag:#x})")
+
+    os.write(master_fd, (secret_pass + "\n").encode("utf-8"))
+
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                chunk = b""
+            if chunk:
+                out.extend(chunk)
+        if proc.poll() is not None:
+            # Drain any buffered bytes after child exit.
+            while True:
+                r2, _, _ = select.select([master_fd], [], [], 0.05)
+                if not r2:
+                    break
+                try:
+                    c2 = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not c2:
+                    break
+                out.extend(c2)
+            break
+
+    rc = proc.wait(timeout=5)
+    if rc != 0:
+        raise RuntimeError(f"child exited {rc}; out={bytes(out)!r}")
+
+    after_lflag = termios.tcgetattr(slave_fd)[3]
+    if after_lflag != orig_lflag:
+        raise RuntimeError(f"ECHO/lflag not restored after readSecretLine: orig={orig_lflag:#x} after={after_lflag:#x}")
+
+    out_text = out.decode("utf-8", errors="replace")
+    if secret_pass in out_text or "PtyNoEchoSecret" in out_text:
+        raise RuntimeError(f"passphrase echoed back on PTY master! out={out_text!r}")
+    if f"SHA256={want_sha}" not in out_text:
+        raise RuntimeError(f"missing expected SHA256={want_sha} in out={out_text!r}")
+    if "Passphrase: \n" not in out_text and "Passphrase: \r\n" not in out_text:
+        raise RuntimeError(f"expected clean newline after prompt when echo disabled; out={out_text!r}")
+finally:
+    os.close(slave_fd)
+    os.close(master_fd)
+`
+		cmd := exec.Command(python3, "-c", pyScript, exe, secretPass, wantSum)
+		cmd.Env = append(os.Environ(), "CROSSVERIFY_TEST_HELPER_READSECRET=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("PTY readSecretLine no-echo check failed: %v\noutput:\n%s", err, string(out))
+		}
+	})
+
+	t.Run("override_init_over_real_pty_no_echo", func(t *testing.T) {
+		clearOverrideInitEnv(t)
+		authPath := filepath.Join(t.TempDir(), "override_auth.json")
+		const pyInit = `
+import fcntl, os, pty, select, subprocess, sys, termios, time
+
+exe, secret_pass = sys.argv[1], sys.argv[2]
+master_fd, slave_fd = pty.openpty()
+try:
+    attrs = termios.tcgetattr(slave_fd)
+    attrs[3] |= termios.ECHO
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    orig_lflag = termios.tcgetattr(slave_fd)[3]
+
+    def attach_ctty():
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(
+        [exe, "-test.run=^TestHelperReadSecretPTY$"],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        start_new_session=True,
+        preexec_fn=attach_ctty,
+        close_fds=True,
+    )
+
+    out = bytearray()
+    deadline = time.monotonic() + 30.0
+
+    def wait_for(substr):
+        while time.monotonic() < deadline:
+            if substr in out:
+                return
+            r, _, _ = select.select([master_fd], [], [], 0.2)
+            if r:
+                try:
+                    c = os.read(master_fd, 4096)
+                except OSError:
+                    c = b""
+                if c:
+                    out.extend(c)
+            if proc.poll() is not None and substr not in out:
+                raise RuntimeError(f"child exited {proc.returncode} before {substr!r}; out={bytes(out)!r}")
+        raise RuntimeError(f"timeout waiting for {substr!r}; out={bytes(out)!r}")
+
+    wait_for(b"Enter new human override passphrase (min 8 chars): ")
+    os.write(master_fd, (secret_pass + "\n").encode("utf-8"))
+    wait_for(b"Confirm human override passphrase: ")
+    os.write(master_fd, (secret_pass + "\n").encode("utf-8"))
+    wait_for(b"Initialized human override auth at ")
+    rc = proc.wait(timeout=5)
+    while True:
+        r2, _, _ = select.select([master_fd], [], [], 0.05)
+        if not r2:
+            break
+        try:
+            c2 = os.read(master_fd, 4096)
+        except OSError:
+            break
+        if not c2:
+            break
+        out.extend(c2)
+
+    if rc != 0:
+        raise RuntimeError(f"override init exited {rc}; out={bytes(out)!r}")
+    if termios.tcgetattr(slave_fd)[3] != orig_lflag:
+        raise RuntimeError("lflag not restored after override init")
+    out_text = out.decode("utf-8", errors="replace")
+    if secret_pass in out_text or "PtyNoEchoSecret" in out_text:
+        raise RuntimeError(f"override init echoed passphrase over PTY! out={out_text!r}")
+finally:
+    os.close(slave_fd)
+    os.close(master_fd)
+`
+		cmd := exec.Command(python3, "-c", pyInit, exe, secretPass)
+		cmd.Env = append(os.Environ(),
+			"CROSSVERIFY_TEST_HELPER_READSECRET=1",
+			"CROSSVERIFY_TEST_HELPER_MODE=override_init",
+			"CROSSVERIFY_TEST_AUTH_PATH="+authPath,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("PTY override init failed: %v\noutput:\n%s", err, string(out))
+		}
+		if _, err := session.VerifyHumanOverridePassphrase(authPath, secretPass); err != nil {
+			t.Fatalf("VerifyHumanOverridePassphrase after PTY init failed: %v", err)
+		}
+	})
+}
+
+func TestPhase3ReadSecretLineEchoControlAndNonTTY(t *testing.T) {
+	// 1. disableTerminalEcho on non-TTY handles (nil, DevNull, pipe) is always a safe no-op.
+	if restore, disabled := disableTerminalEcho(nil); disabled {
+		t.Fatalf("disableTerminalEcho(nil) = true, want false")
+	} else {
+		restore()
+	}
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("os.Open(%s): %v", os.DevNull, err)
+	}
+	defer devNull.Close()
+	if restore, disabled := disableTerminalEcho(devNull); disabled {
+		t.Fatalf("disableTerminalEcho(DevNull) = true, want false")
+	} else {
+		restore()
+	}
+
+	// 2. readSecretLineWithEcho disables echo BEFORE reading, prints newline when disabled=true,
+	//    and ALWAYS invokes restore via defer (even on EOF/read error).
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+	_, _ = pw.WriteString("top-secret-pass\n")
+	_ = pw.Close()
+
+	var events []string
+	var out bytes.Buffer
+	got, err := readSecretLineWithEcho("Enter pass: ", bufio.NewReader(pr), pr, &out, func(f *os.File) (func(), bool) {
+		if f != pr {
+			t.Fatalf("expected *os.File passed to disableEcho")
+		}
+		events = append(events, "disable")
+		return func() {
+			events = append(events, "restore")
+		}, true
+	})
+	if err != nil || got != "top-secret-pass" {
+		t.Fatalf("readSecretLineWithEcho = (%q, %v), want (%q, nil)", got, err, "top-secret-pass")
+	}
+	if out.String() != "Enter pass: \n" {
+		t.Fatalf("expected trailing newline when echo disabled, got %q", out.String())
+	}
+	if len(events) != 2 || events[0] != "disable" || events[1] != "restore" {
+		t.Fatalf("unexpected disable/restore order: %v", events)
+	}
+
+	// EOF error path still restores echo cleanly.
+	pr2, pw2, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe 2: %v", err)
+	}
+	defer pr2.Close()
+	_ = pw2.Close()
+	restored := false
+	out.Reset()
+	if _, err := readSecretLineWithEcho("Enter pass: ", bufio.NewReader(pr2), pr2, &out, func(*os.File) (func(), bool) {
+		return func() { restored = true }, true
+	}); err == nil {
+		t.Fatalf("expected EOF error on empty pipe")
+	}
+	if !restored {
+		t.Fatalf("restore() must run on read error")
+	}
 }

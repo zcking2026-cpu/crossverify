@@ -50,7 +50,7 @@ func NewStore(dir string) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		dir = DefaultSessionsDir()
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create sessions dir %s: %w", dir, err)
 	}
 	return &Store{
@@ -115,10 +115,23 @@ func (s *Store) withAuditLock(auditID string, fn func() error) error {
 	return fn()
 }
 
-func randomHex(n int) string {
+func cryptoRandHex(n int) (string, error) {
+	if n <= 0 {
+		return "", fmt.Errorf("invalid random byte length %d", n)
+	}
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("crypto/rand read: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func randomHex(n int) string {
+	s, err := cryptoRandHex(n)
+	if err != nil {
+		panic(err)
+	}
+	return s
 }
 
 func NewAuditID() string {
@@ -130,10 +143,28 @@ func NewAttemptID() string {
 }
 
 func writeAtomicFile(target string, data []byte) error {
-	tmp := target + ".tmp." + randomHex(4)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
+	const maxAttempts = 8
+	var tmp string
+	var f *os.File
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		suffix, err := cryptoRandHex(8)
+		if err != nil {
+			return fmt.Errorf("generate temp suffix: %w", err)
+		}
+		cand := target + ".tmp." + suffix
+		opened, err := os.OpenFile(cand, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return fmt.Errorf("create temp file: %w", err)
+		}
+		tmp = cand
+		f = opened
+		break
+	}
+	if f == nil {
+		return fmt.Errorf("create temp file: exhausted %d collision retries", maxAttempts)
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()

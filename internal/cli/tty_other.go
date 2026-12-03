@@ -24,3 +24,8 @@ func isTerminalFile(f *os.File) bool {
 	_ = tty.Close()
 	return true
 }
+
+// disableTerminalEcho is a safe no-op on platforms without termios/console support.
+func disableTerminalEcho(f *os.File) (func(), bool) {
+	return func() {}, false
+}

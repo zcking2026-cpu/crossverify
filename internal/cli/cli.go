@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -112,10 +113,31 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "cancel":
 		return runCancel(rest, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "unknown subcommand %q\n\n", sub)
+		writeRedactedErrf(stderr, "unknown subcommand %q\n\n", sub)
 		printUsage(stderr)
 		return 2
 	}
+}
+
+func writeRedactedErr(w io.Writer, msg string) {
+	if w == nil || msg == "" {
+		return
+	}
+	_, _ = io.WriteString(w, hook.RedactSensitiveTokens(msg))
+}
+
+func writeRedactedErrf(w io.Writer, format string, args ...any) {
+	writeRedactedErr(w, fmt.Sprintf(format, args...))
+}
+
+func parseFlagSetRedacted(fs *flag.FlagSet, args []string, stderr io.Writer) error {
+	var buf bytes.Buffer
+	fs.SetOutput(&buf)
+	err := fs.Parse(args)
+	if err != nil && buf.Len() > 0 {
+		writeRedactedErr(stderr, buf.String())
+	}
+	return err
 }
 
 func runMCP(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -261,13 +283,12 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "pre-tool":
 		fs := flag.NewFlagSet("hook pre-tool", flag.ContinueOnError)
-		fs.SetOutput(stderr)
 		formatFlag := fs.String("format", "", "PreToolUse wire protocol format (auto|antigravity|claude|codex)")
-		if err := fs.Parse(args[1:]); err != nil {
+		if err := parseFlagSetRedacted(fs, args[1:], stderr); err != nil {
 			return 2
 		}
 		if fs.NArg() > 0 {
-			fmt.Fprintf(stderr, "hook pre-tool error: unexpected arguments: %v\n", fs.Args())
+			writeRedactedErrf(stderr, "hook pre-tool error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
 			return 2
 		}
 		formatPassed := false
@@ -284,7 +305,7 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		format, err := hook.ParsePreToolFormat(rawFormat)
 		if err != nil {
-			fmt.Fprintf(stderr, "hook pre-tool error: %v\n", err)
+			writeRedactedErrf(stderr, "hook pre-tool error: %v\n", err)
 			return 2
 		}
 		return hook.RunPreToolWithFormat(stdin, stdout, stderr, sessionsDir(), format)
@@ -301,7 +322,7 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return hook.RunGitPrePush(ws, stdin, stdout, stderr, sessionsDir())
 	default:
-		fmt.Fprintf(stderr, "unknown hook mode %q (expected pre-tool, git-pre-commit, or git-pre-push)\n", args[0])
+		writeRedactedErrf(stderr, "unknown hook mode %q (expected pre-tool, git-pre-commit, or git-pre-push)\n", args[0])
 		return 2
 	}
 }
@@ -505,7 +526,6 @@ func printAuditResult(w io.Writer, resp *types.AuditResponse, asJSON bool) {
 
 func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	ws := fs.String("workspace", ".", "Workspace root path")
 	objective := fs.String("objective", "", "Neutral verification objective")
 	auditType := fs.String("type", string(types.AuditCodeDelivery), "code_delivery|design_or_plan|general_artifact|option_selection")
@@ -524,26 +544,26 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	effort := fs.String("effort", "", "Optional one-round reasoning_effort override (low|medium|high|xhigh|none)")
 	maxTurns := fs.Int("max-turns", 0, "Optional one-round max_turns override (0 inherits; explicit non-zero in [4, 40])")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
 
 	var opts []types.CandidateOption
 	if strings.TrimSpace(*optionsJSON) != "" {
 		if err := json.Unmarshal([]byte(*optionsJSON), &opts); err != nil {
-			fmt.Fprintf(stderr, "invalid --options-json: %v\n", err)
+			writeRedactedErrf(stderr, "invalid --options-json: %v\n", err)
 			return 2
 		}
 	}
 	hostOutputs, err := parseHostCmdJSONFlags(hostCmdJSONs)
 	if err != nil {
-		fmt.Fprintf(stderr, "invalid --host-cmd-json: %v\n", err)
+		writeRedactedErrf(stderr, "invalid --host-cmd-json: %v\n", err)
 		return 2
 	}
 
 	_, svc, err := buildService(config.DefaultConfigPath())
 	if err != nil {
-		fmt.Fprintf(stderr, "init error: %v\n", err)
+		writeRedactedErrf(stderr, "init error: %v\n", err)
 		return 1
 	}
 	wait := 25
@@ -566,13 +586,13 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		WaitSeconds:        &wait,
 	}, "", nil)
 	if err != nil {
-		fmt.Fprintf(stderr, "audit error: %v\n", err)
+		writeRedactedErrf(stderr, "audit error: %v\n", err)
 		return 1
 	}
 	for resp.Status == types.JobRunning {
 		resp, err = svc.GetStatus(ctx, resp.AuditID, 25, nil)
 		if err != nil {
-			fmt.Fprintf(stderr, "poll error: %v\n", err)
+			writeRedactedErrf(stderr, "poll error: %v\n", err)
 			return 1
 		}
 	}
@@ -585,7 +605,6 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("reverify", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	id := fs.String("id", "", "Audit ID")
 	response := fs.String("response", "", "Author response / fix summary")
 	var artifactFlags multiStringFlag
@@ -599,26 +618,26 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	effort := fs.String("effort", "", "Optional one-round reasoning_effort override (low|medium|high|xhigh|none)")
 	maxTurns := fs.Int("max-turns", 0, "Optional one-round max_turns override (0 inherits; explicit non-zero in [4, 40])")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
 
 	var opts []types.CandidateOption
 	if strings.TrimSpace(*optionsJSON) != "" {
 		if err := json.Unmarshal([]byte(*optionsJSON), &opts); err != nil {
-			fmt.Fprintf(stderr, "invalid --options-json: %v\n", err)
+			writeRedactedErrf(stderr, "invalid --options-json: %v\n", err)
 			return 2
 		}
 	}
 	hostOutputs, err := parseHostCmdJSONFlags(hostCmdJSONs)
 	if err != nil {
-		fmt.Fprintf(stderr, "invalid --host-cmd-json: %v\n", err)
+		writeRedactedErrf(stderr, "invalid --host-cmd-json: %v\n", err)
 		return 2
 	}
 
 	_, svc, err := buildService(config.DefaultConfigPath())
 	if err != nil {
-		fmt.Fprintf(stderr, "init error: %v\n", err)
+		writeRedactedErrf(stderr, "init error: %v\n", err)
 		return 1
 	}
 	wsForArtifacts := ""
@@ -648,13 +667,13 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		WaitSeconds:        &wait,
 	}, nil)
 	if err != nil {
-		fmt.Fprintf(stderr, "reverify error: %v\n", err)
+		writeRedactedErrf(stderr, "reverify error: %v\n", err)
 		return 1
 	}
 	for resp.Status == types.JobRunning {
 		resp, err = svc.GetStatus(ctx, resp.AuditID, 25, nil)
 		if err != nil {
-			fmt.Fprintf(stderr, "poll error: %v\n", err)
+			writeRedactedErrf(stderr, "poll error: %v\n", err)
 			return 1
 		}
 	}
@@ -667,21 +686,20 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	id := fs.String("id", "", "Audit ID")
 	wait := fs.Int("wait", 0, "Seconds to wait if running (0-50)")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
 	_, svc, err := buildService(config.DefaultConfigPath())
 	if err != nil {
-		fmt.Fprintf(stderr, "init error: %v\n", err)
+		writeRedactedErrf(stderr, "init error: %v\n", err)
 		return 1
 	}
 	resp, err := svc.GetStatus(ctx, *id, *wait, nil)
 	if err != nil {
-		fmt.Fprintf(stderr, "status error: %v\n", err)
+		writeRedactedErrf(stderr, "status error: %v\n", err)
 		return 1
 	}
 	printAuditResult(stdout, resp, *asJSON)
@@ -690,19 +708,18 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 func runCancel(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	id := fs.String("id", "", "Audit ID")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
 	_, svc, err := buildService(config.DefaultConfigPath())
 	if err != nil {
-		fmt.Fprintf(stderr, "init error: %v\n", err)
+		writeRedactedErrf(stderr, "init error: %v\n", err)
 		return 1
 	}
 	resp, err := svc.Cancel(*id)
 	if err != nil {
-		fmt.Fprintf(stderr, "cancel error: %v\n", err)
+		writeRedactedErrf(stderr, "cancel error: %v\n", err)
 		return 1
 	}
 	printAuditResult(stdout, resp, false)
@@ -756,10 +773,9 @@ func collectOpenFindingIDs(sess *types.Session) []string {
 // interactive terminal sign-off that records approval metadata and binds it to the current Git tree.
 func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	id := fs.String("id", "", "Audit ID to approve (required)")
 	reason := fs.String("reason", "", "Human approval rationale (required)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
 	auditID := strings.TrimSpace(*id)
@@ -775,20 +791,20 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 
 	store, err := session.NewStore(sessionsDir())
 	if err != nil {
-		fmt.Fprintf(stderr, "approve error: %v\n", err)
+		writeRedactedErrf(stderr, "approve error: %v\n", err)
 		return 1
 	}
 	sess, err := store.Load(auditID)
 	if err != nil {
-		fmt.Fprintf(stderr, "approve error: load audit %s: %v\n", auditID, err)
+		writeRedactedErrf(stderr, "approve error: load audit %s: %v\n", auditID, err)
 		return 1
 	}
 	if sess.Status == types.JobRunning {
-		fmt.Fprintf(stderr, "approve error: audit %s is currently running; wait for completion or cancel first\n", auditID)
+		writeRedactedErrf(stderr, "approve error: audit %s is currently running; wait for completion or cancel first\n", auditID)
 		return 1
 	}
 	if sess.AuditType != "" && sess.AuditType != types.AuditCodeDelivery {
-		fmt.Fprintf(stderr, "approve error: only code_delivery audits can unlock git commit/push (got audit_type=%s)\n", sess.AuditType)
+		writeRedactedErrf(stderr, "approve error: only code_delivery audits can unlock git commit/push (got audit_type=%s)\n", sess.AuditType)
 		return 1
 	}
 
@@ -887,11 +903,29 @@ func readPromptLine(prompt string, br *bufio.Reader, out io.Writer) (string, err
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
-func readSecretLine(prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer) (string, error) {
+func readSecretLineWithEcho(prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer, disableEcho func(*os.File) (func(), bool)) (string, error) {
 	if readSecretHook != nil {
 		return readSecretHook(prompt, stdin, out)
 	}
-	return readPromptLine(prompt, br, out)
+	var disabled bool
+	if disableEcho != nil {
+		if f, ok := stdin.(*os.File); ok && f != nil && isInteractiveTerminal(f) {
+			var restore func()
+			restore, disabled = disableEcho(f)
+			if restore != nil {
+				defer restore()
+			}
+		}
+	}
+	val, err := readPromptLine(prompt, br, out)
+	if disabled && out != nil {
+		fmt.Fprintln(out)
+	}
+	return val, err
+}
+
+func readSecretLine(prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer) (string, error) {
+	return readSecretLineWithEcho(prompt, br, stdin, out, disableTerminalEcho)
 }
 
 func runOverride(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -930,13 +964,12 @@ func detectedOverrideInitBlockedEnv() string {
 
 func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("override init", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	rotate := fs.Bool("rotate", false, "Rotate existing override passphrase")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "override init error: unexpected arguments: %v\n", fs.Args())
+		writeRedactedErrf(stderr, "override init error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
 		return 2
 	}
 	if !isInteractiveTerminal(stdin) {
@@ -945,13 +978,13 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	}
 	if !*rotate {
 		if marker := detectedOverrideInitBlockedEnv(); marker != "" {
-			fmt.Fprintf(stderr, "override init error: refused because %s is set; crossverify override init must be run by a human outside an agent/CI session\n", marker)
+			writeRedactedErrf(stderr, "override init error: refused because %s is set; crossverify override init must be run by a human outside an agent/CI session\n", marker)
 			return 1
 		}
 	}
 	authPath, err := resolveOverrideAuthPath()
 	if err != nil {
-		fmt.Fprintf(stderr, "override init error: %v\n", err)
+		writeRedactedErrf(stderr, "override init error: %v\n", err)
 		return 1
 	}
 	br := bufio.NewReader(stdin)
@@ -959,17 +992,17 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	if *rotate {
 		oldPass, err := readSecretLine("Enter current human override passphrase: ", br, stdin, stdout)
 		if err != nil {
-			fmt.Fprintf(stderr, "override init error: failed reading current passphrase: %v\n", err)
+			writeRedactedErrf(stderr, "override init error: failed reading current passphrase: %v\n", err)
 			return 1
 		}
 		newPass, err := readSecretLine("Enter new human override passphrase (min 8 chars): ", br, stdin, stdout)
 		if err != nil {
-			fmt.Fprintf(stderr, "override init error: failed reading new passphrase: %v\n", err)
+			writeRedactedErrf(stderr, "override init error: failed reading new passphrase: %v\n", err)
 			return 1
 		}
 		confirmPass, err := readSecretLine("Confirm new human override passphrase: ", br, stdin, stdout)
 		if err != nil {
-			fmt.Fprintf(stderr, "override init error: failed reading confirmation passphrase: %v\n", err)
+			writeRedactedErrf(stderr, "override init error: failed reading confirmation passphrase: %v\n", err)
 			return 1
 		}
 		if newPass != confirmPass {
@@ -977,7 +1010,7 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 			return 1
 		}
 		if err := session.RotateHumanOverrideAuth(authPath, oldPass, newPass, now); err != nil {
-			fmt.Fprintf(stderr, "override init error: %v\n", err)
+			writeRedactedErrf(stderr, "override init error: %v\n", err)
 			return 1
 		}
 		fmt.Fprintf(stdout, "Rotated human override passphrase at %s.\n", authPath)
@@ -986,12 +1019,12 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 
 	pass, err := readSecretLine("Enter new human override passphrase (min 8 chars): ", br, stdin, stdout)
 	if err != nil {
-		fmt.Fprintf(stderr, "override init error: failed reading passphrase: %v\n", err)
+		writeRedactedErrf(stderr, "override init error: failed reading passphrase: %v\n", err)
 		return 1
 	}
 	confirmPass, err := readSecretLine("Confirm human override passphrase: ", br, stdin, stdout)
 	if err != nil {
-		fmt.Fprintf(stderr, "override init error: failed reading confirmation passphrase: %v\n", err)
+		writeRedactedErrf(stderr, "override init error: failed reading confirmation passphrase: %v\n", err)
 		return 1
 	}
 	if pass != confirmPass {
@@ -999,7 +1032,7 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		return 1
 	}
 	if err := session.InitHumanOverrideAuth(authPath, pass, now); err != nil {
-		fmt.Fprintf(stderr, "override init error: %v\n", err)
+		writeRedactedErrf(stderr, "override init error: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Initialized human override auth at %s.\n", authPath)
@@ -1008,13 +1041,12 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 
 func runOverrideRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("override revoke", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	id := fs.String("id", "", "Override ID to revoke (required)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "override revoke error: unexpected arguments: %v\n", fs.Args())
+		writeRedactedErrf(stderr, "override revoke error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
 		return 2
 	}
 	overrideID := strings.TrimSpace(*id)
@@ -1028,30 +1060,30 @@ func runOverrideRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	}
 	authPath, err := resolveOverrideAuthPath()
 	if err != nil {
-		fmt.Fprintf(stderr, "override revoke error: %v\n", err)
+		writeRedactedErrf(stderr, "override revoke error: %v\n", err)
 		return 1
 	}
 	if _, err := session.LoadOverrideAuthFingerprint(authPath); err != nil {
-		fmt.Fprintf(stderr, "override revoke error: override auth is not initialized (%v); run `crossverify override init` first\n", err)
+		writeRedactedErrf(stderr, "override revoke error: override auth is not initialized (%v); run `crossverify override init` first\n", err)
 		return 1
 	}
 	br := bufio.NewReader(stdin)
 	pass, err := readSecretLine("Enter human override passphrase: ", br, stdin, stdout)
 	if err != nil {
-		fmt.Fprintf(stderr, "override revoke error: failed reading passphrase: %v\n", err)
+		writeRedactedErrf(stderr, "override revoke error: failed reading passphrase: %v\n", err)
 		return 1
 	}
 	if _, err := session.VerifyHumanOverridePassphrase(authPath, pass); err != nil {
-		fmt.Fprintf(stderr, "override revoke error: %v\n", err)
+		writeRedactedErrf(stderr, "override revoke error: %v\n", err)
 		return 1
 	}
 	store, err := session.NewStore(sessionsDir())
 	if err != nil {
-		fmt.Fprintf(stderr, "override revoke error: %v\n", err)
+		writeRedactedErrf(stderr, "override revoke error: %v\n", err)
 		return 1
 	}
 	if err := store.RevokeHumanOverride(overrideID, time.Now().UTC()); err != nil {
-		fmt.Fprintf(stderr, "override revoke error: %v\n", err)
+		writeRedactedErrf(stderr, "override revoke error: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Revoked override %s.\n", overrideID)
@@ -1089,7 +1121,6 @@ func resolveOverrideGitRepoAndDir(ctx context.Context, ws string) (normRepo, nor
 
 func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("override", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	action := fs.String("action", "", "Delivery action: commit, push, or merge (required)")
 	reason := fs.String("reason", "", "Human override rationale (required)")
 	workspace := fs.String("workspace", ".", "Workspace directory")
@@ -1098,18 +1129,18 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	var remoteRefs multiStringFlag
 	fs.Var(&remoteRefs, "remote-ref", "Canonical remote destination ref (refs/*) for push (defaults to local source ref; repeatable)")
 	ttl := fs.Duration("ttl", session.DefaultOverrideTTL, "Override token TTL (max 60m)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "override error: unexpected arguments: %v\n", fs.Args())
+		writeRedactedErrf(stderr, "override error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
 		return 2
 	}
 	act := strings.ToLower(strings.TrimSpace(*action))
 	switch act {
 	case "commit", "push", "merge":
 	default:
-		fmt.Fprintf(stderr, "override error: --action must be one of commit, push, or merge (got %q)\n", *action)
+		writeRedactedErrf(stderr, "override error: --action must be one of commit, push, or merge (got %q)\n", *action)
 		return 2
 	}
 	reasonText := strings.TrimSpace(*reason)
@@ -1118,7 +1149,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		return 2
 	}
 	if *ttl <= 0 || *ttl > session.MaxOverrideTTL {
-		fmt.Fprintf(stderr, "override error: --ttl must be > 0 and <= %s (got %s)\n", session.MaxOverrideTTL, *ttl)
+		writeRedactedErrf(stderr, "override error: --ttl must be > 0 and <= %s (got %s)\n", session.MaxOverrideTTL, *ttl)
 		return 2
 	}
 	if act == "commit" && len(refs) > 0 {
@@ -1139,13 +1170,13 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 			expectedTargets = 1
 		}
 		if len(remoteRefs) != expectedTargets {
-			fmt.Fprintf(stderr, "override error: --remote-ref count (%d) must match source --ref count (%d)\n", len(remoteRefs), expectedTargets)
+			writeRedactedErrf(stderr, "override error: --remote-ref count (%d) must match source --ref count (%d)\n", len(remoteRefs), expectedTargets)
 			return 2
 		}
 		for idx, rr := range remoteRefs {
 			trimmedRR := strings.TrimSpace(rr)
 			if !session.IsValidCanonicalGitRef(trimmedRR) {
-				fmt.Fprintf(stderr, "override error: --remote-ref %q must be a valid canonical refs/* ref\n", rr)
+				writeRedactedErrf(stderr, "override error: --remote-ref %q must be a valid canonical refs/* ref\n", rr)
 				return 2
 			}
 			remoteRefs[idx] = trimmedRR
@@ -1158,23 +1189,23 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 
 	authPath, err := resolveOverrideAuthPath()
 	if err != nil {
-		fmt.Fprintf(stderr, "override error: %v\n", err)
+		writeRedactedErrf(stderr, "override error: %v\n", err)
 		return 1
 	}
 	if _, err := session.LoadOverrideAuthFingerprint(authPath); err != nil {
-		fmt.Fprintf(stderr, "override error: override auth is not initialized (%v); run `crossverify override init` first\n", err)
+		writeRedactedErrf(stderr, "override error: override auth is not initialized (%v); run `crossverify override init` first\n", err)
 		return 1
 	}
 
 	br := bufio.NewReader(stdin)
 	pass, err := readSecretLine("Enter human override passphrase: ", br, stdin, stdout)
 	if err != nil {
-		fmt.Fprintf(stderr, "override error: failed reading passphrase: %v\n", err)
+		writeRedactedErrf(stderr, "override error: failed reading passphrase: %v\n", err)
 		return 1
 	}
 	authFP, err := session.VerifyHumanOverridePassphrase(authPath, pass)
 	if err != nil {
-		fmt.Fprintf(stderr, "override error: %v\n", err)
+		writeRedactedErrf(stderr, "override error: %v\n", err)
 		return 1
 	}
 
@@ -1184,7 +1215,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	}
 	normRepo, normGitDir, rawRepo, err := resolveOverrideGitRepoAndDir(ctx, ws)
 	if err != nil {
-		fmt.Fprintf(stderr, "override error: %v\n", err)
+		writeRedactedErrf(stderr, "override error: %v\n", err)
 		return 1
 	}
 
@@ -1197,12 +1228,12 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	case "commit":
 		sb, sberr := sandbox.New(rawRepo, nil, nil)
 		if sberr != nil {
-			fmt.Fprintf(stderr, "override error: workspace %q unavailable: %v\n", rawRepo, sberr)
+			writeRedactedErrf(stderr, "override error: workspace %q unavailable: %v\n", rawRepo, sberr)
 			return 1
 		}
 		gc := sb.CollectTrustedGitContext(ctx, "", types.DeliveryPreCommit)
 		if !gc.Available {
-			fmt.Fprintf(stderr, "override error: Git workspace snapshot unavailable for %q\n", rawRepo)
+			writeRedactedErrf(stderr, "override error: Git workspace snapshot unavailable for %q\n", rawRepo)
 			return 1
 		}
 		commitBinding = session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", now)
@@ -1221,7 +1252,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 			if refArg == "HEAD" {
 				headOut, _, headCode, headErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "symbolic-ref", "--quiet", "HEAD")
 				if headErr != nil || headCode != 0 {
-					fmt.Fprintf(stderr, "override error: --action push cannot resolve detached HEAD in %q; checkout a branch or pass canonical --ref\n", rawRepo)
+					writeRedactedErrf(stderr, "override error: --action push cannot resolve detached HEAD in %q; checkout a branch or pass canonical --ref\n", rawRepo)
 					return 1
 				}
 				symRef = strings.TrimSpace(headOut)
@@ -1230,7 +1261,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 					_, _, hCode, hErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "show-ref", "--verify", "--quiet", "refs/heads/"+refArg)
 					_, _, tCode, tErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "show-ref", "--verify", "--quiet", "refs/tags/"+refArg)
 					if hErr == nil && hCode == 0 && tErr == nil && tCode == 0 {
-						fmt.Fprintf(stderr, "override error: --ref %q is ambiguous (matches both branch and tag); specify canonical refs/heads/... or refs/tags/...\n", refArg)
+						writeRedactedErrf(stderr, "override error: --ref %q is ambiguous (matches both branch and tag); specify canonical refs/heads/... or refs/tags/...\n", refArg)
 						return 1
 					}
 				}
@@ -1240,18 +1271,18 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 				}
 			}
 			if !session.IsValidCanonicalGitRef(symRef) {
-				fmt.Fprintf(stderr, "override error: --action push requires a canonical branch or tag ref (detached HEAD and raw commit SHAs are not permitted; got %q)\n", refArg)
+				writeRedactedErrf(stderr, "override error: --action push requires a canonical branch or tag ref (detached HEAD and raw commit SHAs are not permitted; got %q)\n", refArg)
 				return 1
 			}
 			cOut, _, cCode, cErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", refArg+"^{commit}")
 			if cErr != nil || cCode != 0 || strings.TrimSpace(cOut) == "" {
-				fmt.Fprintf(stderr, "override error: could not resolve ref %q to a commit\n", refArg)
+				writeRedactedErrf(stderr, "override error: could not resolve ref %q to a commit\n", refArg)
 				return 1
 			}
 			commitSHA := strings.TrimSpace(cOut)
 			tOut, _, tCode, tErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", commitSHA+"^{tree}")
 			if tErr != nil || tCode != 0 || strings.TrimSpace(tOut) == "" {
-				fmt.Fprintf(stderr, "override error: could not resolve ref %q commit %s to a tree\n", refArg, commitSHA)
+				writeRedactedErrf(stderr, "override error: could not resolve ref %q commit %s to a tree\n", refArg, commitSHA)
 				return 1
 			}
 			treeSHA := strings.TrimSpace(tOut)
@@ -1269,12 +1300,12 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	case "merge":
 		headOut, _, headCode, headErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "symbolic-ref", "--quiet", "HEAD")
 		if headErr != nil || headCode != 0 {
-			fmt.Fprintf(stderr, "override error: --action merge requires a checked-out local branch (HEAD is detached or unreadable in %q)\n", rawRepo)
+			writeRedactedErrf(stderr, "override error: --action merge requires a checked-out local branch (HEAD is detached or unreadable in %q)\n", rawRepo)
 			return 1
 		}
 		targetBranch = strings.TrimSpace(headOut)
 		if !strings.HasPrefix(targetBranch, "refs/heads/") || !session.IsValidCanonicalGitRef(targetBranch) {
-			fmt.Fprintf(stderr, "override error: --action merge requires a canonical local branch refs/heads/... (got %q)\n", targetBranch)
+			writeRedactedErrf(stderr, "override error: --action merge requires a canonical local branch refs/heads/... (got %q)\n", targetBranch)
 			return 1
 		}
 		for _, r := range refs {
@@ -1285,13 +1316,13 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 			}
 			cOut, _, cCode, cErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", refArg+"^{commit}")
 			if cErr != nil || cCode != 0 || strings.TrimSpace(cOut) == "" {
-				fmt.Fprintf(stderr, "override error: could not resolve ref %q to a commit\n", refArg)
+				writeRedactedErrf(stderr, "override error: could not resolve ref %q to a commit\n", refArg)
 				return 1
 			}
 			commitSHA := strings.TrimSpace(cOut)
 			tOut, _, tCode, tErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", commitSHA+"^{tree}")
 			if tErr != nil || tCode != 0 || strings.TrimSpace(tOut) == "" {
-				fmt.Fprintf(stderr, "override error: could not resolve ref %q commit %s to a tree\n", refArg, commitSHA)
+				writeRedactedErrf(stderr, "override error: could not resolve ref %q commit %s to a tree\n", refArg, commitSHA)
 				return 1
 			}
 			treeSHA := strings.TrimSpace(tOut)
@@ -1333,7 +1364,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 
 	confirm, err := readPromptLine(`Type "OVERRIDE" to issue token: `, br, stdout)
 	if err != nil {
-		fmt.Fprintf(stderr, "override error: failed reading confirmation: %v\n", err)
+		writeRedactedErrf(stderr, "override error: failed reading confirmation: %v\n", err)
 		return 1
 	}
 	if strings.TrimSpace(confirm) != "OVERRIDE" {
@@ -1343,7 +1374,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 
 	store, err := session.NewStore(sessionsDir())
 	if err != nil {
-		fmt.Fprintf(stderr, "override error: %v\n", err)
+		writeRedactedErrf(stderr, "override error: %v\n", err)
 		return 1
 	}
 	rec := &types.HumanOverride{
@@ -1362,7 +1393,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	}
 	rawToken, err := store.CreateHumanOverride(rec)
 	if err != nil {
-		fmt.Fprintf(stderr, "override error: %v\n", err)
+		writeRedactedErrf(stderr, "override error: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "\nCROSSVERIFY_OVERRIDE_TOKEN=%s\n", rawToken)
