@@ -1570,6 +1570,10 @@ func TestHelperReadSecretPTY(t *testing.T) {
 		overrideAuthPathHook = func() (string, error) { return authPath, nil }
 		defer func() { overrideAuthPathHook = prevAuth }()
 		code := Run(context.Background(), []string{"override", "init"}, os.Stdin, os.Stdout, os.Stderr)
+		fmt.Fprintf(os.Stdout, "OVERRIDE_INIT_DONE=%d\n", code)
+		// Wait for parent ACK before exiting so macOS/BSD does not revoke the
+		// controlling PTY slave before the parent inspects restored termios flags.
+		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 		os.Exit(code)
 	}
 	br := bufio.NewReader(os.Stdin)
@@ -1580,6 +1584,9 @@ func TestHelperReadSecretPTY(t *testing.T) {
 	}
 	sum := sha256.Sum256([]byte(secret))
 	fmt.Fprintf(os.Stdout, "SHA256=%x\n", sum)
+	// Wait for parent ACK before exiting so macOS/BSD does not revoke the
+	// controlling PTY slave before the parent inspects restored termios flags.
+	_, _ = br.ReadString('\n')
 	os.Exit(0)
 }
 
@@ -1656,6 +1663,40 @@ try:
 
     os.write(master_fd, (secret_pass + "\n").encode("utf-8"))
 
+    want_marker = f"SHA256={want_sha}".encode("utf-8")
+    marker_seen = False
+    while time.monotonic() < deadline:
+        if want_marker in out:
+            marker_seen = True
+            break
+        r, _, _ = select.select([master_fd], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                chunk = b""
+            if chunk:
+                out.extend(chunk)
+                if want_marker in out:
+                    marker_seen = True
+                    break
+        if proc.poll() is not None:
+            break
+
+    if not marker_seen:
+        if proc.poll() is None:
+            proc.kill()
+        raise RuntimeError(f"missing expected SHA256={want_sha} before exit; out={bytes(out)!r}")
+
+    # Inspect restored termios BEFORE the session-leader child exits (macOS/BSD
+    # revokes the controlling TTY slave vnode on session leader exit).
+    after_lflag = termios.tcgetattr(slave_fd)[3]
+    if after_lflag != orig_lflag:
+        if proc.poll() is None:
+            proc.kill()
+        raise RuntimeError(f"ECHO/lflag not restored after readSecretLine: orig={orig_lflag:#x} after={after_lflag:#x}")
+
+    os.write(master_fd, b"ack\n")
     while time.monotonic() < deadline:
         r, _, _ = select.select([master_fd], [], [], 0.2)
         if r:
@@ -1666,7 +1707,6 @@ try:
             if chunk:
                 out.extend(chunk)
         if proc.poll() is not None:
-            # Drain any buffered bytes after child exit.
             while True:
                 r2, _, _ = select.select([master_fd], [], [], 0.05)
                 if not r2:
@@ -1684,10 +1724,6 @@ try:
     if rc != 0:
         raise RuntimeError(f"child exited {rc}; out={bytes(out)!r}")
 
-    after_lflag = termios.tcgetattr(slave_fd)[3]
-    if after_lflag != orig_lflag:
-        raise RuntimeError(f"ECHO/lflag not restored after readSecretLine: orig={orig_lflag:#x} after={after_lflag:#x}")
-
     out_text = out.decode("utf-8", errors="replace")
     if secret_pass in out_text or "PtyNoEchoSecret" in out_text:
         raise RuntimeError(f"passphrase echoed back on PTY master! out={out_text!r}")
@@ -1698,6 +1734,9 @@ try:
 finally:
     os.close(slave_fd)
     os.close(master_fd)
+    if "proc" in locals() and proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
 `
 		cmd := exec.Command(python3, "-c", pyScript, exe, secretPass, wantSum)
 		cmd.Env = append(os.Environ(), "CROSSVERIFY_TEST_HELPER_READSECRET=1")
@@ -1754,33 +1793,63 @@ try:
         raise RuntimeError(f"timeout waiting for {substr!r}; out={bytes(out)!r}")
 
     wait_for(b"Enter new human override passphrase (min 8 chars): ")
+    cur_lflag_1 = termios.tcgetattr(slave_fd)[3]
+    if (cur_lflag_1 & termios.ECHO) != 0:
+        proc.kill()
+        raise RuntimeError(f"ECHO still enabled at first override init prompt (lflag={cur_lflag_1:#x})")
     os.write(master_fd, (secret_pass + "\n").encode("utf-8"))
     wait_for(b"Confirm human override passphrase: ")
+    cur_lflag_2 = termios.tcgetattr(slave_fd)[3]
+    if (cur_lflag_2 & termios.ECHO) != 0:
+        proc.kill()
+        raise RuntimeError(f"ECHO still enabled at confirm override init prompt (lflag={cur_lflag_2:#x})")
     os.write(master_fd, (secret_pass + "\n").encode("utf-8"))
     wait_for(b"Initialized human override auth at ")
+    wait_for(b"OVERRIDE_INIT_DONE=")
+
+    # Inspect restored termios BEFORE the session-leader child exits.
+    after_lflag = termios.tcgetattr(slave_fd)[3]
+    if after_lflag != orig_lflag:
+        proc.kill()
+        raise RuntimeError(f"lflag not restored after override init: orig={orig_lflag:#x} after={after_lflag:#x}")
+
+    os.write(master_fd, b"ack\n")
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.2)
+        if r:
+            try:
+                c2 = os.read(master_fd, 4096)
+            except OSError:
+                c2 = b""
+            if c2:
+                out.extend(c2)
+        if proc.poll() is not None:
+            while True:
+                r2, _, _ = select.select([master_fd], [], [], 0.05)
+                if not r2:
+                    break
+                try:
+                    c2 = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not c2:
+                    break
+                out.extend(c2)
+            break
+
     rc = proc.wait(timeout=5)
-    while True:
-        r2, _, _ = select.select([master_fd], [], [], 0.05)
-        if not r2:
-            break
-        try:
-            c2 = os.read(master_fd, 4096)
-        except OSError:
-            break
-        if not c2:
-            break
-        out.extend(c2)
 
     if rc != 0:
         raise RuntimeError(f"override init exited {rc}; out={bytes(out)!r}")
-    if termios.tcgetattr(slave_fd)[3] != orig_lflag:
-        raise RuntimeError("lflag not restored after override init")
     out_text = out.decode("utf-8", errors="replace")
     if secret_pass in out_text or "PtyNoEchoSecret" in out_text:
         raise RuntimeError(f"override init echoed passphrase over PTY! out={out_text!r}")
 finally:
     os.close(slave_fd)
     os.close(master_fd)
+    if "proc" in locals() and proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
 `
 		cmd := exec.Command(python3, "-c", pyInit, exe, secretPass)
 		cmd.Env = append(os.Environ(),
