@@ -5790,6 +5790,420 @@ func cloneBoolMap(src map[string]bool) map[string]bool {
 	return dst
 }
 
+func mapsEqual[K comparable, V comparable](a, b map[K]V) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		if bv, ok := b[k]; !ok || av != bv {
+			return false
+		}
+	}
+	return true
+}
+
+func branchHintsEqual(a, b map[string]branchHintState) bool {
+	return mapsEqual(a, b)
+}
+
+func boolMapsEqual(a, b map[string]bool) bool {
+	return mapsEqual(a, b)
+}
+
+type posixGroupKind uint8
+
+const (
+	posixGroupParen posixGroupKind = '('
+	posixGroupBrace posixGroupKind = '{'
+	posixGroupIf    posixGroupKind = 'i'
+	posixGroupLoop  posixGroupKind = 'l'
+	posixGroupCase  posixGroupKind = 'c'
+)
+
+type posixGroupFrame struct {
+	kind         posixGroupKind
+	openSegIdx   int
+	caseSawIn    bool
+	openedByPipe bool
+}
+
+func hasEvenQuoteParity(s string) bool {
+	return strings.Count(s, `"`)%2 == 0 && strings.Count(s, `'`)%2 == 0
+}
+
+func stripLeadingPOSIXBrace(s string) (string, bool) {
+	if s == "{" {
+		return "", true
+	}
+	if strings.HasPrefix(s, "{ ") || strings.HasPrefix(s, "{\t") {
+		return strings.TrimSpace(s[1:]), true
+	}
+	return s, false
+}
+
+func stripTrailingPOSIXBrace(s string) (string, bool) {
+	if !hasEvenQuoteParity(s) {
+		return s, false
+	}
+	if s == "}" {
+		return "", true
+	}
+	if strings.HasSuffix(s, " }") || strings.HasSuffix(s, "\t}") {
+		return strings.TrimSpace(s[:len(s)-1]), true
+	}
+	if strings.HasSuffix(s, ";}") {
+		return strings.TrimSpace(s[:len(s)-2]), true
+	}
+	return s, false
+}
+
+func cutLeadingPOSIXKeyword(s string) (kw, rest string, ok bool) {
+	if s == "" || s[0] == '"' || s[0] == '\'' || s[0] == '\\' {
+		return "", s, false
+	}
+	end := len(s)
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' || ch == '(' || ch == '{' {
+			end = i
+			break
+		}
+	}
+	kw = s[:end]
+	switch kw {
+	case "if", "then", "elif", "else", "fi",
+		"for", "while", "until", "do", "done",
+		"case", "in", "esac":
+		return kw, strings.TrimSpace(s[end:]), true
+	}
+	return "", s, false
+}
+
+func hasOpenPOSIXCompound(stack []posixGroupFrame) bool {
+	for _, f := range stack {
+		if f.kind == posixGroupIf || f.kind == posixGroupLoop || f.kind == posixGroupCase {
+			return true
+		}
+	}
+	return false
+}
+
+func skipPOSIXQuotedOrSubst(s string, i int) (int, bool) {
+	switch s[i] {
+	case '\'':
+		closeIdx := strings.IndexByte(s[i+1:], '\'')
+		if closeIdx < 0 {
+			return 0, false
+		}
+		return i + 1 + closeIdx + 1, true
+	case '"':
+		for j := i + 1; j < len(s); j++ {
+			ch := s[j]
+			if ch == '\\' && j+1 < len(s) {
+				j++
+				continue
+			}
+			if ch == '$' && j+1 < len(s) && s[j+1] == '(' {
+				endIdx, code, _ := consumeBalancedParen(s, j+1, DialectPOSIX)
+				if code != DenialNone {
+					return 0, false
+				}
+				j = endIdx
+				continue
+			}
+			if ch == '`' {
+				endIdx, code, _ := consumeBalancedBacktick(s, j)
+				if code != DenialNone {
+					return 0, false
+				}
+				j = endIdx
+				continue
+			}
+			if ch == '"' {
+				return j + 1, true
+			}
+		}
+		return 0, false
+	case '\\':
+		if i+1 < len(s) {
+			return i + 2, true
+		}
+		return i + 1, true
+	case '$':
+		if i+1 < len(s) && s[i+1] == '(' {
+			endIdx, code, _ := consumeBalancedParen(s, i+1, DialectPOSIX)
+			if code != DenialNone {
+				return 0, false
+			}
+			return endIdx + 1, true
+		}
+	case '`':
+		endIdx, code, _ := consumeBalancedBacktick(s, i)
+		if code != DenialNone {
+			return 0, false
+		}
+		return endIdx + 1, true
+	}
+	return i + 1, true
+}
+
+func stripPOSIXCaseHeaderIn(rest string) (wordAndIn, afterIn string, sawIn bool) {
+	i := 0
+	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+		i++
+	}
+	wordStart := i
+	for i < len(rest) && rest[i] != ' ' && rest[i] != '\t' {
+		next, ok := skipPOSIXQuotedOrSubst(rest, i)
+		if !ok {
+			return "", "", false
+		}
+		i = next
+	}
+	if i == wordStart {
+		return "", "", false
+	}
+	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+		i++
+	}
+	if !strings.HasPrefix(rest[i:], "in") {
+		return "", "", false
+	}
+	endIn := i + 2
+	if endIn < len(rest) && rest[endIn] != ' ' && rest[endIn] != '\t' && rest[endIn] != '(' {
+		return "", "", false
+	}
+	return strings.TrimSpace(rest[:endIn]), strings.TrimSpace(rest[endIn:]), true
+}
+
+func startsWithPOSIXRedirection(s string) bool {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return i < len(s) && (s[i] == '<' || s[i] == '>')
+}
+
+func stripPOSIXCasePattern(s string) (patPrefix, rest string, ok bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", "", false
+	}
+	startsWithParen := s[0] == '('
+	i := 0
+	if startsWithParen {
+		i = 1
+	}
+	for i < len(s) {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' {
+			return "", "", false
+		}
+		if ch == '\'' || ch == '"' || ch == '\\' || ch == '`' || (ch == '$' && i+1 < len(s) && s[i+1] == '(') {
+			next, stepOK := skipPOSIXQuotedOrSubst(s, i)
+			if !stepOK {
+				return "", "", false
+			}
+			i = next
+			continue
+		}
+		if ch == ')' {
+			if (startsWithParen && i == 1) || (!startsWithParen && i == 0) {
+				return "", "", false
+			}
+			after := strings.TrimSpace(s[i+1:])
+			if startsWithParen && (after == "" || startsWithPOSIXRedirection(after)) {
+				return "", "", false
+			}
+			return s[:i+1], after, true
+		}
+		i++
+	}
+	return "", "", false
+}
+
+func matchTrailingCompoundCloser(s string, kind posixGroupKind) bool {
+	switch s {
+	case "fi":
+		return kind == posixGroupIf
+	case "done":
+		return kind == posixGroupLoop
+	case "esac":
+		return kind == posixGroupCase
+	}
+	return false
+}
+
+// stripPOSIXGroupDelimiters peels leading POSIX subshell/brace/compound openers and
+// trailing matching closers while tracking stack state uniformly for prepass and execution.
+func stripPOSIXGroupDelimiters(
+	workSeg string,
+	stack []posixGroupFrame,
+	segIdx int,
+	pipedInto bool,
+) (stripped string, nextStack []posixGroupFrame, opened []posixGroupKind, closed []posixGroupFrame, caseScanPrefixes []string) {
+	cur := append([]posixGroupFrame(nil), stack...)
+	for {
+		workSeg = strings.TrimSpace(workSeg)
+		if workSeg == "" {
+			break
+		}
+		if len(cur) > 0 && cur[len(cur)-1].kind == posixGroupCase && cur[len(cur)-1].caseSawIn {
+			if patPrefix, rest, ok := stripPOSIXCasePattern(workSeg); ok {
+				caseScanPrefixes = append(caseScanPrefixes, patPrefix)
+				workSeg = rest
+				continue
+			}
+		}
+		if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
+			cur = append(cur, posixGroupFrame{kind: posixGroupParen, openSegIdx: segIdx})
+			opened = append(opened, posixGroupParen)
+			workSeg = strings.TrimSpace(workSeg[1:])
+			continue
+		}
+		if next, ok := stripLeadingPOSIXBrace(workSeg); ok {
+			cur = append(cur, posixGroupFrame{
+				kind:         posixGroupBrace,
+				openSegIdx:   segIdx,
+				openedByPipe: pipedInto && len(opened) == 0,
+			})
+			opened = append(opened, posixGroupBrace)
+			workSeg = next
+			continue
+		}
+		if kw, rest, ok := cutLeadingPOSIXKeyword(workSeg); ok {
+			switch kw {
+			case "if":
+				cur = append(cur, posixGroupFrame{
+					kind:         posixGroupIf,
+					openSegIdx:   segIdx,
+					openedByPipe: pipedInto && len(opened) == 0,
+				})
+				opened = append(opened, posixGroupIf)
+				workSeg = rest
+				continue
+			case "while", "until":
+				cur = append(cur, posixGroupFrame{
+					kind:         posixGroupLoop,
+					openSegIdx:   segIdx,
+					openedByPipe: pipedInto && len(opened) == 0,
+				})
+				opened = append(opened, posixGroupLoop)
+				workSeg = rest
+				continue
+			case "for":
+				cur = append(cur, posixGroupFrame{
+					kind:         posixGroupLoop,
+					openSegIdx:   segIdx,
+					openedByPipe: pipedInto && len(opened) == 0,
+				})
+				opened = append(opened, posixGroupLoop)
+			case "case":
+				f := posixGroupFrame{
+					kind:         posixGroupCase,
+					openSegIdx:   segIdx,
+					openedByPipe: pipedInto && len(opened) == 0,
+				}
+				if wordAndIn, afterIn, sawIn := stripPOSIXCaseHeaderIn(rest); sawIn {
+					f.caseSawIn = true
+					cur = append(cur, f)
+					opened = append(opened, posixGroupCase)
+					caseScanPrefixes = append(caseScanPrefixes, "case "+wordAndIn)
+					workSeg = afterIn
+					if workSeg != "" {
+						continue
+					}
+				} else {
+					cur = append(cur, f)
+					opened = append(opened, posixGroupCase)
+					caseScanPrefixes = append(caseScanPrefixes, workSeg)
+					workSeg = ""
+				}
+			case "then", "elif", "else", "do":
+				if hasOpenPOSIXCompound(cur) {
+					workSeg = rest
+					continue
+				}
+			case "in":
+				if len(cur) > 0 && cur[len(cur)-1].kind == posixGroupCase && !cur[len(cur)-1].caseSawIn {
+					cur[len(cur)-1].caseSawIn = true
+					workSeg = rest
+					if workSeg != "" {
+						continue
+					}
+				}
+			}
+		}
+		break
+	}
+
+	openParens := 0
+	openBraces := 0
+	for _, f := range cur {
+		switch f.kind {
+		case posixGroupParen:
+			openParens++
+		case posixGroupBrace:
+			openBraces++
+		}
+	}
+
+	type peelStep struct {
+		kind   posixGroupKind
+		before string
+	}
+	var peeled []peelStep
+	cand := workSeg
+	peeledParens := 0
+	peeledBraces := 0
+	for {
+		if strings.HasSuffix(cand, ")") && hasEvenQuoteParity(cand) && peeledParens < openParens {
+			peeled = append(peeled, peelStep{kind: posixGroupParen, before: cand})
+			peeledParens++
+			cand = strings.TrimSpace(cand[:len(cand)-1])
+			continue
+		}
+		if next, ok := stripTrailingPOSIXBrace(cand); ok && peeledBraces < openBraces {
+			peeled = append(peeled, peelStep{kind: posixGroupBrace, before: cand})
+			peeledBraces++
+			cand = next
+			continue
+		}
+		break
+	}
+
+	// Match compound closer (`fi`/`done`/`esac`) if cand is literally one, then verify
+	// peeled trailing `)` / `}` unwind cur in exact LIFO stack order.
+	if len(cur) > 0 && matchTrailingCompoundCloser(cand, cur[len(cur)-1].kind) {
+		closed = append(closed, cur[len(cur)-1])
+		cur = cur[:len(cur)-1]
+		cand = ""
+	}
+	matchedAll := true
+	for idx := len(peeled) - 1; idx >= 0; idx-- {
+		if len(cur) > 0 && cur[len(cur)-1].kind == peeled[idx].kind {
+			closed = append(closed, cur[len(cur)-1])
+			cur = cur[:len(cur)-1]
+		} else {
+			matchedAll = false
+			break
+		}
+	}
+	if !matchedAll {
+		// Partial mismatch: keep original workSeg and stack state before peeling trailing closers.
+		if len(closed) > 0 {
+			// Undo only if a compound closer was popped before a mismatched peeled closer.
+			for k := len(closed) - 1; k >= 0; k-- {
+				cur = append(cur, closed[k])
+			}
+			closed = nil
+		}
+		cand = workSeg
+	}
+
+	return cand, cur, opened, closed, caseScanPrefixes
+}
+
 const maxSubstDepth = 16
 
 func parseCommandRecursive(
@@ -5830,6 +6244,9 @@ func parseCommandRecursive(
 		posixPhysicalCD        bool
 		posixPhysicalCDUnknown bool
 		dirStack               []dirStackEntry
+		dirRequiresAndChain    bool
+		physCDRequiresAndChain bool
+		envRequiresAndChain    bool
 		touchedBranchRepos     map[string]bool
 		touchedUnknownBranch   bool
 	}
@@ -5837,6 +6254,9 @@ func parseCommandRecursive(
 	unknownDirTainted := false
 	posixPhysicalCD := initPosixPhysicalCD
 	posixPhysicalCDUnknown := false
+	dirRequiresAndChain := false
+	physCDRequiresAndChain := false
+	envRequiresAndChain := false
 	sessionIndex := initIndex
 	sessionGitDir := initGitDir
 	sessionWorkTree := initWorkTree
@@ -5862,6 +6282,9 @@ func parseCommandRecursive(
 	var dirStack []dirStackEntry
 	var subshellStack []shellFrame
 	var asyncStack []shellFrame
+	var posixGroupStack []posixGroupFrame
+	condCompoundDepth := 0
+	finalPipeCompoundDepth := 0
 	var targets []commitTarget
 
 	captureShellFrame := func() shellFrame {
@@ -5878,6 +6301,9 @@ func parseCommandRecursive(
 			posixPhysicalCD:        posixPhysicalCD,
 			posixPhysicalCDUnknown: posixPhysicalCDUnknown,
 			dirStack:               append([]dirStackEntry(nil), dirStack...),
+			dirRequiresAndChain:    dirRequiresAndChain,
+			physCDRequiresAndChain: physCDRequiresAndChain,
+			envRequiresAndChain:    envRequiresAndChain,
 		}
 	}
 	restoreShellFrame := func(top shellFrame) {
@@ -5893,6 +6319,9 @@ func parseCommandRecursive(
 		posixPhysicalCD = top.posixPhysicalCD
 		posixPhysicalCDUnknown = top.posixPhysicalCDUnknown
 		dirStack = top.dirStack
+		dirRequiresAndChain = top.dirRequiresAndChain
+		physCDRequiresAndChain = top.physCDRequiresAndChain
+		envRequiresAndChain = top.envRequiresAndChain
 	}
 	recordBranchSwitch := func(repoKey string, repoOK bool) {
 		if onBranchSwitch != nil {
@@ -5938,18 +6367,22 @@ func parseCommandRecursive(
 	}
 
 	var asyncListStart, asyncListEnd []int
+	var finalPipeStart, finalPipeEnd []int
 	if dialect == DialectPOSIX && len(segments) > 0 {
 		asyncListStart = make([]int, len(segments))
 		asyncListEnd = make([]int, len(segments))
+		finalPipeStart = make([]int, len(segments))
+		finalPipeEnd = make([]int, len(segments))
 		listStart := map[int]int{}
-		parenDepth := 0
+		var groupStack []posixGroupFrame
 		for segIdx, seg := range segments {
 			workSeg := strings.TrimSpace(seg.text)
 			if workSeg == "" {
 				continue
 			}
+			d := len(groupStack)
 			isNewList := false
-			if _, ok := listStart[parenDepth]; !ok {
+			if _, ok := listStart[d]; !ok {
 				isNewList = true
 			} else if segIdx > 0 {
 				prevNext := segments[segIdx-1].nextSep
@@ -5958,34 +6391,84 @@ func parseCommandRecursive(
 				}
 			}
 			if isNewList {
-				listStart[parenDepth] = segIdx
+				listStart[d] = segIdx
 			}
-			for strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
-				parenDepth++
-				listStart[parenDepth] = segIdx
-				workSeg = strings.TrimSpace(workSeg[1:])
+			_, nextStack, opened, closed, _ := stripPOSIXGroupDelimiters(workSeg, groupStack, segIdx, seg.prevSep == "|")
+			for i := range opened {
+				listStart[d+i+1] = segIdx
 			}
-			trailingParens := 0
-			for strings.HasSuffix(workSeg, ")") {
-				if strings.Count(workSeg, `"`)%2 != 0 || strings.Count(workSeg, `'`)%2 != 0 {
-					break
+			groupStack = nextStack
+			if seg.nextSep != "&" && seg.nextSep != "|" {
+				for _, cf := range closed {
+					if cf.openedByPipe && cf.kind != posixGroupParen {
+						finalPipeStart[cf.openSegIdx]++
+						finalPipeEnd[segIdx]++
+					}
 				}
-				if trailingParens >= parenDepth {
-					break
-				}
-				trailingParens++
-				workSeg = strings.TrimSpace(workSeg[:len(workSeg)-1])
 			}
-			parenDepth -= trailingParens
 			if seg.nextSep == "&" {
-				startIdx, ok := listStart[parenDepth]
+				startIdx, ok := listStart[len(groupStack)]
 				if !ok {
 					startIdx = segIdx
 				}
 				asyncListStart[startIdx]++
 				asyncListEnd[segIdx]++
+			} else if seg.nextSep == "|" && len(closed) > 0 {
+				outerClosed := closed[len(closed)-1]
+				if outerClosed.kind != posixGroupParen {
+					asyncListStart[outerClosed.openSegIdx]++
+					asyncListEnd[segIdx]++
+				}
 			}
 		}
+	}
+
+	scanCmdSubs := func(toks []shellToken) (forbidden *ParseResult, unsupported *ParseResult) {
+		for _, t := range toks {
+			for _, cs := range t.cmdSubs {
+				if substDepth >= maxSubstDepth {
+					u := failUnsupported(DenialSyntaxWrapperDepth, "command substitution nesting exceeded limit")
+					return nil, &u
+				}
+				subDialect := dialect
+				if cs.isBacktick {
+					subDialect = DialectPOSIX
+				}
+				subRes := parseCommandRecursive(
+					cs.body,
+					curDir,
+					sessionIndex,
+					sessionGitDir,
+					sessionWorkTree,
+					sessionBranchHints,
+					unknownBranchTainted,
+					mutatedRepos,
+					unknownRepoMutated,
+					repoKeyCache,
+					sessionEnv,
+					sessionIgnoreEnv,
+					"",
+					subDialect,
+					autoCompat,
+					sessionOverrideToken,
+					depth,
+					substDepth+1,
+					false,
+					false,
+					false,
+					posixPhysicalCD && !posixPhysicalCDUnknown,
+					recordBranchSwitch,
+				)
+				if subRes.ForbiddenCmd != "" {
+					return &subRes, nil
+				}
+				if subRes.Status == ParseUnsupported {
+					return nil, &subRes
+				}
+				targets = append(targets, subRes.Targets...)
+			}
+		}
+		return nil, nil
 	}
 
 	for segIdx, seg := range segments {
@@ -5994,6 +6477,18 @@ func parseCommandRecursive(
 				if h.requiresAndChain && !h.detached && !isProtectedTrunkBranch(h.branch) {
 					sessionBranchHints[k] = branchHintState{detached: true}
 				}
+			}
+			if dirRequiresAndChain {
+				unknownDirTainted = true
+				dirRequiresAndChain = false
+			}
+			if physCDRequiresAndChain {
+				posixPhysicalCDUnknown = true
+				physCDRequiresAndChain = false
+			}
+			if envRequiresAndChain {
+				sessionDynUnknownEnv = true
+				envRequiresAndChain = false
 			}
 		}
 		pipedInto := seg.prevSep == "|" || (segIdx == 0 && inheritedPipedInto)
@@ -6009,27 +6504,64 @@ func parseCommandRecursive(
 				asyncStack = append(asyncStack, captureShellFrame())
 			}
 		}
-		for {
-			if dialect == DialectCmd {
-				workSeg = stripCmdEchoPrefix(workSeg)
-			}
-			if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
-				subshellStack = append(subshellStack, captureShellFrame())
-				workSeg = strings.TrimSpace(workSeg[1:])
-				continue
-			}
-			break
+		if segIdx < len(finalPipeStart) {
+			finalPipeCompoundDepth += finalPipeStart[segIdx]
 		}
 		trailingParens := 0
-		for strings.HasSuffix(workSeg, ")") {
-			if strings.Count(workSeg, `"`)%2 != 0 || strings.Count(workSeg, `'`)%2 != 0 {
+		if dialect == DialectPOSIX {
+			var opened []posixGroupKind
+			var closed []posixGroupFrame
+			var caseScanPrefixes []string
+			workSeg, posixGroupStack, opened, closed, caseScanPrefixes = stripPOSIXGroupDelimiters(workSeg, posixGroupStack, segIdx, seg.prevSep == "|")
+			for _, okKind := range opened {
+				switch okKind {
+				case posixGroupParen:
+					subshellStack = append(subshellStack, captureShellFrame())
+				case posixGroupIf, posixGroupLoop, posixGroupCase:
+					condCompoundDepth++
+				}
+			}
+			for _, cf := range closed {
+				switch cf.kind {
+				case posixGroupParen:
+					trailingParens++
+				case posixGroupIf, posixGroupLoop, posixGroupCase:
+					condCompoundDepth--
+				}
+			}
+			for _, cp := range caseScanPrefixes {
+				cpToks, cpCode, cpErr := tokenizeSegmentForDialect(cp, dialect, autoCompat)
+				if cpCode != DenialNone {
+					return failUnsupported(cpCode, cpErr)
+				}
+				if forb, unsup := scanCmdSubs(cpToks); forb != nil {
+					return *forb
+				} else if unsup != nil {
+					return *unsup
+				}
+			}
+		} else {
+			for {
+				if dialect == DialectCmd {
+					workSeg = stripCmdEchoPrefix(workSeg)
+				}
+				if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
+					subshellStack = append(subshellStack, captureShellFrame())
+					workSeg = strings.TrimSpace(workSeg[1:])
+					continue
+				}
 				break
 			}
-			if trailingParens >= len(subshellStack) {
-				break
+			for strings.HasSuffix(workSeg, ")") {
+				if strings.Count(workSeg, `"`)%2 != 0 || strings.Count(workSeg, `'`)%2 != 0 {
+					break
+				}
+				if trailingParens >= len(subshellStack) {
+					break
+				}
+				trailingParens++
+				workSeg = strings.TrimSpace(workSeg[:len(workSeg)-1])
 			}
-			trailingParens++
-			workSeg = strings.TrimSpace(workSeg[:len(workSeg)-1])
 		}
 		popSubshells := func() {
 			for k := 0; k < trailingParens && len(subshellStack) > 0; k++ {
@@ -6058,6 +6590,9 @@ func parseCommandRecursive(
 		}
 		finishSegment := func() {
 			popSubshells()
+			if segIdx < len(finalPipeEnd) {
+				finalPipeCompoundDepth -= finalPipeEnd[segIdx]
+			}
 			popAsyncFrames()
 		}
 		if dialect == DialectCmd {
@@ -6074,54 +6609,6 @@ func parseCommandRecursive(
 			return failUnsupported(tokCode, tokErr)
 		}
 
-		scanCmdSubs := func(toks []shellToken) (forbidden *ParseResult, unsupported *ParseResult) {
-			for _, t := range toks {
-				for _, cs := range t.cmdSubs {
-					if substDepth >= maxSubstDepth {
-						u := failUnsupported(DenialSyntaxWrapperDepth, "command substitution nesting exceeded limit")
-						return nil, &u
-					}
-					subDialect := dialect
-					if cs.isBacktick {
-						subDialect = DialectPOSIX
-					}
-					subRes := parseCommandRecursive(
-						cs.body,
-						curDir,
-						sessionIndex,
-						sessionGitDir,
-						sessionWorkTree,
-						sessionBranchHints,
-						unknownBranchTainted,
-						mutatedRepos,
-						unknownRepoMutated,
-						repoKeyCache,
-						sessionEnv,
-						sessionIgnoreEnv,
-						"",
-						subDialect,
-						autoCompat,
-						sessionOverrideToken,
-						depth,
-						substDepth+1,
-						false,
-						false,
-						false,
-						posixPhysicalCD && !posixPhysicalCDUnknown,
-						recordBranchSwitch,
-					)
-					if subRes.ForbiddenCmd != "" {
-						return &subRes, nil
-					}
-					if subRes.Status == ParseUnsupported {
-						return nil, &subRes
-					}
-					targets = append(targets, subRes.Targets...)
-				}
-			}
-			return nil, nil
-		}
-
 		if updates, ok := parseStandaloneEnvUpdatesForDialect(workSeg, dialect, autoCompat); ok {
 			if forb, unsup := scanCmdSubs(tokens); forb != nil {
 				return *forb
@@ -6132,6 +6619,8 @@ func parseCommandRecursive(
 				finishSegment()
 				continue
 			}
+			isConditionalScope := condCompoundDepth > 0 || seg.prevSep == "||"
+			isFinalPipe := isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0
 			for _, u := range updates {
 				if u.dynamicUnknown {
 					sessionDynUnknownEnv = true
@@ -6140,14 +6629,18 @@ func parseCommandRecursive(
 				}
 				ci := caseInsensitive || u.caseInsensitive
 				key := canonicalTrackedEnvKeyWithCase(u.name, ci)
-				if isPOSIXFinalPipeStage {
-					if canonicalGitEnvKeyWithCase(key, ci) != "" || canonicalGitConfigEnvKeyWithCase(key, ci) != "" {
+				isGitOrCfg := canonicalGitEnvKeyWithCase(key, ci) != "" || canonicalGitConfigEnvKeyWithCase(key, ci) != ""
+				isOverrideTok := canonicalOverrideTokenEnvKeyWithCase(key, ci) != ""
+				if isFinalPipe || isConditionalScope {
+					if isGitOrCfg {
 						sessionDynUnknownEnv = true
 						if key != "" {
 							sessionEnv[key] = trackedEnvValue{set: true, dynamic: true}
 						}
+					} else if key != "" {
+						sessionEnv[key] = trackedEnvValue{set: true, dynamic: true}
 					}
-					if canonicalOverrideTokenEnvKeyWithCase(key, ci) != "" {
+					if isOverrideTok {
 						sessionOverrideToken = ""
 					}
 					continue
@@ -6159,7 +6652,7 @@ func parseCommandRecursive(
 						applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, canon, "")
 					}
 				}
-				if canon := canonicalOverrideTokenEnvKeyWithCase(key, ci); canon != "" {
+				if isOverrideTok {
 					if u.set && !u.dynamic {
 						sessionOverrideToken = strings.TrimSpace(u.val)
 					} else {
@@ -6171,6 +6664,13 @@ func parseCommandRecursive(
 						sessionEnv[key] = trackedEnvValue{val: u.val, set: true, dynamic: u.dynamic}
 					} else {
 						sessionEnv[key] = trackedEnvValue{set: false}
+					}
+				}
+				if isGitOrCfg {
+					if seg.prevSep == "&&" {
+						envRequiresAndChain = true
+					} else if !sessionDynUnknownEnv {
+						envRequiresAndChain = false
 					}
 				}
 			}
@@ -6253,15 +6753,26 @@ func parseCommandRecursive(
 				finishSegment()
 				continue
 			}
-			if isPOSIXFinalPipeStage {
+			p1, u1 := parsePOSIXSetPhysicalCD(tokens, false, false)
+			p2, u2 := parsePOSIXSetPhysicalCD(tokens, true, false)
+			touchedPhys := p1 || !p2 || u1 || u2
+			if touchedPhys {
 				nextPhys, nextUnk := parsePOSIXSetPhysicalCD(tokens, posixPhysicalCD, posixPhysicalCDUnknown)
-				if nextPhys != posixPhysicalCD || nextUnk {
+				if isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0 {
+					if nextPhys != posixPhysicalCD || nextUnk {
+						posixPhysicalCDUnknown = true
+					}
+				} else if condCompoundDepth > 0 || seg.prevSep == "||" {
 					posixPhysicalCDUnknown = true
+				} else {
+					posixPhysicalCD, posixPhysicalCDUnknown = nextPhys, nextUnk
+					if seg.prevSep == "&&" {
+						physCDRequiresAndChain = true
+					} else if !posixPhysicalCDUnknown {
+						physCDRequiresAndChain = false
+					}
 				}
-				finishSegment()
-				continue
 			}
-			posixPhysicalCD, posixPhysicalCDUnknown = parsePOSIXSetPhysicalCD(tokens, posixPhysicalCD, posixPhysicalCDUnknown)
 			finishSegment()
 			continue
 		}
@@ -6272,7 +6783,7 @@ func parseCommandRecursive(
 				finishSegment()
 				continue
 			}
-			if isPOSIXFinalPipeStage {
+			if isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0 || condCompoundDepth > 0 || seg.prevSep == "||" {
 				unknownDirTainted = true
 				finishSegment()
 				continue
@@ -6299,6 +6810,11 @@ func parseCommandRecursive(
 						curDir = resolveLogicalDirStep(curDir, targetTok.val)
 					}
 					unknownDirTainted = false
+					if seg.prevSep == "&&" {
+						dirRequiresAndChain = true
+					} else {
+						dirRequiresAndChain = false
+					}
 				}
 			}
 			finishSegment()
@@ -6309,8 +6825,12 @@ func parseCommandRecursive(
 				finishSegment()
 				continue
 			}
-			if isPOSIXFinalPipeStage {
+			if isPOSIXFinalPipeStage || finalPipeCompoundDepth > 0 || condCompoundDepth > 0 || seg.prevSep == "||" {
 				unknownDirTainted = true
+				finishSegment()
+				continue
+			}
+			if unknownDirTainted {
 				finishSegment()
 				continue
 			}
@@ -6319,6 +6839,11 @@ func parseCommandRecursive(
 				dirStack = dirStack[:len(dirStack)-1]
 				curDir = top.dir
 				unknownDirTainted = top.tainted
+			}
+			if seg.prevSep == "&&" {
+				dirRequiresAndChain = true
+			} else if !unknownDirTainted {
+				dirRequiresAndChain = false
 			}
 			finishSegment()
 			continue
@@ -6365,8 +6890,8 @@ func parseCommandRecursive(
 		targets = append(targets, evRes.Targets...)
 		finishSegment()
 	}
-	if len(subshellStack) > 0 {
-		return failUnsupported(DenialSyntaxUnclosedQuote, "unclosed '(' subshell in command")
+	if len(subshellStack) > 0 || len(posixGroupStack) > 0 {
+		return failUnsupported(DenialSyntaxUnclosedQuote, "unclosed '(' subshell or compound block in command")
 	}
 	if len(targets) > 0 {
 		return ParseResult{
@@ -6505,20 +7030,59 @@ func evaluateCommandTokens(
 		passPipe := pipedInto && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start"
 		passInputRedir := segHasInputRedir && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start"
 		childAutoCompat := autoCompat && w.childDialect == dialect
+		taintIfOpaqueStateChanged := func(
+			touchedBranch bool,
+			resUnknownBranch, prevUnknownBranch bool,
+			resUnknownMutated, prevUnknownMutated bool,
+			resHints, prevHints map[string]branchHintState,
+			resMutated, prevMutated map[string]bool,
+		) {
+			if touchedBranch ||
+				resUnknownBranch != prevUnknownBranch ||
+				resUnknownMutated != prevUnknownMutated ||
+				!branchHintsEqual(resHints, prevHints) ||
+				!boolMapsEqual(resMutated, prevMutated) {
+				*unknownBranchTainted = true
+				clear(sessionBranchHints)
+				*unknownRepoMutated = true
+				if onBranchSwitch != nil {
+					onBranchSwitch("", false)
+				}
+			}
+		}
 
 		if len(w.childTokens) > 0 {
 			childUnknownDir := unknownDirTainted && w.childDir == curDir
 			childDynUnknown := sessionDynUnknownEnv && !w.childIgnoreEnv
+			childBranchHints := sessionBranchHints
+			childUnknownBranchPtr := unknownBranchTainted
+			childMutatedRepos := mutatedRepos
+			childUnknownMutatedPtr := unknownRepoMutated
+			childOnBranchSwitch := onBranchSwitch
+			var childUnknownBranch bool
+			var childUnknownMutated bool
+			opaqueTouchedBranch := false
+			if w.childOpaqueGitContext {
+				childBranchHints = cloneBranchHints(sessionBranchHints)
+				childUnknownBranch = *unknownBranchTainted
+				childUnknownBranchPtr = &childUnknownBranch
+				childMutatedRepos = cloneBoolMap(mutatedRepos)
+				childUnknownMutated = *unknownRepoMutated
+				childUnknownMutatedPtr = &childUnknownMutated
+				childOnBranchSwitch = func(repoKey string, repoOK bool) {
+					opaqueTouchedBranch = true
+				}
+			}
 			childRes := evaluateCommandTokens(
 				w.childTokens,
 				w.childDir,
 				w.childIndex,
 				w.childGitDir,
 				w.childWorkTree,
-				sessionBranchHints,
-				unknownBranchTainted,
-				mutatedRepos,
-				unknownRepoMutated,
+				childBranchHints,
+				childUnknownBranchPtr,
+				childMutatedRepos,
+				childUnknownMutatedPtr,
 				repoKeyCache,
 				w.childEnv,
 				w.childIgnoreEnv,
@@ -6534,13 +7098,22 @@ func evaluateCommandTokens(
 				childDynUnknown,
 				childUnknownDir,
 				"",
-				onBranchSwitch,
+				childOnBranchSwitch,
 			)
 			if childRes.ForbiddenCmd != "" || childRes.Status == ParseUnsupported {
 				return childRes
 			}
-			if w.childOpaqueGitContext && childRes.Status == ParseOKGated {
-				return failUnsupported(DenialSyntaxOpaqueExec, "sudo alters account/home Git configuration context; failing closed on gated Git command")
+			if w.childOpaqueGitContext {
+				if childRes.Status == ParseOKGated {
+					return failUnsupported(DenialSyntaxOpaqueExec, "sudo alters account/home Git configuration context; failing closed on gated Git command")
+				}
+				taintIfOpaqueStateChanged(
+					opaqueTouchedBranch,
+					childUnknownBranch, *unknownBranchTainted,
+					childUnknownMutated, *unknownRepoMutated,
+					childBranchHints, sessionBranchHints,
+					childMutatedRepos, mutatedRepos,
+				)
 			}
 			return childRes
 		}
@@ -6560,6 +7133,13 @@ func evaluateCommandTokens(
 		mergedUnknownMutated := baseUnknownMutated
 		deletedFromBase := make(map[string]bool)
 		anyVariantBecameUnknown := false
+		opaqueTouchedBranch := false
+		vOnBranchSwitch := onBranchSwitch
+		if w.childOpaqueGitContext {
+			vOnBranchSwitch = func(repoKey string, repoOK bool) {
+				opaqueTouchedBranch = true
+			}
+		}
 
 		var combinedTargets []commitTarget
 		var firstUnsupported *ParseResult
@@ -6593,7 +7173,7 @@ func evaluateCommandTokens(
 				passInputRedir,
 				w.childCmdDelayed,
 				false,
-				onBranchSwitch,
+				vOnBranchSwitch,
 			)
 			if vRes.ForbiddenCmd != "" {
 				return vRes
@@ -6689,6 +7269,23 @@ func evaluateCommandTokens(
 			}
 		}
 
+		if w.childOpaqueGitContext {
+			if firstUnsupported != nil {
+				return *firstUnsupported
+			}
+			if len(combinedTargets) > 0 {
+				return failUnsupported(DenialSyntaxOpaqueExec, "sudo alters account/home Git configuration context; failing closed on gated Git command")
+			}
+			taintIfOpaqueStateChanged(
+				opaqueTouchedBranch,
+				mergedUnknownBranch, baseUnknownBranch,
+				mergedUnknownMutated, baseUnknownMutated,
+				mergedHints, baseHints,
+				mergedMutated, baseMutated,
+			)
+			return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
+		}
+
 		for k := range sessionBranchHints {
 			delete(sessionBranchHints, k)
 		}
@@ -6708,9 +7305,6 @@ func evaluateCommandTokens(
 			return *firstUnsupported
 		}
 		if len(combinedTargets) > 0 {
-			if w.childOpaqueGitContext {
-				return failUnsupported(DenialSyntaxOpaqueExec, "sudo alters account/home Git configuration context; failing closed on gated Git command")
-			}
 			return ParseResult{
 				Status:  ParseOKGated,
 				Dialect: dialect,

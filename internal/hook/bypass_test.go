@@ -4906,6 +4906,14 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 			t.Fatalf("F-003: set +o physical must restore logical cd to repoA (%q), got %+v", repoA, res)
 		}
 
+		// F-001: Conditional `false && set -P; cd linkToRepoBSub && cd ..` must fail closed (taint physical cd mode).
+		if dec := runBashPreTool(repoA, `false && set -P; cd linkToRepoBSub && cd .. && git push origin main`); dec != "deny" {
+			t.Fatalf("F-001: Bash(false && set -P; cd linkToRepoBSub && cd .. && git push) MUST DENY, got %s", dec)
+		}
+		if dec := runBashPreTool(repoA, `true || set -P && cd linkToRepoBSub && cd .. && git push origin main`); dec != "deny" {
+			t.Fatalf("F-001: Bash(true || set -P && cd linkToRepoBSub && cd .. && git push) MUST DENY, got %s", dec)
+		}
+
 		// Background list `set -P && true &` must NOT leak physical cd mode into later foreground `cd linkToRepoBSub && cd ..`!
 		if res := ParseCommandWithContext(`set -P && true & cd linkToRepoBSub && cd .. && git push origin main`, ParseContext{BaseDir: repoA, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].workDir != repoA {
 			t.Fatalf("F-001: background list set -P && true & must not leak into foreground cd, got %+v", res)
@@ -5245,6 +5253,81 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 		if dec := runBashPreTool(repoB, bgGitDirPush); dec != "deny" {
 			t.Fatalf("F-001: Bash(%q) from unreviewed repoB MUST DENY (background GIT_DIR must not leak), got %s", bgGitDirPush, dec)
 		}
+
+		// (f) Real POSIX shell brace groups, piped brace groups, short-circuit chains, and compound if blocks.
+		braceBgDenyProbe := fmt.Sprintf(`{ echo x >/dev/null; cd "%s"; } & git rev-parse --show-toplevel; wait`, filepath.ToSlash(repoA))
+		braceBgDenyPush := fmt.Sprintf(`{ echo x; cd "%s"; } & git push origin main`, filepath.ToSlash(repoA))
+		if got := runRealShellFrom(repoB, braceBgDenyProbe); got != canonRepoB {
+			t.Fatalf("F-001 real shell oracle: expected %q from repoB to stay in repoB (%s), got %s", braceBgDenyProbe, canonRepoB, got)
+		}
+		if dec := runBashPreTool(repoB, braceBgDenyPush); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) from unreviewed repoB MUST DENY, got %s", braceBgDenyPush, dec)
+		}
+
+		braceBgAllowProbe := fmt.Sprintf(`{ echo x >/dev/null; cd "%s"; } & git rev-parse --show-toplevel; wait`, filepath.ToSlash(repoB))
+		braceBgAllowPush := fmt.Sprintf(`{ echo x; cd "%s"; } & git push origin main`, filepath.ToSlash(repoB))
+		if got := runRealShellFrom(repoA, braceBgAllowProbe); got != canonRepoA {
+			t.Fatalf("F-001 real shell oracle: expected %q from repoA to stay in repoA (%s), got %s", braceBgAllowProbe, canonRepoA, got)
+		}
+		if dec := runBashPreTool(repoA, braceBgAllowPush); dec != "allow" {
+			t.Fatalf("F-001: Bash(%q) from reviewed repoA MUST ALLOW, got %s", braceBgAllowPush, dec)
+		}
+
+		braceBgTargetPush := fmt.Sprintf(`{ cd "%s"; git push origin main; } &`, filepath.ToSlash(repoB))
+		if dec := runBashPreTool(repoA, braceBgTargetPush); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) targeting unreviewed repoB inside brace group MUST DENY, got %s", braceBgTargetPush, dec)
+		}
+
+		bracePipeDenyProbe := fmt.Sprintf(`{ echo x; cd "%s"; } | cat >/dev/null; git rev-parse --show-toplevel`, filepath.ToSlash(repoA))
+		bracePipeDenyPush := fmt.Sprintf(`{ echo x; cd "%s"; } | cat; git push origin main`, filepath.ToSlash(repoA))
+		if got := runRealShellFrom(repoB, bracePipeDenyProbe); got != canonRepoB {
+			t.Fatalf("F-001 real shell oracle: expected %q from repoB to stay in repoB (%s), got %s", bracePipeDenyProbe, canonRepoB, got)
+		}
+		if dec := runBashPreTool(repoB, bracePipeDenyPush); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) from unreviewed repoB MUST DENY, got %s", bracePipeDenyPush, dec)
+		}
+
+		bracePipeAndKeepProbe := fmt.Sprintf(`cd "%s" && { echo x; cd "%s"; } | cat >/dev/null; git rev-parse --show-toplevel`, filepath.ToSlash(repoA), filepath.ToSlash(repoB))
+		bracePipeAndKeepPush := fmt.Sprintf(`cd "%s" && { echo x; cd "%s"; } | cat; git push origin main`, filepath.ToSlash(repoA), filepath.ToSlash(repoB))
+		if got := runRealShellFrom(repoB, bracePipeAndKeepProbe); got != canonRepoA {
+			t.Fatalf("F-001 real shell oracle: expected %q from repoB to stay in repoA (%s), got %s", bracePipeAndKeepProbe, canonRepoA, got)
+		}
+		if dec := runBashPreTool(repoB, bracePipeAndKeepPush); dec != "allow" {
+			t.Fatalf("F-001: Bash(%q) from repoB landing in reviewed repoA MUST ALLOW, got %s", bracePipeAndKeepPush, dec)
+		}
+
+		for _, tc := range []struct {
+			probe string
+			push  string
+		}{
+			{
+				fmt.Sprintf(`false && cd "%s" || git rev-parse --show-toplevel`, filepath.ToSlash(repoA)),
+				fmt.Sprintf(`false && cd "%s" || git push origin main`, filepath.ToSlash(repoA)),
+			},
+			{
+				fmt.Sprintf(`false && cd "%s" || git rev-parse --show-toplevel & wait`, filepath.ToSlash(repoA)),
+				fmt.Sprintf(`false && cd "%s" || git push origin main &`, filepath.ToSlash(repoA)),
+			},
+			{
+				fmt.Sprintf(`false && cd "%s"; git rev-parse --show-toplevel`, filepath.ToSlash(repoA)),
+				fmt.Sprintf(`false && cd "%s"; git push origin main`, filepath.ToSlash(repoA)),
+			},
+			{
+				fmt.Sprintf(`true || cd "%s" && git rev-parse --show-toplevel`, filepath.ToSlash(repoA)),
+				fmt.Sprintf(`true || cd "%s" && git push origin main`, filepath.ToSlash(repoA)),
+			},
+			{
+				fmt.Sprintf("if false; then\ncd \"%s\"\nfi; git rev-parse --show-toplevel", filepath.ToSlash(repoA)),
+				fmt.Sprintf("if false; then\ncd \"%s\"\nfi; git push origin main", filepath.ToSlash(repoA)),
+			},
+		} {
+			if got := runRealShellFrom(repoB, tc.probe); got != canonRepoB {
+				t.Fatalf("F-001 real shell oracle: expected %q from repoB to run in repoB (%s), got %s", tc.probe, canonRepoB, got)
+			}
+			if dec := runBashPreTool(repoB, tc.push); dec != "deny" {
+				t.Fatalf("F-001: Bash(%q) from unreviewed repoB MUST DENY, got %s", tc.push, dec)
+			}
+		}
 	})
 
 	t.Run("CrossOSPipelineLocalDirectoryState", func(t *testing.T) {
@@ -5377,6 +5460,38 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 			{repoB, `(git checkout -b feat &) && git commit -m "sneaky"`, "deny"},
 			{repoB, `git checkout -b feat && (git checkout main && git checkout -b feat &) && git commit -m "sneaky"`, "deny"},
 			{repoB, `sh -c "git checkout -b feat" & git commit -m "sneaky"`, "deny"},
+			// F-001: POSIX brace-group & compound-command isolation + short-circuit conditional cd/env tracking.
+			{repoB, fmt.Sprintf(`{ echo x; cd "%s"; } & git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoA, fmt.Sprintf(`{ echo x; cd "%s"; } & git push origin main`, filepath.ToSlash(repoB)), "allow"},
+			{repoA, fmt.Sprintf(`{ cd "%s"; git push origin main; } &`, filepath.ToSlash(repoB)), "deny"},
+			{repoB, fmt.Sprintf(`{ echo x; cd "%s"; } | cat; git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoA, fmt.Sprintf(`{ echo x; cd "%s"; } | cat; git push origin main`, filepath.ToSlash(repoB)), "allow"},
+			{repoB, fmt.Sprintf(`cd "%s" && { echo x; cd "%s"; } | cat; git push origin main`, filepath.ToSlash(repoA), filepath.ToSlash(repoB)), "allow"},
+			{repoB, fmt.Sprintf(`true | { echo x; cd "%s"; }; git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf(`{ cd "%s"; }; git push origin main`, filepath.ToSlash(repoA)), "allow"},
+			{repoB, fmt.Sprintf(`false && cd "%s" || git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf(`false && cd "%s" || git push origin main &`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf(`false && cd "%s"; git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf(`true || cd "%s" && git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf("if false; then\ncd \"%s\"\nfi; git push origin main", filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf(`if false; then cd "%s"; fi; git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf(`for d in "%s"; do cd "$d"; done; git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf(`case x in x) cd "%s" ;; esac; git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoA, fmt.Sprintf(`if false; then cd "%s"; fi & git push origin main`, filepath.ToSlash(repoB)), "allow"},
+			{repoA, fmt.Sprintf(`if false; then cd "%s"; fi | cat; git push origin main`, filepath.ToSlash(repoB)), "allow"},
+			{repoB, fmt.Sprintf(`false && export GIT_DIR="%s" || git push origin main`, filepath.ToSlash(filepath.Join(repoA, ".git"))), "deny"},
+			{repoB, fmt.Sprintf(`if false; then export GIT_DIR="%s"; fi; git push origin main`, filepath.ToSlash(filepath.Join(repoA, ".git"))), "deny"},
+			{repoB, fmt.Sprintf(`false && cd "%s"; cd .; git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, fmt.Sprintf(`false && cd "%s"; cd "%s"; git push origin main`, filepath.ToSlash(repoA), filepath.ToSlash(repoA)), "allow"},
+			{repoB, fmt.Sprintf(`if false; then pushd "%s"; fi; popd; git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoB, `if true; then git push origin main; fi`, "deny"},
+			{repoB, `for x in 1; do git push origin main; done`, "deny"},
+			{repoB, `case x in x) git push origin main ;; esac`, "deny"},
+			{repoA, fmt.Sprintf(`if false; then cd "%s"; else echo ok; fi & git push origin main`, filepath.ToSlash(repoB)), "allow"},
+			// Unbroken unconditional / && chains must still allow.
+			{repoB, fmt.Sprintf(`cd "%s" && git status; git push origin main`, filepath.ToSlash(repoA)), "allow"},
+			{repoA, fmt.Sprintf(`export GIT_DIR="%s" && git push origin main`, filepath.ToSlash(filepath.Join(repoA, ".git"))), "allow"},
+			{repoB, fmt.Sprintf(`export GIT_DIR="%s" && export GIT_WORK_TREE="%s" && git push origin main`, filepath.ToSlash(filepath.Join(repoA, ".git")), filepath.ToSlash(repoA)), "allow"},
 		} {
 			if dec := runBash(tc.cwd, tc.cmd); dec != tc.want {
 				t.Fatalf("F-001: Bash(%q) in %s want %s, got %s", tc.cmd, tc.cwd, tc.want, dec)
@@ -5884,9 +5999,14 @@ func TestAuditF002SudoWrapperOpaqueGitContext(t *testing.T) {
 	for _, cmdLine := range []string{
 		`sudo ls -la`,
 		`sudo git status`,
+		`sudo ls -la && git commit -m "ok"`,
 	} {
 		res := ParseCommand(cmdLine, repo)
-		if res.Status != ParseOKNonGated {
+		if cmdLine == `sudo ls -la && git commit -m "ok"` {
+			if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].branchHintDetached || res.Targets[0].mutatedBeforePush {
+				t.Fatalf("F-002: benign sudo + commit %q expected clean ParseOKGated, got %+v", cmdLine, res)
+			}
+		} else if res.Status != ParseOKNonGated {
 			t.Fatalf("F-002: benign ParseCommand(%q) expected ParseOKNonGated, got %+v", cmdLine, res)
 		}
 		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "allow" {
@@ -5894,6 +6014,46 @@ func TestAuditF002SudoWrapperOpaqueGitContext(t *testing.T) {
 		}
 		if code, errStr := runClaudeBash(cmdLine); code != 0 {
 			t.Fatalf("F-002: benign Claude RunPreTool(%q) expected allow, got code=%d err=%q", cmdLine, code, errStr)
+		}
+	}
+
+	// 4. Opaque sudo git ref mutation MUST taint later push even when repo has a valid PASS.
+	for _, cmdLine := range []string{
+		`sudo git reset --hard HEAD && git push origin main`,
+		`sudo sh -c "git reset --hard HEAD" && git push origin main`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("F-002: Antigravity RunPreTool(%q) expected deny after opaque mutation, got %s", cmdLine, raw)
+		}
+		if code, errStr := runClaudeBash(cmdLine); code != 2 {
+			t.Fatalf("F-002: Claude RunPreTool(%q) expected exit 2 deny after opaque mutation, got code=%d err=%q", cmdLine, code, errStr)
+		}
+	}
+
+	// 5. On an unreviewed repo on protected main WITHOUT a PASS (non-strict mode), opaque sudo checkout/switch
+	// MUST NOT grant a trusted feature-branch hint to a subsequent git commit.
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	unreviewedRepo := initTestRepo(t)
+	noPassSessDir := t.TempDir()
+	if dec, _, raw := runPreToolJSON(t, noPassSessDir, unreviewedRepo, `git checkout -b feat && git commit -m "wip"`); dec != "allow" {
+		t.Fatalf("F-002 baseline: direct feature branch checkout+commit on unreviewed repo in non-strict mode expected allow, got %s", raw)
+	}
+	for _, cmdLine := range []string{
+		`sudo git checkout -b feat && git commit -m "bypass"`,
+		`sudo -H git switch -c feat && git commit -m "bypass"`,
+		`sudo sh -c "git checkout -b feat" && git commit -m "bypass"`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, noPassSessDir, unreviewedRepo, cmdLine); dec != "deny" {
+			t.Fatalf("F-002: Antigravity RunPreTool(%q) without PASS MUST DENY, got %s", cmdLine, raw)
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"tool_name":  "Bash",
+			"cwd":        unreviewedRepo,
+			"tool_input": map[string]any{"command": cmdLine},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithFormat(bytes.NewReader(payload), &out, &errOut, noPassSessDir, PreToolFormatClaude); code != 2 {
+			t.Fatalf("F-002: Claude RunPreTool(%q) without PASS MUST DENY, got code=%d out=%q err=%q", cmdLine, code, out.String(), errOut.String())
 		}
 	}
 }
