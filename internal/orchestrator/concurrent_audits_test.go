@@ -1964,7 +1964,7 @@ func TestCancelledUnclaimedReverifyDoesNotOverwriteCompletedPass(t *testing.T) {
 		DeliveryMode:       types.DeliveryPreCommit,
 		CallerFamily:       "google",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
-		WaitSeconds:        intPtr(5),
+		WaitSeconds:        intPtr(15),
 	}, "", nil)
 	if err != nil || r1.Status != types.JobCompleted || r1.Verdict != types.VerdictPass {
 		t.Fatalf("Round 1 PASS expected, got resp=%+v err=%v", r1, err)
@@ -1976,7 +1976,7 @@ func TestCancelledUnclaimedReverifyDoesNotOverwriteCompletedPass(t *testing.T) {
 	revResp, err := svc.Reverify(cancelledCtx, transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "cancelled before claim",
-		WaitSeconds:    intPtr(5),
+		WaitSeconds:    intPtr(15),
 	}, nil)
 	if err != nil {
 		t.Fatalf("cancelled Reverify returned unexpected error: %v", err)

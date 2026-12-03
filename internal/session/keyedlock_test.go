@@ -404,3 +404,46 @@ func TestKeyedMutexHighWaterReclamation(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkKeyedMutex(b *testing.B) {
+	b.Run("UncontendedDistinctKeys", func(b *testing.B) {
+		km := NewKeyedMutex()
+		const keyPool = 8192
+		keys := make([]string, keyPool)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("bench-distinct-%04d", i)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			unlock := km.Lock(keys[i&(keyPool-1)])
+			unlock()
+		}
+		b.StopTimer()
+		if got := km.Len(); got != 0 {
+			b.Fatalf("Len() = %d after UncontendedDistinctKeys, want 0", got)
+		}
+	})
+
+	b.Run("ContendedSharedKeys", func(b *testing.B) {
+		km := NewKeyedMutex()
+		sharedKeys := []string{"shared-0", "shared-1", "shared-2", "shared-3"}
+		var seq atomic.Uint64
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := int(seq.Add(1) - 1)
+			for pb.Next() {
+				unlock := km.Lock(sharedKeys[idx&3])
+				idx++
+				unlock()
+			}
+		})
+		b.StopTimer()
+		if got := km.Len(); got != 0 {
+			b.Fatalf("Len() = %d after ContendedSharedKeys, want 0", got)
+		}
+	})
+}
