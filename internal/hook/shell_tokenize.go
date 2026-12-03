@@ -1591,11 +1591,33 @@ func tokenizeSegmentForDialectWithDepth(seg string, dialect ShellDialect, autoCo
 			elemStart = i
 		}
 		if (dialect == DialectPowerShell || autoCompat) && cur.Len() == 0 && !tokQuoted && (ch == '&' || ch == '.') {
+			atCallOpPos := len(tokens) == 0
+			if !atCallOpPos {
+				last := tokens[len(tokens)-1]
+				if !last.leadQuoted() && (last.val == "=" || last.val == "&" || last.val == "." || last.val == "!") {
+					atCallOpPos = true
+				} else {
+					allLeadingPrefix := true
+					for _, pt := range tokens {
+						if !pt.leadQuoted() && (pt.val == "!" || pt.val == "&" || pt.val == ".") {
+							continue
+						}
+						if !pt.leadQuoted() {
+							if eq := strings.IndexByte(pt.val, '='); eq > 0 && isEnvAssignKey(pt.val[:eq]) {
+								continue
+							}
+						}
+						allLeadingPrefix = false
+						break
+					}
+					atCallOpPos = allLeadingPrefix
+				}
+			}
 			var nxt byte
 			if i+1 < len(seg) {
 				nxt = seg[i+1]
 			}
-			splitCall := nxt == '"' || nxt == '\'' || nxt == '{' || nxt == '(' || nxt == '$'
+			splitCall := atCallOpPos && (nxt == '"' || nxt == '\'' || nxt == '{' || nxt == '(' || nxt == '$')
 			if !splitCall && ch == '&' && len(tokens) == 0 && nxt != 0 && nxt != ' ' && nxt != '\t' && nxt != '\n' && nxt != '\r' && nxt != '&' && nxt != '>' {
 				splitCall = true
 			}
@@ -2682,9 +2704,7 @@ func stripLeadingPOSIXFunctionHeader(s string) (rest string, bodyKind posixGroup
 	}
 	switch s[i] {
 	case '{':
-		if i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t' || s[i+1] == '\n' || s[i+1] == '\r' || s[i+1] == '(' || s[i+1] == '{' || s[i+1] == '!' {
-			return strings.TrimSpace(s[i+1:]), posixGroupBrace, true
-		}
+		return strings.TrimSpace(s[i+1:]), posixGroupBrace, true
 	case '(':
 		return strings.TrimSpace(s[i+1:]), posixGroupParen, true
 	}

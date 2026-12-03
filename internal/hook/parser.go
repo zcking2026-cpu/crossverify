@@ -599,11 +599,32 @@ func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
 	posixRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPOSIX, true)
 	psRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPowerShell, true)
 	hasCmd := hasCmdSensitiveSyntax(cmdLine)
-	var cmdRes ParseResult
 	if hasCmd {
-		cmdRes = parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true)
+		cmdRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true)
+		return reconcileAutoDialectResults(cmdLine, posixRes, psRes, true, cmdRes)
 	}
-	return reconcileAutoDialectResults(cmdLine, posixRes, psRes, hasCmd, cmdRes)
+	res := reconcileAutoDialectResults(cmdLine, posixRes, psRes, false, ParseResult{})
+	if res.ForbiddenCmd == "" && res.Status != ParseUnsupported && strings.ContainsRune(cmdLine, ';') {
+		// Guard against cmd.exe-only smuggling (e.g. `git -c foo.bar=1; push origin main`
+		// or `git commit -m wip && git -c foo=1; push origin main`, where cmd.exe passes `;`
+		// inside an argument instead of splitting commands).
+		cmdCheck := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true)
+		if cmdCheck.ForbiddenCmd != "" {
+			cmdCheck.Dialect = DialectAuto
+			return cmdCheck
+		}
+		if cmdCheck.Status == ParseOKGated {
+			if res.Status == ParseOKNonGated || len(cmdCheck.Targets) > len(res.Targets) {
+				return ParseResult{
+					Status:          ParseUnsupported,
+					Dialect:         DialectAuto,
+					UnsupportedCode: DenialSyntaxDialectAmbiguity,
+					UnsupportedErr:  "CrossVerify gate: cmd.exe dialect detects gated Git action hidden by cross-dialect syntax; failing closed.",
+				}
+			}
+		}
+	}
+	return res
 }
 
 func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect, autoCompat bool) ParseResult {
@@ -1995,9 +2016,12 @@ func evaluateCommandTokens(
 		segDynGitErr = initDynGitErr
 	}
 	if i >= len(tokens) {
-		// Bare call operator '&' or '.' with no command
-		if len(tokens) > 0 && !tokens[0].quoted && (tokens[0].val == "&" || tokens[0].val == ".") {
-			return failUnsupported(DenialUnsupportedSyntax, fmt.Sprintf("missing target after call operator %q", tokens[0].val))
+		// Bare call operator '&' or '.' with no command (including after leading '!' / env prefix)
+		if len(tokens) > 0 {
+			lastTok := tokens[len(tokens)-1]
+			if !lastTok.quoted && !lastTok.isBlock && !lastTok.isParenExpr && (lastTok.val == "&" || lastTok.val == ".") {
+				return failUnsupported(DenialUnsupportedSyntax, fmt.Sprintf("missing target after call operator %q", lastTok.val))
+			}
 		}
 		return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
 	}

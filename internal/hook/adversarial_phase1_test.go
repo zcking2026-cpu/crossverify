@@ -803,3 +803,75 @@ func TestPhase1Adversarial_P0_08_GitFlagsControlFlowEnvRedactionAudit2(t *testin
 		t.Fatalf("Audit2 deferred opaqueMutated: RunPreTool(%q) expected deny, got %s", preMutPush, raw)
 	}
 }
+
+func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
+	baseDir := t.TempDir()
+
+	// 1. Zsh spaceless function body `A(){git push origin main; }; A` / `A(){git push origin main}; A` must gate or fail closed across POSIX and Auto.
+	for _, d := range []ShellDialect{DialectPOSIX, DialectAuto} {
+		res := ParseCommandWithContext(`A(){git push origin main; }; A`, ParseContext{BaseDir: baseDir, HostDialect: d})
+		if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != string(DeliveryPush) {
+			t.Fatalf("dialect=%s A(){git push origin main; }; A expected gated push, got %+v", d, res)
+		}
+		resTight := ParseCommandWithContext(`A(){git push origin main}; A`, ParseContext{BaseDir: baseDir, HostDialect: d})
+		if resTight.Status != ParseOKGated && resTight.Status != ParseUnsupported {
+			t.Fatalf("dialect=%s A(){git push origin main}; A must gate or fail closed, got %+v", d, resTight)
+		}
+	}
+	if res := ParseCommandWithContext(`A(){}`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseOKNonGated {
+		t.Fatalf("empty function A(){} expected ParseOKNonGated, got %+v", res)
+	}
+
+	// 2. Non-command-position '.' must not split off dynamic git subcommand tokens (`git .$0`, `git ."$SUBCMD"`).
+	for _, cmdLine := range []string{`git .$0`, `git ."$SUBCMD"`, `git .$(echo push)`} {
+		for _, d := range []ShellDialect{DialectPOSIX, DialectPowerShell, DialectAuto} {
+			res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: baseDir, HostDialect: d})
+			if res.Status != ParseUnsupported && res.Status != ParseOKGated {
+				t.Fatalf("dialect=%s %q must fail closed or gate, got %+v", d, cmdLine, res)
+			}
+		}
+	}
+
+	// 3. cmd.exe semicolon smuggling (`git -c foo.bar=1; push origin main` & chained form) must fail closed under DialectAuto.
+	for _, cmdLine := range []string{
+		`git -c foo.bar=1; push origin main`,
+		`git -0; push`,
+		`git commit -m "wip" && git -c foo=1; push origin main`,
+	} {
+		res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto})
+		if res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxDialectAmbiguity {
+			t.Fatalf("cmd semicolon smuggling %q expected ParseUnsupported(DenialSyntaxDialectAmbiguity), got %+v", cmdLine, res)
+		}
+	}
+	// Benign POSIX/PowerShell semicolon-chained commands must remain cleanly ParseOKGated (no false ambiguity).
+	for _, benign := range []string{
+		`echo hi; git push origin main`,
+		`$env:FOO="1"; git push origin main`,
+		`git checkout feature; git push origin feature`,
+	} {
+		res := ParseCommandWithContext(benign, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto})
+		if res.Status != ParseOKGated {
+			t.Fatalf("benign semicolon command %q expected ParseOKGated, got %+v", benign, res)
+		}
+	}
+
+	// 4. PowerShell scriptblocks `{& }` / `{ git push }` after leading `!` must not be swallowed by scanLeadingEnvAndCallWithTokens.
+	for _, d := range []ShellDialect{DialectPowerShell, DialectAuto} {
+		resEmpty := ParseCommandWithContext(`!{& }`, ParseContext{BaseDir: baseDir, HostDialect: d})
+		if resEmpty.Status != ParseUnsupported {
+			t.Fatalf("dialect=%s !{& } expected ParseUnsupported, got %+v", d, resEmpty)
+		}
+		resPush := ParseCommandWithContext(`!{ git push origin main }`, ParseContext{BaseDir: baseDir, HostDialect: d})
+		if resPush.Status != ParseOKGated && resPush.Status != ParseUnsupported {
+			t.Fatalf("dialect=%s !{ git push origin main } must gate or fail closed, got %+v", d, resPush)
+		}
+	}
+
+	// 5. Intentional POSIX inline env prefix + PowerShell multi-segment assignment parity (`A=$0 0`, `$A=""&0`).
+	if res := ParseCommandWithContext(`A=$0 0`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseOKNonGated {
+		t.Fatalf("benign POSIX inline env A=$0 0 expected ParseOKNonGated, got %+v", res)
+	}
+	if res := ParseCommandWithContext(`$A=""&0`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseOKNonGated {
+		t.Fatalf("benign PS scalar assign $A=\"\"&0 expected ParseOKNonGated, got %+v", res)
+	}
+}

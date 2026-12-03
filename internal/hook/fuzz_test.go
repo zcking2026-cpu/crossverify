@@ -196,16 +196,38 @@ func FuzzParseCommand(f *testing.F) {
 			if posixRes.Status == ParseUnsupported && posixRes.UnsupportedCode != DenialSyntaxUnclosedQuote {
 				isIntentionalPSAssign := false
 				if posixRes.UnsupportedCode == DenialSyntaxDynamicExec && psRes.Status == ParseOKNonGated {
-					trimmedCmd := strings.TrimSpace(cmdLine)
-					toks, tCode, _ := tokenizeSegmentForDialect(trimmedCmd, DialectPowerShell, false)
-					if tCode == DenialNone {
-						rhsStr, isSafe, isAssign := isPowerShellScalarAssign(toks)
-						isIntentionalPSAssign = isAssign && (isSafe || (rhsStr != "" && strings.ContainsAny(rhsStr[:1], "&.$(@{")))
-					}
-					if !isIntentionalPSAssign {
-						if upds, ok := parseStandaloneEnvUpdatesForDialect(trimmedCmd, DialectPowerShell, false); ok && len(upds) > 0 {
-							isIntentionalPSAssign = true
+					psSegs, sCode, _ := splitSegmentsForDialectWithCompat(strings.TrimSpace(cmdLine), DialectPowerShell, false)
+					if sCode == DenialNone && len(psSegs) > 0 {
+						allAllowed := true
+						sawPSAssign := false
+						for _, seg := range psSegs {
+							sr := ParseCommandWithContext(seg.text, ParseContext{BaseDir: "/repo", HostDialect: DialectPOSIX})
+							if sr.Status == ParseOKNonGated {
+								continue
+							}
+							segOK := false
+							if sr.Status == ParseUnsupported && sr.UnsupportedCode == DenialSyntaxDynamicExec {
+								toks, tCode, _ := tokenizeSegmentForDialect(seg.text, DialectPowerShell, false)
+								if tCode == DenialNone {
+									rhsStr, isSafe, isAssign := isPowerShellScalarAssign(toks)
+									if isAssign && (isSafe || (rhsStr != "" && strings.ContainsAny(rhsStr[:1], "&.$(@{"))) {
+										segOK = true
+										sawPSAssign = true
+									}
+								}
+								if !segOK {
+									if upds, ok := parseStandaloneEnvUpdatesForDialect(seg.text, DialectPowerShell, false); ok && len(upds) > 0 {
+										segOK = true
+										sawPSAssign = true
+									}
+								}
+							}
+							if !segOK {
+								allAllowed = false
+								break
+							}
 						}
+						isIntentionalPSAssign = allAllowed && sawPSAssign
 					}
 				}
 				if !isIntentionalPSAssign {
@@ -215,18 +237,41 @@ func FuzzParseCommand(f *testing.F) {
 			if psRes.Status == ParseUnsupported && psRes.UnsupportedCode != DenialSyntaxUnclosedQuote {
 				isIntentionalPOSIX := false
 				if posixRes.Status == ParseOKNonGated {
-					trimmedCmd := strings.TrimSpace(cmdLine)
-					if upds, ok := parseStandaloneEnvUpdatesForDialect(trimmedCmd, DialectPOSIX, false); ok && len(upds) > 0 {
-						isIntentionalPOSIX = true
-					}
-					if !isIntentionalPOSIX && psRes.UnsupportedCode == DenialSyntaxDynamicExec {
-						psToks, pCode, _ := tokenizeSegmentForDialect(trimmedCmd, DialectPowerShell, false)
-						if pCode == DenialNone && len(psToks) >= 2 && !psToks[0].quoted &&
-							strings.HasSuffix(psToks[0].val, "()") && len(psToks[0].val) > 2 &&
-							len(psToks[0].cmdSubs) == 1 && psToks[0].cmdSubs[0].body == "" &&
-							(psToks[1].isBlock || psToks[1].isParenExpr) {
-							isIntentionalPOSIX = true
+					posixSegs, sCode, _ := splitSegmentsForDialectWithCompat(strings.TrimSpace(cmdLine), DialectPOSIX, false)
+					if sCode == DenialNone && len(posixSegs) > 0 {
+						allAllowed := true
+						sawPOSIXCompat := false
+						for _, seg := range posixSegs {
+							sr := ParseCommandWithContext(seg.text, ParseContext{BaseDir: "/repo", HostDialect: DialectPowerShell})
+							if sr.Status == ParseOKNonGated {
+								continue
+							}
+							segOK := false
+							if upds, ok := parseStandaloneEnvUpdatesForDialect(seg.text, DialectPOSIX, false); ok && len(upds) > 0 {
+								segOK = true
+								sawPOSIXCompat = true
+							}
+							if !segOK && (sr.Status == ParseUnsupported && (sr.UnsupportedCode == DenialSyntaxDynamicExec || sr.UnsupportedCode == DenialSyntaxUnclosedQuote)) {
+								if stripped, _, opened, closed, _, depthExc := stripPOSIXGroupDelimiters(seg.text, nil, 0, false); !depthExc && (len(opened) > 0 || len(closed) > 0) && strings.TrimSpace(stripped) != strings.TrimSpace(seg.text) {
+									if strings.TrimSpace(stripped) == "" || ParseCommandWithContext(stripped, ParseContext{BaseDir: "/repo", HostDialect: DialectPowerShell}).Status == ParseOKNonGated {
+										segOK = true
+										sawPOSIXCompat = true
+									}
+								}
+								psToks, pCode, _ := tokenizeSegmentForDialect(seg.text, DialectPowerShell, false)
+								if !segOK && pCode == DenialNone && len(psToks) >= 2 && !psToks[0].leadQuoted() && sr.UnsupportedCode == DenialSyntaxDynamicExec {
+									if eq := strings.IndexByte(psToks[0].val, '='); eq > 0 && isEnvAssignKey(psToks[0].val[:eq]) {
+										segOK = true
+										sawPOSIXCompat = true
+									}
+								}
+							}
+							if !segOK {
+								allAllowed = false
+								break
+							}
 						}
+						isIntentionalPOSIX = allAllowed && sawPOSIXCompat
 					}
 				}
 				if !isIntentionalPOSIX {

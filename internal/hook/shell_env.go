@@ -92,7 +92,7 @@ func scanLeadingEnvAndCallWithTokens(
 			i++
 			continue
 		}
-		if !tok.leadQuoted() {
+		if !tok.leadQuoted() && !tok.isBlock && !tok.isParenExpr {
 			if (dialect == DialectPowerShell || autoCompat) && (tok.val == "&" || (tok.val == "." && i+1 < len(tokens))) {
 				if tok.val == "." {
 					sawDotCall = true
@@ -107,7 +107,7 @@ func scanLeadingEnvAndCallWithTokens(
 				continue
 			}
 		}
-		if (dialect == DialectPOSIX || autoCompat) && !tok.leadQuoted() {
+		if (dialect == DialectPOSIX || autoCompat) && !tok.leadQuoted() && !tok.isBlock && !tok.isParenExpr {
 			if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
 				sawEnvOrCall = true
 				rawName := tok.val[:eq]
