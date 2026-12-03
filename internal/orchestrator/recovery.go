@@ -211,8 +211,6 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 	var snapshot *persistence.Session
 	var finalized bool
 	var finalizedAttemptID string
-	var sawSamePIDRunning bool
-	var failedAttemptID string
 	updated, txErr := rc.store.UpdateTx(auditID, func(sess *persistence.Session, tx *session.StoreTx) error {
 		shouldFinalize := false
 		if running && job != nil {
@@ -230,17 +228,9 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 			return errTxNoChange
 		}
 
-		if sess.Status == types.JobRunning && sess.OwnerPID == os.Getpid() {
-			sawSamePIDRunning = true
-		}
 		markerAttemptID := targetAttemptID
 		if markerAttemptID == "" && sess.ActiveAttempt != nil {
 			markerAttemptID = sess.ActiveAttempt.AttemptID
-		}
-		if sess.ActiveAttempt != nil {
-			failedAttemptID = sess.ActiveAttempt.AttemptID
-		} else {
-			failedAttemptID = targetAttemptID
 		}
 		if !nowLocalRunning || markerAttemptID != "" {
 			if err := tx.WriteCancelMarker(markerAttemptID); err != nil {
@@ -260,11 +250,8 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 		if errors.Is(txErr, errTxNoChange) && snapshot != nil {
 			return buildAuditResponse(snapshot), nil
 		}
-		if sawSamePIDRunning || targetAttemptID != "" {
-			if failedAttemptID == "" {
-				failedAttemptID = targetAttemptID
-			}
-			rc.jobs.RecordSaveErr(nil, auditID, failedAttemptID, txErr)
+		if running && job != nil && targetAttemptID != "" {
+			rc.jobs.RecordSaveErr(nil, auditID, targetAttemptID, txErr)
 		}
 		return nil, fmt.Errorf("cancel audit %s: %w", auditID, txErr)
 	}

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"crossverify/internal/gate"
 	"crossverify/internal/types"
 )
 
@@ -35,11 +36,11 @@ func TestV11ParserTolerantStringIDRefsAndConflictRejection(t *testing.T) {
 		t.Fatalf("expected dangling ID error for F-999, got: %v", err)
 	}
 
-	// 3. Conflicting duplicate nested finding object fails parsing.
+	// 3. Conflicting duplicate nested finding object passes through ParseRoundResult to Gate, which forces FAIL.
 	conflict := `{
   "verdict": "PASS",
-  "derived_invariants": [],
-  "stage1_plan_checks": [],
+  "derived_invariants": [{"id": "INV-1", "description": "safe", "source_ref": "inline:scope"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "inline:scope"}],
   "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
     {"id": "F-001", "stage": 2, "severity": "CRITICAL", "status": "OPEN", "location": "b.go:1", "evidence": "e", "counterexample_or_impact": "i"}
   ]},
@@ -48,24 +49,50 @@ func TestV11ParserTolerantStringIDRefsAndConflictRejection(t *testing.T) {
     {"id": "F-001", "stage": 2, "severity": "LOW", "status": "FIXED", "location": "a.go:1", "evidence": "e", "counterexample_or_impact": "i"}
   ]
 }`
-	if _, err := ParseRoundResult(conflict); err == nil || !strings.Contains(err.Error(), "conflicting duplicate") {
-		t.Fatalf("expected conflicting duplicate finding error, got: %v", err)
+	resConfNested, err := ParseRoundResult(conflict)
+	if err != nil {
+		t.Fatalf("expected conflicting duplicate nested object to pass through to Gate, got parse err: %v", err)
+	}
+	if len(resConfNested.Findings) != 2 {
+		t.Fatalf("expected 2 F-001 entries passed to Gate, got %+v", resConfNested.Findings)
+	}
+	gateNested := gate.EvaluateRound(gate.EvalInput{
+		AuditType:          types.AuditDesignOrPlan,
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		Result:             resConfNested,
+	})
+	if gateNested.Result.Verdict != types.VerdictFail {
+		t.Fatalf("expected Gate FAIL on conflicting duplicate nested finding, got %q notes=%v", gateNested.Result.Verdict, gateNested.GateNotes)
 	}
 
-	// 4. Duplicate top-level finding ID fails parsing.
+	// 4. Duplicate top-level finding ID passes through ParseRoundResult to Gate cleanly (both exact and conflicting).
 	dupTop := `{
   "verdict": "FAIL",
   "derived_invariants": [],
   "stage1_plan_checks": [],
-  "stage2_code_and_tests": {"commands_run": [], "requested_host_commands": []},
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": []},
   "stage3_security_invariants": {},
   "findings": [
     {"id": "F-001", "stage": 2, "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "evidence": "e", "counterexample_or_impact": "i"},
     {"id": "F-001", "stage": 2, "severity": "LOW", "status": "FIXED", "location": "a.go:1", "evidence": "e", "counterexample_or_impact": "i"}
   ]
 }`
-	if _, err := ParseRoundResult(dupTop); err == nil || !strings.Contains(err.Error(), "duplicate finding ID") {
-		t.Fatalf("expected duplicate top-level ID error, got: %v", err)
+	resDupTop, err := ParseRoundResult(dupTop)
+	if err != nil {
+		t.Fatalf("expected duplicate top-level finding ID to pass through ParseRoundResult to Gate, got: %v", err)
+	}
+	if len(resDupTop.Findings) != 2 {
+		t.Fatalf("expected both top-level findings preserved for Gate, got %+v", resDupTop.Findings)
+	}
+	gateDupTop := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resDupTop,
+	})
+	if gateDupTop.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(gateDupTop.GateNotes, "\n"), "conflicting duplicate finding ID") {
+		t.Fatalf("expected Gate FAIL with conflict note, got verdict=%q notes=%v", gateDupTop.Result.Verdict, gateDupTop.GateNotes)
 	}
 
 	// 5. Case-insensitive duplicate JSON object key fails parsing.
@@ -198,12 +225,37 @@ func TestV11CompactClosedLedgerAndOptionSelectionPromptParsing(t *testing.T) {
 		t.Fatalf("expected error for invalid feasibility MAYBE")
 	}
 
-	// 4. F-018: Duplicate finding where top-level location is empty and nested object has populated location MUST conflict!
-	emptyVsPop := `{
-  "verdict": "FAIL",
-  "derived_invariants": [],
+	// 3b. Duplicate OptionAssessment.OptionID passes through ParseRoundResult to Gate cleanly (while invalid feasibility/empty option_id still fail parsing).
+	dupOptJSON := `{
+  "verdict": "PASS",
+  "summary": "Duplicate option ID",
+  "derived_invariants": [{"id":"INV-1","description":"clean","source_ref":"inline:scope"}],
   "stage1_plan_checks": [],
-  "stage2_code_and_tests": {"commands_run": [], "requested_host_commands": [], "findings": [
+  "stage2_code_and_tests": {"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},
+  "stage3_security_invariants": {},
+  "option_evaluation": {
+    "recommended_option": "B",
+    "rationale": "B wins",
+    "options": [
+      {"option_id":"A","title":"Opt A","feasibility":"INFEASIBLE","pros":[],"cons":["breaks"],"dealbreakers":["breaks"],"codebase_evidence":["a.go:1"]},
+      {"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["fast"],"cons":[],"dealbreakers":[],"codebase_evidence":["a.go:1"]},
+      {"option_id":"B","title":"Opt B","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["b.go:2"]}
+    ]
+  },
+  "findings": []
+}`
+	parsedDupOpt, err := ParseRoundResult(dupOptJSON)
+	if err != nil || parsedDupOpt.OptionEvaluation == nil || len(parsedDupOpt.OptionEvaluation.Options) != 3 {
+		t.Fatalf("expected duplicate OptionID records passed through to Gate, got res=%+v err=%v", parsedDupOpt, err)
+	}
+
+	// 4. F-018: Duplicate finding where top-level location is empty and nested object has populated location
+	//    passes through ParseRoundResult so Gate catches the conflict and forces FAIL!
+	emptyVsPop := `{
+  "verdict": "PASS",
+  "derived_invariants": [{"id": "INV-1", "description": "ok", "source_ref": "inline:scope"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "inline:scope"}],
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
     {"id": "F-001", "stage": 2, "severity": "HIGH", "status": "OPEN", "location": "internal/auth.go:42", "evidence": "e", "counterexample_or_impact": "i"}
   ]},
   "stage3_security_invariants": {},
@@ -211,8 +263,21 @@ func TestV11CompactClosedLedgerAndOptionSelectionPromptParsing(t *testing.T) {
     {"id": "F-001", "stage": 2, "severity": "HIGH", "status": "OPEN", "location": "", "evidence": "e", "counterexample_or_impact": "i"}
   ]
 }`
-	if _, err := ParseRoundResult(emptyVsPop); err == nil {
-		t.Fatalf("empty top-level location vs populated nested location for same ID must be rejected as conflicting")
+	resEmptyVsPop, err := ParseRoundResult(emptyVsPop)
+	if err != nil {
+		t.Fatalf("expected emptyVsPop to pass through to Gate, got parse err: %v", err)
+	}
+	if len(resEmptyVsPop.Findings) != 2 {
+		t.Fatalf("expected both empty and populated location entries preserved for Gate, got %+v", resEmptyVsPop.Findings)
+	}
+	gateEmptyVsPop := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resEmptyVsPop,
+	})
+	if gateEmptyVsPop.Result.Verdict != types.VerdictFail {
+		t.Fatalf("expected Gate FAIL on conflicting empty vs populated location, got %q notes=%v", gateEmptyVsPop.Result.Verdict, gateEmptyVsPop.GateNotes)
 	}
 
 	// 5. F-021: Unicode simple case-folding duplicate key (long-s \u017f folds to ASCII 's' in encoding/json) MUST be rejected!
@@ -327,11 +392,11 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 	}
 
 	// F-022: Top-level finding omitting stage (0) that appears as full object in BOTH stage2 and stage3
-	// MUST be rejected as conflicting stage assignments; single nested stage MUST populate canonical Stage!
+	// passes through to Gate as conflicting stages (forcing FAIL); single nested stage populates canonical Stage!
 	conflictStageJSON := `{
-  "verdict": "FAIL",
-  "derived_invariants": [],
-  "stage1_plan_checks": [],
+  "verdict": "PASS",
+  "derived_invariants": [{"id": "INV-1", "description": "ok", "source_ref": "inline:scope"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "inline:scope"}],
   "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
     {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "evidence": "e", "counterexample_or_impact": "i"}
   ]},
@@ -342,8 +407,21 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
     {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "evidence": "e", "counterexample_or_impact": "i"}
   ]
 }`
-	if _, err := ParseRoundResult(conflictStageJSON); err == nil || !strings.Contains(err.Error(), "stage 2 vs 3") {
-		t.Fatalf("F-022: omitted top-level stage appearing as full objects in both stage2 and stage3 must fail with stage conflict, got err=%v", err)
+	resConflictStage, err := ParseRoundResult(conflictStageJSON)
+	if err != nil {
+		t.Fatalf("F-022: expected conflicting nested stages to pass through to Gate, got parse err: %v", err)
+	}
+	if len(resConflictStage.Findings) != 2 {
+		t.Fatalf("F-022: expected 2 F-001 entries (stage 2 and stage 3) passed to Gate, got %+v", resConflictStage.Findings)
+	}
+	gateConflictStage := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resConflictStage,
+	})
+	if gateConflictStage.Result.Verdict != types.VerdictFail {
+		t.Fatalf("F-022: expected Gate FAIL on conflicting nested stage 2 vs 3, got %q notes=%v", gateConflictStage.Result.Verdict, gateConflictStage.GateNotes)
 	}
 	singleInferredJSON := `{
   "verdict": "FAIL",

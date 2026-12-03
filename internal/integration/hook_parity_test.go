@@ -961,14 +961,51 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 			t.Fatalf("9d Store.CreateHumanOverride(Ref==\"\") expected rejection")
 		}
 		mustGit(t, e.repoDir, e.sessDir, nil, "checkout", "-q", "--detach", "HEAD")
-		t.Setenv("CROSSVERIFY_SESSIONS_DIR", e.sessDir)
-		for _, badCLI := range [][]string{
-			{"override", "--action", "push", "--reason", "9d", "--workspace", e.repoDir},
-			{"override", "--action", "push", "--reason", "9d", "--workspace", e.repoDir, "--ref", mainSHA},
+		for _, tc := range []struct {
+			name    string
+			args    []string
+			wantErr string
+		}{
+			{
+				name:    "detached_HEAD",
+				args:    []string{"override", "--action", "push", "--reason", "9d", "--workspace", e.repoDir},
+				wantErr: "cannot resolve detached HEAD",
+			},
+			{
+				name:    "raw_commit_SHA",
+				args:    []string{"override", "--action", "push", "--reason", "9d", "--workspace", e.repoDir, "--ref", mainSHA},
+				wantErr: "detached HEAD and raw commit SHAs are not permitted",
+			},
 		} {
-			var cOut, cErr bytes.Buffer
-			if code := cli.Run(context.Background(), badCLI, strings.NewReader(""), &cOut, &cErr); code == 0 {
-				t.Fatalf("9d CLI(%v) expected rejection", badCLI)
+			argsJSON, err := json.Marshal(tc.args)
+			if err != nil {
+				t.Fatalf("9d marshal args(%s): %v", tc.name, err)
+			}
+			env := sanitizedGitEnv(
+				e.sessDir,
+				"CROSSVERIFY_TEST_HELPER_OVERRIDE_TTY=1",
+				"CROSSVERIFY_TEST_AUTH_PATH="+e.authPath,
+				"CROSSVERIFY_TEST_ARGS_JSON="+string(argsJSON),
+			)
+			code, termOut, termErr := runInRealTerminal(
+				t,
+				e.testBin,
+				[]string{"-test.run=^TestHelperOverrideCreateRealTerminal$"},
+				e.repoDir,
+				env,
+				[]terminalStep{{WaitFor: "Enter human override passphrase: ", Input: "parity-passphrase-1"}},
+			)
+			if termErr != nil {
+				t.Fatalf("9d real-terminal CLI(%s) harness error: %v\noutput=%q", tc.name, termErr, termOut)
+			}
+			if code == 0 {
+				t.Fatalf("9d CLI(%s) expected nonzero exit, got 0\noutput=%q", tc.name, termOut)
+			}
+			if !strings.Contains(termOut, tc.wantErr) {
+				t.Fatalf("9d CLI(%s) expected output containing %q (after passing TTY + passphrase checks), got:\n%s", tc.name, tc.wantErr, termOut)
+			}
+			if strings.Contains(termOut, "parity-passphrase-1") {
+				t.Fatalf("9d CLI(%s) echoed passphrase in real terminal output: %q", tc.name, termOut)
 			}
 		}
 		legacyEmptyTok := "ovr_9d9d000011112222." + strings.Repeat("f", 64)
@@ -1442,14 +1479,40 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 			t.Fatalf("17 v2 push main expected allow, got %s (%s)", dec, reason)
 		}
 
-		// Rotate v1 override_auth.json -> ALL prior v1 & v2 tokens fail!
-		if err := session.RotateHumanOverrideAuth(e.authPath, "parity-passphrase-1", "parity-passphrase-rotated", now.Add(time.Minute)); err != nil {
+		// Rotate v1 override_auth.json -> ALL prior v1 & v2 tokens fail when replayed on the exact action & target that succeeded pre-rotation!
+		rotNow := now.Add(time.Minute)
+		if err := session.RotateHumanOverrideAuth(e.authPath, "parity-passphrase-1", "parity-passphrase-rotated", rotNow); err != nil {
 			t.Fatalf("RotateHumanOverrideAuth: %v", err)
 		}
-		for _, oldTok := range []string{v1CommitTok, v1PushTok, v2PushTok} {
-			if dec, _ := e.runPreTool(e.repoDir, fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin main`, oldTok)); dec != "deny" {
-				t.Fatalf("17 after rotate expected deny for old token %s", oldTok)
-			}
+		if dec, reason := e.runPreTool(e.repoDir, fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git commit -m "v1 ok"`, v1CommitTok)); dec != "deny" || !strings.Contains(reason, "fingerprint mismatch") {
+			t.Fatalf("17 after rotate PreTool(v1CommitTok commit) expected deny citing fingerprint mismatch, got dec=%s reason=%q", dec, reason)
+		}
+		if dec := e.auth.AuthorizeDelivery(hook.DeliveryRequest{
+			Action: hook.DeliveryCommit, WorkDir: e.repoDir, OverrideToken: v1CommitTok, Now: rotNow,
+		}); dec.Allowed || dec.Code != hook.DenialOverrideInvalid || !strings.Contains(dec.Reason, "fingerprint mismatch") {
+			t.Fatalf("17 after rotate Auth(v1CommitTok commit) expected DenialOverrideInvalid citing fingerprint mismatch, got %+v", dec)
+		}
+
+		if dec, reason := e.runPreTool(e.repoDir, fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat`, v1PushTok)); dec != "deny" || !strings.Contains(reason, "fingerprint mismatch") {
+			t.Fatalf("17 after rotate PreTool(v1PushTok push feat) expected deny citing fingerprint mismatch, got dec=%s reason=%q", dec, reason)
+		}
+		if dec := e.auth.AuthorizeDelivery(hook.DeliveryRequest{
+			Action: hook.DeliveryPush, WorkDir: e.repoDir,
+			TargetRefSpecs: []hook.TargetRefSpec{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: featSHA}},
+			OverrideToken:  v1PushTok, Now: rotNow,
+		}); dec.Allowed || dec.Code != hook.DenialOverrideInvalid || !strings.Contains(dec.Reason, "fingerprint mismatch") {
+			t.Fatalf("17 after rotate Auth(v1PushTok push feat) expected DenialOverrideInvalid citing fingerprint mismatch, got %+v", dec)
+		}
+
+		if dec, reason := e.runPreTool(e.repoDir, fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin main`, v2PushTok)); dec != "deny" || !strings.Contains(reason, "fingerprint mismatch") {
+			t.Fatalf("17 after rotate PreTool(v2PushTok push main) expected deny citing fingerprint mismatch, got dec=%s reason=%q", dec, reason)
+		}
+		if dec := e.auth.AuthorizeDelivery(hook.DeliveryRequest{
+			Action: hook.DeliveryPush, WorkDir: e.repoDir,
+			TargetRefSpecs: []hook.TargetRefSpec{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA}},
+			OverrideToken:  v2PushTok, Now: rotNow,
+		}); dec.Allowed || dec.Code != hook.DenialOverrideInvalid || !strings.Contains(dec.Reason, "fingerprint mismatch") {
+			t.Fatalf("17 after rotate Auth(v2PushTok push main) expected DenialOverrideInvalid citing fingerprint mismatch, got %+v", dec)
 		}
 		// Fresh v2 override after rotation against same v1 override_auth.json succeeds!
 		v2AfterRotTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
@@ -1464,4 +1527,20 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 			t.Fatalf("17 v2 push after rotate expected allow, got %s (%s)", dec, reason)
 		}
 	})
+}
+
+// TestHelperOverrideCreateRealTerminal runs cli.RunWithOverrideAuthPathForTest inside a
+// real PTY/ConPTY subprocess with an isolated test override_auth.json path.
+func TestHelperOverrideCreateRealTerminal(t *testing.T) {
+	if os.Getenv("CROSSVERIFY_TEST_HELPER_OVERRIDE_TTY") != "1" {
+		return
+	}
+	authPath := os.Getenv("CROSSVERIFY_TEST_AUTH_PATH")
+	rawArgs := os.Getenv("CROSSVERIFY_TEST_ARGS_JSON")
+	var args []string
+	if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid CROSSVERIFY_TEST_ARGS_JSON: %v\n", err)
+		os.Exit(2)
+	}
+	os.Exit(cli.RunWithOverrideAuthPathForTest(context.Background(), args, authPath, os.Stdin, os.Stdout, os.Stderr))
 }

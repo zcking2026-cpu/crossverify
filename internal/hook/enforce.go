@@ -5,9 +5,67 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
+
+func gitTargetOptionsCacheKey(opts GitTargetOptions) string {
+	var b strings.Builder
+	b.WriteString(encodeRepoKeyPart(opts.WorkDir))
+	b.WriteString(strconv.Itoa(len(opts.GitCSteps)))
+	b.WriteByte(':')
+	for _, step := range opts.GitCSteps {
+		b.WriteString(encodeRepoKeyPart(step))
+	}
+	b.WriteString(encodeRepoKeyPart(opts.GitDir))
+	b.WriteString(encodeRepoKeyPart(opts.WorkTree))
+	b.WriteString(encodeRepoKeyPart(opts.IndexFile))
+	b.WriteString(strconv.Itoa(len(opts.ConfigOverrides)))
+	b.WriteByte(':')
+	for _, ov := range opts.ConfigOverrides {
+		b.WriteString(encodeRepoKeyPart(ov))
+	}
+	if len(opts.ConfigEnvOverrides) > 0 {
+		keys := make([]string, 0, len(opts.ConfigEnvOverrides))
+		for k := range opts.ConfigEnvOverrides {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteString(strconv.Itoa(len(keys)))
+		b.WriteByte(':')
+		for _, k := range keys {
+			b.WriteString(encodeRepoKeyPart(k))
+			b.WriteString(encodeRepoKeyPart(opts.ConfigEnvOverrides[k]))
+		}
+	} else {
+		b.WriteString("0:")
+	}
+	if len(opts.ConfigEnvUnset) > 0 {
+		keys := make([]string, 0, len(opts.ConfigEnvUnset))
+		for k, v := range opts.ConfigEnvUnset {
+			if v {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		b.WriteString(strconv.Itoa(len(keys)))
+		b.WriteByte(':')
+		for _, k := range keys {
+			b.WriteString(encodeRepoKeyPart(k))
+		}
+	} else {
+		b.WriteString("0:")
+	}
+	if opts.ConfigEnvIgnoreProc {
+		b.WriteString("1:")
+	} else {
+		b.WriteString("0:")
+	}
+	b.WriteString(encodeRepoKeyPart(opts.ConfigEnvErr))
+	return b.String()
+}
 
 // isStrictCommitGateMode reports whether every-commit gating (on all branches, including feature/WIP
 // branches) is explicitly enabled via CROSSVERIFY_HOOK_MODE=strict or CROSSVERIFY_STRICT_COMMIT_GATE=1.
@@ -96,8 +154,9 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 	baseDir := extractWorkDir(&payload)
 	hostDialect := hostDialectFromToolName(extractToolName(&payload))
 	parseRes := ParseCommandWithContext(cmdLine, ParseContext{
-		BaseDir:     baseDir,
-		HostDialect: hostDialect,
+		BaseDir:         baseDir,
+		HostDialect:     hostDialect,
+		RepoKeyResolver: resolveRepoKeysAdapter,
 	})
 
 	// Unconditionally block agents from self-approving or self-overriding via `crossverify approve` / `crossverify override`
@@ -128,6 +187,7 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 	strictMode := isStrictCommitGateMode()
 	now := time.Now().UTC()
 	auth := NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath)
+	repoCtxCache := make(map[string]ResolvedGitTarget)
 
 	for _, tgt := range parseRes.Targets {
 		action := DeliveryAction(tgt.action)
@@ -137,7 +197,7 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 		if action == DeliveryCommit && tgt.configEnvErr != "" {
 			return reply(false, tgt.configEnvErr)
 		}
-		resolved := ResolveGitTarget(GitTargetOptions{
+		targetOpts := GitTargetOptions{
 			WorkDir:             tgt.workDir,
 			GitCSteps:           tgt.gitCSteps,
 			GitDir:              tgt.gitDir,
@@ -148,7 +208,18 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 			ConfigEnvUnset:      tgt.configEnvUnset,
 			ConfigEnvIgnoreProc: tgt.configEnvIgnoreProc,
 			ConfigEnvErr:        tgt.configEnvErr,
-		}, action, tgt.pushSpec, tgt.targetRefs, tgt.branchHint, tgt.branchHintCreated, tgt.branchHintDetached)
+		}
+		ctxKey := gitTargetOptionsCacheKey(targetOpts)
+		baseCtx, cached := repoCtxCache[ctxKey]
+		if !cached {
+			actionLabel := string(action)
+			if actionLabel == "" {
+				actionLabel = "delivery"
+			}
+			baseCtx = resolveRepoContext(targetOpts, actionLabel)
+			repoCtxCache[ctxKey] = baseCtx
+		}
+		resolved := resolveGitTargetWithContext(baseCtx, targetOpts, action, tgt.pushSpec, tgt.targetRefs, tgt.branchHint, tgt.branchHintCreated, tgt.branchHintDetached)
 
 		gated := false
 		switch action {

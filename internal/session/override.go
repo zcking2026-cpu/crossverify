@@ -458,26 +458,11 @@ func InitHumanOverrideAuth(authPath, passphrase string, now time.Time) error {
 		if err := checkOverrideAuthCreateTarget(authPath); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(authPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
+		if err := writeAtomicFileNoReplace(authPath, data); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				return fmt.Errorf("%w: override auth already initialized at %s (use --rotate to change passphrase)", os.ErrExist, authPath)
 			}
 			return fmt.Errorf("create override auth %s: %w", authPath, err)
-		}
-		if _, err := f.Write(data); err != nil {
-			_ = f.Close()
-			_ = os.Remove(authPath)
-			return fmt.Errorf("write override auth %s: %w", authPath, err)
-		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			_ = os.Remove(authPath)
-			return fmt.Errorf("sync override auth %s: %w", authPath, err)
-		}
-		if err := f.Close(); err != nil {
-			_ = os.Remove(authPath)
-			return fmt.Errorf("close override auth %s: %w", authPath, err)
 		}
 		return nil
 	})

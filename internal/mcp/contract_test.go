@@ -847,11 +847,14 @@ func TestMCPVerifyModelsRejectsMalformedArguments(t *testing.T) {
 			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_models","arguments":{}}}`,
 			// 3. Valid caller_family -> must succeed.
 			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"verify_models","arguments":{"caller_family":"google"}}}`,
-			// 4. Wrong-typed arguments (string, array, number, wrong field type) -> MUST return isError=true!
+			// 4. Wrong-typed / explicit-null arguments (string, array, number, null, wrong field type, null caller_family) -> MUST return isError=true!
 			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verify_models","arguments":"bad"}}`,
 			`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"verify_models","arguments":[1,2]}}`,
 			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"verify_models","arguments":123}}`,
 			`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"verify_models","arguments":{"caller_family":42}}}`,
+			`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"verify_models","arguments":null}}`,
+			`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"verify_models","arguments":{"caller_family":null}}}`,
+			`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"verify_models","arguments":{"Caller_Family":null}}}`,
 		}
 		for _, line := range rawCalls {
 			if err := h.writeLineErr(line); err != nil {
@@ -874,8 +877,8 @@ func TestMCPVerifyModelsRejectsMalformedArguments(t *testing.T) {
 	if werr := <-writeErrCh; werr != nil {
 		t.Fatalf("write error: %v", werr)
 	}
-	if len(byID) != 7 {
-		t.Fatalf("expected 7 responses, got %d", len(byID))
+	if len(byID) != 10 {
+		t.Fatalf("expected 10 responses, got %d", len(byID))
 	}
 
 	for _, okID := range []string{"1", "2", "3"} {
@@ -891,7 +894,7 @@ func TestMCPVerifyModelsRejectsMalformedArguments(t *testing.T) {
 		}
 	}
 
-	for _, badID := range []string{"4", "5", "6", "7"} {
+	for _, badID := range []string{"4", "5", "6", "7", "8", "9", "10"} {
 		res, _ := byID[badID].Raw["result"].(map[string]any)
 		isErr, _ := res["isError"].(bool)
 		txt := extractMCPText(t, byID[badID].Raw)

@@ -21,17 +21,6 @@ type ParseContext struct {
 	RepoKeyResolver func(dir string, opts GitTargetOptions) (repoKey string, commonKey string)
 }
 
-type repoKeysLookupFunc func(
-	segDir string,
-	gitCSteps []string,
-	rawGitDir, rawWorkTree string,
-	cache map[string]string,
-) (repoKey string, repoOK bool, mutKey string, mutOK bool)
-
-// defaultRepoKeyLookup is wired by git_context.go init() so L1 parser/grammar
-// files remain strictly decoupled from L2 Git execution helpers.
-var defaultRepoKeyLookup repoKeysLookupFunc
-
 func encodeRepoKeyPart(s string) string {
 	return strconv.Itoa(len(s)) + ":" + s
 }

@@ -10,10 +10,7 @@ import (
 	"syscall"
 )
 
-func atomicReplaceFile(src, dst string) error {
-	if err := os.Rename(src, dst); err != nil {
-		return err
-	}
+func syncParentDir(dst string) error {
 	dirPath := filepath.Dir(dst)
 	if dir, err := os.Open(dirPath); err == nil {
 		syncErr := dir.Sync()
@@ -29,4 +26,22 @@ func atomicReplaceFile(src, dst string) error {
 		}
 	}
 	return nil
+}
+
+func atomicReplaceFile(src, dst string) error {
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	return syncParentDir(dst)
+}
+
+func atomicCreateFileNoReplace(src, dst string) error {
+	if err := os.Link(src, dst); err != nil {
+		_ = os.Remove(src)
+		return err
+	}
+	if err := os.Remove(src); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncParentDir(dst)
 }

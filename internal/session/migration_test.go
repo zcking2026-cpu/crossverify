@@ -760,3 +760,111 @@ func TestMigrateLegacyPassBindingAnchoredToLastPassCompletedAt(t *testing.T) {
 			sess.PassBinding.BoundAt, passCompletedAt, bumpedUpdatedAt)
 	}
 }
+
+func TestMigrateLegacyMixedTimestampedAndUndatedPassHistoryWithholdsPassBinding(t *testing.T) {
+	expiredPassAt := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	freshUpdatedAt := time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
+
+	// 1. Mixed legacy PASS history: one expired timestamped PASS + one zero-CompletedAt PASS + fresh UpdatedAt.
+	// Must classify as passHistoryAmbiguous and WITHHOLD PassBinding (nil), NEVER falling back to fresh UpdatedAt!
+	for _, tc := range []struct {
+		name    string
+		history []map[string]any
+	}{
+		{
+			name: "timestamped_then_undated",
+			history: []map[string]any{
+				{"round_number": 1, "verdict": "PASS", "completed_at": expiredPassAt.Format(time.RFC3339)},
+				{"round_number": 2, "verdict": "PASS"},
+			},
+		},
+		{
+			name: "undated_then_timestamped",
+			history: []map[string]any{
+				{"round_number": 1, "verdict": "PASS"},
+				{"round_number": 2, "verdict": "PASS", "completed_at": expiredPassAt.Format(time.RFC3339)},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"audit_id":                       "aud_mixed_ambig_" + tc.name,
+				"schema_version":                 1,
+				"status":                         "completed",
+				"audit_type":                     "code_delivery",
+				"latest_verdict":                 "PASS",
+				"verified_head_sha":              "head_1",
+				"verified_file_hashes":           map[string]string{"main.go": "100644:cafe"},
+				"verified_file_hashes_tracked":   true,
+				"verified_deleted_files_tracked": true,
+				"history":                        tc.history,
+				"updated_at":                     freshUpdatedAt.Format(time.RFC3339),
+			})
+			sess, migrated, err := MigrateSessionRaw(raw)
+			if err != nil || !migrated {
+				t.Fatalf("MigrateSessionRaw failed: migrated=%v err=%v", migrated, err)
+			}
+			if sess.PassBinding != nil {
+				t.Fatalf("mixed timestamped + undated PASS history must withhold PassBinding (got %+v)", sess.PassBinding)
+			}
+		})
+	}
+
+	// 2. Mixed legacy PASS history WITH HumanApproval (ApprovedByTTY) -> still ambiguous, both nil.
+	approvedAt := expiredPassAt.Add(time.Hour)
+	rawMixedWithHA, _ := json.Marshal(map[string]any{
+		"audit_id":                       "aud_mixed_ambig_ha",
+		"schema_version":                 1,
+		"status":                         "completed",
+		"audit_type":                     "code_delivery",
+		"latest_verdict":                 "PASS",
+		"verified_head_sha":              "head_1",
+		"verified_file_hashes":           map[string]string{"main.go": "100644:cafe"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"human_approval": map[string]any{
+			"approved_at":      approvedAt.Format(time.RFC3339),
+			"reason":           "old override",
+			"approved_by_tty":  true,
+			"original_verdict": "FAIL",
+		},
+		"history": []map[string]any{
+			{"round_number": 1, "verdict": "PASS"},
+			{"round_number": 2, "verdict": "PASS", "completed_at": approvedAt.Add(time.Minute).Format(time.RFC3339)},
+		},
+		"updated_at": freshUpdatedAt.Format(time.RFC3339),
+	})
+	sessMixedHA, _, err := MigrateSessionRaw(rawMixedWithHA)
+	if err != nil {
+		t.Fatalf("MigrateSessionRaw mixed with HA: %v", err)
+	}
+	if sessMixedHA.PassBinding != nil || sessMixedHA.HumanApproval.Binding != nil {
+		t.Fatalf("mixed PASS history with HumanApproval must leave both bindings nil, got pass=%+v ha=%+v",
+			sessMixedHA.PassBinding, sessMixedHA.HumanApproval.Binding)
+	}
+
+	// 3. passHistoryAbsent (no VerdictPass entries in History, only FAIL) -> preserves legacy compatibility fallback anchored to UpdatedAt.
+	rawAbsentPass, _ := json.Marshal(map[string]any{
+		"audit_id":                       "aud_pass_absent_compat",
+		"schema_version":                 1,
+		"status":                         "completed",
+		"audit_type":                     "code_delivery",
+		"latest_verdict":                 "PASS",
+		"verified_head_sha":              "head_1",
+		"verified_file_hashes":           map[string]string{"main.go": "100644:cafe"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"history": []map[string]any{
+			{"round_number": 1, "verdict": "FAIL", "completed_at": expiredPassAt.Format(time.RFC3339)},
+		},
+		"updated_at": freshUpdatedAt.Format(time.RFC3339),
+	})
+	sessAbsent, _, err := MigrateSessionRaw(rawAbsentPass)
+	if err != nil {
+		t.Fatalf("MigrateSessionRaw absent PASS: %v", err)
+	}
+	if sessAbsent.PassBinding == nil || !sessAbsent.PassBinding.BoundAt.Equal(freshUpdatedAt) {
+		t.Fatalf("passHistoryAbsent compatibility fallback expected PassBinding anchored to UpdatedAt (%v), got %+v",
+			freshUpdatedAt, sessAbsent.PassBinding)
+	}
+}

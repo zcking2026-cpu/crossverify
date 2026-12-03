@@ -13,10 +13,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1525,6 +1529,7 @@ func TestPhase3CLICredentialRedaction(t *testing.T) {
 	clearOverrideInitEnv(t)
 	sessDir := t.TempDir()
 	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	t.Setenv("CROSSVERIFY_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
 	prevAuthHook := overrideAuthPathHook
 	overrideAuthPathHook = func() (string, error) { return authPath, nil }
@@ -1622,6 +1627,11 @@ func TestPhase3CLICredentialRedaction(t *testing.T) {
 			args: []string{"hook", "badmode_" + tok},
 			in:   "{}",
 		},
+		{
+			name: "trust_add_failed_with_token",
+			args: []string{"trust", "add", filepath.Join(t.TempDir(), "ws_"+tok)},
+			in:   "",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1639,21 +1649,57 @@ func TestPhase3CLICredentialRedaction(t *testing.T) {
 	}
 }
 
+func testAckFile() (*os.File, bool) {
+	raw := strings.TrimSpace(os.Getenv("CROSSVERIFY_TEST_ACK_FD"))
+	if raw == "" {
+		return nil, false
+	}
+	fd, err := strconv.Atoi(raw)
+	if err != nil || fd <= 2 {
+		return nil, false
+	}
+	return os.NewFile(uintptr(fd), "ack"), true
+}
+
 func TestHelperReadSecretPTY(t *testing.T) {
 	if os.Getenv("CROSSVERIFY_TEST_HELPER_READSECRET") != "1" {
 		return
 	}
 	mode := os.Getenv("CROSSVERIFY_TEST_HELPER_MODE")
-	if mode == "override_init" {
+	switch mode {
+	case "override_init":
 		authPath := os.Getenv("CROSSVERIFY_TEST_AUTH_PATH")
-		prevAuth := overrideAuthPathHook
-		overrideAuthPathHook = func() (string, error) { return authPath, nil }
-		defer func() { overrideAuthPathHook = prevAuth }()
-		code := Run(context.Background(), []string{"override", "init"}, os.Stdin, os.Stdout, os.Stderr)
+		code := RunWithOverrideAuthPathForTest(context.Background(), []string{"override", "init"}, authPath, os.Stdin, os.Stdout, os.Stderr)
 		fmt.Fprintf(os.Stdout, "OVERRIDE_INIT_DONE=%d\n", code)
 		// Wait for parent ACK before exiting so macOS/BSD does not revoke the
 		// controlling PTY slave before the parent inspects restored termios flags.
 		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		os.Exit(code)
+	case "ctrl_c_prompt":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		br := bufio.NewReader(os.Stdin)
+		_, err := readSecretLineCtx(ctx, "Passphrase: ", br, os.Stdin, os.Stdout)
+		if err == nil {
+			fmt.Fprintln(os.Stderr, "expected cancellation error, got nil")
+			os.Exit(3)
+		}
+		fmt.Fprintf(os.Stdout, "CANCELLED_RESTORED err=%v\n", err)
+		if ackFD, ok := testAckFile(); ok {
+			_, _ = bufio.NewReader(ackFD).ReadString('\n')
+			_ = ackFD.Close()
+		}
+		os.Exit(promptCancelExitCode(err))
+	case "ctrl_c_override_init":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		authPath := os.Getenv("CROSSVERIFY_TEST_AUTH_PATH")
+		code := RunWithOverrideAuthPathForTest(ctx, []string{"override", "init"}, authPath, os.Stdin, os.Stdout, os.Stderr)
+		fmt.Fprintf(os.Stdout, "OVERRIDE_INIT_CANCELLED_CODE=%d\n", code)
+		if ackFD, ok := testAckFile(); ok {
+			_, _ = bufio.NewReader(ackFD).ReadString('\n')
+			_ = ackFD.Close()
+		}
 		os.Exit(code)
 	}
 	br := bufio.NewReader(os.Stdin)
@@ -1945,6 +1991,226 @@ finally:
 			t.Fatalf("VerifyHumanOverridePassphrase after PTY init failed: %v", err)
 		}
 	})
+
+	t.Run("ctrl_c_cancels_prompt_and_restores_termios", func(t *testing.T) {
+		clearOverrideInitEnv(t)
+		const pyCtrlC = `
+import fcntl, os, pty, select, subprocess, sys, termios, time
+
+exe = sys.argv[1]
+master_fd, slave_fd = pty.openpty()
+ack_r, ack_w = os.pipe()
+ack_w_closed = False
+ack_r_closed = False
+try:
+    attrs = termios.tcgetattr(slave_fd)
+    attrs[3] |= termios.ECHO | termios.ISIG | termios.ICANON
+    if isinstance(attrs[6][termios.VINTR], bytes):
+        attrs[6][termios.VINTR] = b"\x03"
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    orig_lflag = termios.tcgetattr(slave_fd)[3]
+
+    def attach_ctty():
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    env = os.environ.copy()
+    env["CROSSVERIFY_TEST_ACK_FD"] = str(ack_r)
+    proc = subprocess.Popen(
+        [exe, "-test.run=^TestHelperReadSecretPTY$"],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        env=env,
+        start_new_session=True,
+        preexec_fn=attach_ctty,
+        close_fds=True,
+        pass_fds=(ack_r,),
+    )
+    os.close(ack_r)
+    ack_r_closed = True
+
+    out = bytearray()
+    deadline = time.monotonic() + 30.0
+
+    def wait_for(substr):
+        while time.monotonic() < deadline:
+            if substr in out:
+                return
+            r, _, _ = select.select([master_fd], [], [], 0.2)
+            if r:
+                try:
+                    c = os.read(master_fd, 4096)
+                except OSError:
+                    c = b""
+                if c:
+                    out.extend(c)
+            if proc.poll() is not None and substr not in out:
+                raise RuntimeError(f"child exited {proc.returncode} before {substr!r}; out={bytes(out)!r}")
+        raise RuntimeError(f"timeout waiting for {substr!r}; out={bytes(out)!r}")
+
+    wait_for(b"Passphrase: ")
+    cur_lflag = termios.tcgetattr(slave_fd)[3]
+    if (cur_lflag & termios.ECHO) != 0:
+        proc.kill()
+        raise RuntimeError(f"ECHO still enabled at prompt before Ctrl-C (lflag={cur_lflag:#x})")
+
+    # Send Ctrl-C WITHOUT a newline.
+    os.write(master_fd, b"\x03")
+
+    wait_for(b"CANCELLED_RESTORED")
+
+    # Inspect restored termios BEFORE sending ACK so macOS/BSD does not revoke ctty first.
+    after_lflag = termios.tcgetattr(slave_fd)[3]
+    if after_lflag != orig_lflag:
+        proc.kill()
+        raise RuntimeError(f"ECHO/lflag not restored after Ctrl-C: orig={orig_lflag:#x} after={after_lflag:#x}")
+
+    os.write(ack_w, b"ack\n")
+    os.close(ack_w)
+    ack_w_closed = True
+
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.2)
+        if r:
+            try:
+                c = os.read(master_fd, 4096)
+            except OSError:
+                c = b""
+            if c:
+                out.extend(c)
+        if proc.poll() is not None:
+            break
+
+    rc = proc.wait(timeout=5)
+    if rc == 0:
+        raise RuntimeError(f"expected non-zero exit after Ctrl-C, got 0; out={bytes(out)!r}")
+    if rc != 130:
+        raise RuntimeError(f"expected clean exit code 130 after Ctrl-C, got {rc}; out={bytes(out)!r}")
+finally:
+    if not ack_r_closed:
+        os.close(ack_r)
+    if not ack_w_closed:
+        os.close(ack_w)
+    os.close(slave_fd)
+    os.close(master_fd)
+    if "proc" in locals() and proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+`
+		cmd := exec.Command(python3, "-c", pyCtrlC, exe)
+		cmd.Env = append(os.Environ(),
+			"CROSSVERIFY_TEST_HELPER_READSECRET=1",
+			"CROSSVERIFY_TEST_HELPER_MODE=ctrl_c_prompt",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("PTY Ctrl-C prompt cancellation check failed: %v\noutput:\n%s", err, string(out))
+		}
+	})
+
+	t.Run("ctrl_c_cancels_override_init_and_restores_termios", func(t *testing.T) {
+		clearOverrideInitEnv(t)
+		authPath := filepath.Join(t.TempDir(), "override_auth.json")
+		const pyInitCtrlC = `
+import fcntl, os, pty, select, subprocess, sys, termios, time
+
+exe = sys.argv[1]
+master_fd, slave_fd = pty.openpty()
+ack_r, ack_w = os.pipe()
+ack_w_closed = False
+ack_r_closed = False
+try:
+    attrs = termios.tcgetattr(slave_fd)
+    attrs[3] |= termios.ECHO | termios.ISIG | termios.ICANON
+    if isinstance(attrs[6][termios.VINTR], bytes):
+        attrs[6][termios.VINTR] = b"\x03"
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    orig_lflag = termios.tcgetattr(slave_fd)[3]
+
+    def attach_ctty():
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    env = os.environ.copy()
+    env["CROSSVERIFY_TEST_ACK_FD"] = str(ack_r)
+    proc = subprocess.Popen(
+        [exe, "-test.run=^TestHelperReadSecretPTY$"],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        env=env,
+        start_new_session=True,
+        preexec_fn=attach_ctty,
+        close_fds=True,
+        pass_fds=(ack_r,),
+    )
+    os.close(ack_r)
+    ack_r_closed = True
+
+    out = bytearray()
+    deadline = time.monotonic() + 30.0
+
+    def wait_for(substr):
+        while time.monotonic() < deadline:
+            if substr in out:
+                return
+            r, _, _ = select.select([master_fd], [], [], 0.2)
+            if r:
+                try:
+                    c = os.read(master_fd, 4096)
+                except OSError:
+                    c = b""
+                if c:
+                    out.extend(c)
+            if proc.poll() is not None and substr not in out:
+                raise RuntimeError(f"child exited {proc.returncode} before {substr!r}; out={bytes(out)!r}")
+        raise RuntimeError(f"timeout waiting for {substr!r}; out={bytes(out)!r}")
+
+    wait_for(b"Enter new human override passphrase (min 8 chars): ")
+    cur_lflag = termios.tcgetattr(slave_fd)[3]
+    if (cur_lflag & termios.ECHO) != 0:
+        proc.kill()
+        raise RuntimeError(f"ECHO still enabled at override init prompt (lflag={cur_lflag:#x})")
+
+    os.write(master_fd, b"\x03")
+    wait_for(b"OVERRIDE_INIT_CANCELLED_CODE=")
+
+    after_lflag = termios.tcgetattr(slave_fd)[3]
+    if after_lflag != orig_lflag:
+        proc.kill()
+        raise RuntimeError(f"ECHO/lflag not restored after override init Ctrl-C: orig={orig_lflag:#x} after={after_lflag:#x}")
+
+    os.write(ack_w, b"ack\n")
+    os.close(ack_w)
+    ack_w_closed = True
+
+    rc = proc.wait(timeout=5)
+    if rc != 130:
+        raise RuntimeError(f"expected exit 130 from override init Ctrl-C, got {rc}; out={bytes(out)!r}")
+finally:
+    if not ack_r_closed:
+        os.close(ack_r)
+    if not ack_w_closed:
+        os.close(ack_w)
+    os.close(slave_fd)
+    os.close(master_fd)
+    if "proc" in locals() and proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+`
+		cmd := exec.Command(python3, "-c", pyInitCtrlC, exe)
+		cmd.Env = append(os.Environ(),
+			"CROSSVERIFY_TEST_HELPER_READSECRET=1",
+			"CROSSVERIFY_TEST_HELPER_MODE=ctrl_c_override_init",
+			"CROSSVERIFY_TEST_AUTH_PATH="+authPath,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("PTY Ctrl-C override init check failed: %v\noutput:\n%s", err, string(out))
+		}
+		if _, statErr := os.Stat(authPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("cancelled override init must not write %s (stat err=%v)", authPath, statErr)
+		}
+	})
 }
 
 func TestPhase3ReadSecretLineEchoControlAndNonTTY(t *testing.T) {
@@ -2016,5 +2282,368 @@ func TestPhase3ReadSecretLineEchoControlAndNonTTY(t *testing.T) {
 	}
 	if !restored {
 		t.Fatalf("restore() must run on read error")
+	}
+}
+
+func TestF001ReadSecretFailsClosedWhenEchoDisableFails(t *testing.T) {
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	for _, tc := range []struct {
+		name        string
+		disableEcho func(*os.File) (func(), bool)
+	}{
+		{
+			name: "disableEcho_returns_false",
+			disableEcho: func(*os.File) (func(), bool) {
+				return func() {}, false
+			},
+		},
+		{
+			name:        "disableEcho_is_nil",
+			disableEcho: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe: %v", err)
+			}
+			defer pr.Close()
+			const unread = "secret-must-not-be-read\n"
+			if _, err := pw.WriteString(unread); err != nil {
+				t.Fatalf("pw.WriteString: %v", err)
+			}
+			_ = pw.Close()
+
+			br := bufio.NewReader(pr)
+			var out bytes.Buffer
+			got, err := readSecretLineWithEcho("Passphrase: ", br, pr, &out, tc.disableEcho)
+			if err == nil {
+				t.Fatalf("expected error when echo disable fails on interactive *os.File, got val=%q err=nil", got)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("prompt MUST NOT be written to out when echo disable fails, got %q", out.String())
+			}
+			remaining, readErr := io.ReadAll(br)
+			if readErr != nil {
+				t.Fatalf("io.ReadAll(br): %v", readErr)
+			}
+			if string(remaining) != unread {
+				t.Fatalf("stdin MUST NOT be read when echo disable fails: got remaining %q, want %q", string(remaining), unread)
+			}
+		})
+	}
+
+	t.Run("non_os_file_reader_still_works_in_unit_tests", func(t *testing.T) {
+		var out bytes.Buffer
+		r := strings.NewReader("unit-test-secret\n")
+		got, err := readSecretLineWithEcho("Passphrase: ", bufio.NewReader(r), r, &out, func(*os.File) (func(), bool) {
+			t.Fatalf("disableEcho must not be called for non-*os.File reader")
+			return nil, false
+		})
+		if err != nil || got != "unit-test-secret" {
+			t.Fatalf("readSecretLineWithEcho(strings.Reader) = (%q, %v), want (%q, nil)", got, err, "unit-test-secret")
+		}
+	})
+}
+
+type syncEventWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	events  []string
+	watch   string
+	watchCh chan struct{}
+	watched bool
+}
+
+func (w *syncEventWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	w.events = append(w.events, "out:"+string(p))
+	if w.watch != "" && !w.watched && strings.Contains(w.buf.String(), w.watch) {
+		w.watched = true
+		if w.watchCh != nil {
+			close(w.watchCh)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *syncEventWriter) Record(event string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.events = append(w.events, event)
+}
+
+func (w *syncEventWriter) Events() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]string, len(w.events))
+	copy(out, w.events)
+	return out
+}
+
+func (w *syncEventWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestF002ReadSecretLineWithEchoCtxCancelsAndRestoresBeforeReturn(t *testing.T) {
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	t.Run("os_pipe_blocks_forever_cancel_restores_before_return", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		})
+
+		promptCh := make(chan struct{})
+		ew := &syncEventWriter{watch: "Passphrase: ", watchCh: promptCh}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		type res struct {
+			val string
+			err error
+		}
+		done := make(chan res, 1)
+		go func() {
+			v, e := readSecretLineWithEchoCtx(ctx, "Passphrase: ", bufio.NewReader(pr), pr, ew, func(f *os.File) (func(), bool) {
+				if f != pr {
+					return func() {}, false
+				}
+				ew.Record("disable")
+				return func() {
+					ew.Record("restore")
+				}, true
+			})
+			done <- res{val: v, err: e}
+		}()
+
+		select {
+		case <-promptCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for prompt to be written")
+		}
+
+		cancel()
+
+		var got res
+		select {
+		case got = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("readSecretLineWithEchoCtx did not return immediately on cancel()")
+		}
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got (%q, %v)", got.val, got.err)
+		}
+		events := ew.Events()
+		want := []string{"disable", "out:Passphrase: ", "restore", "out:\n"}
+		// Normalize CRLF if any platform prints \n directly
+		if len(events) != len(want) || events[0] != want[0] || events[1] != want[1] || events[2] != want[2] || !strings.HasPrefix(events[3], "out:") {
+			t.Fatalf("unexpected event order (restore MUST run before newline and before return): got %v, want %v", events, want)
+		}
+	})
+
+	t.Run("io_pipe_blocks_forever_cancel_returns_immediately", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		})
+
+		promptCh := make(chan struct{})
+		ew := &syncEventWriter{watch: "Passphrase: ", watchCh: promptCh}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := readSecretLineWithEchoCtx(ctx, "Passphrase: ", bufio.NewReader(pr), pr, ew, disableTerminalEcho)
+			done <- err
+		}()
+
+		select {
+		case <-promptCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for prompt on io.Pipe")
+		}
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("readSecretLineWithEchoCtx on blocking io.Pipe did not return immediately on cancel()")
+		}
+	})
+
+	t.Run("cli_commands_cancel_immediately_without_newline", func(t *testing.T) {
+		clearOverrideInitEnv(t)
+		sessDir := t.TempDir()
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+		authDir := t.TempDir()
+		initAuthPath := filepath.Join(authDir, "init_override_auth.json")
+		createAuthPath := filepath.Join(authDir, "create_override_auth.json")
+		if err := session.InitHumanOverrideAuth(createAuthPath, "valid-passphrase-1", time.Now().UTC()); err != nil {
+			t.Fatalf("InitHumanOverrideAuth: %v", err)
+		}
+
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		const auditID = "aud_f002_cancel"
+		if err := store.Save(&persistence.Session{
+			AuditID:       auditID,
+			Status:        types.JobCompleted,
+			AuditType:     types.AuditCodeDelivery,
+			WorkspacePath: t.TempDir(),
+			LatestVerdict: types.VerdictEscalate,
+			UpdatedAt:     time.Now().UTC(),
+			Reviewers:     map[string]*persistence.ReviewerState{},
+		}); err != nil {
+			t.Fatalf("store.Save: %v", err)
+		}
+
+		cases := []struct {
+			name       string
+			args       []string
+			authPath   string
+			waitPrompt string
+		}{
+			{
+				name:       "override_init",
+				args:       []string{"override", "init"},
+				authPath:   initAuthPath,
+				waitPrompt: "Enter new human override passphrase",
+			},
+			{
+				name:       "override_create",
+				args:       []string{"override", "--action", "commit", "--reason", "cancel test"},
+				authPath:   createAuthPath,
+				waitPrompt: "Enter human override passphrase:",
+			},
+			{
+				name:       "approve",
+				args:       []string{"approve", "--id", auditID, "--reason", "cancel test"},
+				authPath:   createAuthPath,
+				waitPrompt: `Type "APPROVE"`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name+"_pre_cancelled", func(t *testing.T) {
+				pr, pw := io.Pipe()
+				t.Cleanup(func() { _ = pw.Close(); _ = pr.Close() })
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				var out, errOut bytes.Buffer
+				done := make(chan int, 1)
+				go func() {
+					done <- RunWithOverrideAuthPathForTest(ctx, tc.args, tc.authPath, pr, &out, &errOut)
+				}()
+				select {
+				case code := <-done:
+					if code != 130 {
+						t.Fatalf("expected exit 130 on pre-cancelled %s, got %d (out=%q err=%q)", tc.name, code, out.String(), errOut.String())
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s hung on pre-cancelled context without newline", tc.name)
+				}
+				if errOut.Len() == 0 {
+					t.Fatalf("expected redacted cancellation error on stderr for %s", tc.name)
+				}
+			})
+
+			t.Run(tc.name+"_cancelled_mid_prompt", func(t *testing.T) {
+				pr, pw := io.Pipe()
+				t.Cleanup(func() { _ = pw.Close(); _ = pr.Close() })
+				promptCh := make(chan struct{})
+				ew := &syncEventWriter{watch: tc.waitPrompt, watchCh: promptCh}
+				var errOut bytes.Buffer
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				done := make(chan int, 1)
+				go func() {
+					done <- RunWithOverrideAuthPathForTest(ctx, tc.args, tc.authPath, pr, ew, &errOut)
+				}()
+				select {
+				case <-promptCh:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for prompt %q in %s (out=%q err=%q)", tc.waitPrompt, tc.name, ew.String(), errOut.String())
+				}
+				cancel()
+				select {
+				case code := <-done:
+					if code != 130 {
+						t.Fatalf("expected exit 130 on mid-prompt cancel for %s, got %d (out=%q err=%q)", tc.name, code, ew.String(), errOut.String())
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s did not return immediately when cancelled mid-prompt", tc.name)
+				}
+				if errOut.Len() == 0 {
+					t.Fatalf("expected cancellation error on stderr for %s", tc.name)
+				}
+			})
+		}
+
+		if _, statErr := os.Stat(initAuthPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("cancelled override init must not write auth file (stat err=%v)", statErr)
+		}
+		reloaded, lerr := store.Load(auditID)
+		if lerr != nil || reloaded.HumanApproval != nil {
+			t.Fatalf("cancelled approve must not record HumanApproval, got err=%v approval=%+v", lerr, reloaded.HumanApproval)
+		}
+	})
+}
+
+func TestRunWithOverrideAuthPathForTestRestoresHook(t *testing.T) {
+	clearOverrideInitEnv(t)
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	sentinelPath := filepath.Join(t.TempDir(), "sentinel_override_auth.json")
+	prevAuth := overrideAuthPathHook
+	overrideAuthPathHook = func() (string, error) { return sentinelPath, nil }
+	t.Cleanup(func() { overrideAuthPathHook = prevAuth })
+
+	isolatedAuthPath := filepath.Join(t.TempDir(), "isolated_override_auth.json")
+	var out, errOut bytes.Buffer
+	code := RunWithOverrideAuthPathForTest(
+		context.Background(),
+		[]string{"override", "init"},
+		isolatedAuthPath,
+		strings.NewReader("isolated-pass-1\nisolated-pass-1\n"),
+		&out,
+		&errOut,
+	)
+	if code != 0 {
+		t.Fatalf("RunWithOverrideAuthPathForTest failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if _, err := os.Stat(isolatedAuthPath); err != nil {
+		t.Fatalf("expected isolated auth file created at %s: %v", isolatedAuthPath, err)
+	}
+	if _, err := os.Stat(sentinelPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected sentinel auth file untouched, stat err=%v", err)
+	}
+	gotAfter, err := resolveOverrideAuthPath()
+	if err != nil || gotAfter != sentinelPath {
+		t.Fatalf("overrideAuthPathHook was not restored after RunWithOverrideAuthPathForTest: got (%q, %v), want %q", gotAfter, err, sentinelPath)
 	}
 }

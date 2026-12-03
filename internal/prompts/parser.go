@@ -329,7 +329,8 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 		return nil, fmt.Errorf("invalid verdict %q", res.Verdict)
 	}
 
-	// Process top-level findings first, rejecting duplicate explicit IDs.
+	// Process top-level findings first; duplicate explicit IDs pass through to Gate for
+	// deterministic exact-collapse or conflict rejection rather than failing parsing.
 	byID := map[string]types.Finding{}
 	idxByID := map[string]int{}
 	topExplicitIDs := map[string]bool{}
@@ -338,11 +339,10 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 			return nil, err
 		}
 		if f.ID != "" {
-			if _, dup := byID[f.ID]; dup {
-				return nil, fmt.Errorf("duplicate finding ID %q in top-level findings[]", f.ID)
+			if _, exists := byID[f.ID]; !exists {
+				byID[f.ID] = f
+				idxByID[f.ID] = len(res.Findings)
 			}
-			byID[f.ID] = f
-			idxByID[f.ID] = len(res.Findings)
 			topExplicitIDs[f.ID] = true
 		}
 		res.Findings = append(res.Findings, f)
@@ -350,7 +350,8 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 
 	// Tolerant decoding for legacy/model-nested stage2.findings and stage3.findings:
 	// accept either string ID cross-references (validated against top-level findings)
-	// or full Finding objects (merged if new, rejected on material field conflict).
+	// or full Finding objects (inferring omitted stage on exact match, otherwise appending
+	// so Gate handles exact collapse and conflict detection).
 	type stageRef struct {
 		stage int
 		id    string
@@ -386,18 +387,21 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 				}
 				if f.ID != "" {
 					if existing, exists := byID[f.ID]; exists {
-						if diff := findingsConflict(existing, f); diff != "" {
-							return fmt.Errorf("conflicting duplicate finding %q between top-level findings and stage%d (%s)", f.ID, stage, diff)
-						}
-						// F-022: Persist inferred stage onto canonical entry when top-level omitted stage (0)
-						// so a conflicting second nested stage assignment is rejected rather than ignored.
-						if existing.Stage == 0 && f.Stage != 0 {
-							existing.Stage = f.Stage
-							byID[f.ID] = existing
-							if canonIdx, ok := idxByID[f.ID]; ok {
-								res.Findings[canonIdx].Stage = f.Stage
+						if findingsConflict(existing, f) == "" {
+							// F-022: Persist inferred stage onto canonical entry when top-level omitted stage (0)
+							// so a conflicting second nested stage assignment is passed to Gate rather than collapsed.
+							if existing.Stage == 0 && f.Stage != 0 {
+								existing.Stage = f.Stage
+								byID[f.ID] = existing
+								if canonIdx, ok := idxByID[f.ID]; ok {
+									res.Findings[canonIdx].Stage = f.Stage
+								}
+							}
+							if f == existing {
+								continue
 							}
 						}
+						res.Findings = append(res.Findings, f)
 						continue
 					}
 					byID[f.ID] = f
@@ -431,15 +435,6 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 				}
 			}
 		}
-	}
-
-	// Final uniqueness verification across normalized ledger.
-	finalSeen := map[string]bool{}
-	for _, f := range res.Findings {
-		if finalSeen[f.ID] {
-			return nil, fmt.Errorf("duplicate normalized finding ID %q", f.ID)
-		}
-		finalSeen[f.ID] = true
 	}
 
 	// Verify every nested string ID reference resolves strictly to an explicitly submitted top-level finding
@@ -486,7 +481,6 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 		if oe.Options == nil {
 			oe.Options = []types.OptionAssessment{}
 		}
-		seenOpt := map[string]bool{}
 		for i := range oe.Options {
 			opt := &oe.Options[i]
 			opt.OptionID = strings.TrimSpace(opt.OptionID)
@@ -495,10 +489,6 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 			if opt.OptionID == "" {
 				return nil, fmt.Errorf("option_evaluation.options[%d] has empty option_id", i)
 			}
-			if seenOpt[opt.OptionID] {
-				return nil, fmt.Errorf("duplicate option_id %q in option_evaluation.options", opt.OptionID)
-			}
-			seenOpt[opt.OptionID] = true
 			switch opt.Feasibility {
 			case "VIABLE", "RISKY", "INFEASIBLE":
 			default:

@@ -322,6 +322,126 @@ func TestSingleResolveRepoContextPerHookInvocation(t *testing.T) {
 	})
 }
 
+func TestSingleResolveRepoContextAcrossMultipleTargets(t *testing.T) {
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat")
+	if err := os.WriteFile(filepath.Join(repo, "feat.go"), []byte("package app\nfunc MultiTarget() {}\n"), 0o600); err != nil {
+		t.Fatalf("write feat.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "feat.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "feat base")
+
+	// Prepare another repo to verify distinct GitTargetOptions still resolve independently.
+	otherRepo := initTestRepo(t)
+
+	sessDir := t.TempDir()
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := session.InitHumanOverrideAuth(authPath, "test-multi-target-secret", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	normRepo, err := config.NormalizeWorkspacePath(repo)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(repo): %v", err)
+	}
+	rawGD := resolveGitDirWithOptions(repo, sandbox.GitRunOptions{})
+	normGD, err := config.NormalizeWorkspacePath(rawGD)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(gd): %v", err)
+	}
+	featSHA := strings.TrimSpace(runGitTestCmd(t, repo, nil, "rev-parse", "feat^{commit}"))
+	featTree := strings.TrimSpace(runGitTestCmd(t, repo, nil, "rev-parse", "feat^{tree}"))
+	pushOvrTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
+		WorkspacePath:       normRepo,
+		GitDir:              normGD,
+		Action:              "push",
+		Reason:              "multi target push",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+			{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride: %v", err)
+	}
+
+	counts := map[string]int{}
+	prevGuard := gitExecGuardHook
+	gitExecGuardHook = func(op string) {
+		counts[op]++
+	}
+	t.Cleanup(func() {
+		gitExecGuardHook = prevGuard
+	})
+
+	runMulti := func(cmdLine string) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithOverrideAuth(bytes.NewReader(payload), &out, &errOut, sessDir, authPath); code != 0 {
+			t.Fatalf("RunPreToolWithOverrideAuth(%q) exit %d: out=%q err=%q", cmdLine, code, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+
+	// 1. Two commits on feature branch (both resolve non-gated in non-strict mode, reaching ResolveGitTarget twice)
+	// must execute resolveRepoContext only ONCE.
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	clear(counts)
+	if out := runMulti(`git commit -m "first" && git commit -m "second"`); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("two feature commits expected allow, got %s", out)
+	}
+	if counts["resolveGitRootWithOptions"] != 1 || counts["currentGitBranchWithOptions"] != 1 {
+		t.Fatalf("F-006 two commits in same repo: expected resolveRepoContext count=1, got counts=%v", counts)
+	}
+
+	// 2. Push followed by feature commit in the same repo must execute resolveRepoContext only ONCE,
+	// while still populating Push TargetRefSpecs independently and allowing with override token.
+	clear(counts)
+	if out := runMulti(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat && git commit -m "after push"`, pushOvrTok)); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("push + feature commit expected allow, got %s", out)
+	}
+	if counts["resolveGitRootWithOptions"] != 1 || counts["currentGitBranchWithOptions"] != 1 {
+		t.Fatalf("F-006 push + commit in same repo: expected resolveRepoContext count=1, got counts=%v", counts)
+	}
+
+	// 3. Branch-hint isolation across identical GitTargetOptions:
+	// First target (commit on feat -> allowed) + `git checkout main` + second target (commit on main -> denied).
+	// Cached base Branch ("feat") must NOT be overwritten by target 1 or leak across targets!
+	clear(counts)
+	if out := runMulti(`git commit -m "on feat" && git checkout main && git commit -m "on main"`); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("commit on feat then checkout main then commit on main expected deny, got %s", out)
+	}
+	if counts["resolveGitRootWithOptions"] != 1 || counts["currentGitBranchWithOptions"] != 1 {
+		t.Fatalf("F-006 commit + checkout + commit in same repo: expected resolveRepoContext count=1, got counts=%v", counts)
+	}
+
+	// 4. Distinct GitTargetOptions (`-C otherRepo`) must NOT reuse repo's cached context.
+	clear(counts)
+	if out := runMulti(fmt.Sprintf(`git commit -m "in repo" && git -C "%s" commit -m "in otherRepo"`, filepath.ToSlash(otherRepo))); !strings.Contains(out, `"decision":"deny"`) {
+		t.Fatalf("distinct repo -C commit on main expected deny, got %s", out)
+	}
+	if counts["resolveGitRootWithOptions"] != 2 || counts["currentGitBranchWithOptions"] != 2 {
+		t.Fatalf("F-006 distinct GitTargetOptions expected resolveRepoContext count=2, got counts=%v", counts)
+	}
+}
+
 func TestGuardGitExecCoverage(t *testing.T) {
 	repo := initTestRepo(t)
 	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// modified\n"), 0o600); err != nil {
@@ -473,6 +593,39 @@ func TestParseContextRepoKeyResolver(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("expected cached RepoKeyResolver to be called once for identical repo context, got %d", calls)
+	}
+}
+
+func TestParseCommandDefaultZeroGitSubprocess(t *testing.T) {
+	repoA := initTestRepo(t)
+	repoB := initTestRepo(t)
+	dir := t.TempDir()
+
+	prevGuard := gitExecGuardHook
+	gitExecGuardHook = func(op string) {
+		t.Fatalf("F-003: default ParseCommand/ParseCommandWithContext must not spawn git subprocesses (%s)", op)
+	}
+	t.Cleanup(func() {
+		gitExecGuardHook = prevGuard
+	})
+
+	cmd := fmt.Sprintf(`git -C "%s" checkout main && git -C "%s" push origin main`, filepath.ToSlash(repoA), filepath.ToSlash(repoA))
+	res := ParseCommand(cmd, dir)
+	if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+		t.Fatalf("F-003: default ParseCommand(%q) expected ParseOKGated push, got %+v", cmd, res)
+	}
+	if !res.Targets[0].mutatedBeforePush {
+		t.Fatalf("F-003: expected lexical repo key matching to set mutatedBeforePush=true, got %+v", res.Targets[0])
+	}
+
+	// Lexical branch tracking within same repo works without spawning git, and stays isolated across -C repos.
+	resSame := ParseCommand(`git checkout feat && git commit -m ok`, repoA)
+	if resSame.Status != ParseOKGated || len(resSame.Targets) != 1 || resSame.Targets[0].branchHint != "feat" || resSame.Targets[0].branchHintDetached {
+		t.Fatalf("F-003: expected lexical branchHint=feat without git subprocess, got %+v", resSame.Targets)
+	}
+	resCross := ParseCommand(fmt.Sprintf(`git -C "%s" checkout feat && git -C "%s" commit -m ok`, filepath.ToSlash(repoA), filepath.ToSlash(repoB)), dir)
+	if resCross.Status != ParseOKGated || len(resCross.Targets) != 1 || resCross.Targets[0].branchHint != "" {
+		t.Fatalf("F-003: expected lexical -C repo isolation (no branchHint leak from repoA to repoB), got %+v", resCross.Targets)
 	}
 }
 
@@ -759,6 +912,21 @@ func TestHookInternalLayeringAndGuardInvariants(t *testing.T) {
 	for _, edge := range forbiddenEdges {
 		if deps[edge[0]][edge[1]] {
 			t.Errorf("forbidden upward/cross-layer dependency %s -> %s still exists", edge[0], edge[1])
+		}
+	}
+
+	// Verify no init() in L2/L3/L4 registers implicit callbacks into L0/L1.
+	for name, f := range files {
+		layer := layerOf[name]
+		if layer < 2 || layer > 4 {
+			continue
+		}
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Recv != nil || fd.Name.Name != "init" {
+				continue
+			}
+			t.Errorf("%s (L%d): must not declare func init() registering callbacks into lower layers", name, layer)
 		}
 	}
 }

@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"crossverify/internal/cli"
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
@@ -411,23 +410,35 @@ func TestE2ECLIApproveUnlocksRealGitHooksAndInvalidatesOnEdit(t *testing.T) {
 		t.Fatalf("expected HEAD unchanged at c0 (%s), got %s", c0, head)
 	}
 
-	// Non-TTY approve MUST fail.
-	var out, errOut bytes.Buffer
-	if code := cli.Run(context.Background(), []string{"approve", "--id", failResp.AuditID, "--reason", "accepted edge risk"}, strings.NewReader("APPROVE\n"), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "TTY") {
-		t.Fatalf("expected non-TTY approve rejection, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	// Non-TTY approve MUST fail when executed via compiled binary with piped stdin.
+	nonTTYCmd := exec.Command(binPath, "approve", "--id", failResp.AuditID, "--reason", "accepted edge risk")
+	nonTTYCmd.Env = sanitizedGitEnv(sessDir)
+	nonTTYCmd.Stdin = strings.NewReader("APPROVE\n")
+	var nonTTYOut, nonTTYErr bytes.Buffer
+	nonTTYCmd.Stdout = &nonTTYOut
+	nonTTYCmd.Stderr = &nonTTYErr
+	if err := nonTTYCmd.Run(); err == nil || !strings.Contains(nonTTYErr.String(), "TTY") {
+		t.Fatalf("expected non-TTY approve rejection from compiled binary, err=%v out=%q stderr=%q", err, nonTTYOut.String(), nonTTYErr.String())
 	}
 
-	// Interactive TTY approve unlocks real git commit + git push through installed hooks!
-	restoreTTY := cli.SetInteractiveTerminalHookForTest(func(io.Reader) bool { return true })
-	defer restoreTTY()
-
-	out.Reset()
-	errOut.Reset()
-	if code := cli.Run(context.Background(), []string{"approve", "--id", failResp.AuditID, "--reason", "accepted edge risk"}, strings.NewReader("APPROVE\n"), &out, &errOut); code != 0 {
-		t.Fatalf("cli.Run(approve) failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	// Interactive real-terminal (PTY on Linux/macOS, ConPTY on Windows) approve using compiled binary
+	// unlocks real git commit + git push through installed hooks!
+	approveCode, approveOut, approveErr := runInRealTerminal(
+		t,
+		binPath,
+		[]string{"approve", "--id", failResp.AuditID, "--reason", "accepted edge risk"},
+		repoDir,
+		sanitizedGitEnv(sessDir),
+		[]terminalStep{{WaitFor: `Type "APPROVE" to sign off`, Input: "APPROVE"}},
+	)
+	if approveErr != nil {
+		t.Fatalf("real-terminal approve harness failed: %v\noutput=%q", approveErr, approveOut)
 	}
-	if !strings.Contains(out.String(), "Approved audit "+failResp.AuditID) {
-		t.Fatalf("unexpected approve stdout: %q", out.String())
+	if approveCode != 0 {
+		t.Fatalf("compiled crossverify approve exited %d\noutput=%q", approveCode, approveOut)
+	}
+	if !strings.Contains(approveOut, "Approved audit "+failResp.AuditID) {
+		t.Fatalf("unexpected approve terminal output: %q", approveOut)
 	}
 
 	mustGit(t, repoDir, sessDir, nil, "commit", "-m", "approved c1")

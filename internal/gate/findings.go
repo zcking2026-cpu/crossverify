@@ -3,6 +3,7 @@ package gate
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"crossverify/internal/types"
@@ -142,10 +143,68 @@ func mergeOptionOwners(a, b []string) []string {
 	return out
 }
 
+type findingClaimKey struct {
+	loc string
+	opt string
+}
+
+func makeFindingClaimKey(f types.Finding) findingClaimKey {
+	loc := f.Location
+	if strings.TrimSpace(loc) == "" {
+		loc = ""
+	}
+	return findingClaimKey{
+		loc: loc,
+		opt: strings.TrimSpace(f.OptionID),
+	}
+}
+
+func compareClaimKeys(a, b findingClaimKey) int {
+	if c := compareStrings(a.loc, b.loc); c != 0 {
+		return c
+	}
+	return compareStrings(a.opt, b.opt)
+}
+
+func parseConflictClaimID(id string) (string, bool) {
+	trimmed := strings.TrimSpace(id)
+	idx := strings.LastIndex(trimmed, "#conflict-")
+	if idx <= 0 {
+		return "", false
+	}
+	suffix := trimmed[idx+len("#conflict-"):]
+	if suffix == "" {
+		return "", false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(suffix)
+	if err != nil || n <= 0 || strconv.Itoa(n) != suffix {
+		return "", false
+	}
+	return trimmed[:idx], true
+}
+
+func formatConflictClaimSummary(baseID string, f types.Finding) string {
+	prefix := fmt.Sprintf("Conflicting claim from duplicate finding %s", baseID)
+	sum := strings.TrimSpace(f.Summary)
+	if sum == "" {
+		return fmt.Sprintf("%s (location=%q option_id=%q)", prefix, f.Location, f.OptionID)
+	}
+	if strings.HasPrefix(sum, prefix) {
+		return sum
+	}
+	return fmt.Sprintf("%s: %s", prefix, sum)
+}
+
 type canonFindingEntry struct {
 	finding     types.Finding
 	owners      []string
 	allLocs     []string
+	claims      []types.Finding
 	hadConflict bool
 	hadEmptyID  bool
 }
@@ -263,15 +322,16 @@ func canonicalizeFindings(findings []types.Finding, scope string) canonFindingsR
 		}
 
 		// Conflicting duplicate non-empty Finding.ID: merge deterministically retaining worst
-		// blocking Status/Severity and all conflicting OptionID owners.
+		// blocking Status/Severity (never allowing closed/withdrawn to mask conflicts) and
+		// capturing every distinct (Location, OptionID) claim so none can be silently dropped.
 		sorted := append([]types.Finding(nil), group...)
 		sortFindingsCanonical(sorted)
-		merged := sorted[0]
-		merged.ID = key
 		worstSt := sorted[0].Status
 		worstSev := sorted[0].Severity
 		locSeen := map[string]bool{}
 		var locs []string
+		claimByKey := map[findingClaimKey]types.Finding{}
+		var claimKeys []findingClaimKey
 		for _, e := range sorted {
 			if findingStatusRank(e.Status) > findingStatusRank(worstSt) {
 				worstSt = e.Status
@@ -283,22 +343,52 @@ func canonicalizeFindings(findings []types.Finding, scope string) canonFindingsR
 				locSeen[e.Location] = true
 				locs = append(locs, e.Location)
 			}
+			ck := makeFindingClaimKey(e)
+			if _, seen := claimByKey[ck]; !seen {
+				rep := e
+				rep.ID = key
+				rep.Location = ck.loc
+				rep.OptionID = ck.opt
+				claimByKey[ck] = rep
+				claimKeys = append(claimKeys, ck)
+			}
+		}
+		if !IsUnresolvedFindingStatus(worstSt) {
+			worstSt = types.StatusOpen
 		}
 		sort.Strings(locs)
 		owners := uniqueSortedOwners(sorted)
-		merged.Status = worstSt
-		merged.Severity = worstSev
-		if len(owners) > 1 {
-			merged.OptionID = ""
-		} else if len(owners) == 1 {
-			merged.OptionID = owners[0]
+
+		primaryKey := makeFindingClaimKey(sorted[0])
+		primary := claimByKey[primaryKey]
+		primary.Status = worstSt
+		primary.Severity = worstSev
+
+		var extraKeys []findingClaimKey
+		for _, ck := range claimKeys {
+			if ck != primaryKey {
+				extraKeys = append(extraKeys, ck)
+			}
 		}
+		sort.Slice(extraKeys, func(i, j int) bool {
+			return compareClaimKeys(extraKeys[i], extraKeys[j]) < 0
+		})
+		claims := make([]types.Finding, 0, 1+len(extraKeys))
+		claims = append(claims, primary)
+		for _, ck := range extraKeys {
+			c := claimByKey[ck]
+			c.Status = worstSt
+			c.Severity = worstSev
+			claims = append(claims, c)
+		}
+
 		res.hasConflict = true
 		res.notes = append(res.notes, fmt.Sprintf("Rule 2: conflicting duplicate finding ID %q in %s (retaining worst blocking status/severity)", key, scope))
 		res.ordered = append(res.ordered, canonFindingEntry{
-			finding:     merged,
+			finding:     primary,
 			owners:      owners,
 			allLocs:     locs,
+			claims:      claims,
 			hadConflict: true,
 		})
 	}
@@ -307,34 +397,308 @@ func canonicalizeFindings(findings []types.Finding, scope string) canonFindingsR
 	return res
 }
 
+type priorClaimLookup struct {
+	baseID string
+	loc    string
+	opt    string
+}
+
+type conflictResolution struct {
+	out                []types.Finding
+	outIdxByID         map[string]int
+	outEmptyIdx        int
+	conflictPinnedByID map[string]bool
+	omittedExtraClaims map[string][]types.Finding
+}
+
+// resolveConflictClaims materializes every distinct (Location, OptionID) claim from
+// conflicting duplicate non-empty Finding.ID groups across curCanon and priorCanon into
+// explicit persisted findings, anchoring primary findings to verified prior (Location, OptionID)
+// when present and assigning deterministic, collision-free <ID>#conflict-<n> IDs (reusing
+// stable prior claim IDs when matching baseID + (Location, OptionID) already exist).
+func resolveConflictClaims(curCanon, priorCanon canonFindingsResult) conflictResolution {
+	curOut := make([]types.Finding, len(curCanon.ordered))
+	for i, ce := range curCanon.ordered {
+		curOut[i] = ce.finding
+	}
+
+	usedIDs := make(map[string]bool, len(curCanon.byID)+len(priorCanon.byID))
+	for id := range curCanon.byID {
+		usedIDs[id] = true
+	}
+	for id := range priorCanon.byID {
+		usedIDs[id] = true
+	}
+
+	priorClaimIDs := map[priorClaimLookup]string{}
+	sortedPrior := make([]types.Finding, 0, len(priorCanon.ordered))
+	for _, pe := range priorCanon.ordered {
+		if !pe.hadEmptyID {
+			sortedPrior = append(sortedPrior, pe.finding)
+		}
+	}
+	sortFindingsCanonical(sortedPrior)
+	for _, pf := range sortedPrior {
+		if baseID, ok := parseConflictClaimID(pf.ID); ok {
+			ck := makeFindingClaimKey(pf)
+			lk := priorClaimLookup{baseID: baseID, loc: ck.loc, opt: ck.opt}
+			if _, exists := priorClaimIDs[lk]; !exists {
+				priorClaimIDs[lk] = pf.ID
+			}
+		}
+	}
+
+	var conflictBaseIDs []string
+	seenBase := map[string]bool{}
+	for _, ce := range curCanon.ordered {
+		if ce.hadConflict && !ce.hadEmptyID && !seenBase[ce.finding.ID] {
+			seenBase[ce.finding.ID] = true
+			conflictBaseIDs = append(conflictBaseIDs, ce.finding.ID)
+		}
+	}
+	var priorOnlyConflictIDs []string
+	for _, pe := range priorCanon.ordered {
+		if pe.hadConflict && !pe.hadEmptyID && !seenBase[pe.finding.ID] {
+			seenBase[pe.finding.ID] = true
+			priorOnlyConflictIDs = append(priorOnlyConflictIDs, pe.finding.ID)
+		}
+	}
+	sort.Strings(priorOnlyConflictIDs)
+	conflictBaseIDs = append(conflictBaseIDs, priorOnlyConflictIDs...)
+
+	extraAfterCurIdx := map[int][]types.Finding{}
+	omittedExtraClaims := map[string][]types.Finding{}
+	conflictPinnedByID := map[string]bool{}
+	reusedConsumed := map[string]bool{}
+
+	for _, baseID := range conflictBaseIDs {
+		curIdx, hasCur := curCanon.byID[baseID]
+		priorIdx, hasPrior := priorCanon.byID[baseID]
+
+		var groupSources []types.Finding
+		if hasPrior {
+			pe := priorCanon.ordered[priorIdx]
+			if len(pe.claims) > 0 {
+				groupSources = append(groupSources, pe.claims...)
+			} else {
+				groupSources = append(groupSources, pe.finding)
+			}
+		}
+		if hasCur {
+			ce := curCanon.ordered[curIdx]
+			if len(ce.claims) > 0 {
+				groupSources = append(groupSources, ce.claims...)
+			} else {
+				groupSources = append(groupSources, ce.finding)
+			}
+		}
+
+		worstSt := groupSources[0].Status
+		worstSev := groupSources[0].Severity
+		for _, gs := range groupSources[1:] {
+			if findingStatusRank(gs.Status) > findingStatusRank(worstSt) {
+				worstSt = gs.Status
+			}
+			if severityRank(gs.Severity) > severityRank(worstSev) {
+				worstSev = gs.Severity
+			}
+		}
+		if !IsUnresolvedFindingStatus(worstSt) {
+			worstSt = types.StatusOpen
+		}
+
+		var primaryKey findingClaimKey
+		var primary types.Finding
+		if hasPrior {
+			primary = priorCanon.ordered[priorIdx].finding
+			primaryKey = makeFindingClaimKey(primary)
+		} else {
+			primary = curCanon.ordered[curIdx].finding
+			primaryKey = makeFindingClaimKey(primary)
+		}
+		primary.ID = baseID
+		primary.Location = primaryKey.loc
+		primary.OptionID = primaryKey.opt
+		primary.Status = worstSt
+		primary.Severity = worstSev
+
+		extraByKey := map[findingClaimKey]types.Finding{}
+		var extraKeys []findingClaimKey
+		for _, gs := range groupSources {
+			ck := makeFindingClaimKey(gs)
+			if ck == primaryKey {
+				continue
+			}
+			if _, exists := extraByKey[ck]; !exists {
+				rep := gs
+				rep.ID = baseID
+				rep.Location = ck.loc
+				rep.OptionID = ck.opt
+				rep.Status = worstSt
+				rep.Severity = worstSev
+				extraByKey[ck] = rep
+				extraKeys = append(extraKeys, ck)
+			}
+		}
+		sort.Slice(extraKeys, func(i, j int) bool {
+			return compareClaimKeys(extraKeys[i], extraKeys[j]) < 0
+		})
+
+		extraClaims := make([]types.Finding, len(extraKeys))
+		assigned := make([]bool, len(extraKeys))
+		for i, ck := range extraKeys {
+			c := extraByKey[ck]
+			lk := priorClaimLookup{baseID: baseID, loc: ck.loc, opt: ck.opt}
+			if reusedID, ok := priorClaimIDs[lk]; ok && !reusedConsumed[reusedID] {
+				reusedConsumed[reusedID] = true
+				c.ID = reusedID
+				assigned[i] = true
+			}
+			extraClaims[i] = c
+		}
+		nextSuffix := 1
+		for i := range extraClaims {
+			if assigned[i] {
+				continue
+			}
+			for {
+				cand := fmt.Sprintf("%s#conflict-%d", baseID, nextSuffix)
+				nextSuffix++
+				if !usedIDs[cand] {
+					usedIDs[cand] = true
+					extraClaims[i].ID = cand
+					break
+				}
+			}
+		}
+		for i := range extraClaims {
+			extraClaims[i].Summary = formatConflictClaimSummary(baseID, extraClaims[i])
+		}
+
+		if hasCur {
+			curOut[curIdx] = primary
+			conflictPinnedByID[baseID] = true
+		} else {
+			// Primary will be restored via omitted loop; materialize extraClaims into omittedExtraClaims[baseID].
+			conflictPinnedByID[baseID] = true
+		}
+
+		for _, c := range extraClaims {
+			if pClaimIdx, pHas := priorCanon.byID[c.ID]; pHas {
+				pClaim := priorCanon.ordered[pClaimIdx].finding
+				if findingStatusRank(pClaim.Status) > findingStatusRank(c.Status) {
+					c.Status = pClaim.Status
+				}
+				if !IsUnresolvedFindingStatus(c.Status) {
+					c.Status = types.StatusOpen
+				}
+				if severityRank(pClaim.Severity) > severityRank(c.Severity) {
+					c.Severity = pClaim.Severity
+				}
+				pck := makeFindingClaimKey(pClaim)
+				c.Location = pck.loc
+				c.OptionID = pck.opt
+			}
+
+			conflictPinnedByID[c.ID] = true
+			if cCurIdx, cHas := curCanon.byID[c.ID]; cHas {
+				if findingStatusRank(c.Status) > findingStatusRank(curOut[cCurIdx].Status) {
+					curOut[cCurIdx].Status = c.Status
+				}
+				if !IsUnresolvedFindingStatus(curOut[cCurIdx].Status) {
+					curOut[cCurIdx].Status = types.StatusOpen
+				}
+				if severityRank(c.Severity) > severityRank(curOut[cCurIdx].Severity) {
+					curOut[cCurIdx].Severity = c.Severity
+				}
+				curOut[cCurIdx].Location = c.Location
+				curOut[cCurIdx].OptionID = c.OptionID
+				continue
+			}
+
+			if hasCur {
+				extraAfterCurIdx[curIdx] = append(extraAfterCurIdx[curIdx], c)
+			} else {
+				omittedExtraClaims[baseID] = append(omittedExtraClaims[baseID], c)
+			}
+		}
+		if hasCur && len(extraAfterCurIdx[curIdx]) > 1 {
+			sortFindingsCanonical(extraAfterCurIdx[curIdx])
+		}
+	}
+
+	out := make([]types.Finding, 0, len(curOut)+len(extraAfterCurIdx))
+	outIdxByID := make(map[string]int, len(curOut)+len(extraAfterCurIdx))
+	outEmptyIdx := -1
+	for i, f := range curOut {
+		if curCanon.ordered[i].hadEmptyID {
+			outEmptyIdx = len(out)
+		} else {
+			outIdxByID[strings.TrimSpace(f.ID)] = len(out)
+		}
+		out = append(out, f)
+		for _, ec := range extraAfterCurIdx[i] {
+			outIdxByID[strings.TrimSpace(ec.ID)] = len(out)
+			out = append(out, ec)
+		}
+	}
+
+	return conflictResolution{
+		out:                out,
+		outIdxByID:         outIdxByID,
+		outEmptyIdx:        outEmptyIdx,
+		conflictPinnedByID: conflictPinnedByID,
+		omittedExtraClaims: omittedExtraClaims,
+	}
+}
+
+func appendOmittedUnique(omitted *[]types.Finding, seen map[string]bool, f types.Finding) {
+	id := strings.TrimSpace(f.ID)
+	if id != "" {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+	}
+	*omitted = append(*omitted, f)
+}
+
 // RestoreUnresolvedPriorFindings canonically merges duplicates in cur and prior,
-// restores all unresolved prior findings (preserving prior Location/OptionID and worst
-// blocking Status/Severity on conflicting duplicates), appends omitted unresolved prior
-// findings sorted canonically by ID, and returns deterministic conflict notes without
-// mutating caller input slices.
+// restores all unresolved prior findings (preserving prior Location/OptionID, worst
+// blocking Status/Severity, and all distinct conflicting (Location, OptionID) claims),
+// appends omitted unresolved prior findings sorted canonically by ID, and returns
+// deterministic conflict notes without mutating caller input slices.
 func RestoreUnresolvedPriorFindings(cur []types.Finding, prior []types.Finding) ([]types.Finding, []string) {
 	curCanon := canonicalizeFindings(cur, "current findings")
 	priorCanon := canonicalizeFindings(prior, "prior findings")
 
-	out := make([]types.Finding, len(curCanon.ordered))
-	for i, ce := range curCanon.ordered {
-		out[i] = ce.finding
-	}
+	cr := resolveConflictClaims(curCanon, priorCanon)
+	out := cr.out
 
 	var omitted []types.Finding
+	seenOmitted := map[string]bool{}
 	for _, pe := range priorCanon.ordered {
 		prev := pe.finding
+		if !pe.hadEmptyID && cr.conflictPinnedByID[prev.ID] {
+			if _, inOut := cr.outIdxByID[prev.ID]; !inOut {
+				appendOmittedUnique(&omitted, seenOmitted, prev)
+				for _, ec := range cr.omittedExtraClaims[prev.ID] {
+					appendOmittedUnique(&omitted, seenOmitted, ec)
+				}
+			}
+			continue
+		}
 		if prev.Status == types.StatusFixed || prev.Status == types.StatusWithdrawn {
 			continue
 		}
 		curIdx := -1
 		if pe.hadEmptyID {
-			curIdx = curCanon.emptyIdx
-		} else if idx, ok := curCanon.byID[prev.ID]; ok {
+			curIdx = cr.outEmptyIdx
+		} else if idx, ok := cr.outIdxByID[prev.ID]; ok {
 			curIdx = idx
 		}
 		if curIdx >= 0 {
-			if curCanon.ordered[curIdx].hadConflict {
+			if curCanon.ordered[curCanon.emptyIdxSafe(pe.hadEmptyID, prev.ID)].hadConflict {
 				if findingStatusRank(prev.Status) > findingStatusRank(out[curIdx].Status) {
 					out[curIdx].Status = prev.Status
 				}
@@ -350,7 +714,7 @@ func RestoreUnresolvedPriorFindings(cur []types.Finding, prior []types.Finding) 
 				out[curIdx].OptionID = prev.OptionID
 			}
 		} else {
-			omitted = append(omitted, prev)
+			appendOmittedUnique(&omitted, seenOmitted, prev)
 		}
 	}
 	if len(omitted) > 0 {
@@ -384,6 +748,16 @@ type findingEvalResult struct {
 	notes            []string
 }
 
+func (r canonFindingsResult) emptyIdxSafe(hadEmptyID bool, id string) int {
+	if hadEmptyID {
+		return r.emptyIdx
+	}
+	if idx, ok := r.byID[id]; ok {
+		return idx
+	}
+	return -1
+}
+
 // evaluateFindingTransitions enforces Rule 1 evidence & anti-sycophancy checks on
 // re-verification rounds, plus duplicate/empty Finding.ID deduplication and conflict
 // detection on both res.Findings and in.PriorFindings.
@@ -395,14 +769,18 @@ func evaluateFindingTransitions(in EvalInput, res *types.RoundResult, evs []type
 	curCanon := canonicalizeFindings(res.Findings, "current findings")
 	priorCanon := canonicalizeFindings(in.PriorFindings, "prior findings")
 
-	outFindings := make([]types.Finding, len(curCanon.ordered))
-	optionOwnersByID := make(map[string][]string, len(curCanon.ordered)+len(priorCanon.ordered))
-	for i, ce := range curCanon.ordered {
-		outFindings[i] = ce.finding
-		key := strings.TrimSpace(ce.finding.ID)
-		optionOwnersByID[key] = mergeOptionOwners(optionOwnersByID[key], ce.owners)
+	cr := resolveConflictClaims(curCanon, priorCanon)
+	res.Findings = cr.out
+
+	optionOwnersByID := make(map[string][]string, len(res.Findings)+len(priorCanon.ordered))
+	for _, f := range res.Findings {
+		key := strings.TrimSpace(f.ID)
+		if key == "" && curCanon.emptyIdx >= 0 {
+			optionOwnersByID[""] = mergeOptionOwners(optionOwnersByID[""], curCanon.ordered[curCanon.emptyIdx].owners)
+		} else {
+			optionOwnersByID[key] = mergeOptionOwners(optionOwnersByID[key], []string{f.OptionID})
+		}
 	}
-	res.Findings = outFindings
 
 	hasConflict := curCanon.hasConflict || priorCanon.hasConflict
 	noteSet := map[string]bool{}
@@ -503,10 +881,26 @@ func evaluateFindingTransitions(in EvalInput, res *types.RoundResult, evs []type
 	}
 
 	var omitted []types.Finding
+	seenOmitted := map[string]bool{}
 	for _, pe := range priorCanon.ordered {
 		prev := pe.finding
 		key := strings.TrimSpace(prev.ID)
-		optionOwnersByID[key] = mergeOptionOwners(optionOwnersByID[key], pe.owners)
+		if key == "" {
+			optionOwnersByID[""] = mergeOptionOwners(optionOwnersByID[""], pe.owners)
+		} else if !cr.conflictPinnedByID[key] {
+			optionOwnersByID[key] = mergeOptionOwners(optionOwnersByID[key], pe.owners)
+		}
+
+		if !pe.hadEmptyID && cr.conflictPinnedByID[key] {
+			if _, inOut := cr.outIdxByID[key]; !inOut {
+				markUnverified(prev.ID)
+				appendOmittedUnique(&omitted, seenOmitted, prev)
+				for _, ec := range cr.omittedExtraClaims[key] {
+					appendOmittedUnique(&omitted, seenOmitted, ec)
+				}
+			}
+			continue
+		}
 
 		wasOpenish := prev.Status != types.StatusFixed && prev.Status != types.StatusWithdrawn
 		if !wasOpenish {
@@ -515,23 +909,23 @@ func evaluateFindingTransitions(in EvalInput, res *types.RoundResult, evs []type
 
 		idx := -1
 		if pe.hadEmptyID {
-			idx = curCanon.emptyIdx
-		} else if foundIdx, present := curCanon.byID[key]; present {
+			idx = cr.outEmptyIdx
+		} else if foundIdx, present := cr.outIdxByID[key]; present {
 			idx = foundIdx
 		}
 		if idx < 0 {
 			// Model silently omitted an unresolved prior finding; collect for canonical sorted restoration.
 			markUnverified(prev.ID)
-			omitted = append(omitted, prev)
+			appendOmittedUnique(&omitted, seenOmitted, prev)
 			continue
 		}
 
 		cur := res.Findings[idx]
-		curEntry := curCanon.ordered[idx]
+		curCanonIdx := curCanon.emptyIdxSafe(pe.hadEmptyID, key)
 
 		// If current findings had conflicting duplicates on this ID, prevent ANY weakening,
 		// relocation, or ownership change of the verified prior finding!
-		if curEntry.hadConflict {
+		if curCanonIdx >= 0 && curCanon.ordered[curCanonIdx].hadConflict {
 			if findingStatusRank(prev.Status) > findingStatusRank(res.Findings[idx].Status) {
 				res.Findings[idx].Status = prev.Status
 			}

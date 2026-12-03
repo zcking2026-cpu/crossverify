@@ -238,7 +238,7 @@ func resolveCanonicalPushSource(res *ResolvedGitTarget, src string) (string, err
 	return gitResolveSymbolicFullRef(res.RepoRoot, res.GitOpts, src), nil
 }
 
-func resolveExplicitPushRefspec(res *ResolvedGitTarget, ps pushRefSpec, addSpec func(TargetRefSpec)) error {
+func resolveExplicitPushRefspec(res *ResolvedGitTarget, ps pushRefSpec, remote string, remotePushSpecs []string, addSpec func(TargetRefSpec)) error {
 	src := ps.source
 	if src == "" {
 		return nil
@@ -325,7 +325,15 @@ func resolveExplicitPushRefspec(res *ResolvedGitTarget, ps pushRefSpec, addSpec 
 		if canonicalSrc == "" {
 			return fmt.Errorf("CrossVerify push gate: unqualified push refspec %q does not resolve to a symbolic local ref; specify explicit <src>:<dst>.", src)
 		}
-		remoteRef = canonicalSrc
+		if !ps.force && src != "HEAD" && len(remotePushSpecs) > 0 {
+			mappedDst, merr := resolveMappedRemotePushDest(res, remote, remotePushSpecs, canonicalSrc)
+			if merr != nil {
+				return merr
+			}
+			remoteRef = mappedDst
+		} else {
+			remoteRef = canonicalSrc
+		}
 	} else {
 		qdst, qerr := qualifyPushDestRef(canonicalSrc, ps.dest)
 		if qerr != nil {
@@ -341,7 +349,100 @@ func resolveExplicitPushRefspec(res *ResolvedGitTarget, ps pushRefSpec, addSpec 
 	return nil
 }
 
-func resolveExplicitPushTargets(res *ResolvedGitTarget, spec pushTargetSpec, refSpecs []pushRefSpec, addSpec func(TargetRefSpec)) {
+func resolveMappedRemotePushDest(res *ResolvedGitTarget, remote string, pushSpecs []string, canonicalSrc string) (string, error) {
+	if len(pushSpecs) == 0 || canonicalSrc == "" {
+		return canonicalSrc, nil
+	}
+	var matchedDest string
+	matchedCount := 0
+	for _, rawSpec := range pushSpecs {
+		if rawSpec == "" || strings.HasPrefix(rawSpec, "^") || strings.Count(rawSpec, ":") > 1 {
+			return "", fmt.Errorf("CrossVerify push gate: ambiguous or unsupported remote.%s.push refspec %q; failing closed.", remote, rawSpec)
+		}
+		colon := strings.IndexByte(rawSpec, ':')
+		hasColon := colon >= 0
+		srcPat := rawSpec
+		dstPat := ""
+		if hasColon {
+			srcPat = rawSpec[:colon]
+			dstPat = rawSpec[colon+1:]
+		}
+		srcPat = strings.TrimPrefix(srcPat, "+")
+		if srcPat == "" {
+			if hasColon && dstPat == "" {
+				return "", fmt.Errorf("CrossVerify push gate: remote.%s.push contains matching refspec %q; failing closed.", remote, rawSpec)
+			}
+			if hasColon && dstPat != "" {
+				continue
+			}
+			return "", fmt.Errorf("CrossVerify push gate: remote.%s.push contains invalid empty refspec %q; failing closed.", remote, rawSpec)
+		}
+		if hasColon && dstPat == "" {
+			return "", fmt.Errorf("CrossVerify push gate: remote.%s.push refspec %q with empty destination cannot be verified statically; failing closed.", remote, rawSpec)
+		}
+
+		var mapped string
+		var matches bool
+		if strings.ContainsAny(srcPat, "*?[") {
+			if strings.ContainsAny(srcPat, "?[") || strings.Count(srcPat, "*") != 1 {
+				return "", fmt.Errorf("CrossVerify push gate: unsupported wildcard refspec %q in remote.%s.push; failing closed.", rawSpec, remote)
+			}
+			if hasColon && (strings.ContainsAny(dstPat, "?[") || strings.Count(dstPat, "*") != 1) {
+				return "", fmt.Errorf("CrossVerify push gate: unsupported wildcard destination %q in remote.%s.push; failing closed.", dstPat, remote)
+			}
+			star := strings.IndexByte(srcPat, '*')
+			pref, suf := srcPat[:star], srcPat[star+1:]
+			if len(canonicalSrc) >= len(pref)+len(suf) && strings.HasPrefix(canonicalSrc, pref) && strings.HasSuffix(canonicalSrc, suf) {
+				matches = true
+				if !hasColon {
+					mapped = canonicalSrc
+				} else {
+					captured := canonicalSrc[len(pref) : len(canonicalSrc)-len(suf)]
+					mappedRaw := strings.Replace(dstPat, "*", captured, 1)
+					qdst, qerr := qualifyPushDestRef(canonicalSrc, mappedRaw)
+					if qerr != nil {
+						return "", qerr
+					}
+					mapped = qdst
+				}
+			}
+		} else if srcPat == canonicalSrc {
+			matches = true
+			if !hasColon {
+				mapped = canonicalSrc
+			} else {
+				qdst, qerr := qualifyPushDestRef(canonicalSrc, dstPat)
+				if qerr != nil {
+					return "", qerr
+				}
+				mapped = qdst
+			}
+		}
+
+		if matches {
+			if matchedCount == 0 {
+				matchedDest = mapped
+			} else if mapped != matchedDest {
+				return "", fmt.Errorf("CrossVerify push gate: conflicting remote.%s.push mappings for %q (%q vs %q); failing closed.", remote, canonicalSrc, matchedDest, mapped)
+			}
+			matchedCount++
+		}
+	}
+	if matchedCount == 0 {
+		return canonicalSrc, nil
+	}
+	return matchedDest, nil
+}
+
+func resolveExplicitPushTargets(
+	res *ResolvedGitTarget,
+	spec pushTargetSpec,
+	refSpecs []pushRefSpec,
+	qctx configQueryContext,
+	cfgOpts configQueryOptions,
+	getConfiguredRemotes func() ([]string, error),
+	addSpec func(TargetRefSpec),
+) {
 	if spec.hasAll {
 		refs, err := forEachPushRef(res, "refs/heads")
 		if err != nil || len(refs) == 0 {
@@ -387,8 +488,40 @@ func resolveExplicitPushTargets(res *ResolvedGitTarget, spec pushTargetSpec, ref
 			addSpec(sp)
 		}
 	}
+	needsRemoteMapping := false
 	for _, ps := range refSpecs {
-		if err := resolveExplicitPushRefspec(res, ps, addSpec); err != nil {
+		if ps.source != "" && !ps.hasColon && !ps.force && ps.source != "HEAD" && !strings.ContainsAny(ps.source, "*?[") {
+			needsRemoteMapping = true
+			break
+		}
+	}
+	var effRemote string
+	var remotePushSpecs []string
+	if needsRemoteMapping {
+		effRemote = spec.remote
+		if effRemote == "" {
+			var ok bool
+			effRemote, ok = resolveImplicitPushRemote(res, qctx, cfgOpts, getConfiguredRemotes)
+			if !ok {
+				return
+			}
+		}
+		queryable, qerr := isQueryablePushRemote(effRemote, getConfiguredRemotes)
+		if qerr != nil {
+			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed querying configured remotes: %v; failing closed.", qerr)
+			return
+		}
+		if queryable {
+			var cerr error
+			remotePushSpecs, cerr = queryGitConfigGetAll(qctx, cfgOpts, "remote."+effRemote+".push")
+			if cerr != nil {
+				res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed reading remote.%s.push: %v; failing closed.", effRemote, cerr)
+				return
+			}
+		}
+	}
+	for _, ps := range refSpecs {
+		if err := resolveExplicitPushRefspec(res, ps, effRemote, remotePushSpecs, addSpec); err != nil {
 			res.ResolutionErr = err.Error()
 			return
 		}
@@ -458,6 +591,25 @@ func resolveImplicitPushRemote(
 	return remote, true
 }
 
+func isQueryablePushRemote(remote string, getConfiguredRemotes func() ([]string, error)) (bool, error) {
+	if remote == "" || strings.ContainsAny(remote, "\n\x00") {
+		return false, nil
+	}
+	if !strings.ContainsAny(remote, "/\\:") {
+		return true, nil
+	}
+	remotes, err := getConfiguredRemotes()
+	if err != nil {
+		return false, err
+	}
+	for _, r := range remotes {
+		if r == remote {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func resolveConfiguredRemotePush(
 	res *ResolvedGitTarget,
 	qctx configQueryContext,
@@ -466,22 +618,10 @@ func resolveConfiguredRemotePush(
 	getConfiguredRemotes func() ([]string, error),
 	addSpec func(TargetRefSpec),
 ) (handled bool, usedMirrorConfig bool) {
-	if remote == "" || strings.ContainsAny(remote, "\n\x00") {
-		return false, false
-	}
-	queryRemoteConfig := !strings.ContainsAny(remote, "/\\:")
-	if !queryRemoteConfig {
-		remotes, rerr := getConfiguredRemotes()
-		if rerr != nil {
-			res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed querying configured remotes: %v; failing closed.", rerr)
-			return true, false
-		}
-		for _, r := range remotes {
-			if r == remote {
-				queryRemoteConfig = true
-				break
-			}
-		}
+	queryRemoteConfig, rerr := isQueryablePushRemote(remote, getConfiguredRemotes)
+	if rerr != nil {
+		res.ResolutionErr = fmt.Sprintf("CrossVerify push gate: failed querying configured remotes: %v; failing closed.", rerr)
+		return true, false
 	}
 	if !queryRemoteConfig {
 		return false, false
@@ -552,7 +692,7 @@ func resolveConfiguredRemotePush(
 			dest:     dst,
 			hasColon: hasColon,
 			force:    force,
-		}, addSpec); err != nil {
+		}, "", nil, addSpec); err != nil {
 			res.ResolutionErr = err.Error()
 			return true, false
 		}
@@ -684,12 +824,6 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 		}
 	}
 
-	if spec.hasAll || spec.hasTags || spec.hasMirror || len(refSpecs) > 0 {
-		resolveExplicitPushTargets(res, spec, refSpecs, addSpec)
-		return false
-	}
-
-	// Implicit push (`git push` or `git push <remote>` with no explicit refspecs).
 	qctx := res.configQueryContext()
 	var cachedRemotes []string
 	var remotesCached bool
@@ -706,6 +840,12 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 		return cachedRemotes, nil
 	}
 
+	if spec.hasAll || spec.hasTags || spec.hasMirror || len(refSpecs) > 0 {
+		resolveExplicitPushTargets(res, spec, refSpecs, qctx, cfgOpts, getConfiguredRemotes, addSpec)
+		return false
+	}
+
+	// Implicit push (`git push` or `git push <remote>` with no explicit refspecs).
 	remote := spec.remote
 	if remote == "" {
 		var ok bool

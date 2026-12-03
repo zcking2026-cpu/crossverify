@@ -55,20 +55,26 @@ func MigrateSessionRaw(raw []byte) (sess *persistence.Session, migrated bool, er
 		!s.HumanApproval.ApprovedAt.IsZero()
 
 	if completeSnapshot {
+		lastPass, passStatus := latestPassHistory(s.History)
 		switch {
 		case s.LatestVerdict == types.VerdictPass && hasTTYApproval:
 			// Legacy v1.1 shares a single Verified* snapshot between PASS and HumanApproval;
-			// only attribute to PassBinding when History proves PASS happened after approval.
+			// only attribute to PassBinding when History unambiguously proves PASS happened after approval.
 			// HumanApproval.Binding migration strictly requires LatestVerdict != VerdictPass.
-			if lastPass, ok := latestPassHistory(s.History); ok && lastPass.CompletedAt.After(s.HumanApproval.ApprovedAt) {
+			if passStatus == passHistoryResolved && lastPass.CompletedAt.After(s.HumanApproval.ApprovedAt) {
 				s.PassBinding = synthesizeLegacyBinding(&s, lastPass.CompletedAt)
 			}
 		case s.LatestVerdict == types.VerdictPass:
-			boundAt := s.UpdatedAt
-			if lastPass, ok := latestPassHistory(s.History); ok && !lastPass.CompletedAt.IsZero() {
-				boundAt = lastPass.CompletedAt
+			switch passStatus {
+			case passHistoryResolved:
+				s.PassBinding = synthesizeLegacyBinding(&s, lastPass.CompletedAt)
+			case passHistoryAbsent:
+				// Legacy compatibility fallback when no VerdictPass entries exist in History.
+				s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)
+			case passHistoryAmbiguous:
+				// Withhold PassBinding so mixed expired + undated PASS history cannot revive
+				// an expired authorization via a fresh s.UpdatedAt.
 			}
-			s.PassBinding = synthesizeLegacyBinding(&s, boundAt)
 		case hasTTYApproval && !hasPassAfter(s.History, s.HumanApproval.ApprovedAt):
 			s.HumanApproval.Binding = synthesizeLegacyBinding(&s, s.HumanApproval.ApprovedAt)
 		}
@@ -92,22 +98,30 @@ func synthesizeLegacyBinding(s *persistence.Session, boundAt time.Time) *types.P
 	}
 }
 
-func latestPassHistory(history []persistence.RoundHistoryEntry) (persistence.RoundHistoryEntry, bool) {
+type passHistoryStatus uint8
+
+const (
+	passHistoryAbsent passHistoryStatus = iota
+	passHistoryResolved
+	passHistoryAmbiguous
+)
+
+func latestPassHistory(history []persistence.RoundHistoryEntry) (persistence.RoundHistoryEntry, passHistoryStatus) {
 	var latest persistence.RoundHistoryEntry
-	found := false
+	status := passHistoryAbsent
 	for _, entry := range history {
 		if entry.Verdict != types.VerdictPass {
 			continue
 		}
 		if entry.CompletedAt.IsZero() {
-			return persistence.RoundHistoryEntry{}, false
+			return persistence.RoundHistoryEntry{}, passHistoryAmbiguous
 		}
-		if !found || entry.CompletedAt.After(latest.CompletedAt) {
+		if status == passHistoryAbsent || entry.CompletedAt.After(latest.CompletedAt) {
 			latest = entry
-			found = true
+			status = passHistoryResolved
 		}
 	}
-	return latest, found
+	return latest, status
 }
 
 func hasPassAfter(history []persistence.RoundHistoryEntry, after time.Time) bool {

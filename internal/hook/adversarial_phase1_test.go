@@ -93,6 +93,62 @@ func TestPhase1Adversarial_P0_01_RecursionAndQuadraticDoS(t *testing.T) {
 			t.Fatalf("P0-01 benign PS repeated $a.b(1) expected ParseOKNonGated, got %+v", resPSVar)
 		}
 	})
+
+	// 5. F-001: PowerShell/non-POSIX leading-`(` group depth bound and O(N) closing-`)` scanning.
+	t.Run("PowerShellGroupDepthAndScaling", func(t *testing.T) {
+		overDepth := strings.Repeat("(", 500) + "git push origin main" + strings.Repeat(")", 500)
+		for _, hd := range []ShellDialect{DialectPowerShell, DialectCmd, DialectAuto} {
+			start := time.Now()
+			res := ParseCommandWithContext(overDepth, ParseContext{BaseDir: dir, HostDialect: hd})
+			elapsed := time.Since(start)
+			if res.Status != ParseUnsupported || res.UnsupportedCode != DenialUnsupportedSyntax {
+				t.Fatalf("F-001 over-depth group (%s) expected ParseUnsupported(%s), got %+v", hd, DenialUnsupportedSyntax, res)
+			}
+			if elapsed > time.Second {
+				t.Fatalf("F-001 over-depth group (%s) took %v (> 1s)", hd, elapsed)
+			}
+		}
+
+		overDepthMultiSeg := strings.Repeat("(", 70) + "Write-Output ok; git push origin main" + strings.Repeat(")", 70)
+		start := time.Now()
+		resMulti := ParseCommandWithContext(overDepthMultiSeg, ParseContext{BaseDir: dir, HostDialect: DialectPowerShell})
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("F-001 multi-segment over-depth PS group took %v (> 1s)", elapsed)
+		} else if resMulti.Status != ParseUnsupported || resMulti.UnsupportedCode != DenialUnsupportedSyntax {
+			t.Fatalf("F-001 multi-segment over-depth PS group expected ParseUnsupported(%s), got %+v", DenialUnsupportedSyntax, resMulti)
+		}
+
+		for _, pad := range []string{
+			strings.Repeat("a", 50*1024),
+			strings.Repeat("'", 50*1024),
+		} {
+			withinBound50KB := strings.Repeat("(", 64) + `Write-Output "` + pad + `"; git push origin main` + strings.Repeat(")", 64)
+			start := time.Now()
+			resOK := ParseCommandWithContext(withinBound50KB, ParseContext{BaseDir: dir, HostDialect: DialectPowerShell})
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("F-001 50KB PS group within maxParenDepth took %v (> 1s)", elapsed)
+			} else if resOK.Status != ParseOKGated || len(resOK.Targets) != 1 || resOK.Targets[0].action != "push" {
+				t.Fatalf("F-001 50KB PS group within maxParenDepth expected ParseOKGated push, got %+v", resOK)
+			}
+
+			overBound50KB := strings.Repeat("(", 500) + `Write-Output "` + pad + `"; git push origin main` + strings.Repeat(")", 500)
+			start = time.Now()
+			resRej := ParseCommandWithContext(overBound50KB, ParseContext{BaseDir: dir, HostDialect: DialectPowerShell})
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("F-001 50KB over-depth PS group took %v (> 1s)", elapsed)
+			} else if resRej.Status != ParseUnsupported || resRej.UnsupportedCode != DenialUnsupportedSyntax {
+				t.Fatalf("F-001 50KB over-depth PS group expected ParseUnsupported(%s), got %+v", DenialUnsupportedSyntax, resRej)
+			}
+		}
+
+		// Quoted trailing ')' inside PowerShell group must not be mis-stripped as group closer.
+		if res := ParseCommandWithContext(`(Write-Output "a)")`, ParseContext{BaseDir: dir, HostDialect: DialectPowerShell}); res.Status != ParseOKNonGated {
+			t.Fatalf("F-001 quoted ')' in PS group expected ParseOKNonGated, got %+v", res)
+		}
+		if res := ParseCommandWithContext(`(git commit -m "a)")`, ParseContext{BaseDir: dir, HostDialect: DialectPowerShell}); res.Status != ParseOKGated || len(res.Targets) != 1 {
+			t.Fatalf("F-001 quoted ')' in gated PS group expected ParseOKGated, got %+v", res)
+		}
+	})
 }
 
 func TestPhase1Adversarial_P0_02_POSIXPipelineNegation(t *testing.T) {

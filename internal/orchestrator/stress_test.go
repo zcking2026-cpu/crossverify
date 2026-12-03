@@ -20,8 +20,8 @@ import (
 	"crossverify/internal/types"
 )
 
-func TestStress64ConcurrentDistinctAudits(t *testing.T) {
-	const totalAudits = 64
+func TestStress100ConcurrentDistinctAudits(t *testing.T) {
+	const totalAudits = 100
 	store, err := session.NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -138,13 +138,13 @@ func TestStress64ConcurrentDistinctAudits(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if got := svc.jobs.ActiveCount(); got != 0 {
-		t.Fatalf("svc.jobs.ActiveCount() = %d after 64 concurrent audits, want 0", got)
+		t.Fatalf("svc.jobs.ActiveCount() = %d after 100 concurrent audits, want 0", got)
 	}
 	if got := svc.locks.Len(); got != 0 {
-		t.Fatalf("svc.locks.Len() = %d after 64 concurrent audits, want 0", got)
+		t.Fatalf("svc.locks.Len() = %d after 100 concurrent audits, want 0", got)
 	}
 	if got := store.ActiveLockCount(); got != 0 {
-		t.Fatalf("store.ActiveLockCount() = %d after 64 concurrent audits, want 0", got)
+		t.Fatalf("store.ActiveLockCount() = %d after 100 concurrent audits, want 0", got)
 	}
 }
 

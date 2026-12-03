@@ -5,6 +5,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 	"time"
 	"unsafe"
@@ -21,9 +22,11 @@ const (
 
 	errAccessDenied     syscall.Errno = 5
 	errSharingViolation syscall.Errno = 32
+	errFileExists       syscall.Errno = 80
+	errAlreadyExists    syscall.Errno = 183
 )
 
-func atomicReplaceFile(src, dst string) error {
+func moveFileExWithRetry(src, dst string, flags uintptr) error {
 	srcPtr, err := syscall.UTF16PtrFromString(src)
 	if err != nil {
 		return fmt.Errorf("encode source path %s: %w", src, err)
@@ -32,7 +35,6 @@ func atomicReplaceFile(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("encode target path %s: %w", dst, err)
 	}
-	const flags = uintptr(movefileReplaceExisting | movefileWriteThrough)
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
 		r1, _, callErr := procMoveFileExW.Call(
@@ -51,5 +53,23 @@ func atomicReplaceFile(src, dst string) error {
 			time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
 		}
 	}
-	return fmt.Errorf("MoveFileExW %s -> %s: %w", src, dst, lastErr)
+	return lastErr
+}
+
+func atomicReplaceFile(src, dst string) error {
+	if err := moveFileExWithRetry(src, dst, uintptr(movefileReplaceExisting|movefileWriteThrough)); err != nil {
+		return fmt.Errorf("MoveFileExW %s -> %s: %w", src, dst, err)
+	}
+	return nil
+}
+
+func atomicCreateFileNoReplace(src, dst string) error {
+	if err := moveFileExWithRetry(src, dst, uintptr(movefileWriteThrough)); err != nil {
+		_ = os.Remove(src)
+		if errors.Is(err, errAlreadyExists) || errors.Is(err, errFileExists) || errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("MoveFileExW %s -> %s: %w", src, dst, errors.Join(os.ErrExist, err))
+		}
+		return fmt.Errorf("MoveFileExW %s -> %s: %w", src, dst, err)
+	}
+	return nil
 }

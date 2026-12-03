@@ -3,6 +3,7 @@ package hook
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -563,19 +564,30 @@ func hasContextConfigOverride(overrides []string) bool {
 	return false
 }
 
-func resolveInvocationRepoKeys(
+func normalizeLexicalRepoKeyPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(p)
+	if !filepath.IsAbs(cleaned) && !isWindowsDriveAbs(cleaned) {
+		if abs, err := filepath.Abs(cleaned); err == nil && abs != "" {
+			cleaned = filepath.Clean(abs)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func resolveRepoKeysForParse(
 	resolver func(dir string, opts GitTargetOptions) (repoKey string, commonKey string),
 	segDir string,
 	gitCSteps []string,
 	rawGitDir, rawWorkTree string,
 	cache map[string]string,
 ) (repoKey string, repoOK bool, mutKey string, mutOK bool) {
-	if resolver == nil {
-		if defaultRepoKeyLookup == nil {
-			return "", false, "", false
-		}
-		return defaultRepoKeyLookup(segDir, gitCSteps, rawGitDir, rawWorkTree, cache)
-	}
 	discoveryDir := segDir
 	if strings.TrimSpace(discoveryDir) == "" {
 		discoveryDir = rawWorkTree
@@ -601,6 +613,29 @@ func resolveInvocationRepoKeys(
 		if gdOK && cdOK {
 			return gdCached, true, cdCached, true
 		}
+	}
+	if resolver == nil {
+		// Pure stdlib-only lexical fallback (never spawns git subprocesses).
+		effDir := discoveryDir
+		for _, step := range gitCSteps {
+			effDir = resolveLogicalDirStep(effDir, step)
+		}
+		var lexicalKey string
+		if strings.TrimSpace(rawGitDir) != "" {
+			if gd := normalizeLexicalRepoKeyPath(resolveLogicalDirStep(effDir, rawGitDir)); gd != "" {
+				lexicalKey = "gitdir:" + gd
+			}
+		} else if normDir := normalizeLexicalRepoKeyPath(effDir); normDir != "" {
+			lexicalKey = "dir:" + normDir
+		}
+		if lexicalKey == "" {
+			return "", false, "", false
+		}
+		if cache != nil {
+			cache[gdCacheKey] = lexicalKey
+			cache[cdCacheKey] = lexicalKey
+		}
+		return lexicalKey, true, lexicalKey, true
 	}
 	repoKey, mutKey = resolver(discoveryDir, GitTargetOptions{
 		WorkDir:   discoveryDir,
@@ -671,7 +706,7 @@ func evaluateGitInvocation(tokens []shellToken, i int, st *parseChainState) Pars
 	}
 
 	getKeys := func() (string, bool, string, bool) {
-		return resolveInvocationRepoKeys(st.repoKeyResolver, st.curDir, gitCSteps, explicitGitDir, explicitWorkTree, st.repoKeyCache)
+		return resolveRepoKeysForParse(st.repoKeyResolver, st.curDir, gitCSteps, explicitGitDir, explicitWorkTree, st.repoKeyCache)
 	}
 	subArgVals := tokenSliceValues(tokens[i+1:])
 

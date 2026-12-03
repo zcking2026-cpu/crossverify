@@ -866,12 +866,16 @@ func TestDeterminismAndConflictDuplicateFindingIDs(t *testing.T) {
 	if !slices.Equal(outConf1.GateNotes, outConf2.GateNotes) || len(outConf1.GateNotes) == 0 {
 		t.Fatalf("conflicting duplicate Finding.ID GateNotes must be non-empty and order-independent: %v vs %v", outConf1.GateNotes, outConf2.GateNotes)
 	}
-	if len(outConf1.Result.Findings) != 1 || len(outConf2.Result.Findings) != 1 || outConf1.Result.Findings[0] != outConf2.Result.Findings[0] {
-		t.Fatalf("conflicting duplicate Finding.ID must collapse deterministically to 1 finding: %+v vs %+v", outConf1.Result.Findings, outConf2.Result.Findings)
+	if len(outConf1.Result.Findings) != 2 || len(outConf2.Result.Findings) != 2 || !slices.Equal(outConf1.Result.Findings, outConf2.Result.Findings) {
+		t.Fatalf("conflicting duplicate Finding.ID with distinct (Location, OptionID) claims must preserve both deterministically: %+v vs %+v", outConf1.Result.Findings, outConf2.Result.Findings)
 	}
 	kept := outConf1.Result.Findings[0]
-	if kept.Status != types.StatusOpen || kept.Severity != types.SeverityHigh || kept.Location != "app.go:10" || kept.OptionID != "A" {
+	if kept.ID != "F-001" || kept.Status != types.StatusOpen || kept.Severity != types.SeverityHigh || kept.Location != "app.go:10" || kept.OptionID != "A" {
 		t.Fatalf("conflicting duplicate weakened verified prior finding: got %+v", kept)
+	}
+	extra := outConf1.Result.Findings[1]
+	if extra.ID != "F-001#conflict-1" || extra.Status != types.StatusOpen || extra.Severity != types.SeverityHigh || extra.Location != "other.go:20" || extra.OptionID != "B" {
+		t.Fatalf("conflicting duplicate extra claim mismatch: got %+v", extra)
 	}
 
 	// At SubstantiveRound >= MaxRounds, conflict forces ESCALATE.
@@ -882,7 +886,7 @@ func TestDeterminismAndConflictDuplicateFindingIDs(t *testing.T) {
 		t.Fatalf("conflicting duplicate at MaxRounds must ESCALATE, got %q", outConfEsc.Result.Verdict)
 	}
 
-	// Save/reload clean follow-up round with unique resolved Finding record MUST converge to PASS!
+	// Save/reload clean follow-up round resolving BOTH primary and conflict claim MUST converge to PASS!
 	inFollow := baseIn()
 	inFollow.SubstantiveRound = 3
 	inFollow.PriorFindings = slices.Clone(outConf1.Result.Findings)
@@ -893,6 +897,7 @@ func TestDeterminismAndConflictDuplicateFindingIDs(t *testing.T) {
 		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 		Findings: []types.Finding{
 			{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "A", Location: "app.go:10"},
+			{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "B", Location: "other.go:20"},
 		},
 	}
 	outFollow := eng.Evaluate(inFollow, facts)
@@ -1440,11 +1445,14 @@ func TestAuthoritativeGateHelpers(t *testing.T) {
 	if len(notes) == 0 {
 		t.Fatalf("expected conflict GateNote for conflicting duplicate F-001 in cur")
 	}
-	if len(restored) != 3 || restored[0].ID != "F-001" || restored[1].ID != "F-002" || restored[2].ID != "F-003" {
-		t.Fatalf("expected [F-001, F-002, F-003], got %+v", restored)
+	if len(restored) != 4 || restored[0].ID != "F-001" || restored[1].ID != "F-001#conflict-1" || restored[2].ID != "F-002" || restored[3].ID != "F-003" {
+		t.Fatalf("expected [F-001, F-001#conflict-1, F-002, F-003], got %+v", restored)
 	}
 	if restored[0].Status != types.StatusOpen || restored[0].Severity != types.SeverityHigh || restored[0].Location != "app.go:10" || restored[0].OptionID != "A" {
 		t.Fatalf("expected F-001 rolled back to prior baseline, got %+v", restored[0])
+	}
+	if restored[1].Status != types.StatusOpen || restored[1].Severity != types.SeverityHigh || restored[1].Location != "other.go:20" || restored[1].OptionID != "B" {
+		t.Fatalf("expected F-001#conflict-1 preserved with worst blocking severity/status, got %+v", restored[1])
 	}
 	restoredEmpty, emptyNotes := RestoreUnresolvedPriorFindings(
 		[]types.Finding{
@@ -1499,5 +1507,175 @@ func TestAuthoritativeGateHelpers(t *testing.T) {
 	)
 	if clearedStill || len(remStill) != 1 {
 		t.Fatalf("still-trusted command must NOT be cleared by host output alone, got rem=%+v cleared=%v", remStill, clearedStill)
+	}
+}
+
+func TestConflictingDuplicateClaimsCrossRoundPersistenceAndRollback(t *testing.T) {
+	facts := &memPathFactsView{
+		resolved: map[bool]map[string]struct {
+			rel     string
+			missing bool
+			ok      bool
+		}{
+			false: {
+				"a.go": {rel: "a.go", missing: false, ok: true},
+				"b.go": {rel: "b.go", missing: false, ok: true},
+				"z.go": {rel: "z.go", missing: false, ok: true},
+			},
+			true: {
+				"a.go": {rel: "a.go", missing: false, ok: true},
+				"b.go": {rel: "b.go", missing: false, ok: true},
+				"z.go": {rel: "z.go", missing: false, ok: true},
+			},
+		},
+	}
+	eng := NewDecisionEngine()
+	baseEvs := []types.FileEvidence{
+		{Path: "a.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-a"},
+		{Path: "b.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-b"},
+		{Path: "z.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-z"},
+	}
+	optA := types.OptionAssessment{OptionID: "optA", Feasibility: "RISKY", CodebaseEvidence: []string{"a.go:5"}}
+	optB := types.OptionAssessment{OptionID: "optB", Feasibility: "VIABLE", CodebaseEvidence: []string{"b.go:5"}}
+
+	// 1. Verified prior F-001 on (optA, a.go:10) + Round 2 conflicting duplicate F-001 on (optB, b.go:20)
+	//    -> FAIL, persists BOTH F-001 (optA, a.go:10) AND F-001#conflict-1 (optB, b.go:20).
+	//    Also verify collision avoidance when F-001#conflict-1 is already occupied -> allocates F-001#conflict-2.
+	priorR1 := []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "optA", Location: "a.go:10", Summary: "bug in optA"},
+	}
+	r2FindingsA := []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "optA", Location: "a.go:10", Summary: "bug in optA"},
+		{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optB", Location: "b.go:20", Summary: "relocated to optB"},
+	}
+	r2FindingsB := []types.Finding{r2FindingsA[1], r2FindingsA[0]}
+
+	makeOptIn := func(round int, prior []types.Finding, rec string, fs []types.Finding) EvalInput {
+		return EvalInput{
+			AuditType:          types.AuditOptionSelection,
+			WorkspaceRoot:      "/virtual/repo",
+			SubstantiveRound:   round,
+			MaxRounds:          5,
+			SubmittedOptionIDs: []string{"optA", "optB"},
+			InspectedEvidence:  baseEvs,
+			PriorFindings:      prior,
+			Result: &types.RoundResult{
+				Verdict: types.VerdictPass,
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: rec,
+					Options:           []types.OptionAssessment{optA, optB},
+				},
+				Findings: fs,
+			},
+		}
+	}
+
+	outR2A := eng.Evaluate(makeOptIn(2, priorR1, "optB", r2FindingsA), facts)
+	outR2B := eng.Evaluate(makeOptIn(2, priorR1, "optB", r2FindingsB), facts)
+	if outR2A.Result.Verdict != types.VerdictFail || outR2B.Result.Verdict != types.VerdictFail {
+		t.Fatalf("Round 2 conflict must FAIL, got %q and %q", outR2A.Result.Verdict, outR2B.Result.Verdict)
+	}
+	if !slices.Equal(outR2A.Result.Findings, outR2B.Result.Findings) {
+		t.Fatalf("Round 2 conflict findings diverged on permutation:\nA: %+v\nB: %+v", outR2A.Result.Findings, outR2B.Result.Findings)
+	}
+	if len(outR2A.Result.Findings) != 2 {
+		t.Fatalf("expected 2 persisted findings (primary F-001 + F-001#conflict-1), got %+v", outR2A.Result.Findings)
+	}
+	if outR2A.Result.Findings[0].ID != "F-001" || outR2A.Result.Findings[0].OptionID != "optA" || outR2A.Result.Findings[0].Location != "a.go:10" ||
+		outR2A.Result.Findings[0].Status != types.StatusOpen || outR2A.Result.Findings[0].Severity != types.SeverityHigh {
+		t.Fatalf("primary finding corrupted: %+v", outR2A.Result.Findings[0])
+	}
+	if outR2A.Result.Findings[1].ID != "F-001#conflict-1" || outR2A.Result.Findings[1].OptionID != "optB" || outR2A.Result.Findings[1].Location != "b.go:20" ||
+		!IsUnresolvedFindingStatus(outR2A.Result.Findings[1].Status) || !isBlockingSeverity(outR2A.Result.Findings[1].Severity) ||
+		!strings.Contains(outR2A.Result.Findings[1].Summary, "F-001") {
+		t.Fatalf("conflict-claim finding mismatch: %+v", outR2A.Result.Findings[1])
+	}
+
+	// Collision avoidance when F-001#conflict-1 is already occupied by an unrelated finding -> allocates F-001#conflict-2.
+	outCollision := eng.Evaluate(makeOptIn(2, priorR1, "optB", []types.Finding{
+		r2FindingsA[0],
+		r2FindingsA[1],
+		{ID: "F-001#conflict-1", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, OptionID: "optA", Location: "z.go:99"},
+	}), facts)
+	foundConflict2 := false
+	for _, f := range outCollision.Result.Findings {
+		if f.ID == "F-001#conflict-2" && f.OptionID == "optB" && f.Location == "b.go:20" {
+			foundConflict2 = true
+		}
+	}
+	if !foundConflict2 {
+		t.Fatalf("expected collision-free F-001#conflict-2 when F-001#conflict-1 was already occupied, got %+v", outCollision.Result.Findings)
+	}
+
+	// 2. Simulate Session JSON persistence & reload -> Round 3 resolving ONLY F-001 (a.go:10) and recommending optB
+	//    MUST STILL FAIL because F-001#conflict-1 on (optB, b.go:20) survives!
+	rawPersisted, err := json.Marshal(outR2A.Result.Findings)
+	if err != nil {
+		t.Fatalf("marshal persisted findings: %v", err)
+	}
+	var reloadedR2 []types.Finding
+	if err := json.Unmarshal(rawPersisted, &reloadedR2); err != nil {
+		t.Fatalf("unmarshal persisted findings: %v", err)
+	}
+
+	outR3Partial := eng.Evaluate(makeOptIn(3, reloadedR2, "optB", []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "optA", Location: "a.go:10"},
+	}), facts)
+	if outR3Partial.Result.Verdict != types.VerdictFail {
+		t.Fatalf("Round 3 resolving ONLY F-001 and recommending optB must FAIL due to F-001#conflict-1, got %q notes=%v",
+			outR3Partial.Result.Verdict, outR3Partial.GateNotes)
+	}
+	var hasSurvivingClaim bool
+	for _, f := range outR3Partial.Result.Findings {
+		if f.ID == "F-001#conflict-1" && f.OptionID == "optB" && f.Location == "b.go:20" && IsUnresolvedFindingStatus(f.Status) {
+			hasSurvivingClaim = true
+		}
+	}
+	if !hasSurvivingClaim {
+		t.Fatalf("F-001#conflict-1 did not survive omission in Round 3: %+v", outR3Partial.Result.Findings)
+	}
+
+	// 3. Same (Location, OptionID) conflict repeated in Round 3 reuses stable F-001#conflict-1 rather than spawning F-001#conflict-2.
+	outR3Repeat := eng.Evaluate(makeOptIn(3, reloadedR2, "optB", r2FindingsA), facts)
+	if outR3Repeat.Result.Verdict != types.VerdictFail || len(outR3Repeat.Result.Findings) != 2 ||
+		outR3Repeat.Result.Findings[1].ID != "F-001#conflict-1" {
+		t.Fatalf("repeated conflict must reuse F-001#conflict-1 without spawning duplicate claim IDs, got %+v", outR3Repeat.Result.Findings)
+	}
+
+	// 3b. Attempting to close BOTH F-001 and F-001#conflict-1 without inspecting b.go MUST trigger Rule 1 rollback and FAIL!
+	inR3Ungrounded := makeOptIn(3, reloadedR2, "optB", []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "optA", Location: "a.go:10"},
+		{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "optB", Location: "b.go:20"},
+	})
+	inR3Ungrounded.InspectedEvidence = []types.FileEvidence{
+		{Path: "a.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-a"},
+	}
+	outR3Ungrounded := eng.Evaluate(inR3Ungrounded, facts)
+	if outR3Ungrounded.Result.Verdict != types.VerdictFail || !outR3Ungrounded.NeedsRule1Retry {
+		t.Fatalf("closing F-001#conflict-1 without inspecting b.go must fail with Rule 1 retry, got verdict=%q retry=%v notes=%v",
+			outR3Ungrounded.Result.Verdict, outR3Ungrounded.NeedsRule1Retry, outR3Ungrounded.GateNotes)
+	}
+	if len(outR3Ungrounded.Result.Findings) != 2 || outR3Ungrounded.Result.Findings[1].ID != "F-001#conflict-1" ||
+		outR3Ungrounded.Result.Findings[1].Status != types.StatusOpen {
+		t.Fatalf("expected F-001#conflict-1 reverted to OPEN, got %+v", outR3Ungrounded.Result.Findings)
+	}
+
+	// 4. Round 4 resolving BOTH F-001 (a.go:10) and F-001#conflict-1 (b.go:20) with grounded evidence -> PASS!
+	outR4Clean := eng.Evaluate(makeOptIn(4, outR3Repeat.Result.Findings, "optB", []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "optA", Location: "a.go:10"},
+		{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "optB", Location: "b.go:20"},
+	}), facts)
+	if outR4Clean.Result.Verdict != types.VerdictPass {
+		t.Fatalf("Round 4 resolving both F-001 and F-001#conflict-1 must PASS, got %q notes=%v", outR4Clean.Result.Verdict, outR4Clean.GateNotes)
+	}
+
+	// 5. RestoreUnresolvedPriorFindings preserves ALL conflicting (Location, OptionID) claims identically!
+	restored, notes := RestoreUnresolvedPriorFindings(r2FindingsB, priorR1)
+	if len(notes) == 0 || len(restored) != 2 {
+		t.Fatalf("RestoreUnresolvedPriorFindings expected 2 findings and conflict note, got restored=%+v notes=%v", restored, notes)
+	}
+	if restored[0].ID != "F-001" || restored[0].OptionID != "optA" || restored[0].Location != "a.go:10" ||
+		restored[1].ID != "F-001#conflict-1" || restored[1].OptionID != "optB" || restored[1].Location != "b.go:20" {
+		t.Fatalf("RestoreUnresolvedPriorFindings lost or misordered conflicting claim: %+v", restored)
 	}
 }

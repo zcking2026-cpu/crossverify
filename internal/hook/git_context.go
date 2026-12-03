@@ -13,8 +13,15 @@ import (
 
 var repoKeyResolverHook func(segDir string, gitCSteps []string, rawGitDir, rawWorkTree string) (repoKey string, repoOK bool, mutKey string, mutOK bool)
 
-func init() {
-	defaultRepoKeyLookup = resolveRepoKeys
+func resolveRepoKeysAdapter(dir string, opts GitTargetOptions) (string, string) {
+	repoKey, repoOK, mutKey, mutOK := resolveRepoKeys(dir, opts.GitCSteps, opts.GitDir, opts.WorkTree, nil)
+	if !repoOK {
+		repoKey = ""
+	}
+	if !mutOK {
+		mutKey = ""
+	}
+	return repoKey, mutKey
 }
 
 type ResolvedGitTarget struct {

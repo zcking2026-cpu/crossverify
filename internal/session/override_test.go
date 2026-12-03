@@ -1029,6 +1029,92 @@ func TestPhase3CryptoRandHexAndAtomicWriteOEXCL(t *testing.T) {
 	}
 }
 
+func TestInitHumanOverrideAuthAtomicNoReplaceAndZeroTempFiles(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. atomicCreateFileNoReplace publishes src -> dst when absent, removes src, and refuses overwrite when dst exists.
+	src1 := filepath.Join(dir, "src1.tmp")
+	dst1 := filepath.Join(dir, "dst1.json")
+	if err := os.WriteFile(src1, []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatalf("write src1: %v", err)
+	}
+	if err := atomicCreateFileNoReplace(src1, dst1); err != nil {
+		t.Fatalf("atomicCreateFileNoReplace(new): %v", err)
+	}
+	if _, err := os.Stat(src1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected src1 removed after publish, stat err=%v", err)
+	}
+	if got, err := os.ReadFile(dst1); err != nil || string(got) != `{"v":1}` {
+		t.Fatalf("unexpected dst1 content (%q, %v)", string(got), err)
+	}
+
+	src2 := filepath.Join(dir, "src2.tmp")
+	if err := os.WriteFile(src2, []byte(`{"v":2}`), 0o600); err != nil {
+		t.Fatalf("write src2: %v", err)
+	}
+	if err := atomicCreateFileNoReplace(src2, dst1); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("atomicCreateFileNoReplace(existing) expected os.ErrExist, got %v", err)
+	}
+	if _, err := os.Stat(src2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected src2 cleaned up on no-replace error, stat err=%v", err)
+	}
+	if got, err := os.ReadFile(dst1); err != nil || string(got) != `{"v":1}` {
+		t.Fatalf("existing dst1 was overwritten! got (%q, %v)", string(got), err)
+	}
+
+	// 2. writeAtomicFileNoReplace refuses existing target without leaving temp files behind.
+	if err := writeAtomicFileNoReplace(dst1, []byte(`{"v":3}`)); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("writeAtomicFileNoReplace(existing) expected os.ErrExist, got %v", err)
+	}
+	if got, err := os.ReadFile(dst1); err != nil || string(got) != `{"v":1}` {
+		t.Fatalf("writeAtomicFileNoReplace overwrote dst1: (%q, %v)", string(got), err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "dst1.json" {
+		t.Fatalf("unexpected leftover files after writeAtomicFileNoReplace no-replace failure: entries=%+v err=%v", entries, err)
+	}
+
+	// 3. InitHumanOverrideAuth creates atomically, preserves "already initialized" + os.ErrExist on repeat,
+	//    and leaves zero leftover *.tmp.* files on both success and error.
+	authDir := filepath.Join(t.TempDir(), "auth")
+	authPath := filepath.Join(authDir, "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	const pass1 = "atomic-no-replace-pass-1"
+	if err := InitHumanOverrideAuth(authPath, pass1, now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	assertNoLeftoverTmp := func(where string) {
+		t.Helper()
+		entries, err := os.ReadDir(authDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", where, err)
+		}
+		for _, ent := range entries {
+			if strings.Contains(ent.Name(), ".tmp.") {
+				t.Fatalf("leftover temp file %q in %s after %s", ent.Name(), authDir, where)
+			}
+		}
+	}
+	assertNoLeftoverTmp("init success")
+
+	beforeBytes, err := os.ReadFile(authPath)
+	if err != nil {
+		t.Fatalf("ReadFile(authPath): %v", err)
+	}
+	repeatErr := InitHumanOverrideAuth(authPath, "another-valid-passphrase-2", now.Add(time.Minute))
+	if !errors.Is(repeatErr, os.ErrExist) || !strings.Contains(repeatErr.Error(), "already initialized") {
+		t.Fatalf("repeat InitHumanOverrideAuth expected os.ErrExist with 'already initialized', got %v", repeatErr)
+	}
+	assertNoLeftoverTmp("repeat init rejection")
+
+	afterBytes, err := os.ReadFile(authPath)
+	if err != nil || string(afterBytes) != string(beforeBytes) {
+		t.Fatalf("repeat InitHumanOverrideAuth altered authPath! err=%v", err)
+	}
+	if _, err := VerifyHumanOverridePassphrase(authPath, pass1); err != nil {
+		t.Fatalf("original passphrase failed after rejected re-init: %v", err)
+	}
+}
+
 func TestOverrideLocksUnderOverridesDirAndMissingLookupCreatesNoLock(t *testing.T) {
 	base := t.TempDir()
 	sessDir := filepath.Join(base, "sessions")

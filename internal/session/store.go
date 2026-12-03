@@ -179,6 +179,14 @@ func NewAttemptID() (string, error) {
 }
 
 func writeAtomicFile(target string, data []byte) error {
+	return writeAtomicFileWithPublish(target, data, atomicReplaceFile)
+}
+
+func writeAtomicFileNoReplace(target string, data []byte) error {
+	return writeAtomicFileWithPublish(target, data, atomicCreateFileNoReplace)
+}
+
+func writeAtomicFileWithPublish(target string, data []byte, publish func(src, dst string) error) error {
 	const maxAttempts = 8
 	var tmp string
 	var f *os.File
@@ -216,7 +224,7 @@ func writeAtomicFile(target string, data []byte) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err := atomicReplaceFile(tmp, target); err != nil {
+	if err := publish(tmp, target); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("replace file: %w", err)
 	}

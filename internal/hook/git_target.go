@@ -6,6 +6,23 @@ import (
 	"crossverify/internal/sandbox"
 )
 
+func cloneResolvedGitTarget(src ResolvedGitTarget) ResolvedGitTarget {
+	cp := src
+	if src.GitOpts.CSteps != nil {
+		cp.GitOpts.CSteps = append([]string(nil), src.GitOpts.CSteps...)
+	}
+	if src.ConfigCSteps != nil {
+		cp.ConfigCSteps = append([]string(nil), src.ConfigCSteps...)
+	}
+	if src.TargetRefs != nil {
+		cp.TargetRefs = append([]string(nil), src.TargetRefs...)
+	}
+	if src.TargetRefSpecs != nil {
+		cp.TargetRefSpecs = append([]TargetRefSpec(nil), src.TargetRefSpecs...)
+	}
+	return cp
+}
+
 // ResolveGitTarget resolves repository paths, branch identity, and target refs for a gated
 // Git action, failing closed on path normalization errors, detached/unknown branches, or
 // ambiguous push/merge targets.
@@ -14,7 +31,12 @@ func ResolveGitTarget(opts GitTargetOptions, action DeliveryAction, pushSpec pus
 	if actionLabel == "" {
 		actionLabel = "delivery"
 	}
-	res := resolveRepoContext(opts, actionLabel)
+	base := resolveRepoContext(opts, actionLabel)
+	return resolveGitTargetWithContext(base, opts, action, pushSpec, mergeRefs, branchHint, branchHintCreated, branchHintDetached)
+}
+
+func resolveGitTargetWithContext(base ResolvedGitTarget, opts GitTargetOptions, action DeliveryAction, pushSpec pushTargetSpec, mergeRefs []string, branchHint string, branchHintCreated, branchHintDetached bool) ResolvedGitTarget {
+	res := cloneResolvedGitTarget(base)
 	if res.ResolutionErr != "" {
 		return res
 	}

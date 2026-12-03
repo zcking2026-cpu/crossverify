@@ -1935,3 +1935,121 @@ func TestJobManagerFailedSavesBoundedEvictionAndReclaim(t *testing.T) {
 		}
 	})
 }
+
+func TestTwoServiceSamePIDCancelSaveFailureDoesNotPoisonNonOwnerReverify(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc OK() bool { return true }\n"})
+	sbTmp, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	appSHA, err := sbTmp.HashWorkspaceFile("app.go")
+	if err != nil {
+		t.Fatalf("HashWorkspaceFile: %v", err)
+	}
+
+	sessDir := t.TempDir()
+	storeA, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore A: %v", err)
+	}
+	storeB, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore B: %v", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	regA := engine.NewRegistry()
+	regA.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			close(started)
+			<-release
+			res := &types.RoundResult{
+				Verdict: types.VerdictPass,
+				Summary: "live pass",
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			}
+			ev := []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA}}
+			return engine.RoundOutcome{
+				Eval: gate.EvaluateRound(gate.EvalInput{
+					AuditType:          req.AuditType,
+					DeliveryMode:       req.DeliveryMode,
+					WorkspaceRoot:      ws,
+					SubstantiveRound:   req.SubstantiveRound,
+					MaxRounds:          req.MaxRounds,
+					InspectedEvidence:  ev,
+					HostCommandOutputs: req.HostCommandOutputs,
+					Result:             res,
+				}),
+				UsedModel:           req.Target,
+				InspectedEvidence:   ev,
+				CitedWorkspacePaths: []string{"app.go"},
+			}, nil
+		},
+	})
+	regB := engine.NewRegistry()
+	regB.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			return engine.RoundOutcome{}, errors.New("svcB engine must never be invoked for svcA's running audit")
+		},
+	})
+
+	svcA := New(testConfig(), storeA, regA, prompts.NewBuilder(""))
+	svcB := New(testConfig(), storeB, regB, prompts.NewBuilder(""))
+
+	startResp, err := svcA.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:      ws,
+		Objective:          "two-service same-pid cancel save failure",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(0),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("svcA.StartAudit: %v", err)
+	}
+	<-started
+
+	unlockSave := blockSessionSaveForTest(t, sessDir, filepath.Join(sessDir, startResp.AuditID+".json"))
+	_, cancelErr := svcB.Cancel(startResp.AuditID)
+	if cancelErr == nil {
+		unlockSave()
+		close(release)
+		t.Fatalf("expected svcB.Cancel to return save error while disk saves are blocked")
+	}
+	unlockSave()
+
+	if _, _, fs, hasFS := svcB.jobs.SnapshotState(startResp.AuditID); hasFS {
+		close(release)
+		t.Fatalf("non-owner svcB.Cancel must NOT poison svcB.jobs.failedSaves, got %+v", fs)
+	}
+
+	_, revErr := svcB.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:            startResp.AuditID,
+		AuthorResponse:     "must be rejected while svcA is running",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(2),
+	}, nil)
+	if revErr == nil || !strings.Contains(revErr.Error(), "currently running") {
+		close(release)
+		t.Fatalf("expected svcB.Reverify to be rejected as currently running, got err=%v", revErr)
+	}
+
+	close(release)
+	finalResp, err := svcA.GetStatus(context.Background(), startResp.AuditID, 5, nil)
+	if err != nil {
+		t.Fatalf("svcA.GetStatus: %v", err)
+	}
+	if finalResp.Status != types.JobCompleted || finalResp.Verdict != types.VerdictPass {
+		t.Fatalf("expected svcA live attempt to complete cleanly to PASS, got status=%s verdict=%s err=%q",
+			finalResp.Status, finalResp.Verdict, finalResp.Error)
+	}
+}

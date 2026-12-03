@@ -277,8 +277,23 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 
 	case "verify_models":
 		var arg transport.ModelsRequest
-		if len(bytes.TrimSpace(params.Arguments)) > 0 {
-			if err := json.Unmarshal(params.Arguments, &arg); err != nil {
+		if trimmed := bytes.TrimSpace(params.Arguments); len(trimmed) > 0 {
+			if bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+				replyTool(nil, fmt.Errorf("invalid verify_models arguments: expected JSON object"))
+				return
+			}
+			var rawFields map[string]json.RawMessage
+			if err := json.Unmarshal(trimmed, &rawFields); err != nil {
+				replyTool(nil, fmt.Errorf("invalid verify_models arguments: %w", err))
+				return
+			}
+			for key, rawVal := range rawFields {
+				if strings.EqualFold(key, "caller_family") && bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+					replyTool(nil, fmt.Errorf("invalid verify_models arguments: caller_family must be a string, not null"))
+					return
+				}
+			}
+			if err := json.Unmarshal(trimmed, &arg); err != nil {
 				replyTool(nil, fmt.Errorf("invalid verify_models arguments: %w", err))
 				return
 			}

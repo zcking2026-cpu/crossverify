@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"crossverify/internal/config"
@@ -79,6 +80,9 @@ Usage:
 }
 
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(args) == 0 {
 		printUsage(stdout)
 		return 0
@@ -144,12 +148,12 @@ func parseFlagSetRedacted(fs *flag.FlagSet, args []string, stderr io.Writer) err
 func runMCP(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
 	_, svc, err := buildService(config.DefaultConfigPath())
 	if err != nil {
-		fmt.Fprintf(stderr, "crossverify mcp init error: %v\n", err)
+		writeRedactedErrf(stderr, "crossverify mcp init error: %v\n", err)
 		return 1
 	}
 	srv := mcp.NewServer(svc, Version)
 	if err := srv.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Fprintf(stderr, "crossverify mcp error: %v\n", err)
+		writeRedactedErrf(stderr, "crossverify mcp error: %v\n", err)
 		return 1
 	}
 	return 0
@@ -164,7 +168,7 @@ func runDoctor(ctx context.Context, stdout, stderr io.Writer) int {
 			cfgMissing = true
 			cfg = config.DefaultConfig()
 		} else {
-			fmt.Fprintf(stderr, "config error (%s): %v\n", cfgPath, err)
+			writeRedactedErrf(stderr, "config error (%s): %v\n", cfgPath, err)
 			return 1
 		}
 	}
@@ -251,7 +255,7 @@ models:
 	}
 	if usableModels == 0 {
 		if hostFam != "" && !cfg.Defaults.AllowSameFamily {
-			fmt.Fprintf(stderr, "doctor error: no online cross-family reviewer model is available in Magpie for host family %q\n", hostFam)
+			writeRedactedErrf(stderr, "doctor error: no online cross-family reviewer model is available in Magpie for host family %q\n", hostFam)
 		} else {
 			fmt.Fprintln(stderr, "doctor error: none of the configured reviewer models are online in Magpie /v1/models")
 		}
@@ -269,7 +273,7 @@ func runTrust(args []string, stdout, stderr io.Writer) int {
 	cfgPath := config.DefaultConfigPath()
 	sha, names, err := config.TrustWorkspaceCommands(cfgPath, ws)
 	if err != nil {
-		fmt.Fprintf(stderr, "trust add failed: %v\n", err)
+		writeRedactedErrf(stderr, "trust add failed: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Trusted .crossverify.yaml for %s\n  Commands: %s\n  SHA-256:  %s\n  Saved to: %s\n", ws, strings.Join(names, ", "), sha, cfgPath)
@@ -730,16 +734,6 @@ func runCancel(args []string, stdout, stderr io.Writer) int {
 // isInteractiveTerminalHook allows deterministic unit tests of TTY enforcement in runApprove and override commands.
 var isInteractiveTerminalHook func(r io.Reader) bool
 
-// SetInteractiveTerminalHookForTest overrides interactive TTY detection for cross-package E2E tests
-// and returns a restore callback. Never wired from cmd/crossverify or any environment variable.
-func SetInteractiveTerminalHookForTest(fn func(io.Reader) bool) func() {
-	prev := isInteractiveTerminalHook
-	isInteractiveTerminalHook = fn
-	return func() {
-		isInteractiveTerminalHook = prev
-	}
-}
-
 func isInteractiveTerminal(r io.Reader) bool {
 	if isInteractiveTerminalHook != nil {
 		return isInteractiveTerminalHook(r)
@@ -769,6 +763,10 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	if !isInteractiveTerminal(stdin) {
 		fmt.Fprintln(stderr, "approve error: crossverify approve must be run interactively by a human in a terminal (TTY required)")
 		return 1
+	}
+	if err := ctx.Err(); err != nil {
+		writeRedactedErrf(stderr, "approve error: cancelled: %v\n", err)
+		return promptCancelExitCode(err)
 	}
 
 	store, err := session.NewStore(sessionsDir())
@@ -800,13 +798,16 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		fmt.Fprintf(stdout, "  Open Findings:    (none)\n")
 	}
 	fmt.Fprintf(stdout, "  Reason:           %s\n", reasonText)
-	fmt.Fprintf(stdout, `Type "APPROVE" to sign off and unlock git commit/push for the current workspace state: `)
 
 	br := bufio.NewReader(stdin)
-	line, readErr := br.ReadString('\n')
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		fmt.Fprintf(stderr, "approve error: failed to read confirmation: %v\n", readErr)
-		return 1
+	line, readErr := readPromptLineCtx(ctx, `Type "APPROVE" to sign off and unlock git commit/push for the current workspace state: `, br, stdin, stdout)
+	if readErr != nil {
+		if isContextErr(readErr) {
+			writeRedactedErrf(stderr, "approve error: cancelled: %v\n", readErr)
+		} else {
+			writeRedactedErrf(stderr, "approve error: failed to read confirmation: %v\n", readErr)
+		}
+		return promptCancelExitCode(readErr)
 	}
 	if strings.TrimSpace(line) != "APPROVE" {
 		fmt.Fprintln(stderr, "Approval cancelled (confirmation did not match \"APPROVE\").")
@@ -850,6 +851,20 @@ var (
 	readSecretHook       func(prompt string, stdin io.Reader, out io.Writer) (string, error)
 )
 
+// RunWithOverrideAuthPathForTest executes Run while temporarily overriding the override auth
+// file path for isolated tests, restoring the previous hook on return. Never wired from
+// cmd/crossverify or any environment variable.
+func RunWithOverrideAuthPathForTest(ctx context.Context, args []string, authPath string, stdin io.Reader, stdout, stderr io.Writer) int {
+	prev := overrideAuthPathHook
+	overrideAuthPathHook = func() (string, error) {
+		return authPath, nil
+	}
+	defer func() {
+		overrideAuthPathHook = prev
+	}()
+	return Run(ctx, args, stdin, stdout, stderr)
+}
+
 func resolveOverrideAuthPath() (string, error) {
 	if overrideAuthPathHook != nil {
 		return overrideAuthPathHook()
@@ -857,49 +872,126 @@ func resolveOverrideAuthPath() (string, error) {
 	return session.DefaultOverrideAuthPath()
 }
 
-func readPromptLine(prompt string, br *bufio.Reader, out io.Writer) (string, error) {
+func isContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func promptCancelExitCode(err error) int {
+	if errors.Is(err, context.Canceled) {
+		return 130
+	}
+	return 1
+}
+
+func writePromptReadError(stderr io.Writer, prefix, fallbackLabel string, err error) int {
+	if isContextErr(err) {
+		writeRedactedErrf(stderr, "%s: cancelled: %v\n", prefix, err)
+	} else {
+		writeRedactedErrf(stderr, "%s: %s: %v\n", prefix, fallbackLabel, err)
+	}
+	return promptCancelExitCode(err)
+}
+
+func readPromptLineCtx(ctx context.Context, prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if br == nil {
+		if stdin == nil {
+			return "", errors.New("stdin reader is nil")
+		}
+		br = bufio.NewReader(stdin)
+	}
 	if prompt != "" && out != nil {
 		fmt.Fprint(out, prompt)
 	}
-	line, err := br.ReadString('\n')
-	if err != nil && (!errors.Is(err, io.EOF) || len(line) == 0) {
-		return "", err
+	type readRes struct {
+		line string
+		err  error
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	ch := make(chan readRes, 1)
+	go func() {
+		line, err := br.ReadString('\n')
+		ch <- readRes{line: line, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.err != nil && (!errors.Is(res.err, io.EOF) || len(res.line) == 0) {
+			return "", res.err
+		}
+		return strings.TrimRight(res.line, "\r\n"), nil
+	}
 }
 
-func readSecretLineWithEcho(prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer, disableEcho func(*os.File) (func(), bool)) (string, error) {
+func readPromptLine(prompt string, br *bufio.Reader, out io.Writer) (string, error) {
+	return readPromptLineCtx(context.Background(), prompt, br, nil, out)
+}
+
+func readSecretLineWithEchoCtx(ctx context.Context, prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer, disableEcho func(*os.File) (func(), bool)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if readSecretHook != nil {
 		return readSecretHook(prompt, stdin, out)
 	}
 	var disabled bool
-	if disableEcho != nil {
-		if f, ok := stdin.(*os.File); ok && f != nil && isInteractiveTerminal(f) {
-			var restore func()
-			restore, disabled = disableEcho(f)
+	var restore func()
+	if f, ok := stdin.(*os.File); ok && f != nil && isInteractiveTerminal(f) {
+		if disableEcho == nil {
+			return "", errors.New("unable to disable terminal echo for passphrase prompt; refusing to read secret with echo enabled")
+		}
+		restore, disabled = disableEcho(f)
+		if !disabled {
 			if restore != nil {
-				defer restore()
+				restore()
 			}
+			return "", errors.New("unable to disable terminal echo for passphrase prompt; refusing to read secret with echo enabled")
 		}
 	}
-	val, err := readPromptLine(prompt, br, out)
+	var restoreOnce sync.Once
+	callRestore := func() {
+		if restore != nil {
+			restoreOnce.Do(restore)
+		}
+	}
+	defer callRestore()
+
+	val, err := readPromptLineCtx(ctx, prompt, br, stdin, out)
+	// Restore terminal echo BEFORE printing trailing newline/errors or returning.
+	callRestore()
 	if disabled && out != nil {
 		fmt.Fprintln(out)
 	}
 	return val, err
 }
 
+func readSecretLineWithEcho(prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer, disableEcho func(*os.File) (func(), bool)) (string, error) {
+	return readSecretLineWithEchoCtx(context.Background(), prompt, br, stdin, out, disableEcho)
+}
+
+func readSecretLineCtx(ctx context.Context, prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer) (string, error) {
+	return readSecretLineWithEchoCtx(ctx, prompt, br, stdin, out, disableTerminalEcho)
+}
+
 func readSecretLine(prompt string, br *bufio.Reader, stdin io.Reader, out io.Writer) (string, error) {
-	return readSecretLineWithEcho(prompt, br, stdin, out, disableTerminalEcho)
+	return readSecretLineCtx(context.Background(), prompt, br, stdin, out)
 }
 
 func runOverride(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "init":
-			return runOverrideInit(args[1:], stdin, stdout, stderr)
+			return runOverrideInit(ctx, args[1:], stdin, stdout, stderr)
 		case "revoke":
-			return runOverrideRevoke(args[1:], stdin, stdout, stderr)
+			return runOverrideRevoke(ctx, args[1:], stdin, stdout, stderr)
 		}
 	}
 	return runOverrideCreate(ctx, args, stdin, stdout, stderr)
@@ -927,7 +1019,7 @@ func detectedOverrideInitBlockedEnv() string {
 	return ""
 }
 
-func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runOverrideInit(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("override init", flag.ContinueOnError)
 	rotate := fs.Bool("rotate", false, "Rotate existing override passphrase")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
@@ -947,6 +1039,9 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 			return 1
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return writePromptReadError(stderr, "override init error", "cancelled", err)
+	}
 	authPath, err := resolveOverrideAuthPath()
 	if err != nil {
 		writeRedactedErrf(stderr, "override init error: %v\n", err)
@@ -955,20 +1050,17 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	br := bufio.NewReader(stdin)
 	now := time.Now().UTC()
 	if *rotate {
-		oldPass, err := readSecretLine("Enter current human override passphrase: ", br, stdin, stdout)
+		oldPass, err := readSecretLineCtx(ctx, "Enter current human override passphrase: ", br, stdin, stdout)
 		if err != nil {
-			writeRedactedErrf(stderr, "override init error: failed reading current passphrase: %v\n", err)
-			return 1
+			return writePromptReadError(stderr, "override init error", "failed reading current passphrase", err)
 		}
-		newPass, err := readSecretLine("Enter new human override passphrase (min 8 chars): ", br, stdin, stdout)
+		newPass, err := readSecretLineCtx(ctx, "Enter new human override passphrase (min 8 chars): ", br, stdin, stdout)
 		if err != nil {
-			writeRedactedErrf(stderr, "override init error: failed reading new passphrase: %v\n", err)
-			return 1
+			return writePromptReadError(stderr, "override init error", "failed reading new passphrase", err)
 		}
-		confirmPass, err := readSecretLine("Confirm new human override passphrase: ", br, stdin, stdout)
+		confirmPass, err := readSecretLineCtx(ctx, "Confirm new human override passphrase: ", br, stdin, stdout)
 		if err != nil {
-			writeRedactedErrf(stderr, "override init error: failed reading confirmation passphrase: %v\n", err)
-			return 1
+			return writePromptReadError(stderr, "override init error", "failed reading confirmation passphrase", err)
 		}
 		if newPass != confirmPass {
 			fmt.Fprintln(stderr, "override init error: passphrases do not match")
@@ -982,15 +1074,13 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		return 0
 	}
 
-	pass, err := readSecretLine("Enter new human override passphrase (min 8 chars): ", br, stdin, stdout)
+	pass, err := readSecretLineCtx(ctx, "Enter new human override passphrase (min 8 chars): ", br, stdin, stdout)
 	if err != nil {
-		writeRedactedErrf(stderr, "override init error: failed reading passphrase: %v\n", err)
-		return 1
+		return writePromptReadError(stderr, "override init error", "failed reading passphrase", err)
 	}
-	confirmPass, err := readSecretLine("Confirm human override passphrase: ", br, stdin, stdout)
+	confirmPass, err := readSecretLineCtx(ctx, "Confirm human override passphrase: ", br, stdin, stdout)
 	if err != nil {
-		writeRedactedErrf(stderr, "override init error: failed reading confirmation passphrase: %v\n", err)
-		return 1
+		return writePromptReadError(stderr, "override init error", "failed reading confirmation passphrase", err)
 	}
 	if pass != confirmPass {
 		fmt.Fprintln(stderr, "override init error: passphrases do not match")
@@ -1004,7 +1094,7 @@ func runOverrideInit(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	return 0
 }
 
-func runOverrideRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runOverrideRevoke(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("override revoke", flag.ContinueOnError)
 	id := fs.String("id", "", "Override ID to revoke (required)")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
@@ -1023,6 +1113,9 @@ func runOverrideRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		fmt.Fprintln(stderr, "override revoke error: crossverify override revoke must be run interactively by a human in a terminal (TTY required)")
 		return 1
 	}
+	if err := ctx.Err(); err != nil {
+		return writePromptReadError(stderr, "override revoke error", "cancelled", err)
+	}
 	authPath, err := resolveOverrideAuthPath()
 	if err != nil {
 		writeRedactedErrf(stderr, "override revoke error: %v\n", err)
@@ -1033,10 +1126,9 @@ func runOverrideRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		return 1
 	}
 	br := bufio.NewReader(stdin)
-	pass, err := readSecretLine("Enter human override passphrase: ", br, stdin, stdout)
+	pass, err := readSecretLineCtx(ctx, "Enter human override passphrase: ", br, stdin, stdout)
 	if err != nil {
-		writeRedactedErrf(stderr, "override revoke error: failed reading passphrase: %v\n", err)
-		return 1
+		return writePromptReadError(stderr, "override revoke error", "failed reading passphrase", err)
 	}
 	if _, err := session.VerifyHumanOverridePassphrase(authPath, pass); err != nil {
 		writeRedactedErrf(stderr, "override revoke error: %v\n", err)
@@ -1151,6 +1243,9 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		fmt.Fprintln(stderr, "override error: crossverify override must be run interactively by a human in a terminal (TTY required)")
 		return 1
 	}
+	if err := ctx.Err(); err != nil {
+		return writePromptReadError(stderr, "override error", "cancelled", err)
+	}
 
 	authPath, err := resolveOverrideAuthPath()
 	if err != nil {
@@ -1163,10 +1258,9 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	}
 
 	br := bufio.NewReader(stdin)
-	pass, err := readSecretLine("Enter human override passphrase: ", br, stdin, stdout)
+	pass, err := readSecretLineCtx(ctx, "Enter human override passphrase: ", br, stdin, stdout)
 	if err != nil {
-		writeRedactedErrf(stderr, "override error: failed reading passphrase: %v\n", err)
-		return 1
+		return writePromptReadError(stderr, "override error", "failed reading passphrase", err)
 	}
 	authFP, err := session.VerifyHumanOverridePassphrase(authPath, pass)
 	if err != nil {
@@ -1327,10 +1421,9 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		}
 	}
 
-	confirm, err := readPromptLine(`Type "OVERRIDE" to issue token: `, br, stdout)
+	confirm, err := readPromptLineCtx(ctx, `Type "OVERRIDE" to issue token: `, br, stdin, stdout)
 	if err != nil {
-		writeRedactedErrf(stderr, "override error: failed reading confirmation: %v\n", err)
-		return 1
+		return writePromptReadError(stderr, "override error", "failed reading confirmation", err)
 	}
 	if strings.TrimSpace(confirm) != "OVERRIDE" {
 		fmt.Fprintln(stderr, `Override cancelled (confirmation did not match "OVERRIDE").`)

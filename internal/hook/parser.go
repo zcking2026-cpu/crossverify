@@ -218,6 +218,133 @@ func hasDynamicPSCreateToken(tokens []shellToken) bool {
 	return false
 }
 
+// stripTrailingNonPOSIXGroupParens scans workSeg once in O(N) time tracking quotes,
+// escapes, comments, and inner parenthesis depth to peel at most maxClose unmatched
+// trailing ')' group delimiters cleanly without quadratic re-scanning.
+func stripTrailingNonPOSIXGroupParens(workSeg string, dialect ShellDialect, maxClose int) (int, string, DenialCode, string) {
+	if maxClose <= 0 || !strings.HasSuffix(workSeg, ")") {
+		return 0, workSeg, DenialNone, ""
+	}
+	var quote byte
+	innerParenDepth := 0
+	var unmatchedTrailing []int
+
+	for i := 0; i < len(workSeg); i++ {
+		ch := workSeg[i]
+		if quote != 0 {
+			unmatchedTrailing = unmatchedTrailing[:0]
+			if dialect == DialectCmd {
+				if ch == '"' {
+					quote = 0
+				}
+				continue
+			}
+			if quote == '\'' {
+				if dialect == DialectPowerShell && ch == '\'' && i+1 < len(workSeg) && workSeg[i+1] == '\'' {
+					i++
+					continue
+				}
+				if ch == '\'' {
+					quote = 0
+				}
+				continue
+			}
+			if dialect == DialectPowerShell {
+				if ch == '`' && i+1 < len(workSeg) {
+					i++
+					continue
+				}
+				if ch == '"' && i+1 < len(workSeg) && workSeg[i+1] == '"' {
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < len(workSeg) && workSeg[i+1] == '(' {
+					endIdx, c, msg := consumeBalancedParen(workSeg, i+1, dialect)
+					if c != DenialNone {
+						return 0, workSeg, c, msg
+					}
+					i = endIdx
+					continue
+				}
+			}
+			if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+
+		if dialect == DialectCmd {
+			if ch == '^' {
+				unmatchedTrailing = unmatchedTrailing[:0]
+				if i+1 < len(workSeg) {
+					i++
+				}
+				continue
+			}
+			if ch == '"' {
+				unmatchedTrailing = unmatchedTrailing[:0]
+				quote = '"'
+				continue
+			}
+		} else {
+			if dialect == DialectPowerShell && ch == '`' {
+				unmatchedTrailing = unmatchedTrailing[:0]
+				if i+1 < len(workSeg) {
+					i++
+				}
+				continue
+			}
+			if ch == '#' && (i == 0 || workSeg[i-1] == ' ' || workSeg[i-1] == '\t' || workSeg[i-1] == '\n' || workSeg[i-1] == '\r' || workSeg[i-1] == ';' || workSeg[i-1] == '(' || workSeg[i-1] == '{') {
+				unmatchedTrailing = unmatchedTrailing[:0]
+				for i+1 < len(workSeg) && workSeg[i+1] != '\n' && workSeg[i+1] != '\r' {
+					i++
+				}
+				continue
+			}
+			if ch == '\'' || ch == '"' {
+				unmatchedTrailing = unmatchedTrailing[:0]
+				quote = ch
+				continue
+			}
+			if (ch == '$' || ch == '@') && i+1 < len(workSeg) && workSeg[i+1] == '(' {
+				unmatchedTrailing = unmatchedTrailing[:0]
+				endIdx, c, msg := consumeBalancedParen(workSeg, i+1, dialect)
+				if c != DenialNone {
+					return 0, workSeg, c, msg
+				}
+				i = endIdx
+				continue
+			}
+		}
+
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			continue
+		}
+		if ch == '(' {
+			unmatchedTrailing = unmatchedTrailing[:0]
+			innerParenDepth++
+			continue
+		}
+		if ch == ')' {
+			if innerParenDepth > 0 {
+				innerParenDepth--
+				unmatchedTrailing = unmatchedTrailing[:0]
+				continue
+			}
+			unmatchedTrailing = append(unmatchedTrailing, i)
+			continue
+		}
+		unmatchedTrailing = unmatchedTrailing[:0]
+	}
+
+	if quote != 0 || len(unmatchedTrailing) == 0 {
+		return 0, workSeg, DenialNone, ""
+	}
+	count := min(len(unmatchedTrailing), maxClose)
+	cutIdx := unmatchedTrailing[len(unmatchedTrailing)-count]
+	return count, strings.TrimSpace(workSeg[:cutIdx]), DenialNone, ""
+}
+
 // taintBranchHintsAgainstBaseline taints any branch hint modified in-place relative to a saved baseline snapshot.
 func taintBranchHintsAgainstBaseline(hints map[string]branchHintState, unknown *bool, baselineHints map[string]branchHintState, baselineUnknown bool) {
 	for k, v := range hints {
@@ -766,21 +893,22 @@ func parseCommandRecursive(cmdLine string, st *parseChainState) ParseResult {
 					}
 				}
 				if strings.HasPrefix(workSeg, "(") && !strings.HasPrefix(workSeg, "$(") && !strings.HasPrefix(workSeg, "@(") {
+					if len(subshellStack) >= maxParenDepth {
+						return failUnsupported(DenialUnsupportedSyntax, "compound group nesting exceeded maximum depth")
+					}
 					subshellStack = append(subshellStack, captureShellFrame())
 					workSeg = strings.TrimSpace(workSeg[1:])
 					continue
 				}
 				break
 			}
-			for strings.HasSuffix(workSeg, ")") {
-				if strings.Count(workSeg, `"`)%2 != 0 || strings.Count(workSeg, `'`)%2 != 0 {
-					break
+			if len(subshellStack) > 0 && strings.HasSuffix(workSeg, ")") {
+				strippedCount, nextSeg, code, msg := stripTrailingNonPOSIXGroupParens(workSeg, cur.dialect, len(subshellStack))
+				if code != DenialNone {
+					return failUnsupported(code, msg)
 				}
-				if trailingParens >= len(subshellStack) {
-					break
-				}
-				trailingParens++
-				workSeg = strings.TrimSpace(workSeg[:len(workSeg)-1])
+				trailingParens += strippedCount
+				workSeg = nextSeg
 			}
 		}
 		popSubshells := func() {

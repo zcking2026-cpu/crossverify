@@ -78,6 +78,7 @@ func TestPackageDataArchitectureBoundaries(t *testing.T) {
 				return nil
 			}
 
+			var allImports []string
 			var internalImports []string
 			for _, imp := range f.Imports {
 				impPath, uerr := strconv.Unquote(imp.Path.Value)
@@ -85,37 +86,20 @@ func TestPackageDataArchitectureBoundaries(t *testing.T) {
 					t.Errorf("%s: unquote import %s: %v", relSlash, imp.Path.Value, uerr)
 					continue
 				}
+				allImports = append(allImports, impPath)
 				if strings.HasPrefix(impPath, modulePrefix) {
 					internalImports = append(internalImports, impPath)
 				}
 			}
 
+			for _, msg := range validateRestrictedImports(pkgDir, isTest, relSlash, allImports) {
+				t.Errorf("%s", msg)
+			}
+
 			switch pkgDir {
 			case "internal/types":
-				// Pure domain core (including its unit tests) MUST import stdlib ONLY.
-				for _, imp := range internalImports {
-					t.Errorf("%s: internal/types must import stdlib only, forbidden import %q", relSlash, imp)
-				}
 				if !isTest {
 					checkNoDisplacedSymbolsInTypes(t, relSlash, f)
-				}
-
-			case "internal/persistence":
-				if !isTest {
-					for _, imp := range internalImports {
-						if imp != "crossverify/internal/types" {
-							t.Errorf("%s: internal/persistence may only import crossverify/internal/types among repo packages, forbidden import %q", relSlash, imp)
-						}
-					}
-				}
-
-			case "internal/transport":
-				if !isTest {
-					for _, imp := range internalImports {
-						if imp != "crossverify/internal/types" {
-							t.Errorf("%s: internal/transport may only import crossverify/internal/types among repo packages, forbidden import %q", relSlash, imp)
-						}
-					}
 				}
 
 			case "internal/config", "internal/sandbox", "internal/gate", "internal/prompts", "internal/engine":
@@ -229,5 +213,93 @@ func checkNoDisplacedSymbolsInTypes(t *testing.T, relSlash string, f *ast.File) 
 				}
 			}
 		}
+	}
+}
+
+func isStdlibImport(impPath string) bool {
+	if impPath == "" || impPath == "C" || impPath == "crossverify" || strings.HasPrefix(impPath, "crossverify/") || strings.HasPrefix(impPath, ".") {
+		return false
+	}
+	firstElem := impPath
+	if idx := strings.IndexByte(impPath, '/'); idx >= 0 {
+		firstElem = impPath[:idx]
+	}
+	return !strings.ContainsRune(firstElem, '.')
+}
+
+func validateRestrictedImports(pkgDir string, isTest bool, relSlash string, allImports []string) []string {
+	var errs []string
+	switch pkgDir {
+	case "internal/types":
+		// Pure domain core (including its unit tests) MUST import stdlib ONLY.
+		for _, imp := range allImports {
+			if !isStdlibImport(imp) {
+				errs = append(errs, relSlash+": internal/types must import stdlib only, forbidden import "+strconv.Quote(imp))
+			}
+		}
+	case "internal/persistence":
+		if !isTest {
+			for _, imp := range allImports {
+				if !isStdlibImport(imp) && imp != "crossverify/internal/types" {
+					errs = append(errs, relSlash+": internal/persistence may only import stdlib or crossverify/internal/types, forbidden import "+strconv.Quote(imp))
+				}
+			}
+		}
+	case "internal/transport":
+		if !isTest {
+			for _, imp := range allImports {
+				if !isStdlibImport(imp) && imp != "crossverify/internal/types" {
+					errs = append(errs, relSlash+": internal/transport may only import stdlib or crossverify/internal/types, forbidden import "+strconv.Quote(imp))
+				}
+			}
+		}
+	}
+	return errs
+}
+
+func TestIsStdlibImport(t *testing.T) {
+	cases := []struct {
+		imp  string
+		want bool
+	}{
+		{imp: "encoding/json", want: true},
+		{imp: "fmt", want: true},
+		{imp: "crypto/sha256", want: true},
+		{imp: "gopkg.in/yaml.v3", want: false},
+		{imp: "github.com/example/pkg", want: false},
+		{imp: "crossverify/internal/types", want: false},
+		{imp: "crossverify", want: false},
+		{imp: "", want: false},
+		{imp: "C", want: false},
+		{imp: "./local", want: false},
+	}
+	for _, tc := range cases {
+		if got := isStdlibImport(tc.imp); got != tc.want {
+			t.Errorf("isStdlibImport(%q) = %v, want %v", tc.imp, got, tc.want)
+		}
+	}
+}
+
+func TestBoundaryValidationRejectsThirdPartyImports(t *testing.T) {
+	if errs := validateRestrictedImports("internal/types", false, "internal/types/x.go", []string{"encoding/json", "errors"}); len(errs) != 0 {
+		t.Fatalf("unexpected violations for stdlib-only types prod: %v", errs)
+	}
+	if errs := validateRestrictedImports("internal/types", false, "internal/types/x.go", []string{"gopkg.in/yaml.v3"}); len(errs) == 0 {
+		t.Fatalf("expected violation for third-party import in internal/types prod")
+	}
+	if errs := validateRestrictedImports("internal/types", true, "internal/types/x_test.go", []string{"gopkg.in/yaml.v3"}); len(errs) == 0 {
+		t.Fatalf("expected violation for third-party import in internal/types test")
+	}
+	if errs := validateRestrictedImports("internal/persistence", false, "internal/persistence/x.go", []string{"encoding/json", "crossverify/internal/types"}); len(errs) != 0 {
+		t.Fatalf("unexpected violations for valid persistence imports: %v", errs)
+	}
+	if errs := validateRestrictedImports("internal/persistence", false, "internal/persistence/x.go", []string{"gopkg.in/yaml.v3"}); len(errs) == 0 {
+		t.Fatalf("expected violation for third-party import in internal/persistence prod")
+	}
+	if errs := validateRestrictedImports("internal/transport", false, "internal/transport/x.go", []string{"time", "crossverify/internal/types"}); len(errs) != 0 {
+		t.Fatalf("unexpected violations for valid transport imports: %v", errs)
+	}
+	if errs := validateRestrictedImports("internal/transport", false, "internal/transport/x.go", []string{"gopkg.in/yaml.v3"}); len(errs) == 0 {
+		t.Fatalf("expected violation for third-party import in internal/transport prod")
 	}
 }

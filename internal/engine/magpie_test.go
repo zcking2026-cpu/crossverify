@@ -551,3 +551,128 @@ func TestMagpieOpenAIEmptyToolCallIDAndUnguardedCommandsRun(t *testing.T) {
 		t.Fatalf("model-hallucinated commands_run should have been wiped, got %+v", out.Eval.Result.Stage2CodeAndTests.CommandsRun)
 	}
 }
+
+func TestMagpieEndToEndDuplicateFindingsAndOptionAssessments(t *testing.T) {
+	sb := makeTempWorkspace(t)
+
+	runOneShot := func(t *testing.T, auditType types.AuditType, round int, prior []types.Finding, submittedOpts []string, payload string) (RoundOutcome, int32, error) {
+		t.Helper()
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []any{map[string]any{
+								"id":       "r1",
+								"type":     "function",
+								"function": map[string]any{"name": "read_file", "arguments": `{"path":"internal/auth.go"}`},
+							}},
+						},
+					}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": payload,
+					},
+				}},
+			})
+		}))
+		defer srv.Close()
+
+		eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+		out, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:            "aud_dup_" + string(auditType),
+			AuditType:          auditType,
+			Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+			Sandbox:            sb,
+			SystemPrompt:       "sys",
+			UserPrompt:         "user",
+			MaxTurns:           5,
+			SubstantiveRound:   round,
+			MaxRounds:          3,
+			PriorFindings:      prior,
+			SubmittedOptionIDs: submittedOpts,
+			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		}, nil)
+		return out, reqCount.Load(), err
+	}
+
+	// 1. Exact duplicate Finding records collapse idempotently and allow PASS when resolved.
+	t.Run("exact_duplicate_findings_pass", func(t *testing.T) {
+		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""},{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""}]}`
+		prior := []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}}
+		out, reqs, err := runOneShot(t, types.AuditCodeDelivery, 2, prior, nil, payload)
+		if err != nil {
+			t.Fatalf("expected clean Gate evaluation without parse retry error, got err=%v", err)
+		}
+		if reqs != 2 {
+			t.Fatalf("expected exactly 2 HTTP calls (0 parse retries), got %d", reqs)
+		}
+		if out.Eval.Result.Verdict != types.VerdictPass || len(out.Eval.Result.Findings) != 1 {
+			t.Fatalf("expected collapsed PASS with 1 finding, got verdict=%q findings=%+v notes=%v", out.Eval.Result.Verdict, out.Eval.Result.Findings, out.Eval.GateNotes)
+		}
+	})
+
+	// 2. Conflicting duplicate Finding.ID records reach Gate -> FAIL with deterministic GateNote & preserved ledger (no parse-retry error!).
+	t.Run("conflicting_duplicate_findings_gate_fail", func(t *testing.T) {
+		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"internal/auth.go:2","evidence":"still broken","counterexample_or_impact":"bypass"},{"id":"F-001","stage":2,"severity":"LOW","status":"FIXED","location":"internal/auth.go:2","evidence":"fixed","counterexample_or_impact":""}]}`
+		prior := []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}}
+		out, reqs, err := runOneShot(t, types.AuditCodeDelivery, 2, prior, nil, payload)
+		if err != nil {
+			t.Fatalf("conflicting duplicate Finding.ID must reach Gate rather than failing with parse error, got err=%v", err)
+		}
+		if reqs != 2 {
+			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
+		}
+		if out.Eval.Result.Verdict != types.VerdictFail {
+			t.Fatalf("expected Gate FAIL on conflicting duplicate Finding.ID, got %q", out.Eval.Result.Verdict)
+		}
+		if len(out.Eval.Result.Findings) != 1 || out.Eval.Result.Findings[0].Status != types.StatusOpen || out.Eval.Result.Findings[0].Severity != types.SeverityHigh {
+			t.Fatalf("expected preserved OPEN/HIGH baseline finding, got %+v", out.Eval.Result.Findings)
+		}
+		if !strings.Contains(strings.Join(out.Eval.GateNotes, "\n"), "conflicting duplicate finding ID") {
+			t.Fatalf("expected deterministic conflict GateNote, got %v", out.Eval.GateNotes)
+		}
+	})
+
+	// 3. Exact duplicate OptionAssessment records collapse cleanly -> PASS.
+	t.Run("exact_duplicate_option_assessments_pass", func(t *testing.T) {
+		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"option_evaluation":{"recommended_option":"A","rationale":"A works","options":[{"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"B","title":"Opt B","feasibility":"RISKY","pros":[],"cons":["slow"],"dealbreakers":[],"codebase_evidence":["internal/auth.go:2"]}]},"findings":[]}`
+		out, reqs, err := runOneShot(t, types.AuditOptionSelection, 1, nil, []string{"A", "B"}, payload)
+		if err != nil {
+			t.Fatalf("expected clean OptionSelection PASS without parse error, got err=%v", err)
+		}
+		if reqs != 2 {
+			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
+		}
+		if out.Eval.Result.Verdict != types.VerdictPass || len(out.Eval.Result.OptionEvaluation.Options) != 2 {
+			t.Fatalf("expected collapsed PASS with 2 options, got verdict=%q opts=%+v notes=%v", out.Eval.Result.Verdict, out.Eval.Result.OptionEvaluation, out.Eval.GateNotes)
+		}
+	})
+
+	// 4. Conflicting duplicate OptionAssessment.OptionID records reach Gate -> FAIL with deterministic GateNote (no parse-retry error!).
+	t.Run("conflicting_duplicate_option_assessments_gate_fail", func(t *testing.T) {
+		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"option_evaluation":{"recommended_option":"A","rationale":"A works","options":[{"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"A","title":"Opt A","feasibility":"INFEASIBLE","pros":[],"cons":[],"dealbreakers":["deadlock"],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"B","title":"Opt B","feasibility":"RISKY","pros":[],"cons":["slow"],"dealbreakers":[],"codebase_evidence":["internal/auth.go:2"]}]},"findings":[]}`
+		out, reqs, err := runOneShot(t, types.AuditOptionSelection, 1, nil, []string{"A", "B"}, payload)
+		if err != nil {
+			t.Fatalf("conflicting duplicate OptionID must reach Gate rather than failing with parse error, got err=%v", err)
+		}
+		if reqs != 2 {
+			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
+		}
+		if out.Eval.Result.Verdict != types.VerdictFail {
+			t.Fatalf("expected Gate FAIL on conflicting duplicate OptionID, got %q", out.Eval.Result.Verdict)
+		}
+		if !strings.Contains(strings.Join(out.Eval.GateNotes, "\n"), "conflicting duplicate assessments for option_id") {
+			t.Fatalf("expected deterministic conflict GateNote, got %v", out.Eval.GateNotes)
+		}
+	})
+}
