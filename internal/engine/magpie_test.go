@@ -643,6 +643,43 @@ func TestMagpieEndToEndDuplicateFindingsAndOptionAssessments(t *testing.T) {
 		}
 	})
 
+	// 2b. Two identical top-level findings omitting stage (0) + matching legacy nested stage2.findings entry
+	//     must apply stage inference consistently to BOTH copies -> collapses cleanly to 1 finding with Stage=2 and PASS!
+	t.Run("exact_duplicate_omitted_stage_legacy_nested_pass", func(t *testing.T) {
+		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[{"id":"F-001","severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""}]},"stage3_security_invariants":{},"findings":[{"id":"F-001","severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""},{"id":"F-001","severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""}]}`
+		prior := []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}}
+		out, reqs, err := runOneShot(t, types.AuditCodeDelivery, 2, prior, nil, payload)
+		if err != nil {
+			t.Fatalf("expected clean Gate evaluation without parse retry error, got err=%v", err)
+		}
+		if reqs != 2 {
+			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
+		}
+		if out.Eval.Result.Verdict != types.VerdictPass || len(out.Eval.Result.Findings) != 1 || out.Eval.Result.Findings[0].Stage != 2 || len(out.Eval.GateNotes) != 0 {
+			t.Fatalf("expected collapsed PASS with 1 finding at Stage=2 and 0 notes, got verdict=%q findings=%+v notes=%v",
+				out.Eval.Result.Verdict, out.Eval.Result.Findings, out.Eval.GateNotes)
+		}
+	})
+
+	// 2c. Genuinely conflicting omitted-stage top-level findings + nested stage2.findings entry -> STILL caught as Gate conflict!
+	t.Run("conflicting_omitted_stage_with_legacy_nested_gate_fail", func(t *testing.T) {
+		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[{"id":"F-001","severity":"HIGH","status":"OPEN","location":"internal/auth.go:2","summary":"claim A","evidence":"still broken","counterexample_or_impact":"bypass"}]},"stage3_security_invariants":{},"findings":[{"id":"F-001","severity":"HIGH","status":"OPEN","location":"internal/auth.go:2","summary":"claim A","evidence":"still broken","counterexample_or_impact":"bypass"},{"id":"F-001","severity":"HIGH","status":"OPEN","location":"internal/auth.go:2","summary":"claim B","evidence":"still broken","counterexample_or_impact":"bypass"}]}`
+		prior := []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}}
+		out, reqs, err := runOneShot(t, types.AuditCodeDelivery, 2, prior, nil, payload)
+		if err != nil {
+			t.Fatalf("conflicting omitted-stage Finding.ID must reach Gate rather than failing with parse error, got err=%v", err)
+		}
+		if reqs != 2 {
+			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
+		}
+		if out.Eval.Result.Verdict != types.VerdictFail {
+			t.Fatalf("expected Gate FAIL on conflicting omitted-stage top-level findings, got %q", out.Eval.Result.Verdict)
+		}
+		if !strings.Contains(strings.Join(out.Eval.GateNotes, "\n"), "conflicting duplicate finding ID") {
+			t.Fatalf("expected deterministic conflict GateNote, got %v", out.Eval.GateNotes)
+		}
+	})
+
 	// 3. Exact duplicate OptionAssessment records collapse cleanly -> PASS.
 	t.Run("exact_duplicate_option_assessments_pass", func(t *testing.T) {
 		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"option_evaluation":{"recommended_option":"A","rationale":"A works","options":[{"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"B","title":"Opt B","feasibility":"RISKY","pros":[],"cons":["slow"],"dealbreakers":[],"codebase_evidence":["internal/auth.go:2"]}]},"findings":[]}`

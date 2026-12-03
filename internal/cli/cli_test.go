@@ -1649,6 +1649,156 @@ func TestPhase3CLICredentialRedaction(t *testing.T) {
 	}
 }
 
+func TestF004DoctorRedactsSensitiveTokens(t *testing.T) {
+	t.Run("unreachable_health_body_url_host_family_paths_and_models", func(t *testing.T) {
+		const (
+			secretBody  = "1111111111111111111111111111111111111111111111111111111111111111"
+			secretURL   = "2222222222222222222222222222222222222222222222222222222222222222"
+			secretFam   = "3333333333333333333333333333333333333333333333333333333333333333"
+			secretCfg   = "4444444444444444444444444444444444444444444444444444444444444444"
+			secretSess  = "5555555555555555555555555555555555555555555555555555555555555555"
+			secretModel = "6666666666666666666666666666666666666666666666666666666666666666"
+		)
+		tokBody := "ovr_aaaa1111bbbb2222." + secretBody
+		tokURL := "ovr_cccc3333dddd4444." + secretURL
+		tokFam := "ovr_eeee5555ffff6666." + secretFam
+		tokCfg := "ovr_0000111122223333." + secretCfg
+		tokSess := "ovr_4444555566667777." + secretSess
+		tokModel := "ovr_88889999aaaabbbb." + secretModel
+
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprintf(w, "upstream error with token %s", tokBody)
+		}))
+		defer mock.Close()
+
+		base := t.TempDir()
+		cfgPath := filepath.Join(base, "config_"+tokCfg+".yaml")
+		sessDir := filepath.Join(base, "sessions_"+tokSess)
+		cfgYAML := fmt.Sprintf(`magpie:
+  base_url: "%s/gw_%s/v1"
+  api_key: magpie
+models:
+  - alias: "alias_%s"
+    family: "fam_%s"
+    engine: magpie-api
+    model: "model_%s"
+`, mock.URL, tokURL, tokModel, tokModel, tokModel)
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+		t.Setenv("CROSSVERIFY_HOST_FAMILY", tokFam)
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when Magpie health fails, got 0 (out=%q err=%q)", out.String(), errOut.String())
+		}
+
+		combined := out.String() + "\n" + errOut.String()
+		for _, leaked := range []string{
+			tokBody, secretBody,
+			tokURL, secretURL,
+			tokFam, secretFam,
+			tokCfg, secretCfg,
+			tokSess, secretSess,
+			tokModel, secretModel,
+		} {
+			if strings.Contains(combined, leaked) {
+				t.Fatalf("doctor leaked sensitive token material %q\nstdout:\n%s\nstderr:\n%s", leaked, out.String(), errOut.String())
+			}
+		}
+
+		for _, linePrefix := range []string{
+			"Config path:",
+			"Sessions dir:",
+			"Magpie URL:",
+			"Host family:",
+			"Magpie status: UNREACHABLE",
+		} {
+			var foundLine string
+			for _, line := range strings.Split(out.String(), "\n") {
+				if strings.Contains(line, linePrefix) {
+					foundLine = line
+					break
+				}
+			}
+			if foundLine == "" || !strings.Contains(foundLine, "ovr_[REDACTED]") {
+				t.Fatalf("expected %q line to include redacted placeholder ovr_[REDACTED], got line=%q\nfull stdout:\n%s", linePrefix, foundLine, out.String())
+			}
+		}
+	})
+
+	t.Run("reachable_same_family_and_missing_config_paths_redacted", func(t *testing.T) {
+		const (
+			secretFam = "7777777777777777777777777777777777777777777777777777777777777777"
+			secretCfg = "8888888888888888888888888888888888888888888888888888888888888888"
+		)
+		tokFam := "ovr_abcd1234ef005678." + secretFam
+		tokCfg := "ovr_1234abcd5678ef00." + secretCfg
+
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []any{map[string]any{"id": "codex/gpt-5.4"}},
+			})
+		}))
+		defer mock.Close()
+
+		base := t.TempDir()
+		cfgPath := filepath.Join(base, "cfg_"+tokCfg+".yaml")
+		cfgYAML := fmt.Sprintf(`magpie:
+  base_url: "%s/v1"
+  api_key: magpie
+models:
+  - alias: codex-gpt
+    family: "%s"
+    engine: magpie-api
+    model: codex/gpt-5.4
+`, mock.URL, tokFam)
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", filepath.Join(base, "sessions"))
+		t.Setenv("CROSSVERIFY_HOST_FAMILY", tokFam)
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when no cross-family model is usable, got 0 (out=%q err=%q)", out.String(), errOut.String())
+		}
+		combined := out.String() + "\n" + errOut.String()
+		for _, leaked := range []string{tokFam, secretFam, tokCfg, secretCfg} {
+			if strings.Contains(combined, leaked) {
+				t.Fatalf("doctor leaked sensitive token %q\nstdout:\n%s\nstderr:\n%s", leaked, out.String(), errOut.String())
+			}
+		}
+		if !strings.Contains(out.String(), "ovr_[REDACTED]") || !strings.Contains(errOut.String(), "ovr_[REDACTED]") {
+			t.Fatalf("expected ovr_[REDACTED] in both stdout and stderr\nstdout:\n%s\nstderr:\n%s", out.String(), errOut.String())
+		}
+
+		// Missing config path with token in CROSSVERIFY_CONFIG also must not leak in starter config instructions.
+		missingCfg := filepath.Join(base, "missing_"+tokCfg+".yaml")
+		t.Setenv("CROSSVERIFY_CONFIG", missingCfg)
+		out.Reset()
+		errOut.Reset()
+		code = Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for missing config, got 0")
+		}
+		if strings.Contains(out.String()+errOut.String(), tokCfg) || strings.Contains(out.String()+errOut.String(), secretCfg) {
+			t.Fatalf("doctor leaked missing config path token\nstdout:\n%s\nstderr:\n%s", out.String(), errOut.String())
+		}
+		if !strings.Contains(out.String(), "Create ") || !strings.Contains(out.String(), "ovr_[REDACTED]") {
+			t.Fatalf("expected redacted Create <path> prompt for missing config, got:\n%s", out.String())
+		}
+	})
+}
+
 func testAckFile() (*os.File, bool) {
 	raw := strings.TrimSpace(os.Getenv("CROSSVERIFY_TEST_ACK_FD"))
 	if raw == "" {

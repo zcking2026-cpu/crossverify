@@ -275,23 +275,9 @@ func normalizeFindingFields(f *types.Finding) error {
 	return nil
 }
 
-func findingsConflict(a, b types.Finding) string {
-	if a.Severity != b.Severity {
-		return fmt.Sprintf("severity %s vs %s", a.Severity, b.Severity)
-	}
-	if a.Status != b.Status {
-		return fmt.Sprintf("status %s vs %s", a.Status, b.Status)
-	}
-	if a.Stage != 0 && b.Stage != 0 && a.Stage != b.Stage {
-		return fmt.Sprintf("stage %d vs %d", a.Stage, b.Stage)
-	}
-	if a.Location != b.Location {
-		return fmt.Sprintf("location %q vs %q", a.Location, b.Location)
-	}
-	if a.OptionID != b.OptionID {
-		return fmt.Sprintf("option_id %q vs %q", a.OptionID, b.OptionID)
-	}
-	return ""
+func sameFindingExceptStage(a, b types.Finding) bool {
+	a.Stage = b.Stage
+	return a == b
 }
 
 func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
@@ -331,18 +317,14 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 
 	// Process top-level findings first; duplicate explicit IDs pass through to Gate for
 	// deterministic exact-collapse or conflict rejection rather than failing parsing.
-	byID := map[string]types.Finding{}
-	idxByID := map[string]int{}
+	indicesByID := map[string][]int{}
 	topExplicitIDs := map[string]bool{}
 	for _, f := range raw.Findings {
 		if err := normalizeFindingFields(&f); err != nil {
 			return nil, err
 		}
 		if f.ID != "" {
-			if _, exists := byID[f.ID]; !exists {
-				byID[f.ID] = f
-				idxByID[f.ID] = len(res.Findings)
-			}
+			indicesByID[f.ID] = append(indicesByID[f.ID], len(res.Findings))
 			topExplicitIDs[f.ID] = true
 		}
 		res.Findings = append(res.Findings, f)
@@ -386,26 +368,24 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 					return err
 				}
 				if f.ID != "" {
-					if existing, exists := byID[f.ID]; exists {
-						if findingsConflict(existing, f) == "" {
-							// F-022: Persist inferred stage onto canonical entry when top-level omitted stage (0)
-							// so a conflicting second nested stage assignment is passed to Gate rather than collapsed.
-							if existing.Stage == 0 && f.Stage != 0 {
-								existing.Stage = f.Stage
-								byID[f.ID] = existing
-								if canonIdx, ok := idxByID[f.ID]; ok {
-									res.Findings[canonIdx].Stage = f.Stage
-								}
+					if idxs := indicesByID[f.ID]; len(idxs) > 0 {
+						alreadyPresent := false
+						for _, existingIdx := range idxs {
+							// F-022: Persist inferred stage consistently onto every equivalent omitted-stage
+							// entry (identical content aside from Stage == 0) while leaving genuinely
+							// conflicting entries untouched so Gate detects real conflicts and collapses exact repeats.
+							if res.Findings[existingIdx].Stage == 0 && f.Stage != 0 && sameFindingExceptStage(res.Findings[existingIdx], f) {
+								res.Findings[existingIdx].Stage = f.Stage
 							}
-							if f == existing {
-								continue
+							if res.Findings[existingIdx] == f {
+								alreadyPresent = true
 							}
 						}
-						res.Findings = append(res.Findings, f)
-						continue
+						if alreadyPresent {
+							continue
+						}
 					}
-					byID[f.ID] = f
-					idxByID[f.ID] = len(res.Findings)
+					indicesByID[f.ID] = append(indicesByID[f.ID], len(res.Findings))
 				}
 				res.Findings = append(res.Findings, f)
 			default:
@@ -428,9 +408,9 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 			for {
 				cand := fmt.Sprintf("F-%03d", nextSeq)
 				nextSeq++
-				if _, used := byID[cand]; !used {
+				if _, used := indicesByID[cand]; !used {
 					res.Findings[i].ID = cand
-					byID[cand] = res.Findings[i]
+					indicesByID[cand] = []int{i}
 					break
 				}
 			}

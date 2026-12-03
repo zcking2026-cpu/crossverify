@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1677,5 +1678,189 @@ func TestConflictingDuplicateClaimsCrossRoundPersistenceAndRollback(t *testing.T
 	if restored[0].ID != "F-001" || restored[0].OptionID != "optA" || restored[0].Location != "a.go:10" ||
 		restored[1].ID != "F-001#conflict-1" || restored[1].OptionID != "optB" || restored[1].Location != "b.go:20" {
 		t.Fatalf("RestoreUnresolvedPriorFindings lost or misordered conflicting claim: %+v", restored)
+	}
+}
+
+func TestOverlappingConflictGroupsDeterministicMergeAndBlocking(t *testing.T) {
+	facts := &memPathFactsView{
+		resolved: map[bool]map[string]struct {
+			rel     string
+			missing bool
+			ok      bool
+		}{
+			false: {
+				"a.go": {rel: "a.go", missing: false, ok: true},
+				"b.go": {rel: "b.go", missing: false, ok: true},
+				"c.go": {rel: "c.go", missing: false, ok: true},
+			},
+			true: {
+				"a.go": {rel: "a.go", missing: false, ok: true},
+				"b.go": {rel: "b.go", missing: false, ok: true},
+				"c.go": {rel: "c.go", missing: false, ok: true},
+			},
+		},
+	}
+	eng := NewDecisionEngine()
+	baseEvs := []types.FileEvidence{
+		{Path: "a.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-a"},
+		{Path: "b.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-b"},
+		{Path: "c.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-c"},
+	}
+	optA := types.OptionAssessment{OptionID: "optA", Feasibility: "RISKY", CodebaseEvidence: []string{"a.go:5"}}
+	optB := types.OptionAssessment{OptionID: "optB", Feasibility: "VIABLE", CodebaseEvidence: []string{"b.go:5"}}
+
+	prior := []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusOpen, OptionID: "optA", Location: "a.go:10", Summary: "prior parent bug"},
+		{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusOpen, OptionID: "optB", Location: "b.go:20", Summary: "prior child bug"},
+	}
+
+	p0 := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "optA", Location: "a.go:10", Summary: "parent A raised HIGH"}
+	p1 := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "optB", Location: "b.go:20", Summary: "parent B raised HIGH"}
+	c0 := types.Finding{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optB", Location: "b.go:20", Summary: "child fixed at LOW"}
+	c1 := types.Finding{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusOpen, OptionID: "optB", Location: "b.go:20", Summary: "child open at LOW"}
+
+	perms := [][]types.Finding{
+		{p0, p1, c0, c1},
+		{p1, p0, c0, c1},
+		{p0, p1, c1, c0},
+		{p1, p0, c1, c0},
+		{c0, c1, p0, p1},
+		{c1, c0, p0, p1},
+		{c0, c1, p1, p0},
+		{c1, c0, p1, p0},
+		{p0, c0, p1, c1},
+	}
+
+	makeOptIn := func(round int, pr []types.Finding, fs []types.Finding) EvalInput {
+		return EvalInput{
+			AuditType:          types.AuditOptionSelection,
+			WorkspaceRoot:      "/virtual/repo",
+			SubstantiveRound:   round,
+			MaxRounds:          5,
+			SubmittedOptionIDs: []string{"optA", "optB"},
+			InspectedEvidence:  baseEvs,
+			PriorFindings:      pr,
+			Result: &types.RoundResult{
+				Verdict: types.VerdictPass,
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "optB",
+					Options:           []types.OptionAssessment{optA, optB},
+				},
+				Findings: fs,
+			},
+		}
+	}
+
+	var baselineOut EvalOutput
+	var baselineRestored []types.Finding
+	var baselineNotes []string
+	for idx, perm := range perms {
+		out := eng.Evaluate(makeOptIn(2, prior, perm), facts)
+		if out.Result.Verdict != types.VerdictFail {
+			t.Fatalf("perm %d: expected Gate FAIL, got %q notes=%v", idx, out.Result.Verdict, out.GateNotes)
+		}
+		if !strings.Contains(strings.Join(out.GateNotes, "\n"), "blocking HIGH finding F-001#conflict-1") {
+			t.Fatalf("perm %d: expected policy option_selection blocking HIGH note for F-001#conflict-1 on optB, got notes=%v findings=%+v",
+				idx, out.GateNotes, out.Result.Findings)
+		}
+		var childOut *types.Finding
+		for i := range out.Result.Findings {
+			if out.Result.Findings[i].ID == "F-001#conflict-1" {
+				childOut = &out.Result.Findings[i]
+				break
+			}
+		}
+		if childOut == nil || childOut.Severity != types.SeverityHigh || !IsUnresolvedFindingStatus(childOut.Status) ||
+			childOut.Location != "b.go:20" || childOut.OptionID != "optB" {
+			t.Fatalf("perm %d: F-001#conflict-1 lost HIGH severity or verified prior binding: %+v (all=%+v)",
+				idx, childOut, out.Result.Findings)
+		}
+
+		restored, notes := RestoreUnresolvedPriorFindings(perm, prior)
+		var childRestored *types.Finding
+		for i := range restored {
+			if restored[i].ID == "F-001#conflict-1" {
+				childRestored = &restored[i]
+				break
+			}
+		}
+		if childRestored == nil || childRestored.Severity != types.SeverityHigh || !IsUnresolvedFindingStatus(childRestored.Status) ||
+			childRestored.Location != "b.go:20" || childRestored.OptionID != "optB" {
+			t.Fatalf("perm %d: RestoreUnresolvedPriorFindings lost HIGH severity or verified prior binding on F-001#conflict-1: %+v (all=%+v)",
+				idx, childRestored, restored)
+		}
+
+		if idx == 0 {
+			baselineOut = out
+			baselineRestored = restored
+			baselineNotes = notes
+		} else {
+			if !reflect.DeepEqual(out, baselineOut) {
+				t.Fatalf("perm %d: EvaluateRound output diverged from baseline:\nperm: %+v\nbase: %+v", idx, out, baselineOut)
+			}
+			if !reflect.DeepEqual(restored, baselineRestored) || !reflect.DeepEqual(notes, baselineNotes) {
+				t.Fatalf("perm %d: RestoreUnresolvedPriorFindings diverged from baseline:\nperm: %+v (%v)\nbase: %+v (%v)",
+					idx, restored, notes, baselineRestored, baselineNotes)
+			}
+		}
+	}
+
+	// Follow-up round carrying persisted ledger forward (closing only F-001, omitting F-001#conflict-1)
+	// MUST STILL block optB at HIGH severity!
+	outR3 := eng.Evaluate(makeOptIn(3, baselineOut.Result.Findings, []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "optA", Location: "a.go:10"},
+	}), facts)
+	if outR3.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(outR3.GateNotes, "\n"), "blocking HIGH finding F-001#conflict-1") {
+		t.Fatalf("follow-up round must still block optB via retained HIGH severity on F-001#conflict-1, got verdict=%q notes=%v findings=%+v",
+			outR3.Result.Verdict, outR3.GateNotes, outR3.Result.Findings)
+	}
+
+	// Child conflict group trying to relocate F-001#conflict-1 away from verified prior (b.go:20, optB)
+	// MUST preserve (b.go:20, optB), HIGH severity, AND materialize extra claim F-001#conflict-1#conflict-1 deterministically!
+	cReloc := types.Finding{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optA", Location: "c.go:30", Summary: "child relocated"}
+	relocPerms := [][]types.Finding{
+		{p0, p1, c0, cReloc},
+		{cReloc, c0, p1, p0},
+	}
+	outRelocA := eng.Evaluate(makeOptIn(2, prior, relocPerms[0]), facts)
+	outRelocB := eng.Evaluate(makeOptIn(2, prior, relocPerms[1]), facts)
+	if !reflect.DeepEqual(outRelocA, outRelocB) {
+		t.Fatalf("relocated overlapping conflict groups diverged across permutations:\nA: %+v\nB: %+v", outRelocA, outRelocB)
+	}
+	resRelocA, notesRelocA := RestoreUnresolvedPriorFindings(relocPerms[0], prior)
+	resRelocB, notesRelocB := RestoreUnresolvedPriorFindings(relocPerms[1], prior)
+	if !reflect.DeepEqual(resRelocA, resRelocB) || !reflect.DeepEqual(notesRelocA, notesRelocB) {
+		t.Fatalf("RestoreUnresolvedPriorFindings relocated overlapping conflict groups diverged:\nA: %+v\nB: %+v", resRelocA, resRelocB)
+	}
+	var foundChild, foundGrandChild bool
+	for _, f := range outRelocA.Result.Findings {
+		if f.ID == "F-001#conflict-1" && f.Severity == types.SeverityHigh && f.Location == "b.go:20" && f.OptionID == "optB" {
+			foundChild = true
+		}
+		if f.ID == "F-001#conflict-1#conflict-1" && f.Location == "c.go:30" && f.OptionID == "optA" {
+			foundGrandChild = true
+		}
+	}
+	if !foundChild || !foundGrandChild {
+		t.Fatalf("expected both retained HIGH F-001#conflict-1 at (b.go:20, optB) and F-001#conflict-1#conflict-1 at (c.go:30, optA), got %+v", outRelocA.Result.Findings)
+	}
+
+	// Overlapping conflict groups inside PriorFindings when omitted from cur must ALSO merge deterministically and retain HIGH!
+	priorOverlapA := []types.Finding{p0, p1, c0, c1}
+	priorOverlapB := []types.Finding{c1, c0, p1, p0}
+	omittedA, omittedNotesA := RestoreUnresolvedPriorFindings(nil, priorOverlapA)
+	omittedB, omittedNotesB := RestoreUnresolvedPriorFindings(nil, priorOverlapB)
+	if !reflect.DeepEqual(omittedA, omittedB) || !reflect.DeepEqual(omittedNotesA, omittedNotesB) {
+		t.Fatalf("omitted overlapping prior conflict groups diverged:\nA: %+v\nB: %+v", omittedA, omittedB)
+	}
+	var omittedChild *types.Finding
+	for i := range omittedA {
+		if omittedA[i].ID == "F-001#conflict-1" {
+			omittedChild = &omittedA[i]
+			break
+		}
+	}
+	if omittedChild == nil || omittedChild.Severity != types.SeverityHigh {
+		t.Fatalf("expected omitted overlapping F-001#conflict-1 to retain HIGH severity, got %+v", omittedA)
 	}
 }

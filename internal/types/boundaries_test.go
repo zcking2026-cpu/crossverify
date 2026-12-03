@@ -1,17 +1,23 @@
 package types
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
 func TestPackageDataArchitectureBoundaries(t *testing.T) {
+	requireStdlibPackages(t)
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
@@ -216,15 +222,70 @@ func checkNoDisplacedSymbolsInTypes(t *testing.T, relSlash string, f *ast.File) 
 	}
 }
 
+var (
+	stdlibPackagesOnce sync.Once
+	stdlibPackagesSet  map[string]struct{}
+	stdlibPackagesErr  error
+)
+
+func runGoListStd() ([]byte, error) {
+	cmd := exec.Command("go", "list", "std")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("go list std failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func fetchStdlibPackages(runner func() ([]byte, error)) (map[string]struct{}, error) {
+	if runner == nil {
+		return nil, errors.New("go list std runner is nil")
+	}
+	out, err := runner()
+	if err != nil {
+		return nil, err
+	}
+	pkgs := make(map[string]struct{})
+	for _, pkg := range strings.Fields(string(out)) {
+		// Exclude GOROOT-vendored packages (e.g. vendor/golang.org/x/...) from public stdlib.
+		if strings.HasPrefix(pkg, "vendor/") {
+			continue
+		}
+		pkgs[pkg] = struct{}{}
+	}
+	if len(pkgs) == 0 {
+		return nil, errors.New("go list std returned an empty package set")
+	}
+	return pkgs, nil
+}
+
+func loadStdlibPackages() (map[string]struct{}, error) {
+	stdlibPackagesOnce.Do(func() {
+		stdlibPackagesSet, stdlibPackagesErr = fetchStdlibPackages(runGoListStd)
+	})
+	return stdlibPackagesSet, stdlibPackagesErr
+}
+
+func requireStdlibPackages(t *testing.T) {
+	t.Helper()
+	if _, err := loadStdlibPackages(); err != nil {
+		t.Fatalf("failed to load Go standard library packages via `go list std`: %v", err)
+	}
+}
+
 func isStdlibImport(impPath string) bool {
-	if impPath == "" || impPath == "C" || impPath == "crossverify" || strings.HasPrefix(impPath, "crossverify/") || strings.HasPrefix(impPath, ".") {
+	if impPath == "" || impPath == "C" || strings.HasPrefix(impPath, ".") {
 		return false
 	}
-	firstElem := impPath
-	if idx := strings.IndexByte(impPath, '/'); idx >= 0 {
-		firstElem = impPath[:idx]
+	pkgs, err := loadStdlibPackages()
+	if err != nil {
+		// Fail loudly rather than silently falling back to an unsafe heuristic.
+		panic(fmt.Sprintf("isStdlibImport(%q): %v", impPath, err))
 	}
-	return !strings.ContainsRune(firstElem, '.')
+	_, ok := pkgs[impPath]
+	return ok
 }
 
 func validateRestrictedImports(pkgDir string, isTest bool, relSlash string, allImports []string) []string {
@@ -258,6 +319,7 @@ func validateRestrictedImports(pkgDir string, isTest bool, relSlash string, allI
 }
 
 func TestIsStdlibImport(t *testing.T) {
+	requireStdlibPackages(t)
 	cases := []struct {
 		imp  string
 		want bool
@@ -265,6 +327,10 @@ func TestIsStdlibImport(t *testing.T) {
 		{imp: "encoding/json", want: true},
 		{imp: "fmt", want: true},
 		{imp: "crypto/sha256", want: true},
+		{imp: "nonstdpkg", want: false},
+		{imp: "nonstdpkg/sub", want: false},
+		{imp: "vendor/golang.org/x/crypto/hkdf", want: false},
+		{imp: "internal/types", want: false},
 		{imp: "gopkg.in/yaml.v3", want: false},
 		{imp: "github.com/example/pkg", want: false},
 		{imp: "crossverify/internal/types", want: false},
@@ -280,9 +346,29 @@ func TestIsStdlibImport(t *testing.T) {
 	}
 }
 
+func TestFetchStdlibPackagesFailsLoudlyOnError(t *testing.T) {
+	if _, err := fetchStdlibPackages(func() ([]byte, error) {
+		return nil, errors.New("simulated go list std failure")
+	}); err == nil {
+		t.Fatalf("expected error when go list std fails, got nil")
+	}
+	if _, err := fetchStdlibPackages(func() ([]byte, error) {
+		return []byte("   \n\t"), nil
+	}); err == nil {
+		t.Fatalf("expected error when go list std returns empty output, got nil")
+	}
+}
+
 func TestBoundaryValidationRejectsThirdPartyImports(t *testing.T) {
+	requireStdlibPackages(t)
 	if errs := validateRestrictedImports("internal/types", false, "internal/types/x.go", []string{"encoding/json", "errors"}); len(errs) != 0 {
 		t.Fatalf("unexpected violations for stdlib-only types prod: %v", errs)
+	}
+	if errs := validateRestrictedImports("internal/types", false, "internal/types/x.go", []string{"nonstdpkg"}); len(errs) == 0 {
+		t.Fatalf("expected violation for dotless non-stdlib import in internal/types prod")
+	}
+	if errs := validateRestrictedImports("internal/types", true, "internal/types/x_test.go", []string{"nonstdpkg/sub"}); len(errs) == 0 {
+		t.Fatalf("expected violation for dotless non-stdlib subpackage import in internal/types test")
 	}
 	if errs := validateRestrictedImports("internal/types", false, "internal/types/x.go", []string{"gopkg.in/yaml.v3"}); len(errs) == 0 {
 		t.Fatalf("expected violation for third-party import in internal/types prod")

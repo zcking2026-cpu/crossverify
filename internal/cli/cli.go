@@ -124,11 +124,19 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 }
 
-func writeRedactedErr(w io.Writer, msg string) {
+func writeRedacted(w io.Writer, msg string) {
 	if w == nil || msg == "" {
 		return
 	}
 	_, _ = io.WriteString(w, hook.RedactSensitiveTokens(msg))
+}
+
+func writeRedactedf(w io.Writer, format string, args ...any) {
+	writeRedacted(w, fmt.Sprintf(format, args...))
+}
+
+func writeRedactedErr(w io.Writer, msg string) {
+	writeRedacted(w, msg)
 }
 
 func writeRedactedErrf(w io.Writer, format string, args ...any) {
@@ -173,28 +181,28 @@ func runDoctor(ctx context.Context, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "crossverify doctor (%s)\n", Version)
-	fmt.Fprintf(stdout, "  Config path:   %s", cfgPath)
+	writeRedactedf(stdout, "crossverify doctor (%s)\n", Version)
+	writeRedactedf(stdout, "  Config path:   %s", cfgPath)
 	if cfgMissing {
-		fmt.Fprintf(stdout, " (NOT FOUND — using defaults)\n")
+		writeRedacted(stdout, " (NOT FOUND — using defaults)\n")
 	} else {
-		fmt.Fprintf(stdout, " (loaded)\n")
+		writeRedacted(stdout, " (loaded)\n")
 	}
-	fmt.Fprintf(stdout, "  Sessions dir:  %s\n", sessionsDir())
-	fmt.Fprintf(stdout, "  Magpie URL:    %s\n", cfg.Magpie.BaseURL)
+	writeRedactedf(stdout, "  Sessions dir:  %s\n", sessionsDir())
+	writeRedactedf(stdout, "  Magpie URL:    %s\n", cfg.Magpie.BaseURL)
 	hostFam := config.DetectHostFamily("", os.Getenv("CROSSVERIFY_HOST_FAMILY"), "")
 	if hostFam == "" {
-		fmt.Fprintf(stdout, "  Host family:   (unset via CROSSVERIFY_HOST_FAMILY; will detect from MCP clientInfo)\n")
+		writeRedacted(stdout, "  Host family:   (unset via CROSSVERIFY_HOST_FAMILY; will detect from MCP clientInfo)\n")
 	} else {
-		fmt.Fprintf(stdout, "  Host family:   %s\n", hostFam)
+		writeRedactedf(stdout, "  Host family:   %s\n", hostFam)
 	}
 
 	eng := engine.NewMagpieAPIEngine(cfg.Magpie, prompts.NewBuilder(cfg.PromptsDir))
 	health := eng.Health(ctx)
 	if health.Reachable {
-		fmt.Fprintf(stdout, "  Magpie status: reachable (%d models advertised)\n", len(health.AvailableModels))
+		writeRedactedf(stdout, "  Magpie status: reachable (%d models advertised)\n", len(health.AvailableModels))
 	} else {
-		fmt.Fprintf(stdout, "  Magpie status: UNREACHABLE (%s)\n", health.Error)
+		writeRedactedf(stdout, "  Magpie status: UNREACHABLE (%s)\n", health.Error)
 	}
 
 	availSet := map[string]bool{}
@@ -204,8 +212,8 @@ func runDoctor(ctx context.Context, stdout, stderr io.Writer) int {
 
 	usableModels := 0
 	if len(cfg.Models) == 0 {
-		fmt.Fprintf(stdout, "\nNo models configured yet. Create %s with a starter config:\n\n", cfgPath)
-		fmt.Fprintf(stdout, `magpie:
+		writeRedactedf(stdout, "\nNo models configured yet. Create %s with a starter config:\n\n", cfgPath)
+		writeRedacted(stdout, `magpie:
   base_url: "http://127.0.0.1:3425/v1"
   api_key: "magpie"
 defaults:
@@ -229,7 +237,7 @@ models:
     reasoning_effort: "high"
 `)
 	} else {
-		fmt.Fprintf(stdout, "\nConfigured models (default reviewer_count=%d, reverify_scope=%s):\n", cfg.Defaults.ReviewerCount, cfg.Defaults.ReverifyScope)
+		writeRedactedf(stdout, "\nConfigured models (default reviewer_count=%d, reverify_scope=%s):\n", cfg.Defaults.ReviewerCount, cfg.Defaults.ReverifyScope)
 		for _, m := range cfg.Models {
 			inMagpie := health.Reachable && availSet[strings.ToLower(m.Model)]
 			presence := "not in /v1/models"
@@ -242,7 +250,7 @@ models:
 					usableModels++
 				}
 			}
-			fmt.Fprintf(stdout, "  - %-16s family=%-10s model=%-32s [%s]\n", m.Alias, m.Family, m.Model, presence)
+			writeRedactedf(stdout, "  - %-16s family=%-10s model=%-32s [%s]\n", m.Alias, m.Family, m.Model, presence)
 		}
 	}
 
@@ -250,14 +258,14 @@ models:
 		return 1
 	}
 	if len(cfg.Models) == 0 {
-		fmt.Fprintln(stderr, "doctor error: no reviewer models are configured in config.yaml")
+		writeRedactedErr(stderr, "doctor error: no reviewer models are configured in config.yaml\n")
 		return 1
 	}
 	if usableModels == 0 {
 		if hostFam != "" && !cfg.Defaults.AllowSameFamily {
 			writeRedactedErrf(stderr, "doctor error: no online cross-family reviewer model is available in Magpie for host family %q\n", hostFam)
 		} else {
-			fmt.Fprintln(stderr, "doctor error: none of the configured reviewer models are online in Magpie /v1/models")
+			writeRedactedErr(stderr, "doctor error: none of the configured reviewer models are online in Magpie /v1/models\n")
 		}
 		return 1
 	}

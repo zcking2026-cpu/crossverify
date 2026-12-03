@@ -454,3 +454,199 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 		t.Fatalf("reverify prompt must state code_delivery inline: Rule 1 option while keeping real-file range requirement:\n%s", reverifyPrompt)
 	}
 }
+
+func TestV11LegacyStageInferenceDuplicateAndConflictEdgeCases(t *testing.T) {
+	// 1. Two identical top-level findings omitting stage (0) + matching legacy nested stage2.findings entry
+	//    -> BOTH top-level copies receive Stage=2, so Gate collapses cleanly to 1 finding with PASS.
+	exactDupOmittedStage := `{
+  "verdict": "PASS",
+  "derived_invariants": [{"id": "INV-1", "description": "ok", "source_ref": "inline:scope"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "inline:scope"}],
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "FIXED", "location": "inline:scope", "summary": "dup", "evidence": "verified", "counterexample_or_impact": ""}
+  ]},
+  "stage3_security_invariants": {},
+  "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "FIXED", "location": "inline:scope", "summary": "dup", "evidence": "verified", "counterexample_or_impact": ""},
+    {"id": "F-001", "severity": "HIGH", "status": "FIXED", "location": "inline:scope", "summary": "dup", "evidence": "verified", "counterexample_or_impact": ""}
+  ]
+}`
+	resExact, err := ParseRoundResult(exactDupOmittedStage)
+	if err != nil {
+		t.Fatalf("expected identical omitted-stage duplicates + legacy nested to parse, got err: %v", err)
+	}
+	if len(resExact.Findings) != 2 || resExact.Findings[0].Stage != 2 || resExact.Findings[1].Stage != 2 {
+		t.Fatalf("expected both top-level duplicates to receive Stage=2, got %+v", resExact.Findings)
+	}
+	gateExact := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resExact,
+	})
+	if gateExact.Result.Verdict != types.VerdictPass || len(gateExact.Result.Findings) != 1 || gateExact.Result.Findings[0].Stage != 2 {
+		t.Fatalf("expected clean Gate PASS collapsing to 1 finding with Stage=2, got verdict=%q findings=%+v notes=%v",
+			gateExact.Result.Verdict, gateExact.Result.Findings, gateExact.GateNotes)
+	}
+
+	// 2a. Conflicting top-level findings omitting stage (differing ONLY in summary) + nested stage2 matching first
+	//     -> conflicting second entry must NOT be collapsed; Gate still detects conflict and FAILS.
+	conflictSummaryOmitted := `{
+  "verdict": "PASS",
+  "derived_invariants": [{"id": "INV-1", "description": "ok", "source_ref": "a.go:1"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "a.go:1"}],
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "claim A", "evidence": "e", "counterexample_or_impact": "i"}
+  ]},
+  "stage3_security_invariants": {},
+  "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "claim A", "evidence": "e", "counterexample_or_impact": "i"},
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "claim B", "evidence": "e", "counterexample_or_impact": "i"}
+  ]
+}`
+	resConfSum, err := ParseRoundResult(conflictSummaryOmitted)
+	if err != nil {
+		t.Fatalf("expected conflicting omitted-stage summary entries to parse, got err: %v", err)
+	}
+	if len(resConfSum.Findings) != 2 || resConfSum.Findings[0].Stage != 2 || resConfSum.Findings[1].Stage != 0 {
+		t.Fatalf("expected only matching entry to get Stage=2 and conflicting entry untouched (Stage=0), got %+v", resConfSum.Findings)
+	}
+	gateConfSum := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resConfSum,
+	})
+	if gateConfSum.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(gateConfSum.GateNotes, "\n"), "conflicting duplicate finding ID") {
+		t.Fatalf("expected Gate FAIL on conflicting summary, got verdict=%q notes=%v", gateConfSum.Result.Verdict, gateConfSum.GateNotes)
+	}
+
+	// 2b. Conflicting top-level findings omitting stage where nested stage2 matches the SECOND entry (or NEITHER).
+	conflictSecondMatch := `{
+  "verdict": "PASS",
+  "derived_invariants": [{"id": "INV-1", "description": "ok", "source_ref": "a.go:1"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "a.go:1"}],
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
+    {"id": "F-001", "severity": "LOW", "status": "FIXED", "location": "a.go:1", "summary": "fixed", "evidence": "e2", "counterexample_or_impact": ""}
+  ]},
+  "stage3_security_invariants": {},
+  "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "open", "evidence": "e1", "counterexample_or_impact": "i"},
+    {"id": "F-001", "severity": "LOW", "status": "FIXED", "location": "a.go:1", "summary": "fixed", "evidence": "e2", "counterexample_or_impact": ""}
+  ]
+}`
+	resSecond, err := ParseRoundResult(conflictSecondMatch)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(resSecond.Findings) != 2 || resSecond.Findings[0].Stage != 0 || resSecond.Findings[1].Stage != 2 {
+		t.Fatalf("expected first entry Stage=0 untouched and second entry Stage=2, got %+v", resSecond.Findings)
+	}
+	gateSecond := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resSecond,
+	})
+	if gateSecond.Result.Verdict != types.VerdictFail {
+		t.Fatalf("expected Gate FAIL when nested stage2 matches second conflicting top-level entry, got %q", gateSecond.Result.Verdict)
+	}
+
+	conflictNeitherMatch := `{
+  "verdict": "PASS",
+  "derived_invariants": [{"id": "INV-1", "description": "ok", "source_ref": "a.go:1"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "a.go:1"}],
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
+    {"id": "F-001", "severity": "MEDIUM", "status": "OPEN", "location": "b.go:2", "summary": "third", "evidence": "e3", "counterexample_or_impact": "i3"}
+  ]},
+  "stage3_security_invariants": {},
+  "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "open", "evidence": "e1", "counterexample_or_impact": "i"},
+    {"id": "F-001", "severity": "LOW", "status": "FIXED", "location": "a.go:1", "summary": "fixed", "evidence": "e2", "counterexample_or_impact": ""}
+  ]
+}`
+	resNeither, err := ParseRoundResult(conflictNeitherMatch)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(resNeither.Findings) != 3 || resNeither.Findings[0].Stage != 0 || resNeither.Findings[1].Stage != 0 || resNeither.Findings[2].Stage != 2 {
+		t.Fatalf("expected conflicting top-level entries untouched (Stage=0) and nested Stage=2 appended, got %+v", resNeither.Findings)
+	}
+	gateNeither := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resNeither,
+	})
+	if gateNeither.Result.Verdict != types.VerdictFail {
+		t.Fatalf("expected Gate FAIL when nested stage2 matches neither conflicting top-level entry, got %q", gateNeither.Result.Verdict)
+	}
+
+	// 3. Multiple nested stages (stage2.findings AND stage3.findings) with the same ID:
+	//    top-level copies receiving Stage=2 must NOT be clobbered to Stage=3, and Stage=3 entry is passed to Gate -> FAIL!
+	multiNestedSameID := `{
+  "verdict": "PASS",
+  "derived_invariants": [{"id": "INV-1", "description": "ok", "source_ref": "a.go:1"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "a.go:1"}],
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "dup", "evidence": "e", "counterexample_or_impact": "i"}
+  ]},
+  "stage3_security_invariants": {"findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "dup", "evidence": "e", "counterexample_or_impact": "i"}
+  ]},
+  "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "dup", "evidence": "e", "counterexample_or_impact": "i"},
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "a.go:1", "summary": "dup", "evidence": "e", "counterexample_or_impact": "i"}
+  ]
+}`
+	resMulti, err := ParseRoundResult(multiNestedSameID)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(resMulti.Findings) != 3 || resMulti.Findings[0].Stage != 2 || resMulti.Findings[1].Stage != 2 || resMulti.Findings[2].Stage != 3 {
+		t.Fatalf("expected top-level duplicates pinned to Stage=2 without clobbering and stage3 preserved at Stage=3, got %+v", resMulti.Findings)
+	}
+	gateMulti := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resMulti,
+	})
+	if gateMulti.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(gateMulti.GateNotes, "\n"), "conflicting duplicate finding ID") {
+		t.Fatalf("expected Gate FAIL on conflicting stage 2 vs stage 3, got verdict=%q notes=%v", gateMulti.Result.Verdict, gateMulti.GateNotes)
+	}
+
+	// 3b. Two conflicting top-level findings omitting stage (differing by summary), matched separately by stage2 and stage3:
+	//     each receives ONLY its matching stage without cross-clobbering, and Gate detects the conflict.
+	splitNestedStages := `{
+  "verdict": "PASS",
+  "derived_invariants": [{"id": "INV-1", "description": "ok", "source_ref": "inline:scope"}],
+  "stage1_plan_checks": [{"requirement": "req", "status": "IMPLEMENTED", "evidence": "inline:scope"}],
+  "stage2_code_and_tests": {"test_integrity_status": "SOLID", "commands_run": [], "requested_host_commands": [], "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "inline:scope", "summary": "s2", "evidence": "e", "counterexample_or_impact": "i"}
+  ]},
+  "stage3_security_invariants": {"findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "inline:scope", "summary": "s3", "evidence": "e", "counterexample_or_impact": "i"}
+  ]},
+  "findings": [
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "inline:scope", "summary": "s2", "evidence": "e", "counterexample_or_impact": "i"},
+    {"id": "F-001", "severity": "HIGH", "status": "OPEN", "location": "inline:scope", "summary": "s3", "evidence": "e", "counterexample_or_impact": "i"}
+  ]
+}`
+	resSplit, err := ParseRoundResult(splitNestedStages)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(resSplit.Findings) != 2 || resSplit.Findings[0].Stage != 2 || resSplit.Findings[1].Stage != 3 {
+		t.Fatalf("expected [Stage=2, Stage=3] without cross-clobbering, got %+v", resSplit.Findings)
+	}
+	gateSplit := gate.EvaluateRound(gate.EvalInput{
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resSplit,
+	})
+	if gateSplit.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(gateSplit.GateNotes, "\n"), "conflicting duplicate finding ID") {
+		t.Fatalf("expected Gate FAIL on split stage2/stage3 conflict, got verdict=%q notes=%v", gateSplit.Result.Verdict, gateSplit.GateNotes)
+	}
+}

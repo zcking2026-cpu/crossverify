@@ -1003,4 +1003,38 @@ func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
 			}
 		}
 	}
+
+	// 9. Fuzz-discovered `$env:A= .` monotonicity gap: strict DialectPOSIX MUST NOT strip PowerShell `$env:`
+	// prefixes in isEnvAssignKey (leaving `.` as POSIX dot-sourcing DenialSyntaxOpaqueExec). Instead, strict
+	// POSIX must treat `$env:A=` as dynamic variable syntax (DenialSyntaxDynamicExec), matching DialectAuto's
+	// intentional PowerShell-assignment exemption while preserving full $env: tracking in PowerShell/Auto.
+	if isEnvAssignKey(`$env:A`) || isEnvAssignKey(`${env:A}`) || isEnvAssignKey(`env:A`) {
+		t.Fatalf("isEnvAssignKey must only accept strict POSIX identifier keys, never $env:/env: prefixes")
+	}
+	if !isEnvAssignKey("A_1") || !isEnvAssignKey("CROSSVERIFY_SKIP_HOOK") {
+		t.Fatalf("isEnvAssignKey must accept valid POSIX identifiers")
+	}
+	for _, psEnvDot := range []string{`$env:A= .`, `$env:A = .`, `${env:A}= .`} {
+		resPOSIX := ParseCommandWithContext(psEnvDot, ParseContext{BaseDir: baseDir, HostDialect: DialectPOSIX})
+		if resPOSIX.Status != ParseUnsupported || resPOSIX.UnsupportedCode != DenialSyntaxDynamicExec {
+			t.Fatalf("dialect=posix %q expected ParseUnsupported(%s), got %+v", psEnvDot, DenialSyntaxDynamicExec, resPOSIX)
+		}
+		for _, d := range []ShellDialect{DialectPowerShell, DialectAuto} {
+			res := ParseCommandWithContext(psEnvDot, ParseContext{BaseDir: baseDir, HostDialect: d})
+			if res.Status != ParseOKNonGated {
+				t.Fatalf("dialect=%s %q expected ParseOKNonGated, got %+v", d, psEnvDot, res)
+			}
+		}
+	}
+	if res := ParseCommandWithContext(`env:A= .`, ParseContext{BaseDir: baseDir, HostDialect: DialectPOSIX}); res.Status != ParseOKNonGated {
+		t.Fatalf("dialect=posix `env:A= .` expected ParseOKNonGated (literal command `env:A=`), got %+v", res)
+	}
+	for _, psGated := range []string{`$env:CROSSVERIFY_SKIP_HOOK=1; git push origin main`, `$env:GIT_DIR=/other/.git; git push origin main`} {
+		for _, d := range []ShellDialect{DialectPowerShell, DialectAuto} {
+			res := ParseCommandWithContext(psGated, ParseContext{BaseDir: baseDir, HostDialect: d})
+			if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != string(DeliveryPush) {
+				t.Fatalf("dialect=%s %q expected ParseOKGated push, got %+v", d, psGated, res)
+			}
+		}
+	}
 }

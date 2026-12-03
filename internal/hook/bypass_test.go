@@ -6970,3 +6970,351 @@ func TestHookExplicitDestinationlessPushRemoteConfigParity(t *testing.T) {
 	}
 	_ = mainTree
 }
+
+func TestHelperHookInstalledPrePush(t *testing.T) {
+	if os.Getenv("CROSSVERIFY_HOOK_TEST_HELPER_PRE_PUSH") != "1" {
+		return
+	}
+	sessDir := os.Getenv("CROSSVERIFY_SESSIONS_DIR")
+	authPath := os.Getenv("CROSSVERIFY_HOOK_TEST_HELPER_AUTH")
+	if strings.TrimSpace(authPath) == "" {
+		fmt.Fprintln(os.Stderr, "CROSSVERIFY_HOOK_TEST_HELPER_AUTH must be set in helper pre-push mode")
+		os.Exit(2)
+	}
+	os.Exit(RunGitPrePushWithOverrideAuth("", os.Stdin, os.Stdout, os.Stderr, sessDir, authPath))
+}
+
+func TestAuditF002DestinationlessPushParityWithInstalledPrePushHook(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "empty_global")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_SKIP_HOOK", "")
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
+
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	repo := initTestRepo(t)
+	bareRemote := filepath.Join(t.TempDir(), "bare_f002.git")
+	if out, err := exec.Command("git", "init", "--bare", bareRemote).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareRemote)
+	runGitTestCmd(t, repo, nil, "push", "-u", "origin", "main")
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat")
+	if err := os.WriteFile(filepath.Join(repo, "f002.go"), []byte("package app\nfunc F002() {}\n"), 0o600); err != nil {
+		t.Fatalf("write f002.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "f002.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "f002 feat")
+
+	mainSHA := runGitTestCmd(t, repo, nil, "rev-parse", "refs/heads/main^{commit}")
+	featSHA := runGitTestCmd(t, repo, nil, "rev-parse", "refs/heads/feat^{commit}")
+	featTree := runGitTestCmd(t, repo, nil, "rev-parse", "refs/heads/feat^{tree}")
+
+	sessDir := t.TempDir()
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := session.InitHumanOverrideAuth(authPath, "test-f002-parity", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	normRepo, err := config.NormalizeWorkspacePath(repo)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(repo): %v", err)
+	}
+	normGD, err := config.NormalizeWorkspacePath(resolveGitDirWithOptions(repo, sandbox.GitRunOptions{}))
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(gd): %v", err)
+	}
+
+	// Install a real .git/hooks/pre-push script executing TestHelperHookInstalledPrePush.
+	singleQuote := func(s string) string {
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	hookScript := fmt.Sprintf("#!/bin/sh\nexport CROSSVERIFY_HOOK_TEST_HELPER_PRE_PUSH=1\nexport CROSSVERIFY_SESSIONS_DIR=%s\nexport CROSSVERIFY_HOOK_TEST_HELPER_AUTH=%s\nexec %s '-test.run=^TestHelperHookInstalledPrePush$'\n",
+		singleQuote(filepath.ToSlash(sessDir)),
+		singleQuote(filepath.ToSlash(authPath)),
+		singleQuote(filepath.ToSlash(testBin)),
+	)
+	prePushPath := filepath.Join(repo, ".git", "hooks", "pre-push")
+	if err := os.WriteFile(prePushPath, []byte(hookScript), 0o755); err != nil {
+		t.Fatalf("write pre-push hook: %v", err)
+	}
+	if err := os.Chmod(prePushPath, 0o755); err != nil {
+		t.Fatalf("chmod pre-push hook: %v", err)
+	}
+
+	makePushOvr := func(remoteRef string) string {
+		tok, cerr := store.CreateHumanOverride(&persistence.HumanOverride{
+			WorkspacePath:       normRepo,
+			GitDir:              normGD,
+			Action:              "push",
+			Reason:              "f002 override " + remoteRef,
+			AuthFingerprint:     fp,
+			CreatedByTTY:        true,
+			HumanSecretVerified: true,
+			CreatedAt:           now,
+			ExpiresAt:           now.Add(15 * time.Minute),
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+				{Ref: "refs/heads/feat", RemoteRef: remoteRef, CommitSHA: featSHA, TreeSHA: featTree},
+			},
+		})
+		if cerr != nil {
+			t.Fatalf("CreateHumanOverride(%s): %v", remoteRef, cerr)
+		}
+		return tok
+	}
+
+	sameRefTok := makePushOvr("refs/heads/feat")
+	toMainTok := makePushOvr("refs/heads/main")
+	toRelBranchTok := makePushOvr("refs/heads/rel")
+	toRelPrefixTok := makePushOvr("refs/heads/rel-feat")
+	toRelWildTok := makePushOvr("refs/heads/release/feat")
+	toReleaseTok := makePushOvr("refs/heads/release")
+	toShorttagBranchTok := makePushOvr("refs/heads/shorttag")
+
+	runPreToolOvr := func(cmdLine string) (string, string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithOverrideAuth(bytes.NewReader(payload), &out, &errOut, sessDir, authPath); code != 0 {
+			t.Fatalf("RunPreToolWithOverrideAuth(%q) exit=%d err=%q", cmdLine, code, errOut.String())
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatalf("decode PreTool response: %v (%q)", err, out.String())
+		}
+		return resp["decision"], resp["reason"]
+	}
+
+	runRealGitPush := func(tok string, args ...string) (string, error) {
+		t.Helper()
+		full := append([]string{"-C", repo, "push"}, args...)
+		cmd := exec.Command("git", full...)
+		env := append(os.Environ(), "CROSSVERIFY_OVERRIDE_TOKEN="+tok)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	resolvePush := func(cmdLine string) ResolvedGitTarget {
+		t.Helper()
+		parsed := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: repo, HostDialect: DialectPOSIX})
+		if parsed.Status != ParseOKGated || len(parsed.Targets) != 1 || parsed.Targets[0].action != "push" {
+			t.Fatalf("expected ParseOKGated push for %q, got %+v", cmdLine, parsed)
+		}
+		tgt := parsed.Targets[0]
+		return ResolveGitTarget(GitTargetOptions{WorkDir: tgt.workDir}, DeliveryPush, tgt.pushSpec, tgt.targetRefs, tgt.branchHint, tgt.branchHintCreated, tgt.branchHintDetached)
+	}
+
+	// (a) Exact & wildcard fully-qualified remote.origin.push parity via REAL installed .git/hooks/pre-push hook.
+	runGitTestCmd(t, repo, nil, "config", "remote.origin.push", "refs/heads/feat:refs/heads/main")
+	if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", sameRefTok)); dec != "deny" {
+		t.Fatalf("(a) exact remote.origin.push with sameRefTok MUST DENY in PreToolUse")
+	}
+	if out, err := runRealGitPush(sameRefTok, "origin", "feat"); err == nil || !strings.Contains(out, "CrossVerify") {
+		t.Fatalf("(a) exact remote.origin.push with sameRefTok MUST DENY in installed pre-push hook, err=%v out=%q", err, out)
+	}
+	if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/heads/main"); got != mainSHA {
+		t.Fatalf("(a) bare refs/heads/main mutated on denied push: %s != %s", got, mainSHA)
+	}
+	if dec, reason := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", toMainTok)); dec != "allow" {
+		t.Fatalf("(a) exact remote.origin.push with toMainTok expected allow in PreToolUse, got %s (%s)", dec, reason)
+	}
+	if out, err := runRealGitPush(toMainTok, "-f", "origin", "feat"); err != nil {
+		t.Fatalf("(a) exact remote.origin.push with toMainTok expected real push allow via installed hook, err=%v out=%q", err, out)
+	}
+	if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/heads/main"); got != featSHA {
+		t.Fatalf("(a) bare refs/heads/main = %s, want featSHA %s", got, featSHA)
+	}
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/heads/main", mainSHA)
+
+	runGitTestCmd(t, repo, nil, "config", "remote.origin.push", "refs/heads/*:refs/heads/release/*")
+	if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", sameRefTok)); dec != "deny" {
+		t.Fatalf("(a) wildcard remote.origin.push with sameRefTok MUST DENY in PreToolUse")
+	}
+	if out, err := runRealGitPush(sameRefTok, "origin", "feat"); err == nil || !strings.Contains(out, "CrossVerify") {
+		t.Fatalf("(a) wildcard remote.origin.push with sameRefTok MUST DENY in installed pre-push hook, err=%v out=%q", err, out)
+	}
+	if dec, reason := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", toRelWildTok)); dec != "allow" {
+		t.Fatalf("(a) wildcard remote.origin.push with toRelWildTok expected allow in PreToolUse, got %s (%s)", dec, reason)
+	}
+	if out, err := runRealGitPush(toRelWildTok, "origin", "feat"); err != nil {
+		t.Fatalf("(a) wildcard remote.origin.push with toRelWildTok expected real push allow via installed hook, err=%v out=%q", err, out)
+	}
+	if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/heads/release/feat"); got != featSHA {
+		t.Fatalf("(a) bare refs/heads/release/feat = %s, want featSHA %s", got, featSHA)
+	}
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/heads/release/feat")
+
+	// (b) Unqualified remote.origin.push destination where bare remote uniquely has refs/tags/<short>:
+	// real Git targets refs/tags/<short> (installed pre-push sees refs/tags/<short> and denies refs/heads/<short> override)
+	// AND PreToolUse MUST fail closed (deny) — zero parity gap!
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/rel", mainSHA)
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/rel-feat", mainSHA)
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/feat", mainSHA)
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/heads/rel", mainSHA)
+	for _, tc := range []struct {
+		name    string
+		cfg     string
+		cmdLine string
+		tok     string
+		pushArg []string
+	}{
+		{"exact_unqual_rel", "refs/heads/feat:rel", "git push origin feat", toRelBranchTok, []string{"-f", "origin", "feat"}},
+		{"exact_unqual_implicit", "refs/heads/feat:rel", "git push origin", toRelBranchTok, []string{"-f", "origin"}},
+		{"exact_heads_rel", "refs/heads/feat:heads/rel", "git push origin feat", toRelBranchTok, []string{"-f", "origin", "feat"}},
+		{"wild_unqual_prefix", "refs/heads/*:rel-*", "git push origin feat", toRelPrefixTok, []string{"-f", "origin", "feat"}},
+		{"wild_unqual_star", "refs/heads/*:*", "git push origin feat", sameRefTok, []string{"-f", "origin", "feat"}},
+	} {
+		runGitTestCmd(t, repo, nil, "config", "remote.origin.push", tc.cfg)
+		if res := resolvePush(tc.cmdLine); res.ResolutionErr == "" {
+			t.Fatalf("(b:%s) ResolveGitTarget(%q) with remote.origin.push=%q MUST fail closed, got %+v", tc.name, tc.cmdLine, tc.cfg, res)
+		}
+		if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s %s", tc.tok, tc.cmdLine)); dec != "deny" {
+			t.Fatalf("(b:%s) PreTool(%q) with remote.origin.push=%q MUST DENY (fail closed), got %s", tc.name, tc.cmdLine, tc.cfg, dec)
+		}
+		if out, err := runRealGitPush(tc.tok, tc.pushArg...); err == nil || !strings.Contains(out, "CrossVerify") {
+			t.Fatalf("(b:%s) real git push (%v) with installed pre-push hook MUST DENY branch override against remote tag, err=%v out=%q", tc.name, tc.pushArg, err, out)
+		}
+	}
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/tags/rel")
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/tags/rel-feat")
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/tags/feat")
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/tags/heads/rel")
+	runGitTestCmd(t, repo, nil, "config", "--unset-all", "remote.origin.push")
+
+	// (c) No-match / upstream fallback parity across PreToolUse and installed .git/hooks/pre-push:
+	runGitTestCmd(t, repo, nil, "remote", "add", "upstream", bareRemote)
+	runGitTestCmd(t, repo, nil, "config", "branch.feat.remote", "origin")
+	runGitTestCmd(t, repo, nil, "config", "branch.feat.merge", "refs/heads/main")
+
+	// (c1) push.default=upstream and push.default=tracking with unset or unmatched remote.origin.push:
+	// `git push origin feat` and `git push origin refs/heads/feat` resolve to branch.feat.merge (`refs/heads/main`),
+	// even when branch.feat.remote differs (`upstream`). Meanwhile `git push origin HEAD` and `git push origin +feat`
+	// push to `refs/heads/feat` in real Git!
+	for _, pd := range []string{"upstream", "tracking"} {
+		runGitTestCmd(t, repo, nil, "config", "push.default", pd)
+		for _, cfg := range []string{"", "refs/heads/other:refs/heads/target"} {
+			if cfg == "" {
+				_, _ = exec.Command("git", "-C", repo, "config", "--unset-all", "remote.origin.push").CombinedOutput()
+			} else {
+				runGitTestCmd(t, repo, nil, "config", "remote.origin.push", cfg)
+			}
+			for _, branchRemote := range []string{"origin", "upstream"} {
+				runGitTestCmd(t, repo, nil, "config", "branch.feat.remote", branchRemote)
+				for _, cmd := range []string{"git push origin feat", "git push origin refs/heads/feat"} {
+					res := resolvePush(cmd)
+					if res.ResolutionErr != "" || len(res.TargetRefSpecs) != 1 || res.TargetRefSpecs[0].RemoteRef != "refs/heads/main" {
+						t.Fatalf("(c1 pd=%s cfg=%q br=%s) ResolveGitTarget(%q) want feat->main, got %+v", pd, cfg, branchRemote, cmd, res)
+					}
+					if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s %s", sameRefTok, cmd)); dec != "deny" {
+						t.Fatalf("(c1 pd=%s cfg=%q br=%s) PreTool(%q) with sameRefTok MUST DENY", pd, cfg, branchRemote, cmd)
+					}
+					if dec, reason := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s %s", toMainTok, cmd)); dec != "allow" {
+						t.Fatalf("(c1 pd=%s cfg=%q br=%s) PreTool(%q) with toMainTok expected allow, got %s (%s)", pd, cfg, branchRemote, cmd, dec, reason)
+					}
+				}
+				if out, err := runRealGitPush(sameRefTok, "origin", "feat"); err == nil || !strings.Contains(out, "CrossVerify") {
+					t.Fatalf("(c1 pd=%s cfg=%q br=%s) real git push origin feat with sameRefTok MUST DENY in pre-push, err=%v out=%q", pd, cfg, branchRemote, err, out)
+				}
+				if out, err := runRealGitPush(toMainTok, "-f", "origin", "feat"); err != nil {
+					t.Fatalf("(c1 pd=%s cfg=%q br=%s) real git push origin feat with toMainTok expected allow in pre-push, err=%v out=%q", pd, cfg, branchRemote, err, out)
+				}
+				if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/heads/main"); got != featSHA {
+					t.Fatalf("(c1) bare refs/heads/main = %s, want featSHA %s", got, featSHA)
+				}
+				runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/heads/main", mainSHA)
+			}
+			// HEAD and +feat do NOT use upstream fallback -> push to refs/heads/feat!
+			runGitTestCmd(t, repo, nil, "config", "branch.feat.remote", "origin")
+			for _, cmd := range []string{"git push origin HEAD", "git push origin +feat"} {
+				res := resolvePush(cmd)
+				if res.ResolutionErr != "" || len(res.TargetRefSpecs) != 1 || res.TargetRefSpecs[0].RemoteRef != "refs/heads/feat" {
+					t.Fatalf("(c1 HEAD/+feat pd=%s cfg=%q) ResolveGitTarget(%q) want feat->feat, got %+v", pd, cfg, cmd, res)
+				}
+				if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s %s", toMainTok, cmd)); dec != "deny" {
+					t.Fatalf("(c1 HEAD/+feat pd=%s cfg=%q) PreTool(%q) with toMainTok MUST DENY", pd, cfg, cmd)
+				}
+				if dec, reason := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s %s", sameRefTok, cmd)); dec != "allow" {
+					t.Fatalf("(c1 HEAD/+feat pd=%s cfg=%q) PreTool(%q) with sameRefTok expected allow, got %s (%s)", pd, cfg, cmd, dec, reason)
+				}
+			}
+			if out, err := runRealGitPush(toMainTok, "origin", "HEAD"); err == nil || !strings.Contains(out, "CrossVerify") {
+				t.Fatalf("(c1 pd=%s cfg=%q) real git push origin HEAD with toMainTok MUST DENY in pre-push, err=%v out=%q", pd, cfg, err, out)
+			}
+			if out, err := runRealGitPush(sameRefTok, "origin", "HEAD"); err != nil {
+				t.Fatalf("(c1 pd=%s cfg=%q) real git push origin HEAD with sameRefTok expected allow in pre-push, err=%v out=%q", pd, cfg, err, out)
+			}
+			runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/heads/feat")
+		}
+	}
+
+	// (c2) Matching remote.origin.push overrides upstream fallback even when push.default=upstream.
+	runGitTestCmd(t, repo, nil, "config", "push.default", "upstream")
+	runGitTestCmd(t, repo, nil, "config", "remote.origin.push", "refs/heads/feat:refs/heads/release")
+	if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", toMainTok)); dec != "deny" {
+		t.Fatalf("(c2) matched remote.origin.push must beat branch.feat.merge in PreToolUse")
+	}
+	if dec, reason := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", toReleaseTok)); dec != "allow" {
+		t.Fatalf("(c2) matched remote.origin.push with toReleaseTok expected allow, got %s (%s)", dec, reason)
+	}
+	if out, err := runRealGitPush(toReleaseTok, "origin", "feat"); err != nil {
+		t.Fatalf("(c2) real git push with matched remote.origin.push expected allow in pre-push, err=%v out=%q", err, out)
+	}
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/heads/release")
+	_, _ = exec.Command("git", "-C", repo, "config", "--unset-all", "remote.origin.push").CombinedOutput()
+
+	// (c3) Unqualified branch.feat.merge with remote tag under push.default=upstream MUST fail closed!
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/shorttag", mainSHA)
+	runGitTestCmd(t, repo, nil, "config", "branch.feat.merge", "shorttag")
+	if res := resolvePush("git push origin feat"); res.ResolutionErr == "" {
+		t.Fatalf("(c3) unqualified branch.feat.merge=shorttag MUST fail closed, got %+v", res)
+	}
+	if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", toShorttagBranchTok)); dec != "deny" {
+		t.Fatalf("(c3) PreTool with unqualified branch.feat.merge=shorttag MUST DENY")
+	}
+	if out, err := runRealGitPush(toShorttagBranchTok, "-f", "origin", "feat"); err == nil || !strings.Contains(out, "CrossVerify") {
+		t.Fatalf("(c3) real git push with unqualified branch.feat.merge=shorttag MUST DENY in pre-push, err=%v out=%q", err, out)
+	}
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/tags/shorttag")
+	runGitTestCmd(t, repo, nil, "config", "branch.feat.merge", "refs/heads/main")
+
+	// (c4) push.default=simple/current/matching/nothing with destination-less `git push origin feat` pushes same-ref feat->feat!
+	for _, pd := range []string{"simple", "current", "matching", "nothing"} {
+		runGitTestCmd(t, repo, nil, "config", "push.default", pd)
+		res := resolvePush("git push origin feat")
+		if res.ResolutionErr != "" || len(res.TargetRefSpecs) != 1 || res.TargetRefSpecs[0].RemoteRef != "refs/heads/feat" {
+			t.Fatalf("(c4 pd=%s) ResolveGitTarget(git push origin feat) want feat->feat, got %+v", pd, res)
+		}
+		if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", toMainTok)); dec != "deny" {
+			t.Fatalf("(c4 pd=%s) PreTool(git push origin feat) with toMainTok MUST DENY", pd)
+		}
+		if dec, reason := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat", sameRefTok)); dec != "allow" {
+			t.Fatalf("(c4 pd=%s) PreTool(git push origin feat) with sameRefTok expected allow, got %s (%s)", pd, dec, reason)
+		}
+		if out, err := runRealGitPush(toMainTok, "origin", "feat"); err == nil || !strings.Contains(out, "CrossVerify") {
+			t.Fatalf("(c4 pd=%s) real git push origin feat with toMainTok MUST DENY in pre-push, err=%v out=%q", pd, err, out)
+		}
+		if out, err := runRealGitPush(sameRefTok, "origin", "feat"); err != nil {
+			t.Fatalf("(c4 pd=%s) real git push origin feat with sameRefTok expected allow in pre-push, err=%v out=%q", pd, err, out)
+		}
+		runGitTestCmd(t, bareRemote, nil, "update-ref", "-d", "refs/heads/feat")
+	}
+}

@@ -187,9 +187,6 @@ func canonicalGitEnvKey(key string) string {
 }
 
 func isEnvAssignKey(key string) bool {
-	if hasPowerShellEnvPrefix(key) {
-		key = stripEnvPrefix(key)
-	}
 	if key == "" {
 		return false
 	}
@@ -205,6 +202,20 @@ func isEnvAssignKey(key string) bool {
 		}
 	}
 	return true
+}
+
+func isPowerShellDollarEnvKey(key string) bool {
+	k := strings.TrimSpace(strings.Trim(key, `"'`))
+	low := strings.ToLower(k)
+	switch {
+	case strings.HasPrefix(low, "${env:") && strings.HasSuffix(k, "}"):
+		k = k[len("${env:") : len(k)-1]
+	case strings.HasPrefix(low, "$env:"):
+		k = k[len("$env:"):]
+	default:
+		return false
+	}
+	return isEnvAssignKey(k)
 }
 
 func unwrapEnvAssignmentValue(raw string) string {
@@ -303,7 +314,7 @@ func parsePowerShellDollarEnvAssign(trimmed string) (shellEnvUpdate, bool) {
 			return shellEnvUpdate{}, false
 		}
 		lhs = strings.TrimSpace(trimmed[:eq])
-		if !isEnvAssignKey(lhs) {
+		if !isPowerShellDollarEnvKey(lhs) {
 			return shellEnvUpdate{}, false
 		}
 	} else {
