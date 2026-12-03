@@ -1485,7 +1485,7 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           ovrNow,
 		ExpiresAt:           ovrNow.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: unrevHead, TreeSHA: unrevTree}},
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: unrevHead, TreeSHA: unrevTree}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride push: %v", err)

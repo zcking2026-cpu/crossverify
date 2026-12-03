@@ -3,6 +3,7 @@ package session
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -566,3 +567,260 @@ func TestStoreHumanOverrideLifecycleAndInvariants(t *testing.T) {
 		t.Fatalf("revoked token expected ErrOverrideRevoked, got %v", err)
 	}
 }
+
+func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
+	sessDir := t.TempDir()
+	store, err := NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	const pass = "phase2-override-passphrase"
+	if err := InitHumanOverrideAuth(authPath, pass, now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+
+	commitHash := strings.Repeat("a", 40)
+	treeHash := strings.Repeat("b", 40)
+
+	// 1. Reject detached/empty-ref push override minting (no wildcard push overrides in v2).
+	if _, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       "/tmp/repo",
+		GitDir:              "/tmp/repo/.git",
+		Action:              "push",
+		Reason:              "detached push must be rejected",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(DefaultOverrideTTL),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "", CommitSHA: commitHash, TreeSHA: treeHash}},
+	}); err == nil {
+		t.Fatalf("CreateHumanOverride(push with empty Ref) expected rejection, got nil")
+	}
+
+	// 2. Reject merge override without TargetBranch (legacy source-only merge must not be minted in v2).
+	if _, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       "/tmp/repo",
+		GitDir:              "/tmp/repo/.git",
+		Action:              "merge",
+		Reason:              "merge without target branch must fail",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(DefaultOverrideTTL),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+	}); err == nil {
+		t.Fatalf("CreateHumanOverride(merge without TargetBranch) expected rejection, got nil")
+	}
+
+	// 3. Strict expiry: ExpiresAt == now MUST return ErrOverrideExpired.
+	tok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       "/tmp/repo",
+		GitDir:              "/tmp/repo/.git",
+		Action:              "commit",
+		Reason:              "expiry boundary test",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(DefaultOverrideTTL),
+		CommitBinding: &types.PassBinding{
+			HeadSHA:             commitHash,
+			TreeSHA:             treeHash,
+			FileHashesTracked:   true,
+			DeletedFilesTracked: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride commit: %v", err)
+	}
+	if _, err := store.VerifyHumanOverrideToken(tok, authPath, now.Add(DefaultOverrideTTL)); !errors.Is(err, ErrOverrideExpired) {
+		t.Fatalf("VerifyHumanOverrideToken at exact ExpiresAt expected ErrOverrideExpired, got %v", err)
+	}
+
+	// 4. Schema constants & auth v1 preservation + v2 record minting.
+	if types.CurrentOverrideSchemaVersion != 1 || types.CurrentOverrideAuthSchemaVersion != 1 || types.CurrentOverrideRecordSchemaVersion != 2 {
+		t.Fatalf("unexpected override schema constants: legacy=%d auth=%d record=%d",
+			types.CurrentOverrideSchemaVersion, types.CurrentOverrideAuthSchemaVersion, types.CurrentOverrideRecordSchemaVersion)
+	}
+	var authJSON types.HumanOverrideAuth
+	rawAuth, err := os.ReadFile(authPath)
+	if err != nil {
+		t.Fatalf("read authPath: %v", err)
+	}
+	if err := json.Unmarshal(rawAuth, &authJSON); err != nil || authJSON.SchemaVersion != 1 {
+		t.Fatalf("override_auth.json must stay at SchemaVersion 1, got %+v err=%v", authJSON, err)
+	}
+	commitLoaded, err := store.VerifyHumanOverrideToken(tok, authPath, now.Add(time.Minute))
+	if err != nil || commitLoaded.SchemaVersion != 2 {
+		t.Fatalf("newly minted override must have SchemaVersion=2, got rec=%+v err=%v", commitLoaded, err)
+	}
+
+	// 5. Reject invalid v2 push & merge configurations on CreateHumanOverride.
+	v2BadCases := []struct {
+		name string
+		rec  *types.HumanOverride
+	}{
+		{
+			"push_missing_remote_ref",
+			&types.HumanOverride{
+				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "r",
+				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+			},
+		},
+		{
+			"push_non_canonical_ref",
+			&types.HumanOverride{
+				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "r",
+				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "HEAD", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
+			},
+		},
+		{
+			"push_non_canonical_remote_ref",
+			&types.HumanOverride{
+				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "r",
+				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "main", CommitSHA: commitHash, TreeSHA: treeHash}},
+			},
+		},
+		{
+			"push_with_target_branch",
+			&types.HumanOverride{
+				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "r", TargetBranch: "refs/heads/main",
+				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+			},
+		},
+		{
+			"merge_non_canonical_target_branch",
+			&types.HumanOverride{
+				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "r", TargetBranch: "main",
+				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+			},
+		},
+		{
+			"merge_tag_target_branch",
+			&types.HumanOverride{
+				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "r", TargetBranch: "refs/tags/v1.0",
+				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+			},
+		},
+		{
+			"merge_empty_refs",
+			&types.HumanOverride{
+				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "r", TargetBranch: "refs/heads/main",
+				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+			},
+		},
+		{
+			"merge_with_remote_ref",
+			&types.HumanOverride{
+				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "r", TargetBranch: "refs/heads/main",
+				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
+			},
+		},
+	}
+	for _, tc := range v2BadCases {
+		if _, err := store.CreateHumanOverride(tc.rec); err == nil {
+			t.Fatalf("CreateHumanOverride(%s) expected rejection, got nil", tc.name)
+		}
+	}
+
+	// 6. Valid v2 push & merge overrides mint with SchemaVersion=2 and round-trip cleanly.
+	v2PushTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "v2 push",
+		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride valid v2 push: %v", err)
+	}
+	v2PushRec, err := store.VerifyHumanOverrideToken(v2PushTok, authPath, now.Add(time.Minute))
+	if err != nil || v2PushRec.SchemaVersion != 2 || v2PushRec.AuthorizedRefs[0].RemoteRef != "refs/heads/main" {
+		t.Fatalf("VerifyHumanOverrideToken v2 push got (%+v, %v)", v2PushRec, err)
+	}
+
+	v2MergeTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "v2 merge", TargetBranch: "refs/heads/main",
+		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride valid v2 merge: %v", err)
+	}
+	v2MergeRec, err := store.VerifyHumanOverrideToken(v2MergeTok, authPath, now.Add(time.Minute))
+	if err != nil || v2MergeRec.SchemaVersion != 2 || v2MergeRec.TargetBranch != "refs/heads/main" {
+		t.Fatalf("VerifyHumanOverrideToken v2 merge got (%+v, %v)", v2MergeRec, err)
+	}
+
+	// 7. Mixed v1 & v2 records coexist in the same store against the same v1 override_auth.json,
+	//    unsupported schema versions (0, 3) are rejected, and --rotate invalidates both v1 and v2 records.
+	writeLegacyRec := func(id string, rec types.HumanOverride) string {
+		secret := strings.Repeat("e", 64)
+		rawTok := id + "." + secret
+		sum := sha256.Sum256([]byte(rawTok))
+		rec.OverrideID = id
+		rec.TokenSHA256 = hex.EncodeToString(sum[:])
+		b, err := json.MarshalIndent(rec, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal legacy rec: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(store.overridesDir(), id+".json"), b, 0o600); err != nil {
+			t.Fatalf("write legacy rec: %v", err)
+		}
+		return rawTok
+	}
+	v1CommitTok := writeLegacyRec("ovr_aaaa000011112222", types.HumanOverride{
+		SchemaVersion: 1, WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "commit", Reason: "v1 commit",
+		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+		CommitBinding: &types.PassBinding{HeadSHA: commitHash, TreeSHA: treeHash, FileHashesTracked: true, DeletedFilesTracked: true},
+	})
+	v1PushTok := writeLegacyRec("ovr_bbbb000011112222", types.HumanOverride{
+		SchemaVersion: 1, WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "v1 push",
+		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+	})
+	v1MergeTok := writeLegacyRec("ovr_cccc000011112222", types.HumanOverride{
+		SchemaVersion: 1, WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "v1 merge",
+		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+	})
+	v3InvalidTok := writeLegacyRec("ovr_dddd000011112222", types.HumanOverride{
+		SchemaVersion: 3, WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "commit", Reason: "v3 unsupported",
+		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+		CommitBinding: &types.PassBinding{HeadSHA: commitHash, TreeSHA: treeHash, FileHashesTracked: true, DeletedFilesTracked: true},
+	})
+
+	for _, validV1 := range []string{v1CommitTok, v1PushTok, v1MergeTok} {
+		rec, verr := store.VerifyHumanOverrideToken(validV1, authPath, now.Add(time.Minute))
+		if verr != nil || rec.SchemaVersion != 1 {
+			t.Fatalf("VerifyHumanOverrideToken legacy v1 (%s) expected SchemaVersion=1 valid, got rec=%+v err=%v", validV1, rec, verr)
+		}
+	}
+	if _, err := store.VerifyHumanOverrideToken(v3InvalidTok, authPath, now.Add(time.Minute)); !errors.Is(err, ErrOverrideInvalid) {
+		t.Fatalf("SchemaVersion=3 expected ErrOverrideInvalid, got %v", err)
+	}
+
+	// Rotate v1 override_auth.json -> ALL prior v1 and v2 tokens fail with ErrOverrideAuthMismatch.
+	if err := RotateHumanOverrideAuth(authPath, pass, "rotated-phase2-passphrase", now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("RotateHumanOverrideAuth: %v", err)
+	}
+	for _, priorTok := range []string{v1CommitTok, v1PushTok, v2PushTok, v2MergeTok} {
+		if _, err := store.VerifyHumanOverrideToken(priorTok, authPath, now.Add(3*time.Minute)); !errors.Is(err, ErrOverrideAuthMismatch) {
+			t.Fatalf("after rotate expected ErrOverrideAuthMismatch for %s, got %v", priorTok, err)
+		}
+	}
+}
+

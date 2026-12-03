@@ -363,12 +363,21 @@ func sameTargetCore(a, b commitTarget) bool {
 		a.workTree != b.workTree ||
 		a.indexFile != b.indexFile ||
 		a.mutatedBeforePush != b.mutatedBeforePush ||
+		a.mutatedBeforeMerge != b.mutatedBeforeMerge ||
 		a.partialPathspecs != b.partialPathspecs ||
 		a.overrideToken != b.overrideToken ||
 		a.pushDeleteOnly != b.pushDeleteOnly ||
 		a.configEnvIgnoreProc != b.configEnvIgnoreProc ||
 		a.configEnvErr != b.configEnvErr {
 		return false
+	}
+	if len(a.pushSpec.refSpecs) != len(b.pushSpec.refSpecs) {
+		return false
+	}
+	for i := range a.pushSpec.refSpecs {
+		if a.pushSpec.refSpecs[i] != b.pushSpec.refSpecs[i] {
+			return false
+		}
 	}
 	if len(a.gitCSteps) != len(b.gitCSteps) {
 		return false
@@ -1082,6 +1091,7 @@ func parseCommandRecursive(
 	var posixGroupStack []posixGroupFrame
 	var braceStack []braceFrame
 	var funcStack []funcSnapshot
+	var condStack []funcSnapshot
 	condCompoundDepth := 0
 	finalPipeCompoundDepth := 0
 	var targets []commitTarget
@@ -1406,7 +1416,7 @@ func parseCommandRecursive(
 		seg := execSegs[segIdx]
 		if !seg.psForceEmpty && seg.prevSep != "" && seg.prevSep != "&&" {
 			for k, h := range sessionBranchHints {
-				if h.requiresAndChain && !h.detached && !isProtectedTrunkBranch(h.branch) {
+				if h.requiresAndChain && !h.detached {
 					sessionBranchHints[k] = branchHintState{detached: true}
 				}
 			}
@@ -1439,6 +1449,7 @@ func parseCommandRecursive(
 		braceJustOpened := seg.psForceEmpty
 		closingBraceCount := seg.psBraceClose
 		closingFuncFrames := 0
+		closingCondFrames := 0
 		if autoCompat && dialect == DialectPowerShell &&
 			(workSeg == "{}" || strings.HasPrefix(workSeg, "{ ") || strings.HasPrefix(workSeg, "{\t")) {
 			if endIdx, bCode, _ := consumeBalancedBrace(workSeg, 0, DialectPowerShell); bCode == DenialNone && endIdx == len(workSeg)-1 {
@@ -1519,6 +1530,10 @@ func parseCommandRecursive(
 						braceJustOpened = true
 					}
 				case posixGroupIf, posixGroupLoop, posixGroupCase:
+					condStack = append(condStack, funcSnapshot{
+						hints:         cloneBranchHints(sessionBranchHints),
+						unknownBranch: *unknownBranchTainted,
+					})
 					condCompoundDepth++
 				}
 			}
@@ -1537,6 +1552,7 @@ func parseCommandRecursive(
 					}
 				case posixGroupIf, posixGroupLoop, posixGroupCase:
 					condCompoundDepth--
+					closingCondFrames++
 				}
 			}
 			for _, cp := range caseScanPrefixes {
@@ -1595,10 +1611,7 @@ func parseCommandRecursive(
 				braceStack = braceStack[:len(braceStack)-1]
 				popBraceFrame(top)
 			}
-			for k := 0; k < closingFuncFrames && len(funcStack) > 0; k++ {
-				condCompoundDepth--
-				snap := funcStack[len(funcStack)-1]
-				funcStack = funcStack[:len(funcStack)-1]
+			taintSnapshot := func(snap funcSnapshot) {
 				for hk, hv := range sessionBranchHints {
 					if prev, ok := snap.hints[hk]; !ok || prev != hv {
 						sessionBranchHints[hk] = branchHintState{detached: true}
@@ -1608,6 +1621,17 @@ func parseCommandRecursive(
 					*unknownBranchTainted = true
 					clear(sessionBranchHints)
 				}
+			}
+			for k := 0; k < closingCondFrames && len(condStack) > 0; k++ {
+				snap := condStack[len(condStack)-1]
+				condStack = condStack[:len(condStack)-1]
+				taintSnapshot(snap)
+			}
+			for k := 0; k < closingFuncFrames && len(funcStack) > 0; k++ {
+				condCompoundDepth--
+				snap := funcStack[len(funcStack)-1]
+				funcStack = funcStack[:len(funcStack)-1]
+				taintSnapshot(snap)
 			}
 		}
 		popAsyncFrames := func() {

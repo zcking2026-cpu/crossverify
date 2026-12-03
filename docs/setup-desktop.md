@@ -79,7 +79,7 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
      }
    }
    ```
-   Stop all active MCP hosts/clients, verify zero running sessions remain, then stage into the target directory, perform the guarded rename swap (Windows allows renaming a running `.exe` while locking in-place overwrites), and update **all** hook entry points (`pre-tool`, `git-pre-commit`, and `.git/hooks/pre-push` -> `git-pre-push`) together:
+   Stop all active MCP hosts/clients, verify zero running sessions remain, perform **action-specific override store cleanup** before restarting mixed or upgraded hooks (`override_auth.json` remains unchanged on `SchemaVersion: 1`, so `--rotate` and existing workstation passphrases work without re-enrollment; preserve eligible `v1 commit` records in `overrides/ovr_*.json` while revoking/purging any live legacy `v1` (`"schema_version": 1`) `push` or `merge` override records since v1 `push` lacked destination `remote_ref` and v1 `merge` lacked `target_branch`), then stage into the target directory, perform the guarded rename swap (Windows allows renaming a running `.exe` while locking in-place overwrites), and update **all** hook entry points (`pre-tool`, `git-pre-commit`, and `.git/hooks/pre-push` -> `git-pre-push`) together:
    ```powershell
    $bin = "$HOME\.local\bin\crossverify.exe"
    Copy-Item -Force -ErrorAction Stop bin/crossverify.exe "$bin.new"
@@ -164,17 +164,34 @@ Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
 
 > **Note on custom `CROSSVERIFY_SESSIONS_DIR`:** If you customize the session store via `CROSSVERIFY_SESSIONS_DIR`, keep the exact same path configured consistently across the MCP server `env`, PreToolUse/Git hook environment (`pre-tool`, `git-pre-commit`, `git-pre-push`), and any local terminal running `crossverify approve` or `crossverify override`. Otherwise hooks and `approve`/`override` will inspect a different directory than the MCP server. (Note: `override_auth.json` is ALWAYS read from your OS user profile directory — `%APPDATA%\crossverify\override_auth.json` on Windows, `~/.config/crossverify/override_auth.json` on macOS/Linux — ignoring environment overrides.)
 
+> **Note on Override Schema v1/v2 Compatibility:** `override_auth.json` stays unchanged at `SchemaVersion: 1` (`CurrentOverrideAuthSchemaVersion = 1`) across v1 and v2 binaries (`--rotate` and passphrase checks require zero migration). Issued `overrides/ovr_*.json` records use `SchemaVersion: 2` (`CurrentOverrideRecordSchemaVersion = 2`) to bind `remote_ref` on `push` and `target_branch` on `merge`. The v2 enforcer accepts v1 `commit` overrides unchanged, restricts v1 `push` overrides to provably same-ref non-empty `Ref == RemoteRef`, and rejects v1 `merge` overrides (`DenialOverrideInvalid`, reissue required), while old v1 hooks fail closed (`SchemaVersion != 1`) on newly minted v2 records.
+
 ### Rollback (v2 Pairing Rules & Continuous Hook Enforcement)
-Never mix an unlocked v1.1.0 writer with a file-locked v2 binary on the same session store, and never silently drop `git-pre-push` or commit-gate enforcement during rollback:
+Never mix an unlocked v1.1.0 writer with a file-locked v2 binary on the same session store, never let legacy v1 hooks consume legacy `push`/`merge` override tokens, and never silently drop `git-pre-push` or commit-gate enforcement during rollback:
 1. **Quiesce all desktop clients** and confirm zero `"status": "running"` sessions remain across **all** session stores (`%APPDATA%\crossverify\sessions\` and every configured `CROSSVERIFY_SESSIONS_DIR`), stopping all MCP hosts before swapping binaries.
-2. Choose the appropriate rollback pairing:
+2. **Action-specific override cleanup (both upgrade and rollback):** `override_auth.json` (`v1`) stays intact. In `overrides\ovr_*.json`, preserve valid `v1 commit` records if needed, and **revoke or purge all live `v1` `push` and `merge` records** (`"schema_version": 1` with `"action": "push"` or `"action": "merge"`) so rolled-back v1 hooks cannot consume source-only `push`/`merge` tokens, and reissue short-lived `v2` tokens after cutover. (Any `v2` override records on disk fail closed under v1 readers.)
+   ```powershell
+   foreach ($d in $dirs) {
+     $ovrDir = Join-Path $d "overrides"
+     if (Test-Path $ovrDir) {
+       Get-ChildItem -Path $ovrDir -Filter "ovr_*.json" | ForEach-Object {
+         $rec = Get-Content -Raw $_.FullName | ConvertFrom-Json
+         if ($rec.schema_version -eq 1 -and ($rec.action -eq "push" -or $rec.action -eq "merge")) {
+           Remove-Item -Force $_.FullName
+         }
+       }
+     }
+   }
+   ```
+3. Choose the appropriate rollback pairing:
    - **Preferred — Roll back to a v2-capable binary on the same v2 store:** Restore the prior v2 binary (`Move-Item -Force -ErrorAction Stop $bin.bak $bin`), keeping the v2 session store, file locking, `PassBinding` / `HumanApproval.Binding`, and all three hook entry points (`pre-tool`, `git-pre-commit`, `git-pre-push`) paired together.
-   - **Emergency rollback to v1.1.0:** Because v1.1.0 does **not** write native v2 `pass_binding`/`human_approval.binding`, does **not** use cross-process store locking, and lacks `hook git-pre-push`, do **not** point v1.1.0 directly at a shared v2 store or silently remove push gating. Either:
-     - **Option A (Recommended — Pinned v2 Hook Enforcer):** Copy the v2 binary to `$HOME\.local\bin\crossverify-hook.exe` and keep `pre-tool`, `git-pre-commit`, and `git-pre-push` invoking `crossverify-hook.exe` against a dedicated v2-compatible store (or keep delivery hooks blocked/disabled while quarantining any unverified stores), and ensure v1.1.0 writes only to an isolated `CROSSVERIFY_SESSIONS_DIR` if restarted; **OR**
-     - **Option B (Isolated Rollback Store with Explicit Hook Re-Pairing):** Switch `CROSSVERIFY_SESSIONS_DIR` across MCP + hooks to a clean dedicated rollback store, keep delivery hooks disabled/blocked until re-validated if `git-pre-push` is unavailable in the target binary, and restore `AGENTS.md` / `SKILL.md` to match.
-3. Restart desktop MCP hosts and run a **post-rollback smoke check** against **all installed hooks** (`pre-tool`, `git-pre-commit`, `git-pre-push`) verifying BOTH:
-   - An **unreviewed** commit/push update is **DENIED**; and
-   - A **reviewed** update is **ALLOWED** (alongside `version` and `doctor`) before reopening normal delivery.
+   - **Emergency rollback to v1.1.0 / v1 overrides:** Because v1.1.0 does **not** write native v2 `pass_binding`/`human_approval.binding`, does **not** use cross-process store locking, lacks `hook git-pre-push`, and v1 override enforcement lacks `RemoteRef`/`TargetBranch` binding, do **not** point v1 directly at a shared v2 store or silently remove push gating. Either:
+     - **Option A (Recommended — Pinned v2 Hook Enforcer):** Copy the hardened v2 binary to `$HOME\.local\bin\crossverify-hook.exe` and pin `pre-tool`, `git-pre-commit`, and `git-pre-push` to `crossverify-hook.exe` against a dedicated v2-compatible store (so v1 `push`/`merge` overrides cannot be accepted or issued by rolled-back hooks), and ensure v1 writes only to an isolated `CROSSVERIFY_SESSIONS_DIR` if restarted; **OR**
+     - **Option B (Isolated Rollback Store with Explicit Hook Re-Pairing):** Switch `CROSSVERIFY_SESSIONS_DIR` across MCP + hooks to a clean dedicated rollback store (purged of legacy `v1` `push`/`merge` tokens, keeping `v1` `override_auth.json` unchanged), keep delivery hooks disabled/blocked until re-validated if `git-pre-push` is unavailable in the target binary, and restore `AGENTS.md` / `SKILL.md` to match.
+4. Restart desktop MCP hosts and run a **post-rollback smoke check** against **all installed hooks** (`pre-tool`, `git-pre-commit`, `git-pre-push`) verifying the active pairing:
+   - An **unreviewed** commit/push update is **DENIED**;
+   - A **reviewed** update is **ALLOWED** (alongside `version` and `doctor`); and
+   - No legacy v1 `push`/`merge` override tokens remain active before reopening normal delivery.
 
 ---
 

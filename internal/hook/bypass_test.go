@@ -3725,7 +3725,7 @@ func TestHumanOverrideSecurityAndDenialCodes(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", CommitSHA: headSHA, TreeSHA: headTree}},
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", RemoteRef: "refs/tags/v1.0", CommitSHA: headSHA, TreeSHA: headTree}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride tag push: %v", err)
@@ -6071,3 +6071,382 @@ func TestAuditF002SudoWrapperOpaqueGitContext(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	repo := initTestRepo(t)
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", bareDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareDir)
+
+	mainSHA := runGitTestCmd(t, repo, nil, "rev-parse", "refs/heads/main")
+	mainTree := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD^{tree}")
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "master")
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat")
+	if err := os.WriteFile(filepath.Join(repo, "feat.go"), []byte("package app\nfunc Feat() {}\n"), 0o600); err != nil {
+		t.Fatalf("write feat.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "feat.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "feat commit")
+	featSHA := runGitTestCmd(t, repo, nil, "rev-parse", "refs/heads/feat")
+	featTree := runGitTestCmd(t, repo, nil, "rev-parse", "refs/heads/feat^{tree}")
+
+	// 1. Multi-destination push deduplication: feat:refs/heads/a feat:refs/heads/b must preserve BOTH targets.
+	parsedMulti := ParseCommand(`git push origin feat:refs/heads/a feat:refs/heads/b`, repo)
+	if parsedMulti.Status != ParseOKGated || len(parsedMulti.Targets) != 1 {
+		t.Fatalf("expected 1 push command target, got %+v", parsedMulti)
+	}
+	resolvedMulti := ResolveGitTarget(GitTargetOptions{WorkDir: repo}, DeliveryPush, parsedMulti.Targets[0].pushSpec, parsedMulti.Targets[0].targetRefs, "", false, false)
+	if resolvedMulti.ResolutionErr != "" || len(resolvedMulti.TargetRefSpecs) != 2 {
+		t.Fatalf("feat:refs/heads/a feat:refs/heads/b must produce 2 TargetRefSpecs (not source-deduped to 1), got err=%q specs=%+v", resolvedMulti.ResolutionErr, resolvedMulti.TargetRefSpecs)
+	}
+
+	// 2. git commit -am "msg" and combined short value flags must NOT trigger DenialPartialCommit;
+	//    --pathspec-from=file MUST trigger partial commit.
+	for _, fullArgs := range [][]string{
+		{"-am", "commit all tracked"},
+		{"-sm", "signed commit"},
+		{"-vm", "verbose commit"},
+		{"-aF", "msg.txt"},
+		{"-aC", "HEAD"},
+		{"-ac", "HEAD"},
+		{"-at", "tmpl.txt"},
+	} {
+		if hasPartialCommitArgs(fullArgs) {
+			t.Fatalf("hasPartialCommitArgs(%v) expected false", fullArgs)
+		}
+	}
+	for _, partArgs := range [][]string{
+		{"--pathspec-from=paths.txt", "-m", "msg"},
+		{"--pathspec-from-file=paths.txt", "-m", "msg"},
+		{"-am", "msg", "app.go"},
+		{"-ao", "-m", "msg"},
+	} {
+		if !hasPartialCommitArgs(partArgs) {
+			t.Fatalf("hasPartialCommitArgs(%v) expected true", partArgs)
+		}
+	}
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := session.InitHumanOverrideAuth(authPath, "phase2-hook-passphrase", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	normRepo, _ := config.NormalizeWorkspacePath(repo)
+	normGitDir, _ := config.NormalizeWorkspacePath(filepath.Join(repo, ".git"))
+
+	// Verify git commit -am "msg" against valid PASS on main is ALLOWED (not false DenialPartialCommit).
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc CommitAM() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	saveV2PassSessionForRepo(t, store, "aud_commit_am_pass", repo, now)
+	if dec, reason, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "commit via -am"`); dec != "allow" {
+		t.Fatalf("git commit -am with valid PASS expected allow, got %s (%s)", raw, reason)
+	}
+	_ = os.Remove(filepath.Join(sessDir, "aud_commit_am_pass.json"))
+	runGitTestCmd(t, repo, nil, "checkout", "--", "app.go")
+
+	// 3. Cross-ref push bypasses with v1/legacy refs/heads/feat-only override + empty-Ref wildcard + HEAD pre-push parity.
+	runGitTestCmd(t, repo, nil, "checkout", "feat")
+	// Write a v1 push override on disk bound ONLY to refs/heads/feat (simulating pre-upgrade record or same-ref override).
+	v1FeatID := "ovr_1111222233334444"
+	v1FeatSecret := strings.Repeat("a", 64)
+	v1FeatTok := v1FeatID + "." + v1FeatSecret
+	writeRawOverrideJSON(t, sessDir, v1FeatTok, types.HumanOverride{
+		SchemaVersion:       1,
+		OverrideID:          v1FeatID,
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "push",
+		Reason:              "feat-only override",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+	})
+
+	runPreToolOvr := func(cmdLine string) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse",
+			"cwd":           repo,
+			"toolCall":      map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": cmdLine}},
+		})
+		var out, errOut bytes.Buffer
+		if code := RunPreToolWithOverrideAuth(bytes.NewReader(payload), &out, &errOut, sessDir, authPath); code != 0 {
+			t.Fatalf("RunPreToolWithOverrideAuth(%q) exit=%d err=%q", cmdLine, code, errOut.String())
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatalf("decode PreTool response: %v (%q)", err, out.String())
+		}
+		return resp["decision"]
+	}
+
+	// Cross-ref pushes MUST DENY in PreToolUse and RunGitPrePush!
+	for _, cmdLine := range []string{
+		fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat:refs/heads/main`, v1FeatTok),
+		fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin HEAD:refs/heads/main`, v1FeatTok),
+	} {
+		if dec := runPreToolOvr(cmdLine); dec != "deny" {
+			t.Fatalf("cross-ref push %q with feat-only override MUST DENY in PreToolUse, got %s", cmdLine, dec)
+		}
+	}
+	runGitTestCmd(t, repo, nil, "config", "branch.feat.remote", "origin")
+	runGitTestCmd(t, repo, nil, "config", "branch.feat.merge", "refs/heads/main")
+	runGitTestCmd(t, repo, nil, "config", "push.default", "upstream")
+	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push`, v1FeatTok)); dec != "deny" {
+		t.Fatalf("branch.feat.merge=refs/heads/main implicit push with feat-only override MUST DENY in PreToolUse, got %s", dec)
+	}
+	runGitTestCmd(t, repo, nil, "config", "--unset", "push.default")
+	runGitTestCmd(t, repo, nil, "config", "--unset", "branch.feat.merge")
+	runGitTestCmd(t, repo, nil, "config", "--unset", "branch.feat.remote")
+
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", v1FeatTok)
+	for _, line := range []string{
+		fmt.Sprintf("refs/heads/feat %s refs/heads/main %s\n", featSHA, strings.Repeat("0", 40)),
+		fmt.Sprintf("HEAD %s refs/heads/main %s\n", featSHA, strings.Repeat("0", 40)),
+	} {
+		var pOut, pErr bytes.Buffer
+		if code := RunGitPrePushWithOverrideAuth(repo, strings.NewReader(line), &pOut, &pErr, sessDir, authPath); code != 1 {
+			t.Fatalf("RunGitPrePushWithOverrideAuth(%q) with feat-only override MUST DENY (exit 1), got %d", line, code)
+		}
+	}
+
+	// 4. Legacy detached/empty authRef.Ref == "" MUST NOT act as wildcard matching refs/heads/main.
+	v1EmptyID := "ovr_2222333344445555"
+	v1EmptyTok := v1EmptyID + "." + strings.Repeat("b", 64)
+	writeRawOverrideJSON(t, sessDir, v1EmptyTok, types.HumanOverride{
+		SchemaVersion:       1,
+		OverrideID:          v1EmptyID,
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "push",
+		Reason:              "legacy empty ref",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "", CommitSHA: mainSHA, TreeSHA: mainTree}},
+	})
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin main`, v1EmptyTok)); dec != "deny" {
+		t.Fatalf("empty authRef.Ref == \"\" wildcard MUST DENY refs/heads/main push, got %s", dec)
+	}
+
+	// 5. git push origin HEAD parity: allowed in PreToolUse MUST ALSO be allowed in RunGitPrePush!
+	v1MainID := "ovr_3333444455556666"
+	v1MainTok := v1MainID + "." + strings.Repeat("c", 64)
+	writeRawOverrideJSON(t, sessDir, v1MainTok, types.HumanOverride{
+		SchemaVersion:       1,
+		OverrideID:          v1MainID,
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "push",
+		Reason:              "main override",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+	})
+	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin HEAD`, v1MainTok)); dec != "allow" {
+		t.Fatalf("PreToolUse `git push origin HEAD` on main expected allow, got %s", dec)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", v1MainTok)
+	var hpOut, hpErr bytes.Buffer
+	headPrePush := fmt.Sprintf("HEAD %s refs/heads/main %s\n", mainSHA, strings.Repeat("0", 40))
+	if code := RunGitPrePushWithOverrideAuth(repo, strings.NewReader(headPrePush), &hpOut, &hpErr, sessDir, authPath); code != 0 {
+		t.Fatalf("RunGitPrePushWithOverrideAuth(`HEAD -> refs/heads/main`) parity expected allow (exit 0), got %d err=%q", code, hpErr.String())
+	}
+
+	// 6. Merge override branch binding & shell control-flow tainting.
+	// Legacy v1 merge override without TargetBranch MUST DENY!
+	v1MergeID := "ovr_4444555566667777"
+	v1MergeTok := v1MergeID + "." + strings.Repeat("d", 64)
+	writeRawOverrideJSON(t, sessDir, v1MergeTok, types.HumanOverride{
+		SchemaVersion:       1,
+		OverrideID:          v1MergeID,
+		WorkspacePath:       normRepo,
+		GitDir:              normGitDir,
+		Action:              "merge",
+		Reason:              "legacy merge without target branch",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+	})
+	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git merge feat`, v1MergeTok)); dec != "deny" {
+		t.Fatalf("legacy v1 merge override without TargetBranch MUST DENY, got %s", dec)
+	}
+	// git checkout master; git merge feat MUST mark branch unknown/detached!
+	resSemi := ParseCommand(`git checkout master; git merge feat`, repo)
+	if resSemi.Status != ParseOKGated || len(resSemi.Targets) != 1 || !resSemi.Targets[0].branchHintDetached {
+		t.Fatalf("`git checkout master; git merge feat` expected branchHintDetached=true, got %+v", resSemi.Targets)
+	}
+	resOr := ParseCommand(`git checkout main || git merge feat`, repo)
+	if resOr.Status != ParseOKGated || len(resOr.Targets) != 1 || !resOr.Targets[0].branchHintDetached {
+		t.Fatalf("`git checkout main || git merge feat` expected branchHintDetached=true, got %+v", resOr.Targets)
+	}
+	for _, condMerge := range []string{
+		`if false; then git checkout main; fi && git merge feat`,
+		`true || { git checkout main; } && git merge feat`,
+		`git symbolic-ref HEAD refs/heads/main && git merge feat`,
+	} {
+		resCond := ParseCommand(condMerge, repo)
+		if resCond.Status != ParseOKGated || len(resCond.Targets) != 1 || (!resCond.Targets[0].branchHintDetached && !resCond.Targets[0].mutatedBeforeMerge) {
+			t.Fatalf("%q expected branchHintDetached or mutatedBeforeMerge, got %+v", condMerge, resCond.Targets)
+		}
+	}
+
+	auth := NewAuthorizerWithOverrideAuth(sessDir, authPath)
+	// Legacy v1 merge override returns DenialOverrideInvalid specifically.
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryMerge, WorkDir: repo, TargetRefs: []string{"feat"}, OverrideToken: v1MergeTok, Now: now,
+	}); dec.Allowed || dec.Code != DenialOverrideInvalid {
+		t.Fatalf("v1 merge override expected DenialOverrideInvalid, got %+v", dec)
+	}
+	// Legacy v1 push override allows same-ref feat->feat, denies cross-ref feat->main.
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryPush, WorkDir: repo,
+		TargetRefSpecs: []TargetRefSpec{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: featSHA}},
+		OverrideToken:  v1FeatTok, Now: now,
+	}); !dec.Allowed {
+		t.Fatalf("v1 push override same-ref feat->feat expected allow, got %+v", dec)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryPush, WorkDir: repo,
+		TargetRefSpecs: []TargetRefSpec{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/main", CommitSHA: featSHA}},
+		OverrideToken:  v1FeatTok, Now: now,
+	}); dec.Allowed || dec.Code != DenialRefMismatch {
+		t.Fatalf("v1 push override cross-ref feat->main expected DenialRefMismatch, got %+v", dec)
+	}
+	// Direct AuthorizeDelivery push override with TargetRefs-only and empty TargetRefSpecs MUST fail closed.
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryPush, WorkDir: repo, TargetRefs: []string{"refs/heads/feat"}, OverrideToken: v1FeatTok, Now: now,
+	}); dec.Allowed || dec.Code != DenialGitTargetError {
+		t.Fatalf("TargetRefs-only push override expected DenialGitTargetError, got %+v", dec)
+	}
+
+	// v2 push override with explicit RemoteRef != Ref (feat -> staging).
+	v2PushTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath: normRepo, GitDir: normGitDir, Action: "push", Reason: "v2 cross-ref staging",
+		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/staging", CommitSHA: featSHA, TreeSHA: featTree}},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride v2 push staging: %v", err)
+	}
+	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat:refs/heads/staging`, v2PushTok)); dec != "allow" {
+		t.Fatalf("v2 push override feat->staging expected allow, got %s", dec)
+	}
+	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat:refs/heads/staging feat:refs/heads/other`, v2PushTok)); dec != "deny" {
+		t.Fatalf("v2 push override multi-dest feat:staging feat:other expected deny, got %s", dec)
+	}
+
+	// v2 merge override bound to refs/heads/main: 3-state TargetBranchState + MutatedBeforeMerge checks.
+	v2MergeTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath: normRepo, GitDir: normGitDir, Action: "merge", Reason: "v2 merge feat into main", TargetBranch: "refs/heads/main",
+		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride v2 merge: %v", err)
+	}
+	// BranchStateDirectOnDisk while on main -> allow.
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryMerge, WorkDir: repo, TargetRefs: []string{"feat"}, OverrideToken: v2MergeTok, Now: now,
+	}); !dec.Allowed {
+		t.Fatalf("v2 merge BranchStateDirectOnDisk on main expected allow, got %+v", dec)
+	}
+	// BranchStateShellKnown("refs/heads/master") -> DenialRefMismatch.
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryMerge, WorkDir: repo, TargetRefs: []string{"feat"},
+		TargetBranchState: BranchStateShellKnown, TargetBranch: "refs/heads/master",
+		OverrideToken: v2MergeTok, Now: now,
+	}); dec.Allowed || dec.Code != DenialRefMismatch {
+		t.Fatalf("v2 merge BranchStateShellKnown(master) expected DenialRefMismatch, got %+v", dec)
+	}
+	// BranchStateShellUnknown (even while on-disk HEAD is main!) -> DenialGitTargetError (never falls back to on-disk HEAD!).
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryMerge, WorkDir: repo, TargetRefs: []string{"feat"},
+		TargetBranchState: BranchStateShellUnknown, OverrideToken: v2MergeTok, Now: now,
+	}); dec.Allowed || dec.Code != DenialGitTargetError {
+		t.Fatalf("v2 merge BranchStateShellUnknown expected DenialGitTargetError, got %+v", dec)
+	}
+	// Clear CROSSVERIFY_OVERRIDE_TOKEN from earlier PrePush test so inline/export scoping is tested cleanly.
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
+	// PreToolUse shell transitions with v2 merge override:
+	if dec := runPreToolOvr(fmt.Sprintf(`export CROSSVERIFY_OVERRIDE_TOKEN=%s && git checkout master && git merge feat`, v2MergeTok)); dec != "deny" {
+		t.Fatalf("git checkout master && git merge feat with main override expected deny, got %s", dec)
+	}
+	if dec := runPreToolOvr(fmt.Sprintf(`export CROSSVERIFY_OVERRIDE_TOKEN=%s; git checkout master; git merge feat`, v2MergeTok)); dec != "deny" {
+		t.Fatalf("git checkout master; git merge feat with main override expected deny, got %s", dec)
+	}
+	if dec := runPreToolOvr(fmt.Sprintf(`export CROSSVERIFY_OVERRIDE_TOKEN=%s && git checkout main || git merge feat`, v2MergeTok)); dec != "deny" {
+		t.Fatalf("git checkout main || git merge feat with main override expected deny, got %s", dec)
+	}
+	if dec := runPreToolOvr(fmt.Sprintf(`export CROSSVERIFY_OVERRIDE_TOKEN=%s && git checkout -B feat HEAD~1 && git checkout main && git merge feat`, v2MergeTok)); dec != "deny" {
+		t.Fatalf("mutated source before merge expected deny, got %s", dec)
+	}
+	// Positive chained branch switch to main && git merge feat -> ALLOW!
+	runGitTestCmd(t, repo, nil, "checkout", "master")
+	if dec := runPreToolOvr(fmt.Sprintf(`export CROSSVERIFY_OVERRIDE_TOKEN=%s && git checkout main && git merge feat`, v2MergeTok)); dec != "allow" {
+		t.Fatalf("git checkout main && git merge feat with main override expected allow, got %s", dec)
+	}
+	// On-disk master with BranchStateDirectOnDisk -> DenialRefMismatch; detached HEAD -> DenialGitTargetError.
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryMerge, WorkDir: repo, TargetRefs: []string{"feat"}, OverrideToken: v2MergeTok, Now: now,
+	}); dec.Allowed || dec.Code != DenialRefMismatch {
+		t.Fatalf("v2 merge on-disk master expected DenialRefMismatch, got %+v", dec)
+	}
+	runGitTestCmd(t, repo, nil, "checkout", "--detach", "HEAD")
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryMerge, WorkDir: repo, TargetRefs: []string{"feat"}, OverrideToken: v2MergeTok, Now: now,
+	}); dec.Allowed || dec.Code != DenialGitTargetError {
+		t.Fatalf("v2 merge detached HEAD expected DenialGitTargetError, got %+v", dec)
+	}
+}
+
+func writeRawOverrideJSON(t *testing.T, sessDir, rawTok string, rec types.HumanOverride) {
+	t.Helper()
+	ovrID, _, ok := strings.Cut(rawTok, ".")
+	if !ok {
+		t.Fatalf("bad rawTok %q", rawTok)
+	}
+	sum := sha256.Sum256([]byte(rawTok))
+	rec.OverrideID = ovrID
+	rec.TokenSHA256 = hex.EncodeToString(sum[:])
+	dir := filepath.Join(sessDir, "overrides")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir overrides: %v", err)
+	}
+	b, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal override: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ovrID+".json"), b, 0o600); err != nil {
+		t.Fatalf("write override: %v", err)
+	}
+}
+

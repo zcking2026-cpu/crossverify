@@ -288,6 +288,31 @@ func isValidGitHexOID(s string) bool {
 	return isValidHexLen(s, 40) || isValidHexLen(s, 64)
 }
 
+// IsValidCanonicalGitRef reports whether ref is a valid canonical Git ref under "refs/"
+// (never "(delete)", HEAD, unqualified names, or invalid ref syntax).
+func IsValidCanonicalGitRef(ref string) bool {
+	if ref == "(delete)" || !strings.HasPrefix(ref, "refs/") || len(ref) <= len("refs/") {
+		return false
+	}
+	if strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") || strings.HasSuffix(ref, ".lock") {
+		return false
+	}
+	if strings.Contains(ref, "..") || strings.Contains(ref, "//") || strings.Contains(ref, "@{") ||
+		strings.Contains(ref, "/.") || strings.Contains(ref, ".lock/") {
+		return false
+	}
+	for _, r := range ref {
+		if r <= ' ' || r == 0x7f {
+			return false
+		}
+		switch r {
+		case '~', '^', ':', '?', '*', '[', '\\':
+			return false
+		}
+	}
+	return true
+}
+
 // ComputeOverrideAuthFingerprint computes sha256(SaltHex + ":" + HashHex).
 func ComputeOverrideAuthFingerprint(auth *types.HumanOverrideAuth) string {
 	if auth == nil {
@@ -321,7 +346,7 @@ func buildOverrideAuthRecord(passphrase string, now time.Time) ([]byte, error) {
 		return nil, fmt.Errorf("derive pbkdf2 key: %w", err)
 	}
 	rec := types.HumanOverrideAuth{
-		SchemaVersion: types.CurrentOverrideSchemaVersion,
+		SchemaVersion: types.CurrentOverrideAuthSchemaVersion,
 		Algorithm:     "pbkdf2-sha256",
 		Iterations:    OverridePBKDF2Iterations,
 		SaltHex:       hex.EncodeToString(salt),
@@ -388,7 +413,7 @@ func loadAndValidateOverrideAuth(authPath string) (*types.HumanOverrideAuth, []b
 	if err := json.Unmarshal(raw, &auth); err != nil {
 		return nil, nil, nil, fmt.Errorf("parse override auth %s: %w", authPath, err)
 	}
-	if auth.SchemaVersion != types.CurrentOverrideSchemaVersion {
+	if auth.SchemaVersion != types.CurrentOverrideAuthSchemaVersion {
 		return nil, nil, nil, fmt.Errorf("unsupported override auth schema_version %d", auth.SchemaVersion)
 	}
 	if auth.Algorithm != "pbkdf2-sha256" {
@@ -460,7 +485,7 @@ func (s *Store) overridePath(overrideID string) string {
 	return filepath.Join(s.overridesDir(), overrideID+".json")
 }
 
-func validateOverrideActionAndSnapshot(rec *types.HumanOverride) error {
+func validateOverrideActionAndSnapshot(rec *types.HumanOverride, schemaVersion int) error {
 	if rec == nil {
 		return errors.New("override record is nil")
 	}
@@ -478,20 +503,62 @@ func validateOverrideActionAndSnapshot(rec *types.HumanOverride) error {
 		if len(rec.AuthorizedRefs) != 0 {
 			return errors.New("commit override must not carry AuthorizedRefs")
 		}
+		if strings.TrimSpace(rec.TargetBranch) != "" {
+			return errors.New("commit override must not carry TargetBranch")
+		}
 		return nil
-	case "push", "merge":
+	case "push":
 		if rec.CommitBinding != nil {
-			return fmt.Errorf("%s override must not carry CommitBinding", rec.Action)
+			return errors.New("push override must not carry CommitBinding")
+		}
+		if strings.TrimSpace(rec.TargetBranch) != "" {
+			return errors.New("push override must not carry TargetBranch")
 		}
 		if len(rec.AuthorizedRefs) == 0 {
-			return fmt.Errorf("%s override requires at least one AuthorizedRefs snapshot", rec.Action)
+			return errors.New("push override requires at least one AuthorizedRefs snapshot")
 		}
 		for _, snap := range rec.AuthorizedRefs {
 			if !isValidGitHexOID(snap.CommitSHA) || !isValidGitHexOID(snap.TreeSHA) {
-				return fmt.Errorf("%s override AuthorizedRefs entry has invalid commit/tree SHA", rec.Action)
+				return errors.New("push override AuthorizedRefs entry has invalid commit/tree SHA")
 			}
-			if snap.Ref != "" && !strings.HasPrefix(snap.Ref, "refs/") {
-				return fmt.Errorf("%s override AuthorizedRefs ref %q must be empty or canonical refs/*", rec.Action, snap.Ref)
+			if schemaVersion >= types.CurrentOverrideRecordSchemaVersion {
+				if !IsValidCanonicalGitRef(snap.Ref) {
+					return fmt.Errorf("push override AuthorizedRefs ref %q must be a canonical non-empty refs/* ref", snap.Ref)
+				}
+				if !IsValidCanonicalGitRef(snap.RemoteRef) {
+					return fmt.Errorf("push override AuthorizedRefs remote_ref %q must be a canonical non-empty refs/* ref", snap.RemoteRef)
+				}
+			} else {
+				if snap.Ref != "" && !IsValidCanonicalGitRef(snap.Ref) {
+					return fmt.Errorf("push override AuthorizedRefs ref %q must be empty or canonical refs/*", snap.Ref)
+				}
+				if snap.RemoteRef != "" && !IsValidCanonicalGitRef(snap.RemoteRef) {
+					return fmt.Errorf("push override AuthorizedRefs remote_ref %q must be empty or canonical refs/*", snap.RemoteRef)
+				}
+			}
+		}
+		return nil
+	case "merge":
+		if rec.CommitBinding != nil {
+			return errors.New("merge override must not carry CommitBinding")
+		}
+		if len(rec.AuthorizedRefs) == 0 {
+			return errors.New("merge override requires at least one AuthorizedRefs snapshot")
+		}
+		if schemaVersion >= types.CurrentOverrideRecordSchemaVersion {
+			if !strings.HasPrefix(rec.TargetBranch, "refs/heads/") || len(rec.TargetBranch) <= len("refs/heads/") || !IsValidCanonicalGitRef(rec.TargetBranch) {
+				return fmt.Errorf("merge override target_branch %q must be a canonical local branch refs/heads/...", rec.TargetBranch)
+			}
+		}
+		for _, snap := range rec.AuthorizedRefs {
+			if !isValidGitHexOID(snap.CommitSHA) || !isValidGitHexOID(snap.TreeSHA) {
+				return errors.New("merge override AuthorizedRefs entry has invalid commit/tree SHA")
+			}
+			if snap.Ref != "" && !IsValidCanonicalGitRef(snap.Ref) {
+				return fmt.Errorf("merge override AuthorizedRefs ref %q must be empty or canonical refs/*", snap.Ref)
+			}
+			if snap.RemoteRef != "" {
+				return fmt.Errorf("merge override AuthorizedRefs entry must not carry remote_ref %q", snap.RemoteRef)
 			}
 		}
 		return nil
@@ -500,7 +567,7 @@ func validateOverrideActionAndSnapshot(rec *types.HumanOverride) error {
 	}
 }
 
-func validateOverrideMetadata(rec *types.HumanOverride) error {
+func validateOverrideMetadata(rec *types.HumanOverride, schemaVersion int) error {
 	if rec == nil {
 		return errors.New("override record is nil")
 	}
@@ -531,7 +598,7 @@ func validateOverrideMetadata(rec *types.HumanOverride) error {
 	if rec.ExpiresAt.Sub(rec.CreatedAt) > MaxOverrideTTL {
 		return fmt.Errorf("override TTL exceeds maximum %s", MaxOverrideTTL)
 	}
-	return validateOverrideActionAndSnapshot(rec)
+	return validateOverrideActionAndSnapshot(rec, schemaVersion)
 }
 
 // CreateHumanOverride validates and persists a human override record under lock, returning
@@ -543,7 +610,7 @@ func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
 	if rec.RevokedAt != nil {
 		return "", errors.New("cannot create an already-revoked override")
 	}
-	if err := validateOverrideMetadata(rec); err != nil {
+	if err := validateOverrideMetadata(rec, types.CurrentOverrideRecordSchemaVersion); err != nil {
 		return "", err
 	}
 	overrideID := "ovr_" + randomHex(8)
@@ -553,7 +620,7 @@ func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
 	tokenHash := hex.EncodeToString(sum[:])
 
 	cp := *rec
-	cp.SchemaVersion = types.CurrentOverrideSchemaVersion
+	cp.SchemaVersion = types.CurrentOverrideRecordSchemaVersion
 	cp.OverrideID = overrideID
 	cp.TokenSHA256 = tokenHash
 	cp.AuthFingerprint = strings.ToLower(cp.AuthFingerprint)
@@ -659,16 +726,16 @@ func (s *Store) VerifyHumanOverrideToken(rawToken, authPath string, now time.Tim
 	if !isValidHexLen(rec.TokenSHA256, 64) || subtle.ConstantTimeCompare([]byte(gotHash), []byte(strings.ToLower(rec.TokenSHA256))) != 1 {
 		return nil, fmt.Errorf("%w: token digest mismatch", ErrOverrideInvalid)
 	}
-	if rec.SchemaVersion != types.CurrentOverrideSchemaVersion {
+	if rec.SchemaVersion != types.CurrentOverrideSchemaVersion && rec.SchemaVersion != types.CurrentOverrideRecordSchemaVersion {
 		return nil, fmt.Errorf("%w: unsupported override schema version %d", ErrOverrideInvalid, rec.SchemaVersion)
 	}
-	if err := validateOverrideMetadata(rec); err != nil {
+	if err := validateOverrideMetadata(rec, rec.SchemaVersion); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOverrideInvalid, err)
 	}
 	if rec.RevokedAt != nil {
 		return nil, fmt.Errorf("%w: revoked at %s", ErrOverrideRevoked, rec.RevokedAt.UTC().Format(time.RFC3339))
 	}
-	if now.After(rec.ExpiresAt) {
+	if !now.Before(rec.ExpiresAt) {
 		return nil, fmt.Errorf("%w: expired at %s", ErrOverrideExpired, rec.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	liveFP, err := LoadOverrideAuthFingerprint(authPath)

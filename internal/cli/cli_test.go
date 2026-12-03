@@ -948,6 +948,87 @@ func TestCLIOverrideInitCreateRotateAndRevoke(t *testing.T) {
 	if _, err := store.VerifyHumanOverrideToken(commitTok, authPath, time.Now().UTC()); !errors.Is(err, session.ErrOverrideAuthMismatch) {
 		t.Fatalf("token after auth rotation expected ErrOverrideAuthMismatch, got %v", err)
 	}
+
+	// 9. Phase 2 CLI override v2 binding checks (--remote-ref, detached/raw-SHA rejection, --action merge).
+	// Push: explicit --remote-ref stores RemoteRef != Ref and prints both.
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{
+		"override", "--action", "push", "--reason", "push feat to staging", "--workspace", repo,
+		"--ref", "feat", "--remote-ref", "refs/heads/staging",
+	}, strings.NewReader(pass2+"\nOVERRIDE\n"), &out, &errOut); code != 0 {
+		t.Fatalf("override push with --remote-ref failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "refs/heads/feat -> refs/heads/staging") {
+		t.Fatalf("expected source -> remote ref in stdout, got:\n%s", out.String())
+	}
+	var pushRemoteTok string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN=") {
+			pushRemoteTok = strings.TrimSpace(strings.TrimPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN="))
+			break
+		}
+	}
+	pushRemoteRec, err := store.VerifyHumanOverrideToken(pushRemoteTok, authPath, time.Now().UTC())
+	if err != nil || pushRemoteRec.SchemaVersion != 2 || len(pushRemoteRec.AuthorizedRefs) != 1 ||
+		pushRemoteRec.AuthorizedRefs[0].Ref != "refs/heads/feat" || pushRemoteRec.AuthorizedRefs[0].RemoteRef != "refs/heads/staging" {
+		t.Fatalf("unexpected push --remote-ref record: rec=%+v err=%v", pushRemoteRec, err)
+	}
+
+	// Push: reject raw commit SHA --ref, non-canonical --remote-ref, mismatched --remote-ref count, and --remote-ref on non-push.
+	for _, badCmd := range [][]string{
+		{"override", "--action", "push", "--reason", "r", "--workspace", repo, "--ref", featSHA},
+		{"override", "--action", "push", "--reason", "r", "--workspace", repo, "--ref", "feat", "--remote-ref", "main"},
+		{"override", "--action", "push", "--reason", "r", "--workspace", repo, "--ref", "feat", "--ref", "v1.0", "--remote-ref", "refs/heads/main"},
+		{"override", "--action", "merge", "--reason", "r", "--workspace", repo, "--ref", "feat", "--remote-ref", "refs/heads/main"},
+		{"override", "--action", "merge", "--reason", "r", "--workspace", repo}, // merge MUST require explicit --ref
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := Run(context.Background(), badCmd, strings.NewReader(pass2+"\nOVERRIDE\n"), &out, &errOut); code == 0 {
+			t.Fatalf("expected CLI rejection for %v, got code=0 out=%q", badCmd, out.String())
+		}
+	}
+
+	// Merge: on main, requires explicit --ref feat, binds TargetBranch=refs/heads/main, prints both Target & Ref.
+	runGit("reset", "--hard", "HEAD")
+	runGit("checkout", "main")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{
+		"override", "--action", "merge", "--reason", "merge feat into main", "--workspace", repo, "--ref", "feat",
+	}, strings.NewReader(pass2+"\nOVERRIDE\n"), &out, &errOut); code != 0 {
+		t.Fatalf("override merge failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "refs/heads/main") || !strings.Contains(out.String(), "refs/heads/feat") {
+		t.Fatalf("merge summary missing Target/Ref:\n%s", out.String())
+	}
+	var mergeTok string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN=") {
+			mergeTok = strings.TrimSpace(strings.TrimPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN="))
+			break
+		}
+	}
+	mergeRec, err := store.VerifyHumanOverrideToken(mergeTok, authPath, time.Now().UTC())
+	if err != nil || mergeRec.SchemaVersion != 2 || mergeRec.TargetBranch != "refs/heads/main" ||
+		len(mergeRec.AuthorizedRefs) != 1 || mergeRec.AuthorizedRefs[0].Ref != "refs/heads/feat" || mergeRec.AuthorizedRefs[0].CommitSHA != featSHA {
+		t.Fatalf("unexpected merge record: rec=%+v err=%v", mergeRec, err)
+	}
+
+	// Detached HEAD: BOTH push (default HEAD / --ref HEAD) AND merge MUST be rejected!
+	runGit("checkout", "--detach", "HEAD")
+	for _, detachedCmd := range [][]string{
+		{"override", "--action", "push", "--reason", "r", "--workspace", repo},
+		{"override", "--action", "push", "--reason", "r", "--workspace", repo, "--ref", "HEAD"},
+		{"override", "--action", "merge", "--reason", "r", "--workspace", repo, "--ref", "feat"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := Run(context.Background(), detachedCmd, strings.NewReader(pass2+"\nOVERRIDE\n"), &out, &errOut); code == 0 {
+			t.Fatalf("detached HEAD expected CLI rejection for %v, got code=0 out=%q", detachedCmd, out.String())
+		}
+	}
 }
 
 func TestCLIHookPreToolFormatFlagAndEnv(t *testing.T) {

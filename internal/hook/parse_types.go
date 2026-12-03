@@ -79,11 +79,27 @@ type ParseResult struct {
 	UnsupportedErr  string
 }
 
+type TargetBranchState int
+
+const (
+	BranchStateDirectOnDisk TargetBranchState = iota // direct AuthorizeDelivery callers with no shell state
+	BranchStateShellKnown                            // PreToolUse proved effective branch unconditionally
+	BranchStateShellUnknown                          // PreToolUse detected uncertain/conditional/detached/tainted branch state
+)
+
 const maxWrapperDepth = 6
+
+type pushRefSpec struct {
+	source   string
+	dest     string
+	hasColon bool
+	force    bool
+}
 
 type pushTargetSpec struct {
 	remote     string
 	sourceRefs []string
+	refSpecs   []pushRefSpec
 	hasAll     bool
 	hasTags    bool
 	hasMirror  bool
@@ -103,8 +119,9 @@ type commitTarget struct {
 	indexFile           string
 	branchHint          string // set if an earlier segment in the same repo checked out a branch
 	branchHintCreated   bool   // true when created via -b/-B/-c/-C
-	branchHintDetached  bool   // true when an earlier segment detached HEAD via --detach / switch -d
-	mutatedBeforePush   bool   // true when an earlier ref-mutating command touched the repo before push
+	branchHintDetached  bool   // true when an earlier segment detached HEAD via --detach / switch -d / uncertain control flow
+	mutatedBeforePush   bool   // true when an earlier ref-mutating or HEAD-moving command touched the repo before push
+	mutatedBeforeMerge  bool   // true when an earlier ref-mutating command touched the repo before merge (F-012)
 	partialPathspecs    bool
 	overrideToken       string // CROSSVERIFY_OVERRIDE_TOKEN scoped to this specific command segment
 	targetRefs          []string

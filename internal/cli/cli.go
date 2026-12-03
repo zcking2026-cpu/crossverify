@@ -1094,7 +1094,9 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	reason := fs.String("reason", "", "Human override rationale (required)")
 	workspace := fs.String("workspace", ".", "Workspace directory")
 	var refs multiStringFlag
-	fs.Var(&refs, "ref", "Target ref for push/merge (repeatable; defaults to HEAD)")
+	fs.Var(&refs, "ref", "Source ref for push (defaults to HEAD) or merge (required; repeatable)")
+	var remoteRefs multiStringFlag
+	fs.Var(&remoteRefs, "remote-ref", "Canonical remote destination ref (refs/*) for push (defaults to local source ref; repeatable)")
 	ttl := fs.Duration("ttl", session.DefaultOverrideTTL, "Override token TTL (max 60m)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -1122,6 +1124,32 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	if act == "commit" && len(refs) > 0 {
 		fmt.Fprintln(stderr, "override error: --ref is only valid with --action push or merge")
 		return 2
+	}
+	if act != "push" && len(remoteRefs) > 0 {
+		fmt.Fprintln(stderr, "override error: --remote-ref is only valid with --action push")
+		return 2
+	}
+	if act == "merge" && len(refs) == 0 {
+		fmt.Fprintln(stderr, "override error: --ref <source_ref> is required with --action merge")
+		return 2
+	}
+	if act == "push" && len(remoteRefs) > 0 {
+		expectedTargets := len(refs)
+		if expectedTargets == 0 {
+			expectedTargets = 1
+		}
+		if len(remoteRefs) != expectedTargets {
+			fmt.Fprintf(stderr, "override error: --remote-ref count (%d) must match source --ref count (%d)\n", len(remoteRefs), expectedTargets)
+			return 2
+		}
+		for idx, rr := range remoteRefs {
+			trimmedRR := strings.TrimSpace(rr)
+			if !session.IsValidCanonicalGitRef(trimmedRR) {
+				fmt.Fprintf(stderr, "override error: --remote-ref %q must be a valid canonical refs/* ref\n", rr)
+				return 2
+			}
+			remoteRefs[idx] = trimmedRR
+		}
 	}
 	if !isInteractiveTerminal(stdin) {
 		fmt.Fprintln(stderr, "override error: crossverify override must be run interactively by a human in a terminal (TTY required)")
@@ -1163,8 +1191,10 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	now := time.Now().UTC()
 	var commitBinding *types.PassBinding
 	var authRefs []types.AuthorizedRefSnapshot
+	var targetBranch string
 
-	if act == "commit" {
+	switch act {
+	case "commit":
 		sb, sberr := sandbox.New(rawRepo, nil, nil)
 		if sberr != nil {
 			fmt.Fprintf(stderr, "override error: workspace %q unavailable: %v\n", rawRepo, sberr)
@@ -1176,12 +1206,78 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 			return 1
 		}
 		commitBinding = session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", now)
-	} else {
+	case "push":
 		targetRefs := []string(refs)
 		if len(targetRefs) == 0 {
 			targetRefs = []string{"HEAD"}
 		}
-		for _, r := range targetRefs {
+		for idx, r := range targetRefs {
+			refArg := strings.TrimSpace(r)
+			if refArg == "" {
+				fmt.Fprintln(stderr, "override error: empty --ref value")
+				return 1
+			}
+			var symRef string
+			if refArg == "HEAD" {
+				headOut, _, headCode, headErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "symbolic-ref", "--quiet", "HEAD")
+				if headErr != nil || headCode != 0 {
+					fmt.Fprintf(stderr, "override error: --action push cannot resolve detached HEAD in %q; checkout a branch or pass canonical --ref\n", rawRepo)
+					return 1
+				}
+				symRef = strings.TrimSpace(headOut)
+			} else {
+				if !strings.HasPrefix(refArg, "refs/") && !strings.HasPrefix(refArg, "heads/") && !strings.HasPrefix(refArg, "tags/") && !strings.HasPrefix(refArg, "remotes/") {
+					_, _, hCode, hErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "show-ref", "--verify", "--quiet", "refs/heads/"+refArg)
+					_, _, tCode, tErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "show-ref", "--verify", "--quiet", "refs/tags/"+refArg)
+					if hErr == nil && hCode == 0 && tErr == nil && tCode == 0 {
+						fmt.Fprintf(stderr, "override error: --ref %q is ambiguous (matches both branch and tag); specify canonical refs/heads/... or refs/tags/...\n", refArg)
+						return 1
+					}
+				}
+				symOut, _, symCode, symErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--symbolic-full-name", refArg)
+				if symErr == nil && symCode == 0 {
+					symRef = strings.TrimSpace(symOut)
+				}
+			}
+			if !session.IsValidCanonicalGitRef(symRef) {
+				fmt.Fprintf(stderr, "override error: --action push requires a canonical branch or tag ref (detached HEAD and raw commit SHAs are not permitted; got %q)\n", refArg)
+				return 1
+			}
+			cOut, _, cCode, cErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", refArg+"^{commit}")
+			if cErr != nil || cCode != 0 || strings.TrimSpace(cOut) == "" {
+				fmt.Fprintf(stderr, "override error: could not resolve ref %q to a commit\n", refArg)
+				return 1
+			}
+			commitSHA := strings.TrimSpace(cOut)
+			tOut, _, tCode, tErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", commitSHA+"^{tree}")
+			if tErr != nil || tCode != 0 || strings.TrimSpace(tOut) == "" {
+				fmt.Fprintf(stderr, "override error: could not resolve ref %q commit %s to a tree\n", refArg, commitSHA)
+				return 1
+			}
+			treeSHA := strings.TrimSpace(tOut)
+			dstRef := symRef
+			if len(remoteRefs) > 0 {
+				dstRef = remoteRefs[idx]
+			}
+			authRefs = append(authRefs, types.AuthorizedRefSnapshot{
+				Ref:       symRef,
+				RemoteRef: dstRef,
+				CommitSHA: commitSHA,
+				TreeSHA:   treeSHA,
+			})
+		}
+	case "merge":
+		headOut, _, headCode, headErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "symbolic-ref", "--quiet", "HEAD")
+		if headErr != nil || headCode != 0 {
+			fmt.Fprintf(stderr, "override error: --action merge requires a checked-out local branch (HEAD is detached or unreadable in %q)\n", rawRepo)
+			return 1
+		}
+		targetBranch = strings.TrimSpace(headOut)
+		if !strings.HasPrefix(targetBranch, "refs/heads/") || !session.IsValidCanonicalGitRef(targetBranch) {
+			fmt.Fprintf(stderr, "override error: --action merge requires a canonical local branch refs/heads/... (got %q)\n", targetBranch)
+			return 1
+		}
+		for _, r := range refs {
 			refArg := strings.TrimSpace(r)
 			if refArg == "" {
 				fmt.Fprintln(stderr, "override error: empty --ref value")
@@ -1202,7 +1298,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 			symOut, _, symCode, symErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--symbolic-full-name", refArg)
 			symRef := ""
 			if symErr == nil && symCode == 0 {
-				if cand := strings.TrimSpace(symOut); strings.HasPrefix(cand, "refs/") {
+				if cand := strings.TrimSpace(symOut); session.IsValidCanonicalGitRef(cand) {
 					symRef = cand
 				}
 			}
@@ -1220,12 +1316,19 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	fmt.Fprintf(stdout, "  GitDir:    %s\n", normGitDir)
 	fmt.Fprintf(stdout, "  TTL:       %s\n", *ttl)
 	fmt.Fprintf(stdout, "  Reason:    %s\n", reasonText)
+	if targetBranch != "" {
+		fmt.Fprintf(stdout, "  Target:    %s\n", targetBranch)
+	}
 	for _, snap := range authRefs {
 		label := snap.Ref
 		if label == "" {
 			label = "(detached)"
 		}
-		fmt.Fprintf(stdout, "  Ref:       %s -> %s (tree %s)\n", label, snap.CommitSHA, snap.TreeSHA)
+		if snap.RemoteRef != "" {
+			fmt.Fprintf(stdout, "  Ref:       %s -> %s (%s, tree %s)\n", label, snap.RemoteRef, snap.CommitSHA, snap.TreeSHA)
+		} else {
+			fmt.Fprintf(stdout, "  Ref:       %s -> %s (tree %s)\n", label, snap.CommitSHA, snap.TreeSHA)
+		}
 	}
 
 	confirm, err := readPromptLine(`Type "OVERRIDE" to issue token: `, br, stdout)
@@ -1255,6 +1358,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		ExpiresAt:           now.Add(*ttl),
 		CommitBinding:       commitBinding,
 		AuthorizedRefs:      authRefs,
+		TargetBranch:        targetBranch,
 	}
 	rawToken, err := store.CreateHumanOverride(rec)
 	if err != nil {

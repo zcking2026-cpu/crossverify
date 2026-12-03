@@ -689,7 +689,7 @@ func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featCommit1, TreeSHA: featTree1}},
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: featCommit1, TreeSHA: featTree1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride push feat: %v", err)
@@ -741,7 +741,7 @@ func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", CommitSHA: featCommit1, TreeSHA: featTree1}},
+		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", RemoteRef: "refs/tags/v1.0", CommitSHA: featCommit1, TreeSHA: featTree1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride tag v1.0: %v", err)

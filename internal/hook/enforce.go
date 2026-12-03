@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"crossverify/internal/session"
 )
 
 // isStrictCommitGateMode reports whether every-commit gating (on all branches, including feature/WIP
@@ -653,6 +655,17 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 			return reply(false, resolved.ResolutionErr)
 		}
 
+		var branchState TargetBranchState
+		targetBranch := ""
+		if action == DeliveryMerge {
+			if tgt.branchHintDetached || !resolved.BranchKnown || strings.TrimSpace(resolved.Branch) == "" {
+				branchState = BranchStateShellUnknown
+			} else {
+				branchState = BranchStateShellKnown
+				targetBranch = "refs/heads/" + resolved.Branch
+			}
+		}
+
 		dec := auth.AuthorizeDelivery(DeliveryRequest{
 			Action:              action,
 			WorkDir:             tgt.workDir,
@@ -662,6 +675,9 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 			IndexFile:           tgt.indexFile,
 			TargetRefs:          resolved.TargetRefs,
 			TargetRefSpecs:      resolved.TargetRefSpecs,
+			TargetBranchState:   branchState,
+			TargetBranch:        targetBranch,
+			MutatedBeforeMerge:  tgt.mutatedBeforeMerge,
 			DeleteOnly:          resolved.DeleteOnly,
 			PartialCommit:       tgt.partialPathspecs,
 			OverrideToken:       tgt.overrideToken,
@@ -760,26 +776,7 @@ func isAllZeroOID(s string) bool {
 const maxPrePushBytes = 2 * 1024 * 1024
 
 func isValidPrePushRemoteRef(ref string) bool {
-	if ref == "(delete)" || !strings.HasPrefix(ref, "refs/") || len(ref) <= len("refs/") {
-		return false
-	}
-	if strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") || strings.HasSuffix(ref, ".lock") {
-		return false
-	}
-	if strings.Contains(ref, "..") || strings.Contains(ref, "//") || strings.Contains(ref, "@{") ||
-		strings.Contains(ref, "/.") || strings.Contains(ref, ".lock/") {
-		return false
-	}
-	for _, r := range ref {
-		if r <= ' ' || r == 0x7f {
-			return false
-		}
-		switch r {
-		case '~', '^', ':', '?', '*', '[', '\\':
-			return false
-		}
-	}
-	return true
+	return session.IsValidCanonicalGitRef(ref)
 }
 
 func parseGitPrePushLines(lines []string) (specs []TargetRefSpec, deleteOnly bool, errMsg string) {
@@ -820,9 +817,12 @@ func parseGitPrePushLines(lines []string) (specs []TargetRefSpec, deleteOnly boo
 		canonicalRef := ""
 		if strings.HasPrefix(localRef, "refs/") {
 			canonicalRef = localRef
+		} else if localRef == "HEAD" {
+			canonicalRef = "HEAD"
 		}
 		specs = append(specs, TargetRefSpec{
 			Ref:       canonicalRef,
+			RemoteRef: remoteRef,
 			CommitSHA: localSHA,
 		})
 	}

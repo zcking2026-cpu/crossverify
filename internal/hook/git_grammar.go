@@ -217,15 +217,16 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				spec.invalidErr = "CrossVerify push gate: malformed push refspec; failing closed."
 				return spec
 			}
-			colon := strings.IndexByte(rawSpec, ':')
+			trimmed := strings.TrimPrefix(rawSpec, "+")
+			force := len(trimmed) < len(rawSpec)
+			colon := strings.IndexByte(trimmed, ':')
 			hasColon := colon >= 0
-			src := rawSpec
+			src := trimmed
 			dst := ""
 			if hasColon {
-				src = rawSpec[:colon]
-				dst = rawSpec[colon+1:]
+				src = trimmed[:colon]
+				dst = trimmed[colon+1:]
 			}
-			src = strings.TrimPrefix(src, "+")
 			if src == "" {
 				if hasColon && dst == "" {
 					spec.invalidErr = "CrossVerify push gate: matching push refspec ':' pushes all matching branches; failing closed."
@@ -239,6 +240,12 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				return spec
 			}
 			spec.sourceRefs = append(spec.sourceRefs, src)
+			spec.refSpecs = append(spec.refSpecs, pushRefSpec{
+				source:   src,
+				dest:     dst,
+				hasColon: hasColon,
+				force:    force,
+			})
 		}
 		if len(spec.sourceRefs) == 0 && sawDeleteSpec && !spec.hasAll && !spec.hasTags && !spec.hasMirror {
 			spec.deleteOnly = true
@@ -292,11 +299,11 @@ func parseMergeSourceRefs(args []string) []string {
 // hasPartialCommitArgs reports whether arguments following `git commit` narrow the commit
 // to a subset of paths (explicit pathspecs, --only/-o, --include/-i, or --pathspec-from-file) (F-001).
 func hasPartialCommitArgs(args []string) bool {
-	takesNextValue := func(flag string) bool {
+	takesNextLong := func(flag string) bool {
 		switch flag {
-		case "-m", "--message", "-F", "--file", "-C", "--reuse-message",
-			"-c", "--reedit-message", "-t", "--template", "--author",
-			"--date", "--cleanup", "--fixup", "--squash", "--trailer":
+		case "--message", "--file", "--reuse-message", "--reedit-message",
+			"--template", "--author", "--date", "--cleanup",
+			"--fixup", "--squash", "--trailer", "--unified", "--inter-hunk-context":
 			return true
 		}
 		return false
@@ -306,15 +313,35 @@ func hasPartialCommitArgs(args []string) bool {
 		if tok == "--" {
 			return i+1 < len(args)
 		}
-		if tok == "-o" || tok == "--only" || tok == "-i" || tok == "--include" ||
-			tok == "--pathspec-from-file" || strings.HasPrefix(tok, "--pathspec-from-file=") {
-			return true
-		}
-		if takesNextValue(tok) {
-			i++
+		if strings.HasPrefix(tok, "--") && len(tok) > 2 {
+			base := tok
+			hasEq := false
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				base = tok[:eq]
+				hasEq = true
+			}
+			if base == "--only" || base == "--include" || strings.HasPrefix(base, "--pathspec-from") {
+				return true
+			}
+			if !hasEq && takesNextLong(base) {
+				i++
+			}
 			continue
 		}
-		if strings.HasPrefix(tok, "-") {
+		if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 1 {
+			flags := tok[1:]
+			for k := 0; k < len(flags); k++ {
+				ch := flags[k]
+				switch ch {
+				case 'o', 'i':
+					return true
+				case 'm', 'F', 'C', 'c', 't', 'U':
+					if k == len(flags)-1 {
+						i++
+					}
+					k = len(flags)
+				}
+			}
 			continue
 		}
 		return true
@@ -494,9 +521,49 @@ func isMutatingGitSubcommand(subcmd string, args []string) bool {
 			return false
 		}
 		return pos > 0
+	case "symbolic-ref":
+		mutating := false
+		pos := 0
+		for i := 0; i < len(args); i++ {
+			tok := strings.Trim(args[i], `"'`)
+			if tok == "--" {
+				pos += len(args) - (i + 1)
+				break
+			}
+			if tok == "-d" || tok == "--delete" {
+				mutating = true
+			}
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			pos++
+		}
+		return mutating || pos >= 2
 	default:
 		return false
 	}
+}
+
+const headMovedRepoKeyPrefix = "head\x00"
+
+func hasAnyRefMutation(mutatedRepos map[string]bool) bool {
+	for k, v := range mutatedRepos {
+		if v && !strings.HasPrefix(k, headMovedRepoKeyPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeUsesMovedHeadRef(refs []string) bool {
+	for _, r := range refs {
+		u := strings.ToUpper(strings.TrimSpace(r))
+		if u == "HEAD" || strings.HasPrefix(u, "HEAD~") || strings.HasPrefix(u, "HEAD^") ||
+			strings.HasPrefix(u, "HEAD@{") || u == "@{-1}" || u == "@" || strings.HasPrefix(u, "@~") || strings.HasPrefix(u, "@^") {
+			return true
+		}
+	}
+	return false
 }
 
 func checkAliasConfigOverride(kv string) bool {
@@ -913,7 +980,11 @@ func evaluateGitInvocation(
 			canChangeHead := isSwitch || (isCheckout && !isPurePathCheckout)
 			if canChangeHead {
 				if mutOK {
-					mutatedRepos[mutKey] = true
+					if sawCreate {
+						mutatedRepos[mutKey] = true
+					} else {
+						mutatedRepos[headMovedRepoKeyPrefix+mutKey] = true
+					}
 				} else {
 					*unknownRepoMutated = true
 				}
@@ -995,18 +1066,28 @@ func evaluateGitInvocation(
 			var pSpec pushTargetSpec
 			var targetRefs []string
 			mutatedBeforePush := false
+			mutatedBeforeMerge := false
 			if action == "push" {
 				pSpec = parsePushSourceRefs(subArgVals)
 				if effectiveCfgErr != "" && pSpec.invalidErr == "" {
 					pSpec.invalidErr = effectiveCfgErr
 				}
 				targetRefs = pSpec.sourceRefs
-				repoTainted := *unknownRepoMutated || (mutOK && mutatedRepos[mutKey]) || (!mutOK && len(mutatedRepos) > 0)
+				repoTainted := *unknownRepoMutated ||
+					(mutOK && (mutatedRepos[mutKey] || mutatedRepos[headMovedRepoKeyPrefix+mutKey])) ||
+					(!mutOK && len(mutatedRepos) > 0)
 				if repoTainted && !pSpec.deleteOnly {
 					mutatedBeforePush = true
 				}
 			} else if action == "merge" {
 				targetRefs = parseMergeSourceRefs(subArgVals)
+				refMutated := *unknownRepoMutated ||
+					(mutOK && mutatedRepos[mutKey]) ||
+					(!mutOK && hasAnyRefMutation(mutatedRepos))
+				headMoved := (mutOK && mutatedRepos[headMovedRepoKeyPrefix+mutKey]) || (!mutOK && len(mutatedRepos) > 0)
+				if refMutated || (headMoved && mergeUsesMovedHeadRef(targetRefs)) {
+					mutatedBeforeMerge = true
+				}
 			}
 			var hintState branchHintState
 			if repoOK {
@@ -1029,6 +1110,7 @@ func evaluateGitInvocation(
 				branchHintCreated:   hintState.created,
 				branchHintDetached:  hintState.detached,
 				mutatedBeforePush:   mutatedBeforePush,
+				mutatedBeforeMerge:  mutatedBeforeMerge,
 				partialPathspecs:    action == "commit" && hasPartialCommitArgs(subArgVals),
 				overrideToken:       segOverrideToken,
 				targetRefs:          targetRefs,
@@ -1053,11 +1135,22 @@ func evaluateGitInvocation(
 			break
 		}
 		if isMutatingGitSubcommand(tok.val, subArgVals) {
-			_, _, mutKey, mutOK := getKeys()
+			repoKey, repoOK, mutKey, mutOK := getKeys()
 			if mutOK {
 				mutatedRepos[mutKey] = true
 			} else {
 				*unknownRepoMutated = true
+			}
+			if strings.EqualFold(tok.val, "symbolic-ref") {
+				if repoOK {
+					sessionBranchHints[repoKey] = branchHintState{detached: true}
+				} else {
+					*unknownBranchTainted = true
+					clear(sessionBranchHints)
+				}
+				if onBranchSwitch != nil {
+					onBranchSwitch(repoKey, repoOK)
+				}
 			}
 			if onRepoMutate != nil {
 				onRepoMutate()

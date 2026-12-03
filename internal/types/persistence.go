@@ -137,10 +137,15 @@ type Session struct {
 	UpdatedAt                   time.Time                 `json:"updated_at"`
 }
 
-const CurrentOverrideSchemaVersion = 1
+const (
+	CurrentOverrideSchemaVersion       = 1
+	CurrentOverrideAuthSchemaVersion   = 1
+	CurrentOverrideRecordSchemaVersion = 2
+)
 
 type AuthorizedRefSnapshot struct {
-	Ref       string `json:"ref,omitempty"` // canonical symbolic ref from `git rev-parse --symbolic-full-name` (e.g. "refs/heads/feat"), or "" for raw detached SHA
+	Ref       string `json:"ref,omitempty"`        // canonical symbolic source ref (e.g. "refs/heads/feat", "refs/tags/v1.0")
+	RemoteRef string `json:"remote_ref,omitempty"` // canonical remote destination ref (e.g. "refs/heads/feat", "refs/heads/main")
 	CommitSHA string `json:"commit_sha"`
 	TreeSHA   string `json:"tree_sha"`
 }
@@ -170,4 +175,5 @@ type HumanOverride struct {
 	RevokedAt           *time.Time              `json:"revoked_at,omitempty"`
 	CommitBinding       *PassBinding            `json:"commit_binding,omitempty"`
 	AuthorizedRefs      []AuthorizedRefSnapshot `json:"authorized_refs,omitempty"`
+	TargetBranch        string                  `json:"target_branch,omitempty"` // canonical destination branch ("refs/heads/...") for v2 merge overrides
 }
