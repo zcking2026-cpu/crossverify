@@ -1,7 +1,6 @@
 package hook
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,19 +11,39 @@ import (
 	"crossverify/internal/sandbox"
 )
 
-var (
-	repoKeyResolverHook func(segDir string, gitCSteps []string, rawGitDir, rawWorkTree string) (repoKey string, repoOK bool, mutKey string, mutOK bool)
-	gitExecGuardHook    func(op string)
-)
+var repoKeyResolverHook func(segDir string, gitCSteps []string, rawGitDir, rawWorkTree string) (repoKey string, repoOK bool, mutKey string, mutOK bool)
 
-func guardGitExec(op string) {
-	if gitExecGuardHook != nil {
-		gitExecGuardHook(op)
-	}
+func init() {
+	defaultRepoKeyLookup = resolveRepoKeys
 }
 
-func encodeRepoKeyPart(s string) string {
-	return fmt.Sprintf("%d:%s", len(s), s)
+type ResolvedGitTarget struct {
+	RepoRoot          string
+	SelectedGitDir    string
+	GitOpts           sandbox.GitRunOptions
+	ConfigBaseDir     string
+	ConfigCSteps      []string
+	ConfigRawGitDir   string
+	ConfigRawWorkTree string
+	Branch            string
+	BranchKnown       bool
+	TargetRefs        []string
+	TargetRefSpecs    []TargetRefSpec
+	DeleteOnly        bool
+	ResolutionErr     string
+}
+
+func (r *ResolvedGitTarget) configQueryContext() configQueryContext {
+	baseDir := r.ConfigBaseDir
+	if strings.TrimSpace(baseDir) == "" {
+		baseDir = r.RepoRoot
+	}
+	return configQueryContext{
+		BaseDir:     baseDir,
+		CSteps:      r.ConfigCSteps,
+		RawGitDir:   r.ConfigRawGitDir,
+		RawWorkTree: r.ConfigRawWorkTree,
+	}
 }
 
 func resolveRepoKeys(
@@ -102,66 +121,6 @@ func resolveRepoKeys(
 	return repoKey, repoOK, mutKey, mutOK
 }
 
-func resolveDirStep(base, step string) string {
-	if step == "" {
-		return base
-	}
-	if filepath.IsAbs(step) || isWindowsDriveAbs(step) {
-		return step
-	}
-	if runtime.GOOS == "windows" {
-		if strings.HasPrefix(step, `\`) || strings.HasPrefix(step, `/`) {
-			if vol := filepath.VolumeName(base); vol != "" {
-				return vol + step
-			}
-			return step
-		}
-		if vol := filepath.VolumeName(step); vol != "" {
-			return step
-		}
-	}
-	if base == "" {
-		return step
-	}
-	vol := ""
-	if runtime.GOOS == "windows" {
-		vol = filepath.VolumeName(base)
-	}
-	rest := base[len(vol):]
-	trimmedRest := strings.TrimRight(rest, `/\`)
-	if trimmedRest == "" {
-		if rest != "" {
-			return vol + rest[:1] + step
-		}
-		return vol + step
-	}
-	return vol + trimmedRest + string(os.PathSeparator) + step
-}
-
-func resolveLogicalDirStep(base, step string) string {
-	if step == "" {
-		return base
-	}
-	if filepath.IsAbs(step) || isWindowsDriveAbs(step) {
-		return filepath.Clean(step)
-	}
-	if base != "" {
-		return filepath.Clean(resolveDirStep(base, step))
-	}
-	return filepath.Clean(step)
-}
-
-func resolvePhysicalDirStep(base, step string) string {
-	phys := resolveDirStep(base, step)
-	if phys == "" {
-		return ""
-	}
-	if real, err := filepath.EvalSymlinks(phys); err == nil && strings.TrimSpace(real) != "" {
-		return real
-	}
-	return phys
-}
-
 // resolveActiveGitIndexPath resolves a raw GIT_INDEX_FILE / GIT_DIR / GIT_WORK_TREE value
 // WITHOUT trimming boundary whitespace (preserving valid POSIX paths with leading/trailing spaces) (F-015).
 func resolveActiveGitIndexPath(rawEnv, workspaceDir string) string {
@@ -193,8 +152,7 @@ func resolveGitRootWithOptions(dir string, opts sandbox.GitRunOptions) string {
 	if strings.TrimSpace(dir) == "" {
 		return ""
 	}
-	guardGitExec("resolveGitRootWithOptions")
-	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--show-toplevel")
+	out, _, code, err := runHardenedGit("resolveGitRootWithOptions", dir, opts, nil, "rev-parse", "--show-toplevel")
 	if err != nil || code != 0 {
 		return ""
 	}
@@ -224,8 +182,7 @@ func resolveGitDirAndCommonDirWithOptions(dir string, opts sandbox.GitRunOptions
 		}
 		return filepath.Clean(p)
 	}
-	guardGitExec("resolveGitDirAndCommonDirWithOptions")
-	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	out, _, code, err := runHardenedGit("resolveGitDirAndCommonDirWithOptions", dir, opts, nil, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
 	if err == nil && code == 0 {
 		lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(out, "\r\n", "\n")), "\n")
 		if len(lines) >= 2 {
@@ -236,7 +193,7 @@ func resolveGitDirAndCommonDirWithOptions(dir string, opts sandbox.GitRunOptions
 			}
 		}
 	}
-	out, _, code, err = sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--absolute-git-dir", "--git-common-dir")
+	out, _, code, err = runHardenedGit("resolveGitDirAndCommonDirWithOptions", dir, opts, nil, "rev-parse", "--absolute-git-dir", "--git-common-dir")
 	if err != nil || code != 0 {
 		return "", ""
 	}
@@ -254,8 +211,7 @@ func currentGitBranchWithOptions(dir string, opts sandbox.GitRunOptions) (string
 	if strings.TrimSpace(dir) == "" {
 		return "", false
 	}
-	guardGitExec("currentGitBranchWithOptions")
-	out, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "symbolic-ref", "--quiet", "HEAD")
+	out, _, code, err := runHardenedGit("currentGitBranchWithOptions", dir, opts, nil, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil || code != 0 {
 		return "", false
 	}
@@ -270,21 +226,11 @@ func currentGitBranchWithOptions(dir string, opts sandbox.GitRunOptions) (string
 	return b, true
 }
 
-func gitLocalBranchExists(dir string, opts sandbox.GitRunOptions, branch string) bool {
-	if strings.TrimSpace(dir) == "" || strings.TrimSpace(branch) == "" {
-		return false
-	}
-	guardGitExec("gitLocalBranchExists")
-	_, _, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
-	return err == nil && code == 0
-}
-
 func resolveGitIndexWithOptions(dir string, opts sandbox.GitRunOptions) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", fmt.Errorf("empty workspace directory")
 	}
-	guardGitExec("resolveGitIndexWithOptions")
-	out, errOut, code, err := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	out, errOut, code, err := runHardenedGit("resolveGitIndexWithOptions", dir, opts, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err == nil && code == 0 {
 		resolved := strings.TrimRight(out, "\r\n")
 		if resolved == "" {
@@ -294,7 +240,7 @@ func resolveGitIndexWithOptions(dir string, opts sandbox.GitRunOptions) (string,
 	}
 	// Fallback for Git < 2.31 without --path-format=absolute.
 	if err == nil && strings.Contains(errOut, "path-format") {
-		relOut, relErrOut, relCode, relErr := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--git-path", "index")
+		relOut, relErrOut, relCode, relErr := runHardenedGit("resolveGitIndexWithOptions", dir, opts, nil, "rev-parse", "--git-path", "index")
 		if relErr != nil || relCode != 0 {
 			return "", fmt.Errorf("git rev-parse --git-path index failed (code=%d err=%v stderr=%s)", relCode, relErr, strings.TrimSpace(relErrOut))
 		}
@@ -306,9 +252,9 @@ func resolveGitIndexWithOptions(dir string, opts sandbox.GitRunOptions) (string,
 			return rel, nil
 		}
 		// Resolve relative to the exact post-(-C) working directory when available.
-		topOut, _, topCode, topErr := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--show-toplevel")
+		topOut, _, topCode, topErr := runHardenedGit("resolveGitIndexWithOptions", dir, opts, nil, "rev-parse", "--show-toplevel")
 		if topErr == nil && topCode == 0 {
-			prefOut, _, prefCode, prefErr := sandbox.RunHardenedGitWithOptions(context.Background(), dir, opts, nil, "rev-parse", "--show-prefix")
+			prefOut, _, prefCode, prefErr := runHardenedGit("resolveGitIndexWithOptions", dir, opts, nil, "rev-parse", "--show-prefix")
 			if prefErr == nil && prefCode == 0 {
 				top := filepath.FromSlash(strings.TrimRight(topOut, "\r\n"))
 				pref := filepath.FromSlash(strings.TrimRight(prefOut, "\r\n"))

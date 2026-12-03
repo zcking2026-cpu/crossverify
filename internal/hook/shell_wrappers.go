@@ -9,12 +9,6 @@ import (
 	"unicode/utf8"
 )
 
-// isCrossVerifyApproveCommand reports whether any shell segment invokes `crossverify approve`
-// or `crossverify override`.
-func isCrossVerifyApproveCommand(cmdLine string) bool {
-	return ParseCommand(cmdLine, "").ForbiddenCmd != ""
-}
-
 type wrapperSpec struct {
 	isWrapper             bool
 	childTokens           []shellToken

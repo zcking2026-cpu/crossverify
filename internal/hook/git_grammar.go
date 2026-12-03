@@ -2,6 +2,7 @@ package hook
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 )
@@ -349,41 +350,6 @@ func hasPartialCommitArgs(args []string) bool {
 	return false
 }
 
-func isIncludePathConfigKey(lowKey string) bool {
-	return lowKey == "include.path" || (strings.HasPrefix(lowKey, "includeif.") && strings.HasSuffix(lowKey, ".path"))
-}
-
-func isContextAffectingGitConfigKey(lowKey string) bool {
-	switch lowKey {
-	case "core.worktree", "core.bare", "core.filemode",
-		"core.ignorecase", "core.precomposeunicode", "core.symlinks",
-		"core.autocrlf", "core.eol", "core.safecrlf",
-		"core.excludesfile", "core.attributesfile",
-		"core.fsmonitor", "core.untrackedcache", "core.splitindex",
-		"core.hookspath", "core.quotepath", "core.repositoryformatversion":
-		return true
-	}
-	return strings.HasPrefix(lowKey, "extensions.")
-}
-
-func isBooleanContextGitConfigKey(lowKey string) bool {
-	switch lowKey {
-	case "core.bare", "core.filemode", "core.ignorecase", "core.precomposeunicode",
-		"core.symlinks", "core.fsmonitor", "core.untrackedcache", "core.splitindex", "core.quotepath":
-		return true
-	}
-	return false
-}
-
-func isTrackedGitConfigOverride(kv string) bool {
-	eq := strings.IndexByte(kv, '=')
-	if eq <= 0 {
-		return false
-	}
-	lowKey := strings.ToLower(strings.TrimSpace(kv[:eq]))
-	return isAllowedPushConfigOverride(kv) || isContextAffectingGitConfigKey(lowKey)
-}
-
 func normalizePushConfigOverride(raw string) (kv string, allowed bool, errMsg string) {
 	if eq := strings.IndexByte(raw, '='); eq >= 0 {
 		if eq == 0 {
@@ -407,18 +373,6 @@ func normalizePushConfigOverride(raw string) (kv string, allowed bool, errMsg st
 		return "", false, fmt.Sprintf("CrossVerify gate: valueless `-c %s` override cannot be resolved unambiguously; failing closed.", trimmed)
 	}
 	return "", false, ""
-}
-
-func isAllowedPushConfigOverride(kv string) bool {
-	eq := strings.IndexByte(kv, '=')
-	if eq <= 0 {
-		return false
-	}
-	lowKey := strings.ToLower(strings.TrimSpace(kv[:eq]))
-	return strings.HasPrefix(lowKey, "push.") ||
-		strings.HasPrefix(lowKey, "remote.") ||
-		strings.HasPrefix(lowKey, "branch.") ||
-		isIncludePathConfigKey(lowKey)
 }
 
 func isMutatingGitSubcommand(subcmd string, args []string) bool {
@@ -609,6 +563,64 @@ func hasContextConfigOverride(overrides []string) bool {
 	return false
 }
 
+func resolveInvocationRepoKeys(
+	resolver func(dir string, opts GitTargetOptions) (repoKey string, commonKey string),
+	segDir string,
+	gitCSteps []string,
+	rawGitDir, rawWorkTree string,
+	cache map[string]string,
+) (repoKey string, repoOK bool, mutKey string, mutOK bool) {
+	if resolver == nil {
+		if defaultRepoKeyLookup == nil {
+			return "", false, "", false
+		}
+		return defaultRepoKeyLookup(segDir, gitCSteps, rawGitDir, rawWorkTree, cache)
+	}
+	discoveryDir := segDir
+	if strings.TrimSpace(discoveryDir) == "" {
+		discoveryDir = rawWorkTree
+	}
+	if strings.TrimSpace(discoveryDir) == "" {
+		if wd, err := os.Getwd(); err == nil {
+			discoveryDir = wd
+		}
+	}
+	if strings.TrimSpace(discoveryDir) == "" {
+		return "", false, "", false
+	}
+	var cKeyB strings.Builder
+	for _, step := range gitCSteps {
+		cKeyB.WriteString(encodeRepoKeyPart(step))
+	}
+	baseKey := encodeRepoKeyPart(discoveryDir) + cKeyB.String() + encodeRepoKeyPart(rawGitDir) + encodeRepoKeyPart(rawWorkTree)
+	gdCacheKey := "gitdir\x00" + baseKey
+	cdCacheKey := "commondir\x00" + baseKey
+	if cache != nil {
+		gdCached, gdOK := cache[gdCacheKey]
+		cdCached, cdOK := cache[cdCacheKey]
+		if gdOK && cdOK {
+			return gdCached, true, cdCached, true
+		}
+	}
+	repoKey, mutKey = resolver(discoveryDir, GitTargetOptions{
+		WorkDir:   discoveryDir,
+		GitCSteps: append([]string(nil), gitCSteps...),
+		GitDir:    rawGitDir,
+		WorkTree:  rawWorkTree,
+	})
+	repoOK = repoKey != ""
+	mutOK = mutKey != ""
+	if cache != nil {
+		if repoOK {
+			cache[gdCacheKey] = repoKey
+		}
+		if mutOK {
+			cache[cdCacheKey] = mutKey
+		}
+	}
+	return repoKey, repoOK, mutKey, mutOK
+}
+
 func evaluateGitInvocation(
 	tokens []shellToken,
 	i int,
@@ -618,6 +630,7 @@ func evaluateGitInvocation(
 	mutatedRepos map[string]bool,
 	unknownRepoMutated *bool,
 	repoKeyCache map[string]string,
+	repoKeyResolver func(dir string, opts GitTargetOptions) (repoKey string, commonKey string),
 	segEnv map[string]trackedEnvValue,
 	segIgnoreEnv bool,
 	segDynGitErr string,
@@ -823,7 +836,7 @@ func evaluateGitInvocation(
 		}
 
 		getKeys := func() (string, bool, string, bool) {
-			return resolveRepoKeys(segDir, gitCSteps, explicitGitDir, explicitWorkTree, repoKeyCache)
+			return resolveInvocationRepoKeys(repoKeyResolver, segDir, gitCSteps, explicitGitDir, explicitWorkTree, repoKeyCache)
 		}
 
 		subArgVals := tokenSliceValues(tokens[i+1:])

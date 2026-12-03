@@ -1,0 +1,262 @@
+package hook
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"crossverify/internal/config"
+	"crossverify/internal/session"
+	"crossverify/internal/types"
+)
+
+func overrideFail(code DenialCode, reason string) (AuthDecision, *AuthDecision) {
+	return AuthDecision{}, &AuthDecision{
+		Allowed: false,
+		Code:    code,
+		Reason:  reason,
+	}
+}
+
+func (a *Authorizer) authorizeWithOverride(
+	store *session.Store,
+	req DeliveryRequest,
+	resolved ResolvedGitTarget,
+	normRepo, normSelectedGitDir string,
+	targetSpecs []TargetRefSpec,
+	pushTargetsMissingRemoteSpec bool,
+	now time.Time,
+) (AuthDecision, *AuthDecision) {
+	authPath := strings.TrimSpace(a.overrideAuthPath)
+	if authPath == "" {
+		var err error
+		authPath, err = session.DefaultOverrideAuthPath()
+		if err != nil {
+			return overrideFail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify %s gate: failed resolving human override auth path (%v).", req.Action, err))
+		}
+	}
+
+	rec, err := store.VerifyHumanOverrideToken(req.OverrideToken, authPath, now)
+	if err != nil {
+		switch {
+		case errors.Is(err, session.ErrOverrideRevoked):
+			return overrideFail(DenialOverrideRevoked, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		case errors.Is(err, session.ErrOverrideExpired):
+			return overrideFail(DenialOverrideExpired, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		case errors.Is(err, session.ErrOverrideAuthMismatch):
+			return overrideFail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		default:
+			return overrideFail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		}
+	}
+
+	recNormWS, werr := config.NormalizeWorkspacePath(rec.WorkspacePath)
+	recNormGD, gerr := config.NormalizeWorkspacePath(rec.GitDir)
+	if werr != nil || gerr != nil || !equalNormalizedPaths(recNormWS, normRepo) || !equalNormalizedPaths(recNormGD, normSelectedGitDir) {
+		return overrideFail(DenialOverrideRepoMismatch, fmt.Sprintf("CrossVerify %s gate: human override %s is bound to workspace %q (git-dir=%q), not %q (git-dir=%q).",
+			req.Action, rec.OverrideID, rec.WorkspacePath, rec.GitDir, normRepo, normSelectedGitDir))
+	}
+
+	if err := session.ValidateHumanOverrideRecordForAction(rec, string(req.Action)); err != nil {
+		if errors.Is(err, session.ErrOverrideActionMismatch) {
+			return overrideFail(DenialOverrideActionMismatch, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		}
+		return overrideFail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+	}
+
+	switch req.Action {
+	case DeliveryCommit:
+		return verifyCommitOverride(req, resolved, rec.OverrideID, rec.CommitBinding)
+	case DeliveryPush:
+		if req.MutatedBeforePush {
+			d := chainedMutationDenial(DeliveryPush)
+			return AuthDecision{}, &d
+		}
+		return verifyPushOverride(resolved, rec.OverrideID, targetSpecs, pushTargetsMissingRemoteSpec, func(sourceRef, remoteRef, commitSHA, treeSHA string) (bool, bool) {
+			return session.MatchHumanOverridePushRef(rec, sourceRef, remoteRef, commitSHA, treeSHA)
+		})
+	default:
+		if req.MutatedBeforeMerge {
+			d := chainedMutationDenial(DeliveryMerge)
+			return AuthDecision{}, &d
+		}
+		authRefs := make([]TargetRefSpec, 0, len(rec.AuthorizedRefs))
+		for _, ar := range rec.AuthorizedRefs {
+			authRefs = append(authRefs, TargetRefSpec{
+				Ref:       ar.Ref,
+				CommitSHA: ar.CommitSHA,
+				TreeSHA:   ar.TreeSHA,
+			})
+		}
+		return verifyMergeOverride(req, resolved, rec.OverrideID, rec.TargetBranch, authRefs, targetSpecs)
+	}
+}
+
+func verifyCommitOverride(req DeliveryRequest, resolved ResolvedGitTarget, overrideID string, commitBinding *types.PassBinding) (AuthDecision, *AuthDecision) {
+	stale, _ := workspaceMatchesBindingDetailed(resolved.RepoRoot, resolved.SelectedGitDir, resolved.GitOpts, commitBinding)
+	if len(stale) > 0 {
+		return overrideFail(DenialOverrideSnapshotStale, fmt.Sprintf("CrossVerify commit gate: workspace changed after human override %s was issued: %s. Issue a fresh `crossverify override` or re-run crossverify.",
+			overrideID, strings.Join(stale, ", ")))
+	}
+	if req.PartialCommit {
+		return overrideFail(DenialPartialCommit, "CrossVerify commit gate: partial-path git commit (explicit pathspecs, --only, --include, or --pathspec-from-file) is not allowed under a full-workspace commit override; stage all reviewed changes and commit the full audited set, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.")
+	}
+	return AuthDecision{
+		Allowed:      true,
+		Code:         DenialNone,
+		AuditID:      overrideID,
+		AuthorizedBy: "human_override",
+	}, nil
+}
+
+func verifyPushOverride(
+	resolved ResolvedGitTarget,
+	overrideID string,
+	targetSpecs []TargetRefSpec,
+	pushTargetsMissingRemoteSpec bool,
+	matchPushRef func(sourceRef, remoteRef, commitSHA, treeSHA string) (refKnown bool, matched bool),
+) (AuthDecision, *AuthDecision) {
+	if pushTargetsMissingRemoteSpec {
+		return overrideFail(DenialGitTargetError, "CrossVerify push gate: push override verification requires TargetRefSpecs with canonical RemoteRef; direct TargetRefs-only requests fail closed.")
+	}
+	for _, spec := range targetSpecs {
+		if !session.IsValidCanonicalGitRef(spec.RemoteRef) {
+			return overrideFail(DenialGitTargetError, fmt.Sprintf("CrossVerify push gate: target ref %q is missing a valid canonical destination RemoteRef; failing closed.", spec.Ref))
+		}
+		specRef := spec.Ref
+		if specRef == "HEAD" {
+			specRef = gitResolveSymbolicHEAD(resolved.RepoRoot, resolved.GitOpts)
+		}
+		lookup := spec.CommitSHA
+		if lookup == "" {
+			lookup = specRef
+		}
+		commitSHA := gitResolveCommitSHA(resolved.RepoRoot, resolved.GitOpts, lookup)
+		if commitSHA == "" {
+			label := specRef
+			if label == "" {
+				label = lookup
+			}
+			return overrideFail(DenialRefUnresolvable, fmt.Sprintf("CrossVerify push gate: could not resolve target ref %q to a local commit.", label))
+		}
+		treeSHA := gitResolveTreeSHA(resolved.RepoRoot, resolved.GitOpts, commitSHA)
+		if treeSHA == "" {
+			label := specRef
+			if label == "" {
+				label = lookup
+			}
+			return overrideFail(DenialRefUnresolvable, fmt.Sprintf("CrossVerify push gate: could not resolve target ref %q commit %s to a tree.", label, commitSHA[:min(12, len(commitSHA))]))
+		}
+		shortSHA := commitSHA[:min(12, len(commitSHA))]
+
+		refKnownInOverride, matched := matchPushRef(specRef, spec.RemoteRef, commitSHA, treeSHA)
+		if !matched {
+			label := specRef
+			if label == "" {
+				label = shortSHA
+			}
+			if refKnownInOverride {
+				return overrideFail(DenialOverrideSnapshotStale, fmt.Sprintf("CrossVerify push gate: target ref %q -> %q (%s) moved after human override %s was issued.",
+					label, spec.RemoteRef, shortSHA, overrideID))
+			}
+			return overrideFail(DenialRefMismatch, fmt.Sprintf("CrossVerify push gate: target ref %q -> %q (%s) is not authorized by human override %s.",
+				label, spec.RemoteRef, shortSHA, overrideID))
+		}
+	}
+	return AuthDecision{
+		Allowed:      true,
+		Code:         DenialNone,
+		AuditID:      overrideID,
+		AuthorizedBy: "human_override",
+	}, nil
+}
+
+func verifyMergeOverride(
+	req DeliveryRequest,
+	resolved ResolvedGitTarget,
+	overrideID string,
+	recTargetBranch string,
+	authorizedRefs []TargetRefSpec,
+	targetSpecs []TargetRefSpec,
+) (AuthDecision, *AuthDecision) {
+	var effectiveBranch string
+	switch req.TargetBranchState {
+	case BranchStateShellUnknown:
+		return overrideFail(DenialGitTargetError, "CrossVerify merge gate: effective destination branch cannot be proven across shell control flow or detached HEAD; failing closed.")
+	case BranchStateShellKnown:
+		effectiveBranch = strings.TrimSpace(req.TargetBranch)
+		if !strings.HasPrefix(effectiveBranch, "refs/heads/") || !session.IsValidCanonicalGitRef(effectiveBranch) {
+			return overrideFail(DenialGitTargetError, fmt.Sprintf("CrossVerify merge gate: invalid shell destination branch %q; failing closed.", req.TargetBranch))
+		}
+	case BranchStateDirectOnDisk:
+		effectiveBranch = gitResolveSymbolicHEAD(resolved.RepoRoot, resolved.GitOpts)
+		if !strings.HasPrefix(effectiveBranch, "refs/heads/") || !session.IsValidCanonicalGitRef(effectiveBranch) {
+			return overrideFail(DenialGitTargetError, "CrossVerify merge gate: cannot verify merge destination branch on detached HEAD or unreadable HEAD; failing closed.")
+		}
+	default:
+		return overrideFail(DenialGitTargetError, "CrossVerify merge gate: unsupported target branch state; failing closed.")
+	}
+	if !strings.HasPrefix(recTargetBranch, "refs/heads/") || !session.IsValidCanonicalGitRef(recTargetBranch) {
+		return overrideFail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify merge gate: override %s has invalid target_branch %q.", overrideID, recTargetBranch))
+	}
+	if effectiveBranch != recTargetBranch {
+		return overrideFail(DenialRefMismatch, fmt.Sprintf("CrossVerify merge gate: human override %s is bound to destination branch %q, not %q.", overrideID, recTargetBranch, effectiveBranch))
+	}
+
+	for _, spec := range targetSpecs {
+		lookup := spec.CommitSHA
+		if lookup == "" {
+			lookup = spec.Ref
+		}
+		commitSHA := gitResolveCommitSHA(resolved.RepoRoot, resolved.GitOpts, lookup)
+		if commitSHA == "" {
+			label := spec.Ref
+			if label == "" {
+				label = lookup
+			}
+			return overrideFail(DenialRefUnresolvable, fmt.Sprintf("CrossVerify merge gate: could not resolve target ref %q to a local commit.", label))
+		}
+		treeSHA := gitResolveTreeSHA(resolved.RepoRoot, resolved.GitOpts, commitSHA)
+		if treeSHA == "" {
+			label := spec.Ref
+			if label == "" {
+				label = lookup
+			}
+			return overrideFail(DenialRefUnresolvable, fmt.Sprintf("CrossVerify merge gate: could not resolve target ref %q commit %s to a tree.", label, commitSHA[:min(12, len(commitSHA))]))
+		}
+		matched := false
+		refKnownInOverride := false
+		for _, authRef := range authorizedRefs {
+			if authRef.Ref == "" || authRef.Ref == spec.Ref {
+				refKnownInOverride = true
+			}
+			if strings.EqualFold(authRef.CommitSHA, commitSHA) &&
+				strings.EqualFold(authRef.TreeSHA, treeSHA) &&
+				(authRef.Ref == "" || authRef.Ref == spec.Ref) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			shortSHA := commitSHA[:min(12, len(commitSHA))]
+			label := spec.Ref
+			if label == "" {
+				label = shortSHA
+			}
+			if refKnownInOverride {
+				return overrideFail(DenialOverrideSnapshotStale, fmt.Sprintf("CrossVerify merge gate: target ref %q (%s) moved after human override %s was issued.",
+					label, shortSHA, overrideID))
+			}
+			return overrideFail(DenialRefMismatch, fmt.Sprintf("CrossVerify merge gate: target ref %q (%s) is not authorized by human override %s.",
+				label, shortSHA, overrideID))
+		}
+	}
+
+	return AuthDecision{
+		Allowed:      true,
+		Code:         DenialNone,
+		AuditID:      overrideID,
+		AuthorizedBy: "human_override",
+	}, nil
+}

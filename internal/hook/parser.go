@@ -601,15 +601,15 @@ func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
 		dialect = DialectAuto
 	}
 	if dialect != DialectAuto {
-		res := parseCommandWithDialectState(cmdLine, pctx.BaseDir, dialect, false)
+		res := parseCommandWithDialectState(cmdLine, pctx.BaseDir, dialect, false, pctx.RepoKeyResolver)
 		res.Dialect = dialect
 		return res
 	}
-	posixRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPOSIX, true)
-	psRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPowerShell, true)
+	posixRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPOSIX, true, pctx.RepoKeyResolver)
+	psRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPowerShell, true, pctx.RepoKeyResolver)
 	hasCmd := hasCmdSensitiveSyntax(cmdLine)
 	if hasCmd {
-		cmdRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true)
+		cmdRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true, pctx.RepoKeyResolver)
 		return reconcileAutoDialectResults(cmdLine, posixRes, psRes, true, cmdRes)
 	}
 	res := reconcileAutoDialectResults(cmdLine, posixRes, psRes, false, ParseResult{})
@@ -617,7 +617,7 @@ func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
 		// Guard against cmd.exe-only smuggling (e.g. `git -c foo.bar=1; push origin main`
 		// or `git commit -m wip && git -c foo=1; push origin main`, where cmd.exe passes `;`
 		// inside an argument instead of splitting commands).
-		cmdCheck := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true)
+		cmdCheck := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true, pctx.RepoKeyResolver)
 		if cmdCheck.ForbiddenCmd != "" {
 			cmdCheck.Dialect = DialectAuto
 			return cmdCheck
@@ -636,7 +636,7 @@ func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
 	return res
 }
 
-func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect, autoCompat bool) ParseResult {
+func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect, autoCompat bool, repoKeyResolver func(dir string, opts GitTargetOptions) (string, string)) ParseResult {
 	unknownBranchTainted := false
 	unknownRepoMutated := false
 	return parseCommandRecursive(
@@ -650,6 +650,7 @@ func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect,
 		map[string]bool{},
 		&unknownRepoMutated,
 		map[string]string{},
+		repoKeyResolver,
 		nil,
 		false,
 		"",
@@ -997,6 +998,7 @@ func parseCommandRecursive(
 	mutatedRepos map[string]bool,
 	unknownRepoMutated *bool,
 	repoKeyCache map[string]string,
+	repoKeyResolver func(dir string, opts GitTargetOptions) (string, string),
 	initEnv map[string]trackedEnvValue,
 	initIgnoreEnv bool,
 	initDynGitErr string,
@@ -1384,6 +1386,7 @@ func parseCommandRecursive(
 					mutatedRepos,
 					unknownRepoMutated,
 					repoKeyCache,
+					repoKeyResolver,
 					sessionEnv,
 					sessionIgnoreEnv,
 					"",
@@ -1781,6 +1784,7 @@ func parseCommandRecursive(
 						mutatedRepos,
 						unknownRepoMutated,
 						repoKeyCache,
+						repoKeyResolver,
 						sessionEnv,
 						sessionIgnoreEnv,
 						"",
@@ -1948,6 +1952,7 @@ func parseCommandRecursive(
 			mutatedRepos,
 			unknownRepoMutated,
 			repoKeyCache,
+			repoKeyResolver,
 			sessionEnv,
 			sessionIgnoreEnv,
 			segInitDynGitErr,
@@ -1997,6 +2002,7 @@ func evaluateCommandTokens(
 	mutatedRepos map[string]bool,
 	unknownRepoMutated *bool,
 	repoKeyCache map[string]string,
+	repoKeyResolver func(dir string, opts GitTargetOptions) (string, string),
 	sessionEnv map[string]trackedEnvValue,
 	sessionIgnoreEnv bool,
 	initDynGitErr string,
@@ -2087,6 +2093,7 @@ func evaluateCommandTokens(
 					mutatedRepos,
 					unknownRepoMutated,
 					repoKeyCache,
+					repoKeyResolver,
 					segEnv,
 					segIgnoreEnv,
 					subDynErr,
@@ -2228,6 +2235,7 @@ func evaluateCommandTokens(
 				childMutatedRepos,
 				childUnknownMutatedPtr,
 				repoKeyCache,
+				repoKeyResolver,
 				w.childEnv,
 				w.childIgnoreEnv,
 				w.childDynEnvErr,
@@ -2316,6 +2324,7 @@ func evaluateCommandTokens(
 				vMutated,
 				&vUnknownMutated,
 				repoKeyCache,
+				repoKeyResolver,
 				w.childEnv,
 				w.childIgnoreEnv,
 				w.childDynEnvErr,
@@ -2515,6 +2524,7 @@ func evaluateCommandTokens(
 				mutatedRepos,
 				unknownRepoMutated,
 				repoKeyCache,
+				repoKeyResolver,
 				segEnv,
 				segIgnoreEnv,
 				blkDynErr,
@@ -2639,6 +2649,7 @@ func evaluateCommandTokens(
 		mutatedRepos,
 		unknownRepoMutated,
 		repoKeyCache,
+		repoKeyResolver,
 		segEnv,
 		segIgnoreEnv,
 		segDynGitErr,

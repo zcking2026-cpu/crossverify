@@ -7,6 +7,24 @@ import (
 	"unicode/utf16"
 )
 
+func fuzzRepoKeyResolver(segDir string, opts GitTargetOptions) (string, string) {
+	if strings.Contains(strings.ToLower(segDir), "unknown") ||
+		strings.Contains(strings.ToLower(opts.GitDir), "unknown") ||
+		strings.Contains(strings.ToLower(opts.WorkTree), "unknown") {
+		return "", ""
+	}
+	key := "fuzz-repo:" + strings.ToLower(strings.TrimSpace(segDir)) + "|" + opts.GitDir + "|" + opts.WorkTree + "|" + strings.Join(opts.GitCSteps, "/")
+	return key, key
+}
+
+func fuzzParseContext(dialect ShellDialect) ParseContext {
+	return ParseContext{
+		BaseDir:         "/repo",
+		HostDialect:     dialect,
+		RepoKeyResolver: fuzzRepoKeyResolver,
+	}
+}
+
 func installNoExecFuzzSeams(f *testing.F) {
 	f.Helper()
 	prevResolver := repoKeyResolverHook
@@ -15,13 +33,16 @@ func installNoExecFuzzSeams(f *testing.F) {
 		panic("fuzz target attempted real git subprocess execution via " + op)
 	}
 	repoKeyResolverHook = func(segDir string, gitCSteps []string, rawGitDir, rawWorkTree string) (string, bool, string, bool) {
-		if strings.Contains(strings.ToLower(segDir), "unknown") ||
-			strings.Contains(strings.ToLower(rawGitDir), "unknown") ||
-			strings.Contains(strings.ToLower(rawWorkTree), "unknown") {
+		rk, mk := fuzzRepoKeyResolver(segDir, GitTargetOptions{
+			WorkDir:   segDir,
+			GitCSteps: gitCSteps,
+			GitDir:    rawGitDir,
+			WorkTree:  rawWorkTree,
+		})
+		if rk == "" {
 			return "", false, "", false
 		}
-		key := "fuzz-repo:" + strings.ToLower(strings.TrimSpace(segDir)) + "|" + rawGitDir + "|" + rawWorkTree + "|" + strings.Join(gitCSteps, "/")
-		return key, true, key, true
+		return rk, true, mk, true
 	}
 	f.Cleanup(func() {
 		repoKeyResolverHook = prevResolver
@@ -141,7 +162,7 @@ func FuzzParsePOSIX(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, cmdLine string) {
-		res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: "/repo", HostDialect: DialectPOSIX})
+		res := ParseCommandWithContext(cmdLine, fuzzParseContext(DialectPOSIX))
 		assertValidParseResult(t, res)
 	})
 }
@@ -152,7 +173,7 @@ func FuzzParsePowerShell(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, cmdLine string) {
-		res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: "/repo", HostDialect: DialectPowerShell})
+		res := ParseCommandWithContext(cmdLine, fuzzParseContext(DialectPowerShell))
 		assertValidParseResult(t, res)
 	})
 }
@@ -163,7 +184,7 @@ func FuzzParseCMD(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, cmdLine string) {
-		res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: "/repo", HostDialect: DialectCmd})
+		res := ParseCommandWithContext(cmdLine, fuzzParseContext(DialectCmd))
 		assertValidParseResult(t, res)
 	})
 }
@@ -174,12 +195,12 @@ func FuzzParseCommand(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, cmdLine string) {
-		autoRes := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto})
+		autoRes := ParseCommandWithContext(cmdLine, fuzzParseContext(DialectAuto))
 		assertValidParseResult(t, autoRes)
 
-		posixRes := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: "/repo", HostDialect: DialectPOSIX})
-		psRes := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: "/repo", HostDialect: DialectPowerShell})
-		cmdRes := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: "/repo", HostDialect: DialectCmd})
+		posixRes := ParseCommandWithContext(cmdLine, fuzzParseContext(DialectPOSIX))
+		psRes := ParseCommandWithContext(cmdLine, fuzzParseContext(DialectPowerShell))
+		cmdRes := ParseCommandWithContext(cmdLine, fuzzParseContext(DialectCmd))
 
 		// DialectAuto monotonicity: DialectAuto MUST NEVER return ParseOKNonGated when any explicit
 		// dialect flags ForbiddenCmd or ParseOKGated (or non-unclosed-quote ParseUnsupported).
@@ -201,7 +222,7 @@ func FuzzParseCommand(f *testing.F) {
 						allAllowed := true
 						sawPSAssign := false
 						for _, seg := range psSegs {
-							sr := ParseCommandWithContext(seg.text, ParseContext{BaseDir: "/repo", HostDialect: DialectPOSIX})
+							sr := ParseCommandWithContext(seg.text, fuzzParseContext(DialectPOSIX))
 							if sr.Status == ParseOKNonGated {
 								continue
 							}
@@ -242,7 +263,7 @@ func FuzzParseCommand(f *testing.F) {
 						allAllowed := true
 						sawPOSIXCompat := false
 						for _, seg := range posixSegs {
-							sr := ParseCommandWithContext(seg.text, ParseContext{BaseDir: "/repo", HostDialect: DialectPowerShell})
+							sr := ParseCommandWithContext(seg.text, fuzzParseContext(DialectPowerShell))
 							if sr.Status == ParseOKNonGated {
 								continue
 							}
@@ -253,7 +274,7 @@ func FuzzParseCommand(f *testing.F) {
 							}
 							if !segOK && (sr.Status == ParseUnsupported && (sr.UnsupportedCode == DenialSyntaxDynamicExec || sr.UnsupportedCode == DenialSyntaxUnclosedQuote)) {
 								if stripped, _, opened, closed, _, depthExc := stripPOSIXGroupDelimiters(seg.text, nil, 0, false); !depthExc && (len(opened) > 0 || len(closed) > 0) && strings.TrimSpace(stripped) != strings.TrimSpace(seg.text) {
-									if strings.TrimSpace(stripped) == "" || ParseCommandWithContext(stripped, ParseContext{BaseDir: "/repo", HostDialect: DialectPowerShell}).Status == ParseOKNonGated {
+									if strings.TrimSpace(stripped) == "" || ParseCommandWithContext(stripped, fuzzParseContext(DialectPowerShell)).Status == ParseOKNonGated {
 										segOK = true
 										sawPOSIXCompat = true
 									}
@@ -299,11 +320,11 @@ func FuzzParseWrapper(f *testing.F) {
 		if code == DenialNone && len(toks) > 0 {
 			w := unwrapWrapperOrSubshell(toks, dialect, true, "/repo", nil, "", "", "", "", false, "")
 			if w.childScript != "" {
-				_ = ParseCommandWithContext(w.childScript, ParseContext{BaseDir: "/repo", HostDialect: w.childDialect})
+				_ = ParseCommandWithContext(w.childScript, fuzzParseContext(w.childDialect))
 			}
 		}
 		_, _ = decodePowerShellEncodedCommand(seg)
-		res := ParseCommandWithContext(seg, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto})
+		res := ParseCommandWithContext(seg, fuzzParseContext(DialectAuto))
 		assertValidParseResult(t, res)
 	})
 }
@@ -353,7 +374,7 @@ func FuzzParseGitCommand(f *testing.F) {
 				toks, 1, "/repo", "", "", "",
 				map[string]branchHintState{}, &unkBranch,
 				map[string]bool{}, &unkMut,
-				map[string]string{}, nil, false, "",
+				map[string]string{}, fuzzRepoKeyResolver, nil, false, "",
 				DialectPOSIX, true, "", false, false, false, "", nil, nil,
 			)
 			assertValidParseResult(t, res)
