@@ -465,10 +465,10 @@ func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
 		return reconcileAutoDialectResults(cmdLine, posixRes, psRes, true, cmdRes)
 	}
 	res := reconcileAutoDialectResults(cmdLine, posixRes, psRes, false, ParseResult{})
-	if res.ForbiddenCmd == "" && res.Status != ParseUnsupported && strings.ContainsRune(cmdLine, ';') {
-		// Guard against cmd.exe-only smuggling (e.g. `git -c foo.bar=1; push origin main`
-		// or `git commit -m wip && git -c foo=1; push origin main`, where cmd.exe passes `;`
-		// inside an argument instead of splitting commands).
+	if res.ForbiddenCmd == "" && res.Status != ParseUnsupported &&
+		(strings.ContainsRune(cmdLine, ';') || strings.ContainsRune(cmdLine, '#') || containsSensitiveTokenWord(cmdLine)) {
+		// Guard against cmd.exe-only smuggling (e.g. `;` as arg char, `#` non-comment, `@` echo-suppression
+		// prefix like `@git push` / `&@git "push"`, or any other cmd.exe-only gated/forbidden invocation).
 		cmdCheck := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true, pctx.RepoKeyResolver)
 		if cmdCheck.ForbiddenCmd != "" {
 			cmdCheck.Dialect = DialectAuto
@@ -482,6 +482,72 @@ func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
 					UnsupportedCode: DenialSyntaxDialectAmbiguity,
 					UnsupportedErr:  "CrossVerify gate: cmd.exe dialect detects gated Git action hidden by cross-dialect syntax; failing closed.",
 				}
+			}
+		}
+	}
+	if res.Status == ParseOKNonGated {
+		// Soundness invariant: DialectAuto must NEVER allow a command as ParseOKNonGated
+		// unless at least one real strict dialect (without cross-dialect autoCompat crutches)
+		// independently verifies it as ParseOKNonGated, and no strict dialect flags a gated
+		// or forbidden action. This blocks hybrid Frankenstein inputs (e.g. `$A=$A&A=$00`)
+		// that fail every strict shell dialect individually.
+		strictPOSIX := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPOSIX, false, pctx.RepoKeyResolver)
+		if strictPOSIX.ForbiddenCmd != "" {
+			strictPOSIX.Dialect = DialectAuto
+			return strictPOSIX
+		}
+		if strictPOSIX.Status == ParseOKGated {
+			return ParseResult{
+				Status:          ParseUnsupported,
+				Dialect:         DialectAuto,
+				UnsupportedCode: DenialSyntaxDialectAmbiguity,
+				UnsupportedErr:  "CrossVerify gate: POSIX dialect detects gated Git action hidden by cross-dialect syntax; failing closed.",
+			}
+		}
+		strictPS := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPowerShell, false, pctx.RepoKeyResolver)
+		if strictPS.ForbiddenCmd != "" {
+			strictPS.Dialect = DialectAuto
+			return strictPS
+		}
+		if strictPS.Status == ParseOKGated {
+			return ParseResult{
+				Status:          ParseUnsupported,
+				Dialect:         DialectAuto,
+				UnsupportedCode: DenialSyntaxDialectAmbiguity,
+				UnsupportedErr:  "CrossVerify gate: PowerShell dialect detects gated Git action hidden by cross-dialect syntax; failing closed.",
+			}
+		}
+		anyStrictOK := strictPOSIX.Status == ParseOKNonGated || strictPS.Status == ParseOKNonGated
+		if hasCmd {
+			strictCmd := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, false, pctx.RepoKeyResolver)
+			if strictCmd.ForbiddenCmd != "" {
+				strictCmd.Dialect = DialectAuto
+				return strictCmd
+			}
+			if strictCmd.Status == ParseOKGated {
+				return ParseResult{
+					Status:          ParseUnsupported,
+					Dialect:         DialectAuto,
+					UnsupportedCode: DenialSyntaxDialectAmbiguity,
+					UnsupportedErr:  "CrossVerify gate: cmd.exe dialect detects gated Git action hidden by cross-dialect syntax; failing closed.",
+				}
+			}
+			if strictCmd.Status == ParseUnsupported {
+				return ParseResult{
+					Status:          ParseUnsupported,
+					Dialect:         DialectAuto,
+					UnsupportedCode: DenialSyntaxDialectAmbiguity,
+					UnsupportedErr:  RedactSensitiveTokens(fmt.Sprintf("CrossVerify gate: cmd.exe dialect rejects command syntax (%s); failing closed.", strictCmd.UnsupportedErr)),
+				}
+			}
+			anyStrictOK = anyStrictOK || strictCmd.Status == ParseOKNonGated
+		}
+		if !anyStrictOK {
+			return ParseResult{
+				Status:          ParseUnsupported,
+				Dialect:         DialectAuto,
+				UnsupportedCode: DenialSyntaxDialectAmbiguity,
+				UnsupportedErr:  "CrossVerify gate: mixed cross-dialect syntax is not valid in any single shell dialect; failing closed.",
 			}
 		}
 	}

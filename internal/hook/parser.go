@@ -707,6 +707,10 @@ func parseCommandRecursive(cmdLine string, st *parseChainState) ParseResult {
 				subSt := cur.cloneFrame()
 				subSt.dynGitErr = ""
 				subSt.dialect = subDialect
+				if cur.dialect == DialectPowerShell && t.isParenExpr &&
+					!(idx == 1 && !toks[0].quoted && strings.HasSuffix(toks[0].val, "()") && len(toks[0].val) > 2) {
+					subSt.autoCompat = false
+				}
 				subSt.substDepth = cur.substDepth + 1
 				subSt.pipedInto = false
 				subSt.inputRedir = false
@@ -778,7 +782,7 @@ func parseCommandRecursive(cmdLine string, st *parseChainState) ParseResult {
 					}
 					continue
 				}
-				innerSegs, inCode, inErr := splitSegmentsForDialectWithCompat(innerBody, DialectPOSIX, true)
+				innerSegs, inCode, inErr := splitSegmentsForDialectWithCompat(innerBody, DialectPowerShell, true)
 				if inCode != DenialNone {
 					return failUnsupported(inCode, inErr)
 				}
@@ -980,7 +984,23 @@ func parseCommandRecursive(cmdLine string, st *parseChainState) ParseResult {
 			return failUnsupported(tokCode, tokErr)
 		}
 
-		if updates, ok := parseStandaloneEnvUpdatesForDialect(workSeg, cur.dialect, cur.autoCompat); ok {
+		inPOSIXCompound := cur.dialect == DialectPOSIX && (len(subshellStack) > 0 || len(braceStack) > 0 || len(condStack) > 0 || len(funcStack) > 0)
+		hasPOSIXBacktick := false
+		if cur.dialect == DialectPOSIX && cur.autoCompat {
+			for _, tok := range tokens {
+				for _, cs := range tok.cmdSubs {
+					if cs.isBacktick {
+						hasPOSIXBacktick = true
+						break
+					}
+				}
+				if hasPOSIXBacktick {
+					break
+				}
+			}
+		}
+		inCmdDynFirstTok := cur.dialect == DialectCmd && len(tokens) > 0 && (tokens[0].hasPctExpand || (cur.cmdDelayedExp && hasBangVarPattern(tokens[0].val)))
+		if updates, ok := parseStandaloneEnvUpdatesForDialect(workSeg, cur.dialect, cur.autoCompat && !inPOSIXCompound && !hasPOSIXBacktick && !inCmdDynFirstTok); ok {
 			if forb, unsup := scanCmdSubs(tokens); forb != nil {
 				return *forb
 			} else if unsup != nil {
@@ -1057,7 +1077,7 @@ func parseCommandRecursive(cmdLine string, st *parseChainState) ParseResult {
 			continue
 		}
 
-		if cur.dialect == DialectPowerShell || cur.autoCompat {
+		if cur.dialect == DialectPowerShell || (cur.autoCompat && !inPOSIXCompound && !hasPOSIXBacktick && !inCmdDynFirstTok) {
 			if rhsStr, isSafe, isAssign := isPowerShellScalarAssign(tokens); isAssign &&
 				(cur.dialect == DialectPowerShell || isSafe || (rhsStr != "" && strings.ContainsAny(rhsStr[:1], "&.$(@{"))) {
 				if cur.dialect != DialectPowerShell {
@@ -1415,6 +1435,9 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 				return failUnsupported(DenialUnsupportedSyntax, fmt.Sprintf("missing target after call operator %q", lastTok.val))
 			}
 		}
+		if sawDotCall {
+			return failUnsupported(DenialSyntaxOpaqueExec, "opaque script sourcing via \".\" is not supported; failing closed")
+		}
 		return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
 	}
 
@@ -1687,7 +1710,11 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 		}
 
 		if w.altChild == nil {
-			return evalSingleWrapper(w, segSt)
+			wRes := evalSingleWrapper(w, segSt)
+			if sawDotCall && wRes.Status == ParseOKNonGated && (segSt.autoCompat || !cmdTok.isBlock) {
+				return failUnsupported(DenialSyntaxOpaqueExec, "opaque script sourcing via \".\" is not supported; failing closed")
+			}
+			return wRes
 		}
 
 		type altBranchState struct {
@@ -1777,6 +1804,9 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 				Targets: combinedTargets,
 			}
 		}
+		if sawDotCall && (segSt.autoCompat || !cmdTok.isBlock) {
+			return failUnsupported(DenialSyntaxOpaqueExec, "opaque script sourcing via \".\" is not supported; failing closed")
+		}
 		return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
 	}
 
@@ -1800,6 +1830,8 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 		if blkDynErr == "" && segSt.unknownDirTainted {
 			blkDynErr = "CrossVerify gate: working directory changed dynamically; failing closed."
 		}
+		isPOSIXFuncHdr := i == 0 && !cmdTok.quoted && strings.HasSuffix(cmdTok.val, "()") && len(cmdTok.val) > 2 &&
+			len(cmdTok.cmdSubs) == 1 && cmdTok.cmdSubs[0].body == ""
 		inspectBlockBody := func(body string) (*ParseResult, *ParseResult) {
 			if strings.TrimSpace(body) == "" {
 				return nil, nil
@@ -1811,6 +1843,9 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 			blkSt := segSt.cloneBranchIsolated()
 			blkSt.dynGitErr = blkDynErr
 			blkSt.dialect = DialectPowerShell
+			if !isPOSIXFuncHdr {
+				blkSt.autoCompat = false
+			}
 			blkSt.depth = segSt.depth + 1
 			blkSt.pipedInto = false
 			blkSt.inputRedir = false
@@ -1851,9 +1886,10 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 
 		// Under DialectAuto compat, recognize POSIX function header `f() { ... }` / `f() (...)`
 		// so `f()` does not trigger a false dynamic executable mismatch before block recursion.
-		if segSt.autoCompat && !cmdTok.quoted && strings.HasSuffix(cmdTok.val, "()") && len(cmdTok.val) > 2 &&
+		// Only applies at command start (i == 0), never after PowerShell `&`/`.` call operators or env prefixes.
+		if segSt.autoCompat && i == 0 && !cmdTok.quoted && strings.HasSuffix(cmdTok.val, "()") && len(cmdTok.val) > 2 &&
 			len(cmdTok.cmdSubs) == 1 && cmdTok.cmdSubs[0].body == "" &&
-			i+1 < len(tokens) && (tokens[i+1].isBlock || tokens[i+1].isParenExpr) {
+			i+2 == len(tokens) && (tokens[i+1].isBlock || tokens[i+1].isParenExpr) {
 			fnName := cmdTok.val[:len(cmdTok.val)-2]
 			validFnName := isIdentStartByte(fnName[0])
 			for k := 1; k < len(fnName) && validFnName; k++ {
@@ -1868,6 +1904,9 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 						Dialect: segSt.dialect,
 						Targets: blockTargets,
 					}
+				}
+				if sawDotCall && segSt.autoCompat {
+					return failUnsupported(DenialSyntaxOpaqueExec, "opaque script sourcing via \".\" is not supported; failing closed")
 				}
 				return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
 			}
@@ -1885,6 +1924,9 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 	if cvRes, handled := evaluateCrossVerifyCommand(tokens, i, segSt.dialect, segSt.autoCompat); handled {
 		if cvRes.ForbiddenCmd == "" && segSt.fromXargs {
 			return failUnsupported(DenialSyntaxOpaqueExec, "xargs invoking crossverify cannot be statically verified; failing closed")
+		}
+		if sawDotCall && cvRes.Status == ParseOKNonGated && segSt.autoCompat {
+			return failUnsupported(DenialSyntaxOpaqueExec, "opaque script sourcing via \".\" is not supported; failing closed")
 		}
 		return cvRes
 	}
@@ -1913,6 +1955,9 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 			Dialect: segSt.dialect,
 			Targets: blockTargets,
 		}
+	}
+	if sawDotCall && gitRes.Status == ParseOKNonGated && segSt.autoCompat {
+		return failUnsupported(DenialSyntaxOpaqueExec, "opaque script sourcing via \".\" is not supported; failing closed")
 	}
 	return gitRes
 }

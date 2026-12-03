@@ -258,11 +258,15 @@ func FuzzParseCommand(f *testing.F) {
 			if psRes.Status == ParseUnsupported && psRes.UnsupportedCode != DenialSyntaxUnclosedQuote {
 				isIntentionalPOSIX := false
 				if posixRes.Status == ParseOKNonGated {
-					posixSegs, sCode, _ := splitSegmentsForDialectWithCompat(strings.TrimSpace(cmdLine), DialectPOSIX, false)
-					if sCode == DenialNone && len(posixSegs) > 0 {
-						allAllowed := true
+					checkPOSIXCompatSegs := func(segs []shellSegment) bool {
+						if len(segs) == 0 {
+							return false
+						}
 						sawPOSIXCompat := false
-						for _, seg := range posixSegs {
+						var posixStack []posixGroupFrame
+						for segIdx, seg := range segs {
+							stripped, nextStack, opened, closed, _, depthExc := stripPOSIXGroupDelimiters(seg.text, posixStack, segIdx, seg.prevSep == "|")
+							posixStack = nextStack
 							sr := ParseCommandWithContext(seg.text, fuzzParseContext(DialectPowerShell))
 							if sr.Status == ParseOKNonGated {
 								continue
@@ -273,10 +277,18 @@ func FuzzParseCommand(f *testing.F) {
 								sawPOSIXCompat = true
 							}
 							if !segOK && (sr.Status == ParseUnsupported && (sr.UnsupportedCode == DenialSyntaxDynamicExec || sr.UnsupportedCode == DenialSyntaxUnclosedQuote)) {
-								if stripped, _, opened, closed, _, depthExc := stripPOSIXGroupDelimiters(seg.text, nil, 0, false); !depthExc && (len(opened) > 0 || len(closed) > 0) && strings.TrimSpace(stripped) != strings.TrimSpace(seg.text) {
+								if !depthExc && (len(opened) > 0 || len(closed) > 0) && strings.TrimSpace(stripped) != strings.TrimSpace(seg.text) {
 									if strings.TrimSpace(stripped) == "" || ParseCommandWithContext(stripped, fuzzParseContext(DialectPowerShell)).Status == ParseOKNonGated {
 										segOK = true
 										sawPOSIXCompat = true
+									} else if upds, ok := parseStandaloneEnvUpdatesForDialect(stripped, DialectPOSIX, false); ok && len(upds) > 0 {
+										segOK = true
+										sawPOSIXCompat = true
+									} else if psStrippedToks, pCode2, _ := tokenizeSegmentForDialect(stripped, DialectPowerShell, false); pCode2 == DenialNone && len(psStrippedToks) >= 2 && !psStrippedToks[0].leadQuoted() {
+										if eq := strings.IndexByte(psStrippedToks[0].val, '='); eq > 0 && isEnvAssignKey(psStrippedToks[0].val[:eq]) {
+											segOK = true
+											sawPOSIXCompat = true
+										}
 									}
 								}
 								psToks, pCode, _ := tokenizeSegmentForDialect(seg.text, DialectPowerShell, false)
@@ -288,11 +300,18 @@ func FuzzParseCommand(f *testing.F) {
 								}
 							}
 							if !segOK {
-								allAllowed = false
-								break
+								return false
 							}
 						}
-						isIntentionalPOSIX = allAllowed && sawPOSIXCompat
+						return sawPOSIXCompat
+					}
+					if posixSegs, sCode, _ := splitSegmentsForDialectWithCompat(strings.TrimSpace(cmdLine), DialectPOSIX, false); sCode == DenialNone {
+						isIntentionalPOSIX = checkPOSIXCompatSegs(posixSegs)
+					}
+					if !isIntentionalPOSIX {
+						if psSegs, sCode, _ := splitSegmentsForDialectWithCompat(strings.TrimSpace(cmdLine), DialectPowerShell, false); sCode == DenialNone {
+							isIntentionalPOSIX = checkPOSIXCompatSegs(psSegs)
+						}
 					}
 				}
 				if !isIntentionalPOSIX {

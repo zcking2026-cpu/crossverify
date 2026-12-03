@@ -86,6 +86,7 @@ func scanLeadingEnvAndCallWithTokens(
 
 	i := 0
 	sawEnvOrCall := false
+	sawPSCallOp := false
 	for i < len(tokens) {
 		tok := tokens[i]
 		if (dialect == DialectPOSIX || autoCompat) && !sawEnvOrCall && !tok.quoted && tok.raw == "!" {
@@ -98,16 +99,17 @@ func scanLeadingEnvAndCallWithTokens(
 					sawDotCall = true
 				}
 				sawEnvOrCall = true
+				sawPSCallOp = true
 				i++
 				continue
 			}
-			if (dialect == DialectCmd || autoCompat) && strings.EqualFold(tok.val, "call") {
+			if !sawPSCallOp && (dialect == DialectCmd || autoCompat) && strings.EqualFold(tok.val, "call") {
 				sawEnvOrCall = true
 				i++
 				continue
 			}
 		}
-		if (dialect == DialectPOSIX || autoCompat) && !tok.leadQuoted() && !tok.isBlock && !tok.isParenExpr {
+		if !sawPSCallOp && (dialect == DialectPOSIX || (autoCompat && (dialect != DialectCmd || !tok.hasPctExpand))) && !tok.leadQuoted() && !tok.isBlock && !tok.isParenExpr {
 			if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
 				sawEnvOrCall = true
 				rawName := tok.val[:eq]

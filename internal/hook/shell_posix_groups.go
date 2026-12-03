@@ -88,14 +88,58 @@ func stripLeadingPOSIXFunctionHeader(s string) (rest string, bodyKind posixGroup
 	return s, 0, false
 }
 
-func stripLeadingPOSIXBrace(s string) (string, bool) {
+func stripLeadingPOSIXBrace(s string, inBraceGroup bool) (string, bool) {
 	if s == "{" {
 		return "", true
 	}
-	if strings.HasPrefix(s, "{ ") || strings.HasPrefix(s, "{\t") {
+	if !strings.HasPrefix(s, "{") {
+		return s, false
+	}
+	if s[1] == ' ' || s[1] == '\t' || s[1] == '{' || s[1] == '(' || s[1] == '}' {
 		return strings.TrimSpace(s[1:]), true
 	}
+	if inBraceGroup {
+		firstWord := s
+		if sp := strings.IndexAny(s, " \t"); sp > 0 {
+			firstWord = s[:sp]
+		}
+		if !strings.Contains(firstWord, ",") && !strings.Contains(firstWord, "..") && !strings.Contains(firstWord, "}") {
+			return strings.TrimSpace(s[1:]), true
+		}
+	}
 	return s, false
+}
+
+func hasUnclosedUnquotedBrace(s string) bool {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if quote == '"' && ch == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '{' {
+			depth++
+		} else if ch == '}' && depth > 0 {
+			depth--
+		}
+	}
+	return depth > 0
 }
 
 func stripTrailingPOSIXBraceWithParity(s string, evenQuotes bool) (string, bool) {
@@ -106,10 +150,18 @@ func stripTrailingPOSIXBraceWithParity(s string, evenQuotes bool) (string, bool)
 		return "", true
 	}
 	if strings.HasSuffix(s, " }") || strings.HasSuffix(s, "\t}") {
-		return strings.TrimSpace(s[:len(s)-1]), true
+		prefix := strings.TrimSpace(s[:len(s)-1])
+		if hasUnclosedUnquotedBrace(prefix) {
+			return s, false
+		}
+		return prefix, true
 	}
 	if strings.HasSuffix(s, ";}") {
-		return strings.TrimSpace(s[:len(s)-2]), true
+		prefix := strings.TrimSpace(s[:len(s)-2])
+		if hasUnclosedUnquotedBrace(prefix) {
+			return s, false
+		}
+		return prefix, true
 	}
 	return s, false
 }
@@ -362,7 +414,8 @@ func stripPOSIXGroupDelimiters(
 			workSeg = strings.TrimSpace(workSeg[1:])
 			continue
 		}
-		if next, ok := stripLeadingPOSIXBrace(workSeg); ok {
+		inBraceGroup := len(cur) > 0 && cur[len(cur)-1].kind == posixGroupBrace
+		if next, ok := stripLeadingPOSIXBrace(workSeg, inBraceGroup); ok {
 			if !pushFrame(posixGroupFrame{
 				kind:         posixGroupBrace,
 				openSegIdx:   segIdx,

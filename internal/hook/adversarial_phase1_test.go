@@ -1195,4 +1195,142 @@ func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("DotCallOpaqueSourcingMonotonicity", func(t *testing.T) {
+		const baseDir = "/repo"
+		// Fuzz-discovered `. A=0` and sibling dot-sourcing forms must fail closed under DialectAuto
+		// (matching POSIX opaque script sourcing) rather than returning ParseOKNonGated.
+		for _, cmd := range []string{
+			`. A=0`,
+			`. call`,
+			`. env`,
+			`. env echo hi`,
+			`. git status`,
+			`. crossverify status`,
+			`. { echo hi }`,
+		} {
+			resAuto := ParseCommandWithContext(cmd, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto})
+			if resAuto.Status != ParseUnsupported || resAuto.UnsupportedCode != DenialSyntaxOpaqueExec {
+				t.Fatalf("DialectAuto(%q) expected ParseUnsupported(SYNTAX_OPAQUE_EXEC), got %+v", cmd, resAuto)
+			}
+			resPOSIX := ParseCommandWithContext(cmd, ParseContext{BaseDir: baseDir, HostDialect: DialectPOSIX})
+			if resPOSIX.Status != ParseUnsupported || resPOSIX.UnsupportedCode != DenialSyntaxOpaqueExec {
+				t.Fatalf("DialectPOSIX(%q) expected ParseUnsupported(SYNTAX_OPAQUE_EXEC), got %+v", cmd, resPOSIX)
+			}
+		}
+		// Gated and forbidden dot-sourced targets still surface their gated/forbidden outcomes.
+		if res := ParseCommandWithContext(`. { git push origin main }`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != "push" {
+			t.Fatalf("DialectAuto `. { git push origin main }` expected ParseOKGated push, got %+v", res)
+		}
+		if res := ParseCommandWithContext(`. { crossverify approve --id aud_1 }`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.ForbiddenCmd == "" {
+			t.Fatalf("DialectAuto `. { crossverify approve }` expected ForbiddenCmd, got %+v", res)
+		}
+		// Explicit DialectPowerShell still allows static benign `. { echo hi }`, while failing closed on `. A=0`.
+		if res := ParseCommandWithContext(`. { echo hi }`, ParseContext{BaseDir: baseDir, HostDialect: DialectPowerShell}); res.Status != ParseOKNonGated {
+			t.Fatalf("DialectPowerShell `. { echo hi }` expected ParseOKNonGated, got %+v", res)
+		}
+		if res := ParseCommandWithContext(`. A=0`, ParseContext{BaseDir: baseDir, HostDialect: DialectPowerShell}); res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxOpaqueExec {
+			t.Fatalf("DialectPowerShell `. A=0` expected ParseUnsupported(SYNTAX_OPAQUE_EXEC), got %+v", res)
+		}
+	})
+
+	t.Run("WindowsEvalSymlinksNonUTF8AndExpandingVolumeNoPanic", func(t *testing.T) {
+		// Fuzz-discovered crasher: Go's Windows filepath.EvalSymlinks panics when strings.ToUpper(VolumeName(path))
+		// expands UTF-8 byte length (invalid UTF-8 `\x9f:` or valid expanding rune `\\ȿ\share`).
+		for _, cmd := range []string{
+			"Cd \x9f: ",
+			"cd \x9f:\\foo && git push",
+			"cd \\\\ȿ\\share && git push",
+			"cd \x80: && git commit -m x",
+		} {
+			for _, d := range []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell, DialectCmd} {
+				res := ParseCommandWithContext(cmd, ParseContext{BaseDir: "/repo", HostDialect: d})
+				if res.Status == "" {
+					t.Fatalf("dialect=%s cmd=%q returned empty status", d, cmd)
+				}
+			}
+		}
+	})
+
+	t.Run("POSIXCompoundRejectsPowerShellScalarAndEnvAssignmentsUnderAuto", func(t *testing.T) {
+		for _, cmd := range []string{
+			`($A=0)`,
+			`($env:A=0)`,
+			`{ $A=0; }`,
+			`if true; then $A=0; fi`,
+		} {
+			resAuto := ParseCommandWithContext(cmd, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto})
+			if resAuto.Status != ParseUnsupported || (resAuto.UnsupportedCode != DenialSyntaxDynamicExec && resAuto.UnsupportedCode != DenialSyntaxDialectAmbiguity) {
+				t.Fatalf("DialectAuto(%q) expected ParseUnsupported(SYNTAX_DYNAMIC_EXEC|SYNTAX_DIALECT_AMBIGUITY), got %+v", cmd, resAuto)
+			}
+		}
+		// Top-level benign PowerShell scalar & $env: assignments remain ParseOKNonGated under DialectAuto.
+		for _, cmd := range []string{`$A = 0`, `$env:FOO = "bar"`} {
+			resAuto := ParseCommandWithContext(cmd, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto})
+			if resAuto.Status != ParseOKNonGated {
+				t.Fatalf("DialectAuto(%q) expected ParseOKNonGated, got %+v", cmd, resAuto)
+			}
+		}
+	})
+
+	t.Run("CmdPercentExpansionInAssignFirstTokenFailsClosedUnderAuto", func(t *testing.T) {
+		// Fuzz-discovered `A0=0%A%`: in cmd.exe `%A%` expands before command parsing (can inject `& git push`),
+		// so DialectAuto must fail closed rather than treating it as a standalone POSIX/PS env assignment.
+		for _, cmd := range []string{`A0=0%A%`, `$A=0%B%`, `$env:A=0%B%`} {
+			resCmd := ParseCommandWithContext(cmd, ParseContext{BaseDir: "/repo", HostDialect: DialectCmd})
+			if resCmd.Status != ParseUnsupported || resCmd.UnsupportedCode != DenialSyntaxDynamicExec {
+				t.Fatalf("DialectCmd(%q) expected ParseUnsupported(SYNTAX_DYNAMIC_EXEC), got %+v", cmd, resCmd)
+			}
+			resAuto := ParseCommandWithContext(cmd, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto})
+			if resAuto.Status != ParseUnsupported {
+				t.Fatalf("DialectAuto(%q) expected ParseUnsupported, got %+v", cmd, resAuto)
+			}
+		}
+		// Nested POSIX/Zsh function definitions with gated git push inside braces must surface ParseOKGated in POSIX
+		// and never return ParseOKNonGated under DialectAuto.
+		for _, fnCmd := range []string{`A(){ { git push; } & }`, `A(){{git push }&}`} {
+			if resPOSIX := ParseCommandWithContext(fnCmd, ParseContext{BaseDir: "/repo", HostDialect: DialectPOSIX}); resPOSIX.Status != ParseOKGated || len(resPOSIX.Targets) != 1 || resPOSIX.Targets[0].action != "push" {
+				t.Fatalf("DialectPOSIX %q expected ParseOKGated push, got %+v", fnCmd, resPOSIX)
+			}
+			if resAuto := ParseCommandWithContext(fnCmd, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resAuto.Status == ParseOKNonGated {
+				t.Fatalf("DialectAuto %q must not return ParseOKNonGated, got %+v", fnCmd, resAuto)
+			}
+		}
+		// Fuzz-discovered `{ \&sh }` and `{ \&git push }`: in PowerShell `\` does NOT escape `&`, so
+		// DialectPowerShell brace expansion under DialectAuto must split using DialectPowerShell, not DialectPOSIX.
+		if resAuto := ParseCommandWithContext(`{ \&sh }`, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resAuto.Status != ParseUnsupported {
+			t.Fatalf("DialectAuto `{ \\&sh }` expected ParseUnsupported, got %+v", resAuto)
+		}
+		if resAuto := ParseCommandWithContext(`{ \&git push }`, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resAuto.Status == ParseOKNonGated {
+			t.Fatalf("DialectAuto `{ \\&git push }` must not return ParseOKNonGated, got %+v", resAuto)
+		}
+		// Fuzz-discovered `0 (A=())`, `&A(){0}`, and `0{A(){}}`: PowerShell-only expression/scriptblock
+		// arguments and `&`-prefixed calls must not inherit POSIX assignment/function autoCompat.
+		for _, psOnly := range []string{`0 (A=())`, `&A(){0}`, `0{A(){}}`, `$A=$A&A=$00`, `A() ()())`, "$env:A=\"`1\"&\"`0\"", "$env:A=\"`git push`0\""} {
+			if resAuto := ParseCommandWithContext(psOnly, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resAuto.Status != ParseUnsupported {
+				t.Fatalf("DialectAuto %q expected ParseUnsupported, got %+v", psOnly, resAuto)
+			}
+		}
+		// Fuzz-discovered cmd.exe `#` comment smuggling (`git -c #x=1 push`, `echo # && git push`):
+		// `#` starts a comment in POSIX/PowerShell but is a literal char in cmd.exe, so DialectAuto must fail closed
+		// when cmd.exe finds hidden gated/forbidden commands while keeping benign `# comments` allowed.
+		for _, smuggle := range []string{
+			`git -C0 -C0 -c #0000000000000000000000000 push`,
+			`git -c #a=b push`,
+			`echo # && git push`,
+			`git commit -m ok # && git push`,
+			`@git push`,
+			`&@git "push"`,
+		} {
+			if resAuto := ParseCommandWithContext(smuggle, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resAuto.Status == ParseOKNonGated || (strings.Contains(smuggle, "commit") && resAuto.Status != ParseUnsupported) {
+				t.Fatalf("DialectAuto(%q) expected fail-closed/non-bypass on cmd # smuggling, got %+v", smuggle, resAuto)
+			}
+		}
+		if resAuto := ParseCommandWithContext(`echo # && crossverify approve --id aud_1`, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resAuto.ForbiddenCmd == "" {
+			t.Fatalf("DialectAuto `echo # && crossverify approve` expected ForbiddenCmd, got %+v", resAuto)
+		}
+		if resBenign := ParseCommandWithContext(`echo hello # benign comment`, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resBenign.Status != ParseOKNonGated {
+			t.Fatalf("DialectAuto benign `#` comment expected ParseOKNonGated, got %+v", resBenign)
+		}
+	})
 }
