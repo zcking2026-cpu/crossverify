@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"crossverify/internal/types"
@@ -775,5 +776,728 @@ func TestFilteredStagedFilesRequiresInspectedStagedPaths(t *testing.T) {
 	if outWithPath.Result.Verdict != types.VerdictPass {
 		t.Fatalf("FilteredStagedFiles present in InspectedStagedPaths should PASS, got %q (notes=%v)",
 			outWithPath.Result.Verdict, outWithPath.GateNotes)
+	}
+}
+
+func TestDeterminismAndConflictDuplicateFindingIDs(t *testing.T) {
+	facts := &memPathFactsView{
+		resolved: map[bool]map[string]struct {
+			rel     string
+			missing bool
+			ok      bool
+		}{
+			false: {
+				"app.go":   {rel: "app.go", missing: false, ok: true},
+				"other.go": {rel: "other.go", missing: false, ok: true},
+			},
+			true: {
+				"app.go":   {rel: "app.go", missing: false, ok: true},
+				"other.go": {rel: "other.go", missing: false, ok: true},
+			},
+		},
+	}
+	eng := NewDecisionEngine()
+	baseIn := func() EvalInput {
+		return EvalInput{
+			AuditType:        types.AuditCodeDelivery,
+			WorkspaceRoot:    "/virtual/repo",
+			SubstantiveRound: 1,
+			MaxRounds:        3,
+			InspectedEvidence: []types.FileEvidence{
+				{Path: "app.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-app"},
+				{Path: "other.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-other"},
+			},
+			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		}
+	}
+
+	// 1. Exact duplicate findings collapse idempotently regardless of order -> PASS.
+	exactF := types.Finding{
+		ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed,
+		OptionID: "A", Location: "app.go:10", Summary: "nil check", Evidence: "app.go:10",
+		CounterexampleOrImpact: "panic", WhyTestsMissedIt: "no nil test", MinimalFix: "add check",
+	}
+	inExact := baseIn()
+	inExact.SubstantiveRound = 2
+	inExact.PriorFindings = []types.Finding{
+		{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "app.go:10", Summary: "nil check", Evidence: "app.go:10", CounterexampleOrImpact: "panic", WhyTestsMissedIt: "no nil test", MinimalFix: "add check"},
+		{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "app.go:10", Summary: "nil check", Evidence: "app.go:10", CounterexampleOrImpact: "panic", WhyTestsMissedIt: "no nil test", MinimalFix: "add check"},
+	}
+	inExact.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		Findings:           []types.Finding{exactF, exactF},
+	}
+	outExact := eng.Evaluate(inExact, facts)
+	if outExact.Result.Verdict != types.VerdictPass || len(outExact.Result.Findings) != 1 || len(outExact.GateNotes) != 0 {
+		t.Fatalf("exact duplicate findings should collapse cleanly to PASS with 1 finding and 0 notes, got verdict=%q findings=%+v notes=%v",
+			outExact.Result.Verdict, outExact.Result.Findings, outExact.GateNotes)
+	}
+
+	// 2. Conflicting duplicate Finding.ID in res.Findings attempting to weaken a PriorFinding
+	//    MUST force FAIL (ESCALATE at MaxRounds), emit deterministic GateNote, retain OPEN/HIGH
+	//    and verified prior Location/OptionID regardless of order, AND allow a clean follow-up PASS!
+	priorF := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "app.go:10"}
+	weak := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "B", Location: "other.go:20"}
+	strong := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "app.go:10"}
+
+	inConf1 := baseIn()
+	inConf1.SubstantiveRound = 2
+	inConf1.PriorFindings = []types.Finding{priorF}
+	inConf1.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		Findings:           []types.Finding{strong, weak},
+	}
+	inConf2 := inConf1
+	resConf2 := *inConf1.Result
+	resConf2.Findings = []types.Finding{weak, strong}
+	inConf2.Result = &resConf2
+
+	outConf1 := eng.Evaluate(inConf1, facts)
+	outConf2 := eng.Evaluate(inConf2, facts)
+	if outConf1.Result.Verdict != types.VerdictFail || outConf2.Result.Verdict != types.VerdictFail {
+		t.Fatalf("conflicting duplicate Finding.ID must force FAIL, got %q and %q", outConf1.Result.Verdict, outConf2.Result.Verdict)
+	}
+	if !slices.Equal(outConf1.GateNotes, outConf2.GateNotes) || len(outConf1.GateNotes) == 0 {
+		t.Fatalf("conflicting duplicate Finding.ID GateNotes must be non-empty and order-independent: %v vs %v", outConf1.GateNotes, outConf2.GateNotes)
+	}
+	if len(outConf1.Result.Findings) != 1 || len(outConf2.Result.Findings) != 1 || outConf1.Result.Findings[0] != outConf2.Result.Findings[0] {
+		t.Fatalf("conflicting duplicate Finding.ID must collapse deterministically to 1 finding: %+v vs %+v", outConf1.Result.Findings, outConf2.Result.Findings)
+	}
+	kept := outConf1.Result.Findings[0]
+	if kept.Status != types.StatusOpen || kept.Severity != types.SeverityHigh || kept.Location != "app.go:10" || kept.OptionID != "A" {
+		t.Fatalf("conflicting duplicate weakened verified prior finding: got %+v", kept)
+	}
+
+	// At SubstantiveRound >= MaxRounds, conflict forces ESCALATE.
+	inConfEsc := inConf1
+	inConfEsc.SubstantiveRound = 3
+	outConfEsc := eng.Evaluate(inConfEsc, facts)
+	if outConfEsc.Result.Verdict != types.VerdictEscalate {
+		t.Fatalf("conflicting duplicate at MaxRounds must ESCALATE, got %q", outConfEsc.Result.Verdict)
+	}
+
+	// Save/reload clean follow-up round with unique resolved Finding record MUST converge to PASS!
+	inFollow := baseIn()
+	inFollow.SubstantiveRound = 3
+	inFollow.PriorFindings = slices.Clone(outConf1.Result.Findings)
+	inFollow.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		Findings: []types.Finding{
+			{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "A", Location: "app.go:10"},
+		},
+	}
+	outFollow := eng.Evaluate(inFollow, facts)
+	if outFollow.Result.Verdict != types.VerdictPass {
+		t.Fatalf("clean follow-up round after conflicting round must converge to PASS, got %q notes=%v", outFollow.Result.Verdict, outFollow.GateNotes)
+	}
+
+	// 3. Conflicting duplicate Finding.ID in PriorFindings across permutations forces FAIL and stays byte-identical.
+	priorLow := types.Finding{ID: "F-009", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "other.go:5"}
+	priorHigh := types.Finding{ID: "F-009", Stage: 2, Severity: types.SeverityCritical, Status: types.StatusOpen, Location: "app.go:5"}
+	inPriorA := baseIn()
+	inPriorA.SubstantiveRound = 2
+	inPriorA.PriorFindings = []types.Finding{priorLow, priorHigh}
+	inPriorA.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		Findings:           []types.Finding{},
+	}
+	inPriorB := inPriorA
+	inPriorB.PriorFindings = []types.Finding{priorHigh, priorLow}
+	outPriorA := eng.Evaluate(inPriorA, facts)
+	outPriorB := eng.Evaluate(inPriorB, facts)
+	if outPriorA.Result.Verdict != types.VerdictFail || outPriorB.Result.Verdict != types.VerdictFail {
+		t.Fatalf("conflicting duplicate in PriorFindings must force FAIL, got %q and %q", outPriorA.Result.Verdict, outPriorB.Result.Verdict)
+	}
+	if !slices.Equal(outPriorA.GateNotes, outPriorB.GateNotes) || !slices.Equal(outPriorA.Result.Findings, outPriorB.Result.Findings) {
+		t.Fatalf("conflicting duplicate in PriorFindings must be permutation-invariant:\nA: %+v (%v)\nB: %+v (%v)",
+			outPriorA.Result.Findings, outPriorA.GateNotes, outPriorB.Result.Findings, outPriorB.GateNotes)
+	}
+
+	// 4. Empty ID == "" collision in res.Findings and in PriorFindings MUST emit blocking GateNote and force non-PASS.
+	inEmpty := baseIn()
+	inEmpty.SubstantiveRound = 1
+	inEmpty.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		Findings: []types.Finding{
+			{ID: "", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "app.go:1"},
+			{ID: "", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "other.go:2"},
+		},
+	}
+	outEmpty := eng.Evaluate(inEmpty, facts)
+	if outEmpty.Result.Verdict == types.VerdictPass || len(outEmpty.GateNotes) == 0 {
+		t.Fatalf("empty Finding.ID collision in res.Findings must force non-PASS and emit blocking GateNote, got verdict=%q notes=%v", outEmpty.Result.Verdict, outEmpty.GateNotes)
+	}
+	inPriorEmpty := baseIn()
+	inPriorEmpty.SubstantiveRound = 2
+	inPriorEmpty.PriorFindings = []types.Finding{
+		{ID: "", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "app.go:1"},
+		{ID: "", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "other.go:2"},
+	}
+	inPriorEmpty.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+	}
+	outPriorEmpty := eng.Evaluate(inPriorEmpty, facts)
+	if outPriorEmpty.Result.Verdict == types.VerdictPass || len(outPriorEmpty.GateNotes) == 0 {
+		t.Fatalf("empty Finding.ID collision in PriorFindings must force non-PASS and emit blocking GateNote, got verdict=%q notes=%v", outPriorEmpty.Result.Verdict, outPriorEmpty.GateNotes)
+	}
+
+	// Round 1 (empty PriorFindings) conflicting duplicate F-001 -> save/reload -> clean Round 2 PASS.
+	inR1Conf := baseIn()
+	inR1Conf.SubstantiveRound = 1
+	inR1Conf.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		Findings: []types.Finding{
+			{ID: "F-050", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:10"},
+			{ID: "F-050", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "app.go:10"},
+		},
+	}
+	outR1Conf := eng.Evaluate(inR1Conf, facts)
+	if outR1Conf.Result.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 conflicting duplicate must FAIL, got %q", outR1Conf.Result.Verdict)
+	}
+	inR2Clean := baseIn()
+	inR2Clean.SubstantiveRound = 2
+	inR2Clean.PriorFindings = slices.Clone(outR1Conf.Result.Findings)
+	inR2Clean.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+		Findings: []types.Finding{
+			{ID: "F-050", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:10"},
+		},
+	}
+	outR2Clean := eng.Evaluate(inR2Clean, facts)
+	if outR2Clean.Result.Verdict != types.VerdictPass {
+		t.Fatalf("clean Round 2 after Round 1 conflict must converge to PASS, got %q notes=%v", outR2Clean.Result.Verdict, outR2Clean.GateNotes)
+	}
+
+	// 5. Shuffled omitted PriorFindings MUST produce canonically sorted Result.Findings.
+	inOmitA := baseIn()
+	inOmitA.SubstantiveRound = 2
+	inOmitA.PriorFindings = []types.Finding{
+		{ID: "F-003", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:30"},
+		{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:10"},
+		{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:20"},
+	}
+	inOmitA.Result = &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+	}
+	inOmitB := inOmitA
+	inOmitB.PriorFindings = []types.Finding{inOmitA.PriorFindings[1], inOmitA.PriorFindings[2], inOmitA.PriorFindings[0]}
+	outOmitA := eng.Evaluate(inOmitA, facts)
+	outOmitB := eng.Evaluate(inOmitB, facts)
+	if !slices.Equal(outOmitA.Result.Findings, outOmitB.Result.Findings) {
+		t.Fatalf("shuffled omitted PriorFindings produced different Result.Findings order:\nA: %+v\nB: %+v", outOmitA.Result.Findings, outOmitB.Result.Findings)
+	}
+	if len(outOmitA.Result.Findings) != 3 || outOmitA.Result.Findings[0].ID != "F-001" || outOmitA.Result.Findings[1].ID != "F-002" || outOmitA.Result.Findings[2].ID != "F-003" {
+		t.Fatalf("expected omitted PriorFindings sorted as [F-001, F-002, F-003], got %+v", outOmitA.Result.Findings)
+	}
+}
+
+func TestDeterminismAndConflictOptionSelection(t *testing.T) {
+	facts := &memPathFactsView{
+		resolved: map[bool]map[string]struct {
+			rel     string
+			missing bool
+			ok      bool
+		}{
+			false: {
+				"app.go": {rel: "app.go", missing: false, ok: true},
+			},
+			true: {
+				"app.go": {rel: "app.go", missing: false, ok: true},
+			},
+		},
+	}
+	eng := NewDecisionEngine()
+	baseEvs := []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 20, Source: "read_file", ContentSHA256: "sha-app"}}
+
+	// 1. Whitespace-trimmed OptionID / RecommendedOption + exact duplicate OptionAssessment collapse -> PASS.
+	optA := types.OptionAssessment{OptionID: " A ", Feasibility: "VIABLE", CodebaseEvidence: []string{"app.go:5"}}
+	optB := types.OptionAssessment{OptionID: "B", Feasibility: "RISKY", CodebaseEvidence: []string{"app.go:10"}}
+	outTrim := eng.Evaluate(EvalInput{
+		AuditType:          types.AuditOptionSelection,
+		WorkspaceRoot:      "/virtual/repo",
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		SubmittedOptionIDs: []string{"A", "B"},
+		InspectedEvidence:  baseEvs,
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			OptionEvaluation: &types.OptionEvaluation{
+				RecommendedOption: " A ",
+				Options:           []types.OptionAssessment{optA, optB, optB},
+			},
+		},
+	}, facts)
+	if outTrim.Result.Verdict != types.VerdictPass {
+		t.Fatalf("trimmed OptionID/RecommendedOption and exact duplicate OptionAssessment should PASS, got %q notes=%v",
+			outTrim.Result.Verdict, outTrim.GateNotes)
+	}
+
+	// 2. Conflicting duplicate OptionID assessments across permutations MUST force FAIL, emit identical
+	//    GateNotes, and prevent viableCount / allInfeasible / assessed divergence!
+	optAInfeas := types.OptionAssessment{OptionID: "A", Feasibility: "INFEASIBLE", Dealbreakers: []string{"deadlock"}, CodebaseEvidence: []string{"app.go:5"}}
+	optAViable := types.OptionAssessment{OptionID: "A", Feasibility: "VIABLE", CodebaseEvidence: []string{"app.go:5"}}
+	optBInfeas := types.OptionAssessment{OptionID: "B", Feasibility: "INFEASIBLE", Dealbreakers: []string{"broken"}, CodebaseEvidence: []string{"app.go:10"}}
+
+	inOptConf1 := EvalInput{
+		AuditType:          types.AuditOptionSelection,
+		WorkspaceRoot:      "/virtual/repo",
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		SubmittedOptionIDs: []string{"A", "B"},
+		InspectedEvidence:  baseEvs,
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			OptionEvaluation: &types.OptionEvaluation{
+				RecommendedOption: "A",
+				Options:           []types.OptionAssessment{optAInfeas, optAViable, optBInfeas},
+			},
+		},
+	}
+	inOptConf2 := inOptConf1
+	resOptConf2 := &types.RoundResult{
+		Verdict: types.VerdictPass,
+		OptionEvaluation: &types.OptionEvaluation{
+			RecommendedOption: "A",
+			Options:           []types.OptionAssessment{optBInfeas, optAViable, optAInfeas},
+		},
+	}
+	inOptConf2.Result = resOptConf2
+
+	outOptConf1 := eng.Evaluate(inOptConf1, facts)
+	outOptConf2 := eng.Evaluate(inOptConf2, facts)
+	if outOptConf1.Result.Verdict != types.VerdictFail || outOptConf2.Result.Verdict != types.VerdictFail {
+		t.Fatalf("conflicting duplicate OptionID must force FAIL across permutations, got %q and %q",
+			outOptConf1.Result.Verdict, outOptConf2.Result.Verdict)
+	}
+	if !slices.Equal(outOptConf1.GateNotes, outOptConf2.GateNotes) {
+		t.Fatalf("conflicting duplicate OptionID GateNotes diverged across permutations:\n1: %v\n2: %v",
+			outOptConf1.GateNotes, outOptConf2.GateNotes)
+	}
+
+	// Conflicting duplicate OptionID with model-requested ESCALATE (when B is VIABLE and A is [VIABLE, INFEASIBLE])
+	// must NOT flip viableCount or allow early ESCALATE in either permutation.
+	optBViable := types.OptionAssessment{OptionID: "B", Feasibility: "VIABLE", CodebaseEvidence: []string{"app.go:10"}}
+	inOptEsc1 := EvalInput{
+		AuditType:          types.AuditOptionSelection,
+		WorkspaceRoot:      "/virtual/repo",
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		SubmittedOptionIDs: []string{"A", "B"},
+		InspectedEvidence:  baseEvs,
+		Result: &types.RoundResult{
+			Verdict: types.VerdictEscalate,
+			OptionEvaluation: &types.OptionEvaluation{
+				Options: []types.OptionAssessment{optAViable, optAInfeas, optBViable},
+			},
+		},
+	}
+	inOptEsc2 := inOptEsc1
+	inOptEsc2.Result = &types.RoundResult{
+		Verdict: types.VerdictEscalate,
+		OptionEvaluation: &types.OptionEvaluation{
+			Options: []types.OptionAssessment{optBViable, optAInfeas, optAViable},
+		},
+	}
+	outOptEsc1 := eng.Evaluate(inOptEsc1, facts)
+	outOptEsc2 := eng.Evaluate(inOptEsc2, facts)
+	if outOptEsc1.Result.Verdict != types.VerdictFail || outOptEsc2.Result.Verdict != types.VerdictFail {
+		t.Fatalf("conflicting duplicate OptionID must block early ESCALATE across permutations, got %q and %q",
+			outOptEsc1.Result.Verdict, outOptEsc2.Result.Verdict)
+	}
+	if !slices.Equal(outOptEsc1.GateNotes, outOptEsc2.GateNotes) {
+		t.Fatalf("conflicting duplicate OptionID ESCALATE GateNotes diverged:\n1: %v\n2: %v",
+			outOptEsc1.GateNotes, outOptEsc2.GateNotes)
+	}
+
+	// 3. Conflicting duplicate Finding.ID with differing OptionIDs ("A" vs "B") MUST preserve BOTH
+	//    conflicting OptionID owners so option-blocker checks cannot be bypassed in either permutation!
+	fOptA := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "app.go:5"}
+	fOptB := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "B", Location: "app.go:5"}
+	inFindOpt1 := EvalInput{
+		AuditType:          types.AuditOptionSelection,
+		WorkspaceRoot:      "/virtual/repo",
+		SubstantiveRound:   1,
+		MaxRounds:          3,
+		SubmittedOptionIDs: []string{"A", "B"},
+		InspectedEvidence:  baseEvs,
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			OptionEvaluation: &types.OptionEvaluation{
+				RecommendedOption: "B",
+				Options:           []types.OptionAssessment{optAViable, optB},
+			},
+			Findings: []types.Finding{fOptA, fOptB},
+		},
+	}
+	inFindOpt2 := inFindOpt1
+	resFindOpt2 := *inFindOpt1.Result
+	resFindOpt2.Findings = []types.Finding{fOptB, fOptA}
+	inFindOpt2.Result = &resFindOpt2
+
+	outFindOpt1 := eng.Evaluate(inFindOpt1, facts)
+	outFindOpt2 := eng.Evaluate(inFindOpt2, facts)
+	if outFindOpt1.Result.Verdict != types.VerdictFail || outFindOpt2.Result.Verdict != types.VerdictFail {
+		t.Fatalf("conflicting finding OptionID owners must force FAIL, got %q and %q", outFindOpt1.Result.Verdict, outFindOpt2.Result.Verdict)
+	}
+	if !slices.Equal(outFindOpt1.GateNotes, outFindOpt2.GateNotes) {
+		t.Fatalf("conflicting finding OptionID GateNotes diverged:\n1: %v\n2: %v", outFindOpt1.GateNotes, outFindOpt2.GateNotes)
+	}
+	if !strings.Contains(strings.Join(outFindOpt1.GateNotes, "\n"), `affects recommendation`) {
+		t.Fatalf("expected option-blocker GateNote for RecommendedOption B even with conflicting OptionID A/B, got %v", outFindOpt1.GateNotes)
+	}
+}
+
+func TestDeterminismStage1PriorNormalizationAndOutputSorting(t *testing.T) {
+	facts := &memPathFactsView{
+		resolved: map[bool]map[string]struct {
+			rel     string
+			missing bool
+			ok      bool
+		}{
+			false: {
+				"./app.go": {rel: "app.go", missing: false, ok: true},
+				"app.go":   {rel: "app.go", missing: false, ok: true},
+				"a.go":     {rel: "a.go", missing: false, ok: true},
+				"z.go":     {rel: "z.go", missing: false, ok: true},
+			},
+			true: {
+				"./app.go": {rel: "app.go", missing: false, ok: true},
+				"app.go":   {rel: "app.go", missing: false, ok: true},
+				"a.go":     {rel: "a.go", missing: false, ok: true},
+				"z.go":     {rel: "z.go", missing: false, ok: true},
+			},
+		},
+	}
+	eng := NewDecisionEngine()
+
+	// 1. PriorVerifiedStage1 with "./app.go" vs "app.go" (even with swapped SHAs) must normalize BEFORE sorting/deduping!
+	cDotZ := types.VerifiedStage1Citation{Path: "./app.go", StartLine: 10, EndLine: 10, ContentSHA256: "sha-zzz"}
+	cPlainA := types.VerifiedStage1Citation{Path: "app.go", StartLine: 10, EndLine: 10, ContentSHA256: "sha-aaa"}
+	cPlainZ := types.VerifiedStage1Citation{Path: "app.go", StartLine: 10, EndLine: 10, ContentSHA256: "sha-zzz"}
+	cDotA := types.VerifiedStage1Citation{Path: "./app.go", StartLine: 10, EndLine: 10, ContentSHA256: "sha-aaa"}
+	makeIn := func(prior []types.VerifiedStage1Citation, checks []types.Stage1Check) EvalInput {
+		return EvalInput{
+			AuditType:                types.AuditCodeDelivery,
+			WorkspaceRoot:            "/virtual/repo",
+			SubstantiveRound:         2,
+			MaxRounds:                3,
+			PriorVerifiedStage1Known: true,
+			PriorVerifiedStage1:      prior,
+			InspectedEvidence: []types.FileEvidence{
+				{Path: "z.go", StartLine: 1, EndLine: 10, Source: "read_file", ContentSHA256: "sha-z"},
+				{Path: "a.go", StartLine: 1, EndLine: 10, Source: "read_file", ContentSHA256: "sha-a"},
+			},
+			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+			Result: &types.RoundResult{
+				Verdict:            types.VerdictPass,
+				DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "a.go:1"}},
+				Stage1PlanChecks:   checks,
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			},
+		}
+	}
+
+	checks1 := []types.Stage1Check{
+		{Requirement: "Prior", Status: "IMPLEMENTED", Evidence: "app.go:10"},
+		{Requirement: "Z", Status: "IMPLEMENTED", Evidence: "z.go:5"},
+		{Requirement: "A", Status: "IMPLEMENTED", Evidence: "a.go:5"},
+	}
+	checks2 := []types.Stage1Check{checks1[2], checks1[0], checks1[1]}
+
+	out1 := eng.Evaluate(makeIn([]types.VerifiedStage1Citation{cDotZ, cPlainA}, checks1), facts)
+	out2 := eng.Evaluate(makeIn([]types.VerifiedStage1Citation{cPlainZ, cDotA}, checks2), facts)
+	if out1.Result.Verdict != types.VerdictPass || out2.Result.Verdict != types.VerdictPass {
+		t.Fatalf("expected PASS, got %q (%v) and %q (%v)", out1.Result.Verdict, out1.GateNotes, out2.Result.Verdict, out2.GateNotes)
+	}
+	if out1.EvidenceDigest != out2.EvidenceDigest {
+		t.Fatalf("EvidenceDigest differed for ./app.go vs app.go permutation: %q vs %q", out1.EvidenceDigest, out2.EvidenceDigest)
+	}
+	// If normalized BEFORE sorting, "sha-aaa" < "sha-zzz", so VerifiedStage1Citations[1] ("app.go:10") carries "sha-aaa" in BOTH runs.
+	if !slices.Equal(out1.VerifiedStage1Citations, out2.VerifiedStage1Citations) {
+		t.Fatalf("VerifiedStage1Citations not sorted/identical across Stage1 permutation:\n1: %+v\n2: %+v",
+			out1.VerifiedStage1Citations, out2.VerifiedStage1Citations)
+	}
+	if len(out1.VerifiedStage1Citations) != 3 ||
+		out1.VerifiedStage1Citations[0].Path != "a.go" ||
+		out1.VerifiedStage1Citations[1].Path != "app.go" ||
+		out1.VerifiedStage1Citations[2].Path != "z.go" ||
+		out1.VerifiedStage1Citations[1].ContentSHA256 != "sha-aaa" {
+		t.Fatalf("unexpected VerifiedStage1Citations sort/dedup result: %+v", out1.VerifiedStage1Citations)
+	}
+
+	// 2. ExtractCitedWorkspacePaths returns canonically sorted unique paths.
+	cited := ExtractCitedWorkspacePaths(checks1, "")
+	if !slices.Equal(cited, []string{"a.go", "app.go", "z.go"}) {
+		t.Fatalf("ExtractCitedWorkspacePaths not canonically sorted: got %v", cited)
+	}
+}
+
+func TestDeterminismSynthesizeMultiModelLegacyPermutation(t *testing.T) {
+	m1A := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "z.go:10", Summary: "z issue"},
+			{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "a.go:10", Summary: "a issue"},
+		},
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go vet ./...", "go  test ./..."}},
+	}
+	m1B := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			m1A.Findings[1],
+			m1A.Findings[0],
+		},
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go vet ./...", "go  test ./..."}},
+	}
+	m2 := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			{ID: "F-010", Stage: 2, Severity: types.SeverityCritical, Status: types.StatusOpen, Location: "a.go:12", Summary: "overlap a"},
+			{ID: "F-011", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "z.go:12", Summary: "overlap z"},
+		},
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go test ./..."}},
+	}
+	syn1 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{"m1": m1A, "m2": m2},
+		[]string{"m1", "m2"}, nil, "", nil,
+	)
+	syn2 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{"m1": m1B, "m2": m2},
+		[]string{"m1", "m2"}, nil, "", nil,
+	)
+	b1, _ := json.Marshal(syn1)
+	b2, _ := json.Marshal(syn2)
+	if string(b1) != string(b2) {
+		t.Fatalf("SynthesizeMultiModelForWorkspace diverged on permuted Findings:\n1: %s\n2: %s", b1, b2)
+	}
+	if !slices.Equal(syn1.AllRequestedHostCmds, []string{"go  test ./...", "go vet ./..."}) {
+		t.Fatalf("AllRequestedHostCmds want sorted lexicographic representatives [\"go  test ./...\", \"go vet ./...\"], got %v", syn1.AllRequestedHostCmds)
+	}
+}
+
+func TestSynthesizeMultiModelWithFactsZeroLiveFSAndDeepCopy(t *testing.T) {
+	ws := t.TempDir()
+	appPath := filepath.Join(ws, "app.go")
+	otherPath := filepath.Join(ws, "other.go")
+	if err := os.WriteFile(appPath, []byte("package app\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	if err := os.WriteFile(otherPath, []byte("package app\n"), 0o600); err != nil {
+		t.Fatalf("write other.go: %v", err)
+	}
+
+	m1 := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "other.go:10", Summary: "other"},
+			{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:10", Summary: "app"},
+		},
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go  test ./...", "go vet ./..."}},
+		GateNotes:          []string{"note-1"},
+	}
+	m1Before, _ := json.Marshal(m1)
+
+	m2 := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			{ID: "F-010", Stage: 2, Severity: types.SeverityCritical, Status: types.StatusOpen, Location: filepath.Join(ws, "app.go") + ":12", Summary: "abs app"},
+			{ID: "F-011", Stage: 3, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "other.go:100", Summary: "single catch"},
+		},
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go test ./..."}},
+	}
+
+	results := map[string]*types.RoundResult{"m1": m1, "m2": m2}
+	facts := CaptureSynthPathFacts(ws, results)
+
+	synBefore := SynthesizeMultiModelWithFacts(results, []string{"m1", "m2"}, nil, nil, facts)
+
+	// Delete BOTH files from disk AFTER CaptureSynthPathFacts: SynthesizeMultiModelWithFacts MUST
+	// perform zero live FS I/O and produce byte-identical output!
+	if err := os.Remove(appPath); err != nil {
+		t.Fatalf("remove app.go: %v", err)
+	}
+	if err := os.Remove(otherPath); err != nil {
+		t.Fatalf("remove other.go: %v", err)
+	}
+
+	// Permute m1's findings order and verify identical report + non-mutation of inputs.
+	m1Perm := &types.RoundResult{
+		Verdict:            m1.Verdict,
+		Findings:           []types.Finding{m1.Findings[1], m1.Findings[0]},
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go  test ./...", "go vet ./..."}},
+		GateNotes:          []string{"note-1"},
+	}
+	synAfter := SynthesizeMultiModelWithFacts(map[string]*types.RoundResult{"m1": m1Perm, "m2": m2}, []string{"m1", "m2"}, nil, nil, facts)
+
+	jBefore, _ := json.Marshal(synBefore)
+	jAfter, _ := json.Marshal(synAfter)
+	if string(jBefore) != string(jAfter) {
+		t.Fatalf("SynthesizeMultiModelWithFacts diverged after FS deletion/permutation:\nbefore: %s\nafter:  %s", jBefore, jAfter)
+	}
+	if len(synBefore.ConsensusIssues) != 1 || synBefore.ConsensusIssues[0].ID != "C-001" {
+		t.Fatalf("expected C-001 consensus across app.go:10 and abs app.go:12 even after FS delete, got %+v", synBefore.ConsensusIssues)
+	}
+	if !slices.Equal(synBefore.AllRequestedHostCmds, []string{"go  test ./...", "go vet ./..."}) {
+		t.Fatalf("unexpected AllRequestedHostCmds: %v", synBefore.AllRequestedHostCmds)
+	}
+
+	// Swapping model order / whitespace command presentation still produces identical AllRequestedHostCmds.
+	m1Swapped := &types.RoundResult{
+		Verdict:            m1.Verdict,
+		Findings:           m1.Findings,
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go test ./...", "go vet ./..."}},
+	}
+	m2Swapped := &types.RoundResult{
+		Verdict:            m2.Verdict,
+		Findings:           m2.Findings,
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go  test ./..."}},
+	}
+	synSwapped := SynthesizeMultiModelWithFacts(map[string]*types.RoundResult{"m1": m1Swapped, "m2": m2Swapped}, []string{"m1", "m2"}, nil, nil, facts)
+	if !slices.Equal(synSwapped.AllRequestedHostCmds, synBefore.AllRequestedHostCmds) {
+		t.Fatalf("AllRequestedHostCmds diverged under whitespace spelling swap: %v vs %v", synSwapped.AllRequestedHostCmds, synBefore.AllRequestedHostCmds)
+	}
+
+	// Mutating synthesized report must NOT alias caller inputs.
+	synBefore.PerModelResults["m1"].GateNotes[0] = "MUTATED"
+	m1After, _ := json.Marshal(m1)
+	if string(m1Before) != string(m1After) {
+		t.Fatalf("SynthesizeMultiModelWithFacts mutated/aliased caller input!\nbefore: %s\nafter:  %s", m1Before, m1After)
+	}
+
+	// ExtractCitedWorkspacePathsWithFacts must return canonically sorted paths with zero live FS I/O.
+	checks := []types.Stage1Check{
+		{Requirement: "r2", Status: "IMPLEMENTED", Evidence: "other.go:5"},
+		{Requirement: "r1", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+	}
+	citedFacts := CapturePathFacts(EvalInput{
+		WorkspaceRoot: ws,
+		Result:        &types.RoundResult{Stage1PlanChecks: checks},
+	})
+	gotCited := ExtractCitedWorkspacePathsWithFacts(checks, citedFacts)
+	if !slices.Equal(gotCited, []string{"app.go", "other.go"}) {
+		t.Fatalf("ExtractCitedWorkspacePathsWithFacts = %v, want [app.go other.go]", gotCited)
+	}
+}
+
+func TestAuthoritativeGateHelpers(t *testing.T) {
+	// 1. IsUnresolvedFindingStatus
+	for _, st := range []types.FindingStatus{types.StatusOpen, types.StatusDisputed, types.StatusRegressed} {
+		if !IsUnresolvedFindingStatus(st) {
+			t.Fatalf("IsUnresolvedFindingStatus(%q) want true", st)
+		}
+	}
+	for _, st := range []types.FindingStatus{types.StatusFixed, types.StatusWithdrawn, types.FindingStatus("")} {
+		if IsUnresolvedFindingStatus(st) {
+			t.Fatalf("IsUnresolvedFindingStatus(%q) want false", st)
+		}
+	}
+
+	// 2. RestoreUnresolvedPriorFindings (duplicates + conflicts + empty ID + canonical omitted sort + non-mutation)
+	cur := []types.Finding{
+		{ID: "F-001", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "B", Location: "other.go:20"},
+		{ID: "F-001", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, OptionID: "A", Location: "app.go:10"},
+	}
+	prior := []types.Finding{
+		{ID: "F-003", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "c.go:3"},
+		{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "app.go:10"},
+		{ID: "F-002", Stage: 2, Severity: types.SeverityCritical, Status: types.StatusRegressed, Location: "b.go:2"},
+		{ID: "F-004", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "d.go:4"},
+	}
+	curBefore, _ := json.Marshal(cur)
+	restored, notes := RestoreUnresolvedPriorFindings(cur, prior)
+	curAfter, _ := json.Marshal(cur)
+	if string(curBefore) != string(curAfter) {
+		t.Fatalf("RestoreUnresolvedPriorFindings mutated cur slice")
+	}
+	if len(notes) == 0 {
+		t.Fatalf("expected conflict GateNote for conflicting duplicate F-001 in cur")
+	}
+	if len(restored) != 3 || restored[0].ID != "F-001" || restored[1].ID != "F-002" || restored[2].ID != "F-003" {
+		t.Fatalf("expected [F-001, F-002, F-003], got %+v", restored)
+	}
+	if restored[0].Status != types.StatusOpen || restored[0].Severity != types.SeverityHigh || restored[0].Location != "app.go:10" || restored[0].OptionID != "A" {
+		t.Fatalf("expected F-001 rolled back to prior baseline, got %+v", restored[0])
+	}
+	restoredEmpty, emptyNotes := RestoreUnresolvedPriorFindings(
+		[]types.Finding{
+			{ID: "", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "a.go:1"},
+			{ID: "", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "b.go:2"},
+		},
+		[]types.Finding{
+			{ID: "", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "a.go:1"},
+		},
+	)
+	if len(emptyNotes) == 0 || len(restoredEmpty) != 1 || restoredEmpty[0].Status != types.StatusOpen || restoredEmpty[0].Severity != types.SeverityHigh {
+		t.Fatalf("RestoreUnresolvedPriorFindings empty ID collision failed: restored=%+v notes=%v", restoredEmpty, emptyNotes)
+	}
+
+	// 3. ApplyPostRoundDowngrade
+	rBelow := &types.RoundResult{Verdict: types.VerdictPass}
+	if !ApplyPostRoundDowngrade(rBelow, 2, 3, "Rule 2: drifted") || rBelow.Verdict != types.VerdictFail || len(rBelow.GateNotes) != 1 {
+		t.Fatalf("ApplyPostRoundDowngrade below maxRounds failed: %+v", rBelow)
+	}
+	if ApplyPostRoundDowngrade(rBelow, 2, 3, "Rule 2: drifted") || len(rBelow.GateNotes) != 1 {
+		t.Fatalf("ApplyPostRoundDowngrade must not flip FAIL or duplicate GateNote: %+v", rBelow)
+	}
+	rMax := &types.RoundResult{Verdict: types.VerdictNeedsHostEvidence}
+	if !ApplyPostRoundDowngrade(rMax, 3, 3, "Rule 2: max round") || rMax.Verdict != types.VerdictEscalate {
+		t.Fatalf("ApplyPostRoundDowngrade at maxRounds failed: %+v", rMax)
+	}
+
+	// 4. ApplyTriageOnlyCap
+	if ApplyTriageOnlyCap(types.VerdictPass) != types.VerdictFail ||
+		ApplyTriageOnlyCap(types.VerdictNeedsHostEvidence) != types.VerdictFail ||
+		ApplyTriageOnlyCap(types.VerdictFail) != types.VerdictFail ||
+		ApplyTriageOnlyCap(types.VerdictEscalate) != types.VerdictEscalate {
+		t.Fatalf("ApplyTriageOnlyCap mismatch")
+	}
+
+	// 5. ReconcileFailedVerifyCommands (3-way clearing predicate)
+	pf1 := types.ExecutedCommandResult{CommandID: "unit", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 1}
+	pf2 := types.ExecutedCommandResult{CommandID: "vet", Command: []string{"go", "vet", "./..."}, Status: "executed", ExitCode: 1}
+	rem, cleared := ReconcileFailedVerifyCommands(
+		[]types.ExecutedCommandResult{pf1, pf2},
+		[]types.ExecutedCommandResult{{CommandID: "unit", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 0}},
+		[]types.HostCommandOutput{{Command: "go vet ./...", ExitCode: 0}},
+	)
+	if !cleared || len(rem) != 0 {
+		t.Fatalf("expected both pf1 (cmd) and pf2 (host output) cleared, got rem=%+v cleared=%v", rem, cleared)
+	}
+	remStill, clearedStill := ReconcileFailedVerifyCommandsWithTrust(
+		[]types.ExecutedCommandResult{pf2},
+		nil,
+		[]types.HostCommandOutput{{Command: "go vet ./...", ExitCode: 0}},
+		map[string]types.VerifyCommand{"vet": {Cmd: []string{"go", "vet", "./..."}}},
+	)
+	if clearedStill || len(remStill) != 1 {
+		t.Fatalf("still-trusted command must NOT be cleared by host output alone, got rem=%+v cleared=%v", remStill, clearedStill)
 	}
 }

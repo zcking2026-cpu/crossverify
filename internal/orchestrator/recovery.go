@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"crossverify/internal/gate"
 	"crossverify/internal/persistence"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
@@ -45,51 +47,42 @@ func newRecoveryCoordinator(
 	}
 }
 
-// restoreUnresolvedPriorFindings atomically restores all unresolved prior findings onto res so a
-// round rejected by post-round snapshot/artifact consistency checks can never permanently close,
-// downgrade, relocate, or reassign an existing blocker (F-020).
-func restoreUnresolvedPriorFindings(res *types.RoundResult, priorFindings []types.Finding) {
-	if res == nil || len(priorFindings) == 0 {
-		return
-	}
-	idxByID := make(map[string]int, len(res.Findings))
-	for i, f := range res.Findings {
-		if f.ID != "" {
-			idxByID[f.ID] = i
-		}
-	}
-	for _, prev := range priorFindings {
-		if prev.Status == types.StatusFixed || prev.Status == types.StatusWithdrawn {
-			continue
-		}
-		if idx, present := idxByID[prev.ID]; present {
-			res.Findings[idx].Status = prev.Status
-			res.Findings[idx].Severity = prev.Severity
-			res.Findings[idx].Location = prev.Location
-			res.Findings[idx].OptionID = prev.OptionID
-		} else {
-			res.Findings = append(res.Findings, prev)
-			idxByID[prev.ID] = len(res.Findings) - 1
-		}
-	}
-}
-
 // rollbackRejectedSnapshot resets cached revision state and restores unresolved prior findings
 // when post-round Git snapshot checks reject a round, returning true if round consumption flipped.
-func rollbackRejectedSnapshot(res *types.RoundResult, verdict *types.Verdict, priorFindings []types.Finding, reason string, downgraded types.Verdict) bool {
-	restoreUnresolvedPriorFindings(res, priorFindings)
-	consumedFlip := false
-	if verdict != nil && (*verdict == types.VerdictPass || *verdict == types.VerdictNeedsHostEvidence) {
-		*verdict = downgraded
-		if res != nil {
-			res.Verdict = downgraded
-		}
-		consumedFlip = true
-	}
+func rollbackRejectedSnapshot(res *types.RoundResult, verdict *types.Verdict, priorFindings []types.Finding, substantiveRound, maxRounds int, reason string) bool {
 	if res != nil {
-		res.GateNotes = append(res.GateNotes, reason)
+		restored, restoreNotes := gate.RestoreUnresolvedPriorFindings(res.Findings, priorFindings)
+		res.Findings = restored
+		for _, n := range restoreNotes {
+			if n != "" && !slices.Contains(res.GateNotes, n) {
+				res.GateNotes = append(res.GateNotes, n)
+			}
+		}
+		if res.Verdict == "" && verdict != nil {
+			res.Verdict = *verdict
+		}
+		flipped := gate.ApplyPostRoundDowngrade(res, substantiveRound, maxRounds, reason)
+		if verdict != nil {
+			if flipped {
+				*verdict = res.Verdict
+			} else if *verdict == types.VerdictPass || *verdict == types.VerdictNeedsHostEvidence {
+				tmp := &types.RoundResult{Verdict: *verdict}
+				if gate.ApplyPostRoundDowngrade(tmp, substantiveRound, maxRounds, "") {
+					*verdict = tmp.Verdict
+					flipped = true
+				}
+			}
+		}
+		return flipped
 	}
-	return consumedFlip
+	if verdict != nil {
+		tmp := &types.RoundResult{Verdict: *verdict}
+		if gate.ApplyPostRoundDowngrade(tmp, substantiveRound, maxRounds, "") {
+			*verdict = tmp.Verdict
+			return true
+		}
+	}
+	return false
 }
 
 func matchesFailedSave(fs failedSaveState, hasFS bool, sess *persistence.Session) bool {
@@ -280,31 +273,46 @@ func backfillLateWorker(persisted *persistence.Session, results []modelExecResul
 			st.FailedVerifyCmdsTracked = true
 			updatedLate = true
 			if wasCompletedPass {
-				st.LatestVerdict = types.VerdictFail
+				effRound := persisted.SubstantiveRound
+				if persisted.LastRoundTriageOnly {
+					effRound = 0
+				}
 				if st.LatestResult != nil {
-					st.LatestResult.Verdict = types.VerdictFail
-					st.LatestResult.GateNotes = append(st.LatestResult.GateNotes, gateNote)
+					if st.LatestResult.Verdict == "" {
+						st.LatestResult.Verdict = st.LatestVerdict
+					}
+					gate.ApplyPostRoundDowngrade(st.LatestResult, effRound, persisted.MaxRounds, gateNote)
+					st.LatestVerdict = st.LatestResult.Verdict
+				} else {
+					tmp := &types.RoundResult{Verdict: st.LatestVerdict}
+					if gate.ApplyPostRoundDowngrade(tmp, effRound, persisted.MaxRounds, "") {
+						st.LatestVerdict = tmp.Verdict
+					}
 				}
 				if persisted.LatestSingle != nil {
-					persisted.LatestSingle.Verdict = types.VerdictFail
-					if persisted.LatestSingle != st.LatestResult {
-						persisted.LatestSingle.GateNotes = append(persisted.LatestSingle.GateNotes, gateNote)
+					gate.ApplyPostRoundDowngrade(persisted.LatestSingle, effRound, persisted.MaxRounds, gateNote)
+				}
+				if persisted.LatestReport != nil {
+					if mr := persisted.LatestReport.PerModelResults[r.alias]; mr != nil {
+						gate.ApplyPostRoundDowngrade(mr, effRound, persisted.MaxRounds, gateNote)
+					}
+					if persisted.LatestReport.PerModelVerdicts != nil {
+						persisted.LatestReport.PerModelVerdicts[r.alias] = st.LatestVerdict
+					}
+					if st.LatestVerdict == types.VerdictEscalate {
+						persisted.LatestReport.AggregateVerdict = types.VerdictEscalate
+					} else if persisted.LatestReport.AggregateVerdict == types.VerdictPass || persisted.LatestReport.AggregateVerdict == types.VerdictNeedsHostEvidence {
+						persisted.LatestReport.AggregateVerdict = st.LatestVerdict
 					}
 				}
 				if persisted.LatestReport != nil {
-					persisted.LatestReport.AggregateVerdict = types.VerdictFail
-					if persisted.LatestReport.PerModelVerdicts != nil {
-						persisted.LatestReport.PerModelVerdicts[r.alias] = types.VerdictFail
-					}
-					if mr := persisted.LatestReport.PerModelResults[r.alias]; mr != nil && mr != st.LatestResult {
-						mr.Verdict = types.VerdictFail
-						mr.GateNotes = append(mr.GateNotes, gateNote)
-					}
+					persisted.LatestVerdict = persisted.LatestReport.AggregateVerdict
+				} else {
+					persisted.LatestVerdict = st.LatestVerdict
 				}
-				persisted.LatestVerdict = types.VerdictFail
 				persisted.PassBinding = nil
 				syncLegacyVerifiedFieldsOnPassRevocation(persisted)
-				persisted.Progress.Activity = fmt.Sprintf("completed with verdict %s (invalidated by late failed verifier command)", types.VerdictFail)
+				persisted.Progress.Activity = fmt.Sprintf("completed with verdict %s (invalidated by late failed verifier command)", persisted.LatestVerdict)
 				persisted.Progress.UpdatedAt = now
 			}
 		}

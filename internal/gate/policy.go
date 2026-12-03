@@ -16,6 +16,130 @@ func IsSupportedPolicyVersion(v string) bool {
 	return v == CurrentPolicyVersion
 }
 
+// IsReservedOptionID reports whether id is a reserved option_selection sentinel
+// that cannot be used as a candidate option ID or recommended for PASS (F-010).
+func IsReservedOptionID(id string) bool {
+	t := strings.TrimSpace(id)
+	return strings.EqualFold(t, "NONE") || strings.EqualFold(t, "ALTERNATIVE")
+}
+
+// ApplyTriageOnlyCap enforces the triage_only cap preventing PASS or NEEDS_HOST_EVIDENCE
+// by downgrading either to FAIL.
+func ApplyTriageOnlyCap(verdict types.Verdict) types.Verdict {
+	if verdict == types.VerdictPass || verdict == types.VerdictNeedsHostEvidence {
+		return types.VerdictFail
+	}
+	return verdict
+}
+
+// ApplyPostRoundDowngrade centralizes Rule 3 post-round verdict downgrade:
+// if res.Verdict is PASS or NEEDS_HOST_EVIDENCE, it downgrades to FAIL (or ESCALATE when
+// substantiveRound >= effective maxRounds) and returns true. When note is non-empty, it is
+// appended uniquely to res.GateNotes regardless of whether Verdict flipped.
+func ApplyPostRoundDowngrade(res *types.RoundResult, substantiveRound, maxRounds int, note string) bool {
+	if res == nil {
+		return false
+	}
+	if note != "" && !slices.Contains(res.GateNotes, note) {
+		res.GateNotes = append(res.GateNotes, note)
+	}
+	if res.Verdict != types.VerdictPass && res.Verdict != types.VerdictNeedsHostEvidence {
+		return false
+	}
+	effMax := maxRounds
+	if effMax <= 0 {
+		effMax = 3
+	}
+	target := types.VerdictFail
+	if substantiveRound >= effMax {
+		target = types.VerdictEscalate
+	}
+	res.Verdict = target
+	return true
+}
+
+func isVerifyCommandTrustedIdentical(cr types.ExecutedCommandResult, trusted map[string]types.VerifyCommand) bool {
+	tc, ok := trusted[cr.CommandID]
+	return ok && slices.Equal(tc.Cmd, cr.Command)
+}
+
+func isFailedExecResult(cr types.ExecutedCommandResult) bool {
+	return (cr.Status == "executed" && cr.ExitCode != 0) || cr.Status == "timeout"
+}
+
+// ReconcileFailedVerifyCommands evaluates which priorFailed commands remain uncleared after
+// checking currentCmds and hostOutputs without an active trust map.
+func ReconcileFailedVerifyCommands(
+	priorFailed []types.ExecutedCommandResult,
+	currentCmds []types.ExecutedCommandResult,
+	hostOutputs []types.HostCommandOutput,
+) (remaining []types.ExecutedCommandResult, cleared bool) {
+	return ReconcileFailedVerifyCommandsWithTrust(priorFailed, currentCmds, hostOutputs, nil)
+}
+
+// ReconcileFailedVerifyCommandsWithTrust centralizes the authoritative 3-way clearing predicate
+// used by both Gate policy evaluation and Orchestrator failed-command tracking (F-013):
+//  1. Identical (CommandID, Command argv) passed in currentCmds (not superseded by a later fail), OR
+//  2. Original CommandID is no longer trusted with identical argv AND a newly trusted replacement
+//     CommandID in trusted passed with identical argv in currentCmds, OR
+//  3. Original CommandID is no longer trusted with identical argv AND an unambiguous exact-argv
+//     passing entry exists in hostOutputs.
+func ReconcileFailedVerifyCommandsWithTrust(
+	priorFailed []types.ExecutedCommandResult,
+	currentCmds []types.ExecutedCommandResult,
+	hostOutputs []types.HostCommandOutput,
+	trusted map[string]types.VerifyCommand,
+) (remaining []types.ExecutedCommandResult, cleared bool) {
+	if len(priorFailed) == 0 {
+		return []types.ExecutedCommandResult{}, true
+	}
+	var passingHostOutputs []types.HostCommandOutput
+	for _, hco := range hostOutputs {
+		if hco.ExitCode == 0 && hasValidHostCommandRecord(hco) {
+			passingHostOutputs = append(passingHostOutputs, hco)
+		}
+	}
+
+	remaining = make([]types.ExecutedCommandResult, 0, len(priorFailed))
+	for _, pf := range priorFailed {
+		stillTrustedIdentical := isVerifyCommandTrustedIdentical(pf, trusted)
+		lastPassIdx := -1
+		lastFailIdx := -1
+		for idx, cr := range currentCmds {
+			if !slices.Equal(cr.Command, pf.Command) {
+				continue
+			}
+			if cr.CommandID == pf.CommandID && isFailedExecResult(cr) {
+				lastFailIdx = idx
+				continue
+			}
+			if cr.Status != "executed" || cr.ExitCode != 0 {
+				continue
+			}
+			if cr.CommandID == pf.CommandID {
+				lastPassIdx = idx
+				continue
+			}
+			if !stillTrustedIdentical && len(pf.Command) > 0 && isVerifyCommandTrustedIdentical(cr, trusted) {
+				lastPassIdx = idx
+			}
+		}
+		isCleared := lastPassIdx >= 0 && lastPassIdx > lastFailIdx
+		if !isCleared && lastFailIdx < 0 && !stillTrustedIdentical && len(pf.Command) > 0 {
+			for _, hco := range passingHostOutputs {
+				if HostCommandMatchesArgv(hco, pf.Command) {
+					isCleared = true
+					break
+				}
+			}
+		}
+		if !isCleared {
+			remaining = append(remaining, pf)
+		}
+	}
+	return remaining, len(remaining) == 0
+}
+
 type EvalInput struct {
 	AuditType                 types.AuditType
 	DeliveryMode              types.DeliveryMode
@@ -159,23 +283,7 @@ func matchingStage1EvidenceSHA(evs []types.FileEvidence, target parsedLoc) strin
 		if ev.Path != target.file || ev.IsDeletion || ev.ContentSHA256 == "" {
 			continue
 		}
-		matched := false
-		if ev.StartLine == 0 || target.startLine == 0 {
-			matched = true
-		} else {
-			evEnd := ev.EndLine
-			if evEnd < ev.StartLine {
-				evEnd = ev.StartLine
-			}
-			tEnd := target.endLine
-			if tEnd < target.startLine {
-				tEnd = target.startLine
-			}
-			if ev.StartLine-tolerance <= tEnd && target.startLine-tolerance <= evEnd {
-				matched = true
-			}
-		}
-		if matched {
+		if rangesOverlap(ev.StartLine, ev.EndLine, target.startLine, target.endLine, tolerance) {
 			shas = append(shas, ev.ContentSHA256)
 		}
 	}
@@ -208,7 +316,7 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 
 	// Rule 1: Evidence & anti-sycophancy verification on re-verification rounds with
 	// atomic gate-field rollback for unverified closures, blocking downgrades,
-	// location relocations, or option_id ownership changes.
+	// location relocations, or option_id ownership changes, plus duplicate/empty ID defense.
 	fEval := evaluateFindingTransitions(in, res, evs, facts)
 	needsRule1Retry := fEval.needsRetry
 	unverified := fEval.unverifiedIDs
@@ -222,11 +330,11 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 
 	// Dedicated deterministic gate for blind multi-option selection.
 	if auditType == types.AuditOptionSelection {
-		return evaluateOptionSelectionRound(in, res, evs, stagedDigests, stagedPaths, facts, hasWorkspaceRoot, maxRounds, needsRule1Retry, unverified, notes)
+		return evaluateOptionSelectionRound(in, res, evs, stagedDigests, stagedPaths, facts, hasWorkspaceRoot, maxRounds, fEval, notes)
 	}
 
 	// Rule 2: Hard PASS preconditions & strict host-evidence gate.
-	hasBlockingDefect := false
+	hasBlockingDefect := fEval.hasConflict
 	hasPassOnlyBlocker := false
 
 	// Collect host command outputs early so host-only continuation is evaluated accurately.
@@ -295,29 +403,20 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 
 	verifiedPriorLocs := map[string]bool{}
 	verifiedPriorByKey := map[string]types.VerifiedStage1Citation{}
-	priorVerifiedSorted := slices.Clone(in.PriorVerifiedStage1)
-	sort.Slice(priorVerifiedSorted, func(i, j int) bool {
-		a, b := priorVerifiedSorted[i], priorVerifiedSorted[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		if a.StartLine != b.StartLine {
-			return a.StartLine < b.StartLine
-		}
-		if a.EndLine != b.EndLine {
-			return a.EndLine < b.EndLine
-		}
-		return a.ContentSHA256 < b.ContentSHA256
-	})
-	for _, vc := range priorVerifiedSorted {
+	normPriorVerified := make([]types.VerifiedStage1Citation, 0, len(in.PriorVerifiedStage1))
+	for _, vc := range in.PriorVerifiedStage1 {
 		if norm, okV := normalizeEvidencePathWithFacts(vc.Path, facts); okV {
-			k := stage1CiteKey(norm, vc.StartLine, vc.EndLine)
-			verifiedPriorLocs[k] = true
-			if _, exists := verifiedPriorByKey[k]; !exists {
-				cp := vc
-				cp.Path = norm
-				verifiedPriorByKey[k] = cp
-			}
+			cp := vc
+			cp.Path = norm
+			normPriorVerified = append(normPriorVerified, cp)
+		}
+	}
+	sortVerifiedStage1Citations(normPriorVerified)
+	for _, vc := range normPriorVerified {
+		k := stage1CiteKey(vc.Path, vc.StartLine, vc.EndLine)
+		verifiedPriorLocs[k] = true
+		if _, exists := verifiedPriorByKey[k]; !exists {
+			verifiedPriorByKey[k] = vc
 		}
 	}
 	unchangedPriorSet := map[string]bool{}
@@ -436,12 +535,13 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 			}
 		}
 	}
+	sortVerifiedStage1Citations(verifiedStage1)
 	sort.Strings(stage1Notes)
 	notes = append(notes, stage1Notes...)
 
 	var findingNotes []string
 	for _, f := range res.Findings {
-		if isBlockingSeverity(f.Severity) && isBlockingFindingStatus(f.Status) {
+		if isBlockingSeverity(f.Severity) && IsUnresolvedFindingStatus(f.Status) {
 			hasBlockingDefect = true
 			findingNotes = append(findingNotes, fmt.Sprintf("Rule 2: blocking %s finding %s remains %s", f.Severity, f.ID, f.Status))
 		}
@@ -540,47 +640,25 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 		// Verify all PriorFailedCommands obligations were cleared by identical (CommandID, Command argv) pass,
 		// or (if trust was removed/changed) by a newly trusted replacement command ID passing with identical argv
 		// or an unambiguous exact-argv passing host command (F-013).
-		var priorFailedNotes []string
-		for _, pf := range in.PriorFailedCommands {
-			stillTrustedIdentical := false
-			if tc, ok := in.TrustedCommands[pf.CommandID]; ok && slices.Equal(tc.Cmd, pf.Command) {
-				stillTrustedIdentical = true
-			}
-			cleared := false
-			for _, cr := range res.Stage2CodeAndTests.CommandsRun {
-				if cr.Status != "executed" || cr.ExitCode != 0 || !slices.Equal(cr.Command, pf.Command) {
-					continue
-				}
-				if cr.CommandID == pf.CommandID {
-					cleared = true
-					break
-				}
-				if !stillTrustedIdentical && len(pf.Command) > 0 {
-					if repl, ok := in.TrustedCommands[cr.CommandID]; ok && slices.Equal(repl.Cmd, pf.Command) {
-						cleared = true
-						break
-					}
-				}
-			}
-			if !cleared && !stillTrustedIdentical && len(pf.Command) > 0 {
-				for _, hco := range passingHostOutputs {
-					if HostCommandMatchesArgv(hco, pf.Command) {
-						cleared = true
-						break
-					}
-				}
-			}
-			if !cleared {
-				hasBlockingDefect = true
-				if !stillTrustedIdentical {
+		remainingFailed, _ := ReconcileFailedVerifyCommandsWithTrust(
+			in.PriorFailedCommands,
+			res.Stage2CodeAndTests.CommandsRun,
+			in.HostCommandOutputs,
+			in.TrustedCommands,
+		)
+		if len(remainingFailed) > 0 {
+			hasBlockingDefect = true
+			var priorFailedNotes []string
+			for _, pf := range remainingFailed {
+				if !isVerifyCommandTrustedIdentical(pf, in.TrustedCommands) {
 					priorFailedNotes = append(priorFailedNotes, fmt.Sprintf("Rule 2: previously failed verifier command %q (%v) is no longer trusted with identical argv; re-trust or supply explicit host command verification", pf.CommandID, pf.Command))
 				} else {
 					priorFailedNotes = append(priorFailedNotes, fmt.Sprintf("Rule 2: previously failed verifier command %q (%v) has not been re-run and passed with matching command", pf.CommandID, pf.Command))
 				}
 			}
+			sort.Strings(priorFailedNotes)
+			notes = append(notes, priorFailedNotes...)
 		}
-		sort.Strings(priorFailedNotes)
-		notes = append(notes, priorFailedNotes...)
 
 		// Check any prior requested commands omitted from HostCommandOutputs, plus newly requested commands not already satisfied.
 		// Pick a deterministic canonical representative per normalized command within each request list while retaining prior-round precedence.
@@ -653,6 +731,7 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 	// 3. PASS-only preconditions (empty invariants, uninspected scope, missing execution evidence, budget exhausted) -> FAIL
 	// For code_delivery, model-requested ESCALATE NEVER overrides blocking defects or missing host commands before max_rounds.
 	modelEarlyEscalate := res.Verdict == types.VerdictEscalate &&
+		!fEval.hasConflict &&
 		(auditType != types.AuditCodeDelivery || (!hasBlockingDefect && !needsRule1Retry && len(missingHostCmds) == 0))
 	verdict := res.Verdict
 
@@ -673,8 +752,9 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 	consumesRound := verdict != types.VerdictNeedsHostEvidence
 	if in.TriageOnly {
 		consumesRound = false
-		if verdict == types.VerdictPass || verdict == types.VerdictNeedsHostEvidence {
-			verdict = types.VerdictFail
+		capped := ApplyTriageOnlyCap(verdict)
+		if capped != verdict {
+			verdict = capped
 			notes = append(notes, "Triage-only alignment round: PASS is forbidden before code implementation; apply agreed minimal fixes, run verification commands, and call formal verify_reverify (triage_only=false).")
 		}
 	}
@@ -715,6 +795,75 @@ func (e *DecisionEngine) Evaluate(in EvalInput, facts PathFactsView) EvalOutput 
 	}
 }
 
+func optionFeasibilityRank(f string) int {
+	switch strings.ToUpper(strings.TrimSpace(f)) {
+	case "INFEASIBLE":
+		return 3
+	case "RISKY":
+		return 2
+	case "VIABLE":
+		return 0
+	default:
+		return 1
+	}
+}
+
+func optionAssessmentsExactEqual(a, b types.OptionAssessment) bool {
+	return a.OptionID == b.OptionID &&
+		a.Title == b.Title &&
+		a.Feasibility == b.Feasibility &&
+		slices.Equal(a.Pros, b.Pros) &&
+		slices.Equal(a.Cons, b.Cons) &&
+		slices.Equal(a.Dealbreakers, b.Dealbreakers) &&
+		slices.Equal(a.CodebaseEvidence, b.CodebaseEvidence)
+}
+
+func compareOptionAssessmentsCanonical(a, b types.OptionAssessment) int {
+	if c := compareStrings(strings.TrimSpace(a.OptionID), strings.TrimSpace(b.OptionID)); c != 0 {
+		return c
+	}
+	if fa, fb := optionFeasibilityRank(a.Feasibility), optionFeasibilityRank(b.Feasibility); fa != fb {
+		if fa > fb {
+			return -1
+		}
+		return 1
+	}
+	if c := compareStrings(a.Title, b.Title); c != 0 {
+		return c
+	}
+	if c := compareStrings(strings.ToUpper(strings.TrimSpace(a.Feasibility)), strings.ToUpper(strings.TrimSpace(b.Feasibility))); c != 0 {
+		return c
+	}
+	if c := slices.Compare(a.Dealbreakers, b.Dealbreakers); c != 0 {
+		return c
+	}
+	if c := slices.Compare(a.CodebaseEvidence, b.CodebaseEvidence); c != 0 {
+		return c
+	}
+	if c := slices.Compare(a.Pros, b.Pros); c != 0 {
+		return c
+	}
+	if c := slices.Compare(a.Cons, b.Cons); c != 0 {
+		return c
+	}
+	return compareStrings(a.OptionID, b.OptionID)
+}
+
+func unionSortedStrings(slicesList ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, sl := range slicesList {
+		for _, item := range sl {
+			if !seen[item] {
+				seen[item] = true
+				out = append(out, item)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func evaluateOptionSelectionRound(
 	in EvalInput,
 	res *types.RoundResult,
@@ -724,8 +873,7 @@ func evaluateOptionSelectionRound(
 	facts PathFactsView,
 	hasWorkspaceRoot bool,
 	maxRounds int,
-	needsRule1Retry bool,
-	unverified []string,
+	fEval findingEvalResult,
 	notes []string,
 ) EvalOutput {
 	roster := map[string]bool{}
@@ -740,7 +888,9 @@ func evaluateOptionSelectionRound(
 	}
 	sort.Strings(rosterIDs)
 
-	hasBlocker := false
+	hasBlocker := fEval.hasConflict
+	needsRule1Retry := fEval.needsRetry
+	unverified := fEval.unverifiedIDs
 	allInfeasible := false
 	var recAssess *types.OptionAssessment
 
@@ -767,32 +917,119 @@ func evaluateOptionSelectionRound(
 		notes = append(notes, "Rule 2 (option_selection): option_evaluation.options is empty")
 	} else {
 		oe := res.OptionEvaluation
-		assessed := map[string]*types.OptionAssessment{}
+		oe.RecommendedOption = strings.TrimSpace(oe.RecommendedOption)
+
+		grouped := map[string][]types.OptionAssessment{}
+		var optionIDs []string
+		hasEmptyOptID := false
+		for _, opt := range oe.Options {
+			oid := strings.TrimSpace(opt.OptionID)
+			if oid == "" {
+				hasEmptyOptID = true
+				continue
+			}
+			if _, seen := grouped[oid]; !seen {
+				optionIDs = append(optionIDs, oid)
+			}
+			grouped[oid] = append(grouped[oid], opt)
+		}
+		sort.Strings(optionIDs)
+
 		var optionAssessNotes []string
-		for i := range oe.Options {
-			opt := &oe.Options[i]
-			assessed[opt.OptionID] = opt
-			if IsReservedOptionID(opt.OptionID) {
-				hasBlocker = true
-				optionAssessNotes = append(optionAssessNotes, fmt.Sprintf("Rule 2 (option_selection): option_id %q is reserved and cannot be used as a candidate option", opt.OptionID))
-			}
-			if len(roster) > 0 && !roster[opt.OptionID] {
-				hasBlocker = true
-				optionAssessNotes = append(optionAssessNotes, fmt.Sprintf("Rule 2 (option_selection): assessed unknown option_id %q not in submitted roster", opt.OptionID))
-			}
-			// F-010: Require >= 1 inspected codebase_evidence entry per option with exact line-range overlap (tolerance 0).
-			evOK := false
-			for _, cite := range opt.CodebaseEvidence {
+		if hasEmptyOptID {
+			hasBlocker = true
+			optionAssessNotes = append(optionAssessNotes, "Rule 2 (option_selection): option_evaluation.options contains an empty option_id")
+		}
+
+		hasValidCodebaseEvidence := func(cites []string) bool {
+			for _, cite := range cites {
 				if pl, ok := parseLocationWithFacts(cite, facts, hasWorkspaceRoot); ok && !pl.isInline && evidenceMatchesParsedLocWithTolerance(evs, pl, 0) {
-					evOK = true
-					break
+					return true
 				}
 			}
+			return false
+		}
+
+		dedupedOptions := make([]types.OptionAssessment, 0, len(optionIDs))
+		for _, oid := range optionIDs {
+			group := grouped[oid]
+			var merged types.OptionAssessment
+			evOK := true
+			if len(group) == 1 {
+				merged = group[0]
+				merged.OptionID = oid
+				merged.Feasibility = strings.ToUpper(strings.TrimSpace(merged.Feasibility))
+				evOK = hasValidCodebaseEvidence(merged.CodebaseEvidence)
+			} else {
+				allExact := true
+				for i := 1; i < len(group); i++ {
+					if !optionAssessmentsExactEqual(group[i], group[0]) {
+						allExact = false
+						break
+					}
+				}
+				if allExact {
+					merged = group[0]
+					merged.OptionID = oid
+					merged.Feasibility = strings.ToUpper(strings.TrimSpace(merged.Feasibility))
+					evOK = hasValidCodebaseEvidence(merged.CodebaseEvidence)
+				} else {
+					hasBlocker = true
+					optionAssessNotes = append(optionAssessNotes, fmt.Sprintf("Rule 2 (option_selection): conflicting duplicate assessments for option_id %q", oid))
+					sortedGroup := append([]types.OptionAssessment(nil), group...)
+					sort.Slice(sortedGroup, func(i, j int) bool {
+						return compareOptionAssessmentsCanonical(sortedGroup[i], sortedGroup[j]) < 0
+					})
+					merged = sortedGroup[0]
+					merged.OptionID = oid
+					worstFeas := strings.ToUpper(strings.TrimSpace(sortedGroup[0].Feasibility))
+					var allDealbreakers [][]string
+					var allPros [][]string
+					var allCons [][]string
+					var allCites [][]string
+					for _, g := range sortedGroup {
+						gFeas := strings.ToUpper(strings.TrimSpace(g.Feasibility))
+						if optionFeasibilityRank(gFeas) > optionFeasibilityRank(worstFeas) {
+							worstFeas = gFeas
+						}
+						allDealbreakers = append(allDealbreakers, g.Dealbreakers)
+						allPros = append(allPros, g.Pros)
+						allCons = append(allCons, g.Cons)
+						allCites = append(allCites, g.CodebaseEvidence)
+						if !hasValidCodebaseEvidence(g.CodebaseEvidence) {
+							evOK = false
+						}
+					}
+					merged.Feasibility = worstFeas
+					merged.Dealbreakers = unionSortedStrings(allDealbreakers...)
+					merged.Pros = unionSortedStrings(allPros...)
+					merged.Cons = unionSortedStrings(allCons...)
+					merged.CodebaseEvidence = unionSortedStrings(allCites...)
+				}
+			}
+
+			if IsReservedOptionID(oid) {
+				hasBlocker = true
+				optionAssessNotes = append(optionAssessNotes, fmt.Sprintf("Rule 2 (option_selection): option_id %q is reserved and cannot be used as a candidate option", oid))
+			}
+			if len(roster) > 0 && !roster[oid] {
+				hasBlocker = true
+				optionAssessNotes = append(optionAssessNotes, fmt.Sprintf("Rule 2 (option_selection): assessed unknown option_id %q not in submitted roster", oid))
+			}
+			// F-010: Require >= 1 inspected codebase_evidence entry per option with exact line-range overlap (tolerance 0).
 			if !evOK {
 				hasBlocker = true
-				optionAssessNotes = append(optionAssessNotes, fmt.Sprintf("Rule 2 (option_selection): option %q lacks freshly inspected codebase_evidence", opt.OptionID))
+				optionAssessNotes = append(optionAssessNotes, fmt.Sprintf("Rule 2 (option_selection): option %q lacks freshly inspected codebase_evidence", oid))
 			}
+			dedupedOptions = append(dedupedOptions, merged)
 		}
+
+		oe.Options = dedupedOptions
+		assessed := make(map[string]*types.OptionAssessment, len(oe.Options))
+		for i := range oe.Options {
+			assessed[oe.Options[i].OptionID] = &oe.Options[i]
+		}
+
 		for _, id := range rosterIDs {
 			if _, ok := assessed[id]; !ok {
 				hasBlocker = true
@@ -802,7 +1039,7 @@ func evaluateOptionSelectionRound(
 		sort.Strings(optionAssessNotes)
 		notes = append(notes, optionAssessNotes...)
 
-		// Check if every assessed option is INFEASIBLE and count genuinely viable tie candidates (F-008, F-009).
+		// Check if every assessed option is INFEASIBLE over deduplicated options (F-008, F-009).
 		allInfeasible = len(oe.Options) > 0
 		for _, opt := range oe.Options {
 			if opt.Feasibility != "INFEASIBLE" {
@@ -819,42 +1056,47 @@ func evaluateOptionSelectionRound(
 		}
 	}
 
-	// Count genuinely viable candidates (in roster, non-reserved, non-INFEASIBLE, zero dealbreakers) for F-009.
+	// Count genuinely viable candidates over deduplicated options (in roster, non-reserved, non-INFEASIBLE, zero dealbreakers) for F-009.
 	viableCount := 0
 	if res.OptionEvaluation != nil {
-		seenViable := map[string]bool{}
 		for _, opt := range res.OptionEvaluation.Options {
-			if seenViable[opt.OptionID] || IsReservedOptionID(opt.OptionID) {
+			if IsReservedOptionID(opt.OptionID) {
 				continue
 			}
 			if len(roster) > 0 && !roster[opt.OptionID] {
 				continue
 			}
 			if opt.Feasibility != "INFEASIBLE" && len(opt.Dealbreakers) == 0 {
-				seenViable[opt.OptionID] = true
 				viableCount++
 			}
 		}
 	}
 
-	// Validate finding option_id ownership and evaluate shared + recommended-option blockers.
+	// Validate finding option_id ownership (preserving ALL conflicting OptionID owners)
+	// and evaluate shared + recommended-option blockers.
 	recID := ""
 	if res.OptionEvaluation != nil {
 		recID = res.OptionEvaluation.RecommendedOption
 	}
 	var optFindingNotes []string
 	for _, f := range res.Findings {
-		oid := strings.TrimSpace(f.OptionID)
-		if oid != "" && len(roster) > 0 && !roster[oid] {
-			hasBlocker = true
-			optFindingNotes = append(optFindingNotes, fmt.Sprintf("Rule 2 (option_selection): finding %s references unknown option_id %q", f.ID, oid))
+		key := strings.TrimSpace(f.ID)
+		owners := fEval.optionOwnersByID[key]
+		if len(owners) == 0 {
+			owners = []string{strings.TrimSpace(f.OptionID)}
 		}
-		if isBlockingSeverity(f.Severity) && isBlockingFindingStatus(f.Status) {
-			// Shared findings (OptionID == "") or findings on RecommendedOption block PASS;
-			// findings explicitly owned by a rejected option explain why it was rejected.
-			if oid == "" || (recID != "" && oid == recID) {
+		for _, oid := range owners {
+			if oid != "" && len(roster) > 0 && !roster[oid] {
 				hasBlocker = true
-				optFindingNotes = append(optFindingNotes, fmt.Sprintf("Rule 2 (option_selection): blocking %s finding %s (option_id=%q) affects recommendation", f.Severity, f.ID, oid))
+				optFindingNotes = append(optFindingNotes, fmt.Sprintf("Rule 2 (option_selection): finding %s references unknown option_id %q", f.ID, oid))
+			}
+			if isBlockingSeverity(f.Severity) && IsUnresolvedFindingStatus(f.Status) {
+				// Shared findings (OptionID == "") or findings on RecommendedOption block PASS;
+				// findings explicitly owned by a rejected option explain why it was rejected.
+				if oid == "" || (recID != "" && oid == recID) {
+					hasBlocker = true
+					optFindingNotes = append(optFindingNotes, fmt.Sprintf("Rule 2 (option_selection): blocking %s finding %s (option_id=%q) affects recommendation", f.Severity, f.ID, oid))
+				}
 			}
 		}
 	}
@@ -904,9 +1146,12 @@ func evaluateOptionSelectionRound(
 		verdict = types.VerdictFail
 	}
 	consumesRound := !in.TriageOnly
-	if in.TriageOnly && verdict == types.VerdictPass {
-		verdict = types.VerdictFail
-		notes = append(notes, "Triage-only alignment round: PASS is forbidden in triage_only mode; call formal verify_reverify (triage_only=false) to obtain PASS.")
+	if in.TriageOnly {
+		capped := ApplyTriageOnlyCap(verdict)
+		if capped != verdict {
+			verdict = capped
+			notes = append(notes, "Triage-only alignment round: PASS is forbidden in triage_only mode; call formal verify_reverify (triage_only=false) to obtain PASS.")
+		}
 	}
 	if consumesRound && !modelEarlyEscalate && in.SubstantiveRound >= maxRounds && verdict == types.VerdictFail {
 		verdict = types.VerdictEscalate

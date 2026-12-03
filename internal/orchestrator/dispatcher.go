@@ -81,6 +81,35 @@ func newRoundDispatcher(
 	}
 }
 
+func effectiveSubstantiveRound(nextSubstantive int, triageOnly bool) int {
+	if triageOnly {
+		return 0
+	}
+	return nextSubstantive
+}
+
+func applyReviewerPostRoundDowngrade(st *persistence.ReviewerState, substantiveRound, maxRounds int, note string) bool {
+	if st == nil {
+		return false
+	}
+	if st.LatestResult != nil {
+		if st.LatestResult.Verdict == "" {
+			st.LatestResult.Verdict = st.LatestVerdict
+		}
+		flipped := gate.ApplyPostRoundDowngrade(st.LatestResult, substantiveRound, maxRounds, note)
+		if flipped {
+			st.LatestVerdict = st.LatestResult.Verdict
+		}
+		return flipped
+	}
+	tmp := &types.RoundResult{Verdict: st.LatestVerdict}
+	if gate.ApplyPostRoundDowngrade(tmp, substantiveRound, maxRounds, "") {
+		st.LatestVerdict = tmp.Verdict
+		return true
+	}
+	return false
+}
+
 func (d *roundDispatcher) prepareReviewerOutcome(
 	r modelExecResult,
 	prevSt *persistence.ReviewerState,
@@ -150,21 +179,12 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 	anyConsumesFlip := false
 	if driftedArtifact != "" {
 		// F-020: Never allow findings closed against drifted mid-round artifact bytes to persist.
-		restoreUnresolvedPriorFindings(r.outcome.Eval.Result, r.priorFindings)
+		reason := fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash; restored unresolved prior findings", driftedArtifact)
 		if latestVerdict == types.VerdictPass || latestVerdict == types.VerdictNeedsHostEvidence {
-			downgraded := types.VerdictFail
-			if !opts.triageOnly && maxRounds > 0 && nextSubstantive >= maxRounds {
-				downgraded = types.VerdictEscalate
-			}
-			reason := fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash (mid-round edit or edit-then-revert); cannot PASS or cache assessment", driftedArtifact)
-			latestVerdict = downgraded
-			if r.outcome.Eval.Result != nil {
-				r.outcome.Eval.Result.Verdict = downgraded
-				r.outcome.Eval.Result.GateNotes = append(r.outcome.Eval.Result.GateNotes, reason)
-			}
+			reason = fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash (mid-round edit or edit-then-revert); cannot PASS or cache assessment", driftedArtifact)
+		}
+		if rollbackRejectedSnapshot(r.outcome.Eval.Result, &latestVerdict, r.priorFindings, effectiveSubstantiveRound(nextSubstantive, opts.triageOnly), maxRounds, reason) {
 			anyConsumesFlip = true
-		} else if r.outcome.Eval.Result != nil {
-			r.outcome.Eval.Result.GateNotes = append(r.outcome.Eval.Result.GateNotes, fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash; restored unresolved prior findings", driftedArtifact))
 		}
 	}
 
@@ -175,7 +195,11 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 	toolTimeHashes := map[string]string{}
 	conflictedPaths := map[string]bool{}
 	citedSet := map[string]bool{}
-	if r.outcome.Eval.Result != nil {
+	if r.outcome.CitedWorkspacePaths != nil {
+		for _, p := range r.outcome.CitedWorkspacePaths {
+			citedSet[p] = true
+		}
+	} else if r.outcome.Eval.Result != nil && len(r.outcome.Eval.Result.Stage1PlanChecks) > 0 {
 		for _, p := range gate.ExtractCitedWorkspacePaths(r.outcome.Eval.Result.Stage1PlanChecks, workspaceRoot) {
 			citedSet[p] = true
 		}
@@ -310,10 +334,7 @@ func (d *roundDispatcher) validatePostRoundCommitted(
 	checkoutDrifted := opts.gitCtx == nil || !opts.gitCtx.Available || !opts.gitCtx.InventoryComplete ||
 		!postGit.Available || !postGit.InventoryComplete || len(postGit.DirtyFiles) > 0 ||
 		postGit.HeadFullSHA == "" || postGit.HeadFullSHA != opts.gitCtx.HeadFullSHA
-	downgraded := types.VerdictFail
-	if !opts.triageOnly && maxRounds > 0 && nextSubstantive >= maxRounds {
-		downgraded = types.VerdictEscalate
-	}
+	effSubstantive := effectiveSubstantiveRound(nextSubstantive, opts.triageOnly)
 
 	for _, r := range results {
 		if r.err != nil {
@@ -349,7 +370,7 @@ func (d *roundDispatcher) validatePostRoundCommitted(
 			return true, false
 		}
 		if reason != "" {
-			if rollbackRejectedSnapshot(pr.latestResult, &pr.latestVerdict, r.priorFindings, reason, downgraded) {
+			if rollbackRejectedSnapshot(pr.latestResult, &pr.latestVerdict, r.priorFindings, effSubstantive, maxRounds, reason) {
 				consumesFlip = true
 			}
 			pr.evaluatedCodeRevHash = ""
@@ -399,10 +420,7 @@ func (d *roundDispatcher) validatePostRoundPreCommit(
 	for p := range opts.gitCtx.FileContentSHAs {
 		preDirtySet[p] = true
 	}
-	downgraded := types.VerdictFail
-	if !opts.triageOnly && maxRounds > 0 && nextSubstantive >= maxRounds {
-		downgraded = types.VerdictEscalate
-	}
+	effSubstantive := effectiveSubstantiveRound(nextSubstantive, opts.triageOnly)
 
 	for _, r := range results {
 		if r.err != nil {
@@ -521,7 +539,7 @@ func (d *roundDispatcher) validatePostRoundPreCommit(
 			return true, false
 		}
 		if reason != "" {
-			if rollbackRejectedSnapshot(pr.latestResult, &pr.latestVerdict, r.priorFindings, reason, downgraded) {
+			if rollbackRejectedSnapshot(pr.latestResult, &pr.latestVerdict, r.priorFindings, effSubstantive, maxRounds, reason) {
 				consumesFlip = true
 			}
 			pr.evaluatedCodeRevHash = ""
@@ -590,6 +608,12 @@ func (d *roundDispatcher) LaunchRound(
 	reviewersSnap := make(map[string]*persistence.ReviewerState, len(aliasesToRun))
 	for _, alias := range aliasesToRun {
 		reviewersSnap[alias] = sess.Reviewers[alias]
+	}
+	cachedLatestResults := make(map[string]*types.RoundResult, len(reviewerOrder))
+	for _, alias := range reviewerOrder {
+		if st := sess.Reviewers[alias]; st != nil && st.LatestResult != nil {
+			cachedLatestResults[alias] = st.LatestResult
+		}
 	}
 
 	go func() {
@@ -769,6 +793,21 @@ func (d *roundDispatcher) LaunchRound(
 			}
 		}
 
+		// Pre-capture multi-model synthesis path facts STRICTLY OUTSIDE per-audit locks and
+		// Store.UpdateTx so synthesis performs zero live FS I/O under locks.
+		var synthFacts gate.PathFactsView
+		if len(reviewerOrder) > 1 && !preValCancelled {
+			synthResults := make(map[string]*types.RoundResult, len(reviewerOrder))
+			for _, alias := range reviewerOrder {
+				if pr := prep[alias]; pr != nil && pr.latestResult != nil {
+					synthResults[alias] = pr.latestResult
+				} else if cached := cachedLatestResults[alias]; cached != nil {
+					synthResults[alias] = cached
+				}
+			}
+			synthFacts = gate.CaptureSynthPathFacts(sb.Root(), synthResults)
+		}
+
 		now := time.Now().UTC()
 
 		unlock := d.locks.Lock(auditID)
@@ -888,22 +927,12 @@ func (d *roundDispatcher) LaunchRound(
 					st.FailedVerifyCmds = updatedFailed
 					st.FailedVerifyCmdsTracked = true
 					if len(unclearedMid) > 0 {
-						if st.LatestResult != nil {
-							for _, bf := range unclearedMid {
-								st.LatestResult.GateNotes = append(st.LatestResult.GateNotes,
-									fmt.Sprintf("Rule 2: verifier command %q failed in a concurrent/late attempt and was not cleared this round", bf.CommandID))
+						effSub := effectiveSubstantiveRound(nextSubstantive, opts.triageOnly)
+						for _, bf := range unclearedMid {
+							note := fmt.Sprintf("Rule 2: verifier command %q failed in a concurrent/late attempt and was not cleared this round", bf.CommandID)
+							if applyReviewerPostRoundDowngrade(st, effSub, persisted.MaxRounds, note) {
+								anyConsumesRound = true
 							}
-						}
-						if st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence {
-							downgraded := types.VerdictFail
-							if !opts.triageOnly && persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
-								downgraded = types.VerdictEscalate
-							}
-							st.LatestVerdict = downgraded
-							if st.LatestResult != nil {
-								st.LatestResult.Verdict = downgraded
-							}
-							anyConsumesRound = true
 						}
 					}
 
@@ -918,6 +947,7 @@ func (d *roundDispatcher) LaunchRound(
 						ExecutedCmds:            cmdsForDigest,
 						HostCommandOutputs:      hostOutputs,
 						InspectedStagedDigests:  r.outcome.InspectedStagedDigests,
+						InspectedStagedPaths:    r.outcome.InspectedStagedPaths,
 						VerifiedStage1Citations: st.VerifiedStage1Citations,
 					})
 				}
@@ -945,28 +975,18 @@ func (d *roundDispatcher) LaunchRound(
 				st.FailedVerifyCmds = remaining
 				st.FailedVerifyCmdsTracked = true
 				if len(remaining) > 0 {
-					if st.LatestResult != nil {
-						for _, rem := range remaining {
-							st.LatestResult.GateNotes = append(st.LatestResult.GateNotes,
-								fmt.Sprintf("Rule 2: verifier command %q failed in a concurrent/late attempt and was not cleared this round", rem.CommandID))
+					effSub := effectiveSubstantiveRound(nextSubstantive, opts.triageOnly)
+					for _, rem := range remaining {
+						note := fmt.Sprintf("Rule 2: verifier command %q failed in a concurrent/late attempt and was not cleared this round", rem.CommandID)
+						if applyReviewerPostRoundDowngrade(st, effSub, persisted.MaxRounds, note) {
+							anyConsumesRound = true
 						}
-					}
-					if st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence {
-						downgraded := types.VerdictFail
-						if !opts.triageOnly && persisted.MaxRounds > 0 && nextSubstantive >= persisted.MaxRounds {
-							downgraded = types.VerdictEscalate
-						}
-						st.LatestVerdict = downgraded
-						if st.LatestResult != nil {
-							st.LatestResult.Verdict = downgraded
-						}
-						anyConsumesRound = true
 					}
 				}
 			}
 
 			prevSubstantive := persisted.SubstantiveRound
-			if singleFailedErr, singleFailed := synthesizeRoundResults(persisted, failedModels, sb.Root(), opts.triageOnly, anyConsumesRound); singleFailed {
+			if singleFailedErr, singleFailed := synthesizeRoundResults(persisted, failedModels, synthFacts, opts.triageOnly, anyConsumesRound); singleFailed {
 				persisted.Status = types.JobFailed
 				persisted.LastError = singleFailedErr
 				persisted.UpdatedAt = now

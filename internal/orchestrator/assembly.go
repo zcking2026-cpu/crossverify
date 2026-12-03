@@ -92,10 +92,6 @@ func approvalToSummary(ha *persistence.HumanApproval) *transport.ApprovalSummary
 	}
 }
 
-func isUnresolvedFindingStatus(st types.FindingStatus) bool {
-	return st == types.StatusOpen || st == types.StatusDisputed || st == types.StatusRegressed
-}
-
 func findingModuleGroup(loc string) string {
 	s := strings.TrimSpace(loc)
 	if s == "" {
@@ -162,7 +158,7 @@ func summarizeUnresolvedBlockers(report *types.RoundResult, multi *types.Synthes
 	rawGroups := map[string][]string{}
 	seenInGroup := map[string]map[string]bool{}
 	record := func(prefix string, f types.Finding) {
-		if !isUnresolvedFindingStatus(f.Status) {
+		if !gate.IsUnresolvedFindingStatus(f.Status) {
 			return
 		}
 		if f.Severity != types.SeverityCritical && f.Severity != types.SeverityHigh {
@@ -222,7 +218,7 @@ func buildCompactAuditSummary(resp *transport.AuditResponse) *transport.CompactA
 	summary := ""
 
 	addFinding := func(prefix string, f types.Finding) {
-		if !isUnresolvedFindingStatus(f.Status) {
+		if !gate.IsUnresolvedFindingStatus(f.Status) {
 			return
 		}
 		sev := strings.ToUpper(strings.TrimSpace(string(f.Severity)))
@@ -366,17 +362,20 @@ func buildAuditResponse(sess *persistence.Session) *transport.AuditResponse {
 
 // synthesizeRoundResults aggregates single- or multi-model outcomes onto persisted.
 // Returns (singleFailedErr, true) when a single-reviewer audit failed at the provider level.
-func synthesizeRoundResults(persisted *persistence.Session, failedModels map[string]string, workspaceRoot string, triageOnly, anyConsumesRound bool) (string, bool) {
+func synthesizeRoundResults(persisted *persistence.Session, failedModels map[string]string, facts gate.PathFactsView, triageOnly, anyConsumesRound bool) (string, bool) {
 	if len(persisted.ReviewerOrder) == 1 {
 		onlyAlias := persisted.ReviewerOrder[0]
 		if errMsg, failed := failedModels[onlyAlias]; failed {
 			return errMsg, true
 		}
 		st := persisted.Reviewers[onlyAlias]
-		if triageOnly && (st.LatestVerdict == types.VerdictPass || st.LatestVerdict == types.VerdictNeedsHostEvidence) {
-			st.LatestVerdict = types.VerdictFail
-			if st.LatestResult != nil {
-				st.LatestResult.Verdict = types.VerdictFail
+		if triageOnly {
+			capped := gate.ApplyTriageOnlyCap(st.LatestVerdict)
+			if capped != st.LatestVerdict {
+				st.LatestVerdict = capped
+				if st.LatestResult != nil {
+					st.LatestResult.Verdict = capped
+				}
 			}
 		}
 		persisted.LatestSingle = st.LatestResult
@@ -397,9 +396,9 @@ func synthesizeRoundResults(persisted *persistence.Session, failedModels map[str
 			usedModels[alias] = st.Model.Model
 		}
 	}
-	syn := gate.SynthesizeMultiModelForWorkspace(perModel, persisted.ReviewerOrder, failedModels, workspaceRoot, usedModels)
-	if triageOnly && (syn.AggregateVerdict == types.VerdictPass || syn.AggregateVerdict == types.VerdictNeedsHostEvidence) {
-		syn.AggregateVerdict = types.VerdictFail
+	syn := gate.SynthesizeMultiModelWithFacts(perModel, persisted.ReviewerOrder, failedModels, usedModels, facts)
+	if triageOnly {
+		syn.AggregateVerdict = gate.ApplyTriageOnlyCap(syn.AggregateVerdict)
 	}
 	persisted.LatestReport = &syn
 	persisted.LatestSingle = nil

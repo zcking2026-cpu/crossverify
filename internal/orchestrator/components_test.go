@@ -891,3 +891,127 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkstream3GateWiringBackfillMaxRoundsAndStagedDigestConsistency(t *testing.T) {
+	// 1. backfillLateWorker respects MaxRounds when invalidating completed PASS at maxRounds -> ESCALATE.
+	now := time.Now().UTC()
+	sessAtMax := &persistence.Session{
+		AuditID:          "aud_late_max",
+		Status:           types.JobCompleted,
+		AuditType:        types.AuditCodeDelivery,
+		SubstantiveRound: 3,
+		MaxRounds:        3,
+		LatestVerdict:    types.VerdictPass,
+		ReviewerOrder:    []string{"m1"},
+		LatestSingle:     &types.RoundResult{Verdict: types.VerdictPass},
+		Reviewers: map[string]*persistence.ReviewerState{
+			"m1": {
+				LatestVerdict: types.VerdictPass,
+				LatestResult:  &types.RoundResult{Verdict: types.VerdictPass},
+			},
+		},
+	}
+	lateResults := []modelExecResult{{
+		alias: "m1",
+		outcome: engine.RoundOutcome{
+			ExecutedCmds: []types.ExecutedCommandResult{{
+				CommandID: "test", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 1,
+			}},
+		},
+	}}
+	if !backfillLateWorker(sessAtMax, lateResults, types.RoundTelemetry{}, "att_late", now) {
+		t.Fatalf("expected backfillLateWorker to return true on late failure")
+	}
+	if sessAtMax.LatestVerdict != types.VerdictEscalate || sessAtMax.LatestSingle.Verdict != types.VerdictEscalate {
+		t.Fatalf("backfillLateWorker at SubstantiveRound == MaxRounds must escalate to ESCALATE, got session=%q single=%q",
+			sessAtMax.LatestVerdict, sessAtMax.LatestSingle.Verdict)
+	}
+
+	// 2. Dispatcher persists InspectedStagedPaths into EvaluatedEvidenceDigest matching Eval.EvidenceDigest.
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Hello() {}\n"})
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	locks := session.NewKeyedMutex()
+	jobs := newJobManager()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			res := &types.RoundResult{
+				Verdict:            types.VerdictPass,
+				DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			}
+			evalIn := gate.EvalInput{
+				AuditType:            types.AuditCodeDelivery,
+				WorkspaceRoot:        ws,
+				SubstantiveRound:     1,
+				MaxRounds:            3,
+				InspectedEvidence:    []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: "sha-app"}},
+				InspectedStagedPaths: []string{"app.go"},
+				HostCommandOutputs:   []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+				Result:               res,
+			}
+			evalOut := gate.EvaluateRound(evalIn)
+			return engine.RoundOutcome{
+				Eval:                 evalOut,
+				UsedModel:            req.Target,
+				InspectedEvidence:    evalIn.InspectedEvidence,
+				InspectedStagedPaths: evalIn.InspectedStagedPaths,
+				CitedWorkspacePaths:  []string{"app.go"},
+			}, nil
+		},
+	})
+	cfg := testConfig()
+	d := newRoundDispatcher(cfg, store, reg, locks, jobs, nil)
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	gitCtx := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+	sess := &persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		AuditID:       "aud_staged_path_digest",
+		Status:        types.JobRunning,
+		OwnerPID:      os.Getpid(),
+		HostFamily:    "google",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		WorkspacePath: ws,
+		MaxRounds:     3,
+		ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_1", StartedAt: now},
+		ReviewerOrder: []string{"claude-opus"},
+		Reviewers:     map[string]*persistence.ReviewerState{"claude-opus": {Model: cfg.Models[0]}},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := store.Save(sess); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	job := d.LaunchRound(sess, sb, sess.ReviewerOrder, "sys", func(string, *persistence.ReviewerState, []types.Finding, []types.ExecutedCommandResult) string {
+		return "user"
+	}, []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}}, nil, false, false, "", nil, roundLaunchOptions{
+		maxTurns:     5,
+		gitCtx:       &gitCtx,
+		attemptID:    "att_1",
+		attemptStart: now,
+	})
+	<-job.done
+	loaded, err := store.Load("aud_staged_path_digest")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	wantDigest := gate.ComputeEvidenceDigest(gate.EvidenceDigestInput{
+		InspectedEvidence:       []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: "sha-app"}},
+		HostCommandOutputs:      []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		InspectedStagedPaths:    []string{"app.go"},
+		VerifiedStage1Citations: loaded.Reviewers["claude-opus"].VerifiedStage1Citations,
+	})
+	if loaded.Reviewers["claude-opus"].EvaluatedEvidenceDigest != wantDigest {
+		t.Fatalf("EvaluatedEvidenceDigest lost InspectedStagedPaths: got %q, want %q",
+			loaded.Reviewers["claude-opus"].EvaluatedEvidenceDigest, wantDigest)
+	}
+}

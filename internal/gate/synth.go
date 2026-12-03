@@ -39,8 +39,8 @@ func ComputeMultiModelEvidenceDigest(provenances map[string]ReviewerProvenance) 
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func parseLocationRange(loc, workspaceRoot string) parsedLoc {
-	pl, ok := parseLocation(loc, workspaceRoot)
+func parseLocationRangeWithFacts(loc string, facts PathFactsView, hasWorkspaceRoot bool) parsedLoc {
+	pl, ok := parseLocationWithFacts(loc, facts, hasWorkspaceRoot)
 	if !ok {
 		return parsedLoc{file: strings.ToLower(strings.TrimSpace(loc))}
 	}
@@ -51,24 +51,7 @@ func locationsOverlap(a, b parsedLoc) bool {
 	if a.file == "" || b.file == "" || a.file != b.file {
 		return false
 	}
-	if a.startLine == 0 || b.startLine == 0 {
-		return true
-	}
-	const tolerance = 5
-	return a.startLine-tolerance <= b.endLine && b.startLine-tolerance <= a.endLine
-}
-
-func severityRank(s types.Severity) int {
-	switch s {
-	case types.SeverityCritical:
-		return 4
-	case types.SeverityHigh:
-		return 3
-	case types.SeverityMedium:
-		return 2
-	default:
-		return 1
-	}
+	return rangesOverlap(a.startLine, a.endLine, b.startLine, b.endLine, 5)
 }
 
 func namespaceFindingID(alias, id string) string {
@@ -85,9 +68,21 @@ func SynthesizeMultiModel(perModel map[string]*types.RoundResult, modelOrder []s
 	return SynthesizeMultiModelForWorkspace(perModel, modelOrder, failedModels, "", nil)
 }
 
-// SynthesizeMultiModelForWorkspace adds canonical workspace-root location normalization,
-// effective-model deduplication after failover, and option_selection recommendation consensus.
+// SynthesizeMultiModelForWorkspace pre-captures workspace path facts and delegates to
+// the pure SynthesizeMultiModelWithFacts decision synthesizer.
 func SynthesizeMultiModelForWorkspace(perModel map[string]*types.RoundResult, modelOrder []string, failedModels map[string]string, workspaceRoot string, usedModels map[string]string) types.SynthesizedReport {
+	facts := CaptureSynthPathFacts(workspaceRoot, perModel)
+	return SynthesizeMultiModelWithFacts(perModel, modelOrder, failedModels, usedModels, facts)
+}
+
+// SynthesizeMultiModelWithFacts performs pure, deterministic multi-model correlation using
+// pre-captured PathFactsView (zero live filesystem I/O) without mutating or aliasing caller inputs.
+func SynthesizeMultiModelWithFacts(perModel map[string]*types.RoundResult, modelOrder []string, failedModels map[string]string, usedModels map[string]string, facts PathFactsView) types.SynthesizedReport {
+	hasWorkspaceRoot := factsHasWorkspaceRoot(facts)
+	if facts == nil {
+		facts = emptyPathFactsView{hasWorkspaceRoot: false}
+	}
+
 	order := modelOrder
 	if len(order) == 0 {
 		for k := range perModel {
@@ -129,8 +124,54 @@ func SynthesizeMultiModelForWorkspace(perModel map[string]*types.RoundResult, mo
 		finding        types.Finding
 		loc            parsedLoc
 	}
+	compareTaggedFindings := func(a, b taggedFinding) int {
+		if a.loc.isInline != b.loc.isInline {
+			if !a.loc.isInline && b.loc.isInline {
+				return -1
+			}
+			return 1
+		}
+		if c := compareStrings(a.loc.file, b.loc.file); c != 0 {
+			return c
+		}
+		if a.loc.startLine != b.loc.startLine {
+			if a.loc.startLine < b.loc.startLine {
+				return -1
+			}
+			return 1
+		}
+		if a.loc.endLine != b.loc.endLine {
+			if a.loc.endLine < b.loc.endLine {
+				return -1
+			}
+			return 1
+		}
+		if c := compareStrings(a.finding.Location, b.finding.Location); c != 0 {
+			return c
+		}
+		if a.finding.Stage != b.finding.Stage {
+			if a.finding.Stage < b.finding.Stage {
+				return -1
+			}
+			return 1
+		}
+		if sa, sb := severityRank(a.finding.Severity), severityRank(b.finding.Severity); sa != sb {
+			if sa > sb {
+				return -1
+			}
+			return 1
+		}
+		if c := compareStrings(a.finding.ID, b.finding.ID); c != 0 {
+			return c
+		}
+		if c := compareStrings(a.finding.Summary, b.finding.Summary); c != 0 {
+			return c
+		}
+		return compareFindingsCanonical(a.finding, b.finding)
+	}
+
 	var all []taggedFinding
-	reqCmdSeen := map[string]bool{}
+	reqCmdBest := map[string]string{}
 	seenEffective := map[string]string{} // effectiveModel -> first alias
 	duplicateEffective := false
 
@@ -154,28 +195,45 @@ func SynthesizeMultiModelForWorkspace(perModel map[string]*types.RoundResult, mo
 			seenEffective[eff] = alias
 		}
 
-		// Copy findings with namespaced IDs for unambiguous multi-model attribution.
-		cp := *res
-		cp.Findings = make([]types.Finding, len(res.Findings))
-		for i, f := range res.Findings {
+		// Deep-copy per-model result and canonically sort per-model findings BEFORE clustering.
+		cp := cloneRoundResult(res)
+		modelTagged := make([]taggedFinding, len(cp.Findings))
+		for i, f := range cp.Findings {
 			f.ID = namespaceFindingID(alias, f.ID)
-			cp.Findings[i] = f
-			all = append(all, taggedFinding{
+			modelTagged[i] = taggedFinding{
 				model:          alias,
 				effectiveModel: eff,
 				finding:        f,
-				loc:            parseLocationRange(f.Location, workspaceRoot),
-			})
-		}
-		report.PerModelVerdicts[alias] = cp.Verdict
-		report.PerModelResults[alias] = &cp
-		for _, cmd := range cp.Stage2CodeAndTests.RequestedHostCommands {
-			nc := normalizeCmd(cmd)
-			if nc != "" && !reqCmdSeen[nc] {
-				reqCmdSeen[nc] = true
-				report.AllRequestedHostCmds = append(report.AllRequestedHostCmds, cmd)
+				loc:            parseLocationRangeWithFacts(f.Location, facts, hasWorkspaceRoot),
 			}
 		}
+		sort.Slice(modelTagged, func(i, j int) bool {
+			return compareTaggedFindings(modelTagged[i], modelTagged[j]) < 0
+		})
+		for i, tf := range modelTagged {
+			cp.Findings[i] = tf.finding
+		}
+		all = append(all, modelTagged...)
+
+		report.PerModelVerdicts[alias] = cp.Verdict
+		report.PerModelResults[alias] = cp
+		for _, cmd := range cp.Stage2CodeAndTests.RequestedHostCommands {
+			nc := normalizeCmd(cmd)
+			if nc == "" {
+				continue
+			}
+			trimmed := strings.TrimSpace(cmd)
+			if cur, exists := reqCmdBest[nc]; !exists || trimmed < cur {
+				reqCmdBest[nc] = trimmed
+			}
+		}
+	}
+	if len(reqCmdBest) > 0 {
+		report.AllRequestedHostCmds = make([]string, 0, len(reqCmdBest))
+		for _, rep := range reqCmdBest {
+			report.AllRequestedHostCmds = append(report.AllRequestedHostCmds, rep)
+		}
+		sort.Strings(report.AllRequestedHostCmds)
 	}
 
 	// Deterministic clustering of overlapping findings across >=2 distinct effective models.

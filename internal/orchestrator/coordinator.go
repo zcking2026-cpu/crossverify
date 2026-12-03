@@ -321,73 +321,25 @@ func recoverFailedVerifyCmds(sess *persistence.Session, alias string, st *persis
 }
 
 func updateFailedVerifyCmds(prior, observed []types.ExecutedCommandResult, hostOutputs []types.HostCommandOutput, trusted map[string]types.VerifyCommand) []types.ExecutedCommandResult {
-	out := append([]types.ExecutedCommandResult{}, prior...)
-	for _, cr := range observed {
-		if isFailedCmdResult(cr) {
-			found := false
-			for i, ex := range out {
-				if sameCmdIdentity(ex, cr) {
-					out[i] = cr
-					found = true
-					break
-				}
-			}
-			if !found {
-				out = append(out, cr)
-			}
-		} else if cr.Status == "executed" && cr.ExitCode == 0 {
-			kept := out[:0]
-			for _, ex := range out {
-				if slices.Equal(ex.Command, cr.Command) {
-					if ex.CommandID == cr.CommandID {
-						continue
-					}
-					// F-013: When original CommandID is no longer trusted with identical argv,
-					// a newly trusted replacement command ID passing with identical argv clears the obligation.
-					origStillTrusted := false
-					if tc, ok := trusted[ex.CommandID]; ok && slices.Equal(tc.Cmd, ex.Command) {
-						origStillTrusted = true
-					}
-					if !origStillTrusted && len(ex.Command) > 0 {
-						if repl, ok := trusted[cr.CommandID]; ok && slices.Equal(repl.Cmd, ex.Command) {
-							continue
-						}
-					}
-				}
-				kept = append(kept, ex)
-			}
-			out = kept
+	out, _ := gate.ReconcileFailedVerifyCommandsWithTrust(prior, observed, hostOutputs, trusted)
+	for idx, cr := range observed {
+		if !isFailedCmdResult(cr) {
+			continue
 		}
-	}
-	// Also clear obligations whose trust changed/was removed when an unambiguous exact-argv passing host output cleared them.
-	if len(hostOutputs) > 0 && len(out) > 0 {
-		var passingHostOutputs []types.HostCommandOutput
-		for _, ho := range hostOutputs {
-			if ho.ExitCode == 0 {
-				passingHostOutputs = append(passingHostOutputs, ho)
+		if _, clearedLater := gate.ReconcileFailedVerifyCommandsWithTrust([]types.ExecutedCommandResult{cr}, observed[idx+1:], nil, trusted); clearedLater {
+			continue
+		}
+		found := false
+		for i, ex := range out {
+			if sameCmdIdentity(ex, cr) {
+				out[i] = cr
+				found = true
+				break
 			}
 		}
-		kept := out[:0]
-		for _, ex := range out {
-			stillTrusted := false
-			if tc, ok := trusted[ex.CommandID]; ok && slices.Equal(tc.Cmd, ex.Command) {
-				stillTrusted = true
-			}
-			if !stillTrusted && len(ex.Command) > 0 {
-				matched := false
-				for _, ho := range passingHostOutputs {
-					if gate.HostCommandMatchesArgv(ho, ex.Command) {
-						matched = true
-						break
-					}
-				}
-				if matched {
-					continue
-				}
-			}
-			kept = append(kept, ex)
+		if !found {
+			out = append(out, cr)
 		}
-		out = kept
 	}
 	if out == nil {
 		out = []types.ExecutedCommandResult{}

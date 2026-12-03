@@ -3,12 +3,12 @@ package gate
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"strconv"
+	"sort"
 	"strings"
 
 	"crossverify/internal/pathutil"
+	"crossverify/internal/types"
 )
 
 // PathFactsView provides pure, immutable, pre-captured workspace path resolution
@@ -16,6 +16,20 @@ import (
 type PathFactsView interface {
 	ResolveWorkspacePath(raw string, stripPunctuation bool) (rel string, missing bool, ok bool)
 	IsRegularNonExecDoc(rel string) bool
+}
+
+type workspaceRootAwareFacts interface {
+	HasWorkspaceRoot() bool
+}
+
+func factsHasWorkspaceRoot(facts PathFactsView) bool {
+	if facts == nil {
+		return false
+	}
+	if aware, ok := facts.(workspaceRootAwareFacts); ok {
+		return aware.HasWorkspaceRoot()
+	}
+	return true
 }
 
 type resolvedPathFact struct {
@@ -27,9 +41,26 @@ type resolvedPathFact struct {
 // CapturedPathFacts is an immutable snapshot of all workspace path resolutions and
 // doc-mode file stat checks captured before DecisionEngine.Evaluate executes.
 type CapturedPathFacts struct {
+	wsRoot             string
 	hasWorkspaceRoot   bool
 	paths              map[bool]map[string]resolvedPathFact
 	regularNonExecDocs map[string]bool
+}
+
+func newCapturedPathFacts(wsRoot string) *CapturedPathFacts {
+	return &CapturedPathFacts{
+		wsRoot:           wsRoot,
+		hasWorkspaceRoot: strings.TrimSpace(wsRoot) != "",
+		paths: map[bool]map[string]resolvedPathFact{
+			false: {},
+			true:  {},
+		},
+		regularNonExecDocs: map[string]bool{},
+	}
+}
+
+func (c *CapturedPathFacts) HasWorkspaceRoot() bool {
+	return c != nil && c.hasWorkspaceRoot
 }
 
 func (c *CapturedPathFacts) ResolveWorkspacePath(raw string, stripPunctuation bool) (rel string, missing bool, ok bool) {
@@ -57,8 +88,103 @@ func (c *CapturedPathFacts) IsRegularNonExecDoc(rel string) bool {
 	return c.regularNonExecDocs[filepath.ToSlash(rel)]
 }
 
+func (c *CapturedPathFacts) captureDocStat(rel string) {
+	if !c.hasWorkspaceRoot || rel == "" {
+		return
+	}
+	relSlash := filepath.ToSlash(rel)
+	if _, seen := c.regularNonExecDocs[relSlash]; seen {
+		return
+	}
+	full := filepath.Join(c.wsRoot, filepath.FromSlash(relSlash))
+	if info, err := os.Lstat(full); err == nil {
+		c.regularNonExecDocs[relSlash] = info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode()&0o111 == 0)
+	} else {
+		c.regularNonExecDocs[relSlash] = false
+	}
+}
+
+func (c *CapturedPathFacts) captureRaw(raw string) {
+	for _, strip := range []bool{false, true} {
+		if _, seen := c.paths[strip][raw]; !seen {
+			rel, missing, ok := canonicalizeWorkspacePath(raw, c.wsRoot, strip)
+			c.paths[strip][raw] = resolvedPathFact{rel: rel, missing: missing, ok: ok}
+			if ok && !missing && isDocFileExt(rel) {
+				c.captureDocStat(rel)
+			}
+		}
+	}
+}
+
+func (c *CapturedPathFacts) captureEvidencePath(evPath string) {
+	c.captureRaw(evPath)
+	if rel, ok := normalizeCanonicalRelPath(evPath); ok && isDocFileExt(rel) {
+		c.captureDocStat(rel)
+	}
+}
+
+func (c *CapturedPathFacts) captureLocation(loc string) {
+	trimmed := strings.TrimSpace(loc)
+	trimmedUnq := strings.Trim(trimmed, "`\"'")
+	if trimmedUnq == "" {
+		return
+	}
+	low := strings.ToLower(trimmedUnq)
+	if strings.HasPrefix(low, "inline:") || low == "inline" {
+		return
+	}
+	c.captureRaw(loc)
+	if trimmed != loc {
+		c.captureRaw(trimmed)
+	}
+	if c.hasWorkspaceRoot {
+		rawCand := stripMatchingOuterQuotes(loc)
+		rawPath, _, _, rawValid := splitLocationLineSuffix(rawCand)
+		if !rawValid {
+			c.captureRaw(rawCand)
+		} else if rawPath != "" {
+			c.captureRaw(rawPath)
+		}
+	}
+	if pathPart, _, _, valid := splitLocationLineSuffix(trimmedUnq); valid {
+		c.captureRaw(pathPart)
+	}
+}
+
+func (c *CapturedPathFacts) captureProseEvidence(evidence string) {
+	if strings.TrimSpace(evidence) == "" {
+		return
+	}
+	c.captureLocation(evidence)
+	matches := stage1LocCiteRe.FindAllStringIndex(evidence, -1)
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		if start >= 3 && evidence[start-3:start] == "://" {
+			continue
+		}
+		tok := evidence[start:end]
+		pathPart, _, _, suffixValid := splitLocationLineSuffix(tok)
+		if !suffixValid {
+			c.captureRaw(tok)
+			continue
+		}
+		c.captureRaw(pathPart)
+		c.captureLocation(tok)
+	}
+	for _, rawTok := range splitStage1Fields(evidence) {
+		tok := strings.TrimRight(rawTok, ".:")
+		if tok != "" {
+			c.captureRaw(tok)
+		}
+	}
+}
+
 type emptyPathFactsView struct {
 	hasWorkspaceRoot bool
+}
+
+func (e emptyPathFactsView) HasWorkspaceRoot() bool {
+	return e.hasWorkspaceRoot
 }
 
 func (e emptyPathFactsView) ResolveWorkspacePath(raw string, stripPunctuation bool) (rel string, missing bool, ok bool) {
@@ -86,6 +212,10 @@ type livePathFactsView struct {
 	workspaceRoot string
 }
 
+func (l livePathFactsView) HasWorkspaceRoot() bool {
+	return strings.TrimSpace(l.workspaceRoot) != ""
+}
+
 func (l livePathFactsView) ResolveWorkspacePath(raw string, stripPunctuation bool) (rel string, missing bool, ok bool) {
 	return canonicalizeWorkspacePath(raw, l.workspaceRoot, stripPunctuation)
 }
@@ -109,170 +239,58 @@ func (l livePathFactsView) IsRegularNonExecDoc(rel string) bool {
 // and stripPunctuation=true) and os.Lstat regular non-exec doc checks from EvalInput before
 // DecisionEngine.Evaluate executes.
 func CapturePathFacts(in EvalInput) *CapturedPathFacts {
-	wsRoot := in.WorkspaceRoot
-	hasRoot := strings.TrimSpace(wsRoot) != ""
-	facts := &CapturedPathFacts{
-		hasWorkspaceRoot: hasRoot,
-		paths: map[bool]map[string]resolvedPathFact{
-			false: {},
-			true:  {},
-		},
-		regularNonExecDocs: map[string]bool{},
-	}
-
-	captureDocStat := func(rel string) {
-		if !hasRoot || rel == "" {
-			return
-		}
-		relSlash := filepath.ToSlash(rel)
-		if _, seen := facts.regularNonExecDocs[relSlash]; seen {
-			return
-		}
-		full := filepath.Join(wsRoot, filepath.FromSlash(relSlash))
-		if info, err := os.Lstat(full); err == nil {
-			facts.regularNonExecDocs[relSlash] = info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode()&0o111 == 0)
-		} else {
-			facts.regularNonExecDocs[relSlash] = false
-		}
-	}
-
-	captureRaw := func(raw string) {
-		for _, strip := range []bool{false, true} {
-			if _, seen := facts.paths[strip][raw]; !seen {
-				rel, missing, ok := canonicalizeWorkspacePath(raw, wsRoot, strip)
-				facts.paths[strip][raw] = resolvedPathFact{rel: rel, missing: missing, ok: ok}
-				if ok && !missing && isDocFileExt(rel) {
-					captureDocStat(rel)
-				}
-			}
-		}
-	}
-
-	captureEvidencePath := func(evPath string) {
-		captureRaw(evPath)
-		if rel, ok := normalizeCanonicalRelPath(evPath); ok && isDocFileExt(rel) {
-			captureDocStat(rel)
-		}
-	}
-
-	captureLocation := func(loc string) {
-		trimmed := strings.TrimSpace(loc)
-		trimmedUnq := strings.Trim(trimmed, "`\"'")
-		if trimmedUnq == "" {
-			return
-		}
-		low := strings.ToLower(trimmedUnq)
-		if strings.HasPrefix(low, "inline:") || low == "inline" {
-			return
-		}
-		captureRaw(loc)
-		if trimmed != loc {
-			captureRaw(trimmed)
-		}
-		if hasRoot {
-			rawCand := loc
-			if len(rawCand) >= 2 && ((rawCand[0] == '`' && rawCand[len(rawCand)-1] == '`') ||
-				(rawCand[0] == '"' && rawCand[len(rawCand)-1] == '"') ||
-				(rawCand[0] == '\'' && rawCand[len(rawCand)-1] == '\'')) {
-				rawCand = rawCand[1 : len(rawCand)-1]
-			}
-			rawPath, _, _, rawValid := splitLocationLineSuffix(rawCand)
-			if !rawValid {
-				captureRaw(rawCand)
-			} else if rawPath != "" {
-				captureRaw(rawPath)
-			}
-		}
-		if pathPart, _, _, valid := splitLocationLineSuffix(trimmedUnq); valid {
-			captureRaw(pathPart)
-		}
-	}
-
-	captureProseEvidence := func(evidence string) {
-		if strings.TrimSpace(evidence) == "" {
-			return
-		}
-		captureLocation(evidence)
-		matches := stage1LocCiteRe.FindAllStringIndex(evidence, -1)
-		for _, m := range matches {
-			start, end := m[0], m[1]
-			if start >= 3 && evidence[start-3:start] == "://" {
-				continue
-			}
-			tok := evidence[start:end]
-			pathPart, _, _, suffixValid := splitLocationLineSuffix(tok)
-			if !suffixValid {
-				captureRaw(tok)
-				continue
-			}
-			captureRaw(pathPart)
-			captureLocation(tok)
-		}
-		fields := strings.FieldsFunc(evidence, func(r rune) bool {
-			switch r {
-			case ' ', '\t', '\n', '\r', ',', ';', '(', ')', '[', ']', '{', '}', '`', '"', '\'':
-				return true
-			}
-			return false
-		})
-		for _, rawTok := range fields {
-			tok := strings.TrimRight(rawTok, ".:")
-			if tok != "" {
-				captureRaw(tok)
-			}
-		}
-	}
+	facts := newCapturedPathFacts(in.WorkspaceRoot)
 
 	for _, p := range in.FilesInspectedThisRound {
-		captureEvidencePath(p)
+		facts.captureEvidencePath(p)
 	}
 	for _, ev := range in.InspectedEvidence {
-		captureEvidencePath(ev.Path)
+		facts.captureEvidencePath(ev.Path)
 	}
 	for _, rp := range in.RequiredInspectPaths {
-		captureRaw(rp)
+		facts.captureRaw(rp)
 	}
 	for _, up := range in.PriorUnchangedPaths {
-		captureEvidencePath(up)
+		facts.captureEvidencePath(up)
 	}
 	for _, vc := range in.PriorVerifiedStage1 {
-		captureEvidencePath(vc.Path)
+		facts.captureEvidencePath(vc.Path)
 	}
 	for _, cp := range in.WorkspaceChangedFiles {
-		captureEvidencePath(cp)
+		facts.captureEvidencePath(cp)
 	}
 	for _, np := range in.WorkspaceNonDocModePaths {
-		captureEvidencePath(np)
+		facts.captureEvidencePath(np)
 	}
 	for _, fp := range in.FilteredStagedFiles {
-		captureEvidencePath(fp)
+		facts.captureEvidencePath(fp)
 	}
 	for _, sp := range in.InspectedStagedPaths {
-		captureEvidencePath(sp)
+		facts.captureEvidencePath(sp)
 	}
 	for _, sd := range in.InspectedStagedDigests {
-		captureEvidencePath(sd.Path)
+		facts.captureEvidencePath(sd.Path)
 	}
 	for _, f := range in.PriorFindings {
-		captureLocation(f.Location)
+		facts.captureLocation(f.Location)
 	}
 	for _, s1 := range in.PriorStage1Checks {
-		captureProseEvidence(s1.Evidence)
+		facts.captureProseEvidence(s1.Evidence)
 	}
 	if in.Result != nil {
 		for _, inv := range in.Result.DerivedInvariants {
-			captureProseEvidence(inv.SourceRef)
+			facts.captureProseEvidence(inv.SourceRef)
 		}
 		for _, s1 := range in.Result.Stage1PlanChecks {
-			captureProseEvidence(s1.Evidence)
+			facts.captureProseEvidence(s1.Evidence)
 		}
 		for _, f := range in.Result.Findings {
-			captureLocation(f.Location)
+			facts.captureLocation(f.Location)
 		}
 		if in.Result.OptionEvaluation != nil {
 			for _, opt := range in.Result.OptionEvaluation.Options {
 				for _, cite := range opt.CodebaseEvidence {
-					captureLocation(cite)
+					facts.captureLocation(cite)
 				}
 			}
 		}
@@ -281,11 +299,29 @@ func CapturePathFacts(in EvalInput) *CapturedPathFacts {
 	return facts
 }
 
-var (
-	anchorLineRe    = regexp.MustCompile(`(?i)#L(\d+)(?:-L?(\d+))?$`)
-	colonLineRe     = regexp.MustCompile(`:(\d+)(?:-(\d+)|:(\d+))?$`)
-	stage1LocCiteRe = regexp.MustCompile(`(?:[A-Za-z0-9_.@+-]+[/\\])*[A-Za-z0-9_.@+-]+(?:\.[A-Za-z0-9_+-]+)?(?::\d+(?:-\d+|:\d+)?|#[Ll]\d+(?:-[Ll]?\d+)?)`)
-)
+// CaptureSynthPathFacts pre-captures all workspace path resolutions needed by
+// SynthesizeMultiModelWithFacts so multi-model synthesis executes zero live FS I/O.
+func CaptureSynthPathFacts(workspaceRoot string, results map[string]*types.RoundResult) *CapturedPathFacts {
+	facts := newCapturedPathFacts(workspaceRoot)
+	if len(results) == 0 {
+		return facts
+	}
+	aliases := make([]string, 0, len(results))
+	for k := range results {
+		aliases = append(aliases, k)
+	}
+	sort.Strings(aliases)
+	for _, alias := range aliases {
+		res := results[alias]
+		if res == nil {
+			continue
+		}
+		for _, f := range res.Findings {
+			facts.captureLocation(f.Location)
+		}
+	}
+	return facts
+}
 
 // canonicalizeWorkspacePath delegates to the single shared pathutil.ResolveWorkspacePath
 // containment and canonical identity implementation used by both sandbox and gate (F-009).
@@ -297,87 +333,45 @@ func canonicalizeWorkspacePath(rawPath, workspaceRoot string, stripModelPunct bo
 	return rel, missing, true
 }
 
-// splitLocationLineSuffix extracts optional #L<start>[-L<end>] or :<start>[-<end>] line bounds.
-// F-006: Returns valid=false when a numeric line suffix is present but invalid (line <= 0 or integer overflow),
-// preventing malformed citations like app.go:0 or app.go:99999999999999999999 from degrading to file-level matches.
-func splitLocationLineSuffix(raw string) (pathPart string, startLine, endLine int, valid bool) {
-	pathPart = raw
-	parseBounds := func(startRaw, endRaw string, hasEnd bool) (int, int, bool) {
-		s, err1 := strconv.Atoi(startRaw)
-		if err1 != nil || s < 1 {
-			return 0, 0, false
-		}
-		e := s
-		if hasEnd {
-			parsedEnd, err2 := strconv.Atoi(endRaw)
-			if err2 != nil || parsedEnd < 1 {
-				return 0, 0, false
-			}
-			e = parsedEnd
-		}
-		if s > e {
-			s, e = e, s
-		}
-		return s, e, true
-	}
-	if m := anchorLineRe.FindStringSubmatchIndex(pathPart); m != nil {
-		hasEnd := m[4] >= 0 && m[5] >= 0
-		endRaw := ""
-		if hasEnd {
-			endRaw = pathPart[m[4]:m[5]]
-		}
-		s, e, ok := parseBounds(pathPart[m[2]:m[3]], endRaw, hasEnd)
-		if !ok {
-			return "", 0, 0, false
-		}
-		return pathPart[:m[0]], s, e, true
-	} else if m := colonLineRe.FindStringSubmatchIndex(pathPart); m != nil && m[0] > 1 {
-		hasEnd := m[4] >= 0 && m[5] >= 0
-		endRaw := ""
-		if hasEnd {
-			endRaw = pathPart[m[4]:m[5]]
-		}
-		s, e, ok := parseBounds(pathPart[m[2]:m[3]], endRaw, hasEnd)
-		if !ok {
-			return "", 0, 0, false
-		}
-		return pathPart[:m[0]], s, e, true
-	}
-	return pathPart, 0, 0, true
-}
-
-// normalizeCanonicalRelPath performs pure lexical normalization on an already tool-canonicalized
-// workspace-relative path WITHOUT re-calling filepath.EvalSymlinks or stripping valid boundary whitespace (F-014).
-func normalizeCanonicalRelPath(rawPath string) (string, bool) {
-	if rawPath == "" {
-		return "", false
-	}
-	native := filepath.FromSlash(rawPath)
-	if filepath.IsAbs(native) {
-		return "", false
-	}
-	p := filepath.ToSlash(filepath.Clean(native))
-	p = strings.TrimPrefix(p, "./")
-	if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") || (len(p) >= 2 && p[1] == ':') {
-		return "", false
-	}
-	return p, true
-}
-
-func normalizeEvidencePathWithFacts(evPath string, facts PathFactsView) (string, bool) {
-	// Sandbox tools already resolve symlinks at read/diff time into canonical workspace-relative paths.
-	// Keeping relative evidence paths purely lexical prevents a mid-round regular-file -> symlink swap
-	// from transferring earlier line evidence onto a different target file!
-	if rel, ok := normalizeCanonicalRelPath(evPath); ok {
-		return rel, true
-	}
-	if facts == nil {
-		return "", false
-	}
-	rel, _, ok := facts.ResolveWorkspacePath(evPath, false)
-	return rel, ok
-}
-
 func normalizeEvidencePath(evPath, workspaceRoot string) (string, bool) {
 	return normalizeEvidencePathWithFacts(evPath, livePathFactsView{workspaceRoot: workspaceRoot})
+}
+
+// parseLocation parses file:line, file:start-end, file#L42, file#L42-L50, and inline:<section>,
+// returning canonical workspace-relative identity and exact line bounds.
+// F-008: Prefers an exact literal match on disk (preserving valid boundary whitespace) before
+// falling back to whitespace-trimmed model-prose parsing.
+func parseLocation(loc, workspaceRoot string) (parsedLoc, bool) {
+	return parseLocationWithFacts(loc, livePathFactsView{workspaceRoot: workspaceRoot}, strings.TrimSpace(workspaceRoot) != "")
+}
+
+// extractStage1Locations extracts one or more independent workspace file citations from a
+// Stage1Check.Evidence string, supporting both exact single-file paths (including filenames
+// containing commas or spaces) and multi-path / natural-language lists (e.g. "a.ts:10 and b.ts:20"
+// or "src/index.ts:1. The diff against ...").
+func extractStage1Locations(evidence, workspaceRoot string) (locs []parsedLoc, hasInline bool, ok bool) {
+	return extractStage1LocationsWithFacts(evidence, livePathFactsView{workspaceRoot: workspaceRoot}, strings.TrimSpace(workspaceRoot) != "")
+}
+
+// ExtractCitedWorkspacePaths returns canonically sorted unique workspace-relative file paths
+// referenced in Stage1PlanChecks.Evidence.
+func ExtractCitedWorkspacePaths(checks []types.Stage1Check, workspaceRoot string) []string {
+	return ExtractCitedWorkspacePathsWithFacts(checks, livePathFactsView{workspaceRoot: workspaceRoot})
+}
+
+// EvidenceCoversPath reports whether the structured FileEvidence slice covers rawPath inside workspaceRoot.
+func EvidenceCoversPath(evs []types.FileEvidence, rawPath, workspaceRoot string) bool {
+	rel, missing, ok := canonicalizeWorkspacePath(rawPath, workspaceRoot, false)
+	if !ok {
+		return false
+	}
+	canonEvs := make([]types.FileEvidence, 0, len(evs))
+	for _, ev := range evs {
+		cp := ev
+		if evRel, okEv := normalizeEvidencePath(ev.Path, workspaceRoot); okEv {
+			cp.Path = evRel
+			canonEvs = append(canonEvs, cp)
+		}
+	}
+	return evidenceMatchesParsedLoc(canonEvs, parsedLoc{file: rel, missingOnDisk: missing})
 }

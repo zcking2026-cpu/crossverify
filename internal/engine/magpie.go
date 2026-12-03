@@ -1488,26 +1488,26 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 		if req.Sandbox != nil {
 			wsRoot = req.Sandbox.Root()
 		}
-		evalOut := gate.EvaluateRound(gate.EvalInput{
-			AuditType:              req.AuditType,
-			DeliveryMode:           req.DeliveryMode,
-			TriageOnly:             req.TriageOnly,
-			ColdStart:              req.ColdStart,
-			WorkspaceRoot:          wsRoot,
-			SubstantiveRound:       req.SubstantiveRound,
-			MaxRounds:              req.MaxRounds,
-			PriorVerdict:           req.PriorVerdict,
-			PriorStage1Checks:      req.PriorStage1Checks,
-			PriorFindings:          req.PriorFindings,
-			PriorRequestedCommands: req.PriorRequestedCommands,
-			PriorFailedCommands:    req.PriorFailedCommands,
-			PriorUnchangedPaths:      req.PriorUnchangedPaths,
-			PriorUnchangedKnown:      req.PriorUnchangedKnown,
-			PriorVerifiedStage1:      req.PriorVerifiedStage1,
-			PriorVerifiedStage1Known: req.PriorVerifiedStage1Known,
-			TrustedCommands:          req.TrustedCommands,
-			HostCommandOutputs:     req.HostCommandOutputs,
-			InspectedEvidence:      inspectedEvs,
+		evalIn := gate.EvalInput{
+			AuditType:                 req.AuditType,
+			DeliveryMode:              req.DeliveryMode,
+			TriageOnly:                req.TriageOnly,
+			ColdStart:                 req.ColdStart,
+			WorkspaceRoot:             wsRoot,
+			SubstantiveRound:          req.SubstantiveRound,
+			MaxRounds:                 req.MaxRounds,
+			PriorVerdict:              req.PriorVerdict,
+			PriorStage1Checks:         req.PriorStage1Checks,
+			PriorFindings:             req.PriorFindings,
+			PriorRequestedCommands:    req.PriorRequestedCommands,
+			PriorFailedCommands:       req.PriorFailedCommands,
+			PriorUnchangedPaths:       req.PriorUnchangedPaths,
+			PriorUnchangedKnown:       req.PriorUnchangedKnown,
+			PriorVerifiedStage1:       req.PriorVerifiedStage1,
+			PriorVerifiedStage1Known:  req.PriorVerifiedStage1Known,
+			TrustedCommands:           req.TrustedCommands,
+			HostCommandOutputs:        req.HostCommandOutputs,
+			InspectedEvidence:         inspectedEvs,
 			RequiredInspectPaths:      req.RequiredInspectPaths,
 			WorkspaceChangedFiles:     req.WorkspaceChangedFiles,
 			WorkspaceChangedKnown:     req.WorkspaceChangedKnown,
@@ -1519,10 +1519,12 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			InspectedStagedDigests:    inspectedStagedDigests,
 			CodeRevisionChanged:       req.CodeRevisionChanged,
 			SubmittedOptionIDs:        req.SubmittedOptionIDs,
-			BudgetExhausted:        budgetExhausted,
-			InlineRev:              req.InlineRev,
-			Result:                 parsed,
-		})
+			BudgetExhausted:           budgetExhausted,
+			InlineRev:                 req.InlineRev,
+			Result:                    parsed,
+		}
+		pathFacts := gate.CapturePathFacts(evalIn)
+		evalOut := gate.NewDecisionEngine().Evaluate(evalIn, pathFacts)
 
 		// Force one corrective turn when Rule 1 detects premature closure/downgrade/relocation/ownership change.
 		if evalOut.NeedsRule1Retry && !rule1Retried && turn < maxTurns {
@@ -1564,6 +1566,14 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			}
 		}
 
+		var citedPaths []string
+		if evalOut.Result != nil {
+			citedPaths = gate.ExtractCitedWorkspacePathsWithFacts(evalOut.Result.Stage1PlanChecks, pathFacts)
+		}
+		if citedPaths == nil {
+			citedPaths = []string{}
+		}
+
 		return RoundOutcome{
 			Eval:                   evalOut,
 			UsedModel:              req.Target,
@@ -1572,7 +1582,9 @@ func (m *MagpieAPIEngine) runSingleCandidate(ctx context.Context, req RoundReque
 			TurnsUsed:              turn,
 			ToolCalls:              toolCalls,
 			InspectedEvidence:      inspectedEvs,
+			InspectedStagedPaths:   inspectedStagedPaths,
 			InspectedStagedDigests: inspectedStagedDigests,
+			CitedWorkspacePaths:    citedPaths,
 			ExecutedCmds:           executedCmds,
 			Attempts:               []types.AttemptTelemetry{makeAttempt(true, nil)},
 			Warnings:               warnings,

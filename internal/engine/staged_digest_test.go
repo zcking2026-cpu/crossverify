@@ -140,6 +140,12 @@ func TestMagpieStagedDiffDigestCaptureAndSensitivity(t *testing.T) {
 	if out1.Eval.EvidenceDigest == out2.Eval.EvidenceDigest {
 		t.Fatalf("expected Eval.EvidenceDigest to change when staged diff bytes changed, both got %q", out1.Eval.EvidenceDigest)
 	}
+	if len(out1.InspectedStagedPaths) != 1 || out1.InspectedStagedPaths[0] != "app.go" {
+		t.Fatalf("expected RoundOutcome.InspectedStagedPaths=[app.go], got %+v", out1.InspectedStagedPaths)
+	}
+	if len(out1.CitedWorkspacePaths) != 1 || out1.CitedWorkspacePaths[0] != "app.go" {
+		t.Fatalf("expected RoundOutcome.CitedWorkspacePaths=[app.go], got %+v", out1.CitedWorkspacePaths)
+	}
 }
 
 func TestMagpieStagedDiffDigestCapturesTailAfter32KiBTruncation(t *testing.T) {

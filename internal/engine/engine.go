@@ -69,7 +69,9 @@ type RoundOutcome struct {
 	TurnsUsed              int
 	ToolCalls              []types.ToolCallRecord
 	InspectedEvidence      []types.FileEvidence
+	InspectedStagedPaths   []string
 	InspectedStagedDigests []types.StagedEvidenceDigest
+	CitedWorkspacePaths    []string
 	ExecutedCmds           []types.ExecutedCommandResult
 	Attempts               []types.AttemptTelemetry
 	Warnings               []string

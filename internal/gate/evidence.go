@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"crossverify/internal/types"
@@ -23,6 +25,12 @@ type EvidenceDigestInput struct {
 	InspectedStagedPaths    []string
 	VerifiedStage1Citations []types.VerifiedStage1Citation
 }
+
+var (
+	anchorLineRe    = regexp.MustCompile(`(?i)#L(\d+)(?:-L?(\d+))?$`)
+	colonLineRe     = regexp.MustCompile(`:(\d+)(?:-(\d+)|:(\d+))?$`)
+	stage1LocCiteRe = regexp.MustCompile(`(?:[A-Za-z0-9_.@+-]+[/\\])*[A-Za-z0-9_.@+-]+(?:\.[A-Za-z0-9_+-]+)?(?::\d+(?:-\d+|:\d+)?|#[Ll]\d+(?:-[Ll]?\d+)?)`)
+)
 
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -271,19 +279,7 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 		cp.Path = normDigestPath(vc.Path)
 		cites = append(cites, cp)
 	}
-	sort.Slice(cites, func(i, j int) bool {
-		a, b := cites[i], cites[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		if a.StartLine != b.StartLine {
-			return a.StartLine < b.StartLine
-		}
-		if a.EndLine != b.EndLine {
-			return a.EndLine < b.EndLine
-		}
-		return a.ContentSHA256 < b.ContentSHA256
-	})
+	sortVerifiedStage1Citations(cites)
 	dedupCites := make([]types.VerifiedStage1Citation, 0, len(cites))
 	for _, vc := range cites {
 		if len(dedupCites) > 0 && dedupCites[len(dedupCites)-1] == vc {
@@ -303,8 +299,137 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func sortVerifiedStage1Citations(cites []types.VerifiedStage1Citation) {
+	sort.Slice(cites, func(i, j int) bool {
+		a, b := cites[i], cites[j]
+		if a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		if a.StartLine != b.StartLine {
+			return a.StartLine < b.StartLine
+		}
+		if a.EndLine != b.EndLine {
+			return a.EndLine < b.EndLine
+		}
+		return a.ContentSHA256 < b.ContentSHA256
+	})
+}
+
 func stage1CiteKey(path string, startLine, endLine int) string {
 	return fmt.Sprintf("%s\x00%d\x00%d", path, startLine, endLine)
+}
+
+func rangesOverlap(startA, endA, startB, endB, tolerance int) bool {
+	if startA == 0 || startB == 0 {
+		return true
+	}
+	if endA < startA {
+		endA = startA
+	}
+	if endB < startB {
+		endB = startB
+	}
+	return startA-tolerance <= endB && startB-tolerance <= endA
+}
+
+func stripMatchingOuterQuotes(s string) string {
+	if len(s) >= 2 && ((s[0] == '`' && s[len(s)-1] == '`') ||
+		(s[0] == '"' && s[len(s)-1] == '"') ||
+		(s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func splitStage1Fields(evidence string) []string {
+	return strings.FieldsFunc(evidence, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', ',', ';', '(', ')', '[', ']', '{', '}', '`', '"', '\'':
+			return true
+		}
+		return false
+	})
+}
+
+// splitLocationLineSuffix extracts optional #L<start>[-L<end>] or :<start>[-<end>] line bounds.
+// F-006: Returns valid=false when a numeric line suffix is present but invalid (line <= 0 or integer overflow),
+// preventing malformed citations like app.go:0 or app.go:99999999999999999999 from degrading to file-level matches.
+func splitLocationLineSuffix(raw string) (pathPart string, startLine, endLine int, valid bool) {
+	pathPart = raw
+	parseBounds := func(startRaw, endRaw string, hasEnd bool) (int, int, bool) {
+		s, err1 := strconv.Atoi(startRaw)
+		if err1 != nil || s < 1 {
+			return 0, 0, false
+		}
+		e := s
+		if hasEnd {
+			parsedEnd, err2 := strconv.Atoi(endRaw)
+			if err2 != nil || parsedEnd < 1 {
+				return 0, 0, false
+			}
+			e = parsedEnd
+		}
+		if s > e {
+			s, e = e, s
+		}
+		return s, e, true
+	}
+	if m := anchorLineRe.FindStringSubmatchIndex(pathPart); m != nil {
+		hasEnd := m[4] >= 0 && m[5] >= 0
+		endRaw := ""
+		if hasEnd {
+			endRaw = pathPart[m[4]:m[5]]
+		}
+		s, e, ok := parseBounds(pathPart[m[2]:m[3]], endRaw, hasEnd)
+		if !ok {
+			return "", 0, 0, false
+		}
+		return pathPart[:m[0]], s, e, true
+	} else if m := colonLineRe.FindStringSubmatchIndex(pathPart); m != nil && m[0] > 1 {
+		hasEnd := m[4] >= 0 && m[5] >= 0
+		endRaw := ""
+		if hasEnd {
+			endRaw = pathPart[m[4]:m[5]]
+		}
+		s, e, ok := parseBounds(pathPart[m[2]:m[3]], endRaw, hasEnd)
+		if !ok {
+			return "", 0, 0, false
+		}
+		return pathPart[:m[0]], s, e, true
+	}
+	return pathPart, 0, 0, true
+}
+
+// normalizeCanonicalRelPath performs pure lexical normalization on an already tool-canonicalized
+// workspace-relative path WITHOUT re-calling filepath.EvalSymlinks or stripping valid boundary whitespace (F-014).
+func normalizeCanonicalRelPath(rawPath string) (string, bool) {
+	if rawPath == "" {
+		return "", false
+	}
+	native := filepath.FromSlash(rawPath)
+	if filepath.IsAbs(native) {
+		return "", false
+	}
+	p := filepath.ToSlash(filepath.Clean(native))
+	p = strings.TrimPrefix(p, "./")
+	if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") || (len(p) >= 2 && p[1] == ':') {
+		return "", false
+	}
+	return p, true
+}
+
+func normalizeEvidencePathWithFacts(evPath string, facts PathFactsView) (string, bool) {
+	// Sandbox tools already resolve symlinks at read/diff time into canonical workspace-relative paths.
+	// Keeping relative evidence paths purely lexical prevents a mid-round regular-file -> symlink swap
+	// from transferring earlier line evidence onto a different target file!
+	if rel, ok := normalizeCanonicalRelPath(evPath); ok {
+		return rel, true
+	}
+	if facts == nil {
+		return "", false
+	}
+	rel, _, ok := facts.ResolveWorkspacePath(evPath, false)
+	return rel, ok
 }
 
 type parsedLoc struct {
@@ -327,12 +452,7 @@ func parseLocationWithFacts(loc string, facts PathFactsView, hasWorkspaceRoot bo
 	}
 
 	if hasWorkspaceRoot && facts != nil {
-		rawCand := loc
-		if len(rawCand) >= 2 && ((rawCand[0] == '`' && rawCand[len(rawCand)-1] == '`') ||
-			(rawCand[0] == '"' && rawCand[len(rawCand)-1] == '"') ||
-			(rawCand[0] == '\'' && rawCand[len(rawCand)-1] == '\'')) {
-			rawCand = rawCand[1 : len(rawCand)-1]
-		}
+		rawCand := stripMatchingOuterQuotes(loc)
 		rawPath, rawStart, rawEnd, rawValid := splitLocationLineSuffix(rawCand)
 		if !rawValid {
 			// Only accept an unsplit literal filename if that exact path literally exists on disk.
@@ -385,22 +505,6 @@ func parseLocationWithFacts(loc string, facts PathFactsView, hasWorkspaceRoot bo
 	}, true
 }
 
-// parseLocation parses file:line, file:start-end, file#L42, file#L42-L50, and inline:<section>,
-// returning canonical workspace-relative identity and exact line bounds.
-// F-008: Prefers an exact literal match on disk (preserving valid boundary whitespace) before
-// falling back to whitespace-trimmed model-prose parsing.
-func parseLocation(loc, workspaceRoot string) (parsedLoc, bool) {
-	return parseLocationWithFacts(loc, livePathFactsView{workspaceRoot: workspaceRoot}, strings.TrimSpace(workspaceRoot) != "")
-}
-
-func extractLocationFile(loc string) (filePath string, isInline bool) {
-	pl, ok := parseLocation(loc, "")
-	if !ok {
-		return "", false
-	}
-	return pl.file, pl.isInline
-}
-
 func buildEffectiveEvidenceWithFacts(in EvalInput, facts PathFactsView) []types.FileEvidence {
 	var out []types.FileEvidence
 	for _, ev := range in.InspectedEvidence {
@@ -418,23 +522,6 @@ func buildEffectiveEvidenceWithFacts(in EvalInput, facts PathFactsView) []types.
 		}
 	}
 	return out
-}
-
-// EvidenceCoversPath reports whether the structured FileEvidence slice covers rawPath inside workspaceRoot.
-func EvidenceCoversPath(evs []types.FileEvidence, rawPath, workspaceRoot string) bool {
-	rel, missing, ok := canonicalizeWorkspacePath(rawPath, workspaceRoot, false)
-	if !ok {
-		return false
-	}
-	canonEvs := make([]types.FileEvidence, 0, len(evs))
-	for _, ev := range evs {
-		cp := ev
-		if evRel, okEv := normalizeEvidencePath(ev.Path, workspaceRoot); okEv {
-			cp.Path = evRel
-			canonEvs = append(canonEvs, cp)
-		}
-	}
-	return evidenceMatchesParsedLoc(canonEvs, parsedLoc{file: rel, missingOnDisk: missing})
 }
 
 func looksLikeWorkspacePathTokenWithFacts(pathPart string, facts PathFactsView, hasWorkspaceRoot bool) bool {
@@ -521,14 +608,7 @@ func extractStage1LocationsWithFacts(evidence string, facts PathFactsView, hasWo
 	}
 
 	// Fallback for comma/whitespace-separated bare file paths without :line suffixes (must resolve to files on disk).
-	fields := strings.FieldsFunc(evidence, func(r rune) bool {
-		switch r {
-		case ' ', '\t', '\n', '\r', ',', ';', '(', ')', '[', ']', '{', '}', '`', '"', '\'':
-			return true
-		}
-		return false
-	})
-	for _, rawTok := range fields {
+	for _, rawTok := range splitStage1Fields(evidence) {
 		tok := strings.TrimRight(rawTok, ".:")
 		if tok == "" {
 			continue
@@ -556,21 +636,18 @@ func extractStage1LocationsWithFacts(evidence string, facts PathFactsView, hasWo
 	return nil, false, false
 }
 
-// extractStage1Locations extracts one or more independent workspace file citations from a
-// Stage1Check.Evidence string, supporting both exact single-file paths (including filenames
-// containing commas or spaces) and multi-path / natural-language lists (e.g. "a.ts:10 and b.ts:20"
-// or "src/index.ts:1. The diff against ...").
-func extractStage1Locations(evidence, workspaceRoot string) (locs []parsedLoc, hasInline bool, ok bool) {
-	return extractStage1LocationsWithFacts(evidence, livePathFactsView{workspaceRoot: workspaceRoot}, strings.TrimSpace(workspaceRoot) != "")
-}
-
-// ExtractCitedWorkspacePaths returns unique canonical workspace-relative file paths
-// referenced in Stage1PlanChecks.Evidence.
-func ExtractCitedWorkspacePaths(checks []types.Stage1Check, workspaceRoot string) []string {
+// ExtractCitedWorkspacePathsWithFacts returns canonically sorted unique workspace-relative
+// file paths referenced in Stage1PlanChecks.Evidence using pre-captured PathFactsView
+// (performing zero live filesystem I/O when facts is supplied).
+func ExtractCitedWorkspacePathsWithFacts(checks []types.Stage1Check, facts PathFactsView) []string {
+	hasWorkspaceRoot := factsHasWorkspaceRoot(facts)
+	if facts == nil {
+		facts = emptyPathFactsView{hasWorkspaceRoot: false}
+	}
 	seen := map[string]bool{}
 	var out []string
 	for _, s1 := range checks {
-		locs, _, ok := extractStage1Locations(s1.Evidence, workspaceRoot)
+		locs, _, ok := extractStage1LocationsWithFacts(s1.Evidence, facts, hasWorkspaceRoot)
 		if !ok {
 			continue
 		}
@@ -582,6 +659,7 @@ func ExtractCitedWorkspacePaths(checks []types.Stage1Check, workspaceRoot string
 			out = append(out, pl.file)
 		}
 	}
+	sort.Strings(out)
 	return out
 }
 
@@ -606,18 +684,7 @@ func evidenceMatchesParsedLocWithTolerance(evs []types.FileEvidence, target pars
 		if ev.IsDeletion {
 			continue
 		}
-		if ev.StartLine == 0 || target.startLine == 0 {
-			return true
-		}
-		evEnd := ev.EndLine
-		if evEnd < ev.StartLine {
-			evEnd = ev.StartLine
-		}
-		tEnd := target.endLine
-		if tEnd < target.startLine {
-			tEnd = target.startLine
-		}
-		if ev.StartLine-tolerance <= tEnd && target.startLine-tolerance <= evEnd {
+		if rangesOverlap(ev.StartLine, ev.EndLine, target.startLine, target.endLine, tolerance) {
 			return true
 		}
 	}
