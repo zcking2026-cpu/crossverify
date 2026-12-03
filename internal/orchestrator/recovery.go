@@ -164,13 +164,16 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 	if running && job != nil {
 		var cancelFn func()
 		targetAttemptID, cancelFn = job.markCancelled()
+		var markerErr error
 		if targetAttemptID != "" {
-			if err := rc.store.WriteCancelMarkerForAttempt(auditID, targetAttemptID); err != nil {
-				return nil, err
-			}
+			markerErr = rc.store.WriteCancelMarkerForAttempt(auditID, targetAttemptID)
 		}
 		if cancelFn != nil {
 			cancelFn()
+		}
+		if markerErr != nil {
+			rc.jobs.RecordSaveErr(nil, auditID, targetAttemptID, markerErr)
+			return nil, fmt.Errorf("write cancel marker for audit %s: %w", auditID, markerErr)
 		}
 		waitDur := 2 * time.Second
 		if rc.cancelWaitTimeout != nil {
