@@ -2,11 +2,13 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -379,5 +381,152 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	}
 	if _, err := os.Stat(blockerFile); err != nil {
 		t.Fatalf("marker path blocker unexpectedly modified on clear failure: %v", err)
+	}
+}
+
+
+func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
+	if got := (&Store{}).ActiveLockCount(); got != 0 {
+		t.Fatalf("zero-value Store.ActiveLockCount() = %d, want 0", got)
+	}
+
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if store.locks == nil || store.locks.Len() != 0 || store.ActiveLockCount() != 0 {
+		t.Fatalf("expected initialized empty KeyedMutex on new Store")
+	}
+
+	const workers = 16
+	const auditsPerWorker = 4
+	errAbort := errors.New("intentional abort")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for a := 0; a < auditsPerWorker; a++ {
+				id := fmt.Sprintf("aud_evict_%02d_%02d", workerID, a)
+				if err := store.Save(&types.Session{
+					AuditID:       id,
+					SchemaVersion: types.CurrentSessionSchemaVersion,
+					Status:        types.JobCompleted,
+					AuditType:     types.AuditCodeDelivery,
+					Reviewers:     map[string]*types.ReviewerState{},
+				}); err != nil {
+					errs <- fmt.Errorf("Save(%s): %w", id, err)
+					return
+				}
+				if _, err := store.Load(id); err != nil {
+					errs <- fmt.Errorf("Load(%s): %w", id, err)
+					return
+				}
+				if _, err := store.Update(id, func(s *types.Session) error {
+					s.TotalRounds++
+					return nil
+				}); err != nil {
+					errs <- fmt.Errorf("Update(%s): %w", id, err)
+					return
+				}
+				if _, err := store.UpdateTx(id, func(s *types.Session, tx *StoreTx) error {
+					return tx.WriteCancelMarker("att_1")
+				}); err != nil {
+					errs <- fmt.Errorf("UpdateTx write marker(%s): %w", id, err)
+					return
+				}
+				if !store.IsCancelRequestedForAttempt(id, "att_1") {
+					errs <- fmt.Errorf("IsCancelRequestedForAttempt(%s) = false, want true", id)
+					return
+				}
+				if _, err := store.UpdateTx(id, func(s *types.Session, tx *StoreTx) error {
+					return errAbort
+				}); !errors.Is(err, errAbort) {
+					errs <- fmt.Errorf("UpdateTx abort(%s): got %v, want errAbort", id, err)
+					return
+				}
+				if err := store.ClearCancelMarker(id); err != nil {
+					errs <- fmt.Errorf("ClearCancelMarker(%s): %w", id, err)
+					return
+				}
+				if err := store.WriteCancelMarker(id); err != nil {
+					errs <- fmt.Errorf("WriteCancelMarker(%s): %w", id, err)
+					return
+				}
+				if !store.IsCancelRequested(id) {
+					errs <- fmt.Errorf("IsCancelRequested(%s) = false, want true", id)
+					return
+				}
+				if err := store.ClearCancelMarker(id); err != nil {
+					errs <- fmt.Errorf("ClearCancelMarker2(%s): %w", id, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	if sessions, err := store.ListSessions(); err != nil || len(sessions) != workers*auditsPerWorker {
+		t.Fatalf("ListSessions got len=%d err=%v, want %d", len(sessions), err, workers*auditsPerWorker)
+	}
+
+	// Invalid ID operations must fail without leaving lock entries behind.
+	_ = store.Save(&types.Session{AuditID: "../bad"})
+	_, _ = store.Load("../bad")
+	_, _ = store.UpdateTx("../bad", func(s *types.Session, tx *StoreTx) error { return nil })
+
+	// HumanOverride store operations share withAuditLock and must also evict keys cleanly.
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := InitHumanOverrideAuth(authPath, "eviction-passphrase", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	rawTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       "/tmp/ws",
+		GitDir:              "/tmp/ws/.git",
+		Action:              "commit",
+		Reason:              "lock eviction check",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(DefaultOverrideTTL),
+		CommitBinding: &types.PassBinding{
+			HeadSHA:             strings.Repeat("a", 40),
+			TreeSHA:             strings.Repeat("b", 40),
+			FileHashesTracked:   true,
+			DeletedFilesTracked: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride: %v", err)
+	}
+	ovrID, _, _ := strings.Cut(rawTok, ".")
+	if _, err := store.LoadHumanOverride(ovrID); err != nil {
+		t.Fatalf("LoadHumanOverride: %v", err)
+	}
+	if _, err := store.VerifyHumanOverrideToken(rawTok, authPath, now.Add(time.Minute)); err != nil {
+		t.Fatalf("VerifyHumanOverrideToken: %v", err)
+	}
+	if err := store.RevokeHumanOverride(ovrID, now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("RevokeHumanOverride: %v", err)
+	}
+
+	if got := store.locks.Len(); got != 0 {
+		t.Fatalf("store.locks.Len() = %d after completed operations, want 0", got)
+	}
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("store.ActiveLockCount() = %d after completed operations, want 0", got)
 	}
 }

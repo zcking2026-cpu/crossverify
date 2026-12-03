@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2382,5 +2383,305 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 	}
 	if ok, reason := hook.CheckWorkspacePass(sessDir, repoA, time.Now().UTC()); !ok {
 		t.Fatalf("expected CheckWorkspacePass(repoA) == true, got reason=%q", reason)
+	}
+}
+
+
+func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *testing.T) {
+	zeroSvc := &Service{}
+	zeroUnlock := zeroSvc.lockAudit("aud_zero_value")
+	zeroUnlock()
+	if zeroSvc.auditLocks == nil || zeroSvc.auditLocks.Len() != 0 {
+		t.Fatalf("expected zero-value Service.lockAudit to lazy-init and evict, got %v", zeroSvc.auditLocks)
+	}
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	const numReverifyAudits = 3
+	const numCancelAudits = 2
+	totalWorkspaces := numReverifyAudits + numCancelAudits + 1
+	workspaces := make([]string, totalWorkspaces)
+	for i := range workspaces {
+		ws := t.TempDir()
+		initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
+		workspaces[i] = ws
+	}
+
+	var cancelTargetMu sync.Mutex
+	cancelEntered := make(map[string]chan struct{})
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if strings.Contains(req.UserPrompt, "cancel-target") {
+				cancelTargetMu.Lock()
+				ch, ok := cancelEntered[req.AuditID]
+				if !ok {
+					ch = make(chan struct{})
+					cancelEntered[req.AuditID] = ch
+					close(ch)
+				}
+				cancelTargetMu.Unlock()
+				<-ctx.Done()
+				return engine.RoundOutcome{}, ctx.Err()
+			}
+
+			if req.SubstantiveRound == 1 {
+				res := &types.RoundResult{
+					Verdict: types.VerdictFail,
+					Summary: "round 1 fail",
+					Findings: []types.Finding{
+						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
+					},
+				}
+				return engine.RoundOutcome{
+					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+					UsedModel: req.Target,
+				}, nil
+			}
+
+			res := &types.RoundResult{
+				Verdict: types.VerdictPass,
+				Summary: "round 2 pass",
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{
+					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"},
+				},
+			}
+			return engine.RoundOutcome{
+				Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
+				UsedModel: req.Target,
+			}, nil
+		},
+	})
+
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+	svc.cancelWaitTimeout = 50 * time.Millisecond
+
+	if svc.auditLocks == nil || svc.auditLocks.Len() != 0 {
+		t.Fatalf("expected initial svc.auditLocks.Len() == 0")
+	}
+
+	// 1. Concurrent StartAudit -> FAIL, followed by concurrent Reverify -> PASS.
+	reverifyIDs := make([]string, numReverifyAudits)
+	var startWG sync.WaitGroup
+	errs := make(chan error, numReverifyAudits+numCancelAudits)
+	for i := 0; i < numReverifyAudits; i++ {
+		startWG.Add(1)
+		go func(idx int) {
+			defer startWG.Done()
+			r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+				WorkspacePath:      workspaces[idx],
+				Objective:          fmt.Sprintf("reverify audit %d", idx),
+				AuditType:          types.AuditCodeDelivery,
+				DeliveryMode:       types.DeliveryPreCommit,
+				CallerFamily:       "google",
+				HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+				WaitSeconds:        intPtr(10),
+			}, "", nil)
+			if err != nil {
+				errs <- fmt.Errorf("StartAudit(%d): %w", idx, err)
+				return
+			}
+			if r1.Status != types.JobCompleted || r1.Verdict != types.VerdictFail {
+				errs <- fmt.Errorf("StartAudit(%d) = %s/%s, want completed/FAIL", idx, r1.Status, r1.Verdict)
+				return
+			}
+			reverifyIDs[idx] = r1.AuditID
+
+			r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+				AuditID:            r1.AuditID,
+				AuthorResponse:     "fixed",
+				HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+				WaitSeconds:        intPtr(10),
+			}, nil)
+			if err != nil {
+				errs <- fmt.Errorf("Reverify(%d): %w", idx, err)
+				return
+			}
+			if r2.Status != types.JobCompleted || r2.Verdict != types.VerdictPass {
+				errs <- fmt.Errorf("Reverify(%d) = %s/%s err=%q, want completed/PASS", idx, r2.Status, r2.Verdict, r2.Error)
+				return
+			}
+		}(i)
+	}
+
+	// 2. Concurrent running audits cancelled via svc.Cancel.
+	for i := 0; i < numCancelAudits; i++ {
+		startWG.Add(1)
+		go func(idx int) {
+			defer startWG.Done()
+			wsIdx := numReverifyAudits + idx
+			r, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+				WorkspacePath:      workspaces[wsIdx],
+				Objective:          fmt.Sprintf("cancel-target %d", idx),
+				AuditType:          types.AuditCodeDelivery,
+				DeliveryMode:       types.DeliveryPreCommit,
+				CallerFamily:       "google",
+				HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+				WaitSeconds:        intPtr(0),
+			}, "", nil)
+			if err != nil {
+				errs <- fmt.Errorf("StartAudit cancel(%d): %w", idx, err)
+				return
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			var enteredCh chan struct{}
+			for time.Now().Before(deadline) {
+				cancelTargetMu.Lock()
+				enteredCh = cancelEntered[r.AuditID]
+				cancelTargetMu.Unlock()
+				if enteredCh != nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if enteredCh == nil {
+				errs <- fmt.Errorf("cancel target %s never started engine", r.AuditID)
+				return
+			}
+			<-enteredCh
+
+			cResp, err := svc.Cancel(r.AuditID)
+			if err != nil {
+				errs <- fmt.Errorf("Cancel(%s): %w", r.AuditID, err)
+				return
+			}
+			if cResp.Status != types.JobCancelled {
+				errs <- fmt.Errorf("Cancel(%s) status = %s, want cancelled", r.AuditID, cResp.Status)
+				return
+			}
+		}(i)
+	}
+
+	startWG.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// 3. Pre-launch Reverify cancellation (exercises Step A, onReverifyPrep, Step B, abortPreLaunchCancel, and Cancel).
+	preLaunchWS := workspaces[numReverifyAudits+numCancelAudits]
+	rPre, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		WorkspacePath:      preLaunchWS,
+		Objective:          "prelaunch cancel audit",
+		AuditType:          types.AuditCodeDelivery,
+		DeliveryMode:       types.DeliveryPreCommit,
+		CallerFamily:       "google",
+		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		WaitSeconds:        intPtr(10),
+	}, "", nil)
+	if err != nil || rPre.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit prelaunch: resp=%+v err=%v", rPre, err)
+	}
+
+	prepEntered := make(chan struct{})
+	allowStepB := make(chan struct{})
+	svc.onReverifyPrep = func(id string) {
+		if id == rPre.AuditID {
+			close(prepEntered)
+			<-allowStepB
+		}
+	}
+
+	reverifyDone := make(chan error, 1)
+	go func() {
+		resp, rerr := svc.Reverify(context.Background(), types.ReverifyRequest{
+			AuditID:            rPre.AuditID,
+			AuthorResponse:     "prelaunch fix",
+			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+			WaitSeconds:        intPtr(5),
+		}, nil)
+		if rerr != nil {
+			reverifyDone <- rerr
+			return
+		}
+		if resp.Status != types.JobCancelled {
+			reverifyDone <- fmt.Errorf("prelaunch cancelled Reverify status = %s, want cancelled", resp.Status)
+			return
+		}
+		reverifyDone <- nil
+	}()
+
+	<-prepEntered
+	if _, err := svc.Cancel(rPre.AuditID); err != nil {
+		close(allowStepB)
+		t.Fatalf("Cancel during prelaunch prep: %v", err)
+	}
+	close(allowStepB)
+	if err := <-reverifyDone; err != nil {
+		t.Fatal(err)
+	}
+	svc.onReverifyPrep = nil
+
+	// 4. Interrupted recovery finalization (exercises recovery.go finalizeInterruptedAudit).
+	interruptedID := "aud_interrupted_evict"
+	now := time.Now().UTC()
+	if err := store.Save(&types.Session{
+		AuditID:       interruptedID,
+		SchemaVersion: types.CurrentSessionSchemaVersion,
+		Status:        types.JobInterrupted,
+		AuditType:     types.AuditCodeDelivery,
+		LastError:     "simulated crash",
+		ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_dead", StartedAt: now.Add(-time.Minute)},
+		Reviewers:     map[string]*types.ReviewerState{},
+		CreatedAt:     now.Add(-time.Minute),
+		UpdatedAt:     now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("Save interrupted session: %v", err)
+	}
+	recResp, err := svc.GetStatus(context.Background(), interruptedID, 0, nil)
+	if err != nil {
+		t.Fatalf("GetStatus interrupted: %v", err)
+	}
+	if recResp.Status != types.JobInterrupted {
+		t.Fatalf("GetStatus interrupted status = %s, want interrupted", recResp.Status)
+	}
+
+	// 5. Same-key Cancel contention storm across 12 goroutines.
+	var cancelStormWG sync.WaitGroup
+	cancelStormErrs := make(chan error, 12)
+	for i := 0; i < 12; i++ {
+		cancelStormWG.Add(1)
+		go func() {
+			defer cancelStormWG.Done()
+			if _, cerr := svc.Cancel(interruptedID); cerr != nil {
+				cancelStormErrs <- cerr
+			}
+		}()
+	}
+	cancelStormWG.Wait()
+	close(cancelStormErrs)
+	for cerr := range cancelStormErrs {
+		t.Fatalf("concurrent Cancel(%s): %v", interruptedID, cerr)
+	}
+
+	// Ensure all background round goroutines have completely exited their deferred cleanup.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.mu.Lock()
+		activeCount := len(svc.active)
+		svc.mu.Unlock()
+		if activeCount == 0 && svc.auditLocks.Len() == 0 && store.ActiveLockCount() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := svc.auditLocks.Len(); got != 0 {
+		t.Fatalf("svc.auditLocks.Len() = %d after concurrent audits/reverify/cancel/recovery, want 0", got)
+	}
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("store.ActiveLockCount() = %d after concurrent audits/reverify/cancel/recovery, want 0", got)
 	}
 }

@@ -99,9 +99,8 @@ func matchesFailedSave(fs failedSaveState, hasFS bool, sess *types.Session) bool
 }
 
 func (s *Service) finalizeInterruptedAudit(auditID string) (*types.Session, error) {
-	auditLock := s.auditLockFor(auditID)
-	auditLock.Lock()
-	defer auditLock.Unlock()
+	unlock := s.lockAudit(auditID)
+	defer unlock()
 
 	var snapshot *types.Session
 	updated, err := s.store.UpdateTx(auditID, func(fresh *types.Session, _ *session.StoreTx) error {

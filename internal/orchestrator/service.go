@@ -34,7 +34,7 @@ type Service struct {
 	onCancelBeforeReload  func(auditID string)
 
 	mu          sync.Mutex
-	auditLocks  map[string]*sync.Mutex
+	auditLocks  *session.KeyedMutex
 	active      map[string]*activeJob
 	failedSaves map[string]failedSaveState
 }
@@ -51,24 +51,21 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		store:       store,
 		engines:     engines,
 		prompts:     promptBuilder,
-		auditLocks:  map[string]*sync.Mutex{},
+		auditLocks:  session.NewKeyedMutex(),
 		active:      map[string]*activeJob{},
 		failedSaves: map[string]failedSaveState{},
 	}
 }
 
-func (s *Service) auditLockFor(auditID string) *sync.Mutex {
+func (s *Service) lockAudit(auditID string) func() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.auditLocks == nil {
-		s.auditLocks = map[string]*sync.Mutex{}
+	locks := s.auditLocks
+	if locks == nil {
+		locks = session.NewKeyedMutex()
+		s.auditLocks = locks
 	}
-	l, ok := s.auditLocks[auditID]
-	if !ok {
-		l = &sync.Mutex{}
-		s.auditLocks[auditID] = l
-	}
-	return l
+	s.mu.Unlock()
+	return locks.Lock(auditID)
 }
 
 func (s *Service) StartAudit(ctx context.Context, req types.StartAuditRequest, hostClientName string, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
@@ -310,9 +307,8 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 			return resp, nil
 		}
 
-		auditLock := s.auditLockFor(req.AuditID)
-		auditLock.Lock()
-		defer auditLock.Unlock()
+		unlock := s.lockAudit(req.AuditID)
+		defer unlock()
 
 		var snapshot *types.Session
 		updated, txErr := s.store.UpdateTx(req.AuditID, func(clean *types.Session, _ *session.StoreTx) error {
@@ -395,9 +391,8 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	var priorStatus types.JobStatus
 
 	claimSess, claimErr := func() (*types.Session, error) {
-		auditLock := s.auditLockFor(req.AuditID)
-		auditLock.Lock()
-		defer auditLock.Unlock()
+		unlock := s.lockAudit(req.AuditID)
+		defer unlock()
 
 		claimed, txErr := s.store.UpdateTx(req.AuditID, func(diskSess *types.Session, tx *session.StoreTx) error {
 			if placeholder.isCancelled() || prepCtx.Err() != nil {
@@ -455,9 +450,8 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	// Step B (Pre-Launch Commit): Atomically verify neither same-process nor cross-process
 	// cancellation arrived during preparation before persisting updated Request and launching work.
 	launchSess, preLaunchErr := func() (*types.Session, error) {
-		auditLock := s.auditLockFor(claimSess.AuditID)
-		auditLock.Lock()
-		defer auditLock.Unlock()
+		unlock := s.lockAudit(claimSess.AuditID)
+		defer unlock()
 
 		now := time.Now().UTC()
 		return s.store.UpdateTx(claimSess.AuditID, func(freshSess *types.Session, tx *session.StoreTx) error {
@@ -567,9 +561,8 @@ func (s *Service) Cancel(auditID string) (*types.AuditResponse, error) {
 		s.onCancelBeforeReload(auditID)
 	}
 
-	auditLock := s.auditLockFor(auditID)
-	auditLock.Lock()
-	defer auditLock.Unlock()
+	unlock := s.lockAudit(auditID)
+	defer unlock()
 
 	if job != nil {
 		job.mu.Lock()

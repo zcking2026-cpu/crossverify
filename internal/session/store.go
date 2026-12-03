@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 
 	"crossverify/internal/config"
 	"crossverify/internal/types"
@@ -21,8 +20,7 @@ var validAuditID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 type Store struct {
 	dir   string
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks *KeyedMutex
 }
 
 type cancelMarkerOp uint8
@@ -57,19 +55,16 @@ func NewStore(dir string) (*Store, error) {
 	}
 	return &Store{
 		dir:   dir,
-		locks: map[string]*sync.Mutex{},
+		locks: NewKeyedMutex(),
 	}, nil
 }
 
-func (s *Store) lockFor(auditID string) *sync.Mutex {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m, ok := s.locks[auditID]
-	if !ok {
-		m = &sync.Mutex{}
-		s.locks[auditID] = m
+// ActiveLockCount returns the number of currently active in-process lock entries.
+func (s *Store) ActiveLockCount() int {
+	if s == nil || s.locks == nil {
+		return 0
 	}
-	return m
+	return s.locks.Len()
 }
 
 func validateID(auditID string) error {
@@ -100,12 +95,14 @@ func (s *Store) cancelPath(auditID string) string {
 }
 
 func (s *Store) withAuditLock(auditID string, fn func() error) error {
+	if s == nil || s.locks == nil {
+		return errors.New("session store is not initialized")
+	}
 	if err := validateID(auditID); err != nil {
 		return err
 	}
-	l := s.lockFor(auditID)
-	l.Lock()
-	defer l.Unlock()
+	unlock := s.locks.Lock(auditID)
+	defer unlock()
 
 	fl, err := acquireFileLock(s.lockPath(auditID))
 	if err != nil {

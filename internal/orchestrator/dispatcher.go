@@ -740,9 +740,8 @@ func (s *Service) launchRound(
 
 		now := time.Now().UTC()
 
-		auditLock := s.auditLockFor(auditID)
-		auditLock.Lock()
-		defer auditLock.Unlock()
+		unlock := s.lockAudit(auditID)
+		defer unlock()
 
 		_, txErr := s.store.UpdateTx(auditID, func(persisted *types.Session, tx *session.StoreTx) error {
 			if hasAttemptRecord(persisted, opts.attemptID) || persisted.ActiveAttempt == nil || persisted.ActiveAttempt.AttemptID != opts.attemptID {
