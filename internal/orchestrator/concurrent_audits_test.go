@@ -1246,9 +1246,7 @@ func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testi
 			},
 		}
 		defer close(ph.done)
-		svc.mu.Lock()
-		svc.active[auditID] = ph
-		svc.mu.Unlock()
+		svc.jobs.Register(auditID, ph)
 
 		resp, err := svc.Cancel(auditID)
 		if err != nil {
@@ -1301,9 +1299,7 @@ func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testi
 			cancel:    func() {},
 		}
 		defer close(staleJob.done)
-		svc.mu.Lock()
-		svc.active[auditID] = staleJob
-		svc.mu.Unlock()
+		svc.jobs.Register(auditID, staleJob)
 
 		resp, err := svc.Cancel(auditID)
 		if err != nil {
@@ -2669,9 +2665,7 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 	// Ensure all background round goroutines have completely exited their deferred cleanup.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		svc.mu.Lock()
-		activeCount := len(svc.active)
-		svc.mu.Unlock()
+		activeCount := svc.jobs.ActiveCount()
 		if activeCount == 0 && svc.auditLocks.Len() == 0 && store.ActiveLockCount() == 0 {
 			break
 		}

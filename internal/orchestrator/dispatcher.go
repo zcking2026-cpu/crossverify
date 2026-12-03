@@ -44,7 +44,43 @@ type preparedReviewerResult struct {
 	lastTelemetry           types.RoundTelemetry
 }
 
-func (s *Service) prepareReviewerOutcome(
+type roundDispatcher struct {
+	cfg                   *config.Config
+	store                 *session.Store
+	engines               *engine.Registry
+	locks                 *session.KeyedMutex
+	jobs                  *jobManager
+	onPostRoundValidation func(auditID string)
+}
+
+func newRoundDispatcher(
+	cfg *config.Config,
+	store *session.Store,
+	engines *engine.Registry,
+	locks *session.KeyedMutex,
+	jobs *jobManager,
+	onPostRoundValidation func(auditID string),
+) *roundDispatcher {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	if locks == nil {
+		locks = session.NewKeyedMutex()
+	}
+	if jobs == nil {
+		jobs = newJobManager()
+	}
+	return &roundDispatcher{
+		cfg:                   cfg,
+		store:                 store,
+		engines:               engines,
+		locks:                 locks,
+		jobs:                  jobs,
+		onPostRoundValidation: onPostRoundValidation,
+	}
+}
+
+func (d *roundDispatcher) prepareReviewerOutcome(
 	r modelExecResult,
 	prevSt *types.ReviewerState,
 	auditType types.AuditType,
@@ -54,7 +90,7 @@ func (s *Service) prepareReviewerOutcome(
 ) (*preparedReviewerResult, bool) {
 	// Restore baseline configured reasoning_effort so one-round overrides never leak.
 	persistedModel := r.outcome.UsedModel
-	persistedModel.ReasoningEffort = s.baselineEffortForModel(persistedModel, r.origBaseline)
+	persistedModel.ReasoningEffort = baselineEffortForModel(d.cfg, persistedModel, r.origBaseline)
 
 	var reqHostCmds []string
 	latestVerdict := types.VerdictFail
@@ -239,7 +275,7 @@ func (s *Service) prepareReviewerOutcome(
 	}, anyConsumesFlip
 }
 
-func (s *Service) validatePostRoundCommitted(
+func (d *roundDispatcher) validatePostRoundCommitted(
 	jobCtx context.Context,
 	auditID, diffBase string,
 	maxRounds, nextSubstantive int,
@@ -262,11 +298,11 @@ func (s *Service) validatePostRoundCommitted(
 		return false, false
 	}
 
-	if s.onPostRoundValidation != nil {
-		s.onPostRoundValidation(auditID)
+	if d.onPostRoundValidation != nil {
+		d.onPostRoundValidation(auditID)
 	}
 	postGit := sb.CollectTrustedGitContext(jobCtx, diffBase, types.DeliveryCommitted)
-	if jobCtx.Err() == context.Canceled || s.store.IsCancelRequestedForAttempt(auditID, opts.attemptID) {
+	if jobCtx.Err() == context.Canceled || d.store.IsCancelRequestedForAttempt(auditID, opts.attemptID) {
 		return true, false
 	}
 
@@ -308,7 +344,7 @@ func (s *Service) validatePostRoundCommitted(
 				}
 			}
 		}
-		if jobCtx.Err() == context.Canceled || s.store.IsCancelRequestedForAttempt(auditID, opts.attemptID) {
+		if jobCtx.Err() == context.Canceled || d.store.IsCancelRequestedForAttempt(auditID, opts.attemptID) {
 			return true, false
 		}
 		if reason != "" {
@@ -323,7 +359,7 @@ func (s *Service) validatePostRoundCommitted(
 	return false, consumesFlip
 }
 
-func (s *Service) validatePostRoundPreCommit(
+func (d *roundDispatcher) validatePostRoundPreCommit(
 	jobCtx context.Context,
 	auditID string,
 	maxRounds, nextSubstantive int,
@@ -332,10 +368,10 @@ func (s *Service) validatePostRoundPreCommit(
 	prep map[string]*preparedReviewerResult,
 	opts roundLaunchOptions,
 ) (cancelled bool, consumesFlip bool) {
-	if s.onPostRoundValidation != nil {
-		s.onPostRoundValidation(auditID)
+	if d.onPostRoundValidation != nil {
+		d.onPostRoundValidation(auditID)
 	}
-	if jobCtx.Err() == context.Canceled || s.store.IsCancelRequestedForAttempt(auditID, opts.attemptID) {
+	if jobCtx.Err() == context.Canceled || d.store.IsCancelRequestedForAttempt(auditID, opts.attemptID) {
 		return true, false
 	}
 
@@ -480,7 +516,7 @@ func (s *Service) validatePostRoundPreCommit(
 				break
 			}
 		}
-		if jobCtx.Err() == context.Canceled || s.store.IsCancelRequestedForAttempt(auditID, opts.attemptID) {
+		if jobCtx.Err() == context.Canceled || d.store.IsCancelRequestedForAttempt(auditID, opts.attemptID) {
 			return true, false
 		}
 		if reason != "" {
@@ -495,7 +531,7 @@ func (s *Service) validatePostRoundPreCommit(
 	return false, consumesFlip
 }
 
-func (s *Service) launchRound(
+func (d *roundDispatcher) LaunchRound(
 	sess *types.Session,
 	sb *sandbox.Sandbox,
 	aliasesToRun []string,
@@ -518,9 +554,7 @@ func (s *Service) launchRound(
 			done:      make(chan struct{}),
 			progress:  sess.Progress,
 		}
-		s.mu.Lock()
-		s.active[sess.AuditID] = job
-		s.mu.Unlock()
+		d.jobs.Register(sess.AuditID, job)
 	} else {
 		job.mu.Lock()
 		alreadyCancelled := job.cancelled
@@ -561,11 +595,7 @@ func (s *Service) launchRound(
 		roundStart := time.Now()
 		defer func() {
 			cancel()
-			s.mu.Lock()
-			if s.active[auditID] == job {
-				delete(s.active, auditID)
-			}
-			s.mu.Unlock()
+			d.jobs.Complete(auditID, job)
 			close(job.done)
 		}()
 
@@ -605,7 +635,7 @@ func (s *Service) launchRound(
 			priorTranscript := append([]byte{}, st.Transcript...)
 			priorDialect := st.Dialect
 			origEffort := st.Model.ReasoningEffort
-			effForTarget := s.resolveEffectiveEffort(auditType, opts.isSubstRev, opts.reqEffort, origEffort)
+			effForTarget := resolveEffectiveEffort(d.cfg, auditType, opts.isSubstRev, opts.reqEffort, origEffort)
 			targetModel := applyEffortCopy(st.Model, effForTarget)
 
 			var wsChanged []string
@@ -626,7 +656,7 @@ func (s *Service) launchRound(
 			wg.Add(1)
 			go func(idx int, alias string, target types.ModelConfig, origEff string, priorV types.Verdict, priorS1 []types.Stage1Check, priorF []types.Finding, priorCmds []string, pFailed []types.ExecutedCommandResult, reqPaths []string, unchangedPaths []string, unchangedKnownFlag bool, priorVerifiedS1 []types.VerifiedStage1Citation, priorVerifiedS1Known bool, codeRevChg bool, wsCh []string, wsChKnown bool, wsDocsOK bool, wsNonDoc []string, wsDr []string, wsFiltStaged []string, prompt string, transcript []byte, dialect string) {
 				defer wg.Done()
-				eng, err := s.engines.Get(target.Engine)
+				eng, err := d.engines.Get(target.Engine)
 				if err != nil {
 					results[idx] = modelExecResult{alias: alias, origBaseline: origEff, priorFindings: priorF, priorFailed: pFailed, err: err}
 					return
@@ -634,9 +664,9 @@ func (s *Service) launchRound(
 				var fallbacks []types.ModelConfig
 				allowFailover := !explicitTargets
 				if allowFailover {
-					rawFallbacks := config.FallbackCandidates(s.cfg, target, hostFamily, targetFamilies, allowSameFamily, reviewerOrder)
+					rawFallbacks := config.FallbackCandidates(d.cfg, target, hostFamily, targetFamilies, allowSameFamily, reviewerOrder)
 					for _, fb := range rawFallbacks {
-						fbEff := s.resolveEffectiveEffort(auditType, opts.isSubstRev, opts.reqEffort, fb.ReasoningEffort)
+						fbEff := resolveEffectiveEffort(d.cfg, auditType, opts.isSubstRev, opts.reqEffort, fb.ReasoningEffort)
 						fallbacks = append(fallbacks, applyEffortCopy(fb, fbEff))
 					}
 				}
@@ -655,8 +685,8 @@ func (s *Service) launchRound(
 					ColdStart:                 coldStart,
 					TriageOnly:                opts.triageOnly,
 					MaxTurns:                  opts.maxTurns,
-					SoftContextBytes:          s.cfg.Defaults.SoftContextBytes,
-					HardContextBytes:          s.cfg.Defaults.HardContextBytes,
+					SoftContextBytes:          d.cfg.Defaults.SoftContextBytes,
+					HardContextBytes:          d.cfg.Defaults.HardContextBytes,
 					SubstantiveRound:          nextSubstantive,
 					MaxRounds:                 maxRounds,
 					PriorVerdict:              priorV,
@@ -681,7 +711,7 @@ func (s *Service) launchRound(
 					HostCommandOutputs:        hostOutputs,
 					InlineRev:                 inlineRev,
 					IsCancelled: func() bool {
-						return s.store.IsCancelRequestedForAttempt(auditID, opts.attemptID)
+						return d.store.IsCancelRequestedForAttempt(auditID, opts.attemptID)
 					},
 				}, func(snap types.ProgressSnapshot) {
 					job.publish(snap)
@@ -712,7 +742,7 @@ func (s *Service) launchRound(
 		// Prepare evaluated reviewer outputs and run slow post-round Git snapshot validation
 		// STRICTLY OUTSIDE per-audit locks and Store.UpdateTx so test callbacks (including synchronous
 		// cancel-marker writes) and slow Git subprocesses can never block or deadlock other operations.
-		preValCancelled := jobCtx.Err() == context.Canceled || s.store.IsCancelRequestedForAttempt(auditID, opts.attemptID)
+		preValCancelled := jobCtx.Err() == context.Canceled || d.store.IsCancelRequestedForAttempt(auditID, opts.attemptID)
 		prep := make(map[string]*preparedReviewerResult, len(results))
 		anyConsumesRound := false
 		if !preValCancelled {
@@ -720,7 +750,7 @@ func (s *Service) launchRound(
 				if r.err != nil {
 					continue
 				}
-				pr, flip := s.prepareReviewerOutcome(r, reviewersSnap[r.alias], auditType, maxRounds, nextSubstantive, sb.Root(), opts)
+				pr, flip := d.prepareReviewerOutcome(r, reviewersSnap[r.alias], auditType, maxRounds, nextSubstantive, sb.Root(), opts)
 				prep[r.alias] = pr
 				if r.outcome.Eval.ConsumesSubstantiveRound || flip {
 					anyConsumesRound = true
@@ -729,9 +759,9 @@ func (s *Service) launchRound(
 
 			var valFlip bool
 			if auditType == types.AuditCodeDelivery && deliveryMode == types.DeliveryCommitted {
-				preValCancelled, valFlip = s.validatePostRoundCommitted(jobCtx, auditID, diffBase, maxRounds, nextSubstantive, sb, results, prep, opts)
+				preValCancelled, valFlip = d.validatePostRoundCommitted(jobCtx, auditID, diffBase, maxRounds, nextSubstantive, sb, results, prep, opts)
 			} else if auditType == types.AuditCodeDelivery && opts.gitCtx != nil && opts.gitCtx.Available {
-				preValCancelled, valFlip = s.validatePostRoundPreCommit(jobCtx, auditID, maxRounds, nextSubstantive, sb, results, prep, opts)
+				preValCancelled, valFlip = d.validatePostRoundPreCommit(jobCtx, auditID, maxRounds, nextSubstantive, sb, results, prep, opts)
 			}
 			if valFlip {
 				anyConsumesRound = true
@@ -740,10 +770,10 @@ func (s *Service) launchRound(
 
 		now := time.Now().UTC()
 
-		unlock := s.lockAudit(auditID)
+		unlock := d.locks.Lock(auditID)
 		defer unlock()
 
-		_, txErr := s.store.UpdateTx(auditID, func(persisted *types.Session, tx *session.StoreTx) error {
+		_, txErr := d.store.UpdateTx(auditID, func(persisted *types.Session, tx *session.StoreTx) error {
 			if hasAttemptRecord(persisted, opts.attemptID) || persisted.ActiveAttempt == nil || persisted.ActiveAttempt.AttemptID != opts.attemptID {
 				if !backfillLateWorker(persisted, results, roundTel, opts.attemptID, now) {
 					return errTxNoChange
@@ -1001,9 +1031,9 @@ func (s *Service) launchRound(
 			return nil
 		})
 		if txErr != nil && !errors.Is(txErr, errTxNoChange) {
-			s.recordSaveErr(job, auditID, opts.attemptID, txErr)
+			d.jobs.RecordSaveErr(job, auditID, opts.attemptID, txErr)
 		} else {
-			s.recordSaveErr(job, auditID, opts.attemptID, nil)
+			d.jobs.RecordSaveErr(job, auditID, opts.attemptID, nil)
 		}
 	}()
 

@@ -877,12 +877,10 @@ func TestV11MidRoundDeletionNotWhitelistedNeedsHostDriftInvalidationAndAsyncSave
 	unlockSave := blockSessionSaveForTest(t, sessDirFail, filepath.Join(sessDirFail, startAsync.AuditID+".json"))
 	close(releaseWorker)
 
-	// Wait for worker goroutine to exit s.active.
+	// Wait for worker goroutine to exit jobs.active.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		svcFail.mu.Lock()
-		_, stillActive := svcFail.active[startAsync.AuditID]
-		svcFail.mu.Unlock()
+		_, stillActive := svcFail.jobs.GetActive(startAsync.AuditID)
 		if !stillActive {
 			break
 		}

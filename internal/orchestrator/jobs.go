@@ -12,6 +12,115 @@ import (
 	"crossverify/internal/types"
 )
 
+type failedSaveState struct {
+	attemptID string
+	err       error
+}
+
+// jobManager is the sole mutex owner of in-process active jobs and deferred save errors.
+type jobManager struct {
+	mu          sync.Mutex
+	active      map[string]*activeJob
+	failedSaves map[string]failedSaveState
+}
+
+func newJobManager() *jobManager {
+	return &jobManager{
+		active:      map[string]*activeJob{},
+		failedSaves: map[string]failedSaveState{},
+	}
+}
+
+func (jm *jobManager) GetActive(auditID string) (*activeJob, bool) {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	job, ok := jm.active[auditID]
+	return job, ok
+}
+
+func (jm *jobManager) ActiveCount() int {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	return len(jm.active)
+}
+
+func (jm *jobManager) SnapshotState(auditID string) (job *activeJob, running bool, failedSave failedSaveState, hasFailedSave bool) {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	job, running = jm.active[auditID]
+	failedSave, hasFailedSave = jm.failedSaves[auditID]
+	return job, running, failedSave, hasFailedSave
+}
+
+func (jm *jobManager) Reserve(auditID string, placeholder *activeJob) (failedSave failedSaveState, hasFailedSave bool, err error) {
+	if placeholder == nil {
+		return failedSaveState{}, false, errors.New("placeholder job is required")
+	}
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	if jm.active == nil {
+		jm.active = map[string]*activeJob{}
+	}
+	if _, running := jm.active[auditID]; running {
+		return failedSaveState{}, false, fmt.Errorf("audit %s is currently running; wait for completion or cancel before reverifying", auditID)
+	}
+	failedSave, hasFailedSave = jm.failedSaves[auditID]
+	jm.active[auditID] = placeholder
+	return failedSave, hasFailedSave, nil
+}
+
+func (jm *jobManager) Register(auditID string, job *activeJob) {
+	if job == nil {
+		return
+	}
+	jm.mu.Lock()
+	if jm.active == nil {
+		jm.active = map[string]*activeJob{}
+	}
+	jm.active[auditID] = job
+	jm.mu.Unlock()
+}
+
+func (jm *jobManager) Complete(auditID string, job *activeJob) {
+	jm.mu.Lock()
+	if cur, ok := jm.active[auditID]; ok && cur == job {
+		delete(jm.active, auditID)
+	}
+	jm.mu.Unlock()
+}
+
+func (jm *jobManager) RecordSaveErr(job *activeJob, auditID, attemptID string, saveErr error) {
+	if saveErr != nil {
+		if job != nil {
+			job.mu.Lock()
+			job.saveErr = saveErr
+			job.mu.Unlock()
+		}
+		jm.mu.Lock()
+		if jm.failedSaves == nil {
+			jm.failedSaves = map[string]failedSaveState{}
+		}
+		jm.failedSaves[auditID] = failedSaveState{attemptID: attemptID, err: saveErr}
+		jm.mu.Unlock()
+		return
+	}
+	jm.ClearFailedSave(auditID)
+}
+
+func (jm *jobManager) ClearFailedSave(auditID string) {
+	jm.mu.Lock()
+	delete(jm.failedSaves, auditID)
+	jm.mu.Unlock()
+}
+
+func (jm *jobManager) ClearFailedSaveIfAttempt(auditID, attemptID string) {
+	jm.mu.Lock()
+	if fs, ok := jm.failedSaves[auditID]; ok && (attemptID == "" || fs.attemptID == attemptID) {
+		delete(jm.failedSaves, auditID)
+	}
+	jm.mu.Unlock()
+}
+
 type activeJob struct {
 	mu          sync.Mutex
 	cancel      context.CancelFunc
@@ -66,138 +175,6 @@ func (j *activeJob) snapshot() types.ProgressSnapshot {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.progress
-}
-
-func (s *Service) clampWait(explicit *int) int {
-	w := s.cfg.Defaults.WaitSeconds
-	if explicit != nil {
-		w = *explicit
-	}
-	if w < 0 {
-		w = 0
-	}
-	if w > 50 {
-		w = 50
-	}
-	return w
-}
-
-func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
-	unsub := job.subscribe(onProgress)
-	defer unsub()
-
-	if waitSeconds > 0 {
-		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
-		defer timer.Stop()
-		select {
-		case <-job.done:
-		case <-timer.C:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-
-	job.mu.Lock()
-	saveErr := job.saveErr
-	job.mu.Unlock()
-	if saveErr != nil {
-		return nil, fmt.Errorf("persist audit %s: %w", auditID, saveErr)
-	}
-	return s.GetStatus(ctx, auditID, 0, nil)
-}
-
-func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
-	if strings.TrimSpace(auditID) == "" {
-		return nil, errors.New("audit_id is required")
-	}
-
-	s.mu.Lock()
-	job, running := s.active[auditID]
-	s.mu.Unlock()
-
-	if running && waitSeconds > 0 {
-		if waitSeconds > 50 {
-			waitSeconds = 50
-		}
-		unsub := job.subscribe(onProgress)
-		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
-		select {
-		case <-job.done:
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			unsub()
-			return nil, ctx.Err()
-		}
-		timer.Stop()
-		unsub()
-
-		job.mu.Lock()
-		saveErr := job.saveErr
-		job.mu.Unlock()
-		if saveErr != nil {
-			return nil, fmt.Errorf("persist audit %s: %w", auditID, saveErr)
-		}
-	}
-
-	s.mu.Lock()
-	job, running = s.active[auditID]
-	failedSave, hasFailedSave := s.failedSaves[auditID]
-	s.mu.Unlock()
-
-	sess, err := s.store.Load(auditID)
-	if err != nil {
-		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
-	}
-	if !running && hasFailedSave && failedSave.err != nil {
-		if matchesFailedSave(failedSave, hasFailedSave, sess) {
-			return nil, fmt.Errorf("persist audit %s: %w", auditID, failedSave.err)
-		}
-		s.clearFailedSaveIfAttempt(auditID, failedSave.attemptID)
-	}
-
-	// Durably finalize any dead-owner interrupted attempt detected on load (surfacing save failures).
-	if !running && sess.Status == types.JobInterrupted && sess.ActiveAttempt != nil {
-		sess, err = s.finalizeInterruptedAudit(auditID)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	resp := buildAuditResponse(sess)
-	resp.SessionPath = s.store.SessionPath(auditID)
-	if running && job != nil {
-		snap := job.snapshot()
-		resp.Status = types.JobRunning
-		resp.Progress = &snap
-		resp.NextAction = "call verify_status"
-		resp.Verdict = ""
-		resp.Report = nil
-		resp.MultiModelReport = nil
-	}
-	return resp, nil
-}
-
-// GetStatusWithDetail returns either a compact status summary (default, protecting host context)
-// or the full report when detail == "full".
-func (s *Service) GetStatusWithDetail(ctx context.Context, auditID string, waitSeconds int, detail string, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
-	mode := strings.ToLower(strings.TrimSpace(detail))
-	if mode == "" {
-		mode = "compact"
-	}
-	if mode != "compact" && mode != "full" {
-		return nil, fmt.Errorf("invalid detail %q (allowed: compact, full)", detail)
-	}
-	resp, err := s.GetStatus(ctx, auditID, waitSeconds, onProgress)
-	if err != nil {
-		return nil, err
-	}
-	if mode == "compact" && resp.Status != types.JobRunning {
-		resp.CompactSummary = buildCompactAuditSummary(resp)
-		resp.Report = nil
-		resp.MultiModelReport = nil
-	}
-	return resp, nil
 }
 
 func hasAttemptRecord(sess *types.Session, attemptID string) bool {

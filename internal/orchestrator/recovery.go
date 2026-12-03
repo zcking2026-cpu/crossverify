@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"crossverify/internal/session"
@@ -11,6 +12,36 @@ import (
 )
 
 var errTxNoChange = errors.New("orchestrator: no session mutation required")
+
+type recoveryCoordinator struct {
+	store                *session.Store
+	locks                *session.KeyedMutex
+	jobs                 *jobManager
+	cancelWaitTimeout    func() time.Duration
+	onCancelBeforeReload func(auditID string)
+}
+
+func newRecoveryCoordinator(
+	store *session.Store,
+	locks *session.KeyedMutex,
+	jobs *jobManager,
+	cancelWaitTimeout func() time.Duration,
+	onCancelBeforeReload func(auditID string),
+) *recoveryCoordinator {
+	if locks == nil {
+		locks = session.NewKeyedMutex()
+	}
+	if jobs == nil {
+		jobs = newJobManager()
+	}
+	return &recoveryCoordinator{
+		store:                store,
+		locks:                locks,
+		jobs:                 jobs,
+		cancelWaitTimeout:    cancelWaitTimeout,
+		onCancelBeforeReload: onCancelBeforeReload,
+	}
+}
 
 // restoreUnresolvedPriorFindings atomically restores all unresolved prior findings onto res so a
 // round rejected by post-round snapshot/artifact consistency checks can never permanently close,
@@ -59,35 +90,6 @@ func rollbackRejectedSnapshot(res *types.RoundResult, verdict *types.Verdict, pr
 	return consumedFlip
 }
 
-func (s *Service) recordSaveErr(job *activeJob, auditID, attemptID string, saveErr error) {
-	if saveErr != nil {
-		if job != nil {
-			job.mu.Lock()
-			job.saveErr = saveErr
-			job.mu.Unlock()
-		}
-		s.mu.Lock()
-		s.failedSaves[auditID] = failedSaveState{attemptID: attemptID, err: saveErr}
-		s.mu.Unlock()
-		return
-	}
-	s.clearFailedSave(auditID)
-}
-
-func (s *Service) clearFailedSave(auditID string) {
-	s.mu.Lock()
-	delete(s.failedSaves, auditID)
-	s.mu.Unlock()
-}
-
-func (s *Service) clearFailedSaveIfAttempt(auditID, attemptID string) {
-	s.mu.Lock()
-	if fs, ok := s.failedSaves[auditID]; ok && (attemptID == "" || fs.attemptID == attemptID) {
-		delete(s.failedSaves, auditID)
-	}
-	s.mu.Unlock()
-}
-
 func matchesFailedSave(fs failedSaveState, hasFS bool, sess *types.Session) bool {
 	if !hasFS || fs.err == nil || sess == nil {
 		return false
@@ -98,12 +100,12 @@ func matchesFailedSave(fs failedSaveState, hasFS bool, sess *types.Session) bool
 	return fs.attemptID == "" || (sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == fs.attemptID)
 }
 
-func (s *Service) finalizeInterruptedAudit(auditID string) (*types.Session, error) {
-	unlock := s.lockAudit(auditID)
+func (rc *recoveryCoordinator) FinalizeInterruptedAudit(auditID string) (*types.Session, error) {
+	unlock := rc.locks.Lock(auditID)
 	defer unlock()
 
 	var snapshot *types.Session
-	updated, err := s.store.UpdateTx(auditID, func(fresh *types.Session, _ *session.StoreTx) error {
+	updated, err := rc.store.UpdateTx(auditID, func(fresh *types.Session, _ *session.StoreTx) error {
 		if fresh.Status == types.JobInterrupted && fresh.ActiveAttempt != nil {
 			now := time.Now().UTC()
 			finalizeAttempt(fresh, fresh.ActiveAttempt.AttemptID, fresh.ActiveAttempt.StartedAt, now, string(types.JobInterrupted), 0, fresh.LastError, types.RoundTelemetry{
@@ -122,6 +124,124 @@ func (s *Service) finalizeInterruptedAudit(auditID string) (*types.Session, erro
 		return nil, fmt.Errorf("persist interrupted audit %s: %w", auditID, err)
 	}
 	return updated, nil
+}
+
+func (rc *recoveryCoordinator) Cancel(auditID string) (*types.AuditResponse, error) {
+	if strings.TrimSpace(auditID) == "" {
+		return nil, errors.New("audit_id is required")
+	}
+
+	// F-003: Capture the active in-process job FIRST under jobs mutex BEFORE writing any cancel marker!
+	job, running := rc.jobs.GetActive(auditID)
+
+	var targetAttemptID string
+	if running && job != nil {
+		job.mu.Lock()
+		job.cancelled = true
+		cancelFn := job.cancel
+		targetAttemptID = job.attemptID
+		job.mu.Unlock()
+		if targetAttemptID != "" {
+			if err := rc.store.WriteCancelMarkerForAttempt(auditID, targetAttemptID); err != nil {
+				return nil, err
+			}
+		}
+		if cancelFn != nil {
+			cancelFn()
+		}
+		waitDur := 2 * time.Second
+		if rc.cancelWaitTimeout != nil {
+			if d := rc.cancelWaitTimeout(); d > 0 {
+				waitDur = d
+			}
+		}
+		select {
+		case <-job.done:
+		case <-time.After(waitDur):
+		}
+	}
+	if rc.onCancelBeforeReload != nil {
+		rc.onCancelBeforeReload(auditID)
+	}
+
+	unlock := rc.locks.Lock(auditID)
+	defer unlock()
+
+	if job != nil {
+		job.mu.Lock()
+		saveErr := job.saveErr
+		if job.attemptID != "" {
+			targetAttemptID = job.attemptID
+		}
+		job.mu.Unlock()
+		if saveErr != nil {
+			return nil, fmt.Errorf("persist cancelled audit %s: %w", auditID, saveErr)
+		}
+	}
+
+	curActive, activeOk := rc.jobs.GetActive(auditID)
+	nowLocalRunning := activeOk && curActive != nil
+
+	var snapshot *types.Session
+	var finalized bool
+	var finalizedAttemptID string
+	updated, txErr := rc.store.UpdateTx(auditID, func(sess *types.Session, tx *session.StoreTx) error {
+		shouldFinalize := false
+		if running && job != nil {
+			// Unclaimed local placeholder affects only local prep; claimed local attempts may finalize
+			// on disk ONLY when disk still holds that exact targetAttemptID as JobRunning.
+			if targetAttemptID != "" && sess.Status == types.JobRunning && sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == targetAttemptID {
+				shouldFinalize = true
+			}
+		} else if !nowLocalRunning && (sess.Status == types.JobRunning || sess.Status == types.JobInterrupted) {
+			shouldFinalize = true
+		}
+
+		if !shouldFinalize {
+			snapshot = sess
+			return errTxNoChange
+		}
+
+		markerAttemptID := targetAttemptID
+		if markerAttemptID == "" && sess.ActiveAttempt != nil {
+			markerAttemptID = sess.ActiveAttempt.AttemptID
+		}
+		if !nowLocalRunning || markerAttemptID != "" {
+			if err := tx.WriteCancelMarker(markerAttemptID); err != nil {
+				return err
+			}
+		}
+
+		now := time.Now().UTC()
+		sess.Status = types.JobCancelled
+		sess.LastError = "cancelled by user"
+		sess.UpdatedAt = now
+		if sess.ActiveAttempt != nil {
+			finalizedAttemptID = sess.ActiveAttempt.AttemptID
+			finalizeAttempt(sess, sess.ActiveAttempt.AttemptID, sess.ActiveAttempt.StartedAt, now, string(types.JobCancelled), 0, sess.LastError, types.RoundTelemetry{
+				DurationMs: now.Sub(sess.ActiveAttempt.StartedAt).Milliseconds(),
+			})
+		}
+		sess.Progress = types.ProgressSnapshot{
+			AuditID:   sess.AuditID,
+			Status:    types.JobCancelled,
+			Round:     sess.TotalRounds,
+			Activity:  "cancelled",
+			UpdatedAt: now,
+		}
+		finalized = true
+		return nil
+	})
+	if txErr != nil {
+		if errors.Is(txErr, errTxNoChange) && snapshot != nil {
+			return buildAuditResponse(snapshot), nil
+		}
+		return nil, fmt.Errorf("cancel audit %s: %w", auditID, txErr)
+	}
+	if finalized {
+		rc.jobs.ClearFailedSaveIfAttempt(auditID, finalizedAttemptID)
+	}
+	return buildAuditResponse(updated), nil
 }
 
 // backfillLateWorker reconciles a late worker whose attempt was already finalized on disk

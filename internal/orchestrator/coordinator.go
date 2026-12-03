@@ -16,10 +16,55 @@ import (
 	"crossverify/internal/config"
 	"crossverify/internal/gate"
 	"crossverify/internal/pathutil"
+	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
+
+var errPreLaunchCancelled = errors.New("orchestrator: reverify cancelled before launch")
+
+type roundCoordinator struct {
+	cfg            *config.Config
+	store          *session.Store
+	prompts        *prompts.Builder
+	locks          *session.KeyedMutex
+	jobs           *jobManager
+	dispatcher     *roundDispatcher
+	onReverifyPrep func(auditID string)
+}
+
+func newRoundCoordinator(
+	cfg *config.Config,
+	store *session.Store,
+	promptBuilder *prompts.Builder,
+	locks *session.KeyedMutex,
+	jobs *jobManager,
+	dispatcher *roundDispatcher,
+	onReverifyPrep func(auditID string),
+) *roundCoordinator {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	if promptBuilder == nil {
+		promptBuilder = prompts.NewBuilder(cfg.PromptsDir)
+	}
+	if locks == nil {
+		locks = session.NewKeyedMutex()
+	}
+	if jobs == nil {
+		jobs = newJobManager()
+	}
+	return &roundCoordinator{
+		cfg:            cfg,
+		store:          store,
+		prompts:        promptBuilder,
+		locks:          locks,
+		jobs:           jobs,
+		dispatcher:     dispatcher,
+		onReverifyPrep: onReverifyPrep,
+	}
+}
 
 type roundLaunchOptions struct {
 	maxTurns              int
@@ -145,54 +190,62 @@ func computeCandidateHash(opts []types.CandidateOption, artifactPaths []string, 
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (s *Service) resolveEffectiveMaxTurns(auditType types.AuditType, isSubstantiveReverify bool, reqMaxTurns int) int {
+func resolveEffectiveMaxTurns(cfg *config.Config, auditType types.AuditType, isSubstantiveReverify bool, reqMaxTurns int) int {
 	if reqMaxTurns > 0 {
 		return reqMaxTurns
 	}
-	if isSubstantiveReverify && s.cfg.Defaults.ReverifyMaxTurns > 0 {
-		return s.cfg.Defaults.ReverifyMaxTurns
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	if isSubstantiveReverify && cfg.Defaults.ReverifyMaxTurns > 0 {
+		return cfg.Defaults.ReverifyMaxTurns
 	}
 	switch auditType {
 	case types.AuditDesignOrPlan:
-		if s.cfg.Defaults.DesignMaxTurns > 0 {
-			return s.cfg.Defaults.DesignMaxTurns
+		if cfg.Defaults.DesignMaxTurns > 0 {
+			return cfg.Defaults.DesignMaxTurns
 		}
 	case types.AuditOptionSelection:
-		if s.cfg.Defaults.OptionSelectionMaxTurns > 0 {
-			return s.cfg.Defaults.OptionSelectionMaxTurns
+		if cfg.Defaults.OptionSelectionMaxTurns > 0 {
+			return cfg.Defaults.OptionSelectionMaxTurns
 		}
 		return config.DefaultOptionSelectionMaxTurns
 	}
-	if s.cfg.Defaults.MaxTurnsPerRound > 0 {
-		return s.cfg.Defaults.MaxTurnsPerRound
+	if cfg.Defaults.MaxTurnsPerRound > 0 {
+		return cfg.Defaults.MaxTurnsPerRound
 	}
 	return 20
 }
 
-func (s *Service) resolveEffectiveEffort(auditType types.AuditType, isSubstantiveReverify bool, reqEffort, modelDefault string) string {
+func resolveEffectiveEffort(cfg *config.Config, auditType types.AuditType, isSubstantiveReverify bool, reqEffort, modelDefault string) string {
 	if reqEffort != "" {
 		return reqEffort
 	}
-	if isSubstantiveReverify && s.cfg.Defaults.ReverifyReasoningEffort != "" {
-		return s.cfg.Defaults.ReverifyReasoningEffort
+	if cfg == nil {
+		return modelDefault
+	}
+	if isSubstantiveReverify && cfg.Defaults.ReverifyReasoningEffort != "" {
+		return cfg.Defaults.ReverifyReasoningEffort
 	}
 	switch auditType {
 	case types.AuditDesignOrPlan:
-		if s.cfg.Defaults.DesignReasoningEffort != "" {
-			return s.cfg.Defaults.DesignReasoningEffort
+		if cfg.Defaults.DesignReasoningEffort != "" {
+			return cfg.Defaults.DesignReasoningEffort
 		}
 	case types.AuditOptionSelection:
-		if s.cfg.Defaults.OptionSelectionReasoningEffort != "" {
-			return s.cfg.Defaults.OptionSelectionReasoningEffort
+		if cfg.Defaults.OptionSelectionReasoningEffort != "" {
+			return cfg.Defaults.OptionSelectionReasoningEffort
 		}
 	}
 	return modelDefault
 }
 
-func (s *Service) baselineEffortForModel(m types.ModelConfig, fallback string) string {
-	for _, cfgM := range s.cfg.Models {
-		if strings.EqualFold(cfgM.Alias, m.Alias) || strings.EqualFold(cfgM.Model, m.Model) {
-			return cfgM.ReasoningEffort
+func baselineEffortForModel(cfg *config.Config, m types.ModelConfig, fallback string) string {
+	if cfg != nil {
+		for _, cfgM := range cfg.Models {
+			if strings.EqualFold(cfgM.Alias, m.Alias) || strings.EqualFold(cfgM.Model, m.Model) {
+				return cfgM.ReasoningEffort
+			}
 		}
 	}
 	return fallback
@@ -596,7 +649,454 @@ func hashScopeDiskArtifacts(sb *sandbox.Sandbox, req types.StartAuditRequest) (a
 	return allPaths, hashes, unhashable
 }
 
-func (s *Service) prepareReverifyRound(
+func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAuditRequest, hostClientName string) (string, *activeJob, error) {
+	if strings.TrimSpace(req.WorkspacePath) == "" {
+		return "", nil, errors.New("workspace_path is required")
+	}
+	if strings.TrimSpace(req.Objective) == "" {
+		return "", nil, errors.New("objective is required")
+	}
+	if req.AuditType == "" {
+		req.AuditType = types.AuditCodeDelivery
+	}
+	switch req.AuditType {
+	case types.AuditCodeDelivery, types.AuditDesignOrPlan, types.AuditGeneralArtifact, types.AuditOptionSelection:
+	default:
+		return "", nil, fmt.Errorf("invalid audit_type %q", req.AuditType)
+	}
+	if req.DeliveryMode != "" {
+		req.DeliveryMode = types.DeliveryMode(strings.ToLower(strings.TrimSpace(string(req.DeliveryMode))))
+		switch req.DeliveryMode {
+		case types.DeliveryPreCommit, types.DeliveryCommitted:
+		default:
+			return "", nil, fmt.Errorf("invalid delivery_mode %q (allowed: pre_commit, committed)", req.DeliveryMode)
+		}
+	} else if req.AuditType == types.AuditCodeDelivery {
+		req.DeliveryMode = types.DeliveryPreCommit
+	}
+	if (req.AuditType == types.AuditDesignOrPlan || req.AuditType == types.AuditGeneralArtifact) &&
+		len(req.ArtifactPaths) == 0 && strings.TrimSpace(req.ArtifactText) == "" {
+		return "", nil, fmt.Errorf("audit_type %q requires artifact_paths or artifact_text", req.AuditType)
+	}
+	if req.AuditType == types.AuditOptionSelection {
+		cleanOpts, err := normalizeAndValidateOptions(req.Options)
+		if err != nil {
+			return "", nil, err
+		}
+		req.Options = cleanOpts
+	}
+
+	effOverride, err := config.ValidateReasoningEffort(req.ReasoningEffort)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := config.ValidateOverrideMaxTurns(req.MaxTurns); err != nil {
+		return "", nil, err
+	}
+
+	normWS, err := config.NormalizeWorkspacePath(req.WorkspacePath)
+	if err != nil {
+		return "", nil, err
+	}
+	hostFamily := config.DetectHostFamily(req.CallerFamily, os.Getenv("CROSSVERIFY_HOST_FAMILY"), hostClientName)
+	reviewers, err := config.SelectReviewers(rc.cfg, config.SelectionRequest{
+		HostFamily:      hostFamily,
+		Models:          req.Models,
+		ReviewerCount:   req.ReviewerCount,
+		TargetFamilies:  req.TargetFamilies,
+		AllowSameFamily: req.AllowSameFamily,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+
+	var trustedCmds map[string]types.VerifyCommand
+	var trustWarnings []string
+	if req.AuditType != types.AuditOptionSelection {
+		trustedCmds, trustWarnings = config.ResolveTrustedCommands(rc.cfg, normWS)
+	}
+	denyGlobs := config.ResolveProjectDenyGlobs(rc.cfg, normWS)
+	sb, err := sandbox.New(req.WorkspacePath, trustedCmds, denyGlobs)
+	if err != nil {
+		return "", nil, err
+	}
+
+	auditID := session.NewAuditID()
+	attemptID := session.NewAttemptID()
+	now := time.Now().UTC()
+	sess := &types.Session{
+		SchemaVersion:   types.CurrentSessionSchemaVersion,
+		AuditID:         auditID,
+		Status:          types.JobRunning,
+		OwnerPID:        os.Getpid(),
+		HostFamily:      hostFamily,
+		AuditType:       req.AuditType,
+		DeliveryMode:    req.DeliveryMode,
+		WorkspacePath:   normWS,
+		Request:         req,
+		ExplicitTargets: len(req.Models) > 0 || len(req.TargetFamilies) > 0,
+		MaxRounds:       rc.cfg.Defaults.MaxRounds,
+		ActiveAttempt:   &types.ActiveAttempt{AttemptID: attemptID, StartedAt: now},
+		Reviewers:       map[string]*types.ReviewerState{},
+		ReviewerOrder:   make([]string, 0, len(reviewers)),
+		Warnings:        trustWarnings,
+		Progress: types.ProgressSnapshot{
+			AuditID:   auditID,
+			Status:    types.JobRunning,
+			Round:     1,
+			Activity:  "starting verification audit",
+			UpdatedAt: now,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	for _, m := range reviewers {
+		sess.ReviewerOrder = append(sess.ReviewerOrder, m.Alias)
+		sess.Reviewers[m.Alias] = &types.ReviewerState{Model: m}
+	}
+	var pendingInline *types.InlineArtifactRev
+	if strings.TrimSpace(req.ArtifactText) != "" {
+		rev := session.ComputeInlineRev(1, "", req.ArtifactText)
+		pendingInline = &rev
+	}
+
+	allScopePaths, artifactHashes, unhashableArtifacts := hashScopeDiskArtifacts(sb, req)
+	reqPathsBy := map[string][]string{}
+	for _, alias := range sess.ReviewerOrder {
+		reqPathsBy[alias] = append([]string{}, allScopePaths...)
+	}
+
+	candHash := ""
+	if req.AuditType == types.AuditOptionSelection {
+		if h, herr := computeCandidateHash(req.Options, req.ArtifactPaths, artifactHashes, unhashableArtifacts, pendingInline); herr == nil {
+			candHash = h
+		} else {
+			sess.Warnings = appendUniqueWarnings(sess.Warnings, "option_selection artifact hashing unavailable (caching disabled): "+herr.Error())
+		}
+	}
+
+	if err := rc.store.ClearCancelMarker(auditID); err != nil {
+		return "", nil, err
+	}
+	if err := rc.store.Save(sess); err != nil {
+		return "", nil, err
+	}
+	rc.jobs.ClearFailedSave(auditID)
+
+	var gitCtx *types.TrustedGitContext
+	codeRevHash := ""
+	if req.AuditType == types.AuditCodeDelivery {
+		gc := sb.CollectTrustedGitContext(ctx, req.DiffBase, req.DeliveryMode)
+		gitCtx = &gc
+		if h, herr := computeCodeRevHash(sb, gitCtx, req.DeliveryMode, artifactHashes, unhashableArtifacts, pendingInline); herr == nil {
+			codeRevHash = h
+		}
+	}
+
+	sysPrompt := rc.prompts.SystemPrompt(req.AuditType, sb.TrustedCommandIDs())
+	userPrompt := rc.prompts.InitialUserPromptWithContext(req, gitCtx)
+
+	opts := roundLaunchOptions{
+		maxTurns:        resolveEffectiveMaxTurns(rc.cfg, req.AuditType, false, req.MaxTurns),
+		reqEffort:       effOverride,
+		isSubstRev:      false,
+		trustedCmds:     trustedCmds,
+		requiredPathsBy: reqPathsBy,
+		artifactHashes:  artifactHashes,
+		gitCtx:          gitCtx,
+		submittedOpts:   optionIDs(req.Options),
+		candidateHash:   candHash,
+		codeRevHash:     codeRevHash,
+		attemptID:       attemptID,
+		attemptStart:    now,
+	}
+
+	job := rc.dispatcher.LaunchRound(sess, sb, sess.ReviewerOrder, sysPrompt, func(alias string, st *types.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
+		return userPrompt
+	}, req.HostCommandOutputs, pendingInline, true, false, "", nil, opts)
+
+	return auditID, job, nil
+}
+
+func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequest) (string, *activeJob, *types.AuditResponse, error) {
+	if strings.TrimSpace(req.AuditID) == "" {
+		return "", nil, nil, errors.New("audit_id is required")
+	}
+	effOverride, err := config.ValidateReasoningEffort(req.ReasoningEffort)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if err := config.ValidateOverrideMaxTurns(req.MaxTurns); err != nil {
+		return "", nil, nil, err
+	}
+
+	// Atomically reserve req.AuditID in jobs BEFORE loading/mutating session to prevent TOCTOU races.
+	// F-012: Wire a real cancellable prepCtx into the placeholder so Cancel() during snapshot preparation
+	// immediately interrupts Git/artifact prep and prevents launching the provider round.
+	prepCtx, prepCancel := context.WithCancel(ctx)
+	placeholder := &activeJob{
+		done: make(chan struct{}),
+		progress: types.ProgressSnapshot{
+			AuditID:   req.AuditID,
+			Status:    types.JobRunning,
+			Activity:  "preparing re-verification round",
+			UpdatedAt: time.Now().UTC(),
+		},
+	}
+	placeholder.cancel = func() {
+		placeholder.mu.Lock()
+		placeholder.cancelled = true
+		placeholder.mu.Unlock()
+		prepCancel()
+	}
+	failedSave, hasFailedSave, err := rc.jobs.Reserve(req.AuditID, placeholder)
+	if err != nil {
+		prepCancel()
+		return "", nil, nil, err
+	}
+
+	launched := false
+	defer func() {
+		prepCancel()
+		if !launched {
+			rc.jobs.Complete(req.AuditID, placeholder)
+			close(placeholder.done)
+		}
+	}()
+
+	abortPreLaunchCancel := func(attemptID string, attemptStart time.Time) (*types.AuditResponse, error) {
+		if attemptID == "" {
+			// Cancelled before Step A claimed an attempt on disk: return a read-only cancelled view
+			// without opening UpdateTx or mutating persisted disk state.
+			clean, lerr := rc.store.Load(req.AuditID)
+			if lerr != nil {
+				return nil, fmt.Errorf("load audit %s during cancellation: %w", req.AuditID, lerr)
+			}
+			resp := buildAuditResponse(clean)
+			resp.Status = types.JobCancelled
+			resp.Error = "cancelled by user"
+			return resp, nil
+		}
+
+		unlock := rc.locks.Lock(req.AuditID)
+		defer unlock()
+
+		var snapshot *types.Session
+		updated, txErr := rc.store.UpdateTx(req.AuditID, func(clean *types.Session, _ *session.StoreTx) error {
+			nowC := time.Now().UTC()
+			if clean.ActiveAttempt != nil && clean.ActiveAttempt.AttemptID == attemptID && !hasAttemptRecord(clean, attemptID) {
+				finalizeAttempt(clean, attemptID, attemptStart, nowC, string(types.JobCancelled), 0, "cancelled by user", types.RoundTelemetry{
+					DurationMs: nowC.Sub(attemptStart).Milliseconds(),
+				})
+				clean.Status = types.JobCancelled
+				clean.LastError = "cancelled by user"
+				clean.UpdatedAt = nowC
+				clean.Progress = types.ProgressSnapshot{
+					AuditID:   clean.AuditID,
+					Status:    types.JobCancelled,
+					Round:     clean.TotalRounds,
+					Activity:  "cancelled",
+					UpdatedAt: nowC,
+				}
+				return nil
+			}
+			snapshot = clean
+			return errTxNoChange
+		})
+		if txErr != nil {
+			if errors.Is(txErr, errTxNoChange) && snapshot != nil {
+				if snapshot.Status != types.JobCancelled && hasAttemptRecord(snapshot, attemptID) {
+					// Attempt was cancelled earlier, then superseded by a newer attempt; return cancelled view.
+					resp := buildAuditResponse(snapshot)
+					resp.Status = types.JobCancelled
+					resp.Error = "cancelled by user"
+					return resp, nil
+				}
+				return buildAuditResponse(snapshot), nil
+			}
+			return nil, fmt.Errorf("save cancelled audit %s: %w", req.AuditID, txErr)
+		}
+		return buildAuditResponse(updated), nil
+	}
+
+	sess, err := rc.store.Load(req.AuditID)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("load audit %s: %w", req.AuditID, err)
+	}
+	if sess.Status == types.JobRunning {
+		if !matchesFailedSave(failedSave, hasFailedSave, sess) {
+			return "", nil, nil, fmt.Errorf("audit %s is currently running in another process (pid %d)", req.AuditID, sess.OwnerPID)
+		}
+	}
+
+	// Validate request options and sandbox BEFORE transitioning session to JobRunning on disk.
+	var validatedOpts []types.CandidateOption
+	if sess.AuditType == types.AuditOptionSelection && len(req.Options) > 0 {
+		cleanOpts, oerr := normalizeAndValidateOptions(req.Options)
+		if oerr != nil {
+			return "", nil, nil, oerr
+		}
+		validatedOpts = cleanOpts
+		req.Options = cleanOpts
+	}
+	ws := strings.TrimSpace(sess.WorkspacePath)
+	if ws == "" {
+		ws = sess.Request.WorkspacePath
+	}
+	var trustedCmds map[string]types.VerifyCommand
+	var trustWarnings []string
+	if sess.AuditType != types.AuditOptionSelection {
+		trustedCmds, trustWarnings = config.ResolveTrustedCommands(rc.cfg, ws)
+	}
+	denyGlobs := config.ResolveProjectDenyGlobs(rc.cfg, ws)
+	sb, err := sandbox.New(ws, trustedCmds, denyGlobs)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	// Step A (Attempt Claim): Atomically finalize any dangling interrupted attempt, clear any stale
+	// cancel marker, and persist JobRunning + ActiveAttempt inside cross-process Store.UpdateTx
+	// BEFORE slow Git/artifact preparation.
+	attemptID := session.NewAttemptID()
+	attemptStart := time.Now().UTC()
+	var priorStatus types.JobStatus
+
+	claimSess, claimErr := func() (*types.Session, error) {
+		unlock := rc.locks.Lock(req.AuditID)
+		defer unlock()
+
+		claimed, txErr := rc.store.UpdateTx(req.AuditID, func(diskSess *types.Session, tx *session.StoreTx) error {
+			if placeholder.isCancelled() || prepCtx.Err() != nil {
+				return errPreLaunchCancelled
+			}
+			if diskSess.Status == types.JobRunning && !matchesFailedSave(failedSave, hasFailedSave, diskSess) {
+				return fmt.Errorf("audit %s is currently running in another process (pid %d)", req.AuditID, diskSess.OwnerPID)
+			}
+			priorStatus = diskSess.Status
+			if matchesFailedSave(failedSave, hasFailedSave, diskSess) {
+				priorStatus = types.JobInterrupted
+			}
+			if diskSess.ActiveAttempt != nil {
+				finalizeAttempt(diskSess, diskSess.ActiveAttempt.AttemptID, diskSess.ActiveAttempt.StartedAt, attemptStart, string(types.JobInterrupted), 0, diskSess.LastError, types.RoundTelemetry{})
+			}
+			if err := tx.ClearCancelMarker(); err != nil {
+				return err
+			}
+			diskSess.Status = types.JobRunning
+			diskSess.OwnerPID = os.Getpid()
+			diskSess.LastError = ""
+			diskSess.UpdatedAt = attemptStart
+			diskSess.ActiveAttempt = &types.ActiveAttempt{AttemptID: attemptID, StartedAt: attemptStart}
+			diskSess.Progress = types.ProgressSnapshot{
+				AuditID:   diskSess.AuditID,
+				Status:    types.JobRunning,
+				Round:     diskSess.TotalRounds + 1,
+				Activity:  "preparing re-verification round",
+				UpdatedAt: attemptStart,
+			}
+			return nil
+		})
+		if txErr != nil {
+			return nil, txErr
+		}
+		placeholder.mu.Lock()
+		placeholder.attemptID = attemptID
+		placeholder.mu.Unlock()
+		return claimed, nil
+	}()
+	if claimErr != nil {
+		if errors.Is(claimErr, errPreLaunchCancelled) {
+			resp, cerr := abortPreLaunchCancel("", attemptStart)
+			return req.AuditID, nil, resp, cerr
+		}
+		return "", nil, nil, claimErr
+	}
+	rc.jobs.ClearFailedSave(req.AuditID)
+
+	// Run preparation + test prep hook STRICTLY OUTSIDE locks.
+	prepRes := rc.prepareReverifyRound(prepCtx, claimSess, priorStatus, req, validatedOpts, sb, trustWarnings)
+	if rc.onReverifyPrep != nil {
+		rc.onReverifyPrep(claimSess.AuditID)
+	}
+
+	// Step B (Pre-Launch Commit): Atomically verify neither same-process nor cross-process
+	// cancellation arrived during preparation before persisting updated Request and launching work.
+	launchSess, preLaunchErr := func() (*types.Session, error) {
+		unlock := rc.locks.Lock(claimSess.AuditID)
+		defer unlock()
+
+		now := time.Now().UTC()
+		return rc.store.UpdateTx(claimSess.AuditID, func(freshSess *types.Session, tx *session.StoreTx) error {
+			if placeholder.isCancelled() || prepCtx.Err() != nil || tx.IsCancelRequested(attemptID) ||
+				freshSess.ActiveAttempt == nil || freshSess.ActiveAttempt.AttemptID != attemptID || hasAttemptRecord(freshSess, attemptID) {
+				return errPreLaunchCancelled
+			}
+			freshSess.Status = types.JobRunning
+			freshSess.OwnerPID = os.Getpid()
+			freshSess.LastError = ""
+			freshSess.UpdatedAt = now
+			freshSess.Request = prepRes.updatedRequest
+			freshSess.Warnings = prepRes.warnings
+			activityMsg := fmt.Sprintf("starting re-verification round (%d reviewer(s))", len(prepRes.toRun))
+			if req.TriageOnly {
+				activityMsg = fmt.Sprintf("starting pre-code triage alignment round (%d reviewer(s))", len(prepRes.toRun))
+			}
+			freshSess.Progress = types.ProgressSnapshot{
+				AuditID:   freshSess.AuditID,
+				Status:    types.JobRunning,
+				Round:     freshSess.TotalRounds + 1,
+				Activity:  activityMsg,
+				UpdatedAt: now,
+			}
+			return nil
+		})
+	}()
+	if preLaunchErr != nil {
+		if errors.Is(preLaunchErr, errPreLaunchCancelled) {
+			resp, cerr := abortPreLaunchCancel(attemptID, attemptStart)
+			return req.AuditID, nil, resp, cerr
+		}
+		rc.jobs.RecordSaveErr(placeholder, claimSess.AuditID, attemptID, preLaunchErr)
+		return "", nil, nil, preLaunchErr
+	}
+	rc.jobs.ClearFailedSave(launchSess.AuditID)
+
+	isSubstRev := launchSess.SubstantiveRound > 0
+	sysPrompt := rc.prompts.SystemPrompt(launchSess.AuditType, sb.TrustedCommandIDs())
+	opts := roundLaunchOptions{
+		maxTurns:              resolveEffectiveMaxTurns(rc.cfg, launchSess.AuditType, isSubstRev, req.MaxTurns),
+		reqEffort:             effOverride,
+		isSubstRev:            isSubstRev,
+		triageOnly:            req.TriageOnly,
+		trustedCmds:           trustedCmds,
+		requiredPathsBy:       prepRes.reqPathsBy,
+		unchangedPriorBy:      prepRes.unchangedPriorBy,
+		unchangedKnownBy:      prepRes.unchangedKnownBy,
+		verifiedStage1By:      prepRes.verifiedStage1By,
+		verifiedStage1KnownBy: prepRes.verifiedStage1KnownBy,
+		codeRevChangedBy:      prepRes.codeRevChangedBy,
+		artifactHashes:        prepRes.artifactHashes,
+		gitCtx:                prepRes.gitCtx,
+		submittedOpts:         prepRes.submittedOpts,
+		candidateHash:         prepRes.candHash,
+		codeRevHash:           prepRes.codeRevHash,
+		priorFindingsBy:       prepRes.priorFindingsBy,
+		pendingArchivedBy:     prepRes.pendingArchivedBy,
+		attemptID:             attemptID,
+		attemptStart:          attemptStart,
+	}
+
+	job := rc.dispatcher.LaunchRound(launchSess, sb, prepRes.toRun, sysPrompt, func(alias string, st *types.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
+		allArch := append([]types.Finding{}, st.ArchivedFindings...)
+		allArch = append(allArch, prepRes.pendingArchivedBy[alias]...)
+		return rc.prompts.ReverifyUserPromptWithDeltaHints(launchSess.Request, req, priorF, allArch, priorFailed, prepRes.inlineRev, req.ColdStart, prepRes.gitCtx, prepRes.deltaHintsBy[alias])
+	}, req.HostCommandOutputs, prepRes.inlineRev, prepRes.commitInlineRev, req.ColdStart, req.AuthorResponse, placeholder, opts)
+	launched = true
+
+	return launchSess.AuditID, job, nil, nil
+}
+
+func (rc *roundCoordinator) prepareReverifyRound(
 	prepCtx context.Context,
 	sess *types.Session,
 	priorStatus types.JobStatus,
@@ -709,7 +1209,7 @@ func (s *Service) prepareReverifyRound(
 	// F-015 code_delivery workspace revision binding, and F-006 v2 provenance gating.
 	scope := req.ReverifyScope
 	if scope == "" {
-		scope = s.cfg.Defaults.ReverifyScope
+		scope = rc.cfg.Defaults.ReverifyScope
 	}
 	if scope == "" {
 		scope = types.ScopeFailingOnly
