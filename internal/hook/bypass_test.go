@@ -3802,6 +3802,11 @@ func TestHookIncludeIfGitdirSlashAndAliasParity(t *testing.T) {
 	aliasGitdirCond := aliasSlash + "/"
 	relAliasGitDir := filepath.Base(aliasDir) + "/.git"
 	relWorkTree := filepath.Base(repo)
+	realAliasParent := aliasParent
+	if resolvedParent, err := filepath.EvalSymlinks(aliasParent); err == nil && resolvedParent != "" {
+		realAliasParent = resolvedParent
+	}
+	relAliasGitdirCond := strings.TrimRight(filepath.ToSlash(filepath.Join(realAliasParent, filepath.Base(aliasDir))), "/") + "/"
 
 	incCfg := filepath.Join(t.TempDir(), "inc_alias.cfg")
 	if err := os.WriteFile(incCfg, []byte("[remote \"origin\"]\n\tpush = refs/heads/other:refs/heads/main\n"), 0o600); err != nil {
@@ -3820,12 +3825,12 @@ func TestHookIncludeIfGitdirSlashAndAliasParity(t *testing.T) {
 	if !strings.Contains(string(dryOut), "refs/heads/other") {
 		t.Fatalf("expected real git push --dry-run with includeIf.gitdir:%s to push refs/heads/other, got:\n%s", aliasGitdirCond, string(dryOut))
 	}
-	// Also confirm relative forward-slash GIT_DIR from aliasParent matches `includeIf.gitdir:<aliasSlash>/` in real Git!
-	dryRelCmd := exec.Command("git", "-c", fmt.Sprintf("includeIf.gitdir:%s.path=%s", aliasGitdirCond, incSlash), "push", "--dry-run", "--porcelain", "origin")
+	// Also confirm relative forward-slash GIT_DIR from aliasParent matches `includeIf.gitdir:<realAliasParent>/<aliasName>/` in real Git!
+	dryRelCmd := exec.Command("git", "-c", fmt.Sprintf("includeIf.gitdir:%s.path=%s", relAliasGitdirCond, incSlash), "push", "--dry-run", "--porcelain", "origin")
 	dryRelCmd.Dir = aliasParent
 	dryRelCmd.Env = append(os.Environ(), "GIT_DIR="+relAliasGitDir, "GIT_WORK_TREE="+relWorkTree)
 	if out, err := dryRelCmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "refs/heads/other") {
-		t.Fatalf("expected real git with relative forward-slash GIT_DIR=%s to match includeIf.gitdir:%s, err=%v\n%s", relAliasGitDir, aliasGitdirCond, err, string(out))
+		t.Fatalf("expected real git with relative forward-slash GIT_DIR=%s to match includeIf.gitdir:%s, err=%v\n%s", relAliasGitDir, relAliasGitdirCond, err, string(out))
 	}
 
 	// Hook MUST match real Git and DENY all invocations using the alias GIT_DIR + includeIf.gitdir!
@@ -3839,11 +3844,11 @@ func TestHookIncludeIfGitdirSlashAndAliasParity(t *testing.T) {
 		}
 	}
 	// Relative forward-slash GIT_DIR + GIT_WORK_TREE from aliasParent MUST preserve forward slashes and DENY!
-	if dec, _, raw := runPreToolJSON(t, sessDir, aliasParent, fmt.Sprintf(`GIT_DIR="%s" GIT_WORK_TREE="%s" git -c "includeIf.gitdir:%s.path=%s" push`, relAliasGitDir, relWorkTree, aliasGitdirCond, incSlash)); dec != "deny" {
+	if dec, _, raw := runPreToolJSON(t, sessDir, aliasParent, fmt.Sprintf(`GIT_DIR="%s" GIT_WORK_TREE="%s" git -c "includeIf.gitdir:%s.path=%s" push`, relAliasGitDir, relWorkTree, relAliasGitdirCond, incSlash)); dec != "deny" {
 		t.Fatalf("expected relative forward-slash GIT_DIR includeIf push to DENY, got %s", raw)
 	}
 
-	// Also verify includeIf.gitdir in global config file (not just -c) with GIT_DIR=<aliasSlash>/.git!
+	// Also verify includeIf.gitdir in global config file (not just -c) with GIT_DIR=<aliasSlash>/.git and relative GIT_DIR!
 	if err := os.WriteFile(globalCfg, []byte(fmt.Sprintf("[includeIf \"gitdir:%s\"]\n\tpath = %s\n", aliasGitdirCond, incSlash)), 0o600); err != nil {
 		t.Fatalf("write globalCfg includeIf: %v", err)
 	}
@@ -3855,6 +3860,15 @@ func TestHookIncludeIfGitdirSlashAndAliasParity(t *testing.T) {
 	}
 	if dec, _, raw := runPreToolJSON(t, sessDir, aliasDir, fmt.Sprintf(`GIT_DIR="%s" git push`, aliasGitDirSlash)); dec != "deny" {
 		t.Fatalf("expected GIT_DIR=%s with global includeIf.gitdir to DENY, got %s", aliasGitDirSlash, raw)
+	}
+	if err := os.WriteFile(globalCfg, []byte(fmt.Sprintf("[includeIf \"gitdir:%s\"]\n\tpath = %s\n", relAliasGitdirCond, incSlash)), 0o600); err != nil {
+		t.Fatalf("write globalCfg rel includeIf: %v", err)
+	}
+	dryGlobalRelCmd := exec.Command("git", "push", "--dry-run", "--porcelain", "origin")
+	dryGlobalRelCmd.Dir = aliasParent
+	dryGlobalRelCmd.Env = append(os.Environ(), "GIT_DIR="+relAliasGitDir, "GIT_WORK_TREE="+relWorkTree)
+	if out, err := dryGlobalRelCmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "refs/heads/other") {
+		t.Fatalf("expected real git with relative GIT_DIR=%s and global includeIf.gitdir:%s to push other, err=%v\n%s", relAliasGitDir, relAliasGitdirCond, err, string(out))
 	}
 	if dec, _, raw := runPreToolJSON(t, sessDir, aliasParent, fmt.Sprintf(`GIT_DIR="%s" GIT_WORK_TREE="%s" git push`, relAliasGitDir, relWorkTree)); dec != "deny" {
 		t.Fatalf("expected relative forward-slash GIT_DIR=%s with global includeIf.gitdir to DENY, got %s", relAliasGitDir, raw)

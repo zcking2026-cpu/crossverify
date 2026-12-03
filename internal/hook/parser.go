@@ -2036,8 +2036,6 @@ func scanLeadingEnvAndCallWithTokens(
 	segEnv = copyEnvMap(initEnv)
 	ignoreProcEnv = initIgnoreEnv
 
-	caseInsensitive := runtime.GOOS == "windows" || dialect == DialectPowerShell || dialect == DialectCmd
-
 	applyEnv := func(name, val string, dyn bool) {
 		if dyn && dynGitEnvErr == "" {
 			dynGitEnvErr = fmt.Sprintf("CrossVerify gate: dynamically expanded environment variable %s cannot be resolved statically; failing closed.", name)
@@ -2068,7 +2066,7 @@ func scanLeadingEnvAndCallWithTokens(
 		if (dialect == DialectPOSIX || autoCompat) && !tok.leadQuoted() {
 			if eq := strings.IndexByte(tok.val, '='); eq > 0 && isEnvAssignKey(tok.val[:eq]) {
 				rawName := tok.val[:eq]
-				tokCI := caseInsensitive || hasPowerShellEnvPrefix(rawName)
+				tokCI := runtime.GOOS == "windows" || hasPowerShellEnvPrefix(rawName)
 				key := canonicalTrackedEnvKeyWithCase(rawName, tokCI)
 				rawVal := tok.val[eq+1:]
 				val := unwrapEnvAssignmentValue(rawVal)
@@ -6339,8 +6337,6 @@ func parseCommandRecursive(
 		}
 	}
 
-	caseInsensitive := runtime.GOOS == "windows" || dialect == DialectPowerShell || dialect == DialectCmd
-
 	applyEnv := func(idx, gd, wt *string, name, val string) {
 		switch name {
 		case "GIT_INDEX_FILE":
@@ -6627,7 +6623,7 @@ func parseCommandRecursive(
 					sessionOverrideToken = ""
 					continue
 				}
-				ci := caseInsensitive || u.caseInsensitive
+				ci := runtime.GOOS == "windows" || u.caseInsensitive
 				key := canonicalTrackedEnvKeyWithCase(u.name, ci)
 				isGitOrCfg := canonicalGitEnvKeyWithCase(key, ci) != "" || canonicalGitConfigEnvKeyWithCase(key, ci) != ""
 				isOverrideTok := canonicalOverrideTokenEnvKeyWithCase(key, ci) != ""
@@ -7796,7 +7792,7 @@ func evaluateCommandTokens(
 				}
 			}
 			repoKey, repoOK, mutKey, mutOK := getKeys()
-			gitCfgEnvOverrides, gitCfgEnvUnset, gitCfgEnvErr := extractGitConfigEnvState(segEnv, caseInsensitive)
+			gitCfgEnvOverrides, gitCfgEnvUnset, gitCfgEnvErr := extractGitConfigEnvState(segEnv, runtime.GOOS == "windows")
 			effectiveCfgErr := configEnvErr
 			if effectiveCfgErr == "" {
 				effectiveCfgErr = gitCfgEnvErr
