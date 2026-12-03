@@ -23,7 +23,7 @@ import (
 	"strings"
 	"time"
 
-	"crossverify/internal/types"
+	"crossverify/internal/persistence"
 )
 
 const (
@@ -315,7 +315,7 @@ func IsValidCanonicalGitRef(ref string) bool {
 }
 
 // ComputeOverrideAuthFingerprint computes sha256(SaltHex + ":" + HashHex).
-func ComputeOverrideAuthFingerprint(auth *types.HumanOverrideAuth) string {
+func ComputeOverrideAuthFingerprint(auth *persistence.HumanOverrideAuth) string {
 	if auth == nil {
 		return ""
 	}
@@ -346,8 +346,8 @@ func buildOverrideAuthRecord(passphrase string, now time.Time) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive pbkdf2 key: %w", err)
 	}
-	rec := types.HumanOverrideAuth{
-		SchemaVersion: types.CurrentOverrideAuthSchemaVersion,
+	rec := persistence.HumanOverrideAuth{
+		SchemaVersion: persistence.CurrentOverrideAuthSchemaVersion,
 		Algorithm:     "pbkdf2-sha256",
 		Iterations:    OverridePBKDF2Iterations,
 		SaltHex:       hex.EncodeToString(salt),
@@ -483,7 +483,7 @@ func InitHumanOverrideAuth(authPath, passphrase string, now time.Time) error {
 	})
 }
 
-func loadAndValidateOverrideAuth(authPath string) (*types.HumanOverrideAuth, []byte, []byte, error) {
+func loadAndValidateOverrideAuth(authPath string) (*persistence.HumanOverrideAuth, []byte, []byte, error) {
 	if strings.TrimSpace(authPath) == "" {
 		return nil, nil, nil, errors.New("override auth path is empty")
 	}
@@ -491,11 +491,11 @@ func loadAndValidateOverrideAuth(authPath string) (*types.HumanOverrideAuth, []b
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("read override auth %s: %w", authPath, err)
 	}
-	var auth types.HumanOverrideAuth
+	var auth persistence.HumanOverrideAuth
 	if err := json.Unmarshal(raw, &auth); err != nil {
 		return nil, nil, nil, fmt.Errorf("parse override auth %s: %w", authPath, err)
 	}
-	if auth.SchemaVersion != types.CurrentOverrideAuthSchemaVersion {
+	if auth.SchemaVersion != persistence.CurrentOverrideAuthSchemaVersion {
 		return nil, nil, nil, fmt.Errorf("unsupported override auth schema_version %d", auth.SchemaVersion)
 	}
 	if auth.Algorithm != "pbkdf2-sha256" {
@@ -638,7 +638,7 @@ func (s *Store) withOverrideReadLock(overrideID string, fn func() error) error {
 	return s.withReadLock(overrideLockKey(overrideID), s.overridePath(overrideID), s.overrideLockPath(overrideID), "override", fn)
 }
 
-func validateOverrideActionAndSnapshot(rec *types.HumanOverride, schemaVersion int) error {
+func validateOverrideActionAndSnapshot(rec *persistence.HumanOverride, schemaVersion int) error {
 	if rec == nil {
 		return errors.New("override record is nil")
 	}
@@ -674,7 +674,7 @@ func validateOverrideActionAndSnapshot(rec *types.HumanOverride, schemaVersion i
 			if !isValidGitHexOID(snap.CommitSHA) || !isValidGitHexOID(snap.TreeSHA) {
 				return errors.New("push override AuthorizedRefs entry has invalid commit/tree SHA")
 			}
-			if schemaVersion >= types.CurrentOverrideRecordSchemaVersion {
+			if schemaVersion >= persistence.CurrentOverrideRecordSchemaVersion {
 				if !IsValidCanonicalGitRef(snap.Ref) {
 					return fmt.Errorf("push override AuthorizedRefs ref %q must be a canonical non-empty refs/* ref", snap.Ref)
 				}
@@ -698,7 +698,7 @@ func validateOverrideActionAndSnapshot(rec *types.HumanOverride, schemaVersion i
 		if len(rec.AuthorizedRefs) == 0 {
 			return errors.New("merge override requires at least one AuthorizedRefs snapshot")
 		}
-		if schemaVersion >= types.CurrentOverrideRecordSchemaVersion {
+		if schemaVersion >= persistence.CurrentOverrideRecordSchemaVersion {
 			if !strings.HasPrefix(rec.TargetBranch, "refs/heads/") || len(rec.TargetBranch) <= len("refs/heads/") || !IsValidCanonicalGitRef(rec.TargetBranch) {
 				return fmt.Errorf("merge override target_branch %q must be a canonical local branch refs/heads/...", rec.TargetBranch)
 			}
@@ -720,7 +720,7 @@ func validateOverrideActionAndSnapshot(rec *types.HumanOverride, schemaVersion i
 	}
 }
 
-func validateOverrideMetadata(rec *types.HumanOverride, schemaVersion int) error {
+func validateOverrideMetadata(rec *persistence.HumanOverride, schemaVersion int) error {
 	if rec == nil {
 		return errors.New("override record is nil")
 	}
@@ -756,14 +756,14 @@ func validateOverrideMetadata(rec *types.HumanOverride, schemaVersion int) error
 
 // CreateHumanOverride validates and persists a human override record under lock, returning
 // the one-time raw bearer token `<overrideID>.<secret>` while storing ONLY its SHA-256 digest.
-func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
+func (s *Store) CreateHumanOverride(rec *persistence.HumanOverride) (string, error) {
 	if rec == nil {
 		return "", errors.New("override record is nil")
 	}
 	if rec.RevokedAt != nil {
 		return "", errors.New("cannot create an already-revoked override")
 	}
-	if err := validateOverrideMetadata(rec, types.CurrentOverrideRecordSchemaVersion); err != nil {
+	if err := validateOverrideMetadata(rec, persistence.CurrentOverrideRecordSchemaVersion); err != nil {
 		return "", err
 	}
 	idHex, err := cryptoRandHex(8)
@@ -780,12 +780,12 @@ func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
 	tokenHash := hex.EncodeToString(sum[:])
 
 	cp := *rec
-	cp.SchemaVersion = types.CurrentOverrideRecordSchemaVersion
+	cp.SchemaVersion = persistence.CurrentOverrideRecordSchemaVersion
 	cp.OverrideID = overrideID
 	cp.TokenSHA256 = tokenHash
 	cp.AuthFingerprint = strings.ToLower(cp.AuthFingerprint)
 	if rec.AuthorizedRefs != nil {
-		cp.AuthorizedRefs = append([]types.AuthorizedRefSnapshot(nil), rec.AuthorizedRefs...)
+		cp.AuthorizedRefs = append([]persistence.AuthorizedRefSnapshot(nil), rec.AuthorizedRefs...)
 	}
 
 	err = s.withOverrideWriteLock(overrideID, false, func() error {
@@ -805,12 +805,12 @@ func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
 	return rawToken, nil
 }
 
-func (s *Store) loadHumanOverrideLocked(overrideID string) (*types.HumanOverride, error) {
+func (s *Store) loadHumanOverrideLocked(overrideID string) (*persistence.HumanOverride, error) {
 	raw, err := os.ReadFile(s.overridePath(overrideID))
 	if err != nil {
 		return nil, err
 	}
-	var rec types.HumanOverride
+	var rec persistence.HumanOverride
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, fmt.Errorf("parse override %s: %w", overrideID, err)
 	}
@@ -821,11 +821,11 @@ func (s *Store) loadHumanOverrideLocked(overrideID string) (*types.HumanOverride
 }
 
 // LoadHumanOverride loads an override record by ID under lock.
-func (s *Store) LoadHumanOverride(overrideID string) (*types.HumanOverride, error) {
+func (s *Store) LoadHumanOverride(overrideID string) (*persistence.HumanOverride, error) {
 	if !validOverrideID.MatchString(overrideID) {
 		return nil, fmt.Errorf("invalid override_id %q", overrideID)
 	}
-	var rec *types.HumanOverride
+	var rec *persistence.HumanOverride
 	err := s.withOverrideReadLock(overrideID, func() error {
 		var lerr error
 		rec, lerr = s.loadHumanOverrideLocked(overrideID)
@@ -865,7 +865,7 @@ func (s *Store) RevokeHumanOverride(overrideID string, now time.Time) error {
 
 // VerifyHumanOverrideToken cryptographically verifies rawToken against stored digest,
 // metadata invariants, revocation, expiry, and the live override_auth.json fingerprint.
-func (s *Store) VerifyHumanOverrideToken(rawToken, authPath string, now time.Time) (*types.HumanOverride, error) {
+func (s *Store) VerifyHumanOverrideToken(rawToken, authPath string, now time.Time) (*persistence.HumanOverride, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -883,7 +883,7 @@ func (s *Store) VerifyHumanOverrideToken(rawToken, authPath string, now time.Tim
 	if !isValidHexLen(rec.TokenSHA256, 64) || subtle.ConstantTimeCompare([]byte(gotHash), []byte(strings.ToLower(rec.TokenSHA256))) != 1 {
 		return nil, fmt.Errorf("%w: token digest mismatch", ErrOverrideInvalid)
 	}
-	if rec.SchemaVersion != types.CurrentOverrideSchemaVersion && rec.SchemaVersion != types.CurrentOverrideRecordSchemaVersion {
+	if rec.SchemaVersion != persistence.CurrentOverrideSchemaVersion && rec.SchemaVersion != persistence.CurrentOverrideRecordSchemaVersion {
 		return nil, fmt.Errorf("%w: unsupported override schema version %d", ErrOverrideInvalid, rec.SchemaVersion)
 	}
 	if err := validateOverrideMetadata(rec, rec.SchemaVersion); err != nil {
@@ -912,7 +912,7 @@ func (s *Store) VerifyHumanOverrideToken(rawToken, authPath string, now time.Tim
 //   - v1 push: structurally allowed (target ref matching via MatchHumanOverridePushRef still requires non-empty Ref == RemoteRef)
 //   - v1 merge: denied as ErrOverrideInvalid (lacks target_branch binding)
 //   - v2 commit/push/merge: validated against full v2 invariants
-func ValidateHumanOverrideRecordForAction(rec *types.HumanOverride, action string) error {
+func ValidateHumanOverrideRecordForAction(rec *persistence.HumanOverride, action string) error {
 	if rec == nil {
 		return fmt.Errorf("%w: override record is nil", ErrOverrideInvalid)
 	}
@@ -920,13 +920,13 @@ func ValidateHumanOverrideRecordForAction(rec *types.HumanOverride, action strin
 		return fmt.Errorf("%w: human override %s is scoped to action %q and cannot authorize %q",
 			ErrOverrideActionMismatch, rec.OverrideID, rec.Action, action)
 	}
-	if rec.SchemaVersion != types.CurrentOverrideSchemaVersion && rec.SchemaVersion != types.CurrentOverrideRecordSchemaVersion {
+	if rec.SchemaVersion != persistence.CurrentOverrideSchemaVersion && rec.SchemaVersion != persistence.CurrentOverrideRecordSchemaVersion {
 		return fmt.Errorf("%w: unsupported override schema version %d", ErrOverrideInvalid, rec.SchemaVersion)
 	}
 	if err := validateOverrideActionAndSnapshot(rec, rec.SchemaVersion); err != nil {
 		return fmt.Errorf("%w: %v", ErrOverrideInvalid, err)
 	}
-	if action == "merge" && rec.SchemaVersion < types.CurrentOverrideRecordSchemaVersion {
+	if action == "merge" && rec.SchemaVersion < persistence.CurrentOverrideRecordSchemaVersion {
 		return fmt.Errorf("%w: legacy v1 human override %s lacks target_branch binding; reissue a v2 merge override via `crossverify override --action merge`",
 			ErrOverrideInvalid, rec.OverrideID)
 	}
@@ -936,14 +936,14 @@ func ValidateHumanOverrideRecordForAction(rec *types.HumanOverride, action strin
 // MatchHumanOverridePushRef evaluates whether rec authorizes pushing sourceRef -> remoteRef
 // at (commitSHA, treeSHA) using v1 same-ref or v2 explicit remote_ref semantics.
 // Returns refKnown=true when rec binds the target ref pair (distinguishing stale SHA from unknown ref).
-func MatchHumanOverridePushRef(rec *types.HumanOverride, sourceRef, remoteRef, commitSHA, treeSHA string) (refKnown bool, matched bool) {
+func MatchHumanOverridePushRef(rec *persistence.HumanOverride, sourceRef, remoteRef, commitSHA, treeSHA string) (refKnown bool, matched bool) {
 	if rec == nil || rec.Action != "push" {
 		return false, false
 	}
 	if !IsValidCanonicalGitRef(sourceRef) || !IsValidCanonicalGitRef(remoteRef) {
 		return false, false
 	}
-	if rec.SchemaVersion < types.CurrentOverrideRecordSchemaVersion {
+	if rec.SchemaVersion < persistence.CurrentOverrideRecordSchemaVersion {
 		// Legacy v1 push override: allowed ONLY when provably same-ref (no empty-ref wildcard, no cross-ref).
 		for _, authRef := range rec.AuthorizedRefs {
 			if authRef.Ref != "" && sourceRef == authRef.Ref && remoteRef == authRef.Ref && (authRef.RemoteRef == "" || authRef.RemoteRef == remoteRef) {

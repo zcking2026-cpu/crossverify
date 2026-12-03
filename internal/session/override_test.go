@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -445,8 +446,8 @@ func TestStoreHumanOverrideLifecycleAndInvariants(t *testing.T) {
 	commitHash := strings.Repeat("a", 40)
 	treeHash := strings.Repeat("b", 40)
 
-	validCommitRec := func() *types.HumanOverride {
-		return &types.HumanOverride{
+	validCommitRec := func() *persistence.HumanOverride {
+		return &persistence.HumanOverride{
 			WorkspacePath:       "/tmp/repo",
 			GitDir:              "/tmp/repo/.git",
 			Action:              "commit",
@@ -468,35 +469,35 @@ func TestStoreHumanOverrideLifecycleAndInvariants(t *testing.T) {
 	// Reject invalid invariants.
 	badCases := []struct {
 		name   string
-		mutate func(*types.HumanOverride)
+		mutate func(*persistence.HumanOverride)
 	}{
-		{"wildcard_all_action", func(r *types.HumanOverride) { r.Action = "all" }},
-		{"empty_action", func(r *types.HumanOverride) { r.Action = "" }},
-		{"non_tty", func(r *types.HumanOverride) { r.CreatedByTTY = false }},
-		{"secret_not_verified", func(r *types.HumanOverride) { r.HumanSecretVerified = false }},
-		{"empty_reason", func(r *types.HumanOverride) { r.Reason = "   " }},
-		{"empty_auth_fp", func(r *types.HumanOverride) { r.AuthFingerprint = "" }},
-		{"empty_workspace", func(r *types.HumanOverride) { r.WorkspacePath = "" }},
-		{"empty_git_dir", func(r *types.HumanOverride) { r.GitDir = "" }},
-		{"ttl_exceeds_max", func(r *types.HumanOverride) { r.ExpiresAt = now.Add(MaxOverrideTTL + time.Second) }},
-		{"ttl_not_after", func(r *types.HumanOverride) { r.ExpiresAt = now }},
-		{"commit_nil_binding", func(r *types.HumanOverride) { r.CommitBinding = nil }},
-		{"commit_git_unavail", func(r *types.HumanOverride) { r.CommitBinding.GitUnavailable = true }},
-		{"commit_with_refs", func(r *types.HumanOverride) {
-			r.AuthorizedRefs = []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}}
+		{"wildcard_all_action", func(r *persistence.HumanOverride) { r.Action = "all" }},
+		{"empty_action", func(r *persistence.HumanOverride) { r.Action = "" }},
+		{"non_tty", func(r *persistence.HumanOverride) { r.CreatedByTTY = false }},
+		{"secret_not_verified", func(r *persistence.HumanOverride) { r.HumanSecretVerified = false }},
+		{"empty_reason", func(r *persistence.HumanOverride) { r.Reason = "   " }},
+		{"empty_auth_fp", func(r *persistence.HumanOverride) { r.AuthFingerprint = "" }},
+		{"empty_workspace", func(r *persistence.HumanOverride) { r.WorkspacePath = "" }},
+		{"empty_git_dir", func(r *persistence.HumanOverride) { r.GitDir = "" }},
+		{"ttl_exceeds_max", func(r *persistence.HumanOverride) { r.ExpiresAt = now.Add(MaxOverrideTTL + time.Second) }},
+		{"ttl_not_after", func(r *persistence.HumanOverride) { r.ExpiresAt = now }},
+		{"commit_nil_binding", func(r *persistence.HumanOverride) { r.CommitBinding = nil }},
+		{"commit_git_unavail", func(r *persistence.HumanOverride) { r.CommitBinding.GitUnavailable = true }},
+		{"commit_with_refs", func(r *persistence.HumanOverride) {
+			r.AuthorizedRefs = []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}}
 		}},
-		{"push_without_refs", func(r *types.HumanOverride) {
+		{"push_without_refs", func(r *persistence.HumanOverride) {
 			r.Action = "push"
 			r.CommitBinding = nil
 		}},
-		{"push_with_commit_binding", func(r *types.HumanOverride) {
+		{"push_with_commit_binding", func(r *persistence.HumanOverride) {
 			r.Action = "push"
-			r.AuthorizedRefs = []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}}
+			r.AuthorizedRefs = []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}}
 		}},
-		{"push_bad_sha", func(r *types.HumanOverride) {
+		{"push_bad_sha", func(r *persistence.HumanOverride) {
 			r.Action = "push"
 			r.CommitBinding = nil
-			r.AuthorizedRefs = []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: "bad", TreeSHA: treeHash}}
+			r.AuthorizedRefs = []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: "bad", TreeSHA: treeHash}}
 		}},
 	}
 	for _, tc := range badCases {
@@ -589,7 +590,7 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 	treeHash := strings.Repeat("b", 40)
 
 	// 1. Reject detached/empty-ref push override minting (no wildcard push overrides in v2).
-	if _, err := store.CreateHumanOverride(&types.HumanOverride{
+	if _, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       "/tmp/repo",
 		GitDir:              "/tmp/repo/.git",
 		Action:              "push",
@@ -599,13 +600,13 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(DefaultOverrideTTL),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "", CommitSHA: commitHash, TreeSHA: treeHash}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "", CommitSHA: commitHash, TreeSHA: treeHash}},
 	}); err == nil {
 		t.Fatalf("CreateHumanOverride(push with empty Ref) expected rejection, got nil")
 	}
 
 	// 2. Reject merge override without TargetBranch (legacy source-only merge must not be minted in v2).
-	if _, err := store.CreateHumanOverride(&types.HumanOverride{
+	if _, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       "/tmp/repo",
 		GitDir:              "/tmp/repo/.git",
 		Action:              "merge",
@@ -615,13 +616,13 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(DefaultOverrideTTL),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
 	}); err == nil {
 		t.Fatalf("CreateHumanOverride(merge without TargetBranch) expected rejection, got nil")
 	}
 
 	// 3. Strict expiry: ExpiresAt == now MUST return ErrOverrideExpired.
-	tok, err := store.CreateHumanOverride(&types.HumanOverride{
+	tok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       "/tmp/repo",
 		GitDir:              "/tmp/repo/.git",
 		Action:              "commit",
@@ -646,11 +647,11 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 	}
 
 	// 4. Schema constants & auth v1 preservation + v2 record minting.
-	if types.CurrentOverrideSchemaVersion != 1 || types.CurrentOverrideAuthSchemaVersion != 1 || types.CurrentOverrideRecordSchemaVersion != 2 {
+	if persistence.CurrentOverrideSchemaVersion != 1 || persistence.CurrentOverrideAuthSchemaVersion != 1 || persistence.CurrentOverrideRecordSchemaVersion != 2 {
 		t.Fatalf("unexpected override schema constants: legacy=%d auth=%d record=%d",
-			types.CurrentOverrideSchemaVersion, types.CurrentOverrideAuthSchemaVersion, types.CurrentOverrideRecordSchemaVersion)
+			persistence.CurrentOverrideSchemaVersion, persistence.CurrentOverrideAuthSchemaVersion, persistence.CurrentOverrideRecordSchemaVersion)
 	}
-	var authJSON types.HumanOverrideAuth
+	var authJSON persistence.HumanOverrideAuth
 	rawAuth, err := os.ReadFile(authPath)
 	if err != nil {
 		t.Fatalf("read authPath: %v", err)
@@ -666,69 +667,69 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 	// 5. Reject invalid v2 push & merge configurations on CreateHumanOverride.
 	v2BadCases := []struct {
 		name string
-		rec  *types.HumanOverride
+		rec  *persistence.HumanOverride
 	}{
 		{
 			"push_missing_remote_ref",
-			&types.HumanOverride{
+			&persistence.HumanOverride{
 				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "r",
 				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+				AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
 			},
 		},
 		{
 			"push_non_canonical_ref",
-			&types.HumanOverride{
+			&persistence.HumanOverride{
 				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "r",
 				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "HEAD", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
+				AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "HEAD", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
 			},
 		},
 		{
 			"push_non_canonical_remote_ref",
-			&types.HumanOverride{
+			&persistence.HumanOverride{
 				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "r",
 				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "main", CommitSHA: commitHash, TreeSHA: treeHash}},
+				AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "main", CommitSHA: commitHash, TreeSHA: treeHash}},
 			},
 		},
 		{
 			"push_with_target_branch",
-			&types.HumanOverride{
+			&persistence.HumanOverride{
 				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "r", TargetBranch: "refs/heads/main",
 				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+				AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
 			},
 		},
 		{
 			"merge_non_canonical_target_branch",
-			&types.HumanOverride{
+			&persistence.HumanOverride{
 				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "r", TargetBranch: "main",
 				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+				AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
 			},
 		},
 		{
 			"merge_tag_target_branch",
-			&types.HumanOverride{
+			&persistence.HumanOverride{
 				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "r", TargetBranch: "refs/tags/v1.0",
 				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+				AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
 			},
 		},
 		{
 			"merge_empty_refs",
-			&types.HumanOverride{
+			&persistence.HumanOverride{
 				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "r", TargetBranch: "refs/heads/main",
 				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
 			},
 		},
 		{
 			"merge_with_remote_ref",
-			&types.HumanOverride{
+			&persistence.HumanOverride{
 				WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "r", TargetBranch: "refs/heads/main",
 				AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-				AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
+				AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
 			},
 		},
 	}
@@ -739,10 +740,10 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 	}
 
 	// 6. Valid v2 push & merge overrides mint with SchemaVersion=2 and round-trip cleanly.
-	v2PushTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	v2PushTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "v2 push",
 		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/main", CommitSHA: commitHash, TreeSHA: treeHash}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride valid v2 push: %v", err)
@@ -752,10 +753,10 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 		t.Fatalf("VerifyHumanOverrideToken v2 push got (%+v, %v)", v2PushRec, err)
 	}
 
-	v2MergeTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	v2MergeTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "v2 merge", TargetBranch: "refs/heads/main",
 		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride valid v2 merge: %v", err)
@@ -767,7 +768,7 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 
 	// 7. Mixed v1 & v2 records coexist in the same store against the same v1 override_auth.json,
 	//    unsupported schema versions (0, 3) are rejected, and --rotate invalidates both v1 and v2 records.
-	writeLegacyRec := func(id string, rec types.HumanOverride) string {
+	writeLegacyRec := func(id string, rec persistence.HumanOverride) string {
 		secret := strings.Repeat("e", 64)
 		rawTok := id + "." + secret
 		sum := sha256.Sum256([]byte(rawTok))
@@ -782,22 +783,22 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 		}
 		return rawTok
 	}
-	v1CommitTok := writeLegacyRec("ovr_aaaa000011112222", types.HumanOverride{
+	v1CommitTok := writeLegacyRec("ovr_aaaa000011112222", persistence.HumanOverride{
 		SchemaVersion: 1, WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "commit", Reason: "v1 commit",
 		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
 		CommitBinding: &types.PassBinding{HeadSHA: commitHash, TreeSHA: treeHash, FileHashesTracked: true, DeletedFilesTracked: true},
 	})
-	v1PushTok := writeLegacyRec("ovr_bbbb000011112222", types.HumanOverride{
+	v1PushTok := writeLegacyRec("ovr_bbbb000011112222", persistence.HumanOverride{
 		SchemaVersion: 1, WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "push", Reason: "v1 push",
 		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
 	})
-	v1MergeTok := writeLegacyRec("ovr_cccc000011112222", types.HumanOverride{
+	v1MergeTok := writeLegacyRec("ovr_cccc000011112222", persistence.HumanOverride{
 		SchemaVersion: 1, WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "v1 merge",
 		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitHash, TreeSHA: treeHash}},
 	})
-	v3InvalidTok := writeLegacyRec("ovr_dddd000011112222", types.HumanOverride{
+	v3InvalidTok := writeLegacyRec("ovr_dddd000011112222", persistence.HumanOverride{
 		SchemaVersion: 3, WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "commit", Reason: "v3 unsupported",
 		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
 		CommitBinding: &types.PassBinding{HeadSHA: commitHash, TreeSHA: treeHash, FileHashesTracked: true, DeletedFilesTracked: true},
@@ -846,7 +847,7 @@ func TestPhase3OverridePermissionsAndSymlinkRefusal(t *testing.T) {
 
 	commitHash := strings.Repeat("a", 40)
 	treeHash := strings.Repeat("b", 40)
-	rawTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	rawTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       "/tmp/repo",
 		GitDir:              "/tmp/repo/.git",
 		Action:              "commit",
@@ -867,12 +868,12 @@ func TestPhase3OverridePermissionsAndSymlinkRefusal(t *testing.T) {
 		t.Fatalf("CreateHumanOverride: %v", err)
 	}
 	ovrID, _, _ := strings.Cut(rawTok, ".")
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:       "aud_perm_check",
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}); err != nil {
 		t.Fatalf("store.Save: %v", err)
 	}
@@ -1065,7 +1066,7 @@ func TestOverrideLocksUnderOverridesDirAndMissingLookupCreatesNoLock(t *testing.
 
 	// 2. Create, Load, Verify, and Revoke a real override -> lock file MUST live under overrides/<id>.lock,
 	//    NOT in <sessionsDir>/<id>.lock, and KeyedMutex keyspace must be isolated from audit_id.
-	rawTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	rawTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       "/tmp/repo",
 		GitDir:              "/tmp/repo/.git",
 		Action:              "commit",
@@ -1153,7 +1154,7 @@ func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
 	treeSHA := strings.Repeat("b", 40)
 
 	// 1. v1 commit: allowed.
-	v1Commit := &types.HumanOverride{
+	v1Commit := &persistence.HumanOverride{
 		SchemaVersion: 1,
 		OverrideID:    "ovr_0000000000000001",
 		Action:        "commit",
@@ -1167,11 +1168,11 @@ func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
 	}
 
 	// 2. v1 push: non-empty canonical ref allowed & matches same-ref only; empty-ref denied.
-	v1Push := &types.HumanOverride{
+	v1Push := &persistence.HumanOverride{
 		SchemaVersion:  1,
 		OverrideID:     "ovr_0000000000000002",
 		Action:         "push",
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
 	}
 	if err := ValidateHumanOverrideRecordForAction(v1Push, "push"); err != nil {
 		t.Fatalf("v1 push with canonical Ref expected nil, got %v", err)
@@ -1186,11 +1187,11 @@ func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
 		t.Fatalf("v1 stale SHA push expected known=true matched=false, got known=%v matched=%v", known, matched)
 	}
 
-	v1EmptyPush := &types.HumanOverride{
+	v1EmptyPush := &persistence.HumanOverride{
 		SchemaVersion:  1,
 		OverrideID:     "ovr_0000000000000003",
 		Action:         "push",
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "", CommitSHA: commitSHA, TreeSHA: treeSHA}},
 	}
 	if err := ValidateHumanOverrideRecordForAction(v1EmptyPush, "push"); err != nil {
 		t.Fatalf("v1 empty-ref push structural check expected nil (per-ref matcher rejects wildcard with DenialRefMismatch), got %v", err)
@@ -1200,22 +1201,22 @@ func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
 	}
 
 	// 3. v1 merge: denied as ErrOverrideInvalid.
-	v1Merge := &types.HumanOverride{
+	v1Merge := &persistence.HumanOverride{
 		SchemaVersion:  1,
 		OverrideID:     "ovr_0000000000000004",
 		Action:         "merge",
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
 	}
 	if err := ValidateHumanOverrideRecordForAction(v1Merge, "merge"); !errors.Is(err, ErrOverrideInvalid) {
 		t.Fatalf("v1 merge expected ErrOverrideInvalid, got %v", err)
 	}
 
 	// 4. v2 push (cross-ref) and v2 merge (with target_branch): allowed & exact match.
-	v2Push := &types.HumanOverride{
+	v2Push := &persistence.HumanOverride{
 		SchemaVersion:  2,
 		OverrideID:     "ovr_0000000000000005",
 		Action:         "push",
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/staging", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/staging", CommitSHA: commitSHA, TreeSHA: treeSHA}},
 	}
 	if err := ValidateHumanOverrideRecordForAction(v2Push, "push"); err != nil {
 		t.Fatalf("v2 push expected nil, got %v", err)
@@ -1227,21 +1228,20 @@ func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
 		t.Fatalf("v2 push wrong remote_ref expected known=false matched=false, got known=%v matched=%v", known, matched)
 	}
 
-	v2Merge := &types.HumanOverride{
+	v2Merge := &persistence.HumanOverride{
 		SchemaVersion:  2,
 		OverrideID:     "ovr_0000000000000006",
 		Action:         "merge",
 		TargetBranch:   "refs/heads/main",
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
 	}
 	if err := ValidateHumanOverrideRecordForAction(v2Merge, "merge"); err != nil {
 		t.Fatalf("v2 merge expected nil, got %v", err)
 	}
 
 	// 5. Unsupported schema version denied as ErrOverrideInvalid.
-	v3Rec := &types.HumanOverride{SchemaVersion: 3, OverrideID: "ovr_0000000000000007", Action: "commit"}
+	v3Rec := &persistence.HumanOverride{SchemaVersion: 3, OverrideID: "ovr_0000000000000007", Action: "commit"}
 	if err := ValidateHumanOverrideRecordForAction(v3Rec, "commit"); !errors.Is(err, ErrOverrideInvalid) {
 		t.Fatalf("v3 commit expected ErrOverrideInvalid, got %v", err)
 	}
 }
-

@@ -16,6 +16,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/gate"
+	"crossverify/internal/persistence"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
@@ -41,14 +42,14 @@ func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
 
 	// Save PASS sessions for option_selection, design_or_plan, and general_artifact with matching v2 PassBindings -> ONLY AuditType differs!
 	for _, at := range []types.AuditType{types.AuditOptionSelection, types.AuditDesignOrPlan, types.AuditGeneralArtifact} {
-		s := &types.Session{
+		s := &persistence.Session{
 			AuditID:       "aud_" + string(at),
 			Status:        types.JobCompleted,
 			AuditType:     at,
 			WorkspacePath: repo,
 			LatestVerdict: types.VerdictPass,
 			UpdatedAt:     passTime,
-			Reviewers:     map[string]*types.ReviewerState{},
+			Reviewers:     map[string]*persistence.ReviewerState{},
 		}
 		session.BindPassSnapshot(s, &gcCodeOK, gate.CurrentPolicyVersion, "digest_"+string(at), passTime)
 		_ = store.Save(s)
@@ -70,14 +71,14 @@ func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
 
 	// Now save a snapshot-bound v2 code_delivery PASS -> unlocks commit!
 	passCodeOK := passTime.Add(1 * time.Second)
-	sessCodeOK := &types.Session{
+	sessCodeOK := &persistence.Session{
 		AuditID:       "aud_code_ok",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     passCodeOK,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(sessCodeOK, &gcCodeOK, gate.CurrentPolicyVersion, "digest_code_ok", passCodeOK)
 	_ = store.Save(sessCodeOK)
@@ -126,7 +127,7 @@ func TestV11HookSkipHatchNotTriggeredByCommitMessageAndPowerShellGitDetected(t *
 		t.Fatalf("sandbox.New: %v", err)
 	}
 	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-	validTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	validTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       normRepo,
 		GitDir:              normGitDir,
 		Action:              "commit",
@@ -221,14 +222,14 @@ func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
 		t.Fatalf("sandbox.New: %v", err)
 	}
 	gcDel := sbDel.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-	sessDel := &types.Session{
+	sessDel := &persistence.Session{
 		AuditID:       "aud_code_del",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     pastPass,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(sessDel, &gcDel, gate.CurrentPolicyVersion, "digest_code_del", pastPass)
 	_ = store.Save(sessDel)
@@ -255,14 +256,14 @@ func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
 	}
 	gcDel2 := sbDel2.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	nowDel2 := time.Now().UTC()
-	sessDel2 := &types.Session{
+	sessDel2 := &persistence.Session{
 		AuditID:       "aud_v11_unstaged_del",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo2,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     nowDel2,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(sessDel2, &gcDel2, gate.CurrentPolicyVersion, "digest_v11_unstaged_del", nowDel2)
 	_ = store2.Save(sessDel2)
@@ -277,14 +278,14 @@ func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
 	repo3 := initTestRepo(t)
 	sessDir3 := t.TempDir()
 	store3, _ := session.NewStore(sessDir3)
-	_ = store3.Save(&types.Session{
+	_ = store3.Save(&persistence.Session{
 		AuditID:       "aud_legacy_unstaged_del",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo3,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     time.Now().UTC().Add(-10 * time.Second),
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	})
 	if err := os.Remove(filepath.Join(repo3, "app.go")); err != nil {
 		t.Fatalf("remove app.go: %v", err)
@@ -322,7 +323,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 	sessDir := t.TempDir()
 	store, _ := session.NewStore(sessDir)
 	passTime := time.Now().UTC().Add(5 * time.Second)
-	_ = store.Save(&types.Session{
+	_ = store.Save(&persistence.Session{
 		AuditID:                     "aud_mm_check",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -334,7 +335,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gc.FileHashes,
 		UpdatedAt:                   passTime,
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 
 	// 1. Attempting to commit while in MM state (index=Bad, worktree=Good) MUST be DENIED!
@@ -400,7 +401,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 	sessDirRen := t.TempDir()
 	storeRen, _ := session.NewStore(sessDirRen)
 	passRen := time.Now().UTC().Add(5 * time.Second)
-	_ = storeRen.Save(&types.Session{
+	_ = storeRen.Save(&persistence.Session{
 		AuditID:                     "aud_ren_escape",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -412,7 +413,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gcRen.FileHashes,
 		UpdatedAt:                   passRen,
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 	// After PASS: delete orig.go and stage copy.go -> Git reports `R  orig.go -> copy.go`!
 	runRen("rm", "orig.go")
@@ -440,7 +441,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 	sessDirLead := t.TempDir()
 	storeLead, _ := session.NewStore(sessDirLead)
 	passLead := time.Now().UTC().Add(5 * time.Second)
-	_ = storeLead.Save(&types.Session{
+	_ = storeLead.Save(&persistence.Session{
 		AuditID:                     "aud_lead_del",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -452,7 +453,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gcLead.FileHashes,
 		UpdatedAt:                   passLead,
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 	if ok, reason := CheckWorkspacePass(sessDirLead, repoLead, passLead.Add(1*time.Second)); !ok {
 		t.Fatalf("expected reviewed leading-space deletion %q to be allowed, got ok=%v reason=%q", leadName, ok, reason)
@@ -489,7 +490,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 	sessDirSuper := t.TempDir()
 	storeSuper, _ := session.NewStore(sessDirSuper)
 	passSuper := time.Now().UTC().Add(5 * time.Second)
-	_ = storeSuper.Save(&types.Session{
+	_ = storeSuper.Save(&persistence.Session{
 		AuditID:                     "aud_sub_ptr",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -501,7 +502,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gcSuper.FileHashes,
 		UpdatedAt:                   passSuper,
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 	// Advance submodule HEAD and stage the gitlink pointer update AFTER PASS!
 	subWork := filepath.Join(superRepo, "sub")
@@ -546,7 +547,7 @@ func TestV11HookHardenedGitNoCleanFilterExecutionAndRejectsGitUnavailablePass(t 
 	sessDir := t.TempDir()
 	store, _ := session.NewStore(sessDir)
 	passTime := time.Now().UTC().Add(5 * time.Second)
-	_ = store.Save(&types.Session{
+	_ = store.Save(&persistence.Session{
 		AuditID:                     "aud_hook_hardened",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -558,7 +559,7 @@ func TestV11HookHardenedGitNoCleanFilterExecutionAndRejectsGitUnavailablePass(t 
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gc.FileHashes,
 		UpdatedAt:                   passTime,
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 
 	ok, reason := CheckWorkspacePass(sessDir, repo, passTime.Add(1*time.Second))
@@ -573,7 +574,7 @@ func TestV11HookHardenedGitNoCleanFilterExecutionAndRejectsGitUnavailablePass(t 
 	// (VerifiedGitUnavailable=true) MUST be DENIED and NEVER fall back to legacy mtime checks!
 	sessDirUnavail := t.TempDir()
 	storeUnavail, _ := session.NewStore(sessDirUnavail)
-	_ = storeUnavail.Save(&types.Session{
+	_ = storeUnavail.Save(&persistence.Session{
 		AuditID:                "aud_git_unavail",
 		Status:                 types.JobCompleted,
 		AuditType:              types.AuditCodeDelivery,
@@ -581,7 +582,7 @@ func TestV11HookHardenedGitNoCleanFilterExecutionAndRejectsGitUnavailablePass(t 
 		LatestVerdict:          types.VerdictPass,
 		VerifiedGitUnavailable: true,
 		UpdatedAt:              passTime,
-		Reviewers:              map[string]*types.ReviewerState{},
+		Reviewers:              map[string]*persistence.ReviewerState{},
 	})
 	if okU, reasonU := CheckWorkspacePass(sessDirUnavail, repo, passTime.Add(1*time.Second)); okU || !strings.Contains(reasonU, "unavailable Git context") {
 		t.Fatalf("F-006: PASS with VerifiedGitUnavailable=true must be denied (no legacy mtime fallback), got ok=%v reason=%q", okU, reasonU)
@@ -615,7 +616,7 @@ func TestV11HookRunGitPreCommitRespectsActiveGitIndexFile(t *testing.T) {
 	sessDir := t.TempDir()
 	store, _ := session.NewStore(sessDir)
 	passTime := time.Now().UTC().Add(5 * time.Second)
-	_ = store.Save(&types.Session{
+	_ = store.Save(&persistence.Session{
 		AuditID:                     "aud_active_idx",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -627,7 +628,7 @@ func TestV11HookRunGitPreCommitRespectsActiveGitIndexFile(t *testing.T) {
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gc.FileHashes,
 		UpdatedAt:                   passTime,
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 
 	// Build a distinct active commit index (GIT_INDEX_FILE) staging UNREVIEWED V2 while default
@@ -708,7 +709,7 @@ func TestV11RunPreToolMultiWorkspaceAndAlternateIndex(t *testing.T) {
 			t.Fatalf("sandbox.New: %v", err)
 		}
 		gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-		_ = store.Save(&types.Session{
+		_ = store.Save(&persistence.Session{
 			AuditID:                     id,
 			Status:                      types.JobCompleted,
 			AuditType:                   types.AuditCodeDelivery,
@@ -720,7 +721,7 @@ func TestV11RunPreToolMultiWorkspaceAndAlternateIndex(t *testing.T) {
 			VerifiedFileHashesTracked:   true,
 			VerifiedFileHashes:          gc.FileHashes,
 			UpdatedAt:                   time.Now().UTC(),
-			Reviewers:                   map[string]*types.ReviewerState{},
+			Reviewers:                   map[string]*persistence.ReviewerState{},
 		})
 	}
 	savePass("aud_repo_a", repoA)
@@ -905,7 +906,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	sessDir := t.TempDir()
 	store, _ := session.NewStore(sessDir)
-	_ = store.Save(&types.Session{
+	_ = store.Save(&persistence.Session{
 		AuditID:                     "aud_f001_subset",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -917,7 +918,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gc.FileHashes,
 		UpdatedAt:                   time.Now().UTC(),
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 
 	// Stage ONLY feature.go; leave guard.go and old.go unstaged -> MUST DENY!
@@ -1002,7 +1003,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 	gcLFS := sbLFS.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	sessLFS := t.TempDir()
 	storeLFS, _ := session.NewStore(sessLFS)
-	_ = storeLFS.Save(&types.Session{
+	_ = storeLFS.Save(&persistence.Session{
 		AuditID:                     "aud_f004_lfs",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -1014,7 +1015,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gcLFS.FileHashes,
 		UpdatedAt:                   time.Now().UTC(),
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 
 	// Validly staged Git LFS file MUST ALLOW without executing filter.lfs.clean!
@@ -1059,7 +1060,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 	gcLFSRen := sbLFS.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	sessLFSRen := t.TempDir()
 	storeLFSRen, _ := session.NewStore(sessLFSRen)
-	_ = storeLFSRen.Save(&types.Session{
+	_ = storeLFSRen.Save(&persistence.Session{
 		AuditID:                     "aud_f004_lfs_rename_ok",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -1071,7 +1072,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gcLFSRen.FileHashes,
 		UpdatedAt:                   time.Now().UTC(),
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 	if ok, reason := CheckWorkspacePass(sessLFSRen, lfsRepo, time.Now().UTC()); !ok {
 		t.Fatalf("F-004: reviewed staged Git LFS rename RM weights.bin -> moved.bin MUST allow, got: %s", reason)
@@ -1079,7 +1080,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 	// If weights.bin deletion was NOT reviewed (empty VerifiedDeletedFiles), RM rename MUST DENY!
 	sessLFSRenBad := t.TempDir()
 	storeLFSRenBad, _ := session.NewStore(sessLFSRenBad)
-	_ = storeLFSRenBad.Save(&types.Session{
+	_ = storeLFSRenBad.Save(&persistence.Session{
 		AuditID:                     "aud_f004_lfs_rename_unrev",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -1091,7 +1092,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gcLFSRen.FileHashes,
 		UpdatedAt:                   time.Now().UTC(),
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 	if ok, reason := CheckWorkspacePass(sessLFSRenBad, lfsRepo, time.Now().UTC()); ok || !strings.Contains(reason, "renamed/deleted without review") {
 		t.Fatalf("F-004: unreviewed Git LFS rename source MUST deny, got ok=%v reason=%q", ok, reason)
@@ -1127,7 +1128,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 	// Case (i): Audited BEFORE staging (no VerifiedStagedFileHashes) -> DENY with clean-filter diagnostic!
 	sessCustUnverified := t.TempDir()
 	storeCustU, _ := session.NewStore(sessCustUnverified)
-	_ = storeCustU.Save(&types.Session{
+	_ = storeCustU.Save(&persistence.Session{
 		AuditID:                     "aud_f004_custom_unverified",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -1139,7 +1140,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gcCust.FileHashes,
 		UpdatedAt:                   time.Now().UTC(),
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 	if ok, reason := CheckWorkspacePass(sessCustUnverified, custRepo, time.Now().UTC()); ok || !strings.Contains(reason, `content-transforming clean filter "myclean"`) {
 		t.Fatalf("F-004: unaudited non-LFS clean filter mismatch MUST fail closed with filter diagnostic, got ok=%v reason=%q", ok, reason)
@@ -1148,7 +1149,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 	// Case (ii): Audited WHILE staged (VerifiedStagedFileHashes populated) -> ALLOWS commit cleanly!
 	sessCustAudited := t.TempDir()
 	storeCustA, _ := session.NewStore(sessCustAudited)
-	_ = storeCustA.Save(&types.Session{
+	_ = storeCustA.Save(&persistence.Session{
 		AuditID:                     "aud_f004_custom_audited",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -1161,7 +1162,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 		VerifiedFileHashes:          gcCust.FileHashes,
 		VerifiedStagedFileHashes:    gcCust.StagedFileHashes,
 		UpdatedAt:                   time.Now().UTC(),
-		Reviewers:                   map[string]*types.ReviewerState{},
+		Reviewers:                   map[string]*persistence.ReviewerState{},
 	})
 	if ok, reason := CheckWorkspacePass(sessCustAudited, custRepo, time.Now().UTC()); !ok {
 		t.Fatalf("F-004: audited non-LFS clean-filtered staged file MUST unlock commit, got: %s", reason)
@@ -1272,7 +1273,7 @@ func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
 	}
 	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	now := time.Now().UTC()
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:                     "aud_human_ok",
 		Status:                      types.JobCompleted,
 		AuditType:                   types.AuditCodeDelivery,
@@ -1283,7 +1284,7 @@ func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
 		VerifiedHeadSHA:             gc.HeadFullSHA,
 		VerifiedFileHashesTracked:   true,
 		VerifiedFileHashes:          gc.FileHashes,
-		HumanApproval: &types.HumanApproval{
+		HumanApproval: &persistence.HumanApproval{
 			ApprovedAt:      now,
 			Reason:          "residual edge cases out of threat model",
 			AcknowledgedIDs: []string{"F-011"},
@@ -1291,7 +1292,7 @@ func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
 			OriginalVerdict: types.VerdictEscalate,
 		},
 		UpdatedAt: now,
-		Reviewers: map[string]*types.ReviewerState{},
+		Reviewers: map[string]*persistence.ReviewerState{},
 	}); err != nil {
 		t.Fatalf("save human approval session: %v", err)
 	}
@@ -1346,7 +1347,7 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 			treeSHA = gc.HeadTreeSHA
 		}
 		now := time.Now().UTC()
-		if err := store.Save(&types.Session{
+		if err := store.Save(&persistence.Session{
 			AuditID:                     auditID,
 			Status:                      types.JobCompleted,
 			AuditType:                   types.AuditCodeDelivery,
@@ -1360,7 +1361,7 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 			VerifiedFileHashes:          gc.FileHashes,
 			VerifiedStagedFileHashes:    gc.StagedFileHashes,
 			UpdatedAt:                   now,
-			Reviewers:                   map[string]*types.ReviewerState{},
+			Reviewers:                   map[string]*persistence.ReviewerState{},
 		}); err != nil {
 			t.Fatalf("save PASS %s: %v", auditID, err)
 		}
@@ -1475,7 +1476,7 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 	normUnrevGit, _ := config.NormalizeWorkspacePath(filepath.Join(unreviewedRepo, ".git"))
 	unrevHead := runGit(unreviewedRepo, "rev-parse", "HEAD")
 	unrevTree := runGit(unreviewedRepo, "rev-parse", "HEAD^{tree}")
-	pushOvrTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	pushOvrTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       normUnrev,
 		GitDir:              normUnrevGit,
 		Action:              "push",
@@ -1485,7 +1486,7 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           ovrNow,
 		ExpiresAt:           ovrNow.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: unrevHead, TreeSHA: unrevTree}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: unrevHead, TreeSHA: unrevTree}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride push: %v", err)

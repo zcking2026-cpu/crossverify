@@ -18,6 +18,7 @@ import (
 	"crossverify/internal/config"
 	"crossverify/internal/gate"
 	"crossverify/internal/hook"
+	"crossverify/internal/persistence"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
@@ -153,7 +154,7 @@ func (e *parityEnv) runPrePush(dir, prePushStdin string, extraEnv ...string) (in
 	return code, errOut.String()
 }
 
-func (e *parityEnv) saveV2Pass(auditID, workspaceDir string, now time.Time) *types.Session {
+func (e *parityEnv) saveV2Pass(auditID, workspaceDir string, now time.Time) *persistence.Session {
 	e.t.Helper()
 	if workspaceDir == "" {
 		workspaceDir = e.repoDir
@@ -166,8 +167,8 @@ func (e *parityEnv) saveV2Pass(auditID, workspaceDir string, now time.Time) *typ
 	if !gc.Available {
 		e.t.Fatalf("CollectTrustedGitContext unavailable for %s", workspaceDir)
 	}
-	sess := &types.Session{
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+	sess := &persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		AuditID:       auditID,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
@@ -175,7 +176,7 @@ func (e *parityEnv) saveV2Pass(auditID, workspaceDir string, now time.Time) *typ
 		WorkspacePath: workspaceDir,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     now,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(sess, &gc, gate.CurrentPolicyVersion, "digest_"+auditID, now)
 	if err := e.store.Save(sess); err != nil {
@@ -184,7 +185,7 @@ func (e *parityEnv) saveV2Pass(auditID, workspaceDir string, now time.Time) *typ
 	return sess
 }
 
-func (e *parityEnv) writeRawOverride(rawTok string, rec types.HumanOverride) {
+func (e *parityEnv) writeRawOverride(rawTok string, rec persistence.HumanOverride) {
 	e.t.Helper()
 	ovrID, _, ok := strings.Cut(rawTok, ".")
 	if !ok {
@@ -602,26 +603,26 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 	t.Run("05_Incomplete_Evidence", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
-			mutate   func(*types.Session)
+			mutate   func(*persistence.Session)
 			wantCode hook.DenialCode
 		}{
 			{
 				name: "5a_missing_evidence_digest",
-				mutate: func(s *types.Session) {
+				mutate: func(s *persistence.Session) {
 					s.PassBinding.EvidenceDigest = ""
 				},
 				wantCode: hook.DenialNoValidPass,
 			},
 			{
 				name: "5b_unsupported_policy_version",
-				mutate: func(s *types.Session) {
+				mutate: func(s *persistence.Session) {
 					s.PassBinding.PolicyVersion = "v99.0"
 				},
 				wantCode: hook.DenialNoValidPass,
 			},
 			{
 				name: "5c_git_unavailable",
-				mutate: func(s *types.Session) {
+				mutate: func(s *persistence.Session) {
 					s.VerifiedGitUnavailable = true
 					s.PassBinding.GitUnavailable = true
 				},
@@ -788,10 +789,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		mustGit(t, eo.repoDir, eo.sessDir, nil, "checkout", "-q", "-b", "feat")
 		featSHA := mustGit(t, eo.repoDir, eo.sessDir, nil, "rev-parse", "refs/heads/feat")
 		featTree := mustGit(t, eo.repoDir, eo.sessDir, nil, "rev-parse", "refs/heads/feat^{tree}")
-		tokA, err := eo.store.CreateHumanOverride(&types.HumanOverride{
+		tokA, err := eo.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: eo.normRepo, GitDir: eo.normGitDir, Action: "push", Reason: "only dest a",
 			AuthFingerprint: eo.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/a", CommitSHA: featSHA, TreeSHA: featTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/a", CommitSHA: featSHA, TreeSHA: featTree}},
 		})
 		if err != nil {
 			t.Fatalf("8b CreateHumanOverride: %v", err)
@@ -839,10 +840,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		featSHA := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/feat")
 		featTree := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/feat^{tree}")
 
-		featTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		featTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "9a feat only",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
 		})
 		if err != nil {
 			t.Fatalf("9a CreateHumanOverride feat: %v", err)
@@ -894,10 +895,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 
 		// 9b: `git push origin HEAD` on main with `refs/heads/main` override -> ALLOW across BOTH PreTool and RunGitPrePush!
 		mustGit(t, e.repoDir, e.sessDir, nil, "checkout", "-q", "main")
-		mainTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		mainTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "9b main HEAD",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		})
 		if err != nil {
 			t.Fatalf("9b CreateHumanOverride main: %v", err)
@@ -916,10 +917,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		mustGit(t, e.repoDir, e.sessDir, nil, "tag", "-a", "v2.0", "-m", "tag v2.0", "feat")
 		v1ObjOID := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/tags/v1.0")
 		v2ObjOID := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/tags/v2.0")
-		tagTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		tagTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "9c tag v1.0",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", RemoteRef: "refs/tags/v1.0", CommitSHA: featSHA, TreeSHA: featTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", RemoteRef: "refs/tags/v1.0", CommitSHA: featSHA, TreeSHA: featTree}},
 		})
 		if err != nil {
 			t.Fatalf("9c CreateHumanOverride tag: %v", err)
@@ -952,10 +953,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		assertBareRemoteRefEquals(t, e.bareDir, e.sessDir, "refs/tags/v1.0", v1ObjOID)
 
 		// 9d: detached/raw-SHA minting rejected by Store & CLI + legacy empty-Ref wildcard rejected by Auth.
-		if _, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		if _, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "detached",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		}); err == nil {
 			t.Fatalf("9d Store.CreateHumanOverride(Ref==\"\") expected rejection")
 		}
@@ -971,10 +972,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 			}
 		}
 		legacyEmptyTok := "ovr_9d9d000011112222." + strings.Repeat("f", 64)
-		e.writeRawOverride(legacyEmptyTok, types.HumanOverride{
+		e.writeRawOverride(legacyEmptyTok, persistence.HumanOverride{
 			SchemaVersion: 1, WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "legacy empty",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		})
 		if dec := e.auth.AuthorizeDelivery(hook.DeliveryRequest{
 			Action: hook.DeliveryPush, WorkDir: e.repoDir,
@@ -992,7 +993,7 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		now := time.Now().UTC()
 		sb, _ := sandbox.New(e.repoDir, nil, nil)
 		gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-		commitTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		commitTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "commit", Reason: "commit only",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 			CommitBinding: session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", now),
@@ -1027,10 +1028,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		now := time.Now().UTC()
 		mainSHA := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/main")
 		mainTree := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/main^{tree}")
-		pushTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		pushTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "push only",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		})
 		if err != nil {
 			t.Fatalf("CreateHumanOverride push: %v", err)
@@ -1066,7 +1067,7 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		mainTree := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/main^{tree}")
 		sb, _ := sandbox.New(e.repoDir, nil, nil)
 		gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-		expCommitTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		expCommitTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "commit", Reason: "expired commit",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: created, ExpiresAt: expires,
 			CommitBinding: session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", created),
@@ -1074,10 +1075,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateHumanOverride expired commit: %v", err)
 		}
-		expPushTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		expPushTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "expired push",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: created, ExpiresAt: expires,
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		})
 		if err != nil {
 			t.Fatalf("CreateHumanOverride expired push: %v", err)
@@ -1121,15 +1122,15 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		mainTree := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/main^{tree}")
 		sb, _ := sandbox.New(e.repoDir, nil, nil)
 		gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-		commitTok, _ := e.store.CreateHumanOverride(&types.HumanOverride{
+		commitTok, _ := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "commit", Reason: "revoked commit",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 			CommitBinding: session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", now),
 		})
-		pushTok, _ := e.store.CreateHumanOverride(&types.HumanOverride{
+		pushTok, _ := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "revoked push",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		})
 		cID, _, _ := strings.Cut(commitTok, ".")
 		pID, _, _ := strings.Cut(pushTok, ".")
@@ -1167,10 +1168,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		now := time.Now().UTC()
 		mainSHA := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/main")
 		mainTree := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/main^{tree}")
-		realTok, _ := e.store.CreateHumanOverride(&types.HumanOverride{
+		realTok, _ := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "wrong token test",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		})
 		realID, _, _ := strings.Cut(realTok, ".")
 		for _, badTok := range []string{
@@ -1257,10 +1258,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		eo.assertNoSessionsExist()
 		eoMainSHA := mustGit(t, eo.repoDir, eo.sessDir, nil, "rev-parse", "refs/heads/main")
 		eoMainTree := mustGit(t, eo.repoDir, eo.sessDir, nil, "rev-parse", "refs/heads/main^{tree}")
-		pushTok, err := eo.store.CreateHumanOverride(&types.HumanOverride{
+		pushTok, err := eo.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: eo.normRepo, GitDir: eo.normGitDir, Action: "push", Reason: "15c",
 			AuthFingerprint: eo.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: eoMainSHA, TreeSHA: eoMainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: eoMainSHA, TreeSHA: eoMainTree}},
 		})
 		if err != nil {
 			t.Fatalf("15c CreateHumanOverride: %v", err)
@@ -1336,10 +1337,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		mustGit(t, e.repoDir, e.sessDir, nil, "checkout", "-q", "main")
 		mainBefore := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/main")
 
-		mergeTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		mergeTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "merge", Reason: "merge feat into main", TargetBranch: "refs/heads/main",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
 		})
 		if err != nil {
 			t.Fatalf("16b CreateHumanOverride merge: %v", err)
@@ -1397,27 +1398,27 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		v1CommitTok := "ovr_1700000000000001." + strings.Repeat("1", 64)
 		sb, _ := sandbox.New(e.repoDir, nil, nil)
 		gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-		e.writeRawOverride(v1CommitTok, types.HumanOverride{
+		e.writeRawOverride(v1CommitTok, persistence.HumanOverride{
 			SchemaVersion: 1, WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "commit", Reason: "v1 commit",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 			CommitBinding: session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", now),
 		})
 		v1PushTok := "ovr_1700000000000002." + strings.Repeat("2", 64)
-		e.writeRawOverride(v1PushTok, types.HumanOverride{
+		e.writeRawOverride(v1PushTok, persistence.HumanOverride{
 			SchemaVersion: 1, WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "v1 push feat",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
 		})
 		v1MergeTok := "ovr_1700000000000003." + strings.Repeat("3", 64)
-		e.writeRawOverride(v1MergeTok, types.HumanOverride{
+		e.writeRawOverride(v1MergeTok, persistence.HumanOverride{
 			SchemaVersion: 1, WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "merge", Reason: "v1 merge",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
 		})
-		v2PushTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		v2PushTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "v2 push main",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		})
 		if err != nil {
 			t.Fatalf("CreateHumanOverride v2 push: %v", err)
@@ -1451,10 +1452,10 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 			}
 		}
 		// Fresh v2 override after rotation against same v1 override_auth.json succeeds!
-		v2AfterRotTok, err := e.store.CreateHumanOverride(&types.HumanOverride{
+		v2AfterRotTok, err := e.store.CreateHumanOverride(&persistence.HumanOverride{
 			WorkspacePath: e.normRepo, GitDir: e.normGitDir, Action: "push", Reason: "v2 after rotate",
 			AuthFingerprint: e.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now.Add(2 * time.Minute), ExpiresAt: now.Add(17 * time.Minute),
-			AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 		})
 		if err != nil {
 			t.Fatalf("CreateHumanOverride after rotate: %v", err)

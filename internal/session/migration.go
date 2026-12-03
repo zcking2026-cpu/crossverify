@@ -9,6 +9,7 @@ import (
 	"sort"
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -18,22 +19,22 @@ const LegacyPolicyVersion = "v1-legacy"
 // defaults empty AuditType to code_delivery, and synthesizes in-memory PassBinding /
 // HumanApproval.Binding for legacy (schema_version < 2) records without altering their
 // on-disk SchemaVersion.
-func MigrateSessionRaw(raw []byte) (sess *types.Session, migrated bool, err error) {
-	var s types.Session
+func MigrateSessionRaw(raw []byte) (sess *persistence.Session, migrated bool, err error) {
+	var s persistence.Session
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, false, err
 	}
-	if s.SchemaVersion < 0 || s.SchemaVersion > types.CurrentSessionSchemaVersion {
-		return nil, false, fmt.Errorf("unsupported session schema_version %d (current=%d)", s.SchemaVersion, types.CurrentSessionSchemaVersion)
+	if s.SchemaVersion < 0 || s.SchemaVersion > persistence.CurrentSessionSchemaVersion {
+		return nil, false, fmt.Errorf("unsupported session schema_version %d (current=%d)", s.SchemaVersion, persistence.CurrentSessionSchemaVersion)
 	}
 	if s.AuditType == "" {
 		s.AuditType = types.AuditCodeDelivery
 	}
 	if s.Reviewers == nil {
-		s.Reviewers = map[string]*types.ReviewerState{}
+		s.Reviewers = map[string]*persistence.ReviewerState{}
 	}
 
-	if s.SchemaVersion == types.CurrentSessionSchemaVersion {
+	if s.SchemaVersion == persistence.CurrentSessionSchemaVersion {
 		s.MigratedFromLegacy = false
 		return &s, false, nil
 	}
@@ -76,7 +77,7 @@ func MigrateSessionRaw(raw []byte) (sess *types.Session, migrated bool, err erro
 	return &s, true, nil
 }
 
-func synthesizeLegacyBinding(s *types.Session, boundAt time.Time) *types.PassBinding {
+func synthesizeLegacyBinding(s *persistence.Session, boundAt time.Time) *types.PassBinding {
 	return &types.PassBinding{
 		PolicyVersion:       LegacyPolicyVersion,
 		HeadSHA:             s.VerifiedHeadSHA,
@@ -91,15 +92,15 @@ func synthesizeLegacyBinding(s *types.Session, boundAt time.Time) *types.PassBin
 	}
 }
 
-func latestPassHistory(history []types.RoundHistoryEntry) (types.RoundHistoryEntry, bool) {
-	var latest types.RoundHistoryEntry
+func latestPassHistory(history []persistence.RoundHistoryEntry) (persistence.RoundHistoryEntry, bool) {
+	var latest persistence.RoundHistoryEntry
 	found := false
 	for _, entry := range history {
 		if entry.Verdict != types.VerdictPass {
 			continue
 		}
 		if entry.CompletedAt.IsZero() {
-			return types.RoundHistoryEntry{}, false
+			return persistence.RoundHistoryEntry{}, false
 		}
 		if !found || entry.CompletedAt.After(latest.CompletedAt) {
 			latest = entry
@@ -109,7 +110,7 @@ func latestPassHistory(history []types.RoundHistoryEntry) (types.RoundHistoryEnt
 	return latest, found
 }
 
-func hasPassAfter(history []types.RoundHistoryEntry, after time.Time) bool {
+func hasPassAfter(history []persistence.RoundHistoryEntry, after time.Time) bool {
 	for _, entry := range history {
 		if entry.Verdict != types.VerdictPass {
 			continue
@@ -170,12 +171,12 @@ func BuildPassBinding(gc *types.TrustedGitContext, policyVersion, evidenceDigest
 
 // BindPassSnapshot promotes sess to CurrentSessionSchemaVersion, sets PassBinding,
 // and dual-writes legacy Verified* fields for intermediate compatibility.
-func BindPassSnapshot(sess *types.Session, gc *types.TrustedGitContext, policyVersion, evidenceDigest string, boundAt time.Time) {
+func BindPassSnapshot(sess *persistence.Session, gc *types.TrustedGitContext, policyVersion, evidenceDigest string, boundAt time.Time) {
 	if sess == nil {
 		return
 	}
 	binding := BuildPassBinding(gc, policyVersion, evidenceDigest, boundAt)
-	sess.SchemaVersion = types.CurrentSessionSchemaVersion
+	sess.SchemaVersion = persistence.CurrentSessionSchemaVersion
 	sess.MigratedFromLegacy = false
 	sess.PassBinding = binding
 	applySnapshotToLegacyFields(sess, binding)
@@ -242,7 +243,7 @@ func ComputeHumanApprovalDigest(auditID string, round int, origVerdict types.Ver
 
 // BindHumanApproval promotes sess to CurrentSessionSchemaVersion, attaches a bound
 // HumanApproval (keeping sess.PassBinding separate), and dual-writes legacy Verified* fields.
-func BindHumanApproval(sess *types.Session, gc *types.TrustedGitContext, policyVersion, reason string, ackIDs []string, boundAt time.Time) {
+func BindHumanApproval(sess *persistence.Session, gc *types.TrustedGitContext, policyVersion, reason string, ackIDs []string, boundAt time.Time) {
 	if sess == nil {
 		return
 	}
@@ -254,9 +255,9 @@ func BindHumanApproval(sess *types.Session, gc *types.TrustedGitContext, policyV
 		ackCopy = append([]string(nil), ackIDs...)
 	}
 
-	sess.SchemaVersion = types.CurrentSessionSchemaVersion
+	sess.SchemaVersion = persistence.CurrentSessionSchemaVersion
 	sess.MigratedFromLegacy = false
-	sess.HumanApproval = &types.HumanApproval{
+	sess.HumanApproval = &persistence.HumanApproval{
 		ApprovedAt:      boundAt,
 		Reason:          reason,
 		AcknowledgedIDs: ackCopy,
@@ -267,7 +268,7 @@ func BindHumanApproval(sess *types.Session, gc *types.TrustedGitContext, policyV
 	applySnapshotToLegacyFields(sess, binding)
 }
 
-func applySnapshotToLegacyFields(sess *types.Session, b *types.PassBinding) {
+func applySnapshotToLegacyFields(sess *persistence.Session, b *types.PassBinding) {
 	sess.VerifiedDeletedFiles = nil
 	sess.VerifiedDeletedFilesTracked = false
 	sess.VerifiedHeadSHA = ""

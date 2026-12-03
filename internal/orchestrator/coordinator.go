@@ -16,9 +16,11 @@ import (
 	"crossverify/internal/config"
 	"crossverify/internal/gate"
 	"crossverify/internal/pathutil"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -90,7 +92,7 @@ type roundLaunchOptions struct {
 }
 
 type reverifyPrepResult struct {
-	updatedRequest        types.StartAuditRequest
+	updatedRequest        persistence.PersistedAuditSpec
 	warnings              []string
 	inlineRev             *types.InlineArtifactRev
 	commitInlineRev       bool
@@ -267,7 +269,7 @@ func sameCmdIdentity(a, b types.ExecutedCommandResult) bool {
 	return a.CommandID == b.CommandID && slices.Equal(a.Command, b.Command)
 }
 
-func recoverFailedVerifyCmds(sess *types.Session, alias string, st *types.ReviewerState) []types.ExecutedCommandResult {
+func recoverFailedVerifyCmds(sess *persistence.Session, alias string, st *persistence.ReviewerState) []types.ExecutedCommandResult {
 	if st == nil {
 		return nil
 	}
@@ -618,7 +620,7 @@ func computeCodeRevHash(sb *sandbox.Sandbox, gitCtx *types.TrustedGitContext, mo
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func hashScopeDiskArtifacts(sb *sandbox.Sandbox, req types.StartAuditRequest) (allPaths []string, hashes map[string]string, unhashable map[string]bool) {
+func hashScopeDiskArtifacts(sb *sandbox.Sandbox, req persistence.PersistedAuditSpec) (allPaths []string, hashes map[string]string, unhashable map[string]bool) {
 	seen := map[string]bool{}
 	hashes = map[string]string{}
 	unhashable = map[string]bool{}
@@ -649,7 +651,7 @@ func hashScopeDiskArtifacts(sb *sandbox.Sandbox, req types.StartAuditRequest) (a
 	return allPaths, hashes, unhashable
 }
 
-func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAuditRequest, hostClientName string) (string, *activeJob, error) {
+func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string) (string, *activeJob, error) {
 	if strings.TrimSpace(req.WorkspacePath) == "" {
 		return "", nil, errors.New("workspace_path is required")
 	}
@@ -730,8 +732,9 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAudit
 		return "", nil, err
 	}
 	now := time.Now().UTC()
-	sess := &types.Session{
-		SchemaVersion:   types.CurrentSessionSchemaVersion,
+	persistedSpec := startRequestToPersistedSpec(req)
+	sess := &persistence.Session{
+		SchemaVersion:   persistence.CurrentSessionSchemaVersion,
 		AuditID:         auditID,
 		Status:          types.JobRunning,
 		OwnerPID:        os.Getpid(),
@@ -739,11 +742,11 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAudit
 		AuditType:       req.AuditType,
 		DeliveryMode:    req.DeliveryMode,
 		WorkspacePath:   normWS,
-		Request:         req,
+		Request:         persistedSpec,
 		ExplicitTargets: len(req.Models) > 0 || len(req.TargetFamilies) > 0,
 		MaxRounds:       rc.cfg.Defaults.MaxRounds,
-		ActiveAttempt:   &types.ActiveAttempt{AttemptID: attemptID, StartedAt: now},
-		Reviewers:       map[string]*types.ReviewerState{},
+		ActiveAttempt:   &persistence.ActiveAttempt{AttemptID: attemptID, StartedAt: now},
+		Reviewers:       map[string]*persistence.ReviewerState{},
 		ReviewerOrder:   make([]string, 0, len(reviewers)),
 		Warnings:        trustWarnings,
 		Progress: types.ProgressSnapshot{
@@ -758,7 +761,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAudit
 	}
 	for _, m := range reviewers {
 		sess.ReviewerOrder = append(sess.ReviewerOrder, m.Alias)
-		sess.Reviewers[m.Alias] = &types.ReviewerState{Model: m}
+		sess.Reviewers[m.Alias] = &persistence.ReviewerState{Model: m}
 	}
 	var pendingInline *types.InlineArtifactRev
 	if strings.TrimSpace(req.ArtifactText) != "" {
@@ -766,7 +769,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAudit
 		pendingInline = &rev
 	}
 
-	allScopePaths, artifactHashes, unhashableArtifacts := hashScopeDiskArtifacts(sb, req)
+	allScopePaths, artifactHashes, unhashableArtifacts := hashScopeDiskArtifacts(sb, persistedSpec)
 	reqPathsBy := map[string][]string{}
 	for _, alias := range sess.ReviewerOrder {
 		reqPathsBy[alias] = append([]string{}, allScopePaths...)
@@ -800,7 +803,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAudit
 	}
 
 	sysPrompt := rc.prompts.SystemPrompt(req.AuditType, sb.TrustedCommandIDs())
-	userPrompt := rc.prompts.InitialUserPromptWithContext(req, gitCtx)
+	userPrompt := rc.prompts.InitialUserPromptWithContext(persistedSpecToPromptInput(persistedSpec), gitCtx)
 
 	opts := roundLaunchOptions{
 		maxTurns:        resolveEffectiveMaxTurns(rc.cfg, req.AuditType, false, req.MaxTurns),
@@ -817,14 +820,14 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAudit
 		attemptStart:    now,
 	}
 
-	job := rc.dispatcher.LaunchRound(sess, sb, sess.ReviewerOrder, sysPrompt, func(alias string, st *types.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
+	job := rc.dispatcher.LaunchRound(sess, sb, sess.ReviewerOrder, sysPrompt, func(alias string, st *persistence.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
 		return userPrompt
 	}, req.HostCommandOutputs, pendingInline, true, false, "", nil, opts)
 
 	return auditID, job, nil
 }
 
-func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequest) (string, *activeJob, *types.AuditResponse, error) {
+func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.ReverifyRequest) (string, *activeJob, *transport.AuditResponse, error) {
 	if strings.TrimSpace(req.AuditID) == "" {
 		return "", nil, nil, errors.New("audit_id is required")
 	}
@@ -870,7 +873,7 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequ
 		}
 	}()
 
-	abortPreLaunchCancel := func(attemptID string, attemptStart time.Time) (*types.AuditResponse, error) {
+	abortPreLaunchCancel := func(attemptID string, attemptStart time.Time) (*transport.AuditResponse, error) {
 		if attemptID == "" {
 			// Cancelled before Step A claimed an attempt on disk: return a read-only cancelled view
 			// without opening UpdateTx or mutating persisted disk state.
@@ -887,8 +890,8 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequ
 		unlock := rc.locks.Lock(req.AuditID)
 		defer unlock()
 
-		var snapshot *types.Session
-		updated, txErr := rc.store.UpdateTx(req.AuditID, func(clean *types.Session, _ *session.StoreTx) error {
+		var snapshot *persistence.Session
+		updated, txErr := rc.store.UpdateTx(req.AuditID, func(clean *persistence.Session, _ *session.StoreTx) error {
 			nowC := time.Now().UTC()
 			if clean.ActiveAttempt != nil && clean.ActiveAttempt.AttemptID == attemptID && !hasAttemptRecord(clean, attemptID) {
 				finalizeAttempt(clean, attemptID, attemptStart, nowC, string(types.JobCancelled), 0, "cancelled by user", types.RoundTelemetry{
@@ -970,11 +973,11 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequ
 	attemptStart := time.Now().UTC()
 	var priorStatus types.JobStatus
 
-	claimSess, claimErr := func() (*types.Session, error) {
+	claimSess, claimErr := func() (*persistence.Session, error) {
 		unlock := rc.locks.Lock(req.AuditID)
 		defer unlock()
 
-		claimed, txErr := rc.store.UpdateTx(req.AuditID, func(diskSess *types.Session, tx *session.StoreTx) error {
+		claimed, txErr := rc.store.UpdateTx(req.AuditID, func(diskSess *persistence.Session, tx *session.StoreTx) error {
 			if placeholder.isCancelled() || prepCtx.Err() != nil {
 				return errPreLaunchCancelled
 			}
@@ -995,7 +998,7 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequ
 			diskSess.OwnerPID = os.Getpid()
 			diskSess.LastError = ""
 			diskSess.UpdatedAt = attemptStart
-			diskSess.ActiveAttempt = &types.ActiveAttempt{AttemptID: attemptID, StartedAt: attemptStart}
+			diskSess.ActiveAttempt = &persistence.ActiveAttempt{AttemptID: attemptID, StartedAt: attemptStart}
 			diskSess.Progress = types.ProgressSnapshot{
 				AuditID:   diskSess.AuditID,
 				Status:    types.JobRunning,
@@ -1030,12 +1033,12 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequ
 
 	// Step B (Pre-Launch Commit): Atomically verify neither same-process nor cross-process
 	// cancellation arrived during preparation before persisting updated Request and launching work.
-	launchSess, preLaunchErr := func() (*types.Session, error) {
+	launchSess, preLaunchErr := func() (*persistence.Session, error) {
 		unlock := rc.locks.Lock(claimSess.AuditID)
 		defer unlock()
 
 		now := time.Now().UTC()
-		return rc.store.UpdateTx(claimSess.AuditID, func(freshSess *types.Session, tx *session.StoreTx) error {
+		return rc.store.UpdateTx(claimSess.AuditID, func(freshSess *persistence.Session, tx *session.StoreTx) error {
 			if placeholder.isCancelled() || prepCtx.Err() != nil || tx.IsCancelRequested(attemptID) ||
 				freshSess.ActiveAttempt == nil || freshSess.ActiveAttempt.AttemptID != attemptID || hasAttemptRecord(freshSess, attemptID) {
 				return errPreLaunchCancelled
@@ -1095,10 +1098,10 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequ
 		attemptStart:          attemptStart,
 	}
 
-	job := rc.dispatcher.LaunchRound(launchSess, sb, prepRes.toRun, sysPrompt, func(alias string, st *types.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
+	job := rc.dispatcher.LaunchRound(launchSess, sb, prepRes.toRun, sysPrompt, func(alias string, st *persistence.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
 		allArch := append([]types.Finding{}, st.ArchivedFindings...)
 		allArch = append(allArch, prepRes.pendingArchivedBy[alias]...)
-		return rc.prompts.ReverifyUserPromptWithDeltaHints(launchSess.Request, req, priorF, allArch, priorFailed, prepRes.inlineRev, req.ColdStart, prepRes.gitCtx, prepRes.deltaHintsBy[alias])
+		return rc.prompts.ReverifyUserPromptWithDeltaHints(persistedSpecToPromptInput(launchSess.Request), reverifyRequestToPromptInput(req), priorF, allArch, priorFailed, prepRes.inlineRev, req.ColdStart, prepRes.gitCtx, prepRes.deltaHintsBy[alias])
 	}, req.HostCommandOutputs, prepRes.inlineRev, prepRes.commitInlineRev, req.ColdStart, req.AuthorResponse, placeholder, opts)
 	launched = true
 
@@ -1107,9 +1110,9 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequ
 
 func (rc *roundCoordinator) prepareReverifyRound(
 	prepCtx context.Context,
-	sess *types.Session,
+	sess *persistence.Session,
 	priorStatus types.JobStatus,
-	req types.ReverifyRequest,
+	req transport.ReverifyRequest,
 	validatedOpts []types.CandidateOption,
 	sb *sandbox.Sandbox,
 	trustWarnings []string,

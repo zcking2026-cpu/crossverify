@@ -124,8 +124,8 @@ func TestV11CompactClosedLedgerAndOptionSelectionPromptParsing(t *testing.T) {
 	// 2. Compact closed findings preserve classification (id, stage, severity, status, location, summary, option_id)
 	// while omitting verbose evidence/counterexample_or_impact.
 	reverifyPrompt := b.ReverifyUserPromptWithContext(
-		types.StartAuditRequest{AuditType: types.AuditCodeDelivery, Objective: "obj"},
-		types.ReverifyRequest{AuthorResponse: "fixed"},
+		InitialAuditInput{AuditType: types.AuditCodeDelivery, Objective: "obj"},
+		ReverifyInput{AuthorResponse: "fixed"},
 		[]types.Finding{
 			{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "A", Location: "a.go:10", Summary: "closed bug", Evidence: "SECRET_VERBOSE_CLOSED_EVIDENCE", CounterexampleOrImpact: "SECRET_VERBOSE_CLOSED_IMPACT"},
 			{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "b.go:20", Summary: "open bug", Evidence: "KEEP_OPEN_EVIDENCE", CounterexampleOrImpact: "KEEP_OPEN_IMPACT"},
@@ -226,7 +226,7 @@ func TestV11CompactClosedLedgerAndOptionSelectionPromptParsing(t *testing.T) {
 	if !strings.Contains(sysCode, "delivery_mode: pre_commit") || !strings.Contains(sysCode, "Incremental Task Scope") {
 		t.Fatalf("code_delivery system prompt missing pre_commit or incremental task scope rules")
 	}
-	initCtxPrompt := b.InitialUserPromptWithContext(types.StartAuditRequest{
+	initCtxPrompt := b.InitialUserPromptWithContext(InitialAuditInput{
 		AuditType:    types.AuditCodeDelivery,
 		DeliveryMode: types.DeliveryPreCommit,
 		Objective:    "Verify Task 2",
@@ -251,7 +251,7 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 		t.Fatalf("defaultCodeDeliveryPrompt missing pre_commit Stage 1 exemption: %s", sys)
 	}
 
-	initPre := b.InitialUserPrompt(types.StartAuditRequest{
+	initPre := b.InitialUserPrompt(InitialAuditInput{
 		AuditType: types.AuditCodeDelivery,
 		Objective: "Verify auth refactor",
 	})
@@ -259,7 +259,7 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 		t.Fatalf("expected default pre_commit server-verified harness context, got:\n%s", initPre)
 	}
 
-	initCommitted := b.InitialUserPrompt(types.StartAuditRequest{
+	initCommitted := b.InitialUserPrompt(InitialAuditInput{
 		AuditType:    types.AuditCodeDelivery,
 		DeliveryMode: types.DeliveryCommitted,
 		Objective:    "Verify committed branch",
@@ -268,17 +268,17 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 		t.Fatalf("expected committed mode harness context, got:\n%s", initCommitted)
 	}
 
-	revPre := b.ReverifyUserPrompt(types.StartAuditRequest{
+	revPre := b.ReverifyUserPrompt(InitialAuditInput{
 		AuditType:    types.AuditCodeDelivery,
 		DeliveryMode: types.DeliveryPreCommit,
 		Objective:    "Verify auth refactor",
-	}, types.ReverifyRequest{AuditID: "aud_1"}, nil, nil, false)
+	}, ReverifyInput{}, nil, nil, false)
 	if !strings.Contains(revPre, "Trusted Harness Context (Server-Verified") || !strings.Contains(revPre, "**Delivery Mode**: `pre_commit`") {
 		t.Fatalf("expected reverify prompt to preserve pre_commit server-verified harness context, got:\n%s", revPre)
 	}
 
 	// F-019a: Embedded newline, backticks, and Markdown delimiters in branch/filenames MUST be escaped!
-	injectedPrompt := b.InitialUserPromptWithContext(types.StartAuditRequest{
+	injectedPrompt := b.InitialUserPromptWithContext(InitialAuditInput{
 		AuditType:    types.AuditCodeDelivery,
 		DeliveryMode: types.DeliveryPreCommit,
 		Objective:    "Escape filenames",
@@ -296,7 +296,7 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 	}
 
 	// F-019b: Incomplete empty inventory MUST NOT render "(clean relative to diff_base/HEAD)" and must advertise INCOMPLETE.
-	incompletePrompt := b.InitialUserPromptWithContext(types.StartAuditRequest{
+	incompletePrompt := b.InitialUserPromptWithContext(InitialAuditInput{
 		AuditType:    types.AuditCodeDelivery,
 		DeliveryMode: types.DeliveryPreCommit,
 		DiffBase:     "bad-ref",
@@ -312,16 +312,16 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 	}
 
 	// F-006: Unavailable Git context must explicitly disclose UNAVAILABLE in both initial and reverify prompts.
-	unavailInit := b.InitialUserPromptWithContext(types.StartAuditRequest{
+	unavailInit := b.InitialUserPromptWithContext(InitialAuditInput{
 		AuditType:    types.AuditCodeDelivery,
 		DeliveryMode: types.DeliveryPreCommit,
 		Objective:    "Non-git workspace",
 	}, &types.TrustedGitContext{Available: false})
-	unavailRev := b.ReverifyUserPromptWithHarnessContext(types.StartAuditRequest{
+	unavailRev := b.ReverifyUserPromptWithHarnessContext(InitialAuditInput{
 		AuditType:    types.AuditCodeDelivery,
 		DeliveryMode: types.DeliveryPreCommit,
 		Objective:    "Non-git workspace",
-	}, types.ReverifyRequest{AuditID: "aud_1"}, nil, nil, nil, nil, false, &types.TrustedGitContext{Available: false})
+	}, ReverifyInput{}, nil, nil, nil, nil, false, &types.TrustedGitContext{Available: false})
 	if !strings.Contains(unavailInit, "UNAVAILABLE") || !strings.Contains(unavailRev, "UNAVAILABLE") {
 		t.Fatalf("F-006: unavailable Git context must disclose UNAVAILABLE in initial & reverify prompts:\ninit=%s\nrev=%s", unavailInit, unavailRev)
 	}
@@ -365,8 +365,8 @@ func TestV11CodeDeliveryPreCommitModeContextAndExemption(t *testing.T) {
 	// Reverify prompt documents code_delivery Rule 1 evidence option for prior inline: findings
 	// while retaining fresh range inspection for real files.
 	reverifyPrompt := b.ReverifyUserPromptWithDeltaHints(
-		types.StartAuditRequest{AuditType: types.AuditCodeDelivery, DeliveryMode: types.DeliveryPreCommit, Objective: "Check inline Rule 1"},
-		types.ReverifyRequest{AuditID: "aud_inline", AuthorResponse: "ran fresh tests"},
+		InitialAuditInput{AuditType: types.AuditCodeDelivery, DeliveryMode: types.DeliveryPreCommit, Objective: "Check inline Rule 1"},
+		ReverifyInput{AuthorResponse: "ran fresh tests"},
 		[]types.Finding{{ID: "F-007", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline: Trusted Harness Context"}},
 		nil, nil, nil, false, nil, []string{"internal/gate/gate.go"},
 	)

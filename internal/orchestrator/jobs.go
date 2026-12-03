@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"crossverify/internal/engine"
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -177,7 +178,7 @@ func (j *activeJob) snapshot() types.ProgressSnapshot {
 	return j.progress
 }
 
-func hasAttemptRecord(sess *types.Session, attemptID string) bool {
+func hasAttemptRecord(sess *persistence.Session, attemptID string) bool {
 	if sess == nil || attemptID == "" {
 		return false
 	}
@@ -204,7 +205,7 @@ func appendUniqueWarnings(existing []string, extra ...string) []string {
 	return existing
 }
 
-func finalizeAttempt(sess *types.Session, attemptID string, startedAt, completedAt time.Time, status string, roundNumber int, errMsg string, tel types.RoundTelemetry) {
+func finalizeAttempt(sess *persistence.Session, attemptID string, startedAt, completedAt time.Time, status string, roundNumber int, errMsg string, tel types.RoundTelemetry) {
 	if attemptID == "" {
 		return
 	}
@@ -214,7 +215,7 @@ func finalizeAttempt(sess *types.Session, attemptID string, startedAt, completed
 			return
 		}
 	}
-	sess.AttemptLog = append(sess.AttemptLog, types.AttemptRecord{
+	sess.AttemptLog = append(sess.AttemptLog, persistence.AttemptRecord{
 		AttemptID:   attemptID,
 		RoundNumber: roundNumber,
 		Status:      status,

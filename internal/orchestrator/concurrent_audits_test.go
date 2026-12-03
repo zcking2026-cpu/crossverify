@@ -17,9 +17,11 @@ import (
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
 	"crossverify/internal/hook"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -120,7 +122,7 @@ func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
 		}
 	}
 
-	respA, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	respA, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      wsA,
 		Objective:          "Audit A blocks in post-round validation",
 		AuditType:          types.AuditCodeDelivery,
@@ -140,7 +142,7 @@ func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
 	}
 
 	// Now Audits B and C must both complete to PASS WHILE Audit A is still blocked in onPostRoundValidation!
-	respB, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	respB, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      wsB,
 		Objective:          "Audit B independent",
 		AuditType:          types.AuditCodeDelivery,
@@ -152,7 +154,7 @@ func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartAudit B: %v", err)
 	}
-	respC, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	respC, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      wsC,
 		Objective:          "Audit C independent",
 		AuditType:          types.AuditCodeDelivery,
@@ -165,14 +167,14 @@ func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
 		t.Fatalf("StartAudit C: %v", err)
 	}
 
-	waitDoneWithTimeout := func(id string) (*types.AuditResponse, error) {
+	waitDoneWithTimeout := func(id string) (*transport.AuditResponse, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		return svc.GetStatus(ctx, id, 3, nil)
 	}
 	for label, id := range map[string]string{"B": respB.AuditID, "C": respC.AuditID} {
 		deadline := time.Now().Add(3 * time.Second)
-		var st *types.AuditResponse
+		var st *transport.AuditResponse
 		for time.Now().Before(deadline) {
 			var gerr error
 			st, gerr = waitDoneWithTimeout(id)
@@ -189,7 +191,7 @@ func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
 	// Release Audit A and confirm it also finishes with PASS.
 	close(releaseA)
 	deadline := time.Now().Add(3 * time.Second)
-	var stA *types.AuditResponse
+	var stA *transport.AuditResponse
 	for time.Now().Before(deadline) {
 		stA, err = svc.GetStatus(context.Background(), respA.AuditID, 1, nil)
 		if err == nil && stA.Status == types.JobCompleted {
@@ -281,7 +283,7 @@ func TestCrossProcessOrchestratorHelper(t *testing.T) {
 		reg := engine.NewRegistry()
 		reg.Register(fe)
 		svc := New(testConfig(), store, reg, pb)
-		_, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		_, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:        auditID,
 			AuthorResponse: "attempt A",
 			WaitSeconds:    intPtr(0),
@@ -332,7 +334,7 @@ func TestCrossProcessOrchestratorHelper(t *testing.T) {
 		reg := engine.NewRegistry()
 		reg.Register(fe)
 		svc := New(cfg, store, reg, pb)
-		resp, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:        auditID,
 			AuthorResponse: "attempt B failing cmd",
 			WaitSeconds:    intPtr(10),
@@ -375,7 +377,7 @@ func TestCrossProcessOrchestratorHelper(t *testing.T) {
 		reg := engine.NewRegistry()
 		reg.Register(fe)
 		svc := New(testConfig(), store, reg, pb)
-		resp, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+		resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:            auditID,
 			AuthorResponse:     "attempt B pass",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -417,7 +419,7 @@ func TestCrossProcessOrchestratorHelper(t *testing.T) {
 		if goFile != "" {
 			waitFile(goFile)
 		}
-		resp, rerr := svc.Reverify(context.Background(), types.ReverifyRequest{
+		resp, rerr := svc.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:            auditID,
 			AuthorResponse:     "race claim",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -471,7 +473,7 @@ func TestCrossProcessCancelNewAttemptAndLateWorkerPreserveNewerFailures(t *testi
 			},
 		})
 		svc := New(testConfig(), store, reg, pb)
-		r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 			WorkspacePath:      ws,
 			Objective:          "Cross-process cancel + newer failure ordering (a)",
 			AuditType:          types.AuditCodeDelivery,
@@ -575,7 +577,7 @@ func TestCrossProcessCancelNewAttemptAndLateWorkerPreserveNewerFailures(t *testi
 			},
 		})
 		svc := New(testConfig(), store, reg, pb)
-		r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+		r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 			WorkspacePath:      ws,
 			Objective:          "Cross-process F-003 reverse-order backfill",
 			AuditType:          types.AuditCodeDelivery,
@@ -710,7 +712,7 @@ func TestCrossProcessCompetingReverifyAttemptClaim(t *testing.T) {
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "Competing reverify claim race",
 		AuditType:          types.AuditCodeDelivery,
@@ -837,7 +839,7 @@ func TestCodeDeliveryPassAndNonGitPassBindingContracts(t *testing.T) {
 		},
 	})
 	svcGit := New(testConfig(), storeGit, regGit, pb)
-	respGit, err := svcGit.StartAudit(context.Background(), types.StartAuditRequest{
+	respGit, err := svcGit.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      gitDir,
 		Objective:          "v2 Git PASS binding contract",
 		AuditType:          types.AuditCodeDelivery,
@@ -853,7 +855,7 @@ func TestCodeDeliveryPassAndNonGitPassBindingContracts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load Git session: %v", err)
 	}
-	if sessGit.SchemaVersion != types.CurrentSessionSchemaVersion || sessGit.MigratedFromLegacy {
+	if sessGit.SchemaVersion != persistence.CurrentSessionSchemaVersion || sessGit.MigratedFromLegacy {
 		t.Fatalf("expected native v2 session, got schema=%d migrated=%v", sessGit.SchemaVersion, sessGit.MigratedFromLegacy)
 	}
 	if sessGit.PassBinding == nil {
@@ -891,7 +893,7 @@ func TestCodeDeliveryPassAndNonGitPassBindingContracts(t *testing.T) {
 		},
 	})
 	svcNG := New(testConfig(), storeNG, regNG, pb)
-	respNG, err := svcNG.StartAudit(context.Background(), types.StartAuditRequest{
+	respNG, err := svcNG.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      nonGitDir,
 		Objective:          "v2 Non-Git PASS binding contract",
 		AuditType:          types.AuditCodeDelivery,
@@ -906,7 +908,7 @@ func TestCodeDeliveryPassAndNonGitPassBindingContracts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load Non-Git session: %v", err)
 	}
-	if sessNG.SchemaVersion != types.CurrentSessionSchemaVersion || !sessNG.VerifiedGitUnavailable {
+	if sessNG.SchemaVersion != persistence.CurrentSessionSchemaVersion || !sessNG.VerifiedGitUnavailable {
 		t.Fatalf("expected SchemaVersion=2 and VerifiedGitUnavailable=true, got schema=%d unavail=%v", sessNG.SchemaVersion, sessNG.VerifiedGitUnavailable)
 	}
 	if sessNG.PassBinding == nil || !sessNG.PassBinding.GitUnavailable {
@@ -943,7 +945,7 @@ func TestMultiModelFailingOnlyReevaluatesLegacyCachedReviewer(t *testing.T) {
 
 	const auditID = "aud_legacy_cached_mm"
 	now := time.Now().UTC().Add(-1 * time.Minute)
-	seeded := &types.Session{
+	seeded := &persistence.Session{
 		SchemaVersion:    1,
 		AuditID:          auditID,
 		Status:           types.JobCompleted,
@@ -952,13 +954,13 @@ func TestMultiModelFailingOnlyReevaluatesLegacyCachedReviewer(t *testing.T) {
 		AuditType:        types.AuditCodeDelivery,
 		DeliveryMode:     types.DeliveryPreCommit,
 		WorkspacePath:    normWS,
-		Request:          types.StartAuditRequest{WorkspacePath: ws, Objective: "F-006 provenance re-eval", AuditType: types.AuditCodeDelivery, ReviewerCount: 2, CallerFamily: "google"},
+		Request:          persistence.PersistedAuditSpec{WorkspacePath: ws, Objective: "F-006 provenance re-eval", AuditType: types.AuditCodeDelivery, ReviewerCount: 2, CallerFamily: "google"},
 		TotalRounds:      1,
 		SubstantiveRound: 1,
 		MaxRounds:        3,
 		LatestVerdict:    types.VerdictFail,
 		ReviewerOrder:    []string{"claude-opus", "codex-gpt"},
-		Reviewers: map[string]*types.ReviewerState{
+		Reviewers: map[string]*persistence.ReviewerState{
 			"claude-opus": {
 				Model:                cfg.Models[0],
 				LatestVerdict:        types.VerdictPass,
@@ -1012,7 +1014,7 @@ func TestMultiModelFailingOnlyReevaluatesLegacyCachedReviewer(t *testing.T) {
 	reg.Register(fe)
 	svc := New(cfg, store, reg, prompts.NewBuilder(""))
 
-	resp, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            auditID,
 		AuthorResponse:     "reverify under v2",
 		ReverifyScope:      types.ScopeFailingOnly,
@@ -1031,7 +1033,7 @@ func TestMultiModelFailingOnlyReevaluatesLegacyCachedReviewer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load finalSess: %v", err)
 	}
-	if finalSess.SchemaVersion != types.CurrentSessionSchemaVersion || finalSess.PassBinding == nil {
+	if finalSess.SchemaVersion != persistence.CurrentSessionSchemaVersion || finalSess.PassBinding == nil {
 		t.Fatalf("expected v2 PassBinding after multi-model PASS, got schema=%d binding=%+v", finalSess.SchemaVersion, finalSess.PassBinding)
 	}
 	wantAgg := gate.ComputeMultiModelEvidenceDigest(map[string]gate.ReviewerProvenance{
@@ -1112,7 +1114,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 	svc.cancelWaitTimeout = 50 * time.Millisecond
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "HumanApproval binding and supersession",
 		AuditType:          types.AuditCodeDelivery,
@@ -1131,7 +1133,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 	}
 	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	boundAt := time.Now().UTC().Truncate(time.Millisecond)
-	boundSess, err := store.UpdateTx(r1.AuditID, func(s *types.Session, tx *session.StoreTx) error {
+	boundSess, err := store.UpdateTx(r1.AuditID, func(s *persistence.Session, tx *session.StoreTx) error {
 		session.BindHumanApproval(s, &gc, gate.CurrentPolicyVersion, "accepted risk", []string{"F-001"}, boundAt)
 		s.UpdatedAt = boundAt
 		return nil
@@ -1155,7 +1157,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 	cancelDone := make(chan struct{})
 	go func() {
 		defer close(cancelDone)
-		_, _ = svc.Reverify(context.Background(), types.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "cancelled try", WaitSeconds: intPtr(5)}, nil)
+		_, _ = svc.Reverify(context.Background(), transport.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "cancelled try", WaitSeconds: intPtr(5)}, nil)
 	}()
 	<-startedCancel
 	if _, cerr := svc.Cancel(r1.AuditID); cerr != nil {
@@ -1171,7 +1173,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 
 	// 2. Failed (provider error) retry must NOT clear or refresh HumanApproval.Binding.BoundAt!
 	mode.Store("error")
-	rErr, err := svc.Reverify(context.Background(), types.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "failed try", WaitSeconds: intPtr(5)}, nil)
+	rErr, err := svc.Reverify(context.Background(), transport.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "failed try", WaitSeconds: intPtr(5)}, nil)
 	if err != nil || rErr.Status != types.JobFailed {
 		t.Fatalf("expected JobFailed, got resp=%+v err=%v", rErr, err)
 	}
@@ -1182,7 +1184,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 
 	// 3. Triage-only round must NOT clear HumanApproval!
 	mode.Store("triage")
-	rTriage, err := svc.Reverify(context.Background(), types.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "triage", TriageOnly: true, WaitSeconds: intPtr(5)}, nil)
+	rTriage, err := svc.Reverify(context.Background(), transport.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "triage", TriageOnly: true, WaitSeconds: intPtr(5)}, nil)
 	if err != nil || rTriage.Status != types.JobCompleted {
 		t.Fatalf("expected triage completed, got resp=%+v err=%v", rTriage, err)
 	}
@@ -1193,7 +1195,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 
 	// 4. Completed substantive round MUST supersede/clear prior HumanApproval!
 	mode.Store("pass")
-	rPass, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	rPass, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "fixed",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1224,15 +1226,15 @@ func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testi
 
 		const auditID = "aud_cancel_unclaimed_ph"
 		now := time.Now().UTC()
-		if err := store.Save(&types.Session{
-			SchemaVersion: types.CurrentSessionSchemaVersion,
+		if err := store.Save(&persistence.Session{
+			SchemaVersion: persistence.CurrentSessionSchemaVersion,
 			AuditID:       auditID,
 			Status:        types.JobRunning,
 			OwnerPID:      os.Getpid(),
 			AuditType:     types.AuditCodeDelivery,
 			WorkspacePath: t.TempDir(),
-			ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_disk_newer", StartedAt: now},
-			Reviewers:     map[string]*types.ReviewerState{},
+			ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_disk_newer", StartedAt: now},
+			Reviewers:     map[string]*persistence.ReviewerState{},
 		}); err != nil {
 			t.Fatalf("Save: %v", err)
 		}
@@ -1280,15 +1282,15 @@ func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testi
 
 		const auditID = "aud_cancel_stale_local"
 		now := time.Now().UTC()
-		if err := store.Save(&types.Session{
-			SchemaVersion: types.CurrentSessionSchemaVersion,
+		if err := store.Save(&persistence.Session{
+			SchemaVersion: persistence.CurrentSessionSchemaVersion,
 			AuditID:       auditID,
 			Status:        types.JobRunning,
 			OwnerPID:      os.Getpid(),
 			AuditType:     types.AuditCodeDelivery,
 			WorkspacePath: t.TempDir(),
-			ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_newer_b", StartedAt: now},
-			Reviewers:     map[string]*types.ReviewerState{},
+			ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_newer_b", StartedAt: now},
+			Reviewers:     map[string]*persistence.ReviewerState{},
 		}); err != nil {
 			t.Fatalf("Save: %v", err)
 		}
@@ -1408,7 +1410,7 @@ func TestMultiModelFailingOnlyBackfilledReusedReviewerWithholdsPass(t *testing.T
 	reg.Register(fe)
 	svc := New(cfg, store, reg, prompts.NewBuilder(""))
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "F-002 failing_only reused reviewer failure backfill",
 		AuditType:          types.AuditCodeDelivery,
@@ -1424,12 +1426,12 @@ func TestMultiModelFailingOnlyBackfilledReusedReviewerWithholdsPass(t *testing.T
 
 	round.Store(2)
 	type revRes struct {
-		resp *types.AuditResponse
+		resp *transport.AuditResponse
 		err  error
 	}
 	r2Ch := make(chan revRes, 1)
 	go func() {
-		resp, rerr := svc.Reverify(context.Background(), types.ReverifyRequest{
+		resp, rerr := svc.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:            r1.AuditID,
 			AuthorResponse:     "codex fixed",
 			ReverifyScope:      types.ScopeFailingOnly,
@@ -1441,7 +1443,7 @@ func TestMultiModelFailingOnlyBackfilledReusedReviewerWithholdsPass(t *testing.T
 
 	<-r2Started
 	// Mid-round: backfill an uncleared failed verifier command onto cached/reused claude-opus!
-	if _, uerr := store.UpdateTx(r1.AuditID, func(s *types.Session, _ *session.StoreTx) error {
+	if _, uerr := store.UpdateTx(r1.AuditID, func(s *persistence.Session, _ *session.StoreTx) error {
 		st := s.Reviewers["claude-opus"]
 		st.FailedVerifyCmds = []types.ExecutedCommandResult{
 			{CommandID: "cmd_r1_late_fail", Command: []string{"go", "vet", "./..."}, Status: "executed", ExitCode: 1, Output: "vet failed"},
@@ -1495,7 +1497,7 @@ func TestLegacyUntrackedSessionCurrentRoundFailedCmdNoSpuriousLateGateNote(t *te
 	store, _ := session.NewStore(t.TempDir())
 	const auditID = "aud_legacy_untracked_fail"
 	now := time.Now().UTC().Add(-1 * time.Minute)
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		SchemaVersion:    1,
 		AuditID:          auditID,
 		Status:           types.JobCompleted,
@@ -1504,13 +1506,13 @@ func TestLegacyUntrackedSessionCurrentRoundFailedCmdNoSpuriousLateGateNote(t *te
 		AuditType:        types.AuditCodeDelivery,
 		DeliveryMode:     types.DeliveryPreCommit,
 		WorkspacePath:    normWS,
-		Request:          types.StartAuditRequest{WorkspacePath: ws, Objective: "legacy untracked cmd fail", AuditType: types.AuditCodeDelivery, CallerFamily: "google"},
+		Request:          persistence.PersistedAuditSpec{WorkspacePath: ws, Objective: "legacy untracked cmd fail", AuditType: types.AuditCodeDelivery, CallerFamily: "google"},
 		TotalRounds:      1,
 		SubstantiveRound: 1,
 		MaxRounds:        3,
 		LatestVerdict:    types.VerdictFail,
 		ReviewerOrder:    []string{"claude-opus"},
-		Reviewers: map[string]*types.ReviewerState{
+		Reviewers: map[string]*persistence.ReviewerState{
 			"claude-opus": {
 				Model:                   cfg.Models[0],
 				LatestVerdict:           types.VerdictFail,
@@ -1550,7 +1552,7 @@ func TestLegacyUntrackedSessionCurrentRoundFailedCmdNoSpuriousLateGateNote(t *te
 	reg.Register(fe)
 	svc := New(cfg, store, reg, prompts.NewBuilder(""))
 
-	resp, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        auditID,
 		AuthorResponse: "run test",
 		WaitSeconds:    intPtr(5),
@@ -1674,7 +1676,7 @@ func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testi
 	svcA.cancelWaitTimeout = 25 * time.Millisecond
 	svcOther := New(cfg, store, reg, pb)
 
-	r1, err := svcA.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svcA.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "F-003 post-terminal late failure invalidates PASS",
 		AuditType:          types.AuditCodeDelivery,
@@ -1692,7 +1694,7 @@ func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testi
 	attemptADone := make(chan struct{})
 	go func() {
 		defer close(attemptADone)
-		_, _ = svcA.Reverify(context.Background(), types.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "attempt A", WaitSeconds: intPtr(0)}, nil)
+		_, _ = svcA.Reverify(context.Background(), transport.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "attempt A", WaitSeconds: intPtr(0)}, nil)
 		_, _ = svcA.GetStatus(context.Background(), r1.AuditID, 10, nil)
 	}()
 	<-attemptAStarted
@@ -1703,7 +1705,7 @@ func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testi
 
 	// Run Attempt B in svcOther to terminal PASS!
 	phase.Store(3)
-	rB, err := svcOther.Reverify(context.Background(), types.ReverifyRequest{
+	rB, err := svcOther.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "attempt B pass",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1773,7 +1775,7 @@ func TestMultiModelAllProvidersFailPreservesHumanApproval(t *testing.T) {
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "F-004 preserve HumanApproval when all providers fail",
 		AuditType:          types.AuditCodeDelivery,
@@ -1792,7 +1794,7 @@ func TestMultiModelAllProvidersFailPreservesHumanApproval(t *testing.T) {
 	}
 	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	boundAt := time.Now().UTC().Truncate(time.Millisecond)
-	if _, err := store.UpdateTx(r1.AuditID, func(s *types.Session, _ *session.StoreTx) error {
+	if _, err := store.UpdateTx(r1.AuditID, func(s *persistence.Session, _ *session.StoreTx) error {
 		session.BindHumanApproval(s, &gc, gate.CurrentPolicyVersion, "accepted risk", []string{"F-001"}, boundAt)
 		s.UpdatedAt = boundAt
 		return nil
@@ -1801,7 +1803,7 @@ func TestMultiModelAllProvidersFailPreservesHumanApproval(t *testing.T) {
 	}
 
 	failAll.Store(true)
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "reverify while all providers down",
 		WaitSeconds:    intPtr(5),
@@ -1855,7 +1857,7 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "F-005 Step B preLaunchErr recovery",
 		AuditType:          types.AuditCodeDelivery,
@@ -1880,7 +1882,7 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 	}()
 
 	round.Store(2)
-	if _, rerr := svc.Reverify(context.Background(), types.ReverifyRequest{
+	if _, rerr := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "fail at step B",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1899,7 +1901,7 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 	unlockStepB()
 	unlockStepB = nil
 
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "retry after disk recovers",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1955,7 +1957,7 @@ func TestCancelledUnclaimedReverifyDoesNotOverwriteCompletedPass(t *testing.T) {
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "F-001 unclaimed cancelled Reverify preserves completed PASS",
 		AuditType:          types.AuditCodeDelivery,
@@ -1971,7 +1973,7 @@ func TestCancelledUnclaimedReverifyDoesNotOverwriteCompletedPass(t *testing.T) {
 	// Invoke Reverify with an already-cancelled context (aborts in Step A before claiming any attempt).
 	cancelledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	revResp, err := svc.Reverify(cancelledCtx, types.ReverifyRequest{
+	revResp, err := svc.Reverify(cancelledCtx, transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "cancelled before claim",
 		WaitSeconds:    intPtr(5),
@@ -2047,7 +2049,7 @@ func TestNeedsHostEvidenceDeferralPreservesHumanApproval(t *testing.T) {
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "F-006 NEEDS_HOST_EVIDENCE preserves HumanApproval",
 		AuditType:          types.AuditCodeDelivery,
@@ -2062,7 +2064,7 @@ func TestNeedsHostEvidenceDeferralPreservesHumanApproval(t *testing.T) {
 
 	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	boundAt := time.Now().UTC().Truncate(time.Millisecond)
-	boundSess, err := store.UpdateTx(r1.AuditID, func(s *types.Session, _ *session.StoreTx) error {
+	boundSess, err := store.UpdateTx(r1.AuditID, func(s *persistence.Session, _ *session.StoreTx) error {
 		session.BindHumanApproval(s, &gc, gate.CurrentPolicyVersion, "accepted risk", []string{"F-001"}, boundAt)
 		s.UpdatedAt = boundAt
 		return nil
@@ -2073,7 +2075,7 @@ func TestNeedsHostEvidenceDeferralPreservesHumanApproval(t *testing.T) {
 	wantDigest := boundSess.HumanApproval.Binding.EvidenceDigest
 
 	phase.Store(2)
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "check without host command",
 		WaitSeconds:    intPtr(5),
@@ -2182,7 +2184,7 @@ func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
 	svcA.cancelWaitTimeout = 25 * time.Millisecond
 	svcOther := New(cfg, store, reg, pb)
 
-	r1, err := svcA.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svcA.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "F-007 late PASS revocation preserves HumanApproval legacy snapshot",
 		AuditType:          types.AuditCodeDelivery,
@@ -2200,7 +2202,7 @@ func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
 	attemptADone := make(chan struct{})
 	go func() {
 		defer close(attemptADone)
-		_, _ = svcA.Reverify(context.Background(), types.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "attempt A", WaitSeconds: intPtr(0)}, nil)
+		_, _ = svcA.Reverify(context.Background(), transport.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "attempt A", WaitSeconds: intPtr(0)}, nil)
 		_, _ = svcA.GetStatus(context.Background(), r1.AuditID, 10, nil)
 	}()
 	<-attemptAStarted
@@ -2210,7 +2212,7 @@ func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
 
 	// Attempt B completes with PASS -> then human binds HumanApproval to the clean HEAD snapshot.
 	phase.Store(3)
-	rB, err := svcOther.Reverify(context.Background(), types.ReverifyRequest{
+	rB, err := svcOther.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "attempt B pass",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2222,7 +2224,7 @@ func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
 
 	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	boundAt := time.Now().UTC().Truncate(time.Millisecond)
-	if _, err := store.UpdateTx(r1.AuditID, func(s *types.Session, _ *session.StoreTx) error {
+	if _, err := store.UpdateTx(r1.AuditID, func(s *persistence.Session, _ *session.StoreTx) error {
 		session.BindHumanApproval(s, &gc, gate.CurrentPolicyVersion, "human signed off", nil, boundAt)
 		s.UpdatedAt = boundAt
 		return nil
@@ -2334,7 +2336,7 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
 	t.Chdir(repoA)
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ".",
 		Objective:          "Reverify uses canonical WorkspacePath when invoked from another CWD",
 		AuditType:          types.AuditCodeDelivery,
@@ -2358,7 +2360,7 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 
 	phase.Store(2)
 	t.Chdir(otherDir)
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "fixed",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2381,7 +2383,6 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 		t.Fatalf("expected CheckWorkspacePass(repoA) == true, got reason=%q", reason)
 	}
 }
-
 
 func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *testing.T) {
 	zeroSvc := &Service{}
@@ -2482,7 +2483,7 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 		startWG.Add(1)
 		go func(idx int) {
 			defer startWG.Done()
-			r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+			r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 				WorkspacePath:      workspaces[idx],
 				Objective:          fmt.Sprintf("reverify audit %d", idx),
 				AuditType:          types.AuditCodeDelivery,
@@ -2500,7 +2501,7 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 				return
 			}
 
-			r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+			r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 				AuditID:            r1.AuditID,
 				AuthorResponse:     "fixed",
 				HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2523,7 +2524,7 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 		go func(idx int) {
 			defer startWG.Done()
 			wsIdx := numReverifyAudits + idx
-			r, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+			r, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 				WorkspacePath:      workspaces[wsIdx],
 				Objective:          fmt.Sprintf("cancel-target %d", idx),
 				AuditType:          types.AuditCodeDelivery,
@@ -2574,7 +2575,7 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 
 	// 3. Pre-launch Reverify cancellation (exercises Step A, onReverifyPrep, Step B, abortPreLaunchCancel, and Cancel).
 	preLaunchWS := workspaces[numReverifyAudits+numCancelAudits]
-	rPre, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	rPre, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      preLaunchWS,
 		Objective:          "prelaunch cancel audit",
 		AuditType:          types.AuditCodeDelivery,
@@ -2598,7 +2599,7 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 
 	reverifyDone := make(chan error, 1)
 	go func() {
-		resp, rerr := svc.Reverify(context.Background(), types.ReverifyRequest{
+		resp, rerr := svc.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:            rPre.AuditID,
 			AuthorResponse:     "prelaunch fix",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2629,14 +2630,14 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 	// 4. Interrupted recovery finalization (exercises recovery.go finalizeInterruptedAudit).
 	interruptedID := "aud_interrupted_evict"
 	now := time.Now().UTC()
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:       interruptedID,
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobInterrupted,
 		AuditType:     types.AuditCodeDelivery,
 		LastError:     "simulated crash",
-		ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_dead", StartedAt: now.Add(-time.Minute)},
-		Reviewers:     map[string]*types.ReviewerState{},
+		ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_dead", StartedAt: now.Add(-time.Minute)},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 		CreatedAt:     now.Add(-time.Minute),
 		UpdatedAt:     now.Add(-time.Minute),
 	}); err != nil {

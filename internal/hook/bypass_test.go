@@ -23,9 +23,11 @@ import (
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
 	"crossverify/internal/orchestrator"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -91,14 +93,14 @@ func saveV2PassSessionForRepo(t *testing.T, store *session.Store, auditID, repo 
 		t.Fatalf("sandbox.New: %v", err)
 	}
 	gc := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-	sess := &types.Session{
+	sess := &persistence.Session{
 		AuditID:       auditID,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     boundAt,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(sess, &gc, gate.CurrentPolicyVersion, "digest_"+auditID, boundAt)
 	if err := store.Save(sess); err != nil {
@@ -311,7 +313,7 @@ func TestHookAuthorizerPolicyDigestAndLegacyCompleteness(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sessDir := t.TempDir()
 			rawMap := map[string]any{
-				"schema_version":       types.CurrentSessionSchemaVersion,
+				"schema_version":       persistence.CurrentSessionSchemaVersion,
 				"migrated_from_legacy": tc.spoof,
 				"audit_id":             "aud_" + tc.name,
 				"status":               "completed",
@@ -376,7 +378,7 @@ func TestHookAuthorizerPolicyDigestAndLegacyCompleteness(t *testing.T) {
 
 		// Ordinary Store.Update preserves legacy schema on disk; Authorizer must still allow!
 		store, _ := session.NewStore(sessDir)
-		if _, err := store.Update("aud_v11_complete", func(s *types.Session) error {
+		if _, err := store.Update("aud_v11_complete", func(s *persistence.Session) error {
 			s.Warnings = append(s.Warnings, "ordinary status update")
 			return nil
 		}); err != nil {
@@ -622,30 +624,30 @@ func TestHookUnifiedMultiSessionSelection(t *testing.T) {
 	}
 
 	// Case A: Newer FAIL session + older valid PASS -> all three allow via older PASS.
-	if err := store.Save(&types.Session{
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+	if err := store.Save(&persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		AuditID:       "aud_newer_fail",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictFail,
 		UpdatedAt:     now.Add(-2 * time.Minute),
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}); err != nil {
 		t.Fatalf("save newer FAIL: %v", err)
 	}
 	assertAllActions("newer_fail_older_pass", true, "")
 
 	// Case B: Newer GitUnavailable PASS session + older valid PASS -> all three behave identically (allow via older valid PASS).
-	unavailSess := &types.Session{
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+	unavailSess := &persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		AuditID:       "aud_newer_unavail",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     now.Add(-30 * time.Second),
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(unavailSess, &types.TrustedGitContext{Available: false}, gate.CurrentPolicyVersion, "digest_unavail", now.Add(-30*time.Second))
 	if err := store.Save(unavailSess); err != nil {
@@ -810,7 +812,7 @@ func TestProducerToHookRoundTripV2PassAndApproval(t *testing.T) {
 
 	svc := orchestrator.New(cfg, store, reg, prompts.NewBuilder(""))
 	wait := 5
-	resp, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      repo,
 		Objective:          "Verify ReviewedFeature",
 		AuditType:          types.AuditCodeDelivery,
@@ -859,7 +861,7 @@ func TestProducerToHookRoundTripV2PassAndApproval(t *testing.T) {
 		t.Fatalf("HashWorkspaceFile 2: %v", err)
 	}
 	verdictMode = types.VerdictEscalate
-	respEsc, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	respEsc, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      repo,
 		Objective:          "Verify HumanApproved",
 		AuditType:          types.AuditCodeDelivery,
@@ -874,7 +876,7 @@ func TestProducerToHookRoundTripV2PassAndApproval(t *testing.T) {
 
 	gcHA := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	boundAt := time.Now().UTC()
-	if _, err := store.UpdateTx(respEsc.AuditID, func(fresh *types.Session, _ *session.StoreTx) error {
+	if _, err := store.UpdateTx(respEsc.AuditID, func(fresh *persistence.Session, _ *session.StoreTx) error {
 		session.BindHumanApproval(fresh, &gcHA, gate.CurrentPolicyVersion, "accepted risk", []string{"F-001"}, boundAt)
 		fresh.UpdatedAt = boundAt
 		return nil
@@ -3554,15 +3556,15 @@ func TestHumanOverrideSecurityAndDenialCodes(t *testing.T) {
 	}
 
 	// GitUnavailable PASS -> DenialGitUnavailablePass.
-	unavailSess := &types.Session{
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+	unavailSess := &persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		AuditID:       "aud_unavail_code",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     now,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(unavailSess, &types.TrustedGitContext{Available: false}, gate.CurrentPolicyVersion, "d_unavail", now)
 	_ = store.Save(unavailSess)
@@ -3612,7 +3614,7 @@ func TestHumanOverrideSecurityAndDenialCodes(t *testing.T) {
 	runGitTestCmd(t, repo, nil, "add", "app.go")
 	sb, _ := sandbox.New(repo, nil, nil)
 	gcCommit := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-	commitTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	commitTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       normRepo,
 		GitDir:              normGitDir,
 		Action:              "commit",
@@ -3715,7 +3717,7 @@ func TestHumanOverrideSecurityAndDenialCodes(t *testing.T) {
 	if tagObjOID == headSHA {
 		t.Fatalf("expected annotated tag object OID != commit SHA")
 	}
-	tagTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	tagTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       normRepo,
 		GitDir:              normGitDir,
 		Action:              "push",
@@ -3725,7 +3727,7 @@ func TestHumanOverrideSecurityAndDenialCodes(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", RemoteRef: "refs/tags/v1.0", CommitSHA: headSHA, TreeSHA: headTree}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", RemoteRef: "refs/tags/v1.0", CommitSHA: headSHA, TreeSHA: headTree}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride tag push: %v", err)
@@ -5897,7 +5899,7 @@ func TestAuditF002PreToolOverrideEnrollmentRefusal(t *testing.T) {
 	saveV2PassSessionForRepo(t, store, "aud_f002_pass", repo, time.Now().UTC())
 
 	enrollmentCmds := []struct {
-		cmd       string
+		cmd        string
 		claudeTool string
 	}{
 		{`crossverify override init`, "Bash"},
@@ -6166,7 +6168,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 	v1FeatID := "ovr_1111222233334444"
 	v1FeatSecret := strings.Repeat("a", 64)
 	v1FeatTok := v1FeatID + "." + v1FeatSecret
-	writeRawOverrideJSON(t, sessDir, v1FeatTok, types.HumanOverride{
+	writeRawOverrideJSON(t, sessDir, v1FeatTok, persistence.HumanOverride{
 		SchemaVersion:       1,
 		OverrideID:          v1FeatID,
 		WorkspacePath:       normRepo,
@@ -6178,7 +6180,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
 	})
 
 	runPreToolOvr := func(cmdLine string) string {
@@ -6232,7 +6234,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 	// 4. Legacy detached/empty authRef.Ref == "" MUST NOT act as wildcard matching refs/heads/main.
 	v1EmptyID := "ovr_2222333344445555"
 	v1EmptyTok := v1EmptyID + "." + strings.Repeat("b", 64)
-	writeRawOverrideJSON(t, sessDir, v1EmptyTok, types.HumanOverride{
+	writeRawOverrideJSON(t, sessDir, v1EmptyTok, persistence.HumanOverride{
 		SchemaVersion:       1,
 		OverrideID:          v1EmptyID,
 		WorkspacePath:       normRepo,
@@ -6244,7 +6246,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "", CommitSHA: mainSHA, TreeSHA: mainTree}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "", CommitSHA: mainSHA, TreeSHA: mainTree}},
 	})
 	runGitTestCmd(t, repo, nil, "checkout", "main")
 	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin main`, v1EmptyTok)); dec != "deny" {
@@ -6254,7 +6256,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 	// 5. git push origin HEAD parity: allowed in PreToolUse MUST ALSO be allowed in RunGitPrePush!
 	v1MainID := "ovr_3333444455556666"
 	v1MainTok := v1MainID + "." + strings.Repeat("c", 64)
-	writeRawOverrideJSON(t, sessDir, v1MainTok, types.HumanOverride{
+	writeRawOverrideJSON(t, sessDir, v1MainTok, persistence.HumanOverride{
 		SchemaVersion:       1,
 		OverrideID:          v1MainID,
 		WorkspacePath:       normRepo,
@@ -6266,7 +6268,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree}},
 	})
 	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin HEAD`, v1MainTok)); dec != "allow" {
 		t.Fatalf("PreToolUse `git push origin HEAD` on main expected allow, got %s", dec)
@@ -6282,7 +6284,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 	// Legacy v1 merge override without TargetBranch MUST DENY!
 	v1MergeID := "ovr_4444555566667777"
 	v1MergeTok := v1MergeID + "." + strings.Repeat("d", 64)
-	writeRawOverrideJSON(t, sessDir, v1MergeTok, types.HumanOverride{
+	writeRawOverrideJSON(t, sessDir, v1MergeTok, persistence.HumanOverride{
 		SchemaVersion:       1,
 		OverrideID:          v1MergeID,
 		WorkspacePath:       normRepo,
@@ -6294,7 +6296,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
 	})
 	if dec := runPreToolOvr(fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git merge feat`, v1MergeTok)); dec != "deny" {
 		t.Fatalf("legacy v1 merge override without TargetBranch MUST DENY, got %s", dec)
@@ -6349,10 +6351,10 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 	}
 
 	// v2 push override with explicit RemoteRef != Ref (feat -> staging).
-	v2PushTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	v2PushTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath: normRepo, GitDir: normGitDir, Action: "push", Reason: "v2 cross-ref staging",
 		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/staging", CommitSHA: featSHA, TreeSHA: featTree}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/staging", CommitSHA: featSHA, TreeSHA: featTree}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride v2 push staging: %v", err)
@@ -6365,10 +6367,10 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 	}
 
 	// v2 merge override bound to refs/heads/main: 3-state TargetBranchState + MutatedBeforeMerge checks.
-	v2MergeTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	v2MergeTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath: normRepo, GitDir: normGitDir, Action: "merge", Reason: "v2 merge feat into main", TargetBranch: "refs/heads/main",
 		AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
-		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: featSHA, TreeSHA: featTree}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride v2 merge: %v", err)
@@ -6428,7 +6430,7 @@ func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
 	}
 }
 
-func writeRawOverrideJSON(t *testing.T, sessDir, rawTok string, rec types.HumanOverride) {
+func writeRawOverrideJSON(t *testing.T, sessDir, rawTok string, rec persistence.HumanOverride) {
 	t.Helper()
 	ovrID, _, ok := strings.Cut(rawTok, ".")
 	if !ok {
@@ -6660,4 +6662,3 @@ func TestHookAuthorizerReadOnlySessionsDir(t *testing.T) {
 		t.Fatalf("Authorizer on read-only sessionsDir MUST allow valid PASS, got %+v", dec)
 	}
 }
-

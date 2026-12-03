@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -21,7 +22,7 @@ func TestAtomicSaveLoadAndConcurrentSafety(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	base := &types.Session{
+	base := &persistence.Session{
 		AuditID:       "audit_001",
 		Status:        types.JobCompleted,
 		OwnerPID:      1234,
@@ -29,7 +30,7 @@ func TestAtomicSaveLoadAndConcurrentSafety(t *testing.T) {
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: "d:/project/demo",
 		LatestVerdict: types.VerdictPass,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 		CreatedAt:     time.Now().UTC(),
 		UpdatedAt:     time.Now().UTC(),
 	}
@@ -81,17 +82,17 @@ func TestStalePIDMarksInFlightSessionInterrupted(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	sess := &types.Session{
+	sess := &persistence.Session{
 		AuditID:          "audit_stale",
 		Status:           types.JobRunning,
 		OwnerPID:         999999999,
 		TotalRounds:      1,
 		SubstantiveRound: 1,
 		LatestVerdict:    types.VerdictFail,
-		History: []types.RoundHistoryEntry{
+		History: []persistence.RoundHistoryEntry{
 			{RoundNumber: 1, SubstantiveRound: 1, Verdict: types.VerdictFail},
 		},
-		Reviewers: map[string]*types.ReviewerState{},
+		Reviewers: map[string]*persistence.ReviewerState{},
 	}
 	if err := store.Save(sess); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -193,9 +194,9 @@ func TestStoreReadOnlySessionsDirLoadAndListSessions(t *testing.T) {
 	}
 
 	// Seed 2 valid sessions (1 v2 + 1 legacy v1) and 1 corrupt/1 future JSON file.
-	v2Sess := &types.Session{
+	v2Sess := &persistence.Session{
 		AuditID:       "aud_ro_v2",
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: "/tmp/repo",
@@ -208,7 +209,7 @@ func TestStoreReadOnlySessionsDirLoadAndListSessions(t *testing.T) {
 			DeletedFilesTracked: true,
 			BoundAt:             time.Now().UTC(),
 		},
-		Reviewers: map[string]*types.ReviewerState{},
+		Reviewers: map[string]*persistence.ReviewerState{},
 	}
 	if err := store.Save(v2Sess); err != nil {
 		t.Fatalf("Save v2Sess: %v", err)
@@ -324,9 +325,9 @@ func TestStoreListAuthCandidatesProjection(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 
-	v2Sess := &types.Session{
+	v2Sess := &persistence.Session{
 		AuditID:       "aud_proj_v2",
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		DeliveryMode:  types.DeliveryCommitted,
@@ -342,7 +343,7 @@ func TestStoreListAuthCandidatesProjection(t *testing.T) {
 			DeletedFilesTracked: true,
 			BoundAt:             now,
 		},
-		Reviewers: map[string]*types.ReviewerState{},
+		Reviewers: map[string]*persistence.ReviewerState{},
 	}
 	if err := store.Save(v2Sess); err != nil {
 		t.Fatalf("Save v2: %v", err)
@@ -393,13 +394,13 @@ func TestStoreApproveAuditAndCollectUnresolvedFindings(t *testing.T) {
 	}
 	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 
-	sess := &types.Session{
+	sess := &persistence.Session{
 		AuditID:       "aud_approve_helper",
 		SchemaVersion: 1,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: "", // intentionally empty to test Request.WorkspacePath fallback
-		Request:       types.StartAuditRequest{WorkspacePath: "/repo/fallback"},
+		Request:       persistence.PersistedAuditSpec{WorkspacePath: "/repo/fallback"},
 		TotalRounds:   2,
 		LatestVerdict: types.VerdictFail,
 		LatestSingle: &types.RoundResult{
@@ -410,7 +411,7 @@ func TestStoreApproveAuditAndCollectUnresolvedFindings(t *testing.T) {
 				{ID: "F-009", Status: types.StatusFixed},
 			},
 		},
-		Reviewers: map[string]*types.ReviewerState{
+		Reviewers: map[string]*persistence.ReviewerState{
 			"r1": {
 				LatestResult: &types.RoundResult{
 					Verdict: types.VerdictFail,
@@ -491,7 +492,7 @@ func TestStoreApproveAuditAndCollectUnresolvedFindings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApproveAudit valid failed: %v", err)
 	}
-	if !gotAt.Equal(approveTime) || updated.SchemaVersion != types.CurrentSessionSchemaVersion || updated.HumanApproval == nil {
+	if !gotAt.Equal(approveTime) || updated.SchemaVersion != persistence.CurrentSessionSchemaVersion || updated.HumanApproval == nil {
 		t.Fatalf("unexpected ApproveAudit result: gotAt=%v updated=%+v", gotAt, updated)
 	}
 	if fmt.Sprint(updated.HumanApproval.AcknowledgedIDs) != fmt.Sprint(wantIDs) {

@@ -22,9 +22,11 @@ import (
 	"crossverify/internal/gate"
 	"crossverify/internal/hook"
 	"crossverify/internal/orchestrator"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -209,7 +211,7 @@ func runCodeDeliveryPreCommitAudit(t *testing.T, sessDir, workspacePath, objecti
 	svc := orchestrator.New(cfg, store, reg, pb)
 
 	wait := 30
-	resp, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: workspacePath,
 		Objective:     objective,
 		AuditType:     types.AuditCodeDelivery,
@@ -605,7 +607,7 @@ func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
 		t.Fatalf("sandbox.New: %v", err)
 	}
 	gcCommit := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-	commitTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	commitTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       normRepo,
 		GitDir:              normGitDir,
 		Action:              "commit",
@@ -679,7 +681,7 @@ func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
 		t.Fatalf("Case 2: expected featCommit1 (%s) == c1SHA (%s)", featCommit1, c1SHA)
 	}
 
-	pushTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	pushTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       normRepo,
 		GitDir:              normGitDir,
 		Action:              "push",
@@ -689,7 +691,7 @@ func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: featCommit1, TreeSHA: featTree1}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: featCommit1, TreeSHA: featTree1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride push feat: %v", err)
@@ -731,7 +733,7 @@ func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
 		t.Fatalf("Case 3: expected annotated tag object OID != commit SHA (%s)", featCommit1)
 	}
 
-	tagTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	tagTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       normRepo,
 		GitDir:              normGitDir,
 		Action:              "push",
@@ -741,7 +743,7 @@ func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
-		AuthorizedRefs:      []types.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", RemoteRef: "refs/tags/v1.0", CommitSHA: featCommit1, TreeSHA: featTree1}},
+		AuthorizedRefs:      []persistence.AuthorizedRefSnapshot{{Ref: "refs/tags/v1.0", RemoteRef: "refs/tags/v1.0", CommitSHA: featCommit1, TreeSHA: featTree1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateHumanOverride tag v1.0: %v", err)

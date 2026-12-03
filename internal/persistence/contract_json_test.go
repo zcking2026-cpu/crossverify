@@ -1,4 +1,4 @@
-package types
+package persistence
 
 import (
 	"encoding/json"
@@ -6,6 +6,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"crossverify/internal/types"
 )
 
 func assertExactObjectKeys(t *testing.T, label string, raw []byte, want []string) map[string]any {
@@ -31,310 +33,62 @@ func intPtr(v int) *int {
 	return &v
 }
 
-func TestContractJSONAuditResponseCompactAndFull(t *testing.T) {
-	ts := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+func TestSchemaV2TypesAndTransientLegacyTag(t *testing.T) {
+	if CurrentSessionSchemaVersion != 2 {
+		t.Fatalf("CurrentSessionSchemaVersion = %d, want 2", CurrentSessionSchemaVersion)
+	}
 
-	compactResp := AuditResponse{
-		AuditID:          "aud_contract_compact",
-		Status:           JobCompleted,
-		AuditType:        AuditCodeDelivery,
-		DeliveryMode:     DeliveryPreCommit,
-		HostFamily:       "anthropic",
-		Reviewers:        []string{"codex-gpt", "gemini-pro"},
-		Round:            2,
-		SubstantiveRound: 1,
-		TriageOnly:       true,
-		MaxRounds:        3,
-		Verdict:          VerdictEscalate,
-		NextAction:       "run crossverify approve",
-		Progress: &ProgressSnapshot{
-			AuditID:    "aud_contract_compact",
-			Status:     JobCompleted,
-			Round:      2,
-			ModelAlias: "codex-gpt",
-			Turn:       4,
-			MaxTurns:   10,
-			Activity:   "completed",
-			UpdatedAt:  ts,
+	sess := Session{
+		AuditID:            "aud_v2_test",
+		SchemaVersion:      CurrentSessionSchemaVersion,
+		MigratedFromLegacy: true,
+		PassBinding: &types.PassBinding{
+			PolicyVersion:       "v2.0",
+			EvidenceDigest:      "abc123",
+			HeadSHA:             "deadbeef",
+			FileHashesTracked:   true,
+			DeletedFilesTracked: true,
+			FileHashes:          map[string]string{"main.go": "100644:cafe"},
 		},
-		CompactSummary: &CompactAuditSummary{
-			Summary:        "1 critical issue remains",
-			SeverityCounts: map[string]int{"CRITICAL": 1},
-			BlockingSummaries: []string{
-				"[CRITICAL] F-001 internal/foo.go:12",
-			},
-			SuggestedFixGroups: map[string][]string{
-				"group-1": {"F-001"},
-			},
-			RequestedHostCommands: []string{"go test ./..."},
-			OptionEvaluation: &OptionEvaluation{
-				RecommendedOption: "A",
-				Rationale:         "minimal surface",
-				Options: []OptionAssessment{
-					{
-						OptionID:         "A",
-						Title:            "Option A",
-						Feasibility:      "VIABLE",
-						Pros:             []string{"clean"},
-						Cons:             []string{"none"},
-						CodebaseEvidence: []string{"internal/foo.go:1"},
-					},
-				},
-				SuggestedAlternative: "none",
-			},
-			PerModelOptionEvaluations: map[string]*OptionEvaluation{
-				"codex-gpt": {
-					RecommendedOption: "A",
-					Rationale:         "best",
-					Options: []OptionAssessment{
-						{
-							OptionID:         "A",
-							Feasibility:      "VIABLE",
-							Pros:             []string{"safe"},
-							Cons:             []string{"minor"},
-							CodebaseEvidence: []string{"internal/foo.go:2"},
-						},
-					},
-				},
-			},
-			GateNotes:  []string{"note 1"},
-			DetailHint: "pass detail='full' to inspect full report",
-		},
-		SessionPath: "/tmp/sessions/aud_contract_compact.json",
 		HumanApproval: &HumanApproval{
-			ApprovedAt:      ts,
-			Reason:          "accepted risk",
-			AcknowledgedIDs: []string{"F-001"},
-			ApprovedByTTY:   true,
-			OriginalVerdict: VerdictEscalate,
-			Binding: &PassBinding{
-				PolicyVersion:       "v2.0",
-				EvidenceDigest:      "ev_digest",
-				HeadSHA:             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-				TreeSHA:             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-				FileHashes:          map[string]string{"a.go": "100644:1111"},
-				StagedFileHashes:    map[string]string{"s.go": "100644:2222"},
-				DeletedFiles:        []string{"old.go"},
-				DeletedFilesTracked: true,
-				FileHashesTracked:   true,
-				BoundAt:             ts,
+			Reason:        "manual check",
+			ApprovedByTTY: true,
+			Binding: &types.PassBinding{
+				PolicyVersion: "v2.0",
+				HeadSHA:       "deadbeef",
 			},
 		},
-		LatestTelemetry: &RoundTelemetry{
-			DurationMs: 1250,
-			TotalUsage: TokenUsage{
-				PromptTokens:     100,
-				CompletionTokens: 50,
-				ReasoningTokens:  10,
-				CacheReadTokens:  20,
-				CacheWriteTokens: 5,
-				TotalTokens:      150,
-				Calls:            1,
-				ReportedCalls:    1,
-				UsageComplete:    true,
-			},
-			ByModel: map[string]TokenUsage{
-				"codex-gpt": {PromptTokens: 100, CompletionTokens: 50, TotalTokens: 150, Calls: 1, ReportedCalls: 1, UsageComplete: true},
-			},
-			Attempts: []AttemptTelemetry{
-				{ModelAlias: "codex-gpt", Model: "codex/gpt-5.4", Succeeded: true, DurationMs: 1250, Usage: TokenUsage{TotalTokens: 150}},
+		Reviewers: map[string]*ReviewerState{
+			"r1": {
+				EvaluatedPolicyVersion:  "v2.0",
+				EvaluatedEvidenceDigest: "digest123",
 			},
 		},
-		CumulativeUsage: &TokenUsage{
-			PromptTokens:     200,
-			CompletionTokens: 100,
-			ReasoningTokens:  10,
-			CacheReadTokens:  20,
-			CacheWriteTokens: 5,
-			TotalTokens:      300,
-			Calls:            2,
-			ReportedCalls:    2,
-			UsageComplete:    true,
-		},
-		Warnings: []string{"warn-1"},
-		Error:    "partial warning",
 	}
 
-	rawCompact, err := json.Marshal(compactResp)
+	raw, err := json.Marshal(sess)
 	if err != nil {
-		t.Fatalf("marshal compact AuditResponse: %v", err)
+		t.Fatalf("Marshal Session: %v", err)
 	}
-	compactMap := assertExactObjectKeys(t, "AuditResponse(compact)", rawCompact, []string{
-		"audit_id", "status", "audit_type", "delivery_mode", "host_family",
-		"reviewers", "round", "substantive_round", "triage_only", "max_rounds",
-		"verdict", "next_action", "progress", "compact_summary", "session_path",
-		"human_approval", "latest_telemetry", "cumulative_usage", "warnings", "error",
-	})
-
-	// Lock nested object keys for ProgressSnapshot, CompactAuditSummary, HumanApproval, RoundTelemetry, TokenUsage.
-	progressRaw, _ := json.Marshal(compactMap["progress"])
-	assertExactObjectKeys(t, "ProgressSnapshot", progressRaw, []string{
-		"audit_id", "status", "round", "model_alias", "turn", "max_turns", "activity", "updated_at",
-	})
-
-	csRaw, _ := json.Marshal(compactMap["compact_summary"])
-	assertExactObjectKeys(t, "CompactAuditSummary", csRaw, []string{
-		"summary", "severity_counts", "blocking_summaries", "suggested_fix_groups",
-		"requested_host_commands", "option_evaluation", "per_model_option_evaluations",
-		"gate_notes", "detail_hint",
-	})
-
-	haRaw, _ := json.Marshal(compactMap["human_approval"])
-	assertExactObjectKeys(t, "HumanApproval", haRaw, []string{
-		"approved_at", "reason", "acknowledged_finding_ids", "approved_by_tty",
-		"original_verdict", "binding",
-	})
-
-	telRaw, _ := json.Marshal(compactMap["latest_telemetry"])
-	assertExactObjectKeys(t, "RoundTelemetry", telRaw, []string{
-		"duration_ms", "total_usage", "by_model", "attempts",
-	})
-
-	usageRaw, _ := json.Marshal(compactMap["cumulative_usage"])
-	assertExactObjectKeys(t, "TokenUsage", usageRaw, []string{
-		"prompt_tokens", "completion_tokens", "reasoning_tokens",
-		"cache_read_tokens", "cache_write_tokens", "total_tokens",
-		"calls", "reported_calls", "usage_complete",
-	})
-
-	var decodedCompact AuditResponse
-	if err := json.Unmarshal(rawCompact, &decodedCompact); err != nil {
-		t.Fatalf("unmarshal compact AuditResponse: %v", err)
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("Unmarshal map: %v", err)
 	}
-	if !reflect.DeepEqual(decodedCompact, compactResp) {
-		t.Fatalf("compact AuditResponse round-trip mismatch:\n got:  %+v\n want: %+v", decodedCompact, compactResp)
+	if _, exists := m["migrated_from_legacy"]; exists {
+		t.Fatalf("MigratedFromLegacy must not serialize to JSON, got %s", string(raw))
+	}
+	if got, ok := m["schema_version"].(float64); !ok || int(got) != 2 {
+		t.Fatalf("schema_version = %v, want 2", m["schema_version"])
 	}
 
-	// Full mode AuditResponse with Report and MultiModelReport.
-	single := &RoundResult{
-		Verdict:                  VerdictFail,
-		Summary:                  "found issue",
-		DerivedInvariants:        []DerivedInvariant{{ID: "INV-1", Description: "d", SourceRef: "a.go:1"}},
-		Stage1PlanChecks:         []Stage1Check{{Requirement: "req", Status: "IMPLEMENTED", Evidence: "a.go:1"}},
-		Stage2CodeAndTests:       Stage2Result{TestIntegrityStatus: "SOLID", CommandsRun: []ExecutedCommandResult{}, RequestedHostCommands: []string{}, Findings: []Finding{}},
-		Stage3SecurityInvariants: Stage3Result{Findings: []Finding{}},
-		Findings: []Finding{{
-			ID:                     "F-001",
-			Stage:                  2,
-			Severity:               SeverityHigh,
-			Status:                 StatusRegressed,
-			Location:               "a.go:10",
-			Summary:                "regressed check",
-			Evidence:               "line 10",
-			CounterexampleOrImpact: "breaks invariant",
-			MinimalFix:             "guard nil",
-		}},
-		GateNotes: []string{"gate note"},
+	spoofed := `{"audit_id":"aud_v2","schema_version":2,"migrated_from_legacy":true}`
+	var decoded Session
+	if err := json.Unmarshal([]byte(spoofed), &decoded); err != nil {
+		t.Fatalf("Unmarshal spoofed: %v", err)
 	}
-	fullResp := AuditResponse{
-		AuditID:          "aud_contract_full",
-		Status:           JobCompleted,
-		AuditType:        AuditCodeDelivery,
-		DeliveryMode:     DeliveryCommitted,
-		HostFamily:       "google",
-		Reviewers:        []string{"codex-gpt", "claude-opus"},
-		Round:            1,
-		SubstantiveRound: 1,
-		MaxRounds:        3,
-		Verdict:          VerdictFail,
-		Report:           single,
-		MultiModelReport: &SynthesizedReport{
-			AggregateVerdict: VerdictFail,
-			PerModelVerdicts: map[string]Verdict{"codex-gpt": VerdictFail},
-			PerModelResults:  map[string]*RoundResult{"codex-gpt": single},
-			UsedModels:       map[string]string{"codex-gpt": "codex/gpt-5.4"},
-			FailedModels:     map[string]string{"claude-opus": "timeout"},
-			ConsensusIssues: []CorrelationGroup{{
-				ID: "C-1", Location: "a.go:10", Stage: 2, Severity: SeverityHigh, FindingIDs: []string{"F-001"}, Models: []string{"codex-gpt"},
-			}},
-			SingleModelCatches:   []SingleModelCatch{},
-			DirectDisagreements:  []Disagreement{},
-			AllRequestedHostCmds: []string{"go test ./..."},
-		},
+	if decoded.MigratedFromLegacy {
+		t.Fatalf("MigratedFromLegacy must never be populated from JSON")
 	}
-
-	rawFull, err := json.Marshal(fullResp)
-	if err != nil {
-		t.Fatalf("marshal full AuditResponse: %v", err)
-	}
-	assertExactObjectKeys(t, "AuditResponse(full)", rawFull, []string{
-		"audit_id", "status", "audit_type", "delivery_mode", "host_family",
-		"reviewers", "round", "substantive_round", "max_rounds", "verdict",
-		"report", "multi_model_report",
-	})
-	var decodedFull AuditResponse
-	if err := json.Unmarshal(rawFull, &decodedFull); err != nil {
-		t.Fatalf("unmarshal full AuditResponse: %v", err)
-	}
-	if !reflect.DeepEqual(decodedFull, fullResp) {
-		t.Fatalf("full AuditResponse round-trip mismatch:\n got:  %+v\n want: %+v", decodedFull, fullResp)
-	}
-}
-
-func TestContractJSONModelsResponseAndModelStatusInfo(t *testing.T) {
-	resp := ModelsResponse{
-		HostFamily:      "anthropic",
-		DefaultCount:    2,
-		DefaultReverify: ScopeFailingOnly,
-		MagpieReachable: false,
-		MagpieError:     "connection refused",
-		Models: []ModelStatusInfo{
-			{
-				Alias:              "codex-gpt",
-				Family:             "openai",
-				Engine:             "magpie-api",
-				Model:              "codex/gpt-5.4",
-				APIFormat:          "openai-responses",
-				Eligible:           true,
-				ExcludedSameFamily: false,
-				PresentInMagpie:    true,
-			},
-		},
-	}
-
-	raw, err := json.Marshal(resp)
-	if err != nil {
-		t.Fatalf("marshal ModelsResponse: %v", err)
-	}
-	m := assertExactObjectKeys(t, "ModelsResponse", raw, []string{
-		"host_family", "default_reviewer_count", "default_reverify_scope",
-		"magpie_reachable", "magpie_error", "models",
-	})
-
-	modelsSlice, _ := m["models"].([]any)
-	if len(modelsSlice) != 1 {
-		t.Fatalf("expected 1 model entry, got %d", len(modelsSlice))
-	}
-	modelRaw, _ := json.Marshal(modelsSlice[0])
-	assertExactObjectKeys(t, "ModelStatusInfo", modelRaw, []string{
-		"alias", "family", "engine", "model", "api_format",
-		"eligible", "excluded_same_family", "present_in_magpie",
-	})
-
-	var decoded ModelsResponse
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal ModelsResponse: %v", err)
-	}
-	if !reflect.DeepEqual(decoded, resp) {
-		t.Fatalf("ModelsResponse round-trip mismatch:\n got:  %+v\n want: %+v", decoded, resp)
-	}
-
-	// Verify magpie_error is omitted when empty.
-	okResp := ModelsResponse{
-		HostFamily:      "google",
-		DefaultCount:    1,
-		DefaultReverify: ScopeAll,
-		MagpieReachable: true,
-		Models:          []ModelStatusInfo{},
-	}
-	okRaw, err := json.Marshal(okResp)
-	if err != nil {
-		t.Fatalf("marshal ok ModelsResponse: %v", err)
-	}
-	assertExactObjectKeys(t, "ModelsResponse(ok)", okRaw, []string{
-		"host_family", "default_reviewer_count", "default_reverify_scope",
-		"magpie_reachable", "models",
-	})
 }
 
 func TestContractJSONSessionV1AndV2AndWaitSeconds(t *testing.T) {
@@ -344,23 +98,23 @@ func TestContractJSONSessionV1AndV2AndWaitSeconds(t *testing.T) {
 	v1Sess := Session{
 		SchemaVersion: 1,
 		AuditID:       "aud_v1_disk",
-		Status:        JobCompleted,
+		Status:        types.JobCompleted,
 		OwnerPID:      4242,
 		HostFamily:    "anthropic",
-		AuditType:     AuditCodeDelivery,
-		DeliveryMode:  DeliveryPreCommit,
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
 		WorkspacePath: "/repo/demo",
-		Request: StartAuditRequest{
+		Request: PersistedAuditSpec{
 			WorkspacePath: "/repo/demo",
 			Objective:     "verify v1",
-			AuditType:     AuditCodeDelivery,
+			AuditType:     types.AuditCodeDelivery,
 			WaitSeconds:   intPtr(0),
 		},
 		ExplicitTargets:             false,
 		TotalRounds:                 1,
 		SubstantiveRound:            1,
 		MaxRounds:                   3,
-		LatestVerdict:               VerdictPass,
+		LatestVerdict:               types.VerdictPass,
 		VerifiedDeletedFiles:        []string{"old.go"},
 		VerifiedDeletedFilesTracked: true,
 		VerifiedHeadSHA:             "1111222233334444555566667777888899990000",
@@ -372,9 +126,9 @@ func TestContractJSONSessionV1AndV2AndWaitSeconds(t *testing.T) {
 		MigratedFromLegacy:          true,
 		Reviewers:                   map[string]*ReviewerState{},
 		ReviewerOrder:               []string{},
-		Progress: ProgressSnapshot{
+		Progress: types.ProgressSnapshot{
 			AuditID:   "aud_v1_disk",
-			Status:    JobCompleted,
+			Status:    types.JobCompleted,
 			Round:     1,
 			Activity:  "completed",
 			UpdatedAt: ts,
@@ -421,28 +175,28 @@ func TestContractJSONSessionV1AndV2AndWaitSeconds(t *testing.T) {
 	v2Sess := Session{
 		SchemaVersion:       CurrentSessionSchemaVersion,
 		AuditID:             "aud_v2_disk",
-		Status:              JobCompleted,
+		Status:              types.JobCompleted,
 		OwnerPID:            9001,
 		HostFamily:          "google",
-		AuditType:           AuditCodeDelivery,
-		DeliveryMode:        DeliveryPreCommit,
+		AuditType:           types.AuditCodeDelivery,
+		DeliveryMode:        types.DeliveryPreCommit,
 		WorkspacePath:       "/repo/demo",
-		Request:             StartAuditRequest{WorkspacePath: "/repo/demo", Objective: "verify v2", WaitSeconds: intPtr(25)},
+		Request:             PersistedAuditSpec{WorkspacePath: "/repo/demo", Objective: "verify v2", WaitSeconds: intPtr(25)},
 		ExplicitTargets:     true,
 		TotalRounds:         2,
 		SubstantiveRound:    1,
 		LastRoundTriageOnly: true,
 		MaxRounds:           3,
-		LatestVerdict:       VerdictEscalate,
-		LatestTelemetry:     &RoundTelemetry{DurationMs: 500, TotalUsage: TokenUsage{TotalTokens: 100, Calls: 1, ReportedCalls: 1, UsageComplete: true}},
-		CumulativeUsage:     TokenUsage{TotalTokens: 100, Calls: 1, ReportedCalls: 1, UsageComplete: true},
+		LatestVerdict:       types.VerdictEscalate,
+		LatestTelemetry:     &types.RoundTelemetry{DurationMs: 500, TotalUsage: types.TokenUsage{TotalTokens: 100, Calls: 1, ReportedCalls: 1, UsageComplete: true}},
+		CumulativeUsage:     types.TokenUsage{TotalTokens: 100, Calls: 1, ReportedCalls: 1, UsageComplete: true},
 		ActiveAttempt:       &ActiveAttempt{AttemptID: "att_123456", StartedAt: ts},
 		AttemptLog: []AttemptRecord{{
 			AttemptID: "att_111111", RoundNumber: 1, Status: "completed", StartedAt: ts, CompletedAt: ts,
-			Telemetry: RoundTelemetry{DurationMs: 500},
+			Telemetry: types.RoundTelemetry{DurationMs: 500},
 		}},
 		VerifiedGitUnavailable: true,
-		PassBinding: &PassBinding{
+		PassBinding: &types.PassBinding{
 			PolicyVersion:       "v2.0",
 			EvidenceDigest:      "digest_pass",
 			HeadSHA:             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -456,8 +210,8 @@ func TestContractJSONSessionV1AndV2AndWaitSeconds(t *testing.T) {
 			Reason:          "approved by human",
 			AcknowledgedIDs: []string{"F-002"},
 			ApprovedByTTY:   true,
-			OriginalVerdict: VerdictEscalate,
-			Binding: &PassBinding{
+			OriginalVerdict: types.VerdictEscalate,
+			Binding: &types.PassBinding{
 				PolicyVersion: "v2.0",
 				HeadSHA:       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				TreeSHA:       "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -466,19 +220,19 @@ func TestContractJSONSessionV1AndV2AndWaitSeconds(t *testing.T) {
 		},
 		Reviewers: map[string]*ReviewerState{
 			"codex-gpt": {
-				Model:                   ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4"},
-				LatestVerdict:           VerdictEscalate,
+				Model:                   types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4"},
+				LatestVerdict:           types.VerdictEscalate,
 				EvaluatedPolicyVersion:  "v2.0",
 				EvaluatedEvidenceDigest: "digest_r1",
 				TurnsUsed:               3,
 			},
 		},
 		ReviewerOrder: []string{"codex-gpt"},
-		InlineRevs:    []InlineArtifactRev{{Round: 1, SHA256: "abc", Changed: true, Text: "doc"}},
-		History:       []RoundHistoryEntry{{RoundNumber: 1, SubstantiveRound: 1, Verdict: VerdictEscalate, CompletedAt: ts}},
+		InlineRevs:    []types.InlineArtifactRev{{Round: 1, SHA256: "abc", Changed: true, Text: "doc"}},
+		History:       []RoundHistoryEntry{{RoundNumber: 1, SubstantiveRound: 1, Verdict: types.VerdictEscalate, CompletedAt: ts}},
 		Warnings:      []string{"w1"},
 		LastError:     "none",
-		Progress:      ProgressSnapshot{AuditID: "aud_v2_disk", Status: JobCompleted, Round: 2, Activity: "done", UpdatedAt: ts},
+		Progress:      types.ProgressSnapshot{AuditID: "aud_v2_disk", Status: types.JobCompleted, Round: 2, Activity: "done", UpdatedAt: ts},
 		CreatedAt:     ts,
 		UpdatedAt:     ts,
 	}
@@ -696,7 +450,7 @@ func TestContractJSONHumanOverrideV1V2AndAuthV1(t *testing.T) {
 		HumanSecretVerified: true,
 		CreatedAt:           ts,
 		ExpiresAt:           ts.Add(15 * time.Minute),
-		CommitBinding: &PassBinding{
+		CommitBinding: &types.PassBinding{
 			PolicyVersion:       "v2.0",
 			HeadSHA:             "cccccccccccccccccccccccccccccccccccccccc",
 			TreeSHA:             "dddddddddddddddddddddddddddddddddddddddd",

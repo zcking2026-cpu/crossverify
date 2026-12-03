@@ -12,6 +12,7 @@ import (
 	"crossverify/internal/gate"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -67,7 +68,7 @@ func TestHybridSyncWaitReturnsRunningThenCompletedOnPoll(t *testing.T) {
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
-	resp, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: t.TempDir(),
 		Objective:     "Verify feature",
 		CallerFamily:  "google",
@@ -100,13 +101,13 @@ func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
 		// codex-gpt fails round 1, passes round 2
 		if req.SubstantiveRound == 1 {
 			res := &types.RoundResult{
-				Verdict: types.VerdictFail,
+				Verdict:  types.VerdictFail,
 				Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "a.go:1"}},
 			}
 			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
 		}
 		res := &types.RoundResult{
-			Verdict: types.VerdictPass,
+			Verdict:  types.VerdictPass,
 			Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "a.go:1"}},
 		}
 		return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
@@ -116,7 +117,7 @@ func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
 	ws := t.TempDir()
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Check auth",
 		CallerFamily:  "google",
@@ -134,7 +135,7 @@ func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
 	}
 
 	// Default failing_only: only codex-gpt re-runs!
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "fixed a.go:1",
 		WaitSeconds:    intPtr(5),
@@ -154,7 +155,7 @@ func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
 	reg2 := engine.NewRegistry()
 	reg2.Register(fe2)
 	svc2 := New(testConfig(), store, reg2, prompts.NewBuilder(""))
-	a1, err := svc2.StartAudit(context.Background(), types.StartAuditRequest{
+	a1, err := svc2.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Check auth 2",
 		CallerFamily:  "google",
@@ -164,7 +165,7 @@ func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartAudit 2: %v", err)
 	}
-	_, err = svc2.Reverify(context.Background(), types.ReverifyRequest{
+	_, err = svc2.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        a1.AuditID,
 		AuthorResponse: "fixed",
 		ReverifyScope:  types.ScopeAll,
@@ -195,7 +196,7 @@ func TestReverifyRejectsRunningAuditAndHandlesRestart(t *testing.T) {
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: t.TempDir(),
 		Objective:     "Check",
 		CallerFamily:  "google",
@@ -206,7 +207,7 @@ func TestReverifyRejectsRunningAuditAndHandlesRestart(t *testing.T) {
 	}
 
 	// Reverify while still running must error.
-	if _, err := svc.Reverify(context.Background(), types.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "hi"}, nil); err == nil {
+	if _, err := svc.Reverify(context.Background(), transport.ReverifyRequest{AuditID: r1.AuditID, AuthorResponse: "hi"}, nil); err == nil {
 		t.Fatalf("expected conflict error when reverifying a running audit")
 	}
 
@@ -218,7 +219,7 @@ func TestReverifyRejectsRunningAuditAndHandlesRestart(t *testing.T) {
 
 	// Simulate MCP server restart (brand new Service over same store) -> Round 2 works!
 	svcRestarted := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	r2, err := svcRestarted.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svcRestarted.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "fixed after restart",
 		WaitSeconds:    intPtr(5),
@@ -238,7 +239,7 @@ func TestCancelStopsInFlightEngineCleanly(t *testing.T) {
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: t.TempDir(),
 		Objective:     "Slow job",
 		CallerFamily:  "google",
@@ -276,7 +277,7 @@ func TestNeedsHostEvidenceDoesNotConsumeMaxRounds(t *testing.T) {
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: t.TempDir(),
 		Objective:     "Feature",
 		CallerFamily:  "google",
@@ -288,7 +289,7 @@ func TestNeedsHostEvidenceDoesNotConsumeMaxRounds(t *testing.T) {
 	if r1.Verdict != types.VerdictNeedsHostEvidence || r1.SubstantiveRound != 0 {
 		t.Fatalf("expected NEEDS_HOST_EVIDENCE with SubstantiveRound=0, got %+v", r1)
 	}
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "ran tests",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0, Output: "ok"}},
@@ -321,7 +322,7 @@ func TestConcurrentReverifyRejectsSecondCallAtomically(t *testing.T) {
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: t.TempDir(),
 		Objective:     "Race check",
 		CallerFamily:  "google",
@@ -337,7 +338,7 @@ func TestConcurrentReverifyRejectsSecondCallAtomically(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			_, errs[idx] = svc.Reverify(context.Background(), types.ReverifyRequest{
+			_, errs[idx] = svc.Reverify(context.Background(), transport.ReverifyRequest{
 				AuditID:        r1.AuditID,
 				AuthorResponse: "fix",
 				WaitSeconds:    intPtr(0),
@@ -400,7 +401,7 @@ func TestColdStartPreservesOriginalScopeAndInterruptedInlineHash(t *testing.T) {
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: t.TempDir(),
 		Objective:     "UNIQUE_OBJECTIVE_XYZ",
 		AuditType:     types.AuditDesignOrPlan,
@@ -414,7 +415,7 @@ func TestColdStartPreservesOriginalScopeAndInterruptedInlineHash(t *testing.T) {
 	}
 
 	// Attempt 1 of Round 2 fails mid-round with revised Draft v2.
-	r2Fail, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2Fail, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "updated draft",
 		ArtifactText:   "# Draft v2",
@@ -432,7 +433,7 @@ func TestColdStartPreservesOriginalScopeAndInterruptedInlineHash(t *testing.T) {
 	mu.Lock()
 	failRound2 = false
 	mu.Unlock()
-	r2OK, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2OK, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "retrying updated draft",
 		ArtifactText:   "# Draft v2",

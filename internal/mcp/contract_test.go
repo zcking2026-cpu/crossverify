@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -733,11 +734,11 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		reflectType   reflect.Type
 		wantRequired  []string
 	}{
-		{name: "verify_start", wantNamedType: "types.StartAuditRequest", reflectType: reflect.TypeOf(types.StartAuditRequest{}), wantRequired: []string{"workspace_path", "objective"}},
-		{name: "verify_status", wantRequired: []string{"audit_id"}},
-		{name: "verify_reverify", wantNamedType: "types.ReverifyRequest", reflectType: reflect.TypeOf(types.ReverifyRequest{}), wantRequired: []string{"audit_id"}},
-		{name: "verify_cancel", wantRequired: []string{"audit_id"}},
-		{name: "verify_models", wantRequired: nil},
+		{name: "verify_start", wantNamedType: "transport.StartAuditRequest", reflectType: reflect.TypeOf(transport.StartAuditRequest{}), wantRequired: []string{"workspace_path", "objective"}},
+		{name: "verify_status", wantNamedType: "transport.StatusRequest", reflectType: reflect.TypeOf(transport.StatusRequest{}), wantRequired: []string{"audit_id"}},
+		{name: "verify_reverify", wantNamedType: "transport.ReverifyRequest", reflectType: reflect.TypeOf(transport.ReverifyRequest{}), wantRequired: []string{"audit_id"}},
+		{name: "verify_cancel", wantNamedType: "transport.CancelRequest", reflectType: reflect.TypeOf(transport.CancelRequest{}), wantRequired: []string{"audit_id"}},
+		{name: "verify_models", wantNamedType: "transport.ModelsRequest", reflectType: reflect.TypeOf(transport.ModelsRequest{}), wantRequired: nil},
 	}
 
 	propsByTool := map[string]map[string]any{}
@@ -878,7 +879,7 @@ func TestMCPVerifyModelsRejectsMalformedArguments(t *testing.T) {
 			t.Fatalf("id=%s valid verify_models call failed: %+v", okID, byID[okID].Raw)
 		}
 		txt := extractMCPText(t, byID[okID].Raw)
-		var mr types.ModelsResponse
+		var mr transport.ModelsResponse
 		if err := json.Unmarshal([]byte(txt), &mr); err != nil {
 			t.Fatalf("id=%s invalid ModelsResponse JSON: %v\n%s", okID, err, txt)
 		}

@@ -13,6 +13,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/gate"
+	"crossverify/internal/persistence"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
@@ -115,14 +116,14 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 		t.Fatalf("sandbox.New: %v", err)
 	}
 	gc1 := sb1.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-	sess1 := &types.Session{
+	sess1 := &persistence.Session{
 		AuditID:       "aud_pass_1",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     passTime,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(sess1, &gc1, gate.CurrentPolicyVersion, "digest_hook_test_1", passTime)
 	if err := store.Save(sess1); err != nil {
@@ -191,7 +192,7 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 		t.Fatalf("sandbox.New: %v", err)
 	}
 	gcOvr := sbOvr.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
-	rawTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	rawTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       normRepo,
 		GitDir:              normGitDir,
 		Action:              "commit",
@@ -282,14 +283,14 @@ func TestPreToolCodexClaudeAndGitPreCommitFormats(t *testing.T) {
 	}
 	gc2 := sb2.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 	pass2 := time.Now().UTC().Add(3 * time.Second)
-	sess2 := &types.Session{
+	sess2 := &persistence.Session{
 		AuditID:       "aud_pass_2",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
 		LatestVerdict: types.VerdictPass,
 		UpdatedAt:     pass2,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	session.BindPassSnapshot(sess2, &gc2, gate.CurrentPolicyVersion, "digest_hook_test_2", pass2)
 	if err := store.Save(sess2); err != nil {

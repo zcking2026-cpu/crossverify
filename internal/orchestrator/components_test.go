@@ -14,9 +14,11 @@ import (
 
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -517,14 +519,14 @@ func TestRecoveryCoordinatorIsolatedWithoutService(t *testing.T) {
 
 		const auditID = "aud_rc_interrupted"
 		now := time.Now().UTC()
-		if err := store.Save(&types.Session{
-			SchemaVersion: types.CurrentSessionSchemaVersion,
+		if err := store.Save(&persistence.Session{
+			SchemaVersion: persistence.CurrentSessionSchemaVersion,
 			AuditID:       auditID,
 			Status:        types.JobInterrupted,
 			AuditType:     types.AuditCodeDelivery,
 			LastError:     "worker died",
-			ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_dead_1", StartedAt: now.Add(-time.Minute)},
-			Reviewers:     map[string]*types.ReviewerState{},
+			ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_dead_1", StartedAt: now.Add(-time.Minute)},
+			Reviewers:     map[string]*persistence.ReviewerState{},
 			CreatedAt:     now.Add(-time.Minute),
 			UpdatedAt:     now.Add(-time.Minute),
 		}); err != nil {
@@ -573,15 +575,15 @@ func TestRecoveryCoordinatorIsolatedWithoutService(t *testing.T) {
 
 		const auditID = "aud_rc_cancel"
 		now := time.Now().UTC()
-		if err := store.Save(&types.Session{
-			SchemaVersion: types.CurrentSessionSchemaVersion,
+		if err := store.Save(&persistence.Session{
+			SchemaVersion: persistence.CurrentSessionSchemaVersion,
 			AuditID:       auditID,
 			Status:        types.JobRunning,
 			OwnerPID:      os.Getpid(),
 			AuditType:     types.AuditCodeDelivery,
 			WorkspacePath: t.TempDir(),
-			ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_cancel_1", StartedAt: now},
-			Reviewers:     map[string]*types.ReviewerState{},
+			ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_cancel_1", StartedAt: now},
+			Reviewers:     map[string]*persistence.ReviewerState{},
 		}); err != nil {
 			t.Fatalf("Save: %v", err)
 		}
@@ -635,15 +637,15 @@ func TestRecoveryCoordinatorIsolatedWithoutService(t *testing.T) {
 
 		const auditID = "aud_rc_stale"
 		now := time.Now().UTC()
-		if err := store.Save(&types.Session{
-			SchemaVersion: types.CurrentSessionSchemaVersion,
+		if err := store.Save(&persistence.Session{
+			SchemaVersion: persistence.CurrentSessionSchemaVersion,
 			AuditID:       auditID,
 			Status:        types.JobRunning,
 			OwnerPID:      os.Getpid(),
 			AuditType:     types.AuditCodeDelivery,
 			WorkspacePath: t.TempDir(),
-			ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_newer", StartedAt: now},
-			Reviewers:     map[string]*types.ReviewerState{},
+			ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_newer", StartedAt: now},
+			Reviewers:     map[string]*persistence.ReviewerState{},
 		}); err != nil {
 			t.Fatalf("Save: %v", err)
 		}
@@ -719,8 +721,8 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 		}
 		gitCtx := sb.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
 		now := time.Now().UTC()
-		sess := &types.Session{
-			SchemaVersion: types.CurrentSessionSchemaVersion,
+		sess := &persistence.Session{
+			SchemaVersion: persistence.CurrentSessionSchemaVersion,
 			AuditID:       "aud_disp_iso",
 			Status:        types.JobRunning,
 			OwnerPID:      os.Getpid(),
@@ -729,9 +731,9 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 			DeliveryMode:  types.DeliveryPreCommit,
 			WorkspacePath: ws,
 			MaxRounds:     3,
-			ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_disp_1", StartedAt: now},
+			ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_disp_1", StartedAt: now},
 			ReviewerOrder: []string{"claude-opus"},
-			Reviewers: map[string]*types.ReviewerState{
+			Reviewers: map[string]*persistence.ReviewerState{
 				"claude-opus": {Model: cfg.Models[0]},
 			},
 			CreatedAt: now,
@@ -741,7 +743,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 			t.Fatalf("Save: %v", err)
 		}
 
-		job := d.LaunchRound(sess, sb, sess.ReviewerOrder, "sys", func(string, *types.ReviewerState, []types.Finding, []types.ExecutedCommandResult) string {
+		job := d.LaunchRound(sess, sb, sess.ReviewerOrder, "sys", func(string, *persistence.ReviewerState, []types.Finding, []types.ExecutedCommandResult) string {
 			return "user"
 		}, nil, nil, false, false, "", nil, roundLaunchOptions{
 			maxTurns:     5,
@@ -823,7 +825,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 			}
 		})
 
-		auditID, job1, err := coord.StartAudit(context.Background(), types.StartAuditRequest{
+		auditID, job1, err := coord.StartAudit(context.Background(), transport.StartAuditRequest{
 			WorkspacePath:      ws,
 			Objective:          "isolated coordinator flow",
 			AuditType:          types.AuditCodeDelivery,
@@ -847,7 +849,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 				prepCalled.Store(true)
 			}
 		}
-		auditID2, job2, cancelledResp, err := coord.Reverify(context.Background(), types.ReverifyRequest{
+		auditID2, job2, cancelledResp, err := coord.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:            auditID,
 			AuthorResponse:     "fixed F-001",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -873,7 +875,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 				}
 			}
 		}
-		_, job3, cancelResp, err := coord.Reverify(context.Background(), types.ReverifyRequest{
+		_, job3, cancelResp, err := coord.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:            auditID,
 			AuthorResponse:     "re-run cancelled in prep",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},

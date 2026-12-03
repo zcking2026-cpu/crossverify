@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -39,7 +40,7 @@ type ApproveAuditRequest struct {
 
 // ResolveSessionWorkspace returns the canonical session workspace path, falling back
 // to Request.WorkspacePath for older records where top-level WorkspacePath is empty.
-func ResolveSessionWorkspace(sess *types.Session) string {
+func ResolveSessionWorkspace(sess *persistence.Session) string {
 	if sess == nil {
 		return ""
 	}
@@ -51,7 +52,7 @@ func ResolveSessionWorkspace(sess *types.Session) string {
 
 // CollectUnresolvedFindingIDs returns sorted unique IDs of all unresolved findings
 // (OPEN, DISPUTED, and REGRESSED) across LatestSingle and Reviewer states.
-func CollectUnresolvedFindingIDs(sess *types.Session) []string {
+func CollectUnresolvedFindingIDs(sess *persistence.Session) []string {
 	if sess == nil {
 		return nil
 	}
@@ -100,7 +101,7 @@ func (s *Store) LoadApprovalPreview(auditID string) (*ApprovalPreview, error) {
 
 // ApproveAudit validates approval eligibility, collects/verifies the workspace Git snapshot
 // outside the store lock, verifies staleness inside Store.UpdateTx, and binds HumanApproval.
-func (s *Store) ApproveAudit(req ApproveAuditRequest) (*types.Session, time.Time, error) {
+func (s *Store) ApproveAudit(req ApproveAuditRequest) (*persistence.Session, time.Time, error) {
 	if s == nil {
 		return nil, time.Time{}, errors.New("session store is not initialized")
 	}
@@ -146,7 +147,7 @@ func (s *Store) ApproveAudit(req ApproveAuditRequest) (*types.Session, time.Time
 	}
 
 	var approvedAt time.Time
-	updated, err := s.UpdateTx(req.AuditID, func(fresh *types.Session, _ *StoreTx) error {
+	updated, err := s.UpdateTx(req.AuditID, func(fresh *persistence.Session, _ *StoreTx) error {
 		if fresh.Status == types.JobRunning {
 			return fmt.Errorf("audit %s started running while awaiting confirmation; aborting approval", req.AuditID)
 		}

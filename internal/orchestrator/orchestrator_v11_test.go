@@ -18,9 +18,11 @@ import (
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -139,7 +141,7 @@ func TestV11OptionSelectionReadOnlyCandidateHashAndRemovedOptionArchive(t *testi
 	svc := New(cfg, store, reg, pb)
 
 	wait := 10
-	resp1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	resp1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:   ws,
 		Objective:       "Choose architecture",
 		AuditType:       types.AuditOptionSelection,
@@ -167,7 +169,7 @@ func TestV11OptionSelectionReadOnlyCandidateHashAndRemovedOptionArchive(t *testi
 	// Edit disk design.md AND drop option C; even with failing_only (both m1 & m2 had PASS),
 	// CandidateRevHash change MUST force BOTH reviewers to re-run and archive C's finding!
 	_ = os.WriteFile(filepath.Join(ws, "design.md"), []byte("# Options v2\nOption A vs B refined"), 0o600)
-	resp2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	resp2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        resp1.AuditID,
 		AuthorResponse: "Removed C, refined A vs B",
 		Options:        []types.CandidateOption{{ID: "A", Title: "Opt A", Summary: "sA"}, {ID: "B", Title: "Opt B", Summary: "sB"}},
@@ -192,13 +194,13 @@ func TestV11OptionSelectionReadOnlyCandidateHashAndRemovedOptionArchive(t *testi
 	}
 
 	// F-010: Verify cleared FailedVerifyCmds with FailedVerifyCmdsTracked=true does NOT resurrect legacy failures on reload.
-	clearedSess := &types.Session{
+	clearedSess := &persistence.Session{
 		AuditID:       "aud_cleared_cmds",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: normWS,
 		ReviewerOrder: []string{"m1"},
-		History: []types.RoundHistoryEntry{{
+		History: []persistence.RoundHistoryEntry{{
 			RoundNumber: 1,
 			SingleResult: &types.RoundResult{
 				Stage2CodeAndTests: types.Stage2Result{
@@ -206,7 +208,7 @@ func TestV11OptionSelectionReadOnlyCandidateHashAndRemovedOptionArchive(t *testi
 				},
 			},
 		}},
-		Reviewers: map[string]*types.ReviewerState{
+		Reviewers: map[string]*persistence.ReviewerState{
 			"m1": {FailedVerifyCmds: []types.ExecutedCommandResult{}, FailedVerifyCmdsTracked: true},
 		},
 	}
@@ -217,14 +219,14 @@ func TestV11OptionSelectionReadOnlyCandidateHashAndRemovedOptionArchive(t *testi
 	}
 
 	// F-011: Dead-PID interrupted session polled via GetStatus durably finalizes ActiveAttempt into AttemptLog.
-	deadSess := &types.Session{
+	deadSess := &persistence.Session{
 		AuditID:       "aud_dead_pid",
 		Status:        types.JobRunning,
 		OwnerPID:      99999999, // dead PID
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: normWS,
-		ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_dead_1"},
-		Reviewers:     map[string]*types.ReviewerState{},
+		ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_dead_1"},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	_ = store.Save(deadSess)
 	stResp, err := svc.GetStatus(context.Background(), "aud_dead_pid", 0, nil)
@@ -333,7 +335,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
 	svc := New(cfg, store, reg, pb)
 	wait := 10
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Select option",
 		AuditType:     types.AuditOptionSelection,
@@ -347,7 +349,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 	}
 	// Modify design.md IN PLACE on disk and call Reverify WITHOUT artifact_paths or cold_start!
 	_ = os.WriteFile(filepath.Join(ws, "design.md"), []byte("# Options v2\nMajor revision to A and B"), 0o600)
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "Revised design.md in place",
 		WaitSeconds:    &wait,
@@ -359,7 +361,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 		t.Fatalf("Round 2 approving in-place revised design.md WITHOUT reading design.md MUST FAIL, got %+v", r2)
 	}
 	// Round 3 STILL skips design.md: Round 2's FAIL must NOT have marked design.md as evaluated!
-	r3, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r3, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "Retry without reading design.md",
 		WaitSeconds:    &wait,
@@ -386,7 +388,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 	blkSvc.cancelWaitTimeout = 50 * time.Millisecond
 
 	zeroWait := 0
-	startResp, err := blkSvc.StartAudit(context.Background(), types.StartAuditRequest{
+	startResp, err := blkSvc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Slow cancel race",
 		AuditType:     types.AuditCodeDelivery,
@@ -425,14 +427,14 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 	errStore, _ := session.NewStore(errStoreDir)
 	errSvc := New(cfg, errStore, reg, pb)
 	deadID := "aud_dead_save_fail"
-	_ = errStore.Save(&types.Session{
+	_ = errStore.Save(&persistence.Session{
 		AuditID:       deadID,
 		Status:        types.JobRunning,
 		OwnerPID:      99999999,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: normWS,
-		ActiveAttempt: &types.ActiveAttempt{AttemptID: "att_dead_fail"},
-		Reviewers:     map[string]*types.ReviewerState{},
+		ActiveAttempt: &persistence.ActiveAttempt{AttemptID: "att_dead_fail"},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	})
 	sessFile := filepath.Join(errStoreDir, deadID+".json")
 	unlockDead := blockSessionSaveForTest(t, errStoreDir, sessFile)
@@ -454,7 +456,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 	fcStore, _ := session.NewStore(fcDir)
 	fcSvc := New(cfg, fcStore, fcReg, pb)
 	fcSvc.cancelWaitTimeout = 2 * time.Second
-	fcStart, err := fcSvc.StartAudit(context.Background(), types.StartAuditRequest{
+	fcStart, err := fcSvc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Cancel worker save error",
 		AuditType:     types.AuditCodeDelivery,
@@ -488,7 +490,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 	cmdCfg.Models = []types.ModelConfig{{Alias: "m1", Family: "openai", Engine: "magpie-api", Model: "model-1", APIFormat: "openai_chat"}}
 	cmdSvc := New(cmdCfg, cmdStore, cmdReg, pb)
 	// Round 1: fails trusted command "test"
-	cr1, err := cmdSvc.StartAudit(context.Background(), types.StartAuditRequest{
+	cr1, err := cmdSvc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: cmdWS,
 		Objective:     "Failed cmd lifecycle",
 		AuditType:     types.AuditCodeDelivery,
@@ -499,7 +501,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 		t.Fatalf("cmd Round 1 want FAIL, got resp=%+v err=%v", cr1, err)
 	}
 	// Round 2: passes trusted command "test" -> clears FailedVerifyCmds and sets FailedVerifyCmdsTracked=true
-	cr2, err := cmdSvc.Reverify(context.Background(), types.ReverifyRequest{
+	cr2, err := cmdSvc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        cr1.AuditID,
 		AuthorResponse: "Fixed failing test",
 		WaitSeconds:    &wait,
@@ -660,7 +662,7 @@ func TestV11DeliveryModePreCommitTrustedHarnessContext(t *testing.T) {
 	wait := 10
 
 	// Invalid delivery_mode rejected.
-	if _, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	if _, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "bad mode",
 		AuditType:     types.AuditCodeDelivery,
@@ -671,7 +673,7 @@ func TestV11DeliveryModePreCommitTrustedHarnessContext(t *testing.T) {
 	}
 
 	// Default code_delivery uses pre_commit, injects Trusted Harness Context with staged app.go, and records VerifiedDeletedFilesTracked on PASS.
-	resp, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
 		Objective:          "Verify staged feature",
 		AuditType:          types.AuditCodeDelivery,
@@ -747,7 +749,7 @@ func TestV11MidRoundDeletionNotWhitelistedNeedsHostDriftInvalidationAndAsyncSave
 	svc := New(cfg, store, reg, pb)
 	wait := 10
 
-	resMid, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	resMid, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      repo,
 		Objective:          "Verify app.go",
 		AuditType:          types.AuditCodeDelivery,
@@ -809,7 +811,7 @@ func TestV11MidRoundDeletionNotWhitelistedNeedsHostDriftInvalidationAndAsyncSave
 	regDrift.Register(engine.NewMagpieAPIEngine(cfgDrift.Magpie, pb))
 	svcDrift := New(cfgDrift, storeDrift, regDrift, pb)
 
-	r1Drift, err := svcDrift.StartAudit(context.Background(), types.StartAuditRequest{
+	r1Drift, err := svcDrift.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: wsDrift,
 		Objective:     "Verify app.go",
 		AuditType:     types.AuditCodeDelivery,
@@ -821,7 +823,7 @@ func TestV11MidRoundDeletionNotWhitelistedNeedsHostDriftInvalidationAndAsyncSave
 	}
 	// Mutate cited app.go before Round 2!
 	_ = os.WriteFile(filepath.Join(wsDrift, "app.go"), []byte("package app\nfunc BrokenV2() { panic(1) }\n"), 0o600)
-	r2Drift, err := svcDrift.Reverify(context.Background(), types.ReverifyRequest{
+	r2Drift, err := svcDrift.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1Drift.AuditID,
 		AuthorResponse:     "tests passed",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -861,7 +863,7 @@ func TestV11MidRoundDeletionNotWhitelistedNeedsHostDriftInvalidationAndAsyncSave
 	svcFail := New(cfgFail, storeFail, regFail, pb)
 	waitZero := 0
 
-	startAsync, err := svcFail.StartAudit(context.Background(), types.StartAuditRequest{
+	startAsync, err := svcFail.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: wsDrift,
 		Objective:     "Async save error",
 		AuditType:     types.AuditDesignOrPlan,
@@ -954,7 +956,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	regComm.Register(engine.NewMagpieAPIEngine(cfgComm.Magpie, pb))
 	svcComm := New(cfgComm, storeComm, regComm, pb)
 
-	respComm, err := svcComm.StartAudit(context.Background(), types.StartAuditRequest{
+	respComm, err := svcComm.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      commRepo,
 		Objective:          "Verify committed checkout",
 		AuditType:          types.AuditCodeDelivery,
@@ -1013,7 +1015,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	regFP.Register(engine.NewMagpieAPIEngine(cfgFP.Magpie, pb))
 	svcFP := New(cfgFP, storeFP, regFP, pb)
 
-	r1FP, err := svcFP.StartAudit(context.Background(), types.StartAuditRequest{
+	r1FP, err := svcFP.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: wsMidFP,
 		Objective:     "Verify app.go",
 		AuditType:     types.AuditCodeDelivery,
@@ -1023,7 +1025,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	if err != nil || r1FP.Verdict != types.VerdictNeedsHostEvidence {
 		t.Fatalf("Round 1 want NEEDS_HOST_EVIDENCE, got resp=%+v err=%v", r1FP, err)
 	}
-	r2FP, err := svcFP.Reverify(context.Background(), types.ReverifyRequest{
+	r2FP, err := svcFP.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1FP.AuditID,
 		AuthorResponse:     "tests ok",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1081,7 +1083,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	regRev.Register(revFE)
 	svcRev := New(cfgRev, storeRev, regRev, pb)
 
-	rr1, err := svcRev.StartAudit(context.Background(), types.StartAuditRequest{
+	rr1, err := svcRev.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: revRepo,
 		Objective:     "Multi-model rev check",
 		AuditType:     types.AuditCodeDelivery,
@@ -1094,7 +1096,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	}
 	// Modify app.go before Round 2 default failing_only Reverify!
 	_ = os.WriteFile(filepath.Join(revRepo, "app.go"), []byte("package app\nfunc V2_Changed() {}\n"), 0o600)
-	rr2, err := svcRev.Reverify(context.Background(), types.ReverifyRequest{
+	rr2, err := svcRev.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        rr1.AuditID,
 		AuthorResponse: "fixed app.go",
 		WaitSeconds:    &wait,
@@ -1161,7 +1163,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	regRR.Register(engine.NewMagpieAPIEngine(cfgRR.Magpie, pb))
 	svcRR := New(cfgRR, storeRR, regRR, pb)
 
-	respRR, err := svcRR.StartAudit(context.Background(), types.StartAuditRequest{
+	respRR, err := svcRR.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      revRevertRepo,
 		Objective:          "Committed edit-then-revert check",
 		AuditType:          types.AuditCodeDelivery,
@@ -1229,7 +1231,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	regConf.Register(engine.NewMagpieAPIEngine(cfgConf.Magpie, pb))
 	svcConf := New(cfgConf, storeConf, regConf, pb)
 
-	c1, err := svcConf.StartAudit(context.Background(), types.StartAuditRequest{
+	c1, err := svcConf.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: wsConf,
 		Objective:     "Conflicting mid-round reads",
 		AuditType:     types.AuditCodeDelivery,
@@ -1239,7 +1241,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	if err != nil || c1.Verdict != types.VerdictNeedsHostEvidence {
 		t.Fatalf("Round 1 want NEEDS_HOST_EVIDENCE, got resp=%+v err=%v", c1, err)
 	}
-	c2, err := svcConf.Reverify(context.Background(), types.ReverifyRequest{
+	c2, err := svcConf.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            c1.AuditID,
 		AuthorResponse:     "tests ok",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1300,7 +1302,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	regIgn.Register(ignFE)
 	svcIgn := New(cfgIgn, storeIgn, regIgn, pb)
 
-	ir1, err := svcIgn.StartAudit(context.Background(), types.StartAuditRequest{
+	ir1, err := svcIgn.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ignRepo,
 		Objective:     "Ignored file cache invalidation",
 		AuditType:     types.AuditCodeDelivery,
@@ -1313,7 +1315,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	}
 	// Mutate ONLY .gitignored gen.go (invisible to git status!) before Round 2 failing_only Reverify!
 	_ = os.WriteFile(filepath.Join(ignRepo, "gen.go"), []byte("package app\n// gen v2 edited\n"), 0o600)
-	ir2, err := svcIgn.Reverify(context.Background(), types.ReverifyRequest{
+	ir2, err := svcIgn.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        ir1.AuditID,
 		AuthorResponse: "updated gen.go",
 		WaitSeconds:    &wait,
@@ -1387,7 +1389,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 	regPC.Register(engine.NewMagpieAPIEngine(cfgPC.Magpie, pb))
 	svcPC := New(cfgPC, storePC, regPC, pb)
 
-	respPC, err := svcPC.StartAudit(context.Background(), types.StartAuditRequest{
+	respPC, err := svcPC.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      pcRepo,
 		Objective:          "Pre-commit edit-then-revert guard",
 		AuditType:          types.AuditCodeDelivery,
@@ -1472,7 +1474,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 	regHD.Register(engine.NewMagpieAPIEngine(cfgHD.Magpie, pb))
 	svcHD := New(cfgHD, storeHD, regHD, pb)
 
-	hd1, err := svcHD.StartAudit(context.Background(), types.StartAuditRequest{
+	hd1, err := svcHD.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: headRepo,
 		Objective:     "Committed HEAD advance continuation guard",
 		AuditType:     types.AuditCodeDelivery,
@@ -1488,7 +1490,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 	runGitIn(headRepo, "add", "other.go")
 	runGitIn(headRepo, "commit", "-m", "c2")
 
-	hd2, err := svcHD.Reverify(context.Background(), types.ReverifyRequest{
+	hd2, err := svcHD.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            hd1.AuditID,
 		AuthorResponse:     "tests passed",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1497,7 +1499,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 	if err != nil || hd2.Verdict != types.VerdictFail {
 		t.Fatalf("F-002: zero-read continuation after clean HEAD advance must FAIL, got resp=%+v err=%v", hd2, err)
 	}
-	hd3, err := svcHD.Reverify(context.Background(), types.ReverifyRequest{
+	hd3, err := svcHD.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            hd1.AuditID,
 		AuthorResponse:     "please inspect C2",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1561,7 +1563,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 	regDel.Register(delFE)
 	svcDel := New(cfgDel, storeDel, regDel, pb)
 
-	respDel, err := svcDel.StartAudit(context.Background(), types.StartAuditRequest{
+	respDel, err := svcDel.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      delRepo,
 		Objective:          "Committed transient deletion check",
 		AuditType:          types.AuditCodeDelivery,
@@ -1589,7 +1591,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 	regNG := engine.NewRegistry()
 	regNG.Register(nonGitFE)
 	svcNG := New(cfgDel, storeNG, regNG, pb)
-	respNG, err := svcNG.StartAudit(context.Background(), types.StartAuditRequest{
+	respNG, err := svcNG.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      nonGitWS,
 		Objective:          "Non-Git PASS marks VerifiedGitUnavailable",
 		AuditType:          types.AuditCodeDelivery,
@@ -1617,7 +1619,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 	if err := storeNG.Save(sessNG); err != nil {
 		t.Fatalf("save seeded stale snapshot: %v", err)
 	}
-	respNG2, err := svcNG.Reverify(context.Background(), types.ReverifyRequest{
+	respNG2, err := svcNG.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            respNG.AuditID,
 		AuthorResponse:     "reverify without git",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1636,7 +1638,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 
 	// 5. F-010: StartAudit rejects reserved option IDs NONE and ALTERNATIVE!
 	for _, reserved := range []string{"NONE", "ALTERNATIVE", "none", "alternative"} {
-		_, rerr := svcNG.StartAudit(context.Background(), types.StartAuditRequest{
+		_, rerr := svcNG.StartAudit(context.Background(), transport.StartAuditRequest{
 			WorkspacePath: nonGitWS,
 			Objective:     "Reject reserved option ID",
 			AuditType:     types.AuditOptionSelection,
@@ -1780,7 +1782,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	regOpt.Register(engine.NewMagpieAPIEngine(cfgOpt.Magpie, pb))
 	svcOpt := New(cfgOpt, storeOpt, regOpt, pb)
 
-	or1, err := svcOpt.StartAudit(context.Background(), types.StartAuditRequest{
+	or1, err := svcOpt.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: optWS,
 		Objective:     "Option artifact mid-round drift guard",
 		AuditType:     types.AuditOptionSelection,
@@ -1799,7 +1801,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 			sessOpt1.Reviewers["m1"].LatestVerdict, sessOpt1.Reviewers["m1"].EvaluatedCandidateHash)
 	}
 	// Round 2 (failing_only): BOTH m1 and m2 MUST re-run against true V1 and reach consensus PASS!
-	or2, err := svcOpt.Reverify(context.Background(), types.ReverifyRequest{
+	or2, err := svcOpt.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        or1.AuditID,
 		AuthorResponse: "re-evaluate stable V1",
 		WaitSeconds:    &wait,
@@ -1896,7 +1898,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	regP.Register(engine.NewMagpieAPIEngine(cfgP.Magpie, pb))
 	svcP := New(cfgP, storeP, regP, pb)
 
-	pr1, err := svcP.StartAudit(context.Background(), types.StartAuditRequest{
+	pr1, err := svcP.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: pRepo,
 		Objective:     "Advisory HEAD-change hints without lockfile/unrelated hard-block",
 		AuditType:     types.AuditCodeDelivery,
@@ -1914,7 +1916,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	runGitIn(pRepo, "rm", "gone.go")
 	runGitIn(pRepo, "commit", "-m", "c2 add other, pnpm-lock.yaml and delete gone")
 
-	pr2, err := svcP.Reverify(context.Background(), types.ReverifyRequest{
+	pr2, err := svcP.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            pr1.AuditID,
 		AuthorResponse:     "tests ok",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -1929,7 +1931,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	if leakedLockfileHint.Load() {
 		t.Fatalf("expected pnpm-lock.yaml to be filtered out of advisory delta hint")
 	}
-	pr3, err := svcP.Reverify(context.Background(), types.ReverifyRequest{
+	pr3, err := svcP.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            pr1.AuditID,
 		AuthorResponse:     "read relevant app.go (skip pnpm-lock.yaml and unrelated files)",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2013,7 +2015,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	regRB.Register(engine.NewMagpieAPIEngine(cfgRB.Magpie, pb))
 	svcRB := New(cfgRB, storeRB, regRB, pb)
 
-	rb1, err := svcRB.StartAudit(context.Background(), types.StartAuditRequest{
+	rb1, err := svcRB.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      rbRepo,
 		Objective:          "Snapshot rejection rollback test",
 		AuditType:          types.AuditCodeDelivery,
@@ -2025,7 +2027,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	if err != nil || rb1.Verdict != types.VerdictFail {
 		t.Fatalf("F-020 Round 1 want FAIL, got resp=%+v err=%v", rb1, err)
 	}
-	rb2, err := svcRB.Reverify(context.Background(), types.ReverifyRequest{
+	rb2, err := svcRB.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            rb1.AuditID,
 		AuthorResponse:     "fixed",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2034,7 +2036,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	if err != nil || rb2.Verdict != types.VerdictFail || rb2.Report == nil || len(rb2.Report.Findings) != 1 || rb2.Report.Findings[0].Status != types.StatusOpen {
 		t.Fatalf("F-020 Round 2 rejected snapshot MUST roll back F-001 to OPEN, got resp=%+v err=%v", rb2, err)
 	}
-	rb3, err := svcRB.Reverify(context.Background(), types.ReverifyRequest{
+	rb3, err := svcRB.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            rb1.AuditID,
 		AuthorResponse:     "retry omitting F-001",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2126,7 +2128,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	regMC.Register(engine.NewMagpieAPIEngine(cfgMC.Magpie, pb))
 	svcMC := New(cfgMC, storeMC, regMC, pb)
 
-	mc1, err := svcMC.StartAudit(context.Background(), types.StartAuditRequest{
+	mc1, err := svcMC.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      mcRepo,
 		Objective:          "Explicit plan_path required when modified; lockfile/tsconfig never hard-block",
 		AuditType:          types.AuditCodeDelivery,
@@ -2148,7 +2150,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	runGitIn(mcRepo, "add", "PLAN.md", "pnpm-lock.yaml", "apps/server/tsconfig.json")
 	runGitIn(mcRepo, "commit", "-m", "c2 update plan and unrelated lockfile/tsconfig")
 
-	mc2, err := svcMC.Reverify(context.Background(), types.ReverifyRequest{
+	mc2, err := svcMC.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            mc1.AuditID,
 		AuthorResponse:     "omitted modified PLAN.md",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2157,7 +2159,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 	if err != nil || mc2.Verdict != types.VerdictFail {
 		t.Fatalf("F-017b Round 2 omitting modified explicit plan_path PLAN.md MUST FAIL, got resp=%+v err=%v", mc2, err)
 	}
-	mc3, err := svcMC.Reverify(context.Background(), types.ReverifyRequest{
+	mc3, err := svcMC.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            mc1.AuditID,
 		AuthorResponse:     "inspected PLAN.md and app.go (skipping lockfile/tsconfig)",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2321,7 +2323,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 	regF2.Register(engine.NewMagpieAPIEngine(cfgF2.Magpie, pb))
 	svcF2 := New(cfgF2, storeF2, regF2, pb)
 
-	f2r1, err := svcF2.StartAudit(context.Background(), types.StartAuditRequest{
+	f2r1, err := svcF2.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      f2Repo,
 		Objective:          "F-002 failing_only error+obligation guard",
 		AuditType:          types.AuditCodeDelivery,
@@ -2334,7 +2336,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 	if err != nil || f2r1.Verdict != types.VerdictFail {
 		t.Fatalf("F-002 Round 1 want FAIL (m1 PASS, m2 FAIL), got resp=%+v err=%v", f2r1, err)
 	}
-	f2r2, err := svcF2.Reverify(context.Background(), types.ReverifyRequest{
+	f2r2, err := svcF2.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            f2r1.AuditID,
 		ReverifyScope:      types.ScopeAll,
 		AuthorResponse:     "run all",
@@ -2345,7 +2347,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 		t.Fatalf("F-002 Round 2 want completed non-PASS (m1 errored after failed check), got resp=%+v err=%v", f2r2, err)
 	}
 	// Round 3 with default failing_only: m2 PASSes, m1 MUST NOT be skipped even though LatestVerdict==PASS!
-	f2r3, err := svcF2.Reverify(context.Background(), types.ReverifyRequest{
+	f2r3, err := svcF2.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            f2r1.AuditID,
 		ReverifyScope:      types.ScopeFailingOnly,
 		AuthorResponse:     "m2 fixed",
@@ -2360,7 +2362,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(extCheckRepo, "ok.txt"), []byte("ok\n"), 0o600)
 	runGitIn(extCheckRepo, "add", "ok.txt")
 	runGitIn(extCheckRepo, "commit", "-m", "make check pass")
-	f2r4, err := svcF2.Reverify(context.Background(), types.ReverifyRequest{
+	f2r4, err := svcF2.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            f2r1.AuditID,
 		ReverifyScope:      types.ScopeFailingOnly,
 		AuthorResponse:     "check now passes",
@@ -2457,7 +2459,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 	regF3.Register(engine.NewMagpieAPIEngine(cfgF3.Magpie, pb))
 	svcF3 := New(cfgF3, storeF3, regF3, pb)
 
-	f3r1, err := svcF3.StartAudit(context.Background(), types.StartAuditRequest{
+	f3r1, err := svcF3.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      f3Repo,
 		Objective:          "F-003 pre-round ignored file binding",
 		AuditType:          types.AuditCodeDelivery,
@@ -2470,7 +2472,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 		t.Fatalf("F-003 Round 1 mid-round created ignored file MUST FAIL, got resp=%+v err=%v", f3r1, err)
 	}
 	_ = os.Remove(filepath.Join(f3Repo, "midround.ignored"))
-	f3r2, err := svcF3.Reverify(context.Background(), types.ReverifyRequest{
+	f3r2, err := svcF3.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            f3r1.AuditID,
 		AuthorResponse:     "retry with existing ignored",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2479,7 +2481,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 	if err != nil || f3r2.Verdict != types.VerdictFail {
 		t.Fatalf("F-003 Round 2 mid-round mutated ignored file MUST FAIL, got resp=%+v err=%v", f3r2, err)
 	}
-	f3r3, err := svcF3.Reverify(context.Background(), types.ReverifyRequest{
+	f3r3, err := svcF3.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            f3r1.AuditID,
 		AuthorResponse:     "retry stable ignored",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2539,7 +2541,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 		regF4.Register(engine.NewMagpieAPIEngine(cfgF4.Magpie, pb))
 		svcF4 := New(cfgF4, storeF4, regF4, pb)
 
-		f4r1, err := svcF4.StartAudit(context.Background(), types.StartAuditRequest{
+		f4r1, err := svcF4.StartAudit(context.Background(), transport.StartAuditRequest{
 			WorkspacePath:      f4Repo,
 			Objective:          "F-004 post-round cancel preservation (" + string(mode) + ")",
 			AuditType:          types.AuditCodeDelivery,
@@ -2554,7 +2556,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 		svcF4.onPostRoundValidation = func(auditID string) {
 			_ = storeF4.WriteCancelMarker(auditID)
 		}
-		f4r2, err := svcF4.Reverify(context.Background(), types.ReverifyRequest{
+		f4r2, err := svcF4.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:            f4r1.AuditID,
 			AuthorResponse:     "try close",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -2614,7 +2616,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 	regF6.Register(engine.NewMagpieAPIEngine(cfgF6.Magpie, pb))
 	svcF6 := New(cfgF6, storeF6, regF6, pb)
 
-	f6r1, err := svcF6.StartAudit(context.Background(), types.StartAuditRequest{
+	f6r1, err := svcF6.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      f6Repo,
 		Objective:          "F-006 pure-deletion hunk pre_commit pass",
 		AuditType:          types.AuditCodeDelivery,
@@ -2680,7 +2682,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 	regF8.Register(engine.NewMagpieAPIEngine(cfgF8.Magpie, pb))
 	svcF8 := New(cfgF8, storeF8, regF8, pb)
 
-	f8r1, err := svcF8.StartAudit(context.Background(), types.StartAuditRequest{
+	f8r1, err := svcF8.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: f8WS,
 		Objective:     "F-008 whitespace-distinct artifact identity",
 		AuditType:     types.AuditDesignOrPlan,
@@ -2691,7 +2693,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 	if err != nil || f8r1.Verdict != types.VerdictFail {
 		t.Fatalf("F-008 Round 1 reading spec.md instead of \" spec.md\" MUST FAIL, got resp=%+v err=%v", f8r1, err)
 	}
-	f8r2, err := svcF8.Reverify(context.Background(), types.ReverifyRequest{
+	f8r2, err := svcF8.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        f8r1.AuditID,
 		AuthorResponse: "read actual file",
 		WaitSeconds:    &wait,
@@ -2766,7 +2768,7 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 	regDI.Register(engine.NewMagpieAPIEngine(cfgDI.Magpie, pb))
 	svcDI := New(cfgDI, storeDI, regDI, pb)
 
-	diResp, err := svcDI.StartAudit(context.Background(), types.StartAuditRequest{
+	diResp, err := svcDI.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      delIgnRepo,
 		Objective:          "F-003 mid-round deletion of pre-existing ignored file",
 		AuditType:          types.AuditCodeDelivery,
@@ -2833,7 +2835,7 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 	regSI.Register(engine.NewMagpieAPIEngine(cfgSI.Magpie, pb))
 	svcSI := New(cfgSI, storeSI, regSI, pb)
 
-	siResp, err := svcSI.StartAudit(context.Background(), types.StartAuditRequest{
+	siResp, err := svcSI.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      stagedIgnRepo,
 		Objective:          "F-003 staged rm --cached mid-round deletion of ignored file",
 		AuditType:          types.AuditCodeDelivery,
@@ -2885,7 +2887,7 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 	svc12 := New(cfg12, store12, reg12, pb)
 	svc12.cancelWaitTimeout = 40 * time.Millisecond
 
-	f12r1, err := svc12.StartAudit(context.Background(), types.StartAuditRequest{
+	f12r1, err := svc12.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: f12WS,
 		Objective:     "F-012 prep cancellation guard",
 		AuditType:     types.AuditDesignOrPlan,
@@ -2905,12 +2907,12 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 		<-releasePrep
 	}
 	type revOut struct {
-		resp *types.AuditResponse
+		resp *transport.AuditResponse
 		err  error
 	}
 	revCh := make(chan revOut, 1)
 	go func() {
-		r, e := svc12.Reverify(context.Background(), types.ReverifyRequest{
+		r, e := svc12.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:        f12r1.AuditID,
 			AuthorResponse: "attempt during cancel",
 			WaitSeconds:    &wait,
@@ -2955,7 +2957,7 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 	}
 	revCh2 := make(chan revOut, 1)
 	go func() {
-		r, e := svc12.Reverify(context.Background(), types.ReverifyRequest{
+		r, e := svc12.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:        f12r1.AuditID,
 			AuthorResponse: "attempt during cross-process cancel",
 			WaitSeconds:    &wait,
@@ -3057,7 +3059,7 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 	reg13.Register(engine.NewMagpieAPIEngine(cfg13.Magpie, pb))
 	svc13 := New(cfg13, store13, reg13, pb)
 
-	f13r1, err := svc13.StartAudit(context.Background(), types.StartAuditRequest{
+	f13r1, err := svc13.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: f13Repo,
 		Objective:     "F-013 replacement command clearing",
 		AuditType:     types.AuditCodeDelivery,
@@ -3078,7 +3080,7 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 		},
 	}
 
-	f13r2, err := svc13.Reverify(context.Background(), types.ReverifyRequest{
+	f13r2, err := svc13.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        f13r1.AuditID,
 		AuthorResponse: "re-trusted under new_check and passing",
 		WaitSeconds:    &wait,
@@ -3166,7 +3168,7 @@ func TestV11CancelDoesNotClobberNewerReverifyAttempt(t *testing.T) {
 	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
 	svc := New(cfg, store, reg, pb)
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "F-003 cancel race with newer reverify attempt",
 		AuditType:     types.AuditDesignOrPlan,
@@ -3182,7 +3184,7 @@ func TestV11CancelDoesNotClobberNewerReverifyAttempt(t *testing.T) {
 	attemptADone := make(chan struct{})
 	go func() {
 		defer close(attemptADone)
-		_, _ = svc.Reverify(context.Background(), types.ReverifyRequest{
+		_, _ = svc.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:        r1.AuditID,
 			AuthorResponse: "attempt A",
 			WaitSeconds:    &wait,
@@ -3192,14 +3194,14 @@ func TestV11CancelDoesNotClobberNewerReverifyAttempt(t *testing.T) {
 
 	// Inject Attempt B starting right after Attempt A exits and right before Cancel() acquires finalizeMu!
 	type revRes struct {
-		resp *types.AuditResponse
+		resp *transport.AuditResponse
 		err  error
 	}
 	attemptBCh := make(chan revRes, 1)
 	svc.onCancelBeforeReload = func(auditID string) {
 		svc.onCancelBeforeReload = nil
 		go func() {
-			resp, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+			resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 				AuditID:        auditID,
 				AuthorResponse: "attempt B newer",
 				WaitSeconds:    &wait,
@@ -3339,7 +3341,7 @@ func TestV11CleanFilteredStagedFileRequiresStagedDiffInspectionAndPersistsVerifi
 	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
 	svc := New(cfg, store, reg, pb)
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      repo,
 		Objective:          "F-004 clean-filtered staged file end-to-end verification",
 		AuditType:          types.AuditCodeDelivery,
@@ -3355,7 +3357,7 @@ func TestV11CleanFilteredStagedFileRequiresStagedDiffInspectionAndPersistsVerifi
 		t.Fatalf("F-004: expected Trusted Harness Context to disclose clean-filtered staged file data.custom")
 	}
 
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "inspect staged diff too",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -3466,7 +3468,7 @@ func TestV11TriageOnlyReverifyAndMinimalFixPropagation(t *testing.T) {
 	svc := New(cfg, store, reg, pb)
 
 	// Round 1: initial FAIL -> SubstantiveRound = 1
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      repo,
 		Objective:          "Verify Handle count",
 		AuditType:          types.AuditCodeDelivery,
@@ -3490,7 +3492,7 @@ func TestV11TriageOnlyReverifyAndMinimalFixPropagation(t *testing.T) {
 	}
 
 	// Round 2: triage_only=true -> MUST NOT consume substantive round, MUST NOT PASS, MUST preserve downgrade & minimal_fix!
-	rTriage, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	rTriage, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		TriageOnly:     true,
 		AuthorResponse: "Proposing downgrade of F-002 per THREAT_MODEL and minimal fix for F-001",
@@ -3523,7 +3525,7 @@ func TestV11TriageOnlyReverifyAndMinimalFixPropagation(t *testing.T) {
 
 	// Round 3: implement minimal fix and call formal verify_reverify (triage_only=false) -> PASS (SubstantiveRound=2 == MaxRounds, still succeeds!)
 	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Handle(xs []string) int {\n\treturn len(xs)\n}\n"), 0o600)
-	rFinal, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	rFinal, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		TriageOnly:         false,
 		AuthorResponse:     "Implemented agreed minimal fix for F-001",
@@ -3620,7 +3622,7 @@ func TestV11ReverifyUnchangedImplementedStage1AndFailedTranscriptSaved(t *testin
 	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
 	svc := New(cfg, store, reg, pb)
 
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      repo,
 		Objective:          "Verify LCA and Other",
 		AuditType:          types.AuditCodeDelivery,
@@ -3635,7 +3637,7 @@ func TestV11ReverifyUnchangedImplementedStage1AndFailedTranscriptSaved(t *testin
 
 	// Edit ONLY other.go; leave lca.go unchanged!
 	_ = os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Broken() int { return 1 }\n"), 0o600)
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "Fixed other.go; lca.go unchanged",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -3646,7 +3648,7 @@ func TestV11ReverifyUnchangedImplementedStage1AndFailedTranscriptSaved(t *testin
 	}
 
 	// Trigger a failed round and confirm LastFailedTranscript is persisted for debugging without wiping prior Transcript!
-	r3, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r3, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:        r1.AuditID,
 		AuthorResponse: "trigger failure",
 		WaitSeconds:    &wait,
@@ -3765,7 +3767,7 @@ func TestRule2RevertedPriorStage1CitationBlocksStalePass(t *testing.T) {
 	svc := New(cfg, store, reg, pb)
 
 	wait := 10
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      repo,
 		Objective:          "Verify revert invalidates prior Stage 1 citation",
 		AuditType:          types.AuditCodeDelivery,
@@ -3787,7 +3789,7 @@ func TestRule2RevertedPriorStage1CitationBlocksStalePass(t *testing.T) {
 	runGit("add", ".")
 	runGit("commit", "-m", "c2 revert app and edit other")
 
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "reverted app.go and updated other.go",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -3797,7 +3799,7 @@ func TestRule2RevertedPriorStage1CitationBlocksStalePass(t *testing.T) {
 		t.Fatalf("Round 2 MUST FAIL Rule 2 citing reverted app.go instead of accepting stale Stage 1 evidence, got resp=%+v err=%v", r2, err)
 	}
 
-	r3, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r3, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "re-verify app.go and other.go",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -3906,7 +3908,7 @@ func TestRule2FailedPartialReadCitationNotReusableOnNextRound(t *testing.T) {
 	svc := New(cfg, store, reg, pb)
 
 	wait := 10
-	r1, err := svc.StartAudit(context.Background(), types.StartAuditRequest{
+	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      repo,
 		Objective:          "Verify ungrounded partial-read citation cannot become reusable",
 		AuditType:          types.AuditCodeDelivery,
@@ -3919,7 +3921,7 @@ func TestRule2FailedPartialReadCitationNotReusableOnNextRound(t *testing.T) {
 		t.Fatalf("Round 1 want FAIL citing uninspected app.go:100, got resp=%+v err=%v", r1, err)
 	}
 
-	r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r2, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "same commit retry without reading app.go:100",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -3929,7 +3931,7 @@ func TestRule2FailedPartialReadCitationNotReusableOnNextRound(t *testing.T) {
 		t.Fatalf("Round 2 MUST STILL FAIL citing app.go instead of reusing failed Round 1 citation, got resp=%+v err=%v", r2, err)
 	}
 
-	r3, err := svc.Reverify(context.Background(), types.ReverifyRequest{
+	r3, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 		AuditID:            r1.AuditID,
 		AuthorResponse:     "inspect app.go:100 now",
 		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
@@ -3961,7 +3963,7 @@ func TestCompactSummarySuggestedFixGroupsAndDynamicNextAction(t *testing.T) {
 	}
 
 	// 2. Single-module FAIL with <3 blockers: SuggestedFixGroups is nil and NextAction stays concise.
-	sessSingle := &types.Session{
+	sessSingle := &persistence.Session{
 		AuditID:       "aud_single",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
@@ -3987,7 +3989,7 @@ func TestCompactSummarySuggestedFixGroupsAndDynamicNextAction(t *testing.T) {
 
 	// 3. Single-module FAIL with >=3 CRITICAL/HIGH blockers (OPEN/DISPUTED/REGRESSED):
 	//    SuggestedFixGroups stays nil, NextAction recommends 1 round of triage_only=true first.
-	sessSingleMany := &types.Session{
+	sessSingleMany := &persistence.Session{
 		AuditID:       "aud_single_many",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
@@ -4015,7 +4017,7 @@ func TestCompactSummarySuggestedFixGroupsAndDynamicNextAction(t *testing.T) {
 	}
 
 	// 4. Multi-module FAIL (>=2 disjoint groups): populates SuggestedFixGroups and dynamic parallel dispatch NextAction.
-	sessMulti := &types.Session{
+	sessMulti := &persistence.Session{
 		AuditID:       "aud_multi",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,

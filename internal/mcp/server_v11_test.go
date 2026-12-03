@@ -11,8 +11,10 @@ import (
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
 	"crossverify/internal/orchestrator"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -76,7 +78,7 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	const auditID = "aud_compact_status_test"
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:       auditID,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
@@ -95,7 +97,7 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 				{ID: "F-003", Stage: 2, Severity: types.SeverityLow, Status: types.StatusFixed, Location: "app.go:99", Summary: "already fixed"},
 			},
 		},
-		Reviewers: map[string]*types.ReviewerState{},
+		Reviewers: map[string]*persistence.ReviewerState{},
 	}); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
@@ -143,7 +145,7 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 		},
 	})
 	compactText := extractMCPText(t, recv())
-	var compactResp types.AuditResponse
+	var compactResp transport.AuditResponse
 	if err := json.Unmarshal([]byte(compactText), &compactResp); err != nil {
 		t.Fatalf("unmarshal compact status: %v (%s)", err, compactText)
 	}
@@ -176,7 +178,7 @@ func TestV11MCPVerifyStatusCompactAndFull(t *testing.T) {
 		},
 	})
 	fullText := extractMCPText(t, recv())
-	var fullResp types.AuditResponse
+	var fullResp transport.AuditResponse
 	if err := json.Unmarshal([]byte(fullText), &fullResp); err != nil {
 		t.Fatalf("unmarshal full status: %v (%s)", err, fullText)
 	}
@@ -208,7 +210,7 @@ func TestV11MCPCompactHostCmdsOptionEvalSchemaAndModelsEligibility(t *testing.T)
 		t.Fatalf("NewStore: %v", err)
 	}
 	// Seed NEEDS_HOST_EVIDENCE session and option_selection PASS session (F-010).
-	_ = store.Save(&types.Session{
+	_ = store.Save(&persistence.Session{
 		AuditID:       "aud_needs_host_compact",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
@@ -221,9 +223,9 @@ func TestV11MCPCompactHostCmdsOptionEvalSchemaAndModelsEligibility(t *testing.T)
 				RequestedHostCommands: []string{"go test ./... -race"},
 			},
 		},
-		Reviewers: map[string]*types.ReviewerState{},
+		Reviewers: map[string]*persistence.ReviewerState{},
 	})
-	_ = store.Save(&types.Session{
+	_ = store.Save(&persistence.Session{
 		AuditID:       "aud_opt_compact",
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditOptionSelection,
@@ -241,7 +243,7 @@ func TestV11MCPCompactHostCmdsOptionEvalSchemaAndModelsEligibility(t *testing.T)
 				},
 			},
 		},
-		Reviewers: map[string]*types.ReviewerState{},
+		Reviewers: map[string]*persistence.ReviewerState{},
 	})
 
 	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
@@ -274,7 +276,7 @@ func TestV11MCPCompactHostCmdsOptionEvalSchemaAndModelsEligibility(t *testing.T)
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{"name": "verify_status", "arguments": map[string]any{"audit_id": "aud_needs_host_compact"}},
 	})
-	var respHost types.AuditResponse
+	var respHost transport.AuditResponse
 	if err := json.Unmarshal([]byte(extractMCPText(t, recv())), &respHost); err != nil {
 		t.Fatalf("unmarshal compact host cmds: %v", err)
 	}
@@ -287,7 +289,7 @@ func TestV11MCPCompactHostCmdsOptionEvalSchemaAndModelsEligibility(t *testing.T)
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{"name": "verify_status", "arguments": map[string]any{"audit_id": "aud_opt_compact"}},
 	})
-	var respOpt types.AuditResponse
+	var respOpt transport.AuditResponse
 	if err := json.Unmarshal([]byte(extractMCPText(t, recv())), &respOpt); err != nil {
 		t.Fatalf("unmarshal compact option_eval: %v", err)
 	}
@@ -300,7 +302,7 @@ func TestV11MCPCompactHostCmdsOptionEvalSchemaAndModelsEligibility(t *testing.T)
 		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
 		"params": map[string]any{"name": "verify_models", "arguments": map[string]any{}},
 	})
-	var respModels types.ModelsResponse
+	var respModels transport.ModelsResponse
 	if err := json.Unmarshal([]byte(extractMCPText(t, recv())), &respModels); err != nil {
 		t.Fatalf("unmarshal verify_models: %v", err)
 	}

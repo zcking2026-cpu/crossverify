@@ -13,6 +13,7 @@ import (
 	"crossverify/internal/engine"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -125,7 +126,7 @@ func (s *Service) clampWait(explicit *int) int {
 	return w
 }
 
-func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
+func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
 	unsub := job.subscribe(onProgress)
 	defer unsub()
 
@@ -149,7 +150,7 @@ func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob
 	return s.GetStatus(ctx, auditID, 0, nil)
 }
 
-func (s *Service) StartAudit(ctx context.Context, req types.StartAuditRequest, hostClientName string, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
+func (s *Service) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
 	auditID, job, err := s.coordinator.StartAudit(ctx, req, hostClientName)
 	if err != nil {
 		return nil, err
@@ -157,7 +158,7 @@ func (s *Service) StartAudit(ctx context.Context, req types.StartAuditRequest, h
 	return s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
 }
 
-func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
+func (s *Service) Reverify(ctx context.Context, req transport.ReverifyRequest, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
 	auditID, job, cancelledResp, err := s.coordinator.Reverify(ctx, req)
 	if err != nil {
 		return nil, err
@@ -168,7 +169,7 @@ func (s *Service) Reverify(ctx context.Context, req types.ReverifyRequest, onPro
 	return s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
 }
 
-func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
+func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
 	if strings.TrimSpace(auditID) == "" {
 		return nil, errors.New("audit_id is required")
 	}
@@ -237,7 +238,7 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 
 // GetStatusWithDetail returns either a compact status summary (default, protecting host context)
 // or the full report when detail == "full".
-func (s *Service) GetStatusWithDetail(ctx context.Context, auditID string, waitSeconds int, detail string, onProgress engine.ProgressCallback) (*types.AuditResponse, error) {
+func (s *Service) GetStatusWithDetail(ctx context.Context, auditID string, waitSeconds int, detail string, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
 	mode := strings.ToLower(strings.TrimSpace(detail))
 	if mode == "" {
 		mode = "compact"
@@ -257,11 +258,11 @@ func (s *Service) GetStatusWithDetail(ctx context.Context, auditID string, waitS
 	return resp, nil
 }
 
-func (s *Service) Cancel(auditID string) (*types.AuditResponse, error) {
+func (s *Service) Cancel(auditID string) (*transport.AuditResponse, error) {
 	return s.recovery.Cancel(auditID)
 }
 
-func (s *Service) ListModels(ctx context.Context, explicitCaller, hostClientName string) (*types.ModelsResponse, error) {
+func (s *Service) ListModels(ctx context.Context, explicitCaller, hostClientName string) (*transport.ModelsResponse, error) {
 	hostFamily := config.DetectHostFamily(explicitCaller, os.Getenv("CROSSVERIFY_HOST_FAMILY"), hostClientName)
 
 	var health engine.EngineHealth
@@ -275,18 +276,18 @@ func (s *Service) ListModels(ctx context.Context, explicitCaller, hostClientName
 		availSet[strings.ToLower(id)] = true
 	}
 
-	out := &types.ModelsResponse{
+	out := &transport.ModelsResponse{
 		HostFamily:      hostFamily,
 		DefaultCount:    s.cfg.Defaults.ReviewerCount,
 		DefaultReverify: s.cfg.Defaults.ReverifyScope,
 		MagpieReachable: health.Reachable,
 		MagpieError:     health.Error,
-		Models:          make([]types.ModelStatusInfo, 0, len(s.cfg.Models)),
+		Models:          make([]transport.ModelStatusInfo, 0, len(s.cfg.Models)),
 	}
 	for _, m := range s.cfg.Models {
 		same := hostFamily != "" && strings.EqualFold(m.Family, hostFamily)
 		eligible := s.cfg.Defaults.AllowSameFamily || (hostFamily != "" && !same)
-		out.Models = append(out.Models, types.ModelStatusInfo{
+		out.Models = append(out.Models, transport.ModelStatusInfo{
 			Alias:              m.Alias,
 			Family:             m.Family,
 			Engine:             m.Engine,

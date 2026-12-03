@@ -327,11 +327,37 @@ func writeTrustedHarnessContext(sb *strings.Builder, auditType types.AuditType, 
 	}
 }
 
-func (b *Builder) InitialUserPrompt(req types.StartAuditRequest) string {
+// InitialAuditInput carries the prompt-relevant scope fields for building an initial
+// verification user prompt without depending on wire transport DTOs.
+type InitialAuditInput struct {
+	Objective          string
+	AuditType          types.AuditType
+	DeliveryMode       types.DeliveryMode
+	ArtifactPaths      []string
+	ArtifactText       string
+	PlanPath           string
+	PlanText           string
+	DiffBase           string
+	FocusPaths         []string
+	Options            []types.CandidateOption
+	HostCommandOutputs []types.HostCommandOutput
+}
+
+// ReverifyInput carries the prompt-relevant fields for building a re-verification
+// user prompt without depending on wire transport DTOs.
+type ReverifyInput struct {
+	AuthorResponse     string
+	ArtifactPaths      []string
+	Options            []types.CandidateOption
+	HostCommandOutputs []types.HostCommandOutput
+	TriageOnly         bool
+}
+
+func (b *Builder) InitialUserPrompt(req InitialAuditInput) string {
 	return b.InitialUserPromptWithContext(req, nil)
 }
 
-func (b *Builder) InitialUserPromptWithContext(req types.StartAuditRequest, gitCtx *types.TrustedGitContext) string {
+func (b *Builder) InitialUserPromptWithContext(req InitialAuditInput, gitCtx *types.TrustedGitContext) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("## Audit Target (%s)\n", req.AuditType))
 	sb.WriteString(fmt.Sprintf("- **Objective**: %s\n", req.Objective))
@@ -384,19 +410,19 @@ type compactClosedFinding struct {
 	Summary  string              `json:"summary,omitempty"`
 }
 
-func (b *Builder) ReverifyUserPrompt(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, inlineRev *types.InlineArtifactRev, coldStart bool) string {
+func (b *Builder) ReverifyUserPrompt(orig InitialAuditInput, req ReverifyInput, priorFindings []types.Finding, inlineRev *types.InlineArtifactRev, coldStart bool) string {
 	return b.ReverifyUserPromptWithHarnessContext(orig, req, priorFindings, nil, nil, inlineRev, coldStart, nil)
 }
 
-func (b *Builder) ReverifyUserPromptWithContext(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool) string {
+func (b *Builder) ReverifyUserPromptWithContext(orig InitialAuditInput, req ReverifyInput, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool) string {
 	return b.ReverifyUserPromptWithHarnessContext(orig, req, priorFindings, archivedFindings, priorFailedCmds, inlineRev, coldStart, nil)
 }
 
-func (b *Builder) ReverifyUserPromptWithHarnessContext(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool, gitCtx *types.TrustedGitContext) string {
+func (b *Builder) ReverifyUserPromptWithHarnessContext(orig InitialAuditInput, req ReverifyInput, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool, gitCtx *types.TrustedGitContext) string {
 	return b.ReverifyUserPromptWithDeltaHints(orig, req, priorFindings, archivedFindings, priorFailedCmds, inlineRev, coldStart, gitCtx, nil)
 }
 
-func (b *Builder) ReverifyUserPromptWithDeltaHints(orig types.StartAuditRequest, req types.ReverifyRequest, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool, gitCtx *types.TrustedGitContext, deltaHintPaths []string) string {
+func (b *Builder) ReverifyUserPromptWithDeltaHints(orig InitialAuditInput, req ReverifyInput, priorFindings []types.Finding, archivedFindings []types.Finding, priorFailedCmds []types.ExecutedCommandResult, inlineRev *types.InlineArtifactRev, coldStart bool, gitCtx *types.TrustedGitContext, deltaHintPaths []string) string {
 	var sb strings.Builder
 	if req.TriageOnly {
 		sb.WriteString("## Triage & Plan-Alignment Round (Pre-Code — No PASS Allowed)\n")

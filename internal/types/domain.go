@@ -6,8 +6,6 @@ import (
 	"time"
 )
 
-const CurrentSessionSchemaVersion = 2
-
 type AuditType string
 
 const (
@@ -328,4 +326,30 @@ type PassBinding struct {
 	FileHashesTracked   bool              `json:"file_hashes_tracked,omitempty"`
 	GitUnavailable      bool              `json:"git_unavailable,omitempty"`
 	BoundAt             time.Time         `json:"bound_at,omitempty"`
+}
+
+type InlineArtifactRev struct {
+	Round   int    `json:"round"`
+	SHA256  string `json:"sha256"`
+	Changed bool   `json:"changed"`
+	Diff    string `json:"diff,omitempty"`
+	Text    string `json:"text"`
+}
+
+type VerifiedStage1Citation struct {
+	Path          string `json:"path"`
+	StartLine     int    `json:"start_line,omitempty"`
+	EndLine       int    `json:"end_line,omitempty"`
+	ContentSHA256 string `json:"content_sha256,omitempty"`
+}
+
+type ProgressSnapshot struct {
+	AuditID    string    `json:"audit_id"`
+	Status     JobStatus `json:"status"`
+	Round      int       `json:"round"`
+	ModelAlias string    `json:"model_alias,omitempty"`
+	Turn       int       `json:"turn,omitempty"`
+	MaxTurns   int       `json:"max_turns,omitempty"`
+	Activity   string    `json:"activity"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }

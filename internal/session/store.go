@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"crossverify/internal/config"
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -222,21 +223,21 @@ func writeAtomicFile(target string, data []byte) error {
 	return nil
 }
 
-func (s *Store) saveLocked(sess *types.Session) error {
+func (s *Store) saveLocked(sess *persistence.Session) error {
 	if sess == nil {
 		return errors.New("session is nil")
 	}
 	if err := validateID(sess.AuditID); err != nil {
 		return err
 	}
-	if sess.SchemaVersion < 0 || sess.SchemaVersion > types.CurrentSessionSchemaVersion {
+	if sess.SchemaVersion < 0 || sess.SchemaVersion > persistence.CurrentSessionSchemaVersion {
 		return fmt.Errorf("invalid schema_version %d", sess.SchemaVersion)
 	}
 
 	// Preserve legacy on-disk schema (< 2) without leaking synthesized in-memory
 	// bindings onto disk and without mutating the caller's Session struct.
 	toMarshal := sess
-	if sess.SchemaVersion < types.CurrentSessionSchemaVersion {
+	if sess.SchemaVersion < persistence.CurrentSessionSchemaVersion {
 		cp := *sess
 		cp.PassBinding = nil
 		if cp.HumanApproval != nil {
@@ -254,7 +255,7 @@ func (s *Store) saveLocked(sess *types.Session) error {
 	return writeAtomicFile(s.sessionPath(sess.AuditID), data)
 }
 
-func (s *Store) loadRawLocked(auditID string) (*types.Session, []byte, error) {
+func (s *Store) loadRawLocked(auditID string) (*persistence.Session, []byte, error) {
 	data, err := os.ReadFile(s.sessionPath(auditID))
 	if err != nil {
 		return nil, nil, err
@@ -264,7 +265,7 @@ func (s *Store) loadRawLocked(auditID string) (*types.Session, []byte, error) {
 		return nil, nil, fmt.Errorf("parse session %s: %w", auditID, err)
 	}
 	if sess.Reviewers == nil {
-		sess.Reviewers = map[string]*types.ReviewerState{}
+		sess.Reviewers = map[string]*persistence.ReviewerState{}
 	}
 	// Detect stale in-flight jobs whose owning MCP process died.
 	if sess.Status == types.JobRunning && sess.OwnerPID > 0 && sess.OwnerPID != os.Getpid() && !isProcessAlive(sess.OwnerPID) {
@@ -274,12 +275,12 @@ func (s *Store) loadRawLocked(auditID string) (*types.Session, []byte, error) {
 	return sess, data, nil
 }
 
-func (s *Store) loadLocked(auditID string) (*types.Session, error) {
+func (s *Store) loadLocked(auditID string) (*persistence.Session, error) {
 	sess, _, err := s.loadRawLocked(auditID)
 	return sess, err
 }
 
-func (s *Store) Save(sess *types.Session) error {
+func (s *Store) Save(sess *persistence.Session) error {
 	if sess == nil {
 		return errors.New("session is nil")
 	}
@@ -288,8 +289,8 @@ func (s *Store) Save(sess *types.Session) error {
 	})
 }
 
-func (s *Store) Load(auditID string) (*types.Session, error) {
-	var sess *types.Session
+func (s *Store) Load(auditID string) (*persistence.Session, error) {
+	var sess *persistence.Session
 	err := s.withAuditReadLock(auditID, func() error {
 		var lerr error
 		sess, lerr = s.loadLocked(auditID)
@@ -303,11 +304,11 @@ func (s *Store) Load(auditID string) (*types.Session, error) {
 
 // UpdateTx atomically loads auditID under the in-process and cross-process lock,
 // invokes fn(sess, tx), and persists the updated session on success.
-func (s *Store) UpdateTx(auditID string, fn func(*types.Session, *StoreTx) error) (*types.Session, error) {
+func (s *Store) UpdateTx(auditID string, fn func(*persistence.Session, *StoreTx) error) (*persistence.Session, error) {
 	if fn == nil {
 		return nil, errors.New("update callback is nil")
 	}
-	var updated *types.Session
+	var updated *persistence.Session
 	err := s.withAuditLock(auditID, func() error {
 		sess, origRaw, err := s.loadRawLocked(auditID)
 		if err != nil {
@@ -346,11 +347,11 @@ func (s *Store) UpdateTx(auditID string, fn func(*types.Session, *StoreTx) error
 }
 
 // Update atomically loads, updates via fn, and saves auditID under lock.
-func (s *Store) Update(auditID string, fn func(*types.Session) error) (*types.Session, error) {
+func (s *Store) Update(auditID string, fn func(*persistence.Session) error) (*persistence.Session, error) {
 	if fn == nil {
 		return nil, errors.New("update callback is nil")
 	}
-	return s.UpdateTx(auditID, func(sess *types.Session, _ *StoreTx) error {
+	return s.UpdateTx(auditID, func(sess *persistence.Session, _ *StoreTx) error {
 		return fn(sess)
 	})
 }
@@ -358,12 +359,12 @@ func (s *Store) Update(auditID string, fn func(*types.Session) error) (*types.Se
 // ListSessions scans the store directory for valid session JSON files, loading
 // each through Load (which applies locking, migration, and stale-PID checks) and
 // skipping non-session files or individual corrupt JSON records cleanly.
-func (s *Store) ListSessions() ([]*types.Session, error) {
+func (s *Store) ListSessions() ([]*persistence.Session, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return nil, fmt.Errorf("read sessions dir %s: %w", s.dir, err)
 	}
-	var out []*types.Session
+	var out []*persistence.Session
 	for _, ent := range entries {
 		if ent.IsDir() {
 			continue

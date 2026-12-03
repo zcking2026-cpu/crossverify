@@ -13,6 +13,7 @@ import (
 
 	"crossverify/internal/engine"
 	"crossverify/internal/orchestrator"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -231,7 +232,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 
 	switch params.Name {
 	case "verify_start":
-		var arg types.StartAuditRequest
+		var arg transport.StartAuditRequest
 		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
 			replyTool(nil, fmt.Errorf("invalid verify_start arguments: %w", err))
 			return
@@ -240,11 +241,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		replyTool(resp, err)
 
 	case "verify_status":
-		var arg struct {
-			AuditID     string `json:"audit_id"`
-			WaitSeconds *int   `json:"wait_seconds,omitempty"`
-			Detail      string `json:"detail,omitempty"`
-		}
+		var arg transport.StatusRequest
 		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
 			replyTool(nil, fmt.Errorf("invalid verify_status arguments: %w", err))
 			return
@@ -261,7 +258,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		replyTool(resp, err)
 
 	case "verify_reverify":
-		var arg types.ReverifyRequest
+		var arg transport.ReverifyRequest
 		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
 			replyTool(nil, fmt.Errorf("invalid verify_reverify arguments: %w", err))
 			return
@@ -270,9 +267,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		replyTool(resp, err)
 
 	case "verify_cancel":
-		var arg struct {
-			AuditID string `json:"audit_id"`
-		}
+		var arg transport.CancelRequest
 		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
 			replyTool(nil, fmt.Errorf("invalid verify_cancel arguments: %w", err))
 			return
@@ -281,9 +276,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		replyTool(resp, err)
 
 	case "verify_models":
-		var arg struct {
-			CallerFamily string `json:"caller_family,omitempty"`
-		}
+		var arg transport.ModelsRequest
 		if len(bytes.TrimSpace(params.Arguments)) > 0 {
 			if err := json.Unmarshal(params.Arguments, &arg); err != nil {
 				replyTool(nil, fmt.Errorf("invalid verify_models arguments: %w", err))

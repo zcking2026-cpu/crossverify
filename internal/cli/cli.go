@@ -20,9 +20,11 @@ import (
 	"crossverify/internal/hook"
 	"crossverify/internal/mcp"
 	"crossverify/internal/orchestrator"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -454,7 +456,7 @@ func formatUsageSummary(u types.TokenUsage) string {
 	return fmt.Sprintf("prompt=%d completion=%d%s total=%d (%s)", u.PromptTokens, u.CompletionTokens, extra, u.TotalTokens, status)
 }
 
-func printAuditResult(w io.Writer, resp *types.AuditResponse, asJSON bool) {
+func printAuditResult(w io.Writer, resp *transport.AuditResponse, asJSON bool) {
 	if asJSON {
 		b, _ := json.MarshalIndent(resp, "", "  ")
 		fmt.Fprintln(w, string(b))
@@ -566,7 +568,7 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 1
 	}
 	wait := 25
-	resp, err := svc.StartAudit(ctx, types.StartAuditRequest{
+	resp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath:      *ws,
 		Objective:          *objective,
 		AuditType:          types.AuditType(*auditType),
@@ -652,7 +654,7 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	}
 
 	wait := 25
-	resp, err := svc.Reverify(ctx, types.ReverifyRequest{
+	resp, err := svc.Reverify(ctx, transport.ReverifyRequest{
 		AuditID:            *id,
 		AuthorResponse:     *response,
 		ArtifactPaths:      parseArtifactPathFlags(artifactFlags, wsForArtifacts),
@@ -1174,7 +1176,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 
 	now := time.Now().UTC()
 	var commitBinding *types.PassBinding
-	var authRefs []types.AuthorizedRefSnapshot
+	var authRefs []persistence.AuthorizedRefSnapshot
 	var targetBranch string
 
 	switch act {
@@ -1243,7 +1245,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 			if len(remoteRefs) > 0 {
 				dstRef = remoteRefs[idx]
 			}
-			authRefs = append(authRefs, types.AuthorizedRefSnapshot{
+			authRefs = append(authRefs, persistence.AuthorizedRefSnapshot{
 				Ref:       symRef,
 				RemoteRef: dstRef,
 				CommitSHA: commitSHA,
@@ -1286,7 +1288,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 					symRef = cand
 				}
 			}
-			authRefs = append(authRefs, types.AuthorizedRefSnapshot{
+			authRefs = append(authRefs, persistence.AuthorizedRefSnapshot{
 				Ref:       symRef,
 				CommitSHA: commitSHA,
 				TreeSHA:   treeSHA,
@@ -1330,7 +1332,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		writeRedactedErrf(stderr, "override error: %v\n", err)
 		return 1
 	}
-	rec := &types.HumanOverride{
+	rec := &persistence.HumanOverride{
 		WorkspacePath:       normRepo,
 		GitDir:              normGitDir,
 		Action:              act,

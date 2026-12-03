@@ -19,6 +19,7 @@ import (
 	"crossverify/internal/orchestrator"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -162,7 +163,7 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 	send(map[string]any{
 		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
 		"params": map[string]any{
-			"name": "verify_start",
+			"name":  "verify_start",
 			"_meta": map[string]any{"progressToken": "tok-1"},
 			"arguments": map[string]any{
 				"workspace_path":       wsStart,
@@ -388,10 +389,10 @@ func extractMCPText(t *testing.T, msg map[string]any) string {
 	return first["text"].(string)
 }
 
-func parseAuditResp(t *testing.T, msg map[string]any) types.AuditResponse {
+func parseAuditResp(t *testing.T, msg map[string]any) transport.AuditResponse {
 	t.Helper()
 	txt := extractMCPText(t, msg)
-	var ar types.AuditResponse
+	var ar transport.AuditResponse
 	if err := json.Unmarshal([]byte(txt), &ar); err != nil {
 		t.Fatalf("unmarshal AuditResponse from %q: %v", txt, err)
 	}

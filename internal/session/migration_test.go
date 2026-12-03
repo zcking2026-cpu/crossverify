@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -71,7 +72,7 @@ func TestMigrateLegacyV1SnapshotPreservesSchemaAcrossOrdinaryUpdate(t *testing.T
 
 	// Ordinary Store.Update without installing a v2 binding must preserve SchemaVersion < 2 on disk
 	// and keep synthesized PassBinding on returned Session without writing pass_binding to disk.
-	updated, err := store.Update("aud_legacy_v0", func(s *types.Session) error {
+	updated, err := store.Update("aud_legacy_v0", func(s *persistence.Session) error {
 		s.Warnings = append(s.Warnings, "ordinary status update")
 		return nil
 	})
@@ -354,12 +355,12 @@ func TestListSessionsSkipsCorruptAndNonSessionFiles(t *testing.T) {
 		t.Fatalf("write v1: %v", err)
 	}
 	// 2. Valid v2 session on disk.
-	v2Sess := &types.Session{
+	v2Sess := &persistence.Session{
 		AuditID:       "aud_list_v2",
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	if err := store.Save(v2Sess); err != nil {
 		t.Fatalf("Save v2: %v", err)
@@ -383,7 +384,7 @@ func TestListSessionsSkipsCorruptAndNonSessionFiles(t *testing.T) {
 	if len(sessions) != 2 {
 		t.Fatalf("len(ListSessions) = %d, want 2: %+v", len(sessions), sessions)
 	}
-	got := map[string]*types.Session{}
+	got := map[string]*persistence.Session{}
 	for _, s := range sessions {
 		got[s.AuditID] = s
 	}
@@ -456,13 +457,13 @@ func TestHumanApprovalDigestDistinctForReasonAndSnapshot(t *testing.T) {
 
 func TestBindPassSnapshotAndNonGitUnavailable(t *testing.T) {
 	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-	sess := &types.Session{
+	sess := &persistence.Session{
 		AuditID:            "aud_bind_1",
 		SchemaVersion:      1,
 		MigratedFromLegacy: true,
 		TotalRounds:        2,
 		LatestVerdict:      types.VerdictPass,
-		Reviewers:          map[string]*types.ReviewerState{},
+		Reviewers:          map[string]*persistence.ReviewerState{},
 	}
 	gc := &types.TrustedGitContext{
 		Available:        true,
@@ -475,7 +476,7 @@ func TestBindPassSnapshotAndNonGitUnavailable(t *testing.T) {
 
 	BindPassSnapshot(sess, gc, "v2.0", "ev_digest_1", now)
 
-	if sess.SchemaVersion != types.CurrentSessionSchemaVersion || sess.MigratedFromLegacy {
+	if sess.SchemaVersion != persistence.CurrentSessionSchemaVersion || sess.MigratedFromLegacy {
 		t.Fatalf("BindPassSnapshot must promote to v2 and clear MigratedFromLegacy: schema=%d migrated=%v",
 			sess.SchemaVersion, sess.MigratedFromLegacy)
 	}
@@ -717,10 +718,10 @@ func TestMigrateLegacyHasPassAfterFailsClosedOnZeroCompletedAt(t *testing.T) {
 	}
 
 	// 3. Direct unit check on hasPassAfter helper.
-	if !hasPassAfter([]types.RoundHistoryEntry{{RoundNumber: 1, Verdict: types.VerdictPass}}, approvedAt) {
+	if !hasPassAfter([]persistence.RoundHistoryEntry{{RoundNumber: 1, Verdict: types.VerdictPass}}, approvedAt) {
 		t.Fatalf("hasPassAfter expected true on zero CompletedAt")
 	}
-	if hasPassAfter([]types.RoundHistoryEntry{{RoundNumber: 1, Verdict: types.VerdictPass, CompletedAt: approvedAt.Add(-time.Second)}}, approvedAt) {
+	if hasPassAfter([]persistence.RoundHistoryEntry{{RoundNumber: 1, Verdict: types.VerdictPass, CompletedAt: approvedAt.Add(-time.Second)}}, approvedAt) {
 		t.Fatalf("hasPassAfter expected false when PASS completed strictly before approvedAt")
 	}
 }

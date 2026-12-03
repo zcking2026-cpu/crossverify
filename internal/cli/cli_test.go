@@ -22,8 +22,10 @@ import (
 
 	"crossverify/internal/gate"
 	"crossverify/internal/hook"
+	"crossverify/internal/persistence"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -118,7 +120,7 @@ func TestCLIDoctorTrustAndAuditReverifyFlow(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("audit failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
-	var auditResp types.AuditResponse
+	var auditResp transport.AuditResponse
 	if err := json.Unmarshal(out.Bytes(), &auditResp); err != nil {
 		t.Fatalf("parse audit JSON %q: %v", out.String(), err)
 	}
@@ -200,7 +202,7 @@ func TestCLICodeDeliveryNeedsHostEvidenceAndReverifyHostCmdJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("audit failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
-	var r1 types.AuditResponse
+	var r1 transport.AuditResponse
 	if err := json.Unmarshal(out.Bytes(), &r1); err != nil || r1.Verdict != types.VerdictNeedsHostEvidence {
 		t.Fatalf("Round 1 want NEEDS_HOST_EVIDENCE, got resp=%+v err=%v", r1, err)
 	}
@@ -226,7 +228,7 @@ func TestCLICodeDeliveryNeedsHostEvidenceAndReverifyHostCmdJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("reverify failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
-	var r2 types.AuditResponse
+	var r2 transport.AuditResponse
 	if err := json.Unmarshal(out.Bytes(), &r2); err != nil || r2.Verdict != types.VerdictPass {
 		t.Fatalf("F-019: CLI reverify with --host-cmd-json want PASS, got resp=%+v err=%v", r2, err)
 	}
@@ -294,7 +296,7 @@ func TestCLIArtifactFlagPreservesBoundaryWhitespace(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("audit failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
-	var r1 types.AuditResponse
+	var r1 transport.AuditResponse
 	if err := json.Unmarshal(out.Bytes(), &r1); err != nil || r1.Verdict != types.VerdictFail {
 		t.Fatalf("F-008: CLI --artifact \" spec.md\" must FAIL when reviewer only reads \"spec.md\", got resp=%+v err=%v", r1, err)
 	}
@@ -307,7 +309,7 @@ func TestCLIArtifactFlagPreservesBoundaryWhitespace(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("reverify failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
-	var r2 types.AuditResponse
+	var r2 transport.AuditResponse
 	if err := json.Unmarshal(out.Bytes(), &r2); err != nil || r2.Verdict != types.VerdictPass {
 		t.Fatalf("F-008: CLI reverify --artifact \" spec.md\" should PASS once \" spec.md\" is inspected, got resp=%+v err=%v", r2, err)
 	}
@@ -373,7 +375,7 @@ func TestCLIArtifactFlagPreservesBoundaryWhitespace(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("F-015 audit failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
-	var cr1 types.AuditResponse
+	var cr1 transport.AuditResponse
 	if err := json.Unmarshal(out.Bytes(), &cr1); err != nil || cr1.Verdict != types.VerdictFail {
 		t.Fatalf("F-015: audit --artifact \"a,b.md\" must FAIL when only decoys read, got resp=%+v err=%v", cr1, err)
 	}
@@ -385,7 +387,7 @@ func TestCLIArtifactFlagPreservesBoundaryWhitespace(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("F-015 reverify failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
-	var cr2 types.AuditResponse
+	var cr2 transport.AuditResponse
 	if err := json.Unmarshal(out.Bytes(), &cr2); err != nil || cr2.Verdict != types.VerdictPass {
 		t.Fatalf("F-015: reverify --artifact \"a,b.md\" must preserve literal comma path and PASS when only \"a,b.md\" is read, got resp=%+v err=%v", cr2, err)
 	}
@@ -415,7 +417,7 @@ func TestCLIApproveRequiresTTYAndUnlocksWorkspace(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	const auditID = "aud_human_cli_test"
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:       auditID,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
@@ -429,7 +431,7 @@ func TestCLIApproveRequiresTTYAndUnlocksWorkspace(t *testing.T) {
 			},
 		},
 		UpdatedAt: time.Now().UTC(),
-		Reviewers: map[string]*types.ReviewerState{},
+		Reviewers: map[string]*persistence.ReviewerState{},
 	}); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
@@ -473,7 +475,7 @@ func TestCLIApproveRequiresTTYAndUnlocksWorkspace(t *testing.T) {
 		len(loaded.HumanApproval.AcknowledgedIDs) != 1 || loaded.HumanApproval.AcknowledgedIDs[0] != "F-011" {
 		t.Fatalf("unexpected HumanApproval metadata: %+v", loaded.HumanApproval)
 	}
-	if loaded.SchemaVersion != types.CurrentSessionSchemaVersion || loaded.MigratedFromLegacy {
+	if loaded.SchemaVersion != persistence.CurrentSessionSchemaVersion || loaded.MigratedFromLegacy {
 		t.Fatalf("approve must promote to native v2 schema, got schema=%d migrated=%v", loaded.SchemaVersion, loaded.MigratedFromLegacy)
 	}
 	if loaded.HumanApproval.Binding == nil || loaded.HumanApproval.Binding.PolicyVersion != gate.CurrentPolicyVersion {
@@ -546,7 +548,7 @@ func TestCLIApproveConcurrencyGitUnavailableAndDoctorEligibility(t *testing.T) {
 
 	t0 := time.Now().UTC().Truncate(time.Second)
 	const concID = "aud_approve_concurrent"
-	_ = store.Save(&types.Session{
+	_ = store.Save(&persistence.Session{
 		AuditID:       concID,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
@@ -554,7 +556,7 @@ func TestCLIApproveConcurrencyGitUnavailableAndDoctorEligibility(t *testing.T) {
 		TotalRounds:   1,
 		LatestVerdict: types.VerdictEscalate,
 		UpdatedAt:     t0,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	})
 
 	mutatingReader := &hookBeforeReadReader{
@@ -579,14 +581,14 @@ func TestCLIApproveConcurrencyGitUnavailableAndDoctorEligibility(t *testing.T) {
 	// 2. F-008: Non-Git workspace MUST fail approve with non-zero exit (never print fake "Approved")!
 	nonGitDir := t.TempDir()
 	const nonGitID = "aud_approve_nongit"
-	_ = store.Save(&types.Session{
+	_ = store.Save(&persistence.Session{
 		AuditID:       nonGitID,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: nonGitDir,
 		LatestVerdict: types.VerdictEscalate,
 		UpdatedAt:     t0,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	})
 	out.Reset()
 	errOut.Reset()
@@ -678,18 +680,18 @@ func TestCLIApprovePrefersCanonicalWorkspacePathOverRelativeRequest(t *testing.T
 		t.Fatalf("NewStore: %v", err)
 	}
 	const auditID = "aud_approve_canonical_ws"
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:       auditID,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repoA,
-		Request: types.StartAuditRequest{
+		Request: persistence.PersistedAuditSpec{
 			WorkspacePath: ".",
 			AuditType:     types.AuditCodeDelivery,
 		},
 		LatestVerdict: types.VerdictEscalate,
 		UpdatedAt:     time.Now().UTC(),
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}); err != nil {
 		t.Fatalf("store.Save: %v", err)
 	}
@@ -750,9 +752,9 @@ func TestCLIApproveIncludesRegressedFindingsInAckAndPrompt(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	const auditID = "aud_approve_regressed"
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:       auditID,
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
 		WorkspacePath: repo,
@@ -764,7 +766,7 @@ func TestCLIApproveIncludesRegressedFindingsInAckAndPrompt(t *testing.T) {
 				{ID: "F-FIXED", Severity: types.SeverityMedium, Status: types.StatusFixed, Summary: "fixed issue"},
 			},
 		},
-		Reviewers: map[string]*types.ReviewerState{
+		Reviewers: map[string]*persistence.ReviewerState{
 			"r1": {
 				LatestResult: &types.RoundResult{
 					Verdict: types.VerdictFail,

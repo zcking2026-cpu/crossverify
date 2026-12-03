@@ -12,6 +12,7 @@ import (
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
 	"crossverify/internal/pathutil"
+	"crossverify/internal/persistence"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
@@ -82,7 +83,7 @@ func newRoundDispatcher(
 
 func (d *roundDispatcher) prepareReviewerOutcome(
 	r modelExecResult,
-	prevSt *types.ReviewerState,
+	prevSt *persistence.ReviewerState,
 	auditType types.AuditType,
 	maxRounds, nextSubstantive int,
 	workspaceRoot string,
@@ -532,11 +533,11 @@ func (d *roundDispatcher) validatePostRoundPreCommit(
 }
 
 func (d *roundDispatcher) LaunchRound(
-	sess *types.Session,
+	sess *persistence.Session,
 	sb *sandbox.Sandbox,
 	aliasesToRun []string,
 	sysPrompt string,
-	userPromptFor func(alias string, st *types.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string,
+	userPromptFor func(alias string, st *persistence.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string,
 	hostOutputs []types.HostCommandOutput,
 	inlineRev *types.InlineArtifactRev,
 	commitInlineRev bool,
@@ -586,7 +587,7 @@ func (d *roundDispatcher) LaunchRound(
 	reviewerOrder := append([]string{}, sess.ReviewerOrder...)
 	maxRounds := sess.MaxRounds
 	substantiveRound := sess.SubstantiveRound
-	reviewersSnap := make(map[string]*types.ReviewerState, len(aliasesToRun))
+	reviewersSnap := make(map[string]*persistence.ReviewerState, len(aliasesToRun))
 	for _, alias := range aliasesToRun {
 		reviewersSnap[alias] = sess.Reviewers[alias]
 	}
@@ -773,7 +774,7 @@ func (d *roundDispatcher) LaunchRound(
 		unlock := d.locks.Lock(auditID)
 		defer unlock()
 
-		_, txErr := d.store.UpdateTx(auditID, func(persisted *types.Session, tx *session.StoreTx) error {
+		_, txErr := d.store.UpdateTx(auditID, func(persisted *persistence.Session, tx *session.StoreTx) error {
 			if hasAttemptRecord(persisted, opts.attemptID) || persisted.ActiveAttempt == nil || persisted.ActiveAttempt.AttemptID != opts.attemptID {
 				if !backfillLateWorker(persisted, results, roundTel, opts.attemptID, now) {
 					return errTxNoChange
@@ -1010,7 +1011,7 @@ func (d *roundDispatcher) LaunchRound(
 
 			finalizeAttempt(persisted, opts.attemptID, opts.attemptStart, now, string(types.JobCompleted), persisted.TotalRounds, "", roundTel)
 			telCopy := roundTel
-			persisted.History = append(persisted.History, types.RoundHistoryEntry{
+			persisted.History = append(persisted.History, persistence.RoundHistoryEntry{
 				RoundNumber:      persisted.TotalRounds,
 				SubstantiveRound: persisted.SubstantiveRound,
 				TriageOnly:       opts.triageOnly,

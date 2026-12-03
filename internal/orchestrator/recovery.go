@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/session"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
@@ -90,7 +92,7 @@ func rollbackRejectedSnapshot(res *types.RoundResult, verdict *types.Verdict, pr
 	return consumedFlip
 }
 
-func matchesFailedSave(fs failedSaveState, hasFS bool, sess *types.Session) bool {
+func matchesFailedSave(fs failedSaveState, hasFS bool, sess *persistence.Session) bool {
 	if !hasFS || fs.err == nil || sess == nil {
 		return false
 	}
@@ -100,12 +102,12 @@ func matchesFailedSave(fs failedSaveState, hasFS bool, sess *types.Session) bool
 	return fs.attemptID == "" || (sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == fs.attemptID)
 }
 
-func (rc *recoveryCoordinator) FinalizeInterruptedAudit(auditID string) (*types.Session, error) {
+func (rc *recoveryCoordinator) FinalizeInterruptedAudit(auditID string) (*persistence.Session, error) {
 	unlock := rc.locks.Lock(auditID)
 	defer unlock()
 
-	var snapshot *types.Session
-	updated, err := rc.store.UpdateTx(auditID, func(fresh *types.Session, _ *session.StoreTx) error {
+	var snapshot *persistence.Session
+	updated, err := rc.store.UpdateTx(auditID, func(fresh *persistence.Session, _ *session.StoreTx) error {
 		if fresh.Status == types.JobInterrupted && fresh.ActiveAttempt != nil {
 			now := time.Now().UTC()
 			finalizeAttempt(fresh, fresh.ActiveAttempt.AttemptID, fresh.ActiveAttempt.StartedAt, now, string(types.JobInterrupted), 0, fresh.LastError, types.RoundTelemetry{
@@ -126,7 +128,7 @@ func (rc *recoveryCoordinator) FinalizeInterruptedAudit(auditID string) (*types.
 	return updated, nil
 }
 
-func (rc *recoveryCoordinator) Cancel(auditID string) (*types.AuditResponse, error) {
+func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse, error) {
 	if strings.TrimSpace(auditID) == "" {
 		return nil, errors.New("audit_id is required")
 	}
@@ -182,10 +184,10 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*types.AuditResponse, err
 	curActive, activeOk := rc.jobs.GetActive(auditID)
 	nowLocalRunning := activeOk && curActive != nil
 
-	var snapshot *types.Session
+	var snapshot *persistence.Session
 	var finalized bool
 	var finalizedAttemptID string
-	updated, txErr := rc.store.UpdateTx(auditID, func(sess *types.Session, tx *session.StoreTx) error {
+	updated, txErr := rc.store.UpdateTx(auditID, func(sess *persistence.Session, tx *session.StoreTx) error {
 		shouldFinalize := false
 		if running && job != nil {
 			// Unclaimed local placeholder affects only local prep; claimed local attempts may finalize
@@ -249,7 +251,7 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*types.AuditResponse, err
 // and merging any newly failed verifier commands without erasing newer failures. If a late failure
 // lands on an already-completed PASS session, it invalidates automated PASS authorization so the
 // replacement cannot remain authorizing over an uncleared failed verifier command.
-func backfillLateWorker(persisted *types.Session, results []modelExecResult, roundTel types.RoundTelemetry, attemptID string, now time.Time) bool {
+func backfillLateWorker(persisted *persistence.Session, results []modelExecResult, roundTel types.RoundTelemetry, attemptID string, now time.Time) bool {
 	updatedLate := false
 	for i := range persisted.AttemptLog {
 		rec := &persisted.AttemptLog[i]
@@ -313,7 +315,7 @@ func backfillLateWorker(persisted *types.Session, results []modelExecResult, rou
 	return updatedLate
 }
 
-func syncLegacyVerifiedFieldsOnPassRevocation(persisted *types.Session) {
+func syncLegacyVerifiedFieldsOnPassRevocation(persisted *persistence.Session) {
 	if persisted == nil {
 		return
 	}

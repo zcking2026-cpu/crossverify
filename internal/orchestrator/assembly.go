@@ -2,12 +2,95 @@ package orchestrator
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"crossverify/internal/gate"
+	"crossverify/internal/persistence"
+	"crossverify/internal/prompts"
+	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
+
+func startRequestToPersistedSpec(req transport.StartAuditRequest) persistence.PersistedAuditSpec {
+	var waitCopy *int
+	if req.WaitSeconds != nil {
+		w := *req.WaitSeconds
+		waitCopy = &w
+	}
+	return persistence.PersistedAuditSpec{
+		WorkspacePath:      req.WorkspacePath,
+		Objective:          req.Objective,
+		AuditType:          req.AuditType,
+		DeliveryMode:       req.DeliveryMode,
+		ArtifactPaths:      slices.Clone(req.ArtifactPaths),
+		ArtifactText:       req.ArtifactText,
+		PlanPath:           req.PlanPath,
+		PlanText:           req.PlanText,
+		DiffBase:           req.DiffBase,
+		FocusPaths:         slices.Clone(req.FocusPaths),
+		Options:            slices.Clone(req.Options),
+		HostCommandOutputs: slices.Clone(req.HostCommandOutputs),
+		Models:             slices.Clone(req.Models),
+		ReviewerCount:      req.ReviewerCount,
+		TargetFamilies:     slices.Clone(req.TargetFamilies),
+		CallerFamily:       req.CallerFamily,
+		AllowSameFamily:    req.AllowSameFamily,
+		ReasoningEffort:    req.ReasoningEffort,
+		MaxTurns:           req.MaxTurns,
+		WaitSeconds:        waitCopy,
+	}
+}
+
+func persistedSpecToPromptInput(spec persistence.PersistedAuditSpec) prompts.InitialAuditInput {
+	return prompts.InitialAuditInput{
+		Objective:          spec.Objective,
+		AuditType:          spec.AuditType,
+		DeliveryMode:       spec.DeliveryMode,
+		ArtifactPaths:      spec.ArtifactPaths,
+		ArtifactText:       spec.ArtifactText,
+		PlanPath:           spec.PlanPath,
+		PlanText:           spec.PlanText,
+		DiffBase:           spec.DiffBase,
+		FocusPaths:         spec.FocusPaths,
+		Options:            spec.Options,
+		HostCommandOutputs: spec.HostCommandOutputs,
+	}
+}
+
+func reverifyRequestToPromptInput(req transport.ReverifyRequest) prompts.ReverifyInput {
+	return prompts.ReverifyInput{
+		AuthorResponse:     req.AuthorResponse,
+		ArtifactPaths:      req.ArtifactPaths,
+		Options:            req.Options,
+		HostCommandOutputs: req.HostCommandOutputs,
+		TriageOnly:         req.TriageOnly,
+	}
+}
+
+func approvalToSummary(ha *persistence.HumanApproval) *transport.ApprovalSummary {
+	if ha == nil {
+		return nil
+	}
+	var bindingCopy *types.PassBinding
+	if ha.Binding != nil {
+		b := *ha.Binding
+		b.FileHashes = maps.Clone(b.FileHashes)
+		b.StagedFileHashes = maps.Clone(b.StagedFileHashes)
+		b.DeletedFiles = slices.Clone(b.DeletedFiles)
+		bindingCopy = &b
+	}
+	return &transport.ApprovalSummary{
+		ApprovedAt:      ha.ApprovedAt,
+		Reason:          ha.Reason,
+		AcknowledgedIDs: slices.Clone(ha.AcknowledgedIDs),
+		ApprovedByTTY:   ha.ApprovedByTTY,
+		OriginalVerdict: ha.OriginalVerdict,
+		Binding:         bindingCopy,
+	}
+}
 
 func isUnresolvedFindingStatus(st types.FindingStatus) bool {
 	return st == types.StatusOpen || st == types.StatusDisputed || st == types.StatusRegressed
@@ -121,7 +204,7 @@ func summarizeUnresolvedBlockers(report *types.RoundResult, multi *types.Synthes
 	return blockingCount, rawGroups
 }
 
-func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSummary {
+func buildCompactAuditSummary(resp *transport.AuditResponse) *transport.CompactAuditSummary {
 	if resp == nil {
 		return nil
 	}
@@ -213,7 +296,7 @@ func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSumm
 		_, fixGroups = summarizeUnresolvedBlockers(resp.Report, resp.MultiModelReport, resp.Reviewers)
 	}
 
-	return &types.CompactAuditSummary{
+	return &transport.CompactAuditSummary{
 		Summary:                   summary,
 		SeverityCounts:            counts,
 		BlockingSummaries:         blockers,
@@ -226,8 +309,8 @@ func buildCompactAuditSummary(resp *types.AuditResponse) *types.CompactAuditSumm
 	}
 }
 
-func buildAuditResponse(sess *types.Session) *types.AuditResponse {
-	resp := &types.AuditResponse{
+func buildAuditResponse(sess *persistence.Session) *transport.AuditResponse {
+	resp := &transport.AuditResponse{
 		AuditID:          sess.AuditID,
 		Status:           sess.Status,
 		AuditType:        sess.AuditType,
@@ -241,7 +324,7 @@ func buildAuditResponse(sess *types.Session) *types.AuditResponse {
 		Verdict:          sess.LatestVerdict,
 		Report:           sess.LatestSingle,
 		MultiModelReport: sess.LatestReport,
-		HumanApproval:    sess.HumanApproval,
+		HumanApproval:    approvalToSummary(sess.HumanApproval),
 		LatestTelemetry:  sess.LatestTelemetry,
 		Warnings:         sess.Warnings,
 		Error:            sess.LastError,
@@ -283,7 +366,7 @@ func buildAuditResponse(sess *types.Session) *types.AuditResponse {
 
 // synthesizeRoundResults aggregates single- or multi-model outcomes onto persisted.
 // Returns (singleFailedErr, true) when a single-reviewer audit failed at the provider level.
-func synthesizeRoundResults(persisted *types.Session, failedModels map[string]string, workspaceRoot string, triageOnly, anyConsumesRound bool) (string, bool) {
+func synthesizeRoundResults(persisted *persistence.Session, failedModels map[string]string, workspaceRoot string, triageOnly, anyConsumesRound bool) (string, bool) {
 	if len(persisted.ReviewerOrder) == 1 {
 		onlyAlias := persisted.ReviewerOrder[0]
 		if errMsg, failed := failedModels[onlyAlias]; failed {
@@ -327,7 +410,7 @@ func synthesizeRoundResults(persisted *types.Session, failedModels map[string]st
 	return "", false
 }
 
-func computeAggregatePassDigest(persisted *types.Session) string {
+func computeAggregatePassDigest(persisted *persistence.Session) string {
 	if persisted == nil || len(persisted.ReviewerOrder) == 0 {
 		return ""
 	}

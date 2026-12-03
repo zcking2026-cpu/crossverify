@@ -3,6 +3,7 @@ package session
 import (
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -17,7 +18,7 @@ type PassAuthCandidate struct {
 	LatestVerdict          types.Verdict
 	UpdatedAt              time.Time
 	PassBinding            *types.PassBinding
-	HumanApproval          *types.HumanApproval
+	HumanApproval          *persistence.HumanApproval
 	MigratedFromLegacy     bool
 	VerifiedGitUnavailable bool
 }

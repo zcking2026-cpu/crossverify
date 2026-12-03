@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -23,12 +24,12 @@ func TestStoreUpdateTxSerializesConcurrentGoroutinesAndMarkerOps(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	initSess := &types.Session{
+	initSess := &persistence.Session{
 		AuditID:       "aud_tx_conc",
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}
 	if err := store.Save(initSess); err != nil {
 		t.Fatalf("Save initial: %v", err)
@@ -42,7 +43,7 @@ func TestStoreUpdateTxSerializesConcurrentGoroutinesAndMarkerOps(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			attemptID := fmt.Sprintf("att_%d", id)
-			_, err := store.UpdateTx("aud_tx_conc", func(s *types.Session, tx *StoreTx) error {
+			_, err := store.UpdateTx("aud_tx_conc", func(s *persistence.Session, tx *StoreTx) error {
 				s.TotalRounds++
 				if err := tx.WriteCancelMarker(attemptID); err != nil {
 					return fmt.Errorf("tx.WriteCancelMarker: %w", err)
@@ -101,7 +102,7 @@ func TestCrossProcessWorkerHelper(t *testing.T) {
 		t.Fatalf("worker NewStore: %v", err)
 	}
 	for i := 0; i < iters; i++ {
-		if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+		if _, err := store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 			s.TotalRounds++
 			return nil
 		}); err != nil {
@@ -117,12 +118,12 @@ func TestStoreCrossProcessUpdateAndLoadNoENOENT(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	auditID := "aud_xproc"
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:       auditID,
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}); err != nil {
 		t.Fatalf("Save initial: %v", err)
 	}
@@ -207,12 +208,12 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	}
 
 	auditID := "aud_tx_rollback"
-	if err := store.Save(&types.Session{
+	if err := store.Save(&persistence.Session{
 		AuditID:       auditID,
-		SchemaVersion: types.CurrentSessionSchemaVersion,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
 		Status:        types.JobCompleted,
 		AuditType:     types.AuditCodeDelivery,
-		Reviewers:     map[string]*types.ReviewerState{},
+		Reviewers:     map[string]*persistence.ReviewerState{},
 	}); err != nil {
 		t.Fatalf("Save initial: %v", err)
 	}
@@ -228,7 +229,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	}
 
 	// (a1) Callback error after tx.ClearCancelMarker must leave prior on-disk marker untouched.
-	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	_, err = store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		if err := tx.ClearCancelMarker(); err != nil {
 			return err
 		}
@@ -246,7 +247,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	}
 
 	// (a2) Callback error after tx.WriteCancelMarker must leave prior on-disk marker untouched.
-	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	_, err = store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		if err := tx.WriteCancelMarker("att_new"); err != nil {
 			return err
 		}
@@ -264,7 +265,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	}
 
 	// (b1) AuditID mismatch before saveLocked must leave prior on-disk marker untouched.
-	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	_, err = store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		s.AuditID = "aud_tampered"
 		return tx.ClearCancelMarker()
 	})
@@ -277,7 +278,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	}
 
 	// (b2) Failed saveLocked (invalid SchemaVersion) must leave prior on-disk marker untouched.
-	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	_, err = store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		s.SchemaVersion = 999
 		return tx.WriteCancelMarker("att_save_fail")
 	})
@@ -290,7 +291,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	}
 
 	// (c) Successful UpdateTx commits buffered write, then subsequent successful UpdateTx commits buffered clear.
-	if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	if _, err := store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		s.TotalRounds++
 		return tx.WriteCancelMarker("att_committed")
 	}); err != nil {
@@ -299,7 +300,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	if !store.IsCancelRequestedForAttempt(auditID, "att_committed") || store.IsCancelRequestedForAttempt(auditID, "att_prior") {
 		t.Fatalf("committed cancel marker not applied to disk")
 	}
-	if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	if _, err := store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		return tx.ClearCancelMarker()
 	}); err != nil {
 		t.Fatalf("successful UpdateTx clear failed: %v", err)
@@ -309,7 +310,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 	}
 
 	// (d) When no cancel marker exists beforehand, callback abort after tx.WriteCancelMarker must not create one.
-	_, err = store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	_, err = store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		if err := tx.WriteCancelMarker("att_never_created"); err != nil {
 			return err
 		}
@@ -341,7 +342,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 		t.Fatalf("ReadFile preTx session: %v", err)
 	}
 
-	if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	if _, err := store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		s.TotalRounds = 99
 		return tx.WriteCancelMarker("att_marker_write_fail")
 	}); err == nil {
@@ -362,7 +363,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 		t.Fatalf("marker path blocker unexpectedly modified: %v", err)
 	}
 
-	if _, err := store.UpdateTx(auditID, func(s *types.Session, tx *StoreTx) error {
+	if _, err := store.UpdateTx(auditID, func(s *persistence.Session, tx *StoreTx) error {
 		s.TotalRounds = 77
 		return tx.ClearCancelMarker()
 	}); err == nil {
@@ -383,7 +384,6 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 		t.Fatalf("marker path blocker unexpectedly modified on clear failure: %v", err)
 	}
 }
-
 
 func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 	if got := (&Store{}).ActiveLockCount(); got != 0 {
@@ -411,12 +411,12 @@ func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 			defer wg.Done()
 			for a := 0; a < auditsPerWorker; a++ {
 				id := fmt.Sprintf("aud_evict_%02d_%02d", workerID, a)
-				if err := store.Save(&types.Session{
+				if err := store.Save(&persistence.Session{
 					AuditID:       id,
-					SchemaVersion: types.CurrentSessionSchemaVersion,
+					SchemaVersion: persistence.CurrentSessionSchemaVersion,
 					Status:        types.JobCompleted,
 					AuditType:     types.AuditCodeDelivery,
-					Reviewers:     map[string]*types.ReviewerState{},
+					Reviewers:     map[string]*persistence.ReviewerState{},
 				}); err != nil {
 					errs <- fmt.Errorf("Save(%s): %w", id, err)
 					return
@@ -425,14 +425,14 @@ func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 					errs <- fmt.Errorf("Load(%s): %w", id, err)
 					return
 				}
-				if _, err := store.Update(id, func(s *types.Session) error {
+				if _, err := store.Update(id, func(s *persistence.Session) error {
 					s.TotalRounds++
 					return nil
 				}); err != nil {
 					errs <- fmt.Errorf("Update(%s): %w", id, err)
 					return
 				}
-				if _, err := store.UpdateTx(id, func(s *types.Session, tx *StoreTx) error {
+				if _, err := store.UpdateTx(id, func(s *persistence.Session, tx *StoreTx) error {
 					return tx.WriteCancelMarker("att_1")
 				}); err != nil {
 					errs <- fmt.Errorf("UpdateTx write marker(%s): %w", id, err)
@@ -442,7 +442,7 @@ func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 					errs <- fmt.Errorf("IsCancelRequestedForAttempt(%s) = false, want true", id)
 					return
 				}
-				if _, err := store.UpdateTx(id, func(s *types.Session, tx *StoreTx) error {
+				if _, err := store.UpdateTx(id, func(s *persistence.Session, tx *StoreTx) error {
 					return errAbort
 				}); !errors.Is(err, errAbort) {
 					errs <- fmt.Errorf("UpdateTx abort(%s): got %v, want errAbort", id, err)
@@ -478,9 +478,9 @@ func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 	}
 
 	// Invalid ID operations must fail without leaving lock entries behind.
-	_ = store.Save(&types.Session{AuditID: "../bad"})
+	_ = store.Save(&persistence.Session{AuditID: "../bad"})
 	_, _ = store.Load("../bad")
-	_, _ = store.UpdateTx("../bad", func(s *types.Session, tx *StoreTx) error { return nil })
+	_, _ = store.UpdateTx("../bad", func(s *persistence.Session, tx *StoreTx) error { return nil })
 
 	// HumanOverride store operations share withAuditLock and must also evict keys cleanly.
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
@@ -492,7 +492,7 @@ func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
 	}
-	rawTok, err := store.CreateHumanOverride(&types.HumanOverride{
+	rawTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		WorkspacePath:       "/tmp/ws",
 		GitDir:              "/tmp/ws/.git",
 		Action:              "commit",
@@ -580,8 +580,8 @@ func TestPhase3HumanOverrideConcurrencyStress(t *testing.T) {
 	// 2. Concurrent CreateHumanOverride + VerifyHumanOverrideToken + RevokeHumanOverride + RotateHumanOverrideAuth.
 	commitHash := strings.Repeat("a", 40)
 	treeHash := strings.Repeat("b", 40)
-	newCommitRec := func(fp string) *types.HumanOverride {
-		return &types.HumanOverride{
+	newCommitRec := func(fp string) *persistence.HumanOverride {
+		return &persistence.HumanOverride{
 			WorkspacePath:       "/tmp/ws",
 			GitDir:              "/tmp/ws/.git",
 			Action:              "commit",
