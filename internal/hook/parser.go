@@ -707,8 +707,8 @@ func parseCommandRecursive(cmdLine string, st *parseChainState) ParseResult {
 				subSt := cur.cloneFrame()
 				subSt.dynGitErr = ""
 				subSt.dialect = subDialect
-				if cur.dialect == DialectPowerShell && t.isParenExpr &&
-					!(idx == 1 && !toks[0].quoted && strings.HasSuffix(toks[0].val, "()") && len(toks[0].val) > 2) {
+				if cur.dialect == DialectPowerShell &&
+					!(t.isParenExpr && idx == 1 && !toks[0].quoted && strings.HasSuffix(toks[0].val, "()") && len(toks[0].val) > 2) {
 					subSt.autoCompat = false
 				}
 				subSt.substDepth = cur.substDepth + 1
