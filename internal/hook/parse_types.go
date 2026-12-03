@@ -267,20 +267,140 @@ func containsWordFolded(haystack, word string, allowDashPrefix bool) bool {
 	}
 }
 
-func cloneBranchHints(src map[string]branchHintState) map[string]branchHintState {
-	dst := make(map[string]branchHintState, len(src))
+func cloneMap[K comparable, V any](src map[K]V) map[K]V {
+	dst := make(map[K]V, len(src))
 	for k, v := range src {
 		dst[k] = v
 	}
 	return dst
 }
 
+func cloneBranchHints(src map[string]branchHintState) map[string]branchHintState {
+	return cloneMap(src)
+}
+
 func cloneBoolMap(src map[string]bool) map[string]bool {
-	dst := make(map[string]bool, len(src))
-	for k, v := range src {
-		dst[k] = v
+	return cloneMap(src)
+}
+
+type dirStackEntry struct {
+	dir     string
+	tainted bool
+}
+
+// parseChainState carries execution-chain context across recursive shell, wrapper,
+// and Git grammar evaluation. Value/map fields like env and dirStack are frame-local
+// (cloned on cloneFrame()), whereas branchHints, unknownBranchTainted, mutatedRepos,
+// unknownRepoMutated, and repoKeyCache stay shared across sequential segments and
+// command substitutions unless isolated explicitly via clone() or cloneBranchIsolated().
+type parseChainState struct {
+	curDir            string
+	indexFile         string
+	gitDir            string
+	workTree          string
+	env               map[string]trackedEnvValue
+	ignoreEnv         bool
+	dynGitErr         string
+	overrideToken     string
+	posixPhysicalCD   bool
+	unknownDirTainted bool
+	dynUnknownEnv     bool
+	cmdDelayedExp     bool
+	dirStack          []dirStackEntry
+	pipedInto         bool
+	inputRedir        bool
+	prevSep           string
+	fromXargs         bool
+
+	dialect    ShellDialect
+	autoCompat bool
+	depth      int
+	substDepth int
+
+	branchHints          map[string]branchHintState
+	unknownBranchTainted *bool
+	mutatedRepos         map[string]bool
+	unknownRepoMutated   *bool
+	repoKeyCache         map[string]string
+	repoKeyResolver      func(dir string, opts GitTargetOptions) (string, string)
+
+	onBranchSwitch func(repoKey string, repoOK bool)
+	onRepoMutate   func()
+	onEnvMutate    func()
+}
+
+func (s *parseChainState) ensureTrackedInit() {
+	if s.branchHints == nil {
+		s.branchHints = map[string]branchHintState{}
 	}
-	return dst
+	if s.unknownBranchTainted == nil {
+		var tmp bool
+		s.unknownBranchTainted = &tmp
+	}
+	if s.mutatedRepos == nil {
+		s.mutatedRepos = map[string]bool{}
+	}
+	if s.unknownRepoMutated == nil {
+		var tmp bool
+		s.unknownRepoMutated = &tmp
+	}
+	if s.repoKeyCache == nil {
+		s.repoKeyCache = map[string]string{}
+	}
+}
+
+// cloneFrame returns a copy with isolated per-frame env and dirStack while keeping
+// shared references to chain-wide branchHints, mutatedRepos, and repoKeyCache.
+func (s *parseChainState) cloneFrame() *parseChainState {
+	if s == nil {
+		cp := &parseChainState{}
+		cp.ensureTrackedInit()
+		return cp
+	}
+	cp := *s
+	cp.env = cloneMap(s.env)
+	if len(s.dirStack) > 0 {
+		cp.dirStack = append([]dirStackEntry(nil), s.dirStack...)
+	} else {
+		cp.dirStack = nil
+	}
+	return &cp
+}
+
+// cloneBranchIsolated isolates branch-hint tracking for conditional/scriptblock branches
+// while keeping mutatedRepos shared so sequential ref mutations stay observable.
+func (s *parseChainState) cloneBranchIsolated() *parseChainState {
+	if s == nil {
+		cp := &parseChainState{}
+		cp.ensureTrackedInit()
+		return cp
+	}
+	cp := s.cloneFrame()
+	cp.branchHints = cloneBranchHints(s.branchHints)
+	var unkBranch bool
+	if s.unknownBranchTainted != nil {
+		unkBranch = *s.unknownBranchTainted
+	}
+	cp.unknownBranchTainted = &unkBranch
+	return cp
+}
+
+// clone returns a fully isolated branch/subshell/wrapper state copy, cloning
+// branchHints, unknownBranchTainted, mutatedRepos, unknownRepoMutated, env, and dirStack.
+func (s *parseChainState) clone() *parseChainState {
+	if s == nil {
+		cp := &parseChainState{}
+		cp.ensureTrackedInit()
+		return cp
+	}
+	cp := s.cloneBranchIsolated()
+	cp.mutatedRepos = cloneBoolMap(s.mutatedRepos)
+	var unkMutated bool
+	if s.unknownRepoMutated != nil {
+		unkMutated = *s.unknownRepoMutated
+	}
+	cp.unknownRepoMutated = &unkMutated
+	return cp
 }
 
 func mapsEqual[K comparable, V comparable](a, b map[K]V) bool {

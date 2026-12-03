@@ -370,13 +370,17 @@ func FuzzParseGitCommand(f *testing.F) {
 		if code == DenialNone && len(toks) > 0 {
 			unkBranch := false
 			unkMut := false
-			res := evaluateGitInvocation(
-				toks, 1, "/repo", "", "", "",
-				map[string]branchHintState{}, &unkBranch,
-				map[string]bool{}, &unkMut,
-				map[string]string{}, fuzzRepoKeyResolver, nil, false, "",
-				DialectPOSIX, true, "", false, false, false, "", nil, nil,
-			)
+			res := evaluateGitInvocation(toks, 1, &parseChainState{
+				curDir:               "/repo",
+				branchHints:          map[string]branchHintState{},
+				unknownBranchTainted: &unkBranch,
+				mutatedRepos:         map[string]bool{},
+				unknownRepoMutated:   &unkMut,
+				repoKeyCache:         map[string]string{},
+				repoKeyResolver:      fuzzRepoKeyResolver,
+				dialect:              DialectPOSIX,
+				autoCompat:           true,
+			})
 			assertValidParseResult(t, res)
 		}
 		fields := strings.Fields(gitArgs)
