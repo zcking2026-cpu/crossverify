@@ -60,10 +60,14 @@ func MigrateSessionRaw(raw []byte) (sess *types.Session, migrated bool, err erro
 			// only attribute to PassBinding when History proves PASS happened after approval.
 			// HumanApproval.Binding migration strictly requires LatestVerdict != VerdictPass.
 			if lastPass, ok := latestPassHistory(s.History); ok && lastPass.CompletedAt.After(s.HumanApproval.ApprovedAt) {
-				s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)
+				s.PassBinding = synthesizeLegacyBinding(&s, lastPass.CompletedAt)
 			}
 		case s.LatestVerdict == types.VerdictPass:
-			s.PassBinding = synthesizeLegacyBinding(&s, s.UpdatedAt)
+			boundAt := s.UpdatedAt
+			if lastPass, ok := latestPassHistory(s.History); ok && !lastPass.CompletedAt.IsZero() {
+				boundAt = lastPass.CompletedAt
+			}
+			s.PassBinding = synthesizeLegacyBinding(&s, boundAt)
 		case hasTTYApproval && !hasPassAfter(s.History, s.HumanApproval.ApprovedAt):
 			s.HumanApproval.Binding = synthesizeLegacyBinding(&s, s.HumanApproval.ApprovedAt)
 		}
@@ -107,7 +111,10 @@ func latestPassHistory(history []types.RoundHistoryEntry) (types.RoundHistoryEnt
 
 func hasPassAfter(history []types.RoundHistoryEntry, after time.Time) bool {
 	for _, entry := range history {
-		if entry.Verdict == types.VerdictPass && entry.CompletedAt.After(after) {
+		if entry.Verdict != types.VerdictPass {
+			continue
+		}
+		if entry.CompletedAt.IsZero() || entry.CompletedAt.After(after) {
 			return true
 		}
 	}

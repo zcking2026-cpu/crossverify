@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -719,6 +720,83 @@ func TestCLIApprovePrefersCanonicalWorkspacePathOverRelativeRequest(t *testing.T
 	}
 	if ok, _ := hook.CheckWorkspacePass(sessDir, repoB, time.Now().UTC()); ok {
 		t.Fatalf("expected CheckWorkspacePass(repoB) == false")
+	}
+}
+
+func TestCLIApproveIncludesRegressedFindingsInAckAndPrompt(t *testing.T) {
+	prevHook := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevHook })
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "t@e.com")
+	runGit("config", "user.name", "T")
+	_ = os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o600)
+	runGit("add", "app.go")
+	runGit("commit", "-m", "init")
+
+	sessDir := t.TempDir()
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	const auditID = "aud_approve_regressed"
+	if err := store.Save(&types.Session{
+		AuditID:       auditID,
+		SchemaVersion: types.CurrentSessionSchemaVersion,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: repo,
+		LatestVerdict: types.VerdictFail,
+		LatestSingle: &types.RoundResult{
+			Verdict: types.VerdictFail,
+			Findings: []types.Finding{
+				{ID: "F-OPEN", Severity: types.SeverityHigh, Status: types.StatusOpen, Summary: "open issue"},
+				{ID: "F-FIXED", Severity: types.SeverityMedium, Status: types.StatusFixed, Summary: "fixed issue"},
+			},
+		},
+		Reviewers: map[string]*types.ReviewerState{
+			"r1": {
+				LatestResult: &types.RoundResult{
+					Verdict: types.VerdictFail,
+					Findings: []types.Finding{
+						{ID: "F-DISP", Severity: types.SeverityHigh, Status: types.StatusDisputed, Summary: "disputed issue"},
+						{ID: "F-REG", Severity: types.SeverityCritical, Status: types.StatusRegressed, Summary: "regressed issue"},
+						{ID: "F-WD", Severity: types.SeverityLow, Status: types.StatusWithdrawn, Summary: "withdrawn issue"},
+					},
+				},
+			},
+		},
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"approve", "--id", auditID, "--reason", "ack regressed"}, strings.NewReader("APPROVE\n"), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("approve failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	// TTY prompt must display Open Findings including F-DISP, F-OPEN, F-REG (sorted).
+	if !strings.Contains(out.String(), "Open Findings:    F-DISP, F-OPEN, F-REG") {
+		t.Fatalf("TTY prompt missing REGRESSED finding in Open Findings:\n%s", out.String())
+	}
+	loaded, err := store.Load(auditID)
+	if err != nil || loaded.HumanApproval == nil {
+		t.Fatalf("Load after approve: err=%v approval=%+v", err, loaded.HumanApproval)
+	}
+	wantAck := []string{"F-DISP", "F-OPEN", "F-REG"}
+	if !slices.Equal(loaded.HumanApproval.AcknowledgedIDs, wantAck) {
+		t.Fatalf("AcknowledgedIDs = %v, want %v", loaded.HumanApproval.AcknowledgedIDs, wantAck)
 	}
 }
 

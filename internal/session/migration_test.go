@@ -587,9 +587,10 @@ func TestMigrateLegacyPassAndHumanApprovalOrdering(t *testing.T) {
 	if sPassLater.HumanApproval.Binding != nil {
 		t.Fatalf("HA@T1 + PASS@T2 must leave HumanApproval.Binding == nil, got %+v", sPassLater.HumanApproval.Binding)
 	}
-	if sPassLater.PassBinding == nil || !sPassLater.PassBinding.BoundAt.Equal(t3) ||
+	if sPassLater.PassBinding == nil || !sPassLater.PassBinding.BoundAt.Equal(t2) ||
 		sPassLater.PassBinding.PolicyVersion != LegacyPolicyVersion {
-		t.Fatalf("HA@T1 + PASS@T2 must synthesize PassBinding with BoundAt=UpdatedAt: %+v", sPassLater.PassBinding)
+		t.Fatalf("HA@T1 + PASS@T2 must synthesize PassBinding with BoundAt=lastPass.CompletedAt (%v), not UpdatedAt (%v): %+v",
+			t2, t3, sPassLater.PassBinding)
 	}
 
 	// (c) PASS + HumanApproval with empty History or equal timestamps -> both nil (fail-closed).
@@ -647,5 +648,114 @@ func TestMigratePreV2StripsForgedBindings(t *testing.T) {
 	}
 	if sess.HumanApproval == nil || sess.HumanApproval.Binding != nil {
 		t.Fatalf("forged pre-v2 human_approval.binding must be stripped, got %+v", sess.HumanApproval)
+	}
+}
+
+func TestMigrateLegacyHasPassAfterFailsClosedOnZeroCompletedAt(t *testing.T) {
+	approvedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	// 1. Single PASS history entry with missing (zero) CompletedAt -> hasPassAfter must fail closed (true)
+	//    so HumanApproval.Binding stays nil.
+	rawZeroPass, _ := json.Marshal(map[string]any{
+		"audit_id":                       "aud_zero_pass_ts",
+		"schema_version":                 1,
+		"status":                         "completed",
+		"audit_type":                     "code_delivery",
+		"latest_verdict":                 "FAIL",
+		"verified_head_sha":              "head_1",
+		"verified_file_hashes":           map[string]string{"main.go": "100644:cafe"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"human_approval": map[string]any{
+			"approved_at":      approvedAt.Format(time.RFC3339),
+			"reason":           "risk accepted",
+			"approved_by_tty":  true,
+			"original_verdict": "FAIL",
+		},
+		"history": []map[string]any{
+			{"round_number": 1, "verdict": "PASS"},
+			{"round_number": 2, "verdict": "FAIL", "completed_at": approvedAt.Add(-time.Minute).Format(time.RFC3339)},
+		},
+		"updated_at": approvedAt.Add(time.Minute).Format(time.RFC3339),
+	})
+	sessZero, migrated, err := MigrateSessionRaw(rawZeroPass)
+	if err != nil || !migrated {
+		t.Fatalf("MigrateSessionRaw zero pass ts failed: migrated=%v err=%v", migrated, err)
+	}
+	if sessZero.HumanApproval == nil || sessZero.HumanApproval.Binding != nil {
+		t.Fatalf("zero CompletedAt on VerdictPass history entry must fail closed and leave HumanApproval.Binding == nil, got %+v", sessZero.HumanApproval)
+	}
+
+	// 2. Earlier timestamped PASS plus another PASS entry with zero CompletedAt -> still ambiguous, fail closed.
+	rawMixedPass, _ := json.Marshal(map[string]any{
+		"audit_id":                       "aud_mixed_pass_ts",
+		"schema_version":                 1,
+		"status":                         "completed",
+		"audit_type":                     "code_delivery",
+		"latest_verdict":                 "ESCALATE",
+		"verified_head_sha":              "head_1",
+		"verified_file_hashes":           map[string]string{"main.go": "100644:cafe"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"human_approval": map[string]any{
+			"approved_at":      approvedAt.Format(time.RFC3339),
+			"reason":           "risk accepted",
+			"approved_by_tty":  true,
+			"original_verdict": "ESCALATE",
+		},
+		"history": []map[string]any{
+			{"round_number": 1, "verdict": "PASS", "completed_at": approvedAt.Add(-10 * time.Minute).Format(time.RFC3339)},
+			{"round_number": 2, "verdict": "PASS"},
+		},
+	})
+	sessMixed, _, err := MigrateSessionRaw(rawMixedPass)
+	if err != nil {
+		t.Fatalf("MigrateSessionRaw mixed pass ts failed: %v", err)
+	}
+	if sessMixed.HumanApproval == nil || sessMixed.HumanApproval.Binding != nil {
+		t.Fatalf("mixed VerdictPass history with zero CompletedAt must leave HumanApproval.Binding == nil, got %+v", sessMixed.HumanApproval)
+	}
+
+	// 3. Direct unit check on hasPassAfter helper.
+	if !hasPassAfter([]types.RoundHistoryEntry{{RoundNumber: 1, Verdict: types.VerdictPass}}, approvedAt) {
+		t.Fatalf("hasPassAfter expected true on zero CompletedAt")
+	}
+	if hasPassAfter([]types.RoundHistoryEntry{{RoundNumber: 1, Verdict: types.VerdictPass, CompletedAt: approvedAt.Add(-time.Second)}}, approvedAt) {
+		t.Fatalf("hasPassAfter expected false when PASS completed strictly before approvedAt")
+	}
+}
+
+func TestMigrateLegacyPassBindingAnchoredToLastPassCompletedAt(t *testing.T) {
+	passCompletedAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	bumpedUpdatedAt := passCompletedAt.Add(3 * time.Hour)
+
+	// Legacy PASS without HumanApproval where UpdatedAt was bumped hours later (e.g., late telemetry backfill):
+	// PassBinding.BoundAt MUST stay anchored to lastPass.CompletedAt, NOT UpdatedAt.
+	raw, _ := json.Marshal(map[string]any{
+		"audit_id":                       "aud_pass_anchored",
+		"schema_version":                 1,
+		"status":                         "completed",
+		"audit_type":                     "code_delivery",
+		"latest_verdict":                 "PASS",
+		"verified_head_sha":              "head_1",
+		"verified_file_hashes":           map[string]string{"main.go": "100644:cafe"},
+		"verified_file_hashes_tracked":   true,
+		"verified_deleted_files_tracked": true,
+		"history": []map[string]any{
+			{"round_number": 1, "verdict": "FAIL", "completed_at": passCompletedAt.Add(-5 * time.Minute).Format(time.RFC3339)},
+			{"round_number": 2, "verdict": "PASS", "completed_at": passCompletedAt.Format(time.RFC3339)},
+		},
+		"updated_at": bumpedUpdatedAt.Format(time.RFC3339),
+	})
+	sess, migrated, err := MigrateSessionRaw(raw)
+	if err != nil || !migrated {
+		t.Fatalf("MigrateSessionRaw pass anchored failed: migrated=%v err=%v", migrated, err)
+	}
+	if sess.PassBinding == nil {
+		t.Fatalf("expected synthesized PassBinding, got nil")
+	}
+	if !sess.PassBinding.BoundAt.Equal(passCompletedAt) {
+		t.Fatalf("PassBinding.BoundAt = %v, want lastPass.CompletedAt (%v), must NOT use bumped UpdatedAt (%v)",
+			sess.PassBinding.BoundAt, passCompletedAt, bumpedUpdatedAt)
 	}
 }

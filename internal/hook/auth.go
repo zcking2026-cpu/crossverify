@@ -81,7 +81,7 @@ func NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath string) *Author
 }
 
 type authCandidate struct {
-	sess         *types.Session
+	auditID      string
 	binding      *types.PassBinding
 	authorizedBy string
 	boundAt      time.Time
@@ -115,8 +115,8 @@ func hasCompleteSnapshot(b *types.PassBinding) bool {
 	return (b.FileHashesTracked && b.DeletedFilesTracked) || b.TreeSHA != ""
 }
 
-func isBindingEligible(sess *types.Session, b *types.PassBinding, now time.Time, maxAge time.Duration) bool {
-	if sess == nil || b == nil || b.GitUnavailable {
+func isBindingEligible(migratedFromLegacy bool, b *types.PassBinding, now time.Time, maxAge time.Duration) bool {
+	if b == nil || b.GitUnavailable {
 		return false
 	}
 	if b.BoundAt.IsZero() || now.Sub(b.BoundAt) > maxAge {
@@ -125,7 +125,7 @@ func isBindingEligible(sess *types.Session, b *types.PassBinding, now time.Time,
 	if !hasCompleteSnapshot(b) {
 		return false
 	}
-	if !sess.MigratedFromLegacy {
+	if !migratedFromLegacy {
 		return gate.IsSupportedPolicyVersion(b.PolicyVersion) && strings.TrimSpace(b.EvidenceDigest) != ""
 	}
 	return b.PolicyVersion == session.LegacyPolicyVersion
@@ -199,9 +199,11 @@ func (a *Authorizer) authorizeWithOverride(
 			req.Action, rec.OverrideID, rec.WorkspacePath, rec.GitDir, normRepo, normSelectedGitDir))
 	}
 
-	if rec.Action != string(req.Action) {
-		return fail(DenialOverrideActionMismatch, fmt.Sprintf("CrossVerify %s gate: human override %s is scoped to action %q and cannot authorize %q.",
-			req.Action, rec.OverrideID, rec.Action, req.Action))
+	if err := session.ValidateHumanOverrideRecordForAction(rec, string(req.Action)); err != nil {
+		if errors.Is(err, session.ErrOverrideActionMismatch) {
+			return fail(DenialOverrideActionMismatch, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
+		}
+		return fail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify %s gate: %v.", req.Action, err))
 	}
 
 	if req.Action == DeliveryCommit {
@@ -255,34 +257,7 @@ func (a *Authorizer) authorizeWithOverride(
 			}
 			shortSHA := commitSHA[:min(12, len(commitSHA))]
 
-			matched := false
-			refKnownInOverride := false
-			if rec.SchemaVersion < types.CurrentOverrideRecordSchemaVersion {
-				// Legacy v1 push override: allowed ONLY when provably same-ref (no empty-ref wildcard, no cross-ref).
-				for _, authRef := range rec.AuthorizedRefs {
-					if authRef.Ref != "" && specRef == authRef.Ref && spec.RemoteRef == authRef.Ref {
-						refKnownInOverride = true
-						if strings.EqualFold(authRef.CommitSHA, commitSHA) && strings.EqualFold(authRef.TreeSHA, treeSHA) {
-							matched = true
-							break
-						}
-					}
-				}
-			} else {
-				// v2 push override: requires canonical non-empty Ref, RemoteRef, CommitSHA, TreeSHA matching on all 4 fields.
-				if !session.IsValidCanonicalGitRef(specRef) {
-					return fail(DenialRefMismatch, fmt.Sprintf("CrossVerify push gate: non-canonical or detached source ref (%s -> %s) cannot match v2 push override %s.", shortSHA, spec.RemoteRef, rec.OverrideID))
-				}
-				for _, authRef := range rec.AuthorizedRefs {
-					if authRef.Ref != "" && authRef.RemoteRef != "" && specRef == authRef.Ref && spec.RemoteRef == authRef.RemoteRef {
-						refKnownInOverride = true
-						if strings.EqualFold(authRef.CommitSHA, commitSHA) && strings.EqualFold(authRef.TreeSHA, treeSHA) {
-							matched = true
-							break
-						}
-					}
-				}
-			}
+			refKnownInOverride, matched := session.MatchHumanOverridePushRef(rec, specRef, spec.RemoteRef, commitSHA, treeSHA)
 			if !matched {
 				label := specRef
 				if label == "" {
@@ -304,10 +279,7 @@ func (a *Authorizer) authorizeWithOverride(
 		}, nil
 	}
 
-	// DeliveryMerge override verification.
-	if rec.SchemaVersion < types.CurrentOverrideRecordSchemaVersion {
-		return fail(DenialOverrideInvalid, fmt.Sprintf("CrossVerify merge gate: legacy v1 human override %s lacks target_branch binding; reissue a v2 merge override via `crossverify override --action merge`.", rec.OverrideID))
-	}
+	// DeliveryMerge override verification (schema compatibility already checked by ValidateHumanOverrideRecordForAction).
 	if req.MutatedBeforeMerge {
 		return fail(DenialGitTargetError, "CrossVerify merge gate: chained ref-changing Git commands cannot be verified before execution because they may alter merge source refs mid-chain. Run git merge in a separate command after ref changes complete and are audited.")
 	}
@@ -556,7 +528,7 @@ func (a *Authorizer) authorizeDelivery(req DeliveryRequest) AuthDecision {
 		overrideDenial = ovrErr
 	}
 
-	sessions, lerr := store.ListSessions()
+	authCands, lerr := store.ListAuthCandidates()
 	if lerr != nil {
 		if overrideDenial != nil {
 			return *overrideDenial
@@ -585,16 +557,16 @@ func (a *Authorizer) authorizeDelivery(req DeliveryRequest) AuthDecision {
 		}
 	}
 
-	for _, sess := range sessions {
-		if sess == nil || sess.AuditType != types.AuditCodeDelivery {
+	for _, cand := range authCands {
+		if cand.AuditType != types.AuditCodeDelivery {
 			continue
 		}
-		sessNorm, werr := config.NormalizeWorkspacePath(sess.WorkspacePath)
+		sessNorm, werr := config.NormalizeWorkspacePath(cand.WorkspacePath)
 		if werr != nil || !equalNormalizedPaths(sessNorm, normRepo) {
 			continue
 		}
 		if normSelectedGitDir != "" {
-			sessGitDir := resolveGitDirWithOptions(sess.WorkspacePath, sandbox.GitRunOptions{})
+			sessGitDir := resolveGitDirWithOptions(cand.WorkspacePath, sandbox.GitRunOptions{})
 			sessGitNorm, gerr := config.NormalizeWorkspacePath(sessGitDir)
 			if gerr != nil || !equalNormalizedPaths(sessGitNorm, normSelectedGitDir) {
 				continue
@@ -602,33 +574,33 @@ func (a *Authorizer) authorizeDelivery(req DeliveryRequest) AuthDecision {
 		}
 
 		// Authority 1: Automated PASS binding.
-		if sess.Status == types.JobCompleted && sess.LatestVerdict == types.VerdictPass {
-			if sess.VerifiedGitUnavailable || (sess.PassBinding != nil && sess.PassBinding.GitUnavailable) {
-				ts := sess.UpdatedAt
-				if sess.PassBinding != nil && !sess.PassBinding.BoundAt.IsZero() {
-					ts = sess.PassBinding.BoundAt
+		if cand.Status == types.JobCompleted && cand.LatestVerdict == types.VerdictPass {
+			if cand.VerifiedGitUnavailable || (cand.PassBinding != nil && cand.PassBinding.GitUnavailable) {
+				ts := cand.UpdatedAt
+				if cand.PassBinding != nil && !cand.PassBinding.BoundAt.IsZero() {
+					ts = cand.PassBinding.BoundAt
 				}
-				recordGitUnavail(sess.AuditID, ts)
-			} else if isBindingEligible(sess, sess.PassBinding, now, maxAge) {
+				recordGitUnavail(cand.AuditID, ts)
+			} else if isBindingEligible(cand.MigratedFromLegacy, cand.PassBinding, now, maxAge) {
 				candidates = append(candidates, authCandidate{
-					sess:         sess,
-					binding:      sess.PassBinding,
+					auditID:      cand.AuditID,
+					binding:      cand.PassBinding,
 					authorizedBy: "pass_binding",
-					boundAt:      sess.PassBinding.BoundAt,
+					boundAt:      cand.PassBinding.BoundAt,
 				})
 			}
 		}
 
 		// Authority 2: Human TTY approval binding (evaluated independently of PassBinding).
-		if sess.Status != types.JobRunning && sess.HumanApproval != nil &&
-			sess.HumanApproval.ApprovedByTTY && strings.TrimSpace(sess.HumanApproval.Reason) != "" &&
-			sess.HumanApproval.Binding != nil {
-			hb := sess.HumanApproval.Binding
+		if cand.Status != types.JobRunning && cand.HumanApproval != nil &&
+			cand.HumanApproval.ApprovedByTTY && strings.TrimSpace(cand.HumanApproval.Reason) != "" &&
+			cand.HumanApproval.Binding != nil {
+			hb := cand.HumanApproval.Binding
 			if hb.GitUnavailable {
-				recordGitUnavail(sess.AuditID, hb.BoundAt)
-			} else if isBindingEligible(sess, hb, now, maxAge) {
+				recordGitUnavail(cand.AuditID, hb.BoundAt)
+			} else if isBindingEligible(cand.MigratedFromLegacy, hb, now, maxAge) {
 				candidates = append(candidates, authCandidate{
-					sess:         sess,
+					auditID:      cand.AuditID,
 					binding:      hb,
 					authorizedBy: "human_approval",
 					boundAt:      hb.BoundAt,
@@ -641,8 +613,8 @@ func (a *Authorizer) authorizeDelivery(req DeliveryRequest) AuthDecision {
 		if !candidates[i].boundAt.Equal(candidates[j].boundAt) {
 			return candidates[i].boundAt.After(candidates[j].boundAt)
 		}
-		if candidates[i].sess.AuditID != candidates[j].sess.AuditID {
-			return candidates[i].sess.AuditID > candidates[j].sess.AuditID
+		if candidates[i].auditID != candidates[j].auditID {
+			return candidates[i].auditID > candidates[j].auditID
 		}
 		return candidates[i].authorizedBy > candidates[j].authorizedBy
 	})
@@ -685,12 +657,12 @@ func (a *Authorizer) authorizeDelivery(req DeliveryRequest) AuthDecision {
 				return AuthDecision{
 					Allowed:      true,
 					Code:         DenialNone,
-					AuditID:      cand.sess.AuditID,
+					AuditID:      cand.auditID,
 					AuthorizedBy: cand.authorizedBy,
 				}
 			}
 			if firstAuditID == "" {
-				firstAuditID = cand.sess.AuditID
+				firstAuditID = cand.auditID
 				firstStale = stale
 				firstCode = staleCode
 			}
@@ -743,7 +715,7 @@ func (a *Authorizer) authorizeDelivery(req DeliveryRequest) AuthDecision {
 		for _, cand := range candidates {
 			if commitMatchesBinding(resolved.RepoRoot, resolved.GitOpts, cand.binding, commitSHA) {
 				matched = true
-				lastAuditID = cand.sess.AuditID
+				lastAuditID = cand.auditID
 				lastAuthBy = cand.authorizedBy
 				break
 			}

@@ -34,10 +34,11 @@ const (
 )
 
 var (
-	ErrOverrideInvalid      = errors.New("human override token is invalid")
-	ErrOverrideExpired      = errors.New("human override token has expired")
-	ErrOverrideRevoked      = errors.New("human override token has been revoked")
-	ErrOverrideAuthMismatch = errors.New("human override token does not match current override_auth.json")
+	ErrOverrideInvalid        = errors.New("human override token is invalid")
+	ErrOverrideExpired        = errors.New("human override token has expired")
+	ErrOverrideRevoked        = errors.New("human override token has been revoked")
+	ErrOverrideAuthMismatch   = errors.New("human override token does not match current override_auth.json")
+	ErrOverrideActionMismatch = errors.New("human override action mismatch")
 
 	validOverrideID      = regexp.MustCompile(`^ovr_[0-9a-f]{16}$`)
 	errPasswdUIDNotFound = errors.New("uid not found in passwd database")
@@ -406,25 +407,24 @@ func withOverrideAuthReadLock(authPath string, fn func() error) error {
 	unlock := overrideAuthLocks.Lock(overrideAuthLockKey(trimmed))
 	defer unlock()
 
-	lockPath := overrideAuthLockPath(trimmed)
-	if err := checkNoSymlinkLock(lockPath); err != nil {
-		return err
-	}
-	fl, err := acquireFileLock(lockPath)
+	fi, err := os.Lstat(trimmed)
 	if err != nil {
-		if isReadOnlyLockErr(err) {
-			if flRO, roErr := acquireReadOnlyFileLock(lockPath); roErr == nil {
-				defer func() {
-					_ = flRO.Unlock()
-				}()
-			}
-			return fn()
-		}
 		return err
 	}
-	defer func() {
-		_ = fl.Unlock()
-	}()
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink at override auth path %s", trimmed)
+	}
+
+	lockPath := overrideAuthLockPath(trimmed)
+	fl, err := acquireFileLockReadOnly(lockPath)
+	if err != nil {
+		return err
+	}
+	if fl != nil {
+		defer func() {
+			_ = fl.Unlock()
+		}()
+	}
 	return fn()
 }
 
@@ -590,6 +590,54 @@ func (s *Store) overridePath(overrideID string) string {
 	return filepath.Join(s.overridesDir(), overrideID+".json")
 }
 
+func (s *Store) overrideLockPath(overrideID string) string {
+	return filepath.Join(s.overridesDir(), overrideID+".lock")
+}
+
+func overrideLockKey(overrideID string) string {
+	return "override:" + overrideID
+}
+
+func (s *Store) withOverrideWriteLock(overrideID string, requireExisting bool, fn func() error) error {
+	if s == nil || s.locks == nil {
+		return errors.New("session store is not initialized")
+	}
+	if !validOverrideID.MatchString(overrideID) {
+		return fmt.Errorf("invalid override_id %q", overrideID)
+	}
+	unlock := s.locks.Lock(overrideLockKey(overrideID))
+	defer unlock()
+
+	if requireExisting {
+		fi, err := os.Lstat(s.overridePath(overrideID))
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink override file %s", s.overridePath(overrideID))
+		}
+	} else {
+		if err := os.MkdirAll(s.overridesDir(), 0o700); err != nil {
+			return fmt.Errorf("create overrides dir: %w", err)
+		}
+	}
+	fl, err := acquireFileLock(s.overrideLockPath(overrideID))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = fl.Unlock()
+	}()
+	return fn()
+}
+
+func (s *Store) withOverrideReadLock(overrideID string, fn func() error) error {
+	if !validOverrideID.MatchString(overrideID) {
+		return fmt.Errorf("invalid override_id %q", overrideID)
+	}
+	return s.withReadLock(overrideLockKey(overrideID), s.overridePath(overrideID), s.overrideLockPath(overrideID), "override", fn)
+}
+
 func validateOverrideActionAndSnapshot(rec *types.HumanOverride, schemaVersion int) error {
 	if rec == nil {
 		return errors.New("override record is nil")
@@ -740,10 +788,7 @@ func (s *Store) CreateHumanOverride(rec *types.HumanOverride) (string, error) {
 		cp.AuthorizedRefs = append([]types.AuthorizedRefSnapshot(nil), rec.AuthorizedRefs...)
 	}
 
-	err = s.withAuditLock(overrideID, func() error {
-		if err := os.MkdirAll(s.overridesDir(), 0o700); err != nil {
-			return fmt.Errorf("create overrides dir: %w", err)
-		}
+	err = s.withOverrideWriteLock(overrideID, false, func() error {
 		data, err := json.MarshalIndent(cp, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshal override: %w", err)
@@ -781,7 +826,7 @@ func (s *Store) LoadHumanOverride(overrideID string) (*types.HumanOverride, erro
 		return nil, fmt.Errorf("invalid override_id %q", overrideID)
 	}
 	var rec *types.HumanOverride
-	err := s.withAuditLock(overrideID, func() error {
+	err := s.withOverrideReadLock(overrideID, func() error {
 		var lerr error
 		rec, lerr = s.loadHumanOverrideLocked(overrideID)
 		return lerr
@@ -800,7 +845,7 @@ func (s *Store) RevokeHumanOverride(overrideID string, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	return s.withAuditLock(overrideID, func() error {
+	return s.withOverrideWriteLock(overrideID, true, func() error {
 		rec, err := s.loadHumanOverrideLocked(overrideID)
 		if err != nil {
 			return err
@@ -831,7 +876,7 @@ func (s *Store) VerifyHumanOverrideToken(rawToken, authPath string, now time.Tim
 	}
 	rec, err := s.LoadHumanOverride(overrideID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrOverrideInvalid, err)
+		return nil, fmt.Errorf("%w: %w", ErrOverrideInvalid, err)
 	}
 	sum := sha256.Sum256([]byte(tok))
 	gotHash := hex.EncodeToString(sum[:])
@@ -858,4 +903,66 @@ func (s *Store) VerifyHumanOverrideToken(rawToken, authPath string, now time.Tim
 		return nil, fmt.Errorf("%w: override_auth.json fingerprint mismatch (passphrase rotated or reinitialized)", ErrOverrideAuthMismatch)
 	}
 	return rec, nil
+}
+
+// ValidateHumanOverrideRecordForAction validates override record schema compatibility for
+// the requested delivery action ("commit" | "push" | "merge") without leaking schema version
+// branching into authorization callers:
+//   - v1 commit: allowed
+//   - v1 push: structurally allowed (target ref matching via MatchHumanOverridePushRef still requires non-empty Ref == RemoteRef)
+//   - v1 merge: denied as ErrOverrideInvalid (lacks target_branch binding)
+//   - v2 commit/push/merge: validated against full v2 invariants
+func ValidateHumanOverrideRecordForAction(rec *types.HumanOverride, action string) error {
+	if rec == nil {
+		return fmt.Errorf("%w: override record is nil", ErrOverrideInvalid)
+	}
+	if rec.Action != action {
+		return fmt.Errorf("%w: human override %s is scoped to action %q and cannot authorize %q",
+			ErrOverrideActionMismatch, rec.OverrideID, rec.Action, action)
+	}
+	if rec.SchemaVersion != types.CurrentOverrideSchemaVersion && rec.SchemaVersion != types.CurrentOverrideRecordSchemaVersion {
+		return fmt.Errorf("%w: unsupported override schema version %d", ErrOverrideInvalid, rec.SchemaVersion)
+	}
+	if err := validateOverrideActionAndSnapshot(rec, rec.SchemaVersion); err != nil {
+		return fmt.Errorf("%w: %v", ErrOverrideInvalid, err)
+	}
+	if action == "merge" && rec.SchemaVersion < types.CurrentOverrideRecordSchemaVersion {
+		return fmt.Errorf("%w: legacy v1 human override %s lacks target_branch binding; reissue a v2 merge override via `crossverify override --action merge`",
+			ErrOverrideInvalid, rec.OverrideID)
+	}
+	return nil
+}
+
+// MatchHumanOverridePushRef evaluates whether rec authorizes pushing sourceRef -> remoteRef
+// at (commitSHA, treeSHA) using v1 same-ref or v2 explicit remote_ref semantics.
+// Returns refKnown=true when rec binds the target ref pair (distinguishing stale SHA from unknown ref).
+func MatchHumanOverridePushRef(rec *types.HumanOverride, sourceRef, remoteRef, commitSHA, treeSHA string) (refKnown bool, matched bool) {
+	if rec == nil || rec.Action != "push" {
+		return false, false
+	}
+	if !IsValidCanonicalGitRef(sourceRef) || !IsValidCanonicalGitRef(remoteRef) {
+		return false, false
+	}
+	if rec.SchemaVersion < types.CurrentOverrideRecordSchemaVersion {
+		// Legacy v1 push override: allowed ONLY when provably same-ref (no empty-ref wildcard, no cross-ref).
+		for _, authRef := range rec.AuthorizedRefs {
+			if authRef.Ref != "" && sourceRef == authRef.Ref && remoteRef == authRef.Ref && (authRef.RemoteRef == "" || authRef.RemoteRef == remoteRef) {
+				refKnown = true
+				if strings.EqualFold(authRef.CommitSHA, commitSHA) && strings.EqualFold(authRef.TreeSHA, treeSHA) {
+					return true, true
+				}
+			}
+		}
+		return refKnown, false
+	}
+	// v2 push override: requires canonical non-empty Ref, RemoteRef, CommitSHA, TreeSHA matching on all 4 fields.
+	for _, authRef := range rec.AuthorizedRefs {
+		if authRef.Ref != "" && authRef.RemoteRef != "" && sourceRef == authRef.Ref && remoteRef == authRef.RemoteRef {
+			refKnown = true
+			if strings.EqualFold(authRef.CommitSHA, commitSHA) && strings.EqualFold(authRef.TreeSHA, treeSHA) {
+				return true, true
+			}
+		}
+	}
+	return refKnown, false
 }

@@ -94,6 +94,41 @@ func (s *Store) cancelPath(auditID string) string {
 	return filepath.Join(s.dir, auditID+".cancel")
 }
 
+func (s *Store) withReadLock(lockKey, targetPath, lockPath, label string, fn func() error) error {
+	if s == nil || s.locks == nil {
+		return errors.New("session store is not initialized")
+	}
+	unlock := s.locks.Lock(lockKey)
+	defer unlock()
+
+	fi, err := os.Lstat(targetPath)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink %s file %s", label, targetPath)
+	}
+
+	fl, err := acquireFileLockReadOnly(lockPath)
+	if err != nil {
+		return err
+	}
+	if fl != nil {
+		defer func() {
+			_ = fl.Unlock()
+		}()
+	}
+
+	return fn()
+}
+
+func (s *Store) withAuditReadLock(auditID string, fn func() error) error {
+	if err := validateID(auditID); err != nil {
+		return err
+	}
+	return s.withReadLock(auditID, s.sessionPath(auditID), s.lockPath(auditID), "session", fn)
+}
+
 func (s *Store) withAuditLock(auditID string, fn func() error) error {
 	if s == nil || s.locks == nil {
 		return errors.New("session store is not initialized")
@@ -126,20 +161,20 @@ func cryptoRandHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func randomHex(n int) string {
-	s, err := cryptoRandHex(n)
+func NewAuditID() (string, error) {
+	hexPart, err := cryptoRandHex(8)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("generate audit_id: %w", err)
 	}
-	return s
+	return "aud_" + hexPart, nil
 }
 
-func NewAuditID() string {
-	return "aud_" + randomHex(8)
-}
-
-func NewAttemptID() string {
-	return "att_" + randomHex(6)
+func NewAttemptID() (string, error) {
+	hexPart, err := cryptoRandHex(6)
+	if err != nil {
+		return "", fmt.Errorf("generate attempt_id: %w", err)
+	}
+	return "att_" + hexPart, nil
 }
 
 func writeAtomicFile(target string, data []byte) error {
@@ -255,7 +290,7 @@ func (s *Store) Save(sess *types.Session) error {
 
 func (s *Store) Load(auditID string) (*types.Session, error) {
 	var sess *types.Session
-	err := s.withAuditLock(auditID, func() error {
+	err := s.withAuditReadLock(auditID, func() error {
 		var lerr error
 		sess, lerr = s.loadLocked(auditID)
 		return lerr
@@ -449,7 +484,7 @@ func (s *Store) IsCancelRequestedForAttempt(auditID, attemptID string) bool {
 
 func (s *Store) ClearCancelMarker(auditID string) error {
 	if err := validateID(auditID); err != nil {
-		return nil
+		return err
 	}
 	return s.withAuditLock(auditID, func() error {
 		return s.clearCancelMarkerLocked(auditID)

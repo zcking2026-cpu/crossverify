@@ -22,15 +22,15 @@ func checkNoSymlinkLock(lockPath string) error {
 	return nil
 }
 
-func isReadOnlyLockErr(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
+func isReadOnlyDirLockErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
 }
 
 func acquireFileLockWithFlags(lockPath string, openFlags int, flockHow int) (*fileLock, error) {
 	if err := checkNoSymlinkLock(lockPath); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(lockPath, openFlags, 0o600)
+	f, err := os.OpenFile(lockPath, openFlags|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}
@@ -53,8 +53,35 @@ func acquireFileLock(lockPath string) (*fileLock, error) {
 	return acquireFileLockWithFlags(lockPath, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 }
 
-func acquireReadOnlyFileLock(lockPath string) (*fileLock, error) {
-	return acquireFileLockWithFlags(lockPath, os.O_RDONLY, syscall.LOCK_SH)
+// acquireFileLockReadOnly acquires a shared LOCK_SH lock on lockPath, creating it
+// when the parent directory is writable. When the directory or filesystem is read-only
+// and no lockfile can be opened or created, it still refuses symlinks and returns
+// (nil, nil) so callers can safely read immutable/atomic files.
+func acquireFileLockReadOnly(lockPath string) (*fileLock, error) {
+	fl, err := acquireFileLockWithFlags(lockPath, os.O_RDONLY, syscall.LOCK_SH)
+	if err == nil {
+		return fl, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		fl2, createErr := acquireFileLockWithFlags(lockPath, os.O_CREATE|os.O_RDWR, syscall.LOCK_SH)
+		if createErr == nil {
+			return fl2, nil
+		}
+		if isReadOnlyDirLockErr(createErr) {
+			if serr := checkNoSymlinkLock(lockPath); serr != nil {
+				return nil, serr
+			}
+			return nil, nil
+		}
+		return nil, createErr
+	}
+	if isReadOnlyDirLockErr(err) {
+		if serr := checkNoSymlinkLock(lockPath); serr != nil {
+			return nil, serr
+		}
+		return nil, nil
+	}
+	return nil, err
 }
 
 func (l *fileLock) Unlock() error {

@@ -816,3 +816,80 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	assertOptionsAndHostCmdSchemas(t, "verify_start", propsByTool["verify_start"])
 	assertOptionsAndHostCmdSchemas(t, "verify_reverify", propsByTool["verify_reverify"])
 }
+
+func TestMCPVerifyModelsRejectsMalformedArguments(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []any{map[string]any{"id": "claude/claude-opus-4-6"}},
+		})
+	}))
+	t.Cleanup(mock.Close)
+
+	svc := makeMCPTestService(t, mock.URL+"/v1")
+	h := startRawMCPHarness(t, NewServer(svc, "2.0.0-contract"))
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		defer close(writeErrCh)
+		rawCalls := []string{
+			// 1. Omitted arguments -> must succeed.
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_models"}}`,
+			// 2. Empty object {} -> must succeed.
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_models","arguments":{}}}`,
+			// 3. Valid caller_family -> must succeed.
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"verify_models","arguments":{"caller_family":"google"}}}`,
+			// 4. Wrong-typed arguments (string, array, number, wrong field type) -> MUST return isError=true!
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verify_models","arguments":"bad"}}`,
+			`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"verify_models","arguments":[1,2]}}`,
+			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"verify_models","arguments":123}}`,
+			`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"verify_models","arguments":{"caller_family":42}}}`,
+		}
+		for _, line := range rawCalls {
+			if err := h.writeLineErr(line); err != nil {
+				writeErrCh <- err
+				_ = h.inW.Close()
+				return
+			}
+		}
+		_ = h.inW.Close()
+	}()
+
+	byID := map[string]rpcFrame{}
+	for {
+		frame, ok := h.readFrame(t)
+		if !ok {
+			break
+		}
+		byID[frame.RawID] = frame
+	}
+	if werr := <-writeErrCh; werr != nil {
+		t.Fatalf("write error: %v", werr)
+	}
+	if len(byID) != 7 {
+		t.Fatalf("expected 7 responses, got %d", len(byID))
+	}
+
+	for _, okID := range []string{"1", "2", "3"} {
+		res, _ := byID[okID].Raw["result"].(map[string]any)
+		isErr, _ := res["isError"].(bool)
+		if byID[okID].Raw["error"] != nil || isErr {
+			t.Fatalf("id=%s valid verify_models call failed: %+v", okID, byID[okID].Raw)
+		}
+		txt := extractMCPText(t, byID[okID].Raw)
+		var mr types.ModelsResponse
+		if err := json.Unmarshal([]byte(txt), &mr); err != nil {
+			t.Fatalf("id=%s invalid ModelsResponse JSON: %v\n%s", okID, err, txt)
+		}
+	}
+
+	for _, badID := range []string{"4", "5", "6", "7"} {
+		res, _ := byID[badID].Raw["result"].(map[string]any)
+		isErr, _ := res["isError"].(bool)
+		txt := extractMCPText(t, byID[badID].Raw)
+		if byID[badID].Raw["error"] != nil || !isErr || !strings.Contains(txt, "invalid verify_models arguments") {
+			t.Fatalf("id=%s malformed verify_models arguments MUST return isError=true citing invalid verify_models arguments, got %+v", badID, byID[badID].Raw)
+		}
+	}
+}

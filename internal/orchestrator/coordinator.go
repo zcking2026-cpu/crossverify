@@ -721,8 +721,14 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req types.StartAudit
 		return "", nil, err
 	}
 
-	auditID := session.NewAuditID()
-	attemptID := session.NewAttemptID()
+	auditID, err := session.NewAuditID()
+	if err != nil {
+		return "", nil, err
+	}
+	attemptID, err := session.NewAttemptID()
+	if err != nil {
+		return "", nil, err
+	}
 	now := time.Now().UTC()
 	sess := &types.Session{
 		SchemaVersion:   types.CurrentSessionSchemaVersion,
@@ -957,7 +963,10 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req types.ReverifyRequ
 	// Step A (Attempt Claim): Atomically finalize any dangling interrupted attempt, clear any stale
 	// cancel marker, and persist JobRunning + ActiveAttempt inside cross-process Store.UpdateTx
 	// BEFORE slow Git/artifact preparation.
-	attemptID := session.NewAttemptID()
+	attemptID, err := session.NewAttemptID()
+	if err != nil {
+		return "", nil, nil, err
+	}
 	attemptStart := time.Now().UTC()
 	var priorStatus types.JobStatus
 

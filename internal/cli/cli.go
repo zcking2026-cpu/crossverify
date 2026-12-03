@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -740,35 +739,6 @@ func isInteractiveTerminal(r io.Reader) bool {
 	return isTerminalFile(f)
 }
 
-func collectOpenFindingIDs(sess *types.Session) []string {
-	if sess == nil {
-		return nil
-	}
-	seen := map[string]bool{}
-	var ids []string
-	addFrom := func(findings []types.Finding) {
-		for _, f := range findings {
-			if f.ID == "" || seen[f.ID] {
-				continue
-			}
-			if f.Status == types.StatusOpen || f.Status == types.StatusDisputed {
-				seen[f.ID] = true
-				ids = append(ids, f.ID)
-			}
-		}
-	}
-	if sess.LatestSingle != nil {
-		addFrom(sess.LatestSingle.Findings)
-	}
-	for _, st := range sess.Reviewers {
-		if st != nil && st.LatestResult != nil {
-			addFrom(st.LatestResult.Findings)
-		}
-	}
-	slices.Sort(ids)
-	return ids
-}
-
 // runApprove implements `crossverify approve --id <audit_id> --reason "..."`, a strictly human-only
 // interactive terminal sign-off that records approval metadata and binds it to the current Git tree.
 func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -794,29 +764,26 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		writeRedactedErrf(stderr, "approve error: %v\n", err)
 		return 1
 	}
-	sess, err := store.Load(auditID)
+	preview, err := store.LoadApprovalPreview(auditID)
 	if err != nil {
 		writeRedactedErrf(stderr, "approve error: load audit %s: %v\n", auditID, err)
 		return 1
 	}
-	if sess.Status == types.JobRunning {
+	if preview.Status == types.JobRunning {
 		writeRedactedErrf(stderr, "approve error: audit %s is currently running; wait for completion or cancel first\n", auditID)
 		return 1
 	}
-	if sess.AuditType != "" && sess.AuditType != types.AuditCodeDelivery {
-		writeRedactedErrf(stderr, "approve error: only code_delivery audits can unlock git commit/push (got audit_type=%s)\n", sess.AuditType)
+	if preview.AuditType != "" && preview.AuditType != types.AuditCodeDelivery {
+		writeRedactedErrf(stderr, "approve error: only code_delivery audits can unlock git commit/push (got audit_type=%s)\n", preview.AuditType)
 		return 1
 	}
 
-	origTotalRounds := sess.TotalRounds
-	origUpdatedAt := sess.UpdatedAt
-	openIDs := collectOpenFindingIDs(sess)
 	fmt.Fprintf(stdout, "CrossVerify Human Sign-Off\n")
-	fmt.Fprintf(stdout, "  Audit ID:         %s\n", sess.AuditID)
-	fmt.Fprintf(stdout, "  Workspace:        %s\n", sess.WorkspacePath)
-	fmt.Fprintf(stdout, "  Original Verdict: %s\n", sess.LatestVerdict)
-	if len(openIDs) > 0 {
-		fmt.Fprintf(stdout, "  Open Findings:    %s\n", strings.Join(openIDs, ", "))
+	fmt.Fprintf(stdout, "  Audit ID:         %s\n", preview.AuditID)
+	fmt.Fprintf(stdout, "  Workspace:        %s\n", preview.WorkspacePath)
+	fmt.Fprintf(stdout, "  Original Verdict: %s\n", preview.LatestVerdict)
+	if len(preview.OpenFindingIDs) > 0 {
+		fmt.Fprintf(stdout, "  Open Findings:    %s\n", strings.Join(preview.OpenFindingIDs, ", "))
 	} else {
 		fmt.Fprintf(stdout, "  Open Findings:    (none)\n")
 	}
@@ -834,43 +801,29 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 
-	// F-008: Collect workspace Git snapshot outside the store transaction lock; fail closed if Git is unavailable.
-	ws := strings.TrimSpace(sess.WorkspacePath)
-	if ws == "" {
-		ws = sess.Request.WorkspacePath
-	}
-	sb, sberr := sandbox.New(ws, nil, nil)
-	if sberr != nil {
-		fmt.Fprintf(stderr, "approve error: cannot bind approval because workspace %q is unavailable: %v\n", ws, sberr)
-		return 1
-	}
-	gc := sb.CollectTrustedGitContext(ctx, "", types.DeliveryPreCommit)
-	if !gc.Available {
-		fmt.Fprintf(stderr, "approve error: cannot bind approval because Git workspace snapshot is unavailable for %q\n", ws)
-		return 1
-	}
-
-	// F-007: Re-load, check running/staleness, and bind HumanApproval atomically inside Store.UpdateTx.
-	var approvedAt time.Time
-	updated, err := store.UpdateTx(auditID, func(fresh *types.Session, _ *session.StoreTx) error {
-		if fresh.Status == types.JobRunning {
-			return fmt.Errorf("audit %s started running while awaiting confirmation; aborting approval", auditID)
-		}
-		if fresh.TotalRounds != origTotalRounds || !fresh.UpdatedAt.Equal(origUpdatedAt) {
-			return fmt.Errorf("audit %s changed while awaiting confirmation (rounds %d->%d); inspect latest status and re-run crossverify approve",
-				auditID, origTotalRounds, fresh.TotalRounds)
-		}
-		if fresh.AuditType != "" && fresh.AuditType != types.AuditCodeDelivery {
-			return fmt.Errorf("only code_delivery audits can unlock git commit/push (got audit_type=%s)", fresh.AuditType)
-		}
-		now := time.Now().UTC()
-		session.BindHumanApproval(fresh, &gc, gate.CurrentPolicyVersion, reasonText, openIDs, now)
-		fresh.UpdatedAt = now
-		approvedAt = now
-		return nil
+	// F-008 & F-007: Collect workspace Git snapshot outside lock and commit staleness-checked HumanApproval inside Store.UpdateTx.
+	updated, approvedAt, err := store.ApproveAudit(session.ApproveAuditRequest{
+		AuditID:         auditID,
+		CheckStaleness:  true,
+		OrigTotalRounds: preview.TotalRounds,
+		OrigUpdatedAt:   preview.UpdatedAt,
+		Reason:          reasonText,
+		AcknowledgedIDs: preview.OpenFindingIDs,
+		PolicyVersion:   gate.CurrentPolicyVersion,
+		CollectGit: func(ws string) (*types.TrustedGitContext, error) {
+			sb, sberr := sandbox.New(ws, nil, nil)
+			if sberr != nil {
+				return nil, fmt.Errorf("cannot bind approval because workspace %q is unavailable: %w", ws, sberr)
+			}
+			gc := sb.CollectTrustedGitContext(ctx, "", types.DeliveryPreCommit)
+			if !gc.Available {
+				return nil, fmt.Errorf("cannot bind approval because Git workspace snapshot is unavailable for %q", ws)
+			}
+			return &gc, nil
+		},
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "approve error: %v\n", err)
+		writeRedactedErrf(stderr, "approve error: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Approved audit %s at %s. Subsequent workspace edits will invalidate this approval.\n",

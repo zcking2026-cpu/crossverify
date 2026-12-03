@@ -31,8 +31,8 @@ func checkNoSymlinkLock(lockPath string) error {
 	return nil
 }
 
-func isReadOnlyLockErr(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission)
+func isReadOnlyDirLockErr(err error) bool {
+	return errors.Is(err, os.ErrPermission)
 }
 
 func acquireFileLockWithFlags(lockPath string, openFlags int, lockFlags uintptr) (*fileLock, error) {
@@ -64,8 +64,34 @@ func acquireFileLock(lockPath string) (*fileLock, error) {
 	return acquireFileLockWithFlags(lockPath, os.O_CREATE|os.O_RDWR, lockfileExclusiveLock)
 }
 
-func acquireReadOnlyFileLock(lockPath string) (*fileLock, error) {
-	return acquireFileLockWithFlags(lockPath, os.O_RDONLY, 0)
+// acquireFileLockReadOnly acquires a shared LockFileEx lock on lockPath, creating it
+// when the parent directory is writable. When permissions deny opening or creating the
+// lockfile, it still refuses symlinks and returns (nil, nil) for safe direct read.
+func acquireFileLockReadOnly(lockPath string) (*fileLock, error) {
+	fl, err := acquireFileLockWithFlags(lockPath, os.O_RDONLY, 0)
+	if err == nil {
+		return fl, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		fl2, createErr := acquireFileLockWithFlags(lockPath, os.O_CREATE|os.O_RDWR, 0)
+		if createErr == nil {
+			return fl2, nil
+		}
+		if isReadOnlyDirLockErr(createErr) {
+			if serr := checkNoSymlinkLock(lockPath); serr != nil {
+				return nil, serr
+			}
+			return nil, nil
+		}
+		return nil, createErr
+	}
+	if isReadOnlyDirLockErr(err) {
+		if serr := checkNoSymlinkLock(lockPath); serr != nil {
+			return nil, serr
+		}
+		return nil, nil
+	}
+	return nil, err
 }
 
 func (l *fileLock) Unlock() error {

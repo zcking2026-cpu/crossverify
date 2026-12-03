@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -283,7 +284,12 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		var arg struct {
 			CallerFamily string `json:"caller_family,omitempty"`
 		}
-		_ = json.Unmarshal(params.Arguments, &arg)
+		if len(bytes.TrimSpace(params.Arguments)) > 0 {
+			if err := json.Unmarshal(params.Arguments, &arg); err != nil {
+				replyTool(nil, fmt.Errorf("invalid verify_models arguments: %w", err))
+				return
+			}
+		}
 		resp, err := s.svc.ListModels(ctx, arg.CallerFamily, s.getClientName())
 		replyTool(resp, err)
 

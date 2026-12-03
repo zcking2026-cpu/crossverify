@@ -6615,3 +6615,49 @@ func TestPhase3CredentialRedactionAllHookWireFormats(t *testing.T) {
 	})
 }
 
+func TestHookAuthorizerReadOnlySessionsDir(t *testing.T) {
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc ReadOnlyPass() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+
+	sessDir := filepath.Join(t.TempDir(), "sessions")
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	saveV2PassSessionForRepo(t, store, "aud_ro_hook_pass", repo, now)
+
+	if runtime.GOOS != "windows" {
+		// Remove .lock so read-only dir has no lockfile at all, then chmod 0o500.
+		_ = os.Remove(filepath.Join(sessDir, "aud_ro_hook_pass.lock"))
+		if err := os.Chmod(filepath.Join(sessDir, "aud_ro_hook_pass.json"), 0o400); err != nil {
+			t.Fatalf("chmod session json: %v", err)
+		}
+		if err := os.Chmod(sessDir, 0o500); err != nil {
+			t.Fatalf("chmod sessDir 0500: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(sessDir, 0o700)
+			_ = os.Chmod(filepath.Join(sessDir, "aud_ro_hook_pass.json"), 0o600)
+		})
+	} else {
+		// On Windows, mark .lock read-only so exclusive lock opening fails with os.ErrPermission.
+		if err := os.Chmod(filepath.Join(sessDir, "aud_ro_hook_pass.lock"), 0o444); err != nil {
+			t.Fatalf("chmod lock 0444: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(sessDir, "aud_ro_hook_pass.lock"), 0o600) })
+	}
+
+	dec := NewAuthorizer(sessDir).AuthorizeDelivery(DeliveryRequest{
+		Action:  DeliveryCommit,
+		WorkDir: repo,
+		Now:     now.Add(time.Second),
+	})
+	if !dec.Allowed || dec.AuditID != "aud_ro_hook_pass" || dec.AuthorizedBy != "pass_binding" {
+		t.Fatalf("Authorizer on read-only sessionsDir MUST allow valid PASS, got %+v", dec)
+	}
+}
+

@@ -1028,3 +1028,220 @@ func TestPhase3CryptoRandHexAndAtomicWriteOEXCL(t *testing.T) {
 	}
 }
 
+func TestOverrideLocksUnderOverridesDirAndMissingLookupCreatesNoLock(t *testing.T) {
+	base := t.TempDir()
+	sessDir := filepath.Join(base, "sessions")
+	store, err := NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authPath := filepath.Join(base, "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	const pass = "override-lock-isolation-pass"
+	if err := InitHumanOverrideAuth(authPath, pass, now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+
+	// 1. Missing LoadHumanOverride / forged VerifyHumanOverrideToken / missing RevokeHumanOverride
+	//    MUST fail with os.ErrNotExist / ErrOverrideInvalid and leave ZERO .lock files anywhere.
+	missingID := "ovr_0000000000000001"
+	if _, err := store.LoadHumanOverride(missingID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadHumanOverride(missing) expected os.ErrNotExist, got %v", err)
+	}
+	forgedTok := missingID + "." + strings.Repeat("f", 64)
+	if _, err := store.VerifyHumanOverrideToken(forgedTok, authPath, now); !errors.Is(err, ErrOverrideInvalid) {
+		t.Fatalf("VerifyHumanOverrideToken(forged missing) expected ErrOverrideInvalid, got %v", err)
+	}
+	if err := store.RevokeHumanOverride(missingID, now); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RevokeHumanOverride(missing) expected os.ErrNotExist, got %v", err)
+	}
+	if rootEntries, rerr := os.ReadDir(sessDir); rerr != nil || len(rootEntries) != 0 {
+		t.Fatalf("missing override lookups must not create any files or dirs in %s: entries=%+v err=%v", sessDir, rootEntries, rerr)
+	}
+
+	// 2. Create, Load, Verify, and Revoke a real override -> lock file MUST live under overrides/<id>.lock,
+	//    NOT in <sessionsDir>/<id>.lock, and KeyedMutex keyspace must be isolated from audit_id.
+	rawTok, err := store.CreateHumanOverride(&types.HumanOverride{
+		WorkspacePath:       "/tmp/repo",
+		GitDir:              "/tmp/repo/.git",
+		Action:              "commit",
+		Reason:              "lock placement test",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(DefaultOverrideTTL),
+		CommitBinding: &types.PassBinding{
+			HeadSHA:             strings.Repeat("a", 40),
+			TreeSHA:             strings.Repeat("b", 40),
+			FileHashesTracked:   true,
+			DeletedFilesTracked: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride: %v", err)
+	}
+	ovrID, _, _ := strings.Cut(rawTok, ".")
+	if _, err := store.LoadHumanOverride(ovrID); err != nil {
+		t.Fatalf("LoadHumanOverride: %v", err)
+	}
+	if _, err := store.VerifyHumanOverrideToken(rawTok, authPath, now.Add(time.Minute)); err != nil {
+		t.Fatalf("VerifyHumanOverrideToken: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(sessDir, ovrID+".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("override lock MUST NOT exist in sessions root %s, stat err=%v", sessDir, err)
+	}
+	if _, err := os.Stat(filepath.Join(sessDir, "overrides", ovrID+".lock")); err != nil {
+		t.Fatalf("override lock MUST exist under overrides/: %v", err)
+	}
+	// KeyedMutex keyspace isolation: holding audit key == ovrID must NOT block LoadHumanOverride(ovrID).
+	unlockAuditCollision := store.locks.Lock(ovrID)
+	doneLoad := make(chan error, 1)
+	go func() {
+		_, lerr := store.LoadHumanOverride(ovrID)
+		doneLoad <- lerr
+	}()
+	select {
+	case lerr := <-doneLoad:
+		unlockAuditCollision()
+		if lerr != nil {
+			t.Fatalf("LoadHumanOverride with audit key locked failed: %v", lerr)
+		}
+	case <-time.After(2 * time.Second):
+		unlockAuditCollision()
+		t.Fatalf("LoadHumanOverride deadlocked on raw ovrID KeyedMutex key; override keyspace must be isolated")
+	}
+
+	// Read-only overrides dir still allows LoadHumanOverride & VerifyHumanOverrideToken.
+	if runtime.GOOS != "windows" {
+		_ = os.Remove(filepath.Join(sessDir, "overrides", ovrID+".lock"))
+		if err := os.Chmod(filepath.Join(sessDir, "overrides"), 0o500); err != nil {
+			t.Fatalf("chmod overrides 0500: %v", err)
+		}
+		if err := os.Chmod(sessDir, 0o500); err != nil {
+			t.Fatalf("chmod sessDir 0500: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(sessDir, 0o700)
+			_ = os.Chmod(filepath.Join(sessDir, "overrides"), 0o700)
+		})
+		if _, err := store.LoadHumanOverride(ovrID); err != nil {
+			t.Fatalf("LoadHumanOverride in read-only overrides dir failed: %v", err)
+		}
+		if _, err := store.VerifyHumanOverrideToken(rawTok, authPath, now.Add(time.Minute)); err != nil {
+			t.Fatalf("VerifyHumanOverrideToken in read-only overrides dir failed: %v", err)
+		}
+		_ = os.Chmod(sessDir, 0o700)
+		_ = os.Chmod(filepath.Join(sessDir, "overrides"), 0o700)
+	}
+
+	if err := store.RevokeHumanOverride(ovrID, now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("RevokeHumanOverride: %v", err)
+	}
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d after override lifecycle, want 0", got)
+	}
+}
+
+func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
+	commitSHA := strings.Repeat("a", 40)
+	treeSHA := strings.Repeat("b", 40)
+
+	// 1. v1 commit: allowed.
+	v1Commit := &types.HumanOverride{
+		SchemaVersion: 1,
+		OverrideID:    "ovr_0000000000000001",
+		Action:        "commit",
+		CommitBinding: &types.PassBinding{HeadSHA: commitSHA, TreeSHA: treeSHA, FileHashesTracked: true, DeletedFilesTracked: true},
+	}
+	if err := ValidateHumanOverrideRecordForAction(v1Commit, "commit"); err != nil {
+		t.Fatalf("v1 commit expected nil, got %v", err)
+	}
+	if err := ValidateHumanOverrideRecordForAction(v1Commit, "push"); !errors.Is(err, ErrOverrideActionMismatch) {
+		t.Fatalf("action mismatch expected ErrOverrideActionMismatch, got %v", err)
+	}
+
+	// 2. v1 push: non-empty canonical ref allowed & matches same-ref only; empty-ref denied.
+	v1Push := &types.HumanOverride{
+		SchemaVersion:  1,
+		OverrideID:     "ovr_0000000000000002",
+		Action:         "push",
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+	}
+	if err := ValidateHumanOverrideRecordForAction(v1Push, "push"); err != nil {
+		t.Fatalf("v1 push with canonical Ref expected nil, got %v", err)
+	}
+	if known, matched := MatchHumanOverridePushRef(v1Push, "refs/heads/feat", "refs/heads/feat", commitSHA, treeSHA); !known || !matched {
+		t.Fatalf("v1 same-ref push expected known=true matched=true, got known=%v matched=%v", known, matched)
+	}
+	if known, matched := MatchHumanOverridePushRef(v1Push, "refs/heads/feat", "refs/heads/main", commitSHA, treeSHA); known || matched {
+		t.Fatalf("v1 cross-ref push expected known=false matched=false, got known=%v matched=%v", known, matched)
+	}
+	if known, matched := MatchHumanOverridePushRef(v1Push, "refs/heads/feat", "refs/heads/feat", strings.Repeat("c", 40), treeSHA); !known || matched {
+		t.Fatalf("v1 stale SHA push expected known=true matched=false, got known=%v matched=%v", known, matched)
+	}
+
+	v1EmptyPush := &types.HumanOverride{
+		SchemaVersion:  1,
+		OverrideID:     "ovr_0000000000000003",
+		Action:         "push",
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+	}
+	if err := ValidateHumanOverrideRecordForAction(v1EmptyPush, "push"); err != nil {
+		t.Fatalf("v1 empty-ref push structural check expected nil (per-ref matcher rejects wildcard with DenialRefMismatch), got %v", err)
+	}
+	if known, matched := MatchHumanOverridePushRef(v1EmptyPush, "refs/heads/main", "refs/heads/main", commitSHA, treeSHA); known || matched {
+		t.Fatalf("v1 empty-ref push MUST NOT match any ref, got known=%v matched=%v", known, matched)
+	}
+
+	// 3. v1 merge: denied as ErrOverrideInvalid.
+	v1Merge := &types.HumanOverride{
+		SchemaVersion:  1,
+		OverrideID:     "ovr_0000000000000004",
+		Action:         "merge",
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+	}
+	if err := ValidateHumanOverrideRecordForAction(v1Merge, "merge"); !errors.Is(err, ErrOverrideInvalid) {
+		t.Fatalf("v1 merge expected ErrOverrideInvalid, got %v", err)
+	}
+
+	// 4. v2 push (cross-ref) and v2 merge (with target_branch): allowed & exact match.
+	v2Push := &types.HumanOverride{
+		SchemaVersion:  2,
+		OverrideID:     "ovr_0000000000000005",
+		Action:         "push",
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", RemoteRef: "refs/heads/staging", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+	}
+	if err := ValidateHumanOverrideRecordForAction(v2Push, "push"); err != nil {
+		t.Fatalf("v2 push expected nil, got %v", err)
+	}
+	if known, matched := MatchHumanOverridePushRef(v2Push, "refs/heads/feat", "refs/heads/staging", commitSHA, treeSHA); !known || !matched {
+		t.Fatalf("v2 push expected known=true matched=true, got known=%v matched=%v", known, matched)
+	}
+	if known, matched := MatchHumanOverridePushRef(v2Push, "refs/heads/feat", "refs/heads/main", commitSHA, treeSHA); known || matched {
+		t.Fatalf("v2 push wrong remote_ref expected known=false matched=false, got known=%v matched=%v", known, matched)
+	}
+
+	v2Merge := &types.HumanOverride{
+		SchemaVersion:  2,
+		OverrideID:     "ovr_0000000000000006",
+		Action:         "merge",
+		TargetBranch:   "refs/heads/main",
+		AuthorizedRefs: []types.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: commitSHA, TreeSHA: treeSHA}},
+	}
+	if err := ValidateHumanOverrideRecordForAction(v2Merge, "merge"); err != nil {
+		t.Fatalf("v2 merge expected nil, got %v", err)
+	}
+
+	// 5. Unsupported schema version denied as ErrOverrideInvalid.
+	v3Rec := &types.HumanOverride{SchemaVersion: 3, OverrideID: "ovr_0000000000000007", Action: "commit"}
+	if err := ValidateHumanOverrideRecordForAction(v3Rec, "commit"); !errors.Is(err, ErrOverrideInvalid) {
+		t.Fatalf("v3 commit expected ErrOverrideInvalid, got %v", err)
+	}
+}
+
