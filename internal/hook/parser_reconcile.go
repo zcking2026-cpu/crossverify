@@ -460,12 +460,14 @@ func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
 	posixRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPOSIX, true, pctx.RepoKeyResolver)
 	psRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectPowerShell, true, pctx.RepoKeyResolver)
 	hasCmd := hasCmdSensitiveSyntax(cmdLine)
+	var res ParseResult
 	if hasCmd {
 		cmdRes := parseCommandWithDialectState(cmdLine, pctx.BaseDir, DialectCmd, true, pctx.RepoKeyResolver)
-		return reconcileAutoDialectResults(cmdLine, posixRes, psRes, true, cmdRes)
+		res = reconcileAutoDialectResults(cmdLine, posixRes, psRes, true, cmdRes)
+	} else {
+		res = reconcileAutoDialectResults(cmdLine, posixRes, psRes, false, ParseResult{})
 	}
-	res := reconcileAutoDialectResults(cmdLine, posixRes, psRes, false, ParseResult{})
-	if res.ForbiddenCmd == "" && res.Status != ParseUnsupported &&
+	if !hasCmd && res.ForbiddenCmd == "" && res.Status != ParseUnsupported &&
 		(strings.ContainsRune(cmdLine, ';') || strings.ContainsRune(cmdLine, '#') || containsSensitiveTokenWord(cmdLine)) {
 		// Guard against cmd.exe-only smuggling (e.g. `;` as arg char, `#` non-comment, `@` echo-suppression
 		// prefix like `@git push` / `&@git "push"`, or any other cmd.exe-only gated/forbidden invocation).
@@ -540,7 +542,6 @@ func ParseCommandWithContext(cmdLine string, pctx ParseContext) ParseResult {
 					UnsupportedErr:  RedactSensitiveTokens(fmt.Sprintf("CrossVerify gate: cmd.exe dialect rejects command syntax (%s); failing closed.", strictCmd.UnsupportedErr)),
 				}
 			}
-			anyStrictOK = anyStrictOK || strictCmd.Status == ParseOKNonGated
 		}
 		if !anyStrictOK {
 			return ParseResult{
