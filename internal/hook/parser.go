@@ -1491,188 +1491,284 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 		if segSt.depth >= maxWrapperDepth {
 			return failUnsupported(DenialSyntaxWrapperDepth, fmt.Sprintf("shell wrapper nesting exceeded maximum depth (%d)", maxWrapperDepth))
 		}
-		if w.failCode != DenialNone {
-			if segSt.fromXargs {
-				return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking %q cannot be verified statically; failing closed", exe))
-			}
-			return failUnsupported(w.failCode, w.failErr)
-		}
-		if w.noCommand {
-			return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
-		}
 		passPipe := segSt.pipedInto && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start" && exe != "xargs"
 		passInputRedir := segHasInputRedir && !isShellExeName(exe) && exe != "start-process" && exe != "saps" && exe != "start" && exe != "xargs"
 		passFromXargs := segSt.fromXargs || w.childFromXargs
-		childAutoCompat := segSt.autoCompat && w.childDialect == segSt.dialect
 
-		if len(w.childTokens) > 0 {
-			var childSt *parseChainState
-			opaqueTouchedBranch := false
-			opaqueMutated := false
-			if w.childOpaqueGitContext {
-				childSt = segSt.clone()
-				childSt.onBranchSwitch = func(repoKey string, repoOK bool) {
-					opaqueTouchedBranch = true
+		evalSingleWrapper := func(ws wrapperSpec, branchSt *parseChainState) ParseResult {
+			if ws.failCode != DenialNone {
+				if segSt.fromXargs {
+					return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking %q cannot be verified statically; failing closed", exe))
 				}
-				childSt.onRepoMutate = func() {
-					opaqueMutated = true
-				}
-			} else {
-				childSt = segSt.cloneFrame()
+				return failUnsupported(ws.failCode, ws.failErr)
 			}
-			childSt.curDir = w.childDir
-			childSt.indexFile = w.childIndex
-			childSt.gitDir = w.childGitDir
-			childSt.workTree = w.childWorkTree
-			childSt.env = w.childEnv
-			childSt.ignoreEnv = w.childIgnoreEnv
-			childSt.dynGitErr = w.childDynEnvErr
-			childSt.dialect = w.childDialect
-			childSt.autoCompat = childAutoCompat
-			childSt.overrideToken = w.childOverrideToken
-			childSt.depth = segSt.depth + 1
-			childSt.pipedInto = passPipe
-			childSt.inputRedir = passInputRedir
-			childSt.cmdDelayedExp = w.childCmdDelayed
-			childSt.dynUnknownEnv = segSt.dynUnknownEnv && !w.childIgnoreEnv
-			childSt.unknownDirTainted = segSt.unknownDirTainted && w.childDir == segSt.curDir
-			childSt.prevSep = ""
-			childSt.fromXargs = passFromXargs
+			if ws.noCommand {
+				return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
+			}
+			childAutoCompat := segSt.autoCompat && ws.childDialect == segSt.dialect
 
-			childRes := evaluateCommandTokens(w.childTokens, childSt)
-			if childRes.ForbiddenCmd != "" || childRes.Status == ParseUnsupported {
+			if len(ws.childTokens) > 0 {
+				var childSt *parseChainState
+				opaqueTouchedBranch := false
+				opaqueMutated := false
+				if ws.childOpaqueGitContext {
+					childSt = branchSt.clone()
+					childSt.onBranchSwitch = func(repoKey string, repoOK bool) {
+						opaqueTouchedBranch = true
+					}
+					childSt.onRepoMutate = func() {
+						opaqueMutated = true
+					}
+				} else {
+					childSt = branchSt.cloneFrame()
+				}
+				childSt.curDir = ws.childDir
+				childSt.indexFile = ws.childIndex
+				childSt.gitDir = ws.childGitDir
+				childSt.workTree = ws.childWorkTree
+				childSt.env = ws.childEnv
+				childSt.ignoreEnv = ws.childIgnoreEnv
+				childSt.dynGitErr = ws.childDynEnvErr
+				childSt.dialect = ws.childDialect
+				childSt.autoCompat = childAutoCompat
+				childSt.overrideToken = ws.childOverrideToken
+				childSt.depth = segSt.depth + 1
+				childSt.pipedInto = passPipe
+				childSt.inputRedir = passInputRedir
+				childSt.cmdDelayedExp = ws.childCmdDelayed
+				childSt.dynUnknownEnv = segSt.dynUnknownEnv && !ws.childIgnoreEnv
+				childSt.unknownDirTainted = segSt.unknownDirTainted && ws.childDir == segSt.curDir
+				childSt.prevSep = ""
+				childSt.fromXargs = passFromXargs
+
+				childRes := evaluateCommandTokens(ws.childTokens, childSt)
+				if childRes.ForbiddenCmd != "" || childRes.Status == ParseUnsupported {
+					return childRes
+				}
+				if segSt.fromXargs && isShellExeName(exe) {
+					return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking shell %q cannot be verified statically; failing closed", exe))
+				}
+				if ws.childOpaqueGitContext {
+					if childRes.Status == ParseOKGated {
+						return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("%s alters account/home Git configuration context; failing closed on gated Git command", exe))
+					}
+					taintIfOpaqueWrapperStateChanged(
+						branchSt,
+						opaqueTouchedBranch || opaqueMutated,
+						*childSt.unknownBranchTainted, *branchSt.unknownBranchTainted,
+						*childSt.unknownRepoMutated, *branchSt.unknownRepoMutated,
+						childSt.branchHints, branchSt.branchHints,
+						childSt.mutatedRepos, branchSt.mutatedRepos,
+					)
+				}
 				return childRes
 			}
-			if segSt.fromXargs && isShellExeName(exe) {
-				return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking shell %q cannot be verified statically; failing closed", exe))
+
+			variants := make([]string, 0, 1+len(ws.altChildScripts))
+			variants = append(variants, ws.childScript)
+			variants = append(variants, ws.altChildScripts...)
+
+			baseHints := cloneBranchHints(branchSt.branchHints)
+			baseUnknownBranch := *branchSt.unknownBranchTainted
+			baseMutated := cloneBoolMap(branchSt.mutatedRepos)
+			baseUnknownMutated := *branchSt.unknownRepoMutated
+
+			mergedHints := cloneBranchHints(baseHints)
+			mergedUnknownBranch := baseUnknownBranch
+			mergedMutated := cloneBoolMap(baseMutated)
+			mergedUnknownMutated := baseUnknownMutated
+			deletedFromBase := make(map[string]bool)
+			anyVariantBecameUnknown := false
+			opaqueTouchedBranch := false
+			opaqueMutated := false
+			vOnBranchSwitch := branchSt.onBranchSwitch
+			vOnRepoMutate := branchSt.onRepoMutate
+			if ws.childOpaqueGitContext {
+				vOnBranchSwitch = func(repoKey string, repoOK bool) {
+					opaqueTouchedBranch = true
+				}
+				vOnRepoMutate = func() {
+					opaqueMutated = true
+				}
 			}
-			if w.childOpaqueGitContext {
-				if childRes.Status == ParseOKGated {
+
+			var combinedTargets []commitTarget
+			var firstUnsupported *ParseResult
+
+			for _, script := range variants {
+				vSt := branchSt.clone()
+				vSt.curDir = ws.childDir
+				vSt.indexFile = ws.childIndex
+				vSt.gitDir = ws.childGitDir
+				vSt.workTree = ws.childWorkTree
+				vSt.env = ws.childEnv
+				vSt.ignoreEnv = ws.childIgnoreEnv
+				vSt.dynGitErr = ws.childDynEnvErr
+				vSt.dialect = ws.childDialect
+				vSt.autoCompat = childAutoCompat
+				vSt.overrideToken = ws.childOverrideToken
+				vSt.depth = segSt.depth + 1
+				vSt.pipedInto = passPipe
+				vSt.inputRedir = passInputRedir
+				vSt.cmdDelayedExp = ws.childCmdDelayed
+				vSt.posixPhysicalCD = false
+				vSt.onBranchSwitch = vOnBranchSwitch
+				vSt.onRepoMutate = vOnRepoMutate
+				vSt.onEnvMutate = nil
+
+				vRes := parseCommandRecursive(script, vSt)
+				if vRes.ForbiddenCmd != "" {
+					return vRes
+				}
+				if vRes.Status == ParseUnsupported {
+					if firstUnsupported == nil {
+						u := vRes
+						firstUnsupported = &u
+					}
+					continue
+				}
+				if vRes.Status == ParseOKGated {
+					combinedTargets = appendMergedVariantTargets(combinedTargets, vRes.Targets)
+				}
+				mergedHints, mergedMutated = mergeWrapperVariantStates(
+					len(variants) == 1,
+					baseHints, baseUnknownBranch,
+					vSt.branchHints, *vSt.unknownBranchTainted,
+					vSt.mutatedRepos, *vSt.unknownRepoMutated,
+					mergedHints, &mergedUnknownBranch,
+					mergedMutated, &mergedUnknownMutated,
+					deletedFromBase, &anyVariantBecameUnknown,
+				)
+			}
+
+			if segSt.fromXargs && (isShellExeName(exe) || len(combinedTargets) > 0) {
+				return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking %q cannot be verified statically; failing closed", exe))
+			}
+			if ws.childOpaqueGitContext {
+				if firstUnsupported != nil {
+					return *firstUnsupported
+				}
+				if len(combinedTargets) > 0 {
 					return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("%s alters account/home Git configuration context; failing closed on gated Git command", exe))
 				}
 				taintIfOpaqueWrapperStateChanged(
-					segSt,
+					branchSt,
 					opaqueTouchedBranch || opaqueMutated,
-					*childSt.unknownBranchTainted, *segSt.unknownBranchTainted,
-					*childSt.unknownRepoMutated, *segSt.unknownRepoMutated,
-					childSt.branchHints, segSt.branchHints,
-					childSt.mutatedRepos, segSt.mutatedRepos,
+					mergedUnknownBranch, baseUnknownBranch,
+					mergedUnknownMutated, baseUnknownMutated,
+					mergedHints, baseHints,
+					mergedMutated, baseMutated,
 				)
+				return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
 			}
-			return childRes
-		}
 
-		variants := make([]string, 0, 1+len(w.altChildScripts))
-		variants = append(variants, w.childScript)
-		variants = append(variants, w.altChildScripts...)
-
-		baseHints := cloneBranchHints(segSt.branchHints)
-		baseUnknownBranch := *segSt.unknownBranchTainted
-		baseMutated := cloneBoolMap(segSt.mutatedRepos)
-		baseUnknownMutated := *segSt.unknownRepoMutated
-
-		mergedHints := cloneBranchHints(baseHints)
-		mergedUnknownBranch := baseUnknownBranch
-		mergedMutated := cloneBoolMap(baseMutated)
-		mergedUnknownMutated := baseUnknownMutated
-		deletedFromBase := make(map[string]bool)
-		anyVariantBecameUnknown := false
-		opaqueTouchedBranch := false
-		opaqueMutated := false
-		vOnBranchSwitch := segSt.onBranchSwitch
-		vOnRepoMutate := segSt.onRepoMutate
-		if w.childOpaqueGitContext {
-			vOnBranchSwitch = func(repoKey string, repoOK bool) {
-				opaqueTouchedBranch = true
+			clear(branchSt.branchHints)
+			for k, v := range mergedHints {
+				branchSt.branchHints[k] = v
 			}
-			vOnRepoMutate = func() {
-				opaqueMutated = true
+			*branchSt.unknownBranchTainted = mergedUnknownBranch
+			clear(branchSt.mutatedRepos)
+			for k, v := range mergedMutated {
+				branchSt.mutatedRepos[k] = v
 			}
-		}
+			*branchSt.unknownRepoMutated = mergedUnknownMutated
 
-		var combinedTargets []commitTarget
-		var firstUnsupported *ParseResult
-
-		for _, script := range variants {
-			vSt := segSt.clone()
-			vSt.curDir = w.childDir
-			vSt.indexFile = w.childIndex
-			vSt.gitDir = w.childGitDir
-			vSt.workTree = w.childWorkTree
-			vSt.env = w.childEnv
-			vSt.ignoreEnv = w.childIgnoreEnv
-			vSt.dynGitErr = w.childDynEnvErr
-			vSt.dialect = w.childDialect
-			vSt.autoCompat = childAutoCompat
-			vSt.overrideToken = w.childOverrideToken
-			vSt.depth = segSt.depth + 1
-			vSt.pipedInto = passPipe
-			vSt.inputRedir = passInputRedir
-			vSt.cmdDelayedExp = w.childCmdDelayed
-			vSt.posixPhysicalCD = false
-			vSt.onBranchSwitch = vOnBranchSwitch
-			vSt.onRepoMutate = vOnRepoMutate
-			vSt.onEnvMutate = nil
-
-			vRes := parseCommandRecursive(script, vSt)
-			if vRes.ForbiddenCmd != "" {
-				return vRes
-			}
-			if vRes.Status == ParseUnsupported {
-				if firstUnsupported == nil {
-					u := vRes
-					firstUnsupported = &u
-				}
-				continue
-			}
-			if vRes.Status == ParseOKGated {
-				combinedTargets = appendMergedVariantTargets(combinedTargets, vRes.Targets)
-			}
-			mergedHints, mergedMutated = mergeWrapperVariantStates(
-				len(variants) == 1,
-				baseHints, baseUnknownBranch,
-				vSt.branchHints, *vSt.unknownBranchTainted,
-				vSt.mutatedRepos, *vSt.unknownRepoMutated,
-				mergedHints, &mergedUnknownBranch,
-				mergedMutated, &mergedUnknownMutated,
-				deletedFromBase, &anyVariantBecameUnknown,
-			)
-		}
-
-		if segSt.fromXargs && (isShellExeName(exe) || len(combinedTargets) > 0) {
-			return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking %q cannot be verified statically; failing closed", exe))
-		}
-		if w.childOpaqueGitContext {
 			if firstUnsupported != nil {
 				return *firstUnsupported
 			}
 			if len(combinedTargets) > 0 {
-				return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("%s alters account/home Git configuration context; failing closed on gated Git command", exe))
+				return ParseResult{
+					Status:  ParseOKGated,
+					Dialect: segSt.dialect,
+					Targets: combinedTargets,
+				}
 			}
-			taintIfOpaqueWrapperStateChanged(
-				segSt,
-				opaqueTouchedBranch || opaqueMutated,
-				mergedUnknownBranch, baseUnknownBranch,
-				mergedUnknownMutated, baseUnknownMutated,
-				mergedHints, baseHints,
-				mergedMutated, baseMutated,
-			)
 			return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
 		}
 
-		clear(segSt.branchHints)
-		for k, v := range mergedHints {
-			segSt.branchHints[k] = v
+		if w.altChild == nil {
+			return evalSingleWrapper(w, segSt)
 		}
-		*segSt.unknownBranchTainted = mergedUnknownBranch
-		clear(segSt.mutatedRepos)
-		for k, v := range mergedMutated {
-			segSt.mutatedRepos[k] = v
+
+		type altBranchState struct {
+			hints          map[string]branchHintState
+			unknownBranch  bool
+			mutated        map[string]bool
+			unknownMutated bool
 		}
-		*segSt.unknownRepoMutated = mergedUnknownMutated
+		var combinedTargets []commitTarget
+		var firstUnsupported *ParseResult
+		var branchStates []altBranchState
+
+		for cur := &w; cur != nil; cur = cur.altChild {
+			ws := *cur
+			ws.altChild = nil
+			bSt := segSt.clone()
+			bRes := evalSingleWrapper(ws, bSt)
+			if bRes.ForbiddenCmd != "" {
+				return bRes
+			}
+			if bRes.Status == ParseUnsupported {
+				if firstUnsupported == nil {
+					u := bRes
+					firstUnsupported = &u
+				}
+				continue
+			}
+			if bRes.Status == ParseOKGated {
+				combinedTargets = appendMergedVariantTargets(combinedTargets, bRes.Targets)
+			}
+			branchStates = append(branchStates, altBranchState{
+				hints:          bSt.branchHints,
+				unknownBranch:  *bSt.unknownBranchTainted,
+				mutated:        bSt.mutatedRepos,
+				unknownMutated: *bSt.unknownRepoMutated,
+			})
+		}
 
 		if firstUnsupported != nil {
 			return *firstUnsupported
+		}
+		if len(branchStates) > 0 {
+			mergedHints := cloneBranchHints(branchStates[0].hints)
+			mergedUnknownBranch := branchStates[0].unknownBranch
+			mergedMutated := cloneBoolMap(branchStates[0].mutated)
+			mergedUnknownMutated := branchStates[0].unknownMutated
+
+			for _, bs := range branchStates[1:] {
+				mergedUnknownMutated = mergedUnknownMutated || bs.unknownMutated
+				for k, v := range bs.mutated {
+					if v {
+						mergedMutated[k] = true
+					}
+				}
+				if bs.unknownBranch != mergedUnknownBranch {
+					mergedUnknownBranch = true
+					clear(mergedHints)
+				} else {
+					for k := range mergedHints {
+						if _, ok := bs.hints[k]; !ok {
+							mergedHints[k] = branchHintState{detached: true}
+						}
+					}
+					mergeChildBranchHints(mergedHints, &mergedUnknownBranch, bs.hints, bs.unknownBranch)
+				}
+			}
+
+			clear(segSt.branchHints)
+			for k, v := range mergedHints {
+				segSt.branchHints[k] = v
+			}
+			*segSt.unknownBranchTainted = mergedUnknownBranch
+			clear(segSt.mutatedRepos)
+			for k, v := range mergedMutated {
+				segSt.mutatedRepos[k] = v
+			}
+			*segSt.unknownRepoMutated = mergedUnknownMutated
+		}
+
+		if segSt.fromXargs && (isShellExeName(exe) || len(combinedTargets) > 0) {
+			return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("xargs invoking %q cannot be verified statically; failing closed", exe))
 		}
 		if len(combinedTargets) > 0 {
 			return ParseResult{

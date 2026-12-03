@@ -10,6 +10,7 @@ type wrapperSpec struct {
 	childTokens           []shellToken
 	childScript           string
 	altChildScripts       []string
+	altChild              *wrapperSpec
 	childDialect          ShellDialect
 	childDir              string
 	childEnv              map[string]trackedEnvValue

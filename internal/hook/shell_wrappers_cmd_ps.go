@@ -76,6 +76,45 @@ func flattenStartProcessArgs(toks []shellToken) ([]shellToken, bool) {
 	return out, true
 }
 
+func sameShellToken(a, b shellToken) bool {
+	if a.val != b.val || a.raw != b.raw || a.quoted != b.quoted ||
+		a.hasExpand != b.hasExpand || a.hasPctExpand != b.hasPctExpand ||
+		a.hasCmdSub != b.hasCmdSub || a.isBlock != b.isBlock ||
+		a.isParenExpr != b.isParenExpr || a.hasInputRedir != b.hasInputRedir ||
+		len(a.cmdSubs) != len(b.cmdSubs) || len(a.commaElems) != len(b.commaElems) {
+		return false
+	}
+	for i := range a.cmdSubs {
+		if a.cmdSubs[i] != b.cmdSubs[i] {
+			return false
+		}
+	}
+	for i := range a.commaElems {
+		if !sameShellToken(a.commaElems[i], b.commaElems[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameWrapperChildTokens(a, b wrapperSpec) bool {
+	if a.failCode != b.failCode || a.noCommand != b.noCommand ||
+		a.childDir != b.childDir || a.childScript != "" || b.childScript != "" ||
+		len(a.altChildScripts) != 0 || len(b.altChildScripts) != 0 ||
+		a.childIgnoreEnv != b.childIgnoreEnv || a.childIndex != b.childIndex ||
+		a.childGitDir != b.childGitDir || a.childWorkTree != b.childWorkTree ||
+		a.childOverrideToken != b.childOverrideToken || a.childDynEnvErr != b.childDynEnvErr ||
+		len(a.childTokens) == 0 || len(a.childTokens) != len(b.childTokens) {
+		return false
+	}
+	for i := range a.childTokens {
+		if !sameShellToken(a.childTokens[i], b.childTokens[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func unwrapWindowsWrapper(exe string, tokens []shellToken, dialect ShellDialect, autoCompat bool, res wrapperSpec) (wrapperSpec, bool) {
 	switch exe {
 	case "cmd", "cmd.exe":
@@ -89,7 +128,18 @@ func unwrapWindowsWrapper(exe string, tokens []shellToken, dialect ShellDialect,
 		if dialect == DialectCmd || (autoCompat && exe == "start" && len(tokens) > 1 && strings.HasPrefix(tokens[1].val, "/") && !tokens[1].quoted) {
 			return unwrapCmdStartWrapper(tokens, dialect, res), true
 		}
-		return unwrapStartProcessWrapper(tokens, res), true
+		psRes := unwrapStartProcessWrapper(tokens, res)
+		if autoCompat && exe == "start" {
+			if psRes.failCode != DenialNone {
+				return psRes, true
+			}
+			cmdRes := unwrapCmdStartWrapper(tokens, dialect, res)
+			if !sameWrapperChildTokens(psRes, cmdRes) {
+				cmdCopy := cmdRes
+				psRes.altChild = &cmdCopy
+			}
+		}
+		return psRes, true
 	}
 	return res, false
 }
@@ -349,6 +399,11 @@ func unwrapStartProcessWrapper(tokens []shellToken, res wrapperSpec) wrapperSpec
 			flagName, colonVal, hasColon := splitPSFlagColon(tok.val)
 			switch {
 			case flagName == "-filepath" || (len(flagName) >= 3 && strings.HasPrefix("-filepath", flagName)):
+				if fileTok != nil {
+					res.failCode = DenialUnsupportedSyntax
+					res.failErr = "Start-Process duplicate -FilePath; failing closed"
+					return res
+				}
 				vt, ok := takePSFlagVal(tokens, &j, hasColon, colonVal)
 				if !ok {
 					res.failCode = DenialUnsupportedSyntax
@@ -404,6 +459,12 @@ func unwrapStartProcessWrapper(tokens []shellToken, res wrapperSpec) wrapperSpec
 	}
 	if len(argToks) == 0 && len(pos) > 0 {
 		argToks = pos
+		pos = nil
+	}
+	if len(pos) > 0 {
+		res.failCode = DenialUnsupportedSyntax
+		res.failErr = "Start-Process unexpected extra positional arguments; failing closed"
+		return res
 	}
 	if fileTok == nil || strings.TrimSpace(fileTok.val) == "" {
 		res.failCode = DenialUnsupportedSyntax

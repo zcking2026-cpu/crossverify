@@ -1207,6 +1207,16 @@ func TestMCPToolErrorShapeMatrixAndHappyTriageAndIdempotentCancel(t *testing.T) 
 		})
 		assertMCPToolErrorContains(t, recv(), tc.name, tc.substr)
 	}
+	if sessDir := filepath.Dir(failResp.SessionPath); sessDir != "" {
+		for _, missingID := range []string{"aud_unknown_cancel", "aud_unknown_status", "aud_unknown_reverify"} {
+			for _, ext := range []string{".lock", ".json", ".cancel"} {
+				p := filepath.Join(sessDir, missingID+ext)
+				if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("unknown audit %s created orphan file %s (stat err=%v)", missingID, p, statErr)
+				}
+			}
+		}
+	}
 
 	// Running-audit conflict on verify_reverify.
 	nextID++
@@ -1304,6 +1314,53 @@ func TestMCPToolErrorShapeMatrixAndHappyTriageAndIdempotentCancel(t *testing.T) 
 	}
 	if unreachModels.MagpieReachable || strings.TrimSpace(unreachModels.MagpieError) == "" {
 		t.Fatalf("expected magpie_reachable=false and non-empty magpie_error, got %+v", unreachModels)
+	}
+}
+
+func TestMCPVerifyCancelMissingIDCreatesZeroSessionDirFiles(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	svc := orchestrator.New(config.DefaultConfig(), store, engine.NewRegistry(), prompts.NewBuilder(""))
+	send, recv, shutdown := startTestServer(t, svc)
+	t.Cleanup(shutdown)
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"clientInfo":      map[string]any{"name": "antigravity", "version": "1.0"},
+		},
+	})
+	_ = recv()
+
+	const missingID = "aud_nonexistent_cancel_test"
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "verify_cancel",
+			"arguments": map[string]any{"audit_id": missingID},
+		},
+	})
+	assertMCPToolErrorContains(t, recv(), "verify_cancel_nonexistent", missingID)
+
+	entries, err := os.ReadDir(sessDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", sessDir, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, ent := range entries {
+			names = append(names, ent.Name())
+		}
+		t.Fatalf("verify_cancel on missing audit %q created orphan files in sessions dir: %v", missingID, names)
+	}
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
 	}
 }
 

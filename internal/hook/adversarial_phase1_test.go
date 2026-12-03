@@ -1037,4 +1037,162 @@ func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
 			}
 		}
 	}
+
+	// 10. Fuzz-discovered Start-Process extra positional arguments & dual-dialect `start` ambiguity.
+	t.Run("StartProcessAndDualDialectStart", func(t *testing.T) {
+		reviewedRepo := initTestRepo(t)
+		unrevRepo := initTestRepo(t)
+		_ = os.WriteFile(filepath.Join(unrevRepo, "dirty.go"), []byte("package app\n"), 0o600)
+		runGitTestCmd(t, unrevRepo, nil, "checkout", "-b", "feature")
+
+		sessDir := t.TempDir()
+		store, _ := session.NewStore(sessDir)
+		saveV2PassSessionForRepo(t, store, "aud_start_rev", reviewedRepo, time.Now().UTC())
+
+		// Extra positional args alongside -ArgumentList must fail closed (never drop positional tokens).
+		for _, cmdLine := range []string{
+			`StArt git "puSh" -Arg 0`,
+			`Start-Process git "puSh" -Arg 0`,
+			`saps git "puSh" -Arg 0`,
+			`Start-Process git push -ArgumentList ""`,
+		} {
+			for _, d := range []ShellDialect{DialectAuto, DialectPowerShell} {
+				res := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: baseDir, HostDialect: d})
+				if res.Status != ParseUnsupported || res.UnsupportedCode != DenialUnsupportedSyntax {
+					t.Fatalf("dialect=%s %q expected ParseUnsupported(%s), got %+v", d, cmdLine, DenialUnsupportedSyntax, res)
+				}
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, cmdLine); dec != "deny" {
+				t.Fatalf("RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+			}
+		}
+
+		// Duplicate -FilePath in Start-Process must fail closed.
+		for _, dupCmd := range []string{
+			`Start-Process -FilePath git -FilePath echo push`,
+			`Start-Process -FilePath echo -FilePath git -ArgumentList push`,
+			`start -FilePath git -FilePath:echo push`,
+			`Start-Process -FilePath git -FilePath`,
+		} {
+			for _, d := range []ShellDialect{DialectAuto, DialectPowerShell} {
+				res := ParseCommandWithContext(dupCmd, ParseContext{BaseDir: baseDir, HostDialect: d})
+				if res.Status != ParseUnsupported || res.UnsupportedCode != DenialUnsupportedSyntax {
+					t.Fatalf("dialect=%s duplicate -FilePath %q expected ParseUnsupported(%s), got %+v", d, dupCmd, DenialUnsupportedSyntax, res)
+				}
+			}
+		}
+
+		// Dual-dialect `start` ambiguity under DialectAuto vs DialectCmd.
+		for _, gatedCmd := range []string{
+			`start "title" git push`,
+			`start git push -FilePath echo`,
+			`start git "push origin"`,
+			`start -FilePath git -ArgumentList push`,
+		} {
+			resAuto := ParseCommandWithContext(gatedCmd, ParseContext{BaseDir: unrevRepo, HostDialect: DialectAuto})
+			if resAuto.Status != ParseOKGated || len(resAuto.Targets) < 1 || resAuto.Targets[0].action != string(DeliveryPush) {
+				t.Fatalf("dialect=auto %q expected ParseOKGated push, got %+v", gatedCmd, resAuto)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, unrevRepo, gatedCmd); dec != "deny" {
+				t.Fatalf("RunPreTool(%q) on unreviewed repo expected deny, got %s", gatedCmd, raw)
+			}
+		}
+		for _, cmdOnlyGated := range []string{
+			`start "title" git push`,
+			`start git push -FilePath echo`,
+		} {
+			resCmd := ParseCommandWithContext(cmdOnlyGated, ParseContext{BaseDir: unrevRepo, HostDialect: DialectCmd})
+			if resCmd.Status != ParseOKGated || len(resCmd.Targets) != 1 || resCmd.Targets[0].action != string(DeliveryPush) {
+				t.Fatalf("dialect=cmd %q expected ParseOKGated push, got %+v", cmdOnlyGated, resCmd)
+			}
+		}
+		if resPS := ParseCommandWithContext(`start -FilePath git -ArgumentList push`, ParseContext{BaseDir: unrevRepo, HostDialect: DialectPowerShell}); resPS.Status != ParseOKGated || len(resPS.Targets) != 1 || resPS.Targets[0].action != string(DeliveryPush) {
+			t.Fatalf("dialect=powershell start -FilePath git -ArgumentList push expected ParseOKGated push, got %+v", resPS)
+		}
+
+		// `start "title" /D <dir> git push` must catch gated push targeting <dir> in DialectAuto and DialectCmd.
+		startOtherCmd := fmt.Sprintf(`start "title" /D "%s" git push`, filepath.ToSlash(unrevRepo))
+		for _, d := range []ShellDialect{DialectAuto, DialectCmd} {
+			res := ParseCommandWithContext(startOtherCmd, ParseContext{BaseDir: reviewedRepo, HostDialect: d})
+			if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != string(DeliveryPush) || !sameTargetWorkDir(res.Targets[0].workDir, unrevRepo) {
+				t.Fatalf("dialect=%s %q expected ParseOKGated push in %q, got %+v", d, startOtherCmd, unrevRepo, res)
+			}
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, reviewedRepo, startOtherCmd); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) from reviewedRepo into unreviewedRepo expected deny, got %s", startOtherCmd, raw)
+		}
+		if res := ParseCommandWithContext(`start "title" /D /other git push`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != string(DeliveryPush) || res.Targets[0].workDir != resolveDirStep(baseDir, "/other") {
+			t.Fatalf("dialect=auto `start \"title\" /D /other git push` expected ParseOKGated push in %q, got %+v", resolveDirStep(baseDir, "/other"), res)
+		}
+
+		// CMD /flag failures after quoted title & forbidden crossverify under dual-dialect `start`.
+		for _, failCmd := range []string{
+			`start "title" /badflag`,
+			`start "title" /D $DYN git push`,
+			`start "crossverify" /badflag approve`,
+		} {
+			if res := ParseCommandWithContext(failCmd, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseUnsupported {
+				t.Fatalf("dialect=auto %q expected ParseUnsupported, got %+v", failCmd, res)
+			}
+		}
+		for _, forbCmd := range []string{
+			`start "title" crossverify approve --id aud_1 --reason x`,
+			`start "approve" -FilePath crossverify`,
+			`start "approve" /badflag -FilePath crossverify`,
+		} {
+			if res := ParseCommandWithContext(forbCmd, ParseContext{BaseDir: unrevRepo, HostDialect: DialectAuto}); res.ForbiddenCmd != "crossverify approve" {
+				t.Fatalf("dialect=auto %q expected ForbiddenCmd=crossverify approve, got %+v", forbCmd, res)
+			}
+		}
+		if res := ParseCommandWithContext(`start "title" crossverify approve --id aud_1 --reason x`, ParseContext{BaseDir: unrevRepo, HostDialect: DialectCmd}); res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("dialect=cmd start title crossverify approve expected ForbiddenCmd, got %+v", res)
+		}
+
+		// Diverging branch hints across PS vs CMD `start` branches must taint (detach) rather than trusting one branch,
+		// while agreeing branches preserve branchHint.
+		mainRepo := initTestRepo(t)
+		_ = os.WriteFile(filepath.Join(mainRepo, "dirty.go"), []byte("package app\n"), 0o600)
+		startCheckoutMainCmd := `start "echo" git checkout feature && git commit -m ok`
+		resMainCheckout := ParseCommandWithContext(startCheckoutMainCmd, ParseContext{
+			BaseDir:         mainRepo,
+			HostDialect:     DialectAuto,
+			RepoKeyResolver: resolveRepoKeysAdapter,
+		})
+		if resMainCheckout.Status != ParseOKGated || len(resMainCheckout.Targets) != 1 || !resMainCheckout.Targets[0].branchHintDetached || resMainCheckout.Targets[0].branchHint != "" {
+			t.Fatalf("diverging start checkout from main expected branchHintDetached=true and empty branchHint, got %+v", resMainCheckout)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, mainRepo, startCheckoutMainCmd); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) on main repo expected deny, got %s", startCheckoutMainCmd, raw)
+		}
+
+		divBranchCmd := `git checkout feature && start "echo" git checkout main && git commit -m ok`
+		resDiv := ParseCommandWithContext(divBranchCmd, ParseContext{
+			BaseDir:         unrevRepo,
+			HostDialect:     DialectAuto,
+			RepoKeyResolver: resolveRepoKeysAdapter,
+		})
+		if resDiv.Status != ParseOKGated || len(resDiv.Targets) != 1 || !resDiv.Targets[0].branchHintDetached || resDiv.Targets[0].branchHint != "" {
+			t.Fatalf("diverging start branch checkout expected branchHintDetached=true and empty branchHint, got %+v", resDiv)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, unrevRepo, divBranchCmd); dec != "deny" {
+			t.Fatalf("RunPreTool(%q) expected deny due to detached/diverging branch hint, got %s", divBranchCmd, raw)
+		}
+
+		agreeBranchCmd := `git checkout feature && start "echo" git status && git commit -m ok`
+		resAgree := ParseCommandWithContext(agreeBranchCmd, ParseContext{
+			BaseDir:         unrevRepo,
+			HostDialect:     DialectAuto,
+			RepoKeyResolver: resolveRepoKeysAdapter,
+		})
+		if resAgree.Status != ParseOKGated || len(resAgree.Targets) != 1 || resAgree.Targets[0].branchHint != "feature" || resAgree.Targets[0].branchHintDetached {
+			t.Fatalf("benign start preserving branchHint expected branchHint=feature detached=false, got %+v", resAgree)
+		}
+
+		// Benign `start echo hello` remains ParseOKNonGated across all dialects.
+		for _, d := range []ShellDialect{DialectAuto, DialectPowerShell, DialectCmd, DialectPOSIX} {
+			if res := ParseCommandWithContext(`start echo hello`, ParseContext{BaseDir: baseDir, HostDialect: d}); res.Status != ParseOKNonGated {
+				t.Fatalf("dialect=%s `start echo hello` expected ParseOKNonGated, got %+v", d, res)
+			}
+		}
+	})
 }

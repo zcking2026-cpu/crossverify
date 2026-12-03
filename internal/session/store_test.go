@@ -499,3 +499,157 @@ func TestStoreApproveAuditAndCollectUnresolvedFindings(t *testing.T) {
 		t.Fatalf("AcknowledgedIDs = %v, want %v", updated.HumanApproval.AcknowledgedIDs, wantIDs)
 	}
 }
+
+func TestStoreNonexistentSessionAndCancelMarkerLeaveNoOrphanLocks(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	assertEmptyDirAndNoLocks := func(op string) {
+		t.Helper()
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			t.Fatalf("%s ReadDir: %v", op, rerr)
+		}
+		if len(entries) != 0 {
+			names := make([]string, 0, len(entries))
+			for _, ent := range entries {
+				names = append(names, ent.Name())
+			}
+			t.Fatalf("%s left orphaned files in sessions dir: %v", op, names)
+		}
+		if got := store.ActiveLockCount(); got != 0 {
+			t.Fatalf("%s ActiveLockCount = %d, want 0", op, got)
+		}
+	}
+
+	if _, err := store.Update("aud_missing_update", func(s *persistence.Session) error {
+		t.Fatalf("Update callback must not be invoked for nonexistent session")
+		return nil
+	}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Update(missing) expected os.ErrNotExist, got %v", err)
+	}
+	assertEmptyDirAndNoLocks("Update(missing)")
+
+	if _, err := store.UpdateTx("aud_missing_updatetx", func(s *persistence.Session, tx *StoreTx) error {
+		t.Fatalf("UpdateTx callback must not be invoked for nonexistent session")
+		return nil
+	}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("UpdateTx(missing) expected os.ErrNotExist, got %v", err)
+	}
+	assertEmptyDirAndNoLocks("UpdateTx(missing)")
+
+	if store.IsCancelRequested("aud_missing_iscancel") {
+		t.Fatalf("IsCancelRequested(missing) = true, want false")
+	}
+	assertEmptyDirAndNoLocks("IsCancelRequested(missing)")
+
+	if store.IsCancelRequestedForAttempt("aud_missing_iscancel_att", "att_1") {
+		t.Fatalf("IsCancelRequestedForAttempt(missing) = true, want false")
+	}
+	assertEmptyDirAndNoLocks("IsCancelRequestedForAttempt(missing)")
+
+	if err := store.ClearCancelMarker("aud_missing_clear"); err != nil {
+		t.Fatalf("ClearCancelMarker(missing) expected nil, got %v", err)
+	}
+	assertEmptyDirAndNoLocks("ClearCancelMarker(missing)")
+
+	// Save must still create a brand-new session cleanly, and querying/clearing absent cancel
+	// markers on an existing session without a .lock file must not recreate .lock.
+	const newID = "aud_brand_new_session"
+	if err := store.Save(&persistence.Session{
+		AuditID:       newID,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		Reviewers:     map[string]*persistence.ReviewerState{},
+	}); err != nil {
+		t.Fatalf("Save(brand new): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, newID+".json")); err != nil {
+		t.Fatalf("expected brand-new session JSON on disk: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, newID+".lock")); err != nil {
+		t.Fatalf("remove initial .lock for clean check: %v", err)
+	}
+	if store.IsCancelRequested(newID) {
+		t.Fatalf("IsCancelRequested(%s) = true before marker written", newID)
+	}
+	if err := store.ClearCancelMarker(newID); err != nil {
+		t.Fatalf("ClearCancelMarker(%s) without marker: %v", newID, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, newID+".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("absent cancel-marker check/clear recreated .lock: stat err=%v", err)
+	}
+	if _, err := store.UpdateTx(newID, func(s *persistence.Session, tx *StoreTx) error {
+		s.TotalRounds++
+		return tx.WriteCancelMarker("att_new_1")
+	}); err != nil {
+		t.Fatalf("UpdateTx(%s): %v", newID, err)
+	}
+	if !store.IsCancelRequestedForAttempt(newID, "att_new_1") {
+		t.Fatalf("expected cancel marker for att_new_1 after UpdateTx")
+	}
+	if err := store.ClearCancelMarker(newID); err != nil {
+		t.Fatalf("ClearCancelMarker(%s) existing marker: %v", newID, err)
+	}
+	if store.IsCancelRequested(newID) {
+		t.Fatalf("expected false after ClearCancelMarker on existing marker")
+	}
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
+	}
+}
+
+func TestStoreSymlinkSessionAndCancelMarkerRefusedWithoutCreatingLock(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "sessions")
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	target := filepath.Join(base, "victim.txt")
+	if err := os.WriteFile(target, []byte("preserve"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+
+	sessSymID := "aud_sym_sess"
+	if err := os.Symlink(target, filepath.Join(dir, sessSymID+".json")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Logf("skipping symlink refusal check on Windows without symlink privilege: %v", err)
+			return
+		}
+		t.Fatalf("os.Symlink session: %v", err)
+	}
+	if _, err := store.UpdateTx(sessSymID, func(s *persistence.Session, tx *StoreTx) error {
+		t.Fatalf("UpdateTx callback must not run on symlink session")
+		return nil
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("UpdateTx on symlink session expected symlink error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, sessSymID+".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("UpdateTx on symlink session must not create .lock, stat err=%v", err)
+	}
+
+	cancelSymID := "aud_sym_cancel"
+	if err := os.Symlink(target, filepath.Join(dir, cancelSymID+".cancel")); err != nil {
+		t.Fatalf("os.Symlink cancel: %v", err)
+	}
+	if store.IsCancelRequestedForAttempt(cancelSymID, "") {
+		t.Fatalf("IsCancelRequestedForAttempt on symlink cancel marker must return false")
+	}
+	if _, err := os.Stat(filepath.Join(dir, cancelSymID+".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("IsCancelRequestedForAttempt on symlink cancel marker must not create .lock, stat err=%v", err)
+	}
+	if err := store.ClearCancelMarker(cancelSymID); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("ClearCancelMarker on symlink cancel marker expected symlink error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, cancelSymID+".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ClearCancelMarker on symlink cancel marker must not create .lock, stat err=%v", err)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "preserve" {
+		t.Fatalf("symlink victim was modified or deleted: data=%q err=%v", string(data), err)
+	}
+}

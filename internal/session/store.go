@@ -95,6 +95,17 @@ func (s *Store) cancelPath(auditID string) string {
 	return filepath.Join(s.dir, auditID+".cancel")
 }
 
+func lstatNoSymlink(targetPath, label string) error {
+	fi, err := os.Lstat(targetPath)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink %s file %s", label, targetPath)
+	}
+	return nil
+}
+
 func (s *Store) withReadLock(lockKey, targetPath, lockPath, label string, fn func() error) error {
 	if s == nil || s.locks == nil {
 		return errors.New("session store is not initialized")
@@ -102,12 +113,8 @@ func (s *Store) withReadLock(lockKey, targetPath, lockPath, label string, fn fun
 	unlock := s.locks.Lock(lockKey)
 	defer unlock()
 
-	fi, err := os.Lstat(targetPath)
-	if err != nil {
+	if err := lstatNoSymlink(targetPath, label); err != nil {
 		return err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink %s file %s", label, targetPath)
 	}
 
 	fl, err := acquireFileLockReadOnly(lockPath)
@@ -124,13 +131,16 @@ func (s *Store) withReadLock(lockKey, targetPath, lockPath, label string, fn fun
 }
 
 func (s *Store) withAuditReadLock(auditID string, fn func() error) error {
+	if s == nil || s.locks == nil {
+		return errors.New("session store is not initialized")
+	}
 	if err := validateID(auditID); err != nil {
 		return err
 	}
 	return s.withReadLock(auditID, s.sessionPath(auditID), s.lockPath(auditID), "session", fn)
 }
 
-func (s *Store) withAuditLock(auditID string, fn func() error) error {
+func (s *Store) withAuditTargetLock(auditID, targetPath, label string, requireExisting, ignoreMissing bool, fn func() error) error {
 	if s == nil || s.locks == nil {
 		return errors.New("session store is not initialized")
 	}
@@ -139,6 +149,15 @@ func (s *Store) withAuditLock(auditID string, fn func() error) error {
 	}
 	unlock := s.locks.Lock(auditID)
 	defer unlock()
+
+	if requireExisting {
+		if err := lstatNoSymlink(targetPath, label); err != nil {
+			if ignoreMissing && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+	}
 
 	fl, err := acquireFileLock(s.lockPath(auditID))
 	if err != nil {
@@ -149,6 +168,13 @@ func (s *Store) withAuditLock(auditID string, fn func() error) error {
 	}()
 
 	return fn()
+}
+
+func (s *Store) withAuditLock(auditID string, requireExisting bool, fn func() error) error {
+	if s == nil || s.locks == nil {
+		return errors.New("session store is not initialized")
+	}
+	return s.withAuditTargetLock(auditID, s.sessionPath(auditID), "session", requireExisting, false, fn)
 }
 
 func cryptoRandHex(n int) (string, error) {
@@ -292,7 +318,7 @@ func (s *Store) Save(sess *persistence.Session) error {
 	if sess == nil {
 		return errors.New("session is nil")
 	}
-	return s.withAuditLock(sess.AuditID, func() error {
+	return s.withAuditLock(sess.AuditID, false, func() error {
 		return s.saveLocked(sess)
 	})
 }
@@ -317,7 +343,7 @@ func (s *Store) UpdateTx(auditID string, fn func(*persistence.Session, *StoreTx)
 		return nil, errors.New("update callback is nil")
 	}
 	var updated *persistence.Session
-	err := s.withAuditLock(auditID, func() error {
+	err := s.withAuditLock(auditID, true, func() error {
 		sess, origRaw, err := s.loadRawLocked(auditID)
 		if err != nil {
 			return err
@@ -468,7 +494,7 @@ func (s *Store) WriteCancelMarker(auditID string) error {
 // WriteCancelMarkerForAttempt writes a cancel marker scoped to attemptID (when non-empty) so a
 // cancellation targeting Attempt A can never cancel a newer concurrent Attempt B (F-003).
 func (s *Store) WriteCancelMarkerForAttempt(auditID, attemptID string) error {
-	return s.withAuditLock(auditID, func() error {
+	return s.withAuditLock(auditID, false, func() error {
 		return s.writeCancelMarkerLocked(auditID, attemptID)
 	})
 }
@@ -480,8 +506,14 @@ func (s *Store) IsCancelRequested(auditID string) bool {
 // IsCancelRequestedForAttempt reports whether a cancel marker exists that applies to attemptID.
 // A marker scoped to a different attemptID returns false so Attempt B is immune to Attempt A's marker (F-003).
 func (s *Store) IsCancelRequestedForAttempt(auditID, attemptID string) bool {
+	if s == nil {
+		return false
+	}
+	if err := validateID(auditID); err != nil {
+		return false
+	}
 	var requested bool
-	err := s.withAuditLock(auditID, func() error {
+	err := s.withReadLock(auditID, s.cancelPath(auditID), s.lockPath(auditID), "cancel marker", func() error {
 		requested = s.isCancelRequestedLocked(auditID, attemptID)
 		return nil
 	})
@@ -492,10 +524,10 @@ func (s *Store) IsCancelRequestedForAttempt(auditID, attemptID string) bool {
 }
 
 func (s *Store) ClearCancelMarker(auditID string) error {
-	if err := validateID(auditID); err != nil {
-		return err
+	if s == nil || s.locks == nil {
+		return errors.New("session store is not initialized")
 	}
-	return s.withAuditLock(auditID, func() error {
+	return s.withAuditTargetLock(auditID, s.cancelPath(auditID), "cancel marker", true, true, func() error {
 		return s.clearCancelMarkerLocked(auditID)
 	})
 }
