@@ -205,8 +205,8 @@ func (t shellToken) leadQuoted() bool {
 	return t.quoted
 }
 
-// exeBaseName extracts the lowercased executable base name across BOTH '/' and '\'
-// separators regardless of runtime.GOOS.
+// exeBaseName extracts the lowercased executable base name from raw/un-tokenized text
+// across BOTH '/' and '\' separators regardless of runtime.GOOS, stripping surrounding quotes.
 func exeBaseName(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.Trim(s, `"'`)
@@ -215,6 +215,26 @@ func exeBaseName(raw string) string {
 	}
 	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
 		s = s[idx+1:]
+	}
+	return strings.ToLower(s)
+}
+
+// exeBaseNameForDialect extracts the lowercased executable base name from an already-tokenized
+// shellToken.val. POSIX and PowerShell tokenizers strip syntactic quotes, so remaining quotes
+// are literal filename characters; DialectCmd treats only '"' as a quoting delimiter (never '\'').
+func exeBaseNameForDialect(tokVal string, dialect ShellDialect) string {
+	s := strings.TrimSpace(tokVal)
+	if dialect == DialectCmd {
+		s = strings.Trim(s, `"`)
+	}
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if dialect == DialectCmd {
+		s = strings.Trim(s, `"`)
 	}
 	return strings.ToLower(s)
 }

@@ -24,6 +24,12 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/config"
+	"crossverify/internal/engine"
+	"crossverify/internal/orchestrator"
+	"crossverify/internal/persistence"
+	"crossverify/internal/prompts"
+	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
@@ -892,5 +898,836 @@ func TestMCPVerifyModelsRejectsMalformedArguments(t *testing.T) {
 		if byID[badID].Raw["error"] != nil || !isErr || !strings.Contains(txt, "invalid verify_models arguments") {
 			t.Fatalf("id=%s malformed verify_models arguments MUST return isError=true citing invalid verify_models arguments, got %+v", badID, byID[badID].Raw)
 		}
+	}
+}
+
+func assertMCPToolErrorContains(t *testing.T, msg map[string]any, label, substr string) {
+	t.Helper()
+	if msg["error"] != nil {
+		t.Fatalf("%s: expected JSON-RPC tool result with isError=true, got top-level RPC error: %+v", label, msg["error"])
+	}
+	res, ok := msg["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s: missing result object: %+v", label, msg)
+	}
+	isErr, _ := res["isError"].(bool)
+	if !isErr {
+		t.Fatalf("%s: expected result.isError=true, got %+v", label, res)
+	}
+	txt := extractMCPText(t, msg)
+	if strings.TrimSpace(txt) == "" {
+		t.Fatalf("%s: expected non-empty error text, got %+v", label, res)
+	}
+	if substr != "" && !strings.Contains(strings.ToLower(txt), strings.ToLower(substr)) {
+		t.Fatalf("%s: error text %q missing expected substring %q", label, txt, substr)
+	}
+}
+
+func assertObjectKeysWithinStruct(t *testing.T, label string, m map[string]any, rt reflect.Type, required []string, forbidden []string) {
+	t.Helper()
+	allowed := map[string]bool{}
+	for _, f := range structJSONFields(rt) {
+		allowed[f] = true
+	}
+	for k := range m {
+		if !allowed[k] {
+			t.Fatalf("%s: unexpected JSON key %q (allowed=%v)", label, k, structJSONFields(rt))
+		}
+	}
+	for _, req := range required {
+		if _, ok := m[req]; !ok {
+			t.Fatalf("%s: missing required JSON key %q (got keys=%v)", label, req, mapKeysSorted(m))
+		}
+	}
+	for _, forb := range forbidden {
+		if _, ok := m[forb]; ok {
+			t.Fatalf("%s: forbidden JSON key %q present (got keys=%v)", label, forb, mapKeysSorted(m))
+		}
+	}
+}
+
+func TestMCPToolErrorShapeMatrixAndHappyTriageAndIdempotentCancel(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	slowStarted := make(chan struct{})
+	var slowStartedOnce sync.Once
+	releaseSlow := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseSlow:
+		default:
+			close(releaseSlow)
+		}
+	})
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []any{
+					map[string]any{"id": "claude/claude-opus-4-6"},
+					map[string]any{"id": "codex/gpt-5.4"},
+					map[string]any{"id": "antigravity/gemini-2.5-pro"},
+				},
+			})
+			return
+		}
+		rawBody, _ := io.ReadAll(r.Body)
+		s := string(rawBody)
+
+		if strings.Contains(s, "SLOW_RUNNING_CONFLICT") {
+			slowStartedOnce.Do(func() { close(slowStarted) })
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+				return
+			case <-time.After(15 * time.Second):
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"slow done","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Slow test","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+			})
+			return
+		}
+
+		if strings.Contains(s, "TRIAGE_FLOW") {
+			if strings.Contains(s, "Implemented agreed nil check") {
+				if !strings.Contains(s, "func Safe(x *int)") {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []any{map[string]any{"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []any{map[string]any{
+								"id":       "triage_read_3",
+								"type":     "function",
+								"function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`},
+							}},
+						}}},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"PASS","summary":"F-001 fixed","derived_invariants":[{"id":"INV-1","description":"guard nil","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Check triage flow","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"app.go:1","evidence":"app.go:1","counterexample_or_impact":""}]}`,
+					}}},
+				})
+				return
+			}
+			if strings.Contains(s, "Triage & Plan-Alignment Round") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"FAIL","summary":"aligned on F-001 minimal fix","derived_invariants":[{"id":"INV-1","description":"guard nil","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Check triage flow","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"app.go:1","summary":"guard nil","evidence":"app.go:1","counterexample_or_impact":"panic","minimal_fix":"add nil check"}]}`,
+					}}},
+				})
+				return
+			}
+			if !strings.Contains(s, `"role":"tool"`) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{map[string]any{
+							"id":       "triage_read_1",
+							"type":     "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`},
+						}},
+					}}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"FAIL","summary":"found F-001","derived_invariants":[{"id":"INV-1","description":"guard nil","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Check triage flow","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"app.go:1","summary":"guard nil","evidence":"app.go:1","counterexample_or_impact":"panic","minimal_fix":"add nil check"}]}`,
+				}}},
+			})
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{
+				"role":    "assistant",
+				"content": `{"verdict":"PASS","summary":"ok","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+			}}},
+		})
+	}))
+	t.Cleanup(mock.Close)
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Safe() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	svc := makeMCPTestService(t, mock.URL+"/v1")
+	send, recv, shutdown := startTestServer(t, svc)
+	t.Cleanup(shutdown)
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"clientInfo":      map[string]any{"name": "antigravity", "version": "1.0"},
+		},
+	})
+	_ = recv()
+
+	// Seed a FAIL audit via verify_start to test triage_only happy-path, formal reverify -> PASS,
+	// idempotent verify_cancel on completed audit, and verify_status/verify_reverify errors.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_start",
+			"arguments": map[string]any{
+				"workspace_path":       ws,
+				"objective":            "TRIAGE_FLOW verify app.go",
+				"audit_type":           "code_delivery",
+				"host_command_outputs": []map[string]any{{"command": "go test ./...", "exit_code": 0, "output": "ok"}},
+				"wait_seconds":         20,
+			},
+		},
+	})
+	failResp := parseAuditResp(t, recv())
+	if failResp.Verdict != types.VerdictFail || failResp.Round != 1 || failResp.SubstantiveRound != 1 {
+		t.Fatalf("expected round 1 FAIL, got %+v", failResp)
+	}
+
+	// Happy-path triage_only=true reverify: increments Round=2, preserves SubstantiveRound=1, sets TriageOnly=true.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_reverify",
+			"arguments": map[string]any{
+				"audit_id":        failResp.AuditID,
+				"author_response": "Align on minimal fix for F-001 before editing",
+				"triage_only":     true,
+				"wait_seconds":    20,
+			},
+		},
+	})
+	triageResp := parseAuditResp(t, recv())
+	if triageResp.Status != types.JobCompleted || !triageResp.TriageOnly || triageResp.Verdict == types.VerdictPass ||
+		triageResp.Round != 2 || triageResp.SubstantiveRound != 1 {
+		t.Fatalf("triage_only reverify mismatch: got %+v", triageResp)
+	}
+
+	// Formal reverify (triage_only=false) converges to PASS (Round=3, SubstantiveRound=2).
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Safe(x *int) { if x == nil { return } }\n"), 0o600); err != nil {
+		t.Fatalf("update app.go for formal reverify: %v", err)
+	}
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_reverify",
+			"arguments": map[string]any{
+				"audit_id":             failResp.AuditID,
+				"author_response":      "Implemented agreed nil check for F-001",
+				"host_command_outputs": []map[string]any{{"command": "go test ./...", "exit_code": 0, "output": "ok"}},
+				"wait_seconds":         20,
+			},
+		},
+	})
+	passResp := parseAuditResp(t, recv())
+	if passResp.Status != types.JobCompleted || passResp.TriageOnly || passResp.Verdict != types.VerdictPass ||
+		passResp.Round != 3 || passResp.SubstantiveRound != 2 {
+		t.Fatalf("formal reverify after triage expected completed PASS Round=3/Subst=2, got %+v", passResp)
+	}
+
+	// Idempotent verify_cancel on already-completed audit must return completed PASS (not cancelled / not error).
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "verify_cancel",
+			"arguments": map[string]any{"audit_id": failResp.AuditID},
+		},
+	})
+	cancelCompletedResp := recv()
+	if res, _ := cancelCompletedResp["result"].(map[string]any); res == nil || res["isError"] == true {
+		t.Fatalf("idempotent verify_cancel on completed audit must not return isError: %+v", cancelCompletedResp)
+	}
+	parsedCancel := parseAuditResp(t, cancelCompletedResp)
+	if parsedCancel.Status != types.JobCompleted || parsedCancel.Verdict != types.VerdictPass {
+		t.Fatalf("idempotent verify_cancel on completed audit altered status/verdict: %+v", parsedCancel)
+	}
+
+	// Per-tool error-shape matrix across all 5 tools.
+	errorCases := []struct {
+		name    string
+		tool    string
+		rawArgs any
+		substr  string
+	}{
+		// verify_start
+		{name: "verify_start_malformed_type", tool: "verify_start", rawArgs: "bad", substr: "invalid verify_start arguments"},
+		{name: "verify_start_malformed_field", tool: "verify_start", rawArgs: map[string]any{"workspace_path": 123}, substr: "invalid verify_start arguments"},
+		{name: "verify_start_missing_workspace", tool: "verify_start", rawArgs: map[string]any{"objective": "check"}, substr: "workspace_path is required"},
+		{name: "verify_start_missing_objective", tool: "verify_start", rawArgs: map[string]any{"workspace_path": ws}, substr: "objective is required"},
+		{name: "verify_start_invalid_audit_type", tool: "verify_start", rawArgs: map[string]any{"workspace_path": ws, "objective": "check", "audit_type": "bogus"}, substr: "invalid audit_type"},
+		{name: "verify_start_invalid_delivery_mode", tool: "verify_start", rawArgs: map[string]any{"workspace_path": ws, "objective": "check", "audit_type": "code_delivery", "delivery_mode": "bogus"}, substr: "invalid delivery_mode"},
+		{name: "verify_start_max_turns_low", tool: "verify_start", rawArgs: map[string]any{"workspace_path": ws, "objective": "check", "max_turns": 3}, substr: "invalid max_turns"},
+		{name: "verify_start_max_turns_high", tool: "verify_start", rawArgs: map[string]any{"workspace_path": ws, "objective": "check", "max_turns": 41}, substr: "invalid max_turns"},
+		{name: "verify_start_max_turns_neg", tool: "verify_start", rawArgs: map[string]any{"workspace_path": ws, "objective": "check", "max_turns": -1}, substr: "invalid max_turns"},
+		{name: "verify_start_missing_exit_code", tool: "verify_start", rawArgs: map[string]any{"workspace_path": ws, "objective": "check", "host_command_outputs": []map[string]any{{"command": "go test ./...", "output": "ok"}}}, substr: "exit_code"},
+		// verify_status
+		{name: "verify_status_malformed_type", tool: "verify_status", rawArgs: "bad", substr: "invalid verify_status arguments"},
+		{name: "verify_status_malformed_field", tool: "verify_status", rawArgs: map[string]any{"audit_id": 123}, substr: "invalid verify_status arguments"},
+		{name: "verify_status_missing_audit_id", tool: "verify_status", rawArgs: map[string]any{}, substr: "audit_id is required"},
+		{name: "verify_status_unknown_audit_id", tool: "verify_status", rawArgs: map[string]any{"audit_id": "aud_unknown_status"}, substr: "aud_unknown_status"},
+		{name: "verify_status_invalid_detail", tool: "verify_status", rawArgs: map[string]any{"audit_id": failResp.AuditID, "detail": "verbose"}, substr: "invalid detail"},
+		// verify_reverify
+		{name: "verify_reverify_malformed_type", tool: "verify_reverify", rawArgs: "bad", substr: "invalid verify_reverify arguments"},
+		{name: "verify_reverify_malformed_field", tool: "verify_reverify", rawArgs: map[string]any{"audit_id": 123}, substr: "invalid verify_reverify arguments"},
+		{name: "verify_reverify_missing_audit_id", tool: "verify_reverify", rawArgs: map[string]any{"author_response": "x"}, substr: "audit_id is required"},
+		{name: "verify_reverify_unknown_audit_id", tool: "verify_reverify", rawArgs: map[string]any{"audit_id": "aud_unknown_reverify", "author_response": "x"}, substr: "aud_unknown_reverify"},
+		{name: "verify_reverify_missing_exit_code", tool: "verify_reverify", rawArgs: map[string]any{"audit_id": failResp.AuditID, "host_command_outputs": []map[string]any{{"command": "go test ./...", "output": "ok"}}}, substr: "exit_code"},
+		// verify_cancel
+		{name: "verify_cancel_malformed_type", tool: "verify_cancel", rawArgs: "bad", substr: "invalid verify_cancel arguments"},
+		{name: "verify_cancel_malformed_field", tool: "verify_cancel", rawArgs: map[string]any{"audit_id": 123}, substr: "invalid verify_cancel arguments"},
+		{name: "verify_cancel_missing_audit_id", tool: "verify_cancel", rawArgs: map[string]any{}, substr: "audit_id is required"},
+		{name: "verify_cancel_unknown_audit_id", tool: "verify_cancel", rawArgs: map[string]any{"audit_id": "aud_unknown_cancel"}, substr: "aud_unknown_cancel"},
+		// verify_models
+		{name: "verify_models_malformed_type", tool: "verify_models", rawArgs: "bad", substr: "invalid verify_models arguments"},
+	}
+
+	nextID := 10
+	for _, tc := range errorCases {
+		nextID++
+		send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      nextID,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      tc.tool,
+				"arguments": tc.rawArgs,
+			},
+		})
+		assertMCPToolErrorContains(t, recv(), tc.name, tc.substr)
+	}
+
+	// Running-audit conflict on verify_reverify.
+	nextID++
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": nextID, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_start",
+			"arguments": map[string]any{
+				"workspace_path": ws,
+				"objective":      "SLOW_RUNNING_CONFLICT",
+				"wait_seconds":   0,
+			},
+		},
+	})
+	runningResp := parseAuditResp(t, recv())
+	if runningResp.Status != types.JobRunning {
+		t.Fatalf("expected running status for slow audit, got %+v", runningResp)
+	}
+	select {
+	case <-slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("slow audit never reached mock Magpie server")
+	}
+
+	nextID++
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": nextID, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_reverify",
+			"arguments": map[string]any{
+				"audit_id":        runningResp.AuditID,
+				"author_response": "conflict check",
+				"wait_seconds":    0,
+			},
+		},
+	})
+	assertMCPToolErrorContains(t, recv(), "verify_reverify_running_conflict", "currently running")
+
+	close(releaseSlow)
+	nextID++
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": nextID, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "verify_status",
+			"arguments": map[string]any{"audit_id": runningResp.AuditID, "wait_seconds": 15},
+		},
+	})
+	if st := parseAuditResp(t, recv()); st.Status != types.JobCompleted {
+		t.Fatalf("expected released slow audit to complete, got %+v", st)
+	}
+
+	// verify_models with caller_family override overrides clientInfo ("google" -> "anthropic").
+	nextID++
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": nextID, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "verify_models",
+			"arguments": map[string]any{"caller_family": "anthropic"},
+		},
+	})
+	modTxt := extractMCPText(t, recv())
+	var modResp transport.ModelsResponse
+	if err := json.Unmarshal([]byte(modTxt), &modResp); err != nil {
+		t.Fatalf("unmarshal verify_models caller_family override: %v (%s)", err, modTxt)
+	}
+	if modResp.HostFamily != "anthropic" || !modResp.MagpieReachable || modResp.MagpieError != "" {
+		t.Fatalf("unexpected verify_models response with caller_family=anthropic: %+v", modResp)
+	}
+	byAlias := map[string]transport.ModelStatusInfo{}
+	for _, m := range modResp.Models {
+		byAlias[m.Alias] = m
+	}
+	if !byAlias["claude-opus"].ExcludedSameFamily || byAlias["claude-opus"].Eligible {
+		t.Fatalf("claude-opus should be excluded/ineligible when caller_family=anthropic: %+v", byAlias["claude-opus"])
+	}
+	if byAlias["codex-gpt"].ExcludedSameFamily || !byAlias["codex-gpt"].Eligible || !byAlias["agy-gemini"].Eligible {
+		t.Fatalf("codex-gpt & agy-gemini should be eligible when caller_family=anthropic: %+v", byAlias)
+	}
+
+	// verify_models when Magpie is unreachable must return magpie_reachable=false with non-empty magpie_error.
+	unreachSvc := makeMCPTestService(t, "http://127.0.0.1:1/v1")
+	sendUnreach, recvUnreach, shutUnreach := startTestServer(t, unreachSvc)
+	t.Cleanup(shutUnreach)
+	sendUnreach(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "verify_models", "arguments": map[string]any{"caller_family": "google"}},
+	})
+	unreachMsg := recvUnreach()
+	if res, _ := unreachMsg["result"].(map[string]any); res == nil || res["isError"] == true {
+		t.Fatalf("verify_models unreachable Magpie must return structured ModelsResponse (not isError): %+v", unreachMsg)
+	}
+	var unreachModels transport.ModelsResponse
+	if err := json.Unmarshal([]byte(extractMCPText(t, unreachMsg)), &unreachModels); err != nil {
+		t.Fatalf("unmarshal unreachable ModelsResponse: %v", err)
+	}
+	if unreachModels.MagpieReachable || strings.TrimSpace(unreachModels.MagpieError) == "" {
+		t.Fatalf("expected magpie_reachable=false and non-empty magpie_error, got %+v", unreachModels)
+	}
+}
+
+func TestMCPGoldenJSONOutputSchemas(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []any{map[string]any{"id": "claude/claude-opus-4-6"}},
+			})
+			return
+		}
+		rawBody, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(rawBody), `"role":"tool"`) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":       "g1",
+						"type":     "function",
+						"function": map[string]any{"name": "read_file", "arguments": `{"path":"spec.md"}`},
+					}},
+				}}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{
+				"role":    "assistant",
+				"content": `{"verdict":"FAIL","summary":"missing rollback","derived_invariants":[{"id":"INV-1","description":"rollback","source_ref":"spec.md:1"}],"stage1_plan_checks":[{"requirement":"Check spec","status":"PARTIAL","evidence":"spec.md:1"}],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"spec.md:1","summary":"no rollback","evidence":"spec.md:1","counterexample_or_impact":"cannot undo","minimal_fix":"add rollback section"},{"id":"F-002","stage":3,"severity":"HIGH","status":"OPEN","location":"docs/arch.md:1","summary":"missing authz","evidence":"docs/arch.md:1","counterexample_or_impact":"unauthorized","minimal_fix":"add authz check"}]}`,
+			}}},
+		})
+	}))
+	t.Cleanup(mock.Close)
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "spec.md"), []byte("# Design Spec\n"), 0o600); err != nil {
+		t.Fatalf("write spec.md: %v", err)
+	}
+
+	svc := makeMCPTestService(t, mock.URL+"/v1")
+	send, recv, shutdown := startTestServer(t, svc)
+	t.Cleanup(shutdown)
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"clientInfo": map[string]any{"name": "antigravity"}},
+	})
+	_ = recv()
+
+	// 1. verify_start golden schema check.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_start",
+			"arguments": map[string]any{
+				"workspace_path": ws,
+				"objective":      "Golden schema check",
+				"audit_type":     "design_or_plan",
+				"artifact_paths": []string{"spec.md"},
+				"wait_seconds":   20,
+			},
+		},
+	})
+	startTxt := extractMCPText(t, recv())
+	var startMap map[string]any
+	if err := json.Unmarshal([]byte(startTxt), &startMap); err != nil {
+		t.Fatalf("unmarshal verify_start raw JSON: %v", err)
+	}
+	assertObjectKeysWithinStruct(
+		t,
+		"verify_start AuditResponse",
+		startMap,
+		reflect.TypeOf(transport.AuditResponse{}),
+		[]string{"audit_id", "status", "audit_type", "host_family", "reviewers", "round", "substantive_round", "max_rounds", "verdict", "report", "session_path"},
+		[]string{"compact_summary"},
+	)
+	auditID, _ := startMap["audit_id"].(string)
+
+	// 2. verify_status (detail="compact") golden schema check.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "verify_status",
+			"arguments": map[string]any{"audit_id": auditID, "detail": "compact"},
+		},
+	})
+	compactTxt := extractMCPText(t, recv())
+	var compactMap map[string]any
+	if err := json.Unmarshal([]byte(compactTxt), &compactMap); err != nil {
+		t.Fatalf("unmarshal verify_status(compact) raw JSON: %v", err)
+	}
+	assertObjectKeysWithinStruct(
+		t,
+		"verify_status(compact) AuditResponse",
+		compactMap,
+		reflect.TypeOf(transport.AuditResponse{}),
+		[]string{"audit_id", "status", "audit_type", "host_family", "reviewers", "round", "substantive_round", "max_rounds", "verdict", "compact_summary", "session_path"},
+		[]string{"report", "multi_model_report"},
+	)
+	csMap, ok := compactMap["compact_summary"].(map[string]any)
+	if !ok {
+		t.Fatalf("compact_summary not JSON object: %T", compactMap["compact_summary"])
+	}
+	assertObjectKeysWithinStruct(
+		t,
+		"verify_status(compact) CompactAuditSummary",
+		csMap,
+		reflect.TypeOf(transport.CompactAuditSummary{}),
+		[]string{"summary", "severity_counts", "blocking_summaries", "suggested_fix_groups", "detail_hint"},
+		nil,
+	)
+
+	// 3. verify_status (detail="full") golden schema check.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "verify_status",
+			"arguments": map[string]any{"audit_id": auditID, "detail": "full"},
+		},
+	})
+	fullTxt := extractMCPText(t, recv())
+	var fullMap map[string]any
+	if err := json.Unmarshal([]byte(fullTxt), &fullMap); err != nil {
+		t.Fatalf("unmarshal verify_status(full) raw JSON: %v", err)
+	}
+	assertObjectKeysWithinStruct(
+		t,
+		"verify_status(full) AuditResponse",
+		fullMap,
+		reflect.TypeOf(transport.AuditResponse{}),
+		[]string{"audit_id", "status", "audit_type", "host_family", "reviewers", "round", "substantive_round", "max_rounds", "verdict", "report", "session_path"},
+		[]string{"compact_summary"},
+	)
+
+	// 4. verify_models golden schema check.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "verify_models",
+			"arguments": map[string]any{},
+		},
+	})
+	modelsTxt := extractMCPText(t, recv())
+	var modelsMap map[string]any
+	if err := json.Unmarshal([]byte(modelsTxt), &modelsMap); err != nil {
+		t.Fatalf("unmarshal verify_models raw JSON: %v", err)
+	}
+	assertObjectKeysWithinStruct(
+		t,
+		"verify_models ModelsResponse",
+		modelsMap,
+		reflect.TypeOf(transport.ModelsResponse{}),
+		[]string{"host_family", "default_reviewer_count", "default_reverify_scope", "magpie_reachable", "models"},
+		[]string{"magpie_error"},
+	)
+	modelsList, _ := modelsMap["models"].([]any)
+	if len(modelsList) == 0 {
+		t.Fatalf("expected non-empty models list in verify_models")
+	}
+	firstModel, ok := modelsList[0].(map[string]any)
+	if !ok {
+		t.Fatalf("models[0] not object: %T", modelsList[0])
+	}
+	assertObjectKeysWithinStruct(
+		t,
+		"verify_models ModelStatusInfo",
+		firstModel,
+		reflect.TypeOf(transport.ModelStatusInfo{}),
+		[]string{"alias", "family", "engine", "model", "api_format", "eligible", "excluded_same_family", "present_in_magpie"},
+		nil,
+	)
+}
+
+func TestMCPVerifyStatusProgressTokenStreaming(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	var sawStatusProgress atomic.Bool
+	var turnCount atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		n := turnCount.Add(1)
+		if n == 1 || (!sawStatusProgress.Load() && n <= 20) {
+			if n > 1 {
+				time.Sleep(35 * time.Millisecond)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":       "call_" + strconv.Itoa(int(n)),
+						"type":     "function",
+						"function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`},
+					}},
+				}}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{
+				"role":    "assistant",
+				"content": `{"verdict":"PASS","summary":"streamed via verify_status","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Stream verify_status progress","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+			}}},
+		})
+	}))
+	t.Cleanup(mock.Close)
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Stream() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	svc := makeMCPTestService(t, mock.URL+"/v1")
+	send, recv, shutdown := startTestServer(t, svc)
+	t.Cleanup(shutdown)
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"clientInfo": map[string]any{"name": "antigravity"}},
+	})
+	_ = recv()
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_start",
+			"arguments": map[string]any{
+				"workspace_path":       ws,
+				"objective":            "Stream verify_status progress",
+				"host_command_outputs": []map[string]any{{"command": "go test ./...", "exit_code": 0, "output": "ok"}},
+				"max_turns":            30,
+				"wait_seconds":         0,
+			},
+		},
+	})
+	startResp := parseAuditResp(t, recv())
+	if startResp.Status != types.JobRunning {
+		t.Fatalf("expected running status from verify_start(wait_seconds=0), got %+v", startResp)
+	}
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{
+			"name":  "verify_status",
+			"_meta": map[string]any{"progressToken": "status-tok-1"},
+			"arguments": map[string]any{
+				"audit_id":     startResp.AuditID,
+				"wait_seconds": 25,
+				"detail":       "full",
+			},
+		},
+	})
+
+	progressSeen := 0
+	var terminalStatus transport.AuditResponse
+	for {
+		msg := recv()
+		if method, _ := msg["method"].(string); method == "notifications/progress" {
+			params, _ := msg["params"].(map[string]any)
+			if tok, _ := params["progressToken"].(string); tok != "status-tok-1" {
+				t.Fatalf("unexpected progressToken %q in %+v", tok, msg)
+			}
+			if act, _ := params["message"].(string); strings.TrimSpace(act) == "" {
+				t.Fatalf("empty progress message in %+v", msg)
+			}
+			progressSeen++
+			sawStatusProgress.Store(true)
+			continue
+		}
+		if msg["id"] == float64(3) {
+			terminalStatus = parseAuditResp(t, msg)
+			break
+		}
+		t.Fatalf("unexpected RPC frame while waiting for verify_status: %+v", msg)
+	}
+	if progressSeen < 1 {
+		t.Fatalf("expected >=1 notifications/progress during verify_status, got %d", progressSeen)
+	}
+	if terminalStatus.Status != types.JobCompleted || terminalStatus.Verdict != types.VerdictPass {
+		t.Fatalf("expected completed PASS from verify_status, got %+v", terminalStatus)
+	}
+}
+
+func TestMCPDeadPIDRecoveryViaStatusAndReverify(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		rawBody, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(rawBody), `"role":"tool"`) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":       "rec_read",
+						"type":     "function",
+						"function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`},
+					}},
+				}}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{
+				"role":    "assistant",
+				"content": `{"verdict":"PASS","summary":"recovered after crash","derived_invariants":[{"id":"INV-1","description":"recovers cleanly","source_ref":"app.go:1"}],"stage1_plan_checks":[{"requirement":"Recover interrupted audit","status":"IMPLEMENTED","evidence":"app.go:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+			}}},
+		})
+	}))
+	t.Cleanup(mock.Close)
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Recover() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	normWS, err := config.NormalizeWorkspacePath(ws)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath: %v", err)
+	}
+	now := time.Now().UTC().Add(-2 * time.Minute)
+	const deadAuditID = "aud_mcp_dead_pid_rec"
+	if err := store.Save(&persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		AuditID:       deadAuditID,
+		Status:        types.JobRunning,
+		OwnerPID:      99999999,
+		HostFamily:    "google",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		WorkspacePath: normWS,
+		MaxRounds:     3,
+		Request: persistence.PersistedAuditSpec{
+			WorkspacePath: normWS,
+			Objective:     "Recover interrupted audit",
+			AuditType:     types.AuditCodeDelivery,
+			DeliveryMode:  types.DeliveryPreCommit,
+			CallerFamily:  "google",
+		},
+		ActiveAttempt: &persistence.ActiveAttempt{
+			AttemptID: "att_dead_mcp_1",
+			StartedAt: now,
+		},
+		ReviewerOrder: []string{"codex-gpt"},
+		Reviewers: map[string]*persistence.ReviewerState{
+			"codex-gpt": {
+				Model: types.ModelConfig{
+					Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat",
+				},
+			},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed dead-PID session: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Magpie.BaseURL = mock.URL + "/v1"
+	cfg.Models = []types.ModelConfig{
+		{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+	}
+	pb := prompts.NewBuilder("")
+	reg := engine.NewRegistry()
+	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
+	svc := orchestrator.New(cfg, store, reg, pb)
+
+	send, recv, shutdown := startTestServer(t, svc)
+	t.Cleanup(shutdown)
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"clientInfo": map[string]any{"name": "antigravity"}},
+	})
+	_ = recv()
+
+	// 1. verify_status transitions dead-PID JobRunning -> JobInterrupted durably.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "verify_status",
+			"arguments": map[string]any{"audit_id": deadAuditID},
+		},
+	})
+	stMsg := recv()
+	if res, _ := stMsg["result"].(map[string]any); res == nil || res["isError"] == true {
+		t.Fatalf("verify_status dead-PID recovery returned error: %+v", stMsg)
+	}
+	stResp := parseAuditResp(t, stMsg)
+	if stResp.Status != types.JobInterrupted {
+		t.Fatalf("expected JobInterrupted status from verify_status, got %+v", stResp)
+	}
+	reloaded, err := store.Load(deadAuditID)
+	if err != nil {
+		t.Fatalf("Load after verify_status: %v", err)
+	}
+	if reloaded.Status != types.JobInterrupted || reloaded.Progress.Status != types.JobInterrupted ||
+		reloaded.ActiveAttempt != nil || len(reloaded.AttemptLog) != 1 || reloaded.AttemptLog[0].Status != string(types.JobInterrupted) {
+		t.Fatalf("expected finalized interrupted attempt + Progress.Status=interrupted on disk, got status=%s progress=%+v active=%+v log=%+v",
+			reloaded.Status, reloaded.Progress, reloaded.ActiveAttempt, reloaded.AttemptLog)
+	}
+
+	// 2. verify_reverify recovers interrupted audit and converges to PASS over JSON-RPC.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_reverify",
+			"arguments": map[string]any{
+				"audit_id":             deadAuditID,
+				"author_response":      "Resuming after process crash",
+				"host_command_outputs": []map[string]any{{"command": "go test ./...", "exit_code": 0, "output": "ok"}},
+				"wait_seconds":         20,
+			},
+		},
+	})
+	revMsg := recv()
+	if res, _ := revMsg["result"].(map[string]any); res == nil || res["isError"] == true {
+		t.Fatalf("verify_reverify recovery returned error: %+v", revMsg)
+	}
+	revResp := parseAuditResp(t, revMsg)
+	if revResp.Status != types.JobCompleted || revResp.Verdict != types.VerdictPass {
+		t.Fatalf("expected verify_reverify recovery to complete PASS, got %+v", revResp)
 	}
 }

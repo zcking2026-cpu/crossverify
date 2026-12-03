@@ -637,7 +637,7 @@ func unwrapBusyboxWrapper(tokens []shellToken, dialect ShellDialect, res wrapper
 		res.failErr = "busybox dynamic applet cannot be resolved statically"
 		return res
 	}
-	applet := exeBaseName(appletTok.val)
+	applet := exeBaseNameForDialect(appletTok.val, DialectPOSIX)
 	if strings.HasPrefix(applet, "-") {
 		res.failCode = DenialUnsupportedSyntax
 		res.failErr = fmt.Sprintf("unsupported busybox option %q", RedactSensitiveTokens(appletTok.val))

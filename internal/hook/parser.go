@@ -1291,7 +1291,7 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 	}
 
 	cmdTok := tokens[i]
-	exe := exeBaseName(cmdTok.val)
+	exe := exeBaseNameForDialect(cmdTok.val, segSt.dialect)
 
 	if (segSt.dialect == DialectPowerShell || segSt.autoCompat) && hasDynamicPSCreateToken(tokens[i:]) {
 		return failUnsupported(DenialSyntaxOpaqueExec, "PowerShell dynamic scriptblock/PowerShell creation is opaque; failing closed")
@@ -1556,13 +1556,14 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 		return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
 	}
 
-	// Opaque execution commands (including quoted forms like &'iex', &'icm', 'eval')
-	if exe == "eval" || exe == "invoke-expression" || exe == "iex" || exe == "invoke-command" || exe == "icm" {
+	// Opaque execution commands and shell sourcing builtins (never path-qualified binaries).
+	hasPathSep := strings.ContainsAny(cmdTok.val, `/\`)
+	if !hasPathSep && (exe == "eval" || exe == "invoke-expression" || exe == "iex" || exe == "invoke-command" || exe == "icm") {
 		return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("opaque dynamic execution command %q is not supported; failing closed", exe))
 	}
 
 	// POSIX `source` / `.` script sourcing fails closed as opaque execution.
-	if !cmdTok.isBlock && (((segSt.dialect == DialectPOSIX || segSt.autoCompat) && exe == "source") || exe == ".") {
+	if !cmdTok.isBlock && !hasPathSep && (((segSt.dialect == DialectPOSIX || segSt.autoCompat) && exe == "source") || exe == ".") {
 		return failUnsupported(DenialSyntaxOpaqueExec, fmt.Sprintf("opaque script sourcing via %q is not supported; failing closed", exe))
 	}
 

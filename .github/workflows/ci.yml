@@ -24,11 +24,23 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Verify go.mod and go.sum are tidy
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
       - name: Vet
         run: go vet ./...
 
       - name: Test
         run: go test -count=1 -timeout 25m ./...
+
+      - name: Test session with CGO_ENABLED=0
+        if: matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest'
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./internal/session
 
       - name: Test with race detector
         run: go test -race -count=1 -timeout 25m ./...

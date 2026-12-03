@@ -874,4 +874,77 @@ func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
 	if res := ParseCommandWithContext(`$A=""&0`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseOKNonGated {
 		t.Fatalf("benign PS scalar assign $A=\"\"&0 expected ParseOKNonGated, got %+v", res)
 	}
+
+	// 6. Fuzz-discovered monotonicity regression (`'git push '`): cmd.exe does NOT treat single quote '\'' as
+	// a quoting delimiter, so tokenized DialectCmd executable names must NEVER strip '\''.
+	for _, nonGatedAll := range []string{
+		`'git push '`,
+		`cmd /c "'git push '"`,
+		`"'git'" push`,
+		`'"git"' push`,
+		`'crossverify approve '`,
+	} {
+		for _, d := range []ShellDialect{DialectPOSIX, DialectPowerShell, DialectCmd, DialectAuto} {
+			res := ParseCommandWithContext(nonGatedAll, ParseContext{BaseDir: baseDir, HostDialect: d})
+			if res.Status != ParseOKNonGated || res.ForbiddenCmd != "" {
+				t.Fatalf("dialect=%s %q expected ParseOKNonGated (no single-quote stripping in cmd/literal names), got %+v", d, nonGatedAll, res)
+			}
+		}
+	}
+
+	// `'git' push` is gated in POSIX/PS/Auto (POSIX strips `'`), non-gated in DialectCmd (literal `'git'`),
+	// and must fail closed (never ParseOKNonGated) in DialectAuto when cmd-sensitive syntax is also present.
+	for _, d := range []ShellDialect{DialectPOSIX, DialectPowerShell, DialectAuto} {
+		res := ParseCommandWithContext(`'git' push`, ParseContext{BaseDir: baseDir, HostDialect: d})
+		if res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != string(DeliveryPush) {
+			t.Fatalf("dialect=%s 'git' push expected ParseOKGated push, got %+v", d, res)
+		}
+	}
+	if res := ParseCommandWithContext(`'git' push`, ParseContext{BaseDir: baseDir, HostDialect: DialectCmd}); res.Status != ParseOKNonGated {
+		t.Fatalf("dialect=cmd 'git' push expected ParseOKNonGated (literal 'git'), got %+v", res)
+	}
+	if res := ParseCommandWithContext(`cmd /c "'git' push"`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseOKNonGated {
+		t.Fatalf("cmd /c \"'git' push\" expected ParseOKNonGated, got %+v", res)
+	}
+	if res := ParseCommandWithContext(`'git' push ^`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxDialectAmbiguity {
+		t.Fatalf("'git' push ^ expected ParseUnsupported(DenialSyntaxDialectAmbiguity), got %+v", res)
+	}
+
+	// cmd.exe caret-escaped double quotes (`^"git^" push`) DO strip `"` in real cmd.exe and must remain gated.
+	if res := ParseCommandWithContext(`^"git^" push`, ParseContext{BaseDir: baseDir, HostDialect: DialectCmd}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].action != string(DeliveryPush) {
+		t.Fatalf("dialect=cmd ^\"git^\" push expected ParseOKGated push, got %+v", res)
+	}
+	if res := ParseCommandWithContext(`^"git^" push`, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status == ParseOKNonGated {
+		t.Fatalf("dialect=auto ^\"git^\" push must never return ParseOKNonGated, got %+v", res)
+	}
+
+	// Single-quoted crossverify in POSIX/Auto vs DialectCmd.
+	if res := ParseCommandWithContext(`'crossverify' approve --id aud_1 --reason x`, ParseContext{BaseDir: baseDir, HostDialect: DialectCmd}); res.Status != ParseOKNonGated || res.ForbiddenCmd != "" {
+		t.Fatalf("dialect=cmd 'crossverify' approve expected ParseOKNonGated, got %+v", res)
+	}
+	for _, d := range []ShellDialect{DialectPOSIX, DialectAuto} {
+		res := ParseCommandWithContext(`'crossverify' approve --id aud_1 --reason x`, ParseContext{BaseDir: baseDir, HostDialect: d})
+		if res.ForbiddenCmd != "crossverify approve" {
+			t.Fatalf("dialect=%s 'crossverify' approve expected ForbiddenCmd, got %+v", d, res)
+		}
+	}
+
+	// 7. Fuzz-discovered invalid PowerShell scalar-assign prefix `$=& .` / `$env:FOO=& .` must not
+	// suppress POSIX `&` splitting in DialectAuto compat mode.
+	for _, bogusPSAssign := range []string{`$=& .`, `$env:FOO=& .`, `$=&{git push}`} {
+		if res := ParseCommandWithContext(bogusPSAssign, ParseContext{BaseDir: baseDir, HostDialect: DialectAuto}); res.Status == ParseOKNonGated {
+			t.Fatalf("dialect=auto %q must not return ParseOKNonGated, got %+v", bogusPSAssign, res)
+		}
+	}
+
+	// 8. Fuzz-discovered `A=/. 0` (and `A=/eval 0`, `A=/iex 0`): POSIX inline env values containing
+	// `/.` or `/eval` must not trigger path-stripped shell builtin `.`/`eval`/`iex` in PowerShell.
+	for _, benignSlashEnv := range []string{`A=/. 0`, `A=/eval 0`, `A=/iex 0`, `A=/source 0`} {
+		for _, d := range []ShellDialect{DialectPOSIX, DialectPowerShell, DialectCmd, DialectAuto} {
+			res := ParseCommandWithContext(benignSlashEnv, ParseContext{BaseDir: baseDir, HostDialect: d})
+			if res.Status != ParseOKNonGated {
+				t.Fatalf("dialect=%s %q expected ParseOKNonGated, got %+v", d, benignSlashEnv, res)
+			}
+		}
+	}
 }

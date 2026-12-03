@@ -368,6 +368,38 @@ func (t *segBufTracker) writeString(s string) {
 	}
 }
 
+func isPSScalarAssignBufferPrefix(buf string) bool {
+	trimmed := strings.TrimSpace(buf)
+	if len(trimmed) < 3 || trimmed[0] != '$' || trimmed[len(trimmed)-1] != '=' {
+		return false
+	}
+	rawLHS := strings.TrimRight(trimmed[1:len(trimmed)-1], " \t")
+	if strings.HasPrefix(rawLHS, "{") && strings.HasSuffix(rawLHS, "}") {
+		rawLHS = rawLHS[1 : len(rawLHS)-1]
+	}
+	if rawLHS == "" || !isIdentStartByte(rawLHS[0]) {
+		return false
+	}
+	for i := 1; i < len(rawLHS); i++ {
+		if !isIdentContByte(rawLHS[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPSScalarAssignBraceCallPrefix(buf string) bool {
+	trimmed := strings.TrimRight(buf, " \t\n\r\v\f")
+	if len(trimmed) == 0 {
+		return false
+	}
+	last := trimmed[len(trimmed)-1]
+	if last != '&' && last != '.' {
+		return false
+	}
+	return isPSScalarAssignBufferPrefix(trimmed[:len(trimmed)-1])
+}
+
 func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, autoCompat bool) ([]shellSegment, DenialCode, string) {
 	if dialect == DialectCmd {
 		return splitCmdSegmentsChecked(cmdLine)
@@ -536,7 +568,7 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 		if ch == '{' && (dialect == DialectPowerShell || autoCompat) {
 			isPSBraceCall := dialect == DialectPowerShell ||
 				(cur.nonWSCount == 1 && (cur.lastNonWS1 == '&' || cur.lastNonWS1 == '.')) ||
-				(cur.firstNonWS == '$' && cur.lastNonWS2 == '=' && (cur.lastNonWS1 == '&' || cur.lastNonWS1 == '.'))
+				(cur.firstNonWS == '$' && cur.lastNonWS2 == '=' && (cur.lastNonWS1 == '&' || cur.lastNonWS1 == '.') && isPSScalarAssignBraceCallPrefix(cur.buf.String()))
 			if isPSBraceCall {
 				// Skip PowerShell ${...} variable braces here; only scriptblock '{' needs brace balancing.
 				if i == 0 || cmdLine[i-1] != '$' {
@@ -566,7 +598,7 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 				cur.lastNonWS1 == '(' ||
 				cur.lastNonWS1 == '{' ||
 				cur.lastNonWS1 == ',')) ||
-				(autoCompat && cur.firstNonWS == '$' && cur.lastNonWS1 == '=')
+				(autoCompat && cur.firstNonWS == '$' && cur.lastNonWS1 == '=' && isPSScalarAssignBufferPrefix(cur.buf.String()))
 			if !prevIsRedir && !nextIsRedir && !isPSCallContext && cur.hasContentForAmp {
 				flush("&")
 				continue

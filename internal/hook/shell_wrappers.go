@@ -462,7 +462,7 @@ func unwrapWrapperOrSubshell(
 	if isTokenDynamic(first, dialect) {
 		return res
 	}
-	exe := exeBaseName(first.val)
+	exe := exeBaseNameForDialect(first.val, dialect)
 
 	// PowerShell literal scriptblock: { ... } (when preceded by '&' or '.')
 	if first.isBlock && (dialect == DialectPowerShell || autoCompat) {
@@ -486,7 +486,7 @@ func unwrapWrapperOrSubshell(
 
 // Block `crossverify approve` and `crossverify override` (and dynamic subcommands / unknown leading flags)
 func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDialect, autoCompat bool) (ParseResult, bool) {
-	exe := exeBaseName(tokens[cmdIdx].val)
+	exe := exeBaseNameForDialect(tokens[cmdIdx].val, dialect)
 	if exe != "crossverify" && exe != "crossverify.exe" {
 		return ParseResult{}, false
 	}

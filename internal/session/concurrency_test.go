@@ -744,3 +744,232 @@ func TestPhase3HumanOverrideConcurrencyStress(t *testing.T) {
 		t.Fatalf("overrideAuthLocks.Len() = %d after stress, want 0", got)
 	}
 }
+
+func TestHelperCrossProcessOverrideOp(t *testing.T) {
+	if os.Getenv("CROSSVERIFY_OVERRIDE_XPROC_HELPER") != "1" {
+		return
+	}
+	sessDir := os.Getenv("CROSSVERIFY_OVERRIDE_TEST_DIR")
+	authPath := os.Getenv("CROSSVERIFY_OVERRIDE_TEST_AUTH")
+	mode := os.Getenv("CROSSVERIFY_OVERRIDE_TEST_MODE")
+	iters, err := strconv.Atoi(os.Getenv("CROSSVERIFY_OVERRIDE_TEST_ITERS"))
+	if err != nil || iters <= 0 {
+		t.Fatalf("invalid CROSSVERIFY_OVERRIDE_TEST_ITERS: %v", err)
+	}
+	rawToks := strings.Split(strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TEST_TOKENS")), ",")
+	var tokens []string
+	for _, tok := range rawToks {
+		if trimmed := strings.TrimSpace(tok); trimmed != "" {
+			tokens = append(tokens, trimmed)
+		}
+	}
+
+	store, err := NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("helper NewStore: %v", err)
+	}
+	nowUnix, err := strconv.ParseInt(os.Getenv("CROSSVERIFY_OVERRIDE_TEST_NOW"), 10, 64)
+	if err != nil || nowUnix <= 0 {
+		t.Fatalf("invalid CROSSVERIFY_OVERRIDE_TEST_NOW: %v", err)
+	}
+	now := time.Unix(nowUnix, 0).UTC()
+
+	switch mode {
+	case "create_verify":
+		for i := 0; i < iters; i++ {
+			fp, ferr := LoadOverrideAuthFingerprint(authPath)
+			if ferr != nil {
+				t.Fatalf("create_verify LoadOverrideAuthFingerprint iter %d: %v", i, ferr)
+			}
+			tok, cerr := store.CreateHumanOverride(&persistence.HumanOverride{
+				WorkspacePath:       "/tmp/xproc_ws",
+				GitDir:              "/tmp/xproc_ws/.git",
+				Action:              "commit",
+				Reason:              fmt.Sprintf("xproc create %d", i),
+				AuthFingerprint:     fp,
+				CreatedByTTY:        true,
+				HumanSecretVerified: true,
+				CreatedAt:           now,
+				ExpiresAt:           now.Add(DefaultOverrideTTL),
+				CommitBinding: &types.PassBinding{
+					HeadSHA:             strings.Repeat("a", 40),
+					TreeSHA:             strings.Repeat("b", 40),
+					FileHashesTracked:   true,
+					DeletedFilesTracked: true,
+				},
+			})
+			if cerr != nil {
+				t.Fatalf("create_verify CreateHumanOverride iter %d: %v", i, cerr)
+			}
+			if _, verr := store.VerifyHumanOverrideToken(tok, authPath, now.Add(time.Minute)); verr != nil {
+				t.Fatalf("create_verify VerifyHumanOverrideToken iter %d: %v", i, verr)
+			}
+		}
+	case "verify_only":
+		if len(tokens) == 0 {
+			t.Fatalf("verify_only requires non-empty tokens")
+		}
+		for i := 0; i < iters; i++ {
+			tok := tokens[i%len(tokens)]
+			if _, verr := store.VerifyHumanOverrideToken(tok, authPath, now.Add(time.Minute)); verr != nil && !errors.Is(verr, ErrOverrideRevoked) {
+				t.Fatalf("verify_only VerifyHumanOverrideToken iter %d: %v", i, verr)
+			}
+		}
+	case "verify_revoke":
+		if len(tokens) == 0 {
+			t.Fatalf("verify_revoke requires non-empty tokens")
+		}
+		reverse := os.Getenv("CROSSVERIFY_OVERRIDE_TEST_REVERSE") == "1"
+		for i := 0; i < len(tokens); i++ {
+			idx := i
+			if reverse {
+				idx = len(tokens) - 1 - i
+			}
+			tok := tokens[idx]
+			ovrID, _, _ := strings.Cut(tok, ".")
+			if _, verr := store.VerifyHumanOverrideToken(tok, authPath, now.Add(time.Minute)); verr != nil && !errors.Is(verr, ErrOverrideRevoked) {
+				t.Fatalf("verify_revoke pre-Verify(%s): %v", ovrID, verr)
+			}
+			if rerr := store.RevokeHumanOverride(ovrID, now.Add(2*time.Minute)); rerr != nil {
+				t.Fatalf("verify_revoke RevokeHumanOverride(%s): %v", ovrID, rerr)
+			}
+			if _, verr := store.VerifyHumanOverrideToken(tok, authPath, now.Add(3*time.Minute)); !errors.Is(verr, ErrOverrideRevoked) {
+				t.Fatalf("verify_revoke post-Verify(%s) expected ErrOverrideRevoked, got %v", ovrID, verr)
+			}
+		}
+	default:
+		t.Fatalf("unknown CROSSVERIFY_OVERRIDE_TEST_MODE %q", mode)
+	}
+
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("helper store.ActiveLockCount() = %d, want 0", got)
+	}
+}
+
+func TestHumanOverrideCrossProcessConcurrency(t *testing.T) {
+	sessDir := filepath.Join(t.TempDir(), "sessions")
+	store, err := NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authPath := filepath.Join(t.TempDir(), "auth", "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := InitHumanOverrideAuth(authPath, "xproc-override-pass", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+
+	const seedCount = 8
+	seedTokens := make([]string, seedCount)
+	for i := 0; i < seedCount; i++ {
+		tok, cerr := store.CreateHumanOverride(&persistence.HumanOverride{
+			WorkspacePath:       "/tmp/xproc_ws",
+			GitDir:              "/tmp/xproc_ws/.git",
+			Action:              "commit",
+			Reason:              fmt.Sprintf("seed xproc %d", i),
+			AuthFingerprint:     fp,
+			CreatedByTTY:        true,
+			HumanSecretVerified: true,
+			CreatedAt:           now,
+			ExpiresAt:           now.Add(DefaultOverrideTTL),
+			CommitBinding: &types.PassBinding{
+				HeadSHA:             strings.Repeat("a", 40),
+				TreeSHA:             strings.Repeat("b", 40),
+				FileHashesTracked:   true,
+				DeletedFilesTracked: true,
+			},
+		})
+		if cerr != nil {
+			t.Fatalf("seed CreateHumanOverride %d: %v", i, cerr)
+		}
+		seedTokens[i] = tok
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	tokList := strings.Join(seedTokens, ",")
+	specs := []struct {
+		mode    string
+		iters   int
+		reverse string
+	}{
+		{mode: "create_verify", iters: 20},
+		{mode: "verify_only", iters: 40},
+		{mode: "verify_revoke", iters: 1, reverse: "0"},
+		{mode: "verify_revoke", iters: 1, reverse: "1"},
+	}
+
+	cmds := make([]*exec.Cmd, 0, len(specs))
+	for i, sp := range specs {
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestHelperCrossProcessOverrideOp$")
+		cmd.Env = append(os.Environ(),
+			"CROSSVERIFY_OVERRIDE_XPROC_HELPER=1",
+			"CROSSVERIFY_OVERRIDE_TEST_DIR="+sessDir,
+			"CROSSVERIFY_OVERRIDE_TEST_AUTH="+authPath,
+			"CROSSVERIFY_OVERRIDE_TEST_MODE="+sp.mode,
+			"CROSSVERIFY_OVERRIDE_TEST_ITERS="+strconv.Itoa(sp.iters),
+			"CROSSVERIFY_OVERRIDE_TEST_NOW="+strconv.FormatInt(now.Unix(), 10),
+			"CROSSVERIFY_OVERRIDE_TEST_TOKENS="+tokList,
+			"CROSSVERIFY_OVERRIDE_TEST_REVERSE="+sp.reverse,
+		)
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start helper child %d (%s): %v", i, sp.mode, err)
+		}
+		cmds = append(cmds, cmd)
+	}
+
+	// Concurrently exercise in-process reads + create/verify against the same sessionsDir & override_auth.json.
+	stopReader := make(chan struct{})
+	readerErr := make(chan error, 1)
+	go func() {
+		defer close(readerErr)
+		for i := 0; ; i++ {
+			select {
+			case <-stopReader:
+				return
+			default:
+			}
+			if _, ferr := LoadOverrideAuthFingerprint(authPath); ferr != nil {
+				readerErr <- fmt.Errorf("parent LoadOverrideAuthFingerprint: %w", ferr)
+				return
+			}
+			tok := seedTokens[i%seedCount]
+			if _, verr := store.VerifyHumanOverrideToken(tok, authPath, now.Add(time.Minute)); verr != nil && !errors.Is(verr, ErrOverrideRevoked) {
+				readerErr <- fmt.Errorf("parent VerifyHumanOverrideToken(%d): %w", i, verr)
+				return
+			}
+		}
+	}()
+
+	for i, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			close(stopReader)
+			t.Fatalf("helper child %d (%s) failed: %v", i, specs[i].mode, err)
+		}
+	}
+	close(stopReader)
+	if err := <-readerErr; err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tok := range seedTokens {
+		if _, err := store.VerifyHumanOverrideToken(tok, authPath, now.Add(3*time.Minute)); !errors.Is(err, ErrOverrideRevoked) {
+			t.Fatalf("seed token %d after cross-process revoke expected ErrOverrideRevoked, got %v", i, err)
+		}
+	}
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("parent store.ActiveLockCount() = %d, want 0", got)
+	}
+	if got := overrideAuthLocks.Len(); got != 0 {
+		t.Fatalf("overrideAuthLocks.Len() = %d, want 0", got)
+	}
+}

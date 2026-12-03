@@ -173,7 +173,7 @@ func isExplicitWrapperNativeSyntax(cmdLine string, targetDialect ShellDialect) b
 	if code != DenialNone || len(toks) == 0 {
 		return false
 	}
-	exe := exeBaseName(toks[0].val)
+	exe := exeBaseNameForDialect(toks[0].val, targetDialect)
 	switch targetDialect {
 	case DialectPOSIX:
 		return (exe == "sh" || exe == "sh.exe" || exe == "bash" || exe == "bash.exe" ||

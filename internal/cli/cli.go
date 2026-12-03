@@ -730,6 +730,16 @@ func runCancel(args []string, stdout, stderr io.Writer) int {
 // isInteractiveTerminalHook allows deterministic unit tests of TTY enforcement in runApprove and override commands.
 var isInteractiveTerminalHook func(r io.Reader) bool
 
+// SetInteractiveTerminalHookForTest overrides interactive TTY detection for cross-package E2E tests
+// and returns a restore callback. Never wired from cmd/crossverify or any environment variable.
+func SetInteractiveTerminalHookForTest(fn func(io.Reader) bool) func() {
+	prev := isInteractiveTerminalHook
+	isInteractiveTerminalHook = fn
+	return func() {
+		isInteractiveTerminalHook = prev
+	}
+}
+
 func isInteractiveTerminal(r io.Reader) bool {
 	if isInteractiveTerminalHook != nil {
 		return isInteractiveTerminalHook(r)
