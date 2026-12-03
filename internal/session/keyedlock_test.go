@@ -173,6 +173,7 @@ func TestKeyedMutexDoubleUnlockIdempotent(t *testing.T) {
 		select {
 		case <-g2Entered:
 		case <-time.After(3 * time.Second):
+			close(releaseG2)
 			t.Fatal("G2 never acquired lock after G1 unlocked")
 		}
 

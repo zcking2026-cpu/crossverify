@@ -2385,8 +2385,16 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 
 func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *testing.T) {
 	zeroSvc := &Service{}
-	zeroUnlock := zeroSvc.lockAudit("aud_zero_value")
-	zeroUnlock()
+	var zeroWG sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		zeroWG.Add(1)
+		go func() {
+			defer zeroWG.Done()
+			zeroUnlock := zeroSvc.lockAudit("aud_zero_value")
+			zeroUnlock()
+		}()
+	}
+	zeroWG.Wait()
 	if zeroSvc.auditLocks == nil || zeroSvc.auditLocks.Len() != 0 {
 		t.Fatalf("expected zero-value Service.lockAudit to lazy-init and evict, got %v", zeroSvc.auditLocks)
 	}
@@ -2468,7 +2476,6 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 	}
 
 	// 1. Concurrent StartAudit -> FAIL, followed by concurrent Reverify -> PASS.
-	reverifyIDs := make([]string, numReverifyAudits)
 	var startWG sync.WaitGroup
 	errs := make(chan error, numReverifyAudits+numCancelAudits)
 	for i := 0; i < numReverifyAudits; i++ {
@@ -2492,7 +2499,6 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 				errs <- fmt.Errorf("StartAudit(%d) = %s/%s, want completed/FAIL", idx, r1.Status, r1.Verdict)
 				return
 			}
-			reverifyIDs[idx] = r1.AuditID
 
 			r2, err := svc.Reverify(context.Background(), types.ReverifyRequest{
 				AuditID:            r1.AuditID,

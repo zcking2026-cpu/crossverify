@@ -21,7 +21,6 @@ type Service struct {
 	cfg     *config.Config
 	store   *session.Store
 	engines *engine.Registry
-	prompts *prompts.Builder
 
 	cancelWaitTimeout     time.Duration
 	onPostRoundValidation func(auditID string)
@@ -49,7 +48,6 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		cfg:        cfg,
 		store:      store,
 		engines:    engines,
-		prompts:    promptBuilder,
 		auditLocks: locks,
 		jobs:       jobs,
 	}
@@ -59,8 +57,8 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		jobs,
 		func() time.Duration { return svc.cancelWaitTimeout },
 		func(auditID string) {
-			if svc.onCancelBeforeReload != nil {
-				svc.onCancelBeforeReload(auditID)
+			if fn := svc.onCancelBeforeReload; fn != nil {
+				fn(auditID)
 			}
 		},
 	)
@@ -71,8 +69,8 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		locks,
 		jobs,
 		func(auditID string) {
-			if svc.onPostRoundValidation != nil {
-				svc.onPostRoundValidation(auditID)
+			if fn := svc.onPostRoundValidation; fn != nil {
+				fn(auditID)
 			}
 		},
 	)
@@ -84,8 +82,8 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		jobs,
 		svc.dispatcher,
 		func(auditID string) {
-			if svc.onReverifyPrep != nil {
-				svc.onReverifyPrep(auditID)
+			if fn := svc.onReverifyPrep; fn != nil {
+				fn(auditID)
 			}
 		},
 	)

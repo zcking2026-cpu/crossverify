@@ -159,6 +159,7 @@ func TestJobManagerAtomicSnapshotStateConcurrency(t *testing.T) {
 	writerWG.Add(1)
 	go func() {
 		defer writerWG.Done()
+		defer close(stop)
 		saveErr := errors.New("save failed")
 		for i := 0; i < 400; i++ {
 			job := &activeJob{attemptID: "att_loop", done: make(chan struct{})}
@@ -170,7 +171,6 @@ func TestJobManagerAtomicSnapshotStateConcurrency(t *testing.T) {
 			jm.ClearFailedSave(auditID)
 			jm.Complete(auditID, job)
 		}
-		close(stop)
 	}()
 
 	for r := 0; r < 6; r++ {
