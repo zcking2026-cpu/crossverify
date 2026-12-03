@@ -39,6 +39,283 @@ func TestOrchestratorComponentFilesHaveZeroServiceDependencies(t *testing.T) {
 	}
 }
 
+func TestServiceNewWiresComponentsWithoutServiceCycle(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "service.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse service.go: %v", err)
+	}
+
+	// Any helper type declared in service.go (e.g. orchestratorTestSeams) must not reference Service.
+	for _, decl := range f.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || ts.Name.Name == "Service" {
+				continue
+			}
+			ast.Inspect(ts.Type, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == "Service" {
+					pos := fset.Position(id.Pos())
+					t.Errorf("service.go:%d: helper type %s references Service", pos.Line, ts.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+
+	var newFunc *ast.FuncDecl
+	for _, decl := range f.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if ok && fd.Recv == nil && fd.Name.Name == "New" {
+			newFunc = fd
+			break
+		}
+	}
+	if newFunc == nil || newFunc.Body == nil {
+		t.Fatalf("service.go: func New(...) not found")
+	}
+
+	exprMentionsServiceOrBound := func(expr ast.Expr, bound map[string]bool) bool {
+		found := false
+		var walk func(ast.Node)
+		walk = func(node ast.Node) {
+			if node == nil || found {
+				return
+			}
+			ast.Inspect(node, func(n ast.Node) bool {
+				if found || n == nil {
+					return false
+				}
+				switch v := n.(type) {
+				case *ast.SelectorExpr:
+					walk(v.X)
+					return false
+				case *ast.Ident:
+					if v.Name == "Service" || bound[v.Name] {
+						found = true
+						return false
+					}
+				}
+				return true
+			})
+		}
+		walk(expr)
+		return found
+	}
+
+	serviceBound := map[string]bool{}
+	var serviceAllocPositions []token.Pos
+
+	// First pass: collect Service allocations and explicitly Service-typed declarations in New.
+	ast.Inspect(newFunc.Body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.CompositeLit:
+			if v.Type != nil && exprMentionsServiceOrBound(v.Type, nil) {
+				serviceAllocPositions = append(serviceAllocPositions, v.Pos())
+			}
+		case *ast.CallExpr:
+			if id, ok := v.Fun.(*ast.Ident); ok && id.Name == "new" && len(v.Args) == 1 && exprMentionsServiceOrBound(v.Args[0], nil) {
+				serviceAllocPositions = append(serviceAllocPositions, v.Pos())
+			}
+		case *ast.ValueSpec:
+			if v.Type != nil && exprMentionsServiceOrBound(v.Type, nil) {
+				serviceAllocPositions = append(serviceAllocPositions, v.Pos())
+				for _, name := range v.Names {
+					if name.Name != "_" {
+						serviceBound[name.Name] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	// Fixpoint pass: propagate any local identifiers bound to Service / &Service{} / aliases.
+	for changed := true; changed; {
+		changed = false
+		ast.Inspect(newFunc.Body, func(n ast.Node) bool {
+			switch v := n.(type) {
+			case *ast.AssignStmt:
+				if len(v.Lhs) == len(v.Rhs) {
+					for i, rhs := range v.Rhs {
+						if exprMentionsServiceOrBound(rhs, serviceBound) {
+							if id, ok := v.Lhs[i].(*ast.Ident); ok && id.Name != "_" && !serviceBound[id.Name] {
+								serviceBound[id.Name] = true
+								changed = true
+							}
+						}
+					}
+				} else {
+					for _, rhs := range v.Rhs {
+						if exprMentionsServiceOrBound(rhs, serviceBound) {
+							for _, lhs := range v.Lhs {
+								if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && !serviceBound[id.Name] {
+									serviceBound[id.Name] = true
+									changed = true
+								}
+							}
+							break
+						}
+					}
+				}
+			case *ast.ValueSpec:
+				if len(v.Names) == len(v.Values) {
+					for i, val := range v.Values {
+						if exprMentionsServiceOrBound(val, serviceBound) {
+							if name := v.Names[i]; name.Name != "_" && !serviceBound[name.Name] {
+								serviceBound[name.Name] = true
+								changed = true
+							}
+						}
+					}
+				} else {
+					for _, val := range v.Values {
+						if exprMentionsServiceOrBound(val, serviceBound) {
+							for _, name := range v.Names {
+								if name.Name != "_" && !serviceBound[name.Name] {
+									serviceBound[name.Name] = true
+									changed = true
+								}
+							}
+							break
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	if len(serviceAllocPositions) == 0 {
+		t.Fatalf("service.go: expected New(...) to allocate Service")
+	}
+
+	requiredConstructors := map[string]bool{
+		"newRecoveryCoordinator": false,
+		"newRoundDispatcher":     false,
+		"newRoundCoordinator":    false,
+	}
+
+	ast.Inspect(newFunc.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		fnIdent, ok := call.Fun.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if _, tracked := requiredConstructors[fnIdent.Name]; !tracked {
+			return true
+		}
+		requiredConstructors[fnIdent.Name] = true
+
+		// Service must only be allocated strictly after component constructors complete.
+		for _, allocPos := range serviceAllocPositions {
+			if allocPos <= call.End() {
+				t.Errorf("service.go:%d: Service allocated before %s completes at line %d; allocate &Service{} after component constructors to prevent Service->component->Service cycles",
+					fset.Position(allocPos).Line, fnIdent.Name, fset.Position(call.End()).Line)
+			}
+		}
+
+		// None of the constructor arguments or nested FuncLit bodies may reference Service or any Service-bound ident.
+		for _, arg := range call.Args {
+			var checkArg func(ast.Node)
+			checkArg = func(node ast.Node) {
+				if node == nil {
+					return
+				}
+				ast.Inspect(node, func(inner ast.Node) bool {
+					if inner == nil {
+						return false
+					}
+					switch v := inner.(type) {
+					case *ast.SelectorExpr:
+						checkArg(v.X)
+						return false
+					case *ast.Ident:
+						if v.Name == "Service" || serviceBound[v.Name] {
+							pos := fset.Position(v.Pos())
+							t.Errorf("service.go:%d: argument to %s references Service-bound identifier %q", pos.Line, fnIdent.Name, v.Name)
+						}
+					}
+					return true
+				})
+			}
+			checkArg(arg)
+		}
+		return true
+	})
+
+	for ctor, seen := range requiredConstructors {
+		if !seen {
+			t.Errorf("service.go: New(...) did not call expected constructor %s", ctor)
+		}
+	}
+}
+
+func TestServiceTestSeamsObservedByComponentsAfterNew(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	svc := New(testConfig(), store, engine.NewRegistry(), prompts.NewBuilder(""))
+
+	// Default zero seams must return 0 and be nil-safe when invoked by components.
+	if got := svc.recovery.cancelWaitTimeout(); got != 0 {
+		t.Fatalf("initial recovery.cancelWaitTimeout() = %v, want 0", got)
+	}
+	svc.recovery.onCancelBeforeReload("aud_noop")
+	svc.dispatcher.onPostRoundValidation("aud_noop")
+	svc.coordinator.onReverifyPrep("aud_noop")
+
+	// Mutating seam fields on Service after New(...) must be observed by each component.
+	svc.cancelWaitTimeout = 75 * time.Millisecond
+	if got := svc.recovery.cancelWaitTimeout(); got != 75*time.Millisecond {
+		t.Fatalf("recovery.cancelWaitTimeout() after mutation = %v, want 75ms", got)
+	}
+
+	var gotCancelReload, gotPostRound, gotReverifyPrep string
+	svc.onCancelBeforeReload = func(auditID string) { gotCancelReload = auditID }
+	svc.onPostRoundValidation = func(auditID string) { gotPostRound = auditID }
+	svc.onReverifyPrep = func(auditID string) { gotReverifyPrep = auditID }
+
+	svc.recovery.onCancelBeforeReload("aud_cancel_seam")
+	svc.dispatcher.onPostRoundValidation("aud_post_round_seam")
+	svc.coordinator.onReverifyPrep("aud_reverify_seam")
+
+	if gotCancelReload != "aud_cancel_seam" {
+		t.Fatalf("onCancelBeforeReload observed %q, want %q", gotCancelReload, "aud_cancel_seam")
+	}
+	if gotPostRound != "aud_post_round_seam" {
+		t.Fatalf("onPostRoundValidation observed %q, want %q", gotPostRound, "aud_post_round_seam")
+	}
+	if gotReverifyPrep != "aud_reverify_seam" {
+		t.Fatalf("onReverifyPrep observed %q, want %q", gotReverifyPrep, "aud_reverify_seam")
+	}
+
+	// Clearing seam fields back to zero/nil must also be observed dynamically.
+	svc.cancelWaitTimeout = 0
+	svc.onCancelBeforeReload = nil
+	svc.onPostRoundValidation = nil
+	svc.onReverifyPrep = nil
+
+	if got := svc.recovery.cancelWaitTimeout(); got != 0 {
+		t.Fatalf("recovery.cancelWaitTimeout() after reset = %v, want 0", got)
+	}
+	gotCancelReload, gotPostRound, gotReverifyPrep = "", "", ""
+	svc.recovery.onCancelBeforeReload("aud_after_clear")
+	svc.dispatcher.onPostRoundValidation("aud_after_clear")
+	svc.coordinator.onReverifyPrep("aud_after_clear")
+	if gotCancelReload != "" || gotPostRound != "" || gotReverifyPrep != "" {
+		t.Fatalf("cleared hooks still fired: cancel=%q postRound=%q reverify=%q", gotCancelReload, gotPostRound, gotReverifyPrep)
+	}
+}
+
 func TestJobManagerAtomicSnapshotReserveCompleteAndFailedSaves(t *testing.T) {
 	jm := newJobManager()
 	if got := jm.ActiveCount(); got != 0 {

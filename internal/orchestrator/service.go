@@ -16,16 +16,22 @@ import (
 	"crossverify/internal/types"
 )
 
-// Service is the thin public facade over the orchestrator's internal components.
-type Service struct {
-	cfg     *config.Config
-	store   *session.Store
-	engines *engine.Registry
-
+// orchestratorTestSeams holds mutable test-only hooks shared between Service and
+// internal orchestrator components without introducing a Service reference cycle.
+type orchestratorTestSeams struct {
 	cancelWaitTimeout     time.Duration
 	onPostRoundValidation func(auditID string)
 	onReverifyPrep        func(auditID string)
 	onCancelBeforeReload  func(auditID string)
+}
+
+// Service is the thin public facade over the orchestrator's internal components.
+type Service struct {
+	*orchestratorTestSeams
+
+	cfg     *config.Config
+	store   *session.Store
+	engines *engine.Registry
 
 	lockInitMu  sync.Mutex
 	auditLocks  *session.KeyedMutex
@@ -44,50 +50,54 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	}
 	locks := session.NewKeyedMutex()
 	jobs := newJobManager()
-	svc := &Service{
-		cfg:        cfg,
-		store:      store,
-		engines:    engines,
-		auditLocks: locks,
-		jobs:       jobs,
-	}
-	svc.recovery = newRecoveryCoordinator(
+	seams := &orchestratorTestSeams{}
+	recovery := newRecoveryCoordinator(
 		store,
 		locks,
 		jobs,
-		func() time.Duration { return svc.cancelWaitTimeout },
+		func() time.Duration { return seams.cancelWaitTimeout },
 		func(auditID string) {
-			if fn := svc.onCancelBeforeReload; fn != nil {
+			if fn := seams.onCancelBeforeReload; fn != nil {
 				fn(auditID)
 			}
 		},
 	)
-	svc.dispatcher = newRoundDispatcher(
+	dispatcher := newRoundDispatcher(
 		cfg,
 		store,
 		engines,
 		locks,
 		jobs,
 		func(auditID string) {
-			if fn := svc.onPostRoundValidation; fn != nil {
+			if fn := seams.onPostRoundValidation; fn != nil {
 				fn(auditID)
 			}
 		},
 	)
-	svc.coordinator = newRoundCoordinator(
+	coordinator := newRoundCoordinator(
 		cfg,
 		store,
 		promptBuilder,
 		locks,
 		jobs,
-		svc.dispatcher,
+		dispatcher,
 		func(auditID string) {
-			if fn := svc.onReverifyPrep; fn != nil {
+			if fn := seams.onReverifyPrep; fn != nil {
 				fn(auditID)
 			}
 		},
 	)
-	return svc
+	return &Service{
+		orchestratorTestSeams: seams,
+		cfg:                   cfg,
+		store:                 store,
+		engines:               engines,
+		auditLocks:            locks,
+		jobs:                  jobs,
+		recovery:              recovery,
+		dispatcher:            dispatcher,
+		coordinator:           coordinator,
+	}
 }
 
 func (s *Service) lockAudit(auditID string) func() {
