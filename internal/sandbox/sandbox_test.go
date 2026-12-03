@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -732,12 +733,12 @@ func TestPrepareIsolatedGitEnvHonorsSuppressionAndStripsOverrides(t *testing.T) 
 	t.Setenv("GIT_CONFIG_COUNT", "1")
 	t.Setenv("GIT_CONFIG_KEY_0", "core.longpaths")
 	t.Setenv("GIT_CONFIG_VALUE_0", "true")
-	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.precomposeunicode=false'")
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.safecrlf=warn'")
 	cfgDefault := readShadowConfig()
 	if !strings.Contains(cfgDefault, "eol = \"lf\"") {
 		t.Fatalf("expected global .gitconfig eol=\"lf\" in shadow/config, got:\n%s", cfgDefault)
 	}
-	if strings.Contains(cfgDefault, "longpaths") || strings.Contains(cfgDefault, "precomposeunicode") {
+	if strings.Contains(cfgDefault, "longpaths") || strings.Contains(cfgDefault, "safecrlf") {
 		t.Fatalf("expected GIT_CONFIG_KEY_*/PARAMETERS overrides stripped from shadow/config, got:\n%s", cfgDefault)
 	}
 	unsetEnv("GIT_CONFIG_COUNT")
@@ -806,6 +807,296 @@ func TestPrepareIsolatedGitEnvHonorsSuppressionAndStripsOverrides(t *testing.T) 
 			cfgDevNullSys := readShadowConfig()
 			if strings.Contains(strings.ToLower(cfgDevNullSys), sysAllowKey) {
 				t.Fatalf("expected GIT_CONFIG_SYSTEM=%s to suppress system key %q in shadow/config, got:\n%s", os.DevNull, sysAllowKey, cfgDevNullSys)
+			}
+		}
+	}
+}
+
+func TestHardenedGitDiscoveryUsesSnapshotConfigBaselineEnv(t *testing.T) {
+	unsetEnv := func(key string) {
+		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
+	}
+	for _, k := range []string{
+		"GIT_CONFIG",
+		"GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_SYSTEM",
+		"GIT_CONFIG_NOSYSTEM",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_COUNT",
+		"GIT_CONFIG_KEY_0",
+		"GIT_CONFIG_VALUE_0",
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+	} {
+		unsetEnv(k)
+	}
+
+	rawTmp := t.TempDir()
+	canonTmp, err := filepath.EvalSymlinks(rawTmp)
+	if err != nil {
+		canonTmp = filepath.Clean(rawTmp)
+	}
+
+	gitDir := filepath.Join(canonTmp, "repo.git")
+	workTreeDir := filepath.Join(canonTmp, "worktree")
+	outerDir := filepath.Join(canonTmp, "outer")
+	fakeHome := filepath.Join(canonTmp, "home")
+	fakeXDG := filepath.Join(canonTmp, "xdg")
+	for _, d := range []string{gitDir, workTreeDir, outerDir, fakeHome, fakeXDG} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	if out, err := exec.Command("git", "--git-dir="+gitDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git --git-dir init: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command("git", "--git-dir="+gitDir, "config", "core.bare", "false").CombinedOutput(); err != nil {
+		t.Fatalf("git config core.bare false: %v\n%s", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(workTreeDir, "tracked.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write tracked.txt: %v", err)
+	}
+	if out, err := exec.Command("git", "--git-dir="+gitDir, "--work-tree="+workTreeDir, "add", "tracked.txt").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command("git", "--git-dir="+gitDir, "--work-tree="+workTreeDir, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v\n%s", err, string(out))
+	}
+
+	includedCfg := filepath.Join(fakeHome, "included.cfg")
+	if err := os.WriteFile(includedCfg, []byte("[core]\n\tworktree = "+filepath.ToSlash(workTreeDir)+"\n\tabbrev = 4\n"), 0o600); err != nil {
+		t.Fatalf("write included.cfg: %v", err)
+	}
+
+	canonGitDirSlash := strings.TrimRight(filepath.ToSlash(gitDir), "/")
+	// Note: for a standalone GIT_DIR (not `<repo>/.git`), Git's `gitdir:` matches `<gitDir>` (whereas `<gitDir>/` expands to `<gitDir>/**`).
+	globalCfg := "[includeIf \"gitdir:" + canonGitDirSlash + "\"]\n\tpath = " + filepath.ToSlash(includedCfg) + "\n"
+	if err := os.WriteFile(filepath.Join(fakeHome, ".gitconfig"), []byte(globalCfg), 0o600); err != nil {
+		t.Fatalf("write .gitconfig: %v", err)
+	}
+
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("XDG_CONFIG_HOME", fakeXDG)
+
+	normPath := func(p string) string {
+		clean := filepath.Clean(filepath.FromSlash(strings.TrimSpace(p)))
+		if eval, eerr := filepath.EvalSymlinks(clean); eerr == nil {
+			return eval
+		}
+		return clean
+	}
+	samePath := func(a, b string) bool {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	splitLines := func(s string) []string {
+		trimmed := strings.TrimRight(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+		if trimmed == "" {
+			return nil
+		}
+		return strings.Split(trimmed, "\n")
+	}
+
+	runRealGitRevParse := func(rpArgs ...string) (string, int) {
+		t.Helper()
+		args := append([]string{"--git-dir=" + gitDir, "rev-parse"}, rpArgs...)
+		cmd := exec.Command("git", args...)
+		cmd.Dir = outerDir
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil {
+			return stdout.String(), 0
+		}
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return stdout.String(), exitErr.ExitCode()
+		}
+		t.Fatalf("real git exec failed: %v (stderr=%s)", err, stderr.String())
+		return "", -1
+	}
+
+	// 1. Prove FIRST what real Git outputs for `--show-toplevel` and `--show-toplevel --short HEAD`
+	// with $HOME/.gitconfig includeIf -> included.cfg (`core.worktree` + `core.abbrev = 4`).
+	realOut, realCode := runRealGitRevParse("--show-toplevel")
+	if realCode != 0 {
+		t.Fatalf("real git --git-dir=%q rev-parse --show-toplevel failed (code=%d)", gitDir, realCode)
+	}
+	realTop := normPath(realOut)
+	t.Logf("real git rev-parse --show-toplevel output=%q (workTreeDir=%q, outerDir=%q)", realTop, normPath(workTreeDir), normPath(outerDir))
+
+	realShortOut, realShortCode := runRealGitRevParse("--show-toplevel", "--short", "HEAD")
+	if realShortCode != 0 {
+		t.Fatalf("real git rev-parse --show-toplevel --short HEAD failed (code=%d)", realShortCode)
+	}
+	realLines := splitLines(realShortOut)
+	if len(realLines) != 2 {
+		t.Fatalf("expected 2 lines from real git rev-parse --show-toplevel --short HEAD, got %q", realShortOut)
+	}
+	if len(realLines[1]) != 4 {
+		t.Fatalf("expected real git to honor included.cfg core.abbrev=4 via [includeIf], got %q", realLines[1])
+	}
+
+	ctx := context.Background()
+	gotOut, gotErr, gotCode, err := RunHardenedGitWithOptions(ctx, outerDir, GitRunOptions{GitDir: gitDir}, nil, "rev-parse", "--show-toplevel")
+	if err != nil || gotCode != 0 {
+		t.Fatalf("RunHardenedGitWithOptions discovery failed: code=%d err=%v stderr=%s", gotCode, err, gotErr)
+	}
+	if !samePath(normPath(gotOut), realTop) {
+		t.Fatalf("RunHardenedGitWithOptions discovery --show-toplevel = %q, want exact parity with real git %q", normPath(gotOut), realTop)
+	}
+
+	gotShortOut, gotShortErr, gotShortCode, err := RunHardenedGitWithOptions(ctx, outerDir, GitRunOptions{GitDir: gitDir}, nil, "rev-parse", "--show-toplevel", "--short", "HEAD")
+	if err != nil || gotShortCode != 0 {
+		t.Fatalf("RunHardenedGitWithOptions discovery --short failed: code=%d err=%v stderr=%s", gotShortCode, err, gotShortErr)
+	}
+	gotLines := splitLines(gotShortOut)
+	if len(gotLines) != 2 || !samePath(normPath(gotLines[0]), normPath(realLines[0])) || gotLines[1] != realLines[1] {
+		t.Fatalf("RunHardenedGitWithOptions discovery = %q, want exact parity with real git %q (must honor $HOME/.gitconfig includeIf)", gotShortOut, realShortOut)
+	}
+
+	// 2. Verify ambient GIT_CONFIG_GLOBAL=os.DevNull suppresses $HOME/.gitconfig identically in real Git and hardened discovery.
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	supRealOut, supRealCode := runRealGitRevParse("--show-toplevel", "--short", "HEAD")
+	supGotOut, supGotErr, supGotCode, err := RunHardenedGitWithOptions(ctx, outerDir, GitRunOptions{GitDir: gitDir}, nil, "rev-parse", "--show-toplevel", "--short", "HEAD")
+	if err != nil {
+		t.Fatalf("RunHardenedGitWithOptions with GIT_CONFIG_GLOBAL=DevNull errored: %v (stderr=%s)", err, supGotErr)
+	}
+	if supGotCode != supRealCode {
+		t.Fatalf("with GIT_CONFIG_GLOBAL=%s, discovery exit=%d != real git exit=%d (stderr=%s)", os.DevNull, supGotCode, supRealCode, supGotErr)
+	}
+	supRealLines := splitLines(supRealOut)
+	supGotLines := splitLines(supGotOut)
+	if len(supRealLines) != 2 || len(supGotLines) != 2 || !samePath(normPath(supGotLines[0]), normPath(supRealLines[0])) || supGotLines[1] != supRealLines[1] {
+		t.Fatalf("with GIT_CONFIG_GLOBAL=%s, discovery=%q != real git=%q", os.DevNull, supGotOut, supRealOut)
+	}
+	if len(supGotLines[1]) <= 4 {
+		t.Fatalf("with GIT_CONFIG_GLOBAL=%s, expected core.abbrev=4 from $HOME/.gitconfig to be suppressed, got %q", os.DevNull, supGotLines[1])
+	}
+
+	// 3. On POSIX, explicitly empty GIT_CONFIG_GLOBAL="" must also suppress $HOME/.gitconfig identically.
+	if runtime.GOOS != "windows" {
+		t.Setenv("GIT_CONFIG_GLOBAL", "")
+		emptyRealOut, emptyRealCode := runRealGitRevParse("--show-toplevel", "--short", "HEAD")
+		emptyGotOut, emptyGotErr, emptyGotCode, err := RunHardenedGitWithOptions(ctx, outerDir, GitRunOptions{GitDir: gitDir}, nil, "rev-parse", "--show-toplevel", "--short", "HEAD")
+		if err != nil {
+			t.Fatalf("RunHardenedGitWithOptions with GIT_CONFIG_GLOBAL=\"\" errored: %v (stderr=%s)", err, emptyGotErr)
+		}
+		if emptyGotCode != emptyRealCode {
+			t.Fatalf("with GIT_CONFIG_GLOBAL=\"\", discovery exit=%d != real git exit=%d (stderr=%s)", emptyGotCode, emptyRealCode, emptyGotErr)
+		}
+		emptyRealLines := splitLines(emptyRealOut)
+		emptyGotLines := splitLines(emptyGotOut)
+		if len(emptyRealLines) != 2 || len(emptyGotLines) != 2 || !samePath(normPath(emptyGotLines[0]), normPath(emptyRealLines[0])) || emptyGotLines[1] != emptyRealLines[1] {
+			t.Fatalf("with GIT_CONFIG_GLOBAL=\"\", discovery=%q != real git=%q", emptyGotOut, emptyRealOut)
+		}
+		if len(emptyGotLines[1]) <= 4 {
+			t.Fatalf("with GIT_CONFIG_GLOBAL=\"\", expected core.abbrev=4 from $HOME/.gitconfig to be suppressed, got %q", emptyGotLines[1])
+		}
+	}
+	unsetEnv("GIT_CONFIG_GLOBAL")
+
+	// 4. Verify buildDiscoveryGitEnv strips non-devnull config overrides while preserving GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE and safe suppression.
+	evilGlobalCfg := filepath.Join(canonTmp, "evil-global.cfg")
+	if err := os.WriteFile(evilGlobalCfg, []byte("[core]\n\tabbrev = 5\n"), 0o600); err != nil {
+		t.Fatalf("write evil-global.cfg: %v", err)
+	}
+	evilSysCfg := filepath.Join(canonTmp, "evil-system.cfg")
+	if err := os.WriteFile(evilSysCfg, []byte("[core]\n\tabbrev = 6\n"), 0o600); err != nil {
+		t.Fatalf("write evil-system.cfg: %v", err)
+	}
+
+	t.Setenv("GIT_CONFIG_GLOBAL", evilGlobalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", evilSysCfg)
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.abbrev=5'")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "core.abbrev")
+	t.Setenv("GIT_CONFIG_VALUE_0", "5")
+	unsetEnv("GIT_CONFIG_NOSYSTEM")
+
+	// Non-devnull GIT_CONFIG_GLOBAL/PARAMETERS/COUNT/KEY_* must be stripped, so discovery still sees $HOME/.gitconfig (abbrev=4), not evil overrides (5).
+	strippedOut, strippedErr, strippedCode, err := RunHardenedGitWithOptions(ctx, outerDir, GitRunOptions{GitDir: gitDir}, nil, "rev-parse", "--show-toplevel", "--short", "HEAD")
+	if err != nil || strippedCode != 0 {
+		t.Fatalf("RunHardenedGitWithOptions with evil config env failed: code=%d err=%v stderr=%s", strippedCode, err, strippedErr)
+	}
+	strippedLines := splitLines(strippedOut)
+	if len(strippedLines) != 2 || len(strippedLines[1]) != 4 {
+		t.Fatalf("expected stripped evil config overrides to preserve $HOME/.gitconfig abbrev=4, got %q", strippedOut)
+	}
+
+	hasExact := func(env []string, entry string) bool {
+		for _, kv := range env {
+			if kv == entry {
+				return true
+			}
+		}
+		return false
+	}
+	hasPrefixCI := func(env []string, prefix string) bool {
+		upPrefix := strings.ToUpper(prefix)
+		for _, kv := range env {
+			if strings.HasPrefix(strings.ToUpper(kv), upPrefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	opts := GitRunOptions{
+		GitDir:    gitDir,
+		WorkTree:  workTreeDir,
+		IndexFile: filepath.Join(gitDir, "custom.index"),
+	}
+	discEnv := buildDiscoveryGitEnv(opts)
+	for _, forbidden := range []string{
+		"GIT_CONFIG_GLOBAL=",
+		"GIT_CONFIG_SYSTEM=",
+		"GIT_CONFIG_NOSYSTEM=",
+		"GIT_CONFIG_PARAMETERS=",
+		"GIT_CONFIG_COUNT=",
+		"GIT_CONFIG_KEY_0=",
+		"GIT_CONFIG_VALUE_0=",
+	} {
+		if hasPrefixCI(discEnv, forbidden) {
+			t.Fatalf("buildDiscoveryGitEnv must strip %s, got %v", forbidden, discEnv)
+		}
+	}
+	for _, expected := range []string{
+		"GIT_DIR=" + opts.GitDir,
+		"GIT_WORK_TREE=" + opts.WorkTree,
+		"GIT_INDEX_FILE=" + opts.IndexFile,
+	} {
+		if !hasExact(discEnv, expected) {
+			t.Fatalf("buildDiscoveryGitEnv must preserve %q, got %v", expected, discEnv)
+		}
+	}
+
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	supEnv := buildDiscoveryGitEnv(opts)
+	for _, expected := range []string{
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_CONFIG_SYSTEM=" + os.DevNull,
+	} {
+		if !hasExact(supEnv, expected) {
+			t.Fatalf("buildDiscoveryGitEnv must preserve safe suppression %q, got %v", expected, supEnv)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		t.Setenv("GIT_CONFIG_GLOBAL", "")
+		t.Setenv("GIT_CONFIG_SYSTEM", "")
+		emptyEnv := buildDiscoveryGitEnv(opts)
+		for _, expected := range []string{"GIT_CONFIG_GLOBAL=", "GIT_CONFIG_SYSTEM="} {
+			if !hasExact(emptyEnv, expected) {
+				t.Fatalf("buildDiscoveryGitEnv must preserve explicit empty %q on POSIX, got %v", expected, emptyEnv)
 			}
 		}
 	}

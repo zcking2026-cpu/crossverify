@@ -255,10 +255,7 @@ func appendGitCSteps(args []string, steps []string) []string {
 }
 
 func buildDiscoveryGitEnv(opts GitRunOptions) []string {
-	env := sanitizedGitEnv()
-	if opts.GitDir != "" {
-		env = append(env, "GIT_DIR="+opts.GitDir)
-	}
+	env := SnapshotConfigBaselineEnv(opts.GitDir)
 	if opts.WorkTree != "" {
 		env = append(env, "GIT_WORK_TREE="+opts.WorkTree)
 	}

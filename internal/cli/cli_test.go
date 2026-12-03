@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1127,9 +1129,159 @@ func TestIsInteractiveTerminalRejectsDevNullPipeAndRegularFile(t *testing.T) {
 		t.Fatalf("F-002: isInteractiveTerminal(strings.Reader) = true, want false")
 	}
 
+	// 5. On non-Windows, another non-TTY character device (/dev/zero) MUST NOT be treated as a TTY.
+	if runtime.GOOS != "windows" {
+		devZero, err := os.Open("/dev/zero")
+		if err != nil {
+			t.Fatalf("os.Open(/dev/zero): %v", err)
+		}
+		defer devZero.Close()
+		if isInteractiveTerminal(devZero) {
+			t.Fatalf("F-004: isInteractiveTerminal(os.Open(/dev/zero)) = true, want false")
+		}
+		out.Reset()
+		errOut.Reset()
+		code = Run(context.Background(), []string{"override", "init"}, devZero, &out, &errOut)
+		if code == 0 || !strings.Contains(errOut.String(), "TTY") {
+			t.Fatalf("F-004: override init with /dev/zero stdin want non-zero + TTY error, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+	}
+
+	// 6. Verify helper subprocess reports "false" when invoked with non-TTY (pipe) stdin.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	helperCmd := exec.Command(exe, "-test.run=^TestHelperIsInteractiveTerminal$")
+	helperCmd.Env = append(os.Environ(), "CROSSVERIFY_TEST_HELPER_TTY=1")
+	helperCmd.Stdin = strings.NewReader("")
+	helperOut, err := helperCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helper subprocess failed: %v\noutput=%q", err, string(helperOut))
+	}
+	if got := strings.TrimSpace(string(helperOut)); got != "false" {
+		t.Fatalf("helper subprocess with pipe stdin = %q, want %q", got, "false")
+	}
+
 	if _, err := os.Stat(authPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("F-002: rejected override init attempts must not create %s (stat err=%v)", authPath, err)
 	}
+}
+
+func TestHelperIsInteractiveTerminal(t *testing.T) {
+	if os.Getenv("CROSSVERIFY_TEST_HELPER_TTY") != "1" {
+		return
+	}
+	if isInteractiveTerminal(os.Stdin) {
+		fmt.Fprintln(os.Stdout, "true")
+	} else {
+		fmt.Fprintln(os.Stdout, "false")
+	}
+	os.Exit(0)
+}
+
+func TestIsInteractiveTerminalDarwinAndUnixPTYDescriptor(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skipf("POSIX PTY descriptor test only applies to darwin/linux (current GOOS=%s)", runtime.GOOS)
+	}
+	python3, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("python3 not available in PATH: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	runHelperViaPython := func(t *testing.T, script string) string {
+		t.Helper()
+		cmd := exec.Command(python3, "-c", script, exe)
+		cmd.Env = append(os.Environ(), "CROSSVERIFY_TEST_HELPER_TTY=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("python3 PTY harness failed: %v\noutput:\n%s", err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	t.Run("pty_slave_stdin_without_controlling_terminal_returns_true", func(t *testing.T) {
+		const pyDetachedPTY = `
+import os, pty, subprocess, sys
+
+exe = sys.argv[1]
+master_fd, slave_fd = pty.openpty()
+try:
+    def assert_no_ctty():
+        try:
+            fd = os.open("/dev/tty", os.O_RDWR)
+            os.close(fd)
+        except OSError:
+            return
+        raise RuntimeError("detached child unexpectedly has /dev/tty")
+
+    res = subprocess.run(
+        [exe, "-test.run=^TestHelperIsInteractiveTerminal$"],
+        stdin=slave_fd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        preexec_fn=assert_no_ctty,
+        text=True,
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr)
+        sys.exit(res.returncode)
+    sys.stdout.write(res.stdout)
+finally:
+    os.close(slave_fd)
+    os.close(master_fd)
+`
+		got := runHelperViaPython(t, pyDetachedPTY)
+		if got != "true" {
+			t.Fatalf("F-004: detached PTY slave stdin without /dev/tty got %q, want %q", got, "true")
+		}
+	})
+
+	t.Run("dev_zero_stdin_with_controlling_terminal_returns_false", func(t *testing.T) {
+		const pyDevZeroWithCTTY = `
+import fcntl, os, pty, subprocess, sys, termios
+
+exe = sys.argv[1]
+master_fd, slave_fd = pty.openpty()
+try:
+    devzero = os.open("/dev/zero", os.O_RDONLY)
+    try:
+        def attach_ctty():
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            os.close(slave_fd)
+            ctty = os.open("/dev/tty", os.O_RDWR)
+            os.close(ctty)
+
+        res = subprocess.run(
+            [exe, "-test.run=^TestHelperIsInteractiveTerminal$"],
+            stdin=devzero,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            pass_fds=(slave_fd,),
+            preexec_fn=attach_ctty,
+            text=True,
+        )
+        if res.returncode != 0:
+            sys.stderr.write(res.stderr)
+            sys.exit(res.returncode)
+        sys.stdout.write(res.stdout)
+    finally:
+        os.close(devzero)
+finally:
+    os.close(slave_fd)
+    os.close(master_fd)
+`
+		got := runHelperViaPython(t, pyDevZeroWithCTTY)
+		if got != "false" {
+			t.Fatalf("F-004: /dev/zero stdin with active PTY controlling terminal got %q, want %q", got, "false")
+		}
+	})
 }
 
 func TestCLIOverrideInitRefusesAgentAndCIEnvMarkers(t *testing.T) {

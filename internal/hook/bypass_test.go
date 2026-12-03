@@ -4734,8 +4734,8 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 		if got := resolveLogicalDirStep(`/repoA/linkToBSub`, `../sub`); got != `/repoA/sub` {
 			t.Fatalf("resolveLogicalDirStep POSIX rel = %q, want %q", got, `/repoA/sub`)
 		}
-		if got := resolveLogicalDirStep(`/repoA`, `/other/../sub`); got != `/other/sub` {
-			t.Fatalf("resolveLogicalDirStep POSIX abs = %q, want %q", got, `/other/sub`)
+		if got := resolveLogicalDirStep(`/repoA`, `/other/../sub`); got != `/sub` {
+			t.Fatalf("resolveLogicalDirStep POSIX abs = %q, want %q", got, `/sub`)
 		}
 	}
 	if runtime.GOOS == "windows" {
@@ -4904,6 +4904,31 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 		// `set -P` followed by `set +o physical` restores logical cd -> lands in repoA!
 		if res := ParseCommandWithContext(`set -P && set +o physical && cd linkToRepoBSub && cd .. && git push origin main`, ParseContext{BaseDir: repoA, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].workDir != repoA {
 			t.Fatalf("F-003: set +o physical must restore logical cd to repoA (%q), got %+v", repoA, res)
+		}
+
+		// Background list `set -P && true &` must NOT leak physical cd mode into later foreground `cd linkToRepoBSub && cd ..`!
+		if res := ParseCommandWithContext(`set -P && true & cd linkToRepoBSub && cd .. && git push origin main`, ParseContext{BaseDir: repoA, HostDialect: DialectPOSIX}); res.Status != ParseOKGated || len(res.Targets) != 1 || res.Targets[0].workDir != repoA {
+			t.Fatalf("F-001: background list set -P && true & must not leak into foreground cd, got %+v", res)
+		}
+		if dec := runBashPreTool(repoA, `set -P && true & cd linkToRepoBSub && cd .. && git push origin main`); dec != "allow" {
+			t.Fatalf("F-001: Bash(set -P && true & cd linkToRepoBSub && cd .. && git push) from reviewed repoA expected allow, got %s", dec)
+		}
+		sessOnlyBCross := t.TempDir()
+		storeOnlyBCross, err := session.NewStore(sessOnlyBCross)
+		if err != nil {
+			t.Fatalf("NewStore onlyBCross: %v", err)
+		}
+		saveV2PassSessionForRepo(t, storeOnlyBCross, "aud_f001_cross_b", repoB, time.Now().UTC())
+		{
+			payload, _ := json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"cwd":        repoA,
+				"tool_input": map[string]any{"command": `set -P && true & cd linkToRepoBSub && cd .. && git push origin main`},
+			})
+			var out, errOut bytes.Buffer
+			if code := RunPreToolWithFormat(bytes.NewReader(payload), &out, &errOut, sessOnlyBCross, PreToolFormatClaude); code != 2 {
+				t.Fatalf("F-001: Bash(set -P && true & cd linkToRepoBSub && cd .. && git push) when only repoB has PASS MUST DENY, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+			}
 		}
 
 		// PowerShell Set-Location / sl resolve physically -> unreviewed repoB -> DENY!
@@ -5156,6 +5181,70 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 				t.Fatalf("F-003: Bash(%q) in %s with pipeline/background directory mutation MUST DENY, got %s", tc.cmd, tc.cwd, dec)
 			}
 		}
+
+		// (e) Real POSIX shell background list (`&&`/`||`/pipeline terminating in `&`) isolation oracle probes.
+		runBashOnlyB := func(dir, cmdLine string) string {
+			t.Helper()
+			payload, _ := json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"cwd":        dir,
+				"tool_input": map[string]any{"command": cmdLine},
+			})
+			var out, errOut bytes.Buffer
+			if code := RunPreToolWithFormat(bytes.NewReader(payload), &out, &errOut, sessOnlyB, PreToolFormatClaude); code == 0 {
+				return "allow"
+			}
+			return "deny"
+		}
+
+		bgDirProbeFile := filepath.Join(t.TempDir(), "bg_dir.txt")
+		bgCDProbe := fmt.Sprintf(`cd "%s" && git rev-parse --show-toplevel > "%s" & git rev-parse --show-toplevel; wait`, filepath.ToSlash(repoA), filepath.ToSlash(bgDirProbeFile))
+		if got := runRealShellFrom(repoB, bgCDProbe); got != canonRepoB {
+			t.Fatalf("F-001 real shell oracle: expected foreground after & to stay in repoB (%s), got %s", canonRepoB, got)
+		}
+		if bgOut, err := os.ReadFile(bgDirProbeFile); err != nil || filepath.ToSlash(strings.TrimSpace(string(bgOut))) != canonRepoA {
+			t.Fatalf("F-001 real shell oracle: expected background list to run in repoA (%s), got %q err=%v", canonRepoA, string(bgOut), err)
+		}
+		bgCDDenyPush := fmt.Sprintf(`cd "%s" && true & git push origin main`, filepath.ToSlash(repoA))
+		if dec := runBashPreTool(repoB, bgCDDenyPush); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) from unreviewed repoB MUST DENY, got %s", bgCDDenyPush, dec)
+		}
+
+		bgCDAllowPush := fmt.Sprintf(`cd "%s" && true & git push origin main`, filepath.ToSlash(repoB))
+		bgCDAllowProbe := fmt.Sprintf(`cd "%s" && true & git rev-parse --show-toplevel; wait`, filepath.ToSlash(repoB))
+		if got := runRealShellFrom(repoA, bgCDAllowProbe); got != canonRepoA {
+			t.Fatalf("F-001 real shell oracle: expected foreground after & to stay in repoA (%s), got %s", canonRepoA, got)
+		}
+		if dec := runBashPreTool(repoA, bgCDAllowPush); dec != "allow" {
+			t.Fatalf("F-001: Bash(%q) from reviewed repoA MUST ALLOW, got %s", bgCDAllowPush, dec)
+		}
+
+		bgTargetPush := fmt.Sprintf(`cd "%s" && git push origin main &`, filepath.ToSlash(repoB))
+		if dec := runBashPreTool(repoA, bgTargetPush); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) targeting unreviewed repoB inside background list MUST DENY, got %s", bgTargetPush, dec)
+		}
+
+		bgSetPProbe := `set -P && true & cd linkToRepoBSub && cd .. && git rev-parse --show-toplevel; wait`
+		bgSetPPush := `set -P && true & cd linkToRepoBSub && cd .. && git push origin main`
+		if got := runRealShellFrom(repoA, bgSetPProbe); got != canonRepoA {
+			t.Fatalf("F-001 real shell oracle: expected set -P && true & not to affect foreground logical cd (%s), got %s", canonRepoA, got)
+		}
+		if dec := runBashPreTool(repoA, bgSetPPush); dec != "allow" {
+			t.Fatalf("F-001: Bash(%q) when repoA has PASS MUST ALLOW, got %s", bgSetPPush, dec)
+		}
+		if dec := runBashOnlyB(repoA, bgSetPPush); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) when only repoB has PASS MUST DENY, got %s", bgSetPPush, dec)
+		}
+
+		bgGitDirProbe := fmt.Sprintf(`export GIT_DIR="%s" && true & git rev-parse --absolute-git-dir; wait`, filepath.ToSlash(filepath.Join(repoA, ".git")))
+		wantRepoBGitDir := filepath.ToSlash(runGitTestCmd(t, repoB, nil, "rev-parse", "--absolute-git-dir"))
+		if got := runRealShellFrom(repoB, bgGitDirProbe); got != wantRepoBGitDir {
+			t.Fatalf("F-001 real shell oracle: expected export GIT_DIR && true & not to leak into foreground (%s), got %s", wantRepoBGitDir, got)
+		}
+		bgGitDirPush := fmt.Sprintf(`export GIT_DIR="%s" && true & git push origin main`, filepath.ToSlash(filepath.Join(repoA, ".git")))
+		if dec := runBashPreTool(repoB, bgGitDirPush); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) from unreviewed repoB MUST DENY (background GIT_DIR must not leak), got %s", bgGitDirPush, dec)
+		}
 	})
 
 	t.Run("CrossOSPipelineLocalDirectoryState", func(t *testing.T) {
@@ -5227,6 +5316,71 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 		// Explicit subshell `(cd ...)` in final pipe stage stays isolated to subshell -> parent workDir unchanged.
 		if dec := runBash(repoA, fmt.Sprintf(`true | (cd "%s"); git push origin main`, filepath.ToSlash(repoB))); dec != "allow" {
 			t.Fatalf("F-003: parenthesized subshell in final pipe stage MUST NOT taint parent repoA, got %s", dec)
+		}
+
+		// F-001: Cross-OS POSIX background lists (`&&`/`||`/pipeline terminating in `&`) MUST isolate shell state
+		// from later foreground commands while propagating state *within* the background list itself.
+		bgLeakCmd := fmt.Sprintf(`cd "%s" && true & git push origin main`, filepath.ToSlash(repoA))
+		resBgLeak := ParseCommandWithContext(bgLeakCmd, ParseContext{BaseDir: repoB, HostDialect: DialectPOSIX})
+		if resBgLeak.Status != ParseOKGated || len(resBgLeak.Targets) != 1 || resBgLeak.Targets[0].workDir != repoB {
+			t.Fatalf("F-001: background list %q from repoB must keep foreground workDir=%q, got %+v", bgLeakCmd, repoB, resBgLeak)
+		}
+		if dec := runBash(repoB, bgLeakCmd); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) from unreviewed repoB MUST DENY, got %s", bgLeakCmd, dec)
+		}
+
+		bgAllowCmd := fmt.Sprintf(`cd "%s" && true & git push origin main`, filepath.ToSlash(repoB))
+		resBgAllow := ParseCommandWithContext(bgAllowCmd, ParseContext{BaseDir: repoA, HostDialect: DialectPOSIX})
+		if resBgAllow.Status != ParseOKGated || len(resBgAllow.Targets) != 1 || resBgAllow.Targets[0].workDir != repoA {
+			t.Fatalf("F-001: background list %q from repoA must keep foreground workDir=%q, got %+v", bgAllowCmd, repoA, resBgAllow)
+		}
+		if dec := runBash(repoA, bgAllowCmd); dec != "allow" {
+			t.Fatalf("F-001: Bash(%q) from reviewed repoA MUST ALLOW, got %s", bgAllowCmd, dec)
+		}
+
+		bgInsideCmd := fmt.Sprintf(`cd "%s" && git push origin main &`, filepath.ToSlash(repoB))
+		resBgInside := ParseCommandWithContext(bgInsideCmd, ParseContext{BaseDir: repoA, HostDialect: DialectPOSIX})
+		if resBgInside.Status != ParseOKGated || len(resBgInside.Targets) != 1 || resBgInside.Targets[0].workDir != repoB {
+			t.Fatalf("F-001: background delivery %q from repoA must audit target workDir=%q, got %+v", bgInsideCmd, repoB, resBgInside)
+		}
+		if dec := runBash(repoA, bgInsideCmd); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) delivering inside background to unreviewed repoB MUST DENY, got %s", bgInsideCmd, dec)
+		}
+
+		// Background list `export GIT_DIR=... && true &` must NOT leak into foreground `git push`,
+		// while `export GIT_DIR=... && git push &` MUST apply GIT_DIR inside the background list!
+		bgGitDirLeak := fmt.Sprintf(`export GIT_DIR="%s" && true & git push origin main`, filepath.ToSlash(filepath.Join(repoA, ".git")))
+		resBgGitDirLeak := ParseCommandWithContext(bgGitDirLeak, ParseContext{BaseDir: repoB, HostDialect: DialectPOSIX})
+		if resBgGitDirLeak.Status != ParseOKGated || len(resBgGitDirLeak.Targets) != 1 || resBgGitDirLeak.Targets[0].workDir != repoB || resBgGitDirLeak.Targets[0].gitDir != "" {
+			t.Fatalf("F-001: background export GIT_DIR %q must not leak to foreground, got %+v", bgGitDirLeak, resBgGitDirLeak)
+		}
+		if dec := runBash(repoB, bgGitDirLeak); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) from unreviewed repoB MUST DENY, got %s", bgGitDirLeak, dec)
+		}
+		bgGitDirInside := fmt.Sprintf(`export GIT_DIR="%s" && git push origin main &`, filepath.ToSlash(filepath.Join(repoB, ".git")))
+		if dec := runBash(repoA, bgGitDirInside); dec != "deny" {
+			t.Fatalf("F-001: Bash(%q) targeting unreviewed repoB via background GIT_DIR MUST DENY, got %s", bgGitDirInside, dec)
+		}
+
+		// Parenthesized / nested / multiline background lists and left-of-pipe inside background lists.
+		for _, tc := range []struct {
+			cwd  string
+			cmd  string
+			want string
+		}{
+			{repoB, fmt.Sprintf(`(cd "%s") && true & git push origin main`, filepath.ToSlash(repoA)), "deny"},
+			{repoA, fmt.Sprintf(`cd "%s" && (cd "%s" && true) & git push origin main`, filepath.ToSlash(repoB), filepath.ToSlash(repoB)), "allow"},
+			{repoB, fmt.Sprintf("cd \"%s\" &&\n true & git push origin main", filepath.ToSlash(repoA)), "deny"},
+			{repoA, fmt.Sprintf(`cd "%s" | cat && cd "%s" && git push origin main &`, filepath.ToSlash(repoA), filepath.ToSlash(repoB)), "deny"},
+			// Racy background checkout/switch MUST NOT forge a safe feature-branch hint for a foreground trunk commit!
+			{repoB, `git checkout -b feat & git commit -m "sneaky"`, "deny"},
+			{repoB, `(git checkout -b feat &) && git commit -m "sneaky"`, "deny"},
+			{repoB, `git checkout -b feat && (git checkout main && git checkout -b feat &) && git commit -m "sneaky"`, "deny"},
+			{repoB, `sh -c "git checkout -b feat" & git commit -m "sneaky"`, "deny"},
+		} {
+			if dec := runBash(tc.cwd, tc.cmd); dec != tc.want {
+				t.Fatalf("F-001: Bash(%q) in %s want %s, got %s", tc.cmd, tc.cwd, tc.want, dec)
+			}
 		}
 	})
 }
@@ -5533,6 +5687,23 @@ func TestAuditF005PreToolNullAndDuplicateJSONKeys(t *testing.T) {
 			body: `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":"git status"},"arguments":{"cmd":""}}`,
 		},
 		{
+			name: "empty_command_on_non_shell_tool",
+			body: `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":""}}`,
+		},
+		{
+			name: "whitespace_cmd_on_non_shell_tool",
+			body: `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"cmd":"   "}}`,
+		},
+		{
+			name:      "antigravity_empty_CommandLine_on_non_shell_tool",
+			body:      `{"hookEventName":"PreToolUse","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","toolCall":{"name":"read_file","args":{"CommandLine":""}}}`,
+			hasAGMark: true,
+		},
+		{
+			name: "string_arguments_whitespace_command_on_non_shell_tool",
+			body: `{"tool_name":"read_file","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","arguments":"{\"command\":\"   \"}"}`,
+		},
+		{
 			name: "duplicate_command_key_in_tool_input",
 			body: `{"tool_name":"Bash","cwd":"` + strings.ReplaceAll(repo, `\`, `\\`) + `","tool_input":{"command":"git push origin main","command":"git status"}}`,
 		},
@@ -5632,5 +5803,97 @@ func TestAuditF002PreToolOverrideEnrollmentRefusal(t *testing.T) {
 	// Benign static script invocation MUST still be ParseOKNonGated and allow.
 	if res := ParseCommand(`script -q -c "echo hello" /dev/null`, repo); res.Status != ParseOKNonGated {
 		t.Fatalf("F-002: benign script invocation expected ParseOKNonGated, got %+v", res)
+	}
+}
+
+// Audit Remediation F-002 (sudo context): sudo alters user/HOME Git configuration context, so gated Git commands
+// MUST fail closed with DenialSyntaxOpaqueExec while ForbiddenCmd and benign non-gated commands retain exact behavior.
+func TestAuditF002SudoWrapperOpaqueGitContext(t *testing.T) {
+	repo := initTestRepo(t)
+	bare := filepath.Join(t.TempDir(), "bare.git")
+	if out, err := exec.Command("git", "init", "--bare", bare).CombinedOutput(); err != nil {
+		t.Fatalf("init bare: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bare)
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_f002_sudo_pass", repo, time.Now().UTC())
+
+	runClaudeBash := func(cmdLine string) (int, string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"tool_name":  "Bash",
+			"cwd":        repo,
+			"tool_input": map[string]any{"command": cmdLine},
+		})
+		var out, errOut bytes.Buffer
+		code := RunPreToolWithFormat(bytes.NewReader(payload), &out, &errOut, sessDir, PreToolFormatClaude)
+		return code, errOut.String()
+	}
+
+	// 1. sudo wrapping gated Git commands MUST fail closed with DenialSyntaxOpaqueExec even when repo has a valid PASS.
+	for _, cmdLine := range []string{
+		`sudo -H git push origin main`,
+		`sudo --set-home git push origin main`,
+		`sudo -u root git commit -m x`,
+		`sudo git push origin main`,
+		`sudo -E git push origin main`,
+		`sudo sh -c "git push origin main"`,
+		`sudo env git push origin main`,
+	} {
+		res := ParseCommand(cmdLine, repo)
+		if res.Status != ParseUnsupported || res.UnsupportedCode != DenialSyntaxOpaqueExec {
+			t.Fatalf("F-002: ParseCommand(%q) expected (ParseUnsupported, %q), got %+v", cmdLine, DenialSyntaxOpaqueExec, res)
+		}
+		resPOSIX := ParseCommandWithContext(cmdLine, ParseContext{BaseDir: repo, HostDialect: DialectPOSIX})
+		if resPOSIX.Status != ParseUnsupported || resPOSIX.UnsupportedCode != DenialSyntaxOpaqueExec {
+			t.Fatalf("F-002: ParseCommandWithContext(%q, POSIX) expected (ParseUnsupported, %q), got %+v", cmdLine, DenialSyntaxOpaqueExec, resPOSIX)
+		}
+		if dec, reason, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" || !strings.Contains(reason, string(DenialSyntaxOpaqueExec)) {
+			t.Fatalf("F-002: Antigravity RunPreTool(%q) expected deny with %s even with PASS, got %s", cmdLine, DenialSyntaxOpaqueExec, raw)
+		}
+		if code, errStr := runClaudeBash(cmdLine); code != 2 || !strings.Contains(errStr, string(DenialSyntaxOpaqueExec)) {
+			t.Fatalf("F-002: Claude RunPreTool(%q) expected exit 2 with %s, got code=%d err=%q", cmdLine, DenialSyntaxOpaqueExec, code, errStr)
+		}
+	}
+
+	// 2. Forbidden self-approval / self-override via sudo MUST STILL return ForbiddenCmd (DenialSelfApprovalForbidden).
+	for _, cmdLine := range []string{
+		`sudo -H crossverify approve --id aud_1 --reason x`,
+		`sudo --set-home crossverify override --action push --reason x`,
+		`sudo -u root -E -- crossverify approve --id aud_1 --reason x`,
+		`sudo sh -c "crossverify approve --id aud_1 --reason x"`,
+	} {
+		res := ParseCommand(cmdLine, repo)
+		if res.ForbiddenCmd == "" || res.UnsupportedCode != DenialSelfApprovalForbidden {
+			t.Fatalf("F-002: ParseCommand(%q) expected ForbiddenCmd with %q, got %+v", cmdLine, DenialSelfApprovalForbidden, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("F-002: Antigravity RunPreTool(%q) expected deny, got %s", cmdLine, raw)
+		}
+		if code, _ := runClaudeBash(cmdLine); code != 2 {
+			t.Fatalf("F-002: Claude RunPreTool(%q) expected exit 2 deny, got code=%d", cmdLine, code)
+		}
+	}
+
+	// 3. Benign non-gated sudo commands MUST STILL return ParseOKNonGated and allow.
+	for _, cmdLine := range []string{
+		`sudo ls -la`,
+		`sudo git status`,
+	} {
+		res := ParseCommand(cmdLine, repo)
+		if res.Status != ParseOKNonGated {
+			t.Fatalf("F-002: benign ParseCommand(%q) expected ParseOKNonGated, got %+v", cmdLine, res)
+		}
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "allow" {
+			t.Fatalf("F-002: benign Antigravity RunPreTool(%q) expected allow, got %s", cmdLine, raw)
+		}
+		if code, errStr := runClaudeBash(cmdLine); code != 0 {
+			t.Fatalf("F-002: benign Claude RunPreTool(%q) expected allow, got code=%d err=%q", cmdLine, code, errStr)
+		}
 	}
 }
