@@ -1528,7 +1528,7 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 			if ws.noCommand {
 				return ParseResult{Status: ParseOKNonGated, Dialect: segSt.dialect}
 			}
-			childAutoCompat := segSt.autoCompat && ws.childDialect == segSt.dialect
+			childAutoCompat := segSt.autoCompat && ws.childDialect == segSt.dialect && !cmdTok.isBlock
 
 			if len(ws.childTokens) > 0 {
 				var childSt *parseChainState

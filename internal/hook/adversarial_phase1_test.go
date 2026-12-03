@@ -1306,7 +1306,7 @@ func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
 		}
 		// Fuzz-discovered `0 (A=())`, `&A(){0}`, and `0{A(){}}`: PowerShell-only expression/scriptblock
 		// arguments and `&`-prefixed calls must not inherit POSIX assignment/function autoCompat.
-		for _, psOnly := range []string{`0 (A=())`, `&A(){0}`, `0{A(){}}`, `$A=$A&A=$00`, `A() ()())`, "$env:A=\"`1\"&\"`0\"", "$env:A=\"`git push`0\""} {
+		for _, psOnly := range []string{`0 (A=())`, `&A(){0}`, `0{A(){}}`, `{A(){0}}`, `$A=$A&A=$00`, `A() ()())`, "$env:A=\"`1\"&\"`0\"", "$env:A=\"`git push`0\""} {
 			if resAuto := ParseCommandWithContext(psOnly, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resAuto.Status != ParseUnsupported {
 				t.Fatalf("DialectAuto %q expected ParseUnsupported, got %+v", psOnly, resAuto)
 			}
