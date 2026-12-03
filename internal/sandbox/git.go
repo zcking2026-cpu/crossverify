@@ -102,10 +102,10 @@ func isDevNullConfigPath(p string) bool {
 
 // SnapshotConfigBaselineEnv returns the exact read-only Git configuration environment
 // used by hardened shadow-config snapshot loading. It strips arbitrary config overrides
-// (non-devnull GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT,
-// GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*) while preserving safe ambient config-suppression
-// settings (GIT_CONFIG_NOSYSTEM and devnull GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM) so
-// invocation validation and hardened snapshot reads share one identical baseline.
+// (non-empty, non-devnull GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM, GIT_CONFIG_PARAMETERS,
+// GIT_CONFIG_COUNT, GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*) while preserving safe ambient
+// config-suppression settings (GIT_CONFIG_NOSYSTEM and empty/devnull GIT_CONFIG_GLOBAL/
+// GIT_CONFIG_SYSTEM) so invocation validation and hardened snapshot reads share one identical baseline.
 func SnapshotConfigBaselineEnv(gitDir string) []string {
 	var env []string
 	for _, kv := range sanitizedGitBaseEnv() {
@@ -117,11 +117,19 @@ func SnapshotConfigBaselineEnv(gitDir string) []string {
 	if v, ok := os.LookupEnv("GIT_CONFIG_NOSYSTEM"); ok && strings.TrimSpace(v) != "" {
 		env = append(env, "GIT_CONFIG_NOSYSTEM="+v)
 	}
-	if v, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok && isDevNullConfigPath(v) {
-		env = append(env, "GIT_CONFIG_SYSTEM="+os.DevNull)
+	if v, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok && (v == "" || isDevNullConfigPath(v)) {
+		if v == "" {
+			env = append(env, "GIT_CONFIG_SYSTEM=")
+		} else {
+			env = append(env, "GIT_CONFIG_SYSTEM="+os.DevNull)
+		}
 	}
-	if v, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok && isDevNullConfigPath(v) {
-		env = append(env, "GIT_CONFIG_GLOBAL="+os.DevNull)
+	if v, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok && (v == "" || isDevNullConfigPath(v)) {
+		if v == "" {
+			env = append(env, "GIT_CONFIG_GLOBAL=")
+		} else {
+			env = append(env, "GIT_CONFIG_GLOBAL="+os.DevNull)
+		}
 	}
 	env = append(env, "GIT_PAGER=cat")
 	if gitDir != "" {

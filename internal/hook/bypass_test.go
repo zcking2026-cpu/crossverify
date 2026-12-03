@@ -5088,6 +5088,146 @@ func TestAuditF003ResolveDirStepAndSymlinkTraversal(t *testing.T) {
 				t.Fatalf("F-003: RunPreTool(%q) from repoA landing in unreviewed repoB MUST DENY, got %s", cmdLine, raw)
 			}
 		}
+
+		// (d) Real POSIX shell pipeline-local directory & mode isolation:
+		// Left-hand pipeline stage runs in a subshell in Bash, so `cd` / `set -P` MUST NOT persist to later commands.
+		runRealShellFrom := func(startDir, script string) string {
+			t.Helper()
+			shBin := "bash"
+			if _, err := exec.LookPath(shBin); err != nil {
+				shBin = "sh"
+			}
+			cmd := exec.Command(shBin, "-c", script)
+			cmd.Dir = startDir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("real shell %s -c %q in %s failed: %v\n%s", shBin, script, startDir, err, string(out))
+			}
+			return filepath.ToSlash(strings.TrimSpace(string(out)))
+		}
+
+		pipeLeftCDProbe := fmt.Sprintf(`cd "%s" | cat; git rev-parse --show-toplevel`, filepath.ToSlash(repoA))
+		pipeLeftCDPush := fmt.Sprintf(`cd "%s" | cat; git push origin main`, filepath.ToSlash(repoA))
+		if got := runRealShellFrom(repoB, pipeLeftCDProbe); got != canonRepoB {
+			t.Fatalf("expected real POSIX shell %q from repoB to stay in repoB (%s), got %s", pipeLeftCDProbe, canonRepoB, got)
+		}
+		if dec := runBashPreTool(repoB, pipeLeftCDPush); dec != "deny" {
+			t.Fatalf("F-003: Bash(%q) from unreviewed repoB MUST DENY (pipeline-local cd cannot persist to reviewed repoA), got %s", pipeLeftCDPush, dec)
+		}
+
+		pipeLeftCDReverseProbe := fmt.Sprintf(`cd "%s" | cat; git rev-parse --show-toplevel`, filepath.ToSlash(repoB))
+		pipeLeftCDReversePush := fmt.Sprintf(`cd "%s" | cat; git push origin main`, filepath.ToSlash(repoB))
+		if got := runRealShellFrom(repoA, pipeLeftCDReverseProbe); got != canonRepoA {
+			t.Fatalf("expected real POSIX shell %q from repoA to stay in repoA (%s), got %s", pipeLeftCDReverseProbe, canonRepoA, got)
+		}
+		if dec := runBashPreTool(repoA, pipeLeftCDReversePush); dec != "allow" {
+			t.Fatalf("F-003: Bash(%q) from reviewed repoA MUST ALLOW (pipeline-local cd to repoB does not persist), got %s", pipeLeftCDReversePush, dec)
+		}
+
+		pipeLeftSetPProbe := `set -P | true; cd linkToRepoBSub && cd .. && git rev-parse --show-toplevel`
+		pipeLeftSetPPush := `set -P | true; cd linkToRepoBSub && cd .. && git push origin main`
+		if got := runRealShellFrom(repoA, pipeLeftSetPProbe); got != canonRepoA {
+			t.Fatalf("expected real POSIX shell %q from repoA to remain logical repoA (%s), got %s", pipeLeftSetPProbe, canonRepoA, got)
+		}
+		if dec := runBashPreTool(repoA, pipeLeftSetPPush); dec != "allow" {
+			t.Fatalf("F-003: Bash(%q) from reviewed repoA MUST ALLOW (pipeline-local set -P does not persist), got %s", pipeLeftSetPPush, dec)
+		}
+		payloadOnlyB, _ := json.Marshal(map[string]any{
+			"tool_name":  "Bash",
+			"cwd":        repoA,
+			"tool_input": map[string]any{"command": pipeLeftSetPPush},
+		})
+		var outOnlyB, errOnlyB bytes.Buffer
+		if code := RunPreToolWithFormat(bytes.NewReader(payloadOnlyB), &outOnlyB, &errOnlyB, sessOnlyB, PreToolFormatClaude); code != 2 {
+			t.Fatalf("F-003: Bash(%q) when only repoB has PASS MUST DENY (lands in unreviewed repoA), got code=%d", pipeLeftSetPPush, code)
+		}
+
+		// Right-hand final pipeline stage persistence is shell-dependent (bash subshell vs zsh/lastpipe current shell) -> MUST fail closed!
+		for _, tc := range []struct {
+			cwd string
+			cmd string
+		}{
+			{repoB, fmt.Sprintf(`true | cd "%s"; git push origin main`, filepath.ToSlash(repoA))},
+			{repoA, fmt.Sprintf(`true | cd "%s"; cd .; git push origin main`, filepath.ToSlash(repoA))},
+			{repoA, `true | set -P; cd linkToRepoBSub && cd .. && git push origin main`},
+			{repoB, fmt.Sprintf(`cd "%s" & git push origin main`, filepath.ToSlash(repoA))},
+		} {
+			if dec := runBashPreTool(tc.cwd, tc.cmd); dec != "deny" {
+				t.Fatalf("F-003: Bash(%q) in %s with pipeline/background directory mutation MUST DENY, got %s", tc.cmd, tc.cwd, dec)
+			}
+		}
+	})
+
+	t.Run("CrossOSPipelineLocalDirectoryState", func(t *testing.T) {
+		repoA := initTestRepo(t)
+		bareA := filepath.Join(t.TempDir(), "bareA.git")
+		if out, err := exec.Command("git", "init", "--bare", bareA).CombinedOutput(); err != nil {
+			t.Fatalf("init bareA: %v\n%s", err, string(out))
+		}
+		runGitTestCmd(t, repoA, nil, "remote", "add", "origin", bareA)
+		repoB := initTestRepo(t)
+		bareB := filepath.Join(t.TempDir(), "bareB.git")
+		if out, err := exec.Command("git", "init", "--bare", bareB).CombinedOutput(); err != nil {
+			t.Fatalf("init bareB: %v\n%s", err, string(out))
+		}
+		runGitTestCmd(t, repoB, nil, "remote", "add", "origin", bareB)
+
+		sessDir := t.TempDir()
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		saveV2PassSessionForRepo(t, store, "aud_f003_pipe_a", repoA, time.Now().UTC())
+
+		runBash := func(cwd, cmd string) string {
+			t.Helper()
+			payload, _ := json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"cwd":        cwd,
+				"tool_input": map[string]any{"command": cmd},
+			})
+			var out, errOut bytes.Buffer
+			code := RunPreToolWithFormat(bytes.NewReader(payload), &out, &errOut, sessDir, PreToolFormatClaude)
+			if code == 0 {
+				return "allow"
+			}
+			return "deny"
+		}
+
+		// Left-of-pipe / background `cd` MUST NOT change parent workDir.
+		resPipeLeft := ParseCommandWithContext(fmt.Sprintf(`cd "%s" | cat; git push origin main`, filepath.ToSlash(repoA)), ParseContext{BaseDir: repoB, HostDialect: DialectPOSIX})
+		if resPipeLeft.Status != ParseOKGated || len(resPipeLeft.Targets) != 1 || resPipeLeft.Targets[0].workDir != repoB {
+			t.Fatalf("F-003: left-of-pipe cd MUST NOT persist workDir=%q, got %+v", repoB, resPipeLeft)
+		}
+		if dec := runBash(repoB, fmt.Sprintf(`cd "%s" | cat; git push origin main`, filepath.ToSlash(repoA))); dec != "deny" {
+			t.Fatalf("F-003: left-of-pipe cd from unreviewed repoB to reviewed repoA MUST DENY, got %s", dec)
+		}
+		if dec := runBash(repoA, fmt.Sprintf(`cd "%s" | cat; git push origin main`, filepath.ToSlash(repoB))); dec != "allow" {
+			t.Fatalf("F-003: left-of-pipe cd from reviewed repoA to unreviewed repoB MUST ALLOW, got %s", dec)
+		}
+		if dec := runBash(repoB, fmt.Sprintf(`cd "%s" & git push origin main`, filepath.ToSlash(repoA))); dec != "deny" {
+			t.Fatalf("F-003: background cd from unreviewed repoB to reviewed repoA MUST DENY, got %s", dec)
+		}
+
+		// Right-hand final pipe stage `cd` / `set -P` MUST fail closed via configEnvErr.
+		resPipeRight := ParseCommandWithContext(fmt.Sprintf(`true | cd "%s"; git push origin main`, filepath.ToSlash(repoA)), ParseContext{BaseDir: repoB, HostDialect: DialectPOSIX})
+		if resPipeRight.Status != ParseOKGated || len(resPipeRight.Targets) != 1 || resPipeRight.Targets[0].configEnvErr == "" {
+			t.Fatalf("F-003: final-pipe-stage cd expected tainted configEnvErr, got %+v", resPipeRight)
+		}
+		if dec := runBash(repoB, fmt.Sprintf(`true | cd "%s"; git push origin main`, filepath.ToSlash(repoA))); dec != "deny" {
+			t.Fatalf("F-003: final-pipe-stage cd MUST DENY, got %s", dec)
+		}
+		if dec := runBash(repoA, fmt.Sprintf(`true | cd "%s"; cd .; git push origin main`, filepath.ToSlash(repoA))); dec != "deny" {
+			t.Fatalf("F-003: relative cd after tainted final-pipe-stage cd MUST DENY, got %s", dec)
+		}
+		if dec := runBash(repoA, `true | set -P; cd . && git push origin main`); dec != "deny" {
+			t.Fatalf("F-003: final-pipe-stage set -P followed by default cd MUST DENY, got %s", dec)
+		}
+
+		// Explicit subshell `(cd ...)` in final pipe stage stays isolated to subshell -> parent workDir unchanged.
+		if dec := runBash(repoA, fmt.Sprintf(`true | (cd "%s"); git push origin main`, filepath.ToSlash(repoB))); dec != "allow" {
+			t.Fatalf("F-003: parenthesized subshell in final pipe stage MUST NOT taint parent repoA, got %s", dec)
+		}
 	})
 }
 
@@ -5249,6 +5389,69 @@ func TestAuditF004InvocationConfigContextOverrides(t *testing.T) {
 		t.Setenv("GIT_CONFIG_GLOBAL", emptyGlobal)
 		if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git commit -m "bypass"`); dec != "deny" {
 			t.Fatalf("F-004: non-devnull GIT_CONFIG_GLOBAL hiding $HOME/.gitconfig from SnapshotConfigBaselineEnv MUST DENY, got %s", raw)
+		}
+	})
+
+	// Explicitly empty GIT_CONFIG_GLOBAL="" suppresses $HOME/.gitconfig in real Git; validator and snapshot baseline MUST distinguish unset vs explicitly empty.
+	t.Run("ExplicitEmptyGlobalConfigPathParity", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		globalExcludes := filepath.ToSlash(filepath.Join(fakeHome, "global_ignore"))
+		if err := os.WriteFile(filepath.Join(fakeHome, ".gitconfig"), []byte(fmt.Sprintf("[core]\n\tautocrlf = input\n\texcludesfile = %s\n", globalExcludes)), 0o600); err != nil {
+			t.Fatalf("write fakeHome .gitconfig: %v", err)
+		}
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("USERPROFILE", fakeHome)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(fakeHome, ".config"))
+		t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_CONFIG_GLOBAL", "")
+		_ = os.Unsetenv("GIT_CONFIG_GLOBAL")
+
+		// Verify real Git reads core.excludesfile when GIT_CONFIG_GLOBAL is unset and suppresses it when GIT_CONFIG_GLOBAL="".
+		baseEnv := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(strings.ToUpper(kv), "GIT_CONFIG_GLOBAL=") {
+				continue
+			}
+			baseEnv = append(baseEnv, kv)
+		}
+		unsetCmd := exec.Command("git", "-C", repoA, "config", "--get", "core.excludesfile")
+		unsetCmd.Env = baseEnv
+		unsetOut, unsetErr := unsetCmd.CombinedOutput()
+		if unsetErr != nil || strings.TrimSpace(string(unsetOut)) != globalExcludes {
+			t.Fatalf("expected real git with unset GIT_CONFIG_GLOBAL to read %q, got %q err=%v", globalExcludes, strings.TrimSpace(string(unsetOut)), unsetErr)
+		}
+		emptyCmd := exec.Command("git", "-C", repoA, "config", "--get", "core.excludesfile")
+		emptyCmd.Env = append(append([]string(nil), baseEnv...), "GIT_CONFIG_GLOBAL=")
+		if emptyOut, emptyErr := emptyCmd.CombinedOutput(); emptyErr == nil {
+			t.Fatalf("expected real git with GIT_CONFIG_GLOBAL=\"\" to suppress core.excludesfile, got %q", strings.TrimSpace(string(emptyOut)))
+		}
+
+		// Capture PASS under unset GIT_CONFIG_GLOBAL (snapshot baseline reads fakeHome/.gitconfig).
+		saveV2PassSessionForRepo(t, store, "aud_f004_empty_global_unset", repoA, time.Now().UTC())
+		for _, cmdLine := range []string{
+			`GIT_CONFIG_GLOBAL="" git commit -m "bypass"`,
+			`GIT_CONFIG_GLOBAL="" git push origin main`,
+			`GIT_CONFIG_GLOBAL=" " git commit -m "bypass"`,
+		} {
+			if dec, _, raw := runPreToolJSON(t, sessDir, repoA, cmdLine); dec != "deny" {
+				t.Fatalf("F-004: command-level %q diverging from $HOME/.gitconfig snapshot baseline MUST DENY, got %s", cmdLine, raw)
+			}
+		}
+
+		// On POSIX, ambient GIT_CONFIG_GLOBAL="" is preserved in SnapshotConfigBaselineEnv and checked by needsInvocationConfigContextCheck -> 100% parity!
+		if runtime.GOOS != "windows" {
+			t.Setenv("GIT_CONFIG_GLOBAL", "")
+			if !needsInvocationConfigContextCheck(GitTargetOptions{}) {
+				t.Fatalf("F-004: expected needsInvocationConfigContextCheck to return true for explicitly empty ambient GIT_CONFIG_GLOBAL=\"\"")
+			}
+			saveV2PassSessionForRepo(t, store, "aud_f004_empty_global_ambient", repoA, time.Now().UTC())
+			if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `git commit -m "ok"`); dec != "allow" {
+				t.Fatalf("F-004: ambient GIT_CONFIG_GLOBAL=\"\" matching snapshot baseline expected allow, got %s", raw)
+			}
+			if dec, _, raw := runPreToolJSON(t, sessDir, repoA, `unset GIT_CONFIG_GLOBAL && git commit -m "bypass"`); dec != "deny" {
+				t.Fatalf("F-004: unsetting ambient GIT_CONFIG_GLOBAL=\"\" to re-enable $HOME/.gitconfig MUST DENY, got %s", raw)
+			}
 		}
 	})
 

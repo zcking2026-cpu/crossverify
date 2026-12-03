@@ -700,7 +700,7 @@ func needsInvocationConfigContextCheck(opts GitTargetOptions) bool {
 		val := kv[eq+1:]
 		switch {
 		case up == "GIT_CONFIG_GLOBAL", up == "GIT_CONFIG_SYSTEM":
-			if strings.TrimSpace(val) != "" && !isDevNullConfigPath(val) {
+			if !isDevNullConfigPath(val) {
 				return true
 			}
 		case up == "GIT_CONFIG_NOSYSTEM", up == "GIT_CONFIG_PARAMETERS", up == "GIT_CONFIG_COUNT":

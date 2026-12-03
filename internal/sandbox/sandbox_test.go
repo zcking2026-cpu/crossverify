@@ -639,6 +639,29 @@ func TestSnapshotConfigBaselineEnvPolicy(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("preserves_explicitly_empty_config_paths_and_strips_whitespace", func(t *testing.T) {
+		unsetEnv("GIT_CONFIG_NOSYSTEM")
+		t.Setenv("GIT_CONFIG_GLOBAL", "   ")
+		t.Setenv("GIT_CONFIG_SYSTEM", "   ")
+		wsEnv := SnapshotConfigBaselineEnv("")
+		if hasPrefixCI(wsEnv, "GIT_CONFIG_GLOBAL=") || hasPrefixCI(wsEnv, "GIT_CONFIG_SYSTEM=") {
+			t.Fatalf("expected whitespace-only GIT_CONFIG_GLOBAL/SYSTEM to be stripped, got %v", wsEnv)
+		}
+
+		// On POSIX, os.Setenv(key, "") sets an explicitly present empty env var (Git suppresses global/system config).
+		if runtime.GOOS != "windows" {
+			t.Setenv("GIT_CONFIG_GLOBAL", "")
+			t.Setenv("GIT_CONFIG_SYSTEM", "")
+			emptyEnv := SnapshotConfigBaselineEnv("")
+			if !hasExact(emptyEnv, "GIT_CONFIG_GLOBAL=") {
+				t.Fatalf("expected explicitly empty GIT_CONFIG_GLOBAL= to be preserved, got %v", emptyEnv)
+			}
+			if !hasExact(emptyEnv, "GIT_CONFIG_SYSTEM=") {
+				t.Fatalf("expected explicitly empty GIT_CONFIG_SYSTEM= to be preserved, got %v", emptyEnv)
+			}
+		}
+	})
 }
 
 func TestPrepareIsolatedGitEnvHonorsSuppressionAndStripsOverrides(t *testing.T) {
@@ -729,11 +752,18 @@ func TestPrepareIsolatedGitEnvHonorsSuppressionAndStripsOverrides(t *testing.T) 
 		t.Fatalf("expected non-devnull GIT_CONFIG_GLOBAL to be stripped from shadow/config, got:\n%s", cfgNonDevNull)
 	}
 
-	// 3. Ambient GIT_CONFIG_GLOBAL=os.DevNull is honored.
+	// 3. Ambient GIT_CONFIG_GLOBAL=os.DevNull (and explicitly empty GIT_CONFIG_GLOBAL="" on POSIX) are honored.
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	cfgGlobalSuppressed := readShadowConfig()
 	if strings.Contains(cfgGlobalSuppressed, "eol =") {
 		t.Fatalf("expected ambient GIT_CONFIG_GLOBAL=%s to suppress global config in shadow/config, got:\n%s", os.DevNull, cfgGlobalSuppressed)
+	}
+	if runtime.GOOS != "windows" {
+		t.Setenv("GIT_CONFIG_GLOBAL", "")
+		cfgGlobalEmpty := readShadowConfig()
+		if strings.Contains(cfgGlobalEmpty, "eol =") {
+			t.Fatalf("expected explicitly empty GIT_CONFIG_GLOBAL=\"\" to suppress global config in shadow/config, got:\n%s", cfgGlobalEmpty)
+		}
 	}
 	unsetEnv("GIT_CONFIG_GLOBAL")
 

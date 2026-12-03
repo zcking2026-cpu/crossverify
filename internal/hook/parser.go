@@ -152,6 +152,7 @@ type shellEnvUpdate struct {
 type shellSegment struct {
 	text    string
 	prevSep string // separator immediately preceding this segment ("", "&&", "||", ";", "|", "&")
+	nextSep string // separator immediately following this segment ("", "&&", "||", ";", "|", "&")
 }
 
 type cmdSubst struct {
@@ -527,7 +528,7 @@ func splitSegmentsForDialectWithCompat(cmdLine string, dialect ShellDialect, aut
 	prevSep := ""
 	flush := func(nextSep string) {
 		if s := strings.TrimSpace(cur.String()); s != "" {
-			segs = append(segs, shellSegment{text: s, prevSep: prevSep})
+			segs = append(segs, shellSegment{text: s, prevSep: prevSep, nextSep: nextSep})
 		}
 		cur.Reset()
 		prevSep = nextSep
@@ -733,7 +734,7 @@ func splitCmdSegmentsChecked(cmdLine string) ([]shellSegment, DenialCode, string
 	prevSep := ""
 	flush := func(nextSep string) {
 		if s := strings.TrimSpace(cur.String()); s != "" {
-			segs = append(segs, shellSegment{text: s, prevSep: prevSep})
+			segs = append(segs, shellSegment{text: s, prevSep: prevSep, nextSep: nextSep})
 		}
 		cur.Reset()
 		prevRedir = false
@@ -5892,6 +5893,8 @@ func parseCommandRecursive(
 			}
 		}
 		pipedInto := seg.prevSep == "|" || (segIdx == 0 && inheritedPipedInto)
+		isPOSIXLeftPipeOrBg := dialect == DialectPOSIX && (seg.nextSep == "|" || seg.nextSep == "&")
+		isPOSIXFinalPipeStage := dialect == DialectPOSIX && pipedInto && !isPOSIXLeftPipeOrBg
 
 		workSeg := strings.TrimSpace(seg.text)
 		if workSeg == "" {
@@ -6017,6 +6020,10 @@ func parseCommandRecursive(
 			} else if unsup != nil {
 				return *unsup
 			}
+			if isPOSIXLeftPipeOrBg {
+				popSubshells()
+				continue
+			}
 			for _, u := range updates {
 				if u.dynamicUnknown {
 					sessionDynUnknownEnv = true
@@ -6025,6 +6032,18 @@ func parseCommandRecursive(
 				}
 				ci := caseInsensitive || u.caseInsensitive
 				key := canonicalTrackedEnvKeyWithCase(u.name, ci)
+				if isPOSIXFinalPipeStage {
+					if canonicalGitEnvKeyWithCase(key, ci) != "" || canonicalGitConfigEnvKeyWithCase(key, ci) != "" {
+						sessionDynUnknownEnv = true
+						if key != "" {
+							sessionEnv[key] = trackedEnvValue{set: true, dynamic: true}
+						}
+					}
+					if canonicalOverrideTokenEnvKeyWithCase(key, ci) != "" {
+						sessionOverrideToken = ""
+					}
+					continue
+				}
 				if canon := canonicalGitEnvKeyWithCase(key, ci); canon != "" {
 					if u.set {
 						applyEnv(&sessionIndex, &sessionGitDir, &sessionWorkTree, canon, u.val)
@@ -6121,6 +6140,18 @@ func parseCommandRecursive(
 
 		firstLow := strings.ToLower(tokens[0].val)
 		if dialect == DialectPOSIX && !tokens[0].quoted && firstLow == "set" {
+			if isPOSIXLeftPipeOrBg {
+				popSubshells()
+				continue
+			}
+			if isPOSIXFinalPipeStage {
+				nextPhys, nextUnk := parsePOSIXSetPhysicalCD(tokens, posixPhysicalCD, posixPhysicalCDUnknown)
+				if nextPhys != posixPhysicalCD || nextUnk {
+					posixPhysicalCDUnknown = true
+				}
+				popSubshells()
+				continue
+			}
 			posixPhysicalCD, posixPhysicalCDUnknown = parsePOSIXSetPhysicalCD(tokens, posixPhysicalCD, posixPhysicalCDUnknown)
 			popSubshells()
 			continue
@@ -6128,6 +6159,15 @@ func parseCommandRecursive(
 		isCDCmd := !tokens[0].quoted && (firstLow == "cd" || firstLow == "set-location" || firstLow == "sl" || firstLow == "chdir")
 		isPushdCmd := !tokens[0].quoted && (firstLow == "pushd" || firstLow == "push-location")
 		if isCDCmd || isPushdCmd {
+			if isPOSIXLeftPipeOrBg {
+				popSubshells()
+				continue
+			}
+			if isPOSIXFinalPipeStage {
+				unknownDirTainted = true
+				popSubshells()
+				continue
+			}
 			if isPushdCmd {
 				dirStack = append(dirStack, dirStackEntry{dir: curDir, tainted: unknownDirTainted})
 			}
@@ -6139,18 +6179,32 @@ func parseCommandRecursive(
 			} else if tainted {
 				unknownDirTainted = true
 			} else if targetTok != nil {
-				usePhysical := isPSDirBuiltin || mode == cdModePhysical || (mode == cdModeDefault && posixPhysicalCD)
-				if usePhysical {
-					curDir = resolvePhysicalDirStep(curDir, targetTok.val)
+				if unknownDirTainted && !filepath.IsAbs(targetTok.val) && !isWindowsDriveAbs(targetTok.val) {
+					// Relative cd from an unknown working directory stays unknown.
+					unknownDirTainted = true
 				} else {
-					curDir = resolveLogicalDirStep(curDir, targetTok.val)
+					usePhysical := isPSDirBuiltin || mode == cdModePhysical || (mode == cdModeDefault && posixPhysicalCD)
+					if usePhysical {
+						curDir = resolvePhysicalDirStep(curDir, targetTok.val)
+					} else {
+						curDir = resolveLogicalDirStep(curDir, targetTok.val)
+					}
+					unknownDirTainted = false
 				}
-				unknownDirTainted = false
 			}
 			popSubshells()
 			continue
 		}
 		if !tokens[0].quoted && (firstLow == "popd" || firstLow == "pop-location") {
+			if isPOSIXLeftPipeOrBg {
+				popSubshells()
+				continue
+			}
+			if isPOSIXFinalPipeStage {
+				unknownDirTainted = true
+				popSubshells()
+				continue
+			}
 			if len(dirStack) > 0 {
 				top := dirStack[len(dirStack)-1]
 				dirStack = dirStack[:len(dirStack)-1]
