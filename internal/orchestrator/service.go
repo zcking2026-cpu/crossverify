@@ -17,13 +17,72 @@ import (
 	"crossverify/internal/types"
 )
 
-// orchestratorTestSeams holds mutable test-only hooks shared between Service and
-// internal orchestrator components without introducing a Service reference cycle.
+// orchestratorTestSeams holds mutex-guarded mutable test-only hooks shared between
+// Service and internal orchestrator components without introducing a Service reference cycle.
 type orchestratorTestSeams struct {
-	cancelWaitTimeout     time.Duration
-	onPostRoundValidation func(auditID string)
-	onReverifyPrep        func(auditID string)
-	onCancelBeforeReload  func(auditID string)
+	mu                      sync.RWMutex
+	cancelWaitTimeoutVal    time.Duration
+	onPostRoundValidationFn func(auditID string)
+	onReverifyPrepFn        func(auditID string)
+	onCancelBeforeReloadFn  func(auditID string)
+}
+
+func (s *orchestratorTestSeams) setCancelWaitTimeout(d time.Duration) {
+	s.mu.Lock()
+	s.cancelWaitTimeoutVal = d
+	s.mu.Unlock()
+}
+
+func (s *orchestratorTestSeams) getCancelWaitTimeout() time.Duration {
+	s.mu.RLock()
+	d := s.cancelWaitTimeoutVal
+	s.mu.RUnlock()
+	return d
+}
+
+func (s *orchestratorTestSeams) setOnPostRoundValidation(fn func(string)) {
+	s.mu.Lock()
+	s.onPostRoundValidationFn = fn
+	s.mu.Unlock()
+}
+
+func (s *orchestratorTestSeams) fireOnPostRoundValidation(auditID string) {
+	s.mu.RLock()
+	fn := s.onPostRoundValidationFn
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(auditID)
+	}
+}
+
+func (s *orchestratorTestSeams) setOnReverifyPrep(fn func(string)) {
+	s.mu.Lock()
+	s.onReverifyPrepFn = fn
+	s.mu.Unlock()
+}
+
+func (s *orchestratorTestSeams) fireOnReverifyPrep(auditID string) {
+	s.mu.RLock()
+	fn := s.onReverifyPrepFn
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(auditID)
+	}
+}
+
+func (s *orchestratorTestSeams) setOnCancelBeforeReload(fn func(string)) {
+	s.mu.Lock()
+	s.onCancelBeforeReloadFn = fn
+	s.mu.Unlock()
+}
+
+func (s *orchestratorTestSeams) fireOnCancelBeforeReload(auditID string) {
+	s.mu.RLock()
+	fn := s.onCancelBeforeReloadFn
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(auditID)
+	}
 }
 
 // Service is the thin public facade over the orchestrator's internal components.
@@ -34,8 +93,7 @@ type Service struct {
 	store   *session.Store
 	engines *engine.Registry
 
-	lockInitMu  sync.Mutex
-	auditLocks  *session.KeyedMutex
+	locks       *session.KeyedMutex
 	jobs        *jobManager
 	recovery    *recoveryCoordinator
 	dispatcher  *roundDispatcher
@@ -50,18 +108,14 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		promptBuilder = prompts.NewBuilder(cfg.PromptsDir)
 	}
 	locks := session.NewKeyedMutex()
-	jobs := newJobManager()
+	jobs := newJobManagerWithStore(store)
 	seams := &orchestratorTestSeams{}
 	recovery := newRecoveryCoordinator(
 		store,
 		locks,
 		jobs,
-		func() time.Duration { return seams.cancelWaitTimeout },
-		func(auditID string) {
-			if fn := seams.onCancelBeforeReload; fn != nil {
-				fn(auditID)
-			}
-		},
+		seams.getCancelWaitTimeout,
+		seams.fireOnCancelBeforeReload,
 	)
 	dispatcher := newRoundDispatcher(
 		cfg,
@@ -69,11 +123,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		engines,
 		locks,
 		jobs,
-		func(auditID string) {
-			if fn := seams.onPostRoundValidation; fn != nil {
-				fn(auditID)
-			}
-		},
+		seams.fireOnPostRoundValidation,
 	)
 	coordinator := newRoundCoordinator(
 		cfg,
@@ -82,34 +132,19 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		locks,
 		jobs,
 		dispatcher,
-		func(auditID string) {
-			if fn := seams.onReverifyPrep; fn != nil {
-				fn(auditID)
-			}
-		},
+		seams.fireOnReverifyPrep,
 	)
 	return &Service{
 		orchestratorTestSeams: seams,
 		cfg:                   cfg,
 		store:                 store,
 		engines:               engines,
-		auditLocks:            locks,
+		locks:                 locks,
 		jobs:                  jobs,
 		recovery:              recovery,
 		dispatcher:            dispatcher,
 		coordinator:           coordinator,
 	}
-}
-
-func (s *Service) lockAudit(auditID string) func() {
-	s.lockInitMu.Lock()
-	locks := s.auditLocks
-	if locks == nil {
-		locks = session.NewKeyedMutex()
-		s.auditLocks = locks
-	}
-	s.lockInitMu.Unlock()
-	return locks.Lock(auditID)
 }
 
 func (s *Service) clampWait(explicit *int) int {
@@ -126,26 +161,36 @@ func (s *Service) clampWait(explicit *int) int {
 	return w
 }
 
-func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
+func waitOnJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) error {
+	if job == nil {
+		return nil
+	}
 	unsub := job.subscribe(onProgress)
 	defer unsub()
 
 	if waitSeconds > 0 {
+		if waitSeconds > 50 {
+			waitSeconds = 50
+		}
 		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
 		defer timer.Stop()
 		select {
 		case <-job.done:
 		case <-timer.C:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 
-	job.mu.Lock()
-	saveErr := job.saveErr
-	job.mu.Unlock()
-	if saveErr != nil {
-		return nil, fmt.Errorf("persist audit %s: %w", auditID, saveErr)
+	if saveErr := job.saveError(); saveErr != nil {
+		return fmt.Errorf("persist audit %s: %w", auditID, saveErr)
+	}
+	return nil
+}
+
+func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
+	if err := waitOnJob(ctx, auditID, job, waitSeconds, onProgress); err != nil {
+		return nil, err
 	}
 	return s.GetStatus(ctx, auditID, 0, nil)
 }
@@ -175,29 +220,9 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 	}
 
 	job, running := s.jobs.GetActive(auditID)
-
 	if running && job != nil && waitSeconds > 0 {
-		if waitSeconds > 50 {
-			waitSeconds = 50
-		}
-		unsub := job.subscribe(onProgress)
-		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
-		select {
-		case <-job.done:
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			unsub()
-			return nil, ctx.Err()
-		}
-		timer.Stop()
-		unsub()
-
-		job.mu.Lock()
-		saveErr := job.saveErr
-		job.mu.Unlock()
-		if saveErr != nil {
-			return nil, fmt.Errorf("persist audit %s: %w", auditID, saveErr)
+		if err := waitOnJob(ctx, auditID, job, waitSeconds, onProgress); err != nil {
+			return nil, err
 		}
 	}
 
@@ -225,7 +250,7 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 	resp := buildAuditResponse(sess)
 	resp.SessionPath = s.store.SessionPath(auditID)
 	if running && job != nil {
-		snap := job.snapshot()
+		snap := job.snapshotProgress()
 		resp.Status = types.JobRunning
 		resp.Progress = &snap
 		resp.NextAction = "call verify_status"

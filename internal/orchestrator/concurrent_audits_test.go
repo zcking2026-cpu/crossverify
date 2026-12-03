@@ -113,14 +113,14 @@ func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
 		}
 	}()
 
-	svc.onPostRoundValidation = func(id string) {
+	svc.setOnPostRoundValidation(func(id string) {
 		if firstID.CompareAndSwap("", id) {
 			if closedEntered.CompareAndSwap(false, true) {
 				close(aEnteredVal)
 			}
 			<-releaseA
 		}
-	}
+	})
 
 	respA, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      wsA,
@@ -1112,7 +1112,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	svc.cancelWaitTimeout = 50 * time.Millisecond
+	svc.setCancelWaitTimeout(50 * time.Millisecond)
 
 	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:      ws,
@@ -1222,7 +1222,7 @@ func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testi
 		sessionsDir := t.TempDir()
 		store, _ := session.NewStore(sessionsDir)
 		svc := New(testConfig(), store, engine.NewRegistry(), pb)
-		svc.cancelWaitTimeout = 20 * time.Millisecond
+		svc.setCancelWaitTimeout(20 * time.Millisecond)
 
 		const auditID = "aud_cancel_unclaimed_ph"
 		now := time.Now().UTC()
@@ -1278,7 +1278,7 @@ func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testi
 		sessionsDir := t.TempDir()
 		store, _ := session.NewStore(sessionsDir)
 		svc := New(testConfig(), store, engine.NewRegistry(), pb)
-		svc.cancelWaitTimeout = 20 * time.Millisecond
+		svc.setCancelWaitTimeout(20 * time.Millisecond)
 
 		const auditID = "aud_cancel_stale_local"
 		now := time.Now().UTC()
@@ -1673,7 +1673,7 @@ func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testi
 	reg := engine.NewRegistry()
 	reg.Register(fe)
 	svcA := New(cfg, store, reg, pb)
-	svcA.cancelWaitTimeout = 25 * time.Millisecond
+	svcA.setCancelWaitTimeout(25 * time.Millisecond)
 	svcOther := New(cfg, store, reg, pb)
 
 	r1, err := svcA.StartAudit(context.Background(), transport.StartAuditRequest{
@@ -1872,9 +1872,9 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 	// Block Step B commit right after Step A succeeded!
 	sessFile := filepath.Join(sessDir, r1.AuditID+".json")
 	var unlockStepB func()
-	svc.onReverifyPrep = func(auditID string) {
+	svc.setOnReverifyPrep(func(auditID string) {
 		unlockStepB = blockSessionSaveForTest(t, sessDir, sessFile)
-	}
+	})
 	defer func() {
 		if unlockStepB != nil {
 			unlockStepB()
@@ -1890,7 +1890,7 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 	}, nil); rerr == nil {
 		t.Fatalf("expected Step B preLaunchErr when session persistence is blocked")
 	}
-	svc.onReverifyPrep = nil
+	svc.setOnReverifyPrep(nil)
 
 	// GetStatus MUST surface the Step B persistence error while the failed claim remains active on disk!
 	if resp, gerr := svc.GetStatus(context.Background(), r1.AuditID, 0, nil); gerr == nil {
@@ -2181,7 +2181,7 @@ func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
 	reg := engine.NewRegistry()
 	reg.Register(fe)
 	svcA := New(cfg, store, reg, pb)
-	svcA.cancelWaitTimeout = 25 * time.Millisecond
+	svcA.setCancelWaitTimeout(25 * time.Millisecond)
 	svcOther := New(cfg, store, reg, pb)
 
 	r1, err := svcA.StartAudit(context.Background(), transport.StartAuditRequest{
@@ -2385,19 +2385,19 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 }
 
 func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *testing.T) {
-	zeroSvc := &Service{}
+	zeroSvc := &Service{locks: &session.KeyedMutex{}}
 	var zeroWG sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		zeroWG.Add(1)
 		go func() {
 			defer zeroWG.Done()
-			zeroUnlock := zeroSvc.lockAudit("aud_zero_value")
+			zeroUnlock := zeroSvc.locks.Lock("aud_zero_value")
 			zeroUnlock()
 		}()
 	}
 	zeroWG.Wait()
-	if zeroSvc.auditLocks == nil || zeroSvc.auditLocks.Len() != 0 {
-		t.Fatalf("expected zero-value Service.lockAudit to lazy-init and evict, got %v", zeroSvc.auditLocks)
+	if zeroSvc.locks == nil || zeroSvc.locks.Len() != 0 {
+		t.Fatalf("expected zero-value KeyedMutex.Lock to lazy-init and evict, got %v", zeroSvc.locks)
 	}
 
 	store, err := session.NewStore(t.TempDir())
@@ -2470,10 +2470,10 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 	})
 
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
-	svc.cancelWaitTimeout = 50 * time.Millisecond
+	svc.setCancelWaitTimeout(50 * time.Millisecond)
 
-	if svc.auditLocks == nil || svc.auditLocks.Len() != 0 {
-		t.Fatalf("expected initial svc.auditLocks.Len() == 0")
+	if svc.locks == nil || svc.locks.Len() != 0 {
+		t.Fatalf("expected initial svc.locks.Len() == 0")
 	}
 
 	// 1. Concurrent StartAudit -> FAIL, followed by concurrent Reverify -> PASS.
@@ -2590,12 +2590,12 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 
 	prepEntered := make(chan struct{})
 	allowStepB := make(chan struct{})
-	svc.onReverifyPrep = func(id string) {
+	svc.setOnReverifyPrep(func(id string) {
 		if id == rPre.AuditID {
 			close(prepEntered)
 			<-allowStepB
 		}
-	}
+	})
 
 	reverifyDone := make(chan error, 1)
 	go func() {
@@ -2625,7 +2625,7 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 	if err := <-reverifyDone; err != nil {
 		t.Fatal(err)
 	}
-	svc.onReverifyPrep = nil
+	svc.setOnReverifyPrep(nil)
 
 	// 4. Interrupted recovery finalization (exercises recovery.go finalizeInterruptedAudit).
 	interruptedID := "aud_interrupted_evict"
@@ -2673,14 +2673,14 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		activeCount := svc.jobs.ActiveCount()
-		if activeCount == 0 && svc.auditLocks.Len() == 0 && store.ActiveLockCount() == 0 {
+		if activeCount == 0 && svc.locks.Len() == 0 && store.ActiveLockCount() == 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if got := svc.auditLocks.Len(); got != 0 {
-		t.Fatalf("svc.auditLocks.Len() = %d after concurrent audits/reverify/cancel/recovery, want 0", got)
+	if got := svc.locks.Len(); got != 0 {
+		t.Fatalf("svc.locks.Len() = %d after concurrent audits/reverify/cancel/recovery, want 0", got)
 	}
 	if got := store.ActiveLockCount(); got != 0 {
 		t.Fatalf("store.ActiveLockCount() = %d after concurrent audits/reverify/cancel/recovery, want 0", got)

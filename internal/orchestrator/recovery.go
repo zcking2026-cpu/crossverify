@@ -36,7 +36,7 @@ func newRecoveryCoordinator(
 		locks = session.NewKeyedMutex()
 	}
 	if jobs == nil {
-		jobs = newJobManager()
+		jobs = newJobManagerWithStore(store)
 	}
 	return &recoveryCoordinator{
 		store:                store,
@@ -44,6 +44,30 @@ func newRecoveryCoordinator(
 		jobs:                 jobs,
 		cancelWaitTimeout:    cancelWaitTimeout,
 		onCancelBeforeReload: onCancelBeforeReload,
+	}
+}
+
+func setCancelledSessionFields(sess *persistence.Session, attemptID, reason string, now time.Time) {
+	if sess == nil {
+		return
+	}
+	if reason == "" {
+		reason = "cancelled by user"
+	}
+	sess.Status = types.JobCancelled
+	sess.LastError = reason
+	sess.UpdatedAt = now
+	if attemptID != "" && sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == attemptID {
+		finalizeAttempt(sess, attemptID, sess.ActiveAttempt.StartedAt, now, string(types.JobCancelled), 0, reason, types.RoundTelemetry{
+			DurationMs: now.Sub(sess.ActiveAttempt.StartedAt).Milliseconds(),
+		})
+	}
+	sess.Progress = types.ProgressSnapshot{
+		AuditID:   sess.AuditID,
+		Status:    types.JobCancelled,
+		Round:     sess.TotalRounds,
+		Activity:  "cancelled",
+		UpdatedAt: now,
 	}
 }
 
@@ -106,6 +130,13 @@ func (rc *recoveryCoordinator) FinalizeInterruptedAudit(auditID string) (*persis
 			finalizeAttempt(fresh, fresh.ActiveAttempt.AttemptID, fresh.ActiveAttempt.StartedAt, now, string(types.JobInterrupted), 0, fresh.LastError, types.RoundTelemetry{
 				DurationMs: now.Sub(fresh.ActiveAttempt.StartedAt).Milliseconds(),
 			})
+			fresh.Progress = types.ProgressSnapshot{
+				AuditID:   fresh.AuditID,
+				Status:    types.JobInterrupted,
+				Round:     fresh.TotalRounds,
+				Activity:  "interrupted",
+				UpdatedAt: now,
+			}
 			fresh.UpdatedAt = now
 			return nil
 		}
@@ -131,11 +162,8 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 
 	var targetAttemptID string
 	if running && job != nil {
-		job.mu.Lock()
-		job.cancelled = true
-		cancelFn := job.cancel
-		targetAttemptID = job.attemptID
-		job.mu.Unlock()
+		var cancelFn func()
+		targetAttemptID, cancelFn = job.markCancelled()
 		if targetAttemptID != "" {
 			if err := rc.store.WriteCancelMarkerForAttempt(auditID, targetAttemptID); err != nil {
 				return nil, err
@@ -150,9 +178,11 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 				waitDur = d
 			}
 		}
+		timer := time.NewTimer(waitDur)
+		defer timer.Stop()
 		select {
 		case <-job.done:
-		case <-time.After(waitDur):
+		case <-timer.C:
 		}
 	}
 	if rc.onCancelBeforeReload != nil {
@@ -163,12 +193,10 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 	defer unlock()
 
 	if job != nil {
-		job.mu.Lock()
-		saveErr := job.saveErr
-		if job.attemptID != "" {
-			targetAttemptID = job.attemptID
+		saveErr := job.saveError()
+		if aid := job.attempt(); aid != "" {
+			targetAttemptID = aid
 		}
-		job.mu.Unlock()
 		if saveErr != nil {
 			return nil, fmt.Errorf("persist cancelled audit %s: %w", auditID, saveErr)
 		}
@@ -180,6 +208,8 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 	var snapshot *persistence.Session
 	var finalized bool
 	var finalizedAttemptID string
+	var sawSamePIDRunning bool
+	var failedAttemptID string
 	updated, txErr := rc.store.UpdateTx(auditID, func(sess *persistence.Session, tx *session.StoreTx) error {
 		shouldFinalize := false
 		if running && job != nil {
@@ -197,9 +227,17 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 			return errTxNoChange
 		}
 
+		if sess.Status == types.JobRunning && sess.OwnerPID == os.Getpid() {
+			sawSamePIDRunning = true
+		}
 		markerAttemptID := targetAttemptID
 		if markerAttemptID == "" && sess.ActiveAttempt != nil {
 			markerAttemptID = sess.ActiveAttempt.AttemptID
+		}
+		if sess.ActiveAttempt != nil {
+			failedAttemptID = sess.ActiveAttempt.AttemptID
+		} else {
+			failedAttemptID = targetAttemptID
 		}
 		if !nowLocalRunning || markerAttemptID != "" {
 			if err := tx.WriteCancelMarker(markerAttemptID); err != nil {
@@ -208,28 +246,22 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 		}
 
 		now := time.Now().UTC()
-		sess.Status = types.JobCancelled
-		sess.LastError = "cancelled by user"
-		sess.UpdatedAt = now
 		if sess.ActiveAttempt != nil {
 			finalizedAttemptID = sess.ActiveAttempt.AttemptID
-			finalizeAttempt(sess, sess.ActiveAttempt.AttemptID, sess.ActiveAttempt.StartedAt, now, string(types.JobCancelled), 0, sess.LastError, types.RoundTelemetry{
-				DurationMs: now.Sub(sess.ActiveAttempt.StartedAt).Milliseconds(),
-			})
 		}
-		sess.Progress = types.ProgressSnapshot{
-			AuditID:   sess.AuditID,
-			Status:    types.JobCancelled,
-			Round:     sess.TotalRounds,
-			Activity:  "cancelled",
-			UpdatedAt: now,
-		}
+		setCancelledSessionFields(sess, finalizedAttemptID, "cancelled by user", now)
 		finalized = true
 		return nil
 	})
 	if txErr != nil {
 		if errors.Is(txErr, errTxNoChange) && snapshot != nil {
 			return buildAuditResponse(snapshot), nil
+		}
+		if sawSamePIDRunning || targetAttemptID != "" {
+			if failedAttemptID == "" {
+				failedAttemptID = targetAttemptID
+			}
+			rc.jobs.RecordSaveErr(nil, auditID, failedAttemptID, txErr)
 		}
 		return nil, fmt.Errorf("cancel audit %s: %w", auditID, txErr)
 	}

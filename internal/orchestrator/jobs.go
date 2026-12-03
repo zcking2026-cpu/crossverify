@@ -4,32 +4,58 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"crossverify/internal/engine"
 	"crossverify/internal/persistence"
+	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
 
+const (
+	maxFailedSaves   = 1024
+	failedSaveTTL    = 60 * time.Minute
+	reclaimThreshold = 1024
+)
+
 type failedSaveState struct {
-	attemptID string
-	err       error
+	attemptID  string
+	err        error
+	recordedAt time.Time
 }
 
 // jobManager is the sole mutex owner of in-process active jobs and deferred save errors.
 type jobManager struct {
-	mu          sync.Mutex
-	active      map[string]*activeJob
-	failedSaves map[string]failedSaveState
+	mu              sync.Mutex
+	store           *session.Store
+	now             func() time.Time
+	active          map[string]*activeJob
+	activePeak      int
+	failedSaves     map[string]failedSaveState
+	failedSavesPeak int
+	reclaimCount    int
 }
 
 func newJobManager() *jobManager {
+	return newJobManagerWithStore(nil)
+}
+
+func newJobManagerWithStore(store *session.Store) *jobManager {
 	return &jobManager{
+		store:       store,
 		active:      map[string]*activeJob{},
 		failedSaves: map[string]failedSaveState{},
 	}
+}
+
+func (jm *jobManager) nowTime() time.Time {
+	if jm != nil && jm.now != nil {
+		return jm.now()
+	}
+	return time.Now().UTC()
 }
 
 func (jm *jobManager) GetActive(auditID string) (*activeJob, bool) {
@@ -43,6 +69,18 @@ func (jm *jobManager) ActiveCount() int {
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
 	return len(jm.active)
+}
+
+func (jm *jobManager) FailedSaveCount() int {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	return len(jm.failedSaves)
+}
+
+func (jm *jobManager) ReclaimCount() int {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	return jm.reclaimCount
 }
 
 func (jm *jobManager) SnapshotState(auditID string) (job *activeJob, running bool, failedSave failedSaveState, hasFailedSave bool) {
@@ -67,6 +105,9 @@ func (jm *jobManager) Reserve(auditID string, placeholder *activeJob) (failedSav
 	}
 	failedSave, hasFailedSave = jm.failedSaves[auditID]
 	jm.active[auditID] = placeholder
+	if len(jm.active) > jm.activePeak {
+		jm.activePeak = len(jm.active)
+	}
 	return failedSave, hasFailedSave, nil
 }
 
@@ -79,6 +120,9 @@ func (jm *jobManager) Register(auditID string, job *activeJob) {
 		jm.active = map[string]*activeJob{}
 	}
 	jm.active[auditID] = job
+	if len(jm.active) > jm.activePeak {
+		jm.activePeak = len(jm.active)
+	}
 	jm.mu.Unlock()
 }
 
@@ -86,31 +130,152 @@ func (jm *jobManager) Complete(auditID string, job *activeJob) {
 	jm.mu.Lock()
 	if cur, ok := jm.active[auditID]; ok && cur == job {
 		delete(jm.active, auditID)
+		if len(jm.active) == 0 && jm.activePeak >= reclaimThreshold {
+			jm.active = make(map[string]*activeJob)
+			jm.activePeak = 0
+			jm.reclaimCount++
+		}
 	}
+	jm.mu.Unlock()
+}
+
+func (jm *jobManager) maybeReclaimFailedSavesLocked() {
+	if len(jm.failedSaves) == 0 && jm.failedSavesPeak >= reclaimThreshold {
+		jm.failedSaves = make(map[string]failedSaveState)
+		jm.failedSavesPeak = 0
+		jm.reclaimCount++
+	}
+}
+
+func shouldEvictFailedSave(fs failedSaveState, sess *persistence.Session, loadErr error) bool {
+	if errors.Is(loadErr, os.ErrNotExist) {
+		return true
+	}
+	if loadErr != nil || sess == nil {
+		return false
+	}
+	if sess.Status != types.JobRunning || sess.OwnerPID != os.Getpid() {
+		return true
+	}
+	curAttemptID := ""
+	if sess.ActiveAttempt != nil {
+		curAttemptID = sess.ActiveAttempt.AttemptID
+	}
+	return fs.attemptID != curAttemptID
+}
+
+// sweepFailedSaves checks expired or over-cap failedSaves entries against on-disk session state
+// strictly outside jm.mu so disk/lock I/O never runs under the jobManager mutex.
+func (jm *jobManager) sweepFailedSaves(skipAuditID string) {
+	if jm.store == nil {
+		return
+	}
+	now := jm.nowTime()
+
+	type candidate struct {
+		auditID string
+		state   failedSaveState
+	}
+
+	jm.mu.Lock()
+	overCap := len(jm.failedSaves) > maxFailedSaves
+	var candidates []candidate
+	for id, fs := range jm.failedSaves {
+		if id == skipAuditID {
+			continue
+		}
+		if overCap || !now.Before(fs.recordedAt.Add(failedSaveTTL)) {
+			candidates = append(candidates, candidate{auditID: id, state: fs})
+		}
+	}
+	jm.mu.Unlock()
+
+	if len(candidates) == 0 {
+		return
+	}
+
+	type sweepVerdict struct {
+		auditID string
+		state   failedSaveState
+		evict   bool
+	}
+	verdicts := make([]sweepVerdict, 0, len(candidates))
+	for _, c := range candidates {
+		sess, err := jm.store.Load(c.auditID)
+		verdicts = append(verdicts, sweepVerdict{
+			auditID: c.auditID,
+			state:   c.state,
+			evict:   shouldEvictFailedSave(c.state, sess, err),
+		})
+	}
+
+	jm.mu.Lock()
+	for _, v := range verdicts {
+		cur, ok := jm.failedSaves[v.auditID]
+		if !ok || cur.attemptID != v.state.attemptID || !cur.recordedAt.Equal(v.state.recordedAt) {
+			continue
+		}
+		if v.evict {
+			delete(jm.failedSaves, v.auditID)
+		} else if !now.Before(cur.recordedAt.Add(failedSaveTTL)) {
+			// Still genuinely stuck same-PID active attempt: refresh TTL checkpoint to keep pinned.
+			cur.recordedAt = now
+			jm.failedSaves[v.auditID] = cur
+		}
+	}
+	jm.maybeReclaimFailedSavesLocked()
 	jm.mu.Unlock()
 }
 
 func (jm *jobManager) RecordSaveErr(job *activeJob, auditID, attemptID string, saveErr error) {
 	if saveErr != nil {
 		if job != nil {
-			job.mu.Lock()
-			job.saveErr = saveErr
-			job.mu.Unlock()
+			job.setSaveErr(saveErr)
 		}
+		now := jm.nowTime()
+		var needSweep bool
 		jm.mu.Lock()
 		if jm.failedSaves == nil {
 			jm.failedSaves = map[string]failedSaveState{}
 		}
-		jm.failedSaves[auditID] = failedSaveState{attemptID: attemptID, err: saveErr}
+		jm.failedSaves[auditID] = failedSaveState{
+			attemptID:  attemptID,
+			err:        saveErr,
+			recordedAt: now,
+		}
+		if len(jm.failedSaves) > jm.failedSavesPeak {
+			jm.failedSavesPeak = len(jm.failedSaves)
+		}
+		if jm.store != nil {
+			if len(jm.failedSaves) > maxFailedSaves {
+				needSweep = true
+			} else {
+				for id, fs := range jm.failedSaves {
+					if id != auditID && !now.Before(fs.recordedAt.Add(failedSaveTTL)) {
+						needSweep = true
+						break
+					}
+				}
+			}
+		}
 		jm.mu.Unlock()
+		if needSweep {
+			jm.sweepFailedSaves(auditID)
+		}
 		return
+	}
+	if job != nil {
+		job.setSaveErr(nil)
 	}
 	jm.ClearFailedSave(auditID)
 }
 
 func (jm *jobManager) ClearFailedSave(auditID string) {
 	jm.mu.Lock()
-	delete(jm.failedSaves, auditID)
+	if _, ok := jm.failedSaves[auditID]; ok {
+		delete(jm.failedSaves, auditID)
+		jm.maybeReclaimFailedSavesLocked()
+	}
 	jm.mu.Unlock()
 }
 
@@ -118,6 +283,7 @@ func (jm *jobManager) ClearFailedSaveIfAttempt(auditID, attemptID string) {
 	jm.mu.Lock()
 	if fs, ok := jm.failedSaves[auditID]; ok && (attemptID == "" || fs.attemptID == attemptID) {
 		delete(jm.failedSaves, auditID)
+		jm.maybeReclaimFailedSavesLocked()
 	}
 	jm.mu.Unlock()
 }
@@ -134,10 +300,80 @@ type activeJob struct {
 	nextSubID   int
 }
 
+func newPlaceholderJob(auditID, attemptID, activity string, cancelFn context.CancelFunc) *activeJob {
+	j := &activeJob{
+		attemptID: attemptID,
+		done:      make(chan struct{}),
+		progress: types.ProgressSnapshot{
+			AuditID:   auditID,
+			Status:    types.JobRunning,
+			Activity:  activity,
+			UpdatedAt: time.Now().UTC(),
+		},
+	}
+	if cancelFn != nil {
+		j.cancel = func() {
+			j.markCancelled()
+			cancelFn()
+		}
+	}
+	return j
+}
+
+func (j *activeJob) markCancelled() (string, context.CancelFunc) {
+	j.mu.Lock()
+	j.cancelled = true
+	attemptID := j.attemptID
+	cancelFn := j.cancel
+	j.mu.Unlock()
+	return attemptID, cancelFn
+}
+
 func (j *activeJob) isCancelled() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.cancelled
+}
+
+func (j *activeJob) setAttemptID(attemptID string) {
+	j.mu.Lock()
+	j.attemptID = attemptID
+	j.mu.Unlock()
+}
+
+func (j *activeJob) attempt() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.attemptID
+}
+
+func (j *activeJob) setSaveErr(err error) {
+	j.mu.Lock()
+	j.saveErr = err
+	j.mu.Unlock()
+}
+
+func (j *activeJob) saveError() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.saveErr
+}
+
+func (j *activeJob) attachLaunch(attemptID string, progress types.ProgressSnapshot, cancelFn context.CancelFunc) bool {
+	j.mu.Lock()
+	alreadyCancelled := j.cancelled
+	if attemptID != "" {
+		j.attemptID = attemptID
+	}
+	j.progress = progress
+	j.cancel = func() {
+		j.markCancelled()
+		if cancelFn != nil {
+			cancelFn()
+		}
+	}
+	j.mu.Unlock()
+	return alreadyCancelled
 }
 
 func (j *activeJob) subscribe(cb engine.ProgressCallback) func() {
@@ -172,7 +408,7 @@ func (j *activeJob) publish(snap types.ProgressSnapshot) {
 	}
 }
 
-func (j *activeJob) snapshot() types.ProgressSnapshot {
+func (j *activeJob) snapshotProgress() types.ProgressSnapshot {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.progress

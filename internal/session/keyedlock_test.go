@@ -353,3 +353,54 @@ func TestKeyedMutexStorm100x100(t *testing.T) {
 		t.Fatalf("Len() = %d after 100x100 storm, want 0", got)
 	}
 }
+
+func TestKeyedMutexHighWaterReclamation(t *testing.T) {
+	km := NewKeyedMutex()
+	if got := km.ReclaimCount(); got != 0 {
+		t.Fatalf("initial ReclaimCount() = %d, want 0", got)
+	}
+
+	// Sequential lock/unlock below peak threshold must NOT trigger empty-map reclamation.
+	for i := 0; i < 1500; i++ {
+		u := km.Lock(fmt.Sprintf("seq-%d", i))
+		u()
+	}
+	if got := km.Len(); got != 0 {
+		t.Fatalf("Len() = %d after sequential unlocks, want 0", got)
+	}
+	if got := km.ReclaimCount(); got != 0 {
+		t.Fatalf("ReclaimCount() = %d after peak=1 sequential churn, want 0", got)
+	}
+
+	// Concurrent peak of 500 (< 1024) draining to 0 must NOT trigger reclamation.
+	unlocks := make([]func(), 0, 500)
+	for i := 0; i < 500; i++ {
+		unlocks = append(unlocks, km.Lock(fmt.Sprintf("mid-%d", i)))
+	}
+	for _, u := range unlocks {
+		u()
+	}
+	if got := km.Len(); got != 0 || km.ReclaimCount() != 0 {
+		t.Fatalf("below-threshold drain: Len=%d ReclaimCount=%d, want 0/0", got, km.ReclaimCount())
+	}
+
+	// Concurrent peak >= 1024 draining to 0 MUST trigger empty-map bucket reclamation.
+	for round := 1; round <= 2; round++ {
+		held := make([]func(), 0, 1024)
+		for i := 0; i < 1024; i++ {
+			held = append(held, km.Lock(fmt.Sprintf("peak-%d-%d", round, i)))
+		}
+		if got := km.Len(); got != 1024 {
+			t.Fatalf("round %d: Len() = %d, want 1024", round, got)
+		}
+		for _, u := range held {
+			u()
+		}
+		if got := km.Len(); got != 0 {
+			t.Fatalf("round %d: Len() = %d after draining, want 0", round, got)
+		}
+		if got := km.ReclaimCount(); got != round {
+			t.Fatalf("round %d: ReclaimCount() = %d, want %d", round, got, round)
+		}
+	}
+}

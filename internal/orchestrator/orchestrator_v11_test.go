@@ -385,7 +385,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 	blkStoreDir := t.TempDir()
 	blkStore, _ := session.NewStore(blkStoreDir)
 	blkSvc := New(cfg, blkStore, blkReg, pb)
-	blkSvc.cancelWaitTimeout = 50 * time.Millisecond
+	blkSvc.setCancelWaitTimeout(50 * time.Millisecond)
 
 	zeroWait := 0
 	startResp, err := blkSvc.StartAudit(context.Background(), transport.StartAuditRequest{
@@ -455,7 +455,7 @@ func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T)
 	fcDir := t.TempDir()
 	fcStore, _ := session.NewStore(fcDir)
 	fcSvc := New(cfg, fcStore, fcReg, pb)
-	fcSvc.cancelWaitTimeout = 2 * time.Second
+	fcSvc.setCancelWaitTimeout(2 * time.Second)
 	fcStart, err := fcSvc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Cancel worker save error",
@@ -2553,9 +2553,9 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 		if err != nil || f4r1.Verdict != types.VerdictFail {
 			t.Fatalf("F-004(%s) Round 1 want FAIL, got resp=%+v err=%v", mode, f4r1, err)
 		}
-		svcF4.onPostRoundValidation = func(auditID string) {
+		svcF4.setOnPostRoundValidation(func(auditID string) {
 			_ = storeF4.WriteCancelMarker(auditID)
-		}
+		})
 		f4r2, err := svcF4.Reverify(context.Background(), transport.ReverifyRequest{
 			AuditID:            f4r1.AuditID,
 			AuthorResponse:     "try close",
@@ -2885,7 +2885,7 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 	reg12 := engine.NewRegistry()
 	reg12.Register(engine.NewMagpieAPIEngine(cfg12.Magpie, pb))
 	svc12 := New(cfg12, store12, reg12, pb)
-	svc12.cancelWaitTimeout = 40 * time.Millisecond
+	svc12.setCancelWaitTimeout(40 * time.Millisecond)
 
 	f12r1, err := svc12.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: f12WS,
@@ -2902,10 +2902,10 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 
 	prepEntered := make(chan struct{})
 	releasePrep := make(chan struct{})
-	svc12.onReverifyPrep = func(auditID string) {
+	svc12.setOnReverifyPrep(func(auditID string) {
 		close(prepEntered)
 		<-releasePrep
-	}
+	})
 	type revOut struct {
 		resp *transport.AuditResponse
 		err  error
@@ -2948,13 +2948,13 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 	// while svc12's Reverify is in prep! Must see persisted JobRunning, write cancel marker, return
 	// JobCancelled, and abort Reverify before any provider call.
 	svc12Other := New(cfg12, store12, reg12, pb)
-	svc12Other.cancelWaitTimeout = 40 * time.Millisecond
+	svc12Other.setCancelWaitTimeout(40 * time.Millisecond)
 	prepEntered2 := make(chan struct{})
 	releasePrep2 := make(chan struct{})
-	svc12.onReverifyPrep = func(auditID string) {
+	svc12.setOnReverifyPrep(func(auditID string) {
 		close(prepEntered2)
 		<-releasePrep2
-	}
+	})
 	revCh2 := make(chan revOut, 1)
 	go func() {
 		r, e := svc12.Reverify(context.Background(), transport.ReverifyRequest{
@@ -3198,8 +3198,8 @@ func TestV11CancelDoesNotClobberNewerReverifyAttempt(t *testing.T) {
 		err  error
 	}
 	attemptBCh := make(chan revRes, 1)
-	svc.onCancelBeforeReload = func(auditID string) {
-		svc.onCancelBeforeReload = nil
+	svc.setOnCancelBeforeReload(func(auditID string) {
+		svc.setOnCancelBeforeReload(nil)
 		go func() {
 			resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
 				AuditID:        auditID,
@@ -3209,7 +3209,7 @@ func TestV11CancelDoesNotClobberNewerReverifyAttempt(t *testing.T) {
 			attemptBCh <- revRes{resp: resp, err: err}
 		}()
 		<-attemptBRunning
-	}
+	})
 
 	if _, cerr := svc.Cancel(r1.AuditID); cerr != nil {
 		t.Fatalf("Cancel(Attempt A) returned error: %v", cerr)
