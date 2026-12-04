@@ -415,6 +415,7 @@ func IngestRoundFindings(
 				Severity:            f.Severity,
 				Status:              f.Status,
 				Summary:             strings.TrimSpace(f.Summary),
+				ClaimEvidence:       strings.TrimSpace(f.Evidence),
 				Category:            inferFindingCategory(f),
 				RequirementClass:    types.ReqExplicit,
 				DiscoveryOrigin:     "reviewer",
@@ -425,12 +426,32 @@ func IngestRoundFindings(
 			}
 
 			if res.FindingChecks != nil {
-				chk, ok := res.FindingChecks[rawID]
-				if !ok {
-					chk, ok = res.FindingChecks[strings.TrimSpace(f.ID)]
+				var (
+					chk types.FindingValidationCheck
+					ok  bool
+				)
+				disambigKey := fmt.Sprintf("%s#%d", rawID, seq)
+				for _, key := range []string{canonicalID, displayID, synthID, disambigKey} {
+					if key == "" {
+						continue
+					}
+					if cand, found := res.FindingChecks[key]; found {
+						chk = cand
+						ok = true
+						break
+					}
 				}
-				if !ok && synthID != "" {
-					chk, ok = res.FindingChecks[synthID]
+				// Bare raw IDs may bind ONLY when this reviewer emitted a single claim for rawID.
+				if !ok && total == 1 {
+					if cand, found := res.FindingChecks[rawID]; found {
+						chk = cand
+						ok = true
+					} else if trimmedID := strings.TrimSpace(f.ID); trimmedID != "" {
+						if cand, found := res.FindingChecks[trimmedID]; found {
+							chk = cand
+							ok = true
+						}
+					}
 				}
 				if ok {
 					cp := cloneFindingValidationCheck(&chk)

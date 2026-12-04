@@ -56,7 +56,7 @@ CrossVerify 10X decouples model transport and provider dialects (`internal/engin
   - Unknown model pricing fails closed (`ErrUnknownModelPricing`) unless pricing or `fallback_pricing_per_1m` is configured (local Ollama resolves explicit zero pricing).
 - **Settlement, uncertain retention & crash recovery:**
   - Complete responses durably settle exact `actualCost` into `SpentUSD`. If `actualCost > reservedMaxCost`, the ledger atomically persists true spend and trips `BoundViolated = true` fail-closed, blocking all further budgeted sends on the miscalibrated endpoint.
-  - Only proven pre-send failures release reservations. Post-dispatch HTTP error responses (including `408`, `499`, and `5xx` gateway errors such as `502`/`504`), unreported usage, ambiguous post-write transport timeouts/EOF, post-dispatch cancellation, persistence write failures, or dead-PID crash recovery conservatively retain or transition the full reservation into `UncertainUSD`, reducing remaining retry and failover headroom across turns and restarts (`F-006`).
+  - Only proven pre-send failures release reservations. Post-dispatch HTTP error responses (including `408`, `499`, and `5xx` gateway errors such as `502`/`504`), unreported usage, ambiguous post-write transport timeouts/EOF, post-dispatch cancellation, persistence write failures, or dead-PID crash recovery conservatively retain or transition the full reservation into `UncertainUSD`, reducing remaining retry and failover headroom across turns and restarts (`F-006`). Blocked 3xx redirects (`ErrRedirectBlocked`) likewise occur after the initial request was dispatched, so they fail closed without retry and retain their reservation as `UncertainUSD`.
 
 ## 6. Reviewer Role Specialization (`internal/roles`)
 

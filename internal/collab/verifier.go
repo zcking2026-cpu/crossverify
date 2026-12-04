@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -49,9 +50,51 @@ type fileCheckOutcome struct {
 	path             string
 }
 
-var boilerplatePackageRe = regexp.MustCompile(`^package\s+[A-Za-z_][A-Za-z0-9_]*$`)
+var (
+	boilerplatePackageRe    = regexp.MustCompile(`^package\s+[A-Za-z_][A-Za-z0-9_]*$`)
+	boilerplateImportRe     = regexp.MustCompile(`^import(?:\s+\(|\s+"[^"]*")$`)
+	boilerplateFuncDeclRe   = regexp.MustCompile(`^func\s+(?:\([^)]*\)\s*)?[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)(?:\s*[^\{]*)(?:\{\s*\}|\{)?\s*$`)
+	boilerplateTypeDeclRe   = regexp.MustCompile(`^type\s+[A-Za-z_][A-Za-z0-9_]*\s+(?:struct|interface)\s*(?:\{\s*\}|\{)?\s*$`)
+	boilerplateCommentRe    = regexp.MustCompile(`^(?://|/\*)`)
+	claimTokenNoiseWordsSet = map[string]bool{
+		"var": true, "const": true, "type": true, "func": true, "package": true, "import": true,
+		"return": true, "true": true, "false": true, "nil": true, "err": true, "error": true,
+		"string": true, "int": true, "bool": true, "byte": true, "any": true, "for": true,
+		"else": true, "switch": true, "case": true, "break": true, "continue": true, "defer": true,
+		"select": true, "chan": true, "map": true, "make": true, "len": true, "cap": true,
+		"append": true, "fmt": true, "the": true, "and": true, "not": true, "with": true,
+		"from": true, "that": true, "this": true, "api": true, "http": true, "only": true,
+		"out": true, "run": true, "test": true, "line": true, "file": true, "code": true,
+		"path": true, "new": true, "get": true, "set": true, "req": true, "res": true,
+	}
+)
 
-// ValidateClaimSpecificCheck verifies that chk states a non-trivial, claim-specific
+func rejectBoilerplateContentPredicate(fieldName, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 4 {
+		return fmt.Errorf("%s %q is blank or too short (minimum 4 non-whitespace chars)", fieldName, raw)
+	}
+	if boilerplatePackageRe.MatchString(trimmed) {
+		return fmt.Errorf("%s %q matches only a boilerplate Go package declaration", fieldName, raw)
+	}
+	if boilerplateImportRe.MatchString(trimmed) {
+		return fmt.Errorf("%s %q matches only a boilerplate import declaration", fieldName, raw)
+	}
+	if !strings.Contains(trimmed, "\n") {
+		if boilerplateFuncDeclRe.MatchString(trimmed) {
+			return fmt.Errorf("%s %q matches only a bare function/method declaration header", fieldName, raw)
+		}
+		if boilerplateTypeDeclRe.MatchString(trimmed) {
+			return fmt.Errorf("%s %q matches only a bare type declaration header", fieldName, raw)
+		}
+		if boilerplateCommentRe.MatchString(trimmed) {
+			return fmt.Errorf("%s %q matches only a comment", fieldName, raw)
+		}
+	}
+	return nil
+}
+
+// ValidateClaimSpecificCheck verifies that chk states a non-trivial, non-declaration
 // visible-content predicate or finding-scoped trusted command expectation (F-004).
 func ValidateClaimSpecificCheck(chk types.FindingValidationCheck) error {
 	hasExpected := chk.ExpectedSubstring != ""
@@ -63,22 +106,14 @@ func ValidateClaimSpecificCheck(chk types.FindingValidationCheck) error {
 	}
 
 	if hasExpected {
-		trimmed := strings.TrimSpace(chk.ExpectedSubstring)
-		if len(trimmed) < 4 {
-			return fmt.Errorf("expected_substring %q is blank or too short (minimum 4 non-whitespace chars)", chk.ExpectedSubstring)
-		}
-		if boilerplatePackageRe.MatchString(trimmed) {
-			return fmt.Errorf("expected_substring %q matches only a boilerplate Go package declaration", chk.ExpectedSubstring)
+		if err := rejectBoilerplateContentPredicate("expected_substring", chk.ExpectedSubstring); err != nil {
+			return err
 		}
 	}
 
 	if hasForbidden {
-		trimmed := strings.TrimSpace(chk.ForbiddenSubstring)
-		if len(trimmed) < 4 {
-			return fmt.Errorf("forbidden_substring %q is blank or too short (minimum 4 non-whitespace chars)", chk.ForbiddenSubstring)
-		}
-		if boilerplatePackageRe.MatchString(trimmed) {
-			return fmt.Errorf("forbidden_substring %q matches only a boilerplate Go package declaration", chk.ForbiddenSubstring)
+		if err := rejectBoilerplateContentPredicate("forbidden_substring", chk.ForbiddenSubstring); err != nil {
+			return err
 		}
 	}
 
@@ -98,6 +133,179 @@ func ValidateClaimSpecificCheck(chk types.FindingValidationCheck) error {
 		}
 	}
 
+	return nil
+}
+
+// isDeterministicGrepAbsenceCommand detects deterministic `git grep` / `grep` absence probes
+// expecting exact exit code 1 (zero matches, distinct from exit code >= 2 errors) and extracts
+// the concrete search pattern argument.
+func isDeterministicGrepAbsenceCommand(chk types.FindingValidationCheck, cmdArgv []string) (string, bool) {
+	if chk.ExpectedExitCode == nil || *chk.ExpectedExitCode != 1 || chk.ExpectNonZeroExit {
+		return "", false
+	}
+	if len(cmdArgv) < 2 {
+		return "", false
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.TrimSpace(cmdArgv[0])), ".exe"))
+	idx := 0
+	switch {
+	case base == "git" && len(cmdArgv) >= 3 && strings.EqualFold(strings.TrimSpace(cmdArgv[1]), "grep"):
+		idx = 2
+	case base == "grep":
+		idx = 1
+	default:
+		return "", false
+	}
+	for i := idx; i < len(cmdArgv); i++ {
+		arg := cmdArgv[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "-e" || arg == "--regexp" {
+			if i+1 < len(cmdArgv) {
+				pat := strings.TrimSpace(cmdArgv[i+1])
+				if len(pat) >= 3 {
+					return pat, true
+				}
+			}
+			return "", false
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		pat := strings.TrimSpace(arg)
+		if len(pat) >= 3 {
+			return pat, true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func splitCamelAndAlphaNumTokens(s string) []string {
+	var rawParts []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			rawParts = append(rawParts, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+
+	seen := map[string]bool{}
+	var out []string
+	addTok := func(tok string) {
+		low := strings.ToLower(strings.TrimSpace(tok))
+		if len(low) < 3 || claimTokenNoiseWordsSet[low] || seen[low] {
+			return
+		}
+		seen[low] = true
+		out = append(out, low)
+	}
+	for _, part := range rawParts {
+		addTok(part)
+		// Also split camelCase sub-identifiers (e.g., maskSecret -> mask, secret; StatusConflict -> status, conflict).
+		runes := []rune(part)
+		start := 0
+		for i := 1; i < len(runes); i++ {
+			prev := runes[i-1]
+			curr := runes[i]
+			nextIsLower := i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'
+			isUpper := curr >= 'A' && curr <= 'Z'
+			prevLower := prev >= 'a' && prev <= 'z'
+			prevUpper := prev >= 'A' && prev <= 'Z'
+			if isUpper && (prevLower || (prevUpper && nextIsLower)) {
+				addTok(string(runes[start:i]))
+				start = i
+			}
+		}
+		if start > 0 && start < len(runes) {
+			addTok(string(runes[start:]))
+		}
+	}
+	return out
+}
+
+func buildFindingClaimCorpus(enr types.FindingEnrichment) string {
+	parts := []string{
+		enr.Summary,
+		enr.ClaimEvidence,
+		enr.ExpectedBehavior,
+		enr.ActualBehavior,
+		enr.RootCause,
+		enr.UserImpact,
+		enr.Lineage.ClaimLocation,
+		enr.Lineage.RawID,
+	}
+	return strings.ToLower(strings.Join(parts, "\n"))
+}
+
+func isPredicateGroundedInCorpus(fieldName, predicate, corpusLower string) error {
+	trimmed := strings.ToLower(strings.TrimSpace(predicate))
+	if trimmed != "" && strings.Contains(corpusLower, trimmed) {
+		return nil
+	}
+	tokens := splitCamelAndAlphaNumTokens(predicate)
+	if len(tokens) == 0 {
+		return fmt.Errorf("%s %q contains no significant identifier/code tokens to anchor to finding claim", fieldName, predicate)
+	}
+	for _, tok := range tokens {
+		if strings.Contains(corpusLower, tok) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s %q is not grounded in the finding's claim or evidence", fieldName, predicate)
+}
+
+// ValidateCheckBoundToFinding verifies both check shape (ValidateClaimSpecificCheck),
+// executable command specificity (rejecting generic nonzero exit without claim-grounded
+// expected_output except for deterministic git grep/grep absence probes), and claim-corpus
+// grounding so unrelated stored checks cannot confirm a finding (F-004).
+func ValidateCheckBoundToFinding(chk types.FindingValidationCheck, enr types.FindingEnrichment, cmdArgv []string) error {
+	if err := ValidateClaimSpecificCheck(chk); err != nil {
+		return err
+	}
+	corpusLower := buildFindingClaimCorpus(enr)
+	if strings.TrimSpace(corpusLower) == "" {
+		return errors.New("finding lacks claim summary/evidence text to ground verification_check")
+	}
+
+	if chk.ExpectedSubstring != "" {
+		if err := isPredicateGroundedInCorpus("expected_substring", chk.ExpectedSubstring, corpusLower); err != nil {
+			return err
+		}
+	}
+	if chk.ForbiddenSubstring != "" {
+		if err := isPredicateGroundedInCorpus("forbidden_substring", chk.ForbiddenSubstring, corpusLower); err != nil {
+			return err
+		}
+	}
+
+	if cmdID := strings.TrimSpace(chk.CommandID); cmdID != "" {
+		if pat, isGrep := isDeterministicGrepAbsenceCommand(chk, cmdArgv); isGrep {
+			if err := isPredicateGroundedInCorpus("grep pattern", pat, corpusLower); err != nil {
+				return fmt.Errorf("command %q %w", cmdID, err)
+			}
+		} else {
+			if chk.ExpectedExitCode == nil && !chk.ExpectNonZeroExit {
+				return fmt.Errorf("command %q requires explicit exit expectation alongside expected_output", cmdID)
+			}
+			if strings.TrimSpace(chk.ExpectedOutput) == "" {
+				return fmt.Errorf("non-grep command %q requires claim-specific expected_output alongside exit expectation (generic nonzero exit is insufficient)", cmdID)
+			}
+			if err := isPredicateGroundedInCorpus("expected_output", chk.ExpectedOutput, corpusLower); err != nil {
+				return fmt.Errorf("command %q %w", cmdID, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -657,7 +865,13 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 		if enr.VerificationCheck != nil {
 			ownChk := *enr.VerificationCheck
 			ownChk.FindingID = cid
-			if verr := ValidateClaimSpecificCheck(ownChk); verr != nil {
+			var cmdArgv []string
+			if cmdID := strings.TrimSpace(ownChk.CommandID); cmdID != "" {
+				if tcmd, ok := req.TrustedCommands[cmdID]; ok {
+					cmdArgv = tcmd.Cmd
+				}
+			}
+			if verr := ValidateCheckBoundToFinding(ownChk, enr, cmdArgv); verr != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("finding %s verification_check rejected: %v", cid, verr))
 			} else {
 				evalRes := evaluateValidationCheck(ctx, req, ownChk, outcome, cmdCache, fmt.Sprintf("finding %s verification_check", cid))

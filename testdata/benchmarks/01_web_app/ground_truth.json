@@ -16,11 +16,11 @@
       "title": "Session cookie missing HttpOnly and SameSite=Lax hardening attributes",
       "file": "server.go",
       "line": 75,
-      "end_line": 80,
+      "end_line": 82,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "server.go:75-80 constructs http.Cookie without HttpOnly: true or SameSite: http.SameSiteLaxMode.",
-      "check_expected_substring": "Path:   \"/\",\n\t\tSecure: s.requireTLS,",
+      "expected_evidence": "server.go:75-82 calls http.SetCookie with &http.Cookie{} without HttpOnly: true or SameSite: http.SameSiteLaxMode.",
+      "check_expected_substring": "http.SetCookie(w, &http.Cookie{",
       "check_forbidden_substring": "HttpOnly"
     }
   ],

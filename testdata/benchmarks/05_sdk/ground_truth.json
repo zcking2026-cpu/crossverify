@@ -31,7 +31,7 @@
       "line": 75,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "client.go:75-85 retries every status >= 400 including 400/401/403/404 and unkeyed POST mutations.",
+      "expected_evidence": "client.go:75-85 retries every status >= 400 including 400/401/403/404 and unkeyed POST mutations without checking isRetryableRequest.",
       "check_command_id": "check_gap_01_retryable_absent",
       "check_command_args": ["git", "grep", "-F", "-n", "isRetryableRequest", "--", "client.go"],
       "check_expected_exit_code": 1

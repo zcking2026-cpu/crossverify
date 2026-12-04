@@ -132,7 +132,15 @@ Return ONLY a single valid JSON object matching this exact schema (no commentary
       "description": "Clear functional requirement specification",
       "class": "EXPLICIT | IMPLIED | OPTIONAL | NEEDS_CLARIFICATION",
       "derivation_rationale": "Why this requirement is explicit, implied, optional, or needs clarification",
-      "acceptance_criteria": ["Concrete verifiable acceptance criterion"]
+      "acceptance_criteria": ["Concrete verifiable acceptance criterion"],
+      "verification_check": {
+        "expected_substring": "Optional exact non-declaration code expression grounded in this requirement",
+        "forbidden_substring": "Optional exact missing guard/symbol required on the cited span",
+        "command_id": "Optional trusted verify_command ID (absence probe or repro test)",
+        "expected_exit_code": 1,
+        "expect_nonzero_exit": false,
+        "expected_output": "Required claim-specific output substring for non-grep commands"
+      }
     }
   ],
   "business_rules": ["Domain/business rule or invariant"],
@@ -513,6 +521,16 @@ func CompareBaselineToImplementation(in BaselineGapInput) (newEnrichments []type
 			verCheck.CommandID = strings.TrimSpace(verCheck.CommandID)
 		}
 
+		claimEvidence := strings.TrimSpace(item.Description)
+		if len(item.AcceptanceCriteria) > 0 {
+			joined := strings.Join(item.AcceptanceCriteria, "; ")
+			if claimEvidence != "" {
+				claimEvidence += " | " + joined
+			} else {
+				claimEvidence = joined
+			}
+		}
+
 		newEnrichments = append(newEnrichments, types.FindingEnrichment{
 			FindingID: canonicalID,
 			Lineage: types.FindingLineage{
@@ -527,6 +545,7 @@ func CompareBaselineToImplementation(in BaselineGapInput) (newEnrichments []type
 			Severity:              sev,
 			Status:                types.StatusOpen,
 			Summary:               item.Title,
+			ClaimEvidence:         claimEvidence,
 			Category:              cat,
 			RequirementClass:      item.Class,
 			DiscoveryOrigin:       "baseline",

@@ -262,8 +262,8 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 						Severity:               types.SeverityHigh,
 						Status:                 types.StatusOpen,
 						Location:               "auth.go:3-5",
-						Summary:                "Missing RotateRefreshToken implementation",
-						Evidence:               "auth.go:3-5",
+						Summary:                "LoginEndpoint returns raw user without RotateRefreshToken implementation",
+						Evidence:               "auth.go:3-5 returns raw user without calling RotateRefreshToken",
 						CounterexampleOrImpact: "Stolen refresh tokens can be replayed indefinitely",
 						MinimalFix:             "Implement RotateRefreshToken invalidating prior tokens",
 					},
@@ -281,7 +281,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 				},
 				FindingChecks: map[string]types.FindingValidationCheck{
 					"F-001": {
-						ExpectedSubstring:  "func LoginEndpoint(user string) string {",
+						ExpectedSubstring:  "return user",
 						ForbiddenSubstring: "RotateRefreshToken",
 					},
 				},

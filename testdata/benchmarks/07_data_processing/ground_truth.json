@@ -9,7 +9,7 @@
       "end_line": 62,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "pipeline.go:35-39 buffers all lines in rawLines and line 60 spawns unbounded goroutines without bounded worker semaphore.",
+      "expected_evidence": "pipeline.go:35-39 buffers all lines in rawLines and line 60 spawns unbounded `go func(b []Record)` goroutines without bounded worker semaphore.",
       "check_expected_substring": "go func(b []Record) {",
       "check_forbidden_substring": "<-sem"
     },
@@ -32,7 +32,7 @@
       "line": 53,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "pipeline.go:52-54 executes bare `continue` on invalid JSON or negative values, losing row index and failure reason.",
+      "expected_evidence": "pipeline.go:52-54 executes bare `continue` on invalid JSON or negative values instead of tracking quarantined rows with row index and failure reason.",
       "check_command_id": "check_gap_01_quarantine_absent",
       "check_command_args": ["git", "grep", "-F", "-n", "quarantined", "--", "pipeline.go"],
       "check_expected_exit_code": 1

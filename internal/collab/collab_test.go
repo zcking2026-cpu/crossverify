@@ -357,7 +357,7 @@ func TestVerifyEvidenceRefsRealSandbox(t *testing.T) {
 	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	appContent := []byte("package pkg\n\nfunc Hello() string {\n\treturn \"hi\"\n}\n")
+	appContent := []byte("package pkg\n\nfunc Hello() string {\n\treturn \"hello_guest\"\n}\n")
 	appPath := filepath.Join(pkgDir, "app.go")
 	if err := os.WriteFile(appPath, appContent, 0o644); err != nil {
 		t.Fatalf("write app.go: %v", err)
@@ -550,16 +550,20 @@ func TestVerifyEvidenceRefsRealSandbox(t *testing.T) {
 	ownedEnrichments := map[string]types.FindingEnrichment{
 		"fnd:r1:claude:F-001#1": {
 			FindingID:       "fnd:r1:claude:F-001#1",
+			Summary:         `Hello returns hardcoded "hello_guest" without "goodbye_guest" fallback`,
+			ClaimEvidence:   `pkg/app.go:3-5 returns "hello_guest"`,
 			Lineage:         enrichments["fnd:r1:claude:F-001#1"].Lineage,
 			ValidationState: types.ValidationPending,
 			VerificationCheck: &types.FindingValidationCheck{
 				FindingID:          "fnd:r1:claude:F-001#1",
-				ExpectedSubstring:  `return "hi"`,
-				ForbiddenSubstring: `return "bye"`,
+				ExpectedSubstring:  `return "hello_guest"`,
+				ForbiddenSubstring: `return "goodbye_guest"`,
 			},
 		},
 		"fnd:r1:claude:F-003#1": {
 			FindingID:       "fnd:r1:claude:F-003#1",
+			Summary:         "Architecture reproducer reports reproduced failure exit 2",
+			ClaimEvidence:   "repro_fail command prints reproduced failure exit 2",
 			Lineage:         enrichments["fnd:r1:claude:F-003#1"].Lineage,
 			ValidationState: types.ValidationPending,
 			VerificationCheck: &types.FindingValidationCheck{
@@ -616,7 +620,7 @@ func TestEvaluateStalledOutcomeAndQualifyingServerEvidence(t *testing.T) {
 
 	validCheck := &types.FindingValidationCheck{FindingID: idConfirmed, ExpectedSubstring: "token != \"\""}
 	enrichments := map[string]types.FindingEnrichment{
-		idConfirmed: {FindingID: idConfirmed, ValidationState: types.ValidationConfirmed, VerificationCheck: validCheck, EvidenceRefs: []string{"ev_srv"}},
+		idConfirmed: {FindingID: idConfirmed, Summary: "Auth check only verifies token != \"\"", ValidationState: types.ValidationConfirmed, VerificationCheck: validCheck, EvidenceRefs: []string{"ev_srv"}},
 		idPending:   {FindingID: idPending, ValidationState: types.ValidationPending, EvidenceRefs: []string{"ev_srv"}},
 		idUnknown:   {FindingID: idUnknown, ValidationState: types.ValidationUnknown, EvidenceRefs: []string{"ev_srv"}},
 		idRejected:  {FindingID: idRejected, ValidationState: types.ValidationRejected},
@@ -1082,7 +1086,8 @@ func TestVerifyEvidenceRefsF004NegativeAndEdgeCases(t *testing.T) {
 	ownedPos := map[string]types.FindingEnrichment{
 		"fnd:r1:rA:F-SPAN#1": {
 			FindingID:       "fnd:r1:rA:F-SPAN#1",
-			Summary:         baseEnrichments["fnd:r1:rA:F-SPAN#1"].Summary,
+			Summary:         `Auth validates bearer token with non-constant-time comparison instead of subtle.ConstantTimeCompare`,
+			ClaimEvidence:   `pkg/code.go:2-3 returns token != "" directly; unit_ok logs verified ok output`,
 			Lineage:         baseEnrichments["fnd:r1:rA:F-SPAN#1"].Lineage,
 			ValidationState: types.ValidationPending,
 			VerificationCheck: &types.FindingValidationCheck{
@@ -1166,6 +1171,11 @@ func TestVerifyEvidenceRefsF004NegativeAndEdgeCases(t *testing.T) {
 			{ExpectedSubstring: "abc"},
 			{ExpectedSubstring: "package demo"},
 			{ForbiddenSubstring: "package main"},
+			{ExpectedSubstring: `import "fmt"`},
+			{ExpectedSubstring: "func LoginEndpoint(user string) string {"},
+			{ExpectedSubstring: "func main() {}"},
+			{ExpectedSubstring: "type Server struct {"},
+			{ExpectedSubstring: "// TODO fix csrf"},
 			{CommandID: "unit_ok"},
 			{CommandID: "unit_ok", ExpectedExitCode: &zero},
 			{CommandID: "unit_ok", ExpectedExitCode: &zero, ExpectedOutput: "ok"},
@@ -1303,4 +1313,187 @@ func TestVerifyEvidenceRefsF004NegativeAndEdgeCases(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestF004DuplicateBareIDsAndClaimGroundedProofHardening(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
+
+	// 1. Duplicate bare raw IDs from one reviewer: bare FindingChecks["F-001"] must NOT bind to either
+	//    claim, whereas explicitly disambiguated "F-001#1" binds ONLY to #1.
+	dupPerModel := map[string]*types.RoundResult{
+		"claude": {
+			Verdict: types.VerdictFail,
+			Findings: []types.Finding{
+				{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:3-5", Summary: "Missing CSRF validation on POST", Evidence: "auth.go:3-5 skips csrfHeader check"},
+				{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:8-10", Summary: "Session cookie lacks HttpOnly", Evidence: "auth.go:8-10 builds http.Cookie without HttpOnly"},
+			},
+			FindingChecks: map[string]types.FindingValidationCheck{
+				"F-001": {ExpectedSubstring: "csrfHeader"},
+			},
+		},
+	}
+	bareMap, bareIDs := IngestRoundFindings(1, nil, dupPerModel, nil, nil, now)
+	if len(bareIDs) != 2 {
+		t.Fatalf("expected 2 canonical IDs for duplicate raw F-001, got %v", bareIDs)
+	}
+	for _, cid := range bareIDs {
+		if bareMap[cid].VerificationCheck != nil {
+			t.Fatalf("ambiguous bare FindingChecks[\"F-001\"] must NOT bind to %s, got %+v", cid, bareMap[cid].VerificationCheck)
+		}
+	}
+
+	disambigPerModel := map[string]*types.RoundResult{
+		"claude": {
+			Verdict:  types.VerdictFail,
+			Findings: dupPerModel["claude"].Findings,
+			FindingChecks: map[string]types.FindingValidationCheck{
+				"F-001#1": {ExpectedSubstring: "csrfHeader"},
+			},
+		},
+	}
+	disMap, _ := IngestRoundFindings(1, nil, disambigPerModel, nil, nil, now)
+	if disMap["fnd:r1:claude:F-001#1"].VerificationCheck == nil || disMap["fnd:r1:claude:F-001#1"].VerificationCheck.ExpectedSubstring != "csrfHeader" {
+		t.Fatalf("disambiguated F-001#1 expected VerificationCheck bound to #1, got %+v", disMap["fnd:r1:claude:F-001#1"].VerificationCheck)
+	}
+	if disMap["fnd:r1:claude:F-001#2"].VerificationCheck != nil {
+		t.Fatalf("disambiguated F-001#1 must NOT bind to #2, got %+v", disMap["fnd:r1:claude:F-001#2"].VerificationCheck)
+	}
+
+	// 2. Real workspace sandbox checks for bare function declaration, irrelevant predicate on same span,
+	//    and generic nonzero command without ExpectedOutput (both VerifyEvidenceRefs AND ReplayAuditState).
+	ws := t.TempDir()
+	authSrc := strings.Join([]string{
+		"package auth",
+		"",
+		"func HandleLogin(user string) string {",
+		"\taddr := \":8080\"",
+		"\treturn user + addr",
+		"}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "auth.go"), []byte(authSrc), 0o600); err != nil {
+		t.Fatalf("write auth.go: %v", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_COLLAB_HELPER", "fail")
+	failCmds := map[string]types.VerifyCommand{
+		"repro_fail": {
+			Cmd:            []string{exe, "-test.run=^TestHelperVerifyCommandProcess$"},
+			TimeoutSeconds: 10,
+		},
+	}
+	sb, err := sandbox.New(ws, failCmds, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	wantExit2 := 2
+	enr := map[string]types.FindingEnrichment{
+		"fnd:r1:rA:F-BARE-FUNC#1": {
+			FindingID:         "fnd:r1:rA:F-BARE-FUNC#1",
+			Summary:           "HandleLogin fails to rotate refresh token",
+			ClaimEvidence:     "auth.go:3-6 HandleLogin never rotates refresh token",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:F-BARE-FUNC#1", ClaimLocation: "auth.go:3-6"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:F-BARE-FUNC#1", ExpectedSubstring: "func HandleLogin(user string) string {"},
+		},
+		"fnd:r1:rA:F-UNGROUNDED#1": {
+			FindingID:         "fnd:r1:rA:F-UNGROUNDED#1",
+			Summary:           "Missing X-CSRF-Token verification on POST requests",
+			ClaimEvidence:     "auth.go:3-6 skips csrf validation header",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:F-UNGROUNDED#1", ClaimLocation: "auth.go:3-6"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:F-UNGROUNDED#1", ExpectedSubstring: `addr := ":8080"`},
+		},
+		"fnd:r1:rA:F-GENERIC-NONZERO#1": {
+			FindingID:         "fnd:r1:rA:F-GENERIC-NONZERO#1",
+			Summary:           "Rate limiter missing on /login endpoint",
+			ClaimEvidence:     "auth.go:3-6 lacks limiter check",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:F-GENERIC-NONZERO#1", ClaimLocation: "inline:rate-limit"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:F-GENERIC-NONZERO#1", CommandID: "repro_fail", ExpectedExitCode: &wantExit2, ExpectNonZeroExit: true},
+		},
+		"fnd:r1:rA:F-GROUNDED-CMD#1": {
+			FindingID:       "fnd:r1:rA:F-GROUNDED-CMD#1",
+			Summary:         "Reproducer fails with reproduced failure exit 2",
+			ClaimEvidence:   "repro_fail outputs reproduced failure exit 2",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-GROUNDED-CMD#1", ClaimLocation: "inline:repro"},
+			ValidationState: types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{
+				FindingID:         "fnd:r1:rA:F-GROUNDED-CMD#1",
+				CommandID:         "repro_fail",
+				ExpectedExitCode:  &wantExit2,
+				ExpectNonZeroExit: true,
+				ExpectedOutput:    "reproduced failure exit 2",
+			},
+		},
+	}
+	ids := []string{
+		"fnd:r1:rA:F-BARE-FUNC#1",
+		"fnd:r1:rA:F-UNGROUNDED#1",
+		"fnd:r1:rA:F-GENERIC-NONZERO#1",
+		"fnd:r1:rA:F-GROUNDED-CMD#1",
+	}
+	res := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     "snap-f004-hard",
+		FindingIDs:      ids,
+		Enrichments:     enr,
+		TrustedCommands: failCmds,
+		Now:             now,
+	})
+
+	for _, negID := range []string{"fnd:r1:rA:F-BARE-FUNC#1", "fnd:r1:rA:F-UNGROUNDED#1", "fnd:r1:rA:F-GENERIC-NONZERO#1"} {
+		got := res.UpdatedEnrichments[negID]
+		if got.ValidationState == types.ValidationConfirmed {
+			t.Fatalf("%s MUST NOT confirm, got %+v", negID, got)
+		}
+		if HasClaimVerifiedEvidence(negID, res.UpdatedEnrichments, res.NewEvidence) {
+			t.Fatalf("%s MUST NOT satisfy HasClaimVerifiedEvidence", negID)
+		}
+		// Even if persisted evidence was forged as ClaimVerified=true + ProofSource=finding_check,
+		// ReplayAuditState MUST still reject because ValidateCheckBoundToFinding fails.
+		forgedEnr := got
+		forgedEnr.ValidationState = types.ValidationConfirmed
+		forgedEnr.EvidenceRefs = []string{"ev_forged_" + negID}
+		forgedEv := types.EvidenceReference{
+			ID:             "ev_forged_" + negID,
+			Kind:           types.EvidenceFileSpan,
+			FindingIDs:     []string{negID},
+			ServerObserved: true,
+			ClaimVerified:  true,
+			ProofSource:    "finding_check",
+		}
+		if got.VerificationCheck != nil && got.VerificationCheck.CommandID != "" {
+			forgedEv.Kind = types.EvidenceVerifyCommand
+			forgedEv.CommandID = got.VerificationCheck.CommandID
+			forgedEv.Command = failCmds[got.VerificationCheck.CommandID].Cmd
+		}
+		if rep := ReplayAuditState(ReplayInput{
+			AuditID:     "aud_forged_" + negID,
+			Enrichments: map[string]types.FindingEnrichment{negID: forgedEnr},
+			Evidence:    []types.EvidenceReference{forgedEv},
+		}); rep.Verified {
+			t.Fatalf("ReplayAuditState unexpectedly verified forged invalid check for %s", negID)
+		}
+	}
+
+	if got := res.UpdatedEnrichments["fnd:r1:rA:F-GROUNDED-CMD#1"].ValidationState; got != types.ValidationConfirmed {
+		t.Fatalf("grounded repro_fail expected CONFIRMED, got %s (warnings=%v)", got, res.Warnings)
+	}
+	if !HasClaimVerifiedEvidence("fnd:r1:rA:F-GROUNDED-CMD#1", res.UpdatedEnrichments, res.NewEvidence) {
+		t.Fatalf("grounded repro_fail expected HasClaimVerifiedEvidence == true")
+	}
+	cleanRep := ReplayAuditState(ReplayInput{
+		AuditID:     "aud_grounded_cmd",
+		Enrichments: map[string]types.FindingEnrichment{"fnd:r1:rA:F-GROUNDED-CMD#1": res.UpdatedEnrichments["fnd:r1:rA:F-GROUNDED-CMD#1"]},
+		Evidence:    res.NewEvidence,
+	})
+	if !cleanRep.Verified {
+		t.Fatalf("grounded repro_fail replay failed: %+v", cleanRep)
+	}
 }

@@ -432,6 +432,8 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 	enrichments := map[string]types.FindingEnrichment{
 		"fnd:r1:claude:F-001#1": {
 			FindingID:         "fnd:r1:claude:F-001#1",
+			Summary:           "Missing validateToken( check on protected route",
+			ClaimEvidence:     "pkg/a.go:10-20 skips validateToken(",
 			Severity:          types.SeverityHigh,
 			Category:          types.CategorySecurity,
 			RequirementClass:  types.ReqExplicit,

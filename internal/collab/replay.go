@@ -154,6 +154,8 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 	type replayFindingDigest struct {
 		Key                   string                        `json:"key"`
 		FindingID             string                        `json:"finding_id"`
+		Summary               string                        `json:"summary,omitempty"`
+		ClaimEvidence         string                        `json:"claim_evidence,omitempty"`
 		VerificationCheck     *types.FindingValidationCheck `json:"verification_check,omitempty"`
 		ValidationState       types.ValidationState         `json:"validation_state"`
 		ValidationSnapshotSHA string                        `json:"validation_snapshot_sha,omitempty"`
@@ -170,6 +172,8 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 				detail := "proof_source=finding_check required"
 				if enr.VerificationCheck == nil {
 					detail = "immutable verification_check missing; " + detail
+				} else if verr := ValidateCheckBoundToFinding(*enr.VerificationCheck, enr, nil); verr != nil && strings.TrimSpace(enr.VerificationCheck.CommandID) == "" {
+					detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
 				} else if verr := ValidateClaimSpecificCheck(*enr.VerificationCheck); verr != nil {
 					detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
 				}
@@ -181,6 +185,8 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		findingSnapshots = append(findingSnapshots, replayFindingDigest{
 			Key:                   fid,
 			FindingID:             enr.FindingID,
+			Summary:               enr.Summary,
+			ClaimEvidence:         enr.ClaimEvidence,
 			VerificationCheck:     cloneFindingValidationCheck(enr.VerificationCheck),
 			ValidationState:       enr.ValidationState,
 			ValidationSnapshotSHA: enr.ValidationSnapshotSHA,

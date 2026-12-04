@@ -25,7 +25,7 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Handle() int { return 42 }\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Handle() int {\n\treturn magicTimeout42\n}\n"), 0o600); err != nil {
 		t.Fatalf("write app.go: %v", err)
 	}
 
@@ -40,7 +40,7 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 4)}
 			var findings []types.Finding
 			var findingChecks map[string]types.FindingValidationCheck
 			var durMs int64
@@ -51,9 +51,9 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 						ID:       "F-001",
 						Stage:    2,
 						Severity: types.SeverityHigh,
-						Location: "app.go:2",
-						Summary:  "Real issue in Handle",
-						Evidence: "app.go:2 returns magic 42",
+						Location: "app.go:2-4",
+						Summary:  "Real issue in Handle returning magicTimeout42",
+						Evidence: "app.go:3 returns hardcoded magicTimeout42",
 						Status:   types.StatusOpen,
 					},
 					{
@@ -67,7 +67,7 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 					},
 				}
 				findingChecks = map[string]types.FindingValidationCheck{
-					"F-001": {ExpectedSubstring: "return 42"},
+					"F-001": {ExpectedSubstring: "return magicTimeout42"},
 				}
 			} else {
 				durMs = 280
@@ -76,14 +76,14 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 						ID:       "F-001",
 						Stage:    2,
 						Severity: types.SeverityHigh,
-						Location: "app.go:1-2",
-						Summary:  "Confirmed Handle signature issue",
-						Evidence: "app.go:1-2",
+						Location: "app.go:2-4",
+						Summary:  "Confirmed Handle returns hardcoded magicTimeout42",
+						Evidence: "app.go:3 return magicTimeout42",
 						Status:   types.StatusOpen,
 					},
 				}
 				findingChecks = map[string]types.FindingValidationCheck{
-					"F-001": {ExpectedSubstring: "func Handle()"},
+					"F-001": {ExpectedSubstring: "return magicTimeout42"},
 				}
 			}
 			res := &types.RoundResult{
@@ -198,7 +198,7 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 	if _, err := adHocSvc.Findings(ctx, transport.FindingsRequest{
 		Action:        "validate",
 		AuditID:       adHocSt.AuditID,
-		FindingChecks: []types.FindingValidationCheck{{FindingID: "fnd:r1:rA:F-001#1", ExpectedSubstring: "return 42"}},
+		FindingChecks: []types.FindingValidationCheck{{FindingID: "fnd:r1:rA:F-001#1", ExpectedSubstring: "return magicTimeout42"}},
 	}); err != nil {
 		t.Fatalf("adHocSvc ad-hoc validate: %v", err)
 	}
@@ -425,26 +425,26 @@ func TestPhase7ConcurrentReviewsAndValidationProfilesRace(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\nfunc main() {\n\tdisableAuthChecks()\n}\n"), 0o600); err != nil {
 		t.Fatalf("write main.go: %v", err)
 	}
 
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			ev := []types.FileEvidence{testFileEvidence(t, ws, "main.go", 1, 2)}
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "main.go", 1, 4)}
 			res := &types.RoundResult{
 				Verdict:            types.VerdictFail,
 				Summary:            "issue",
 				DerivedInvariants:  testPassInvariants(),
-				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "main.go:1-2"}},
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "main.go:1-4"}},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings: []types.Finding{
-					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Location: "main.go:2", Summary: "confirmed", Status: types.StatusOpen},
+					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Location: "main.go:2-4", Summary: "confirmed disableAuthChecks call", Evidence: "main.go:3 invokes disableAuthChecks()", Status: types.StatusOpen},
 					{ID: "F-002", Stage: 2, Severity: types.SeverityLow, Location: "ghost.go:5", Summary: "false positive", Status: types.StatusOpen},
 				},
 				FindingChecks: map[string]types.FindingValidationCheck{
-					"F-001": {ExpectedSubstring: "func main() {}"},
+					"F-001": {ExpectedSubstring: "disableAuthChecks()"},
 				},
 			}
 			out, verr := fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)

@@ -459,10 +459,10 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package app\nfunc One() {\n\tx := 1\n\t_ = x\n}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package app\nfunc One() {\n\tunusedToken := 1\n\t_ = unusedToken\n}\n"), 0o600); err != nil {
 		t.Fatalf("write a.go: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(ws, "b.go"), []byte("package app\nfunc Two() {}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(ws, "b.go"), []byte("package app\nfunc Two() string {\n\treturn rawHeader\n}\n"), 0o600); err != nil {
 		t.Fatalf("write b.go: %v", err)
 	}
 
@@ -485,7 +485,7 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			ev := []types.FileEvidence{
 				testFileEvidence(t, ws, "a.go", 1, 5),
-				testFileEvidence(t, ws, "b.go", 1, 2),
+				testFileEvidence(t, ws, "b.go", 1, 4),
 			}
 			var findings []types.Finding
 			var findingChecks map[string]types.FindingValidationCheck
@@ -496,23 +496,23 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 						Stage:    2,
 						Severity: types.SeverityHigh,
 						Location: "a.go:3",
-						Summary:  "Valid span issue",
-						Evidence: "line 3 unused assignment",
+						Summary:  "Valid span issue for unusedToken assignment verified by phase2 trusted command",
+						Evidence: "line 3 unusedToken := 1 assignment; unit_ok reports orch phase2 trusted verify command ok",
 						Status:   types.StatusOpen,
 					},
 					{
 						ID:       "F-002",
 						Stage:    2,
 						Severity: types.SeverityLow,
-						Location: "b.go:1-2",
-						Summary:  "Minor style note",
-						Evidence: "header",
+						Location: "b.go:2-4",
+						Summary:  "Minor rawHeader style note",
+						Evidence: "b.go:3 returns rawHeader directly",
 						Status:   types.StatusOpen,
 					},
 				}
 				findingChecks = map[string]types.FindingValidationCheck{
 					"F-001": {
-						ExpectedSubstring: "x := 1",
+						ExpectedSubstring: "unusedToken := 1",
 						CommandID:         "unit_ok",
 						ExpectedExitCode:  intPtr(0),
 						ExpectedOutput:    "orch phase2 trusted verify command ok",
@@ -630,7 +630,7 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		FindingChecks: []types.FindingValidationCheck{
 			{
 				FindingID:         "fnd:r1:rA:F-002#1",
-				ExpectedSubstring: "func Two()",
+				ExpectedSubstring: "return rawHeader",
 				CommandID:         "unit_ok",
 				ExpectedExitCode:  intPtr(0),
 				ExpectedOutput:    "orch phase2 trusted verify command ok",
@@ -683,7 +683,7 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		FindingChecks: []types.FindingValidationCheck{
 			{
 				FindingID:         "fnd:r1:rA:F-002#1",
-				ExpectedSubstring: "func Two()",
+				ExpectedSubstring: "return rawHeader",
 				CommandID:         "unit_ok",
 				ExpectedExitCode:  intPtr(0),
 				ExpectedOutput:    "orch phase2 trusted verify command ok",

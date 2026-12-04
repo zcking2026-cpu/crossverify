@@ -43,7 +43,7 @@
       "line": 52,
       "class": "IMPLIED",
       "severity": "HIGH",
-      "expected_evidence": "worker.go:52-65 pushes every Job onto q.ch without checking whether job.ID is already tracked as active or finished.",
+      "expected_evidence": "worker.go:52-65 pushes every Job onto q.ch without checking q.seen to verify whether job.ID is already tracked as active or finished.",
       "check_command_id": "check_gap_02_seen_absent",
       "check_command_args": ["git", "grep", "-F", "-n", "q.seen", "--", "worker.go"],
       "check_expected_exit_code": 1

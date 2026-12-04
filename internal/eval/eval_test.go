@@ -378,7 +378,9 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 			enr := map[string]types.FindingEnrichment{
 				cid: {
 					FindingID:         cid,
-					Lineage:           types.FindingLineage{CanonicalID: cid, ClaimLocation: loc},
+					Summary:           def.Title,
+					ClaimEvidence:     def.ExpectedEvidence,
+					Lineage:           types.FindingLineage{CanonicalID: cid, RawID: def.ID, ClaimLocation: loc},
 					VerificationCheck: &chk,
 					ValidationState:   types.ValidationPending,
 				},
@@ -458,7 +460,9 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 			enr := map[string]types.FindingEnrichment{
 				cid: {
 					FindingID:         cid,
-					Lineage:           types.FindingLineage{CanonicalID: cid, ClaimLocation: "inline:baseline:" + gap.ID},
+					Summary:           gap.Title,
+					ClaimEvidence:     gap.ExpectedEvidence,
+					Lineage:           types.FindingLineage{CanonicalID: cid, RawID: gap.ID, ClaimLocation: "inline:baseline:" + gap.ID},
 					VerificationCheck: &chk,
 					ValidationState:   types.ValidationPending,
 				},
@@ -580,18 +584,18 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(archDir, "primary_plan.md"), []byte("# plan\n"), 0o600); err != nil {
 		t.Fatalf("write plan: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(wsCopy, "a.go"), []byte("package a\nfunc F() {}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(wsCopy, "a.go"), []byte("package a\nfunc F() bool { return unsafeBypass }\n"), 0o600); err != nil {
 		t.Fatalf("write a.go: %v", err)
 	}
 	badGT := GroundTruth{
 		Archetype: "01_missing_check",
 		KnownDefects: []GroundTruthItem{
-			{ID: "DEF-01", Title: "D1", File: "a.go", Line: 1}, // Missing check!
-			{ID: "DEF-02", Title: "D2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
+			{ID: "DEF-01", Title: "D1 unsafeBypass", File: "a.go", Line: 1}, // Missing check!
+			{ID: "DEF-02", Title: "D2 returns unsafeBypass", File: "a.go", Line: 2, CheckExpectedSubstring: "return unsafeBypass"},
 		},
 		FunctionalBlindSpots: []GroundTruthItem{
-			{ID: "GAP-01", Title: "G1", File: "a.go", Line: 1, CheckExpectedSubstring: "func F()"},
-			{ID: "GAP-02", Title: "G2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
+			{ID: "GAP-01", Title: "G1 missing unsafeBypass guard", File: "a.go", Line: 1, CheckExpectedSubstring: "return unsafeBypass"},
+			{ID: "GAP-02", Title: "G2 missing unsafeBypass guard", File: "a.go", Line: 2, CheckExpectedSubstring: "return unsafeBypass"},
 		},
 		OptionalOpportunities: []GroundTruthItem{{ID: "OPT-01", Title: "O1"}},
 		FalsePositiveTraps:    []GroundTruthItem{{ID: "TRAP-01", Title: "T1", File: "a.go", Line: 1}},
@@ -604,11 +608,11 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 		t.Fatalf("expected LoadFixtures to reject missing check, got %v", err)
 	}
 
-	// 4. LoadFixtures rejects boilerplate "package a" and generic exit_code=0 without expected_output.
+	// 4. LoadFixtures rejects boilerplate "package a", bare func declarations, and generic exit_code=0 / nonzero without expected_output.
 	badBoilerplate := badGT
 	badBoilerplate.KnownDefects = []GroundTruthItem{
-		{ID: "DEF-01", Title: "D1", File: "a.go", Line: 1, CheckExpectedSubstring: "package a"},
-		{ID: "DEF-02", Title: "D2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
+		{ID: "DEF-01", Title: "D1 package a", File: "a.go", Line: 1, CheckExpectedSubstring: "package a"},
+		{ID: "DEF-02", Title: "D2 returns unsafeBypass", File: "a.go", Line: 2, CheckExpectedSubstring: "return unsafeBypass"},
 	}
 	gtBoilerBytes, _ := json.Marshal(badBoilerplate)
 	if err := os.WriteFile(filepath.Join(archDir, "ground_truth.json"), gtBoilerBytes, 0o600); err != nil {
@@ -618,11 +622,24 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 		t.Fatalf("expected LoadFixtures to reject boilerplate package check, got %v", err)
 	}
 
+	badFuncDecl := badGT
+	badFuncDecl.KnownDefects = []GroundTruthItem{
+		{ID: "DEF-01", Title: "D1 func F() bool", File: "a.go", Line: 2, CheckExpectedSubstring: "func F() bool {"},
+		{ID: "DEF-02", Title: "D2 returns unsafeBypass", File: "a.go", Line: 2, CheckExpectedSubstring: "return unsafeBypass"},
+	}
+	gtFuncBytes, _ := json.Marshal(badFuncDecl)
+	if err := os.WriteFile(filepath.Join(archDir, "ground_truth.json"), gtFuncBytes, 0o600); err != nil {
+		t.Fatalf("write ground_truth.json bare func: %v", err)
+	}
+	if _, err := LoadFixtures(tmpBench); err == nil || !strings.Contains(err.Error(), "bare function/method declaration header") {
+		t.Fatalf("expected LoadFixtures to reject bare func declaration check, got %v", err)
+	}
+
 	zeroExit := 0
 	badZeroExit := badGT
 	badZeroExit.KnownDefects = []GroundTruthItem{
 		{ID: "DEF-01", Title: "D1", File: "a.go", Line: 1, CheckCommandID: "test", CheckCommandArgs: []string{"go", "version"}, CheckExpectedExitCode: &zeroExit},
-		{ID: "DEF-02", Title: "D2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
+		{ID: "DEF-02", Title: "D2 returns unsafeBypass", File: "a.go", Line: 2, CheckExpectedSubstring: "return unsafeBypass"},
 	}
 	gtZeroBytes, _ := json.Marshal(badZeroExit)
 	if err := os.WriteFile(filepath.Join(archDir, "ground_truth.json"), gtZeroBytes, 0o600); err != nil {
@@ -630,6 +647,19 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 	}
 	if _, err := LoadFixtures(tmpBench); err == nil || !strings.Contains(err.Error(), "generic exit_code=0") {
 		t.Fatalf("expected LoadFixtures to reject generic exit_code=0 without expected_output, got %v", err)
+	}
+
+	badNonZeroExit := badGT
+	badNonZeroExit.KnownDefects = []GroundTruthItem{
+		{ID: "DEF-01", Title: "D1", File: "a.go", Line: 1, CheckCommandID: "repro", CheckCommandArgs: []string{"go", "test", "./..."}, CheckExpectNonZeroExit: true},
+		{ID: "DEF-02", Title: "D2 returns unsafeBypass", File: "a.go", Line: 2, CheckExpectedSubstring: "return unsafeBypass"},
+	}
+	gtNonZeroBytes, _ := json.Marshal(badNonZeroExit)
+	if err := os.WriteFile(filepath.Join(archDir, "ground_truth.json"), gtNonZeroBytes, 0o600); err != nil {
+		t.Fatalf("write ground_truth.json nonzero: %v", err)
+	}
+	if _, err := LoadFixtures(tmpBench); err == nil || !strings.Contains(err.Error(), "generic nonzero exit is insufficient") {
+		t.Fatalf("expected LoadFixtures to reject generic nonzero command without expected_output, got %v", err)
 	}
 }
 
@@ -639,8 +669,8 @@ func TestNegativeBenchmarkCounterexamplesZeroCredit(t *testing.T) {
 
 	ws := t.TempDir()
 	var manyLines strings.Builder
-	manyLines.WriteString("package demo\nfunc RealBug() bool { return false }\n")
-	for i := 3; i <= 265; i++ {
+	manyLines.WriteString("package demo\nfunc RealBug() bool {\n\tunrelatedPort := \":8080\"\n\treturn unrelatedPort == \"\"\n}\n")
+	for i := 6; i <= 265; i++ {
 		if i == 260 {
 			manyLines.WriteString("// SECRET_FORBIDDEN_CHECK\n")
 		} else {
@@ -672,61 +702,115 @@ func TestNegativeBenchmarkCounterexamplesZeroCredit(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	t.Setenv("GO_WANT_EVAL_OK_HELPER", "1")
+	t.Setenv("GO_WANT_EVAL_FAIL_HELPER", "1")
 	trusted := map[string]types.VerifyCommand{
-		"ok_cmd": {Cmd: []string{exe, "-test.run=^TestHelperEvalOKCommand$"}, TimeoutSeconds: 10},
+		"ok_cmd":   {Cmd: []string{exe, "-test.run=^TestHelperEvalOKCommand$"}, TimeoutSeconds: 10},
+		"fail_cmd": {Cmd: []string{exe, "-test.run=^TestHelperEvalFailCommand$"}, TimeoutSeconds: 10},
 	}
 	sb, err := sandbox.New(ws, trusted, nil)
 	if err != nil {
 		t.Fatalf("sandbox.New: %v", err)
 	}
 
+	// Duplicate bare raw IDs from one reviewer with bare FindingChecks["DEF-DUP"] must bind to NEITHER.
+	dupMap, dupIDs := collab.IngestRoundFindings(1, nil, map[string]*types.RoundResult{
+		"rA": {
+			Verdict: types.VerdictFail,
+			Findings: []types.Finding{
+				{ID: "DEF-DUP", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "many.go:2-4", Summary: "Duplicate finding 1 citing unrelatedPort", Evidence: "many.go:3 sets unrelatedPort"},
+				{ID: "DEF-DUP", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "many.go:2-4", Summary: "Duplicate finding 2 citing unrelatedPort", Evidence: "many.go:3 sets unrelatedPort"},
+			},
+			FindingChecks: map[string]types.FindingValidationCheck{
+				"DEF-DUP": {ExpectedSubstring: `unrelatedPort := ":8080"`},
+			},
+		},
+	}, nil, nil, now)
+	if len(dupIDs) != 2 || dupMap[dupIDs[0]].VerificationCheck != nil || dupMap[dupIDs[1]].VerificationCheck != nil {
+		t.Fatalf("duplicate bare raw ID must not bind bare FindingChecks, got %+v", dupMap)
+	}
+
 	zero := 0
 	enrichments := map[string]types.FindingEnrichment{
 		"fnd:r1:rA:DEF-01#1": {
 			FindingID:       "fnd:r1:rA:DEF-01#1",
-			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-01#1", RawID: "DEF-01", ClaimLocation: "many.go:1-2"},
+			Summary:         "Ad-hoc probe only",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-01#1", RawID: "DEF-01", ClaimLocation: "many.go:1-4"},
 			ValidationState: types.ValidationPending, // ad-hoc real code line probe only!
 		},
 		"fnd:r1:rA:DEF-02#1": {
 			FindingID:         "fnd:r1:rA:DEF-02#1",
-			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-02#1", RawID: "DEF-02", ClaimLocation: "many.go:1-2"},
+			Summary:           "Boilerplate package demo claim",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-02#1", RawID: "DEF-02", ClaimLocation: "many.go:1-4"},
 			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:DEF-02#1", ExpectedSubstring: "package demo"},
+			ValidationState:   types.ValidationPending,
+		},
+		"fnd:r1:rA:DEF-FUNCDECL#1": {
+			FindingID:         "fnd:r1:rA:DEF-FUNCDECL#1",
+			Summary:           "RealBug fails validation",
+			ClaimEvidence:     "many.go:2 RealBug declaration",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-FUNCDECL#1", RawID: "DEF-FUNCDECL", ClaimLocation: "many.go:2-4"},
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:DEF-FUNCDECL#1", ExpectedSubstring: "func RealBug() bool {"},
+			ValidationState:   types.ValidationPending,
+		},
+		"fnd:r1:rA:DEF-UNGROUNDED#1": {
+			FindingID:         "fnd:r1:rA:DEF-UNGROUNDED#1",
+			Summary:           "CSRF token header check missing",
+			ClaimEvidence:     "many.go:2-4 omits X-CSRF-Token verification",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-UNGROUNDED#1", RawID: "DEF-UNGROUNDED", ClaimLocation: "many.go:2-4"},
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:DEF-UNGROUNDED#1", ExpectedSubstring: `unrelatedPort := ":8080"`},
 			ValidationState:   types.ValidationPending,
 		},
 		"fnd:baseline:bsl_1:GAP-01#1": {
 			FindingID:         "fnd:baseline:bsl_1:GAP-01#1",
+			Summary:           "Generic exit-0 check",
 			Lineage:           types.FindingLineage{CanonicalID: "fnd:baseline:bsl_1:GAP-01#1", RawID: "GAP-01", OriginType: "baseline", ClaimLocation: "inline:baseline:GAP-01"},
 			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:baseline:bsl_1:GAP-01#1", CommandID: "ok_cmd", ExpectedExitCode: &zero},
 			ValidationState:   types.ValidationPending,
 		},
+		"fnd:baseline:bsl_1:GAP-NONZERO#1": {
+			FindingID:         "fnd:baseline:bsl_1:GAP-NONZERO#1",
+			Summary:           "Generic nonzero check without expected_output",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:baseline:bsl_1:GAP-NONZERO#1", RawID: "GAP-NONZERO", OriginType: "baseline", ClaimLocation: "inline:baseline:GAP-NONZERO"},
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:baseline:bsl_1:GAP-NONZERO#1", CommandID: "fail_cmd", ExpectNonZeroExit: true},
+			ValidationState:   types.ValidationPending,
+		},
 		"fnd:baseline:bsl_1:GAP-02#1": {
 			FindingID:         "fnd:baseline:bsl_1:GAP-02#1",
+			Summary:           "Missing SECRET_FORBIDDEN_CHECK past 250 lines",
 			Lineage:           types.FindingLineage{CanonicalID: "fnd:baseline:bsl_1:GAP-02#1", RawID: "GAP-02", OriginType: "baseline", ClaimLocation: "many.go"},
 			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:baseline:bsl_1:GAP-02#1", ForbiddenSubstring: "SECRET_FORBIDDEN_CHECK"},
 			ValidationState:   types.ValidationPending,
 		},
 		"fnd:r1:rA:DEF-32K#1": {
 			FindingID:         "fnd:r1:rA:DEF-32K#1",
+			Summary:           "Missing SECRET_FORBIDDEN_CHECK past 32KB",
 			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-32K#1", RawID: "DEF-32K", ClaimLocation: "big.go"},
 			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:DEF-32K#1", ForbiddenSubstring: "SECRET_FORBIDDEN_CHECK"},
 			ValidationState:   types.ValidationPending,
 		},
 		"fnd:r1:rA:DEF-LONGLINE#1": {
 			FindingID:         "fnd:r1:rA:DEF-LONGLINE#1",
+			Summary:           "Missing SECRET_FORBIDDEN_CHECK on >4096-byte line",
 			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-LONGLINE#1", RawID: "DEF-LONGLINE", ClaimLocation: "long.go:1-2"},
 			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:DEF-LONGLINE#1", ForbiddenSubstring: "SECRET_FORBIDDEN_CHECK"},
 			ValidationState:   types.ValidationPending,
 		},
 	}
+	for _, did := range dupIDs {
+		enrichments[did] = dupMap[did]
+	}
 
-	targetIDs := []string{
+	targetIDs := append([]string{
 		"fnd:r1:rA:DEF-01#1",
 		"fnd:r1:rA:DEF-02#1",
+		"fnd:r1:rA:DEF-FUNCDECL#1",
+		"fnd:r1:rA:DEF-UNGROUNDED#1",
 		"fnd:baseline:bsl_1:GAP-01#1",
+		"fnd:baseline:bsl_1:GAP-NONZERO#1",
 		"fnd:baseline:bsl_1:GAP-02#1",
 		"fnd:r1:rA:DEF-32K#1",
 		"fnd:r1:rA:DEF-LONGLINE#1",
-	}
+	}, dupIDs...)
 
 	res := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
 		Sandbox:         sb,
@@ -819,4 +903,12 @@ func TestHelperEvalOKCommand(t *testing.T) {
 	}
 	fmt.Println("generic pass")
 	os.Exit(0)
+}
+
+func TestHelperEvalFailCommand(t *testing.T) {
+	if os.Getenv("GO_WANT_EVAL_FAIL_HELPER") != "1" {
+		return
+	}
+	fmt.Println("generic non-zero failure")
+	os.Exit(2)
 }

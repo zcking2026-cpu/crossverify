@@ -180,15 +180,28 @@ func hasLinkedServerEvidence(
 		if !ev.ServerObserved {
 			continue
 		}
-		if requireClaimVerified && (!ev.ClaimVerified || ev.ProofSource != "finding_check") {
-			continue
-		}
-		if id := strings.TrimSpace(ev.ID); id != "" {
-			if _, ok := refIDs[id]; ok {
-				return true
+		linked := slices.Contains(ev.FindingIDs, findingID)
+		if !linked {
+			if id := strings.TrimSpace(ev.ID); id != "" {
+				_, linked = refIDs[id]
 			}
 		}
-		if slices.Contains(ev.FindingIDs, findingID) {
+		if !linked {
+			continue
+		}
+		if !requireClaimVerified {
+			return true
+		}
+		if !ev.ClaimVerified || ev.ProofSource != "finding_check" {
+			continue
+		}
+		// Enforce claim-grounding and command specificity identically in replay/qualification.
+		// If VerificationCheck specifies a CommandID, only a command evidence ref carrying ev.Command
+		// (or an exact non-command check on file_span) satisfies ValidateCheckBoundToFinding.
+		if strings.TrimSpace(enr.VerificationCheck.CommandID) != "" && ev.Kind != types.EvidenceVerifyCommand {
+			continue
+		}
+		if ValidateCheckBoundToFinding(*enr.VerificationCheck, enr, ev.Command) == nil {
 			return true
 		}
 	}

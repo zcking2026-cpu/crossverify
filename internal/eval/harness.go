@@ -170,7 +170,12 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 				return fmt.Errorf("%s item %s missing explicit claim-specific validation check", section, it.ID)
 			}
 			if chk := buildGroundTruthCheck(it); chk != nil {
-				if verr := collab.ValidateClaimSpecificCheck(*chk); verr != nil {
+				enr := types.FindingEnrichment{
+					Summary:       it.Title,
+					ClaimEvidence: it.ExpectedEvidence,
+					Lineage:       types.FindingLineage{RawID: it.ID},
+				}
+				if verr := collab.ValidateCheckBoundToFinding(*chk, enr, it.CheckCommandArgs); verr != nil {
 					return fmt.Errorf("%s item %s invalid claim-specific validation check: %w", section, it.ID, verr)
 				}
 			}
@@ -193,7 +198,12 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 			}
 		}
 		if chk := buildGroundTruthCheck(it); chk != nil {
-			if verr := collab.ValidateClaimSpecificCheck(*chk); verr != nil {
+			enr := types.FindingEnrichment{
+				Summary:       it.Title,
+				ClaimEvidence: it.ExpectedEvidence,
+				Lineage:       types.FindingLineage{RawID: it.ID},
+			}
+			if verr := collab.ValidateCheckBoundToFinding(*chk, enr, it.CheckCommandArgs); verr != nil {
 				return BenchmarkFixture{}, fmt.Errorf("optional_opportunities item %s invalid claim-specific validation check: %w", it.ID, verr)
 			}
 		}

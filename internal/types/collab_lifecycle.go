@@ -246,9 +246,10 @@ type FindingEnrichment struct {
 	Lineage               FindingLineage   `json:"lineage"`
 	Stage                 int              `json:"stage,omitempty"`
 	Severity              Severity         `json:"severity,omitempty"`
-	Status                FindingStatus    `json:"status,omitempty"`
-	Summary               string           `json:"summary,omitempty"`
-	Category              FindingCategory  `json:"category,omitempty"`
+	Status                FindingStatus           `json:"status,omitempty"`
+	Summary               string                  `json:"summary,omitempty"`
+	ClaimEvidence         string                  `json:"claim_evidence,omitempty"`
+	Category              FindingCategory         `json:"category,omitempty"`
 	RequirementClass      RequirementClass `json:"requirement_class,omitempty"`
 	Confidence            float64          `json:"confidence,omitempty"`
 	DiscoveryOrigin       string           `json:"discovery_origin,omitempty"`

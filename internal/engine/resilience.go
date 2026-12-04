@@ -260,7 +260,7 @@ func isPreSendLocalError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrEgressPolicyDenied) || errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrRedirectBlocked) {
+	if errors.Is(err, ErrEgressPolicyDenied) || errors.Is(err, ErrCircuitOpen) {
 		return true
 	}
 	var dnsErr *net.DNSError

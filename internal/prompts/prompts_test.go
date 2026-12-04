@@ -12,9 +12,9 @@ import (
 func TestSystemPromptPerAuditTypeAndExternalOverride(t *testing.T) {
 	b := NewBuilder("")
 
-	// 1. code_delivery covers all 3 stages + dynamic project invariants + allowlisted command IDs.
+	// 1. code_delivery covers all 3 stages + dynamic project invariants + allowlisted command IDs + finding_checks schema.
 	codePrompt := b.SystemPrompt(types.AuditCodeDelivery, []string{"test", "lint"})
-	for _, want := range []string{"Stage 1", "Stage 2", "Stage 3", "derived_invariants", "test", "lint", "NEEDS_HOST_EVIDENCE"} {
+	for _, want := range []string{"Stage 1", "Stage 2", "Stage 3", "derived_invariants", "test", "lint", "NEEDS_HOST_EVIDENCE", `"finding_checks"`, "F-001#1"} {
 		if !strings.Contains(codePrompt, want) {
 			t.Fatalf("code_delivery prompt missing %q", want)
 		}
@@ -22,14 +22,20 @@ func TestSystemPromptPerAuditTypeAndExternalOverride(t *testing.T) {
 
 	// 2. design_or_plan checks codebase reality and skips requiring runnable tests.
 	planPrompt := b.SystemPrompt(types.AuditDesignOrPlan, nil)
-	if !strings.Contains(planPrompt, "codebase") || !strings.Contains(planPrompt, "Stage 1") {
+	if !strings.Contains(planPrompt, "codebase") || !strings.Contains(planPrompt, "Stage 1") || !strings.Contains(planPrompt, `"finding_checks"`) {
 		t.Fatalf("design_or_plan prompt missing expected sections")
 	}
 
 	// 3. general_artifact covers evidence-grounded artifact review.
 	genPrompt := b.SystemPrompt(types.AuditGeneralArtifact, nil)
-	if !strings.Contains(genPrompt, "Stage 1") || !strings.Contains(genPrompt, "derived_invariants") {
+	if !strings.Contains(genPrompt, "Stage 1") || !strings.Contains(genPrompt, "derived_invariants") || !strings.Contains(genPrompt, `"finding_checks"`) {
 		t.Fatalf("general_artifact prompt missing expected sections")
+	}
+
+	// 3b. option_selection documents optional finding_checks as well.
+	optPrompt := b.SystemPrompt(types.AuditOptionSelection, nil)
+	if !strings.Contains(optPrompt, `"finding_checks"`) {
+		t.Fatalf("option_selection prompt missing finding_checks schema")
 	}
 
 	// 4. External override replaces code_delivery only.
@@ -64,7 +70,12 @@ func TestParseRoundResultVariants(t *testing.T) {
       "evidence": "handler skips verifyToken",
       "counterexample_or_impact": "unauthenticated POST succeeds"
     }
-  ]
+  ],
+  "finding_checks": {
+    "F-001#1": {
+      "forbidden_substring": "verifyToken("
+    }
+  }
 }`
 
 	// 1. Raw JSON
@@ -74,6 +85,9 @@ func TestParseRoundResultVariants(t *testing.T) {
 	}
 	if res.Verdict != types.VerdictFail || len(res.Findings) != 1 || res.Findings[0].ID != "F-001" {
 		t.Fatalf("unexpected parsed result: %+v", res)
+	}
+	if chk, ok := res.FindingChecks["F-001#1"]; !ok || chk.ForbiddenSubstring != "verifyToken(" {
+		t.Fatalf("expected parsed finding_checks[\"F-001#1\"], got %+v", res.FindingChecks)
 	}
 
 	// 2. Leading prose + markdown ```json block + trailing prose

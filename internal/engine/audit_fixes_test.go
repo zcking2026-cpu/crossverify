@@ -728,6 +728,50 @@ func TestDoWithRetryAndBreakerConservativeFailureAndStoreHooks(t *testing.T) {
 		}
 	})
 
+	t.Run("redirect_blocked_marks_uncertain_not_release_and_no_retry", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "bare_err_redirect_blocked", err: ErrRedirectBlocked},
+			{name: "provider_wrapped_redirect_blocked", err: &ProviderError{Provider: "p", Code: "redirect_blocked", Err: ErrRedirectBlocked}},
+			{name: "url_wrapped_redirect_blocked", err: &url.Error{Op: "Post", URL: "https://origin.example/v1/chat/completions", Err: ErrRedirectBlocked}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+				ledger := NewCostLedgerWithStore(2.0, store)
+				var sendCalls atomic.Int32
+				_, gotErr := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+					Provider:       "p",
+					Model:          "m",
+					Ledger:         ledger,
+					Bound:          bound,
+					Pricing:        pricing,
+					BudgetEnforced: true,
+					MaxRetries:     2,
+					BaseDelay:      time.Millisecond,
+				}, func(ctx context.Context) (ProviderChatResponse, error) {
+					sendCalls.Add(1)
+					return ProviderChatResponse{}, tc.err
+				})
+				if !errors.Is(gotErr, ErrRedirectBlocked) {
+					t.Fatalf("expected ErrRedirectBlocked, got %v", gotErr)
+				}
+				if sendCalls.Load() != 1 {
+					t.Fatalf("blocked redirect MUST NOT retry initial POST: got sendCalls=%d, want 1", sendCalls.Load())
+				}
+				snap := ledger.Snapshot()
+				if snap.UncertainUSD != 0.50 || snap.ReservedUSD != 0 || store.uncertCalls.Load() != 1 || store.releaseCalls.Load() != 0 {
+					t.Fatalf("blocked redirect (%s) MUST call MarkUncertain (not Release), snap=%+v uncert=%d release=%d",
+						tc.name, snap, store.uncertCalls.Load(), store.releaseCalls.Load())
+				}
+				if len(snap.Entries) != 1 || snap.Entries[0].Status != "uncertain" {
+					t.Fatalf("expected entry status uncertain, got %+v", snap.Entries)
+				}
+			})
+		}
+	})
+
 	t.Run("budget_store_reserve_error_zero_outbound_calls", func(t *testing.T) {
 		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
 		store.reserveErr = errors.New("disk full during reserve")
@@ -1820,4 +1864,185 @@ func TestCeilingActivationBetweenRetryAttempt0AndAttempt1(t *testing.T) {
 				runErr, hits.Load())
 		}
 	})
+}
+
+func TestBlockedRedirectRetainsInitialPostAsUncertainAndReducesHeadroom(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	pricing := types.ModelPricing{InputPer1M: 5.0, OutputPer1M: 10.0}
+
+	cases := []struct {
+		name     string
+		provName string
+		provType string
+		dialect  string
+		modelID  string
+		build    func(originBaseURL string) ProviderAdapter
+		provCfg  func(originBaseURL string) config.ProviderConfig
+	}{
+		{
+			name:     "openai_compat",
+			provName: "oai_redir",
+			provType: config.ProviderTypeOpenAICompat,
+			dialect:  config.APIFormatOpenAIChat,
+			modelID:  "gpt-5",
+			build: func(originBaseURL string) ProviderAdapter {
+				return NewOpenAICompatProvider("oai_redir", config.ProviderConfig{
+					Type:    config.ProviderTypeOpenAICompat,
+					BaseURL: originBaseURL + "/v1",
+					APIKey:  "k-oai",
+				})
+			},
+			provCfg: func(originBaseURL string) config.ProviderConfig {
+				return config.ProviderConfig{
+					Type:    config.ProviderTypeOpenAICompat,
+					BaseURL: originBaseURL + "/v1",
+					APIKey:  "k-oai",
+					Pricing: map[string]types.ModelPricing{"gpt-5": pricing},
+				}
+			},
+		},
+		{
+			name:     "magpie",
+			provName: "magpie_redir",
+			provType: config.ProviderTypeMagpie,
+			dialect:  config.APIFormatOpenAIChat,
+			modelID:  "magpie-model",
+			build: func(originBaseURL string) ProviderAdapter {
+				return NewMagpieProvider("magpie_redir", config.ProviderConfig{
+					Type:                      config.ProviderTypeMagpie,
+					BaseURL:                   originBaseURL + "/v1",
+					APIKey:                    "k-mag",
+					BillingOverheadMultiplier: 1.25,
+				})
+			},
+			provCfg: func(originBaseURL string) config.ProviderConfig {
+				return config.ProviderConfig{
+					Type:                      config.ProviderTypeMagpie,
+					BaseURL:                   originBaseURL + "/v1",
+					APIKey:                    "k-mag",
+					BillingOverheadMultiplier: 1.25,
+					Pricing:                   map[string]types.ModelPricing{"magpie-model": pricing},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var targetHits atomic.Int32
+			targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer targetSrv.Close()
+
+			var originHits atomic.Int32
+			var sawNonPost atomic.Bool
+			originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				originHits.Add(1)
+				if r.Method != http.MethodPost {
+					sawNonPost.Store(true)
+				}
+				http.Redirect(w, r, targetSrv.URL+"/redirected", http.StatusSeeOther)
+			}))
+			defer originSrv.Close()
+
+			adapter := tc.build(originSrv.URL)
+			target := types.ModelConfig{
+				Alias:     tc.provName,
+				Provider:  tc.provName,
+				Model:     tc.modelID,
+				APIFormat: tc.dialect,
+			}
+			estBound, err := adapter.EstimateMaxBillableUnits(ProviderChatRequest{
+				Model:          target,
+				Dialect:        tc.dialect,
+				SystemPrompt:   "sys",
+				Messages:       []CanonicalMessage{{Role: "user", Content: "user", CacheHint: true}},
+				Tools:          reviewerTools(false),
+				BudgetEnforced: true,
+				Pricing:        &pricing,
+			})
+			if err != nil || estBound.MaxCostUSD <= 0 {
+				t.Fatalf("EstimateMaxBillableUnits failed: bound=%+v err=%v", estBound, err)
+			}
+
+			// Tight positive budget: enough for 1 send, strictly smaller than 2 sends.
+			tightBudget := estBound.MaxCostUSD * 1.5
+			store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: tightBudget})
+			ledger := NewCostLedgerWithStore(tightBudget, store)
+
+			reg := NewProviderRegistry()
+			reg.RegisterProvider(adapter)
+			cfg := &config.Config{
+				Providers: map[string]config.ProviderConfig{
+					tc.provName: tc.provCfg(originSrv.URL),
+				},
+			}
+			eng := NewMultiProviderEngineWithRegistry(cfg, reg, nil)
+			eng.retryBackoffBase = time.Millisecond
+
+			// 1. First RunRound dispatches initial POST, blocks 303 redirect fail-closed, does NOT retry,
+			// and retains reservation as UncertainUSD.
+			_, runErr1 := eng.RunRound(context.Background(), RoundRequest{
+				AuditID:      "aud_f006_redir_" + tc.name,
+				AuditType:    types.AuditCodeDelivery,
+				Target:       target,
+				Sandbox:      sb,
+				SystemPrompt: "sys",
+				UserPrompt:   "user",
+				Round:        1,
+				MaxTurns:     2,
+				CostLedger:   ledger,
+			}, nil)
+			if !errors.Is(runErr1, ErrRedirectBlocked) {
+				t.Fatalf("expected RunRound error wrapping ErrRedirectBlocked, got %v", runErr1)
+			}
+			if sawNonPost.Load() {
+				t.Fatalf("expected originSrv to receive only POST requests")
+			}
+			if originHits.Load() != 1 {
+				t.Fatalf("expected exactly 1 initial POST to originSrv (no retries), got %d", originHits.Load())
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("redirect targetSrv MUST NEVER be contacted, got %d hits", targetHits.Load())
+			}
+			if store.uncertCalls.Load() != 1 || store.releaseCalls.Load() != 0 {
+				t.Fatalf("expected MarkUncertain=1 and Release=0 on blocked redirect, got uncert=%d release=%d",
+					store.uncertCalls.Load(), store.releaseCalls.Load())
+			}
+
+			snap := ledger.Snapshot()
+			if snap.ReservedUSD != 0 || snap.UncertainUSD <= 0 || math.Abs(snap.UncertainUSD-estBound.MaxCostUSD) > 1e-12 {
+				t.Fatalf("expected ReservedUSD=0 and UncertainUSD=%v, got %+v", estBound.MaxCostUSD, snap)
+			}
+			if len(snap.Entries) != 1 || snap.Entries[0].Status != "uncertain" {
+				t.Fatalf("expected 1 CostEntry with Status==\"uncertain\", got %+v", snap.Entries)
+			}
+
+			// 2. Second RunRound with remaining headroom (BudgetUSD - UncertainUSD < estBound.MaxCostUSD)
+			// must fail closed with ErrCostBudgetExceeded and send ZERO additional POSTs.
+			_, runErr2 := eng.RunRound(context.Background(), RoundRequest{
+				AuditID:      "aud_f006_redir_" + tc.name,
+				AuditType:    types.AuditCodeDelivery,
+				Target:       target,
+				Sandbox:      sb,
+				SystemPrompt: "sys",
+				UserPrompt:   "user",
+				Round:        2,
+				MaxTurns:     2,
+				ColdStart:    true,
+				CostLedger:   ledger,
+			}, nil)
+			if !errors.Is(runErr2, ErrCostBudgetExceeded) {
+				t.Fatalf("expected second RunRound to fail closed with ErrCostBudgetExceeded due to retained UncertainUSD, got %v", runErr2)
+			}
+			if originHits.Load() != 1 {
+				t.Fatalf("expected originHits to remain 1 (zero additional POSTs), got %d", originHits.Load())
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("expected targetHits to remain 0, got %d", targetHits.Load())
+			}
+		})
+	}
 }
