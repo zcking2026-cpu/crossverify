@@ -785,7 +785,7 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 					Verdict:            types.VerdictPass,
 					Summary:            "Independent re-review verified app.go fixed_v2 cleanly",
 					DerivedInvariants:  testPassInvariants(),
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix bug_v1", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: fix bug_v1 return value in app.go", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -927,10 +927,11 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 		t.Fatalf("update IMPLEMENTED (unchanged) failed: %+v err=%v", upNoChangeImpl, err)
 	}
 	if _, err := svc.Tasks(context.Background(), transport.TasksRequest{
-		Action:          "verify",
-		AuditID:         origAudit.AuditID,
-		TaskID:          taskA.ID,
-		ReReviewAuditID: origAudit.AuditID,
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           taskA.ID,
+		ExpectedRevision: 3,
+		ReReviewAuditID:  origAudit.AuditID,
 	}); !errors.Is(err, collab.ErrSnapshotUnchanged) {
 		t.Fatalf("expected Proof 1 ErrSnapshotUnchanged when workspace unmodified, got %v", err)
 	}
@@ -957,6 +958,7 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 		Action:           "verify",
 		AuditID:          origAudit.AuditID,
 		TaskID:           taskA.ID,
+		ExpectedRevision: 4,
 		VerifyCommandIDs: []string{"fail_cmd"},
 		ReReviewAuditID:  origAudit.AuditID,
 	}); err == nil {
@@ -966,7 +968,7 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 	// (b) Same-family PASS audit fails Proof 3 (ErrNotIndependentReviewer)!
 	sameFamAudit, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath:   ws,
-		Objective:       "Same-family re-review should fail Proof 3",
+		Objective:       "Same-family re-review for task " + taskA.ID,
 		AuditType:       types.AuditGeneralArtifact,
 		ArtifactPaths:   []string{"app.go"},
 		CallerFamily:    "anthropic",
@@ -978,21 +980,20 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 		t.Fatalf("expected sameFamAudit PASS setup, got %+v err=%v", sameFamAudit, err)
 	}
 	if _, err := svc.Tasks(context.Background(), transport.TasksRequest{
-		Action:          "verify",
-		AuditID:         origAudit.AuditID,
-		TaskID:          taskA.ID,
-		ReReviewAuditID: sameFamAudit.AuditID,
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           taskA.ID,
+		ExpectedRevision: 4,
+		ReReviewAuditID:  sameFamAudit.AuditID,
 	}); !errors.Is(err, collab.ErrNotIndependentReviewer) {
 		t.Fatalf("expected Proof 3 ErrNotIndependentReviewer on same-family reviewer, got %v", err)
 	}
 
-	// (c) Stale snapshot binding fails Proof 3! Temporarily corrupt app.go after running PASS audit,
-	// or run independent audit cleanly then verify. Let's run independent audit NOW (bound to v2),
-	// write a stale-bound check on another copy, then verify happy path!
-	// Even better: create staleAudit on v2, then write v2b, test staleAudit fails against v2b, then restore v2 & re-audit!
+	// (c) F-006 + Proof 3 stale snapshot binding:
+	// Capture staleAudit on v2, then mutate app.go to v2_extra and run freshPassAudit on v2_extra.
 	staleAudit, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
-		Objective:     "Re-review bound to v2 before v2b edit",
+		Objective:     "Re-review bound to v2 before v2_extra edit for task " + taskA.ID,
 		AuditType:     types.AuditGeneralArtifact,
 		ArtifactPaths: []string{"app.go"},
 		CallerFamily:  "anthropic",
@@ -1005,20 +1006,11 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_v2_extra\" }\n"), 0o600); err != nil {
 		t.Fatalf("write app.go v2_extra: %v", err)
 	}
-	if _, err := svc.Tasks(context.Background(), transport.TasksRequest{
-		Action:          "verify",
-		AuditID:         origAudit.AuditID,
-		TaskID:          taskA.ID,
-		ReReviewAuditID: staleAudit.AuditID,
-	}); !errors.Is(err, collab.ErrSnapshotMaterializationMismatch) {
-		t.Fatalf("expected Proof 3 ErrSnapshotMaterializationMismatch on stale re-review audit, got %v", err)
-	}
 
-	// 7. Run fresh independent PASS re-review bound to current live workspace bytes (`fixed_v2_extra`),
-	// then call verify -> ALL 4 proofs pass & TaskA promoted to server-owned VERIFIED!
+	// Run fresh independent PASS re-review bound to current live workspace bytes (`fixed_v2_extra`).
 	freshPassAudit, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
-		Objective:     "Fresh independent re-review bound to current app.go",
+		Objective:     "Fresh independent re-review bound to current app.go for task " + taskA.ID,
 		AuditType:     types.AuditGeneralArtifact,
 		ArtifactPaths: []string{"app.go"},
 		CallerFamily:  "anthropic",
@@ -1029,19 +1021,60 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 		t.Fatalf("freshPassAudit failed: %+v err=%v", freshPassAudit, err)
 	}
 
-	verResp, err := svc.Tasks(context.Background(), transport.TasksRequest{
+	// F-006: Even though freshPassAudit matches fixed_v2_extra, verify MUST reject because
+	// ImplementedSnapshotSHA recorded at rev 4 was fixed_v2!
+	if _, err := svc.Tasks(context.Background(), transport.TasksRequest{
 		Action:           "verify",
 		AuditID:          origAudit.AuditID,
 		TaskID:           taskA.ID,
 		ExpectedRevision: 4,
+		ReReviewAuditID:  freshPassAudit.AuditID,
+	}); !errors.Is(err, collab.ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("F-006: expected ErrSnapshotMaterializationMismatch when files changed after IMPLEMENTED without revisioned update, got %v", err)
+	}
+
+	// Explicitly record the replacement implementation snapshot via revisioned IMPLEMENTED -> IMPLEMENTED update.
+	upImplV2Extra, err := svc.Tasks(context.Background(), transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           taskA.ID,
+		ExpectedRevision: 4,
+		Status:           types.TaskImplemented,
+		Reason:           "record replacement fixed_v2_extra snapshot",
+	})
+	if err != nil || upImplV2Extra.Task.Revision != 5 {
+		t.Fatalf("update IMPLEMENTED v2_extra failed: %+v err=%v", upImplV2Extra, err)
+	}
+
+	// Proof 3: staleAudit (bound to v2) MUST still be rejected against recorded v2_extra snapshot!
+	if _, err := svc.Tasks(context.Background(), transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           taskA.ID,
+		ExpectedRevision: 5,
+		ReReviewAuditID:  staleAudit.AuditID,
+	}); !errors.Is(err, collab.ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("expected Proof 3 ErrSnapshotMaterializationMismatch on stale re-review audit, got %v", err)
+	}
+
+	// 7. Call verify with ExpectedRevision=5 & freshPassAudit -> ALL 4 proofs pass & TaskA promoted to server-owned VERIFIED!
+	verResp, err := svc.Tasks(context.Background(), transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           taskA.ID,
+		ExpectedRevision: 5,
 		ReReviewAuditID:  freshPassAudit.AuditID,
 		IdempotencyKey:   "verify-task-a-1",
 	})
 	if err != nil {
 		t.Fatalf("Tasks(verify) failed: %v", err)
 	}
-	if verResp.Task == nil || verResp.Task.Status != types.TaskVerified || verResp.Task.Revision != 5 {
-		t.Fatalf("expected VERIFIED task at revision 5, got %+v", verResp.Task)
+	if verResp.Task == nil || verResp.Task.Status != types.TaskVerified || verResp.Task.Revision != 6 {
+		t.Fatalf("expected VERIFIED task at revision 6, got %+v", verResp.Task)
+	}
+	if verResp.Task.ImplementedSnapshotSHA != upImplV2Extra.Task.ImplementedSnapshotSHA {
+		t.Fatalf("F-006: verify must preserve recorded ImplementedSnapshotSHA=%s, got %s",
+			upImplV2Extra.Task.ImplementedSnapshotSHA, verResp.Task.ImplementedSnapshotSHA)
 	}
 	if verResp.CollaborationState != types.CollabVerified {
 		t.Fatalf("expected CollabVerified after closing only open task, got %q", verResp.CollaborationState)
@@ -1064,12 +1097,12 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 		Action:           "verify",
 		AuditID:          origAudit.AuditID,
 		TaskID:           taskA.ID,
-		ExpectedRevision: 4,
+		ExpectedRevision: 5,
 		ReReviewAuditID:  freshPassAudit.AuditID,
 		IdempotencyKey:   "verify-task-a-1",
 	})
-	if err != nil || !verReplay.Replayed || verReplay.Task.Revision != 5 {
-		t.Fatalf("expected verify idempotent replay at rev 5, got %+v err=%v", verReplay, err)
+	if err != nil || !verReplay.Replayed || verReplay.Task.Revision != 6 {
+		t.Fatalf("expected verify idempotent replay at rev 6, got %+v err=%v", verReplay, err)
 	}
 
 	// Check GetStatus projects OpenTasks == 0 cleanly.
@@ -1104,4 +1137,437 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 	// Suppress unused import error if json is not used directly in this file.
 	_ = json.Marshal
 	_ = time.Now
+}
+
+func TestPhase6F005F006ReReviewScopeSnapshotAndRevisionHardening(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Auth() bool { return false }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "extra.go"), []byte("package app\nfunc Helper() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatalf("write extra.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "obsolete.go"), []byte("package app\nfunc Old() {}\n"), 0o600); err != nil {
+		t.Fatalf("write obsolete.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("# Docs\nInitial docs.\n"), 0o600); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+
+	var (
+		nextEvFiles   []string
+		nextChecks    []types.Stage1Check
+		nextPass      bool
+		nextSummary   string
+		initialFailed bool
+	)
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if !initialFailed {
+				initialFailed = true
+				ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "Auth bypass in app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Enforce token verification", Status: "MISSING", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{{
+						ID:       "F-001",
+						Stage:    3,
+						Severity: types.SeverityHigh,
+						Location: "app.go:2",
+						Summary:  "Auth unconditionally returns false without signature validation",
+						Evidence: "app.go:2",
+						Status:   types.StatusOpen,
+					}},
+				}
+				return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+			}
+			var ev []types.FileEvidence
+			for _, f := range nextEvFiles {
+				ev = append(ev, testFileEvidence(t, ws, f, 1, 2))
+			}
+			verdict := types.VerdictFail
+			if nextPass {
+				verdict = types.VerdictPass
+			}
+			res := &types.RoundResult{
+				Verdict:            verdict,
+				Summary:            nextSummary,
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   nextChecks,
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
+	})
+
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	origAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Initial audit for F-005/F-006 hardening",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || origAudit.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(initial): resp=%+v err=%v", origAudit, err)
+	}
+	decResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    origAudit.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Implement signature verification",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+
+	// Task 1: explicit AffectedFiles (independent_review_only).
+	t1Resp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          origAudit.AuditID,
+		Title:            "Enforce JWT signature validation",
+		Description:      "Verify HMAC signature before allowing access",
+		DecisionID:       decResp.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		AffectedFiles:    []string{"app.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create t1): %v", err)
+	}
+	t1 := t1Resp.Task
+
+	// Task 2: unspecified AffectedFiles (independent_review_only) — captures BaselineFileHashes.
+	t2Resp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          origAudit.AuditID,
+		Title:            "Harden helper and auth routines",
+		Description:      "Update signature validation and helper bounds",
+		DecisionID:       decResp.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create t2): %v", err)
+	}
+	t2 := t2Resp.Task
+	if len(t2.BaselineFileHashes) != 4 {
+		t.Fatalf("expected 4 BaselineFileHashes captured at create, got %+v", t2.BaselineFileHashes)
+	}
+
+	// F-006 negative (1): update & verify with omitted/zero ExpectedRevision MUST be rejected.
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:  "update",
+		AuditID: origAudit.AuditID,
+		TaskID:  t1.ID,
+		Status:  types.TaskInProgress,
+	}); !errors.Is(err, collab.ErrTaskRevisionMismatch) {
+		t.Fatalf("F-006: expected ErrTaskRevisionMismatch on update with ExpectedRevision=0, got %v", err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:          "verify",
+		AuditID:         origAudit.AuditID,
+		TaskID:          t1.ID,
+		ReReviewAuditID: origAudit.AuditID,
+	}); !errors.Is(err, collab.ErrTaskRevisionMismatch) {
+		t.Fatalf("F-006: expected ErrTaskRevisionMismatch on verify with ExpectedRevision=0, got %v", err)
+	}
+
+	// Modify app.go only and mark t1 & t2 IMPLEMENTED.
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Auth() bool { return verifyHMAC() }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go v2: %v", err)
+	}
+	t1Impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t1.ID,
+		ExpectedRevision: t1.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("update t1 IMPLEMENTED: %v", err)
+	}
+	t2Impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t2.ID,
+		ExpectedRevision: t2.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("update t2 IMPLEMENTED: %v", err)
+	}
+
+	// F-005 negative (1): Unrelated passing audit of unchanged README.md is REJECTED for both t1 (with AffectedFiles) and t2 (without AffectedFiles).
+	nextPass = true
+	nextEvFiles = []string{"README.md"}
+	nextSummary = "README formatting looks clean"
+	nextChecks = []types.Stage1Check{{Requirement: "Verify README markdown formatting", Status: "IMPLEMENTED", Evidence: "README.md:1-2"}}
+	unrelatedDocAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Audit README.md formatting",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"README.md"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || unrelatedDocAudit.Verdict != types.VerdictPass {
+		t.Fatalf("unrelatedDocAudit failed: resp=%+v err=%v", unrelatedDocAudit, err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  unrelatedDocAudit.AuditID,
+	}); err == nil {
+		t.Fatal("F-005: unrelated passing audit of unchanged README.md MUST be rejected for task with AffectedFiles")
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t2.ID,
+		ExpectedRevision: t2Impl.Task.Revision,
+		ReReviewAuditID:  unrelatedDocAudit.AuditID,
+	}); err == nil {
+		t.Fatal("F-005: unrelated passing audit of unchanged README.md MUST be rejected for task without AffectedFiles")
+	}
+
+	// F-005 negative (2): Passing audit that mentions task.ID ONLY in Objective with an unrelated Stage1PlanChecks is REJECTED.
+	nextPass = true
+	nextEvFiles = []string{"app.go"}
+	nextSummary = "Reviewed formatting cleanly"
+	nextChecks = []types.Stage1Check{{Requirement: "Verify markdown heading style in README", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
+	objectiveOnlyAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review referencing " + t1.ID + " only in objective",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || objectiveOnlyAudit.Verdict != types.VerdictPass {
+		t.Fatalf("objectiveOnlyAudit failed: resp=%+v err=%v", objectiveOnlyAudit, err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  objectiveOnlyAudit.AuditID,
+	}); err == nil {
+		t.Fatal("F-005: passing audit mentioning task.ID only in Objective with unrelated Stage1PlanChecks MUST be rejected")
+	}
+
+	// F-005 negative (3a): Unspecified AffectedFiles where a second file (extra.go) was modified outside re-review's evaluated files is REJECTED.
+	if err := os.WriteFile(filepath.Join(ws, "extra.go"), []byte("package app\nfunc Helper() int { return 2 }\n"), 0o600); err != nil {
+		t.Fatalf("write extra.go v2: %v", err)
+	}
+	t2ImplBoth, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t2.ID,
+		ExpectedRevision: t2Impl.Task.Revision,
+		Status:           types.TaskImplemented,
+		Reason:           "record snapshot with both app.go and extra.go modified",
+	})
+	if err != nil {
+		t.Fatalf("update t2 IMPLEMENTED (app+extra): %v", err)
+	}
+	nextPass = true
+	nextEvFiles = []string{"app.go"} // Deliberately omits modified extra.go!
+	nextSummary = "Verified " + t2.ID + " on app.go"
+	nextChecks = []types.Stage1Check{{Requirement: "Accept " + t2.ID + " signature validation", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
+	partialFileAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Re-review for " + t2.ID,
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || partialFileAudit.Verdict != types.VerdictPass {
+		t.Fatalf("partialFileAudit failed: resp=%+v err=%v", partialFileAudit, err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t2.ID,
+		ExpectedRevision: t2ImplBoth.Task.Revision,
+		ReReviewAuditID:  partialFileAudit.AuditID,
+	}); !errors.Is(err, collab.ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("F-005: expected ErrSnapshotMaterializationMismatch when modified extra.go is uncovered by re-review, got %v", err)
+	}
+
+	// F-005 positive: Re-review covering BOTH modified files (app.go + extra.go) + task acceptance SUCCEEDS!
+	nextPass = true
+	nextEvFiles = []string{"app.go", "extra.go"}
+	nextSummary = "Verified " + t2.ID + " across all modified files"
+	nextChecks = []types.Stage1Check{{Requirement: "Accept " + t2.ID + " signature validation and helper bounds", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
+	fullChangedAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Re-review for " + t2.ID,
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go", "extra.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || fullChangedAudit.Verdict != types.VerdictPass {
+		t.Fatalf("fullChangedAudit failed: resp=%+v err=%v", fullChangedAudit, err)
+	}
+	t2Ver, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t2.ID,
+		ExpectedRevision: t2ImplBoth.Task.Revision,
+		ReReviewAuditID:  fullChangedAudit.AuditID,
+	})
+	if err != nil || t2Ver.Task == nil || t2Ver.Task.Status != types.TaskVerified {
+		t.Fatalf("F-005: expected fullChangedAudit to verify t2 cleanly, got resp=%+v err=%v", t2Ver, err)
+	}
+
+	// F-005 negative (3b): Unspecified AffectedFiles where a baseline file (obsolete.go) was deleted outside Git PassBinding is REJECTED.
+	t3Resp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          origAudit.AuditID,
+		Title:            "Remove obsolete legacy module",
+		Description:      "Delete obsolete.go cleanly",
+		DecisionID:       decResp.Decision.ID,
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create t3): %v", err)
+	}
+	if err := os.Remove(filepath.Join(ws, "obsolete.go")); err != nil {
+		t.Fatalf("remove obsolete.go: %v", err)
+	}
+	t3Impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t3Resp.Task.ID,
+		ExpectedRevision: t3Resp.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("update t3 IMPLEMENTED: %v", err)
+	}
+	nextPass = true
+	nextEvFiles = []string{"app.go"}
+	nextSummary = "Verified " + t3Resp.Task.ID + " deletion"
+	nextChecks = []types.Stage1Check{{Requirement: "Accept " + t3Resp.Task.ID + " removal of obsolete legacy module", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
+	nonGitDeleteAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Re-review for " + t3Resp.Task.ID,
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || nonGitDeleteAudit.Verdict != types.VerdictPass {
+		t.Fatalf("nonGitDeleteAudit failed: resp=%+v err=%v", nonGitDeleteAudit, err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           t3Resp.Task.ID,
+		ExpectedRevision: t3Impl.Task.Revision,
+		ReReviewAuditID:  nonGitDeleteAudit.AuditID,
+	}); !errors.Is(err, collab.ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("F-005: expected ErrSnapshotMaterializationMismatch when baseline file was deleted without Git PassBinding, got %v", err)
+	}
+
+	// F-006 negative (3): Snapshot capture failure on update(IMPLEMENTED) MUST fail the update rather than persisting empty ImplementedSnapshotSHA.
+	goneWS := t.TempDir()
+	if err := os.WriteFile(filepath.Join(goneWS, "a.go"), []byte("package a\nfunc A() {}\n"), 0o600); err != nil {
+		t.Fatalf("write goneWS/a.go: %v", err)
+	}
+	goneReg := engine.NewRegistry()
+	goneReg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, goneWS, "a.go", 1, 2)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "fail",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "MISSING", Evidence: "a.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Location: "a.go:2", Summary: "bug", Status: types.StatusOpen}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+	goneSvc := New(testConfig(), store, goneReg, prompts.NewBuilder(""))
+	goneAudit, err := goneSvc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: goneWS,
+		Objective:     "Snapshot capture failure test",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"a.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit(goneWS): %v", err)
+	}
+	if _, err := goneSvc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    goneAudit.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix a.go",
+	}); err != nil {
+		t.Fatalf("Decide(goneWS): %v", err)
+	}
+	goneTaskResp, err := goneSvc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          goneAudit.AuditID,
+		Title:            "Fix a.go",
+		AffectedFiles:    []string{"a.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create goneWS): %v", err)
+	}
+	if err := os.RemoveAll(goneWS); err != nil {
+		t.Fatalf("remove goneWS: %v", err)
+	}
+	if _, err := goneSvc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          goneAudit.AuditID,
+		TaskID:           goneTaskResp.Task.ID,
+		ExpectedRevision: goneTaskResp.Task.Revision,
+		Status:           types.TaskImplemented,
+	}); err == nil {
+		t.Fatal("F-006: expected update(IMPLEMENTED) to fail when workspace snapshot capture fails")
+	}
+	afterGoneGet, err := goneSvc.Tasks(ctx, transport.TasksRequest{
+		Action:  "get",
+		AuditID: goneAudit.AuditID,
+		TaskID:  goneTaskResp.Task.ID,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(get goneWS): %v", err)
+	}
+	if afterGoneGet.Task.Status != types.TaskOpen || afterGoneGet.Task.ImplementedSnapshotSHA != "" || afterGoneGet.Task.Revision != 1 {
+		t.Fatalf("F-006: failed snapshot capture must leave task untouched (OPEN, empty ImplementedSnapshotSHA, rev 1), got %+v", afterGoneGet.Task)
+	}
 }

@@ -38,6 +38,16 @@ func nonNegInt(n int) int {
 	return n
 }
 
+// EffectiveModelPricing returns pricing with ReasoningPer1M defaulted to OutputPer1M
+// when defaultReasoningToOutput is true and ReasoningPer1M is unset (<= 0) while OutputPer1M > 0.
+func EffectiveModelPricing(pricing types.ModelPricing, defaultReasoningToOutput bool) types.ModelPricing {
+	eff := pricing
+	if defaultReasoningToOutput && sanitizeRate(eff.ReasoningPer1M) <= 0 && sanitizeRate(eff.OutputPer1M) > 0 {
+		eff.ReasoningPer1M = sanitizeRate(eff.OutputPer1M)
+	}
+	return eff
+}
+
 // ComputeMaxCostUSD computes the worst-case USD upper bound for a single provider HTTP send.
 func ComputeMaxCostUSD(boundInputTokens, maxOutputTokens, maxReasoningTokens int, pricing types.ModelPricing, overheadMult float64, extraInputTokens int) float64 {
 	effMult := overheadMult

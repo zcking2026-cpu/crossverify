@@ -965,11 +965,13 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	for _, field := range []string{"action", "audit_id", "task_id", "title", "description", "decision_id", "verification_mode", "status", "reason", "re_review_audit_id", "detail", "idempotency_key"} {
 		assertPropType(t, tasksProps, field, "string", "verify_tasks.properties")
 	}
-	for _, field := range []string{"expected_revision", "re_review_round"} {
-		intProp := assertPropType(t, tasksProps, field, "integer", "verify_tasks.properties")
-		if minVal, ok := intProp["minimum"].(float64); !ok || minVal != 0 {
-			t.Fatalf("verify_tasks.%s.minimum = %v, want 0", field, intProp["minimum"])
-		}
+	expectedRevProp := assertPropType(t, tasksProps, "expected_revision", "integer", "verify_tasks.properties")
+	if minVal, ok := expectedRevProp["minimum"].(float64); !ok || minVal != 1 {
+		t.Fatalf("verify_tasks.expected_revision.minimum = %v, want 1", expectedRevProp["minimum"])
+	}
+	rrRoundProp := assertPropType(t, tasksProps, "re_review_round", "integer", "verify_tasks.properties")
+	if minVal, ok := rrRoundProp["minimum"].(float64); !ok || minVal != 0 {
+		t.Fatalf("verify_tasks.re_review_round.minimum = %v, want 0", rrRoundProp["minimum"])
 	}
 	for _, field := range []string{"finding_ids", "depends_on_task_ids", "affected_files", "verify_command_ids"} {
 		arrProp := assertPropType(t, tasksProps, field, "array", "verify_tasks.properties")

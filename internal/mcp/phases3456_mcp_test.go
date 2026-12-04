@@ -241,7 +241,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 					Verdict:            types.VerdictPass,
 					Summary:            "Independent re-review verified RotateRefreshToken cleanly",
 					DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "refresh token rotation implemented", SourceRef: "auth.go:1"}},
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Implement refresh token rotation", Status: "IMPLEMENTED", Evidence: "auth.go:1"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: Implement RotateRefreshToken refresh token rotation", Status: "IMPLEMENTED", Evidence: "auth.go:1"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				return mcpValidatedRoundOutcome(req, res, ev, nil, nil)
@@ -707,10 +707,11 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 		t.Fatalf("verify_tasks(update IMPLEMENTED) mismatch: %+v", taskImplResp)
 	}
 
-	// Independent cross-family re-review audit bound to live fixed auth.go -> PASS.
+	// Independent cross-family re-review audit bound to live fixed auth.go and task scope -> PASS.
 	reReviewFrame, _ := callTool(23, "verify_start", map[string]any{
 		"workspace_path": ws,
-		"objective":      "Independent re-review verifying RotateRefreshToken fix",
+		"objective":      fmt.Sprintf("Independent re-review verifying task %s (%s) RotateRefreshToken fix", taskID, canonicalF001),
+		"plan_text":      fmt.Sprintf("Verify task %s acceptance criteria: add RotateRefreshToken and invalidate used refresh tokens in auth.go", taskID),
 		"audit_type":     "general_artifact",
 		"artifact_paths": []string{"auth.go"},
 		"models":         []string{"codex-gpt"},

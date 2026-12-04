@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"crossverify/internal/collab"
 	"crossverify/internal/config"
@@ -343,8 +344,10 @@ func (tc *tasksCoordinator) createTask(
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
 		snap, snapErr := captureWorkspaceSnapshot(sb, normAffected)
 		var baselineSnapSHA string
+		var baselineFileHashes map[string]string
 		if snapErr == nil {
 			baselineSnapSHA = snap.effectiveSHA
+			baselineFileHashes = cloneStringMap(snap.fullFileHashes)
 		} else {
 			baselineSnapSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
 			warnings = appendUniqueWarnings(warnings, fmt.Sprintf("workspace snapshot capture fell back cleanly: %v", snapErr))
@@ -416,6 +419,7 @@ func (tc *tasksCoordinator) createTask(
 				VerificationMode:    mode,
 				VerifyCommandIDs:    slices.Clone(verifyCmdIDs),
 				BaselineSnapshotSHA: baselineSnapSHA,
+				BaselineFileHashes:  baselineFileHashes,
 				Status:              types.TaskOpen,
 				History: []types.TaskTransition{
 					{
@@ -495,7 +499,7 @@ func (tc *tasksCoordinator) updateTask(
 		return nil, errors.New("task_id is required for action=update")
 	}
 	if req.ExpectedRevision == 0 {
-		return nil, errors.New("expected_revision (> 0) is required for optimistic CAS task update")
+		return nil, fmt.Errorf("%w: expected_revision (> 0) is required for optimistic CAS task update", collab.ErrTaskRevisionMismatch)
 	}
 	targetStatus := types.ImprovementTaskStatus(strings.ToUpper(strings.TrimSpace(string(req.Status))))
 	if !targetStatus.IsValid() {
@@ -506,18 +510,21 @@ func (tc *tasksCoordinator) updateTask(
 	}
 
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
-		// Capture live implementation snapshot before taking collab.lock when needed.
+		// Capture live implementation snapshot before taking collab.lock when needed (F-006: never swallow capture failures).
 		var liveSnap *workspaceSnapshot
+		var liveSnapErr error
 		if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
 			ws := session.ResolveSessionWorkspace(sess)
-			if ws != "" {
-				if normWS, nerr := config.NormalizeWorkspacePath(ws); nerr == nil {
-					if sb, _, _, serr := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg); serr == nil {
-						if snap, cerr := captureWorkspaceSnapshot(sb, nil); cerr == nil {
-							liveSnap = &snap
-						}
-					}
-				}
+			if strings.TrimSpace(ws) == "" {
+				liveSnapErr = fmt.Errorf("audit %s has no workspace_path for implementation snapshot", auditID)
+			} else if normWS, nerr := config.NormalizeWorkspacePath(ws); nerr != nil {
+				liveSnapErr = fmt.Errorf("normalize workspace path: %w", nerr)
+			} else if sb, _, _, serr := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg); serr != nil {
+				liveSnapErr = fmt.Errorf("build workspace sandbox: %w", serr)
+			} else if snap, cerr := captureWorkspaceSnapshot(sb, nil); cerr != nil {
+				liveSnapErr = fmt.Errorf("capture workspace snapshot: %w", cerr)
+			} else {
+				liveSnap = &snap
 			}
 		}
 
@@ -564,14 +571,21 @@ func (tc *tasksCoordinator) updateTask(
 
 			prevStatus := t.Status
 			snapSHA := ""
-			if liveSnap != nil {
-				snapSHA = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, liveSnap.fullSnapshotSHA, liveSnap.fullFileHashes)
-				if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
-					t.ImplementedSnapshotSHA = snapSHA
-					t.ImplementedFileHashes = extractTrackedFileHashes(t.AffectedFiles, liveSnap.fullFileHashes)
-					t.DriftDetected = false
-					t.DriftReason = ""
+			if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
+				if liveSnapErr != nil || liveSnap == nil {
+					if liveSnapErr == nil {
+						liveSnapErr = errors.New("workspace snapshot unavailable")
+					}
+					return fmt.Errorf("failed to record implementation snapshot for task %s: %w", t.ID, liveSnapErr)
 				}
+				snapSHA = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, liveSnap.fullSnapshotSHA, liveSnap.fullFileHashes)
+				if strings.TrimSpace(snapSHA) == "" {
+					return fmt.Errorf("failed to compute implementation snapshot SHA for task %s", t.ID)
+				}
+				t.ImplementedSnapshotSHA = snapSHA
+				t.ImplementedFileHashes = extractTrackedFileHashes(t.AffectedFiles, liveSnap.fullFileHashes)
+				t.DriftDetected = false
+				t.DriftReason = ""
 			}
 			if strings.TrimSpace(req.ReReviewAuditID) != "" {
 				t.ReReviewAuditID = strings.TrimSpace(req.ReReviewAuditID)
@@ -752,6 +766,9 @@ func (tc *tasksCoordinator) verifyTask(
 	if taskID == "" {
 		return nil, errors.New("task_id is required for action=verify")
 	}
+	if req.ExpectedRevision == 0 {
+		return nil, fmt.Errorf("%w: expected_revision (> 0) is required for optimistic CAS task verify", collab.ErrTaskRevisionMismatch)
+	}
 
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
 		return tc.verifyTaskInner(ctx, auditID, sess, req, detailMode, opKey, idempFP)
@@ -797,7 +814,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
 	}
 	targetTask := preCS.Tasks[idx]
-	if req.ExpectedRevision > 0 && targetTask.Revision != req.ExpectedRevision {
+	if req.ExpectedRevision == 0 || targetTask.Revision != req.ExpectedRevision {
 		return nil, fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, targetTask.ID, targetTask.Revision, req.ExpectedRevision)
 	}
 	if targetTask.Status != types.TaskImplemented && targetTask.Status != types.TaskReReviewPending {
@@ -854,8 +871,17 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		RecordedAt:     now,
 	})
 
-	// Determine files that Proof 4 must preserve byte-for-byte.
+	// Determine files that Proof 4 must preserve byte-for-byte, and verify against recorded ImplementedSnapshotSHA (F-006).
+	recordedImplSHA := strings.TrimSpace(targetTask.ImplementedSnapshotSHA)
+	if recordedImplSHA == "" {
+		return nil, fmt.Errorf("%w: task %s has no recorded implemented_snapshot_sha; record the implementation snapshot via an explicit revisioned update(status=IMPLEMENTED) before verify",
+			collab.ErrSnapshotMaterializationMismatch, targetTask.ID)
+	}
 	trackedVerifyHashes := extractTrackedFileHashes(targetTask.AffectedFiles, liveSnap.fullFileHashes)
+	if liveSnap.effectiveSHA != recordedImplSHA || !fileHashMapsEqual(targetTask.ImplementedFileHashes, trackedVerifyHashes) {
+		return nil, fmt.Errorf("%w: task %s live workspace snapshot %s diverged from recorded implemented_snapshot_sha %s; record the replacement snapshot via an explicit revisioned update(status=IMPLEMENTED) before verify",
+			collab.ErrSnapshotMaterializationMismatch, targetTask.ID, truncateHex(liveSnap.effectiveSHA), truncateHex(recordedImplSHA))
+	}
 
 	// PROOF 2: materialized_command (for TaskVerifyServerCommandAndReview).
 	mode := targetTask.VerificationMode
@@ -953,6 +979,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		normWS,
 		sb,
 		targetTask,
+		preCS.Enrichments,
 		liveSnap,
 		primaryAuthor,
 		now,
@@ -1024,12 +1051,17 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			return failCommit(fmt.Errorf("%w: task %s revision changed from %d to %d during verification", collab.ErrTaskRevisionMismatch, curTask.ID, targetTask.Revision, curTask.Revision))
 		}
 
-		// Re-capture live workspace state under commit gate to defeat concurrent edits.
+		// Re-capture live workspace state under commit gate to defeat concurrent edits (F-006: must match recorded ImplementedSnapshotSHA verbatim).
 		commitSnap, snapErr := captureWorkspaceSnapshot(sb, curTask.AffectedFiles)
 		if snapErr != nil {
 			return failCommit(fmt.Errorf("commit live snapshot recheck failed: %w", snapErr))
 		}
-		if commitSnap.effectiveSHA != liveSnap.effectiveSHA || commitSnap.fullSnapshotSHA != liveSnap.fullSnapshotSHA || !fileHashMapsEqual(trackedVerifyHashes, extractTrackedFileHashes(curTask.AffectedFiles, commitSnap.fullFileHashes)) {
+		commitTrackedHashes := extractTrackedFileHashes(curTask.AffectedFiles, commitSnap.fullFileHashes)
+		if commitSnap.effectiveSHA != liveSnap.effectiveSHA ||
+			commitSnap.effectiveSHA != strings.TrimSpace(curTask.ImplementedSnapshotSHA) ||
+			commitSnap.fullSnapshotSHA != liveSnap.fullSnapshotSHA ||
+			!fileHashMapsEqual(trackedVerifyHashes, commitTrackedHashes) ||
+			!fileHashMapsEqual(curTask.ImplementedFileHashes, commitTrackedHashes) {
 			driftedAt := commitNow
 			curTask.Status = types.TaskRegressed
 			curTask.DriftDetected = true
@@ -1093,8 +1125,6 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		curTask.Status = types.TaskVerified
 		curTask.DriftDetected = false
 		curTask.DriftReason = ""
-		curTask.ImplementedSnapshotSHA = commitSnap.effectiveSHA
-		curTask.ImplementedFileHashes = cloneStringMap(trackedVerifyHashes)
 		curTask.ReReviewAuditID = reReviewAuditID
 		curTask.ReReviewRound = rrProof.ReReviewRound
 		curTask.ReReviewEffectiveModel = rrProof.ReReviewEffectiveModel
@@ -1365,6 +1395,7 @@ func verifyIndependentReReviewProof(
 	normWS string,
 	sb *sandbox.Sandbox,
 	task types.ImprovementTask,
+	origEnrichments map[string]types.FindingEnrichment,
 	liveSnap workspaceSnapshot,
 	primaryAuthorModel string,
 	now time.Time,
@@ -1519,7 +1550,12 @@ func verifyIndependentReReviewProof(
 		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("%w: re-review audit %s has zero participating reviewers", collab.ErrNotIndependentReviewer, rrSess.AuditID)
 	}
 
-	// Verify snapshot binding of rrSess against current live snapshot S_verify.
+	// F-005: Verify re-review audit explicitly evaluates and accepts this task's scope and criteria.
+	if err := verifyReReviewTaskScopeBinding(rrSess, roundEntry, rrRound, contributingAliases, task, origEnrichments); err != nil {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, err
+	}
+
+	// Verify snapshot binding of rrSess against current live snapshot S_verify (F-005: full affected/changed coverage).
 	if err := verifyReReviewSnapshotBinding(ctx, sb, rrSess, task, liveSnap, evaluatedSHA256); err != nil {
 		return types.EvidenceReference{}, types.TaskVerificationProof{}, err
 	}
@@ -1551,6 +1587,447 @@ func verifyIndependentReReviewProof(
 	return ev, proof, nil
 }
 
+func collectPassingRoundResults(
+	rrSess *persistence.Session,
+	roundEntry *persistence.RoundHistoryEntry,
+	contributingAliases []string,
+) []*types.RoundResult {
+	var out []*types.RoundResult
+	addUnique := func(r *types.RoundResult) {
+		if r == nil {
+			return
+		}
+		for _, existing := range out {
+			if existing == r {
+				return
+			}
+		}
+		out = append(out, r)
+	}
+	if roundEntry != nil {
+		if roundEntry.Report != nil && len(roundEntry.Report.PerModelResults) > 0 {
+			for _, alias := range contributingAliases {
+				addUnique(roundEntry.Report.PerModelResults[alias])
+			}
+		}
+		if len(out) == 0 && roundEntry.SingleResult != nil {
+			addUnique(roundEntry.SingleResult)
+		}
+		return out
+	}
+	if rrSess == nil {
+		return nil
+	}
+	if rrSess.LatestReport != nil && len(rrSess.LatestReport.PerModelResults) > 0 {
+		for _, alias := range contributingAliases {
+			addUnique(rrSess.LatestReport.PerModelResults[alias])
+		}
+	}
+	if len(out) == 0 && rrSess.LatestSingle != nil {
+		addUnique(rrSess.LatestSingle)
+	}
+	if len(out) == 0 {
+		for _, alias := range contributingAliases {
+			if rs := rrSess.Reviewers[alias]; rs != nil && rs.LatestResult != nil {
+				addUnique(rs.LatestResult)
+			}
+		}
+	}
+	return out
+}
+
+func verifyReReviewTaskScopeBinding(
+	rrSess *persistence.Session,
+	roundEntry *persistence.RoundHistoryEntry,
+	rrRound int,
+	contributingAliases []string,
+	task types.ImprovementTask,
+	origEnrichments map[string]types.FindingEnrichment,
+) error {
+	roundResults := collectPassingRoundResults(rrSess, roundEntry, contributingAliases)
+	if len(roundResults) == 0 {
+		return fmt.Errorf("re-review audit %s round %d has no reviewer round results to verify task %s scope and acceptance", rrSess.AuditID, rrRound, task.ID)
+	}
+
+	var roundScopeBuf strings.Builder
+	for _, res := range roundResults {
+		if res.Verdict != types.VerdictPass {
+			return fmt.Errorf("re-review audit %s round %d contains non-PASS reviewer result (verdict=%q) for task %s", rrSess.AuditID, rrRound, res.Verdict, task.ID)
+		}
+		if s := strings.TrimSpace(res.Summary); s != "" {
+			roundScopeBuf.WriteString(s)
+			roundScopeBuf.WriteByte('\n')
+		}
+		for _, chk := range res.Stage1PlanChecks {
+			if r := strings.TrimSpace(chk.Requirement); r != "" {
+				roundScopeBuf.WriteString(r)
+				roundScopeBuf.WriteByte('\n')
+			}
+			if e := strings.TrimSpace(chk.Evidence); e != "" {
+				roundScopeBuf.WriteString(e)
+				roundScopeBuf.WriteByte('\n')
+			}
+		}
+	}
+
+	// Requirement (a): Explicit stable task/finding scope anchor in evaluated request or passing round report.
+	combinedScope := rrSess.Request.Objective + "\n" + rrSess.Request.PlanText + "\n" + roundScopeBuf.String()
+	hasStableAnchor := false
+	if strings.TrimSpace(task.ID) != "" && containsExactIdentifier(combinedScope, task.ID) {
+		hasStableAnchor = true
+	}
+	if !hasStableAnchor {
+		hasOriginAudit := strings.TrimSpace(task.AuditID) != "" && containsExactIdentifier(combinedScope, task.AuditID)
+		for _, fid := range task.FindingIDs {
+			cleanFID := strings.TrimSpace(fid)
+			if cleanFID == "" {
+				continue
+			}
+			if strings.HasPrefix(cleanFID, "fnd:") && containsExactIdentifier(combinedScope, cleanFID) {
+				hasStableAnchor = true
+				break
+			}
+			if hasOriginAudit {
+				if rawID := resolveTaskFindingRawID(cleanFID, origEnrichments); rawID != "" && containsExactIdentifier(combinedScope, rawID) {
+					hasStableAnchor = true
+					break
+				}
+			}
+		}
+	}
+	if !hasStableAnchor {
+		return fmt.Errorf("re-review audit %s does not explicitly anchor task %s (require task_id, canonical finding_id, or origin audit_id %s + raw finding_id in objective/plan_text or passing round summary/stage1_plan_checks)",
+			rrSess.AuditID, task.ID, task.AuditID)
+	}
+
+	// Requirement (b): Independent acceptance judgment recorded in passing round's Stage1PlanChecks.
+	substantiveTokens := extractTaskSubstantiveTokens(task)
+	acceptedCount := 0
+	var nonPassingChecks []string
+	for _, res := range roundResults {
+		for _, chk := range res.Stage1PlanChecks {
+			checkText := chk.Requirement + " " + chk.Evidence
+			if !stage1CheckMatchesTask(checkText, task, origEnrichments, substantiveTokens) {
+				continue
+			}
+			status := strings.ToUpper(strings.TrimSpace(chk.Status))
+			switch status {
+			case "IMPLEMENTED", "ACCEPTED", "VERIFIED":
+				acceptedCount++
+			default:
+				nonPassingChecks = append(nonPassingChecks, fmt.Sprintf("%q (status=%s)", strings.TrimSpace(chk.Requirement), status))
+			}
+		}
+	}
+	if len(nonPassingChecks) > 0 {
+		return fmt.Errorf("re-review audit %s round %d recorded non-passing stage1_plan_checks for task %s: %s",
+			rrSess.AuditID, rrRound, task.ID, strings.Join(nonPassingChecks, "; "))
+	}
+	if acceptedCount == 0 {
+		return fmt.Errorf("re-review audit %s round %d recorded no passing (IMPLEMENTED/ACCEPTED/VERIFIED) stage1_plan_checks substantively accepting task %s scope and criteria",
+			rrSess.AuditID, rrRound, task.ID)
+	}
+	return nil
+}
+
+func stage1CheckMatchesTask(
+	checkText string,
+	task types.ImprovementTask,
+	origEnrichments map[string]types.FindingEnrichment,
+	substantiveTokens []string,
+) bool {
+	if strings.TrimSpace(task.ID) != "" && containsExactIdentifier(checkText, task.ID) {
+		return true
+	}
+	for _, fid := range task.FindingIDs {
+		cleanFID := strings.TrimSpace(fid)
+		if cleanFID == "" {
+			continue
+		}
+		if strings.HasPrefix(cleanFID, "fnd:") && containsExactIdentifier(checkText, cleanFID) {
+			return true
+		}
+		if rawID := resolveTaskFindingRawID(cleanFID, origEnrichments); len(rawID) >= 3 && containsExactIdentifier(checkText, rawID) {
+			return true
+		}
+	}
+	if len(substantiveTokens) > 0 {
+		checkTokens := extractTokenSet(checkText)
+		matched := 0
+		for _, tok := range substantiveTokens {
+			if checkTokens[tok] {
+				matched++
+			}
+		}
+		needed := 2
+		if len(substantiveTokens) == 1 {
+			needed = 1
+		}
+		if matched >= needed {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveTaskFindingRawID(fid string, enrichments map[string]types.FindingEnrichment) string {
+	trimmed := strings.TrimSpace(fid)
+	if trimmed == "" {
+		return ""
+	}
+	if enr, ok := enrichments[trimmed]; ok {
+		if raw := strings.TrimSpace(enr.Lineage.RawID); raw != "" {
+			return raw
+		}
+	}
+	if !strings.HasPrefix(trimmed, "fnd:") {
+		return trimmed
+	}
+	body := trimmed
+	if hashIdx := strings.LastIndex(body, "#"); hashIdx > 0 {
+		body = body[:hashIdx]
+	}
+	if colonIdx := strings.LastIndex(body, ":"); colonIdx >= 0 && colonIdx+1 < len(body) {
+		return strings.TrimSpace(body[colonIdx+1:])
+	}
+	return ""
+}
+
+func isASCIIIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func containsExactIdentifier(haystack, needle string) bool {
+	ln := strings.ToLower(strings.TrimSpace(needle))
+	if ln == "" {
+		return false
+	}
+	lh := strings.ToLower(haystack)
+	offset := 0
+	for offset <= len(lh)-len(ln) {
+		idx := strings.Index(lh[offset:], ln)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(ln)
+		leftOK := start == 0 || !isASCIIIdentByte(lh[start-1])
+		rightOK := end == len(lh) || !isASCIIIdentByte(lh[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+var taskScopeStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "from": true,
+	"that": true, "this": true, "into": true, "onto": true, "over": true,
+	"under": true, "when": true, "where": true, "what": true, "which": true,
+	"while": true, "must": true, "should": true, "shall": true, "will": true,
+	"can": true, "may": true, "not": true, "are": true, "was": true,
+	"were": true, "been": true, "being": true, "have": true, "has": true,
+	"had": true, "all": true, "any": true, "per": true, "via": true,
+	"fix": true, "fixed": true, "bug": true, "issue": true, "issues": true,
+	"check": true, "checks": true, "verify": true, "verified": true,
+	"test": true, "tests": true, "update": true, "updated": true,
+	"add": true, "added": true, "change": true, "changes": true,
+	"code": true, "file": true, "files": true, "task": true, "review": true,
+	"pass": true, "passed": true, "clean": true, "cleanly": true,
+	"implement": true, "implemented": true, "implementation": true,
+	"missing": true, "ensure": true, "handle": true, "make": true,
+	"use": true, "using": true, "new": true, "old": true, "app": true, "run": true,
+}
+
+func extractTokenSet(text string) map[string]bool {
+	out := map[string]bool{}
+	fields := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+	})
+	for _, f := range fields {
+		if len(f) < 3 && !strings.ContainsAny(f, "0123456789_") {
+			continue
+		}
+		out[f] = true
+	}
+	return out
+}
+
+func extractTaskSubstantiveTokens(task types.ImprovementTask) []string {
+	excluded := map[string]bool{}
+	for _, f := range task.AffectedFiles {
+		norm := normalizeRelSlash(f)
+		for tok := range extractTokenSet(norm) {
+			excluded[tok] = true
+		}
+		base := path.Base(norm)
+		for tok := range extractTokenSet(base) {
+			excluded[tok] = true
+		}
+	}
+	rawTokens := extractTokenSet(task.Title + " " + task.Description)
+	out := make([]string, 0, len(rawTokens))
+	for tok := range rawTokens {
+		if taskScopeStopwords[tok] || excluded[tok] {
+			continue
+		}
+		out = append(out, tok)
+	}
+	sort.Strings(out)
+	return out
+}
+
+type gitReReviewBinding struct {
+	available       bool
+	headMatches     bool
+	treeMatches     bool
+	fullMatch       bool
+	deletedTracked  bool
+	gc              types.TrustedGitContext
+	expectedHashes  map[string]string
+	expectedDeleted map[string]bool
+	liveDeleted     map[string]bool
+	ignoredSet      map[string]bool
+}
+
+func inspectGitReReviewBinding(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	rrSess *persistence.Session,
+	liveSnap workspaceSnapshot,
+) gitReReviewBinding {
+	if sb == nil || rrSess == nil {
+		return gitReReviewBinding{}
+	}
+	hasTracked := rrSess.VerifiedFileHashesTracked || (rrSess.PassBinding != nil && rrSess.PassBinding.FileHashesTracked)
+	if !hasTracked {
+		return gitReReviewBinding{}
+	}
+	gc := sb.CollectTrustedGitContext(ctx, rrSess.Request.DiffBase, rrSess.DeliveryMode)
+	if !gc.Available {
+		return gitReReviewBinding{}
+	}
+
+	expectedHead := strings.TrimSpace(rrSess.VerifiedHeadSHA)
+	if rrSess.PassBinding != nil && strings.TrimSpace(rrSess.PassBinding.HeadSHA) != "" {
+		expectedHead = strings.TrimSpace(rrSess.PassBinding.HeadSHA)
+	}
+	expectedTree := strings.TrimSpace(rrSess.VerifiedTreeSHA)
+	if rrSess.PassBinding != nil && strings.TrimSpace(rrSess.PassBinding.TreeSHA) != "" {
+		expectedTree = strings.TrimSpace(rrSess.PassBinding.TreeSHA)
+	}
+	expectedHashes := rrSess.VerifiedFileHashes
+	if rrSess.PassBinding != nil && rrSess.PassBinding.FileHashesTracked {
+		expectedHashes = rrSess.PassBinding.FileHashes
+	}
+	deletedTracked := rrSess.VerifiedDeletedFilesTracked || (rrSess.PassBinding != nil && rrSess.PassBinding.DeletedFilesTracked)
+	expectedDeletedSlice := rrSess.VerifiedDeletedFiles
+	if rrSess.PassBinding != nil && rrSess.PassBinding.DeletedFilesTracked {
+		expectedDeletedSlice = rrSess.PassBinding.DeletedFiles
+	}
+
+	expectedDeleted := make(map[string]bool, len(expectedDeletedSlice))
+	for _, p := range expectedDeletedSlice {
+		if norm := normalizeRelSlash(p); norm != "" && norm != "." {
+			expectedDeleted[norm] = true
+		}
+	}
+	liveDeleted := make(map[string]bool, len(gc.DeletedFiles))
+	for _, p := range gc.DeletedFiles {
+		if norm := normalizeRelSlash(p); norm != "" && norm != "." {
+			liveDeleted[norm] = true
+		}
+	}
+	ignoredSet := make(map[string]bool, len(gc.IgnoredFileSHAs))
+	for p := range gc.IgnoredFileSHAs {
+		if norm := normalizeRelSlash(p); norm != "" && norm != "." {
+			ignoredSet[norm] = true
+		}
+	}
+
+	headMatches := expectedHead != "" && gc.HeadFullSHA == expectedHead
+	treeMatches := expectedTree != "" && gc.HeadTreeSHA == expectedTree
+
+	dirtyAndHashesMatch := fileHashMapsEqual(expectedHashes, gc.FileHashes)
+	if dirtyAndHashesMatch {
+		for _, df := range gc.DirtyFiles {
+			normDF := normalizeRelSlash(df)
+			if liveDeleted[normDF] {
+				continue
+			}
+			expVal, hasExp := lookupNormalizedFileHash(expectedHashes, normDF)
+			curOID, hasCur := lookupNormalizedFileHash(gc.FileHashes, normDF)
+			if !hasExp || !hasCur || expVal != curOID {
+				dirtyAndHashesMatch = false
+				break
+			}
+			if curSHA, ok := lookupNormalizedFileHash(gc.FileContentSHAs, normDF); ok {
+				if liveHash, hasLive := lookupNormalizedFileHash(liveSnap.fullFileHashes, normDF); !hasLive || !strings.EqualFold(curSHA, liveHash) {
+					dirtyAndHashesMatch = false
+					break
+				}
+			}
+		}
+	}
+	deletedMatches := len(liveDeleted) == 0 && len(expectedDeleted) == 0
+	if !deletedMatches {
+		deletedMatches = deletedTracked && stringBoolSetsEqual(expectedDeleted, liveDeleted)
+	}
+
+	return gitReReviewBinding{
+		available:       true,
+		headMatches:     headMatches,
+		treeMatches:     treeMatches,
+		fullMatch:       headMatches && treeMatches && gc.InventoryComplete && dirtyAndHashesMatch && deletedMatches,
+		deletedTracked:  deletedTracked,
+		gc:              gc,
+		expectedHashes:  expectedHashes,
+		expectedDeleted: expectedDeleted,
+		liveDeleted:     liveDeleted,
+		ignoredSet:      ignoredSet,
+	}
+}
+
+func (g gitReReviewBinding) coversAffectedLiveFile(normF, liveHash string) bool {
+	if !g.available || !g.headMatches || !g.treeMatches || g.ignoredSet[normF] {
+		return false
+	}
+	expVal, hasExp := lookupNormalizedFileHash(g.expectedHashes, normF)
+	curOID, hasCur := lookupNormalizedFileHash(g.gc.FileHashes, normF)
+	if !hasExp || !hasCur || expVal != curOID {
+		return false
+	}
+	if curSHA, ok := lookupNormalizedFileHash(g.gc.FileContentSHAs, normF); ok {
+		if !strings.EqualFold(curSHA, liveHash) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g gitReReviewBinding) coversDeletedAffectedFile(normF string, rrSess *persistence.Session) bool {
+	if !g.fullMatch || g.ignoredSet[normF] {
+		return false
+	}
+	if g.deletedTracked && g.expectedDeleted[normF] {
+		return true
+	}
+	return len(g.gc.DirtyFiles) == 0 && rrSess != nil && rrSess.AuditType == types.AuditCodeDelivery
+}
+
+func stringBoolSetsEqual(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
 func verifyReReviewSnapshotBinding(
 	ctx context.Context,
 	sb *sandbox.Sandbox,
@@ -1565,92 +2042,116 @@ func verifyReReviewSnapshotBinding(
 			if !strings.EqualFold(liveHash, evalHash) {
 				return fmt.Errorf("%w: re-review evaluated outdated file %q (rereview=%s, live=%s)", collab.ErrSnapshotMaterializationMismatch, rel, truncateHex(evalHash), truncateHex(liveHash))
 			}
-		} else if len(task.AffectedFiles) > 0 && slices.Contains(task.AffectedFiles, normalizeRelSlash(rel)) {
-			return fmt.Errorf("%w: re-review evaluated missing affected file %q", collab.ErrSnapshotMaterializationMismatch, rel)
+		} else if len(task.AffectedFiles) == 0 || slices.Contains(task.AffectedFiles, normalizeRelSlash(rel)) {
+			return fmt.Errorf("%w: re-review evaluated file %q which is missing from live workspace", collab.ErrSnapshotMaterializationMismatch, rel)
 		}
 	}
 
-	// 2. Positive binding on SHA-256 evaluated files (cited/artifact/stage1 hashes).
-	if len(evaluatedSHA256) > 0 {
-		if len(task.AffectedFiles) > 0 {
-			allAffectedBound := true
-			for _, f := range task.AffectedFiles {
-				liveHash, hasLive := liveSnap.fullFileHashes[f]
-				evalHash, hasEval := lookupNormalizedFileHash(evaluatedSHA256, f)
-				if !hasLive || !hasEval || !strings.EqualFold(liveHash, evalHash) {
-					allAffectedBound = false
+	gitState := inspectGitReReviewBinding(ctx, sb, rrSess, liveSnap)
+
+	// 2. Explicit AffectedFiles: EVERY affected file MUST be covered (matching live hash or verified deleted).
+	if len(task.AffectedFiles) > 0 {
+		var uncovered []string
+		for _, f := range task.AffectedFiles {
+			normF := normalizeRelSlash(f)
+			liveHash, hasLive := lookupNormalizedFileHash(liveSnap.fullFileHashes, normF)
+			if hasLive {
+				if evalHash, hasEval := lookupNormalizedFileHash(evaluatedSHA256, normF); hasEval && strings.EqualFold(liveHash, evalHash) {
+					continue
+				}
+				if gitState.coversAffectedLiveFile(normF, liveHash) {
+					continue
+				}
+				uncovered = append(uncovered, normF)
+				continue
+			}
+			// Affected file is absent/deleted in live workspace: require Git-tracked PassBinding proof.
+			if gitState.coversDeletedAffectedFile(normF, rrSess) {
+				continue
+			}
+			uncovered = append(uncovered, normF+" (deleted)")
+		}
+		if len(uncovered) > 0 {
+			return fmt.Errorf("%w: re-review audit %s does not cover affected files: %s",
+				collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, strings.Join(uncovered, ", "))
+		}
+		return nil
+	}
+
+	// 3. Unspecified AffectedFiles (F-005): NO single-file shortcut; cover exact baseline->live delta (or full live state on legacy task).
+	if len(task.BaselineFileHashes) == 0 {
+		// Legacy task without BaselineFileHashes (or empty baseline): require every live file covered in evaluatedSHA256
+		// OR full Git-tracked PassBinding covering live HEAD + Tree + dirty files + any ignored live files.
+		if len(liveSnap.fullFileHashes) > 0 {
+			allLiveCovered := true
+			for p, liveHash := range liveSnap.fullFileHashes {
+				if evalHash, ok := lookupNormalizedFileHash(evaluatedSHA256, p); !ok || !strings.EqualFold(liveHash, evalHash) {
+					allLiveCovered = false
 					break
 				}
 			}
-			if allAffectedBound {
+			if allLiveCovered {
 				return nil
 			}
-		} else {
-			// Without explicit AffectedFiles, require at least one evaluated file matching live workspace
-			// and zero mismatches checked in step (1).
-			for rel, evalHash := range evaluatedSHA256 {
-				if liveHash, ok := lookupNormalizedFileHash(liveSnap.fullFileHashes, rel); ok && strings.EqualFold(liveHash, evalHash) {
-					return nil
+		}
+		if gitState.fullMatch {
+			allIgnoredCovered := true
+			for p, liveHash := range liveSnap.fullFileHashes {
+				if gitState.ignoredSet[normalizeRelSlash(p)] {
+					if evalHash, ok := lookupNormalizedFileHash(evaluatedSHA256, p); !ok || !strings.EqualFold(liveHash, evalHash) {
+						allIgnoredCovered = false
+						break
+					}
 				}
 			}
-		}
-	}
-
-	// 3. Git-backed binding (code_delivery PassBinding / VerifiedFileHashesTracked + live TrustedGitContext).
-	if sb != nil && (rrSess.VerifiedFileHashesTracked || (rrSess.PassBinding != nil && rrSess.PassBinding.FileHashesTracked)) {
-		gc := sb.CollectTrustedGitContext(ctx, rrSess.Request.DiffBase, rrSess.DeliveryMode)
-		if gc.Available {
-			expectedHead := strings.TrimSpace(rrSess.VerifiedHeadSHA)
-			if rrSess.PassBinding != nil && strings.TrimSpace(rrSess.PassBinding.HeadSHA) != "" {
-				expectedHead = strings.TrimSpace(rrSess.PassBinding.HeadSHA)
-			}
-			expectedTree := strings.TrimSpace(rrSess.VerifiedTreeSHA)
-			if rrSess.PassBinding != nil && strings.TrimSpace(rrSess.PassBinding.TreeSHA) != "" {
-				expectedTree = strings.TrimSpace(rrSess.PassBinding.TreeSHA)
-			}
-			expectedHashes := rrSess.VerifiedFileHashes
-			if rrSess.PassBinding != nil && len(rrSess.PassBinding.FileHashes) > 0 {
-				expectedHashes = rrSess.PassBinding.FileHashes
-			}
-
-			headMatches := expectedHead != "" && gc.HeadFullSHA == expectedHead
-			treeMatches := expectedTree == "" || gc.HeadTreeSHA == expectedTree
-			if headMatches && treeMatches {
-				if len(task.AffectedFiles) > 0 {
-					allGitBound := true
-					for _, f := range task.AffectedFiles {
-						expVal, hasExp := expectedHashes[f]
-						curOID, hasCur := gc.FileHashes[f]
-						isDirty := slices.Contains(gc.DirtyFiles, f)
-						if isDirty {
-							if !hasExp || !hasCur || expVal != curOID {
-								return fmt.Errorf("%w: affected file %q has uncommitted changes diverging from re-review audit %s", collab.ErrSnapshotMaterializationMismatch, f, rrSess.AuditID)
-							}
-							if curSHA, ok := gc.FileContentSHAs[f]; ok {
-								if liveHash, hasLive := liveSnap.fullFileHashes[f]; !hasLive || !strings.EqualFold(curSHA, liveHash) {
-									return fmt.Errorf("%w: affected file %q live content diverged from re-review snapshot", collab.ErrSnapshotMaterializationMismatch, f)
-								}
-							}
-							continue
-						}
-						if hasExp && hasCur && expVal != curOID {
-							return fmt.Errorf("%w: affected file %q diverged from re-review audit %s", collab.ErrSnapshotMaterializationMismatch, f, rrSess.AuditID)
-						}
-						if !hasExp {
-							allGitBound = false
-						}
-					}
-					if allGitBound {
-						return nil
-					}
-				} else if len(gc.DirtyFiles) == 0 && fileHashMapsEqual(expectedHashes, gc.FileHashes) {
-					return nil
-				}
+			if allIgnoredCovered {
+				return nil
 			}
 		}
+		return fmt.Errorf("%w: re-review audit %s does not cover full live workspace snapshot %s for task without affected_files or baseline_file_hashes",
+			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, truncateHex(liveSnap.effectiveSHA))
 	}
 
-	return fmt.Errorf("%w: re-review audit %s is not cryptographically bound to current live workspace snapshot %s", collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, truncateHex(liveSnap.effectiveSHA))
+	var addedOrModified []string
+	for p, liveHash := range liveSnap.fullFileHashes {
+		baseHash, existed := lookupNormalizedFileHash(task.BaselineFileHashes, p)
+		if !existed || !strings.EqualFold(baseHash, liveHash) {
+			addedOrModified = append(addedOrModified, p)
+		}
+	}
+	var deleted []string
+	for p := range task.BaselineFileHashes {
+		if _, existsNow := lookupNormalizedFileHash(liveSnap.fullFileHashes, p); !existsNow {
+			deleted = append(deleted, p)
+		}
+	}
+	sort.Strings(addedOrModified)
+	sort.Strings(deleted)
+
+	if len(addedOrModified) == 0 && len(deleted) == 0 {
+		return fmt.Errorf("%w: no baseline-to-live file changes detected for task %s", collab.ErrSnapshotMaterializationMismatch, task.ID)
+	}
+	if len(deleted) > 0 && !gitState.fullMatch {
+		return fmt.Errorf("%w: re-review audit %s cannot prove deleted workspace files (%s) without Git-tracked PassBinding matching exact live HEAD/Tree/dirty state",
+			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, strings.Join(deleted, ", "))
+	}
+
+	var uncovered []string
+	for _, p := range addedOrModified {
+		liveHash := liveSnap.fullFileHashes[p]
+		if evalHash, hasEval := lookupNormalizedFileHash(evaluatedSHA256, p); hasEval && strings.EqualFold(liveHash, evalHash) {
+			continue
+		}
+		if gitState.fullMatch && !gitState.ignoredSet[normalizeRelSlash(p)] {
+			continue
+		}
+		uncovered = append(uncovered, p)
+	}
+	if len(uncovered) > 0 {
+		return fmt.Errorf("%w: re-review audit %s does not cover all changed files since baseline: %s",
+			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, strings.Join(uncovered, ", "))
+	}
+	return nil
 }
 
 func normalizeRelSlash(raw string) string {
@@ -1715,6 +2216,7 @@ func cloneImprovementTask(in types.ImprovementTask) types.ImprovementTask {
 	cp.DependsOnTaskIDs = slices.Clone(in.DependsOnTaskIDs)
 	cp.AffectedFiles = slices.Clone(in.AffectedFiles)
 	cp.VerifyCommandIDs = slices.Clone(in.VerifyCommandIDs)
+	cp.BaselineFileHashes = cloneStringMap(in.BaselineFileHashes)
 	cp.ImplementedFileHashes = cloneStringMap(in.ImplementedFileHashes)
 	if in.VerificationProofs != nil {
 		cp.VerificationProofs = make([]types.TaskVerificationProof, len(in.VerificationProofs))

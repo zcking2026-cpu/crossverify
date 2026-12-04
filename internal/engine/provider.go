@@ -47,6 +47,7 @@ type ProviderChatRequest struct {
 type ProviderChatResponse struct {
 	AssistantText   string
 	ToolCalls       []CanonicalToolCall
+	NativeThinking  *ProviderNativeBlocks
 	Usage           types.TokenUsage
 	RawFinishReason string
 }
@@ -227,6 +228,14 @@ func (bp *baseProvider) RecipientIdentity(model types.ModelConfig) types.Recipie
 		CanonicalModelID:   strings.TrimSpace(model.Model),
 		Dialect:            bp.resolveDialect(model),
 	}
+}
+
+func (bp *baseProvider) recipientIdentityForRequest(req ProviderChatRequest, dialect string) types.RecipientIdentity {
+	id := bp.RecipientIdentity(req.Model)
+	if d := strings.ToLower(strings.TrimSpace(dialect)); d != "" {
+		id.Dialect = d
+	}
+	return id
 }
 
 func (bp *baseProvider) doRequest(ctx context.Context, method, url string, rawBody []byte, headers map[string]string) ([]byte, error) {

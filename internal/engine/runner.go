@@ -620,6 +620,7 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			warnings = append(warnings, "warm-resume forced cold start: prior transcript invalid")
 			msgs = nil
 		} else {
+			priorMsgs = filterNativeThinkingForRecipient(priorMsgs, recipientID)
 			if !tuning.disablePriorCompactionForTest {
 				priorMsgs, _ = CompactCanonicalMessages(priorMsgs, softCap, hardCap)
 			}
@@ -770,6 +771,9 @@ func (m *MultiProviderEngine) runSingleCandidate(
 		}
 
 		budgetEnforced := req.CostLedger != nil && req.CostLedger.BudgetUSD() > 0
+		if budgetEnforced && (!hasPricing || (adapter.Type() != config.ProviderTypeOllama && !pricing.IsConfigured())) {
+			return failOutcome(fmt.Errorf("%w: model %q (%s) has no configured pricing under active cost budget", ErrUnknownModelPricing, req.Target.Alias, req.Target.Model))
+		}
 
 		scrubbedSys, _ := sandbox.RedactSecrets(req.SystemPrompt)
 		buildChatReq := func(enforced bool) ProviderChatRequest {
@@ -827,10 +831,14 @@ func (m *MultiProviderEngine) runSingleCandidate(
 				return BillableUpperBound{}, types.ModelPricing{}, bErr
 			}
 			chatReq = reReq
-			return b, pricing, nil
+			effPricing := pricing
+			if b.Pricing.IsConfigured() {
+				effPricing = b.Pricing
+			}
+			return b, effPricing, nil
 		}
 
-		bound, _, boundErr := reestimateBound(budgetEnforced)
+		bound, effPricing, boundErr := reestimateBound(budgetEnforced)
 		if boundErr != nil {
 			return failOutcome(boundErr)
 		}
@@ -852,7 +860,7 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			Breaker:             m.breakerFor(adapter),
 			Ledger:              req.CostLedger,
 			Bound:               bound,
-			Pricing:             pricing,
+			Pricing:             effPricing,
 			BudgetEnforced:      budgetEnforced,
 			ReestimateOnCeiling: func() (BillableUpperBound, types.ModelPricing, error) { return reestimateBound(true) },
 			MaxRetries:          tuning.maxHTTPRetries,
@@ -877,9 +885,10 @@ func (m *MultiProviderEngine) runSingleCandidate(
 		}
 
 		msgs = append(msgs, CanonicalMessage{
-			Role:      "assistant",
-			Content:   resp.AssistantText,
-			ToolCalls: invoked,
+			Role:           "assistant",
+			Content:        resp.AssistantText,
+			ToolCalls:      invoked,
+			NativeThinking: cloneProviderNativeBlocks(resp.NativeThinking),
 		})
 
 		if len(invoked) > 0 {

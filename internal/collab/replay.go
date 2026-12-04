@@ -6,9 +6,25 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"crossverify/internal/types"
 )
+
+func normalizeDigestTime(ts time.Time) time.Time {
+	if ts.IsZero() {
+		return time.Time{}
+	}
+	return ts.UTC().Round(0)
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
 
 // ReplayInput collects all persisted Phase 3–5 artifacts for deterministic verification replay.
 type ReplayInput struct {
@@ -109,24 +125,48 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		if evList[i].ID != evList[j].ID {
 			return evList[i].ID < evList[j].ID
 		}
-		return evList[i].SnapshotSHA < evList[j].SnapshotSHA
+		if evList[i].SnapshotSHA != evList[j].SnapshotSHA {
+			return evList[i].SnapshotSHA < evList[j].SnapshotSHA
+		}
+		if evList[i].Kind != evList[j].Kind {
+			return evList[i].Kind < evList[j].Kind
+		}
+		if evList[i].Path != evList[j].Path {
+			return evList[i].Path < evList[j].Path
+		}
+		return evList[i].CommandID < evList[j].CommandID
 	})
 
 	type replayEvidenceDigest struct {
 		ID             string             `json:"id"`
 		Kind           types.EvidenceKind `json:"kind"`
+		Path           string             `json:"path,omitempty"`
+		StartLine      int                `json:"start_line,omitempty"`
+		EndLine        int                `json:"end_line,omitempty"`
 		SnapshotSHA    string             `json:"snapshot_sha,omitempty"`
 		ContentSHA256  string             `json:"content_sha256,omitempty"`
+		CommandID      string             `json:"command_id,omitempty"`
+		Command        []string           `json:"command,omitempty"`
+		ExitCode       *int               `json:"exit_code,omitempty"`
 		OutputDigest   string             `json:"output_digest,omitempty"`
+		Summary        string             `json:"summary,omitempty"`
 		ServerObserved bool               `json:"server_observed"`
 		ClaimVerified  bool               `json:"claim_verified,omitempty"`
 		ProofSource    string             `json:"proof_source,omitempty"`
+		CheckSummary   string             `json:"check_summary,omitempty"`
+		CreatedBy      string             `json:"created_by,omitempty"`
 		FindingIDs     []string           `json:"finding_ids,omitempty"`
 	}
 	evidenceSnapshots := make([]replayEvidenceDigest, 0, len(evList))
 	for _, ev := range evList {
 		if id := strings.TrimSpace(ev.ID); id != "" {
-			if prev, dup := evByID[id]; dup && (prev.ServerObserved != ev.ServerObserved || prev.ClaimVerified != ev.ClaimVerified || prev.ProofSource != ev.ProofSource) {
+			if prev, dup := evByID[id]; dup && (prev.ServerObserved != ev.ServerObserved ||
+				prev.ClaimVerified != ev.ClaimVerified ||
+				prev.ProofSource != ev.ProofSource ||
+				prev.SnapshotSHA != ev.SnapshotSHA ||
+				prev.Kind != ev.Kind ||
+				prev.Path != ev.Path ||
+				prev.CommandID != ev.CommandID) {
 				mismatches = append(mismatches, fmt.Sprintf("duplicate evidence id %q has conflicting provenance flags", id))
 			}
 			evByID[id] = ev
@@ -134,12 +174,21 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		evidenceSnapshots = append(evidenceSnapshots, replayEvidenceDigest{
 			ID:             ev.ID,
 			Kind:           ev.Kind,
+			Path:           ev.Path,
+			StartLine:      ev.StartLine,
+			EndLine:        ev.EndLine,
 			SnapshotSHA:    ev.SnapshotSHA,
 			ContentSHA256:  ev.ContentSHA256,
+			CommandID:      ev.CommandID,
+			Command:        slices.Clone(ev.Command),
+			ExitCode:       cloneIntPtr(ev.ExitCode),
 			OutputDigest:   ev.OutputDigest,
+			Summary:        ev.Summary,
 			ServerObserved: ev.ServerObserved,
 			ClaimVerified:  ev.ClaimVerified,
 			ProofSource:    ev.ProofSource,
+			CheckSummary:   ev.CheckSummary,
+			CreatedBy:      ev.CreatedBy,
 			FindingIDs:     sortedStringsCopy(ev.FindingIDs),
 		})
 	}
@@ -154,8 +203,14 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 	type replayFindingDigest struct {
 		Key                   string                        `json:"key"`
 		FindingID             string                        `json:"finding_id"`
+		RawID                 string                        `json:"raw_id,omitempty"`
+		ClaimLocation         string                        `json:"claim_location,omitempty"`
 		Summary               string                        `json:"summary,omitempty"`
 		ClaimEvidence         string                        `json:"claim_evidence,omitempty"`
+		ExpectedBehavior      string                        `json:"expected_behavior,omitempty"`
+		ActualBehavior        string                        `json:"actual_behavior,omitempty"`
+		RootCause             string                        `json:"root_cause,omitempty"`
+		UserImpact            string                        `json:"user_impact,omitempty"`
 		VerificationCheck     *types.FindingValidationCheck `json:"verification_check,omitempty"`
 		ValidationState       types.ValidationState         `json:"validation_state"`
 		ValidationSnapshotSHA string                        `json:"validation_snapshot_sha,omitempty"`
@@ -172,10 +227,19 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 				detail := "proof_source=finding_check required"
 				if enr.VerificationCheck == nil {
 					detail = "immutable verification_check missing; " + detail
-				} else if verr := ValidateCheckBoundToFinding(*enr.VerificationCheck, enr, nil); verr != nil && strings.TrimSpace(enr.VerificationCheck.CommandID) == "" {
-					detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
+				} else if strings.TrimSpace(enr.ValidationSnapshotSHA) == "" {
+					detail = "validation_snapshot_sha missing; " + detail
 				} else if verr := ValidateClaimSpecificCheck(*enr.VerificationCheck); verr != nil {
 					detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
+				} else if enr.VerificationCheck.ExpectedSubstring != "" || enr.VerificationCheck.ForbiddenSubstring != "" {
+					contentChk := types.FindingValidationCheck{
+						FindingID:          enr.VerificationCheck.FindingID,
+						ExpectedSubstring:  enr.VerificationCheck.ExpectedSubstring,
+						ForbiddenSubstring: enr.VerificationCheck.ForbiddenSubstring,
+					}
+					if verr := ValidateCheckBoundToFinding(contentChk, enr, nil); verr != nil {
+						detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
+					}
 				}
 				mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state CONFIRMED without server-observed evidence (claim_verified=true required; %s)", fid, detail))
 			} else {
@@ -185,8 +249,14 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		findingSnapshots = append(findingSnapshots, replayFindingDigest{
 			Key:                   fid,
 			FindingID:             enr.FindingID,
+			RawID:                 enr.Lineage.RawID,
+			ClaimLocation:         enr.Lineage.ClaimLocation,
 			Summary:               enr.Summary,
 			ClaimEvidence:         enr.ClaimEvidence,
+			ExpectedBehavior:      enr.ExpectedBehavior,
+			ActualBehavior:        enr.ActualBehavior,
+			RootCause:             enr.RootCause,
+			UserImpact:            enr.UserImpact,
 			VerificationCheck:     cloneFindingValidationCheck(enr.VerificationCheck),
 			ValidationState:       enr.ValidationState,
 			ValidationSnapshotSHA: enr.ValidationSnapshotSHA,
@@ -200,16 +270,48 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		return threads[i].ID < threads[j].ID
 	})
 
+	type replayThreadMessageDigest struct {
+		ID                string                 `json:"id"`
+		Sequence          int                    `json:"sequence"`
+		Round             int                    `json:"round"`
+		Author            string                 `json:"author"`
+		AuthorType        string                 `json:"author_type,omitempty"`
+		RoleID            string                 `json:"role_id,omitempty"`
+		Stance            types.DiscussionStance `json:"stance"`
+		Content           string                 `json:"content"`
+		EvidenceRefs      []string               `json:"evidence_refs,omitempty"`
+		ProposalIDs       []string               `json:"proposal_ids,omitempty"`
+		ConclusionChanged bool                   `json:"conclusion_changed,omitempty"`
+		Interrupted       bool                   `json:"interrupted,omitempty"`
+		CreatedAt         time.Time              `json:"created_at,omitempty"`
+	}
+	type replayThreadSummaryDigest struct {
+		OriginalClaim        string    `json:"original_claim"`
+		CompetingProposals   []string  `json:"competing_proposals,omitempty"`
+		KeyCounterarguments  []string  `json:"key_counterarguments,omitempty"`
+		VerifiedEvidenceRefs []string  `json:"verified_evidence_refs,omitempty"`
+		UnresolvedQuestions  []string  `json:"unresolved_questions,omitempty"`
+		GeneratedAt          time.Time `json:"generated_at,omitempty"`
+	}
 	type replayThreadDigest struct {
-		ID                   string             `json:"id"`
-		Status               types.ThreadStatus `json:"status"`
-		CurrentRound         int                `json:"current_round"`
-		MessageCount         int                `json:"message_count"`
-		VerifiedEvidenceRefs []string           `json:"verified_evidence_refs,omitempty"`
+		ID                   string                      `json:"id"`
+		Topic                string                      `json:"topic,omitempty"`
+		FindingIDs           []string                    `json:"finding_ids,omitempty"`
+		Participants         []string                    `json:"participants,omitempty"`
+		Status               types.ThreadStatus          `json:"status"`
+		CurrentRound         int                         `json:"current_round"`
+		MaxRounds            int                         `json:"max_rounds,omitempty"`
+		StagnantTurns        int                         `json:"stagnant_turns,omitempty"`
+		UnresolvedReason     string                      `json:"unresolved_reason,omitempty"`
+		MessageCount         int                         `json:"message_count"`
+		Messages             []replayThreadMessageDigest `json:"messages,omitempty"`
+		Summary              *replayThreadSummaryDigest  `json:"summary,omitempty"`
+		VerifiedEvidenceRefs []string                    `json:"verified_evidence_refs,omitempty"`
 	}
 	threadSnapshots := make([]replayThreadDigest, 0, len(threads))
 	for _, th := range threads {
 		var verifiedRefs []string
+		var summaryDigest *replayThreadSummaryDigest
 		if th.Summary != nil {
 			verifiedRefs = sortedStringsCopy(th.Summary.VerifiedEvidenceRefs)
 			for _, refID := range verifiedRefs {
@@ -223,12 +325,49 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 					mismatches = append(mismatches, fmt.Sprintf("thread %s summary references non-server-observed evidence %q in verified_evidence_refs", th.ID, refID))
 				}
 			}
+			summaryDigest = &replayThreadSummaryDigest{
+				OriginalClaim:        th.Summary.OriginalClaim,
+				CompetingProposals:   slices.Clone(th.Summary.CompetingProposals),
+				KeyCounterarguments:  slices.Clone(th.Summary.KeyCounterarguments),
+				VerifiedEvidenceRefs: verifiedRefs,
+				UnresolvedQuestions:  slices.Clone(th.Summary.UnresolvedQuestions),
+				GeneratedAt:          normalizeDigestTime(th.Summary.GeneratedAt),
+			}
+		}
+		var msgDigests []replayThreadMessageDigest
+		if len(th.Messages) > 0 {
+			msgDigests = make([]replayThreadMessageDigest, 0, len(th.Messages))
+			for _, msg := range th.Messages {
+				msgDigests = append(msgDigests, replayThreadMessageDigest{
+					ID:                msg.ID,
+					Sequence:          msg.Sequence,
+					Round:             msg.Round,
+					Author:            msg.Author,
+					AuthorType:        msg.AuthorType,
+					RoleID:            msg.RoleID,
+					Stance:            msg.Stance,
+					Content:           msg.Content,
+					EvidenceRefs:      sortedStringsCopy(msg.EvidenceRefs),
+					ProposalIDs:       sortedStringsCopy(msg.ProposalIDs),
+					ConclusionChanged: msg.ConclusionChanged,
+					Interrupted:       msg.Interrupted,
+					CreatedAt:         normalizeDigestTime(msg.CreatedAt),
+				})
+			}
 		}
 		threadSnapshots = append(threadSnapshots, replayThreadDigest{
 			ID:                   th.ID,
+			Topic:                th.Topic,
+			FindingIDs:           sortedStringsCopy(th.FindingIDs),
+			Participants:         sortedStringsCopy(th.Participants),
 			Status:               th.Status,
 			CurrentRound:         th.CurrentRound,
+			MaxRounds:            th.MaxRounds,
+			StagnantTurns:        th.StagnantTurns,
+			UnresolvedReason:     th.UnresolvedReason,
 			MessageCount:         len(th.Messages),
+			Messages:             msgDigests,
+			Summary:              summaryDigest,
 			VerifiedEvidenceRefs: verifiedRefs,
 		})
 	}

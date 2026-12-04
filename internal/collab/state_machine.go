@@ -3,6 +3,7 @@ package collab
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -150,6 +151,55 @@ func DeriveInitialState(status types.JobStatus, verdict types.Verdict, openFindi
 	}
 }
 
+func stripDoubleQuotedSegments(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+var checkSummaryFailRe = regexp.MustCompile(
+	`(?:^|[^a-z0-9_])(?:failed|fail:|mismatch|not found|did not pass|rejected|ad-hoc|ad_hoc|skipped|timeout|timed out|unavailable|error:)(?:$|[^a-z0-9_])`,
+)
+
+func checkSummaryAttestsPass(summary string) bool {
+	trimmed := strings.TrimSpace(summary)
+	if trimmed == "" {
+		return false
+	}
+	unquoted := strings.ToLower(stripDoubleQuotedSegments(trimmed))
+	if strings.HasPrefix(unquoted, "command ") {
+		rest := strings.TrimLeft(unquoted[len("command "):], " \t")
+		if sp := strings.IndexAny(rest, " \t("); sp >= 0 {
+			unquoted = "command " + rest[sp:]
+		}
+	}
+	return !checkSummaryFailRe.MatchString(unquoted)
+}
+
 func hasLinkedServerEvidence(
 	findingID string,
 	enrichments map[string]types.FindingEnrichment,
@@ -163,11 +213,6 @@ func hasLinkedServerEvidence(
 	if !ok {
 		return false
 	}
-	if requireClaimVerified {
-		if enr.VerificationCheck == nil || ValidateClaimSpecificCheck(*enr.VerificationCheck) != nil {
-			return false
-		}
-	}
 
 	refIDs := make(map[string]struct{}, len(enr.EvidenceRefs))
 	for _, id := range enr.EvidenceRefs {
@@ -176,36 +221,108 @@ func hasLinkedServerEvidence(
 		}
 	}
 
-	for _, ev := range evidence {
-		if !ev.ServerObserved {
-			continue
-		}
-		linked := slices.Contains(ev.FindingIDs, findingID)
-		if !linked {
-			if id := strings.TrimSpace(ev.ID); id != "" {
-				_, linked = refIDs[id]
+	if !requireClaimVerified {
+		for _, ev := range evidence {
+			if !ev.ServerObserved {
+				continue
+			}
+			linked := slices.Contains(ev.FindingIDs, findingID)
+			if !linked {
+				if id := strings.TrimSpace(ev.ID); id != "" {
+					_, linked = refIDs[id]
+				}
+			}
+			if linked {
+				return true
 			}
 		}
-		if !linked {
+		return false
+	}
+
+	if enr.VerificationCheck == nil {
+		return false
+	}
+	chk := *enr.VerificationCheck
+	if ValidateClaimSpecificCheck(chk) != nil {
+		return false
+	}
+	wantSnapshotSHA := strings.TrimSpace(enr.ValidationSnapshotSHA)
+	if wantSnapshotSHA == "" || len(refIDs) == 0 {
+		return false
+	}
+
+	needContent := chk.ExpectedSubstring != "" || chk.ForbiddenSubstring != ""
+	wantCmdID := strings.TrimSpace(chk.CommandID)
+	needCmd := wantCmdID != ""
+	if !needContent && !needCmd {
+		return false
+	}
+
+	parsedLoc := parseFindingLocation(enr.Lineage.ClaimLocation)
+	contentChk := types.FindingValidationCheck{
+		FindingID:          chk.FindingID,
+		ExpectedSubstring:  chk.ExpectedSubstring,
+		ForbiddenSubstring: chk.ForbiddenSubstring,
+	}
+
+	hasContentProof := !needContent
+	hasCmdProof := !needCmd
+
+	for _, ev := range evidence {
+		if !ev.ServerObserved || !ev.ClaimVerified || ev.ProofSource != "finding_check" {
 			continue
 		}
-		if !requireClaimVerified {
-			return true
-		}
-		if !ev.ClaimVerified || ev.ProofSource != "finding_check" {
+		evID := strings.TrimSpace(ev.ID)
+		if evID == "" {
 			continue
 		}
-		// Enforce claim-grounding and command specificity identically in replay/qualification.
-		// If VerificationCheck specifies a CommandID, only a command evidence ref carrying ev.Command
-		// (or an exact non-command check on file_span) satisfies ValidateCheckBoundToFinding.
-		if strings.TrimSpace(enr.VerificationCheck.CommandID) != "" && ev.Kind != types.EvidenceVerifyCommand {
+		if _, inEnrRefs := refIDs[evID]; !inEnrRefs {
 			continue
 		}
-		if ValidateCheckBoundToFinding(*enr.VerificationCheck, enr, ev.Command) == nil {
+		if !slices.Contains(ev.FindingIDs, findingID) {
+			continue
+		}
+		if strings.TrimSpace(ev.SnapshotSHA) != wantSnapshotSHA {
+			continue
+		}
+		if !checkSummaryAttestsPass(ev.CheckSummary) {
+			continue
+		}
+
+		if needContent && !hasContentProof && ev.Kind == types.EvidenceFileSpan {
+			evPath := normalizeEvidencePath(ev.Path)
+			if evPath != "" && strings.TrimSpace(ev.ContentSHA256) != "" && ev.StartLine > 0 && ev.EndLine >= ev.StartLine {
+				locMatch := true
+				if !parsedLoc.isInline {
+					if !parsedLoc.valid || evPath != parsedLoc.path {
+						locMatch = false
+					} else if parsedLoc.startLine > 0 && (ev.StartLine > parsedLoc.startLine || ev.EndLine < parsedLoc.endLine) {
+						locMatch = false
+					}
+				}
+				if locMatch && ValidateCheckBoundToFinding(contentChk, enr, nil) == nil {
+					hasContentProof = true
+				}
+			}
+		}
+
+		if needCmd && !hasCmdProof && ev.Kind == types.EvidenceVerifyCommand {
+			if strings.TrimSpace(ev.CommandID) == wantCmdID &&
+				len(ev.Command) > 0 && strings.TrimSpace(ev.Command[0]) != "" &&
+				ev.ExitCode != nil &&
+				strings.TrimSpace(ev.OutputDigest) != "" &&
+				(chk.ExpectedExitCode == nil || *ev.ExitCode == *chk.ExpectedExitCode) &&
+				(!chk.ExpectNonZeroExit || *ev.ExitCode != 0) &&
+				ValidateCheckBoundToFinding(chk, enr, ev.Command) == nil {
+				hasCmdProof = true
+			}
+		}
+
+		if hasContentProof && hasCmdProof {
 			return true
 		}
 	}
-	return false
+	return hasContentProof && hasCmdProof
 }
 
 // HasClaimVerifiedEvidence reports whether findingID holds a valid immutable finding-owned

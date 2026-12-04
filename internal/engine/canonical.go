@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -25,14 +26,23 @@ type CanonicalToolCall struct {
 	Arguments string `json:"arguments"`
 }
 
+// ProviderNativeBlocks preserves ordered raw provider-native assistant content blocks
+// (such as Anthropic signed "thinking" and "redacted_thinking" blocks) bound to the exact
+// RecipientIdentity that produced them so they are replayed verbatim ONLY to that recipient.
+type ProviderNativeBlocks struct {
+	Recipient types.RecipientIdentity `json:"recipient"`
+	Blocks    []json.RawMessage       `json:"blocks"`
+}
+
 // CanonicalMessage is CrossVerify's provider-neutral conversation IR stored across rounds.
 type CanonicalMessage struct {
-	Role       string              `json:"role"` // "system" | "user" | "assistant" | "tool"
-	Content    string              `json:"content,omitempty"`
-	ToolCalls  []CanonicalToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string              `json:"tool_call_id,omitempty"`
-	ToolName   string              `json:"tool_name,omitempty"`
-	CacheHint  bool                `json:"cache_hint,omitempty"`
+	Role           string                `json:"role"` // "system" | "user" | "assistant" | "tool"
+	Content        string                `json:"content,omitempty"`
+	ToolCalls      []CanonicalToolCall   `json:"tool_calls,omitempty"`
+	ToolCallID     string                `json:"tool_call_id,omitempty"`
+	ToolName       string                `json:"tool_name,omitempty"`
+	CacheHint      bool                  `json:"cache_hint,omitempty"`
+	NativeThinking *ProviderNativeBlocks `json:"native_thinking,omitempty"`
 }
 
 // ToolDef is the provider-agnostic JSON-Schema tool specification exposed to reviewer models.
@@ -191,6 +201,69 @@ func compactPriorAssistantText(text string) string {
 	return trimUTF8(text, 2048) + fmt.Sprintf("\n...[prior assistant text compacted from %d bytes]", len(text))
 }
 
+func isValidAnthropicThinkingBlockMap(block map[string]any) bool {
+	if block == nil {
+		return false
+	}
+	bt, _ := block["type"].(string)
+	switch bt {
+	case "thinking":
+		if _, ok := block["thinking"].(string); !ok {
+			return false
+		}
+		sig, ok := block["signature"].(string)
+		return ok && strings.TrimSpace(sig) != ""
+	case "redacted_thinking":
+		data, ok := block["data"].(string)
+		return ok && strings.TrimSpace(data) != ""
+	default:
+		return false
+	}
+}
+
+func isValidAnthropicThinkingBlock(raw json.RawMessage) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	var block map[string]any
+	if err := json.Unmarshal(raw, &block); err != nil {
+		return false
+	}
+	return isValidAnthropicThinkingBlockMap(block)
+}
+
+func cloneProviderNativeBlocks(nb *ProviderNativeBlocks) *ProviderNativeBlocks {
+	if nb == nil {
+		return nil
+	}
+	cp := &ProviderNativeBlocks{
+		Recipient: nb.Recipient,
+	}
+	if len(nb.Blocks) > 0 {
+		cp.Blocks = make([]json.RawMessage, len(nb.Blocks))
+		for i, blk := range nb.Blocks {
+			if len(blk) > 0 {
+				raw := make(json.RawMessage, len(blk))
+				copy(raw, blk)
+				cp.Blocks[i] = raw
+			}
+		}
+	}
+	return cp
+}
+
+func filterNativeThinkingForRecipient(msgs []CanonicalMessage, recipient types.RecipientIdentity) []CanonicalMessage {
+	for i := range msgs {
+		if msgs[i].NativeThinking == nil {
+			continue
+		}
+		if !recipient.IsComplete() || !msgs[i].NativeThinking.Recipient.Equals(recipient) {
+			msgs[i].NativeThinking = nil
+		}
+	}
+	return msgs
+}
+
 func cloneCanonicalMessages(msgs []CanonicalMessage) []CanonicalMessage {
 	if msgs == nil {
 		return nil
@@ -201,6 +274,9 @@ func cloneCanonicalMessages(msgs []CanonicalMessage) []CanonicalMessage {
 		if len(m.ToolCalls) > 0 {
 			cp.ToolCalls = make([]CanonicalToolCall, len(m.ToolCalls))
 			copy(cp.ToolCalls, m.ToolCalls)
+		}
+		if m.NativeThinking != nil {
+			cp.NativeThinking = cloneProviderNativeBlocks(m.NativeThinking)
 		}
 		out[i] = cp
 	}
@@ -224,16 +300,26 @@ func ValidateCanonicalTranscript(msgs []CanonicalMessage) bool {
 	for i, m := range msgs {
 		switch m.Role {
 		case "system":
-			if len(pendingTools) > 0 || i > 0 || len(m.ToolCalls) > 0 || m.ToolCallID != "" || m.ToolName != "" {
+			if len(pendingTools) > 0 || i > 0 || len(m.ToolCalls) > 0 || m.ToolCallID != "" || m.ToolName != "" || m.NativeThinking != nil {
 				return false
 			}
 		case "user":
-			if len(pendingTools) > 0 || len(m.ToolCalls) > 0 || m.ToolCallID != "" || m.ToolName != "" {
+			if len(pendingTools) > 0 || len(m.ToolCalls) > 0 || m.ToolCallID != "" || m.ToolName != "" || m.NativeThinking != nil {
 				return false
 			}
 		case "assistant":
 			if len(pendingTools) > 0 || m.ToolCallID != "" || m.ToolName != "" {
 				return false
+			}
+			if m.NativeThinking != nil {
+				if !m.NativeThinking.Recipient.IsComplete() || len(m.NativeThinking.Blocks) == 0 {
+					return false
+				}
+				for _, blk := range m.NativeThinking.Blocks {
+					if !isValidAnthropicThinkingBlock(blk) {
+						return false
+					}
+				}
 			}
 			for _, tc := range m.ToolCalls {
 				if strings.TrimSpace(tc.ID) == "" || pendingTools[tc.ID] {
@@ -242,7 +328,7 @@ func ValidateCanonicalTranscript(msgs []CanonicalMessage) bool {
 				pendingTools[tc.ID] = true
 			}
 		case "tool":
-			if len(m.ToolCalls) > 0 || strings.TrimSpace(m.ToolCallID) == "" || !pendingTools[m.ToolCallID] {
+			if len(m.ToolCalls) > 0 || strings.TrimSpace(m.ToolCallID) == "" || !pendingTools[m.ToolCallID] || m.NativeThinking != nil {
 				return false
 			}
 			delete(pendingTools, m.ToolCallID)

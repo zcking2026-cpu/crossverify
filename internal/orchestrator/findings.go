@@ -459,19 +459,12 @@ func (fc *findingsCoordinator) validateFindingsInner(
 					prevState := st.Enrichments[cid].ValidationState
 					newState := updatedEnr.ValidationState
 					if reviewerAlias := strings.TrimSpace(updatedEnr.Lineage.ReviewerAlias); reviewerAlias != "" && prevState != newState {
-						var confDelta, fpDelta int
-						switch newState {
-						case types.ValidationConfirmed:
-							confDelta++
-							if prevState == types.ValidationRejected {
-								fpDelta--
-							}
-						case types.ValidationRejected:
-							fpDelta++
-							if prevState == types.ValidationConfirmed {
-								confDelta--
-							}
-						}
+						prevConf := boolToInt(prevState == types.ValidationConfirmed)
+						newConf := boolToInt(newState == types.ValidationConfirmed)
+						prevFP := boolToInt(prevState == types.ValidationRejected)
+						newFP := boolToInt(newState == types.ValidationRejected)
+						confDelta := newConf - prevConf
+						fpDelta := newFP - prevFP
 						if confDelta != 0 || fpDelta != 0 {
 							if profileChanges == nil {
 								profileChanges = map[string]*validationProfileChange{}
@@ -723,4 +716,11 @@ func computeFindingsRequestFingerprint(req transport.FindingsRequest) string {
 	}
 	raw, _ := json.Marshal(canonical)
 	return types.SHA256Hex(raw)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

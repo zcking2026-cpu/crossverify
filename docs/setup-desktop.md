@@ -344,7 +344,7 @@ projects:
       allowed_hosts: ["api.anthropic.com", "api.openai.com", "127.0.0.1:3425"]
 ```
 
-- **Audit Cost Budgets (`cost_budget_usd`):** Pass `cost_budget_usd` on `verify_start` / `verify_reverify` / `verify_baseline` (or `--cost-budget` on `crossverify audit` / `reverify`) to enforce audit-wide pre-send cost admission across all reviewers, retries, and collaboration turns. Non-Ollama models require configured pricing (or `fallback_pricing_per_1m`), and configurable gateways (`magpie`) require `billing_overhead_multiplier >= 1.0` or `supports_preflight_count: true` when budgeted.
+- **Audit Cost Budgets (`cost_budget_usd`):** Pass `cost_budget_usd` on `verify_start` / `verify_reverify` / `verify_baseline` (or `--cost-budget` on `crossverify audit` / `reverify`) to enforce audit-wide pre-send cost admission across all reviewers, retries, and collaboration turns. Non-Ollama models require configured pricing (or `fallback_pricing_per_1m`), and configurable gateways (`magpie`) strictly require a finite `billing_overhead_multiplier >= 1.0` when budgeted until real provider-backed preflight token counting is implemented (`supports_preflight_count` does not bypass this overhead requirement).
 - **10 Logical Reviewer Roles:** Decoupled from physical models (`architecture_reviewer`, `security_reviewer`, `correctness_reviewer`, `functional_completeness_reviewer`, `reliability_reviewer`, `performance_reviewer`, `testing_reviewer`, `ux_workflow_reviewer`, `maintainability_reviewer`, `adversarial_challenger`). Pass explicit `roles` on `verify_start` (or `--roles` on `crossverify audit`) or let CrossVerify assign roles adaptively from `audit_type`, changed paths, and `objective`.
 
 Verify connectivity, circuit-breaker state, and model names:

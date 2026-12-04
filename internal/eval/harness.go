@@ -706,10 +706,14 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 		}
 	}
 
-	// Execute fresh independent PASS re-review bound to the fixed workspace bytes.
+	// Execute fresh independent PASS re-review bound to the fixed workspace bytes and task scope/criteria.
+	reRevPlan := fmt.Sprintf("Verify improvement tasks:\n- %s: %s (findings: %s)\n- %s: %s (findings: %s)\n",
+		tDefResp.Task.ID, tDefResp.Task.Title, strings.Join(defectFindingIDs, ", "),
+		tGapResp.Task.ID, tGapResp.Task.Title, strings.Join(gapFindingIDs, ", "))
 	reRevResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath:  wsDir,
-		Objective:      "Independent re-review of fixed workspace for " + fix.Archetype,
+		Objective:      fmt.Sprintf("Independent re-review of fixed workspace for %s covering tasks %s and %s", fix.Archetype, tDefResp.Task.ID, tGapResp.Task.ID),
+		PlanText:       reRevPlan,
 		AuditType:      types.AuditCodeDelivery,
 		DeliveryMode:   types.DeliveryPreCommit,
 		ArtifactPaths:  remediatedPaths,
@@ -1363,6 +1367,13 @@ func (e *replayEngine) runReReviewPassRound(ctx context.Context, req engine.Roun
 	}
 
 	var s1 []types.Stage1Check
+	for _, taskID := range extractPromptTaskIDs(req.UserPrompt) {
+		s1 = append(s1, types.Stage1Check{
+			Requirement: fmt.Sprintf("Accept improvement task %s remediation and passing tests in %s", taskID, e.fix.Archetype),
+			Status:      "IMPLEMENTED",
+			Evidence:    allFiles[0] + ":1",
+		})
+	}
 	for _, rel := range allFiles {
 		s1 = append(s1, types.Stage1Check{
 			Requirement: "Verify remediated code and regression test in " + rel,
@@ -1382,6 +1393,20 @@ func (e *replayEngine) runReReviewPassRound(ctx context.Context, req engine.Roun
 		},
 	}
 	return validateAndBuildRoundOutcome(req, res, ev, execCmds, tel)
+}
+
+func extractPromptTaskIDs(prompt string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, tok := range strings.FieldsFunc(prompt, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-')
+	}) {
+		if strings.HasPrefix(tok, "tsk_") && len(tok) > len("tsk_") && !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	return out
 }
 
 func validateAndBuildRoundOutcome(

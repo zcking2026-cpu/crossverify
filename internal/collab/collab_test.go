@@ -620,11 +620,19 @@ func TestEvaluateStalledOutcomeAndQualifyingServerEvidence(t *testing.T) {
 
 	validCheck := &types.FindingValidationCheck{FindingID: idConfirmed, ExpectedSubstring: "token != \"\""}
 	enrichments := map[string]types.FindingEnrichment{
-		idConfirmed: {FindingID: idConfirmed, Summary: "Auth check only verifies token != \"\"", ValidationState: types.ValidationConfirmed, VerificationCheck: validCheck, EvidenceRefs: []string{"ev_srv"}},
-		idPending:   {FindingID: idPending, ValidationState: types.ValidationPending, EvidenceRefs: []string{"ev_srv"}},
-		idUnknown:   {FindingID: idUnknown, ValidationState: types.ValidationUnknown, EvidenceRefs: []string{"ev_srv"}},
-		idRejected:  {FindingID: idRejected, ValidationState: types.ValidationRejected},
-		idPartial:   {FindingID: idPartial, ValidationState: types.ValidationPartiallyConfirmed, EvidenceRefs: []string{"ev_client"}},
+		idConfirmed: {
+			FindingID:             idConfirmed,
+			Lineage:               types.FindingLineage{CanonicalID: idConfirmed, RawID: "F-001", ClaimLocation: "pkg/auth.go:10-15"},
+			Summary:               "Auth check only verifies token != \"\"",
+			ValidationState:       types.ValidationConfirmed,
+			ValidationSnapshotSHA: "snap_stalled_1",
+			VerificationCheck:     validCheck,
+			EvidenceRefs:          []string{"ev_srv"},
+		},
+		idPending:  {FindingID: idPending, ValidationState: types.ValidationPending, EvidenceRefs: []string{"ev_srv"}},
+		idUnknown:  {FindingID: idUnknown, ValidationState: types.ValidationUnknown, EvidenceRefs: []string{"ev_srv"}},
+		idRejected: {FindingID: idRejected, ValidationState: types.ValidationRejected},
+		idPartial:  {FindingID: idPartial, ValidationState: types.ValidationPartiallyConfirmed, EvidenceRefs: []string{"ev_client"}},
 	}
 
 	clientOnlyEv := []types.EvidenceReference{
@@ -639,16 +647,62 @@ func TestEvaluateStalledOutcomeAndQualifyingServerEvidence(t *testing.T) {
 	}
 
 	serverEv := []types.EvidenceReference{
-		{ID: "ev_srv", ServerObserved: true, ClaimVerified: true, ProofSource: "finding_check"},
-		{ID: "ev_srv_unverified", ServerObserved: true, ClaimVerified: false, ProofSource: "file_span"},
-		{ID: "ev_srv_probe", ServerObserved: true, ClaimVerified: true, ProofSource: "ad_hoc_probe"},
+		{
+			ID:             "ev_srv",
+			Kind:           types.EvidenceFileSpan,
+			FindingIDs:     []string{idConfirmed},
+			Path:           "pkg/auth.go",
+			StartLine:      10,
+			EndLine:        15,
+			ContentSHA256:  "sha_auth_1",
+			SnapshotSHA:    "snap_stalled_1",
+			ServerObserved: true,
+			ClaimVerified:  true,
+			ProofSource:    "finding_check",
+			CheckSummary:   `matched "token != \"\""`,
+		},
+		{
+			ID:             "ev_srv_unverified",
+			Kind:           types.EvidenceFileSpan,
+			FindingIDs:     []string{idConfirmed},
+			Path:           "pkg/auth.go",
+			StartLine:      10,
+			EndLine:        15,
+			ContentSHA256:  "sha_auth_1",
+			SnapshotSHA:    "snap_stalled_1",
+			ServerObserved: true,
+			ClaimVerified:  false,
+			ProofSource:    "file_span",
+		},
+		{
+			ID:             "ev_srv_probe",
+			Kind:           types.EvidenceFileSpan,
+			FindingIDs:     []string{idConfirmed},
+			Path:           "pkg/auth.go",
+			StartLine:      10,
+			EndLine:        15,
+			ContentSHA256:  "sha_auth_1",
+			SnapshotSHA:    "snap_stalled_1",
+			ServerObserved: true,
+			ClaimVerified:  true,
+			ProofSource:    "ad_hoc_probe",
+			CheckSummary:   `matched "token != \"\""`,
+		},
 		{ID: "ev_rej", FindingIDs: []string{idRejected}, ServerObserved: true, ProofSource: "file_span"},
 		{ID: "ev_part", FindingIDs: []string{idPartial}, ServerObserved: true, ProofSource: "file_span"},
 	}
 
 	// CONFIRMED with only ServerObserved=true, ClaimVerified=false MUST fail HasQualifyingServerEvidence & ReplayAuditState.
 	unclaimedConfirmed := map[string]types.FindingEnrichment{
-		idConfirmed: {FindingID: idConfirmed, ValidationState: types.ValidationConfirmed, VerificationCheck: validCheck, EvidenceRefs: []string{"ev_srv_unverified"}},
+		idConfirmed: {
+			FindingID:             idConfirmed,
+			Lineage:               types.FindingLineage{CanonicalID: idConfirmed, RawID: "F-001", ClaimLocation: "pkg/auth.go:10-15"},
+			Summary:               "Auth check only verifies token != \"\"",
+			ValidationState:       types.ValidationConfirmed,
+			ValidationSnapshotSHA: "snap_stalled_1",
+			VerificationCheck:     validCheck,
+			EvidenceRefs:          []string{"ev_srv_unverified"},
+		},
 	}
 	if HasClaimVerifiedEvidence(idConfirmed, unclaimedConfirmed, serverEv) {
 		t.Fatalf("HasClaimVerifiedEvidence must return false when ClaimVerified == false")
@@ -666,7 +720,15 @@ func TestEvaluateStalledOutcomeAndQualifyingServerEvidence(t *testing.T) {
 
 	// CONFIRMED backed by ad_hoc_probe (even with ClaimVerified=true) or missing/invalid VerificationCheck MUST FAIL.
 	probeConfirmed := map[string]types.FindingEnrichment{
-		idConfirmed: {FindingID: idConfirmed, ValidationState: types.ValidationConfirmed, VerificationCheck: validCheck, EvidenceRefs: []string{"ev_srv_probe"}},
+		idConfirmed: {
+			FindingID:             idConfirmed,
+			Lineage:               types.FindingLineage{CanonicalID: idConfirmed, RawID: "F-001", ClaimLocation: "pkg/auth.go:10-15"},
+			Summary:               "Auth check only verifies token != \"\"",
+			ValidationState:       types.ValidationConfirmed,
+			ValidationSnapshotSHA: "snap_stalled_1",
+			VerificationCheck:     validCheck,
+			EvidenceRefs:          []string{"ev_srv_probe"},
+		},
 	}
 	if HasClaimVerifiedEvidence(idConfirmed, probeConfirmed, serverEv) || HasQualifyingServerEvidence(idConfirmed, probeConfirmed, serverEv) {
 		t.Fatalf("ad_hoc_probe proof_source must NEVER satisfy HasClaimVerifiedEvidence")
@@ -675,7 +737,14 @@ func TestEvaluateStalledOutcomeAndQualifyingServerEvidence(t *testing.T) {
 		t.Fatalf("expected ReplayAuditState to reject ad_hoc_probe CONFIRMED, got %+v", rep)
 	}
 	missingCheckConfirmed := map[string]types.FindingEnrichment{
-		idConfirmed: {FindingID: idConfirmed, ValidationState: types.ValidationConfirmed, EvidenceRefs: []string{"ev_srv"}},
+		idConfirmed: {
+			FindingID:             idConfirmed,
+			Lineage:               types.FindingLineage{CanonicalID: idConfirmed, RawID: "F-001", ClaimLocation: "pkg/auth.go:10-15"},
+			Summary:               "Auth check only verifies token != \"\"",
+			ValidationState:       types.ValidationConfirmed,
+			ValidationSnapshotSHA: "snap_stalled_1",
+			EvidenceRefs:          []string{"ev_srv"},
+		},
 	}
 	if HasClaimVerifiedEvidence(idConfirmed, missingCheckConfirmed, serverEv) {
 		t.Fatalf("CONFIRMED without VerificationCheck must fail HasClaimVerifiedEvidence")
@@ -1459,19 +1528,30 @@ func TestF004DuplicateBareIDsAndClaimGroundedProofHardening(t *testing.T) {
 		// ReplayAuditState MUST still reject because ValidateCheckBoundToFinding fails.
 		forgedEnr := got
 		forgedEnr.ValidationState = types.ValidationConfirmed
+		forgedEnr.ValidationSnapshotSHA = "snap-f004-hard"
 		forgedEnr.EvidenceRefs = []string{"ev_forged_" + negID}
 		forgedEv := types.EvidenceReference{
 			ID:             "ev_forged_" + negID,
 			Kind:           types.EvidenceFileSpan,
 			FindingIDs:     []string{negID},
+			Path:           "auth.go",
+			StartLine:      3,
+			EndLine:        6,
+			ContentSHA256:  "forged_sha",
+			SnapshotSHA:    "snap-f004-hard",
 			ServerObserved: true,
 			ClaimVerified:  true,
 			ProofSource:    "finding_check",
+			CheckSummary:   `matched "forged"`,
 		}
 		if got.VerificationCheck != nil && got.VerificationCheck.CommandID != "" {
+			forgedExit := 2
 			forgedEv.Kind = types.EvidenceVerifyCommand
 			forgedEv.CommandID = got.VerificationCheck.CommandID
 			forgedEv.Command = failCmds[got.VerificationCheck.CommandID].Cmd
+			forgedEv.ExitCode = &forgedExit
+			forgedEv.OutputDigest = "forged_out_digest"
+			forgedEv.CheckSummary = "command repro_fail (exit_code=2)"
 		}
 		if rep := ReplayAuditState(ReplayInput{
 			AuditID:     "aud_forged_" + negID,
@@ -1495,5 +1575,269 @@ func TestF004DuplicateBareIDsAndClaimGroundedProofHardening(t *testing.T) {
 	})
 	if !cleanRep.Verified {
 		t.Fatalf("grounded repro_fail replay failed: %+v", cleanRep)
+	}
+}
+
+func TestF003OppositePolarityClaimCheckGuard(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
+
+	ws := t.TempDir()
+	src := strings.Join([]string{
+		"package auth",
+		"",
+		`import "net/http"`,
+		"",
+		"func handleLogin(w http.ResponseWriter, r *http.Request) {",
+		"\tvalidateToken(r)",
+		"\thttp.SetCookie(w, &http.Cookie{Name: \"sid\", Value: \"abc\"})",
+		"}",
+		"",
+		"func retryBackoff(delay int) {",
+		"\t// intentionally does not call time.Sleep(delay)",
+		"\t_ = delay",
+		"}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "auth.go"), []byte(src), 0o600); err != nil {
+		t.Fatalf("write auth.go: %v", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_COLLAB_HELPER", "fail")
+	failCmds := map[string]types.VerifyCommand{
+		"repro_fail": {
+			Cmd:            []string{exe, "-test.run=^TestHelperVerifyCommandProcess$"},
+			TimeoutSeconds: 10,
+		},
+	}
+	sb, err := sandbox.New(ws, failCmds, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	wantExit2 := 2
+	// Direct ValidateCheckBoundToFinding matrix covering single, compound, post-posed, ambiguous, and discard shapes.
+	if err := ValidateCheckBoundToFinding(
+		types.FindingValidationCheck{ExpectedSubstring: "validateToken("},
+		types.FindingEnrichment{Summary: "Missing validateToken( check on protected route", ClaimEvidence: "auth.go:5-8 skips validateToken("},
+		nil,
+	); err == nil {
+		t.Fatalf("expected opposite-polarity absence claim + ExpectedSubstring to be rejected")
+	}
+	if err := ValidateCheckBoundToFinding(
+		types.FindingValidationCheck{ExpectedSubstring: "validateToken("},
+		types.FindingEnrichment{Summary: "validateToken( is missing on protected route"},
+		nil,
+	); err == nil {
+		t.Fatalf("expected post-posed absence claim + ExpectedSubstring to be rejected")
+	}
+	if err := ValidateCheckBoundToFinding(
+		types.FindingValidationCheck{ForbiddenSubstring: "validateToken("},
+		types.FindingEnrichment{Summary: "validateToken( is missing on protected route"},
+		nil,
+	); err != nil {
+		t.Fatalf("expected post-posed absence claim + ForbiddenSubstring to be accepted, got %v", err)
+	}
+	if err := ValidateCheckBoundToFinding(
+		types.FindingValidationCheck{ForbiddenSubstring: "time.Sleep(delay)"},
+		types.FindingEnrichment{Summary: "Retry backoff calls time.Sleep(delay)"},
+		nil,
+	); err == nil {
+		t.Fatalf("expected presence defect claim + ForbiddenSubstring to be rejected")
+	}
+	if err := ValidateCheckBoundToFinding(
+		types.FindingValidationCheck{ForbiddenSubstring: "sessionCookie"},
+		types.FindingEnrichment{Summary: "Auth handler touches sessionCookie"},
+		nil,
+	); err == nil {
+		t.Fatalf("expected ambiguous claim without absence/replacement cue + ForbiddenSubstring to be rejected")
+	}
+	if err := ValidateCheckBoundToFinding(
+		types.FindingValidationCheck{ExpectedSubstring: "_ = ctx", ForbiddenSubstring: "q.wg.Wait()"},
+		types.FindingEnrichment{
+			Summary:       "Shutdown ignores context deadline and returns without draining worker WaitGroup",
+			ClaimEvidence: "worker.go:84-93 closes q.ch and returns immediately without waiting for q.wg.Wait() or honoring ctx.Done().",
+		},
+		nil,
+	); err != nil {
+		t.Fatalf("expected blank-identifier discard + valid ForbiddenSubstring compound check to pass, got %v", err)
+	}
+
+	// End-to-end live VerifyEvidenceRefs + ReplayAuditState tests:
+	// 1) Direction 1 (single): absence claim + ExpectedSubstring -> PARTIALLY_CONFIRMED & rejected on replay.
+	// 2) Direction 1 (compound + command-backed): absence claim + ExpectedSubstring + CommandID -> PARTIALLY_CONFIRMED & rejected on replay.
+	// 3) Direction 2 (single): presence defect claim + ForbiddenSubstring -> PARTIALLY_CONFIRMED & rejected on replay.
+	// 4) Direction 2 (compound + command-backed): presence defect claim + ForbiddenSubstring + CommandID -> PARTIALLY_CONFIRMED & rejected on replay.
+	// 5) Valid compound check: handleLogin calls http.SetCookie(&http.Cookie{}) without HttpOnly -> CONFIRMED & verified on replay.
+	enr := map[string]types.FindingEnrichment{
+		"fnd:r1:rA:F-ABS-EXP#1": {
+			FindingID:         "fnd:r1:rA:F-ABS-EXP#1",
+			Summary:           "Missing validateToken( check on protected route",
+			ClaimEvidence:     "auth.go:5-8 skips validateToken(",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:F-ABS-EXP#1", RawID: "F-ABS-EXP", ClaimLocation: "auth.go:5-8"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:F-ABS-EXP#1", ExpectedSubstring: "validateToken("},
+		},
+		"fnd:r1:rA:F-ABS-EXP-CMD#1": {
+			FindingID:       "fnd:r1:rA:F-ABS-EXP-CMD#1",
+			Summary:         "Missing validateToken( check without HttpOnly; repro_fail reports reproduced failure exit 2",
+			ClaimEvidence:   "auth.go:5-8 omits validateToken( without HttpOnly and repro_fail outputs reproduced failure exit 2",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-ABS-EXP-CMD#1", RawID: "F-ABS-EXP-CMD", ClaimLocation: "auth.go:5-8"},
+			ValidationState: types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{
+				FindingID:          "fnd:r1:rA:F-ABS-EXP-CMD#1",
+				ExpectedSubstring:  "validateToken(",
+				ForbiddenSubstring: "HttpOnly",
+				CommandID:          "repro_fail",
+				ExpectedExitCode:   &wantExit2,
+				ExpectNonZeroExit:  true,
+				ExpectedOutput:     "reproduced failure exit 2",
+			},
+		},
+		"fnd:r1:rA:F-PRES-FORB#1": {
+			FindingID:         "fnd:r1:rA:F-PRES-FORB#1",
+			Summary:           "Retry backoff calls time.Sleep(delay)",
+			ClaimEvidence:     "auth.go:10-13 calls time.Sleep(delay) synchronously",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:F-PRES-FORB#1", RawID: "F-PRES-FORB", ClaimLocation: "auth.go:10-13"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:F-PRES-FORB#1", ForbiddenSubstring: "time.Sleep(delay)"},
+		},
+		"fnd:r1:rA:F-PRES-FORB-CMD#1": {
+			FindingID:       "fnd:r1:rA:F-PRES-FORB-CMD#1",
+			Summary:         "Retry backoff calls time.Sleep(delay) and repro_fail reports reproduced failure exit 2",
+			ClaimEvidence:   "auth.go:10-13 calls time.Sleep(delay); repro_fail logs reproduced failure exit 2",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-PRES-FORB-CMD#1", RawID: "F-PRES-FORB-CMD", ClaimLocation: "auth.go:10-13"},
+			ValidationState: types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{
+				FindingID:          "fnd:r1:rA:F-PRES-FORB-CMD#1",
+				ForbiddenSubstring: "time.Sleep(delay)",
+				CommandID:          "repro_fail",
+				ExpectedExitCode:   &wantExit2,
+				ExpectNonZeroExit:  true,
+				ExpectedOutput:     "reproduced failure exit 2",
+			},
+		},
+		"fnd:r1:rA:F-VALID-COMPOUND#1": {
+			FindingID:       "fnd:r1:rA:F-VALID-COMPOUND#1",
+			Summary:         "handleLogin calls http.SetCookie(&http.Cookie{}) without HttpOnly",
+			ClaimEvidence:   "auth.go:5-8 calls http.SetCookie(w, &http.Cookie{...}) without HttpOnly: true",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-VALID-COMPOUND#1", RawID: "F-VALID-COMPOUND", ClaimLocation: "auth.go:5-8"},
+			ValidationState: types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{
+				FindingID:          "fnd:r1:rA:F-VALID-COMPOUND#1",
+				ExpectedSubstring:  "http.SetCookie(w, &http.Cookie{",
+				ForbiddenSubstring: "HttpOnly",
+			},
+		},
+	}
+
+	allIDs := []string{
+		"fnd:r1:rA:F-ABS-EXP#1",
+		"fnd:r1:rA:F-ABS-EXP-CMD#1",
+		"fnd:r1:rA:F-PRES-FORB#1",
+		"fnd:r1:rA:F-PRES-FORB-CMD#1",
+		"fnd:r1:rA:F-VALID-COMPOUND#1",
+	}
+
+	res := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     "snap-f003-pol",
+		FindingIDs:      allIDs,
+		Enrichments:     enr,
+		TrustedCommands: failCmds,
+		Now:             now,
+	})
+
+	for _, badID := range []string{
+		"fnd:r1:rA:F-ABS-EXP#1",
+		"fnd:r1:rA:F-ABS-EXP-CMD#1",
+		"fnd:r1:rA:F-PRES-FORB#1",
+		"fnd:r1:rA:F-PRES-FORB-CMD#1",
+	} {
+		got := res.UpdatedEnrichments[badID]
+		if got.ValidationState != types.ValidationPartiallyConfirmed {
+			t.Fatalf("%s opposite-polarity check expected PARTIALLY_CONFIRMED, got %+v (warnings=%v)", badID, got, res.Warnings)
+		}
+		if HasClaimVerifiedEvidence(badID, res.UpdatedEnrichments, res.NewEvidence) {
+			t.Fatalf("%s opposite-polarity check MUST NOT have HasClaimVerifiedEvidence == true", badID)
+		}
+		for _, ev := range res.NewEvidence {
+			if slices.Contains(ev.FindingIDs, badID) && ev.ClaimVerified {
+				t.Fatalf("%s opposite-polarity check MUST NOT produce ClaimVerified=true evidence: %+v", badID, ev)
+			}
+		}
+
+		// Even with forged structurally-complete finding_check evidence (both span & cmd),
+		// ReplayAuditState and HasClaimVerifiedEvidence MUST still reject opposite-polarity checks!
+		forgedEnr := cloneEnrichment(got)
+		forgedEnr.ValidationState = types.ValidationConfirmed
+		forgedEnr.ValidationSnapshotSHA = "snap-f003-pol"
+		forgedEvs := []types.EvidenceReference{
+			{
+				ID:             "ev_forged_span_" + badID,
+				Kind:           types.EvidenceFileSpan,
+				FindingIDs:     []string{badID},
+				Path:           "auth.go",
+				StartLine:      5,
+				EndLine:        13,
+				ContentSHA256:  "sha_forged",
+				SnapshotSHA:    "snap-f003-pol",
+				ServerObserved: true,
+				ClaimVerified:  true,
+				ProofSource:    "finding_check",
+				CheckSummary:   `matched "forged"`,
+			},
+		}
+		forgedEnr.EvidenceRefs = []string{"ev_forged_span_" + badID}
+		if forgedEnr.VerificationCheck != nil && forgedEnr.VerificationCheck.CommandID != "" {
+			forgedExit := 2
+			cmdEvID := "ev_forged_cmd_" + badID
+			forgedEnr.EvidenceRefs = append(forgedEnr.EvidenceRefs, cmdEvID)
+			forgedEvs = append(forgedEvs, types.EvidenceReference{
+				ID:             cmdEvID,
+				Kind:           types.EvidenceVerifyCommand,
+				FindingIDs:     []string{badID},
+				CommandID:      forgedEnr.VerificationCheck.CommandID,
+				Command:        failCmds[forgedEnr.VerificationCheck.CommandID].Cmd,
+				ExitCode:       &forgedExit,
+				OutputDigest:   "sha_cmd_forged",
+				SnapshotSHA:    "snap-f003-pol",
+				ServerObserved: true,
+				ClaimVerified:  true,
+				ProofSource:    "finding_check",
+				CheckSummary:   `command repro_fail (exit_code=2, output matched "reproduced failure exit 2")`,
+			})
+		}
+		forgedMap := map[string]types.FindingEnrichment{badID: forgedEnr}
+		if HasClaimVerifiedEvidence(badID, forgedMap, forgedEvs) {
+			t.Fatalf("%s forged opposite-polarity check unexpectedly satisfied HasClaimVerifiedEvidence", badID)
+		}
+		if rep := ReplayAuditState(ReplayInput{
+			AuditID:     "aud_forged_pol_" + badID,
+			Enrichments: forgedMap,
+			Evidence:    forgedEvs,
+		}); rep.Verified {
+			t.Fatalf("%s forged opposite-polarity check unexpectedly passed ReplayAuditState", badID)
+		}
+	}
+
+	validID := "fnd:r1:rA:F-VALID-COMPOUND#1"
+	validGot := res.UpdatedEnrichments[validID]
+	if validGot.ValidationState != types.ValidationConfirmed {
+		t.Fatalf("valid compound check expected CONFIRMED, got %+v (warnings=%v)", validGot, res.Warnings)
+	}
+	if !HasClaimVerifiedEvidence(validID, res.UpdatedEnrichments, res.NewEvidence) {
+		t.Fatalf("valid compound check expected HasClaimVerifiedEvidence == true")
+	}
+	validRep := ReplayAuditState(ReplayInput{
+		AuditID:     "aud_valid_compound",
+		Enrichments: map[string]types.FindingEnrichment{validID: validGot},
+		Evidence:    res.NewEvidence,
+	})
+	if !validRep.Verified || len(validRep.Mismatches) != 0 {
+		t.Fatalf("valid compound check expected ReplayAuditState Verified=true, got %+v", validRep)
 	}
 }

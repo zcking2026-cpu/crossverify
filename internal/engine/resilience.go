@@ -459,9 +459,13 @@ func DoWithRetryAndBreaker(
 				opts.Breaker.RecordSuccess()
 			}
 			if opts.Ledger != nil {
-				if !resp.Usage.UsageComplete && opts.Bound.Pricing.IsConfigured() && (opts.BudgetEnforced || opts.Ledger.BudgetUSD() > 0) {
+				settlePricing := opts.Pricing
+				if opts.Bound.Pricing.IsConfigured() {
+					settlePricing = opts.Bound.Pricing
+				}
+				if !resp.Usage.UsageComplete && settlePricing.IsConfigured() && (opts.BudgetEnforced || opts.Ledger.BudgetUSD() > 0) {
 					opts.Ledger.MarkUncertain(resID)
-				} else if serr := opts.Ledger.Settle(resID, resp.Usage, opts.Pricing); serr != nil {
+				} else if serr := opts.Ledger.Settle(resID, resp.Usage, settlePricing); serr != nil {
 					return ProviderChatResponse{}, serr
 				}
 			}

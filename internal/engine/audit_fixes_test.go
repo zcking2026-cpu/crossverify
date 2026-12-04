@@ -2046,3 +2046,735 @@ func TestBlockedRedirectRetainsInitialPostAsUncertainAndReducesHeadroom(t *testi
 		})
 	}
 }
+
+func TestAnthropicSignedThinkingBlocksPreservedAndRecipientScoped(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	passJSON := `{"verdict":"PASS","summary":"verified","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`
+
+	thinkingBlock1 := `{"type":"thinking","thinking":"Inspecting workspace files first.","signature":"sig_turn1_exact_abc123"}`
+	redactedBlock1 := `{"type":"redacted_thinking","data":"enc_redacted_payload_xyz789"}`
+	thinkingBlock2 := `{"type":"thinking","thinking":"All checks passed cleanly.","signature":"sig_turn2_exact_def456"}`
+
+	assertBlockOrder := func(t *testing.T, rawReq []byte, msgIdx int, wantTypes []string, wantExactRaw []string) {
+		t.Helper()
+		var payload struct {
+			Messages []struct {
+				Role    string            `json:"role"`
+				Content []json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(rawReq, &payload); err != nil {
+			t.Fatalf("unmarshal anthropic request: %v\nbody=%s", err, string(rawReq))
+		}
+		if msgIdx >= len(payload.Messages) {
+			t.Fatalf("expected message index %d in %d messages; body=%s", msgIdx, len(payload.Messages), string(rawReq))
+		}
+		msg := payload.Messages[msgIdx]
+		if msg.Role != "assistant" {
+			t.Fatalf("message[%d].role = %q, want assistant", msgIdx, msg.Role)
+		}
+		if len(msg.Content) != len(wantTypes) {
+			t.Fatalf("message[%d].content len = %d, want %d; body=%s", msgIdx, len(msg.Content), len(wantTypes), string(rawReq))
+		}
+		for i, wantType := range wantTypes {
+			var blk map[string]any
+			if err := json.Unmarshal(msg.Content[i], &blk); err != nil {
+				t.Fatalf("unmarshal block[%d]: %v", i, err)
+			}
+			if gotType, _ := blk["type"].(string); gotType != wantType {
+				t.Fatalf("message[%d].content[%d].type = %q, want %q; full=%s", msgIdx, i, gotType, wantType, string(msg.Content[i]))
+			}
+			if i < len(wantExactRaw) && wantExactRaw[i] != "" {
+				if string(msg.Content[i]) != wantExactRaw[i] {
+					t.Fatalf("message[%d].content[%d] raw mismatch:\n got: %s\nwant: %s", msgIdx, i, string(msg.Content[i]), wantExactRaw[i])
+				}
+			}
+		}
+	}
+
+	t.Run("live_two_turn_tool_continuation_and_persisted_warm_resume", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenReqs [][]byte
+		var callNum atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/messages" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			seenReqs = append(seenReqs, raw)
+			mu.Unlock()
+
+			n := callNum.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			switch n {
+			case 1:
+				// Round 1 Turn 1: thinking(signature) + redacted_thinking(data) + text + tool_use
+				_, _ = w.Write([]byte(`{"stop_reason":"tool_use","content":[` +
+					thinkingBlock1 + `,` +
+					redactedBlock1 + `,` +
+					`{"type":"text","text":"Checking directory contents."},` +
+					`{"type":"tool_use","id":"tu_anth_1","name":"list_dir","input":{}}` +
+					`],"usage":{"input_tokens":100,"output_tokens":60}}`))
+			case 2:
+				// Round 1 Turn 2: thinking(signature) + final PASS verdict
+				_, _ = w.Write([]byte(`{"stop_reason":"end_turn","content":[` +
+					thinkingBlock2 + `,` +
+					`{"type":"text","text":` + fmt.Sprintf("%q", passJSON) + `}` +
+					`],"usage":{"input_tokens":180,"output_tokens":75}}`))
+			default:
+				// Round 2 Turn 1 (warm resume): final PASS verdict
+				_, _ = w.Write([]byte(`{"stop_reason":"end_turn","content":[` +
+					`{"type":"text","text":` + fmt.Sprintf("%q", passJSON) + `}` +
+					`],"usage":{"input_tokens":240,"output_tokens":40}}`))
+			}
+		}))
+		defer srv.Close()
+
+		cfg := &config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"anthropic": {
+					Type:    config.ProviderTypeAnthropic,
+					BaseURL: srv.URL,
+					APIKey:  "ant-test-key",
+				},
+			},
+		}
+		eng := NewMultiProviderEngine(cfg, nil)
+		model := types.ModelConfig{
+			Alias:           "claude-opus",
+			Provider:        "anthropic",
+			Model:           "claude-opus-4-6",
+			ReasoningEffort: "high",
+		}
+
+		// Round 1: live two-turn tool continuation
+		r1Out, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_anth_thinking",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       model,
+			Sandbox:      sb,
+			SystemPrompt: "anthropic sys",
+			UserPrompt:   "audit round 1",
+			Round:        1,
+			MaxTurns:     4,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Round 1 failed: %v", err)
+		}
+		if len(r1Out.Transcript) == 0 || r1Out.TranscriptSHA256 == "" {
+			t.Fatalf("expected persisted transcript from Round 1")
+		}
+		if !strings.Contains(string(r1Out.Transcript), "sig_turn1_exact_abc123") ||
+			!strings.Contains(string(r1Out.Transcript), "enc_redacted_payload_xyz789") ||
+			!strings.Contains(string(r1Out.Transcript), "sig_turn2_exact_def456") {
+			t.Fatalf("persisted transcript missing native Anthropic thinking blocks: %s", string(r1Out.Transcript))
+		}
+
+		mu.Lock()
+		if len(seenReqs) != 2 {
+			mu.Unlock()
+			t.Fatalf("expected 2 requests in Round 1, got %d", len(seenReqs))
+		}
+		turn2Req := append([]byte(nil), seenReqs[1]...)
+		mu.Unlock()
+
+		// Turn 2 messages: [0]=user(r1), [1]=assistant(thinking, redacted_thinking, text, tool_use), [2]=user(tool_result)
+		assertBlockOrder(t, turn2Req, 1,
+			[]string{"thinking", "redacted_thinking", "text", "tool_use"},
+			[]string{thinkingBlock1, redactedBlock1},
+		)
+
+		// Round 2: warm resume using persisted Round 1 transcript + exact TranscriptRecipientBinding
+		binding := &types.TranscriptRecipientBinding{
+			Identity:             r1Out.RecipientIdentity,
+			TranscriptSHA256:     r1Out.TranscriptSHA256,
+			TranscriptGeneration: 1,
+		}
+		_, err = eng.RunRound(context.Background(), RoundRequest{
+			AuditID:               "aud_anth_thinking",
+			AuditType:             types.AuditCodeDelivery,
+			Target:                model,
+			Sandbox:               sb,
+			SystemPrompt:          "anthropic sys",
+			UserPrompt:            "audit round 2",
+			Round:                 2,
+			PriorTranscript:       r1Out.Transcript,
+			PriorDialect:          r1Out.Dialect,
+			PriorRecipientBinding: binding,
+			MaxTurns:              4,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Round 2 warm resume failed: %v", err)
+		}
+
+		mu.Lock()
+		if len(seenReqs) != 3 {
+			mu.Unlock()
+			t.Fatalf("expected 3 total requests after Round 2 warm resume, got %d", len(seenReqs))
+		}
+		r2Req := append([]byte(nil), seenReqs[2]...)
+		mu.Unlock()
+
+		// Round 2 wire messages:
+		// [0]=user(r1), [1]=assistant(t1 thinking+redacted+text+tool_use), [2]=user(tool_result),
+		// [3]=assistant(t2 thinking+text), [4]=user(r2)
+		assertBlockOrder(t, r2Req, 1,
+			[]string{"thinking", "redacted_thinking", "text", "tool_use"},
+			[]string{thinkingBlock1, redactedBlock1},
+		)
+		assertBlockOrder(t, r2Req, 3,
+			[]string{"thinking", "text"},
+			[]string{thinkingBlock2},
+		)
+	})
+
+	t.Run("recipient_change_and_failover_exclude_prior_native_thinking_blocks", func(t *testing.T) {
+		var mu sync.Mutex
+		var primaryReqs, secondaryReqs [][]byte
+		var primaryHits atomic.Int32
+
+		srvPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			primaryReqs = append(primaryReqs, raw)
+			mu.Unlock()
+			n := primaryHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = w.Write([]byte(`{"stop_reason":"tool_use","content":[` +
+					thinkingBlock1 + `,` +
+					redactedBlock1 + `,` +
+					`{"type":"tool_use","id":"tu_p1","name":"list_dir","input":{}}` +
+					`],"usage":{"input_tokens":80,"output_tokens":40}}`))
+				return
+			}
+			// Fail Turn 2 with 503 to exercise failover to another Anthropic recipient.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"primary overloaded"}`))
+		}))
+		defer srvPrimary.Close()
+
+		srvSecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			secondaryReqs = append(secondaryReqs, raw)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"stop_reason":"end_turn","content":[` +
+				`{"type":"text","text":` + fmt.Sprintf("%q", passJSON) + `}` +
+				`],"usage":{"input_tokens":50,"output_tokens":30}}`))
+		}))
+		defer srvSecondary.Close()
+
+		// 1. Failover across Anthropic providers must NEVER leak candidate 0's native thinking blocks.
+		engFB := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"anth_primary":   {Type: config.ProviderTypeAnthropic, BaseURL: srvPrimary.URL, APIKey: "k1"},
+				"anth_secondary": {Type: config.ProviderTypeAnthropic, BaseURL: srvSecondary.URL, APIKey: "k2"},
+			},
+		}, nil)
+		engFB.maxHTTPRetries = 0
+		outFB, err := engFB.RunRound(context.Background(), RoundRequest{
+			AuditID:         "aud_anth_fb",
+			AuditType:       types.AuditCodeDelivery,
+			Target:          types.ModelConfig{Alias: "p", Provider: "anth_primary", Model: "claude-opus-4-6", ReasoningEffort: "high"},
+			FallbackTargets: []types.ModelConfig{{Alias: "fb", Provider: "anth_secondary", Model: "claude-sonnet-4-6", ReasoningEffort: "high"}},
+			AllowFailover:   true,
+			Sandbox:         sb,
+			SystemPrompt:    "sys",
+			UserPrompt:      "audit",
+			Round:           1,
+			MaxTurns:        4,
+		}, nil)
+		if err != nil || outFB.WinningCandidateIndex != 1 {
+			t.Fatalf("expected failover to candidate 1 to succeed, out=%+v err=%v", outFB, err)
+		}
+		mu.Lock()
+		if len(secondaryReqs) != 1 {
+			mu.Unlock()
+			t.Fatalf("expected 1 secondary request, got %d", len(secondaryReqs))
+		}
+		fbBody := string(secondaryReqs[0])
+		mu.Unlock()
+		if strings.Contains(fbBody, "sig_turn1_exact_abc123") || strings.Contains(fbBody, "enc_redacted_payload_xyz789") || strings.Contains(fbBody, `"redacted_thinking"`) {
+			t.Fatalf("native Anthropic thinking blocks leaked across failover: %s", fbBody)
+		}
+
+		// 2. Direct adapter-level recipient mismatch checks (model change, endpoint/provider change, non-Anthropic adapter):
+		anthA := NewAnthropicProvider("anth_a", config.ProviderConfig{
+			Type:    config.ProviderTypeAnthropic,
+			BaseURL: srvPrimary.URL,
+			APIKey:  "k1",
+		})
+		anthB := NewAnthropicProvider("anth_b", config.ProviderConfig{
+			Type:    config.ProviderTypeAnthropic,
+			BaseURL: srvSecondary.URL,
+			APIKey:  "k2",
+		})
+		modelOpus := types.ModelConfig{Model: "claude-opus-4-6", ReasoningEffort: "high"}
+		modelSonnet := types.ModelConfig{Model: "claude-sonnet-4-6", ReasoningEffort: "high"}
+		origRecipient := anthA.RecipientIdentity(modelOpus)
+
+		msgsWithThinking := []CanonicalMessage{
+			{Role: "user", Content: "check"},
+			{
+				Role:      "assistant",
+				Content:   "checking",
+				ToolCalls: []CanonicalToolCall{{ID: "tu_1", Name: "list_dir", Arguments: `{}`}},
+				NativeThinking: &ProviderNativeBlocks{
+					Recipient: origRecipient,
+					Blocks:    []json.RawMessage{json.RawMessage(thinkingBlock1), json.RawMessage(redactedBlock1)},
+				},
+			},
+			{Role: "tool", ToolCallID: "tu_1", ToolName: "list_dir", Content: "[]"},
+		}
+
+		// Same recipient emits exact ordered thinking + redacted_thinking ahead of text & tool_use.
+		sameWire, _, _, err := anthA.buildWireBody(ProviderChatRequest{
+			Model:    modelOpus,
+			Messages: msgsWithThinking,
+		})
+		if err != nil {
+			t.Fatalf("same recipient buildWireBody: %v", err)
+		}
+		assertBlockOrder(t, sameWire, 1,
+			[]string{"thinking", "redacted_thinking", "text", "tool_use"},
+			[]string{thinkingBlock1, redactedBlock1},
+		)
+
+		// Different model on same Anthropic provider MUST exclude native thinking blocks.
+		diffModelWire, _, _, err := anthA.buildWireBody(ProviderChatRequest{
+			Model:    modelSonnet,
+			Messages: msgsWithThinking,
+		})
+		if err != nil {
+			t.Fatalf("different model buildWireBody: %v", err)
+		}
+		assertBlockOrder(t, diffModelWire, 1, []string{"text", "tool_use"}, nil)
+		if strings.Contains(string(diffModelWire), "sig_turn1_exact_abc123") || strings.Contains(string(diffModelWire), "enc_redacted_payload_xyz789") {
+			t.Fatalf("native thinking blocks leaked after model change: %s", string(diffModelWire))
+		}
+
+		// Different Anthropic provider/endpoint MUST exclude native thinking blocks.
+		diffProvWire, _, _, err := anthB.buildWireBody(ProviderChatRequest{
+			Model:    modelOpus,
+			Messages: msgsWithThinking,
+		})
+		if err != nil {
+			t.Fatalf("different provider buildWireBody: %v", err)
+		}
+		assertBlockOrder(t, diffProvWire, 1, []string{"text", "tool_use"}, nil)
+
+		// Non-Anthropic providers (OpenAI, Gemini) MUST NEVER emit Anthropic native thinking blocks.
+		oai := NewOpenAICompatProvider("oai", config.ProviderConfig{Type: config.ProviderTypeOpenAICompat, BaseURL: srvSecondary.URL + "/v1", APIKey: "k"})
+		oaiWire, _, _, _, err := oai.buildWireBody(ProviderChatRequest{Model: types.ModelConfig{Model: "gpt-5"}, Messages: msgsWithThinking})
+		if err != nil {
+			t.Fatalf("openai buildWireBody: %v", err)
+		}
+		if strings.Contains(string(oaiWire), "sig_turn1_exact_abc123") || strings.Contains(string(oaiWire), "enc_redacted_payload_xyz789") {
+			t.Fatalf("native Anthropic thinking blocks leaked to OpenAI wire body: %s", string(oaiWire))
+		}
+
+		gem := NewGeminiProvider("gem", config.ProviderConfig{Type: config.ProviderTypeGoogleGemini, BaseURL: srvSecondary.URL, APIKey: "k"})
+		gemWire, _, _, err := gem.buildWireBody(ProviderChatRequest{Model: types.ModelConfig{Model: "gemini-2.5-pro"}, Messages: msgsWithThinking})
+		if err != nil {
+			t.Fatalf("gemini buildWireBody: %v", err)
+		}
+		if strings.Contains(string(gemWire), "sig_turn1_exact_abc123") || strings.Contains(string(gemWire), "enc_redacted_payload_xyz789") {
+			t.Fatalf("native Anthropic thinking blocks leaked to Gemini wire body: %s", string(gemWire))
+		}
+
+		// 3. Runner warm-resume with changed model ID forces cold start and emits zero prior thinking blocks.
+		validTranscript, validSHA, err := MarshalCanonicalTranscript(append([]CanonicalMessage{{Role: "system", Content: "sys"}},
+			append(msgsWithThinking, CanonicalMessage{Role: "assistant", Content: passJSON})...))
+		if err != nil {
+			t.Fatalf("MarshalCanonicalTranscript: %v", err)
+		}
+		mu.Lock()
+		secondaryReqs = nil
+		mu.Unlock()
+		_, err = engFB.RunRound(context.Background(), RoundRequest{
+			AuditID:         "aud_anth_change",
+			AuditType:       types.AuditCodeDelivery,
+			Target:          types.ModelConfig{Alias: "fb", Provider: "anth_secondary", Model: "claude-sonnet-4-6", ReasoningEffort: "high"},
+			Sandbox:         sb,
+			SystemPrompt:    "sys",
+			UserPrompt:      "round 2 fresh",
+			Round:           2,
+			PriorTranscript: validTranscript,
+			PriorRecipientBinding: &types.TranscriptRecipientBinding{
+				Identity:             origRecipient,
+				TranscriptSHA256:     validSHA,
+				TranscriptGeneration: 1,
+			},
+			MaxTurns: 3,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Round 2 changed recipient failed: %v", err)
+		}
+		mu.Lock()
+		changedBody := string(secondaryReqs[0])
+		mu.Unlock()
+		if strings.Contains(changedBody, "sig_turn1_exact_abc123") || strings.Contains(changedBody, "enc_redacted_payload_xyz789") {
+			t.Fatalf("warm-resume with changed recipient leaked prior Anthropic thinking blocks: %s", changedBody)
+		}
+	})
+}
+
+func TestGeminiReasoningDefaultPricingAndWireBounds(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	passJSON := `{"verdict":"PASS","summary":"gemini ok","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`
+
+	// README Gemini pricing config: InputPer1M=1.25, OutputPer1M=10.00, ReasoningPer1M unset (0).
+	readmePricing := types.ModelPricing{
+		InputPer1M:  1.25,
+		OutputPer1M: 10.00,
+	}
+
+	t.Run("readme_pricing_defaults_reasoning_to_output_for_reserve_and_settle_and_respects_budget", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenBodies [][]byte
+		var hits atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			seenBodies = append(seenBodies, raw)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []any{map[string]any{
+					"finishReason": "STOP",
+					"content": map[string]any{
+						"role":  "model",
+						"parts": []any{map[string]any{"text": passJSON}},
+					},
+				}},
+				"usageMetadata": map[string]any{
+					"promptTokenCount":     1000,
+					"candidatesTokenCount": 500,
+					"thoughtsTokenCount":   6000,
+					"totalTokenCount":      7500,
+				},
+			})
+		}))
+		defer srv.Close()
+
+		gem := NewGeminiProvider("gemini", config.ProviderConfig{
+			Type:    config.ProviderTypeGoogleGemini,
+			BaseURL: srv.URL,
+			APIKey:  "gem-key",
+		})
+		target := types.ModelConfig{
+			Alias:           "gemini-pro",
+			Provider:        "gemini",
+			Model:           "gemini-2.5-pro",
+			ReasoningEffort: "high",
+		}
+
+		// EstimateMaxBillableUnits must default ReasoningPer1M to OutputPer1M (10.00) and reserve 8192 thinking tokens.
+		probeReq := ProviderChatRequest{
+			Model:          target,
+			Dialect:        config.APIFormatGeminiGenerateContent,
+			SystemPrompt:   "sys",
+			Messages:       []CanonicalMessage{{Role: "user", Content: "check", CacheHint: true}},
+			Tools:          reviewerTools(false),
+			BudgetEnforced: true,
+			Pricing:        &readmePricing,
+		}
+		bound, err := gem.EstimateMaxBillableUnits(probeReq)
+		if err != nil {
+			t.Fatalf("EstimateMaxBillableUnits: %v", err)
+		}
+		if bound.MaxReasoningTokens != 8192 {
+			t.Fatalf("MaxReasoningTokens = %d, want 8192", bound.MaxReasoningTokens)
+		}
+		if bound.Pricing.ReasoningPer1M != 10.00 {
+			t.Fatalf("effective Bound.Pricing.ReasoningPer1M = %v, want 10.00", bound.Pricing.ReasoningPer1M)
+		}
+		// Must include both maxOutput (8192 * $10/1M = $0.08192) AND maxReasoning (8192 * $10/1M = $0.08192).
+		wantMinCost := float64(bound.MaxOutputTokens)*10.00/1e6 + float64(bound.MaxReasoningTokens)*10.00/1e6
+		if bound.MaxCostUSD < wantMinCost {
+			t.Fatalf("MaxCostUSD = %.6f, expected >= %.6f (output + reasoning at $10/1M)", bound.MaxCostUSD, wantMinCost)
+		}
+
+		// Direct DoWithRetryAndBreaker test: even if caller passes raw readmePricing (ReasoningPer1M=0)
+		// in RetryOptions.Pricing, settlement MUST use effective Bound.Pricing (ReasoningPer1M=10.00).
+		directLedger := NewCostLedger(1.0, nil)
+		_, err = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:       "gemini",
+			Model:          target.Model,
+			Ledger:         directLedger,
+			Bound:          bound,
+			Pricing:        readmePricing, // raw pricing with ReasoningPer1M == 0
+			BudgetEnforced: true,
+			MaxRetries:     0,
+		}, func(callCtx context.Context) (ProviderChatResponse, error) {
+			return gem.Chat(callCtx, probeReq)
+		})
+		if err != nil {
+			t.Fatalf("direct DoWithRetryAndBreaker failed: %v", err)
+		}
+		// Expected actual cost = 1000*1.25/1e6 + 500*10/1e6 + 6000*10/1e6 = 0.00125 + 0.005 + 0.060 = 0.06625 USD.
+		wantActualUSD := 1000*1.25/1e6 + 500*10.00/1e6 + 6000*10.00/1e6
+		directSnap := directLedger.Snapshot()
+		if math.Abs(directSnap.SpentUSD-wantActualUSD) > 1e-9 || directSnap.BoundViolated {
+			t.Fatalf("direct settlement SpentUSD = %.9f, want %.9f (BoundViolated=%v)", directSnap.SpentUSD, wantActualUSD, directSnap.BoundViolated)
+		}
+
+		// Full runner end-to-end with repeated calls against a tight cost_budget_usd:
+		// Budget fits 1 reservation + actual spend ($0.06625), NOT actual spend ($0.06625) + 2nd reservation!
+		tightBudget := bound.MaxCostUSD + wantActualUSD*0.5
+		runnerLedger := NewCostLedger(tightBudget, nil)
+		hits.Store(0)
+		mu.Lock()
+		seenBodies = nil
+		mu.Unlock()
+
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"gemini": {
+					Type:    config.ProviderTypeGoogleGemini,
+					BaseURL: srv.URL,
+					APIKey:  "gem-key",
+					Pricing: map[string]types.ModelPricing{
+						"gemini-2.5-pro": readmePricing,
+					},
+				},
+			},
+		}, nil)
+
+		_, err = eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_gem_budget",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       target,
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "check",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   runnerLedger,
+		}, nil)
+		if err != nil {
+			t.Fatalf("RunRound 1 failed: %v", err)
+		}
+		snap1 := runnerLedger.Snapshot()
+		if math.Abs(snap1.SpentUSD-wantActualUSD) > 1e-9 || snap1.ReservedUSD != 0 || snap1.BoundViolated {
+			t.Fatalf("RunRound 1 ledger snapshot mismatch: got %+v want SpentUSD=%.9f", snap1, wantActualUSD)
+		}
+
+		// Verify wire payload carried thinkingConfig.thinkingBudget=8192.
+		mu.Lock()
+		if len(seenBodies) != 1 {
+			mu.Unlock()
+			t.Fatalf("expected 1 wire body, got %d", len(seenBodies))
+		}
+		var wirePayload struct {
+			GenerationConfig struct {
+				ThinkingConfig *struct {
+					ThinkingBudget *int `json:"thinkingBudget"`
+				} `json:"thinkingConfig"`
+			} `json:"generationConfig"`
+		}
+		if err := json.Unmarshal(seenBodies[0], &wirePayload); err != nil {
+			mu.Unlock()
+			t.Fatalf("unmarshal gemini wire payload: %v", err)
+		}
+		mu.Unlock()
+		if wirePayload.GenerationConfig.ThinkingConfig == nil ||
+			wirePayload.GenerationConfig.ThinkingConfig.ThinkingBudget == nil ||
+			*wirePayload.GenerationConfig.ThinkingConfig.ThinkingBudget != 8192 {
+			t.Fatalf("expected wire thinkingConfig.thinkingBudget=8192, got %+v", wirePayload.GenerationConfig.ThinkingConfig)
+		}
+
+		// Second call must fail closed with ErrCostBudgetExceeded BEFORE hitting server because
+		// settled thoughts cost ($0.06625) + 2nd reservation exceeds tightBudget!
+		_, err2 := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_gem_budget",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       target,
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "check",
+			Round:        2,
+			MaxTurns:     2,
+			ColdStart:    true,
+			CostLedger:   runnerLedger,
+		}, nil)
+		if !errors.Is(err2, ErrCostBudgetExceeded) {
+			t.Fatalf("expected 2nd Gemini RunRound to fail closed with ErrCostBudgetExceeded, got %v", err2)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 0 HTTP hits on blocked 2nd Gemini call (total hits=1), got %d", hits.Load())
+		}
+	})
+
+	t.Run("gemini_25_flash_reasoning_none_under_budget_sends_explicit_zero_thinking_budget", func(t *testing.T) {
+		for _, modelID := range []string{"gemini-2.5-flash", "gemini-2.5-flash-lite"} {
+			t.Run(modelID, func(t *testing.T) {
+				var sawBody atomic.Value
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					raw, _ := io.ReadAll(r.Body)
+					sawBody.Store(string(raw))
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"candidates": []any{map[string]any{
+							"finishReason": "STOP",
+							"content": map[string]any{
+								"role":  "model",
+								"parts": []any{map[string]any{"text": passJSON}},
+							},
+						}},
+						"usageMetadata": map[string]any{
+							"promptTokenCount":     120,
+							"candidatesTokenCount": 40,
+							"thoughtsTokenCount":   0,
+							"totalTokenCount":      160,
+						},
+					})
+				}))
+				defer srv.Close()
+
+				flashPricing := types.ModelPricing{InputPer1M: 0.30, OutputPer1M: 2.50}
+				gem := NewGeminiProvider("gemini", config.ProviderConfig{
+					Type:    config.ProviderTypeGoogleGemini,
+					BaseURL: srv.URL,
+					APIKey:  "gem-key",
+				})
+				req := ProviderChatRequest{
+					Model:          types.ModelConfig{Model: modelID, ReasoningEffort: "none"},
+					Messages:       []CanonicalMessage{{Role: "user", Content: "hi"}},
+					BudgetEnforced: true,
+					Pricing:        &flashPricing,
+				}
+				bound, err := gem.EstimateMaxBillableUnits(req)
+				if err != nil {
+					t.Fatalf("EstimateMaxBillableUnits(%s, none): %v", modelID, err)
+				}
+				if bound.MaxReasoningTokens != 0 {
+					t.Fatalf("expected MaxReasoningTokens=0 for %s with reasoning_effort=none, got %d", modelID, bound.MaxReasoningTokens)
+				}
+				if bound.Pricing.ReasoningPer1M != 2.50 {
+					t.Fatalf("expected effective ReasoningPer1M=2.50, got %v", bound.Pricing.ReasoningPer1M)
+				}
+				if _, err := gem.Chat(context.Background(), req); err != nil {
+					t.Fatalf("Chat(%s, none): %v", modelID, err)
+				}
+				bodyStr, _ := sawBody.Load().(string)
+				var parsed struct {
+					GenerationConfig struct {
+						ThinkingConfig *struct {
+							ThinkingBudget *int `json:"thinkingBudget"`
+						} `json:"thinkingConfig"`
+					} `json:"generationConfig"`
+				}
+				if err := json.Unmarshal([]byte(bodyStr), &parsed); err != nil {
+					t.Fatalf("unmarshal flash request: %v", err)
+				}
+				if parsed.GenerationConfig.ThinkingConfig == nil ||
+					parsed.GenerationConfig.ThinkingConfig.ThinkingBudget == nil ||
+					*parsed.GenerationConfig.ThinkingConfig.ThinkingBudget != 0 {
+					t.Fatalf("%s with reasoning_effort=none under budget MUST emit explicit thinkingConfig.thinkingBudget=0; body=%s", modelID, bodyStr)
+				}
+			})
+		}
+	})
+
+	t.Run("gemini_25_pro_unset_effort_establishes_positive_wire_bound_under_budget", func(t *testing.T) {
+		gem := NewGeminiProvider("gemini", config.ProviderConfig{
+			Type:    config.ProviderTypeGoogleGemini,
+			BaseURL: "http://127.0.0.1:1",
+			APIKey:  "gem-key",
+		})
+		req := ProviderChatRequest{
+			Model:          types.ModelConfig{Model: "gemini-2.5-pro"}, // unset reasoning_effort
+			Messages:       []CanonicalMessage{{Role: "user", Content: "hi"}},
+			BudgetEnforced: true,
+			Pricing:        &readmePricing,
+		}
+		raw, _, maxReason, err := gem.buildWireBody(req)
+		if err != nil {
+			t.Fatalf("buildWireBody(gemini-2.5-pro, unset, BudgetEnforced=true): %v", err)
+		}
+		if maxReason < 128 {
+			t.Fatalf("expected documented positive thinkingBudget >= 128 for gemini-2.5-pro under budget, got %d", maxReason)
+		}
+		if !strings.Contains(string(raw), fmt.Sprintf(`"thinkingBudget":%d`, maxReason)) {
+			t.Fatalf("expected explicit wire thinkingBudget=%d for gemini-2.5-pro under budget, got %s", maxReason, string(raw))
+		}
+	})
+
+	t.Run("gemini_25_pro_none_and_unknown_models_fail_closed_under_budget_zero_http", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cases := []struct {
+			name   string
+			model  string
+			effort string
+		}{
+			{name: "gemini_25_pro_reasoning_none", model: "gemini-2.5-pro", effort: "none"},
+			{name: "gemini_25_pro_preview_reasoning_none", model: "gemini-2.5-pro-preview-05-06", effort: "none"},
+			{name: "gemini_3_pro_unset", model: "gemini-3-pro", effort: ""},
+			{name: "gemini_3_pro_none", model: "gemini-3-pro", effort: "none"},
+			{name: "gemini_3_pro_high", model: "gemini-3-pro", effort: "high"},
+			{name: "gemini_unknown_model_none", model: "gemini-experimental-unknown", effort: "none"},
+			{name: "gemini_unknown_model_unset", model: "gemini-experimental-unknown", effort: ""},
+			{name: "gemini_25_pro_invalid_effort", model: "gemini-2.5-pro", effort: "turbo"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				hits.Store(0)
+				cfg := &config.Config{
+					Providers: map[string]config.ProviderConfig{
+						"gemini": {
+							Type:    config.ProviderTypeGoogleGemini,
+							BaseURL: srv.URL,
+							APIKey:  "gem-key",
+							Pricing: map[string]types.ModelPricing{
+								tc.model: readmePricing,
+							},
+						},
+					},
+				}
+				eng := NewMultiProviderEngine(cfg, nil)
+				_, err := eng.RunRound(context.Background(), RoundRequest{
+					AuditID:      "aud_gem_unbounded_" + tc.name,
+					AuditType:    types.AuditCodeDelivery,
+					Target:       types.ModelConfig{Alias: "gem", Provider: "gemini", Model: tc.model, ReasoningEffort: tc.effort},
+					Sandbox:      sb,
+					SystemPrompt: "sys",
+					UserPrompt:   "check",
+					Round:        1,
+					MaxTurns:     2,
+					CostLedger:   NewCostLedger(5.0, nil),
+				}, nil)
+				if !errors.Is(err, ErrUnboundedBillableRequest) {
+					t.Fatalf("%s: expected ErrUnboundedBillableRequest, got %v", tc.name, err)
+				}
+				if IsFailoverEligible(err) {
+					t.Fatalf("%s: ErrUnboundedBillableRequest must not be failover-eligible", tc.name)
+				}
+				if hits.Load() != 0 {
+					t.Fatalf("%s: expected ZERO HTTP requests on fail-closed reject, got %d", tc.name, hits.Load())
+				}
+			})
+		}
+
+		// Explicit ReasoningPer1M > 0 must be respected rather than overwritten by OutputPer1M.
+		customPricing := types.ModelPricing{InputPer1M: 1.25, OutputPer1M: 10.00, ReasoningPer1M: 15.00}
+		eff := EffectiveModelPricing(customPricing, true)
+		if eff.ReasoningPer1M != 15.00 {
+			t.Fatalf("explicit ReasoningPer1M=15.00 must be preserved, got %v", eff.ReasoningPer1M)
+		}
+	})
+}

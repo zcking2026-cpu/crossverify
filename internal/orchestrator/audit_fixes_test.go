@@ -139,7 +139,7 @@ func TestAuditFixF001TaskCommitDriftClearsActiveAttemptAndRecovers(t *testing.T)
 					Verdict:            types.VerdictPass,
 					Summary:            "Independent review verified current app.go",
 					DerivedInvariants:  testPassInvariants(),
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix bug_v1", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: fix bug_v1 in app.go", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -221,7 +221,7 @@ func TestAuditFixF001TaskCommitDriftClearsActiveAttemptAndRecovers(t *testing.T)
 	// Independent PASS re-review bound to fixed_v2.
 	rr1, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath: ws,
-		Objective:     "Re-review fixed_v2",
+		Objective:     "Re-review fixed_v2 for task " + task.ID,
 		AuditType:     types.AuditGeneralArtifact,
 		ArtifactPaths: []string{"app.go"},
 		CallerFamily:  "anthropic",
@@ -281,7 +281,7 @@ func TestAuditFixF001TaskCommitDriftClearsActiveAttemptAndRecovers(t *testing.T)
 	}
 	rr2, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath: ws,
-		Objective:     "Fresh re-review after drift",
+		Objective:     "Fresh re-review after drift for task " + regTask.ID,
 		AuditType:     types.AuditGeneralArtifact,
 		ArtifactPaths: []string{"app.go"},
 		CallerFamily:  "anthropic",
@@ -334,7 +334,7 @@ func TestAuditFixF002TaskClosureRequiresCurrentSubstantivePass(t *testing.T) {
 					Verdict:            types.VerdictPass,
 					Summary:            "passed",
 					DerivedInvariants:  testPassInvariants(),
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: verify app.go fix", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				if req.Round > 1 {
@@ -423,7 +423,7 @@ func TestAuditFixF002TaskClosureRequiresCurrentSubstantivePass(t *testing.T) {
 	mode.Store("pass")
 	rrDisplaced, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath: ws,
-		Objective:     "Displaced PASS re-review",
+		Objective:     "Displaced PASS re-review for task " + created.Task.ID,
 		AuditType:     types.AuditGeneralArtifact,
 		ArtifactPaths: []string{"app.go"},
 		CallerFamily:  "anthropic",
@@ -459,7 +459,7 @@ func TestAuditFixF002TaskClosureRequiresCurrentSubstantivePass(t *testing.T) {
 	mode.Store("fail")
 	rrTriageSeq, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath: ws,
-		Objective:     "Triage sequence re-review",
+		Objective:     "Triage sequence re-review for task " + created.Task.ID,
 		AuditType:     types.AuditGeneralArtifact,
 		ArtifactPaths: []string{"app.go"},
 		CallerFamily:  "anthropic",
@@ -571,7 +571,7 @@ func TestAuditFixF003MaterializedSnapshotRespectsProjectDenyGlobs(t *testing.T) 
 					Verdict:            types.VerdictPass,
 					Summary:            "pass",
 					DerivedInvariants:  testPassInvariants(),
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: fix app.go", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -641,7 +641,7 @@ func TestAuditFixF003MaterializedSnapshotRespectsProjectDenyGlobs(t *testing.T) 
 	}
 	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath: ws,
-		Objective:     "Re-review v2",
+		Objective:     "Re-review v2 for task " + created.Task.ID,
 		AuditType:     types.AuditGeneralArtifact,
 		ArtifactPaths: []string{"app.go"},
 		CallerFamily:  "anthropic",
@@ -1463,7 +1463,7 @@ func TestAuditFixF008IdempotencyInFlightConflictAndBaselineIntent(t *testing.T) 
 						Verdict:            types.VerdictPass,
 						Summary:            "ok",
 						DerivedInvariants:  testPassInvariants(),
-						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: verify app.go v2", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					}
 					return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -1596,7 +1596,7 @@ func TestAuditFixF008IdempotencyInFlightConflictAndBaselineIntent(t *testing.T) 
 		}
 		rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 			WorkspacePath: ws,
-			Objective:     "Re-review v2",
+			Objective:     "Re-review v2 for task " + created.Task.ID,
 			AuditType:     types.AuditGeneralArtifact,
 			ArtifactPaths: []string{"app.go"},
 			CallerFamily:  "anthropic",

@@ -527,3 +527,104 @@ func TestPhase7ConcurrentReviewsAndValidationProfilesRace(t *testing.T) {
 			svc.profileStore.ActiveLockCount(), svc.locks.Len(), store.ActiveLockCount())
 	}
 }
+
+func TestPhase7F007ValidationCycleDoesNotDoubleCountProfiles(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	ws := t.TempDir()
+	appPath := filepath.Join(ws, "app.go")
+	origSrc := []byte("package app\nfunc Handle() int {\n\treturn magicTimeout42\n}\n")
+	editedSrc := []byte("package app\nfunc Handle() int {\n\treturn safeTimeout0\n}\n")
+	if err := os.WriteFile(appPath, origSrc, 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 4)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "issue found",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "app.go:1-4"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:2-4",
+					Summary:  "Handle returns hardcoded magicTimeout42",
+					Evidence: "app.go:3 returns magicTimeout42",
+					Status:   types.StatusOpen,
+				}},
+				FindingChecks: map[string]types.FindingValidationCheck{
+					"F-001": {ExpectedSubstring: "return magicTimeout42"},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
+	})
+
+	svc := New(phase2TwoReviewerConfig(), store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	st, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "F-007 validation cycle profile counter test",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "google",
+		Models:        []string{"rA"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || st.Status != types.JobCompleted {
+		t.Fatalf("StartAudit: resp=%+v err=%v", st, err)
+	}
+
+	assertConfirmed := func(step string, wantState types.ValidationState, wantConfirmed int) {
+		t.Helper()
+		valResp, verr := svc.Findings(ctx, transport.FindingsRequest{
+			Action:  "validate",
+			AuditID: st.AuditID,
+		})
+		if verr != nil {
+			t.Fatalf("%s Findings(validate): %v", step, verr)
+		}
+		if len(valResp.Findings) != 1 || valResp.Findings[0].ValidationState != wantState {
+			t.Fatalf("%s: expected 1 finding with state %s, got %+v", step, wantState, valResp.Findings)
+		}
+		profs, perr := svc.ListModelsWithRequest(ctx, transport.ModelsRequest{
+			CallerFamily:    "google",
+			IncludeProfiles: true,
+		}, "")
+		if perr != nil {
+			t.Fatalf("%s ListModelsWithRequest: %v", step, perr)
+		}
+		if len(profs.Profiles) != 1 {
+			t.Fatalf("%s: expected 1 profile, got %+v", step, profs.Profiles)
+		}
+		p := profs.Profiles[0]
+		if p.ConfirmedFindings != wantConfirmed || p.FalsePositives != 0 {
+			t.Fatalf("%s: expected ConfirmedFindings=%d FalsePositives=0, got %+v", step, wantConfirmed, p)
+		}
+	}
+
+	// Cycle 1: PENDING -> CONFIRMED (ConfirmedFindings: 0 -> 1).
+	assertConfirmed("step1_confirmed", types.ValidationConfirmed, 1)
+
+	// Cycle 2: Edit workspace so VerificationCheck fails while file span stays valid -> PARTIALLY_CONFIRMED (ConfirmedFindings: 1 -> 0).
+	if err := os.WriteFile(appPath, editedSrc, 0o600); err != nil {
+		t.Fatalf("edit app.go: %v", err)
+	}
+	assertConfirmed("step2_partially_confirmed", types.ValidationPartiallyConfirmed, 0)
+
+	// Cycle 3: Restore workspace so VerificationCheck passes again -> CONFIRMED (ConfirmedFindings: 0 -> 1, NEVER 2!).
+	if err := os.WriteFile(appPath, origSrc, 0o600); err != nil {
+		t.Fatalf("restore app.go: %v", err)
+	}
+	assertConfirmed("step3_reconfirmed", types.ValidationConfirmed, 1)
+}

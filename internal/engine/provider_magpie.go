@@ -72,7 +72,7 @@ func (p *MagpieProvider) buildWireBody(req ProviderChatRequest) ([]byte, string,
 	}
 	switch dialect {
 	case config.APIFormatAnthropicMessages:
-		raw, maxOut, maxReason, err := buildAnthropicMessagesBody(req, false)
+		raw, maxOut, maxReason, err := buildAnthropicMessagesBody(req, false, p.recipientIdentityForRequest(req, dialect))
 		return raw, dialect, maxOut, maxReason, err
 	case config.APIFormatOpenAIChat:
 		maxOut := resolveEffectiveMaxOutput(req)
@@ -139,7 +139,7 @@ func (p *MagpieProvider) Chat(ctx context.Context, req ProviderChatRequest) (Pro
 		if err != nil {
 			return ProviderChatResponse{}, err
 		}
-		return parseAnthropicMessagesResponse(p.name, body)
+		return parseAnthropicMessagesResponse(p.name, p.recipientIdentityForRequest(req, dialect), body)
 	}
 	body, err := p.postJSON(ctx, p.baseURL+"/chat/completions", raw, p.openAIHeaders())
 	if err != nil {

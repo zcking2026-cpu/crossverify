@@ -56,6 +56,29 @@ var (
 	boilerplateFuncDeclRe   = regexp.MustCompile(`^func\s+(?:\([^)]*\)\s*)?[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)(?:\s*[^\{]*)(?:\{\s*\}|\{)?\s*$`)
 	boilerplateTypeDeclRe   = regexp.MustCompile(`^type\s+[A-Za-z_][A-Za-z0-9_]*\s+(?:struct|interface)\s*(?:\{\s*\}|\{)?\s*$`)
 	boilerplateCommentRe    = regexp.MustCompile(`^(?://|/\*)`)
+	blankDiscardPredicateRe = regexp.MustCompile(`^\s*_\s*=\s*\S+`)
+	claimClauseSplitRe      = regexp.MustCompile(`[\r\n;]+|\.(?:\s+|$)|,\s*(?:but|yet|while|whereas|however)\b|\b(?:but|whereas|however)\b`)
+	postPosedAbsenceRe      = regexp.MustCompile(
+		`\b(?:is|are|was|were)\s+(?:absent|omitted|skipped|unimplemented|not\s+(?:called|used|checked|set|validated|enforced|implemented|present|found|invoked|applied|rotated|configured)|never\s+(?:called|used|checked|set|validated|enforced|invoked|applied|rotated|configured))\b` +
+			`|\b(?:is|are|was|were)\s+(?:missing|lacking)\s*(?:$|(?:on|in|at|from|for|when|during|after|before|across|within|here|there|and|or|so|which|that|,)\b)` +
+			`|\b(?:missing|absent|omitted|unimplemented|not\s+(?:called|used|checked|set|validated|enforced|implemented|present|found|invoked|applied|rotated|configured)|never\s+(?:called|used|checked|set|validated|enforced|invoked|applied|rotated|configured))\s*$`,
+	)
+	prePosedAbsenceCueRe = regexp.MustCompile(
+		"(?:^|[^a-z0-9_./\"'`-])(" +
+			`absence\s+of|omission\s+of|lack\s+of|` +
+			`missing|lacks?|lacking|omits?|omitting|omitted|without|skips?|skipping|skipped|absent|never|no|forgets?|forgetting|` +
+			`fails?\s+to|failing\s+to|failed\s+to|` +
+			`does\s+not|do\s+not|doesn't|don't|did\s+not|didn't|cannot|can't|won't|will\s+not|` +
+			`not\s+(?:calling|using|checking|setting|validating|enforcing|rotating|verifying|handling|applying|requiring|implementing|including|honoring|waiting)|` +
+			`instead\s+of|rather\s+than|` +
+			`(?:should|must)\s+(?:use|call|check|set|validate|enforce|verify|rotate|include|have|require|apply|implement|be)|` +
+			`needs?\s+to|expected\s+to|supposed\s+to|` +
+			`with\s+zero|zero-value` +
+			`)\s+`,
+	)
+	commaAffirmativeVerbRe = regexp.MustCompile(
+		`,\s+(?:calls|uses|returns|sets|assigns|writes|reads|checks|initializes|spawns|discards|invokes|executes|passes|sends|logs|prints|stores|compares|builds|creates|opens|closes|releases|acquires|runs|registers)\b`,
+	)
 	claimTokenNoiseWordsSet = map[string]bool{
 		"var": true, "const": true, "type": true, "func": true, "package": true, "import": true,
 		"return": true, "true": true, "false": true, "nil": true, "err": true, "error": true,
@@ -265,10 +288,195 @@ func isPredicateGroundedInCorpus(fieldName, predicate, corpusLower string) error
 	return fmt.Errorf("%s %q is not grounded in the finding's claim or evidence", fieldName, predicate)
 }
 
+type claimPolaritySpans struct {
+	affirmative []string
+	absence     []string
+}
+
+func classifyClaimClause(clause string, out *claimPolaritySpans) {
+	trimmed := strings.TrimSpace(clause)
+	if trimmed == "" {
+		return
+	}
+
+	if loc := postPosedAbsenceRe.FindStringIndex(trimmed); loc != nil {
+		subject := strings.TrimSpace(trimmed[:loc[0]])
+		if subject != "" {
+			out.absence = append(out.absence, subject)
+		}
+		trailing := strings.TrimSpace(trimmed[loc[1]:])
+		if trailing != "" {
+			classifyClaimClause(trailing, out)
+		}
+		return
+	}
+
+	if loc := prePosedAbsenceCueRe.FindStringSubmatchIndex(trimmed); loc != nil {
+		prefix := strings.TrimSpace(trimmed[:loc[2]])
+		if prefix != "" {
+			out.affirmative = append(out.affirmative, prefix)
+		}
+		suffix := strings.TrimSpace(trimmed[loc[1]:])
+		if suffix != "" {
+			if cLoc := commaAffirmativeVerbRe.FindStringIndex(suffix); cLoc != nil {
+				absPart := strings.TrimSpace(suffix[:cLoc[0]])
+				if absPart != "" {
+					out.absence = append(out.absence, absPart)
+				}
+				rest := strings.TrimSpace(strings.TrimPrefix(suffix[cLoc[0]:], ","))
+				if rest != "" {
+					classifyClaimClause(rest, out)
+				}
+			} else {
+				out.absence = append(out.absence, suffix)
+			}
+		}
+		return
+	}
+
+	out.affirmative = append(out.affirmative, trimmed)
+}
+
+func extractClaimPolarity(enr types.FindingEnrichment) claimPolaritySpans {
+	var out claimPolaritySpans
+	for _, field := range []string{
+		enr.Summary,
+		enr.ClaimEvidence,
+		enr.ActualBehavior,
+		enr.RootCause,
+		enr.UserImpact,
+	} {
+		low := strings.ToLower(strings.TrimSpace(field))
+		if low == "" {
+			continue
+		}
+		for _, clause := range claimClauseSplitRe.Split(low, -1) {
+			classifyClaimClause(clause, &out)
+		}
+	}
+	if exp := strings.ToLower(strings.TrimSpace(enr.ExpectedBehavior)); exp != "" {
+		out.absence = append(out.absence, exp)
+	}
+	return out
+}
+
+func anySpanContains(spans []string, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	for _, s := range spans {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExpectedSubstringPolarity(predicate string, polarity claimPolaritySpans) error {
+	if blankDiscardPredicateRe.MatchString(predicate) {
+		return nil
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(predicate))
+	if trimmed != "" {
+		exactAff := anySpanContains(polarity.affirmative, trimmed)
+		exactAbs := anySpanContains(polarity.absence, trimmed)
+		if exactAff || exactAbs {
+			if exactAbs && !exactAff {
+				return fmt.Errorf("expected_substring %q contradicts absence/missing claim polarity (use forbidden_substring to prove absence)", predicate)
+			}
+			return nil
+		}
+	}
+
+	tokens := splitCamelAndAlphaNumTokens(predicate)
+	var (
+		anyAff, anyAbs       bool
+		longestMatchedLen    int
+		longestMatchedHasAff bool
+		longestMatchedHasAbs bool
+	)
+	for _, tok := range tokens {
+		aff := anySpanContains(polarity.affirmative, tok)
+		abs := anySpanContains(polarity.absence, tok)
+		if !aff && !abs {
+			continue
+		}
+		if aff {
+			anyAff = true
+		}
+		if abs {
+			anyAbs = true
+		}
+		if len(tok) > longestMatchedLen {
+			longestMatchedLen = len(tok)
+			longestMatchedHasAff = aff
+			longestMatchedHasAbs = abs
+		} else if len(tok) == longestMatchedLen {
+			longestMatchedHasAff = longestMatchedHasAff || aff
+			longestMatchedHasAbs = longestMatchedHasAbs || abs
+		}
+	}
+	if anyAbs && !anyAff {
+		return fmt.Errorf("expected_substring %q contradicts absence/missing claim polarity (use forbidden_substring to prove absence)", predicate)
+	}
+	if longestMatchedLen > 0 && longestMatchedHasAbs && !longestMatchedHasAff {
+		return fmt.Errorf("expected_substring %q target token contradicts absence/missing claim polarity (use forbidden_substring to prove absence)", predicate)
+	}
+	return nil
+}
+
+func validateForbiddenSubstringPolarity(predicate string, polarity claimPolaritySpans) error {
+	trimmed := strings.ToLower(strings.TrimSpace(predicate))
+	if trimmed != "" {
+		exactAff := anySpanContains(polarity.affirmative, trimmed)
+		exactAbs := anySpanContains(polarity.absence, trimmed)
+		if exactAff || exactAbs {
+			if !exactAbs {
+				return fmt.Errorf("forbidden_substring %q contradicts affirmative presence claim (missing absence/replacement context in finding claim)", predicate)
+			}
+			return nil
+		}
+	}
+
+	tokens := splitCamelAndAlphaNumTokens(predicate)
+	var (
+		anyAbs               bool
+		longestMatchedLen    int
+		longestMatchedHasAff bool
+		longestMatchedHasAbs bool
+	)
+	for _, tok := range tokens {
+		aff := anySpanContains(polarity.affirmative, tok)
+		abs := anySpanContains(polarity.absence, tok)
+		if !aff && !abs {
+			continue
+		}
+		if abs {
+			anyAbs = true
+		}
+		if len(tok) > longestMatchedLen {
+			longestMatchedLen = len(tok)
+			longestMatchedHasAff = aff
+			longestMatchedHasAbs = abs
+		} else if len(tok) == longestMatchedLen {
+			longestMatchedHasAff = longestMatchedHasAff || aff
+			longestMatchedHasAbs = longestMatchedHasAbs || abs
+		}
+	}
+	if !anyAbs {
+		return fmt.Errorf("forbidden_substring %q lacks absence/missing/replacement context in finding claim (contradicts presence claim or is ambiguous)", predicate)
+	}
+	if longestMatchedLen > 0 && longestMatchedHasAff && !longestMatchedHasAbs {
+		return fmt.Errorf("forbidden_substring %q primary target token appears only in affirmative presence claim", predicate)
+	}
+	return nil
+}
+
 // ValidateCheckBoundToFinding verifies both check shape (ValidateClaimSpecificCheck),
 // executable command specificity (rejecting generic nonzero exit without claim-grounded
-// expected_output except for deterministic git grep/grep absence probes), and claim-corpus
-// grounding so unrelated stored checks cannot confirm a finding (F-004).
+// expected_output except for deterministic git grep/grep absence probes), claim-corpus
+// grounding, and target-specific polarity consistency so opposite-polarity or unrelated
+// stored checks cannot confirm a finding (F-003, F-004).
 func ValidateCheckBoundToFinding(chk types.FindingValidationCheck, enr types.FindingEnrichment, cmdArgv []string) error {
 	if err := ValidateClaimSpecificCheck(chk); err != nil {
 		return err
@@ -278,13 +486,21 @@ func ValidateCheckBoundToFinding(chk types.FindingValidationCheck, enr types.Fin
 		return errors.New("finding lacks claim summary/evidence text to ground verification_check")
 	}
 
+	polarity := extractClaimPolarity(enr)
+
 	if chk.ExpectedSubstring != "" {
 		if err := isPredicateGroundedInCorpus("expected_substring", chk.ExpectedSubstring, corpusLower); err != nil {
+			return err
+		}
+		if err := validateExpectedSubstringPolarity(chk.ExpectedSubstring, polarity); err != nil {
 			return err
 		}
 	}
 	if chk.ForbiddenSubstring != "" {
 		if err := isPredicateGroundedInCorpus("forbidden_substring", chk.ForbiddenSubstring, corpusLower); err != nil {
+			return err
+		}
+		if err := validateForbiddenSubstringPolarity(chk.ForbiddenSubstring, polarity); err != nil {
 			return err
 		}
 	}
@@ -741,6 +957,12 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 	if createdBy == "" {
 		createdBy = "verifier"
 	}
+	snapshotSHA := strings.TrimSpace(req.SnapshotSHA)
+	if snapshotSHA == "" && req.Sandbox != nil {
+		if treeSHA, err := req.Sandbox.HashWorkspaceTree(); err == nil {
+			snapshotSHA = strings.TrimSpace(treeSHA)
+		}
+	}
 
 	res := VerifyResult{
 		UpdatedEnrichments: make(map[string]types.FindingEnrichment, len(req.Enrichments)),
@@ -788,7 +1010,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 	outcomes := make(map[string]fileCheckOutcome, len(resolvedTargets))
 	for _, cid := range resolvedTargets {
 		enr := res.UpdatedEnrichments[cid]
-		outcome, warn := verifyFindingFileSpan(ctx, req.Sandbox, cid, enr.Lineage.ClaimLocation, req.SnapshotSHA, createdBy, now)
+		outcome, warn := verifyFindingFileSpan(ctx, req.Sandbox, cid, enr.Lineage.ClaimLocation, snapshotSHA, createdBy, now)
 		if warn != "" {
 			res.Warnings = append(res.Warnings, warn)
 		}
@@ -834,7 +1056,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 			Command:        slices.Clone(cached.cmdSlice),
 			ExitCode:       &exitCode,
 			OutputDigest:   types.SHA256Hex([]byte(cached.execRes.Output)),
-			SnapshotSHA:    req.SnapshotSHA,
+			SnapshotSHA:    snapshotSHA,
 			Summary:        summary,
 			ServerObserved: true,
 			ClaimVerified:  false,
@@ -852,7 +1074,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 		if outcome.rejected {
 			enr.ValidationState = types.ValidationRejected
 			enr.ValidationReason = outcome.reason
-			enr.ValidationSnapshotSHA = req.SnapshotSHA
+			enr.ValidationSnapshotSHA = snapshotSHA
 			enr.ValidationUpdatedAt = now
 			res.UpdatedEnrichments[cid] = enr
 			continue
@@ -871,17 +1093,34 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 					cmdArgv = tcmd.Cmd
 				}
 			}
-			if verr := ValidateCheckBoundToFinding(ownChk, enr, cmdArgv); verr != nil {
+			if snapshotSHA == "" {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("finding %s verification_check skipped: missing snapshot_sha", cid))
+			} else if verr := ValidateCheckBoundToFinding(ownChk, enr, cmdArgv); verr != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("finding %s verification_check rejected: %v", cid, verr))
 			} else {
 				evalRes := evaluateValidationCheck(ctx, req, ownChk, outcome, cmdCache, fmt.Sprintf("finding %s verification_check", cid))
 				res.Warnings = append(res.Warnings, evalRes.warnings...)
-				if evalRes.passed {
+				parsedLoc := parseFindingLocation(enr.Lineage.ClaimLocation)
+				spanProofReady := !evalRes.hasContent || (outcome.evidenceIdx >= 0 &&
+					outcome.evidence != nil &&
+					strings.TrimSpace(outcome.evidence.Path) != "" &&
+					outcome.evidence.StartLine > 0 &&
+					outcome.evidence.EndLine >= outcome.evidence.StartLine &&
+					strings.TrimSpace(outcome.evidence.ContentSHA256) != "" &&
+					(parsedLoc.isInline || parsedLoc.startLine <= 0 || (outcome.evidence.StartLine <= parsedLoc.startLine && outcome.evidence.EndLine >= parsedLoc.endLine)))
+				cmdProofReady := !evalRes.hasCmd || (len(evalRes.cmdCached.cmdSlice) > 0 && strings.TrimSpace(evalRes.cmdCached.cmdSlice[0]) != "")
+				if evalRes.passed && spanProofReady && cmdProofReady {
 					if evalRes.hasContent && outcome.evidenceIdx >= 0 {
 						contentSummary := strings.Join(evalRes.contentDetails, "; ")
+						if strings.TrimSpace(contentSummary) == "" {
+							contentSummary = "file span check verified"
+						}
+						res.NewEvidence[outcome.evidenceIdx].FindingIDs = appendUniqueString(res.NewEvidence[outcome.evidenceIdx].FindingIDs, cid)
+						res.NewEvidence[outcome.evidenceIdx].SnapshotSHA = snapshotSHA
 						res.NewEvidence[outcome.evidenceIdx].ClaimVerified = true
 						res.NewEvidence[outcome.evidenceIdx].ProofSource = "finding_check"
 						res.NewEvidence[outcome.evidenceIdx].CheckSummary = contentSummary
+						enr.EvidenceRefs = appendUniqueString(enr.EvidenceRefs, res.NewEvidence[outcome.evidenceIdx].ID)
 						confirmReasons = append(confirmReasons, fmt.Sprintf("file span predicate (%s)", contentSummary))
 					}
 					if evalRes.hasCmd {
@@ -895,7 +1134,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 							Command:        slices.Clone(evalRes.cmdCached.cmdSlice),
 							ExitCode:       &exitCode,
 							OutputDigest:   types.SHA256Hex([]byte(evalRes.cmdCached.execRes.Output)),
-							SnapshotSHA:    req.SnapshotSHA,
+							SnapshotSHA:    snapshotSHA,
 							Summary:        fmt.Sprintf("finding-bound command %s executed (exit_code=%d)", evalRes.cmdID, exitCode),
 							ServerObserved: true,
 							ClaimVerified:  true,
@@ -948,7 +1187,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 						StartLine:      outcome.evidence.StartLine,
 						EndLine:        outcome.evidence.EndLine,
 						ContentSHA256:  outcome.evidence.ContentSHA256,
-						SnapshotSHA:    req.SnapshotSHA,
+						SnapshotSHA:    snapshotSHA,
 						Summary:        fmt.Sprintf("ad-hoc file span probe %s:%d-%d", outcome.evidence.Path, outcome.evidence.StartLine, outcome.evidence.EndLine),
 						ServerObserved: true,
 						ClaimVerified:  false,
@@ -971,7 +1210,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 						Command:        slices.Clone(evalRes.cmdCached.cmdSlice),
 						ExitCode:       &exitCode,
 						OutputDigest:   types.SHA256Hex([]byte(evalRes.cmdCached.execRes.Output)),
-						SnapshotSHA:    req.SnapshotSHA,
+						SnapshotSHA:    snapshotSHA,
 						Summary:        fmt.Sprintf("ad-hoc command probe %s executed (exit_code=%d)", evalRes.cmdID, exitCode),
 						ServerObserved: true,
 						ClaimVerified:  false,
@@ -1012,7 +1251,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 			enr.ValidationReason = "no server-observed claim-specific evidence"
 		}
 
-		enr.ValidationSnapshotSHA = req.SnapshotSHA
+		enr.ValidationSnapshotSHA = snapshotSHA
 		enr.ValidationUpdatedAt = now
 		res.UpdatedEnrichments[cid] = enr
 	}

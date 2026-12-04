@@ -1226,6 +1226,13 @@ func redactImprovementTaskForCLI(t types.ImprovementTask) types.ImprovementTask 
 	t.VerificationMode = types.TaskVerificationMode(redactCLIString(string(t.VerificationMode)))
 	t.VerifyCommandIDs = redactStringSlice(t.VerifyCommandIDs)
 	t.BaselineSnapshotSHA = redactCLIString(t.BaselineSnapshotSHA)
+	if t.BaselineFileHashes != nil {
+		bfh := make(map[string]string, len(t.BaselineFileHashes))
+		for _, k := range sortedMapKeys(t.BaselineFileHashes) {
+			bfh[redactCLIString(k)] = redactCLIString(t.BaselineFileHashes[k])
+		}
+		t.BaselineFileHashes = bfh
+	}
 	t.ImplementedSnapshotSHA = redactCLIString(t.ImplementedSnapshotSHA)
 	if t.ImplementedFileHashes != nil {
 		fh := make(map[string]string, len(t.ImplementedFileHashes))

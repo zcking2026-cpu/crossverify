@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -95,7 +96,7 @@ func (p *AnthropicProvider) buildWireBody(req ProviderChatRequest) ([]byte, int,
 	if dialect != config.APIFormatAnthropicMessages {
 		return nil, 0, 0, fmt.Errorf("anthropic provider %q does not support api_format %q", p.name, dialect)
 	}
-	return buildAnthropicMessagesBody(req, true)
+	return buildAnthropicMessagesBody(req, true, p.recipientIdentityForRequest(req, dialect))
 }
 
 func (p *AnthropicProvider) estimateWireBytes(req ProviderChatRequest) (int, error) {
@@ -131,6 +132,10 @@ func (p *AnthropicProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (B
 }
 
 func (p *AnthropicProvider) Chat(ctx context.Context, req ProviderChatRequest) (ProviderChatResponse, error) {
+	dialect := strings.ToLower(strings.TrimSpace(req.Dialect))
+	if dialect == "" {
+		dialect = p.resolveDialect(req.Model)
+	}
 	raw, _, _, err := p.buildWireBody(req)
 	if err != nil {
 		return ProviderChatResponse{}, err
@@ -139,15 +144,15 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req ProviderChatRequest) (
 	if err != nil {
 		return ProviderChatResponse{}, err
 	}
-	return parseAnthropicMessagesResponse(p.name, body)
+	return parseAnthropicMessagesResponse(p.name, p.recipientIdentityForRequest(req, dialect), body)
 }
 
 type anthWireMsg struct {
-	Role    string           `json:"role"`
-	Content []map[string]any `json:"content"`
+	Role    string `json:"role"`
+	Content []any  `json:"content"`
 }
 
-func buildAnthropicMessagesBody(req ProviderChatRequest, enableEffortThinking bool) ([]byte, int, int, error) {
+func buildAnthropicMessagesBody(req ProviderChatRequest, enableEffortThinking bool, recipient types.RecipientIdentity) ([]byte, int, int, error) {
 	sysText := req.SystemPrompt
 	anthMsgs := make([]anthWireMsg, 0, len(req.Messages))
 
@@ -156,20 +161,22 @@ func buildAnthropicMessagesBody(req ProviderChatRequest, enableEffortThinking bo
 		cacheBreakpoints++
 	}
 
-	appendUserBlocks := func(blocks []map[string]any, toolResultFirst bool) {
+	appendUserBlocks := func(blocks []any, toolResultFirst bool) {
 		if len(anthMsgs) > 0 && anthMsgs[len(anthMsgs)-1].Role == "user" {
 			existing := anthMsgs[len(anthMsgs)-1].Content
 			if toolResultFirst {
 				// Keep tool_result blocks strictly before any non-tool_result blocks.
-				var toolRes, others []map[string]any
-				for _, b := range existing {
-					if bt, _ := b["type"].(string); bt == "tool_result" {
-						toolRes = append(toolRes, b)
-					} else {
-						others = append(others, b)
+				var toolRes, others []any
+				for _, item := range existing {
+					if b, ok := item.(map[string]any); ok {
+						if bt, _ := b["type"].(string); bt == "tool_result" {
+							toolRes = append(toolRes, item)
+							continue
+						}
 					}
+					others = append(others, item)
 				}
-				merged := make([]map[string]any, 0, len(existing)+len(blocks))
+				merged := make([]any, 0, len(existing)+len(blocks))
 				merged = append(merged, toolRes...)
 				merged = append(merged, blocks...)
 				merged = append(merged, others...)
@@ -204,7 +211,7 @@ func buildAnthropicMessagesBody(req ProviderChatRequest, enableEffortThinking bo
 				blk["cache_control"] = map[string]any{"type": "ephemeral"}
 				cacheBreakpoints++
 			}
-			appendUserBlocks([]map[string]any{blk}, false)
+			appendUserBlocks([]any{blk}, false)
 		case "tool":
 			blk := map[string]any{
 				"type":        "tool_result",
@@ -215,9 +222,21 @@ func buildAnthropicMessagesBody(req ProviderChatRequest, enableEffortThinking bo
 				blk["cache_control"] = map[string]any{"type": "ephemeral"}
 				cacheBreakpoints++
 			}
-			appendUserBlocks([]map[string]any{blk}, true)
+			appendUserBlocks([]any{blk}, true)
 		case "assistant":
-			blocks := make([]map[string]any, 0, 1+len(m.ToolCalls))
+			nativeCap := 0
+			emitNative := m.NativeThinking != nil && recipient.IsComplete() && m.NativeThinking.Recipient.Equals(recipient)
+			if emitNative {
+				nativeCap = len(m.NativeThinking.Blocks)
+			}
+			blocks := make([]any, 0, nativeCap+1+len(m.ToolCalls))
+			if emitNative {
+				for _, rawBlk := range m.NativeThinking.Blocks {
+					if isValidAnthropicThinkingBlock(rawBlk) {
+						blocks = append(blocks, rawBlk)
+					}
+				}
+			}
 			if m.Content != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
 			}
@@ -277,11 +296,11 @@ func buildAnthropicMessagesBody(req ProviderChatRequest, enableEffortThinking bo
 	return raw, maxOut, thinkingBudget, err
 }
 
-func parseAnthropicMessagesResponse(providerName string, body []byte) (ProviderChatResponse, error) {
+func parseAnthropicMessagesResponse(providerName string, recipient types.RecipientIdentity, body []byte) (ProviderChatResponse, error) {
 	usage := types.TokenUsage{Calls: 1}
 	var parsed struct {
-		StopReason string           `json:"stop_reason"`
-		Content    []map[string]any `json:"content"`
+		StopReason string            `json:"stop_reason"`
+		Content    []json.RawMessage `json:"content"`
 		Usage      *struct {
 			InputTokens              int `json:"input_tokens"`
 			OutputTokens             int `json:"output_tokens"`
@@ -304,9 +323,21 @@ func parseAnthropicMessagesResponse(providerName string, body []byte) (ProviderC
 
 	var textParts []string
 	var calls []CanonicalToolCall
-	for i, block := range parsed.Content {
+	var thinkingBlocks []json.RawMessage
+	for i, rawBlock := range parsed.Content {
+		var block map[string]any
+		if err := json.Unmarshal(rawBlock, &block); err != nil || block == nil {
+			continue
+		}
 		bt, _ := block["type"].(string)
 		switch bt {
+		case "thinking", "redacted_thinking":
+			if isValidAnthropicThinkingBlockMap(block) {
+				var compacted bytes.Buffer
+				if err := json.Compact(&compacted, rawBlock); err == nil {
+					thinkingBlocks = append(thinkingBlocks, append(json.RawMessage(nil), compacted.Bytes()...))
+				}
+			}
 		case "text":
 			if s, ok := block["text"].(string); ok {
 				textParts = append(textParts, s)
@@ -328,9 +359,17 @@ func parseAnthropicMessagesResponse(providerName string, body []byte) (ProviderC
 			})
 		}
 	}
+	var nativeThinking *ProviderNativeBlocks
+	if len(thinkingBlocks) > 0 && recipient.IsComplete() {
+		nativeThinking = &ProviderNativeBlocks{
+			Recipient: recipient,
+			Blocks:    thinkingBlocks,
+		}
+	}
 	return ProviderChatResponse{
 		AssistantText:   strings.Join(textParts, "\n"),
 		ToolCalls:       calls,
+		NativeThinking:  nativeThinking,
 		Usage:           usage,
 		RawFinishReason: parsed.StopReason,
 	}, nil

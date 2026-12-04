@@ -170,6 +170,7 @@ type ImprovementTask struct {
 	VerificationMode         TaskVerificationMode    `json:"verification_mode"`
 	VerifyCommandIDs         []string                `json:"verify_command_ids,omitempty"`
 	BaselineSnapshotSHA      string                  `json:"baseline_snapshot_sha,omitempty"`
+	BaselineFileHashes       map[string]string       `json:"baseline_file_hashes,omitempty"`
 	ImplementedSnapshotSHA   string                  `json:"implemented_snapshot_sha,omitempty"`
 	ImplementedFileHashes    map[string]string       `json:"implemented_file_hashes,omitempty"`
 	ReReviewAuditID          string                  `json:"re_review_audit_id,omitempty"`

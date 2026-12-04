@@ -415,9 +415,11 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 		StartLine:      10,
 		EndLine:        20,
 		ContentSHA256:  "abc",
+		SnapshotSHA:    "snap_replay_1",
 		ServerObserved: true,
 		ClaimVerified:  true,
 		ProofSource:    "finding_check",
+		CheckSummary:   `absent "validateToken("`,
 		CreatedAt:      now,
 	}
 	evClient := types.EvidenceReference{
@@ -431,15 +433,17 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 
 	enrichments := map[string]types.FindingEnrichment{
 		"fnd:r1:claude:F-001#1": {
-			FindingID:         "fnd:r1:claude:F-001#1",
-			Summary:           "Missing validateToken( check on protected route",
-			ClaimEvidence:     "pkg/a.go:10-20 skips validateToken(",
-			Severity:          types.SeverityHigh,
-			Category:          types.CategorySecurity,
-			RequirementClass:  types.ReqExplicit,
-			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:claude:F-001#1", ExpectedSubstring: "validateToken("},
-			ValidationState:   types.ValidationConfirmed,
-			EvidenceRefs:      []string{"ev_srv_1"},
+			FindingID:             "fnd:r1:claude:F-001#1",
+			Lineage:               types.FindingLineage{CanonicalID: "fnd:r1:claude:F-001#1", RawID: "F-001", ClaimLocation: "pkg/a.go:10-20"},
+			Summary:               "Missing validateToken( check on protected route",
+			ClaimEvidence:         "pkg/a.go:10-20 skips validateToken(",
+			Severity:              types.SeverityHigh,
+			Category:              types.CategorySecurity,
+			RequirementClass:      types.ReqExplicit,
+			VerificationCheck:     &types.FindingValidationCheck{FindingID: "fnd:r1:claude:F-001#1", ForbiddenSubstring: "validateToken("},
+			ValidationState:       types.ValidationConfirmed,
+			ValidationSnapshotSHA: "snap_replay_1",
+			EvidenceRefs:          []string{"ev_srv_1"},
 		},
 		"fnd:r1:claude:F-002#1": {
 			FindingID:        "fnd:r1:claude:F-002#1",
@@ -602,6 +606,329 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 		if len(again) != 3 || again[0].FindingID != "fnd:r1:codex:F-003#1" || again[2].FindingID != "fnd:r1:claude:F-002#1" {
 			t.Fatalf("non-deterministic FilterFindings order on iter %d: %+v", iter, again)
 		}
+	}
+}
+
+func TestPhase5ReplayStrictProofQualificationAndDigestSensitivity(t *testing.T) {
+	now := time.Date(2026, 12, 4, 15, 30, 0, 0, time.UTC)
+	fid := "fnd:r1:claude:F-010#1"
+	wantExit2 := 2
+	wrongExit0 := 0
+
+	baseCombinedEnr := types.FindingEnrichment{
+		FindingID:        fid,
+		Lineage:          types.FindingLineage{CanonicalID: fid, RawID: "F-010", ClaimLocation: "pkg/auth.go:10-20"},
+		Summary:          `Auth handler returns raw token without validateToken( check; repro_fail reports reproduced failure exit 2`,
+		ClaimEvidence:    `pkg/auth.go:10-20 returns raw token without calling validateToken(; repro_fail logs reproduced failure exit 2`,
+		ExpectedBehavior: "Call validateToken( before returning token",
+		ActualBehavior:   "Returns raw token directly",
+		RootCause:        "Missing validateToken( guard",
+		UserImpact:       "Unverified tokens bypass authentication",
+		VerificationCheck: &types.FindingValidationCheck{
+			FindingID:          fid,
+			ExpectedSubstring:  "return rawToken",
+			ForbiddenSubstring: "validateToken(",
+			CommandID:          "repro_fail",
+			ExpectedExitCode:   &wantExit2,
+			ExpectNonZeroExit:  true,
+			ExpectedOutput:     "reproduced failure exit 2",
+		},
+		ValidationState:       types.ValidationConfirmed,
+		ValidationSnapshotSHA: "snap_strict_1",
+		EvidenceRefs:          []string{"ev_span_1", "ev_cmd_1"},
+	}
+
+	evSpan := types.EvidenceReference{
+		ID:             "ev_span_1",
+		Kind:           types.EvidenceFileSpan,
+		FindingIDs:     []string{fid},
+		Path:           "pkg/auth.go",
+		StartLine:      10,
+		EndLine:        20,
+		ContentSHA256:  "sha_span_1",
+		SnapshotSHA:    "snap_strict_1",
+		Summary:        "verified file span pkg/auth.go:10-20",
+		ServerObserved: true,
+		ClaimVerified:  true,
+		ProofSource:    "finding_check",
+		CheckSummary:   `matched "return rawToken"; absent "validateToken("`,
+		CreatedBy:      "verifier",
+		CreatedAt:      now,
+	}
+	evCmd := types.EvidenceReference{
+		ID:             "ev_cmd_1",
+		Kind:           types.EvidenceVerifyCommand,
+		FindingIDs:     []string{fid},
+		CommandID:      "repro_fail",
+		Command:        []string{"go", "test", "-run", "TestRepro"},
+		ExitCode:       &wantExit2,
+		OutputDigest:   "sha_out_1",
+		SnapshotSHA:    "snap_strict_1",
+		Summary:        "finding-bound command repro_fail executed (exit_code=2)",
+		ServerObserved: true,
+		ClaimVerified:  true,
+		ProofSource:    "finding_check",
+		CheckSummary:   `command repro_fail (exit_code=2, nonzero_exit=2, output matched "reproduced failure exit 2")`,
+		CreatedBy:      "verifier",
+		CreatedAt:      now,
+	}
+	baseThread := types.DiscussionThread{
+		ID:           "thr_strict_1",
+		AuditID:      "aud_strict",
+		Topic:        "Validate token verification gap",
+		FindingIDs:   []string{fid},
+		Participants: []string{"primary", "claude"},
+		Status:       types.ThreadConverged,
+		CurrentRound: 2,
+		MaxRounds:    4,
+		Messages: []types.DiscussionMessage{
+			{
+				ID:           "msg_1",
+				ThreadID:     "thr_strict_1",
+				Sequence:     1,
+				Round:        1,
+				Author:       "claude",
+				AuthorType:   "reviewer",
+				RoleID:       "security",
+				Stance:       types.StanceClaim,
+				Content:      "auth.go skips validateToken(",
+				EvidenceRefs: []string{"ev_span_1"},
+				ProposalIDs:  []string{"prop_1"},
+				CreatedAt:    now,
+			},
+		},
+		Summary: &types.ThreadSummary{
+			OriginalClaim:        "Missing validateToken( check",
+			CompetingProposals:   []string{"prop_1: enforce validateToken("},
+			KeyCounterarguments:  []string{"caller does not pre-validate"},
+			VerifiedEvidenceRefs: []string{"ev_span_1"},
+			UnresolvedQuestions:  []string{"legacy endpoint compatibility?"},
+			GeneratedAt:          now,
+		},
+	}
+
+	makeClean := func() ReplayInput {
+		enr := cloneEnrichment(baseCombinedEnr)
+		span := evSpan
+		span.FindingIDs = slices.Clone(evSpan.FindingIDs)
+		cmd := evCmd
+		cmd.FindingIDs = slices.Clone(evCmd.FindingIDs)
+		cmd.Command = slices.Clone(evCmd.Command)
+		cmdExit := *evCmd.ExitCode
+		cmd.ExitCode = &cmdExit
+
+		th := baseThread
+		th.FindingIDs = slices.Clone(baseThread.FindingIDs)
+		th.Participants = slices.Clone(baseThread.Participants)
+		th.Messages = slices.Clone(baseThread.Messages)
+		for i := range th.Messages {
+			th.Messages[i].EvidenceRefs = slices.Clone(th.Messages[i].EvidenceRefs)
+			th.Messages[i].ProposalIDs = slices.Clone(th.Messages[i].ProposalIDs)
+		}
+		sumCopy := *baseThread.Summary
+		sumCopy.CompetingProposals = slices.Clone(baseThread.Summary.CompetingProposals)
+		sumCopy.KeyCounterarguments = slices.Clone(baseThread.Summary.KeyCounterarguments)
+		sumCopy.VerifiedEvidenceRefs = slices.Clone(baseThread.Summary.VerifiedEvidenceRefs)
+		sumCopy.UnresolvedQuestions = slices.Clone(baseThread.Summary.UnresolvedQuestions)
+		th.Summary = &sumCopy
+
+		return ReplayInput{
+			AuditID:     "aud_strict",
+			Enrichments: map[string]types.FindingEnrichment{fid: enr},
+			Evidence:    []types.EvidenceReference{span, cmd},
+			Threads:     []types.DiscussionThread{th},
+		}
+	}
+
+	baseRep := ReplayAuditState(makeClean())
+	if !baseRep.Verified || len(baseRep.Mismatches) != 0 {
+		t.Fatalf("expected clean combined replay to verify, got %+v", baseRep)
+	}
+	if !HasClaimVerifiedEvidence(fid, makeClean().Enrichments, makeClean().Evidence) {
+		t.Fatalf("expected HasClaimVerifiedEvidence == true for clean combined fixture")
+	}
+
+	// Ensure legitimate command IDs containing words like "timeout" or "failed" are not falsely rejected by CheckSummary validation.
+	cmdWordInput := makeClean()
+	cmdWordEnr := cmdWordInput.Enrichments[fid]
+	cmdWordEnr.VerificationCheck.CommandID = "check_timeout_absent"
+	cmdWordInput.Enrichments[fid] = cmdWordEnr
+	cmdWordInput.Evidence[1].CommandID = "check_timeout_absent"
+	cmdWordInput.Evidence[1].CheckSummary = `command check_timeout_absent (exit_code=2, output matched "reproduced failure exit 2")`
+	if rep := ReplayAuditState(cmdWordInput); !rep.Verified {
+		t.Fatalf("expected legitimate command ID containing 'timeout' to pass replay, got %+v", rep)
+	}
+
+	// Strict negative qualification cases (F-004).
+	negCases := []struct {
+		name   string
+		mutate func(*ReplayInput)
+	}{
+		{
+			name: "mismatched_snapshot_sha_on_span",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[0].SnapshotSHA = "snap_stale_other"
+			},
+		},
+		{
+			name: "mismatched_snapshot_sha_on_cmd",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[1].SnapshotSHA = "snap_stale_other"
+			},
+		},
+		{
+			name: "missing_validation_snapshot_sha_legacy_record",
+			mutate: func(in *ReplayInput) {
+				enr := in.Enrichments[fid]
+				enr.ValidationSnapshotSHA = ""
+				in.Enrichments[fid] = enr
+			},
+		},
+		{
+			name: "mismatched_command_id",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[1].CommandID = "other_cmd"
+			},
+		},
+		{
+			name: "contradicting_exit_code_expected_exit_code",
+			mutate: func(in *ReplayInput) {
+				badCode := 3
+				in.Evidence[1].ExitCode = &badCode
+			},
+		},
+		{
+			name: "contradicting_exit_code_nonzero_expectation",
+			mutate: func(in *ReplayInput) {
+				enr := in.Enrichments[fid]
+				enr.VerificationCheck.ExpectedExitCode = nil
+				enr.VerificationCheck.ExpectNonZeroExit = true
+				in.Enrichments[fid] = enr
+				in.Evidence[1].ExitCode = &wrongExit0
+			},
+		},
+		{
+			name: "missing_exit_code",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[1].ExitCode = nil
+			},
+		},
+		{
+			name: "missing_output_digest",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[1].OutputDigest = ""
+			},
+		},
+		{
+			name: "combined_check_missing_command_proof",
+			mutate: func(in *ReplayInput) {
+				in.Evidence = []types.EvidenceReference{in.Evidence[0]}
+			},
+		},
+		{
+			name: "combined_check_missing_file_span_proof",
+			mutate: func(in *ReplayInput) {
+				in.Evidence = []types.EvidenceReference{in.Evidence[1]}
+			},
+		},
+		{
+			name: "wrong_file_path_vs_claim_location",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[0].Path = "pkg/other.go"
+			},
+		},
+		{
+			name: "non_covering_line_span_vs_claim_location",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[0].StartLine = 12
+				in.Evidence[0].EndLine = 18
+			},
+		},
+		{
+			name: "missing_content_sha256",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[0].ContentSHA256 = ""
+			},
+		},
+		{
+			name: "empty_check_summary",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[0].CheckSummary = "   "
+			},
+		},
+		{
+			name: "failed_check_summary",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[0].CheckSummary = "failed: expected_substring not found"
+			},
+		},
+		{
+			name: "missing_bidirectional_finding_id_on_evidence",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[0].FindingIDs = nil
+			},
+		},
+		{
+			name: "missing_bidirectional_evidence_ref_on_enrichment",
+			mutate: func(in *ReplayInput) {
+				enr := in.Enrichments[fid]
+				enr.EvidenceRefs = []string{"ev_cmd_1"}
+				in.Enrichments[fid] = enr
+			},
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			in := makeClean()
+			tc.mutate(&in)
+			if HasClaimVerifiedEvidence(fid, in.Enrichments, in.Evidence) {
+				t.Fatalf("%s: HasClaimVerifiedEvidence unexpectedly returned true", tc.name)
+			}
+			if rep := ReplayAuditState(in); rep.Verified || len(rep.Mismatches) == 0 {
+				t.Fatalf("%s: ReplayAuditState unexpectedly verified: %+v", tc.name, rep)
+			}
+		})
+	}
+
+	// Digest sensitivity: mutating canonical evidence, finding, or thread content MUST change RecomputedStateDigest.
+	digestCases := []struct {
+		name   string
+		mutate func(*ReplayInput)
+	}{
+		{name: "ev_path", mutate: func(in *ReplayInput) { in.Evidence[0].Path = "pkg/alt.go" }},
+		{name: "ev_start_line", mutate: func(in *ReplayInput) { in.Evidence[0].StartLine = 9 }},
+		{name: "ev_end_line", mutate: func(in *ReplayInput) { in.Evidence[0].EndLine = 21 }},
+		{name: "ev_command_id", mutate: func(in *ReplayInput) { in.Evidence[1].CommandID = "repro_fail_v2" }},
+		{name: "ev_command_argv", mutate: func(in *ReplayInput) { in.Evidence[1].Command = []string{"go", "test", "-run", "TestOther"} }},
+		{name: "ev_exit_code", mutate: func(in *ReplayInput) { c := 5; in.Evidence[1].ExitCode = &c }},
+		{name: "ev_check_summary", mutate: func(in *ReplayInput) { in.Evidence[0].CheckSummary = `matched "return rawToken"` }},
+		{name: "ev_summary", mutate: func(in *ReplayInput) { in.Evidence[0].Summary = "altered summary" }},
+		{name: "ev_created_by", mutate: func(in *ReplayInput) { in.Evidence[0].CreatedBy = "other-verifier" }},
+		{name: "finding_claim_location", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.Lineage.ClaimLocation = "pkg/auth.go:10-21"; in.Enrichments[fid] = enr }},
+		{name: "finding_expected_behavior", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.ExpectedBehavior = "Altered expected"; in.Enrichments[fid] = enr }},
+		{name: "finding_actual_behavior", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.ActualBehavior = "Altered actual"; in.Enrichments[fid] = enr }},
+		{name: "finding_root_cause", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.RootCause = "Altered cause"; in.Enrichments[fid] = enr }},
+		{name: "finding_user_impact", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.UserImpact = "Altered impact"; in.Enrichments[fid] = enr }},
+		{name: "finding_raw_id", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.Lineage.RawID = "F-999"; in.Enrichments[fid] = enr }},
+		{name: "thread_topic", mutate: func(in *ReplayInput) { in.Threads[0].Topic = "Altered topic" }},
+		{name: "thread_finding_ids", mutate: func(in *ReplayInput) { in.Threads[0].FindingIDs = append(in.Threads[0].FindingIDs, "fnd:r1:claude:F-011#1") }},
+		{name: "thread_message_content", mutate: func(in *ReplayInput) { in.Threads[0].Messages[0].Content = "Altered debate message" }},
+		{name: "thread_summary_claim", mutate: func(in *ReplayInput) { in.Threads[0].Summary.OriginalClaim = "Altered claim" }},
+		{name: "thread_summary_counterarguments", mutate: func(in *ReplayInput) { in.Threads[0].Summary.KeyCounterarguments = []string{"altered counter"} }},
+		{name: "thread_summary_proposals", mutate: func(in *ReplayInput) { in.Threads[0].Summary.CompetingProposals = []string{"prop_2: alt"} }},
+		{name: "thread_summary_questions", mutate: func(in *ReplayInput) { in.Threads[0].Summary.UnresolvedQuestions = []string{"altered question?"} }},
+	}
+
+	for _, tc := range digestCases {
+		t.Run("digest_"+tc.name, func(t *testing.T) {
+			in := makeClean()
+			tc.mutate(&in)
+			mutRep := ReplayAuditState(in)
+			if mutRep.RecomputedStateDigest == baseRep.RecomputedStateDigest {
+				t.Fatalf("%s: mutating field did NOT change RecomputedStateDigest (%s)", tc.name, baseRep.RecomputedStateDigest)
+			}
+		})
 	}
 }
 

@@ -178,7 +178,7 @@ For full desktop setup (Antigravity plugin bundle, Codex Desktop, Claude Code, `
 
 | Provider `type` | Default `base_url` | Supported `api_format`(s) | Discovery Endpoint | Cost / Egress Notes |
 |---|---|---|---|---|
-| `magpie` | `http://127.0.0.1:3425/v1` | `openai_chat`, `anthropic_messages` | `GET /models` | Default gateway; set `billing_overhead_multiplier >= 1.0` or `supports_preflight_count: true` for budgeted runs. |
+| `magpie` | `http://127.0.0.1:3425/v1` | `openai_chat`, `anthropic_messages` | `GET /models` | Default gateway; requires a finite `billing_overhead_multiplier >= 1.0` on budgeted runs until real provider-backed preflight token counting is implemented. |
 | `openai_compat` | `https://api.openai.com/v1` | `openai_chat`, `openai_responses` | `GET /models` | Works with OpenAI or any OpenAI-compatible gateway; blocks all 3xx redirects fail-closed. |
 | `anthropic` | `https://api.anthropic.com` | `anthropic_messages` | `GET /v1/models` | Native `x-api-key`, `anthropic-version`, prompt `cache_control`, and `thinking.budget_tokens`. |
 | `google_gemini` | `https://generativelanguage.googleapis.com` | `gemini_generate_content` | `GET /v1beta/models` | Native `x-goog-api-key`, tool declarations, `thinkingConfig`, and `usageMetadata`. |
