@@ -1332,5 +1332,13 @@ func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
 		if resBenign := ParseCommandWithContext(`echo hello # benign comment`, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resBenign.Status != ParseOKNonGated {
 			t.Fatalf("DialectAuto benign `#` comment expected ParseOKNonGated, got %+v", resBenign)
 		}
+		// Fuzz-discovered POSIX process substitution & command substitution (`A<($A=00)`, `echo $($A=00)`,
+		// ``echo `$A=00` ``): POSIX sub-evaluations inside `<(...)`, `>(...)`, `$(...)`, and `` `...` ``
+		// must not inherit PowerShell scalar/$env: autoCompat under DialectAuto.
+		for _, procSub := range []string{`A<($A=00)`, `A>($A=00)`, `A<($env:A=1)`, `echo $($A=00)`, `echo $($env:A=1)`, "echo `$A=00`"} {
+			if resAuto := ParseCommandWithContext(procSub, ParseContext{BaseDir: "/repo", HostDialect: DialectAuto}); resAuto.Status != ParseUnsupported {
+				t.Fatalf("DialectAuto(%q) expected ParseUnsupported, got %+v", procSub, resAuto)
+			}
+		}
 	})
 }
