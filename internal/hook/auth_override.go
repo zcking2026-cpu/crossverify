@@ -94,7 +94,7 @@ func (a *Authorizer) authorizeWithOverride(
 }
 
 func verifyCommitOverride(req DeliveryRequest, resolved ResolvedGitTarget, overrideID string, commitBinding *types.PassBinding) (AuthDecision, *AuthDecision) {
-	stale, _ := workspaceMatchesBindingDetailed(resolved.RepoRoot, resolved.SelectedGitDir, resolved.GitOpts, commitBinding)
+	stale, _ := workspaceMatchesBindingDetailedWithOptions(resolved.RepoRoot, resolved.SelectedGitDir, resolved.GitOpts, commitBinding, req.AutoStageAll && !req.PartialCommit)
 	if len(stale) > 0 {
 		return overrideFail(DenialOverrideSnapshotStale, fmt.Sprintf("CrossVerify commit gate: workspace changed after human override %s was issued: %s. Issue a fresh `crossverify override` or re-run crossverify.",
 			overrideID, strings.Join(stale, ", ")))

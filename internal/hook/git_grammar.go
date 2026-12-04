@@ -204,6 +204,12 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 			spec.invalidErr = "CrossVerify push gate: ambiguous git push --delete without explicit remote and refspec; failing closed."
 			return spec
 		}
+		for _, rawRef := range pos[1:] {
+			if strings.TrimSpace(rawRef) == "" || strings.Contains(rawRef, ":") || strings.HasPrefix(rawRef, "^") {
+				spec.invalidErr = fmt.Sprintf("CrossVerify push gate: malformed git push --delete refspec %q; failing closed.", rawRef)
+				return spec
+			}
+		}
 		spec.deleteOnly = true
 		return spec
 	}
@@ -298,14 +304,16 @@ func parseMergeSourceRefs(args []string) []string {
 	return refs
 }
 
-// hasPartialCommitArgs reports whether arguments following `git commit` narrow the commit
-// to a subset of paths (explicit pathspecs, --only/-o, --include/-i, or --pathspec-from-file) (F-001).
-func hasPartialCommitArgs(args []string) bool {
+// parseCommitArgs parses `git commit` arguments for partial-path narrowing
+// (explicit pathspecs, --only/-o, --include/-i, or --pathspec-from-file)
+// and tracked auto-staging (-a / --all) (F-001).
+func parseCommitArgs(args []string) (partial bool, autoStageAll bool) {
 	takesNextLong := func(flag string) bool {
 		switch flag {
 		case "--message", "--file", "--reuse-message", "--reedit-message",
 			"--template", "--author", "--date", "--cleanup",
-			"--fixup", "--squash", "--trailer", "--unified", "--inter-hunk-context":
+			"--fixup", "--squash", "--trailer", "--unified", "--inter-hunk-context",
+			"--pathspec-from-file":
 			return true
 		}
 		return false
@@ -313,7 +321,10 @@ func hasPartialCommitArgs(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
-			return i+1 < len(args)
+			if i+1 < len(args) {
+				partial = true
+			}
+			break
 		}
 		if strings.HasPrefix(tok, "--") && len(tok) > 2 {
 			base := tok
@@ -323,7 +334,11 @@ func hasPartialCommitArgs(args []string) bool {
 				hasEq = true
 			}
 			if base == "--only" || base == "--include" || strings.HasPrefix(base, "--pathspec-from") {
-				return true
+				partial = true
+			} else if !hasEq && base == "--all" {
+				autoStageAll = true
+			} else if !hasEq && base == "--no-all" {
+				autoStageAll = false
 			}
 			if !hasEq && takesNextLong(base) {
 				i++
@@ -336,19 +351,30 @@ func hasPartialCommitArgs(args []string) bool {
 				ch := flags[k]
 				switch ch {
 				case 'o', 'i':
-					return true
+					partial = true
+				case 'a':
+					autoStageAll = true
 				case 'm', 'F', 'C', 'c', 't', 'U':
 					if k == len(flags)-1 {
 						i++
 					}
 					k = len(flags)
+				case 'S', 'u':
+					k = len(flags)
 				}
 			}
 			continue
 		}
-		return true
+		partial = true
 	}
-	return false
+	return partial, autoStageAll
+}
+
+// hasPartialCommitArgs reports whether arguments following `git commit` narrow the commit
+// to a subset of paths (explicit pathspecs, --only/-o, --include/-i, or --pathspec-from-file) (F-001).
+func hasPartialCommitArgs(args []string) bool {
+	partial, _ := parseCommitArgs(args)
+	return partial
 }
 
 func normalizePushConfigOverride(raw string) (kv string, allowed bool, errMsg string) {
@@ -1203,6 +1229,11 @@ func evaluateGatedGitSubcommand(
 	} else if *st.unknownBranchTainted {
 		hintState.detached = true
 	}
+	partialCommit := false
+	autoStageAll := false
+	if action == "commit" {
+		partialCommit, autoStageAll = parseCommitArgs(subArgVals)
+	}
 	tgt := commitTarget{
 		action:              action,
 		workDir:             st.curDir,
@@ -1215,7 +1246,8 @@ func evaluateGatedGitSubcommand(
 		branchHintDetached:  hintState.detached,
 		mutatedBeforePush:   mutatedBeforePush,
 		mutatedBeforeMerge:  mutatedBeforeMerge,
-		partialPathspecs:    action == "commit" && hasPartialCommitArgs(subArgVals),
+		partialPathspecs:    partialCommit,
+		autoStageAll:        autoStageAll,
 		overrideToken:       st.overrideToken,
 		targetRefs:          targetRefs,
 		pushSpec:            pSpec,

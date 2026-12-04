@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -468,9 +469,294 @@ func formatUsageSummary(u types.TokenUsage) string {
 	return fmt.Sprintf("prompt=%d completion=%d%s total=%d (%s)", u.PromptTokens, u.CompletionTokens, extra, u.TotalTokens, status)
 }
 
+func redactStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = hook.RedactSensitiveTokens(s)
+	}
+	return out
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func redactFindingForCLI(f types.Finding) types.Finding {
+	f.OptionID = hook.RedactSensitiveTokens(f.OptionID)
+	f.Location = hook.RedactSensitiveTokens(f.Location)
+	f.Summary = hook.RedactSensitiveTokens(f.Summary)
+	f.Evidence = hook.RedactSensitiveTokens(f.Evidence)
+	f.CounterexampleOrImpact = hook.RedactSensitiveTokens(f.CounterexampleOrImpact)
+	f.WhyTestsMissedIt = hook.RedactSensitiveTokens(f.WhyTestsMissedIt)
+	f.MinimalFix = hook.RedactSensitiveTokens(f.MinimalFix)
+	return f
+}
+
+func redactFindingsForCLI(in []types.Finding) []types.Finding {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.Finding, len(in))
+	for i, f := range in {
+		out[i] = redactFindingForCLI(f)
+	}
+	return out
+}
+
+func redactOptionEvaluationForCLI(oe *types.OptionEvaluation) *types.OptionEvaluation {
+	if oe == nil {
+		return nil
+	}
+	cp := *oe
+	cp.RecommendedOption = hook.RedactSensitiveTokens(cp.RecommendedOption)
+	cp.Rationale = hook.RedactSensitiveTokens(cp.Rationale)
+	cp.SuggestedAlternative = hook.RedactSensitiveTokens(cp.SuggestedAlternative)
+	if oe.Options != nil {
+		cp.Options = make([]types.OptionAssessment, len(oe.Options))
+		for i, opt := range oe.Options {
+			opt.OptionID = hook.RedactSensitiveTokens(opt.OptionID)
+			opt.Title = hook.RedactSensitiveTokens(opt.Title)
+			opt.Pros = redactStringSlice(opt.Pros)
+			opt.Cons = redactStringSlice(opt.Cons)
+			opt.Dealbreakers = redactStringSlice(opt.Dealbreakers)
+			opt.CodebaseEvidence = redactStringSlice(opt.CodebaseEvidence)
+			cp.Options[i] = opt
+		}
+	}
+	return &cp
+}
+
+func redactRoundResultForCLI(rr *types.RoundResult) *types.RoundResult {
+	if rr == nil {
+		return nil
+	}
+	cp := *rr
+	cp.Summary = hook.RedactSensitiveTokens(cp.Summary)
+	if rr.DerivedInvariants != nil {
+		cp.DerivedInvariants = make([]types.DerivedInvariant, len(rr.DerivedInvariants))
+		for i, inv := range rr.DerivedInvariants {
+			inv.Description = hook.RedactSensitiveTokens(inv.Description)
+			inv.SourceRef = hook.RedactSensitiveTokens(inv.SourceRef)
+			cp.DerivedInvariants[i] = inv
+		}
+	}
+	if rr.Stage1PlanChecks != nil {
+		cp.Stage1PlanChecks = make([]types.Stage1Check, len(rr.Stage1PlanChecks))
+		for i, chk := range rr.Stage1PlanChecks {
+			chk.Requirement = hook.RedactSensitiveTokens(chk.Requirement)
+			chk.Evidence = hook.RedactSensitiveTokens(chk.Evidence)
+			cp.Stage1PlanChecks[i] = chk
+		}
+	}
+	if rr.Stage2CodeAndTests.CommandsRun != nil {
+		cp.Stage2CodeAndTests.CommandsRun = make([]types.ExecutedCommandResult, len(rr.Stage2CodeAndTests.CommandsRun))
+		for i, cmd := range rr.Stage2CodeAndTests.CommandsRun {
+			cmd.CommandID = hook.RedactSensitiveTokens(cmd.CommandID)
+			cmd.Command = redactStringSlice(cmd.Command)
+			cmd.Output = hook.RedactSensitiveTokens(cmd.Output)
+			cmd.Reason = hook.RedactSensitiveTokens(cmd.Reason)
+			cp.Stage2CodeAndTests.CommandsRun[i] = cmd
+		}
+	}
+	cp.Stage2CodeAndTests.RequestedHostCommands = redactStringSlice(rr.Stage2CodeAndTests.RequestedHostCommands)
+	cp.Stage2CodeAndTests.Findings = redactFindingsForCLI(rr.Stage2CodeAndTests.Findings)
+	cp.Stage3SecurityInvariants.Findings = redactFindingsForCLI(rr.Stage3SecurityInvariants.Findings)
+	cp.OptionEvaluation = redactOptionEvaluationForCLI(rr.OptionEvaluation)
+	cp.Findings = redactFindingsForCLI(rr.Findings)
+	cp.GateNotes = redactStringSlice(rr.GateNotes)
+	return &cp
+}
+
+func redactSynthesizedReportForCLI(sr *types.SynthesizedReport) *types.SynthesizedReport {
+	if sr == nil {
+		return nil
+	}
+	cp := *sr
+	if sr.PerModelVerdicts != nil {
+		cp.PerModelVerdicts = make(map[string]types.Verdict, len(sr.PerModelVerdicts))
+		for _, k := range sortedMapKeys(sr.PerModelVerdicts) {
+			cp.PerModelVerdicts[hook.RedactSensitiveTokens(k)] = sr.PerModelVerdicts[k]
+		}
+	}
+	if sr.PerModelResults != nil {
+		cp.PerModelResults = make(map[string]*types.RoundResult, len(sr.PerModelResults))
+		for _, k := range sortedMapKeys(sr.PerModelResults) {
+			cp.PerModelResults[hook.RedactSensitiveTokens(k)] = redactRoundResultForCLI(sr.PerModelResults[k])
+		}
+	}
+	if sr.UsedModels != nil {
+		cp.UsedModels = make(map[string]string, len(sr.UsedModels))
+		for _, k := range sortedMapKeys(sr.UsedModels) {
+			cp.UsedModels[hook.RedactSensitiveTokens(k)] = hook.RedactSensitiveTokens(sr.UsedModels[k])
+		}
+	}
+	if sr.FailedModels != nil {
+		cp.FailedModels = make(map[string]string, len(sr.FailedModels))
+		for _, k := range sortedMapKeys(sr.FailedModels) {
+			cp.FailedModels[hook.RedactSensitiveTokens(k)] = hook.RedactSensitiveTokens(sr.FailedModels[k])
+		}
+	}
+	if sr.ConsensusIssues != nil {
+		cp.ConsensusIssues = make([]types.CorrelationGroup, len(sr.ConsensusIssues))
+		for i, cg := range sr.ConsensusIssues {
+			cg.Location = hook.RedactSensitiveTokens(cg.Location)
+			cg.FindingIDs = slices.Clone(cg.FindingIDs)
+			cg.Models = redactStringSlice(cg.Models)
+			cp.ConsensusIssues[i] = cg
+		}
+	}
+	if sr.SingleModelCatches != nil {
+		cp.SingleModelCatches = make([]types.SingleModelCatch, len(sr.SingleModelCatches))
+		for i, smc := range sr.SingleModelCatches {
+			smc.ModelAlias = hook.RedactSensitiveTokens(smc.ModelAlias)
+			smc.Finding = redactFindingForCLI(smc.Finding)
+			cp.SingleModelCatches[i] = smc
+		}
+	}
+	if sr.DirectDisagreements != nil {
+		cp.DirectDisagreements = make([]types.Disagreement, len(sr.DirectDisagreements))
+		for i, d := range sr.DirectDisagreements {
+			d.Area = hook.RedactSensitiveTokens(d.Area)
+			d.Note = hook.RedactSensitiveTokens(d.Note)
+			if d.ModelVerdicts != nil {
+				mv := make(map[string]types.Verdict, len(d.ModelVerdicts))
+				for _, k := range sortedMapKeys(d.ModelVerdicts) {
+					mv[hook.RedactSensitiveTokens(k)] = d.ModelVerdicts[k]
+				}
+				d.ModelVerdicts = mv
+			}
+			cp.DirectDisagreements[i] = d
+		}
+	}
+	cp.AllRequestedHostCmds = redactStringSlice(sr.AllRequestedHostCmds)
+	return &cp
+}
+
+func redactCompactSummaryForCLI(cs *transport.CompactAuditSummary) *transport.CompactAuditSummary {
+	if cs == nil {
+		return nil
+	}
+	cp := *cs
+	cp.Summary = hook.RedactSensitiveTokens(cp.Summary)
+	if cs.SeverityCounts != nil {
+		cp.SeverityCounts = make(map[string]int, len(cs.SeverityCounts))
+		for k, v := range cs.SeverityCounts {
+			cp.SeverityCounts[k] = v
+		}
+	}
+	cp.BlockingSummaries = redactStringSlice(cs.BlockingSummaries)
+	if cs.SuggestedFixGroups != nil {
+		cp.SuggestedFixGroups = make(map[string][]string, len(cs.SuggestedFixGroups))
+		for _, k := range sortedMapKeys(cs.SuggestedFixGroups) {
+			cp.SuggestedFixGroups[hook.RedactSensitiveTokens(k)] = redactStringSlice(cs.SuggestedFixGroups[k])
+		}
+	}
+	cp.RequestedHostCommands = redactStringSlice(cs.RequestedHostCommands)
+	cp.OptionEvaluation = redactOptionEvaluationForCLI(cs.OptionEvaluation)
+	if cs.PerModelOptionEvaluations != nil {
+		cp.PerModelOptionEvaluations = make(map[string]*types.OptionEvaluation, len(cs.PerModelOptionEvaluations))
+		for _, k := range sortedMapKeys(cs.PerModelOptionEvaluations) {
+			cp.PerModelOptionEvaluations[hook.RedactSensitiveTokens(k)] = redactOptionEvaluationForCLI(cs.PerModelOptionEvaluations[k])
+		}
+	}
+	cp.GateNotes = redactStringSlice(cs.GateNotes)
+	cp.DetailHint = hook.RedactSensitiveTokens(cp.DetailHint)
+	return &cp
+}
+
+func redactApprovalSummaryForCLI(a *transport.ApprovalSummary) *transport.ApprovalSummary {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	cp.Reason = hook.RedactSensitiveTokens(cp.Reason)
+	cp.AcknowledgedIDs = slices.Clone(a.AcknowledgedIDs)
+	if a.Binding != nil {
+		b := *a.Binding
+		if a.Binding.FileHashes != nil {
+			b.FileHashes = make(map[string]string, len(a.Binding.FileHashes))
+			for _, k := range sortedMapKeys(a.Binding.FileHashes) {
+				b.FileHashes[hook.RedactSensitiveTokens(k)] = a.Binding.FileHashes[k]
+			}
+		}
+		if a.Binding.StagedFileHashes != nil {
+			b.StagedFileHashes = make(map[string]string, len(a.Binding.StagedFileHashes))
+			for _, k := range sortedMapKeys(a.Binding.StagedFileHashes) {
+				b.StagedFileHashes[hook.RedactSensitiveTokens(k)] = a.Binding.StagedFileHashes[k]
+			}
+		}
+		b.DeletedFiles = redactStringSlice(a.Binding.DeletedFiles)
+		cp.Binding = &b
+	}
+	return &cp
+}
+
+func redactTelemetryForCLI(rt *types.RoundTelemetry) *types.RoundTelemetry {
+	if rt == nil {
+		return nil
+	}
+	cp := *rt
+	if rt.ByModel != nil {
+		cp.ByModel = make(map[string]types.TokenUsage, len(rt.ByModel))
+		for _, k := range sortedMapKeys(rt.ByModel) {
+			cp.ByModel[hook.RedactSensitiveTokens(k)] = rt.ByModel[k]
+		}
+	}
+	if rt.Attempts != nil {
+		cp.Attempts = make([]types.AttemptTelemetry, len(rt.Attempts))
+		for i, att := range rt.Attempts {
+			att.ModelAlias = hook.RedactSensitiveTokens(att.ModelAlias)
+			att.Model = hook.RedactSensitiveTokens(att.Model)
+			att.Error = hook.RedactSensitiveTokens(att.Error)
+			cp.Attempts[i] = att
+		}
+	}
+	return &cp
+}
+
+// redactAuditResponseForCLI returns a non-mutating redacted copy of resp for CLI JSON output,
+// masking sensitive override bearer tokens in diagnostic and report strings while preserving
+// JSON keys, structure, value types, core metadata, and non-sensitive content.
+func redactAuditResponseForCLI(resp *transport.AuditResponse) *transport.AuditResponse {
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	cp.HostFamily = hook.RedactSensitiveTokens(cp.HostFamily)
+	cp.Reviewers = redactStringSlice(resp.Reviewers)
+	cp.NextAction = hook.RedactSensitiveTokens(cp.NextAction)
+	if resp.Progress != nil {
+		p := *resp.Progress
+		p.ModelAlias = hook.RedactSensitiveTokens(p.ModelAlias)
+		p.Activity = hook.RedactSensitiveTokens(p.Activity)
+		cp.Progress = &p
+	}
+	cp.Report = redactRoundResultForCLI(resp.Report)
+	cp.MultiModelReport = redactSynthesizedReportForCLI(resp.MultiModelReport)
+	cp.CompactSummary = redactCompactSummaryForCLI(resp.CompactSummary)
+	cp.SessionPath = hook.RedactSensitiveTokens(cp.SessionPath)
+	cp.HumanApproval = redactApprovalSummaryForCLI(resp.HumanApproval)
+	cp.LatestTelemetry = redactTelemetryForCLI(resp.LatestTelemetry)
+	if resp.CumulativeUsage != nil {
+		u := *resp.CumulativeUsage
+		cp.CumulativeUsage = &u
+	}
+	cp.Warnings = redactStringSlice(resp.Warnings)
+	cp.Error = hook.RedactSensitiveTokens(cp.Error)
+	return &cp
+}
+
 func printAuditResult(w io.Writer, resp *transport.AuditResponse, asJSON bool) {
 	if asJSON {
-		b, _ := json.MarshalIndent(resp, "", "  ")
+		b, _ := json.MarshalIndent(redactAuditResponseForCLI(resp), "", "  ")
 		fmt.Fprintln(w, string(b))
 		return
 	}

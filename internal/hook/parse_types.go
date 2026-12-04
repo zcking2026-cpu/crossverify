@@ -129,6 +129,7 @@ type commitTarget struct {
 	mutatedBeforePush   bool   // true when an earlier ref-mutating or HEAD-moving command touched the repo before push
 	mutatedBeforeMerge  bool   // true when an earlier ref-mutating command touched the repo before merge (F-012)
 	partialPathspecs    bool
+	autoStageAll        bool
 	overrideToken       string // CROSSVERIFY_OVERRIDE_TOKEN scoped to this specific command segment
 	targetRefs          []string
 	pushSpec            pushTargetSpec

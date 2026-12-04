@@ -319,6 +319,11 @@ func verifyLFSPointerAgainstWorkingTree(repoRoot string, gitOpts sandbox.GitRunO
 	return true
 }
 
+func gitCheckAttrFilter(repoRoot string, gitOpts sandbox.GitRunOptions, relSlash string) string {
+	guardGitExec("gitCheckAttrFilter")
+	return sandbox.CheckGitFilterAttr(context.Background(), repoRoot, gitOpts, relSlash)
+}
+
 // isVerifiedGitLFSMatch cryptographically verifies a Git LFS pointer blob in the index against
 // the live hydrated working-tree file in pure Go without ever executing filter.lfs.clean (F-004).
 func isVerifiedGitLFSMatch(repoRoot string, gitOpts sandbox.GitRunOptions, relSlash, expectedSig string, useFilemode bool) (matched bool, filterAttr string) {
@@ -376,6 +381,13 @@ func verifyStagedFilteredEntry(repoRoot string, gitOpts sandbox.GitRunOptions, b
 // workspaceMatchesBindingDetailed compares the live Git HEAD, index, and working tree strictly against
 // binding's cryptographic snapshot with zero filesystem mtime fallback.
 func workspaceMatchesBindingDetailed(repoRoot, selectedGitDir string, gitOpts sandbox.GitRunOptions, binding *types.PassBinding) ([]string, DenialCode) {
+	return workspaceMatchesBindingDetailedWithOptions(repoRoot, selectedGitDir, gitOpts, binding, false)
+}
+
+// workspaceMatchesBindingDetailedWithOptions compares the live Git HEAD, index, and working tree
+// strictly against binding's cryptographic snapshot, optionally honoring prospective `git commit -a`/`--all`
+// tracked auto-staging without ever mutating the live index or executing repository clean filters.
+func workspaceMatchesBindingDetailedWithOptions(repoRoot, selectedGitDir string, gitOpts sandbox.GitRunOptions, binding *types.PassBinding, autoStageAll bool) ([]string, DenialCode) {
 	_ = selectedGitDir
 	if binding == nil || binding.GitUnavailable || !hasCompleteSnapshot(binding) {
 		return []string{"<incomplete binding snapshot>"}, DenialSnapshotMismatch
@@ -465,6 +477,39 @@ func workspaceMatchesBindingDetailed(repoRoot, selectedGitDir string, gitOpts sa
 		return false, false
 	}
 
+	verifyAutoStageWorktreeEntry := func(relSlash string, isIndexDiverged bool) (hitLimit bool) {
+		expectedSig, exists := binding.FileHashes[relSlash]
+		filterAttr := gitCheckAttrFilter(repoRoot, gitOpts, relSlash)
+		if filterAttr == "lfs" {
+			idxMode, idxOID := gitStagedModeAndOID(repoRoot, gitOpts, relSlash)
+			if exists && expectedSig != "" && verifyLFSPointerAgainstWorkingTree(repoRoot, gitOpts, relSlash, idxMode, idxOID, expectedSig, useFilemode) {
+				seenCurrentHashes[relSlash] = true
+				seenStagedHashes[relSlash] = true
+				return false
+			}
+			if isIndexDiverged {
+				return addStale(relSlash+" (index/worktree diverged)", DenialIndexWorktreeDiverged)
+			}
+			if exists && expectedSig != "" {
+				return addStale(relSlash+" (LFS working-tree change is not staged as a verified pointer; stage it with git add and re-run crossverify)", DenialSnapshotMismatch)
+			}
+			return addStale(relSlash+" (content or mode differs from verified review)", DenialSnapshotMismatch)
+		}
+		if filterAttr != "" && filterAttr != "unspecified" && filterAttr != "unset" {
+			return addStale(fmt.Sprintf("%s (content-transforming clean filter %q cannot be auto-staged safely before execution; stage it with git add and re-run crossverify)", relSlash, filterAttr), DenialSnapshotMismatch)
+		}
+		actualSig := gitWorkingTreeModeAndOID(repoRoot, gitOpts, relSlash, useFilemode)
+		if !exists || expectedSig == "" || actualSig == "" || actualSig != expectedSig {
+			if isIndexDiverged {
+				return addStale(relSlash+" (index/worktree diverged)", DenialIndexWorktreeDiverged)
+			}
+			return addStale(relSlash+" (content or mode differs from verified review)", DenialSnapshotMismatch)
+		}
+		seenCurrentHashes[relSlash] = true
+		seenStagedHashes[relSlash] = true
+		return false
+	}
+
 	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
 		statusCode, oldPath, rel, ok := sandbox.ParseGitPorcelainLine(line)
 		if !ok || rel == "" {
@@ -475,7 +520,50 @@ func workspaceMatchesBindingDetailed(repoRoot, selectedGitDir string, gitOpts sa
 
 		isStaged := statusCode[0] != ' ' && statusCode[0] != '?'
 		if isStaged && statusCode[1] != ' ' {
-			if statusCode[0] != 'D' && statusCode[1] != 'D' && statusCode[0] != 'U' && statusCode[1] != 'U' {
+			isUnmerged := statusCode == "DD" || statusCode == "AA" || statusCode[0] == 'U' || statusCode[1] == 'U'
+			if autoStageAll && !isUnmerged && statusCode[0] != 'D' {
+				if statusCode[1] == 'D' {
+					if statusCode[0] == 'M' || statusCode[0] == 'R' || statusCode[0] == 'T' {
+						if statusCode[0] == 'R' && oldPath != "" {
+							staleAdded, hitLimit := verifyStagedRenameSource(oldPath)
+							if hitLimit {
+								break
+							}
+							if staleAdded {
+								continue
+							}
+						}
+						seenCurrentDeleted[relSlash] = true
+						seenStagedDeleted[relSlash] = true
+						if !verifiedDeleted[relSlash] {
+							if addStale(relSlash+" (deleted)", DenialFileDeleted) {
+								break
+							}
+						}
+						continue
+					}
+					if addStale(relSlash+" (index/worktree diverged)", DenialIndexWorktreeDiverged) {
+						break
+					}
+					continue
+				}
+				if statusCode[1] == 'M' || statusCode[1] == 'T' {
+					if statusCode[0] == 'R' && oldPath != "" {
+						staleAdded, hitLimit := verifyStagedRenameSource(oldPath)
+						if hitLimit {
+							break
+						}
+						if staleAdded {
+							continue
+						}
+					}
+					if verifyAutoStageWorktreeEntry(relSlash, true) {
+						break
+					}
+					continue
+				}
+			}
+			if !autoStageAll && !isUnmerged && statusCode[0] != 'D' && statusCode[1] != 'D' {
 				if expectedSig, exists := binding.FileHashes[relSlash]; exists && expectedSig != "" {
 					matched, filtErr := verifyStagedFilteredEntry(repoRoot, gitOpts, binding, relSlash, expectedSig, useFilemode)
 					if matched {
@@ -518,7 +606,7 @@ func workspaceMatchesBindingDetailed(repoRoot, selectedGitDir string, gitOpts sa
 
 		if statusCode[0] == 'D' || statusCode[1] == 'D' {
 			seenCurrentDeleted[relSlash] = true
-			if statusCode[0] == 'D' {
+			if statusCode[0] == 'D' || autoStageAll {
 				seenStagedDeleted[relSlash] = true
 			}
 			if !verifiedDeleted[relSlash] {
@@ -553,6 +641,10 @@ func workspaceMatchesBindingDetailed(repoRoot, selectedGitDir string, gitOpts sa
 			} else if addStale(relSlash+" (content or mode differs from verified review)", DenialSnapshotMismatch) {
 				break
 			}
+		} else if autoStageAll && (statusCode == " M" || statusCode == " T") {
+			if verifyAutoStageWorktreeEntry(relSlash, false) {
+				break
+			}
 		} else {
 			if statusCode == " M" {
 				if matched, _ := isVerifiedGitLFSMatch(repoRoot, gitOpts, relSlash, expectedSig, useFilemode); matched {
@@ -564,7 +656,7 @@ func workspaceMatchesBindingDetailed(repoRoot, selectedGitDir string, gitOpts sa
 				}
 			}
 			actualSig := gitWorkingTreeModeAndOID(repoRoot, gitOpts, relSlash, useFilemode)
-			if actualSig == "" {
+			if actualSig == "" && (statusCode == "??" || !autoStageAll) {
 				if linfo, lerr := os.Lstat(full); lerr != nil || linfo.IsDir() {
 					continue
 				}

@@ -359,6 +359,122 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 			t.Fatalf("2a commit message = %q, want %q", msg, "reviewed via -am")
 		}
 
+		// 2a-parity: prospective auto-stage (`git commit -am`) with real installed .git/hooks/pre-commit.
+		t.Run("2a_prospective_autostage_am_parity", func(t *testing.T) {
+			ep := newParityEnv(t, true)
+			tNow := time.Now().UTC()
+			appPath := filepath.Join(ep.repoDir, "app.go")
+
+			// (i) Reviewed unstaged tracked edit (saveV2Pass WITHOUT `git add`) ->
+			// plain `git commit` denies, `git commit -am` allows in PreToolUse without touching `.git/index`,
+			// and real `git commit -am` succeeds through installed .git/hooks/pre-commit with exact reviewed content.
+			reviewedContentV1 := "package app\nfunc Base() int { return 201 }\n"
+			if err := os.WriteFile(appPath, []byte(reviewedContentV1), 0o600); err != nil {
+				t.Fatalf("write app.go (i): %v", err)
+			}
+			ep.saveV2Pass("aud_2a_unstaged", ep.repoDir, tNow)
+
+			if dec, _ := ep.runPreTool(ep.repoDir, `git commit -m "unstaged without -a"`); dec != "deny" {
+				t.Fatalf("2a-parity(i) PreTool without -a on unstaged edit MUST deny, got %s", dec)
+			}
+			beforeStage := mustGit(t, ep.repoDir, ep.sessDir, nil, "ls-files", "--stage")
+			if dec, reason := ep.runPreTool(ep.repoDir, `git commit -am "unstaged reviewed"`); dec != "allow" {
+				t.Fatalf("2a-parity(i) PreTool(-am) on reviewed unstaged edit expected allow, got %s (%s)", dec, reason)
+			}
+			if cached := mustGit(t, ep.repoDir, ep.sessDir, nil, "diff", "--cached", "--name-only"); cached != "" {
+				t.Fatalf("2a-parity(i) live .git/index mutated by PreToolUse; cached=%q", cached)
+			}
+			if afterStage := mustGit(t, ep.repoDir, ep.sessDir, nil, "ls-files", "--stage"); afterStage != beforeStage {
+				t.Fatalf("2a-parity(i) live .git/index stage entries mutated: before=%q after=%q", beforeStage, afterStage)
+			}
+			rawStatCmd := exec.Command("git", "-C", ep.repoDir, "status", "--porcelain=v1")
+			rawStatCmd.Env = sanitizedGitEnv(ep.sessDir)
+			rawStatOut, rerr := rawStatCmd.CombinedOutput()
+			if rerr != nil || strings.TrimRight(string(rawStatOut), "\r\n") != " M app.go" {
+				t.Fatalf("2a-parity(i) expected unstaged ' M app.go' before commit, err=%v out=%q", rerr, string(rawStatOut))
+			}
+			if dec := ep.auth.AuthorizeDelivery(hook.DeliveryRequest{Action: hook.DeliveryCommit, WorkDir: ep.repoDir, AutoStageAll: true, Now: tNow}); !dec.Allowed || dec.AuthorizedBy != "pass_binding" {
+				t.Fatalf("2a-parity(i) Auth(AutoStageAll=true) expected allow(pass_binding), got %+v", dec)
+			}
+			mustGit(t, ep.repoDir, ep.sessDir, nil, "commit", "-am", "unstaged reviewed")
+			if got := mustGit(t, ep.repoDir, ep.sessDir, nil, "show", "HEAD:app.go"); got != strings.TrimSpace(reviewedContentV1) {
+				t.Fatalf("2a-parity(i) committed app.go = %q, want %q", got, strings.TrimSpace(reviewedContentV1))
+			}
+
+			// (ii) Reviewed unstaged tracked edit authorized via commit HumanOverride (no PASS session).
+			epOvr := newParityEnv(t, true)
+			epOvr.assertNoSessionsExist()
+			ovrAppPath := filepath.Join(epOvr.repoDir, "app.go")
+			overrideContent := "package app\nfunc Base() int { return 202 }\n"
+			if err := os.WriteFile(ovrAppPath, []byte(overrideContent), 0o600); err != nil {
+				t.Fatalf("write app.go (ii): %v", err)
+			}
+			sbOvr, err := sandbox.New(epOvr.repoDir, nil, nil)
+			if err != nil {
+				t.Fatalf("sandbox.New (ii): %v", err)
+			}
+			gcOvr := sbOvr.CollectTrustedGitContext(context.Background(), "", types.DeliveryPreCommit)
+			commitTok, err := epOvr.store.CreateHumanOverride(&persistence.HumanOverride{
+				WorkspacePath: epOvr.normRepo, GitDir: epOvr.normGitDir, Action: "commit", Reason: "unstaged commit -am override",
+				AuthFingerprint: epOvr.authFP(), CreatedByTTY: true, HumanSecretVerified: true, CreatedAt: tNow, ExpiresAt: tNow.Add(15 * time.Minute),
+				CommitBinding: session.BuildPassBinding(&gcOvr, gate.CurrentPolicyVersion, "", tNow),
+			})
+			if err != nil {
+				t.Fatalf("CreateHumanOverride commit (ii): %v", err)
+			}
+			if dec, reason := epOvr.runPreTool(epOvr.repoDir, fmt.Sprintf(`CROSSVERIFY_OVERRIDE_TOKEN=%s git commit -am "override unstaged"`, commitTok)); dec != "allow" {
+				t.Fatalf("2a-parity(ii) PreTool(-am) with commit HumanOverride expected allow, got %s (%s)", dec, reason)
+			}
+			if cached := mustGit(t, epOvr.repoDir, epOvr.sessDir, nil, "diff", "--cached", "--name-only"); cached != "" {
+				t.Fatalf("2a-parity(ii) live .git/index mutated by PreToolUse; cached=%q", cached)
+			}
+			mustGit(t, epOvr.repoDir, epOvr.sessDir, []string{"CROSSVERIFY_OVERRIDE_TOKEN=" + commitTok}, "commit", "-am", "override unstaged")
+			if got := mustGit(t, epOvr.repoDir, epOvr.sessDir, nil, "show", "HEAD:app.go"); got != strings.TrimSpace(overrideContent) {
+				t.Fatalf("2a-parity(ii) committed app.go = %q, want %q", got, strings.TrimSpace(overrideContent))
+			}
+
+			// (iii) Mismatched (post-PASS mutated) unstaged tracked edit -> PreToolUse DENIES and real `git commit -am` fails via installed pre-commit.
+			if err := os.WriteFile(appPath, []byte("package app\nfunc Base() int { return 203 }\n"), 0o600); err != nil {
+				t.Fatalf("write app.go (iii): %v", err)
+			}
+			ep.saveV2Pass("aud_2a_mutated", ep.repoDir, tNow)
+			if err := os.WriteFile(appPath, []byte("package app\nfunc Base() int { return 204 }\n"), 0o600); err != nil {
+				t.Fatalf("mutate app.go (iii): %v", err)
+			}
+			headBeforeMut := mustGit(t, ep.repoDir, ep.sessDir, nil, "rev-parse", "HEAD")
+			if dec, _ := ep.runPreTool(ep.repoDir, `git commit -am "mutated"`); dec != "deny" {
+				t.Fatalf("2a-parity(iii) PreTool(-am) on mutated edit MUST deny, got %s", dec)
+			}
+			if out, cerr := runGitCmd(ep.repoDir, ep.sessDir, nil, "commit", "-am", "mutated"); cerr == nil || !strings.Contains(out, "CrossVerify") {
+				t.Fatalf("2a-parity(iii) real `git commit -am` expected block via installed pre-commit, err=%v out=%q", cerr, out)
+			}
+			if headAfterMut := mustGit(t, ep.repoDir, ep.sessDir, nil, "rev-parse", "HEAD"); headAfterMut != headBeforeMut {
+				t.Fatalf("2a-parity(iii) HEAD moved unexpectedly: %s != %s", headAfterMut, headBeforeMut)
+			}
+
+			// (iv) Reviewed untracked file (`??`) alongside tracked edit -> PreToolUse DENIES (DenialReviewedChangeUnstaged)
+			// AND real `git commit -am` fires installed pre-commit and fails because `-a` does not stage untracked files.
+			if err := os.WriteFile(appPath, []byte("package app\nfunc Base() int { return 205 }\n"), 0o600); err != nil {
+				t.Fatalf("write app.go (iv): %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(ep.repoDir, "untracked_new.go"), []byte("package app\nfunc Untracked() {}\n"), 0o600); err != nil {
+				t.Fatalf("write untracked_new.go (iv): %v", err)
+			}
+			ep.saveV2Pass("aud_2a_untracked", ep.repoDir, tNow)
+			if dec, reason := ep.runPreTool(ep.repoDir, `git commit -am "untracked"`); dec != "deny" || !strings.Contains(reason, "unstaged") {
+				t.Fatalf("2a-parity(iv) PreTool(-am) with reviewed untracked file MUST deny citing unstaged, got dec=%s reason=%q", dec, reason)
+			}
+			if dec := ep.auth.AuthorizeDelivery(hook.DeliveryRequest{Action: hook.DeliveryCommit, WorkDir: ep.repoDir, AutoStageAll: true, Now: tNow}); dec.Allowed || dec.Code != hook.DenialReviewedChangeUnstaged {
+				t.Fatalf("2a-parity(iv) Auth(AutoStageAll=true) expected DenialReviewedChangeUnstaged, got %+v", dec)
+			}
+			if out, cerr := runGitCmd(ep.repoDir, ep.sessDir, nil, "commit", "-am", "untracked"); cerr == nil || !strings.Contains(out, "CrossVerify") {
+				t.Fatalf("2a-parity(iv) real `git commit -am` expected block via installed pre-commit, err=%v out=%q", cerr, out)
+			}
+			if headAfterUntracked := mustGit(t, ep.repoDir, ep.sessDir, nil, "rev-parse", "HEAD"); headAfterUntracked != headBeforeMut {
+				t.Fatalf("2a-parity(iv) HEAD moved unexpectedly: %s != %s", headAfterUntracked, headBeforeMut)
+			}
+		})
+
 		// 2b push branch + annotated tag
 		mainSHA := mustGit(t, e.repoDir, e.sessDir, nil, "rev-parse", "refs/heads/main")
 		mustGit(t, e.repoDir, e.sessDir, nil, "tag", "-a", "v1.0", "-m", "release v1.0", "main")

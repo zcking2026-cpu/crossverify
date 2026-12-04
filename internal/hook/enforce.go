@@ -263,6 +263,7 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 			MutatedBeforeMerge:  tgt.mutatedBeforeMerge,
 			DeleteOnly:          resolved.DeleteOnly,
 			PartialCommit:       tgt.partialPathspecs,
+			AutoStageAll:        tgt.autoStageAll,
 			OverrideToken:       tgt.overrideToken,
 			ConfigOverrides:     tgt.configOverrides,
 			ConfigEnvOverrides:  tgt.configEnvOverrides,

@@ -3066,7 +3066,7 @@ func TestF001CLIRedactsHumanReadableOutputsAndPreservesIssuance(t *testing.T) {
 		assertLineHasRedacted(t, "override init --rotate", out.String(), "Rotated human override passphrase at ")
 	})
 
-	t.Run("text_audit_output_redacts_warnings_errors_findings_and_preserves_json", func(t *testing.T) {
+	t.Run("audit_output_redacts_text_and_json_while_preserving_schema", func(t *testing.T) {
 		sessDir := t.TempDir()
 		t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
 		t.Setenv("CROSSVERIFY_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
@@ -3087,12 +3087,15 @@ func TestF001CLIRedactsHumanReadableOutputsAndPreservesIssuance(t *testing.T) {
 				Summary: "summary mentioning " + tokReason,
 				Findings: []types.Finding{
 					{
-						ID:         "F-201",
-						Severity:   types.SeverityHigh,
-						Status:     types.StatusOpen,
-						Location:   "file_" + tokFind + ".go:12",
-						Summary:    "finding leaked " + tokFind,
-						MinimalFix: "fix without " + tokFind,
+						ID:                     "F-201",
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						Location:               "file_" + tokFind + ".go:12",
+						Summary:                "finding leaked " + tokFind,
+						Evidence:               "evidence leaked " + tokFind,
+						CounterexampleOrImpact: "impact leaked " + tokFind,
+						WhyTestsMissedIt:       "missed " + tokFind,
+						MinimalFix:             "fix without " + tokFind,
 					},
 				},
 				OptionEvaluation: &types.OptionEvaluation{
@@ -3138,8 +3141,7 @@ func TestF001CLIRedactsHumanReadableOutputsAndPreservesIssuance(t *testing.T) {
 			t.Fatalf("status text output expected CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED] in Warning:\n%s", out.String())
 		}
 
-		// Also verify direct printAuditResult text coverage for MultiModelReport and NextAction,
-		// AND verify --json structured output preserves fields verbatim!
+		// Also verify direct printAuditResult text coverage for MultiModelReport and NextAction.
 		var directOut bytes.Buffer
 		printAuditResult(&directOut, &transport.AuditResponse{
 			AuditID:   auditID,
@@ -3164,19 +3166,281 @@ func TestF001CLIRedactsHumanReadableOutputsAndPreservesIssuance(t *testing.T) {
 		assertLineHasRedacted(t, "printAuditResult text", directOut.String(), "Next: ")
 		assertLineHasRedacted(t, "printAuditResult text", directOut.String(), "Error: ")
 
-		// Structured JSON (--json) must NOT be mutated/corrupted.
+		// Structured JSON (--json) must redact bearer tokens in error, warnings, report, and
+		// approval strings while preserving valid JSON keys, value types, and non-sensitive text.
 		out.Reset()
 		errOut.Reset()
 		code = Run(context.Background(), []string{"status", "--id", auditID, "--json"}, strings.NewReader(""), &out, &errOut)
 		if code != 0 {
 			t.Fatalf("status --json failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
 		}
+		assertNoLeaks(t, "status --json", out.String(), errOut.String(),
+			tokReason, secretReason, tokFind, secretFind, tokWarn, secretWarn, tokEnv, secretEnv, tokErr, secretErr)
+
+		var raw map[string]any
+		if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
+			t.Fatalf("status --json invalid JSON object: %v\n%s", err, out.String())
+		}
+		for _, k := range []string{"audit_id", "status", "audit_type", "verdict", "error"} {
+			if _, ok := raw[k].(string); !ok {
+				t.Fatalf("status --json key %q expected JSON string, got %T (%v)", k, raw[k], raw[k])
+			}
+		}
+		if rawWarnings, ok := raw["warnings"].([]any); !ok || len(rawWarnings) != 1 {
+			t.Fatalf("status --json key \"warnings\" expected 1-element JSON array, got %T (%v)", raw["warnings"], raw["warnings"])
+		}
+		if rawReport, ok := raw["report"].(map[string]any); !ok {
+			t.Fatalf("status --json key \"report\" expected JSON object, got %T", raw["report"])
+		} else if rawFindings, ok := rawReport["findings"].([]any); !ok || len(rawFindings) != 1 {
+			t.Fatalf("status --json key \"report.findings\" expected 1-element JSON array, got %T (%v)", rawReport["findings"], rawReport["findings"])
+		}
+		if _, ok := raw["human_approval"].(map[string]any); !ok {
+			t.Fatalf("status --json key \"human_approval\" expected JSON object, got %T", raw["human_approval"])
+		}
+
 		var parsed transport.AuditResponse
 		if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
-			t.Fatalf("status --json invalid JSON: %v\n%s", err, out.String())
+			t.Fatalf("status --json invalid AuditResponse JSON: %v\n%s", err, out.String())
 		}
-		if parsed.Error != "worker failed with "+tokErr {
-			t.Fatalf("status --json must preserve structured JSON verbatim, got Error=%q", parsed.Error)
+		if parsed.AuditID != auditID || parsed.Status != types.JobFailed || parsed.AuditType != types.AuditCodeDelivery || parsed.Verdict != types.VerdictFail {
+			t.Fatalf("status --json altered core metadata: id=%q status=%q type=%q verdict=%q",
+				parsed.AuditID, parsed.Status, parsed.AuditType, parsed.Verdict)
+		}
+		if parsed.Error != "worker failed with ovr_[REDACTED]" {
+			t.Fatalf("status --json expected redacted error preserving non-sensitive text, got %q", parsed.Error)
+		}
+		wantWarn := "untrusted config warning with ovr_[REDACTED] and CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED]"
+		if len(parsed.Warnings) != 1 || parsed.Warnings[0] != wantWarn {
+			t.Fatalf("status --json expected redacted warnings [%q], got %#v", wantWarn, parsed.Warnings)
+		}
+		if parsed.HumanApproval == nil || parsed.HumanApproval.Reason != "approved despite ovr_[REDACTED]" {
+			t.Fatalf("status --json expected redacted human_approval.reason, got %#v", parsed.HumanApproval)
+		}
+		if parsed.Report == nil || parsed.Report.Summary != "summary mentioning ovr_[REDACTED]" {
+			t.Fatalf("status --json expected redacted report.summary, got %#v", parsed.Report)
+		}
+		if len(parsed.Report.Findings) != 1 {
+			t.Fatalf("status --json expected 1 finding, got %d", len(parsed.Report.Findings))
+		}
+		gotF := parsed.Report.Findings[0]
+		if gotF.ID != "F-201" || gotF.Severity != types.SeverityHigh || gotF.Status != types.StatusOpen {
+			t.Fatalf("status --json altered finding metadata: %+v", gotF)
+		}
+		if gotF.Location != "file_ovr_[REDACTED].go:12" ||
+			gotF.Summary != "finding leaked ovr_[REDACTED]" ||
+			gotF.Evidence != "evidence leaked ovr_[REDACTED]" ||
+			gotF.CounterexampleOrImpact != "impact leaked ovr_[REDACTED]" ||
+			gotF.WhyTestsMissedIt != "missed ovr_[REDACTED]" ||
+			gotF.MinimalFix != "fix without ovr_[REDACTED]" {
+			t.Fatalf("status --json expected all finding diagnostic strings redacted cleanly, got %+v", gotF)
+		}
+		if parsed.Report.OptionEvaluation == nil ||
+			parsed.Report.OptionEvaluation.RecommendedOption != "A" ||
+			parsed.Report.OptionEvaluation.Rationale != "rationale ovr_[REDACTED]" ||
+			parsed.Report.OptionEvaluation.SuggestedAlternative != "alt ovr_[REDACTED]" ||
+			len(parsed.Report.OptionEvaluation.Options) != 1 ||
+			parsed.Report.OptionEvaluation.Options[0].Title != "title ovr_[REDACTED]" {
+			t.Fatalf("status --json expected option_evaluation redacted cleanly, got %+v", parsed.Report.OptionEvaluation)
+		}
+	})
+
+	t.Run("json_audit_output_redacts_nested_fields_without_mutating_caller", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		orig := &transport.AuditResponse{
+			AuditID:          "aud_json_deep_redact",
+			Status:           types.JobCompleted,
+			AuditType:        types.AuditOptionSelection,
+			DeliveryMode:     types.DeliveryPreCommit,
+			HostFamily:       "host_" + tokCfg,
+			Reviewers:        []string{"rev_" + tokCmd},
+			Round:            2,
+			SubstantiveRound: 1,
+			MaxRounds:        3,
+			Verdict:          types.VerdictFail,
+			NextAction:       "retry without " + tokReason,
+			SessionPath:      filepath.Join("/tmp", "sess_"+tokWS, "aud.json"),
+			Warnings:         []string{"warn " + tokWarn, "env CROSSVERIFY_OVERRIDE_TOKEN=" + tokEnv},
+			Error:            "err " + tokErr,
+			Progress: &types.ProgressSnapshot{
+				AuditID:    "aud_json_deep_redact",
+				Status:     types.JobRunning,
+				Round:      2,
+				ModelAlias: "alias_" + tokCmd,
+				Turn:       3,
+				MaxTurns:   10,
+				Activity:   "running check with " + tokErr,
+				UpdatedAt:  now,
+			},
+			HumanApproval: &transport.ApprovalSummary{
+				ApprovedAt:      now,
+				Reason:          "human approved " + tokReason,
+				AcknowledgedIDs: []string{"F-301"},
+				ApprovedByTTY:   true,
+				OriginalVerdict: types.VerdictFail,
+				Binding: &types.PassBinding{
+					PolicyVersion:    "v1",
+					HeadSHA:          "abc1234",
+					FileHashes:       map[string]string{"dir_" + tokWS + "/a.go": "100644:deadbeef"},
+					StagedFileHashes: map[string]string{"staged_" + tokWS + "/b.go": "100644:cafebabe"},
+					DeletedFiles:     []string{"del_" + tokWS + "/c.go"},
+					BoundAt:          now,
+				},
+			},
+			CompactSummary: &transport.CompactAuditSummary{
+				Summary:               "compact " + tokReason,
+				SeverityCounts:        map[string]int{"HIGH": 1},
+				BlockingSummaries:     []string{"block " + tokFind},
+				SuggestedFixGroups:    map[string][]string{"pkg_" + tokWS: []string{"F-301 " + tokFind}},
+				RequestedHostCommands: []string{"go test -run " + tokCmd},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption:    "A",
+					Rationale:            "compact rationale " + tokReason,
+					SuggestedAlternative: "compact alt " + tokReason,
+					Options: []types.OptionAssessment{
+						{
+							OptionID:         "A",
+							Title:            "opt title " + tokReason,
+							Feasibility:      "VIABLE",
+							Pros:             []string{"pro " + tokFind},
+							Cons:             []string{"con " + tokWarn},
+							Dealbreakers:     []string{"deal " + tokErr},
+							CodebaseEvidence: []string{"ev " + tokCmd},
+						},
+					},
+				},
+				PerModelOptionEvaluations: map[string]*types.OptionEvaluation{
+					"m_" + tokCmd: {
+						RecommendedOption: "A",
+						Rationale:         "per model rationale " + tokReason,
+					},
+				},
+				GateNotes:  []string{"gate " + tokWarn},
+				DetailHint: "hint " + tokReason,
+			},
+			Report: &types.RoundResult{
+				Verdict: types.VerdictFail,
+				Summary: "report summary " + tokReason,
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "desc " + tokFind, SourceRef: "src_" + tokWS + ".go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "req " + tokReason, Status: "PARTIAL", Evidence: "stage1 ev " + tokFind},
+				},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus: "SOLID",
+					CommandsRun: []types.ExecutedCommandResult{
+						{
+							CommandID: "cmd_" + tokCmd,
+							Command:   []string{"go", "test", "CROSSVERIFY_OVERRIDE_TOKEN=" + tokEnv},
+							Status:    "executed",
+							ExitCode:  1,
+							Output:    "cmd out " + tokErr,
+							Reason:    "cmd reason " + tokWarn,
+						},
+					},
+					RequestedHostCommands: []string{"run " + tokCmd},
+					Findings: []types.Finding{
+						{ID: "F-302", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "s2_" + tokFind, Summary: "s2 " + tokFind, Evidence: "s2 ev " + tokFind},
+					},
+				},
+				Stage3SecurityInvariants: types.Stage3Result{
+					Findings: []types.Finding{
+						{ID: "F-303", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "s3_" + tokFind, Summary: "s3 " + tokFind, Evidence: "s3 ev " + tokFind},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-301",
+						Stage:                  3,
+						Severity:               types.SeverityCritical,
+						Status:                 types.StatusOpen,
+						OptionID:               "opt_" + tokReason,
+						Location:               "loc_" + tokFind + ".go:9",
+						Summary:                "sum " + tokFind,
+						Evidence:               "ev " + tokFind,
+						CounterexampleOrImpact: "imp " + tokErr,
+						WhyTestsMissedIt:       "why " + tokWarn,
+						MinimalFix:             "fix " + tokReason,
+					},
+				},
+				GateNotes: []string{"report gate " + tokWarn},
+			},
+			MultiModelReport: &types.SynthesizedReport{
+				AggregateVerdict: types.VerdictFail,
+				PerModelVerdicts: map[string]types.Verdict{"m_" + tokCmd: types.VerdictFail},
+				PerModelResults: map[string]*types.RoundResult{
+					"m_" + tokCmd: {
+						Verdict: types.VerdictFail,
+						Summary: "indiv summary " + tokReason,
+						Findings: []types.Finding{
+							{ID: "F-401", Severity: types.SeverityHigh, Status: types.StatusOpen, Summary: "indiv finding " + tokFind},
+						},
+					},
+				},
+				UsedModels:   map[string]string{"m_" + tokCmd: "provider/" + tokCfg},
+				FailedModels: map[string]string{"bad_" + tokCmd: "failed with " + tokErr},
+				ConsensusIssues: []types.CorrelationGroup{
+					{ID: "CG-1", Location: "cg_" + tokFind, Stage: 3, Severity: types.SeverityHigh, FindingIDs: []string{"F-301"}, Models: []string{"m_" + tokCmd}},
+				},
+				SingleModelCatches: []types.SingleModelCatch{
+					{ModelAlias: "m_" + tokCmd, Finding: types.Finding{ID: "F-402", Severity: types.SeverityHigh, Status: types.StatusOpen, Summary: "single catch " + tokFind}},
+				},
+				DirectDisagreements: []types.Disagreement{
+					{Area: "area " + tokWarn, ModelVerdicts: map[string]types.Verdict{"m_" + tokCmd: types.VerdictFail}, Note: "note " + tokErr},
+				},
+				AllRequestedHostCmds: []string{"hostcmd " + tokCmd},
+			},
+			LatestTelemetry: &types.RoundTelemetry{
+				DurationMs: 42,
+				ByModel:    map[string]types.TokenUsage{"m_" + tokCmd: {TotalTokens: 100}},
+				Attempts: []types.AttemptTelemetry{
+					{ModelAlias: "m_" + tokCmd, Model: "mod_" + tokCfg, Succeeded: false, Error: "attempt err " + tokErr},
+				},
+			},
+			CumulativeUsage: &types.TokenUsage{TotalTokens: 100, Calls: 1, ReportedCalls: 1, UsageComplete: true},
+		}
+
+		var jsonOut bytes.Buffer
+		printAuditResult(&jsonOut, orig, true)
+
+		assertNoLeaks(t, "printAuditResult deep json", jsonOut.String(), "",
+			tokWS, secretWS, tokCmd, secretCmd, tokCfg, secretCfg, tokReason, secretReason,
+			tokEnv, secretEnv, tokWarn, secretWarn, tokErr, secretErr, tokFind, secretFind)
+
+		var got transport.AuditResponse
+		if err := json.Unmarshal(jsonOut.Bytes(), &got); err != nil {
+			t.Fatalf("printAuditResult deep json invalid JSON: %v\n%s", err, jsonOut.String())
+		}
+		if got.AuditID != orig.AuditID || got.Status != orig.Status || got.AuditType != orig.AuditType || got.Verdict != orig.Verdict {
+			t.Fatalf("deep json altered metadata: %+v", got)
+		}
+		if got.Error != "err ovr_[REDACTED]" ||
+			len(got.Warnings) != 2 || got.Warnings[0] != "warn ovr_[REDACTED]" || got.Warnings[1] != "env CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED]" ||
+			got.Progress == nil || got.Progress.Activity != "running check with ovr_[REDACTED]" ||
+			got.HumanApproval == nil || got.HumanApproval.Reason != "human approved ovr_[REDACTED]" ||
+			got.CompactSummary == nil || got.CompactSummary.Summary != "compact ovr_[REDACTED]" ||
+			got.MultiModelReport == nil || got.MultiModelReport.FailedModels["bad_ovr_[REDACTED]"] != "failed with ovr_[REDACTED]" ||
+			got.LatestTelemetry == nil || len(got.LatestTelemetry.Attempts) != 1 || got.LatestTelemetry.Attempts[0].Error != "attempt err ovr_[REDACTED]" {
+			t.Fatalf("deep json did not preserve expected redacted structure:\n%s", jsonOut.String())
+		}
+
+		// Caller's original AuditResponse and nested slices/maps/structs must NOT be mutated.
+		if orig.Error != "err "+tokErr ||
+			orig.Warnings[0] != "warn "+tokWarn ||
+			orig.Progress.Activity != "running check with "+tokErr ||
+			orig.HumanApproval.Reason != "human approved "+tokReason ||
+			orig.CompactSummary.Summary != "compact "+tokReason ||
+			orig.Report.Findings[0].Summary != "sum "+tokFind ||
+			orig.MultiModelReport.FailedModels["bad_"+tokCmd] != "failed with "+tokErr ||
+			orig.LatestTelemetry.Attempts[0].Error != "attempt err "+tokErr {
+			t.Fatalf("printAuditResult mutated caller's AuditResponse")
+		}
+
+		// Nil response still serializes cleanly as JSON null.
+		var nilOut bytes.Buffer
+		printAuditResult(&nilOut, nil, true)
+		if strings.TrimSpace(nilOut.String()) != "null" {
+			t.Fatalf("printAuditResult(nil, true) expected null, got %q", nilOut.String())
 		}
 	})
 }

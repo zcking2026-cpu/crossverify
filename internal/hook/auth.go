@@ -34,6 +34,7 @@ type DeliveryRequest struct {
 	MutatedBeforeMerge  bool
 	DeleteOnly          bool
 	PartialCommit       bool
+	AutoStageAll        bool
 	OverrideToken       string
 	ConfigOverrides     []string
 	ConfigEnvOverrides  map[string]string
@@ -425,7 +426,7 @@ func (a *Authorizer) authorizeDeliveryCore(req DeliveryRequest, preResolved *Res
 		var firstStale []string
 		var firstCode DenialCode
 		for _, cand := range candidates {
-			stale, staleCode := workspaceMatchesBindingDetailed(resolved.RepoRoot, resolved.SelectedGitDir, resolved.GitOpts, cand.binding)
+			stale, staleCode := workspaceMatchesBindingDetailedWithOptions(resolved.RepoRoot, resolved.SelectedGitDir, resolved.GitOpts, cand.binding, req.AutoStageAll && !req.PartialCommit)
 			if len(stale) == 0 {
 				if req.PartialCommit {
 					if overrideDenial != nil {

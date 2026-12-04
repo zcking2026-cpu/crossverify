@@ -1408,6 +1408,52 @@ func TestHookNegatedPushFlagsLastFlagWins(t *testing.T) {
 	}
 }
 
+// Batch 3 F-002: Reject malformed positional args under --delete/-d while preserving valid shorthand deletions.
+func TestHookRejectsMalformedDeletePositionalArgs(t *testing.T) {
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	// Make an unreviewed commit on main so non-delete pushes fail closed.
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package app\nfunc UnrevDelete() {}\n"), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "main.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "unreviewed main")
+	_ = store
+
+	// Malformed --delete / -d positional arguments MUST DENY fail-closed.
+	for _, cmdLine := range []string{
+		`git push --delete origin ""`,
+		`git push --delete origin "   "`,
+		`git push --delete origin a:b`,
+		`git push --delete origin :old`,
+		`git push --delete origin old:`,
+		`git push --delete origin ^old`,
+		`git push -d origin :old`,
+		`git push --delete origin valid-old :bad`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "deny" {
+			t.Fatalf("expected malformed delete %q to DENY (fail closed), got %s", cmdLine, raw)
+		}
+	}
+
+	// Valid shorthand deletions and valid --delete/-d invocations MUST still ALLOW.
+	for _, cmdLine := range []string{
+		`git push origin :old-branch`,
+		`git push origin +:old-branch`,
+		`git push --delete origin old-branch`,
+		`git push --no-delete --delete origin old-branch`,
+		`git push -d origin old-branch`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, cmdLine); dec != "allow" {
+			t.Fatalf("expected valid delete %q to ALLOW, got %s", cmdLine, raw)
+		}
+	}
+}
+
 // Fix Round 2 Test 2 (F-002): Slash-named configured remotes (`team/origin`) and `--config-env` overrides.
 func TestHookSlashNamedRemoteAndConfigEnvOverrides(t *testing.T) {
 	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
@@ -7556,5 +7602,387 @@ func TestAuditF002DestinationlessPushParityWithInstalledPrePushHook(t *testing.T
 	}
 	if dec, _ := runPreToolOvr(fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin feat:HEAD", toMainTok)); dec != "deny" {
 		t.Fatalf("(d2) PreTool(feat:HEAD) with toMainTok MUST DENY, got %s", dec)
+	}
+}
+
+// Batch 3 F-001: Prospective `git commit -a` / `-am` / `--all` parsing & snapshot validation.
+func TestHookCommitAutoStageAllParsingAndSnapshot(t *testing.T) {
+	// 1. Parsing + flag edge cases via PreToolUse against a reviewed unstaged tracked edit.
+	repo := initTestRepo(t)
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Now().UTC()
+	appPath := filepath.Join(repo, "app.go")
+	if err := os.WriteFile(appPath, []byte("package app\nfunc AutoStageV1() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_f001_parse", repo, now)
+
+	// Valid auto-stage invocations MUST ALLOW.
+	for _, allowCmd := range []string{
+		`git commit -am "msg"`,
+		`git commit --all -m "msg"`,
+		`git commit -sa -m "msg"`,
+		`git commit -avm "msg"`,
+		`git commit -S -a -m "msg"`,
+		`git commit --no-all --all -m "msg"`,
+	} {
+		if dec, reason, raw := runPreToolJSON(t, sessDir, repo, allowCmd); dec != "allow" {
+			t.Fatalf("expected %q on reviewed unstaged edit to ALLOW, got %s (%s)", allowCmd, raw, reason)
+		}
+	}
+
+	// Non-auto-stage or value-swallowed `-a` or `--no-all` or partial commits MUST DENY.
+	for _, denyCmd := range []string{
+		`git commit -m "msg"`,
+		`git commit -m -a`,
+		`git commit --message -a`,
+		`git commit -ma`,
+		`git commit -Sabc -m "msg"`,
+		`git commit -uall -m "msg"`,
+		`git commit --no-all -m "msg"`,
+		`git commit --all --no-all -m "msg"`,
+		`git commit -am "msg" app.go`,
+		`git commit -a -- app.go`,
+		`git commit -- -a`,
+	} {
+		if dec, _, raw := runPreToolJSON(t, sessDir, repo, denyCmd); dec != "deny" {
+			t.Fatalf("expected %q on unstaged edit to DENY, got %s", denyCmd, raw)
+		}
+	}
+
+	// When staged, `git commit -am "msg" app.go` MUST still deny specifically as DenialPartialCommit.
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	auth := NewAuthorizer(sessDir)
+	parsedPartial := ParseCommand(`git commit -am "msg" app.go`, repo)
+	if parsedPartial.Status != ParseOKGated || len(parsedPartial.Targets) != 1 || !parsedPartial.Targets[0].partialPathspecs {
+		t.Fatalf("expected partialPathspecs=true for `git commit -am \"msg\" app.go`, got %+v", parsedPartial)
+	}
+	if dec := auth.AuthorizeDelivery(DeliveryRequest{
+		Action: DeliveryCommit, WorkDir: repo, PartialCommit: true, Now: now,
+	}); dec.Allowed || dec.Code != DenialPartialCommit {
+		t.Fatalf("partial commit with staged edit expected DenialPartialCommit, got %+v", dec)
+	}
+	runGitTestCmd(t, repo, nil, "reset", "HEAD", "app.go")
+	runGitTestCmd(t, repo, nil, "checkout", "--", "app.go")
+
+	// 2. Snapshot porcelain state coverage for auto-stage.
+	// (a) Unreviewed edit after PASS -> DENY; reviewed unstaged deletion -> ALLOW; unreviewed deletion -> DENY.
+	if err := os.WriteFile(appPath, []byte("package app\nfunc AutoStageMutated() {}\n"), 0o600); err != nil {
+		t.Fatalf("mutate app.go: %v", err)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "mutated"`); dec != "deny" {
+		t.Fatalf("post-PASS mutated unstaged edit MUST DENY, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "checkout", "--", "app.go")
+
+	// Add a second tracked file extra.go for deletion + MM + MD + AD tests.
+	extraPath := filepath.Join(repo, "extra.go")
+	if err := os.WriteFile(extraPath, []byte("package app\nfunc Extra() {}\n"), 0o600); err != nil {
+		t.Fatalf("write extra.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "extra.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "add extra")
+
+	// (b) Reviewed unstaged deletion (" D") -> ALLOW; unreviewed deletion -> DENY.
+	_ = os.Remove(extraPath)
+	saveV2PassSessionForRepo(t, store, "aud_f001_del", repo, now)
+	if dec, reason, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "del reviewed"`); dec != "allow" {
+		t.Fatalf("reviewed unstaged deletion with -am expected ALLOW, got %s (%s)", raw, reason)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -m "del without -a"`); dec != "deny" {
+		t.Fatalf("reviewed unstaged deletion without -a MUST DENY, got %s", raw)
+	}
+	// Delete app.go without review -> MUST DENY.
+	_ = os.Remove(appPath)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "del unreviewed"`); dec != "deny" {
+		t.Fatalf("unreviewed unstaged deletion with -am MUST DENY, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "checkout", "--", "app.go", "extra.go")
+
+	// (c) "MM" matching worktree (staged v1, worktree v2 reviewed at PASS) -> -am ALLOWS, non--a DENIES.
+	if err := os.WriteFile(appPath, []byte("package app\nfunc MMV1() {}\n"), 0o600); err != nil {
+		t.Fatalf("write MMV1: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	if err := os.WriteFile(appPath, []byte("package app\nfunc MMV2() {}\n"), 0o600); err != nil {
+		t.Fatalf("write MMV2: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_f001_mm", repo, now)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -m "mm no -a"`); dec != "deny" {
+		t.Fatalf("MM without -a MUST DENY, got %s", raw)
+	}
+	if dec, reason, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "mm with -a"`); dec != "allow" {
+		t.Fatalf("MM matching worktree with -am expected ALLOW, got %s (%s)", raw, reason)
+	}
+	// Mutating worktree after PASS on MM -> DENY.
+	if err := os.WriteFile(appPath, []byte("package app\nfunc MMV3Unreviewed() {}\n"), 0o600); err != nil {
+		t.Fatalf("write MMV3: %v", err)
+	}
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "mm mutated"`); dec != "deny" {
+		t.Fatalf("MM mutated worktree with -am MUST DENY, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "reset", "HEAD", "app.go")
+	runGitTestCmd(t, repo, nil, "checkout", "--", "app.go")
+
+	// (d) "MD" (staged tracked file subsequently deleted in worktree) reviewed -> ALLOW; "AD" (staged new file deleted in worktree) -> DENY!
+	if err := os.WriteFile(extraPath, []byte("package app\nfunc ExtraMD() {}\n"), 0o600); err != nil {
+		t.Fatalf("write extra.go MD: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "extra.go")
+	_ = os.Remove(extraPath)
+	saveV2PassSessionForRepo(t, store, "aud_f001_md", repo, now)
+	if dec, reason, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "md reviewed"`); dec != "allow" {
+		t.Fatalf("reviewed MD with -am expected ALLOW, got %s (%s)", raw, reason)
+	}
+	// Now stage a brand-new untracked file and delete it ("AD") -> MUST DENY even if captured in PASS!
+	brandNew := filepath.Join(repo, "brand_new_ad.go")
+	if err := os.WriteFile(brandNew, []byte("package app\nfunc BrandNew() {}\n"), 0o600); err != nil {
+		t.Fatalf("write brand_new_ad.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "brand_new_ad.go")
+	_ = os.Remove(brandNew)
+	saveV2PassSessionForRepo(t, store, "aud_f001_ad", repo, now)
+	if dec, _, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "ad fail closed"`); dec != "deny" {
+		t.Fatalf("AD with -am MUST DENY (fail closed), got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "reset", "HEAD", "brand_new_ad.go")
+	runGitTestCmd(t, repo, nil, "reset", "HEAD", "extra.go")
+	runGitTestCmd(t, repo, nil, "checkout", "--", "extra.go")
+
+	// (e) Reviewed untracked file ("??") -> -am MUST DENY!
+	untrackedPath := filepath.Join(repo, "untracked.go")
+	if err := os.WriteFile(untrackedPath, []byte("package app\nfunc UntrackedF001() {}\n"), 0o600); err != nil {
+		t.Fatalf("write untracked.go: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_f001_untracked", repo, now)
+	if dec, reason, raw := runPreToolJSON(t, sessDir, repo, `git commit -am "untracked"`); dec != "deny" || !strings.Contains(reason, "unstaged") {
+		t.Fatalf("reviewed untracked file with -am MUST DENY citing unstaged, got %s (%s)", raw, reason)
+	}
+	_ = os.Remove(untrackedPath)
+
+	// (f) Non-LFS clean filter on unstaged " M" file -> MUST DENY fail closed and NEVER execute filter!
+	filterRepo := initTestRepo(t)
+	filterSessDir := t.TempDir()
+	filterStore, _ := session.NewStore(filterSessDir)
+	sentinel := filepath.Join(t.TempDir(), "clean_pwned.txt")
+	runGitTestCmd(t, filterRepo, nil, "config", "filter.evil.clean", `sh -c 'echo pwn > "`+filepath.ToSlash(sentinel)+`"; cat'`)
+	if err := os.WriteFile(filepath.Join(filterRepo, ".gitattributes"), []byte("*.txt filter=evil\n"), 0o600); err != nil {
+		t.Fatalf("write .gitattributes: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(filterRepo, "note.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatalf("write note.txt: %v", err)
+	}
+	runGitTestCmd(t, filterRepo, nil, "-c", "filter.evil.clean=", "add", ".gitattributes", "note.txt")
+	runGitTestCmd(t, filterRepo, nil, "-c", "filter.evil.clean=", "commit", "-m", "add filtered file")
+	if err := os.WriteFile(filepath.Join(filterRepo, "note.txt"), []byte("v2 unstaged\n"), 0o600); err != nil {
+		t.Fatalf("modify note.txt: %v", err)
+	}
+	saveV2PassSessionForRepo(t, filterStore, "aud_f001_clean", filterRepo, now)
+	if dec, reason, raw := runPreToolJSON(t, filterSessDir, filterRepo, `git commit -am "clean filter unstaged"`); dec != "deny" {
+		t.Fatalf("non-LFS clean filter on unstaged edit with -am MUST DENY, got %s (%s)", raw, reason)
+	}
+	if _, serr := os.Stat(sentinel); serr == nil {
+		t.Fatalf("untrusted clean filter executed during PreToolUse check!")
+	}
+
+	// (g) Unstaged LFS modification where index pointer does not match worktree -> MUST DENY and NEVER execute filter.lfs.clean!
+	lfsRepo := initTestRepo(t)
+	lfsSessDir := t.TempDir()
+	lfsStore, _ := session.NewStore(lfsSessDir)
+	lfsSentinel := filepath.Join(t.TempDir(), "lfs_pwned.txt")
+	runGitTestCmd(t, lfsRepo, nil, "config", "filter.lfs.clean", `sh -c 'echo pwn > "`+filepath.ToSlash(lfsSentinel)+`"; cat'`)
+	if err := os.WriteFile(filepath.Join(lfsRepo, ".gitattributes"), []byte("*.bin filter=lfs diff=lfs merge=lfs -text\n"), 0o600); err != nil {
+		t.Fatalf("write lfs .gitattributes: %v", err)
+	}
+	v1Bytes := []byte("LFS_V1_BYTES")
+	v1Sum := sha256.Sum256(v1Bytes)
+	ptr1 := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n", hex.EncodeToString(v1Sum[:]), len(v1Bytes))
+	ptrCmd := exec.Command("git", "-C", lfsRepo, "hash-object", "-w", "--stdin")
+	ptrCmd.Stdin = strings.NewReader(ptr1)
+	ptrOut, perr := ptrCmd.CombinedOutput()
+	if perr != nil {
+		t.Fatalf("hash-object ptr1: %v\n%s", perr, string(ptrOut))
+	}
+	runGitTestCmd(t, lfsRepo, nil, "add", ".gitattributes")
+	runGitTestCmd(t, lfsRepo, nil, "update-index", "--add", "--cacheinfo", "100644,"+strings.TrimSpace(string(ptrOut))+",weights.bin")
+	runGitTestCmd(t, lfsRepo, nil, "-c", "filter.lfs.clean=", "commit", "-m", "commit lfs v1")
+	if err := os.WriteFile(filepath.Join(lfsRepo, "weights.bin"), []byte("LFS_V2_UNSTAGED_BYTES"), 0o600); err != nil {
+		t.Fatalf("write weights.bin v2: %v", err)
+	}
+	saveV2PassSessionForRepo(t, lfsStore, "aud_f001_lfs_unstaged", lfsRepo, now)
+	if dec, reason, raw := runPreToolJSON(t, lfsSessDir, lfsRepo, `git commit -am "lfs unstaged"`); dec != "deny" {
+		t.Fatalf("unstaged LFS change without staged pointer MUST DENY under -am, got %s (%s)", raw, reason)
+	}
+	if _, serr := os.Stat(lfsSentinel); serr == nil {
+		t.Fatalf("filter.lfs.clean executed during PreToolUse check!")
+	}
+
+	// (h) Submodule/gitlink (160000) unstaged bump: reviewed -> ALLOW with -am, unreviewed -> DENY.
+	superRepo := initTestRepo(t)
+	superSessDir := t.TempDir()
+	superStore, _ := session.NewStore(superSessDir)
+	subDir := filepath.Join(superRepo, "submod")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir submod: %v", err)
+	}
+	runGitTestCmd(t, subDir, nil, "init", "-b", "main")
+	runGitTestCmd(t, subDir, nil, "config", "user.name", "test")
+	runGitTestCmd(t, subDir, nil, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(subDir, "s.txt"), []byte("sub1\n"), 0o600); err != nil {
+		t.Fatalf("write s.txt: %v", err)
+	}
+	runGitTestCmd(t, subDir, nil, "add", "s.txt")
+	runGitTestCmd(t, subDir, nil, "commit", "-m", "sub c1")
+	subC1 := runGitTestCmd(t, subDir, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, superRepo, nil, "update-index", "--add", "--cacheinfo", "160000,"+subC1+",submod")
+	runGitTestCmd(t, superRepo, nil, "commit", "-m", "add submod")
+	if err := os.WriteFile(filepath.Join(subDir, "s.txt"), []byte("sub2\n"), 0o600); err != nil {
+		t.Fatalf("write s.txt v2: %v", err)
+	}
+	runGitTestCmd(t, subDir, nil, "add", "s.txt")
+	runGitTestCmd(t, subDir, nil, "commit", "-m", "sub c2")
+	saveV2PassSessionForRepo(t, superStore, "aud_f001_submod", superRepo, now)
+	if dec, reason, raw := runPreToolJSON(t, superSessDir, superRepo, `git commit -am "submod bump"`); dec != "allow" {
+		t.Fatalf("reviewed submodule bump with -am expected ALLOW, got %s (%s)", raw, reason)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "s.txt"), []byte("sub3 unrev\n"), 0o600); err != nil {
+		t.Fatalf("write s.txt v3: %v", err)
+	}
+	runGitTestCmd(t, subDir, nil, "add", "s.txt")
+	runGitTestCmd(t, subDir, nil, "commit", "-m", "sub c3 unreviewed")
+	if dec, _, raw := runPreToolJSON(t, superSessDir, superRepo, `git commit -am "submod unreviewed"`); dec != "deny" {
+		t.Fatalf("unreviewed submodule bump with -am MUST DENY, got %s", raw)
+	}
+
+	// 3. Direct unit tests for parseCommitArgs, sameTargetCore, " T", "RM"/"RD", unmerged "UU", and legacy TreeSHA-only binding.
+	for _, tc := range []struct {
+		args        []string
+		wantPartial bool
+		wantAuto    bool
+	}{
+		{[]string{"-am", "msg"}, false, true},
+		{[]string{"--all", "-m", "msg"}, false, true},
+		{[]string{"-sa", "-m", "msg"}, false, true},
+		{[]string{"-avm", "msg"}, false, true},
+		{[]string{"-S", "-a", "-m", "msg"}, false, true},
+		{[]string{"--no-all", "--all", "-m", "msg"}, false, true},
+		{[]string{"-a", "--"}, false, true},
+		{[]string{"-m", "-a"}, false, false},
+		{[]string{"--message=-a"}, false, false},
+		{[]string{"--message", "-a"}, false, false},
+		{[]string{"-ma"}, false, false},
+		{[]string{"-Sabc", "-m", "msg"}, false, false},
+		{[]string{"-uall", "-m", "msg"}, false, false},
+		{[]string{"--no-all", "-m", "msg"}, false, false},
+		{[]string{"--all", "--no-all", "-m", "msg"}, false, false},
+		{[]string{"-am", "msg", "app.go"}, true, true},
+		{[]string{"-a", "--", "app.go"}, true, true},
+		{[]string{"--", "-a"}, true, false},
+		{[]string{"--pathspec-from-file", "paths.txt", "-a"}, true, true},
+		{[]string{"--pathspec-from-file", "-a"}, true, false},
+	} {
+		gotPartial, gotAuto := parseCommitArgs(tc.args)
+		if gotPartial != tc.wantPartial || gotAuto != tc.wantAuto {
+			t.Fatalf("parseCommitArgs(%v) = (%v, %v), want (%v, %v)", tc.args, gotPartial, gotAuto, tc.wantPartial, tc.wantAuto)
+		}
+	}
+
+	if sameTargetCore(commitTarget{action: "commit", workDir: repo, autoStageAll: true}, commitTarget{action: "commit", workDir: repo, autoStageAll: false}) {
+		t.Fatal("sameTargetCore must distinguish autoStageAll=true vs false")
+	}
+
+	// Typechange (" T"): reviewed " T" -> allow with autoStageAll=true; unreviewed/mutated " T" -> deny.
+	tcRepo := initTestRepo(t)
+	tcSessDir := t.TempDir()
+	tcStore, _ := session.NewStore(tcSessDir)
+	runGitTestCmd(t, tcRepo, nil, "config", "core.symlinks", "true")
+	blobOut := runGitTestCmd(t, tcRepo, nil, "rev-parse", "HEAD:app.go")
+	runGitTestCmd(t, tcRepo, nil, "update-index", "--add", "--cacheinfo", "120000,"+blobOut+",app.go")
+	runGitTestCmd(t, tcRepo, nil, "commit", "-m", "commit 120000 mode")
+	if err := os.WriteFile(filepath.Join(tcRepo, "app.go"), []byte("package app\nfunc TypeChangeReviewed() {}\n"), 0o600); err != nil {
+		t.Fatalf("write typechange app.go: %v", err)
+	}
+	tcStatCmd := exec.Command("git", "-C", tcRepo, "status", "--porcelain=v1")
+	tcStatOut, tcErr := tcStatCmd.CombinedOutput()
+	if tcErr != nil || strings.TrimRight(string(tcStatOut), "\r\n") != " T app.go" {
+		t.Fatalf("expected typechange ' T app.go', err=%v out=%q", tcErr, string(tcStatOut))
+	}
+	saveV2PassSessionForRepo(t, tcStore, "aud_f001_typechange", tcRepo, now)
+	if dec, reason, raw := runPreToolJSON(t, tcSessDir, tcRepo, `git commit -am "typechange reviewed"`); dec != "allow" {
+		t.Fatalf("reviewed typechange ' T' with -am expected ALLOW, got %s (%s)", raw, reason)
+	}
+	if err := os.WriteFile(filepath.Join(tcRepo, "app.go"), []byte("package app\nfunc TypeChangeMutated() {}\n"), 0o600); err != nil {
+		t.Fatalf("mutate typechange app.go: %v", err)
+	}
+	if dec, _, raw := runPreToolJSON(t, tcSessDir, tcRepo, `git commit -am "typechange mutated"`); dec != "deny" {
+		t.Fatalf("mutated typechange ' T' with -am MUST DENY, got %s", raw)
+	}
+
+	// Rename+modify ("RM") and rename+delete ("RD") under autoStageAll=true.
+	rmRepo := initTestRepo(t)
+	rmSessDir := t.TempDir()
+	rmStore, _ := session.NewStore(rmSessDir)
+	if err := os.WriteFile(filepath.Join(rmRepo, "orig.go"), []byte("package app\nfunc OrigRenamePayload() int { return 999 }\n"), 0o600); err != nil {
+		t.Fatalf("write orig.go: %v", err)
+	}
+	runGitTestCmd(t, rmRepo, nil, "add", "orig.go")
+	runGitTestCmd(t, rmRepo, nil, "commit", "-m", "add orig")
+	runGitTestCmd(t, rmRepo, nil, "mv", "orig.go", "renamed.go")
+	if err := os.WriteFile(filepath.Join(rmRepo, "renamed.go"), []byte("package app\nfunc OrigRenamePayload() int { return 1000 }\n"), 0o600); err != nil {
+		t.Fatalf("modify renamed.go: %v", err)
+	}
+	saveV2PassSessionForRepo(t, rmStore, "aud_f001_rm", rmRepo, now)
+	if dec, reason, raw := runPreToolJSON(t, rmSessDir, rmRepo, `git commit -am "rm reviewed"`); dec != "allow" {
+		t.Fatalf("reviewed RM with -am expected ALLOW, got %s (%s)", raw, reason)
+	}
+	_ = os.Remove(filepath.Join(rmRepo, "renamed.go"))
+	if dec, _, raw := runPreToolJSON(t, rmSessDir, rmRepo, `git commit -am "rd unreviewed"`); dec != "deny" {
+		t.Fatalf("unreviewed RD after RM PASS MUST DENY, got %s", raw)
+	}
+	saveV2PassSessionForRepo(t, rmStore, "aud_f001_rd", rmRepo, now)
+	if dec, reason, raw := runPreToolJSON(t, rmSessDir, rmRepo, `git commit -am "rd reviewed"`); dec != "allow" {
+		t.Fatalf("reviewed RD with -am expected ALLOW, got %s (%s)", raw, reason)
+	}
+
+	// Unmerged conflict ("UU") and legacy TreeSHA-only snapshot MUST DENY even under autoStageAll=true.
+	confRepo := initTestRepo(t)
+	confSessDir := t.TempDir()
+	confStore, _ := session.NewStore(confSessDir)
+	runGitTestCmd(t, confRepo, nil, "checkout", "-b", "side")
+	if err := os.WriteFile(filepath.Join(confRepo, "app.go"), []byte("package app\nfunc Side() {}\n"), 0o600); err != nil {
+		t.Fatalf("write side app.go: %v", err)
+	}
+	runGitTestCmd(t, confRepo, nil, "add", "app.go")
+	runGitTestCmd(t, confRepo, nil, "commit", "-m", "side")
+	runGitTestCmd(t, confRepo, nil, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(confRepo, "app.go"), []byte("package app\nfunc MainConflict() {}\n"), 0o600); err != nil {
+		t.Fatalf("write main app.go: %v", err)
+	}
+	runGitTestCmd(t, confRepo, nil, "add", "app.go")
+	runGitTestCmd(t, confRepo, nil, "commit", "-m", "main conflict")
+	mergeCmd := exec.Command("git", "-C", confRepo, "merge", "side")
+	if _, merr := mergeCmd.CombinedOutput(); merr == nil {
+		t.Fatalf("expected merge conflict on app.go")
+	}
+	saveV2PassSessionForRepo(t, confStore, "aud_f001_uu", confRepo, now)
+	if dec, _, raw := runPreToolJSON(t, confSessDir, confRepo, `git commit -am "conflict"`); dec != "deny" {
+		t.Fatalf("unmerged UU conflict with -am MUST DENY, got %s", raw)
+	}
+
+	// Legacy TreeSHA-only binding on dirty unstaged repo MUST DENY even with autoStageAll=true.
+	legRepo := initTestRepo(t)
+	legTree := runGitTestCmd(t, legRepo, nil, "rev-parse", "HEAD^{tree}")
+	if err := os.WriteFile(filepath.Join(legRepo, "app.go"), []byte("package app\nfunc LegacyDirty() {}\n"), 0o600); err != nil {
+		t.Fatalf("write leg app.go: %v", err)
+	}
+	staleLeg, legCode := workspaceMatchesBindingDetailedWithOptions(legRepo, filepath.Join(legRepo, ".git"), sandbox.GitRunOptions{}, &types.PassBinding{
+		TreeSHA: legTree,
+	}, true)
+	if len(staleLeg) == 0 || legCode == DenialNone {
+		t.Fatalf("legacy TreeSHA-only snapshot with dirty worktree MUST DENY under autoStageAll=true, got stale=%v code=%v", staleLeg, legCode)
 	}
 }

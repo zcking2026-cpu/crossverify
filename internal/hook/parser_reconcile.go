@@ -217,6 +217,7 @@ func sameTargetCore(a, b commitTarget) bool {
 		a.mutatedBeforePush != b.mutatedBeforePush ||
 		a.mutatedBeforeMerge != b.mutatedBeforeMerge ||
 		a.partialPathspecs != b.partialPathspecs ||
+		a.autoStageAll != b.autoStageAll ||
 		a.overrideToken != b.overrideToken ||
 		a.pushDeleteOnly != b.pushDeleteOnly ||
 		a.configEnvIgnoreProc != b.configEnvIgnoreProc ||
