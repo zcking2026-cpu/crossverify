@@ -1916,6 +1916,20 @@ func TestPhase6F005StrictReviewerAcceptanceBindingCounterexample(t *testing.T) {
 		t.Fatal("F-005: Stage 1 check naming task.ID for 'Enforce retry metrics' (missing 'limit') MUST be rejected")
 	}
 
+	// Negative 4b: Different action sharing "retry" + "limit" — "Report retry limit in worker metrics" MUST be rejected because "enforce" is missing!
+	auditNeg4b := runPassAudit("Re-review for "+task1.ID, []types.Stage1Check{
+		{Requirement: task1.ID + ": Report retry limit in worker metrics", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  auditNeg4b,
+	}); err == nil {
+		t.Fatal("F-005: Stage 1 check naming task.ID for 'Report retry limit in worker metrics' (missing 'enforce') MUST be rejected")
+	}
+
 	// Negative 5: Ambiguous raw finding ID "F-001" (shared by rA:F-001 and rB:F-001 in origAudit) MUST be rejected even with audit/task context!
 	auditNeg5 := runPassAudit("Re-review for "+task1.ID+" from "+origAudit.AuditID, []types.Stage1Check{
 		{Requirement: "F-001: Enforce retry limit in worker", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},

@@ -33,7 +33,7 @@
 |---|---|---|---|
 | Static analysis | `go vet ./...` | **PASS** | Exit `0` across all 19 Go packages. |
 | AST package boundaries | `go test -count=1 ./internal/types` | **PASS** | `0.368s` — verifies `internal/engine` has 0 `internal/gate` imports, `internal/gate` & `internal/hook` have 0 `internal/collab`/`roles`/`eval` imports, `internal/roles` imports `types` only, `internal/eval` has 0 `gate`/`hook`/`persistence` imports. |
-| Full race-detector test suite | `go test -count=1 -race -timeout 25m ./...` | **PASS** | **18/18 test packages PASS** (`cli` 100.4s, `collab` 9.0s, `config` 1.9s, `engine` 26.6s, `eval` 104.1s, `gate` 2.3s, `hook` 837.7s, `integration` 314.8s, `mcp` 22.9s, `orchestrator` 454.7s incl. `TestStress10000AuditLifecycle`, `pathutil` 2.3s, `persistence` 1.6s, `prompts` 2.3s, `roles` 1.6s, `sandbox` 84.2s, `session` 97.3s, `transport` 1.2s, `types` 1.8s). Zero data races, zero failures. |
+| Full race-detector test suite | `go test -count=1 -race -timeout 25m ./...` | **PASS** | **18/18 test packages PASS** on `66b9973` (`cli` 89.8s, `collab` 11.9s, `config` 1.1s, `engine` 27.2s, `eval` 114.8s, `gate` 1.4s, `hook` 822.6s, `integration` 311.6s, `mcp` 19.1s, `orchestrator` 371.5s incl. `TestStress10000AuditLifecycle`, `pathutil` 1.1s, `persistence` 1.1s, `prompts` 1.1s, `roles` 1.1s, `sandbox` 73.3s, `session` 77.7s, `transport` 1.1s, `types` 1.6s). Zero data races, zero failures. |
 | 6-target cross-compilation | `CGO_ENABLED=0` `go build ./cmd/crossverify` across `linux/{amd64,arm64}`, `darwin/{amd64,arm64}`, `windows/{amd64,arm64}` | **PASS** | `6_TARGET_BUILD_OK` — all 6 platform binaries build cleanly with zero CGo. |
 
 ### 3.2 Deterministic CI Replay Benchmark (`internal/eval`)
@@ -70,3 +70,12 @@
 - [Functional Blind-Spot Benchmark Report](../benchmarks/functional-blind-spot-benchmark.md)
 - [Desktop Setup & Cutover Guide](../setup-desktop.md)
 - [README](../../README.md) | [AGENTS.md](../../rules/AGENTS.md) | [SKILL.md](../../skills/crossverify/SKILL.md)
+
+---
+
+## 5. Bounded Deterministic Heuristics & Deferred Scope (Post-Audit Stop-Loss)
+
+Across CrossVerify Audit Session #1 (`aud_4285e54d7742f9a3`) and Session #2 (`aud_ed2e589c498e66f5`), all core security, transport, billing, persistence, replay, and CAS invariants were closed and verified across 18/18 `-race` packages. Two intentionally bounded deterministic non-LLM heuristic surfaces are scoped explicitly for future structured-schema work rather than unbounded free-text NLP heuristics:
+
+1. **Deterministic Claim Polarity (`internal/collab/verifier.go`):** Live verification and replay enforce identifier-level mixed-polarity rejection before exact-substring shortcuts (`validateExpectedSubstringPolarity` / `validateForbiddenSubstringPolarity`) across content and command predicates. Free-form natural-language branch-implication semantics beyond structured predicates remain out of scope for deterministic verification; `FindingEnrichment.ValidationState` is strictly advisory and never authorizes Git hooks.
+2. **Independent Re-Review Stage 1 Criterion Matching (`internal/orchestrator/tasks.go`):** Task closure requires an independent cross-family `PASS` audit covering all affected/changed file hashes on the recorded `ImplementedSnapshotSHA`, with the passing `Stage1PlanChecks` entry directly naming the stable task or unambiguous finding ID and matching the task's core criterion tokens (retaining action verbs such as `enforce`). Replacing free-text Stage 1 criterion phrasing with a dedicated structured task-attestation schema is deferred to a follow-up schema revision.

@@ -1699,7 +1699,7 @@ func verifyReReviewTaskScopeBinding(
 					acceptedCount++
 				}
 			default:
-				matchesCriterion := len(criterionTokens) > 0 && stage1CheckMatchesCriterionTokens(checkText, criterionTokens)
+				matchesCriterion := len(criterionTokens) > 0 && stage1CheckMatchesCriterionTokensWithThreshold(checkText, criterionTokens, nonPassingCriterionMatchThreshold(len(criterionTokens)))
 				if hasDirectAnchor || matchesCriterion {
 					nonPassingChecks = append(nonPassingChecks, fmt.Sprintf("%q (status=%s)", strings.TrimSpace(chk.Requirement), status))
 				}
@@ -1791,7 +1791,11 @@ func stage1CheckMatchesCriterion(
 }
 
 func stage1CheckMatchesCriterionTokens(checkText string, criterionTokens []string) bool {
-	if len(criterionTokens) == 0 {
+	return stage1CheckMatchesCriterionTokensWithThreshold(checkText, criterionTokens, criterionMatchThreshold(len(criterionTokens)))
+}
+
+func stage1CheckMatchesCriterionTokensWithThreshold(checkText string, criterionTokens []string, threshold int) bool {
+	if len(criterionTokens) == 0 || threshold <= 0 {
 		return false
 	}
 	checkTokens := extractTokenSet(checkText)
@@ -1801,24 +1805,32 @@ func stage1CheckMatchesCriterionTokens(checkText string, criterionTokens []strin
 			matched++
 		}
 	}
-	return matched >= criterionMatchThreshold(len(criterionTokens))
+	return matched >= threshold
+}
+
+func nonPassingCriterionMatchThreshold(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n == 1 {
+		return 1
+	}
+	return 2
 }
 
 func criterionMatchThreshold(n int) int {
 	switch {
 	case n <= 0:
 		return 0
-	case n == 1:
-		return 1
-	case n == 2:
-		return 2
+	case n <= 3:
+		return n
 	default:
 		need := (n + 1) / 2
-		if need < 2 {
-			need = 2
-		}
-		if need > 3 {
+		if need < 3 {
 			need = 3
+		}
+		if need > 4 {
+			need = 4
 		}
 		return need
 	}
@@ -1921,7 +1933,7 @@ var taskScopeStopwords = map[string]bool{
 	"code": true, "file": true, "files": true, "task": true, "review": true,
 	"pass": true, "passed": true, "clean": true, "cleanly": true,
 	"implement": true, "implemented": true, "implementation": true,
-	"missing": true, "ensure": true, "enforce": true, "enforced": true, "enforcing": true,
+	"missing": true, "ensure": true,
 	"require": true, "required": true, "requiring": true,
 	"handle": true, "make": true,
 	"use": true, "using": true, "new": true, "old": true, "app": true, "run": true,
@@ -1946,7 +1958,16 @@ func tokenMatchesSet(tok string, set map[string]bool) bool {
 		return true
 	}
 	if len(tok) >= 4 {
-		if set[tok+"s"] || set[tok+"es"] {
+		if set[tok+"s"] || set[tok+"es"] || set[tok+"d"] || set[tok+"ed"] || set[tok+"ing"] {
+			return true
+		}
+		if strings.HasSuffix(tok, "e") && (set[tok[:len(tok)-1]+"ing"] || set[tok[:len(tok)-1]+"ed"]) {
+			return true
+		}
+		if strings.HasSuffix(tok, "ed") && len(tok) >= 5 && (set[tok[:len(tok)-2]] || set[tok[:len(tok)-1]]) {
+			return true
+		}
+		if strings.HasSuffix(tok, "ing") && len(tok) >= 6 && (set[tok[:len(tok)-3]] || set[tok[:len(tok)-3]+"e"]) {
 			return true
 		}
 		if strings.HasSuffix(tok, "y") && set[tok[:len(tok)-1]+"ies"] {

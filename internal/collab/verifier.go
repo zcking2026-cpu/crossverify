@@ -57,7 +57,8 @@ var (
 	boilerplateFuncDeclRe   = regexp.MustCompile(`^func\s+(?:\([^)]*\)\s*)?[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)(?:\s*[^\{]*)(?:\{\s*\}|\{)?\s*$`)
 	boilerplateTypeDeclRe   = regexp.MustCompile(`^type\s+[A-Za-z_][A-Za-z0-9_]*\s+(?:struct|interface)\s*(?:\{\s*\}|\{)?\s*$`)
 	boilerplateCommentRe    = regexp.MustCompile(`^(?://|/\*)`)
-	blankDiscardPredicateRe = regexp.MustCompile(`^\s*_\s*=\s*\S+`)
+	blankDiscardPredicateRe    = regexp.MustCompile(`^\s*_\s*=\s*\S+`)
+	distinctiveExprPredicateRe = regexp.MustCompile(`:=|!=|==|<=|>=|<-|&&|\|\||(?:^|[^!<>=])=(?:[^=]|$)`)
 	claimClauseSplitRe      = regexp.MustCompile(`[\r\n;]+|\.(?:\s+|$)|,\s*(?:but|yet|while|whereas|however|although|though)\b|\b(?:but|whereas|however|although|though|while)\b`)
 	clauseCodeSyntaxRe      = regexp.MustCompile(`[a-z_][a-z0-9_]*\(|[{}=\x60]|:=|!=|==|<=|>=|<-|&&|\|\||[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*`)
 	affirmativeAssertionRe  = regexp.MustCompile(
@@ -501,18 +502,16 @@ func validateExpectedSubstringPolarity(fieldName, predicate string, polarity cla
 		}
 		return nil
 	}
-	if trimmed != "" {
-		exactAff := anySpanContains(polarity.affirmative, trimmed)
-		exactAbs := anySpanContains(polarity.absence, trimmed)
-		if exactAff && exactAbs {
-			return fmt.Errorf("%s %q has mixed/ambiguous claim polarity across affirmative and absence spans", fieldName, predicate)
-		}
-		if exactAbs && !exactAff {
-			return fmt.Errorf("%s %q contradicts absence/missing claim polarity (use forbidden_substring to prove absence)", fieldName, predicate)
-		}
-		if exactAff && !exactAbs {
-			return nil
-		}
+	exactAff := trimmed != "" && anySpanContains(polarity.affirmative, trimmed)
+	exactAbs := trimmed != "" && anySpanContains(polarity.absence, trimmed)
+	if exactAff && exactAbs {
+		return fmt.Errorf("%s %q has mixed/ambiguous claim polarity across affirmative and absence spans", fieldName, predicate)
+	}
+	if exactAbs && !exactAff {
+		return fmt.Errorf("%s %q contradicts absence/missing claim polarity (use forbidden_substring to prove absence)", fieldName, predicate)
+	}
+	if exactAff && !exactAbs && distinctiveExprPredicateRe.MatchString(predicate) {
+		return nil
 	}
 
 	wholeTokens := splitWholeIdentTokens(predicate)
@@ -549,6 +548,9 @@ func validateExpectedSubstringPolarity(fieldName, predicate string, polarity cla
 		if anyAbs {
 			return fmt.Errorf("%s %q contradicts absence/missing claim polarity (use forbidden_substring to prove absence)", fieldName, predicate)
 		}
+		if exactAff {
+			return nil
+		}
 		return fmt.Errorf("%s %q lacks affirmative presence polarity in finding claim (unresolved polarity)", fieldName, predicate)
 	}
 	if !anyAffOnly {
@@ -565,31 +567,32 @@ func validateExpectedSubstringPolarity(fieldName, predicate string, polarity cla
 
 func validateForbiddenSubstringPolarity(fieldName, predicate string, polarity claimPolaritySpans) error {
 	trimmed := strings.ToLower(strings.TrimSpace(predicate))
-	if trimmed != "" {
-		exactAff := anySpanContains(polarity.affirmative, trimmed)
-		exactAbs := anySpanContains(polarity.absence, trimmed)
-		if exactAff && exactAbs {
-			return fmt.Errorf("%s %q has mixed/ambiguous claim polarity across affirmative and absence spans", fieldName, predicate)
-		}
-		if exactAff && !exactAbs {
-			return fmt.Errorf("%s %q contradicts affirmative presence claim (missing absence/replacement context in finding claim)", fieldName, predicate)
-		}
-		if exactAbs && !exactAff {
-			return nil
-		}
+	exactAff := trimmed != "" && anySpanContains(polarity.affirmative, trimmed)
+	exactAbs := trimmed != "" && anySpanContains(polarity.absence, trimmed)
+	if exactAff && exactAbs {
+		return fmt.Errorf("%s %q has mixed/ambiguous claim polarity across affirmative and absence spans", fieldName, predicate)
+	}
+	if exactAff && !exactAbs {
+		return fmt.Errorf("%s %q contradicts affirmative presence claim (missing absence/replacement context in finding claim)", fieldName, predicate)
+	}
+	if exactAbs && !exactAff {
+		return nil
 	}
 
 	wholeTokens := splitWholeIdentTokens(predicate)
 	var (
-		anyAbs, anyAbsOnly   bool
-		longestMatchedLen    int
-		longestMatchedHasAff bool
-		longestMatchedHasAbs bool
+		anyAff, anyAbs, anyAbsOnly bool
+		longestMatchedLen          int
+		longestMatchedHasAff       bool
+		longestMatchedHasAbs       bool
 	)
 	for _, tok := range wholeTokens {
 		aff, abs, matched := resolveWholeTokenPolarity(tok, polarity)
 		if !matched {
 			continue
+		}
+		if aff {
+			anyAff = true
 		}
 		if abs {
 			anyAbs = true
@@ -607,6 +610,9 @@ func validateForbiddenSubstringPolarity(fieldName, predicate string, polarity cl
 		}
 	}
 	if !anyAbs {
+		if exactAbs && !anyAff {
+			return nil
+		}
 		return fmt.Errorf("%s %q lacks absence/missing/replacement context in finding claim (contradicts presence claim or is ambiguous)", fieldName, predicate)
 	}
 	if !anyAbsOnly {

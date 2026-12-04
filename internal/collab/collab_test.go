@@ -1914,6 +1914,10 @@ func TestF003MixedAndUnresolvedPolarityContentAndCommandPredicates(t *testing.T)
 		Summary:       "handleGET calls verifyToken, but handlePOST misses verifyToken",
 		ClaimEvidence: "auth.go:3-5 handleGET calls verifyToken; auth.go:7-12 handlePOST lacks verifyToken",
 	}
+	exactCallMixedClaim := types.FindingEnrichment{
+		Summary:       "GET calls verifyToken(token), but POST does not call verifyToken",
+		ClaimEvidence: "auth.go:3-5 calls verifyToken(token) on GET, but POST does not call verifyToken",
+	}
 	unresolvedClaim := types.FindingEnrichment{
 		Summary: "Session cookie",
 	}
@@ -1932,6 +1936,11 @@ func TestF003MixedAndUnresolvedPolarityContentAndCommandPredicates(t *testing.T)
 			name: "mixed_expected_substring",
 			chk:  types.FindingValidationCheck{ExpectedSubstring: "verifyToken("},
 			enr:  mixedClaim,
+		},
+		{
+			name: "exact_call_mixed_expected_substring",
+			chk:  types.FindingValidationCheck{ExpectedSubstring: "verifyToken("},
+			enr:  exactCallMixedClaim,
 		},
 		{
 			name: "mixed_forbidden_substring",
