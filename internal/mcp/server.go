@@ -747,6 +747,23 @@ func toolDefinitions() []map[string]any {
 					"requirement_class": map[string]any{"type": "string", "description": "Optional requirement class filter for action='list' (EXPLICIT, IMPLIED, OPTIONAL, NEEDS_CLARIFICATION)."},
 					"validation_state":  map[string]any{"type": "string", "description": "Optional validation state filter for action='list' (PENDING, CONFIRMED, REJECTED, PARTIALLY_CONFIRMED, UNKNOWN)."},
 					"verify_commands":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional trusted project verify_command IDs to execute during server-observed action='validate'."},
+					"finding_checks": map[string]any{
+						"type":        "array",
+						"description": "Optional finding-bound claim-specific visible-content predicates or trusted command expectations required to promote specific findings to CONFIRMED.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"finding_id":          map[string]any{"type": "string", "description": "Canonical or unambiguous finding ID bound to this check."},
+								"expected_substring":  map[string]any{"type": "string", "description": "Exact literal substring that must appear in the inspected visible file span."},
+								"forbidden_substring": map[string]any{"type": "string", "description": "Exact literal substring that must be absent from the inspected visible file span."},
+								"command_id":          map[string]any{"type": "string", "description": "Trusted project verify_command ID executed specifically for this finding."},
+								"expected_exit_code":  map[string]any{"type": "integer", "description": "Exact expected exit code from command_id."},
+								"expect_nonzero_exit": map[string]any{"type": "boolean", "description": "When true, any non-zero exit code from command_id satisfies exit expectation."},
+								"expected_output":     map[string]any{"type": "string", "description": "Exact literal substring required in command_id output."},
+							},
+							"required": []string{"finding_id"},
+						},
+					},
 					"detail":            map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'full' (default) or 'compact'."},
 					"idempotency_key":   map[string]any{"type": "string", "description": "Optional idempotency key for safe retries of action='validate'."},
 				},

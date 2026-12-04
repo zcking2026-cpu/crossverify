@@ -143,10 +143,37 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 		t.Fatalf("unexpected pre-validation rB profile: %+v", pB)
 	}
 
-	// Validate all findings via verify_findings(action="validate").
-	valResp, err := svc.Findings(ctx, transport.FindingsRequest{
+	// Span-only validation produces PARTIALLY_CONFIRMED (0 ConfirmedFindings) and REJECTED (1 FalsePositive).
+	spanResp, err := svc.Findings(ctx, transport.FindingsRequest{
 		Action:  "validate",
 		AuditID: st.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("Findings(validate span-only): %v", err)
+	}
+	if len(spanResp.Findings) != 3 {
+		t.Fatalf("span-only validated findings count = %d, want 3", len(spanResp.Findings))
+	}
+	spanProfs, err := svc.ListModelsWithRequest(ctx, transport.ModelsRequest{
+		CallerFamily:    "google",
+		IncludeProfiles: true,
+	}, "")
+	if err != nil {
+		t.Fatalf("ListModelsWithRequest after span-only: %v", err)
+	}
+	if spanProfs.Profiles[0].ConfirmedFindings != 0 || spanProfs.Profiles[0].FalsePositives != 1 || spanProfs.Profiles[1].ConfirmedFindings != 0 {
+		t.Fatalf("F-004: span-only validation must not increment ConfirmedFindings, got %+v", spanProfs.Profiles)
+	}
+
+	// Validate all findings with explicit claim-specific FindingChecks -> CONFIRMED updates profiles.
+	checks := []types.FindingValidationCheck{
+		{FindingID: "fnd:r1:rA:F-001#1", ExpectedSubstring: "return 42"},
+		{FindingID: "fnd:r1:rB:F-001#1", ExpectedSubstring: "package app"},
+	}
+	valResp, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:        "validate",
+		AuditID:       st.AuditID,
+		FindingChecks: checks,
 	})
 	if err != nil {
 		t.Fatalf("Findings(validate): %v", err)
@@ -157,8 +184,9 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 
 	// Re-validating unchanged findings must NOT double-count confirmed/false-positive deltas.
 	if _, err := svc.Findings(ctx, transport.FindingsRequest{
-		Action:  "validate",
-		AuditID: st.AuditID,
+		Action:        "validate",
+		AuditID:       st.AuditID,
+		FindingChecks: checks,
 	}); err != nil {
 		t.Fatalf("second Findings(validate): %v", err)
 	}
@@ -413,6 +441,9 @@ func TestPhase7ConcurrentReviewsAndValidationProfilesRace(t *testing.T) {
 			if _, verr := svc.Findings(context.Background(), transport.FindingsRequest{
 				Action:  "validate",
 				AuditID: st.AuditID,
+				FindingChecks: []types.FindingValidationCheck{
+					{FindingID: "F-001", ExpectedSubstring: "package main"},
+				},
 			}); verr != nil {
 				errCh <- fmt.Errorf("audit %d Findings(validate) [auditID=%s status=%s verdict=%s report=%+v]: %w", idx, st.AuditID, st.Status, st.Verdict, st.Report, verr)
 				return

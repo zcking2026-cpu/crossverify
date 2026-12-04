@@ -400,6 +400,7 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 		EndLine:        20,
 		ContentSHA256:  "abc",
 		ServerObserved: true,
+		ClaimVerified:  true,
 		CreatedAt:      now,
 	}
 	evClient := types.EvidenceReference{
@@ -500,6 +501,15 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 	spoofInput.Enrichments = spoofEnr
 	if r := ReplayAuditState(spoofInput); r.Verified || !strings.Contains(strings.Join(r.Mismatches, "\n"), "without server-observed evidence") {
 		t.Fatalf("expected ReplayAuditState to flag spoofed CONFIRMED finding, got %+v", r)
+	}
+
+	// Detect CONFIRMED finding backed only by ServerObserved=true, ClaimVerified=false evidence (F-004).
+	unverifiedClaimInput := cleanInput
+	unverifiedClaimEv := evSrv
+	unverifiedClaimEv.ClaimVerified = false
+	unverifiedClaimInput.Evidence = []types.EvidenceReference{unverifiedClaimEv, evClient}
+	if r := ReplayAuditState(unverifiedClaimInput); r.Verified || !strings.Contains(strings.Join(r.Mismatches, "\n"), "claim_verified=true required") {
+		t.Fatalf("expected ReplayAuditState to reject CONFIRMED finding without ClaimVerified=true, got %+v", r)
 	}
 
 	// Detect thread summary citing non-server-observed evidence
@@ -659,14 +669,22 @@ func TestPhase6MaterializeSnapshotDirIsolationAndDriftCheck(t *testing.T) {
 	sumUtil := sha256.Sum256(utilV1)
 	utilV1SHA := hex.EncodeToString(sumUtil[:])
 
-	// 1. Successful full materialization with expectedHashes verification
+	// 1. Successful full materialization with exact full manifest verification
 	snap, err := MaterializeSnapshotDir(ws, nil, map[string]string{
-		"pkg/app.go": appV1SHA,
+		"pkg/app.go":  appV1SHA,
+		"pkg/util.go": utilV1SHA,
 	})
 	if err != nil {
 		t.Fatalf("MaterializeSnapshotDir failed: %v", err)
 	}
 	defer snap.Cleanup()
+
+	// Partial manifest on full walk (filesToCopy == nil) MUST fail closed with ErrSnapshotMaterializationMismatch.
+	if extraSnap, err := MaterializeSnapshotDir(ws, nil, map[string]string{
+		"pkg/app.go": appV1SHA,
+	}); !errors.Is(err, ErrSnapshotMaterializationMismatch) || extraSnap != nil {
+		t.Fatalf("expected ErrSnapshotMaterializationMismatch when pkg/util.go omitted from full manifest, got snap=%v err=%v", extraSnap, err)
+	}
 
 	if snap.FileHashes["pkg/app.go"] != appV1SHA || snap.FileHashes["pkg/util.go"] != utilV1SHA {
 		t.Fatalf("unexpected FileHashes: %+v", snap.FileHashes)

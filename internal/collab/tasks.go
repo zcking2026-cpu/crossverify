@@ -313,11 +313,41 @@ func normalizeSnapshotRelPath(raw string) (string, error) {
 	return cleaned, nil
 }
 
-// MaterializeSnapshotDir copies non-sensitive workspace files (skipping .git and
-// symlinks outside srcRoot) into an isolated temporary directory, hashes every
-// materialized file, verifies every entry in expectedHashes (failing closed with
-// ErrSnapshotMaterializationMismatch on discrepancy), and computes composite SnapshotSHA.
-func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes map[string]string) (*MaterializedSnapshot, error) {
+func isSensitiveTreePath(sb *sandbox.Sandbox, relSlash string) bool {
+	norm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(relSlash), "\\", "/")), "./")
+	if norm == "" || norm == "." {
+		return false
+	}
+	if norm == ".git" || strings.HasPrefix(norm, ".git/") {
+		return true
+	}
+	parts := strings.Split(norm, "/")
+	cur := ""
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".git" {
+			return true
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur += "/" + seg
+		}
+		if sb.IsSensitivePath(cur) {
+			return true
+		}
+	}
+	return false
+}
+
+// MaterializeSnapshotDir copies non-sensitive regular workspace files (skipping .git,
+// default/project deny_globs, and symlinks during full workspace walks) into an isolated
+// temporary directory, hashes every materialized file, verifies expectedHashes (requiring
+// exact full path-set + SHA-256 agreement when len(filesToCopy)==0 && expectedHashes!=nil),
+// and computes composite SnapshotSHA.
+func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes map[string]string, extraDenyGlobs ...string) (*MaterializedSnapshot, error) {
 	if strings.TrimSpace(srcRoot) == "" {
 		return nil, errors.New("srcRoot is required")
 	}
@@ -335,7 +365,7 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 		return nil, fmt.Errorf("srcRoot %q is not a directory", srcRoot)
 	}
 
-	sb, err := sandbox.New(canonRoot, nil, nil)
+	sb, err := sandbox.New(canonRoot, nil, extraDenyGlobs)
 	if err != nil {
 		return nil, fmt.Errorf("init source sandbox: %w", err)
 	}
@@ -425,13 +455,7 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 				return rerr
 			}
 			relSlash := filepath.ToSlash(rel)
-			if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") || d.Name() == ".git" {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if sb.IsSensitivePath(relSlash) {
+			if isSensitiveTreePath(sb, relSlash) || d.Name() == ".git" {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -443,22 +467,20 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 				return lerr
 			}
 			if linfo.Mode()&os.ModeSymlink != 0 {
+				if !strictExplicit {
+					// Align full workspace materialization with captureWorkspaceSnapshot by skipping symlinks.
+					return nil
+				}
 				evalTarget, eerr := filepath.EvalSymlinks(p)
 				if eerr != nil || !isWithinCanonicalRootDir(canonRoot, evalTarget) {
-					if strictExplicit {
-						return fmt.Errorf("symlink %q escapes srcRoot or cannot be resolved", relSlash)
-					}
-					return nil
+					return fmt.Errorf("symlink %q escapes srcRoot or cannot be resolved", relSlash)
 				}
 				evalRel, err := filepath.Rel(canonRoot, evalTarget)
 				if err != nil {
-					if strictExplicit {
-						return err
-					}
-					return nil
+					return err
 				}
 				evalRelSlash := filepath.ToSlash(evalRel)
-				if evalRelSlash == ".git" || strings.HasPrefix(evalRelSlash, ".git/") || sb.IsSensitivePath(evalRelSlash) {
+				if isSensitiveTreePath(sb, evalRelSlash) {
 					return nil
 				}
 				tinfo, serr := os.Stat(evalTarget)
@@ -494,10 +516,46 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 				continue
 			}
 			seen[relSlash] = true
-			if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
+			if isSensitiveTreePath(sb, relSlash) {
 				continue
 			}
-			if sb.IsSensitivePath(relSlash) {
+
+			// Verify every directory traversed along relSlash is inside canonRoot and not sensitive.
+			parts := strings.Split(relSlash, "/")
+			skipSensitive := false
+			missingIntermediate := false
+			curRel := ""
+			for i := 0; i < len(parts)-1; i++ {
+				if curRel == "" {
+					curRel = parts[i]
+				} else {
+					curRel += "/" + parts[i]
+				}
+				parentCand := filepath.Clean(filepath.Join(canonRoot, filepath.FromSlash(curRel)))
+				pinfo, perr := os.Lstat(parentCand)
+				if perr != nil {
+					if errors.Is(perr, os.ErrNotExist) {
+						missingIntermediate = true
+						break
+					}
+					return fail(perr)
+				}
+				if pinfo.Mode()&os.ModeSymlink != 0 {
+					evalParent, eerr := filepath.EvalSymlinks(parentCand)
+					if eerr != nil || !isWithinCanonicalRootDir(canonRoot, evalParent) {
+						return fail(fmt.Errorf("symlink %q escapes srcRoot or cannot be resolved", curRel))
+					}
+					evalParentRel, rerr := filepath.Rel(canonRoot, evalParent)
+					if rerr != nil {
+						return fail(rerr)
+					}
+					if isSensitiveTreePath(sb, filepath.ToSlash(evalParentRel)) {
+						skipSensitive = true
+						break
+					}
+				}
+			}
+			if missingIntermediate || skipSensitive {
 				continue
 			}
 
@@ -523,7 +581,7 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 					return fail(rerr)
 				}
 				evalRelSlash := filepath.ToSlash(evalRel)
-				if evalRelSlash == ".git" || strings.HasPrefix(evalRelSlash, ".git/") || sb.IsSensitivePath(evalRelSlash) {
+				if isSensitiveTreePath(sb, evalRelSlash) {
 					continue
 				}
 				tinfo, serr := os.Stat(evalTarget)
@@ -542,8 +600,20 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 				continue
 			}
 
+			evalCand, eerr := filepath.EvalSymlinks(cand)
+			if eerr != nil || !isWithinCanonicalRootDir(canonRoot, evalCand) {
+				return fail(fmt.Errorf("path %q escapes srcRoot or cannot be resolved", relSlash))
+			}
+			evalRel, rerr := filepath.Rel(canonRoot, evalCand)
+			if rerr != nil {
+				return fail(rerr)
+			}
+			if isSensitiveTreePath(sb, filepath.ToSlash(evalRel)) {
+				continue
+			}
+
 			if linfo.IsDir() {
-				if err := walkSubtree(cand, true); err != nil {
+				if err := walkSubtree(evalCand, true); err != nil {
 					return fail(err)
 				}
 				continue
@@ -551,13 +621,14 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 			if !linfo.Mode().IsRegular() {
 				continue
 			}
-			if err := copyRegularFile(relSlash, cand, linfo.Mode()); err != nil {
+			if err := copyRegularFile(relSlash, evalCand, linfo.Mode()); err != nil {
 				return fail(err)
 			}
 		}
 	}
 
-	if len(expectedHashes) > 0 {
+	if expectedHashes != nil {
+		normalizedExpected := make(map[string]string, len(expectedHashes))
 		expKeys := make([]string, 0, len(expectedHashes))
 		for k := range expectedHashes {
 			expKeys = append(expKeys, k)
@@ -569,9 +640,25 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 				return fail(fmt.Errorf("%w: invalid expected hash path %q: %v", ErrSnapshotMaterializationMismatch, rawKey, nerr))
 			}
 			wantHash := strings.ToLower(strings.TrimSpace(expectedHashes[rawKey]))
+			if prev, dup := normalizedExpected[normKey]; dup && prev != wantHash {
+				return fail(fmt.Errorf("%w: duplicate expected hash path %q", ErrSnapshotMaterializationMismatch, normKey))
+			}
+			normalizedExpected[normKey] = wantHash
 			gotHash, exists := fileHashes[normKey]
 			if !exists || wantHash == "" || gotHash != wantHash {
 				return fail(fmt.Errorf("%w: file %q mismatch (got=%q, want=%q)", ErrSnapshotMaterializationMismatch, normKey, gotHash, wantHash))
+			}
+		}
+		if len(filesToCopy) == 0 {
+			matKeys := make([]string, 0, len(fileHashes))
+			for p := range fileHashes {
+				matKeys = append(matKeys, p)
+			}
+			sort.Strings(matKeys)
+			for _, p := range matKeys {
+				if _, ok := normalizedExpected[p]; !ok {
+					return fail(fmt.Errorf("%w: materialized file %q absent from expected manifest", ErrSnapshotMaterializationMismatch, p))
+				}
 			}
 		}
 	}

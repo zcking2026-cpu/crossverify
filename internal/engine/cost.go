@@ -1,9 +1,12 @@
 package engine
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"sync"
 	"time"
 
@@ -13,7 +16,7 @@ import (
 var (
 	ErrCostBudgetExceeded           = errors.New("audit cost budget exceeded")
 	ErrUnknownModelPricing          = errors.New("unknown model pricing under active cost budget")
-	ErrUnboundedGatewayBilling      = errors.New("unbounded gateway billing under active cost budget (configure billing_overhead_multiplier >= 1.0 or supports_preflight_count)")
+	ErrUnboundedGatewayBilling      = errors.New("unbounded gateway billing under active cost budget (configure billing_overhead_multiplier >= 1.0)")
 	ErrUnboundedBillableRequest     = errors.New("unbounded billable request parameters")
 	ErrProviderBillingBoundViolated = errors.New("provider billing bound violated: actual cost exceeded reserved upper bound")
 )
@@ -71,10 +74,54 @@ func ComputeActualCostUSD(usage types.TokenUsage, pricing types.ModelPricing) fl
 		sanitizeRate(pricing.FixedPerCallUSD)
 }
 
+// BudgetStore provides durable atomic persistence hooks for CostLedger operations
+// (for example, backed by CollabStore.UpdateTx in orchestrator).
+//
+// Settle returns (updatedSnapshot, boundViolated, err). When checkBound is true and
+// actualUSD exceeds the reservation bound, the store MUST durably persist the
+// bound_violated state and return boundViolated=true (with err==nil or wrapping
+// ErrProviderBillingBoundViolated). Any other non-nil err indicates a persistence
+// failure where the reservation was not durably settled.
+type BudgetStore interface {
+	Reserve(operationBudgetUSD float64, entry types.CostEntry) (types.CostEntry, types.CostLedgerSnapshot, error)
+	Settle(reservationID string, actualUSD float64, usageComplete bool, checkBound bool) (types.CostLedgerSnapshot, bool, error)
+	MarkUncertain(reservationID string) (types.CostLedgerSnapshot, error)
+	Release(reservationID string) (types.CostLedgerSnapshot, error)
+	Snapshot() (types.CostLedgerSnapshot, error)
+}
+
+func sanitizeBudget(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+func effectiveBudgetUSD(opBudget, storedBudget float64) float64 {
+	op := sanitizeBudget(opBudget)
+	st := sanitizeBudget(storedBudget)
+	switch {
+	case op > 0 && st > 0:
+		if op < st {
+			return op
+		}
+		return st
+	case op > 0:
+		return op
+	case st > 0:
+		return st
+	default:
+		return 0
+	}
+}
+
 // CostLedger provides thread-safe, fail-closed per-audit USD budget reservation,
 // settlement, uncertain-spend retention, and billing-bound violation tripping.
 type CostLedger struct {
 	mu                   sync.Mutex
+	store                BudgetStore
+	opBudgetUSD          float64
+	storedBudgetUSD      float64
 	budgetUSD            float64
 	spentUSD             float64
 	reservedUSD          float64
@@ -87,16 +134,16 @@ type CostLedger struct {
 }
 
 func NewCostLedger(budgetUSD float64, initial *types.CostLedgerSnapshot) *CostLedger {
-	if math.IsNaN(budgetUSD) || math.IsInf(budgetUSD, 0) || budgetUSD < 0 {
-		budgetUSD = 0
-	}
+	opBudget := sanitizeBudget(budgetUSD)
 	l := &CostLedger{
-		budgetUSD:  budgetUSD,
-		entryIndex: map[string]int{},
+		opBudgetUSD: opBudget,
+		budgetUSD:   opBudget,
+		entryIndex:  map[string]int{},
 	}
 	if initial != nil {
-		if l.budgetUSD <= 0 && initial.BudgetUSD > 0 && !math.IsNaN(initial.BudgetUSD) && !math.IsInf(initial.BudgetUSD, 0) {
-			l.budgetUSD = initial.BudgetUSD
+		l.storedBudgetUSD = sanitizeBudget(initial.BudgetUSD)
+		if l.budgetUSD <= 0 && l.storedBudgetUSD > 0 {
+			l.budgetUSD = l.storedBudgetUSD
 		}
 		l.spentUSD = sanitizeRate(initial.SpentUSD)
 		l.reservedUSD = sanitizeRate(initial.ReservedUSD)
@@ -117,12 +164,75 @@ func NewCostLedger(budgetUSD float64, initial *types.CostLedgerSnapshot) *CostLe
 	return l
 }
 
+// NewCostLedgerWithStore constructs a CostLedger backed by a durable atomic BudgetStore.
+// When both operationBudgetUSD and the store's persisted budget are positive, the lower
+// positive budget acts as the effective ceiling; when operationBudgetUSD == 0, any
+// positive durable store budget remains enforced.
+func NewCostLedgerWithStore(operationBudgetUSD float64, store BudgetStore) *CostLedger {
+	opBudget := sanitizeBudget(operationBudgetUSD)
+	l := &CostLedger{
+		store:       store,
+		opBudgetUSD: opBudget,
+		budgetUSD:   opBudget,
+		entryIndex:  map[string]int{},
+	}
+	if store != nil {
+		if snap, err := store.Snapshot(); err == nil {
+			l.applySnapshotLocked(snap)
+		}
+	}
+	return l
+}
+
+func (l *CostLedger) applySnapshotLocked(snap types.CostLedgerSnapshot) {
+	l.storedBudgetUSD = sanitizeBudget(snap.BudgetUSD)
+	l.budgetUSD = effectiveBudgetUSD(l.opBudgetUSD, l.storedBudgetUSD)
+	l.spentUSD = sanitizeRate(snap.SpentUSD)
+	l.reservedUSD = sanitizeRate(snap.ReservedUSD)
+	l.uncertainUSD = sanitizeRate(snap.UncertainUSD)
+	l.boundViolated = snap.BoundViolated
+	l.boundViolationReason = snap.BoundViolationReason
+	l.entries = make([]types.CostEntry, len(snap.Entries))
+	l.entryIndex = make(map[string]int, len(snap.Entries))
+	for i, e := range snap.Entries {
+		l.entries[i] = e
+		if e.ReservationID != "" {
+			l.entryIndex[e.ReservationID] = i
+		}
+	}
+	if uint64(len(snap.Entries)) > l.nextSeq {
+		l.nextSeq = uint64(len(snap.Entries))
+	}
+}
+
+func (l *CostLedger) nextReservationIDLocked() string {
+	for {
+		l.nextSeq++
+		var buf [12]byte
+		var cand string
+		if _, err := rand.Read(buf[:]); err == nil {
+			cand = "res_" + hex.EncodeToString(buf[:])
+		} else {
+			cand = fmt.Sprintf("res_%d_%06d", os.Getpid(), l.nextSeq)
+		}
+		if _, exists := l.entryIndex[cand]; !exists {
+			return cand
+		}
+	}
+}
+
 func (l *CostLedger) BudgetUSD() float64 {
 	if l == nil {
 		return 0
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.store != nil {
+		if snap, err := l.store.Snapshot(); err == nil {
+			l.applySnapshotLocked(snap)
+		}
+		return effectiveBudgetUSD(l.opBudgetUSD, l.storedBudgetUSD)
+	}
 	return l.budgetUSD
 }
 
@@ -137,6 +247,33 @@ func (l *CostLedger) Reserve(auditID, attemptID, reviewerAlias, provider, model,
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	resID := l.nextReservationIDLocked()
+	entry := types.CostEntry{
+		ReservationID: resID,
+		AuditID:       auditID,
+		AttemptID:     attemptID,
+		OwnerPID:      os.Getpid(),
+		ReviewerAlias: reviewerAlias,
+		Provider:      provider,
+		Model:         model,
+		Phase:         phase,
+		ReservedUSD:   bound.MaxCostUSD,
+		Status:        "reserved",
+		RecordedAt:    time.Now().UTC(),
+	}
+
+	if l.store != nil {
+		persisted, snap, err := l.store.Reserve(l.opBudgetUSD, entry)
+		if err != nil {
+			return "", err
+		}
+		l.applySnapshotLocked(snap)
+		if persisted.ReservationID != "" {
+			resID = persisted.ReservationID
+		}
+		return resID, nil
+	}
+
 	if l.budgetUSD > 0 {
 		if l.boundViolated {
 			return "", fmt.Errorf("%w: %s", ErrProviderBillingBoundViolated, l.boundViolationReason)
@@ -148,30 +285,9 @@ func (l *CostLedger) Reserve(auditID, attemptID, reviewerAlias, provider, model,
 		}
 	}
 
-	var resID string
-	for {
-		l.nextSeq++
-		cand := fmt.Sprintf("res_%06d", l.nextSeq)
-		if _, exists := l.entryIndex[cand]; !exists {
-			resID = cand
-			break
-		}
-	}
-
 	l.reservedUSD += bound.MaxCostUSD
 	idx := len(l.entries)
-	l.entries = append(l.entries, types.CostEntry{
-		ReservationID: resID,
-		AuditID:       auditID,
-		AttemptID:     attemptID,
-		ReviewerAlias: reviewerAlias,
-		Provider:      provider,
-		Model:         model,
-		Phase:         phase,
-		ReservedUSD:   bound.MaxCostUSD,
-		Status:        "reserved",
-		RecordedAt:    time.Now().UTC(),
-	})
+	l.entries = append(l.entries, entry)
 	l.entryIndex[resID] = idx
 	return resID, nil
 }
@@ -184,6 +300,35 @@ func (l *CostLedger) Settle(reservationID string, usage types.TokenUsage, pricin
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if l.store != nil {
+		if l.opBudgetUSD == 0 && l.storedBudgetUSD == 0 {
+			if s, err := l.store.Snapshot(); err == nil {
+				l.storedBudgetUSD = sanitizeBudget(s.BudgetUSD)
+			}
+		}
+		checkBound := effectiveBudgetUSD(l.opBudgetUSD, l.storedBudgetUSD) > 0
+		snap, boundViolated, serr := l.store.Settle(reservationID, actualCost, usage.UsageComplete, checkBound)
+		if boundViolated || errors.Is(serr, ErrProviderBillingBoundViolated) {
+			l.applySnapshotLocked(snap)
+			l.boundViolated = true
+			reason := l.boundViolationReason
+			if reason == "" {
+				reason = fmt.Sprintf("reservation %s actual cost %.6f USD exceeded reserved upper bound", reservationID, actualCost)
+				l.boundViolationReason = reason
+			}
+			if serr != nil && errors.Is(serr, ErrProviderBillingBoundViolated) {
+				return serr
+			}
+			return fmt.Errorf("%w: %s", ErrProviderBillingBoundViolated, reason)
+		}
+		if serr != nil {
+			// Persistence error (not bound violation): retain reservation in memory conservatively.
+			return serr
+		}
+		l.applySnapshotLocked(snap)
+		return nil
+	}
 
 	idx, ok := l.entryIndex[reservationID]
 	if !ok {
@@ -223,6 +368,14 @@ func (l *CostLedger) MarkUncertain(reservationID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if l.store != nil {
+		if snap, err := l.store.MarkUncertain(reservationID); err == nil {
+			l.applySnapshotLocked(snap)
+		}
+		// On persistence error, retain reservation in memory conservatively.
+		return
+	}
+
 	idx, ok := l.entryIndex[reservationID]
 	if !ok {
 		return
@@ -247,6 +400,14 @@ func (l *CostLedger) Release(reservationID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if l.store != nil {
+		if snap, err := l.store.Release(reservationID); err == nil {
+			l.applySnapshotLocked(snap)
+		}
+		// On persistence error, retain reservation in memory conservatively.
+		return
+	}
+
 	idx, ok := l.entryIndex[reservationID]
 	if !ok {
 		return
@@ -268,6 +429,12 @@ func (l *CostLedger) Snapshot() types.CostLedgerSnapshot {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if l.store != nil {
+		if snap, err := l.store.Snapshot(); err == nil {
+			l.applySnapshotLocked(snap)
+		}
+	}
 
 	entriesCopy := make([]types.CostEntry, len(l.entries))
 	copy(entriesCopy, l.entries)

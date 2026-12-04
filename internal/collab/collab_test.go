@@ -412,11 +412,14 @@ func TestVerifyEvidenceRefsRealSandbox(t *testing.T) {
 	}
 
 	f1 := res.UpdatedEnrichments["fnd:r1:claude:F-001#1"]
-	if f1.ValidationState != types.ValidationConfirmed || f1.ValidationSnapshotSHA != "snap2" {
-		t.Fatalf("expected CONFIRMED on snap2 for existing file, got %+v", f1)
+	if f1.ValidationState != types.ValidationPartiallyConfirmed || f1.ValidationSnapshotSHA != "snap2" {
+		t.Fatalf("expected PARTIALLY_CONFIRMED on snap2 for span + global command without FindingChecks, got %+v", f1)
 	}
 	if !HasQualifyingServerEvidence("fnd:r1:claude:F-001#1", res.UpdatedEnrichments, res.NewEvidence) {
-		t.Fatalf("expected HasQualifyingServerEvidence == true for f1")
+		t.Fatalf("expected HasQualifyingServerEvidence == true for f1 PARTIALLY_CONFIRMED")
+	}
+	if HasClaimVerifiedEvidence("fnd:r1:claude:F-001#1", res.UpdatedEnrichments, res.NewEvidence) {
+		t.Fatalf("expected HasClaimVerifiedEvidence == false without satisfied FindingChecks")
 	}
 
 	f2 := res.UpdatedEnrichments["fnd:r1:claude:F-002#1"]
@@ -437,6 +440,9 @@ func TestVerifyEvidenceRefsRealSandbox(t *testing.T) {
 		if !ev.ServerObserved {
 			t.Fatalf("all VerifyEvidenceRefs output must be ServerObserved: %+v", ev)
 		}
+		if ev.ClaimVerified {
+			t.Fatalf("span-only / global command without FindingChecks must not set ClaimVerified=true: %+v", ev)
+		}
 		if ev.Kind == types.EvidenceFileSpan && ev.Path == "pkg/app.go" && ev.StartLine == 3 && ev.EndLine == 5 {
 			if ev.ContentSHA256 != wantAppSHA {
 				t.Fatalf("file span SHA = %s, want %s", ev.ContentSHA256, wantAppSHA)
@@ -444,6 +450,9 @@ func TestVerifyEvidenceRefsRealSandbox(t *testing.T) {
 			sawFileSpan = true
 		}
 		if ev.Kind == types.EvidenceVerifyCommand && ev.CommandID == "unit_ok" {
+			if len(ev.FindingIDs) != 0 {
+				t.Fatalf("global CommandIDs must have empty FindingIDs, got %v", ev.FindingIDs)
+			}
 			if ev.ExitCode == nil || *ev.ExitCode != 0 {
 				t.Fatalf("expected exit code 0 for unit_ok, got %v", ev.ExitCode)
 			}
@@ -458,7 +467,7 @@ func TestVerifyEvidenceRefsRealSandbox(t *testing.T) {
 		t.Fatalf("missing expected evidence records: fileSpan=%v verifyCmd=%v", sawFileSpan, sawVerifyCmd)
 	}
 
-	// 2b. Non-zero exit command (reproducing bug) + path traversal rejection
+	// 2b. Non-zero global command without FindingChecks + path traversal rejection
 	enrichments["fnd:r1:claude:F-005#1"] = types.FindingEnrichment{
 		FindingID:       "fnd:r1:claude:F-005#1",
 		Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:claude:F-005#1", ClaimLocation: "../outside.txt:1"},
@@ -480,8 +489,8 @@ func TestVerifyEvidenceRefsRealSandbox(t *testing.T) {
 		CommandIDs:      []string{"repro_fail"},
 		Now:             now,
 	})
-	if st := failRes.UpdatedEnrichments["fnd:r1:claude:F-001#1"].ValidationState; st != types.ValidationConfirmed {
-		t.Fatalf("file span + non-zero repro command ValidationState = %s, want CONFIRMED", st)
+	if st := failRes.UpdatedEnrichments["fnd:r1:claude:F-001#1"].ValidationState; st != types.ValidationPartiallyConfirmed {
+		t.Fatalf("file span + global non-zero command without FindingChecks = %s, want PARTIALLY_CONFIRMED", st)
 	}
 	if st := failRes.UpdatedEnrichments["fnd:r1:claude:F-005#1"].ValidationState; st != types.ValidationRejected {
 		t.Fatalf("path traversal ValidationState = %s, want REJECTED", st)
@@ -506,6 +515,53 @@ func TestVerifyEvidenceRefsRealSandbox(t *testing.T) {
 	})
 	if got := timeoutRes.UpdatedEnrichments["fnd:r1:claude:F-001#1"].ValidationState; got != types.ValidationPartiallyConfirmed {
 		t.Fatalf("expected PARTIALLY_CONFIRMED on command timeout, got %s", got)
+	}
+
+	// 4. Explicit satisfied FindingChecks (content predicate & finding-bound command) promote to CONFIRMED.
+	t.Setenv("GO_WANT_COLLAB_HELPER", "fail")
+	wantExit2 := 2
+	confirmedRes := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     "snap4",
+		FindingIDs:      []string{"fnd:r1:claude:F-001#1", "fnd:r1:claude:F-003#1"},
+		Enrichments:     enrichments,
+		TrustedCommands: failCmds,
+		FindingChecks: []types.FindingValidationCheck{
+			{
+				FindingID:          "fnd:r1:claude:F-001#1",
+				ExpectedSubstring:  `return "hi"`,
+				ForbiddenSubstring: "return \"bye\"",
+			},
+			{
+				FindingID:         "fnd:r1:claude:F-003#1",
+				CommandID:         "repro_fail",
+				ExpectedExitCode:  &wantExit2,
+				ExpectNonZeroExit: true,
+				ExpectedOutput:    "reproduced failure exit 2",
+			},
+		},
+		CreatedBy: "test-verifier",
+		Now:       now,
+	})
+	for _, cid := range []string{"fnd:r1:claude:F-001#1", "fnd:r1:claude:F-003#1"} {
+		enr := confirmedRes.UpdatedEnrichments[cid]
+		if enr.ValidationState != types.ValidationConfirmed {
+			t.Fatalf("%s expected CONFIRMED with satisfied FindingChecks, got %+v (warnings=%v)", cid, enr, confirmedRes.Warnings)
+		}
+		if !HasClaimVerifiedEvidence(cid, confirmedRes.UpdatedEnrichments, confirmedRes.NewEvidence) {
+			t.Fatalf("%s expected HasClaimVerifiedEvidence == true", cid)
+		}
+		if !HasQualifyingServerEvidence(cid, confirmedRes.UpdatedEnrichments, confirmedRes.NewEvidence) {
+			t.Fatalf("%s expected HasQualifyingServerEvidence == true", cid)
+		}
+	}
+	rep := ReplayAuditState(ReplayInput{
+		AuditID:     "aud_confirm",
+		Enrichments: confirmedRes.UpdatedEnrichments,
+		Evidence:    confirmedRes.NewEvidence,
+	})
+	if !rep.Verified || len(rep.Mismatches) != 0 {
+		t.Fatalf("expected ReplayAuditState.Verified == true for claim-verified CONFIRMED findings, got %+v", rep)
 	}
 }
 
@@ -536,9 +592,28 @@ func TestEvaluateStalledOutcomeAndQualifyingServerEvidence(t *testing.T) {
 	}
 
 	serverEv := []types.EvidenceReference{
-		{ID: "ev_srv", ServerObserved: true},
+		{ID: "ev_srv", ServerObserved: true, ClaimVerified: true},
+		{ID: "ev_srv_unverified", ServerObserved: true, ClaimVerified: false},
 		{ID: "ev_rej", FindingIDs: []string{idRejected}, ServerObserved: true},
 		{ID: "ev_part", FindingIDs: []string{idPartial}, ServerObserved: true},
+	}
+
+	// CONFIRMED with only ServerObserved=true, ClaimVerified=false MUST fail HasQualifyingServerEvidence & ReplayAuditState.
+	unclaimedConfirmed := map[string]types.FindingEnrichment{
+		idConfirmed: {FindingID: idConfirmed, ValidationState: types.ValidationConfirmed, EvidenceRefs: []string{"ev_srv_unverified"}},
+	}
+	if HasClaimVerifiedEvidence(idConfirmed, unclaimedConfirmed, serverEv) {
+		t.Fatalf("HasClaimVerifiedEvidence must return false when ClaimVerified == false")
+	}
+	if HasQualifyingServerEvidence(idConfirmed, unclaimedConfirmed, serverEv) {
+		t.Fatalf("CONFIRMED with ServerObserved=true but ClaimVerified=false must FAIL HasQualifyingServerEvidence")
+	}
+	if rep := ReplayAuditState(ReplayInput{
+		AuditID:     "aud_unclaimed",
+		Enrichments: unclaimedConfirmed,
+		Evidence:    serverEv,
+	}); rep.Verified || !strings.Contains(strings.Join(rep.Mismatches, "\n"), "claim_verified=true required") {
+		t.Fatalf("expected ReplayAuditState to reject CONFIRMED without ClaimVerified=true, got %+v", rep)
 	}
 
 	for _, id := range []string{idPending, idUnknown} {
@@ -805,4 +880,176 @@ func TestIDGeneratorsConcurrentUnique(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestVerifyEvidenceRefsF004NegativeAndEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	pkgDir := filepath.Join(ws, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+
+	// Include a real secret-pattern line in code.go so Plane 2 redacts line 4 and populates RedactedLineRanges.
+	codeSrc := strings.Join([]string{
+		"package pkg",
+		"func Auth(token string) bool {",
+		"\treturn token != \"\"",
+		"\tconst api_key = \"sk-1234567890abcdefghij123456\"",
+		"}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(pkgDir, "code.go"), []byte(codeSrc), 0o644); err != nil {
+		t.Fatalf("write code.go: %v", err)
+	}
+
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	t.Setenv("GO_WANT_COLLAB_HELPER", "ok")
+	trustedCmds := map[string]types.VerifyCommand{
+		"unit_ok": {
+			Cmd:            []string{exe, "-test.run=^TestHelperVerifyCommandProcess$"},
+			TimeoutSeconds: 10,
+		},
+	}
+
+	now := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+	baseEnrichments := map[string]types.FindingEnrichment{
+		"fnd:r1:rA:F-SPAN#1": {
+			FindingID:       "fnd:r1:rA:F-SPAN#1",
+			Summary:         "Auth mentions \"Auth\" in package pkg",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-SPAN#1", ClaimLocation: "pkg/code.go:2-3"},
+			ValidationState: types.ValidationPending,
+		},
+		"fnd:r1:rA:F-INLINE#1": {
+			FindingID:       "fnd:r1:rA:F-INLINE#1",
+			Summary:         "Inline claim citing \"package pkg\"",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-INLINE#1", ClaimLocation: "inline:architecture"},
+			ValidationState: types.ValidationPending,
+		},
+		"fnd:r1:rA:F-REDACT#1": {
+			FindingID:       "fnd:r1:rA:F-REDACT#1",
+			Summary:         "Claims absent secret token on line 4",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-REDACT#1", ClaimLocation: "pkg/code.go:4"},
+			ValidationState: types.ValidationPending,
+		},
+		"fnd:r1:rA:F-MISSING#1": {
+			FindingID:       "fnd:r1:rA:F-MISSING#1",
+			Summary:         "Nonexistent line",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-MISSING#1", ClaimLocation: "pkg/code.go:999"},
+			ValidationState: types.ValidationPending,
+		},
+	}
+
+	// 1. Span read + global CommandIDs + incidental quotes/package names + command without expected outcome + mismatched predicates + redacted forbidden check + rejected stays rejected.
+	zero := 0
+	one := 1
+	res1 := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     "snap-neg-1",
+		FindingIDs:      []string{"fnd:r1:rA:F-SPAN#1", "fnd:r1:rA:F-INLINE#1", "fnd:r1:rA:F-REDACT#1", "fnd:r1:rA:F-MISSING#1"},
+		Enrichments:     baseEnrichments,
+		TrustedCommands: trustedCmds,
+		CommandIDs:      []string{"unit_ok"},
+		FindingChecks: []types.FindingValidationCheck{
+			// Finding-bound command with NO expected exit/output -> must NOT confirm!
+			{FindingID: "fnd:r1:rA:F-INLINE#1", CommandID: "unit_ok"},
+			// Mismatched ExpectedSubstring on span -> must NOT confirm!
+			{FindingID: "fnd:r1:rA:F-SPAN#1", ExpectedSubstring: "nonexistentGuard()"},
+			// Mismatched ForbiddenSubstring on span -> must NOT confirm!
+			{FindingID: "fnd:r1:rA:F-SPAN#1", ForbiddenSubstring: "token != \"\""},
+			// ForbiddenSubstring on a redacted span -> fail closed!
+			{FindingID: "fnd:r1:rA:F-REDACT#1", ForbiddenSubstring: "sk-1234567890"},
+			// Passing command check on rejected span -> MUST stay REJECTED!
+			{FindingID: "fnd:r1:rA:F-MISSING#1", CommandID: "unit_ok", ExpectedExitCode: &zero},
+		},
+		Now: now,
+	})
+
+	if got := res1.UpdatedEnrichments["fnd:r1:rA:F-SPAN#1"].ValidationState; got != types.ValidationPartiallyConfirmed {
+		t.Fatalf("F-SPAN with failed predicates must stay PARTIALLY_CONFIRMED, got %s", got)
+	}
+	if got := res1.UpdatedEnrichments["fnd:r1:rA:F-INLINE#1"].ValidationState; got != types.ValidationUnknown {
+		t.Fatalf("F-INLINE with command check lacking expected outcome must stay UNKNOWN, got %s", got)
+	}
+	if !strings.Contains(strings.Join(res1.Warnings, "\n"), "lacks expected outcome") {
+		t.Fatalf("expected warning for command check lacking expected outcome, got %v", res1.Warnings)
+	}
+	if got := res1.UpdatedEnrichments["fnd:r1:rA:F-REDACT#1"].ValidationState; got != types.ValidationPartiallyConfirmed {
+		t.Fatalf("F-REDACT with ForbiddenSubstring on redacted span must fail closed as PARTIALLY_CONFIRMED, got %s", got)
+	}
+	if got := res1.UpdatedEnrichments["fnd:r1:rA:F-MISSING#1"].ValidationState; got != types.ValidationRejected {
+		t.Fatalf("F-MISSING rejected span must stay REJECTED even with passing command check, got %s", got)
+	}
+
+	// 2. Mismatched ExpectedExitCode / ExpectedOutput / ExpectNonZeroExit -> never confirms.
+	res2 := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     "snap-neg-2",
+		FindingIDs:      []string{"fnd:r1:rA:F-SPAN#1", "fnd:r1:rA:F-INLINE#1"},
+		Enrichments:     baseEnrichments,
+		TrustedCommands: trustedCmds,
+		FindingChecks: []types.FindingValidationCheck{
+			// Exit code mismatch (got 0, want 1)
+			{FindingID: "fnd:r1:rA:F-SPAN#1", CommandID: "unit_ok", ExpectedExitCode: &one},
+			// ExpectNonZeroExit on exit 0
+			{FindingID: "fnd:r1:rA:F-SPAN#1", CommandID: "unit_ok", ExpectNonZeroExit: true},
+			// ExpectedOutput mismatch
+			{FindingID: "fnd:r1:rA:F-INLINE#1", CommandID: "unit_ok", ExpectedExitCode: &zero, ExpectedOutput: "NEVER_EMITTED_TEXT"},
+			// Combined check where content matches but command fails -> must NOT confirm!
+			{FindingID: "fnd:r1:rA:F-SPAN#1", ExpectedSubstring: "func Auth", CommandID: "unit_ok", ExpectedExitCode: &one},
+		},
+		Now: now,
+	})
+	if got := res2.UpdatedEnrichments["fnd:r1:rA:F-SPAN#1"].ValidationState; got != types.ValidationPartiallyConfirmed {
+		t.Fatalf("mismatched command / partial combined check must stay PARTIALLY_CONFIRMED, got %s", got)
+	}
+	if got := res2.UpdatedEnrichments["fnd:r1:rA:F-INLINE#1"].ValidationState; got != types.ValidationUnknown {
+		t.Fatalf("mismatched ExpectedOutput on inline finding must stay UNKNOWN, got %s", got)
+	}
+
+	// 3. Combined satisfied content predicate + command check -> CONFIRMED + ClaimVerified=true + Replay Verified.
+	res3 := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     "snap-pos-3",
+		FindingIDs:      []string{"fnd:r1:rA:F-SPAN#1"},
+		Enrichments:     baseEnrichments,
+		TrustedCommands: trustedCmds,
+		FindingChecks: []types.FindingValidationCheck{
+			{
+				FindingID:          "fnd:r1:rA:F-SPAN#1",
+				ExpectedSubstring:  `return token != ""`,
+				ForbiddenSubstring: "subtle.ConstantTimeCompare",
+				CommandID:          "unit_ok",
+				ExpectedExitCode:   &zero,
+				ExpectedOutput:     "verified ok output",
+			},
+		},
+		Now: now,
+	})
+	if got := res3.UpdatedEnrichments["fnd:r1:rA:F-SPAN#1"].ValidationState; got != types.ValidationConfirmed {
+		t.Fatalf("satisfied combined check expected CONFIRMED, got %+v (warnings=%v)", res3.UpdatedEnrichments["fnd:r1:rA:F-SPAN#1"], res3.Warnings)
+	}
+	if !HasClaimVerifiedEvidence("fnd:r1:rA:F-SPAN#1", res3.UpdatedEnrichments, res3.NewEvidence) {
+		t.Fatalf("expected HasClaimVerifiedEvidence == true")
+	}
+	for _, ev := range res3.NewEvidence {
+		if !ev.ClaimVerified || ev.CheckSummary == "" {
+			t.Fatalf("expected ClaimVerified=true and non-empty CheckSummary on both span and command evidence, got %+v", ev)
+		}
+	}
+	rep := ReplayAuditState(ReplayInput{
+		AuditID:     "aud_neg_pos",
+		Enrichments: res3.UpdatedEnrichments,
+		Evidence:    res3.NewEvidence,
+	})
+	if !rep.Verified {
+		t.Fatalf("expected ReplayAuditState.Verified == true, got %+v", rep)
+	}
 }

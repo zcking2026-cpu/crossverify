@@ -293,8 +293,22 @@ type EvidenceReference struct {
 	OutputDigest   string       `json:"output_digest,omitempty"`
 	Summary        string       `json:"summary,omitempty"`
 	ServerObserved bool         `json:"server_observed"`
+	ClaimVerified  bool         `json:"claim_verified,omitempty"`
+	CheckSummary   string       `json:"check_summary,omitempty"`
 	CreatedBy      string       `json:"created_by,omitempty"`
 	CreatedAt      time.Time    `json:"created_at"`
+}
+
+// FindingValidationCheck binds an explicit claim-specific visible-content predicate
+// or finding-scoped trusted command expectation to a single finding for CONFIRMED promotion.
+type FindingValidationCheck struct {
+	FindingID          string `json:"finding_id"`
+	ExpectedSubstring  string `json:"expected_substring,omitempty"`
+	ForbiddenSubstring string `json:"forbidden_substring,omitempty"`
+	CommandID          string `json:"command_id,omitempty"`
+	ExpectedExitCode   *int   `json:"expected_exit_code,omitempty"`
+	ExpectNonZeroExit  bool   `json:"expect_nonzero_exit,omitempty"`
+	ExpectedOutput     string `json:"expected_output,omitempty"`
 }
 
 // DiscussionStance identifies the structured technical position of a DiscussionMessage.

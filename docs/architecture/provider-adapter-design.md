@@ -33,8 +33,9 @@ CrossVerify 10X decouples model transport and provider dialects (`internal/engin
 
 ### 4.1 Workspace Egress Policy & Fail-Closed Redirect Blocking (`egress.go`)
 - Configured per workspace under `projects.<workspace>.egress_policy` (`local_only`, `allowed_providers`, `allowed_hosts`).
-- Enforced before every primary and fallback candidate dispatch. When `local_only: true`, non-loopback endpoints and proxy environment variables are rejected fail-closed.
-- `NewProviderHTTPClient` installs a `CheckRedirect` hook that unconditionally blocks all HTTP 3xx redirects (`ErrRedirectBlocked`) on LLM `Chat` POST endpoints, preventing both cross-host transcript leaks and unbudgeted redirect resends.
+- Enforced both before primary/fallback candidate dispatch and per outbound HTTP request via request context (`WithEgressPolicy`) inside the shared production HTTP transport (`NewProviderHTTPClient` / `egressCheckedTransport`).
+- When `local_only: true`, non-loopback endpoints and non-local provider types are rejected fail-closed, and requests route through a dedicated proxy-free `http.Transport` (`Proxy = nil`) so ambient proxy environment variables cannot redirect local traffic off-box.
+- `NewProviderHTTPClient` installs a `CheckRedirect` hook that unconditionally blocks all HTTP 3xx redirects (`ErrRedirectBlocked`), preventing both cross-host transcript leaks and unbudgeted redirect resends.
 
 ### 4.2 Digest-Bound `TranscriptRecipientBinding` (`runner.go`, `collab_store.go`)
 - Every persisted reviewer transcript is paired with a 5-field `RecipientIdentity` (`ProviderName`, `NormalizedEndpoint`, `RoutingIdentity`, `CanonicalModelID`, `Dialect`), exact `TranscriptSHA256`, and `TranscriptGeneration` in `<sessionsDir>/collab/<auditID>.json`.
@@ -48,14 +49,14 @@ CrossVerify 10X decouples model transport and provider dialects (`internal/engin
 
 ## 5. Provider-Backed Audit Cost Admission (`cost.go`)
 
-- `CostLedger` is shared across all parallel reviewers, retries, failovers, and collaboration turns for an audit and persisted inside `collab/<auditID>.json`.
+- `CostLedger` is shared across all parallel reviewers, retries, failovers, and collaboration turns for an audit and backed by durable atomic `CollabStore.UpdateTx` reservation, settlement, and uncertain-spend persistence in `collab/<auditID>.json` before outbound sends (`BudgetStore`). Attached operations can tighten the active ceiling (`min` of positive operation and stored budgets) but never raise the stored audit ceiling.
 - **Pre-send upper bound (`EstimateMaxBillableUnits`):**
   - Direct adapters bound input tokens conservatively by exact serialized UTF-8 HTTP request bytes plus protocol framing overhead, paired with explicit wire output and reasoning caps (`max_tokens`/`max_output_tokens`/`thinking.budget_tokens`).
-  - Configurable gateways (`magpie`) fail closed (`ErrUnboundedGatewayBilling`) on budgeted runs (`cost_budget_usd > 0`) unless explicitly configured with `billing_overhead_multiplier >= 1.0` or `supports_preflight_count: true`.
+  - Configurable gateways (`magpie`) strictly require a finite `billing_overhead_multiplier >= 1.0` on budgeted runs (`cost_budget_usd > 0`), failing closed with `ErrUnboundedGatewayBilling` otherwise until real provider-backed preflight token counting is implemented (`supports_preflight_count` does not bypass this overhead requirement).
   - Unknown model pricing fails closed (`ErrUnknownModelPricing`) unless pricing or `fallback_pricing_per_1m` is configured (local Ollama resolves explicit zero pricing).
-- **Settlement & uncertain retention:**
-  - Complete responses settle exact `actualCost` into `SpentUSD`. If `actualCost > reservedMaxCost`, the ledger immediately records true spend and trips `BoundViolated = true` fail-closed, blocking all further budgeted sends on the miscalibrated endpoint.
-  - Unreported usage or ambiguous post-write transport timeouts/EOF move the full reservation into `UncertainUSD` (retained against remaining budget across restarts) before any retry admission.
+- **Settlement, uncertain retention & crash recovery:**
+  - Complete responses durably settle exact `actualCost` into `SpentUSD`. If `actualCost > reservedMaxCost`, the ledger atomically persists true spend and trips `BoundViolated = true` fail-closed, blocking all further budgeted sends on the miscalibrated endpoint.
+  - Unreported usage, ambiguous post-write transport timeouts/EOF, post-dispatch cancellation, persistence write failures, or dead-PID crash recovery conservatively retain or transition the full reservation into `UncertainUSD` (counted against remaining budget across retries and restarts) before any subsequent send admission.
 
 ## 6. Reviewer Role Specialization (`internal/roles`)
 

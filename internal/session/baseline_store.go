@@ -17,27 +17,62 @@ import (
 const (
 	// MaxBaselineIdempotencyEntries bounds the durable baseline idempotency receipt map.
 	MaxBaselineIdempotencyEntries = 512
-	// BaselineIdempotencyTTL is the maximum retention age for baseline idempotency receipts.
+	// BaselineIdempotencyTTL is the maximum retention age for non-active baseline idempotency receipts.
 	BaselineIdempotencyTTL = 7 * 24 * time.Hour
+	// DefaultBaselineIntentLease is the default lease duration for PENDING baseline intents.
+	DefaultBaselineIntentLease = 10 * time.Minute
 
 	baselineIdempotencyFile = "idempotency.json"
 	baselineIdempotencyLock = "idempotency.lock"
 	// Contains NUL so it can never collide with any validateID-checked baseline ID.
 	baselineIdempotencyLockKey = "\x00idempotency"
+
+	baselineIntentPending   = "PENDING"
+	baselineIntentCommitted = "COMMITTED"
+	baselineIntentLegacy    = "recorded"
 )
 
+// BaselineClaimAction indicates whether ClaimIdempotencyIntent granted creation ownership
+// or resolved to an already-saved baseline replay.
+type BaselineClaimAction string
+
+const (
+	// BaselineClaimProceed grants ownership to create and save the proposed baseline ID.
+	BaselineClaimProceed BaselineClaimAction = "proceed"
+	// BaselineClaimReplay indicates an already-committed or saved baseline should be replayed.
+	BaselineClaimReplay BaselineClaimAction = "replay"
+)
+
+// BaselineIdempotencyClaim describes the outcome of ClaimIdempotencyIntent.
+type BaselineIdempotencyClaim struct {
+	Action     BaselineClaimAction
+	BaselineID string
+}
+
+type baselineIdempotencyEntry struct {
+	Key                string    `json:"key"`
+	RequestFingerprint string    `json:"request_fingerprint"`
+	ResourceID         string    `json:"resource_id,omitempty"`
+	Status             string    `json:"status,omitempty"` // PENDING | COMMITTED | recorded (legacy)
+	OwnerPID           int       `json:"owner_pid,omitempty"`
+	LeaseExpiresAt     time.Time `json:"lease_expires_at,omitempty"`
+	RecordedAt         time.Time `json:"recorded_at"`
+}
+
 type baselineIdempotencyLedger struct {
-	SchemaVersion int                        `json:"schema_version"`
-	Entries       map[string]types.OpReceipt `json:"entries"`
-	UpdatedAt     time.Time                  `json:"updated_at"`
+	SchemaVersion int                                 `json:"schema_version"`
+	Entries       map[string]baselineIdempotencyEntry `json:"entries"`
+	UpdatedAt     time.Time                           `json:"updated_at"`
 }
 
 // BaselineStore manages immutable workspace-scoped pre-audit AnalysisBaseline records under
 // <sessionsDir>/baselines/ and their idempotency ledger at <sessionsDir>/baselines/idempotency.json (F-016).
 type BaselineStore struct {
-	dir   string
-	locks *KeyedMutex
-	now   func() time.Time
+	dir        string
+	locks      *KeyedMutex
+	now        func() time.Time
+	pidAlive   func(int) bool
+	currentPID func() int
 }
 
 // NewBaselineStore creates a BaselineStore rooted at <sessionsDir>/baselines.
@@ -46,9 +81,11 @@ func NewBaselineStore(sessionsDir string) *BaselineStore {
 		sessionsDir = DefaultSessionsDir()
 	}
 	return &BaselineStore{
-		dir:   filepath.Join(sessionsDir, "baselines"),
-		locks: NewKeyedMutex(),
-		now:   func() time.Time { return time.Now().UTC() },
+		dir:        filepath.Join(sessionsDir, "baselines"),
+		locks:      NewKeyedMutex(),
+		now:        func() time.Time { return time.Now().UTC() },
+		pidAlive:   isProcessAlive,
+		currentPID: os.Getpid,
 	}
 }
 
@@ -57,6 +94,20 @@ func (b *BaselineStore) nowUTC() time.Time {
 		return b.now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (b *BaselineStore) isAlive(pid int) bool {
+	if b != nil && b.pidAlive != nil {
+		return b.pidAlive(pid)
+	}
+	return isProcessAlive(pid)
+}
+
+func (b *BaselineStore) getPID() int {
+	if b != nil && b.currentPID != nil {
+		return b.currentPID()
+	}
+	return os.Getpid()
 }
 
 // ActiveLockCount returns the number of currently active in-process lock entries.
@@ -141,7 +192,7 @@ func decodeBaselineIdempotencyLedger(raw []byte) (*baselineIdempotencyLedger, er
 			ledger.SchemaVersion, persistence.CurrentBaselineSchemaVersion)
 	}
 	if ledger.Entries == nil {
-		ledger.Entries = map[string]types.OpReceipt{}
+		ledger.Entries = map[string]baselineIdempotencyEntry{}
 	}
 	return &ledger, nil
 }
@@ -155,7 +206,7 @@ func (b *BaselineStore) saveIdempotencyLedgerLocked(ledger *baselineIdempotencyL
 			ledger.SchemaVersion, persistence.CurrentBaselineSchemaVersion)
 	}
 	if ledger.Entries == nil {
-		ledger.Entries = map[string]types.OpReceipt{}
+		ledger.Entries = map[string]baselineIdempotencyEntry{}
 	}
 	ledger.UpdatedAt = now
 	data, err := json.MarshalIndent(ledger, "", "  ")
@@ -165,14 +216,53 @@ func (b *BaselineStore) saveIdempotencyLedgerLocked(ledger *baselineIdempotencyL
 	return writeAtomicFile(b.idempotencyPath(), data)
 }
 
-func evictBaselineIdempotencyEntries(entries map[string]types.OpReceipt, now time.Time, maxEntries int, protectKey string) int {
+func (b *BaselineStore) isActivePending(entry baselineIdempotencyEntry, now time.Time) bool {
+	if entry.Status != baselineIntentPending {
+		return false
+	}
+	return entry.OwnerPID > 0 && b.isAlive(entry.OwnerPID) && (entry.LeaseExpiresAt.IsZero() || now.Before(entry.LeaseExpiresAt))
+}
+
+func isBaselineEntryCommitted(entry baselineIdempotencyEntry) bool {
+	switch entry.Status {
+	case baselineIntentCommitted, baselineIntentLegacy:
+		return true
+	case "":
+		return entry.OwnerPID == 0 && entry.LeaseExpiresAt.IsZero()
+	default:
+		return false
+	}
+}
+
+func (b *BaselineStore) baselineFileExists(baselineID string) (bool, error) {
+	target, err := b.Path(baselineID)
+	if err != nil {
+		return false, err
+	}
+	fi, err := os.Lstat(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing symlink baseline file %s", target)
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("baseline path %s is not a regular file", target)
+	}
+	return true, nil
+}
+
+func (b *BaselineStore) evictIdempotencyEntries(entries map[string]baselineIdempotencyEntry, now time.Time, maxEntries int, protectKey string) int {
 	if len(entries) == 0 {
 		return 0
 	}
 	evicted := 0
 	cutoff := now.Add(-BaselineIdempotencyTTL)
 	for k, rec := range entries {
-		if k == protectKey {
+		if k == protectKey || b.isActivePending(rec, now) {
 			continue
 		}
 		if rec.RecordedAt.IsZero() {
@@ -188,17 +278,25 @@ func evictBaselineIdempotencyEntries(entries map[string]types.OpReceipt, now tim
 	if maxEntries > 0 && len(entries) > maxEntries {
 		type candidate struct {
 			key        string
+			isPending  bool
 			recordedAt time.Time
 		}
 		cands := make([]candidate, 0, len(entries))
 		for k, rec := range entries {
-			if k == protectKey {
+			if k == protectKey || b.isActivePending(rec, now) {
 				continue
 			}
-			cands = append(cands, candidate{key: k, recordedAt: rec.RecordedAt})
+			cands = append(cands, candidate{
+				key:        k,
+				isPending:  rec.Status == baselineIntentPending,
+				recordedAt: rec.RecordedAt,
+			})
 		}
-		// Evict oldest entries first with deterministic key tie-break.
+		// Evict committed/legacy entries before non-active PENDING, oldest first with deterministic key tie-break.
 		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].isPending != cands[j].isPending {
+				return !cands[i].isPending
+			}
 			if !cands[i].recordedAt.Equal(cands[j].recordedAt) {
 				return cands[i].recordedAt.Before(cands[j].recordedAt)
 			}
@@ -214,6 +312,86 @@ func evictBaselineIdempotencyEntries(entries map[string]types.OpReceipt, now tim
 		}
 	}
 	return evicted
+}
+
+func (b *BaselineStore) withIdempotencyWriteLock(createIfMissing bool, fn func(ledger *baselineIdempotencyLedger, now time.Time) error) error {
+	if b == nil || b.locks == nil {
+		return errors.New("baseline store is not initialized")
+	}
+	target := b.idempotencyPath()
+	if !createIfMissing {
+		if fi, serr := os.Lstat(b.dir); serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				return nil
+			}
+			return serr
+		} else if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink baselines directory %s", b.dir)
+		} else if !fi.IsDir() {
+			return fmt.Errorf("baselines path %s is not a directory", b.dir)
+		}
+		if err := lstatNoSymlink(target, "baseline idempotency"); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+	}
+
+	unlock := b.locks.Lock(baselineIdempotencyLockKey)
+	defer unlock()
+
+	if err := checkNoSymlinkDir(b.dir, "baselines"); err != nil {
+		return err
+	}
+	if createIfMissing {
+		if err := lstatNoSymlink(target, "baseline idempotency"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.MkdirAll(b.dir, 0o700); err != nil {
+			return fmt.Errorf("create baselines dir %s: %w", b.dir, err)
+		}
+		if err := checkNoSymlinkDir(b.dir, "baselines"); err != nil {
+			return err
+		}
+	} else {
+		if err := lstatNoSymlink(target, "baseline idempotency"); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+	}
+
+	fl, err := acquireFileLock(b.idempotencyLockPath())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = fl.Unlock()
+	}()
+
+	var ledger *baselineIdempotencyLedger
+	raw, err := readFileNoSymlink(target, "baseline idempotency")
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if !createIfMissing {
+			return nil
+		}
+		ledger = &baselineIdempotencyLedger{
+			SchemaVersion: persistence.CurrentBaselineSchemaVersion,
+			Entries:       map[string]baselineIdempotencyEntry{},
+		}
+	} else {
+		ledger, err = decodeBaselineIdempotencyLedger(raw)
+		if err != nil {
+			return err
+		}
+	}
+
+	return fn(ledger, b.nowUTC())
 }
 
 // SaveNew atomically creates <sessionsDir>/baselines/<baselineID>.json ONLY if it does not
@@ -433,14 +611,238 @@ func (b *BaselineStore) ListForWorkspace(normWS string) ([]types.AnalysisBaselin
 	return out, nil
 }
 
+// ClaimIdempotencyIntent implements step 1 of the durable PENDING -> SaveNew -> COMMITTED
+// baseline idempotency intent protocol (F-008).
+func (b *BaselineStore) ClaimIdempotencyIntent(
+	scopeKey, fingerprint, proposedBaselineID string,
+	lease time.Duration,
+) (BaselineIdempotencyClaim, error) {
+	if b == nil || b.locks == nil {
+		return BaselineIdempotencyClaim{}, errors.New("baseline store is not initialized")
+	}
+	scopeKey = strings.TrimSpace(scopeKey)
+	if scopeKey == "" {
+		return BaselineIdempotencyClaim{}, errors.New("idempotency scope_key is required")
+	}
+	fingerprint = strings.TrimSpace(fingerprint)
+	if fingerprint == "" {
+		return BaselineIdempotencyClaim{}, errors.New("idempotency request fingerprint is required")
+	}
+	if proposedBaselineID != "" {
+		if err := validateBaselineID(proposedBaselineID); err != nil {
+			return BaselineIdempotencyClaim{}, err
+		}
+	} else if _, serr := os.Lstat(b.idempotencyPath()); errors.Is(serr, os.ErrNotExist) {
+		if err := validateBaselineID(proposedBaselineID); err != nil {
+			return BaselineIdempotencyClaim{}, err
+		}
+	}
+	if lease <= 0 {
+		lease = DefaultBaselineIntentLease
+	}
+
+	var claim BaselineIdempotencyClaim
+	err := b.withIdempotencyWriteLock(true, func(ledger *baselineIdempotencyLedger, now time.Time) error {
+		evicted := b.evictIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, "")
+
+		if entry, exists := ledger.Entries[scopeKey]; exists {
+			if entry.RequestFingerprint != fingerprint {
+				return fmt.Errorf("%w: scope %q", ErrIdempotencyConflict, scopeKey)
+			}
+			if err := validateBaselineID(entry.ResourceID); err != nil {
+				return fmt.Errorf("corrupt baseline idempotency entry for scope %q: %w", scopeKey, err)
+			}
+			switch {
+			case isBaselineEntryCommitted(entry):
+				if evicted > 0 {
+					if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+						return err
+					}
+				}
+				claim = BaselineIdempotencyClaim{
+					Action:     BaselineClaimReplay,
+					BaselineID: entry.ResourceID,
+				}
+				return nil
+
+			case entry.Status == baselineIntentPending:
+				fileExists, err := b.baselineFileExists(entry.ResourceID)
+				if err != nil {
+					return err
+				}
+				if fileExists {
+					entry.Status = baselineIntentCommitted
+					entry.LeaseExpiresAt = time.Time{}
+					entry.RecordedAt = now
+					ledger.Entries[scopeKey] = entry
+					if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+						return err
+					}
+					claim = BaselineIdempotencyClaim{
+						Action:     BaselineClaimReplay,
+						BaselineID: entry.ResourceID,
+					}
+					return nil
+				}
+				if entry.OwnerPID > 0 && b.isAlive(entry.OwnerPID) && (entry.LeaseExpiresAt.IsZero() || now.Before(entry.LeaseExpiresAt)) {
+					return fmt.Errorf("%w: baseline creation already in progress for scope %q (pid %d)",
+						ErrIdempotencyInProgress, scopeKey, entry.OwnerPID)
+				}
+				entry.OwnerPID = b.getPID()
+				entry.LeaseExpiresAt = now.Add(lease)
+				entry.RecordedAt = now
+				ledger.Entries[scopeKey] = entry
+				b.evictIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, scopeKey)
+				if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+					return err
+				}
+				claim = BaselineIdempotencyClaim{
+					Action:     BaselineClaimProceed,
+					BaselineID: entry.ResourceID,
+				}
+				return nil
+
+			default:
+				return fmt.Errorf("invalid baseline idempotency status %q for scope %q", entry.Status, scopeKey)
+			}
+		}
+
+		if err := validateBaselineID(proposedBaselineID); err != nil {
+			return err
+		}
+		ledger.Entries[scopeKey] = baselineIdempotencyEntry{
+			Key:                scopeKey,
+			RequestFingerprint: fingerprint,
+			ResourceID:         proposedBaselineID,
+			Status:             baselineIntentPending,
+			OwnerPID:           b.getPID(),
+			LeaseExpiresAt:     now.Add(lease),
+			RecordedAt:         now,
+		}
+		b.evictIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, scopeKey)
+		if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+			return err
+		}
+		claim = BaselineIdempotencyClaim{
+			Action:     BaselineClaimProceed,
+			BaselineID: proposedBaselineID,
+		}
+		return nil
+	})
+	if err != nil {
+		return BaselineIdempotencyClaim{}, err
+	}
+	return claim, nil
+}
+
+// CommitIdempotencyIntent transitions a claimed PENDING baseline intent (or records a missing one)
+// to COMMITTED under baselines/idempotency.lock after SaveNew succeeds (F-008).
+func (b *BaselineStore) CommitIdempotencyIntent(scopeKey, fingerprint, baselineID string) error {
+	if b == nil || b.locks == nil {
+		return errors.New("baseline store is not initialized")
+	}
+	scopeKey = strings.TrimSpace(scopeKey)
+	if scopeKey == "" {
+		return errors.New("idempotency scope_key is required")
+	}
+	fingerprint = strings.TrimSpace(fingerprint)
+	if fingerprint == "" {
+		return errors.New("idempotency request fingerprint is required")
+	}
+	if err := validateBaselineID(baselineID); err != nil {
+		return err
+	}
+
+	return b.withIdempotencyWriteLock(true, func(ledger *baselineIdempotencyLedger, now time.Time) error {
+		b.evictIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, scopeKey)
+
+		entry, exists := ledger.Entries[scopeKey]
+		if exists {
+			if entry.RequestFingerprint != fingerprint {
+				return fmt.Errorf("%w: scope %q", ErrIdempotencyConflict, scopeKey)
+			}
+			if entry.ResourceID != "" && entry.ResourceID != baselineID {
+				return fmt.Errorf("baseline idempotency commit resource_id mismatch for scope %q: got %q, want %q",
+					scopeKey, baselineID, entry.ResourceID)
+			}
+			if entry.Status == baselineIntentCommitted && entry.LeaseExpiresAt.IsZero() {
+				return nil
+			}
+			if !isBaselineEntryCommitted(entry) && entry.Status != baselineIntentPending {
+				return fmt.Errorf("invalid baseline idempotency status %q for scope %q", entry.Status, scopeKey)
+			}
+		}
+
+		entry.Key = scopeKey
+		entry.RequestFingerprint = fingerprint
+		entry.ResourceID = baselineID
+		entry.Status = baselineIntentCommitted
+		entry.LeaseExpiresAt = time.Time{}
+		entry.RecordedAt = now
+		ledger.Entries[scopeKey] = entry
+		b.evictIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, scopeKey)
+		return b.saveIdempotencyLedgerLocked(ledger, now)
+	})
+}
+
+// ReleaseIdempotencyIntent cleans up a PENDING baseline intent after a failed creation attempt.
+// If <b.dir>/<baselineID>.json already exists on disk, the entry is promoted to COMMITTED
+// instead of deleted so subsequent retries replay the saved baseline (F-008).
+func (b *BaselineStore) ReleaseIdempotencyIntent(scopeKey, fingerprint, baselineID string) error {
+	if b == nil || b.locks == nil {
+		return errors.New("baseline store is not initialized")
+	}
+	scopeKey = strings.TrimSpace(scopeKey)
+	if scopeKey == "" {
+		return errors.New("idempotency scope_key is required")
+	}
+	fingerprint = strings.TrimSpace(fingerprint)
+	if fingerprint == "" {
+		return errors.New("idempotency request fingerprint is required")
+	}
+	if err := validateBaselineID(baselineID); err != nil {
+		return err
+	}
+
+	return b.withIdempotencyWriteLock(false, func(ledger *baselineIdempotencyLedger, now time.Time) error {
+		entry, exists := ledger.Entries[scopeKey]
+		if !exists || isBaselineEntryCommitted(entry) {
+			return nil
+		}
+		if entry.Status != baselineIntentPending {
+			return nil
+		}
+		if entry.RequestFingerprint != fingerprint || entry.ResourceID != baselineID {
+			return nil
+		}
+		fileExists, err := b.baselineFileExists(baselineID)
+		if err != nil {
+			return err
+		}
+		if fileExists {
+			entry.Status = baselineIntentCommitted
+			entry.LeaseExpiresAt = time.Time{}
+			entry.RecordedAt = now
+			ledger.Entries[scopeKey] = entry
+			return b.saveIdempotencyLedgerLocked(ledger, now)
+		}
+		delete(ledger.Entries, scopeKey)
+		return b.saveIdempotencyLedgerLocked(ledger, now)
+	})
+}
+
 // LookupOrRecordIdempotency atomically inspects (and optionally records) scopeKey in
 // <sessionsDir>/baselines/idempotency.json under baselines/idempotency.lock.
 //
 //   - If scopeKey is present (within the 7-day TTL) with a different fingerprint, returns ErrIdempotencyConflict.
-//   - If scopeKey is present (within the 7-day TTL) with the same fingerprint, returns (entry.ResourceID, true, nil).
-//   - If scopeKey is absent and record == false, returns ("", false, nil) without creating orphan dirs/locks.
-//   - If scopeKey is absent and record == true, atomically writes the receipt (bounded to 512 entries / 7-day TTL)
-//     and returns (baselineID, false, nil).
+//   - If scopeKey is present as COMMITTED (or PENDING with saved baseline file on disk) with the same
+//     fingerprint, returns (entry.ResourceID, true, nil).
+//   - If scopeKey is present as PENDING without saved file and owned by a live PID within lease,
+//     returns ErrIdempotencyInProgress.
+//   - If scopeKey is absent (or dead/expired PENDING on lookup) and record == false, returns ("", false, nil)
+//     without creating orphan dirs/locks.
+//   - If scopeKey is absent (or dead/expired PENDING) and record == true, atomically writes a COMMITTED
+//     receipt (bounded to 512 entries / 7-day TTL) and returns (baselineID, false, nil).
 func (b *BaselineStore) LookupOrRecordIdempotency(
 	scopeKey, fingerprint, baselineID string,
 	record bool,
@@ -520,7 +922,7 @@ func (b *BaselineStore) LookupOrRecordIdempotency(
 			return "", false, nil
 		}
 		now := b.nowUTC()
-		if !entry.RecordedAt.IsZero() && entry.RecordedAt.Before(now.Add(-BaselineIdempotencyTTL)) {
+		if !b.isActivePending(entry, now) && !entry.RecordedAt.IsZero() && entry.RecordedAt.Before(now.Add(-BaselineIdempotencyTTL)) {
 			return "", false, nil
 		}
 		if entry.RequestFingerprint != fingerprint {
@@ -529,78 +931,94 @@ func (b *BaselineStore) LookupOrRecordIdempotency(
 		if err := validateBaselineID(entry.ResourceID); err != nil {
 			return "", false, fmt.Errorf("corrupt baseline idempotency entry for scope %q: %w", scopeKey, err)
 		}
-		return entry.ResourceID, true, nil
-	}
-
-	unlock := b.locks.Lock(baselineIdempotencyLockKey)
-	defer unlock()
-
-	if err := checkNoSymlinkDir(b.dir, "baselines"); err != nil {
-		return "", false, err
-	}
-	if err := lstatNoSymlink(target, "baseline idempotency"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", false, err
-	}
-	if err := os.MkdirAll(b.dir, 0o700); err != nil {
-		return "", false, fmt.Errorf("create baselines dir %s: %w", b.dir, err)
-	}
-	if err := checkNoSymlinkDir(b.dir, "baselines"); err != nil {
-		return "", false, err
-	}
-
-	fl, err := acquireFileLock(b.idempotencyLockPath())
-	if err != nil {
-		return "", false, err
-	}
-	defer func() {
-		_ = fl.Unlock()
-	}()
-
-	var ledger *baselineIdempotencyLedger
-	raw, err := readFileNoSymlink(target, "baseline idempotency")
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", false, err
-		}
-		ledger = &baselineIdempotencyLedger{
-			SchemaVersion: persistence.CurrentBaselineSchemaVersion,
-			Entries:       map[string]types.OpReceipt{},
-		}
-	} else {
-		ledger, err = decodeBaselineIdempotencyLedger(raw)
-		if err != nil {
-			return "", false, err
-		}
-	}
-
-	now := b.nowUTC()
-	evicted := evictBaselineIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, "")
-
-	if entry, exists := ledger.Entries[scopeKey]; exists {
-		if entry.RequestFingerprint != fingerprint {
-			return "", false, fmt.Errorf("%w: scope %q", ErrIdempotencyConflict, scopeKey)
-		}
-		if err := validateBaselineID(entry.ResourceID); err != nil {
-			return "", false, fmt.Errorf("corrupt baseline idempotency entry for scope %q: %w", scopeKey, err)
-		}
-		if evicted > 0 {
-			if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+		if entry.Status == baselineIntentPending {
+			fileExists, err := b.baselineFileExists(entry.ResourceID)
+			if err != nil {
 				return "", false, err
 			}
+			if fileExists {
+				return entry.ResourceID, true, nil
+			}
+			if entry.OwnerPID > 0 && b.isAlive(entry.OwnerPID) && (entry.LeaseExpiresAt.IsZero() || now.Before(entry.LeaseExpiresAt)) {
+				return "", false, fmt.Errorf("%w: baseline creation already in progress for scope %q (pid %d)",
+					ErrIdempotencyInProgress, scopeKey, entry.OwnerPID)
+			}
+			return "", false, nil
+		}
+		if !isBaselineEntryCommitted(entry) {
+			return "", false, fmt.Errorf("invalid baseline idempotency status %q for scope %q", entry.Status, scopeKey)
 		}
 		return entry.ResourceID, true, nil
 	}
 
-	ledger.Entries[scopeKey] = types.OpReceipt{
-		Key:                scopeKey,
-		RequestFingerprint: fingerprint,
-		ResourceID:         baselineID,
-		Status:             "recorded",
-		RecordedAt:         now,
-	}
-	evictBaselineIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, scopeKey)
-	if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+	var outID string
+	var outReplayed bool
+	err = b.withIdempotencyWriteLock(true, func(ledger *baselineIdempotencyLedger, now time.Time) error {
+		evicted := b.evictIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, "")
+
+		if entry, exists := ledger.Entries[scopeKey]; exists {
+			if entry.RequestFingerprint != fingerprint {
+				return fmt.Errorf("%w: scope %q", ErrIdempotencyConflict, scopeKey)
+			}
+			if err := validateBaselineID(entry.ResourceID); err != nil {
+				return fmt.Errorf("corrupt baseline idempotency entry for scope %q: %w", scopeKey, err)
+			}
+			switch {
+			case isBaselineEntryCommitted(entry):
+				if evicted > 0 {
+					if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+						return err
+					}
+				}
+				outID = entry.ResourceID
+				outReplayed = true
+				return nil
+
+			case entry.Status == baselineIntentPending:
+				fileExists, err := b.baselineFileExists(entry.ResourceID)
+				if err != nil {
+					return err
+				}
+				if fileExists {
+					entry.Status = baselineIntentCommitted
+					entry.LeaseExpiresAt = time.Time{}
+					entry.RecordedAt = now
+					ledger.Entries[scopeKey] = entry
+					if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+						return err
+					}
+					outID = entry.ResourceID
+					outReplayed = true
+					return nil
+				}
+				if entry.OwnerPID > 0 && b.isAlive(entry.OwnerPID) && (entry.LeaseExpiresAt.IsZero() || now.Before(entry.LeaseExpiresAt)) {
+					return fmt.Errorf("%w: baseline creation already in progress for scope %q (pid %d)",
+						ErrIdempotencyInProgress, scopeKey, entry.OwnerPID)
+				}
+				// Dead owner or expired lease without saved baseline file: record caller's committed baseline.
+
+			default:
+				return fmt.Errorf("invalid baseline idempotency status %q for scope %q", entry.Status, scopeKey)
+			}
+		}
+
+		ledger.Entries[scopeKey] = baselineIdempotencyEntry{
+			Key:                scopeKey,
+			RequestFingerprint: fingerprint,
+			ResourceID:         baselineID,
+			Status:             baselineIntentCommitted,
+			RecordedAt:         now,
+		}
+		b.evictIdempotencyEntries(ledger.Entries, now, MaxBaselineIdempotencyEntries, scopeKey)
+		if err := b.saveIdempotencyLedgerLocked(ledger, now); err != nil {
+			return err
+		}
+		outID = baselineID
+		outReplayed = false
+		return nil
+	})
+	if err != nil {
 		return "", false, err
 	}
-	return baselineID, false, nil
+	return outID, outReplayed, nil
 }

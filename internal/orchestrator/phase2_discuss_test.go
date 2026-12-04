@@ -715,8 +715,8 @@ func TestPhase2StagnantStalledRound5VerifierTieBreak(t *testing.T) {
 			t.Fatalf("collabStore.Load: %v", err)
 		}
 		enr := cs.Enrichments["fnd:r1:claude-opus:F-001#1"]
-		if enr.ValidationState != types.ValidationConfirmed {
-			t.Fatalf("expected ValidationConfirmed after internal verifier, got %s", enr.ValidationState)
+		if enr.ValidationState != types.ValidationPartiallyConfirmed {
+			t.Fatalf("expected ValidationPartiallyConfirmed after internal verifier, got %s", enr.ValidationState)
 		}
 		var sawValidateLog, sawFileEv, sawCmdEv bool
 		for _, rec := range cs.AttemptLog {

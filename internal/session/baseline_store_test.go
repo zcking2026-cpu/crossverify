@@ -738,3 +738,333 @@ func TestBaselineStoreConcurrentRace(t *testing.T) {
 		t.Fatalf("ActiveLockCount = %d, want 0", got)
 	}
 }
+
+func TestBaselineStoreIdempotencyIntentProtocol(t *testing.T) {
+	sessionsDir := t.TempDir()
+	bs := NewBaselineStore(sessionsDir)
+	t0 := time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC)
+	now := t0
+	bs.now = func() time.Time { return now }
+
+	const pid1 = 1001
+	const pid2 = 1002
+	const deadPID = 9999
+	alive := map[int]bool{pid1: true, pid2: true}
+	currentPID := pid1
+	bs.pidAlive = func(pid int) bool { return alive[pid] }
+	bs.currentPID = func() int { return currentPID }
+
+	const scopeKey = "/repo/app\x00verify_baseline\x00intent-1"
+
+	// 1. Validation checks and absent ReleaseIdempotencyIntent no-op (no orphan dir/lock).
+	if _, err := bs.ClaimIdempotencyIntent("   ", "fp_1", "base_1", time.Minute); err == nil {
+		t.Fatalf("expected error on blank scopeKey")
+	}
+	if _, err := bs.ClaimIdempotencyIntent(scopeKey, "   ", "base_1", time.Minute); err == nil {
+		t.Fatalf("expected error on blank fingerprint")
+	}
+	if _, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_1", "../bad", time.Minute); err == nil {
+		t.Fatalf("expected error on invalid proposedBaselineID")
+	}
+	if _, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_1", "", time.Minute); err == nil {
+		t.Fatalf("expected error on empty proposedBaselineID when scope absent")
+	}
+	if err := bs.CommitIdempotencyIntent("   ", "fp_1", "base_1"); err == nil {
+		t.Fatalf("CommitIdempotencyIntent expected error on blank scopeKey")
+	}
+	if err := bs.CommitIdempotencyIntent(scopeKey, "   ", "base_1"); err == nil {
+		t.Fatalf("CommitIdempotencyIntent expected error on blank fingerprint")
+	}
+	if err := bs.CommitIdempotencyIntent(scopeKey, "fp_1", "idempotency"); err == nil {
+		t.Fatalf("CommitIdempotencyIntent expected error on reserved baselineID")
+	}
+	if err := bs.ReleaseIdempotencyIntent(scopeKey, "fp_1", "base_1"); err != nil {
+		t.Fatalf("ReleaseIdempotencyIntent(absent) err = %v, want nil", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "baselines")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReleaseIdempotencyIntent(absent) must not create baselines dir, stat err=%v", err)
+	}
+
+	// 2. Claim PENDING -> live PENDING blocks concurrent caller with ErrIdempotencyInProgress
+	//    and rejects mismatched fingerprint with ErrIdempotencyConflict.
+	claim1, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_v1", "base_stable_1", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimIdempotencyIntent #1: %v", err)
+	}
+	if claim1.Action != BaselineClaimProceed || claim1.BaselineID != "base_stable_1" {
+		t.Fatalf("unexpected claim1: %+v", claim1)
+	}
+
+	currentPID = pid2
+	if _, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_v1", "base_other_2", 5*time.Minute); !errors.Is(err, ErrIdempotencyInProgress) {
+		t.Fatalf("live PENDING ClaimIdempotencyIntent err = %v, want ErrIdempotencyInProgress", err)
+	}
+	if _, _, err := bs.LookupOrRecordIdempotency(scopeKey, "fp_v1", "", false); !errors.Is(err, ErrIdempotencyInProgress) {
+		t.Fatalf("live PENDING Lookup(false) err = %v, want ErrIdempotencyInProgress", err)
+	}
+	if _, _, err := bs.LookupOrRecordIdempotency(scopeKey, "fp_v1", "base_other_2", true); !errors.Is(err, ErrIdempotencyInProgress) {
+		t.Fatalf("live PENDING Lookup(true) err = %v, want ErrIdempotencyInProgress", err)
+	}
+	if _, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_conflict", "base_other_2", 5*time.Minute); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("live PENDING mismatched fp Claim err = %v, want ErrIdempotencyConflict", err)
+	}
+	if _, _, err := bs.LookupOrRecordIdempotency(scopeKey, "fp_conflict", "", false); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("live PENDING mismatched fp Lookup err = %v, want ErrIdempotencyConflict", err)
+	}
+	if err := bs.CommitIdempotencyIntent(scopeKey, "fp_conflict", "base_stable_1"); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("CommitIdempotencyIntent mismatched fp err = %v, want ErrIdempotencyConflict", err)
+	}
+	if err := bs.CommitIdempotencyIntent(scopeKey, "fp_v1", "base_wrong_id"); err == nil {
+		t.Fatalf("CommitIdempotencyIntent mismatched baselineID expected error")
+	}
+
+	// ReleaseIdempotencyIntent with mismatched fingerprint/ID must NOT delete active PENDING.
+	if err := bs.ReleaseIdempotencyIntent(scopeKey, "fp_conflict", "base_stable_1"); err != nil {
+		t.Fatalf("ReleaseIdempotencyIntent mismatch unexpected err: %v", err)
+	}
+	if _, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_v1", "base_other_2", 5*time.Minute); !errors.Is(err, ErrIdempotencyInProgress) {
+		t.Fatalf("mismatched ReleaseIdempotencyIntent removed active PENDING, err=%v", err)
+	}
+
+	// 3. Crash before SaveNew (dead PID) -> next ClaimIdempotencyIntent reuses the stable BaselineID and proceeds.
+	alive[pid1] = false
+	if id, rep, err := bs.LookupOrRecordIdempotency(scopeKey, "fp_v1", "", false); err != nil || rep || id != "" {
+		t.Fatalf("dead PENDING Lookup(false) = (%q, %v, %v), want (\"\", false, nil)", id, rep, err)
+	}
+	claimReclaimed, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_v1", "base_new_ignored", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimIdempotencyIntent dead PID reclaim: %v", err)
+	}
+	if claimReclaimed.Action != BaselineClaimProceed || claimReclaimed.BaselineID != "base_stable_1" {
+		t.Fatalf("dead PID reclaim did not reuse stable BaselineID: %+v", claimReclaimed)
+	}
+
+	// 4. Expired lease while PID is still alive -> next ClaimIdempotencyIntent also reuses stable BaselineID.
+	now = t0.Add(6 * time.Minute)
+	currentPID = pid1
+	alive[pid1] = true
+	claimExpired, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_v1", "base_ignored_2", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimIdempotencyIntent expired lease reclaim: %v", err)
+	}
+	if claimExpired.Action != BaselineClaimProceed || claimExpired.BaselineID != "base_stable_1" {
+		t.Fatalf("expired lease reclaim mismatch: %+v", claimExpired)
+	}
+
+	// 5. ReleaseIdempotencyIntent when baseline file is absent deletes PENDING so a fresh ID can be claimed.
+	if err := bs.ReleaseIdempotencyIntent(scopeKey, "fp_v1", "base_stable_1"); err != nil {
+		t.Fatalf("ReleaseIdempotencyIntent absent file: %v", err)
+	}
+	claimFresh, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_v1", "base_fresh_2", 0) // defaults to DefaultBaselineIntentLease
+	if err != nil {
+		t.Fatalf("ClaimIdempotencyIntent after release: %v", err)
+	}
+	if claimFresh.Action != BaselineClaimProceed || claimFresh.BaselineID != "base_fresh_2" {
+		t.Fatalf("unexpected claimFresh after release: %+v", claimFresh)
+	}
+
+	// 6. Crash after SaveNew before CommitIdempotencyIntent -> next ClaimIdempotencyIntent auto-promotes & replays!
+	if err := bs.SaveNew(makeTestBaselineRecord("base_fresh_2", "/repo/app", now)); err != nil {
+		t.Fatalf("SaveNew base_fresh_2: %v", err)
+	}
+	// ReleaseIdempotencyIntent when file ALREADY exists must promote to COMMITTED instead of deleting!
+	if err := bs.ReleaseIdempotencyIntent(scopeKey, "fp_v1", "base_fresh_2"); err != nil {
+		t.Fatalf("ReleaseIdempotencyIntent existing file: %v", err)
+	}
+	rawLedger, err := os.ReadFile(bs.idempotencyPath())
+	if err != nil {
+		t.Fatalf("read ledger after release promote: %v", err)
+	}
+	var promotedLedger baselineIdempotencyLedger
+	if err := json.Unmarshal(rawLedger, &promotedLedger); err != nil {
+		t.Fatalf("unmarshal promotedLedger: %v", err)
+	}
+	if promotedLedger.Entries[scopeKey].Status != baselineIntentCommitted || !promotedLedger.Entries[scopeKey].LeaseExpiresAt.IsZero() {
+		t.Fatalf("ReleaseIdempotencyIntent did not promote existing baseline to COMMITTED: %+v", promotedLedger.Entries[scopeKey])
+	}
+
+	// Also test ClaimIdempotencyIntent auto-promoting a PENDING entry when file already exists on disk.
+	const scopeCrashAfterSave = "/repo/app\x00verify_baseline\x00crash-after-save"
+	claimCrash, err := bs.ClaimIdempotencyIntent(scopeCrashAfterSave, "fp_crash", "base_crash_saved", 5*time.Minute)
+	if err != nil || claimCrash.Action != BaselineClaimProceed {
+		t.Fatalf("ClaimIdempotencyIntent crash case = (%+v, %v)", claimCrash, err)
+	}
+	if err := bs.SaveNew(makeTestBaselineRecord("base_crash_saved", "/repo/app", now)); err != nil {
+		t.Fatalf("SaveNew base_crash_saved: %v", err)
+	}
+	// Lookup(false) must replay even before promotion.
+	if gotID, rep, err := bs.LookupOrRecordIdempotency(scopeCrashAfterSave, "fp_crash", "", false); err != nil || !rep || gotID != "base_crash_saved" {
+		t.Fatalf("Lookup(false) crash-after-save = (%q, %v, %v), want (\"base_crash_saved\", true, nil)", gotID, rep, err)
+	}
+	// Next ClaimIdempotencyIntent auto-promotes to COMMITTED and replays!
+	claimAutoPromote, err := bs.ClaimIdempotencyIntent(scopeCrashAfterSave, "fp_crash", "base_ignored_3", 5*time.Minute)
+	if err != nil || claimAutoPromote.Action != BaselineClaimReplay || claimAutoPromote.BaselineID != "base_crash_saved" {
+		t.Fatalf("auto-promote ClaimIdempotencyIntent = (%+v, %v), want Replay base_crash_saved", claimAutoPromote, err)
+	}
+	// Verify disk status is COMMITTED.
+	rawCrash, err := os.ReadFile(bs.idempotencyPath())
+	if err != nil {
+		t.Fatalf("read ledger after auto-promote: %v", err)
+	}
+	var crashLedger baselineIdempotencyLedger
+	if err := json.Unmarshal(rawCrash, &crashLedger); err != nil {
+		t.Fatalf("unmarshal crashLedger: %v", err)
+	}
+	if crashLedger.Entries[scopeCrashAfterSave].Status != baselineIntentCommitted {
+		t.Fatalf("expected COMMITTED status after auto-promote, got %+v", crashLedger.Entries[scopeCrashAfterSave])
+	}
+
+	// 7. Standard Claim -> SaveNew -> Commit -> Replay -> idempotent Release flow.
+	const scopeNormal = "/repo/app\x00verify_baseline\x00normal-flow"
+	cNorm, err := bs.ClaimIdempotencyIntent(scopeNormal, "fp_norm", "base_norm_1", 5*time.Minute)
+	if err != nil || cNorm.Action != BaselineClaimProceed || cNorm.BaselineID != "base_norm_1" {
+		t.Fatalf("normal Claim = (%+v, %v)", cNorm, err)
+	}
+	if err := bs.SaveNew(makeTestBaselineRecord("base_norm_1", "/repo/app", now)); err != nil {
+		t.Fatalf("SaveNew normal: %v", err)
+	}
+	if err := bs.CommitIdempotencyIntent(scopeNormal, "fp_norm", "base_norm_1"); err != nil {
+		t.Fatalf("CommitIdempotencyIntent normal: %v", err)
+	}
+	// Re-committing and releasing after commit must be safe no-ops.
+	if err := bs.CommitIdempotencyIntent(scopeNormal, "fp_norm", "base_norm_1"); err != nil {
+		t.Fatalf("idempotent CommitIdempotencyIntent: %v", err)
+	}
+	if err := bs.ReleaseIdempotencyIntent(scopeNormal, "fp_norm", "base_norm_1"); err != nil {
+		t.Fatalf("ReleaseIdempotencyIntent on COMMITTED: %v", err)
+	}
+	cReplay, err := bs.ClaimIdempotencyIntent(scopeNormal, "fp_norm", "base_norm_other", 5*time.Minute)
+	if err != nil || cReplay.Action != BaselineClaimReplay || cReplay.BaselineID != "base_norm_1" {
+		t.Fatalf("normal Replay = (%+v, %v)", cReplay, err)
+	}
+	cReplayEmptyID, err := bs.ClaimIdempotencyIntent(scopeNormal, "fp_norm", "", 5*time.Minute)
+	if err != nil || cReplayEmptyID.Action != BaselineClaimReplay || cReplayEmptyID.BaselineID != "base_norm_1" {
+		t.Fatalf("normal Replay with empty proposedID = (%+v, %v)", cReplayEmptyID, err)
+	}
+
+	// 8. Legacy "recorded" entries remain replayable under ClaimIdempotencyIntent.
+	if id, rep, err := bs.LookupOrRecordIdempotency("/repo/app\x00legacy", "fp_legacy", "base_legacy_1", true); err != nil || rep || id != "base_legacy_1" {
+		t.Fatalf("seed legacy entry = (%q, %v, %v)", id, rep, err)
+	}
+	cLeg, err := bs.ClaimIdempotencyIntent("/repo/app\x00legacy", "fp_legacy", "base_legacy_new", time.Minute)
+	if err != nil || cLeg.Action != BaselineClaimReplay || cLeg.BaselineID != "base_legacy_1" {
+		t.Fatalf("ClaimIdempotencyIntent legacy replay = (%+v, %v)", cLeg, err)
+	}
+
+	// 9. Live PENDING entry is protected from both 7-day TTL and MaxBaselineIdempotencyEntries FIFO eviction.
+	bsEvict := NewBaselineStore(t.TempDir())
+	evBase := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	evNow := evBase
+	bsEvict.now = func() time.Time { return evNow }
+	bsEvict.pidAlive = func(pid int) bool { return pid == pid1 }
+	bsEvict.currentPID = func() int { return pid1 }
+
+	const livePendingKey = "/repo/evict\x00live-pending"
+	if _, err := bsEvict.ClaimIdempotencyIntent(livePendingKey, "fp_live", "base_live_pending", 30*24*time.Hour); err != nil {
+		t.Fatalf("ClaimIdempotencyIntent livePending: %v", err)
+	}
+	for i := 0; i < MaxBaselineIdempotencyEntries+20; i++ {
+		evNow = evBase.Add(8*24*time.Hour + time.Duration(i)*time.Second)
+		k := fmt.Sprintf("/repo/evict\x00committed_%04d", i)
+		bid := fmt.Sprintf("base_ev_%04d", i)
+		if err := bsEvict.CommitIdempotencyIntent(k, "fp_"+bid, bid); err != nil {
+			t.Fatalf("CommitIdempotencyIntent %d: %v", i, err)
+		}
+	}
+	// Live PENDING key must STILL exist and reject concurrent claim with ErrIdempotencyInProgress!
+	if _, err := bsEvict.ClaimIdempotencyIntent(livePendingKey, "fp_live", "base_other", time.Minute); !errors.Is(err, ErrIdempotencyInProgress) {
+		t.Fatalf("live PENDING entry was wrongly evicted, err=%v", err)
+	}
+	_ = deadPID
+	if got := bs.ActiveLockCount(); got != 0 {
+		t.Fatalf("bs.ActiveLockCount = %d, want 0", got)
+	}
+	if got := bsEvict.ActiveLockCount(); got != 0 {
+		t.Fatalf("bsEvict.ActiveLockCount = %d, want 0", got)
+	}
+}
+
+func TestBaselineStoreIntentProtocolConcurrentRace(t *testing.T) {
+	bs := NewBaselineStore(t.TempDir())
+	t0 := time.Date(2026, 12, 4, 21, 0, 0, 0, time.UTC)
+	bs.now = func() time.Time { return t0 }
+
+	const scopeKey = "/ws/intent-race\x00verify_baseline\x00same-key"
+	const workers = 16
+
+	start := make(chan struct{})
+	type outcome struct {
+		action BaselineClaimAction
+		id     string
+		err    error
+	}
+	outcomes := make(chan outcome, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			<-start
+			proposed := fmt.Sprintf("base_intent_race_%02d", worker)
+			claim, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_race", proposed, DefaultBaselineIntentLease)
+			if err != nil {
+				outcomes <- outcome{err: err}
+				return
+			}
+			if claim.Action == BaselineClaimProceed {
+				rec := makeTestBaselineRecord(claim.BaselineID, "/ws/intent-race", t0)
+				if serr := bs.SaveNew(rec); serr != nil {
+					_ = bs.ReleaseIdempotencyIntent(scopeKey, "fp_race", claim.BaselineID)
+					outcomes <- outcome{err: serr}
+					return
+				}
+				if cerr := bs.CommitIdempotencyIntent(scopeKey, "fp_race", claim.BaselineID); cerr != nil {
+					outcomes <- outcome{err: cerr}
+					return
+				}
+			}
+			outcomes <- outcome{action: claim.Action, id: claim.BaselineID}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(outcomes)
+
+	var proceedCount, replayCount, inProgressCount int
+	var winnerID string
+	for out := range outcomes {
+		switch {
+		case errors.Is(out.err, ErrIdempotencyInProgress):
+			inProgressCount++
+		case out.err != nil:
+			t.Fatalf("unexpected concurrent intent error: %v", out.err)
+		case out.action == BaselineClaimProceed:
+			proceedCount++
+			winnerID = out.id
+		case out.action == BaselineClaimReplay:
+			replayCount++
+			if winnerID != "" && out.id != winnerID {
+				t.Fatalf("replay ID diverged: got %q, want %q", out.id, winnerID)
+			}
+		default:
+			t.Fatalf("unexpected outcome: %+v", out)
+		}
+	}
+	if proceedCount != 1 || winnerID == "" || proceedCount+replayCount+inProgressCount != workers {
+		t.Fatalf("unexpected concurrent counts: proceed=%d replay=%d inProgress=%d winner=%q",
+			proceedCount, replayCount, inProgressCount, winnerID)
+	}
+
+	// After winner committed, subsequent ClaimIdempotencyIntent always replays winnerID.
+	finalClaim, err := bs.ClaimIdempotencyIntent(scopeKey, "fp_race", "base_should_not_create", DefaultBaselineIntentLease)
+	if err != nil || finalClaim.Action != BaselineClaimReplay || finalClaim.BaselineID != winnerID {
+		t.Fatalf("post-race ClaimIdempotencyIntent = (%+v, %v), want Replay %q", finalClaim, err, winnerID)
+	}
+	listed, err := bs.ListForWorkspace("/ws/intent-race")
+	if err != nil || len(listed) != 1 || listed[0].ID != winnerID {
+		t.Fatalf("expected exactly 1 saved baseline %q, got (%+v, %v)", winnerID, listed, err)
+	}
+	if got := bs.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
+	}
+}

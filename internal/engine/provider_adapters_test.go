@@ -89,20 +89,20 @@ func TestProviderAdaptersContractAllFiveProviders(t *testing.T) {
 			t.Fatalf("expected ErrUnboundedGatewayBilling when multiplier=0 and SupportsPreflightCount=false, got %v", err)
 		}
 
-		// SupportsPreflightCount=true unlocks budgeted sends even without multiplier >= 1.0.
+		// SupportsPreflightCount=true MUST NOT bypass billing_overhead_multiplier >= 1.0 (F-007).
 		preflightCapable := NewMagpieProvider("magpie_pf", config.ProviderConfig{
 			Type:                   config.ProviderTypeMagpie,
 			BaseURL:                srv.URL + "/v1",
 			APIKey:                 "mag-key",
 			SupportsPreflightCount: true,
 		})
-		if b, err := preflightCapable.EstimateMaxBillableUnits(ProviderChatRequest{
+		if _, err := preflightCapable.EstimateMaxBillableUnits(ProviderChatRequest{
 			Model:          types.ModelConfig{Model: "gpt-5"},
 			Messages:       []CanonicalMessage{{Role: "user", Content: "hi"}},
 			BudgetEnforced: true,
 			Pricing:        pricing,
-		}); err != nil || b.MaxCostUSD <= 0 {
-			t.Fatalf("expected preflight-capable magpie to compute bound, got b=%+v err=%v", b, err)
+		}); !errors.Is(err, ErrUnboundedGatewayBilling) {
+			t.Fatalf("expected ErrUnboundedGatewayBilling when multiplier=0 even with SupportsPreflightCount=true, got %v", err)
 		}
 
 		// Multiplier >= 1.0 works for both dialects.

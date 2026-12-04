@@ -162,7 +162,6 @@ type baseProvider struct {
 	routingIdentity               string
 	billingOverheadMultiplier     float64
 	billingMaxInputOverheadTokens int
-	supportsPreflightCount        bool
 	client                        *http.Client
 	breaker                       *CircuitBreaker
 	nowFn                         func() time.Time
@@ -194,7 +193,6 @@ func newBaseProvider(name, provType string, cfg config.ProviderConfig) baseProvi
 		routingIdentity:               strings.TrimSpace(cfg.RoutingIdentity),
 		billingOverheadMultiplier:     cfg.BillingOverheadMultiplier,
 		billingMaxInputOverheadTokens: cfg.BillingMaxInputOverheadTokens,
-		supportsPreflightCount:        cfg.SupportsPreflightCount,
 		client:                        client,
 		breaker:                       NewCircuitBreaker(defaultCircuitFailureThreshold, defaultCircuitCooldown, time.Now),
 		nowFn:                         time.Now,

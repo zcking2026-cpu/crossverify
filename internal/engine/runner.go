@@ -831,7 +831,8 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			return failOutcome(egressErr)
 		}
 
-		resp, sendErr := DoWithRetryAndBreaker(ctx, RetryOptions{
+		chatCtx := WithEgressPolicy(ctx, req.EgressPolicy)
+		resp, sendErr := DoWithRetryAndBreaker(chatCtx, RetryOptions{
 			Provider:       adapter.Name(),
 			Model:          req.Target.Model,
 			AuditID:        req.AuditID,
@@ -847,7 +848,7 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			BaseDelay:      tuning.retryBackoffBase,
 			MaxDelay:       m.retryBackoffMax,
 		}, func(callCtx context.Context) (ProviderChatResponse, error) {
-			return adapter.Chat(callCtx, chatReq)
+			return adapter.Chat(WithEgressPolicy(callCtx, req.EgressPolicy), chatReq)
 		})
 		if sendErr == nil {
 			candUsage.Add(resp.Usage)

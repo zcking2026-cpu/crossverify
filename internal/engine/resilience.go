@@ -271,7 +271,7 @@ func isPreSendLocalError(err error) bool {
 		return true
 	}
 	var pe *ProviderError
-	if errors.As(err, &pe) && pe.HTTPStatus >= 400 {
+	if errors.As(err, &pe) && (pe.Code == "request_build_error" || pe.HTTPStatus >= 400) {
 		return true
 	}
 	return false
@@ -420,6 +420,16 @@ func DoWithRetryAndBreaker(
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			if opts.Ledger != nil {
+				opts.Ledger.Release(resID)
+			}
+			if opts.Breaker != nil {
+				opts.Breaker.CancelProbe()
+			}
+			return ProviderChatResponse{}, err
+		}
+
 		resp, sendErr := sendFn(ctx)
 		if sendErr == nil {
 			if opts.Breaker != nil {
@@ -437,7 +447,7 @@ func DoWithRetryAndBreaker(
 
 		lastErr = sendErr
 		if opts.Ledger != nil {
-			if isPreSendLocalError(sendErr) || (errors.Is(sendErr, context.Canceled) && ctx.Err() == context.Canceled) {
+			if isPreSendLocalError(sendErr) {
 				opts.Ledger.Release(resID)
 			} else {
 				opts.Ledger.MarkUncertain(resID)

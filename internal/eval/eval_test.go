@@ -2,11 +2,17 @@ package eval
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"crossverify/internal/collab"
+	"crossverify/internal/config"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
 
@@ -309,4 +315,270 @@ func TestBenchmarkDeterministicCIReplay7Archetypes(t *testing.T) {
 	}
 
 	t.Log(sb.String())
+}
+
+func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
+	ctx := context.Background()
+	fixtures, err := LoadFixtures(benchmarksRoot(t))
+	if err != nil {
+		t.Fatalf("LoadFixtures: %v", err)
+	}
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+	// 1. Every KnownDefect predicate across all 7 archetypes MUST confirm on unfixed workspace
+	//    and MUST NOT falsely confirm on the remediated workspace; every blind spot command check
+	//    MUST confirm absence on unfixed workspace and fail to confirm once remediated.
+	for _, fix := range fixtures {
+		sbUnfixed, err := sandbox.New(fix.WorkspaceDir, nil, nil)
+		if err != nil {
+			t.Fatalf("%s sandbox unfixed: %v", fix.Archetype, err)
+		}
+
+		fixedDir := t.TempDir()
+		if err := initIsolatedGitRepo(fixedDir, fix.WorkspaceFiles); err != nil {
+			t.Fatalf("%s init fixed repo: %v", fix.Archetype, err)
+		}
+		if _, err := applyArchetypeRemediation(fix.Archetype, fixedDir); err != nil {
+			t.Fatalf("%s applyArchetypeRemediation: %v", fix.Archetype, err)
+		}
+		sbFixed, err := sandbox.New(fixedDir, nil, nil)
+		if err != nil {
+			t.Fatalf("%s sandbox fixed: %v", fix.Archetype, err)
+		}
+
+		for _, def := range fix.GroundTruth.KnownDefects {
+			loc := fmt.Sprintf("%s:%d", def.File, def.Line)
+			if def.EndLine > def.Line {
+				loc = fmt.Sprintf("%s:%d-%d", def.File, def.Line, def.EndLine)
+			}
+			cid := types.FormatCanonicalFindingID("reviewer", "r1", "rA", def.ID, 1)
+			enr := map[string]types.FindingEnrichment{
+				cid: {
+					FindingID:       cid,
+					Lineage:         types.FindingLineage{CanonicalID: cid, ClaimLocation: loc},
+					ValidationState: types.ValidationPending,
+				},
+			}
+			chk := types.FindingValidationCheck{
+				FindingID:          cid,
+				ExpectedSubstring:  def.CheckExpectedSubstring,
+				ForbiddenSubstring: def.CheckForbiddenSubstring,
+			}
+
+			// Unfixed workspace -> CONFIRMED + ClaimVerified=true + Replay Verified.
+			resUnfixed := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
+				Sandbox:       sbUnfixed,
+				SnapshotSHA:   "unfixed",
+				FindingIDs:    []string{cid},
+				Enrichments:   enr,
+				FindingChecks: []types.FindingValidationCheck{chk},
+				Now:           now,
+			})
+			if st := resUnfixed.UpdatedEnrichments[cid].ValidationState; st != types.ValidationConfirmed {
+				t.Fatalf("%s %s did not confirm on unfixed workspace: state=%s warnings=%v", fix.Archetype, def.ID, st, resUnfixed.Warnings)
+			}
+			if !collab.HasClaimVerifiedEvidence(cid, resUnfixed.UpdatedEnrichments, resUnfixed.NewEvidence) {
+				t.Fatalf("%s %s missing ClaimVerified=true evidence", fix.Archetype, def.ID)
+			}
+			rep := collab.ReplayAuditState(collab.ReplayInput{
+				AuditID:     "aud_" + fix.Archetype + "_" + def.ID,
+				Enrichments: resUnfixed.UpdatedEnrichments,
+				Evidence:    resUnfixed.NewEvidence,
+			})
+			if !rep.Verified {
+				t.Fatalf("%s %s replay failed: %+v", fix.Archetype, def.ID, rep)
+			}
+
+			// Remediated workspace -> defect check MUST NOT confirm.
+			resFixed := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
+				Sandbox:       sbFixed,
+				SnapshotSHA:   "fixed",
+				FindingIDs:    []string{cid},
+				Enrichments:   enr,
+				FindingChecks: []types.FindingValidationCheck{chk},
+				Now:           now,
+			})
+			if st := resFixed.UpdatedEnrichments[cid].ValidationState; st == types.ValidationConfirmed {
+				t.Fatalf("%s %s unfixed defect predicate falsely CONFIRMED on remediated workspace!", fix.Archetype, def.ID)
+			}
+		}
+
+		// Verify FunctionalBlindSpots command checks against isolated unfixed vs fixed repos.
+		unfixedRepo := t.TempDir()
+		if err := initIsolatedGitRepo(unfixedRepo, fix.WorkspaceFiles); err != nil {
+			t.Fatalf("%s init unfixed repo: %v", fix.Archetype, err)
+		}
+		cfg, err := buildBenchmarkConfig(unfixedRepo, &fix.GroundTruth)
+		if err != nil {
+			t.Fatalf("%s buildBenchmarkConfig: %v", fix.Archetype, err)
+		}
+		normUnfixed, err := config.NormalizeWorkspacePath(unfixedRepo)
+		if err != nil {
+			t.Fatalf("%s NormalizeWorkspacePath: %v", fix.Archetype, err)
+		}
+		trusted := cfg.Projects[normUnfixed].VerifyCommands
+		sbRepoUnfixed, err := sandbox.New(unfixedRepo, trusted, nil)
+		if err != nil {
+			t.Fatalf("%s sandbox unfixed repo: %v", fix.Archetype, err)
+		}
+		sbRepoFixed, err := sandbox.New(fixedDir, trusted, nil)
+		if err != nil {
+			t.Fatalf("%s sandbox fixed repo: %v", fix.Archetype, err)
+		}
+
+		for _, gap := range fix.GroundTruth.FunctionalBlindSpots {
+			cid := types.FormatCanonicalFindingID("baseline", "bsl_1", gap.ID, gap.ID, 1)
+			enr := map[string]types.FindingEnrichment{
+				cid: {
+					FindingID:       cid,
+					Lineage:         types.FindingLineage{CanonicalID: cid, ClaimLocation: "inline:baseline:" + gap.ID},
+					ValidationState: types.ValidationPending,
+				},
+			}
+			chk := types.FindingValidationCheck{
+				FindingID:         cid,
+				CommandID:         gap.CheckCommandID,
+				ExpectedExitCode:  gap.CheckExpectedExitCode,
+				ExpectNonZeroExit: gap.CheckExpectNonZeroExit,
+				ExpectedOutput:    gap.CheckExpectedOutput,
+			}
+
+			resGapUnfixed := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
+				Sandbox:         sbRepoUnfixed,
+				SnapshotSHA:     "repo-unfixed",
+				FindingIDs:      []string{cid},
+				Enrichments:     enr,
+				TrustedCommands: trusted,
+				FindingChecks:   []types.FindingValidationCheck{chk},
+				Now:             now,
+			})
+			if st := resGapUnfixed.UpdatedEnrichments[cid].ValidationState; st != types.ValidationConfirmed {
+				t.Fatalf("%s %s blind spot check did not confirm on unfixed repo: state=%s warnings=%v", fix.Archetype, gap.ID, st, resGapUnfixed.Warnings)
+			}
+			if !collab.HasClaimVerifiedEvidence(cid, resGapUnfixed.UpdatedEnrichments, resGapUnfixed.NewEvidence) {
+				t.Fatalf("%s %s missing ClaimVerified=true evidence", fix.Archetype, gap.ID)
+			}
+
+			resGapFixed := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
+				Sandbox:         sbRepoFixed,
+				SnapshotSHA:     "repo-fixed",
+				FindingIDs:      []string{cid},
+				Enrichments:     enr,
+				TrustedCommands: trusted,
+				FindingChecks:   []types.FindingValidationCheck{chk},
+				Now:             now,
+			})
+			if st := resGapFixed.UpdatedEnrichments[cid].ValidationState; st == types.ValidationConfirmed {
+				t.Fatalf("%s %s blind spot check falsely CONFIRMED on remediated repo!", fix.Archetype, gap.ID)
+			}
+		}
+	}
+
+	// 2. Negative enforcement: span-only observation, package-name match, incidental quotes,
+	//    and generic exit-0 commands NEVER earn CONFIRMED, ClaimVerified, or replay approval.
+	webFix := fixtures[0]
+	sbWeb, err := sandbox.New(webFix.WorkspaceDir, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox 01_web_app: %v", err)
+	}
+	trustedWeb := map[string]types.VerifyCommand{
+		"test": {Cmd: []string{"go", "test", "-count=1", "./..."}, TimeoutSeconds: 30},
+	}
+	cidSpan := "fnd:r1:rA:DEF-QUOTE#1"
+	cidInline := "fnd:baseline:bsl_1:GAP-GENERIC#1"
+	negEnr := map[string]types.FindingEnrichment{
+		cidSpan: {
+			FindingID:       cidSpan,
+			Summary:         `Incidental quote "HttpOnly" in package webapp`,
+			Lineage:         types.FindingLineage{CanonicalID: cidSpan, ClaimLocation: "server.go:1-5"},
+			ValidationState: types.ValidationPending,
+		},
+		cidInline: {
+			FindingID:       cidInline,
+			Summary:         "Inline claim referencing package webapp",
+			Lineage:         types.FindingLineage{CanonicalID: cidInline, ClaimLocation: "inline:baseline:GAP-GENERIC"},
+			ValidationState: types.ValidationPending,
+		},
+	}
+
+	negRes := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
+		Sandbox:         sbWeb,
+		SnapshotSHA:     "snap-neg",
+		FindingIDs:      []string{cidSpan, cidInline},
+		Enrichments:     negEnr,
+		TrustedCommands: trustedWeb,
+		CommandIDs:      []string{"test"}, // Generic passing command MUST NOT promote any finding!
+		FindingChecks: []types.FindingValidationCheck{
+			// Command check lacking expected exit/output MUST NOT confirm!
+			{FindingID: cidInline, CommandID: "test"},
+		},
+		Now: now,
+	})
+	if st := negRes.UpdatedEnrichments[cidSpan].ValidationState; st != types.ValidationPartiallyConfirmed {
+		t.Fatalf("span + generic command without predicate got %s, want PARTIALLY_CONFIRMED", st)
+	}
+	if st := negRes.UpdatedEnrichments[cidInline].ValidationState; st != types.ValidationUnknown {
+		t.Fatalf("inline + generic command without expected outcome got %s, want UNKNOWN", st)
+	}
+	if collab.HasClaimVerifiedEvidence(cidSpan, negRes.UpdatedEnrichments, negRes.NewEvidence) {
+		t.Fatalf("span-only finding must NOT have HasClaimVerifiedEvidence == true")
+	}
+	if collab.HasClaimVerifiedEvidence(cidInline, negRes.UpdatedEnrichments, negRes.NewEvidence) {
+		t.Fatalf("inline finding without verified check must NOT have HasClaimVerifiedEvidence == true")
+	}
+
+	// Spoofing ValidationConfirmed on span-only evidence (ClaimVerified=false) MUST fail replay & HasQualifyingServerEvidence!
+	spoofedEnr := map[string]types.FindingEnrichment{
+		cidSpan: negRes.UpdatedEnrichments[cidSpan],
+	}
+	sp := spoofedEnr[cidSpan]
+	sp.ValidationState = types.ValidationConfirmed
+	spoofedEnr[cidSpan] = sp
+	if collab.HasQualifyingServerEvidence(cidSpan, spoofedEnr, negRes.NewEvidence) {
+		t.Fatalf("spoofed CONFIRMED with ClaimVerified=false must FAIL HasQualifyingServerEvidence")
+	}
+	if rep := collab.ReplayAuditState(collab.ReplayInput{
+		AuditID:     "aud_spoof",
+		Enrichments: spoofedEnr,
+		Evidence:    negRes.NewEvidence,
+	}); rep.Verified || !strings.Contains(strings.Join(rep.Mismatches, "\n"), "claim_verified=true required") {
+		t.Fatalf("expected ReplayAuditState to reject spoofed CONFIRMED without ClaimVerified=true, got %+v", rep)
+	}
+
+	// 3. LoadFixtures rejects a ground_truth missing explicit claim-specific checks.
+	tmpBench := t.TempDir()
+	archDir := filepath.Join(tmpBench, "01_missing_check")
+	wsCopy := filepath.Join(archDir, "workspace")
+	if err := os.MkdirAll(wsCopy, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(archDir, "requirements.md"), []byte("# req\n"), 0o600); err != nil {
+		t.Fatalf("write req: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(archDir, "primary_plan.md"), []byte("# plan\n"), 0o600); err != nil {
+		t.Fatalf("write plan: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsCopy, "a.go"), []byte("package a\nfunc F() {}\n"), 0o600); err != nil {
+		t.Fatalf("write a.go: %v", err)
+	}
+	badGT := GroundTruth{
+		Archetype: "01_missing_check",
+		KnownDefects: []GroundTruthItem{
+			{ID: "DEF-01", Title: "D1", File: "a.go", Line: 1}, // Missing check!
+			{ID: "DEF-02", Title: "D2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
+		},
+		FunctionalBlindSpots: []GroundTruthItem{
+			{ID: "GAP-01", Title: "G1", File: "a.go", Line: 1, CheckExpectedSubstring: "package a"},
+			{ID: "GAP-02", Title: "G2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
+		},
+		OptionalOpportunities: []GroundTruthItem{{ID: "OPT-01", Title: "O1"}},
+		FalsePositiveTraps:    []GroundTruthItem{{ID: "TRAP-01", Title: "T1", File: "a.go", Line: 1}},
+	}
+	gtBytes, _ := json.Marshal(badGT)
+	if err := os.WriteFile(filepath.Join(archDir, "ground_truth.json"), gtBytes, 0o600); err != nil {
+		t.Fatalf("write ground_truth.json: %v", err)
+	}
+	if _, err := LoadFixtures(tmpBench); err == nil || !strings.Contains(err.Error(), "missing explicit claim-specific validation check") {
+		t.Fatalf("expected LoadFixtures to reject missing check, got %v", err)
+	}
 }

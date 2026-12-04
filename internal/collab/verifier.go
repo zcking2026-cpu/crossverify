@@ -15,7 +15,7 @@ import (
 )
 
 // VerifyRequest configures server-side read-only and trusted-command verification
-// for canonical findings (F-005).
+// for canonical findings (F-005, F-004).
 type VerifyRequest struct {
 	Sandbox         *sandbox.Sandbox
 	SnapshotSHA     string
@@ -23,6 +23,7 @@ type VerifyRequest struct {
 	Enrichments     map[string]types.FindingEnrichment
 	TrustedCommands map[string]types.VerifyCommand
 	CommandIDs      []string
+	FindingChecks   []types.FindingValidationCheck
 	CreatedBy       string
 	Now             time.Time
 }
@@ -36,11 +37,21 @@ type VerifyResult struct {
 }
 
 type fileCheckOutcome struct {
-	evidence *types.EvidenceReference
-	verified bool
-	rejected bool
-	reason   string
-	path     string
+	evidence         *types.EvidenceReference
+	evidenceIdx      int
+	verified         bool
+	rejected         bool
+	isBinary         bool
+	hasRedactedLines bool
+	visibleText      string
+	reason           string
+	path             string
+}
+
+type cachedCommandExec struct {
+	cmdSlice []string
+	execRes  sandbox.VerifyExecResult
+	err      error
 }
 
 func appendUniqueString(dst []string, items ...string) []string {
@@ -51,6 +62,55 @@ func appendUniqueString(dst []string, items ...string) []string {
 		dst = append(dst, item)
 	}
 	return dst
+}
+
+func isASCIIPositiveDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	nonZero := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		if c != '0' {
+			nonZero = true
+		}
+	}
+	return nonZero
+}
+
+// extractVisibleSpanText strips sandbox read_file line-number prefixes ("%d: ")
+// and truncation footer markers to expose exact visible line contents.
+func extractVisibleSpanText(readFileOut string) string {
+	if readFileOut == "" {
+		return ""
+	}
+	raw := strings.ReplaceAll(readFileOut, "\r\n", "\n")
+	raw = strings.TrimSuffix(raw, "\n")
+	if raw == "" {
+		return ""
+	}
+	lines := strings.Split(raw, "\n")
+	visible := make([]string, 0, len(lines))
+	for _, line := range lines {
+		colon := strings.Index(line, ": ")
+		if colon <= 0 || !isASCIIPositiveDigits(line[:colon]) {
+			continue
+		}
+		visible = append(visible, line[colon+2:])
+	}
+	return strings.Join(visible, "\n")
+}
+
+func truncateCheckPreview(s string) string {
+	const maxLen = 64
+	clean := strings.ReplaceAll(s, "\n", `\n`)
+	if len(clean) <= maxLen {
+		return clean
+	}
+	return clean[:maxLen] + "..."
 }
 
 func verifyFindingFileSpan(
@@ -64,7 +124,7 @@ func verifyFindingFileSpan(
 ) (fileCheckOutcome, string) {
 	parsed := parseFindingLocation(claimLocation)
 	if parsed.isInline {
-		return fileCheckOutcome{}, ""
+		return fileCheckOutcome{evidenceIdx: -1}, ""
 	}
 	if !parsed.valid {
 		ev := &types.EvidenceReference{
@@ -75,17 +135,19 @@ func verifyFindingFileSpan(
 			SnapshotSHA:    snapshotSHA,
 			Summary:        fmt.Sprintf("invalid line span in location %q", claimLocation),
 			ServerObserved: true,
+			ClaimVerified:  false,
 			CreatedBy:      createdBy,
 			CreatedAt:      now,
 		}
 		return fileCheckOutcome{
-			evidence: ev,
-			rejected: true,
-			reason:   "cited workspace line span is invalid",
+			evidence:    ev,
+			evidenceIdx: -1,
+			rejected:    true,
+			reason:      "cited workspace line span is invalid",
 		}, ""
 	}
 	if sb == nil {
-		return fileCheckOutcome{}, fmt.Sprintf("finding %s: sandbox is nil; cannot verify workspace path %q", canonicalID, parsed.path)
+		return fileCheckOutcome{evidenceIdx: -1}, fmt.Sprintf("finding %s: sandbox is nil; cannot verify workspace path %q", canonicalID, parsed.path)
 	}
 
 	readArgs := map[string]any{"path": parsed.path}
@@ -114,13 +176,17 @@ func verifyFindingFileSpan(
 			SnapshotSHA:    snapshotSHA,
 			Summary:        fmt.Sprintf("verified file span %s:%d-%d", fe.Path, fe.StartLine, fe.EndLine),
 			ServerObserved: true,
+			ClaimVerified:  false,
 			CreatedBy:      createdBy,
 			CreatedAt:      now,
 		}
 		return fileCheckOutcome{
-			evidence: ev,
-			verified: true,
-			path:     fe.Path,
+			evidence:         ev,
+			evidenceIdx:      -1,
+			verified:         true,
+			hasRedactedLines: len(fe.RedactedLineRanges) > 0,
+			visibleText:      extractVisibleSpanText(out),
+			path:             fe.Path,
 		}, ""
 	}
 
@@ -139,13 +205,15 @@ func verifyFindingFileSpan(
 			SnapshotSHA:    snapshotSHA,
 			Summary:        reason,
 			ServerObserved: true,
+			ClaimVerified:  false,
 			CreatedBy:      createdBy,
 			CreatedAt:      now,
 		}
 		return fileCheckOutcome{
-			evidence: ev,
-			rejected: true,
-			reason:   "cited workspace path or line span not found on snapshot",
+			evidence:    ev,
+			evidenceIdx: -1,
+			rejected:    true,
+			reason:      "cited workspace path or line span not found on snapshot",
 		}, ""
 	}
 
@@ -161,19 +229,22 @@ func verifyFindingFileSpan(
 				SnapshotSHA:    snapshotSHA,
 				Summary:        fmt.Sprintf("verified binary workspace file %s", parsed.path),
 				ServerObserved: true,
+				ClaimVerified:  false,
 				CreatedBy:      createdBy,
 				CreatedAt:      now,
 			}
 			return fileCheckOutcome{
-				evidence: ev,
-				verified: true,
-				path:     parsed.path,
+				evidence:    ev,
+				evidenceIdx: -1,
+				verified:    true,
+				isBinary:    true,
+				path:        parsed.path,
 			}, ""
 		}
 	}
 
 	if strings.Contains(errMsg, "sensitive file denylist") {
-		return fileCheckOutcome{}, fmt.Sprintf("finding %s: %s", canonicalID, errMsg)
+		return fileCheckOutcome{evidenceIdx: -1}, fmt.Sprintf("finding %s: %s", canonicalID, errMsg)
 	}
 
 	if errors.Is(err, os.ErrNotExist) ||
@@ -194,17 +265,19 @@ func verifyFindingFileSpan(
 			SnapshotSHA:    snapshotSHA,
 			Summary:        reason,
 			ServerObserved: true,
+			ClaimVerified:  false,
 			CreatedBy:      createdBy,
 			CreatedAt:      now,
 		}
 		return fileCheckOutcome{
-			evidence: ev,
-			rejected: true,
-			reason:   reason,
+			evidence:    ev,
+			evidenceIdx: -1,
+			rejected:    true,
+			reason:      reason,
 		}, ""
 	}
 
-	return fileCheckOutcome{}, fmt.Sprintf("finding %s: read_file %q failed: %v", canonicalID, parsed.path, err)
+	return fileCheckOutcome{evidenceIdx: -1}, fmt.Sprintf("finding %s: read_file %q failed: %v", canonicalID, parsed.path, err)
 }
 
 func runTrustedVerifyCommand(
@@ -223,8 +296,68 @@ func runTrustedVerifyCommand(
 	return scopedSB.RunVerifyCommand(ctx, cmdID)
 }
 
+func getOrRunTrustedVerifyCommand(
+	ctx context.Context,
+	req VerifyRequest,
+	cmdID string,
+	cache map[string]cachedCommandExec,
+	scopeLabel string,
+) (cachedCommandExec, string, bool) {
+	cmd, ok := req.TrustedCommands[cmdID]
+	if !ok || len(cmd.Cmd) == 0 {
+		return cachedCommandExec{}, fmt.Sprintf("%s: command_id %q is untrusted or unknown; execution skipped", scopeLabel, cmdID), false
+	}
+	if req.Sandbox == nil {
+		return cachedCommandExec{}, fmt.Sprintf("%s: command_id %q skipped: sandbox is nil", scopeLabel, cmdID), false
+	}
+
+	if cached, hit := cache[cmdID]; hit {
+		if cached.err != nil {
+			return cached, fmt.Sprintf("%s: command_id %q failed: %v", scopeLabel, cmdID, cached.err), false
+		}
+		if cached.execRes.Status == "unavailable" {
+			return cached, fmt.Sprintf("%s: command_id %q unavailable: %s", scopeLabel, cmdID, cached.execRes.Reason), false
+		}
+		if cached.execRes.Status == "timeout" {
+			return cached, fmt.Sprintf("%s: command_id %q timed out: %s", scopeLabel, cmdID, cached.execRes.Reason), false
+		}
+		if cached.execRes.Status != "executed" {
+			return cached, fmt.Sprintf("%s: command_id %q status=%s", scopeLabel, cmdID, cached.execRes.Status), false
+		}
+		return cached, "", true
+	}
+
+	execRes, err := runTrustedVerifyCommand(ctx, req.Sandbox, cmdID, cmd)
+	cmdSlice := slices.Clone(execRes.Command)
+	if len(cmdSlice) == 0 {
+		cmdSlice = slices.Clone(cmd.Cmd)
+	}
+	entry := cachedCommandExec{
+		cmdSlice: cmdSlice,
+		execRes:  execRes,
+		err:      err,
+	}
+	cache[cmdID] = entry
+
+	if err != nil {
+		return entry, fmt.Sprintf("%s: command_id %q failed: %v", scopeLabel, cmdID, err), false
+	}
+	if execRes.Status == "unavailable" {
+		return entry, fmt.Sprintf("%s: command_id %q unavailable: %s", scopeLabel, cmdID, execRes.Reason), false
+	}
+	if execRes.Status == "timeout" {
+		return entry, fmt.Sprintf("%s: command_id %q timed out: %s", scopeLabel, cmdID, execRes.Reason), false
+	}
+	if execRes.Status != "executed" {
+		return entry, fmt.Sprintf("%s: command_id %q status=%s", scopeLabel, cmdID, execRes.Status), false
+	}
+	return entry, "", true
+}
+
 // VerifyEvidenceRefs performs deterministic read-only workspace span inspection and
-// trusted-command execution to ground finding claims in server-observed evidence (F-005).
+// claim-specific content/command validation to ground finding claims in server-observed
+// evidence (F-005, F-004). Only findings satisfying an explicit claim-specific check
+// earn ValidationConfirmed with ClaimVerified=true.
 func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -260,8 +393,28 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 		resolvedTargets = append(resolvedTargets, cid)
 	}
 
+	checksByFinding := make(map[string][]types.FindingValidationCheck)
+	for _, rawChk := range req.FindingChecks {
+		rawFID := strings.TrimSpace(rawChk.FindingID)
+		if rawFID == "" {
+			res.Warnings = append(res.Warnings, "finding check skipped: finding_id is empty")
+			continue
+		}
+		cid, err := ResolveFindingID(rawFID, res.UpdatedEnrichments)
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("finding check for %q skipped: %v", rawFID, err))
+			continue
+		}
+		if !seenTargets[cid] {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("finding check for %s skipped: finding not in target list", cid))
+			continue
+		}
+		chk := rawChk
+		chk.FindingID = cid
+		checksByFinding[cid] = append(checksByFinding[cid], chk)
+	}
+
 	outcomes := make(map[string]fileCheckOutcome, len(resolvedTargets))
-	nonRejectedTargets := make([]string, 0, len(resolvedTargets))
 	for _, cid := range resolvedTargets {
 		enr := res.UpdatedEnrichments[cid]
 		outcome, warn := verifyFindingFileSpan(ctx, req.Sandbox, cid, enr.Lineage.ClaimLocation, req.SnapshotSHA, createdBy, now)
@@ -269,6 +422,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 			res.Warnings = append(res.Warnings, warn)
 		}
 		if outcome.evidence != nil {
+			outcome.evidenceIdx = len(res.NewEvidence)
 			res.NewEvidence = append(res.NewEvidence, *outcome.evidence)
 			enr.EvidenceRefs = appendUniqueString(enr.EvidenceRefs, outcome.evidence.ID)
 		}
@@ -277,14 +431,9 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 		}
 		res.UpdatedEnrichments[cid] = enr
 		outcomes[cid] = outcome
-		if !outcome.rejected {
-			nonRejectedTargets = append(nonRejectedTargets, cid)
-		}
 	}
 
-	anyCmdExecuted := false
-	anyCmdErroredOrTimedOut := false
-	var cmdEvidenceIDs []string
+	cmdCache := make(map[string]cachedCommandExec)
 	seenCmds := map[string]bool{}
 	for _, rawCmdID := range req.CommandIDs {
 		cmdID := strings.TrimSpace(rawCmdID)
@@ -293,97 +442,187 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 		}
 		seenCmds[cmdID] = true
 
-		cmd, ok := req.TrustedCommands[cmdID]
-		if !ok || len(cmd.Cmd) == 0 {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("command_id %q is untrusted or unknown; execution skipped", cmdID))
-			continue
+		cached, warn, _ := getOrRunTrustedVerifyCommand(ctx, req, cmdID, cmdCache, "global verify_command")
+		if warn != "" {
+			res.Warnings = append(res.Warnings, warn)
 		}
-		if req.Sandbox == nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("command_id %q skipped: sandbox is nil", cmdID))
-			anyCmdErroredOrTimedOut = true
+		if cached.err != nil || (cached.execRes.Status != "executed" && cached.execRes.Status != "timeout") {
 			continue
 		}
 
-		execRes, err := runTrustedVerifyCommand(ctx, req.Sandbox, cmdID, cmd)
-		if err != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("command_id %q failed: %v", cmdID, err))
-			anyCmdErroredOrTimedOut = true
-			continue
-		}
-		if execRes.Status == "unavailable" {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("command_id %q unavailable: %s", cmdID, execRes.Reason))
-			anyCmdErroredOrTimedOut = true
-			continue
-		}
-
-		exitCode := execRes.ExitCode
-		cmdSlice := slices.Clone(execRes.Command)
-		if len(cmdSlice) == 0 {
-			cmdSlice = slices.Clone(cmd.Cmd)
-		}
+		exitCode := cached.execRes.ExitCode
 		summary := fmt.Sprintf("command %s executed (exit_code=%d)", cmdID, exitCode)
-		if execRes.Status == "timeout" {
-			anyCmdErroredOrTimedOut = true
-			res.Warnings = append(res.Warnings, fmt.Sprintf("command_id %q timed out: %s", cmdID, execRes.Reason))
-			if execRes.Reason != "" {
-				summary = execRes.Reason
-			}
-		} else {
-			anyCmdExecuted = true
+		if cached.execRes.Status == "timeout" && cached.execRes.Reason != "" {
+			summary = cached.execRes.Reason
 		}
-
 		ev := types.EvidenceReference{
 			ID:             NewEvidenceID(),
 			Kind:           types.EvidenceVerifyCommand,
-			FindingIDs:     slices.Clone(nonRejectedTargets),
+			FindingIDs:     nil,
 			CommandID:      cmdID,
-			Command:        cmdSlice,
+			Command:        slices.Clone(cached.cmdSlice),
 			ExitCode:       &exitCode,
-			OutputDigest:   types.SHA256Hex([]byte(execRes.Output)),
+			OutputDigest:   types.SHA256Hex([]byte(cached.execRes.Output)),
 			SnapshotSHA:    req.SnapshotSHA,
 			Summary:        summary,
 			ServerObserved: true,
+			ClaimVerified:  false,
 			CreatedBy:      createdBy,
 			CreatedAt:      now,
 		}
 		res.NewEvidence = append(res.NewEvidence, ev)
-		cmdEvidenceIDs = append(cmdEvidenceIDs, ev.ID)
 	}
 
 	for _, cid := range resolvedTargets {
 		enr := res.UpdatedEnrichments[cid]
 		outcome := outcomes[cid]
 
-		switch {
-		case outcome.rejected:
+		if outcome.rejected {
 			enr.ValidationState = types.ValidationRejected
 			enr.ValidationReason = outcome.reason
-		case outcome.verified:
-			enr.EvidenceRefs = appendUniqueString(enr.EvidenceRefs, cmdEvidenceIDs...)
-			if anyCmdErroredOrTimedOut {
-				enr.ValidationState = types.ValidationPartiallyConfirmed
-				enr.ValidationReason = "cited workspace span verified; verification command unavailable or timed out"
-			} else {
-				enr.ValidationState = types.ValidationConfirmed
-				if anyCmdExecuted {
-					enr.ValidationReason = "server-observed file span and verification command confirmed"
+			enr.ValidationSnapshotSHA = req.SnapshotSHA
+			enr.ValidationUpdatedAt = now
+			res.UpdatedEnrichments[cid] = enr
+			continue
+		}
+
+		checks := checksByFinding[cid]
+		confirmed := false
+		var confirmReasons []string
+
+		for _, chk := range checks {
+			hasContentCheck := chk.ExpectedSubstring != "" || chk.ForbiddenSubstring != ""
+			cmdID := strings.TrimSpace(chk.CommandID)
+			hasCmdCheck := cmdID != ""
+
+			if !hasContentCheck && !hasCmdCheck {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("finding check for %s lacks content predicate or command_id", cid))
+				continue
+			}
+			if hasCmdCheck && chk.ExpectedExitCode == nil && !chk.ExpectNonZeroExit && chk.ExpectedOutput == "" {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("finding check for %s command %q lacks expected outcome", cid, cmdID))
+				continue
+			}
+
+			contentOK := true
+			var contentDetails []string
+			if hasContentCheck {
+				if !outcome.verified || outcome.isBinary {
+					contentOK = false
+				} else if chk.ForbiddenSubstring != "" && outcome.hasRedactedLines {
+					contentOK = false
+					res.Warnings = append(res.Warnings, fmt.Sprintf("finding check for %s: cannot prove forbidden_substring absence on redacted file span", cid))
 				} else {
-					enr.ValidationReason = "server-observed file span confirmed"
+					if chk.ExpectedSubstring != "" {
+						if !strings.Contains(outcome.visibleText, chk.ExpectedSubstring) {
+							contentOK = false
+						} else {
+							contentDetails = append(contentDetails, fmt.Sprintf("matched %q", truncateCheckPreview(chk.ExpectedSubstring)))
+						}
+					}
+					if contentOK && chk.ForbiddenSubstring != "" {
+						if strings.Contains(outcome.visibleText, chk.ForbiddenSubstring) {
+							contentOK = false
+						} else {
+							contentDetails = append(contentDetails, fmt.Sprintf("absent %q", truncateCheckPreview(chk.ForbiddenSubstring)))
+						}
+					}
 				}
 			}
-		default:
-			enr.EvidenceRefs = appendUniqueString(enr.EvidenceRefs, cmdEvidenceIDs...)
-			switch {
-			case anyCmdExecuted && !anyCmdErroredOrTimedOut:
-				enr.ValidationState = types.ValidationConfirmed
-				enr.ValidationReason = "server-observed verification command confirmed"
-			case len(cmdEvidenceIDs) > 0:
-				enr.ValidationState = types.ValidationPartiallyConfirmed
-				enr.ValidationReason = "verification command timed out without verified workspace file span"
-			default:
-				enr.ValidationState = types.ValidationUnknown
-				enr.ValidationReason = "no server-observed workspace file span or verification command evidence"
+
+			if !contentOK {
+				continue
 			}
+
+			cmdOK := true
+			var cmdCached cachedCommandExec
+			var cmdDetails []string
+			if hasCmdCheck {
+				cached, warn, execOK := getOrRunTrustedVerifyCommand(ctx, req, cmdID, cmdCache, fmt.Sprintf("finding check for %s", cid))
+				if warn != "" {
+					res.Warnings = append(res.Warnings, warn)
+				}
+				if !execOK {
+					cmdOK = false
+				} else {
+					cmdCached = cached
+					if chk.ExpectedExitCode != nil {
+						if cached.execRes.ExitCode != *chk.ExpectedExitCode {
+							cmdOK = false
+						} else {
+							cmdDetails = append(cmdDetails, fmt.Sprintf("exit_code=%d", cached.execRes.ExitCode))
+						}
+					}
+					if cmdOK && chk.ExpectNonZeroExit {
+						if cached.execRes.ExitCode == 0 {
+							cmdOK = false
+						} else {
+							cmdDetails = append(cmdDetails, fmt.Sprintf("nonzero_exit=%d", cached.execRes.ExitCode))
+						}
+					}
+					if cmdOK && chk.ExpectedOutput != "" {
+						if !strings.Contains(cached.execRes.Output, chk.ExpectedOutput) {
+							cmdOK = false
+						} else {
+							cmdDetails = append(cmdDetails, fmt.Sprintf("output matched %q", truncateCheckPreview(chk.ExpectedOutput)))
+						}
+					}
+				}
+			}
+
+			if !cmdOK {
+				continue
+			}
+
+			if hasContentCheck && outcome.evidenceIdx >= 0 {
+				contentSummary := strings.Join(contentDetails, "; ")
+				res.NewEvidence[outcome.evidenceIdx].ClaimVerified = true
+				res.NewEvidence[outcome.evidenceIdx].CheckSummary = contentSummary
+				confirmReasons = append(confirmReasons, fmt.Sprintf("file span predicate (%s)", contentSummary))
+			}
+			if hasCmdCheck {
+				exitCode := cmdCached.execRes.ExitCode
+				cmdSummary := fmt.Sprintf("command %s (%s)", cmdID, strings.Join(cmdDetails, ", "))
+				cmdEv := types.EvidenceReference{
+					ID:             NewEvidenceID(),
+					Kind:           types.EvidenceVerifyCommand,
+					FindingIDs:     []string{cid},
+					CommandID:      cmdID,
+					Command:        slices.Clone(cmdCached.cmdSlice),
+					ExitCode:       &exitCode,
+					OutputDigest:   types.SHA256Hex([]byte(cmdCached.execRes.Output)),
+					SnapshotSHA:    req.SnapshotSHA,
+					Summary:        fmt.Sprintf("finding-bound command %s executed (exit_code=%d)", cmdID, exitCode),
+					ServerObserved: true,
+					ClaimVerified:  true,
+					CheckSummary:   cmdSummary,
+					CreatedBy:      createdBy,
+					CreatedAt:      now,
+				}
+				res.NewEvidence = append(res.NewEvidence, cmdEv)
+				enr.EvidenceRefs = appendUniqueString(enr.EvidenceRefs, cmdEv.ID)
+				confirmReasons = append(confirmReasons, cmdSummary)
+			}
+			confirmed = true
+			break
+		}
+
+		switch {
+		case confirmed:
+			enr.ValidationState = types.ValidationConfirmed
+			enr.ValidationReason = "claim-specific verification confirmed: " + strings.Join(confirmReasons, " and ")
+		case outcome.verified && len(checks) > 0:
+			enr.ValidationState = types.ValidationPartiallyConfirmed
+			enr.ValidationReason = "cited workspace file span verified, but claim-specific check did not pass"
+		case outcome.verified:
+			enr.ValidationState = types.ValidationPartiallyConfirmed
+			enr.ValidationReason = "server-observed file span verified; claim-specific proof not yet verified"
+		case len(checks) > 0:
+			enr.ValidationState = types.ValidationUnknown
+			enr.ValidationReason = "claim-specific verification check did not pass without verified file span"
+		default:
+			enr.ValidationState = types.ValidationUnknown
+			enr.ValidationReason = "no server-observed claim-specific evidence"
 		}
 
 		enr.ValidationSnapshotSHA = req.SnapshotSHA

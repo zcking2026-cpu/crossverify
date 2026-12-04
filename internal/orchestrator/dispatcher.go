@@ -144,6 +144,7 @@ type roundMetaSnapshot struct {
 	maxRounds           int
 	substantiveRound    int
 	costBudgetUSD       float64
+	baselineID          string
 	reviewersSnap       map[string]*persistence.ReviewerState
 	cachedLatestResults map[string]*types.RoundResult
 }
@@ -174,6 +175,7 @@ func snapshotRoundMeta(sess *persistence.Session, aliasesToRun []string) roundMe
 		maxRounds:           sess.MaxRounds,
 		substantiveRound:    sess.SubstantiveRound,
 		costBudgetUSD:       sess.Request.CostBudgetUSD,
+		baselineID:          sess.Request.BaselineID,
 		reviewersSnap:       reviewersSnap,
 		cachedLatestResults: cachedLatestResults,
 	}
@@ -211,7 +213,7 @@ func (d *roundDispatcher) LaunchRound(
 
 	var collabState *persistence.CollabState
 	var collabLoadErr error
-	if d.collabStore != nil && (meta.totalRounds > 0 || meta.costBudgetUSD > 0) {
+	if d.collabStore != nil && (meta.totalRounds > 0 || meta.costBudgetUSD > 0 || opts.operationBudgetUSD > 0 || strings.TrimSpace(meta.baselineID) != "") {
 		cs, err := d.collabStore.Load(meta.auditID)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -222,14 +224,9 @@ func (d *roundDispatcher) LaunchRound(
 		}
 	}
 
-	var priorCostSnap *types.CostLedgerSnapshot
-	if collabState != nil && (collabState.CostLedger.BudgetUSD > 0 || len(collabState.CostLedger.Entries) > 0 || collabState.CostLedger.SpentUSD > 0 || collabState.CostLedger.ReservedUSD > 0 || collabState.CostLedger.UncertainUSD > 0 || collabState.CostLedger.BoundViolated) {
-		snapCopy := collabState.CostLedger
-		priorCostSnap = &snapCopy
-	}
 	var collabExists atomic.Bool
-	collabExists.Store(collabState != nil)
-	costLedger := engine.NewCostLedger(meta.costBudgetUSD, priorCostSnap)
+	collabExists.Store(collabState != nil || sanitizePositiveBudget(opts.operationBudgetUSD) > 0 || sanitizePositiveBudget(meta.costBudgetUSD) > 0)
+	costLedger := newAuditCostLedger(d.collabStore, meta.auditID, opts.operationBudgetUSD, meta.costBudgetUSD, collabState != nil)
 	egressPolicy := config.ResolveProjectEgressPolicy(d.cfg, sb.Root())
 	nextRound := meta.totalRounds + 1
 
@@ -547,22 +544,6 @@ func (d *roundDispatcher) LaunchRound(
 			}(i, in)
 		}
 		wg.Wait()
-
-		if d.collabStore != nil && collabLoadErr == nil {
-			costSnap := costLedger.Snapshot()
-			if costSnap.BudgetUSD > 0 || len(costSnap.Entries) > 0 || costSnap.SpentUSD > 0 || costSnap.ReservedUSD > 0 || costSnap.UncertainUSD > 0 || costSnap.BoundViolated || priorCostSnap != nil {
-				if saveCostErr := d.collabStore.SaveCostLedger(meta.auditID, costSnap); saveCostErr != nil {
-					for i := range results {
-						if len(results[i].outcome.Warnings) > 0 || results[i].err == nil {
-							results[i].outcome.Warnings = appendUniqueWarnings(results[i].outcome.Warnings, fmt.Sprintf("failed to persist cost ledger: %v", saveCostErr))
-							break
-						}
-					}
-				} else {
-					collabExists.Store(true)
-				}
-			}
-		}
 
 		roundTel := buildRoundTelemetry(roundStart, results)
 

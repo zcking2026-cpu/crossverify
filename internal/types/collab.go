@@ -120,6 +120,7 @@ type CostEntry struct {
 	ReservationID string    `json:"reservation_id"`
 	AuditID       string    `json:"audit_id,omitempty"`
 	AttemptID     string    `json:"attempt_id,omitempty"`
+	OwnerPID      int       `json:"owner_pid,omitempty"`
 	ReviewerAlias string    `json:"reviewer_alias,omitempty"`
 	Provider      string    `json:"provider"`
 	Model         string    `json:"model"`

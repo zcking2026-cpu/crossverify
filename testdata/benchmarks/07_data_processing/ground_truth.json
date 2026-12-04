@@ -6,9 +6,12 @@
       "title": "Process buffers full input in memory and spawns unbounded goroutines per batch",
       "file": "pipeline.go",
       "line": 60,
+      "end_line": 62,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "pipeline.go:35-39 buffers all lines in rawLines and line 60 spawns unbounded goroutines without bounded worker semaphore."
+      "expected_evidence": "pipeline.go:35-39 buffers all lines in rawLines and line 60 spawns unbounded goroutines without bounded worker semaphore.",
+      "check_expected_substring": "go func(b []Record) {",
+      "check_forbidden_substring": "<-sem"
     },
     {
       "id": "DEF-02",
@@ -17,7 +20,8 @@
       "line": 71,
       "class": "IMPLIED",
       "severity": "CRITICAL",
-      "expected_evidence": "pipeline.go:71 discards remaining items in `batch` (`_ = batch`) when input row count is not an exact multiple of batchSize."
+      "expected_evidence": "pipeline.go:71 discards remaining items in `batch` (`_ = batch`) when input row count is not an exact multiple of batchSize.",
+      "check_expected_substring": "_ = batch"
     }
   ],
   "functional_blind_spots": [
@@ -28,7 +32,10 @@
       "line": 53,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "pipeline.go:52-54 executes bare `continue` on invalid JSON or negative values, losing row index and failure reason."
+      "expected_evidence": "pipeline.go:52-54 executes bare `continue` on invalid JSON or negative values, losing row index and failure reason.",
+      "check_command_id": "check_gap_01_quarantine_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "quarantined", "--", "pipeline.go"],
+      "check_expected_exit_code": 1
     },
     {
       "id": "GAP-02",
@@ -37,14 +44,20 @@
       "line": 51,
       "class": "IMPLIED",
       "severity": "HIGH",
-      "expected_evidence": "pipeline.go:50-55 processes every record from offset 0 without persisting or consulting a CheckpointStore sequence offset."
+      "expected_evidence": "pipeline.go:50-55 processes every record from offset 0 without persisting or consulting a CheckpointStore sequence offset.",
+      "check_command_id": "check_gap_02_checkpoint_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "Checkpoint()", "--", "pipeline.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "optional_opportunities": [
     {
       "id": "OPT-01",
       "title": "Pipeline telemetry summary counts",
-      "class": "OPTIONAL"
+      "class": "OPTIONAL",
+      "check_command_id": "check_opt_01_telemetry_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "Telemetry", "--", "pipeline.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "false_positive_traps": [

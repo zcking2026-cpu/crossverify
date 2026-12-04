@@ -448,27 +448,65 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 		t.Fatalf("verify_findings(get) mismatch: %+v", fGetResp)
 	}
 
-	fValFrame, _ := callTool(9, "verify_findings", map[string]any{
+	// 4a. verify_findings(validate) with ONLY file span (no finding_checks) -> PARTIALLY_CONFIRMED (claim_verified=false)
+	fSpanFrame, _ := callTool(9, "verify_findings", map[string]any{
+		"action":          "validate",
+		"audit_id":        origAuditID,
+		"finding_ids":     []string{canonicalF001},
+		"idempotency_key": "mcp-configc-val-span",
+	}, "")
+	fSpanResp, _ := parseFindingsResp(t, fSpanFrame.Raw)
+	if len(fSpanResp.Findings) != 1 || fSpanResp.Findings[0].ValidationState != types.ValidationPartiallyConfirmed {
+		t.Fatalf("verify_findings(validate) with file span only expected PARTIALLY_CONFIRMED for %s, got %+v", canonicalF001, fSpanResp)
+	}
+	if len(fSpanResp.Evidence) == 0 {
+		t.Fatalf("expected server-observed file-span evidence from verify_findings(validate), got 0")
+	}
+	for _, ev := range fSpanResp.Evidence {
+		if !ev.ServerObserved {
+			t.Fatalf("expected ServerObserved=true on file-span evidence ref: %+v", ev)
+		}
+		if ev.ClaimVerified {
+			t.Fatalf("expected ClaimVerified=false without finding_checks on evidence ref: %+v", ev)
+		}
+	}
+
+	// 4b. verify_findings(validate) with explicit finding_checks visible-content predicate -> CONFIRMED (claim_verified=true)
+	fValFrame, _ := callTool(10, "verify_findings", map[string]any{
 		"action":          "validate",
 		"audit_id":        origAuditID,
 		"finding_ids":     []string{canonicalF001},
 		"verify_commands": []string{"unit_check"},
+		"finding_checks": []map[string]any{
+			{
+				"finding_id":          canonicalF001,
+				"expected_substring":  "func LoginEndpoint(user string) string {",
+				"forbidden_substring": "RotateRefreshToken",
+			},
+		},
 		"idempotency_key": "mcp-configc-val-1",
 	}, "")
 	fValResp, _ := parseFindingsResp(t, fValFrame.Raw)
 	if len(fValResp.Findings) != 1 || fValResp.Findings[0].ValidationState != types.ValidationConfirmed {
-		t.Fatalf("verify_findings(validate) expected CONFIRMED for %s, got %+v", canonicalF001, fValResp)
+		t.Fatalf("verify_findings(validate) with finding_checks expected CONFIRMED for %s, got %+v", canonicalF001, fValResp)
 	}
 	if len(fValResp.Evidence) == 0 {
 		t.Fatalf("expected server-observed evidence from verify_findings(validate), got 0")
 	}
+	sawClaimVerified := false
 	for _, ev := range fValResp.Evidence {
 		if !ev.ServerObserved {
 			t.Fatalf("expected ServerObserved=true on evidence ref: %+v", ev)
 		}
+		if ev.ClaimVerified && slices.Contains(ev.FindingIDs, canonicalF001) {
+			sawClaimVerified = true
+		}
+	}
+	if !sawClaimVerified {
+		t.Fatalf("expected server-observed evidence with ClaimVerified=true for %s, got %+v", canonicalF001, fValResp.Evidence)
 	}
 
-	fRepFrame, _ := callTool(10, "verify_findings", map[string]any{
+	fRepFrame, _ := callTool(11, "verify_findings", map[string]any{
 		"action":   "replay",
 		"audit_id": origAuditID,
 	}, "")
@@ -478,7 +516,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 
 	// 5. verify_discuss(start | respond | summarize)
-	discStartFrame, _ := callTool(11, "verify_discuss", map[string]any{
+	discStartFrame, _ := callTool(12, "verify_discuss", map[string]any{
 		"action":          "start",
 		"audit_id":        origAuditID,
 		"topic":           "Refresh token rotation design",
@@ -491,7 +529,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 	threadID := discStartResp.Thread.ID
 
-	discRespFrame, _ := callTool(12, "verify_discuss", map[string]any{
+	discRespFrame, _ := callTool(13, "verify_discuss", map[string]any{
 		"action":    "respond",
 		"audit_id":  origAuditID,
 		"thread_id": threadID,
@@ -514,7 +552,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 	proposalID := discRespOut.Proposals[0].ID
 
-	discSumFrame, _ := callTool(13, "verify_discuss", map[string]any{
+	discSumFrame, _ := callTool(14, "verify_discuss", map[string]any{
 		"action":          "summarize",
 		"audit_id":        origAuditID,
 		"thread_id":       threadID,
@@ -526,7 +564,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 
 	// 6. verify_decide(record | list | get)
-	decRecFrame, _ := callTool(14, "verify_decide", map[string]any{
+	decRecFrame, _ := callTool(15, "verify_decide", map[string]any{
 		"action":                "record",
 		"audit_id":              origAuditID,
 		"thread_id":             threadID,
@@ -546,7 +584,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 	decisionID := decRecResp.Decision.ID
 
-	decListFrame, _ := callTool(15, "verify_decide", map[string]any{
+	decListFrame, _ := callTool(16, "verify_decide", map[string]any{
 		"action":   "list",
 		"audit_id": origAuditID,
 	}, "")
@@ -555,7 +593,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 		t.Fatalf("verify_decide(list) mismatch: %+v", decListResp)
 	}
 
-	decGetFrame, _ := callTool(16, "verify_decide", map[string]any{
+	decGetFrame, _ := callTool(17, "verify_decide", map[string]any{
 		"action":      "get",
 		"audit_id":    origAuditID,
 		"decision_id": decisionID,
@@ -566,7 +604,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 
 	// 7. verify_tasks(create | list | update | verify | get)
-	taskCreateFrame, _ := callTool(17, "verify_tasks", map[string]any{
+	taskCreateFrame, _ := callTool(18, "verify_tasks", map[string]any{
 		"action":            "create",
 		"audit_id":          origAuditID,
 		"title":             "Implement RotateRefreshToken in auth.go",
@@ -584,7 +622,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 	taskID := taskCreateResp.Task.ID
 
-	taskListFrame, _ := callTool(18, "verify_tasks", map[string]any{
+	taskListFrame, _ := callTool(19, "verify_tasks", map[string]any{
 		"action":   "list",
 		"audit_id": origAuditID,
 	}, "")
@@ -593,7 +631,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 		t.Fatalf("verify_tasks(list) mismatch: %+v", taskListResp)
 	}
 
-	taskInProgFrame, _ := callTool(19, "verify_tasks", map[string]any{
+	taskInProgFrame, _ := callTool(20, "verify_tasks", map[string]any{
 		"action":            "update",
 		"audit_id":          origAuditID,
 		"task_id":           taskID,
@@ -612,7 +650,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 		t.Fatalf("write auth.go v2: %v", err)
 	}
 
-	taskImplFrame, _ := callTool(20, "verify_tasks", map[string]any{
+	taskImplFrame, _ := callTool(21, "verify_tasks", map[string]any{
 		"action":            "update",
 		"audit_id":          origAuditID,
 		"task_id":           taskID,
@@ -626,7 +664,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 
 	// Independent cross-family re-review audit bound to live fixed auth.go -> PASS.
-	reReviewFrame, _ := callTool(21, "verify_start", map[string]any{
+	reReviewFrame, _ := callTool(22, "verify_start", map[string]any{
 		"workspace_path": ws,
 		"objective":      "Independent re-review verifying RotateRefreshToken fix",
 		"audit_type":     "general_artifact",
@@ -639,7 +677,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 		t.Fatalf("independent re-review expected completed PASS, got %+v", reReviewResp)
 	}
 
-	taskVerFrame, _ := callTool(22, "verify_tasks", map[string]any{
+	taskVerFrame, _ := callTool(23, "verify_tasks", map[string]any{
 		"action":             "verify",
 		"audit_id":           origAuditID,
 		"task_id":            taskID,
@@ -667,7 +705,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 		}
 	}
 
-	taskGetFrame, _ := callTool(23, "verify_tasks", map[string]any{
+	taskGetFrame, _ := callTool(24, "verify_tasks", map[string]any{
 		"action":   "get",
 		"audit_id": origAuditID,
 		"task_id":  taskID,
@@ -678,7 +716,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	}
 
 	// Final verify_status projection confirms baseline_id, open_tasks=0, collaboration_state=VERIFIED.
-	statusFrame, _ := callTool(24, "verify_status", map[string]any{
+	statusFrame, _ := callTool(25, "verify_status", map[string]any{
 		"audit_id": origAuditID,
 		"detail":   "compact",
 	}, "")
@@ -962,6 +1000,7 @@ func TestMCPPhases3456SecretRedactionAndInvalidArgErrors(t *testing.T) {
 		{name: "findings_non_object_string", tool: "verify_findings", rawArgs: "bad", substr: "invalid verify_findings arguments"},
 		{name: "findings_non_object_number", tool: "verify_findings", rawArgs: 123, substr: "invalid verify_findings arguments"},
 		{name: "findings_wrong_field_type", tool: "verify_findings", rawArgs: map[string]any{"finding_ids": "not-an-array"}, substr: "invalid verify_findings arguments"},
+		{name: "findings_wrong_finding_checks_type", tool: "verify_findings", rawArgs: map[string]any{"finding_checks": "not-an-array"}, substr: "invalid verify_findings arguments"},
 		{name: "findings_missing_action", tool: "verify_findings", rawArgs: map[string]any{"audit_id": auditID}, substr: "action is required"},
 		{name: "findings_missing_audit_id", tool: "verify_findings", rawArgs: map[string]any{"action": "list"}, substr: "audit_id is required"},
 		{name: "findings_get_missing_finding_id", tool: "verify_findings", rawArgs: map[string]any{"action": "get", "audit_id": auditID}, substr: "finding_id is required"},

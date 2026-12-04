@@ -137,6 +137,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		seams.getCancelWaitTimeout,
 		seams.fireOnCancelBeforeReload,
 	)
+	recovery.setCollabStore(collabStore)
 	dispatcher := newRoundDispatcher(
 		cfg,
 		store,

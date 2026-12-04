@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"crossverify/internal/config"
@@ -99,8 +100,8 @@ func (p *MagpieProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (Bill
 		if req.Pricing == nil {
 			return BillableUpperBound{}, ErrUnknownModelPricing
 		}
-		if p.billingOverheadMultiplier < 1.0 && !p.supportsPreflightCount {
-			return BillableUpperBound{}, fmt.Errorf("%w: provider %q requires billing_overhead_multiplier >= 1.0 or supports_preflight_count=true", ErrUnboundedGatewayBilling, p.name)
+		if math.IsNaN(p.billingOverheadMultiplier) || math.IsInf(p.billingOverheadMultiplier, 0) || p.billingOverheadMultiplier < 1.0 {
+			return BillableUpperBound{}, fmt.Errorf("%w: provider %q requires finite billing_overhead_multiplier >= 1.0", ErrUnboundedGatewayBilling, p.name)
 		}
 	}
 	raw, dialect, maxOut, maxReason, err := p.buildWireBody(req)
@@ -112,13 +113,10 @@ func (p *MagpieProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (Bill
 		pricing = *req.Pricing
 	}
 	effMult := p.billingOverheadMultiplier
-	if effMult < 1.0 {
+	if math.IsNaN(effMult) || math.IsInf(effMult, 0) || effMult < 1.0 {
 		effMult = 1.0
 	}
 	src := fmt.Sprintf("magpie:%s:wire_bytes", dialect)
-	if p.supportsPreflightCount {
-		src += "+preflight"
-	}
 	maxCost := ComputeMaxCostUSD(len(raw), maxOut, maxReason, pricing, effMult, p.billingMaxInputOverheadTokens)
 	return BillableUpperBound{
 		MaxInputTokens:     len(raw),

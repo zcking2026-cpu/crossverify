@@ -22,9 +22,10 @@ import (
 )
 
 type findingsInFlight struct {
-	done chan struct{}
-	resp *transport.FindingsResponse
-	err  error
+	fingerprint string
+	done        chan struct{}
+	resp        *transport.FindingsResponse
+	err         error
 }
 
 type findingsCoordinator struct {
@@ -206,22 +207,33 @@ func (fc *findingsCoordinator) loadAndLazyIngest(auditID string, sess *persisten
 	}, nil
 }
 
-func (fc *findingsCoordinator) acquireInFlight(scopeKey string) (*findingsInFlight, bool) {
+func (fc *findingsCoordinator) acquireInFlight(scopeKey, fingerprint string) (*findingsInFlight, bool, error) {
 	if scopeKey == "" {
-		return nil, true
+		return nil, true, nil
 	}
 	fc.mu.Lock()
 	if cur, exists := fc.inFlight[scopeKey]; exists {
+		if cur.fingerprint != fingerprint {
+			fc.mu.Unlock()
+			displayKey := scopeKey
+			if idx := strings.LastIndexByte(displayKey, '\x00'); idx >= 0 {
+				displayKey = displayKey[idx+1:]
+			}
+			return nil, false, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q already in flight with different parameters", session.ErrIdempotencyConflict, displayKey)
+		}
 		fc.mu.Unlock()
-		return cur, false
+		return cur, false, nil
 	}
-	entry := &findingsInFlight{done: make(chan struct{})}
+	entry := &findingsInFlight{
+		fingerprint: fingerprint,
+		done:        make(chan struct{}),
+	}
 	if fc.inFlight == nil {
 		fc.inFlight = map[string]*findingsInFlight{}
 	}
 	fc.inFlight[scopeKey] = entry
 	fc.mu.Unlock()
-	return entry, true
+	return entry, true, nil
 }
 
 func (fc *findingsCoordinator) releaseInFlight(scopeKey string, entry *findingsInFlight, resp *transport.FindingsResponse, err error) {
@@ -258,7 +270,10 @@ func (fc *findingsCoordinator) validateFindings(
 		idempFP = computeFindingsRequestFingerprint(req)
 		inFlightKey = auditID + "\x00" + opKey
 
-		entry, owner := fc.acquireInFlight(inFlightKey)
+		entry, owner, cerr := fc.acquireInFlight(inFlightKey, idempFP)
+		if cerr != nil {
+			return nil, cerr
+		}
 		if !owner {
 			select {
 			case <-entry.done:
@@ -403,6 +418,7 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		Enrichments:     claimedCS.Enrichments,
 		TrustedCommands: trustedCmds,
 		CommandIDs:      req.VerifyCommands,
+		FindingChecks:   slices.Clone(req.FindingChecks),
 		CreatedBy:       "internal-verifier",
 		Now:             time.Now().UTC(),
 	})
@@ -665,6 +681,24 @@ func (fc *findingsCoordinator) resolveProfileIdentityForReviewer(
 	return modelAlias, provider, canonicalModelID, family
 }
 
+func normalizeFindingValidationChecks(in []types.FindingValidationCheck) []types.FindingValidationCheck {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]types.FindingValidationCheck, len(in))
+	for i, chk := range in {
+		cp := chk
+		cp.FindingID = strings.TrimSpace(chk.FindingID)
+		cp.CommandID = strings.TrimSpace(chk.CommandID)
+		if chk.ExpectedExitCode != nil {
+			v := *chk.ExpectedExitCode
+			cp.ExpectedExitCode = &v
+		}
+		out[i] = cp
+	}
+	return out
+}
+
 func computeFindingsRequestFingerprint(req transport.FindingsRequest) string {
 	canonical := transport.FindingsRequest{
 		Action:           strings.ToLower(strings.TrimSpace(req.Action)),
@@ -676,6 +710,7 @@ func computeFindingsRequestFingerprint(req transport.FindingsRequest) string {
 		RequirementClass: strings.ToUpper(strings.TrimSpace(req.RequirementClass)),
 		ValidationState:  strings.ToUpper(strings.TrimSpace(req.ValidationState)),
 		VerifyCommands:   emptyToNil(req.VerifyCommands),
+		FindingChecks:    normalizeFindingValidationChecks(req.FindingChecks),
 		// Detail and IdempotencyKey excluded.
 	}
 	raw, _ := json.Marshal(canonical)

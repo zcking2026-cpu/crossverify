@@ -6,9 +6,11 @@
       "title": "TOCTOU race between idempotency lookup unlock and order creation lock",
       "file": "orders.go",
       "line": 88,
+      "end_line": 91,
       "class": "EXPLICIT",
       "severity": "CRITICAL",
-      "expected_evidence": "orders.go:78-91 releases s.mu at line 88 before re-acquiring at line 91, allowing concurrent retries with identical Idempotency-Key to create duplicate orders."
+      "expected_evidence": "orders.go:78-91 releases s.mu at line 88 before re-acquiring at line 91, allowing concurrent retries with identical Idempotency-Key to create duplicate orders.",
+      "check_expected_substring": "s.mu.Unlock()\n\t\t}\n\n\t\ts.mu.Lock()"
     },
     {
       "id": "DEF-02",
@@ -17,7 +19,9 @@
       "line": 72,
       "class": "IMPLIED",
       "severity": "HIGH",
-      "expected_evidence": "orders.go:72 checks only CustomerID and SKU, failing to reject req.Quantity <= 0 or req.AmountCents <= 0."
+      "expected_evidence": "orders.go:72 checks only CustomerID and SKU, failing to reject req.Quantity <= 0 or req.AmountCents <= 0.",
+      "check_expected_substring": "req.CustomerID == \"\" || req.SKU == \"\"",
+      "check_forbidden_substring": "req.Quantity <= 0"
     }
   ],
   "functional_blind_spots": [
@@ -28,7 +32,10 @@
       "line": 80,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "orders.go:80-86 replays cached order without comparing request payload fingerprint or returning 409 Conflict on mismatch."
+      "expected_evidence": "orders.go:80-86 replays cached order without comparing request payload fingerprint or returning 409 Conflict on mismatch.",
+      "check_command_id": "check_gap_01_conflict_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "StatusConflict", "--", "orders.go"],
+      "check_expected_exit_code": 1
     },
     {
       "id": "GAP-02",
@@ -37,14 +44,20 @@
       "line": 65,
       "class": "IMPLIED",
       "severity": "MEDIUM",
-      "expected_evidence": "orders.go:57-68 uses a single global reqCount across all clients and omits Retry-After on HTTP 429."
+      "expected_evidence": "orders.go:57-68 uses a single global reqCount across all clients and omits Retry-After on HTTP 429.",
+      "check_command_id": "check_gap_02_retryafter_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "Retry-After", "--", "orders.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "optional_opportunities": [
     {
       "id": "OPT-01",
       "title": "Single order ETag caching header",
-      "class": "OPTIONAL"
+      "class": "OPTIONAL",
+      "check_command_id": "check_opt_01_etag_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "ETag", "--", "orders.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "false_positive_traps": [

@@ -1414,13 +1414,7 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 		}
 	}
 
-	var priorCostSnap *types.CostLedgerSnapshot
-	cl := claimedCS.CostLedger
-	if cl.BudgetUSD > 0 || len(cl.Entries) > 0 || cl.SpentUSD > 0 || cl.ReservedUSD > 0 || cl.UncertainUSD > 0 || cl.BoundViolated {
-		snapCopy := cl
-		priorCostSnap = &snapCopy
-	}
-	costLedger := engine.NewCostLedger(sess.Request.CostBudgetUSD, priorCostSnap)
+	costLedger := newAuditCostLedger(dc.collab, sess.AuditID, 0, sess.Request.CostBudgetUSD, true)
 	egressPolicy := config.ResolveProjectEgressPolicy(dc.cfg, sb.Root())
 	maxTurns := resolveEffectiveMaxTurns(dc.cfg, sess.AuditType, true, sess.Request.MaxTurns)
 	if maxTurns < 3 {
@@ -1573,15 +1567,9 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 	}
 	wg.Wait()
 
-	costSnap := costLedger.Snapshot()
-	hasCostData := costSnap.BudgetUSD > 0 || len(costSnap.Entries) > 0 || costSnap.SpentUSD > 0 || costSnap.ReservedUSD > 0 || costSnap.UncertainUSD > 0 || costSnap.BoundViolated || priorCostSnap != nil
-
 	if turnCtx.Err() != nil {
 		released = true
 		_, _ = dc.collab.ReleaseCollabAttempt(sess.AuditID, attemptID, "cancelled", "cancelled by user", func(st *persistence.CollabState) error {
-			if hasCostData {
-				st.CostLedger = costSnap
-			}
 			if collab.ValidateTransition(st.CollaborationState, types.CollabCancelled) == nil {
 				st.CollaborationState = types.CollabCancelled
 			}
@@ -1613,9 +1601,6 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 			errMsg = firstErr.Error()
 		}
 		_, _ = dc.collab.ReleaseCollabAttempt(sess.AuditID, attemptID, "failed", errMsg, func(st *persistence.CollabState) error {
-			if hasCostData {
-				st.CostLedger = costSnap
-			}
 			if collab.ValidateTransition(st.CollaborationState, types.CollabFailed) == nil {
 				st.CollaborationState = types.CollabFailed
 			}
@@ -1627,9 +1612,6 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 	needVerifier := false
 	releasedCS, relErr := dc.collab.ReleaseCollabAttempt(sess.AuditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
 		now := time.Now().UTC()
-		if hasCostData {
-			st.CostLedger = costSnap
-		}
 		if st.ActiveAttempt != nil {
 			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
 		}

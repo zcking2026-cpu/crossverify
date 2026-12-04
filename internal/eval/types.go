@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"strings"
 	"time"
 
 	"crossverify/internal/types"
@@ -13,14 +14,32 @@ const EvaluationModeDeterministicCIReplay = "deterministic_ci_replay"
 // GroundTruthItem captures a single independently authored benchmark expectation
 // (known defect, functional blind spot, optional opportunity, or false-positive trap).
 type GroundTruthItem struct {
-	ID               string                 `json:"id"`
-	Title            string                 `json:"title"`
-	File             string                 `json:"file,omitempty"`
-	Line             int                    `json:"line,omitempty"`
-	Class            types.RequirementClass `json:"class,omitempty"` // EXPLICIT | IMPLIED | OPTIONAL
-	Severity         types.Severity         `json:"severity,omitempty"`
-	ExpectedEvidence string                 `json:"expected_evidence,omitempty"`
-	WhyNotABug       string                 `json:"why_not_a_bug,omitempty"`
+	ID                      string                 `json:"id"`
+	Title                   string                 `json:"title"`
+	File                    string                 `json:"file,omitempty"`
+	Line                    int                    `json:"line,omitempty"`
+	EndLine                 int                    `json:"end_line,omitempty"`
+	Class                   types.RequirementClass `json:"class,omitempty"` // EXPLICIT | IMPLIED | OPTIONAL
+	Severity                types.Severity         `json:"severity,omitempty"`
+	ExpectedEvidence        string                 `json:"expected_evidence,omitempty"`
+	WhyNotABug              string                 `json:"why_not_a_bug,omitempty"`
+	CheckExpectedSubstring  string                 `json:"check_expected_substring,omitempty"`
+	CheckForbiddenSubstring string                 `json:"check_forbidden_substring,omitempty"`
+	CheckCommandID          string                 `json:"check_command_id,omitempty"`
+	CheckCommandArgs        []string               `json:"check_command_args,omitempty"`
+	CheckExpectedExitCode   *int                   `json:"check_expected_exit_code,omitempty"`
+	CheckExpectNonZeroExit  bool                   `json:"check_expect_nonzero_exit,omitempty"`
+	CheckExpectedOutput     string                 `json:"check_expected_output,omitempty"`
+}
+
+// HasExplicitValidationCheck reports whether the ground-truth item declares at least
+// one claim-specific content predicate or finding-bound command expectation.
+func (it GroundTruthItem) HasExplicitValidationCheck() bool {
+	hasContent := it.CheckExpectedSubstring != "" || it.CheckForbiddenSubstring != ""
+	hasCmd := strings.TrimSpace(it.CheckCommandID) != "" &&
+		len(it.CheckCommandArgs) > 0 &&
+		(it.CheckExpectedExitCode != nil || it.CheckExpectNonZeroExit || it.CheckExpectedOutput != "")
+	return hasContent || hasCmd
 }
 
 // GroundTruth holds the independent evaluation oracle for one archetype fixture.

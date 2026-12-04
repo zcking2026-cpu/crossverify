@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1442,5 +1443,562 @@ func TestCollabStorePhases3To6DeepCloneIsolation(t *testing.T) {
 	emptyClone := cloneCollabState(emptySrc)
 	if !reflect.DeepEqual(emptyClone, emptySrc) {
 		t.Fatalf("empty slice preservation mismatch:\n got:  %+v\n want: %+v", emptyClone, emptySrc)
+	}
+}
+
+func TestCollabStoreBudgetCeilingAndOperationCaps(t *testing.T) {
+	sessionsDir := t.TempDir()
+	cs := NewCollabStore(sessionsDir)
+	t0 := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
+	cs.now = func() time.Time { return t0 }
+
+	const auditID = "aud_budget_caps"
+
+	// Non-positive and non-finite EnsureBudgetCeiling must be no-ops without creating collab dir.
+	for _, bad := range []float64{0, -1.5, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if err := cs.EnsureBudgetCeiling(auditID, bad); err != nil {
+			t.Fatalf("EnsureBudgetCeiling(%v) unexpected err: %v", bad, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "collab")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("no-op EnsureBudgetCeiling must not create collab dir, stat err=%v", err)
+	}
+
+	// Initialize positive ceiling.
+	if err := cs.EnsureBudgetCeiling(auditID, 10.0); err != nil {
+		t.Fatalf("EnsureBudgetCeiling(10.0): %v", err)
+	}
+	st1, err := cs.Load(auditID)
+	if err != nil {
+		t.Fatalf("Load after EnsureBudgetCeiling: %v", err)
+	}
+	if st1.CostLedger.BudgetUSD != 10.0 || st1.Revision != 1 {
+		t.Fatalf("unexpected initial ceiling: budget=%v rev=%d", st1.CostLedger.BudgetUSD, st1.Revision)
+	}
+
+	// Higher or lower EnsureBudgetCeiling must neither raise nor lower stored positive ceiling (no-op).
+	if err := cs.EnsureBudgetCeiling(auditID, 25.0); err != nil {
+		t.Fatalf("EnsureBudgetCeiling(25.0): %v", err)
+	}
+	if err := cs.EnsureBudgetCeiling(auditID, 4.0); err != nil {
+		t.Fatalf("EnsureBudgetCeiling(4.0): %v", err)
+	}
+	st2, err := cs.Load(auditID)
+	if err != nil {
+		t.Fatalf("Load after subsequent EnsureBudgetCeiling: %v", err)
+	}
+	if st2.CostLedger.BudgetUSD != 10.0 || st2.Revision != 1 {
+		t.Fatalf("EnsureBudgetCeiling modified existing ceiling or rev: budget=%v rev=%d", st2.CostLedger.BudgetUSD, st2.Revision)
+	}
+
+	// Validation errors on ReserveBudget.
+	for _, bad := range []float64{-0.01, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, _, err := cs.ReserveBudget(auditID, 0, types.CostEntry{Provider: "openai", Model: "gpt-5", ReservedUSD: bad}); err == nil {
+			t.Fatalf("ReserveBudget(ReservedUSD=%v) expected error", bad)
+		}
+	}
+	for _, badOp := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, _, err := cs.ReserveBudget(auditID, badOp, types.CostEntry{Provider: "openai", Model: "gpt-5", ReservedUSD: 1.0}); err == nil {
+			t.Fatalf("ReserveBudget(operationBudgetUSD=%v) expected error", badOp)
+		}
+	}
+
+	// Reserve 6.0 USD with a HIGHER operation cap (50.0): stored ceiling must stay 10.0.
+	res1, snap1, err := cs.ReserveBudget(auditID, 50.0, types.CostEntry{
+		Provider:    "openai",
+		Model:       "gpt-5",
+		ReservedUSD: 6.0,
+	})
+	if err != nil {
+		t.Fatalf("ReserveBudget #1: %v", err)
+	}
+	if !strings.HasPrefix(res1.ReservationID, "res_") || len(res1.ReservationID) != 16 {
+		t.Fatalf("generated ReservationID = %q, want res_<12hex>", res1.ReservationID)
+	}
+	if res1.AuditID != auditID || res1.OwnerPID != os.Getpid() || res1.Status != "reserved" || !res1.RecordedAt.Equal(t0) {
+		t.Fatalf("unexpected reserved entry #1: %+v", res1)
+	}
+	if snap1.BudgetUSD != 10.0 || snap1.ReservedUSD != 6.0 {
+		t.Fatalf("unexpected snap1: %+v", snap1)
+	}
+
+	// Higher operation cap (50.0) cannot bypass stored ceiling (10.0): 6.0 + 5.0 = 11.0 > 10.0.
+	if _, _, err := cs.ReserveBudget(auditID, 50.0, types.CostEntry{
+		Provider:    "openai",
+		Model:       "gpt-5",
+		ReservedUSD: 5.0,
+	}); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("ReserveBudget exceeding stored ceiling with higher op cap err = %v, want ErrBudgetExceeded", err)
+	}
+
+	// Lower operation cap (7.0) restricts this operation (6.0 + 2.0 = 8.0 > 7.0) WITHOUT lowering stored ceiling (10.0).
+	if _, _, err := cs.ReserveBudget(auditID, 7.0, types.CostEntry{
+		Provider:    "openai",
+		Model:       "gpt-5",
+		ReservedUSD: 2.0,
+	}); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("ReserveBudget exceeding lower op cap err = %v, want ErrBudgetExceeded", err)
+	}
+
+	// Subsequent operation without lower cap still sees full stored ceiling (10.0): 6.0 + 3.5 = 9.5 <= 10.0.
+	// Also verify colliding explicit ReservationID is replaced with a unique generated ID.
+	res2, snap2, err := cs.ReserveBudget(auditID, 0, types.CostEntry{
+		ReservationID: res1.ReservationID,
+		Provider:      "anthropic",
+		Model:         "claude",
+		ReservedUSD:   3.5,
+	})
+	if err != nil {
+		t.Fatalf("ReserveBudget #2: %v", err)
+	}
+	if res2.ReservationID == res1.ReservationID || !strings.HasPrefix(res2.ReservationID, "res_") {
+		t.Fatalf("colliding ReservationID not regenerated uniquely: got=%q existing=%q", res2.ReservationID, res1.ReservationID)
+	}
+	if snap2.BudgetUSD != 10.0 || math.Abs(snap2.ReservedUSD-9.5) > 1e-9 {
+		t.Fatalf("unexpected snap2: %+v", snap2)
+	}
+
+	// When stored ceiling is initially 0, ReserveBudget initializes it from operationBudgetUSD.
+	const unseededAudit = "aud_unseeded_budget"
+	_, snapUnseeded, err := cs.ReserveBudget(unseededAudit, 4.25, types.CostEntry{
+		Provider:    "openai",
+		Model:       "gpt-5",
+		ReservedUSD: 1.25,
+	})
+	if err != nil {
+		t.Fatalf("ReserveBudget unseeded: %v", err)
+	}
+	if snapUnseeded.BudgetUSD != 4.25 || snapUnseeded.ReservedUSD != 1.25 {
+		t.Fatalf("unexpected unseeded snap: %+v", snapUnseeded)
+	}
+	if got := cs.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
+	}
+}
+
+func TestCollabStoreConcurrentReserveBudgetContention(t *testing.T) {
+	cs := NewCollabStore(t.TempDir())
+	const auditID = "aud_budget_race"
+	const ceiling = 1.0
+	const perReserve = 0.15 // max 6 reservations = 0.90 <= 1.00; 7th = 1.05 > 1.00
+	const workers = 20
+
+	if err := cs.EnsureBudgetCeiling(auditID, ceiling); err != nil {
+		t.Fatalf("EnsureBudgetCeiling: %v", err)
+	}
+
+	start := make(chan struct{})
+	type reserveOutcome struct {
+		entry types.CostEntry
+		err   error
+	}
+	results := make(chan reserveOutcome, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			ent, _, err := cs.ReserveBudget(auditID, ceiling, types.CostEntry{
+				ReviewerAlias: fmt.Sprintf("rev_%02d", id),
+				Provider:      "openai",
+				Model:         "gpt-5",
+				ReservedUSD:   perReserve,
+			})
+			results <- reserveOutcome{entry: ent, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var okCount, exceededCount int
+	seenIDs := map[string]struct{}{}
+	for res := range results {
+		switch {
+		case res.err == nil:
+			okCount++
+			if _, dup := seenIDs[res.entry.ReservationID]; dup {
+				t.Fatalf("duplicate ReservationID %q under concurrent ReserveBudget", res.entry.ReservationID)
+			}
+			seenIDs[res.entry.ReservationID] = struct{}{}
+		case errors.Is(res.err, ErrBudgetExceeded):
+			exceededCount++
+		default:
+			t.Fatalf("unexpected concurrent ReserveBudget error: %v", res.err)
+		}
+	}
+	if okCount != 6 || exceededCount != workers-6 {
+		t.Fatalf("concurrent ReserveBudget: ok=%d exceeded=%d, want 6 and %d", okCount, exceededCount, workers-6)
+	}
+
+	snap, err := cs.LoadCostLedger(auditID)
+	if err != nil {
+		t.Fatalf("LoadCostLedger: %v", err)
+	}
+	if len(snap.Entries) != 6 {
+		t.Fatalf("len(Entries) = %d, want 6", len(snap.Entries))
+	}
+	if snap.ReservedUSD > ceiling+1e-12 || math.Abs(snap.ReservedUSD-0.90) > 1e-9 {
+		t.Fatalf("ReservedUSD = %v, want 0.90 (never > ceiling %v)", snap.ReservedUSD, ceiling)
+	}
+	if got := cs.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
+	}
+}
+
+func TestCollabStoreSettleMarkUncertainAndReleaseBudget(t *testing.T) {
+	sessionsDir := t.TempDir()
+	cs := NewCollabStore(sessionsDir)
+	const auditID = "aud_budget_lifecycle"
+
+	// Absent LoadCostLedger, SettleBudget, MarkBudgetUncertain, ReleaseBudget must not create orphan dir.
+	emptySnap, err := cs.LoadCostLedger(auditID)
+	if err != nil || emptySnap.BudgetUSD != 0 || len(emptySnap.Entries) != 0 {
+		t.Fatalf("LoadCostLedger(absent) = (%+v, %v), want zero nil", emptySnap, err)
+	}
+	if _, _, err := cs.SettleBudget(auditID, "res_missing", 0.5, true, false); !errors.Is(err, ErrBudgetReservationNotFound) {
+		t.Fatalf("SettleBudget(absent) err = %v, want ErrBudgetReservationNotFound", err)
+	}
+	if snap, err := cs.MarkBudgetUncertain(auditID, "res_missing"); err != nil || snap.UncertainUSD != 0 {
+		t.Fatalf("MarkBudgetUncertain(absent) = (%+v, %v), want zero nil", snap, err)
+	}
+	if snap, err := cs.ReleaseBudget(auditID, "res_missing"); err != nil || snap.ReservedUSD != 0 {
+		t.Fatalf("ReleaseBudget(absent) = (%+v, %v), want zero nil", snap, err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "collab")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("absent budget calls must not create collab dir, stat err=%v", err)
+	}
+
+	// Uncapped audit with enforceBound=false allows settling above reserved without bound violation.
+	rUncapped, _, err := cs.ReserveBudget(auditID, 0, types.CostEntry{
+		Provider:    "openai",
+		Model:       "gpt-5",
+		ReservedUSD: 0.30,
+	})
+	if err != nil {
+		t.Fatalf("ReserveBudget uncapped: %v", err)
+	}
+	snapSettled, violated, err := cs.SettleBudget(auditID, rUncapped.ReservationID, 0.45, true, false)
+	if err != nil || violated {
+		t.Fatalf("SettleBudget(enforceBound=false) = (%+v, %v, %v), want violated=false err=nil", snapSettled, violated, err)
+	}
+	if snapSettled.BoundViolated || snapSettled.ReservedUSD != 0 || math.Abs(snapSettled.SpentUSD-0.45) > 1e-9 {
+		t.Fatalf("unexpected uncapped settled snap: %+v", snapSettled)
+	}
+	// Settling already-settled reservation fails closed; Mark/Release are idempotent no-ops.
+	if _, _, err := cs.SettleBudget(auditID, rUncapped.ReservationID, 0.1, true, false); err == nil {
+		t.Fatalf("double SettleBudget expected error")
+	}
+	if snapNoop, err := cs.MarkBudgetUncertain(auditID, rUncapped.ReservationID); err != nil || snapNoop.UncertainUSD != 0 {
+		t.Fatalf("MarkBudgetUncertain on settled = (%+v, %v)", snapNoop, err)
+	}
+	if snapNoop, err := cs.ReleaseBudget(auditID, rUncapped.ReservationID); err != nil || snapNoop.SpentUSD != 0.45 {
+		t.Fatalf("ReleaseBudget on settled = (%+v, %v)", snapNoop, err)
+	}
+
+	// ReleaseBudget frees reserved headroom cleanly and is idempotent.
+	rRel, _, err := cs.ReserveBudget(auditID, 0, types.CostEntry{Provider: "openai", Model: "gpt-5", ReservedUSD: 1.10})
+	if err != nil {
+		t.Fatalf("ReserveBudget for release: %v", err)
+	}
+	snapRel, err := cs.ReleaseBudget(auditID, rRel.ReservationID)
+	if err != nil || snapRel.ReservedUSD != 0 || snapRel.Entries[1].Status != "released" {
+		t.Fatalf("ReleaseBudget = (%+v, %v)", snapRel, err)
+	}
+	if snapRel2, err := cs.ReleaseBudget(auditID, rRel.ReservationID); err != nil || snapRel2.ReservedUSD != 0 {
+		t.Fatalf("idempotent ReleaseBudget = (%+v, %v)", snapRel2, err)
+	}
+
+	// MarkBudgetUncertain transitions reserved -> uncertain cleanly and is idempotent.
+	rUnc, _, err := cs.ReserveBudget(auditID, 0, types.CostEntry{Provider: "anthropic", Model: "claude", ReservedUSD: 0.75})
+	if err != nil {
+		t.Fatalf("ReserveBudget for uncertain: %v", err)
+	}
+	snapUnc, err := cs.MarkBudgetUncertain(auditID, rUnc.ReservationID)
+	if err != nil || snapUnc.ReservedUSD != 0 || math.Abs(snapUnc.UncertainUSD-0.75) > 1e-9 || snapUnc.Entries[2].UncertainUSD != 0.75 {
+		t.Fatalf("MarkBudgetUncertain = (%+v, %v)", snapUnc, err)
+	}
+	if snapUnc2, err := cs.MarkBudgetUncertain(auditID, rUnc.ReservationID); err != nil || math.Abs(snapUnc2.UncertainUSD-0.75) > 1e-9 {
+		t.Fatalf("idempotent MarkBudgetUncertain = (%+v, %v)", snapUnc2, err)
+	}
+
+	// Bound violation on SettleBudget durably persists BoundViolated=true and blocks subsequent ReserveBudget.
+	if err := cs.EnsureBudgetCeiling(auditID, 10.0); err != nil {
+		t.Fatalf("EnsureBudgetCeiling: %v", err)
+	}
+	rBound, _, err := cs.ReserveBudget(auditID, 10.0, types.CostEntry{Provider: "openai", Model: "gpt-5", ReservedUSD: 1.0})
+	if err != nil {
+		t.Fatalf("ReserveBudget for bound test: %v", err)
+	}
+	snapViolated, violated, err := cs.SettleBudget(auditID, rBound.ReservationID, 1.50, true, false)
+	if err != nil || !violated {
+		t.Fatalf("SettleBudget bound violation = (%+v, %v, %v), want violated=true err=nil", snapViolated, violated, err)
+	}
+	if !snapViolated.BoundViolated || snapViolated.BoundViolationReason == "" || snapViolated.Entries[3].Status != "bound_violated" || !snapViolated.Entries[3].BoundViolated {
+		t.Fatalf("bound violation metadata missing: %+v", snapViolated)
+	}
+	// Reload from disk to verify durable persistence.
+	reloaded, err := cs.LoadCostLedger(auditID)
+	if err != nil || !reloaded.BoundViolated || reloaded.Entries[3].Status != "bound_violated" {
+		t.Fatalf("reloaded BoundViolated mismatch: %+v err=%v", reloaded, err)
+	}
+	// Subsequent ReserveBudget must fail closed with ErrBudgetBoundViolated.
+	if _, _, err := cs.ReserveBudget(auditID, 10.0, types.CostEntry{Provider: "openai", Model: "gpt-5", ReservedUSD: 0.10}); !errors.Is(err, ErrBudgetBoundViolated) {
+		t.Fatalf("ReserveBudget after bound violation err = %v, want ErrBudgetBoundViolated", err)
+	}
+	// Also verify enforceBound=true triggers bound violation even when BudgetUSD == 0.
+	const uncappedEnforced = "aud_budget_enforce_uncapped"
+	rEnf, _, err := cs.ReserveBudget(uncappedEnforced, 0, types.CostEntry{Provider: "openai", Model: "gpt-5", ReservedUSD: 0.50})
+	if err != nil {
+		t.Fatalf("ReserveBudget uncapped enforced: %v", err)
+	}
+	snapEnf, violated, err := cs.SettleBudget(uncappedEnforced, rEnf.ReservationID, 0.75, true, true)
+	if err != nil || !violated || !snapEnf.BoundViolated {
+		t.Fatalf("SettleBudget(enforceBound=true, BudgetUSD=0) = (%+v, %v, %v)", snapEnf, violated, err)
+	}
+	if _, _, err := cs.ReserveBudget(uncappedEnforced, 0, types.CostEntry{Provider: "openai", Model: "gpt-5", ReservedUSD: 0.10}); !errors.Is(err, ErrBudgetBoundViolated) {
+		t.Fatalf("ReserveBudget after uncapped enforceBound violation err = %v, want ErrBudgetBoundViolated", err)
+	}
+	if got := cs.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
+	}
+}
+
+func TestCollabStoreRecoverInterruptedBudgetAndAttemptIntegration(t *testing.T) {
+	sessionsDir := t.TempDir()
+	cs := NewCollabStore(sessionsDir)
+	t0 := time.Date(2026, 12, 4, 19, 0, 0, 0, time.UTC)
+	cs.now = func() time.Time { return t0 }
+
+	const livePID = 4242
+	const deadPID = 9999
+	aliveSet := map[int]bool{livePID: true}
+	cs.pidAlive = func(pid int) bool { return aliveSet[pid] }
+	cs.currentPID = func() int { return livePID }
+
+	// 1. Absent audit RecoverInterruptedBudget returns (nil, false, os.ErrNotExist) without creating dir/lock.
+	if st, changed, err := cs.RecoverInterruptedBudget("aud_budget_missing", false, ""); !errors.Is(err, os.ErrNotExist) || st != nil || changed {
+		t.Fatalf("RecoverInterruptedBudget(absent) = (%+v, %v, %v), want (nil, false, os.ErrNotExist)", st, changed, err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "collab")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RecoverInterruptedBudget(absent) created collab dir, stat err=%v", err)
+	}
+
+	// 2. Core reviewer rounds with ActiveAttempt == nil: live-PID vs dead-PID vs zero-PID reservations.
+	const auditCore = "aud_recover_core"
+	if err := cs.EnsureBudgetCeiling(auditCore, 10.0); err != nil {
+		t.Fatalf("EnsureBudgetCeiling: %v", err)
+	}
+	resLive, _, err := cs.ReserveBudget(auditCore, 10.0, types.CostEntry{
+		AttemptID:   "att_live_core",
+		OwnerPID:    livePID,
+		Provider:    "openai",
+		Model:       "gpt-5",
+		ReservedUSD: 2.0,
+	})
+	if err != nil {
+		t.Fatalf("ReserveBudget live: %v", err)
+	}
+	resDead, _, err := cs.ReserveBudget(auditCore, 10.0, types.CostEntry{
+		AttemptID:   "att_dead_core",
+		OwnerPID:    deadPID,
+		Provider:    "anthropic",
+		Model:       "claude",
+		ReservedUSD: 1.5,
+	})
+	if err != nil {
+		t.Fatalf("ReserveBudget dead: %v", err)
+	}
+	// Inject a legacy/zero OwnerPID reservation directly to verify OwnerPID <= 0 is also recovered.
+	_, err = cs.UpdateTx(auditCore, func(st *persistence.CollabState) error {
+		st.CostLedger.ReservedUSD += 0.5
+		st.CostLedger.Entries = append(st.CostLedger.Entries, types.CostEntry{
+			ReservationID: "res_zero_pid",
+			AuditID:       auditCore,
+			AttemptID:     "att_zero_core",
+			OwnerPID:      0,
+			Provider:      "google",
+			Model:         "gemini",
+			ReservedUSD:   0.5,
+			Status:        "reserved",
+			RecordedAt:    t0,
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("inject zero PID reservation: %v", err)
+	}
+
+	// FinalizeInterruptedCollab with ActiveAttempt == nil must recover dead/zero PID reservations
+	// while keeping live-PID reservation intact and leaving CollaborationState unchanged.
+	stFinCore, changed, err := cs.FinalizeInterruptedCollab(auditCore, false)
+	if err != nil || !changed || stFinCore == nil {
+		t.Fatalf("FinalizeInterruptedCollab(nil active, dead budget) = (%+v, %v, %v), want changed=true", stFinCore, changed, err)
+	}
+	if stFinCore.CollaborationState != "" {
+		t.Fatalf("CollaborationState unexpectedly mutated when ActiveAttempt==nil: %q", stFinCore.CollaborationState)
+	}
+	if math.Abs(stFinCore.CostLedger.ReservedUSD-2.0) > 1e-9 || math.Abs(stFinCore.CostLedger.UncertainUSD-2.0) > 1e-9 {
+		t.Fatalf("unexpected ledger totals after dead recovery: %+v", stFinCore.CostLedger)
+	}
+	if stFinCore.CostLedger.Entries[0].Status != "reserved" ||
+		stFinCore.CostLedger.Entries[1].Status != "uncertain" || stFinCore.CostLedger.Entries[1].UncertainUSD != 1.5 ||
+		stFinCore.CostLedger.Entries[2].Status != "uncertain" || stFinCore.CostLedger.Entries[2].UncertainUSD != 0.5 {
+		t.Fatalf("unexpected entry statuses after FinalizeInterruptedCollab: %+v", stFinCore.CostLedger.Entries)
+	}
+
+	// Repeating RecoverInterruptedBudget with no matching dead/target reservations must be a clean no-op (no rev bump).
+	revBefore := stFinCore.Revision
+	stNoop, changed, err := cs.RecoverInterruptedBudget(auditCore, false, "att_unrelated")
+	if err != nil || changed || stNoop.Revision != revBefore {
+		t.Fatalf("RecoverInterruptedBudget no-op = (rev=%d, changed=%v, err=%v), want rev=%d changed=false",
+			stNoop.Revision, changed, err, revBefore)
+	}
+
+	// Live-PID reservation must still settle cleanly!
+	settledLive, violated, err := cs.SettleBudget(auditCore, resLive.ReservationID, 1.25, true, true)
+	if err != nil || violated || settledLive.ReservedUSD != 0 || math.Abs(settledLive.SpentUSD-1.25) > 1e-9 {
+		t.Fatalf("SettleBudget live after dead recovery = (%+v, %v, %v)", settledLive, violated, err)
+	}
+	_ = resDead
+
+	// Verify targetAttemptID and force=true on RecoverInterruptedBudget.
+	resTarget, _, err := cs.ReserveBudget(auditCore, 10.0, types.CostEntry{
+		AttemptID:   "att_target_match",
+		OwnerPID:    livePID,
+		Provider:    "openai",
+		Model:       "gpt-5",
+		ReservedUSD: 0.8,
+	})
+	if err != nil {
+		t.Fatalf("ReserveBudget target: %v", err)
+	}
+	resKeep, _, err := cs.ReserveBudget(auditCore, 10.0, types.CostEntry{
+		AttemptID:   "att_keep_live",
+		OwnerPID:    livePID,
+		Provider:    "openai",
+		Model:       "gpt-5",
+		ReservedUSD: 0.6,
+	})
+	if err != nil {
+		t.Fatalf("ReserveBudget keep: %v", err)
+	}
+	stTarget, changed, err := cs.RecoverInterruptedBudget(auditCore, false, "att_target_match")
+	if err != nil || !changed {
+		t.Fatalf("RecoverInterruptedBudget(target) = (%+v, %v, %v)", stTarget, changed, err)
+	}
+	for _, e := range stTarget.CostLedger.Entries {
+		if e.ReservationID == resTarget.ReservationID && e.Status != "uncertain" {
+			t.Fatalf("target attempt reservation was not recovered: %+v", e)
+		}
+		if e.ReservationID == resKeep.ReservationID && e.Status != "reserved" {
+			t.Fatalf("unrelated live reservation was wrongly recovered: %+v", e)
+		}
+	}
+	stForce, changed, err := cs.RecoverInterruptedBudget(auditCore, true, "")
+	if err != nil || !changed || stForce.CostLedger.ReservedUSD != 0 {
+		t.Fatalf("RecoverInterruptedBudget(force=true) = (%+v, %v, %v)", stForce, changed, err)
+	}
+
+	// 3. FinalizeInterruptedCollab with dead ActiveAttempt recovers matching attempt reservation
+	// in the SAME atomic transaction while preserving unrelated live-PID reservation.
+	const auditCollab = "aud_recover_collab"
+	_, err = cs.UpdateTx(auditCollab, func(st *persistence.CollabState) error {
+		st.CollaborationState = types.CollabDiscussionActive
+		st.ActiveAttempt = &types.CollabActiveAttempt{
+			AttemptID: "att_collab_dead",
+			OwnerPID:  deadPID,
+			Kind:      types.CollabAttemptDiscuss,
+			StartedAt: t0,
+		}
+		st.CostLedger = types.CostLedgerSnapshot{
+			BudgetUSD:   10.0,
+			ReservedUSD: 3.0,
+			Entries: []types.CostEntry{
+				{
+					ReservationID: "res_match_attempt",
+					AuditID:       auditCollab,
+					AttemptID:     "att_collab_dead",
+					OwnerPID:      livePID, // matched via AttemptID even if PID differs
+					Provider:      "openai",
+					Model:         "gpt-5",
+					ReservedUSD:   1.2,
+					Status:        "reserved",
+					RecordedAt:    t0,
+				},
+				{
+					ReservationID: "res_other_live",
+					AuditID:       auditCollab,
+					AttemptID:     "att_other_live",
+					OwnerPID:      livePID,
+					Provider:      "anthropic",
+					Model:         "claude",
+					ReservedUSD:   1.8,
+					Status:        "reserved",
+					RecordedAt:    t0,
+				},
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed auditCollab: %v", err)
+	}
+	finCollab, changed, err := cs.FinalizeInterruptedCollab(auditCollab, false)
+	if err != nil || !changed || finCollab.Revision != 2 || finCollab.ActiveAttempt != nil || finCollab.CollaborationState != types.CollabFailed {
+		t.Fatalf("FinalizeInterruptedCollab atomic mismatch: st=%+v changed=%v err=%v", finCollab, changed, err)
+	}
+	if math.Abs(finCollab.CostLedger.ReservedUSD-1.8) > 1e-9 || math.Abs(finCollab.CostLedger.UncertainUSD-1.2) > 1e-9 {
+		t.Fatalf("unexpected ledger after FinalizeInterruptedCollab: %+v", finCollab.CostLedger)
+	}
+	if finCollab.CostLedger.Entries[0].Status != "uncertain" || finCollab.CostLedger.Entries[1].Status != "reserved" {
+		t.Fatalf("unexpected entries after FinalizeInterruptedCollab: %+v", finCollab.CostLedger.Entries)
+	}
+
+	// 4. ClaimCollabAttempt finalizing a dead prior ActiveAttempt inline ALSO recovers its reservations atomically.
+	const auditClaim = "aud_claim_recover_budget"
+	_, err = cs.UpdateTx(auditClaim, func(st *persistence.CollabState) error {
+		st.CollaborationState = types.CollabVerificationRunning
+		st.ActiveAttempt = &types.CollabActiveAttempt{
+			AttemptID: "att_prior_dead",
+			OwnerPID:  deadPID,
+			Kind:      types.CollabAttemptValidate,
+			StartedAt: t0,
+		}
+		st.CostLedger = types.CostLedgerSnapshot{
+			BudgetUSD:   10.0,
+			ReservedUSD: 2.5,
+			Entries: []types.CostEntry{
+				{
+					ReservationID: "res_prior_dead",
+					AuditID:       auditClaim,
+					AttemptID:     "att_prior_dead",
+					OwnerPID:      deadPID,
+					Provider:      "openai",
+					Model:         "gpt-5",
+					ReservedUSD:   2.5,
+					Status:        "reserved",
+					RecordedAt:    t0,
+				},
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed auditClaim: %v", err)
+	}
+	claimed, newAttemptID, err := cs.ClaimCollabAttempt(auditClaim, types.CollabAttemptDiscuss, "thr_1", "", types.CollabDiscussionActive)
+	if err != nil {
+		t.Fatalf("ClaimCollabAttempt inline recovery: %v", err)
+	}
+	if claimed.Revision != 2 || claimed.ActiveAttempt == nil || claimed.ActiveAttempt.AttemptID != newAttemptID {
+		t.Fatalf("unexpected ClaimCollabAttempt state: %+v", claimed)
+	}
+	if claimed.CostLedger.ReservedUSD != 0 || math.Abs(claimed.CostLedger.UncertainUSD-2.5) > 1e-9 || claimed.CostLedger.Entries[0].Status != "uncertain" {
+		t.Fatalf("ClaimCollabAttempt did not recover prior dead attempt budget atomically: %+v", claimed.CostLedger)
+	}
+	if got := cs.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
 	}
 }

@@ -577,44 +577,116 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		t.Fatalf("Findings(get canonical): resp=%+v err=%v", gotOne, err)
 	}
 
-	// 3. Validate findings -> records ServerObserved EvidenceReferences and deterministic ValidationState.
-	valResp, err := svc.Findings(context.Background(), transport.FindingsRequest{
+	// 3a. Span-only validation -> records ServerObserved EvidenceReferences and PARTIALLY_CONFIRMED (F-004).
+	valSpanResp, err := svc.Findings(context.Background(), transport.FindingsRequest{
 		Action:         "validate",
 		AuditID:        st.AuditID,
 		VerifyCommands: []string{"unit_ok"},
 		IdempotencyKey: "val-all-1",
 	})
 	if err != nil {
-		t.Fatalf("Findings(validate): %v", err)
+		t.Fatalf("Findings(validate span-only): %v", err)
 	}
-	if len(valResp.Evidence) == 0 || len(valResp.Findings) != 3 {
-		t.Fatalf("expected server-observed evidence & 3 validated findings, got ev=%d findings=%d", len(valResp.Evidence), len(valResp.Findings))
+	if len(valSpanResp.Evidence) == 0 || len(valSpanResp.Findings) != 3 {
+		t.Fatalf("expected server-observed evidence & 3 validated findings, got ev=%d findings=%d", len(valSpanResp.Evidence), len(valSpanResp.Findings))
+	}
+	spanStateByID := map[string]types.ValidationState{}
+	for _, f := range valSpanResp.Findings {
+		spanStateByID[f.FindingID] = f.ValidationState
+	}
+	if spanStateByID["fnd:r1:rA:F-001#1"] != types.ValidationPartiallyConfirmed {
+		t.Fatalf("F-004: expected span-only validation to mark fnd:r1:rA:F-001#1 PARTIALLY_CONFIRMED, got %q", spanStateByID["fnd:r1:rA:F-001#1"])
+	}
+	if spanStateByID["fnd:r1:rA:F-002#1"] != types.ValidationPartiallyConfirmed {
+		t.Fatalf("F-004: expected span-only validation to mark fnd:r1:rA:F-002#1 PARTIALLY_CONFIRMED, got %q", spanStateByID["fnd:r1:rA:F-002#1"])
+	}
+	if spanStateByID["fnd:r1:rB:F-001#1"] != types.ValidationRejected {
+		t.Fatalf("expected out-of-range b.go:999 to be marked REJECTED, got %q", spanStateByID["fnd:r1:rB:F-001#1"])
+	}
+	for _, ev := range valSpanResp.Evidence {
+		if !ev.ServerObserved {
+			t.Fatalf("expected ServerObserved=true on every validation evidence ref: %+v", ev)
+		}
+		if ev.ClaimVerified {
+			t.Fatalf("F-004: expected ClaimVerified=false on span-only evidence ref: %+v", ev)
+		}
+	}
+
+	// 3b. Claim-specific FindingChecks validation -> promotes fnd:r1:rA:F-001#1 to CONFIRMED with ClaimVerified=true.
+	valResp, err := svc.Findings(context.Background(), transport.FindingsRequest{
+		Action:         "validate",
+		AuditID:        st.AuditID,
+		VerifyCommands: []string{"unit_ok"},
+		FindingChecks: []types.FindingValidationCheck{
+			{
+				FindingID:         "fnd:r1:rA:F-001#1",
+				ExpectedSubstring: "x := 1",
+				CommandID:         "unit_ok",
+				ExpectedExitCode:  intPtr(0),
+			},
+		},
+		IdempotencyKey: "val-checks-1",
+	})
+	if err != nil {
+		t.Fatalf("Findings(validate with FindingChecks): %v", err)
 	}
 	stateByID := map[string]types.ValidationState{}
 	for _, f := range valResp.Findings {
 		stateByID[f.FindingID] = f.ValidationState
 	}
 	if stateByID["fnd:r1:rA:F-001#1"] != types.ValidationConfirmed {
-		t.Fatalf("expected valid span + passing command to mark fnd:r1:rA:F-001#1 CONFIRMED, got %q", stateByID["fnd:r1:rA:F-001#1"])
+		t.Fatalf("expected explicit FindingChecks to mark fnd:r1:rA:F-001#1 CONFIRMED, got %q", stateByID["fnd:r1:rA:F-001#1"])
+	}
+	if stateByID["fnd:r1:rA:F-002#1"] != types.ValidationPartiallyConfirmed {
+		t.Fatalf("expected fnd:r1:rA:F-002#1 without check to remain PARTIALLY_CONFIRMED, got %q", stateByID["fnd:r1:rA:F-002#1"])
 	}
 	if stateByID["fnd:r1:rB:F-001#1"] != types.ValidationRejected {
-		t.Fatalf("expected out-of-range b.go:999 to be marked REJECTED, got %q", stateByID["fnd:r1:rB:F-001#1"])
+		t.Fatalf("expected out-of-range b.go:999 to remain REJECTED, got %q", stateByID["fnd:r1:rB:F-001#1"])
 	}
+	var sawClaimVerified bool
 	for _, ev := range valResp.Evidence {
 		if !ev.ServerObserved {
 			t.Fatalf("expected ServerObserved=true on every validation evidence ref: %+v", ev)
 		}
+		if ev.ClaimVerified {
+			sawClaimVerified = true
+		}
+	}
+	if !sawClaimVerified {
+		t.Fatalf("expected ClaimVerified=true evidence ref after FindingChecks validation")
 	}
 
-	// Replay validate idempotency without duplicating evidence.
+	// Replay validate idempotency without duplicating evidence (FindingChecks included in fingerprint).
 	valReplay, err := svc.Findings(context.Background(), transport.FindingsRequest{
 		Action:         "validate",
 		AuditID:        st.AuditID,
 		VerifyCommands: []string{"unit_ok"},
-		IdempotencyKey: "val-all-1",
+		FindingChecks: []types.FindingValidationCheck{
+			{
+				FindingID:         "fnd:r1:rA:F-001#1",
+				ExpectedSubstring: "x := 1",
+				CommandID:         "unit_ok",
+				ExpectedExitCode:  intPtr(0),
+			},
+		},
+		IdempotencyKey: "val-checks-1",
 	})
 	if err != nil || !valReplay.Replayed {
 		t.Fatalf("expected Replayed=true on duplicate validate key, got %+v err=%v", valReplay, err)
+	}
+	if _, cerr := svc.Findings(context.Background(), transport.FindingsRequest{
+		Action:         "validate",
+		AuditID:        st.AuditID,
+		VerifyCommands: []string{"unit_ok"},
+		FindingChecks: []types.FindingValidationCheck{
+			{
+				FindingID:         "fnd:r1:rA:F-001#1",
+				ExpectedSubstring: "DIFFERENT",
+			},
+		},
+		IdempotencyKey: "val-checks-1",
+	}); !errors.Is(cerr, session.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict when FindingChecks differ for same key, got %v", cerr)
 	}
 
 	// 4. Audit Replay verification succeeds cleanly on untampered collab artifacts.

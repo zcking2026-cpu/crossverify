@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,6 +32,15 @@ var (
 	// ErrCollabAttemptMismatch is returned by ReleaseCollabAttempt when no active
 	// attempt exists or the active attempt_id does not match the caller's attempt_id (INV-7).
 	ErrCollabAttemptMismatch = errors.New("collaboration attempt ownership mismatch")
+	// ErrBudgetExceeded is returned by CollabStore.ReserveBudget when projected
+	// audit spend would exceed the effective budget ceiling.
+	ErrBudgetExceeded = errors.New("audit cost budget exceeded")
+	// ErrBudgetBoundViolated is returned when actual provider cost exceeds the
+	// reserved upper bound, locking the audit fail-closed against further spend.
+	ErrBudgetBoundViolated = errors.New("provider billing bound violated: actual cost exceeded reserved upper bound")
+	// ErrBudgetReservationNotFound is returned by CollabStore.SettleBudget when
+	// the target reservation_id does not exist.
+	ErrBudgetReservationNotFound = errors.New("cost reservation not found")
 
 	errCollabTxNoOp = errors.New("collab transaction no-op")
 )
@@ -618,22 +628,76 @@ func appendInterruptedAttempt(st *persistence.CollabState, now time.Time) {
 	st.ActiveAttempt = nil
 }
 
-// FinalizeInterruptedCollab recovers an orphaned in-flight collaboration attempt independently
-// of core Session.Status (F-005, INV-7). If collab/<auditID>.json does not exist, it returns
-// (nil, false, os.ErrNotExist) without creating any file or lock. If no active attempt exists
-// or its OwnerPID is still alive (and force is false), it returns (state, false, nil) without
-// bumping Revision or rewriting disk.
+func recoverDeadCostReservations(st *persistence.CollabState, isAlive func(int) bool, force bool, targetAttemptID string) bool {
+	if st == nil {
+		return false
+	}
+	if isAlive == nil {
+		isAlive = isProcessAlive
+	}
+	changed := false
+	for i := range st.CostLedger.Entries {
+		entry := &st.CostLedger.Entries[i]
+		if entry.Status != "reserved" {
+			continue
+		}
+		shouldRecover := force ||
+			(targetAttemptID != "" && entry.AttemptID == targetAttemptID) ||
+			entry.OwnerPID <= 0 ||
+			!isAlive(entry.OwnerPID)
+		if !shouldRecover {
+			continue
+		}
+		st.CostLedger.ReservedUSD -= entry.ReservedUSD
+		if st.CostLedger.ReservedUSD < 1e-12 {
+			st.CostLedger.ReservedUSD = 0
+		}
+		st.CostLedger.UncertainUSD += entry.ReservedUSD
+		entry.UncertainUSD = entry.ReservedUSD
+		entry.Status = "uncertain"
+		changed = true
+	}
+	return changed
+}
+
+// FinalizeInterruptedCollab recovers an orphaned in-flight collaboration attempt and/or
+// dead/interrupted cost reservations independently of core Session.Status (F-005, F-006, INV-7).
+// If collab/<auditID>.json does not exist, it returns (nil, false, os.ErrNotExist) without
+// creating any file or lock. If neither an interruptible active attempt nor any recoverable
+// cost reservation exists, it returns (state, false, nil) without bumping Revision or rewriting disk.
 func (c *CollabStore) FinalizeInterruptedCollab(auditID string, force bool) (*persistence.CollabState, bool, error) {
 	return c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
-		if st.ActiveAttempt == nil {
-			return errCollabTxNoOp
-		}
-		if !force && st.ActiveAttempt.OwnerPID > 0 && c.isAlive(st.ActiveAttempt.OwnerPID) {
-			return errCollabTxNoOp
-		}
 		now := c.nowUTC()
-		appendInterruptedAttempt(st, now)
-		st.CollaborationState = types.CollabFailed
+		changed := false
+		if st.ActiveAttempt != nil {
+			if force || st.ActiveAttempt.OwnerPID <= 0 || !c.isAlive(st.ActiveAttempt.OwnerPID) {
+				interruptedAttemptID := st.ActiveAttempt.AttemptID
+				appendInterruptedAttempt(st, now)
+				st.CollaborationState = types.CollabFailed
+				recoverDeadCostReservations(st, c.isAlive, force, interruptedAttemptID)
+				changed = true
+			} else if recoverDeadCostReservations(st, c.isAlive, false, "") {
+				changed = true
+			}
+		} else if recoverDeadCostReservations(st, c.isAlive, force, "") {
+			changed = true
+		}
+		if !changed {
+			return errCollabTxNoOp
+		}
+		return nil
+	})
+}
+
+// RecoverInterruptedBudget transitions orphaned "reserved" cost ledger entries for auditID
+// into "uncertain" inside a single atomic transaction without creating orphan collab files or
+// bumping Revision when nothing changes (F-006).
+func (c *CollabStore) RecoverInterruptedBudget(auditID string, force bool, attemptID string) (*persistence.CollabState, bool, error) {
+	attemptID = strings.TrimSpace(attemptID)
+	return c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
+		if !recoverDeadCostReservations(st, c.isAlive, force, attemptID) {
+			return errCollabTxNoOp
+		}
 		return nil
 	})
 }
@@ -675,7 +739,11 @@ func (c *CollabStore) ClaimCollabAttempt(
 				return fmt.Errorf("%w: audit %s attempt %s (kind=%s, pid=%d)",
 					ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind, st.ActiveAttempt.OwnerPID)
 			}
+			interruptedAttemptID := st.ActiveAttempt.AttemptID
 			appendInterruptedAttempt(st, now)
+			recoverDeadCostReservations(st, c.isAlive, false, interruptedAttemptID)
+		} else {
+			recoverDeadCostReservations(st, c.isAlive, false, "")
 		}
 		st.ActiveAttempt = &types.CollabActiveAttempt{
 			AttemptID: attemptID,
@@ -786,4 +854,280 @@ func (c *CollabStore) SaveCostLedger(auditID string, snap types.CostLedgerSnapsh
 		return nil
 	})
 	return err
+}
+
+// LoadCostLedger reads and returns a cloned CostLedgerSnapshot for auditID.
+// Returns a zero CostLedgerSnapshot without error if collab/<auditID>.json does not exist.
+func (c *CollabStore) LoadCostLedger(auditID string) (types.CostLedgerSnapshot, error) {
+	st, err := c.Load(auditID)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return types.CostLedgerSnapshot{}, nil
+		}
+		return types.CostLedgerSnapshot{}, err
+	}
+	return cloneCostLedgerSnapshot(st.CostLedger), nil
+}
+
+// EnsureBudgetCeiling atomically initializes st.CostLedger.BudgetUSD if it is not yet
+// positive, without ever raising an existing positive ceiling or creating orphan files
+// when budgetUSD <= 0 or non-finite.
+func (c *CollabStore) EnsureBudgetCeiling(auditID string, budgetUSD float64) error {
+	if math.IsNaN(budgetUSD) || math.IsInf(budgetUSD, 0) || budgetUSD <= 0 {
+		return nil
+	}
+	_, err := c.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if st.CostLedger.BudgetUSD > 0 {
+			return errCollabTxNoOp
+		}
+		st.CostLedger.BudgetUSD = budgetUSD
+		return nil
+	})
+	return err
+}
+
+// ReserveBudget atomically recovers dead-owner reservations, checks the effective audit
+// budget ceiling and fail-closed bound state, and appends a new "reserved" CostEntry in
+// a single UpdateTx transaction (F-005).
+func (c *CollabStore) ReserveBudget(
+	auditID string,
+	operationBudgetUSD float64,
+	entry types.CostEntry,
+) (types.CostEntry, types.CostLedgerSnapshot, error) {
+	if c == nil || c.locks == nil {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, errors.New("collab store is not initialized")
+	}
+	if _, err := c.Path(auditID); err != nil {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, err
+	}
+	if math.IsNaN(entry.ReservedUSD) || math.IsInf(entry.ReservedUSD, 0) || entry.ReservedUSD < 0 {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, fmt.Errorf("invalid reserved_usd %v", entry.ReservedUSD)
+	}
+	if math.IsNaN(operationBudgetUSD) || math.IsInf(operationBudgetUSD, 0) {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, fmt.Errorf("invalid operation_budget_usd %v", operationBudgetUSD)
+	}
+
+	var reserved types.CostEntry
+	updated, err := c.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		recoverDeadCostReservations(st, c.isAlive, false, "")
+
+		stored := st.CostLedger.BudgetUSD
+		if stored <= 0 && operationBudgetUSD > 0 {
+			st.CostLedger.BudgetUSD = operationBudgetUSD
+			stored = operationBudgetUSD
+		}
+		effectiveCeiling := stored
+		if operationBudgetUSD > 0 && (effectiveCeiling <= 0 || operationBudgetUSD < effectiveCeiling) {
+			effectiveCeiling = operationBudgetUSD
+		}
+
+		if st.CostLedger.BoundViolated {
+			return fmt.Errorf("%w: %s", ErrBudgetBoundViolated, st.CostLedger.BoundViolationReason)
+		}
+		if effectiveCeiling > 0 {
+			projected := st.CostLedger.SpentUSD + st.CostLedger.ReservedUSD + st.CostLedger.UncertainUSD + entry.ReservedUSD
+			if projected > effectiveCeiling+1e-12 {
+				return fmt.Errorf("%w: projected %.6f USD (spent=%.6f reserved=%.6f uncertain=%.6f new=%.6f) exceeds budget %.6f USD",
+					ErrBudgetExceeded, projected, st.CostLedger.SpentUSD, st.CostLedger.ReservedUSD, st.CostLedger.UncertainUSD, entry.ReservedUSD, effectiveCeiling)
+			}
+		}
+
+		hasReservationID := func(id string) bool {
+			if id == "" {
+				return false
+			}
+			for _, existing := range st.CostLedger.Entries {
+				if existing.ReservationID == id {
+					return true
+				}
+			}
+			return false
+		}
+
+		candidate := entry
+		candidate.ReservationID = strings.TrimSpace(candidate.ReservationID)
+		if candidate.ReservationID == "" || hasReservationID(candidate.ReservationID) {
+			generated := ""
+			for i := 0; i < 8; i++ {
+				hexPart, rerr := cryptoRandHex(6)
+				if rerr != nil {
+					return fmt.Errorf("generate reservation_id: %w", rerr)
+				}
+				cand := "res_" + hexPart
+				if !hasReservationID(cand) {
+					generated = cand
+					break
+				}
+			}
+			if generated == "" {
+				return errors.New("failed to generate unique reservation_id")
+			}
+			candidate.ReservationID = generated
+		}
+
+		if strings.TrimSpace(candidate.AuditID) == "" {
+			candidate.AuditID = auditID
+		}
+		candidate.Status = "reserved"
+		candidate.ActualUSD = 0
+		candidate.UncertainUSD = 0
+		candidate.BoundViolated = false
+		if candidate.OwnerPID <= 0 {
+			candidate.OwnerPID = c.getPID()
+		}
+		if candidate.RecordedAt.IsZero() {
+			candidate.RecordedAt = c.nowUTC()
+		}
+
+		st.CostLedger.ReservedUSD += candidate.ReservedUSD
+		st.CostLedger.Entries = append(st.CostLedger.Entries, candidate)
+		reserved = candidate
+		return nil
+	})
+	if err != nil {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, err
+	}
+	return reserved, cloneCostLedgerSnapshot(updated.CostLedger), nil
+}
+
+// SettleBudget atomically finalizes a "reserved" CostEntry with actualUSD, adjusting
+// ReservedUSD and SpentUSD, and durably persisting BoundViolated=true when actualUSD
+// exceeds the reserved upper bound under enforcement (F-005).
+func (c *CollabStore) SettleBudget(
+	auditID, reservationID string,
+	actualUSD float64,
+	usageComplete bool,
+	enforceBound bool,
+) (types.CostLedgerSnapshot, bool, error) {
+	if c == nil || c.locks == nil {
+		return types.CostLedgerSnapshot{}, false, errors.New("collab store is not initialized")
+	}
+	reservationID = strings.TrimSpace(reservationID)
+	if reservationID == "" {
+		return types.CostLedgerSnapshot{}, false, ErrBudgetReservationNotFound
+	}
+	if math.IsNaN(actualUSD) || math.IsInf(actualUSD, 0) || actualUSD < 0 {
+		return types.CostLedgerSnapshot{}, false, fmt.Errorf("invalid actual_usd %v", actualUSD)
+	}
+
+	var boundViolated bool
+	updated, _, err := c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
+		for i := range st.CostLedger.Entries {
+			entry := &st.CostLedger.Entries[i]
+			if entry.ReservationID != reservationID {
+				continue
+			}
+			if entry.Status != "reserved" {
+				return fmt.Errorf("cost reservation %s has status %q, expected \"reserved\"", reservationID, entry.Status)
+			}
+			st.CostLedger.ReservedUSD -= entry.ReservedUSD
+			if st.CostLedger.ReservedUSD < 1e-12 {
+				st.CostLedger.ReservedUSD = 0
+			}
+			st.CostLedger.SpentUSD += actualUSD
+			entry.ActualUSD = actualUSD
+			entry.UsageComplete = usageComplete
+
+			if (enforceBound || st.CostLedger.BudgetUSD > 0) && actualUSD > entry.ReservedUSD+1e-9 {
+				boundViolated = true
+				st.CostLedger.BoundViolated = true
+				reason := fmt.Sprintf("reservation %s actual cost %.6f USD exceeded reserved upper bound %.6f USD",
+					reservationID, actualUSD, entry.ReservedUSD)
+				if st.CostLedger.BoundViolationReason == "" {
+					st.CostLedger.BoundViolationReason = reason
+				} else {
+					st.CostLedger.BoundViolationReason += "; " + reason
+				}
+				entry.BoundViolated = true
+				entry.Status = "bound_violated"
+			} else {
+				entry.Status = "settled"
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrBudgetReservationNotFound, reservationID)
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return types.CostLedgerSnapshot{}, false, fmt.Errorf("%w: %s", ErrBudgetReservationNotFound, reservationID)
+		}
+		return types.CostLedgerSnapshot{}, false, err
+	}
+	return cloneCostLedgerSnapshot(updated.CostLedger), boundViolated, nil
+}
+
+// MarkBudgetUncertain atomically transitions a "reserved" CostEntry into "uncertain".
+// If the reservation is missing or already in a non-"reserved" state, it is an idempotent no-op.
+func (c *CollabStore) MarkBudgetUncertain(auditID, reservationID string) (types.CostLedgerSnapshot, error) {
+	if c == nil || c.locks == nil {
+		return types.CostLedgerSnapshot{}, errors.New("collab store is not initialized")
+	}
+	reservationID = strings.TrimSpace(reservationID)
+	if reservationID == "" {
+		return c.LoadCostLedger(auditID)
+	}
+	updated, _, err := c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
+		for i := range st.CostLedger.Entries {
+			entry := &st.CostLedger.Entries[i]
+			if entry.ReservationID != reservationID {
+				continue
+			}
+			if entry.Status != "reserved" {
+				return errCollabTxNoOp
+			}
+			st.CostLedger.ReservedUSD -= entry.ReservedUSD
+			if st.CostLedger.ReservedUSD < 1e-12 {
+				st.CostLedger.ReservedUSD = 0
+			}
+			st.CostLedger.UncertainUSD += entry.ReservedUSD
+			entry.UncertainUSD = entry.ReservedUSD
+			entry.Status = "uncertain"
+			return nil
+		}
+		return errCollabTxNoOp
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return types.CostLedgerSnapshot{}, nil
+		}
+		return types.CostLedgerSnapshot{}, err
+	}
+	return cloneCostLedgerSnapshot(updated.CostLedger), nil
+}
+
+// ReleaseBudget atomically transitions a "reserved" CostEntry into "released" and frees
+// its reserved headroom. Missing or already non-"reserved" entries are idempotent no-ops.
+func (c *CollabStore) ReleaseBudget(auditID, reservationID string) (types.CostLedgerSnapshot, error) {
+	if c == nil || c.locks == nil {
+		return types.CostLedgerSnapshot{}, errors.New("collab store is not initialized")
+	}
+	reservationID = strings.TrimSpace(reservationID)
+	if reservationID == "" {
+		return c.LoadCostLedger(auditID)
+	}
+	updated, _, err := c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
+		for i := range st.CostLedger.Entries {
+			entry := &st.CostLedger.Entries[i]
+			if entry.ReservationID != reservationID {
+				continue
+			}
+			if entry.Status != "reserved" {
+				return errCollabTxNoOp
+			}
+			st.CostLedger.ReservedUSD -= entry.ReservedUSD
+			if st.CostLedger.ReservedUSD < 1e-12 {
+				st.CostLedger.ReservedUSD = 0
+			}
+			entry.Status = "released"
+			return nil
+		}
+		return errCollabTxNoOp
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return types.CostLedgerSnapshot{}, nil
+		}
+		return types.CostLedgerSnapshot{}, err
+	}
+	return cloneCostLedgerSnapshot(updated.CostLedger), nil
 }

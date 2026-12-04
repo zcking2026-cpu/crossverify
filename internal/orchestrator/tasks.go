@@ -28,9 +28,10 @@ import (
 )
 
 type tasksInFlight struct {
-	done chan struct{}
-	resp *transport.TasksResponse
-	err  error
+	fingerprint string
+	done        chan struct{}
+	resp        *transport.TasksResponse
+	err         error
 }
 
 type tasksCoordinator struct {
@@ -339,149 +340,143 @@ func (tc *tasksCoordinator) createTask(
 		}
 	}
 
-	snap, snapErr := captureWorkspaceSnapshot(sb, normAffected)
-	var baselineSnapSHA string
-	if snapErr == nil {
-		baselineSnapSHA = snap.effectiveSHA
-	} else {
-		baselineSnapSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
-		warnings = appendUniqueWarnings(warnings, fmt.Sprintf("workspace snapshot capture fell back cleanly: %v", snapErr))
-	}
-
-	idempKey := strings.TrimSpace(req.IdempotencyKey)
-	opKey := ""
-	idempFP := ""
-	if idempKey != "" {
-		opKey = "tasks:" + idempKey
-		idempFP = computeTasksRequestFingerprint(req)
-	}
-
-	var (
-		created  *types.ImprovementTask
-		replayed bool
-	)
-
-	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
-		if opKey != "" {
-			if prev, exists := st.AppliedOpIDs[opKey]; exists {
-				if prev.RequestFingerprint != idempFP {
-					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, idempKey)
-				}
-				idx := findTaskIdxByID(st.Tasks, prev.ResourceID)
-				if idx < 0 {
-					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, idempKey)
-				}
-				cp := cloneImprovementTask(st.Tasks[idx])
-				created = &cp
-				replayed = true
-				return nil
-			}
+	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
+		snap, snapErr := captureWorkspaceSnapshot(sb, normAffected)
+		var baselineSnapSHA string
+		if snapErr == nil {
+			baselineSnapSHA = snap.effectiveSHA
+		} else {
+			baselineSnapSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
+			warnings = appendUniqueWarnings(warnings, fmt.Sprintf("workspace snapshot capture fell back cleanly: %v", snapErr))
 		}
 
-		now := time.Now().UTC()
-		ensureCollabInitializedWithSession(st, sess, now)
+		var (
+			created  *types.ImprovementTask
+			replayed bool
+		)
 
-		if st.ActiveAttempt != nil {
-			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
-		}
-
-		decID := strings.TrimSpace(req.DecisionID)
-		if decID != "" {
-			foundDec := false
-			for _, dec := range st.Decisions {
-				if dec.ID == decID {
-					foundDec = true
-					break
+		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if opKey != "" {
+				if prev, exists := st.AppliedOpIDs[opKey]; exists {
+					if prev.RequestFingerprint != idempFP {
+						return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, strings.TrimSpace(req.IdempotencyKey))
+					}
+					idx := findTaskIdxByID(st.Tasks, prev.ResourceID)
+					if idx < 0 {
+						return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, strings.TrimSpace(req.IdempotencyKey))
+					}
+					cp := cloneImprovementTask(st.Tasks[idx])
+					created = &cp
+					replayed = true
+					return nil
 				}
 			}
-			if !foundDec {
-				return fmt.Errorf("decision_id %q not found in audit %s", decID, auditID)
+
+			now := time.Now().UTC()
+			ensureCollabInitializedWithSession(st, sess, now)
+
+			if st.ActiveAttempt != nil {
+				return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
 			}
-		}
 
-		resolvedFindingIDs, ferr := resolveAndValidateFindingIDs(req.FindingIDs, st.Enrichments)
-		if ferr != nil {
-			return ferr
-		}
+			decID := strings.TrimSpace(req.DecisionID)
+			if decID != "" {
+				foundDec := false
+				for _, dec := range st.Decisions {
+					if dec.ID == decID {
+						foundDec = true
+						break
+					}
+				}
+				if !foundDec {
+					return fmt.Errorf("decision_id %q not found in audit %s", decID, auditID)
+				}
+			}
 
-		taskID := collab.NewTaskID()
-		for findTaskIdxByID(st.Tasks, taskID) >= 0 {
-			taskID = collab.NewTaskID()
-		}
+			resolvedFindingIDs, ferr := resolveAndValidateFindingIDs(req.FindingIDs, st.Enrichments)
+			if ferr != nil {
+				return ferr
+			}
 
-		candidate := types.ImprovementTask{
-			ID:                  taskID,
-			AuditID:             auditID,
-			Revision:            1,
-			Title:               title,
-			Description:         strings.TrimSpace(req.Description),
-			DecisionID:          decID,
-			FindingIDs:          resolvedFindingIDs,
-			DependsOnTaskIDs:    deps,
-			AffectedFiles:       slices.Clone(normAffected),
-			VerificationMode:    mode,
-			VerifyCommandIDs:    slices.Clone(verifyCmdIDs),
-			BaselineSnapshotSHA: baselineSnapSHA,
-			Status:              types.TaskOpen,
-			History: []types.TaskTransition{
-				{
-					ToStatus:     types.TaskOpen,
-					TaskRevision: 1,
-					Actor:        "primary",
-					Reason:       "improvement task created",
-					SnapshotSHA:  baselineSnapSHA,
-					RecordedAt:   now,
+			taskID := collab.NewTaskID()
+			for findTaskIdxByID(st.Tasks, taskID) >= 0 {
+				taskID = collab.NewTaskID()
+			}
+
+			candidate := types.ImprovementTask{
+				ID:                  taskID,
+				AuditID:             auditID,
+				Revision:            1,
+				Title:               title,
+				Description:         strings.TrimSpace(req.Description),
+				DecisionID:          decID,
+				FindingIDs:          resolvedFindingIDs,
+				DependsOnTaskIDs:    deps,
+				AffectedFiles:       slices.Clone(normAffected),
+				VerificationMode:    mode,
+				VerifyCommandIDs:    slices.Clone(verifyCmdIDs),
+				BaselineSnapshotSHA: baselineSnapSHA,
+				Status:              types.TaskOpen,
+				History: []types.TaskTransition{
+					{
+						ToStatus:     types.TaskOpen,
+						TaskRevision: 1,
+						Actor:        "primary",
+						Reason:       "improvement task created",
+						SnapshotSHA:  baselineSnapSHA,
+						RecordedAt:   now,
+					},
 				},
-			},
-			CreatedAt: now,
-			UpdatedAt: now,
-		}
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
 
-		if err := collab.ValidateTaskDAG(st.Tasks, candidate); err != nil {
-			return err
-		}
-
-		nextCollabState := st.CollaborationState
-		switch st.CollaborationState {
-		case types.CollabImprovementPending, types.CollabImplementationRunning, types.CollabReReviewPending:
-			// Preserve active implementation lifecycle state cleanly.
-		default:
-			if err := validateCollabTransitionPath(st.CollaborationState, types.CollabImprovementPending); err != nil {
+			if err := collab.ValidateTaskDAG(st.Tasks, candidate); err != nil {
 				return err
 			}
-			nextCollabState = types.CollabImprovementPending
+
+			nextCollabState := st.CollaborationState
+			switch st.CollaborationState {
+			case types.CollabImprovementPending, types.CollabImplementationRunning, types.CollabReReviewPending:
+				// Preserve active implementation lifecycle state cleanly.
+			default:
+				if err := validateCollabTransitionPath(st.CollaborationState, types.CollabImprovementPending); err != nil {
+					return err
+				}
+				nextCollabState = types.CollabImprovementPending
+			}
+
+			st.Tasks = append(st.Tasks, candidate)
+			st.CollaborationState = nextCollabState
+			st.UnresolvedReason = ""
+
+			if opKey != "" {
+				if st.AppliedOpIDs == nil {
+					st.AppliedOpIDs = map[string]types.OpReceipt{}
+				}
+				st.AppliedOpIDs[opKey] = types.OpReceipt{
+					Key:                opKey,
+					RequestFingerprint: idempFP,
+					ResourceID:         candidate.ID,
+					Status:             "applied",
+					RecordedAt:         now,
+				}
+			}
+
+			cp := cloneImprovementTask(candidate)
+			created = &cp
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 
-		st.Tasks = append(st.Tasks, candidate)
-		st.CollaborationState = nextCollabState
-		st.UnresolvedReason = ""
-
-		if opKey != "" {
-			if st.AppliedOpIDs == nil {
-				st.AppliedOpIDs = map[string]types.OpReceipt{}
-			}
-			st.AppliedOpIDs[opKey] = types.OpReceipt{
-				Key:                opKey,
-				RequestFingerprint: idempFP,
-				ResourceID:         candidate.ID,
-				Status:             "applied",
-				RecordedAt:         now,
-			}
+		var listOut []types.ImprovementTask
+		if detailMode == "full" && updatedCS != nil {
+			listOut = updatedCS.Tasks
 		}
-
-		cp := cloneImprovementTask(candidate)
-		created = &cp
-		return nil
+		return buildTasksResponse(auditID, updatedCS, created, listOut, detailMode, replayed, warnings), nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	var listOut []types.ImprovementTask
-	if detailMode == "full" && updatedCS != nil {
-		listOut = updatedCS.Tasks
-	}
-	return buildTasksResponse(auditID, updatedCS, created, listOut, detailMode, replayed, warnings), nil
 }
 
 func (tc *tasksCoordinator) updateTask(
@@ -510,165 +505,170 @@ func (tc *tasksCoordinator) updateTask(
 		return nil, fmt.Errorf("%w: %s", collab.ErrCallerCannotVerifyTask, targetStatus)
 	}
 
-	// Capture live implementation snapshot before taking collab.lock when needed.
-	var liveSnap *workspaceSnapshot
-	if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
-		ws := session.ResolveSessionWorkspace(sess)
-		if ws != "" {
-			if normWS, nerr := config.NormalizeWorkspacePath(ws); nerr == nil {
-				if sb, _, _, serr := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg); serr == nil {
-					if snap, cerr := captureWorkspaceSnapshot(sb, nil); cerr == nil {
-						liveSnap = &snap
+	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
+		// Capture live implementation snapshot before taking collab.lock when needed.
+		var liveSnap *workspaceSnapshot
+		if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
+			ws := session.ResolveSessionWorkspace(sess)
+			if ws != "" {
+				if normWS, nerr := config.NormalizeWorkspacePath(ws); nerr == nil {
+					if sb, _, _, serr := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg); serr == nil {
+						if snap, cerr := captureWorkspaceSnapshot(sb, nil); cerr == nil {
+							liveSnap = &snap
+						}
 					}
 				}
 			}
 		}
-	}
 
-	idempKey := strings.TrimSpace(req.IdempotencyKey)
-	opKey := ""
-	idempFP := ""
-	if idempKey != "" {
-		opKey = "tasks:" + idempKey
-		idempFP = computeTasksRequestFingerprint(req)
-	}
+		var (
+			updatedTask *types.ImprovementTask
+			replayed    bool
+		)
 
-	var (
-		updatedTask *types.ImprovementTask
-		replayed    bool
-	)
-
-	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
-		if opKey != "" {
-			if prev, exists := st.AppliedOpIDs[opKey]; exists {
-				if prev.RequestFingerprint != idempFP {
-					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, idempKey)
+		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if opKey != "" {
+				if prev, exists := st.AppliedOpIDs[opKey]; exists {
+					if prev.RequestFingerprint != idempFP {
+						return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, strings.TrimSpace(req.IdempotencyKey))
+					}
+					idx := findTaskIdxByID(st.Tasks, prev.ResourceID)
+					if idx < 0 {
+						return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, strings.TrimSpace(req.IdempotencyKey))
+					}
+					cp := cloneImprovementTask(st.Tasks[idx])
+					updatedTask = &cp
+					replayed = true
+					return nil
 				}
-				idx := findTaskIdxByID(st.Tasks, prev.ResourceID)
-				if idx < 0 {
-					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, idempKey)
+			}
+
+			now := time.Now().UTC()
+			ensureCollabInitializedWithSession(st, sess, now)
+
+			if st.ActiveAttempt != nil {
+				return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+			}
+
+			idx := findTaskIdxByID(st.Tasks, taskID)
+			if idx < 0 {
+				return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+			}
+			t := &st.Tasks[idx]
+			if t.Revision != req.ExpectedRevision {
+				return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
+			}
+			if !isLegalCallerTaskTransition(t.Status, targetStatus) {
+				return fmt.Errorf("illegal task status transition from %s to %s", t.Status, targetStatus)
+			}
+
+			prevStatus := t.Status
+			snapSHA := ""
+			if liveSnap != nil {
+				snapSHA = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, liveSnap.fullSnapshotSHA, liveSnap.fullFileHashes)
+				if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
+					t.ImplementedSnapshotSHA = snapSHA
+					t.ImplementedFileHashes = extractTrackedFileHashes(t.AffectedFiles, liveSnap.fullFileHashes)
+					t.DriftDetected = false
+					t.DriftReason = ""
 				}
-				cp := cloneImprovementTask(st.Tasks[idx])
-				updatedTask = &cp
-				replayed = true
-				return nil
 			}
-		}
-
-		now := time.Now().UTC()
-		ensureCollabInitializedWithSession(st, sess, now)
-
-		if st.ActiveAttempt != nil {
-			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
-		}
-
-		idx := findTaskIdxByID(st.Tasks, taskID)
-		if idx < 0 {
-			return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
-		}
-		t := &st.Tasks[idx]
-		if t.Revision != req.ExpectedRevision {
-			return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
-		}
-		if !isLegalCallerTaskTransition(t.Status, targetStatus) {
-			return fmt.Errorf("illegal task status transition from %s to %s", t.Status, targetStatus)
-		}
-
-		prevStatus := t.Status
-		snapSHA := ""
-		if liveSnap != nil {
-			snapSHA = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, liveSnap.fullSnapshotSHA, liveSnap.fullFileHashes)
-			if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
-				t.ImplementedSnapshotSHA = snapSHA
-				t.ImplementedFileHashes = extractTrackedFileHashes(t.AffectedFiles, liveSnap.fullFileHashes)
-				t.DriftDetected = false
-				t.DriftReason = ""
+			if strings.TrimSpace(req.ReReviewAuditID) != "" {
+				t.ReReviewAuditID = strings.TrimSpace(req.ReReviewAuditID)
 			}
-		}
-		if strings.TrimSpace(req.ReReviewAuditID) != "" {
-			t.ReReviewAuditID = strings.TrimSpace(req.ReReviewAuditID)
-		}
-		if req.ReReviewRound > 0 {
-			t.ReReviewRound = req.ReReviewRound
-		}
+			if req.ReReviewRound > 0 {
+				t.ReReviewRound = req.ReReviewRound
+			}
 
-		t.Status = targetStatus
-		t.Revision++
-		t.UpdatedAt = now
-		reason := strings.TrimSpace(req.Reason)
-		if reason == "" {
-			reason = fmt.Sprintf("caller updated task status to %s", targetStatus)
-		}
-		t.History = append(t.History, types.TaskTransition{
-			FromStatus:   prevStatus,
-			ToStatus:     targetStatus,
-			TaskRevision: t.Revision,
-			Actor:        "primary",
-			Reason:       reason,
-			SnapshotSHA:  snapSHA,
-			RecordedAt:   now,
+			t.Status = targetStatus
+			t.Revision++
+			t.UpdatedAt = now
+			reason := strings.TrimSpace(req.Reason)
+			if reason == "" {
+				reason = fmt.Sprintf("caller updated task status to %s", targetStatus)
+			}
+			t.History = append(t.History, types.TaskTransition{
+				FromStatus:   prevStatus,
+				ToStatus:     targetStatus,
+				TaskRevision: t.Revision,
+				Actor:        "primary",
+				Reason:       reason,
+				SnapshotSHA:  snapSHA,
+				RecordedAt:   now,
+			})
+
+			nextCollabState := st.CollaborationState
+			switch targetStatus {
+			case types.TaskInProgress, types.TaskImplemented:
+				if err := validateCollabTransitionPath(st.CollaborationState, types.CollabImplementationRunning); err == nil {
+					nextCollabState = types.CollabImplementationRunning
+				}
+			case types.TaskReReviewPending:
+				if err := validateCollabTransitionPath(st.CollaborationState, types.CollabReReviewPending); err == nil {
+					nextCollabState = types.CollabReReviewPending
+				}
+			case types.TaskDeferred:
+				if countOpenTasks(st.Tasks) == 0 {
+					if err := validateCollabTransitionPath(st.CollaborationState, types.CollabUnresolved); err == nil {
+						nextCollabState = types.CollabUnresolved
+						st.UnresolvedReason = fmt.Sprintf("task %s deferred: %s", t.ID, reason)
+					}
+				}
+			}
+			st.CollaborationState = nextCollabState
+
+			if opKey != "" {
+				if st.AppliedOpIDs == nil {
+					st.AppliedOpIDs = map[string]types.OpReceipt{}
+				}
+				st.AppliedOpIDs[opKey] = types.OpReceipt{
+					Key:                opKey,
+					RequestFingerprint: idempFP,
+					ResourceID:         t.ID,
+					Status:             "applied",
+					RecordedAt:         now,
+				}
+			}
+
+			cp := cloneImprovementTask(*t)
+			updatedTask = &cp
+			return nil
 		})
-
-		nextCollabState := st.CollaborationState
-		switch targetStatus {
-		case types.TaskInProgress, types.TaskImplemented:
-			if err := validateCollabTransitionPath(st.CollaborationState, types.CollabImplementationRunning); err == nil {
-				nextCollabState = types.CollabImplementationRunning
-			}
-		case types.TaskReReviewPending:
-			if err := validateCollabTransitionPath(st.CollaborationState, types.CollabReReviewPending); err == nil {
-				nextCollabState = types.CollabReReviewPending
-			}
-		case types.TaskDeferred:
-			if countOpenTasks(st.Tasks) == 0 {
-				if err := validateCollabTransitionPath(st.CollaborationState, types.CollabUnresolved); err == nil {
-					nextCollabState = types.CollabUnresolved
-					st.UnresolvedReason = fmt.Sprintf("task %s deferred: %s", t.ID, reason)
-				}
-			}
-		}
-		st.CollaborationState = nextCollabState
-
-		if opKey != "" {
-			if st.AppliedOpIDs == nil {
-				st.AppliedOpIDs = map[string]types.OpReceipt{}
-			}
-			st.AppliedOpIDs[opKey] = types.OpReceipt{
-				Key:                opKey,
-				RequestFingerprint: idempFP,
-				ResourceID:         t.ID,
-				Status:             "applied",
-				RecordedAt:         now,
-			}
+		if err != nil {
+			return nil, err
 		}
 
-		cp := cloneImprovementTask(*t)
-		updatedTask = &cp
-		return nil
+		return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, nil), nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, nil), nil
 }
 
-func (tc *tasksCoordinator) acquireInFlight(scopeKey string) (*tasksInFlight, bool) {
+func (tc *tasksCoordinator) acquireInFlight(scopeKey, fingerprint string) (*tasksInFlight, bool, error) {
 	if scopeKey == "" {
-		return nil, true
+		return nil, true, nil
 	}
 	tc.mu.Lock()
 	if cur, exists := tc.inFlight[scopeKey]; exists {
+		if cur.fingerprint != fingerprint {
+			tc.mu.Unlock()
+			displayKey := scopeKey
+			if idx := strings.LastIndexByte(displayKey, '\x00'); idx >= 0 {
+				displayKey = displayKey[idx+1:]
+			}
+			return nil, false, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q already in flight with different parameters", session.ErrIdempotencyConflict, displayKey)
+		}
 		tc.mu.Unlock()
-		return cur, false
+		return cur, false, nil
 	}
-	entry := &tasksInFlight{done: make(chan struct{})}
+	entry := &tasksInFlight{
+		fingerprint: fingerprint,
+		done:        make(chan struct{}),
+	}
 	if tc.inFlight == nil {
 		tc.inFlight = map[string]*tasksInFlight{}
 	}
 	tc.inFlight[scopeKey] = entry
 	tc.mu.Unlock()
-	return entry, true
+	return entry, true, nil
 }
 
 func (tc *tasksCoordinator) releaseInFlight(scopeKey string, entry *tasksInFlight, resp *transport.TasksResponse, err error) {
@@ -683,6 +683,58 @@ func (tc *tasksCoordinator) releaseInFlight(scopeKey string, entry *tasksInFligh
 	}
 	tc.mu.Unlock()
 	close(entry.done)
+}
+
+func (tc *tasksCoordinator) withIdempotencyInFlight(
+	ctx context.Context,
+	auditID string,
+	req transport.TasksRequest,
+	fn func(opKey, idempFP string) (*transport.TasksResponse, error),
+) (*transport.TasksResponse, error) {
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	if idempKey == "" {
+		return fn("", "")
+	}
+	opKey := "tasks:" + idempKey
+	idempFP := computeTasksRequestFingerprint(req)
+	inFlightKey := auditID + "\x00" + opKey
+
+	entry, owner, cerr := tc.acquireInFlight(inFlightKey, idempFP)
+	if cerr != nil {
+		return nil, cerr
+	}
+	if !owner {
+		select {
+		case <-entry.done:
+			if entry.err != nil {
+				return nil, entry.err
+			}
+			if entry.resp != nil {
+				cp := *entry.resp
+				if entry.resp.Task != nil {
+					tCopy := cloneImprovementTask(*entry.resp.Task)
+					cp.Task = &tCopy
+				}
+				if entry.resp.Tasks != nil {
+					cp.Tasks = cloneImprovementTasks(entry.resp.Tasks)
+				}
+				cp.Replayed = true
+				return &cp, nil
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	var outResp *transport.TasksResponse
+	var outErr error
+	defer func() {
+		tc.releaseInFlight(inFlightKey, entry, outResp, outErr)
+	}()
+
+	resp, rerr := fn(opKey, idempFP)
+	outResp = resp
+	outErr = rerr
+	return resp, rerr
 }
 
 func (tc *tasksCoordinator) verifyTask(
@@ -701,43 +753,9 @@ func (tc *tasksCoordinator) verifyTask(
 		return nil, errors.New("task_id is required for action=verify")
 	}
 
-	idempKey := strings.TrimSpace(req.IdempotencyKey)
-	opKey := ""
-	idempFP := ""
-	if idempKey != "" {
-		opKey = "tasks:" + idempKey
-		idempFP = computeTasksRequestFingerprint(req)
-		inFlightKey := auditID + "\x00" + opKey
-
-		entry, owner := tc.acquireInFlight(inFlightKey)
-		if !owner {
-			select {
-			case <-entry.done:
-				if entry.err != nil {
-					return nil, entry.err
-				}
-				if entry.resp != nil {
-					cp := *entry.resp
-					cp.Replayed = true
-					return &cp, nil
-				}
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		var outResp *transport.TasksResponse
-		var outErr error
-		defer func() {
-			tc.releaseInFlight(inFlightKey, entry, outResp, outErr)
-		}()
-
-		resp, rerr := tc.verifyTaskInner(ctx, auditID, sess, req, detailMode, opKey, idempFP)
-		outResp = resp
-		outErr = rerr
-		return resp, rerr
-	}
-
-	return tc.verifyTaskInner(ctx, auditID, sess, req, detailMode, "", "")
+	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
+		return tc.verifyTaskInner(ctx, auditID, sess, req, detailMode, opKey, idempFP)
+	})
 }
 
 func (tc *tasksCoordinator) verifyTaskInner(
@@ -836,12 +854,8 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		RecordedAt:     now,
 	})
 
-	// Determine files that Proof 2 & Proof 4 must preserve byte-for-byte.
+	// Determine files that Proof 4 must preserve byte-for-byte.
 	trackedVerifyHashes := extractTrackedFileHashes(targetTask.AffectedFiles, liveSnap.fullFileHashes)
-	expectedMatHashes := trackedVerifyHashes
-	if len(expectedMatHashes) == 0 {
-		expectedMatHashes = liveSnap.fullFileHashes
-	}
 
 	// PROOF 2: materialized_command (for TaskVerifyServerCommandAndReview).
 	mode := targetTask.VerificationMode
@@ -860,13 +874,14 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			}
 		}
 
-		mat, merr := collab.MaterializeSnapshotDir(normWS, nil, expectedMatHashes)
+		denyGlobs := config.ResolveProjectDenyGlobs(tc.cfg, normWS)
+		mat, merr := collab.MaterializeSnapshotDir(normWS, nil, liveSnap.fullFileHashes, denyGlobs...)
 		if merr != nil {
 			return nil, merr
 		}
 		defer mat.Cleanup()
 
-		matSB, serr := sandbox.New(mat.Dir, trustedCmds, config.ResolveProjectDenyGlobs(tc.cfg, normWS))
+		matSB, serr := sandbox.New(mat.Dir, trustedCmds, denyGlobs)
 		if serr != nil {
 			return nil, fmt.Errorf("build materialized verification sandbox: %w", serr)
 		}
@@ -963,13 +978,13 @@ func (tc *tasksCoordinator) verifyTaskInner(
 
 	released := false
 	failMsg := "task verification aborted"
+	restoreState := preState
+	if restoreState == "" || !restoreState.IsValid() || collab.ValidateTransition(types.CollabReReviewPending, restoreState) != nil {
+		restoreState = types.CollabImplementationRunning
+	}
 	defer func() {
 		if released {
 			return
-		}
-		restoreState := preState
-		if restoreState == "" || !restoreState.IsValid() {
-			restoreState = types.CollabImplementationRunning
 		}
 		_, _ = tc.collab.ReleaseCollabAttempt(auditID, attemptID, "failed", failMsg, func(st *persistence.CollabState) error {
 			if st.CollaborationState == types.CollabReReviewPending {
@@ -981,21 +996,38 @@ func (tc *tasksCoordinator) verifyTaskInner(
 
 	// PROOF 4: commit_live_recheck inside ReleaseCollabAttempt right before flipping Status -> VERIFIED.
 	var verifiedTask *types.ImprovementTask
+	var commitRejectErr error
 	finalCS, relErr := tc.collab.ReleaseCollabAttempt(auditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
+		failCommit := func(cause error) error {
+			commitRejectErr = cause
+			if n := len(st.AttemptLog); n > 0 {
+				st.AttemptLog[n-1].Status = "failed"
+				st.AttemptLog[n-1].Error = cause.Error()
+			}
+			if st.CollaborationState == types.CollabReReviewPending {
+				targetRestore := restoreState
+				if collab.ValidateTransition(types.CollabReReviewPending, targetRestore) != nil {
+					targetRestore = types.CollabImplementationRunning
+				}
+				st.CollaborationState = targetRestore
+			}
+			return nil
+		}
+
 		commitNow := time.Now().UTC()
 		curIdx := findTaskIdxByID(st.Tasks, taskID)
 		if curIdx < 0 {
-			return fmt.Errorf("task %q disappeared before verification commit", taskID)
+			return failCommit(fmt.Errorf("task %q disappeared before verification commit", taskID))
 		}
 		curTask := &st.Tasks[curIdx]
 		if curTask.Revision != targetTask.Revision {
-			return fmt.Errorf("%w: task %s revision changed from %d to %d during verification", collab.ErrTaskRevisionMismatch, curTask.ID, targetTask.Revision, curTask.Revision)
+			return failCommit(fmt.Errorf("%w: task %s revision changed from %d to %d during verification", collab.ErrTaskRevisionMismatch, curTask.ID, targetTask.Revision, curTask.Revision))
 		}
 
 		// Re-capture live workspace state under commit gate to defeat concurrent edits.
 		commitSnap, snapErr := captureWorkspaceSnapshot(sb, curTask.AffectedFiles)
 		if snapErr != nil {
-			return fmt.Errorf("commit live snapshot recheck failed: %w", snapErr)
+			return failCommit(fmt.Errorf("commit live snapshot recheck failed: %w", snapErr))
 		}
 		if commitSnap.effectiveSHA != liveSnap.effectiveSHA || commitSnap.fullSnapshotSHA != liveSnap.fullSnapshotSHA || !fileHashMapsEqual(trackedVerifyHashes, extractTrackedFileHashes(curTask.AffectedFiles, commitSnap.fullFileHashes)) {
 			driftedAt := commitNow
@@ -1013,7 +1045,34 @@ func (tc *tasksCoordinator) verifyTaskInner(
 				SnapshotSHA:  commitSnap.effectiveSHA,
 				RecordedAt:   driftedAt,
 			})
-			return fmt.Errorf("%w: %s", collab.ErrSnapshotMaterializationMismatch, curTask.DriftReason)
+			return failCommit(fmt.Errorf("%w: %s", collab.ErrSnapshotMaterializationMismatch, curTask.DriftReason))
+		}
+
+		nextCollabState := types.CollabImplementationRunning
+		openAfterCommit := 0
+		for i, t := range st.Tasks {
+			if i == curIdx {
+				continue
+			}
+			if t.Status != types.TaskVerified && t.Status != types.TaskDeferred {
+				openAfterCommit++
+			}
+		}
+		if openAfterCommit == 0 {
+			openThreads := len(st.PendingDecisionThreadIDs)
+			for _, th := range st.Threads {
+				if th.Status == types.ThreadOpen || th.Status == types.ThreadStalled {
+					openThreads++
+				}
+			}
+			if openThreads == 0 {
+				nextCollabState = types.CollabVerified
+			} else {
+				nextCollabState = types.CollabDiscussionActive
+			}
+		}
+		if err := collab.ValidateTransition(st.CollaborationState, nextCollabState); err != nil {
+			return failCommit(err)
 		}
 
 		if len(newEvidence) > 0 {
@@ -1060,24 +1119,6 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			RecordedAt:   commitNow,
 		})
 		curTask.UpdatedAt = commitNow
-
-		nextCollabState := types.CollabImplementationRunning
-		if countOpenTasks(st.Tasks) == 0 {
-			openThreads := len(st.PendingDecisionThreadIDs)
-			for _, th := range st.Threads {
-				if th.Status == types.ThreadOpen || th.Status == types.ThreadStalled {
-					openThreads++
-				}
-			}
-			if openThreads == 0 {
-				nextCollabState = types.CollabVerified
-			} else {
-				nextCollabState = types.CollabDiscussionActive
-			}
-		}
-		if err := collab.ValidateTransition(st.CollaborationState, nextCollabState); err != nil {
-			return err
-		}
 		st.CollaborationState = nextCollabState
 		st.UnresolvedReason = ""
 
@@ -1099,9 +1140,13 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		verifiedTask = &cp
 		return nil
 	})
-	released = true
 	if relErr != nil {
+		failMsg = relErr.Error()
 		return nil, relErr
+	}
+	released = true
+	if commitRejectErr != nil {
+		return nil, commitRejectErr
 	}
 
 	return buildTasksResponse(auditID, finalCS, verifiedTask, nil, detailMode, false, warnings), nil
@@ -1342,10 +1387,27 @@ func verifyIndependentReReviewProof(
 	if rrSess.Status != types.JobCompleted {
 		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s is not completed (status=%s)", rrSess.AuditID, rrSess.Status)
 	}
+	if rrSess.LastRoundTriageOnly {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s latest round was triage_only and cannot verify closure", rrSess.AuditID)
+	}
+	if rrSess.LatestVerdict != types.VerdictPass {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s latest verdict is %q (expected PASS)", rrSess.AuditID, rrSess.LatestVerdict)
+	}
+
+	latestRoundNum := 0
+	for i := range rrSess.History {
+		if rrSess.History[i].RoundNumber > latestRoundNum {
+			latestRoundNum = rrSess.History[i].RoundNumber
+		}
+	}
 
 	rrRound := requestedRound
 	if rrRound <= 0 {
-		rrRound = rrSess.TotalRounds
+		if len(rrSess.History) > 0 {
+			rrRound = latestRoundNum
+		} else {
+			rrRound = rrSess.TotalRounds
+		}
 	}
 	if rrRound <= 0 {
 		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s has no completed rounds", rrSess.AuditID)
@@ -1358,19 +1420,26 @@ func verifyIndependentReReviewProof(
 			break
 		}
 	}
-	if roundEntry == nil && len(rrSess.History) > 0 {
-		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s has no round %d in history", rrSess.AuditID, rrRound)
-	}
-	if roundEntry != nil && roundEntry.TriageOnly {
-		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review round %d in audit %s was triage_only and cannot verify closure", rrRound, rrSess.AuditID)
+	if len(rrSess.History) > 0 {
+		if roundEntry == nil {
+			return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s has no round %d in history", rrSess.AuditID, rrRound)
+		}
+		if roundEntry.TriageOnly {
+			return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review round %d in audit %s was triage_only and cannot verify closure", rrRound, rrSess.AuditID)
+		}
+		if roundEntry.Verdict != types.VerdictPass {
+			return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s round %d verdict is %q (expected PASS)", rrSess.AuditID, rrRound, roundEntry.Verdict)
+		}
+		if roundEntry.RoundNumber != latestRoundNum || rrSess.TotalRounds > roundEntry.RoundNumber {
+			return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s round %d was displaced by a later round (latest_history=%d total_rounds=%d), invalidating current reviewer evidence and snapshot binding", rrSess.AuditID, roundEntry.RoundNumber, latestRoundNum, rrSess.TotalRounds)
+		}
+	} else if rrSess.TotalRounds > rrRound {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s round %d was displaced by a later round (total_rounds=%d), invalidating current reviewer evidence and snapshot binding", rrSess.AuditID, rrRound, rrSess.TotalRounds)
 	}
 
 	roundVerdict := rrSess.LatestVerdict
 	if roundEntry != nil {
 		roundVerdict = roundEntry.Verdict
-	}
-	if roundVerdict != types.VerdictPass {
-		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s round %d verdict is %q (expected PASS)", rrSess.AuditID, rrRound, roundVerdict)
 	}
 
 	// Collect participating reviewers for independence & evaluated-hash verification.

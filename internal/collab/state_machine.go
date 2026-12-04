@@ -150,15 +150,17 @@ func DeriveInitialState(status types.JobStatus, verdict types.Verdict, openFindi
 	}
 }
 
-// HasQualifyingServerEvidence reports whether findingID has a qualifying terminal
-// validation state (CONFIRMED, PARTIALLY_CONFIRMED, or REJECTED) backed by at least
-// one server-observed EvidenceReference (via enrichment.EvidenceRefs or ev.FindingIDs).
-func HasQualifyingServerEvidence(findingID string, enrichments map[string]types.FindingEnrichment, evidence []types.EvidenceReference) bool {
+func hasLinkedServerEvidence(
+	findingID string,
+	enrichments map[string]types.FindingEnrichment,
+	evidence []types.EvidenceReference,
+	requireClaimVerified bool,
+) bool {
 	if strings.TrimSpace(findingID) == "" || len(enrichments) == 0 || len(evidence) == 0 {
 		return false
 	}
 	enr, ok := enrichments[findingID]
-	if !ok || !enr.ValidationState.IsQualifyingServerVerified() {
+	if !ok {
 		return false
 	}
 
@@ -173,6 +175,9 @@ func HasQualifyingServerEvidence(findingID string, enrichments map[string]types.
 		if !ev.ServerObserved {
 			continue
 		}
+		if requireClaimVerified && !ev.ClaimVerified {
+			continue
+		}
 		if id := strings.TrimSpace(ev.ID); id != "" {
 			if _, ok := refIDs[id]; ok {
 				return true
@@ -183,6 +188,31 @@ func HasQualifyingServerEvidence(findingID string, enrichments map[string]types.
 		}
 	}
 	return false
+}
+
+// HasClaimVerifiedEvidence reports whether findingID links to at least one
+// server-observed EvidenceReference with ClaimVerified == true (via enrichment.EvidenceRefs
+// or ev.FindingIDs).
+func HasClaimVerifiedEvidence(findingID string, enrichments map[string]types.FindingEnrichment, evidence []types.EvidenceReference) bool {
+	return hasLinkedServerEvidence(findingID, enrichments, evidence, true)
+}
+
+// HasQualifyingServerEvidence reports whether findingID has a qualifying terminal
+// validation state (CONFIRMED, PARTIALLY_CONFIRMED, or REJECTED) backed by qualifying
+// server-observed evidence: CONFIRMED strictly requires ClaimVerified == true, while
+// PARTIALLY_CONFIRMED and REJECTED require ServerObserved == true (F-004, F-005).
+func HasQualifyingServerEvidence(findingID string, enrichments map[string]types.FindingEnrichment, evidence []types.EvidenceReference) bool {
+	if strings.TrimSpace(findingID) == "" || len(enrichments) == 0 || len(evidence) == 0 {
+		return false
+	}
+	enr, ok := enrichments[findingID]
+	if !ok || !enr.ValidationState.IsQualifyingServerVerified() {
+		return false
+	}
+	if enr.ValidationState == types.ValidationConfirmed {
+		return HasClaimVerifiedEvidence(findingID, enrichments, evidence)
+	}
+	return hasLinkedServerEvidence(findingID, enrichments, evidence, false)
 }
 
 // EvaluateStalledOutcome determines the deterministic audit-level CollaborationState

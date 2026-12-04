@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -12,6 +13,39 @@ import (
 	"crossverify/internal/config"
 	"crossverify/internal/types"
 )
+
+type egressPolicyContextKey struct{}
+
+func cloneEgressPolicy(policy *config.EgressPolicy) *config.EgressPolicy {
+	if policy == nil {
+		return nil
+	}
+	cp := *policy
+	cp.AllowedProviders = append([]string(nil), policy.AllowedProviders...)
+	cp.AllowedHosts = append([]string(nil), policy.AllowedHosts...)
+	return &cp
+}
+
+// WithEgressPolicy attaches a workspace-scoped EgressPolicy copy to ctx.
+// Passing a nil ctx defaults to context.Background(); passing a nil policy leaves ctx unchanged.
+func WithEgressPolicy(ctx context.Context, policy *config.EgressPolicy) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if policy == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, egressPolicyContextKey{}, cloneEgressPolicy(policy))
+}
+
+// EgressPolicyFromContext returns any request-scoped EgressPolicy attached to ctx.
+func EgressPolicyFromContext(ctx context.Context) *config.EgressPolicy {
+	if ctx == nil {
+		return nil
+	}
+	p, _ := ctx.Value(egressPolicyContextKey{}).(*config.EgressPolicy)
+	return p
+}
 
 var (
 	ErrEgressPolicyDenied = errors.New("egress policy denied outbound provider request")
@@ -113,48 +147,69 @@ func CheckEgressPolicy(policy *config.EgressPolicy, providerName, providerType, 
 }
 
 type egressCheckedTransport struct {
-	base         http.RoundTripper
-	policy       *config.EgressPolicy
-	providerName string
-	providerType string
+	normalTransport http.RoundTripper
+	localTransport  http.RoundTripper
+	policy          *config.EgressPolicy
+	providerName    string
+	providerType    string
 }
 
 func (t *egressCheckedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, fmt.Errorf("%w: empty HTTP request URL", ErrEgressPolicyDenied)
 	}
-	if err := CheckEgressPolicy(t.policy, t.providerName, t.providerType, req.URL.String()); err != nil {
-		return nil, err
+	rawURL := req.URL.String()
+	if t.policy != nil {
+		if err := CheckEgressPolicy(t.policy, t.providerName, t.providerType, rawURL); err != nil {
+			return nil, err
+		}
 	}
-	return t.base.RoundTrip(req)
+	reqPolicy := EgressPolicyFromContext(req.Context())
+	if reqPolicy != nil {
+		if err := CheckEgressPolicy(reqPolicy, t.providerName, t.providerType, rawURL); err != nil {
+			return nil, err
+		}
+	}
+	transport := t.normalTransport
+	if (t.policy != nil && t.policy.LocalOnly) || (reqPolicy != nil && reqPolicy.LocalOnly) {
+		transport = t.localTransport
+	}
+	if transport == nil {
+		return nil, fmt.Errorf("%w: HTTP transport is nil", ErrEgressPolicyDenied)
+	}
+	return transport.RoundTrip(req)
 }
 
 // NewProviderHTTPClient builds a hardened *http.Client that blocks all 3xx HTTP redirects
-// fail-closed via ErrRedirectBlocked and enforces any configured EgressPolicy on every send.
+// fail-closed via ErrRedirectBlocked and enforces both static and request-scoped EgressPolicies on every send.
 func NewProviderHTTPClient(timeout time.Duration, policy *config.EgressPolicy, providerName, providerType string) *http.Client {
 	if timeout <= 0 {
 		timeout = 360 * time.Second
 	}
-	var baseTransport http.RoundTripper = http.DefaultTransport
+	var normalTransport http.RoundTripper = http.DefaultTransport
+	var localTransport http.RoundTripper = http.DefaultTransport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		cloned := dt.Clone()
+		nt := dt.Clone()
 		if policy != nil && policy.LocalOnly {
 			// Ensure ambient HTTP_PROXY/HTTPS_PROXY never redirects local-only traffic off-box.
-			cloned.Proxy = nil
+			nt.Proxy = nil
 		}
-		baseTransport = cloned
+		normalTransport = nt
+
+		lt := dt.Clone()
+		lt.Proxy = nil
+		localTransport = lt
 	}
-	if policy != nil {
-		baseTransport = &egressCheckedTransport{
-			base:         baseTransport,
-			policy:       policy,
-			providerName: providerName,
-			providerType: providerType,
-		}
+	checked := &egressCheckedTransport{
+		normalTransport: normalTransport,
+		localTransport:  localTransport,
+		policy:          cloneEgressPolicy(policy),
+		providerName:    providerName,
+		providerType:    providerType,
 	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: baseTransport,
+		Transport: checked,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return ErrRedirectBlocked
 		},

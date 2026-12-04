@@ -921,6 +921,25 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 			t.Fatalf("verify_findings.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
 		}
 	}
+	findingChecksProp := assertPropType(t, findingsProps, "finding_checks", "array", "verify_findings.properties")
+	findingChecksItems, _ := findingChecksProp["items"].(map[string]any)
+	if findingChecksItems == nil || findingChecksItems["type"] != "object" {
+		t.Fatalf("verify_findings.properties.finding_checks.items = %+v, want {type: object}", findingChecksProp["items"])
+	}
+	findingChecksReq := toStringSlice(t, findingChecksItems["required"], "verify_findings.finding_checks.items.required")
+	if !slices.Equal(findingChecksReq, []string{"finding_id"}) {
+		t.Fatalf("verify_findings.finding_checks.items.required = %v, want [finding_id]", findingChecksReq)
+	}
+	findingCheckProps, _ := findingChecksItems["properties"].(map[string]any)
+	wantFindingCheckKeys := structJSONFields(reflect.TypeOf(types.FindingValidationCheck{}))
+	if gotFindingCheckKeys := mapKeysSorted(findingCheckProps); !reflect.DeepEqual(gotFindingCheckKeys, wantFindingCheckKeys) {
+		t.Fatalf("verify_findings.finding_checks.items.properties = %v, want %v", gotFindingCheckKeys, wantFindingCheckKeys)
+	}
+	for _, field := range []string{"finding_id", "expected_substring", "forbidden_substring", "command_id", "expected_output"} {
+		assertPropType(t, findingCheckProps, field, "string", "verify_findings.finding_checks.items.properties")
+	}
+	assertPropType(t, findingCheckProps, "expected_exit_code", "integer", "verify_findings.finding_checks.items.properties")
+	assertPropType(t, findingCheckProps, "expect_nonzero_exit", "boolean", "verify_findings.finding_checks.items.properties")
 
 	// Phase 3 additive verify_decide enums and types parity.
 	decideProps := propsByTool["verify_decide"]

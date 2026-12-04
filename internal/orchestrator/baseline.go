@@ -27,9 +27,10 @@ import (
 )
 
 type baselineInFlight struct {
-	done chan struct{}
-	resp *transport.BaselineResponse
-	err  error
+	fingerprint string
+	done        chan struct{}
+	resp        *transport.BaselineResponse
+	err         error
 }
 
 type baselineCoordinator struct {
@@ -156,22 +157,33 @@ func (bc *baselineCoordinator) resolveWorkspaceAndSession(reqWorkspace, reqAudit
 	return normWS, auditID, sess, cs, nil
 }
 
-func (bc *baselineCoordinator) acquireInFlight(scopeKey string) (*baselineInFlight, bool) {
+func (bc *baselineCoordinator) acquireInFlight(scopeKey, fingerprint string) (*baselineInFlight, bool, error) {
 	if scopeKey == "" {
-		return nil, true
+		return nil, true, nil
 	}
 	bc.mu.Lock()
 	if cur, exists := bc.inFlight[scopeKey]; exists {
+		if cur.fingerprint != fingerprint {
+			bc.mu.Unlock()
+			displayKey := scopeKey
+			if idx := strings.LastIndexByte(displayKey, '\x00'); idx >= 0 {
+				displayKey = displayKey[idx+1:]
+			}
+			return nil, false, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q already in flight with different parameters", session.ErrIdempotencyConflict, displayKey)
+		}
 		bc.mu.Unlock()
-		return cur, false
+		return cur, false, nil
 	}
-	entry := &baselineInFlight{done: make(chan struct{})}
+	entry := &baselineInFlight{
+		fingerprint: fingerprint,
+		done:        make(chan struct{}),
+	}
 	if bc.inFlight == nil {
 		bc.inFlight = map[string]*baselineInFlight{}
 	}
 	bc.inFlight[scopeKey] = entry
 	bc.mu.Unlock()
-	return entry, true
+	return entry, true, nil
 }
 
 func (bc *baselineCoordinator) releaseInFlight(scopeKey string, entry *baselineInFlight, resp *transport.BaselineResponse, err error) {
@@ -216,18 +228,10 @@ func (bc *baselineCoordinator) createBaseline(
 		scopeKey = normWS + "\x00verify_baseline\x00" + idempKey
 		fp = computeBaselineRequestFingerprint(normWS, req)
 
-		existingID, hit, ierr := bc.baselineStore.LookupOrRecordIdempotency(scopeKey, fp, "", false)
-		if ierr != nil {
-			if errors.Is(ierr, session.ErrIdempotencyConflict) {
-				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w", ierr)
-			}
-			return nil, ierr
+		entry, owner, cerr := bc.acquireInFlight(scopeKey, fp)
+		if cerr != nil {
+			return nil, cerr
 		}
-		if hit {
-			return bc.replayBaselineByID(existingID, auditID, cs, sess, detailMode)
-		}
-
-		entry, owner := bc.acquireInFlight(scopeKey)
 		if !owner {
 			select {
 			case <-entry.done:
@@ -236,7 +240,11 @@ func (bc *baselineCoordinator) createBaseline(
 				}
 				if entry.resp != nil && entry.resp.Baseline != nil {
 					cp := cloneAnalysisBaseline(*entry.resp.Baseline)
-					return buildBaselineCreateResponse(auditID, cs, sess, &cp, detailMode, true, entry.resp.Warnings), nil
+					resp := buildBaselineCreateResponse(auditID, cs, sess, &cp, detailMode, true, entry.resp.Warnings)
+					if resp.CollaborationState == "" && entry.resp.CollaborationState != "" {
+						resp.CollaborationState = entry.resp.CollaborationState
+					}
+					return resp, nil
 				}
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -270,16 +278,76 @@ func (bc *baselineCoordinator) createBaselineInner(
 	fp string,
 	onProgress engine.ProgressCallback,
 ) (*transport.BaselineResponse, error) {
-	if scopeKey != "" {
-		existingID, hit, ierr := bc.baselineStore.LookupOrRecordIdempotency(scopeKey, fp, "", false)
-		if ierr != nil {
-			if errors.Is(ierr, session.ErrIdempotencyConflict) {
-				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w", ierr)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var (
+		reservedBaselineID string
+		committedIntent    bool
+		opKey              string
+	)
+	if idempKey := strings.TrimSpace(req.IdempotencyKey); idempKey != "" && auditID != "" {
+		opKey = "baseline:" + idempKey
+	}
+
+	if auditID == "" && scopeKey != "" {
+		proposedID := collab.NewBaselineID()
+		claim, cerr := bc.baselineStore.ClaimIdempotencyIntent(scopeKey, fp, proposedID, session.DefaultBaselineIntentLease)
+		if cerr != nil {
+			if errors.Is(cerr, session.ErrIdempotencyConflict) {
+				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w", cerr)
 			}
-			return nil, ierr
+			return nil, cerr
 		}
-		if hit {
-			return bc.replayBaselineByID(existingID, auditID, cs, sess, detailMode)
+		if claim.Action == session.BaselineClaimReplay {
+			return bc.replayBaselineByID(claim.BaselineID, auditID, cs, sess, detailMode)
+		}
+		reservedBaselineID = claim.BaselineID
+		defer func() {
+			if !committedIntent {
+				_ = bc.baselineStore.ReleaseIdempotencyIntent(scopeKey, fp, reservedBaselineID)
+			}
+		}()
+	} else if auditID != "" {
+		if bc.collab == nil || bc.store == nil {
+			return nil, errors.New("audit stores are not initialized")
+		}
+		if scopeKey != "" {
+			existingID, hit, ierr := bc.baselineStore.LookupOrRecordIdempotency(scopeKey, fp, "", false)
+			if ierr != nil {
+				if errors.Is(ierr, session.ErrIdempotencyConflict) {
+					return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w", ierr)
+				}
+				return nil, ierr
+			}
+			if hit {
+				return bc.replayBaselineByID(existingID, auditID, cs, sess, detailMode)
+			}
+		}
+		var replayID string
+		initCS, uerr := bc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			ensureCollabInitializedWithSession(st, sess, time.Now().UTC())
+			if opKey != "" {
+				if prev, exists := st.AppliedOpIDs[opKey]; exists {
+					if prev.RequestFingerprint != fp {
+						return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, strings.TrimSpace(req.IdempotencyKey))
+					}
+					if prev.Status == "applied" && strings.TrimSpace(prev.ResourceID) != "" {
+						replayID = prev.ResourceID
+					}
+				}
+			}
+			return nil
+		})
+		if uerr != nil {
+			return nil, uerr
+		}
+		if initCS != nil {
+			cs = initCS
+		}
+		if replayID != "" {
+			return bc.replayBaselineByID(replayID, auditID, cs, sess, detailMode)
 		}
 	}
 
@@ -322,19 +390,41 @@ func (bc *baselineCoordinator) createBaselineInner(
 		fallbacks = config.FallbackCandidates(bc.cfg, targetModel, hostFamily, nil, req.AllowSameFamily, nil)
 	}
 
-	var priorCostSnap *types.CostLedgerSnapshot
-	if cs != nil {
-		cl := cs.CostLedger
-		if cl.BudgetUSD > 0 || len(cl.Entries) > 0 || cl.SpentUSD > 0 || cl.ReservedUSD > 0 || cl.UncertainUSD > 0 || cl.BoundViolated {
-			snapCopy := cl
-			priorCostSnap = &snapCopy
+	var (
+		attemptID  string
+		costLedger *engine.CostLedger
+		released   bool
+		failMsg    = "baseline analysis aborted"
+	)
+	if auditID != "" {
+		_, claimedAttemptID, cerr := bc.collab.ClaimCollabAttempt(auditID, types.CollabAttemptBaseline, "", "", "")
+		if cerr != nil {
+			return nil, cerr
 		}
+		attemptID = claimedAttemptID
+		defer func() {
+			if released {
+				return
+			}
+			if _, rerr := bc.collab.ReleaseCollabAttempt(auditID, attemptID, "failed", failMsg, nil); rerr == nil {
+				released = true
+			}
+		}()
+
+		var sessBudget float64
+		if sess != nil {
+			sessBudget = sess.Request.CostBudgetUSD
+		}
+		costLedger = newAuditCostLedger(bc.collab, auditID, req.CostBudgetUSD, sessBudget, true)
+	} else {
+		var aerr error
+		attemptID, aerr = session.NewAttemptID()
+		if aerr != nil {
+			attemptID = fmt.Sprintf("bsl_att_%d", time.Now().UTC().UnixNano())
+		}
+		costLedger = engine.NewCostLedger(req.CostBudgetUSD, nil)
 	}
-	effectiveBudget := req.CostBudgetUSD
-	if effectiveBudget == 0 && sess != nil && sess.Request.CostBudgetUSD > 0 {
-		effectiveBudget = sess.Request.CostBudgetUSD
-	}
-	costLedger := engine.NewCostLedger(effectiveBudget, priorCostSnap)
+
 	egressPolicy := config.ResolveProjectEgressPolicy(bc.cfg, sb.Root())
 	maxTurns := resolveEffectiveMaxTurns(bc.cfg, "", false, 0)
 	if maxTurns < 3 {
@@ -357,11 +447,6 @@ func (bc *baselineCoordinator) createBaselineInner(
 	roundAuditID := auditID
 	if roundAuditID == "" {
 		roundAuditID = "bsl-preaudit"
-	}
-
-	attemptID, aerr := session.NewAttemptID()
-	if aerr != nil {
-		attemptID = fmt.Sprintf("bsl_att_%d", time.Now().UTC().UnixNano())
 	}
 
 	out, rerr := eng.RunRound(ctx, engine.RoundRequest{
@@ -406,6 +491,7 @@ func (bc *baselineCoordinator) createBaselineInner(
 		},
 	}, onProgress)
 	if rerr != nil {
+		failMsg = rerr.Error()
 		return nil, fmt.Errorf("run baseline analysis: %w", rerr)
 	}
 
@@ -416,6 +502,7 @@ func (bc *baselineCoordinator) createBaselineInner(
 		var perr error
 		parsed, perr = collab.ParseBaselineOutput(out.RawAssistantText)
 		if perr != nil {
+			failMsg = perr.Error()
 			return nil, fmt.Errorf("parse final baseline output: %w", perr)
 		}
 	}
@@ -442,7 +529,16 @@ func (bc *baselineCoordinator) createBaselineInner(
 		now,
 	)
 	if err != nil {
+		failMsg = err.Error()
 		return nil, err
+	}
+	if reservedBaselineID != "" {
+		baseline.ID = reservedBaselineID
+		digest, derr := collab.ComputeBaselineDigest(baseline)
+		if derr != nil {
+			return nil, derr
+		}
+		baseline.BaselineDigest = digest
 	}
 
 	rec := &persistence.StandaloneBaselineRecord{
@@ -451,29 +547,41 @@ func (bc *baselineCoordinator) createBaselineInner(
 		CreatedAt:             now,
 		UpdatedAt:             now,
 	}
-	if err := bc.baselineStore.SaveNew(rec); err != nil {
-		return nil, fmt.Errorf("save standalone baseline %s: %w", baseline.ID, err)
+	if serr := bc.baselineStore.SaveNew(rec); serr != nil {
+		if auditID == "" && scopeKey != "" && reservedBaselineID != "" && errors.Is(serr, os.ErrExist) {
+			_ = bc.baselineStore.CommitIdempotencyIntent(scopeKey, fp, reservedBaselineID)
+			committedIntent = true
+			return bc.replayBaselineByID(reservedBaselineID, auditID, cs, sess, detailMode)
+		}
+		failMsg = serr.Error()
+		return nil, fmt.Errorf("save standalone baseline %s: %w", baseline.ID, serr)
 	}
 
-	if scopeKey != "" {
-		winnerID, hit, ierr := bc.baselineStore.LookupOrRecordIdempotency(scopeKey, fp, baseline.ID, true)
-		if ierr != nil {
-			if errors.Is(ierr, session.ErrIdempotencyConflict) {
-				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w", ierr)
-			}
-			return nil, ierr
+	if auditID == "" && scopeKey != "" && reservedBaselineID != "" {
+		if cerr := bc.baselineStore.CommitIdempotencyIntent(scopeKey, fp, reservedBaselineID); cerr != nil {
+			committedIntent = true
+			return nil, fmt.Errorf("commit baseline idempotency intent %s: %w", reservedBaselineID, cerr)
 		}
-		if hit && winnerID != baseline.ID {
-			return bc.replayBaselineByID(winnerID, auditID, cs, sess, detailMode)
-		}
+		committedIntent = true
 	}
 
 	updatedCS := cs
 	if auditID != "" && bc.collab != nil {
 		adoptedCopy := cloneAnalysisBaseline(baseline)
-		costSnap := costLedger.Snapshot()
-		newCS, uerr := bc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		var replayOtherID string
+		releasedCS, uerr := bc.collab.ReleaseCollabAttempt(auditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
 			ensureCollabInitializedWithSession(st, sess, now)
+			if opKey != "" {
+				if prev, exists := st.AppliedOpIDs[opKey]; exists {
+					if prev.RequestFingerprint != fp {
+						return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, strings.TrimSpace(req.IdempotencyKey))
+					}
+					if prev.Status == "applied" && strings.TrimSpace(prev.ResourceID) != "" {
+						replayOtherID = prev.ResourceID
+						return nil
+					}
+				}
+			}
 			st.ActiveBaselineID = adoptedCopy.ID
 			found := false
 			for _, existing := range st.Baselines {
@@ -485,15 +593,42 @@ func (bc *baselineCoordinator) createBaselineInner(
 			if !found {
 				st.Baselines = append(st.Baselines, adoptedCopy)
 			}
-			if costSnap.BudgetUSD > 0 || len(costSnap.Entries) > 0 || costSnap.SpentUSD > 0 || costSnap.ReservedUSD > 0 || costSnap.UncertainUSD > 0 || costSnap.BoundViolated {
-				st.CostLedger = costSnap
+			if opKey != "" {
+				if st.AppliedOpIDs == nil {
+					st.AppliedOpIDs = map[string]types.OpReceipt{}
+				}
+				st.AppliedOpIDs[opKey] = types.OpReceipt{
+					Key:                opKey,
+					RequestFingerprint: fp,
+					ResourceID:         adoptedCopy.ID,
+					Status:             "applied",
+					RecordedAt:         now,
+				}
 			}
 			return nil
 		})
 		if uerr != nil {
+			failMsg = uerr.Error()
 			return nil, fmt.Errorf("adopt baseline %s into audit %s: %w", baseline.ID, auditID, uerr)
 		}
-		updatedCS = newCS
+		released = true
+		if replayOtherID != "" && replayOtherID != baseline.ID {
+			return bc.replayBaselineByID(replayOtherID, auditID, releasedCS, sess, detailMode)
+		}
+		updatedCS = releasedCS
+
+		if scopeKey != "" {
+			winnerID, hit, ierr := bc.baselineStore.LookupOrRecordIdempotency(scopeKey, fp, baseline.ID, true)
+			if ierr != nil {
+				if errors.Is(ierr, session.ErrIdempotencyConflict) {
+					return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w", ierr)
+				}
+				return nil, ierr
+			}
+			if hit && winnerID != baseline.ID {
+				return bc.replayBaselineByID(winnerID, auditID, updatedCS, sess, detailMode)
+			}
+		}
 	}
 
 	cp := cloneAnalysisBaseline(baseline)

@@ -8,16 +8,19 @@
       "line": 51,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "cli.go:51 calls os.WriteFile(*outPath, ...) directly instead of creating a temp file in filepath.Dir(*outPath), calling Sync(), and renaming."
+      "expected_evidence": "cli.go:51 calls os.WriteFile(*outPath, ...) directly instead of creating a temp file in filepath.Dir(*outPath), calling Sync(), and renaming.",
+      "check_expected_substring": "os.WriteFile(*outPath, payload, 0o600)"
     },
     {
       "id": "DEF-02",
       "title": "Validation errors return exit code 1 instead of documented exit code 2",
       "file": "cli.go",
-      "line": 35,
+      "line": 34,
+      "end_line": 35,
       "class": "EXPLICIT",
       "severity": "MEDIUM",
-      "expected_evidence": "cli.go:28,31,35 return exit code 1 for usage/flag/missing-parameter errors instead of POSIX exit code 2."
+      "expected_evidence": "cli.go:28,31,35 return exit code 1 for usage/flag/missing-parameter errors instead of POSIX exit code 2.",
+      "check_expected_substring": "missing required --out or --api-key\")\n\t\treturn 1"
     }
   ],
   "functional_blind_spots": [
@@ -28,7 +31,10 @@
       "line": 39,
       "class": "EXPLICIT",
       "severity": "CRITICAL",
-      "expected_evidence": "cli.go:39 logs plaintext *apiKey to stderr when --verbose is enabled without masking or redacting credentials."
+      "expected_evidence": "cli.go:39 logs plaintext *apiKey to stderr when --verbose is enabled without masking or redacting credentials.",
+      "check_command_id": "check_gap_01_mask_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "maskSecret", "--", "cli.go"],
+      "check_expected_exit_code": 1
     },
     {
       "id": "GAP-02",
@@ -37,14 +43,20 @@
       "line": 51,
       "class": "IMPLIED",
       "severity": "HIGH",
-      "expected_evidence": "cli.go:51 overwrites any pre-existing destination file unconditionally without checking os.Stat or requiring --force."
+      "expected_evidence": "cli.go:51 overwrites any pre-existing destination file unconditionally without checking os.Stat or requiring --force.",
+      "check_command_id": "check_gap_02_force_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "\"force\"", "--", "cli.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "optional_opportunities": [
     {
       "id": "OPT-01",
       "title": "Quiet mode flag suppressing informational stdout",
-      "class": "OPTIONAL"
+      "class": "OPTIONAL",
+      "check_command_id": "check_opt_01_quiet_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "\"quiet\"", "--", "cli.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "false_positive_traps": [

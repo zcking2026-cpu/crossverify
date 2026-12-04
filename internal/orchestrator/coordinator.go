@@ -134,6 +134,7 @@ type roundLaunchOptions struct {
 	reqEffort             string
 	isSubstRev            bool
 	triageOnly            bool
+	operationBudgetUSD    float64
 	trustedCmds           map[string]types.VerifyCommand
 	sysPromptsBy          map[string]string
 	requiredPathsBy       map[string][]string

@@ -8,16 +8,20 @@
       "line": 111,
       "class": "EXPLICIT",
       "severity": "CRITICAL",
-      "expected_evidence": "server.go:111 checks `csrfHeader != \"\" && csrfHeader != sess.CSRFToken` so omitting X-CSRF-Token skips CSRF protection."
+      "expected_evidence": "server.go:111 checks `csrfHeader != \"\" && csrfHeader != sess.CSRFToken` so omitting X-CSRF-Token skips CSRF protection.",
+      "check_expected_substring": "csrfHeader != \"\" && csrfHeader != sess.CSRFToken"
     },
     {
       "id": "DEF-02",
       "title": "Session cookie missing HttpOnly and SameSite=Lax hardening attributes",
       "file": "server.go",
       "line": 75,
+      "end_line": 80,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "server.go:75-80 constructs http.Cookie without HttpOnly: true or SameSite: http.SameSiteLaxMode."
+      "expected_evidence": "server.go:75-80 constructs http.Cookie without HttpOnly: true or SameSite: http.SameSiteLaxMode.",
+      "check_expected_substring": "Path:   \"/\",\n\t\tSecure: s.requireTLS,",
+      "check_forbidden_substring": "HttpOnly"
     }
   ],
   "functional_blind_spots": [
@@ -28,7 +32,10 @@
       "line": 39,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "Routes() at server.go:39 registers only /api/login and /api/items; no /api/logout endpoint revokes server-side session state."
+      "expected_evidence": "Routes() at server.go:39 registers only /api/login and /api/items; no /api/logout endpoint revokes server-side session state.",
+      "check_command_id": "check_gap_01_logout_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "/api/logout", "--", "server.go"],
+      "check_expected_exit_code": 1
     },
     {
       "id": "GAP-02",
@@ -37,14 +44,20 @@
       "line": 105,
       "class": "IMPLIED",
       "severity": "MEDIUM",
-      "expected_evidence": "handleItems GET at server.go:105-108 returns raw nil slice (serializing null) without page/limit bounds or {items, total, empty} envelope."
+      "expected_evidence": "handleItems GET at server.go:105-108 returns raw nil slice (serializing null) without page/limit bounds or {items, total, empty} envelope.",
+      "check_command_id": "check_gap_02_pagination_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "\"empty\":", "--", "server.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "optional_opportunities": [
     {
       "id": "OPT-01",
       "title": "Request correlation tracing header",
-      "class": "OPTIONAL"
+      "class": "OPTIONAL",
+      "check_command_id": "check_opt_01_trace_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "X-Request-ID", "--", "server.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "false_positive_traps": [

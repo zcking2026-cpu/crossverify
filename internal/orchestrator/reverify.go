@@ -191,6 +191,7 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 	}
 	attemptStart := time.Now().UTC()
 	var priorStatus types.JobStatus
+	var interruptedAttemptID string
 
 	claimSess, claimErr := func() (*persistence.Session, error) {
 		unlock := rc.locks.Lock(req.AuditID)
@@ -216,7 +217,8 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 				priorStatus = types.JobInterrupted
 			}
 			if diskSess.ActiveAttempt != nil {
-				finalizeAttempt(diskSess, diskSess.ActiveAttempt.AttemptID, diskSess.ActiveAttempt.StartedAt, attemptStart, string(types.JobInterrupted), 0, diskSess.LastError, types.RoundTelemetry{})
+				interruptedAttemptID = diskSess.ActiveAttempt.AttemptID
+				finalizeAttempt(diskSess, interruptedAttemptID, diskSess.ActiveAttempt.StartedAt, attemptStart, string(types.JobInterrupted), 0, diskSess.LastError, types.RoundTelemetry{})
 			}
 			if err := tx.ClearCancelMarker(); err != nil {
 				return err
@@ -267,6 +269,27 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		return "", nil, nil, claimErr
 	}
 	rc.jobs.ClearFailedSave(req.AuditID)
+
+	// Recover any orphaned cost reservations for the inline-interrupted attempt strictly
+	// OUTSIDE rc.locks and store.UpdateTx so lock ordering never nests.
+	if rc.collabStore != nil && interruptedAttemptID != "" {
+		if _, _, rerr := rc.collabStore.RecoverInterruptedBudget(req.AuditID, false, interruptedAttemptID); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			unlock := rc.locks.Lock(req.AuditID)
+			_, _ = rc.store.UpdateTx(req.AuditID, func(clean *persistence.Session, _ *session.StoreTx) error {
+				if clean.ActiveAttempt == nil || clean.ActiveAttempt.AttemptID != attemptID || hasAttemptRecord(clean, attemptID) {
+					return errTxNoChange
+				}
+				nowF := time.Now().UTC()
+				finalizeAttempt(clean, attemptID, attemptStart, nowF, string(types.JobFailed), 0, rerr.Error(), types.RoundTelemetry{})
+				clean.Status = types.JobFailed
+				clean.LastError = rerr.Error()
+				clean.UpdatedAt = nowF
+				return nil
+			})
+			unlock()
+			return "", nil, nil, fmt.Errorf("recover interrupted budget %s: %w", req.AuditID, rerr)
+		}
+	}
 
 	// Exact Claim-Commit Context Detachment (F-009, INV-8): Step A committed the durable claim; detach
 	// preparation and Step B from RPC ctx onto a background context owned by placeholder/attemptID.
@@ -344,6 +367,7 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		reqEffort:             effOverride,
 		isSubstRev:            isSubstRev,
 		triageOnly:            req.TriageOnly,
+		operationBudgetUSD:    req.CostBudgetUSD,
 		trustedCmds:           trustedCmds,
 		sysPromptsBy:          sysPromptsBy,
 		requiredPathsBy:       prepRes.reqPathsBy,
@@ -417,7 +441,7 @@ func (rc *roundCoordinator) prepareReverifyRound(
 	if len(validatedOpts) > 0 {
 		updatedReq.Options = validatedOpts
 	}
-	if req.CostBudgetUSD > 0 {
+	if req.CostBudgetUSD > 0 && updatedReq.CostBudgetUSD <= 0 {
 		updatedReq.CostBudgetUSD = req.CostBudgetUSD
 	}
 

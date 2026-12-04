@@ -138,8 +138,8 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 		return BenchmarkFixture{}, errors.New("workspace directory has zero files")
 	}
 
-	// Verify ground truth file:line anchors resolve cleanly within workspace files.
-	checkAnchor := func(section string, items []GroundTruthItem) error {
+	// Verify ground truth file:line anchors and explicit claim-specific checks resolve cleanly.
+	checkAnchor := func(section string, items []GroundTruthItem, requireCheck bool) error {
 		for _, it := range items {
 			if strings.TrimSpace(it.ID) == "" || strings.TrimSpace(it.Title) == "" {
 				return fmt.Errorf("%s entry missing id or title: %+v", section, it)
@@ -155,17 +155,38 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 			if it.Line < 1 || it.Line > lineCount {
 				return fmt.Errorf("%s item %s line %d out of range [1,%d] in %s", section, it.ID, it.Line, lineCount, it.File)
 			}
+			if it.EndLine > 0 && (it.EndLine < it.Line || it.EndLine > lineCount) {
+				return fmt.Errorf("%s item %s end_line %d out of range [%d,%d] in %s", section, it.ID, it.EndLine, it.Line, lineCount, it.File)
+			}
+			if strings.TrimSpace(it.CheckCommandID) != "" {
+				if len(it.CheckCommandArgs) == 0 {
+					return fmt.Errorf("%s item %s defines check_command_id %q without check_command_args", section, it.ID, it.CheckCommandID)
+				}
+				if it.CheckExpectedExitCode == nil && !it.CheckExpectNonZeroExit && it.CheckExpectedOutput == "" {
+					return fmt.Errorf("%s item %s defines check_command_id %q without expected outcome", section, it.ID, it.CheckCommandID)
+				}
+			}
+			if requireCheck && !it.HasExplicitValidationCheck() {
+				return fmt.Errorf("%s item %s missing explicit claim-specific validation check", section, it.ID)
+			}
 		}
 		return nil
 	}
-	if err := checkAnchor("known_defects", gt.KnownDefects); err != nil {
+	if err := checkAnchor("known_defects", gt.KnownDefects, true); err != nil {
 		return BenchmarkFixture{}, err
 	}
-	if err := checkAnchor("functional_blind_spots", gt.FunctionalBlindSpots); err != nil {
+	if err := checkAnchor("functional_blind_spots", gt.FunctionalBlindSpots, true); err != nil {
 		return BenchmarkFixture{}, err
 	}
-	if err := checkAnchor("false_positive_traps", gt.FalsePositiveTraps); err != nil {
+	if err := checkAnchor("false_positive_traps", gt.FalsePositiveTraps, false); err != nil {
 		return BenchmarkFixture{}, err
+	}
+	for _, it := range gt.OptionalOpportunities {
+		if strings.TrimSpace(it.CheckCommandID) != "" {
+			if len(it.CheckCommandArgs) == 0 || (it.CheckExpectedExitCode == nil && !it.CheckExpectNonZeroExit && it.CheckExpectedOutput == "") {
+				return BenchmarkFixture{}, fmt.Errorf("optional_opportunities item %s has incomplete command check", it.ID)
+			}
+		}
 	}
 
 	return BenchmarkFixture{
@@ -265,7 +286,7 @@ func runConfigB(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 	if err != nil {
 		return ConfigRunMetrics{}, err
 	}
-	cfg, err := buildBenchmarkConfig(wsDir)
+	cfg, err := buildBenchmarkConfig(wsDir, &fix.GroundTruth)
 	if err != nil {
 		return ConfigRunMetrics{}, err
 	}
@@ -349,7 +370,7 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 	if err != nil {
 		return ConfigRunMetrics{}, err
 	}
-	cfg, err := buildBenchmarkConfig(wsDir)
+	cfg, err := buildBenchmarkConfig(wsDir, &fix.GroundTruth)
 	if err != nil {
 		return ConfigRunMetrics{}, err
 	}
@@ -526,10 +547,20 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 	}
 
 	// Step 5: Findings(validate) & Findings(replay) to cryptographically verify evidence and state digest.
+	preValidateList, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:  "list",
+		AuditID: startResp.AuditID,
+	})
+	if err != nil {
+		return ConfigRunMetrics{}, fmt.Errorf("Findings(list pre-validate): %w", err)
+	}
+	findingChecks := buildFindingValidationChecks(preValidateList.Findings, fix.GroundTruth, eng)
+
 	valResp, err := svc.Findings(ctx, transport.FindingsRequest{
 		Action:         "validate",
 		AuditID:        startResp.AuditID,
 		VerifyCommands: []string{"test"},
+		FindingChecks:  findingChecks,
 		IdempotencyKey: "bench-c-validate-" + fix.Archetype,
 	})
 	if err != nil {
@@ -754,7 +785,14 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 			continue
 		}
 		tid, isFP, isTrap, _ := eng.classifyFinding(enr.Lineage.ReviewerAlias, enr.Lineage.RawID)
-		hasServerEv := collab.HasQualifyingServerEvidence(enr.FindingID, enrMap, finalList.Evidence)
+		claimVerified := collab.HasClaimVerifiedEvidence(enr.FindingID, enrMap, finalList.Evidence)
+		hasServerEv := enr.ValidationState == types.ValidationConfirmed && claimVerified
+		if !isFP && !isTrap && (tid == "DEF-01" || tid == "DEF-02" || tid == "GAP-01" || tid == "GAP-02") {
+			if enr.ValidationState != types.ValidationConfirmed || !claimVerified {
+				return ConfigRunMetrics{}, fmt.Errorf("finding %s (%s) did not achieve claim-verified CONFIRMED status: state=%s claim_verified=%v",
+					enr.FindingID, tid, enr.ValidationState, claimVerified)
+			}
+		}
 		observed = append(observed, ObservedFinding{
 			CanonicalID:       enr.FindingID,
 			TargetID:          tid,
@@ -764,7 +802,7 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 			IsFalsePositive:   isFP,
 			IsTrapTriggered:   isTrap,
 			RequirementClass:  enr.RequirementClass,
-			Validated:         enr.ValidationState.IsQualifyingServerVerified(),
+			Validated:         hasServerEv,
 			HasServerEvidence: hasServerEv,
 			ValidationState:   enr.ValidationState,
 			Fixed:             verifiedFindingSet[enr.FindingID],
@@ -790,7 +828,45 @@ func matchedCostOrZero(v float64) float64 {
 	return v
 }
 
-func buildBenchmarkConfig(wsDir string) (*config.Config, error) {
+func buildFindingValidationChecks(findings []types.FindingEnrichment, gt GroundTruth, eng *replayEngine) []types.FindingValidationCheck {
+	gtByID := make(map[string]GroundTruthItem, len(gt.KnownDefects)+len(gt.FunctionalBlindSpots)+len(gt.OptionalOpportunities))
+	for _, it := range gt.KnownDefects {
+		gtByID[it.ID] = it
+	}
+	for _, it := range gt.FunctionalBlindSpots {
+		gtByID[it.ID] = it
+	}
+	for _, it := range gt.OptionalOpportunities {
+		gtByID[it.ID] = it
+	}
+	var checks []types.FindingValidationCheck
+	for _, enr := range findings {
+		tid, isFP, isTrap, _ := eng.classifyFinding(enr.Lineage.ReviewerAlias, enr.Lineage.RawID)
+		if isFP || isTrap {
+			continue
+		}
+		gtItem, ok := gtByID[tid]
+		if !ok || !gtItem.HasExplicitValidationCheck() {
+			continue
+		}
+		chk := types.FindingValidationCheck{
+			FindingID:          enr.FindingID,
+			ExpectedSubstring:  gtItem.CheckExpectedSubstring,
+			ForbiddenSubstring: gtItem.CheckForbiddenSubstring,
+			CommandID:          gtItem.CheckCommandID,
+			ExpectNonZeroExit:  gtItem.CheckExpectNonZeroExit,
+			ExpectedOutput:     gtItem.CheckExpectedOutput,
+		}
+		if gtItem.CheckExpectedExitCode != nil {
+			code := *gtItem.CheckExpectedExitCode
+			chk.ExpectedExitCode = &code
+		}
+		checks = append(checks, chk)
+	}
+	return checks
+}
+
+func buildBenchmarkConfig(wsDir string, gt *GroundTruth) (*config.Config, error) {
 	cfg := config.DefaultConfig()
 	cfg.Defaults.WaitSeconds = matchedReplayWaitSeconds
 	cfg.Defaults.MaxRounds = 3
@@ -834,13 +910,36 @@ func buildBenchmarkConfig(wsDir string) (*config.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("normalize workspace %q: %w", wsDir, err)
 	}
-	cfg.Projects[normWS] = config.ProjectConfig{
-		VerifyCommands: map[string]types.VerifyCommand{
-			"test": {
-				Cmd:            []string{"go", "test", "-count=1", "./..."},
-				TimeoutSeconds: 30,
-			},
+	cmds := map[string]types.VerifyCommand{
+		"test": {
+			Cmd:            []string{"go", "test", "-count=1", "./..."},
+			TimeoutSeconds: 30,
 		},
+	}
+	if gt != nil {
+		var allItems []GroundTruthItem
+		allItems = append(allItems, gt.KnownDefects...)
+		allItems = append(allItems, gt.FunctionalBlindSpots...)
+		allItems = append(allItems, gt.OptionalOpportunities...)
+		for _, it := range allItems {
+			cid := strings.TrimSpace(it.CheckCommandID)
+			if cid == "" || len(it.CheckCommandArgs) == 0 {
+				continue
+			}
+			if prev, exists := cmds[cid]; exists {
+				if !slices.Equal(prev.Cmd, it.CheckCommandArgs) {
+					return nil, fmt.Errorf("conflicting verify command %q in ground truth", cid)
+				}
+				continue
+			}
+			cmds[cid] = types.VerifyCommand{
+				Cmd:            slices.Clone(it.CheckCommandArgs),
+				TimeoutSeconds: 15,
+			}
+		}
+	}
+	cfg.Projects[normWS] = config.ProjectConfig{
+		VerifyCommands: cmds,
 	}
 	return cfg, nil
 }
@@ -1308,12 +1407,16 @@ func validateAndBuildRoundOutcome(
 func (e *replayEngine) buildRound1Findings(alias string) []types.Finding {
 	gt := e.fix.GroundTruth
 	toFinding := func(it GroundTruthItem, stage int) types.Finding {
+		loc := fmt.Sprintf("%s:%d", it.File, it.Line)
+		if it.EndLine > it.Line {
+			loc = fmt.Sprintf("%s:%d-%d", it.File, it.Line, it.EndLine)
+		}
 		return types.Finding{
 			ID:                     it.ID,
 			Stage:                  stage,
 			Severity:               it.Severity,
 			Status:                 types.StatusOpen,
-			Location:               fmt.Sprintf("%s:%d", it.File, it.Line),
+			Location:               loc,
 			Summary:                it.Title,
 			Evidence:               it.ExpectedEvidence,
 			CounterexampleOrImpact: it.ExpectedEvidence,

@@ -119,13 +119,14 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		ContentSHA256  string             `json:"content_sha256,omitempty"`
 		OutputDigest   string             `json:"output_digest,omitempty"`
 		ServerObserved bool               `json:"server_observed"`
+		ClaimVerified  bool               `json:"claim_verified,omitempty"`
 		FindingIDs     []string           `json:"finding_ids,omitempty"`
 	}
 	evidenceSnapshots := make([]replayEvidenceDigest, 0, len(evList))
 	for _, ev := range evList {
 		if id := strings.TrimSpace(ev.ID); id != "" {
-			if prev, dup := evByID[id]; dup && prev.ServerObserved != ev.ServerObserved {
-				mismatches = append(mismatches, fmt.Sprintf("duplicate evidence id %q has conflicting server_observed flags", id))
+			if prev, dup := evByID[id]; dup && (prev.ServerObserved != ev.ServerObserved || prev.ClaimVerified != ev.ClaimVerified) {
+				mismatches = append(mismatches, fmt.Sprintf("duplicate evidence id %q has conflicting provenance flags", id))
 			}
 			evByID[id] = ev
 		}
@@ -136,6 +137,7 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 			ContentSHA256:  ev.ContentSHA256,
 			OutputDigest:   ev.OutputDigest,
 			ServerObserved: ev.ServerObserved,
+			ClaimVerified:  ev.ClaimVerified,
 			FindingIDs:     sortedStringsCopy(ev.FindingIDs),
 		})
 	}
@@ -161,7 +163,11 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 			mismatches = append(mismatches, fmt.Sprintf("finding map key %q mismatches enrichment finding_id %q", fid, enr.FindingID))
 		}
 		if enr.ValidationState.IsQualifyingServerVerified() && !HasQualifyingServerEvidence(fid, in.Enrichments, in.Evidence) {
-			mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state %s without server-observed evidence", fid, enr.ValidationState))
+			if enr.ValidationState == types.ValidationConfirmed {
+				mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state CONFIRMED without server-observed evidence (claim_verified=true required)", fid))
+			} else {
+				mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state %s without server-observed evidence", fid, enr.ValidationState))
+			}
 		}
 		findingSnapshots = append(findingSnapshots, replayFindingDigest{
 			Key:                   fid,

@@ -1,0 +1,882 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"crossverify/internal/config"
+	"crossverify/internal/types"
+)
+
+func TestMagpiePreflightBypassRemovedFailClosed(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{
+				"role":    "assistant",
+				"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+			}}},
+			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+		})
+	}))
+	defer srv.Close()
+
+	pricing := types.ModelPricing{InputPer1M: 1.0, OutputPer1M: 2.0}
+	badMultipliers := []struct {
+		name string
+		mult float64
+	}{
+		{name: "zero", mult: 0},
+		{name: "below_one", mult: 0.99},
+		{name: "negative", mult: -1.5},
+		{name: "nan", mult: math.NaN()},
+		{name: "pos_inf", mult: math.Inf(1)},
+		{name: "neg_inf", mult: math.Inf(-1)},
+	}
+
+	for _, tc := range badMultipliers {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			httpHits.Store(0)
+			cfg := &config.Config{
+				Providers: map[string]config.ProviderConfig{
+					"magpie": {
+						Type:                      config.ProviderTypeMagpie,
+						BaseURL:                   srv.URL + "/v1",
+						APIKey:                    "mag-key",
+						SupportsPreflightCount:    true,
+						BillingOverheadMultiplier: tc.mult,
+						Pricing: map[string]types.ModelPricing{
+							"priced-model": pricing,
+						},
+					},
+				},
+			}
+			eng := NewMultiProviderEngine(cfg, nil)
+			_, err := eng.RunRound(context.Background(), RoundRequest{
+				AuditID:      "aud_f007_" + tc.name,
+				AuditType:    types.AuditCodeDelivery,
+				Target:       types.ModelConfig{Alias: "priced", Provider: "magpie", Model: "priced-model"},
+				Sandbox:      sb,
+				SystemPrompt: "sys",
+				UserPrompt:   "user",
+				Round:        1,
+				MaxTurns:     3,
+				CostLedger:   NewCostLedger(1.0, nil),
+			}, nil)
+			if !errors.Is(err, ErrUnboundedGatewayBilling) {
+				t.Fatalf("expected ErrUnboundedGatewayBilling for %s multiplier=%v, got %v", tc.name, tc.mult, err)
+			}
+			if httpHits.Load() != 0 {
+				t.Fatalf("expected ZERO HTTP requests on unbounded Magpie gateway (%s), got %d", tc.name, httpHits.Load())
+			}
+		})
+	}
+
+	t.Run("explicit_finite_multiplier_succeeds_without_preflight_label", func(t *testing.T) {
+		httpHits.Store(0)
+		p := NewMagpieProvider("magpie_bounded", config.ProviderConfig{
+			Type:                      config.ProviderTypeMagpie,
+			BaseURL:                   srv.URL + "/v1",
+			APIKey:                    "mag-key",
+			SupportsPreflightCount:    true,
+			BillingOverheadMultiplier: 1.25,
+		})
+		for _, dialect := range []string{config.APIFormatOpenAIChat, config.APIFormatAnthropicMessages} {
+			bound, err := p.EstimateMaxBillableUnits(ProviderChatRequest{
+				Model:          types.ModelConfig{Model: "priced-model", APIFormat: dialect},
+				Dialect:        dialect,
+				Messages:       []CanonicalMessage{{Role: "user", Content: "check"}},
+				BudgetEnforced: true,
+				Pricing:        &pricing,
+			})
+			if err != nil {
+				t.Fatalf("EstimateMaxBillableUnits(%s) failed: %v", dialect, err)
+			}
+			if strings.Contains(bound.Source, "+preflight") {
+				t.Fatalf("Bound.Source must never emit +preflight, got %q", bound.Source)
+			}
+			if want := "magpie:" + dialect + ":wire_bytes"; bound.Source != want {
+				t.Fatalf("Bound.Source = %q, want %q", bound.Source, want)
+			}
+			if bound.MaxCostUSD <= 0 {
+				t.Fatalf("expected positive MaxCostUSD, got %v", bound.MaxCostUSD)
+			}
+		}
+
+		cfg := &config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"magpie": {
+					Type:                      config.ProviderTypeMagpie,
+					BaseURL:                   srv.URL + "/v1",
+					APIKey:                    "mag-key",
+					SupportsPreflightCount:    true,
+					BillingOverheadMultiplier: 1.0,
+					Pricing: map[string]types.ModelPricing{
+						"priced-model": pricing,
+					},
+				},
+			},
+		}
+		ledger := NewCostLedger(1.0, nil)
+		_, err := NewMultiProviderEngine(cfg, nil).RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_f007_ok",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "priced", Provider: "magpie", Model: "priced-model"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     3,
+			CostLedger:   ledger,
+		}, nil)
+		if err != nil {
+			t.Fatalf("expected Magpie with BillingOverheadMultiplier=1.0 to succeed, got %v", err)
+		}
+		if httpHits.Load() != 1 {
+			t.Fatalf("expected 1 HTTP hit, got %d", httpHits.Load())
+		}
+	})
+}
+
+func TestEgressPolicyContextHelpersNilSafeAndImmutable(t *testing.T) {
+	if got := EgressPolicyFromContext(nil); got != nil {
+		t.Fatalf("expected nil from nil ctx, got %+v", got)
+	}
+	ctxNil := WithEgressPolicy(nil, nil)
+	if ctxNil == nil || EgressPolicyFromContext(ctxNil) != nil {
+		t.Fatalf("WithEgressPolicy(nil, nil) returned invalid ctx/policy")
+	}
+
+	orig := &config.EgressPolicy{
+		LocalOnly:        true,
+		AllowedProviders: []string{"magpie"},
+		AllowedHosts:     []string{"127.0.0.1"},
+	}
+	ctxWith := WithEgressPolicy(context.Background(), orig)
+	orig.AllowedHosts[0] = "evil.example.com"
+	orig.LocalOnly = false
+
+	got := EgressPolicyFromContext(ctxWith)
+	if got == nil || !got.LocalOnly || len(got.AllowedHosts) != 1 || got.AllowedHosts[0] != "127.0.0.1" {
+		t.Fatalf("expected immutable policy snapshot in context, got %+v", got)
+	}
+}
+
+func TestConcurrentRequestScopedEgressPolicySharedAdapters(t *testing.T) {
+	var redirTargetHits atomic.Int32
+	redirTargetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirTargetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirTargetSrv.Close()
+
+	var deniedModelHits atomic.Int32
+	var chatHits atomic.Int32
+	var redirHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/messages":
+			redirHits.Add(1)
+			http.Redirect(w, r, redirTargetSrv.URL+"/v1/messages", http.StatusFound)
+			return
+		case "/v1/chat/completions":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "model-denied") {
+				deniedModelHits.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			chatHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": "ok"},
+				}},
+				"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+
+	// 1. Single shared MagpieProvider concurrently executing Goroutines A, B, C, D.
+	sharedMagpie := NewMagpieProvider("magpie_shared", config.ProviderConfig{
+		Type:    config.ProviderTypeMagpie,
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "mag-key",
+	})
+	checked, ok := sharedMagpie.client.Transport.(*egressCheckedTransport)
+	if !ok {
+		t.Fatalf("expected NewProviderHTTPClient to install *egressCheckedTransport even when static policy is nil, got %T", sharedMagpie.client.Transport)
+	}
+	if lt, ok := checked.localTransport.(*http.Transport); !ok || lt.Proxy != nil {
+		t.Fatalf("expected localTransport.Proxy == nil, got %+v", checked.localTransport)
+	}
+
+	const iterations = 6
+	var wg sync.WaitGroup
+	for i := 0; i < iterations; i++ {
+		// Goroutine A: AllowedHosts permitting test server -> succeeds
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := WithEgressPolicy(context.Background(), &config.EgressPolicy{
+				AllowedHosts: []string{hostPort},
+			})
+			resp, err := sharedMagpie.Chat(ctx, ProviderChatRequest{
+				Model:    types.ModelConfig{Model: "model-allowed", APIFormat: config.APIFormatOpenAIChat},
+				Dialect:  config.APIFormatOpenAIChat,
+				Messages: []CanonicalMessage{{Role: "user", Content: "ping"}},
+			})
+			if err != nil || resp.AssistantText != "ok" {
+				t.Errorf("Goroutine A (allowed host) failed: resp=%+v err=%v", resp, err)
+			}
+		}()
+
+		// Goroutine B: AllowedHosts denying test server -> ErrEgressPolicyDenied with ZERO HTTP hits
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := WithEgressPolicy(context.Background(), &config.EgressPolicy{
+				AllowedHosts: []string{"api.allowed-elsewhere.example"},
+			})
+			_, err := sharedMagpie.Chat(ctx, ProviderChatRequest{
+				Model:    types.ModelConfig{Model: "model-denied", APIFormat: config.APIFormatOpenAIChat},
+				Dialect:  config.APIFormatOpenAIChat,
+				Messages: []CanonicalMessage{{Role: "user", Content: "ping"}},
+			})
+			if !errors.Is(err, ErrEgressPolicyDenied) {
+				t.Errorf("Goroutine B expected ErrEgressPolicyDenied, got %v", err)
+			}
+		}()
+
+		// Goroutine C: LocalOnly: true -> selects localTransport and succeeds on loopback
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := WithEgressPolicy(context.Background(), &config.EgressPolicy{
+				LocalOnly: true,
+			})
+			resp, err := sharedMagpie.Chat(ctx, ProviderChatRequest{
+				Model:    types.ModelConfig{Model: "model-local", APIFormat: config.APIFormatOpenAIChat},
+				Dialect:  config.APIFormatOpenAIChat,
+				Messages: []CanonicalMessage{{Role: "user", Content: "ping"}},
+			})
+			if err != nil || resp.AssistantText != "ok" {
+				t.Errorf("Goroutine C (local_only) failed: resp=%+v err=%v", resp, err)
+			}
+		}()
+
+		// Goroutine D: 3xx redirect endpoint -> fails closed with ErrRedirectBlocked
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := WithEgressPolicy(context.Background(), &config.EgressPolicy{
+				AllowedHosts: []string{hostPort},
+			})
+			_, err := sharedMagpie.Chat(ctx, ProviderChatRequest{
+				Model:    types.ModelConfig{Model: "model-redir", APIFormat: config.APIFormatAnthropicMessages},
+				Dialect:  config.APIFormatAnthropicMessages,
+				Messages: []CanonicalMessage{{Role: "user", Content: "ping"}},
+			})
+			if !errors.Is(err, ErrRedirectBlocked) {
+				t.Errorf("Goroutine D expected ErrRedirectBlocked, got %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if deniedModelHits.Load() != 0 {
+		t.Fatalf("Goroutine B hit server %d times despite ErrEgressPolicyDenied", deniedModelHits.Load())
+	}
+	if redirTargetHits.Load() != 0 {
+		t.Fatalf("Goroutine D hit redirect target %d times despite ErrRedirectBlocked", redirTargetHits.Load())
+	}
+	if chatHits.Load() != 2*iterations {
+		t.Fatalf("expected %d successful chat hits (A+C), got %d", 2*iterations, chatHits.Load())
+	}
+	if redirHits.Load() != iterations {
+		t.Fatalf("expected %d redirect probe hits (D), got %d", iterations, redirHits.Load())
+	}
+
+	// 2. Also verify shared OpenAICompatProvider concurrently across allowed, denied, and RunRound workspaces.
+	var oaiDeniedHits atomic.Int32
+	oaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "DENIED_WORKSPACE") {
+			oaiDeniedHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				},
+			}},
+		})
+	}))
+	defer oaiSrv.Close()
+
+	sharedOAI := NewOpenAICompatProvider("oai_shared", config.ProviderConfig{
+		Type:    config.ProviderTypeOpenAICompat,
+		BaseURL: oaiSrv.URL + "/v1",
+		APIKey:  "k",
+	})
+	oaiHostPort := strings.TrimPrefix(oaiSrv.URL, "http://")
+	reg := NewProviderRegistry()
+	reg.RegisterProvider(sharedOAI)
+	eng := NewMultiProviderEngineWithRegistry(&config.Config{}, reg, nil)
+	sb := makeTempWorkspace(t)
+
+	var oaiWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		oaiWG.Add(2)
+		go func() {
+			defer oaiWG.Done()
+			_, err := eng.RunRound(context.Background(), RoundRequest{
+				AuditID:      "aud_ws_allow",
+				AuditType:    types.AuditCodeDelivery,
+				Target:       types.ModelConfig{Alias: "oai", Provider: "oai_shared", Model: "gpt-5"},
+				Sandbox:      sb,
+				SystemPrompt: "sys",
+				UserPrompt:   "ALLOWED_WORKSPACE",
+				Round:        1,
+				MaxTurns:     2,
+				EgressPolicy: &config.EgressPolicy{AllowedHosts: []string{oaiHostPort}},
+			}, nil)
+			if err != nil {
+				t.Errorf("RunRound allowed workspace failed: %v", err)
+			}
+		}()
+		go func() {
+			defer oaiWG.Done()
+			_, err := eng.RunRound(context.Background(), RoundRequest{
+				AuditID:      "aud_ws_deny",
+				AuditType:    types.AuditCodeDelivery,
+				Target:       types.ModelConfig{Alias: "oai", Provider: "oai_shared", Model: "gpt-5"},
+				Sandbox:      sb,
+				SystemPrompt: "sys",
+				UserPrompt:   "DENIED_WORKSPACE",
+				Round:        1,
+				MaxTurns:     2,
+				EgressPolicy: &config.EgressPolicy{AllowedHosts: []string{"not-this-host.example"}},
+			}, nil)
+			if !errors.Is(err, ErrEgressPolicyDenied) {
+				t.Errorf("RunRound denied workspace expected ErrEgressPolicyDenied, got %v", err)
+			}
+		}()
+	}
+	oaiWG.Wait()
+	if oaiDeniedHits.Load() != 0 {
+		t.Fatalf("denied workspace reached OAI server %d times", oaiDeniedHits.Load())
+	}
+
+	// 3. Ambient HTTP_PROXY/HTTPS_PROXY + active transport Proxy verification:
+	// Verify LocalOnly: true selects localTransport (Proxy == nil) and bypasses an active proxy
+	// that normalTransport WOULD route through.
+	var trapHits atomic.Int32
+	trapProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer trapProxy.Close()
+
+	t.Setenv("HTTP_PROXY", trapProxy.URL)
+	t.Setenv("HTTPS_PROXY", trapProxy.URL)
+
+	trapURL, err := url.Parse(trapProxy.URL)
+	if err != nil {
+		t.Fatalf("parse trap proxy URL: %v", err)
+	}
+	dt, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || dt == nil {
+		t.Fatalf("expected *http.Transport as http.DefaultTransport")
+	}
+	origProxy := dt.Proxy
+	t.Cleanup(func() {
+		dt.Proxy = origProxy
+	})
+	dt.Proxy = http.ProxyURL(trapURL)
+	proxiedMagpie := NewMagpieProvider("magpie_proxied", config.ProviderConfig{
+		Type:    config.ProviderTypeMagpie,
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "mag-key",
+	})
+	dt.Proxy = origProxy
+
+	// Control without LocalOnly uses normalTransport -> hits trap proxy (1 hit).
+	_, ctrlErr := proxiedMagpie.Chat(WithEgressPolicy(context.Background(), &config.EgressPolicy{
+		AllowedHosts: []string{hostPort},
+	}), ProviderChatRequest{
+		Model:    types.ModelConfig{Model: "model-proxy-ctrl", APIFormat: config.APIFormatOpenAIChat},
+		Dialect:  config.APIFormatOpenAIChat,
+		Messages: []CanonicalMessage{{Role: "user", Content: "ping"}},
+	})
+	if ctrlErr == nil || trapHits.Load() != 1 {
+		t.Fatalf("expected non-LocalOnly control call to route via trap proxy (hits=1), got err=%v hits=%d", ctrlErr, trapHits.Load())
+	}
+
+	// Concurrent LocalOnly=true calls on the same shared adapter bypass trap proxy completely (0 additional hits).
+	var proxyWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		proxyWG.Add(1)
+		go func() {
+			defer proxyWG.Done()
+			ctx := WithEgressPolicy(context.Background(), &config.EgressPolicy{LocalOnly: true})
+			resp, err := proxiedMagpie.Chat(ctx, ProviderChatRequest{
+				Model:    types.ModelConfig{Model: "model-local", APIFormat: config.APIFormatOpenAIChat},
+				Dialect:  config.APIFormatOpenAIChat,
+				Messages: []CanonicalMessage{{Role: "user", Content: "ping"}},
+			})
+			if err != nil || resp.AssistantText != "ok" {
+				t.Errorf("LocalOnly call failed to bypass trap proxy: resp=%+v err=%v", resp, err)
+			}
+		}()
+	}
+	proxyWG.Wait()
+	if trapHits.Load() != 1 {
+		t.Fatalf("expected 0 trap proxy hits for concurrent LocalOnly calls (total hits=1), got %d", trapHits.Load())
+	}
+}
+
+type fakeBudgetStore struct {
+	mu           sync.Mutex
+	snap         types.CostLedgerSnapshot
+	reserveErr   error
+	settleErr    error
+	uncertainErr error
+	releaseErr   error
+	snapshotErr  error
+	reserveCalls atomic.Int32
+	settleCalls  atomic.Int32
+	releaseCalls atomic.Int32
+	uncertCalls  atomic.Int32
+}
+
+func newFakeBudgetStore(initial types.CostLedgerSnapshot) *fakeBudgetStore {
+	return &fakeBudgetStore{snap: initial}
+}
+
+func (s *fakeBudgetStore) cloneSnapLocked() types.CostLedgerSnapshot {
+	cp := s.snap
+	cp.Entries = append([]types.CostEntry(nil), s.snap.Entries...)
+	return cp
+}
+
+func (s *fakeBudgetStore) Reserve(operationBudgetUSD float64, entry types.CostEntry) (types.CostEntry, types.CostLedgerSnapshot, error) {
+	s.reserveCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reserveErr != nil {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, s.reserveErr
+	}
+	effBudget := effectiveBudgetUSD(operationBudgetUSD, s.snap.BudgetUSD)
+	if effBudget > 0 {
+		s.snap.BudgetUSD = effBudget
+		if s.snap.BoundViolated {
+			return types.CostEntry{}, types.CostLedgerSnapshot{}, fmt.Errorf("%w: %s", ErrProviderBillingBoundViolated, s.snap.BoundViolationReason)
+		}
+		projected := s.snap.SpentUSD + s.snap.ReservedUSD + s.snap.UncertainUSD + entry.ReservedUSD
+		if projected > effBudget+1e-12 {
+			return types.CostEntry{}, types.CostLedgerSnapshot{}, fmt.Errorf("%w: projected %.6f > %.6f", ErrCostBudgetExceeded, projected, effBudget)
+		}
+	}
+	s.snap.ReservedUSD += entry.ReservedUSD
+	s.snap.Entries = append(s.snap.Entries, entry)
+	return entry, s.cloneSnapLocked(), nil
+}
+
+func (s *fakeBudgetStore) Settle(reservationID string, actualUSD float64, usageComplete bool, checkBound bool) (types.CostLedgerSnapshot, bool, error) {
+	s.settleCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settleErr != nil {
+		return types.CostLedgerSnapshot{}, false, s.settleErr
+	}
+	for i := range s.snap.Entries {
+		e := &s.snap.Entries[i]
+		if e.ReservationID != reservationID {
+			continue
+		}
+		if e.Status != "reserved" {
+			return types.CostLedgerSnapshot{}, false, fmt.Errorf("reservation %q in state %q", reservationID, e.Status)
+		}
+		s.snap.ReservedUSD -= e.ReservedUSD
+		if s.snap.ReservedUSD < 1e-12 {
+			s.snap.ReservedUSD = 0
+		}
+		s.snap.SpentUSD += actualUSD
+		e.ActualUSD = actualUSD
+		e.UsageComplete = usageComplete
+		if checkBound && actualUSD > e.ReservedUSD+costFloatTolerance {
+			s.snap.BoundViolated = true
+			s.snap.BoundViolationReason = fmt.Sprintf("reservation %s exceeded bound", reservationID)
+			e.BoundViolated = true
+			e.Status = "bound_violated"
+			return s.cloneSnapLocked(), true, nil
+		}
+		e.Status = "settled"
+		return s.cloneSnapLocked(), false, nil
+	}
+	return types.CostLedgerSnapshot{}, false, fmt.Errorf("unknown reservation %q", reservationID)
+}
+
+func (s *fakeBudgetStore) MarkUncertain(reservationID string) (types.CostLedgerSnapshot, error) {
+	s.uncertCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uncertainErr != nil {
+		return types.CostLedgerSnapshot{}, s.uncertainErr
+	}
+	for i := range s.snap.Entries {
+		e := &s.snap.Entries[i]
+		if e.ReservationID != reservationID || e.Status != "reserved" {
+			continue
+		}
+		s.snap.ReservedUSD -= e.ReservedUSD
+		if s.snap.ReservedUSD < 1e-12 {
+			s.snap.ReservedUSD = 0
+		}
+		s.snap.UncertainUSD += e.ReservedUSD
+		e.UncertainUSD = e.ReservedUSD
+		e.Status = "uncertain"
+		break
+	}
+	return s.cloneSnapLocked(), nil
+}
+
+func (s *fakeBudgetStore) Release(reservationID string) (types.CostLedgerSnapshot, error) {
+	s.releaseCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.releaseErr != nil {
+		return types.CostLedgerSnapshot{}, s.releaseErr
+	}
+	for i := range s.snap.Entries {
+		e := &s.snap.Entries[i]
+		if e.ReservationID != reservationID || e.Status != "reserved" {
+			continue
+		}
+		s.snap.ReservedUSD -= e.ReservedUSD
+		if s.snap.ReservedUSD < 1e-12 {
+			s.snap.ReservedUSD = 0
+		}
+		e.Status = "released"
+		break
+	}
+	return s.cloneSnapLocked(), nil
+}
+
+func (s *fakeBudgetStore) Snapshot() (types.CostLedgerSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshotErr != nil {
+		return types.CostLedgerSnapshot{}, s.snapshotErr
+	}
+	return s.cloneSnapLocked(), nil
+}
+
+func TestDoWithRetryAndBreakerConservativeFailureAndStoreHooks(t *testing.T) {
+	pricing := types.ModelPricing{InputPer1M: 10.0, OutputPer1M: 20.0}
+	bound := BillableUpperBound{
+		MaxInputTokens:  1000,
+		MaxOutputTokens: 500,
+		MaxCostUSD:      0.50,
+		Pricing:         pricing,
+	}
+
+	t.Run("pre_send_errors_release_reservation", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+		}{
+			{name: "egress_denied", err: ErrEgressPolicyDenied},
+			{name: "egress_wrapped", err: &ProviderError{Provider: "p", Code: "egress_denied", Err: ErrEgressPolicyDenied}},
+			{name: "dial_refused", err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}},
+			{name: "dns_error", err: &net.DNSError{Err: "no such host", Name: "bad.example"}},
+			{name: "request_build_error", err: &ProviderError{Provider: "p", Code: "request_build_error", Err: errors.New("bad url")}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+				ledger := NewCostLedgerWithStore(2.0, store)
+				_, gotErr := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+					Provider:       "p",
+					Model:          "m",
+					Ledger:         ledger,
+					Bound:          bound,
+					Pricing:        pricing,
+					BudgetEnforced: true,
+					MaxRetries:     0,
+				}, func(ctx context.Context) (ProviderChatResponse, error) {
+					return ProviderChatResponse{}, tc.err
+				})
+				if gotErr == nil {
+					t.Fatalf("expected error")
+				}
+				snap := ledger.Snapshot()
+				if snap.ReservedUSD != 0 || snap.UncertainUSD != 0 || store.releaseCalls.Load() != 1 || store.uncertCalls.Load() != 0 {
+					t.Fatalf("expected Release on pre-send error %s, got snap=%+v release=%d uncert=%d",
+						tc.name, snap, store.releaseCalls.Load(), store.uncertCalls.Load())
+				}
+				if len(snap.Entries) != 1 || snap.Entries[0].Status != "released" || snap.Entries[0].OwnerPID != os.Getpid() {
+					t.Fatalf("expected released CostEntry with OwnerPID=%d, got %+v", os.Getpid(), snap.Entries)
+				}
+				if snap.Entries[0].ReservationID == "res_000001" || !strings.HasPrefix(snap.Entries[0].ReservationID, "res_") {
+					t.Fatalf("expected collision-resistant random reservation ID, got %q", snap.Entries[0].ReservationID)
+				}
+			})
+		}
+	})
+
+	t.Run("post_dispatch_cancel_marks_uncertain_not_release", func(t *testing.T) {
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+		ledger := NewCostLedgerWithStore(2.0, store)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := DoWithRetryAndBreaker(ctx, RetryOptions{
+			Provider:       "p",
+			Model:          "m",
+			Ledger:         ledger,
+			Bound:          bound,
+			Pricing:        pricing,
+			BudgetEnforced: true,
+			MaxRetries:     2,
+		}, func(callCtx context.Context) (ProviderChatResponse, error) {
+			cancel()
+			return ProviderChatResponse{}, &ProviderError{Provider: "p", Code: "transport_error", Err: context.Canceled}
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		snap := ledger.Snapshot()
+		if snap.UncertainUSD != 0.50 || snap.ReservedUSD != 0 || store.uncertCalls.Load() != 1 || store.releaseCalls.Load() != 0 {
+			t.Fatalf("post-dispatch cancellation MUST call MarkUncertain (not Release), snap=%+v uncert=%d release=%d",
+				snap, store.uncertCalls.Load(), store.releaseCalls.Load())
+		}
+		if len(snap.Entries) != 1 || snap.Entries[0].Status != "uncertain" {
+			t.Fatalf("expected entry status uncertain, got %+v", snap.Entries)
+		}
+	})
+
+	t.Run("socket_write_and_read_errors_mark_uncertain_not_release", func(t *testing.T) {
+		for _, op := range []string{"write", "read"} {
+			t.Run("op_"+op, func(t *testing.T) {
+				store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+				ledger := NewCostLedgerWithStore(2.0, store)
+				_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+					Provider:       "p",
+					Model:          "m",
+					Ledger:         ledger,
+					Bound:          bound,
+					Pricing:        pricing,
+					BudgetEnforced: true,
+					MaxRetries:     0,
+				}, func(ctx context.Context) (ProviderChatResponse, error) {
+					return ProviderChatResponse{}, &ProviderError{
+						Provider: "p",
+						Code:     "transport_error",
+						Err:      &net.OpError{Op: op, Net: "tcp", Err: errors.New("broken pipe")},
+					}
+				})
+				if err == nil {
+					t.Fatalf("expected error")
+				}
+				snap := ledger.Snapshot()
+				if snap.UncertainUSD != 0.50 || snap.ReservedUSD != 0 || store.uncertCalls.Load() != 1 || store.releaseCalls.Load() != 0 {
+					t.Fatalf("socket %s error MUST call MarkUncertain (not Release), snap=%+v uncert=%d release=%d",
+						op, snap, store.uncertCalls.Load(), store.releaseCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("budget_store_reserve_error_zero_outbound_calls", func(t *testing.T) {
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+		store.reserveErr = errors.New("disk full during reserve")
+		ledger := NewCostLedgerWithStore(2.0, store)
+		var sendCalls atomic.Int32
+		_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:       "p",
+			Model:          "m",
+			Ledger:         ledger,
+			Bound:          bound,
+			Pricing:        pricing,
+			BudgetEnforced: true,
+			MaxRetries:     2,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			sendCalls.Add(1)
+			return ProviderChatResponse{}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("expected store reserve error, got %v", err)
+		}
+		if sendCalls.Load() != 0 {
+			t.Fatalf("expected ZERO outbound sendFn calls when BudgetStore.Reserve fails, got %d", sendCalls.Load())
+		}
+	})
+
+	t.Run("budget_store_release_error_retains_reservation_conservatively", func(t *testing.T) {
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+		store.releaseErr = errors.New("io error during release")
+		ledger := NewCostLedgerWithStore(2.0, store)
+		_, _ = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:       "p",
+			Model:          "m",
+			Ledger:         ledger,
+			Bound:          bound,
+			Pricing:        pricing,
+			BudgetEnforced: true,
+			MaxRetries:     0,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			return ProviderChatResponse{}, ErrEgressPolicyDenied
+		})
+		snap := ledger.Snapshot()
+		if snap.ReservedUSD != 0.50 || len(snap.Entries) != 1 || snap.Entries[0].Status != "reserved" {
+			t.Fatalf("expected reservation conservatively retained when BudgetStore.Release fails, got %+v", snap)
+		}
+		// Ensure cached in-memory snapshot also retains reservation even if subsequent Snapshot() fails.
+		store.snapshotErr = errors.New("snapshot read error")
+		cachedSnap := ledger.Snapshot()
+		if cachedSnap.ReservedUSD != 0.50 || cachedSnap.Entries[0].Status != "reserved" {
+			t.Fatalf("expected in-memory cached snapshot to retain reservation, got %+v", cachedSnap)
+		}
+	})
+
+	t.Run("budget_store_settle_error_retains_reservation_and_surfaces_error", func(t *testing.T) {
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+		store.settleErr = errors.New("io error during settle")
+		ledger := NewCostLedgerWithStore(2.0, store)
+		_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:       "p",
+			Model:          "m",
+			Ledger:         ledger,
+			Bound:          bound,
+			Pricing:        pricing,
+			BudgetEnforced: true,
+			MaxRetries:     0,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			return ProviderChatResponse{
+				AssistantText: "ok",
+				Usage:         types.TokenUsage{PromptTokens: 100, CompletionTokens: 50, UsageComplete: true},
+			}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "io error during settle") {
+			t.Fatalf("expected BudgetStore.Settle error surfaced, got %v", err)
+		}
+		snap := ledger.Snapshot()
+		if snap.ReservedUSD != 0.50 || snap.SpentUSD != 0 || len(snap.Entries) != 1 || snap.Entries[0].Status != "reserved" {
+			t.Fatalf("expected reservation retained when BudgetStore.Settle fails, got %+v", snap)
+		}
+	})
+
+	t.Run("budget_usd_effective_ceiling_with_store_when_op_budget_zero", func(t *testing.T) {
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 3.50})
+		ledgerFromZero := NewCostLedgerWithStore(0, store)
+		if got := ledgerFromZero.BudgetUSD(); got != 3.50 {
+			t.Fatalf("expected BudgetUSD()=3.50 when opBudget=0 and storeBudget=3.50, got %v", got)
+		}
+		// Lower positive budget wins when both are positive.
+		ledgerLowerOp := NewCostLedgerWithStore(1.25, store)
+		if got := ledgerLowerOp.BudgetUSD(); got != 1.25 {
+			t.Fatalf("expected lower opBudget=1.25 to govern over storeBudget=3.50, got %v", got)
+		}
+		ledgerHigherOp := NewCostLedgerWithStore(9.00, store)
+		if got := ledgerHigherOp.BudgetUSD(); got != 3.50 {
+			t.Fatalf("expected lower storeBudget=3.50 to govern over opBudget=9.00, got %v", got)
+		}
+
+		// Verify MultiProviderEngine treats opBudget=0 + stored BudgetUSD>0 as budget-enforced (F-005).
+		sb := makeTempWorkspace(t)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"magpie": {Type: config.ProviderTypeMagpie, BaseURL: srv.URL + "/v1", APIKey: "k"},
+			},
+		}, nil)
+		_, runErr := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_stored_budget",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "unpriced", Provider: "magpie", Model: "unpriced-model"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   ledgerFromZero,
+		}, nil)
+		if !errors.Is(runErr, ErrUnknownModelPricing) || hits.Load() != 0 {
+			t.Fatalf("expected ErrUnknownModelPricing when store has BudgetUSD>0 even with opBudget=0, err=%v hits=%d", runErr, hits.Load())
+		}
+	})
+
+	t.Run("budget_store_settle_bound_violation_and_concurrent_unique_ids", func(t *testing.T) {
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 5.00})
+		ledger := NewCostLedgerWithStore(0, store)
+
+		var wg sync.WaitGroup
+		ids := make([]string, 32)
+		for i := 0; i < 32; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				resID, rerr := ledger.Reserve("aud", "att", "rev", "oai", "gpt-5", "turn", BillableUpperBound{MaxCostUSD: 0.01, Pricing: pricing})
+				if rerr != nil {
+					t.Errorf("concurrent reserve %d failed: %v", idx, rerr)
+					return
+				}
+				ids[idx] = resID
+			}(i)
+		}
+		wg.Wait()
+
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if !strings.HasPrefix(id, "res_") || seen[id] {
+				t.Fatalf("expected unique collision-resistant res_* ID, got %q (seen=%v)", id, seen[id])
+			}
+			seen[id] = true
+		}
+
+		// Settle one entry with cost exceeding reserved 0.01 -> ErrProviderBillingBoundViolated
+		serr := ledger.Settle(ids[0], types.TokenUsage{PromptTokens: 100000, CompletionTokens: 10000, UsageComplete: true}, pricing)
+		if !errors.Is(serr, ErrProviderBillingBoundViolated) {
+			t.Fatalf("expected ErrProviderBillingBoundViolated, got %v", serr)
+		}
+		snap := ledger.Snapshot()
+		if !snap.BoundViolated {
+			t.Fatalf("expected BoundViolated=true on snapshot after violation")
+		}
+		if _, rerr := ledger.Reserve("aud", "att", "rev", "oai", "gpt-5", "turn2", BillableUpperBound{MaxCostUSD: 0.01}); !errors.Is(rerr, ErrProviderBillingBoundViolated) {
+			t.Fatalf("expected subsequent Reserve to fail closed with ErrProviderBillingBoundViolated, got %v", rerr)
+		}
+	})
+}

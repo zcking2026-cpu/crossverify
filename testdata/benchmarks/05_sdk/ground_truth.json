@@ -8,7 +8,9 @@
       "line": 27,
       "class": "IMPLIED",
       "severity": "HIGH",
-      "expected_evidence": "client.go:27 initializes &http.Client{} with zero Timeout, risking unbounded hang when caller passes context.Background()."
+      "expected_evidence": "client.go:27 initializes &http.Client{} with zero Timeout, risking unbounded hang when caller passes context.Background().",
+      "check_expected_substring": "httpClient: &http.Client{},",
+      "check_forbidden_substring": "Timeout"
     },
     {
       "id": "DEF-02",
@@ -17,7 +19,8 @@
       "line": 83,
       "class": "IMPLIED",
       "severity": "HIGH",
-      "expected_evidence": "client.go:83 calls time.Sleep(c.baseDelay << attempt) instead of select on ctx.Done() and timer."
+      "expected_evidence": "client.go:83 calls time.Sleep(c.baseDelay << attempt) instead of select on ctx.Done() and timer.",
+      "check_expected_substring": "time.Sleep(c.baseDelay << attempt)"
     }
   ],
   "functional_blind_spots": [
@@ -28,7 +31,10 @@
       "line": 75,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "client.go:75-85 retries every status >= 400 including 400/401/403/404 and unkeyed POST mutations."
+      "expected_evidence": "client.go:75-85 retries every status >= 400 including 400/401/403/404 and unkeyed POST mutations.",
+      "check_command_id": "check_gap_01_retryable_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "isRetryableRequest", "--", "client.go"],
+      "check_expected_exit_code": 1
     },
     {
       "id": "GAP-02",
@@ -37,14 +43,20 @@
       "line": 35,
       "class": "IMPLIED",
       "severity": "CRITICAL",
-      "expected_evidence": "client.go:34-48 reads and writes c.token/c.expiresAt without mutex or singleflight coalescing across concurrent Do calls."
+      "expected_evidence": "client.go:34-48 reads and writes c.token/c.expiresAt without mutex or singleflight coalescing across concurrent Do calls.",
+      "check_command_id": "check_gap_02_mutex_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "sync.Mutex", "--", "client.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "optional_opportunities": [
     {
       "id": "OPT-01",
       "title": "Custom User-Agent SDK suffix option",
-      "class": "OPTIONAL"
+      "class": "OPTIONAL",
+      "check_command_id": "check_opt_01_ua_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "User-Agent", "--", "client.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "false_positive_traps": [

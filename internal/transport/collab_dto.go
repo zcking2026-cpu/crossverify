@@ -114,9 +114,10 @@ type FindingsRequest struct {
 	Severity         string   `json:"severity,omitempty"`
 	Category         string   `json:"category,omitempty"`
 	RequirementClass string   `json:"requirement_class,omitempty"`
-	ValidationState  string   `json:"validation_state,omitempty"`
-	VerifyCommands   []string `json:"verify_commands,omitempty"`
-	Detail           string   `json:"detail,omitempty"` // compact | full
+	ValidationState  string                         `json:"validation_state,omitempty"`
+	VerifyCommands   []string                       `json:"verify_commands,omitempty"`
+	FindingChecks    []types.FindingValidationCheck `json:"finding_checks,omitempty"`
+	Detail           string                         `json:"detail,omitempty"` // compact | full
 	IdempotencyKey   string   `json:"idempotency_key,omitempty"`
 }
 

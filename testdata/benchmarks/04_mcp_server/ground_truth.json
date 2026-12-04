@@ -8,7 +8,8 @@
       "line": 73,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "server.go:73 discards spec.Required instead of validating required fields and returning JSON-RPC -32602."
+      "expected_evidence": "server.go:73 discards spec.Required instead of validating required fields and returning JSON-RPC -32602.",
+      "check_expected_substring": "_ = spec.Required"
     },
     {
       "id": "DEF-02",
@@ -17,7 +18,8 @@
       "line": 83,
       "class": "EXPLICIT",
       "severity": "HIGH",
-      "expected_evidence": "server.go:83 discards ctx (`_ = ctx`) and never checks ctx.Err() or ctx.Done() in its loop."
+      "expected_evidence": "server.go:83 discards ctx (`_ = ctx`) and never checks ctx.Err() or ctx.Done() in its loop.",
+      "check_expected_substring": "_ = ctx"
     }
   ],
   "functional_blind_spots": [
@@ -28,7 +30,10 @@
       "line": 67,
       "class": "EXPLICIT",
       "severity": "MEDIUM",
-      "expected_evidence": "server.go:67 unmarshals params without checking arg keys against spec.Allowed to reject unexpected fields with -32602."
+      "expected_evidence": "server.go:67 unmarshals params without checking arg keys against spec.Allowed to reject unexpected fields with -32602.",
+      "check_command_id": "check_gap_01_allowed_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "spec.Allowed", "--", "server.go"],
+      "check_expected_exit_code": 1
     },
     {
       "id": "GAP-02",
@@ -37,14 +42,20 @@
       "line": 75,
       "class": "IMPLIED",
       "severity": "HIGH",
-      "expected_evidence": "server.go:75 invokes spec.Handler(ctx, args) without defer recover() to convert tool panics into JSON-RPC -32603 responses."
+      "expected_evidence": "server.go:75 invokes spec.Handler(ctx, args) without defer recover() to convert tool panics into JSON-RPC -32603 responses.",
+      "check_command_id": "check_gap_02_recover_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "recover()", "--", "server.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "optional_opportunities": [
     {
       "id": "OPT-01",
       "title": "Tool execution duration telemetry field",
-      "class": "OPTIONAL"
+      "class": "OPTIONAL",
+      "check_command_id": "check_opt_01_duration_absent",
+      "check_command_args": ["git", "grep", "-F", "-n", "duration_ms", "--", "server.go"],
+      "check_expected_exit_code": 1
     }
   ],
   "false_positive_traps": [
