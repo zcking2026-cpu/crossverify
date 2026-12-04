@@ -135,11 +135,15 @@ func TestAuditFixF001TaskCommitDriftClearsActiveAttemptAndRecovers(t *testing.T)
 			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
 			raw, _ := os.ReadFile(appPath)
 			if strings.Contains(string(raw), "fixed_v2") || strings.Contains(string(raw), "drifted_during_verify") {
+				reqText := "F-001: fix bug_v1 return value in app.go"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): fix bug_v1 return value in app.go", tid)
+				}
 				res := &types.RoundResult{
 					Verdict:            types.VerdictPass,
 					Summary:            "Independent review verified current app.go",
 					DerivedInvariants:  testPassInvariants(),
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: fix bug_v1 in app.go", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -191,7 +195,7 @@ func TestAuditFixF001TaskCommitDriftClearsActiveAttemptAndRecovers(t *testing.T)
 	created, err := svc.Tasks(ctx, transport.TasksRequest{
 		Action:           "create",
 		AuditID:          orig.AuditID,
-		Title:            "Fix app.go",
+		Title:            "Fix bug_v1 return value in app.go",
 		DecisionID:       dec.Decision.ID,
 		FindingIDs:       []string{"F-001"},
 		AffectedFiles:    []string{"app.go"},
@@ -330,11 +334,15 @@ func TestAuditFixF002TaskClosureRequiresCurrentSubstantivePass(t *testing.T) {
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
 			if mode.Load().(string) == "pass" {
+				reqText := "F-001: fix Run return value in app.go"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): fix Run return value in app.go", tid)
+				}
 				res := &types.RoundResult{
 					Verdict:            types.VerdictPass,
 					Summary:            "passed",
 					DerivedInvariants:  testPassInvariants(),
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: verify app.go fix", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				if req.Round > 1 {
@@ -396,7 +404,7 @@ func TestAuditFixF002TaskClosureRequiresCurrentSubstantivePass(t *testing.T) {
 	created, err := svc.Tasks(ctx, transport.TasksRequest{
 		Action:           "create",
 		AuditID:          orig.AuditID,
-		Title:            "Fix app.go",
+		Title:            "Fix Run return value in app.go",
 		DecisionID:       dec.Decision.ID,
 		FindingIDs:       []string{"F-001"},
 		AffectedFiles:    []string{"app.go"},
@@ -567,11 +575,15 @@ func TestAuditFixF003MaterializedSnapshotRespectsProjectDenyGlobs(t *testing.T) 
 			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
 			raw, _ := os.ReadFile(filepath.Join(ws, "app.go"))
 			if strings.Contains(string(raw), "v2") {
+				reqText := "F-001: return v2 value in app.go"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): return v2 value in app.go", tid)
+				}
 				res := &types.RoundResult{
 					Verdict:            types.VerdictPass,
 					Summary:            "pass",
 					DerivedInvariants:  testPassInvariants(),
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: fix app.go", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -616,7 +628,7 @@ func TestAuditFixF003MaterializedSnapshotRespectsProjectDenyGlobs(t *testing.T) 
 	created, err := svc.Tasks(ctx, transport.TasksRequest{
 		Action:           "create",
 		AuditID:          orig.AuditID,
-		Title:            "Fix app.go",
+		Title:            "Return v2 value in app.go",
 		DecisionID:       dec.Decision.ID,
 		FindingIDs:       []string{"F-001"},
 		AffectedFiles:    []string{"app.go"},
@@ -1459,11 +1471,15 @@ func TestAuditFixF008IdempotencyInFlightConflictAndBaselineIntent(t *testing.T) 
 				ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
 				raw, _ := os.ReadFile(appPath)
 				if strings.Contains(string(raw), "v2") {
+					reqText := "F-001: return v2 value in app.go"
+					if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+						reqText = fmt.Sprintf("%s (F-001): return v2 value in app.go", tid)
+					}
 					res := &types.RoundResult{
 						Verdict:            types.VerdictPass,
 						Summary:            "ok",
 						DerivedInvariants:  testPassInvariants(),
-						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: verify app.go v2", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					}
 					return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -1538,7 +1554,7 @@ func TestAuditFixF008IdempotencyInFlightConflictAndBaselineIntent(t *testing.T) 
 		created, err := svc.Tasks(ctx, transport.TasksRequest{
 			Action:           "create",
 			AuditID:          orig.AuditID,
-			Title:            "Fix app.go",
+			Title:            "Return v2 value in app.go",
 			DecisionID:       dec.Decision.ID,
 			FindingIDs:       []string{"F-001"},
 			AffectedFiles:    []string{"app.go"},

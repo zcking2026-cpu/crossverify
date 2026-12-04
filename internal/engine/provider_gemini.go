@@ -78,78 +78,122 @@ func (p *GeminiProvider) Health(ctx context.Context) EngineHealth {
 }
 
 // geminiThinkingSpec describes Google Gemini's documented per-model
-// generationConfig.thinkingConfig.thinkingBudget capabilities.
+// generationConfig.thinkingConfig.thinkingBudget capabilities and billing bounds.
+// Google documents positive thinkingBudget as a target/guidance budget up to
+// maxBudget, whereas thinkingBudget = 0 disables thinking on models with canDisable.
 type geminiThinkingSpec struct {
-	known            bool // model has documented thinkingBudget semantics
-	supportsBudget   bool // model enforces thinkingConfig.thinkingBudget on the wire
-	canDisable       bool // model supports thinkingConfig.thinkingBudget = 0
+	known            bool // model is explicitly allowlisted with documented thinkingBudget semantics
+	supportsBudget   bool // model accepts thinkingConfig.thinkingBudget on the wire
+	canDisable       bool // model supports thinkingConfig.thinkingBudget = 0 to disable thinking
 	minPositive      int  // minimum positive thinkingBudget accepted by the model
-	maxBudget        int  // maximum thinkingBudget accepted by the model
-	defaultBudgetCap int  // bounded positive fallback under BudgetEnforced when effort is unset and !canDisable
+	maxBudget        int  // independently documented maximum thinking token bound for the model
+	defaultBudgetCap int  // bounded positive wire target under BudgetEnforced when effort is unset and !canDisable
+}
+
+// geminiThinkingSpecs is an explicit allowlist of official Gemini model IDs whose
+// thinkingBudget semantics and maximum thinking-token bounds are documented.
+// Prefix wildcards are intentionally disallowed so unrecognized variants fail closed.
+var geminiThinkingSpecs = map[string]geminiThinkingSpec{
+	"gemini-2.5-flash": {
+		known:          true,
+		supportsBudget: true,
+		canDisable:     true,
+		minPositive:    1,
+		maxBudget:      24576,
+	},
+	"gemini-2.5-flash-preview-05-20": {
+		known:          true,
+		supportsBudget: true,
+		canDisable:     true,
+		minPositive:    1,
+		maxBudget:      24576,
+	},
+	"gemini-2.5-flash-lite": {
+		known:          true,
+		supportsBudget: true,
+		canDisable:     true,
+		minPositive:    512,
+		maxBudget:      24576,
+	},
+	"gemini-2.5-flash-lite-preview-06-17": {
+		known:          true,
+		supportsBudget: true,
+		canDisable:     true,
+		minPositive:    512,
+		maxBudget:      24576,
+	},
+	"gemini-2.5-pro": {
+		known:            true,
+		supportsBudget:   true,
+		canDisable:       false,
+		minPositive:      128,
+		maxBudget:        32768,
+		defaultBudgetCap: 1024,
+	},
+	"gemini-2.5-pro-preview-06-05": {
+		known:            true,
+		supportsBudget:   true,
+		canDisable:       false,
+		minPositive:      128,
+		maxBudget:        32768,
+		defaultBudgetCap: 1024,
+	},
+	"gemini-2.5-pro-preview-05-06": {
+		known:            true,
+		supportsBudget:   true,
+		canDisable:       false,
+		minPositive:      128,
+		maxBudget:        32768,
+		defaultBudgetCap: 1024,
+	},
 }
 
 func lookupGeminiThinkingSpec(modelID string) geminiThinkingSpec {
-	m := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(modelID), "models/"))
-	if strings.Contains(m, "-image") || strings.Contains(m, "-tts") || strings.Contains(m, "-audio") {
-		return geminiThinkingSpec{known: false}
+	m := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(modelID)), "models/")
+	if spec, ok := geminiThinkingSpecs[m]; ok {
+		return spec
 	}
-	switch {
-	case m == "gemini-2.5-flash-lite" || strings.HasPrefix(m, "gemini-2.5-flash-lite-"):
-		return geminiThinkingSpec{
-			known:          true,
-			supportsBudget: true,
-			canDisable:     true,
-			minPositive:    512,
-			maxBudget:      24576,
-		}
-	case m == "gemini-2.5-flash" || strings.HasPrefix(m, "gemini-2.5-flash-"):
-		return geminiThinkingSpec{
-			known:          true,
-			supportsBudget: true,
-			canDisable:     true,
-			minPositive:    1,
-			maxBudget:      24576,
-		}
-	case m == "gemini-2.5-pro" || strings.HasPrefix(m, "gemini-2.5-pro-"):
-		return geminiThinkingSpec{
-			known:            true,
-			supportsBudget:   true,
-			canDisable:       false,
-			minPositive:      128,
-			maxBudget:        32768,
-			defaultBudgetCap: 1024,
-		}
-	default:
-		// Includes gemini-3*, gemini-2.0-flash-thinking*, and unknown/custom models whose
-		// thinkingBudget / thinking-disable wire behavior cannot be safely assumed.
-		return geminiThinkingSpec{known: false}
-	}
+	// Includes gemini-3*, gemini-2.0-flash-thinking*, and any undocumented variant even under
+	// a Gemini 2.5 prefix whose thinkingBudget / thinking-disable behavior is unestablished.
+	return geminiThinkingSpec{known: false}
 }
 
-// resolveGeminiThinkingConfig resolves (thinkingBudget, emitThinkingConfig, err) for Gemini's
-// generationConfig.thinkingConfig. Under active BudgetEnforced, every send MUST establish a
-// documented, model-supported hard thinkingBudget cap on the wire or fail closed with
-// ErrUnboundedBillableRequest.
-func resolveGeminiThinkingConfig(req ProviderChatRequest) (int, bool, error) {
+// resolveGeminiThinkingConfig resolves (wireThinkingBudget, reservedMaxReason, emitThinkingConfig, err)
+// for Gemini's generationConfig.thinkingConfig. Under active BudgetEnforced, only explicitly
+// allowlisted models with documented bounds are permitted: thinkingBudget=0 on canDisable models
+// disables thinking and reserves 0 reasoning tokens, while any enabled thinking emits the requested
+// thinkingBudget on the wire and reserves against the model's documented maximum (spec.maxBudget).
+func resolveGeminiThinkingConfig(req ProviderChatRequest) (int, int, bool, error) {
 	spec := lookupGeminiThinkingSpec(req.Model.Model)
 	effort := strings.ToLower(strings.TrimSpace(req.Model.ReasoningEffort))
 
+	reservedForEnabled := func(wireBudget int) int {
+		if spec.known && spec.supportsBudget && spec.maxBudget > wireBudget {
+			return spec.maxBudget
+		}
+		return wireBudget
+	}
+
 	if req.MaxReasoningTokens < 0 {
 		if req.BudgetEnforced {
-			return 0, false, fmt.Errorf("%w: negative max reasoning tokens (%d) is unbounded under active cost budget", ErrUnboundedBillableRequest, req.MaxReasoningTokens)
+			return 0, 0, false, fmt.Errorf("%w: negative max reasoning tokens (%d) is unbounded under active cost budget", ErrUnboundedBillableRequest, req.MaxReasoningTokens)
 		}
-		return 0, false, nil
+		if spec.known && spec.supportsBudget {
+			return 0, spec.maxBudget, false, nil
+		}
+		return 0, 0, false, nil
 	}
 	if req.MaxReasoningTokens > 0 {
 		if req.BudgetEnforced {
 			if !spec.known || !spec.supportsBudget {
-				return 0, false, fmt.Errorf("%w: gemini model %q has unverified thinkingBudget support under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
+				return 0, 0, false, fmt.Errorf("%w: gemini model %q is not an explicitly supported model with documented thinkingBudget bounds under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
 			}
 			if req.MaxReasoningTokens < spec.minPositive || req.MaxReasoningTokens > spec.maxBudget {
-				return 0, false, fmt.Errorf("%w: gemini model %q does not support thinkingBudget=%d (supported range [%d, %d])", ErrUnboundedBillableRequest, req.Model.Model, req.MaxReasoningTokens, spec.minPositive, spec.maxBudget)
+				return 0, 0, false, fmt.Errorf("%w: gemini model %q does not support thinkingBudget=%d (supported range [%d, %d])", ErrUnboundedBillableRequest, req.Model.Model, req.MaxReasoningTokens, spec.minPositive, spec.maxBudget)
 			}
+			return req.MaxReasoningTokens, spec.maxBudget, true, nil
 		}
-		return req.MaxReasoningTokens, true, nil
+		return req.MaxReasoningTokens, reservedForEnabled(req.MaxReasoningTokens), true, nil
 	}
 
 	mapped := 0
@@ -166,59 +210,66 @@ func resolveGeminiThinkingConfig(req ProviderChatRequest) (int, bool, error) {
 		mapped = 0
 	default:
 		if req.BudgetEnforced {
-			return 0, false, fmt.Errorf("%w: unsupported gemini reasoning_effort %q under active cost budget", ErrUnboundedBillableRequest, req.Model.ReasoningEffort)
+			return 0, 0, false, fmt.Errorf("%w: unsupported gemini reasoning_effort %q under active cost budget", ErrUnboundedBillableRequest, req.Model.ReasoningEffort)
 		}
-		return 0, false, nil
+		if spec.known && spec.supportsBudget {
+			return 0, spec.maxBudget, false, nil
+		}
+		return 0, 0, false, nil
 	}
 
 	if mapped > 0 {
 		if req.BudgetEnforced {
 			if !spec.known || !spec.supportsBudget {
-				return 0, false, fmt.Errorf("%w: gemini model %q has unverified thinkingBudget support under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
+				return 0, 0, false, fmt.Errorf("%w: gemini model %q is not an explicitly supported model with documented thinkingBudget bounds under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
 			}
 			if mapped < spec.minPositive || mapped > spec.maxBudget {
-				return 0, false, fmt.Errorf("%w: gemini model %q does not support thinkingBudget=%d (supported range [%d, %d])", ErrUnboundedBillableRequest, req.Model.Model, mapped, spec.minPositive, spec.maxBudget)
+				return 0, 0, false, fmt.Errorf("%w: gemini model %q does not support thinkingBudget=%d (supported range [%d, %d])", ErrUnboundedBillableRequest, req.Model.Model, mapped, spec.minPositive, spec.maxBudget)
 			}
+			return mapped, spec.maxBudget, true, nil
 		}
-		return mapped, true, nil
+		return mapped, reservedForEnabled(mapped), true, nil
 	}
 
 	// effort is "" or "none" (mapped == 0).
 	if req.BudgetEnforced {
 		if !spec.known || !spec.supportsBudget {
-			return 0, false, fmt.Errorf("%w: gemini model %q has unverified thinking-token bound under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
+			return 0, 0, false, fmt.Errorf("%w: gemini model %q is not an explicitly supported model with documented thinking-token bounds under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
 		}
 		if effort == "none" {
 			if !spec.canDisable {
-				return 0, false, fmt.Errorf("%w: gemini model %q cannot disable thinking (thinkingBudget=0 unsupported) under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
+				return 0, 0, false, fmt.Errorf("%w: gemini model %q cannot disable thinking (thinkingBudget=0 unsupported) under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
 			}
-			return 0, true, nil
+			return 0, 0, true, nil
 		}
 		// effort == "" (unset) under active cost budget: disable thinking when model supports 0,
-		// otherwise establish the documented bounded positive thinkingBudget supported by the model.
+		// otherwise emit the documented positive default target on the wire while reserving against spec.maxBudget.
 		if spec.canDisable {
-			return 0, true, nil
+			return 0, 0, true, nil
 		}
 		if spec.defaultBudgetCap >= spec.minPositive && spec.defaultBudgetCap <= spec.maxBudget {
-			return spec.defaultBudgetCap, true, nil
+			return spec.defaultBudgetCap, spec.maxBudget, true, nil
 		}
-		return 0, false, fmt.Errorf("%w: gemini model %q has no bounded default thinkingBudget under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
+		return 0, 0, false, fmt.Errorf("%w: gemini model %q has no bounded default thinkingBudget under active cost budget", ErrUnboundedBillableRequest, req.Model.Model)
 	}
 
 	// Unenforced path: explicitly disable thinking only on models documented to support 0.
 	if effort == "none" && spec.known && spec.canDisable {
-		return 0, true, nil
+		return 0, 0, true, nil
 	}
-	return 0, false, nil
+	if spec.known && spec.supportsBudget {
+		return 0, spec.maxBudget, false, nil
+	}
+	return 0, 0, false, nil
 }
 
-func (p *GeminiProvider) buildWireBody(req ProviderChatRequest) ([]byte, int, int, error) {
+func (p *GeminiProvider) buildWireBodyWithBounds(req ProviderChatRequest) ([]byte, int, int, int, error) {
 	dialect := strings.ToLower(strings.TrimSpace(req.Dialect))
 	if dialect == "" {
 		dialect = p.resolveDialect(req.Model)
 	}
 	if dialect != config.APIFormatGeminiGenerateContent {
-		return nil, 0, 0, fmt.Errorf("google_gemini provider %q does not support api_format %q", p.name, dialect)
+		return nil, 0, 0, 0, fmt.Errorf("google_gemini provider %q does not support api_format %q", p.name, dialect)
 	}
 
 	type geminiContent struct {
@@ -281,9 +332,9 @@ func (p *GeminiProvider) buildWireBody(req ProviderChatRequest) ([]byte, int, in
 	}
 
 	maxOut := resolveEffectiveMaxOutput(req)
-	thinkingBudget, emitThinking, err := resolveGeminiThinkingConfig(req)
+	thinkingBudget, reservedMaxReason, emitThinking, err := resolveGeminiThinkingConfig(req)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 
 	genCfg := map[string]any{
@@ -320,9 +371,14 @@ func (p *GeminiProvider) buildWireBody(req ProviderChatRequest) ([]byte, int, in
 
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
-	return raw, maxOut, thinkingBudget, nil
+	return raw, maxOut, thinkingBudget, reservedMaxReason, nil
+}
+
+func (p *GeminiProvider) buildWireBody(req ProviderChatRequest) ([]byte, int, int, error) {
+	raw, maxOut, thinkingBudget, _, err := p.buildWireBodyWithBounds(req)
+	return raw, maxOut, thinkingBudget, err
 }
 
 func (p *GeminiProvider) estimateWireBytes(req ProviderChatRequest) (int, error) {
@@ -337,7 +393,7 @@ func (p *GeminiProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (Bill
 	if req.BudgetEnforced && req.Pricing == nil {
 		return BillableUpperBound{}, ErrUnknownModelPricing
 	}
-	raw, maxOut, maxReason, err := p.buildWireBody(req)
+	raw, maxOut, _, reservedMaxReason, err := p.buildWireBodyWithBounds(req)
 	if err != nil {
 		return BillableUpperBound{}, err
 	}
@@ -345,11 +401,11 @@ func (p *GeminiProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (Bill
 	if req.Pricing != nil {
 		pricing = EffectiveModelPricing(*req.Pricing, true)
 	}
-	maxCost := ComputeMaxCostUSD(len(raw), maxOut, maxReason, pricing, p.billingOverheadMultiplier, p.billingMaxInputOverheadTokens)
+	maxCost := ComputeMaxCostUSD(len(raw), maxOut, reservedMaxReason, pricing, p.billingOverheadMultiplier, p.billingMaxInputOverheadTokens)
 	return BillableUpperBound{
 		MaxInputTokens:     len(raw),
 		MaxOutputTokens:    maxOut,
-		MaxReasoningTokens: maxReason,
+		MaxReasoningTokens: reservedMaxReason,
 		MaxCostUSD:         maxCost,
 		Pricing:            pricing,
 		Source:             "google_gemini:gemini_generate_content:wire_bytes",

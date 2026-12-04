@@ -298,6 +298,7 @@ type EvidenceReference struct {
 	ClaimVerified  bool         `json:"claim_verified,omitempty"`
 	ProofSource    string       `json:"proof_source,omitempty"` // finding_check | ad_hoc_probe | file_span | global_command
 	CheckSummary   string       `json:"check_summary,omitempty"`
+	CheckDigest    string       `json:"check_digest,omitempty"`
 	CreatedBy      string       `json:"created_by,omitempty"`
 	CreatedAt      time.Time    `json:"created_at"`
 }

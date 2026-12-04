@@ -171,9 +171,14 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 			}
 			if chk := buildGroundTruthCheck(it); chk != nil {
 				enr := types.FindingEnrichment{
-					Summary:       it.Title,
-					ClaimEvidence: it.ExpectedEvidence,
-					Lineage:       types.FindingLineage{RawID: it.ID},
+					Summary:          it.Title,
+					ClaimEvidence:    it.ExpectedEvidence,
+					RequirementClass: it.Class,
+					Lineage:          types.FindingLineage{RawID: it.ID},
+				}
+				if section == "functional_blind_spots" {
+					enr.Summary = fmt.Sprintf("Missing %s requirement %s: %s", it.Class, it.ID, it.Title)
+					enr.ExpectedBehavior = it.Title
 				}
 				if verr := collab.ValidateCheckBoundToFinding(*chk, enr, it.CheckCommandArgs); verr != nil {
 					return fmt.Errorf("%s item %s invalid claim-specific validation check: %w", section, it.ID, verr)
@@ -199,9 +204,12 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 		}
 		if chk := buildGroundTruthCheck(it); chk != nil {
 			enr := types.FindingEnrichment{
-				Summary:       it.Title,
-				ClaimEvidence: it.ExpectedEvidence,
-				Lineage:       types.FindingLineage{RawID: it.ID},
+				Summary:          it.Title,
+				ClaimEvidence:    it.ExpectedEvidence,
+				RequirementClass: it.Class,
+				ExpectedBehavior: it.Title,
+				ActualBehavior:   "Optional product opportunity not yet implemented",
+				Lineage:          types.FindingLineage{RawID: it.ID},
 			}
 			if verr := collab.ValidateCheckBoundToFinding(*chk, enr, it.CheckCommandArgs); verr != nil {
 				return BenchmarkFixture{}, fmt.Errorf("optional_opportunities item %s invalid claim-specific validation check: %w", it.ID, verr)
@@ -1367,9 +1375,13 @@ func (e *replayEngine) runReReviewPassRound(ctx context.Context, req engine.Roun
 	}
 
 	var s1 []types.Stage1Check
-	for _, taskID := range extractPromptTaskIDs(req.UserPrompt) {
+	for _, tc := range extractPromptTaskCriteria(req.UserPrompt) {
+		reqText := fmt.Sprintf("Accept improvement task %s remediation and passing tests in %s", tc.taskID, e.fix.Archetype)
+		if tc.criterion != "" {
+			reqText = fmt.Sprintf("%s: %s", tc.taskID, tc.criterion)
+		}
 		s1 = append(s1, types.Stage1Check{
-			Requirement: fmt.Sprintf("Accept improvement task %s remediation and passing tests in %s", taskID, e.fix.Archetype),
+			Requirement: reqText,
 			Status:      "IMPLEMENTED",
 			Evidence:    allFiles[0] + ":1",
 		})
@@ -1393,6 +1405,43 @@ func (e *replayEngine) runReReviewPassRound(ctx context.Context, req engine.Roun
 		},
 	}
 	return validateAndBuildRoundOutcome(req, res, ev, execCmds, tel)
+}
+
+type promptTaskCriterion struct {
+	taskID    string
+	criterion string
+}
+
+func extractPromptTaskCriteria(prompt string) []promptTaskCriterion {
+	var out []promptTaskCriterion
+	seen := map[string]bool{}
+	for _, rawLine := range strings.Split(prompt, "\n") {
+		line := strings.TrimSpace(rawLine)
+		line = strings.TrimPrefix(line, "- ")
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "tsk_") {
+			continue
+		}
+		colonIdx := strings.IndexByte(line, ':')
+		if colonIdx <= len("tsk_") {
+			continue
+		}
+		taskID := strings.TrimSpace(line[:colonIdx])
+		criterion := strings.TrimSpace(line[colonIdx+1:])
+		if taskID == "" || strings.ContainsAny(taskID, " \t") || seen[taskID] {
+			continue
+		}
+		seen[taskID] = true
+		out = append(out, promptTaskCriterion{taskID: taskID, criterion: criterion})
+	}
+	for _, tid := range extractPromptTaskIDs(prompt) {
+		if seen[tid] {
+			continue
+		}
+		seen[tid] = true
+		out = append(out, promptTaskCriterion{taskID: tid})
+	}
+	return out
 }
 
 func extractPromptTaskIDs(prompt string) []string {

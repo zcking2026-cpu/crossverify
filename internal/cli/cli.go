@@ -1170,6 +1170,7 @@ func redactEvidenceReferenceForCLI(ev types.EvidenceReference) types.EvidenceRef
 	ev.Summary = redactCLIString(ev.Summary)
 	ev.ProofSource = redactCLIString(ev.ProofSource)
 	ev.CheckSummary = redactCLIString(ev.CheckSummary)
+	ev.CheckDigest = redactCLIString(ev.CheckDigest)
 	ev.CreatedBy = redactCLIString(ev.CreatedBy)
 	return ev
 }

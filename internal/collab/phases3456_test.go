@@ -407,6 +407,7 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 		t.Fatalf("BuildAnalysisBaseline: %v", err)
 	}
 
+	f1Chk := &types.FindingValidationCheck{FindingID: "fnd:r1:claude:F-001#1", ForbiddenSubstring: "validateToken("}
 	evSrv := types.EvidenceReference{
 		ID:             "ev_srv_1",
 		Kind:           types.EvidenceFileSpan,
@@ -422,6 +423,7 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 		CheckSummary:   `absent "validateToken("`,
 		CreatedAt:      now,
 	}
+	evSrv.CheckDigest = ComputeFindingCheckProofDigest("fnd:r1:claude:F-001#1", "snap_replay_1", *f1Chk, evSrv)
 	evClient := types.EvidenceReference{
 		ID:             "ev_cli_1",
 		Kind:           types.EvidenceFileSpan,
@@ -440,7 +442,7 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 			Severity:              types.SeverityHigh,
 			Category:              types.CategorySecurity,
 			RequirementClass:      types.ReqExplicit,
-			VerificationCheck:     &types.FindingValidationCheck{FindingID: "fnd:r1:claude:F-001#1", ForbiddenSubstring: "validateToken("},
+			VerificationCheck:     f1Chk,
 			ValidationState:       types.ValidationConfirmed,
 			ValidationSnapshotSHA: "snap_replay_1",
 			EvidenceRefs:          []string{"ev_srv_1"},
@@ -655,6 +657,7 @@ func TestPhase5ReplayStrictProofQualificationAndDigestSensitivity(t *testing.T) 
 		CreatedBy:      "verifier",
 		CreatedAt:      now,
 	}
+	evSpan.CheckDigest = ComputeFindingCheckProofDigest(fid, "snap_strict_1", *baseCombinedEnr.VerificationCheck, evSpan)
 	evCmd := types.EvidenceReference{
 		ID:             "ev_cmd_1",
 		Kind:           types.EvidenceVerifyCommand,
@@ -672,6 +675,7 @@ func TestPhase5ReplayStrictProofQualificationAndDigestSensitivity(t *testing.T) 
 		CreatedBy:      "verifier",
 		CreatedAt:      now,
 	}
+	evCmd.CheckDigest = ComputeFindingCheckProofDigest(fid, "snap_strict_1", *baseCombinedEnr.VerificationCheck, evCmd)
 	baseThread := types.DiscussionThread{
 		ID:           "thr_strict_1",
 		AuditID:      "aud_strict",
@@ -755,6 +759,7 @@ func TestPhase5ReplayStrictProofQualificationAndDigestSensitivity(t *testing.T) 
 	cmdWordInput.Enrichments[fid] = cmdWordEnr
 	cmdWordInput.Evidence[1].CommandID = "check_timeout_absent"
 	cmdWordInput.Evidence[1].CheckSummary = `command check_timeout_absent (exit_code=2, output matched "reproduced failure exit 2")`
+	cmdWordInput.Evidence[1].CheckDigest = ComputeFindingCheckProofDigest(fid, cmdWordEnr.ValidationSnapshotSHA, *cmdWordEnr.VerificationCheck, cmdWordInput.Evidence[1])
 	if rep := ReplayAuditState(cmdWordInput); !rep.Verified {
 		t.Fatalf("expected legitimate command ID containing 'timeout' to pass replay, got %+v", rep)
 	}
@@ -876,6 +881,47 @@ func TestPhase5ReplayStrictProofQualificationAndDigestSensitivity(t *testing.T) 
 				in.Enrichments[fid] = enr
 			},
 		},
+		{
+			name: "missing_check_digest_on_span_with_passing_summary",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[0].CheckSummary = "matched other_predicate ok"
+				in.Evidence[0].CheckDigest = ""
+			},
+		},
+		{
+			name: "missing_check_digest_on_cmd_with_passing_summary",
+			mutate: func(in *ReplayInput) {
+				in.Evidence[1].CheckSummary = "command repro_fail ok"
+				in.Evidence[1].CheckDigest = ""
+			},
+		},
+		{
+			name: "mismatched_check_digest_different_expected_substring",
+			mutate: func(in *ReplayInput) {
+				otherChk := *in.Enrichments[fid].VerificationCheck
+				otherChk.ExpectedSubstring = "return otherToken"
+				in.Evidence[0].CheckSummary = `matched "return otherToken"`
+				in.Evidence[0].CheckDigest = ComputeFindingCheckProofDigest(fid, in.Enrichments[fid].ValidationSnapshotSHA, otherChk, in.Evidence[0])
+			},
+		},
+		{
+			name: "mismatched_check_digest_different_forbidden_substring",
+			mutate: func(in *ReplayInput) {
+				otherChk := *in.Enrichments[fid].VerificationCheck
+				otherChk.ForbiddenSubstring = "otherGuard("
+				in.Evidence[0].CheckSummary = `matched "return rawToken"; absent "otherGuard("`
+				in.Evidence[0].CheckDigest = ComputeFindingCheckProofDigest(fid, in.Enrichments[fid].ValidationSnapshotSHA, otherChk, in.Evidence[0])
+			},
+		},
+		{
+			name: "mismatched_check_digest_different_expected_output",
+			mutate: func(in *ReplayInput) {
+				otherChk := *in.Enrichments[fid].VerificationCheck
+				otherChk.ExpectedOutput = "other command output"
+				in.Evidence[1].CheckSummary = `command repro_fail (exit_code=2, output matched "other command output")`
+				in.Evidence[1].CheckDigest = ComputeFindingCheckProofDigest(fid, in.Enrichments[fid].ValidationSnapshotSHA, otherChk, in.Evidence[1])
+			},
+		},
 	}
 
 	for _, tc := range negCases {
@@ -903,6 +949,8 @@ func TestPhase5ReplayStrictProofQualificationAndDigestSensitivity(t *testing.T) 
 		{name: "ev_command_argv", mutate: func(in *ReplayInput) { in.Evidence[1].Command = []string{"go", "test", "-run", "TestOther"} }},
 		{name: "ev_exit_code", mutate: func(in *ReplayInput) { c := 5; in.Evidence[1].ExitCode = &c }},
 		{name: "ev_check_summary", mutate: func(in *ReplayInput) { in.Evidence[0].CheckSummary = `matched "return rawToken"` }},
+		{name: "ev_check_digest", mutate: func(in *ReplayInput) { in.Evidence[0].CheckDigest = strings.Repeat("a", 64) }},
+		{name: "ev_cmd_check_digest", mutate: func(in *ReplayInput) { in.Evidence[1].CheckDigest = strings.Repeat("b", 64) }},
 		{name: "ev_summary", mutate: func(in *ReplayInput) { in.Evidence[0].Summary = "altered summary" }},
 		{name: "ev_created_by", mutate: func(in *ReplayInput) { in.Evidence[0].CreatedBy = "other-verifier" }},
 		{name: "finding_claim_location", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.Lineage.ClaimLocation = "pkg/auth.go:10-21"; in.Enrichments[fid] = enr }},

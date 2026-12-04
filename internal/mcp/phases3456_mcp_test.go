@@ -237,11 +237,20 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 
 			// Independent re-review after auth.go implements RotateRefreshToken -> PASS.
 			if strings.Contains(string(rawAuth), "RotateRefreshToken") {
+				reqText := "F-001: Implement RotateRefreshToken refresh token rotation"
+				for _, tok := range strings.FieldsFunc(req.UserPrompt, func(r rune) bool {
+					return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-')
+				}) {
+					if strings.HasPrefix(tok, "tsk_") && len(tok) > len("tsk_") {
+						reqText = fmt.Sprintf("%s (F-001): Implement RotateRefreshToken refresh token rotation", tok)
+						break
+					}
+				}
 				res := &types.RoundResult{
 					Verdict:            types.VerdictPass,
 					Summary:            "Independent re-review verified RotateRefreshToken cleanly",
 					DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "refresh token rotation implemented", SourceRef: "auth.go:1"}},
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: Implement RotateRefreshToken refresh token rotation", Status: "IMPLEMENTED", Evidence: "auth.go:1"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "auth.go:1"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				return mcpValidatedRoundOutcome(req, res, ev, nil, nil)

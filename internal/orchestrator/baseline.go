@@ -1224,7 +1224,7 @@ func evaluateBaselineCoverage(
 			if len(implementedFiles) == 0 {
 				rationales[item.ID] = fmt.Sprintf("No implemented workspace files found covering requirement %s (%s)", item.ID, item.Title)
 			} else {
-				rationales[item.ID] = fmt.Sprintf("Requirement %s (%s) lacks confirmed implementation evidence across %d scanned file(s)", item.ID, item.Title, len(implementedFiles))
+				rationales[item.ID] = fmt.Sprintf("Missing confirmed implementation evidence for requirement %s (%s) across %d scanned file(s)", item.ID, item.Title, len(implementedFiles))
 			}
 		}
 	}

@@ -406,9 +406,16 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		})
 	}()
 
-	snapshotSHA, _ := sb.HashWorkspaceTree()
-	if snapshotSHA == "" {
-		snapshotSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
+	snapshotSHA, hashErr := sb.HashWorkspaceTree()
+	if hashErr != nil || strings.TrimSpace(snapshotSHA) == "" {
+		snapshotSHA = ""
+		if hashErr != nil {
+			warnings = appendUniqueWarnings(warnings, fmt.Sprintf("live workspace snapshot hash failed (%v); claim-specific confirmation disabled fail-closed", hashErr))
+		} else {
+			warnings = appendUniqueWarnings(warnings, "live workspace snapshot hash is empty; claim-specific confirmation disabled fail-closed")
+		}
+	} else {
+		snapshotSHA = strings.TrimSpace(snapshotSHA)
 	}
 
 	verifyRes := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{

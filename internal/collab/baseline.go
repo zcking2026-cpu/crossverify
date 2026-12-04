@@ -522,13 +522,19 @@ func CompareBaselineToImplementation(in BaselineGapInput) (newEnrichments []type
 		}
 
 		claimEvidence := strings.TrimSpace(item.Description)
+		expectedBehavior := strings.TrimSpace(item.Description)
 		if len(item.AcceptanceCriteria) > 0 {
 			joined := strings.Join(item.AcceptanceCriteria, "; ")
-			if claimEvidence != "" {
-				claimEvidence += " | " + joined
+			if expectedBehavior != "" {
+				expectedBehavior += " | " + joined
 			} else {
-				claimEvidence = joined
+				expectedBehavior = joined
 			}
+		}
+
+		summaryText := fmt.Sprintf("Missing %s requirement %s: %s", item.Class, item.ID, item.Title)
+		if item.Class == types.ReqOptional {
+			summaryText = fmt.Sprintf("Optional opportunity %s not yet implemented: %s", item.ID, item.Title)
 		}
 
 		newEnrichments = append(newEnrichments, types.FindingEnrichment{
@@ -544,12 +550,12 @@ func CompareBaselineToImplementation(in BaselineGapInput) (newEnrichments []type
 			Stage:                 1,
 			Severity:              sev,
 			Status:                types.StatusOpen,
-			Summary:               item.Title,
+			Summary:               summaryText,
 			ClaimEvidence:         claimEvidence,
 			Category:              cat,
 			RequirementClass:      item.Class,
 			DiscoveryOrigin:       "baseline",
-			ExpectedBehavior:      item.Description,
+			ExpectedBehavior:      expectedBehavior,
 			ActualBehavior:        actual,
 			RootCause:             item.DerivationRationale,
 			VerificationCheck:     verCheck,

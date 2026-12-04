@@ -154,6 +154,7 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		ClaimVerified  bool               `json:"claim_verified,omitempty"`
 		ProofSource    string             `json:"proof_source,omitempty"`
 		CheckSummary   string             `json:"check_summary,omitempty"`
+		CheckDigest    string             `json:"check_digest,omitempty"`
 		CreatedBy      string             `json:"created_by,omitempty"`
 		FindingIDs     []string           `json:"finding_ids,omitempty"`
 	}
@@ -163,6 +164,8 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 			if prev, dup := evByID[id]; dup && (prev.ServerObserved != ev.ServerObserved ||
 				prev.ClaimVerified != ev.ClaimVerified ||
 				prev.ProofSource != ev.ProofSource ||
+				prev.CheckSummary != ev.CheckSummary ||
+				prev.CheckDigest != ev.CheckDigest ||
 				prev.SnapshotSHA != ev.SnapshotSHA ||
 				prev.Kind != ev.Kind ||
 				prev.Path != ev.Path ||
@@ -188,6 +191,7 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 			ClaimVerified:  ev.ClaimVerified,
 			ProofSource:    ev.ProofSource,
 			CheckSummary:   ev.CheckSummary,
+			CheckDigest:    ev.CheckDigest,
 			CreatedBy:      ev.CreatedBy,
 			FindingIDs:     sortedStringsCopy(ev.FindingIDs),
 		})
@@ -231,14 +235,42 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 					detail = "validation_snapshot_sha missing; " + detail
 				} else if verr := ValidateClaimSpecificCheck(*enr.VerificationCheck); verr != nil {
 					detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
-				} else if enr.VerificationCheck.ExpectedSubstring != "" || enr.VerificationCheck.ForbiddenSubstring != "" {
-					contentChk := types.FindingValidationCheck{
-						FindingID:          enr.VerificationCheck.FindingID,
-						ExpectedSubstring:  enr.VerificationCheck.ExpectedSubstring,
-						ForbiddenSubstring: enr.VerificationCheck.ForbiddenSubstring,
+				} else {
+					hintSet := false
+					if enr.VerificationCheck.ExpectedSubstring != "" || enr.VerificationCheck.ForbiddenSubstring != "" {
+						contentChk := types.FindingValidationCheck{
+							FindingID:          enr.VerificationCheck.FindingID,
+							ExpectedSubstring:  enr.VerificationCheck.ExpectedSubstring,
+							ForbiddenSubstring: enr.VerificationCheck.ForbiddenSubstring,
+						}
+						if verr := ValidateCheckBoundToFinding(contentChk, enr, nil); verr != nil {
+							detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
+							hintSet = true
+						}
 					}
-					if verr := ValidateCheckBoundToFinding(contentChk, enr, nil); verr != nil {
-						detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
+					if !hintSet {
+						for _, refID := range enr.EvidenceRefs {
+							ev, ok := evByID[strings.TrimSpace(refID)]
+							if !ok || !ev.ServerObserved || !ev.ClaimVerified || ev.ProofSource != "finding_check" || !slices.Contains(ev.FindingIDs, fid) {
+								continue
+							}
+							if ev.Kind == types.EvidenceVerifyCommand && strings.TrimSpace(enr.VerificationCheck.CommandID) != "" {
+								if verr := ValidateCheckBoundToFinding(*enr.VerificationCheck, enr, ev.Command); verr != nil {
+									detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
+									break
+								}
+							}
+							gotDig := strings.TrimSpace(ev.CheckDigest)
+							if gotDig == "" {
+								detail = fmt.Sprintf("evidence %s missing check_digest; %s", ev.ID, detail)
+								break
+							}
+							wantDig := ComputeFindingCheckProofDigest(fid, enr.ValidationSnapshotSHA, *enr.VerificationCheck, ev)
+							if wantDig == "" || gotDig != wantDig {
+								detail = fmt.Sprintf("evidence %s check_digest mismatch; %s", ev.ID, detail)
+								break
+							}
+						}
 					}
 				}
 				mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state CONFIRMED without server-observed evidence (claim_verified=true required; %s)", fid, detail))

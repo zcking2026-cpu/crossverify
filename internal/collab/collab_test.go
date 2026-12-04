@@ -34,6 +34,9 @@ func TestHelperVerifyCommandProcess(t *testing.T) {
 	case "ok":
 		fmt.Fprintln(os.Stdout, "verified ok output")
 		os.Exit(0)
+	case "ratelimit":
+		fmt.Fprintln(os.Stdout, "rate limit warning")
+		os.Exit(1)
 	}
 }
 
@@ -646,21 +649,38 @@ func TestEvaluateStalledOutcomeAndQualifyingServerEvidence(t *testing.T) {
 		t.Fatalf("CONFIRMED without ServerObserved gave (%s, %q), want UNRESOLVED", st, reason)
 	}
 
+	evSrv := types.EvidenceReference{
+		ID:             "ev_srv",
+		Kind:           types.EvidenceFileSpan,
+		FindingIDs:     []string{idConfirmed},
+		Path:           "pkg/auth.go",
+		StartLine:      10,
+		EndLine:        15,
+		ContentSHA256:  "sha_auth_1",
+		SnapshotSHA:    "snap_stalled_1",
+		ServerObserved: true,
+		ClaimVerified:  true,
+		ProofSource:    "finding_check",
+		CheckSummary:   `matched "token != \"\""`,
+	}
+	evSrv.CheckDigest = ComputeFindingCheckProofDigest(idConfirmed, "snap_stalled_1", *validCheck, evSrv)
+	evSrvProbe := types.EvidenceReference{
+		ID:             "ev_srv_probe",
+		Kind:           types.EvidenceFileSpan,
+		FindingIDs:     []string{idConfirmed},
+		Path:           "pkg/auth.go",
+		StartLine:      10,
+		EndLine:        15,
+		ContentSHA256:  "sha_auth_1",
+		SnapshotSHA:    "snap_stalled_1",
+		ServerObserved: true,
+		ClaimVerified:  true,
+		ProofSource:    "ad_hoc_probe",
+		CheckSummary:   `matched "token != \"\""`,
+	}
+	evSrvProbe.CheckDigest = ComputeFindingCheckProofDigest(idConfirmed, "snap_stalled_1", *validCheck, evSrvProbe)
 	serverEv := []types.EvidenceReference{
-		{
-			ID:             "ev_srv",
-			Kind:           types.EvidenceFileSpan,
-			FindingIDs:     []string{idConfirmed},
-			Path:           "pkg/auth.go",
-			StartLine:      10,
-			EndLine:        15,
-			ContentSHA256:  "sha_auth_1",
-			SnapshotSHA:    "snap_stalled_1",
-			ServerObserved: true,
-			ClaimVerified:  true,
-			ProofSource:    "finding_check",
-			CheckSummary:   `matched "token != \"\""`,
-		},
+		evSrv,
 		{
 			ID:             "ev_srv_unverified",
 			Kind:           types.EvidenceFileSpan,
@@ -674,20 +694,7 @@ func TestEvaluateStalledOutcomeAndQualifyingServerEvidence(t *testing.T) {
 			ClaimVerified:  false,
 			ProofSource:    "file_span",
 		},
-		{
-			ID:             "ev_srv_probe",
-			Kind:           types.EvidenceFileSpan,
-			FindingIDs:     []string{idConfirmed},
-			Path:           "pkg/auth.go",
-			StartLine:      10,
-			EndLine:        15,
-			ContentSHA256:  "sha_auth_1",
-			SnapshotSHA:    "snap_stalled_1",
-			ServerObserved: true,
-			ClaimVerified:  true,
-			ProofSource:    "ad_hoc_probe",
-			CheckSummary:   `matched "token != \"\""`,
-		},
+		evSrvProbe,
 		{ID: "ev_rej", FindingIDs: []string{idRejected}, ServerObserved: true, ProofSource: "file_span"},
 		{ID: "ev_part", FindingIDs: []string{idPartial}, ServerObserved: true, ProofSource: "file_span"},
 	}
@@ -1553,6 +1560,9 @@ func TestF004DuplicateBareIDsAndClaimGroundedProofHardening(t *testing.T) {
 			forgedEv.OutputDigest = "forged_out_digest"
 			forgedEv.CheckSummary = "command repro_fail (exit_code=2)"
 		}
+		if got.VerificationCheck != nil {
+			forgedEv.CheckDigest = ComputeFindingCheckProofDigest(negID, "snap-f004-hard", *got.VerificationCheck, forgedEv)
+		}
 		if rep := ReplayAuditState(ReplayInput{
 			AuditID:     "aud_forged_" + negID,
 			Enrichments: map[string]types.FindingEnrichment{negID: forgedEnr},
@@ -1791,12 +1801,15 @@ func TestF003OppositePolarityClaimCheckGuard(t *testing.T) {
 				CheckSummary:   `matched "forged"`,
 			},
 		}
+		if forgedEnr.VerificationCheck != nil {
+			forgedEvs[0].CheckDigest = ComputeFindingCheckProofDigest(badID, "snap-f003-pol", *forgedEnr.VerificationCheck, forgedEvs[0])
+		}
 		forgedEnr.EvidenceRefs = []string{"ev_forged_span_" + badID}
 		if forgedEnr.VerificationCheck != nil && forgedEnr.VerificationCheck.CommandID != "" {
 			forgedExit := 2
 			cmdEvID := "ev_forged_cmd_" + badID
 			forgedEnr.EvidenceRefs = append(forgedEnr.EvidenceRefs, cmdEvID)
-			forgedEvs = append(forgedEvs, types.EvidenceReference{
+			forgedCmdEv := types.EvidenceReference{
 				ID:             cmdEvID,
 				Kind:           types.EvidenceVerifyCommand,
 				FindingIDs:     []string{badID},
@@ -1809,7 +1822,9 @@ func TestF003OppositePolarityClaimCheckGuard(t *testing.T) {
 				ClaimVerified:  true,
 				ProofSource:    "finding_check",
 				CheckSummary:   `command repro_fail (exit_code=2, output matched "reproduced failure exit 2")`,
-			})
+			}
+			forgedCmdEv.CheckDigest = ComputeFindingCheckProofDigest(badID, "snap-f003-pol", *forgedEnr.VerificationCheck, forgedCmdEv)
+			forgedEvs = append(forgedEvs, forgedCmdEv)
 		}
 		forgedMap := map[string]types.FindingEnrichment{badID: forgedEnr}
 		if HasClaimVerifiedEvidence(badID, forgedMap, forgedEvs) {
@@ -1839,5 +1854,460 @@ func TestF003OppositePolarityClaimCheckGuard(t *testing.T) {
 	})
 	if !validRep.Verified || len(validRep.Mismatches) != 0 {
 		t.Fatalf("valid compound check expected ReplayAuditState Verified=true, got %+v", validRep)
+	}
+}
+
+func TestF003MixedAndUnresolvedPolarityContentAndCommandPredicates(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
+
+	ws := t.TempDir()
+	src := strings.Join([]string{
+		"package auth",
+		"",
+		"func handleGET(tok string) bool {",
+		"\treturn verifyToken(tok)",
+		"}",
+		"",
+		"func handlePOST(csrfHeader, want string) bool {",
+		"\tif csrfHeader != \"\" && csrfHeader != want {",
+		"\t\treturn false",
+		"\t}",
+		"\treturn true",
+		"}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "auth.go"), []byte(src), 0o600); err != nil {
+		t.Fatalf("write auth.go: %v", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_COLLAB_HELPER", "ratelimit")
+	exitOne := 1
+	trustedCmds := map[string]types.VerifyCommand{
+		"grep_verify_absent": {
+			Cmd:            []string{"git", "grep", "-F", "-n", "verifyToken", "--", "auth.go"},
+			TimeoutSeconds: 10,
+		},
+		"check_ratelimit": {
+			Cmd:            []string{exe, "-test.run=^TestHelperVerifyCommandProcess$"},
+			TimeoutSeconds: 10,
+		},
+	}
+	sb, err := sandbox.New(ws, trustedCmds, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	// 1. Direct ValidateCheckBoundToFinding matrix for mixed/unresolved polarity across content + command predicates.
+	mixedClaim := types.FindingEnrichment{
+		Summary:       "verifyToken is called on GET, but missing verifyToken on POST",
+		ClaimEvidence: "auth.go:3-12 calls verifyToken on GET, but omits verifyToken on POST",
+	}
+	reverseMixedClaim := types.FindingEnrichment{
+		Summary:       "missing verifyToken on POST although verifyToken is called on GET",
+		ClaimEvidence: "auth.go:7-12 skips verifyToken on POST while auth.go:3-5 calls verifyToken on GET",
+	}
+	branchMixedClaim := types.FindingEnrichment{
+		Summary:       "handleGET calls verifyToken, but handlePOST misses verifyToken",
+		ClaimEvidence: "auth.go:3-5 handleGET calls verifyToken; auth.go:7-12 handlePOST lacks verifyToken",
+	}
+	unresolvedClaim := types.FindingEnrichment{
+		Summary: "Session cookie",
+	}
+	oppositeCmdClaim := types.FindingEnrichment{
+		Summary:       "rate limit warning is missing",
+		ClaimEvidence: "handler omits rate limit warning on burst requests",
+	}
+
+	rejectCases := []struct {
+		name    string
+		chk     types.FindingValidationCheck
+		enr     types.FindingEnrichment
+		cmdArgv []string
+	}{
+		{
+			name: "mixed_expected_substring",
+			chk:  types.FindingValidationCheck{ExpectedSubstring: "verifyToken("},
+			enr:  mixedClaim,
+		},
+		{
+			name: "mixed_forbidden_substring",
+			chk:  types.FindingValidationCheck{ForbiddenSubstring: "verifyToken("},
+			enr:  mixedClaim,
+		},
+		{
+			name:    "mixed_git_grep_exit1",
+			chk:     types.FindingValidationCheck{CommandID: "grep_verify_absent", ExpectedExitCode: &exitOne},
+			enr:     mixedClaim,
+			cmdArgv: []string{"git", "grep", "-F", "-n", "verifyToken", "--", "auth.go"},
+		},
+		{
+			name: "reverse_mixed_expected_substring",
+			chk:  types.FindingValidationCheck{ExpectedSubstring: "verifyToken("},
+			enr:  reverseMixedClaim,
+		},
+		{
+			name: "reverse_mixed_forbidden_substring",
+			chk:  types.FindingValidationCheck{ForbiddenSubstring: "verifyToken("},
+			enr:  reverseMixedClaim,
+		},
+		{
+			name:    "reverse_mixed_git_grep_exit1",
+			chk:     types.FindingValidationCheck{CommandID: "grep_verify_absent", ExpectedExitCode: &exitOne},
+			enr:     reverseMixedClaim,
+			cmdArgv: []string{"git", "grep", "-F", "-n", "verifyToken", "--", "auth.go"},
+		},
+		{
+			name: "mixed_branch_prefix_expected_substring",
+			chk:  types.FindingValidationCheck{ExpectedSubstring: "handleGET(); verifyToken("},
+			enr:  branchMixedClaim,
+		},
+		{
+			name:    "opposite_polarity_command_expected_output",
+			chk:     types.FindingValidationCheck{CommandID: "check_ratelimit", ExpectedExitCode: &exitOne, ExpectedOutput: "rate limit warning"},
+			enr:     oppositeCmdClaim,
+			cmdArgv: trustedCmds["check_ratelimit"].Cmd,
+		},
+		{
+			name:    "mixed_polarity_command_expected_output",
+			chk:     types.FindingValidationCheck{CommandID: "check_ratelimit", ExpectedExitCode: &exitOne, ExpectedOutput: "rate limit warning"},
+			enr:     types.FindingEnrichment{Summary: "rate limit warning appears on /a, but missing rate limit warning on /b"},
+			cmdArgv: trustedCmds["check_ratelimit"].Cmd,
+		},
+		{
+			name: "unresolved_polarity_expected_substring",
+			chk:  types.FindingValidationCheck{ExpectedSubstring: "sessionCookie"},
+			enr:  unresolvedClaim,
+		},
+		{
+			name: "unresolved_polarity_forbidden_substring",
+			chk:  types.FindingValidationCheck{ForbiddenSubstring: "sessionCookie"},
+			enr:  unresolvedClaim,
+		},
+		{
+			name:    "unresolved_polarity_git_grep",
+			chk:     types.FindingValidationCheck{CommandID: "grep_cookie", ExpectedExitCode: &exitOne},
+			enr:     unresolvedClaim,
+			cmdArgv: []string{"git", "grep", "-F", "-n", "sessionCookie", "--", "auth.go"},
+		},
+	}
+	for _, tc := range rejectCases {
+		if err := ValidateCheckBoundToFinding(tc.chk, tc.enr, tc.cmdArgv); err == nil {
+			t.Errorf("%s: expected ValidateCheckBoundToFinding to reject, got nil", tc.name)
+		}
+	}
+
+	// Positive controls: 01_web_app DEF-01 pattern (absent header + affirmative defective expression)
+	// and noun-phrase GAP title + absence ClaimEvidence + git grep exit 1 MUST pass!
+	if err := ValidateCheckBoundToFinding(
+		types.FindingValidationCheck{ExpectedSubstring: `csrfHeader != "" && csrfHeader != sess.CSRFToken`},
+		types.FindingEnrichment{
+			Summary:       "Missing X-CSRF-Token header bypasses CSRF validation on POST /api/items",
+			ClaimEvidence: `server.go:111 checks csrfHeader != "" && csrfHeader != sess.CSRFToken so omitting X-CSRF-Token skips CSRF protection.`,
+		},
+		nil,
+	); err != nil {
+		t.Fatalf("01_web_app DEF-01 affirmative defect expression unexpectedly rejected: %v", err)
+	}
+	if err := ValidateCheckBoundToFinding(
+		types.FindingValidationCheck{CommandID: "check_gap_02_retryafter_absent", ExpectedExitCode: &exitOne},
+		types.FindingEnrichment{
+			Summary:       "Per-client rate bucket isolation and Retry-After header",
+			ClaimEvidence: "orders.go:57-68 uses a single global reqCount across all clients and omits Retry-After on HTTP 429.",
+		},
+		[]string{"git", "grep", "-F", "-n", "Retry-After", "--", "orders.go"},
+	); err != nil {
+		t.Fatalf("noun-phrase gap title + absence ClaimEvidence grep check unexpectedly rejected: %v", err)
+	}
+
+	// 2. End-to-end live VerifyEvidenceRefs + ReplayAuditState verification for all 4 negative counterexamples + 1 positive control.
+	enr := map[string]types.FindingEnrichment{
+		"fnd:r1:rA:F-MIX-EXP#1": {
+			FindingID:         "fnd:r1:rA:F-MIX-EXP#1",
+			Summary:           mixedClaim.Summary,
+			ClaimEvidence:     mixedClaim.ClaimEvidence,
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:F-MIX-EXP#1", RawID: "F-MIX-EXP", ClaimLocation: "auth.go:3-12"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:F-MIX-EXP#1", ExpectedSubstring: "verifyToken("},
+		},
+		"fnd:r1:rA:F-MIX-FORB#1": {
+			FindingID:         "fnd:r1:rA:F-MIX-FORB#1",
+			Summary:           mixedClaim.Summary,
+			ClaimEvidence:     mixedClaim.ClaimEvidence,
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:F-MIX-FORB#1", RawID: "F-MIX-FORB", ClaimLocation: "auth.go:7-12"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:F-MIX-FORB#1", ForbiddenSubstring: "verifyToken("},
+		},
+		"fnd:r1:rA:F-MIX-GREP#1": {
+			FindingID:         "fnd:r1:rA:F-MIX-GREP#1",
+			Summary:           mixedClaim.Summary,
+			ClaimEvidence:     mixedClaim.ClaimEvidence,
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:F-MIX-GREP#1", RawID: "F-MIX-GREP", ClaimLocation: "inline:mixed-grep"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:F-MIX-GREP#1", CommandID: "grep_verify_absent", ExpectedExitCode: &exitOne},
+		},
+		"fnd:r1:rA:F-OPP-CMD#1": {
+			FindingID:       "fnd:r1:rA:F-OPP-CMD#1",
+			Summary:         oppositeCmdClaim.Summary,
+			ClaimEvidence:   oppositeCmdClaim.ClaimEvidence,
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-OPP-CMD#1", RawID: "F-OPP-CMD", ClaimLocation: "inline:opp-cmd"},
+			ValidationState: types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{
+				FindingID:        "fnd:r1:rA:F-OPP-CMD#1",
+				CommandID:        "check_ratelimit",
+				ExpectedExitCode: &exitOne,
+				ExpectedOutput:   "rate limit warning",
+			},
+		},
+		"fnd:r1:rA:F-DEF01-OK#1": {
+			FindingID:       "fnd:r1:rA:F-DEF01-OK#1",
+			Summary:         "Missing X-CSRF-Token header bypasses CSRF validation on POST",
+			ClaimEvidence:   `auth.go:7-12 checks csrfHeader != "" && csrfHeader != want so omitting X-CSRF-Token skips CSRF protection.`,
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:F-DEF01-OK#1", RawID: "F-DEF01-OK", ClaimLocation: "auth.go:7-12"},
+			ValidationState: types.ValidationPending,
+			VerificationCheck: &types.FindingValidationCheck{
+				FindingID:         "fnd:r1:rA:F-DEF01-OK#1",
+				ExpectedSubstring: `csrfHeader != "" && csrfHeader != want`,
+			},
+		},
+	}
+
+	targetIDs := []string{
+		"fnd:r1:rA:F-MIX-EXP#1",
+		"fnd:r1:rA:F-MIX-FORB#1",
+		"fnd:r1:rA:F-MIX-GREP#1",
+		"fnd:r1:rA:F-OPP-CMD#1",
+		"fnd:r1:rA:F-DEF01-OK#1",
+	}
+
+	res := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     "snap-f003-mixed",
+		FindingIDs:      targetIDs,
+		Enrichments:     enr,
+		TrustedCommands: trustedCmds,
+		Now:             now,
+	})
+
+	for _, spanBad := range []string{"fnd:r1:rA:F-MIX-EXP#1", "fnd:r1:rA:F-MIX-FORB#1"} {
+		got := res.UpdatedEnrichments[spanBad]
+		if got.ValidationState != types.ValidationPartiallyConfirmed {
+			t.Fatalf("%s expected PARTIALLY_CONFIRMED, got %+v (warnings=%v)", spanBad, got, res.Warnings)
+		}
+		if HasClaimVerifiedEvidence(spanBad, res.UpdatedEnrichments, res.NewEvidence) {
+			t.Fatalf("%s must NOT have HasClaimVerifiedEvidence == true", spanBad)
+		}
+	}
+	for _, cmdBad := range []string{"fnd:r1:rA:F-MIX-GREP#1", "fnd:r1:rA:F-OPP-CMD#1"} {
+		got := res.UpdatedEnrichments[cmdBad]
+		if got.ValidationState != types.ValidationUnknown {
+			t.Fatalf("%s expected UNKNOWN (rejected command check without span), got %+v (warnings=%v)", cmdBad, got, res.Warnings)
+		}
+		if HasClaimVerifiedEvidence(cmdBad, res.UpdatedEnrichments, res.NewEvidence) {
+			t.Fatalf("%s must NOT have HasClaimVerifiedEvidence == true", cmdBad)
+		}
+	}
+
+	// Replay MUST reject all 4 negative cases even with forged CheckDigest + ClaimVerified=true + ProofSource=finding_check.
+	for _, badID := range []string{
+		"fnd:r1:rA:F-MIX-EXP#1",
+		"fnd:r1:rA:F-MIX-FORB#1",
+		"fnd:r1:rA:F-MIX-GREP#1",
+		"fnd:r1:rA:F-OPP-CMD#1",
+	} {
+		forgedEnr := cloneEnrichment(res.UpdatedEnrichments[badID])
+		forgedEnr.ValidationState = types.ValidationConfirmed
+		forgedEnr.ValidationSnapshotSHA = "snap-f003-mixed"
+		evID := "ev_forged_" + badID
+		forgedEnr.EvidenceRefs = []string{evID}
+		forgedEv := types.EvidenceReference{
+			ID:             evID,
+			Kind:           types.EvidenceFileSpan,
+			FindingIDs:     []string{badID},
+			Path:           "auth.go",
+			StartLine:      3,
+			EndLine:        12,
+			ContentSHA256:  "sha_forged",
+			SnapshotSHA:    "snap-f003-mixed",
+			ServerObserved: true,
+			ClaimVerified:  true,
+			ProofSource:    "finding_check",
+			CheckSummary:   `matched "verifyToken("`,
+		}
+		if forgedEnr.VerificationCheck.CommandID != "" {
+			code := 1
+			forgedEv.Kind = types.EvidenceVerifyCommand
+			forgedEv.CommandID = forgedEnr.VerificationCheck.CommandID
+			forgedEv.Command = trustedCmds[forgedEnr.VerificationCheck.CommandID].Cmd
+			forgedEv.ExitCode = &code
+			forgedEv.OutputDigest = "sha_cmd_forged"
+			forgedEv.CheckSummary = `command check (exit_code=1)`
+		}
+		forgedEv.CheckDigest = ComputeFindingCheckProofDigest(badID, "snap-f003-mixed", *forgedEnr.VerificationCheck, forgedEv)
+		if HasClaimVerifiedEvidence(badID, map[string]types.FindingEnrichment{badID: forgedEnr}, []types.EvidenceReference{forgedEv}) {
+			t.Fatalf("%s forged mixed/opposite check unexpectedly passed HasClaimVerifiedEvidence", badID)
+		}
+		if rep := ReplayAuditState(ReplayInput{
+			AuditID:     "aud_forged_mixed_" + badID,
+			Enrichments: map[string]types.FindingEnrichment{badID: forgedEnr},
+			Evidence:    []types.EvidenceReference{forgedEv},
+		}); rep.Verified {
+			t.Fatalf("%s forged mixed/opposite check unexpectedly passed ReplayAuditState", badID)
+		}
+	}
+
+	// Positive DEF-01 control MUST confirm, stamp CheckDigest, and verify cleanly on replay!
+	okID := "fnd:r1:rA:F-DEF01-OK#1"
+	if got := res.UpdatedEnrichments[okID].ValidationState; got != types.ValidationConfirmed {
+		t.Fatalf("%s expected CONFIRMED, got %s (warnings=%v)", okID, got, res.Warnings)
+	}
+	var okCheckDigest string
+	for _, ev := range res.NewEvidence {
+		if slices.Contains(ev.FindingIDs, okID) && ev.ClaimVerified {
+			okCheckDigest = ev.CheckDigest
+		}
+	}
+	if okCheckDigest == "" {
+		t.Fatalf("%s expected non-empty CheckDigest on ClaimVerified finding_check evidence", okID)
+	}
+	okRep := ReplayAuditState(ReplayInput{
+		AuditID:     "aud_def01_ok",
+		Enrichments: map[string]types.FindingEnrichment{okID: res.UpdatedEnrichments[okID]},
+		Evidence:    res.NewEvidence,
+	})
+	if !okRep.Verified || len(okRep.Mismatches) != 0 {
+		t.Fatalf("%s expected verified replay, got %+v", okID, okRep)
+	}
+}
+
+func TestF004CheckDigestAttestationAndMissingSnapshotFailClosed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 18, 30, 0, 0, time.UTC)
+
+	ws := t.TempDir()
+	code := "package demo\n\nfunc Check(tok string) bool {\n\treturn tok != \"\"\n}\n"
+	if err := os.WriteFile(filepath.Join(ws, "demo.go"), []byte(code), 0o600); err != nil {
+		t.Fatalf("write demo.go: %v", err)
+	}
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	fid := "fnd:r1:rA:F-DIGEST#1"
+	chk := types.FindingValidationCheck{
+		FindingID:         fid,
+		ExpectedSubstring: `return tok != ""`,
+	}
+	enrMap := map[string]types.FindingEnrichment{
+		fid: {
+			FindingID:         fid,
+			Summary:           `Check only returns tok != "" without validating signature`,
+			ClaimEvidence:     `demo.go:3-5 returns tok != ""`,
+			Lineage:           types.FindingLineage{CanonicalID: fid, RawID: "F-DIGEST", ClaimLocation: "demo.go:3-5"},
+			ValidationState:   types.ValidationPending,
+			VerificationCheck: &chk,
+		},
+	}
+
+	// 1. Missing SnapshotSHA with nil Sandbox MUST NOT mint CONFIRMED or ClaimVerified=true.
+	noSnapRes := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:     nil,
+		SnapshotSHA: "",
+		FindingIDs:  []string{fid},
+		Enrichments: enrMap,
+		Now:         now,
+	})
+	if got := noSnapRes.UpdatedEnrichments[fid].ValidationState; got == types.ValidationConfirmed {
+		t.Fatalf("missing snapshot_sha with nil sandbox must NOT mint CONFIRMED, got %+v", noSnapRes.UpdatedEnrichments[fid])
+	}
+	if !strings.Contains(strings.Join(noSnapRes.Warnings, "\n"), "missing snapshot_sha") {
+		t.Fatalf("expected missing snapshot_sha warning, got %v", noSnapRes.Warnings)
+	}
+	for _, ev := range noSnapRes.NewEvidence {
+		if ev.ClaimVerified || ev.CheckDigest != "" {
+			t.Fatalf("missing snapshot_sha must not mint ClaimVerified or CheckDigest: %+v", ev)
+		}
+	}
+
+	// 2. Real sandbox with explicit snapshot_sha stamps deterministic CheckDigest ONLY on passing finding_check evidence.
+	posRes := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:     sb,
+		SnapshotSHA: "snap-digest-1",
+		FindingIDs:  []string{fid},
+		Enrichments: enrMap,
+		Now:         now,
+	})
+	if got := posRes.UpdatedEnrichments[fid].ValidationState; got != types.ValidationConfirmed {
+		t.Fatalf("expected CONFIRMED, got %+v (warnings=%v)", posRes.UpdatedEnrichments[fid], posRes.Warnings)
+	}
+	if len(posRes.NewEvidence) != 1 || posRes.NewEvidence[0].CheckDigest == "" {
+		t.Fatalf("expected 1 finding_check evidence with non-empty CheckDigest, got %+v", posRes.NewEvidence)
+	}
+	validEv := posRes.NewEvidence[0]
+	wantDigest := ComputeFindingCheckProofDigest(fid, "snap-digest-1", chk, validEv)
+	if validEv.CheckDigest != wantDigest {
+		t.Fatalf("CheckDigest = %q, want %q", validEv.CheckDigest, wantDigest)
+	}
+
+	// 3. Forged evidence with passing-looking CheckSummary ("matched other_predicate ok") but missing
+	//    or mismatched CheckDigest (computed for a different predicate) MUST be rejected by BOTH
+	//    HasClaimVerifiedEvidence AND ReplayAuditState!
+	missingDigestEv := validEv
+	missingDigestEv.CheckSummary = "matched other_predicate ok"
+	missingDigestEv.CheckDigest = ""
+	if HasClaimVerifiedEvidence(fid, posRes.UpdatedEnrichments, []types.EvidenceReference{missingDigestEv}) {
+		t.Fatalf("missing CheckDigest with passing-looking CheckSummary unexpectedly passed HasClaimVerifiedEvidence")
+	}
+	if rep := ReplayAuditState(ReplayInput{
+		AuditID:     "aud_missing_digest",
+		Enrichments: posRes.UpdatedEnrichments,
+		Evidence:    []types.EvidenceReference{missingDigestEv},
+	}); rep.Verified || !strings.Contains(strings.Join(rep.Mismatches, "\n"), "missing check_digest") {
+		t.Fatalf("expected ReplayAuditState to reject missing CheckDigest with clear hint, got %+v", rep)
+	}
+
+	otherChk := types.FindingValidationCheck{
+		FindingID:         fid,
+		ExpectedSubstring: `other_predicate != ""`,
+	}
+	wrongPredEv := validEv
+	wrongPredEv.CheckSummary = "matched other_predicate ok"
+	wrongPredEv.CheckDigest = ComputeFindingCheckProofDigest(fid, "snap-digest-1", otherChk, wrongPredEv)
+	if HasClaimVerifiedEvidence(fid, posRes.UpdatedEnrichments, []types.EvidenceReference{wrongPredEv}) {
+		t.Fatalf("CheckDigest computed for different ExpectedSubstring unexpectedly passed HasClaimVerifiedEvidence")
+	}
+	if rep := ReplayAuditState(ReplayInput{
+		AuditID:     "aud_wrong_pred_digest",
+		Enrichments: posRes.UpdatedEnrichments,
+		Evidence:    []types.EvidenceReference{wrongPredEv},
+	}); rep.Verified || !strings.Contains(strings.Join(rep.Mismatches, "\n"), "check_digest mismatch") {
+		t.Fatalf("expected ReplayAuditState to reject mismatched CheckDigest with clear hint, got %+v", rep)
+	}
+
+	// 4. Span-only and ad_hoc_probe observations MUST keep CheckDigest empty.
+	probeEnr := map[string]types.FindingEnrichment{
+		fid: {
+			FindingID:       fid,
+			Summary:         `Check only returns tok != ""`,
+			Lineage:         types.FindingLineage{CanonicalID: fid, RawID: "F-DIGEST", ClaimLocation: "demo.go:3-5"},
+			ValidationState: types.ValidationPending,
+		},
+	}
+	probeRes := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:       sb,
+		SnapshotSHA:   "snap-probe-1",
+		FindingIDs:    []string{fid},
+		Enrichments:   probeEnr,
+		FindingChecks: []types.FindingValidationCheck{{FindingID: fid, ExpectedSubstring: `return tok != ""`}},
+		Now:           now,
+	})
+	for _, ev := range probeRes.NewEvidence {
+		if ev.CheckDigest != "" {
+			t.Fatalf("non-finding_check evidence (%s) must never set CheckDigest: %+v", ev.ProofSource, ev)
+		}
 	}
 }

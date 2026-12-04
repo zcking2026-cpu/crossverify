@@ -460,8 +460,10 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 			enr := map[string]types.FindingEnrichment{
 				cid: {
 					FindingID:         cid,
-					Summary:           gap.Title,
+					Summary:           fmt.Sprintf("Missing %s requirement %s: %s", gap.Class, gap.ID, gap.Title),
 					ClaimEvidence:     gap.ExpectedEvidence,
+					ExpectedBehavior:  gap.Title,
+					RequirementClass:  gap.Class,
 					Lineage:           types.FindingLineage{CanonicalID: cid, RawID: gap.ID, ClaimLocation: "inline:baseline:" + gap.ID},
 					VerificationCheck: &chk,
 					ValidationState:   types.ValidationPending,

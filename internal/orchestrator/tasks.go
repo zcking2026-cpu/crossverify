@@ -1670,52 +1670,39 @@ func verifyReReviewTaskScopeBinding(
 		}
 	}
 
-	// Requirement (a): Explicit stable task/finding scope anchor in evaluated request or passing round report.
+	// F-005: Require every qualifying passing Stage1PlanChecks entry to explicitly name
+	// the stable task ID or an unambiguous linked finding ID AND record the task's evaluated criterion.
 	combinedScope := rrSess.Request.Objective + "\n" + rrSess.Request.PlanText + "\n" + roundScopeBuf.String()
-	hasStableAnchor := false
-	if strings.TrimSpace(task.ID) != "" && containsExactIdentifier(combinedScope, task.ID) {
-		hasStableAnchor = true
-	}
-	if !hasStableAnchor {
-		hasOriginAudit := strings.TrimSpace(task.AuditID) != "" && containsExactIdentifier(combinedScope, task.AuditID)
-		for _, fid := range task.FindingIDs {
-			cleanFID := strings.TrimSpace(fid)
-			if cleanFID == "" {
-				continue
-			}
-			if strings.HasPrefix(cleanFID, "fnd:") && containsExactIdentifier(combinedScope, cleanFID) {
-				hasStableAnchor = true
-				break
-			}
-			if hasOriginAudit {
-				if rawID := resolveTaskFindingRawID(cleanFID, origEnrichments); rawID != "" && containsExactIdentifier(combinedScope, rawID) {
-					hasStableAnchor = true
-					break
-				}
-			}
+	hasAuditOrTaskContext := (strings.TrimSpace(task.ID) != "" && containsExactIdentifier(combinedScope, task.ID)) ||
+		(strings.TrimSpace(task.AuditID) != "" && containsExactIdentifier(combinedScope, task.AuditID))
+
+	taskFindingSet := make(map[string]bool, len(task.FindingIDs))
+	for _, fid := range task.FindingIDs {
+		if cleanFID := strings.TrimSpace(fid); cleanFID != "" {
+			taskFindingSet[cleanFID] = true
 		}
 	}
-	if !hasStableAnchor {
-		return fmt.Errorf("re-review audit %s does not explicitly anchor task %s (require task_id, canonical finding_id, or origin audit_id %s + raw finding_id in objective/plan_text or passing round summary/stage1_plan_checks)",
-			rrSess.AuditID, task.ID, task.AuditID)
-	}
 
-	// Requirement (b): Independent acceptance judgment recorded in passing round's Stage1PlanChecks.
-	substantiveTokens := extractTaskSubstantiveTokens(task)
+	criterionTokens := extractTaskCriterionTokens(task, origEnrichments)
 	acceptedCount := 0
 	var nonPassingChecks []string
 	for _, res := range roundResults {
 		for _, chk := range res.Stage1PlanChecks {
 			checkText := chk.Requirement + " " + chk.Evidence
-			if !stage1CheckMatchesTask(checkText, task, origEnrichments, substantiveTokens) {
-				continue
-			}
+			hasDirectAnchor := stage1CheckHasStableAnchor(checkText, task, origEnrichments, taskFindingSet, hasAuditOrTaskContext)
 			status := strings.ToUpper(strings.TrimSpace(chk.Status))
 			switch status {
 			case "IMPLEMENTED", "ACCEPTED", "VERIFIED":
-				acceptedCount++
+				if strings.TrimSpace(chk.Requirement) != "" &&
+					hasDirectAnchor &&
+					stage1CheckMatchesCriterion(checkText, chk.Requirement, task, origEnrichments, criterionTokens) {
+					acceptedCount++
+				}
 			default:
-				nonPassingChecks = append(nonPassingChecks, fmt.Sprintf("%q (status=%s)", strings.TrimSpace(chk.Requirement), status))
+				matchesCriterion := len(criterionTokens) > 0 && stage1CheckMatchesCriterionTokens(checkText, criterionTokens)
+				if hasDirectAnchor || matchesCriterion {
+					nonPassingChecks = append(nonPassingChecks, fmt.Sprintf("%q (status=%s)", strings.TrimSpace(chk.Requirement), status))
+				}
 			}
 		}
 	}
@@ -1724,17 +1711,18 @@ func verifyReReviewTaskScopeBinding(
 			rrSess.AuditID, rrRound, task.ID, strings.Join(nonPassingChecks, "; "))
 	}
 	if acceptedCount == 0 {
-		return fmt.Errorf("re-review audit %s round %d recorded no passing (IMPLEMENTED/ACCEPTED/VERIFIED) stage1_plan_checks substantively accepting task %s scope and criteria",
+		return fmt.Errorf("re-review audit %s round %d recorded no passing (IMPLEMENTED/ACCEPTED/VERIFIED) stage1_plan_checks explicitly naming task %s (or an unambiguous linked finding) and evaluating its acceptance criterion",
 			rrSess.AuditID, rrRound, task.ID)
 	}
 	return nil
 }
 
-func stage1CheckMatchesTask(
+func stage1CheckHasStableAnchor(
 	checkText string,
 	task types.ImprovementTask,
 	origEnrichments map[string]types.FindingEnrichment,
-	substantiveTokens []string,
+	taskFindingSet map[string]bool,
+	hasAuditOrTaskContext bool,
 ) bool {
 	if strings.TrimSpace(task.ID) != "" && containsExactIdentifier(checkText, task.ID) {
 		return true
@@ -1747,23 +1735,117 @@ func stage1CheckMatchesTask(
 		if strings.HasPrefix(cleanFID, "fnd:") && containsExactIdentifier(checkText, cleanFID) {
 			return true
 		}
-		if rawID := resolveTaskFindingRawID(cleanFID, origEnrichments); len(rawID) >= 3 && containsExactIdentifier(checkText, rawID) {
-			return true
-		}
-	}
-	if len(substantiveTokens) > 0 {
-		checkTokens := extractTokenSet(checkText)
-		matched := 0
-		for _, tok := range substantiveTokens {
-			if checkTokens[tok] {
-				matched++
+		if hasAuditOrTaskContext {
+			rawID := resolveTaskFindingRawID(cleanFID, origEnrichments)
+			if len(rawID) >= 3 &&
+				isUnambiguousRawFindingID(rawID, taskFindingSet, origEnrichments) &&
+				containsExactIdentifier(checkText, rawID) {
+				return true
 			}
 		}
-		needed := 2
-		if len(substantiveTokens) == 1 {
-			needed = 1
+	}
+	return false
+}
+
+func isUnambiguousRawFindingID(
+	rawID string,
+	taskFindingSet map[string]bool,
+	origEnrichments map[string]types.FindingEnrichment,
+) bool {
+	needle := strings.ToLower(strings.TrimSpace(rawID))
+	if len(needle) < 3 {
+		return false
+	}
+	if len(origEnrichments) == 0 {
+		return true
+	}
+	matchedAny := false
+	for cid, enr := range origEnrichments {
+		r := strings.ToLower(strings.TrimSpace(enr.Lineage.RawID))
+		if r == "" {
+			r = strings.ToLower(resolveTaskFindingRawID(cid, nil))
 		}
-		if matched >= needed {
+		if r != needle {
+			continue
+		}
+		matchedAny = true
+		cleanCID := strings.TrimSpace(cid)
+		if !taskFindingSet[cleanCID] && !taskFindingSet[strings.TrimSpace(enr.Lineage.RawID)] {
+			return false
+		}
+	}
+	return matchedAny
+}
+
+func stage1CheckMatchesCriterion(
+	checkText string,
+	requirement string,
+	task types.ImprovementTask,
+	origEnrichments map[string]types.FindingEnrichment,
+	criterionTokens []string,
+) bool {
+	if len(criterionTokens) == 0 {
+		return stage1CheckHasNonAnchorDescription(requirement, task, origEnrichments)
+	}
+	return stage1CheckMatchesCriterionTokens(checkText, criterionTokens)
+}
+
+func stage1CheckMatchesCriterionTokens(checkText string, criterionTokens []string) bool {
+	if len(criterionTokens) == 0 {
+		return false
+	}
+	checkTokens := extractTokenSet(checkText)
+	matched := 0
+	for _, tok := range criterionTokens {
+		if tokenMatchesSet(tok, checkTokens) {
+			matched++
+		}
+	}
+	return matched >= criterionMatchThreshold(len(criterionTokens))
+}
+
+func criterionMatchThreshold(n int) int {
+	switch {
+	case n <= 0:
+		return 0
+	case n == 1:
+		return 1
+	case n == 2:
+		return 2
+	default:
+		need := (n + 1) / 2
+		if need < 2 {
+			need = 2
+		}
+		if need > 3 {
+			need = 3
+		}
+		return need
+	}
+}
+
+func stage1CheckHasNonAnchorDescription(
+	requirement string,
+	task types.ImprovementTask,
+	origEnrichments map[string]types.FindingEnrichment,
+) bool {
+	trimmed := strings.TrimSpace(requirement)
+	if trimmed == "" {
+		return false
+	}
+	anchorTokens := extractTokenSet(task.ID)
+	for _, fid := range task.FindingIDs {
+		for tok := range extractTokenSet(fid) {
+			anchorTokens[tok] = true
+		}
+		if rawID := resolveTaskFindingRawID(fid, origEnrichments); rawID != "" {
+			for tok := range extractTokenSet(rawID) {
+				anchorTokens[tok] = true
+			}
+		}
+	}
+	for tok := range extractTokenSet(trimmed) {
+		if !anchorTokens[tok] {
 			return true
 		}
 	}
@@ -1802,6 +1884,7 @@ func containsExactIdentifier(haystack, needle string) bool {
 	if ln == "" {
 		return false
 	}
+	isRawNeedle := !strings.Contains(ln, ":") && !strings.Contains(ln, "#")
 	lh := strings.ToLower(haystack)
 	offset := 0
 	for offset <= len(lh)-len(ln) {
@@ -1813,7 +1896,9 @@ func containsExactIdentifier(haystack, needle string) bool {
 		end := start + len(ln)
 		leftOK := start == 0 || !isASCIIIdentByte(lh[start-1])
 		rightOK := end == len(lh) || !isASCIIIdentByte(lh[end])
-		if leftOK && rightOK {
+		// Do not match a raw finding ID embedded inside a canonical fnd:...:<raw>#<seq> identifier.
+		embeddedInCanonical := isRawNeedle && start > 0 && lh[start-1] == ':' && end < len(lh) && lh[end] == '#'
+		if leftOK && rightOK && !embeddedInCanonical {
 			return true
 		}
 		offset = start + 1
@@ -1836,7 +1921,9 @@ var taskScopeStopwords = map[string]bool{
 	"code": true, "file": true, "files": true, "task": true, "review": true,
 	"pass": true, "passed": true, "clean": true, "cleanly": true,
 	"implement": true, "implemented": true, "implementation": true,
-	"missing": true, "ensure": true, "handle": true, "make": true,
+	"missing": true, "ensure": true, "enforce": true, "enforced": true, "enforcing": true,
+	"require": true, "required": true, "requiring": true,
+	"handle": true, "make": true,
 	"use": true, "using": true, "new": true, "old": true, "app": true, "run": true,
 }
 
@@ -1854,28 +1941,101 @@ func extractTokenSet(text string) map[string]bool {
 	return out
 }
 
-func extractTaskSubstantiveTokens(task types.ImprovementTask) []string {
+func tokenMatchesSet(tok string, set map[string]bool) bool {
+	if set[tok] {
+		return true
+	}
+	if len(tok) >= 4 {
+		if set[tok+"s"] || set[tok+"es"] {
+			return true
+		}
+		if strings.HasSuffix(tok, "y") && set[tok[:len(tok)-1]+"ies"] {
+			return true
+		}
+		if strings.HasSuffix(tok, "ies") && len(tok) >= 5 && set[tok[:len(tok)-3]+"y"] {
+			return true
+		}
+		if strings.HasSuffix(tok, "es") && len(tok) >= 5 && set[tok[:len(tok)-2]] {
+			return true
+		}
+		if strings.HasSuffix(tok, "s") && !strings.HasSuffix(tok, "ss") && set[tok[:len(tok)-1]] {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTaskCriterionTokens(task types.ImprovementTask, origEnrichments map[string]types.FindingEnrichment) []string {
 	excluded := map[string]bool{}
 	for _, f := range task.AffectedFiles {
 		norm := normalizeRelSlash(f)
-		for tok := range extractTokenSet(norm) {
-			excluded[tok] = true
-		}
 		base := path.Base(norm)
 		for tok := range extractTokenSet(base) {
 			excluded[tok] = true
 		}
 	}
-	rawTokens := extractTokenSet(task.Title + " " + task.Description)
-	out := make([]string, 0, len(rawTokens))
-	for tok := range rawTokens {
-		if taskScopeStopwords[tok] || excluded[tok] {
-			continue
+
+	filterTokens := func(text string) []string {
+		raw := extractTokenSet(text)
+		filtered := make(map[string]bool, len(raw))
+		for tok := range raw {
+			if taskScopeStopwords[tok] || tokenMatchesSet(tok, excluded) {
+				continue
+			}
+			filtered[tok] = true
 		}
-		out = append(out, tok)
+		out := make([]string, 0, len(filtered))
+		for tok := range filtered {
+			if len(tok) >= 5 && strings.HasSuffix(tok, "ies") && filtered[tok[:len(tok)-3]+"y"] {
+				continue
+			}
+			if len(tok) >= 5 && strings.HasSuffix(tok, "es") && filtered[tok[:len(tok)-2]] {
+				continue
+			}
+			if len(tok) >= 5 && strings.HasSuffix(tok, "s") && !strings.HasSuffix(tok, "ss") && filtered[tok[:len(tok)-1]] {
+				continue
+			}
+			out = append(out, tok)
+		}
+		sort.Strings(out)
+		return out
 	}
-	sort.Strings(out)
-	return out
+
+	// Primary criterion tokens come from task.Title so verbose descriptions do not dilute the core criterion.
+	titleTokens := filterTokens(task.Title)
+	if len(titleTokens) >= 2 {
+		return titleTokens
+	}
+
+	// Fall back to task.Description when task.Title has fewer than 2 substantive tokens.
+	combined := task.Title
+	if desc := strings.TrimSpace(task.Description); desc != "" {
+		combined += " " + desc
+	}
+	descTokens := filterTokens(combined)
+	if len(descTokens) >= 2 {
+		return descTokens
+	}
+
+	// Fall back to linked finding summaries if title + description still lack substantive criterion tokens.
+	if len(origEnrichments) > 0 && len(task.FindingIDs) > 0 {
+		var sb strings.Builder
+		sb.WriteString(combined)
+		for _, fid := range task.FindingIDs {
+			if enr, ok := origEnrichments[strings.TrimSpace(fid)]; ok {
+				if s := strings.TrimSpace(enr.Summary); s != "" {
+					sb.WriteByte(' ')
+					sb.WriteString(s)
+				}
+			}
+		}
+		findingTokens := filterTokens(sb.String())
+		if len(findingTokens) > len(descTokens) {
+			return findingTokens
+		}
+	}
+
+	return descTokens
 }
 
 type gitReReviewBinding struct {

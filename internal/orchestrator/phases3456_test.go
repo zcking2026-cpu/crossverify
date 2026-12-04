@@ -781,11 +781,15 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 			// Read current app.go to drive deterministic verdict when fixed_v2 + PASS objective.
 			rawApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
 			if strings.Contains(string(rawApp), "fixed_v2") && !strings.Contains(req.UserPrompt, "force_fail_rerev") {
+				reqText := "F-001: fix bug_v1 return value in app.go"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): fix bug_v1 return value in app.go", tid)
+				}
 				res := &types.RoundResult{
 					Verdict:            types.VerdictPass,
 					Summary:            "Independent re-review verified app.go fixed_v2 cleanly",
 					DerivedInvariants:  testPassInvariants(),
-					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "F-001: fix bug_v1 return value in app.go", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
 				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -1393,7 +1397,7 @@ func TestPhase6F005F006ReReviewScopeSnapshotAndRevisionHardening(t *testing.T) {
 	nextPass = true
 	nextEvFiles = []string{"app.go"} // Deliberately omits modified extra.go!
 	nextSummary = "Verified " + t2.ID + " on app.go"
-	nextChecks = []types.Stage1Check{{Requirement: "Accept " + t2.ID + " signature validation", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
+	nextChecks = []types.Stage1Check{{Requirement: fmt.Sprintf("%s: %s (signature validation)", t2.ID, t2.Title), Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
 	partialFileAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Re-review for " + t2.ID,
@@ -1420,7 +1424,7 @@ func TestPhase6F005F006ReReviewScopeSnapshotAndRevisionHardening(t *testing.T) {
 	nextPass = true
 	nextEvFiles = []string{"app.go", "extra.go"}
 	nextSummary = "Verified " + t2.ID + " across all modified files"
-	nextChecks = []types.Stage1Check{{Requirement: "Accept " + t2.ID + " signature validation and helper bounds", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
+	nextChecks = []types.Stage1Check{{Requirement: fmt.Sprintf("%s: %s (signature validation and helper bounds)", t2.ID, t2.Title), Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
 	fullChangedAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Re-review for " + t2.ID,
@@ -1472,7 +1476,7 @@ func TestPhase6F005F006ReReviewScopeSnapshotAndRevisionHardening(t *testing.T) {
 	nextPass = true
 	nextEvFiles = []string{"app.go"}
 	nextSummary = "Verified " + t3Resp.Task.ID + " deletion"
-	nextChecks = []types.Stage1Check{{Requirement: "Accept " + t3Resp.Task.ID + " removal of obsolete legacy module", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
+	nextChecks = []types.Stage1Check{{Requirement: fmt.Sprintf("%s: %s", t3Resp.Task.ID, t3Resp.Task.Title), Status: "IMPLEMENTED", Evidence: "app.go:1-2"}}
 	nonGitDeleteAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Re-review for " + t3Resp.Task.ID,
@@ -1569,5 +1573,437 @@ func TestPhase6F005F006ReReviewScopeSnapshotAndRevisionHardening(t *testing.T) {
 	}
 	if afterGoneGet.Task.Status != types.TaskOpen || afterGoneGet.Task.ImplementedSnapshotSHA != "" || afterGoneGet.Task.Revision != 1 {
 		t.Fatalf("F-006: failed snapshot capture must leave task untouched (OPEN, empty ImplementedSnapshotSHA, rev 1), got %+v", afterGoneGet.Task)
+	}
+}
+
+func extractTestPromptTaskID(prompt string) string {
+	for _, tok := range strings.FieldsFunc(prompt, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-')
+	}) {
+		if strings.HasPrefix(tok, "tsk_") && len(tok) > len("tsk_") {
+			return tok
+		}
+	}
+	return ""
+}
+
+func TestPhase5F004LiveSnapshotHashFailureFailsClosed(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	ws := t.TempDir()
+	appPath := filepath.Join(ws, "app.go")
+	if err := os.WriteFile(appPath, []byte("package app\nfunc Check() {\n\tunusedToken := 1\n\t_ = unusedToken\n}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 5)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "Unused token issue",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check unusedToken", Status: "MISSING", Evidence: "app.go:3"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:3",
+					Summary:  "Found unusedToken := 1 assignment",
+					Evidence: "app.go:3 unusedToken := 1",
+					Status:   types.StatusOpen,
+				}},
+				FindingChecks: map[string]types.FindingValidationCheck{
+					"F-001": {
+						ExpectedSubstring: "unusedToken := 1",
+					},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+	st, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "F-004 live snapshot fail-closed validation test",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+
+	// Simulate a persisted prior VerifiedHeadSHA on the session while live workspace has uncommitted changes
+	// AND exceeds the sandbox workspace tree hashing byte limit (50 MiB).
+	const stalePriorHead = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	if _, uerr := store.Update(st.AuditID, func(s *persistence.Session) error {
+		s.VerifiedHeadSHA = stalePriorHead
+		return nil
+	}); uerr != nil {
+		t.Fatalf("seed VerifiedHeadSHA: %v", uerr)
+	}
+	if err := os.WriteFile(appPath, []byte("package app\nfunc Check() {\n\tunusedToken := 1 // uncommitted edit\n\t_ = unusedToken\n}\n"), 0o600); err != nil {
+		t.Fatalf("mutate app.go: %v", err)
+	}
+	oversized, err := os.Create(filepath.Join(ws, "oversized.bin"))
+	if err != nil {
+		t.Fatalf("create oversized.bin: %v", err)
+	}
+	if err := oversized.Truncate(50*1024*1024 + 1); err != nil {
+		_ = oversized.Close()
+		t.Fatalf("truncate oversized.bin: %v", err)
+	}
+	if err := oversized.Close(); err != nil {
+		t.Fatalf("close oversized.bin: %v", err)
+	}
+
+	valResp, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:  "validate",
+		AuditID: st.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("Findings(validate): %v", err)
+	}
+	if len(valResp.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(valResp.Findings))
+	}
+	enr := valResp.Findings[0]
+	if enr.ValidationState == types.ValidationConfirmed {
+		t.Fatalf("F-004: live snapshot hash failure MUST fail closed (not CONFIRMED), got %s (reason=%q)", enr.ValidationState, enr.ValidationReason)
+	}
+	if enr.ValidationSnapshotSHA != "" {
+		t.Fatalf("F-004: finding ValidationSnapshotSHA must remain empty (never fall back to VerifiedHeadSHA=%q), got %q", stalePriorHead, enr.ValidationSnapshotSHA)
+	}
+	for _, ev := range valResp.Evidence {
+		if ev.SnapshotSHA == stalePriorHead || ev.SnapshotSHA != "" {
+			t.Fatalf("F-004: evidence SnapshotSHA must be empty when live tree hash fails (never stale HEAD %q), got %+v", stalePriorHead, ev)
+		}
+		if ev.ClaimVerified {
+			t.Fatalf("F-004: ClaimVerified must remain false when live snapshot hash fails, got %+v", ev)
+		}
+	}
+	sawHashWarn := false
+	for _, w := range valResp.Warnings {
+		if strings.Contains(strings.ToLower(w), "snapshot hash failed") {
+			sawHashWarn = true
+			break
+		}
+	}
+	if !sawHashWarn {
+		t.Fatalf("F-004: expected warning mentioning live snapshot hash failure, got %v", valResp.Warnings)
+	}
+}
+
+func TestPhase6F005StrictReviewerAcceptanceBindingCounterexample(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	ws := t.TempDir()
+	workerPath := filepath.Join(ws, "worker.go")
+	if err := os.WriteFile(workerPath, []byte("package worker\nfunc Process() int { return 0 }\n"), 0o600); err != nil {
+		t.Fatalf("write worker.go: %v", err)
+	}
+
+	var (
+		reReviewMode bool
+		nextChecks   []types.Stage1Check
+		nextSummary  string
+	)
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "worker.go", 1, 2)}
+			if !reReviewMode {
+				// Two reviewers both emit raw ID "F-001" so bare "F-001" is ambiguous across the audit.
+				summary := "Missing retry limit in worker.go"
+				if req.ReviewerAlias == "rB" {
+					summary = "Missing structured logging in worker.go"
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            summary,
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Enforce retry limit in worker", Status: "MISSING", Evidence: "worker.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Location: "worker.go:2",
+						Summary:  summary,
+						Evidence: "worker.go:2",
+						Status:   types.StatusOpen,
+					}},
+				}
+				return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictPass,
+				Summary:            nextSummary,
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   nextChecks,
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
+	})
+
+	svc := New(phase2TwoReviewerConfig(), store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	origAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Initial audit of worker.go",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"worker.go"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || origAudit.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(initial): resp=%+v err=%v", origAudit, err)
+	}
+	const canonicalF001 = "fnd:r1:rA:F-001#1"
+	decResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    origAudit.AuditID,
+		FindingIDs: []string{canonicalF001},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Enforce retry limit in worker.go",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+
+	// Create two tasks with the reviewer's exact counterexample title and affected file.
+	task1Resp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          origAudit.AuditID,
+		Title:            "Enforce retry limit in worker",
+		DecisionID:       decResp.Decision.ID,
+		FindingIDs:       []string{canonicalF001},
+		AffectedFiles:    []string{"worker.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create task1): %v", err)
+	}
+	task1 := task1Resp.Task
+
+	task2Resp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          origAudit.AuditID,
+		Title:            "Enforce retry limit in worker",
+		DecisionID:       decResp.Decision.ID,
+		FindingIDs:       []string{canonicalF001},
+		AffectedFiles:    []string{"worker.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create task2): %v", err)
+	}
+	task2 := task2Resp.Task
+
+	// Apply workspace change and mark both tasks IMPLEMENTED.
+	if err := os.WriteFile(workerPath, []byte("package worker\nfunc Process(retries int) int { if retries > 3 { return -1 }; return retries }\n"), 0o600); err != nil {
+		t.Fatalf("write worker.go v2: %v", err)
+	}
+	t1Impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task1.ID,
+		ExpectedRevision: task1.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("update task1 IMPLEMENTED: %v", err)
+	}
+	t2Impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task2.ID,
+		ExpectedRevision: task2.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("update task2 IMPLEMENTED: %v", err)
+	}
+
+	reReviewMode = true
+	runPassAudit := func(objective string, checks []types.Stage1Check) string {
+		t.Helper()
+		nextSummary = "Independent pass audit"
+		nextChecks = checks
+		resp, serr := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     objective,
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"worker.go"},
+			CallerFamily:  "google",
+			Models:        []string{"rA"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if serr != nil || resp.Verdict != types.VerdictPass {
+			t.Fatalf("StartAudit(%q) failed: resp=%+v err=%v", objective, resp, serr)
+		}
+		return resp.AuditID
+	}
+
+	// Negative 1: Objective names task.ID, Stage 1 check evaluates retry metrics without task ID or "limit" -> REJECTED.
+	auditNeg1 := runPassAudit("Re-review for "+task1.ID, []types.Stage1Check{
+		{Requirement: "Implement retry metrics in worker.go", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  auditNeg1,
+	}); err == nil {
+		t.Fatal("F-005: Stage 1 check without stable task/finding ID and evaluating retry metrics MUST be rejected")
+	}
+
+	// Negative 2: Objective names task.ID, Stage 1 check matches criterion wording ONLY without naming task/finding ID -> REJECTED.
+	auditNeg2 := runPassAudit("Re-review for "+task1.ID, []types.Stage1Check{
+		{Requirement: "Enforce retry limit in worker", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  auditNeg2,
+	}); err == nil {
+		t.Fatal("F-005: Stage 1 check without direct stable task/finding identifier (relying on Objective alone) MUST be rejected")
+	}
+
+	// Negative 3: Exact counterexample — Stage 1 check names task.ID, shares "retry" + filename "worker", but evaluates "retry metrics" instead of "retry limit" -> REJECTED.
+	auditNeg3 := runPassAudit("Re-review for "+task1.ID, []types.Stage1Check{
+		{Requirement: task1.ID + ": Implement retry metrics in worker.go", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  auditNeg3,
+	}); err == nil {
+		t.Fatal("F-005: Stage 1 check naming task.ID for retry metrics (missing 'limit') MUST be rejected")
+	}
+
+	// Negative 4: Same counterexample with verb "Enforce" — "Enforce retry metrics in worker.go" MUST still be rejected because "limit" is unevaluated!
+	auditNeg4 := runPassAudit("Re-review for "+task1.ID, []types.Stage1Check{
+		{Requirement: task1.ID + ": Enforce retry metrics in worker.go", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  auditNeg4,
+	}); err == nil {
+		t.Fatal("F-005: Stage 1 check naming task.ID for 'Enforce retry metrics' (missing 'limit') MUST be rejected")
+	}
+
+	// Negative 5: Ambiguous raw finding ID "F-001" (shared by rA:F-001 and rB:F-001 in origAudit) MUST be rejected even with audit/task context!
+	auditNeg5 := runPassAudit("Re-review for "+task1.ID+" from "+origAudit.AuditID, []types.Stage1Check{
+		{Requirement: "F-001: Enforce retry limit in worker", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  auditNeg5,
+	}); err == nil {
+		t.Fatal("F-005: ambiguous bare raw finding ID F-001 MUST be rejected when multiple findings share F-001")
+	}
+
+	// Negative 6: Direct scope-binding verification for non-passing Stage 1 checks and raw finding ID context scoping.
+	singleFindingEnr := map[string]types.FindingEnrichment{
+		canonicalF001: {
+			FindingID: canonicalF001,
+			Lineage:   types.FindingLineage{CanonicalID: canonicalF001, RawID: "F-001"},
+		},
+	}
+	mkSyntheticPass := func(objective string, checks []types.Stage1Check) (*persistence.Session, *persistence.RoundHistoryEntry) {
+		res := &types.RoundResult{
+			Verdict:          types.VerdictPass,
+			Summary:          "Synthetic pass",
+			Stage1PlanChecks: checks,
+		}
+		rr := &persistence.Session{
+			AuditID: "aud_synthetic_pass",
+			Request: persistence.PersistedAuditSpec{Objective: objective},
+		}
+		entry := &persistence.RoundHistoryEntry{
+			RoundNumber:  1,
+			Verdict:      types.VerdictPass,
+			SingleResult: res,
+		}
+		return rr, entry
+	}
+	// (6a) Passing check PLUS a non-passing check matching the task criterion MUST be rejected.
+	rrPartial, entryPartial := mkSyntheticPass("Re-review for "+task1.ID, []types.Stage1Check{
+		{Requirement: task1.ID + ": Enforce retry limit in worker", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+		{Requirement: "Retry limit upper bound edge case", Status: "PARTIAL", Evidence: "worker.go:2"},
+	})
+	if err := verifyReReviewTaskScopeBinding(rrPartial, entryPartial, 1, []string{"rA"}, *task1, singleFindingEnr); err == nil {
+		t.Fatal("F-005: passing round containing a non-passing Stage 1 check for the task criterion MUST be rejected")
+	}
+	// (6b) Raw finding ID "F-001" WITHOUT task.ID or task.AuditID context anywhere in audit MUST be rejected.
+	rrRawNoCtx, entryRawNoCtx := mkSyntheticPass("Unrelated audit in same workspace", []types.Stage1Check{
+		{Requirement: "F-001: Enforce retry limit in worker", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	if err := verifyReReviewTaskScopeBinding(rrRawNoCtx, entryRawNoCtx, 1, []string{"rA"}, *task1, singleFindingEnr); err == nil {
+		t.Fatal("F-005: raw finding ID F-001 without origin audit_id or task_id context MUST be rejected")
+	}
+	// (6c) Unambiguous raw finding ID "F-001" WITH origin audit_id context AND matching criterion -> ACCEPTED.
+	rrRawWithCtx, entryRawWithCtx := mkSyntheticPass("Re-review of "+origAudit.AuditID, []types.Stage1Check{
+		{Requirement: "F-001: Enforce retry limit in worker", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	if err := verifyReReviewTaskScopeBinding(rrRawWithCtx, entryRawWithCtx, 1, []string{"rA"}, *task1, singleFindingEnr); err != nil {
+		t.Fatalf("F-005: expected unambiguous raw F-001 with origin audit_id context + matching criterion to pass, got %v", err)
+	}
+
+	// Positive 1: Stage 1 check explicitly naming task1.ID AND evaluating "Enforce retry limit in worker" -> ACCEPTED!
+	auditPos1 := runPassAudit("Re-review for "+task1.ID, []types.Stage1Check{
+		{Requirement: task1.ID + ": Enforce retry limit in worker", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	ver1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task1.ID,
+		ExpectedRevision: t1Impl.Task.Revision,
+		ReReviewAuditID:  auditPos1,
+	})
+	if err != nil || ver1.Task == nil || ver1.Task.Status != types.TaskVerified {
+		t.Fatalf("F-005: expected task1 verified with explicit task.ID + criterion Stage 1 check, got resp=%+v err=%v", ver1, err)
+	}
+
+	// Positive 2: Stage 1 check explicitly naming unambiguous canonical finding ID AND evaluating "Enforce retry limit in worker" -> ACCEPTED!
+	auditPos2 := runPassAudit("Re-review for "+canonicalF001, []types.Stage1Check{
+		{Requirement: canonicalF001 + ": Enforce retry limit in worker", Status: "IMPLEMENTED", Evidence: "worker.go:1-2"},
+	})
+	ver2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           task2.ID,
+		ExpectedRevision: t2Impl.Task.Revision,
+		ReReviewAuditID:  auditPos2,
+	})
+	if err != nil || ver2.Task == nil || ver2.Task.Status != types.TaskVerified {
+		t.Fatalf("F-005: expected task2 verified with canonical finding ID + criterion Stage 1 check, got resp=%+v err=%v", ver2, err)
 	}
 }

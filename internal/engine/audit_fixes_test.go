@@ -2476,7 +2476,8 @@ func TestGeminiReasoningDefaultPricingAndWireBounds(t *testing.T) {
 			ReasoningEffort: "high",
 		}
 
-		// EstimateMaxBillableUnits must default ReasoningPer1M to OutputPer1M (10.00) and reserve 8192 thinking tokens.
+		// EstimateMaxBillableUnits must default ReasoningPer1M to OutputPer1M (10.00) and reserve
+		// against gemini-2.5-pro's documented maximum (32768) while emitting wire thinkingBudget=8192.
 		probeReq := ProviderChatRequest{
 			Model:          target,
 			Dialect:        config.APIFormatGeminiGenerateContent,
@@ -2490,16 +2491,16 @@ func TestGeminiReasoningDefaultPricingAndWireBounds(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EstimateMaxBillableUnits: %v", err)
 		}
-		if bound.MaxReasoningTokens != 8192 {
-			t.Fatalf("MaxReasoningTokens = %d, want 8192", bound.MaxReasoningTokens)
+		if bound.MaxReasoningTokens != 32768 {
+			t.Fatalf("MaxReasoningTokens = %d, want 32768 (documented gemini-2.5-pro max)", bound.MaxReasoningTokens)
 		}
 		if bound.Pricing.ReasoningPer1M != 10.00 {
 			t.Fatalf("effective Bound.Pricing.ReasoningPer1M = %v, want 10.00", bound.Pricing.ReasoningPer1M)
 		}
-		// Must include both maxOutput (8192 * $10/1M = $0.08192) AND maxReasoning (8192 * $10/1M = $0.08192).
-		wantMinCost := float64(bound.MaxOutputTokens)*10.00/1e6 + float64(bound.MaxReasoningTokens)*10.00/1e6
+		// Must include both maxOutput (8192 * $10/1M = $0.08192) AND documented maxReasoning (32768 * $10/1M = $0.32768).
+		wantMinCost := float64(bound.MaxOutputTokens)*10.00/1e6 + float64(32768)*10.00/1e6
 		if bound.MaxCostUSD < wantMinCost {
-			t.Fatalf("MaxCostUSD = %.6f, expected >= %.6f (output + reasoning at $10/1M)", bound.MaxCostUSD, wantMinCost)
+			t.Fatalf("MaxCostUSD = %.6f, expected >= %.6f (output + documented max reasoning at $10/1M)", bound.MaxCostUSD, wantMinCost)
 		}
 
 		// Direct DoWithRetryAndBreaker test: even if caller passes raw readmePricing (ReasoningPer1M=0)
@@ -2696,15 +2697,163 @@ func TestGeminiReasoningDefaultPricingAndWireBounds(t *testing.T) {
 			BudgetEnforced: true,
 			Pricing:        &readmePricing,
 		}
-		raw, _, maxReason, err := gem.buildWireBody(req)
+		raw, _, wireBudget, err := gem.buildWireBody(req)
 		if err != nil {
 			t.Fatalf("buildWireBody(gemini-2.5-pro, unset, BudgetEnforced=true): %v", err)
 		}
-		if maxReason < 128 {
-			t.Fatalf("expected documented positive thinkingBudget >= 128 for gemini-2.5-pro under budget, got %d", maxReason)
+		if wireBudget < 128 {
+			t.Fatalf("expected documented positive thinkingBudget >= 128 for gemini-2.5-pro under budget, got %d", wireBudget)
 		}
-		if !strings.Contains(string(raw), fmt.Sprintf(`"thinkingBudget":%d`, maxReason)) {
-			t.Fatalf("expected explicit wire thinkingBudget=%d for gemini-2.5-pro under budget, got %s", maxReason, string(raw))
+		if !strings.Contains(string(raw), fmt.Sprintf(`"thinkingBudget":%d`, wireBudget)) {
+			t.Fatalf("expected explicit wire thinkingBudget=%d for gemini-2.5-pro under budget, got %s", wireBudget, string(raw))
+		}
+		bound, err := gem.EstimateMaxBillableUnits(req)
+		if err != nil {
+			t.Fatalf("EstimateMaxBillableUnits(gemini-2.5-pro, unset, BudgetEnforced=true): %v", err)
+		}
+		if bound.MaxReasoningTokens != 32768 {
+			t.Fatalf("expected MaxReasoningTokens=32768 (documented gemini-2.5-pro max), got %d", bound.MaxReasoningTokens)
+		}
+	})
+
+	t.Run("gemini_25_pro_low_reserves_documented_max_and_settles_over_target_thoughts", func(t *testing.T) {
+		var sawBody atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			sawBody.Store(string(raw))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []any{map[string]any{
+					"finishReason": "STOP",
+					"content": map[string]any{
+						"role":  "model",
+						"parts": []any{map[string]any{"text": passJSON}},
+					},
+				}},
+				// Provider returns 12000 thought tokens: above wire thinkingBudget=1024 target,
+				// but within gemini-2.5-pro's documented 32768 ceiling.
+				"usageMetadata": map[string]any{
+					"promptTokenCount":     800,
+					"candidatesTokenCount": 400,
+					"thoughtsTokenCount":   12000,
+					"totalTokenCount":      13200,
+				},
+			})
+		}))
+		defer srv.Close()
+
+		gem := NewGeminiProvider("gemini", config.ProviderConfig{
+			Type:    config.ProviderTypeGoogleGemini,
+			BaseURL: srv.URL,
+			APIKey:  "gem-key",
+		})
+		target := types.ModelConfig{
+			Alias:           "gemini-pro-low",
+			Provider:        "gemini",
+			Model:           "gemini-2.5-pro",
+			ReasoningEffort: "low",
+		}
+		probeReq := ProviderChatRequest{
+			Model:          target,
+			Dialect:        config.APIFormatGeminiGenerateContent,
+			SystemPrompt:   "sys",
+			Messages:       []CanonicalMessage{{Role: "user", Content: "check", CacheHint: true}},
+			Tools:          reviewerTools(false),
+			BudgetEnforced: true,
+			Pricing:        &readmePricing,
+		}
+		bound, err := gem.EstimateMaxBillableUnits(probeReq)
+		if err != nil {
+			t.Fatalf("EstimateMaxBillableUnits(gemini-2.5-pro, low): %v", err)
+		}
+		if bound.MaxReasoningTokens != 32768 {
+			t.Fatalf("MaxReasoningTokens = %d, want 32768", bound.MaxReasoningTokens)
+		}
+		if bound.Pricing.ReasoningPer1M != 10.00 {
+			t.Fatalf("Pricing.ReasoningPer1M = %v, want 10.00", bound.Pricing.ReasoningPer1M)
+		}
+		wantMinCost := float64(bound.MaxOutputTokens)*10.00/1e6 + float64(32768)*10.00/1e6
+		if bound.MaxCostUSD < wantMinCost {
+			t.Fatalf("MaxCostUSD = %.6f, expected >= %.6f (output + 32768 max reasoning at $10/1M)", bound.MaxCostUSD, wantMinCost)
+		}
+
+		// Budget exactly matches reserved MaxCostUSD; settlement with 12000 actual thought tokens
+		// MUST succeed without triggering ErrProviderBillingBoundViolated and bill all 12000 tokens at OutputPer1M.
+		ledger := NewCostLedger(bound.MaxCostUSD, nil)
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"gemini": {
+					Type:    config.ProviderTypeGoogleGemini,
+					BaseURL: srv.URL,
+					APIKey:  "gem-key",
+					Pricing: map[string]types.ModelPricing{
+						"gemini-2.5-pro": readmePricing,
+					},
+				},
+			},
+		}, nil)
+		_, err = eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_gem_pro_low_over_target",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       target,
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "check",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   ledger,
+		}, nil)
+		if err != nil {
+			t.Fatalf("RunRound(gemini-2.5-pro, low) with 12000 thought tokens failed: %v", err)
+		}
+
+		bodyStr, _ := sawBody.Load().(string)
+		var wirePayload struct {
+			GenerationConfig struct {
+				ThinkingConfig *struct {
+					ThinkingBudget *int `json:"thinkingBudget"`
+				} `json:"thinkingConfig"`
+			} `json:"generationConfig"`
+		}
+		if err := json.Unmarshal([]byte(bodyStr), &wirePayload); err != nil {
+			t.Fatalf("unmarshal gemini wire payload: %v", err)
+		}
+		if wirePayload.GenerationConfig.ThinkingConfig == nil ||
+			wirePayload.GenerationConfig.ThinkingConfig.ThinkingBudget == nil ||
+			*wirePayload.GenerationConfig.ThinkingConfig.ThinkingBudget != 1024 {
+			t.Fatalf("expected wire thinkingConfig.thinkingBudget=1024 for reasoning_effort=low, got %+v", wirePayload.GenerationConfig.ThinkingConfig)
+		}
+
+		// Expected actual cost = 800*1.25/1e6 + 400*10/1e6 + 12000*10/1e6 = 0.001 + 0.004 + 0.120 = 0.125 USD.
+		wantActualUSD := 800*1.25/1e6 + 400*10.00/1e6 + 12000*10.00/1e6
+		snap := ledger.Snapshot()
+		if snap.BoundViolated || snap.ReservedUSD != 0 || math.Abs(snap.SpentUSD-wantActualUSD) > 1e-9 {
+			t.Fatalf("expected clean settlement with SpentUSD=%.9f (12000 thought tokens at $10/1M), got %+v", wantActualUSD, snap)
+		}
+
+		// Also verify gemini-2.5-flash / gemini-2.5-flash-lite with enabled thinking reserve documented 24576 max
+		// while emitting caller's wire thinkingBudget=1024.
+		flashPricing := types.ModelPricing{InputPer1M: 0.30, OutputPer1M: 2.50}
+		for _, flashModel := range []string{
+			"gemini-2.5-flash",
+			"gemini-2.5-flash-preview-05-20",
+			"gemini-2.5-flash-lite",
+			"gemini-2.5-flash-lite-preview-06-17",
+		} {
+			fReq := ProviderChatRequest{
+				Model:          types.ModelConfig{Model: flashModel, ReasoningEffort: "low"},
+				Messages:       []CanonicalMessage{{Role: "user", Content: "hi"}},
+				BudgetEnforced: true,
+				Pricing:        &flashPricing,
+			}
+			fRaw, _, fWireBudget, fErr := gem.buildWireBody(fReq)
+			if fErr != nil || fWireBudget != 1024 || !strings.Contains(string(fRaw), `"thinkingBudget":1024`) {
+				t.Fatalf("%s low wire mismatch: budget=%d err=%v raw=%s", flashModel, fWireBudget, fErr, string(fRaw))
+			}
+			fBound, fErr := gem.EstimateMaxBillableUnits(fReq)
+			if fErr != nil || fBound.MaxReasoningTokens != 24576 {
+				t.Fatalf("%s low expected MaxReasoningTokens=24576, got bound=%+v err=%v", flashModel, fBound, fErr)
+			}
 		}
 	})
 
@@ -2723,6 +2872,15 @@ func TestGeminiReasoningDefaultPricingAndWireBounds(t *testing.T) {
 		}{
 			{name: "gemini_25_pro_reasoning_none", model: "gemini-2.5-pro", effort: "none"},
 			{name: "gemini_25_pro_preview_reasoning_none", model: "gemini-2.5-pro-preview-05-06", effort: "none"},
+			{name: "gemini_25_pro_custom_low", model: "gemini-2.5-pro-custom", effort: "low"},
+			{name: "gemini_25_pro_custom_unset", model: "gemini-2.5-pro-custom", effort: ""},
+			{name: "gemini_25_pro_custom_models_prefix", model: "models/gemini-2.5-pro-custom", effort: "high"},
+			{name: "gemini_25_flash_exp_next_none", model: "gemini-2.5-flash-exp-next", effort: "none"},
+			{name: "gemini_25_flash_exp_next_low", model: "gemini-2.5-flash-exp-next", effort: "low"},
+			{name: "gemini_25_flash_experimental_xyz", model: "gemini-2.5-flash-experimental-xyz", effort: "high"},
+			{name: "gemini_25_flash_lite_foo_none", model: "gemini-2.5-flash-lite-foo", effort: "none"},
+			{name: "gemini_25_flash_lite_foo_low", model: "gemini-2.5-flash-lite-foo", effort: "low"},
+			{name: "gemini_25_flash_lite_unverified", model: "gemini-2.5-flash-lite-unverified", effort: ""},
 			{name: "gemini_3_pro_unset", model: "gemini-3-pro", effort: ""},
 			{name: "gemini_3_pro_none", model: "gemini-3-pro", effort: "none"},
 			{name: "gemini_3_pro_high", model: "gemini-3-pro", effort: "high"},
@@ -2768,6 +2926,28 @@ func TestGeminiReasoningDefaultPricingAndWireBounds(t *testing.T) {
 					t.Fatalf("%s: expected ZERO HTTP requests on fail-closed reject, got %d", tc.name, hits.Load())
 				}
 			})
+		}
+
+		// Explicit MaxReasoningTokens > 0 on undocumented variants under recognized prefixes MUST also fail closed pre-send.
+		gem := NewGeminiProvider("gemini", config.ProviderConfig{
+			Type:    config.ProviderTypeGoogleGemini,
+			BaseURL: srv.URL,
+			APIKey:  "gem-key",
+		})
+		for _, undocumented := range []string{"gemini-2.5-pro-custom", "gemini-2.5-flash-exp-next", "gemini-2.5-flash-lite-foo"} {
+			hits.Store(0)
+			if _, err := gem.EstimateMaxBillableUnits(ProviderChatRequest{
+				Model:              types.ModelConfig{Model: undocumented},
+				Messages:           []CanonicalMessage{{Role: "user", Content: "check"}},
+				MaxReasoningTokens: 1024,
+				BudgetEnforced:     true,
+				Pricing:            &readmePricing,
+			}); !errors.Is(err, ErrUnboundedBillableRequest) {
+				t.Fatalf("EstimateMaxBillableUnits(%s, MaxReasoningTokens=1024): expected ErrUnboundedBillableRequest, got %v", undocumented, err)
+			}
+			if hits.Load() != 0 {
+				t.Fatalf("expected ZERO HTTP hits for undocumented variant %s, got %d", undocumented, hits.Load())
+			}
 		}
 
 		// Explicit ReasoningPer1M > 0 must be respected rather than overwritten by OutputPer1M.

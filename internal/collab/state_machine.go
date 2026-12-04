@@ -1,6 +1,7 @@
 package collab
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"regexp"
@@ -286,6 +287,14 @@ func hasLinkedServerEvidence(
 			continue
 		}
 		if !checkSummaryAttestsPass(ev.CheckSummary) {
+			continue
+		}
+		gotDigest := strings.TrimSpace(ev.CheckDigest)
+		if gotDigest == "" {
+			continue
+		}
+		wantDigest := ComputeFindingCheckProofDigest(findingID, wantSnapshotSHA, chk, ev)
+		if wantDigest == "" || len(gotDigest) != len(wantDigest) || subtle.ConstantTimeCompare([]byte(gotDigest), []byte(wantDigest)) != 1 {
 			continue
 		}
 
