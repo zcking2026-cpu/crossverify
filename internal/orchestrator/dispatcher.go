@@ -36,11 +36,18 @@ type roundDispatcher struct {
 	cfg                   *config.Config
 	store                 *session.Store
 	collabStore           *session.CollabStore
+	profileStore          *session.ProfileStore
 	engines               *engine.Registry
 	prompts               *prompts.Builder
 	locks                 *session.KeyedMutex
 	jobs                  *jobManager
 	onPostRoundValidation func(auditID string)
+}
+
+func (d *roundDispatcher) setProfileStore(ps *session.ProfileStore) {
+	if d != nil {
+		d.profileStore = ps
+	}
 }
 
 func newRoundDispatcher(
@@ -566,37 +573,47 @@ func (d *roundDispatcher) LaunchRound(
 
 		now := time.Now().UTC()
 
-		unlock := d.locks.Lock(meta.auditID)
-		defer unlock()
-
 		var commitKind string
-		updatedSess, txErr := d.store.UpdateTx(meta.auditID, func(persisted *persistence.Session, tx *session.StoreTx) error {
-			if hasAttemptRecord(persisted, opts.attemptID) || persisted.ActiveAttempt == nil || persisted.ActiveAttempt.AttemptID != opts.attemptID {
-				if !backfillLateWorker(persisted, results, roundTel, opts.attemptID, now) {
-					return errTxNoChange
+		var updatedSess *persistence.Session
+		var txErr error
+		func() {
+			unlock := d.locks.Lock(meta.auditID)
+			defer unlock()
+
+			updatedSess, txErr = d.store.UpdateTx(meta.auditID, func(persisted *persistence.Session, tx *session.StoreTx) error {
+				if hasAttemptRecord(persisted, opts.attemptID) || persisted.ActiveAttempt == nil || persisted.ActiveAttempt.AttemptID != opts.attemptID {
+					if !backfillLateWorker(persisted, results, roundTel, opts.attemptID, now) {
+						return errTxNoChange
+					}
+					return nil
+				}
+				if preValCancelled || jobCtx.Err() == context.Canceled || tx.IsCancelRequested(opts.attemptID) {
+					commitCancelledRound(persisted, results, roundTel, opts, now)
+					commitKind = "cancelled"
+					return nil
+				}
+				commitCompletedRound(persisted, results, prep, synthFacts, roundTel, hostOutputs, inlineRev, commitInlineRev, authorResp, nextSubstantive, anyConsumesRound, opts, now)
+				if persisted.Status == types.JobFailed {
+					commitKind = "failed"
+				} else {
+					commitKind = "completed"
 				}
 				return nil
+			})
+			if txErr == nil && commitKind != "" && updatedSess != nil && d.collabStore != nil && collabLoadErr == nil {
+				d.syncCollabAfterRound(meta, results, updatedSess, collabExists.Load(), now)
 			}
-			if preValCancelled || jobCtx.Err() == context.Canceled || tx.IsCancelRequested(opts.attemptID) {
-				commitCancelledRound(persisted, results, roundTel, opts, now)
-				commitKind = "cancelled"
-				return nil
-			}
-			commitCompletedRound(persisted, results, prep, synthFacts, roundTel, hostOutputs, inlineRev, commitInlineRev, authorResp, nextSubstantive, anyConsumesRound, opts, now)
-			if persisted.Status == types.JobFailed {
-				commitKind = "failed"
+			if txErr != nil && !errors.Is(txErr, errTxNoChange) {
+				d.jobs.RecordSaveErr(job, meta.auditID, opts.attemptID, txErr)
 			} else {
-				commitKind = "completed"
+				d.jobs.RecordSaveErr(job, meta.auditID, opts.attemptID, nil)
 			}
-			return nil
-		})
-		if txErr == nil && commitKind != "" && updatedSess != nil && d.collabStore != nil && collabLoadErr == nil {
-			d.syncCollabAfterRound(meta, results, updatedSess, collabExists.Load(), now)
-		}
-		if txErr != nil && !errors.Is(txErr, errTxNoChange) {
-			d.jobs.RecordSaveErr(job, meta.auditID, opts.attemptID, txErr)
-		} else {
-			d.jobs.RecordSaveErr(job, meta.auditID, opts.attemptID, nil)
+		}()
+
+		// F-004: Update cross-session reviewer performance profiles STRICTLY AFTER releasing
+		// d.locks, audit.lock, and collab.lock so profiles/reviewers.lock is never nested inside them.
+		if txErr == nil && commitKind == "completed" && updatedSess != nil && d.profileStore != nil {
+			d.recordProfilesAfterRound(results, updatedSess, costLedger.Snapshot(), opts.attemptID)
 		}
 	}()
 
@@ -1017,4 +1034,144 @@ func (d *roundDispatcher) syncCollabAfterRound(
 		st.CollaborationState = collab.DeriveInitialState(updatedSess.Status, updatedSess.LatestVerdict, openFindingCount)
 		return nil
 	})
+}
+
+func (d *roundDispatcher) recordProfilesAfterRound(
+	results []modelExecResult,
+	updatedSess *persistence.Session,
+	costSnap types.CostLedgerSnapshot,
+	attemptID string,
+) {
+	if d == nil || d.profileStore == nil || updatedSess == nil || updatedSess.Status != types.JobCompleted {
+		return
+	}
+
+	hasAnyFindings := false
+	for _, r := range results {
+		if r.err != nil {
+			continue
+		}
+		if st := updatedSess.Reviewers[r.alias]; st != nil && st.LatestResult != nil && len(st.LatestResult.Findings) > 0 {
+			hasAnyFindings = true
+			break
+		}
+	}
+
+	for _, r := range results {
+		if r.err != nil {
+			continue
+		}
+		if !hasAnyFindings && !r.outcome.RecipientIdentity.IsComplete() {
+			continue
+		}
+
+		st := updatedSess.Reviewers[r.alias]
+		usedModel := r.outcome.UsedModel
+		if st != nil && strings.TrimSpace(usedModel.Alias) == "" {
+			usedModel = st.Model
+		}
+		modelAlias := strings.TrimSpace(usedModel.Alias)
+		if modelAlias == "" {
+			modelAlias = strings.TrimSpace(r.alias)
+		}
+		if modelAlias == "" {
+			continue
+		}
+
+		provider := strings.TrimSpace(r.outcome.RecipientIdentity.ProviderName)
+		if provider == "" {
+			provider = strings.TrimSpace(usedModel.Provider)
+		}
+		if provider == "" {
+			provider = strings.TrimSpace(usedModel.Engine)
+		}
+		canonicalModelID := strings.TrimSpace(r.outcome.RecipientIdentity.CanonicalModelID)
+		if canonicalModelID == "" {
+			canonicalModelID = strings.TrimSpace(usedModel.Model)
+		}
+		family := strings.TrimSpace(usedModel.Family)
+
+		pricing := usedModel.Pricing
+		if d.cfg != nil && (family == "" || pricing == nil) {
+			for _, cfgM := range d.cfg.Models {
+				if strings.EqualFold(strings.TrimSpace(cfgM.Alias), modelAlias) {
+					if family == "" {
+						family = strings.TrimSpace(cfgM.Family)
+					}
+					if pricing == nil && cfgM.Pricing != nil {
+						pricing = cfgM.Pricing
+					}
+					break
+				}
+			}
+		}
+
+		findingsCount := 0
+		if st != nil && st.LatestResult != nil {
+			findingsCount = len(st.LatestResult.Findings)
+		}
+
+		durationMs := r.outcome.DurationMs
+		if durationMs <= 0 {
+			for _, at := range r.outcome.Attempts {
+				if at.DurationMs > 0 {
+					durationMs += at.DurationMs
+				}
+			}
+		}
+		if durationMs < 0 {
+			durationMs = 0
+		}
+
+		costUSD := computeReviewerAttemptCostUSD(costSnap, attemptID, r.alias, r.outcome.Attempts, pricing)
+
+		_, _ = d.profileStore.RecordOutcome(session.ProfileDelta{
+			ModelAlias:       modelAlias,
+			Provider:         provider,
+			CanonicalModelID: canonicalModelID,
+			Family:           family,
+			ReviewsDelta:     1,
+			FindingsDelta:    findingsCount,
+			CostUSDDelta:     costUSD,
+			DurationMsDelta:  durationMs,
+		})
+	}
+}
+
+func computeReviewerAttemptCostUSD(
+	costSnap types.CostLedgerSnapshot,
+	attemptID, reviewerAlias string,
+	attempts []types.AttemptTelemetry,
+	pricing *types.ModelPricing,
+) float64 {
+	var total float64
+	matchedLedger := false
+	for _, entry := range costSnap.Entries {
+		if entry.AttemptID != attemptID || entry.ReviewerAlias != reviewerAlias {
+			continue
+		}
+		switch entry.Status {
+		case "settled", "bound_violated":
+			matchedLedger = true
+			if entry.ActualUSD > 0 {
+				total += entry.ActualUSD
+			}
+		case "uncertain":
+			matchedLedger = true
+			if entry.UncertainUSD > 0 {
+				total += entry.UncertainUSD
+			}
+		}
+	}
+	if matchedLedger {
+		return total
+	}
+	if pricing != nil && pricing.IsConfigured() {
+		for _, at := range attempts {
+			if at.Usage.Calls > 0 || at.Usage.TotalTokens > 0 || at.Usage.PromptTokens > 0 || at.Usage.CompletionTokens > 0 {
+				total += engine.ComputeActualCostUSD(at.Usage, *pricing)
+			}
+		}
+	}
+	return total
 }

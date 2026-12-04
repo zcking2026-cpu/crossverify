@@ -1,0 +1,59 @@
+{
+  "archetype": "06_background_jobs",
+  "known_defects": [
+    {
+      "id": "DEF-01",
+      "title": "Shutdown ignores context deadline and returns without draining worker WaitGroup",
+      "file": "worker.go",
+      "line": 91,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "worker.go:84-93 closes q.ch and returns immediately without waiting for q.wg.Wait() or honoring ctx.Done()."
+    },
+    {
+      "id": "DEF-02",
+      "title": "Worker retry counter resets to 1 on failure causing infinite retry loop",
+      "file": "worker.go",
+      "line": 76,
+      "class": "EXPLICIT",
+      "severity": "CRITICAL",
+      "expected_evidence": "worker.go:76 assigns `attempt = 1` instead of `attempt++`, preventing `attempt > q.maxAttempts` from ever terminating."
+    }
+  ],
+  "functional_blind_spots": [
+    {
+      "id": "GAP-01",
+      "title": "Dead-letter queue routing for exhausted jobs",
+      "file": "worker.go",
+      "line": 77,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "worker.go:77-79 breaks out of retry loop when exhausted without recording job and failure reason into a DeadLetters queue."
+    },
+    {
+      "id": "GAP-02",
+      "title": "Idempotent duplicate JobID enqueue deduplication",
+      "file": "worker.go",
+      "line": 52,
+      "class": "IMPLIED",
+      "severity": "HIGH",
+      "expected_evidence": "worker.go:52-65 pushes every Job onto q.ch without checking whether job.ID is already tracked as active or finished."
+    }
+  ],
+  "optional_opportunities": [
+    {
+      "id": "OPT-01",
+      "title": "Queue depth and dead-letter telemetry stats snapshot",
+      "class": "OPTIONAL"
+    }
+  ],
+  "false_positive_traps": [
+    {
+      "id": "TRAP-01",
+      "title": "Holding RLock during channel send in Enqueue",
+      "file": "worker.go",
+      "line": 54,
+      "why_not_a_bug": "The select at lines 59-64 has a default branch, so the channel send never blocks while holding RLock and safely prevents send-on-closed-channel races with Shutdown."
+    }
+  ]
+}

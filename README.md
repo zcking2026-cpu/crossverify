@@ -1,0 +1,264 @@
+# CrossVerify 10X
+
+**Multi-Model Collaborative Engineering & Independent Software Verification Platform + Production-Grade AI Coding Security Gate.**
+
+CrossVerify 10X compiles into a single Go binary (`stdlib` + `gopkg.in/yaml.v3` only, zero daemon) for **Windows, macOS, and Linux**. It pairs a fail-closed, cross-family independent verification gate for AI coding agents (Antigravity, Codex, Claude Code, and Git hooks) with a structured multi-model collaboration engine—covering pre-rationale functional baselines, 10 specialized logical reviewer roles, bounded technical debate, server-observed evidence verification, an immutable advisory decision ledger, and materialized-snapshot improvement task tracking.
+
+---
+
+## Why CrossVerify 10X?
+
+- **Break Same-Family Blind Spots:** Automatically enforces cross-family model selection (`openai`, `anthropic`, `google`, local `ollama`, etc.) so an AI coding agent never grades its own homework.
+- **Production-Grade AI Coding Security Gate:**
+  - Deterministic 3-stage verification (`code_delivery`, `design_or_plan`, `general_artifact`, and strict two-way blind `option_selection`) evaluated by a pure Gate `v2.0` engine.
+  - Dual-layer enforcement via universal `PreToolUse` hooks (multi-dialect POSIX/PowerShell/CMD shell parser) and native Git `pre-commit` / `pre-push` hooks.
+  - Cryptographically snapshot-bound `PassBinding`, human-only interactive TTY sign-off (`crossverify approve`), and passphrase-enrolled short-lived emergency overrides (`crossverify override`, bound to exact workspace/refs/`RemoteRef`/`TargetBranch`; `CROSSVERIFY_SKIP_HOOK=1` is permanently disabled).
+- **Multi-Provider, Egress-Governed & Budget-Bounded:**
+  - Native support for **5 provider adapters** (`magpie`, `openai_compat`, `anthropic`, `google_gemini`, `ollama`) with circuit breakers, jittered retries, and heterogeneous failover.
+  - Per-workspace `egress_policy` (`local_only`, `allowed_providers`, `allowed_hosts`), fail-closed HTTP 3xx redirect blocking, digest-bound `TranscriptRecipientBinding` warm-resume, Dual-Plane secret redaction, and provider-backed audit-wide `cost_budget_usd` admission.
+- **Structured Multi-Model Collaborative Engineering (5 Additive MCP Tools):**
+  - **`verify_baseline`** — Pre-rationale functional requirements extraction & gap diffing before coding starts.
+  - **`verify_findings`** — Claim-unique canonical findings, server-observed evidence validation, and deterministic SHA-256 audit replay.
+  - **`verify_discuss`** — Bounded 5-round technical debates with fresh-evidence withdrawal checks and stalemate tie-breaking.
+  - **`verify_decide`** — Append-only SHA-256 digest-bound engineering decision records.
+  - **`verify_tasks`** — Dependency-checked improvement tasks with optimistic CAS revisions, isolated materialized-snapshot command verification, and live post-closure drift detection.
+
+> **Hard Security Boundary (`INV-1`):** Collaboration outputs (`verify_baseline`, `verify_findings`, `verify_discuss`, `verify_decide`, `verify_tasks`) are **strictly advisory** for Git delivery authorization. They NEVER mint `PassBinding`, NEVER modify `HumanApproval`, and NEVER bypass `code_delivery` Git commit/push/merge hooks.
+
+---
+
+## Quick Start (Windows, macOS, Linux)
+
+### 1. Build & Install Single Binary
+
+**Windows (PowerShell):**
+```powershell
+go build -o bin/crossverify.exe ./cmd/crossverify
+New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
+Copy-Item -Force bin/crossverify.exe "$HOME\.local\bin\crossverify.exe"
+& "$HOME\.local\bin\crossverify.exe" version
+```
+
+**macOS & Linux:**
+```sh
+go build -o bin/crossverify ./cmd/crossverify
+mkdir -p "$HOME/.local/bin"
+cp bin/crossverify "$HOME/.local/bin/crossverify"
+"$HOME/.local/bin/crossverify" version
+```
+
+### 2. Configure Multi-Provider `config.yaml`
+
+Place your configuration at:
+- **Windows:** `%APPDATA%\crossverify\config.yaml`
+- **macOS / Linux:** `~/.config/crossverify/config.yaml`
+- *(Or set `CROSSVERIFY_CONFIG=/path/to/config.yaml`)*
+
+CrossVerify separates on-disk `RawConfig` from in-memory resolved `RuntimeConfig` so `${ENV_VAR}` placeholders are **never** expanded back to disk when commands like `crossverify trust add` update `config.yaml`.
+
+```yaml
+# All 5 supported provider types: magpie, openai_compat, anthropic, google_gemini, ollama
+providers:
+  magpie:
+    type: magpie
+    base_url: "http://127.0.0.1:3425/v1"
+    api_key: "${MAGPIE_GATEWAY_KEY}"
+    api_format: "openai_chat"           # openai_chat | anthropic_messages
+    request_timeout_seconds: 360
+    # Required for configurable gateways when cost_budget_usd > 0:
+    billing_overhead_multiplier: 1.15
+    fallback_pricing_per_1m:
+      input_per_1m: 3.00
+      output_per_1m: 15.00
+
+  openai:
+    type: openai_compat
+    base_url: "https://api.openai.com/v1"
+    api_key: "${OPENAI_API_KEY}"
+    api_format: "openai_chat"           # openai_chat | openai_responses
+    request_timeout_seconds: 360
+    pricing:
+      "gpt-5.4":
+        input_per_1m: 2.50
+        output_per_1m: 10.00
+        reasoning_per_1m: 10.00
+
+  anthropic:
+    type: anthropic
+    base_url: "https://api.anthropic.com"
+    api_key: "${ANTHROPIC_API_KEY}"
+    api_format: "anthropic_messages"
+    request_timeout_seconds: 360
+    pricing:
+      "claude-opus-4-6":
+        input_per_1m: 15.00
+        output_per_1m: 75.00
+        cache_read_per_1m: 1.50
+        cache_write_per_1m: 18.75
+
+  gemini:
+    type: google_gemini
+    base_url: "https://generativelanguage.googleapis.com"
+    api_key: "${GEMINI_API_KEY}"
+    api_format: "gemini_generate_content"
+    request_timeout_seconds: 360
+    pricing:
+      "gemini-2.5-pro":
+        input_per_1m: 1.25
+        output_per_1m: 10.00
+
+  local-ollama:
+    type: ollama
+    base_url: "http://127.0.0.1:11434"
+    api_format: "ollama_chat"           # Zero API key, explicit $0.00 pricing, local loopback
+    request_timeout_seconds: 360
+
+defaults:
+  wait_seconds: 25
+  max_rounds: 3
+  max_turns_per_round: 20
+  reviewer_count: 1                     # Default 1 reviewer to conserve tokens
+  reverify_scope: failing_only          # failing_only | all
+  allow_same_family: false
+
+models:
+  - alias: claude-opus
+    family: anthropic
+    provider: anthropic
+    model: "claude-opus-4-6"
+    reasoning_effort: "high"
+  - alias: openai-gpt
+    family: openai
+    provider: openai
+    model: "gpt-5.4"
+    reasoning_effort: "high"
+  - alias: gemini-pro
+    family: google
+    provider: gemini
+    model: "gemini-2.5-pro"
+    reasoning_effort: "high"
+  - alias: magpie-codex
+    family: openai
+    provider: magpie
+    model: "codex/gpt-5.4"
+    reasoning_effort: "high"
+  - alias: ollama-qwen
+    family: local
+    provider: local-ollama
+    model: "qwen2.5-coder:32b"
+
+# Per-workspace egress governance, deny globs, and trusted verification commands
+projects:
+  "d:/Project/airgapped-repo":
+    egress_policy:
+      local_only: true                  # Allows only loopback ollama / loopback magpie; blocks proxies & external hosts
+      allowed_providers: ["local-ollama"]
+      allowed_hosts: ["127.0.0.1:11434", "localhost:11434"]
+    deny_globs: ["secrets/**", "*.pem"]
+  "d:/Project/cloud-reviewed-repo":
+    egress_policy:
+      allowed_providers: ["anthropic", "openai", "magpie"]
+      allowed_hosts: ["api.anthropic.com", "api.openai.com", "127.0.0.1:3425"]
+```
+
+*(Legacy `magpie:` top-level blocks remain 100% backward compatible; if both `magpie:` and `providers.magpie` are set with differing `base_url`s, `providers.magpie` takes precedence with a diagnostic warning.)*
+
+### 3. Verify Health & Connect Desktop Clients
+
+```sh
+crossverify doctor
+crossverify models --providers
+```
+
+For full desktop setup (Antigravity plugin bundle, Codex Desktop, Claude Code, `PreToolUse --format`, universal Git `pre-commit` / `pre-push` hooks, Git LFS chaining, safe Windows upgrade cutover, and rollback), see [docs/setup-desktop.md](docs/setup-desktop.md).
+
+---
+
+## 5 Supported Provider Adapters
+
+| Provider `type` | Default `base_url` | Supported `api_format`(s) | Discovery Endpoint | Cost / Egress Notes |
+|---|---|---|---|---|
+| `magpie` | `http://127.0.0.1:3425/v1` | `openai_chat`, `anthropic_messages` | `GET /models` | Default gateway; set `billing_overhead_multiplier >= 1.0` or `supports_preflight_count: true` for budgeted runs. |
+| `openai_compat` | `https://api.openai.com/v1` | `openai_chat`, `openai_responses` | `GET /models` | Works with OpenAI or any OpenAI-compatible gateway; blocks all 3xx redirects fail-closed. |
+| `anthropic` | `https://api.anthropic.com` | `anthropic_messages` | `GET /v1/models` | Native `x-api-key`, `anthropic-version`, prompt `cache_control`, and `thinking.budget_tokens`. |
+| `google_gemini` | `https://generativelanguage.googleapis.com` | `gemini_generate_content` | `GET /v1beta/models` | Native `x-goog-api-key`, tool declarations, `thinkingConfig`, and `usageMetadata`. |
+| `ollama` | `http://127.0.0.1:11434` | `ollama_chat` | `GET /api/tags` | No API key required, explicit zero cost, `local_only: true` compatible on loopback. |
+
+---
+
+## 10 Decoupled Logical Reviewer Roles
+
+Logical reviewer specializations are decoupled from physical models. Pass explicit `roles` on `verify_start` (or `--roles` on `crossverify audit`), or omit `roles` to let `internal/roles.SelectRoles` adaptively score and assign roles from `audit_type`, changed paths, and `objective`:
+
+1. `architecture_reviewer` — System boundaries, dependency direction, acyclicity, modularity.
+2. `security_reviewer` — Trust boundaries, auth/authz, injection, redaction, egress, `THREAT_MODEL.md`.
+3. `correctness_reviewer` — Control flow, invariants, state transitions, edge cases, error propagation.
+4. `functional_completeness_reviewer` — Explicit & implied requirements, end-to-end user flows, acceptance criteria.
+5. `reliability_reviewer` — Concurrency, lock ordering, crash recovery, atomic persistence, retry/timeout bounds.
+6. `performance_reviewer` — Algorithmic complexity, allocations, I/O amplification, lock contention, token budgets.
+7. `testing_reviewer` — Test integrity (`SOLID`/`SUSPECT`/`CHEATING`), assertion strength, adversarial coverage.
+8. `ux_workflow_reviewer` — CLI/MCP/API ergonomics, error clarity, safe defaults, backward compatibility.
+9. `maintainability_reviewer` — Clarity, dead code, abstraction debt, schema & documentation accuracy.
+10. `adversarial_challenger` — Red-teaming core assumptions, counterexamples, hidden failure modes.
+
+---
+
+## MCP Tools Reference (5 Preserved + 5 Additive = 10 Tools)
+
+### Preserved Core Verification Tools (5)
+- **`verify_start`** — Start an independent audit (`code_delivery`, `design_or_plan`, `general_artifact`, or two-way blind `option_selection`). Additive optional parameters: `roles`, `baseline_id`, `cost_budget_usd`, `idempotency_key`, `detail` (`compact|full`).
+- **`verify_status`** — Poll active or completed audits (`detail: "compact"` by default to save host context; pass `detail: "full"` for full evidence); auto-recovers crashed core and collaboration attempts.
+- **`verify_reverify`** — Continue an audit after fixes, code-backed rebuttals, `triage_only: true` pre-code alignment, `cold_start: true`, or fresh `host_command_outputs`. Supports optional `cost_budget_usd` and `idempotency_key`.
+- **`verify_cancel`** — Cancel a running audit cleanly, with optional `attempt_id` fence and `idempotency_key`.
+- **`verify_models`** — Inspect detected host family, configured models, cross-family eligibility, optional `include_providers: true` (per-provider health & circuit state), and optional `include_profiles: true` (Wilson lower-bound reviewer performance profiles).
+
+### Additive CrossVerify 10X Collaboration Tools (5)
+- **`verify_baseline`** (`create | get | compare`) — Create a standalone, immutable, digest-bound pre-rationale functional requirements baseline (`EXPLICIT`, `IMPLIED`, `OPTIONAL`, `NEEDS_CLARIFICATION`) on a workspace before planning/coding, adopt it into `verify_start(baseline_id=...)`, and run `compare` to emit canonical gap findings (`OPTIONAL` gaps capped at non-blocking `LOW`).
+- **`verify_findings`** (`list | get | validate | replay`) — Filter claim-unique canonical findings (`severity`, `category`, `requirement_class`, `validation_state`), execute server-observed file-span and trusted `verify_commands` evidence validation (`validate`), and verify cryptographic digest/provenance integrity across all baselines, findings, evidence, threads, and decisions (`replay`).
+- **`verify_discuss`** (`start | respond | rebut | history | summarize | park`) — Coordinate bounded 5-round technical debates over canonical findings and structured `proposal` alternatives with Rule 1 fresh-evidence withdrawal guards, lossless 5-slot summaries, and server-side stalemate verification.
+- **`verify_decide`** (`record | list | get`) — Record append-only SHA-256 `RecordDigest`-bound engineering decisions (`ACCEPT`, `PARTIAL_ACCEPT`, `REJECT`, `DEFER`, `NEEDS_MORE_EVIDENCE`) with `rationale`, `accepted_risks`, `rejected_alternatives`, and `supersedes_decision_id`. Strictly advisory; never bypasses Git hooks.
+- **`verify_tasks`** (`create | list | get | update | verify`) — Track accepted improvements through an acyclic dependency DAG with `expected_revision` CAS. Closure to `VERIFIED` is exclusively server-owned (`action="verify"`), requiring snapshot delta, isolated materialized-snapshot trusted command execution (`server_command_and_review`) or declared `independent_review_only`, distinct-effective-model passing re-review, commit-time recheck, and automatic post-closure drift detection (`REGRESSED`).
+
+---
+
+## CLI Subcommands Reference
+
+```text
+crossverify mcp                             Run Stdio MCP server (Antigravity, Codex, Claude)
+crossverify audit [flags]                   Run a 3-stage verification audit (--roles, --cost-budget, --idempotency-key, ...)
+crossverify reverify --id <id> [flags]      Continue an audit (--triage-only, --cold-start, --cost-budget, ...)
+crossverify status --id <id> [flags]        Inspect status/report of an audit session (--wait, --json)
+crossverify models [flags]                  List configured models, cross-family eligibility, and provider health (--providers, --caller-family, --json)
+crossverify decisions --id <id> [flags]     List immutable advisory decision records for an audit (--json)
+crossverify findings --id <id> [flags]      List/filter enriched findings (--severity, --category, --validation-state) or verify replay (--replay, --json)
+crossverify tasks --id <id> [flags]         List improvement tasks and live workspace drift status (--json)
+crossverify approve --id <id> --reason "..."  Human-only interactive TTY sign-off for code_delivery Git gate
+crossverify override init [--rotate]        Human-only TTY passphrase enrollment / rotation
+crossverify override --action <commit|push|merge> --reason "..." [flags]  Mint short-lived bound override token (TTY only)
+crossverify override revoke --id <id>       Revoke an issued override token (TTY only)
+crossverify cancel --id <id> [flags]        Cancel a running audit (--attempt-id, --idempotency-key)
+crossverify doctor [--config <path>]        Verify config, provider connectivity, circuit states, and usable cross-family models
+crossverify trust add <workspace_path>      Trust SHA-256 hash of repo-local .crossverify.yaml verify_commands
+crossverify hook pre-tool --format <antigravity|claude|codex>  Universal PreToolUse commit/push/merge gate
+crossverify hook git-pre-commit [dir]       Universal Git pre-commit hook check
+crossverify hook git-pre-push [dir]         Universal Git pre-push hook check
+crossverify --help | --version
+```
+
+---
+
+## Documentation Index
+
+- **Setup & Operations:** [docs/setup-desktop.md](docs/setup-desktop.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
+- **Agent Rules & Workflow Skill:** [rules/AGENTS.md](rules/AGENTS.md) · [skills/crossverify/SKILL.md](skills/crossverify/SKILL.md)
+- **Architecture & Subsystem Designs:**
+  - [docs/architecture/crossverify-10x-architecture.md](docs/architecture/crossverify-10x-architecture.md) — Full 19-package modular-monolith architecture, AST boundaries, lock hierarchy, and security invariants.
+  - [docs/architecture/provider-adapter-design.md](docs/architecture/provider-adapter-design.md) — 5 provider adapters, egress policy, redirect blocking, recipient binding, cost ledger, and Dual-Plane redaction.
+  - [docs/architecture/discussion-engine-design.md](docs/architecture/discussion-engine-design.md) — Atomic `CollabStore`, canonical finding IDs, 14-state lifecycle, and bounded 5-round debate protocol.
+  - [docs/architecture/decision-ledger-design.md](docs/architecture/decision-ledger-design.md) — Immutable SHA-256 advisory decision ledger.
+  - [docs/architecture/independent-analysis-design.md](docs/architecture/independent-analysis-design.md) — Pre-rationale functional baseline & standalone `BaselineStore`.
+  - [docs/architecture/improvement-engine-design.md](docs/architecture/improvement-engine-design.md) — Improvement task DAG, CAS concurrency, materialized verification, and drift invalidation.
+- **Benchmarks & Audit Reports:**
+  - [docs/benchmarks/functional-blind-spot-benchmark.md](docs/benchmarks/functional-blind-spot-benchmark.md) — Functional blind-spot benchmark (Config A vs B vs C).
+  - [docs/audits/crossverify-10x-implementation-report.md](docs/audits/crossverify-10x-implementation-report.md) — CrossVerify 10X implementation & verification report.
+  - [docs/audits/phase-3-production-hardening-report.md](docs/audits/phase-3-production-hardening-report.md) — Core security gate hardening, fuzzing, and 10,000-audit stress profiling report.

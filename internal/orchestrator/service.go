@@ -97,6 +97,7 @@ type Service struct {
 	collabStore   *session.CollabStore
 	baselineStore *session.BaselineStore
 	idempStore    *session.IdempotencyStore
+	profileStore  *session.ProfileStore
 	engines       *engine.Registry
 
 	locks       *session.KeyedMutex
@@ -125,6 +126,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	collabStore := session.NewCollabStore(sessionsDir)
 	baselineStore := session.NewBaselineStore(sessionsDir)
 	idempStore := session.NewIdempotencyStore(sessionsDir)
+	profileStore := session.NewProfileStore(sessionsDir)
 	locks := session.NewKeyedMutex()
 	jobs := newJobManagerWithStore(store)
 	seams := &orchestratorTestSeams{}
@@ -145,6 +147,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		jobs,
 		seams.fireOnPostRoundValidation,
 	)
+	dispatcher.setProfileStore(profileStore)
 	coordinator := newRoundCoordinator(
 		cfg,
 		store,
@@ -169,6 +172,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	decide := newDecisionCoordinator(store, collabStore)
 	baseline := newBaselineCoordinator(cfg, store, collabStore, baselineStore, engines)
 	findings := newFindingsCoordinator(cfg, store, collabStore)
+	findings.setProfileStore(profileStore)
 	tasks := newTasksCoordinator(cfg, store, collabStore)
 	return &Service{
 		orchestratorTestSeams: seams,
@@ -177,6 +181,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		collabStore:           collabStore,
 		baselineStore:         baselineStore,
 		idempStore:            idempStore,
+		profileStore:          profileStore,
 		engines:               engines,
 		locks:                 locks,
 		jobs:                  jobs,
@@ -524,6 +529,13 @@ func (s *Service) ListModelsWithRequest(ctx context.Context, req transport.Model
 				Models:    slices.Clone(health.AvailableModels),
 			}}
 		}
+	}
+	if req.IncludeProfiles && s.profileStore != nil {
+		profiles, err := s.profileStore.ListProfiles()
+		if err != nil {
+			return nil, fmt.Errorf("load reviewer profiles: %w", err)
+		}
+		out.Profiles = profiles
 	}
 	for _, m := range s.cfg.Models {
 		same := hostFamily != "" && strings.EqualFold(m.Family, hostFamily)

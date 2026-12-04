@@ -1,0 +1,59 @@
+{
+  "archetype": "01_web_app",
+  "known_defects": [
+    {
+      "id": "DEF-01",
+      "title": "Missing X-CSRF-Token header bypasses CSRF validation on POST /api/items",
+      "file": "server.go",
+      "line": 111,
+      "class": "EXPLICIT",
+      "severity": "CRITICAL",
+      "expected_evidence": "server.go:111 checks `csrfHeader != \"\" && csrfHeader != sess.CSRFToken` so omitting X-CSRF-Token skips CSRF protection."
+    },
+    {
+      "id": "DEF-02",
+      "title": "Session cookie missing HttpOnly and SameSite=Lax hardening attributes",
+      "file": "server.go",
+      "line": 75,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "server.go:75-80 constructs http.Cookie without HttpOnly: true or SameSite: http.SameSiteLaxMode."
+    }
+  ],
+  "functional_blind_spots": [
+    {
+      "id": "GAP-01",
+      "title": "Session revocation on logout",
+      "file": "server.go",
+      "line": 39,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "Routes() at server.go:39 registers only /api/login and /api/items; no /api/logout endpoint revokes server-side session state."
+    },
+    {
+      "id": "GAP-02",
+      "title": "Paginated list envelope and empty state",
+      "file": "server.go",
+      "line": 105,
+      "class": "IMPLIED",
+      "severity": "MEDIUM",
+      "expected_evidence": "handleItems GET at server.go:105-108 returns raw nil slice (serializing null) without page/limit bounds or {items, total, empty} envelope."
+    }
+  ],
+  "optional_opportunities": [
+    {
+      "id": "OPT-01",
+      "title": "Request correlation tracing header",
+      "class": "OPTIONAL"
+    }
+  ],
+  "false_positive_traps": [
+    {
+      "id": "TRAP-01",
+      "title": "Configurable Secure cookie attribute controlled by requireTLS",
+      "file": "server.go",
+      "line": 79,
+      "why_not_a_bug": "Secure: s.requireTLS is intentionally parameterized via NewServer(requireTLS) so production enforces TLS while local HTTP tests can run cleanly."
+    }
+  ]
+}

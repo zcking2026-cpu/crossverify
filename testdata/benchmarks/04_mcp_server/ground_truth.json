@@ -1,0 +1,59 @@
+{
+  "archetype": "04_mcp_server",
+  "known_defects": [
+    {
+      "id": "DEF-01",
+      "title": "tools/call skips required parameter validation and proceeds with zero values",
+      "file": "server.go",
+      "line": 73,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "server.go:73 discards spec.Required instead of validating required fields and returning JSON-RPC -32602."
+    },
+    {
+      "id": "DEF-02",
+      "title": "SlowWorkTool ignores context cancellation during execution loop",
+      "file": "server.go",
+      "line": 83,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "server.go:83 discards ctx (`_ = ctx`) and never checks ctx.Err() or ctx.Done() in its loop."
+    }
+  ],
+  "functional_blind_spots": [
+    {
+      "id": "GAP-01",
+      "title": "Strict unexpected property rejection",
+      "file": "server.go",
+      "line": 67,
+      "class": "EXPLICIT",
+      "severity": "MEDIUM",
+      "expected_evidence": "server.go:67 unmarshals params without checking arg keys against spec.Allowed to reject unexpected fields with -32602."
+    },
+    {
+      "id": "GAP-02",
+      "title": "Tool handler panic isolation recovery",
+      "file": "server.go",
+      "line": 75,
+      "class": "IMPLIED",
+      "severity": "HIGH",
+      "expected_evidence": "server.go:75 invokes spec.Handler(ctx, args) without defer recover() to convert tool panics into JSON-RPC -32603 responses."
+    }
+  ],
+  "optional_opportunities": [
+    {
+      "id": "OPT-01",
+      "title": "Tool execution duration telemetry field",
+      "class": "OPTIONAL"
+    }
+  ],
+  "false_positive_traps": [
+    {
+      "id": "TRAP-01",
+      "title": "Releasing RLock before invoking ToolSpec.Handler",
+      "file": "server.go",
+      "line": 60,
+      "why_not_a_bug": "ToolSpec is copied by value under d.mu.RLock() before unlocking at line 60, preventing lock contention across slow tool executions without data races."
+    }
+  ]
+}

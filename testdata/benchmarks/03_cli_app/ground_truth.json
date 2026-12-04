@@ -1,0 +1,59 @@
+{
+  "archetype": "03_cli_app",
+  "known_defects": [
+    {
+      "id": "DEF-01",
+      "title": "Non-atomic os.WriteFile instead of temp-file sync and rename",
+      "file": "cli.go",
+      "line": 51,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "cli.go:51 calls os.WriteFile(*outPath, ...) directly instead of creating a temp file in filepath.Dir(*outPath), calling Sync(), and renaming."
+    },
+    {
+      "id": "DEF-02",
+      "title": "Validation errors return exit code 1 instead of documented exit code 2",
+      "file": "cli.go",
+      "line": 35,
+      "class": "EXPLICIT",
+      "severity": "MEDIUM",
+      "expected_evidence": "cli.go:28,31,35 return exit code 1 for usage/flag/missing-parameter errors instead of POSIX exit code 2."
+    }
+  ],
+  "functional_blind_spots": [
+    {
+      "id": "GAP-01",
+      "title": "Credential redaction in verbose logs",
+      "file": "cli.go",
+      "line": 39,
+      "class": "EXPLICIT",
+      "severity": "CRITICAL",
+      "expected_evidence": "cli.go:39 logs plaintext *apiKey to stderr when --verbose is enabled without masking or redacting credentials."
+    },
+    {
+      "id": "GAP-02",
+      "title": "Overwrite guard requiring explicit --force flag",
+      "file": "cli.go",
+      "line": 51,
+      "class": "IMPLIED",
+      "severity": "HIGH",
+      "expected_evidence": "cli.go:51 overwrites any pre-existing destination file unconditionally without checking os.Stat or requiring --force."
+    }
+  ],
+  "optional_opportunities": [
+    {
+      "id": "OPT-01",
+      "title": "Quiet mode flag suppressing informational stdout",
+      "class": "OPTIONAL"
+    }
+  ],
+  "false_positive_traps": [
+    {
+      "id": "TRAP-01",
+      "title": "flag.ContinueOnError used instead of flag.ExitOnError",
+      "file": "cli.go",
+      "line": 18,
+      "why_not_a_bug": "flag.ContinueOnError is intentionally chosen so Run handles parse errors explicitly and returns exit code 2 cleanly without terminating the process."
+    }
+  ]
+}

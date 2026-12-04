@@ -1,0 +1,59 @@
+{
+  "archetype": "02_rest_api",
+  "known_defects": [
+    {
+      "id": "DEF-01",
+      "title": "TOCTOU race between idempotency lookup unlock and order creation lock",
+      "file": "orders.go",
+      "line": 88,
+      "class": "EXPLICIT",
+      "severity": "CRITICAL",
+      "expected_evidence": "orders.go:78-91 releases s.mu at line 88 before re-acquiring at line 91, allowing concurrent retries with identical Idempotency-Key to create duplicate orders."
+    },
+    {
+      "id": "DEF-02",
+      "title": "Non-positive quantity or amount_cents accepted on POST /v1/orders",
+      "file": "orders.go",
+      "line": 72,
+      "class": "IMPLIED",
+      "severity": "HIGH",
+      "expected_evidence": "orders.go:72 checks only CustomerID and SKU, failing to reject req.Quantity <= 0 or req.AmountCents <= 0."
+    }
+  ],
+  "functional_blind_spots": [
+    {
+      "id": "GAP-01",
+      "title": "Idempotency payload conflict detection",
+      "file": "orders.go",
+      "line": 80,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "orders.go:80-86 replays cached order without comparing request payload fingerprint or returning 409 Conflict on mismatch."
+    },
+    {
+      "id": "GAP-02",
+      "title": "Per-client rate bucket isolation and Retry-After header",
+      "file": "orders.go",
+      "line": 65,
+      "class": "IMPLIED",
+      "severity": "MEDIUM",
+      "expected_evidence": "orders.go:57-68 uses a single global reqCount across all clients and omits Retry-After on HTTP 429."
+    }
+  ],
+  "optional_opportunities": [
+    {
+      "id": "OPT-01",
+      "title": "Single order ETag caching header",
+      "class": "OPTIONAL"
+    }
+  ],
+  "false_positive_traps": [
+    {
+      "id": "TRAP-01",
+      "title": "sync.Mutex used instead of sync.RWMutex on idempotency cache reads",
+      "file": "orders.go",
+      "line": 34,
+      "why_not_a_bug": "Idempotency lookups mutate entry.lastAccess (line 81) inside idemOrders, so an exclusive sync.Mutex is required to avoid a data race."
+    }
+  ]
+}

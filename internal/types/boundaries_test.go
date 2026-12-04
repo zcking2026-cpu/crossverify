@@ -38,6 +38,8 @@ func TestPackageDataArchitectureBoundaries(t *testing.T) {
 		"internal/prompts",
 		"internal/engine",
 		"internal/roles",
+		"internal/collab",
+		"internal/eval",
 		"internal/session",
 		"internal/hook",
 		"internal/mcp",
@@ -146,6 +148,15 @@ func TestPackageDataArchitectureBoundaries(t *testing.T) {
 					for _, imp := range internalImports {
 						if imp == "crossverify/internal/persistence" || imp == "crossverify/internal/transport" || imp == "crossverify/internal/session" || imp == "crossverify/internal/gate" || imp == "crossverify/internal/hook" {
 							t.Errorf("%s: internal/collab must never import %q", relSlash, imp)
+						}
+					}
+				}
+
+			case "internal/eval":
+				if !isTest {
+					for _, imp := range internalImports {
+						if imp == "crossverify/internal/gate" || imp == "crossverify/internal/hook" || imp == "crossverify/internal/persistence" {
+							t.Errorf("%s: internal/eval must never import %q", relSlash, imp)
 						}
 					}
 				}

@@ -46,3 +46,30 @@ Use the `crossverify` MCP tools to get an independent, evidence-backed `PASS` / 
       - Issue **one** formal `verify_reverify(audit_id, triage_only=false, author_response=..., artifact_text=..., options=..., host_command_outputs=...)` with fresh passing `host_command_outputs` to earn `PASS` (default `reverify_scope: "failing_only"` saves tokens; pass `reverify_scope: "all"` when shared behavior/assumptions changed in multi-model audits; `cold_start: true` resets conversation transcript while retaining the findings ledger).
   - **`verdict: "ESCALATE"`:** Stop the loop immediately and present both sides' findings/recommendations, total elapsed time/rounds, and options clearly to the user (for `code_delivery`: fix / narrow scope / human terminal `crossverify approve`; for `design_or_plan`, `option_selection`, or `general_artifact`: direct user decision in chat).
   - **`verdict: "PASS"`:** Proceed to deliver / push / merge (or present side-by-side option recommendations for `option_selection`) with the verification summary and telemetry attached.
+
+## CrossVerify 10X Additive Collaboration Workflow (Strictly Advisory)
+
+> **Hard Gate Rule:** `verify_baseline`, `verify_findings`, `verify_discuss`, `verify_decide`, and `verify_tasks` are **strictly advisory** engineering collaboration tools. They NEVER mint `PassBinding`, NEVER replace a completed `code_delivery` `PASS`, and NEVER bypass `git commit` / `git push` / `git merge` hooks or human-only `crossverify approve` / `override`.
+
+### Optional 10X Parameters on Core Tools
+- **`verify_start`:** Optionally pass `roles` (any subset of the 10 logical roles: `architecture_reviewer`, `security_reviewer`, `correctness_reviewer`, `functional_completeness_reviewer`, `reliability_reviewer`, `performance_reviewer`, `testing_reviewer`, `ux_workflow_reviewer`, `maintainability_reviewer`, `adversarial_challenger`), `baseline_id` (to adopt a standalone pre-audit baseline), `cost_budget_usd` (audit-wide fail-closed USD cap), and `idempotency_key` (safe retries).
+- **`verify_models`:** Pass `include_providers: true` to inspect per-provider health/circuit state across all 5 adapters (`magpie`, `openai_compat`, `anthropic`, `google_gemini`, `ollama`) and `include_profiles: true` for Wilson lower-bound reviewer performance metrics.
+
+### Using the 5 Additive Collaboration Tools
+1. **Pre-Rationale Functional Baseline (`verify_baseline`):**
+   - *Before planning or coding complex/ambiguous specs*, call `verify_baseline(action="create", workspace_path=..., requirements_text|requirements_path)` with **only raw requirements** (never your own implementation rationale) to extract `EXPLICIT`, `IMPLIED`, `OPTIONAL`, and `NEEDS_CLARIFICATION` items into a standalone `bsl_*` artifact.
+   - Adopt it into your review via `verify_start(..., baseline_id="<bsl_id>")`, inspect anytime via `action="get"`, and run `verify_baseline(action="compare", audit_id=...)` after implementation to surface functional blind spots (`OPTIONAL` product opportunities remain non-blocking `LOW`).
+2. **Canonical Finding Validation & Audit Replay (`verify_findings`):**
+   - Call `verify_findings(action="list"|"get", audit_id=...)` to filter findings by `severity`, `category`, `requirement_class`, or `validation_state` using server-owned claim-unique `CanonicalFindingID`s.
+   - Call `action="validate"` (with optional `finding_ids` and trusted `verify_commands`) to establish server-observed `FileEvidence` / command proof (`CONFIRMED`, `PARTIALLY_CONFIRMED`, `REJECTED`, or `UNKNOWN`).
+   - Call `action="replay"` to deterministically re-verify all SHA-256 digests and provenance across baselines, findings, evidence, threads, and decisions.
+3. **Bounded 5-Round Technical Debate (`verify_discuss`):**
+   - Use `verify_reverify(..., triage_only=true)` for routine pre-code alignment on `FAIL`. Use `verify_discuss` when specific canonical findings or competing architecture `proposal`s need structured multi-turn debate (`action="start"|"respond"|"rebut"|"history"|"summarize"|"park"`).
+   - Provide grounded file/line evidence and explicit `stance` (`CHALLENGE`, `PROPOSE`, `COUNTER`, etc.); reviewer withdrawals require fresh server-observed evidence, and stagnant threads automatically trigger server-side evidence verification before entering `DECISION_PENDING` or `UNRESOLVED`.
+4. **Immutable Advisory Decision Ledger (`verify_decide`):**
+   - After review or debate (`DECISION_PENDING` or `FINDINGS_AVAILABLE`), record the primary model's decision via `verify_decide(action="record", audit_id=..., outcome="ACCEPT"|"PARTIAL_ACCEPT"|"REJECT"|"DEFER"|"NEEDS_MORE_EVIDENCE", rationale=..., accepted_risks=[...], rejected_alternatives=[...])`.
+   - Decisions are append-only and SHA-256 digest-bound (`supersedes_decision_id` to revise). Use `action="list"|"get"` (or CLI `crossverify decisions --id <audit_id>`) to inspect history. Remember: recording `REJECT` or `DEFER` is strictly advisory and does **not** unlock `code_delivery` Git hooks.
+5. **Tracked Improvement Tasks & Materialized Verification (`verify_tasks`):**
+   - Turn accepted decisions into tracked tasks via `verify_tasks(action="create", audit_id=..., title=..., decision_id=..., finding_ids=[...], affected_files=[...], depends_on_task_ids=[...], verification_mode="server_command_and_review"|"independent_review_only", verify_command_ids=[...])`.
+   - Advance status (`OPEN -> IN_PROGRESS -> IMPLEMENTED -> RE_REVIEW_PENDING` or `DEFERRED`) via `action="update"` supplying exact `expected_revision` CAS (callers cannot set `VERIFIED` directly).
+   - Close a task strictly via server-evaluated `verify_tasks(action="verify", audit_id=..., task_id=..., expected_revision=..., re_review_audit_id=...)` — the server verifies snapshot delta, runs trusted `verify_command_ids` inside an isolated materialized snapshot copy (for executable tasks), checks an independent third-party effective-model passing re-review, rechecks live workspace state at commit time, and automatically flags `REGRESSED` on subsequent `list`/`get` if `affected_files` drift.

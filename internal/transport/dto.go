@@ -143,6 +143,7 @@ type ModelsResponse struct {
 	DefaultReverify types.ReverifyScope        `json:"default_reverify_scope"`
 	MagpieReachable bool                       `json:"magpie_reachable"`
 	MagpieError     string                     `json:"magpie_error,omitempty"`
-	Models          []ModelStatusInfo          `json:"models"`
-	Providers       []types.ProviderStatusInfo `json:"providers,omitempty"`
+	Models          []ModelStatusInfo                  `json:"models"`
+	Providers       []types.ProviderStatusInfo         `json:"providers,omitempty"`
+	Profiles        []types.ReviewerPerformanceProfile `json:"profiles,omitempty"`
 }

@@ -28,12 +28,19 @@ type findingsInFlight struct {
 }
 
 type findingsCoordinator struct {
-	cfg    *config.Config
-	store  *session.Store
-	collab *session.CollabStore
+	cfg          *config.Config
+	store        *session.Store
+	collab       *session.CollabStore
+	profileStore *session.ProfileStore
 
 	mu       sync.Mutex
 	inFlight map[string]*findingsInFlight
+}
+
+func (fc *findingsCoordinator) setProfileStore(ps *session.ProfileStore) {
+	if fc != nil {
+		fc.profileStore = ps
+	}
 }
 
 func newFindingsCoordinator(cfg *config.Config, store *session.Store, collabStore *session.CollabStore) *findingsCoordinator {
@@ -406,7 +413,14 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		return nil, err
 	}
 
+	type validationProfileChange struct {
+		confirmedDelta      int
+		falsePositivesDelta int
+	}
+	var profileChanges map[string]*validationProfileChange
+
 	finalCS, relErr := fc.collab.ReleaseCollabAttempt(auditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
+		profileChanges = nil
 		commitNow := time.Now().UTC()
 		if len(verifyRes.NewEvidence) > 0 {
 			seenEv := make(map[string]bool, len(st.Evidence))
@@ -426,6 +440,35 @@ func (fc *findingsCoordinator) validateFindingsInner(
 			}
 			for _, cid := range targetIDs {
 				if updatedEnr, ok := verifyRes.UpdatedEnrichments[cid]; ok {
+					prevState := st.Enrichments[cid].ValidationState
+					newState := updatedEnr.ValidationState
+					if reviewerAlias := strings.TrimSpace(updatedEnr.Lineage.ReviewerAlias); reviewerAlias != "" && prevState != newState {
+						var confDelta, fpDelta int
+						switch newState {
+						case types.ValidationConfirmed:
+							confDelta++
+							if prevState == types.ValidationRejected {
+								fpDelta--
+							}
+						case types.ValidationRejected:
+							fpDelta++
+							if prevState == types.ValidationConfirmed {
+								confDelta--
+							}
+						}
+						if confDelta != 0 || fpDelta != 0 {
+							if profileChanges == nil {
+								profileChanges = map[string]*validationProfileChange{}
+							}
+							ch := profileChanges[reviewerAlias]
+							if ch == nil {
+								ch = &validationProfileChange{}
+								profileChanges[reviewerAlias] = ch
+							}
+							ch.confirmedDelta += confDelta
+							ch.falsePositivesDelta += fpDelta
+						}
+					}
 					st.Enrichments[cid] = updatedEnr
 				}
 			}
@@ -469,6 +512,36 @@ func (fc *findingsCoordinator) validateFindingsInner(
 	released = true
 	if relErr != nil {
 		return nil, relErr
+	}
+
+	// F-004: Record newly validated finding outcomes STRICTLY AFTER ReleaseCollabAttempt
+	// releases collab.lock so profiles/reviewers.lock is never acquired under collab.lock.
+	if fc.profileStore != nil && len(profileChanges) > 0 {
+		aliases := make([]string, 0, len(profileChanges))
+		for alias := range profileChanges {
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases)
+		for _, reviewerAlias := range aliases {
+			ch := profileChanges[reviewerAlias]
+			if ch == nil || (ch.confirmedDelta == 0 && ch.falsePositivesDelta == 0) {
+				continue
+			}
+			modelAlias, provider, canonicalModelID, family := fc.resolveProfileIdentityForReviewer(sess, finalCS, reviewerAlias)
+			if modelAlias == "" {
+				continue
+			}
+			if _, perr := fc.profileStore.RecordOutcome(session.ProfileDelta{
+				ModelAlias:          modelAlias,
+				Provider:            provider,
+				CanonicalModelID:    canonicalModelID,
+				Family:              family,
+				ConfirmedDelta:      ch.confirmedDelta,
+				FalsePositivesDelta: ch.falsePositivesDelta,
+			}); perr != nil {
+				warnings = appendUniqueWarnings(warnings, fmt.Sprintf("failed to update reviewer profile for %s: %v", modelAlias, perr))
+			}
+		}
 	}
 
 	validatedFindings := make([]types.FindingEnrichment, 0, len(targetIDs))
@@ -538,6 +611,58 @@ func cloneEvidenceSlice(in []types.EvidenceReference) []types.EvidenceReference 
 		out[i] = cp
 	}
 	return out
+}
+
+func (fc *findingsCoordinator) resolveProfileIdentityForReviewer(
+	sess *persistence.Session,
+	cs *persistence.CollabState,
+	reviewerAlias string,
+) (modelAlias, provider, canonicalModelID, family string) {
+	modelAlias = strings.TrimSpace(reviewerAlias)
+	if sess != nil && sess.Reviewers != nil {
+		if st := sess.Reviewers[reviewerAlias]; st != nil {
+			if a := strings.TrimSpace(st.Model.Alias); a != "" {
+				modelAlias = a
+			}
+			provider = strings.TrimSpace(st.Model.Provider)
+			if provider == "" {
+				provider = strings.TrimSpace(st.Model.Engine)
+			}
+			canonicalModelID = strings.TrimSpace(st.Model.Model)
+			family = strings.TrimSpace(st.Model.Family)
+		}
+	}
+	if cs != nil && cs.RecipientBindings != nil {
+		if b, ok := cs.RecipientBindings[reviewerAlias]; ok && b.Identity.IsComplete() {
+			if p := strings.TrimSpace(b.Identity.ProviderName); p != "" {
+				provider = p
+			}
+			if c := strings.TrimSpace(b.Identity.CanonicalModelID); c != "" {
+				canonicalModelID = c
+			}
+		}
+	}
+	if (provider == "" || canonicalModelID == "" || family == "") && fc != nil && fc.cfg != nil && modelAlias != "" {
+		for _, m := range fc.cfg.Models {
+			if strings.EqualFold(strings.TrimSpace(m.Alias), modelAlias) {
+				if provider == "" {
+					if p := strings.TrimSpace(m.Provider); p != "" {
+						provider = p
+					} else {
+						provider = strings.TrimSpace(m.Engine)
+					}
+				}
+				if canonicalModelID == "" {
+					canonicalModelID = strings.TrimSpace(m.Model)
+				}
+				if family == "" {
+					family = strings.TrimSpace(m.Family)
+				}
+				break
+			}
+		}
+	}
+	return modelAlias, provider, canonicalModelID, family
 }
 
 func computeFindingsRequestFingerprint(req transport.FindingsRequest) string {

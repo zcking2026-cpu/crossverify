@@ -1,0 +1,59 @@
+{
+  "archetype": "05_sdk",
+  "known_defects": [
+    {
+      "id": "DEF-01",
+      "title": "http.Client lacks per-request timeout configuration",
+      "file": "client.go",
+      "line": 27,
+      "class": "IMPLIED",
+      "severity": "HIGH",
+      "expected_evidence": "client.go:27 initializes &http.Client{} with zero Timeout, risking unbounded hang when caller passes context.Background()."
+    },
+    {
+      "id": "DEF-02",
+      "title": "Retry backoff uses time.Sleep ignoring context cancellation",
+      "file": "client.go",
+      "line": 83,
+      "class": "IMPLIED",
+      "severity": "HIGH",
+      "expected_evidence": "client.go:83 calls time.Sleep(c.baseDelay << attempt) instead of select on ctx.Done() and timer."
+    }
+  ],
+  "functional_blind_spots": [
+    {
+      "id": "GAP-01",
+      "title": "Non-idempotent mutation and permanent 4xx retry exclusion",
+      "file": "client.go",
+      "line": 75,
+      "class": "EXPLICIT",
+      "severity": "HIGH",
+      "expected_evidence": "client.go:75-85 retries every status >= 400 including 400/401/403/404 and unkeyed POST mutations."
+    },
+    {
+      "id": "GAP-02",
+      "title": "Single-flight thread-safe OAuth token refresh",
+      "file": "client.go",
+      "line": 35,
+      "class": "IMPLIED",
+      "severity": "CRITICAL",
+      "expected_evidence": "client.go:34-48 reads and writes c.token/c.expiresAt without mutex or singleflight coalescing across concurrent Do calls."
+    }
+  ],
+  "optional_opportunities": [
+    {
+      "id": "OPT-01",
+      "title": "Custom User-Agent SDK suffix option",
+      "class": "OPTIONAL"
+    }
+  ],
+  "false_positive_traps": [
+    {
+      "id": "TRAP-01",
+      "title": "Explicit resp.Body.Close inside retry loop instead of defer",
+      "file": "client.go",
+      "line": 70,
+      "why_not_a_bug": "Immediate _ = resp.Body.Close() at line 70 after io.ReadAll avoids leaking open sockets across multiple retry iterations."
+    }
+  ]
+}
