@@ -1123,6 +1123,7 @@ func redactFindingEnrichmentForCLI(f types.FindingEnrichment) types.FindingEnric
 	f.Severity = types.Severity(redactCLIString(string(f.Severity)))
 	f.Status = types.FindingStatus(redactCLIString(string(f.Status)))
 	f.Summary = redactCLIString(f.Summary)
+	f.ClaimEvidence = redactCLIString(f.ClaimEvidence)
 	f.Category = types.FindingCategory(redactCLIString(string(f.Category)))
 	f.RequirementClass = types.RequirementClass(redactCLIString(string(f.RequirementClass)))
 	f.DiscoveryOrigin = redactCLIString(f.DiscoveryOrigin)
@@ -1133,6 +1134,19 @@ func redactFindingEnrichmentForCLI(f types.FindingEnrichment) types.FindingEnric
 	f.EvidenceRefs = redactStringSlice(f.EvidenceRefs)
 	f.AffectedFiles = redactStringSlice(f.AffectedFiles)
 	f.ReproductionSteps = redactStringSlice(f.ReproductionSteps)
+	if f.VerificationCheck != nil {
+		chk := *f.VerificationCheck
+		if chk.ExpectedExitCode != nil {
+			code := *chk.ExpectedExitCode
+			chk.ExpectedExitCode = &code
+		}
+		chk.FindingID = redactCLIString(chk.FindingID)
+		chk.ExpectedSubstring = redactCLIString(chk.ExpectedSubstring)
+		chk.ForbiddenSubstring = redactCLIString(chk.ForbiddenSubstring)
+		chk.CommandID = redactCLIString(chk.CommandID)
+		chk.ExpectedOutput = redactCLIString(chk.ExpectedOutput)
+		f.VerificationCheck = &chk
+	}
 	f.ValidationState = types.ValidationState(redactCLIString(string(f.ValidationState)))
 	f.ValidationReason = redactCLIString(f.ValidationReason)
 	f.ValidationSnapshotSHA = redactCLIString(f.ValidationSnapshotSHA)
@@ -1154,6 +1168,8 @@ func redactEvidenceReferenceForCLI(ev types.EvidenceReference) types.EvidenceRef
 	}
 	ev.OutputDigest = redactCLIString(ev.OutputDigest)
 	ev.Summary = redactCLIString(ev.Summary)
+	ev.ProofSource = redactCLIString(ev.ProofSource)
+	ev.CheckSummary = redactCLIString(ev.CheckSummary)
 	ev.CreatedBy = redactCLIString(ev.CreatedBy)
 	return ev
 }
