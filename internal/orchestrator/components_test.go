@@ -2053,3 +2053,196 @@ func TestTwoServiceSamePIDCancelSaveFailureDoesNotPoisonNonOwnerReverify(t *test
 			finalResp.Status, finalResp.Verdict, finalResp.Error)
 	}
 }
+
+func TestRecoveryCancelPreSaveReservationLeavesNoOrphanFiles(t *testing.T) {
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	locks := session.NewKeyedMutex()
+	jobs := newJobManagerWithStore(store)
+	rc := newRecoveryCoordinator(store, locks, jobs, func() time.Duration { return 50 * time.Millisecond }, nil)
+
+	const auditID = "aud_presave_cancel"
+	prepCtx, prepCancel := context.WithCancel(context.Background())
+	placeholder := newPlaceholderJob(auditID, "att_presave_1", "starting verification audit", prepCancel)
+	if _, _, err := jobs.Reserve(auditID, placeholder); err != nil {
+		prepCancel()
+		t.Fatalf("Reserve: %v", err)
+	}
+	go func() {
+		<-prepCtx.Done()
+		jobs.Complete(auditID, placeholder)
+		close(placeholder.done)
+	}()
+
+	resp, err := rc.Cancel(auditID)
+	if err != nil {
+		t.Fatalf("Cancel pre-save reservation failed: %v", err)
+	}
+	if resp == nil || resp.AuditID != auditID || resp.Status != types.JobCancelled {
+		t.Fatalf("Cancel pre-save response = %+v, want AuditID=%s Status=cancelled", resp, auditID)
+	}
+	if !placeholder.isCancelled() || !errors.Is(prepCtx.Err(), context.Canceled) {
+		t.Fatalf("expected placeholder and prepCtx cancelled, got cancelled=%v err=%v", placeholder.isCancelled(), prepCtx.Err())
+	}
+	if _, _, fs, hasFS := jobs.SnapshotState(auditID); hasFS {
+		t.Fatalf("pre-save Cancel must not record failedSave, got %+v", fs)
+	}
+	entries, rerr := os.ReadDir(sessDir)
+	if rerr != nil {
+		t.Fatalf("ReadDir: %v", rerr)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, ent := range entries {
+			names = append(names, ent.Name())
+		}
+		t.Fatalf("pre-save Cancel left orphan files on disk: %v", names)
+	}
+	if locks.Len() != 0 || store.ActiveLockCount() != 0 {
+		t.Fatalf("locks not evicted: locks.Len=%d store=%d", locks.Len(), store.ActiveLockCount())
+	}
+
+	// Nonexistent audit with NO active reservation must still fail cleanly without orphan files.
+	if _, err := rc.Cancel("aud_nonexistent_no_job"); err == nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Cancel nonexistent without job expected os.ErrNotExist, got %v", err)
+	}
+	entries, rerr = os.ReadDir(sessDir)
+	if rerr != nil {
+		t.Fatalf("ReadDir after nonexistent Cancel: %v", rerr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("nonexistent Cancel created orphan files: %+v", entries)
+	}
+}
+
+func TestLateWorkerFailureUpdatesDirectDisagreements(t *testing.T) {
+	now := time.Now().UTC()
+	newTwoModelPassSession := func(substantiveRound, maxRounds int) *persistence.Session {
+		return &persistence.Session{
+			AuditID:          "aud_late_disagree",
+			Status:           types.JobCompleted,
+			AuditType:        types.AuditCodeDelivery,
+			SubstantiveRound: substantiveRound,
+			MaxRounds:        maxRounds,
+			LatestVerdict:    types.VerdictPass,
+			PassBinding:      &types.PassBinding{PolicyVersion: gate.CurrentPolicyVersion, EvidenceDigest: "dig"},
+			ReviewerOrder:    []string{"m1", "m2"},
+			Reviewers: map[string]*persistence.ReviewerState{
+				"m1": {
+					LatestVerdict: types.VerdictPass,
+					LatestResult:  &types.RoundResult{Verdict: types.VerdictPass},
+				},
+				"m2": {
+					LatestVerdict: types.VerdictPass,
+					LatestResult:  &types.RoundResult{Verdict: types.VerdictPass},
+				},
+			},
+			LatestReport: &types.SynthesizedReport{
+				AggregateVerdict: types.VerdictPass,
+				PerModelVerdicts: map[string]types.Verdict{
+					"m1": types.VerdictPass,
+					"m2": types.VerdictPass,
+				},
+				PerModelResults: map[string]*types.RoundResult{
+					"m1": {Verdict: types.VerdictPass},
+					"m2": {Verdict: types.VerdictPass},
+				},
+				DirectDisagreements: []types.Disagreement{},
+			},
+		}
+	}
+
+	t.Run("one_model_downgraded_to_fail_emits_overall_verdict_disagreement", func(t *testing.T) {
+		sess := newTwoModelPassSession(1, 3)
+		lateResults := []modelExecResult{{
+			alias: "m1",
+			outcome: engine.RoundOutcome{
+				ExecutedCmds: []types.ExecutedCommandResult{{
+					CommandID: "test", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 1,
+				}},
+			},
+		}}
+		if !backfillLateWorker(sess, lateResults, types.RoundTelemetry{}, "att_late", now) {
+			t.Fatalf("expected backfillLateWorker to report update")
+		}
+		if sess.LatestVerdict != types.VerdictFail || sess.LatestReport.AggregateVerdict != types.VerdictFail {
+			t.Fatalf("expected FAIL aggregate verdict, got session=%q report=%q", sess.LatestVerdict, sess.LatestReport.AggregateVerdict)
+		}
+		if sess.LatestReport.PerModelVerdicts["m1"] != types.VerdictFail || sess.LatestReport.PerModelVerdicts["m2"] != types.VerdictPass {
+			t.Fatalf("unexpected PerModelVerdicts: %+v", sess.LatestReport.PerModelVerdicts)
+		}
+		if len(sess.LatestReport.DirectDisagreements) != 1 {
+			t.Fatalf("expected 1 DirectDisagreement, got %+v", sess.LatestReport.DirectDisagreements)
+		}
+		d := sess.LatestReport.DirectDisagreements[0]
+		if d.Area != "overall_verdict" || d.ModelVerdicts["m1"] != types.VerdictFail || d.ModelVerdicts["m2"] != types.VerdictPass || d.Note == "" {
+			t.Fatalf("unexpected overall_verdict Disagreement: %+v", d)
+		}
+	})
+
+	t.Run("one_model_downgraded_to_escalate_at_max_rounds_emits_overall_verdict_disagreement", func(t *testing.T) {
+		sess := newTwoModelPassSession(3, 3)
+		lateResults := []modelExecResult{{
+			alias: "m1",
+			outcome: engine.RoundOutcome{
+				ExecutedCmds: []types.ExecutedCommandResult{{
+					CommandID: "test", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 1,
+				}},
+			},
+		}}
+		if !backfillLateWorker(sess, lateResults, types.RoundTelemetry{}, "att_late", now) {
+			t.Fatalf("expected backfillLateWorker to report update")
+		}
+		if sess.LatestVerdict != types.VerdictEscalate || sess.LatestReport.AggregateVerdict != types.VerdictEscalate {
+			t.Fatalf("expected ESCALATE aggregate verdict, got session=%q report=%q", sess.LatestVerdict, sess.LatestReport.AggregateVerdict)
+		}
+		if len(sess.LatestReport.DirectDisagreements) != 1 {
+			t.Fatalf("expected 1 DirectDisagreement, got %+v", sess.LatestReport.DirectDisagreements)
+		}
+		d := sess.LatestReport.DirectDisagreements[0]
+		if d.Area != "overall_verdict" || d.ModelVerdicts["m1"] != types.VerdictEscalate || d.ModelVerdicts["m2"] != types.VerdictPass {
+			t.Fatalf("unexpected overall_verdict Disagreement for ESCALATE: %+v", d)
+		}
+	})
+
+	t.Run("both_models_downgraded_removes_stale_overall_verdict_disagreement", func(t *testing.T) {
+		sess := newTwoModelPassSession(1, 3)
+		sess.LatestReport.DirectDisagreements = []types.Disagreement{{
+			Area:          "overall_verdict",
+			ModelVerdicts: map[string]types.Verdict{"m1": types.VerdictFail, "m2": types.VerdictPass},
+			Note:          "stale",
+		}}
+		lateResults := []modelExecResult{
+			{
+				alias: "m1",
+				outcome: engine.RoundOutcome{
+					ExecutedCmds: []types.ExecutedCommandResult{{
+						CommandID: "test", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 1,
+					}},
+				},
+			},
+			{
+				alias: "m2",
+				outcome: engine.RoundOutcome{
+					ExecutedCmds: []types.ExecutedCommandResult{{
+						CommandID: "vet", Command: []string{"go", "vet", "./..."}, Status: "executed", ExitCode: 1,
+					}},
+				},
+			},
+		}
+		if !backfillLateWorker(sess, lateResults, types.RoundTelemetry{}, "att_late", now) {
+			t.Fatalf("expected backfillLateWorker to report update")
+		}
+		if sess.LatestReport.PerModelVerdicts["m1"] != types.VerdictFail || sess.LatestReport.PerModelVerdicts["m2"] != types.VerdictFail {
+			t.Fatalf("expected both models FAIL, got %+v", sess.LatestReport.PerModelVerdicts)
+		}
+		for _, d := range sess.LatestReport.DirectDisagreements {
+			if d.Area == "overall_verdict" {
+				t.Fatalf("expected stale overall_verdict disagreement removed when both models FAIL, got %+v", sess.LatestReport.DirectDisagreements)
+			}
+		}
+	})
+}

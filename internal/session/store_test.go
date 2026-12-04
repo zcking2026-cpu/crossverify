@@ -115,6 +115,15 @@ func TestCancelMarkerLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
+	if err := store.Save(&persistence.Session{
+		AuditID:       "audit_c1",
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		Status:        types.JobRunning,
+		AuditType:     types.AuditCodeDelivery,
+		Reviewers:     map[string]*persistence.ReviewerState{},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
 	if store.IsCancelRequested("audit_c1") {
 		t.Fatalf("expected false before WriteCancelMarker")
 	}
@@ -652,4 +661,66 @@ func TestStoreSymlinkSessionAndCancelMarkerRefusedWithoutCreatingLock(t *testing
 	if data, err := os.ReadFile(target); err != nil || string(data) != "preserve" {
 		t.Fatalf("symlink victim was modified or deleted: data=%q err=%v", string(data), err)
 	}
+}
+
+func TestStoreMarkerOnlyAuditLeavesNoOrphanLock(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	assertDirEntries := func(op string, wantNames []string) {
+		t.Helper()
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			t.Fatalf("%s ReadDir: %v", op, rerr)
+		}
+		gotNames := make([]string, 0, len(entries))
+		for _, ent := range entries {
+			gotNames = append(gotNames, ent.Name())
+		}
+		if fmt.Sprint(gotNames) != fmt.Sprint(wantNames) {
+			t.Fatalf("%s dir entries = %v, want %v", op, gotNames, wantNames)
+		}
+		if got := store.ActiveLockCount(); got != 0 {
+			t.Fatalf("%s ActiveLockCount = %d, want 0", op, got)
+		}
+	}
+
+	// 1. WriteCancelMarker & WriteCancelMarkerForAttempt on nonexistent session MUST return os.ErrNotExist
+	// and leave ZERO files (.lock or .cancel) in the sessions dir.
+	if err := store.WriteCancelMarker("aud_missing_write"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WriteCancelMarker(missing) expected os.ErrNotExist, got %v", err)
+	}
+	assertDirEntries("WriteCancelMarker(missing)", nil)
+
+	if err := store.WriteCancelMarkerForAttempt("aud_missing_write_att", "att_1"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WriteCancelMarkerForAttempt(missing) expected os.ErrNotExist, got %v", err)
+	}
+	assertDirEntries("WriteCancelMarkerForAttempt(missing)", nil)
+
+	// 2. Seed directory with ONLY <id>.cancel (no .json, no .lock):
+	// IsCancelRequestedForAttempt and ClearCancelMarker MUST leave ZERO .lock files.
+	const markerOnlyID = "aud_marker_only"
+	markerPath := filepath.Join(dir, markerOnlyID+".cancel")
+	if err := os.WriteFile(markerPath, []byte("att_stray\n"), 0o600); err != nil {
+		t.Fatalf("seed marker-only file: %v", err)
+	}
+
+	if store.IsCancelRequestedForAttempt(markerOnlyID, "att_stray") {
+		t.Fatalf("IsCancelRequestedForAttempt on marker-only audit must return false without session")
+	}
+	if _, err := os.Stat(filepath.Join(dir, markerOnlyID+".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("IsCancelRequestedForAttempt on marker-only audit created .lock: stat err=%v", err)
+	}
+	assertDirEntries("IsCancelRequestedForAttempt(marker-only)", []string{markerOnlyID + ".cancel"})
+
+	if err := store.ClearCancelMarker(markerOnlyID); err != nil {
+		t.Fatalf("ClearCancelMarker(marker-only): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, markerOnlyID+".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ClearCancelMarker on marker-only audit created .lock: stat err=%v", err)
+	}
+	assertDirEntries("ClearCancelMarker(marker-only)", nil)
 }

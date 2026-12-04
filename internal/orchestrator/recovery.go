@@ -161,6 +161,7 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 	job, running := rc.jobs.GetActive(auditID)
 
 	var targetAttemptID string
+	var preSaveNotFound bool
 	if running && job != nil {
 		var cancelFn func()
 		targetAttemptID, cancelFn = job.markCancelled()
@@ -172,8 +173,14 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 			cancelFn()
 		}
 		if markerErr != nil {
-			rc.jobs.RecordSaveErr(nil, auditID, targetAttemptID, markerErr)
-			return nil, fmt.Errorf("write cancel marker for audit %s: %w", auditID, markerErr)
+			if errors.Is(markerErr, os.ErrNotExist) {
+				// Pre-save in-memory reservation without a persisted session JSON yet:
+				// cancellation stays in memory without creating orphan .lock/.cancel files.
+				preSaveNotFound = true
+			} else {
+				rc.jobs.RecordSaveErr(nil, auditID, targetAttemptID, markerErr)
+				return nil, fmt.Errorf("write cancel marker for audit %s: %w", auditID, markerErr)
+			}
 		}
 		waitDur := 2 * time.Second
 		if rc.cancelWaitTimeout != nil {
@@ -250,6 +257,13 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 		if errors.Is(txErr, errTxNoChange) && snapshot != nil {
 			return buildAuditResponse(snapshot), nil
 		}
+		if running && job != nil && errors.Is(txErr, os.ErrNotExist) && (preSaveNotFound || targetAttemptID == "") {
+			return &transport.AuditResponse{
+				AuditID: auditID,
+				Status:  types.JobCancelled,
+				Error:   "cancelled by user",
+			}, nil
+		}
 		if running && job != nil && targetAttemptID != "" {
 			rc.jobs.RecordSaveErr(nil, auditID, targetAttemptID, txErr)
 		}
@@ -318,14 +332,16 @@ func backfillLateWorker(persisted *persistence.Session, results []modelExecResul
 					if mr := persisted.LatestReport.PerModelResults[r.alias]; mr != nil {
 						gate.ApplyPostRoundDowngrade(mr, effRound, persisted.MaxRounds, gateNote)
 					}
-					if persisted.LatestReport.PerModelVerdicts != nil {
-						persisted.LatestReport.PerModelVerdicts[r.alias] = st.LatestVerdict
+					if persisted.LatestReport.PerModelVerdicts == nil {
+						persisted.LatestReport.PerModelVerdicts = map[string]types.Verdict{}
 					}
+					persisted.LatestReport.PerModelVerdicts[r.alias] = st.LatestVerdict
 					if st.LatestVerdict == types.VerdictEscalate {
 						persisted.LatestReport.AggregateVerdict = types.VerdictEscalate
 					} else if persisted.LatestReport.AggregateVerdict == types.VerdictPass || persisted.LatestReport.AggregateVerdict == types.VerdictNeedsHostEvidence {
 						persisted.LatestReport.AggregateVerdict = st.LatestVerdict
 					}
+					syncLateReportOverallVerdictDisagreement(persisted.LatestReport)
 				}
 				if persisted.LatestReport != nil {
 					persisted.LatestVerdict = persisted.LatestReport.AggregateVerdict
@@ -343,6 +359,43 @@ func backfillLateWorker(persisted *persistence.Session, results []modelExecResul
 		persisted.UpdatedAt = now
 	}
 	return updatedLate
+}
+
+// syncLateReportOverallVerdictDisagreement keeps DirectDisagreements aligned with
+// internal/gate/synth.go whenever a late verifier failure downgrades a model's verdict.
+func syncLateReportOverallVerdictDisagreement(report *types.SynthesizedReport) {
+	if report == nil {
+		return
+	}
+	filtered := make([]types.Disagreement, 0, len(report.DirectDisagreements))
+	for _, d := range report.DirectDisagreements {
+		if d.Area != "overall_verdict" {
+			filtered = append(filtered, d)
+		}
+	}
+	var hasPass, hasFail, hasEscalate bool
+	for _, v := range report.PerModelVerdicts {
+		switch v {
+		case types.VerdictPass:
+			hasPass = true
+		case types.VerdictFail:
+			hasFail = true
+		case types.VerdictEscalate:
+			hasEscalate = true
+		}
+	}
+	if hasPass && (hasFail || hasEscalate) {
+		mv := make(map[string]types.Verdict, len(report.PerModelVerdicts))
+		for k, v := range report.PerModelVerdicts {
+			mv[k] = v
+		}
+		filtered = append(filtered, types.Disagreement{
+			Area:          "overall_verdict",
+			ModelVerdicts: mv,
+			Note:          "Models disagreed on overall PASS vs FAIL/ESCALATE verdict; unanimous gate requires resolving all blocking findings.",
+		})
+	}
+	report.DirectDisagreements = filtered
 }
 
 func syncLegacyVerifiedFieldsOnPassRevocation(persisted *persistence.Session) {

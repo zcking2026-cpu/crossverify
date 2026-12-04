@@ -58,7 +58,7 @@ func buildService(cfgPath string) (*config.Config, *orchestrator.Service, error)
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, `crossverify %s — cross-model independent verification gate (MCP + CLI)
+	writeRedactedf(w, `crossverify %s — cross-model independent verification gate (MCP + CLI)
 
 Usage:
   crossverify mcp                         Run Stdio MCP server (for Antigravity, Codex, Claude Desktop)
@@ -95,7 +95,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		printUsage(stdout)
 		return 0
 	case "-v", "--version", "version":
-		fmt.Fprintf(stdout, "crossverify %s\n", Version)
+		writeRedactedf(stdout, "crossverify %s\n", Version)
 		return 0
 	case "mcp", "--stdio":
 		return runMCP(ctx, stdin, stdout, stderr)
@@ -274,7 +274,7 @@ models:
 
 func runTrust(args []string, stdout, stderr io.Writer) int {
 	if len(args) < 2 || args[0] != "add" {
-		fmt.Fprintf(stderr, "Usage: crossverify trust add <workspace_path>\n")
+		writeRedactedErr(stderr, "Usage: crossverify trust add <workspace_path>\n")
 		return 2
 	}
 	ws := args[1]
@@ -284,13 +284,13 @@ func runTrust(args []string, stdout, stderr io.Writer) int {
 		writeRedactedErrf(stderr, "trust add failed: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Trusted .crossverify.yaml for %s\n  Commands: %s\n  SHA-256:  %s\n  Saved to: %s\n", ws, strings.Join(names, ", "), sha, cfgPath)
+	writeRedactedf(stdout, "Trusted .crossverify.yaml for %s\n  Commands: %s\n  SHA-256:  %s\n  Saved to: %s\n", ws, strings.Join(names, ", "), sha, cfgPath)
 	return 0
 }
 
 func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintf(stderr, "Usage: crossverify hook <pre-tool [--format auto|antigravity|claude|codex]|git-pre-commit [workspace_dir]|git-pre-push [workspace_dir]>\n")
+		writeRedactedErr(stderr, "Usage: crossverify hook <pre-tool [--format auto|antigravity|claude|codex]|git-pre-commit [workspace_dir]|git-pre-push [workspace_dir]>\n")
 		return 2
 	}
 	switch args[0] {
@@ -474,66 +474,67 @@ func printAuditResult(w io.Writer, resp *transport.AuditResponse, asJSON bool) {
 		fmt.Fprintln(w, string(b))
 		return
 	}
-	fmt.Fprintf(w, "Audit ID: %s | Type: %s | Status: %s | Verdict: %s | Round: %d (substantive %d/%d)\n",
+	writeRedactedf(w, "Audit ID: %s | Type: %s | Status: %s | Verdict: %s | Round: %d (substantive %d/%d)\n",
 		resp.AuditID, resp.AuditType, resp.Status, resp.Verdict, resp.Round, resp.SubstantiveRound, resp.MaxRounds)
 	if resp.HumanApproval != nil {
-		fmt.Fprintf(w, "Human Approval: approved at %s | reason: %s", resp.HumanApproval.ApprovedAt.Format(time.RFC3339), resp.HumanApproval.Reason)
+		ackSuffix := ""
 		if len(resp.HumanApproval.AcknowledgedIDs) > 0 {
-			fmt.Fprintf(w, " | acknowledged: %v", resp.HumanApproval.AcknowledgedIDs)
+			ackSuffix = fmt.Sprintf(" | acknowledged: %v", resp.HumanApproval.AcknowledgedIDs)
 		}
-		fmt.Fprintln(w)
+		writeRedactedf(w, "Human Approval: approved at %s | reason: %s%s\n",
+			resp.HumanApproval.ApprovedAt.Format(time.RFC3339), resp.HumanApproval.Reason, ackSuffix)
 	}
 	if resp.LatestTelemetry != nil {
-		fmt.Fprintf(w, "Round telemetry: %dms | usage: %s\n", resp.LatestTelemetry.DurationMs, formatUsageSummary(resp.LatestTelemetry.TotalUsage))
+		writeRedactedf(w, "Round telemetry: %dms | usage: %s\n", resp.LatestTelemetry.DurationMs, formatUsageSummary(resp.LatestTelemetry.TotalUsage))
 	}
 	if resp.CumulativeUsage != nil {
-		fmt.Fprintf(w, "Session cumulative usage: %s\n", formatUsageSummary(*resp.CumulativeUsage))
+		writeRedactedf(w, "Session cumulative usage: %s\n", formatUsageSummary(*resp.CumulativeUsage))
 	}
 	if resp.Report != nil {
 		if resp.Report.Summary != "" {
-			fmt.Fprintf(w, "Summary: %s\n", resp.Report.Summary)
+			writeRedactedf(w, "Summary: %s\n", resp.Report.Summary)
 		}
 		if oe := resp.Report.OptionEvaluation; oe != nil {
-			fmt.Fprintf(w, "Recommended Option: %s | Rationale: %s\n", oe.RecommendedOption, oe.Rationale)
+			writeRedactedf(w, "Recommended Option: %s | Rationale: %s\n", oe.RecommendedOption, oe.Rationale)
 			for _, opt := range oe.Options {
-				fmt.Fprintf(w, "  - Option %s [%s]: %s\n", opt.OptionID, opt.Feasibility, opt.Title)
+				writeRedactedf(w, "  - Option %s [%s]: %s\n", opt.OptionID, opt.Feasibility, opt.Title)
 			}
 			if oe.SuggestedAlternative != "" {
-				fmt.Fprintf(w, "Suggested Alternative: %s\n", oe.SuggestedAlternative)
+				writeRedactedf(w, "Suggested Alternative: %s\n", oe.SuggestedAlternative)
 			}
 		}
 		if len(resp.Report.Findings) > 0 {
-			fmt.Fprintf(w, "Findings (%d):\n", len(resp.Report.Findings))
+			writeRedactedf(w, "Findings (%d):\n", len(resp.Report.Findings))
 			for _, f := range resp.Report.Findings {
 				optTag := ""
 				if f.OptionID != "" {
 					optTag = " opt=" + f.OptionID
 				}
-				fmt.Fprintf(w, "  - %s [%s %s%s] %s: %s\n", f.ID, f.Severity, f.Status, optTag, f.Location, f.Summary)
+				writeRedactedf(w, "  - %s [%s %s%s] %s: %s\n", f.ID, f.Severity, f.Status, optTag, f.Location, f.Summary)
 				if mf := strings.TrimSpace(f.MinimalFix); mf != "" {
-					fmt.Fprintf(w, "      minimal_fix: %s\n", mf)
+					writeRedactedf(w, "      minimal_fix: %s\n", mf)
 				}
 			}
 		}
 	}
 	if resp.MultiModelReport != nil {
-		fmt.Fprintf(w, "Multi-model verdicts: %v (consensus=%d, single_catches=%d, disagreements=%d)\n",
+		writeRedactedf(w, "Multi-model verdicts: %v (consensus=%d, single_catches=%d, disagreements=%d)\n",
 			resp.MultiModelReport.PerModelVerdicts,
 			len(resp.MultiModelReport.ConsensusIssues),
 			len(resp.MultiModelReport.SingleModelCatches),
 			len(resp.MultiModelReport.DirectDisagreements))
 		for _, d := range resp.MultiModelReport.DirectDisagreements {
-			fmt.Fprintf(w, "  - Disagreement [%s]: %s\n", d.Area, d.Note)
+			writeRedactedf(w, "  - Disagreement [%s]: %s\n", d.Area, d.Note)
 		}
 	}
 	for _, warn := range resp.Warnings {
-		fmt.Fprintf(w, "Warning: %s\n", warn)
+		writeRedactedf(w, "Warning: %s\n", warn)
 	}
 	if resp.NextAction != "" {
-		fmt.Fprintf(w, "Next: %s\n", resp.NextAction)
+		writeRedactedf(w, "Next: %s\n", resp.NextAction)
 	}
 	if resp.Error != "" {
-		fmt.Fprintf(w, "Error: %s\n", resp.Error)
+		writeRedactedf(w, "Error: %s\n", resp.Error)
 	}
 }
 
@@ -765,11 +766,11 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	auditID := strings.TrimSpace(*id)
 	reasonText := strings.TrimSpace(*reason)
 	if auditID == "" || reasonText == "" {
-		fmt.Fprintln(stderr, "approve error: both --id and non-empty --reason are required")
+		writeRedactedErr(stderr, "approve error: both --id and non-empty --reason are required\n")
 		return 2
 	}
 	if !isInteractiveTerminal(stdin) {
-		fmt.Fprintln(stderr, "approve error: crossverify approve must be run interactively by a human in a terminal (TTY required)")
+		writeRedactedErr(stderr, "approve error: crossverify approve must be run interactively by a human in a terminal (TTY required)\n")
 		return 1
 	}
 	if err := ctx.Err(); err != nil {
@@ -796,16 +797,16 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "CrossVerify Human Sign-Off\n")
-	fmt.Fprintf(stdout, "  Audit ID:         %s\n", preview.AuditID)
-	fmt.Fprintf(stdout, "  Workspace:        %s\n", preview.WorkspacePath)
-	fmt.Fprintf(stdout, "  Original Verdict: %s\n", preview.LatestVerdict)
+	writeRedacted(stdout, "CrossVerify Human Sign-Off\n")
+	writeRedactedf(stdout, "  Audit ID:         %s\n", preview.AuditID)
+	writeRedactedf(stdout, "  Workspace:        %s\n", preview.WorkspacePath)
+	writeRedactedf(stdout, "  Original Verdict: %s\n", preview.LatestVerdict)
 	if len(preview.OpenFindingIDs) > 0 {
-		fmt.Fprintf(stdout, "  Open Findings:    %s\n", strings.Join(preview.OpenFindingIDs, ", "))
+		writeRedactedf(stdout, "  Open Findings:    %s\n", strings.Join(preview.OpenFindingIDs, ", "))
 	} else {
-		fmt.Fprintf(stdout, "  Open Findings:    (none)\n")
+		writeRedacted(stdout, "  Open Findings:    (none)\n")
 	}
-	fmt.Fprintf(stdout, "  Reason:           %s\n", reasonText)
+	writeRedactedf(stdout, "  Reason:           %s\n", reasonText)
 
 	br := bufio.NewReader(stdin)
 	line, readErr := readPromptLineCtx(ctx, `Type "APPROVE" to sign off and unlock git commit/push for the current workspace state: `, br, stdin, stdout)
@@ -818,7 +819,7 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return promptCancelExitCode(readErr)
 	}
 	if strings.TrimSpace(line) != "APPROVE" {
-		fmt.Fprintln(stderr, "Approval cancelled (confirmation did not match \"APPROVE\").")
+		writeRedactedErr(stderr, "Approval cancelled (confirmation did not match \"APPROVE\").\n")
 		return 1
 	}
 
@@ -847,7 +848,7 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		writeRedactedErrf(stderr, "approve error: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Approved audit %s at %s. Subsequent workspace edits will invalidate this approval.\n",
+	writeRedactedf(stdout, "Approved audit %s at %s. Subsequent workspace edits will invalidate this approval.\n",
 		updated.AuditID, approvedAt.Format(time.RFC3339))
 	return 0
 }
@@ -914,7 +915,7 @@ func readPromptLineCtx(ctx context.Context, prompt string, br *bufio.Reader, std
 		br = bufio.NewReader(stdin)
 	}
 	if prompt != "" && out != nil {
-		fmt.Fprint(out, prompt)
+		writeRedacted(out, prompt)
 	}
 	type readRes struct {
 		line string
@@ -1038,7 +1039,7 @@ func runOverrideInit(ctx context.Context, args []string, stdin io.Reader, stdout
 		return 2
 	}
 	if !isInteractiveTerminal(stdin) {
-		fmt.Fprintln(stderr, "override init error: crossverify override init must be run interactively by a human in a terminal (TTY required)")
+		writeRedactedErr(stderr, "override init error: crossverify override init must be run interactively by a human in a terminal (TTY required)\n")
 		return 1
 	}
 	if !*rotate {
@@ -1071,14 +1072,14 @@ func runOverrideInit(ctx context.Context, args []string, stdin io.Reader, stdout
 			return writePromptReadError(stderr, "override init error", "failed reading confirmation passphrase", err)
 		}
 		if newPass != confirmPass {
-			fmt.Fprintln(stderr, "override init error: passphrases do not match")
+			writeRedactedErr(stderr, "override init error: passphrases do not match\n")
 			return 1
 		}
 		if err := session.RotateHumanOverrideAuth(authPath, oldPass, newPass, now); err != nil {
 			writeRedactedErrf(stderr, "override init error: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Rotated human override passphrase at %s.\n", authPath)
+		writeRedactedf(stdout, "Rotated human override passphrase at %s.\n", authPath)
 		return 0
 	}
 
@@ -1091,14 +1092,14 @@ func runOverrideInit(ctx context.Context, args []string, stdin io.Reader, stdout
 		return writePromptReadError(stderr, "override init error", "failed reading confirmation passphrase", err)
 	}
 	if pass != confirmPass {
-		fmt.Fprintln(stderr, "override init error: passphrases do not match")
+		writeRedactedErr(stderr, "override init error: passphrases do not match\n")
 		return 1
 	}
 	if err := session.InitHumanOverrideAuth(authPath, pass, now); err != nil {
 		writeRedactedErrf(stderr, "override init error: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Initialized human override auth at %s.\n", authPath)
+	writeRedactedf(stdout, "Initialized human override auth at %s.\n", authPath)
 	return 0
 }
 
@@ -1114,11 +1115,11 @@ func runOverrideRevoke(ctx context.Context, args []string, stdin io.Reader, stdo
 	}
 	overrideID := strings.TrimSpace(*id)
 	if overrideID == "" {
-		fmt.Fprintln(stderr, "override revoke error: --id is required")
+		writeRedactedErr(stderr, "override revoke error: --id is required\n")
 		return 2
 	}
 	if !isInteractiveTerminal(stdin) {
-		fmt.Fprintln(stderr, "override revoke error: crossverify override revoke must be run interactively by a human in a terminal (TTY required)")
+		writeRedactedErr(stderr, "override revoke error: crossverify override revoke must be run interactively by a human in a terminal (TTY required)\n")
 		return 1
 	}
 	if err := ctx.Err(); err != nil {
@@ -1151,7 +1152,7 @@ func runOverrideRevoke(ctx context.Context, args []string, stdin io.Reader, stdo
 		writeRedactedErrf(stderr, "override revoke error: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Revoked override %s.\n", overrideID)
+	writeRedactedf(stdout, "Revoked override %s.\n", overrideID)
 	return 0
 }
 
@@ -1210,7 +1211,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	}
 	reasonText := strings.TrimSpace(*reason)
 	if reasonText == "" {
-		fmt.Fprintln(stderr, "override error: non-empty --reason is required")
+		writeRedactedErr(stderr, "override error: non-empty --reason is required\n")
 		return 2
 	}
 	if *ttl <= 0 || *ttl > session.MaxOverrideTTL {
@@ -1218,15 +1219,15 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		return 2
 	}
 	if act == "commit" && len(refs) > 0 {
-		fmt.Fprintln(stderr, "override error: --ref is only valid with --action push or merge")
+		writeRedactedErr(stderr, "override error: --ref is only valid with --action push or merge\n")
 		return 2
 	}
 	if act != "push" && len(remoteRefs) > 0 {
-		fmt.Fprintln(stderr, "override error: --remote-ref is only valid with --action push")
+		writeRedactedErr(stderr, "override error: --remote-ref is only valid with --action push\n")
 		return 2
 	}
 	if act == "merge" && len(refs) == 0 {
-		fmt.Fprintln(stderr, "override error: --ref <source_ref> is required with --action merge")
+		writeRedactedErr(stderr, "override error: --ref <source_ref> is required with --action merge\n")
 		return 2
 	}
 	if act == "push" && len(remoteRefs) > 0 {
@@ -1248,7 +1249,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		}
 	}
 	if !isInteractiveTerminal(stdin) {
-		fmt.Fprintln(stderr, "override error: crossverify override must be run interactively by a human in a terminal (TTY required)")
+		writeRedactedErr(stderr, "override error: crossverify override must be run interactively by a human in a terminal (TTY required)\n")
 		return 1
 	}
 	if err := ctx.Err(); err != nil {
@@ -1312,7 +1313,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		for idx, r := range targetRefs {
 			refArg := strings.TrimSpace(r)
 			if refArg == "" {
-				fmt.Fprintln(stderr, "override error: empty --ref value")
+				writeRedactedErr(stderr, "override error: empty --ref value\n")
 				return 1
 			}
 			var symRef string
@@ -1378,7 +1379,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		for _, r := range refs {
 			refArg := strings.TrimSpace(r)
 			if refArg == "" {
-				fmt.Fprintln(stderr, "override error: empty --ref value")
+				writeRedactedErr(stderr, "override error: empty --ref value\n")
 				return 1
 			}
 			cOut, _, cCode, cErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "rev-parse", "--verify", "--quiet", refArg+"^{commit}")
@@ -1408,14 +1409,14 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		}
 	}
 
-	fmt.Fprintf(stdout, "CrossVerify Human Override\n")
-	fmt.Fprintf(stdout, "  Action:    %s\n", act)
-	fmt.Fprintf(stdout, "  Workspace: %s\n", normRepo)
-	fmt.Fprintf(stdout, "  GitDir:    %s\n", normGitDir)
-	fmt.Fprintf(stdout, "  TTL:       %s\n", *ttl)
-	fmt.Fprintf(stdout, "  Reason:    %s\n", reasonText)
+	writeRedacted(stdout, "CrossVerify Human Override\n")
+	writeRedactedf(stdout, "  Action:    %s\n", act)
+	writeRedactedf(stdout, "  Workspace: %s\n", normRepo)
+	writeRedactedf(stdout, "  GitDir:    %s\n", normGitDir)
+	writeRedactedf(stdout, "  TTL:       %s\n", *ttl)
+	writeRedactedf(stdout, "  Reason:    %s\n", reasonText)
 	if targetBranch != "" {
-		fmt.Fprintf(stdout, "  Target:    %s\n", targetBranch)
+		writeRedactedf(stdout, "  Target:    %s\n", targetBranch)
 	}
 	for _, snap := range authRefs {
 		label := snap.Ref
@@ -1423,9 +1424,9 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 			label = "(detached)"
 		}
 		if snap.RemoteRef != "" {
-			fmt.Fprintf(stdout, "  Ref:       %s -> %s (%s, tree %s)\n", label, snap.RemoteRef, snap.CommitSHA, snap.TreeSHA)
+			writeRedactedf(stdout, "  Ref:       %s -> %s (%s, tree %s)\n", label, snap.RemoteRef, snap.CommitSHA, snap.TreeSHA)
 		} else {
-			fmt.Fprintf(stdout, "  Ref:       %s -> %s (tree %s)\n", label, snap.CommitSHA, snap.TreeSHA)
+			writeRedactedf(stdout, "  Ref:       %s -> %s (tree %s)\n", label, snap.CommitSHA, snap.TreeSHA)
 		}
 	}
 
@@ -1434,7 +1435,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		return writePromptReadError(stderr, "override error", "failed reading confirmation", err)
 	}
 	if strings.TrimSpace(confirm) != "OVERRIDE" {
-		fmt.Fprintln(stderr, `Override cancelled (confirmation did not match "OVERRIDE").`)
+		writeRedactedErr(stderr, "Override cancelled (confirmation did not match \"OVERRIDE\").\n")
 		return 1
 	}
 
@@ -1462,7 +1463,8 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		writeRedactedErrf(stderr, "override error: %v\n", err)
 		return 1
 	}
+	// Intentional human token issuance output — must NOT be redacted.
 	fmt.Fprintf(stdout, "\nCROSSVERIFY_OVERRIDE_TOKEN=%s\n", rawToken)
-	fmt.Fprintf(stdout, "Override ID: %s (expires %s)\n", rec.OverrideID, rec.ExpiresAt.Format(time.RFC3339))
+	writeRedactedf(stdout, "Override ID: %s (expires %s)\n", rec.OverrideID, rec.ExpiresAt.Format(time.RFC3339))
 	return 0
 }

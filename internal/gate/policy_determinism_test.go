@@ -1864,3 +1864,298 @@ func TestOverlappingConflictGroupsDeterministicMergeAndBlocking(t *testing.T) {
 		t.Fatalf("expected omitted overlapping F-001#conflict-1 to retain HIGH severity, got %+v", omittedA)
 	}
 }
+
+func TestReusedConflictIDWithRelocatedOrMatchingSingleton(t *testing.T) {
+	facts := &memPathFactsView{
+		resolved: map[bool]map[string]struct {
+			rel     string
+			missing bool
+			ok      bool
+		}{
+			false: {
+				"a.go": {rel: "a.go", missing: false, ok: true},
+				"b.go": {rel: "b.go", missing: false, ok: true},
+				"c.go": {rel: "c.go", missing: false, ok: true},
+				"d.go": {rel: "d.go", missing: false, ok: true},
+			},
+			true: {
+				"a.go": {rel: "a.go", missing: false, ok: true},
+				"b.go": {rel: "b.go", missing: false, ok: true},
+				"c.go": {rel: "c.go", missing: false, ok: true},
+				"d.go": {rel: "d.go", missing: false, ok: true},
+			},
+		},
+	}
+	eng := NewDecisionEngine()
+	baseEvs := []types.FileEvidence{
+		{Path: "a.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-a"},
+		{Path: "b.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-b"},
+		{Path: "c.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-c"},
+		{Path: "d.go", StartLine: 1, EndLine: 50, Source: "read_file", ContentSHA256: "sha-d"},
+	}
+	optA := types.OptionAssessment{OptionID: "optA", Feasibility: "RISKY", CodebaseEvidence: []string{"a.go:5"}}
+	optB := types.OptionAssessment{OptionID: "optB", Feasibility: "VIABLE", CodebaseEvidence: []string{"b.go:5"}}
+	optC := types.OptionAssessment{OptionID: "optC", Feasibility: "VIABLE", CodebaseEvidence: []string{"c.go:5"}}
+
+	prior := []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusOpen, OptionID: "optA", Location: "a.go:10", Summary: "prior parent bug"},
+		{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusOpen, OptionID: "optB", Location: "b.go:20", Summary: "prior child bug"},
+	}
+
+	makeOptIn := func(round int, pr []types.Finding, rec string, fs []types.Finding) EvalInput {
+		return EvalInput{
+			AuditType:          types.AuditOptionSelection,
+			WorkspaceRoot:      "/virtual/repo",
+			SubstantiveRound:   round,
+			MaxRounds:          5,
+			SubmittedOptionIDs: []string{"optA", "optB", "optC"},
+			InspectedEvidence:  baseEvs,
+			PriorFindings:      pr,
+			Result: &types.RoundResult{
+				Verdict: types.VerdictPass,
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: rec,
+					Options:           []types.OptionAssessment{optA, optB, optC},
+				},
+				Findings: fs,
+			},
+		}
+	}
+
+	// 1. Relocated singleton under reused prior child ID (F-001#conflict-1):
+	// Parent F-001 conflict reuses F-001#conflict-1 at (b.go:20, optB) while a singleton
+	// F-001#conflict-1 claims HIGH OPEN at (c.go:30, optC). Neither claim may be dropped.
+	p0 := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusOpen, OptionID: "optA", Location: "a.go:10", Summary: "parent A"}
+	p1 := types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusOpen, OptionID: "optB", Location: "b.go:20", Summary: "parent B"}
+	relocSingleton := types.Finding{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "optC", Location: "c.go:30", Summary: "distinct high bug on optC"}
+
+	relocPerms := [][]types.Finding{
+		{p0, p1, relocSingleton},
+		{p1, p0, relocSingleton},
+		{relocSingleton, p0, p1},
+		{relocSingleton, p1, p0},
+		{p0, relocSingleton, p1},
+		{p1, relocSingleton, p0},
+	}
+
+	var baselineOut EvalOutput
+	var baselineRestored []types.Finding
+	var baselineNotes []string
+	for idx, perm := range relocPerms {
+		out := eng.Evaluate(makeOptIn(2, prior, "optC", perm), facts)
+		if out.Result.Verdict != types.VerdictFail {
+			t.Fatalf("reloc perm %d: expected Gate FAIL, got %q notes=%v", idx, out.Result.Verdict, out.GateNotes)
+		}
+		if len(out.Result.Findings) != 3 {
+			t.Fatalf("reloc perm %d: expected 3 persisted findings (F-001, F-001#conflict-1, F-001#conflict-1#conflict-1), got %+v", idx, out.Result.Findings)
+		}
+		byID := map[string]types.Finding{}
+		for _, f := range out.Result.Findings {
+			byID[f.ID] = f
+		}
+		if f, ok := byID["F-001"]; !ok || f.Location != "a.go:10" || f.OptionID != "optA" || f.Severity != types.SeverityLow || !IsUnresolvedFindingStatus(f.Status) {
+			t.Fatalf("reloc perm %d: unexpected F-001: %+v", idx, out.Result.Findings)
+		}
+		if f, ok := byID["F-001#conflict-1"]; !ok || f.Location != "b.go:20" || f.OptionID != "optB" || f.Severity != types.SeverityLow || !IsUnresolvedFindingStatus(f.Status) {
+			t.Fatalf("reloc perm %d: F-001#conflict-1 lost prior binding (b.go:20, optB): %+v", idx, out.Result.Findings)
+		}
+		if f, ok := byID["F-001#conflict-1#conflict-1"]; !ok || f.Location != "c.go:30" || f.OptionID != "optC" || f.Severity != types.SeverityHigh || !IsUnresolvedFindingStatus(f.Status) ||
+			!strings.Contains(f.Summary, "F-001#conflict-1") {
+			t.Fatalf("reloc perm %d: missing or corrupted relocated singleton claim F-001#conflict-1#conflict-1 at (c.go:30, optC): %+v", idx, out.Result.Findings)
+		}
+		if !strings.Contains(strings.Join(out.GateNotes, "\n"), "blocking HIGH finding F-001#conflict-1#conflict-1") {
+			t.Fatalf("reloc perm %d: expected blocking HIGH note for F-001#conflict-1#conflict-1 on optC, got notes=%v", idx, out.GateNotes)
+		}
+
+		restored, notes := RestoreUnresolvedPriorFindings(perm, prior)
+		if len(restored) != 3 {
+			t.Fatalf("reloc perm %d: RestoreUnresolvedPriorFindings expected 3 findings, got %+v", idx, restored)
+		}
+		restoredByID := map[string]types.Finding{}
+		for _, f := range restored {
+			restoredByID[f.ID] = f
+		}
+		if f, ok := restoredByID["F-001#conflict-1"]; !ok || f.Location != "b.go:20" || f.OptionID != "optB" {
+			t.Fatalf("reloc perm %d: RestoreUnresolvedPriorFindings lost (b.go:20, optB): %+v", idx, restored)
+		}
+		if f, ok := restoredByID["F-001#conflict-1#conflict-1"]; !ok || f.Location != "c.go:30" || f.OptionID != "optC" || f.Severity != types.SeverityHigh || !IsUnresolvedFindingStatus(f.Status) {
+			t.Fatalf("reloc perm %d: RestoreUnresolvedPriorFindings dropped relocated singleton (c.go:30, optC): %+v", idx, restored)
+		}
+
+		if idx == 0 {
+			baselineOut = out
+			baselineRestored = restored
+			baselineNotes = notes
+		} else {
+			if !reflect.DeepEqual(out, baselineOut) {
+				t.Fatalf("reloc perm %d: Evaluate output diverged:\nperm: %+v\nbase: %+v", idx, out, baselineOut)
+			}
+			if !reflect.DeepEqual(restored, baselineRestored) || !reflect.DeepEqual(notes, baselineNotes) {
+				t.Fatalf("reloc perm %d: RestoreUnresolvedPriorFindings diverged:\nperm: %+v (%v)\nbase: %+v (%v)",
+					idx, restored, notes, baselineRestored, baselineNotes)
+			}
+		}
+	}
+
+	// Follow-up Round 3 recommending optC while closing only F-001 and F-001#conflict-1
+	// (without resolving F-001#conflict-1#conflict-1) MUST be BLOCKED by policy.go:1093!
+	outR3Blocked := eng.Evaluate(makeOptIn(3, baselineOut.Result.Findings, "optC", []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optA", Location: "a.go:10"},
+		{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optB", Location: "b.go:20"},
+	}), facts)
+	if outR3Blocked.Result.Verdict != types.VerdictFail || !strings.Contains(strings.Join(outR3Blocked.GateNotes, "\n"), "blocking HIGH finding F-001#conflict-1#conflict-1") {
+		t.Fatalf("Round 3 recommending optC without resolving F-001#conflict-1#conflict-1 must FAIL with policy blocker note, got verdict=%q notes=%v findings=%+v",
+			outR3Blocked.Result.Verdict, outR3Blocked.GateNotes, outR3Blocked.Result.Findings)
+	}
+
+	// Follow-up Round 4 resolving all three claims with grounded evidence -> PASS!
+	outR4Pass := eng.Evaluate(makeOptIn(4, outR3Blocked.Result.Findings, "optC", []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optA", Location: "a.go:10"},
+		{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optB", Location: "b.go:20"},
+		{ID: "F-001#conflict-1#conflict-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "optC", Location: "c.go:30"},
+	}), facts)
+	if outR4Pass.Result.Verdict != types.VerdictPass {
+		t.Fatalf("Round 4 resolving all three claims must PASS, got %q notes=%v", outR4Pass.Result.Verdict, outR4Pass.GateNotes)
+	}
+
+	// 2. Matching-binding singleton under reused prior child ID (same (b.go:20, optB) with HIGH severity):
+	// MUST merge into F-001#conflict-1 cleanly without spawning a duplicate F-001#conflict-1#conflict-1!
+	matchSingleton := types.Finding{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "optB", Location: "b.go:20", Summary: "same binding raised HIGH"}
+	matchPerms := [][]types.Finding{
+		{p0, p1, matchSingleton},
+		{matchSingleton, p1, p0},
+	}
+	outMatchA := eng.Evaluate(makeOptIn(2, prior, "optB", matchPerms[0]), facts)
+	outMatchB := eng.Evaluate(makeOptIn(2, prior, "optB", matchPerms[1]), facts)
+	if !reflect.DeepEqual(outMatchA, outMatchB) {
+		t.Fatalf("matching-binding singleton diverged across permutations:\nA: %+v\nB: %+v", outMatchA, outMatchB)
+	}
+	if len(outMatchA.Result.Findings) != 2 {
+		t.Fatalf("matching-binding singleton must merge into F-001#conflict-1 without spawning duplicate ID, got %+v", outMatchA.Result.Findings)
+	}
+	if outMatchA.Result.Findings[1].ID != "F-001#conflict-1" || outMatchA.Result.Findings[1].Severity != types.SeverityHigh ||
+		outMatchA.Result.Findings[1].Location != "b.go:20" || outMatchA.Result.Findings[1].OptionID != "optB" ||
+		!IsUnresolvedFindingStatus(outMatchA.Result.Findings[1].Status) {
+		t.Fatalf("matching-binding singleton did not merge HIGH severity cleanly: %+v", outMatchA.Result.Findings)
+	}
+	resMatchA, notesMatchA := RestoreUnresolvedPriorFindings(matchPerms[0], prior)
+	resMatchB, notesMatchB := RestoreUnresolvedPriorFindings(matchPerms[1], prior)
+	if !reflect.DeepEqual(resMatchA, resMatchB) || !reflect.DeepEqual(notesMatchA, notesMatchB) || len(resMatchA) != 2 ||
+		resMatchA[1].ID != "F-001#conflict-1" || resMatchA[1].Severity != types.SeverityHigh {
+		t.Fatalf("RestoreUnresolvedPriorFindings matching-binding singleton mismatch: A=%+v B=%+v", resMatchA, resMatchB)
+	}
+
+	// 3. Relocated singleton with closed status (StatusFixed) must still materialize with unresolved StatusOpen,
+	// and collision avoidance must skip an already-occupied F-001#conflict-1#conflict-1!
+	closedReloc := types.Finding{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusFixed, OptionID: "optC", Location: "c.go:30", Summary: "closed on wrong loc"}
+	occupant := types.Finding{ID: "F-001#conflict-1#conflict-1", Stage: 3, Severity: types.SeverityMedium, Status: types.StatusOpen, OptionID: "optA", Location: "d.go:40", Summary: "already occupied"}
+	outColA := eng.Evaluate(makeOptIn(2, prior, "optC", []types.Finding{p0, p1, closedReloc, occupant}), facts)
+	outColB := eng.Evaluate(makeOptIn(2, prior, "optC", []types.Finding{occupant, closedReloc, p1, p0}), facts)
+	if !reflect.DeepEqual(outColA, outColB) {
+		t.Fatalf("collision avoidance on relocated singleton diverged:\nA: %+v\nB: %+v", outColA, outColB)
+	}
+	colByID := map[string]types.Finding{}
+	for _, f := range outColA.Result.Findings {
+		colByID[f.ID] = f
+	}
+	if len(outColA.Result.Findings) != 4 {
+		t.Fatalf("expected 4 distinct findings with collision avoidance, got %+v", outColA.Result.Findings)
+	}
+	if f, ok := colByID["F-001#conflict-1#conflict-2"]; !ok || f.Location != "c.go:30" || f.OptionID != "optC" ||
+		f.Severity != types.SeverityHigh || !IsUnresolvedFindingStatus(f.Status) {
+		t.Fatalf("expected unresolved F-001#conflict-1#conflict-2 at (c.go:30, optC), got %+v", outColA.Result.Findings)
+	}
+
+	// 4. Prior conflict on F-001 where cur submits only a relocated singleton F-001 at (c.go:30, optC):
+	// must NOT duplicate the relocated claim or corrupt F-001's preserved (a.go:10, optA) claim.
+	priorConflict := []types.Finding{p0, p1}
+	singleCurReloc := []types.Finding{
+		{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "optC", Location: "c.go:30", Summary: "a relocated single F-001"},
+	}
+	restoredSingle, _ := RestoreUnresolvedPriorFindings(singleCurReloc, priorConflict)
+	if len(restoredSingle) != 3 {
+		t.Fatalf("expected exactly 3 claims (F-001, F-001#conflict-1, F-001#conflict-2), got %+v", restoredSingle)
+	}
+	singleByID := map[string]types.Finding{}
+	for _, f := range restoredSingle {
+		singleByID[f.ID] = f
+	}
+	if f := singleByID["F-001"]; f.Location != "a.go:10" || f.OptionID != "optA" || f.Summary != "parent A" {
+		t.Fatalf("F-001 corrupted by relocated singleton: %+v", restoredSingle)
+	}
+	if f := singleByID["F-001#conflict-1"]; f.Location != "b.go:20" || f.OptionID != "optB" {
+		t.Fatalf("F-001#conflict-1 corrupted: %+v", restoredSingle)
+	}
+	if f := singleByID["F-001#conflict-2"]; f.Location != "c.go:30" || f.OptionID != "optC" || f.Severity != types.SeverityHigh {
+		t.Fatalf("expected relocated F-001#conflict-2 at (c.go:30, optC), got %+v", restoredSingle)
+	}
+
+	// 5. Prior ledger already contains F-001#conflict-1#conflict-1 at (c.go:30, optC):
+	// relocating singleton F-001#conflict-1 to (c.go:30, optC) reuses F-001#conflict-1#conflict-1 cleanly,
+	// and a concurrent singleton F-001#conflict-1#conflict-1 at (d.go:40, optD) chains to #conflict-1#conflict-1#conflict-1.
+	priorChain := append(append([]types.Finding(nil), prior...),
+		types.Finding{ID: "F-001#conflict-1#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusOpen, OptionID: "optC", Location: "c.go:30", Summary: "prior grandchild"},
+	)
+	grandchildReloc := types.Finding{ID: "F-001#conflict-1#conflict-1", Stage: 3, Severity: types.SeverityMedium, Status: types.StatusOpen, OptionID: "optA", Location: "d.go:40", Summary: "grandchild relocated"}
+	chainA, chainNotesA := RestoreUnresolvedPriorFindings([]types.Finding{p0, p1, relocSingleton, grandchildReloc}, priorChain)
+	chainB, chainNotesB := RestoreUnresolvedPriorFindings([]types.Finding{grandchildReloc, relocSingleton, p1, p0}, priorChain)
+	if !reflect.DeepEqual(chainA, chainB) || !reflect.DeepEqual(chainNotesA, chainNotesB) {
+		t.Fatalf("chained prior reuse/relocation diverged across permutations:\nA: %+v\nB: %+v", chainA, chainB)
+	}
+	if len(chainA) != 4 {
+		t.Fatalf("expected 4 distinct chained claims, got %+v", chainA)
+	}
+	chainByID := map[string]types.Finding{}
+	for _, f := range chainA {
+		chainByID[f.ID] = f
+	}
+	if f := chainByID["F-001#conflict-1#conflict-1"]; f.Location != "c.go:30" || f.OptionID != "optC" || f.Severity != types.SeverityHigh {
+		t.Fatalf("expected reused F-001#conflict-1#conflict-1 upgraded to HIGH at (c.go:30, optC), got %+v", chainA)
+	}
+	if f := chainByID["F-001#conflict-1#conflict-1#conflict-1"]; f.Location != "d.go:40" || f.OptionID != "optA" || f.Severity != types.SeverityMedium {
+		t.Fatalf("expected chained F-001#conflict-1#conflict-1#conflict-1 at (d.go:40, optA), got %+v", chainA)
+	}
+
+	// 6. Code delivery audit also retains relocated singleton claim and blocks omitting it in Round 3.
+	codeInR2 := EvalInput{
+		AuditType:         types.AuditCodeDelivery,
+		WorkspaceRoot:     "/virtual/repo",
+		SubstantiveRound:  2,
+		MaxRounds:         5,
+		InspectedEvidence: baseEvs,
+		PriorFindings:     prior,
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0, Output: "ok"},
+		},
+		Result: &types.RoundResult{
+			Verdict:  types.VerdictPass,
+			Findings: []types.Finding{p0, p1, relocSingleton},
+		},
+	}
+	codeOutR2 := eng.Evaluate(codeInR2, facts)
+	if codeOutR2.Result.Verdict != types.VerdictFail || len(codeOutR2.Result.Findings) != 3 {
+		t.Fatalf("code_delivery Round 2 expected FAIL with 3 findings, got verdict=%q findings=%+v", codeOutR2.Result.Verdict, codeOutR2.Result.Findings)
+	}
+	codeOutR3 := eng.Evaluate(EvalInput{
+		AuditType:         types.AuditCodeDelivery,
+		WorkspaceRoot:     "/virtual/repo",
+		SubstantiveRound:  3,
+		MaxRounds:         5,
+		InspectedEvidence: baseEvs,
+		PriorFindings:     codeOutR2.Result.Findings,
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0, Output: "ok"},
+		},
+		Result: &types.RoundResult{
+			Verdict: types.VerdictPass,
+			Findings: []types.Finding{
+				{ID: "F-001", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optA", Location: "a.go:10"},
+				{ID: "F-001#conflict-1", Stage: 3, Severity: types.SeverityLow, Status: types.StatusFixed, OptionID: "optB", Location: "b.go:20"},
+			},
+		},
+	}, facts)
+	if codeOutR3.Result.Verdict != types.VerdictFail || !codeOutR3.NeedsRule1Retry {
+		t.Fatalf("code_delivery Round 3 omitting F-001#conflict-1#conflict-1 must FAIL with Rule 1 retry, got verdict=%q retry=%v notes=%v",
+			codeOutR3.Result.Verdict, codeOutR3.NeedsRule1Retry, codeOutR3.GateNotes)
+	}
+}

@@ -451,6 +451,27 @@ func mergeConflictContributions(id string, contribs []types.Finding, priorEntry 
 	return merged
 }
 
+func allocNextConflictClaimID(baseID string, nextSuffix *int, usedIDs map[string]bool) string {
+	for {
+		cand := fmt.Sprintf("%s#conflict-%d", baseID, *nextSuffix)
+		*nextSuffix++
+		if !usedIDs[cand] {
+			usedIDs[cand] = true
+			return cand
+		}
+	}
+}
+
+func preservedClaimKeyForPinnedID(id string, priorCanon canonFindingsResult, conflictContribs map[string][]types.Finding) (findingClaimKey, bool) {
+	if pIdx, pHas := priorCanon.byID[id]; pHas {
+		return makeFindingClaimKey(priorCanon.ordered[pIdx].finding), true
+	}
+	if existing := conflictContribs[id]; len(existing) > 0 {
+		return makeFindingClaimKey(existing[0]), true
+	}
+	return findingClaimKey{}, false
+}
+
 // resolveConflictClaims materializes every distinct (Location, OptionID) claim from
 // conflicting duplicate non-empty Finding.ID groups across curCanon and priorCanon into
 // explicit persisted findings, anchoring primary findings to verified prior (Location, OptionID)
@@ -601,15 +622,7 @@ func resolveConflictClaims(curCanon, priorCanon canonFindingsResult) conflictRes
 			if assigned[i] {
 				continue
 			}
-			for {
-				cand := fmt.Sprintf("%s#conflict-%d", baseID, nextSuffix)
-				nextSuffix++
-				if !usedIDs[cand] {
-					usedIDs[cand] = true
-					extraClaims[i].ID = cand
-					break
-				}
-			}
+			extraClaims[i].ID = allocNextConflictClaimID(baseID, &nextSuffix, usedIDs)
 		}
 		for i := range extraClaims {
 			extraClaims[i].Summary = formatConflictClaimSummary(baseID, extraClaims[i])
@@ -627,15 +640,53 @@ func resolveConflictClaims(curCanon, priorCanon canonFindingsResult) conflictRes
 		}
 	}
 
+	// curCanon.ordered is sorted canonically by Finding.ID so any relocated singleton ID
+	// allocation below is independent of input slice permutation.
 	out := make([]types.Finding, 0, len(curCanon.ordered)+len(conflictPinnedByID))
 	for _, ce := range curCanon.ordered {
 		if ce.hadEmptyID {
 			out = append(out, ce.finding)
 			continue
 		}
-		if conflictPinnedByID[ce.finding.ID] {
+		id := ce.finding.ID
+		if conflictPinnedByID[id] {
 			if !ce.hadConflict {
-				conflictContribs[ce.finding.ID] = append(conflictContribs[ce.finding.ID], ce.finding)
+				ck := makeFindingClaimKey(ce.finding)
+				preservedKey, hasPreserved := preservedClaimKeyForPinnedID(id, priorCanon, conflictContribs)
+				if !hasPreserved || ck == preservedKey {
+					conflictContribs[id] = append(conflictContribs[id], ce.finding)
+				} else if !conflictBaseSet[id] {
+					// Singleton under a reused pinned ID at a distinct (Location, OptionID):
+					// materialize it as its own deterministic claim rather than forcing it back
+					// onto the pinned binding and dropping the new claim.
+					lk := priorClaimLookup{baseID: id, loc: ck.loc, opt: ck.opt}
+					newID := ""
+					if reusedID, ok := priorClaimIDs[lk]; ok && !reusedConsumed[reusedID] {
+						reusedConsumed[reusedID] = true
+						usedIDs[reusedID] = true
+						newID = reusedID
+					} else if ok && conflictPinnedByID[reusedID] {
+						if rKey, rHas := preservedClaimKeyForPinnedID(reusedID, priorCanon, conflictContribs); rHas && rKey == ck {
+							newID = reusedID
+						}
+					}
+					if newID == "" {
+						nextSuffix := 1
+						newID = allocNextConflictClaimID(id, &nextSuffix, usedIDs)
+					}
+					relocated := ce.finding
+					relocated.ID = newID
+					relocated.Location = ck.loc
+					relocated.OptionID = ck.opt
+					if !IsUnresolvedFindingStatus(relocated.Status) {
+						relocated.Status = types.StatusOpen
+					}
+					relocated.Summary = formatConflictClaimSummary(id, relocated)
+
+					conflictPinnedByID[newID] = true
+					inOutID[newID] = true
+					conflictContribs[newID] = append(conflictContribs[newID], relocated)
+				}
 			}
 			continue
 		}

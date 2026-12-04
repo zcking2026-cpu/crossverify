@@ -494,7 +494,7 @@ func (s *Store) WriteCancelMarker(auditID string) error {
 // WriteCancelMarkerForAttempt writes a cancel marker scoped to attemptID (when non-empty) so a
 // cancellation targeting Attempt A can never cancel a newer concurrent Attempt B (F-003).
 func (s *Store) WriteCancelMarkerForAttempt(auditID, attemptID string) error {
-	return s.withAuditLock(auditID, false, func() error {
+	return s.withAuditLock(auditID, true, func() error {
 		return s.writeCancelMarkerLocked(auditID, attemptID)
 	})
 }
@@ -506,30 +506,68 @@ func (s *Store) IsCancelRequested(auditID string) bool {
 // IsCancelRequestedForAttempt reports whether a cancel marker exists that applies to attemptID.
 // A marker scoped to a different attemptID returns false so Attempt B is immune to Attempt A's marker (F-003).
 func (s *Store) IsCancelRequestedForAttempt(auditID, attemptID string) bool {
-	if s == nil {
+	if s == nil || s.locks == nil {
 		return false
 	}
 	if err := validateID(auditID); err != nil {
 		return false
 	}
-	var requested bool
-	err := s.withReadLock(auditID, s.cancelPath(auditID), s.lockPath(auditID), "cancel marker", func() error {
-		requested = s.isCancelRequestedLocked(auditID, attemptID)
-		return nil
-	})
+	unlock := s.locks.Lock(auditID)
+	defer unlock()
+
+	if err := lstatNoSymlink(s.sessionPath(auditID), "session"); err != nil {
+		return false
+	}
+	if err := lstatNoSymlink(s.cancelPath(auditID), "cancel marker"); err != nil {
+		return false
+	}
+
+	fl, err := acquireFileLockReadOnly(s.lockPath(auditID))
 	if err != nil {
 		return false
 	}
-	return requested
+	if fl != nil {
+		defer func() {
+			_ = fl.Unlock()
+		}()
+	}
+
+	return s.isCancelRequestedLocked(auditID, attemptID)
 }
 
 func (s *Store) ClearCancelMarker(auditID string) error {
 	if s == nil || s.locks == nil {
 		return errors.New("session store is not initialized")
 	}
-	return s.withAuditTargetLock(auditID, s.cancelPath(auditID), "cancel marker", true, true, func() error {
-		return s.clearCancelMarkerLocked(auditID)
-	})
+	if err := validateID(auditID); err != nil {
+		return err
+	}
+	unlock := s.locks.Lock(auditID)
+	defer unlock()
+
+	if err := lstatNoSymlink(s.cancelPath(auditID), "cancel marker"); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := lstatNoSymlink(s.sessionPath(auditID), "session"); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// Remove stray marker-only .cancel without creating an orphan .lock file.
+			return s.clearCancelMarkerLocked(auditID)
+		}
+		return err
+	}
+
+	fl, err := acquireFileLock(s.lockPath(auditID))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = fl.Unlock()
+	}()
+
+	return s.clearCancelMarkerLocked(auditID)
 }
 
 func ComputeInlineRev(round int, prevText, newText string) types.InlineArtifactRev {

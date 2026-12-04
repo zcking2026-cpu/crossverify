@@ -96,11 +96,10 @@ const (
 const maxWrapperDepth = 6
 
 type pushRefSpec struct {
-	source               string
-	dest                 string
-	hasColon             bool
-	force                bool
-	requireCanonicalDest bool
+	source   string
+	dest     string
+	hasColon bool
+	force    bool
 }
 
 type pushTargetSpec struct {

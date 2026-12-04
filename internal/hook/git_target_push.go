@@ -181,54 +181,20 @@ func buildVerifiedPushSpec(res *ResolvedGitTarget, rawSrc, canonicalSrc, remoteR
 	}, nil
 }
 
-func requireCanonicalRemotePushDest(dst string) (string, error) {
+func requireCanonicalPushDest(dst string) (string, error) {
 	if dst == "" {
 		return "", fmt.Errorf("CrossVerify push gate: empty push destination refspec; failing closed.")
 	}
+	if strings.EqualFold(dst, "HEAD") {
+		return "", fmt.Errorf("CrossVerify push gate: destination ref 'HEAD' depends on remote symbolic HEAD or remote refs and cannot be verified statically; specify a canonical refs/... destination.")
+	}
 	if !strings.HasPrefix(dst, "refs/") {
-		return "", fmt.Errorf("CrossVerify push gate: non-canonical push destination %q in Git push configuration depends on remote refs and cannot be verified statically; failing closed.", dst)
+		return "", fmt.Errorf("CrossVerify push gate: non-canonical push destination %q depends on remote refs and cannot be verified statically; specify a canonical refs/... destination.", dst)
 	}
 	if !session.IsValidCanonicalGitRef(dst) {
 		return "", fmt.Errorf("CrossVerify push gate: invalid push destination ref %q; failing closed.", dst)
 	}
 	return dst, nil
-}
-
-func qualifyPushDestRef(canonicalSrc, dst string) (string, error) {
-	if dst == "" {
-		return "", fmt.Errorf("CrossVerify push gate: empty push destination refspec; failing closed.")
-	}
-	if strings.HasPrefix(dst, "refs/") {
-		if !session.IsValidCanonicalGitRef(dst) {
-			return "", fmt.Errorf("CrossVerify push gate: invalid push destination ref %q; failing closed.", dst)
-		}
-		return dst, nil
-	}
-	if strings.HasPrefix(dst, "heads/") || strings.HasPrefix(dst, "tags/") || strings.HasPrefix(dst, "remotes/") {
-		full := "refs/" + dst
-		if !session.IsValidCanonicalGitRef(full) {
-			return "", fmt.Errorf("CrossVerify push gate: invalid push destination ref %q; failing closed.", dst)
-		}
-		return full, nil
-	}
-	if strings.EqualFold(dst, "HEAD") {
-		return "", fmt.Errorf("CrossVerify push gate: destination ref 'HEAD' depends on remote symbolic HEAD and cannot be verified statically; failing closed.")
-	}
-	if strings.HasPrefix(canonicalSrc, "refs/heads/") {
-		full := "refs/heads/" + dst
-		if !session.IsValidCanonicalGitRef(full) {
-			return "", fmt.Errorf("CrossVerify push gate: invalid push destination ref %q; failing closed.", dst)
-		}
-		return full, nil
-	}
-	if strings.HasPrefix(canonicalSrc, "refs/tags/") {
-		full := "refs/tags/" + dst
-		if !session.IsValidCanonicalGitRef(full) {
-			return "", fmt.Errorf("CrossVerify push gate: invalid push destination ref %q; failing closed.", dst)
-		}
-		return full, nil
-	}
-	return "", fmt.Errorf("CrossVerify push gate: unqualified destination %q with non-symbolic source cannot be verified without remote refs; specify canonical refs/... destination.", dst)
 }
 
 func resolveCanonicalPushSource(res *ResolvedGitTarget, src string) (string, error) {
@@ -261,12 +227,6 @@ func resolveExplicitPushRefspec(
 	allowUpstreamFallback bool,
 	addSpec func(TargetRefSpec),
 ) error {
-	qualifyDst := qualifyPushDestRef
-	if ps.requireCanonicalDest {
-		qualifyDst = func(_ string, rawDst string) (string, error) {
-			return requireCanonicalRemotePushDest(rawDst)
-		}
-	}
 	src := ps.source
 	if src == "" {
 		return nil
@@ -320,7 +280,7 @@ func resolveExplicitPushRefspec(
 					}
 					captured := m[len(pref) : len(m)-len(suf)]
 					mappedRaw := strings.Replace(ps.dest, "*", captured, 1)
-					qdst, qerr := qualifyDst(m, mappedRaw)
+					qdst, qerr := requireCanonicalPushDest(mappedRaw)
 					if qerr != nil {
 						return qerr
 					}
@@ -329,7 +289,7 @@ func resolveExplicitPushRefspec(
 					if len(matches) > 1 {
 						return fmt.Errorf("CrossVerify push gate: wildcard source %q matched multiple refs for single destination %q; failing closed.", src, ps.dest)
 					}
-					qdst, qerr := qualifyDst(m, ps.dest)
+					qdst, qerr := requireCanonicalPushDest(ps.dest)
 					if qerr != nil {
 						return qerr
 					}
@@ -377,7 +337,7 @@ func resolveExplicitPushRefspec(
 			}
 		}
 	} else {
-		qdst, qerr := qualifyDst(canonicalSrc, ps.dest)
+		qdst, qerr := requireCanonicalPushDest(ps.dest)
 		if qerr != nil {
 			return qerr
 		}
@@ -480,7 +440,7 @@ func resolveMappedRemotePushDest(remote string, pushSpecs []string, canonicalSrc
 					matches = true
 					captured := canonicalSrc[len(pref) : len(canonicalSrc)-len(suf)]
 					mappedRaw := strings.Replace(dstPat, "*", captured, 1)
-					qdst, qerr := requireCanonicalRemotePushDest(mappedRaw)
+					qdst, qerr := requireCanonicalPushDest(mappedRaw)
 					if qerr != nil {
 						return "", false, qerr
 					}
@@ -490,7 +450,7 @@ func resolveMappedRemotePushDest(remote string, pushSpecs []string, canonicalSrc
 		} else if srcPat == canonicalSrc {
 			if hasColon {
 				matches = true
-				qdst, qerr := requireCanonicalRemotePushDest(dstPat)
+				qdst, qerr := requireCanonicalPushDest(dstPat)
 				if qerr != nil {
 					return "", false, qerr
 				}
@@ -767,11 +727,10 @@ func resolveConfiguredRemotePush(
 			return true, false
 		}
 		if err := resolveExplicitPushRefspec(res, pushRefSpec{
-			source:               src,
-			dest:                 dst,
-			hasColon:             hasColon,
-			force:                force,
-			requireCanonicalDest: hasColon,
+			source:   src,
+			dest:     dst,
+			hasColon: hasColon,
+			force:    force,
 		}, "", nil, qctx, cfgOpts, false, addSpec); err != nil {
 			res.ResolutionErr = err.Error()
 			return true, false
@@ -793,7 +752,7 @@ func parseBranchMergeDestRef(branch, rawMerge string) (string, string) {
 	if dst == "" {
 		return "", fmt.Sprintf("CrossVerify push gate: empty branch.%s.merge entry; failing closed.", branch)
 	}
-	canon, err := requireCanonicalRemotePushDest(dst)
+	canon, err := requireCanonicalPushDest(dst)
 	if err != nil {
 		return "", fmt.Sprintf("CrossVerify push gate: invalid or non-canonical upstream destination ref %q in branch.%s.merge; failing closed.", dst, branch)
 	}

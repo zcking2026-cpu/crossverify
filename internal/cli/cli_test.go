@@ -2797,3 +2797,386 @@ func TestRunWithOverrideAuthPathForTestRestoresHook(t *testing.T) {
 		t.Fatalf("overrideAuthPathHook was not restored after RunWithOverrideAuthPathForTest: got (%q, %v), want %q", gotAfter, err, sentinelPath)
 	}
 }
+
+func TestF001CLIRedactsHumanReadableOutputsAndPreservesIssuance(t *testing.T) {
+	const (
+		secretWS     = "1111111111111111111111111111111111111111111111111111111111111111"
+		secretCmd    = "2222222222222222222222222222222222222222222222222222222222222222"
+		secretCfg    = "3333333333333333333333333333333333333333333333333333333333333333"
+		secretReason = "4444444444444444444444444444444444444444444444444444444444444444"
+		secretEnv    = "5555555555555555555555555555555555555555555555555555555555555555"
+		secretWarn   = "6666666666666666666666666666666666666666666666666666666666666666"
+		secretErr    = "7777777777777777777777777777777777777777777777777777777777777777"
+		secretBranch = "8888888888888888" // kept compact so Windows .git/refs path stays below MAX_PATH
+		secretRepo   = "9999aaaabbbbcccc" // kept compact so Windows .git/objects path stays below MAX_PATH
+		secretFind   = "9999999999999999999999999999999999999999999999999999999999999999"
+		secretAuth   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	tokWS := "ovr_1111aaaa2222bbbb." + secretWS
+	tokCmd := "ovr_3333cccc4444dddd." + secretCmd
+	tokCfg := "ovr_5555eeee6666ffff." + secretCfg
+	tokReason := "ovr_7777000088881111." + secretReason
+	tokEnv := "ovr_99992222aaaa3333." + secretEnv
+	tokWarn := "ovr_bbbb4444cccc5555." + secretWarn
+	tokErr := "ovr_dddd6666eeee7777." + secretErr
+	tokBranch := "ovr_ffff8888." + secretBranch
+	tokRepo := "ovr_1212abcd." + secretRepo
+	tokFind := "ovr_1212343456567878." + secretFind
+	tokAuth := "ovr_9090abab1212cdcd." + secretAuth
+
+	assertNoLeaks := func(t *testing.T, label, outStr, errStr string, forbidden ...string) {
+		t.Helper()
+		combined := outStr + "\n" + errStr
+		for _, s := range forbidden {
+			if strings.Contains(combined, s) {
+				t.Fatalf("%s leaked sensitive material %q\nstdout:\n%s\nstderr:\n%s", label, s, outStr, errStr)
+			}
+		}
+	}
+
+	assertLineHasRedacted := func(t *testing.T, label, text, prefix string) {
+		t.Helper()
+		for _, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, prefix) {
+				if !strings.Contains(line, "ovr_[REDACTED]") {
+					t.Fatalf("%s expected line %q (%q) to contain ovr_[REDACTED]\nfull output:\n%s", label, prefix, line, text)
+				}
+				return
+			}
+		}
+		t.Fatalf("%s missing expected line %q\nfull output:\n%s", label, prefix, text)
+	}
+
+	t.Run("trust_add_redacts_workspace_command_names_and_config_path", func(t *testing.T) {
+		base := t.TempDir()
+		ws := filepath.Join(base, "ws_"+tokWS)
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatalf("mkdir ws: %v", err)
+		}
+		repoYAML := fmt.Sprintf("verify_commands:\n  \"cmd_%s\":\n    cmd: [\"go\", \"version\"]\n", tokCmd)
+		if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte(repoYAML), 0o600); err != nil {
+			t.Fatalf("write .crossverify.yaml: %v", err)
+		}
+		cfgPath := filepath.Join(base, "cfg_"+tokCfg+".yaml")
+		t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", filepath.Join(base, "sessions"))
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"trust", "add", ws}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("trust add failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+		}
+		assertNoLeaks(t, "trust add", out.String(), errOut.String(),
+			tokWS, secretWS, tokCmd, secretCmd, tokCfg, secretCfg)
+		assertLineHasRedacted(t, "trust add", out.String(), "Trusted .crossverify.yaml for ")
+		assertLineHasRedacted(t, "trust add", out.String(), "  Commands: ")
+		assertLineHasRedacted(t, "trust add", out.String(), "  Saved to: ")
+		if !strings.Contains(out.String(), "  SHA-256:  ") {
+			t.Fatalf("trust add missing SHA-256 line:\n%s", out.String())
+		}
+	})
+
+	t.Run("approve_preview_redacts_workspace_and_reason_when_declined", func(t *testing.T) {
+		prevTTY := isInteractiveTerminalHook
+		isInteractiveTerminalHook = func(io.Reader) bool { return true }
+		t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+		sessDir := t.TempDir()
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+		repo := filepath.Join(t.TempDir(), "repo_"+tokWS)
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatalf("mkdir repo: %v", err)
+		}
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		const auditID = "aud_approve_preview_redact"
+		if err := store.Save(&persistence.Session{
+			AuditID:       auditID,
+			Status:        types.JobCompleted,
+			AuditType:     types.AuditCodeDelivery,
+			WorkspacePath: repo,
+			LatestVerdict: types.VerdictEscalate,
+			LatestSingle: &types.RoundResult{
+				Verdict: types.VerdictEscalate,
+				Findings: []types.Finding{
+					{ID: "F-101", Severity: types.SeverityHigh, Status: types.StatusOpen, Summary: "open"},
+				},
+			},
+			UpdatedAt: time.Now().UTC(),
+			Reviewers: map[string]*persistence.ReviewerState{},
+		}); err != nil {
+			t.Fatalf("store.Save: %v", err)
+		}
+
+		reasonArg := "accepting despite " + tokReason + " and CROSSVERIFY_OVERRIDE_TOKEN=" + tokEnv
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"approve", "--id", auditID, "--reason", reasonArg}, strings.NewReader("NO\n"), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected declined approve to return non-zero, got 0 (out=%q err=%q)", out.String(), errOut.String())
+		}
+		assertNoLeaks(t, "approve preview", out.String(), errOut.String(),
+			tokWS, secretWS, tokReason, secretReason, tokEnv, secretEnv)
+		if !strings.Contains(out.String(), "CrossVerify Human Sign-Off") {
+			t.Fatalf("approve preview missing header:\n%s", out.String())
+		}
+		assertLineHasRedacted(t, "approve preview", out.String(), "  Workspace:        ")
+		assertLineHasRedacted(t, "approve preview", out.String(), "  Reason:           ")
+		if !strings.Contains(out.String(), "CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED]") {
+			t.Fatalf("approve preview expected CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED] in Reason line:\n%s", out.String())
+		}
+		reloaded, lerr := store.Load(auditID)
+		if lerr != nil || reloaded.HumanApproval != nil {
+			t.Fatalf("declined approve must not write HumanApproval, got err=%v approval=%+v", lerr, reloaded.HumanApproval)
+		}
+	})
+
+	t.Run("override_preview_redacts_and_issuance_preserves_new_token", func(t *testing.T) {
+		clearOverrideInitEnv(t)
+		prevTTY := isInteractiveTerminalHook
+		isInteractiveTerminalHook = func(io.Reader) bool { return true }
+		t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+		sessDir := t.TempDir()
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+		authDir := filepath.Join(t.TempDir(), "auth_"+tokAuth)
+		if err := os.MkdirAll(authDir, 0o755); err != nil {
+			t.Fatalf("mkdir authDir: %v", err)
+		}
+		authPath := filepath.Join(authDir, "override_auth.json")
+		prevAuthHook := overrideAuthPathHook
+		overrideAuthPathHook = func() (string, error) { return authPath, nil }
+		t.Cleanup(func() { overrideAuthPathHook = prevAuthHook })
+
+		const pass = "override-redact-pass-1"
+		var initOut, initErr bytes.Buffer
+		if code := Run(context.Background(), []string{"override", "init"}, strings.NewReader(pass+"\n"+pass+"\n"), &initOut, &initErr); code != 0 {
+			t.Fatalf("override init failed: code=%d out=%q err=%q", code, initOut.String(), initErr.String())
+		}
+		assertNoLeaks(t, "override init", initOut.String(), initErr.String(), tokAuth, secretAuth)
+		assertLineHasRedacted(t, "override init", initOut.String(), "Initialized human override auth at ")
+
+		repo := filepath.Join(t.TempDir(), "r_"+tokRepo)
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatalf("mkdir repo: %v", err)
+		}
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			if gout, gerr := cmd.CombinedOutput(); gerr != nil {
+				t.Fatalf("git %v: %v\n%s", args, gerr, string(gout))
+			}
+		}
+		branchName := "feat_" + tokBranch
+		runGit("init", "-b", branchName)
+		runGit("config", "user.name", "T")
+		runGit("config", "user.email", "t@e.com")
+		if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc X() {}\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+		runGit("add", "app.go")
+		runGit("commit", "-m", "init")
+
+		reasonArg := "hotfix with " + tokReason + " and CROSSVERIFY_OVERRIDE_TOKEN=" + tokEnv
+
+		// 1. Declining confirmation on push preview: masks workspace/gitdir/reason/ref and NEVER prints a new token.
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{
+			"override", "--action", "push", "--reason", reasonArg, "--workspace", repo,
+			"--ref", branchName, "--remote-ref", "refs/heads/remote_" + tokBranch,
+		}, strings.NewReader(pass+"\nNO\n"), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected declined override to return non-zero, got 0 (out=%q err=%q)", out.String(), errOut.String())
+		}
+		assertNoLeaks(t, "override preview declined", out.String(), errOut.String(),
+			tokRepo, secretRepo, tokReason, secretReason, tokEnv, secretEnv, tokBranch, secretBranch)
+		if strings.Contains(out.String(), "CROSSVERIFY_OVERRIDE_TOKEN=ovr_") {
+			t.Fatalf("declined override must not issue token, got:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "CrossVerify Human Override") {
+			t.Fatalf("override preview missing header:\n%s", out.String())
+		}
+		assertLineHasRedacted(t, "override preview", out.String(), "  Workspace: ")
+		assertLineHasRedacted(t, "override preview", out.String(), "  GitDir:    ")
+		assertLineHasRedacted(t, "override preview", out.String(), "  Reason:    ")
+		assertLineHasRedacted(t, "override preview", out.String(), "  Ref:       ")
+		if !strings.Contains(out.String(), "CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED]") {
+			t.Fatalf("override preview expected CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED] in Reason line:\n%s", out.String())
+		}
+
+		// 1b. Declining confirmation on merge preview also masks Target branch line.
+		out.Reset()
+		errOut.Reset()
+		code = Run(context.Background(), []string{
+			"override", "--action", "merge", "--reason", reasonArg, "--workspace", repo, "--ref", branchName,
+		}, strings.NewReader(pass+"\nNO\n"), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected declined merge override to return non-zero, got 0")
+		}
+		assertNoLeaks(t, "override merge preview declined", out.String(), errOut.String(),
+			tokRepo, secretRepo, tokReason, secretReason, tokEnv, secretEnv, tokBranch, secretBranch)
+		assertLineHasRedacted(t, "override merge preview", out.String(), "  Target:    ")
+
+		// 2. Confirming with OVERRIDE: preview remains masked AND newly issued token is printed verbatim!
+		out.Reset()
+		errOut.Reset()
+		code = Run(context.Background(), []string{
+			"override", "--action", "push", "--reason", reasonArg, "--workspace", repo, "--ref", branchName,
+		}, strings.NewReader(pass+"\nOVERRIDE\n"), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("confirmed override failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		assertNoLeaks(t, "override confirmed", out.String(), errOut.String(),
+			tokRepo, secretRepo, tokReason, secretReason, tokEnv, secretEnv, tokBranch, secretBranch)
+		assertLineHasRedacted(t, "override confirmed preview", out.String(), "  Workspace: ")
+		assertLineHasRedacted(t, "override confirmed preview", out.String(), "  Reason:    ")
+		assertLineHasRedacted(t, "override confirmed preview", out.String(), "  Ref:       ")
+
+		var issuedTok string
+		for _, line := range strings.Split(out.String(), "\n") {
+			if strings.HasPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN=") {
+				issuedTok = strings.TrimSpace(strings.TrimPrefix(line, "CROSSVERIFY_OVERRIDE_TOKEN="))
+				break
+			}
+		}
+		if !strings.HasPrefix(issuedTok, "ovr_") || strings.Contains(issuedTok, "[REDACTED]") {
+			t.Fatalf("intentional override issuance must print unredacted token verbatim, got %q\nstdout:\n%s", issuedTok, out.String())
+		}
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		rec, err := store.VerifyHumanOverrideToken(issuedTok, authPath, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("VerifyHumanOverrideToken(issuedTok=%q) failed: %v", issuedTok, err)
+		}
+		if !strings.Contains(out.String(), "Override ID: "+rec.OverrideID+" ") {
+			t.Fatalf("expected Override ID %q line in stdout, got:\n%s", rec.OverrideID, out.String())
+		}
+
+		// 3. Rotate auth path also redacts authPath token.
+		out.Reset()
+		errOut.Reset()
+		const pass2 = "override-redact-pass-2"
+		if code := Run(context.Background(), []string{"override", "init", "--rotate"}, strings.NewReader(pass+"\n"+pass2+"\n"+pass2+"\n"), &out, &errOut); code != 0 {
+			t.Fatalf("override init --rotate failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		assertNoLeaks(t, "override init --rotate", out.String(), errOut.String(), tokAuth, secretAuth)
+		assertLineHasRedacted(t, "override init --rotate", out.String(), "Rotated human override passphrase at ")
+	})
+
+	t.Run("text_audit_output_redacts_warnings_errors_findings_and_preserves_json", func(t *testing.T) {
+		sessDir := t.TempDir()
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+		t.Setenv("CROSSVERIFY_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
+
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		const auditID = "aud_text_redact_status"
+		if err := store.Save(&persistence.Session{
+			AuditID:       auditID,
+			Status:        types.JobFailed,
+			AuditType:     types.AuditCodeDelivery,
+			WorkspacePath: t.TempDir(),
+			LatestVerdict: types.VerdictFail,
+			LatestSingle: &types.RoundResult{
+				Verdict: types.VerdictFail,
+				Summary: "summary mentioning " + tokReason,
+				Findings: []types.Finding{
+					{
+						ID:         "F-201",
+						Severity:   types.SeverityHigh,
+						Status:     types.StatusOpen,
+						Location:   "file_" + tokFind + ".go:12",
+						Summary:    "finding leaked " + tokFind,
+						MinimalFix: "fix without " + tokFind,
+					},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption:    "A",
+					Rationale:            "rationale " + tokReason,
+					SuggestedAlternative: "alt " + tokReason,
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Feasibility: "HIGH", Title: "title " + tokReason},
+					},
+				},
+			},
+			HumanApproval: &persistence.HumanApproval{
+				ApprovedAt:      time.Now().UTC(),
+				Reason:          "approved despite " + tokReason,
+				AcknowledgedIDs: []string{"F-201"},
+				ApprovedByTTY:   true,
+			},
+			Warnings:  []string{"untrusted config warning with " + tokWarn + " and CROSSVERIFY_OVERRIDE_TOKEN=" + tokEnv},
+			LastError: "worker failed with " + tokErr,
+			UpdatedAt: time.Now().UTC(),
+			Reviewers: map[string]*persistence.ReviewerState{},
+		}); err != nil {
+			t.Fatalf("store.Save: %v", err)
+		}
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"status", "--id", auditID}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("status failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		assertNoLeaks(t, "status text output", out.String(), errOut.String(),
+			tokReason, secretReason, tokFind, secretFind, tokWarn, secretWarn, tokEnv, secretEnv, tokErr, secretErr)
+		assertLineHasRedacted(t, "status text output", out.String(), "Human Approval: ")
+		assertLineHasRedacted(t, "status text output", out.String(), "Summary: ")
+		assertLineHasRedacted(t, "status text output", out.String(), "Recommended Option: ")
+		assertLineHasRedacted(t, "status text output", out.String(), "  - Option A ")
+		assertLineHasRedacted(t, "status text output", out.String(), "Suggested Alternative: ")
+		assertLineHasRedacted(t, "status text output", out.String(), "  - F-201 ")
+		assertLineHasRedacted(t, "status text output", out.String(), "      minimal_fix: ")
+		assertLineHasRedacted(t, "status text output", out.String(), "Warning: ")
+		assertLineHasRedacted(t, "status text output", out.String(), "Error: ")
+		if !strings.Contains(out.String(), "CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED]") {
+			t.Fatalf("status text output expected CROSSVERIFY_OVERRIDE_TOKEN=[REDACTED] in Warning:\n%s", out.String())
+		}
+
+		// Also verify direct printAuditResult text coverage for MultiModelReport and NextAction,
+		// AND verify --json structured output preserves fields verbatim!
+		var directOut bytes.Buffer
+		printAuditResult(&directOut, &transport.AuditResponse{
+			AuditID:   auditID,
+			AuditType: types.AuditCodeDelivery,
+			Status:    types.JobFailed,
+			Verdict:   types.VerdictFail,
+			MultiModelReport: &types.SynthesizedReport{
+				PerModelVerdicts: map[string]types.Verdict{"m_" + tokCmd: types.VerdictFail},
+				DirectDisagreements: []types.Disagreement{
+					{Area: "area_" + tokWarn, Note: "note_" + tokErr},
+				},
+			},
+			Warnings:   []string{"warn_" + tokWarn},
+			NextAction: "next_" + tokReason,
+			Error:      "err_" + tokErr,
+		}, false)
+		assertNoLeaks(t, "printAuditResult text", directOut.String(), "",
+			tokCmd, secretCmd, tokWarn, secretWarn, tokErr, secretErr, tokReason, secretReason)
+		assertLineHasRedacted(t, "printAuditResult text", directOut.String(), "Multi-model verdicts: ")
+		assertLineHasRedacted(t, "printAuditResult text", directOut.String(), "  - Disagreement [")
+		assertLineHasRedacted(t, "printAuditResult text", directOut.String(), "Warning: ")
+		assertLineHasRedacted(t, "printAuditResult text", directOut.String(), "Next: ")
+		assertLineHasRedacted(t, "printAuditResult text", directOut.String(), "Error: ")
+
+		// Structured JSON (--json) must NOT be mutated/corrupted.
+		out.Reset()
+		errOut.Reset()
+		code = Run(context.Background(), []string{"status", "--id", auditID, "--json"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("status --json failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		var parsed transport.AuditResponse
+		if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+			t.Fatalf("status --json invalid JSON: %v\n%s", err, out.String())
+		}
+		if parsed.Error != "worker failed with "+tokErr {
+			t.Fatalf("status --json must preserve structured JSON verbatim, got Error=%q", parsed.Error)
+		}
+	})
+}
