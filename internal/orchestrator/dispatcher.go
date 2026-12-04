@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,15 +15,27 @@ import (
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
 	"crossverify/internal/persistence"
+	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
 
+type authoritativeEvalKey struct {
+	auditID        string
+	attemptID      string
+	round          int
+	reviewerAlias  string
+	candidateIndex int
+	turn           int
+}
+
 type roundDispatcher struct {
 	cfg                   *config.Config
 	store                 *session.Store
+	collabStore           *session.CollabStore
 	engines               *engine.Registry
+	prompts               *prompts.Builder
 	locks                 *session.KeyedMutex
 	jobs                  *jobManager
 	onPostRoundValidation func(auditID string)
@@ -29,13 +44,21 @@ type roundDispatcher struct {
 func newRoundDispatcher(
 	cfg *config.Config,
 	store *session.Store,
+	collabStore *session.CollabStore,
 	engines *engine.Registry,
+	promptBuilder *prompts.Builder,
 	locks *session.KeyedMutex,
 	jobs *jobManager,
 	onPostRoundValidation func(auditID string),
 ) *roundDispatcher {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
+	}
+	if promptBuilder == nil {
+		promptBuilder = prompts.NewBuilder(cfg.PromptsDir)
+	}
+	if collabStore == nil && store != nil {
+		collabStore = session.NewCollabStore(filepath.Dir(store.SessionPath("probe")))
 	}
 	if locks == nil {
 		locks = session.NewKeyedMutex()
@@ -46,15 +69,56 @@ func newRoundDispatcher(
 	return &roundDispatcher{
 		cfg:                   cfg,
 		store:                 store,
+		collabStore:           collabStore,
 		engines:               engines,
+		prompts:               promptBuilder,
 		locks:                 locks,
 		jobs:                  jobs,
 		onPostRoundValidation: onPostRoundValidation,
 	}
 }
 
+func (d *roundDispatcher) resolveReviewerEngine(target types.ModelConfig) (engine.ReviewerEngine, error) {
+	if d.engines == nil {
+		return nil, errors.New("reviewer engine registry is nil")
+	}
+	engName := strings.TrimSpace(target.Engine)
+	if engName != "" {
+		if eng, err := d.engines.Get(engName); err == nil {
+			return eng, nil
+		}
+	}
+	if provName := strings.TrimSpace(target.Provider); provName != "" {
+		if eng, err := d.engines.Get(provName); err == nil {
+			return eng, nil
+		}
+	}
+	if engName != "native-cli" {
+		if eng, err := d.engines.Get("multi-provider"); err == nil {
+			return eng, nil
+		}
+		if d.cfg != nil {
+			if provName, provCfg, err := d.cfg.ResolveModelProvider(target); err == nil {
+				if eng, err := d.engines.Get(provName); err == nil {
+					return eng, nil
+				}
+				if eng, err := d.engines.Get(provCfg.Type); err == nil {
+					return eng, nil
+				}
+				if provCfg.Type == config.ProviderTypeMagpie {
+					if eng, err := d.engines.Get("magpie-api"); err == nil {
+						return eng, nil
+					}
+				}
+			}
+		}
+	}
+	return d.engines.Get(engName)
+}
+
 type roundMetaSnapshot struct {
 	auditID             string
+	workspacePath       string
 	auditType           types.AuditType
 	deliveryMode        types.DeliveryMode
 	diffBase            string
@@ -63,8 +127,10 @@ type roundMetaSnapshot struct {
 	allowSameFamily     bool
 	explicitTargets     bool
 	reviewerOrder       []string
+	totalRounds         int
 	maxRounds           int
 	substantiveRound    int
+	costBudgetUSD       float64
 	reviewersSnap       map[string]*persistence.ReviewerState
 	cachedLatestResults map[string]*types.RoundResult
 }
@@ -82,6 +148,7 @@ func snapshotRoundMeta(sess *persistence.Session, aliasesToRun []string) roundMe
 	}
 	return roundMetaSnapshot{
 		auditID:             sess.AuditID,
+		workspacePath:       sess.WorkspacePath,
 		auditType:           sess.AuditType,
 		deliveryMode:        sess.DeliveryMode,
 		diffBase:            sess.Request.DiffBase,
@@ -90,8 +157,10 @@ func snapshotRoundMeta(sess *persistence.Session, aliasesToRun []string) roundMe
 		allowSameFamily:     sess.Request.AllowSameFamily,
 		explicitTargets:     sess.ExplicitTargets,
 		reviewerOrder:       append([]string{}, sess.ReviewerOrder...),
+		totalRounds:         sess.TotalRounds,
 		maxRounds:           sess.MaxRounds,
 		substantiveRound:    sess.SubstantiveRound,
+		costBudgetUSD:       sess.Request.CostBudgetUSD,
 		reviewersSnap:       reviewersSnap,
 		cachedLatestResults: cachedLatestResults,
 	}
@@ -127,6 +196,28 @@ func (d *roundDispatcher) LaunchRound(
 
 	meta := snapshotRoundMeta(sess, aliasesToRun)
 
+	var collabState *persistence.CollabState
+	var collabLoadErr error
+	if d.collabStore != nil && (meta.totalRounds > 0 || meta.costBudgetUSD > 0) {
+		cs, err := d.collabStore.Load(meta.auditID)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				collabLoadErr = fmt.Errorf("load collaboration state for audit %s: %w", meta.auditID, err)
+			}
+		} else {
+			collabState = cs
+		}
+	}
+
+	var priorCostSnap *types.CostLedgerSnapshot
+	if collabState != nil && (collabState.CostLedger.BudgetUSD > 0 || len(collabState.CostLedger.Entries) > 0 || collabState.CostLedger.SpentUSD > 0 || collabState.CostLedger.ReservedUSD > 0 || collabState.CostLedger.UncertainUSD > 0 || collabState.CostLedger.BoundViolated) {
+		snapCopy := collabState.CostLedger
+		priorCostSnap = &snapCopy
+	}
+	costLedger := engine.NewCostLedger(meta.costBudgetUSD, priorCostSnap)
+	egressPolicy := config.ResolveProjectEgressPolicy(d.cfg, sb.Root())
+	nextRound := meta.totalRounds + 1
+
 	// Snapshot per-reviewer prompts and prior obligations BEFORE entering the background goroutine
 	// so the goroutine never touches caller-owned sess pointers after LaunchRound returns.
 	type reviewerLaunchInput struct {
@@ -143,9 +234,11 @@ func (d *roundDispatcher) LaunchRound(
 		verifiedS1     []types.VerifiedStage1Citation
 		verifiedS1Know bool
 		codeRevChanged bool
+		sysPrompt      string
 		prompt         string
 		transcript     []byte
 		dialect        string
+		priorBinding   *types.TranscriptRecipientBinding
 		origEffort     string
 		targetModel    types.ModelConfig
 	}
@@ -171,6 +264,19 @@ func (d *roundDispatcher) LaunchRound(
 		if st.LatestResult != nil {
 			priorStage1 = append([]types.Stage1Check{}, st.LatestResult.Stage1PlanChecks...)
 		}
+		var priorBinding *types.TranscriptRecipientBinding
+		if collabState != nil && collabState.RecipientBindings != nil {
+			if b, ok := collabState.RecipientBindings[alias]; ok {
+				bc := b
+				priorBinding = &bc
+			}
+		}
+		itemSysPrompt := sysPrompt
+		if opts.sysPromptsBy != nil {
+			if sp := opts.sysPromptsBy[alias]; sp != "" {
+				itemSysPrompt = sp
+			}
+		}
 		origEffort := st.Model.ReasoningEffort
 		effForTarget := resolveEffectiveEffort(d.cfg, meta.auditType, opts.isSubstRev, opts.reqEffort, origEffort)
 		launchInputs[i] = reviewerLaunchInput{
@@ -187,9 +293,11 @@ func (d *roundDispatcher) LaunchRound(
 			verifiedS1:     append([]types.VerifiedStage1Citation{}, opts.verifiedStage1By[alias]...),
 			verifiedS1Know: opts.verifiedStage1KnownBy != nil && opts.verifiedStage1KnownBy[alias],
 			codeRevChanged: opts.codeRevChangedBy != nil && opts.codeRevChangedBy[alias],
+			sysPrompt:      itemSysPrompt,
 			prompt:         userPromptFor(alias, st, priorFindings, priorFailed),
 			transcript:     append([]byte{}, st.Transcript...),
 			dialect:        st.Dialect,
+			priorBinding:   priorBinding,
 			origEffort:     origEffort,
 			targetModel:    applyEffortCopy(st.Model, effForTarget),
 		}
@@ -214,6 +322,9 @@ func (d *roundDispatcher) LaunchRound(
 			close(job.done)
 		}()
 
+		var evalMu sync.Mutex
+		evalStore := map[authoritativeEvalKey]*gate.EvalOutput{}
+
 		results := make([]modelExecResult, len(launchInputs))
 		var wg sync.WaitGroup
 		for i, in := range launchInputs {
@@ -221,10 +332,14 @@ func (d *roundDispatcher) LaunchRound(
 				results[i] = modelExecResult{alias: in.alias, err: fmt.Errorf("missing reviewer state for %s", in.alias)}
 				continue
 			}
+			if collabLoadErr != nil {
+				results[i] = modelExecResult{alias: in.alias, origBaseline: in.origEffort, priorFindings: in.priorFindings, priorFailed: in.priorFailed, err: collabLoadErr}
+				continue
+			}
 			wg.Add(1)
 			go func(idx int, item reviewerLaunchInput) {
 				defer wg.Done()
-				eng, err := d.engines.Get(item.targetModel.Engine)
+				eng, err := d.resolveReviewerEngine(item.targetModel)
 				if err != nil {
 					results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: err}
 					return
@@ -238,56 +353,197 @@ func (d *roundDispatcher) LaunchRound(
 						fallbacks = append(fallbacks, applyEffortCopy(fb, fbEff))
 					}
 				}
+
+				var stateMu sync.Mutex
+				parseRetries := map[int]int{}
+				rule1Retried := map[int]bool{}
+
 				out, err := eng.RunRound(jobCtx, engine.RoundRequest{
-					AuditID:                   meta.auditID,
-					AuditType:                 meta.auditType,
-					DeliveryMode:              meta.deliveryMode,
-					Target:                    item.targetModel,
-					FallbackTargets:           fallbacks,
-					AllowFailover:             allowFailover,
-					Sandbox:                   sb,
-					SystemPrompt:              sysPrompt,
-					UserPrompt:                item.prompt,
-					PriorTranscript:           item.transcript,
-					PriorDialect:              item.dialect,
-					ColdStart:                 coldStart,
-					TriageOnly:                opts.triageOnly,
-					MaxTurns:                  opts.maxTurns,
-					SoftContextBytes:          d.cfg.Defaults.SoftContextBytes,
-					HardContextBytes:          d.cfg.Defaults.HardContextBytes,
-					SubstantiveRound:          nextSubstantive,
-					MaxRounds:                 meta.maxRounds,
-					PriorVerdict:              item.priorVerdict,
-					PriorStage1Checks:         item.priorStage1,
-					PriorFindings:             item.priorFindings,
-					PriorRequestedCommands:    item.priorReqCmds,
-					PriorFailedCommands:       item.priorFailed,
-					PriorUnchangedPaths:       item.unchanged,
-					PriorUnchangedKnown:       item.unchangedKnown,
-					PriorVerifiedStage1:       item.verifiedS1,
-					PriorVerifiedStage1Known:  item.verifiedS1Know,
-					TrustedCommands:           opts.trustedCmds,
-					RequiredInspectPaths:      item.reqPaths,
-					WorkspaceChangedFiles:     wsChanged,
-					WorkspaceChangedKnown:     wsChangedKnown,
-					WorkspaceDocsOnlyEligible: wsDocsOnlyEligible,
-					WorkspaceNonDocModePaths:  wsNonDocModes,
-					WorkspaceDirtyFiles:       wsDirty,
-					FilteredStagedFiles:       wsFilteredStaged,
-					CodeRevisionChanged:       item.codeRevChanged,
-					SubmittedOptionIDs:        opts.submittedOpts,
-					HostCommandOutputs:        hostOutputs,
-					InlineRev:                 inlineRev,
+					AuditID:               meta.auditID,
+					AttemptID:             opts.attemptID,
+					Round:                 nextRound,
+					ReviewerAlias:         item.alias,
+					AuditType:             meta.auditType,
+					DeliveryMode:          meta.deliveryMode,
+					Target:                item.targetModel,
+					FallbackTargets:       fallbacks,
+					AllowFailover:         allowFailover,
+					Sandbox:               sb,
+					SystemPrompt:          item.sysPrompt,
+					UserPrompt:            item.prompt,
+					PriorTranscript:       item.transcript,
+					PriorDialect:          item.dialect,
+					PriorRecipientBinding: item.priorBinding,
+					PriorFailedCommands:   item.priorFailed,
+					ColdStart:             coldStart,
+					TriageOnly:            opts.triageOnly,
+					MaxTurns:              opts.maxTurns,
+					SoftContextBytes:      d.cfg.Defaults.SoftContextBytes,
+					HardContextBytes:      d.cfg.Defaults.HardContextBytes,
+					EgressPolicy:          egressPolicy,
+					CostLedger:            costLedger,
+					Validator: func(in engine.TurnValidationInput) engine.TurnValidationResult {
+						parsed, parseErr := prompts.ParseRoundResultForAuditType(in.RawAssistantText, meta.auditType)
+						if parseErr != nil {
+							stateMu.Lock()
+							retries := parseRetries[in.CandidateIndex]
+							if retries < 1 && in.Turn < in.MaxTurns {
+								parseRetries[in.CandidateIndex] = retries + 1
+								stateMu.Unlock()
+								return engine.TurnValidationResult{
+									Accepted:    false,
+									RetryPrompt: fmt.Sprintf("Your response could not be parsed as a valid RoundResult JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", parseErr),
+								}
+							}
+							stateMu.Unlock()
+							return engine.TurnValidationResult{
+								FatalErr: fmt.Errorf("failed to parse reviewer RoundResult after turn %d: %w", in.Turn, parseErr),
+							}
+						}
+
+						// Unconditionally overwrite model-claimed commands_run with fresh server-observed ExecutedCmds
+						// so reviewers can neither fabricate passing commands nor hide failed runs.
+						parsed.Stage2CodeAndTests.CommandsRun = cloneExecutedCommands(in.ExecutedCmds)
+
+						mergedPriorFailed := mergeFailedVerifyCmds(item.priorFailed, in.CarriedFailedCmds)
+						evalIn := gate.EvalInput{
+							AuditType:                 meta.auditType,
+							DeliveryMode:              meta.deliveryMode,
+							TriageOnly:                opts.triageOnly,
+							ColdStart:                 coldStart,
+							WorkspaceRoot:             sb.Root(),
+							SubstantiveRound:          nextSubstantive,
+							MaxRounds:                 meta.maxRounds,
+							PriorVerdict:              item.priorVerdict,
+							PriorStage1Checks:         item.priorStage1,
+							PriorFindings:             item.priorFindings,
+							PriorRequestedCommands:    item.priorReqCmds,
+							PriorFailedCommands:       mergedPriorFailed,
+							PriorUnchangedPaths:       item.unchanged,
+							PriorUnchangedKnown:       item.unchangedKnown,
+							PriorVerifiedStage1:       item.verifiedS1,
+							PriorVerifiedStage1Known:  item.verifiedS1Know,
+							TrustedCommands:           opts.trustedCmds,
+							HostCommandOutputs:        hostOutputs,
+							InspectedEvidence:         in.Evidence,
+							RequiredInspectPaths:      item.reqPaths,
+							WorkspaceChangedFiles:     wsChanged,
+							WorkspaceChangedKnown:     wsChangedKnown,
+							WorkspaceDocsOnlyEligible: wsDocsOnlyEligible,
+							WorkspaceNonDocModePaths:  wsNonDocModes,
+							WorkspaceDirtyFiles:       wsDirty,
+							FilteredStagedFiles:       wsFilteredStaged,
+							InspectedStagedPaths:      in.StagedPaths,
+							InspectedStagedDigests:    in.StagedDigests,
+							CodeRevisionChanged:       item.codeRevChanged,
+							SubmittedOptionIDs:        opts.submittedOpts,
+							BudgetExhausted:           in.BudgetExhausted,
+							InlineRev:                 inlineRev,
+							Result:                    parsed,
+						}
+						pathFacts := gate.CapturePathFacts(evalIn)
+						evalOut := gate.NewDecisionEngine().Evaluate(evalIn, pathFacts)
+
+						stateMu.Lock()
+						alreadyRule1 := rule1Retried[in.CandidateIndex]
+						if evalOut.NeedsRule1Retry && !alreadyRule1 && in.Turn < in.MaxTurns {
+							rule1Retried[in.CandidateIndex] = true
+							stateMu.Unlock()
+							return engine.TurnValidationResult{
+								Accepted:            false,
+								AllowRule1ReadTools: true,
+								RetryPrompt:         d.prompts.Rule1RejectionPrompt(evalOut.UnverifiedFindingIDs),
+							}
+						}
+						stateMu.Unlock()
+
+						evalCopy := evalOut
+						evalMu.Lock()
+						evalStore[authoritativeEvalKey{
+							auditID:        meta.auditID,
+							attemptID:      opts.attemptID,
+							round:          nextRound,
+							reviewerAlias:  item.alias,
+							candidateIndex: in.CandidateIndex,
+							turn:           in.Turn,
+						}] = &evalCopy
+						evalMu.Unlock()
+
+						var cited []string
+						if evalOut.Result != nil {
+							cited = gate.ExtractCitedWorkspacePathsWithFacts(evalOut.Result.Stage1PlanChecks, pathFacts)
+						}
+						return engine.TurnValidationResult{
+							Accepted:            true,
+							CitedWorkspacePaths: cited,
+						}
+					},
 					IsCancelled: func() bool {
 						return d.store.IsCancelRequestedForAttempt(meta.auditID, opts.attemptID)
 					},
 				}, func(snap types.ProgressSnapshot) {
 					job.publish(snap)
 				})
-				results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, outcome: out, err: err}
+
+				var evalOut gate.EvalOutput
+				if err == nil {
+					evalKey := authoritativeEvalKey{
+						auditID:        meta.auditID,
+						attemptID:      opts.attemptID,
+						round:          nextRound,
+						reviewerAlias:  item.alias,
+						candidateIndex: out.WinningCandidateIndex,
+						turn:           out.FinalTurn,
+					}
+					evalMu.Lock()
+					foundEval := evalStore[evalKey]
+					evalMu.Unlock()
+					if foundEval == nil || foundEval.Result == nil || foundEval.PolicyVersion != gate.CurrentPolicyVersion || (meta.auditType == types.AuditCodeDelivery && foundEval.EvidenceDigest == "") {
+						err = fmt.Errorf("missing or invalid authoritative gate evaluation for reviewer %s (candidate=%d turn=%d)", item.alias, out.WinningCandidateIndex, out.FinalTurn)
+					} else {
+						evalOut = *foundEval
+					}
+				}
+				if err == nil && d.collabStore != nil && len(out.Transcript) > 0 && out.RecipientIdentity.IsComplete() {
+					sha := out.TranscriptSHA256
+					if sha == "" {
+						sha = types.SHA256Hex(out.Transcript)
+					}
+					if bindErr := d.collabStore.UpsertRecipientBinding(meta.auditID, item.alias, types.TranscriptRecipientBinding{
+						Identity:             out.RecipientIdentity,
+						TranscriptSHA256:     sha,
+						TranscriptGeneration: uint64(nextRound),
+						BoundAt:              time.Now().UTC(),
+					}); bindErr != nil {
+						out.Warnings = appendUniqueWarnings(out.Warnings, fmt.Sprintf("failed to persist recipient binding for %s: %v", item.alias, bindErr))
+					}
+				}
+				results[idx] = modelExecResult{
+					alias:         item.alias,
+					origBaseline:  item.origEffort,
+					priorFindings: item.priorFindings,
+					priorFailed:   item.priorFailed,
+					outcome:       out,
+					eval:          evalOut,
+					err:           err,
+				}
 			}(i, in)
 		}
 		wg.Wait()
+
+		if d.collabStore != nil && collabLoadErr == nil {
+			costSnap := costLedger.Snapshot()
+			if costSnap.BudgetUSD > 0 || len(costSnap.Entries) > 0 || costSnap.SpentUSD > 0 || costSnap.ReservedUSD > 0 || costSnap.UncertainUSD > 0 || costSnap.BoundViolated || priorCostSnap != nil {
+				if saveCostErr := d.collabStore.SaveCostLedger(meta.auditID, costSnap); saveCostErr != nil {
+					for i := range results {
+						if len(results[i].outcome.Warnings) > 0 || results[i].err == nil {
+							results[i].outcome.Warnings = appendUniqueWarnings(results[i].outcome.Warnings, fmt.Sprintf("failed to persist cost ledger: %v", saveCostErr))
+							break
+						}
+					}
+				}
+			}
+		}
 
 		roundTel := buildRoundTelemetry(roundStart, results)
 
@@ -365,7 +621,7 @@ func (d *roundDispatcher) prepareAndValidateRound(
 		}
 		pr, flip := d.prepareReviewerOutcome(r, meta.reviewersSnap[r.alias], meta.auditType, meta.maxRounds, nextSubstantive, sb.Root(), opts)
 		prep[r.alias] = pr
-		if r.outcome.Eval.ConsumesSubstantiveRound || flip {
+		if r.eval.ConsumesSubstantiveRound || flip {
 			anyConsumesRound = true
 		}
 	}
@@ -516,19 +772,26 @@ func commitCompletedRound(
 			}
 		}
 
-		st.EvaluatedPolicyVersion = gate.CurrentPolicyVersion
-		cmdsForDigest := r.outcome.ExecutedCmds
-		if len(cmdsForDigest) == 0 && st.LatestResult != nil {
-			cmdsForDigest = st.LatestResult.Stage2CodeAndTests.CommandsRun
+		st.EvaluatedPolicyVersion = r.eval.PolicyVersion
+		if st.EvaluatedPolicyVersion == "" {
+			st.EvaluatedPolicyVersion = gate.CurrentPolicyVersion
 		}
-		st.EvaluatedEvidenceDigest = gate.ComputeEvidenceDigest(gate.EvidenceDigestInput{
-			InspectedEvidence:       r.outcome.InspectedEvidence,
-			ExecutedCmds:            cmdsForDigest,
-			HostCommandOutputs:      hostOutputs,
-			InspectedStagedDigests:  r.outcome.InspectedStagedDigests,
-			InspectedStagedPaths:    r.outcome.InspectedStagedPaths,
-			VerifiedStage1Citations: st.VerifiedStage1Citations,
-		})
+		if r.eval.EvidenceDigest != "" {
+			st.EvaluatedEvidenceDigest = r.eval.EvidenceDigest
+		} else {
+			cmdsForDigest := r.outcome.ExecutedCmds
+			if len(cmdsForDigest) == 0 && st.LatestResult != nil {
+				cmdsForDigest = st.LatestResult.Stage2CodeAndTests.CommandsRun
+			}
+			st.EvaluatedEvidenceDigest = gate.ComputeEvidenceDigest(gate.EvidenceDigestInput{
+				InspectedEvidence:       r.outcome.InspectedEvidence,
+				ExecutedCmds:            cmdsForDigest,
+				HostCommandOutputs:      hostOutputs,
+				InspectedStagedDigests:  r.outcome.InspectedStagedDigests,
+				InspectedStagedPaths:    r.outcome.InspectedStagedPaths,
+				VerifiedStage1Citations: st.VerifiedStage1Citations,
+			})
+		}
 	}
 
 	if reconcileSkippedReviewers(persisted, results, hostOutputs, opts, nextSubstantive) {

@@ -153,8 +153,38 @@ func (rc *recoveryCoordinator) FinalizeInterruptedAudit(auditID string) (*persis
 }
 
 func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse, error) {
-	if strings.TrimSpace(auditID) == "" {
+	return rc.CancelWithRequest(transport.CancelRequest{AuditID: auditID})
+}
+
+func (rc *recoveryCoordinator) CancelWithRequest(req transport.CancelRequest) (*transport.AuditResponse, error) {
+	auditID := strings.TrimSpace(req.AuditID)
+	if auditID == "" {
 		return nil, errors.New("audit_id is required")
+	}
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	reqAttemptID := strings.TrimSpace(req.AttemptID)
+	var idempFP string
+	if idempKey != "" {
+		idempFP = computeCancelRequestFingerprint(req)
+	}
+
+	// Pre-flight persisted CancelReceipts check BEFORE touching any in-process active job so a
+	// replay or IDEMPOTENCY_CONFLICT can never cancel a newer unrelated attempt.
+	expectedAttemptID := reqAttemptID
+	skipLocalCancel := false
+	if idempKey != "" {
+		if preSess, err := rc.store.Load(auditID); err == nil && preSess != nil {
+			if existing, ok := preSess.CancelReceipts[idempKey]; ok {
+				if existing.RequestFingerprint != idempFP {
+					return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: cancel idempotency_key %q already committed with different parameters", idempKey)
+				}
+				if existing.AttemptID == "" {
+					skipLocalCancel = true
+				} else {
+					expectedAttemptID = existing.AttemptID
+				}
+			}
+		}
 	}
 
 	// F-003: Capture the active in-process job FIRST under jobs mutex BEFORE writing any cancel marker!
@@ -162,37 +192,42 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 
 	var targetAttemptID string
 	var preSaveNotFound bool
-	if running && job != nil {
+	var cancelledLocalJob bool
+	if !skipLocalCancel && running && job != nil {
 		var cancelFn func()
-		targetAttemptID, cancelFn = job.markCancelled()
-		var markerErr error
-		if targetAttemptID != "" {
-			markerErr = rc.store.WriteCancelMarkerForAttempt(auditID, targetAttemptID)
-		}
-		if cancelFn != nil {
-			cancelFn()
-		}
-		if markerErr != nil {
-			if errors.Is(markerErr, os.ErrNotExist) {
-				// Pre-save in-memory reservation without a persisted session JSON yet:
-				// cancellation stays in memory without creating orphan .lock/.cancel files.
-				preSaveNotFound = true
-			} else {
-				rc.jobs.RecordSaveErr(nil, auditID, targetAttemptID, markerErr)
-				return nil, fmt.Errorf("write cancel marker for audit %s: %w", auditID, markerErr)
+		var matched bool
+		targetAttemptID, cancelFn, matched = job.markCancelledIfAttempt(expectedAttemptID)
+		if matched {
+			cancelledLocalJob = true
+			var markerErr error
+			if targetAttemptID != "" {
+				markerErr = rc.store.WriteCancelMarkerForAttempt(auditID, targetAttemptID)
 			}
-		}
-		waitDur := 2 * time.Second
-		if rc.cancelWaitTimeout != nil {
-			if d := rc.cancelWaitTimeout(); d > 0 {
-				waitDur = d
+			if cancelFn != nil {
+				cancelFn()
 			}
-		}
-		timer := time.NewTimer(waitDur)
-		defer timer.Stop()
-		select {
-		case <-job.done:
-		case <-timer.C:
+			if markerErr != nil {
+				if errors.Is(markerErr, os.ErrNotExist) {
+					// Pre-save in-memory reservation without a persisted session JSON yet:
+					// cancellation stays in memory without creating orphan .lock/.cancel files.
+					preSaveNotFound = true
+				} else {
+					rc.jobs.RecordSaveErr(nil, auditID, targetAttemptID, markerErr)
+					return nil, fmt.Errorf("write cancel marker for audit %s: %w", auditID, markerErr)
+				}
+			}
+			waitDur := 2 * time.Second
+			if rc.cancelWaitTimeout != nil {
+				if d := rc.cancelWaitTimeout(); d > 0 {
+					waitDur = d
+				}
+			}
+			timer := time.NewTimer(waitDur)
+			defer timer.Stop()
+			select {
+			case <-job.done:
+			case <-timer.C:
+			}
 		}
 	}
 	if rc.onCancelBeforeReload != nil {
@@ -202,7 +237,7 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 	unlock := rc.locks.Lock(auditID)
 	defer unlock()
 
-	if job != nil {
+	if cancelledLocalJob && job != nil {
 		saveErr := job.saveError()
 		if aid := job.attempt(); aid != "" {
 			targetAttemptID = aid
@@ -219,8 +254,33 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 	var finalized bool
 	var finalizedAttemptID string
 	updated, txErr := rc.store.UpdateTx(auditID, func(sess *persistence.Session, tx *session.StoreTx) error {
+		now := time.Now().UTC()
+		var receiptFound bool
+		var receiptAttemptID string
+		if idempKey != "" {
+			if existing, ok := sess.CancelReceipts[idempKey]; ok {
+				if existing.RequestFingerprint != idempFP {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: cancel idempotency_key %q already committed with different parameters", idempKey)
+				}
+				receiptFound = true
+				receiptAttemptID = existing.AttemptID
+			}
+		}
+
 		shouldFinalize := false
-		if running && job != nil {
+		if receiptFound {
+			if receiptAttemptID != "" && sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == receiptAttemptID && (sess.Status == types.JobRunning || sess.Status == types.JobInterrupted) {
+				shouldFinalize = true
+			} else {
+				snapshot = sess
+				return errTxNoChange
+			}
+		} else if reqAttemptID != "" {
+			// Attempt-scoped cancel only cancels if disk still holds that exact attempt running/interrupted.
+			if sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == reqAttemptID && (sess.Status == types.JobRunning || sess.Status == types.JobInterrupted) {
+				shouldFinalize = true
+			}
+		} else if cancelledLocalJob && job != nil {
 			// Unclaimed local placeholder affects only local prep; claimed local attempts may finalize
 			// on disk ONLY when disk still holds that exact targetAttemptID as JobRunning.
 			if targetAttemptID != "" && sess.Status == types.JobRunning && sess.ActiveAttempt != nil && sess.ActiveAttempt.AttemptID == targetAttemptID {
@@ -230,41 +290,69 @@ func (rc *recoveryCoordinator) Cancel(auditID string) (*transport.AuditResponse,
 			shouldFinalize = true
 		}
 
+		if shouldFinalize {
+			markerAttemptID := targetAttemptID
+			if markerAttemptID == "" && sess.ActiveAttempt != nil {
+				markerAttemptID = sess.ActiveAttempt.AttemptID
+			}
+			if !nowLocalRunning || markerAttemptID != "" {
+				if err := tx.WriteCancelMarker(markerAttemptID); err != nil {
+					return err
+				}
+			}
+			if sess.ActiveAttempt != nil {
+				finalizedAttemptID = sess.ActiveAttempt.AttemptID
+			}
+			setCancelledSessionFields(sess, finalizedAttemptID, "cancelled by user", now)
+			finalized = true
+		}
+
+		if idempKey != "" && !receiptFound {
+			recordedAttempt := finalizedAttemptID
+			statusStr := "cancelled"
+			if !shouldFinalize {
+				statusStr = "noop"
+				if reqAttemptID != "" {
+					recordedAttempt = reqAttemptID
+				}
+			}
+			if sess.CancelReceipts == nil {
+				sess.CancelReceipts = map[string]types.OpReceipt{}
+			}
+			sess.CancelReceipts[idempKey] = types.OpReceipt{
+				Key:                idempKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         auditID,
+				AttemptID:          recordedAttempt,
+				Round:              sess.TotalRounds,
+				Status:             statusStr,
+				RecordedAt:         now,
+			}
+			sess.CancelReceipts = pruneOpReceipts(sess.CancelReceipts, now)
+			if !shouldFinalize {
+				snapshot = sess
+			}
+			return nil
+		}
+
 		if !shouldFinalize {
 			snapshot = sess
 			return errTxNoChange
 		}
-
-		markerAttemptID := targetAttemptID
-		if markerAttemptID == "" && sess.ActiveAttempt != nil {
-			markerAttemptID = sess.ActiveAttempt.AttemptID
-		}
-		if !nowLocalRunning || markerAttemptID != "" {
-			if err := tx.WriteCancelMarker(markerAttemptID); err != nil {
-				return err
-			}
-		}
-
-		now := time.Now().UTC()
-		if sess.ActiveAttempt != nil {
-			finalizedAttemptID = sess.ActiveAttempt.AttemptID
-		}
-		setCancelledSessionFields(sess, finalizedAttemptID, "cancelled by user", now)
-		finalized = true
 		return nil
 	})
 	if txErr != nil {
 		if errors.Is(txErr, errTxNoChange) && snapshot != nil {
 			return buildAuditResponse(snapshot), nil
 		}
-		if running && job != nil && errors.Is(txErr, os.ErrNotExist) && (preSaveNotFound || targetAttemptID == "") {
+		if cancelledLocalJob && job != nil && errors.Is(txErr, os.ErrNotExist) && (preSaveNotFound || targetAttemptID == "") {
 			return &transport.AuditResponse{
 				AuditID: auditID,
 				Status:  types.JobCancelled,
 				Error:   "cancelled by user",
 			}, nil
 		}
-		if running && job != nil && targetAttemptID != "" {
+		if cancelledLocalJob && job != nil && targetAttemptID != "" {
 			rc.jobs.RecordSaveErr(nil, auditID, targetAttemptID, txErr)
 		}
 		return nil, fmt.Errorf("cancel audit %s: %w", auditID, txErr)

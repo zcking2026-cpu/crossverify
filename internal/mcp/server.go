@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 
 	"crossverify/internal/engine"
 	"crossverify/internal/orchestrator"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
@@ -21,16 +24,25 @@ type Server struct {
 	svc     *orchestrator.Service
 	version string
 
-	mu         sync.RWMutex
-	clientName string
-	writeMu    sync.Mutex
+	mu          sync.RWMutex
+	clientName  string
+	writeMu     sync.Mutex
+	inFlightMu  sync.Mutex
+	inFlight    map[string]context.CancelFunc
+	inFlightSeq map[string]uint64
+	nextCallSeq uint64
 }
 
 func NewServer(svc *orchestrator.Service, version string) *Server {
 	if version == "" {
 		version = "1.1.0"
 	}
-	return &Server{svc: svc, version: version}
+	return &Server{
+		svc:         svc,
+		version:     version,
+		inFlight:    map[string]context.CancelFunc{},
+		inFlightSeq: map[string]uint64{},
+	}
 }
 
 type rpcRequest struct {
@@ -76,6 +88,171 @@ func (s *Server) getClientName() string {
 	return s.clientName
 }
 
+// canonicalRPCID normalizes a JSON-RPC 2.0 request ID into a collision-free map key
+// preserving JSON type distinction (e.g. number 1 -> "1", string "1" -> "\"1\"").
+// Empty or null IDs return "".
+func canonicalRPCID(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return ""
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return ""
+	}
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return strconv.FormatInt(i, 10)
+		}
+		if u, err := strconv.ParseUint(x.String(), 10, 64); err == nil {
+			return strconv.FormatUint(u, 10)
+		}
+		if f, err := x.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if f == math.Trunc(f) && math.Abs(f) <= (1<<53) {
+				return strconv.FormatInt(int64(f), 10)
+			}
+			return strconv.FormatFloat(f, 'g', -1, 64)
+		}
+		return x.String()
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+}
+
+func (s *Server) registerInFlight(idKey string, cancel context.CancelFunc) uint64 {
+	if idKey == "" || cancel == nil {
+		return 0
+	}
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if s.inFlight == nil {
+		s.inFlight = map[string]context.CancelFunc{}
+	}
+	if s.inFlightSeq == nil {
+		s.inFlightSeq = map[string]uint64{}
+	}
+	s.nextCallSeq++
+	seq := s.nextCallSeq
+	s.inFlight[idKey] = cancel
+	s.inFlightSeq[idKey] = seq
+	return seq
+}
+
+func (s *Server) unregisterInFlight(idKey string, seq uint64) {
+	if idKey == "" || seq == 0 {
+		return
+	}
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if s.inFlightSeq[idKey] == seq {
+		delete(s.inFlight, idKey)
+		delete(s.inFlightSeq, idKey)
+	}
+}
+
+func (s *Server) cancelInFlight(idKey string) bool {
+	if idKey == "" {
+		return false
+	}
+	s.inFlightMu.Lock()
+	cancel := s.inFlight[idKey]
+	s.inFlightMu.Unlock()
+	if cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleCancelled(req rpcRequest) {
+	if len(bytes.TrimSpace(req.Params)) == 0 {
+		return
+	}
+	var params struct {
+		RequestID json.RawMessage `json:"requestId"`
+		Reason    string          `json:"reason,omitempty"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return
+	}
+	idKey := canonicalRPCID(params.RequestID)
+	if idKey == "" {
+		return
+	}
+	s.cancelInFlight(idKey)
+}
+
+func redactString(s string) string {
+	redacted, _ := sandbox.RedactSecrets(s)
+	return redacted
+}
+
+func redactJSONValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return redactString(x)
+	case []any:
+		for i := range x {
+			x[i] = redactJSONValue(x[i])
+		}
+		return x
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[redactString(k)] = redactJSONValue(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func marshalAndRedactResult(result any) (string, error) {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return "", err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var generic any
+	if err := dec.Decode(&generic); err != nil {
+		pretty, merr := json.MarshalIndent(result, "", "  ")
+		if merr != nil {
+			return "", merr
+		}
+		return redactString(string(pretty)), nil
+	}
+	redactedVal := redactJSONValue(generic)
+	pretty, err := json.MarshalIndent(redactedVal, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	scrubbed := redactString(string(pretty))
+	if json.Valid([]byte(scrubbed)) {
+		return scrubbed, nil
+	}
+	return string(pretty), nil
+}
+
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	reader := bufio.NewReaderSize(r, 128*1024)
 	var wg sync.WaitGroup
@@ -95,16 +272,19 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			if uerr := json.Unmarshal([]byte(trimmed), &req); uerr != nil {
 				_ = s.writeJSON(w, rpcResponse{
 					JSONRPC: "2.0",
-					Error:   &rpcError{Code: -32700, Message: "parse error: " + uerr.Error()},
+					Error:   &rpcError{Code: -32700, Message: redactString("parse error: " + uerr.Error())},
 				})
 			} else {
 				// Notifications (no ID) require no response.
-				isNotification := len(req.ID) == 0 || string(req.ID) == "null"
+				trimmedID := bytes.TrimSpace(req.ID)
+				isNotification := len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte("null"))
 				switch req.Method {
 				case "initialize":
 					s.handleInitialize(w, req)
-				case "notifications/initialized", "notifications/cancelled":
+				case "notifications/initialized":
 					// No-op notification
+				case "notifications/cancelled":
+					s.handleCancelled(req)
 				case "ping":
 					if !isNotification {
 						_ = s.writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
@@ -112,17 +292,24 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 				case "tools/list":
 					_ = s.writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": toolDefinitions()}})
 				case "tools/call":
+					reqCtx, cancel := context.WithCancel(ctx)
+					idKey := canonicalRPCID(req.ID)
+					seq := s.registerInFlight(idKey, cancel)
 					wg.Add(1)
-					go func(r rpcRequest) {
+					go func(callCtx context.Context, callCancel context.CancelFunc, key string, callSeq uint64, r rpcRequest) {
 						defer wg.Done()
-						s.handleToolCall(ctx, w, r)
-					}(req)
+						defer func() {
+							s.unregisterInFlight(key, callSeq)
+							callCancel()
+						}()
+						s.handleToolCall(callCtx, w, r)
+					}(reqCtx, cancel, idKey, seq, req)
 				default:
 					if !isNotification {
 						_ = s.writeJSON(w, rpcResponse{
 							JSONRPC: "2.0",
 							ID:      req.ID,
-							Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)},
+							Error:   &rpcError{Code: -32601, Message: redactString(fmt.Sprintf("method not found: %s", req.Method))},
 						})
 					}
 				}
@@ -180,7 +367,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		_ = s.writeJSON(w, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
+			Error:   &rpcError{Code: -32602, Message: redactString("invalid params: " + err.Error())},
 		})
 		return
 	}
@@ -192,10 +379,13 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 	if params.Meta.ProgressToken != nil {
 		token := params.Meta.ProgressToken
 		onProgress = func(snap types.ProgressSnapshot) {
+			if ctx.Err() != nil {
+				return
+			}
 			p := map[string]any{
 				"progressToken": token,
 				"progress":      snap.Turn,
-				"message":       snap.Activity,
+				"message":       redactString(snap.Activity),
 			}
 			if snap.MaxTurns > 0 {
 				p["total"] = snap.MaxTurns
@@ -215,19 +405,35 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 				ID:      req.ID,
 				Result: map[string]any{
 					"isError": true,
-					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+					"content": []map[string]any{{"type": "text", "text": redactString(err.Error())}},
 				},
 			})
 			return
 		}
-		pretty, _ := json.MarshalIndent(result, "", "  ")
+		prettyText, merr := marshalAndRedactResult(result)
+		if merr != nil {
+			_ = s.writeJSON(w, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"isError": true,
+					"content": []map[string]any{{"type": "text", "text": redactString(fmt.Sprintf("marshal tool result: %v", merr))}},
+				},
+			})
+			return
+		}
 		_ = s.writeJSON(w, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"content": []map[string]any{{"type": "text", "text": string(pretty)}},
+				"content": []map[string]any{{"type": "text", "text": prettyText}},
 			},
 		})
+	}
+
+	if err := ctx.Err(); err != nil {
+		replyTool(nil, err)
+		return
 	}
 
 	switch params.Name {
@@ -272,7 +478,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 			replyTool(nil, fmt.Errorf("invalid verify_cancel arguments: %w", err))
 			return
 		}
-		resp, err := s.svc.Cancel(arg.AuditID)
+		resp, err := s.svc.CancelWithRequest(arg)
 		replyTool(resp, err)
 
 	case "verify_models":
@@ -288,8 +494,18 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 				return
 			}
 			for key, rawVal := range rawFields {
-				if strings.EqualFold(key, "caller_family") && bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+				if !bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+					continue
+				}
+				switch {
+				case strings.EqualFold(key, "caller_family"):
 					replyTool(nil, fmt.Errorf("invalid verify_models arguments: caller_family must be a string, not null"))
+					return
+				case strings.EqualFold(key, "include_providers"):
+					replyTool(nil, fmt.Errorf("invalid verify_models arguments: include_providers must be a boolean, not null"))
+					return
+				case strings.EqualFold(key, "include_profiles"):
+					replyTool(nil, fmt.Errorf("invalid verify_models arguments: include_profiles must be a boolean, not null"))
 					return
 				}
 			}
@@ -298,7 +514,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 				return
 			}
 		}
-		resp, err := s.svc.ListModels(ctx, arg.CallerFamily, s.getClientName())
+		resp, err := s.svc.ListModelsWithRequest(ctx, arg, s.getClientName())
 		replyTool(resp, err)
 
 	default:
@@ -363,6 +579,11 @@ func toolDefinitions() []map[string]any {
 					"reasoning_effort":     map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "none"}, "description": "Optional one-round reasoning_effort override (empty inherits default)."},
 					"max_turns":            map[string]any{"type": "integer", "minimum": 0, "maximum": 40, "description": "Optional one-round max_turns override (0 inherits default; explicit non-zero must be in [4, 40])."},
 					"wait_seconds":         map[string]any{"type": "integer", "minimum": 0, "maximum": 50},
+					"detail":               map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Optional response verbosity: 'full' (default) or 'compact'."},
+					"roles":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional reviewer role IDs to assign across reviewers."},
+					"baseline_id":          map[string]any{"type": "string", "description": "Optional baseline identifier for incremental review comparison."},
+					"cost_budget_usd":      map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap for this audit."},
+					"idempotency_key":      map[string]any{"type": "string", "description": "Optional idempotency key for safe start retries."},
 				},
 				"required": []string{"workspace_path", "objective"},
 			},
@@ -398,6 +619,9 @@ func toolDefinitions() []map[string]any {
 					"reasoning_effort":     map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "none"}, "description": "Optional one-round reasoning_effort override (empty inherits default)."},
 					"max_turns":            map[string]any{"type": "integer", "minimum": 0, "maximum": 40, "description": "Optional one-round max_turns override (0 inherits default; explicit non-zero must be in [4, 40])."},
 					"wait_seconds":         map[string]any{"type": "integer", "minimum": 0, "maximum": 50},
+					"detail":               map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Optional response verbosity: 'full' (default) or 'compact'."},
+					"cost_budget_usd":      map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap for this audit."},
+					"idempotency_key":      map[string]any{"type": "string", "description": "Optional idempotency key for safe reverify retries."},
 				},
 				"required": []string{"audit_id"},
 			},
@@ -408,7 +632,9 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"audit_id": map[string]any{"type": "string"},
+					"audit_id":        map[string]any{"type": "string"},
+					"attempt_id":      map[string]any{"type": "string", "description": "Optional target attempt_id to scope cancellation strictly to that attempt."},
+					"idempotency_key": map[string]any{"type": "string", "description": "Optional idempotency key for safe attempt-scoped cancel retries."},
 				},
 				"required": []string{"audit_id"},
 			},
@@ -419,7 +645,9 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"caller_family": map[string]any{"type": "string"},
+					"caller_family":     map[string]any{"type": "string"},
+					"include_providers": map[string]any{"type": "boolean", "description": "When true, include per-provider health and discovery status in the response."},
+					"include_profiles":  map[string]any{"type": "boolean", "description": "When true, include configured model profile metadata when available."},
 				},
 			},
 		},

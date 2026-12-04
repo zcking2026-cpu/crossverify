@@ -724,3 +724,97 @@ func TestStoreMarkerOnlyAuditLeavesNoOrphanLock(t *testing.T) {
 	}
 	assertDirEntries("ClearCancelMarker(marker-only)", nil)
 }
+
+func TestStoreSaveNewCreateIfAbsentAndConcurrentRace(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	if store.SessionExists("aud_savenew_1") {
+		t.Fatalf("SessionExists expected false before SaveNew")
+	}
+	// SessionExists on absent audit must leave zero orphan lock files.
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("SessionExists(absent) created orphan files: entries=%+v err=%v", entries, err)
+	}
+
+	first := &persistence.Session{
+		AuditID:       "aud_savenew_1",
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		Status:        types.JobRunning,
+		OwnerPID:      os.Getpid(),
+		AuditType:     types.AuditCodeDelivery,
+		TotalRounds:   1,
+		Reviewers:     map[string]*persistence.ReviewerState{},
+	}
+	if err := store.SaveNew(first); err != nil {
+		t.Fatalf("first SaveNew: %v", err)
+	}
+	if !store.SessionExists("aud_savenew_1") {
+		t.Fatalf("SessionExists expected true after SaveNew")
+	}
+
+	// Duplicate SaveNew must fail with wrapped os.ErrExist and leave original session untouched.
+	dup := *first
+	dup.TotalRounds = 99
+	if err := store.SaveNew(&dup); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("duplicate SaveNew expected os.ErrExist, got %v", err)
+	}
+	loaded, err := store.Load("aud_savenew_1")
+	if err != nil || loaded.TotalRounds != 1 {
+		t.Fatalf("duplicate SaveNew altered existing session: loaded=%+v err=%v", loaded, err)
+	}
+
+	// Invalid IDs and invalid schema versions fail closed.
+	if err := store.SaveNew(&persistence.Session{AuditID: "../escape", SchemaVersion: 2}); err == nil {
+		t.Fatalf("SaveNew invalid AuditID expected error")
+	}
+	if err := store.SaveNew(&persistence.Session{AuditID: "aud_bad_ver", SchemaVersion: 3}); err == nil {
+		t.Fatalf("SaveNew invalid SchemaVersion expected error")
+	}
+
+	// Concurrent SaveNew race on same auditID: exactly 1 succeeds, others get os.ErrExist.
+	const racers = 12
+	start := make(chan struct{})
+	errCh := make(chan error, racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(round int) {
+			defer wg.Done()
+			<-start
+			errCh <- store.SaveNew(&persistence.Session{
+				AuditID:       "aud_savenew_race",
+				SchemaVersion: persistence.CurrentSessionSchemaVersion,
+				Status:        types.JobRunning,
+				OwnerPID:      os.Getpid(),
+				AuditType:     types.AuditCodeDelivery,
+				TotalRounds:   round,
+				Reviewers:     map[string]*persistence.ReviewerState{},
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	var okCount, existCount int
+	for rerr := range errCh {
+		switch {
+		case rerr == nil:
+			okCount++
+		case errors.Is(rerr, os.ErrExist):
+			existCount++
+		default:
+			t.Fatalf("unexpected concurrent SaveNew error: %v", rerr)
+		}
+	}
+	if okCount != 1 || existCount != racers-1 {
+		t.Fatalf("concurrent SaveNew: ok=%d exist=%d, want 1 and %d", okCount, existCount, racers-1)
+	}
+	if got := store.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
+	}
+}

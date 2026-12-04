@@ -73,6 +73,7 @@ func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, req.Sandbox.Root(), "app.go", 1, 1)}
 			res := &types.RoundResult{
 				Verdict: types.VerdictPass,
 				Summary: "ok " + req.AuditID,
@@ -84,10 +85,7 @@ func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
 				},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 			}
-			return engine.RoundOutcome{
-				Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
 		},
 	})
 
@@ -266,18 +264,23 @@ func TestCrossProcessOrchestratorHelper(t *testing.T) {
 						{CommandID: "stale_cmd_pass", Command: []string{"echo", "stale"}, Status: "executed", ExitCode: 0, Output: "stale ok"},
 					}
 				}
-				res := &types.RoundResult{Verdict: types.VerdictFail, Summary: "worker A"}
-				return engine.RoundOutcome{
-					Eval:         gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel:    req.Target,
-					ExecutedCmds: execCmds,
-					Attempts: []types.AttemptTelemetry{{
-						ModelAlias: req.Target.Alias,
-						Model:      req.Target.Model,
-						Succeeded:  false,
-						Usage:      types.TokenUsage{PromptTokens: 150, CompletionTokens: 100, TotalTokens: 250, Calls: 1, ReportedCalls: 1, UsageComplete: true},
-					}},
-				}, nil
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "worker A",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
+					},
+				}
+				out, verr := fakeValidatedOutcome(req, res, nil, execCmds, nil, nil)
+				out.Attempts = []types.AttemptTelemetry{{
+					ModelAlias: req.Target.Alias,
+					Model:      req.Target.Model,
+					Succeeded:  false,
+					Usage:      types.TokenUsage{PromptTokens: 150, CompletionTokens: 100, TotalTokens: 250, Calls: 1, ReportedCalls: 1, UsageComplete: true},
+				}}
+				return out, verr
 			},
 		}
 		reg := engine.NewRegistry()
@@ -323,12 +326,11 @@ func TestCrossProcessOrchestratorHelper(t *testing.T) {
 						TestIntegrityStatus: "SOLID",
 						CommandsRun:         execCmds,
 					},
+					Findings: []types.Finding{
+						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
+					},
 				}
-				return engine.RoundOutcome{
-					Eval:         gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel:    req.Target,
-					ExecutedCmds: execCmds,
-				}, nil
+				return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, execCmds, nil, nil)
 			},
 		}
 		reg := engine.NewRegistry()
@@ -368,10 +370,7 @@ func TestCrossProcessOrchestratorHelper(t *testing.T) {
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"},
 					},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, nil, nil, nil)
 			},
 		}
 		reg := engine.NewRegistry()
@@ -403,11 +402,11 @@ func TestCrossProcessOrchestratorHelper(t *testing.T) {
 						{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
 					},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"},
+					},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, nil, nil, nil)
 			},
 		}
 		reg := engine.NewRegistry()
@@ -460,16 +459,15 @@ func TestCrossProcessCancelNewAttemptAndLateWorkerPreserveNewerFailures(t *testi
 		reg.Register(&fakeEngine{
 			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 				res := &types.RoundResult{
-					Verdict: types.VerdictFail,
-					Summary: "round 1 fail",
+					Verdict:            types.VerdictFail,
+					Summary:            "round 1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					Findings: []types.Finding{
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
 					},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			},
 		})
 		svc := New(testConfig(), store, reg, pb)
@@ -564,16 +562,15 @@ func TestCrossProcessCancelNewAttemptAndLateWorkerPreserveNewerFailures(t *testi
 		reg.Register(&fakeEngine{
 			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 				res := &types.RoundResult{
-					Verdict: types.VerdictFail,
-					Summary: "round 1 fail",
+					Verdict:            types.VerdictFail,
+					Summary:            "round 1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					Findings: []types.Finding{
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
 					},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			},
 		})
 		svc := New(testConfig(), store, reg, pb)
@@ -699,16 +696,15 @@ func TestCrossProcessCompetingReverifyAttemptClaim(t *testing.T) {
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			res := &types.RoundResult{
-				Verdict: types.VerdictFail,
-				Summary: "r1 fail",
+				Verdict:            types.VerdictFail,
+				Summary:            "r1 fail",
+				DerivedInvariants:  testPassInvariants(),
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings: []types.Finding{
 					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
 				},
 			}
-			return engine.RoundOutcome{
-				Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -826,16 +822,7 @@ func TestCodeDeliveryPassAndNonGitPassBindingContracts(t *testing.T) {
 				},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 			}
-			return engine.RoundOutcome{
-				Eval: gate.EvalOutput{
-					Result:                   res,
-					ConsumesSubstantiveRound: true,
-					PolicyVersion:            gate.CurrentPolicyVersion,
-					VerifiedStage1Citations:  []types.VerifiedStage1Citation{{Path: "app.go", StartLine: 1, EndLine: 2}},
-				},
-				UsedModel:         req.Target,
-				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA}},
-			}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA}}, nil, nil, nil)
 		},
 	})
 	svcGit := New(testConfig(), storeGit, regGit, pb)
@@ -885,11 +872,7 @@ func TestCodeDeliveryPassAndNonGitPassBindingContracts(t *testing.T) {
 	regNG := engine.NewRegistry()
 	regNG.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			res := &types.RoundResult{Verdict: types.VerdictPass, Summary: "non-git pass"}
-			return engine.RoundOutcome{
-				Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, testPassResult("non-git pass"), []types.FileEvidence{testFileEvidence(t, nonGitDir, "main.go", 1, 1)}, nil, nil, nil)
 		},
 	})
 	svcNG := New(testConfig(), storeNG, regNG, pb)
@@ -992,6 +975,10 @@ func TestMultiModelFailingOnlyReevaluatesLegacyCachedReviewer(t *testing.T) {
 	}
 	fe := &fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			var findings []types.Finding
+			if req.Target.Alias == "codex-gpt" {
+				findings = []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}}
+			}
 			res := &types.RoundResult{
 				Verdict: types.VerdictPass,
 				Summary: "v2 evaluated pass " + req.Target.Alias,
@@ -1002,12 +989,9 @@ func TestMultiModelFailingOnlyReevaluatesLegacyCachedReviewer(t *testing.T) {
 					{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"},
 				},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           findings,
 			}
-			return engine.RoundOutcome{
-				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel:         req.Target,
-				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 1, Source: "read_file", ContentSHA256: appSHA}},
-			}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 1, Source: "read_file", ContentSHA256: appSHA}}, nil, nil, nil)
 		},
 	}
 	reg := engine.NewRegistry()
@@ -1070,13 +1054,15 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 			switch mode.Load().(string) {
 			case "fail":
 				res := &types.RoundResult{
-					Verdict: types.VerdictFail,
-					Summary: "r1 fail",
+					Verdict:            types.VerdictFail,
+					Summary:            "r1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					Findings: []types.Finding{
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
 					},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			case "cancel":
 				close(startedCancel)
 				<-releaseCancel
@@ -1085,13 +1071,15 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 				return engine.RoundOutcome{}, fmt.Errorf("upstream 502 error")
 			case "triage":
 				res := &types.RoundResult{
-					Verdict: types.VerdictFail,
-					Summary: "triage alignment",
+					Verdict:            types.VerdictFail,
+					Summary:            "triage alignment",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					Findings: []types.Finding{
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
 					},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: false}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			default:
 				res := &types.RoundResult{
 					Verdict: types.VerdictPass,
@@ -1107,7 +1095,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"},
 					},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, nil, nil, nil)
 			}
 		},
 	})
@@ -1367,21 +1355,16 @@ func TestMultiModelFailingOnlyBackfilledReusedReviewerWithholdsPass(t *testing.T
 						},
 						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					}
-					return engine.RoundOutcome{
-						Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-						UsedModel:         req.Target,
-						InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
-					}, nil
+					return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}}, nil, nil, nil)
 				}
 				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Summary:  "r1 codex fail",
-					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+					Verdict:            types.VerdictFail,
+					Summary:            "r1 codex fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			}
 
 			// Round 2 (failing_only): only codex-gpt should run. Pause mid-round so late failure can backfill onto claude-opus!
@@ -1399,11 +1382,7 @@ func TestMultiModelFailingOnlyBackfilledReusedReviewerWithholdsPass(t *testing.T
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
 			}
-			return engine.RoundOutcome{
-				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel:         req.Target,
-				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
-			}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}}, nil, nil, nil)
 		},
 	}
 	reg := engine.NewRegistry()
@@ -1533,19 +1512,15 @@ func TestLegacyUntrackedSessionCurrentRoundFailedCmdNoSpuriousLateGateNote(t *te
 				{CommandID: "test", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 1, Output: "FAIL"},
 			}
 			res := &types.RoundResult{
-				Verdict: types.VerdictFail,
-				Summary: "current round failed test",
+				Verdict:           types.VerdictFail,
+				Summary:           "current round failed test",
+				DerivedInvariants: testPassInvariants(),
 				Stage2CodeAndTests: types.Stage2Result{
 					TestIntegrityStatus: "SOLID",
 					CommandsRun:         execCmds,
 				},
-				GateNotes: []string{`Rule 2: verifier command "test" failed (status=executed exit=1)`},
 			}
-			return engine.RoundOutcome{
-				Eval:         gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel:    req.Target,
-				ExecutedCmds: execCmds,
-			}, nil
+			return fakeValidatedOutcome(req, res, nil, execCmds, nil, nil)
 		},
 	}
 	reg := engine.NewRegistry()
@@ -1616,14 +1591,13 @@ func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testi
 			switch phase.Load() {
 			case 1:
 				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Summary:  "r1 fail",
-					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+					Verdict:            types.VerdictFail,
+					Summary:            "r1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			case 2:
 				// Attempt A: paused until after Attempt B completes PASS!
 				close(attemptAStarted)
@@ -1631,17 +1605,20 @@ func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testi
 				execCmds := []types.ExecutedCommandResult{
 					{CommandID: "late_post_pass_fail", Command: []string{"false"}, Status: "executed", ExitCode: 1, Output: "late fail"},
 				}
-				res := &types.RoundResult{Verdict: types.VerdictFail, Summary: "late worker A failed"}
-				return engine.RoundOutcome{
-					Eval:         gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel:    req.Target,
-					ExecutedCmds: execCmds,
-					Attempts: []types.AttemptTelemetry{{
-						ModelAlias: req.Target.Alias,
-						Model:      req.Target.Model,
-						Usage:      types.TokenUsage{PromptTokens: 60, CompletionTokens: 40, TotalTokens: 100, Calls: 1, ReportedCalls: 1, UsageComplete: true},
-					}},
-				}, nil
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "late worker A failed",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				}
+				out, verr := fakeValidatedOutcome(req, res, nil, execCmds, nil, nil)
+				out.Attempts = []types.AttemptTelemetry{{
+					ModelAlias: req.Target.Alias,
+					Model:      req.Target.Model,
+					Usage:      types.TokenUsage{PromptTokens: 60, CompletionTokens: 40, TotalTokens: 100, Calls: 1, ReportedCalls: 1, UsageComplete: true},
+				}}
+				return out, verr
 			default:
 				// Attempt B: completes PASS with 400 tokens.
 				res := &types.RoundResult{
@@ -1656,17 +1633,14 @@ func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testi
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{
-					Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel:         req.Target,
-					InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
-					Attempts: []types.AttemptTelemetry{{
-						ModelAlias: req.Target.Alias,
-						Model:      req.Target.Model,
-						Succeeded:  true,
-						Usage:      types.TokenUsage{PromptTokens: 250, CompletionTokens: 150, TotalTokens: 400, Calls: 1, ReportedCalls: 1, UsageComplete: true},
-					}},
-				}, nil
+				out, verr := fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}}, nil, nil, nil)
+				out.Attempts = []types.AttemptTelemetry{{
+					ModelAlias: req.Target.Alias,
+					Model:      req.Target.Model,
+					Succeeded:  true,
+					Usage:      types.TokenUsage{PromptTokens: 250, CompletionTokens: 150, TotalTokens: 400, Calls: 1, ReportedCalls: 1, UsageComplete: true},
+				}}
+				return out, verr
 			}
 		},
 	}
@@ -1766,11 +1740,13 @@ func TestMultiModelAllProvidersFailPreservesHumanApproval(t *testing.T) {
 				return engine.RoundOutcome{}, fmt.Errorf("provider %s 503 unavailable", req.Target.Alias)
 			}
 			res := &types.RoundResult{
-				Verdict:  types.VerdictFail,
-				Summary:  "r1 fail",
-				Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				Verdict:            types.VerdictFail,
+				Summary:            "r1 fail",
+				DerivedInvariants:  testPassInvariants(),
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 			}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -1834,11 +1810,13 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			if round.Load() == 1 {
 				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Summary:  "r1 fail",
-					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+					Verdict:            types.VerdictFail,
+					Summary:            "r1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			}
 			res := &types.RoundResult{
 				Verdict: types.VerdictPass,
@@ -1852,7 +1830,7 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
 			}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -1948,11 +1926,7 @@ func TestCancelledUnclaimedReverifyDoesNotOverwriteCompletedPass(t *testing.T) {
 				},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 			}
-			return engine.RoundOutcome{
-				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel:         req.Target,
-				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
-			}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}}, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -2019,11 +1993,13 @@ func TestNeedsHostEvidenceDeferralPreservesHumanApproval(t *testing.T) {
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			if phase.Load() == 1 {
 				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Summary:  "r1 fail",
-					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+					Verdict:            types.VerdictFail,
+					Summary:            "r1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			}
 			res := &types.RoundResult{
 				Verdict: types.VerdictNeedsHostEvidence,
@@ -2040,11 +2016,7 @@ func TestNeedsHostEvidenceDeferralPreservesHumanApproval(t *testing.T) {
 				},
 				Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
 			}
-			return engine.RoundOutcome{
-				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: false, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel:         req.Target,
-				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
-			}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}}, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -2142,21 +2114,26 @@ func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
 			switch phase.Load() {
 			case 1:
 				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Summary:  "r1 fail",
-					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+					Verdict:            types.VerdictFail,
+					Summary:            "r1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			case 2:
 				close(attemptAStarted)
 				<-releaseAttemptA
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: &types.RoundResult{Verdict: types.VerdictFail}, ConsumesSubstantiveRound: true},
-					UsedModel: req.Target,
-					ExecutedCmds: []types.ExecutedCommandResult{
-						{CommandID: "late_fail_cmd", Command: []string{"false"}, Status: "executed", ExitCode: 1, Output: "late fail"},
-					},
-				}, nil
+				execCmds := []types.ExecutedCommandResult{
+					{CommandID: "late_fail_cmd", Command: []string{"false"}, Status: "executed", ExitCode: 1, Output: "late fail"},
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				}
+				return fakeValidatedOutcome(req, res, nil, execCmds, nil, nil)
 			default:
 				res := &types.RoundResult{
 					Verdict: types.VerdictPass,
@@ -2170,11 +2147,7 @@ func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{
-					Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel:         req.Target,
-					InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
-				}, nil
+				return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}}, nil, nil, nil)
 			}
 		},
 	}
@@ -2308,11 +2281,13 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			if phase.Load() == 1 {
 				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Summary:  "r1 fail",
-					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+					Verdict:            types.VerdictFail,
+					Summary:            "r1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			}
 			res := &types.RoundResult{
 				Verdict: types.VerdictPass,
@@ -2326,11 +2301,7 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
 			}
-			return engine.RoundOutcome{
-				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel:         req.Target,
-				InspectedEvidence: []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}},
-			}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA, ContentLFSHA256: appSHA}}, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -2434,18 +2405,17 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 				return engine.RoundOutcome{}, ctx.Err()
 			}
 
-			if req.SubstantiveRound == 1 {
+			if req.Round == 1 {
 				res := &types.RoundResult{
-					Verdict: types.VerdictFail,
-					Summary: "round 1 fail",
+					Verdict:            types.VerdictFail,
+					Summary:            "round 1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 					Findings: []types.Finding{
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
 					},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			}
 
 			res := &types.RoundResult{
@@ -2462,10 +2432,7 @@ func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *
 					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"},
 				},
 			}
-			return engine.RoundOutcome{
-				Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, req.Sandbox.Root(), "app.go", 1, 1)}, nil, nil, nil)
 		},
 	})
 

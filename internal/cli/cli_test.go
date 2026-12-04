@@ -1726,8 +1726,8 @@ models:
 					break
 				}
 			}
-			if foundLine == "" || !strings.Contains(foundLine, "ovr_[REDACTED]") {
-				t.Fatalf("expected %q line to include redacted placeholder ovr_[REDACTED], got line=%q\nfull stdout:\n%s", linePrefix, foundLine, out.String())
+			if foundLine == "" || (!strings.Contains(foundLine, "ovr_[REDACTED]") && !strings.Contains(foundLine, sandbox.RedactionMarker)) {
+				t.Fatalf("expected %q line to include redacted placeholder ovr_[REDACTED] or %s, got line=%q\nfull stdout:\n%s", linePrefix, sandbox.RedactionMarker, foundLine, out.String())
 			}
 		}
 	})

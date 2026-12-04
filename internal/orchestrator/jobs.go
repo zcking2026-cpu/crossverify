@@ -92,23 +92,40 @@ func (jm *jobManager) SnapshotState(auditID string) (job *activeJob, running boo
 }
 
 func (jm *jobManager) Reserve(auditID string, placeholder *activeJob) (failedSave failedSaveState, hasFailedSave bool, err error) {
+	_, _, failedSave, hasFailedSave, err = jm.ReserveOrReplay(auditID, placeholder, "", "")
+	return failedSave, hasFailedSave, err
+}
+
+func (jm *jobManager) ReserveOrReplay(auditID string, placeholder *activeJob, idempKey, idempFP string) (existing *activeJob, replay bool, failedSave failedSaveState, hasFailedSave bool, err error) {
 	if placeholder == nil {
-		return failedSaveState{}, false, errors.New("placeholder job is required")
+		return nil, false, failedSaveState{}, false, errors.New("placeholder job is required")
 	}
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
 	if jm.active == nil {
 		jm.active = map[string]*activeJob{}
 	}
-	if _, running := jm.active[auditID]; running {
-		return failedSaveState{}, false, fmt.Errorf("audit %s is currently running; wait for completion or cancel before reverifying", auditID)
+	if cur, running := jm.active[auditID]; running && cur != nil {
+		if idempKey != "" {
+			sameKey, sameFP := cur.matchesIdempotency(idempKey, idempFP)
+			if sameKey && sameFP {
+				return cur, true, failedSaveState{}, false, nil
+			}
+			if sameKey && !sameFP {
+				return nil, false, failedSaveState{}, false, fmt.Errorf("IDEMPOTENCY_CONFLICT: idempotency_key %q is already in use for a different request", idempKey)
+			}
+		}
+		return nil, false, failedSaveState{}, false, fmt.Errorf("audit %s is currently running; wait for completion or cancel before reverifying", auditID)
+	}
+	if idempKey != "" {
+		placeholder.setIdempotency(idempKey, idempFP)
 	}
 	failedSave, hasFailedSave = jm.failedSaves[auditID]
 	jm.active[auditID] = placeholder
 	if len(jm.active) > jm.activePeak {
 		jm.activePeak = len(jm.active)
 	}
-	return failedSave, hasFailedSave, nil
+	return nil, false, failedSave, hasFailedSave, nil
 }
 
 func (jm *jobManager) Register(auditID string, job *activeJob) {
@@ -293,6 +310,8 @@ type activeJob struct {
 	cancel      context.CancelFunc
 	cancelled   bool
 	attemptID   string
+	idempKey    string
+	idempFP     string
 	done        chan struct{}
 	progress    types.ProgressSnapshot
 	saveErr     error
@@ -321,12 +340,54 @@ func newPlaceholderJob(auditID, attemptID, activity string, cancelFn context.Can
 }
 
 func (j *activeJob) markCancelled() (string, context.CancelFunc) {
+	attemptID, cancelFn, _ := j.markCancelledIfAttempt("")
+	return attemptID, cancelFn
+}
+
+func (j *activeJob) markCancelledIfAttempt(expectedAttemptID string) (string, context.CancelFunc, bool) {
 	j.mu.Lock()
+	if expectedAttemptID != "" && j.attemptID != expectedAttemptID {
+		attemptID := j.attemptID
+		j.mu.Unlock()
+		return attemptID, nil, false
+	}
 	j.cancelled = true
 	attemptID := j.attemptID
 	cancelFn := j.cancel
 	j.mu.Unlock()
-	return attemptID, cancelFn
+	return attemptID, cancelFn, true
+}
+
+func (j *activeJob) setIdempotency(key, fp string) {
+	j.mu.Lock()
+	j.idempKey = key
+	j.idempFP = fp
+	j.mu.Unlock()
+}
+
+func (j *activeJob) matchesIdempotency(key, fp string) (sameKey, sameFP bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if key == "" || j.idempKey != key {
+		return false, false
+	}
+	return true, j.idempFP == fp
+}
+
+func (j *activeJob) attachPrepCancel(attemptID string, cancelFn context.CancelFunc) bool {
+	j.mu.Lock()
+	alreadyCancelled := j.cancelled
+	if attemptID != "" {
+		j.attemptID = attemptID
+	}
+	j.cancel = func() {
+		j.markCancelled()
+		if cancelFn != nil {
+			cancelFn()
+		}
+	}
+	j.mu.Unlock()
+	return alreadyCancelled
 }
 
 func (j *activeJob) isCancelled() bool {

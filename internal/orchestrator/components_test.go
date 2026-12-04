@@ -748,16 +748,13 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 					},
 					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}, testPassCmds(), nil, nil)
 			},
 		})
 
 		cfg := testConfig()
 		var valHookCalled atomic.Bool
-		d := newRoundDispatcher(cfg, store, reg, locks, jobs, func(id string) {
+		d := newRoundDispatcher(cfg, store, nil, reg, nil, locks, jobs, func(id string) {
 			if id == "aud_disp_iso" {
 				valHookCalled.Store(true)
 			}
@@ -829,18 +826,17 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 		reg := engine.NewRegistry()
 		reg.Register(&fakeEngine{
 			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-				if req.SubstantiveRound == 1 {
+				if req.Round == 1 {
 					res := &types.RoundResult{
-						Verdict: types.VerdictFail,
-						Summary: "round 1 fail",
+						Verdict:            types.VerdictFail,
+						Summary:            "round 1 fail",
+						DerivedInvariants:  testPassInvariants(),
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 						Findings: []types.Finding{
 							{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"},
 						},
 					}
-					return engine.RoundOutcome{
-						Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-						UsedModel: req.Target,
-					}, nil
+					return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 				}
 				res := &types.RoundResult{
 					Verdict: types.VerdictPass,
@@ -856,18 +852,15 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"},
 					},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}, nil, nil, nil)
 			},
 		})
 
 		cfg := testConfig()
 		var prepHook func(string)
-		d := newRoundDispatcher(cfg, store, reg, locks, jobs, nil)
+		d := newRoundDispatcher(cfg, store, nil, reg, nil, locks, jobs, nil)
 		rc := newRecoveryCoordinator(store, locks, jobs, func() time.Duration { return 50 * time.Millisecond }, nil)
-		coord := newRoundCoordinator(cfg, store, prompts.NewBuilder(""), locks, jobs, d, func(id string) {
+		coord := newRoundCoordinator(cfg, store, nil, prompts.NewBuilder(""), locks, jobs, d, func(id string) {
 			if prepHook != nil {
 				prepHook(id)
 			}
@@ -987,34 +980,18 @@ func TestWorkstream3GateWiringBackfillMaxRoundsAndStagedDigestConsistency(t *tes
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
 			res := &types.RoundResult{
 				Verdict:            types.VerdictPass,
 				DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
 				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 			}
-			evalIn := gate.EvalInput{
-				AuditType:            types.AuditCodeDelivery,
-				WorkspaceRoot:        ws,
-				SubstantiveRound:     1,
-				MaxRounds:            3,
-				InspectedEvidence:    []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: "sha-app"}},
-				InspectedStagedPaths: []string{"app.go"},
-				HostCommandOutputs:   []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
-				Result:               res,
-			}
-			evalOut := gate.EvaluateRound(evalIn)
-			return engine.RoundOutcome{
-				Eval:                 evalOut,
-				UsedModel:            req.Target,
-				InspectedEvidence:    evalIn.InspectedEvidence,
-				InspectedStagedPaths: evalIn.InspectedStagedPaths,
-				CitedWorkspacePaths:  []string{"app.go"},
-			}, nil
+			return fakeValidatedOutcome(req, res, ev, nil, []string{"app.go"}, nil)
 		},
 	})
 	cfg := testConfig()
-	d := newRoundDispatcher(cfg, store, reg, locks, jobs, nil)
+	d := newRoundDispatcher(cfg, store, nil, reg, nil, locks, jobs, nil)
 	sb, err := sandbox.New(ws, nil, nil)
 	if err != nil {
 		t.Fatalf("sandbox.New: %v", err)
@@ -1052,8 +1029,10 @@ func TestWorkstream3GateWiringBackfillMaxRoundsAndStagedDigestConsistency(t *tes
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	appEV := testFileEvidence(t, ws, "app.go", 1, 2)
 	wantDigest := gate.ComputeEvidenceDigest(gate.EvidenceDigestInput{
-		InspectedEvidence:       []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: "sha-app"}},
+		InspectedEvidence:       []types.FileEvidence{appEV},
+		ExecutedCmds:            []types.ExecutedCommandResult{},
 		HostCommandOutputs:      []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
 		InspectedStagedPaths:    []string{"app.go"},
 		VerifiedStage1Citations: loaded.Reviewers["claude-opus"].VerifiedStage1Citations,
@@ -1071,13 +1050,23 @@ func buildBlockingGitShimDir(t *testing.T) string {
 	src := `package main
 import (
 	"os"
+	"strconv"
 	"time"
 )
 func main() {
 	if p := os.Getenv("CROSSVERIFY_GIT_SHIM_STARTED"); p != "" {
 		_ = os.WriteFile(p, []byte("started"), 0o600)
 	}
-	time.Sleep(5 * time.Second)
+	sleepDur := 5 * time.Second
+	if raw := os.Getenv("CROSSVERIFY_GIT_SHIM_SLEEP_MS"); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			sleepDur = time.Duration(ms) * time.Millisecond
+		}
+	}
+	time.Sleep(sleepDur)
+	if os.Getenv("CROSSVERIFY_GIT_SHIM_EXIT128") == "1" {
+		os.Exit(128)
+	}
 }
 `
 	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
@@ -1098,7 +1087,7 @@ func main() {
 func TestStartAuditPreSaveReservationAndCtxCancel(t *testing.T) {
 	shimDir := buildBlockingGitShimDir(t)
 
-	t.Run("cancelled_ctx_during_git_collect_does_not_strand_job_or_launch", func(t *testing.T) {
+	t.Run("pre_claim_ctx_cancel_aborts_cleanly_and_post_claim_ctx_cancel_detaches", func(t *testing.T) {
 		ws := t.TempDir()
 		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600); err != nil {
 			t.Fatalf("write app.go: %v", err)
@@ -1113,16 +1102,38 @@ func TestStartAuditPreSaveReservationAndCtxCancel(t *testing.T) {
 		reg.Register(&fakeEngine{
 			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 				engineCalls.Add(1)
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: &types.RoundResult{Verdict: types.VerdictPass}, ConsumesSubstantiveRound: true},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, testPassResult("ok"), []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, testPassCmds(), nil, nil)
 			},
 		})
 		svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
+		// 1. Pre-claim RPC cancel creates zero session and zero engine calls.
+		preCancelCtx, preCancel := context.WithCancel(context.Background())
+		preCancel()
+		if _, perr := svc.StartAudit(preCancelCtx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "pre-claim cancel",
+			AuditType:     types.AuditCodeDelivery,
+			DeliveryMode:  types.DeliveryPreCommit,
+			CallerFamily:  "google",
+			WaitSeconds:   intPtr(0),
+		}, "", nil); !errors.Is(perr, context.Canceled) {
+			t.Fatalf("pre-claim cancelled StartAudit err = %v, want context.Canceled", perr)
+		}
+		if engineCalls.Load() != 0 {
+			t.Fatalf("pre-claim cancelled StartAudit must NOT invoke engine (calls=%d)", engineCalls.Load())
+		}
+		preSessions, lerr := store.ListSessions()
+		if lerr != nil || len(preSessions) != 0 {
+			t.Fatalf("pre-claim cancelled StartAudit created sessions=%d err=%v, want 0", len(preSessions), lerr)
+		}
+
+		// 2. Post-claim RPC ctx cancel during slow git collect detaches onto background attempt
+		// and finishes the claimed session without stranding JobRunning.
 		startedMarker := filepath.Join(t.TempDir(), "git_started")
 		t.Setenv("CROSSVERIFY_GIT_SHIM_STARTED", startedMarker)
+		t.Setenv("CROSSVERIFY_GIT_SHIM_SLEEP_MS", "80")
+		t.Setenv("CROSSVERIFY_GIT_SHIM_EXIT128", "1")
 		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1140,7 +1151,7 @@ func TestStartAuditPreSaveReservationAndCtxCancel(t *testing.T) {
 				AuditType:     types.AuditCodeDelivery,
 				DeliveryMode:  types.DeliveryPreCommit,
 				CallerFamily:  "google",
-				WaitSeconds:   intPtr(0),
+				WaitSeconds:   intPtr(5),
 			}, "", nil)
 			outCh <- startOut{resp: resp, err: serr}
 		}()
@@ -1159,23 +1170,23 @@ func TestStartAuditPreSaveReservationAndCtxCancel(t *testing.T) {
 		cancel()
 
 		res := <-outCh
-		if res.err == nil {
-			t.Fatalf("StartAudit expected error after ctx cancel during git collect, got resp=%+v", res.resp)
-		}
-		if engineCalls.Load() != 0 {
-			t.Fatalf("StartAudit must NOT launch background round after ctx cancel (calls=%d)", engineCalls.Load())
-		}
-		if got := svc.jobs.ActiveCount(); got != 0 {
-			t.Fatalf("jobs.ActiveCount() = %d after cancelled StartAudit, want 0", got)
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("StartAudit expected context.Canceled for RPC waiter after claim commit, got resp=%+v err=%v", res.resp, res.err)
 		}
 		sessions, lerr := store.ListSessions()
-		if lerr != nil {
-			t.Fatalf("ListSessions: %v", lerr)
+		if lerr != nil || len(sessions) != 1 {
+			t.Fatalf("expected 1 durable session after post-claim cancel, got %d (err=%v)", len(sessions), lerr)
 		}
-		for _, s := range sessions {
-			if s.Status == types.JobRunning {
-				t.Fatalf("cancelled StartAudit stranded JobRunning session %s on disk (owner=%d active=%+v)", s.AuditID, s.OwnerPID, s.ActiveAttempt)
-			}
+		auditID := sessions[0].AuditID
+		doneResp, gerr := svc.GetStatusWithDetail(context.Background(), auditID, 10, "full", nil)
+		if gerr != nil || doneResp.Status != types.JobCompleted || doneResp.Verdict != types.VerdictPass {
+			t.Fatalf("detached durable attempt must complete PASS, got resp=%+v err=%v", doneResp, gerr)
+		}
+		if engineCalls.Load() != 1 {
+			t.Fatalf("detached attempt should run once, got calls=%d", engineCalls.Load())
+		}
+		if got := svc.jobs.ActiveCount(); got != 0 {
+			t.Fatalf("jobs.ActiveCount() = %d after detached completion, want 0", got)
 		}
 	})
 
@@ -1194,10 +1205,7 @@ func TestStartAuditPreSaveReservationAndCtxCancel(t *testing.T) {
 		reg.Register(&fakeEngine{
 			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 				engineCalls.Add(1)
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: &types.RoundResult{Verdict: types.VerdictPass}, ConsumesSubstantiveRound: true},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, testPassResult("ok"), []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, testPassCmds(), nil, nil)
 			},
 		})
 		svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -1277,14 +1285,13 @@ func TestFailedCancelSaveRecordsFailedSaveAndRecovers(t *testing.T) {
 		reg.Register(&fakeEngine{
 			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Summary:  "r1 fail",
-					Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+					Verdict:            types.VerdictFail,
+					Summary:            "r1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			},
 		})
 		svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -1465,22 +1472,7 @@ func TestTriageOnlyOnPriorPassRevokesPassBindingAndClearsLegacyVerifiedFields(t 
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 			}
 			ev := []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA}}
-			return engine.RoundOutcome{
-				Eval: gate.EvaluateRound(gate.EvalInput{
-					AuditType:          req.AuditType,
-					DeliveryMode:       req.DeliveryMode,
-					TriageOnly:         req.TriageOnly,
-					WorkspaceRoot:      ws,
-					SubstantiveRound:   req.SubstantiveRound,
-					MaxRounds:          req.MaxRounds,
-					InspectedEvidence:  ev,
-					HostCommandOutputs: req.HostCommandOutputs,
-					Result:             res,
-				}),
-				UsedModel:           req.Target,
-				InspectedEvidence:   ev,
-				CitedWorkspacePaths: []string{"app.go"},
-			}, nil
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -1669,7 +1661,7 @@ func TestDeterminismComputeCodeRevHashAndDriftedArtifactOrder(t *testing.T) {
 
 	t.Run("prepareReviewerOutcome_drifted_artifact_order_deterministic", func(t *testing.T) {
 		ws := t.TempDir()
-		d := newRoundDispatcher(testConfig(), nil, engine.NewRegistry(), nil, nil, nil)
+		d := newRoundDispatcher(testConfig(), nil, nil, engine.NewRegistry(), nil, nil, nil, nil)
 		opts := roundLaunchOptions{
 			artifactHashes: map[string]string{
 				"z_spec.md": "expected-z",
@@ -1681,8 +1673,8 @@ func TestDeterminismComputeCodeRevHashAndDriftedArtifactOrder(t *testing.T) {
 			res := &types.RoundResult{Verdict: types.VerdictPass}
 			r := modelExecResult{
 				alias: "m1",
+				eval:  gate.EvalOutput{Result: res},
 				outcome: engine.RoundOutcome{
-					Eval: gate.EvalOutput{Result: res},
 					InspectedEvidence: []types.FileEvidence{
 						{Path: "z_spec.md", ContentSHA256: "drifted"},
 						{Path: "a_spec.md", ContentSHA256: "drifted"},
@@ -1855,8 +1847,7 @@ func TestJobManagerFailedSavesBoundedEvictionAndReclaim(t *testing.T) {
 		reg := engine.NewRegistry()
 		reg.Register(&fakeEngine{
 			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-				res := &types.RoundResult{Verdict: types.VerdictPass, Summary: "ok"}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, testPassResult("ok"), nil, testPassCmds(), nil, nil)
 			},
 		})
 		svc1 := New(testConfig(), store1, reg, prompts.NewBuilder(""))
@@ -1977,21 +1968,7 @@ func TestTwoServiceSamePIDCancelSaveFailureDoesNotPoisonNonOwnerReverify(t *test
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 			}
 			ev := []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: appSHA}}
-			return engine.RoundOutcome{
-				Eval: gate.EvaluateRound(gate.EvalInput{
-					AuditType:          req.AuditType,
-					DeliveryMode:       req.DeliveryMode,
-					WorkspaceRoot:      ws,
-					SubstantiveRound:   req.SubstantiveRound,
-					MaxRounds:          req.MaxRounds,
-					InspectedEvidence:  ev,
-					HostCommandOutputs: req.HostCommandOutputs,
-					Result:             res,
-				}),
-				UsedModel:           req.Target,
-				InspectedEvidence:   ev,
-				CitedWorkspacePaths: []string{"app.go"},
-			}, nil
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
 		},
 	})
 	regB := engine.NewRegistry()

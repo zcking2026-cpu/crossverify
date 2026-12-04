@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,13 +15,17 @@ import (
 	"crossverify/internal/gate"
 	"crossverify/internal/pathutil"
 	"crossverify/internal/persistence"
+	"crossverify/internal/roles"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
 
-var errPreLaunchCancelled = errors.New("orchestrator: reverify cancelled before launch")
+var (
+	errPreLaunchCancelled       = errors.New("orchestrator: reverify cancelled before launch")
+	errReverifyIdempotentReplay = errors.New("orchestrator: reverify idempotency replay")
+)
 
 type reverifyPrepResult struct {
 	updatedRequest        persistence.PersistedAuditSpec
@@ -55,21 +60,51 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 	if err := config.ValidateOverrideMaxTurns(req.MaxTurns); err != nil {
 		return "", nil, nil, err
 	}
+	if req.CostBudgetUSD < 0 || math.IsNaN(req.CostBudgetUSD) || math.IsInf(req.CostBudgetUSD, 0) {
+		return "", nil, nil, errors.New("cost_budget_usd must be a non-negative finite number")
+	}
+	if _, err := normalizeDetailMode(req.Detail, "full"); err != nil {
+		return "", nil, nil, err
+	}
+
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	var idempFP string
+	if idempKey != "" {
+		idempFP = computeReverifyRequestFingerprint(req)
+	}
 
 	// Atomically reserve req.AuditID in jobs BEFORE loading/mutating session to prevent TOCTOU races.
-	// F-012: Wire a real cancellable prepCtx into the placeholder so Cancel() during snapshot preparation
-	// immediately interrupts Git/artifact prep and prevents launching the provider round.
-	prepCtx, prepCancel := context.WithCancel(ctx)
-	placeholder := newPlaceholderJob(req.AuditID, "", "preparing re-verification round", prepCancel)
-	failedSave, hasFailedSave, err := rc.jobs.Reserve(req.AuditID, placeholder)
+	// Pre-claim context tracks caller ctx ONLY until Step A claims ActiveAttempt on disk; upon claim commit
+	// prep is detached onto a background context cancellable ONLY via placeholder/verify_cancel (F-009, INV-8).
+	preCtx, preCancel := context.WithCancel(ctx)
+	activeCancel := preCancel
+	placeholder := newPlaceholderJob(req.AuditID, "", "preparing re-verification round", preCancel)
+	existingJob, inFlightReplay, failedSave, hasFailedSave, err := rc.jobs.ReserveOrReplay(req.AuditID, placeholder, idempKey, idempFP)
 	if err != nil {
-		prepCancel()
+		preCancel()
+		if idempKey != "" {
+			if preSess, lerr := rc.store.Load(req.AuditID); lerr == nil && preSess != nil {
+				if rec, ok := preSess.ReverifyReceipts[idempKey]; ok {
+					if rec.RequestFingerprint != idempFP {
+						return "", nil, nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: reverify idempotency_key %q already committed with different parameters", idempKey)
+					}
+					if curActive, okActive := rc.jobs.GetActive(req.AuditID); okActive && curActive != nil && curActive.attempt() == rec.AttemptID {
+						return req.AuditID, curActive, nil, nil
+					}
+					return req.AuditID, nil, buildAuditResponse(preSess), nil
+				}
+			}
+		}
 		return "", nil, nil, err
+	}
+	if inFlightReplay && existingJob != nil {
+		preCancel()
+		return req.AuditID, existingJob, nil, nil
 	}
 
 	launched := false
 	defer func() {
-		prepCancel()
+		activeCancel()
 		if !launched {
 			rc.jobs.Complete(req.AuditID, placeholder)
 			close(placeholder.done)
@@ -162,7 +197,15 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		defer unlock()
 
 		claimed, txErr := rc.store.UpdateTx(req.AuditID, func(diskSess *persistence.Session, tx *session.StoreTx) error {
-			if placeholder.isCancelled() || prepCtx.Err() != nil {
+			if idempKey != "" {
+				if existing, ok := diskSess.ReverifyReceipts[idempKey]; ok {
+					if existing.RequestFingerprint != idempFP {
+						return fmt.Errorf("IDEMPOTENCY_CONFLICT: reverify idempotency_key %q already committed with different parameters", idempKey)
+					}
+					return errReverifyIdempotentReplay
+				}
+			}
+			if placeholder.isCancelled() || preCtx.Err() != nil {
 				return errPreLaunchCancelled
 			}
 			if diskSess.Status == types.JobRunning && !matchesFailedSave(failedSave, hasFailedSave, diskSess) {
@@ -183,6 +226,21 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 			diskSess.LastError = ""
 			diskSess.UpdatedAt = attemptStart
 			diskSess.ActiveAttempt = &persistence.ActiveAttempt{AttemptID: attemptID, StartedAt: attemptStart}
+			if idempKey != "" {
+				if diskSess.ReverifyReceipts == nil {
+					diskSess.ReverifyReceipts = map[string]types.OpReceipt{}
+				}
+				diskSess.ReverifyReceipts[idempKey] = types.OpReceipt{
+					Key:                idempKey,
+					RequestFingerprint: idempFP,
+					ResourceID:         req.AuditID,
+					AttemptID:          attemptID,
+					Round:              diskSess.TotalRounds + 1,
+					Status:             "claimed",
+					RecordedAt:         attemptStart,
+				}
+				diskSess.ReverifyReceipts = pruneOpReceipts(diskSess.ReverifyReceipts, attemptStart)
+			}
 			diskSess.Progress = types.ProgressSnapshot{
 				AuditID:   diskSess.AuditID,
 				Status:    types.JobRunning,
@@ -199,6 +257,9 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		return claimed, nil
 	}()
 	if claimErr != nil {
+		if errors.Is(claimErr, errReverifyIdempotentReplay) {
+			return req.AuditID, nil, nil, nil
+		}
 		if errors.Is(claimErr, errPreLaunchCancelled) {
 			resp, cerr := abortPreLaunchCancel("", attemptStart)
 			return req.AuditID, nil, resp, cerr
@@ -206,6 +267,15 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		return "", nil, nil, claimErr
 	}
 	rc.jobs.ClearFailedSave(req.AuditID)
+
+	// Exact Claim-Commit Context Detachment (F-009, INV-8): Step A committed the durable claim; detach
+	// preparation and Step B from RPC ctx onto a background context owned by placeholder/attemptID.
+	prepCtx, prepCancel := context.WithCancel(context.Background())
+	if placeholder.attachPrepCancel(attemptID, prepCancel) {
+		prepCancel()
+	}
+	preCancel()
+	activeCancel = prepCancel
 
 	// Run preparation + test prep hook STRICTLY OUTSIDE locks.
 	prepRes := rc.prepareReverifyRound(prepCtx, claimSess, priorStatus, req, validatedOpts, sb, trustWarnings)
@@ -257,12 +327,25 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 
 	isSubstRev := launchSess.SubstantiveRound > 0
 	sysPrompt := rc.prompts.SystemPrompt(launchSess.AuditType, sb.TrustedCommandIDs())
+	var sysPromptsBy map[string]string
+	if len(launchSess.Request.Roles) > 0 {
+		if roleSpecs, rerr := roles.ValidateRoleIDs(launchSess.Request.Roles); rerr == nil && len(roleSpecs) > 0 {
+			assigned := roles.AssignRolesToReviewers(launchSess.ReviewerOrder, roleSpecs)
+			sysPromptsBy = make(map[string]string, len(launchSess.ReviewerOrder))
+			for _, alias := range launchSess.ReviewerOrder {
+				if spec, ok := assigned[alias]; ok {
+					sysPromptsBy[alias] = rc.prompts.SystemPromptWithRole(launchSess.AuditType, sb.TrustedCommandIDs(), roles.RenderRolePromptSection(spec))
+				}
+			}
+		}
+	}
 	opts := roundLaunchOptions{
 		maxTurns:              resolveEffectiveMaxTurns(rc.cfg, launchSess.AuditType, isSubstRev, req.MaxTurns),
 		reqEffort:             effOverride,
 		isSubstRev:            isSubstRev,
 		triageOnly:            req.TriageOnly,
 		trustedCmds:           trustedCmds,
+		sysPromptsBy:          sysPromptsBy,
 		requiredPathsBy:       prepRes.reqPathsBy,
 		unchangedPriorBy:      prepRes.unchangedPriorBy,
 		unchangedKnownBy:      prepRes.unchangedKnownBy,
@@ -333,6 +416,9 @@ func (rc *roundCoordinator) prepareReverifyRound(
 	}
 	if len(validatedOpts) > 0 {
 		updatedReq.Options = validatedOpts
+	}
+	if req.CostBudgetUSD > 0 {
+		updatedReq.CostBudgetUSD = req.CostBudgetUSD
 	}
 
 	allScopePaths, artifactHashes, unhashableArtifacts := hashScopeDiskArtifacts(sb, updatedReq)

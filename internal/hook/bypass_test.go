@@ -757,6 +757,7 @@ func TestProducerToHookRoundTripV2PassAndApproval(t *testing.T) {
 	}
 
 	cfg := config.DefaultConfig()
+	cfg.Defaults.MaxRounds = 1
 	cfg.Models = []types.ModelConfig{
 		{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4"},
 	}
@@ -789,23 +790,45 @@ func TestProducerToHookRoundTripV2PassAndApproval(t *testing.T) {
 				}}
 			}
 			ev := []types.FileEvidence{{
-				Path:            "app.go",
-				StartLine:       1,
-				EndLine:         2,
-				Source:          "read_file",
-				ContentSHA256:   appSHA,
-				ContentLFSHA256: appSHA,
+				Path:                "app.go",
+				StartLine:           1,
+				EndLine:             2,
+				Source:              "read_file",
+				ContentSHA256:       appSHA,
+				ContentLFSHA256:     appSHA,
+				SourceContentSHA256: appSHA,
+				SourceLFSHA256:      appSHA,
 			}}
+			rawJSON, merr := json.Marshal(res)
+			if merr != nil {
+				return engine.RoundOutcome{}, merr
+			}
+			var cited []string
+			if req.Validator != nil {
+				vres := req.Validator(engine.TurnValidationInput{
+					AuditID:          req.AuditID,
+					AttemptID:        req.AttemptID,
+					Round:            req.Round,
+					ReviewerAlias:    req.ReviewerAlias,
+					CandidateIndex:   0,
+					Turn:             1,
+					MaxTurns:         req.MaxTurns,
+					RawAssistantText: string(rawJSON),
+					Evidence:         ev,
+				})
+				if vres.FatalErr != nil {
+					return engine.RoundOutcome{}, vres.FatalErr
+				}
+				cited = vres.CitedWorkspacePaths
+			}
 			return engine.RoundOutcome{
-				Eval: gate.EvalOutput{
-					Result:                   res,
-					ConsumesSubstantiveRound: true,
-					PolicyVersion:            gate.CurrentPolicyVersion,
-					EvidenceDigest:           gate.ComputeEvidenceDigest(gate.EvidenceDigestInput{InspectedEvidence: ev, HostCommandOutputs: req.HostCommandOutputs}),
-					VerifiedStage1Citations:  []types.VerifiedStage1Citation{{Path: "app.go", StartLine: 1, EndLine: 2, ContentSHA256: appSHA}},
-				},
-				UsedModel:         req.Target,
-				InspectedEvidence: ev,
+				WinningCandidateIndex: 0,
+				FinalTurn:             1,
+				RawAssistantText:      string(rawJSON),
+				UsedModel:             req.Target,
+				TurnsUsed:             1,
+				InspectedEvidence:     ev,
+				CitedWorkspacePaths:   cited,
 			}, nil
 		},
 	})

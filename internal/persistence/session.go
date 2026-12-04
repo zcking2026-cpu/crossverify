@@ -7,7 +7,11 @@ import (
 	"crossverify/internal/types"
 )
 
-const CurrentSessionSchemaVersion = 2
+const (
+	LegacyBindingMaxSchemaVersion = 1
+	NativeBindingMinSchemaVersion = 2
+	CurrentSessionSchemaVersion   = 2
+)
 
 // PersistedAuditSpec stores the audit request parameters on disk inside Session.Request.
 // WaitSeconds explicitly keeps `json:"wait_seconds,omitempty"` so existing v1/v2 session files
@@ -33,6 +37,10 @@ type PersistedAuditSpec struct {
 	ReasoningEffort    string                    `json:"reasoning_effort,omitempty"`
 	MaxTurns           int                       `json:"max_turns,omitempty"`
 	WaitSeconds        *int                      `json:"wait_seconds,omitempty"`
+	Detail             string                    `json:"detail,omitempty"`
+	Roles              []string                  `json:"roles,omitempty"`
+	BaselineID         string                    `json:"baseline_id,omitempty"`
+	CostBudgetUSD      float64                   `json:"cost_budget_usd,omitempty"`
 }
 
 type ActiveAttempt struct {
@@ -137,6 +145,8 @@ type Session struct {
 	Warnings                    []string                  `json:"warnings,omitempty"`
 	LastError                   string                    `json:"last_error,omitempty"`
 	Progress                    types.ProgressSnapshot    `json:"progress"`
+	ReverifyReceipts            map[string]types.OpReceipt `json:"reverify_receipts,omitempty"`
+	CancelReceipts              map[string]types.OpReceipt `json:"cancel_receipts,omitempty"`
 	CreatedAt                   time.Time                 `json:"created_at"`
 	UpdatedAt                   time.Time                 `json:"updated_at"`
 }

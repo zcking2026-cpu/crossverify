@@ -37,6 +37,7 @@ func TestPackageDataArchitectureBoundaries(t *testing.T) {
 		"internal/gate",
 		"internal/prompts",
 		"internal/engine",
+		"internal/roles",
 		"internal/session",
 		"internal/hook",
 		"internal/mcp",
@@ -116,6 +117,38 @@ func TestPackageDataArchitectureBoundaries(t *testing.T) {
 						}
 					}
 				}
+				if pkgDir == "internal/engine" {
+					for _, imp := range internalImports {
+						if imp == "crossverify/internal/gate" || imp == "crossverify/internal/collab" {
+							t.Errorf("%s: internal/engine must never import %q", relSlash, imp)
+						}
+					}
+				}
+				if pkgDir == "internal/gate" && !isTest {
+					for _, imp := range internalImports {
+						if imp == "crossverify/internal/collab" || imp == "crossverify/internal/roles" || imp == "crossverify/internal/eval" {
+							t.Errorf("%s: internal/gate must never import %q", relSlash, imp)
+						}
+					}
+				}
+
+			case "internal/roles":
+				if !isTest {
+					for _, imp := range internalImports {
+						if imp != "crossverify/internal/types" {
+							t.Errorf("%s: internal/roles may only import crossverify/internal/types, forbidden %q", relSlash, imp)
+						}
+					}
+				}
+
+			case "internal/collab":
+				if !isTest {
+					for _, imp := range internalImports {
+						if imp == "crossverify/internal/persistence" || imp == "crossverify/internal/transport" || imp == "crossverify/internal/session" || imp == "crossverify/internal/gate" || imp == "crossverify/internal/hook" {
+							t.Errorf("%s: internal/collab must never import %q", relSlash, imp)
+						}
+					}
+				}
 
 			case "internal/session":
 				if !isTest {
@@ -138,7 +171,7 @@ func TestPackageDataArchitectureBoundaries(t *testing.T) {
 			case "internal/hook":
 				if !isTest {
 					for _, imp := range internalImports {
-						if imp == "crossverify/internal/transport" {
+						if imp == "crossverify/internal/transport" || imp == "crossverify/internal/collab" || imp == "crossverify/internal/roles" || imp == "crossverify/internal/eval" {
 							t.Errorf("%s: internal/hook must never import %q", relSlash, imp)
 						}
 						if imp == "crossverify/internal/persistence" && filepath.Base(path) != "auth.go" {

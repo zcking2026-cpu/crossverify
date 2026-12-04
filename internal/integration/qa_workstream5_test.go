@@ -21,7 +21,6 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
-	"crossverify/internal/gate"
 	"crossverify/internal/hook"
 	"crossverify/internal/orchestrator"
 	"crossverify/internal/prompts"
@@ -542,10 +541,39 @@ func (s *staticPassEngine) RunRound(ctx context.Context, req engine.RoundRequest
 		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Recover audit", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
 		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return engine.RoundOutcome{}, err
+	}
+	var cited []string
+	if req.Validator != nil {
+		vr := req.Validator(engine.TurnValidationInput{
+			AuditID:          req.AuditID,
+			AttemptID:        req.AttemptID,
+			Round:            req.Round,
+			ReviewerAlias:    req.ReviewerAlias,
+			CandidateIndex:   0,
+			Turn:             1,
+			MaxTurns:         req.MaxTurns,
+			RawAssistantText: string(raw),
+			Evidence:         evs,
+		})
+		if vr.FatalErr != nil {
+			return engine.RoundOutcome{}, vr.FatalErr
+		}
+		if !vr.Accepted {
+			return engine.RoundOutcome{}, fmt.Errorf("staticPassEngine output rejected by validator: %s", vr.RetryPrompt)
+		}
+		cited = vr.CitedWorkspacePaths
+	}
 	return engine.RoundOutcome{
-		Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-		UsedModel:         req.Target,
-		InspectedEvidence: evs,
+		WinningCandidateIndex: 0,
+		FinalTurn:             1,
+		RawAssistantText:      string(raw),
+		UsedModel:             req.Target,
+		TurnsUsed:             1,
+		InspectedEvidence:     evs,
+		CitedWorkspacePaths:   cited,
 	}, nil
 }
 
@@ -761,30 +789,77 @@ func (e *stressReaderWriterEngine) RunRound(ctx context.Context, req engine.Roun
 	if err != nil {
 		return engine.RoundOutcome{}, err
 	}
-	if req.SubstantiveRound == 1 {
-		res := &types.RoundResult{
-			Verdict:  types.VerdictFail,
-			Summary:  "stress round 1 fail",
-			Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+	var res *types.RoundResult
+	if req.Round == 1 {
+		res = &types.RoundResult{
+			Verdict:            types.VerdictFail,
+			Summary:            "stress round 1 fail",
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Stress", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings: []types.Finding{{
+				ID:                     "F-001",
+				Stage:                  2,
+				Severity:               types.SeverityHigh,
+				Status:                 types.StatusOpen,
+				Location:               "app.go:1",
+				Summary:                "stress finding",
+				Evidence:               "app.go:1",
+				CounterexampleOrImpact: "impact",
+			}},
 		}
-		return engine.RoundOutcome{
-			Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-			UsedModel:         req.Target,
-			InspectedEvidence: evs,
-		}, nil
+	} else {
+		res = &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			Summary:            "stress round 2 pass",
+			DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Stress", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings: []types.Finding{{
+				ID:                     "F-001",
+				Stage:                  2,
+				Severity:               types.SeverityHigh,
+				Status:                 types.StatusFixed,
+				Location:               "app.go:1",
+				Summary:                "stress finding fixed",
+				Evidence:               "app.go:1",
+				CounterexampleOrImpact: "resolved",
+			}},
+		}
 	}
-	res := &types.RoundResult{
-		Verdict:            types.VerdictPass,
-		Summary:            "stress round 2 pass",
-		DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"}},
-		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Stress", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
-		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
-		Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return engine.RoundOutcome{}, err
+	}
+	var cited []string
+	if req.Validator != nil {
+		vr := req.Validator(engine.TurnValidationInput{
+			AuditID:          req.AuditID,
+			AttemptID:        req.AttemptID,
+			Round:            req.Round,
+			ReviewerAlias:    req.ReviewerAlias,
+			CandidateIndex:   0,
+			Turn:             1,
+			MaxTurns:         req.MaxTurns,
+			RawAssistantText: string(raw),
+			Evidence:         evs,
+		})
+		if vr.FatalErr != nil {
+			return engine.RoundOutcome{}, vr.FatalErr
+		}
+		if !vr.Accepted {
+			return engine.RoundOutcome{}, fmt.Errorf("stressReaderWriterEngine output rejected by validator: %s", vr.RetryPrompt)
+		}
+		cited = vr.CitedWorkspacePaths
 	}
 	return engine.RoundOutcome{
-		Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-		UsedModel:         req.Target,
-		InspectedEvidence: evs,
+		WinningCandidateIndex: 0,
+		FinalTurn:             1,
+		RawAssistantText:      string(raw),
+		UsedModel:             req.Target,
+		TurnsUsed:             1,
+		InspectedEvidence:     evs,
+		CitedWorkspacePaths:   cited,
 	}, nil
 }
 

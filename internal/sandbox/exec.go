@@ -38,6 +38,49 @@ type VerifyExecResult struct {
 	Reason    string   `json:"reason,omitempty"`
 }
 
+func isSecretEnvVar(key string) bool {
+	k := strings.ToUpper(strings.TrimSpace(key))
+	if k == "" {
+		return false
+	}
+	switch k {
+	case "GOOGLE_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "CROSSVERIFY_OVERRIDE_TOKEN",
+		"API_KEY", "APIKEY", "SECRET", "TOKEN":
+		return true
+	}
+	if strings.HasPrefix(k, "AWS_") ||
+		strings.HasPrefix(k, "OPENAI_") ||
+		strings.HasPrefix(k, "ANTHROPIC_") ||
+		strings.HasPrefix(k, "GEMINI_") ||
+		strings.HasPrefix(k, "MAGPIE_") ||
+		strings.HasPrefix(k, "PRIVATE_KEY") ||
+		strings.HasPrefix(k, "SECRET_") {
+		return true
+	}
+	if strings.HasSuffix(k, "_API_KEY") ||
+		strings.HasSuffix(k, "_APIKEY") ||
+		strings.HasSuffix(k, "_TOKEN") ||
+		strings.Contains(k, "_SECRET") ||
+		strings.Contains(k, "_PRIVATE_KEY") {
+		return true
+	}
+	return false
+}
+
+// SanitizeVerifyEnv returns a filtered copy of environ with secret and provider credential
+// environment variables removed before launching child verify commands.
+func SanitizeVerifyEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		eq := strings.IndexByte(kv, '=')
+		if eq > 0 && isSecretEnvVar(kv[:eq]) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (VerifyExecResult, error) {
 	commandID = strings.TrimSpace(commandID)
 	spec, ok := s.trustedCmds[commandID]
@@ -67,6 +110,7 @@ func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (Verif
 
 	cmd := exec.Command(spec.Cmd[0], spec.Cmd[1:]...)
 	cmd.Dir = s.root
+	cmd.Env = SanitizeVerifyEnv(os.Environ())
 	var outBuf lockedBuffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
@@ -103,7 +147,8 @@ func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (Verif
 		}
 	}
 
-	capped, _ := capText(outBuf.String(), MaxOutputBytes, "output truncated to 32KB head+tail")
+	redactedOut, _ := RedactSecrets(outBuf.String())
+	capped, _ := capText(redactedOut, MaxOutputBytes, "output truncated to 32KB head+tail")
 	if timedOut {
 		reason := fmt.Sprintf("command %q timed out after %ds", commandID, timeoutSec)
 		if ctx.Err() != nil {

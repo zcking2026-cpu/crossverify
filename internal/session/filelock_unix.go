@@ -5,6 +5,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"syscall"
@@ -98,4 +99,19 @@ func (l *fileLock) Unlock() error {
 	}
 	runtime.KeepAlive(f)
 	return f.Close()
+}
+
+func readFileNoSymlink(path, label string) ([]byte, error) {
+	if err := lstatNoSymlink(path, label); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("refusing symlink %s file %s: %w", label, path, err)
+		}
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
 }

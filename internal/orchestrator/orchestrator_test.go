@@ -2,6 +2,10 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -9,12 +13,101 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
-	"crossverify/internal/gate"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
+
+func fakeValidatedOutcome(
+	req engine.RoundRequest,
+	res *types.RoundResult,
+	ev []types.FileEvidence,
+	execCmds []types.ExecutedCommandResult,
+	stagedPaths []string,
+	stagedDigests []types.StagedEvidenceDigest,
+) (engine.RoundOutcome, error) {
+	if res == nil {
+		res = &types.RoundResult{Verdict: types.VerdictPass}
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return engine.RoundOutcome{}, err
+	}
+	var vr engine.TurnValidationResult
+	if req.Validator != nil {
+		vr = req.Validator(engine.TurnValidationInput{
+			AuditID:          req.AuditID,
+			AttemptID:        req.AttemptID,
+			Round:            req.Round,
+			ReviewerAlias:    req.ReviewerAlias,
+			CandidateIndex:   0,
+			Turn:             1,
+			MaxTurns:         req.MaxTurns,
+			RawAssistantText: string(raw),
+			Evidence:         ev,
+			StagedPaths:      stagedPaths,
+			StagedDigests:    stagedDigests,
+			ExecutedCmds:     execCmds,
+		})
+		if vr.FatalErr != nil {
+			return engine.RoundOutcome{}, vr.FatalErr
+		}
+		if !vr.Accepted {
+			return engine.RoundOutcome{}, fmt.Errorf("validator rejected test turn (allowRule1=%v): %s", vr.AllowRule1ReadTools, vr.RetryPrompt)
+		}
+	}
+	return engine.RoundOutcome{
+		WinningCandidateIndex:  0,
+		FinalTurn:              1,
+		RawAssistantText:       string(raw),
+		UsedModel:              req.Target,
+		TurnsUsed:              1,
+		InspectedEvidence:      ev,
+		InspectedStagedPaths:   stagedPaths,
+		InspectedStagedDigests: stagedDigests,
+		CitedWorkspacePaths:    vr.CitedWorkspacePaths,
+		ExecutedCmds:           execCmds,
+	}, nil
+}
+
+func testPassCmds() []types.ExecutedCommandResult {
+	return []types.ExecutedCommandResult{{
+		CommandID: "test",
+		Command:   []string{"go", "test", "./..."},
+		Status:    "executed",
+		ExitCode:  0,
+	}}
+}
+
+func testPassInvariants() []types.DerivedInvariant {
+	return []types.DerivedInvariant{{ID: "INV-1", Description: "verified invariant", SourceRef: "inline:inv"}}
+}
+
+func testPassResult(summary string) *types.RoundResult {
+	return &types.RoundResult{
+		Verdict:            types.VerdictPass,
+		Summary:            summary,
+		DerivedInvariants:  testPassInvariants(),
+		Stage1PlanChecks:   []types.Stage1Check{{Requirement: "verified requirement", Status: "IMPLEMENTED", Evidence: "inline:stage1"}},
+		Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+	}
+}
+
+func testFileEvidence(t testing.TB, ws, relPath string, startLine, endLine int) types.FileEvidence {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(relPath)))
+	if err != nil {
+		t.Fatalf("read %s: %v", relPath, err)
+	}
+	return types.FileEvidence{
+		Path:          relPath,
+		StartLine:     startLine,
+		EndLine:       endLine,
+		Source:        "read_file",
+		ContentSHA256: types.SHA256Hex(raw),
+	}
+}
 
 type fakeEngine struct {
 	mu      sync.Mutex
@@ -55,21 +148,21 @@ func intPtr(v int) *int { return &v }
 
 func TestHybridSyncWaitReturnsRunningThenCompletedOnPoll(t *testing.T) {
 	store, _ := session.NewStore(t.TempDir())
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			time.Sleep(200 * time.Millisecond)
-			res := &types.RoundResult{Verdict: types.VerdictPass, Summary: "ok"}
-			return engine.RoundOutcome{
-				Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, testPassResult("ok"), []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, testPassCmds(), nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
 	resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
-		WorkspacePath: t.TempDir(),
+		WorkspacePath: ws,
 		Objective:     "Verify feature",
 		CallerFamily:  "google",
 		WaitSeconds:   intPtr(0),
@@ -92,31 +185,39 @@ func TestHybridSyncWaitReturnsRunningThenCompletedOnPoll(t *testing.T) {
 
 func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
 	store, _ := session.NewStore(t.TempDir())
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatalf("write a.go: %v", err)
+	}
 	fe := &fakeEngine{}
 	fe.handler = func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 		if req.Target.Alias == "claude-opus" {
-			res := &types.RoundResult{Verdict: types.VerdictPass, Summary: "claude pass"}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, testPassResult("claude pass"), []types.FileEvidence{testFileEvidence(t, ws, "a.go", 1, 1)}, testPassCmds(), nil, nil)
 		}
 		// codex-gpt fails round 1, passes round 2
-		if req.SubstantiveRound == 1 {
+		if req.Round == 1 {
 			res := &types.RoundResult{
-				Verdict:  types.VerdictFail,
-				Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "a.go:1"}},
+				Verdict:            types.VerdictFail,
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "a.go:1"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "a.go:1"}},
 			}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "a.go", 1, 1)}, testPassCmds(), nil, nil)
 		}
 		res := &types.RoundResult{
-			Verdict:  types.VerdictPass,
-			Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "a.go:1"}},
+			Verdict:            types.VerdictPass,
+			DerivedInvariants:  testPassInvariants(),
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "a.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings:           []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "a.go:1"}},
 		}
-		return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+		return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "a.go", 1, 1)}, testPassCmds(), nil, nil)
 	}
 	reg := engine.NewRegistry()
 	reg.Register(fe)
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 
-	ws := t.TempDir()
 	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
 		WorkspacePath: ws,
 		Objective:     "Check auth",
@@ -181,23 +282,29 @@ func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
 
 func TestReverifyRejectsRunningAuditAndHandlesRestart(t *testing.T) {
 	store, _ := session.NewStore(t.TempDir())
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
 	block := make(chan struct{})
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			if req.SubstantiveRound == 1 {
+			if req.Round == 1 {
 				<-block
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			}
-			res := &types.RoundResult{Verdict: types.VerdictFail}
-			if req.SubstantiveRound > 1 {
-				res.Verdict = types.VerdictPass
-			}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, testPassResult("ok"), []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}, testPassCmds(), nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
-		WorkspacePath: t.TempDir(),
+		WorkspacePath: ws,
 		Objective:     "Check",
 		CallerFamily:  "google",
 		WaitSeconds:   intPtr(0),
@@ -262,23 +369,29 @@ func TestCancelStopsInFlightEngineCleanly(t *testing.T) {
 
 func TestNeedsHostEvidenceDoesNotConsumeMaxRounds(t *testing.T) {
 	store, _ := session.NewStore(t.TempDir())
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			if len(req.HostCommandOutputs) == 0 {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 1)}
+			if !strings.Contains(req.UserPrompt, "host_command_outputs") {
 				res := &types.RoundResult{
 					Verdict:            types.VerdictNeedsHostEvidence,
-					Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go test ./..."}},
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID", RequestedHostCommands: []string{"go test ./..."}},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: false}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
 			}
-			res := &types.RoundResult{Verdict: types.VerdictPass}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, testPassResult("ok"), ev, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
-		WorkspacePath: t.TempDir(),
+		WorkspacePath: ws,
 		Objective:     "Feature",
 		CallerFamily:  "google",
 		WaitSeconds:   intPtr(5),
@@ -307,18 +420,17 @@ func TestConcurrentReverifyRejectsSecondCallAtomically(t *testing.T) {
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			if req.SubstantiveRound > 1 {
+			if req.Round > 1 {
 				started <- struct{}{}
 				<-release
+				return fakeValidatedOutcome(req, testPassResult("ok"), nil, testPassCmds(), nil, nil)
 			}
-			v := types.VerdictFail
-			if req.SubstantiveRound > 1 {
-				v = types.VerdictPass
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				DerivedInvariants:  testPassInvariants(),
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 			}
-			return engine.RoundOutcome{
-				Eval:      gate.EvalOutput{Result: &types.RoundResult{Verdict: v}, ConsumesSubstantiveRound: true},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -364,6 +476,13 @@ func TestConcurrentReverifyRejectsSecondCallAtomically(t *testing.T) {
 
 func TestColdStartPreservesOriginalScopeAndInterruptedInlineHash(t *testing.T) {
 	store, _ := session.NewStore(t.TempDir())
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "docs"), 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "docs", "plan.md"), []byte("# Plan\n"), 0o600); err != nil {
+		t.Fatalf("write plan.md: %v", err)
+	}
 	var capturedPrompts []string
 	var mu sync.Mutex
 	failRound2 := true
@@ -373,36 +492,39 @@ func TestColdStartPreservesOriginalScopeAndInterruptedInlineHash(t *testing.T) {
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			mu.Lock()
 			capturedPrompts = append(capturedPrompts, req.UserPrompt)
-			shouldFail := failRound2 && req.SubstantiveRound == 2
+			shouldFail := failRound2 && req.Round == 2
 			mu.Unlock()
 			if shouldFail {
 				return engine.RoundOutcome{}, context.DeadlineExceeded
 			}
-			if req.SubstantiveRound == 1 {
+			if req.Round == 1 {
 				res := &types.RoundResult{
-					Verdict: types.VerdictFail,
+					Verdict:           types.VerdictFail,
+					DerivedInvariants: testPassInvariants(),
 					Findings: []types.Finding{
 						{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline:sec-1"},
 					},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			}
-			// Verify InlineRev.Changed is STILL true after retrying an interrupted/failed Round 2!
-			if req.InlineRev == nil || !req.InlineRev.Changed {
-				t.Errorf("expected InlineRev.Changed=true relative to last completed round, got %+v", req.InlineRev)
+			// Verify changed=true in UserPrompt relative to last completed round even after retrying an interrupted/failed Round 2!
+			if !strings.Contains(req.UserPrompt, "changed=true") {
+				t.Errorf("expected changed=true in prompt relative to last completed round:\n%s", req.UserPrompt)
 			}
 			res := &types.RoundResult{
-				Verdict: types.VerdictPass,
+				Verdict:           types.VerdictPass,
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "docs/plan.md:1"}},
 				Findings: []types.Finding{
 					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:sec-1"},
 				},
 			}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "docs/plan.md", 1, 1)}, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
 	r1, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
-		WorkspacePath: t.TempDir(),
+		WorkspacePath: ws,
 		Objective:     "UNIQUE_OBJECTIVE_XYZ",
 		AuditType:     types.AuditDesignOrPlan,
 		PlanPath:      "docs/plan.md",

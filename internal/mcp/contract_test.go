@@ -805,9 +805,26 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	assertEnum("verify_start", "audit_type", []string{"code_delivery", "design_or_plan", "general_artifact", "option_selection"})
 	assertEnum("verify_start", "delivery_mode", []string{"pre_commit", "committed"})
 	assertEnum("verify_start", "reasoning_effort", []string{"low", "medium", "high", "xhigh", "none"})
+	assertEnum("verify_start", "detail", []string{"compact", "full"})
 	assertEnum("verify_reverify", "reasoning_effort", []string{"low", "medium", "high", "xhigh", "none"})
+	assertEnum("verify_reverify", "detail", []string{"compact", "full"})
 	assertEnum("verify_status", "detail", []string{"compact", "full"})
 	assertEnum("verify_reverify", "reverify_scope", []string{"failing_only", "all"})
+
+	// Phase 1 additive schema property type assertions.
+	rolesProp := assertPropType(t, propsByTool["verify_start"], "roles", "array", "verify_start.properties")
+	if rolesItems, _ := rolesProp["items"].(map[string]any); rolesItems == nil || rolesItems["type"] != "string" {
+		t.Fatalf("verify_start.properties.roles.items = %+v, want {type: string}", rolesProp["items"])
+	}
+	assertPropType(t, propsByTool["verify_start"], "baseline_id", "string", "verify_start.properties")
+	assertPropType(t, propsByTool["verify_start"], "cost_budget_usd", "number", "verify_start.properties")
+	assertPropType(t, propsByTool["verify_start"], "idempotency_key", "string", "verify_start.properties")
+	assertPropType(t, propsByTool["verify_reverify"], "cost_budget_usd", "number", "verify_reverify.properties")
+	assertPropType(t, propsByTool["verify_reverify"], "idempotency_key", "string", "verify_reverify.properties")
+	assertPropType(t, propsByTool["verify_cancel"], "attempt_id", "string", "verify_cancel.properties")
+	assertPropType(t, propsByTool["verify_cancel"], "idempotency_key", "string", "verify_cancel.properties")
+	assertPropType(t, propsByTool["verify_models"], "include_providers", "boolean", "verify_models.properties")
+	assertPropType(t, propsByTool["verify_models"], "include_profiles", "boolean", "verify_models.properties")
 
 	// Integer bounds assertions.
 	for _, toolName := range []string{"verify_start", "verify_status", "verify_reverify"} {

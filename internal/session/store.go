@@ -257,21 +257,21 @@ func writeAtomicFileWithPublish(target string, data []byte, publish func(src, ds
 	return nil
 }
 
-func (s *Store) saveLocked(sess *persistence.Session) error {
+func marshalSession(sess *persistence.Session) ([]byte, error) {
 	if sess == nil {
-		return errors.New("session is nil")
+		return nil, errors.New("session is nil")
 	}
 	if err := validateID(sess.AuditID); err != nil {
-		return err
+		return nil, err
 	}
 	if sess.SchemaVersion < 0 || sess.SchemaVersion > persistence.CurrentSessionSchemaVersion {
-		return fmt.Errorf("invalid schema_version %d", sess.SchemaVersion)
+		return nil, fmt.Errorf("invalid schema_version %d", sess.SchemaVersion)
 	}
 
-	// Preserve legacy on-disk schema (< 2) without leaking synthesized in-memory
-	// bindings onto disk and without mutating the caller's Session struct.
+	// Preserve legacy on-disk schema (<= LegacyBindingMaxSchemaVersion) without leaking
+	// synthesized in-memory bindings onto disk and without mutating the caller's Session struct.
 	toMarshal := sess
-	if sess.SchemaVersion < persistence.CurrentSessionSchemaVersion {
+	if sess.SchemaVersion <= persistence.LegacyBindingMaxSchemaVersion {
 		cp := *sess
 		cp.PassBinding = nil
 		if cp.HumanApproval != nil {
@@ -284,13 +284,21 @@ func (s *Store) saveLocked(sess *persistence.Session) error {
 
 	data, err := json.MarshalIndent(toMarshal, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal session: %w", err)
+		return nil, fmt.Errorf("marshal session: %w", err)
+	}
+	return data, nil
+}
+
+func (s *Store) saveLocked(sess *persistence.Session) error {
+	data, err := marshalSession(sess)
+	if err != nil {
+		return err
 	}
 	return writeAtomicFile(s.sessionPath(sess.AuditID), data)
 }
 
 func (s *Store) loadRawLocked(auditID string) (*persistence.Session, []byte, error) {
-	data, err := os.ReadFile(s.sessionPath(auditID))
+	data, err := readFileNoSymlink(s.sessionPath(auditID), "session")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -321,6 +329,74 @@ func (s *Store) Save(sess *persistence.Session) error {
 	return s.withAuditLock(sess.AuditID, false, func() error {
 		return s.saveLocked(sess)
 	})
+}
+
+// SaveNew atomically creates <auditID>.json ONLY if it does not already exist.
+// If the session file already exists (or is a symlink), SaveNew fails with a wrapped
+// os.ErrExist without overwriting the existing file.
+func (s *Store) SaveNew(sess *persistence.Session) error {
+	if s == nil || s.locks == nil {
+		return errors.New("session store is not initialized")
+	}
+	data, err := marshalSession(sess)
+	if err != nil {
+		return err
+	}
+	target := s.sessionPath(sess.AuditID)
+	unlock := s.locks.Lock(sess.AuditID)
+	defer unlock()
+
+	if fi, err := os.Lstat(target); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing symlink session file %s", os.ErrExist, target)
+		}
+		return fmt.Errorf("%w: session %s already exists", os.ErrExist, sess.AuditID)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat session %s: %w", sess.AuditID, err)
+	}
+
+	fl, err := acquireFileLock(s.lockPath(sess.AuditID))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = fl.Unlock()
+	}()
+
+	if fi, err := os.Lstat(target); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing symlink session file %s", os.ErrExist, target)
+		}
+		return fmt.Errorf("%w: session %s already exists", os.ErrExist, sess.AuditID)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat session %s: %w", sess.AuditID, err)
+	}
+
+	if err := writeAtomicFileNoReplace(target, data); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("session %s already exists: %w", sess.AuditID, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// SessionExists reports whether a non-symlink regular session file exists for auditID.
+// Missing sessions return false without creating an orphan .lock file.
+func (s *Store) SessionExists(auditID string) bool {
+	if s == nil || s.locks == nil || validateID(auditID) != nil {
+		return false
+	}
+	var exists bool
+	err := s.withAuditReadLock(auditID, func() error {
+		fi, err := os.Lstat(s.sessionPath(auditID))
+		if err != nil {
+			return err
+		}
+		exists = fi.Mode().IsRegular()
+		return nil
+	})
+	return err == nil && exists
 }
 
 func (s *Store) Load(auditID string) (*persistence.Session, error) {

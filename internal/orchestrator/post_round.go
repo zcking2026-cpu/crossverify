@@ -19,6 +19,7 @@ type modelExecResult struct {
 	priorFindings []types.Finding
 	priorFailed   []types.ExecutedCommandResult
 	outcome       engine.RoundOutcome
+	eval          gate.EvalOutput
 	err           error
 }
 
@@ -83,9 +84,9 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 
 	var reqHostCmds []string
 	latestVerdict := types.VerdictFail
-	if r.outcome.Eval.Result != nil {
-		latestVerdict = r.outcome.Eval.Result.Verdict
-		reqHostCmds = append([]string{}, r.outcome.Eval.Result.Stage2CodeAndTests.RequestedHostCommands...)
+	if r.eval.Result != nil {
+		latestVerdict = r.eval.Result.Verdict
+		reqHostCmds = append([]string{}, r.eval.Result.Stage2CodeAndTests.RequestedHostCommands...)
 	}
 
 	var prevArtHashes map[string]string
@@ -148,7 +149,7 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 		if latestVerdict == types.VerdictPass || latestVerdict == types.VerdictNeedsHostEvidence {
 			reason = fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash (mid-round edit or edit-then-revert); cannot PASS or cache assessment", driftedArtifact)
 		}
-		if rollbackRejectedSnapshot(r.outcome.Eval.Result, &latestVerdict, r.priorFindings, effectiveSubstantiveRound(nextSubstantive, opts.triageOnly), maxRounds, reason) {
+		if rollbackRejectedSnapshot(r.eval.Result, &latestVerdict, r.priorFindings, effectiveSubstantiveRound(nextSubstantive, opts.triageOnly), maxRounds, reason) {
 			anyConsumesFlip = true
 		}
 	}
@@ -164,8 +165,8 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 		for _, p := range r.outcome.CitedWorkspacePaths {
 			citedSet[p] = true
 		}
-	} else if r.outcome.Eval.Result != nil && len(r.outcome.Eval.Result.Stage1PlanChecks) > 0 {
-		for _, p := range gate.ExtractCitedWorkspacePaths(r.outcome.Eval.Result.Stage1PlanChecks, workspaceRoot) {
+	} else if r.eval.Result != nil && len(r.eval.Result.Stage1PlanChecks) > 0 {
+		for _, p := range gate.ExtractCitedWorkspacePaths(r.eval.Result.Stage1PlanChecks, workspaceRoot) {
 			citedSet[p] = true
 		}
 	}
@@ -207,7 +208,7 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 	}
 
 	var nextVerified []types.VerifiedStage1Citation
-	if driftedArtifact == "" && len(r.outcome.Eval.VerifiedStage1Citations) > 0 {
+	if driftedArtifact == "" && len(r.eval.VerifiedStage1Citations) > 0 {
 		prevVerifiedHash := map[string]string{}
 		for _, pvc := range opts.verifiedStage1By[r.alias] {
 			if pvc.Path != "" && pvc.ContentSHA256 != "" {
@@ -215,7 +216,7 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 			}
 		}
 		seenNext := map[string]bool{}
-		for _, vc := range r.outcome.Eval.VerifiedStage1Citations {
+		for _, vc := range r.eval.VerifiedStage1Citations {
 			if vc.Path == "" {
 				continue
 			}
@@ -248,7 +249,7 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 
 	return &preparedReviewerResult{
 		model:                   persistedModel,
-		latestResult:            r.outcome.Eval.Result,
+		latestResult:            r.eval.Result,
 		latestVerdict:           latestVerdict,
 		transcript:              r.outcome.Transcript,
 		dialect:                 r.outcome.Dialect,

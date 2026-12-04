@@ -868,3 +868,270 @@ func TestMigrateLegacyMixedTimestampedAndUndatedPassHistoryWithholdsPassBinding(
 			freshUpdatedAt, sessAbsent.PassBinding)
 	}
 }
+
+func TestMigrateLiteralFixturesV0V1V2ReceiptsOldReaderAndV3FailClosed(t *testing.T) {
+	if persistence.LegacyBindingMaxSchemaVersion != 1 || persistence.NativeBindingMinSchemaVersion != 2 || persistence.CurrentSessionSchemaVersion != 2 {
+		t.Fatalf("unexpected schema constants: legacyMax=%d nativeMin=%d current=%d",
+			persistence.LegacyBindingMaxSchemaVersion, persistence.NativeBindingMinSchemaVersion, persistence.CurrentSessionSchemaVersion)
+	}
+
+	// 1. Literal schema_version: 0 (omitted) fixture -> legacy binding synthesized, SchemaVersion stays 0.
+	rawV0 := []byte(`{
+		"audit_id": "aud_fix_v0",
+		"status": "completed",
+		"latest_verdict": "PASS",
+		"verified_head_sha": "1111111111111111111111111111111111111111",
+		"verified_file_hashes": {"main.go": "100644:aaaa"},
+		"verified_file_hashes_tracked": true,
+		"verified_deleted_files_tracked": true,
+		"updated_at": "2026-12-01T10:00:00Z"
+	}`)
+	s0, m0, err := MigrateSessionRaw(rawV0)
+	if err != nil || !m0 || !s0.MigratedFromLegacy || s0.SchemaVersion != 0 {
+		t.Fatalf("v0 fixture mismatch: sess=%+v migrated=%v err=%v", s0, m0, err)
+	}
+	if s0.PassBinding == nil || s0.PassBinding.PolicyVersion != LegacyPolicyVersion || s0.PassBinding.FileHashes["main.go"] != "100644:aaaa" {
+		t.Fatalf("v0 synthesized PassBinding mismatch: %+v", s0.PassBinding)
+	}
+
+	// 2. Literal schema_version: 1 fixture -> legacy binding synthesized, SchemaVersion stays 1.
+	rawV1 := []byte(`{
+		"schema_version": 1,
+		"audit_id": "aud_fix_v1",
+		"status": "completed",
+		"audit_type": "code_delivery",
+		"latest_verdict": "PASS",
+		"verified_tree_sha": "2222222222222222222222222222222222222222",
+		"updated_at": "2026-12-01T11:00:00Z"
+	}`)
+	s1, m1, err := MigrateSessionRaw(rawV1)
+	if err != nil || !m1 || !s1.MigratedFromLegacy || s1.SchemaVersion != 1 {
+		t.Fatalf("v1 fixture mismatch: sess=%+v migrated=%v err=%v", s1, m1, err)
+	}
+	if s1.PassBinding == nil || s1.PassBinding.PolicyVersion != LegacyPolicyVersion || s1.PassBinding.TreeSHA != "2222222222222222222222222222222222222222" {
+		t.Fatalf("v1 synthesized PassBinding mismatch: %+v", s1.PassBinding)
+	}
+
+	// 3. Literal schema_version: 2 fixture (without receipts) -> native bindings preserved verbatim.
+	boundAt := time.Date(2026, 12, 3, 14, 30, 0, 0, time.UTC)
+	haBoundAt := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	rawV2 := []byte(`{
+		"schema_version": 2,
+		"audit_id": "aud_fix_v2",
+		"status": "completed",
+		"audit_type": "code_delivery",
+		"latest_verdict": "PASS",
+		"pass_binding": {
+			"policy_version": "v2.0",
+			"evidence_digest": "ev_pass_digest_v2",
+			"head_sha": "3333333333333333333333333333333333333333",
+			"file_hashes": {"app.go": "100644:bbbb"},
+			"file_hashes_tracked": true,
+			"deleted_files_tracked": true,
+			"bound_at": "2026-12-03T14:30:00Z"
+		},
+		"human_approval": {
+			"approved_at": "2026-12-03T15:00:00Z",
+			"reason": "human sign-off",
+			"approved_by_tty": true,
+			"original_verdict": "ESCALATE",
+			"binding": {
+				"policy_version": "v2.0",
+				"evidence_digest": "ev_ha_digest_v2",
+				"tree_sha": "4444444444444444444444444444444444444444",
+				"file_hashes_tracked": true,
+				"deleted_files_tracked": true,
+				"bound_at": "2026-12-03T15:00:00Z"
+			}
+		}
+	}`)
+	s2, m2, err := MigrateSessionRaw(rawV2)
+	if err != nil || m2 || s2.MigratedFromLegacy || s2.SchemaVersion != 2 {
+		t.Fatalf("v2 fixture mismatch: sess=%+v migrated=%v err=%v", s2, m2, err)
+	}
+	if s2.PassBinding == nil || s2.PassBinding.PolicyVersion != "v2.0" ||
+		s2.PassBinding.EvidenceDigest != "ev_pass_digest_v2" || !s2.PassBinding.BoundAt.Equal(boundAt) {
+		t.Fatalf("v2 PassBinding not preserved verbatim: %+v", s2.PassBinding)
+	}
+	if s2.HumanApproval == nil || s2.HumanApproval.Binding == nil ||
+		s2.HumanApproval.Binding.PolicyVersion != "v2.0" ||
+		s2.HumanApproval.Binding.EvidenceDigest != "ev_ha_digest_v2" ||
+		!s2.HumanApproval.Binding.BoundAt.Equal(haBoundAt) {
+		t.Fatalf("v2 HumanApproval.Binding not preserved verbatim: %+v", s2.HumanApproval)
+	}
+
+	// 4. Literal schema_version: 2 WITH reverify_receipts & cancel_receipts -> round-trips cleanly on Store
+	//    without altering SchemaVersion == 2, AND remains 100% readable by a simulated old-v2 struct reader!
+	recAt := time.Date(2026, 12, 4, 9, 15, 0, 0, time.UTC)
+	cancelAt := time.Date(2026, 12, 4, 9, 20, 0, 0, time.UTC)
+	rawV2Receipts := []byte(`{
+		"schema_version": 2,
+		"audit_id": "aud_fix_v2_receipts",
+		"status": "completed",
+		"audit_type": "code_delivery",
+		"latest_verdict": "PASS",
+		"request": {
+			"workspace_path": "/repo/demo",
+			"objective": "verify receipts compat",
+			"roles": ["security", "concurrency"],
+			"baseline_id": "base_01",
+			"cost_budget_usd": 4.5
+		},
+		"pass_binding": {
+			"policy_version": "v2.1",
+			"evidence_digest": "ev_pass_receipts_digest",
+			"head_sha": "5555555555555555555555555555555555555555",
+			"file_hashes": {"store.go": "100644:cccc"},
+			"file_hashes_tracked": true,
+			"deleted_files_tracked": true,
+			"bound_at": "2026-12-03T14:30:00Z"
+		},
+		"human_approval": {
+			"approved_at": "2026-12-03T15:00:00Z",
+			"reason": "verified compat",
+			"approved_by_tty": true,
+			"original_verdict": "ESCALATE",
+			"binding": {
+				"policy_version": "v2.1",
+				"evidence_digest": "ev_ha_receipts_digest",
+				"head_sha": "5555555555555555555555555555555555555555",
+				"tree_sha": "6666666666666666666666666666666666666666",
+				"file_hashes_tracked": true,
+				"deleted_files_tracked": true,
+				"bound_at": "2026-12-03T15:00:00Z"
+			}
+		},
+		"reverify_receipts": {
+			"op_rev_1": {
+				"key": "op_rev_1",
+				"request_fingerprint": "fp_rev_1",
+				"resource_id": "aud_fix_v2_receipts",
+				"attempt_id": "att_rev_1",
+				"round": 2,
+				"status": "completed",
+				"recorded_at": "2026-12-04T09:15:00Z"
+			}
+		},
+		"cancel_receipts": {
+			"op_can_1": {
+				"key": "op_can_1",
+				"request_fingerprint": "fp_can_1",
+				"resource_id": "aud_fix_v2_receipts",
+				"attempt_id": "att_can_1",
+				"status": "cancelled",
+				"recorded_at": "2026-12-04T09:20:00Z"
+			}
+		}
+	}`)
+	s2r, m2r, err := MigrateSessionRaw(rawV2Receipts)
+	if err != nil || m2r || s2r.MigratedFromLegacy || s2r.SchemaVersion != 2 {
+		t.Fatalf("v2+receipts MigrateSessionRaw failed: sess=%+v migrated=%v err=%v", s2r, m2r, err)
+	}
+	wantRev := types.OpReceipt{
+		Key:                "op_rev_1",
+		RequestFingerprint: "fp_rev_1",
+		ResourceID:         "aud_fix_v2_receipts",
+		AttemptID:          "att_rev_1",
+		Round:              2,
+		Status:             "completed",
+		RecordedAt:         recAt,
+	}
+	wantCan := types.OpReceipt{
+		Key:                "op_can_1",
+		RequestFingerprint: "fp_can_1",
+		ResourceID:         "aud_fix_v2_receipts",
+		AttemptID:          "att_can_1",
+		Status:             "cancelled",
+		RecordedAt:         cancelAt,
+	}
+	if !reflect.DeepEqual(s2r.ReverifyReceipts["op_rev_1"], wantRev) {
+		t.Fatalf("ReverifyReceipts mismatch:\n got:  %+v\n want: %+v", s2r.ReverifyReceipts["op_rev_1"], wantRev)
+	}
+	if !reflect.DeepEqual(s2r.CancelReceipts["op_can_1"], wantCan) {
+		t.Fatalf("CancelReceipts mismatch:\n got:  %+v\n want: %+v", s2r.CancelReceipts["op_can_1"], wantCan)
+	}
+
+	// Round-trip through Store.Save + Store.Update + Store.Load preserving SchemaVersion == 2 & receipts.
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Save(s2r); err != nil {
+		t.Fatalf("Save v2+receipts: %v", err)
+	}
+	updated, err := store.Update("aud_fix_v2_receipts", func(s *persistence.Session) error {
+		s.Warnings = append(s.Warnings, "round-trip check")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update v2+receipts: %v", err)
+	}
+	if updated.SchemaVersion != 2 || !reflect.DeepEqual(updated.ReverifyReceipts["op_rev_1"], wantRev) ||
+		!reflect.DeepEqual(updated.CancelReceipts["op_can_1"], wantCan) {
+		t.Fatalf("Update altered SchemaVersion or receipts: schema=%d rev=%+v can=%+v",
+			updated.SchemaVersion, updated.ReverifyReceipts, updated.CancelReceipts)
+	}
+	reloaded, err := store.Load("aud_fix_v2_receipts")
+	if err != nil {
+		t.Fatalf("Load v2+receipts: %v", err)
+	}
+	if reloaded.SchemaVersion != 2 || reloaded.MigratedFromLegacy ||
+		!reflect.DeepEqual(reloaded.ReverifyReceipts["op_rev_1"], wantRev) ||
+		!reflect.DeepEqual(reloaded.CancelReceipts["op_can_1"], wantCan) {
+		t.Fatalf("reloaded v2+receipts mismatch: %+v", reloaded)
+	}
+
+	// 5. Simulated old-v2 reader struct (lacking additive ReverifyReceipts, CancelReceipts, Roles, BaselineID, CostBudgetUSD)
+	//    decoding the persisted v2 JSON file preserves PassBinding & HumanApproval.Binding provenance verbatim!
+	type oldV2HumanApproval struct {
+		ApprovedAt      time.Time          `json:"approved_at"`
+		Reason          string             `json:"reason"`
+		ApprovedByTTY   bool               `json:"approved_by_tty"`
+		OriginalVerdict types.Verdict      `json:"original_verdict,omitempty"`
+		Binding         *types.PassBinding `json:"binding,omitempty"`
+	}
+	type oldV2Session struct {
+		SchemaVersion int                  `json:"schema_version,omitempty"`
+		AuditID       string               `json:"audit_id"`
+		Status        types.JobStatus      `json:"status"`
+		AuditType     types.AuditType      `json:"audit_type"`
+		LatestVerdict types.Verdict        `json:"latest_verdict,omitempty"`
+		PassBinding   *types.PassBinding   `json:"pass_binding,omitempty"`
+		HumanApproval *oldV2HumanApproval  `json:"human_approval,omitempty"`
+	}
+	diskBytes, err := os.ReadFile(store.SessionPath("aud_fix_v2_receipts"))
+	if err != nil {
+		t.Fatalf("read persisted v2+receipts JSON: %v", err)
+	}
+	var oldDecoded oldV2Session
+	if err := json.Unmarshal(diskBytes, &oldDecoded); err != nil {
+		t.Fatalf("old-v2 reader unmarshal failed: %v", err)
+	}
+	if oldDecoded.SchemaVersion != 2 || oldDecoded.AuditID != "aud_fix_v2_receipts" {
+		t.Fatalf("old-v2 decoded header mismatch: %+v", oldDecoded)
+	}
+	if oldDecoded.PassBinding == nil ||
+		oldDecoded.PassBinding.PolicyVersion != "v2.1" ||
+		oldDecoded.PassBinding.EvidenceDigest != "ev_pass_receipts_digest" ||
+		!oldDecoded.PassBinding.BoundAt.Equal(boundAt) {
+		t.Fatalf("old-v2 reader lost PassBinding provenance: %+v", oldDecoded.PassBinding)
+	}
+	if oldDecoded.HumanApproval == nil || oldDecoded.HumanApproval.Binding == nil ||
+		oldDecoded.HumanApproval.Binding.PolicyVersion != "v2.1" ||
+		oldDecoded.HumanApproval.Binding.EvidenceDigest != "ev_ha_receipts_digest" ||
+		!oldDecoded.HumanApproval.Binding.BoundAt.Equal(haBoundAt) {
+		t.Fatalf("old-v2 reader lost HumanApproval.Binding provenance: %+v", oldDecoded.HumanApproval)
+	}
+
+	// 6. Literal schema_version: 3 fixture -> fails closed on MigrateSessionRaw AND Store.Load!
+	rawV3 := []byte(`{"schema_version":3,"audit_id":"aud_fix_v3","status":"completed"}`)
+	if _, _, err := MigrateSessionRaw(rawV3); err == nil {
+		t.Fatalf("MigrateSessionRaw expected fail-closed error for schema_version: 3")
+	}
+	if err := os.WriteFile(filepath.Join(store.dir, "aud_fix_v3.json"), rawV3, 0o600); err != nil {
+		t.Fatalf("write v3 fixture: %v", err)
+	}
+	if _, err := store.Load("aud_fix_v3"); err == nil {
+		t.Fatalf("Store.Load expected fail-closed error for schema_version: 3")
+	}
+}

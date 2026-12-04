@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -89,9 +91,11 @@ func (s *orchestratorTestSeams) fireOnCancelBeforeReload(auditID string) {
 type Service struct {
 	*orchestratorTestSeams
 
-	cfg     *config.Config
-	store   *session.Store
-	engines *engine.Registry
+	cfg         *config.Config
+	store       *session.Store
+	collabStore *session.CollabStore
+	idempStore  *session.IdempotencyStore
+	engines     *engine.Registry
 
 	locks       *session.KeyedMutex
 	jobs        *jobManager
@@ -107,6 +111,12 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	if promptBuilder == nil {
 		promptBuilder = prompts.NewBuilder(cfg.PromptsDir)
 	}
+	sessionsDir := session.DefaultSessionsDir()
+	if store != nil {
+		sessionsDir = filepath.Dir(store.SessionPath("probe"))
+	}
+	collabStore := session.NewCollabStore(sessionsDir)
+	idempStore := session.NewIdempotencyStore(sessionsDir)
 	locks := session.NewKeyedMutex()
 	jobs := newJobManagerWithStore(store)
 	seams := &orchestratorTestSeams{}
@@ -120,7 +130,9 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	dispatcher := newRoundDispatcher(
 		cfg,
 		store,
+		collabStore,
 		engines,
+		promptBuilder,
 		locks,
 		jobs,
 		seams.fireOnPostRoundValidation,
@@ -128,6 +140,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	coordinator := newRoundCoordinator(
 		cfg,
 		store,
+		idempStore,
 		promptBuilder,
 		locks,
 		jobs,
@@ -138,6 +151,8 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		orchestratorTestSeams: seams,
 		cfg:                   cfg,
 		store:                 store,
+		collabStore:           collabStore,
+		idempStore:            idempStore,
 		engines:               engines,
 		locks:                 locks,
 		jobs:                  jobs,
@@ -162,6 +177,9 @@ func (s *Service) clampWait(explicit *int) int {
 }
 
 func waitOnJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if job == nil {
 		return nil
 	}
@@ -195,23 +213,58 @@ func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob
 	return s.GetStatus(ctx, auditID, 0, nil)
 }
 
+func (s *Service) attachCostProjection(auditID string, resp *transport.AuditResponse) {
+	if s.collabStore == nil || resp == nil || strings.TrimSpace(auditID) == "" {
+		return
+	}
+	cs, err := s.collabStore.Load(auditID)
+	if err != nil || cs == nil {
+		return
+	}
+	cl := cs.CostLedger
+	if cl.BudgetUSD > 0 || len(cl.Entries) > 0 || cl.SpentUSD > 0 || cl.ReservedUSD > 0 || cl.UncertainUSD > 0 || cl.BoundViolated {
+		snapCopy := cl
+		snapCopy.Entries = slices.Clone(cl.Entries)
+		resp.CostLedger = &snapCopy
+		cost := cl.SpentUSD
+		resp.EstimatedCostUSD = &cost
+	}
+}
+
 func (s *Service) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
+	detailMode, err := normalizeDetailMode(req.Detail, "full")
+	if err != nil {
+		return nil, err
+	}
 	auditID, job, err := s.coordinator.StartAudit(ctx, req, hostClientName)
 	if err != nil {
 		return nil, err
 	}
-	return s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
+	resp, err := s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
+	if err != nil {
+		return nil, err
+	}
+	return applyDetailMode(resp, detailMode), nil
 }
 
 func (s *Service) Reverify(ctx context.Context, req transport.ReverifyRequest, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
+	detailMode, err := normalizeDetailMode(req.Detail, "full")
+	if err != nil {
+		return nil, err
+	}
 	auditID, job, cancelledResp, err := s.coordinator.Reverify(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	if cancelledResp != nil {
-		return cancelledResp, nil
+		s.attachCostProjection(auditID, cancelledResp)
+		return applyDetailMode(cancelledResp, detailMode), nil
 	}
-	return s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
+	resp, err := s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
+	if err != nil {
+		return nil, err
+	}
+	return applyDetailMode(resp, detailMode), nil
 }
 
 func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
@@ -249,6 +302,7 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 
 	resp := buildAuditResponse(sess)
 	resp.SessionPath = s.store.SessionPath(auditID)
+	s.attachCostProjection(auditID, resp)
 	if running && job != nil {
 		snap := job.snapshotProgress()
 		resp.Status = types.JobRunning
@@ -264,41 +318,70 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 // GetStatusWithDetail returns either a compact status summary (default, protecting host context)
 // or the full report when detail == "full".
 func (s *Service) GetStatusWithDetail(ctx context.Context, auditID string, waitSeconds int, detail string, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
-	mode := strings.ToLower(strings.TrimSpace(detail))
-	if mode == "" {
-		mode = "compact"
-	}
-	if mode != "compact" && mode != "full" {
-		return nil, fmt.Errorf("invalid detail %q (allowed: compact, full)", detail)
+	mode, err := normalizeDetailMode(detail, "compact")
+	if err != nil {
+		return nil, err
 	}
 	resp, err := s.GetStatus(ctx, auditID, waitSeconds, onProgress)
 	if err != nil {
 		return nil, err
 	}
-	if mode == "compact" && resp.Status != types.JobRunning {
-		resp.CompactSummary = buildCompactAuditSummary(resp)
-		resp.Report = nil
-		resp.MultiModelReport = nil
-	}
-	return resp, nil
+	return applyDetailMode(resp, mode), nil
 }
 
 func (s *Service) Cancel(auditID string) (*transport.AuditResponse, error) {
-	return s.recovery.Cancel(auditID)
+	return s.CancelWithRequest(transport.CancelRequest{AuditID: auditID})
+}
+
+func (s *Service) CancelWithRequest(req transport.CancelRequest) (*transport.AuditResponse, error) {
+	resp, err := s.recovery.CancelWithRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	s.attachCostProjection(req.AuditID, resp)
+	return resp, nil
 }
 
 func (s *Service) ListModels(ctx context.Context, explicitCaller, hostClientName string) (*transport.ModelsResponse, error) {
-	hostFamily := config.DetectHostFamily(explicitCaller, os.Getenv("CROSSVERIFY_HOST_FAMILY"), hostClientName)
+	return s.ListModelsWithRequest(ctx, transport.ModelsRequest{CallerFamily: explicitCaller}, hostClientName)
+}
+
+func (s *Service) ListModelsWithRequest(ctx context.Context, req transport.ModelsRequest, hostClientName string) (*transport.ModelsResponse, error) {
+	hostFamily := config.DetectHostFamily(req.CallerFamily, os.Getenv("CROSSVERIFY_HOST_FAMILY"), hostClientName)
 
 	var health engine.EngineHealth
+	var hasMagpie bool
 	if eng, err := s.engines.Get("magpie-api"); err == nil {
+		health = eng.Health(ctx)
+		hasMagpie = true
+	} else if eng, err := s.engines.Get("multi-provider"); err == nil {
 		health = eng.Health(ctx)
 	} else {
 		health = engine.EngineHealth{Reachable: false, Error: err.Error()}
 	}
+
+	providerStatuses := s.engines.HealthAll(ctx)
 	availSet := map[string]bool{}
 	for _, id := range health.AvailableModels {
 		availSet[strings.ToLower(id)] = true
+	}
+	providerAvail := map[string]map[string]bool{}
+	for _, ps := range providerStatuses {
+		pName := strings.ToLower(strings.TrimSpace(ps.Name))
+		if pName != "" && providerAvail[pName] == nil {
+			providerAvail[pName] = map[string]bool{}
+		}
+		for _, id := range ps.Models {
+			low := strings.ToLower(id)
+			availSet[low] = true
+			if pName != "" {
+				providerAvail[pName][low] = true
+			}
+		}
+		if ps.Name == config.ProviderTypeMagpie && ps.Reachable && !health.Reachable {
+			health.Reachable = true
+			health.Error = ""
+		}
 	}
 
 	out := &transport.ModelsResponse{
@@ -309,18 +392,39 @@ func (s *Service) ListModels(ctx context.Context, explicitCaller, hostClientName
 		MagpieError:     health.Error,
 		Models:          make([]transport.ModelStatusInfo, 0, len(s.cfg.Models)),
 	}
+	if req.IncludeProviders {
+		if len(providerStatuses) > 0 {
+			out.Providers = providerStatuses
+		} else if hasMagpie {
+			out.Providers = []types.ProviderStatusInfo{{
+				Name:      config.ProviderTypeMagpie,
+				Type:      config.ProviderTypeMagpie,
+				BaseURL:   s.cfg.Magpie.BaseURL,
+				Reachable: health.Reachable,
+				Error:     health.Error,
+				Models:    slices.Clone(health.AvailableModels),
+			}}
+		}
+	}
 	for _, m := range s.cfg.Models {
 		same := hostFamily != "" && strings.EqualFold(m.Family, hostFamily)
 		eligible := s.cfg.Defaults.AllowSameFamily || (hostFamily != "" && !same)
+		present := availSet[strings.ToLower(m.Model)]
+		if pName := strings.ToLower(strings.TrimSpace(m.Provider)); pName != "" {
+			if pSet, ok := providerAvail[pName]; ok && len(pSet) > 0 {
+				present = pSet[strings.ToLower(m.Model)]
+			}
+		}
 		out.Models = append(out.Models, transport.ModelStatusInfo{
 			Alias:              m.Alias,
 			Family:             m.Family,
 			Engine:             m.Engine,
+			Provider:           m.Provider,
 			Model:              m.Model,
 			APIFormat:          m.APIFormat,
 			Eligible:           eligible,
 			ExcludedSameFamily: same,
-			PresentInMagpie:    availSet[strings.ToLower(m.Model)],
+			PresentInMagpie:    present,
 		})
 	}
 	return out, nil

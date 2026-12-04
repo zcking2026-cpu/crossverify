@@ -92,22 +92,21 @@ func TestMagpieOpenAIChatToolLoopAndEmptyArgsTolerance(t *testing.T) {
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:            "aud_1",
-		AuditType:          types.AuditCodeDelivery,
-		Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-		Sandbox:            sb,
-		SystemPrompt:       "sys",
-		UserPrompt:         "user",
-		MaxTurns:           10,
-		SubstantiveRound:   1,
-		MaxRounds:          3,
-		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		AuditID:      "aud_1",
+		AuditType:    types.AuditCodeDelivery,
+		Target:       types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		Sandbox:      sb,
+		SystemPrompt: "sys",
+		UserPrompt:   "user",
+		Round:        1,
+		MaxTurns:     10,
 	}, nil)
 	if err != nil {
 		t.Fatalf("RunRound failed: %v", err)
 	}
-	if out.Eval.Result.Verdict != types.VerdictPass {
-		t.Fatalf("verdict = %q, want PASS", out.Eval.Result.Verdict)
+	parsed, perr := prompts.ParseRoundResultForAuditType(out.RawAssistantText, types.AuditCodeDelivery)
+	if perr != nil || parsed.Verdict != types.VerdictPass {
+		t.Fatalf("parsed=%+v err=%v, want PASS", parsed, perr)
 	}
 	if len(out.ToolCalls) != 2 {
 		t.Fatalf("expected 2 tool calls recorded, got %+v", out.ToolCalls)
@@ -116,6 +115,7 @@ func TestMagpieOpenAIChatToolLoopAndEmptyArgsTolerance(t *testing.T) {
 
 func TestMagpieMalformedToolJSONRetryAndRule1CorrectiveTurn(t *testing.T) {
 	sb := makeTempWorkspace(t)
+	pb := prompts.NewBuilder("")
 	var turn atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +137,7 @@ func TestMagpieMalformedToolJSONRetryAndRule1CorrectiveTurn(t *testing.T) {
 				}},
 			})
 		case 2:
-			// Premature PASS closing F-001 as FIXED without reading internal/auth.go -> triggers Rule 1 retry!
+			// Premature PASS closing F-001 as FIXED without reading internal/auth.go -> triggers Rule 1 retry via validator!
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []any{map[string]any{
 					"message": map[string]any{
@@ -173,25 +173,43 @@ func TestMagpieMalformedToolJSONRetryAndRule1CorrectiveTurn(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, pb)
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:            "aud_r1",
-		AuditType:          types.AuditCodeDelivery,
-		Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-		Sandbox:            sb,
-		SystemPrompt:       "sys",
-		UserPrompt:         "reverify",
-		MaxTurns:           10,
-		SubstantiveRound:   2,
-		MaxRounds:          3,
-		PriorFindings:      []types.Finding{{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}},
-		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		AuditID:      "aud_r1",
+		AuditType:    types.AuditCodeDelivery,
+		Target:       types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		Sandbox:      sb,
+		SystemPrompt: "sys",
+		UserPrompt:   "reverify",
+		Round:        2,
+		MaxTurns:     10,
+		Validator: func(in TurnValidationInput) TurnValidationResult {
+			if _, err := prompts.ParseRoundResultForAuditType(in.RawAssistantText, types.AuditCodeDelivery); err != nil {
+				return TurnValidationResult{Accepted: false, RetryPrompt: err.Error()}
+			}
+			hasAuth := false
+			for _, ev := range in.Evidence {
+				if ev.Path == "internal/auth.go" && ev.StartLine <= 2 && ev.EndLine >= 2 {
+					hasAuth = true
+					break
+				}
+			}
+			if !hasAuth {
+				return TurnValidationResult{
+					Accepted:            false,
+					AllowRule1ReadTools: true,
+					RetryPrompt:         pb.Rule1RejectionPrompt([]string{"F-001"}),
+				}
+			}
+			return TurnValidationResult{Accepted: true, CitedWorkspacePaths: []string{"internal/auth.go"}}
+		},
 	}, nil)
 	if err != nil {
 		t.Fatalf("RunRound failed: %v", err)
 	}
-	if out.Eval.Result.Verdict != types.VerdictPass || out.TurnsUsed != 4 {
-		t.Fatalf("expected PASS after malformed retry + Rule1 corrective read (4 turns), got verdict=%q turns=%d", out.Eval.Result.Verdict, out.TurnsUsed)
+	parsed, perr := prompts.ParseRoundResultForAuditType(out.RawAssistantText, types.AuditCodeDelivery)
+	if perr != nil || parsed.Verdict != types.VerdictPass || out.TurnsUsed != 4 || out.FinalTurn != 4 {
+		t.Fatalf("expected PASS after malformed retry + Rule1 corrective read (4 turns), got parsed=%+v err=%v turns=%d final=%d", parsed, perr, out.TurnsUsed, out.FinalTurn)
 	}
 }
 
@@ -241,16 +259,14 @@ func TestMagpieWrapUpNudgeAtMaxTurnsMinus2(t *testing.T) {
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:            "aud_wrap",
-		AuditType:          types.AuditCodeDelivery,
-		Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-		Sandbox:            sb,
-		SystemPrompt:       "sys",
-		UserPrompt:         "user",
-		MaxTurns:           4,
-		SubstantiveRound:   1,
-		MaxRounds:          3,
-		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		AuditID:      "aud_wrap",
+		AuditType:    types.AuditCodeDelivery,
+		Target:       types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		Sandbox:      sb,
+		SystemPrompt: "sys",
+		UserPrompt:   "user",
+		Round:        1,
+		MaxTurns:     4,
 	}, nil)
 	if err != nil {
 		t.Fatalf("RunRound failed: %v", err)
@@ -258,8 +274,9 @@ func TestMagpieWrapUpNudgeAtMaxTurnsMinus2(t *testing.T) {
 	if !sawWrapUp.Load() {
 		t.Fatalf("expected wrap-up nudge injected at MaxTurns-2")
 	}
-	if out.Eval.Result.Verdict != types.VerdictPass {
-		t.Fatalf("verdict = %q, want PASS", out.Eval.Result.Verdict)
+	parsed, perr := prompts.ParseRoundResultForAuditType(out.RawAssistantText, types.AuditCodeDelivery)
+	if perr != nil || parsed.Verdict != types.VerdictPass {
+		t.Fatalf("verdict = %+v (err=%v), want PASS", parsed, perr)
 	}
 }
 
@@ -303,22 +320,21 @@ func TestMagpieAnthropicMessagesDialect(t *testing.T) {
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:            "aud_anth",
-		AuditType:          types.AuditCodeDelivery,
-		Target:             types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
-		Sandbox:            sb,
-		SystemPrompt:       "sys",
-		UserPrompt:         "user",
-		MaxTurns:           10,
-		SubstantiveRound:   1,
-		MaxRounds:          3,
-		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		AuditID:      "aud_anth",
+		AuditType:    types.AuditCodeDelivery,
+		Target:       types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
+		Sandbox:      sb,
+		SystemPrompt: "sys",
+		UserPrompt:   "user",
+		Round:        1,
+		MaxTurns:     10,
 	}, nil)
 	if err != nil {
 		t.Fatalf("anthropic RunRound failed: %v", err)
 	}
-	if out.Eval.Result.Verdict != types.VerdictPass || out.Dialect != "anthropic_messages" {
-		t.Fatalf("unexpected outcome: %+v", out)
+	parsed, perr := prompts.ParseRoundResultForAuditType(out.RawAssistantText, types.AuditCodeDelivery)
+	if perr != nil || parsed.Verdict != types.VerdictPass || out.Dialect != "anthropic_messages" {
+		t.Fatalf("unexpected outcome: %+v parsed=%+v err=%v", out, parsed, perr)
 	}
 }
 
@@ -367,6 +383,7 @@ func TestMagpieFailoverAutoVsExplicitAndColdRestart(t *testing.T) {
 	primary := types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"}
 	fallback := types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "openai_chat"}
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+	eng.maxHTTPRetries = 0
 
 	// 1. Explicit pinned model (AllowFailover=false) -> errors without calling fallback.
 	_, err := eng.RunRound(context.Background(), RoundRequest{
@@ -378,6 +395,7 @@ func TestMagpieFailoverAutoVsExplicitAndColdRestart(t *testing.T) {
 		Sandbox:         sb,
 		SystemPrompt:    "sys",
 		UserPrompt:      "user",
+		Round:           1,
 		MaxTurns:        5,
 	}, nil)
 	if err == nil || fallbackCalled.Load() {
@@ -386,24 +404,25 @@ func TestMagpieFailoverAutoVsExplicitAndColdRestart(t *testing.T) {
 
 	// 2. Auto-routing (AllowFailover=true) -> fails over to fallback with cold restart (drops prior transcript).
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:            "aud_auto",
-		AuditType:          types.AuditCodeDelivery,
-		Target:             primary,
-		FallbackTargets:    []types.ModelConfig{fallback},
-		AllowFailover:      true,
-		Sandbox:            sb,
-		SystemPrompt:       "sys",
-		UserPrompt:         "user",
-		PriorTranscript:    []byte(`[{"role":"user","content":"STALE_PRIOR_MARKER"}]`),
-		PriorDialect:       "openai_chat",
-		MaxTurns:           5,
-		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		AuditID:         "aud_auto",
+		AuditType:       types.AuditCodeDelivery,
+		Target:          primary,
+		FallbackTargets: []types.ModelConfig{fallback},
+		AllowFailover:   true,
+		Sandbox:         sb,
+		SystemPrompt:    "sys",
+		UserPrompt:      "user",
+		Round:           2,
+		PriorTranscript: []byte(`[{"role":"user","content":"STALE_PRIOR_MARKER"}]`),
+		PriorDialect:    "openai_chat",
+		MaxTurns:        5,
 	}, nil)
 	if err != nil {
 		t.Fatalf("AllowFailover=true failed: %v", err)
 	}
-	if out.UsedModel.Alias != "claude-opus" || out.Eval.Result.Verdict != types.VerdictPass {
-		t.Fatalf("unexpected failover outcome: %+v", out)
+	parsed, perr := prompts.ParseRoundResultForAuditType(out.RawAssistantText, types.AuditCodeDelivery)
+	if perr != nil || out.UsedModel.Alias != "claude-opus" || out.WinningCandidateIndex != 1 || parsed.Verdict != types.VerdictPass {
+		t.Fatalf("unexpected failover outcome: %+v parsed=%+v err=%v", out, parsed, perr)
 	}
 }
 
@@ -480,19 +499,21 @@ func TestMagpieAnthropicWrapUpMergesConsecutiveUserMessages(t *testing.T) {
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:            "aud_anth_wrap",
-		AuditType:          types.AuditCodeDelivery,
-		Target:             types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
-		Sandbox:            sb,
-		SystemPrompt:       "sys",
-		UserPrompt:         "user",
-		MaxTurns:           4,
-		SubstantiveRound:   1,
-		MaxRounds:          3,
-		HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+		AuditID:      "aud_anth_wrap",
+		AuditType:    types.AuditCodeDelivery,
+		Target:       types.ModelConfig{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "anthropic_messages"},
+		Sandbox:      sb,
+		SystemPrompt: "sys",
+		UserPrompt:   "user",
+		Round:        1,
+		MaxTurns:     4,
 	}, nil)
-	if err != nil || out.Eval.Result.Verdict != types.VerdictPass {
-		t.Fatalf("anthropic wrap-up failed: out=%+v err=%v", out, err)
+	if err != nil {
+		t.Fatalf("anthropic wrap-up failed: err=%v", err)
+	}
+	parsed, perr := prompts.ParseRoundResultForAuditType(out.RawAssistantText, types.AuditCodeDelivery)
+	if perr != nil || parsed.Verdict != types.VerdictPass {
+		t.Fatalf("anthropic wrap-up parsed=%+v err=%v", parsed, perr)
 	}
 }
 
@@ -533,29 +554,33 @@ func TestMagpieOpenAIEmptyToolCallIDAndUnguardedCommandsRun(t *testing.T) {
 	defer srv.Close()
 
 	eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
+	var validatorSawExecuted int
 	out, err := eng.RunRound(context.Background(), RoundRequest{
-		AuditID:          "aud_id_cmd",
-		AuditType:        types.AuditCodeDelivery,
-		Target:           types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-		Sandbox:          sb,
-		SystemPrompt:     "sys",
-		UserPrompt:       "user",
-		MaxTurns:         5,
-		SubstantiveRound: 1,
-		MaxRounds:        3,
+		AuditID:      "aud_id_cmd",
+		AuditType:    types.AuditCodeDelivery,
+		Target:       types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		Sandbox:      sb,
+		SystemPrompt: "sys",
+		UserPrompt:   "user",
+		Round:        1,
+		MaxTurns:     5,
+		Validator: func(in TurnValidationInput) TurnValidationResult {
+			validatorSawExecuted = len(in.ExecutedCmds)
+			return TurnValidationResult{Accepted: true}
+		},
 	}, nil)
 	if err != nil {
 		t.Fatalf("RunRound failed: %v", err)
 	}
-	if len(out.Eval.Result.Stage2CodeAndTests.CommandsRun) != 0 {
-		t.Fatalf("model-hallucinated commands_run should have been wiped, got %+v", out.Eval.Result.Stage2CodeAndTests.CommandsRun)
+	if len(out.ExecutedCmds) != 0 || validatorSawExecuted != 0 {
+		t.Fatalf("model-hallucinated commands_run must not enter server-observed ExecutedCmds, got out=%+v validator=%d", out.ExecutedCmds, validatorSawExecuted)
 	}
 }
 
-func TestMagpieEndToEndDuplicateFindingsAndOptionAssessments(t *testing.T) {
+func TestMagpieEndToEndDuplicateFindingsAndOptionAssessmentsReachValidatorWithoutParseRetry(t *testing.T) {
 	sb := makeTempWorkspace(t)
 
-	runOneShot := func(t *testing.T, auditType types.AuditType, round int, prior []types.Finding, submittedOpts []string, payload string) (RoundOutcome, int32, error) {
+	runOneShot := func(t *testing.T, auditType types.AuditType, round int, payload string) (RoundOutcome, int32, *types.RoundResult) {
 		t.Helper()
 		var reqCount atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -587,129 +612,45 @@ func TestMagpieEndToEndDuplicateFindingsAndOptionAssessments(t *testing.T) {
 		}))
 		defer srv.Close()
 
+		var validated *types.RoundResult
 		eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 		out, err := eng.RunRound(context.Background(), RoundRequest{
-			AuditID:            "aud_dup_" + string(auditType),
-			AuditType:          auditType,
-			Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-			Sandbox:            sb,
-			SystemPrompt:       "sys",
-			UserPrompt:         "user",
-			MaxTurns:           5,
-			SubstantiveRound:   round,
-			MaxRounds:          3,
-			PriorFindings:      prior,
-			SubmittedOptionIDs: submittedOpts,
-			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+			AuditID:      "aud_dup_" + string(auditType),
+			AuditType:    auditType,
+			Target:       types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        round,
+			MaxTurns:     5,
+			Validator: func(in TurnValidationInput) TurnValidationResult {
+				parsed, perr := prompts.ParseRoundResultForAuditType(in.RawAssistantText, auditType)
+				if perr != nil {
+					return TurnValidationResult{Accepted: false, RetryPrompt: perr.Error()}
+				}
+				validated = parsed
+				return TurnValidationResult{Accepted: true}
+			},
 		}, nil)
-		return out, reqCount.Load(), err
+		if err != nil {
+			t.Fatalf("RunRound failed: %v", err)
+		}
+		return out, reqCount.Load(), validated
 	}
 
-	// 1. Exact duplicate Finding records collapse idempotently and allow PASS when resolved.
-	t.Run("exact_duplicate_findings_pass", func(t *testing.T) {
-		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""},{"id":"F-001","stage":2,"severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""}]}`
-		prior := []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}}
-		out, reqs, err := runOneShot(t, types.AuditCodeDelivery, 2, prior, nil, payload)
-		if err != nil {
-			t.Fatalf("expected clean Gate evaluation without parse retry error, got err=%v", err)
-		}
-		if reqs != 2 {
-			t.Fatalf("expected exactly 2 HTTP calls (0 parse retries), got %d", reqs)
-		}
-		if out.Eval.Result.Verdict != types.VerdictPass || len(out.Eval.Result.Findings) != 1 {
-			t.Fatalf("expected collapsed PASS with 1 finding, got verdict=%q findings=%+v notes=%v", out.Eval.Result.Verdict, out.Eval.Result.Findings, out.Eval.GateNotes)
-		}
-	})
-
-	// 2. Conflicting duplicate Finding.ID records reach Gate -> FAIL with deterministic GateNote & preserved ledger (no parse-retry error!).
-	t.Run("conflicting_duplicate_findings_gate_fail", func(t *testing.T) {
+	t.Run("conflicting_duplicate_findings_reach_validator_with_zero_parse_retry", func(t *testing.T) {
 		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[{"id":"F-001","stage":2,"severity":"HIGH","status":"OPEN","location":"internal/auth.go:2","evidence":"still broken","counterexample_or_impact":"bypass"},{"id":"F-001","stage":2,"severity":"LOW","status":"FIXED","location":"internal/auth.go:2","evidence":"fixed","counterexample_or_impact":""}]}`
-		prior := []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}}
-		out, reqs, err := runOneShot(t, types.AuditCodeDelivery, 2, prior, nil, payload)
-		if err != nil {
-			t.Fatalf("conflicting duplicate Finding.ID must reach Gate rather than failing with parse error, got err=%v", err)
-		}
-		if reqs != 2 {
-			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
-		}
-		if out.Eval.Result.Verdict != types.VerdictFail {
-			t.Fatalf("expected Gate FAIL on conflicting duplicate Finding.ID, got %q", out.Eval.Result.Verdict)
-		}
-		if len(out.Eval.Result.Findings) != 1 || out.Eval.Result.Findings[0].Status != types.StatusOpen || out.Eval.Result.Findings[0].Severity != types.SeverityHigh {
-			t.Fatalf("expected preserved OPEN/HIGH baseline finding, got %+v", out.Eval.Result.Findings)
-		}
-		if !strings.Contains(strings.Join(out.Eval.GateNotes, "\n"), "conflicting duplicate finding ID") {
-			t.Fatalf("expected deterministic conflict GateNote, got %v", out.Eval.GateNotes)
+		out, reqs, parsed := runOneShot(t, types.AuditCodeDelivery, 2, payload)
+		if reqs != 2 || len(out.InspectedEvidence) != 1 || len(parsed.Findings) != 2 {
+			t.Fatalf("expected 0 parse retries (2 HTTP calls) and 2 conflicting findings passed to validator, reqs=%d parsed=%+v", reqs, parsed)
 		}
 	})
 
-	// 2b. Two identical top-level findings omitting stage (0) + matching legacy nested stage2.findings entry
-	//     must apply stage inference consistently to BOTH copies -> collapses cleanly to 1 finding with Stage=2 and PASS!
-	t.Run("exact_duplicate_omitted_stage_legacy_nested_pass", func(t *testing.T) {
-		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[{"id":"F-001","severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""}]},"stage3_security_invariants":{},"findings":[{"id":"F-001","severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""},{"id":"F-001","severity":"HIGH","status":"FIXED","location":"internal/auth.go:2","evidence":"verified","counterexample_or_impact":""}]}`
-		prior := []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}}
-		out, reqs, err := runOneShot(t, types.AuditCodeDelivery, 2, prior, nil, payload)
-		if err != nil {
-			t.Fatalf("expected clean Gate evaluation without parse retry error, got err=%v", err)
-		}
-		if reqs != 2 {
-			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
-		}
-		if out.Eval.Result.Verdict != types.VerdictPass || len(out.Eval.Result.Findings) != 1 || out.Eval.Result.Findings[0].Stage != 2 || len(out.Eval.GateNotes) != 0 {
-			t.Fatalf("expected collapsed PASS with 1 finding at Stage=2 and 0 notes, got verdict=%q findings=%+v notes=%v",
-				out.Eval.Result.Verdict, out.Eval.Result.Findings, out.Eval.GateNotes)
-		}
-	})
-
-	// 2c. Genuinely conflicting omitted-stage top-level findings + nested stage2.findings entry -> STILL caught as Gate conflict!
-	t.Run("conflicting_omitted_stage_with_legacy_nested_gate_fail", func(t *testing.T) {
-		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[{"requirement":"auth","status":"IMPLEMENTED","evidence":"internal/auth.go:2"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[{"id":"F-001","severity":"HIGH","status":"OPEN","location":"internal/auth.go:2","summary":"claim A","evidence":"still broken","counterexample_or_impact":"bypass"}]},"stage3_security_invariants":{},"findings":[{"id":"F-001","severity":"HIGH","status":"OPEN","location":"internal/auth.go:2","summary":"claim A","evidence":"still broken","counterexample_or_impact":"bypass"},{"id":"F-001","severity":"HIGH","status":"OPEN","location":"internal/auth.go:2","summary":"claim B","evidence":"still broken","counterexample_or_impact":"bypass"}]}`
-		prior := []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:2"}}
-		out, reqs, err := runOneShot(t, types.AuditCodeDelivery, 2, prior, nil, payload)
-		if err != nil {
-			t.Fatalf("conflicting omitted-stage Finding.ID must reach Gate rather than failing with parse error, got err=%v", err)
-		}
-		if reqs != 2 {
-			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
-		}
-		if out.Eval.Result.Verdict != types.VerdictFail {
-			t.Fatalf("expected Gate FAIL on conflicting omitted-stage top-level findings, got %q", out.Eval.Result.Verdict)
-		}
-		if !strings.Contains(strings.Join(out.Eval.GateNotes, "\n"), "conflicting duplicate finding ID") {
-			t.Fatalf("expected deterministic conflict GateNote, got %v", out.Eval.GateNotes)
-		}
-	})
-
-	// 3. Exact duplicate OptionAssessment records collapse cleanly -> PASS.
-	t.Run("exact_duplicate_option_assessments_pass", func(t *testing.T) {
-		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"option_evaluation":{"recommended_option":"A","rationale":"A works","options":[{"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"B","title":"Opt B","feasibility":"RISKY","pros":[],"cons":["slow"],"dealbreakers":[],"codebase_evidence":["internal/auth.go:2"]}]},"findings":[]}`
-		out, reqs, err := runOneShot(t, types.AuditOptionSelection, 1, nil, []string{"A", "B"}, payload)
-		if err != nil {
-			t.Fatalf("expected clean OptionSelection PASS without parse error, got err=%v", err)
-		}
-		if reqs != 2 {
-			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
-		}
-		if out.Eval.Result.Verdict != types.VerdictPass || len(out.Eval.Result.OptionEvaluation.Options) != 2 {
-			t.Fatalf("expected collapsed PASS with 2 options, got verdict=%q opts=%+v notes=%v", out.Eval.Result.Verdict, out.Eval.Result.OptionEvaluation, out.Eval.GateNotes)
-		}
-	})
-
-	// 4. Conflicting duplicate OptionAssessment.OptionID records reach Gate -> FAIL with deterministic GateNote (no parse-retry error!).
-	t.Run("conflicting_duplicate_option_assessments_gate_fail", func(t *testing.T) {
+	t.Run("duplicate_option_assessments_reach_validator_with_zero_parse_retry", func(t *testing.T) {
 		payload := `{"verdict":"PASS","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"internal/auth.go:2"}],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"option_evaluation":{"recommended_option":"A","rationale":"A works","options":[{"option_id":"A","title":"Opt A","feasibility":"VIABLE","pros":["clean"],"cons":[],"dealbreakers":[],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"A","title":"Opt A","feasibility":"INFEASIBLE","pros":[],"cons":[],"dealbreakers":["deadlock"],"codebase_evidence":["internal/auth.go:1"]},{"option_id":"B","title":"Opt B","feasibility":"RISKY","pros":[],"cons":["slow"],"dealbreakers":[],"codebase_evidence":["internal/auth.go:2"]}]},"findings":[]}`
-		out, reqs, err := runOneShot(t, types.AuditOptionSelection, 1, nil, []string{"A", "B"}, payload)
-		if err != nil {
-			t.Fatalf("conflicting duplicate OptionID must reach Gate rather than failing with parse error, got err=%v", err)
-		}
-		if reqs != 2 {
-			t.Fatalf("expected 0 parse retries (2 HTTP calls), got %d", reqs)
-		}
-		if out.Eval.Result.Verdict != types.VerdictFail {
-			t.Fatalf("expected Gate FAIL on conflicting duplicate OptionID, got %q", out.Eval.Result.Verdict)
-		}
-		if !strings.Contains(strings.Join(out.Eval.GateNotes, "\n"), "conflicting duplicate assessments for option_id") {
-			t.Fatalf("expected deterministic conflict GateNote, got %v", out.Eval.GateNotes)
+		_, reqs, parsed := runOneShot(t, types.AuditOptionSelection, 1, payload)
+		if reqs != 2 || parsed.OptionEvaluation == nil || len(parsed.OptionEvaluation.Options) != 3 {
+			t.Fatalf("expected 0 parse retries (2 HTTP calls) and 3 raw option entries passed to validator, reqs=%d parsed=%+v", reqs, parsed)
 		}
 	})
 }

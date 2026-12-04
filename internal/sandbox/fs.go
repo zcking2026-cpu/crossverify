@@ -38,6 +38,17 @@ var defaultDenyPatterns = []string{
 	"*secret*",
 	"*credentials*",
 	"id_rsa*",
+	"id_ed25519*",
+	"id_ecdsa*",
+	"*.p12",
+	"*.pfx",
+	"*.jks",
+	".npmrc",
+	".pypirc",
+	".netrc",
+	"*kubeconfig*",
+	"*.tfstate*",
+	"override_auth.json",
 }
 
 var defaultSkipDirs = map[string]bool{
@@ -530,35 +541,57 @@ func (s *Sandbox) hashFileVerifyingMinLines(relPath string, minLines int) (strin
 }
 
 func (s *Sandbox) ReadFile(relPath string, startLine, endLine int) (string, bool, error) {
-	content, truncated, _, _, _, _, _, _, err := s.readFileWithMeta(relPath, startLine, endLine)
+	content, truncated, _, _, _, _, _, _, _, _, err := s.readFileWithMeta(relPath, startLine, endLine)
 	return content, truncated, err
 }
 
-func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (content string, truncated bool, firstLine int, lastLine int, totalLines int, canonicalRel string, contentSHA string, contentLFSHA string, err error) {
+func clipLineRanges(ranges []types.LineRange, minLine, maxLine int) []types.LineRange {
+	if len(ranges) == 0 || minLine <= 0 || maxLine < minLine {
+		return nil
+	}
+	var out []types.LineRange
+	for _, r := range ranges {
+		if r.EndLine < minLine || r.StartLine > maxLine {
+			continue
+		}
+		lo := r.StartLine
+		if lo < minLine {
+			lo = minLine
+		}
+		hi := r.EndLine
+		if hi > maxLine {
+			hi = maxLine
+		}
+		out = append(out, types.LineRange{StartLine: lo, EndLine: hi})
+	}
+	return out
+}
+
+func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (content string, truncated bool, firstLine int, lastLine int, totalLines int, canonicalRel string, contentSHA string, contentLFSHA string, visibleRanges []types.LineRange, redactedRanges []types.LineRange, err error) {
 	resolved, relSlash, err := s.resolveSafePath(relPath)
 	if err != nil {
-		return "", false, 0, 0, 0, "", "", "", err
+		return "", false, 0, 0, 0, "", "", "", nil, nil, err
 	}
 	if s.isSensitive(relSlash) {
-		return "", false, 0, 0, 0, "", "", "", fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
+		return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", false, 0, 0, 0, "", "", "", err
+		return "", false, 0, 0, 0, "", "", "", nil, nil, err
 	}
 	if info.IsDir() {
-		return "", false, 0, 0, 0, "", "", "", fmt.Errorf("%q is a directory, use list_dir", relSlash)
+		return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("%q is a directory, use list_dir", relSlash)
 	}
 	if !info.Mode().IsRegular() {
-		return "", false, 0, 0, 0, "", "", "", fmt.Errorf("access denied: %q is not a regular file", relSlash)
+		return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("access denied: %q is not a regular file", relSlash)
 	}
 	if info.Size() > MaxReadFileBytes {
-		return "", false, 0, 0, 0, "", "", "", fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+		return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
 	}
 
 	f, err := os.Open(resolved)
 	if err != nil {
-		return "", false, 0, 0, 0, "", "", "", err
+		return "", false, 0, 0, 0, "", "", "", nil, nil, err
 	}
 	defer f.Close()
 
@@ -586,6 +619,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 		no   int
 		text string
 	}
+	inPEMBeforeStart := false
 
 	lineNo := 0
 	for {
@@ -597,7 +631,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 			if len(chunk) > 0 {
 				totalBytes += int64(len(chunk))
 				if totalBytes > MaxReadFileBytes {
-					return "", false, 0, 0, 0, "", "", "", fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+					return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
 				}
 				if len(binaryProbe) < 512 {
 					need := 512 - len(binaryProbe)
@@ -607,7 +641,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 					binaryProbe = append(binaryProbe, chunk[:need]...)
 					for _, b := range chunk[:need] {
 						if b == 0 {
-							return "", false, 0, 0, 0, "", "", "", fmt.Errorf("file %q appears to be binary", relSlash)
+							return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q appears to be binary", relSlash)
 						}
 					}
 				}
@@ -631,7 +665,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 				sawEOF = true
 				break
 			}
-			return "", false, 0, 0, 0, "", "", "", rerr
+			return "", false, 0, 0, 0, "", "", "", nil, nil, rerr
 		}
 
 		if totalLineBytes == 0 && sawEOF {
@@ -660,7 +694,9 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 			lineTruncated = true
 		}
 
-		if lineNo >= startLine && lineNo <= maxEnd {
+		if lineNo < startLine {
+			inPEMBeforeStart = advancePEMState(string(trimmed), inPEMBeforeStart)
+		} else if lineNo >= startLine && lineNo <= maxEnd {
 			var lineStr string
 			if lineTruncated {
 				prefix := trimHeadUTF8(string(trimmed), MaxLineBytes)
@@ -686,12 +722,12 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 	if total == 0 {
 		// Genuinely empty 0-byte file inspected from line 1.
 		if startLine <= 1 {
-			return "", false, 1, 1, 0, relSlash, contentSHA, contentLFSHA, nil
+			return "", false, 1, 1, 0, relSlash, contentSHA, contentLFSHA, nil, nil, nil
 		}
-		return fmt.Sprintf("[file %s has 0 lines; start_line=%d is past EOF]", relSlash, startLine), false, 0, 0, 0, relSlash, contentSHA, contentLFSHA, nil
+		return fmt.Sprintf("[file %s has 0 lines; start_line=%d is past EOF]", relSlash, startLine), false, 0, 0, 0, relSlash, contentSHA, contentLFSHA, nil, nil, nil
 	}
 	if startLine > total {
-		return fmt.Sprintf("[file %s has %d lines; start_line=%d is past EOF]", relSlash, total, startLine), false, 0, 0, total, relSlash, contentSHA, contentLFSHA, nil
+		return fmt.Sprintf("[file %s has %d lines; start_line=%d is past EOF]", relSlash, total, startLine), false, 0, 0, total, relSlash, contentSHA, contentLFSHA, nil, nil, nil
 	}
 
 	effEnd := endLine
@@ -703,6 +739,27 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 		truncated = true
 	}
 
+	// Plane 2 egress redaction: run RedactLinesWithRanges over the captured slice before
+	// byte-budget formatting so raw secrets never leak even on truncated lines, while Plane 1
+	// contentSHA/contentLFSHA remain exact raw disk digests.
+	var sliceBuf strings.Builder
+	sliceCount := 0
+	for _, item := range captured {
+		if item.no > effEnd {
+			break
+		}
+		sliceBuf.WriteString(item.text)
+		sliceBuf.WriteByte('\n')
+		sliceCount++
+	}
+	var redactedSliceLines []string
+	var rawVisible, rawRedacted []types.LineRange
+	if sliceCount > 0 {
+		var redText string
+		redText, rawVisible, rawRedacted, _ = redactLinesWithRangesState(sliceBuf.String(), startLine, inPEMBeforeStart)
+		redactedSliceLines = strings.Split(strings.TrimSuffix(redText, "\n"), "\n")
+	}
+
 	budget := MaxOutputBytes - paginationReserveBytes
 	if budget < 256 {
 		budget = MaxOutputBytes
@@ -711,11 +768,13 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 	var out strings.Builder
 	firstWritten := 0
 	lastWritten := startLine - 1
-	for _, item := range captured {
-		if item.no > effEnd {
-			break
+	for i := 0; i < sliceCount; i++ {
+		item := captured[i]
+		lineText := item.text
+		if i < len(redactedSliceLines) {
+			lineText = redactedSliceLines[i]
 		}
-		entry := fmt.Sprintf("%d: %s\n", item.no, item.text)
+		entry := fmt.Sprintf("%d: %s\n", item.no, lineText)
 		if out.Len()+len(entry) > budget {
 			if firstWritten == 0 {
 				// Always emit at least startLine so pagination strictly advances.
@@ -726,7 +785,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 					avail = 0
 				}
 				out.WriteString(prefix)
-				out.WriteString(trimHeadUTF8(item.text, avail))
+				out.WriteString(trimHeadUTF8(lineText, avail))
 				out.WriteString(suffix)
 				firstWritten = item.no
 				lastWritten = item.no
@@ -744,7 +803,11 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 		out.WriteString(fmt.Sprintf("[truncated at line %d of %d; call read_file with start_line=%d end_line=%d]\n",
 			lastWritten, total, lastWritten+1, min(total, lastWritten+MaxReadLines)))
 	}
-	return out.String(), truncated, firstWritten, lastWritten, total, relSlash, contentSHA, contentLFSHA, nil
+	if firstWritten > 0 && lastWritten >= firstWritten {
+		visibleRanges = clipLineRanges(rawVisible, firstWritten, lastWritten)
+		redactedRanges = clipLineRanges(rawRedacted, firstWritten, lastWritten)
+	}
+	return out.String(), truncated, firstWritten, lastWritten, total, relSlash, contentSHA, contentLFSHA, visibleRanges, redactedRanges, nil
 }
 
 // ExtractReadFileEvidence recomputes exact line evidence from delivered read_file text
@@ -754,6 +817,7 @@ func ExtractReadFileEvidence(delivered, canonicalRel string) []types.FileEvidenc
 		return nil
 	}
 	firstLine, lastLine := 0, 0
+	redactedLines := map[int]bool{}
 	sc := bufio.NewScanner(strings.NewReader(delivered))
 	sc.Buffer(make([]byte, 16*1024), 512*1024)
 	for sc.Scan() {
@@ -771,6 +835,9 @@ func ExtractReadFileEvidence(delivered, canonicalRel string) []types.FileEvidenc
 		if body == "" || body == "... [truncated]" || strings.HasPrefix(body, "[grace-turn output cap reached") {
 			continue
 		}
+		if containsRedactionMarker(body) {
+			redactedLines[n] = true
+		}
 		if firstLine == 0 || n < firstLine {
 			firstLine = n
 		}
@@ -781,11 +848,23 @@ func ExtractReadFileEvidence(delivered, canonicalRel string) []types.FileEvidenc
 	if firstLine == 0 {
 		return nil
 	}
+	var visRanges, redRanges []types.LineRange
+	if len(redactedLines) > 0 {
+		for n := firstLine; n <= lastLine; n++ {
+			if redactedLines[n] {
+				redRanges = appendMergedLineRange(redRanges, n)
+			} else {
+				visRanges = appendMergedLineRange(visRanges, n)
+			}
+		}
+	}
 	return []types.FileEvidence{{
-		Path:      filepath.ToSlash(canonicalRel),
-		StartLine: firstLine,
-		EndLine:   lastLine,
-		Source:    "read_file",
+		Path:               filepath.ToSlash(canonicalRel),
+		StartLine:          firstLine,
+		EndLine:            lastLine,
+		Source:             "read_file",
+		VisibleLineRanges:  visRanges,
+		RedactedLineRanges: redRanges,
 	}}
 }
 
@@ -953,16 +1032,19 @@ func (s *Sandbox) GrepSearch(pattern, relPath, fileGlob string, maxMatches int) 
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		lineNo := 0
+		inPEM := false
 		for sc.Scan() {
 			lineNo++
 			line := sc.Text()
 			if strings.IndexByte(line, 0) >= 0 {
 				return nil // skip binary file
 			}
+			redactedLine, nextPEM, _, _ := redactSingleLine(line, inPEM, false)
+			inPEM = nextPEM
 			if re.MatchString(line) {
-				txt := strings.TrimSpace(line)
+				txt := strings.TrimSpace(redactedLine)
 				if len(txt) > 300 {
-					txt = txt[:300] + "..."
+					txt = trimHeadUTF8(txt, 300) + "..."
 				}
 				matches = append(matches, GrepMatch{Path: relSlash, Line: lineNo, Text: txt})
 				if len(matches) >= maxMatches {
@@ -1072,19 +1154,23 @@ func (s *Sandbox) ExecuteToolWithEvidence(ctx context.Context, name string, args
 	switch name {
 	case "read_file":
 		p := strArg("path")
-		content, _, firstLine, lastLine, _, canonicalRel, contentSHA, contentLFSHA, err := s.readFileWithMeta(p, intArg("start_line"), intArg("end_line"))
+		content, _, firstLine, lastLine, _, canonicalRel, contentSHA, contentLFSHA, visibleRanges, redactedRanges, err := s.readFileWithMeta(p, intArg("start_line"), intArg("end_line"))
 		if err != nil {
 			return "", nil, err
 		}
 		var evs []types.FileEvidence
 		if firstLine > 0 && lastLine >= firstLine && canonicalRel != "" {
 			evs = []types.FileEvidence{{
-				Path:            canonicalRel,
-				StartLine:       firstLine,
-				EndLine:         lastLine,
-				Source:          "read_file",
-				ContentSHA256:   contentSHA,
-				ContentLFSHA256: contentLFSHA,
+				Path:                canonicalRel,
+				StartLine:           firstLine,
+				EndLine:             lastLine,
+				Source:              "read_file",
+				ContentSHA256:       contentSHA,
+				ContentLFSHA256:     contentLFSHA,
+				SourceContentSHA256: contentSHA,
+				SourceLFSHA256:      contentLFSHA,
+				VisibleLineRanges:   visibleRanges,
+				RedactedLineRanges:  redactedRanges,
 			}}
 		}
 		return content, evs, nil
@@ -1162,6 +1248,8 @@ func (s *Sandbox) ExecuteToolWithEvidence(ctx context.Context, name string, args
 				if sp.ok {
 					evs[i].ContentSHA256 = sp.raw
 					evs[i].ContentLFSHA256 = sp.lf
+					evs[i].SourceContentSHA256 = sp.raw
+					evs[i].SourceLFSHA256 = sp.lf
 				}
 			}
 		}
@@ -1199,101 +1287,48 @@ func (s *Sandbox) ExecuteToolWithEvidence(ctx context.Context, name string, args
 	}
 }
 
-// ExtractDiffStagedDigests computes per-path SHA-256 digests for each staged diff
-// section delivered in git_diff(base="staged") output, flushing at truncation splices
-// and continuing to scan retained tail sections.
+// ExtractDiffStagedDigests computes per-path SHA-256 digests for each complete,
+// untruncated, unredacted staged diff section delivered in git_diff(base="staged") output.
 func ExtractDiffStagedDigests(deliveredDiff, workspaceRoot string) []types.StagedEvidenceDigest {
 	if strings.TrimSpace(deliveredDiff) == "" {
 		return nil
 	}
 	var out []types.StagedEvidenceDigest
 	seen := map[string]bool{}
-
-	secStart := -1
-	var secPathA, secPathB string
-	secOK := false
-
-	flushSection := func(secEnd int) {
-		if secStart < 0 || !secOK || secEnd <= secStart {
-			secStart = -1
-			secOK = false
-			secPathA = ""
-			secPathB = ""
+	addDigest := func(raw, diffSHA string) {
+		if raw == "" || raw == "/dev/null" {
 			return
 		}
-		secBytes := deliveredDiff[secStart:secEnd]
-		sum := sha256.Sum256([]byte(secBytes))
+		if workspaceRoot != "" {
+			if _, rel, _, err := pathutil.ResolveWorkspacePath(raw, workspaceRoot, false); err == nil && rel != "" {
+				raw = rel
+			}
+		}
+		raw = filepath.ToSlash(raw)
+		if raw == "" {
+			return
+		}
+		key := raw + "\x00" + diffSHA
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, types.StagedEvidenceDigest{
+				Path:       raw,
+				DiffSHA256: diffSHA,
+			})
+		}
+	}
+
+	for _, sec := range parseDeliveredStagedDiffSections(deliveredDiff) {
+		if !sec.eligibleForCredit() {
+			continue
+		}
+		sum := sha256.Sum256([]byte(sec.rawSection))
 		diffSHA := hex.EncodeToString(sum[:])
-
-		addDigest := func(raw string) {
-			if raw == "" || raw == "/dev/null" {
-				return
-			}
-			if workspaceRoot != "" {
-				if _, rel, _, err := pathutil.ResolveWorkspacePath(raw, workspaceRoot, false); err == nil && rel != "" {
-					raw = rel
-				}
-			}
-			raw = filepath.ToSlash(raw)
-			if raw == "" {
-				return
-			}
-			key := raw + "\x00" + diffSHA
-			if !seen[key] {
-				seen[key] = true
-				out = append(out, types.StagedEvidenceDigest{
-					Path:       raw,
-					DiffSHA256: diffSHA,
-				})
-			}
+		addDigest(sec.pathB, diffSHA)
+		if sec.pathA != "" && sec.pathA != sec.pathB {
+			addDigest(sec.pathA, diffSHA)
 		}
-
-		addDigest(secPathB)
-		if secPathA != "" && secPathA != secPathB {
-			addDigest(secPathA)
-		}
-
-		secStart = -1
-		secOK = false
-		secPathA = ""
-		secPathB = ""
 	}
-
-	offset := 0
-	for offset < len(deliveredDiff) {
-		relNL := strings.IndexByte(deliveredDiff[offset:], '\n')
-		var lineEnd, nextOffset int
-		if relNL < 0 {
-			lineEnd = len(deliveredDiff)
-			nextOffset = len(deliveredDiff)
-		} else {
-			lineEnd = offset + relNL
-			nextOffset = lineEnd + 1
-		}
-		line := strings.TrimRight(deliveredDiff[offset:lineEnd], "\r")
-		if strings.HasPrefix(line, "... [truncated") {
-			flushSection(offset)
-			offset = nextOffset
-			continue
-		}
-		if line == "[sensitive file diff omitted]" {
-			flushSection(offset)
-			offset = nextOffset
-			continue
-		}
-		if strings.HasPrefix(line, "diff --git ") {
-			flushSection(offset)
-			pa, pb, ok := parseGitDiffHeaderPaths(line)
-			if ok {
-				secStart = offset
-				secPathA = pa
-				secPathB = pb
-				secOK = true
-			}
-		}
-		offset = nextOffset
-	}
-	flushSection(len(deliveredDiff))
 	return out
 }
 

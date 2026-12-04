@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	"crossverify/internal/config"
-	"crossverify/internal/gate"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
@@ -96,17 +95,20 @@ func TestMagpieStagedDiffDigestCaptureAndSensitivity(t *testing.T) {
 
 		eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 		out, err := eng.RunRound(context.Background(), RoundRequest{
-			AuditID:             "aud_staged_digest",
-			AuditType:           types.AuditCodeDelivery,
-			Target:              types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-			Sandbox:             sb,
-			SystemPrompt:        "sys",
-			UserPrompt:          "user",
-			MaxTurns:            6,
-			SubstantiveRound:    1,
-			MaxRounds:           3,
-			FilteredStagedFiles: []string{"app.go"},
-			HostCommandOutputs:  []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+			AuditID:      "aud_staged_digest",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     6,
+			Validator: func(in TurnValidationInput) TurnValidationResult {
+				if _, err := prompts.ParseRoundResultForAuditType(in.RawAssistantText, types.AuditCodeDelivery); err != nil {
+					return TurnValidationResult{Accepted: false, RetryPrompt: err.Error()}
+				}
+				return TurnValidationResult{Accepted: true, CitedWorkspacePaths: []string{"app.go"}}
+			},
 		}, nil)
 		if err != nil {
 			t.Fatalf("RunRound failed: %v", err)
@@ -117,13 +119,6 @@ func TestMagpieStagedDiffDigestCaptureAndSensitivity(t *testing.T) {
 	out1 := runWithStagedBytes([]byte("package app\nfunc Work() int { return 10 }\n"))
 	out2 := runWithStagedBytes([]byte("package app\nfunc Work() int { return 20 }\n"))
 
-	if out1.Eval.Result.Verdict != types.VerdictPass || out2.Eval.Result.Verdict != types.VerdictPass {
-		t.Fatalf("expected PASS on both staged runs, got %q and %q (notes=%v / %v)",
-			out1.Eval.Result.Verdict, out2.Eval.Result.Verdict, out1.Eval.GateNotes, out2.Eval.GateNotes)
-	}
-	if out1.Eval.PolicyVersion != gate.CurrentPolicyVersion || out2.Eval.PolicyVersion != gate.CurrentPolicyVersion {
-		t.Fatalf("expected PolicyVersion %q, got %q and %q", gate.CurrentPolicyVersion, out1.Eval.PolicyVersion, out2.Eval.PolicyVersion)
-	}
 	if len(out1.InspectedStagedDigests) != 1 || out1.InspectedStagedDigests[0].Path != "app.go" || len(out1.InspectedStagedDigests[0].DiffSHA256) != 64 {
 		t.Fatalf("expected 1 populated StagedEvidenceDigest for app.go, got %+v", out1.InspectedStagedDigests)
 	}
@@ -136,9 +131,6 @@ func TestMagpieStagedDiffDigestCaptureAndSensitivity(t *testing.T) {
 	if len(out1.InspectedEvidence) != 1 || len(out2.InspectedEvidence) != 1 ||
 		out1.InspectedEvidence[0].ContentSHA256 != out2.InspectedEvidence[0].ContentSHA256 {
 		t.Fatalf("expected identical working-tree ContentSHA256 across both runs, got %+v vs %+v", out1.InspectedEvidence, out2.InspectedEvidence)
-	}
-	if out1.Eval.EvidenceDigest == out2.Eval.EvidenceDigest {
-		t.Fatalf("expected Eval.EvidenceDigest to change when staged diff bytes changed, both got %q", out1.Eval.EvidenceDigest)
 	}
 	if len(out1.InspectedStagedPaths) != 1 || out1.InspectedStagedPaths[0] != "app.go" {
 		t.Fatalf("expected RoundOutcome.InspectedStagedPaths=[app.go], got %+v", out1.InspectedStagedPaths)
@@ -245,16 +237,14 @@ func TestMagpieStagedDiffDigestCapturesTailAfter32KiBTruncation(t *testing.T) {
 
 		eng := NewMagpieAPIEngine(config.MagpieConfig{BaseURL: srv.URL + "/v1", APIKey: "magpie", RequestTimeoutSeconds: 30}, prompts.NewBuilder(""))
 		out, err := eng.RunRound(context.Background(), RoundRequest{
-			AuditID:            "aud_staged_tail_trunc",
-			AuditType:          types.AuditCodeDelivery,
-			Target:             types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
-			Sandbox:            sb,
-			SystemPrompt:       "sys",
-			UserPrompt:         "user",
-			MaxTurns:           6,
-			SubstantiveRound:   1,
-			MaxRounds:          3,
-			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
+			AuditID:      "aud_staged_tail_trunc",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     6,
 		}, nil)
 		if err != nil {
 			t.Fatalf("RunRound failed: %v", err)
@@ -285,13 +275,12 @@ func TestMagpieStagedDiffDigestCapturesTailAfter32KiBTruncation(t *testing.T) {
 	if tailHash1 == tailHash2 {
 		t.Fatalf("expected z_tail.go DiffSHA256 to change when tail staged bytes changed, both %q", tailHash1)
 	}
-	bigHash1, bigOK1 := findDigest(out1.InspectedStagedDigests, "a_big.go")
-	bigHash2, bigOK2 := findDigest(out2.InspectedStagedDigests, "a_big.go")
-	if !bigOK1 || !bigOK2 || bigHash1 != bigHash2 {
-		t.Fatalf("expected unchanged a_big.go DiffSHA256 across both runs, got %q vs %q", bigHash1, bigHash2)
+	// Rev 4 F-007: cut-off/truncated section a_big.go is excluded from staged credit.
+	if _, bigOK1 := findDigest(out1.InspectedStagedDigests, "a_big.go"); bigOK1 {
+		t.Fatalf("expected cut-off truncated a_big.go to be excluded from InspectedStagedDigests, got %+v", out1.InspectedStagedDigests)
 	}
-	if out1.Eval.EvidenceDigest == out2.Eval.EvidenceDigest {
-		t.Fatalf("expected Eval.EvidenceDigest to change when tail staged file changed, both %q", out1.Eval.EvidenceDigest)
+	if _, bigOK2 := findDigest(out2.InspectedStagedDigests, "a_big.go"); bigOK2 {
+		t.Fatalf("expected cut-off truncated a_big.go to be excluded from InspectedStagedDigests on run2, got %+v", out2.InspectedStagedDigests)
 	}
 }
 
@@ -321,24 +310,21 @@ func TestExtractDiffStagedDigestsCapturesTailSectionsAfterTruncation(t *testing.
 	diff1 := makeTruncated("tail_v1")
 	diff2 := makeTruncated("tail_v2")
 
-	// ExtractDiffStagedPaths must keep pre-splice Rule 2 semantics intact (head only).
+	// Rev 4 F-007: a_head.go is cut by truncation and z_tail.go is after truncation, so ExtractDiffStagedPaths excludes both.
 	paths := sandbox.ExtractDiffStagedPaths(diff1, "")
-	if len(paths) != 1 || paths[0] != "a_head.go" {
-		t.Fatalf("ExtractDiffStagedPaths must retain pre-splice credit behavior, got %v", paths)
+	if len(paths) != 0 {
+		t.Fatalf("ExtractDiffStagedPaths must exclude cut-off truncated sections per F-007, got %v", paths)
 	}
 
 	d1 := sandbox.ExtractDiffStagedDigests(diff1, "")
 	d2 := sandbox.ExtractDiffStagedDigests(diff2, "")
-	if len(d1) != 2 || len(d2) != 2 {
-		t.Fatalf("expected 2 staged digests (a_head.go + z_tail.go), got %+v and %+v", d1, d2)
+	if len(d1) != 1 || len(d2) != 1 {
+		t.Fatalf("expected 1 complete staged digest (z_tail.go; cut-off a_head.go excluded per F-007), got %+v and %+v", d1, d2)
 	}
-	if d1[0].Path != "a_head.go" || d1[1].Path != "z_tail.go" {
-		t.Fatalf("unexpected digest paths: %+v", d1)
+	if d1[0].Path != "z_tail.go" || d2[0].Path != "z_tail.go" {
+		t.Fatalf("unexpected digest paths: %+v / %+v", d1, d2)
 	}
-	if d1[0].DiffSHA256 != d2[0].DiffSHA256 {
-		t.Fatalf("a_head.go digest should remain identical, got %q vs %q", d1[0].DiffSHA256, d2[0].DiffSHA256)
-	}
-	if d1[1].DiffSHA256 == d2[1].DiffSHA256 {
-		t.Fatalf("z_tail.go digest in retained tail MUST change when tail diff changes, both %q", d1[1].DiffSHA256)
+	if d1[0].DiffSHA256 == d2[0].DiffSHA256 {
+		t.Fatalf("z_tail.go digest in retained tail MUST change when tail diff changes, both %q", d1[0].DiffSHA256)
 	}
 }

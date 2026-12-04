@@ -39,23 +39,31 @@ func sessionsDir() string {
 	return session.DefaultSessionsDir()
 }
 
-func buildService(cfgPath string) (*config.Config, *orchestrator.Service, error) {
-	cfg, err := config.Load(cfgPath)
+func buildServiceWithWarnings(cfgPath string) (*config.Config, *orchestrator.Service, []string, error) {
+	cfg, warnings, err := config.LoadWithWarnings(cfgPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfg = config.DefaultConfig()
+			warnings = nil
 		} else {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	store, err := session.NewStore(sessionsDir())
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	pb := prompts.NewBuilder(cfg.PromptsDir)
 	reg := engine.NewRegistry()
-	reg.Register(engine.NewMagpieAPIEngine(cfg.Magpie, pb))
-	return cfg, orchestrator.New(cfg, store, reg, pb), nil
+	multi := engine.NewMultiProviderEngineWithRegistry(cfg, reg.Providers(), pb)
+	reg.Register(multi)
+	multi.RegisterAliases(reg)
+	return cfg, orchestrator.New(cfg, store, reg, pb), warnings, nil
+}
+
+func buildService(cfgPath string) (*config.Config, *orchestrator.Service, error) {
+	cfg, svc, _, err := buildServiceWithWarnings(cfgPath)
+	return cfg, svc, err
 }
 
 func printUsage(w io.Writer) {
@@ -66,12 +74,13 @@ Usage:
   crossverify audit [flags]               Run a 3-stage verification audit from the terminal
   crossverify reverify [flags]            Continue an existing audit session for re-verification
   crossverify status --id <id> [flags]    Inspect status/report of an audit session
+  crossverify models [flags]              List configured models, cross-family eligibility, and provider health
   crossverify approve --id <id> --reason "..."  Human-only interactive terminal sign-off for an audit
   crossverify override init [--rotate]    Initialize or rotate human override passphrase (TTY only)
   crossverify override --action <commit|push|merge> --reason "..." [flags]  Issue short-lived human override token (TTY only)
   crossverify override revoke --id <id>   Revoke an issued human override token (TTY only)
-  crossverify cancel --id <id>            Cancel a running audit session
-  crossverify doctor                      Verify config, Magpie connectivity, and configured models
+  crossverify cancel --id <id> [flags]    Cancel a running audit session
+  crossverify doctor [flags]              Verify config, provider connectivity, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
   crossverify hook pre-tool [--format <auto|antigravity|claude|codex>]  PreToolUse commit/push/merge gate (Antigravity / Codex / Claude Code)
   crossverify hook git-pre-commit [dir]   Universal Git pre-commit hook check
@@ -101,7 +110,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "mcp", "--stdio":
 		return runMCP(ctx, stdin, stdout, stderr)
 	case "doctor":
-		return runDoctor(ctx, stdout, stderr)
+		return runDoctor(ctx, rest, stdout, stderr)
+	case "models":
+		return runModels(ctx, rest, stdout, stderr)
 	case "trust":
 		return runTrust(rest, stdout, stderr)
 	case "hook":
@@ -125,11 +136,20 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 }
 
+func redactCLIString(s string) string {
+	if s == "" {
+		return s
+	}
+	out := hook.RedactSensitiveTokens(s)
+	out, _ = sandbox.RedactSecrets(out)
+	return out
+}
+
 func writeRedacted(w io.Writer, msg string) {
 	if w == nil || msg == "" {
 		return
 	}
-	_, _ = io.WriteString(w, hook.RedactSensitiveTokens(msg))
+	_, _ = io.WriteString(w, redactCLIString(msg))
 }
 
 func writeRedactedf(w io.Writer, format string, args ...any) {
@@ -155,10 +175,13 @@ func parseFlagSetRedacted(fs *flag.FlagSet, args []string, stderr io.Writer) err
 }
 
 func runMCP(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
-	_, svc, err := buildService(config.DefaultConfigPath())
+	_, svc, warnings, err := buildServiceWithWarnings(config.DefaultConfigPath())
 	if err != nil {
 		writeRedactedErrf(stderr, "crossverify mcp init error: %v\n", err)
 		return 1
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "crossverify config warning: %s\n", w)
 	}
 	srv := mcp.NewServer(svc, Version)
 	if err := srv.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
@@ -168,14 +191,27 @@ func runMCP(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int 
 	return 0
 }
 
-func runDoctor(ctx context.Context, stdout, stderr io.Writer) int {
-	cfgPath := config.DefaultConfigPath()
-	cfg, err := config.Load(cfgPath)
+func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "doctor error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
+	}
+	cfgPath := strings.TrimSpace(*cfgPathFlag)
+	if cfgPath == "" {
+		cfgPath = config.DefaultConfigPath()
+	}
+	cfg, warnings, err := config.LoadWithWarnings(cfgPath)
 	cfgMissing := false
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfgMissing = true
 			cfg = config.DefaultConfig()
+			warnings = nil
 		} else {
 			writeRedactedErrf(stderr, "config error (%s): %v\n", cfgPath, err)
 			return 1
@@ -197,18 +233,69 @@ func runDoctor(ctx context.Context, stdout, stderr io.Writer) int {
 	} else {
 		writeRedactedf(stdout, "  Host family:   %s\n", hostFam)
 	}
-
-	eng := engine.NewMagpieAPIEngine(cfg.Magpie, prompts.NewBuilder(cfg.PromptsDir))
-	health := eng.Health(ctx)
-	if health.Reachable {
-		writeRedactedf(stdout, "  Magpie status: reachable (%d models advertised)\n", len(health.AvailableModels))
-	} else {
-		writeRedactedf(stdout, "  Magpie status: UNREACHABLE (%s)\n", health.Error)
+	for _, w := range warnings {
+		writeRedactedf(stdout, "  Config warn:   %s\n", w)
 	}
 
-	availSet := map[string]bool{}
-	for _, id := range health.AvailableModels {
-		availSet[strings.ToLower(id)] = true
+	multi := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(cfg.PromptsDir))
+	providerStatuses := multi.Providers().HealthAll(ctx)
+
+	providerByName := make(map[string]types.ProviderStatusInfo, len(providerStatuses))
+	providerAvail := make(map[string]map[string]bool, len(providerStatuses))
+	var magpieStatus types.ProviderStatusInfo
+	hasMagpieStatus := false
+	anyReachable := false
+	for _, ps := range providerStatuses {
+		key := strings.ToLower(strings.TrimSpace(ps.Name))
+		providerByName[key] = ps
+		if ps.Reachable {
+			anyReachable = true
+		}
+		mset := make(map[string]bool, len(ps.Models))
+		for _, id := range ps.Models {
+			mset[strings.ToLower(id)] = true
+		}
+		providerAvail[key] = mset
+		if key == config.ProviderTypeMagpie {
+			magpieStatus = ps
+			hasMagpieStatus = true
+		}
+	}
+	if !hasMagpieStatus {
+		magpieStatus = types.ProviderStatusInfo{
+			Name:      config.ProviderTypeMagpie,
+			Type:      config.ProviderTypeMagpie,
+			BaseURL:   cfg.Magpie.BaseURL,
+			Reachable: false,
+			Error:     "magpie provider not registered",
+		}
+	}
+
+	if magpieStatus.Reachable {
+		writeRedactedf(stdout, "  Magpie status: reachable (%d models advertised)\n", len(magpieStatus.Models))
+	} else {
+		writeRedactedf(stdout, "  Magpie status: UNREACHABLE (%s)\n", magpieStatus.Error)
+	}
+
+	if len(providerStatuses) > 1 {
+		writeRedactedf(stdout, "\nProviders (%d configured):\n", len(providerStatuses))
+		for _, ps := range providerStatuses {
+			locality := "local"
+			if ps.IsExternal {
+				locality = "external"
+			}
+			circuit := ps.CircuitState
+			if circuit == "" {
+				circuit = "closed"
+			}
+			if ps.Reachable {
+				writeRedactedf(stdout, "  - %-16s type=%-14s (%s) url=%s [reachable, %d models, circuit=%s]\n",
+					ps.Name, ps.Type, locality, ps.BaseURL, len(ps.Models), circuit)
+			} else {
+				writeRedactedf(stdout, "  - %-16s type=%-14s (%s) url=%s [UNREACHABLE: %s, circuit=%s]\n",
+					ps.Name, ps.Type, locality, ps.BaseURL, ps.Error, circuit)
+			}
+		}
 	}
 
 	usableModels := 0
@@ -240,22 +327,39 @@ models:
 	} else {
 		writeRedactedf(stdout, "\nConfigured models (default reviewer_count=%d, reverify_scope=%s):\n", cfg.Defaults.ReviewerCount, cfg.Defaults.ReverifyScope)
 		for _, m := range cfg.Models {
-			inMagpie := health.Reachable && availSet[strings.ToLower(m.Model)]
+			provName := strings.TrimSpace(m.Provider)
+			if provName == "" {
+				if m.Engine == "" || m.Engine == "magpie-api" || m.Engine == config.ProviderTypeMagpie {
+					provName = config.ProviderTypeMagpie
+				} else {
+					provName = strings.TrimSpace(m.Engine)
+				}
+			}
+			provKey := strings.ToLower(provName)
+			ps, hasProv := providerByName[provKey]
 			presence := "not in /v1/models"
-			if !health.Reachable {
-				presence = "unchecked (magpie unreachable)"
-			} else if inMagpie {
-				presence = "available in magpie"
+			if !hasProv {
+				presence = fmt.Sprintf("provider %q not registered", provName)
+			} else if !ps.Reachable {
+				presence = fmt.Sprintf("unchecked (%s unreachable)", ps.Name)
+			} else if providerAvail[provKey][strings.ToLower(m.Model)] {
+				presence = fmt.Sprintf("available in %s", ps.Name)
 				sameFam := hostFam != "" && strings.EqualFold(m.Family, hostFam)
 				if cfg.Defaults.AllowSameFamily || !sameFam {
 					usableModels++
 				}
+			} else if provKey != config.ProviderTypeMagpie {
+				presence = fmt.Sprintf("not advertised by %s", ps.Name)
 			}
-			writeRedactedf(stdout, "  - %-16s family=%-10s model=%-32s [%s]\n", m.Alias, m.Family, m.Model, presence)
+			if len(providerStatuses) > 1 || provKey != config.ProviderTypeMagpie {
+				writeRedactedf(stdout, "  - %-16s provider=%-12s family=%-10s model=%-32s [%s]\n", m.Alias, provName, m.Family, m.Model, presence)
+			} else {
+				writeRedactedf(stdout, "  - %-16s family=%-10s model=%-32s [%s]\n", m.Alias, m.Family, m.Model, presence)
+			}
 		}
 	}
 
-	if !health.Reachable || cfgMissing {
+	if !anyReachable || cfgMissing {
 		return 1
 	}
 	if len(cfg.Models) == 0 {
@@ -264,12 +368,49 @@ models:
 	}
 	if usableModels == 0 {
 		if hostFam != "" && !cfg.Defaults.AllowSameFamily {
-			writeRedactedErrf(stderr, "doctor error: no online cross-family reviewer model is available in Magpie for host family %q\n", hostFam)
+			writeRedactedErrf(stderr, "doctor error: no online cross-family reviewer model is available for host family %q\n", hostFam)
 		} else {
-			writeRedactedErr(stderr, "doctor error: none of the configured reviewer models are online in Magpie /v1/models\n")
+			writeRedactedErr(stderr, "doctor error: none of the configured reviewer models are online in their configured providers\n")
 		}
 		return 1
 	}
+	return 0
+}
+
+func runModels(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("models", flag.ContinueOnError)
+	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	callerFam := fs.String("caller-family", "", "Host model family")
+	includeProviders := fs.Bool("providers", false, "Include configured provider health and discovery details")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "models error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
+	}
+	cfgPath := strings.TrimSpace(*cfgPathFlag)
+	if cfgPath == "" {
+		cfgPath = config.DefaultConfigPath()
+	}
+	_, svc, warnings, err := buildServiceWithWarnings(cfgPath)
+	if err != nil {
+		writeRedactedErrf(stderr, "models init error: %v\n", err)
+		return 1
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
+	}
+	resp, err := svc.ListModelsWithRequest(ctx, transport.ModelsRequest{
+		CallerFamily:     *callerFam,
+		IncludeProviders: *includeProviders,
+	}, "")
+	if err != nil {
+		writeRedactedErrf(stderr, "models error: %v\n", err)
+		return 1
+	}
+	printModelsResult(stdout, resp, *asJSON)
 	return 0
 }
 
@@ -475,7 +616,7 @@ func redactStringSlice(in []string) []string {
 	}
 	out := make([]string, len(in))
 	for i, s := range in {
-		out[i] = hook.RedactSensitiveTokens(s)
+		out[i] = redactCLIString(s)
 	}
 	return out
 }
@@ -490,13 +631,14 @@ func sortedMapKeys[V any](m map[string]V) []string {
 }
 
 func redactFindingForCLI(f types.Finding) types.Finding {
-	f.OptionID = hook.RedactSensitiveTokens(f.OptionID)
-	f.Location = hook.RedactSensitiveTokens(f.Location)
-	f.Summary = hook.RedactSensitiveTokens(f.Summary)
-	f.Evidence = hook.RedactSensitiveTokens(f.Evidence)
-	f.CounterexampleOrImpact = hook.RedactSensitiveTokens(f.CounterexampleOrImpact)
-	f.WhyTestsMissedIt = hook.RedactSensitiveTokens(f.WhyTestsMissedIt)
-	f.MinimalFix = hook.RedactSensitiveTokens(f.MinimalFix)
+	f.ID = redactCLIString(f.ID)
+	f.OptionID = redactCLIString(f.OptionID)
+	f.Location = redactCLIString(f.Location)
+	f.Summary = redactCLIString(f.Summary)
+	f.Evidence = redactCLIString(f.Evidence)
+	f.CounterexampleOrImpact = redactCLIString(f.CounterexampleOrImpact)
+	f.WhyTestsMissedIt = redactCLIString(f.WhyTestsMissedIt)
+	f.MinimalFix = redactCLIString(f.MinimalFix)
 	return f
 }
 
@@ -516,14 +658,15 @@ func redactOptionEvaluationForCLI(oe *types.OptionEvaluation) *types.OptionEvalu
 		return nil
 	}
 	cp := *oe
-	cp.RecommendedOption = hook.RedactSensitiveTokens(cp.RecommendedOption)
-	cp.Rationale = hook.RedactSensitiveTokens(cp.Rationale)
-	cp.SuggestedAlternative = hook.RedactSensitiveTokens(cp.SuggestedAlternative)
+	cp.RecommendedOption = redactCLIString(cp.RecommendedOption)
+	cp.Rationale = redactCLIString(cp.Rationale)
+	cp.SuggestedAlternative = redactCLIString(cp.SuggestedAlternative)
 	if oe.Options != nil {
 		cp.Options = make([]types.OptionAssessment, len(oe.Options))
 		for i, opt := range oe.Options {
-			opt.OptionID = hook.RedactSensitiveTokens(opt.OptionID)
-			opt.Title = hook.RedactSensitiveTokens(opt.Title)
+			opt.OptionID = redactCLIString(opt.OptionID)
+			opt.Title = redactCLIString(opt.Title)
+			opt.Feasibility = redactCLIString(opt.Feasibility)
 			opt.Pros = redactStringSlice(opt.Pros)
 			opt.Cons = redactStringSlice(opt.Cons)
 			opt.Dealbreakers = redactStringSlice(opt.Dealbreakers)
@@ -539,30 +682,33 @@ func redactRoundResultForCLI(rr *types.RoundResult) *types.RoundResult {
 		return nil
 	}
 	cp := *rr
-	cp.Summary = hook.RedactSensitiveTokens(cp.Summary)
+	cp.Summary = redactCLIString(cp.Summary)
 	if rr.DerivedInvariants != nil {
 		cp.DerivedInvariants = make([]types.DerivedInvariant, len(rr.DerivedInvariants))
 		for i, inv := range rr.DerivedInvariants {
-			inv.Description = hook.RedactSensitiveTokens(inv.Description)
-			inv.SourceRef = hook.RedactSensitiveTokens(inv.SourceRef)
+			inv.ID = redactCLIString(inv.ID)
+			inv.Description = redactCLIString(inv.Description)
+			inv.SourceRef = redactCLIString(inv.SourceRef)
 			cp.DerivedInvariants[i] = inv
 		}
 	}
 	if rr.Stage1PlanChecks != nil {
 		cp.Stage1PlanChecks = make([]types.Stage1Check, len(rr.Stage1PlanChecks))
 		for i, chk := range rr.Stage1PlanChecks {
-			chk.Requirement = hook.RedactSensitiveTokens(chk.Requirement)
-			chk.Evidence = hook.RedactSensitiveTokens(chk.Evidence)
+			chk.Requirement = redactCLIString(chk.Requirement)
+			chk.Status = redactCLIString(chk.Status)
+			chk.Evidence = redactCLIString(chk.Evidence)
 			cp.Stage1PlanChecks[i] = chk
 		}
 	}
 	if rr.Stage2CodeAndTests.CommandsRun != nil {
 		cp.Stage2CodeAndTests.CommandsRun = make([]types.ExecutedCommandResult, len(rr.Stage2CodeAndTests.CommandsRun))
 		for i, cmd := range rr.Stage2CodeAndTests.CommandsRun {
-			cmd.CommandID = hook.RedactSensitiveTokens(cmd.CommandID)
+			cmd.CommandID = redactCLIString(cmd.CommandID)
 			cmd.Command = redactStringSlice(cmd.Command)
-			cmd.Output = hook.RedactSensitiveTokens(cmd.Output)
-			cmd.Reason = hook.RedactSensitiveTokens(cmd.Reason)
+			cmd.Status = redactCLIString(cmd.Status)
+			cmd.Output = redactCLIString(cmd.Output)
+			cmd.Reason = redactCLIString(cmd.Reason)
 			cp.Stage2CodeAndTests.CommandsRun[i] = cmd
 		}
 	}
@@ -583,32 +729,33 @@ func redactSynthesizedReportForCLI(sr *types.SynthesizedReport) *types.Synthesiz
 	if sr.PerModelVerdicts != nil {
 		cp.PerModelVerdicts = make(map[string]types.Verdict, len(sr.PerModelVerdicts))
 		for _, k := range sortedMapKeys(sr.PerModelVerdicts) {
-			cp.PerModelVerdicts[hook.RedactSensitiveTokens(k)] = sr.PerModelVerdicts[k]
+			cp.PerModelVerdicts[redactCLIString(k)] = sr.PerModelVerdicts[k]
 		}
 	}
 	if sr.PerModelResults != nil {
 		cp.PerModelResults = make(map[string]*types.RoundResult, len(sr.PerModelResults))
 		for _, k := range sortedMapKeys(sr.PerModelResults) {
-			cp.PerModelResults[hook.RedactSensitiveTokens(k)] = redactRoundResultForCLI(sr.PerModelResults[k])
+			cp.PerModelResults[redactCLIString(k)] = redactRoundResultForCLI(sr.PerModelResults[k])
 		}
 	}
 	if sr.UsedModels != nil {
 		cp.UsedModels = make(map[string]string, len(sr.UsedModels))
 		for _, k := range sortedMapKeys(sr.UsedModels) {
-			cp.UsedModels[hook.RedactSensitiveTokens(k)] = hook.RedactSensitiveTokens(sr.UsedModels[k])
+			cp.UsedModels[redactCLIString(k)] = redactCLIString(sr.UsedModels[k])
 		}
 	}
 	if sr.FailedModels != nil {
 		cp.FailedModels = make(map[string]string, len(sr.FailedModels))
 		for _, k := range sortedMapKeys(sr.FailedModels) {
-			cp.FailedModels[hook.RedactSensitiveTokens(k)] = hook.RedactSensitiveTokens(sr.FailedModels[k])
+			cp.FailedModels[redactCLIString(k)] = redactCLIString(sr.FailedModels[k])
 		}
 	}
 	if sr.ConsensusIssues != nil {
 		cp.ConsensusIssues = make([]types.CorrelationGroup, len(sr.ConsensusIssues))
 		for i, cg := range sr.ConsensusIssues {
-			cg.Location = hook.RedactSensitiveTokens(cg.Location)
-			cg.FindingIDs = slices.Clone(cg.FindingIDs)
+			cg.ID = redactCLIString(cg.ID)
+			cg.Location = redactCLIString(cg.Location)
+			cg.FindingIDs = redactStringSlice(cg.FindingIDs)
 			cg.Models = redactStringSlice(cg.Models)
 			cp.ConsensusIssues[i] = cg
 		}
@@ -616,7 +763,7 @@ func redactSynthesizedReportForCLI(sr *types.SynthesizedReport) *types.Synthesiz
 	if sr.SingleModelCatches != nil {
 		cp.SingleModelCatches = make([]types.SingleModelCatch, len(sr.SingleModelCatches))
 		for i, smc := range sr.SingleModelCatches {
-			smc.ModelAlias = hook.RedactSensitiveTokens(smc.ModelAlias)
+			smc.ModelAlias = redactCLIString(smc.ModelAlias)
 			smc.Finding = redactFindingForCLI(smc.Finding)
 			cp.SingleModelCatches[i] = smc
 		}
@@ -624,12 +771,12 @@ func redactSynthesizedReportForCLI(sr *types.SynthesizedReport) *types.Synthesiz
 	if sr.DirectDisagreements != nil {
 		cp.DirectDisagreements = make([]types.Disagreement, len(sr.DirectDisagreements))
 		for i, d := range sr.DirectDisagreements {
-			d.Area = hook.RedactSensitiveTokens(d.Area)
-			d.Note = hook.RedactSensitiveTokens(d.Note)
+			d.Area = redactCLIString(d.Area)
+			d.Note = redactCLIString(d.Note)
 			if d.ModelVerdicts != nil {
 				mv := make(map[string]types.Verdict, len(d.ModelVerdicts))
 				for _, k := range sortedMapKeys(d.ModelVerdicts) {
-					mv[hook.RedactSensitiveTokens(k)] = d.ModelVerdicts[k]
+					mv[redactCLIString(k)] = d.ModelVerdicts[k]
 				}
 				d.ModelVerdicts = mv
 			}
@@ -645,18 +792,18 @@ func redactCompactSummaryForCLI(cs *transport.CompactAuditSummary) *transport.Co
 		return nil
 	}
 	cp := *cs
-	cp.Summary = hook.RedactSensitiveTokens(cp.Summary)
+	cp.Summary = redactCLIString(cp.Summary)
 	if cs.SeverityCounts != nil {
 		cp.SeverityCounts = make(map[string]int, len(cs.SeverityCounts))
 		for k, v := range cs.SeverityCounts {
-			cp.SeverityCounts[k] = v
+			cp.SeverityCounts[redactCLIString(k)] = v
 		}
 	}
 	cp.BlockingSummaries = redactStringSlice(cs.BlockingSummaries)
 	if cs.SuggestedFixGroups != nil {
 		cp.SuggestedFixGroups = make(map[string][]string, len(cs.SuggestedFixGroups))
 		for _, k := range sortedMapKeys(cs.SuggestedFixGroups) {
-			cp.SuggestedFixGroups[hook.RedactSensitiveTokens(k)] = redactStringSlice(cs.SuggestedFixGroups[k])
+			cp.SuggestedFixGroups[redactCLIString(k)] = redactStringSlice(cs.SuggestedFixGroups[k])
 		}
 	}
 	cp.RequestedHostCommands = redactStringSlice(cs.RequestedHostCommands)
@@ -664,11 +811,11 @@ func redactCompactSummaryForCLI(cs *transport.CompactAuditSummary) *transport.Co
 	if cs.PerModelOptionEvaluations != nil {
 		cp.PerModelOptionEvaluations = make(map[string]*types.OptionEvaluation, len(cs.PerModelOptionEvaluations))
 		for _, k := range sortedMapKeys(cs.PerModelOptionEvaluations) {
-			cp.PerModelOptionEvaluations[hook.RedactSensitiveTokens(k)] = redactOptionEvaluationForCLI(cs.PerModelOptionEvaluations[k])
+			cp.PerModelOptionEvaluations[redactCLIString(k)] = redactOptionEvaluationForCLI(cs.PerModelOptionEvaluations[k])
 		}
 	}
 	cp.GateNotes = redactStringSlice(cs.GateNotes)
-	cp.DetailHint = hook.RedactSensitiveTokens(cp.DetailHint)
+	cp.DetailHint = redactCLIString(cp.DetailHint)
 	return &cp
 }
 
@@ -677,20 +824,20 @@ func redactApprovalSummaryForCLI(a *transport.ApprovalSummary) *transport.Approv
 		return nil
 	}
 	cp := *a
-	cp.Reason = hook.RedactSensitiveTokens(cp.Reason)
-	cp.AcknowledgedIDs = slices.Clone(a.AcknowledgedIDs)
+	cp.Reason = redactCLIString(cp.Reason)
+	cp.AcknowledgedIDs = redactStringSlice(a.AcknowledgedIDs)
 	if a.Binding != nil {
 		b := *a.Binding
 		if a.Binding.FileHashes != nil {
 			b.FileHashes = make(map[string]string, len(a.Binding.FileHashes))
 			for _, k := range sortedMapKeys(a.Binding.FileHashes) {
-				b.FileHashes[hook.RedactSensitiveTokens(k)] = a.Binding.FileHashes[k]
+				b.FileHashes[redactCLIString(k)] = redactCLIString(a.Binding.FileHashes[k])
 			}
 		}
 		if a.Binding.StagedFileHashes != nil {
 			b.StagedFileHashes = make(map[string]string, len(a.Binding.StagedFileHashes))
 			for _, k := range sortedMapKeys(a.Binding.StagedFileHashes) {
-				b.StagedFileHashes[hook.RedactSensitiveTokens(k)] = a.Binding.StagedFileHashes[k]
+				b.StagedFileHashes[redactCLIString(k)] = redactCLIString(a.Binding.StagedFileHashes[k])
 			}
 		}
 		b.DeletedFiles = redactStringSlice(a.Binding.DeletedFiles)
@@ -707,51 +854,235 @@ func redactTelemetryForCLI(rt *types.RoundTelemetry) *types.RoundTelemetry {
 	if rt.ByModel != nil {
 		cp.ByModel = make(map[string]types.TokenUsage, len(rt.ByModel))
 		for _, k := range sortedMapKeys(rt.ByModel) {
-			cp.ByModel[hook.RedactSensitiveTokens(k)] = rt.ByModel[k]
+			cp.ByModel[redactCLIString(k)] = rt.ByModel[k]
 		}
 	}
 	if rt.Attempts != nil {
 		cp.Attempts = make([]types.AttemptTelemetry, len(rt.Attempts))
 		for i, att := range rt.Attempts {
-			att.ModelAlias = hook.RedactSensitiveTokens(att.ModelAlias)
-			att.Model = hook.RedactSensitiveTokens(att.Model)
-			att.Error = hook.RedactSensitiveTokens(att.Error)
+			att.ModelAlias = redactCLIString(att.ModelAlias)
+			att.Model = redactCLIString(att.Model)
+			att.Error = redactCLIString(att.Error)
 			cp.Attempts[i] = att
 		}
 	}
 	return &cp
 }
 
+func redactCostLedgerForCLI(cl *types.CostLedgerSnapshot) *types.CostLedgerSnapshot {
+	if cl == nil {
+		return nil
+	}
+	cp := *cl
+	cp.BoundViolationReason = redactCLIString(cp.BoundViolationReason)
+	if cl.Entries != nil {
+		cp.Entries = make([]types.CostEntry, len(cl.Entries))
+		for i, e := range cl.Entries {
+			e.ReservationID = redactCLIString(e.ReservationID)
+			e.AuditID = redactCLIString(e.AuditID)
+			e.AttemptID = redactCLIString(e.AttemptID)
+			e.ReviewerAlias = redactCLIString(e.ReviewerAlias)
+			e.Provider = redactCLIString(e.Provider)
+			e.Model = redactCLIString(e.Model)
+			e.Phase = redactCLIString(e.Phase)
+			e.Status = redactCLIString(e.Status)
+			cp.Entries[i] = e
+		}
+	}
+	return &cp
+}
+
+func redactModelsResponseForCLI(resp *transport.ModelsResponse) *transport.ModelsResponse {
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	cp.HostFamily = redactCLIString(cp.HostFamily)
+	cp.MagpieError = redactCLIString(cp.MagpieError)
+	if resp.Models != nil {
+		cp.Models = make([]transport.ModelStatusInfo, len(resp.Models))
+		for i, m := range resp.Models {
+			m.Alias = redactCLIString(m.Alias)
+			m.Family = redactCLIString(m.Family)
+			m.Engine = redactCLIString(m.Engine)
+			m.Provider = redactCLIString(m.Provider)
+			m.Model = redactCLIString(m.Model)
+			m.APIFormat = redactCLIString(m.APIFormat)
+			cp.Models[i] = m
+		}
+	}
+	if resp.Providers != nil {
+		cp.Providers = make([]types.ProviderStatusInfo, len(resp.Providers))
+		for i, p := range resp.Providers {
+			p.Name = redactCLIString(p.Name)
+			p.Type = redactCLIString(p.Type)
+			p.BaseURL = redactCLIString(p.BaseURL)
+			p.Error = redactCLIString(p.Error)
+			p.CircuitState = redactCLIString(p.CircuitState)
+			p.Models = redactStringSlice(p.Models)
+			cp.Providers[i] = p
+		}
+	}
+	return &cp
+}
+
+func printModelsResult(w io.Writer, resp *transport.ModelsResponse, asJSON bool) {
+	if asJSON {
+		b, _ := json.MarshalIndent(redactModelsResponseForCLI(resp), "", "  ")
+		fmt.Fprintln(w, string(b))
+		return
+	}
+	if resp == nil {
+		return
+	}
+	hostFam := resp.HostFamily
+	if hostFam == "" {
+		hostFam = "(unset)"
+	}
+	writeRedactedf(w, "Host family: %s | Default reviewer_count: %d | Reverify scope: %s\n",
+		hostFam, resp.DefaultCount, resp.DefaultReverify)
+	if resp.MagpieReachable {
+		writeRedacted(w, "Magpie: reachable\n")
+	} else if resp.MagpieError != "" {
+		writeRedactedf(w, "Magpie: UNREACHABLE (%s)\n", resp.MagpieError)
+	} else {
+		writeRedacted(w, "Magpie: UNREACHABLE\n")
+	}
+	if len(resp.Models) == 0 {
+		writeRedacted(w, "\nConfigured models: (none)\n")
+	} else {
+		writeRedactedf(w, "\nConfigured models (%d):\n", len(resp.Models))
+		writeRedactedf(w, "  %-18s %-12s %-14s %-18s %-28s %-10s %s\n",
+			"ALIAS", "FAMILY", "PROVIDER", "API_FORMAT", "MODEL", "ELIGIBLE", "STATUS")
+		for _, m := range resp.Models {
+			prov := m.Provider
+			if prov == "" {
+				prov = m.Engine
+			}
+			elig := "yes"
+			if !m.Eligible {
+				if m.ExcludedSameFamily {
+					elig = "no(same)"
+				} else {
+					elig = "no"
+				}
+			}
+			status := "offline"
+			if m.PresentInMagpie {
+				status = "online"
+			}
+			writeRedactedf(w, "  %-18s %-12s %-14s %-18s %-28s %-10s %s\n",
+				m.Alias, m.Family, prov, m.APIFormat, m.Model, elig, status)
+		}
+	}
+	if len(resp.Providers) > 0 {
+		writeRedactedf(w, "\nProviders (%d):\n", len(resp.Providers))
+		writeRedactedf(w, "  %-16s %-14s %-10s %-10s %-18s %s\n",
+			"NAME", "TYPE", "SCOPE", "CIRCUIT", "STATUS", "ENDPOINT")
+		for _, p := range resp.Providers {
+			scope := "local"
+			if p.IsExternal {
+				scope = "external"
+			}
+			circuit := p.CircuitState
+			if circuit == "" {
+				circuit = "closed"
+			}
+			st := fmt.Sprintf("online(%d)", len(p.Models))
+			if !p.Reachable {
+				st = "UNREACHABLE"
+				if p.Error != "" {
+					st = "UNREACHABLE: " + p.Error
+				}
+			}
+			writeRedactedf(w, "  %-16s %-14s %-10s %-10s %-18s %s\n",
+				p.Name, p.Type, scope, circuit, st, p.BaseURL)
+		}
+	}
+}
+
 // redactAuditResponseForCLI returns a non-mutating redacted copy of resp for CLI JSON output,
-// masking sensitive override bearer tokens in diagnostic and report strings while preserving
-// JSON keys, structure, value types, core metadata, and non-sensitive content.
+// masking sensitive override tokens and provider/credential secrets in diagnostic and report strings
+// while preserving JSON keys, structure, value types, core metadata, and non-sensitive content.
 func redactAuditResponseForCLI(resp *transport.AuditResponse) *transport.AuditResponse {
 	if resp == nil {
 		return nil
 	}
 	cp := *resp
-	cp.HostFamily = hook.RedactSensitiveTokens(cp.HostFamily)
+	cp.HostFamily = redactCLIString(cp.HostFamily)
 	cp.Reviewers = redactStringSlice(resp.Reviewers)
-	cp.NextAction = hook.RedactSensitiveTokens(cp.NextAction)
+	cp.Roles = redactStringSlice(resp.Roles)
+	cp.NextAction = redactCLIString(cp.NextAction)
 	if resp.Progress != nil {
 		p := *resp.Progress
-		p.ModelAlias = hook.RedactSensitiveTokens(p.ModelAlias)
-		p.Activity = hook.RedactSensitiveTokens(p.Activity)
+		p.ModelAlias = redactCLIString(p.ModelAlias)
+		p.Activity = redactCLIString(p.Activity)
 		cp.Progress = &p
 	}
 	cp.Report = redactRoundResultForCLI(resp.Report)
 	cp.MultiModelReport = redactSynthesizedReportForCLI(resp.MultiModelReport)
 	cp.CompactSummary = redactCompactSummaryForCLI(resp.CompactSummary)
-	cp.SessionPath = hook.RedactSensitiveTokens(cp.SessionPath)
+	cp.SessionPath = redactCLIString(cp.SessionPath)
 	cp.HumanApproval = redactApprovalSummaryForCLI(resp.HumanApproval)
 	cp.LatestTelemetry = redactTelemetryForCLI(resp.LatestTelemetry)
 	if resp.CumulativeUsage != nil {
 		u := *resp.CumulativeUsage
 		cp.CumulativeUsage = &u
 	}
+	if resp.EstimatedCostUSD != nil {
+		c := *resp.EstimatedCostUSD
+		cp.EstimatedCostUSD = &c
+	}
+	cp.CostLedger = redactCostLedgerForCLI(resp.CostLedger)
 	cp.Warnings = redactStringSlice(resp.Warnings)
-	cp.Error = hook.RedactSensitiveTokens(cp.Error)
+	cp.Error = redactCLIString(cp.Error)
 	return &cp
+}
+
+func newCLIProgressCallback(stderr io.Writer, minInterval time.Duration) (engine.ProgressCallback, func()) {
+	if stderr == nil {
+		return nil, func() {}
+	}
+	var (
+		mu       sync.Mutex
+		closed   bool
+		lastEmit time.Time
+		lastLine string
+	)
+	cb := func(snap types.ProgressSnapshot) {
+		activity := strings.TrimSpace(snap.Activity)
+		if activity == "" {
+			return
+		}
+		var line string
+		switch {
+		case snap.Turn > 0 && snap.MaxTurns > 0:
+			line = fmt.Sprintf("[round %d turn %d/%d] %s\n", snap.Round, snap.Turn, snap.MaxTurns, activity)
+		case snap.Turn > 0:
+			line = fmt.Sprintf("[round %d turn %d] %s\n", snap.Round, snap.Turn, activity)
+		default:
+			line = fmt.Sprintf("[round %d] %s\n", snap.Round, activity)
+		}
+
+		now := time.Now()
+		mu.Lock()
+		defer mu.Unlock()
+		if closed || line == lastLine {
+			return
+		}
+		if !lastEmit.IsZero() && minInterval > 0 && now.Sub(lastEmit) < minInterval {
+			return
+		}
+		lastEmit = now
+		lastLine = line
+		writeRedactedErrf(stderr, "%s", line)
+	}
+	stop := func() {
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+	}
+	return cb, stop
 }
 
 func printAuditResult(w io.Writer, resp *transport.AuditResponse, asJSON bool) {
@@ -762,6 +1093,9 @@ func printAuditResult(w io.Writer, resp *transport.AuditResponse, asJSON bool) {
 	}
 	writeRedactedf(w, "Audit ID: %s | Type: %s | Status: %s | Verdict: %s | Round: %d (substantive %d/%d)\n",
 		resp.AuditID, resp.AuditType, resp.Status, resp.Verdict, resp.Round, resp.SubstantiveRound, resp.MaxRounds)
+	if len(resp.Roles) > 0 {
+		writeRedactedf(w, "Roles: %s\n", strings.Join(resp.Roles, ", "))
+	}
 	if resp.HumanApproval != nil {
 		ackSuffix := ""
 		if len(resp.HumanApproval.AcknowledgedIDs) > 0 {
@@ -775,6 +1109,12 @@ func printAuditResult(w io.Writer, resp *transport.AuditResponse, asJSON bool) {
 	}
 	if resp.CumulativeUsage != nil {
 		writeRedactedf(w, "Session cumulative usage: %s\n", formatUsageSummary(*resp.CumulativeUsage))
+	}
+	if resp.EstimatedCostUSD != nil {
+		writeRedactedf(w, "Estimated cost: $%.4f\n", *resp.EstimatedCostUSD)
+	}
+	if resp.CostLedger != nil && resp.CostLedger.BoundViolated {
+		writeRedactedf(w, "Cost budget violated: %s\n", resp.CostLedger.BoundViolationReason)
 	}
 	if resp.Report != nil {
 		if resp.Report.Summary != "" {
@@ -843,6 +1183,9 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	allowSame := fs.Bool("allow-same-family", false, "Allow same-family review")
 	effort := fs.String("effort", "", "Optional one-round reasoning_effort override (low|medium|high|xhigh|none)")
 	maxTurns := fs.Int("max-turns", 0, "Optional one-round max_turns override (0 inherits; explicit non-zero in [4, 40])")
+	rolesCSV := fs.String("roles", "", "Comma-separated reviewer roles (e.g. security_reviewer,architecture_reviewer)")
+	costBudget := fs.Float64("cost-budget", 0, "Optional maximum USD cost budget for the audit")
+	idempotencyKey := fs.String("idempotency-key", "", "Optional idempotency key for safe retries")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
@@ -861,10 +1204,19 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 
-	_, svc, err := buildService(config.DefaultConfigPath())
+	_, svc, warnings, err := buildServiceWithWarnings(config.DefaultConfigPath())
 	if err != nil {
 		writeRedactedErrf(stderr, "init error: %v\n", err)
 		return 1
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
+	}
+	var onProgress engine.ProgressCallback
+	if !*asJSON {
+		var stopProgress func()
+		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)
+		defer stopProgress()
 	}
 	wait := 25
 	resp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
@@ -883,14 +1235,17 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		AllowSameFamily:    *allowSame,
 		ReasoningEffort:    *effort,
 		MaxTurns:           *maxTurns,
+		Roles:              splitCSV(*rolesCSV),
+		CostBudgetUSD:      *costBudget,
+		IdempotencyKey:     strings.TrimSpace(*idempotencyKey),
 		WaitSeconds:        &wait,
-	}, "", nil)
+	}, "", onProgress)
 	if err != nil {
 		writeRedactedErrf(stderr, "audit error: %v\n", err)
 		return 1
 	}
 	for resp.Status == types.JobRunning {
-		resp, err = svc.GetStatus(ctx, resp.AuditID, 25, nil)
+		resp, err = svc.GetStatus(ctx, resp.AuditID, 25, onProgress)
 		if err != nil {
 			writeRedactedErrf(stderr, "poll error: %v\n", err)
 			return 1
@@ -917,6 +1272,8 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	triageOnly := fs.Bool("triage-only", false, "Pre-code plan-alignment mode (no substantive round consumed; never grants PASS)")
 	effort := fs.String("effort", "", "Optional one-round reasoning_effort override (low|medium|high|xhigh|none)")
 	maxTurns := fs.Int("max-turns", 0, "Optional one-round max_turns override (0 inherits; explicit non-zero in [4, 40])")
+	costBudget := fs.Float64("cost-budget", 0, "Optional maximum USD cost budget override")
+	idempotencyKey := fs.String("idempotency-key", "", "Optional idempotency key for safe retries")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
@@ -935,10 +1292,13 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		return 2
 	}
 
-	_, svc, err := buildService(config.DefaultConfigPath())
+	_, svc, warnings, err := buildServiceWithWarnings(config.DefaultConfigPath())
 	if err != nil {
 		writeRedactedErrf(stderr, "init error: %v\n", err)
 		return 1
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
 	}
 	wsForArtifacts := ""
 	if len(artifactFlags) == 1 && strings.Contains(artifactFlags[0], ",") && strings.TrimSpace(*id) != "" {
@@ -952,6 +1312,12 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		}
 	}
 
+	var onProgress engine.ProgressCallback
+	if !*asJSON {
+		var stopProgress func()
+		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)
+		defer stopProgress()
+	}
 	wait := 25
 	resp, err := svc.Reverify(ctx, transport.ReverifyRequest{
 		AuditID:            *id,
@@ -964,14 +1330,16 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		TriageOnly:         *triageOnly,
 		ReasoningEffort:    *effort,
 		MaxTurns:           *maxTurns,
+		CostBudgetUSD:      *costBudget,
+		IdempotencyKey:     strings.TrimSpace(*idempotencyKey),
 		WaitSeconds:        &wait,
-	}, nil)
+	}, onProgress)
 	if err != nil {
 		writeRedactedErrf(stderr, "reverify error: %v\n", err)
 		return 1
 	}
 	for resp.Status == types.JobRunning {
-		resp, err = svc.GetStatus(ctx, resp.AuditID, 25, nil)
+		resp, err = svc.GetStatus(ctx, resp.AuditID, 25, onProgress)
 		if err != nil {
 			writeRedactedErrf(stderr, "poll error: %v\n", err)
 			return 1
@@ -992,10 +1360,13 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
-	_, svc, err := buildService(config.DefaultConfigPath())
+	_, svc, warnings, err := buildServiceWithWarnings(config.DefaultConfigPath())
 	if err != nil {
 		writeRedactedErrf(stderr, "init error: %v\n", err)
 		return 1
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
 	}
 	resp, err := svc.GetStatus(ctx, *id, *wait, nil)
 	if err != nil {
@@ -1009,20 +1380,30 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 func runCancel(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
 	id := fs.String("id", "", "Audit ID")
+	attemptID := fs.String("attempt-id", "", "Optional active attempt ID fence for conditional cancellation")
+	idempotencyKey := fs.String("idempotency-key", "", "Optional idempotency key for safe retries")
+	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
-	_, svc, err := buildService(config.DefaultConfigPath())
+	_, svc, warnings, err := buildServiceWithWarnings(config.DefaultConfigPath())
 	if err != nil {
 		writeRedactedErrf(stderr, "init error: %v\n", err)
 		return 1
 	}
-	resp, err := svc.Cancel(*id)
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
+	}
+	resp, err := svc.CancelWithRequest(transport.CancelRequest{
+		AuditID:        *id,
+		AttemptID:      strings.TrimSpace(*attemptID),
+		IdempotencyKey: strings.TrimSpace(*idempotencyKey),
+	})
 	if err != nil {
 		writeRedactedErrf(stderr, "cancel error: %v\n", err)
 		return 1
 	}
-	printAuditResult(stdout, resp, false)
+	printAuditResult(stdout, resp, *asJSON)
 	return 0
 }
 
@@ -1438,7 +1819,8 @@ func runOverrideRevoke(ctx context.Context, args []string, stdin io.Reader, stdo
 		writeRedactedErrf(stderr, "override revoke error: %v\n", err)
 		return 1
 	}
-	writeRedactedf(stdout, "Revoked override %s.\n", overrideID)
+	// overrideID is validated against ^ovr_[0-9a-f]{16}$ by RevokeHumanOverride (public ID, no secret).
+	fmt.Fprintf(stdout, "Revoked override %s.\n", overrideID)
 	return 0
 }
 
@@ -1751,6 +2133,6 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	}
 	// Intentional human token issuance output — must NOT be redacted.
 	fmt.Fprintf(stdout, "\nCROSSVERIFY_OVERRIDE_TOKEN=%s\n", rawToken)
-	writeRedactedf(stdout, "Override ID: %s (expires %s)\n", rec.OverrideID, rec.ExpiresAt.Format(time.RFC3339))
+	fmt.Fprintf(stdout, "Override ID: %s (expires %s)\n", rec.OverrideID, rec.ExpiresAt.Format(time.RFC3339))
 	return 0
 }

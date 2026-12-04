@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
+	"crossverify/internal/roles"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
@@ -20,6 +24,7 @@ import (
 type roundCoordinator struct {
 	cfg            *config.Config
 	store          *session.Store
+	idemp          *session.IdempotencyStore
 	prompts        *prompts.Builder
 	locks          *session.KeyedMutex
 	jobs           *jobManager
@@ -30,6 +35,7 @@ type roundCoordinator struct {
 func newRoundCoordinator(
 	cfg *config.Config,
 	store *session.Store,
+	idemp *session.IdempotencyStore,
 	promptBuilder *prompts.Builder,
 	locks *session.KeyedMutex,
 	jobs *jobManager,
@@ -38,6 +44,9 @@ func newRoundCoordinator(
 ) *roundCoordinator {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
+	}
+	if idemp == nil && store != nil {
+		idemp = session.NewIdempotencyStore(filepath.Dir(store.SessionPath("probe")))
 	}
 	if promptBuilder == nil {
 		promptBuilder = prompts.NewBuilder(cfg.PromptsDir)
@@ -51,6 +60,7 @@ func newRoundCoordinator(
 	return &roundCoordinator{
 		cfg:            cfg,
 		store:          store,
+		idemp:          idemp,
 		prompts:        promptBuilder,
 		locks:          locks,
 		jobs:           jobs,
@@ -65,6 +75,7 @@ type roundLaunchOptions struct {
 	isSubstRev            bool
 	triageOnly            bool
 	trustedCmds           map[string]types.VerifyCommand
+	sysPromptsBy          map[string]string
 	requiredPathsBy       map[string][]string
 	unchangedPriorBy      map[string][]string
 	unchangedKnownBy      map[string]bool
@@ -140,6 +151,17 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 	if err := config.ValidateOverrideMaxTurns(req.MaxTurns); err != nil {
 		return "", nil, err
 	}
+	if req.CostBudgetUSD < 0 || math.IsNaN(req.CostBudgetUSD) || math.IsInf(req.CostBudgetUSD, 0) {
+		return "", nil, errors.New("cost_budget_usd must be a non-negative finite number")
+	}
+	if _, err := normalizeDetailMode(req.Detail, "full"); err != nil {
+		return "", nil, err
+	}
+	if len(req.Roles) > 0 {
+		if _, err := roles.ValidateRoleIDs(req.Roles); err != nil {
+			return "", nil, err
+		}
+	}
 
 	normWS, err := config.NormalizeWorkspacePath(req.WorkspacePath)
 	if err != nil {
@@ -162,79 +184,216 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		return "", nil, err
 	}
 
-	auditID, err := session.NewAuditID()
-	if err != nil {
-		return "", nil, err
-	}
-	attemptID, err := session.NewAttemptID()
-	if err != nil {
-		return "", nil, err
-	}
-	now := time.Now().UTC()
-	persistedSpec := startRequestToPersistedSpec(req)
-	sess := &persistence.Session{
-		SchemaVersion:   persistence.CurrentSessionSchemaVersion,
-		AuditID:         auditID,
-		Status:          types.JobRunning,
-		OwnerPID:        os.Getpid(),
-		HostFamily:      hostFamily,
-		AuditType:       req.AuditType,
-		DeliveryMode:    req.DeliveryMode,
-		WorkspacePath:   normWS,
-		Request:         persistedSpec,
-		ExplicitTargets: len(req.Models) > 0 || len(req.TargetFamilies) > 0,
-		MaxRounds:       rc.cfg.Defaults.MaxRounds,
-		ActiveAttempt:   &persistence.ActiveAttempt{AttemptID: attemptID, StartedAt: now},
-		Reviewers:       map[string]*persistence.ReviewerState{},
-		ReviewerOrder:   make([]string, 0, len(reviewers)),
-		Warnings:        trustWarnings,
-		Progress: types.ProgressSnapshot{
-			AuditID:   auditID,
-			Status:    types.JobRunning,
-			Round:     1,
-			Activity:  "starting verification audit",
-			UpdatedAt: now,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	for _, m := range reviewers {
-		sess.ReviewerOrder = append(sess.ReviewerOrder, m.Alias)
-		sess.Reviewers[m.Alias] = &persistence.ReviewerState{Model: m}
-	}
 	var pendingInline *types.InlineArtifactRev
 	if strings.TrimSpace(req.ArtifactText) != "" {
 		rev := session.ComputeInlineRev(1, "", req.ArtifactText)
 		pendingInline = &rev
 	}
 
-	allScopePaths, artifactHashes, unhashableArtifacts := hashScopeDiskArtifacts(sb, persistedSpec)
-	reqPathsBy := map[string][]string{}
-	for _, alias := range sess.ReviewerOrder {
-		reqPathsBy[alias] = append([]string{}, allScopePaths...)
+	initialRoles, rerr := roles.SelectRoles(roles.SelectionInput{
+		AuditType:     req.AuditType,
+		ChangedPaths:  req.FocusPaths,
+		Objective:     req.Objective,
+		ExplicitRoles: req.Roles,
+		ReviewerCount: len(reviewers),
+	})
+	if rerr != nil {
+		return "", nil, rerr
+	}
+	initialRoleIDs := make([]string, 0, len(initialRoles))
+	for _, r := range initialRoles {
+		initialRoleIDs = append(initialRoleIDs, string(r.ID))
 	}
 
+	baseSpec := startRequestToPersistedSpec(req)
+	allScopePaths, artifactHashes, unhashableArtifacts := hashScopeDiskArtifacts(sb, baseSpec)
+
 	candHash := ""
+	candHashWarning := ""
 	if req.AuditType == types.AuditOptionSelection {
 		if h, herr := computeCandidateHash(req.Options, req.ArtifactPaths, artifactHashes, unhashableArtifacts, pendingInline); herr == nil {
 			candHash = h
 		} else {
-			sess.Warnings = appendUniqueWarnings(sess.Warnings, "option_selection artifact hashing unavailable (caching disabled): "+herr.Error())
+			candHashWarning = "option_selection artifact hashing unavailable (caching disabled): " + herr.Error()
 		}
 	}
 
+	// Pre-claim RPC context cancellation aborts cleanly BEFORE creating any session or ledger claim.
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
 
-	// Reserve cancellable placeholder BEFORE saving JobRunning on disk so Cancel() or early
-	// context cancellation can abort prep cleanly without stranding JobRunning owned by os.Getpid().
-	prepCtx, prepCancel := context.WithCancel(ctx)
-	placeholder := newPlaceholderJob(auditID, attemptID, "starting verification audit", prepCancel)
-	if _, _, rerr := rc.jobs.Reserve(auditID, placeholder); rerr != nil {
-		prepCancel()
-		return "", nil, rerr
+	buildSession := func(auditID, attemptID string, now time.Time) (*persistence.Session, persistence.PersistedAuditSpec) {
+		persistedSpec := startRequestToPersistedSpec(req)
+		if len(initialRoleIDs) > 0 {
+			persistedSpec.Roles = slices.Clone(initialRoleIDs)
+		}
+		sess := &persistence.Session{
+			SchemaVersion:   persistence.CurrentSessionSchemaVersion,
+			AuditID:         auditID,
+			Status:          types.JobRunning,
+			OwnerPID:        os.Getpid(),
+			HostFamily:      hostFamily,
+			AuditType:       req.AuditType,
+			DeliveryMode:    req.DeliveryMode,
+			WorkspacePath:   normWS,
+			Request:         persistedSpec,
+			ExplicitTargets: len(req.Models) > 0 || len(req.TargetFamilies) > 0,
+			MaxRounds:       rc.cfg.Defaults.MaxRounds,
+			ActiveAttempt:   &persistence.ActiveAttempt{AttemptID: attemptID, StartedAt: now},
+			Reviewers:       map[string]*persistence.ReviewerState{},
+			ReviewerOrder:   make([]string, 0, len(reviewers)),
+			Warnings:        slices.Clone(trustWarnings),
+			Progress: types.ProgressSnapshot{
+				AuditID:   auditID,
+				Status:    types.JobRunning,
+				Round:     1,
+				Activity:  "starting verification audit",
+				UpdatedAt: now,
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		for _, m := range reviewers {
+			sess.ReviewerOrder = append(sess.ReviewerOrder, m.Alias)
+			sess.Reviewers[m.Alias] = &persistence.ReviewerState{Model: m}
+		}
+		if candHashWarning != "" {
+			sess.Warnings = appendUniqueWarnings(sess.Warnings, candHashWarning)
+		}
+		return sess, persistedSpec
 	}
+
+	var (
+		auditID       string
+		attemptID     string
+		now           time.Time
+		sess          *persistence.Session
+		persistedSpec persistence.PersistedAuditSpec
+		placeholder   *activeJob
+		prepCtx       context.Context
+		prepCancel    context.CancelFunc
+	)
+
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	if idempKey != "" {
+		if rc.idemp == nil {
+			return "", nil, errors.New("idempotency store is not initialized")
+		}
+		scopeKey := normWS + "\x00verify_start\x00" + idempKey
+		fp := computeStartRequestFingerprint(normWS, req)
+		outcome, ierr := rc.idemp.ExecuteStartIntent(session.StartIntentParams{
+			ScopeKey:    scopeKey,
+			Fingerprint: fp,
+			LeaseTTL:    session.DefaultStartLeaseTTL,
+			Alloc: func() (string, string, error) {
+				aid, aerr := session.NewAuditID()
+				if aerr != nil {
+					return "", "", aerr
+				}
+				attID, ater := session.NewAttemptID()
+				if ater != nil {
+					return "", "", ater
+				}
+				return aid, attID, nil
+			},
+			SessionExists: rc.store.SessionExists,
+			CreateSession: func(claimedAuditID, claimedAttemptID string) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				claimNow := time.Now().UTC()
+				candidateSess, candidateSpec := buildSession(claimedAuditID, claimedAttemptID, claimNow)
+
+				// Exact Claim-Commit Context Detachment (F-009, INV-8): post-claim prep is owned by
+				// a background context cancellable ONLY via attempt-scoped placeholder/verify_cancel.
+				pCtx, pCancel := context.WithCancel(context.Background())
+				ph := newPlaceholderJob(claimedAuditID, claimedAttemptID, "starting verification audit", pCancel)
+				if _, _, rerr := rc.jobs.Reserve(claimedAuditID, ph); rerr != nil {
+					pCancel()
+					return rerr
+				}
+				cleanPh := true
+				defer func() {
+					if cleanPh {
+						pCancel()
+						rc.jobs.Complete(claimedAuditID, ph)
+						close(ph.done)
+					}
+				}()
+
+				if err := rc.store.ClearCancelMarker(claimedAuditID); err != nil {
+					return err
+				}
+				if err := rc.store.SaveNew(candidateSess); err != nil {
+					return err
+				}
+				rc.jobs.ClearFailedSave(claimedAuditID)
+
+				cleanPh = false
+				auditID = claimedAuditID
+				attemptID = claimedAttemptID
+				now = claimNow
+				sess = candidateSess
+				persistedSpec = candidateSpec
+				placeholder = ph
+				prepCtx = pCtx
+				prepCancel = pCancel
+				return nil
+			},
+		})
+		if ierr != nil {
+			if errors.Is(ierr, session.ErrIdempotencyConflict) {
+				return "", nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w", ierr)
+			}
+			return "", nil, ierr
+		}
+		if outcome.Action == session.StartActionReplay {
+			active, _ := rc.jobs.GetActive(outcome.AuditID)
+			return outcome.AuditID, active, nil
+		}
+	} else {
+		auditID, err = session.NewAuditID()
+		if err != nil {
+			return "", nil, err
+		}
+		attemptID, err = session.NewAttemptID()
+		if err != nil {
+			return "", nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		now = time.Now().UTC()
+		sess, persistedSpec = buildSession(auditID, attemptID, now)
+
+		// Exact Claim-Commit Context Detachment (F-009, INV-8): post-claim prep uses background context
+		// wired onto placeholder so RPC notifications/cancelled cannot abort a durable claimed attempt.
+		prepCtx, prepCancel = context.WithCancel(context.Background())
+		placeholder = newPlaceholderJob(auditID, attemptID, "starting verification audit", prepCancel)
+		if _, _, rerr := rc.jobs.Reserve(auditID, placeholder); rerr != nil {
+			prepCancel()
+			return "", nil, rerr
+		}
+		saved := false
+		defer func() {
+			if !saved {
+				prepCancel()
+				rc.jobs.Complete(auditID, placeholder)
+				close(placeholder.done)
+			}
+		}()
+
+		if err := rc.store.ClearCancelMarker(auditID); err != nil {
+			return "", nil, err
+		}
+		if err := rc.store.Save(sess); err != nil {
+			return "", nil, err
+		}
+		rc.jobs.ClearFailedSave(auditID)
+		saved = true
+	}
+
 	launched := false
 	defer func() {
 		prepCancel()
@@ -244,13 +403,10 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		}
 	}()
 
-	if err := rc.store.ClearCancelMarker(auditID); err != nil {
-		return "", nil, err
+	reqPathsBy := map[string][]string{}
+	for _, alias := range sess.ReviewerOrder {
+		reqPathsBy[alias] = append([]string{}, allScopePaths...)
 	}
-	if err := rc.store.Save(sess); err != nil {
-		return "", nil, err
-	}
-	rc.jobs.ClearFailedSave(auditID)
 
 	abortSavedStart := func(cause error) (string, *activeJob, error) {
 		if cause == nil {
@@ -309,7 +465,59 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		return abortSavedStart(context.Canceled)
 	}
 
+	selectedRoles := initialRoles
+	resolvedRoleIDs := initialRoleIDs
+	if len(req.Roles) == 0 && gitCtx != nil && len(gitCtx.ChangedFiles) > 0 {
+		nextRoles, rerr := roles.SelectRoles(roles.SelectionInput{
+			AuditType:     req.AuditType,
+			ChangedPaths:  gitCtx.ChangedFiles,
+			Objective:     req.Objective,
+			ExplicitRoles: req.Roles,
+			ReviewerCount: len(sess.ReviewerOrder),
+		})
+		if rerr != nil {
+			return abortSavedStart(rerr)
+		}
+		nextRoleIDs := make([]string, 0, len(nextRoles))
+		for _, r := range nextRoles {
+			nextRoleIDs = append(nextRoleIDs, string(r.ID))
+		}
+		selectedRoles = nextRoles
+		resolvedRoleIDs = nextRoleIDs
+	}
+	if len(resolvedRoleIDs) > 0 && !slices.Equal(sess.Request.Roles, resolvedRoleIDs) {
+		unlock := rc.locks.Lock(auditID)
+		_, rtxErr := rc.store.UpdateTx(auditID, func(clean *persistence.Session, tx *session.StoreTx) error {
+			if placeholder.isCancelled() || prepCtx.Err() != nil || tx.IsCancelRequested(attemptID) ||
+				clean.ActiveAttempt == nil || clean.ActiveAttempt.AttemptID != attemptID || hasAttemptRecord(clean, attemptID) {
+				return context.Canceled
+			}
+			clean.Request.Roles = slices.Clone(resolvedRoleIDs)
+			return nil
+		})
+		unlock()
+		if rtxErr != nil {
+			if errors.Is(rtxErr, context.Canceled) {
+				return abortSavedStart(context.Canceled)
+			}
+			rc.jobs.RecordSaveErr(placeholder, auditID, attemptID, rtxErr)
+			return "", nil, rtxErr
+		}
+		sess.Request.Roles = slices.Clone(resolvedRoleIDs)
+		persistedSpec.Roles = slices.Clone(resolvedRoleIDs)
+	}
+
 	sysPrompt := rc.prompts.SystemPrompt(req.AuditType, sb.TrustedCommandIDs())
+	var sysPromptsBy map[string]string
+	if len(selectedRoles) > 0 {
+		assigned := roles.AssignRolesToReviewers(sess.ReviewerOrder, selectedRoles)
+		sysPromptsBy = make(map[string]string, len(sess.ReviewerOrder))
+		for _, alias := range sess.ReviewerOrder {
+			if roleSpec, ok := assigned[alias]; ok {
+				sysPromptsBy[alias] = rc.prompts.SystemPromptWithRole(req.AuditType, sb.TrustedCommandIDs(), roles.RenderRolePromptSection(roleSpec))
+			}
+		}
+	}
 	userPrompt := rc.prompts.InitialUserPromptWithContext(persistedSpecToPromptInput(persistedSpec), gitCtx)
 
 	opts := roundLaunchOptions{
@@ -317,6 +525,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		reqEffort:       effOverride,
 		isSubstRev:      false,
 		trustedCmds:     trustedCmds,
+		sysPromptsBy:    sysPromptsBy,
 		requiredPathsBy: reqPathsBy,
 		artifactHashes:  artifactHashes,
 		gitCtx:          gitCtx,

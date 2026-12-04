@@ -119,3 +119,10 @@ func (l *fileLock) Unlock() error {
 	}
 	return closeErr
 }
+
+func readFileNoSymlink(path, label string) ([]byte, error) {
+	if err := lstatNoSymlink(path, label); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}

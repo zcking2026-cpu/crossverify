@@ -544,23 +544,7 @@ func (s *scriptedVerifyCmdEngine) RunRound(ctx context.Context, req engine.Round
 			CommandsRun:         []types.ExecutedCommandResult{execCmd},
 		},
 	}
-	evOut := gate.EvaluateRound(gate.EvalInput{
-		AuditType:           req.AuditType,
-		WorkspaceRoot:       req.Sandbox.Root(),
-		SubstantiveRound:    req.SubstantiveRound,
-		MaxRounds:           req.MaxRounds,
-		PriorVerdict:        req.PriorVerdict,
-		PriorFindings:       req.PriorFindings,
-		PriorFailedCommands: req.PriorFailedCommands,
-		TrustedCommands:     req.TrustedCommands,
-		InspectedEvidence:   []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 1, Source: "read_file"}},
-		Result:              res,
-	})
-	return engine.RoundOutcome{
-		Eval:         evOut,
-		UsedModel:    req.Target,
-		ExecutedCmds: []types.ExecutedCommandResult{execCmd},
-	}, nil
+	return fakeValidatedOutcome(req, res, []types.FileEvidence{{Path: "app.go", StartLine: 1, EndLine: 1, Source: "read_file"}}, []types.ExecutedCommandResult{execCmd}, nil, nil)
 }
 
 // Standalone test so symlink/junction privilege skips can never skip Cancel or FailedVerifyCmds assertions.
@@ -1056,22 +1040,27 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 	revFE.handler = func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 		if req.Target.Alias == "m1" {
 			m1Runs.Add(1)
-			res := &types.RoundResult{Verdict: types.VerdictPass, Summary: "m1 pass"}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, testPassResult("m1 pass"), []types.FileEvidence{testFileEvidence(t, revRepo, "app.go", 1, 2)}, testPassCmds(), nil, nil)
 		}
 		n := m2Runs.Add(1)
 		if n == 1 {
 			res := &types.RoundResult{
-				Verdict:  types.VerdictFail,
-				Findings: []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+				Verdict:            types.VerdictFail,
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
 			}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, revRepo, "app.go", 1, 2)}, testPassCmds(), nil, nil)
 		}
 		res := &types.RoundResult{
-			Verdict:  types.VerdictPass,
-			Findings: []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+			Verdict:            types.VerdictPass,
+			DerivedInvariants:  testPassInvariants(),
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings:           []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
 		}
-		return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+		return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, revRepo, "app.go", 1, 2)}, testPassCmds(), nil, nil)
 	}
 	cfgRev := config.DefaultConfig()
 	cfgRev.Models = []types.ModelConfig{
@@ -1277,20 +1266,27 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 		if req.Target.Alias == "m1" {
 			ignM1.Add(1)
 			genSHA, _ := ignSB.HashWorkspaceFile("gen.go")
-			res := &types.RoundResult{Verdict: types.VerdictPass, Summary: "m1 pass"}
-			return engine.RoundOutcome{
-				Eval:              gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true},
-				InspectedEvidence: []types.FileEvidence{{Path: "gen.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: genSHA}},
-				UsedModel:         req.Target,
-			}, nil
+			ev := []types.FileEvidence{{Path: "gen.go", StartLine: 1, EndLine: 2, Source: "read_file", ContentSHA256: genSHA}}
+			return fakeValidatedOutcome(req, testPassResult("m1 pass"), ev, testPassCmds(), nil, nil)
 		}
 		n := ignM2.Add(1)
 		if n == 1 {
-			res := &types.RoundResult{Verdict: types.VerdictFail, Findings: []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}}}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				DerivedInvariants:  testPassInvariants(),
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:1"}},
+			}
+			return fakeValidatedOutcome(req, res, nil, testPassCmds(), nil, nil)
 		}
-		res := &types.RoundResult{Verdict: types.VerdictPass, Findings: []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}}}
-		return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true}, UsedModel: req.Target}, nil
+		res := &types.RoundResult{
+			Verdict:            types.VerdictPass,
+			DerivedInvariants:  testPassInvariants(),
+			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "app.go:1"}},
+			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			Findings:           []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "app.go:1"}},
+		}
+		return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ignRepo, "app.go", 1, 1)}, testPassCmds(), nil, nil)
 	}
 	cfgIgn := config.DefaultConfig()
 	cfgIgn.Models = []types.ModelConfig{
@@ -1522,7 +1518,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 
 	delFE := &fakeEngine{}
 	delFE.handler = func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-		// Transiently delete app.go, run real git_diff + real gate.EvaluateRound, then restore app.go!
+		// Transiently delete app.go, run real git_diff + authoritative Validator, then restore app.go!
 		if err := os.Remove(filepath.Join(delRepo, "app.go")); err != nil {
 			return engine.RoundOutcome{}, err
 		}
@@ -1536,25 +1532,10 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 			Stage1PlanChecks:   []types.Stage1Check{{Requirement: "remove app.go", Status: "IMPLEMENTED", Evidence: "app.go"}},
 			Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 		}
-		evOut := gate.EvaluateRound(gate.EvalInput{
-			AuditType:             req.AuditType,
-			DeliveryMode:          req.DeliveryMode,
-			WorkspaceRoot:         req.Sandbox.Root(),
-			SubstantiveRound:      req.SubstantiveRound,
-			MaxRounds:             req.MaxRounds,
-			InspectedEvidence:     evs,
-			WorkspaceChangedKnown: req.WorkspaceChangedKnown,
-			WorkspaceDirtyFiles:   req.WorkspaceDirtyFiles,
-			HostCommandOutputs:    req.HostCommandOutputs,
-			Result:                res,
-		})
-		// Restore app.go to clean HEAD before orchestrator finalizes!
+		out, verr := fakeValidatedOutcome(req, res, evs, nil, nil, nil)
+		// Restore app.go to clean HEAD before orchestrator post-round validation finalizes!
 		_ = os.WriteFile(filepath.Join(delRepo, "app.go"), delBytes, 0o600)
-		return engine.RoundOutcome{
-			Eval:              evOut,
-			InspectedEvidence: evs,
-			UsedModel:         req.Target,
-		}, nil
+		return out, verr
 	}
 	cfgDel := config.DefaultConfig()
 	cfgDel.Models = []types.ModelConfig{{Alias: "m1", Family: "openai", Engine: "magpie-api", Model: "model-1", APIFormat: "openai_chat"}}
@@ -1581,11 +1562,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 	_ = os.WriteFile(filepath.Join(nonGitWS, "main.go"), []byte("package main\n"), 0o600)
 	nonGitFE := &fakeEngine{}
 	nonGitFE.handler = func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-		res := &types.RoundResult{Verdict: types.VerdictPass, Summary: "non-git pass"}
-		return engine.RoundOutcome{
-			Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true},
-			UsedModel: req.Target,
-		}, nil
+		return fakeValidatedOutcome(req, testPassResult("non-git pass"), []types.FileEvidence{testFileEvidence(t, nonGitWS, "main.go", 1, 1)}, nil, nil, nil)
 	}
 	storeNG, _ := session.NewStore(t.TempDir())
 	regNG := engine.NewRegistry()

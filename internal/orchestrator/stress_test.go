@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"crossverify/internal/engine"
-	"crossverify/internal/gate"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
@@ -43,33 +42,31 @@ func TestStress100ConcurrentDistinctAudits(t *testing.T) {
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			if req.SubstantiveRound == 1 {
-				loc := "spec.md:1"
-				if req.AuditType == types.AuditCodeDelivery {
-					loc = "app.go:1"
-				}
-				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Summary:  "round 1 fail",
-					Findings: []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: loc}},
-				}
-				return engine.RoundOutcome{
-					Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-					UsedModel: req.Target,
-				}, nil
+			rel := "spec.md"
+			if req.AuditType == types.AuditCodeDelivery {
+				rel = "app.go"
 			}
+			loc := rel + ":1"
+			if req.Round == 1 {
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "round 1 fail",
+					DerivedInvariants:  testPassInvariants(),
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings:           []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: loc}},
+				}
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
+			}
+			ev := []types.FileEvidence{testFileEvidence(t, req.Sandbox.Root(), rel, 1, 1)}
 			res := &types.RoundResult{
 				Verdict:            types.VerdictPass,
 				Summary:            "round 2 pass",
-				DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: "spec.md:1"}},
-				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "spec.md:1"}},
+				DerivedInvariants:  []types.DerivedInvariant{{ID: "INV-1", Description: "ok", SourceRef: loc}},
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: loc}},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
-				Findings:           []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "spec.md:1"}},
+				Findings:           []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: loc}},
 			}
-			return engine.RoundOutcome{
-				Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
 		},
 	})
 
@@ -160,20 +157,24 @@ func TestStress16WayConcurrentSameAuditReverifyStorm(t *testing.T) {
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			if req.SubstantiveRound == 1 {
+			if req.Round == 1 {
 				res := &types.RoundResult{
-					Verdict:  types.VerdictFail,
-					Findings: []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "spec.md:1"}},
+					Verdict:           types.VerdictFail,
+					DerivedInvariants: testPassInvariants(),
+					Findings:          []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "spec.md:1"}},
 				}
-				return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion}, UsedModel: req.Target}, nil
+				return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 			}
 			// Hold round 2 briefly so all 16 storm goroutines overlap in Reverify.
 			time.Sleep(40 * time.Millisecond)
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "spec.md", 1, 1)}
 			res := &types.RoundResult{
-				Verdict:  types.VerdictPass,
-				Findings: []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "spec.md:1"}},
+				Verdict:           types.VerdictPass,
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "r", Status: "IMPLEMENTED", Evidence: "spec.md:1"}},
+				Findings:          []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "spec.md:1"}},
 			}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -259,7 +260,7 @@ func TestStressConcurrentCancelGetStatusWaitAndReverify(t *testing.T) {
 				onProgress(types.ProgressSnapshot{
 					AuditID:   req.AuditID,
 					Status:    types.JobRunning,
-					Round:     req.SubstantiveRound,
+					Round:     req.Round,
 					Activity:  "reviewing",
 					UpdatedAt: time.Now().UTC(),
 				})
@@ -270,14 +271,12 @@ func TestStressConcurrentCancelGetStatusWaitAndReverify(t *testing.T) {
 			case <-time.After(35 * time.Millisecond):
 			}
 			res := &types.RoundResult{
-				Verdict:  types.VerdictFail,
-				Summary:  "needs fix",
-				Findings: []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "spec.md:1"}},
+				Verdict:           types.VerdictFail,
+				Summary:           "needs fix",
+				DerivedInvariants: testPassInvariants(),
+				Findings:          []types.Finding{{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "spec.md:1"}},
 			}
-			return engine.RoundOutcome{
-				Eval:      gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 		},
 	})
 	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
@@ -367,12 +366,11 @@ func TestStressSimultaneousLaunchRoundCompletionAndRecovery(t *testing.T) {
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			time.Sleep(15 * time.Millisecond)
-			res := &types.RoundResult{Verdict: types.VerdictPass, Summary: "done"}
-			return engine.RoundOutcome{Eval: gate.EvalOutput{Result: res, ConsumesSubstantiveRound: true, PolicyVersion: gate.CurrentPolicyVersion}, UsedModel: req.Target}, nil
+			return fakeValidatedOutcome(req, testPassResult("done"), nil, testPassCmds(), nil, nil)
 		},
 	})
 	cfg := testConfig()
-	d := newRoundDispatcher(cfg, store, reg, locks, jobs, nil)
+	d := newRoundDispatcher(cfg, store, nil, reg, nil, locks, jobs, nil)
 
 	const numLive = 10
 	const numDead = 10

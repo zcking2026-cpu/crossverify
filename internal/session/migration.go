@@ -17,8 +17,10 @@ const LegacyPolicyVersion = "v1-legacy"
 
 // MigrateSessionRaw decodes a persisted session JSON blob, validates schema_version,
 // defaults empty AuditType to code_delivery, and synthesizes in-memory PassBinding /
-// HumanApproval.Binding for legacy (schema_version < 2) records without altering their
-// on-disk SchemaVersion.
+// HumanApproval.Binding for legacy (schema_version <= LegacyBindingMaxSchemaVersion) records
+// without altering their on-disk SchemaVersion. Native sessions
+// (schema_version >= NativeBindingMinSchemaVersion, currently 2) preserve native bindings
+// and additive v2 receipt maps verbatim.
 func MigrateSessionRaw(raw []byte) (sess *persistence.Session, migrated bool, err error) {
 	var s persistence.Session
 	if err := json.Unmarshal(raw, &s); err != nil {
@@ -34,14 +36,18 @@ func MigrateSessionRaw(raw []byte) (sess *persistence.Session, migrated bool, er
 		s.Reviewers = map[string]*persistence.ReviewerState{}
 	}
 
-	if s.SchemaVersion == persistence.CurrentSessionSchemaVersion {
+	if s.SchemaVersion >= persistence.NativeBindingMinSchemaVersion {
 		s.MigratedFromLegacy = false
 		return &s, false, nil
 	}
+	if s.SchemaVersion > persistence.LegacyBindingMaxSchemaVersion {
+		return nil, false, fmt.Errorf("unsupported session schema_version %d (legacy_max=%d, native_min=%d)",
+			s.SchemaVersion, persistence.LegacyBindingMaxSchemaVersion, persistence.NativeBindingMinSchemaVersion)
+	}
 
-	// Legacy schema_version < 2: preserve original decoded SchemaVersion (0 or 1),
-	// mark transient MigratedFromLegacy = true, and synthesize bindings only from
-	// unambiguous, complete legacy snapshots.
+	// Legacy schema_version <= LegacyBindingMaxSchemaVersion (0 or 1): preserve original
+	// decoded SchemaVersion, mark transient MigratedFromLegacy = true, and synthesize
+	// bindings only from unambiguous, complete legacy snapshots.
 	s.MigratedFromLegacy = true
 	s.PassBinding = nil
 	if s.HumanApproval != nil {

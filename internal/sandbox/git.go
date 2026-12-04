@@ -2115,6 +2115,94 @@ func (s *Sandbox) diffHeaderIsSensitive(header string) bool {
 	return s.isSensitive(pathA) || s.isSensitive(pathB)
 }
 
+func (s *Sandbox) maskSensitiveStatusOutput(ctx context.Context, out string) string {
+	if out == "" {
+		return out
+	}
+	prefix, _ := s.gitRepoPrefix(ctx)
+	isSens := func(p string) bool {
+		if s.isSensitive(p) {
+			return true
+		}
+		if prefix != "" && strings.HasPrefix(p, prefix) {
+			if s.isSensitive(strings.TrimPrefix(p, prefix)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var b strings.Builder
+	b.Grow(len(out))
+	offset := 0
+	for offset < len(out) {
+		relNL := strings.IndexByte(out[offset:], '\n')
+		var contentEnd, nextOffset int
+		var lineEnding string
+		if relNL < 0 {
+			contentEnd = len(out)
+			nextOffset = len(out)
+		} else {
+			contentEnd = offset + relNL
+			nextOffset = contentEnd + 1
+			lineEnding = "\n"
+			if contentEnd > offset && out[contentEnd-1] == '\r' {
+				contentEnd--
+				lineEnding = "\r\n"
+			}
+		}
+		line := out[offset:contentEnd]
+		if line == "" {
+			b.WriteString(lineEnding)
+			offset = nextOffset
+			continue
+		}
+		statusCode, oldPath, newPath, ok := ParseGitPorcelainLine(line)
+		if !ok {
+			// Fail closed on unparseable porcelain lines so sensitive filenames cannot bypass masking.
+			b.WriteString("[sensitive file omitted]")
+			b.WriteString(lineEnding)
+			offset = nextOffset
+			continue
+		}
+		if oldPath != "" {
+			oldSens := isSens(oldPath)
+			newSens := isSens(newPath)
+			if oldSens || newSens {
+				dispOld := oldPath
+				if oldSens {
+					dispOld = "[sensitive file omitted]"
+				} else {
+					dispOld, _ = RedactSecrets(dispOld)
+				}
+				dispNew := newPath
+				if newSens {
+					dispNew = "[sensitive file omitted]"
+				} else {
+					dispNew, _ = RedactSecrets(dispNew)
+				}
+				b.WriteString(statusCode)
+				b.WriteByte(' ')
+				b.WriteString(dispOld)
+				b.WriteString(" -> ")
+				b.WriteString(dispNew)
+			} else {
+				redLine, _ := RedactSecrets(line)
+				b.WriteString(redLine)
+			}
+		} else if isSens(newPath) {
+			b.WriteString(statusCode)
+			b.WriteString(" [sensitive file omitted]")
+		} else {
+			redLine, _ := RedactSecrets(line)
+			b.WriteString(redLine)
+		}
+		b.WriteString(lineEnding)
+		offset = nextOffset
+	}
+	return b.String()
+}
+
 func (s *Sandbox) GitStatus(ctx context.Context) (GitResult, error) {
 	// F-010: Never spawn unhardened child status checks inside submodule working trees.
 	out, errOut, code, err := s.runGit(ctx, "status", "--porcelain=v1", "--ignore-submodules=dirty", "--", ".")
@@ -2127,7 +2215,8 @@ func (s *Sandbox) GitStatus(ctx context.Context) (GitResult, error) {
 		}
 		return GitResult{Available: false, Message: fmt.Sprintf("git status exited %d: %s", code, strings.TrimSpace(errOut))}, nil
 	}
-	capped, trunc := capText(out, MaxOutputBytes, "narrow with path filters")
+	masked := s.maskSensitiveStatusOutput(ctx, out)
+	capped, trunc := capText(masked, MaxOutputBytes, "narrow with path filters")
 	return GitResult{Available: true, Output: capped, Truncated: trunc}, nil
 }
 
@@ -2196,7 +2285,8 @@ func (s *Sandbox) GitDiff(ctx context.Context, base string, paths []string) (Git
 		return GitResult{Available: false, Message: fmt.Sprintf("git diff exited %d: %s", code, strings.TrimSpace(errOut))}, nil
 	}
 	filtered := s.filterSensitiveDiffSections(out)
-	capped, trunc := capText(filtered, MaxOutputBytes, "pass specific paths to git_diff")
+	redacted, _ := RedactSecrets(filtered)
+	capped, trunc := capText(redacted, MaxOutputBytes, "pass specific paths to git_diff")
 	return GitResult{Available: true, Output: capped, Truncated: trunc}, nil
 }
 
@@ -2231,7 +2321,8 @@ func (s *Sandbox) GitLog(ctx context.Context, limit int, path string) (GitResult
 		}
 		return GitResult{Available: false, Message: fmt.Sprintf("git log exited %d: %s", code, strings.TrimSpace(errOut))}, nil
 	}
-	capped, trunc := capText(out, MaxOutputBytes, "reduce limit")
+	redacted, _ := RedactSecrets(out)
+	capped, trunc := capText(redacted, MaxOutputBytes, "reduce limit")
 	return GitResult{Available: true, Output: capped, Truncated: trunc}, nil
 }
 
@@ -2294,7 +2385,8 @@ func (s *Sandbox) GitShow(ctx context.Context, rev, path string) (GitResult, err
 		return GitResult{Available: false, Message: fmt.Sprintf("git show exited %d: %s", code, strings.TrimSpace(errOut))}, nil
 	}
 	filtered := s.filterSensitiveDiffSections(out)
-	capped, trunc := capText(filtered, MaxOutputBytes, "inspect specific file via read_file")
+	redacted, _ := RedactSecrets(filtered)
+	capped, trunc := capText(redacted, MaxOutputBytes, "inspect specific file via read_file")
 	return GitResult{Available: true, Output: capped, Truncated: trunc}, nil
 }
 
@@ -2372,24 +2464,31 @@ func ExtractDiffEvidenceWithMeta(deliveredDiff, workspaceRoot string) ([]types.F
 	remOld := 0
 	remNew := 0
 	hunkMin, hunkMax := 0, 0
+	var hunkVisible, hunkRedacted []types.LineRange
 	sawVisibleDel := false
 
 	flushHunk := func() {
 		if !inHunk || curFile == "" || isSymlinkFile {
 			inHunk = false
 			hunkMin, hunkMax = 0, 0
+			hunkVisible, hunkRedacted = nil, nil
 			remOld, remNew = 0, 0
 			declaredNewCount = 0
 			sawVisibleDel = false
 			return
 		}
 		if hunkMin > 0 && hunkMax >= hunkMin {
-			out = append(out, types.FileEvidence{
+			ev := types.FileEvidence{
 				Path:      filepath.ToSlash(curFile),
 				StartLine: hunkMin,
 				EndLine:   hunkMax,
 				Source:    "git_diff",
-			})
+			}
+			if len(hunkRedacted) > 0 {
+				ev.VisibleLineRanges = hunkVisible
+				ev.RedactedLineRanges = hunkRedacted
+			}
+			out = append(out, ev)
 		} else if sawVisibleDel && declaredNewCount == 0 {
 			// Only genuine pure-deletion hunks (newCount == 0) earn deletion-anchor range credit.
 			f := filepath.ToSlash(curFile)
@@ -2411,6 +2510,7 @@ func ExtractDiffEvidenceWithMeta(deliveredDiff, workspaceRoot string) ([]types.F
 		}
 		inHunk = false
 		hunkMin, hunkMax = 0, 0
+		hunkVisible, hunkRedacted = nil, nil
 		remOld, remNew = 0, 0
 		declaredNewCount = 0
 		sawVisibleDel = false
@@ -2449,8 +2549,13 @@ func ExtractDiffEvidenceWithMeta(deliveredDiff, workspaceRoot string) ([]types.F
 					if curNewLine > hunkMax {
 						hunkMax = curNewLine
 					}
-					if !isSymlinkFile {
-						recordVisibleLine(curFile, curNewLine, line[1:])
+					if containsRedactionMarker(line) {
+						hunkRedacted = appendMergedLineRange(hunkRedacted, curNewLine)
+					} else {
+						hunkVisible = appendMergedLineRange(hunkVisible, curNewLine)
+						if !isSymlinkFile {
+							recordVisibleLine(curFile, curNewLine, line[1:])
+						}
 					}
 				}
 				curNewLine++
@@ -2467,8 +2572,13 @@ func ExtractDiffEvidenceWithMeta(deliveredDiff, workspaceRoot string) ([]types.F
 					if curNewLine > hunkMax {
 						hunkMax = curNewLine
 					}
-					if !isSymlinkFile {
-						recordVisibleLine(curFile, curNewLine, line[1:])
+					if containsRedactionMarker(line) {
+						hunkRedacted = appendMergedLineRange(hunkRedacted, curNewLine)
+					} else {
+						hunkVisible = appendMergedLineRange(hunkVisible, curNewLine)
+						if !isSymlinkFile {
+							recordVisibleLine(curFile, curNewLine, line[1:])
+						}
 					}
 				}
 				curNewLine++
@@ -2596,8 +2706,147 @@ func ExtractDiffEvidenceWithMeta(deliveredDiff, workspaceRoot string) ([]types.F
 	return out, visibleLinesByFile, pureEmptyFiles, pureDelAnchors
 }
 
+type deliveredStagedSection struct {
+	pathA               string
+	pathB               string
+	rawSection          string
+	cutByTruncation     bool
+	afterTruncation     bool
+	hasHunk             bool
+	hasRedactedLine     bool
+	hasMetadataHeader   bool
+	hasFilePatchHeaders bool
+}
+
+func (sec deliveredStagedSection) eligibleForCredit() bool {
+	if sec.cutByTruncation || sec.hasRedactedLine {
+		return false
+	}
+	if sec.hasHunk {
+		return true
+	}
+	return sec.hasMetadataHeader && !sec.hasFilePatchHeaders
+}
+
+func isStagedTruncationMarkerLine(line string) bool {
+	return strings.HasPrefix(line, "... [truncated") ||
+		strings.HasPrefix(line, "[grace-turn cap]") ||
+		strings.HasSuffix(line, "... [truncated]") ||
+		strings.HasSuffix(line, "... [truncated] ...")
+}
+
+func isStagedMetadataHeaderLine(line string) bool {
+	return strings.HasPrefix(line, "rename from ") ||
+		strings.HasPrefix(line, "rename to ") ||
+		strings.HasPrefix(line, "copy from ") ||
+		strings.HasPrefix(line, "copy to ") ||
+		strings.HasPrefix(line, "old mode ") ||
+		strings.HasPrefix(line, "new mode ") ||
+		strings.HasPrefix(line, "new file mode ") ||
+		strings.HasPrefix(line, "deleted file mode ") ||
+		strings.HasPrefix(line, "Binary files ") ||
+		line == "GIT binary patch" ||
+		strings.HasPrefix(line, "similarity index ")
+}
+
+// parseDeliveredStagedDiffSections splits final delivered (post-redaction, post-truncation)
+// git_diff(base="staged") output into per-file sections with truncation, redaction, hunk,
+// and metadata-header classification.
+func parseDeliveredStagedDiffSections(deliveredDiff string) []deliveredStagedSection {
+	if strings.TrimSpace(deliveredDiff) == "" {
+		return nil
+	}
+	var sections []deliveredStagedSection
+	inSec := false
+	secStart := -1
+	var cur deliveredStagedSection
+	sawTruncation := false
+
+	flush := func(secEnd int, cutByTrunc bool) {
+		if !inSec || secStart < 0 || secEnd <= secStart {
+			inSec = false
+			secStart = -1
+			cur = deliveredStagedSection{}
+			return
+		}
+		if cutByTrunc {
+			cur.cutByTruncation = true
+		}
+		cur.rawSection = deliveredDiff[secStart:secEnd]
+		sections = append(sections, cur)
+		inSec = false
+		secStart = -1
+		cur = deliveredStagedSection{}
+	}
+
+	offset := 0
+	for offset < len(deliveredDiff) {
+		relNL := strings.IndexByte(deliveredDiff[offset:], '\n')
+		var lineEnd, nextOffset int
+		if relNL < 0 {
+			lineEnd = len(deliveredDiff)
+			nextOffset = len(deliveredDiff)
+		} else {
+			lineEnd = offset + relNL
+			nextOffset = lineEnd + 1
+		}
+		line := strings.TrimRight(deliveredDiff[offset:lineEnd], "\r")
+
+		if isStagedTruncationMarkerLine(line) {
+			if strings.HasPrefix(line, "... [truncated") || strings.HasPrefix(line, "[grace-turn cap]") {
+				flush(offset, true)
+			} else {
+				// Inline truncation suffix on a content line belonging to the current section.
+				flush(nextOffset, true)
+			}
+			sawTruncation = true
+			offset = nextOffset
+			continue
+		}
+		if line == "[sensitive file diff omitted]" {
+			flush(offset, false)
+			offset = nextOffset
+			continue
+		}
+		if strings.HasPrefix(line, "diff --git ") {
+			flush(offset, false)
+			if pa, pb, ok := parseGitDiffHeaderPaths(line); ok {
+				inSec = true
+				secStart = offset
+				cur = deliveredStagedSection{
+					pathA:           pa,
+					pathB:           pb,
+					afterTruncation: sawTruncation,
+					hasRedactedLine: containsRedactionMarker(line),
+				}
+			}
+			offset = nextOffset
+			continue
+		}
+		if inSec {
+			if containsRedactionMarker(line) {
+				cur.hasRedactedLine = true
+			}
+			if hunkHeaderRe.MatchString(line) {
+				cur.hasHunk = true
+			} else if !cur.hasHunk {
+				if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+					cur.hasFilePatchHeaders = true
+				}
+				if isStagedMetadataHeaderLine(line) {
+					cur.hasMetadataHeader = true
+				}
+			}
+		}
+		offset = nextOffset
+	}
+	flush(len(deliveredDiff), false)
+	return sections
+}
+
 // ExtractDiffStagedPaths extracts canonical workspace-relative paths whose staged diff sections
-// were actually delivered before any truncation splice in `git_diff(base="staged")` output (F-004).
+// were completely delivered (untruncated and unredacted, with content hunks or genuine git
+// metadata-only headers) before any truncation splice in `git_diff(base="staged")` output (F-004).
 func ExtractDiffStagedPaths(deliveredDiff, workspaceRoot string) []string {
 	if strings.TrimSpace(deliveredDiff) == "" {
 		return nil
@@ -2619,21 +2868,13 @@ func ExtractDiffStagedPaths(deliveredDiff, workspaceRoot string) []string {
 			paths = append(paths, raw)
 		}
 	}
-	sc := bufio.NewScanner(strings.NewReader(deliveredDiff))
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		if strings.HasPrefix(line, "... [truncated") {
-			break
+	for _, sec := range parseDeliveredStagedDiffSections(deliveredDiff) {
+		if sec.afterTruncation || !sec.eligibleForCredit() {
+			continue
 		}
-		if strings.HasPrefix(line, "diff --git ") {
-			pathA, pathB, ok := parseGitDiffHeaderPaths(line)
-			if ok {
-				addPath(pathB)
-				if pathA != "" && pathA != pathB {
-					addPath(pathA)
-				}
-			}
+		addPath(sec.pathB)
+		if sec.pathA != "" && sec.pathA != sec.pathB {
+			addPath(sec.pathA)
 		}
 	}
 	return paths

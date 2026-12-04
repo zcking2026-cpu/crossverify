@@ -122,6 +122,45 @@ func mergeLateFailedVerifyCmds(existing, observed []types.ExecutedCommandResult)
 	return out, changed
 }
 
+// cloneExecutedCommands returns a fresh copy of cmds, always non-nil so callers can safely overwrite
+// RoundResult.Stage2CodeAndTests.CommandsRun without exposing backing slices or emitting nil JSON.
+func cloneExecutedCommands(cmds []types.ExecutedCommandResult) []types.ExecutedCommandResult {
+	if len(cmds) == 0 {
+		return []types.ExecutedCommandResult{}
+	}
+	out := make([]types.ExecutedCommandResult, len(cmds))
+	copy(out, cmds)
+	return out
+}
+
+// mergeFailedVerifyCmds combines failed verification commands from multiple sources (e.g. persisted
+// prior-round failures and same-round prior-candidate failures), preserving order and deduplicating by identity.
+func mergeFailedVerifyCmds(groups ...[]types.ExecutedCommandResult) []types.ExecutedCommandResult {
+	var out []types.ExecutedCommandResult
+	for _, group := range groups {
+		for _, cr := range group {
+			if !isFailedCmdResult(cr) {
+				continue
+			}
+			replaced := false
+			for i, ex := range out {
+				if sameCmdIdentity(ex, cr) {
+					out[i] = cr
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				out = append(out, cr)
+			}
+		}
+	}
+	if out == nil {
+		return []types.ExecutedCommandResult{}
+	}
+	return out
+}
+
 // reconcileFailedVerifyCmds reconciles diskFailed (read inside UpdateTx) against priorFailed (snapshot
 // at round start) so any mid-round backfilled failure from a concurrent/late attempt is checked for
 // clearing this round and otherwise preserved and surfaced as unclearedMidRound (F-003).

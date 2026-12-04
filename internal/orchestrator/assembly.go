@@ -1,11 +1,14 @@
 package orchestrator
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
+	"time"
 
 	"crossverify/internal/gate"
 	"crossverify/internal/persistence"
@@ -41,6 +44,10 @@ func startRequestToPersistedSpec(req transport.StartAuditRequest) persistence.Pe
 		ReasoningEffort:    req.ReasoningEffort,
 		MaxTurns:           req.MaxTurns,
 		WaitSeconds:        waitCopy,
+		Detail:             req.Detail,
+		Roles:              slices.Clone(req.Roles),
+		BaselineID:         req.BaselineID,
+		CostBudgetUSD:      req.CostBudgetUSD,
 	}
 }
 
@@ -325,6 +332,9 @@ func buildAuditResponse(sess *persistence.Session) *transport.AuditResponse {
 		Warnings:         sess.Warnings,
 		Error:            sess.LastError,
 	}
+	if len(sess.Request.Roles) > 0 {
+		resp.Roles = slices.Clone(sess.Request.Roles)
+	}
 	if sess.CumulativeUsage.Calls > 0 {
 		cu := sess.CumulativeUsage
 		resp.CumulativeUsage = &cu
@@ -430,4 +440,134 @@ func computeAggregatePassDigest(persisted *persistence.Session) string {
 		}
 	}
 	return gate.ComputeMultiModelEvidenceDigest(provenances)
+}
+
+func normalizeDetailMode(detail, defaultMode string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(detail))
+	if mode == "" {
+		return defaultMode, nil
+	}
+	if mode != "compact" && mode != "full" {
+		return "", fmt.Errorf("invalid detail %q (allowed: compact, full)", detail)
+	}
+	return mode, nil
+}
+
+func applyDetailMode(resp *transport.AuditResponse, mode string) *transport.AuditResponse {
+	if resp == nil {
+		return nil
+	}
+	if mode == "compact" && resp.Status != types.JobRunning {
+		resp.CompactSummary = buildCompactAuditSummary(resp)
+		resp.Report = nil
+		resp.MultiModelReport = nil
+	}
+	return resp
+}
+
+const (
+	maxOpReceipts = 64
+	opReceiptTTL  = 7 * 24 * time.Hour
+)
+
+func pruneOpReceipts(receipts map[string]types.OpReceipt, now time.Time) map[string]types.OpReceipt {
+	if len(receipts) == 0 {
+		return nil
+	}
+	out := make(map[string]types.OpReceipt, len(receipts))
+	for k, r := range receipts {
+		if !r.RecordedAt.IsZero() && now.Sub(r.RecordedAt) > opReceiptTTL {
+			continue
+		}
+		out[k] = r
+	}
+	if len(out) <= maxOpReceipts {
+		return out
+	}
+	type kv struct {
+		key string
+		ts  time.Time
+	}
+	items := make([]kv, 0, len(out))
+	for k, r := range out {
+		items = append(items, kv{key: k, ts: r.RecordedAt})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].ts.Equal(items[j].ts) {
+			return items[i].ts.Before(items[j].ts)
+		}
+		return items[i].key < items[j].key
+	})
+	excess := len(items) - maxOpReceipts
+	for i := 0; i < excess; i++ {
+		delete(out, items[i].key)
+	}
+	return out
+}
+
+func emptyToNil[T any](in []T) []T {
+	if len(in) == 0 {
+		return nil
+	}
+	return slices.Clone(in)
+}
+
+func computeStartRequestFingerprint(normWorkspace string, req transport.StartAuditRequest) string {
+	canonical := transport.StartAuditRequest{
+		WorkspacePath:      normWorkspace,
+		Objective:          req.Objective,
+		AuditType:          req.AuditType,
+		DeliveryMode:       req.DeliveryMode,
+		ArtifactPaths:      emptyToNil(req.ArtifactPaths),
+		ArtifactText:       req.ArtifactText,
+		PlanPath:           req.PlanPath,
+		PlanText:           req.PlanText,
+		DiffBase:           req.DiffBase,
+		FocusPaths:         emptyToNil(req.FocusPaths),
+		Options:            emptyToNil(req.Options),
+		HostCommandOutputs: emptyToNil(req.HostCommandOutputs),
+		Models:             emptyToNil(req.Models),
+		ReviewerCount:      req.ReviewerCount,
+		TargetFamilies:     emptyToNil(req.TargetFamilies),
+		CallerFamily:       req.CallerFamily,
+		AllowSameFamily:    req.AllowSameFamily,
+		ReasoningEffort:    req.ReasoningEffort,
+		MaxTurns:           req.MaxTurns,
+		Roles:              emptyToNil(req.Roles),
+		BaselineID:         req.BaselineID,
+		CostBudgetUSD:      req.CostBudgetUSD,
+		// WaitSeconds, Detail, and IdempotencyKey intentionally excluded.
+	}
+	raw, _ := json.Marshal(canonical)
+	return types.SHA256Hex(raw)
+}
+
+func computeReverifyRequestFingerprint(req transport.ReverifyRequest) string {
+	canonical := transport.ReverifyRequest{
+		AuditID:            strings.TrimSpace(req.AuditID),
+		AuthorResponse:     req.AuthorResponse,
+		ArtifactText:       req.ArtifactText,
+		ArtifactPaths:      emptyToNil(req.ArtifactPaths),
+		Options:            emptyToNil(req.Options),
+		HostCommandOutputs: emptyToNil(req.HostCommandOutputs),
+		ReverifyScope:      req.ReverifyScope,
+		ColdStart:          req.ColdStart,
+		TriageOnly:         req.TriageOnly,
+		ReasoningEffort:    req.ReasoningEffort,
+		MaxTurns:           req.MaxTurns,
+		CostBudgetUSD:      req.CostBudgetUSD,
+		// WaitSeconds, Detail, and IdempotencyKey intentionally excluded.
+	}
+	raw, _ := json.Marshal(canonical)
+	return types.SHA256Hex(raw)
+}
+
+func computeCancelRequestFingerprint(req transport.CancelRequest) string {
+	canonical := transport.CancelRequest{
+		AuditID:   strings.TrimSpace(req.AuditID),
+		AttemptID: strings.TrimSpace(req.AttemptID),
+		// IdempotencyKey intentionally excluded.
+	}
+	raw, _ := json.Marshal(canonical)
+	return types.SHA256Hex(raw)
 }

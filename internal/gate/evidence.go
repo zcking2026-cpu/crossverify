@@ -52,6 +52,58 @@ func normDigestPath(raw string) string {
 	return filepath.ToSlash(raw)
 }
 
+func cloneCanonicalLineRanges(in []types.LineRange) []types.LineRange {
+	if len(in) == 0 {
+		return nil
+	}
+	cp := slices.Clone(in)
+	sort.Slice(cp, func(i, j int) bool {
+		if cp[i].StartLine != cp[j].StartLine {
+			return cp[i].StartLine < cp[j].StartLine
+		}
+		return cp[i].EndLine < cp[j].EndLine
+	})
+	return cp
+}
+
+func compareLineRanges(a, b []types.LineRange) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	for i := range a {
+		if a[i].StartLine != b[i].StartLine {
+			if a[i].StartLine < b[i].StartLine {
+				return -1
+			}
+			return 1
+		}
+		if a[i].EndLine != b[i].EndLine {
+			if a[i].EndLine < b[i].EndLine {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+func equalFileEvidence(a, b types.FileEvidence) bool {
+	return a.Path == b.Path &&
+		a.StartLine == b.StartLine &&
+		a.EndLine == b.EndLine &&
+		a.IsDeletion == b.IsDeletion &&
+		a.Source == b.Source &&
+		a.ContentSHA256 == b.ContentSHA256 &&
+		a.ContentLFSHA256 == b.ContentLFSHA256 &&
+		a.SourceContentSHA256 == b.SourceContentSHA256 &&
+		a.SourceLFSHA256 == b.SourceLFSHA256 &&
+		slices.Equal(a.VisibleLineRanges, b.VisibleLineRanges) &&
+		slices.Equal(a.RedactedLineRanges, b.RedactedLineRanges)
+}
+
 // ComputeEvidenceDigest returns a deterministic SHA-256 hex digest covering all 5
 // decision-bearing evidence classes, canonically sorted so input order does not alter the digest.
 func ComputeEvidenceDigest(in EvidenceDigestInput) string {
@@ -63,6 +115,8 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 	for _, ev := range in.InspectedEvidence {
 		cp := ev
 		cp.Path = normDigestPath(ev.Path)
+		cp.VisibleLineRanges = cloneCanonicalLineRanges(ev.VisibleLineRanges)
+		cp.RedactedLineRanges = cloneCanonicalLineRanges(ev.RedactedLineRanges)
 		evs = append(evs, cp)
 	}
 	sort.Slice(evs, func(i, j int) bool {
@@ -85,11 +139,23 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 		if a.ContentSHA256 != b.ContentSHA256 {
 			return a.ContentSHA256 < b.ContentSHA256
 		}
-		return a.ContentLFSHA256 < b.ContentLFSHA256
+		if a.ContentLFSHA256 != b.ContentLFSHA256 {
+			return a.ContentLFSHA256 < b.ContentLFSHA256
+		}
+		if a.SourceContentSHA256 != b.SourceContentSHA256 {
+			return a.SourceContentSHA256 < b.SourceContentSHA256
+		}
+		if a.SourceLFSHA256 != b.SourceLFSHA256 {
+			return a.SourceLFSHA256 < b.SourceLFSHA256
+		}
+		if cmp := compareLineRanges(a.VisibleLineRanges, b.VisibleLineRanges); cmp != 0 {
+			return cmp < 0
+		}
+		return compareLineRanges(a.RedactedLineRanges, b.RedactedLineRanges) < 0
 	})
 	dedupEvs := make([]types.FileEvidence, 0, len(evs))
 	for _, ev := range evs {
-		if len(dedupEvs) > 0 && dedupEvs[len(dedupEvs)-1] == ev {
+		if len(dedupEvs) > 0 && equalFileEvidence(dedupEvs[len(dedupEvs)-1], ev) {
 			continue
 		}
 		dedupEvs = append(dedupEvs, ev)
@@ -108,6 +174,26 @@ func ComputeEvidenceDigest(in EvidenceDigestInput) string {
 		writeLenStr(h, ev.Source)
 		writeLenStr(h, ev.ContentSHA256)
 		writeLenStr(h, ev.ContentLFSHA256)
+		if ev.SourceContentSHA256 != "" || ev.SourceLFSHA256 != "" {
+			writeLenStr(h, "src_sha:"+ev.SourceContentSHA256)
+			writeLenStr(h, "src_lf:"+ev.SourceLFSHA256)
+		}
+		if len(ev.VisibleLineRanges) > 0 {
+			writeLenStr(h, "vis")
+			writeIntLine(h, len(ev.VisibleLineRanges))
+			for _, r := range ev.VisibleLineRanges {
+				writeIntLine(h, r.StartLine)
+				writeIntLine(h, r.EndLine)
+			}
+		}
+		if len(ev.RedactedLineRanges) > 0 {
+			writeLenStr(h, "red")
+			writeIntLine(h, len(ev.RedactedLineRanges))
+			for _, r := range ev.RedactedLineRanges {
+				writeIntLine(h, r.StartLine)
+				writeIntLine(h, r.EndLine)
+			}
+		}
 	}
 
 	// Class 2: ExecutedCmds
@@ -663,6 +749,19 @@ func ExtractCitedWorkspacePathsWithFacts(checks []types.Stage1Check, facts PathF
 	return out
 }
 
+func strictRangesOverlap(startA, endA, startB, endB int) bool {
+	if startA <= 0 || startB <= 0 {
+		return false
+	}
+	if endA < startA {
+		endA = startA
+	}
+	if endB < startB {
+		endB = startB
+	}
+	return startA <= endB && startB <= endA
+}
+
 func evidenceMatchesParsedLoc(evs []types.FileEvidence, target parsedLoc) bool {
 	return evidenceMatchesParsedLocWithTolerance(evs, target, 5)
 }
@@ -671,6 +770,23 @@ func evidenceMatchesParsedLocWithTolerance(evs []types.FileEvidence, target pars
 	if target.isInline || target.file == "" {
 		return false
 	}
+	// Pass 1: Zero-tolerance denial against ANY RedactedLineRanges on the target file across
+	// all matching FileEvidence entries, even if an adjacent visible line lies +-1..5 lines away.
+	if !target.missingOnDisk && target.startLine > 0 {
+		for _, ev := range evs {
+			if ev.Path != target.file || ev.IsDeletion {
+				continue
+			}
+			for _, rr := range ev.RedactedLineRanges {
+				if strictRangesOverlap(rr.StartLine, rr.EndLine, target.startLine, target.endLine) {
+					return false
+				}
+			}
+		}
+	}
+
+	// Pass 2: Match against VisibleLineRanges when populated, refusing all-redacted records,
+	// while preserving legacy [StartLine, EndLine] matching when both range slices are empty.
 	for _, ev := range evs {
 		if ev.Path != target.file {
 			continue
@@ -682,6 +798,20 @@ func evidenceMatchesParsedLocWithTolerance(evs []types.FileEvidence, target pars
 			continue
 		}
 		if ev.IsDeletion {
+			continue
+		}
+		if len(ev.VisibleLineRanges) > 0 {
+			if target.startLine == 0 {
+				return true
+			}
+			for _, vr := range ev.VisibleLineRanges {
+				if vr.StartLine > 0 && rangesOverlap(vr.StartLine, vr.EndLine, target.startLine, target.endLine, tolerance) {
+					return true
+				}
+			}
+			continue
+		}
+		if len(ev.RedactedLineRanges) > 0 {
 			continue
 		}
 		if rangesOverlap(ev.StartLine, ev.EndLine, target.startLine, target.endLine, tolerance) {

@@ -27,6 +27,11 @@ type StartAuditRequest struct {
 	ReasoningEffort    string                    `json:"reasoning_effort,omitempty"`
 	MaxTurns           int                       `json:"max_turns,omitempty"`
 	WaitSeconds        *int                      `json:"wait_seconds,omitempty"`
+	Detail             string                    `json:"detail,omitempty"`
+	Roles              []string                  `json:"roles,omitempty"`
+	BaselineID         string                    `json:"baseline_id,omitempty"`
+	CostBudgetUSD      float64                   `json:"cost_budget_usd,omitempty"`
+	IdempotencyKey     string                    `json:"idempotency_key,omitempty"`
 }
 
 type ReverifyRequest struct {
@@ -42,6 +47,9 @@ type ReverifyRequest struct {
 	ReasoningEffort    string                    `json:"reasoning_effort,omitempty"`
 	MaxTurns           int                       `json:"max_turns,omitempty"`
 	WaitSeconds        *int                      `json:"wait_seconds,omitempty"`
+	Detail             string                    `json:"detail,omitempty"`
+	CostBudgetUSD      float64                   `json:"cost_budget_usd,omitempty"`
+	IdempotencyKey     string                    `json:"idempotency_key,omitempty"`
 }
 
 type StatusRequest struct {
@@ -51,11 +59,15 @@ type StatusRequest struct {
 }
 
 type CancelRequest struct {
-	AuditID string `json:"audit_id"`
+	AuditID        string `json:"audit_id"`
+	AttemptID      string `json:"attempt_id,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type ModelsRequest struct {
-	CallerFamily string `json:"caller_family,omitempty"`
+	CallerFamily     string `json:"caller_family,omitempty"`
+	IncludeProviders bool   `json:"include_providers,omitempty"`
+	IncludeProfiles  bool   `json:"include_profiles,omitempty"`
 }
 
 type CompactAuditSummary struct {
@@ -86,8 +98,9 @@ type AuditResponse struct {
 	AuditType        types.AuditType          `json:"audit_type"`
 	DeliveryMode     types.DeliveryMode       `json:"delivery_mode,omitempty"`
 	HostFamily       string                   `json:"host_family,omitempty"`
-	Reviewers        []string                 `json:"reviewers,omitempty"`
-	Round            int                      `json:"round"`
+	Reviewers        []string                  `json:"reviewers,omitempty"`
+	Roles            []string                  `json:"roles,omitempty"`
+	Round            int                       `json:"round"`
 	SubstantiveRound int                      `json:"substantive_round"`
 	TriageOnly       bool                     `json:"triage_only,omitempty"`
 	MaxRounds        int                      `json:"max_rounds"`
@@ -100,8 +113,10 @@ type AuditResponse struct {
 	SessionPath      string                   `json:"session_path,omitempty"`
 	HumanApproval    *ApprovalSummary         `json:"human_approval,omitempty"`
 	LatestTelemetry  *types.RoundTelemetry    `json:"latest_telemetry,omitempty"`
-	CumulativeUsage  *types.TokenUsage        `json:"cumulative_usage,omitempty"`
-	Warnings         []string                 `json:"warnings,omitempty"`
+	CumulativeUsage  *types.TokenUsage         `json:"cumulative_usage,omitempty"`
+	EstimatedCostUSD *float64                  `json:"estimated_cost_usd,omitempty"`
+	CostLedger       *types.CostLedgerSnapshot `json:"cost_ledger,omitempty"`
+	Warnings         []string                  `json:"warnings,omitempty"`
 	Error            string                   `json:"error,omitempty"`
 }
 
@@ -109,6 +124,7 @@ type ModelStatusInfo struct {
 	Alias              string `json:"alias"`
 	Family             string `json:"family"`
 	Engine             string `json:"engine"`
+	Provider           string `json:"provider,omitempty"`
 	Model              string `json:"model"`
 	APIFormat          string `json:"api_format"`
 	Eligible           bool   `json:"eligible"`
@@ -117,10 +133,11 @@ type ModelStatusInfo struct {
 }
 
 type ModelsResponse struct {
-	HostFamily      string              `json:"host_family"`
-	DefaultCount    int                 `json:"default_reviewer_count"`
-	DefaultReverify types.ReverifyScope `json:"default_reverify_scope"`
-	MagpieReachable bool                `json:"magpie_reachable"`
-	MagpieError     string              `json:"magpie_error,omitempty"`
-	Models          []ModelStatusInfo   `json:"models"`
+	HostFamily      string                     `json:"host_family"`
+	DefaultCount    int                        `json:"default_reviewer_count"`
+	DefaultReverify types.ReverifyScope        `json:"default_reverify_scope"`
+	MagpieReachable bool                       `json:"magpie_reachable"`
+	MagpieError     string                     `json:"magpie_error,omitempty"`
+	Models          []ModelStatusInfo          `json:"models"`
+	Providers       []types.ProviderStatusInfo `json:"providers,omitempty"`
 }

@@ -68,12 +68,14 @@ const (
 )
 
 type ModelConfig struct {
-	Alias           string `yaml:"alias" json:"alias"`
-	Family          string `yaml:"family" json:"family"`
-	Engine          string `yaml:"engine" json:"engine"`
-	Model           string `yaml:"model" json:"model"`
-	ReasoningEffort string `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
-	APIFormat       string `yaml:"api_format,omitempty" json:"api_format,omitempty"`
+	Alias           string        `yaml:"alias" json:"alias"`
+	Family          string        `yaml:"family" json:"family"`
+	Engine          string        `yaml:"engine" json:"engine"`
+	Provider        string        `yaml:"provider,omitempty" json:"provider,omitempty"`
+	Model           string        `yaml:"model" json:"model"`
+	ReasoningEffort string        `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
+	APIFormat       string        `yaml:"api_format,omitempty" json:"api_format,omitempty"`
+	Pricing         *ModelPricing `yaml:"pricing,omitempty" json:"pricing,omitempty"`
 }
 
 type VerifyCommand struct {
@@ -111,14 +113,23 @@ func (h *HostCommandOutput) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type LineRange struct {
+	StartLine int `json:"start_line"`
+	EndLine   int `json:"end_line"`
+}
+
 type FileEvidence struct {
-	Path            string `json:"path"`
-	StartLine       int    `json:"start_line,omitempty"`
-	EndLine         int    `json:"end_line,omitempty"`
-	IsDeletion      bool   `json:"is_deletion,omitempty"`
-	Source          string `json:"source"`                      // "read_file" | "git_diff"
-	ContentSHA256   string `json:"content_sha256,omitempty"`    // tool-time SHA-256 of delivered file bytes
-	ContentLFSHA256 string `json:"content_lf_sha256,omitempty"` // tool-time LF-normalized SHA-256 (for Windows autocrlf committed-blob check)
+	Path                string      `json:"path"`
+	StartLine           int         `json:"start_line,omitempty"`
+	EndLine             int         `json:"end_line,omitempty"`
+	IsDeletion          bool        `json:"is_deletion,omitempty"`
+	Source              string      `json:"source"`                           // "read_file" | "git_diff"
+	ContentSHA256       string      `json:"content_sha256,omitempty"`         // tool-time raw source SHA-256 (Plane 1)
+	ContentLFSHA256     string      `json:"content_lf_sha256,omitempty"`      // tool-time LF-normalized raw source SHA-256 (Plane 1)
+	SourceContentSHA256 string      `json:"source_content_sha256,omitempty"`  // explicit alias for server-only Plane 1 raw source SHA-256
+	SourceLFSHA256      string      `json:"source_lf_sha256,omitempty"`       // explicit alias for server-only Plane 1 raw LF SHA-256
+	VisibleLineRanges   []LineRange `json:"visible_line_ranges,omitempty"`    // post-redaction visible line ranges (Plane 2)
+	RedactedLineRanges  []LineRange `json:"redacted_line_ranges,omitempty"`   // lines masked by secret redaction; denied zero-tolerance in Gate Rule 1
 }
 
 type StagedEvidenceDigest struct {

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"crossverify/internal/engine"
-	"crossverify/internal/gate"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
@@ -95,14 +94,7 @@ func BenchmarkAuditLifecycle(b *testing.B) {
 				},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "N/A"},
 			}
-			return engine.RoundOutcome{
-				Eval: gate.EvalOutput{
-					Result:                   res,
-					ConsumesSubstantiveRound: true,
-					PolicyVersion:            gate.CurrentPolicyVersion,
-				},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 		},
 	})
 
@@ -227,7 +219,7 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
-			if req.SubstantiveRound == 1 {
+			if req.Round == 1 {
 				if idxStart := strings.Index(req.UserPrompt, "[MODE:BARRIER:"); idxStart >= 0 {
 					rest := req.UserPrompt[idxStart+len("[MODE:BARRIER:"):]
 					if idxEnd := strings.IndexByte(rest, ']'); idxEnd > 0 {
@@ -258,25 +250,19 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 					}
 				} else if strings.Contains(req.UserPrompt, "[MODE:FAIL]") {
 					res := &types.RoundResult{
-						Verdict: types.VerdictFail,
-						Summary: "round 1 fail",
+						Verdict:           types.VerdictFail,
+						Summary:           "round 1 fail",
+						DerivedInvariants: testPassInvariants(),
 						Findings: []types.Finding{
 							{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "inline:artifact"},
 						},
 					}
-					return engine.RoundOutcome{
-						Eval: gate.EvalOutput{
-							Result:                   res,
-							ConsumesSubstantiveRound: true,
-							PolicyVersion:            gate.CurrentPolicyVersion,
-						},
-						UsedModel: req.Target,
-					}, nil
+					return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 				}
 			}
 
 			var findings []types.Finding
-			if req.SubstantiveRound >= 2 {
+			if req.Round >= 2 {
 				findings = []types.Finding{
 					{ID: "F-001", Stage: 1, Severity: types.SeverityHigh, Status: types.StatusFixed, Location: "inline:artifact"},
 				}
@@ -293,14 +279,7 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "N/A"},
 				Findings:           findings,
 			}
-			return engine.RoundOutcome{
-				Eval: gate.EvalOutput{
-					Result:                   res,
-					ConsumesSubstantiveRound: true,
-					PolicyVersion:            gate.CurrentPolicyVersion,
-				},
-				UsedModel: req.Target,
-			}, nil
+			return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 		},
 	})
 

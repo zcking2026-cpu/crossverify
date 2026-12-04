@@ -80,6 +80,7 @@ type ProjectConfig struct {
 	VerifyCommands    map[string]types.VerifyCommand `yaml:"verify_commands,omitempty"`
 	TrustedRepoSHA256 string                         `yaml:"trusted_sha256,omitempty"`
 	DenyGlobs         []string                       `yaml:"deny_globs,omitempty"`
+	EgressPolicy      *EgressPolicy                  `yaml:"egress_policy,omitempty"`
 }
 
 type RepoConfig struct {
@@ -87,13 +88,30 @@ type RepoConfig struct {
 	DenyGlobs      []string                       `yaml:"deny_globs,omitempty"`
 }
 
-type Config struct {
+// RawConfig represents the exact on-disk YAML configuration with ${ENV_VAR}
+// placeholders preserved verbatim. Save accepts ONLY *RawConfig so resolved
+// runtime credentials can never be serialized back to disk (INV-9).
+type RawConfig struct {
 	Magpie     MagpieConfig              `yaml:"magpie"`
+	Providers  map[string]ProviderConfig `yaml:"providers,omitempty"`
 	Defaults   DefaultsConfig            `yaml:"defaults"`
 	PromptsDir string                    `yaml:"prompts_dir,omitempty"`
 	Models     []types.ModelConfig       `yaml:"models"`
 	Projects   map[string]ProjectConfig  `yaml:"projects,omitempty"`
 }
+
+// Config is the resolved in-memory runtime configuration (alias: RuntimeConfig).
+type Config struct {
+	Magpie     MagpieConfig              `yaml:"magpie"`
+	Providers  map[string]ProviderConfig `yaml:"providers,omitempty"`
+	Defaults   DefaultsConfig            `yaml:"defaults"`
+	PromptsDir string                    `yaml:"prompts_dir,omitempty"`
+	Models     []types.ModelConfig       `yaml:"models"`
+	Projects   map[string]ProjectConfig  `yaml:"projects,omitempty"`
+}
+
+// RuntimeConfig aliases the env-resolved Config used exclusively in memory.
+type RuntimeConfig = Config
 
 func DefaultConfigDir() string {
 	if runtime.GOOS == "windows" {
@@ -121,6 +139,15 @@ func DefaultConfig() *Config {
 			APIKey:                "magpie",
 			RequestTimeoutSeconds: 360,
 		},
+		Providers: map[string]ProviderConfig{
+			ProviderTypeMagpie: {
+				Type:                  ProviderTypeMagpie,
+				BaseURL:               "http://127.0.0.1:3425/v1",
+				APIKey:                "magpie",
+				APIFormat:             APIFormatOpenAIChat,
+				RequestTimeoutSeconds: 360,
+			},
+		},
 		Defaults: DefaultsConfig{
 			WaitSeconds:             25,
 			MaxRounds:               3,
@@ -146,18 +173,89 @@ func expandEnvString(s string) string {
 	})
 }
 
-func applyDefaults(cfg *Config) {
-	cfg.Magpie.BaseURL = strings.TrimRight(strings.TrimSpace(expandEnvString(cfg.Magpie.BaseURL)), "/")
+func applyDefaults(cfg *Config) []string {
+	var warnings []string
+
+	legacyBaseURLRaw := strings.TrimRight(strings.TrimSpace(expandEnvString(cfg.Magpie.BaseURL)), "/")
+	legacyAPIKeyRaw := strings.TrimSpace(expandEnvString(cfg.Magpie.APIKey))
+	legacyTimeout := cfg.Magpie.RequestTimeoutSeconds
+
+	cfg.Magpie.BaseURL = legacyBaseURLRaw
 	if cfg.Magpie.BaseURL == "" {
-		cfg.Magpie.BaseURL = "http://127.0.0.1:3425/v1"
+		cfg.Magpie.BaseURL = DefaultBaseURLForProvider(ProviderTypeMagpie)
 	}
-	cfg.Magpie.APIKey = strings.TrimSpace(expandEnvString(cfg.Magpie.APIKey))
+	cfg.Magpie.APIKey = legacyAPIKeyRaw
 	if cfg.Magpie.APIKey == "" {
 		cfg.Magpie.APIKey = "magpie"
 	}
 	if cfg.Magpie.RequestTimeoutSeconds <= 0 {
 		cfg.Magpie.RequestTimeoutSeconds = 360
 	}
+
+	if cfg.Providers == nil {
+		cfg.Providers = map[string]ProviderConfig{}
+	}
+	// Resolve every explicitly configured provider without mutating any RawConfig.
+	resolvedProviders := make(map[string]ProviderConfig, len(cfg.Providers)+1)
+	for name, p := range cfg.Providers {
+		rp := p
+		if rp.Type == "" {
+			if name == ProviderTypeMagpie {
+				rp.Type = ProviderTypeMagpie
+			} else {
+				rp.Type = strings.ToLower(strings.TrimSpace(name))
+			}
+		} else {
+			rp.Type = strings.ToLower(strings.TrimSpace(rp.Type))
+		}
+		rp.BaseURL = strings.TrimRight(strings.TrimSpace(expandEnvString(rp.BaseURL)), "/")
+		if rp.BaseURL == "" {
+			rp.BaseURL = DefaultBaseURLForProvider(rp.Type)
+		}
+		rp.APIKey = strings.TrimSpace(expandEnvString(rp.APIKey))
+		if rp.Type == ProviderTypeMagpie && rp.APIKey == "" {
+			rp.APIKey = cfg.Magpie.APIKey
+		}
+		rp.RoutingIdentity = strings.TrimSpace(expandEnvString(rp.RoutingIdentity))
+		if rp.APIFormat == "" {
+			rp.APIFormat = DefaultAPIFormatForProvider(rp.Type)
+		} else {
+			rp.APIFormat = strings.ToLower(strings.TrimSpace(rp.APIFormat))
+		}
+		if rp.RequestTimeoutSeconds <= 0 {
+			if rp.Type == ProviderTypeMagpie && legacyTimeout > 0 {
+				rp.RequestTimeoutSeconds = legacyTimeout
+			} else {
+				rp.RequestTimeoutSeconds = 360
+			}
+		}
+		resolvedProviders[name] = rp
+	}
+
+	// Legacy magpie: vs providers["magpie"] precedence (F-012):
+	// Explicit providers["magpie"] wins and emits a clear diagnostic warning if base_url conflicts.
+	if explicitMagpie, hasExplicit := resolvedProviders[ProviderTypeMagpie]; hasExplicit {
+		if legacyBaseURLRaw != "" && explicitMagpie.BaseURL != "" && !strings.EqualFold(legacyBaseURLRaw, explicitMagpie.BaseURL) {
+			warnings = append(warnings, fmt.Sprintf("both legacy magpie.base_url (%q) and providers.magpie.base_url (%q) are configured; using providers.magpie", legacyBaseURLRaw, explicitMagpie.BaseURL))
+		}
+		cfg.Magpie.BaseURL = explicitMagpie.BaseURL
+		if explicitMagpie.APIKey != "" {
+			cfg.Magpie.APIKey = explicitMagpie.APIKey
+		}
+		if explicitMagpie.RequestTimeoutSeconds > 0 {
+			cfg.Magpie.RequestTimeoutSeconds = explicitMagpie.RequestTimeoutSeconds
+		}
+	} else {
+		resolvedProviders[ProviderTypeMagpie] = ProviderConfig{
+			Type:                  ProviderTypeMagpie,
+			BaseURL:               cfg.Magpie.BaseURL,
+			APIKey:                cfg.Magpie.APIKey,
+			APIFormat:             APIFormatOpenAIChat,
+			RequestTimeoutSeconds: cfg.Magpie.RequestTimeoutSeconds,
+		}
+	}
+	cfg.Providers = resolvedProviders
+
 	if cfg.Defaults.WaitSeconds <= 0 {
 		cfg.Defaults.WaitSeconds = 25
 	}
@@ -200,11 +298,28 @@ func applyDefaults(cfg *Config) {
 		cfg.Defaults.ReverifyScope = types.ScopeFailingOnly
 	}
 	for i := range cfg.Models {
+		if cfg.Models[i].Provider == "" {
+			if cfg.Models[i].Engine == "" || cfg.Models[i].Engine == "magpie-api" || cfg.Models[i].Engine == ProviderTypeMagpie {
+				cfg.Models[i].Provider = ProviderTypeMagpie
+			} else {
+				cfg.Models[i].Provider = strings.TrimSpace(cfg.Models[i].Engine)
+			}
+		}
 		if cfg.Models[i].Engine == "" {
-			cfg.Models[i].Engine = "magpie-api"
+			if cfg.Models[i].Provider == ProviderTypeMagpie {
+				cfg.Models[i].Engine = "magpie-api"
+			} else {
+				cfg.Models[i].Engine = cfg.Models[i].Provider
+			}
 		}
 		if cfg.Models[i].APIFormat == "" {
-			cfg.Models[i].APIFormat = "openai_chat"
+			if p, ok := cfg.Providers[cfg.Models[i].Provider]; ok && p.APIFormat != "" {
+				cfg.Models[i].APIFormat = p.APIFormat
+			} else {
+				cfg.Models[i].APIFormat = APIFormatOpenAIChat
+			}
+		} else {
+			cfg.Models[i].APIFormat = strings.ToLower(strings.TrimSpace(cfg.Models[i].APIFormat))
 		}
 		if cfg.Models[i].Alias == "" {
 			cfg.Models[i].Alias = cfg.Models[i].Model
@@ -214,9 +329,11 @@ func applyDefaults(cfg *Config) {
 	if cfg.Projects == nil {
 		cfg.Projects = map[string]ProjectConfig{}
 	}
+	return warnings
 }
 
-func Load(path string) (*Config, error) {
+// LoadRaw reads the on-disk YAML config without expanding ${ENV_VAR} placeholders or mutating defaults.
+func LoadRaw(path string) (*RawConfig, error) {
 	if path == "" {
 		path = DefaultConfigPath()
 	}
@@ -224,15 +341,51 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	cfg := &Config{}
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	raw := &RawConfig{}
+	if err := yaml.Unmarshal(data, raw); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	if err := validateDefaults(cfg); err != nil {
-		return nil, fmt.Errorf("invalid config %s: %w", path, err)
+	return raw, nil
+}
+
+// Resolve validates and expands a RawConfig into a fresh in-memory RuntimeConfig (*Config),
+// never mutating the caller's RawConfig placeholders.
+func (raw *RawConfig) Resolve() (*Config, []string, error) {
+	cloned := cloneRawConfig(raw)
+	cfg := &Config{
+		Magpie:     cloned.Magpie,
+		Providers:  cloned.Providers,
+		Defaults:   cloned.Defaults,
+		PromptsDir: cloned.PromptsDir,
+		Models:     cloned.Models,
+		Projects:   cloned.Projects,
 	}
-	applyDefaults(cfg)
-	return cfg, nil
+	if err := validateDefaults(cfg); err != nil {
+		return nil, nil, err
+	}
+	warnings := applyDefaults(cfg)
+	return cfg, warnings, nil
+}
+
+// LoadWithWarnings reads, validates, and resolves the config file, returning diagnostic warnings.
+func LoadWithWarnings(path string) (*Config, []string, error) {
+	if path == "" {
+		path = DefaultConfigPath()
+	}
+	raw, err := LoadRaw(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg, warnings, err := raw.Resolve()
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid config %s: %w", path, err)
+	}
+	return cfg, warnings, nil
+}
+
+func Load(path string) (*Config, error) {
+	cfg, _, err := LoadWithWarnings(path)
+	return cfg, err
 }
 
 func validateDefaults(cfg *Config) error {
@@ -268,22 +421,47 @@ func validateDefaults(cfg *Config) error {
 	if d.ReverifyReasoningEffort, err = ValidateReasoningEffort(d.ReverifyReasoningEffort); err != nil {
 		return fmt.Errorf("defaults.reverify_reasoning_effort: %w", err)
 	}
+	for name, p := range cfg.Providers {
+		pType := strings.TrimSpace(p.Type)
+		if pType == "" && name == ProviderTypeMagpie {
+			pType = ProviderTypeMagpie
+		}
+		if _, err := ValidateProviderType(pType); err != nil {
+			return fmt.Errorf("providers.%s.type: %w", name, err)
+		}
+		if _, err := ValidateAPIFormat(p.APIFormat); err != nil {
+			return fmt.Errorf("providers.%s.api_format: %w", name, err)
+		}
+		if p.BillingOverheadMultiplier < 0 {
+			return fmt.Errorf("providers.%s.billing_overhead_multiplier must be >= 0", name)
+		}
+		if p.BillingMaxInputOverheadTokens < 0 {
+			return fmt.Errorf("providers.%s.billing_max_input_overhead_tokens must be >= 0", name)
+		}
+	}
 	for i := range cfg.Models {
 		// Preserve backward compatibility with existing configs that specify provider-specific
 		// baseline reasoning_effort values outside the v1.1 override enum (F-007).
 		cfg.Models[i].ReasoningEffort = strings.TrimSpace(cfg.Models[i].ReasoningEffort)
+		if _, err := ValidateAPIFormat(cfg.Models[i].APIFormat); err != nil {
+			return fmt.Errorf("models[%d] (%s).api_format: %w", i, cfg.Models[i].Alias, err)
+		}
 	}
 	return nil
 }
 
-func Save(path string, cfg *Config) error {
+// Save atomically persists ONLY a *RawConfig so resolved runtime secrets can never be written to disk.
+func Save(path string, raw *RawConfig) error {
+	if raw == nil {
+		return errors.New("raw config is nil")
+	}
 	if path == "" {
 		path = DefaultConfigPath()
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
-	data, err := yaml.Marshal(cfg)
+	data, err := yaml.Marshal(raw)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
@@ -399,30 +577,30 @@ func TrustWorkspaceCommands(cfgPath, workspacePath string) (string, []string, er
 	if err != nil {
 		return "", nil, err
 	}
-	// Load raw config WITHOUT env expansion or default mutation so ${VAR} placeholders stay intact.
-	cfg := &Config{}
-	if rawData, readErr := os.ReadFile(cfgPath); readErr == nil {
-		if err := yaml.Unmarshal(rawData, cfg); err != nil {
-			return "", nil, fmt.Errorf("parse config %s: %w", cfgPath, err)
+	// Load RawConfig WITHOUT env expansion or default mutation so ${VAR} placeholders stay intact.
+	rawCfg, loadErr := LoadRaw(cfgPath)
+	if loadErr != nil {
+		if errors.Is(loadErr, os.ErrNotExist) {
+			rawCfg = &RawConfig{}
+		} else {
+			return "", nil, loadErr
 		}
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return "", nil, fmt.Errorf("read config %s: %w", cfgPath, readErr)
 	}
-	if cfg.Projects == nil {
-		cfg.Projects = map[string]ProjectConfig{}
+	if rawCfg.Projects == nil {
+		rawCfg.Projects = map[string]ProjectConfig{}
 	}
 	// Remove any differently-cased alias key for the same normalized path.
-	for k := range cfg.Projects {
+	for k := range rawCfg.Projects {
 		if nk, e := NormalizeWorkspacePath(k); e == nil && (nk == normWS || (runtime.GOOS == "windows" && strings.EqualFold(nk, normWS))) && k != normWS {
-			existing := cfg.Projects[k]
-			delete(cfg.Projects, k)
-			cfg.Projects[normWS] = existing
+			existing := rawCfg.Projects[k]
+			delete(rawCfg.Projects, k)
+			rawCfg.Projects[normWS] = existing
 		}
 	}
-	entry := cfg.Projects[normWS]
+	entry := rawCfg.Projects[normWS]
 	entry.TrustedRepoSHA256 = sha
-	cfg.Projects[normWS] = entry
-	if err := Save(cfgPath, cfg); err != nil {
+	rawCfg.Projects[normWS] = entry
+	if err := Save(cfgPath, rawCfg); err != nil {
 		return "", nil, err
 	}
 	names := make([]string, 0, len(rc.VerifyCommands))
@@ -490,15 +668,31 @@ func ResolveTrustedCommands(cfg *Config, workspacePath string) (map[string]types
 	return out, warnings
 }
 
-// ResolveProjectDenyGlobs returns any extra sensitive-file deny globs configured globally for a workspace.
+// ResolveProjectDenyGlobs returns extra sensitive-file deny globs configured globally
+// for a workspace merged additively with any deny_globs declared in repo-local .crossverify.yaml.
+// Repo-local deny_globs can only restrict visibility further and never weaken built-in or global rules.
 func ResolveProjectDenyGlobs(cfg *Config, workspacePath string) []string {
 	normWS, err := NormalizeWorkspacePath(workspacePath)
 	if err != nil {
 		return nil
 	}
-	proj, ok := findProjectEntry(cfg, normWS)
-	if !ok {
-		return nil
+	seen := map[string]bool{}
+	var out []string
+	add := func(globs []string) {
+		for _, g := range globs {
+			g = strings.TrimSpace(g)
+			if g == "" || seen[g] {
+				continue
+			}
+			seen[g] = true
+			out = append(out, g)
+		}
 	}
-	return proj.DenyGlobs
+	if proj, ok := findProjectEntry(cfg, normWS); ok {
+		add(proj.DenyGlobs)
+	}
+	if rc, exists, rerr := loadRepoConfig(filepath.FromSlash(normWS)); rerr == nil && exists {
+		add(rc.DenyGlobs)
+	}
+	return out
 }
