@@ -114,9 +114,13 @@ type AuditResponse struct {
 	HumanApproval    *ApprovalSummary         `json:"human_approval,omitempty"`
 	LatestTelemetry  *types.RoundTelemetry    `json:"latest_telemetry,omitempty"`
 	CumulativeUsage  *types.TokenUsage         `json:"cumulative_usage,omitempty"`
-	EstimatedCostUSD *float64                  `json:"estimated_cost_usd,omitempty"`
-	CostLedger       *types.CostLedgerSnapshot `json:"cost_ledger,omitempty"`
-	Warnings         []string                  `json:"warnings,omitempty"`
+	EstimatedCostUSD   *float64                   `json:"estimated_cost_usd,omitempty"`
+	CostLedger         *types.CostLedgerSnapshot  `json:"cost_ledger,omitempty"`
+	CollaborationState types.CollaborationState   `json:"collaboration_state,omitempty"`
+	OpenThreads        int                        `json:"open_threads,omitempty"`
+	PendingDecisions   int                        `json:"pending_decisions,omitempty"`
+	OpenTasks          int                        `json:"open_tasks,omitempty"`
+	Warnings           []string                   `json:"warnings,omitempty"`
 	Error            string                   `json:"error,omitempty"`
 }
 

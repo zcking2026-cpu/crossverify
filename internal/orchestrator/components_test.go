@@ -40,6 +40,7 @@ func TestOrchestratorComponentFilesHaveZeroServiceDependencies(t *testing.T) {
 		"reviewer_selection.go",
 		"reverify.go",
 		"post_round.go",
+		"discuss.go",
 	}
 	for _, fname := range componentFiles {
 		f, err := parser.ParseFile(fset, fname, nil, 0)
@@ -213,9 +214,10 @@ func TestServiceNewWiresComponentsWithoutServiceCycle(t *testing.T) {
 	}
 
 	requiredConstructors := map[string]bool{
-		"newRecoveryCoordinator": false,
-		"newRoundDispatcher":     false,
-		"newRoundCoordinator":    false,
+		"newRecoveryCoordinator":   false,
+		"newRoundDispatcher":       false,
+		"newRoundCoordinator":      false,
+		"newDiscussionCoordinator": false,
 	}
 
 	ast.Inspect(newFunc.Body, func(n ast.Node) bool {

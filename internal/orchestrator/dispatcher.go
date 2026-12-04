@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"crossverify/internal/collab"
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
@@ -78,42 +80,46 @@ func newRoundDispatcher(
 	}
 }
 
-func (d *roundDispatcher) resolveReviewerEngine(target types.ModelConfig) (engine.ReviewerEngine, error) {
-	if d.engines == nil {
+func resolveReviewerEngine(cfg *config.Config, engines *engine.Registry, target types.ModelConfig) (engine.ReviewerEngine, error) {
+	if engines == nil {
 		return nil, errors.New("reviewer engine registry is nil")
 	}
 	engName := strings.TrimSpace(target.Engine)
 	if engName != "" {
-		if eng, err := d.engines.Get(engName); err == nil {
+		if eng, err := engines.Get(engName); err == nil {
 			return eng, nil
 		}
 	}
 	if provName := strings.TrimSpace(target.Provider); provName != "" {
-		if eng, err := d.engines.Get(provName); err == nil {
+		if eng, err := engines.Get(provName); err == nil {
 			return eng, nil
 		}
 	}
 	if engName != "native-cli" {
-		if eng, err := d.engines.Get("multi-provider"); err == nil {
+		if eng, err := engines.Get("multi-provider"); err == nil {
 			return eng, nil
 		}
-		if d.cfg != nil {
-			if provName, provCfg, err := d.cfg.ResolveModelProvider(target); err == nil {
-				if eng, err := d.engines.Get(provName); err == nil {
+		if cfg != nil {
+			if provName, provCfg, err := cfg.ResolveModelProvider(target); err == nil {
+				if eng, err := engines.Get(provName); err == nil {
 					return eng, nil
 				}
-				if eng, err := d.engines.Get(provCfg.Type); err == nil {
+				if eng, err := engines.Get(provCfg.Type); err == nil {
 					return eng, nil
 				}
 				if provCfg.Type == config.ProviderTypeMagpie {
-					if eng, err := d.engines.Get("magpie-api"); err == nil {
+					if eng, err := engines.Get("magpie-api"); err == nil {
 						return eng, nil
 					}
 				}
 			}
 		}
 	}
-	return d.engines.Get(engName)
+	return engines.Get(engName)
+}
+
+func (d *roundDispatcher) resolveReviewerEngine(target types.ModelConfig) (engine.ReviewerEngine, error) {
+	return resolveReviewerEngine(d.cfg, d.engines, target)
 }
 
 type roundMetaSnapshot struct {
@@ -214,6 +220,8 @@ func (d *roundDispatcher) LaunchRound(
 		snapCopy := collabState.CostLedger
 		priorCostSnap = &snapCopy
 	}
+	var collabExists atomic.Bool
+	collabExists.Store(collabState != nil)
 	costLedger := engine.NewCostLedger(meta.costBudgetUSD, priorCostSnap)
 	egressPolicy := config.ResolveProjectEgressPolicy(d.cfg, sb.Root())
 	nextRound := meta.totalRounds + 1
@@ -516,6 +524,8 @@ func (d *roundDispatcher) LaunchRound(
 						BoundAt:              time.Now().UTC(),
 					}); bindErr != nil {
 						out.Warnings = appendUniqueWarnings(out.Warnings, fmt.Sprintf("failed to persist recipient binding for %s: %v", item.alias, bindErr))
+					} else {
+						collabExists.Store(true)
 					}
 				}
 				results[idx] = modelExecResult{
@@ -541,6 +551,8 @@ func (d *roundDispatcher) LaunchRound(
 							break
 						}
 					}
+				} else {
+					collabExists.Store(true)
 				}
 			}
 		}
@@ -557,7 +569,8 @@ func (d *roundDispatcher) LaunchRound(
 		unlock := d.locks.Lock(meta.auditID)
 		defer unlock()
 
-		_, txErr := d.store.UpdateTx(meta.auditID, func(persisted *persistence.Session, tx *session.StoreTx) error {
+		var commitKind string
+		updatedSess, txErr := d.store.UpdateTx(meta.auditID, func(persisted *persistence.Session, tx *session.StoreTx) error {
 			if hasAttemptRecord(persisted, opts.attemptID) || persisted.ActiveAttempt == nil || persisted.ActiveAttempt.AttemptID != opts.attemptID {
 				if !backfillLateWorker(persisted, results, roundTel, opts.attemptID, now) {
 					return errTxNoChange
@@ -566,11 +579,20 @@ func (d *roundDispatcher) LaunchRound(
 			}
 			if preValCancelled || jobCtx.Err() == context.Canceled || tx.IsCancelRequested(opts.attemptID) {
 				commitCancelledRound(persisted, results, roundTel, opts, now)
+				commitKind = "cancelled"
 				return nil
 			}
 			commitCompletedRound(persisted, results, prep, synthFacts, roundTel, hostOutputs, inlineRev, commitInlineRev, authorResp, nextSubstantive, anyConsumesRound, opts, now)
+			if persisted.Status == types.JobFailed {
+				commitKind = "failed"
+			} else {
+				commitKind = "completed"
+			}
 			return nil
 		})
+		if txErr == nil && commitKind != "" && updatedSess != nil && d.collabStore != nil && collabLoadErr == nil {
+			d.syncCollabAfterRound(meta, results, updatedSess, collabExists.Load(), now)
+		}
 		if txErr != nil && !errors.Is(txErr, errTxNoChange) {
 			d.jobs.RecordSaveErr(job, meta.auditID, opts.attemptID, txErr)
 		} else {
@@ -897,4 +919,102 @@ func reconcileSkippedReviewers(persisted *persistence.Session, results []modelEx
 		}
 	}
 	return anyFlipped
+}
+
+func countOpenFindingsOnSession(sess *persistence.Session) int {
+	if sess == nil {
+		return 0
+	}
+	openCount := 0
+	if sess.LatestSingle != nil {
+		for _, f := range sess.LatestSingle.Findings {
+			if gate.IsUnresolvedFindingStatus(f.Status) {
+				openCount++
+			}
+		}
+		return openCount
+	}
+	if sess.LatestReport != nil {
+		for _, mr := range sess.LatestReport.PerModelResults {
+			if mr == nil {
+				continue
+			}
+			for _, f := range mr.Findings {
+				if gate.IsUnresolvedFindingStatus(f.Status) {
+					openCount++
+				}
+			}
+		}
+		return openCount
+	}
+	for _, alias := range sess.ReviewerOrder {
+		if st := sess.Reviewers[alias]; st != nil && st.LatestResult != nil {
+			for _, f := range st.LatestResult.Findings {
+				if gate.IsUnresolvedFindingStatus(f.Status) {
+					openCount++
+				}
+			}
+		}
+	}
+	return openCount
+}
+
+func (d *roundDispatcher) syncCollabAfterRound(
+	meta roundMetaSnapshot,
+	results []modelExecResult,
+	updatedSess *persistence.Session,
+	knownCollabExists bool,
+	now time.Time,
+) {
+	if d.collabStore == nil || updatedSess == nil {
+		return
+	}
+
+	var perModelResults map[string]*types.RoundResult
+	hasAnyFindings := false
+	if updatedSess.Status == types.JobCompleted {
+		perModelResults = make(map[string]*types.RoundResult, len(results))
+		for _, r := range results {
+			if r.err != nil {
+				continue
+			}
+			if st := updatedSess.Reviewers[r.alias]; st != nil && st.LatestResult != nil {
+				perModelResults[r.alias] = st.LatestResult
+				if len(st.LatestResult.Findings) > 0 {
+					hasAnyFindings = true
+				}
+			}
+		}
+	}
+
+	if !hasAnyFindings && !knownCollabExists {
+		if meta.totalRounds > 0 || meta.costBudgetUSD > 0 {
+			return
+		}
+		if _, err := d.collabStore.Load(meta.auditID); err != nil {
+			return
+		}
+	}
+
+	openFindingCount := countOpenFindingsOnSession(updatedSess)
+	round := updatedSess.TotalRounds
+	if round <= 0 {
+		round = 1
+	}
+
+	_, _ = d.collabStore.UpdateTx(meta.auditID, func(st *persistence.CollabState) error {
+		if len(perModelResults) > 0 && hasAnyFindings {
+			enr, _ := collab.IngestRoundFindings(
+				round,
+				meta.reviewerOrder,
+				perModelResults,
+				updatedSess.LatestReport,
+				st.Enrichments,
+				now,
+			)
+			st.Enrichments = enr
+		}
+		st.CollaborationState = collab.DeriveInitialState(updatedSess.Status, updatedSess.LatestVerdict, openFindingCount)
+		return nil
+	})
 }

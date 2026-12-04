@@ -13,6 +13,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
@@ -102,6 +103,7 @@ type Service struct {
 	recovery    *recoveryCoordinator
 	dispatcher  *roundDispatcher
 	coordinator *roundCoordinator
+	discuss     *discussionCoordinator
 }
 
 func New(cfg *config.Config, store *session.Store, engines *engine.Registry, promptBuilder *prompts.Builder) *Service {
@@ -147,6 +149,15 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		dispatcher,
 		seams.fireOnReverifyPrep,
 	)
+	discuss := newDiscussionCoordinator(
+		cfg,
+		store,
+		collabStore,
+		engines,
+		promptBuilder,
+		locks,
+		seams.getCancelWaitTimeout,
+	)
 	return &Service{
 		orchestratorTestSeams: seams,
 		cfg:                   cfg,
@@ -159,6 +170,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		recovery:              recovery,
 		dispatcher:            dispatcher,
 		coordinator:           coordinator,
+		discuss:               discuss,
 	}
 }
 
@@ -213,22 +225,33 @@ func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob
 	return s.GetStatus(ctx, auditID, 0, nil)
 }
 
-func (s *Service) attachCostProjection(auditID string, resp *transport.AuditResponse) {
+func (s *Service) attachCollabProjection(auditID string, resp *transport.AuditResponse, recoverInterrupted bool) error {
 	if s.collabStore == nil || resp == nil || strings.TrimSpace(auditID) == "" {
-		return
+		return nil
 	}
 	cs, err := s.collabStore.Load(auditID)
-	if err != nil || cs == nil {
-		return
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("load collaboration state %s: %w", auditID, err)
 	}
-	cl := cs.CostLedger
-	if cl.BudgetUSD > 0 || len(cl.Entries) > 0 || cl.SpentUSD > 0 || cl.ReservedUSD > 0 || cl.UncertainUSD > 0 || cl.BoundViolated {
-		snapCopy := cl
-		snapCopy.Entries = slices.Clone(cl.Entries)
-		resp.CostLedger = &snapCopy
-		cost := cl.SpentUSD
-		resp.EstimatedCostUSD = &cost
+	if cs != nil && cs.ActiveAttempt != nil && recoverInterrupted {
+		recovered, didRecover, rerr := s.collabStore.FinalizeInterruptedCollab(auditID, false)
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("recover interrupted collaboration %s: %w", auditID, rerr)
+			}
+		} else if didRecover && recovered != nil {
+			cs = recovered
+		}
 	}
+	applyCollabProjection(cs, resp)
+	return nil
+}
+
+func (s *Service) Discuss(ctx context.Context, req transport.DiscussRequest, onProgress engine.ProgressCallback) (*transport.DiscussResponse, error) {
+	return s.discuss.Discuss(ctx, req, onProgress)
 }
 
 func (s *Service) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
@@ -257,7 +280,9 @@ func (s *Service) Reverify(ctx context.Context, req transport.ReverifyRequest, o
 		return nil, err
 	}
 	if cancelledResp != nil {
-		s.attachCostProjection(auditID, cancelledResp)
+		if perr := s.attachCollabProjection(auditID, cancelledResp, false); perr != nil {
+			return nil, perr
+		}
 		return applyDetailMode(cancelledResp, detailMode), nil
 	}
 	resp, err := s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
@@ -302,7 +327,9 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 
 	resp := buildAuditResponse(sess)
 	resp.SessionPath = s.store.SessionPath(auditID)
-	s.attachCostProjection(auditID, resp)
+	if err := s.attachCollabProjection(auditID, resp, !running); err != nil {
+		return nil, err
+	}
 	if running && job != nil {
 		snap := job.snapshotProgress()
 		resp.Status = types.JobRunning
@@ -338,7 +365,57 @@ func (s *Service) CancelWithRequest(req transport.CancelRequest) (*transport.Aud
 	if err != nil {
 		return nil, err
 	}
-	s.attachCostProjection(req.AuditID, resp)
+	auditID := strings.TrimSpace(req.AuditID)
+	if s.collabStore != nil && auditID != "" {
+		cs, loadErr := s.collabStore.Load(auditID)
+		if loadErr != nil {
+			if !errors.Is(loadErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("load collaboration state %s: %w", auditID, loadErr)
+			}
+		} else if cs != nil {
+			reqAttempt := strings.TrimSpace(req.AttemptID)
+			if cs.ActiveAttempt != nil && (reqAttempt == "" || reqAttempt == cs.ActiveAttempt.AttemptID) {
+				targetCollabAttempt := cs.ActiveAttempt.AttemptID
+				skipCollabCancel := false
+				if reqAttempt == "" && strings.TrimSpace(req.IdempotencyKey) != "" {
+					if sess, lerr := s.store.Load(auditID); lerr == nil && sess != nil {
+						if rec, ok := sess.CancelReceipts[strings.TrimSpace(req.IdempotencyKey)]; ok && rec.AttemptID != "" && rec.AttemptID != targetCollabAttempt {
+							skipCollabCancel = true
+						}
+					}
+				}
+				if !skipCollabCancel {
+					if s.discuss != nil {
+						s.discuss.CancelActiveAttempt(auditID, targetCollabAttempt)
+					}
+					released, rerr := s.collabStore.ReleaseCollabAttempt(auditID, targetCollabAttempt, "cancelled", "cancelled by user", func(st *persistence.CollabState) error {
+						st.CollaborationState = types.CollabCancelled
+						return nil
+					})
+					if rerr == nil && released != nil {
+						cs = released
+					} else if errors.Is(rerr, session.ErrCollabAttemptMismatch) {
+						if reloaded, lerr := s.collabStore.Load(auditID); lerr == nil && reloaded != nil {
+							cs = reloaded
+						}
+					} else if rerr != nil {
+						return nil, fmt.Errorf("cancel active collaboration attempt %s: %w", targetCollabAttempt, rerr)
+					}
+				}
+			} else if cs.ActiveAttempt == nil && resp.Status == types.JobCancelled && (cs.CollaborationState == "" || cs.CollaborationState == types.CollabReviewRunning) {
+				if updated, uerr := s.collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+					if st.ActiveAttempt != nil {
+						return nil
+					}
+					st.CollaborationState = types.CollabCancelled
+					return nil
+				}); uerr == nil && updated != nil {
+					cs = updated
+				}
+			}
+			applyCollabProjection(cs, resp)
+		}
+	}
 	return resp, nil
 }
 

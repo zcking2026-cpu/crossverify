@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -137,13 +138,46 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 		t.Fatalf("initialize error: %+v", initResp)
 	}
 
-	// 2. tools/list -> 5 tools
+	// 2. tools/list -> preserves original 5 core tools in exact prefix order + registers verify_discuss
 	send(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	listResp := recv()
 	resMap := listResp["result"].(map[string]any)
 	tools := resMap["tools"].([]any)
-	if len(tools) != 5 {
-		t.Fatalf("expected 5 tools, got %d: %+v", len(tools), tools)
+	wantPrefix := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models"}
+	gotNames := make([]string, 0, len(tools))
+	byToolName := map[string]map[string]any{}
+	for _, rawT := range tools {
+		tm, ok := rawT.(map[string]any)
+		if !ok {
+			t.Fatalf("tool entry not object: %T", rawT)
+		}
+		name, _ := tm["name"].(string)
+		gotNames = append(gotNames, name)
+		byToolName[name] = tm
+	}
+	if len(gotNames) < len(wantPrefix)+1 || !slices.Equal(gotNames[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("tools/list prefix = %v, want prefix %v followed by additive tools", gotNames, wantPrefix)
+	}
+	if gotNames[len(wantPrefix)] != "verify_discuss" {
+		t.Fatalf("expected 6th tool verify_discuss after core prefix, got %v", gotNames)
+	}
+	if len(gotNames) != len(byToolName) {
+		t.Fatalf("tools/list contains duplicate tool names: %v", gotNames)
+	}
+	wantRequired := map[string][]string{
+		"verify_start":    {"workspace_path", "objective"},
+		"verify_status":   {"audit_id"},
+		"verify_reverify": {"audit_id"},
+		"verify_cancel":   {"audit_id"},
+		"verify_models":   nil,
+		"verify_discuss":  {"action", "audit_id"},
+	}
+	for name, wantReq := range wantRequired {
+		schema, _ := byToolName[name]["inputSchema"].(map[string]any)
+		gotReq := toStringSlice(t, schema["required"], name+".required")
+		if !slices.Equal(gotReq, wantReq) {
+			t.Fatalf("%s.required = %v, want %v", name, gotReq, wantReq)
+		}
 	}
 
 	// 3. verify_models detects host_family="google" from captured clientInfo

@@ -330,20 +330,57 @@ func TestE2ECompiledBinaryMCPStdioSmoke(t *testing.T) {
 		t.Fatalf("unexpected initialize response from binary: %+v", byID[1])
 	}
 
-	// 2. tools/list has all 5 tools
+	// 2. tools/list preserves the original 5 core tools in exact prefix order and registers verify_discuss.
 	listRes, _ := byID[2]["result"].(map[string]any)
 	rawTools, _ := listRes["tools"].([]any)
 	var toolNames []string
+	byToolName := map[string]map[string]any{}
 	for _, rt := range rawTools {
 		if tm, ok := rt.(map[string]any); ok {
 			if name, ok := tm["name"].(string); ok {
 				toolNames = append(toolNames, name)
+				byToolName[name] = tm
 			}
 		}
 	}
-	wantTools := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models"}
-	if !slices.Equal(toolNames, wantTools) {
-		t.Fatalf("binary tools/list = %v, want %v", toolNames, wantTools)
+	wantCorePrefix := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models"}
+	if len(toolNames) < len(wantCorePrefix)+1 || !slices.Equal(toolNames[:len(wantCorePrefix)], wantCorePrefix) {
+		t.Fatalf("binary tools/list prefix = %v, want prefix %v followed by additive tools", toolNames, wantCorePrefix)
+	}
+	if toolNames[len(wantCorePrefix)] != "verify_discuss" {
+		t.Fatalf("binary tools/list[5] = %q, want verify_discuss (all=%v)", toolNames[len(wantCorePrefix)], toolNames)
+	}
+	if len(toolNames) != len(byToolName) {
+		t.Fatalf("binary tools/list contains duplicate tool names: %v", toolNames)
+	}
+	wantRequired := map[string][]string{
+		"verify_start":    {"workspace_path", "objective"},
+		"verify_status":   {"audit_id"},
+		"verify_reverify": {"audit_id"},
+		"verify_cancel":   {"audit_id"},
+		"verify_models":   nil,
+		"verify_discuss":  {"action", "audit_id"},
+	}
+	for name, wantReq := range wantRequired {
+		schema, _ := byToolName[name]["inputSchema"].(map[string]any)
+		if schema == nil || schema["type"] != "object" {
+			t.Fatalf("binary tools/list %s missing object inputSchema: %+v", name, byToolName[name])
+		}
+		var gotReq []string
+		if rawReq, ok := schema["required"].([]any); ok {
+			for _, item := range rawReq {
+				s, ok := item.(string)
+				if !ok {
+					t.Fatalf("binary tools/list %s.required non-string item %T", name, item)
+				}
+				gotReq = append(gotReq, s)
+			}
+		} else if schema["required"] != nil {
+			t.Fatalf("binary tools/list %s.required unexpected type %T", name, schema["required"])
+		}
+		if !slices.Equal(gotReq, wantReq) {
+			t.Fatalf("binary tools/list %s.required = %v, want %v", name, gotReq, wantReq)
+		}
 	}
 
 	// 3. verify_models

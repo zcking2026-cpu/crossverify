@@ -21,15 +21,27 @@ const (
 	CollabAppliedOpTTL = 7 * 24 * time.Hour
 )
 
-// ErrRevisionMismatch is returned by CollabStore.UpdateTxCAS when the persisted
-// revision differs from expectedRevision.
-var ErrRevisionMismatch = errors.New("collab state revision mismatch")
+var (
+	// ErrRevisionMismatch is returned by CollabStore.UpdateTxCAS when the persisted
+	// revision differs from expectedRevision.
+	ErrRevisionMismatch = errors.New("collab state revision mismatch")
+	// ErrCollabAttemptActive is returned by ClaimCollabAttempt when another live
+	// collaboration attempt currently owns the audit's collaboration slot.
+	ErrCollabAttemptActive = errors.New("collaboration attempt is already running")
+	// ErrCollabAttemptMismatch is returned by ReleaseCollabAttempt when no active
+	// attempt exists or the active attempt_id does not match the caller's attempt_id (INV-7).
+	ErrCollabAttemptMismatch = errors.New("collaboration attempt ownership mismatch")
+
+	errCollabTxNoOp = errors.New("collab transaction no-op")
+)
 
 // CollabStore manages durable per-audit sidecar state under <sessionsDir>/collab/.
 type CollabStore struct {
-	dir   string
-	locks *KeyedMutex
-	now   func() time.Time
+	dir        string
+	locks      *KeyedMutex
+	now        func() time.Time
+	pidAlive   func(int) bool
+	currentPID func() int
 }
 
 // NewCollabStore creates a CollabStore rooted at <sessionsDir>/collab.
@@ -38,9 +50,11 @@ func NewCollabStore(sessionsDir string) *CollabStore {
 		sessionsDir = DefaultSessionsDir()
 	}
 	return &CollabStore{
-		dir:   filepath.Join(sessionsDir, "collab"),
-		locks: NewKeyedMutex(),
-		now:   func() time.Time { return time.Now().UTC() },
+		dir:        filepath.Join(sessionsDir, "collab"),
+		locks:      NewKeyedMutex(),
+		now:        func() time.Time { return time.Now().UTC() },
+		pidAlive:   isProcessAlive,
+		currentPID: os.Getpid,
 	}
 }
 
@@ -49,6 +63,20 @@ func (c *CollabStore) nowUTC() time.Time {
 		return c.now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (c *CollabStore) isAlive(pid int) bool {
+	if c != nil && c.pidAlive != nil {
+		return c.pidAlive(pid)
+	}
+	return isProcessAlive(pid)
+}
+
+func (c *CollabStore) getPID() int {
+	if c != nil && c.currentPID != nil {
+		return c.currentPID()
+	}
+	return os.Getpid()
 }
 
 // ActiveLockCount returns the number of currently active in-process lock entries.
@@ -117,11 +145,79 @@ func cloneCostLedgerSnapshot(src types.CostLedgerSnapshot) types.CostLedgerSnaps
 	return dst
 }
 
+func cloneFindingEnrichment(src types.FindingEnrichment) types.FindingEnrichment {
+	dst := src
+	dst.EvidenceRefs = cloneStringSlice(src.EvidenceRefs)
+	dst.AffectedFiles = cloneStringSlice(src.AffectedFiles)
+	dst.ReproductionSteps = cloneStringSlice(src.ReproductionSteps)
+	return dst
+}
+
+func cloneEvidenceReference(src types.EvidenceReference) types.EvidenceReference {
+	dst := src
+	dst.FindingIDs = cloneStringSlice(src.FindingIDs)
+	dst.Command = cloneStringSlice(src.Command)
+	if src.ExitCode != nil {
+		code := *src.ExitCode
+		dst.ExitCode = &code
+	}
+	return dst
+}
+
+func cloneDiscussionMessage(src types.DiscussionMessage) types.DiscussionMessage {
+	dst := src
+	dst.EvidenceRefs = cloneStringSlice(src.EvidenceRefs)
+	dst.ProposalIDs = cloneStringSlice(src.ProposalIDs)
+	return dst
+}
+
+func cloneThreadSummary(src *types.ThreadSummary) *types.ThreadSummary {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.CompetingProposals = cloneStringSlice(src.CompetingProposals)
+	dst.KeyCounterarguments = cloneStringSlice(src.KeyCounterarguments)
+	dst.VerifiedEvidenceRefs = cloneStringSlice(src.VerifiedEvidenceRefs)
+	dst.UnresolvedQuestions = cloneStringSlice(src.UnresolvedQuestions)
+	return &dst
+}
+
+func cloneDiscussionThread(src types.DiscussionThread) types.DiscussionThread {
+	dst := src
+	dst.FindingIDs = cloneStringSlice(src.FindingIDs)
+	dst.Participants = cloneStringSlice(src.Participants)
+	if src.Messages != nil {
+		dst.Messages = make([]types.DiscussionMessage, len(src.Messages))
+		for i, msg := range src.Messages {
+			dst.Messages[i] = cloneDiscussionMessage(msg)
+		}
+	}
+	dst.Summary = cloneThreadSummary(src.Summary)
+	return dst
+}
+
+func cloneTechnicalProposal(src types.TechnicalProposal) types.TechnicalProposal {
+	dst := src
+	dst.AffectedFiles = cloneStringSlice(src.AffectedFiles)
+	dst.EvidenceRefs = cloneStringSlice(src.EvidenceRefs)
+	return dst
+}
+
 func cloneCollabState(src *persistence.CollabState) *persistence.CollabState {
 	if src == nil {
 		return nil
 	}
 	dst := *src
+	dst.PendingDecisionThreadIDs = cloneStringSlice(src.PendingDecisionThreadIDs)
+	if src.ActiveAttempt != nil {
+		att := *src.ActiveAttempt
+		dst.ActiveAttempt = &att
+	}
+	if src.AttemptLog != nil {
+		dst.AttemptLog = make([]types.CollabAttemptRecord, len(src.AttemptLog))
+		copy(dst.AttemptLog, src.AttemptLog)
+	}
 	dst.CostLedger = cloneCostLedgerSnapshot(src.CostLedger)
 	if src.RecipientBindings != nil {
 		dst.RecipientBindings = make(map[string]types.TranscriptRecipientBinding, len(src.RecipientBindings))
@@ -133,6 +229,30 @@ func cloneCollabState(src *persistence.CollabState) *persistence.CollabState {
 		dst.AppliedOpIDs = make(map[string]types.OpReceipt, len(src.AppliedOpIDs))
 		for k, v := range src.AppliedOpIDs {
 			dst.AppliedOpIDs[k] = v
+		}
+	}
+	if src.Enrichments != nil {
+		dst.Enrichments = make(map[string]types.FindingEnrichment, len(src.Enrichments))
+		for k, v := range src.Enrichments {
+			dst.Enrichments[k] = cloneFindingEnrichment(v)
+		}
+	}
+	if src.Evidence != nil {
+		dst.Evidence = make([]types.EvidenceReference, len(src.Evidence))
+		for i, ev := range src.Evidence {
+			dst.Evidence[i] = cloneEvidenceReference(ev)
+		}
+	}
+	if src.Threads != nil {
+		dst.Threads = make([]types.DiscussionThread, len(src.Threads))
+		for i, th := range src.Threads {
+			dst.Threads[i] = cloneDiscussionThread(th)
+		}
+	}
+	if src.Proposals != nil {
+		dst.Proposals = make([]types.TechnicalProposal, len(src.Proposals))
+		for i, prop := range src.Proposals {
+			dst.Proposals[i] = cloneTechnicalProposal(prop)
 		}
 	}
 	return &dst
@@ -232,33 +352,72 @@ func (c *CollabStore) Load(auditID string) (*persistence.CollabState, error) {
 	return decodeCollabState(raw, auditID)
 }
 
-func (c *CollabStore) updateTx(auditID string, checkCAS bool, expectedRevision uint64, fn func(*persistence.CollabState) error) (*persistence.CollabState, error) {
+type updateTxOptions struct {
+	checkCAS         bool
+	expectedRevision uint64
+	requireExisting  bool
+}
+
+func (c *CollabStore) updateTxWithOptions(
+	auditID string,
+	opts updateTxOptions,
+	fn func(*persistence.CollabState) error,
+) (*persistence.CollabState, bool, error) {
 	if c == nil || c.locks == nil {
-		return nil, errors.New("collab store is not initialized")
+		return nil, false, errors.New("collab store is not initialized")
 	}
 	if fn == nil {
-		return nil, errors.New("collab update callback is nil")
+		return nil, false, errors.New("collab update callback is nil")
 	}
 	target, err := c.Path(auditID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+
+	if opts.requireExisting {
+		if fi, serr := os.Lstat(c.dir); serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				return nil, false, os.ErrNotExist
+			}
+			return nil, false, serr
+		} else if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, false, fmt.Errorf("refusing symlink collab directory %s", c.dir)
+		} else if !fi.IsDir() {
+			return nil, false, fmt.Errorf("collab path %s is not a directory", c.dir)
+		}
+		if err := lstatNoSymlink(target, "collab"); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, false, os.ErrNotExist
+			}
+			return nil, false, err
+		}
+	}
+
 	unlock := c.locks.Lock(auditID)
 	defer unlock()
 
 	if err := checkNoSymlinkDir(c.dir, "collab"); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if err := lstatNoSymlink(target, "collab"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if err := os.MkdirAll(c.dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create collab dir %s: %w", c.dir, err)
+	if opts.requireExisting {
+		if err := lstatNoSymlink(target, "collab"); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, false, os.ErrNotExist
+			}
+			return nil, false, err
+		}
+	} else {
+		if err := lstatNoSymlink(target, "collab"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, false, err
+		}
+		if err := os.MkdirAll(c.dir, 0o700); err != nil {
+			return nil, false, fmt.Errorf("create collab dir %s: %w", c.dir, err)
+		}
 	}
 
 	fl, err := acquireFileLock(c.lockPath(auditID))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() {
 		_ = fl.Unlock()
@@ -268,7 +427,10 @@ func (c *CollabStore) updateTx(auditID string, checkCAS bool, expectedRevision u
 	raw, err := readFileNoSymlink(target, "collab")
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+			return nil, false, err
+		}
+		if opts.requireExisting {
+			return nil, false, os.ErrNotExist
 		}
 		base = &persistence.CollabState{
 			CollabSchemaVersion: persistence.CurrentCollabSchemaVersion,
@@ -278,24 +440,27 @@ func (c *CollabStore) updateTx(auditID string, checkCAS bool, expectedRevision u
 	} else {
 		base, err = decodeCollabState(raw, auditID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
-	if checkCAS && base.Revision != expectedRevision {
-		return nil, fmt.Errorf("%w: audit %s has revision %d, expected %d",
-			ErrRevisionMismatch, auditID, base.Revision, expectedRevision)
+	if opts.checkCAS && base.Revision != opts.expectedRevision {
+		return nil, false, fmt.Errorf("%w: audit %s has revision %d, expected %d",
+			ErrRevisionMismatch, auditID, base.Revision, opts.expectedRevision)
 	}
 
 	work := cloneCollabState(base)
 	if err := fn(work); err != nil {
-		return nil, err
+		if errors.Is(err, errCollabTxNoOp) {
+			return cloneCollabState(base), false, nil
+		}
+		return nil, false, err
 	}
 	if work.AuditID != auditID {
-		return nil, fmt.Errorf("collab state audit_id mismatch: got %q, want %q", work.AuditID, auditID)
+		return nil, false, fmt.Errorf("collab state audit_id mismatch: got %q, want %q", work.AuditID, auditID)
 	}
 	if work.CollabSchemaVersion != persistence.CurrentCollabSchemaVersion {
-		return nil, fmt.Errorf("unsupported collab_schema_version %d (current=%d)",
+		return nil, false, fmt.Errorf("unsupported collab_schema_version %d (current=%d)",
 			work.CollabSchemaVersion, persistence.CurrentCollabSchemaVersion)
 	}
 
@@ -309,25 +474,212 @@ func (c *CollabStore) updateTx(auditID string, checkCAS bool, expectedRevision u
 
 	data, err := json.MarshalIndent(work, "", "  ")
 	if err != nil {
-		return nil, fmt.Errorf("marshal collab state %s: %w", auditID, err)
+		return nil, false, fmt.Errorf("marshal collab state %s: %w", auditID, err)
 	}
 	if err := writeAtomicFile(target, data); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return cloneCollabState(work), nil
+	return cloneCollabState(work), true, nil
 }
 
 // UpdateTx atomically loads (or initializes) CollabState for auditID under lock,
 // passes a deep clone to fn, increments Revision monotonically, evicts stale/excess
 // AppliedOpIDs, updates UpdatedAt, and publishes atomically.
 func (c *CollabStore) UpdateTx(auditID string, fn func(*persistence.CollabState) error) (*persistence.CollabState, error) {
-	return c.updateTx(auditID, false, 0, fn)
+	st, _, err := c.updateTxWithOptions(auditID, updateTxOptions{}, fn)
+	return st, err
 }
 
 // UpdateTxCAS performs UpdateTx only when the persisted revision equals expectedRevision,
 // failing closed with ErrRevisionMismatch for stale writers without invoking fn.
 func (c *CollabStore) UpdateTxCAS(auditID string, expectedRevision uint64, fn func(*persistence.CollabState) error) (*persistence.CollabState, error) {
-	return c.updateTx(auditID, true, expectedRevision, fn)
+	st, _, err := c.updateTxWithOptions(auditID, updateTxOptions{
+		checkCAS:         true,
+		expectedRevision: expectedRevision,
+	}, fn)
+	return st, err
+}
+
+func appendInterruptedAttempt(st *persistence.CollabState, now time.Time) {
+	att := st.ActiveAttempt
+	if att == nil {
+		return
+	}
+	st.AttemptLog = append(st.AttemptLog, types.CollabAttemptRecord{
+		AttemptID:   att.AttemptID,
+		Kind:        att.Kind,
+		ThreadID:    att.ThreadID,
+		TaskID:      att.TaskID,
+		Status:      "interrupted",
+		Error:       "collaboration attempt interrupted: owner process exited unexpectedly",
+		StartedAt:   att.StartedAt,
+		CompletedAt: now,
+	})
+	if att.Kind == types.CollabAttemptDiscuss && att.ThreadID != "" {
+		for i := range st.Threads {
+			if st.Threads[i].ID == att.ThreadID {
+				th := &st.Threads[i]
+				th.Messages = append(th.Messages, types.DiscussionMessage{
+					ID:          "msg_int_" + att.AttemptID,
+					ThreadID:    att.ThreadID,
+					Sequence:    len(th.Messages) + 1,
+					Round:       th.CurrentRound,
+					Author:      "system",
+					AuthorType:  "system",
+					Stance:      types.StanceSummarize,
+					Content:     "previous debate turn interrupted before completion; prior history preserved",
+					Interrupted: true,
+					CreatedAt:   now,
+				})
+				th.UpdatedAt = now
+				break
+			}
+		}
+	}
+	st.ActiveAttempt = nil
+}
+
+// FinalizeInterruptedCollab recovers an orphaned in-flight collaboration attempt independently
+// of core Session.Status (F-005, INV-7). If collab/<auditID>.json does not exist, it returns
+// (nil, false, os.ErrNotExist) without creating any file or lock. If no active attempt exists
+// or its OwnerPID is still alive (and force is false), it returns (state, false, nil) without
+// bumping Revision or rewriting disk.
+func (c *CollabStore) FinalizeInterruptedCollab(auditID string, force bool) (*persistence.CollabState, bool, error) {
+	return c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
+		if st.ActiveAttempt == nil {
+			return errCollabTxNoOp
+		}
+		if !force && st.ActiveAttempt.OwnerPID > 0 && c.isAlive(st.ActiveAttempt.OwnerPID) {
+			return errCollabTxNoOp
+		}
+		now := c.nowUTC()
+		appendInterruptedAttempt(st, now)
+		st.CollaborationState = types.CollabFailed
+		return nil
+	})
+}
+
+// ClaimCollabAttempt atomically claims the per-audit collaboration execution slot with a fresh
+// attempt_id. If a live owner already holds ActiveAttempt, it fails with ErrCollabAttemptActive.
+// If the prior owner's PID is dead (or <= 0), it finalizes the interrupted attempt inline before
+// claiming the new attempt in the same atomic publish.
+func (c *CollabStore) ClaimCollabAttempt(
+	auditID string,
+	kind types.CollabAttemptKind,
+	threadID, taskID string,
+	activeState types.CollaborationState,
+) (*persistence.CollabState, string, error) {
+	if c == nil || c.locks == nil {
+		return nil, "", errors.New("collab store is not initialized")
+	}
+	if _, err := c.Path(auditID); err != nil {
+		return nil, "", err
+	}
+	kind = types.CollabAttemptKind(strings.TrimSpace(string(kind)))
+	if kind == "" {
+		return nil, "", errors.New("collaboration attempt kind is required")
+	}
+	if activeState != "" && !activeState.IsValid() {
+		return nil, "", fmt.Errorf("invalid collaboration state %q", activeState)
+	}
+	threadID = strings.TrimSpace(threadID)
+	taskID = strings.TrimSpace(taskID)
+
+	attemptID, err := NewAttemptID()
+	if err != nil {
+		return nil, "", err
+	}
+	updated, err := c.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		now := c.nowUTC()
+		if st.ActiveAttempt != nil {
+			if st.ActiveAttempt.OwnerPID > 0 && c.isAlive(st.ActiveAttempt.OwnerPID) {
+				return fmt.Errorf("%w: audit %s attempt %s (kind=%s, pid=%d)",
+					ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind, st.ActiveAttempt.OwnerPID)
+			}
+			appendInterruptedAttempt(st, now)
+		}
+		st.ActiveAttempt = &types.CollabActiveAttempt{
+			AttemptID: attemptID,
+			OwnerPID:  c.getPID(),
+			Kind:      kind,
+			ThreadID:  threadID,
+			TaskID:    taskID,
+			StartedAt: now,
+		}
+		if activeState != "" {
+			st.CollaborationState = activeState
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return updated, attemptID, nil
+}
+
+// ReleaseCollabAttempt atomically verifies attemptID ownership (INV-7), records the terminal
+// CollabAttemptRecord, clears ActiveAttempt, and invokes optional mutate(st) within the exact
+// same atomic publish. If ActiveAttempt is nil or owned by a different attemptID, it fails
+// closed with ErrCollabAttemptMismatch without invoking mutate.
+func (c *CollabStore) ReleaseCollabAttempt(
+	auditID, attemptID, status, errMsg string,
+	mutate func(*persistence.CollabState) error,
+) (*persistence.CollabState, error) {
+	if c == nil || c.locks == nil {
+		return nil, errors.New("collab store is not initialized")
+	}
+	if _, err := c.Path(auditID); err != nil {
+		return nil, err
+	}
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return nil, fmt.Errorf("%w: attempt_id is required", ErrCollabAttemptMismatch)
+	}
+	status = strings.TrimSpace(status)
+	switch status {
+	case "completed", "failed", "cancelled", "interrupted":
+	default:
+		return nil, fmt.Errorf("invalid collab attempt status %q", status)
+	}
+
+	var mutateCalled bool
+	updated, _, err := c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
+		if st.ActiveAttempt == nil {
+			return fmt.Errorf("%w: audit %s has no active attempt (expected %s)",
+				ErrCollabAttemptMismatch, auditID, attemptID)
+		}
+		if st.ActiveAttempt.AttemptID != attemptID {
+			return fmt.Errorf("%w: audit %s active attempt is %s, not %s",
+				ErrCollabAttemptMismatch, auditID, st.ActiveAttempt.AttemptID, attemptID)
+		}
+		now := c.nowUTC()
+		att := *st.ActiveAttempt
+		st.AttemptLog = append(st.AttemptLog, types.CollabAttemptRecord{
+			AttemptID:   att.AttemptID,
+			Kind:        att.Kind,
+			ThreadID:    att.ThreadID,
+			TaskID:      att.TaskID,
+			Status:      status,
+			Error:       errMsg,
+			StartedAt:   att.StartedAt,
+			CompletedAt: now,
+		})
+		st.ActiveAttempt = nil
+		if mutate != nil {
+			mutateCalled = true
+			if err := mutate(st); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if !mutateCalled && errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: audit %s (%w)", ErrCollabAttemptMismatch, auditID, err)
+		}
+		return nil, err
+	}
+	return updated, nil
 }
 
 // UpsertRecipientBinding atomically records or replaces the digest-bound recipient

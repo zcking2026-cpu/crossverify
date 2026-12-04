@@ -517,6 +517,15 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		resp, err := s.svc.ListModelsWithRequest(ctx, arg, s.getClientName())
 		replyTool(resp, err)
 
+	case "verify_discuss":
+		var arg transport.DiscussRequest
+		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
+			replyTool(nil, fmt.Errorf("invalid verify_discuss arguments: %w", err))
+			return
+		}
+		resp, err := s.svc.Discuss(ctx, arg, onProgress)
+		replyTool(resp, err)
+
 	default:
 		replyTool(nil, fmt.Errorf("unknown tool %q", params.Name))
 	}
@@ -549,6 +558,20 @@ func toolDefinitions() []map[string]any {
 				"summary": map[string]any{"type": "string", "description": "Option summary (optional if title is provided)."},
 			},
 			"required": []string{"id"},
+		},
+	}
+
+	discussProposalSchema := map[string]any{
+		"type":        "object",
+		"description": "Structured technical proposal for verify_discuss (requires at least one of title or summary).",
+		"properties": map[string]any{
+			"title":           map[string]any{"type": "string", "description": "Short proposal title (optional if summary is provided)."},
+			"summary":         map[string]any{"type": "string", "description": "Concise proposal summary (optional if title is provided)."},
+			"approach":        map[string]any{"type": "string", "description": "Proposed technical approach."},
+			"tradeoffs":       map[string]any{"type": "string", "description": "Key tradeoffs of the proposed approach."},
+			"risks":           map[string]any{"type": "string", "description": "Known risks and mitigations."},
+			"effort_estimate": map[string]any{"type": "string", "description": "Rough implementation effort estimate."},
+			"affected_files":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative file paths affected by this proposal."},
 		},
 	}
 
@@ -649,6 +672,29 @@ func toolDefinitions() []map[string]any {
 					"include_providers": map[string]any{"type": "boolean", "description": "When true, include per-provider health and discovery status in the response."},
 					"include_profiles":  map[string]any{"type": "boolean", "description": "When true, include configured model profile metadata when available."},
 				},
+			},
+		},
+		{
+			"name":        "verify_discuss",
+			"description": "Coordinate bounded multi-round technical debate over canonical audit findings and competing proposals (actions: start, respond, rebut, history, summarize, park).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":           map[string]any{"type": "string", "enum": []string{"start", "respond", "rebut", "history", "summarize", "park"}, "description": "Discussion lifecycle action to execute."},
+					"audit_id":         map[string]any{"type": "string", "description": "Target audit identifier."},
+					"thread_id":        map[string]any{"type": "string", "description": "Discussion thread identifier (required for respond, rebut, summarize, park; optional filter for history)."},
+					"topic":            map[string]any{"type": "string", "description": "Discussion topic when starting a thread."},
+					"finding_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Canonical or unambiguous finding IDs to discuss."},
+					"message":          map[string]any{"type": "string", "description": "Primary agent argument, response, or challenge text."},
+					"stance":           map[string]any{"type": "string", "enum": []string{"CLAIM", "CHALLENGE", "DEFEND", "REVISE", "WITHDRAW", "PROPOSE", "COUNTER", "VERIFY", "SUMMARIZE", "PARK"}, "description": "Structured technical stance for the submitted message."},
+					"proposal":         discussProposalSchema,
+					"target_reviewers": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional subset of configured reviewer aliases to involve or request rebuttal from."},
+					"verify_commands":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional trusted project verify_command IDs to execute during tie-breaking verification."},
+					"reason":           map[string]any{"type": "string", "description": "Reason when parking a thread as UNRESOLVED."},
+					"detail":           map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'full' (default) or 'compact'."},
+					"idempotency_key":  map[string]any{"type": "string", "description": "Optional idempotency key for safe retries of mutating discussion actions."},
+				},
+				"required": []string{"action", "audit_id"},
 			},
 		},
 	}

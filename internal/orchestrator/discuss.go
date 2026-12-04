@@ -1,0 +1,2023 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"crossverify/internal/collab"
+	"crossverify/internal/config"
+	"crossverify/internal/engine"
+	"crossverify/internal/persistence"
+	"crossverify/internal/prompts"
+	"crossverify/internal/roles"
+	"crossverify/internal/session"
+	"crossverify/internal/transport"
+	"crossverify/internal/types"
+)
+
+var (
+	errDiscussNoOp             = errors.New("orchestrator: discuss transaction no-op")
+	errDiscussIdempotentReplay = errors.New("orchestrator: discuss idempotent replay")
+	errDiscussNeedRound5Verify = errors.New("orchestrator: discuss reached max rounds needing verification")
+)
+
+type activeCollabExec struct {
+	attemptID string
+	cancel    context.CancelFunc
+	done      chan struct{}
+}
+
+type discussInFlight struct {
+	fp   string
+	done chan struct{}
+}
+
+type discussionCoordinator struct {
+	cfg               *config.Config
+	store             *session.Store
+	collab            *session.CollabStore
+	engines           *engine.Registry
+	prompts           *prompts.Builder
+	locks             *session.KeyedMutex
+	cancelWaitTimeout func() time.Duration
+
+	mu            sync.Mutex
+	activeCancels map[string]activeCollabExec
+	inFlight      map[string]*discussInFlight
+}
+
+func newDiscussionCoordinator(
+	cfg *config.Config,
+	store *session.Store,
+	collabStore *session.CollabStore,
+	engines *engine.Registry,
+	promptBuilder *prompts.Builder,
+	locks *session.KeyedMutex,
+	cancelWaitTimeout func() time.Duration,
+) *discussionCoordinator {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	if promptBuilder == nil {
+		promptBuilder = prompts.NewBuilder(cfg.PromptsDir)
+	}
+	if collabStore == nil && store != nil {
+		collabStore = session.NewCollabStore(filepath.Dir(store.SessionPath("probe")))
+	}
+	if locks == nil {
+		locks = session.NewKeyedMutex()
+	}
+	return &discussionCoordinator{
+		cfg:               cfg,
+		store:             store,
+		collab:            collabStore,
+		engines:           engines,
+		prompts:           promptBuilder,
+		locks:             locks,
+		cancelWaitTimeout: cancelWaitTimeout,
+		activeCancels:     map[string]activeCollabExec{},
+		inFlight:          map[string]*discussInFlight{},
+	}
+}
+
+func (dc *discussionCoordinator) registerActiveExec(auditID, attemptID string, cancel context.CancelFunc) chan struct{} {
+	done := make(chan struct{})
+	dc.mu.Lock()
+	if dc.activeCancels == nil {
+		dc.activeCancels = map[string]activeCollabExec{}
+	}
+	dc.activeCancels[auditID] = activeCollabExec{
+		attemptID: attemptID,
+		cancel:    cancel,
+		done:      done,
+	}
+	dc.mu.Unlock()
+	return done
+}
+
+func (dc *discussionCoordinator) unregisterActiveExec(auditID, attemptID string, done chan struct{}) {
+	dc.mu.Lock()
+	if cur, ok := dc.activeCancels[auditID]; ok && cur.attemptID == attemptID && cur.done == done {
+		delete(dc.activeCancels, auditID)
+	}
+	dc.mu.Unlock()
+	close(done)
+}
+
+// CancelActiveAttempt cancels an in-process collaboration attempt (if running) and waits briefly
+// for its worker goroutine to exit cleanly before fallback disk release runs.
+func (dc *discussionCoordinator) CancelActiveAttempt(auditID, expectedAttemptID string) {
+	if dc == nil {
+		return
+	}
+	dc.mu.Lock()
+	exec, ok := dc.activeCancels[auditID]
+	if ok && expectedAttemptID != "" && exec.attemptID != expectedAttemptID {
+		ok = false
+	}
+	dc.mu.Unlock()
+	if !ok {
+		return
+	}
+	if exec.cancel != nil {
+		exec.cancel()
+	}
+	waitDur := 2 * time.Second
+	if dc.cancelWaitTimeout != nil {
+		if d := dc.cancelWaitTimeout(); d > 0 {
+			waitDur = d
+		}
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case <-exec.done:
+	case <-timer.C:
+	}
+}
+
+func (dc *discussionCoordinator) acquireInFlightIdemp(ctx context.Context, auditID, opKey, fp string) (release func(), waited bool, err error) {
+	if opKey == "" {
+		return func() {}, false, nil
+	}
+	mapKey := auditID + "\x00" + opKey
+	dc.mu.Lock()
+	if dc.inFlight == nil {
+		dc.inFlight = map[string]*discussInFlight{}
+	}
+	if existing, ok := dc.inFlight[mapKey]; ok {
+		if existing.fp != fp {
+			dc.mu.Unlock()
+			return nil, false, fmt.Errorf("IDEMPOTENCY_CONFLICT: discuss idempotency_key is already in flight with different parameters")
+		}
+		doneCh := existing.done
+		dc.mu.Unlock()
+		select {
+		case <-doneCh:
+			return func() {}, true, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+	entry := &discussInFlight{fp: fp, done: make(chan struct{})}
+	dc.inFlight[mapKey] = entry
+	dc.mu.Unlock()
+	return func() {
+		dc.mu.Lock()
+		if cur, ok := dc.inFlight[mapKey]; ok && cur == entry {
+			delete(dc.inFlight, mapKey)
+		}
+		dc.mu.Unlock()
+		close(entry.done)
+	}, false, nil
+}
+
+func parseAndValidateDiscussionStance(raw string) (types.DiscussionStance, error) {
+	st := types.DiscussionStance(strings.ToUpper(strings.TrimSpace(raw)))
+	switch st {
+	case types.StanceClaim,
+		types.StanceChallenge,
+		types.StanceDefend,
+		types.StanceRevise,
+		types.StanceWithdraw,
+		types.StancePropose,
+		types.StanceCounter,
+		types.StanceVerify,
+		types.StanceSummarize,
+		types.StancePark:
+		return st, nil
+	default:
+		return "", fmt.Errorf("invalid discussion stance %q", raw)
+	}
+}
+
+func validateProposalInput(p *transport.DiscussProposalInput) error {
+	if p == nil {
+		return nil
+	}
+	if strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.Summary) == "" {
+		return errors.New("proposal requires non-empty title or summary")
+	}
+	return nil
+}
+
+func extractSessionRoundOutputs(sess *persistence.Session) (round int, perModel map[string]*types.RoundResult, synth *types.SynthesizedReport, hasFindings bool, openCount int) {
+	if sess == nil {
+		return 1, nil, nil, false, 0
+	}
+	round = sess.TotalRounds
+	if round <= 0 {
+		round = 1
+	}
+	perModel = make(map[string]*types.RoundResult, len(sess.ReviewerOrder))
+	for _, alias := range sess.ReviewerOrder {
+		if st := sess.Reviewers[alias]; st != nil && st.LatestResult != nil {
+			perModel[alias] = st.LatestResult
+			if len(st.LatestResult.Findings) > 0 {
+				hasFindings = true
+			}
+		}
+	}
+	if len(perModel) == 0 && sess.LatestReport != nil {
+		for alias, mr := range sess.LatestReport.PerModelResults {
+			if mr != nil {
+				perModel[alias] = mr
+				if len(mr.Findings) > 0 {
+					hasFindings = true
+				}
+			}
+		}
+	}
+	if len(perModel) == 0 && sess.LatestSingle != nil {
+		alias := "reviewer"
+		if len(sess.ReviewerOrder) > 0 && strings.TrimSpace(sess.ReviewerOrder[0]) != "" {
+			alias = sess.ReviewerOrder[0]
+		}
+		perModel[alias] = sess.LatestSingle
+		if len(sess.LatestSingle.Findings) > 0 {
+			hasFindings = true
+		}
+	}
+	return round, perModel, sess.LatestReport, hasFindings, countOpenFindingsOnSession(sess)
+}
+
+func ensureCollabInitializedAndIngested(st *persistence.CollabState, sess *persistence.Session, now time.Time) bool {
+	if st == nil || sess == nil {
+		return false
+	}
+	changed := false
+	round, perModel, synth, hasFindings, openCount := extractSessionRoundOutputs(sess)
+	if st.CollaborationState == "" {
+		st.CollaborationState = collab.DeriveInitialState(sess.Status, sess.LatestVerdict, openCount)
+		changed = true
+	}
+	if len(st.Enrichments) == 0 && hasFindings && len(perModel) > 0 {
+		enr, _ := collab.IngestRoundFindings(round, sess.ReviewerOrder, perModel, synth, st.Enrichments, now)
+		if len(enr) > 0 {
+			st.Enrichments = enr
+			changed = true
+		}
+	}
+	return changed
+}
+
+func resolveAndValidateFindingIDs(rawIDs []string, enrichments map[string]types.FindingEnrichment) ([]string, error) {
+	if len(rawIDs) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(rawIDs))
+	seen := make(map[string]bool, len(rawIDs))
+	for _, raw := range rawIDs {
+		cid, err := collab.ResolveFindingID(raw, enrichments)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[cid] {
+			seen[cid] = true
+			out = append(out, cid)
+		}
+	}
+	return out, nil
+}
+
+func validateTargetReviewers(sess *persistence.Session, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, r := range raw {
+		alias := strings.TrimSpace(r)
+		if alias == "" {
+			return nil, errors.New("target_reviewers cannot contain empty alias")
+		}
+		valid := false
+		if sess != nil {
+			if sess.Reviewers != nil && sess.Reviewers[alias] != nil {
+				valid = true
+			} else if slices.Contains(sess.ReviewerOrder, alias) {
+				valid = true
+			}
+		}
+		if !valid {
+			return nil, fmt.Errorf("unknown target_reviewer %q for audit %s", alias, sess.AuditID)
+		}
+		if !seen[alias] {
+			seen[alias] = true
+			out = append(out, alias)
+		}
+	}
+	return out, nil
+}
+
+func findThreadIdxByID(threads []types.DiscussionThread, threadID string) int {
+	for i := range threads {
+		if threads[i].ID == threadID {
+			return i
+		}
+	}
+	return -1
+}
+
+func appendUniqueOrderedString(dst []string, items ...string) []string {
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" || slices.Contains(dst, item) {
+			continue
+		}
+		dst = append(dst, item)
+	}
+	return dst
+}
+
+func removeString(dst []string, target string) []string {
+	if len(dst) == 0 {
+		return dst
+	}
+	out := dst[:0]
+	for _, item := range dst {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func appendProposalToState(st *persistence.CollabState, threadID, author, authorType string, in *transport.DiscussProposalInput, evidenceRefs []string, now time.Time) (types.TechnicalProposal, error) {
+	if err := validateProposalInput(in); err != nil {
+		return types.TechnicalProposal{}, err
+	}
+	title := strings.TrimSpace(in.Title)
+	summary := strings.TrimSpace(in.Summary)
+	if title == "" {
+		title = summary
+		if len(title) > 80 {
+			title = title[:80]
+		}
+	}
+	if summary == "" {
+		summary = title
+	}
+	maxRev := 0
+	for i := range st.Proposals {
+		p := &st.Proposals[i]
+		if p.ThreadID == threadID && strings.EqualFold(p.Author, author) && strings.EqualFold(p.Title, title) {
+			if p.Revision > maxRev {
+				maxRev = p.Revision
+			}
+			if p.Status == "PROPOSED" {
+				p.Status = "SUPERSEDED"
+			}
+		}
+	}
+	prop := types.TechnicalProposal{
+		ID:             collab.NewProposalID(),
+		ThreadID:       threadID,
+		Author:         author,
+		AuthorType:     authorType,
+		Title:          title,
+		Summary:        summary,
+		Approach:       strings.TrimSpace(in.Approach),
+		Tradeoffs:      strings.TrimSpace(in.Tradeoffs),
+		Risks:          strings.TrimSpace(in.Risks),
+		EffortEstimate: strings.TrimSpace(in.EffortEstimate),
+		AffectedFiles:  slices.Clone(in.AffectedFiles),
+		EvidenceRefs:   slices.Clone(evidenceRefs),
+		Status:         "PROPOSED",
+		Revision:       maxRev + 1,
+		CreatedAt:      now,
+	}
+	st.Proposals = append(st.Proposals, prop)
+	return prop, nil
+}
+
+func filterProposalsForThread(threadID string, all []types.TechnicalProposal) []types.TechnicalProposal {
+	var out []types.TechnicalProposal
+	for _, p := range all {
+		if threadID == "" || p.ThreadID == threadID {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func filterEvidenceForThread(thread *types.DiscussionThread, proposals []types.TechnicalProposal, all []types.EvidenceReference) []types.EvidenceReference {
+	if thread == nil {
+		return slices.Clone(all)
+	}
+	refIDs := map[string]bool{}
+	for _, m := range thread.Messages {
+		for _, id := range m.EvidenceRefs {
+			refIDs[id] = true
+		}
+	}
+	for _, p := range proposals {
+		if p.ThreadID == thread.ID {
+			for _, id := range p.EvidenceRefs {
+				refIDs[id] = true
+			}
+		}
+	}
+	fids := map[string]bool{}
+	for _, fid := range thread.FindingIDs {
+		fids[fid] = true
+	}
+	var out []types.EvidenceReference
+	for _, ev := range all {
+		if refIDs[ev.ID] {
+			out = append(out, ev)
+			continue
+		}
+		for _, fid := range ev.FindingIDs {
+			if fids[fid] {
+				out = append(out, ev)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func nextActionForDiscussState(state types.CollaborationState, detailMode string, compactMsgCounts []int) string {
+	base := ""
+	switch state {
+	case types.CollabDiscussionPending:
+		base = "call verify_discuss with action='respond' or 'rebut' (or action='park' to defer)"
+	case types.CollabDiscussionActive:
+		base = "continue debate with action='respond'/'rebut' or call action='summarize'"
+	case types.CollabDecisionPending:
+		base = "call verify_decide to accept/reject proposals or park findings"
+	case types.CollabUnresolved:
+		base = "thread is unresolved/parked; gather additional verified evidence, run verify_reverify, or decide explicitly"
+	case types.CollabFailed:
+		base = "previous collaboration turn failed/interrupted; retry action='respond'/'rebut' or inspect action='history'"
+	case types.CollabCancelled:
+		base = "collaboration was cancelled; resume with action='rebut'/'respond' or inspect action='history'"
+	default:
+		base = "inspect threads via action='history' or start a discussion via action='start'"
+	}
+	if detailMode == "compact" && len(compactMsgCounts) > 0 {
+		totalMsgs := 0
+		for _, n := range compactMsgCounts {
+			totalMsgs += n
+		}
+		return fmt.Sprintf("%s (compact view: %d message(s) across %d thread(s); pass detail='full' for full messages)", base, totalMsgs, len(compactMsgCounts))
+	}
+	return base
+}
+
+func buildDiscussResponse(
+	cs *persistence.CollabState,
+	threadID string,
+	detailMode string,
+	replayed bool,
+	warnings []string,
+) *transport.DiscussResponse {
+	if cs == nil {
+		return &transport.DiscussResponse{
+			Replayed: replayed,
+			Warnings: slices.Clone(warnings),
+		}
+	}
+	resp := &transport.DiscussResponse{
+		AuditID:                  cs.AuditID,
+		CollaborationState:       cs.CollaborationState,
+		PendingDecisionThreadIDs: slices.Clone(cs.PendingDecisionThreadIDs),
+		Replayed:                 replayed,
+		Warnings:                 slices.Clone(warnings),
+	}
+
+	var compactMsgCounts []int
+	now := time.Now().UTC()
+
+	if threadID != "" {
+		if idx := findThreadIdxByID(cs.Threads, threadID); idx >= 0 {
+			th := cs.Threads[idx]
+			th.FindingIDs = slices.Clone(th.FindingIDs)
+			th.Participants = slices.Clone(th.Participants)
+			th.Messages = slices.Clone(th.Messages)
+			if th.Summary == nil {
+				sum := collab.BuildThreadSummary(th, cs.Proposals, cs.Evidence, now)
+				th.Summary = &sum
+			} else {
+				sumCopy := *th.Summary
+				th.Summary = &sumCopy
+			}
+			resp.Summary = th.Summary
+			props := filterProposalsForThread(th.ID, cs.Proposals)
+			evs := filterEvidenceForThread(&th, cs.Proposals, cs.Evidence)
+			resp.Proposals = props
+			resp.Evidence = evs
+			if detailMode == "compact" {
+				compactMsgCounts = append(compactMsgCounts, len(th.Messages))
+				th.Messages = nil
+			}
+			resp.Thread = &th
+		}
+	} else {
+		threads := make([]types.DiscussionThread, len(cs.Threads))
+		for i, src := range cs.Threads {
+			th := src
+			th.FindingIDs = slices.Clone(src.FindingIDs)
+			th.Participants = slices.Clone(src.Participants)
+			th.Messages = slices.Clone(src.Messages)
+			if th.Summary == nil {
+				sum := collab.BuildThreadSummary(th, cs.Proposals, cs.Evidence, now)
+				th.Summary = &sum
+			} else {
+				sumCopy := *th.Summary
+				th.Summary = &sumCopy
+			}
+			if detailMode == "compact" {
+				compactMsgCounts = append(compactMsgCounts, len(th.Messages))
+				th.Messages = nil
+			}
+			threads[i] = th
+		}
+		resp.Threads = threads
+		resp.Proposals = slices.Clone(cs.Proposals)
+		resp.Evidence = slices.Clone(cs.Evidence)
+		if len(threads) == 1 && threads[0].Summary != nil {
+			resp.Summary = threads[0].Summary
+		}
+	}
+
+	resp.NextAction = nextActionForDiscussState(cs.CollaborationState, detailMode, compactMsgCounts)
+	return resp
+}
+
+func (dc *discussionCoordinator) Discuss(ctx context.Context, req transport.DiscussRequest, onProgress engine.ProgressCallback) (*transport.DiscussResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	auditID := strings.TrimSpace(req.AuditID)
+	if auditID == "" {
+		return nil, errors.New("audit_id is required")
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "start", "respond", "rebut", "history", "summarize", "park":
+	default:
+		return nil, fmt.Errorf("invalid discuss action %q (allowed: start, respond, rebut, history, summarize, park)", req.Action)
+	}
+	detailMode, err := normalizeDetailMode(req.Detail, "full")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Stance) != "" {
+		if _, serr := parseAndValidateDiscussionStance(req.Stance); serr != nil {
+			return nil, serr
+		}
+	}
+	if err := validateProposalInput(req.Proposal); err != nil {
+		return nil, err
+	}
+
+	if dc.store == nil || dc.collab == nil {
+		return nil, errors.New("discussion coordinator stores are not initialized")
+	}
+
+	sess, err := dc.store.Load(auditID)
+	if err != nil {
+		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
+	}
+	if sess.Status == types.JobRunning && action != "history" {
+		return nil, fmt.Errorf("audit %s core verification round is currently running; wait for completion before verify_discuss", auditID)
+	}
+
+	targetReviewers, err := validateTargetReviewers(sess, req.TargetReviewers)
+	if err != nil {
+		return nil, err
+	}
+
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	opKey := ""
+	idempFP := ""
+	if idempKey != "" {
+		opKey = "discuss:" + idempKey
+		idempFP = computeDiscussRequestFingerprint(req)
+	}
+
+	if idempKey != "" && action != "history" {
+		release, waited, ferr := dc.acquireInFlightIdemp(ctx, auditID, opKey, idempFP)
+		if ferr != nil {
+			return nil, ferr
+		}
+		defer release()
+		if waited {
+			// Check if the concurrent leader already committed AppliedOpIDs[opKey].
+			if postCS, lerr := dc.collab.Load(auditID); lerr == nil && postCS != nil {
+				if rec, ok := postCS.AppliedOpIDs[opKey]; ok {
+					if rec.RequestFingerprint != idempFP {
+						return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: discuss idempotency_key %q already committed with different parameters", idempKey)
+					}
+					if rec.Status == "applied" {
+						return buildDiscussResponse(postCS, rec.ResourceID, detailMode, true, nil), nil
+					}
+				}
+			}
+		}
+	}
+
+	// Recover any orphaned/dead-PID active collaboration attempt independently of core Session.Status (INV-7).
+	cs, _, ferr := dc.collab.FinalizeInterruptedCollab(auditID, false)
+	if ferr != nil && !errors.Is(ferr, os.ErrNotExist) {
+		return nil, fmt.Errorf("recover collaboration state %s: %w", auditID, ferr)
+	}
+
+	if cs != nil && opKey != "" {
+		if rec, ok := cs.AppliedOpIDs[opKey]; ok {
+			if rec.RequestFingerprint != idempFP {
+				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: discuss idempotency_key %q already committed with different parameters", idempKey)
+			}
+			if action != "history" && rec.Status == "applied" {
+				return buildDiscussResponse(cs, rec.ResourceID, detailMode, true, nil), nil
+			}
+		}
+	}
+
+	if action == "history" {
+		return dc.handleHistory(sess, cs, strings.TrimSpace(req.ThreadID), detailMode)
+	}
+
+	switch action {
+	case "start":
+		return dc.handleStart(ctx, sess, req, targetReviewers, idempKey, opKey, idempFP, detailMode, onProgress)
+	case "respond", "rebut":
+		return dc.handleRespondOrRebut(ctx, sess, action, req, targetReviewers, idempKey, opKey, idempFP, detailMode, onProgress)
+	case "summarize":
+		return dc.handleSummarize(sess, strings.TrimSpace(req.ThreadID), idempKey, opKey, idempFP, detailMode)
+	case "park":
+		return dc.handlePark(sess, req, idempKey, opKey, idempFP, detailMode)
+	default:
+		return nil, fmt.Errorf("unsupported discuss action %q", action)
+	}
+}
+
+func (dc *discussionCoordinator) handleHistory(
+	sess *persistence.Session,
+	cs *persistence.CollabState,
+	threadID string,
+	detailMode string,
+) (*transport.DiscussResponse, error) {
+	view := cs
+	if view == nil {
+		view = &persistence.CollabState{
+			CollabSchemaVersion: persistence.CurrentCollabSchemaVersion,
+			AuditID:             sess.AuditID,
+		}
+	}
+	ensureCollabInitializedAndIngested(view, sess, time.Now().UTC())
+	if threadID != "" && findThreadIdxByID(view.Threads, threadID) < 0 {
+		return nil, fmt.Errorf("discussion thread %q not found in audit %s", threadID, sess.AuditID)
+	}
+	return buildDiscussResponse(view, threadID, detailMode, false, nil), nil
+}
+
+func (dc *discussionCoordinator) handleStart(
+	ctx context.Context,
+	sess *persistence.Session,
+	req transport.DiscussRequest,
+	targetReviewers []string,
+	idempKey, opKey, idempFP string,
+	detailMode string,
+	onProgress engine.ProgressCallback,
+) (*transport.DiscussResponse, error) {
+	hasImmediateMsg := strings.TrimSpace(req.Message) != ""
+	var (
+		createdThreadID string
+		replayed        bool
+		resumeRebut     bool
+	)
+
+	updated, err := dc.collab.UpdateTx(sess.AuditID, func(st *persistence.CollabState) error {
+		now := time.Now().UTC()
+		ensureCollabInitializedAndIngested(st, sess, now)
+
+		if opKey != "" {
+			if rec, ok := st.AppliedOpIDs[opKey]; ok {
+				if rec.RequestFingerprint != idempFP {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: discuss idempotency_key %q already committed with different parameters", idempKey)
+				}
+				createdThreadID = rec.ResourceID
+				if rec.Status == "applied" {
+					replayed = true
+					return errDiscussIdempotentReplay
+				}
+				if rec.Status == "started" && hasImmediateMsg {
+					resumeRebut = true
+					return errDiscussNoOp
+				}
+			}
+		}
+
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
+		}
+
+		resolvedFindings, ferr := resolveAndValidateFindingIDs(req.FindingIDs, st.Enrichments)
+		if ferr != nil {
+			return ferr
+		}
+
+		topic := strings.TrimSpace(req.Topic)
+		if topic == "" && len(resolvedFindings) > 0 {
+			enr := st.Enrichments[resolvedFindings[0]]
+			topic = strings.TrimSpace(enr.Summary)
+			if topic == "" {
+				topic = enr.Lineage.DisplayID
+			}
+			if topic == "" {
+				topic = resolvedFindings[0]
+			}
+		}
+		if topic == "" {
+			return errors.New("topic or finding_ids is required to start a discussion")
+		}
+
+		participants := slices.Clone(targetReviewers)
+		if len(participants) == 0 {
+			participants = slices.Clone(sess.ReviewerOrder)
+		}
+
+		var targetState types.CollaborationState
+		if hasImmediateMsg {
+			targetState = types.CollabDiscussionActive
+		} else if collab.ValidateTransition(st.CollaborationState, types.CollabDiscussionPending) == nil {
+			targetState = types.CollabDiscussionPending
+		} else {
+			targetState = types.CollabDiscussionActive
+		}
+		if err := collab.ValidateTransition(st.CollaborationState, targetState); err != nil {
+			return err
+		}
+
+		threadID := collab.NewThreadID()
+		thread := types.DiscussionThread{
+			ID:           threadID,
+			AuditID:      sess.AuditID,
+			Topic:        topic,
+			FindingIDs:   resolvedFindings,
+			Participants: participants,
+			Status:       types.ThreadOpen,
+			CurrentRound: 1,
+			MaxRounds:    collab.DefaultMaxDiscussionRounds,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+
+		if len(resolvedFindings) > 0 {
+			for _, fid := range resolvedFindings {
+				enr := st.Enrichments[fid]
+				author := enr.Lineage.ReviewerAlias
+				if author == "" {
+					author = "reviewer"
+				}
+				content := strings.TrimSpace(enr.Summary)
+				if enr.Lineage.ClaimLocation != "" {
+					if content != "" {
+						content = fmt.Sprintf("[%s @ %s] %s", enr.Lineage.DisplayID, enr.Lineage.ClaimLocation, content)
+					} else {
+						content = fmt.Sprintf("[%s @ %s]", enr.Lineage.DisplayID, enr.Lineage.ClaimLocation)
+					}
+				}
+				if enr.UserImpact != "" {
+					content += ": " + enr.UserImpact
+				}
+				if content == "" {
+					content = "Contested finding " + fid
+				}
+				thread.Messages = append(thread.Messages, types.DiscussionMessage{
+					ID:           collab.NewMessageID(),
+					ThreadID:     threadID,
+					Sequence:     len(thread.Messages) + 1,
+					Round:        1,
+					Author:       author,
+					AuthorType:   "reviewer",
+					Stance:       types.StanceClaim,
+					Content:      content,
+					EvidenceRefs: slices.Clone(enr.EvidenceRefs),
+					CreatedAt:    now,
+				})
+			}
+		} else {
+			thread.Messages = append(thread.Messages, types.DiscussionMessage{
+				ID:         collab.NewMessageID(),
+				ThreadID:   threadID,
+				Sequence:   1,
+				Round:      1,
+				Author:     "primary",
+				AuthorType: "primary",
+				Stance:     types.StanceClaim,
+				Content:    topic,
+				CreatedAt:  now,
+			})
+		}
+
+		if hasImmediateMsg || req.Proposal != nil {
+			thread.CurrentRound = 2
+			primaryStance := types.StanceChallenge
+			if strings.TrimSpace(req.Stance) != "" {
+				parsedStance, _ := parseAndValidateDiscussionStance(req.Stance)
+				primaryStance = parsedStance
+			} else if req.Proposal != nil {
+				primaryStance = types.StancePropose
+			}
+			var propIDs []string
+			msgContent := strings.TrimSpace(req.Message)
+			if req.Proposal != nil {
+				prop, perr := appendProposalToState(st, threadID, "primary", "primary", req.Proposal, nil, now)
+				if perr != nil {
+					return perr
+				}
+				propIDs = []string{prop.ID}
+				if msgContent == "" {
+					msgContent = prop.Title + ": " + prop.Summary
+				}
+			}
+			thread.Messages = append(thread.Messages, types.DiscussionMessage{
+				ID:          collab.NewMessageID(),
+				ThreadID:    threadID,
+				Sequence:    len(thread.Messages) + 1,
+				Round:       2,
+				Author:      "primary",
+				AuthorType:  "primary",
+				Stance:      primaryStance,
+				Content:     msgContent,
+				ProposalIDs: propIDs,
+				CreatedAt:   now,
+			})
+		}
+
+		st.Threads = append(st.Threads, thread)
+		st.CollaborationState = targetState
+		createdThreadID = threadID
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			receiptStatus := "applied"
+			if hasImmediateMsg {
+				receiptStatus = "started"
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         threadID,
+				Round:              thread.CurrentRound,
+				Status:             receiptStatus,
+				RecordedAt:         now,
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errDiscussIdempotentReplay) {
+			cur, lerr := dc.collab.Load(sess.AuditID)
+			if lerr != nil {
+				return nil, lerr
+			}
+			return buildDiscussResponse(cur, createdThreadID, detailMode, replayed, nil), nil
+		}
+		if !errors.Is(err, errDiscussNoOp) {
+			return nil, err
+		}
+	}
+
+	if hasImmediateMsg || resumeRebut {
+		return dc.runReviewerRebuttalTurn(ctx, sess, createdThreadID, targetReviewers, req.VerifyCommands, idempKey, opKey, idempFP, detailMode, onProgress)
+	}
+	return buildDiscussResponse(updated, createdThreadID, detailMode, false, nil), nil
+}
+
+func (dc *discussionCoordinator) handleRespondOrRebut(
+	ctx context.Context,
+	sess *persistence.Session,
+	action string,
+	req transport.DiscussRequest,
+	targetReviewers []string,
+	idempKey, opKey, idempFP string,
+	detailMode string,
+	onProgress engine.ProgressCallback,
+) (*transport.DiscussResponse, error) {
+	threadID := strings.TrimSpace(req.ThreadID)
+	if threadID == "" {
+		return nil, errors.New("thread_id is required")
+	}
+	if action == "respond" && strings.TrimSpace(req.Message) == "" && req.Proposal == nil {
+		return nil, errors.New("respond requires non-empty message or proposal")
+	}
+
+	willRunRebuttal := action == "rebut" || len(targetReviewers) > 0
+	willRunVerifier := false
+	replayed := false
+	replayThreadID := threadID
+
+	updated, err := dc.collab.UpdateTx(sess.AuditID, func(st *persistence.CollabState) error {
+		now := time.Now().UTC()
+		lazyChanged := ensureCollabInitializedAndIngested(st, sess, now)
+
+		if opKey != "" {
+			if rec, ok := st.AppliedOpIDs[opKey]; ok {
+				if rec.RequestFingerprint != idempFP {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: discuss idempotency_key %q already committed with different parameters", idempKey)
+				}
+				if rec.ResourceID != "" {
+					replayThreadID = rec.ResourceID
+				}
+				if rec.Status == "applied" {
+					replayed = true
+					return errDiscussIdempotentReplay
+				}
+				if rec.Status == "responded" && willRunRebuttal {
+					// Prior primary message already persisted; resume rebuttal/verifier step without duplicating message.
+					return errDiscussNoOp
+				}
+			}
+		}
+
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
+		}
+		idx := findThreadIdxByID(st.Threads, threadID)
+		if idx < 0 {
+			return fmt.Errorf("discussion thread %q not found in audit %s", threadID, sess.AuditID)
+		}
+		th := &st.Threads[idx]
+		if th.Status == types.ThreadDecided {
+			return fmt.Errorf("thread %s is already decided", threadID)
+		}
+		if th.Status == types.ThreadConverged {
+			return fmt.Errorf("thread %s already converged and is awaiting decision", threadID)
+		}
+		maxRounds := th.MaxRounds
+		if maxRounds <= 0 {
+			maxRounds = collab.DefaultMaxDiscussionRounds
+			th.MaxRounds = maxRounds
+		}
+
+		if th.CurrentRound >= maxRounds {
+			if th.Status == types.ThreadUnresolved && len(req.VerifyCommands) == 0 {
+				return fmt.Errorf("thread %s reached max discussion rounds (%d) and is %s", th.ID, maxRounds, th.Status)
+			}
+			return errDiscussNeedRound5Verify
+		}
+
+		if action == "rebut" {
+			if err := collab.ValidateTransition(st.CollaborationState, types.CollabDiscussionActive); err != nil {
+				return err
+			}
+			if !lazyChanged {
+				return errDiscussNoOp
+			}
+			return nil
+		}
+
+		// action == "respond"
+		if err := collab.ValidateTransition(st.CollaborationState, types.CollabDiscussionActive); err != nil {
+			return err
+		}
+
+		th.CurrentRound++
+		stance := types.StanceChallenge
+		if strings.TrimSpace(req.Stance) != "" {
+			parsedStance, _ := parseAndValidateDiscussionStance(req.Stance)
+			stance = parsedStance
+		} else if req.Proposal != nil {
+			stance = types.StancePropose
+		}
+
+		var propIDs []string
+		addedProposals := 0
+		msgContent := strings.TrimSpace(req.Message)
+		if req.Proposal != nil {
+			prop, perr := appendProposalToState(st, th.ID, "primary", "primary", req.Proposal, nil, now)
+			if perr != nil {
+				return perr
+			}
+			propIDs = []string{prop.ID}
+			addedProposals = 1
+			if msgContent == "" {
+				msgContent = prop.Title + ": " + prop.Summary
+			}
+		}
+
+		th.Messages = append(th.Messages, types.DiscussionMessage{
+			ID:          collab.NewMessageID(),
+			ThreadID:    th.ID,
+			Sequence:    len(th.Messages) + 1,
+			Round:       th.CurrentRound,
+			Author:      "primary",
+			AuthorType:  "primary",
+			Stance:      stance,
+			Content:     msgContent,
+			ProposalIDs: propIDs,
+			CreatedAt:   now,
+		})
+		th.Participants = appendUniqueOrderedString(th.Participants, targetReviewers...)
+		th.UpdatedAt = now
+		st.CollaborationState = types.CollabDiscussionActive
+
+		if len(targetReviewers) == 0 {
+			stalled := collab.UpdateStalemateCounter(th, 0, addedProposals, false)
+			if stalled {
+				th.Status = types.ThreadStalled
+			}
+			if stalled || th.CurrentRound >= maxRounds {
+				willRunVerifier = true
+			} else if opKey != "" {
+				if st.AppliedOpIDs == nil {
+					st.AppliedOpIDs = map[string]types.OpReceipt{}
+				}
+				st.AppliedOpIDs[opKey] = types.OpReceipt{
+					Key:                opKey,
+					RequestFingerprint: idempFP,
+					ResourceID:         th.ID,
+					Round:              th.CurrentRound,
+					Status:             "applied",
+					RecordedAt:         now,
+				}
+			}
+		} else if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         th.ID,
+				Round:              th.CurrentRound,
+				Status:             "responded",
+				RecordedAt:         now,
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errDiscussIdempotentReplay) {
+			cur, lerr := dc.collab.Load(sess.AuditID)
+			if lerr != nil {
+				return nil, lerr
+			}
+			return buildDiscussResponse(cur, replayThreadID, detailMode, replayed, nil), nil
+		}
+		if errors.Is(err, errDiscussNeedRound5Verify) {
+			return dc.runInternalVerifierAndFinalize(ctx, sess, threadID, req.VerifyCommands, idempKey, opKey, idempFP, detailMode)
+		}
+		if !errors.Is(err, errDiscussNoOp) {
+			return nil, err
+		}
+	}
+
+	if willRunRebuttal {
+		return dc.runReviewerRebuttalTurn(ctx, sess, threadID, targetReviewers, req.VerifyCommands, idempKey, opKey, idempFP, detailMode, onProgress)
+	}
+	if willRunVerifier {
+		return dc.runInternalVerifierAndFinalize(ctx, sess, threadID, req.VerifyCommands, idempKey, opKey, idempFP, detailMode)
+	}
+	return buildDiscussResponse(updated, threadID, detailMode, false, nil), nil
+}
+
+func (dc *discussionCoordinator) handleSummarize(
+	sess *persistence.Session,
+	threadID string,
+	idempKey, opKey, idempFP string,
+	detailMode string,
+) (*transport.DiscussResponse, error) {
+	if threadID == "" {
+		return nil, errors.New("thread_id is required for summarize")
+	}
+	var replayed bool
+	replayThreadID := threadID
+	updated, err := dc.collab.UpdateTx(sess.AuditID, func(st *persistence.CollabState) error {
+		now := time.Now().UTC()
+		ensureCollabInitializedAndIngested(st, sess, now)
+		if opKey != "" {
+			if rec, ok := st.AppliedOpIDs[opKey]; ok {
+				if rec.RequestFingerprint != idempFP {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: discuss idempotency_key %q already committed with different parameters", idempKey)
+				}
+				if rec.ResourceID != "" {
+					replayThreadID = rec.ResourceID
+				}
+				if rec.Status == "applied" {
+					replayed = true
+					return errDiscussIdempotentReplay
+				}
+			}
+		}
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
+		}
+		idx := findThreadIdxByID(st.Threads, threadID)
+		if idx < 0 {
+			return fmt.Errorf("discussion thread %q not found in audit %s", threadID, sess.AuditID)
+		}
+		th := &st.Threads[idx]
+		sum := collab.BuildThreadSummary(*th, st.Proposals, st.Evidence, now)
+		th.Summary = &sum
+		th.UpdatedAt = now
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         th.ID,
+				Round:              th.CurrentRound,
+				Status:             "applied",
+				RecordedAt:         now,
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errDiscussIdempotentReplay) {
+			cur, lerr := dc.collab.Load(sess.AuditID)
+			if lerr != nil {
+				return nil, lerr
+			}
+			return buildDiscussResponse(cur, replayThreadID, detailMode, replayed, nil), nil
+		}
+		return nil, err
+	}
+	return buildDiscussResponse(updated, threadID, detailMode, false, nil), nil
+}
+
+func (dc *discussionCoordinator) handlePark(
+	sess *persistence.Session,
+	req transport.DiscussRequest,
+	idempKey, opKey, idempFP string,
+	detailMode string,
+) (*transport.DiscussResponse, error) {
+	threadID := strings.TrimSpace(req.ThreadID)
+	if threadID == "" {
+		return nil, errors.New("thread_id is required for park")
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "parked by caller"
+	}
+
+	var replayed bool
+	replayThreadID := threadID
+	updated, err := dc.collab.UpdateTx(sess.AuditID, func(st *persistence.CollabState) error {
+		now := time.Now().UTC()
+		ensureCollabInitializedAndIngested(st, sess, now)
+		if opKey != "" {
+			if rec, ok := st.AppliedOpIDs[opKey]; ok {
+				if rec.RequestFingerprint != idempFP {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: discuss idempotency_key %q already committed with different parameters", idempKey)
+				}
+				if rec.ResourceID != "" {
+					replayThreadID = rec.ResourceID
+				}
+				if rec.Status == "applied" {
+					replayed = true
+					return errDiscussIdempotentReplay
+				}
+			}
+		}
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
+		}
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
+		}
+		idx := findThreadIdxByID(st.Threads, threadID)
+		if idx < 0 {
+			return fmt.Errorf("discussion thread %q not found in audit %s", threadID, sess.AuditID)
+		}
+		th := &st.Threads[idx]
+		if th.Status == types.ThreadDecided {
+			return fmt.Errorf("thread %s is already decided and cannot be parked", threadID)
+		}
+		if err := collab.ValidateTransition(st.CollaborationState, types.CollabUnresolved); err != nil {
+			return err
+		}
+
+		th.Status = types.ThreadUnresolved
+		th.UnresolvedReason = reason
+		th.Messages = append(th.Messages, types.DiscussionMessage{
+			ID:         collab.NewMessageID(),
+			ThreadID:   th.ID,
+			Sequence:   len(th.Messages) + 1,
+			Round:      th.CurrentRound,
+			Author:     "primary",
+			AuthorType: "primary",
+			Stance:     types.StancePark,
+			Content:    reason,
+			CreatedAt:  now,
+		})
+		sum := collab.BuildThreadSummary(*th, st.Proposals, st.Evidence, now)
+		th.Summary = &sum
+		th.UpdatedAt = now
+
+		st.CollaborationState = types.CollabUnresolved
+		st.UnresolvedReason = reason
+		st.PendingDecisionThreadIDs = removeString(st.PendingDecisionThreadIDs, th.ID)
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         th.ID,
+				Round:              th.CurrentRound,
+				Status:             "applied",
+				RecordedAt:         now,
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errDiscussIdempotentReplay) {
+			cur, lerr := dc.collab.Load(sess.AuditID)
+			if lerr != nil {
+				return nil, lerr
+			}
+			return buildDiscussResponse(cur, replayThreadID, detailMode, replayed, nil), nil
+		}
+		return nil, err
+	}
+	return buildDiscussResponse(updated, threadID, detailMode, false, nil), nil
+}
+
+func selectRebuttalReviewers(
+	explicitTargets []string,
+	th types.DiscussionThread,
+	enrichments map[string]types.FindingEnrichment,
+	sess *persistence.Session,
+	nextRound int,
+) []string {
+	if len(explicitTargets) > 0 {
+		return slices.Clone(explicitTargets)
+	}
+	findingAuthors := make([]string, 0, len(th.FindingIDs))
+	authorSet := map[string]bool{}
+	for _, fid := range th.FindingIDs {
+		if enr, ok := enrichments[fid]; ok {
+			if a := strings.TrimSpace(enr.Lineage.ReviewerAlias); a != "" && !authorSet[a] {
+				authorSet[a] = true
+				findingAuthors = append(findingAuthors, a)
+			}
+		}
+	}
+	if nextRound == 4 && len(th.Participants) > 1 && len(findingAuthors) == 1 {
+		var peers []string
+		for _, p := range th.Participants {
+			if !authorSet[p] {
+				peers = append(peers, p)
+			}
+		}
+		if len(peers) > 0 {
+			return peers
+		}
+	}
+	if len(findingAuthors) > 0 {
+		var ordered []string
+		for _, p := range th.Participants {
+			if authorSet[p] {
+				ordered = append(ordered, p)
+			}
+		}
+		for _, a := range findingAuthors {
+			if !slices.Contains(ordered, a) {
+				ordered = append(ordered, a)
+			}
+		}
+		if len(ordered) > 0 {
+			return ordered
+		}
+	}
+	if len(th.Participants) > 0 {
+		return slices.Clone(th.Participants)
+	}
+	if sess != nil {
+		return slices.Clone(sess.ReviewerOrder)
+	}
+	return nil
+}
+
+func (dc *discussionCoordinator) resolveModelForAlias(sess *persistence.Session, alias string) (types.ModelConfig, error) {
+	if sess != nil && sess.Reviewers != nil {
+		if st := sess.Reviewers[alias]; st != nil && st.Model.Alias != "" {
+			return st.Model, nil
+		}
+	}
+	if dc.cfg != nil {
+		for _, m := range dc.cfg.Models {
+			if m.Alias == alias {
+				return m, nil
+			}
+		}
+	}
+	return types.ModelConfig{}, fmt.Errorf("missing model configuration for reviewer %q", alias)
+}
+
+func (dc *discussionCoordinator) runReviewerRebuttalTurn(
+	ctx context.Context,
+	sess *persistence.Session,
+	threadID string,
+	explicitTargets []string,
+	verifyCommands []string,
+	idempKey, opKey, idempFP string,
+	detailMode string,
+	onProgress engine.ProgressCallback,
+) (*transport.DiscussResponse, error) {
+	// Pre-validate transition & current round before claiming active slot.
+	preCS, err := dc.collab.Load(sess.AuditID)
+	if err != nil {
+		return nil, err
+	}
+	if err := collab.ValidateTransition(preCS.CollaborationState, types.CollabDiscussionActive); err != nil {
+		return nil, err
+	}
+	preIdx := findThreadIdxByID(preCS.Threads, threadID)
+	if preIdx < 0 {
+		return nil, fmt.Errorf("discussion thread %q not found in audit %s", threadID, sess.AuditID)
+	}
+	preTh := preCS.Threads[preIdx]
+	maxRounds := preTh.MaxRounds
+	if maxRounds <= 0 {
+		maxRounds = collab.DefaultMaxDiscussionRounds
+	}
+	if preTh.CurrentRound >= maxRounds {
+		return dc.runInternalVerifierAndFinalize(ctx, sess, threadID, verifyCommands, idempKey, opKey, idempFP, detailMode)
+	}
+
+	ws := session.ResolveSessionWorkspace(sess)
+	sb, _, trustWarnings, err := buildWorkspaceSandbox(ws, sess.AuditType, dc.cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	claimedCS, attemptID, err := dc.collab.ClaimCollabAttempt(sess.AuditID, types.CollabAttemptDiscuss, threadID, "", types.CollabDiscussionActive)
+	if err != nil {
+		return nil, err
+	}
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	doneCh := dc.registerActiveExec(sess.AuditID, attemptID, turnCancel)
+	released := false
+	defer func() {
+		dc.unregisterActiveExec(sess.AuditID, attemptID, doneCh)
+		turnCancel()
+		if !released {
+			_, _ = dc.collab.ReleaseCollabAttempt(sess.AuditID, attemptID, "failed", "aborted before completion", func(st *persistence.CollabState) error {
+				if collab.ValidateTransition(st.CollaborationState, types.CollabFailed) == nil {
+					st.CollaborationState = types.CollabFailed
+				}
+				return nil
+			})
+		}
+	}()
+
+	thIdx := findThreadIdxByID(claimedCS.Threads, threadID)
+	if thIdx < 0 {
+		return nil, fmt.Errorf("discussion thread %q disappeared after claim", threadID)
+	}
+	th := claimedCS.Threads[thIdx]
+	nextRound := th.CurrentRound + 1
+	targets := selectRebuttalReviewers(explicitTargets, th, claimedCS.Enrichments, sess, nextRound)
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("no target reviewers available for thread %s", threadID)
+	}
+
+	// Build Round 4 compact prompt cleanly by refreshing summary from current thread state.
+	promptThread := th
+	if nextRound == 4 {
+		promptThread.Summary = nil
+	}
+
+	var targetLocations []string
+	for _, fid := range th.FindingIDs {
+		if enr, ok := claimedCS.Enrichments[fid]; ok && strings.TrimSpace(enr.Lineage.ClaimLocation) != "" {
+			targetLocations = append(targetLocations, enr.Lineage.ClaimLocation)
+		}
+	}
+
+	assignedRoles := map[string]types.ReviewerRoleSpec{}
+	if len(sess.Request.Roles) > 0 {
+		if roleSpecs, rerr := roles.ValidateRoleIDs(sess.Request.Roles); rerr == nil && len(roleSpecs) > 0 {
+			assignedRoles = roles.AssignRolesToReviewers(sess.ReviewerOrder, roleSpecs)
+		}
+	}
+
+	var priorCostSnap *types.CostLedgerSnapshot
+	cl := claimedCS.CostLedger
+	if cl.BudgetUSD > 0 || len(cl.Entries) > 0 || cl.SpentUSD > 0 || cl.ReservedUSD > 0 || cl.UncertainUSD > 0 || cl.BoundViolated {
+		snapCopy := cl
+		priorCostSnap = &snapCopy
+	}
+	costLedger := engine.NewCostLedger(sess.Request.CostBudgetUSD, priorCostSnap)
+	egressPolicy := config.ResolveProjectEgressPolicy(dc.cfg, sb.Root())
+	maxTurns := resolveEffectiveMaxTurns(dc.cfg, sess.AuditType, true, sess.Request.MaxTurns)
+	if maxTurns < 3 {
+		maxTurns = 3
+	}
+
+	type debateExecResult struct {
+		alias   string
+		roleID  string
+		turn    *collab.DebateTurnOutput
+		outcome engine.RoundOutcome
+		err     error
+	}
+	type debateTurnKey struct {
+		candidate int
+		turn      int
+	}
+
+	results := make([]debateExecResult, len(targets))
+	var wg sync.WaitGroup
+	for i, alias := range targets {
+		wg.Add(1)
+		go func(idx int, revAlias string) {
+			defer wg.Done()
+			targetModel, merr := dc.resolveModelForAlias(sess, revAlias)
+			if merr != nil {
+				results[idx] = debateExecResult{alias: revAlias, err: merr}
+				return
+			}
+			eng, eerr := resolveReviewerEngine(dc.cfg, dc.engines, targetModel)
+			if eerr != nil {
+				results[idx] = debateExecResult{alias: revAlias, err: eerr}
+				return
+			}
+
+			var fallbacks []types.ModelConfig
+			allowFailover := !sess.ExplicitTargets
+			if allowFailover {
+				fallbacks = config.FallbackCandidates(dc.cfg, targetModel, sess.HostFamily, sess.Request.TargetFamilies, sess.Request.AllowSameFamily, sess.ReviewerOrder)
+			}
+
+			roleID := ""
+			roleSection := ""
+			if spec, ok := assignedRoles[revAlias]; ok {
+				roleID = string(spec.ID)
+				roleSection = roles.RenderRolePromptSection(spec)
+			}
+			sysPrompt := collab.BuildDebateSystemPrompt(roleSection)
+			userPrompt := collab.BuildDebateUserPrompt(promptThread, claimedCS.Enrichments, claimedCS.Proposals, claimedCS.Evidence, revAlias, nextRound)
+
+			var revTargetLocations []string
+			for _, fid := range th.FindingIDs {
+				if enr, ok := claimedCS.Enrichments[fid]; ok && enr.Lineage.ReviewerAlias == revAlias && strings.TrimSpace(enr.Lineage.ClaimLocation) != "" {
+					revTargetLocations = append(revTargetLocations, enr.Lineage.ClaimLocation)
+				}
+			}
+			if len(revTargetLocations) == 0 {
+				revTargetLocations = targetLocations
+			}
+
+			var valMu sync.Mutex
+			parseRetries := map[int]int{}
+			rule1Retried := map[int]bool{}
+			acceptedTurns := map[debateTurnKey]*collab.DebateTurnOutput{}
+
+			out, rerr := eng.RunRound(turnCtx, engine.RoundRequest{
+				AuditID:          sess.AuditID,
+				AttemptID:        attemptID,
+				Round:            nextRound,
+				ReviewerAlias:    revAlias,
+				AuditType:        sess.AuditType,
+				DeliveryMode:     sess.DeliveryMode,
+				Target:           targetModel,
+				FallbackTargets:  fallbacks,
+				AllowFailover:    allowFailover,
+				Sandbox:          sb,
+				SystemPrompt:     sysPrompt,
+				UserPrompt:       userPrompt,
+				ColdStart:        true,
+				MaxTurns:         maxTurns,
+				SoftContextBytes: dc.cfg.Defaults.SoftContextBytes,
+				HardContextBytes: dc.cfg.Defaults.HardContextBytes,
+				EgressPolicy:     egressPolicy,
+				CostLedger:       costLedger,
+				Validator: func(in engine.TurnValidationInput) engine.TurnValidationResult {
+					parsed, perr := collab.ParseDebateTurnOutput(in.RawAssistantText)
+					if perr != nil {
+						valMu.Lock()
+						retries := parseRetries[in.CandidateIndex]
+						if retries < 1 && in.Turn < in.MaxTurns {
+							parseRetries[in.CandidateIndex] = retries + 1
+							valMu.Unlock()
+							return engine.TurnValidationResult{
+								Accepted:    false,
+								RetryPrompt: fmt.Sprintf("Your response could not be parsed as a valid DebateTurnOutput JSON (%v). Emit ONLY a single valid JSON object matching the DebateTurnOutput schema now.", perr),
+							}
+						}
+						valMu.Unlock()
+						return engine.TurnValidationResult{
+							FatalErr: fmt.Errorf("failed to parse DebateTurnOutput after turn %d: %w", in.Turn, perr),
+						}
+					}
+
+					allowed, rule1Note := collab.EnforceWithdrawalFreshEvidence(parsed, revTargetLocations, in.Evidence)
+					if !allowed {
+						valMu.Lock()
+						retried := rule1Retried[in.CandidateIndex]
+						if !retried && in.Turn < in.MaxTurns {
+							rule1Retried[in.CandidateIndex] = true
+							valMu.Unlock()
+							return engine.TurnValidationResult{
+								Accepted:            false,
+								AllowRule1ReadTools: true,
+								RetryPrompt:         rule1Note + ". Call read_file or git_diff on the cited file range(s) now to verify directly, then re-emit DebateTurnOutput JSON.",
+							}
+						}
+						valMu.Unlock()
+						return engine.TurnValidationResult{
+							FatalErr: errors.New(rule1Note),
+						}
+					}
+
+					valMu.Lock()
+					acceptedTurns[debateTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = parsed
+					valMu.Unlock()
+					return engine.TurnValidationResult{Accepted: true}
+				},
+				IsCancelled: func() bool {
+					return turnCtx.Err() != nil || dc.store.IsCancelRequestedForAttempt(sess.AuditID, attemptID)
+				},
+			}, onProgress)
+
+			var accepted *collab.DebateTurnOutput
+			if rerr == nil {
+				valMu.Lock()
+				accepted = acceptedTurns[debateTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
+				valMu.Unlock()
+				if accepted == nil {
+					rerr = fmt.Errorf("missing authoritative DebateTurnOutput validation for reviewer %s (candidate=%d turn=%d)", revAlias, out.WinningCandidateIndex, out.FinalTurn)
+				}
+			}
+			results[idx] = debateExecResult{
+				alias:   revAlias,
+				roleID:  roleID,
+				turn:    accepted,
+				outcome: out,
+				err:     rerr,
+			}
+		}(i, alias)
+	}
+	wg.Wait()
+
+	costSnap := costLedger.Snapshot()
+	hasCostData := costSnap.BudgetUSD > 0 || len(costSnap.Entries) > 0 || costSnap.SpentUSD > 0 || costSnap.ReservedUSD > 0 || costSnap.UncertainUSD > 0 || costSnap.BoundViolated || priorCostSnap != nil
+
+	if turnCtx.Err() != nil {
+		released = true
+		_, _ = dc.collab.ReleaseCollabAttempt(sess.AuditID, attemptID, "cancelled", "cancelled by user", func(st *persistence.CollabState) error {
+			if hasCostData {
+				st.CostLedger = costSnap
+			}
+			if collab.ValidateTransition(st.CollaborationState, types.CollabCancelled) == nil {
+				st.CollaborationState = types.CollabCancelled
+			}
+			return nil
+		})
+		return nil, turnCtx.Err()
+	}
+
+	var succeeded []debateExecResult
+	var warnings []string
+	warnings = append(warnings, trustWarnings...)
+	var firstErr error
+	for _, r := range results {
+		warnings = appendUniqueWarnings(warnings, r.outcome.Warnings...)
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			warnings = appendUniqueWarnings(warnings, fmt.Sprintf("reviewer %s debate turn failed: %v", r.alias, r.err))
+			continue
+		}
+		succeeded = append(succeeded, r)
+	}
+
+	if len(succeeded) == 0 {
+		released = true
+		errMsg := "all targeted reviewers failed during debate turn"
+		if firstErr != nil {
+			errMsg = firstErr.Error()
+		}
+		_, _ = dc.collab.ReleaseCollabAttempt(sess.AuditID, attemptID, "failed", errMsg, func(st *persistence.CollabState) error {
+			if hasCostData {
+				st.CostLedger = costSnap
+			}
+			if collab.ValidateTransition(st.CollaborationState, types.CollabFailed) == nil {
+				st.CollaborationState = types.CollabFailed
+			}
+			return nil
+		})
+		return nil, firstErr
+	}
+
+	needVerifier := false
+	releasedCS, relErr := dc.collab.ReleaseCollabAttempt(sess.AuditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
+		now := time.Now().UTC()
+		if hasCostData {
+			st.CostLedger = costSnap
+		}
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
+		}
+		idx := findThreadIdxByID(st.Threads, threadID)
+		if idx < 0 {
+			return fmt.Errorf("discussion thread %q not found on release", threadID)
+		}
+		th := &st.Threads[idx]
+		th.CurrentRound = nextRound
+		th.Participants = appendUniqueOrderedString(th.Participants, targets...)
+
+		// Index existing claimed paths/files in this thread and existing evidence digests.
+		knownClaimPaths := map[string]bool{}
+		for _, fid := range th.FindingIDs {
+			if enr, ok := st.Enrichments[fid]; ok {
+				for _, af := range enr.AffectedFiles {
+					knownClaimPaths[filepath.ToSlash(af)] = true
+				}
+			}
+		}
+		knownFileEv := map[string]bool{}
+		knownCmdEv := map[string]bool{}
+		for _, ev := range st.Evidence {
+			if ev.Kind == types.EvidenceFileSpan && ev.Path != "" {
+				knownFileEv[fmt.Sprintf("%s:%d-%d:%s", filepath.ToSlash(ev.Path), ev.StartLine, ev.EndLine, ev.ContentSHA256)] = true
+			}
+			if ev.Kind == types.EvidenceVerifyCommand && ev.CommandID != "" {
+				knownCmdEv[ev.CommandID+"\x00"+ev.OutputDigest] = true
+			}
+		}
+
+		addedEvidenceCount := 0
+		addedProposalCount := 0
+		anyConclusionChanged := false
+		convergedCount := 0
+
+		for _, r := range succeeded {
+			var msgEvIDs []string
+			var msgPropIDs []string
+
+			for _, cmd := range r.outcome.ExecutedCmds {
+				outDigest := types.SHA256Hex([]byte(cmd.Output))
+				ck := cmd.CommandID + "\x00" + outDigest
+				if knownCmdEv[ck] {
+					continue
+				}
+				knownCmdEv[ck] = true
+				exitCode := cmd.ExitCode
+				ev := types.EvidenceReference{
+					ID:             collab.NewEvidenceID(),
+					Kind:           types.EvidenceVerifyCommand,
+					FindingIDs:     slices.Clone(th.FindingIDs),
+					CommandID:      cmd.CommandID,
+					Command:        slices.Clone(cmd.Command),
+					ExitCode:       &exitCode,
+					OutputDigest:   outDigest,
+					Summary:        fmt.Sprintf("command %s executed (exit_code=%d)", cmd.CommandID, exitCode),
+					ServerObserved: true,
+					CreatedBy:      r.alias,
+					CreatedAt:      now,
+				}
+				st.Evidence = append(st.Evidence, ev)
+				msgEvIDs = append(msgEvIDs, ev.ID)
+				addedEvidenceCount++
+			}
+
+			for _, fe := range r.outcome.InspectedEvidence {
+				if fe.Path == "" {
+					continue
+				}
+				normPath := filepath.ToSlash(fe.Path)
+				sha := fe.SourceContentSHA256
+				if sha == "" {
+					sha = fe.ContentSHA256
+				}
+				fk := fmt.Sprintf("%s:%d-%d:%s", normPath, fe.StartLine, fe.EndLine, sha)
+				if knownFileEv[fk] {
+					continue
+				}
+				// Record server-observed file evidence when it is a novel path outside already-claimed files
+				// or when the reviewer explicitly verifies/revises/withdraws with fresh evidence.
+				isNovelPath := !knownClaimPaths[normPath]
+				isPositionResolution := r.turn.Stance == types.StanceWithdraw || r.turn.Stance == types.StanceRevise || r.turn.Stance == types.StanceVerify
+				if isNovelPath || isPositionResolution {
+					knownFileEv[fk] = true
+					ev := types.EvidenceReference{
+						ID:             collab.NewEvidenceID(),
+						Kind:           types.EvidenceFileSpan,
+						FindingIDs:     slices.Clone(th.FindingIDs),
+						Path:           normPath,
+						StartLine:      fe.StartLine,
+						EndLine:        fe.EndLine,
+						ContentSHA256:  sha,
+						Summary:        fmt.Sprintf("inspected file span %s:%d-%d", normPath, fe.StartLine, fe.EndLine),
+						ServerObserved: true,
+						CreatedBy:      r.alias,
+						CreatedAt:      now,
+					}
+					st.Evidence = append(st.Evidence, ev)
+					msgEvIDs = append(msgEvIDs, ev.ID)
+					if isNovelPath {
+						addedEvidenceCount++
+					}
+				}
+			}
+
+			if r.turn.Proposal != nil {
+				prop, perr := appendProposalToState(st, th.ID, r.alias, "reviewer", &transport.DiscussProposalInput{
+					Title:          r.turn.Proposal.Title,
+					Summary:        r.turn.Proposal.Summary,
+					Approach:       r.turn.Proposal.Approach,
+					Tradeoffs:      r.turn.Proposal.Tradeoffs,
+					Risks:          r.turn.Proposal.Risks,
+					EffortEstimate: r.turn.Proposal.EffortEstimate,
+					AffectedFiles:  r.turn.Proposal.AffectedFiles,
+				}, msgEvIDs, now)
+				if perr != nil {
+					return perr
+				}
+				msgPropIDs = append(msgPropIDs, prop.ID)
+				addedProposalCount++
+			}
+
+			if r.turn.ConclusionChanged || r.turn.Stance == types.StanceWithdraw || r.turn.Stance == types.StanceRevise {
+				anyConclusionChanged = true
+			}
+			if r.turn.Stance == types.StanceWithdraw || r.turn.Stance == types.StanceRevise || (r.turn.Stance == types.StanceVerify && r.turn.ConclusionChanged) {
+				convergedCount++
+			}
+
+			th.Messages = append(th.Messages, types.DiscussionMessage{
+				ID:                collab.NewMessageID(),
+				ThreadID:          th.ID,
+				Sequence:          len(th.Messages) + 1,
+				Round:             nextRound,
+				Author:            r.alias,
+				AuthorType:        "reviewer",
+				RoleID:            r.roleID,
+				Stance:            r.turn.Stance,
+				Content:           r.turn.Content,
+				EvidenceRefs:      msgEvIDs,
+				ProposalIDs:       msgPropIDs,
+				ConclusionChanged: r.turn.ConclusionChanged,
+				CreatedAt:         now,
+			})
+		}
+
+		allConverged := convergedCount == len(succeeded)
+		if allConverged {
+			th.Status = types.ThreadConverged
+			th.StagnantTurns = 0
+			sum := collab.BuildThreadSummary(*th, st.Proposals, st.Evidence, now)
+			th.Summary = &sum
+			if err := collab.ValidateTransition(st.CollaborationState, types.CollabDecisionPending); err != nil {
+				return err
+			}
+			st.CollaborationState = types.CollabDecisionPending
+			st.PendingDecisionThreadIDs = appendUniqueOrderedString(st.PendingDecisionThreadIDs, th.ID)
+			if opKey != "" {
+				if st.AppliedOpIDs == nil {
+					st.AppliedOpIDs = map[string]types.OpReceipt{}
+				}
+				st.AppliedOpIDs[opKey] = types.OpReceipt{
+					Key:                opKey,
+					RequestFingerprint: idempFP,
+					ResourceID:         th.ID,
+					Round:              th.CurrentRound,
+					Status:             "applied",
+					RecordedAt:         now,
+				}
+			}
+		} else {
+			stalled := collab.UpdateStalemateCounter(th, addedEvidenceCount, addedProposalCount, anyConclusionChanged)
+			if stalled {
+				th.Status = types.ThreadStalled
+			}
+			maxR := th.MaxRounds
+			if maxR <= 0 {
+				maxR = collab.DefaultMaxDiscussionRounds
+			}
+			needVerifier = stalled || th.CurrentRound >= maxR
+			if !needVerifier && opKey != "" {
+				if st.AppliedOpIDs == nil {
+					st.AppliedOpIDs = map[string]types.OpReceipt{}
+				}
+				st.AppliedOpIDs[opKey] = types.OpReceipt{
+					Key:                opKey,
+					RequestFingerprint: idempFP,
+					ResourceID:         th.ID,
+					Round:              th.CurrentRound,
+					Status:             "applied",
+					RecordedAt:         now,
+				}
+			}
+		}
+		th.UpdatedAt = now
+		return nil
+	})
+	released = true
+	if relErr != nil {
+		return nil, relErr
+	}
+
+	if needVerifier {
+		resp, verr := dc.runInternalVerifierAndFinalize(ctx, sess, threadID, verifyCommands, idempKey, opKey, idempFP, detailMode)
+		if verr != nil {
+			return nil, verr
+		}
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, warnings...)
+		return resp, nil
+	}
+	return buildDiscussResponse(releasedCS, threadID, detailMode, false, warnings), nil
+}
+
+func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
+	ctx context.Context,
+	sess *persistence.Session,
+	threadID string,
+	verifyCommands []string,
+	idempKey, opKey, idempFP string,
+	detailMode string,
+) (*transport.DiscussResponse, error) {
+	preCS, err := dc.collab.Load(sess.AuditID)
+	if err != nil {
+		return nil, err
+	}
+	if err := collab.ValidateTransition(preCS.CollaborationState, types.CollabVerificationRunning); err != nil {
+		return nil, err
+	}
+
+	ws := session.ResolveSessionWorkspace(sess)
+	sb, trustedCmds, trustWarnings, err := buildWorkspaceSandbox(ws, sess.AuditType, dc.cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	claimedCS, valAttemptID, err := dc.collab.ClaimCollabAttempt(sess.AuditID, types.CollabAttemptValidate, threadID, "", types.CollabVerificationRunning)
+	if err != nil {
+		return nil, err
+	}
+	verifyCtx, verifyCancel := context.WithCancel(ctx)
+	doneCh := dc.registerActiveExec(sess.AuditID, valAttemptID, verifyCancel)
+	released := false
+	defer func() {
+		dc.unregisterActiveExec(sess.AuditID, valAttemptID, doneCh)
+		verifyCancel()
+		if !released {
+			_, _ = dc.collab.ReleaseCollabAttempt(sess.AuditID, valAttemptID, "failed", "verification aborted", func(st *persistence.CollabState) error {
+				if collab.ValidateTransition(st.CollaborationState, types.CollabFailed) == nil {
+					st.CollaborationState = types.CollabFailed
+				}
+				return nil
+			})
+		}
+	}()
+
+	thIdx := findThreadIdxByID(claimedCS.Threads, threadID)
+	if thIdx < 0 {
+		return nil, fmt.Errorf("discussion thread %q not found for verification", threadID)
+	}
+	th := claimedCS.Threads[thIdx]
+
+	snapshotSHA := ""
+	if sb != nil {
+		gitCtx := sb.CollectTrustedGitContext(verifyCtx, sess.Request.DiffBase, sess.DeliveryMode)
+		if gitCtx.Available && gitCtx.HeadFullSHA != "" {
+			snapshotSHA = gitCtx.HeadFullSHA
+		}
+	}
+
+	now := time.Now().UTC()
+	verifyRes := collab.VerifyEvidenceRefs(verifyCtx, collab.VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     snapshotSHA,
+		FindingIDs:      slices.Clone(th.FindingIDs),
+		Enrichments:     claimedCS.Enrichments,
+		TrustedCommands: trustedCmds,
+		CommandIDs:      slices.Clone(verifyCommands),
+		CreatedBy:       "internal-verifier",
+		Now:             now,
+	})
+
+	if verifyCtx.Err() != nil {
+		released = true
+		_, _ = dc.collab.ReleaseCollabAttempt(sess.AuditID, valAttemptID, "cancelled", "cancelled by user", func(st *persistence.CollabState) error {
+			if collab.ValidateTransition(st.CollaborationState, types.CollabCancelled) == nil {
+				st.CollaborationState = types.CollabCancelled
+			}
+			return nil
+		})
+		return nil, verifyCtx.Err()
+	}
+
+	warnings := append([]string{}, trustWarnings...)
+	warnings = appendUniqueWarnings(warnings, verifyRes.Warnings...)
+
+	finalizedCS, relErr := dc.collab.ReleaseCollabAttempt(sess.AuditID, valAttemptID, "completed", "", func(st *persistence.CollabState) error {
+		commitNow := time.Now().UTC()
+		if st.Enrichments == nil {
+			st.Enrichments = map[string]types.FindingEnrichment{}
+		}
+		for cid, updatedEnr := range verifyRes.UpdatedEnrichments {
+			st.Enrichments[cid] = updatedEnr
+		}
+		st.Evidence = append(st.Evidence, verifyRes.NewEvidence...)
+
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
+		}
+		idx := findThreadIdxByID(st.Threads, threadID)
+		if idx < 0 {
+			return fmt.Errorf("discussion thread %q not found on verification release", threadID)
+		}
+		curTh := &st.Threads[idx]
+
+		var newEvIDs []string
+		for _, ev := range verifyRes.NewEvidence {
+			newEvIDs = append(newEvIDs, ev.ID)
+		}
+
+		nextState, unresolvedReason := collab.EvaluateStalledOutcome(curTh.FindingIDs, st.Enrichments, st.Evidence)
+		if nextState == types.CollabDecisionPending {
+			if err := collab.ValidateTransition(st.CollaborationState, types.CollabDecisionPending); err != nil {
+				return err
+			}
+			st.CollaborationState = types.CollabDecisionPending
+			st.UnresolvedReason = ""
+			st.PendingDecisionThreadIDs = appendUniqueOrderedString(st.PendingDecisionThreadIDs, curTh.ID)
+			curTh.Messages = append(curTh.Messages, types.DiscussionMessage{
+				ID:           collab.NewMessageID(),
+				ThreadID:     curTh.ID,
+				Sequence:     len(curTh.Messages) + 1,
+				Round:        curTh.CurrentRound,
+				Author:       "internal-verifier",
+				AuthorType:   "verifier",
+				Stance:       types.StanceVerify,
+				Content:      fmt.Sprintf("Server-side verification completed with %d verified evidence record(s); ready for decision.", len(verifyRes.NewEvidence)),
+				EvidenceRefs: newEvIDs,
+				CreatedAt:    commitNow,
+			})
+		} else {
+			if err := collab.ValidateTransition(st.CollaborationState, types.CollabDiscussionActive); err != nil {
+				return err
+			}
+			if err := collab.ValidateTransition(types.CollabDiscussionActive, types.CollabUnresolved); err != nil {
+				return err
+			}
+			st.CollaborationState = types.CollabUnresolved
+			st.UnresolvedReason = unresolvedReason
+			st.PendingDecisionThreadIDs = removeString(st.PendingDecisionThreadIDs, curTh.ID)
+			curTh.Status = types.ThreadUnresolved
+			curTh.UnresolvedReason = unresolvedReason
+			curTh.Messages = append(curTh.Messages, types.DiscussionMessage{
+				ID:           collab.NewMessageID(),
+				ThreadID:     curTh.ID,
+				Sequence:     len(curTh.Messages) + 1,
+				Round:        curTh.CurrentRound,
+				Author:       "internal-verifier",
+				AuthorType:   "verifier",
+				Stance:       types.StanceVerify,
+				Content:      fmt.Sprintf("Server-side verification could not qualify all findings (%s).", unresolvedReason),
+				EvidenceRefs: newEvIDs,
+				CreatedAt:    commitNow,
+			})
+		}
+
+		sum := collab.BuildThreadSummary(*curTh, st.Proposals, st.Evidence, commitNow)
+		curTh.Summary = &sum
+		curTh.UpdatedAt = commitNow
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         curTh.ID,
+				Round:              curTh.CurrentRound,
+				Status:             "applied",
+				RecordedAt:         commitNow,
+			}
+		}
+		return nil
+	})
+	released = true
+	if relErr != nil {
+		return nil, relErr
+	}
+	return buildDiscussResponse(finalizedCS, threadID, detailMode, false, warnings), nil
+}

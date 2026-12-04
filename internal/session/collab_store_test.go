@@ -525,4 +525,702 @@ func TestCollabStoreSymlinkRefusal(t *testing.T) {
 	if _, err := cs.UpdateTx("aud_sym", func(*persistence.CollabState) error { return nil }); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
 		t.Fatalf("UpdateTx symlink expected symlink error, got %v", err)
 	}
+	if _, _, err := cs.FinalizeInterruptedCollab("aud_sym", true); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+		t.Fatalf("FinalizeInterruptedCollab symlink expected symlink error, got %v", err)
+	}
+}
+
+func TestCollabStorePhase2DeepCloneIsolation(t *testing.T) {
+	if cloneCollabState(nil) != nil {
+		t.Fatalf("cloneCollabState(nil) must return nil")
+	}
+
+	cs := NewCollabStore(t.TempDir())
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	cs.now = func() time.Time { return t0 }
+
+	exitZero := 0
+	var captured *persistence.CollabState
+	st1, err := cs.UpdateTx("aud_phase2_clone", func(st *persistence.CollabState) error {
+		captured = st
+		st.CollaborationState = types.CollabDiscussionActive
+		st.PendingDecisionThreadIDs = []string{"thr_1", "thr_2"}
+		st.UnresolvedReason = "awaiting benchmark"
+		st.ActiveAttempt = &types.CollabActiveAttempt{
+			AttemptID: "att_live_1",
+			OwnerPID:  os.Getpid(),
+			Kind:      types.CollabAttemptDiscuss,
+			ThreadID:  "thr_1",
+			TaskID:    "tsk_1",
+			StartedAt: t0,
+		}
+		st.AttemptLog = []types.CollabAttemptRecord{
+			{
+				AttemptID:   "att_prev",
+				Kind:        types.CollabAttemptBaseline,
+				Status:      "completed",
+				StartedAt:   t0.Add(-time.Minute),
+				CompletedAt: t0,
+			},
+		}
+		st.Enrichments = map[string]types.FindingEnrichment{
+			"fnd:r1:codex:F-001#1": {
+				FindingID: "fnd:r1:codex:F-001#1",
+				Lineage: types.FindingLineage{
+					CanonicalID:   "fnd:r1:codex:F-001#1",
+					RawID:         "F-001",
+					DisplayID:     "F-001",
+					OriginType:    "reviewer",
+					ReviewerAlias: "codex",
+					SourceRound:   1,
+				},
+				Severity:          types.SeverityHigh,
+				Category:          types.CategoryReliability,
+				RequirementClass:  types.ReqExplicit,
+				EvidenceRefs:      []string{"ev_1", "ev_2"},
+				AffectedFiles:     []string{"internal/session/collab_store.go"},
+				ReproductionSteps: []string{"step 1", "step 2"},
+				ValidationState:   types.ValidationConfirmed,
+			},
+		}
+		st.Evidence = []types.EvidenceReference{
+			{
+				ID:             "ev_1",
+				Kind:           types.EvidenceVerifyCommand,
+				FindingIDs:     []string{"fnd:r1:codex:F-001#1"},
+				Command:        []string{"go", "test", "./..."},
+				ExitCode:       &exitZero,
+				ServerObserved: true,
+				CreatedAt:      t0,
+			},
+			{
+				ID:        "ev_nil_exit",
+				Kind:      types.EvidenceFileSpan,
+				Path:      "internal/session/collab_store.go",
+				CreatedAt: t0,
+			},
+		}
+		st.Threads = []types.DiscussionThread{
+			{
+				ID:           "thr_1",
+				AuditID:      "aud_phase2_clone",
+				Topic:        "Crash recovery ownership",
+				FindingIDs:   []string{"fnd:r1:codex:F-001#1"},
+				Participants: []string{"primary", "codex"},
+				Status:       types.ThreadOpen,
+				CurrentRound: 1,
+				MaxRounds:    4,
+				Messages: []types.DiscussionMessage{
+					{
+						ID:           "msg_1",
+						ThreadID:     "thr_1",
+						Sequence:     1,
+						Round:        1,
+						Author:       "codex",
+						AuthorType:   "reviewer",
+						Stance:       types.StanceClaim,
+						Content:      "Need PID check",
+						EvidenceRefs: []string{"ev_1"},
+						ProposalIDs:  []string{"prop_1"},
+						CreatedAt:    t0,
+					},
+				},
+				Summary: &types.ThreadSummary{
+					OriginalClaim:        "Need PID check",
+					CompetingProposals:   []string{"prop_1"},
+					KeyCounterarguments:  []string{"counter_1"},
+					VerifiedEvidenceRefs: []string{"ev_1"},
+					UnresolvedQuestions:  []string{"q_1"},
+					GeneratedAt:          t0,
+				},
+				CreatedAt: t0,
+				UpdatedAt: t0,
+			},
+		}
+		st.Proposals = []types.TechnicalProposal{
+			{
+				ID:            "prop_1",
+				ThreadID:      "thr_1",
+				Author:        "primary",
+				AuthorType:    "primary",
+				Title:         "Atomic PID check",
+				Summary:       "Use UpdateTx",
+				AffectedFiles: []string{"internal/session/collab_store.go"},
+				EvidenceRefs:  []string{"ev_1"},
+				Status:        "PROPOSED",
+				Revision:      1,
+				CreatedAt:     t0,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateTx phase2 seed: %v", err)
+	}
+
+	// Snapshot expected pristine state from direct clone before mutating everything.
+	expected := cloneCollabState(st1)
+
+	// Mutate EVERY nested reference field on BOTH returned st1 and captured callback pointer.
+	mutateAll := func(s *persistence.CollabState, tag string) {
+		s.PendingDecisionThreadIDs[0] = "tampered_" + tag
+		s.ActiveAttempt.AttemptID = "tampered_" + tag
+		s.ActiveAttempt.OwnerPID = -99
+		s.AttemptLog[0].Status = "tampered_" + tag
+
+		enr := s.Enrichments["fnd:r1:codex:F-001#1"]
+		enr.EvidenceRefs[0] = "tampered_" + tag
+		enr.AffectedFiles[0] = "tampered_" + tag
+		enr.ReproductionSteps[0] = "tampered_" + tag
+		s.Enrichments["fnd:r1:codex:F-001#1"] = enr
+		s.Enrichments["injected_"+tag] = types.FindingEnrichment{FindingID: "injected"}
+
+		s.Evidence[0].FindingIDs[0] = "tampered_" + tag
+		s.Evidence[0].Command[0] = "tampered_" + tag
+		*s.Evidence[0].ExitCode = 77
+
+		s.Threads[0].FindingIDs[0] = "tampered_" + tag
+		s.Threads[0].Participants[0] = "tampered_" + tag
+		s.Threads[0].Messages[0].EvidenceRefs[0] = "tampered_" + tag
+		s.Threads[0].Messages[0].ProposalIDs[0] = "tampered_" + tag
+		s.Threads[0].Summary.OriginalClaim = "tampered_" + tag
+		s.Threads[0].Summary.CompetingProposals[0] = "tampered_" + tag
+		s.Threads[0].Summary.KeyCounterarguments[0] = "tampered_" + tag
+		s.Threads[0].Summary.VerifiedEvidenceRefs[0] = "tampered_" + tag
+		s.Threads[0].Summary.UnresolvedQuestions[0] = "tampered_" + tag
+
+		s.Proposals[0].AffectedFiles[0] = "tampered_" + tag
+		s.Proposals[0].EvidenceRefs[0] = "tampered_" + tag
+	}
+
+	mutateAll(st1, "returned")
+	mutateAll(captured, "callback")
+	exitZero = 999
+
+	// Both the direct clone (expected) and disk Load must remain completely unaffected.
+	loaded, err := cs.Load("aud_phase2_clone")
+	if err != nil {
+		t.Fatalf("Load aud_phase2_clone: %v", err)
+	}
+	if !reflect.DeepEqual(loaded, expected) {
+		t.Fatalf("deep-clone isolation failed:\n loaded:   %+v\n expected: %+v", loaded, expected)
+	}
+	if loaded.ActiveAttempt.AttemptID != "att_live_1" ||
+		*loaded.Evidence[0].ExitCode != 0 ||
+		loaded.Enrichments["fnd:r1:codex:F-001#1"].EvidenceRefs[0] != "ev_1" ||
+		loaded.Enrichments["fnd:r1:codex:F-001#1"].AffectedFiles[0] != "internal/session/collab_store.go" ||
+		loaded.Enrichments["fnd:r1:codex:F-001#1"].ReproductionSteps[0] != "step 1" ||
+		loaded.Threads[0].Messages[0].EvidenceRefs[0] != "ev_1" ||
+		loaded.Threads[0].Messages[0].ProposalIDs[0] != "prop_1" ||
+		loaded.Threads[0].Summary.CompetingProposals[0] != "prop_1" ||
+		loaded.Threads[0].Summary.KeyCounterarguments[0] != "counter_1" ||
+		loaded.Threads[0].Summary.VerifiedEvidenceRefs[0] != "ev_1" ||
+		loaded.Threads[0].Summary.UnresolvedQuestions[0] != "q_1" ||
+		loaded.Proposals[0].AffectedFiles[0] != "internal/session/collab_store.go" ||
+		loaded.Proposals[0].EvidenceRefs[0] != "ev_1" {
+		t.Fatalf("unexpected mutated field in loaded state: %+v", loaded)
+	}
+}
+
+func TestCollabStoreFinalizeInterruptedCollabIndependentOfCompletedSession(t *testing.T) {
+	sessionsDir := t.TempDir()
+	coreStore, err := NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cs := NewCollabStore(sessionsDir)
+
+	t0 := time.Date(2026, 12, 4, 13, 0, 0, 0, time.UTC)
+	now := t0
+	cs.now = func() time.Time { return now }
+
+	const auditID = "aud_completed_core"
+
+	// Core session is ALREADY JobCompleted; collab recovery must be completely independent.
+	if err := coreStore.Save(&persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		AuditID:       auditID,
+		Status:        types.JobCompleted,
+		CreatedAt:     t0,
+		UpdatedAt:     t0,
+	}); err != nil {
+		t.Fatalf("coreStore.Save: %v", err)
+	}
+
+	// 1. Absent collab dir/file returns (nil, false, os.ErrNotExist) without creating dir or lock.
+	if st, changed, err := cs.FinalizeInterruptedCollab(auditID, false); !errors.Is(err, os.ErrNotExist) || st != nil || changed {
+		t.Fatalf("FinalizeInterruptedCollab(absent) = (%+v, %v, %v), want (nil, false, os.ErrNotExist)", st, changed, err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "collab")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("FinalizeInterruptedCollab(absent) created collab dir, stat err=%v", err)
+	}
+
+	// Ensure dead PID assumption holds on current OS.
+	const deadPID = 99999999
+	if isProcessAlive(deadPID) {
+		t.Fatalf("expected PID %d to be dead on test host", deadPID)
+	}
+
+	// 2. Seed collab state with dead-PID discuss attempt + existing thread history.
+	seeded, err := cs.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		st.CollaborationState = types.CollabDiscussionActive
+		st.ActiveAttempt = &types.CollabActiveAttempt{
+			AttemptID: "att_dead_discuss",
+			OwnerPID:  deadPID,
+			Kind:      types.CollabAttemptDiscuss,
+			ThreadID:  "thr_main",
+			TaskID:    "tsk_7",
+			StartedAt: t0,
+		}
+		st.Threads = []types.DiscussionThread{
+			{
+				ID:           "thr_main",
+				AuditID:      auditID,
+				Topic:        "Auth invariant",
+				Status:       types.ThreadOpen,
+				CurrentRound: 2,
+				MaxRounds:    4,
+				Messages: []types.DiscussionMessage{
+					{
+						ID:         "msg_1",
+						ThreadID:   "thr_main",
+						Sequence:   1,
+						Round:      1,
+						Author:     "codex",
+						AuthorType: "reviewer",
+						Stance:     types.StanceClaim,
+						Content:    "First committed claim",
+						CreatedAt:  t0,
+					},
+					{
+						ID:         "msg_2",
+						ThreadID:   "thr_main",
+						Sequence:   2,
+						Round:      2,
+						Author:     "primary",
+						AuthorType: "primary",
+						Stance:     types.StanceDefend,
+						Content:    "Second committed reply",
+						CreatedAt:  t0.Add(10 * time.Second),
+					},
+				},
+				CreatedAt: t0,
+				UpdatedAt: t0.Add(10 * time.Second),
+			},
+			{
+				ID:           "thr_unrelated",
+				AuditID:      auditID,
+				Topic:        "Other thread",
+				Status:       types.ThreadOpen,
+				CurrentRound: 1,
+				MaxRounds:    4,
+				CreatedAt:    t0,
+				UpdatedAt:    t0,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed collab state: %v", err)
+	}
+	if seeded.Revision != 1 {
+		t.Fatalf("seeded Revision = %d, want 1", seeded.Revision)
+	}
+
+	// Absent sibling audit when collab dir ALREADY exists must still not create file or lock.
+	if st, changed, err := cs.FinalizeInterruptedCollab("aud_never_created", false); !errors.Is(err, os.ErrNotExist) || st != nil || changed {
+		t.Fatalf("FinalizeInterruptedCollab(missing sibling) = (%+v, %v, %v), want (nil, false, os.ErrNotExist)", st, changed, err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "collab", "aud_never_created.lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("FinalizeInterruptedCollab(missing sibling) created lock file, stat err=%v", err)
+	}
+
+	// 3. Recover dead-PID attempt cleanly.
+	now = t0.Add(2 * time.Minute)
+	recovered, changed, err := cs.FinalizeInterruptedCollab(auditID, false)
+	if err != nil || !changed || recovered == nil {
+		t.Fatalf("FinalizeInterruptedCollab(dead) = (%+v, %v, %v), want changed=true, err=nil", recovered, changed, err)
+	}
+	if recovered.Revision != 2 {
+		t.Fatalf("recovered Revision = %d, want 2", recovered.Revision)
+	}
+	if recovered.ActiveAttempt != nil {
+		t.Fatalf("expected ActiveAttempt cleared, got %+v", recovered.ActiveAttempt)
+	}
+	if recovered.CollaborationState != types.CollabFailed {
+		t.Fatalf("CollaborationState = %q, want %q", recovered.CollaborationState, types.CollabFailed)
+	}
+	if len(recovered.AttemptLog) != 1 {
+		t.Fatalf("len(AttemptLog) = %d, want 1", len(recovered.AttemptLog))
+	}
+	rec := recovered.AttemptLog[0]
+	if rec.AttemptID != "att_dead_discuss" ||
+		rec.Kind != types.CollabAttemptDiscuss ||
+		rec.ThreadID != "thr_main" ||
+		rec.TaskID != "tsk_7" ||
+		rec.Status != "interrupted" ||
+		rec.Error != "collaboration attempt interrupted: owner process exited unexpectedly" ||
+		!rec.StartedAt.Equal(t0) ||
+		!rec.CompletedAt.Equal(now) {
+		t.Fatalf("unexpected interrupted AttemptLog record: %+v", rec)
+	}
+
+	// Verify thread preserved ALL prior messages and appended the interrupted marker.
+	thMain := recovered.Threads[0]
+	if len(thMain.Messages) != 3 {
+		t.Fatalf("len(thr_main.Messages) = %d, want 3", len(thMain.Messages))
+	}
+	if thMain.Messages[0].ID != "msg_1" || thMain.Messages[0].Content != "First committed claim" ||
+		thMain.Messages[1].ID != "msg_2" || thMain.Messages[1].Content != "Second committed reply" {
+		t.Fatalf("prior committed messages corrupted: %+v", thMain.Messages[:2])
+	}
+	marker := thMain.Messages[2]
+	if marker.ID != "msg_int_att_dead_discuss" ||
+		marker.ThreadID != "thr_main" ||
+		marker.Sequence != 3 ||
+		marker.Round != 2 ||
+		marker.Author != "system" ||
+		marker.AuthorType != "system" ||
+		marker.Stance != types.StanceSummarize ||
+		marker.Content != "previous debate turn interrupted before completion; prior history preserved" ||
+		!marker.Interrupted ||
+		!marker.CreatedAt.Equal(now) {
+		t.Fatalf("unexpected interrupted DiscussionMessage: %+v", marker)
+	}
+	if len(recovered.Threads[1].Messages) != 0 {
+		t.Fatalf("unrelated thread was modified: %+v", recovered.Threads[1])
+	}
+
+	// Verify core Session remained JobCompleted untouched.
+	coreSess, err := coreStore.Load(auditID)
+	if err != nil || coreSess.Status != types.JobCompleted {
+		t.Fatalf("core Session changed unexpectedly: sess=%+v err=%v", coreSess, err)
+	}
+
+	// 4. Calling FinalizeInterruptedCollab when ActiveAttempt == nil is a clean no-op (no revision bump).
+	now = t0.Add(3 * time.Minute)
+	noopSt, changed, err := cs.FinalizeInterruptedCollab(auditID, false)
+	if err != nil || changed || noopSt == nil {
+		t.Fatalf("FinalizeInterruptedCollab(nil active) = (%+v, %v, %v), want changed=false, err=nil", noopSt, changed, err)
+	}
+	if noopSt.Revision != 2 || !noopSt.UpdatedAt.Equal(t0.Add(2*time.Minute)) || len(noopSt.AttemptLog) != 1 {
+		t.Fatalf("no-op FinalizeInterruptedCollab mutated state: rev=%d updated=%v logLen=%d",
+			noopSt.Revision, noopSt.UpdatedAt, len(noopSt.AttemptLog))
+	}
+
+	// 5. Live PID must remain untouched when force == false, and finalize when force == true.
+	now = t0.Add(4 * time.Minute)
+	liveClaimed, liveAttemptID, err := cs.ClaimCollabAttempt(auditID, types.CollabAttemptValidate, "", "tsk_val", types.CollabVerificationRunning)
+	if err != nil || liveClaimed.Revision != 3 {
+		t.Fatalf("ClaimCollabAttempt live: st=%+v err=%v", liveClaimed, err)
+	}
+	now = t0.Add(5 * time.Minute)
+	untouched, changed, err := cs.FinalizeInterruptedCollab(auditID, false)
+	if err != nil || changed || untouched == nil {
+		t.Fatalf("FinalizeInterruptedCollab(live, force=false) = (%+v, %v, %v), want changed=false, err=nil", untouched, changed, err)
+	}
+	if untouched.Revision != 3 || untouched.ActiveAttempt == nil || untouched.ActiveAttempt.AttemptID != liveAttemptID || untouched.CollaborationState != types.CollabVerificationRunning {
+		t.Fatalf("live attempt was unexpectedly modified: %+v", untouched)
+	}
+
+	forced, changed, err := cs.FinalizeInterruptedCollab(auditID, true)
+	if err != nil || !changed || forced == nil {
+		t.Fatalf("FinalizeInterruptedCollab(live, force=true) = (%+v, %v, %v), want changed=true, err=nil", forced, changed, err)
+	}
+	if forced.Revision != 4 || forced.ActiveAttempt != nil || forced.CollaborationState != types.CollabFailed {
+		t.Fatalf("forced finalization state mismatch: %+v", forced)
+	}
+	if len(forced.AttemptLog) != 2 || forced.AttemptLog[1].AttemptID != liveAttemptID || forced.AttemptLog[1].Status != "interrupted" {
+		t.Fatalf("forced AttemptLog mismatch: %+v", forced.AttemptLog)
+	}
+	// Non-discuss attempt must NOT add messages to thr_main.
+	if len(forced.Threads[0].Messages) != 3 {
+		t.Fatalf("non-discuss finalize unexpectedly appended thread message: %+v", forced.Threads[0].Messages)
+	}
+
+	// 6. OwnerPID <= 0 is treated as orphaned and recovered even when force == false.
+	now = t0.Add(6 * time.Minute)
+	_, err = cs.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		st.CollaborationState = types.CollabReviewRunning
+		st.ActiveAttempt = &types.CollabActiveAttempt{
+			AttemptID: "att_zero_pid",
+			OwnerPID:  0,
+			Kind:      types.CollabAttemptBaseline,
+			StartedAt: now,
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed zero PID attempt: %v", err)
+	}
+	now = t0.Add(7 * time.Minute)
+	zeroRec, changed, err := cs.FinalizeInterruptedCollab(auditID, false)
+	if err != nil || !changed || zeroRec.ActiveAttempt != nil || zeroRec.CollaborationState != types.CollabFailed {
+		t.Fatalf("FinalizeInterruptedCollab(OwnerPID=0) failed: st=%+v changed=%v err=%v", zeroRec, changed, err)
+	}
+	if got := cs.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
+	}
+}
+
+func TestCollabStoreClaimAndReleaseAttemptOwnershipAndRace(t *testing.T) {
+	sessionsDir := t.TempDir()
+	cs := NewCollabStore(sessionsDir)
+	t0 := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	now := t0
+	cs.now = func() time.Time { return now }
+
+	// Absent audit ReleaseCollabAttempt fails with ErrCollabAttemptMismatch without creating collab dir.
+	mutateRan := false
+	if _, err := cs.ReleaseCollabAttempt("aud_missing", "att_1", "completed", "", func(*persistence.CollabState) error {
+		mutateRan = true
+		return nil
+	}); !errors.Is(err, ErrCollabAttemptMismatch) {
+		t.Fatalf("ReleaseCollabAttempt(absent) err = %v, want ErrCollabAttemptMismatch", err)
+	}
+	if mutateRan {
+		t.Fatalf("ReleaseCollabAttempt(absent) must not invoke mutate")
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "collab")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReleaseCollabAttempt(absent) created collab dir, stat err=%v", err)
+	}
+
+	const auditID = "aud_attempt_owner"
+
+	// 1. Claim on fresh audit succeeds.
+	claimed, attempt1, err := cs.ClaimCollabAttempt(auditID, types.CollabAttemptDiscuss, "thr_1", "", types.CollabDiscussionActive)
+	if err != nil {
+		t.Fatalf("ClaimCollabAttempt #1: %v", err)
+	}
+	if !strings.HasPrefix(attempt1, "att_") || claimed.Revision != 1 {
+		t.Fatalf("unexpected claim #1: attempt=%q rev=%d", attempt1, claimed.Revision)
+	}
+	if claimed.ActiveAttempt == nil ||
+		claimed.ActiveAttempt.AttemptID != attempt1 ||
+		claimed.ActiveAttempt.OwnerPID != os.Getpid() ||
+		claimed.ActiveAttempt.Kind != types.CollabAttemptDiscuss ||
+		claimed.ActiveAttempt.ThreadID != "thr_1" ||
+		claimed.CollaborationState != types.CollabDiscussionActive {
+		t.Fatalf("unexpected ActiveAttempt after claim #1: %+v", claimed)
+	}
+
+	// 2. Concurrent live ClaimCollabAttempt rejected with ErrCollabAttemptActive.
+	if _, _, err := cs.ClaimCollabAttempt(auditID, types.CollabAttemptValidate, "", "", types.CollabVerificationRunning); !errors.Is(err, ErrCollabAttemptActive) {
+		t.Fatalf("ClaimCollabAttempt while live err = %v, want ErrCollabAttemptActive", err)
+	}
+
+	// 3. ReleaseCollabAttempt with mismatched or empty attemptID rejected with ErrCollabAttemptMismatch (INV-7).
+	for _, badAttempt := range []string{"", "   ", "att_wrong_owner"} {
+		mutateRan = false
+		if _, err := cs.ReleaseCollabAttempt(auditID, badAttempt, "completed", "", func(*persistence.CollabState) error {
+			mutateRan = true
+			return nil
+		}); !errors.Is(err, ErrCollabAttemptMismatch) {
+			t.Fatalf("ReleaseCollabAttempt(%q) err = %v, want ErrCollabAttemptMismatch", badAttempt, err)
+		}
+		if mutateRan {
+			t.Fatalf("ReleaseCollabAttempt(%q) must not invoke mutate on mismatch", badAttempt)
+		}
+	}
+
+	// 4. ReleaseCollabAttempt aborts cleanly if mutate returns an error (including os.ErrNotExist).
+	if _, err := cs.ReleaseCollabAttempt(auditID, attempt1, "completed", "", func(*persistence.CollabState) error {
+		return os.ErrNotExist
+	}); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrCollabAttemptMismatch) {
+		t.Fatalf("ReleaseCollabAttempt mutate os.ErrNotExist = %v, want os.ErrNotExist without ErrCollabAttemptMismatch", err)
+	}
+	stillHeld, err := cs.Load(auditID)
+	if err != nil || stillHeld.ActiveAttempt == nil || stillHeld.ActiveAttempt.AttemptID != attempt1 || stillHeld.Revision != 1 {
+		t.Fatalf("aborted ReleaseCollabAttempt mutated persisted state: st=%+v err=%v", stillHeld, err)
+	}
+
+	// 5. Valid ReleaseCollabAttempt atomically appends AttemptLog, clears ActiveAttempt, and applies mutate.
+	now = t0.Add(time.Minute)
+	released, err := cs.ReleaseCollabAttempt(auditID, attempt1, "completed", "", func(st *persistence.CollabState) error {
+		st.CollaborationState = types.CollabFindingsAvailable
+		st.Threads = append(st.Threads, types.DiscussionThread{
+			ID:           "thr_1",
+			AuditID:      auditID,
+			Topic:        "Debate topic",
+			Status:       types.ThreadOpen,
+			CurrentRound: 1,
+			MaxRounds:    4,
+			Messages: []types.DiscussionMessage{
+				{
+					ID:         "msg_1",
+					ThreadID:   "thr_1",
+					Sequence:   1,
+					Round:      1,
+					Author:     "primary",
+					AuthorType: "primary",
+					Stance:     types.StancePropose,
+					Content:    "Committed turn 1",
+					CreatedAt:  now,
+				},
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReleaseCollabAttempt valid: %v", err)
+	}
+	if released.Revision != 2 || released.ActiveAttempt != nil || released.CollaborationState != types.CollabFindingsAvailable {
+		t.Fatalf("unexpected state after release: %+v", released)
+	}
+	if len(released.AttemptLog) != 1 || released.AttemptLog[0].AttemptID != attempt1 || released.AttemptLog[0].Status != "completed" {
+		t.Fatalf("unexpected AttemptLog after release: %+v", released.AttemptLog)
+	}
+	if len(released.Threads) != 1 || len(released.Threads[0].Messages) != 1 {
+		t.Fatalf("mutate changes missing after release: %+v", released.Threads)
+	}
+
+	// Releasing again when ActiveAttempt == nil must fail with ErrCollabAttemptMismatch.
+	if _, err := cs.ReleaseCollabAttempt(auditID, attempt1, "completed", "", nil); !errors.Is(err, ErrCollabAttemptMismatch) {
+		t.Fatalf("double ReleaseCollabAttempt err = %v, want ErrCollabAttemptMismatch", err)
+	}
+
+	// 6. ClaimCollabAttempt auto-recovers a dead-PID attempt inline before claiming the new attempt!
+	const deadPID = 99999999
+	if isProcessAlive(deadPID) {
+		t.Fatalf("expected PID %d to be dead", deadPID)
+	}
+	now = t0.Add(2 * time.Minute)
+	_, err = cs.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		st.CollaborationState = types.CollabDiscussionActive
+		st.ActiveAttempt = &types.CollabActiveAttempt{
+			AttemptID: "att_stale_dead",
+			OwnerPID:  deadPID,
+			Kind:      types.CollabAttemptDiscuss,
+			ThreadID:  "thr_1",
+			StartedAt: now,
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("inject dead attempt: %v", err)
+	}
+
+	now = t0.Add(3 * time.Minute)
+	reclaimed, attempt2, err := cs.ClaimCollabAttempt(auditID, types.CollabAttemptValidate, "", "tsk_verify", types.CollabVerificationRunning)
+	if err != nil {
+		t.Fatalf("ClaimCollabAttempt auto-recover dead PID: %v", err)
+	}
+	if reclaimed.Revision != 4 {
+		t.Fatalf("auto-recover claim Revision = %d, want 4 (single atomic publish)", reclaimed.Revision)
+	}
+	if reclaimed.ActiveAttempt == nil || reclaimed.ActiveAttempt.AttemptID != attempt2 || reclaimed.ActiveAttempt.OwnerPID != os.Getpid() {
+		t.Fatalf("unexpected ActiveAttempt after auto-recover: %+v", reclaimed.ActiveAttempt)
+	}
+	if reclaimed.CollaborationState != types.CollabVerificationRunning {
+		t.Fatalf("CollaborationState = %q, want %q", reclaimed.CollaborationState, types.CollabVerificationRunning)
+	}
+	if len(reclaimed.AttemptLog) != 2 ||
+		reclaimed.AttemptLog[1].AttemptID != "att_stale_dead" ||
+		reclaimed.AttemptLog[1].Status != "interrupted" {
+		t.Fatalf("expected inline interrupted log entry for dead attempt, got %+v", reclaimed.AttemptLog)
+	}
+	if len(reclaimed.Threads[0].Messages) != 2 ||
+		reclaimed.Threads[0].Messages[0].ID != "msg_1" ||
+		reclaimed.Threads[0].Messages[1].ID != "msg_int_att_stale_dead" ||
+		!reclaimed.Threads[0].Messages[1].Interrupted {
+		t.Fatalf("expected interrupted marker preserving prior messages, got %+v", reclaimed.Threads[0].Messages)
+	}
+
+	// INV-7: Stale worker attempting to release old attempt ID must be rejected without touching attempt2!
+	mutateRan = false
+	if _, err := cs.ReleaseCollabAttempt(auditID, "att_stale_dead", "completed", "", func(st *persistence.CollabState) error {
+		mutateRan = true
+		st.CollaborationState = types.CollabVerified
+		return nil
+	}); !errors.Is(err, ErrCollabAttemptMismatch) {
+		t.Fatalf("stale worker ReleaseCollabAttempt err = %v, want ErrCollabAttemptMismatch", err)
+	}
+	if mutateRan {
+		t.Fatalf("stale worker release must never invoke mutate")
+	}
+
+	// 7. Concurrent -race stress: release attempt2 with 1 real owner + 8 stale/mismatched workers.
+	const staleWorkers = 8
+	startRel := make(chan struct{})
+	relErrs := make(chan error, staleWorkers+1)
+	var relWG sync.WaitGroup
+	for i := 0; i < staleWorkers; i++ {
+		relWG.Add(1)
+		go func(id int) {
+			defer relWG.Done()
+			<-startRel
+			_, rerr := cs.ReleaseCollabAttempt(auditID, fmt.Sprintf("att_wrong_%d", id), "failed", "stale", nil)
+			relErrs <- rerr
+		}(i)
+	}
+	relWG.Add(1)
+	go func() {
+		defer relWG.Done()
+		<-startRel
+		_, rerr := cs.ReleaseCollabAttempt(auditID, attempt2, "completed", "", func(st *persistence.CollabState) error {
+			st.CollaborationState = types.CollabVerified
+			return nil
+		})
+		relErrs <- rerr
+	}()
+	close(startRel)
+	relWG.Wait()
+	close(relErrs)
+
+	var relOK, relMismatch int
+	for rerr := range relErrs {
+		switch {
+		case rerr == nil:
+			relOK++
+		case errors.Is(rerr, ErrCollabAttemptMismatch):
+			relMismatch++
+		default:
+			t.Fatalf("unexpected concurrent ReleaseCollabAttempt error: %v", rerr)
+		}
+	}
+	if relOK != 1 || relMismatch != staleWorkers {
+		t.Fatalf("concurrent release: ok=%d mismatch=%d, want 1 and %d", relOK, relMismatch, staleWorkers)
+	}
+
+	// 8. Concurrent -race stress: 16 goroutines race ClaimCollabAttempt -> exactly 1 wins, 15 get ErrCollabAttemptActive.
+	csRace := NewCollabStore(t.TempDir())
+	const claimRacers = 16
+	startClaim := make(chan struct{})
+	claimErrs := make(chan error, claimRacers)
+	var claimWG sync.WaitGroup
+	for i := 0; i < claimRacers; i++ {
+		claimWG.Add(1)
+		go func(id int) {
+			defer claimWG.Done()
+			<-startClaim
+			_, _, cerr := csRace.ClaimCollabAttempt("aud_claim_race", types.CollabAttemptDiscuss, fmt.Sprintf("thr_%d", id), "", types.CollabDiscussionActive)
+			claimErrs <- cerr
+		}(i)
+	}
+	close(startClaim)
+	claimWG.Wait()
+	close(claimErrs)
+
+	var claimOK, claimActive int
+	for cerr := range claimErrs {
+		switch {
+		case cerr == nil:
+			claimOK++
+		case errors.Is(cerr, ErrCollabAttemptActive):
+			claimActive++
+		default:
+			t.Fatalf("unexpected concurrent ClaimCollabAttempt error: %v", cerr)
+		}
+	}
+	if claimOK != 1 || claimActive != claimRacers-1 {
+		t.Fatalf("concurrent claim: ok=%d active=%d, want 1 and %d", claimOK, claimActive, claimRacers-1)
+	}
+	if got := cs.ActiveLockCount(); got != 0 {
+		t.Fatalf("cs.ActiveLockCount = %d, want 0", got)
+	}
+	if got := csRace.ActiveLockCount(); got != 0 {
+		t.Fatalf("csRace.ActiveLockCount = %d, want 0", got)
+	}
 }

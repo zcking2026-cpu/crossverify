@@ -571,3 +571,53 @@ func computeCancelRequestFingerprint(req transport.CancelRequest) string {
 	raw, _ := json.Marshal(canonical)
 	return types.SHA256Hex(raw)
 }
+
+func computeDiscussRequestFingerprint(req transport.DiscussRequest) string {
+	var propCopy *transport.DiscussProposalInput
+	if req.Proposal != nil {
+		p := *req.Proposal
+		p.AffectedFiles = emptyToNil(p.AffectedFiles)
+		propCopy = &p
+	}
+	canonical := transport.DiscussRequest{
+		Action:          strings.ToLower(strings.TrimSpace(req.Action)),
+		AuditID:         strings.TrimSpace(req.AuditID),
+		ThreadID:        strings.TrimSpace(req.ThreadID),
+		Topic:           req.Topic,
+		FindingIDs:      emptyToNil(req.FindingIDs),
+		Message:         req.Message,
+		Stance:          strings.ToUpper(strings.TrimSpace(req.Stance)),
+		Proposal:        propCopy,
+		TargetReviewers: emptyToNil(req.TargetReviewers),
+		VerifyCommands:  emptyToNil(req.VerifyCommands),
+		Reason:          req.Reason,
+		// Detail and IdempotencyKey intentionally excluded.
+	}
+	raw, _ := json.Marshal(canonical)
+	return types.SHA256Hex(raw)
+}
+
+func applyCollabProjection(cs *persistence.CollabState, resp *transport.AuditResponse) {
+	if cs == nil || resp == nil {
+		return
+	}
+	cl := cs.CostLedger
+	if cl.BudgetUSD > 0 || len(cl.Entries) > 0 || cl.SpentUSD > 0 || cl.ReservedUSD > 0 || cl.UncertainUSD > 0 || cl.BoundViolated {
+		snapCopy := cl
+		snapCopy.Entries = slices.Clone(cl.Entries)
+		resp.CostLedger = &snapCopy
+		cost := cl.SpentUSD
+		resp.EstimatedCostUSD = &cost
+	}
+	if cs.CollaborationState != "" {
+		resp.CollaborationState = cs.CollaborationState
+	}
+	openThreads := 0
+	for _, th := range cs.Threads {
+		if th.Status == types.ThreadOpen || th.Status == types.ThreadStalled {
+			openThreads++
+		}
+	}
+	resp.OpenThreads = openThreads
+	resp.PendingDecisions = len(cs.PendingDecisionThreadIDs)
+}

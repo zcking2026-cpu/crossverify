@@ -712,11 +712,12 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	}
 	resMap, _ := resp.Raw["result"].(map[string]any)
 	rawTools, _ := resMap["tools"].([]any)
-	if len(rawTools) != 5 {
-		t.Fatalf("expected exact count 5 tools, got %d", len(rawTools))
+	wantCorePrefix := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models"}
+	wantOrder := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models", "verify_discuss"}
+	if len(rawTools) != len(wantOrder) {
+		t.Fatalf("expected exact count %d tools, got %d", len(wantOrder), len(rawTools))
 	}
 
-	wantOrder := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models"}
 	gotOrder := make([]string, 0, len(rawTools))
 	byName := map[string]map[string]any{}
 	for _, rt := range rawTools {
@@ -727,6 +728,9 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		name, _ := tm["name"].(string)
 		gotOrder = append(gotOrder, name)
 		byName[name] = tm
+	}
+	if len(gotOrder) < len(wantCorePrefix) || !slices.Equal(gotOrder[:len(wantCorePrefix)], wantCorePrefix) {
+		t.Fatalf("core tool prefix = %v, want prefix %v", gotOrder, wantCorePrefix)
 	}
 	if !slices.Equal(gotOrder, wantOrder) {
 		t.Fatalf("tool names = %v, want %v", gotOrder, wantOrder)
@@ -745,6 +749,10 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		{name: "verify_reverify", wantNamedType: "transport.ReverifyRequest", reflectType: reflect.TypeOf(transport.ReverifyRequest{}), wantRequired: []string{"audit_id"}},
 		{name: "verify_cancel", wantNamedType: "transport.CancelRequest", reflectType: reflect.TypeOf(transport.CancelRequest{}), wantRequired: []string{"audit_id"}},
 		{name: "verify_models", wantNamedType: "transport.ModelsRequest", reflectType: reflect.TypeOf(transport.ModelsRequest{}), wantRequired: nil},
+		{name: "verify_discuss", wantNamedType: "transport.DiscussRequest", reflectType: reflect.TypeOf(transport.DiscussRequest{}), wantRequired: []string{"action", "audit_id"}},
+	}
+	if len(decoderBindings) != len(specs) {
+		t.Fatalf("server.go (*Server).handleToolCall decoder count = %d, want %d", len(decoderBindings), len(specs))
 	}
 
 	propsByTool := map[string]map[string]any{}
@@ -839,6 +847,34 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	// Nested options & host_command_outputs schemas on verify_start and verify_reverify.
 	assertOptionsAndHostCmdSchemas(t, "verify_start", propsByTool["verify_start"])
 	assertOptionsAndHostCmdSchemas(t, "verify_reverify", propsByTool["verify_reverify"])
+
+	// Phase 2 additive verify_discuss enums, types, and nested proposal DTO parity.
+	discussProps := propsByTool["verify_discuss"]
+	assertEnum("verify_discuss", "action", []string{"start", "respond", "rebut", "history", "summarize", "park"})
+	assertEnum("verify_discuss", "stance", []string{"CLAIM", "CHALLENGE", "DEFEND", "REVISE", "WITHDRAW", "PROPOSE", "COUNTER", "VERIFY", "SUMMARIZE", "PARK"})
+	assertEnum("verify_discuss", "detail", []string{"compact", "full"})
+	for _, field := range []string{"action", "audit_id", "thread_id", "topic", "message", "stance", "reason", "detail", "idempotency_key"} {
+		assertPropType(t, discussProps, field, "string", "verify_discuss.properties")
+	}
+	for _, field := range []string{"finding_ids", "target_reviewers", "verify_commands"} {
+		arrProp := assertPropType(t, discussProps, field, "array", "verify_discuss.properties")
+		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
+			t.Fatalf("verify_discuss.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
+		}
+	}
+	propSchema := assertPropType(t, discussProps, "proposal", "object", "verify_discuss.properties")
+	propFields, _ := propSchema["properties"].(map[string]any)
+	wantProposalKeys := structJSONFields(reflect.TypeOf(transport.DiscussProposalInput{}))
+	if gotProposalKeys := mapKeysSorted(propFields); !reflect.DeepEqual(gotProposalKeys, wantProposalKeys) {
+		t.Fatalf("verify_discuss.proposal.properties = %v, want %v", gotProposalKeys, wantProposalKeys)
+	}
+	for _, field := range []string{"title", "summary", "approach", "tradeoffs", "risks", "effort_estimate"} {
+		assertPropType(t, propFields, field, "string", "verify_discuss.proposal.properties")
+	}
+	affProp := assertPropType(t, propFields, "affected_files", "array", "verify_discuss.proposal.properties")
+	if affItems, _ := affProp["items"].(map[string]any); affItems == nil || affItems["type"] != "string" {
+		t.Fatalf("verify_discuss.proposal.properties.affected_files.items = %+v, want {type: string}", affProp["items"])
+	}
 }
 
 func TestMCPVerifyModelsRejectsMalformedArguments(t *testing.T) {
@@ -1208,6 +1244,12 @@ func TestMCPToolErrorShapeMatrixAndHappyTriageAndIdempotentCancel(t *testing.T) 
 		{name: "verify_cancel_unknown_audit_id", tool: "verify_cancel", rawArgs: map[string]any{"audit_id": "aud_unknown_cancel"}, substr: "aud_unknown_cancel"},
 		// verify_models
 		{name: "verify_models_malformed_type", tool: "verify_models", rawArgs: "bad", substr: "invalid verify_models arguments"},
+		// verify_discuss
+		{name: "verify_discuss_malformed_type", tool: "verify_discuss", rawArgs: "bad", substr: "invalid verify_discuss arguments"},
+		{name: "verify_discuss_malformed_field", tool: "verify_discuss", rawArgs: map[string]any{"audit_id": 123}, substr: "invalid verify_discuss arguments"},
+		{name: "verify_discuss_missing_audit_id", tool: "verify_discuss", rawArgs: map[string]any{"action": "history"}, substr: "audit_id is required"},
+		{name: "verify_discuss_invalid_action", tool: "verify_discuss", rawArgs: map[string]any{"action": "bogus", "audit_id": failResp.AuditID}, substr: "invalid discuss action"},
+		{name: "verify_discuss_unknown_audit_id", tool: "verify_discuss", rawArgs: map[string]any{"action": "history", "audit_id": "aud_unknown_discuss"}, substr: "aud_unknown_discuss"},
 	}
 
 	nextID := 10
@@ -1225,7 +1267,7 @@ func TestMCPToolErrorShapeMatrixAndHappyTriageAndIdempotentCancel(t *testing.T) 
 		assertMCPToolErrorContains(t, recv(), tc.name, tc.substr)
 	}
 	if sessDir := filepath.Dir(failResp.SessionPath); sessDir != "" {
-		for _, missingID := range []string{"aud_unknown_cancel", "aud_unknown_status", "aud_unknown_reverify"} {
+		for _, missingID := range []string{"aud_unknown_cancel", "aud_unknown_status", "aud_unknown_reverify", "aud_unknown_discuss"} {
 			for _, ext := range []string{".lock", ".json", ".cancel"} {
 				p := filepath.Join(sessDir, missingID+ext)
 				if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {
