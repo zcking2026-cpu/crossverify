@@ -163,6 +163,11 @@ func hasLinkedServerEvidence(
 	if !ok {
 		return false
 	}
+	if requireClaimVerified {
+		if enr.VerificationCheck == nil || ValidateClaimSpecificCheck(*enr.VerificationCheck) != nil {
+			return false
+		}
+	}
 
 	refIDs := make(map[string]struct{}, len(enr.EvidenceRefs))
 	for _, id := range enr.EvidenceRefs {
@@ -175,7 +180,7 @@ func hasLinkedServerEvidence(
 		if !ev.ServerObserved {
 			continue
 		}
-		if requireClaimVerified && !ev.ClaimVerified {
+		if requireClaimVerified && (!ev.ClaimVerified || ev.ProofSource != "finding_check") {
 			continue
 		}
 		if id := strings.TrimSpace(ev.ID); id != "" {
@@ -190,9 +195,9 @@ func hasLinkedServerEvidence(
 	return false
 }
 
-// HasClaimVerifiedEvidence reports whether findingID links to at least one
-// server-observed EvidenceReference with ClaimVerified == true (via enrichment.EvidenceRefs
-// or ev.FindingIDs).
+// HasClaimVerifiedEvidence reports whether findingID holds a valid immutable finding-owned
+// VerificationCheck and links to at least one server-observed EvidenceReference with
+// ClaimVerified == true and ProofSource == "finding_check" (F-004).
 func HasClaimVerifiedEvidence(findingID string, enrichments map[string]types.FindingEnrichment, evidence []types.EvidenceReference) bool {
 	return hasLinkedServerEvidence(findingID, enrichments, evidence, true)
 }

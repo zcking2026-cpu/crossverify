@@ -488,6 +488,7 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 				testFileEvidence(t, ws, "b.go", 1, 2),
 			}
 			var findings []types.Finding
+			var findingChecks map[string]types.FindingValidationCheck
 			if req.ReviewerAlias == "rA" {
 				findings = []types.Finding{
 					{
@@ -503,10 +504,18 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 						ID:       "F-002",
 						Stage:    2,
 						Severity: types.SeverityLow,
-						Location: "b.go:1",
+						Location: "b.go:1-2",
 						Summary:  "Minor style note",
 						Evidence: "header",
 						Status:   types.StatusOpen,
+					},
+				}
+				findingChecks = map[string]types.FindingValidationCheck{
+					"F-001": {
+						ExpectedSubstring: "x := 1",
+						CommandID:         "unit_ok",
+						ExpectedExitCode:  intPtr(0),
+						ExpectedOutput:    "orch phase2 trusted verify command ok",
 					},
 				}
 			} else {
@@ -530,6 +539,7 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "IMPLEMENTED", Evidence: "a.go:1-5"}},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings:           findings,
+				FindingChecks:      findingChecks,
 			}
 			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
 		},
@@ -577,25 +587,23 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		t.Fatalf("Findings(get canonical): resp=%+v err=%v", gotOne, err)
 	}
 
-	// 3a. Span-only validation -> records ServerObserved EvidenceReferences and PARTIALLY_CONFIRMED (F-004).
+	// 3a. Span-only validation (on findings without an ingested VerificationCheck) -> PARTIALLY_CONFIRMED / REJECTED (F-004).
 	valSpanResp, err := svc.Findings(context.Background(), transport.FindingsRequest{
 		Action:         "validate",
 		AuditID:        st.AuditID,
+		FindingIDs:     []string{"fnd:r1:rA:F-002#1", "fnd:r1:rB:F-001#1"},
 		VerifyCommands: []string{"unit_ok"},
 		IdempotencyKey: "val-all-1",
 	})
 	if err != nil {
 		t.Fatalf("Findings(validate span-only): %v", err)
 	}
-	if len(valSpanResp.Evidence) == 0 || len(valSpanResp.Findings) != 3 {
-		t.Fatalf("expected server-observed evidence & 3 validated findings, got ev=%d findings=%d", len(valSpanResp.Evidence), len(valSpanResp.Findings))
+	if len(valSpanResp.Evidence) == 0 || len(valSpanResp.Findings) != 2 {
+		t.Fatalf("expected server-observed evidence & 2 validated findings, got ev=%d findings=%d", len(valSpanResp.Evidence), len(valSpanResp.Findings))
 	}
 	spanStateByID := map[string]types.ValidationState{}
 	for _, f := range valSpanResp.Findings {
 		spanStateByID[f.FindingID] = f.ValidationState
-	}
-	if spanStateByID["fnd:r1:rA:F-001#1"] != types.ValidationPartiallyConfirmed {
-		t.Fatalf("F-004: expected span-only validation to mark fnd:r1:rA:F-001#1 PARTIALLY_CONFIRMED, got %q", spanStateByID["fnd:r1:rA:F-001#1"])
 	}
 	if spanStateByID["fnd:r1:rA:F-002#1"] != types.ValidationPartiallyConfirmed {
 		t.Fatalf("F-004: expected span-only validation to mark fnd:r1:rA:F-002#1 PARTIALLY_CONFIRMED, got %q", spanStateByID["fnd:r1:rA:F-002#1"])
@@ -612,17 +620,20 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		}
 	}
 
-	// 3b. Claim-specific FindingChecks validation -> promotes fnd:r1:rA:F-001#1 to CONFIRMED with ClaimVerified=true.
+	// 3b. Immutable reviewer-ingested VerificationCheck promotes fnd:r1:rA:F-001#1 to CONFIRMED
+	// (ClaimVerified=true, ProofSource="finding_check"), while ad-hoc caller FindingChecks on
+	// fnd:r1:rA:F-002#1 ONLY yield PARTIALLY_CONFIRMED (ClaimVerified=false, ProofSource="ad_hoc_probe").
 	valResp, err := svc.Findings(context.Background(), transport.FindingsRequest{
 		Action:         "validate",
 		AuditID:        st.AuditID,
 		VerifyCommands: []string{"unit_ok"},
 		FindingChecks: []types.FindingValidationCheck{
 			{
-				FindingID:         "fnd:r1:rA:F-001#1",
-				ExpectedSubstring: "x := 1",
+				FindingID:         "fnd:r1:rA:F-002#1",
+				ExpectedSubstring: "func Two()",
 				CommandID:         "unit_ok",
 				ExpectedExitCode:  intPtr(0),
+				ExpectedOutput:    "orch phase2 trusted verify command ok",
 			},
 		},
 		IdempotencyKey: "val-checks-1",
@@ -631,29 +642,37 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		t.Fatalf("Findings(validate with FindingChecks): %v", err)
 	}
 	stateByID := map[string]types.ValidationState{}
+	enrByID := map[string]types.FindingEnrichment{}
 	for _, f := range valResp.Findings {
 		stateByID[f.FindingID] = f.ValidationState
+		enrByID[f.FindingID] = f
 	}
 	if stateByID["fnd:r1:rA:F-001#1"] != types.ValidationConfirmed {
-		t.Fatalf("expected explicit FindingChecks to mark fnd:r1:rA:F-001#1 CONFIRMED, got %q", stateByID["fnd:r1:rA:F-001#1"])
+		t.Fatalf("expected immutable VerificationCheck to mark fnd:r1:rA:F-001#1 CONFIRMED, got %q", stateByID["fnd:r1:rA:F-001#1"])
 	}
 	if stateByID["fnd:r1:rA:F-002#1"] != types.ValidationPartiallyConfirmed {
-		t.Fatalf("expected fnd:r1:rA:F-002#1 without check to remain PARTIALLY_CONFIRMED, got %q", stateByID["fnd:r1:rA:F-002#1"])
+		t.Fatalf("F-004: expected ad-hoc caller FindingChecks on fnd:r1:rA:F-002#1 to remain PARTIALLY_CONFIRMED, got %q", stateByID["fnd:r1:rA:F-002#1"])
+	}
+	if enrByID["fnd:r1:rA:F-002#1"].VerificationCheck != nil {
+		t.Fatalf("F-004: ad-hoc caller FindingChecks must never mutate VerificationCheck, got %+v", enrByID["fnd:r1:rA:F-002#1"].VerificationCheck)
 	}
 	if stateByID["fnd:r1:rB:F-001#1"] != types.ValidationRejected {
 		t.Fatalf("expected out-of-range b.go:999 to remain REJECTED, got %q", stateByID["fnd:r1:rB:F-001#1"])
 	}
-	var sawClaimVerified bool
+	var sawClaimVerified, sawAdHocProbe bool
 	for _, ev := range valResp.Evidence {
 		if !ev.ServerObserved {
 			t.Fatalf("expected ServerObserved=true on every validation evidence ref: %+v", ev)
 		}
-		if ev.ClaimVerified {
+		if ev.ClaimVerified && ev.ProofSource == "finding_check" {
 			sawClaimVerified = true
 		}
+		if !ev.ClaimVerified && ev.ProofSource == "ad_hoc_probe" {
+			sawAdHocProbe = true
+		}
 	}
-	if !sawClaimVerified {
-		t.Fatalf("expected ClaimVerified=true evidence ref after FindingChecks validation")
+	if !sawClaimVerified || !sawAdHocProbe {
+		t.Fatalf("expected both finding_check (ClaimVerified=true) and ad_hoc_probe (ClaimVerified=false) evidence, got claim=%v adhoc=%v", sawClaimVerified, sawAdHocProbe)
 	}
 
 	// Replay validate idempotency without duplicating evidence (FindingChecks included in fingerprint).
@@ -663,10 +682,11 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		VerifyCommands: []string{"unit_ok"},
 		FindingChecks: []types.FindingValidationCheck{
 			{
-				FindingID:         "fnd:r1:rA:F-001#1",
-				ExpectedSubstring: "x := 1",
+				FindingID:         "fnd:r1:rA:F-002#1",
+				ExpectedSubstring: "func Two()",
 				CommandID:         "unit_ok",
 				ExpectedExitCode:  intPtr(0),
+				ExpectedOutput:    "orch phase2 trusted verify command ok",
 			},
 		},
 		IdempotencyKey: "val-checks-1",
@@ -680,7 +700,7 @@ func TestPhase5FindingsListFilterValidateAndAuditReplay(t *testing.T) {
 		VerifyCommands: []string{"unit_ok"},
 		FindingChecks: []types.FindingValidationCheck{
 			{
-				FindingID:         "fnd:r1:rA:F-001#1",
+				FindingID:         "fnd:r1:rA:F-002#1",
 				ExpectedSubstring: "DIFFERENT",
 			},
 		},

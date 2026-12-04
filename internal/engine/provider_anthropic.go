@@ -126,6 +126,7 @@ func (p *AnthropicProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (B
 		MaxCostUSD:         maxCost,
 		Pricing:            pricing,
 		Source:             "anthropic:anthropic_messages:wire_bytes",
+		BoundUnenforced:    !req.BudgetEnforced,
 	}, nil
 }
 

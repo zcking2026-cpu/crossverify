@@ -108,6 +108,7 @@ func (p *OpenAICompatProvider) EstimateMaxBillableUnits(req ProviderChatRequest)
 		MaxCostUSD:         maxCost,
 		Pricing:            pricing,
 		Source:             fmt.Sprintf("openai_compat:%s:wire_bytes", dialect),
+		BoundUnenforced:    !req.BudgetEnforced,
 	}, nil
 }
 

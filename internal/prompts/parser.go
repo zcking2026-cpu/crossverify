@@ -246,9 +246,10 @@ type rawRoundResult struct {
 	Stage1PlanChecks         []types.Stage1Check      `json:"stage1_plan_checks"`
 	Stage2CodeAndTests       rawStage2Result          `json:"stage2_code_and_tests"`
 	Stage3SecurityInvariants rawStage3Result          `json:"stage3_security_invariants"`
-	OptionEvaluation         *types.OptionEvaluation  `json:"option_evaluation,omitempty"`
-	Findings                 []types.Finding          `json:"findings"`
-	GateNotes                []string                 `json:"gate_notes,omitempty"`
+	OptionEvaluation         *types.OptionEvaluation                 `json:"option_evaluation,omitempty"`
+	Findings                 []types.Finding                         `json:"findings"`
+	FindingChecks            map[string]types.FindingValidationCheck `json:"finding_checks,omitempty"`
+	GateNotes                []string                                `json:"gate_notes,omitempty"`
 }
 
 func normalizeFindingFields(f *types.Finding) error {
@@ -307,6 +308,24 @@ func parseRoundResultCandidate(jsonStr string) (*types.RoundResult, error) {
 		OptionEvaluation: raw.OptionEvaluation,
 		Findings:         make([]types.Finding, 0, len(raw.Findings)),
 		GateNotes:        raw.GateNotes,
+	}
+	if len(raw.FindingChecks) > 0 {
+		res.FindingChecks = make(map[string]types.FindingValidationCheck, len(raw.FindingChecks))
+		for rawKey, chk := range raw.FindingChecks {
+			k := strings.TrimSpace(rawKey)
+			if k == "" {
+				k = strings.TrimSpace(chk.FindingID)
+			}
+			if k == "" {
+				continue
+			}
+			cp := chk
+			if chk.ExpectedExitCode != nil {
+				code := *chk.ExpectedExitCode
+				cp.ExpectedExitCode = &code
+			}
+			res.FindingChecks[k] = cp
+		}
 	}
 
 	switch res.Verdict {

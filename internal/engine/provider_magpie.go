@@ -125,6 +125,7 @@ func (p *MagpieProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (Bill
 		MaxCostUSD:         maxCost,
 		Pricing:            pricing,
 		Source:             src,
+		BoundUnenforced:    !req.BudgetEnforced,
 	}, nil
 }
 

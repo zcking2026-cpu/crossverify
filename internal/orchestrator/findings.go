@@ -612,6 +612,14 @@ func cloneFindingEnrichment(in types.FindingEnrichment) types.FindingEnrichment 
 	cp.EvidenceRefs = slices.Clone(in.EvidenceRefs)
 	cp.AffectedFiles = slices.Clone(in.AffectedFiles)
 	cp.ReproductionSteps = slices.Clone(in.ReproductionSteps)
+	if in.VerificationCheck != nil {
+		vc := *in.VerificationCheck
+		if in.VerificationCheck.ExpectedExitCode != nil {
+			code := *in.VerificationCheck.ExpectedExitCode
+			vc.ExpectedExitCode = &code
+		}
+		cp.VerificationCheck = &vc
+	}
 	return cp
 }
 

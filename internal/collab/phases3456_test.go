@@ -222,7 +222,11 @@ func TestPhase4BaselinePromptParseDigestAndComparison(t *testing.T) {
       "description": "Users must authenticate using OAuth2 authorization code flow.",
       "class": "explicit",
       "derivation_rationale": "Explicitly stated in requirement #1",
-      "acceptance_criteria": ["Rejects invalid state nonce"]
+      "acceptance_criteria": ["Rejects invalid state nonce"],
+      "verification_check": {
+        "command_id": "check_oauth_state",
+        "expected_exit_code": 1
+      }
     },
     {
       "id": "REQ-IMPLIED-1",
@@ -264,6 +268,9 @@ func TestPhase4BaselinePromptParseDigestAndComparison(t *testing.T) {
 	}
 	if parsed.Items[0].Class != types.ReqExplicit {
 		t.Fatalf("expected normalized EXPLICIT class, got %q", parsed.Items[0].Class)
+	}
+	if parsed.Items[0].VerificationCheck == nil || parsed.Items[0].VerificationCheck.CommandID != "check_oauth_state" {
+		t.Fatalf("expected VerificationCheck preserved on parsed item 0, got %+v", parsed.Items[0].VerificationCheck)
 	}
 	if parsed.Items[3].ID != "REQ-004" {
 		t.Fatalf("expected defaulted fourth item ID REQ-004, got %q", parsed.Items[3].ID)
@@ -307,6 +314,12 @@ func TestPhase4BaselinePromptParseDigestAndComparison(t *testing.T) {
 	if err := VerifyBaselineDigest(tampered); err == nil {
 		t.Fatalf("expected VerifyBaselineDigest failure after item mutation")
 	}
+	tamperedCheck := baseline
+	tamperedCheck.Items = cloneBaselineItems(baseline.Items)
+	tamperedCheck.Items[0].VerificationCheck.CommandID = "tampered_cmd"
+	if err := VerifyBaselineDigest(tamperedCheck); err == nil {
+		t.Fatalf("expected VerifyBaselineDigest failure after VerificationCheck mutation")
+	}
 	tamperedEmpty := baseline
 	tamperedEmpty.BaselineDigest = ""
 	if err := VerifyBaselineDigest(tamperedEmpty); err == nil {
@@ -343,6 +356,9 @@ func TestPhase4BaselinePromptParseDigestAndComparison(t *testing.T) {
 
 	if byRawID["REQ-001"].Severity != types.SeverityHigh || byRawID["REQ-001"].Category != types.CategoryMissingFeature {
 		t.Fatalf("EXPLICIT item unexpected severity/category: %+v", byRawID["REQ-001"])
+	}
+	if gotVC := byRawID["REQ-001"].VerificationCheck; gotVC == nil || gotVC.FindingID != byRawID["REQ-001"].FindingID || gotVC.CommandID != "check_oauth_state" {
+		t.Fatalf("expected baseline gap VerificationCheck copied with canonical FindingID, got %+v", gotVC)
 	}
 	if byRawID["REQ-IMPLIED-1"].Severity != types.SeverityMedium || byRawID["REQ-IMPLIED-1"].Category != types.CategoryRequirementGap {
 		t.Fatalf("IMPLIED item unexpected severity/category: %+v", byRawID["REQ-IMPLIED-1"])
@@ -401,6 +417,7 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 		ContentSHA256:  "abc",
 		ServerObserved: true,
 		ClaimVerified:  true,
+		ProofSource:    "finding_check",
 		CreatedAt:      now,
 	}
 	evClient := types.EvidenceReference{
@@ -414,12 +431,13 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 
 	enrichments := map[string]types.FindingEnrichment{
 		"fnd:r1:claude:F-001#1": {
-			FindingID:        "fnd:r1:claude:F-001#1",
-			Severity:         types.SeverityHigh,
-			Category:         types.CategorySecurity,
-			RequirementClass: types.ReqExplicit,
-			ValidationState:  types.ValidationConfirmed,
-			EvidenceRefs:     []string{"ev_srv_1"},
+			FindingID:         "fnd:r1:claude:F-001#1",
+			Severity:          types.SeverityHigh,
+			Category:          types.CategorySecurity,
+			RequirementClass:  types.ReqExplicit,
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:claude:F-001#1", ExpectedSubstring: "validateToken("},
+			ValidationState:   types.ValidationConfirmed,
+			EvidenceRefs:      []string{"ev_srv_1"},
 		},
 		"fnd:r1:claude:F-002#1": {
 			FindingID:        "fnd:r1:claude:F-002#1",
@@ -510,6 +528,40 @@ func TestPhase5ReplayAuditStateAndFilterFindings(t *testing.T) {
 	unverifiedClaimInput.Evidence = []types.EvidenceReference{unverifiedClaimEv, evClient}
 	if r := ReplayAuditState(unverifiedClaimInput); r.Verified || !strings.Contains(strings.Join(r.Mismatches, "\n"), "claim_verified=true required") {
 		t.Fatalf("expected ReplayAuditState to reject CONFIRMED finding without ClaimVerified=true, got %+v", r)
+	}
+
+	// Detect CONFIRMED finding backed by ad_hoc_probe, boilerplate VerificationCheck, or generic exit_code=0 check (F-004).
+	adHocProbeInput := cleanInput
+	adHocProbeEv := evSrv
+	adHocProbeEv.ProofSource = "ad_hoc_probe"
+	adHocProbeInput.Evidence = []types.EvidenceReference{adHocProbeEv, evClient}
+	if r := ReplayAuditState(adHocProbeInput); r.Verified {
+		t.Fatalf("expected ReplayAuditState to reject CONFIRMED finding backed by ad_hoc_probe, got %+v", r)
+	}
+	pkgBoilerplateInput := cleanInput
+	pkgEnr := make(map[string]types.FindingEnrichment, len(enrichments))
+	for k, v := range enrichments {
+		pkgEnr[k] = cloneEnrichment(v)
+	}
+	f1Pkg := pkgEnr["fnd:r1:claude:F-001#1"]
+	f1Pkg.VerificationCheck = &types.FindingValidationCheck{FindingID: "fnd:r1:claude:F-001#1", ExpectedSubstring: "package pkg"}
+	pkgEnr["fnd:r1:claude:F-001#1"] = f1Pkg
+	pkgBoilerplateInput.Enrichments = pkgEnr
+	if r := ReplayAuditState(pkgBoilerplateInput); r.Verified {
+		t.Fatalf("expected ReplayAuditState to reject CONFIRMED finding with boilerplate package check, got %+v", r)
+	}
+	zeroExitInput := cleanInput
+	zeroVal := 0
+	zeroEnr := make(map[string]types.FindingEnrichment, len(enrichments))
+	for k, v := range enrichments {
+		zeroEnr[k] = cloneEnrichment(v)
+	}
+	f1Zero := zeroEnr["fnd:r1:claude:F-001#1"]
+	f1Zero.VerificationCheck = &types.FindingValidationCheck{FindingID: "fnd:r1:claude:F-001#1", CommandID: "test", ExpectedExitCode: &zeroVal}
+	zeroEnr["fnd:r1:claude:F-001#1"] = f1Zero
+	zeroExitInput.Enrichments = zeroEnr
+	if r := ReplayAuditState(zeroExitInput); r.Verified {
+		t.Fatalf("expected ReplayAuditState to reject CONFIRMED finding with generic exit_code=0 check, got %+v", r)
 	}
 
 	// Detect thread summary citing non-server-observed evidence

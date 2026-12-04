@@ -15,6 +15,7 @@ import (
 
 var (
 	ErrCostBudgetExceeded           = errors.New("audit cost budget exceeded")
+	ErrBudgetCeilingActivated       = errors.New("audit cost budget ceiling activated after estimation")
 	ErrUnknownModelPricing          = errors.New("unknown model pricing under active cost budget")
 	ErrUnboundedGatewayBilling      = errors.New("unbounded gateway billing under active cost budget (configure billing_overhead_multiplier >= 1.0)")
 	ErrUnboundedBillableRequest     = errors.New("unbounded billable request parameters")
@@ -83,7 +84,7 @@ func ComputeActualCostUSD(usage types.TokenUsage, pricing types.ModelPricing) fl
 // ErrProviderBillingBoundViolated). Any other non-nil err indicates a persistence
 // failure where the reservation was not durably settled.
 type BudgetStore interface {
-	Reserve(operationBudgetUSD float64, entry types.CostEntry) (types.CostEntry, types.CostLedgerSnapshot, error)
+	Reserve(operationBudgetUSD float64, boundUnenforced bool, entry types.CostEntry) (types.CostEntry, types.CostLedgerSnapshot, error)
 	Settle(reservationID string, actualUSD float64, usageComplete bool, checkBound bool) (types.CostLedgerSnapshot, bool, error)
 	MarkUncertain(reservationID string) (types.CostLedgerSnapshot, error)
 	Release(reservationID string) (types.CostLedgerSnapshot, error)
@@ -263,7 +264,7 @@ func (l *CostLedger) Reserve(auditID, attemptID, reviewerAlias, provider, model,
 	}
 
 	if l.store != nil {
-		persisted, snap, err := l.store.Reserve(l.opBudgetUSD, entry)
+		persisted, snap, err := l.store.Reserve(l.opBudgetUSD, bound.BoundUnenforced, entry)
 		if err != nil {
 			return "", err
 		}
@@ -277,6 +278,9 @@ func (l *CostLedger) Reserve(auditID, attemptID, reviewerAlias, provider, model,
 	if l.budgetUSD > 0 {
 		if l.boundViolated {
 			return "", fmt.Errorf("%w: %s", ErrProviderBillingBoundViolated, l.boundViolationReason)
+		}
+		if bound.BoundUnenforced {
+			return "", ErrBudgetCeilingActivated
 		}
 		projected := l.spentUSD + l.reservedUSD + l.uncertainUSD + bound.MaxCostUSD
 		if projected > l.budgetUSD+1e-12 {

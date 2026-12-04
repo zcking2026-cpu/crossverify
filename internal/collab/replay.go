@@ -120,12 +120,13 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		OutputDigest   string             `json:"output_digest,omitempty"`
 		ServerObserved bool               `json:"server_observed"`
 		ClaimVerified  bool               `json:"claim_verified,omitempty"`
+		ProofSource    string             `json:"proof_source,omitempty"`
 		FindingIDs     []string           `json:"finding_ids,omitempty"`
 	}
 	evidenceSnapshots := make([]replayEvidenceDigest, 0, len(evList))
 	for _, ev := range evList {
 		if id := strings.TrimSpace(ev.ID); id != "" {
-			if prev, dup := evByID[id]; dup && (prev.ServerObserved != ev.ServerObserved || prev.ClaimVerified != ev.ClaimVerified) {
+			if prev, dup := evByID[id]; dup && (prev.ServerObserved != ev.ServerObserved || prev.ClaimVerified != ev.ClaimVerified || prev.ProofSource != ev.ProofSource) {
 				mismatches = append(mismatches, fmt.Sprintf("duplicate evidence id %q has conflicting provenance flags", id))
 			}
 			evByID[id] = ev
@@ -138,6 +139,7 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 			OutputDigest:   ev.OutputDigest,
 			ServerObserved: ev.ServerObserved,
 			ClaimVerified:  ev.ClaimVerified,
+			ProofSource:    ev.ProofSource,
 			FindingIDs:     sortedStringsCopy(ev.FindingIDs),
 		})
 	}
@@ -150,11 +152,12 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 	sort.Strings(findingKeys)
 
 	type replayFindingDigest struct {
-		Key                   string                `json:"key"`
-		FindingID             string                `json:"finding_id"`
-		ValidationState       types.ValidationState `json:"validation_state"`
-		ValidationSnapshotSHA string                `json:"validation_snapshot_sha,omitempty"`
-		EvidenceRefs          []string              `json:"evidence_refs,omitempty"`
+		Key                   string                        `json:"key"`
+		FindingID             string                        `json:"finding_id"`
+		VerificationCheck     *types.FindingValidationCheck `json:"verification_check,omitempty"`
+		ValidationState       types.ValidationState         `json:"validation_state"`
+		ValidationSnapshotSHA string                        `json:"validation_snapshot_sha,omitempty"`
+		EvidenceRefs          []string                      `json:"evidence_refs,omitempty"`
 	}
 	findingSnapshots := make([]replayFindingDigest, 0, len(findingKeys))
 	for _, fid := range findingKeys {
@@ -164,7 +167,13 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		}
 		if enr.ValidationState.IsQualifyingServerVerified() && !HasQualifyingServerEvidence(fid, in.Enrichments, in.Evidence) {
 			if enr.ValidationState == types.ValidationConfirmed {
-				mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state CONFIRMED without server-observed evidence (claim_verified=true required)", fid))
+				detail := "proof_source=finding_check required"
+				if enr.VerificationCheck == nil {
+					detail = "immutable verification_check missing; " + detail
+				} else if verr := ValidateClaimSpecificCheck(*enr.VerificationCheck); verr != nil {
+					detail = fmt.Sprintf("immutable verification_check invalid (%v); %s", verr, detail)
+				}
+				mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state CONFIRMED without server-observed evidence (claim_verified=true required; %s)", fid, detail))
 			} else {
 				mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state %s without server-observed evidence", fid, enr.ValidationState))
 			}
@@ -172,6 +181,7 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		findingSnapshots = append(findingSnapshots, replayFindingDigest{
 			Key:                   fid,
 			FindingID:             enr.FindingID,
+			VerificationCheck:     cloneFindingValidationCheck(enr.VerificationCheck),
 			ValidationState:       enr.ValidationState,
 			ValidationSnapshotSHA: enr.ValidationSnapshotSHA,
 			EvidenceRefs:          sortedStringsCopy(enr.EvidenceRefs),

@@ -236,6 +236,7 @@ func (p *GeminiProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (Bill
 		MaxCostUSD:         maxCost,
 		Pricing:            pricing,
 		Source:             "google_gemini:gemini_generate_content:wire_bytes",
+		BoundUnenforced:    !req.BudgetEnforced,
 	}, nil
 }
 

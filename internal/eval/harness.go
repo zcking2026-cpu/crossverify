@@ -169,6 +169,11 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 			if requireCheck && !it.HasExplicitValidationCheck() {
 				return fmt.Errorf("%s item %s missing explicit claim-specific validation check", section, it.ID)
 			}
+			if chk := buildGroundTruthCheck(it); chk != nil {
+				if verr := collab.ValidateClaimSpecificCheck(*chk); verr != nil {
+					return fmt.Errorf("%s item %s invalid claim-specific validation check: %w", section, it.ID, verr)
+				}
+			}
 		}
 		return nil
 	}
@@ -185,6 +190,11 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 		if strings.TrimSpace(it.CheckCommandID) != "" {
 			if len(it.CheckCommandArgs) == 0 || (it.CheckExpectedExitCode == nil && !it.CheckExpectNonZeroExit && it.CheckExpectedOutput == "") {
 				return BenchmarkFixture{}, fmt.Errorf("optional_opportunities item %s has incomplete command check", it.ID)
+			}
+		}
+		if chk := buildGroundTruthCheck(it); chk != nil {
+			if verr := collab.ValidateClaimSpecificCheck(*chk); verr != nil {
+				return BenchmarkFixture{}, fmt.Errorf("optional_opportunities item %s invalid claim-specific validation check: %w", it.ID, verr)
 			}
 		}
 	}
@@ -547,20 +557,11 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 	}
 
 	// Step 5: Findings(validate) & Findings(replay) to cryptographically verify evidence and state digest.
-	preValidateList, err := svc.Findings(ctx, transport.FindingsRequest{
-		Action:  "list",
-		AuditID: startResp.AuditID,
-	})
-	if err != nil {
-		return ConfigRunMetrics{}, fmt.Errorf("Findings(list pre-validate): %w", err)
-	}
-	findingChecks := buildFindingValidationChecks(preValidateList.Findings, fix.GroundTruth, eng)
-
+	// Validate strictly from immutable finding-owned VerificationChecks persisted at ingestion/baseline extraction
+	// (ZERO caller-supplied FindingChecks or VerifyCommands).
 	valResp, err := svc.Findings(ctx, transport.FindingsRequest{
 		Action:         "validate",
 		AuditID:        startResp.AuditID,
-		VerifyCommands: []string{"test"},
-		FindingChecks:  findingChecks,
 		IdempotencyKey: "bench-c-validate-" + fix.Archetype,
 	})
 	if err != nil {
@@ -786,11 +787,12 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 		}
 		tid, isFP, isTrap, _ := eng.classifyFinding(enr.Lineage.ReviewerAlias, enr.Lineage.RawID)
 		claimVerified := collab.HasClaimVerifiedEvidence(enr.FindingID, enrMap, finalList.Evidence)
-		hasServerEv := enr.ValidationState == types.ValidationConfirmed && claimVerified
+		hasFindingCheckProof := hasLinkedFindingCheckProof(enr, finalList.Evidence)
+		hasServerEv := enr.ValidationState == types.ValidationConfirmed && claimVerified && hasFindingCheckProof
 		if !isFP && !isTrap && (tid == "DEF-01" || tid == "DEF-02" || tid == "GAP-01" || tid == "GAP-02") {
-			if enr.ValidationState != types.ValidationConfirmed || !claimVerified {
-				return ConfigRunMetrics{}, fmt.Errorf("finding %s (%s) did not achieve claim-verified CONFIRMED status: state=%s claim_verified=%v",
-					enr.FindingID, tid, enr.ValidationState, claimVerified)
+			if enr.ValidationState != types.ValidationConfirmed || !claimVerified || !hasFindingCheckProof {
+				return ConfigRunMetrics{}, fmt.Errorf("finding %s (%s) did not achieve claim-verified CONFIRMED status backed by finding_check: state=%s claim_verified=%v finding_check_proof=%v",
+					enr.FindingID, tid, enr.ValidationState, claimVerified, hasFindingCheckProof)
 			}
 		}
 		observed = append(observed, ObservedFinding{
@@ -828,42 +830,41 @@ func matchedCostOrZero(v float64) float64 {
 	return v
 }
 
-func buildFindingValidationChecks(findings []types.FindingEnrichment, gt GroundTruth, eng *replayEngine) []types.FindingValidationCheck {
-	gtByID := make(map[string]GroundTruthItem, len(gt.KnownDefects)+len(gt.FunctionalBlindSpots)+len(gt.OptionalOpportunities))
-	for _, it := range gt.KnownDefects {
-		gtByID[it.ID] = it
+func hasLinkedFindingCheckProof(enr types.FindingEnrichment, evidence []types.EvidenceReference) bool {
+	refSet := make(map[string]bool, len(enr.EvidenceRefs))
+	for _, id := range enr.EvidenceRefs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			refSet[trimmed] = true
+		}
 	}
-	for _, it := range gt.FunctionalBlindSpots {
-		gtByID[it.ID] = it
-	}
-	for _, it := range gt.OptionalOpportunities {
-		gtByID[it.ID] = it
-	}
-	var checks []types.FindingValidationCheck
-	for _, enr := range findings {
-		tid, isFP, isTrap, _ := eng.classifyFinding(enr.Lineage.ReviewerAlias, enr.Lineage.RawID)
-		if isFP || isTrap {
+	for _, ev := range evidence {
+		if !ev.ServerObserved || !ev.ClaimVerified || ev.ProofSource != "finding_check" {
 			continue
 		}
-		gtItem, ok := gtByID[tid]
-		if !ok || !gtItem.HasExplicitValidationCheck() {
-			continue
+		if refSet[strings.TrimSpace(ev.ID)] || slices.Contains(ev.FindingIDs, enr.FindingID) {
+			return true
 		}
-		chk := types.FindingValidationCheck{
-			FindingID:          enr.FindingID,
-			ExpectedSubstring:  gtItem.CheckExpectedSubstring,
-			ForbiddenSubstring: gtItem.CheckForbiddenSubstring,
-			CommandID:          gtItem.CheckCommandID,
-			ExpectNonZeroExit:  gtItem.CheckExpectNonZeroExit,
-			ExpectedOutput:     gtItem.CheckExpectedOutput,
-		}
-		if gtItem.CheckExpectedExitCode != nil {
-			code := *gtItem.CheckExpectedExitCode
-			chk.ExpectedExitCode = &code
-		}
-		checks = append(checks, chk)
 	}
-	return checks
+	return false
+}
+
+func buildGroundTruthCheck(it GroundTruthItem) *types.FindingValidationCheck {
+	if !it.HasExplicitValidationCheck() {
+		return nil
+	}
+	chk := &types.FindingValidationCheck{
+		FindingID:          it.ID,
+		ExpectedSubstring:  it.CheckExpectedSubstring,
+		ForbiddenSubstring: it.CheckForbiddenSubstring,
+		CommandID:          strings.TrimSpace(it.CheckCommandID),
+		ExpectNonZeroExit:  it.CheckExpectNonZeroExit,
+		ExpectedOutput:     it.CheckExpectedOutput,
+	}
+	if it.CheckExpectedExitCode != nil {
+		code := *it.CheckExpectedExitCode
+		chk.ExpectedExitCode = &code
+	}
+	return chk
 }
 
 func buildBenchmarkConfig(wsDir string, gt *GroundTruth) (*config.Config, error) {
@@ -1119,6 +1120,7 @@ func (e *replayEngine) runBaselineRound(ctx context.Context, req engine.RoundReq
 			Class:               g.Class,
 			DerivationRationale: fmt.Sprintf("Derived independently from requirements.md (%s).", g.Class),
 			AcceptanceCriteria:  blindSpotAcceptanceCriteria(e.fix.Archetype, g.ID, g.Title),
+			VerificationCheck:   buildGroundTruthCheck(g),
 		})
 	}
 	for _, o := range e.fix.GroundTruth.OptionalOpportunities {
@@ -1129,6 +1131,7 @@ func (e *replayEngine) runBaselineRound(ctx context.Context, req engine.RoundReq
 			Class:               types.ReqOptional,
 			DerivationRationale: "Strictly advisory optional enhancement.",
 			AcceptanceCriteria:  optionalAcceptanceCriteria(o.Title),
+			VerificationCheck:   buildGroundTruthCheck(o),
 		})
 	}
 
@@ -1204,6 +1207,18 @@ func (e *replayEngine) runAuditRound(ctx context.Context, req engine.RoundReques
 	}
 
 	findings := e.buildRound1Findings(req.ReviewerAlias)
+	findingChecks := make(map[string]types.FindingValidationCheck)
+	defectByID := make(map[string]GroundTruthItem, len(e.fix.GroundTruth.KnownDefects))
+	for _, def := range e.fix.GroundTruth.KnownDefects {
+		defectByID[def.ID] = def
+	}
+	for _, f := range findings {
+		if def, ok := defectByID[f.ID]; ok {
+			if chk := buildGroundTruthCheck(def); chk != nil {
+				findingChecks[f.ID] = *chk
+			}
+		}
+	}
 	var s1 []types.Stage1Check
 	for _, f := range codeFiles {
 		s1 = append(s1, types.Stage1Check{
@@ -1221,7 +1236,8 @@ func (e *replayEngine) runAuditRound(ctx context.Context, req engine.RoundReques
 			TestIntegrityStatus: "SOLID",
 			CommandsRun:         execCmds,
 		},
-		Findings: findings,
+		Findings:      findings,
+		FindingChecks: findingChecks,
 	}
 	return validateAndBuildRoundOutcome(req, res, ev, execCmds, tel)
 }

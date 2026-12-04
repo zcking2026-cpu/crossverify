@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,23 @@ func TestBenchmarkLoadAllSevenArchetypes(t *testing.T) {
 		}
 		if len(fix.GroundTruth.FalsePositiveTraps) < 1 {
 			t.Errorf("%s: expected >=1 false_positive_traps, got %d", fix.Archetype, len(fix.GroundTruth.FalsePositiveTraps))
+		}
+		for _, item := range append(slices.Clone(fix.GroundTruth.KnownDefects), fix.GroundTruth.FunctionalBlindSpots...) {
+			chk := buildGroundTruthCheck(item)
+			if chk == nil {
+				t.Errorf("%s item %s missing VerificationCheck", fix.Archetype, item.ID)
+				continue
+			}
+			if err := collab.ValidateClaimSpecificCheck(*chk); err != nil {
+				t.Errorf("%s item %s failed ValidateClaimSpecificCheck: %v", fix.Archetype, item.ID, err)
+			}
+		}
+		for _, opt := range fix.GroundTruth.OptionalOpportunities {
+			if chk := buildGroundTruthCheck(opt); chk != nil {
+				if err := collab.ValidateClaimSpecificCheck(*chk); err != nil {
+					t.Errorf("%s optional item %s failed ValidateClaimSpecificCheck: %v", fix.Archetype, opt.ID, err)
+				}
+			}
 		}
 	}
 }
@@ -352,33 +370,36 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 				loc = fmt.Sprintf("%s:%d-%d", def.File, def.Line, def.EndLine)
 			}
 			cid := types.FormatCanonicalFindingID("reviewer", "r1", "rA", def.ID, 1)
-			enr := map[string]types.FindingEnrichment{
-				cid: {
-					FindingID:       cid,
-					Lineage:         types.FindingLineage{CanonicalID: cid, ClaimLocation: loc},
-					ValidationState: types.ValidationPending,
-				},
-			}
 			chk := types.FindingValidationCheck{
 				FindingID:          cid,
 				ExpectedSubstring:  def.CheckExpectedSubstring,
 				ForbiddenSubstring: def.CheckForbiddenSubstring,
 			}
+			enr := map[string]types.FindingEnrichment{
+				cid: {
+					FindingID:         cid,
+					Lineage:           types.FindingLineage{CanonicalID: cid, ClaimLocation: loc},
+					VerificationCheck: &chk,
+					ValidationState:   types.ValidationPending,
+				},
+			}
 
-			// Unfixed workspace -> CONFIRMED + ClaimVerified=true + Replay Verified.
+			// Unfixed workspace -> CONFIRMED + ClaimVerified=true + ProofSource="finding_check" + Replay Verified.
 			resUnfixed := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
-				Sandbox:       sbUnfixed,
-				SnapshotSHA:   "unfixed",
-				FindingIDs:    []string{cid},
-				Enrichments:   enr,
-				FindingChecks: []types.FindingValidationCheck{chk},
-				Now:           now,
+				Sandbox:     sbUnfixed,
+				SnapshotSHA: "unfixed",
+				FindingIDs:  []string{cid},
+				Enrichments: enr,
+				Now:         now,
 			})
 			if st := resUnfixed.UpdatedEnrichments[cid].ValidationState; st != types.ValidationConfirmed {
 				t.Fatalf("%s %s did not confirm on unfixed workspace: state=%s warnings=%v", fix.Archetype, def.ID, st, resUnfixed.Warnings)
 			}
 			if !collab.HasClaimVerifiedEvidence(cid, resUnfixed.UpdatedEnrichments, resUnfixed.NewEvidence) {
 				t.Fatalf("%s %s missing ClaimVerified=true evidence", fix.Archetype, def.ID)
+			}
+			if !hasLinkedFindingCheckProof(resUnfixed.UpdatedEnrichments[cid], resUnfixed.NewEvidence) {
+				t.Fatalf("%s %s missing ProofSource=finding_check evidence", fix.Archetype, def.ID)
 			}
 			rep := collab.ReplayAuditState(collab.ReplayInput{
 				AuditID:     "aud_" + fix.Archetype + "_" + def.ID,
@@ -391,12 +412,11 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 
 			// Remediated workspace -> defect check MUST NOT confirm.
 			resFixed := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
-				Sandbox:       sbFixed,
-				SnapshotSHA:   "fixed",
-				FindingIDs:    []string{cid},
-				Enrichments:   enr,
-				FindingChecks: []types.FindingValidationCheck{chk},
-				Now:           now,
+				Sandbox:     sbFixed,
+				SnapshotSHA: "fixed",
+				FindingIDs:  []string{cid},
+				Enrichments: enr,
+				Now:         now,
 			})
 			if st := resFixed.UpdatedEnrichments[cid].ValidationState; st == types.ValidationConfirmed {
 				t.Fatalf("%s %s unfixed defect predicate falsely CONFIRMED on remediated workspace!", fix.Archetype, def.ID)
@@ -428,19 +448,20 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 
 		for _, gap := range fix.GroundTruth.FunctionalBlindSpots {
 			cid := types.FormatCanonicalFindingID("baseline", "bsl_1", gap.ID, gap.ID, 1)
-			enr := map[string]types.FindingEnrichment{
-				cid: {
-					FindingID:       cid,
-					Lineage:         types.FindingLineage{CanonicalID: cid, ClaimLocation: "inline:baseline:" + gap.ID},
-					ValidationState: types.ValidationPending,
-				},
-			}
 			chk := types.FindingValidationCheck{
 				FindingID:         cid,
 				CommandID:         gap.CheckCommandID,
 				ExpectedExitCode:  gap.CheckExpectedExitCode,
 				ExpectNonZeroExit: gap.CheckExpectNonZeroExit,
 				ExpectedOutput:    gap.CheckExpectedOutput,
+			}
+			enr := map[string]types.FindingEnrichment{
+				cid: {
+					FindingID:         cid,
+					Lineage:           types.FindingLineage{CanonicalID: cid, ClaimLocation: "inline:baseline:" + gap.ID},
+					VerificationCheck: &chk,
+					ValidationState:   types.ValidationPending,
+				},
 			}
 
 			resGapUnfixed := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
@@ -449,7 +470,6 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 				FindingIDs:      []string{cid},
 				Enrichments:     enr,
 				TrustedCommands: trusted,
-				FindingChecks:   []types.FindingValidationCheck{chk},
 				Now:             now,
 			})
 			if st := resGapUnfixed.UpdatedEnrichments[cid].ValidationState; st != types.ValidationConfirmed {
@@ -458,6 +478,9 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 			if !collab.HasClaimVerifiedEvidence(cid, resGapUnfixed.UpdatedEnrichments, resGapUnfixed.NewEvidence) {
 				t.Fatalf("%s %s missing ClaimVerified=true evidence", fix.Archetype, gap.ID)
 			}
+			if !hasLinkedFindingCheckProof(resGapUnfixed.UpdatedEnrichments[cid], resGapUnfixed.NewEvidence) {
+				t.Fatalf("%s %s missing ProofSource=finding_check evidence", fix.Archetype, gap.ID)
+			}
 
 			resGapFixed := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
 				Sandbox:         sbRepoFixed,
@@ -465,7 +488,6 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 				FindingIDs:      []string{cid},
 				Enrichments:     enr,
 				TrustedCommands: trusted,
-				FindingChecks:   []types.FindingValidationCheck{chk},
 				Now:             now,
 			})
 			if st := resGapFixed.UpdatedEnrichments[cid].ValidationState; st == types.ValidationConfirmed {
@@ -568,7 +590,7 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 			{ID: "DEF-02", Title: "D2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
 		},
 		FunctionalBlindSpots: []GroundTruthItem{
-			{ID: "GAP-01", Title: "G1", File: "a.go", Line: 1, CheckExpectedSubstring: "package a"},
+			{ID: "GAP-01", Title: "G1", File: "a.go", Line: 1, CheckExpectedSubstring: "func F()"},
 			{ID: "GAP-02", Title: "G2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
 		},
 		OptionalOpportunities: []GroundTruthItem{{ID: "OPT-01", Title: "O1"}},
@@ -581,4 +603,220 @@ func TestNegativeClaimVerifiedAndRealBenchmarkPredicates(t *testing.T) {
 	if _, err := LoadFixtures(tmpBench); err == nil || !strings.Contains(err.Error(), "missing explicit claim-specific validation check") {
 		t.Fatalf("expected LoadFixtures to reject missing check, got %v", err)
 	}
+
+	// 4. LoadFixtures rejects boilerplate "package a" and generic exit_code=0 without expected_output.
+	badBoilerplate := badGT
+	badBoilerplate.KnownDefects = []GroundTruthItem{
+		{ID: "DEF-01", Title: "D1", File: "a.go", Line: 1, CheckExpectedSubstring: "package a"},
+		{ID: "DEF-02", Title: "D2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
+	}
+	gtBoilerBytes, _ := json.Marshal(badBoilerplate)
+	if err := os.WriteFile(filepath.Join(archDir, "ground_truth.json"), gtBoilerBytes, 0o600); err != nil {
+		t.Fatalf("write ground_truth.json boilerplate: %v", err)
+	}
+	if _, err := LoadFixtures(tmpBench); err == nil || !strings.Contains(err.Error(), "boilerplate Go package declaration") {
+		t.Fatalf("expected LoadFixtures to reject boilerplate package check, got %v", err)
+	}
+
+	zeroExit := 0
+	badZeroExit := badGT
+	badZeroExit.KnownDefects = []GroundTruthItem{
+		{ID: "DEF-01", Title: "D1", File: "a.go", Line: 1, CheckCommandID: "test", CheckCommandArgs: []string{"go", "version"}, CheckExpectedExitCode: &zeroExit},
+		{ID: "DEF-02", Title: "D2", File: "a.go", Line: 2, CheckExpectedSubstring: "func F()"},
+	}
+	gtZeroBytes, _ := json.Marshal(badZeroExit)
+	if err := os.WriteFile(filepath.Join(archDir, "ground_truth.json"), gtZeroBytes, 0o600); err != nil {
+		t.Fatalf("write ground_truth.json exit0: %v", err)
+	}
+	if _, err := LoadFixtures(tmpBench); err == nil || !strings.Contains(err.Error(), "generic exit_code=0") {
+		t.Fatalf("expected LoadFixtures to reject generic exit_code=0 without expected_output, got %v", err)
+	}
+}
+
+func TestNegativeBenchmarkCounterexamplesZeroCredit(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+
+	ws := t.TempDir()
+	var manyLines strings.Builder
+	manyLines.WriteString("package demo\nfunc RealBug() bool { return false }\n")
+	for i := 3; i <= 265; i++ {
+		if i == 260 {
+			manyLines.WriteString("// SECRET_FORBIDDEN_CHECK\n")
+		} else {
+			manyLines.WriteString(fmt.Sprintf("// line %d\n", i))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ws, "many.go"), []byte(manyLines.String()), 0o600); err != nil {
+		t.Fatalf("write many.go: %v", err)
+	}
+	var bigKB strings.Builder
+	bigKB.WriteString("package demo\n")
+	for i := 2; i <= 140; i++ {
+		if i == 135 {
+			bigKB.WriteString("// SECRET_FORBIDDEN_CHECK\n")
+		} else {
+			bigKB.WriteString("// " + strings.Repeat("p", 300) + "\n")
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ws, "big.go"), []byte(bigKB.String()), 0o600); err != nil {
+		t.Fatalf("write big.go: %v", err)
+	}
+	longLine := "package demo\nvar x = \"" + strings.Repeat("q", sandbox.MaxLineBytes+30) + "SECRET_FORBIDDEN_CHECK\"\n"
+	if err := os.WriteFile(filepath.Join(ws, "long.go"), []byte(longLine), 0o600); err != nil {
+		t.Fatalf("write long.go: %v", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_EVAL_OK_HELPER", "1")
+	trusted := map[string]types.VerifyCommand{
+		"ok_cmd": {Cmd: []string{exe, "-test.run=^TestHelperEvalOKCommand$"}, TimeoutSeconds: 10},
+	}
+	sb, err := sandbox.New(ws, trusted, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	zero := 0
+	enrichments := map[string]types.FindingEnrichment{
+		"fnd:r1:rA:DEF-01#1": {
+			FindingID:       "fnd:r1:rA:DEF-01#1",
+			Lineage:         types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-01#1", RawID: "DEF-01", ClaimLocation: "many.go:1-2"},
+			ValidationState: types.ValidationPending, // ad-hoc real code line probe only!
+		},
+		"fnd:r1:rA:DEF-02#1": {
+			FindingID:         "fnd:r1:rA:DEF-02#1",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-02#1", RawID: "DEF-02", ClaimLocation: "many.go:1-2"},
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:DEF-02#1", ExpectedSubstring: "package demo"},
+			ValidationState:   types.ValidationPending,
+		},
+		"fnd:baseline:bsl_1:GAP-01#1": {
+			FindingID:         "fnd:baseline:bsl_1:GAP-01#1",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:baseline:bsl_1:GAP-01#1", RawID: "GAP-01", OriginType: "baseline", ClaimLocation: "inline:baseline:GAP-01"},
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:baseline:bsl_1:GAP-01#1", CommandID: "ok_cmd", ExpectedExitCode: &zero},
+			ValidationState:   types.ValidationPending,
+		},
+		"fnd:baseline:bsl_1:GAP-02#1": {
+			FindingID:         "fnd:baseline:bsl_1:GAP-02#1",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:baseline:bsl_1:GAP-02#1", RawID: "GAP-02", OriginType: "baseline", ClaimLocation: "many.go"},
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:baseline:bsl_1:GAP-02#1", ForbiddenSubstring: "SECRET_FORBIDDEN_CHECK"},
+			ValidationState:   types.ValidationPending,
+		},
+		"fnd:r1:rA:DEF-32K#1": {
+			FindingID:         "fnd:r1:rA:DEF-32K#1",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-32K#1", RawID: "DEF-32K", ClaimLocation: "big.go"},
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:DEF-32K#1", ForbiddenSubstring: "SECRET_FORBIDDEN_CHECK"},
+			ValidationState:   types.ValidationPending,
+		},
+		"fnd:r1:rA:DEF-LONGLINE#1": {
+			FindingID:         "fnd:r1:rA:DEF-LONGLINE#1",
+			Lineage:           types.FindingLineage{CanonicalID: "fnd:r1:rA:DEF-LONGLINE#1", RawID: "DEF-LONGLINE", ClaimLocation: "long.go:1-2"},
+			VerificationCheck: &types.FindingValidationCheck{FindingID: "fnd:r1:rA:DEF-LONGLINE#1", ForbiddenSubstring: "SECRET_FORBIDDEN_CHECK"},
+			ValidationState:   types.ValidationPending,
+		},
+	}
+
+	targetIDs := []string{
+		"fnd:r1:rA:DEF-01#1",
+		"fnd:r1:rA:DEF-02#1",
+		"fnd:baseline:bsl_1:GAP-01#1",
+		"fnd:baseline:bsl_1:GAP-02#1",
+		"fnd:r1:rA:DEF-32K#1",
+		"fnd:r1:rA:DEF-LONGLINE#1",
+	}
+
+	res := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
+		Sandbox:         sb,
+		SnapshotSHA:     "snap-bench-neg",
+		FindingIDs:      targetIDs,
+		Enrichments:     enrichments,
+		TrustedCommands: trusted,
+		FindingChecks: []types.FindingValidationCheck{
+			{FindingID: "fnd:r1:rA:DEF-01#1", ExpectedSubstring: "func RealBug() bool"},
+			{FindingID: "fnd:baseline:bsl_1:GAP-01#1", CommandID: "ok_cmd", ExpectedExitCode: &zero},
+		},
+		Now: now,
+	})
+
+	gt := GroundTruth{
+		Archetype: "neg_counterexamples",
+		KnownDefects: []GroundTruthItem{
+			{ID: "DEF-01", Class: types.ReqExplicit},
+			{ID: "DEF-02", Class: types.ReqExplicit},
+		},
+		FunctionalBlindSpots: []GroundTruthItem{
+			{ID: "GAP-01", Class: types.ReqImplied},
+			{ID: "GAP-02", Class: types.ReqImplied},
+		},
+	}
+
+	var observed []ObservedFinding
+	for _, cid := range targetIDs {
+		enr := res.UpdatedEnrichments[cid]
+		if enr.ValidationState == types.ValidationConfirmed {
+			t.Fatalf("%s MUST NOT confirm, got %+v", cid, enr)
+		}
+		if collab.HasClaimVerifiedEvidence(cid, res.UpdatedEnrichments, res.NewEvidence) {
+			t.Fatalf("%s MUST earn ZERO ClaimVerified credit", cid)
+		}
+		// Tampering ValidationState to CONFIRMED must fail ReplayAuditState.
+		tampered := map[string]types.FindingEnrichment{cid: enr}
+		tEnr := tampered[cid]
+		tEnr.ValidationState = types.ValidationConfirmed
+		tampered[cid] = tEnr
+		if rep := collab.ReplayAuditState(collab.ReplayInput{AuditID: "aud_neg_bench", Enrichments: tampered, Evidence: res.NewEvidence}); rep.Verified {
+			t.Fatalf("%s tampered CONFIRMED was not rejected by ReplayAuditState", cid)
+		}
+
+		// Score using Config C's exact confirmation gate.
+		hasServerEv := enr.ValidationState == types.ValidationConfirmed &&
+			collab.HasClaimVerifiedEvidence(cid, res.UpdatedEnrichments, res.NewEvidence) &&
+			hasLinkedFindingCheckProof(enr, res.NewEvidence)
+		if enr.Lineage.RawID == "DEF-01" || enr.Lineage.RawID == "DEF-02" || enr.Lineage.RawID == "GAP-01" || enr.Lineage.RawID == "GAP-02" {
+			observed = append(observed, ObservedFinding{
+				CanonicalID:       cid,
+				TargetID:          enr.Lineage.RawID,
+				Origin:            enr.Lineage.OriginType,
+				RequirementClass:  gtClassFor(enr.Lineage.RawID),
+				Validated:         hasServerEv,
+				HasServerEvidence: hasServerEv,
+				ValidationState:   enr.ValidationState,
+			})
+		}
+	}
+
+	metrics := ScoreArchetypeRun(gt, ArchetypeRunInput{
+		Archetype:  gt.Archetype,
+		ConfigName: "Config C (Negative Counterexamples)",
+		Findings:   observed,
+	})
+	if metrics.ServerEvidenceFindings != 0 || metrics.EvidencePrecision != 0 {
+		t.Fatalf("expected ZERO confirmation credit in benchmark scoring, got ServerEvidenceFindings=%d EvidencePrecision=%.3f",
+			metrics.ServerEvidenceFindings, metrics.EvidencePrecision)
+	}
+	gate := EvaluateReleaseGate(BenchmarkReport{
+		PerArchetype: []ArchetypeComparison{{Archetype: gt.Archetype, ConfigC: metrics}},
+		ConfigC:      metrics,
+	})
+	if gate.Passed {
+		t.Fatalf("expected counterexample run with 0 ClaimVerified evidence to FAIL EvaluateReleaseGate")
+	}
+}
+
+func gtClassFor(rawID string) types.RequirementClass {
+	if strings.HasPrefix(rawID, "DEF") {
+		return types.ReqExplicit
+	}
+	return types.ReqImplied
+}
+
+func TestHelperEvalOKCommand(t *testing.T) {
+	if os.Getenv("GO_WANT_EVAL_OK_HELPER") != "1" {
+		return
+	}
+	fmt.Println("generic pass")
+	os.Exit(0)
 }

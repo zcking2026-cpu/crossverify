@@ -49,14 +49,14 @@ CrossVerify 10X decouples model transport and provider dialects (`internal/engin
 
 ## 5. Provider-Backed Audit Cost Admission (`cost.go`)
 
-- `CostLedger` is shared across all parallel reviewers, retries, failovers, and collaboration turns for an audit and backed by durable atomic `CollabStore.UpdateTx` reservation, settlement, and uncertain-spend persistence in `collab/<auditID>.json` before outbound sends (`BudgetStore`). Attached operations can tighten the active ceiling (`min` of positive operation and stored budgets) but never raise the stored audit ceiling.
+- `CostLedger` is shared across all parallel reviewers, retries, failovers, and collaboration turns for an audit and backed by durable atomic `CollabStore.UpdateTx` reservation, settlement, and uncertain-spend persistence in `collab/<auditID>.json` before outbound sends (`BudgetStore`). Every audit uses the lazily initialized durable `CollabStore` budget authority from the first send, rechecks budget enforcement per turn, and atomically rejects and re-estimates bounds computed before ceiling activation (`ErrBudgetCeilingActivated`), including across retries (`F-005`). Attached operations can tighten the active ceiling (`min` of positive operation and stored budgets) but never raise the stored audit ceiling.
 - **Pre-send upper bound (`EstimateMaxBillableUnits`):**
   - Direct adapters bound input tokens conservatively by exact serialized UTF-8 HTTP request bytes plus protocol framing overhead, paired with explicit wire output and reasoning caps (`max_tokens`/`max_output_tokens`/`thinking.budget_tokens`).
   - Configurable gateways (`magpie`) strictly require a finite `billing_overhead_multiplier >= 1.0` on budgeted runs (`cost_budget_usd > 0`), failing closed with `ErrUnboundedGatewayBilling` otherwise until real provider-backed preflight token counting is implemented (`supports_preflight_count` does not bypass this overhead requirement).
   - Unknown model pricing fails closed (`ErrUnknownModelPricing`) unless pricing or `fallback_pricing_per_1m` is configured (local Ollama resolves explicit zero pricing).
 - **Settlement, uncertain retention & crash recovery:**
   - Complete responses durably settle exact `actualCost` into `SpentUSD`. If `actualCost > reservedMaxCost`, the ledger atomically persists true spend and trips `BoundViolated = true` fail-closed, blocking all further budgeted sends on the miscalibrated endpoint.
-  - Unreported usage, ambiguous post-write transport timeouts/EOF, post-dispatch cancellation, persistence write failures, or dead-PID crash recovery conservatively retain or transition the full reservation into `UncertainUSD` (counted against remaining budget across retries and restarts) before any subsequent send admission.
+  - Only proven pre-send failures release reservations. Post-dispatch HTTP error responses (including `408`, `499`, and `5xx` gateway errors such as `502`/`504`), unreported usage, ambiguous post-write transport timeouts/EOF, post-dispatch cancellation, persistence write failures, or dead-PID crash recovery conservatively retain or transition the full reservation into `UncertainUSD`, reducing remaining retry and failover headroom across turns and restarts (`F-006`).
 
 ## 6. Reviewer Role Specialization (`internal/roles`)
 

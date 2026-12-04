@@ -47,8 +47,9 @@ type BaselineRequirementItem struct {
 	Title               string           `json:"title"`
 	Description         string           `json:"description"`
 	Class               RequirementClass `json:"class"` // EXPLICIT | IMPLIED | OPTIONAL | NEEDS_CLARIFICATION
-	DerivationRationale string           `json:"derivation_rationale,omitempty"`
-	AcceptanceCriteria  []string         `json:"acceptance_criteria,omitempty"`
+	DerivationRationale string                  `json:"derivation_rationale,omitempty"`
+	AcceptanceCriteria  []string                `json:"acceptance_criteria,omitempty"`
+	VerificationCheck   *FindingValidationCheck `json:"verification_check,omitempty"`
 }
 
 // AnalysisBaseline is an immutable pre-rationale functional analysis artifact (Phase 4, F-016).

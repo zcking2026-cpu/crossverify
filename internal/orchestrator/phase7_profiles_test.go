@@ -42,6 +42,7 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
 			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
 			var findings []types.Finding
+			var findingChecks map[string]types.FindingValidationCheck
 			var durMs int64
 			if req.ReviewerAlias == "rA" {
 				durMs = 420
@@ -65,6 +66,9 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 						Status:   types.StatusOpen,
 					},
 				}
+				findingChecks = map[string]types.FindingValidationCheck{
+					"F-001": {ExpectedSubstring: "return 42"},
+				}
 			} else {
 				durMs = 280
 				findings = []types.Finding{
@@ -72,11 +76,14 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 						ID:       "F-001",
 						Stage:    2,
 						Severity: types.SeverityHigh,
-						Location: "app.go:1",
-						Summary:  "Confirmed package doc issue",
-						Evidence: "app.go:1",
+						Location: "app.go:1-2",
+						Summary:  "Confirmed Handle signature issue",
+						Evidence: "app.go:1-2",
 						Status:   types.StatusOpen,
 					},
+				}
+				findingChecks = map[string]types.FindingValidationCheck{
+					"F-001": {ExpectedSubstring: "func Handle()"},
 				}
 			}
 			res := &types.RoundResult{
@@ -86,6 +93,7 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "app.go:1-2"}},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings:           findings,
+				FindingChecks:      findingChecks,
 			}
 			out, verr := fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
 			if verr != nil {
@@ -143,37 +151,69 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 		t.Fatalf("unexpected pre-validation rB profile: %+v", pB)
 	}
 
-	// Span-only validation produces PARTIALLY_CONFIRMED (0 ConfirmedFindings) and REJECTED (1 FalsePositive).
-	spanResp, err := svc.Findings(ctx, transport.FindingsRequest{
-		Action:  "validate",
-		AuditID: st.AuditID,
+	// F-004: Without reviewer-ingested VerificationCheck, neither span-only nor ad-hoc caller
+	// FindingChecks may increment ConfirmedFindings in profiles.
+	adHocDir := t.TempDir()
+	adHocStore, err := session.NewStore(adHocDir)
+	if err != nil {
+		t.Fatalf("NewStore(adHocDir): %v", err)
+	}
+	adHocReg := engine.NewRegistry()
+	adHocReg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "issues without finding_checks",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{
+					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Location: "app.go:2", Summary: "Issue", Status: types.StatusOpen},
+					{ID: "F-002", Stage: 2, Severity: types.SeverityMedium, Location: "nonexistent.go:10", Summary: "Bogus", Status: types.StatusOpen},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
 	})
+	adHocSvc := New(cfg, adHocStore, adHocReg, prompts.NewBuilder(""))
+	adHocSt, err := adHocSvc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "F-004 span-only and ad-hoc profile guard",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "google",
+		Models:        []string{"rA"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
 	if err != nil {
-		t.Fatalf("Findings(validate span-only): %v", err)
+		t.Fatalf("adHocSvc.StartAudit: %v", err)
 	}
-	if len(spanResp.Findings) != 3 {
-		t.Fatalf("span-only validated findings count = %d, want 3", len(spanResp.Findings))
+	if _, err := adHocSvc.Findings(ctx, transport.FindingsRequest{
+		Action:  "validate",
+		AuditID: adHocSt.AuditID,
+	}); err != nil {
+		t.Fatalf("adHocSvc span-only validate: %v", err)
 	}
-	spanProfs, err := svc.ListModelsWithRequest(ctx, transport.ModelsRequest{
-		CallerFamily:    "google",
-		IncludeProfiles: true,
-	}, "")
+	if _, err := adHocSvc.Findings(ctx, transport.FindingsRequest{
+		Action:        "validate",
+		AuditID:       adHocSt.AuditID,
+		FindingChecks: []types.FindingValidationCheck{{FindingID: "fnd:r1:rA:F-001#1", ExpectedSubstring: "return 42"}},
+	}); err != nil {
+		t.Fatalf("adHocSvc ad-hoc validate: %v", err)
+	}
+	adHocProfs, err := adHocSvc.ListModelsWithRequest(ctx, transport.ModelsRequest{CallerFamily: "google", IncludeProfiles: true}, "")
 	if err != nil {
-		t.Fatalf("ListModelsWithRequest after span-only: %v", err)
+		t.Fatalf("adHocSvc ListModelsWithRequest: %v", err)
 	}
-	if spanProfs.Profiles[0].ConfirmedFindings != 0 || spanProfs.Profiles[0].FalsePositives != 1 || spanProfs.Profiles[1].ConfirmedFindings != 0 {
-		t.Fatalf("F-004: span-only validation must not increment ConfirmedFindings, got %+v", spanProfs.Profiles)
+	if len(adHocProfs.Profiles) != 1 || adHocProfs.Profiles[0].ConfirmedFindings != 0 || adHocProfs.Profiles[0].FalsePositives != 1 {
+		t.Fatalf("F-004: span-only and ad-hoc caller FindingChecks must not increment ConfirmedFindings, got %+v", adHocProfs.Profiles)
 	}
 
-	// Validate all findings with explicit claim-specific FindingChecks -> CONFIRMED updates profiles.
-	checks := []types.FindingValidationCheck{
-		{FindingID: "fnd:r1:rA:F-001#1", ExpectedSubstring: "return 42"},
-		{FindingID: "fnd:r1:rB:F-001#1", ExpectedSubstring: "package app"},
-	}
+	// Validate all findings backed by immutable reviewer-ingested VerificationChecks -> CONFIRMED updates profiles.
 	valResp, err := svc.Findings(ctx, transport.FindingsRequest{
-		Action:        "validate",
-		AuditID:       st.AuditID,
-		FindingChecks: checks,
+		Action:  "validate",
+		AuditID: st.AuditID,
 	})
 	if err != nil {
 		t.Fatalf("Findings(validate): %v", err)
@@ -184,9 +224,8 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 
 	// Re-validating unchanged findings must NOT double-count confirmed/false-positive deltas.
 	if _, err := svc.Findings(ctx, transport.FindingsRequest{
-		Action:        "validate",
-		AuditID:       st.AuditID,
-		FindingChecks: checks,
+		Action:  "validate",
+		AuditID: st.AuditID,
 	}); err != nil {
 		t.Fatalf("second Findings(validate): %v", err)
 	}
@@ -401,8 +440,11 @@ func TestPhase7ConcurrentReviewsAndValidationProfilesRace(t *testing.T) {
 				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "main.go:1-2"}},
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings: []types.Finding{
-					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Location: "main.go:1", Summary: "confirmed", Status: types.StatusOpen},
+					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Location: "main.go:2", Summary: "confirmed", Status: types.StatusOpen},
 					{ID: "F-002", Stage: 2, Severity: types.SeverityLow, Location: "ghost.go:5", Summary: "false positive", Status: types.StatusOpen},
+				},
+				FindingChecks: map[string]types.FindingValidationCheck{
+					"F-001": {ExpectedSubstring: "func main() {}"},
 				},
 			}
 			out, verr := fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
@@ -441,9 +483,6 @@ func TestPhase7ConcurrentReviewsAndValidationProfilesRace(t *testing.T) {
 			if _, verr := svc.Findings(context.Background(), transport.FindingsRequest{
 				Action:  "validate",
 				AuditID: st.AuditID,
-				FindingChecks: []types.FindingValidationCheck{
-					{FindingID: "F-001", ExpectedSubstring: "package main"},
-				},
 			}); verr != nil {
 				errCh <- fmt.Errorf("audit %d Findings(validate) [auditID=%s status=%s verdict=%s report=%+v]: %w", idx, st.AuditID, st.Status, st.Verdict, st.Report, verr)
 				return

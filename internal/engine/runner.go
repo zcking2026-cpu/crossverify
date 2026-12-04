@@ -662,7 +662,6 @@ func (m *MultiProviderEngine) runSingleCandidate(
 	currentTurn := 0
 
 	pricing, hasPricing := m.resolveModelPricing(adapter, req.Target)
-	budgetEnforced := req.CostLedger != nil && req.CostLedger.BudgetUSD() > 0
 
 	makeAttempt := func(succeeded bool, err error) types.AttemptTelemetry {
 		at := types.AttemptTelemetry{
@@ -770,8 +769,10 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			}
 		}
 
+		budgetEnforced := req.CostLedger != nil && req.CostLedger.BudgetUSD() > 0
+
 		scrubbedSys, _ := sandbox.RedactSecrets(req.SystemPrompt)
-		buildChatReq := func() ProviderChatRequest {
+		buildChatReq := func(enforced bool) ProviderChatRequest {
 			scrubbedMsgs := ScrubCanonicalMessages(msgs)
 			var pricingPtr *types.ModelPricing
 			if hasPricing {
@@ -784,12 +785,12 @@ func (m *MultiProviderEngine) runSingleCandidate(
 				SystemPrompt:   scrubbedSys,
 				Messages:       scrubbedMsgs,
 				Tools:          reqTools,
-				BudgetEnforced: budgetEnforced,
+				BudgetEnforced: enforced,
 				Pricing:        pricingPtr,
 			}
 		}
 
-		chatReq := buildChatReq()
+		chatReq := buildChatReq(budgetEnforced)
 		wireBytes, buildErr := measureWireBytes(chatReq)
 		if buildErr != nil {
 			return failOutcome(buildErr)
@@ -806,7 +807,7 @@ func (m *MultiProviderEngine) runSingleCandidate(
 				byteNudgeInjected = true
 			}
 			msgs = appendCanonicalUserText(msgs, m.promptBuilder.WrapUpPrompt(maxTurns-turn+1))
-			chatReq = buildChatReq()
+			chatReq = buildChatReq(budgetEnforced)
 			wireBytes, buildErr = measureWireBytes(chatReq)
 			if buildErr != nil {
 				return failOutcome(buildErr)
@@ -816,11 +817,20 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			}
 		}
 
-		if budgetEnforced && (!hasPricing || (adapter.Type() != config.ProviderTypeOllama && !pricing.IsConfigured())) {
-			return failOutcome(fmt.Errorf("%w: model %q (%s) has no configured pricing under active cost budget", ErrUnknownModelPricing, req.Target.Alias, req.Target.Model))
+		reestimateBound := func(enforced bool) (BillableUpperBound, types.ModelPricing, error) {
+			if enforced && (!hasPricing || (adapter.Type() != config.ProviderTypeOllama && !pricing.IsConfigured())) {
+				return BillableUpperBound{}, types.ModelPricing{}, fmt.Errorf("%w: model %q (%s) has no configured pricing under active cost budget", ErrUnknownModelPricing, req.Target.Alias, req.Target.Model)
+			}
+			reReq := buildChatReq(enforced)
+			b, bErr := adapter.EstimateMaxBillableUnits(reReq)
+			if bErr != nil {
+				return BillableUpperBound{}, types.ModelPricing{}, bErr
+			}
+			chatReq = reReq
+			return b, pricing, nil
 		}
 
-		bound, boundErr := adapter.EstimateMaxBillableUnits(chatReq)
+		bound, _, boundErr := reestimateBound(budgetEnforced)
 		if boundErr != nil {
 			return failOutcome(boundErr)
 		}
@@ -833,20 +843,21 @@ func (m *MultiProviderEngine) runSingleCandidate(
 
 		chatCtx := WithEgressPolicy(ctx, req.EgressPolicy)
 		resp, sendErr := DoWithRetryAndBreaker(chatCtx, RetryOptions{
-			Provider:       adapter.Name(),
-			Model:          req.Target.Model,
-			AuditID:        req.AuditID,
-			AttemptID:      req.AttemptID,
-			ReviewerAlias:  req.ReviewerAlias,
-			Phase:          fmt.Sprintf("round_%d_turn_%d", req.Round, turn),
-			Breaker:        m.breakerFor(adapter),
-			Ledger:         req.CostLedger,
-			Bound:          bound,
-			Pricing:        pricing,
-			BudgetEnforced: budgetEnforced,
-			MaxRetries:     tuning.maxHTTPRetries,
-			BaseDelay:      tuning.retryBackoffBase,
-			MaxDelay:       m.retryBackoffMax,
+			Provider:            adapter.Name(),
+			Model:               req.Target.Model,
+			AuditID:             req.AuditID,
+			AttemptID:           req.AttemptID,
+			ReviewerAlias:       req.ReviewerAlias,
+			Phase:               fmt.Sprintf("round_%d_turn_%d", req.Round, turn),
+			Breaker:             m.breakerFor(adapter),
+			Ledger:              req.CostLedger,
+			Bound:               bound,
+			Pricing:             pricing,
+			BudgetEnforced:      budgetEnforced,
+			ReestimateOnCeiling: func() (BillableUpperBound, types.ModelPricing, error) { return reestimateBound(true) },
+			MaxRetries:          tuning.maxHTTPRetries,
+			BaseDelay:           tuning.retryBackoffBase,
+			MaxDelay:            m.retryBackoffMax,
 		}, func(callCtx context.Context) (ProviderChatResponse, error) {
 			return adapter.Chat(WithEgressPolicy(callCtx, req.EgressPolicy), chatReq)
 		})

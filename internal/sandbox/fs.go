@@ -545,6 +545,31 @@ func (s *Sandbox) ReadFile(relPath string, startLine, endLine int) (string, bool
 	return content, truncated, err
 }
 
+// ReadFileSpanDetailed reads a bounded span (or full file when startLine==0) and reports
+// whether line-count/byte-budget truncation occurred, whether any delivered line exceeded
+// MaxLineBytes, and the actual total line count of the file (F-004).
+func (s *Sandbox) ReadFileSpanDetailed(relPath string, startLine, endLine int) (content string, ev *types.FileEvidence, truncated bool, anyLineTruncated bool, totalLines int, err error) {
+	content, truncated, anyLineTruncated, firstLine, lastLine, totalLines, canonicalRel, contentSHA, contentLFSHA, visibleRanges, redactedRanges, err := s.readFileWithMetaDetailed(relPath, startLine, endLine)
+	if err != nil {
+		return "", nil, false, false, 0, err
+	}
+	if firstLine > 0 && lastLine >= firstLine && canonicalRel != "" {
+		ev = &types.FileEvidence{
+			Path:                canonicalRel,
+			StartLine:           firstLine,
+			EndLine:             lastLine,
+			Source:              "read_file",
+			ContentSHA256:       contentSHA,
+			ContentLFSHA256:     contentLFSHA,
+			SourceContentSHA256: contentSHA,
+			SourceLFSHA256:      contentLFSHA,
+			VisibleLineRanges:   visibleRanges,
+			RedactedLineRanges:  redactedRanges,
+		}
+	}
+	return content, ev, truncated, anyLineTruncated, totalLines, nil
+}
+
 func clipLineRanges(ranges []types.LineRange, minLine, maxLine int) []types.LineRange {
 	if len(ranges) == 0 || minLine <= 0 || maxLine < minLine {
 		return nil
@@ -568,30 +593,35 @@ func clipLineRanges(ranges []types.LineRange, minLine, maxLine int) []types.Line
 }
 
 func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (content string, truncated bool, firstLine int, lastLine int, totalLines int, canonicalRel string, contentSHA string, contentLFSHA string, visibleRanges []types.LineRange, redactedRanges []types.LineRange, err error) {
+	content, truncated, _, firstLine, lastLine, totalLines, canonicalRel, contentSHA, contentLFSHA, visibleRanges, redactedRanges, err = s.readFileWithMetaDetailed(relPath, startLine, endLine)
+	return
+}
+
+func (s *Sandbox) readFileWithMetaDetailed(relPath string, startLine, endLine int) (content string, truncated bool, anyLineTruncated bool, firstLine int, lastLine int, totalLines int, canonicalRel string, contentSHA string, contentLFSHA string, visibleRanges []types.LineRange, redactedRanges []types.LineRange, err error) {
 	resolved, relSlash, err := s.resolveSafePath(relPath)
 	if err != nil {
-		return "", false, 0, 0, 0, "", "", "", nil, nil, err
+		return "", false, false, 0, 0, 0, "", "", "", nil, nil, err
 	}
 	if s.isSensitive(relSlash) {
-		return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
+		return "", false, false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", false, 0, 0, 0, "", "", "", nil, nil, err
+		return "", false, false, 0, 0, 0, "", "", "", nil, nil, err
 	}
 	if info.IsDir() {
-		return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("%q is a directory, use list_dir", relSlash)
+		return "", false, false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("%q is a directory, use list_dir", relSlash)
 	}
 	if !info.Mode().IsRegular() {
-		return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("access denied: %q is not a regular file", relSlash)
+		return "", false, false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("access denied: %q is not a regular file", relSlash)
 	}
 	if info.Size() > MaxReadFileBytes {
-		return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+		return "", false, false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
 	}
 
 	f, err := os.Open(resolved)
 	if err != nil {
-		return "", false, 0, 0, 0, "", "", "", nil, nil, err
+		return "", false, false, 0, 0, 0, "", "", "", nil, nil, err
 	}
 	defer f.Close()
 
@@ -616,8 +646,9 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 	var totalBytes int64
 	var binaryProbe []byte
 	var captured []struct {
-		no   int
-		text string
+		no            int
+		text          string
+		lineTruncated bool
 	}
 	inPEMBeforeStart := false
 
@@ -631,7 +662,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 			if len(chunk) > 0 {
 				totalBytes += int64(len(chunk))
 				if totalBytes > MaxReadFileBytes {
-					return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+					return "", false, false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
 				}
 				if len(binaryProbe) < 512 {
 					need := 512 - len(binaryProbe)
@@ -641,7 +672,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 					binaryProbe = append(binaryProbe, chunk[:need]...)
 					for _, b := range chunk[:need] {
 						if b == 0 {
-							return "", false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q appears to be binary", relSlash)
+							return "", false, false, 0, 0, 0, "", "", "", nil, nil, fmt.Errorf("file %q appears to be binary", relSlash)
 						}
 					}
 				}
@@ -665,7 +696,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 				sawEOF = true
 				break
 			}
-			return "", false, 0, 0, 0, "", "", "", nil, nil, rerr
+			return "", false, false, 0, 0, 0, "", "", "", nil, nil, rerr
 		}
 
 		if totalLineBytes == 0 && sawEOF {
@@ -705,9 +736,10 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 				lineStr = string(trimmed)
 			}
 			captured = append(captured, struct {
-				no   int
-				text string
-			}{no: lineNo, text: lineStr})
+				no            int
+				text          string
+				lineTruncated bool
+			}{no: lineNo, text: lineStr, lineTruncated: lineTruncated})
 		}
 
 		if sawEOF {
@@ -722,15 +754,15 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 	if total == 0 {
 		// Genuinely empty 0-byte file inspected from line 1.
 		if startLine <= 1 {
-			return "", false, 1, 1, 0, relSlash, contentSHA, contentLFSHA, nil, nil, nil
+			return "", false, false, 1, 1, 0, relSlash, contentSHA, contentLFSHA, nil, nil, nil
 		}
-		return fmt.Sprintf("[file %s has 0 lines; start_line=%d is past EOF]", relSlash, startLine), false, 0, 0, 0, relSlash, contentSHA, contentLFSHA, nil, nil, nil
+		return fmt.Sprintf("[file %s has 0 lines; start_line=%d is past EOF]", relSlash, startLine), false, false, 0, 0, 0, relSlash, contentSHA, contentLFSHA, nil, nil, nil
 	}
 	if startLine > total {
-		return fmt.Sprintf("[file %s has %d lines; start_line=%d is past EOF]", relSlash, total, startLine), false, 0, 0, total, relSlash, contentSHA, contentLFSHA, nil, nil, nil
+		return fmt.Sprintf("[file %s has %d lines; start_line=%d is past EOF]", relSlash, total, startLine), false, false, 0, 0, total, relSlash, contentSHA, contentLFSHA, nil, nil, nil
 	}
 
-	effEnd := endLine
+	effEnd := reqEnd
 	if effEnd <= 0 || effEnd > total {
 		effEnd = total
 	}
@@ -789,11 +821,15 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 				out.WriteString(suffix)
 				firstWritten = item.no
 				lastWritten = item.no
+				anyLineTruncated = true
 			}
 			truncated = true
 			break
 		}
 		out.WriteString(entry)
+		if item.lineTruncated {
+			anyLineTruncated = true
+		}
 		if firstWritten == 0 {
 			firstWritten = item.no
 		}
@@ -807,7 +843,7 @@ func (s *Sandbox) readFileWithMeta(relPath string, startLine, endLine int) (cont
 		visibleRanges = clipLineRanges(rawVisible, firstWritten, lastWritten)
 		redactedRanges = clipLineRanges(rawRedacted, firstWritten, lastWritten)
 	}
-	return out.String(), truncated, firstWritten, lastWritten, total, relSlash, contentSHA, contentLFSHA, visibleRanges, redactedRanges, nil
+	return out.String(), truncated, anyLineTruncated, firstWritten, lastWritten, total, relSlash, contentSHA, contentLFSHA, visibleRanges, redactedRanges, nil
 }
 
 // ExtractReadFileEvidence recomputes exact line evidence from delivered read_file text

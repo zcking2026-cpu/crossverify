@@ -257,9 +257,10 @@ type FindingEnrichment struct {
 	RootCause             string           `json:"root_cause,omitempty"`
 	UserImpact            string           `json:"user_impact,omitempty"`
 	EvidenceRefs          []string         `json:"evidence_refs,omitempty"`
-	AffectedFiles         []string         `json:"affected_files,omitempty"`
-	ReproductionSteps     []string         `json:"reproduction_steps,omitempty"`
-	ValidationState       ValidationState  `json:"validation_state"`
+	AffectedFiles         []string                `json:"affected_files,omitempty"`
+	ReproductionSteps     []string                `json:"reproduction_steps,omitempty"`
+	VerificationCheck     *FindingValidationCheck `json:"verification_check,omitempty"`
+	ValidationState       ValidationState         `json:"validation_state"`
 	ValidationReason      string           `json:"validation_reason,omitempty"`
 	ValidationUpdatedAt   time.Time        `json:"validation_updated_at,omitempty"`
 	ValidationSnapshotSHA string           `json:"validation_snapshot_sha,omitempty"`
@@ -294,6 +295,7 @@ type EvidenceReference struct {
 	Summary        string       `json:"summary,omitempty"`
 	ServerObserved bool         `json:"server_observed"`
 	ClaimVerified  bool         `json:"claim_verified,omitempty"`
+	ProofSource    string       `json:"proof_source,omitempty"` // finding_check | ad_hoc_probe | file_span | global_command
 	CheckSummary   string       `json:"check_summary,omitempty"`
 	CreatedBy      string       `json:"created_by,omitempty"`
 	CreatedAt      time.Time    `json:"created_at"`

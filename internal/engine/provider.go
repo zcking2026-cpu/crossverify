@@ -29,6 +29,7 @@ type BillableUpperBound struct {
 	MaxCostUSD         float64
 	Pricing            types.ModelPricing
 	Source             string
+	BoundUnenforced    bool
 }
 
 type ProviderChatRequest struct {

@@ -124,11 +124,24 @@ func parseFindingLocation(raw string) parsedLocation {
 	}
 }
 
+func cloneFindingValidationCheck(src *types.FindingValidationCheck) *types.FindingValidationCheck {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.ExpectedExitCode != nil {
+		code := *src.ExpectedExitCode
+		cp.ExpectedExitCode = &code
+	}
+	return &cp
+}
+
 func cloneEnrichment(enr types.FindingEnrichment) types.FindingEnrichment {
 	cp := enr
 	cp.EvidenceRefs = slices.Clone(enr.EvidenceRefs)
 	cp.AffectedFiles = slices.Clone(enr.AffectedFiles)
 	cp.ReproductionSteps = slices.Clone(enr.ReproductionSteps)
+	cp.VerificationCheck = cloneFindingValidationCheck(enr.VerificationCheck)
 	return cp
 }
 
@@ -411,6 +424,22 @@ func IngestRoundFindings(
 				ValidationUpdatedAt: ts,
 			}
 
+			if res.FindingChecks != nil {
+				chk, ok := res.FindingChecks[rawID]
+				if !ok {
+					chk, ok = res.FindingChecks[strings.TrimSpace(f.ID)]
+				}
+				if !ok && synthID != "" {
+					chk, ok = res.FindingChecks[synthID]
+				}
+				if ok {
+					cp := cloneFindingValidationCheck(&chk)
+					cp.FindingID = canonicalID
+					cp.CommandID = strings.TrimSpace(cp.CommandID)
+					enr.VerificationCheck = cp
+				}
+			}
+
 			prev, existed := out[canonicalID]
 			if existed && prev.ValidationState != "" && prev.ValidationState != types.ValidationPending {
 				// Never clobber an already-verified enrichment state on idempotent re-ingestion.
@@ -427,6 +456,10 @@ func IngestRoundFindings(
 				}
 			} else if existed && len(prev.EvidenceRefs) > 0 {
 				enr.EvidenceRefs = slices.Clone(prev.EvidenceRefs)
+			}
+			if existed && prev.VerificationCheck != nil {
+				// Finding-owned VerificationCheck is immutable once ingested.
+				enr.VerificationCheck = cloneFindingValidationCheck(prev.VerificationCheck)
 			}
 
 			out[canonicalID] = enr

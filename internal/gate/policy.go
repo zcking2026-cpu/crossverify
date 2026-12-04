@@ -240,6 +240,18 @@ func cloneRoundResult(r *types.RoundResult) *types.RoundResult {
 		cp.OptionEvaluation = &oe
 	}
 	cp.Findings = slices.Clone(r.Findings)
+	if r.FindingChecks != nil {
+		checks := make(map[string]types.FindingValidationCheck, len(r.FindingChecks))
+		for k, chk := range r.FindingChecks {
+			c := chk
+			if chk.ExpectedExitCode != nil {
+				code := *chk.ExpectedExitCode
+				c.ExpectedExitCode = &code
+			}
+			checks[k] = c
+		}
+		cp.FindingChecks = checks
+	}
 	cp.GateNotes = slices.Clone(r.GateNotes)
 	return &cp
 }

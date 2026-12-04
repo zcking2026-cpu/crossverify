@@ -226,7 +226,8 @@ func (d *roundDispatcher) LaunchRound(
 
 	var collabExists atomic.Bool
 	collabExists.Store(collabState != nil || sanitizePositiveBudget(opts.operationBudgetUSD) > 0 || sanitizePositiveBudget(meta.costBudgetUSD) > 0)
-	costLedger := newAuditCostLedger(d.collabStore, meta.auditID, opts.operationBudgetUSD, meta.costBudgetUSD, collabState != nil)
+	var costTouched atomic.Bool
+	costLedger := newAuditCostLedgerWithTouched(d.collabStore, meta.auditID, opts.operationBudgetUSD, meta.costBudgetUSD, collabState != nil, &costTouched)
 	egressPolicy := config.ResolveProjectEgressPolicy(d.cfg, sb.Root())
 	nextRound := meta.totalRounds + 1
 
@@ -582,7 +583,7 @@ func (d *roundDispatcher) LaunchRound(
 				return nil
 			})
 			if txErr == nil && commitKind != "" && updatedSess != nil && d.collabStore != nil && collabLoadErr == nil {
-				d.syncCollabAfterRound(meta, results, updatedSess, collabExists.Load(), now)
+				d.syncCollabAfterRound(meta, results, updatedSess, collabExists.Load() || costTouched.Load(), now)
 			}
 			if txErr != nil && !errors.Is(txErr, errTxNoChange) {
 				d.jobs.RecordSaveErr(job, meta.auditID, opts.attemptID, txErr)
@@ -594,7 +595,7 @@ func (d *roundDispatcher) LaunchRound(
 		// F-004: Update cross-session reviewer performance profiles STRICTLY AFTER releasing
 		// d.locks, audit.lock, and collab.lock so profiles/reviewers.lock is never nested inside them.
 		if txErr == nil && commitKind == "completed" && updatedSess != nil && d.profileStore != nil {
-			d.recordProfilesAfterRound(results, updatedSess, costLedger.Snapshot(), opts.attemptID)
+			d.recordProfilesAfterRound(results, updatedSess, costLedger, costTouched.Load() || collabState != nil || sanitizePositiveBudget(meta.costBudgetUSD) > 0 || sanitizePositiveBudget(opts.operationBudgetUSD) > 0, opts.attemptID)
 		}
 	}()
 
@@ -1020,7 +1021,8 @@ func (d *roundDispatcher) syncCollabAfterRound(
 func (d *roundDispatcher) recordProfilesAfterRound(
 	results []modelExecResult,
 	updatedSess *persistence.Session,
-	costSnap types.CostLedgerSnapshot,
+	costLedger *engine.CostLedger,
+	shouldLoadLedgerSnapshot bool,
 	attemptID string,
 ) {
 	if d == nil || d.profileStore == nil || updatedSess == nil || updatedSess.Status != types.JobCompleted {
@@ -1028,14 +1030,25 @@ func (d *roundDispatcher) recordProfilesAfterRound(
 	}
 
 	hasAnyFindings := false
+	anyRecipientComplete := false
 	for _, r := range results {
 		if r.err != nil {
 			continue
 		}
+		if r.outcome.RecipientIdentity.IsComplete() {
+			anyRecipientComplete = true
+		}
 		if st := updatedSess.Reviewers[r.alias]; st != nil && st.LatestResult != nil && len(st.LatestResult.Findings) > 0 {
 			hasAnyFindings = true
-			break
 		}
+	}
+	if !hasAnyFindings && !anyRecipientComplete {
+		return
+	}
+
+	var costSnap types.CostLedgerSnapshot
+	if costLedger != nil && shouldLoadLedgerSnapshot {
+		costSnap = costLedger.Snapshot()
 	}
 
 	for _, r := range results {

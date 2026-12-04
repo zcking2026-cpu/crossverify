@@ -2,9 +2,13 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -951,7 +955,7 @@ func TestAuditFixF005F006DurableBudgetAuthorityAndRecovery(t *testing.T) {
 		}
 
 		// Seed collab/<auditID>.json with NO CollabActiveAttempt, 1 dead core reservation (0.75) and 1 live PID reservation (0.15).
-		if _, _, err := collabStore.ReserveBudget(auditID, 1.00, types.CostEntry{
+		if _, _, err := collabStore.ReserveBudget(auditID, 1.00, false, types.CostEntry{
 			ReservationID: "res_dead_core",
 			AuditID:       auditID,
 			AttemptID:     "att_dead_core",
@@ -964,7 +968,7 @@ func TestAuditFixF005F006DurableBudgetAuthorityAndRecovery(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("ReserveBudget dead: %v", err)
 		}
-		if _, _, err := collabStore.ReserveBudget(auditID, 1.00, types.CostEntry{
+		if _, _, err := collabStore.ReserveBudget(auditID, 1.00, false, types.CostEntry{
 			ReservationID: "res_live_other",
 			AuditID:       auditID,
 			AttemptID:     "att_live_other",
@@ -1074,7 +1078,7 @@ func TestAuditFixF005F006DurableBudgetAuthorityAndRecovery(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("store.Save revID: %v", err)
 		}
-		if _, _, err := collabStore.ReserveBudget(revID, 1.00, types.CostEntry{
+		if _, _, err := collabStore.ReserveBudget(revID, 1.00, false, types.CostEntry{
 			ReservationID: "res_stepa",
 			AuditID:       revID,
 			AttemptID:     "att_stepa_crash",
@@ -1125,7 +1129,7 @@ func TestAuditFixF005F006DurableBudgetAuthorityAndRecovery(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("store.Save cancelID: %v", err)
 		}
-		if _, _, err := collabStore.ReserveBudget(cancelID, 1.00, types.CostEntry{
+		if _, _, err := collabStore.ReserveBudget(cancelID, 1.00, false, types.CostEntry{
 			ReservationID: "res_cancel_dead",
 			AuditID:       cancelID,
 			AttemptID:     "att_cancel_dead",
@@ -1159,6 +1163,244 @@ func TestAuditFixF005F006DurableBudgetAuthorityAndRecovery(t *testing.T) {
 		}
 		if _, rerr := ledger.Reserve(bvID, "att_bv", "claude-opus", "anthropic", "claude-opus-4-6", "round", engine.BillableUpperBound{MaxCostUSD: 0.05}); !errors.Is(rerr, engine.ErrProviderBillingBoundViolated) || !errors.Is(rerr, session.ErrBudgetBoundViolated) {
 			t.Fatalf("expected post-violation Reserve to fail closed with bound violation sentinels, got %v", rerr)
+		}
+	})
+
+	t.Run("zero_budget_core_audit_persists_turn1_and_enforces_mid_round_ceiling_from_attached_baseline", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		collabStore := session.NewCollabStore(sessionsDir)
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"ok\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+
+		var coreHTTPCalls atomic.Int32
+		var baselineHTTPCalls atomic.Int32
+		var turn1SawMaxTokens atomic.Bool
+		var baselineSawMaxTokens atomic.Bool
+
+		turn1InFlight := make(chan struct{})
+		allowTurn1Resp := make(chan struct{})
+		var onceTurn1 sync.Once
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rawBody, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(rawBody, &payload)
+			hasMaxTokens := payload["max_tokens"] != nil
+
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(string(rawBody), "Independent Pre-Rationale Functional Baseline Analysis") {
+				baselineHTTPCalls.Add(1)
+				baselineSawMaxTokens.Store(hasMaxTokens)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"summary":"tight cap baseline","items":[{"id":"REQ-001","title":"Cap","description":"Enforce budget cap","class":"EXPLICIT"}]}`,
+					}}},
+					"usage": map[string]any{"prompt_tokens": 1000, "completion_tokens": 500},
+				})
+				return
+			}
+
+			n := coreHTTPCalls.Add(1)
+			if n == 1 {
+				turn1SawMaxTokens.Store(hasMaxTokens)
+				onceTurn1.Do(func() { close(turn1InFlight) })
+				select {
+				case <-allowTurn1Resp:
+				case <-r.Context().Done():
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{map[string]any{
+							"id":       "tc_read_app",
+							"type":     "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"app.go"}`},
+						}},
+					}}},
+					"usage": map[string]any{"prompt_tokens": 1000, "completion_tokens": 500},
+				})
+				return
+			}
+
+			// Turn 2 must NEVER reach HTTP once tight ceiling is activated mid-round.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"unexpected","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"N/A","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+				}}},
+				"usage": map[string]any{"prompt_tokens": 1000, "completion_tokens": 500},
+			})
+		}))
+		defer srv.Close()
+
+		pricing := types.ModelPricing{
+			InputPer1M:      2.0,
+			OutputPer1M:     4.0,
+			FixedPerCallUSD: 0.25,
+		}
+		cfg := testConfig()
+		cfg.Providers = map[string]config.ProviderConfig{
+			"oai": {
+				Type:    config.ProviderTypeOpenAICompat,
+				BaseURL: srv.URL + "/v1",
+				APIKey:  "test-key",
+				Pricing: map[string]types.ModelPricing{
+					"codex/gpt-5.4": pricing,
+				},
+			},
+		}
+		cfg.Models = []types.ModelConfig{
+			{
+				Alias:     "codex-gpt",
+				Family:    "openai",
+				Engine:    "multi-provider",
+				Provider:  "oai",
+				Model:     "codex/gpt-5.4",
+				APIFormat: config.APIFormatOpenAIChat,
+			},
+		}
+
+		reg := engine.NewRegistry()
+		multi := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+		multi.RegisterAliases(reg)
+		svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+		ctx := context.Background()
+		r0, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Zero-budget mid-round ceiling activation test",
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			CostBudgetUSD: 0, // Zero initial budget, no prior collab/<auditID>.json
+			WaitSeconds:   intPtr(0),
+		}, "", nil)
+		if err != nil || r0.AuditID == "" {
+			t.Fatalf("StartAudit(CostBudgetUSD=0): resp=%+v err=%v", r0, err)
+		}
+
+		<-turn1InFlight
+		// Even during Turn 1 on a zero-budget core audit, Reserve created collab/<auditID>.json durably.
+		csDuringT1, lerr := collabStore.Load(r0.AuditID)
+		if lerr != nil {
+			close(allowTurn1Resp)
+			t.Fatalf("expected durable collab/%s.json created by Turn 1 Reserve on zero-budget audit, got err=%v", r0.AuditID, lerr)
+		}
+		if csDuringT1.CostLedger.BudgetUSD != 0 || csDuringT1.CostLedger.ReservedUSD <= 0 {
+			close(allowTurn1Resp)
+			t.Fatalf("expected BudgetUSD=0 and ReservedUSD>0 during Turn 1, got %+v", csDuringT1.CostLedger)
+		}
+
+		turn2Paused := make(chan struct{})
+		releaseTurn2 := make(chan struct{})
+		var onceTurn2 sync.Once
+
+		type statusOut struct {
+			resp *transport.AuditResponse
+			err  error
+		}
+		statusCh := make(chan statusOut, 1)
+		go func() {
+			resp, gerr := svc.GetStatus(ctx, r0.AuditID, 20, func(snap types.ProgressSnapshot) {
+				if snap.Turn == 2 {
+					onceTurn2.Do(func() { close(turn2Paused) })
+					<-releaseTurn2
+				}
+			})
+			statusCh <- statusOut{resp: resp, err: gerr}
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if job, ok := svc.jobs.GetActive(r0.AuditID); ok && job != nil {
+				job.mu.Lock()
+				subs := len(job.subscribers)
+				job.mu.Unlock()
+				if subs > 0 {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		close(allowTurn1Resp)
+		<-turn2Paused
+
+		// Before Turn 2 Reserve runs, Turn 1 settled 0.254 USD into collab/<auditID>.json (still BudgetUSD=0).
+		csAfterT1, lerr := collabStore.Load(r0.AuditID)
+		if lerr != nil {
+			close(releaseTurn2)
+			t.Fatalf("collabStore.Load after Turn 1: %v", lerr)
+		}
+		const wantSingleCallCost = 0.254 // 1000*2/1e6 + 500*4/1e6 + 0.25
+		if csAfterT1.CostLedger.BudgetUSD != 0 || math.Abs(csAfterT1.CostLedger.SpentUSD-wantSingleCallCost) > 1e-9 || csAfterT1.CostLedger.ReservedUSD != 0 {
+			close(releaseTurn2)
+			t.Fatalf("expected BudgetUSD=0, SpentUSD=%.6f, ReservedUSD=0 after Turn 1 settle, got %+v", wantSingleCallCost, csAfterT1.CostLedger)
+		}
+
+		// While Turn 1->Turn 2 is active, attached Baseline(create) activates a tight positive 0.60 USD ceiling.
+		// Turn 1 (0.254) + Baseline (0.254) = 0.508 <= 0.60 (so Baseline succeeds), leaving only 0.092 USD headroom
+		// which blocks Turn 2's re-estimated bound (~0.29 USD) even though Turn 1 alone + Turn 2 would have fit!
+		bslResp, berr := svc.Baseline(ctx, transport.BaselineRequest{
+			Action:           "create",
+			AuditID:          r0.AuditID,
+			RequirementsText: "1. Enforce budget cap.",
+			CallerFamily:     "anthropic",
+			Models:           []string{"codex-gpt"},
+			CostBudgetUSD:    0.60,
+			IdempotencyKey:   "f005-midround-ceiling",
+		}, "", nil)
+		if berr != nil || bslResp == nil || bslResp.BaselineID == "" {
+			close(releaseTurn2)
+			t.Fatalf("attached Baseline(create) failed: resp=%+v err=%v", bslResp, berr)
+		}
+		if baselineHTTPCalls.Load() != 1 || !baselineSawMaxTokens.Load() {
+			close(releaseTurn2)
+			t.Fatalf("expected 1 enforced baseline HTTP call, hits=%d maxTokens=%v", baselineHTTPCalls.Load(), baselineSawMaxTokens.Load())
+		}
+
+		csAfterBsl, lerr := collabStore.Load(r0.AuditID)
+		if lerr != nil {
+			close(releaseTurn2)
+			t.Fatalf("collabStore.Load after baseline: %v", lerr)
+		}
+		if math.Abs(csAfterBsl.CostLedger.BudgetUSD-0.60) > 1e-9 || math.Abs(csAfterBsl.CostLedger.SpentUSD-2*wantSingleCallCost) > 1e-9 {
+			close(releaseTurn2)
+			t.Fatalf("expected BudgetUSD=0.60 and SpentUSD=%.6f after baseline, got %+v", 2*wantSingleCallCost, csAfterBsl.CostLedger)
+		}
+
+		// Unblock Turn 2 -> ErrBudgetCeilingActivated triggers re-estimation -> ErrCostBudgetExceeded with ZERO Turn 2 HTTP calls!
+		close(releaseTurn2)
+		finalOut := <-statusCh
+		if finalOut.err != nil || finalOut.resp == nil {
+			t.Fatalf("GetStatus failed: %v", finalOut.err)
+		}
+		if finalOut.resp.Status != types.JobFailed || !strings.Contains(finalOut.resp.Error, engine.ErrCostBudgetExceeded.Error()) {
+			t.Fatalf("expected core round to fail closed with %q after mid-round ceiling activation, got status=%s err=%q",
+				engine.ErrCostBudgetExceeded.Error(), finalOut.resp.Status, finalOut.resp.Error)
+		}
+		if coreHTTPCalls.Load() != 1 || turn1SawMaxTokens.Load() {
+			t.Fatalf("expected exactly 1 unenforced Turn-1 core HTTP call and 0 Turn-2 HTTP calls, got hits=%d t1MaxTokens=%v",
+				coreHTTPCalls.Load(), turn1SawMaxTokens.Load())
+		}
+		csFinal, lerr := collabStore.Load(r0.AuditID)
+		if lerr != nil {
+			t.Fatalf("final collabStore.Load: %v", lerr)
+		}
+		if math.Abs(csFinal.CostLedger.BudgetUSD-0.60) > 1e-9 || math.Abs(csFinal.CostLedger.SpentUSD-2*wantSingleCallCost) > 1e-9 || csFinal.CostLedger.ReservedUSD != 0 {
+			t.Fatalf("unexpected final CostLedger: %+v", csFinal.CostLedger)
+		}
+		if csFinal.CollaborationState != types.CollabFailed {
+			t.Fatalf("expected CollabFailed synchronized after touched zero-budget audit failure, got %q", csFinal.CollaborationState)
 		}
 	})
 }
@@ -1533,6 +1775,263 @@ func TestAuditFixF008IdempotencyInFlightConflictAndBaselineIntent(t *testing.T) 
 		}
 		if got := providerCalls.Load(); got != 1 {
 			t.Fatalf("expected 0 extra provider calls on crash-heal replay, got total %d", got)
+		}
+	})
+
+	t.Run("attached_baseline_durable_intent_contention_crash_recovery_active_preservation_and_error_propagation", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store1, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore 1: %v", err)
+		}
+		store2, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore 2: %v", err)
+		}
+		collabStore := session.NewCollabStore(sessionsDir)
+		bsStore := session.NewBaselineStore(sessionsDir)
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "spec.md"), []byte("# Attached Spec\n1. Must persist intent.\n"), 0o600); err != nil {
+			t.Fatalf("write spec.md: %v", err)
+		}
+
+		var baselineCalls atomic.Int32
+		var pauseNextBaseline atomic.Bool
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		var oncePaused sync.Once
+
+		reg := engine.NewRegistry()
+		reg.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				if req.ReviewerAlias == "baseline" {
+					n := baselineCalls.Add(1)
+					if pauseNextBaseline.Load() {
+						oncePaused.Do(func() { close(paused) })
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return engine.RoundOutcome{}, ctx.Err()
+						}
+					}
+					payload := fmt.Sprintf(`{"summary":"attached bsl %d","items":[{"id":"REQ-001","title":"Auth %d","description":"Auth flow %d","class":"EXPLICIT"}]}`, n, n, n)
+					if req.Validator != nil {
+						vr := req.Validator(engine.TurnValidationInput{Round: 1, Turn: 1, MaxTurns: req.MaxTurns, RawAssistantText: payload})
+						if !vr.Accepted || vr.FatalErr != nil {
+							return engine.RoundOutcome{}, fmt.Errorf("validator error: %v", vr.FatalErr)
+						}
+					}
+					return engine.RoundOutcome{FinalTurn: 1, RawAssistantText: payload, UsedModel: req.Target, TurnsUsed: 1}, nil
+				}
+				return fakeValidatedOutcome(req, testPassResult("ok"), []types.FileEvidence{testFileEvidence(t, ws, "spec.md", 1, 2)}, nil, nil, nil)
+			},
+		})
+
+		svc1 := New(testConfig(), store1, reg, prompts.NewBuilder(""))
+		svc2 := New(testConfig(), store2, reg, prompts.NewBuilder(""))
+		ctx := context.Background()
+
+		orig, err := svc1.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Attached F-008 base audit",
+			AuditType:     types.AuditDesignOrPlan,
+			ArtifactPaths: []string{"spec.md"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit(orig): %v", err)
+		}
+
+		// 1. Two-service attached contention: svc1 pauses in RunRound while svc2 gets immediate ErrIdempotencyInProgress (1 provider call total).
+		pauseNextBaseline.Store(true)
+		reqB1 := transport.BaselineRequest{
+			Action:           "create",
+			AuditID:          orig.AuditID,
+			WorkspacePath:    ws,
+			RequirementsText: "1. Attached contention baseline B1.",
+			CallerFamily:     "anthropic",
+			IdempotencyKey:   "att-bsl-k1",
+		}
+		type bslOut struct {
+			resp *transport.BaselineResponse
+			err  error
+		}
+		ch1 := make(chan bslOut, 1)
+		go func() {
+			r, rerr := svc1.Baseline(ctx, reqB1, "", nil)
+			ch1 <- bslOut{resp: r, err: rerr}
+		}()
+		<-paused
+
+		_, err2 := svc2.Baseline(ctx, reqB1, "", nil)
+		if !errors.Is(err2, session.ErrIdempotencyInProgress) {
+			close(release)
+			t.Fatalf("expected ErrIdempotencyInProgress from svc2 during attached RunRound, got %v", err2)
+		}
+		if got := baselineCalls.Load(); got != 1 {
+			close(release)
+			t.Fatalf("expected exactly 1 provider call while svc2 rejected in-progress, got %d", got)
+		}
+
+		close(release)
+		out1 := <-ch1
+		if out1.err != nil || out1.resp == nil || out1.resp.Replayed || out1.resp.BaselineID == "" {
+			t.Fatalf("svc1 attached Baseline(create) failed: resp=%+v err=%v", out1.resp, out1.err)
+		}
+		b1ID := out1.resp.BaselineID
+		pauseNextBaseline.Store(false)
+
+		// Retry after svc1 completes replays B1 cleanly with 0 extra provider calls.
+		replayB1, err := svc2.Baseline(ctx, reqB1, "", nil)
+		if err != nil || !replayB1.Replayed || replayB1.BaselineID != b1ID {
+			t.Fatalf("expected svc2 replay of %s, got resp=%+v err=%v", b1ID, replayB1, err)
+		}
+		if got := baselineCalls.Load(); got != 1 {
+			t.Fatalf("expected baselineCalls=1 after attached replay, got %d", got)
+		}
+
+		// Cross-audit and standalone-vs-attached same-key reuse yields IDEMPOTENCY_CONFLICT.
+		if _, cerr := svc2.Baseline(ctx, transport.BaselineRequest{
+			Action:           "create",
+			WorkspacePath:    ws,
+			RequirementsText: reqB1.RequirementsText,
+			CallerFamily:     reqB1.CallerFamily,
+			IdempotencyKey:   reqB1.IdempotencyKey,
+		}, "", nil); cerr == nil || !errors.Is(cerr, session.ErrIdempotencyConflict) {
+			t.Fatalf("expected IDEMPOTENCY_CONFLICT reusing attached key for standalone baseline, got %v", cerr)
+		}
+
+		// 2. Preserve newer ActiveBaselineID on replay: adopt B2, then replay B1 -> ActiveBaselineID MUST remain B2!
+		b2Resp, err := svc1.Baseline(ctx, transport.BaselineRequest{
+			Action:           "create",
+			AuditID:          orig.AuditID,
+			WorkspacePath:    ws,
+			RequirementsText: "2. Newer attached baseline B2.",
+			CallerFamily:     "anthropic",
+			IdempotencyKey:   "att-bsl-k2",
+		}, "", nil)
+		if err != nil || b2Resp == nil || b2Resp.BaselineID == "" || b2Resp.BaselineID == b1ID {
+			t.Fatalf("create B2 failed: resp=%+v err=%v", b2Resp, err)
+		}
+		b2ID := b2Resp.BaselineID
+		csAfterB2, err := collabStore.Load(orig.AuditID)
+		if err != nil || csAfterB2.ActiveBaselineID != b2ID {
+			t.Fatalf("expected ActiveBaselineID=%s after B2, got cs=%+v err=%v", b2ID, csAfterB2, err)
+		}
+
+		replayB1AfterB2, err := svc2.Baseline(ctx, reqB1, "", nil)
+		if err != nil || !replayB1AfterB2.Replayed || replayB1AfterB2.BaselineID != b1ID {
+			t.Fatalf("expected replay of B1 (%s), got resp=%+v err=%v", b1ID, replayB1AfterB2, err)
+		}
+		csAfterReplayB1, err := collabStore.Load(orig.AuditID)
+		if err != nil || csAfterReplayB1.ActiveBaselineID != b2ID {
+			t.Fatalf("F-008 violation: replaying B1 clobbered newer ActiveBaselineID %s -> %s", b2ID, csAfterReplayB1.ActiveBaselineID)
+		}
+		if got := baselineCalls.Load(); got != 2 {
+			t.Fatalf("expected baselineCalls=2 after B2 + B1 replay, got %d", got)
+		}
+
+		// 3. Two-service crash recovery after SaveNew before audit adoption:
+		// Seed baselines/<id>.json + PENDING intent while collab/<orig2.AuditID>.json does NOT exist yet!
+		orig2, err := svc1.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Attached F-008 crash recovery audit",
+			AuditType:     types.AuditDesignOrPlan,
+			ArtifactPaths: []string{"spec.md"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit(orig2): %v", err)
+		}
+		normWS, err := config.NormalizeWorkspacePath(ws)
+		if err != nil {
+			t.Fatalf("NormalizeWorkspacePath: %v", err)
+		}
+		healReq := transport.BaselineRequest{
+			Action:           "create",
+			AuditID:          orig2.AuditID,
+			WorkspacePath:    ws,
+			RequirementsText: "3. Crash recovery before attached adoption.",
+			CallerFamily:     "anthropic",
+			IdempotencyKey:   "att-bsl-crash-heal",
+		}
+		healScope := normWS + "\x00verify_baseline\x00" + healReq.IdempotencyKey
+		healFP := computeBaselineRequestFingerprint(normWS, healReq)
+		proposedID := collab.NewBaselineID()
+		claim, cerr := bsStore.ClaimIdempotencyIntent(healScope, healFP, proposedID, session.DefaultBaselineIntentLease)
+		if cerr != nil || claim.Action != session.BaselineClaimProceed {
+			t.Fatalf("ClaimIdempotencyIntent setup: claim=%+v err=%v", claim, cerr)
+		}
+		now := time.Now().UTC()
+		healedBaseline, berr := collab.BuildAnalysisBaseline(
+			&types.AnalysisBaseline{
+				Summary: "crash recovered attached baseline",
+				Items:   []types.BaselineRequirementItem{{ID: "REQ-001", Title: "Recover", Description: "Recover", Class: types.ReqExplicit}},
+			},
+			normWS, orig2.AuditID, healReq.RequirementsText, "inline", "", "codex/gpt-5.4", "magpie-api", now,
+		)
+		if berr != nil {
+			t.Fatalf("BuildAnalysisBaseline: %v", berr)
+		}
+		healedBaseline.ID = proposedID
+		healedBaseline.BaselineDigest, _ = collab.ComputeBaselineDigest(healedBaseline)
+		if serr := bsStore.SaveNew(&persistence.StandaloneBaselineRecord{
+			BaselineSchemaVersion: persistence.CurrentBaselineSchemaVersion,
+			Baseline:              healedBaseline,
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		}); serr != nil {
+			t.Fatalf("SaveNew crash simulation: %v", serr)
+		}
+		if _, lerr := collabStore.Load(orig2.AuditID); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected collab/%s.json absent before crash-recovery retry, got err=%v", orig2.AuditID, lerr)
+		}
+
+		healedResp, err := svc2.Baseline(ctx, healReq, "", nil)
+		if err != nil || !healedResp.Replayed || healedResp.BaselineID != proposedID {
+			t.Fatalf("expected healed attached replay of %s, got resp=%+v err=%v", proposedID, healedResp, err)
+		}
+		if got := baselineCalls.Load(); got != 2 {
+			t.Fatalf("expected 0 extra provider calls on attached crash-heal replay, got total %d", got)
+		}
+		csHealed, err := collabStore.Load(orig2.AuditID)
+		if err != nil {
+			t.Fatalf("collabStore.Load after crash heal: %v", err)
+		}
+		if csHealed.ActiveBaselineID != proposedID || len(csHealed.Baselines) != 1 || csHealed.Baselines[0].ID != proposedID {
+			t.Fatalf("expected reconciled Baselines & ActiveBaselineID=%s, got active=%q baselines=%+v", proposedID, csHealed.ActiveBaselineID, csHealed.Baselines)
+		}
+		recpt, ok := csHealed.AppliedOpIDs["baseline:"+healReq.IdempotencyKey]
+		if !ok || recpt.ResourceID != proposedID || recpt.Status != "applied" || recpt.RequestFingerprint != healFP {
+			t.Fatalf("expected reconciled AppliedOpIDs receipt for %s, got %+v (ok=%v)", proposedID, recpt, ok)
+		}
+		// Verify intent was promoted to COMMITTED in baselines/idempotency.json.
+		idempRaw, rerr := os.ReadFile(filepath.Join(sessionsDir, "baselines", "idempotency.json"))
+		if rerr != nil || !strings.Contains(string(idempRaw), `"status": "COMMITTED"`) {
+			t.Fatalf("expected promoted COMMITTED status in idempotency.json, err=%v raw=%s", rerr, string(idempRaw))
+		}
+
+		// 4. Propagate adoption error on replay: corrupt collab/<auditID>.json -> Baseline(create) AND replayAndReconcileBaseline fail closed!
+		collabPath, perr := collabStore.Path(orig2.AuditID)
+		if perr != nil {
+			t.Fatalf("collabStore.Path: %v", perr)
+		}
+		if err := os.WriteFile(collabPath, []byte("{corrupt collab json"), 0o600); err != nil {
+			t.Fatalf("corrupt collab file: %v", err)
+		}
+		if _, err := svc2.Baseline(ctx, healReq, "", nil); err == nil {
+			t.Fatalf("F-008 violation: expected Baseline(create) replay to propagate error when collab state is corrupt")
+		}
+		sess2, serr := store2.Load(orig2.AuditID)
+		if serr != nil {
+			t.Fatalf("store2.Load(orig2): %v", serr)
+		}
+		if _, err := svc2.baseline.replayAndReconcileBaseline(proposedID, orig2.AuditID, sess2, "baseline:"+healReq.IdempotencyKey, healFP, "full"); err == nil {
+			t.Fatalf("F-008 violation: expected replayAndReconcileBaseline to propagate UpdateTx error when collab state is corrupt")
 		}
 	})
 }

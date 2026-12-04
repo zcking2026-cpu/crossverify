@@ -41,6 +41,10 @@ var (
 	// ErrBudgetReservationNotFound is returned by CollabStore.SettleBudget when
 	// the target reservation_id does not exist.
 	ErrBudgetReservationNotFound = errors.New("cost reservation not found")
+	// ErrBudgetCeilingActivated is returned by CollabStore.ReserveBudget when a positive
+	// audit budget ceiling is active for a reservation whose upper bound was estimated
+	// without budget enforcement (pre-ceiling activation).
+	ErrBudgetCeilingActivated = errors.New("audit cost budget ceiling activated after estimation")
 
 	errCollabTxNoOp = errors.New("collab transaction no-op")
 )
@@ -155,11 +159,24 @@ func cloneCostLedgerSnapshot(src types.CostLedgerSnapshot) types.CostLedgerSnaps
 	return dst
 }
 
+func cloneFindingValidationCheck(src *types.FindingValidationCheck) *types.FindingValidationCheck {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.ExpectedExitCode != nil {
+		code := *src.ExpectedExitCode
+		dst.ExpectedExitCode = &code
+	}
+	return &dst
+}
+
 func cloneFindingEnrichment(src types.FindingEnrichment) types.FindingEnrichment {
 	dst := src
 	dst.EvidenceRefs = cloneStringSlice(src.EvidenceRefs)
 	dst.AffectedFiles = cloneStringSlice(src.AffectedFiles)
 	dst.ReproductionSteps = cloneStringSlice(src.ReproductionSteps)
+	dst.VerificationCheck = cloneFindingValidationCheck(src.VerificationCheck)
 	return dst
 }
 
@@ -217,6 +234,7 @@ func cloneTechnicalProposal(src types.TechnicalProposal) types.TechnicalProposal
 func cloneBaselineRequirementItem(src types.BaselineRequirementItem) types.BaselineRequirementItem {
 	dst := src
 	dst.AcceptanceCriteria = cloneStringSlice(src.AcceptanceCriteria)
+	dst.VerificationCheck = cloneFindingValidationCheck(src.VerificationCheck)
 	return dst
 }
 
@@ -892,6 +910,7 @@ func (c *CollabStore) EnsureBudgetCeiling(auditID string, budgetUSD float64) err
 func (c *CollabStore) ReserveBudget(
 	auditID string,
 	operationBudgetUSD float64,
+	boundUnenforced bool,
 	entry types.CostEntry,
 ) (types.CostEntry, types.CostLedgerSnapshot, error) {
 	if c == nil || c.locks == nil {
@@ -923,6 +942,10 @@ func (c *CollabStore) ReserveBudget(
 
 		if st.CostLedger.BoundViolated {
 			return fmt.Errorf("%w: %s", ErrBudgetBoundViolated, st.CostLedger.BoundViolationReason)
+		}
+		if effectiveCeiling > 0 && boundUnenforced {
+			return fmt.Errorf("%w: audit %s effective ceiling %.6f USD is active; re-estimation required",
+				ErrBudgetCeilingActivated, auditID, effectiveCeiling)
 		}
 		if effectiveCeiling > 0 {
 			projected := st.CostLedger.SpentUSD + st.CostLedger.ReservedUSD + st.CostLedger.UncertainUSD + entry.ReservedUSD

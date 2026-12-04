@@ -169,6 +169,7 @@ func (p *OllamaProvider) EstimateMaxBillableUnits(req ProviderChatRequest) (Bill
 		MaxCostUSD:         maxCost,
 		Pricing:            pricing,
 		Source:             "ollama:ollama_chat:wire_bytes",
+		BoundUnenforced:    !req.BudgetEnforced,
 	}, nil
 }
 

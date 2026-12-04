@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/types"
@@ -463,21 +464,28 @@ func TestConcurrentRequestScopedEgressPolicySharedAdapters(t *testing.T) {
 }
 
 type fakeBudgetStore struct {
-	mu           sync.Mutex
-	snap         types.CostLedgerSnapshot
-	reserveErr   error
-	settleErr    error
-	uncertainErr error
-	releaseErr   error
-	snapshotErr  error
-	reserveCalls atomic.Int32
-	settleCalls  atomic.Int32
-	releaseCalls atomic.Int32
-	uncertCalls  atomic.Int32
+	mu            sync.Mutex
+	snap          types.CostLedgerSnapshot
+	reserveErr    error
+	settleErr     error
+	uncertainErr  error
+	releaseErr    error
+	snapshotErr   error
+	beforeReserve func(call int32, snap *types.CostLedgerSnapshot)
+	reserveCalls  atomic.Int32
+	settleCalls   atomic.Int32
+	releaseCalls  atomic.Int32
+	uncertCalls   atomic.Int32
 }
 
 func newFakeBudgetStore(initial types.CostLedgerSnapshot) *fakeBudgetStore {
 	return &fakeBudgetStore{snap: initial}
+}
+
+func (s *fakeBudgetStore) SetBudgetUSD(budgetUSD float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snap.BudgetUSD = budgetUSD
 }
 
 func (s *fakeBudgetStore) cloneSnapLocked() types.CostLedgerSnapshot {
@@ -486,10 +494,13 @@ func (s *fakeBudgetStore) cloneSnapLocked() types.CostLedgerSnapshot {
 	return cp
 }
 
-func (s *fakeBudgetStore) Reserve(operationBudgetUSD float64, entry types.CostEntry) (types.CostEntry, types.CostLedgerSnapshot, error) {
-	s.reserveCalls.Add(1)
+func (s *fakeBudgetStore) Reserve(operationBudgetUSD float64, boundUnenforced bool, entry types.CostEntry) (types.CostEntry, types.CostLedgerSnapshot, error) {
+	callNum := s.reserveCalls.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.beforeReserve != nil {
+		s.beforeReserve(callNum, &s.snap)
+	}
 	if s.reserveErr != nil {
 		return types.CostEntry{}, types.CostLedgerSnapshot{}, s.reserveErr
 	}
@@ -498,6 +509,9 @@ func (s *fakeBudgetStore) Reserve(operationBudgetUSD float64, entry types.CostEn
 		s.snap.BudgetUSD = effBudget
 		if s.snap.BoundViolated {
 			return types.CostEntry{}, types.CostLedgerSnapshot{}, fmt.Errorf("%w: %s", ErrProviderBillingBoundViolated, s.snap.BoundViolationReason)
+		}
+		if boundUnenforced {
+			return types.CostEntry{}, types.CostLedgerSnapshot{}, ErrBudgetCeilingActivated
 		}
 		projected := s.snap.SpentUSD + s.snap.ReservedUSD + s.snap.UncertainUSD + entry.ReservedUSD
 		if projected > effBudget+1e-12 {
@@ -877,6 +891,933 @@ func TestDoWithRetryAndBreakerConservativeFailureAndStoreHooks(t *testing.T) {
 		}
 		if _, rerr := ledger.Reserve("aud", "att", "rev", "oai", "gpt-5", "turn2", BillableUpperBound{MaxCostUSD: 0.01}); !errors.Is(rerr, ErrProviderBillingBoundViolated) {
 			t.Fatalf("expected subsequent Reserve to fail closed with ErrProviderBillingBoundViolated, got %v", rerr)
+		}
+	})
+}
+
+func TestHTTPErrorStatusesMarkUncertainAndReduceHeadroom(t *testing.T) {
+	pricing := types.ModelPricing{InputPer1M: 10.0, OutputPer1M: 20.0}
+	bound := BillableUpperBound{
+		MaxInputTokens:  1000,
+		MaxOutputTokens: 500,
+		MaxCostUSD:      0.50,
+		Pricing:         pricing,
+	}
+
+	t.Run("http_errors_mark_uncertain_not_release", func(t *testing.T) {
+		statuses := []int{
+			http.StatusBadGateway,          // 502
+			http.StatusGatewayTimeout,      // 504
+			http.StatusRequestTimeout,      // 408
+			499,                            // nginx / proxy client closed request
+			http.StatusInternalServerError, // 500
+			http.StatusServiceUnavailable,  // 503
+			http.StatusBadRequest,          // 400
+		}
+		for _, code := range statuses {
+			t.Run(fmt.Sprintf("status_%d", code), func(t *testing.T) {
+				store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+				ledger := NewCostLedgerWithStore(2.0, store)
+				_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+					Provider:       "p",
+					Model:          "m",
+					Ledger:         ledger,
+					Bound:          bound,
+					Pricing:        pricing,
+					BudgetEnforced: true,
+					MaxRetries:     0,
+				}, func(ctx context.Context) (ProviderChatResponse, error) {
+					return ProviderChatResponse{}, &ProviderError{
+						Provider:   "p",
+						Code:       fmt.Sprintf("http_%d", code),
+						HTTPStatus: code,
+					}
+				})
+				if err == nil {
+					t.Fatalf("expected HTTP %d error", code)
+				}
+				snap := ledger.Snapshot()
+				if snap.UncertainUSD != 0.50 || snap.ReservedUSD != 0 || store.uncertCalls.Load() != 1 || store.releaseCalls.Load() != 0 {
+					t.Fatalf("HTTP %d MUST call MarkUncertain (not Release), snap=%+v uncert=%d release=%d",
+						code, snap, store.uncertCalls.Load(), store.releaseCalls.Load())
+				}
+				if len(snap.Entries) != 1 || snap.Entries[0].Status != "uncertain" {
+					t.Fatalf("expected entry status uncertain for HTTP %d, got %+v", code, snap.Entries)
+				}
+			})
+		}
+
+		// read_error carrying HTTPStatus >= 400 must also mark uncertain, not release.
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 2.0})
+		ledger := NewCostLedgerWithStore(2.0, store)
+		_, _ = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:       "p",
+			Model:          "m",
+			Ledger:         ledger,
+			Bound:          bound,
+			Pricing:        pricing,
+			BudgetEnforced: true,
+			MaxRetries:     0,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			return ProviderChatResponse{}, &ProviderError{
+				Provider:   "p",
+				Code:       "read_error",
+				HTTPStatus: http.StatusBadGateway,
+				Err:        io.ErrUnexpectedEOF,
+			}
+		})
+		if snap := ledger.Snapshot(); snap.UncertainUSD != 0.50 || store.uncertCalls.Load() != 1 || store.releaseCalls.Load() != 0 {
+			t.Fatalf("read_error with HTTP 502 MUST call MarkUncertain (not Release), got snap=%+v uncert=%d release=%d",
+				snap, store.uncertCalls.Load(), store.releaseCalls.Load())
+		}
+	})
+
+	for _, statusCode := range []int{http.StatusBadGateway, http.StatusGatewayTimeout} {
+		t.Run(fmt.Sprintf("gateway_%d_reduces_retry_headroom", statusCode), func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(statusCode)
+				_, _ = w.Write([]byte(`{"error":"gateway error"}`))
+			}))
+			defer srv.Close()
+
+			adapter := NewOpenAICompatProvider("oai_gw", config.ProviderConfig{
+				Type:    config.ProviderTypeOpenAICompat,
+				BaseURL: srv.URL + "/v1",
+				APIKey:  "k",
+			})
+			req := ProviderChatRequest{
+				Model:          types.ModelConfig{Model: "gpt-5", APIFormat: config.APIFormatOpenAIChat},
+				Dialect:        config.APIFormatOpenAIChat,
+				Messages:       []CanonicalMessage{{Role: "user", Content: "check"}},
+				BudgetEnforced: true,
+				Pricing:        &pricing,
+			}
+			estBound, err := adapter.EstimateMaxBillableUnits(req)
+			if err != nil {
+				t.Fatalf("EstimateMaxBillableUnits: %v", err)
+			}
+
+			// Budget fits 1 reservation, NOT 2 once attempt 0 retains UncertainUSD.
+			tightBudget := estBound.MaxCostUSD * 1.5
+			store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: tightBudget})
+			ledger := NewCostLedgerWithStore(tightBudget, store)
+
+			_, retryErr := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+				Provider:       "oai_gw",
+				Model:          "gpt-5",
+				Ledger:         ledger,
+				Bound:          estBound,
+				Pricing:        pricing,
+				BudgetEnforced: true,
+				MaxRetries:     2,
+				BaseDelay:      2 * time.Millisecond,
+			}, func(callCtx context.Context) (ProviderChatResponse, error) {
+				return adapter.Chat(callCtx, req)
+			})
+			if !errors.Is(retryErr, ErrCostBudgetExceeded) {
+				t.Fatalf("expected ErrCostBudgetExceeded on retry after HTTP %d reduced headroom, got %v", statusCode, retryErr)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("expected exactly 1 HTTP hit (retry attempt 1 blocked pre-send), got %d", hits.Load())
+			}
+			snap := ledger.Snapshot()
+			if math.Abs(snap.UncertainUSD-estBound.MaxCostUSD) > 1e-12 || snap.ReservedUSD != 0 {
+				t.Fatalf("expected UncertainUSD=%v and ReservedUSD=0, got %+v", estBound.MaxCostUSD, snap)
+			}
+		})
+
+		t.Run(fmt.Sprintf("gateway_%d_reduces_failover_headroom", statusCode), func(t *testing.T) {
+			sb := makeTempWorkspace(t)
+			var primaryHits atomic.Int32
+			srvPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				primaryHits.Add(1)
+				w.WriteHeader(statusCode)
+				_, _ = w.Write([]byte(`{"error":"gateway timeout"}`))
+			}))
+			defer srvPrimary.Close()
+
+			var fallbackHits atomic.Int32
+			srvFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fallbackHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`,
+					}}},
+					"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+				})
+			}))
+			defer srvFallback.Close()
+
+			cfg := &config.Config{
+				Providers: map[string]config.ProviderConfig{
+					"primary": {
+						Type:    config.ProviderTypeOpenAICompat,
+						BaseURL: srvPrimary.URL + "/v1",
+						APIKey:  "k1",
+						Pricing: map[string]types.ModelPricing{"gpt-5": pricing},
+					},
+					"fallback": {
+						Type:    config.ProviderTypeOpenAICompat,
+						BaseURL: srvFallback.URL + "/v1",
+						APIKey:  "k2",
+						Pricing: map[string]types.ModelPricing{"gpt-5-bak": pricing},
+					},
+				},
+			}
+			eng := NewMultiProviderEngine(cfg, nil)
+			eng.maxHTTPRetries = 0
+
+			pAdapter, _ := eng.Providers().GetProvider("primary")
+			fbAdapter, _ := eng.Providers().GetProvider("fallback")
+			bPrimary, err := pAdapter.EstimateMaxBillableUnits(ProviderChatRequest{
+				Model:          types.ModelConfig{Alias: "p", Provider: "primary", Model: "gpt-5"},
+				Dialect:        config.APIFormatOpenAIChat,
+				SystemPrompt:   "sys",
+				Messages:       []CanonicalMessage{{Role: "user", Content: "user", CacheHint: true}},
+				Tools:          reviewerTools(false),
+				BudgetEnforced: true,
+				Pricing:        &pricing,
+			})
+			if err != nil {
+				t.Fatalf("estimate primary: %v", err)
+			}
+			bFallback, err := fbAdapter.EstimateMaxBillableUnits(ProviderChatRequest{
+				Model:          types.ModelConfig{Alias: "fb", Provider: "fallback", Model: "gpt-5-bak"},
+				Dialect:        config.APIFormatOpenAIChat,
+				SystemPrompt:   "sys",
+				Messages:       []CanonicalMessage{{Role: "user", Content: "user", CacheHint: true}},
+				Tools:          reviewerTools(false),
+				BudgetEnforced: true,
+				Pricing:        &pricing,
+			})
+			if err != nil {
+				t.Fatalf("estimate fallback: %v", err)
+			}
+
+			// Budget covers primary OR fallback alone, NOT primary's UncertainUSD + fallback!
+			tightFailoverBudget := bPrimary.MaxCostUSD + bFallback.MaxCostUSD*0.5
+			store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: tightFailoverBudget})
+			ledger := NewCostLedgerWithStore(tightFailoverBudget, store)
+
+			_, fbErr := eng.RunRound(context.Background(), RoundRequest{
+				AuditID:         fmt.Sprintf("aud_f006_fb_%d", statusCode),
+				AuditType:       types.AuditCodeDelivery,
+				Target:          types.ModelConfig{Alias: "p", Provider: "primary", Model: "gpt-5"},
+				FallbackTargets: []types.ModelConfig{{Alias: "fb", Provider: "fallback", Model: "gpt-5-bak"}},
+				AllowFailover:   true,
+				Sandbox:         sb,
+				SystemPrompt:    "sys",
+				UserPrompt:      "user",
+				Round:           1,
+				MaxTurns:        2,
+				CostLedger:      ledger,
+			}, nil)
+			if !errors.Is(fbErr, ErrCostBudgetExceeded) {
+				t.Fatalf("expected ErrCostBudgetExceeded blocking failover after HTTP %d, got %v", statusCode, fbErr)
+			}
+			if primaryHits.Load() != 1 || fallbackHits.Load() != 0 {
+				t.Fatalf("expected primaryHits=1 and fallbackHits=0, got primary=%d fallback=%d",
+					primaryHits.Load(), fallbackHits.Load())
+			}
+			snap := ledger.Snapshot()
+			if math.Abs(snap.UncertainUSD-bPrimary.MaxCostUSD) > 1e-12 || snap.ReservedUSD != 0 {
+				t.Fatalf("expected UncertainUSD=%v after primary HTTP %d, got %+v", bPrimary.MaxCostUSD, statusCode, snap)
+			}
+		})
+	}
+}
+
+func TestAllFiveAdaptersSetBoundUnenforcedFromBudgetEnforced(t *testing.T) {
+	pricing := &types.ModelPricing{InputPer1M: 1.0, OutputPer1M: 2.0}
+	adapters := []struct {
+		name    string
+		adapter ProviderAdapter
+		model   types.ModelConfig
+		pricing *types.ModelPricing
+	}{
+		{
+			name: "magpie",
+			adapter: NewMagpieProvider("mag", config.ProviderConfig{
+				Type:                      config.ProviderTypeMagpie,
+				BaseURL:                   "http://127.0.0.1:1/v1",
+				BillingOverheadMultiplier: 1.1,
+			}),
+			model:   types.ModelConfig{Model: "m", APIFormat: config.APIFormatOpenAIChat},
+			pricing: pricing,
+		},
+		{
+			name: "openai_compat",
+			adapter: NewOpenAICompatProvider("oai", config.ProviderConfig{
+				Type:    config.ProviderTypeOpenAICompat,
+				BaseURL: "http://127.0.0.1:1/v1",
+			}),
+			model:   types.ModelConfig{Model: "gpt-5", APIFormat: config.APIFormatOpenAIChat},
+			pricing: pricing,
+		},
+		{
+			name: "anthropic",
+			adapter: NewAnthropicProvider("ant", config.ProviderConfig{
+				Type:    config.ProviderTypeAnthropic,
+				BaseURL: "http://127.0.0.1:1",
+			}),
+			model:   types.ModelConfig{Model: "claude-opus-4-6"},
+			pricing: pricing,
+		},
+		{
+			name: "google_gemini",
+			adapter: NewGeminiProvider("gem", config.ProviderConfig{
+				Type:    config.ProviderTypeGoogleGemini,
+				BaseURL: "http://127.0.0.1:1",
+			}),
+			model:   types.ModelConfig{Model: "gemini-2.5-pro"},
+			pricing: pricing,
+		},
+		{
+			name: "ollama",
+			adapter: NewOllamaProvider("oll", config.ProviderConfig{
+				Type:    config.ProviderTypeOllama,
+				BaseURL: "http://127.0.0.1:1",
+			}),
+			model:   types.ModelConfig{Model: "qwen2.5"},
+			pricing: nil,
+		},
+	}
+
+	for _, tc := range adapters {
+		t.Run(tc.name, func(t *testing.T) {
+			bUnenf, err := tc.adapter.EstimateMaxBillableUnits(ProviderChatRequest{
+				Model:          tc.model,
+				Messages:       []CanonicalMessage{{Role: "user", Content: "hi"}},
+				BudgetEnforced: false,
+				Pricing:        tc.pricing,
+			})
+			if err != nil {
+				t.Fatalf("EstimateMaxBillableUnits(BudgetEnforced=false): %v", err)
+			}
+			if !bUnenf.BoundUnenforced {
+				t.Fatalf("%s: expected BoundUnenforced=true when BudgetEnforced=false", tc.name)
+			}
+
+			bEnf, err := tc.adapter.EstimateMaxBillableUnits(ProviderChatRequest{
+				Model:          tc.model,
+				Messages:       []CanonicalMessage{{Role: "user", Content: "hi"}},
+				BudgetEnforced: true,
+				Pricing:        tc.pricing,
+			})
+			if err != nil {
+				t.Fatalf("EstimateMaxBillableUnits(BudgetEnforced=true): %v", err)
+			}
+			if bEnf.BoundUnenforced {
+				t.Fatalf("%s: expected BoundUnenforced=false when BudgetEnforced=true", tc.name)
+			}
+		})
+	}
+}
+
+func TestInMemoryLedgerAndNilReestimatorFailClosedOnCeilingActivation(t *testing.T) {
+	inMem := NewCostLedger(1.0, nil)
+	if _, err := inMem.Reserve("aud", "att", "rev", "oai", "gpt-5", "t1", BillableUpperBound{
+		MaxCostUSD:      0,
+		BoundUnenforced: true,
+	}); !errors.Is(err, ErrBudgetCeilingActivated) {
+		t.Fatalf("expected ErrBudgetCeilingActivated on in-memory CostLedger with BoundUnenforced=true, got %v", err)
+	}
+
+	now := time.Now()
+	cb := NewCircuitBreaker(1, time.Second, func() time.Time { return now })
+	cb.RecordFailure()
+	now = now.Add(2 * time.Second)
+	if cb.State() != CircuitHalfOpen {
+		t.Fatalf("expected HALF_OPEN breaker, got %s", cb.State())
+	}
+
+	var sendHits atomic.Int32
+	_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+		Provider:            "oai",
+		Model:               "gpt-5",
+		Breaker:             cb,
+		Ledger:              inMem,
+		Bound:               BillableUpperBound{MaxCostUSD: 0, BoundUnenforced: true},
+		ReestimateOnCeiling: nil,
+		MaxRetries:          2,
+	}, func(ctx context.Context) (ProviderChatResponse, error) {
+		sendHits.Add(1)
+		return ProviderChatResponse{}, nil
+	})
+	if !errors.Is(err, ErrBudgetCeilingActivated) {
+		t.Fatalf("expected ErrBudgetCeilingActivated when ReestimateOnCeiling==nil, got %v", err)
+	}
+	if sendHits.Load() != 0 {
+		t.Fatalf("expected ZERO outbound sendFn calls, got %d", sendHits.Load())
+	}
+	if IsFailoverEligible(err) {
+		t.Fatalf("ErrBudgetCeilingActivated must NOT be failover-eligible")
+	}
+	// Breaker probe must have been cancelled cleanly so a subsequent Allow() does not see a stuck halfOpenInFlight.
+	if err := cb.Allow(); err != nil {
+		t.Fatalf("expected HALF_OPEN probe cancelled after ErrBudgetCeilingActivated, got %v", err)
+	}
+}
+
+func TestMidFlightCeilingActivationAttempt0ReestimatesFailClosedAndEnforces(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	pricing := types.ModelPricing{InputPer1M: 2.0, OutputPer1M: 4.0}
+	passJSON := `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`
+
+	t.Run("unpriced_model_fails_closed_zero_http", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		store.beforeReserve = func(call int32, snap *types.CostLedgerSnapshot) {
+			if call == 1 {
+				snap.BudgetUSD = 1.00
+			}
+		}
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"oai": {Type: config.ProviderTypeOpenAICompat, BaseURL: srv.URL + "/v1", APIKey: "k"},
+			},
+		}, nil)
+		_, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_f005_noprice",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "unpriced", Provider: "oai", Model: "gpt-5"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   NewCostLedgerWithStore(0, store),
+		}, nil)
+		if !errors.Is(err, ErrUnknownModelPricing) || hits.Load() != 0 {
+			t.Fatalf("expected ErrUnknownModelPricing and 0 HTTP hits, got err=%v hits=%d", err, hits.Load())
+		}
+	})
+
+	t.Run("unbounded_magpie_fails_closed_zero_http", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		store.beforeReserve = func(call int32, snap *types.CostLedgerSnapshot) {
+			if call == 1 {
+				snap.BudgetUSD = 1.00
+			}
+		}
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"magpie": {
+					Type:    config.ProviderTypeMagpie,
+					BaseURL: srv.URL + "/v1",
+					APIKey:  "k",
+					Pricing: map[string]types.ModelPricing{"m": pricing},
+				},
+			},
+		}, nil)
+		_, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_f005_unbounded",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "m", Provider: "magpie", Model: "m"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   NewCostLedgerWithStore(0, store),
+		}, nil)
+		if !errors.Is(err, ErrUnboundedGatewayBilling) || hits.Load() != 0 {
+			t.Fatalf("expected ErrUnboundedGatewayBilling and 0 HTTP hits, got err=%v hits=%d", err, hits.Load())
+		}
+	})
+
+	t.Run("valid_pricing_over_new_ceiling_fails_closed_zero_http", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		store.beforeReserve = func(call int32, snap *types.CostLedgerSnapshot) {
+			if call == 1 {
+				snap.BudgetUSD = 0.0001
+			}
+		}
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"magpie": {
+					Type:                      config.ProviderTypeMagpie,
+					BaseURL:                   srv.URL + "/v1",
+					APIKey:                    "k",
+					BillingOverheadMultiplier: 1.2,
+					Pricing:                   map[string]types.ModelPricing{"m": pricing},
+				},
+			},
+		}, nil)
+		_, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_f005_over",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "m", Provider: "magpie", Model: "m"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   NewCostLedgerWithStore(0, store),
+		}, nil)
+		if !errors.Is(err, ErrCostBudgetExceeded) || hits.Load() != 0 {
+			t.Fatalf("expected ErrCostBudgetExceeded and 0 HTTP hits, got err=%v hits=%d", err, hits.Load())
+		}
+		if store.reserveCalls.Load() != 2 {
+			t.Fatalf("expected 2 Reserve calls (unenforced -> ErrBudgetCeilingActivated -> enforced -> ErrCostBudgetExceeded), got %d",
+				store.reserveCalls.Load())
+		}
+	})
+
+	t.Run("valid_pricing_within_new_ceiling_succeeds_sends_max_tokens_and_settles", func(t *testing.T) {
+		var sawMaxTokens atomic.Bool
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			if json.Unmarshal(body, &payload) == nil && payload["max_tokens"] != nil {
+				sawMaxTokens.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": passJSON,
+				}}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20},
+			})
+		}))
+		defer srv.Close()
+
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		store.beforeReserve = func(call int32, snap *types.CostLedgerSnapshot) {
+			if call == 1 {
+				snap.BudgetUSD = 5.00
+			}
+		}
+		ledger := NewCostLedgerWithStore(0, store)
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"magpie": {
+					Type:                      config.ProviderTypeMagpie,
+					BaseURL:                   srv.URL + "/v1",
+					APIKey:                    "k",
+					BillingOverheadMultiplier: 1.2,
+					Pricing:                   map[string]types.ModelPricing{"m": pricing},
+				},
+			},
+		}, nil)
+		_, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_f005_ok",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "m", Provider: "magpie", Model: "m"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   ledger,
+		}, nil)
+		if err != nil {
+			t.Fatalf("expected RunRound to succeed under newly activated ceiling, got %v", err)
+		}
+		if hits.Load() != 1 || !sawMaxTokens.Load() {
+			t.Fatalf("expected 1 HTTP hit with max_tokens enforced on wire, hits=%d sawMaxTokens=%v", hits.Load(), sawMaxTokens.Load())
+		}
+		snap := ledger.Snapshot()
+		if snap.BudgetUSD != 5.00 || snap.SpentUSD <= 0 || snap.ReservedUSD != 0 || snap.UncertainUSD != 0 || snap.BoundViolated {
+			t.Fatalf("unexpected settled snapshot after mid-flight ceiling activation: %+v", snap)
+		}
+	})
+
+	t.Run("incomplete_usage_after_mid_flight_ceiling_marks_uncertain", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": passJSON,
+				}}},
+			})
+		}))
+		defer srv.Close()
+
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		store.beforeReserve = func(call int32, snap *types.CostLedgerSnapshot) {
+			if call == 1 {
+				snap.BudgetUSD = 5.00
+			}
+		}
+		ledger := NewCostLedgerWithStore(0, store)
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"oai": {
+					Type:    config.ProviderTypeOpenAICompat,
+					BaseURL: srv.URL + "/v1",
+					APIKey:  "k",
+					Pricing: map[string]types.ModelPricing{"gpt-5": pricing},
+				},
+			},
+		}, nil)
+		_, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_f005_incomplete_usage",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "oai", Provider: "oai", Model: "gpt-5"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   ledger,
+		}, nil)
+		if err != nil {
+			t.Fatalf("RunRound failed: %v", err)
+		}
+		snap := ledger.Snapshot()
+		if snap.UncertainUSD <= 0 || snap.SpentUSD != 0 || snap.ReservedUSD != 0 {
+			t.Fatalf("expected incomplete usage under newly activated ceiling to mark UncertainUSD>0, got %+v", snap)
+		}
+	})
+}
+
+func TestTurnLevelBudgetRecheckEnforcesCeilingOnTurn2(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	pricing := types.ModelPricing{InputPer1M: 2.0, OutputPer1M: 4.0}
+	passJSON := `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`
+
+	t.Run("turn2_recheck_rejects_unpriced_model_zero_http", func(t *testing.T) {
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			if n == 1 {
+				store.SetBudgetUSD(2.00)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":       "tc_1",
+						"type":     "function",
+						"function": map[string]any{"name": "list_dir", "arguments": `{}`},
+					}},
+				}}},
+			})
+		}))
+		defer srv.Close()
+
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"oai": {Type: config.ProviderTypeOpenAICompat, BaseURL: srv.URL + "/v1", APIKey: "k"},
+			},
+		}, nil)
+		_, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_turn2_unpriced",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "oai", Provider: "oai", Model: "gpt-5"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     3,
+			CostLedger:   NewCostLedgerWithStore(0, store),
+		}, nil)
+		if !errors.Is(err, ErrUnknownModelPricing) || hits.Load() != 1 {
+			t.Fatalf("expected Turn 2 recheck to fail closed with ErrUnknownModelPricing and 0 Turn-2 HTTP hits, got err=%v hits=%d",
+				err, hits.Load())
+		}
+	})
+
+	t.Run("turn2_recheck_succeeds_and_enforces_max_tokens", func(t *testing.T) {
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		var hits atomic.Int32
+		var turn1SawMaxTokens, turn2SawMaxTokens atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(body, &payload)
+			hasMax := payload["max_tokens"] != nil
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				turn1SawMaxTokens.Store(hasMax)
+				store.SetBudgetUSD(5.00)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{map[string]any{
+							"id":       "tc_1",
+							"type":     "function",
+							"function": map[string]any{"name": "list_dir", "arguments": `{}`},
+						}},
+					}}},
+					"usage": map[string]any{"prompt_tokens": 30, "completion_tokens": 10},
+				})
+				return
+			}
+			turn2SawMaxTokens.Store(hasMax)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": passJSON,
+				}}},
+				"usage": map[string]any{"prompt_tokens": 60, "completion_tokens": 20},
+			})
+		}))
+		defer srv.Close()
+
+		ledger := NewCostLedgerWithStore(0, store)
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"oai": {
+					Type:    config.ProviderTypeOpenAICompat,
+					BaseURL: srv.URL + "/v1",
+					APIKey:  "k",
+					Pricing: map[string]types.ModelPricing{"gpt-5": pricing},
+				},
+			},
+		}, nil)
+		_, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_turn2_enforced",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "oai", Provider: "oai", Model: "gpt-5"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     3,
+			CostLedger:   ledger,
+		}, nil)
+		if err != nil {
+			t.Fatalf("expected Turn 2 under sufficient ceiling to succeed, got %v", err)
+		}
+		if hits.Load() != 2 || turn1SawMaxTokens.Load() || !turn2SawMaxTokens.Load() {
+			t.Fatalf("expected Turn 1 unenforced and Turn 2 enforced max_tokens, hits=%d t1=%v t2=%v",
+				hits.Load(), turn1SawMaxTokens.Load(), turn2SawMaxTokens.Load())
+		}
+	})
+}
+
+func TestCeilingActivationBetweenRetryAttempt0AndAttempt1(t *testing.T) {
+	sb := makeTempWorkspace(t)
+	pricing := types.ModelPricing{InputPer1M: 5.0, OutputPer1M: 10.0}
+	passJSON := `{"verdict":"PASS","derived_invariants":[],"stage1_plan_checks":[],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[]},"stage3_security_invariants":{},"findings":[]}`
+
+	t.Run("accounts_uncertain_502_and_blocks_tight_retry_attempt_1", func(t *testing.T) {
+		var hits atomic.Int32
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		var srv *httptest.Server
+
+		oaiAdapter := NewOpenAICompatProvider("oai_tmp", config.ProviderConfig{
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: "http://127.0.0.1:1/v1",
+		})
+		b0, err := oaiAdapter.EstimateMaxBillableUnits(ProviderChatRequest{
+			Model:          types.ModelConfig{Alias: "oai", Provider: "oai", Model: "gpt-5"},
+			Dialect:        config.APIFormatOpenAIChat,
+			SystemPrompt:   "sys",
+			Messages:       []CanonicalMessage{{Role: "user", Content: "user", CacheHint: true}},
+			Tools:          reviewerTools(false),
+			BudgetEnforced: false,
+			Pricing:        &pricing,
+		})
+		if err != nil || b0.MaxCostUSD <= 0 {
+			t.Fatalf("EstimateMaxBillableUnits: bound=%+v err=%v", b0, err)
+		}
+		// Tight ceiling activated after attempt 0's 502: enough for 1 reservation, NOT UncertainUSD + retry!
+		tightCeiling := b0.MaxCostUSD * 1.5
+
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			store.SetBudgetUSD(tightCeiling)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"upstream 502"}`))
+		}))
+		defer srv.Close()
+
+		ledger := NewCostLedgerWithStore(0, store)
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"oai": {
+					Type:    config.ProviderTypeOpenAICompat,
+					BaseURL: srv.URL + "/v1",
+					APIKey:  "k",
+					Pricing: map[string]types.ModelPricing{"gpt-5": pricing},
+				},
+			},
+		}, nil)
+		eng.maxHTTPRetries = 1
+		eng.retryBackoffBase = 2 * time.Millisecond
+
+		_, runErr := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_retry_ceiling_tight",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "oai", Provider: "oai", Model: "gpt-5"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   ledger,
+		}, nil)
+		if !errors.Is(runErr, ErrCostBudgetExceeded) {
+			t.Fatalf("expected ErrCostBudgetExceeded when retry attempt 1 accounts for uncertain 502 against new ceiling, got %v", runErr)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected ZERO HTTP requests on retry attempt 1 after ceiling exceeded, got total hits=%d", hits.Load())
+		}
+		snap := ledger.Snapshot()
+		if math.Abs(snap.UncertainUSD-b0.MaxCostUSD) > 1e-12 || snap.ReservedUSD != 0 || snap.BudgetUSD != tightCeiling {
+			t.Fatalf("expected UncertainUSD=%v preserved under ceiling=%v, got %+v", b0.MaxCostUSD, tightCeiling, snap)
+		}
+	})
+
+	t.Run("sufficient_ceiling_reestimates_sends_max_tokens_and_preserves_502_uncertain", func(t *testing.T) {
+		var hits atomic.Int32
+		var attempt0SawMaxTokens, attempt1SawMaxTokens atomic.Bool
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+
+		oaiAdapter := NewOpenAICompatProvider("oai_tmp", config.ProviderConfig{
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: "http://127.0.0.1:1/v1",
+		})
+		b0, err := oaiAdapter.EstimateMaxBillableUnits(ProviderChatRequest{
+			Model:          types.ModelConfig{Alias: "oai", Provider: "oai", Model: "gpt-5"},
+			Dialect:        config.APIFormatOpenAIChat,
+			SystemPrompt:   "sys",
+			Messages:       []CanonicalMessage{{Role: "user", Content: "user", CacheHint: true}},
+			Tools:          reviewerTools(false),
+			BudgetEnforced: false,
+			Pricing:        &pricing,
+		})
+		if err != nil {
+			t.Fatalf("EstimateMaxBillableUnits: %v", err)
+		}
+		sufficientCeiling := b0.MaxCostUSD * 4.0
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(body, &payload)
+			hasMax := payload["max_tokens"] != nil
+			if n == 1 {
+				attempt0SawMaxTokens.Store(hasMax)
+				store.SetBudgetUSD(sufficientCeiling)
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"error":"transient 502"}`))
+				return
+			}
+			attempt1SawMaxTokens.Store(hasMax)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{
+					"role":    "assistant",
+					"content": passJSON,
+				}}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 25},
+			})
+		}))
+		defer srv.Close()
+
+		ledger := NewCostLedgerWithStore(0, store)
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"oai": {
+					Type:    config.ProviderTypeOpenAICompat,
+					BaseURL: srv.URL + "/v1",
+					APIKey:  "k",
+					Pricing: map[string]types.ModelPricing{"gpt-5": pricing},
+				},
+			},
+		}, nil)
+		eng.maxHTTPRetries = 1
+		eng.retryBackoffBase = 2 * time.Millisecond
+
+		_, runErr := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_retry_ceiling_ok",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "oai", Provider: "oai", Model: "gpt-5"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   ledger,
+		}, nil)
+		if runErr != nil {
+			t.Fatalf("expected retry attempt 1 to succeed under sufficient ceiling, got %v", runErr)
+		}
+		if hits.Load() != 2 || attempt0SawMaxTokens.Load() || !attempt1SawMaxTokens.Load() {
+			t.Fatalf("expected attempt 0 unenforced and attempt 1 enforced max_tokens, hits=%d a0=%v a1=%v",
+				hits.Load(), attempt0SawMaxTokens.Load(), attempt1SawMaxTokens.Load())
+		}
+		snap := ledger.Snapshot()
+		if math.Abs(snap.UncertainUSD-b0.MaxCostUSD) > 1e-12 || snap.SpentUSD <= 0 || snap.ReservedUSD != 0 {
+			t.Fatalf("expected UncertainUSD=%v from attempt 0 502 and SpentUSD>0 from attempt 1, got %+v",
+				b0.MaxCostUSD, snap)
+		}
+	})
+
+	t.Run("unbounded_magpie_fails_closed_on_retry_after_ceiling_activation", func(t *testing.T) {
+		var hits atomic.Int32
+		store := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			store.SetBudgetUSD(5.00)
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"gateway 502"}`))
+		}))
+		defer srv.Close()
+
+		eng := NewMultiProviderEngine(&config.Config{
+			Providers: map[string]config.ProviderConfig{
+				"magpie": {
+					Type:    config.ProviderTypeMagpie,
+					BaseURL: srv.URL + "/v1",
+					APIKey:  "k",
+					Pricing: map[string]types.ModelPricing{"m": pricing},
+				},
+			},
+		}, nil)
+		eng.maxHTTPRetries = 1
+		eng.retryBackoffBase = 2 * time.Millisecond
+
+		_, runErr := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:      "aud_retry_magpie_unbounded",
+			AuditType:    types.AuditCodeDelivery,
+			Target:       types.ModelConfig{Alias: "m", Provider: "magpie", Model: "m"},
+			Sandbox:      sb,
+			SystemPrompt: "sys",
+			UserPrompt:   "user",
+			Round:        1,
+			MaxTurns:     2,
+			CostLedger:   NewCostLedgerWithStore(0, store),
+		}, nil)
+		if !errors.Is(runErr, ErrUnboundedGatewayBilling) || hits.Load() != 1 {
+			t.Fatalf("expected ErrUnboundedGatewayBilling on retry re-estimation with 1 total HTTP hit, got err=%v hits=%d",
+				runErr, hits.Load())
 		}
 	})
 }

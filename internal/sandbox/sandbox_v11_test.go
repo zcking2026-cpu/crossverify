@@ -1047,3 +1047,111 @@ func TestV11ShadowGitIsolationTOCTOUAndCommittedSubdirDirtySibling(t *testing.T)
 		t.Fatalf("F-005: committed mode from clean subdir MUST detect dirty sibling submodule other_sub, got %+v", dirtySubGC)
 	}
 }
+
+func TestReadFileSpanDetailedVisibilityBoundaries(t *testing.T) {
+	ws := t.TempDir()
+
+	// 1. Small complete file
+	smallSrc := "package demo\nfunc Clean() int {\n\treturn 42\n}\n"
+	if err := os.WriteFile(filepath.Join(ws, "small.go"), []byte(smallSrc), 0o600); err != nil {
+		t.Fatalf("write small.go: %v", err)
+	}
+
+	// 2. File > 250 lines (MaxReadLines = 250)
+	var linesBuf strings.Builder
+	for i := 1; i <= 265; i++ {
+		linesBuf.WriteString(fmt.Sprintf("line_%03d := %d\n", i, i))
+	}
+	if err := os.WriteFile(filepath.Join(ws, "many_lines.txt"), []byte(linesBuf.String()), 0o600); err != nil {
+		t.Fatalf("write many_lines.txt: %v", err)
+	}
+
+	// 3. File > 32 KB (MaxOutputBytes = 32768) within <= 250 lines
+	var bigBytesBuf strings.Builder
+	chunk := strings.Repeat("x", 300)
+	for i := 1; i <= 150; i++ {
+		bigBytesBuf.WriteString(fmt.Sprintf("%03d_%s\n", i, chunk))
+	}
+	if err := os.WriteFile(filepath.Join(ws, "over_32kb.txt"), []byte(bigBytesBuf.String()), 0o600); err != nil {
+		t.Fatalf("write over_32kb.txt: %v", err)
+	}
+
+	// 4. File with a line > 4096 bytes (MaxLineBytes = 4096) and exact 4096-byte line
+	longLineSrc := "header\n" + strings.Repeat("Z", MaxLineBytes+25) + "\nfooter\n"
+	if err := os.WriteFile(filepath.Join(ws, "long_line.txt"), []byte(longLineSrc), 0o600); err != nil {
+		t.Fatalf("write long_line.txt: %v", err)
+	}
+	exactLineSrc := strings.Repeat("E", MaxLineBytes) + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "exact_line.txt"), []byte(exactLineSrc), 0o600); err != nil {
+		t.Fatalf("write exact_line.txt: %v", err)
+	}
+
+	// 5. File with redactable secret line
+	secretSrc := "package demo\nconst api_key = \"sk-1234567890abcdefghij123456\"\n"
+	if err := os.WriteFile(filepath.Join(ws, "redacted.go"), []byte(secretSrc), 0o600); err != nil {
+		t.Fatalf("write redacted.go: %v", err)
+	}
+
+	sb, err := New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Small complete file -> complete visibility
+	content, ev, trunc, lineTrunc, total, err := sb.ReadFileSpanDetailed("small.go", 0, 0)
+	if err != nil || ev == nil {
+		t.Fatalf("small.go failed: ev=%+v err=%v", ev, err)
+	}
+	if trunc || lineTrunc || len(ev.RedactedLineRanges) != 0 || total != 4 || ev.StartLine != 1 || ev.EndLine != 4 || !strings.Contains(content, "return 42") {
+		t.Fatalf("small.go unexpected detail: trunc=%v lineTrunc=%v total=%d ev=%+v", trunc, lineTrunc, total, ev)
+	}
+
+	// > 250 lines -> truncated == true
+	_, evLines, truncLines, lineTruncLines, totalLines, err := sb.ReadFileSpanDetailed("many_lines.txt", 0, 0)
+	if err != nil || evLines == nil {
+		t.Fatalf("many_lines.txt failed: ev=%+v err=%v", evLines, err)
+	}
+	if !truncLines || lineTruncLines || totalLines != 265 || evLines.StartLine != 1 || evLines.EndLine != MaxReadLines {
+		t.Fatalf("many_lines.txt unexpected detail: trunc=%v lineTrunc=%v total=%d ev=%+v", truncLines, lineTruncLines, totalLines, evLines)
+	}
+	// Targeted bounded tail span past 250 -> NOT truncated
+	_, evTail, truncTail, lineTruncTail, totalTail, err := sb.ReadFileSpanDetailed("many_lines.txt", 251, 265)
+	if err != nil || evTail == nil || truncTail || lineTruncTail || totalTail != 265 || evTail.StartLine != 251 || evTail.EndLine != 265 {
+		t.Fatalf("many_lines.txt tail span unexpected: trunc=%v lineTrunc=%v total=%d ev=%+v err=%v", truncTail, lineTruncTail, totalTail, evTail, err)
+	}
+
+	// > 32 KB -> truncated == true
+	_, ev32k, trunc32k, lineTrunc32k, total32k, err := sb.ReadFileSpanDetailed("over_32kb.txt", 0, 0)
+	if err != nil || ev32k == nil {
+		t.Fatalf("over_32kb.txt failed: ev=%+v err=%v", ev32k, err)
+	}
+	if !trunc32k || lineTrunc32k || total32k != 150 || ev32k.EndLine >= 150 {
+		t.Fatalf("over_32kb.txt expected truncated=true and EndLine < 150, got trunc=%v lineTrunc=%v total=%d ev=%+v", trunc32k, lineTrunc32k, total32k, ev32k)
+	}
+
+	// > 4096-byte line -> anyLineTruncated == true
+	_, evLong, truncLong, lineTruncLong, totalLong, err := sb.ReadFileSpanDetailed("long_line.txt", 0, 0)
+	if err != nil || evLong == nil {
+		t.Fatalf("long_line.txt failed: ev=%+v err=%v", evLong, err)
+	}
+	if truncLong || !lineTruncLong || totalLong != 3 || evLong.StartLine != 1 || evLong.EndLine != 3 {
+		t.Fatalf("long_line.txt expected anyLineTruncated=true, trunc=false, total=3, got trunc=%v lineTrunc=%v total=%d ev=%+v", truncLong, lineTruncLong, totalLong, evLong)
+	}
+	// Span excluding long line 2 -> anyLineTruncated == false
+	_, evFoot, truncFoot, lineTruncFoot, _, err := sb.ReadFileSpanDetailed("long_line.txt", 3, 3)
+	if err != nil || evFoot == nil || truncFoot || lineTruncFoot {
+		t.Fatalf("long_line.txt line 3 should not be line-truncated: trunc=%v lineTrunc=%v ev=%+v err=%v", truncFoot, lineTruncFoot, evFoot, err)
+	}
+
+	// Exact 4096-byte line -> anyLineTruncated == false
+	_, evExact, truncExact, lineTruncExact, totalExact, err := sb.ReadFileSpanDetailed("exact_line.txt", 0, 0)
+	if err != nil || evExact == nil || truncExact || lineTruncExact || totalExact != 1 {
+		t.Fatalf("exact_line.txt expected complete visibility, got trunc=%v lineTrunc=%v total=%d ev=%+v err=%v", truncExact, lineTruncExact, totalExact, evExact, err)
+	}
+
+	// Redacted secret line -> RedactedLineRanges populated
+	_, evRed, truncRed, lineTruncRed, totalRed, err := sb.ReadFileSpanDetailed("redacted.go", 0, 0)
+	if err != nil || evRed == nil || truncRed || lineTruncRed || totalRed != 2 || len(evRed.RedactedLineRanges) == 0 {
+		t.Fatalf("redacted.go expected RedactedLineRanges populated, got trunc=%v lineTrunc=%v total=%d ev=%+v err=%v", truncRed, lineTruncRed, totalRed, evRed, err)
+	}
+}

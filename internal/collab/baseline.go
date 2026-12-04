@@ -28,9 +28,18 @@ func cloneBaselineItems(items []types.BaselineRequirementItem) []types.BaselineR
 	for i, item := range items {
 		cp := item
 		cp.AcceptanceCriteria = slices.Clone(item.AcceptanceCriteria)
+		cp.VerificationCheck = cloneFindingValidationCheck(item.VerificationCheck)
 		out[i] = cp
 	}
 	return out
+}
+
+func verificationCheckSortKey(chk *types.FindingValidationCheck) string {
+	if chk == nil {
+		return ""
+	}
+	raw, _ := json.Marshal(chk)
+	return string(raw)
 }
 
 // ComputeBaselineDigest computes the deterministic canonical JSON SHA-256 hex digest
@@ -69,7 +78,12 @@ func ComputeBaselineDigest(b types.AnalysisBaseline) (string, error) {
 		if a.DerivationRationale != c.DerivationRationale {
 			return a.DerivationRationale < c.DerivationRationale
 		}
-		return strings.Join(a.AcceptanceCriteria, "\x00") < strings.Join(c.AcceptanceCriteria, "\x00")
+		acA := strings.Join(a.AcceptanceCriteria, "\x00")
+		acC := strings.Join(c.AcceptanceCriteria, "\x00")
+		if acA != acC {
+			return acA < acC
+		}
+		return verificationCheckSortKey(a.VerificationCheck) < verificationCheckSortKey(c.VerificationCheck)
 	})
 
 	raw, err := json.Marshal(cp)
@@ -272,6 +286,14 @@ func ParseBaselineOutput(raw string) (*types.AnalysisBaseline, error) {
 		}
 		item.DerivationRationale = strings.TrimSpace(item.DerivationRationale)
 		item.AcceptanceCriteria = normalizeInputStringList(item.AcceptanceCriteria)
+		if item.VerificationCheck != nil {
+			item.VerificationCheck = cloneFindingValidationCheck(item.VerificationCheck)
+			item.VerificationCheck.FindingID = strings.TrimSpace(item.VerificationCheck.FindingID)
+			if item.VerificationCheck.FindingID == "" {
+				item.VerificationCheck.FindingID = item.ID
+			}
+			item.VerificationCheck.CommandID = strings.TrimSpace(item.VerificationCheck.CommandID)
+		}
 	}
 
 	return &out, nil
@@ -329,6 +351,14 @@ func BuildAnalysisBaseline(
 		}
 		it.DerivationRationale = strings.TrimSpace(it.DerivationRationale)
 		it.AcceptanceCriteria = normalizeInputStringList(it.AcceptanceCriteria)
+		if it.VerificationCheck != nil {
+			it.VerificationCheck = cloneFindingValidationCheck(it.VerificationCheck)
+			it.VerificationCheck.FindingID = strings.TrimSpace(it.VerificationCheck.FindingID)
+			if it.VerificationCheck.FindingID == "" {
+				it.VerificationCheck.FindingID = it.ID
+			}
+			it.VerificationCheck.CommandID = strings.TrimSpace(it.VerificationCheck.CommandID)
+		}
 	}
 
 	ts := now
@@ -476,6 +506,13 @@ func CompareBaselineToImplementation(in BaselineGapInput) (newEnrichments []type
 			}
 		}
 
+		var verCheck *types.FindingValidationCheck
+		if item.VerificationCheck != nil {
+			verCheck = cloneFindingValidationCheck(item.VerificationCheck)
+			verCheck.FindingID = canonicalID
+			verCheck.CommandID = strings.TrimSpace(verCheck.CommandID)
+		}
+
 		newEnrichments = append(newEnrichments, types.FindingEnrichment{
 			FindingID: canonicalID,
 			Lineage: types.FindingLineage{
@@ -496,6 +533,7 @@ func CompareBaselineToImplementation(in BaselineGapInput) (newEnrichments []type
 			ExpectedBehavior:      item.Description,
 			ActualBehavior:        actual,
 			RootCause:             item.DerivationRationale,
+			VerificationCheck:     verCheck,
 			ValidationState:       types.ValidationPending,
 			ValidationUpdatedAt:   ts,
 			ValidationSnapshotSHA: snapSHA,

@@ -207,22 +207,23 @@ func FullJitterBackoff(attempt int, base, maxDelay time.Duration, randFloat func
 // RetryOptions configures per-send CostLedger accounting, circuit-breaker protection,
 // and bounded retries around a single ProviderAdapter.Chat operation.
 type RetryOptions struct {
-	Provider       string
-	Model          string
-	AuditID        string
-	AttemptID      string
-	ReviewerAlias  string
-	Phase          string
-	Breaker        *CircuitBreaker
-	Ledger         *CostLedger
-	Bound          BillableUpperBound
-	Pricing        types.ModelPricing
-	BudgetEnforced bool
-	MaxRetries     int
-	BaseDelay      time.Duration
-	MaxDelay       time.Duration
-	RandFloat      func() float64
-	NowFn          func() time.Time
+	Provider            string
+	Model               string
+	AuditID             string
+	AttemptID           string
+	ReviewerAlias       string
+	Phase               string
+	Breaker             *CircuitBreaker
+	Ledger              *CostLedger
+	Bound               BillableUpperBound
+	Pricing             types.ModelPricing
+	BudgetEnforced      bool
+	ReestimateOnCeiling func() (BillableUpperBound, types.ModelPricing, error)
+	MaxRetries          int
+	BaseDelay           time.Duration
+	MaxDelay            time.Duration
+	RandFloat           func() float64
+	NowFn               func() time.Time
 }
 
 func isTransientHTTPRetryError(parentCtx context.Context, err error) bool {
@@ -271,7 +272,7 @@ func isPreSendLocalError(err error) bool {
 		return true
 	}
 	var pe *ProviderError
-	if errors.As(err, &pe) && (pe.Code == "request_build_error" || pe.HTTPStatus >= 400) {
+	if errors.As(err, &pe) && pe.Code == "request_build_error" {
 		return true
 	}
 	return false
@@ -282,8 +283,9 @@ func isInfraFailure(err error) bool {
 		return false
 	}
 	if errors.Is(err, ErrEgressPolicyDenied) || errors.Is(err, ErrCostBudgetExceeded) ||
-		errors.Is(err, ErrProviderBillingBoundViolated) || errors.Is(err, ErrUnboundedGatewayBilling) ||
-		errors.Is(err, ErrUnknownModelPricing) || errors.Is(err, ErrUnboundedBillableRequest) {
+		errors.Is(err, ErrBudgetCeilingActivated) || errors.Is(err, ErrProviderBillingBoundViolated) ||
+		errors.Is(err, ErrUnboundedGatewayBilling) || errors.Is(err, ErrUnknownModelPricing) ||
+		errors.Is(err, ErrUnboundedBillableRequest) {
 		return false
 	}
 	var pe *ProviderError
@@ -301,6 +303,7 @@ func isRetryableSendError(parentCtx context.Context, err error) bool {
 		errors.Is(err, ErrEgressPolicyDenied) ||
 		errors.Is(err, ErrRedirectBlocked) ||
 		errors.Is(err, ErrCostBudgetExceeded) ||
+		errors.Is(err, ErrBudgetCeilingActivated) ||
 		errors.Is(err, ErrProviderBillingBoundViolated) ||
 		errors.Is(err, ErrUnboundedGatewayBilling) ||
 		errors.Is(err, ErrUnknownModelPricing) ||
@@ -329,6 +332,7 @@ func IsFailoverEligible(err error) bool {
 		errors.Is(err, ErrEgressPolicyDenied) ||
 		errors.Is(err, ErrRedirectBlocked) ||
 		errors.Is(err, ErrCostBudgetExceeded) ||
+		errors.Is(err, ErrBudgetCeilingActivated) ||
 		errors.Is(err, ErrProviderBillingBoundViolated) ||
 		errors.Is(err, ErrUnboundedGatewayBilling) ||
 		errors.Is(err, ErrUnknownModelPricing) ||
@@ -412,6 +416,25 @@ func DoWithRetryAndBreaker(
 		if opts.Ledger != nil {
 			var rerr error
 			resID, rerr = opts.Ledger.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
+			if errors.Is(rerr, ErrBudgetCeilingActivated) {
+				if opts.ReestimateOnCeiling == nil {
+					if opts.Breaker != nil {
+						opts.Breaker.CancelProbe()
+					}
+					return ProviderChatResponse{}, rerr
+				}
+				newBound, newPricing, reErr := opts.ReestimateOnCeiling()
+				if reErr != nil {
+					if opts.Breaker != nil {
+						opts.Breaker.CancelProbe()
+					}
+					return ProviderChatResponse{}, reErr
+				}
+				opts.Bound = newBound
+				opts.Pricing = newPricing
+				opts.BudgetEnforced = true
+				resID, rerr = opts.Ledger.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
+			}
 			if rerr != nil {
 				if opts.Breaker != nil {
 					opts.Breaker.CancelProbe()
@@ -436,7 +459,7 @@ func DoWithRetryAndBreaker(
 				opts.Breaker.RecordSuccess()
 			}
 			if opts.Ledger != nil {
-				if opts.BudgetEnforced && opts.Bound.Pricing.IsConfigured() && !resp.Usage.UsageComplete {
+				if !resp.Usage.UsageComplete && opts.Bound.Pricing.IsConfigured() && (opts.BudgetEnforced || opts.Ledger.BudgetUSD() > 0) {
 					opts.Ledger.MarkUncertain(resID)
 				} else if serr := opts.Ledger.Settle(resID, resp.Usage, opts.Pricing); serr != nil {
 					return ProviderChatResponse{}, serr

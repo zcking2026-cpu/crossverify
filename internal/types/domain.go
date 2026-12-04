@@ -261,9 +261,10 @@ type RoundResult struct {
 	Stage1PlanChecks         []Stage1Check      `json:"stage1_plan_checks"`
 	Stage2CodeAndTests       Stage2Result       `json:"stage2_code_and_tests"`
 	Stage3SecurityInvariants Stage3Result       `json:"stage3_security_invariants"`
-	OptionEvaluation         *OptionEvaluation  `json:"option_evaluation,omitempty"`
-	Findings                 []Finding          `json:"findings"`
-	GateNotes                []string           `json:"gate_notes,omitempty"`
+	OptionEvaluation         *OptionEvaluation                 `json:"option_evaluation,omitempty"`
+	Findings                 []Finding                         `json:"findings"`
+	FindingChecks            map[string]FindingValidationCheck `json:"finding_checks,omitempty"`
+	GateNotes                []string                          `json:"gate_notes,omitempty"`
 }
 
 type CorrelationGroup struct {
