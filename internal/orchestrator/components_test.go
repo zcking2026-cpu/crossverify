@@ -41,6 +41,10 @@ func TestOrchestratorComponentFilesHaveZeroServiceDependencies(t *testing.T) {
 		"reverify.go",
 		"post_round.go",
 		"discuss.go",
+		"decide.go",
+		"baseline.go",
+		"findings.go",
+		"tasks.go",
 	}
 	for _, fname := range componentFiles {
 		f, err := parser.ParseFile(fset, fname, nil, 0)
@@ -218,6 +222,10 @@ func TestServiceNewWiresComponentsWithoutServiceCycle(t *testing.T) {
 		"newRoundDispatcher":       false,
 		"newRoundCoordinator":      false,
 		"newDiscussionCoordinator": false,
+		"newDecisionCoordinator":   false,
+		"newBaselineCoordinator":   false,
+		"newFindingsCoordinator":   false,
+		"newTasksCoordinator":      false,
 	}
 
 	ast.Inspect(newFunc.Body, func(n ast.Node) bool {
@@ -862,7 +870,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 		var prepHook func(string)
 		d := newRoundDispatcher(cfg, store, nil, reg, nil, locks, jobs, nil)
 		rc := newRecoveryCoordinator(store, locks, jobs, func() time.Duration { return 50 * time.Millisecond }, nil)
-		coord := newRoundCoordinator(cfg, store, nil, prompts.NewBuilder(""), locks, jobs, d, func(id string) {
+		coord := newRoundCoordinator(cfg, store, nil, nil, nil, prompts.NewBuilder(""), locks, jobs, d, func(id string) {
 			if prepHook != nil {
 				prepHook(id)
 			}

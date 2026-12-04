@@ -74,6 +74,9 @@ Usage:
   crossverify audit [flags]               Run a 3-stage verification audit from the terminal
   crossverify reverify [flags]            Continue an existing audit session for re-verification
   crossverify status --id <id> [flags]    Inspect status/report of an audit session
+  crossverify decisions --id <id> [flags] List advisory decision records for an audit session
+  crossverify findings --id <id> [flags]  Inspect enriched findings or replay integrity for an audit session
+  crossverify tasks --id <id> [flags]     List improvement tasks and live drift status for an audit session
   crossverify models [flags]              List configured models, cross-family eligibility, and provider health
   crossverify approve --id <id> --reason "..."  Human-only interactive terminal sign-off for an audit
   crossverify override init [--rotate]    Initialize or rotate human override passphrase (TTY only)
@@ -123,6 +126,12 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runReverify(ctx, rest, stdout, stderr)
 	case "status":
 		return runStatus(ctx, rest, stdout, stderr)
+	case "decisions":
+		return runDecisions(ctx, rest, stdout, stderr)
+	case "findings":
+		return runFindings(ctx, rest, stdout, stderr)
+	case "tasks":
+		return runTasks(ctx, rest, stdout, stderr)
 	case "approve":
 		return runApprove(ctx, rest, stdin, stdout, stderr)
 	case "override":
@@ -1034,8 +1043,240 @@ func redactAuditResponseForCLI(resp *transport.AuditResponse) *transport.AuditRe
 		cp.EstimatedCostUSD = &c
 	}
 	cp.CostLedger = redactCostLedgerForCLI(resp.CostLedger)
+	cp.CollaborationState = types.CollaborationState(redactCLIString(string(cp.CollaborationState)))
+	cp.BaselineID = redactCLIString(cp.BaselineID)
 	cp.Warnings = redactStringSlice(resp.Warnings)
 	cp.Error = redactCLIString(cp.Error)
+	return &cp
+}
+
+func fallbackDash(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return "-"
+	}
+	return trimmed
+}
+
+// singleLineRedacted scrubs secrets BEFORE flattening newlines so multi-line PEM blocks
+// are always redacted cleanly before table rendering.
+func singleLineRedacted(s string) string {
+	redacted := redactCLIString(s)
+	redacted = strings.ReplaceAll(redacted, "\r\n", " ")
+	redacted = strings.ReplaceAll(redacted, "\n", " ")
+	redacted = strings.ReplaceAll(redacted, "\r", " ")
+	redacted = strings.ReplaceAll(redacted, "\t", " ")
+	return strings.TrimSpace(redacted)
+}
+
+func redactDecisionRecordForCLI(rec types.DecisionRecord) types.DecisionRecord {
+	rec.ID = redactCLIString(rec.ID)
+	rec.AuditID = redactCLIString(rec.AuditID)
+	rec.ThreadID = redactCLIString(rec.ThreadID)
+	rec.FindingIDs = redactStringSlice(rec.FindingIDs)
+	rec.ProposalIDs = redactStringSlice(rec.ProposalIDs)
+	rec.Outcome = types.DecisionOutcome(redactCLIString(string(rec.Outcome)))
+	rec.Rationale = redactCLIString(rec.Rationale)
+	rec.AcceptedRisks = redactStringSlice(rec.AcceptedRisks)
+	rec.RejectedAlternatives = redactStringSlice(rec.RejectedAlternatives)
+	rec.SnapshotSHA = redactCLIString(rec.SnapshotSHA)
+	rec.SupersedesDecisionID = redactCLIString(rec.SupersedesDecisionID)
+	rec.Author = redactCLIString(rec.Author)
+	rec.RecordDigest = redactCLIString(rec.RecordDigest)
+	return rec
+}
+
+func redactDecideResponseForCLI(resp *transport.DecideResponse) *transport.DecideResponse {
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	cp.AuditID = redactCLIString(cp.AuditID)
+	cp.CollaborationState = types.CollaborationState(redactCLIString(string(cp.CollaborationState)))
+	if resp.Decision != nil {
+		d := redactDecisionRecordForCLI(*resp.Decision)
+		cp.Decision = &d
+	}
+	if resp.Decisions != nil {
+		cp.Decisions = make([]types.DecisionRecord, len(resp.Decisions))
+		for i, d := range resp.Decisions {
+			cp.Decisions[i] = redactDecisionRecordForCLI(d)
+		}
+	}
+	cp.NextAction = redactCLIString(cp.NextAction)
+	cp.Warnings = redactStringSlice(resp.Warnings)
+	return &cp
+}
+
+func redactFindingEnrichmentForCLI(f types.FindingEnrichment) types.FindingEnrichment {
+	f.FindingID = redactCLIString(f.FindingID)
+	f.Lineage.CanonicalID = redactCLIString(f.Lineage.CanonicalID)
+	f.Lineage.RawID = redactCLIString(f.Lineage.RawID)
+	f.Lineage.DisplayID = redactCLIString(f.Lineage.DisplayID)
+	f.Lineage.ClaimLocation = redactCLIString(f.Lineage.ClaimLocation)
+	f.Lineage.ClaimOptionID = redactCLIString(f.Lineage.ClaimOptionID)
+	f.Lineage.OriginType = redactCLIString(f.Lineage.OriginType)
+	f.Lineage.ReviewerAlias = redactCLIString(f.Lineage.ReviewerAlias)
+	f.Lineage.SynthesizedID = redactCLIString(f.Lineage.SynthesizedID)
+	f.Lineage.CorrelationGroupID = redactCLIString(f.Lineage.CorrelationGroupID)
+	f.Lineage.PriorCanonicalID = redactCLIString(f.Lineage.PriorCanonicalID)
+	f.Severity = types.Severity(redactCLIString(string(f.Severity)))
+	f.Status = types.FindingStatus(redactCLIString(string(f.Status)))
+	f.Summary = redactCLIString(f.Summary)
+	f.Category = types.FindingCategory(redactCLIString(string(f.Category)))
+	f.RequirementClass = types.RequirementClass(redactCLIString(string(f.RequirementClass)))
+	f.DiscoveryOrigin = redactCLIString(f.DiscoveryOrigin)
+	f.ExpectedBehavior = redactCLIString(f.ExpectedBehavior)
+	f.ActualBehavior = redactCLIString(f.ActualBehavior)
+	f.RootCause = redactCLIString(f.RootCause)
+	f.UserImpact = redactCLIString(f.UserImpact)
+	f.EvidenceRefs = redactStringSlice(f.EvidenceRefs)
+	f.AffectedFiles = redactStringSlice(f.AffectedFiles)
+	f.ReproductionSteps = redactStringSlice(f.ReproductionSteps)
+	f.ValidationState = types.ValidationState(redactCLIString(string(f.ValidationState)))
+	f.ValidationReason = redactCLIString(f.ValidationReason)
+	f.ValidationSnapshotSHA = redactCLIString(f.ValidationSnapshotSHA)
+	return f
+}
+
+func redactEvidenceReferenceForCLI(ev types.EvidenceReference) types.EvidenceReference {
+	ev.ID = redactCLIString(ev.ID)
+	ev.Kind = types.EvidenceKind(redactCLIString(string(ev.Kind)))
+	ev.FindingIDs = redactStringSlice(ev.FindingIDs)
+	ev.Path = redactCLIString(ev.Path)
+	ev.ContentSHA256 = redactCLIString(ev.ContentSHA256)
+	ev.SnapshotSHA = redactCLIString(ev.SnapshotSHA)
+	ev.CommandID = redactCLIString(ev.CommandID)
+	ev.Command = redactStringSlice(ev.Command)
+	if ev.ExitCode != nil {
+		code := *ev.ExitCode
+		ev.ExitCode = &code
+	}
+	ev.OutputDigest = redactCLIString(ev.OutputDigest)
+	ev.Summary = redactCLIString(ev.Summary)
+	ev.CreatedBy = redactCLIString(ev.CreatedBy)
+	return ev
+}
+
+func redactAuditReplayReportForCLI(rr *types.AuditReplayReport) *types.AuditReplayReport {
+	if rr == nil {
+		return nil
+	}
+	cp := *rr
+	cp.AuditID = redactCLIString(cp.AuditID)
+	cp.Mismatches = redactStringSlice(rr.Mismatches)
+	cp.RecomputedStateDigest = redactCLIString(cp.RecomputedStateDigest)
+	return &cp
+}
+
+func redactFindingsResponseForCLI(resp *transport.FindingsResponse) *transport.FindingsResponse {
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	cp.AuditID = redactCLIString(cp.AuditID)
+	cp.CollaborationState = types.CollaborationState(redactCLIString(string(cp.CollaborationState)))
+	if resp.Finding != nil {
+		f := redactFindingEnrichmentForCLI(*resp.Finding)
+		cp.Finding = &f
+	}
+	if resp.Findings != nil {
+		cp.Findings = make([]types.FindingEnrichment, len(resp.Findings))
+		for i, f := range resp.Findings {
+			cp.Findings[i] = redactFindingEnrichmentForCLI(f)
+		}
+	}
+	if resp.Evidence != nil {
+		cp.Evidence = make([]types.EvidenceReference, len(resp.Evidence))
+		for i, ev := range resp.Evidence {
+			cp.Evidence[i] = redactEvidenceReferenceForCLI(ev)
+		}
+	}
+	cp.ReplayReport = redactAuditReplayReportForCLI(resp.ReplayReport)
+	cp.NextAction = redactCLIString(cp.NextAction)
+	cp.Warnings = redactStringSlice(resp.Warnings)
+	return &cp
+}
+
+func redactImprovementTaskForCLI(t types.ImprovementTask) types.ImprovementTask {
+	t.ID = redactCLIString(t.ID)
+	t.AuditID = redactCLIString(t.AuditID)
+	t.Title = redactCLIString(t.Title)
+	t.Description = redactCLIString(t.Description)
+	t.DecisionID = redactCLIString(t.DecisionID)
+	t.FindingIDs = redactStringSlice(t.FindingIDs)
+	t.DependsOnTaskIDs = redactStringSlice(t.DependsOnTaskIDs)
+	t.AffectedFiles = redactStringSlice(t.AffectedFiles)
+	t.VerificationMode = types.TaskVerificationMode(redactCLIString(string(t.VerificationMode)))
+	t.VerifyCommandIDs = redactStringSlice(t.VerifyCommandIDs)
+	t.BaselineSnapshotSHA = redactCLIString(t.BaselineSnapshotSHA)
+	t.ImplementedSnapshotSHA = redactCLIString(t.ImplementedSnapshotSHA)
+	if t.ImplementedFileHashes != nil {
+		fh := make(map[string]string, len(t.ImplementedFileHashes))
+		for _, k := range sortedMapKeys(t.ImplementedFileHashes) {
+			fh[redactCLIString(k)] = redactCLIString(t.ImplementedFileHashes[k])
+		}
+		t.ImplementedFileHashes = fh
+	}
+	t.ReReviewAuditID = redactCLIString(t.ReReviewAuditID)
+	t.ReReviewEffectiveModel = redactCLIString(t.ReReviewEffectiveModel)
+	t.Status = types.ImprovementTaskStatus(redactCLIString(string(t.Status)))
+	t.DriftReason = redactCLIString(t.DriftReason)
+	if t.VerificationProofs != nil {
+		proofs := make([]types.TaskVerificationProof, len(t.VerificationProofs))
+		for i, p := range t.VerificationProofs {
+			p.Kind = redactCLIString(p.Kind)
+			p.SnapshotSHA = redactCLIString(p.SnapshotSHA)
+			p.EvidenceRefID = redactCLIString(p.EvidenceRefID)
+			p.CommandID = redactCLIString(p.CommandID)
+			p.Command = redactStringSlice(p.Command)
+			if p.ExitCode != nil {
+				code := *p.ExitCode
+				p.ExitCode = &code
+			}
+			p.OutputDigest = redactCLIString(p.OutputDigest)
+			p.ReReviewAuditID = redactCLIString(p.ReReviewAuditID)
+			p.ReReviewVerdict = types.Verdict(redactCLIString(string(p.ReReviewVerdict)))
+			p.ReReviewEffectiveModel = redactCLIString(p.ReReviewEffectiveModel)
+			p.Summary = redactCLIString(p.Summary)
+			proofs[i] = p
+		}
+		t.VerificationProofs = proofs
+	}
+	if t.History != nil {
+		hist := make([]types.TaskTransition, len(t.History))
+		for i, tr := range t.History {
+			tr.FromStatus = types.ImprovementTaskStatus(redactCLIString(string(tr.FromStatus)))
+			tr.ToStatus = types.ImprovementTaskStatus(redactCLIString(string(tr.ToStatus)))
+			tr.Actor = redactCLIString(tr.Actor)
+			tr.Reason = redactCLIString(tr.Reason)
+			tr.SnapshotSHA = redactCLIString(tr.SnapshotSHA)
+			hist[i] = tr
+		}
+		t.History = hist
+	}
+	return t
+}
+
+func redactTasksResponseForCLI(resp *transport.TasksResponse) *transport.TasksResponse {
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	cp.AuditID = redactCLIString(cp.AuditID)
+	cp.CollaborationState = types.CollaborationState(redactCLIString(string(cp.CollaborationState)))
+	if resp.Task != nil {
+		t := redactImprovementTaskForCLI(*resp.Task)
+		cp.Task = &t
+	}
+	if resp.Tasks != nil {
+		cp.Tasks = make([]types.ImprovementTask, len(resp.Tasks))
+		for i, t := range resp.Tasks {
+			cp.Tasks[i] = redactImprovementTaskForCLI(t)
+		}
+	}
+	cp.NextAction = redactCLIString(cp.NextAction)
+	cp.Warnings = redactStringSlice(resp.Warnings)
 	return &cp
 }
 
@@ -1086,15 +1327,40 @@ func newCLIProgressCallback(stderr io.Writer, minInterval time.Duration) (engine
 }
 
 func printAuditResult(w io.Writer, resp *transport.AuditResponse, asJSON bool) {
+	if w == nil {
+		return
+	}
 	if asJSON {
 		b, _ := json.MarshalIndent(redactAuditResponseForCLI(resp), "", "  ")
 		fmt.Fprintln(w, string(b))
+		return
+	}
+	if resp == nil {
 		return
 	}
 	writeRedactedf(w, "Audit ID: %s | Type: %s | Status: %s | Verdict: %s | Round: %d (substantive %d/%d)\n",
 		resp.AuditID, resp.AuditType, resp.Status, resp.Verdict, resp.Round, resp.SubstantiveRound, resp.MaxRounds)
 	if len(resp.Roles) > 0 {
 		writeRedactedf(w, "Roles: %s\n", strings.Join(resp.Roles, ", "))
+	}
+	var collabParts []string
+	if strings.TrimSpace(string(resp.CollaborationState)) != "" {
+		collabParts = append(collabParts, fmt.Sprintf("state=%s", resp.CollaborationState))
+	}
+	if strings.TrimSpace(resp.BaselineID) != "" {
+		collabParts = append(collabParts, fmt.Sprintf("baseline=%s", resp.BaselineID))
+	}
+	if resp.OpenThreads > 0 {
+		collabParts = append(collabParts, fmt.Sprintf("open_threads=%d", resp.OpenThreads))
+	}
+	if resp.PendingDecisions > 0 {
+		collabParts = append(collabParts, fmt.Sprintf("pending_decisions=%d", resp.PendingDecisions))
+	}
+	if resp.OpenTasks > 0 {
+		collabParts = append(collabParts, fmt.Sprintf("open_tasks=%d", resp.OpenTasks))
+	}
+	if len(collabParts) > 0 {
+		writeRedactedf(w, "Collaboration: %s\n", strings.Join(collabParts, " | "))
 	}
 	if resp.HumanApproval != nil {
 		ackSuffix := ""
@@ -1349,6 +1615,314 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if resp.Status != types.JobCompleted {
 		return 1
 	}
+	return 0
+}
+
+func printDecisionsResult(w io.Writer, resp *transport.DecideResponse, asJSON bool) {
+	if w == nil {
+		return
+	}
+	if asJSON {
+		b, _ := json.MarshalIndent(redactDecideResponseForCLI(resp), "", "  ")
+		fmt.Fprintln(w, string(b))
+		return
+	}
+	if resp == nil {
+		return
+	}
+	writeRedactedf(w, "Audit ID: %s | Collaboration State: %s\n", resp.AuditID, fallbackDash(string(resp.CollaborationState)))
+	if len(resp.Decisions) == 0 {
+		writeRedacted(w, "\nDecisions: (none)\n")
+	} else {
+		writeRedactedf(w, "\nDecisions (%d):\n", len(resp.Decisions))
+		writeRedactedf(w, "  %-18s %-19s %-16s %-24s %-32s %s\n",
+			"ID", "OUTCOME", "THREAD_ID", "FINDINGS", "RATIONALE", "RECORD_DIGEST")
+		for _, d := range resp.Decisions {
+			threadID := fallbackDash(singleLineRedacted(d.ThreadID))
+			findings := fallbackDash(singleLineRedacted(strings.Join(d.FindingIDs, ",")))
+			rationale := fallbackDash(singleLineRedacted(d.Rationale))
+			digest := fallbackDash(singleLineRedacted(d.RecordDigest))
+			writeRedactedf(w, "  %-18s %-19s %-16s %-24s %-32s %s\n",
+				fallbackDash(singleLineRedacted(d.ID)),
+				fallbackDash(singleLineRedacted(string(d.Outcome))),
+				threadID,
+				findings,
+				rationale,
+				digest)
+		}
+	}
+	for _, warn := range resp.Warnings {
+		writeRedactedf(w, "Warning: %s\n", warn)
+	}
+	if strings.TrimSpace(resp.NextAction) != "" {
+		writeRedactedf(w, "Next: %s\n", resp.NextAction)
+	}
+}
+
+func runDecisions(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("decisions", flag.ContinueOnError)
+	id := fs.String("id", "", "Audit ID (required)")
+	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "decisions error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
+	}
+	auditID := strings.TrimSpace(*id)
+	if auditID == "" {
+		writeRedactedErr(stderr, "decisions error: --id is required\n")
+		return 2
+	}
+	cfgPath := strings.TrimSpace(*cfgPathFlag)
+	if cfgPath == "" {
+		cfgPath = config.DefaultConfigPath()
+	}
+	_, svc, warnings, err := buildServiceWithWarnings(cfgPath)
+	if err != nil {
+		writeRedactedErrf(stderr, "decisions init error: %v\n", err)
+		return 1
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
+	}
+	resp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:  "list",
+		AuditID: auditID,
+	})
+	if err != nil {
+		writeRedactedErrf(stderr, "decisions error: %v\n", err)
+		return 1
+	}
+	printDecisionsResult(stdout, resp, *asJSON)
+	return 0
+}
+
+func printFindingsResult(w io.Writer, resp *transport.FindingsResponse, asJSON bool) {
+	if w == nil {
+		return
+	}
+	if asJSON {
+		b, _ := json.MarshalIndent(redactFindingsResponseForCLI(resp), "", "  ")
+		fmt.Fprintln(w, string(b))
+		return
+	}
+	if resp == nil {
+		return
+	}
+	writeRedactedf(w, "Audit ID: %s | Collaboration State: %s\n", resp.AuditID, fallbackDash(string(resp.CollaborationState)))
+	if resp.ReplayReport != nil {
+		rr := resp.ReplayReport
+		status := "VERIFIED"
+		if !rr.Verified {
+			status = "MISMATCH"
+		}
+		writeRedactedf(w, "\nAudit Replay: %s\n", status)
+		writeRedactedf(w, "  Checked: decisions=%d baselines=%d findings=%d evidence=%d threads=%d\n",
+			rr.CheckedDecisions, rr.CheckedBaselines, rr.CheckedFindings, rr.CheckedEvidence, rr.CheckedThreads)
+		writeRedactedf(w, "  Recomputed State Digest: %s\n", fallbackDash(singleLineRedacted(rr.RecomputedStateDigest)))
+		if len(rr.Mismatches) == 0 {
+			writeRedacted(w, "  Mismatches: (none)\n")
+		} else {
+			writeRedactedf(w, "  Mismatches (%d):\n", len(rr.Mismatches))
+			for _, m := range rr.Mismatches {
+				writeRedactedf(w, "    - %s\n", singleLineRedacted(m))
+			}
+		}
+	} else {
+		if len(resp.Findings) == 0 {
+			writeRedacted(w, "\nFindings: (none)\n")
+		} else {
+			writeRedactedf(w, "\nFindings (%d):\n", len(resp.Findings))
+			writeRedactedf(w, "  %-28s %-10s %-18s %-20s %-18s %s\n",
+				"FINDING_ID", "SEVERITY", "CATEGORY", "VALIDATION_STATE", "LOCATION", "SUMMARY")
+			for _, f := range resp.Findings {
+				writeRedactedf(w, "  %-28s %-10s %-18s %-20s %-18s %s\n",
+					fallbackDash(singleLineRedacted(f.FindingID)),
+					fallbackDash(singleLineRedacted(string(f.Severity))),
+					fallbackDash(singleLineRedacted(string(f.Category))),
+					fallbackDash(singleLineRedacted(string(f.ValidationState))),
+					fallbackDash(singleLineRedacted(f.Lineage.ClaimLocation)),
+					fallbackDash(singleLineRedacted(f.Summary)))
+			}
+		}
+		if len(resp.Evidence) > 0 {
+			writeRedactedf(w, "\nEvidence (%d):\n", len(resp.Evidence))
+			for _, ev := range resp.Evidence {
+				observed := "unverified"
+				if ev.ServerObserved {
+					observed = "server_observed"
+				}
+				target := strings.TrimSpace(ev.Path)
+				if target == "" {
+					target = strings.TrimSpace(ev.CommandID)
+				}
+				if target == "" && len(ev.Command) > 0 {
+					target = strings.Join(ev.Command, " ")
+				}
+				evSummary := singleLineRedacted(ev.Summary)
+				if evSummary != "" {
+					writeRedactedf(w, "  - %s [%s %s] %s: %s\n",
+						fallbackDash(singleLineRedacted(ev.ID)),
+						fallbackDash(singleLineRedacted(string(ev.Kind))),
+						observed,
+						fallbackDash(singleLineRedacted(target)),
+						evSummary)
+				} else {
+					writeRedactedf(w, "  - %s [%s %s] %s\n",
+						fallbackDash(singleLineRedacted(ev.ID)),
+						fallbackDash(singleLineRedacted(string(ev.Kind))),
+						observed,
+						fallbackDash(singleLineRedacted(target)))
+				}
+			}
+		}
+	}
+	for _, warn := range resp.Warnings {
+		writeRedactedf(w, "Warning: %s\n", warn)
+	}
+	if strings.TrimSpace(resp.NextAction) != "" {
+		writeRedactedf(w, "Next: %s\n", resp.NextAction)
+	}
+}
+
+func runFindings(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("findings", flag.ContinueOnError)
+	id := fs.String("id", "", "Audit ID (required)")
+	severity := fs.String("severity", "", "Filter by severity (CRITICAL|HIGH|MEDIUM|LOW)")
+	category := fs.String("category", "", "Filter by finding category (e.g. BUG, SECURITY, TEST_GAP)")
+	validationState := fs.String("validation-state", "", "Filter by validation state (PENDING|CONFIRMED|PARTIALLY_CONFIRMED|REJECTED|UNKNOWN)")
+	replay := fs.Bool("replay", false, "Run deterministic audit replay integrity verification")
+	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "findings error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
+	}
+	auditID := strings.TrimSpace(*id)
+	if auditID == "" {
+		writeRedactedErr(stderr, "findings error: --id is required\n")
+		return 2
+	}
+	cfgPath := strings.TrimSpace(*cfgPathFlag)
+	if cfgPath == "" {
+		cfgPath = config.DefaultConfigPath()
+	}
+	_, svc, warnings, err := buildServiceWithWarnings(cfgPath)
+	if err != nil {
+		writeRedactedErrf(stderr, "findings init error: %v\n", err)
+		return 1
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
+	}
+	action := "list"
+	if *replay {
+		action = "replay"
+	}
+	resp, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:          action,
+		AuditID:         auditID,
+		Severity:        strings.TrimSpace(*severity),
+		Category:        strings.TrimSpace(*category),
+		ValidationState: strings.TrimSpace(*validationState),
+	})
+	if err != nil {
+		writeRedactedErrf(stderr, "findings error: %v\n", err)
+		return 1
+	}
+	printFindingsResult(stdout, resp, *asJSON)
+	return 0
+}
+
+func printTasksResult(w io.Writer, resp *transport.TasksResponse, asJSON bool) {
+	if w == nil {
+		return
+	}
+	if asJSON {
+		b, _ := json.MarshalIndent(redactTasksResponseForCLI(resp), "", "  ")
+		fmt.Fprintln(w, string(b))
+		return
+	}
+	if resp == nil {
+		return
+	}
+	writeRedactedf(w, "Audit ID: %s | Collaboration State: %s\n", resp.AuditID, fallbackDash(string(resp.CollaborationState)))
+	if len(resp.Tasks) == 0 {
+		writeRedacted(w, "\nTasks: (none)\n")
+	} else {
+		writeRedactedf(w, "\nTasks (%d):\n", len(resp.Tasks))
+		writeRedactedf(w, "  %-18s %-5s %-18s %-7s %-26s %-28s %s\n",
+			"ID", "REV", "STATUS", "DRIFT", "MODE", "TITLE", "AFFECTED_FILES")
+		for _, t := range resp.Tasks {
+			drift := "no"
+			if t.DriftDetected {
+				drift = "YES"
+			}
+			writeRedactedf(w, "  %-18s %-5d %-18s %-7s %-26s %-28s %s\n",
+				fallbackDash(singleLineRedacted(t.ID)),
+				t.Revision,
+				fallbackDash(singleLineRedacted(string(t.Status))),
+				drift,
+				fallbackDash(singleLineRedacted(string(t.VerificationMode))),
+				fallbackDash(singleLineRedacted(t.Title)),
+				fallbackDash(singleLineRedacted(strings.Join(t.AffectedFiles, ","))))
+			if t.DriftDetected && strings.TrimSpace(t.DriftReason) != "" {
+				writeRedactedf(w, "      drift_reason: %s\n", singleLineRedacted(t.DriftReason))
+			}
+		}
+	}
+	for _, warn := range resp.Warnings {
+		writeRedactedf(w, "Warning: %s\n", warn)
+	}
+	if strings.TrimSpace(resp.NextAction) != "" {
+		writeRedactedf(w, "Next: %s\n", resp.NextAction)
+	}
+}
+
+func runTasks(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("tasks", flag.ContinueOnError)
+	id := fs.String("id", "", "Audit ID (required)")
+	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "tasks error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
+	}
+	auditID := strings.TrimSpace(*id)
+	if auditID == "" {
+		writeRedactedErr(stderr, "tasks error: --id is required\n")
+		return 2
+	}
+	cfgPath := strings.TrimSpace(*cfgPathFlag)
+	if cfgPath == "" {
+		cfgPath = config.DefaultConfigPath()
+	}
+	_, svc, warnings, err := buildServiceWithWarnings(cfgPath)
+	if err != nil {
+		writeRedactedErrf(stderr, "tasks init error: %v\n", err)
+		return 1
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
+	}
+	resp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:  "list",
+		AuditID: auditID,
+	})
+	if err != nil {
+		writeRedactedErrf(stderr, "tasks error: %v\n", err)
+		return 1
+	}
+	printTasksResult(stdout, resp, *asJSON)
 	return 0
 }
 

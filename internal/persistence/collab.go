@@ -24,10 +24,14 @@ type CollabState struct {
 	CostLedger               types.CostLedgerSnapshot                    `json:"cost_ledger,omitempty"`
 	RecipientBindings        map[string]types.TranscriptRecipientBinding `json:"recipient_bindings,omitempty"`
 	AppliedOpIDs             map[string]types.OpReceipt                  `json:"applied_op_ids,omitempty"`
+	ActiveBaselineID         string                                      `json:"active_baseline_id,omitempty"`
+	Baselines                []types.AnalysisBaseline                    `json:"baselines,omitempty"`
 	Enrichments              map[string]types.FindingEnrichment          `json:"enrichments,omitempty"`
 	Evidence                 []types.EvidenceReference                   `json:"evidence,omitempty"`
 	Threads                  []types.DiscussionThread                    `json:"threads,omitempty"`
 	Proposals                []types.TechnicalProposal                   `json:"proposals,omitempty"`
+	Decisions                []types.DecisionRecord                      `json:"decisions,omitempty"`
+	Tasks                    []types.ImprovementTask                     `json:"tasks,omitempty"`
 	CreatedAt                time.Time                                   `json:"created_at"`
 	UpdatedAt                time.Time                                   `json:"updated_at"`
 }

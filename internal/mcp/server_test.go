@@ -138,12 +138,24 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 		t.Fatalf("initialize error: %+v", initResp)
 	}
 
-	// 2. tools/list -> preserves original 5 core tools in exact prefix order + registers verify_discuss
+	// 2. tools/list -> preserves original 5 core tools in exact prefix order + registers all 5 additive collaboration tools (10 total)
 	send(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	listResp := recv()
 	resMap := listResp["result"].(map[string]any)
 	tools := resMap["tools"].([]any)
 	wantPrefix := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models"}
+	wantAll := []string{
+		"verify_start",
+		"verify_status",
+		"verify_reverify",
+		"verify_cancel",
+		"verify_models",
+		"verify_baseline",
+		"verify_findings",
+		"verify_discuss",
+		"verify_decide",
+		"verify_tasks",
+	}
 	gotNames := make([]string, 0, len(tools))
 	byToolName := map[string]map[string]any{}
 	for _, rawT := range tools {
@@ -155,11 +167,11 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 		gotNames = append(gotNames, name)
 		byToolName[name] = tm
 	}
-	if len(gotNames) < len(wantPrefix)+1 || !slices.Equal(gotNames[:len(wantPrefix)], wantPrefix) {
-		t.Fatalf("tools/list prefix = %v, want prefix %v followed by additive tools", gotNames, wantPrefix)
+	if len(gotNames) < len(wantPrefix) || !slices.Equal(gotNames[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("tools/list prefix = %v, want prefix %v", gotNames, wantPrefix)
 	}
-	if gotNames[len(wantPrefix)] != "verify_discuss" {
-		t.Fatalf("expected 6th tool verify_discuss after core prefix, got %v", gotNames)
+	if !slices.Equal(gotNames, wantAll) {
+		t.Fatalf("tools/list = %v, want exact 10-tool list %v", gotNames, wantAll)
 	}
 	if len(gotNames) != len(byToolName) {
 		t.Fatalf("tools/list contains duplicate tool names: %v", gotNames)
@@ -170,7 +182,11 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 		"verify_reverify": {"audit_id"},
 		"verify_cancel":   {"audit_id"},
 		"verify_models":   nil,
+		"verify_baseline": {"action"},
+		"verify_findings": {"action", "audit_id"},
 		"verify_discuss":  {"action", "audit_id"},
+		"verify_decide":   {"action", "audit_id"},
+		"verify_tasks":    {"action", "audit_id"},
 	}
 	for name, wantReq := range wantRequired {
 		schema, _ := byToolName[name]["inputSchema"].(map[string]any)

@@ -204,6 +204,67 @@ func cloneTechnicalProposal(src types.TechnicalProposal) types.TechnicalProposal
 	return dst
 }
 
+func cloneBaselineRequirementItem(src types.BaselineRequirementItem) types.BaselineRequirementItem {
+	dst := src
+	dst.AcceptanceCriteria = cloneStringSlice(src.AcceptanceCriteria)
+	return dst
+}
+
+func cloneAnalysisBaseline(src types.AnalysisBaseline) types.AnalysisBaseline {
+	dst := src
+	if src.Items != nil {
+		dst.Items = make([]types.BaselineRequirementItem, len(src.Items))
+		for i, item := range src.Items {
+			dst.Items[i] = cloneBaselineRequirementItem(item)
+		}
+	}
+	dst.BusinessRules = cloneStringSlice(src.BusinessRules)
+	dst.UserJourneys = cloneStringSlice(src.UserJourneys)
+	dst.EdgeCases = cloneStringSlice(src.EdgeCases)
+	dst.FailureScenarios = cloneStringSlice(src.FailureScenarios)
+	dst.ProductOpportunities = cloneStringSlice(src.ProductOpportunities)
+	return dst
+}
+
+func cloneDecisionRecord(src types.DecisionRecord) types.DecisionRecord {
+	dst := src
+	dst.FindingIDs = cloneStringSlice(src.FindingIDs)
+	dst.ProposalIDs = cloneStringSlice(src.ProposalIDs)
+	dst.AcceptedRisks = cloneStringSlice(src.AcceptedRisks)
+	dst.RejectedAlternatives = cloneStringSlice(src.RejectedAlternatives)
+	return dst
+}
+
+func cloneTaskVerificationProof(src types.TaskVerificationProof) types.TaskVerificationProof {
+	dst := src
+	dst.Command = cloneStringSlice(src.Command)
+	if src.ExitCode != nil {
+		code := *src.ExitCode
+		dst.ExitCode = &code
+	}
+	return dst
+}
+
+func cloneImprovementTask(src types.ImprovementTask) types.ImprovementTask {
+	dst := src
+	dst.FindingIDs = cloneStringSlice(src.FindingIDs)
+	dst.DependsOnTaskIDs = cloneStringSlice(src.DependsOnTaskIDs)
+	dst.AffectedFiles = cloneStringSlice(src.AffectedFiles)
+	dst.VerifyCommandIDs = cloneStringSlice(src.VerifyCommandIDs)
+	dst.ImplementedFileHashes = cloneStringMap(src.ImplementedFileHashes)
+	if src.VerificationProofs != nil {
+		dst.VerificationProofs = make([]types.TaskVerificationProof, len(src.VerificationProofs))
+		for i, proof := range src.VerificationProofs {
+			dst.VerificationProofs[i] = cloneTaskVerificationProof(proof)
+		}
+	}
+	if src.History != nil {
+		dst.History = make([]types.TaskTransition, len(src.History))
+		copy(dst.History, src.History)
+	}
+	return dst
+}
+
 func cloneCollabState(src *persistence.CollabState) *persistence.CollabState {
 	if src == nil {
 		return nil
@@ -231,6 +292,12 @@ func cloneCollabState(src *persistence.CollabState) *persistence.CollabState {
 			dst.AppliedOpIDs[k] = v
 		}
 	}
+	if src.Baselines != nil {
+		dst.Baselines = make([]types.AnalysisBaseline, len(src.Baselines))
+		for i, b := range src.Baselines {
+			dst.Baselines[i] = cloneAnalysisBaseline(b)
+		}
+	}
 	if src.Enrichments != nil {
 		dst.Enrichments = make(map[string]types.FindingEnrichment, len(src.Enrichments))
 		for k, v := range src.Enrichments {
@@ -253,6 +320,18 @@ func cloneCollabState(src *persistence.CollabState) *persistence.CollabState {
 		dst.Proposals = make([]types.TechnicalProposal, len(src.Proposals))
 		for i, prop := range src.Proposals {
 			dst.Proposals[i] = cloneTechnicalProposal(prop)
+		}
+	}
+	if src.Decisions != nil {
+		dst.Decisions = make([]types.DecisionRecord, len(src.Decisions))
+		for i, dec := range src.Decisions {
+			dst.Decisions[i] = cloneDecisionRecord(dec)
+		}
+	}
+	if src.Tasks != nil {
+		dst.Tasks = make([]types.ImprovementTask, len(src.Tasks))
+		for i, task := range src.Tasks {
+			dst.Tasks[i] = cloneImprovementTask(task)
 		}
 	}
 	return &dst

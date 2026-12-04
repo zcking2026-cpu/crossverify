@@ -117,6 +117,7 @@ type AuditResponse struct {
 	EstimatedCostUSD   *float64                   `json:"estimated_cost_usd,omitempty"`
 	CostLedger         *types.CostLedgerSnapshot  `json:"cost_ledger,omitempty"`
 	CollaborationState types.CollaborationState   `json:"collaboration_state,omitempty"`
+	BaselineID         string                     `json:"baseline_id,omitempty"`
 	OpenThreads        int                        `json:"open_threads,omitempty"`
 	PendingDecisions   int                        `json:"pending_decisions,omitempty"`
 	OpenTasks          int                        `json:"open_tasks,omitempty"`

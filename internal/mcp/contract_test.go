@@ -713,7 +713,18 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	resMap, _ := resp.Raw["result"].(map[string]any)
 	rawTools, _ := resMap["tools"].([]any)
 	wantCorePrefix := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models"}
-	wantOrder := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models", "verify_discuss"}
+	wantOrder := []string{
+		"verify_start",
+		"verify_status",
+		"verify_reverify",
+		"verify_cancel",
+		"verify_models",
+		"verify_baseline",
+		"verify_findings",
+		"verify_discuss",
+		"verify_decide",
+		"verify_tasks",
+	}
 	if len(rawTools) != len(wantOrder) {
 		t.Fatalf("expected exact count %d tools, got %d", len(wantOrder), len(rawTools))
 	}
@@ -749,7 +760,11 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		{name: "verify_reverify", wantNamedType: "transport.ReverifyRequest", reflectType: reflect.TypeOf(transport.ReverifyRequest{}), wantRequired: []string{"audit_id"}},
 		{name: "verify_cancel", wantNamedType: "transport.CancelRequest", reflectType: reflect.TypeOf(transport.CancelRequest{}), wantRequired: []string{"audit_id"}},
 		{name: "verify_models", wantNamedType: "transport.ModelsRequest", reflectType: reflect.TypeOf(transport.ModelsRequest{}), wantRequired: nil},
+		{name: "verify_baseline", wantNamedType: "transport.BaselineRequest", reflectType: reflect.TypeOf(transport.BaselineRequest{}), wantRequired: []string{"action"}},
+		{name: "verify_findings", wantNamedType: "transport.FindingsRequest", reflectType: reflect.TypeOf(transport.FindingsRequest{}), wantRequired: []string{"action", "audit_id"}},
 		{name: "verify_discuss", wantNamedType: "transport.DiscussRequest", reflectType: reflect.TypeOf(transport.DiscussRequest{}), wantRequired: []string{"action", "audit_id"}},
+		{name: "verify_decide", wantNamedType: "transport.DecideRequest", reflectType: reflect.TypeOf(transport.DecideRequest{}), wantRequired: []string{"action", "audit_id"}},
+		{name: "verify_tasks", wantNamedType: "transport.TasksRequest", reflectType: reflect.TypeOf(transport.TasksRequest{}), wantRequired: []string{"action", "audit_id"}},
 	}
 	if len(decoderBindings) != len(specs) {
 		t.Fatalf("server.go (*Server).handleToolCall decoder count = %d, want %d", len(decoderBindings), len(specs))
@@ -874,6 +889,74 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	affProp := assertPropType(t, propFields, "affected_files", "array", "verify_discuss.proposal.properties")
 	if affItems, _ := affProp["items"].(map[string]any); affItems == nil || affItems["type"] != "string" {
 		t.Fatalf("verify_discuss.proposal.properties.affected_files.items = %+v, want {type: string}", affProp["items"])
+	}
+
+	// Phase 4 additive verify_baseline enums, types, and bounds parity.
+	baselineProps := propsByTool["verify_baseline"]
+	assertEnum("verify_baseline", "action", []string{"create", "get", "compare"})
+	assertEnum("verify_baseline", "detail", []string{"compact", "full"})
+	for _, field := range []string{"action", "workspace_path", "audit_id", "baseline_id", "requirements_text", "requirements_path", "caller_family", "detail", "idempotency_key"} {
+		assertPropType(t, baselineProps, field, "string", "verify_baseline.properties")
+	}
+	assertPropType(t, baselineProps, "allow_same_family", "boolean", "verify_baseline.properties")
+	bslCostProp := assertPropType(t, baselineProps, "cost_budget_usd", "number", "verify_baseline.properties")
+	if minVal, ok := bslCostProp["minimum"].(float64); !ok || minVal != 0 {
+		t.Fatalf("verify_baseline.cost_budget_usd.minimum = %v, want 0", bslCostProp["minimum"])
+	}
+	bslModelsProp := assertPropType(t, baselineProps, "models", "array", "verify_baseline.properties")
+	if arrItems, _ := bslModelsProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
+		t.Fatalf("verify_baseline.properties.models.items = %+v, want {type: string}", bslModelsProp["items"])
+	}
+
+	// Phase 5 additive verify_findings enums and types parity.
+	findingsProps := propsByTool["verify_findings"]
+	assertEnum("verify_findings", "action", []string{"list", "get", "validate", "replay"})
+	assertEnum("verify_findings", "detail", []string{"compact", "full"})
+	for _, field := range []string{"action", "audit_id", "finding_id", "severity", "category", "requirement_class", "validation_state", "detail", "idempotency_key"} {
+		assertPropType(t, findingsProps, field, "string", "verify_findings.properties")
+	}
+	for _, field := range []string{"finding_ids", "verify_commands"} {
+		arrProp := assertPropType(t, findingsProps, field, "array", "verify_findings.properties")
+		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
+			t.Fatalf("verify_findings.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
+		}
+	}
+
+	// Phase 3 additive verify_decide enums and types parity.
+	decideProps := propsByTool["verify_decide"]
+	assertEnum("verify_decide", "action", []string{"record", "list", "get"})
+	assertEnum("verify_decide", "outcome", []string{"ACCEPT", "PARTIAL_ACCEPT", "REJECT", "DEFER", "NEEDS_MORE_EVIDENCE"})
+	assertEnum("verify_decide", "detail", []string{"compact", "full"})
+	for _, field := range []string{"action", "audit_id", "decision_id", "thread_id", "outcome", "rationale", "supersedes_decision_id", "author", "detail", "idempotency_key"} {
+		assertPropType(t, decideProps, field, "string", "verify_decide.properties")
+	}
+	for _, field := range []string{"finding_ids", "proposal_ids", "accepted_risks", "rejected_alternatives"} {
+		arrProp := assertPropType(t, decideProps, field, "array", "verify_decide.properties")
+		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
+			t.Fatalf("verify_decide.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
+		}
+	}
+
+	// Phase 6 additive verify_tasks enums, types, and bounds parity.
+	tasksProps := propsByTool["verify_tasks"]
+	assertEnum("verify_tasks", "action", []string{"create", "list", "get", "update", "verify"})
+	assertEnum("verify_tasks", "verification_mode", []string{"server_command_and_review", "independent_review_only"})
+	assertEnum("verify_tasks", "status", []string{"OPEN", "IN_PROGRESS", "IMPLEMENTED", "RE_REVIEW_PENDING", "VERIFIED", "REGRESSED", "DEFERRED"})
+	assertEnum("verify_tasks", "detail", []string{"compact", "full"})
+	for _, field := range []string{"action", "audit_id", "task_id", "title", "description", "decision_id", "verification_mode", "status", "reason", "re_review_audit_id", "detail", "idempotency_key"} {
+		assertPropType(t, tasksProps, field, "string", "verify_tasks.properties")
+	}
+	for _, field := range []string{"expected_revision", "re_review_round"} {
+		intProp := assertPropType(t, tasksProps, field, "integer", "verify_tasks.properties")
+		if minVal, ok := intProp["minimum"].(float64); !ok || minVal != 0 {
+			t.Fatalf("verify_tasks.%s.minimum = %v, want 0", field, intProp["minimum"])
+		}
+	}
+	for _, field := range []string{"finding_ids", "depends_on_task_ids", "affected_files", "verify_command_ids"} {
+		arrProp := assertPropType(t, tasksProps, field, "array", "verify_tasks.properties")
+		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
+			t.Fatalf("verify_tasks.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
+		}
 	}
 }
 
@@ -1244,12 +1327,36 @@ func TestMCPToolErrorShapeMatrixAndHappyTriageAndIdempotentCancel(t *testing.T) 
 		{name: "verify_cancel_unknown_audit_id", tool: "verify_cancel", rawArgs: map[string]any{"audit_id": "aud_unknown_cancel"}, substr: "aud_unknown_cancel"},
 		// verify_models
 		{name: "verify_models_malformed_type", tool: "verify_models", rawArgs: "bad", substr: "invalid verify_models arguments"},
+		// verify_baseline
+		{name: "verify_baseline_malformed_type", tool: "verify_baseline", rawArgs: "bad", substr: "invalid verify_baseline arguments"},
+		{name: "verify_baseline_malformed_field", tool: "verify_baseline", rawArgs: map[string]any{"cost_budget_usd": "nope"}, substr: "invalid verify_baseline arguments"},
+		{name: "verify_baseline_missing_action", tool: "verify_baseline", rawArgs: map[string]any{"workspace_path": ws}, substr: "action is required"},
+		{name: "verify_baseline_invalid_action", tool: "verify_baseline", rawArgs: map[string]any{"action": "bogus", "workspace_path": ws}, substr: "unsupported verify_baseline action"},
+		{name: "verify_baseline_unknown_audit_id", tool: "verify_baseline", rawArgs: map[string]any{"action": "get", "audit_id": "aud_unknown_baseline"}, substr: "aud_unknown_baseline"},
+		// verify_findings
+		{name: "verify_findings_malformed_type", tool: "verify_findings", rawArgs: "bad", substr: "invalid verify_findings arguments"},
+		{name: "verify_findings_malformed_field", tool: "verify_findings", rawArgs: map[string]any{"audit_id": 123}, substr: "invalid verify_findings arguments"},
+		{name: "verify_findings_missing_audit_id", tool: "verify_findings", rawArgs: map[string]any{"action": "list"}, substr: "audit_id is required"},
+		{name: "verify_findings_invalid_action", tool: "verify_findings", rawArgs: map[string]any{"action": "bogus", "audit_id": failResp.AuditID}, substr: "unsupported verify_findings action"},
+		{name: "verify_findings_unknown_audit_id", tool: "verify_findings", rawArgs: map[string]any{"action": "list", "audit_id": "aud_unknown_findings"}, substr: "aud_unknown_findings"},
 		// verify_discuss
 		{name: "verify_discuss_malformed_type", tool: "verify_discuss", rawArgs: "bad", substr: "invalid verify_discuss arguments"},
 		{name: "verify_discuss_malformed_field", tool: "verify_discuss", rawArgs: map[string]any{"audit_id": 123}, substr: "invalid verify_discuss arguments"},
 		{name: "verify_discuss_missing_audit_id", tool: "verify_discuss", rawArgs: map[string]any{"action": "history"}, substr: "audit_id is required"},
 		{name: "verify_discuss_invalid_action", tool: "verify_discuss", rawArgs: map[string]any{"action": "bogus", "audit_id": failResp.AuditID}, substr: "invalid discuss action"},
 		{name: "verify_discuss_unknown_audit_id", tool: "verify_discuss", rawArgs: map[string]any{"action": "history", "audit_id": "aud_unknown_discuss"}, substr: "aud_unknown_discuss"},
+		// verify_decide
+		{name: "verify_decide_malformed_type", tool: "verify_decide", rawArgs: "bad", substr: "invalid verify_decide arguments"},
+		{name: "verify_decide_malformed_field", tool: "verify_decide", rawArgs: map[string]any{"audit_id": 123}, substr: "invalid verify_decide arguments"},
+		{name: "verify_decide_missing_audit_id", tool: "verify_decide", rawArgs: map[string]any{"action": "list"}, substr: "audit_id is required"},
+		{name: "verify_decide_invalid_action", tool: "verify_decide", rawArgs: map[string]any{"action": "bogus", "audit_id": failResp.AuditID}, substr: "unsupported verify_decide action"},
+		{name: "verify_decide_unknown_audit_id", tool: "verify_decide", rawArgs: map[string]any{"action": "list", "audit_id": "aud_unknown_decide"}, substr: "aud_unknown_decide"},
+		// verify_tasks
+		{name: "verify_tasks_malformed_type", tool: "verify_tasks", rawArgs: "bad", substr: "invalid verify_tasks arguments"},
+		{name: "verify_tasks_malformed_field", tool: "verify_tasks", rawArgs: map[string]any{"expected_revision": "nope"}, substr: "invalid verify_tasks arguments"},
+		{name: "verify_tasks_missing_audit_id", tool: "verify_tasks", rawArgs: map[string]any{"action": "list"}, substr: "audit_id is required"},
+		{name: "verify_tasks_invalid_action", tool: "verify_tasks", rawArgs: map[string]any{"action": "bogus", "audit_id": failResp.AuditID}, substr: "unsupported verify_tasks action"},
+		{name: "verify_tasks_unknown_audit_id", tool: "verify_tasks", rawArgs: map[string]any{"action": "list", "audit_id": "aud_unknown_tasks"}, substr: "aud_unknown_tasks"},
 	}
 
 	nextID := 10
@@ -1267,7 +1374,16 @@ func TestMCPToolErrorShapeMatrixAndHappyTriageAndIdempotentCancel(t *testing.T) 
 		assertMCPToolErrorContains(t, recv(), tc.name, tc.substr)
 	}
 	if sessDir := filepath.Dir(failResp.SessionPath); sessDir != "" {
-		for _, missingID := range []string{"aud_unknown_cancel", "aud_unknown_status", "aud_unknown_reverify", "aud_unknown_discuss"} {
+		for _, missingID := range []string{
+			"aud_unknown_cancel",
+			"aud_unknown_status",
+			"aud_unknown_reverify",
+			"aud_unknown_baseline",
+			"aud_unknown_findings",
+			"aud_unknown_discuss",
+			"aud_unknown_decide",
+			"aud_unknown_tasks",
+		} {
 			for _, ext := range []string{".lock", ".json", ".cancel"} {
 				p := filepath.Join(sessDir, missingID+ext)
 				if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {

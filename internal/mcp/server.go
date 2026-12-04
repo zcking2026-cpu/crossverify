@@ -517,6 +517,24 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		resp, err := s.svc.ListModelsWithRequest(ctx, arg, s.getClientName())
 		replyTool(resp, err)
 
+	case "verify_baseline":
+		var arg transport.BaselineRequest
+		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
+			replyTool(nil, fmt.Errorf("invalid verify_baseline arguments: %w", err))
+			return
+		}
+		resp, err := s.svc.Baseline(ctx, arg, s.getClientName(), onProgress)
+		replyTool(resp, err)
+
+	case "verify_findings":
+		var arg transport.FindingsRequest
+		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
+			replyTool(nil, fmt.Errorf("invalid verify_findings arguments: %w", err))
+			return
+		}
+		resp, err := s.svc.Findings(ctx, arg)
+		replyTool(resp, err)
+
 	case "verify_discuss":
 		var arg transport.DiscussRequest
 		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
@@ -524,6 +542,24 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 			return
 		}
 		resp, err := s.svc.Discuss(ctx, arg, onProgress)
+		replyTool(resp, err)
+
+	case "verify_decide":
+		var arg transport.DecideRequest
+		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
+			replyTool(nil, fmt.Errorf("invalid verify_decide arguments: %w", err))
+			return
+		}
+		resp, err := s.svc.Decide(ctx, arg)
+		replyTool(resp, err)
+
+	case "verify_tasks":
+		var arg transport.TasksRequest
+		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
+			replyTool(nil, fmt.Errorf("invalid verify_tasks arguments: %w", err))
+			return
+		}
+		resp, err := s.svc.Tasks(ctx, arg)
 		replyTool(resp, err)
 
 	default:
@@ -675,6 +711,49 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "verify_baseline",
+			"description": "Create, retrieve, or compare an independent pre-rationale functional requirements baseline (actions: create, get, compare). Supports standalone creation on a fresh workspace before verify_start and adoption via baseline_id.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":            map[string]any{"type": "string", "enum": []string{"create", "get", "compare"}, "description": "Baseline lifecycle action to execute."},
+					"workspace_path":    map[string]any{"type": "string", "description": "Absolute path to the repository/workspace root (for standalone create or workspace-scoped operations without audit_id)."},
+					"audit_id":          map[string]any{"type": "string", "description": "Optional target audit identifier to associate with or compare against."},
+					"baseline_id":       map[string]any{"type": "string", "description": "Baseline identifier for get or compare actions."},
+					"requirements_text": map[string]any{"type": "string", "description": "Inline requirements specification text for action='create'."},
+					"requirements_path": map[string]any{"type": "string", "description": "Workspace-relative path to requirements/spec document for action='create'."},
+					"models":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit configured model aliases or provider/model IDs for independent baseline extraction."},
+					"caller_family":     map[string]any{"type": "string", "description": "Optional host model family override for cross-family selection."},
+					"allow_same_family": map[string]any{"type": "boolean", "description": "Allow same-family reviewer model when explicitly authorized."},
+					"cost_budget_usd":   map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap for baseline creation."},
+					"detail":            map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'full' (default) or 'compact'."},
+					"idempotency_key":   map[string]any{"type": "string", "description": "Optional idempotency key for safe retries of mutating baseline actions."},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			"name":        "verify_findings",
+			"description": "Inspect, filter, server-validate, and deterministically replay canonical audit findings and evidence references (actions: list, get, validate, replay).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":            map[string]any{"type": "string", "enum": []string{"list", "get", "validate", "replay"}, "description": "Findings query, validation, or audit replay action to execute."},
+					"audit_id":          map[string]any{"type": "string", "description": "Target audit identifier."},
+					"finding_id":        map[string]any{"type": "string", "description": "Canonical or unambiguous finding ID for action='get'."},
+					"finding_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional subset of canonical or unambiguous finding IDs to validate."},
+					"severity":          map[string]any{"type": "string", "description": "Optional severity filter for action='list' (e.g., CRITICAL, HIGH, MEDIUM, LOW)."},
+					"category":          map[string]any{"type": "string", "description": "Optional structured finding category filter for action='list'."},
+					"requirement_class": map[string]any{"type": "string", "description": "Optional requirement class filter for action='list' (EXPLICIT, IMPLIED, OPTIONAL, NEEDS_CLARIFICATION)."},
+					"validation_state":  map[string]any{"type": "string", "description": "Optional validation state filter for action='list' (PENDING, CONFIRMED, REJECTED, PARTIALLY_CONFIRMED, UNKNOWN)."},
+					"verify_commands":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional trusted project verify_command IDs to execute during server-observed action='validate'."},
+					"detail":            map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'full' (default) or 'compact'."},
+					"idempotency_key":   map[string]any{"type": "string", "description": "Optional idempotency key for safe retries of action='validate'."},
+				},
+				"required": []string{"action", "audit_id"},
+			},
+		},
+		{
 			"name":        "verify_discuss",
 			"description": "Coordinate bounded multi-round technical debate over canonical audit findings and competing proposals (actions: start, respond, rebut, history, summarize, park).",
 			"inputSchema": map[string]any{
@@ -693,6 +772,58 @@ func toolDefinitions() []map[string]any {
 					"reason":           map[string]any{"type": "string", "description": "Reason when parking a thread as UNRESOLVED."},
 					"detail":           map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'full' (default) or 'compact'."},
 					"idempotency_key":  map[string]any{"type": "string", "description": "Optional idempotency key for safe retries of mutating discussion actions."},
+				},
+				"required": []string{"action", "audit_id"},
+			},
+		},
+		{
+			"name":        "verify_decide",
+			"description": "Record, list, or retrieve immutable, digest-bound engineering decision records over findings and discussion proposals (actions: record, list, get). Strictly advisory and never bypasses Gate delivery authorization.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":                 map[string]any{"type": "string", "enum": []string{"record", "list", "get"}, "description": "Decision ledger action to execute."},
+					"audit_id":               map[string]any{"type": "string", "description": "Target audit identifier."},
+					"decision_id":            map[string]any{"type": "string", "description": "Decision record identifier (required for action='get')."},
+					"thread_id":              map[string]any{"type": "string", "description": "Optional discussion thread identifier being resolved by this decision."},
+					"finding_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Canonical or unambiguous finding IDs covered by this decision."},
+					"proposal_ids":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Proposal identifiers accepted or evaluated by this decision."},
+					"outcome":                map[string]any{"type": "string", "enum": []string{"ACCEPT", "PARTIAL_ACCEPT", "REJECT", "DEFER", "NEEDS_MORE_EVIDENCE"}, "description": "Structured engineering decision outcome (required for action='record')."},
+					"rationale":              map[string]any{"type": "string", "description": "Explicit technical rationale justifying the decision outcome."},
+					"accepted_risks":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Known residual risks explicitly accepted by this decision."},
+					"rejected_alternatives":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Alternative designs or fixes considered and rejected."},
+					"supersedes_decision_id": map[string]any{"type": "string", "description": "Optional prior decision_id superseded by this append-only decision record."},
+					"author":                 map[string]any{"type": "string", "description": "Optional decision author label (defaults to primary)."},
+					"detail":                 map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'full' (default) or 'compact'."},
+					"idempotency_key":        map[string]any{"type": "string", "description": "Optional idempotency key for safe retries of action='record'."},
+				},
+				"required": []string{"action", "audit_id"},
+			},
+		},
+		{
+			"name":        "verify_tasks",
+			"description": "Manage and server-verify engineering improvement tasks derived from accepted decisions with optimistic revision concurrency, DAG dependencies, and live drift detection (actions: create, list, get, update, verify).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":              map[string]any{"type": "string", "enum": []string{"create", "list", "get", "update", "verify"}, "description": "Improvement task lifecycle action to execute."},
+					"audit_id":            map[string]any{"type": "string", "description": "Target audit identifier."},
+					"task_id":             map[string]any{"type": "string", "description": "Improvement task identifier (required for get, update, verify)."},
+					"expected_revision":   map[string]any{"type": "integer", "minimum": 0, "description": "Expected task revision for optimistic concurrency checks on update/verify."},
+					"title":               map[string]any{"type": "string", "description": "Short improvement task title (required for action='create')."},
+					"description":         map[string]any{"type": "string", "description": "Detailed task scope and acceptance notes."},
+					"decision_id":         map[string]any{"type": "string", "description": "Optional originating decision_id for traceability."},
+					"finding_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Canonical or unambiguous finding IDs addressed by this task."},
+					"depends_on_task_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional upstream task_ids that must be satisfied before this task (acyclic DAG)."},
+					"affected_files":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative file paths expected to be modified and monitored for drift."},
+					"verification_mode":   map[string]any{"type": "string", "enum": []string{"server_command_and_review", "independent_review_only"}, "description": "Server-verification mode governing whether trusted commands are executed alongside independent re-review."},
+					"verify_command_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Trusted project verify_command IDs executed in isolated materialized workspace during action='verify'."},
+					"status":              map[string]any{"type": "string", "enum": []string{"OPEN", "IN_PROGRESS", "IMPLEMENTED", "RE_REVIEW_PENDING", "VERIFIED", "REGRESSED", "DEFERRED"}, "description": "Target improvement task status for action='update' (VERIFIED and REGRESSED are server-owned via action='verify')."},
+					"reason":              map[string]any{"type": "string", "description": "Optional transition rationale recorded in immutable task history."},
+					"re_review_audit_id":  map[string]any{"type": "string", "description": "Independent PASS re-review audit_id proving fix verification for action='verify'."},
+					"re_review_round":     map[string]any{"type": "integer", "minimum": 0, "description": "Optional specific round number in re_review_audit_id for action='verify'."},
+					"detail":              map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'full' (default) or 'compact'."},
+					"idempotency_key":     map[string]any{"type": "string", "description": "Optional idempotency key for safe retries of create/update/verify actions."},
 				},
 				"required": []string{"action", "audit_id"},
 			},

@@ -1,0 +1,1772 @@
+package orchestrator
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"crossverify/internal/collab"
+	"crossverify/internal/config"
+	"crossverify/internal/pathutil"
+	"crossverify/internal/persistence"
+	"crossverify/internal/sandbox"
+	"crossverify/internal/session"
+	"crossverify/internal/transport"
+	"crossverify/internal/types"
+)
+
+type tasksInFlight struct {
+	done chan struct{}
+	resp *transport.TasksResponse
+	err  error
+}
+
+type tasksCoordinator struct {
+	cfg    *config.Config
+	store  *session.Store
+	collab *session.CollabStore
+
+	mu       sync.Mutex
+	inFlight map[string]*tasksInFlight
+}
+
+func newTasksCoordinator(cfg *config.Config, store *session.Store, collabStore *session.CollabStore) *tasksCoordinator {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	if collabStore == nil && store != nil {
+		collabStore = session.NewCollabStore(filepath.Dir(store.SessionPath("probe")))
+	}
+	return &tasksCoordinator{
+		cfg:      cfg,
+		store:    store,
+		collab:   collabStore,
+		inFlight: map[string]*tasksInFlight{},
+	}
+}
+
+func (tc *tasksCoordinator) Tasks(ctx context.Context, req transport.TasksRequest) (*transport.TasksResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if tc == nil || tc.store == nil || tc.collab == nil {
+		return nil, errors.New("tasks coordinator is not initialized")
+	}
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		return nil, errors.New("action is required (create|list|get|update|verify)")
+	}
+	detailMode, err := normalizeDetailMode(req.Detail, "full")
+	if err != nil {
+		return nil, err
+	}
+	auditID := strings.TrimSpace(req.AuditID)
+	if auditID == "" {
+		return nil, errors.New("audit_id is required")
+	}
+
+	sess, err := tc.store.Load(auditID)
+	if err != nil {
+		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
+	}
+
+	if _, _, rerr := tc.collab.FinalizeInterruptedCollab(auditID, false); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return nil, fmt.Errorf("finalize interrupted collaboration %s: %w", auditID, rerr)
+	}
+
+	switch action {
+	case "create":
+		return tc.createTask(ctx, auditID, sess, req, detailMode)
+
+	case "list":
+		cs, lerr := tc.loadWithLiveDrift(auditID, sess)
+		if lerr != nil {
+			return nil, lerr
+		}
+		return buildTasksResponse(auditID, cs, nil, cs.Tasks, detailMode, false, nil), nil
+
+	case "get":
+		taskID := strings.TrimSpace(req.TaskID)
+		if taskID == "" {
+			return nil, errors.New("task_id is required for action=get")
+		}
+		cs, lerr := tc.loadWithLiveDrift(auditID, sess)
+		if lerr != nil {
+			return nil, lerr
+		}
+		idx := findTaskIdxByID(cs.Tasks, taskID)
+		if idx < 0 {
+			return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		cp := cloneImprovementTask(cs.Tasks[idx])
+		return buildTasksResponse(auditID, cs, &cp, nil, detailMode, false, nil), nil
+
+	case "update":
+		return tc.updateTask(ctx, auditID, sess, req, detailMode)
+
+	case "verify":
+		return tc.verifyTask(ctx, auditID, sess, req, detailMode)
+
+	default:
+		return nil, fmt.Errorf("unsupported verify_tasks action %q (expected create|list|get|update|verify)", req.Action)
+	}
+}
+
+// CheckLiveWorkspaceDrift inspects all VERIFIED tasks against the live workspace snapshot and
+// atomically records drift transitions (VERIFIED -> RE_REVIEW_PENDING) when affected files diverge.
+func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persistence.Session, cs *persistence.CollabState) (*persistence.CollabState, error) {
+	if tc == nil || tc.collab == nil || cs == nil || len(cs.Tasks) == 0 {
+		return cs, nil
+	}
+	hasVerified := false
+	for _, t := range cs.Tasks {
+		if t.Status == types.TaskVerified {
+			hasVerified = true
+			break
+		}
+	}
+	if !hasVerified {
+		return cs, nil
+	}
+
+	ws := ""
+	if sess != nil {
+		ws = session.ResolveSessionWorkspace(sess)
+	}
+	if strings.TrimSpace(ws) == "" {
+		return cs, nil
+	}
+	normWS, err := config.NormalizeWorkspacePath(ws)
+	if err != nil {
+		return cs, nil
+	}
+	sb, _, _, err := buildWorkspaceSandbox(normWS, "", tc.cfg)
+	if err != nil {
+		return cs, nil
+	}
+
+	snap, snapErr := captureWorkspaceSnapshot(sb, nil)
+	if snapErr != nil {
+		return cs, nil
+	}
+
+	needUpdate := false
+	for _, t := range cs.Tasks {
+		if t.Status != types.TaskVerified {
+			continue
+		}
+		if drifted, _ := collab.CheckTaskSnapshotDrift(t, snap.fullSnapshotSHA, snap.fullFileHashes); drifted {
+			needUpdate = true
+			break
+		}
+	}
+	if !needUpdate {
+		return cs, nil
+	}
+
+	updated, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		now := time.Now().UTC()
+		changed := false
+		for i := range st.Tasks {
+			t := &st.Tasks[i]
+			if t.Status != types.TaskVerified {
+				continue
+			}
+			drifted, reason := collab.CheckTaskSnapshotDrift(*t, snap.fullSnapshotSHA, snap.fullFileHashes)
+			if !drifted {
+				continue
+			}
+			prevStatus := t.Status
+			t.Status = types.TaskReReviewPending
+			t.DriftDetected = true
+			t.DriftReason = reason
+			t.Revision++
+			t.UpdatedAt = now
+			effSnap := computeEffectiveTaskSnapshotSHA(t.AffectedFiles, snap.fullSnapshotSHA, snap.fullFileHashes)
+			t.History = append(t.History, types.TaskTransition{
+				FromStatus:   prevStatus,
+				ToStatus:     types.TaskReReviewPending,
+				TaskRevision: t.Revision,
+				Actor:        "server",
+				Reason:       reason,
+				SnapshotSHA:  effSnap,
+				RecordedAt:   now,
+			})
+			changed = true
+		}
+		if !changed {
+			return errTxNoChange
+		}
+		if st.CollaborationState == types.CollabVerified {
+			if err := collab.ValidateTransition(st.CollaborationState, types.CollabReReviewPending); err != nil {
+				return err
+			}
+			st.CollaborationState = types.CollabReReviewPending
+		}
+		return nil
+	})
+	if errors.Is(uerr, errTxNoChange) {
+		return cs, nil
+	}
+	if uerr != nil {
+		return cs, uerr
+	}
+	return updated, nil
+}
+
+func (tc *tasksCoordinator) loadWithLiveDrift(auditID string, sess *persistence.Session) (*persistence.CollabState, error) {
+	cs, err := tc.loadAndLazyIngest(auditID, sess)
+	if err != nil {
+		return nil, err
+	}
+	return tc.CheckLiveWorkspaceDrift(auditID, sess, cs)
+}
+
+func (tc *tasksCoordinator) loadAndLazyIngest(auditID string, sess *persistence.Session) (*persistence.CollabState, error) {
+	cs, err := tc.collab.Load(auditID)
+	if err == nil && cs != nil {
+		_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
+		if hasFindings && !hasReviewerEnrichments(cs.Enrichments) {
+			updated, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+				if !ensureCollabInitializedWithSession(st, sess, time.Now().UTC()) {
+					return errTxNoChange
+				}
+				return nil
+			})
+			if uerr == nil && updated != nil {
+				return updated, nil
+			}
+			if uerr != nil && !errors.Is(uerr, errTxNoChange) {
+				return nil, uerr
+			}
+		}
+		if cs.CollaborationState == "" && sess != nil {
+			cp := *cs
+			cp.CollaborationState = collab.DeriveInitialState(sess.Status, sess.LatestVerdict, countOpenFindingsOnSession(sess))
+			return &cp, nil
+		}
+		return cs, nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("load collaboration state %s: %w", auditID, err)
+	}
+
+	_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
+	if hasFindings {
+		updated, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if !ensureCollabInitializedWithSession(st, sess, time.Now().UTC()) {
+				return errTxNoChange
+			}
+			return nil
+		})
+		if uerr == nil && updated != nil {
+			return updated, nil
+		}
+		if uerr != nil && !errors.Is(uerr, errTxNoChange) {
+			return nil, uerr
+		}
+	}
+
+	return &persistence.CollabState{
+		AuditID:            auditID,
+		CollaborationState: collab.DeriveInitialState(sess.Status, sess.LatestVerdict, countOpenFindingsOnSession(sess)),
+	}, nil
+}
+
+func (tc *tasksCoordinator) createTask(
+	ctx context.Context,
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode string,
+) (*transport.TasksResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		return nil, errors.New("title is required for action=create")
+	}
+	mode := req.VerificationMode
+	if strings.TrimSpace(string(mode)) == "" {
+		mode = types.TaskVerifyServerCommandAndReview
+	} else {
+		mode = types.TaskVerificationMode(strings.ToLower(strings.TrimSpace(string(mode))))
+		if !mode.IsValid() {
+			return nil, fmt.Errorf("invalid verification_mode %q (expected server_command_and_review|independent_review_only)", req.VerificationMode)
+		}
+	}
+
+	ws := session.ResolveSessionWorkspace(sess)
+	if ws == "" {
+		return nil, fmt.Errorf("audit %s has no workspace_path", auditID)
+	}
+	normWS, err := config.NormalizeWorkspacePath(ws)
+	if err != nil {
+		return nil, err
+	}
+	normAffected, err := normalizeTaskAffectedFiles(req.AffectedFiles, normWS)
+	if err != nil {
+		return nil, err
+	}
+	verifyCmdIDs := normalizeCommandIDList(req.VerifyCommandIDs)
+	deps := normalizeCommandIDList(req.DependsOnTaskIDs)
+
+	sb, trustedCmds, warnings, err := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg)
+	if err != nil {
+		return nil, err
+	}
+	if len(verifyCmdIDs) > 0 {
+		for _, cid := range verifyCmdIDs {
+			cmd, ok := trustedCmds[cid]
+			if !ok || len(cmd.Cmd) == 0 {
+				return nil, fmt.Errorf("verify_command_id %q is not registered in trusted workspace commands", cid)
+			}
+		}
+	}
+
+	snap, snapErr := captureWorkspaceSnapshot(sb, normAffected)
+	var baselineSnapSHA string
+	if snapErr == nil {
+		baselineSnapSHA = snap.effectiveSHA
+	} else {
+		baselineSnapSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
+		warnings = appendUniqueWarnings(warnings, fmt.Sprintf("workspace snapshot capture fell back cleanly: %v", snapErr))
+	}
+
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	opKey := ""
+	idempFP := ""
+	if idempKey != "" {
+		opKey = "tasks:" + idempKey
+		idempFP = computeTasksRequestFingerprint(req)
+	}
+
+	var (
+		created  *types.ImprovementTask
+		replayed bool
+	)
+
+	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if opKey != "" {
+			if prev, exists := st.AppliedOpIDs[opKey]; exists {
+				if prev.RequestFingerprint != idempFP {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, idempKey)
+				}
+				idx := findTaskIdxByID(st.Tasks, prev.ResourceID)
+				if idx < 0 {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, idempKey)
+				}
+				cp := cloneImprovementTask(st.Tasks[idx])
+				created = &cp
+				replayed = true
+				return nil
+			}
+		}
+
+		now := time.Now().UTC()
+		ensureCollabInitializedWithSession(st, sess, now)
+
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+		}
+
+		decID := strings.TrimSpace(req.DecisionID)
+		if decID != "" {
+			foundDec := false
+			for _, dec := range st.Decisions {
+				if dec.ID == decID {
+					foundDec = true
+					break
+				}
+			}
+			if !foundDec {
+				return fmt.Errorf("decision_id %q not found in audit %s", decID, auditID)
+			}
+		}
+
+		resolvedFindingIDs, ferr := resolveAndValidateFindingIDs(req.FindingIDs, st.Enrichments)
+		if ferr != nil {
+			return ferr
+		}
+
+		taskID := collab.NewTaskID()
+		for findTaskIdxByID(st.Tasks, taskID) >= 0 {
+			taskID = collab.NewTaskID()
+		}
+
+		candidate := types.ImprovementTask{
+			ID:                  taskID,
+			AuditID:             auditID,
+			Revision:            1,
+			Title:               title,
+			Description:         strings.TrimSpace(req.Description),
+			DecisionID:          decID,
+			FindingIDs:          resolvedFindingIDs,
+			DependsOnTaskIDs:    deps,
+			AffectedFiles:       slices.Clone(normAffected),
+			VerificationMode:    mode,
+			VerifyCommandIDs:    slices.Clone(verifyCmdIDs),
+			BaselineSnapshotSHA: baselineSnapSHA,
+			Status:              types.TaskOpen,
+			History: []types.TaskTransition{
+				{
+					ToStatus:     types.TaskOpen,
+					TaskRevision: 1,
+					Actor:        "primary",
+					Reason:       "improvement task created",
+					SnapshotSHA:  baselineSnapSHA,
+					RecordedAt:   now,
+				},
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+
+		if err := collab.ValidateTaskDAG(st.Tasks, candidate); err != nil {
+			return err
+		}
+
+		nextCollabState := st.CollaborationState
+		switch st.CollaborationState {
+		case types.CollabImprovementPending, types.CollabImplementationRunning, types.CollabReReviewPending:
+			// Preserve active implementation lifecycle state cleanly.
+		default:
+			if err := validateCollabTransitionPath(st.CollaborationState, types.CollabImprovementPending); err != nil {
+				return err
+			}
+			nextCollabState = types.CollabImprovementPending
+		}
+
+		st.Tasks = append(st.Tasks, candidate)
+		st.CollaborationState = nextCollabState
+		st.UnresolvedReason = ""
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         candidate.ID,
+				Status:             "applied",
+				RecordedAt:         now,
+			}
+		}
+
+		cp := cloneImprovementTask(candidate)
+		created = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var listOut []types.ImprovementTask
+	if detailMode == "full" && updatedCS != nil {
+		listOut = updatedCS.Tasks
+	}
+	return buildTasksResponse(auditID, updatedCS, created, listOut, detailMode, replayed, warnings), nil
+}
+
+func (tc *tasksCoordinator) updateTask(
+	ctx context.Context,
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode string,
+) (*transport.TasksResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		return nil, errors.New("task_id is required for action=update")
+	}
+	if req.ExpectedRevision == 0 {
+		return nil, errors.New("expected_revision (> 0) is required for optimistic CAS task update")
+	}
+	targetStatus := types.ImprovementTaskStatus(strings.ToUpper(strings.TrimSpace(string(req.Status))))
+	if !targetStatus.IsValid() {
+		return nil, fmt.Errorf("invalid task status %q", req.Status)
+	}
+	if !collab.IsCallerAllowedTaskStatus(targetStatus) {
+		return nil, fmt.Errorf("%w: %s", collab.ErrCallerCannotVerifyTask, targetStatus)
+	}
+
+	// Capture live implementation snapshot before taking collab.lock when needed.
+	var liveSnap *workspaceSnapshot
+	if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
+		ws := session.ResolveSessionWorkspace(sess)
+		if ws != "" {
+			if normWS, nerr := config.NormalizeWorkspacePath(ws); nerr == nil {
+				if sb, _, _, serr := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg); serr == nil {
+					if snap, cerr := captureWorkspaceSnapshot(sb, nil); cerr == nil {
+						liveSnap = &snap
+					}
+				}
+			}
+		}
+	}
+
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	opKey := ""
+	idempFP := ""
+	if idempKey != "" {
+		opKey = "tasks:" + idempKey
+		idempFP = computeTasksRequestFingerprint(req)
+	}
+
+	var (
+		updatedTask *types.ImprovementTask
+		replayed    bool
+	)
+
+	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if opKey != "" {
+			if prev, exists := st.AppliedOpIDs[opKey]; exists {
+				if prev.RequestFingerprint != idempFP {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, idempKey)
+				}
+				idx := findTaskIdxByID(st.Tasks, prev.ResourceID)
+				if idx < 0 {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, idempKey)
+				}
+				cp := cloneImprovementTask(st.Tasks[idx])
+				updatedTask = &cp
+				replayed = true
+				return nil
+			}
+		}
+
+		now := time.Now().UTC()
+		ensureCollabInitializedWithSession(st, sess, now)
+
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+		}
+
+		idx := findTaskIdxByID(st.Tasks, taskID)
+		if idx < 0 {
+			return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		t := &st.Tasks[idx]
+		if t.Revision != req.ExpectedRevision {
+			return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
+		}
+		if !isLegalCallerTaskTransition(t.Status, targetStatus) {
+			return fmt.Errorf("illegal task status transition from %s to %s", t.Status, targetStatus)
+		}
+
+		prevStatus := t.Status
+		snapSHA := ""
+		if liveSnap != nil {
+			snapSHA = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, liveSnap.fullSnapshotSHA, liveSnap.fullFileHashes)
+			if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
+				t.ImplementedSnapshotSHA = snapSHA
+				t.ImplementedFileHashes = extractTrackedFileHashes(t.AffectedFiles, liveSnap.fullFileHashes)
+				t.DriftDetected = false
+				t.DriftReason = ""
+			}
+		}
+		if strings.TrimSpace(req.ReReviewAuditID) != "" {
+			t.ReReviewAuditID = strings.TrimSpace(req.ReReviewAuditID)
+		}
+		if req.ReReviewRound > 0 {
+			t.ReReviewRound = req.ReReviewRound
+		}
+
+		t.Status = targetStatus
+		t.Revision++
+		t.UpdatedAt = now
+		reason := strings.TrimSpace(req.Reason)
+		if reason == "" {
+			reason = fmt.Sprintf("caller updated task status to %s", targetStatus)
+		}
+		t.History = append(t.History, types.TaskTransition{
+			FromStatus:   prevStatus,
+			ToStatus:     targetStatus,
+			TaskRevision: t.Revision,
+			Actor:        "primary",
+			Reason:       reason,
+			SnapshotSHA:  snapSHA,
+			RecordedAt:   now,
+		})
+
+		nextCollabState := st.CollaborationState
+		switch targetStatus {
+		case types.TaskInProgress, types.TaskImplemented:
+			if err := validateCollabTransitionPath(st.CollaborationState, types.CollabImplementationRunning); err == nil {
+				nextCollabState = types.CollabImplementationRunning
+			}
+		case types.TaskReReviewPending:
+			if err := validateCollabTransitionPath(st.CollaborationState, types.CollabReReviewPending); err == nil {
+				nextCollabState = types.CollabReReviewPending
+			}
+		case types.TaskDeferred:
+			if countOpenTasks(st.Tasks) == 0 {
+				if err := validateCollabTransitionPath(st.CollaborationState, types.CollabUnresolved); err == nil {
+					nextCollabState = types.CollabUnresolved
+					st.UnresolvedReason = fmt.Sprintf("task %s deferred: %s", t.ID, reason)
+				}
+			}
+		}
+		st.CollaborationState = nextCollabState
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         t.ID,
+				Status:             "applied",
+				RecordedAt:         now,
+			}
+		}
+
+		cp := cloneImprovementTask(*t)
+		updatedTask = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, nil), nil
+}
+
+func (tc *tasksCoordinator) acquireInFlight(scopeKey string) (*tasksInFlight, bool) {
+	if scopeKey == "" {
+		return nil, true
+	}
+	tc.mu.Lock()
+	if cur, exists := tc.inFlight[scopeKey]; exists {
+		tc.mu.Unlock()
+		return cur, false
+	}
+	entry := &tasksInFlight{done: make(chan struct{})}
+	if tc.inFlight == nil {
+		tc.inFlight = map[string]*tasksInFlight{}
+	}
+	tc.inFlight[scopeKey] = entry
+	tc.mu.Unlock()
+	return entry, true
+}
+
+func (tc *tasksCoordinator) releaseInFlight(scopeKey string, entry *tasksInFlight, resp *transport.TasksResponse, err error) {
+	if scopeKey == "" || entry == nil {
+		return
+	}
+	entry.resp = resp
+	entry.err = err
+	tc.mu.Lock()
+	if tc.inFlight[scopeKey] == entry {
+		delete(tc.inFlight, scopeKey)
+	}
+	tc.mu.Unlock()
+	close(entry.done)
+}
+
+func (tc *tasksCoordinator) verifyTask(
+	ctx context.Context,
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode string,
+) (*transport.TasksResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		return nil, errors.New("task_id is required for action=verify")
+	}
+
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	opKey := ""
+	idempFP := ""
+	if idempKey != "" {
+		opKey = "tasks:" + idempKey
+		idempFP = computeTasksRequestFingerprint(req)
+		inFlightKey := auditID + "\x00" + opKey
+
+		entry, owner := tc.acquireInFlight(inFlightKey)
+		if !owner {
+			select {
+			case <-entry.done:
+				if entry.err != nil {
+					return nil, entry.err
+				}
+				if entry.resp != nil {
+					cp := *entry.resp
+					cp.Replayed = true
+					return &cp, nil
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		var outResp *transport.TasksResponse
+		var outErr error
+		defer func() {
+			tc.releaseInFlight(inFlightKey, entry, outResp, outErr)
+		}()
+
+		resp, rerr := tc.verifyTaskInner(ctx, auditID, sess, req, detailMode, opKey, idempFP)
+		outResp = resp
+		outErr = rerr
+		return resp, rerr
+	}
+
+	return tc.verifyTaskInner(ctx, auditID, sess, req, detailMode, "", "")
+}
+
+func (tc *tasksCoordinator) verifyTaskInner(
+	ctx context.Context,
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode string,
+	opKey string,
+	idempFP string,
+) (*transport.TasksResponse, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+
+	preCS, err := tc.loadAndLazyIngest(auditID, sess)
+	if err != nil {
+		return nil, err
+	}
+
+	if opKey != "" {
+		if prev, exists := preCS.AppliedOpIDs[opKey]; exists {
+			if prev.RequestFingerprint != idempFP {
+				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, strings.TrimSpace(req.IdempotencyKey))
+			}
+			idx := findTaskIdxByID(preCS.Tasks, prev.ResourceID)
+			if idx < 0 {
+				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, strings.TrimSpace(req.IdempotencyKey))
+			}
+			cp := cloneImprovementTask(preCS.Tasks[idx])
+			return buildTasksResponse(auditID, preCS, &cp, nil, detailMode, true, nil), nil
+		}
+	}
+
+	if preCS.ActiveAttempt != nil {
+		return nil, fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, preCS.ActiveAttempt.AttemptID, preCS.ActiveAttempt.Kind)
+	}
+
+	idx := findTaskIdxByID(preCS.Tasks, taskID)
+	if idx < 0 {
+		return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+	}
+	targetTask := preCS.Tasks[idx]
+	if req.ExpectedRevision > 0 && targetTask.Revision != req.ExpectedRevision {
+		return nil, fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, targetTask.ID, targetTask.Revision, req.ExpectedRevision)
+	}
+	if targetTask.Status != types.TaskImplemented && targetTask.Status != types.TaskReReviewPending {
+		return nil, fmt.Errorf("task %s must be in IMPLEMENTED or RE_REVIEW_PENDING state before server verification (current=%s)", targetTask.ID, targetTask.Status)
+	}
+	for _, depID := range targetTask.DependsOnTaskIDs {
+		dIdx := findTaskIdxByID(preCS.Tasks, depID)
+		if dIdx < 0 {
+			return nil, fmt.Errorf("task %s depends on missing task %q", targetTask.ID, depID)
+		}
+		if preCS.Tasks[dIdx].Status != types.TaskVerified {
+			return nil, fmt.Errorf("task %s dependency %q is not yet VERIFIED (status=%s)", targetTask.ID, depID, preCS.Tasks[dIdx].Status)
+		}
+	}
+
+	preState := preCS.CollaborationState
+	if err := validateCollabTransitionPath(preState, types.CollabReReviewPending); err != nil {
+		return nil, err
+	}
+
+	ws := session.ResolveSessionWorkspace(sess)
+	if ws == "" {
+		return nil, fmt.Errorf("audit %s has no workspace_path for task verification", auditID)
+	}
+	normWS, err := config.NormalizeWorkspacePath(ws)
+	if err != nil {
+		return nil, err
+	}
+	sb, trustedCmds, warnings, err := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// Capture live snapshot S_verify BEFORE claiming attempt or running proofs.
+	liveSnap, err := captureWorkspaceSnapshot(sb, targetTask.AffectedFiles)
+	if err != nil {
+		return nil, fmt.Errorf("capture live workspace snapshot: %w", err)
+	}
+
+	now := time.Now().UTC()
+	var proofs []types.TaskVerificationProof
+	var newEvidence []types.EvidenceReference
+
+	// PROOF 1: snapshot_delta — live workspace snapshot MUST differ from BaselineSnapshotSHA.
+	if strings.TrimSpace(targetTask.BaselineSnapshotSHA) == "" || liveSnap.effectiveSHA == strings.TrimSpace(targetTask.BaselineSnapshotSHA) {
+		return nil, fmt.Errorf("%w: task %s snapshot %s is unchanged from baseline %s", collab.ErrSnapshotUnchanged, targetTask.ID, liveSnap.effectiveSHA, targetTask.BaselineSnapshotSHA)
+	}
+	proofs = append(proofs, types.TaskVerificationProof{
+		Kind:           "snapshot_delta",
+		SnapshotSHA:    liveSnap.effectiveSHA,
+		TaskRevision:   targetTask.Revision,
+		ServerObserved: true,
+		Summary:        fmt.Sprintf("live snapshot %s differs from baseline %s", truncateHex(liveSnap.effectiveSHA), truncateHex(targetTask.BaselineSnapshotSHA)),
+		RecordedAt:     now,
+	})
+
+	// Determine files that Proof 2 & Proof 4 must preserve byte-for-byte.
+	trackedVerifyHashes := extractTrackedFileHashes(targetTask.AffectedFiles, liveSnap.fullFileHashes)
+	expectedMatHashes := trackedVerifyHashes
+	if len(expectedMatHashes) == 0 {
+		expectedMatHashes = liveSnap.fullFileHashes
+	}
+
+	// PROOF 2: materialized_command (for TaskVerifyServerCommandAndReview).
+	mode := targetTask.VerificationMode
+	if strings.TrimSpace(string(mode)) == "" {
+		mode = types.TaskVerifyServerCommandAndReview
+	}
+	if mode == types.TaskVerifyServerCommandAndReview {
+		cmdIDs := mergeCommandIDs(targetTask.VerifyCommandIDs, req.VerifyCommandIDs)
+		if len(cmdIDs) == 0 {
+			return nil, fmt.Errorf("task %s uses verification_mode=%s and requires at least one trusted verify_command_id", targetTask.ID, mode)
+		}
+		for _, cid := range cmdIDs {
+			cmd, ok := trustedCmds[cid]
+			if !ok || len(cmd.Cmd) == 0 {
+				return nil, fmt.Errorf("verify_command_id %q is not in trusted workspace commands", cid)
+			}
+		}
+
+		mat, merr := collab.MaterializeSnapshotDir(normWS, nil, expectedMatHashes)
+		if merr != nil {
+			return nil, merr
+		}
+		defer mat.Cleanup()
+
+		matSB, serr := sandbox.New(mat.Dir, trustedCmds, config.ResolveProjectDenyGlobs(tc.cfg, normWS))
+		if serr != nil {
+			return nil, fmt.Errorf("build materialized verification sandbox: %w", serr)
+		}
+
+		for _, cid := range cmdIDs {
+			execRes, rerr := matSB.RunVerifyCommand(ctx, cid)
+			if rerr != nil {
+				return nil, fmt.Errorf("run materialized verify command %q: %w", cid, rerr)
+			}
+			if execRes.Status != "executed" || execRes.ExitCode != 0 {
+				return nil, fmt.Errorf("materialized verify command %q failed (status=%s, exit_code=%d): %s", cid, execRes.Status, execRes.ExitCode, strings.TrimSpace(execRes.Reason))
+			}
+
+			exitCode := execRes.ExitCode
+			outDigest := types.SHA256Hex([]byte(execRes.Output))
+			ev := types.EvidenceReference{
+				ID:             collab.NewEvidenceID(),
+				Kind:           types.EvidenceVerifyCommand,
+				FindingIDs:     slices.Clone(targetTask.FindingIDs),
+				SnapshotSHA:    mat.SnapshotSHA,
+				CommandID:      cid,
+				Command:        slices.Clone(execRes.Command),
+				ExitCode:       &exitCode,
+				OutputDigest:   outDigest,
+				Summary:        fmt.Sprintf("materialized command %s passed (exit_code=0)", cid),
+				ServerObserved: true,
+				CreatedBy:      "internal-verifier",
+				CreatedAt:      now,
+			}
+			newEvidence = append(newEvidence, ev)
+			proofs = append(proofs, types.TaskVerificationProof{
+				Kind:           "materialized_command",
+				SnapshotSHA:    mat.SnapshotSHA,
+				TaskRevision:   targetTask.Revision,
+				EvidenceRefID:  ev.ID,
+				CommandID:      cid,
+				Command:        slices.Clone(execRes.Command),
+				ExitCode:       &exitCode,
+				OutputDigest:   outDigest,
+				ServerObserved: true,
+				Summary:        ev.Summary,
+				RecordedAt:     now,
+			})
+		}
+	}
+
+	// PROOF 3: independent_rereview (distinct effective model & snapshot binding to live workspace).
+	reReviewAuditID := strings.TrimSpace(req.ReReviewAuditID)
+	if reReviewAuditID == "" {
+		reReviewAuditID = strings.TrimSpace(targetTask.ReReviewAuditID)
+	}
+	if reReviewAuditID == "" {
+		return nil, errors.New("re_review_audit_id is required for server-side task verification")
+	}
+	rrSess, rerr := tc.store.Load(reReviewAuditID)
+	if rerr != nil {
+		return nil, fmt.Errorf("load re_review_audit_id %q: %w", reReviewAuditID, rerr)
+	}
+	rrRound := req.ReReviewRound
+	if rrRound <= 0 {
+		rrRound = targetTask.ReReviewRound
+	}
+	primaryAuthor := decisionAuthorForTask(preCS.Decisions, targetTask.DecisionID)
+	rrEvidence, rrProof, perr := verifyIndependentReReviewProof(
+		ctx,
+		sess,
+		rrSess,
+		rrRound,
+		normWS,
+		sb,
+		targetTask,
+		liveSnap,
+		primaryAuthor,
+		now,
+	)
+	if perr != nil {
+		return nil, perr
+	}
+	newEvidence = append(newEvidence, rrEvidence)
+	proofs = append(proofs, rrProof)
+
+	// Claim attempt for Proof 4 & atomic VERIFIED commit.
+	if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		ensureCollabInitializedWithSession(st, sess, time.Now().UTC())
+		return nil
+	}); uerr != nil {
+		return nil, uerr
+	}
+
+	_, attemptID, cerr := tc.collab.ClaimCollabAttempt(auditID, types.CollabAttemptTaskVerify, "", targetTask.ID, types.CollabReReviewPending)
+	if cerr != nil {
+		return nil, cerr
+	}
+
+	released := false
+	failMsg := "task verification aborted"
+	defer func() {
+		if released {
+			return
+		}
+		restoreState := preState
+		if restoreState == "" || !restoreState.IsValid() {
+			restoreState = types.CollabImplementationRunning
+		}
+		_, _ = tc.collab.ReleaseCollabAttempt(auditID, attemptID, "failed", failMsg, func(st *persistence.CollabState) error {
+			if st.CollaborationState == types.CollabReReviewPending {
+				st.CollaborationState = restoreState
+			}
+			return nil
+		})
+	}()
+
+	// PROOF 4: commit_live_recheck inside ReleaseCollabAttempt right before flipping Status -> VERIFIED.
+	var verifiedTask *types.ImprovementTask
+	finalCS, relErr := tc.collab.ReleaseCollabAttempt(auditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
+		commitNow := time.Now().UTC()
+		curIdx := findTaskIdxByID(st.Tasks, taskID)
+		if curIdx < 0 {
+			return fmt.Errorf("task %q disappeared before verification commit", taskID)
+		}
+		curTask := &st.Tasks[curIdx]
+		if curTask.Revision != targetTask.Revision {
+			return fmt.Errorf("%w: task %s revision changed from %d to %d during verification", collab.ErrTaskRevisionMismatch, curTask.ID, targetTask.Revision, curTask.Revision)
+		}
+
+		// Re-capture live workspace state under commit gate to defeat concurrent edits.
+		commitSnap, snapErr := captureWorkspaceSnapshot(sb, curTask.AffectedFiles)
+		if snapErr != nil {
+			return fmt.Errorf("commit live snapshot recheck failed: %w", snapErr)
+		}
+		if commitSnap.effectiveSHA != liveSnap.effectiveSHA || commitSnap.fullSnapshotSHA != liveSnap.fullSnapshotSHA || !fileHashMapsEqual(trackedVerifyHashes, extractTrackedFileHashes(curTask.AffectedFiles, commitSnap.fullFileHashes)) {
+			driftedAt := commitNow
+			curTask.Status = types.TaskRegressed
+			curTask.DriftDetected = true
+			curTask.DriftReason = "workspace modified between verification execution and commit recheck"
+			curTask.Revision++
+			curTask.UpdatedAt = driftedAt
+			curTask.History = append(curTask.History, types.TaskTransition{
+				FromStatus:   targetTask.Status,
+				ToStatus:     types.TaskRegressed,
+				TaskRevision: curTask.Revision,
+				Actor:        "server",
+				Reason:       curTask.DriftReason,
+				SnapshotSHA:  commitSnap.effectiveSHA,
+				RecordedAt:   driftedAt,
+			})
+			return fmt.Errorf("%w: %s", collab.ErrSnapshotMaterializationMismatch, curTask.DriftReason)
+		}
+
+		if len(newEvidence) > 0 {
+			seenEv := make(map[string]bool, len(st.Evidence))
+			for _, ev := range st.Evidence {
+				seenEv[ev.ID] = true
+			}
+			for _, ev := range newEvidence {
+				if !seenEv[ev.ID] {
+					st.Evidence = append(st.Evidence, ev)
+					seenEv[ev.ID] = true
+				}
+			}
+		}
+
+		prevStatus := curTask.Status
+		curTask.Revision++
+		curTask.Status = types.TaskVerified
+		curTask.DriftDetected = false
+		curTask.DriftReason = ""
+		curTask.ImplementedSnapshotSHA = commitSnap.effectiveSHA
+		curTask.ImplementedFileHashes = cloneStringMap(trackedVerifyHashes)
+		curTask.ReReviewAuditID = reReviewAuditID
+		curTask.ReReviewRound = rrProof.ReReviewRound
+		curTask.ReReviewEffectiveModel = rrProof.ReReviewEffectiveModel
+
+		commitProof := types.TaskVerificationProof{
+			Kind:           "commit_live_recheck",
+			SnapshotSHA:    commitSnap.effectiveSHA,
+			TaskRevision:   curTask.Revision,
+			ServerObserved: true,
+			Summary:        fmt.Sprintf("live commit snapshot %s matches verified snapshot verbatim", truncateHex(commitSnap.effectiveSHA)),
+			RecordedAt:     commitNow,
+		}
+		curTask.VerificationProofs = append(curTask.VerificationProofs, proofs...)
+		curTask.VerificationProofs = append(curTask.VerificationProofs, commitProof)
+		curTask.History = append(curTask.History, types.TaskTransition{
+			FromStatus:   prevStatus,
+			ToStatus:     types.TaskVerified,
+			TaskRevision: curTask.Revision,
+			Actor:        "server",
+			Reason:       fmt.Sprintf("server verified closure via 4 proofs (re-review=%s round=%d model=%s)", reReviewAuditID, rrProof.ReReviewRound, rrProof.ReReviewEffectiveModel),
+			SnapshotSHA:  commitSnap.effectiveSHA,
+			RecordedAt:   commitNow,
+		})
+		curTask.UpdatedAt = commitNow
+
+		nextCollabState := types.CollabImplementationRunning
+		if countOpenTasks(st.Tasks) == 0 {
+			openThreads := len(st.PendingDecisionThreadIDs)
+			for _, th := range st.Threads {
+				if th.Status == types.ThreadOpen || th.Status == types.ThreadStalled {
+					openThreads++
+				}
+			}
+			if openThreads == 0 {
+				nextCollabState = types.CollabVerified
+			} else {
+				nextCollabState = types.CollabDiscussionActive
+			}
+		}
+		if err := collab.ValidateTransition(st.CollaborationState, nextCollabState); err != nil {
+			return err
+		}
+		st.CollaborationState = nextCollabState
+		st.UnresolvedReason = ""
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         curTask.ID,
+				Round:              rrProof.ReReviewRound,
+				Status:             "applied",
+				RecordedAt:         commitNow,
+			}
+		}
+
+		cp := cloneImprovementTask(*curTask)
+		verifiedTask = &cp
+		return nil
+	})
+	released = true
+	if relErr != nil {
+		return nil, relErr
+	}
+
+	return buildTasksResponse(auditID, finalCS, verifiedTask, nil, detailMode, false, warnings), nil
+}
+
+type workspaceSnapshot struct {
+	fullSnapshotSHA string
+	effectiveSHA    string
+	fullFileHashes  map[string]string
+}
+
+func captureWorkspaceSnapshot(sb *sandbox.Sandbox, affectedFiles []string) (workspaceSnapshot, error) {
+	if sb == nil {
+		return workspaceSnapshot{}, errors.New("sandbox is not initialized")
+	}
+	root := sb.Root()
+	evalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return workspaceSnapshot{}, err
+	}
+
+	fullHashes := map[string]string{}
+	const maxFiles = 5000
+	walkErr := filepath.WalkDir(evalRoot, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if p == evalRoot {
+			return nil
+		}
+		rel, rerr := filepath.Rel(evalRoot, p)
+		if rerr != nil {
+			return rerr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") || d.Name() == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if sb.IsSensitivePath(relSlash) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		linfo, lerr := os.Lstat(p)
+		if lerr != nil {
+			return lerr
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !linfo.Mode().IsRegular() {
+			return nil
+		}
+		if len(fullHashes) >= maxFiles {
+			return fmt.Errorf("workspace exceeds %d files for task snapshot hashing", maxFiles)
+		}
+		h, herr := sb.HashWorkspaceFile(relSlash)
+		if herr != nil {
+			return herr
+		}
+		fullHashes[relSlash] = h
+		return nil
+	})
+	if walkErr != nil {
+		return workspaceSnapshot{}, walkErr
+	}
+
+	fullSHA := computeMapSnapshotSHA(fullHashes)
+	effSHA := computeEffectiveTaskSnapshotSHA(affectedFiles, fullSHA, fullHashes)
+	return workspaceSnapshot{
+		fullSnapshotSHA: fullSHA,
+		effectiveSHA:    effSHA,
+		fullFileHashes:  fullHashes,
+	}, nil
+}
+
+func computeMapSnapshotSHA(hashes map[string]string) string {
+	paths := make([]string, 0, len(hashes))
+	for p := range hashes {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	comp := sha256.New()
+	for _, p := range paths {
+		_, _ = comp.Write([]byte(p))
+		_, _ = comp.Write([]byte(":"))
+		_, _ = comp.Write([]byte(hashes[p]))
+		_, _ = comp.Write([]byte("\n"))
+	}
+	return hex.EncodeToString(comp.Sum(nil))
+}
+
+func computeEffectiveTaskSnapshotSHA(affectedFiles []string, fullSnapshotSHA string, fullFileHashes map[string]string) string {
+	if len(affectedFiles) == 0 {
+		return fullSnapshotSHA
+	}
+	sorted := slices.Clone(affectedFiles)
+	sort.Strings(sorted)
+	comp := sha256.New()
+	for _, f := range sorted {
+		h, ok := fullFileHashes[f]
+		if !ok || strings.TrimSpace(h) == "" {
+			h = "<missing>"
+		}
+		_, _ = comp.Write([]byte(f))
+		_, _ = comp.Write([]byte(":"))
+		_, _ = comp.Write([]byte(h))
+		_, _ = comp.Write([]byte("\n"))
+	}
+	return hex.EncodeToString(comp.Sum(nil))
+}
+
+func extractTrackedFileHashes(affectedFiles []string, fullFileHashes map[string]string) map[string]string {
+	if len(affectedFiles) == 0 {
+		return cloneStringMap(fullFileHashes)
+	}
+	out := make(map[string]string, len(affectedFiles))
+	for _, f := range affectedFiles {
+		if h, ok := fullFileHashes[f]; ok && strings.TrimSpace(h) != "" {
+			out[f] = h
+		}
+	}
+	return out
+}
+
+func normalizeTaskAffectedFiles(raw []string, normWS string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		if normWS != "" {
+			if _, rel, _, err := pathutil.ResolveWorkspacePath(trimmed, normWS, true); err == nil {
+				rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
+				if rel != "" && rel != "." && !seen[rel] {
+					seen[rel] = true
+					out = append(out, rel)
+				}
+				continue
+			}
+		}
+		slashed := strings.ReplaceAll(trimmed, "\\", "/")
+		if strings.HasPrefix(slashed, "/") || (len(slashed) >= 2 && slashed[1] == ':') {
+			return nil, fmt.Errorf("affected_files path %q must be workspace-relative", entry)
+		}
+		cleaned := strings.TrimPrefix(path.Clean(slashed), "./")
+		if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			return nil, fmt.Errorf("affected_files path %q escapes workspace", entry)
+		}
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			out = append(out, cleaned)
+		}
+	}
+	return out, nil
+}
+
+func normalizeCommandIDList(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func mergeCommandIDs(primary, extra []string) []string {
+	merged := append([]string{}, primary...)
+	merged = append(merged, extra...)
+	return normalizeCommandIDList(merged)
+}
+
+func decisionAuthorForTask(decisions []types.DecisionRecord, decisionID string) string {
+	if strings.TrimSpace(decisionID) == "" {
+		return ""
+	}
+	for _, dec := range decisions {
+		if dec.ID == decisionID {
+			a := strings.TrimSpace(dec.Author)
+			switch strings.ToLower(a) {
+			case "", "primary", "caller", "human", "user", "system":
+				return ""
+			default:
+				return a
+			}
+		}
+	}
+	return ""
+}
+
+func verifyIndependentReReviewProof(
+	ctx context.Context,
+	origSess *persistence.Session,
+	rrSess *persistence.Session,
+	requestedRound int,
+	normWS string,
+	sb *sandbox.Sandbox,
+	task types.ImprovementTask,
+	liveSnap workspaceSnapshot,
+	primaryAuthorModel string,
+	now time.Time,
+) (types.EvidenceReference, types.TaskVerificationProof, error) {
+	if rrSess == nil {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, errors.New("re-review session is nil")
+	}
+
+	rrWS := session.ResolveSessionWorkspace(rrSess)
+	if rrWS == "" {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s has empty workspace", rrSess.AuditID)
+	}
+	normRRWS, err := config.NormalizeWorkspacePath(rrWS)
+	if err != nil {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("normalize re-review workspace: %w", err)
+	}
+	if normRRWS != normWS {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s workspace %q does not match task workspace %q", rrSess.AuditID, normRRWS, normWS)
+	}
+	if rrSess.Status != types.JobCompleted {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s is not completed (status=%s)", rrSess.AuditID, rrSess.Status)
+	}
+
+	rrRound := requestedRound
+	if rrRound <= 0 {
+		rrRound = rrSess.TotalRounds
+	}
+	if rrRound <= 0 {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s has no completed rounds", rrSess.AuditID)
+	}
+
+	var roundEntry *persistence.RoundHistoryEntry
+	for i := range rrSess.History {
+		if rrSess.History[i].RoundNumber == rrRound {
+			roundEntry = &rrSess.History[i]
+			break
+		}
+	}
+	if roundEntry == nil && len(rrSess.History) > 0 {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s has no round %d in history", rrSess.AuditID, rrRound)
+	}
+	if roundEntry != nil && roundEntry.TriageOnly {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review round %d in audit %s was triage_only and cannot verify closure", rrRound, rrSess.AuditID)
+	}
+
+	roundVerdict := rrSess.LatestVerdict
+	if roundEntry != nil {
+		roundVerdict = roundEntry.Verdict
+	}
+	if roundVerdict != types.VerdictPass {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("re-review audit %s round %d verdict is %q (expected PASS)", rrSess.AuditID, rrRound, roundVerdict)
+	}
+
+	// Collect participating reviewers for independence & evaluated-hash verification.
+	var contributingAliases []string
+	if roundEntry != nil && roundEntry.Report != nil && len(roundEntry.Report.PerModelResults) > 0 {
+		for _, alias := range rrSess.ReviewerOrder {
+			if roundEntry.Report.PerModelResults[alias] != nil {
+				contributingAliases = append(contributingAliases, alias)
+			}
+		}
+		for alias, mr := range roundEntry.Report.PerModelResults {
+			if mr != nil && !slices.Contains(contributingAliases, alias) {
+				contributingAliases = append(contributingAliases, alias)
+			}
+		}
+	} else {
+		contributingAliases = append(contributingAliases, rrSess.ReviewerOrder...)
+		for alias := range rrSess.Reviewers {
+			if !slices.Contains(contributingAliases, alias) {
+				contributingAliases = append(contributingAliases, alias)
+			}
+		}
+	}
+
+	hostFamilyA := strings.TrimSpace(rrSess.HostFamily)
+	if hostFamilyA == "" {
+		hostFamilyA = strings.TrimSpace(rrSess.Request.CallerFamily)
+	}
+	hostFamilyB := ""
+	if origSess != nil {
+		hostFamilyB = strings.TrimSpace(origSess.HostFamily)
+		if hostFamilyB == "" {
+			hostFamilyB = strings.TrimSpace(origSess.Request.CallerFamily)
+		}
+	}
+
+	evaluatedSHA256 := map[string]string{}
+	var effectiveModels []string
+	for _, alias := range contributingAliases {
+		rs := rrSess.Reviewers[alias]
+		var revFam, revProv, revModel string
+		if rs != nil {
+			revFam = strings.TrimSpace(rs.Model.Family)
+			revProv = strings.TrimSpace(rs.Model.Provider)
+			revModel = strings.TrimSpace(rs.Model.Model)
+			for rel, h := range rs.EvaluatedCitedHashes {
+				if strings.TrimSpace(h) != "" {
+					evaluatedSHA256[rel] = strings.ToLower(strings.TrimSpace(h))
+				}
+			}
+			for rel, h := range rs.EvaluatedArtifactHashes {
+				if strings.TrimSpace(h) != "" {
+					evaluatedSHA256[rel] = strings.ToLower(strings.TrimSpace(h))
+				}
+			}
+			for _, vc := range rs.VerifiedStage1Citations {
+				if strings.TrimSpace(vc.Path) != "" && strings.TrimSpace(vc.ContentSHA256) != "" {
+					evaluatedSHA256[vc.Path] = strings.ToLower(strings.TrimSpace(vc.ContentSHA256))
+				}
+			}
+		}
+		if revModel == "" {
+			revModel = strings.TrimSpace(alias)
+		}
+		if !collab.DistinctEffectiveModel(hostFamilyA, primaryAuthorModel, revFam, revProv, revModel) {
+			return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("%w: reviewer %q model %q (family=%q provider=%q) conflicts with host family %q / primary %q",
+				collab.ErrNotIndependentReviewer, alias, revModel, revFam, revProv, hostFamilyA, primaryAuthorModel)
+		}
+		if hostFamilyB != "" && hostFamilyB != hostFamilyA &&
+			!collab.DistinctEffectiveModel(hostFamilyB, primaryAuthorModel, revFam, revProv, revModel) {
+			return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("%w: reviewer %q model %q conflicts with audit host family %q",
+				collab.ErrNotIndependentReviewer, alias, revModel, hostFamilyB)
+		}
+		effectiveModels = append(effectiveModels, revModel)
+	}
+	if len(effectiveModels) == 0 {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("%w: re-review audit %s has zero participating reviewers", collab.ErrNotIndependentReviewer, rrSess.AuditID)
+	}
+
+	// Verify snapshot binding of rrSess against current live snapshot S_verify.
+	if err := verifyReReviewSnapshotBinding(ctx, sb, rrSess, task, liveSnap, evaluatedSHA256); err != nil {
+		return types.EvidenceReference{}, types.TaskVerificationProof{}, err
+	}
+
+	primaryRevModel := strings.Join(effectiveModels, ",")
+	ev := types.EvidenceReference{
+		ID:             collab.NewEvidenceID(),
+		Kind:           types.EvidenceReviewRound,
+		FindingIDs:     slices.Clone(task.FindingIDs),
+		SnapshotSHA:    liveSnap.effectiveSHA,
+		Summary:        fmt.Sprintf("independent re-review audit=%s round=%d verdict=PASS model=%s", rrSess.AuditID, rrRound, primaryRevModel),
+		ServerObserved: true,
+		CreatedBy:      "internal-verifier",
+		CreatedAt:      now,
+	}
+	proof := types.TaskVerificationProof{
+		Kind:                   "independent_rereview",
+		SnapshotSHA:            liveSnap.effectiveSHA,
+		TaskRevision:           task.Revision,
+		EvidenceRefID:          ev.ID,
+		ReReviewAuditID:        rrSess.AuditID,
+		ReReviewRound:          rrRound,
+		ReReviewVerdict:        roundVerdict,
+		ReReviewEffectiveModel: primaryRevModel,
+		ServerObserved:         true,
+		Summary:                ev.Summary,
+		RecordedAt:             now,
+	}
+	return ev, proof, nil
+}
+
+func verifyReReviewSnapshotBinding(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	rrSess *persistence.Session,
+	task types.ImprovementTask,
+	liveSnap workspaceSnapshot,
+	evaluatedSHA256 map[string]string,
+) error {
+	// 1. Any explicit SHA-256 evaluated hashes on rrSess must NOT disagree with live files.
+	for rel, evalHash := range evaluatedSHA256 {
+		if liveHash, ok := lookupNormalizedFileHash(liveSnap.fullFileHashes, rel); ok {
+			if !strings.EqualFold(liveHash, evalHash) {
+				return fmt.Errorf("%w: re-review evaluated outdated file %q (rereview=%s, live=%s)", collab.ErrSnapshotMaterializationMismatch, rel, truncateHex(evalHash), truncateHex(liveHash))
+			}
+		} else if len(task.AffectedFiles) > 0 && slices.Contains(task.AffectedFiles, normalizeRelSlash(rel)) {
+			return fmt.Errorf("%w: re-review evaluated missing affected file %q", collab.ErrSnapshotMaterializationMismatch, rel)
+		}
+	}
+
+	// 2. Positive binding on SHA-256 evaluated files (cited/artifact/stage1 hashes).
+	if len(evaluatedSHA256) > 0 {
+		if len(task.AffectedFiles) > 0 {
+			allAffectedBound := true
+			for _, f := range task.AffectedFiles {
+				liveHash, hasLive := liveSnap.fullFileHashes[f]
+				evalHash, hasEval := lookupNormalizedFileHash(evaluatedSHA256, f)
+				if !hasLive || !hasEval || !strings.EqualFold(liveHash, evalHash) {
+					allAffectedBound = false
+					break
+				}
+			}
+			if allAffectedBound {
+				return nil
+			}
+		} else {
+			// Without explicit AffectedFiles, require at least one evaluated file matching live workspace
+			// and zero mismatches checked in step (1).
+			for rel, evalHash := range evaluatedSHA256 {
+				if liveHash, ok := lookupNormalizedFileHash(liveSnap.fullFileHashes, rel); ok && strings.EqualFold(liveHash, evalHash) {
+					return nil
+				}
+			}
+		}
+	}
+
+	// 3. Git-backed binding (code_delivery PassBinding / VerifiedFileHashesTracked + live TrustedGitContext).
+	if sb != nil && (rrSess.VerifiedFileHashesTracked || (rrSess.PassBinding != nil && rrSess.PassBinding.FileHashesTracked)) {
+		gc := sb.CollectTrustedGitContext(ctx, rrSess.Request.DiffBase, rrSess.DeliveryMode)
+		if gc.Available {
+			expectedHead := strings.TrimSpace(rrSess.VerifiedHeadSHA)
+			if rrSess.PassBinding != nil && strings.TrimSpace(rrSess.PassBinding.HeadSHA) != "" {
+				expectedHead = strings.TrimSpace(rrSess.PassBinding.HeadSHA)
+			}
+			expectedTree := strings.TrimSpace(rrSess.VerifiedTreeSHA)
+			if rrSess.PassBinding != nil && strings.TrimSpace(rrSess.PassBinding.TreeSHA) != "" {
+				expectedTree = strings.TrimSpace(rrSess.PassBinding.TreeSHA)
+			}
+			expectedHashes := rrSess.VerifiedFileHashes
+			if rrSess.PassBinding != nil && len(rrSess.PassBinding.FileHashes) > 0 {
+				expectedHashes = rrSess.PassBinding.FileHashes
+			}
+
+			headMatches := expectedHead != "" && gc.HeadFullSHA == expectedHead
+			treeMatches := expectedTree == "" || gc.HeadTreeSHA == expectedTree
+			if headMatches && treeMatches {
+				if len(task.AffectedFiles) > 0 {
+					allGitBound := true
+					for _, f := range task.AffectedFiles {
+						expVal, hasExp := expectedHashes[f]
+						curOID, hasCur := gc.FileHashes[f]
+						isDirty := slices.Contains(gc.DirtyFiles, f)
+						if isDirty {
+							if !hasExp || !hasCur || expVal != curOID {
+								return fmt.Errorf("%w: affected file %q has uncommitted changes diverging from re-review audit %s", collab.ErrSnapshotMaterializationMismatch, f, rrSess.AuditID)
+							}
+							if curSHA, ok := gc.FileContentSHAs[f]; ok {
+								if liveHash, hasLive := liveSnap.fullFileHashes[f]; !hasLive || !strings.EqualFold(curSHA, liveHash) {
+									return fmt.Errorf("%w: affected file %q live content diverged from re-review snapshot", collab.ErrSnapshotMaterializationMismatch, f)
+								}
+							}
+							continue
+						}
+						if hasExp && hasCur && expVal != curOID {
+							return fmt.Errorf("%w: affected file %q diverged from re-review audit %s", collab.ErrSnapshotMaterializationMismatch, f, rrSess.AuditID)
+						}
+						if !hasExp {
+							allGitBound = false
+						}
+					}
+					if allGitBound {
+						return nil
+					}
+				} else if len(gc.DirtyFiles) == 0 && fileHashMapsEqual(expectedHashes, gc.FileHashes) {
+					return nil
+				}
+			}
+		}
+	}
+
+	return fmt.Errorf("%w: re-review audit %s is not cryptographically bound to current live workspace snapshot %s", collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, truncateHex(liveSnap.effectiveSHA))
+}
+
+func normalizeRelSlash(raw string) string {
+	slashed := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	cleaned := strings.TrimPrefix(path.Clean(slashed), "./")
+	return cleaned
+}
+
+func lookupNormalizedFileHash(hashes map[string]string, filePath string) (string, bool) {
+	if len(hashes) == 0 {
+		return "", false
+	}
+	if v, ok := hashes[filePath]; ok {
+		return v, true
+	}
+	norm := normalizeRelSlash(filePath)
+	if v, ok := hashes[norm]; ok {
+		return v, true
+	}
+	for k, v := range hashes {
+		if normalizeRelSlash(k) == norm {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func findTaskIdxByID(tasks []types.ImprovementTask, taskID string) int {
+	for i := range tasks {
+		if tasks[i].ID == taskID {
+			return i
+		}
+	}
+	return -1
+}
+
+func isLegalCallerTaskTransition(from, to types.ImprovementTaskStatus) bool {
+	if from == to {
+		return from != types.TaskVerified && from != types.TaskRegressed
+	}
+	switch from {
+	case types.TaskOpen:
+		return to == types.TaskInProgress || to == types.TaskImplemented || to == types.TaskDeferred
+	case types.TaskInProgress:
+		return to == types.TaskImplemented || to == types.TaskReReviewPending || to == types.TaskDeferred || to == types.TaskOpen
+	case types.TaskImplemented:
+		return to == types.TaskInProgress || to == types.TaskReReviewPending || to == types.TaskDeferred
+	case types.TaskReReviewPending:
+		return to == types.TaskInProgress || to == types.TaskImplemented || to == types.TaskDeferred
+	case types.TaskRegressed:
+		return to == types.TaskOpen || to == types.TaskInProgress || to == types.TaskImplemented || to == types.TaskDeferred
+	case types.TaskDeferred:
+		return to == types.TaskOpen || to == types.TaskInProgress
+	default:
+		return false
+	}
+}
+
+func cloneImprovementTask(in types.ImprovementTask) types.ImprovementTask {
+	cp := in
+	cp.FindingIDs = slices.Clone(in.FindingIDs)
+	cp.DependsOnTaskIDs = slices.Clone(in.DependsOnTaskIDs)
+	cp.AffectedFiles = slices.Clone(in.AffectedFiles)
+	cp.VerifyCommandIDs = slices.Clone(in.VerifyCommandIDs)
+	cp.ImplementedFileHashes = cloneStringMap(in.ImplementedFileHashes)
+	if in.VerificationProofs != nil {
+		cp.VerificationProofs = make([]types.TaskVerificationProof, len(in.VerificationProofs))
+		for i, p := range in.VerificationProofs {
+			pc := p
+			pc.Command = slices.Clone(p.Command)
+			if p.ExitCode != nil {
+				code := *p.ExitCode
+				pc.ExitCode = &code
+			}
+			cp.VerificationProofs[i] = pc
+		}
+	}
+	cp.History = slices.Clone(in.History)
+	return cp
+}
+
+func cloneImprovementTasks(in []types.ImprovementTask) []types.ImprovementTask {
+	if in == nil {
+		return []types.ImprovementTask{}
+	}
+	out := make([]types.ImprovementTask, len(in))
+	for i, t := range in {
+		out[i] = cloneImprovementTask(t)
+	}
+	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func fileHashMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || !strings.EqualFold(strings.TrimSpace(va), strings.TrimSpace(vb)) {
+			return false
+		}
+	}
+	return true
+}
+
+func truncateHex(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+func buildTasksResponse(
+	auditID string,
+	cs *persistence.CollabState,
+	task *types.ImprovementTask,
+	tasks []types.ImprovementTask,
+	detailMode string,
+	replayed bool,
+	warnings []string,
+) *transport.TasksResponse {
+	var state types.CollaborationState
+	if cs != nil {
+		state = cs.CollaborationState
+	}
+	var outTasks []types.ImprovementTask
+	if tasks != nil {
+		outTasks = cloneImprovementTasks(tasks)
+	}
+	if detailMode == "compact" && task != nil && len(outTasks) > 0 {
+		outTasks = nil
+	}
+	nextAction := ""
+	switch state {
+	case types.CollabImprovementPending, types.CollabImplementationRunning:
+		nextAction = "Implement changes, update task status to IMPLEMENTED, execute an independent re-review audit, and run verify_tasks(action=verify)."
+	case types.CollabReReviewPending:
+		nextAction = "Complete independent re-review audit and call verify_tasks(action=verify) to promote task to server-owned VERIFIED."
+	case types.CollabVerified:
+		nextAction = "All improvement tasks are server-verified cleanly."
+	case types.CollabUnresolved:
+		nextAction = "Resume deferred tasks or settle unresolved items before completion."
+	}
+	return &transport.TasksResponse{
+		AuditID:            auditID,
+		CollaborationState: state,
+		Task:               task,
+		Tasks:              outTasks,
+		Replayed:           replayed,
+		NextAction:         nextAction,
+		Warnings:           slices.Clone(warnings),
+	}
+}
+
+func computeTasksRequestFingerprint(req transport.TasksRequest) string {
+	canonical := transport.TasksRequest{
+		Action:           strings.ToLower(strings.TrimSpace(req.Action)),
+		AuditID:          strings.TrimSpace(req.AuditID),
+		TaskID:           strings.TrimSpace(req.TaskID),
+		ExpectedRevision: req.ExpectedRevision,
+		Title:            strings.TrimSpace(req.Title),
+		Description:      strings.TrimSpace(req.Description),
+		DecisionID:       strings.TrimSpace(req.DecisionID),
+		FindingIDs:       emptyToNil(req.FindingIDs),
+		DependsOnTaskIDs: emptyToNil(req.DependsOnTaskIDs),
+		AffectedFiles:    emptyToNil(req.AffectedFiles),
+		VerificationMode: types.TaskVerificationMode(strings.ToLower(strings.TrimSpace(string(req.VerificationMode)))),
+		VerifyCommandIDs: emptyToNil(req.VerifyCommandIDs),
+		Status:           types.ImprovementTaskStatus(strings.ToUpper(strings.TrimSpace(string(req.Status)))),
+		Reason:           strings.TrimSpace(req.Reason),
+		ReReviewAuditID:  strings.TrimSpace(req.ReReviewAuditID),
+		ReReviewRound:    req.ReReviewRound,
+		// Detail and IdempotencyKey excluded.
+	}
+	raw, _ := json.Marshal(canonical)
+	return types.SHA256Hex(raw)
+}

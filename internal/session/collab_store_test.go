@@ -1224,3 +1224,223 @@ func TestCollabStoreClaimAndReleaseAttemptOwnershipAndRace(t *testing.T) {
 		t.Fatalf("csRace.ActiveLockCount = %d, want 0", got)
 	}
 }
+
+func TestCollabStorePhases3To6DeepCloneIsolation(t *testing.T) {
+	cs := NewCollabStore(t.TempDir())
+	t0 := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+	cs.now = func() time.Time { return t0 }
+
+	exitCode := 0
+	var captured *persistence.CollabState
+	st1, err := cs.UpdateTx("aud_phases3_6_clone", func(st *persistence.CollabState) error {
+		captured = st
+		st.ActiveBaselineID = "base_001"
+		st.Baselines = []types.AnalysisBaseline{
+			{
+				ID:                      "base_001",
+				NormalizedWorkspacePath: "/repo/app",
+				AuditID:                 "aud_phases3_6_clone",
+				RequirementsSHA256:      types.SHA256Hex([]byte("req-v1")),
+				RequirementsSource:      "PLAN.md",
+				WorkspaceSnapshotSHA:    "snap_aaa",
+				BaselineDigest:          types.SHA256Hex([]byte("base-v1")),
+				Summary:                 "Pre-rationale functional baseline",
+				Items: []types.BaselineRequirementItem{
+					{
+						ID:                  "REQ-1",
+						Title:               "Atomic persistence",
+						Description:         "All writes are atomic",
+						Class:               types.ReqExplicit,
+						DerivationRationale: "From spec section 1",
+						AcceptanceCriteria:  []string{"AC-1", "AC-2"},
+					},
+				},
+				BusinessRules:        []string{"BR-1", "BR-2"},
+				UserJourneys:         []string{"UJ-1"},
+				EdgeCases:            []string{"EC-1"},
+				FailureScenarios:     []string{"FS-1"},
+				ProductOpportunities: []string{"PO-1"},
+				CreatedByModel:       "gpt-5.4",
+				CreatedByProvider:    "openai",
+				CreatedAt:            t0,
+			},
+		}
+		st.Decisions = []types.DecisionRecord{
+			{
+				ID:                   "dec_001",
+				AuditID:              "aud_phases3_6_clone",
+				ThreadID:             "thr_1",
+				FindingIDs:           []string{"fnd:r1:codex:F-001#1"},
+				ProposalIDs:          []string{"prop_1"},
+				Outcome:              types.DecisionPartialAccept,
+				Rationale:            "Adopt atomic create-if-absent",
+				AcceptedRisks:        []string{"risk-1"},
+				RejectedAlternatives: []string{"alt-1"},
+				SnapshotSHA:          "snap_aaa",
+				SupersedesDecisionID: "dec_000",
+				Author:               "primary",
+				RecordDigest:         types.SHA256Hex([]byte("dec-v1")),
+				CreatedAt:            t0,
+			},
+		}
+		st.Tasks = []types.ImprovementTask{
+			{
+				ID:                     "tsk_001",
+				AuditID:                "aud_phases3_6_clone",
+				Revision:               2,
+				Title:                  "Add standalone baseline store",
+				Description:            "Implement F-016",
+				DecisionID:             "dec_001",
+				FindingIDs:             []string{"fnd:r1:codex:F-001#1"},
+				DependsOnTaskIDs:       []string{"tsk_000"},
+				AffectedFiles:          []string{"internal/session/baseline_store.go"},
+				VerificationMode:       types.TaskVerifyServerCommandAndReview,
+				VerifyCommandIDs:       []string{"cmd_go_test"},
+				BaselineSnapshotSHA:    "snap_aaa",
+				ImplementedSnapshotSHA: "snap_bbb",
+				ImplementedFileHashes: map[string]string{
+					"internal/session/baseline_store.go": "sha_file_1",
+				},
+				ReReviewAuditID:        "aud_rereview_1",
+				ReReviewRound:          2,
+				ReReviewEffectiveModel: "codex-gpt",
+				Status:                 types.TaskVerified,
+				DriftDetected:          false,
+				VerificationProofs: []types.TaskVerificationProof{
+					{
+						Kind:                   "materialized_command",
+						SnapshotSHA:            "snap_bbb",
+						TaskRevision:           2,
+						EvidenceRefID:          "ev_1",
+						CommandID:              "cmd_go_test",
+						Command:                []string{"go", "test", "-race", "./internal/session"},
+						ExitCode:               &exitCode,
+						OutputDigest:           types.SHA256Hex([]byte("ok")),
+						ReReviewAuditID:        "aud_rereview_1",
+						ReReviewRound:          2,
+						ReReviewVerdict:        types.VerdictPass,
+						ReReviewEffectiveModel: "codex-gpt",
+						ServerObserved:         true,
+						Summary:                "all tests passed",
+						RecordedAt:             t0,
+					},
+					{
+						Kind:           "snapshot_delta",
+						SnapshotSHA:    "snap_bbb",
+						TaskRevision:   2,
+						ServerObserved: true,
+						RecordedAt:     t0,
+					},
+				},
+				History: []types.TaskTransition{
+					{
+						FromStatus:   types.TaskOpen,
+						ToStatus:     types.TaskImplemented,
+						TaskRevision: 1,
+						Actor:        "primary",
+						Reason:       "implemented",
+						SnapshotSHA:  "snap_bbb",
+						RecordedAt:   t0,
+					},
+					{
+						FromStatus:   types.TaskImplemented,
+						ToStatus:     types.TaskVerified,
+						TaskRevision: 2,
+						Actor:        "server",
+						Reason:       "verified",
+						SnapshotSHA:  "snap_bbb",
+						RecordedAt:   t0,
+					},
+				},
+				CreatedAt: t0,
+				UpdatedAt: t0,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateTx phases 3-6 seed: %v", err)
+	}
+
+	expected := cloneCollabState(st1)
+
+	mutatePhases3To6 := func(s *persistence.CollabState, tag string) {
+		s.ActiveBaselineID = "tampered_" + tag
+
+		s.Baselines[0].Summary = "tampered_" + tag
+		s.Baselines[0].Items[0].Title = "tampered_" + tag
+		s.Baselines[0].Items[0].AcceptanceCriteria[0] = "tampered_" + tag
+		s.Baselines[0].BusinessRules[0] = "tampered_" + tag
+		s.Baselines[0].UserJourneys[0] = "tampered_" + tag
+		s.Baselines[0].EdgeCases[0] = "tampered_" + tag
+		s.Baselines[0].FailureScenarios[0] = "tampered_" + tag
+		s.Baselines[0].ProductOpportunities[0] = "tampered_" + tag
+
+		s.Decisions[0].Rationale = "tampered_" + tag
+		s.Decisions[0].FindingIDs[0] = "tampered_" + tag
+		s.Decisions[0].ProposalIDs[0] = "tampered_" + tag
+		s.Decisions[0].AcceptedRisks[0] = "tampered_" + tag
+		s.Decisions[0].RejectedAlternatives[0] = "tampered_" + tag
+
+		s.Tasks[0].Title = "tampered_" + tag
+		s.Tasks[0].FindingIDs[0] = "tampered_" + tag
+		s.Tasks[0].DependsOnTaskIDs[0] = "tampered_" + tag
+		s.Tasks[0].AffectedFiles[0] = "tampered_" + tag
+		s.Tasks[0].VerifyCommandIDs[0] = "tampered_" + tag
+		s.Tasks[0].ImplementedFileHashes["internal/session/baseline_store.go"] = "tampered_" + tag
+		s.Tasks[0].ImplementedFileHashes["injected_"+tag] = "bad"
+		s.Tasks[0].VerificationProofs[0].Command[0] = "tampered_" + tag
+		*s.Tasks[0].VerificationProofs[0].ExitCode = 42
+		s.Tasks[0].History[0].Reason = "tampered_" + tag
+	}
+
+	mutatePhases3To6(st1, "returned")
+	mutatePhases3To6(captured, "callback")
+	exitCode = 999
+
+	loaded, err := cs.Load("aud_phases3_6_clone")
+	if err != nil {
+		t.Fatalf("Load aud_phases3_6_clone: %v", err)
+	}
+	if !reflect.DeepEqual(loaded, expected) {
+		t.Fatalf("phases 3-6 deep-clone isolation failed:\n loaded:   %+v\n expected: %+v", loaded, expected)
+	}
+
+	if loaded.ActiveBaselineID != "base_001" ||
+		loaded.Baselines[0].Items[0].AcceptanceCriteria[0] != "AC-1" ||
+		loaded.Baselines[0].BusinessRules[0] != "BR-1" ||
+		loaded.Baselines[0].UserJourneys[0] != "UJ-1" ||
+		loaded.Baselines[0].EdgeCases[0] != "EC-1" ||
+		loaded.Baselines[0].FailureScenarios[0] != "FS-1" ||
+		loaded.Baselines[0].ProductOpportunities[0] != "PO-1" ||
+		loaded.Decisions[0].FindingIDs[0] != "fnd:r1:codex:F-001#1" ||
+		loaded.Decisions[0].ProposalIDs[0] != "prop_1" ||
+		loaded.Decisions[0].AcceptedRisks[0] != "risk-1" ||
+		loaded.Decisions[0].RejectedAlternatives[0] != "alt-1" ||
+		loaded.Tasks[0].FindingIDs[0] != "fnd:r1:codex:F-001#1" ||
+		loaded.Tasks[0].DependsOnTaskIDs[0] != "tsk_000" ||
+		loaded.Tasks[0].AffectedFiles[0] != "internal/session/baseline_store.go" ||
+		loaded.Tasks[0].VerifyCommandIDs[0] != "cmd_go_test" ||
+		loaded.Tasks[0].ImplementedFileHashes["internal/session/baseline_store.go"] != "sha_file_1" ||
+		len(loaded.Tasks[0].ImplementedFileHashes) != 1 ||
+		loaded.Tasks[0].VerificationProofs[0].Command[0] != "go" ||
+		loaded.Tasks[0].VerificationProofs[0].ExitCode == nil ||
+		*loaded.Tasks[0].VerificationProofs[0].ExitCode != 0 ||
+		loaded.Tasks[0].VerificationProofs[1].ExitCode != nil ||
+		loaded.Tasks[0].History[0].Reason != "implemented" {
+		t.Fatalf("unexpected mutated Phases 3-6 field in loaded state: %+v", loaded)
+	}
+
+	// Verify cloning preserves empty non-nil slices vs nil cleanly.
+	emptySrc := &persistence.CollabState{
+		CollabSchemaVersion: persistence.CurrentCollabSchemaVersion,
+		AuditID:             "aud_empty_slices",
+		Baselines:           []types.AnalysisBaseline{},
+		Decisions:           []types.DecisionRecord{},
+		Tasks:               []types.ImprovementTask{},
+	}
+	emptyClone := cloneCollabState(emptySrc)
+	if !reflect.DeepEqual(emptyClone, emptySrc) {
+		t.Fatalf("empty slice preservation mismatch:\n got:  %+v\n want: %+v", emptyClone, emptySrc)
+	}
+}

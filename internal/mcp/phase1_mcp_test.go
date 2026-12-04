@@ -782,6 +782,28 @@ func TestMCPPhase1AdditiveParamsWiring(t *testing.T) {
 
 	eng := &phase1FakeEngine{
 		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if req.ReviewerAlias == "baseline" {
+				payload := `{"summary":"phase1 baseline","items":[{"id":"REQ-001","title":"Wire","description":"Wire additive params","class":"EXPLICIT"}]}`
+				if req.Validator != nil {
+					vr := req.Validator(engine.TurnValidationInput{
+						Round:            req.Round,
+						CandidateIndex:   0,
+						Turn:             1,
+						MaxTurns:         req.MaxTurns,
+						RawAssistantText: payload,
+					})
+					if !vr.Accepted || vr.FatalErr != nil {
+						return engine.RoundOutcome{}, fmt.Errorf("baseline validator rejected: %+v", vr)
+					}
+				}
+				return engine.RoundOutcome{
+					WinningCandidateIndex: 0,
+					FinalTurn:             1,
+					RawAssistantText:      payload,
+					UsedModel:             req.Target,
+					TurnsUsed:             1,
+				}, nil
+			}
 			if strings.Contains(req.UserPrompt, "SLOW_ATTEMPT_CANCEL_MCP") {
 				slowOnce.Do(func() { close(slowEntered) })
 				<-ctx.Done()
@@ -866,6 +888,23 @@ func TestMCPPhase1AdditiveParamsWiring(t *testing.T) {
 	})
 	assertMCPToolErrorContains(t, recv(), "verify_models_null_include_profiles", "include_profiles must be a boolean")
 
+	// Seed a real standalone baseline for ws so fail-closed Phase 4 baseline adoption succeeds cleanly.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 50, "method": "tools/call",
+		"params": map[string]any{
+			"name": "verify_baseline",
+			"arguments": map[string]any{
+				"action":            "create",
+				"workspace_path":    ws,
+				"requirements_text": "Wire additive params",
+			},
+		},
+	})
+	bslResp, _ := parseBaselineResp(t, recv())
+	if bslResp.BaselineID == "" {
+		t.Fatalf("expected non-empty baseline_id from verify_baseline(create), got %+v", bslResp)
+	}
+
 	// 2. verify_start with Phase 1 additive params: detail="compact", roles, baseline_id, cost_budget_usd, idempotency_key.
 	startArgs := map[string]any{
 		"workspace_path":       ws,
@@ -873,7 +912,7 @@ func TestMCPPhase1AdditiveParamsWiring(t *testing.T) {
 		"audit_type":           "code_delivery",
 		"detail":               "compact",
 		"roles":                []string{"security_reviewer"},
-		"baseline_id":          "base_v1",
+		"baseline_id":          bslResp.BaselineID,
 		"cost_budget_usd":      1.5,
 		"idempotency_key":      "mcp-start-p1",
 		"host_command_outputs": []map[string]any{{"command": "go test ./...", "exit_code": 0, "output": "ok"}},
@@ -886,6 +925,9 @@ func TestMCPPhase1AdditiveParamsWiring(t *testing.T) {
 	r1 := parseAuditResp(t, recv())
 	if r1.Status != types.JobCompleted || r1.Verdict != types.VerdictFail {
 		t.Fatalf("expected round 1 FAIL, got %+v", r1)
+	}
+	if r1.BaselineID != bslResp.BaselineID {
+		t.Fatalf("expected r1.BaselineID=%q, got %q", bslResp.BaselineID, r1.BaselineID)
 	}
 	if r1.CompactSummary == nil || r1.Report != nil {
 		t.Fatalf("expected compact verify_start response (CompactSummary != nil, Report == nil), got %+v", r1)

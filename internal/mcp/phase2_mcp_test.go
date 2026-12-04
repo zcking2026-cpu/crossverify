@@ -213,7 +213,7 @@ func TestPhase2MCPVerifyDiscussOverStdio(t *testing.T) {
 		t.Fatalf("initialize failed: ok=%v frame=%+v", ok, initFrame)
 	}
 
-	// 2. tools/list -> verify exact 5-tool prefix order + 6th tool verify_discuss
+	// 2. tools/list -> verify exact 5-tool prefix order + 5 additive collaboration tools (with verify_discuss at index 7)
 	h.writeJSON(t, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -232,8 +232,20 @@ func TestPhase2MCPVerifyDiscussOverStdio(t *testing.T) {
 		gotToolNames = append(gotToolNames, name)
 	}
 	wantCorePrefix := []string{"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models"}
-	if len(gotToolNames) < len(wantCorePrefix)+1 || !slices.Equal(gotToolNames[:len(wantCorePrefix)], wantCorePrefix) || gotToolNames[5] != "verify_discuss" {
-		t.Fatalf("tools/list order mismatch: got %v, want prefix %v + verify_discuss", gotToolNames, wantCorePrefix)
+	wantAllTools := []string{
+		"verify_start",
+		"verify_status",
+		"verify_reverify",
+		"verify_cancel",
+		"verify_models",
+		"verify_baseline",
+		"verify_findings",
+		"verify_discuss",
+		"verify_decide",
+		"verify_tasks",
+	}
+	if len(gotToolNames) < len(wantCorePrefix) || !slices.Equal(gotToolNames[:len(wantCorePrefix)], wantCorePrefix) || !slices.Equal(gotToolNames, wantAllTools) {
+		t.Fatalf("tools/list order mismatch: got %v, want %v", gotToolNames, wantAllTools)
 	}
 
 	// 3. verify_start -> FAIL with F-001 ingested as FINDINGS_AVAILABLE

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"crossverify/internal/collab"
 	"crossverify/internal/config"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
@@ -25,6 +26,8 @@ type roundCoordinator struct {
 	cfg            *config.Config
 	store          *session.Store
 	idemp          *session.IdempotencyStore
+	collabStore    *session.CollabStore
+	baselineStore  *session.BaselineStore
 	prompts        *prompts.Builder
 	locks          *session.KeyedMutex
 	jobs           *jobManager
@@ -36,6 +39,8 @@ func newRoundCoordinator(
 	cfg *config.Config,
 	store *session.Store,
 	idemp *session.IdempotencyStore,
+	collabStore *session.CollabStore,
+	baselineStore *session.BaselineStore,
 	promptBuilder *prompts.Builder,
 	locks *session.KeyedMutex,
 	jobs *jobManager,
@@ -45,8 +50,17 @@ func newRoundCoordinator(
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
-	if idemp == nil && store != nil {
-		idemp = session.NewIdempotencyStore(filepath.Dir(store.SessionPath("probe")))
+	if store != nil {
+		sessionsDir := filepath.Dir(store.SessionPath("probe"))
+		if idemp == nil {
+			idemp = session.NewIdempotencyStore(sessionsDir)
+		}
+		if collabStore == nil {
+			collabStore = session.NewCollabStore(sessionsDir)
+		}
+		if baselineStore == nil {
+			baselineStore = session.NewBaselineStore(sessionsDir)
+		}
 	}
 	if promptBuilder == nil {
 		promptBuilder = prompts.NewBuilder(cfg.PromptsDir)
@@ -61,12 +75,58 @@ func newRoundCoordinator(
 		cfg:            cfg,
 		store:          store,
 		idemp:          idemp,
+		collabStore:    collabStore,
+		baselineStore:  baselineStore,
 		prompts:        promptBuilder,
 		locks:          locks,
 		jobs:           jobs,
 		dispatcher:     dispatcher,
 		onReverifyPrep: onReverifyPrep,
 	}
+}
+
+func cloneAnalysisBaseline(b types.AnalysisBaseline) types.AnalysisBaseline {
+	cp := b
+	if b.Items != nil {
+		cp.Items = make([]types.BaselineRequirementItem, len(b.Items))
+		for i, item := range b.Items {
+			it := item
+			it.AcceptanceCriteria = slices.Clone(item.AcceptanceCriteria)
+			cp.Items[i] = it
+		}
+	}
+	cp.BusinessRules = slices.Clone(b.BusinessRules)
+	cp.UserJourneys = slices.Clone(b.UserJourneys)
+	cp.EdgeCases = slices.Clone(b.EdgeCases)
+	cp.FailureScenarios = slices.Clone(b.FailureScenarios)
+	cp.ProductOpportunities = slices.Clone(b.ProductOpportunities)
+	return cp
+}
+
+func adoptBaselineIntoCollab(collabStore *session.CollabStore, auditID string, adopted *types.AnalysisBaseline, initialState types.CollaborationState) error {
+	if collabStore == nil || adopted == nil {
+		return nil
+	}
+	_, err := collabStore.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+		if strings.TrimSpace(cs.ActiveBaselineID) == "" {
+			cs.ActiveBaselineID = adopted.ID
+		}
+		found := false
+		for _, existing := range cs.Baselines {
+			if existing.ID == adopted.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			cs.Baselines = append(cs.Baselines, cloneAnalysisBaseline(*adopted))
+		}
+		if cs.CollaborationState == "" && initialState != "" {
+			cs.CollaborationState = initialState
+		}
+		return nil
+	})
+	return err
 }
 
 type roundLaunchOptions struct {
@@ -166,6 +226,27 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 	normWS, err := config.NormalizeWorkspacePath(req.WorkspacePath)
 	if err != nil {
 		return "", nil, err
+	}
+	var adoptedBaseline *types.AnalysisBaseline
+	if baselineID := strings.TrimSpace(req.BaselineID); baselineID != "" {
+		if rc.baselineStore == nil || rc.collabStore == nil {
+			return "", nil, errors.New("baseline adoption stores unavailable")
+		}
+		rec, berr := rc.baselineStore.Load(baselineID)
+		if berr != nil {
+			return "", nil, fmt.Errorf("load baseline %q: %w", baselineID, berr)
+		}
+		if rec == nil {
+			return "", nil, fmt.Errorf("baseline %q not found", baselineID)
+		}
+		if strings.TrimSpace(rec.Baseline.NormalizedWorkspacePath) != normWS {
+			return "", nil, fmt.Errorf("baseline %q workspace %q does not match audit workspace %q", baselineID, rec.Baseline.NormalizedWorkspacePath, normWS)
+		}
+		if verr := collab.VerifyBaselineDigest(rec.Baseline); verr != nil {
+			return "", nil, fmt.Errorf("verify baseline %q integrity: %w", baselineID, verr)
+		}
+		cp := cloneAnalysisBaseline(rec.Baseline)
+		adoptedBaseline = &cp
 	}
 	hostFamily := config.DetectHostFamily(req.CallerFamily, os.Getenv("CROSSVERIFY_HOST_FAMILY"), hostClientName)
 	reviewers, err := config.SelectReviewers(rc.cfg, config.SelectionRequest{
@@ -273,6 +354,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		placeholder   *activeJob
 		prepCtx       context.Context
 		prepCancel    context.CancelFunc
+		adoptErr      error
 	)
 
 	idempKey := strings.TrimSpace(req.IdempotencyKey)
@@ -329,6 +411,13 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 					return err
 				}
 				rc.jobs.ClearFailedSave(claimedAuditID)
+
+				// Lock order: idempotency.lock -> (audit.lock released by SaveNew) -> collab.lock.
+				if adoptedBaseline != nil {
+					if berr := adoptBaselineIntoCollab(rc.collabStore, claimedAuditID, adoptedBaseline, types.CollabReviewRunning); berr != nil {
+						adoptErr = fmt.Errorf("adopt baseline %q into audit %s: %w", adoptedBaseline.ID, claimedAuditID, berr)
+					}
+				}
 
 				cleanPh = false
 				auditID = claimedAuditID
@@ -391,6 +480,11 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 			return "", nil, err
 		}
 		rc.jobs.ClearFailedSave(auditID)
+		if adoptedBaseline != nil {
+			if berr := adoptBaselineIntoCollab(rc.collabStore, auditID, adoptedBaseline, types.CollabReviewRunning); berr != nil {
+				adoptErr = fmt.Errorf("adopt baseline %q into audit %s: %w", adoptedBaseline.ID, auditID, berr)
+			}
+		}
 		saved = true
 	}
 
@@ -444,6 +538,10 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 			rc.jobs.RecordSaveErr(placeholder, auditID, attemptID, txErr)
 		}
 		return "", nil, cause
+	}
+
+	if adoptErr != nil {
+		return abortSavedStart(adoptErr)
 	}
 
 	var gitCtx *types.TrustedGitContext

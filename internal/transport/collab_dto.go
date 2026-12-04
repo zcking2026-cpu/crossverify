@@ -44,3 +44,124 @@ type DiscussResponse struct {
 	NextAction               string                    `json:"next_action,omitempty"`
 	Warnings                 []string                  `json:"warnings,omitempty"`
 }
+
+// DecideRequest is the wire DTO for the additive MCP tool `verify_decide` (Phase 3).
+type DecideRequest struct {
+	Action               string                `json:"action"` // record | list | get
+	AuditID              string                `json:"audit_id"`
+	DecisionID           string                `json:"decision_id,omitempty"`
+	ThreadID             string                `json:"thread_id,omitempty"`
+	FindingIDs           []string              `json:"finding_ids,omitempty"`
+	ProposalIDs          []string              `json:"proposal_ids,omitempty"`
+	Outcome              types.DecisionOutcome `json:"outcome,omitempty"`
+	Rationale            string                `json:"rationale,omitempty"`
+	AcceptedRisks        []string              `json:"accepted_risks,omitempty"`
+	RejectedAlternatives []string              `json:"rejected_alternatives,omitempty"`
+	SupersedesDecisionID string                `json:"supersedes_decision_id,omitempty"`
+	Author               string                `json:"author,omitempty"`
+	Detail               string                `json:"detail,omitempty"` // compact | full
+	IdempotencyKey       string                `json:"idempotency_key,omitempty"`
+}
+
+// DecideResponse is returned by `verify_decide`.
+type DecideResponse struct {
+	AuditID            string                   `json:"audit_id"`
+	CollaborationState types.CollaborationState `json:"collaboration_state"`
+	Decision           *types.DecisionRecord    `json:"decision,omitempty"`
+	Decisions          []types.DecisionRecord   `json:"decisions,omitempty"`
+	Replayed           bool                     `json:"replayed,omitempty"`
+	NextAction         string                   `json:"next_action,omitempty"`
+	Warnings           []string                 `json:"warnings,omitempty"`
+}
+
+// BaselineRequest is the wire DTO for the additive MCP tool `verify_baseline` (Phase 4, F-016).
+// Supports standalone creation on a fresh workspace (workspace_path + requirements_text|requirements_path)
+// BEFORE verify_start, as well as get/compare against an audit_id or baseline_id.
+type BaselineRequest struct {
+	Action           string   `json:"action"` // create | get | compare
+	WorkspacePath    string   `json:"workspace_path,omitempty"`
+	AuditID          string   `json:"audit_id,omitempty"`
+	BaselineID       string   `json:"baseline_id,omitempty"`
+	RequirementsText string   `json:"requirements_text,omitempty"`
+	RequirementsPath string   `json:"requirements_path,omitempty"`
+	Models           []string `json:"models,omitempty"`
+	CallerFamily     string   `json:"caller_family,omitempty"`
+	AllowSameFamily  bool     `json:"allow_same_family,omitempty"`
+	CostBudgetUSD    float64  `json:"cost_budget_usd,omitempty"`
+	Detail           string   `json:"detail,omitempty"` // compact | full
+	IdempotencyKey   string   `json:"idempotency_key,omitempty"`
+}
+
+// BaselineResponse is returned by `verify_baseline`.
+type BaselineResponse struct {
+	BaselineID         string                    `json:"baseline_id,omitempty"`
+	AuditID            string                    `json:"audit_id,omitempty"`
+	CollaborationState types.CollaborationState  `json:"collaboration_state,omitempty"`
+	Baseline           *types.AnalysisBaseline   `json:"baseline,omitempty"`
+	Baselines          []types.AnalysisBaseline  `json:"baselines,omitempty"`
+	GapFindings        []types.FindingEnrichment `json:"gap_findings,omitempty"`
+	Replayed           bool                      `json:"replayed,omitempty"`
+	NextAction         string                    `json:"next_action,omitempty"`
+	Warnings           []string                  `json:"warnings,omitempty"`
+}
+
+// FindingsRequest is the wire DTO for the additive MCP tool `verify_findings` (Phase 5).
+type FindingsRequest struct {
+	Action           string   `json:"action"` // list | get | validate | replay
+	AuditID          string   `json:"audit_id"`
+	FindingID        string   `json:"finding_id,omitempty"`
+	FindingIDs       []string `json:"finding_ids,omitempty"`
+	Severity         string   `json:"severity,omitempty"`
+	Category         string   `json:"category,omitempty"`
+	RequirementClass string   `json:"requirement_class,omitempty"`
+	ValidationState  string   `json:"validation_state,omitempty"`
+	VerifyCommands   []string `json:"verify_commands,omitempty"`
+	Detail           string   `json:"detail,omitempty"` // compact | full
+	IdempotencyKey   string   `json:"idempotency_key,omitempty"`
+}
+
+// FindingsResponse is returned by `verify_findings`.
+type FindingsResponse struct {
+	AuditID            string                    `json:"audit_id"`
+	CollaborationState types.CollaborationState  `json:"collaboration_state"`
+	Finding            *types.FindingEnrichment  `json:"finding,omitempty"`
+	Findings           []types.FindingEnrichment `json:"findings,omitempty"`
+	Evidence           []types.EvidenceReference `json:"evidence,omitempty"`
+	ReplayReport       *types.AuditReplayReport  `json:"replay_report,omitempty"`
+	Replayed           bool                      `json:"replayed,omitempty"`
+	NextAction         string                    `json:"next_action,omitempty"`
+	Warnings           []string                  `json:"warnings,omitempty"`
+}
+
+// TasksRequest is the wire DTO for the additive MCP tool `verify_tasks` (Phase 6, F-010).
+type TasksRequest struct {
+	Action           string                      `json:"action"` // create | list | get | update | verify
+	AuditID          string                      `json:"audit_id"`
+	TaskID           string                      `json:"task_id,omitempty"`
+	ExpectedRevision uint64                      `json:"expected_revision,omitempty"`
+	Title            string                      `json:"title,omitempty"`
+	Description      string                      `json:"description,omitempty"`
+	DecisionID       string                      `json:"decision_id,omitempty"`
+	FindingIDs       []string                    `json:"finding_ids,omitempty"`
+	DependsOnTaskIDs []string                    `json:"depends_on_task_ids,omitempty"`
+	AffectedFiles    []string                    `json:"affected_files,omitempty"`
+	VerificationMode types.TaskVerificationMode  `json:"verification_mode,omitempty"`
+	VerifyCommandIDs []string                    `json:"verify_command_ids,omitempty"`
+	Status           types.ImprovementTaskStatus `json:"status,omitempty"`
+	Reason           string                      `json:"reason,omitempty"`
+	ReReviewAuditID  string                      `json:"re_review_audit_id,omitempty"`
+	ReReviewRound    int                         `json:"re_review_round,omitempty"`
+	Detail           string                      `json:"detail,omitempty"` // compact | full
+	IdempotencyKey   string                      `json:"idempotency_key,omitempty"`
+}
+
+// TasksResponse is returned by `verify_tasks`.
+type TasksResponse struct {
+	AuditID            string                   `json:"audit_id"`
+	CollaborationState types.CollaborationState `json:"collaboration_state"`
+	Task               *types.ImprovementTask   `json:"task,omitempty"`
+	Tasks              []types.ImprovementTask  `json:"tasks,omitempty"`
+	Replayed           bool                     `json:"replayed,omitempty"`
+	NextAction         string                   `json:"next_action,omitempty"`
+	Warnings           []string                 `json:"warnings,omitempty"`
+}

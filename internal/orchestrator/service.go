@@ -92,11 +92,12 @@ func (s *orchestratorTestSeams) fireOnCancelBeforeReload(auditID string) {
 type Service struct {
 	*orchestratorTestSeams
 
-	cfg         *config.Config
-	store       *session.Store
-	collabStore *session.CollabStore
-	idempStore  *session.IdempotencyStore
-	engines     *engine.Registry
+	cfg           *config.Config
+	store         *session.Store
+	collabStore   *session.CollabStore
+	baselineStore *session.BaselineStore
+	idempStore    *session.IdempotencyStore
+	engines       *engine.Registry
 
 	locks       *session.KeyedMutex
 	jobs        *jobManager
@@ -104,6 +105,10 @@ type Service struct {
 	dispatcher  *roundDispatcher
 	coordinator *roundCoordinator
 	discuss     *discussionCoordinator
+	decide      *decisionCoordinator
+	baseline    *baselineCoordinator
+	findings    *findingsCoordinator
+	tasks       *tasksCoordinator
 }
 
 func New(cfg *config.Config, store *session.Store, engines *engine.Registry, promptBuilder *prompts.Builder) *Service {
@@ -118,6 +123,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		sessionsDir = filepath.Dir(store.SessionPath("probe"))
 	}
 	collabStore := session.NewCollabStore(sessionsDir)
+	baselineStore := session.NewBaselineStore(sessionsDir)
 	idempStore := session.NewIdempotencyStore(sessionsDir)
 	locks := session.NewKeyedMutex()
 	jobs := newJobManagerWithStore(store)
@@ -143,6 +149,8 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		cfg,
 		store,
 		idempStore,
+		collabStore,
+		baselineStore,
 		promptBuilder,
 		locks,
 		jobs,
@@ -158,11 +166,16 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		locks,
 		seams.getCancelWaitTimeout,
 	)
+	decide := newDecisionCoordinator(store, collabStore)
+	baseline := newBaselineCoordinator(cfg, store, collabStore, baselineStore, engines)
+	findings := newFindingsCoordinator(cfg, store, collabStore)
+	tasks := newTasksCoordinator(cfg, store, collabStore)
 	return &Service{
 		orchestratorTestSeams: seams,
 		cfg:                   cfg,
 		store:                 store,
 		collabStore:           collabStore,
+		baselineStore:         baselineStore,
 		idempStore:            idempStore,
 		engines:               engines,
 		locks:                 locks,
@@ -171,6 +184,10 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		dispatcher:            dispatcher,
 		coordinator:           coordinator,
 		discuss:               discuss,
+		decide:                decide,
+		baseline:              baseline,
+		findings:              findings,
+		tasks:                 tasks,
 	}
 }
 
@@ -225,7 +242,7 @@ func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob
 	return s.GetStatus(ctx, auditID, 0, nil)
 }
 
-func (s *Service) attachCollabProjection(auditID string, resp *transport.AuditResponse, recoverInterrupted bool) error {
+func (s *Service) attachCollabProjection(auditID string, sess *persistence.Session, resp *transport.AuditResponse, recoverInterrupted bool) error {
 	if s.collabStore == nil || resp == nil || strings.TrimSpace(auditID) == "" {
 		return nil
 	}
@@ -246,12 +263,37 @@ func (s *Service) attachCollabProjection(auditID string, resp *transport.AuditRe
 			cs = recovered
 		}
 	}
+	if recoverInterrupted && cs != nil && len(cs.Tasks) > 0 && s.tasks != nil && sess != nil {
+		driftedCS, derr := s.tasks.CheckLiveWorkspaceDrift(auditID, sess, cs)
+		if derr != nil {
+			return fmt.Errorf("check live task drift %s: %w", auditID, derr)
+		}
+		if driftedCS != nil {
+			cs = driftedCS
+		}
+	}
 	applyCollabProjection(cs, resp)
 	return nil
 }
 
 func (s *Service) Discuss(ctx context.Context, req transport.DiscussRequest, onProgress engine.ProgressCallback) (*transport.DiscussResponse, error) {
 	return s.discuss.Discuss(ctx, req, onProgress)
+}
+
+func (s *Service) Decide(ctx context.Context, req transport.DecideRequest) (*transport.DecideResponse, error) {
+	return s.decide.Decide(ctx, req)
+}
+
+func (s *Service) Baseline(ctx context.Context, req transport.BaselineRequest, hostClientName string, onProgress engine.ProgressCallback) (*transport.BaselineResponse, error) {
+	return s.baseline.Baseline(ctx, req, hostClientName, onProgress)
+}
+
+func (s *Service) Findings(ctx context.Context, req transport.FindingsRequest) (*transport.FindingsResponse, error) {
+	return s.findings.Findings(ctx, req)
+}
+
+func (s *Service) Tasks(ctx context.Context, req transport.TasksRequest) (*transport.TasksResponse, error) {
+	return s.tasks.Tasks(ctx, req)
 }
 
 func (s *Service) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
@@ -280,7 +322,7 @@ func (s *Service) Reverify(ctx context.Context, req transport.ReverifyRequest, o
 		return nil, err
 	}
 	if cancelledResp != nil {
-		if perr := s.attachCollabProjection(auditID, cancelledResp, false); perr != nil {
+		if perr := s.attachCollabProjection(auditID, nil, cancelledResp, false); perr != nil {
 			return nil, perr
 		}
 		return applyDetailMode(cancelledResp, detailMode), nil
@@ -327,7 +369,7 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 
 	resp := buildAuditResponse(sess)
 	resp.SessionPath = s.store.SessionPath(auditID)
-	if err := s.attachCollabProjection(auditID, resp, !running); err != nil {
+	if err := s.attachCollabProjection(auditID, sess, resp, !running); err != nil {
 		return nil, err
 	}
 	if running && job != nil {

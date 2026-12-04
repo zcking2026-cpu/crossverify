@@ -620,4 +620,8 @@ func applyCollabProjection(cs *persistence.CollabState, resp *transport.AuditRes
 	}
 	resp.OpenThreads = openThreads
 	resp.PendingDecisions = len(cs.PendingDecisionThreadIDs)
+	if strings.TrimSpace(cs.ActiveBaselineID) != "" {
+		resp.BaselineID = cs.ActiveBaselineID
+	}
+	resp.OpenTasks = countOpenTasks(cs.Tasks)
 }
