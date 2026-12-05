@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,6 +12,12 @@ import (
 	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
+
+// ErrBeforeSendAborted is returned when RoundRequest.BeforeSend rejects an
+// outbound provider call immediately before transmission (for example, due to
+// live workspace policy drift). It is terminal, non-retryable, and ineligible
+// for provider failover.
+var ErrBeforeSendAborted = errors.New("outbound provider send aborted by BeforeSend policy check")
 
 type ProgressCallback func(snap types.ProgressSnapshot)
 
@@ -73,6 +80,12 @@ type RoundRequest struct {
 	ColdStart             bool
 	TriageOnly            bool
 	DisableTools          bool
+	// BeforeSend, when non-nil, is invoked immediately before every outbound
+	// ProviderAdapter.Chat call (every turn, transient retry, and failover
+	// candidate). Returning a non-nil error aborts the round fail-closed
+	// without transmitting, without retrying or failing over, and releases
+	// any budget reservation held for that aborted send.
+	BeforeSend            func(ctx context.Context) error
 	MaxTurns              int
 	SoftContextBytes      int
 	HardContextBytes      int

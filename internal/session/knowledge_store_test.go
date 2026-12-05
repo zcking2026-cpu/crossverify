@@ -960,3 +960,134 @@ func TestArtifactFreeCrossSessionReads(t *testing.T) {
 		t.Fatalf("ActiveLockCount non-zero: store=%d cs=%d", store.ActiveLockCount(), cs.ActiveLockCount())
 	}
 }
+
+func TestKnowledgeStoreLoadPopulatedWithoutLockCreatesZeroArtifacts(t *testing.T) {
+	sessionsDir := t.TempDir()
+	knowledgeDir := filepath.Join(sessionsDir, "knowledge")
+	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll knowledge: %v", err)
+	}
+
+	wsHash := testWorkspaceHash("populated-no-lock")
+	wsPath := "/repo/populated-no-lock"
+	ts := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
+
+	graph := makeTestKnowledgeGraph(wsHash, wsPath, "internal/app/main.go")
+	graph.Generation = 7
+
+	seed := &persistence.KnowledgeGraphRecord{
+		KnowledgeSchemaVersion: persistence.CurrentKnowledgeSchemaVersion,
+		WorkspaceHash:          wsHash,
+		WorkspacePath:          wsPath,
+		Generation:             7,
+		Graph:                  graph,
+		CostLedger: types.CostLedgerSnapshot{
+			BudgetUSD:    5.0,
+			SpentUSD:     1.25,
+			ReservedUSD:  0.25,
+			UncertainUSD: 0.10,
+			Entries: []types.CostEntry{
+				{
+					ReservationID: "res_seed01",
+					Provider:      "openai",
+					Model:         "gpt-5",
+					Phase:         "understand",
+					Status:        "settled",
+					ReservedUSD:   1.50,
+					ActualUSD:     1.25,
+					UsageComplete: true,
+					OwnerPID:      4242,
+					RecordedAt:    ts,
+				},
+			},
+		},
+		CreatedAt: ts,
+		UpdatedAt: ts.Add(2 * time.Minute),
+	}
+
+	raw, err := json.MarshalIndent(seed, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal seed knowledge record: %v", err)
+	}
+	targetFile := filepath.Join(knowledgeDir, wsHash+".json")
+	if err := os.WriteFile(targetFile, raw, 0o600); err != nil {
+		t.Fatalf("write seed knowledge record: %v", err)
+	}
+
+	readEntryNames := func(dir string) []string {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", dir, err)
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+
+	beforeSessionsEntries := readEntryNames(sessionsDir)
+	beforeKnowledgeEntries := readEntryNames(knowledgeDir)
+	wantKnowledgeEntries := []string{wsHash + ".json"}
+	if !reflect.DeepEqual(beforeKnowledgeEntries, wantKnowledgeEntries) {
+		t.Fatalf("precondition failed: knowledgeDir entries = %v, want %v", beforeKnowledgeEntries, wantKnowledgeEntries)
+	}
+	assertNoLockFilesUnder(t, sessionsDir)
+
+	ks := NewKnowledgeStore(sessionsDir)
+
+	// Load existing populated record without any .lock file present.
+	loaded, err := ks.Load(wsHash)
+	if err != nil {
+		t.Fatalf("ks.Load(populated): %v", err)
+	}
+	if !reflect.DeepEqual(loaded, seed) {
+		t.Fatalf("ks.Load(populated) mismatch:\n got:  %+v\n want: %+v", loaded, seed)
+	}
+
+	// Verify deep-clone isolation on returned record.
+	loaded.Graph.Warnings[0] = "mutated"
+	loaded.CostLedger.Entries[0].Provider = "mutated"
+	reloaded, err := ks.Load(wsHash)
+	if err != nil {
+		t.Fatalf("ks.Load(second): %v", err)
+	}
+	if !reflect.DeepEqual(reloaded, seed) {
+		t.Fatalf("ks.Load(second) mismatch after mutating prior return:\n got:  %+v\n want: %+v", reloaded, seed)
+	}
+
+	// BudgetSnapshot on populated record must also be completely artifact-free.
+	snap, err := ks.BudgetSnapshot(wsHash)
+	if err != nil {
+		t.Fatalf("ks.BudgetSnapshot(populated): %v", err)
+	}
+	if !reflect.DeepEqual(snap, seed.CostLedger) {
+		t.Fatalf("ks.BudgetSnapshot(populated) mismatch:\n got:  %+v\n want: %+v", snap, seed.CostLedger)
+	}
+
+	// Absent hash lookup in the same populated knowledge dir also creates zero artifacts.
+	absentHash := testWorkspaceHash("absent-in-populated-dir")
+	if rec, err := ks.Load(absentHash); !errors.Is(err, os.ErrNotExist) || rec != nil {
+		t.Fatalf("ks.Load(absent) = (%+v, %v), want (nil, os.ErrNotExist)", rec, err)
+	}
+	if absentSnap, err := ks.BudgetSnapshot(absentHash); err != nil || absentSnap.BudgetUSD != 0 || len(absentSnap.Entries) != 0 {
+		t.Fatalf("ks.BudgetSnapshot(absent) = (%+v, %v), want zero snapshot", absentSnap, err)
+	}
+
+	// CRITICAL F-006 invariant: directory entries must be strictly unchanged (zero .lock or other artifacts).
+	afterSessionsEntries := readEntryNames(sessionsDir)
+	afterKnowledgeEntries := readEntryNames(knowledgeDir)
+	if !reflect.DeepEqual(afterSessionsEntries, beforeSessionsEntries) {
+		t.Fatalf("sessionsDir entries changed after read-only Load/BudgetSnapshot: before=%v after=%v",
+			beforeSessionsEntries, afterSessionsEntries)
+	}
+	if !reflect.DeepEqual(afterKnowledgeEntries, beforeKnowledgeEntries) {
+		t.Fatalf("knowledgeDir entries changed after read-only Load/BudgetSnapshot: before=%v after=%v",
+			beforeKnowledgeEntries, afterKnowledgeEntries)
+	}
+	assertNoLockFilesUnder(t, sessionsDir)
+	if ks.ActiveLockCount() != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", ks.ActiveLockCount())
+	}
+}

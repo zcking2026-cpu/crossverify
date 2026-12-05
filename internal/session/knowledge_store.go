@@ -7,7 +7,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"crossverify/internal/persistence"
 	"crossverify/internal/types"
@@ -113,9 +116,39 @@ func decodeKnowledgeGraphRecord(raw []byte, workspaceHash string) (*persistence.
 	return &rec, nil
 }
 
-// Load reads and validates <sessionsDir>/knowledge/<workspaceHash>.json under lock.
-// Strictly read-only and artifact-free on absence: returns (nil, os.ErrNotExist) without
-// creating <sessionsDir>/knowledge or any .lock file.
+func isWindowsTransientReplaceErr(err error) bool {
+	if runtime.GOOS != "windows" || err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	// Win32 ERROR_ACCESS_DENIED (5, delete-pending during MoveFileExW) and
+	// ERROR_SHARING_VIOLATION (32, concurrent MoveFileExW atomic replacement).
+	return errno == 5 || errno == 32
+}
+
+func readKnowledgeFileArtifactFree(target string) ([]byte, error) {
+	const maxAttempts = 8
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		raw, err := readFileNoSymlink(target, "knowledge")
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+		if !isWindowsTransientReplaceErr(err) || attempt == maxAttempts-1 {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 2 * time.Millisecond)
+	}
+	return nil, lastErr
+}
+
+// Load reads and validates <sessionsDir>/knowledge/<workspaceHash>.json without creating
+// or acquiring any .lock file or directory on disk (F-006, F-010). Safe alongside atomic
+// file replacement; returns (nil, os.ErrNotExist) when absent.
 func (k *KnowledgeStore) Load(workspaceHash string) (*persistence.KnowledgeGraphRecord, error) {
 	if err := k.requireInit(); err != nil {
 		return nil, err
@@ -124,7 +157,10 @@ func (k *KnowledgeStore) Load(workspaceHash string) (*persistence.KnowledgeGraph
 	if err != nil {
 		return nil, err
 	}
-	raw, err := k.readFileLocked(workspaceHash, target, k.lockPath(workspaceHash), "", true)
+	if err := checkExistingNoSymlinkDir(k.dir, "knowledge"); err != nil {
+		return nil, err
+	}
+	raw, err := readKnowledgeFileArtifactFree(target)
 	if err != nil {
 		return nil, err
 	}
@@ -320,8 +356,9 @@ func (k *KnowledgeStore) InvalidateGraph(
 	return rec, nil
 }
 
-// BudgetSnapshot reads and returns a cloned CostLedgerSnapshot for workspaceHash.
-// Returns a zero CostLedgerSnapshot without creating files or directories if absent.
+// BudgetSnapshot reads and returns a cloned CostLedgerSnapshot for workspaceHash
+// without creating or acquiring any .lock file or directory on disk (F-006, F-010).
+// Returns a zero CostLedgerSnapshot if absent.
 func (k *KnowledgeStore) BudgetSnapshot(workspaceHash string) (types.CostLedgerSnapshot, error) {
 	rec, err := k.Load(workspaceHash)
 	if err != nil {

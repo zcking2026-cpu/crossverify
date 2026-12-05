@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -64,16 +65,17 @@ func ParseCitationPath(location string) string {
 // orchestrator from persistence/collab stores so internal/intel never imports
 // persistence or session packages (F-007).
 type RawCrossSessionRecord struct {
-	Kind               string // "decision" | "finding" | "task"
-	SourceAuditID      string
-	CanonicalID        string
-	StatusOrOutcome    string
-	Severity           string
-	RawPaths           []string
-	RevisionOrSnapshot string
-	RecordDigest       string                // stored DecisionRecord digest when Kind == "decision"
-	Decision           *types.DecisionRecord // optional full DecisionRecord for canonical digest verification
-	RecordedAt         time.Time
+	Kind                    string // "decision" | "finding" | "task"
+	SourceAuditID           string
+	CanonicalID             string
+	StatusOrOutcome         string
+	Severity                string
+	RawPaths                []string
+	VerifiedHistoricalPaths map[string]bool // optional verified historical workspace-relative paths
+	RevisionOrSnapshot      string
+	RecordDigest            string                // stored DecisionRecord digest when Kind == "decision"
+	Decision                *types.DecisionRecord // required when Kind == "decision" for canonical digest verification
+	RecordedAt              time.Time
 }
 
 type projectionReferencePayload struct {
@@ -155,7 +157,27 @@ func verifyStoredDecisionDigest(rec types.DecisionRecord) (string, bool) {
 	return stored, true
 }
 
-func resolveAndFilterPathsStrict(sb *sandbox.Sandbox, rawPaths []string) ([]string, bool) {
+func normalizeVerifiedHistoricalPaths(in map[string]bool) map[string]bool {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(in))
+	for raw, ok := range in {
+		if !ok {
+			continue
+		}
+		norm := normalizeSlashPath(raw)
+		if norm != "" && norm != "." {
+			out[norm] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func resolveAndFilterPathsStrict(sb *sandbox.Sandbox, rawPaths []string, verifiedHistorical map[string]bool) ([]string, bool) {
 	if sb == nil || len(rawPaths) == 0 {
 		return nil, false
 	}
@@ -167,7 +189,7 @@ func resolveAndFilterPathsStrict(sb *sandbox.Sandbox, rawPaths []string) ([]stri
 		if cand == "" {
 			return nil, false
 		}
-		_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, root, true)
+		absPath, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(cand, root, true)
 		if err != nil {
 			return nil, false
 		}
@@ -177,6 +199,16 @@ func resolveAndFilterPathsStrict(sb *sandbox.Sandbox, rawPaths []string) ([]stri
 		}
 		if sb.IsSensitivePath(relNorm) {
 			return nil, false
+		}
+		if missingOnDisk {
+			if len(verifiedHistorical) == 0 || !verifiedHistorical[relNorm] {
+				return nil, false
+			}
+		} else {
+			info, lerr := os.Lstat(absPath)
+			if lerr != nil || !info.Mode().IsRegular() {
+				return nil, false
+			}
 		}
 		if _, dup := seen[relNorm]; dup {
 			continue
@@ -194,9 +226,10 @@ func resolveAndFilterPathsStrict(sb *sandbox.Sandbox, rawPaths []string) ([]stri
 // BuildCrossSessionRefs filters and projects raw cross-session provenance records into safe,
 // digest-bound CrossSessionRef entries (F-007).
 // Every path is resolved via pathutil.ResolveWorkspacePath(p, sb.Root(), true) BEFORE checking
-// sb.IsSensitivePath(rel). Any record with unresolved/escaping paths, zero resolvable paths,
-// invalid/missing DecisionRecord digest, or ANY path matching sb.IsSensitivePath is omitted.
-// Unverified free text (rationale/summary/description) is never emitted.
+// sb.IsSensitivePath(rel) and must refer to a regular file on disk (unless backed by explicit
+// VerifiedHistoricalPaths). Any record with unresolved/escaping paths, zero resolvable paths,
+// invalid/missing DecisionRecord digest, conflicting decision metadata, or ANY path matching
+// sb.IsSensitivePath is omitted. Unverified free text (rationale/summary/description) is never emitted.
 func BuildCrossSessionRefs(sb *sandbox.Sandbox, rawRefs []RawCrossSessionRecord) []types.CrossSessionRef {
 	if sb == nil || len(rawRefs) == 0 {
 		return nil
@@ -208,56 +241,67 @@ func BuildCrossSessionRefs(sb *sandbox.Sandbox, rawRefs []RawCrossSessionRecord)
 		if kind != "decision" && kind != "finding" && kind != "task" {
 			continue
 		}
-		auditID := strings.TrimSpace(raw.SourceAuditID)
-		canonicalID := strings.TrimSpace(raw.CanonicalID)
-		if raw.Decision != nil {
-			if auditID == "" {
-				auditID = strings.TrimSpace(raw.Decision.AuditID)
+
+		var (
+			auditID         string
+			canonicalID     string
+			statusOrOutcome string
+			digest          string
+			digestKind      string
+			recordedAt      time.Time
+		)
+
+		switch kind {
+		case "decision":
+			if raw.Decision == nil {
+				continue
 			}
-			if canonicalID == "" {
-				canonicalID = strings.TrimSpace(raw.Decision.ID)
+			verifiedDigest, valid := verifyStoredDecisionDigest(*raw.Decision)
+			if !valid {
+				continue
 			}
-		}
-		if auditID == "" || canonicalID == "" {
-			continue
+			if rawDigest := strings.TrimSpace(raw.RecordDigest); rawDigest != "" && rawDigest != verifiedDigest {
+				continue
+			}
+			decAuditID := strings.TrimSpace(raw.Decision.AuditID)
+			decCanonicalID := strings.TrimSpace(raw.Decision.ID)
+			decOutcome := strings.TrimSpace(string(raw.Decision.Outcome))
+			if decAuditID == "" || decCanonicalID == "" || decOutcome == "" {
+				continue
+			}
+			if rawAuditID := strings.TrimSpace(raw.SourceAuditID); rawAuditID != "" && rawAuditID != decAuditID {
+				continue
+			}
+			if rawCanonicalID := strings.TrimSpace(raw.CanonicalID); rawCanonicalID != "" && rawCanonicalID != decCanonicalID {
+				continue
+			}
+			if rawStatus := strings.TrimSpace(raw.StatusOrOutcome); rawStatus != "" && rawStatus != decOutcome {
+				continue
+			}
+			auditID = decAuditID
+			canonicalID = decCanonicalID
+			statusOrOutcome = decOutcome
+			recordedAt = raw.Decision.CreatedAt
+			digest = verifiedDigest
+			digestKind = DigestKindStoredRecord
+
+		case "finding", "task":
+			auditID = strings.TrimSpace(raw.SourceAuditID)
+			canonicalID = strings.TrimSpace(raw.CanonicalID)
+			if auditID == "" || canonicalID == "" {
+				continue
+			}
+			statusOrOutcome = strings.TrimSpace(raw.StatusOrOutcome)
+			recordedAt = raw.RecordedAt
 		}
 
-		safePaths, ok := resolveAndFilterPathsStrict(sb, raw.RawPaths)
+		verifiedHist := normalizeVerifiedHistoricalPaths(raw.VerifiedHistoricalPaths)
+		safePaths, ok := resolveAndFilterPathsStrict(sb, raw.RawPaths, verifiedHist)
 		if !ok {
 			continue
 		}
 
-		var digest, digestKind string
-		statusOrOutcome := strings.TrimSpace(raw.StatusOrOutcome)
-		recordedAt := raw.RecordedAt
-
-		switch kind {
-		case "decision":
-			if raw.Decision != nil {
-				verifiedDigest, valid := verifyStoredDecisionDigest(*raw.Decision)
-				if !valid {
-					continue
-				}
-				if rawDigest := strings.TrimSpace(raw.RecordDigest); rawDigest != "" && rawDigest != verifiedDigest {
-					continue
-				}
-				digest = verifiedDigest
-				if statusOrOutcome == "" {
-					statusOrOutcome = string(raw.Decision.Outcome)
-				}
-				if recordedAt.IsZero() {
-					recordedAt = raw.Decision.CreatedAt
-				}
-			} else {
-				stored := strings.TrimSpace(raw.RecordDigest)
-				if !isValidSHA256Hex(stored) {
-					continue
-				}
-				digest = stored
-			}
-			digestKind = DigestKindStoredRecord
-
-		case "finding", "task":
+		if kind == "finding" || kind == "task" {
 			digest = ComputeProjectionReferenceDigest(kind, auditID, canonicalID, raw.RevisionOrSnapshot, safePaths)
 			digestKind = DigestKindProjectionReference
 		}
@@ -295,7 +339,7 @@ func BuildCrossSessionRefs(sb *sandbox.Sandbox, rawRefs []RawCrossSessionRecord)
 }
 
 func filterSafeCrossSessionRefsLive(sb *sandbox.Sandbox, refs []types.CrossSessionRef) []types.CrossSessionRef {
-	if len(refs) == 0 {
+	if sb == nil || len(refs) == 0 {
 		return nil
 	}
 	out := make([]types.CrossSessionRef, 0, len(refs))
@@ -307,15 +351,27 @@ func filterSafeCrossSessionRefsLive(sb *sandbox.Sandbox, refs []types.CrossSessi
 		if strings.TrimSpace(ref.SourceAuditID) == "" || strings.TrimSpace(ref.CanonicalID) == "" {
 			continue
 		}
-		if kind == "decision" && (ref.DigestKind != DigestKindStoredRecord || !isValidSHA256Hex(strings.TrimSpace(ref.RecordDigest))) {
+		digest := strings.TrimSpace(ref.RecordDigest)
+		if !isValidSHA256Hex(digest) {
 			continue
 		}
-		safePaths, ok := resolveAndFilterPathsStrict(sb, ref.SafePaths)
+		switch kind {
+		case "decision":
+			if ref.DigestKind != DigestKindStoredRecord {
+				continue
+			}
+		case "finding", "task":
+			if ref.DigestKind != DigestKindProjectionReference {
+				continue
+			}
+		}
+		safePaths, ok := resolveAndFilterPathsStrict(sb, ref.SafePaths, nil)
 		if !ok {
 			continue
 		}
 		cp := types.CloneCrossSessionRef(ref)
 		cp.Kind = kind
+		cp.RecordDigest = digest
 		cp.SafePaths = safePaths
 		out = append(out, cp)
 	}
@@ -339,7 +395,9 @@ func filterSafeNodesLive(sb *sandbox.Sandbox, nodes []types.KnowledgeNode) []typ
 			continue
 		}
 		seen[n.ID] = struct{}{}
-		out = append(out, types.CloneKnowledgeNode(n))
+		cp := types.CloneKnowledgeNode(n)
+		stripSensitiveNodeMetadata(sb, &cp)
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	if len(out) == 0 {
@@ -365,7 +423,14 @@ func filterSafeEdgesLive(sb *sandbox.Sandbox, edges []types.KnowledgeEdge) []typ
 			continue
 		}
 		seen[e.ID] = struct{}{}
-		out = append(out, types.CloneKnowledgeEdge(e))
+		cp := types.CloneKnowledgeEdge(e)
+		if sb != nil && len(cp.Metadata) > 0 {
+			stripSensitiveMetadataMap(sb, cp.Metadata)
+			if len(cp.Metadata) == 0 {
+				cp.Metadata = nil
+			}
+		}
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	if len(out) == 0 {
@@ -585,7 +650,9 @@ func buildGraphAdjacency(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) (
 		if !isSafeGraphNode(sb, n) {
 			continue
 		}
-		safeNodes[id] = n
+		cp := types.CloneKnowledgeNode(n)
+		stripSensitiveNodeMetadata(sb, &cp)
+		safeNodes[id] = cp
 	}
 	for _, e := range g.Edges {
 		if !isSafeGraphEdge(sb, e) {

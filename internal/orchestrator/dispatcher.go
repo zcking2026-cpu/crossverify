@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,11 @@ type authoritativeEvalKey struct {
 	reviewerAlias  string
 	candidateIndex int
 	turn           int
+}
+
+type authoritativeEvalEntry struct {
+	eval           gate.EvalOutput
+	parsedFindings []types.Finding
 }
 
 type roundDispatcher struct {
@@ -341,7 +347,7 @@ func (d *roundDispatcher) LaunchRound(
 		}()
 
 		var evalMu sync.Mutex
-		evalStore := map[authoritativeEvalKey]*gate.EvalOutput{}
+		evalStore := map[authoritativeEvalKey]*authoritativeEvalEntry{}
 
 		results := make([]modelExecResult, len(launchInputs))
 		var wg sync.WaitGroup
@@ -376,20 +382,18 @@ func (d *roundDispatcher) LaunchRound(
 				parseRetries := map[int]int{}
 				rule1Retried := map[int]bool{}
 
+				var beforeSend func(context.Context) error
 				if opts.expectedDenyPolicyDigest != "" {
-					livePol, perr := config.ResolveWorkspacePolicyStrict(d.cfg, meta.workspacePath)
-					if perr != nil {
-						results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: fmt.Errorf("live workspace policy check failed before send: %w", perr)}
+					expectedDigest := opts.expectedDenyPolicyDigest
+					pinnedDigest := sb.DenyPolicyDigest()
+					expectedEgress := egressPolicy
+					targetForCheck := item.targetModel
+					if err := verifyLiveWorkspacePolicyBeforeSend(d.cfg, meta.workspacePath, expectedDigest, expectedEgress, pinnedDigest, targetForCheck); err != nil {
+						results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: err}
 						return
 					}
-					liveSB, sberr := sandbox.New(filepath.FromSlash(livePol.CanonicalWorkspace), nil, livePol.DenyGlobs)
-					if sberr != nil {
-						results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: fmt.Errorf("live workspace sandbox check failed before send: %w", sberr)}
-						return
-					}
-					if liveSB.DenyPolicyDigest() != opts.expectedDenyPolicyDigest || sb.DenyPolicyDigest() != opts.expectedDenyPolicyDigest {
-						results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: errors.New("workspace deny policy changed before outbound provider send; reverify required")}
-						return
+					beforeSend = func(_ context.Context) error {
+						return verifyLiveWorkspacePolicyBeforeSend(d.cfg, meta.workspacePath, expectedDigest, expectedEgress, pinnedDigest, targetForCheck)
 					}
 				}
 
@@ -412,6 +416,7 @@ func (d *roundDispatcher) LaunchRound(
 					PriorFailedCommands:   item.priorFailed,
 					ColdStart:             item.coldStart,
 					TriageOnly:            opts.triageOnly,
+					BeforeSend:            beforeSend,
 					MaxTurns:              opts.maxTurns,
 					SoftContextBytes:      d.cfg.Defaults.SoftContextBytes,
 					HardContextBytes:      d.cfg.Defaults.HardContextBytes,
@@ -501,7 +506,10 @@ func (d *roundDispatcher) LaunchRound(
 							reviewerAlias:  item.alias,
 							candidateIndex: in.CandidateIndex,
 							turn:           in.Turn,
-						}] = &evalCopy
+						}] = &authoritativeEvalEntry{
+							eval:           evalCopy,
+							parsedFindings: slices.Clone(parsed.Findings),
+						}
 						evalMu.Unlock()
 
 						var cited []string
@@ -521,6 +529,7 @@ func (d *roundDispatcher) LaunchRound(
 				})
 
 				var evalOut gate.EvalOutput
+				var parsedFindings []types.Finding
 				if err == nil {
 					evalKey := authoritativeEvalKey{
 						auditID:        meta.auditID,
@@ -533,10 +542,11 @@ func (d *roundDispatcher) LaunchRound(
 					evalMu.Lock()
 					foundEval := evalStore[evalKey]
 					evalMu.Unlock()
-					if foundEval == nil || foundEval.Result == nil || foundEval.PolicyVersion != gate.CurrentPolicyVersion || (meta.auditType == types.AuditCodeDelivery && foundEval.EvidenceDigest == "") {
+					if foundEval == nil || foundEval.eval.Result == nil || foundEval.eval.PolicyVersion != gate.CurrentPolicyVersion || (meta.auditType == types.AuditCodeDelivery && foundEval.eval.EvidenceDigest == "") {
 						err = fmt.Errorf("missing or invalid authoritative gate evaluation for reviewer %s (candidate=%d turn=%d)", item.alias, out.WinningCandidateIndex, out.FinalTurn)
 					} else {
-						evalOut = *foundEval
+						evalOut = foundEval.eval
+						parsedFindings = foundEval.parsedFindings
 					}
 				}
 				if err == nil && d.collabStore != nil && len(out.Transcript) > 0 && out.RecipientIdentity.IsComplete() {
@@ -556,13 +566,14 @@ func (d *roundDispatcher) LaunchRound(
 					}
 				}
 				results[idx] = modelExecResult{
-					alias:         item.alias,
-					origBaseline:  item.origEffort,
-					priorFindings: item.priorFindings,
-					priorFailed:   item.priorFailed,
-					outcome:       out,
-					eval:          evalOut,
-					err:           err,
+					alias:          item.alias,
+					origBaseline:   item.origEffort,
+					priorFindings:  item.priorFindings,
+					parsedFindings: parsedFindings,
+					priorFailed:    item.priorFailed,
+					outcome:        out,
+					eval:           evalOut,
+					err:            err,
 				}
 			}(i, in)
 		}
@@ -766,6 +777,46 @@ func commitCompletedRound(
 		// untracked fallback never mistakes the current round's CommandsRun for a late backfill.
 		diskFailed := recoverFailedVerifyCmds(persisted, r.alias, st)
 
+		var (
+			prevDigestByID    map[string]string
+			prevFindingByID   map[string]types.Finding
+			prevEmptyFindings []types.Finding
+			preExistingArchD  = map[string]string{}
+		)
+		if opts.expectedDenyPolicyDigest != "" {
+			if (persisted.GraphContextDenyPolicyDigest != "" && persisted.GraphContextDenyPolicyDigest != opts.expectedDenyPolicyDigest) ||
+				(st.EvaluatedDenyPolicyDigest != "" && st.EvaluatedDenyPolicyDigest != opts.expectedDenyPolicyDigest) {
+				persisted.DenyPolicyChanged = true
+			}
+			for _, ex := range st.ArchivedFindings {
+				ak := archivedFindingDenyKey(r.alias, ex)
+				if persisted.FindingDenyDigests == nil || strings.TrimSpace(persisted.FindingDenyDigests[ak]) == "" {
+					if d := lookupFindingDenyDigest(persisted, r.alias, ex, true); d != "" {
+						preExistingArchD[ak] = d
+					} else if d := lookupFindingDenyDigest(persisted, r.alias, ex, false); d != "" {
+						preExistingArchD[ak] = d
+					}
+				}
+			}
+			prevFindingByID = make(map[string]types.Finding, len(r.priorFindings))
+			prevDigestByID = make(map[string]string, len(r.priorFindings))
+			for _, pf := range r.priorFindings {
+				d := lookupFindingDenyDigest(persisted, r.alias, pf, false)
+				pid := strings.TrimSpace(pf.ID)
+				if pid == "" {
+					prevEmptyFindings = append(prevEmptyFindings, pf)
+					if d != "" && prevDigestByID[""] == "" {
+						prevDigestByID[""] = d
+					}
+					continue
+				}
+				prevFindingByID[pid] = pf
+				if d != "" {
+					prevDigestByID[pid] = d
+				}
+			}
+		}
+
 		st.Model = pr.model
 		st.LatestResult = pr.latestResult
 		st.LatestVerdict = pr.latestVerdict
@@ -796,6 +847,75 @@ func commitCompletedRound(
 				if !seenArch[key] {
 					seenArch[key] = true
 					st.ArchivedFindings = append(st.ArchivedFindings, pf)
+				}
+			}
+		}
+
+		if opts.expectedDenyPolicyDigest != "" {
+			if persisted.FindingDenyDigests == nil {
+				persisted.FindingDenyDigests = map[string]string{}
+			}
+			for ak, d := range preExistingArchD {
+				persisted.FindingDenyDigests[ak] = d
+			}
+			for _, pf := range opts.pendingArchivedBy[r.alias] {
+				ak := archivedFindingDenyKey(r.alias, pf)
+				if strings.TrimSpace(persisted.FindingDenyDigests[ak]) == "" {
+					pid := strings.TrimSpace(pf.ID)
+					origD := prevDigestByID[pid]
+					if origD == "" {
+						origD = strings.TrimSpace(st.EvaluatedDenyPolicyDigest)
+					}
+					if origD == "" {
+						origD = strings.TrimSpace(persisted.GraphContextDenyPolicyDigest)
+					}
+					if origD != "" {
+						persisted.FindingDenyDigests[ak] = origD
+					}
+				}
+			}
+
+			activePrefix := "active:" + strings.TrimSpace(r.alias) + ":"
+			for k := range persisted.FindingDenyDigests {
+				if strings.HasPrefix(k, activePrefix) {
+					delete(persisted.FindingDenyDigests, k)
+				}
+			}
+
+			if pr.latestResult != nil {
+				parsedByID := map[string][]types.Finding{}
+				for _, pf := range pr.parsedFindings {
+					pid := strings.TrimSpace(pf.ID)
+					parsedByID[pid] = append(parsedByID[pid], pf)
+				}
+				for _, f := range pr.latestResult.Findings {
+					fid := strings.TrimSpace(f.ID)
+					prev, hasPrev := prevFindingByID[fid]
+					if !hasPrev && fid == "" && len(prevEmptyFindings) > 0 {
+						prev = prevEmptyFindings[0]
+						hasPrev = true
+					}
+					if !hasPrev {
+						if idx := strings.LastIndex(fid, "#conflict-"); idx > 0 {
+							baseID := fid[:idx]
+							if bp, ok := prevFindingByID[baseID]; ok && bp.Location == f.Location {
+								prev = bp
+								hasPrev = true
+								fid = baseID
+							}
+						}
+					}
+					digestToStore := opts.expectedDenyPolicyDigest
+					if hasPrev {
+						prevD := prevDigestByID[fid]
+						if prevD != "" && prevD != opts.expectedDenyPolicyDigest {
+							parsedList := parsedByID[strings.TrimSpace(f.ID)]
+							if shouldKeepPriorFindingDenyDigest(f, prev, parsedList, pr.rolledBackByPostRound) {
+								digestToStore = prevD
+							}
+						}
+					}
+					persisted.FindingDenyDigests[activeFindingDenyKey(r.alias, f)] = digestToStore
 				}
 			}
 		}
@@ -1196,4 +1316,36 @@ func computeReviewerAttemptCostUSD(
 		}
 	}
 	return total
+}
+
+func shouldKeepPriorFindingDenyDigest(f, prev types.Finding, parsedList []types.Finding, rolledBackByPostRound bool) bool {
+	if len(parsedList) == 0 {
+		return true
+	}
+	if rolledBackByPostRound && (f == prev || f.Location == prev.Location) {
+		return true
+	}
+	if f == prev {
+		return true
+	}
+	if f.Location == prev.Location {
+		parsedMatchedPrevLoc := false
+		for _, p := range parsedList {
+			if p.Location == prev.Location {
+				parsedMatchedPrevLoc = true
+				break
+			}
+		}
+		if !parsedMatchedPrevLoc {
+			return true
+		}
+	}
+	if f.Summary == prev.Summary &&
+		f.Evidence == prev.Evidence &&
+		f.CounterexampleOrImpact == prev.CounterexampleOrImpact &&
+		f.WhyTestsMissedIt == prev.WhyTestsMissedIt &&
+		f.MinimalFix == prev.MinimalFix {
+		return true
+	}
+	return false
 }

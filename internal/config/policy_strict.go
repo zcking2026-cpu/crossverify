@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"crossverify/internal/pathutil"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
 
@@ -41,13 +43,7 @@ func WorkspaceIdentity(workspacePath string) (canonicalPath string, workspaceHas
 	if err != nil {
 		return "", "", err
 	}
-	normPath, err := NormalizeWorkspacePath(evalPath)
-	if err != nil {
-		return "", "", err
-	}
-	if normPath == "" && filepath.ToSlash(evalPath) == "/" {
-		normPath = "/"
-	}
+	normPath := formatCanonicalWorkspacePath(evalPath)
 	hashKey := normPath
 	if runtime.GOOS == "windows" {
 		hashKey = strings.ToLower(hashKey)
@@ -159,9 +155,23 @@ func LoadWorkspaceRepoPolicyStrict(workspaceRoot string) (repoCfg *RepoConfig, p
 		return nil, true, fmt.Errorf("repo config .crossverify.yaml exceeds maximum size of %d bytes", maxStrictRepoConfigBytes)
 	}
 
+	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var rc RepoConfig
-	if err := yaml.Unmarshal(data, &rc); err != nil {
+	if err := dec.Decode(&rc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return &RepoConfig{}, true, nil
+		}
 		return nil, true, fmt.Errorf("parse repo config .crossverify.yaml: %w", err)
+	}
+	var extra any
+	if err2 := dec.Decode(&extra); !errors.Is(err2, io.EOF) {
+		if err2 != nil {
+			return nil, true, fmt.Errorf("parse repo config .crossverify.yaml: trailing YAML content: %w", err2)
+		}
+		return nil, true, errors.New("parse repo config .crossverify.yaml: multiple YAML documents are not allowed")
+	}
+	if err := validateDenyGlobs(rc.DenyGlobs); err != nil {
+		return nil, true, fmt.Errorf("repo config .crossverify.yaml: %w", err)
 	}
 	return &rc, true, nil
 }
@@ -208,9 +218,21 @@ func ResolveWorkspacePolicyStrict(cfg *Config, workspaceRoot string) (*ResolvedW
 	var baseProj ProjectConfig
 	hasProj := len(matches) > 0
 	if hasProj {
+		for _, m := range matches {
+			if err := validateDenyGlobs(m.cfg.DenyGlobs); err != nil {
+				return nil, fmt.Errorf("project %q in config.yaml: %w", m.rawKey, err)
+			}
+			if _, err := normalizeEgressPolicy(m.cfg.EgressPolicy); err != nil {
+				return nil, fmt.Errorf("project %q in config.yaml: %w", m.rawKey, err)
+			}
+		}
 		baseProj = matches[0].cfg
 		for i := 1; i < len(matches); i++ {
-			if conflict := diffProjectConfigPolicy(baseProj, matches[i].cfg); conflict != "" {
+			conflict, cerr := diffProjectConfigPolicy(baseProj, matches[i].cfg)
+			if cerr != nil {
+				return nil, fmt.Errorf("project %q in config.yaml: %w", matches[i].rawKey, cerr)
+			}
+			if conflict != "" {
 				return nil, fmt.Errorf(
 					"conflicting project entries in config.yaml map to the same canonical workspace %q (%q vs %q): %s",
 					canonWS, matches[0].rawKey, matches[i].rawKey, conflict,
@@ -231,11 +253,17 @@ func ResolveWorkspacePolicyStrict(cfg *Config, workspaceRoot string) (*ResolvedW
 	if repoPresent && repoCfg != nil {
 		combinedGlobs = append(combinedGlobs, repoCfg.DenyGlobs...)
 	}
-	effectiveDenyGlobs := normalizeDenyGlobs(combinedGlobs)
+	effectiveDenyGlobs, err := normalizeDenyGlobs(combinedGlobs)
+	if err != nil {
+		return nil, err
+	}
 
 	var effectiveEgress EgressPolicy
 	if hasProj {
-		effectiveEgress = normalizeEgressPolicy(baseProj.EgressPolicy)
+		effectiveEgress, err = normalizeEgressPolicy(baseProj.EgressPolicy)
+		if err != nil {
+			return nil, fmt.Errorf("project %q in config.yaml: %w", matches[0].rawKey, err)
+		}
 	}
 
 	trustedCmds := map[string]types.VerifyCommand{}
@@ -299,6 +327,7 @@ func resolveExistingWorkspaceDir(workspacePath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace path %q: %w", workspacePath, err)
 	}
+	evalPath = canonicalizeExistingDiskSpelling(evalPath)
 	fi, err := os.Stat(evalPath)
 	if err != nil {
 		return "", fmt.Errorf("stat workspace path %q: %w", workspacePath, err)
@@ -333,7 +362,7 @@ func resolveCanonicalPathWithAnchor(p string, depth int) (canonicalPath string, 
 	abs = filepath.Clean(abs)
 
 	if resolved, eerr := filepath.EvalSymlinks(abs); eerr == nil {
-		cleanResolved := filepath.Clean(resolved)
+		cleanResolved := canonicalizeExistingDiskSpelling(filepath.Clean(resolved))
 		return cleanResolved, cleanResolved, nil
 	} else if !isNotExistErr(eerr) {
 		return "", "", fmt.Errorf("resolve symlinks for %q: %w", p, eerr)
@@ -360,7 +389,7 @@ func resolveCanonicalPathWithAnchor(p string, depth int) (canonicalPath string, 
 			if eerr != nil {
 				return "", "", fmt.Errorf("resolve ancestor %q: %w", cur, eerr)
 			}
-			resolvedAnc = filepath.Clean(resolvedAnc)
+			resolvedAnc = canonicalizeExistingDiskSpelling(filepath.Clean(resolvedAnc))
 			if len(tail) == 0 {
 				return resolvedAnc, resolvedAnc, nil
 			}
@@ -386,7 +415,7 @@ func followSymlinkTarget(linkPath, target string, tail []string, depth int) (str
 		if derr != nil {
 			return "", "", fmt.Errorf("resolve symlink parent %q: %w", linkPath, derr)
 		}
-		target = filepath.Join(dirAnc, target)
+		target = filepath.Join(canonicalizeExistingDiskSpelling(filepath.Clean(dirAnc)), target)
 	}
 	nextPath := target
 	if len(tail) > 0 {
@@ -449,21 +478,21 @@ func checkRawPathWorkspaceOverlap(canonWorkspace, rawPath string) error {
 	if rerr != nil {
 		return fmt.Errorf("resolve sessions directory %q: %w", rawPath, rerr)
 	}
-	if isWithinCanonicalWorkspace(canonWorkspace, canonFinal) {
+	if isWithinCanonicalWorkspace(canonWorkspace, canonFinal) || isWithinCanonicalWorkspace(canonFinal, canonWorkspace) {
 		return fmt.Errorf("%s: %q overlaps workspace %q", errWorkspaceStoreOverlapMsg, canonFinal, canonWorkspace)
 	}
 	canonFinalKnowledge, _, kerr := resolveCanonicalPathWithAnchor(filepath.Join(canonFinal, "knowledge"), 0)
 	if kerr != nil {
 		return fmt.Errorf("resolve knowledge directory for %q: %w", rawPath, kerr)
 	}
-	if isWithinCanonicalWorkspace(canonWorkspace, canonFinalKnowledge) {
+	if isWithinCanonicalWorkspace(canonWorkspace, canonFinalKnowledge) || isWithinCanonicalWorkspace(canonFinalKnowledge, canonWorkspace) {
 		return fmt.Errorf("%s: %q overlaps workspace %q", errWorkspaceStoreOverlapMsg, canonFinalKnowledge, canonWorkspace)
 	}
 	return nil
 }
 
 func checkCandidateAndNonExistentParents(canonWorkspace, candidate, existingAnchor string) error {
-	if isWithinCanonicalWorkspace(canonWorkspace, candidate) {
+	if isWithinCanonicalWorkspace(canonWorkspace, candidate) || isWithinCanonicalWorkspace(candidate, canonWorkspace) {
 		return fmt.Errorf("%s: %q overlaps workspace %q", errWorkspaceStoreOverlapMsg, candidate, canonWorkspace)
 	}
 	cur := filepath.Clean(candidate)
@@ -482,11 +511,29 @@ func checkCandidateAndNonExistentParents(canonWorkspace, candidate, existingAnch
 }
 
 func isWithinCanonicalWorkspace(canonWorkspace, candidate string) bool {
+	if canonWorkspace == "" || candidate == "" {
+		return false
+	}
 	if pathutil.IsWithinCanonicalRoot(canonWorkspace, candidate) {
 		return true
 	}
 	if runtime.GOOS == "windows" {
-		return pathutil.IsWithinCanonicalRoot(strings.ToLower(canonWorkspace), strings.ToLower(candidate))
+		if pathutil.IsWithinCanonicalRoot(strings.ToLower(canonWorkspace), strings.ToLower(candidate)) {
+			return true
+		}
+	}
+	if fiRoot, err := os.Stat(canonWorkspace); err == nil {
+		cur := filepath.Clean(candidate)
+		for cur != "" {
+			if fiCur, cerr := os.Stat(cur); cerr == nil && os.SameFile(fiRoot, fiCur) {
+				return true
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
 	}
 	return false
 }
@@ -494,20 +541,125 @@ func isWithinCanonicalWorkspace(canonWorkspace, candidate string) bool {
 func sameCanonicalPath(a, b string) bool {
 	ca := filepath.Clean(a)
 	cb := filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	if fiA, errA := os.Stat(ca); errA == nil {
+		if fiB, errB := os.Stat(cb); errB == nil {
+			return os.SameFile(fiA, fiB)
+		}
+	}
 	if runtime.GOOS == "windows" {
 		return strings.EqualFold(ca, cb)
 	}
-	return ca == cb
+	return false
 }
 
 func equalCanonicalWorkspacePaths(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if runtime.GOOS == "windows" {
+	if a == b {
+		return true
+	}
+	pa := filepath.FromSlash(a)
+	pb := filepath.FromSlash(b)
+	fiA, errA := os.Stat(pa)
+	fiB, errB := os.Stat(pb)
+	if errA == nil && errB == nil {
+		return os.SameFile(fiA, fiB)
+	}
+	if runtime.GOOS == "windows" && errA != nil && errB != nil {
 		return strings.EqualFold(a, b)
 	}
-	return a == b
+	return false
+}
+
+// canonicalizeExistingDiskSpelling walks an existing symlink-resolved absolute path from its
+// volume/root downward and replaces each segment with its exact on-disk directory entry name
+// confirmed by os.SameFile. On case-insensitive volumes (macOS APFS/HFS+, Windows NTFS), this
+// recovers a single canonical spelling for case aliases while keeping distinct-inode directories
+// strictly separate on case-sensitive filesystems.
+func canonicalizeExistingDiskSpelling(resolved string) string {
+	clean := filepath.Clean(resolved)
+	if clean == "" || clean == "." {
+		return clean
+	}
+	vol := filepath.VolumeName(clean)
+	rest := clean[len(vol):]
+	sep := string(os.PathSeparator)
+	if !strings.HasPrefix(rest, sep) {
+		return clean
+	}
+	cur := vol + sep
+	trimmedRest := strings.TrimLeft(rest, sep)
+	if trimmedRest == "" {
+		return cur
+	}
+	for _, seg := range strings.Split(trimmedRest, sep) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		nextCand := filepath.Join(cur, seg)
+		resolvedSeg, ok := canonicalizeDiskSegment(cur, seg, nextCand)
+		if !ok {
+			cur = nextCand
+			continue
+		}
+		cur = filepath.Join(cur, resolvedSeg)
+	}
+	return filepath.Clean(cur)
+}
+
+func canonicalizeDiskSegment(parentDir, seg, candPath string) (string, bool) {
+	candInfo, err := os.Lstat(candPath)
+	if err != nil {
+		return seg, false
+	}
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return seg, false
+	}
+	for _, entry := range entries {
+		if entry.Name() == seg && entrySameFile(parentDir, entry, candInfo) {
+			return entry.Name(), true
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == seg || !strings.EqualFold(name, seg) {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 || (runtime.GOOS == "windows" && entry.Type()&os.ModeIrregular != 0) {
+			continue
+		}
+		if entrySameFile(parentDir, entry, candInfo) {
+			return name, true
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == seg || strings.EqualFold(name, seg) {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 || (runtime.GOOS == "windows" && entry.Type()&os.ModeIrregular != 0) {
+			continue
+		}
+		if entrySameFile(parentDir, entry, candInfo) {
+			return name, true
+		}
+	}
+	return seg, false
+}
+
+func entrySameFile(parentDir string, entry os.DirEntry, candInfo os.FileInfo) bool {
+	if info, err := entry.Info(); err == nil && os.SameFile(candInfo, info) {
+		return true
+	}
+	if info, err := os.Lstat(filepath.Join(parentDir, entry.Name())); err == nil && os.SameFile(candInfo, info) {
+		return true
+	}
+	return false
 }
 
 func formatCanonicalWorkspacePath(abs string) string {
@@ -539,40 +691,46 @@ func normalizeProjectConfigKey(rawKey string) (string, bool) {
 	return "", false
 }
 
-func normalizeDenyGlobs(in []string) []string {
+func validateDenyGlobs(globs []string) error {
+	for i, g := range globs {
+		if err := sandbox.ValidateDenyGlob(g); err != nil {
+			return fmt.Errorf("deny_globs[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func normalizeDenyGlobs(in []string) ([]string, error) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
-	for _, g := range in {
-		v := strings.TrimSpace(g)
-		if v == "" {
-			continue
+	for i, g := range in {
+		if err := sandbox.ValidateDenyGlob(g); err != nil {
+			return nil, fmt.Errorf("deny_globs[%d]: %w", i, err)
 		}
+		v := strings.TrimSpace(g)
 		if _, dup := seen[v]; dup {
 			continue
 		}
 		seen[v] = struct{}{}
 		out = append(out, v)
 	}
-	if len(out) == 0 {
-		return nil
-	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }
 
-func normalizeCaseInsensitiveList(in []string) []string {
+func normalizeCaseInsensitiveList(field string, in []string) ([]string, error) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
-	for _, item := range in {
+	for i, item := range in {
 		v := strings.ToLower(strings.TrimSpace(item))
 		if v == "" {
-			continue
+			return nil, fmt.Errorf("%s[%d]: entry must not be empty or whitespace", field, i)
 		}
 		if _, dup := seen[v]; dup {
 			continue
@@ -580,22 +738,27 @@ func normalizeCaseInsensitiveList(in []string) []string {
 		seen[v] = struct{}{}
 		out = append(out, v)
 	}
-	if len(out) == 0 {
-		return nil
-	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }
 
-func normalizeEgressPolicy(ep *EgressPolicy) EgressPolicy {
+func normalizeEgressPolicy(ep *EgressPolicy) (EgressPolicy, error) {
 	if ep == nil {
-		return EgressPolicy{}
+		return EgressPolicy{}, nil
+	}
+	providers, err := normalizeCaseInsensitiveList("egress_policy.allowed_providers", ep.AllowedProviders)
+	if err != nil {
+		return EgressPolicy{}, err
+	}
+	hosts, err := normalizeCaseInsensitiveList("egress_policy.allowed_hosts", ep.AllowedHosts)
+	if err != nil {
+		return EgressPolicy{}, err
 	}
 	return EgressPolicy{
 		LocalOnly:        ep.LocalOnly,
-		AllowedProviders: normalizeCaseInsensitiveList(ep.AllowedProviders),
-		AllowedHosts:     normalizeCaseInsensitiveList(ep.AllowedHosts),
-	}
+		AllowedProviders: providers,
+		AllowedHosts:     hosts,
+	}, nil
 }
 
 func normalizeVerifyCommandsForCompare(in map[string]types.VerifyCommand) map[string]types.VerifyCommand {
@@ -616,29 +779,41 @@ func normalizeVerifyCommandsForCompare(in map[string]types.VerifyCommand) map[st
 	return out
 }
 
-func diffProjectConfigPolicy(a, b ProjectConfig) string {
-	globsA := normalizeDenyGlobs(a.DenyGlobs)
-	globsB := normalizeDenyGlobs(b.DenyGlobs)
+func diffProjectConfigPolicy(a, b ProjectConfig) (string, error) {
+	globsA, err := normalizeDenyGlobs(a.DenyGlobs)
+	if err != nil {
+		return "", err
+	}
+	globsB, err := normalizeDenyGlobs(b.DenyGlobs)
+	if err != nil {
+		return "", err
+	}
 	if !slices.Equal(globsA, globsB) {
-		return fmt.Sprintf("deny_globs conflict (%v vs %v)", globsA, globsB)
+		return fmt.Sprintf("deny_globs conflict (%v vs %v)", globsA, globsB), nil
 	}
 
-	egA := normalizeEgressPolicy(a.EgressPolicy)
-	egB := normalizeEgressPolicy(b.EgressPolicy)
+	egA, err := normalizeEgressPolicy(a.EgressPolicy)
+	if err != nil {
+		return "", err
+	}
+	egB, err := normalizeEgressPolicy(b.EgressPolicy)
+	if err != nil {
+		return "", err
+	}
 	if egA.LocalOnly != egB.LocalOnly {
-		return fmt.Sprintf("egress_policy.local_only conflict (%v vs %v)", egA.LocalOnly, egB.LocalOnly)
+		return fmt.Sprintf("egress_policy.local_only conflict (%v vs %v)", egA.LocalOnly, egB.LocalOnly), nil
 	}
 	if !slices.Equal(egA.AllowedProviders, egB.AllowedProviders) {
-		return fmt.Sprintf("egress_policy.allowed_providers conflict (%v vs %v)", egA.AllowedProviders, egB.AllowedProviders)
+		return fmt.Sprintf("egress_policy.allowed_providers conflict (%v vs %v)", egA.AllowedProviders, egB.AllowedProviders), nil
 	}
 	if !slices.Equal(egA.AllowedHosts, egB.AllowedHosts) {
-		return fmt.Sprintf("egress_policy.allowed_hosts conflict (%v vs %v)", egA.AllowedHosts, egB.AllowedHosts)
+		return fmt.Sprintf("egress_policy.allowed_hosts conflict (%v vs %v)", egA.AllowedHosts, egB.AllowedHosts), nil
 	}
 
 	cmdsA := normalizeVerifyCommandsForCompare(a.VerifyCommands)
 	cmdsB := normalizeVerifyCommandsForCompare(b.VerifyCommands)
 	if len(cmdsA) != len(cmdsB) {
-		return fmt.Sprintf("verify_commands conflict (%d vs %d commands)", len(cmdsA), len(cmdsB))
+		return fmt.Sprintf("verify_commands conflict (%d vs %d commands)", len(cmdsA), len(cmdsB)), nil
 	}
 	cmdKeys := make([]string, 0, len(cmdsA))
 	for k := range cmdsA {
@@ -649,21 +824,21 @@ func diffProjectConfigPolicy(a, b ProjectConfig) string {
 		va := cmdsA[k]
 		vb, ok := cmdsB[k]
 		if !ok {
-			return fmt.Sprintf("verify_commands conflict (missing command %q)", k)
+			return fmt.Sprintf("verify_commands conflict (missing command %q)", k), nil
 		}
 		if !slices.Equal(va.Cmd, vb.Cmd) {
-			return fmt.Sprintf("verify_commands[%q].cmd conflict (%v vs %v)", k, va.Cmd, vb.Cmd)
+			return fmt.Sprintf("verify_commands[%q].cmd conflict (%v vs %v)", k, va.Cmd, vb.Cmd), nil
 		}
 		if va.TimeoutSeconds != vb.TimeoutSeconds {
-			return fmt.Sprintf("verify_commands[%q].timeout_seconds conflict (%d vs %d)", k, va.TimeoutSeconds, vb.TimeoutSeconds)
+			return fmt.Sprintf("verify_commands[%q].timeout_seconds conflict (%d vs %d)", k, va.TimeoutSeconds, vb.TimeoutSeconds), nil
 		}
 	}
 
 	shaA := strings.ToLower(strings.TrimSpace(a.TrustedRepoSHA256))
 	shaB := strings.ToLower(strings.TrimSpace(b.TrustedRepoSHA256))
 	if shaA != shaB {
-		return fmt.Sprintf("trusted_sha256 conflict (%q vs %q)", shaA, shaB)
+		return fmt.Sprintf("trusted_sha256 conflict (%q vs %q)", shaA, shaB), nil
 	}
 
-	return ""
+	return "", nil
 }

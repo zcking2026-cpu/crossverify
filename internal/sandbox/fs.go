@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"crossverify/internal/pathutil"
 	"crossverify/internal/types"
@@ -561,9 +562,42 @@ func (s *Sandbox) ReadWorkspaceBytes(relPath string) (data []byte, sha256Hex str
 	return data, types.SHA256Hex(data), relSlash, info, nil
 }
 
+var (
+	walkDirFn   = filepath.WalkDir
+	walkLstatFn = os.Lstat
+)
+
+func (s *Sandbox) shouldSkipWalkErrorEntry(relSlash, name string, d fs.DirEntry) bool {
+	if relSlash == "" || relSlash == "." {
+		return false
+	}
+	segs := strings.Split(relSlash, "/")
+	for i := 0; i < len(segs)-1; i++ {
+		ancRel := strings.Join(segs[:i+1], "/")
+		if s.shouldSkipDir(ancRel, segs[i]) || s.isSensitiveDirSubtree(ancRel, segs[i]) {
+			return true
+		}
+	}
+	if d != nil {
+		if d.Type()&os.ModeSymlink != 0 || d.Type()&fs.ModeIrregular != 0 {
+			return true
+		}
+		if d.IsDir() {
+			return s.shouldSkipDir(relSlash, name) || s.isSensitiveDirSubtree(relSlash, name)
+		}
+		if !d.Type().IsRegular() {
+			return true
+		}
+		return s.isSensitive(relSlash)
+	}
+	return s.shouldSkipDir(relSlash, name) || s.isSensitiveDirSubtree(relSlash, name) || s.isSensitive(relSlash)
+}
+
 // WalkWorkspaceFiles performs a bounded, deny-filtered walk of regular files under s.root.
 // It skips noise/ignored directories, symlinks, reparse points, non-regular files, and sensitive
 // paths, stopping cleanly with truncated=true when regular non-denied files would exceed maxFiles.
+// Unexpected filesystem enumeration or stat errors on non-skipped paths (including os.ErrNotExist
+// for an observed entry) are returned rather than silently producing a partial inventory.
 // Returned entries are sorted lexicographically by RelPath.
 func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry, truncated bool, err error) {
 	if s == nil {
@@ -577,12 +611,28 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 	}
 
 	entries = make([]WorkspaceFileEntry, 0)
-	walkErr := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, werr error) error {
+	walkErr := walkDirFn(s.root, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			if p == s.root {
-				return werr
+				return fmt.Errorf("walk workspace root: %w", werr)
 			}
-			return nil
+			if pathutil.IsWithinCanonicalRoot(s.root, p) {
+				if rel, rerr := filepath.Rel(s.root, p); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+					relSlash := filepath.ToSlash(rel)
+					name := filepath.Base(p)
+					if d != nil && d.Name() != "" {
+						name = d.Name()
+					}
+					if s.shouldSkipWalkErrorEntry(relSlash, name, d) {
+						if d != nil && d.IsDir() {
+							return filepath.SkipDir
+						}
+						return nil
+					}
+					return fmt.Errorf("walk workspace %q: %w", relSlash, werr)
+				}
+			}
+			return fmt.Errorf("walk workspace %q: %w", p, werr)
 		}
 		if p == s.root {
 			return nil
@@ -613,11 +663,14 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 			if s.shouldSkipDir(relSlash, d.Name()) {
 				return filepath.SkipDir
 			}
-			dirInfo, lerr := os.Lstat(p)
-			if lerr != nil || dirInfo.Mode().Type() != fs.ModeDir {
+			if s.isSensitiveDirSubtree(relSlash, d.Name()) {
 				return filepath.SkipDir
 			}
-			if s.isSensitiveDirSubtree(relSlash, d.Name()) {
+			dirInfo, lerr := walkLstatFn(p)
+			if lerr != nil {
+				return fmt.Errorf("walk workspace lstat dir %q: %w", relSlash, lerr)
+			}
+			if dirInfo.Mode().Type() != fs.ModeDir {
 				return filepath.SkipDir
 			}
 			return nil
@@ -630,9 +683,9 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 			return nil
 		}
 
-		linfo, lerr := os.Lstat(p)
+		linfo, lerr := walkLstatFn(p)
 		if lerr != nil {
-			return nil
+			return fmt.Errorf("walk workspace lstat file %q: %w", relSlash, lerr)
 		}
 		if linfo.Mode()&os.ModeSymlink != 0 || linfo.IsDir() || !linfo.Mode().IsRegular() {
 			return nil
@@ -1364,6 +1417,117 @@ func (s *Sandbox) ListDir(relPath string, maxDepth int) ([]string, error) {
 	})
 	sort.Strings(entries)
 	return entries, err
+}
+
+// ValidateDenyGlob validates pattern against the exact glob grammar supported by matchGlob.
+// Deny globs use POSIX '/' path separators so validation is identical across Windows and Unix
+// (trailing or prefix backslashes are never silently rewritten to '/').
+func ValidateDenyGlob(pattern string) error {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return errors.New("deny glob pattern must not be empty")
+	}
+	if strings.Contains(p, "**") {
+		if strings.Count(p, "**") > 1 {
+			return fmt.Errorf("invalid deny glob %q: multiple '**' wildcards are not supported", pattern)
+		}
+		parts := strings.Split(p, "**")
+		prefix, suffix := parts[0], parts[1]
+		if prefix != "" {
+			if !strings.HasSuffix(prefix, "/") {
+				return fmt.Errorf("invalid deny glob %q: prefix before '**' must end with '/'", pattern)
+			}
+			if strings.ContainsAny(prefix, "*?[]\\") {
+				return fmt.Errorf("invalid deny glob %q: prefix before '**' must not contain glob metacharacters", pattern)
+			}
+		}
+		if suffix != "" {
+			if !strings.HasPrefix(suffix, "/") {
+				return fmt.Errorf("invalid deny glob %q: suffix after '**' must start with '/'", pattern)
+			}
+			trimmedSuffix := strings.TrimPrefix(suffix, "/")
+			if err := validateGlobSyntax(trimmedSuffix); err != nil {
+				return fmt.Errorf("invalid deny glob %q: %w", pattern, err)
+			}
+		}
+		return nil
+	}
+	if err := validateGlobSyntax(p); err != nil {
+		return fmt.Errorf("invalid deny glob %q: %w", pattern, err)
+	}
+	return nil
+}
+
+func validateGlobSyntax(p string) error {
+	if _, err := path.Match(p, "probe"); err != nil {
+		return err
+	}
+	// Go's path.Match accepts inverted character ranges like [z-a] (which never match);
+	// reject them so deny globs cannot silently fail to protect files.
+	for i := 0; i < len(p); {
+		switch p[i] {
+		case '\\':
+			i++
+			if i >= len(p) {
+				return path.ErrBadPattern
+			}
+			_, n := utf8.DecodeRuneInString(p[i:])
+			i += n
+		case '[':
+			i++
+			if i < len(p) && p[i] == '^' {
+				i++
+			}
+			nrange := 0
+			for {
+				if i < len(p) && p[i] == ']' && nrange > 0 {
+					i++
+					break
+				}
+				lo, next, err := scanGlobClassRune(p, i)
+				if err != nil {
+					return err
+				}
+				i = next
+				if i < len(p) && p[i] == '-' {
+					hi, nextHi, err := scanGlobClassRune(p, i+1)
+					if err != nil {
+						return err
+					}
+					if lo > hi {
+						return fmt.Errorf("%w: inverted character range %q-%q", path.ErrBadPattern, lo, hi)
+					}
+					i = nextHi
+				}
+				nrange++
+			}
+		default:
+			_, n := utf8.DecodeRuneInString(p[i:])
+			i += n
+		}
+	}
+	return nil
+}
+
+func scanGlobClassRune(p string, i int) (rune, int, error) {
+	if i >= len(p) || p[i] == '-' || p[i] == ']' {
+		return 0, i, path.ErrBadPattern
+	}
+	if p[i] == '\\' {
+		i++
+		if i >= len(p) {
+			return 0, i, path.ErrBadPattern
+		}
+	}
+	r, n := utf8.DecodeRuneInString(p[i:])
+	if r == utf8.RuneError && n == 1 {
+		return 0, i, path.ErrBadPattern
+	}
+	i += n
+	if i >= len(p) {
+		return 0, i, path.ErrBadPattern
+	}
+	return r, i, nil
 }
 
 func matchGlob(pattern, relSlash string) bool {

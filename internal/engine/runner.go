@@ -20,6 +20,60 @@ import (
 	"crossverify/internal/types"
 )
 
+// beforeSendAbortError wraps a caller-supplied BeforeSend rejection so callers
+// can match both their original error and ErrBeforeSendAborted, while also
+// matching ErrEgressPolicyDenied so IsFailoverEligible and retry helpers always
+// classify it as terminal, non-retryable, and ineligible for failover.
+type beforeSendAbortError struct {
+	err error
+}
+
+func (e *beforeSendAbortError) Error() string {
+	if e == nil || e.err == nil {
+		return ErrBeforeSendAborted.Error()
+	}
+	return fmt.Sprintf("%s: %v", ErrBeforeSendAborted.Error(), e.err)
+}
+
+func (e *beforeSendAbortError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func (e *beforeSendAbortError) Is(target error) bool {
+	return target == ErrBeforeSendAborted || target == ErrEgressPolicyDenied
+}
+
+// beforeSendInternalAbort is returned solely inside DoWithRetryAndBreaker's
+// sendFn closure when BeforeSend rejects a send. Matching ErrEgressPolicyDenied
+// guarantees CostLedger.Release(resID) and blocks retries; matching
+// context.Canceled (alongside canceling the per-send child context) ensures
+// CircuitBreaker.CancelProbe() runs without recording a spurious provider
+// failure or false probe success.
+type beforeSendInternalAbort struct {
+	err error
+}
+
+func (e *beforeSendInternalAbort) Error() string {
+	if e == nil || e.err == nil {
+		return ErrBeforeSendAborted.Error()
+	}
+	return fmt.Sprintf("%s: %v", ErrBeforeSendAborted.Error(), e.err)
+}
+
+func (e *beforeSendInternalAbort) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func (e *beforeSendInternalAbort) Is(target error) bool {
+	return target == ErrBeforeSendAborted || target == ErrEgressPolicyDenied || target == context.Canceled
+}
+
 // MultiProviderEngine orchestrates reviewer turns across all 5 concrete ProviderAdapters,
 // enforcing egress policies, per-send cost reservations, circuit breakers, digest-bound
 // warm-resume, read-only tool memoization, and grace-turn byte bounds without importing gate.
@@ -496,7 +550,7 @@ func (m *MultiProviderEngine) runRoundWithTuning(ctx context.Context, req RoundR
 
 		lastErr = err
 		lastOut = out
-		if !req.AllowFailover || !IsFailoverEligible(err) {
+		if !req.AllowFailover || errors.Is(err, ErrBeforeSendAborted) || !IsFailoverEligible(err) {
 			return RoundOutcome{
 				WinningCandidateIndex:  idx,
 				FinalTurn:              out.FinalTurn,
@@ -855,7 +909,10 @@ func (m *MultiProviderEngine) runSingleCandidate(
 		}
 
 		chatCtx := WithEgressPolicy(ctx, req.EgressPolicy)
-		resp, sendErr := DoWithRetryAndBreaker(chatCtx, RetryOptions{
+		sendCtx, cancelSend := context.WithCancel(chatCtx)
+		var beforeSendErr error
+		sentAnyCall := false
+		resp, sendErr := DoWithRetryAndBreaker(sendCtx, RetryOptions{
 			Provider:            adapter.Name(),
 			Model:               req.Target.Model,
 			AuditID:             req.AuditID,
@@ -872,11 +929,26 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			BaseDelay:           tuning.retryBackoffBase,
 			MaxDelay:            m.retryBackoffMax,
 		}, func(callCtx context.Context) (ProviderChatResponse, error) {
+			if req.BeforeSend != nil {
+				if preErr := req.BeforeSend(callCtx); preErr != nil {
+					beforeSendErr = preErr
+					cancelSend()
+					return ProviderChatResponse{}, &beforeSendInternalAbort{err: preErr}
+				}
+			}
+			sentAnyCall = true
 			return adapter.Chat(WithEgressPolicy(callCtx, req.EgressPolicy), chatReq)
 		})
+		cancelSend()
 		if sendErr == nil {
 			candUsage.Add(resp.Usage)
 		} else {
+			if beforeSendErr != nil {
+				if sentAnyCall {
+					candUsage.Add(types.TokenUsage{Calls: 1})
+				}
+				return failOutcome(&beforeSendAbortError{err: beforeSendErr})
+			}
 			candUsage.Add(types.TokenUsage{Calls: 1})
 			return failOutcome(sendErr)
 		}

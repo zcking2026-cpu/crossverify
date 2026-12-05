@@ -1691,3 +1691,755 @@ func TestProjectOverlapGuardAndINV1PassBindingUntouched(t *testing.T) {
 		}
 	})
 }
+
+// -----------------------------------------------------------------------------
+// 7. Batch C F-001 (3-Round Gate-Restored & Archived Scrub), F-003 (BeforeSend
+//    Mid-Round Policy Drift), and Batch B F-005 (Structured Cross-Session Paths)
+// -----------------------------------------------------------------------------
+
+func TestDenyPolicy3RoundGateRestoredAndArchivedScrubbedOnWire(t *testing.T) {
+	ws := t.TempDir()
+	const canarySecret = "SECRET_VAULT_3ROUND_CANARY_8888"
+
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/threeround\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "internal", "secret"), 0o700); err != nil {
+		t.Fatalf("mkdir internal/secret: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc App() string { return \"app\" }\n"), 0o600); err != nil {
+		t.Fatalf("write pkg/app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "internal", "secret", "vault.go"), []byte("package secret\n\n// "+canarySecret+"\nfunc Vault() string { return \"v\" }\n"), 0o600); err != nil {
+		t.Fatalf("write vault.go: %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		phase       atomic.Int32
+		roundBodies = map[int32][]string{}
+	)
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodyStr := string(raw)
+		curPhase := phase.Load()
+		mu.Lock()
+		roundBodies[curPhase] = append(roundBodies[curPhase], bodyStr)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		hasToolResult := strings.Contains(bodyStr, `"role":"tool"`)
+
+		switch curPhase {
+		case 1:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r1_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`}},
+								{"id": "r1_t2", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"internal/secret/vault.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			r1 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Found issues in vault and inline arch",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Blocked by open findings",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "RISKY", CodebaseEvidence: []string{"pkg/app.go:3"}},
+						{OptionID: "B", Title: "Opt B", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:3"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "RISKY", CodebaseEvidence: []string{"internal/secret/vault.go:3"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  3,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						OptionID:               "A",
+						Location:               "internal/secret/vault.go:3",
+						Summary:                "Vault exposes " + canarySecret,
+						Evidence:               "internal/secret/vault.go:3 " + canarySecret,
+						CounterexampleOrImpact: "Attacker reads " + canarySecret,
+						MinimalFix:             "Remove " + canarySecret,
+					},
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "B",
+						Location:               "pkg/app.go:3",
+						Summary:                "Safe finding in app.go",
+						Evidence:               "pkg/app.go:3",
+						CounterexampleOrImpact: "Minor return mismatch",
+					},
+					{
+						ID:                     "F-ARCH",
+						Stage:                  3,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						OptionID:               "C",
+						Location:               "internal/secret/vault.go:3",
+						Summary:                "Option C depends on vault " + canarySecret,
+						Evidence:               "internal/secret/vault.go:3 " + canarySecret,
+						CounterexampleOrImpact: "Option C leaks " + canarySecret,
+					},
+					{
+						ID:                     "F-INLINE",
+						Stage:                  3,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						OptionID:               "A",
+						Location:               "inline:architecture",
+						Summary:                "Inline note mentioning " + canarySecret,
+						Evidence:               "inline context " + canarySecret,
+						CounterexampleOrImpact: "Leaks " + canarySecret,
+					},
+				},
+			}
+			b, _ := json.Marshal(r1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 60, "total_tokens": 160},
+			})
+			return
+
+		case 2:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r2_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			// Cold-start Round 2 reviewer OMITS F-001 and F-INLINE (so Gate Rule 1 restores both verbatim server-side!).
+			r2 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Option C removed; only F-002 reported",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Keeping F-002 open",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:3"}},
+						{OptionID: "B", Title: "Opt B", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:3"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "B",
+						Location:               "pkg/app.go:3",
+						Summary:                "Safe finding in app.go",
+						Evidence:               "pkg/app.go:3",
+						CounterexampleOrImpact: "Minor return mismatch",
+					},
+				},
+			}
+			b, _ := json.Marshal(r2)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+			return
+
+		default:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r3_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			r3 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Round 3 still fails due to restored open findings",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Still blocked",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:3"}},
+						{OptionID: "B", Title: "Opt B", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:3"}},
+					},
+				},
+				Findings: []types.Finding{
+					{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "inline:redacted", Summary: "still open", Evidence: "redacted", CounterexampleOrImpact: "open"},
+					{ID: "F-002", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, OptionID: "B", Location: "pkg/app.go:3", Summary: "Safe finding in app.go", Evidence: "pkg/app.go:3", CounterexampleOrImpact: "Minor return mismatch"},
+					{ID: "F-INLINE", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "inline:redacted", Summary: "still open", Evidence: "redacted", CounterexampleOrImpact: "open"},
+				},
+			}
+			b, _ := json.Marshal(r3)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"pol3prov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 10,
+		},
+	}
+	cfg.Models = []types.ModelConfig{{
+		Alias:     "pol3-model",
+		Family:    "openai",
+		Engine:    "multi-provider",
+		Provider:  "pol3prov",
+		Model:     "gpt-pol3",
+		APIFormat: config.APIFormatOpenAIChat,
+	}}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// Round 1 under permissive policy D1.
+	r1Resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Evaluate options with graph",
+		AuditType:     types.AuditOptionSelection,
+		ArtifactText:  "Choose between A, B, C",
+		Options: []types.CandidateOption{
+			{ID: "A", Title: "Opt A", Summary: "Uses A"},
+			{ID: "B", Title: "Opt B", Summary: "Uses B"},
+			{ID: "C", Title: "Opt C", Summary: "Uses C"},
+		},
+		FocusPaths:        []string{"pkg/app.go", "internal/secret/vault.go"},
+		CallerFamily:      "anthropic",
+		Models:            []string{"pol3-model"},
+		UseKnowledgeGraph: boolPtr(true),
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("Round 1 StartAudit: %v", err)
+	}
+	if r1Resp.Status != types.JobCompleted || r1Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 status=%s verdict=%s err=%s", r1Resp.Status, r1Resp.Verdict, r1Resp.Error)
+	}
+	r1Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 1 session: %v", err)
+	}
+	d1 := r1Sess.GraphContextDenyPolicyDigest
+	if d1 == "" {
+		t.Fatalf("expected non-empty D1 GraphContextDenyPolicyDigest")
+	}
+
+	// Tighten .crossverify.yaml to deny internal/secret/** before Round 2 -> D2.
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"internal/secret/**\"\n"), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml: %v", err)
+	}
+
+	// Round 2: remove option C (archiving F-ARCH) and have cold-start reviewer OMIT F-001 & F-INLINE.
+	phase.Store(2)
+	r2Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Removed option C; please re-evaluate A and B",
+		Options: []types.CandidateOption{
+			{ID: "A", Title: "Opt A", Summary: "Uses A"},
+			{ID: "B", Title: "Opt B", Summary: "Uses B"},
+		},
+		ColdStart:   false,
+		WaitSeconds: intPtr(10),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Round 2 Reverify: %v", err)
+	}
+	if r2Resp.Status != types.JobCompleted || r2Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 2 status=%s verdict=%s err=%s (expected FAIL due to Gate Rule 1 restoring F-001)", r2Resp.Status, r2Resp.Verdict, r2Resp.Error)
+	}
+
+	r2Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 2 session: %v", err)
+	}
+	d2 := r2Sess.GraphContextDenyPolicyDigest
+	if d2 == "" || d2 == d1 {
+		t.Fatalf("expected updated D2 digest != D1 (%s vs %s)", d2, d1)
+	}
+	// Verify authoritative server-side findings remain intact after Round 2 (Gate Rule 1 restored F-001 & F-INLINE verbatim, F-ARCH archived).
+	r2St := r2Sess.Reviewers["pol3-model"]
+	if len(r2St.ArchivedFindings) != 1 || r2St.ArchivedFindings[0].ID != "F-ARCH" ||
+		r2St.ArchivedFindings[0].Location != "internal/secret/vault.go:3" ||
+		!strings.Contains(r2St.ArchivedFindings[0].Summary, canarySecret) {
+		t.Fatalf("expected intact authoritative archived F-ARCH after Round 2, got %+v", r2St.ArchivedFindings)
+	}
+	var foundRestoredF001, foundRestoredFInline bool
+	for _, f := range r2St.LatestResult.Findings {
+		if f.ID == "F-001" {
+			foundRestoredF001 = true
+			if f.Location != "internal/secret/vault.go:3" || !strings.Contains(f.Summary, canarySecret) {
+				t.Fatalf("expected intact Gate-restored F-001 server-side, got %+v", f)
+			}
+		}
+		if f.ID == "F-INLINE" {
+			foundRestoredFInline = true
+			if f.Location != "inline:architecture" || !strings.Contains(f.Summary, canarySecret) {
+				t.Fatalf("expected intact Gate-restored F-INLINE server-side, got %+v", f)
+			}
+		}
+	}
+	if !foundRestoredF001 || !foundRestoredFInline {
+		t.Fatalf("expected Gate Rule 1 to restore F-001 and F-INLINE, got %+v", r2St.LatestResult.Findings)
+	}
+	if gotD := r2Sess.FindingDenyDigests[activeFindingDenyKey("pol3-model", types.Finding{ID: "F-001"})]; gotD != d1 {
+		t.Fatalf("expected Gate-restored F-001 to retain D1 (%s), got %q", d1, gotD)
+	}
+	if gotD := r2Sess.FindingDenyDigests[activeFindingDenyKey("pol3-model", types.Finding{ID: "F-INLINE"})]; gotD != d1 {
+		t.Fatalf("expected Gate-restored F-INLINE to retain D1 (%s), got %q", d1, gotD)
+	}
+	if gotD := r2Sess.FindingDenyDigests[archivedFindingDenyKey("pol3-model", types.Finding{ID: "F-ARCH", OptionID: "C"})]; gotD != d1 {
+		t.Fatalf("expected archived F-ARCH to retain D1 (%s), got %q", d1, gotD)
+	}
+
+	// Round 3: STILL under the SAME tightened deny policy D2!
+	phase.Store(3)
+	r3Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Round 3 check under same tightened policy",
+		ColdStart:      false,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Round 3 Reverify: %v", err)
+	}
+	if r3Resp.Status != types.JobCompleted {
+		t.Fatalf("Round 3 status=%s err=%s", r3Resp.Status, r3Resp.Error)
+	}
+
+	mu.Lock()
+	r2Bodies := append([]string(nil), roundBodies[2]...)
+	r3Bodies := append([]string(nil), roundBodies[3]...)
+	mu.Unlock()
+	if len(r2Bodies) == 0 || len(r3Bodies) == 0 {
+		t.Fatalf("expected non-empty HTTP request logs for Round 2 (%d) and Round 3 (%d)", len(r2Bodies), len(r3Bodies))
+	}
+
+	// ZERO secret/denied-file content from either Gate-restored findings or archived findings in Round 2 OR Round 3 wire payloads!
+	for _, tc := range []struct {
+		label  string
+		bodies []string
+	}{
+		{label: "Round 2", bodies: r2Bodies},
+		{label: "Round 3", bodies: r3Bodies},
+	} {
+		for idx, wire := range tc.bodies {
+			for _, forbidden := range []string{canarySecret, "vault.go", "internal/secret"} {
+				if strings.Contains(wire, forbidden) {
+					t.Fatalf("%s turn %d wire payload leaked forbidden string %q:\n%s", tc.label, idx+1, forbidden, wire)
+				}
+			}
+		}
+	}
+	// Verify Round 3 wire still preserved opaque IDs, redaction notice, and safe F-002 summary.
+	for _, required := range []string{"F-001", "F-002", "F-ARCH", "F-INLINE", redactedDenyPolicyNotice, "Safe finding in app.go"} {
+		if !strings.Contains(r3Bodies[0], required) {
+			t.Fatalf("Round 3 wire payload missing expected marker %q", required)
+		}
+	}
+
+	// Authoritative server-side findings remain intact for Gate v2.0 after Round 3.
+	r3Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 3 session: %v", err)
+	}
+	r3St := r3Sess.Reviewers["pol3-model"]
+	if len(r3St.ArchivedFindings) != 1 || r3St.ArchivedFindings[0].Location != "internal/secret/vault.go:3" || !strings.Contains(r3St.ArchivedFindings[0].Summary, canarySecret) {
+		t.Fatalf("authoritative ArchivedFindings mutated across Round 3: %+v", r3St.ArchivedFindings)
+	}
+	var f001Loc string
+	for _, f := range r3St.LatestResult.Findings {
+		if f.ID == "F-001" {
+			f001Loc = f.Location
+		}
+	}
+	if f001Loc != "internal/secret/vault.go:3" {
+		t.Fatalf("expected Gate Rule 1 to keep authoritative F-001 location server-side, got %q", f001Loc)
+	}
+}
+
+func TestBeforeSendMidRoundPolicyDriftFailsClosedWithoutExtraHTTPOrBudgetLeak(t *testing.T) {
+	t.Run("multi_turn_graph_audit_aborts_before_turn_2", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/drift1\n\ngo 1.22\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+			t.Fatalf("mkdir pkg: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\nfunc App() {}\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "internal", "secret"), 0o700); err != nil {
+			t.Fatalf("mkdir secret: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "internal", "secret", "vault.go"), []byte("package secret\n"), 0o600); err != nil {
+			t.Fatalf("write vault.go: %v", err)
+		}
+
+		var httpCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := httpCalls.Add(1)
+			if n > 1 {
+				t.Errorf("Turn %d must NEVER reach fake HTTP server after mid-round policy drift", n)
+				http.Error(w, "drift abort expected", http.StatusInternalServerError)
+				return
+			}
+			// Tighten .crossverify.yaml during Turn 1 before Turn 2 send!
+			if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"internal/secret/**\"\n"), 0o600); err != nil {
+				t.Errorf("write .crossverify.yaml during Turn 1: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":       "drift_read_1",
+							"type":     "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`},
+						}},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60},
+			})
+		}))
+		defer srv.Close()
+
+		sessionsDir := t.TempDir()
+		store, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		cfg := config.DefaultConfig()
+		cfg.Providers = map[string]config.ProviderConfig{
+			"driftprov": {
+				Type:                  config.ProviderTypeOpenAICompat,
+				BaseURL:               srv.URL,
+				APIKey:                "test-key",
+				APIFormat:             config.APIFormatOpenAIChat,
+				RequestTimeoutSeconds: 10,
+			},
+		}
+		cfg.Models = []types.ModelConfig{{
+			Alias:     "drift-model",
+			Family:    "openai",
+			Engine:    "multi-provider",
+			Provider:  "driftprov",
+			Model:     "gpt-drift",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1.0, OutputPer1M: 2.0, FixedPerCallUSD: 0.001},
+		}}
+		eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+		reg := engine.NewRegistry()
+		eng.RegisterAliases(reg)
+		svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+		resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+			WorkspacePath:     ws,
+			Objective:         "Detect mid-round policy drift",
+			AuditType:         types.AuditDesignOrPlan,
+			ArtifactText:      "Review pkg/app.go",
+			CallerFamily:      "anthropic",
+			Models:            []string{"drift-model"},
+			UseKnowledgeGraph: boolPtr(true),
+			CostBudgetUSD:     5.0,
+			WaitSeconds:       intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit returned unexpected top-level error (expected JobFailed session response): %v", err)
+		}
+		if resp.Status != types.JobFailed {
+			t.Fatalf("expected Status=JobFailed on mid-round policy drift, got %s (err=%q)", resp.Status, resp.Error)
+		}
+		if !strings.Contains(strings.ToLower(resp.Error), "policy") {
+			t.Fatalf("expected policy-drift error message, got %q", resp.Error)
+		}
+		if got := httpCalls.Load(); got != 1 {
+			t.Fatalf("expected HTTP call count == 1 (Turn 2 blocked by BeforeSend), got %d", got)
+		}
+		cs, cerr := svc.collabStore.Load(resp.AuditID)
+		if cerr != nil {
+			t.Fatalf("Load collabStore: %v", cerr)
+		}
+		if cs.CostLedger.ReservedUSD != 0 || cs.CostLedger.UncertainUSD != 0 {
+			t.Fatalf("expected zero leaked reservation/uncertain budget after BeforeSend abort, got %+v", cs.CostLedger)
+		}
+	})
+
+	t.Run("project_use_model_429_retry_aborts_before_retry", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/drift2\n\ngo 1.22\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+			t.Fatalf("mkdir pkg: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\nfunc App() {}\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "internal", "secret"), 0o700); err != nil {
+			t.Fatalf("mkdir secret: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "internal", "secret", "vault.go"), []byte("package secret\n"), 0o600); err != nil {
+			t.Fatalf("write vault.go: %v", err)
+		}
+
+		var httpCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := httpCalls.Add(1)
+			if n > 1 {
+				t.Errorf("Retry %d must NEVER reach fake HTTP server after mid-round policy drift", n)
+				http.Error(w, "drift abort expected", http.StatusInternalServerError)
+				return
+			}
+			// Tighten .crossverify.yaml during Attempt 1 429 response!
+			if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"internal/secret/**\"\n"), 0o600); err != nil {
+				t.Errorf("write .crossverify.yaml during Attempt 1: %v", err)
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+		}))
+		defer srv.Close()
+
+		sessionsDir := t.TempDir()
+		store, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		cfg := config.DefaultConfig()
+		cfg.Providers = map[string]config.ProviderConfig{
+			"driftprov2": {
+				Type:                  config.ProviderTypeOpenAICompat,
+				BaseURL:               srv.URL,
+				APIKey:                "test-key",
+				APIFormat:             config.APIFormatOpenAIChat,
+				RequestTimeoutSeconds: 10,
+			},
+		}
+		cfg.Models = []types.ModelConfig{{
+			Alias:     "drift-proj-model",
+			Family:    "openai",
+			Engine:    "multi-provider",
+			Provider:  "driftprov2",
+			Model:     "gpt-drift-proj",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1.0, OutputPer1M: 2.0, FixedPerCallUSD: 0.001},
+		}}
+		eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+		reg := engine.NewRegistry()
+		eng.RegisterAliases(reg)
+		svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+		if _, err := svc.Project(context.Background(), transport.ProjectRequest{
+			Action:        transport.ProjectActionSync,
+			WorkspacePath: ws,
+		}, nil); err != nil {
+			t.Fatalf("Project(sync): %v", err)
+		}
+
+		_, projErr := svc.Project(context.Background(), transport.ProjectRequest{
+			Action:        transport.ProjectActionUnderstand,
+			WorkspacePath: ws,
+			UseModel:      true,
+			CostBudgetUSD: 5.0,
+		}, nil)
+		if projErr == nil {
+			t.Fatalf("expected Project(understand, use_model=true) to fail closed on mid-round policy drift")
+		}
+		if !errors.Is(projErr, engine.ErrBeforeSendAborted) {
+			t.Fatalf("expected ErrBeforeSendAborted, got %v", projErr)
+		}
+		if !strings.Contains(strings.ToLower(projErr.Error()), "policy") {
+			t.Fatalf("expected policy-drift message in error, got %v", projErr)
+		}
+		if got := httpCalls.Load(); got != 1 {
+			t.Fatalf("expected HTTP call count == 1 (retry blocked by BeforeSend), got %d", got)
+		}
+		_, wsHash, _ := config.WorkspaceIdentity(ws)
+		snap, serr := svc.KnowledgeStore().BudgetSnapshot(wsHash)
+		if serr != nil {
+			t.Fatalf("BudgetSnapshot: %v", serr)
+		}
+		if snap.ReservedUSD != 0 {
+			t.Fatalf("expected zero leaked ReservedUSD in KnowledgeStore after BeforeSend abort, got %+v", snap)
+		}
+	})
+}
+
+func TestCrossSessionRefsIgnoreUnresolvedEvidenceProse(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f005\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc App() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	svc := New(testConfig(), store, engine.NewRegistry(), prompts.NewBuilder(""))
+
+	canonWS, _, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	auditID := "aud_f005_align_01"
+	sess := &persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		AuditID:       auditID,
+		Status:        types.JobCompleted,
+		OwnerPID:      os.Getpid(),
+		HostFamily:    "anthropic",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		WorkspacePath: canonWS,
+		MaxRounds:     3,
+		TotalRounds:   1,
+		LatestVerdict: types.VerdictFail,
+		ReviewerOrder: []string{"codex-gpt"},
+		Reviewers:     map[string]*persistence.ReviewerState{"codex-gpt": {Model: testConfig().Models[1], LatestVerdict: types.VerdictFail}},
+		CreatedAt:     time.Now().UTC(),
+		UpdatedAt:     time.Now().UTC(),
+	}
+	if err := store.SaveNew(sess); err != nil {
+		t.Fatalf("SaveNew: %v", err)
+	}
+
+	cs := &persistence.CollabState{
+		CollabSchemaVersion: persistence.CurrentCollabSchemaVersion,
+		AuditID:             auditID,
+		Revision:            1,
+		Enrichments: map[string]types.FindingEnrichment{
+			"fnd:structured:1": {
+				FindingID:       "fnd:structured:1",
+				Lineage:         types.FindingLineage{CanonicalID: "fnd:structured:1", RawID: "F-1", ClaimLocation: "pkg/app.go:3", SourceRound: 1},
+				Severity:        types.SeverityHigh,
+				Status:          types.StatusOpen,
+				Summary:         "Structured path finding",
+				ClaimEvidence:   "Plain prose evidence explaining why App fails",
+				EvidenceRefs:    []string{"ev_unresolved", "plain prose passed as ref"},
+				AffectedFiles:   []string{"pkg/app.go"},
+				ValidationState: types.ValidationConfirmed,
+			},
+			"fnd:prose_only:1": {
+				FindingID:       "fnd:prose_only:1",
+				Lineage:         types.FindingLineage{CanonicalID: "fnd:prose_only:1", RawID: "F-2", ClaimLocation: "", SourceRound: 1},
+				Severity:        types.SeverityMedium,
+				Status:          types.StatusOpen,
+				Summary:         "Prose-only finding",
+				ClaimEvidence:   "Unresolved plain prose without file path",
+				EvidenceRefs:    []string{"plain prose explanation without path"},
+				ValidationState: types.ValidationPending,
+			},
+		},
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}
+	if err := os.MkdirAll(filepath.Join(sessionsDir, "collab"), 0o700); err != nil {
+		t.Fatalf("mkdir collab: %v", err)
+	}
+	rawCS, _ := json.MarshalIndent(cs, "", "  ")
+	if err := os.WriteFile(filepath.Join(sessionsDir, "collab", auditID+".json"), rawCS, 0o600); err != nil {
+		t.Fatalf("write collab json: %v", err)
+	}
+
+	qResp, err := svc.Project(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionQuery,
+		WorkspacePath: ws,
+		QueryKind:     types.QueryPriorFindingsForScope,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(query): %v", err)
+	}
+	if qResp.QueryResult == nil || len(qResp.QueryResult.CrossSessionRefs) != 1 {
+		t.Fatalf("expected exactly 1 structured CrossSessionRef (ignoring unresolved prose refs), got %+v", qResp.QueryResult)
+	}
+	ref := qResp.QueryResult.CrossSessionRefs[0]
+	if ref.CanonicalID != "fnd:structured:1" || len(ref.SafePaths) != 1 || ref.SafePaths[0] != "pkg/app.go" {
+		t.Fatalf("unexpected CrossSessionRef: %+v", ref)
+	}
+}

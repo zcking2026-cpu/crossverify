@@ -622,3 +622,158 @@ func TestMCPVerifyStartAcceptsPhase2WorkflowFields(t *testing.T) {
 		assertMCPToolErrorContains(t, f.Raw, tc.name, tc.substr)
 	}
 }
+
+func TestMCPVerifyProjectCompactDetailReducesPayload(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	var httpCalls atomic.Int32
+	zeroHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		t.Errorf("unexpected HTTP request during static compact detail test: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "no external calls permitted", http.StatusInternalServerError)
+	}))
+	t.Cleanup(zeroHTTP.Close)
+
+	ws := makeSyntheticGoRepo(t)
+	sessionsDir := filepath.Join(t.TempDir(), "compact_detail_sessions")
+	svc := makeLazyMCPTestService(t, zeroHTTP.URL+"/v1", sessionsDir)
+	h := startRawMCPHarness(t, NewServer(svc, "2.0.0-project"))
+
+	syncFrame := callMCPToolSync(t, h, 1, "verify_project", map[string]any{
+		"action":         "sync",
+		"workspace_path": ws,
+		"verify_content": true,
+	})
+	_ = parseProjectResp(t, syncFrame.Raw)
+
+	cases := []struct {
+		name      string
+		baseArgs  map[string]any
+		verifyCmp func(t *testing.T, resp transport.ProjectResponse)
+	}{
+		{
+			name: "understand",
+			baseArgs: map[string]any{
+				"action":         "understand",
+				"workspace_path": ws,
+			},
+			verifyCmp: func(t *testing.T, resp transport.ProjectResponse) {
+				t.Helper()
+				if resp.Understanding == nil || len(resp.Understanding.Modules) < 2 {
+					t.Fatalf("compact understand missing modules: %+v", resp.Understanding)
+				}
+				if resp.Understanding.TestingProfile.TotalTestFiles < 1 {
+					t.Fatalf("compact understand missing testing_profile: %+v", resp.Understanding.TestingProfile)
+				}
+			},
+		},
+		{
+			name: "discover",
+			baseArgs: map[string]any{
+				"action":                  "discover",
+				"workspace_path":          ws,
+				"perspectives":            []string{"architecture", "reliability", "maintainability"},
+				"include_evolution_risks": true,
+				"max_opportunities":       15,
+			},
+			verifyCmp: func(t *testing.T, resp transport.ProjectResponse) {
+				t.Helper()
+				if len(resp.Opportunities)+len(resp.EvolutionRisks) == 0 {
+					t.Fatalf("compact discover unexpectedly dropped all items: %+v", resp)
+				}
+				for _, o := range resp.Opportunities {
+					if o.ID == "" || o.Title == "" || len(o.EvidenceRefs) != 0 || o.RecommendedSolution != "" || o.ConsequenceIfUnresolved != "" {
+						t.Fatalf("compact discover opportunity not projected cleanly: %+v", o)
+					}
+				}
+			},
+		},
+		{
+			name: "impact",
+			baseArgs: map[string]any{
+				"action":          "impact",
+				"workspace_path":  ws,
+				"target_paths":    []string{"internal/core/calc.go"},
+				"proposed_change": "Change Add signature to return (int64, error) for overflow protection",
+				"max_depth":       3,
+			},
+			verifyCmp: func(t *testing.T, resp transport.ProjectResponse) {
+				t.Helper()
+				if resp.Impact == nil || resp.Impact.RelatedModules.Dimension == "" || resp.Impact.BackwardCompatibility.Dimension == "" {
+					t.Fatalf("compact impact missing core dimensions: %+v", resp.Impact)
+				}
+			},
+		},
+	}
+
+	nextID := 10
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fullArgs := make(map[string]any, len(tc.baseArgs)+1)
+			compactArgs := make(map[string]any, len(tc.baseArgs)+1)
+			for k, v := range tc.baseArgs {
+				fullArgs[k] = v
+				compactArgs[k] = v
+			}
+			fullArgs["detail"] = "full"
+			compactArgs["detail"] = "compact"
+
+			fullFrame := callMCPToolSync(t, h, nextID, "verify_project", fullArgs)
+			nextID++
+			_ = parseProjectResp(t, fullFrame.Raw)
+			fullText := extractMCPText(t, fullFrame.Raw)
+
+			compactFrame := callMCPToolSync(t, h, nextID, "verify_project", compactArgs)
+			nextID++
+			compactResp := parseProjectResp(t, compactFrame.Raw)
+			compactText := extractMCPText(t, compactFrame.Raw)
+
+			tc.verifyCmp(t, compactResp)
+			if len(compactText) >= len(fullText) {
+				t.Fatalf("%s compact payload (%d bytes) must be strictly smaller than full (%d bytes)\ncompact:\n%s\nfull:\n%s",
+					tc.name, len(compactText), len(fullText), compactText, fullText)
+			}
+		})
+	}
+
+	if got := httpCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP calls during compact detail test, got %d", got)
+	}
+}
+
+func TestMCPVerifyProjectInvalidDenyGlobFailsClosed(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	var httpCalls atomic.Int32
+	zeroHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		t.Errorf("unexpected HTTP request on invalid deny glob: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "no external calls permitted", http.StatusInternalServerError)
+	}))
+	t.Cleanup(zeroHTTP.Close)
+
+	ws := makeSyntheticGoRepo(t)
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"[unclosed\"\n"), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml: %v", err)
+	}
+
+	sessionsDir := filepath.Join(t.TempDir(), "invalid_glob_sessions")
+	svc := makeLazyMCPTestService(t, zeroHTTP.URL+"/v1", sessionsDir)
+	h := startRawMCPHarness(t, NewServer(svc, "2.0.0-project"))
+
+	syncFrame := callMCPToolSync(t, h, 1, "verify_project", map[string]any{
+		"action":         "sync",
+		"workspace_path": ws,
+	})
+	assertMCPToolErrorContains(t, syncFrame.Raw, "sync_invalid_deny_glob", "deny_globs")
+
+	understandFrame := callMCPToolSync(t, h, 2, "verify_project", map[string]any{
+		"action":         "understand",
+		"workspace_path": ws,
+	})
+	assertMCPToolErrorContains(t, understandFrame.Raw, "understand_invalid_deny_glob", "deny_globs")
+
+	if got := httpCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP calls when deny glob is invalid, got %d", got)
+	}
+}

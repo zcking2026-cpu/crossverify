@@ -987,3 +987,121 @@ func TestMergeModelDiscoveryClampingRejectionAndDeterministicSort(t *testing.T) 
 		}
 	}
 }
+
+func TestMergeModelDiscoveryDropsEvolutionRisksWhenDisabledF009(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod":         "module example.com/noevo\n\ngo 1.24\n",
+		"pkg/api/api.go": "package api\nfunc Serve() {}\n",
+	})
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, DefaultSyncOptions())
+	if err != nil {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+
+	baseOpp := makeValidTestOpportunity("pkg/api/api.go")
+	baseOpp.ID = "static-api-1"
+	baseOpp.Title = "Static API gap"
+	baseRisk := makeValidTestOpportunity("pkg/api/api.go")
+	baseRisk.ID = "base-risk-should-drop"
+	baseRisk.EvolutionCategory = types.RiskScalability
+	baseRisk.EpistemicTier = types.EpistemicSpeculative
+	baseRisk.Assumptions = []string{"Traffic grows 10x"}
+
+	base := DiscoverResult{
+		Opportunities:    []types.DiscoveryOpportunity{baseOpp},
+		EvolutionRisks:   []types.DiscoveryOpportunity{baseRisk},
+		ClosureVerified:  true,
+		InventoryDrifted: false,
+	}
+
+	rawModelJSON := `{
+  "opportunities": [
+    {
+      "id": "model-opp-ok",
+      "title": "Add request validation in pkg/api",
+      "perspective": "reliability",
+      "epistemic_tier": "INFERRED",
+      "what_is_missing": "Serve lacks input validation.",
+      "why_it_matters": "Invalid payloads trigger errors.",
+      "affected_workflow": "API handling in pkg/api.",
+      "evidence_refs": ["pkg/api/api.go:2"],
+      "consequence_if_unresolved": "Malformed input reaches core logic.",
+      "recommended_solution": "Validate request fields at entry.",
+      "estimated_cost": "Low",
+      "expected_benefit": "Cleaner errors.",
+      "user_value": 4,
+      "engineering_impact": 4,
+      "implementation_cost": 1,
+      "technical_risk": 1,
+      "confidence": 0.8
+    },
+    {
+      "id": "model-opp-smuggled-risk",
+      "title": "Smuggled evolution risk under opportunities",
+      "perspective": "architecture",
+      "evolution_category": "concurrency",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Shared state lock partitioning.",
+      "why_it_matters": "Contention under growth.",
+      "affected_workflow": "Concurrent requests.",
+      "evidence_refs": ["pkg/api/api.go:2"],
+      "consequence_if_unresolved": "Tail latency.",
+      "recommended_solution": "Partition locks.",
+      "estimated_cost": "Medium",
+      "expected_benefit": "Higher throughput.",
+      "assumptions": ["Concurrency rises 5x."],
+      "user_value": 4,
+      "engineering_impact": 4,
+      "implementation_cost": 2,
+      "technical_risk": 2,
+      "confidence": 0.6
+    }
+  ],
+  "evolution_risks": [
+    {
+      "id": "model-explicit-risk",
+      "title": "Explicit evolution risk",
+      "perspective": "reliability",
+      "evolution_category": "scalability",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Rate limiting.",
+      "why_it_matters": "Traffic spikes overload Serve.",
+      "affected_workflow": "Public HTTP ingress.",
+      "evidence_refs": ["pkg/api/api.go:2"],
+      "consequence_if_unresolved": "OOM or cascading timeouts.",
+      "recommended_solution": "Add token-bucket middleware.",
+      "estimated_cost": "Medium",
+      "expected_benefit": "Graceful load shedding.",
+      "assumptions": ["Request volume spikes 20x."],
+      "user_value": 4,
+      "engineering_impact": 4,
+      "implementation_cost": 2,
+      "technical_risk": 3,
+      "confidence": 0.6
+    }
+  ]
+}`
+
+	merged, err := MergeModelDiscovery(base, rawModelJSON, sb, g, DiscoverOptions{
+		IncludeEvolutionRisks: false,
+	})
+	if err != nil {
+		t.Fatalf("MergeModelDiscovery: %v", err)
+	}
+	if len(merged.EvolutionRisks) != 0 {
+		t.Fatalf("expected zero EvolutionRisks when IncludeEvolutionRisks=false, got %+v", merged.EvolutionRisks)
+	}
+	for _, opp := range merged.Opportunities {
+		if opp.ID == "model-opp-smuggled-risk" || opp.ID == "model-explicit-risk" || opp.EvolutionCategory != "" {
+			t.Fatalf("evolution risk leaked into Opportunities when IncludeEvolutionRisks=false: %+v", opp)
+		}
+	}
+	if len(merged.Opportunities) != 2 {
+		t.Fatalf("expected 2 valid ordinary opportunities, got %d: %+v", len(merged.Opportunities), merged.Opportunities)
+	}
+	if merged.RejectedCount != 2 {
+		t.Fatalf("expected RejectedCount=2 (1 smuggled + 1 explicit risk dropped), got %d", merged.RejectedCount)
+	}
+}

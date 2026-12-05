@@ -157,6 +157,8 @@ type Session struct {
 	WorkflowPlan                 *types.EffectiveWorkflowPlan `json:"workflow_plan,omitempty"`
 	WorkflowPlanVersion          int                          `json:"workflow_plan_version,omitempty"`
 	GraphContextDenyPolicyDigest string                       `json:"graph_context_deny_policy_digest,omitempty"`
+	FindingDenyDigests           map[string]string            `json:"finding_deny_digests,omitempty"`
+	DenyPolicyChanged            bool                         `json:"deny_policy_changed,omitempty"`
 	CreatedAt                    time.Time                    `json:"created_at"`
 	UpdatedAt                    time.Time                    `json:"updated_at"`
 }

@@ -14,18 +14,21 @@ import (
 )
 
 type modelExecResult struct {
-	alias         string
-	origBaseline  string
-	priorFindings []types.Finding
-	priorFailed   []types.ExecutedCommandResult
-	outcome       engine.RoundOutcome
-	eval          gate.EvalOutput
-	err           error
+	alias          string
+	origBaseline   string
+	priorFindings  []types.Finding
+	parsedFindings []types.Finding
+	priorFailed    []types.ExecutedCommandResult
+	outcome        engine.RoundOutcome
+	eval           gate.EvalOutput
+	err            error
 }
 
 type preparedReviewerResult struct {
 	model                   types.ModelConfig
 	latestResult            *types.RoundResult
+	parsedFindings          []types.Finding
+	rolledBackByPostRound   bool
 	latestVerdict           types.Verdict
 	transcript              []byte
 	dialect                 string
@@ -143,12 +146,14 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 	}
 
 	anyConsumesFlip := false
+	rolledBackByPostRound := false
 	if driftedArtifact != "" {
 		// F-020: Never allow findings closed against drifted mid-round artifact bytes to persist.
 		reason := fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash; restored unresolved prior findings", driftedArtifact)
 		if latestVerdict == types.VerdictPass || latestVerdict == types.VerdictNeedsHostEvidence {
 			reason = fmt.Sprintf("Rule 2: inspected artifact %q bytes did not match pre-round artifact hash (mid-round edit or edit-then-revert); cannot PASS or cache assessment", driftedArtifact)
 		}
+		rolledBackByPostRound = true
 		if rollbackRejectedSnapshot(r.eval.Result, &latestVerdict, r.priorFindings, effectiveSubstantiveRound(nextSubstantive, opts.triageOnly), maxRounds, reason) {
 			anyConsumesFlip = true
 		}
@@ -250,6 +255,8 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 	return &preparedReviewerResult{
 		model:                   persistedModel,
 		latestResult:            r.eval.Result,
+		parsedFindings:          r.parsedFindings,
+		rolledBackByPostRound:   rolledBackByPostRound,
 		latestVerdict:           latestVerdict,
 		transcript:              r.outcome.Transcript,
 		dialect:                 r.outcome.Dialect,
@@ -362,6 +369,7 @@ func (d *roundDispatcher) validatePostRoundCommitted(
 			return true, false
 		}
 		if reason != "" {
+			pr.rolledBackByPostRound = true
 			if rollbackRejectedSnapshot(pr.latestResult, &pr.latestVerdict, r.priorFindings, effSubstantive, maxRounds, reason) {
 				consumesFlip = true
 			}
@@ -564,6 +572,7 @@ func (d *roundDispatcher) validatePostRoundPreCommit(
 			return true, false
 		}
 		if reason != "" {
+			pr.rolledBackByPostRound = true
 			if rollbackRejectedSnapshot(pr.latestResult, &pr.latestVerdict, r.priorFindings, effSubstantive, maxRounds, reason) {
 				consumesFlip = true
 			}

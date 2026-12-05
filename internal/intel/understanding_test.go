@@ -828,3 +828,158 @@ func TestCreateOrder(t *testing.T) {}
 		t.Errorf("expected error for nil graph")
 	}
 }
+
+func TestBuildUnderstandingEntrypointAndHeuristicAPIStratificationF006(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/epcheck\n\ngo 1.24\n",
+		"cmd/app/main.go": `package main
+
+import "example.com/epcheck/pkg/svc"
+
+func main() {
+	svc.Serve()
+}
+`,
+		"cmd/app/helper.go": `package main
+
+func initConfig() {}
+`,
+		"cmd/badrec/main.go": `package main
+
+type Runner struct{}
+
+func (r Runner) main() {}
+`,
+		"cmd/badparam/main.go": `package main
+
+func main(x int) {}
+`,
+		"cmd/badret/main.go": `package main
+
+func main() int { return 0 }
+`,
+		"cmd/badgen/main.go": `package main
+
+func main[T any]() {}
+`,
+		"pkg/svc/svc.go": `package svc
+
+// ExposedRecord is directly observed in AST.
+type ExposedRecord struct {
+	ID string
+}
+
+type localRouter struct{}
+
+func (l localRouter) GET(path string, h any) {}
+func AddTool(name string)                    {}
+
+func Serve() {
+	var r localRouter
+	r.GET("/internal/fake", nil)
+	AddTool("local_helper_tool")
+}
+`,
+		"pkg/svc/svc_test.go": `package svc
+
+import "testing"
+
+func TestServe(t *testing.T) {}
+`,
+	})
+
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_f006",
+		VerifyContent: true,
+	})
+	if err != nil || !g.Complete {
+		t.Fatalf("SyncGraph failed: err=%v complete=%v warnings=%v", err, g.Complete, g.Warnings)
+	}
+
+	if got := g.Nodes["file:cmd/app/main.go"].Metadata["has_go_func_main"]; got != "true" {
+		t.Fatalf("expected has_go_func_main=true on cmd/app/main.go, got %q", got)
+	}
+	for _, nonMain := range []string{
+		"file:cmd/app/helper.go",
+		"file:cmd/badrec/main.go",
+		"file:cmd/badparam/main.go",
+		"file:cmd/badret/main.go",
+		"file:cmd/badgen/main.go",
+	} {
+		if got := g.Nodes[nonMain].Metadata["has_go_func_main"]; got != "" {
+			t.Fatalf("non-entrypoint %s must not set has_go_func_main, got %q", nonMain, got)
+		}
+	}
+
+	u, err := BuildUnderstanding(sb, g, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("BuildUnderstanding: %v", err)
+	}
+
+	confirmedByID := map[string]types.UnderstandingClaim{}
+	for _, cf := range u.ConfirmedFacts {
+		confirmedByID[cf.ID] = cf
+	}
+	inferredByID := map[string]types.UnderstandingClaim{}
+	for _, ir := range u.InferredRequirements {
+		inferredByID[ir.ID] = ir
+	}
+
+	// Only cmd/app/main.go (with actual executable func main()) may be a CONFIRMED entrypoint!
+	if cf, ok := confirmedByID["fact:entrypoint:cmd/app/main.go"]; !ok || cf.EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("expected cmd/app/main.go in ConfirmedFacts, got %+v", u.ConfirmedFacts)
+	}
+	for _, badEP := range []string{
+		"fact:entrypoint:cmd/app/helper.go",
+		"fact:entrypoint:cmd/badrec/main.go",
+		"fact:entrypoint:cmd/badparam/main.go",
+		"fact:entrypoint:cmd/badret/main.go",
+		"fact:entrypoint:cmd/badgen/main.go",
+	} {
+		if _, leaked := confirmedByID[badEP]; leaked {
+			t.Fatalf("non-main entrypoint candidate %s must NOT be promoted to ConfirmedFacts", badEP)
+		}
+		if ir, ok := inferredByID[badEP]; !ok || ir.EpistemicTier != types.EpistemicInferred || ir.SourceKind != "heuristic" {
+			t.Fatalf("expected candidate %s in InferredRequirements as INFERRED/heuristic, got %+v (ok=%v)", badEP, ir, ok)
+		}
+	}
+
+	// Local helper methods named GET / AddTool must stay INFERRED (never CONFIRMED exposed APIs)!
+	for _, cf := range u.ConfirmedFacts {
+		if strings.HasPrefix(cf.ID, "fact:api:") || strings.Contains(cf.Statement, "/internal/fake") || strings.Contains(cf.Statement, "local_helper_tool") {
+			t.Fatalf("heuristic API claim leaked into ConfirmedFacts: %+v", cf)
+		}
+	}
+	foundFakeRouteInferred := false
+	foundLocalToolInferred := false
+	for _, ir := range u.InferredRequirements {
+		if strings.HasPrefix(ir.ID, "fact:api:") {
+			if ir.EpistemicTier != types.EpistemicInferred || ir.SourceKind != "heuristic" {
+				t.Fatalf("heuristic API claim %s has wrong tier/kind: %+v", ir.ID, ir)
+			}
+			if strings.Contains(ir.Statement, "/internal/fake") {
+				foundFakeRouteInferred = true
+			}
+			if strings.Contains(ir.Statement, "local_helper_tool") {
+				foundLocalToolInferred = true
+			}
+		}
+	}
+	if !foundFakeRouteInferred || !foundLocalToolInferred {
+		t.Fatalf("expected heuristic API claims in InferredRequirements, got %+v", u.InferredRequirements)
+	}
+
+	// Directly observed declarations (manifest, module summary, exported struct, test summary) stay CONFIRMED.
+	for _, wantConfirmed := range []string{
+		"fact:manifest:project:example.com/epcheck",
+		"fact:module:pkg/svc",
+		"fact:model:model:pkg/svc/svc.go:ExposedRecord",
+		"fact:tests:pkg/svc",
+	} {
+		if _, ok := confirmedByID[wantConfirmed]; !ok {
+			t.Fatalf("expected directly observed declaration %s in ConfirmedFacts, got %+v", wantConfirmed, confirmedByID)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -1178,5 +1179,557 @@ func TestCreateOrder(t *testing.T) {}
 	// Invalid query kind returns error.
 	if _, err := RunQuery(sb, g, "bogus_query", "", nil, 1, nil); err == nil {
 		t.Fatalf("expected error on invalid GraphQueryKind")
+	}
+}
+
+func TestSyncGraphFinalOnlyTruncationAndWalkFailurePreservePriorGraphF001(t *testing.T) {
+	// 1. Final-only truncation: initial walk fits within MaxFiles=2 (with prior c.go absent from disk),
+	//    a new file d.go is added mid-scan so final walk truncates -> c.go must be preserved without
+	//    deletions, tombstones, or bogus renames, and AuthoritativeEnumeration==false, Complete==false.
+	ws := t.TempDir()
+	coreSrc := "package p\nfunc Core() string { return \"same-content-for-rename-check\" }\n"
+	writeTestFiles(t, ws, map[string]string{
+		"a.go": coreSrc,
+		"b.go": "package p\nfunc B() string { return Core() }\n",
+		"c.go": "package p\nfunc C() string { return \"keep-me\" }\n",
+	})
+	sb := newTestSandbox(t, ws, nil)
+	g1, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_final_trunc",
+		VerifyContent: true,
+		MaxFiles:      10,
+	})
+	if err != nil || !g1.Complete || !g1.AuthoritativeEnumeration {
+		t.Fatalf("initial sync failed: err=%v sum=%+v", err, SummarizeGraph(g1))
+	}
+
+	// Remove c.go and rename a.go -> z.go (leaving 2 files b.go, z.go which fit within MaxFiles=2).
+	if err := os.Remove(filepath.Join(ws, "c.go")); err != nil {
+		t.Fatalf("remove c.go: %v", err)
+	}
+	if err := os.Remove(filepath.Join(ws, "a.go")); err != nil {
+		t.Fatalf("remove a.go: %v", err)
+	}
+	writeTestFiles(t, ws, map[string]string{
+		"z.go": coreSrc,
+	})
+
+	g2, err := SyncGraph(context.Background(), sb, g1, SyncOptions{
+		WorkspaceHash: "ws_final_trunc",
+		VerifyContent: true,
+		MaxFiles:      2,
+		BeforeFinalManifestCheck: func() {
+			writeTestFiles(t, ws, map[string]string{
+				"d.go": "package p\nfunc D() {}\n",
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("final-only truncated SyncGraph failed: %v", err)
+	}
+	if g2.AuthoritativeEnumeration || g2.Complete {
+		t.Fatalf("expected AuthoritativeEnumeration=false and Complete=false on final-only truncation, got %+v", SummarizeGraph(g2))
+	}
+	for _, keep := range []string{"a.go", "b.go", "c.go", "z.go"} {
+		if _, ok := g2.Files[keep]; !ok {
+			t.Fatalf("final-only truncation dropped prior/current file %q", keep)
+		}
+		if _, ok := g2.Nodes["file:"+keep]; !ok {
+			t.Fatalf("final-only truncation dropped file node %q", keep)
+		}
+	}
+	if zNode := g2.Nodes["file:z.go"]; zNode.Metadata["renamed_from"] != "" {
+		t.Fatalf("final-only truncation must NOT synthesize renamed_from, got %+v", zNode.Metadata)
+	}
+	for _, e := range g2.Edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			t.Fatalf("final-only truncation must NOT emit tombstoned edges, got %+v", e)
+		}
+	}
+
+	// 2. Walk/enumeration failure preserves caller's prior graph cleanly (returns error without mutating).
+	wsFailDir := filepath.Join(t.TempDir(), "ws_walk_err")
+	writeTestFiles(t, wsFailDir, map[string]string{
+		"go.mod": "module example.com/walkerr\n\ngo 1.24\n",
+		"x.go":   "package walkerr\nfunc X() {}\n",
+	})
+	sbFail := newTestSandbox(t, wsFailDir, nil)
+	gPrior, err := SyncGraph(context.Background(), sbFail, nil, SyncOptions{
+		WorkspaceHash: "ws_walk_err",
+		VerifyContent: true,
+	})
+	if err != nil || !gPrior.Complete {
+		t.Fatalf("baseline sync failed: err=%v", err)
+	}
+	snapshot := types.CloneProjectKnowledgeGraph(*gPrior)
+
+	// Case A: initial walk fails because root directory vanished.
+	if err := os.RemoveAll(wsFailDir); err != nil {
+		t.Fatalf("remove wsFailDir: %v", err)
+	}
+	if gotGraph, err := SyncGraph(context.Background(), sbFail, gPrior, SyncOptions{
+		WorkspaceHash: "ws_walk_err",
+		VerifyContent: true,
+	}); err == nil || gotGraph != nil {
+		t.Fatalf("expected error and nil graph on initial walk failure, got graph=%v err=%v", gotGraph, err)
+	}
+	if !reflect.DeepEqual(*gPrior, snapshot) {
+		t.Fatalf("walk failure mutated caller's prior graph")
+	}
+
+	// Case B: final walk fails mid-scan.
+	wsMidFailDir := filepath.Join(t.TempDir(), "ws_mid_walk_err")
+	writeTestFiles(t, wsMidFailDir, map[string]string{
+		"go.mod": "module example.com/miderr\n\ngo 1.24\n",
+		"x.go":   "package miderr\nfunc X() {}\n",
+	})
+	sbMidFail := newTestSandbox(t, wsMidFailDir, nil)
+	gPrior2, err := SyncGraph(context.Background(), sbMidFail, nil, SyncOptions{
+		WorkspaceHash: "ws_mid_walk_err",
+		VerifyContent: true,
+	})
+	if err != nil || !gPrior2.Complete {
+		t.Fatalf("baseline mid-fail sync failed: %v", err)
+	}
+	snapshot2 := types.CloneProjectKnowledgeGraph(*gPrior2)
+	if gotGraph, err := SyncGraph(context.Background(), sbMidFail, gPrior2, SyncOptions{
+		WorkspaceHash: "ws_mid_walk_err",
+		VerifyContent: true,
+		BeforeFinalManifestCheck: func() {
+			_ = os.RemoveAll(wsMidFailDir)
+		},
+	}); err == nil || gotGraph != nil {
+		t.Fatalf("expected error and nil graph on final walk failure, got graph=%v err=%v", gotGraph, err)
+	}
+	if !reflect.DeepEqual(*gPrior2, snapshot2) {
+		t.Fatalf("final walk failure mutated caller's prior graph")
+	}
+}
+
+func TestSyncGraphGoModuleContextReclassificationF002(t *testing.T) {
+	ws := t.TempDir()
+	userSrc := `package user
+
+import "example.com/origmod/pkg/sub"
+
+func Use() int { return sub.Val() }
+`
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod":         "module example.com/origmod\n\ngo 1.24\n",
+		"pkg/sub/sub.go": "package sub\nfunc Val() int { return 7 }\n",
+		"pkg/user/u.go":  userSrc,
+	})
+	sb := newTestSandbox(t, ws, nil)
+
+	g1, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_gomod",
+		VerifyContent: true,
+	})
+	if err != nil || !g1.Complete {
+		t.Fatalf("initial SyncGraph failed: err=%v", err)
+	}
+	if got := g1.Nodes["file:pkg/user/u.go"].Metadata["go_module_context"]; got != "mod:example.com/origmod" {
+		t.Fatalf("expected go_module_context=mod:example.com/origmod, got %q", got)
+	}
+	hasInternalEdge := func(g *types.ProjectKnowledgeGraph) bool {
+		for _, e := range g.Edges {
+			if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+				continue
+			}
+			if e.Kind == types.EdgeImports && e.FromID == "module:pkg/user" && e.ToID == "module:pkg/sub" && e.Metadata["internal"] == "true" {
+				return true
+			}
+		}
+		return false
+	}
+	hasExternalDepEdge := func(g *types.ProjectKnowledgeGraph) bool {
+		for _, e := range g.Edges {
+			if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+				continue
+			}
+			if e.Kind == types.EdgeImports && e.FromID == "module:pkg/user" && e.ToID == "dep:go:example.com/origmod/pkg/sub" && e.Metadata["internal"] == "false" {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasInternalEdge(g1) {
+		t.Fatalf("expected internal import edge module:pkg/user -> module:pkg/sub in g1")
+	}
+
+	// 1. Change go.mod module declaration while leaving pkg/user/u.go untouched.
+	//    Run hint sync (VerifyContent: false) -> then verified sync (VerifyContent: true).
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/newmodule\n\ngo 1.24\n",
+	})
+	gHint, err := SyncGraph(context.Background(), sb, g1, SyncOptions{
+		WorkspaceHash: "ws_gomod",
+		VerifyContent: false,
+	})
+	if err != nil {
+		t.Fatalf("hint sync after go.mod change: %v", err)
+	}
+	if hasInternalEdge(gHint) || !hasExternalDepEdge(gHint) {
+		t.Fatalf("hint sync failed to reclassify stale internal import edge as external: edges=%+v", gHint.Edges)
+	}
+	if got := gHint.Nodes["file:pkg/user/u.go"].Metadata["go_module_context"]; got != "mod:example.com/newmodule" {
+		t.Fatalf("expected updated go_module_context in hint sync, got %q", got)
+	}
+
+	// Simulate an un-reclassified cached Go file from an earlier hint pass with stale go_module_context
+	// to prove verified sync NEVER trusts obsolete go_module_context even when go.mod already matches.
+	poisonedHint := types.CloneProjectKnowledgeGraph(*gHint)
+	if fn, ok := poisonedHint.Nodes["file:pkg/user/u.go"]; ok {
+		fn.Metadata["go_module_context"] = "mod:example.com/origmod"
+		poisonedHint.Nodes["file:pkg/user/u.go"] = fn
+	}
+	gVerified, err := SyncGraph(context.Background(), sb, &poisonedHint, SyncOptions{
+		WorkspaceHash: "ws_gomod",
+		VerifyContent: true,
+	})
+	if err != nil || !gVerified.Complete {
+		t.Fatalf("verified sync after go.mod change failed: err=%v complete=%v", err, gVerified.Complete)
+	}
+	if hasInternalEdge(gVerified) || !hasExternalDepEdge(gVerified) {
+		t.Fatalf("verified sync failed to reclassify obsolete internal import edge as external: edges=%+v", gVerified.Edges)
+	}
+	if got := gVerified.Nodes["file:pkg/user/u.go"].Metadata["go_module_context"]; got != "mod:example.com/newmodule" {
+		t.Fatalf("expected go_module_context=mod:example.com/newmodule, got %q", got)
+	}
+
+	// 2. Remove go.mod while leaving pkg/user/u.go untouched -> internal edge must update to external.
+	//    First set go.mod back to origmod and sync so u.go starts with an internal edge.
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/origmod\n\ngo 1.24\n",
+	})
+	gWithMod, err := SyncGraph(context.Background(), sb, gVerified, SyncOptions{
+		WorkspaceHash: "ws_gomod",
+		VerifyContent: true,
+	})
+	if err != nil || !gWithMod.Complete || !hasInternalEdge(gWithMod) {
+		t.Fatalf("expected internal edge after restoring origmod: err=%v complete=%v", err, gWithMod.Complete)
+	}
+	if err := os.Remove(filepath.Join(ws, "go.mod")); err != nil {
+		t.Fatalf("remove go.mod: %v", err)
+	}
+	gNoMod, err := SyncGraph(context.Background(), sb, gWithMod, SyncOptions{
+		WorkspaceHash: "ws_gomod",
+		VerifyContent: true,
+	})
+	if err != nil || !gNoMod.Complete {
+		t.Fatalf("sync after removing go.mod failed: err=%v complete=%v", err, gNoMod.Complete)
+	}
+	if got := gNoMod.Nodes["file:pkg/user/u.go"].Metadata["go_module_context"]; got != "none" {
+		t.Fatalf("expected go_module_context=none after removing go.mod, got %q", got)
+	}
+	if hasInternalEdge(gNoMod) || !hasExternalDepEdge(gNoMod) {
+		t.Fatalf("removing go.mod failed to reclassify internal edge as external: edges=%+v", gNoMod.Edges)
+	}
+}
+
+func TestExtractionRedactsIdentifiersInGoImportsAndPackageJSONF003AndCobraPanicF004(t *testing.T) {
+	ws := t.TempDir()
+	secGH := "ghp_1234567890abcdef1234567890"
+	secSK := "sk-proj1234567890abcdef1234567890"
+	secAWS := "AKIA0123456789ABCDEF"
+
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/redactid\n\ngo 1.24\n",
+		"pkg/cmd/cmd.go": `package cmd
+
+import (
+	"gopkg.in/yaml.v3"
+	"github.com/org/` + secGH + `"
+	"github.com/org/` + secSK + `"
+	"github.com/org/` + secAWS + `"
+)
+
+type Command struct {
+	Use string
+}
+
+var (
+	_ = yaml.Node{}
+	blankCmd = &Command{Use: "   "}
+	tabCmd   = &Command{Use: "\t\n"}
+	realCmd  = &Command{Use: "sync [flags]"}
+)
+`,
+		"package.json": `{
+  "name": "web-` + secSK + `",
+  "version": "1.0.0",
+  "dependencies": {
+    "express": "^4.18.0",
+    "` + secGH + `": "^1.0.0",
+    "aws-\u0041KIA0123456789ABCDEF": "^2.0.0"
+  }
+}`,
+	})
+
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_f003_f004",
+		VerifyContent: true,
+	})
+	if err != nil || !g.Complete {
+		t.Fatalf("SyncGraph failed: err=%v complete=%v", err, g.Complete)
+	}
+
+	raw, err := json.Marshal(g)
+	if err != nil {
+		t.Fatalf("marshal graph: %v", err)
+	}
+	serialized := string(raw)
+	for _, secret := range []string{secGH, secSK, secAWS} {
+		if strings.Contains(serialized, secret) {
+			t.Fatalf("unredacted credential %q leaked into serialized graph JSON: %s", secret, serialized)
+		}
+	}
+	if !strings.Contains(serialized, sandbox.RedactionMarker) {
+		t.Fatalf("expected redaction marker in serialized graph JSON")
+	}
+	if _, ok := g.Nodes["dep:go:gopkg.in/yaml.v3"]; !ok {
+		t.Fatalf("ordinary Go dependency dep:go:gopkg.in/yaml.v3 missing")
+	}
+	if _, ok := g.Nodes["dep:npm:express"]; !ok {
+		t.Fatalf("ordinary npm dependency dep:npm:express missing")
+	}
+	if _, ok := g.Nodes["api:pkg/cmd/cmd.go:cli_subcommand:sync@L18"]; !ok {
+		t.Fatalf("expected real cobra Command 'sync' extracted cleanly")
+	}
+	for id, n := range g.Nodes {
+		if n.Kind == types.NodeAPI && strings.TrimSpace(n.Name) == "" {
+			t.Fatalf("whitespace-only Command should not produce API node: %s %+v", id, n)
+		}
+	}
+}
+
+func TestCrossSessionProvenanceStrictValidationF005(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"pkg/auth/auth.go": "package auth\nfunc Auth() {}\n",
+	})
+	sb := newTestSandbox(t, ws, nil)
+	now := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
+
+	dec := buildCanonicalDecision(t, types.DecisionRecord{
+		ID:        "dec_1",
+		AuditID:   "aud_1",
+		Outcome:   types.DecisionAccept,
+		Rationale: "Keep strict auth",
+		CreatedAt: now,
+	})
+	validDigest := dec.RecordDigest
+
+	rejectedCases := []RawCrossSessionRecord{
+		// 1. Digest-only decision (Decision == nil, valid 64-hex digest) -> MUST be rejected.
+		{
+			Kind:            "decision",
+			SourceAuditID:   "aud_1",
+			CanonicalID:     "dec_digest_only",
+			StatusOrOutcome: string(types.DecisionAccept),
+			RecordDigest:    validDigest,
+			RawPaths:        []string{"pkg/auth/auth.go:1"},
+			RecordedAt:      now,
+		},
+		// 2. Conflicting explicit CanonicalID vs raw.Decision -> MUST be rejected.
+		{
+			Kind:            "decision",
+			SourceAuditID:   "aud_1",
+			CanonicalID:     "dec_wrong_id",
+			StatusOrOutcome: string(types.DecisionAccept),
+			Decision:        &dec,
+			RawPaths:        []string{"pkg/auth/auth.go:1"},
+		},
+		// 3. Conflicting explicit StatusOrOutcome vs raw.Decision -> MUST be rejected.
+		{
+			Kind:            "decision",
+			SourceAuditID:   "aud_1",
+			CanonicalID:     "dec_1",
+			StatusOrOutcome: string(types.DecisionReject),
+			Decision:        &dec,
+			RawPaths:        []string{"pkg/auth/auth.go:1"},
+		},
+		// 4. Conflicting explicit SourceAuditID vs raw.Decision -> MUST be rejected.
+		{
+			Kind:            "decision",
+			SourceAuditID:   "aud_other",
+			CanonicalID:     "dec_1",
+			StatusOrOutcome: string(types.DecisionAccept),
+			Decision:        &dec,
+			RawPaths:        []string{"pkg/auth/auth.go:1"},
+		},
+		// 5. Plain-prose nonexistent location -> MUST be rejected.
+		{
+			Kind:            "finding",
+			SourceAuditID:   "aud_1",
+			CanonicalID:     "fnd:prose",
+			StatusOrOutcome: "OPEN",
+			RawPaths:        []string{"authentication logic in header parser"},
+		},
+		// 6. Directory path (not a regular file) -> MUST be rejected.
+		{
+			Kind:            "finding",
+			SourceAuditID:   "aud_1",
+			CanonicalID:     "fnd:dir",
+			StatusOrOutcome: "OPEN",
+			RawPaths:        []string{"pkg/auth"},
+		},
+	}
+	if refs := BuildCrossSessionRefs(sb, rejectedCases); len(refs) != 0 {
+		t.Fatalf("expected all invalid cross-session records rejected, got %+v", refs)
+	}
+
+	// VerifiedHistoricalPaths allows historical missing path at BuildCrossSessionRefs time,
+	// while query-time filterSafeCrossSessionRefsLive still requires live regular files.
+	histRefs := BuildCrossSessionRefs(sb, []RawCrossSessionRecord{
+		{
+			Kind:                    "finding",
+			SourceAuditID:           "aud_hist",
+			CanonicalID:             "fnd:hist_deleted",
+			StatusOrOutcome:         "OPEN",
+			RawPaths:                []string{"pkg/auth/deleted_old.go:5"},
+			VerifiedHistoricalPaths: map[string]bool{"pkg/auth/deleted_old.go": true},
+		},
+	})
+	if len(histRefs) != 1 || histRefs[0].SafePaths[0] != "pkg/auth/deleted_old.go" {
+		t.Fatalf("expected VerifiedHistoricalPaths record accepted in BuildCrossSessionRefs, got %+v", histRefs)
+	}
+	if live := filterSafeCrossSessionRefsLive(sb, histRefs); len(live) != 0 {
+		t.Fatalf("expected nonexistent historical path rejected at live query time, got %+v", live)
+	}
+
+	// Query projection digest kind & SHA-256 hex checks in filterSafeCrossSessionRefsLive.
+	validProjDigest := ComputeProjectionReferenceDigest("finding", "aud_1", "fnd:1", "snap", []string{"pkg/auth/auth.go"})
+	liveCheck := filterSafeCrossSessionRefsLive(sb, []types.CrossSessionRef{
+		{
+			Kind:          "finding",
+			SourceAuditID: "aud_1",
+			CanonicalID:   "fnd:missing_kind",
+			RecordDigest:  validProjDigest,
+			SafePaths:     []string{"pkg/auth/auth.go"},
+		},
+		{
+			Kind:          "finding",
+			SourceAuditID: "aud_1",
+			CanonicalID:   "fnd:wrong_kind",
+			DigestKind:    DigestKindStoredRecord,
+			RecordDigest:  validProjDigest,
+			SafePaths:     []string{"pkg/auth/auth.go"},
+		},
+		{
+			Kind:          "task",
+			SourceAuditID: "aud_1",
+			CanonicalID:   "tsk:bad_hex",
+			DigestKind:    DigestKindProjectionReference,
+			RecordDigest:  "not-a-valid-sha256",
+			SafePaths:     []string{"pkg/auth/auth.go"},
+		},
+		{
+			Kind:          "decision",
+			SourceAuditID: "aud_1",
+			CanonicalID:   "dec_wrong_kind",
+			DigestKind:    DigestKindProjectionReference,
+			RecordDigest:  validDigest,
+			SafePaths:     []string{"pkg/auth/auth.go"},
+		},
+		{
+			Kind:          "finding",
+			SourceAuditID: "aud_1",
+			CanonicalID:   "fnd:valid",
+			DigestKind:    DigestKindProjectionReference,
+			RecordDigest:  validProjDigest,
+			SafePaths:     []string{"pkg/auth/auth.go"},
+		},
+	})
+	if len(liveCheck) != 1 || liveCheck[0].CanonicalID != "fnd:valid" {
+		t.Fatalf("expected only fnd:valid to survive filterSafeCrossSessionRefsLive, got %+v", liveCheck)
+	}
+}
+
+func TestPurgeDeniedPathsAndQueryStripRenamedFromF007AndBufferReleasedF008(t *testing.T) {
+	// F-008: verify cachedRead does not hold raw []byte buffer across workspace scan.
+	crType := reflect.TypeOf(cachedRead{})
+	for i := 0; i < crType.NumField(); i++ {
+		f := crType.Field(i)
+		if f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.Uint8 {
+			t.Fatalf("cachedRead must not retain raw []byte field %q", f.Name)
+		}
+	}
+
+	// F-007: index old.go -> rename to new.go -> tighten deny glob to deny old.go ->
+	// verify RunQuery, PurgeDeniedPaths, and subsequent SyncGraph all strip renamed_from!
+	ws := t.TempDir()
+	src := "package app\nfunc Hello() string { return \"unique-rename-f007\" }\n"
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/renf007\n\ngo 1.24\n",
+		"old.go": src,
+	})
+	sbOpen := newTestSandbox(t, ws, nil)
+	g0, err := SyncGraph(context.Background(), sbOpen, nil, SyncOptions{
+		WorkspaceHash: "ws_f007",
+		VerifyContent: true,
+	})
+	if err != nil || !g0.Complete {
+		t.Fatalf("g0 sync failed: %v", err)
+	}
+
+	if err := os.Remove(filepath.Join(ws, "old.go")); err != nil {
+		t.Fatalf("remove old.go: %v", err)
+	}
+	writeTestFiles(t, ws, map[string]string{
+		"new.go": src,
+	})
+	gRenamed, err := SyncGraph(context.Background(), sbOpen, g0, SyncOptions{
+		WorkspaceHash: "ws_f007",
+		VerifyContent: true,
+	})
+	if err != nil || !gRenamed.Complete {
+		t.Fatalf("gRenamed sync failed: %v", err)
+	}
+	if got := gRenamed.Nodes["file:new.go"].Metadata["renamed_from"]; got != "old.go" {
+		t.Fatalf("expected renamed_from=old.go before tightening deny policy, got %q", got)
+	}
+
+	sbTight := newTestSandbox(t, ws, []string{"old.go"})
+
+	// 1. RunQuery on unpurged graph under tightened sandbox must strip renamed_from.
+	qRes, err := RunQuery(sbTight, gRenamed, types.QueryModulesForFeature, "new.go", []string{"new.go"}, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery under tightened deny policy: %v", err)
+	}
+	qBytes, _ := json.Marshal(qRes)
+	if strings.Contains(string(qBytes), "old.go") {
+		t.Fatalf("RunQuery leaked denied renamed_from path old.go: %s", string(qBytes))
+	}
+
+	// 2. Direct PurgeDeniedPaths on clone strips renamed_from.
+	gCopy := types.CloneProjectKnowledgeGraph(*gRenamed)
+	purged := PurgeDeniedPaths(&gCopy, sbTight)
+	if purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths to report purged items for denied renamed_from")
+	}
+	if _, hasKey := gCopy.Nodes["file:new.go"].Metadata["renamed_from"]; hasKey {
+		t.Fatalf("PurgeDeniedPaths left renamed_from on file:new.go")
+	}
+	copyBytes, _ := json.Marshal(gCopy)
+	if strings.Contains(string(copyBytes), "old.go") {
+		t.Fatalf("PurgeDeniedPaths left old.go in graph JSON: %s", string(copyBytes))
+	}
+
+	// 3. Subsequent SyncGraph under tightened sandbox strips renamed_from and preserves Complete=true.
+	gAfterSync, err := SyncGraph(context.Background(), sbTight, gRenamed, SyncOptions{
+		WorkspaceHash: "ws_f007",
+		VerifyContent: true,
+	})
+	if err != nil || !gAfterSync.Complete {
+		t.Fatalf("SyncGraph under tightened deny policy failed: err=%v complete=%v", err, gAfterSync.Complete)
+	}
+	if gAfterSync.PurgedDeniedCount == 0 {
+		t.Fatalf("expected PurgedDeniedCount > 0 after stripping denied renamed_from")
+	}
+	syncBytes, _ := json.Marshal(gAfterSync)
+	if strings.Contains(string(syncBytes), "old.go") {
+		t.Fatalf("SyncGraph leaked denied old.go into graph JSON: %s", string(syncBytes))
 	}
 }

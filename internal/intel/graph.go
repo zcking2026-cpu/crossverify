@@ -43,7 +43,6 @@ func DefaultSyncOptions() SyncOptions {
 }
 
 type cachedRead struct {
-	data     []byte
 	sha      string
 	relSlash string
 	size     int64
@@ -372,10 +371,10 @@ func buildGraphPass(
 		}
 	}
 
-	// Preserve unvisited files when enumeration is NOT authoritative (truncated walk).
+	// Preserve unvisited (or unreadable) prior files when enumeration is NOT authoritative.
 	if !authoritativeEnum && workingExisting != nil {
 		for oldPath, oldFS := range workingExisting.Files {
-			if visitedSet[oldPath] {
+			if _, indexed := filesMap[oldPath]; indexed {
 				continue
 			}
 			if sb != nil && sb.IsSensitivePath(oldPath) {
@@ -619,47 +618,84 @@ func SyncGraph(
 		}
 
 		goModPath := ""
+		goModChanged := false
+		goModContextKnown := false
+		goModSeen := false
+		hadExistingGoMod := false
+		if workingExisting != nil {
+			_, hadExistingGoMod = workingExisting.Files["go.mod"]
+		}
 		var preReadGoMod *cachedRead
 		fileReads := make(map[string]cachedRead, len(entries))
 		reusedFiles := make(map[string]bool, len(entries))
 		extractedFiles := make(map[string]ExtractedFile, len(entries))
 
-		// Resolve go.mod first so Go import resolution is accurate without double reading.
+		// Resolve go.mod first so Go import resolution and go_module_context checks are accurate.
 		for _, e := range entries {
 			if e.RelPath != "go.mod" {
 				continue
 			}
-			if workingExisting != nil && !forceReextract {
-				if prev, ok := workingExisting.Files[e.RelPath]; ok &&
-					prev.ContentDigestVerified &&
-					!prev.Stale &&
-					prev.Size == e.Size &&
-					prev.ModTimeUnixNano == e.ModTimeUnixNano {
-					if existingMod := findExistingGoModulePath(workingExisting); existingMod != "" {
-						goModPath = existingMod
-						reusedFiles[e.RelPath] = true
-						break
-					}
-				}
-			}
+			goModSeen = true
 			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(e.RelPath)
-			if rerr == nil {
-				goModPath = ParseGoModModulePath(data)
-				cr := cachedRead{
-					data:     data,
-					sha:      sha,
-					relSlash: relSlash,
-					size:     info.Size(),
-					modTime:  info.ModTime().UnixNano(),
+			if rerr != nil {
+				if !errors.Is(rerr, os.ErrNotExist) && !sb.IsSensitivePath(e.RelPath) {
+					authoritativeEnum = false
+					warnings = appendUniqueWarning(warnings, fmt.Sprintf("skipped unreadable file %s: %s", e.RelPath, sanitizeText(rerr.Error(), 200)))
 				}
-				preReadGoMod = &cr
-				fileReads[relSlash] = cr
+				break
+			}
+			goModPath = ParseGoModModulePath(data)
+			goModContextKnown = true
+			cr := cachedRead{
+				sha:      sha,
+				relSlash: relSlash,
+				size:     info.Size(),
+				modTime:  info.ModTime().UnixNano(),
+			}
+			preReadGoMod = &cr
+			fileReads[relSlash] = cr
+
+			canReuseGoMod := workingExisting != nil && !forceReextract
+			if canReuseGoMod {
+				prev, ok := workingExisting.Files[relSlash]
+				if ok && prev.ContentDigestVerified && prev.ContentSHA256 == sha && !prev.Stale {
+					reusedFiles[relSlash] = true
+				} else {
+					goModChanged = true
+					extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+				}
+			} else {
 				extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
 			}
 			break
 		}
-		if goModPath == "" && workingExisting != nil {
-			goModPath = findExistingGoModulePath(workingExisting)
+		if !goModSeen {
+			if !truncated {
+				goModPath = ""
+				goModContextKnown = true
+				if hadExistingGoMod {
+					goModChanged = true
+				}
+			} else if !sb.IsSensitivePath("go.mod") {
+				data, _, _, _, rerr := sb.ReadWorkspaceBytes("go.mod")
+				if rerr == nil {
+					goModPath = ParseGoModModulePath(data)
+					goModContextKnown = true
+					if !hadExistingGoMod || findExistingGoModulePath(workingExisting) != goModPath {
+						goModChanged = true
+					}
+				} else if errors.Is(rerr, os.ErrNotExist) {
+					goModPath = ""
+					goModContextKnown = true
+					if hadExistingGoMod {
+						goModChanged = true
+					}
+				}
+			}
+		}
+		currentGoModCtx := ""
+		if goModContextKnown {
+			currentGoModCtx = canonicalGoModuleContext(goModPath)
 		}
 
 		for _, entry := range entries {
@@ -675,7 +711,8 @@ func SyncGraph(
 					prev.ContentDigestVerified &&
 					!prev.Stale &&
 					prev.Size == entry.Size &&
-					prev.ModTimeUnixNano == entry.ModTimeUnixNano {
+					prev.ModTimeUnixNano == entry.ModTimeUnixNano &&
+					canReuseGoContext(workingExisting, rel, goModChanged, goModContextKnown, currentGoModCtx) {
 					reusedFiles[rel] = true
 					continue
 				}
@@ -684,12 +721,12 @@ func SyncGraph(
 			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(rel)
 			if rerr != nil {
 				if !errors.Is(rerr, os.ErrNotExist) && !sb.IsSensitivePath(rel) {
+					authoritativeEnum = false
 					warnings = appendUniqueWarning(warnings, fmt.Sprintf("skipped unreadable file %s: %s", rel, sanitizeText(rerr.Error(), 200)))
 				}
 				continue
 			}
 			fileReads[relSlash] = cachedRead{
-				data:     data,
 				sha:      sha,
 				relSlash: relSlash,
 				size:     info.Size(),
@@ -732,7 +769,6 @@ func SyncGraph(
 		if err != nil {
 			return nil, fmt.Errorf("walk workspace files: %w", err)
 		}
-		authoritativeEnum := !truncated
 		now := time.Now().UTC().Round(0)
 		var warnings []string
 		if truncated {
@@ -747,6 +783,12 @@ func SyncGraph(
 		readMismatch := false
 		goModPath := ""
 		goModChanged := false
+		goModContextKnown := false
+		goModSeen := false
+		hadExistingGoMod := false
+		if workingExisting != nil {
+			_, hadExistingGoMod = workingExisting.Files["go.mod"]
+		}
 		var preReadGoMod *cachedRead
 
 		// Pre-read go.mod once if present so .go files resolve internal imports accurately.
@@ -754,6 +796,7 @@ func SyncGraph(
 			if e.RelPath != "go.mod" {
 				continue
 			}
+			goModSeen = true
 			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(e.RelPath)
 			if rerr != nil {
 				if errors.Is(rerr, os.ErrNotExist) {
@@ -766,8 +809,8 @@ func SyncGraph(
 			}
 			capturedManifest[relSlash] = sha
 			goModPath = ParseGoModModulePath(data)
+			goModContextKnown = true
 			cr := cachedRead{
-				data:     data,
 				sha:      sha,
 				relSlash: relSlash,
 				size:     info.Size(),
@@ -790,6 +833,34 @@ func SyncGraph(
 			}
 			break
 		}
+		if !goModSeen {
+			if !truncated {
+				goModPath = ""
+				goModContextKnown = true
+				if hadExistingGoMod {
+					goModChanged = true
+				}
+			} else if !sb.IsSensitivePath("go.mod") {
+				data, _, _, _, rerr := sb.ReadWorkspaceBytes("go.mod")
+				if rerr == nil {
+					goModPath = ParseGoModModulePath(data)
+					goModContextKnown = true
+					if !hadExistingGoMod || findExistingGoModulePath(workingExisting) != goModPath {
+						goModChanged = true
+					}
+				} else if errors.Is(rerr, os.ErrNotExist) {
+					goModPath = ""
+					goModContextKnown = true
+					if hadExistingGoMod {
+						goModChanged = true
+					}
+				}
+			}
+		}
+		currentGoModCtx := ""
+		if goModContextKnown {
+			currentGoModCtx = canonicalGoModuleContext(goModPath)
+		}
 
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
@@ -811,7 +882,6 @@ func SyncGraph(
 			}
 			capturedManifest[relSlash] = sha
 			fileReads[relSlash] = cachedRead{
-				data:     data,
 				sha:      sha,
 				relSlash: relSlash,
 				size:     info.Size(),
@@ -819,11 +889,12 @@ func SyncGraph(
 			}
 
 			canReuse := false
-			if workingExisting != nil && !forceReextract && !(goModChanged && strings.HasSuffix(relSlash, ".go")) {
+			if workingExisting != nil && !forceReextract {
 				if prev, ok := workingExisting.Files[relSlash]; ok &&
 					prev.ContentDigestVerified &&
 					prev.ContentSHA256 == sha &&
-					!prev.Stale {
+					!prev.Stale &&
+					canReuseGoContext(workingExisting, relSlash, goModChanged, goModContextKnown, currentGoModCtx) {
 					canReuse = true
 				}
 			}
@@ -833,23 +904,6 @@ func SyncGraph(
 			}
 			extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
 		}
-
-		candidate := buildGraphPass(
-			sb,
-			workingExisting,
-			prevIdx,
-			entries,
-			authoritativeEnum,
-			opts,
-			liveDenyDigest,
-			generation,
-			now,
-			preReadGoMod,
-			fileReads,
-			reusedFiles,
-			extractedFiles,
-			warnings,
-		)
 
 		if opts.BeforeFinalManifestCheck != nil {
 			opts.BeforeFinalManifestCheck()
@@ -876,7 +930,23 @@ func SyncGraph(
 			finalManifest[fe.RelPath] = fsha
 		}
 
-		if !authoritativeEnum || finalTruncated {
+		if truncated || finalTruncated {
+			candidate := buildGraphPass(
+				sb,
+				workingExisting,
+				prevIdx,
+				entries,
+				false,
+				opts,
+				liveDenyDigest,
+				generation,
+				now,
+				preReadGoMod,
+				fileReads,
+				reusedFiles,
+				extractedFiles,
+				warnings,
+			)
 			candidate.AuthoritativeEnumeration = false
 			candidate.Complete = false
 			candidate.SourceSnapshotDigest = ""
@@ -886,6 +956,22 @@ func SyncGraph(
 		}
 
 		if !readMismatch && !finalHashErr && manifestsEqual(capturedManifest, finalManifest) {
+			candidate := buildGraphPass(
+				sb,
+				workingExisting,
+				prevIdx,
+				entries,
+				true,
+				opts,
+				liveDenyDigest,
+				generation,
+				now,
+				preReadGoMod,
+				fileReads,
+				reusedFiles,
+				extractedFiles,
+				warnings,
+			)
 			candidate.Complete = true
 			candidate.HintOnly = false
 			candidate.AuthoritativeEnumeration = true
@@ -894,17 +980,61 @@ func SyncGraph(
 			break
 		}
 
-		candidate.Complete = false
-		candidate.SourceSnapshotDigest = ""
-		finalGraph = candidate
 		if attempt == maxRetries {
-			finalGraph.Warnings = appendUniqueWarning(finalGraph.Warnings, "workspace mutated during scan; graph marked incomplete")
+			candidate := buildGraphPass(
+				sb,
+				workingExisting,
+				prevIdx,
+				entries,
+				false,
+				opts,
+				liveDenyDigest,
+				generation,
+				now,
+				preReadGoMod,
+				fileReads,
+				reusedFiles,
+				extractedFiles,
+				warnings,
+			)
+			candidate.AuthoritativeEnumeration = false
+			candidate.Complete = false
+			candidate.SourceSnapshotDigest = ""
+			candidate.Warnings = appendUniqueWarning(candidate.Warnings, "workspace mutated during scan; graph marked incomplete")
+			finalGraph = candidate
 		}
 	}
 
 	purgedCount += PurgeDeniedPaths(finalGraph, sb)
 	finalGraph.PurgedDeniedCount = purgedCount
 	return finalGraph, nil
+}
+
+func storedGoModuleContext(g *types.ProjectKnowledgeGraph, relPath string) string {
+	if g == nil {
+		return ""
+	}
+	n, ok := g.Nodes["file:"+relPath]
+	if !ok {
+		return ""
+	}
+	return n.Metadata["go_module_context"]
+}
+
+func canReuseGoContext(
+	workingExisting *types.ProjectKnowledgeGraph,
+	relSlash string,
+	goModChanged bool,
+	goModContextKnown bool,
+	currentGoModCtx string,
+) bool {
+	if !isGoFilePath(relSlash) {
+		return true
+	}
+	if goModChanged || !goModContextKnown || currentGoModCtx == "" {
+		return false
+	}
+	return storedGoModuleContext(workingExisting, relSlash) == currentGoModCtx
 }
 
 func findExistingGoModulePath(g *types.ProjectKnowledgeGraph) string {
@@ -964,8 +1094,70 @@ func pathListHasSensitive(sb *sandbox.Sandbox, paths []string) bool {
 	return false
 }
 
+var pathBearingMetadataKeys = []string{
+	"renamed_from",
+	"previous_path",
+	"from_path",
+	"source_path",
+	"path",
+}
+
+func isSensitiveMetadataPathValue(sb *sandbox.Sandbox, raw string) bool {
+	if sb == nil || strings.TrimSpace(raw) == "" {
+		return false
+	}
+	norm := normalizeSlashPath(raw)
+	if norm != "" && norm != "." && sb.IsSensitivePath(norm) {
+		return true
+	}
+	return sb.IsSensitivePath(raw)
+}
+
+func stripSensitiveMetadataMap(sb *sandbox.Sandbox, meta map[string]string) int {
+	if sb == nil || len(meta) == 0 {
+		return 0
+	}
+	stripped := 0
+	for _, key := range pathBearingMetadataKeys {
+		val, ok := meta[key]
+		if !ok {
+			continue
+		}
+		if isSensitiveMetadataPathValue(sb, val) {
+			delete(meta, key)
+			stripped++
+		}
+	}
+	return stripped
+}
+
+func stripSensitiveNodeMetadata(sb *sandbox.Sandbox, node *types.KnowledgeNode) int {
+	if sb == nil || node == nil || len(node.Metadata) == 0 {
+		return 0
+	}
+	stripped := stripSensitiveMetadataMap(sb, node.Metadata)
+	if len(node.Metadata) == 0 {
+		node.Metadata = nil
+	}
+	return stripped
+}
+
+func isSensitiveEdgeEndpoint(sb *sandbox.Sandbox, id string) bool {
+	if sb == nil || id == "" {
+		return false
+	}
+	if strings.HasPrefix(id, "file:") {
+		return isSensitiveMetadataPathValue(sb, strings.TrimPrefix(id, "file:"))
+	}
+	if strings.HasPrefix(id, "module:") {
+		return isSensitiveModule(sb, strings.TrimPrefix(id, "module:"))
+	}
+	return false
+}
+
 // PurgeDeniedPaths transitively removes every file entry, node, and edge whose Path or ANY
-// SourcePaths entry matches sb.IsSensitivePath, returning the total count of purged entries.
+// SourcePaths entry matches sb.IsSensitivePath, and strips path-bearing metadata (e.g.
+// renamed_from) whose path matches sb.IsSensitivePath, returning the total count of purged items.
 func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
 	if g == nil || sb == nil {
 		return 0
@@ -985,6 +1177,14 @@ func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
 			delete(g.Nodes, id)
 			removedNodes[id] = true
 			purged++
+			continue
+		}
+		if len(node.Metadata) > 0 {
+			cp := types.CloneKnowledgeNode(node)
+			if stripped := stripSensitiveNodeMetadata(sb, &cp); stripped > 0 {
+				g.Nodes[id] = cp
+				purged += stripped
+			}
 		}
 	}
 
@@ -994,6 +1194,21 @@ func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
 			if pathListHasSensitive(sb, edge.SourcePaths) || removedNodes[edge.FromID] || removedNodes[edge.ToID] {
 				purged++
 				continue
+			}
+			if (edge.Tombstoned || edge.Kind == types.EdgeTombstoned) &&
+				(isSensitiveEdgeEndpoint(sb, edge.FromID) || isSensitiveEdgeEndpoint(sb, edge.ToID)) {
+				purged++
+				continue
+			}
+			if len(edge.Metadata) > 0 {
+				cp := types.CloneKnowledgeEdge(edge)
+				if stripped := stripSensitiveMetadataMap(sb, cp.Metadata); stripped > 0 {
+					if len(cp.Metadata) == 0 {
+						cp.Metadata = nil
+					}
+					purged += stripped
+					edge = cp
+				}
 			}
 			kept = append(kept, edge)
 		}

@@ -315,7 +315,9 @@ func buildSafeGraphView(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) saf
 		if n.Kind == types.NodeModule && isSensitiveModule(sb, n.Name) {
 			continue
 		}
-		view.safeNodes[id] = redactKnowledgeNode(n)
+		cp := redactKnowledgeNode(n)
+		stripSensitiveNodeMetadata(sb, &cp)
+		view.safeNodes[id] = cp
 	}
 
 	ensureModule := func(mod string) *moduleAccumulator {
@@ -427,11 +429,16 @@ func buildSafeGraphView(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) saf
 
 		cp := types.CloneKnowledgeEdge(e)
 		if len(cp.Metadata) > 0 {
+			stripSensitiveMetadataMap(sb, cp.Metadata)
 			redMeta := make(map[string]string, len(cp.Metadata))
 			for k, v := range cp.Metadata {
 				redMeta[k] = redactText(v)
 			}
-			cp.Metadata = redMeta
+			if len(redMeta) > 0 {
+				cp.Metadata = redMeta
+			} else {
+				cp.Metadata = nil
+			}
 		}
 		view.safeEdges = append(view.safeEdges, cp)
 
@@ -648,6 +655,28 @@ func isEntrypointFile(relPath string, safeNodes map[string]types.KnowledgeNode) 
 		return true
 	}
 	return false
+}
+
+func isVerifiedGoEntrypointFile(
+	relPath string,
+	safeNodes map[string]types.KnowledgeNode,
+	safeFiles map[string]types.KnowledgeFileState,
+) bool {
+	norm := normalizeSlashPath(relPath)
+	if norm == "" || isFileMarkedTest(norm, safeNodes) {
+		return false
+	}
+	fs, ok := safeFiles[norm]
+	if !ok || fs.ExtractorKind != ExtractorGoAST {
+		return false
+	}
+	fn, ok := safeNodes["file:"+norm]
+	if !ok {
+		return false
+	}
+	return fn.Metadata["language"] == "go" &&
+		fn.Metadata["package"] == "main" &&
+		fn.Metadata["has_go_func_main"] == "true"
 }
 
 func claimIDStable(prefix, key string) string {
@@ -958,7 +987,7 @@ func BuildUnderstanding(
 	for _, n := range view.safeNodes {
 		switch n.Kind {
 		case types.NodeFunction:
-			if n.Name == "main" && n.Metadata["receiver"] == "" && n.Path != "" && !isFileMarkedTest(n.Path, view.safeNodes) {
+			if n.Metadata["language"] != "go" && n.Name == "main" && n.Metadata["receiver"] == "" && n.Path != "" && !isFileMarkedTest(n.Path, view.safeNodes) {
 				if inFocusNode(n) && !sb.IsSensitivePath(n.Path) {
 					entrypointSet[normalizeSlashPath(n.Path)] = true
 				}
@@ -1125,8 +1154,13 @@ func BuildUnderstanding(
 		if fn, ok := view.safeNodes["file:"+ep]; ok && fn.Stale {
 			epNodeStale = true
 		}
-		stmt := fmt.Sprintf("Executable entrypoint defined at %s", ep)
-		addStructuralClaim(claimIDStable("fact:entrypoint", ep), stmt, "ast_code", []string{ep}, epNodeStale)
+		if isVerifiedGoEntrypointFile(ep, view.safeNodes, view.safeFiles) {
+			stmt := fmt.Sprintf("Executable entrypoint defined at %s", ep)
+			addStructuralClaim(claimIDStable("fact:entrypoint", ep), stmt, "ast_code", []string{ep}, epNodeStale)
+		} else {
+			stmt := fmt.Sprintf("Candidate executable entrypoint at %s (filename/package heuristic; no verified entrypoint AST)", ep)
+			addStructuralClaim(claimIDStable("fact:entrypoint", ep), stmt, "heuristic", []string{ep}, epNodeStale)
+		}
 	}
 
 	for _, api := range apis {
@@ -1138,8 +1172,8 @@ func BuildUnderstanding(
 		if api.Line > 0 {
 			loc = fmt.Sprintf("%s:%d", api.Path, api.Line)
 		}
-		stmt := fmt.Sprintf("Module %s exposes %s API %s at %s", api.Module, apiKind, api.Name, loc)
-		addStructuralClaim(claimIDStable("fact:api", api.ID), stmt, "ast_code", api.SourcePaths, api.Stale)
+		stmt := fmt.Sprintf("Candidate %s registration/call site %s observed in module %s at %s (heuristic selector/struct match)", apiKind, api.Name, api.Module, loc)
+		addStructuralClaim(claimIDStable("fact:api", api.ID), stmt, "heuristic", api.SourcePaths, api.Stale)
 	}
 
 	for _, dm := range dataModels {
@@ -1323,7 +1357,7 @@ func BuildUnderstanding(
 		}
 		inferredRequirements = append(inferredRequirements, types.UnderstandingClaim{
 			ID:            claimIDStable("inferred:surface", k),
-			Statement:     sanitizeText(fmt.Sprintf("Exposed %s surface contract covers %s", k, label), maxUnderstandingTextBytes),
+			Statement:     sanitizeText(fmt.Sprintf("Candidate %s surface contract covers %s (heuristic match)", k, label), maxUnderstandingTextBytes),
 			EpistemicTier: types.EpistemicInferred,
 			SourceKind:    "heuristic",
 			EvidenceRefs:  refs,

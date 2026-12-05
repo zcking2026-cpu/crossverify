@@ -3,9 +3,11 @@ package sandbox
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -442,4 +444,343 @@ func TestLoadSimpleGitIgnoreHardening(t *testing.T) {
 			t.Fatalf("expected >1MiB .gitignore to be ignored, got %v", pats)
 		}
 	})
+}
+
+func TestWalkWorkspaceFilesErrorPropagation(t *testing.T) {
+	setupWS := func(t *testing.T) (string, *Sandbox) {
+		t.Helper()
+		ws := t.TempDir()
+		files := map[string]string{
+			".gitignore":                "build_out/\n",
+			".git/HEAD":                 "ref: refs/heads/main\n",
+			"build_out/artifact.txt":    "ignored\n",
+			"custom_private/secret.txt": "priv\n",
+			".env":                      "SECRET=1\n",
+			"partial/keep.go":           "package partial\n",
+			"partial/cert.pem":          "PEM\n",
+			"src/app.go":                "package src\n",
+			"src/sub/util.go":           "package sub\n",
+		}
+		for rel, body := range files {
+			full := filepath.Join(ws, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+		sb, err := New(ws, nil, []string{"custom_private/**", "partial/*.pem"})
+		if err != nil {
+			t.Fatalf("New sandbox: %v", err)
+		}
+		return ws, sb
+	}
+
+	hookLstat := func(t *testing.T, fn func(string) (os.FileInfo, error)) {
+		t.Helper()
+		orig := walkLstatFn
+		walkLstatFn = fn
+		t.Cleanup(func() { walkLstatFn = orig })
+	}
+
+	hookWalkDir := func(t *testing.T, fn func(string, fs.WalkDirFunc) error) {
+		t.Helper()
+		orig := walkDirFn
+		walkDirFn = fn
+		t.Cleanup(func() { walkDirFn = orig })
+	}
+
+	t.Run("file_lstat_permission_denied", func(t *testing.T) {
+		_, sb := setupWS(t)
+		target := filepath.Join(sb.Root(), "src", "app.go")
+		hookLstat(t, func(p string) (os.FileInfo, error) {
+			if filepath.Clean(p) == filepath.Clean(target) {
+				return nil, os.ErrPermission
+			}
+			return os.Lstat(p)
+		})
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected os.ErrPermission, got err=%v entries=%+v trunc=%v", err, entries, truncated)
+		}
+		if entries != nil || truncated {
+			t.Fatalf("expected nil entries and truncated=false on error, got entries=%+v trunc=%v", entries, truncated)
+		}
+	})
+
+	t.Run("file_lstat_not_exist_on_observed_entry", func(t *testing.T) {
+		_, sb := setupWS(t)
+		target := filepath.Join(sb.Root(), "src", "app.go")
+		hookLstat(t, func(p string) (os.FileInfo, error) {
+			if filepath.Clean(p) == filepath.Clean(target) {
+				return nil, os.ErrNotExist
+			}
+			return os.Lstat(p)
+		})
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist, got err=%v entries=%+v trunc=%v", err, entries, truncated)
+		}
+		if entries != nil || truncated {
+			t.Fatalf("expected nil entries and truncated=false on error, got entries=%+v trunc=%v", entries, truncated)
+		}
+	})
+
+	t.Run("dir_lstat_permission_denied", func(t *testing.T) {
+		_, sb := setupWS(t)
+		target := filepath.Join(sb.Root(), "src", "sub")
+		hookLstat(t, func(p string) (os.FileInfo, error) {
+			if filepath.Clean(p) == filepath.Clean(target) {
+				return nil, os.ErrPermission
+			}
+			return os.Lstat(p)
+		})
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected os.ErrPermission, got err=%v entries=%+v trunc=%v", err, entries, truncated)
+		}
+		if entries != nil || truncated {
+			t.Fatalf("expected nil entries and truncated=false on error, got entries=%+v trunc=%v", entries, truncated)
+		}
+	})
+
+	t.Run("dir_lstat_not_exist_on_observed_entry", func(t *testing.T) {
+		_, sb := setupWS(t)
+		target := filepath.Join(sb.Root(), "src", "sub")
+		hookLstat(t, func(p string) (os.FileInfo, error) {
+			if filepath.Clean(p) == filepath.Clean(target) {
+				return nil, os.ErrNotExist
+			}
+			return os.Lstat(p)
+		})
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist, got err=%v entries=%+v trunc=%v", err, entries, truncated)
+		}
+		if entries != nil || truncated {
+			t.Fatalf("expected nil entries and truncated=false on error, got entries=%+v trunc=%v", entries, truncated)
+		}
+	})
+
+	t.Run("real_walkdir_readdir_not_exist_propagates", func(t *testing.T) {
+		_, sb := setupWS(t)
+		vanishDir := filepath.Join(sb.Root(), "src", "sub")
+		removed := false
+		hookLstat(t, func(p string) (os.FileInfo, error) {
+			info, err := os.Lstat(p)
+			if err == nil && !removed && filepath.Clean(p) == filepath.Clean(vanishDir) {
+				removed = true
+				// Remove the observed directory right before filepath.WalkDir calls os.ReadDir on it.
+				if rerr := os.RemoveAll(p); rerr != nil {
+					t.Errorf("remove vanishing dir: %v", rerr)
+				}
+			}
+			return info, err
+		})
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist from real WalkDir ReadDir failure, got err=%v entries=%+v trunc=%v", err, entries, truncated)
+		}
+		if entries != nil || truncated {
+			t.Fatalf("expected nil entries and truncated=false on error, got entries=%+v trunc=%v", entries, truncated)
+		}
+	})
+
+	t.Run("walkdir_error_on_non_skipped_dir_propagates", func(t *testing.T) {
+		for _, subRel := range []string{"src/sub", "partial"} {
+			t.Run(subRel, func(t *testing.T) {
+				_, sb := setupWS(t)
+				target := filepath.Join(sb.Root(), filepath.FromSlash(subRel))
+				hookWalkDir(t, func(root string, fn fs.WalkDirFunc) error {
+					return filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+						if filepath.Clean(p) == filepath.Clean(target) {
+							return fn(p, d, os.ErrPermission)
+						}
+						return fn(p, d, werr)
+					})
+				})
+				entries, truncated, err := sb.WalkWorkspaceFiles(0)
+				if !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("expected os.ErrPermission for %s, got err=%v entries=%+v trunc=%v", subRel, err, entries, truncated)
+				}
+				if entries != nil || truncated {
+					t.Fatalf("expected nil entries and truncated=false on error, got entries=%+v trunc=%v", entries, truncated)
+				}
+			})
+		}
+	})
+
+	t.Run("walkdir_error_on_missing_root_propagates", func(t *testing.T) {
+		ws, sb := setupWS(t)
+		if err := os.RemoveAll(ws); err != nil {
+			t.Fatalf("remove ws root: %v", err)
+		}
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist for removed root, got err=%v entries=%+v trunc=%v", err, entries, truncated)
+		}
+		if entries != nil || truncated {
+			t.Fatalf("expected nil entries and truncated=false on error, got entries=%+v trunc=%v", entries, truncated)
+		}
+	})
+
+	t.Run("skipped_and_denied_paths_do_not_fail_walk", func(t *testing.T) {
+		_, sb := setupWS(t)
+		skippedPaths := map[string]bool{
+			filepath.Clean(filepath.Join(sb.Root(), ".git")):            true,
+			filepath.Clean(filepath.Join(sb.Root(), "build_out")):       true,
+			filepath.Clean(filepath.Join(sb.Root(), "custom_private")):  true,
+			filepath.Clean(filepath.Join(sb.Root(), ".env")):            true,
+			filepath.Clean(filepath.Join(sb.Root(), "partial/cert.pem")): true,
+		}
+		// Even if Lstat would fail on skipped/denied paths, WalkWorkspaceFiles skips them beforehand.
+		hookLstat(t, func(p string) (os.FileInfo, error) {
+			if skippedPaths[filepath.Clean(p)] {
+				return nil, os.ErrPermission
+			}
+			return os.Lstat(p)
+		})
+		// Even if WalkDir reports werr on skipped/denied paths, WalkWorkspaceFiles skips them cleanly.
+		hookWalkDir(t, func(root string, fn fs.WalkDirFunc) error {
+			return filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+				if skippedPaths[filepath.Clean(p)] {
+					return fn(p, d, os.ErrPermission)
+				}
+				return fn(p, d, werr)
+			})
+		})
+
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if err != nil {
+			t.Fatalf("expected skipped/denied errors to be ignored, got err=%v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false, got true")
+		}
+		want := []string{".gitignore", "partial/keep.go", "src/app.go", "src/sub/util.go"}
+		got := make([]string, 0, len(entries))
+		for _, e := range entries {
+			got = append(got, e.RelPath)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("walked paths mismatch: got=%v want=%v", got, want)
+		}
+	})
+
+	t.Run("unix_chmod_unreadable_dir", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 000 permission test requires non-root Unix")
+		}
+		_, sb := setupWS(t)
+		gitDir := filepath.Join(sb.Root(), ".git")
+		if err := os.Chmod(gitDir, 0o000); err != nil {
+			t.Fatalf("chmod .git: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(gitDir, 0o755) })
+		if _, _, err := sb.WalkWorkspaceFiles(0); err != nil {
+			t.Fatalf("unreadable .git should still skip cleanly, got: %v", err)
+		}
+
+		subDir := filepath.Join(sb.Root(), "src", "sub")
+		if err := os.Chmod(subDir, 0o000); err != nil {
+			t.Fatalf("chmod src/sub: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(subDir, 0o755) })
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected os.ErrPermission for unreadable src/sub, got err=%v entries=%+v trunc=%v", err, entries, truncated)
+		}
+	})
+}
+
+func TestValidateDenyGlob(t *testing.T) {
+	validPatterns := []string{
+		"*.pem",
+		".env*",
+		"**/*.key",
+		"secrets/**",
+		"a/b/**/*.crt",
+		"foo/[a-z].txt",
+		"*",
+		"**/*",
+		"  secrets/**  ",
+		"*.env",
+		"foo/bar.txt",
+		"dir/**/*.key",
+		"**",
+		"a/**/",
+		"[^a-z].txt",
+		"[a-z0-9_].log",
+	}
+	for _, pat := range validPatterns {
+		t.Run("valid/"+pat, func(t *testing.T) {
+			if err := ValidateDenyGlob(pat); err != nil {
+				t.Fatalf("ValidateDenyGlob(%q) unexpected error: %v", pat, err)
+			}
+		})
+	}
+
+	for _, pat := range defaultDenyPatterns {
+		t.Run("default/"+pat, func(t *testing.T) {
+			if err := ValidateDenyGlob(pat); err != nil {
+				t.Fatalf("defaultDenyPatterns entry %q failed ValidateDenyGlob: %v", pat, err)
+			}
+		})
+	}
+
+	invalidPatterns := []string{
+		"",
+		"   ",
+		"[unclosed",
+		"secrets/[z-a].key",
+		"a/**/b/**/*.go",
+		"foo**bar",
+		"dir*/**/*.pem",
+		"**/*.pem[",
+		"trailing\\",
+		"dir**",
+		"**foo",
+		"***",
+		"dir/***",
+		"dir?/**/*.pem",
+		"dir[a]/**/*.pem",
+		"dir\\sub/**",
+		"**/*.pem\\",
+		"**/[z-a].pem",
+		"[]",
+	}
+	for _, pat := range invalidPatterns {
+		t.Run("invalid/"+pat, func(t *testing.T) {
+			if err := ValidateDenyGlob(pat); err == nil {
+				t.Fatalf("ValidateDenyGlob(%q) expected error, got nil", pat)
+			}
+		})
+	}
+
+	// Verify matchGlob backward compatibility for representative valid patterns.
+	compatCases := []struct {
+		pattern string
+		path    string
+		want    bool
+	}{
+		{"*.env", "prod.env", true},
+		{"*.env", "dir/prod.env", true},
+		{".env*", ".env.local", true},
+		{"**/*.pem", "certs/prod/server.pem", true},
+		{"**/*.pem", "certs/prod/server.txt", false},
+		{"secrets/**", "secrets/a/b.txt", true},
+		{"secrets/**", "other/secrets/a.txt", false},
+		{"dir/**/*.key", "dir/sub/prod.key", true},
+		{"dir/**/*.key", "other/sub/prod.key", false},
+		{"foo/bar.txt", "foo/bar.txt", true},
+		{"foo/bar.txt", "foo/baz.txt", false},
+		{"*", "any/path.go", true},
+		{"**/*", "any/path.go", true},
+	}
+	for _, tc := range compatCases {
+		if got := matchGlob(tc.pattern, tc.path); got != tc.want {
+			t.Fatalf("matchGlob(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)
+		}
+	}
 }

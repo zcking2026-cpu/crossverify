@@ -7,7 +7,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -124,22 +126,33 @@ func (ic *intelCoordinator) Project(
 		return nil, err
 	}
 
+	var (
+		resp *transport.ProjectResponse
+		rerr error
+	)
 	switch normReq.Action {
 	case transport.ProjectActionSync:
-		return ic.projectSync(ctx, sb, pol, normReq)
+		resp, rerr = ic.projectSync(ctx, sb, pol, normReq)
 	case transport.ProjectActionInvalidate:
-		return ic.projectInvalidate(pol, normReq)
+		resp, rerr = ic.projectInvalidate(pol, normReq)
 	case transport.ProjectActionQuery:
-		return ic.projectQuery(sb, pol, normReq)
+		resp, rerr = ic.projectQuery(sb, pol, normReq)
 	case transport.ProjectActionUnderstand:
-		return ic.projectUnderstand(ctx, sb, pol, normReq, onProgress)
+		resp, rerr = ic.projectUnderstand(ctx, sb, pol, normReq, onProgress)
 	case transport.ProjectActionDiscover:
-		return ic.projectDiscover(ctx, sb, pol, normReq, onProgress)
+		resp, rerr = ic.projectDiscover(ctx, sb, pol, normReq, onProgress)
 	case transport.ProjectActionImpact:
-		return ic.projectImpact(ctx, sb, pol, normReq, onProgress)
+		resp, rerr = ic.projectImpact(ctx, sb, pol, normReq, onProgress)
 	default:
 		return nil, fmt.Errorf("unsupported project action %q", normReq.Action)
 	}
+	if rerr != nil {
+		return nil, rerr
+	}
+	if normReq.Detail == "compact" {
+		resp = compactProjectResponse(resp)
+	}
+	return resp, nil
 }
 
 func (ic *intelCoordinator) syncAndCommit(
@@ -731,6 +744,9 @@ func (ic *intelCoordinator) runToolFreeModelEnrichment(
 		UserPrompt:       userPrompt,
 		ColdStart:        true,
 		DisableTools:     true,
+		BeforeSend: func(_ context.Context) error {
+			return verifyLiveWorkspacePolicyBeforeSend(ic.cfg, livePol.CanonicalWorkspace, liveDigest, &egressCopy, "", primary)
+		},
 		MaxTurns:         2,
 		SoftContextBytes: ic.cfg.Defaults.SoftContextBytes,
 		HardContextBytes: ic.cfg.Defaults.HardContextBytes,
@@ -891,14 +907,9 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 				if trimmed == "" {
 					continue
 				}
-				if ev, ok := evByID[trimmed]; ok {
-					if strings.TrimSpace(ev.Path) != "" {
-						out = append(out, ev.Path)
-					}
-					continue
+				if ev, ok := evByID[trimmed]; ok && strings.TrimSpace(ev.Path) != "" {
+					out = append(out, ev.Path)
 				}
-				// Unresolved evidence ref or direct path: pass verbatim so BuildCrossSessionRefs validates fail-closed.
-				out = append(out, trimmed)
 			}
 			return out
 		}
@@ -1100,20 +1111,428 @@ func collectSessionFindingLocations(sess *persistence.Session) map[string]string
 	return out
 }
 
-// scrubFindingsForDenyPolicy conservatively scrubs free-text fields on carried-over findings
-// during deny-policy-mismatch reverify unless ALL linked file paths resolve safely inside sb.Root()
-// and are non-sensitive and free text does not mention any denied path (F-008).
-// Gate v2.0 finding IDs, stages, severities, and statuses are always preserved.
-func scrubFindingsForDenyPolicy(
-	sb *sandbox.Sandbox,
-	findings []types.Finding,
-	cs *persistence.CollabState,
-	purgedDeniedPaths []string,
-) []types.Finding {
-	if len(findings) == 0 || sb == nil {
-		return findings
-	}
+const (
+	compactMaxModulePaths    = 5
+	compactMaxModuleImports  = 5
+	compactMaxClaimsPerTier  = 8
+	compactMaxEvidenceRefs   = 1
+	compactMaxDiscoveryItems = 10
+	compactMaxAssumptions    = 2
+	compactMaxImpactItems    = 5
+	compactMaxImpactLists    = 5
+	compactMaxQueryItems     = 25
+)
 
+func compactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectResponse {
+	if resp == nil {
+		return nil
+	}
+	if resp.Understanding != nil {
+		u := types.CloneProjectUnderstanding(*resp.Understanding)
+		for i := range u.Modules {
+			if len(u.Modules[i].SourcePaths) > compactMaxModulePaths {
+				u.Modules[i].SourcePaths = u.Modules[i].SourcePaths[:compactMaxModulePaths]
+			}
+			if len(u.Modules[i].Imports) > compactMaxModuleImports {
+				u.Modules[i].Imports = u.Modules[i].Imports[:compactMaxModuleImports]
+			}
+		}
+		u.APIs = compactKnowledgeNodes(u.APIs, compactMaxDiscoveryItems)
+		u.DataModels = compactKnowledgeNodes(u.DataModels, compactMaxDiscoveryItems)
+		u.ConfirmedFacts = compactUnderstandingClaims(u.ConfirmedFacts)
+		u.DocumentedRequirements = compactUnderstandingClaims(u.DocumentedRequirements)
+		u.InferredRequirements = compactUnderstandingClaims(u.InferredRequirements)
+		u.UnverifiedAssumptions = compactUnderstandingClaims(u.UnverifiedAssumptions)
+		u.KnownGaps = compactUnderstandingClaims(u.KnownGaps)
+		if len(u.HistoricalDecisions) > compactMaxQueryItems {
+			u.HistoricalDecisions = u.HistoricalDecisions[:compactMaxQueryItems]
+		}
+		resp.Understanding = &u
+	}
+	if len(resp.Opportunities) > 0 {
+		resp.Opportunities = compactDiscoveryItems(resp.Opportunities)
+	}
+	if len(resp.EvolutionRisks) > 0 {
+		resp.EvolutionRisks = compactDiscoveryItems(resp.EvolutionRisks)
+	}
+	if resp.Impact != nil {
+		imp := types.CloneSystemImpactReport(*resp.Impact)
+		imp.RelatedModules = compactImpactDimension(imp.RelatedModules)
+		imp.PublicInterfaces = compactImpactDimension(imp.PublicInterfaces)
+		imp.ExistingBehavior = compactImpactDimension(imp.ExistingBehavior)
+		imp.DataStructures = compactImpactDimension(imp.DataStructures)
+		imp.Dependencies = compactImpactDimension(imp.Dependencies)
+		imp.AffectedTests = compactImpactDimension(imp.AffectedTests)
+		imp.Performance = compactImpactDimension(imp.Performance)
+		imp.UserExperience = compactImpactDimension(imp.UserExperience)
+		imp.BackwardCompatibility = compactImpactDimension(imp.BackwardCompatibility)
+		if len(imp.RequirementConflicts) > compactMaxImpactLists {
+			imp.RequirementConflicts = imp.RequirementConflicts[:compactMaxImpactLists]
+		}
+		for i := range imp.RequirementConflicts {
+			if len(imp.RequirementConflicts[i].EvidenceRefs) > compactMaxEvidenceRefs {
+				imp.RequirementConflicts[i].EvidenceRefs = imp.RequirementConflicts[i].EvidenceRefs[:compactMaxEvidenceRefs]
+			}
+		}
+		if len(imp.SimplificationOpportunities) > compactMaxImpactLists {
+			imp.SimplificationOpportunities = imp.SimplificationOpportunities[:compactMaxImpactLists]
+		}
+		for i := range imp.SimplificationOpportunities {
+			if len(imp.SimplificationOpportunities[i].AffectedPaths) > compactMaxImpactItems {
+				imp.SimplificationOpportunities[i].AffectedPaths = imp.SimplificationOpportunities[i].AffectedPaths[:compactMaxImpactItems]
+			}
+		}
+		if len(imp.CrossSessionRefs) > compactMaxDiscoveryItems {
+			imp.CrossSessionRefs = imp.CrossSessionRefs[:compactMaxDiscoveryItems]
+		}
+		resp.Impact = &imp
+	}
+	if resp.QueryResult != nil {
+		q := types.CloneGraphQueryResult(*resp.QueryResult)
+		q.Nodes = compactKnowledgeNodes(q.Nodes, compactMaxQueryItems)
+		q.Edges = compactKnowledgeEdges(q.Edges, compactMaxQueryItems)
+		if len(q.CrossSessionRefs) > compactMaxQueryItems {
+			q.CrossSessionRefs = q.CrossSessionRefs[:compactMaxQueryItems]
+		}
+		resp.QueryResult = &q
+	}
+	return resp
+}
+
+func compactUnderstandingClaims(claims []types.UnderstandingClaim) []types.UnderstandingClaim {
+	if len(claims) == 0 {
+		return claims
+	}
+	if len(claims) > compactMaxClaimsPerTier {
+		claims = claims[:compactMaxClaimsPerTier]
+	}
+	for i := range claims {
+		if len(claims[i].EvidenceRefs) > compactMaxEvidenceRefs {
+			claims[i].EvidenceRefs = claims[i].EvidenceRefs[:compactMaxEvidenceRefs]
+		}
+	}
+	return claims
+}
+
+func compactDiscoveryItems(items []types.DiscoveryOpportunity) []types.DiscoveryOpportunity {
+	if len(items) == 0 {
+		return items
+	}
+	limit := len(items)
+	if limit > compactMaxDiscoveryItems {
+		limit = compactMaxDiscoveryItems
+	}
+	out := make([]types.DiscoveryOpportunity, limit)
+	for i := 0; i < limit; i++ {
+		cp := types.CloneDiscoveryOpportunity(items[i])
+		cp.EvidenceRefs = nil
+		cp.ConsequenceIfUnresolved = ""
+		cp.RecommendedSolution = ""
+		if len(cp.Assumptions) > compactMaxAssumptions {
+			cp.Assumptions = cp.Assumptions[:compactMaxAssumptions]
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func compactImpactDimension(d types.ImpactDimensionDetail) types.ImpactDimensionDetail {
+	if len(d.EvidenceRefs) > compactMaxEvidenceRefs {
+		d.EvidenceRefs = d.EvidenceRefs[:compactMaxEvidenceRefs]
+	}
+	if len(d.AffectedItems) > compactMaxImpactItems {
+		d.AffectedItems = d.AffectedItems[:compactMaxImpactItems]
+	}
+	return d
+}
+
+func compactKnowledgeNodes(nodes []types.KnowledgeNode, maxItems int) []types.KnowledgeNode {
+	if len(nodes) == 0 {
+		return nodes
+	}
+	if len(nodes) > maxItems {
+		nodes = nodes[:maxItems]
+	}
+	for i := range nodes {
+		nodes[i].Metadata = nil
+		nodes[i].SourcePaths = nil
+		nodes[i].Summary = ""
+	}
+	return nodes
+}
+
+func compactKnowledgeEdges(edges []types.KnowledgeEdge, maxItems int) []types.KnowledgeEdge {
+	if len(edges) == 0 {
+		return edges
+	}
+	if len(edges) > maxItems {
+		edges = edges[:maxItems]
+	}
+	for i := range edges {
+		edges[i].Metadata = nil
+		edges[i].SourcePaths = nil
+	}
+	return edges
+}
+
+func egressPoliciesEqual(a, b config.EgressPolicy) bool {
+	return a.LocalOnly == b.LocalOnly &&
+		slices.Equal(a.AllowedProviders, b.AllowedProviders) &&
+		slices.Equal(a.AllowedHosts, b.AllowedHosts)
+}
+
+func verifyLiveWorkspacePolicyBeforeSend(
+	cfg *config.Config,
+	workspacePath string,
+	expectedDenyDigest string,
+	expectedEgress *config.EgressPolicy,
+	pinnedSBDigest string,
+	primaryTarget types.ModelConfig,
+) error {
+	livePol, perr := config.ResolveWorkspacePolicyStrict(cfg, workspacePath)
+	if perr != nil {
+		return fmt.Errorf("live workspace policy check failed before send: %w", perr)
+	}
+	liveSB, sberr := sandbox.New(filepath.FromSlash(livePol.CanonicalWorkspace), nil, livePol.DenyGlobs)
+	if sberr != nil {
+		return fmt.Errorf("live workspace sandbox check failed before send: %w", sberr)
+	}
+	if expectedDenyDigest != "" {
+		if liveSB.DenyPolicyDigest() != expectedDenyDigest || (pinnedSBDigest != "" && pinnedSBDigest != expectedDenyDigest) {
+			return errors.New("workspace deny policy changed before outbound provider send; reverify/re-sync required")
+		}
+	}
+	if expectedEgress != nil && !egressPoliciesEqual(livePol.EgressPolicy, *expectedEgress) {
+		return fmt.Errorf("%w: workspace egress policy changed before outbound provider send", engine.ErrEgressPolicyDenied)
+	}
+	hasEgressConstraint := livePol.EgressPolicy.LocalOnly || len(livePol.EgressPolicy.AllowedProviders) > 0 || len(livePol.EgressPolicy.AllowedHosts) > 0
+	if hasEgressConstraint && cfg != nil && strings.TrimSpace(primaryTarget.Engine) != "native-cli" {
+		if provName, provCfg, err := cfg.ResolveModelProvider(primaryTarget); err == nil {
+			if egressErr := engine.CheckEgressPolicy(&livePol.EgressPolicy, provName, provCfg.Type, provCfg.BaseURL); egressErr != nil {
+				return egressErr
+			}
+		}
+	}
+	return nil
+}
+
+func activeFindingDenyKey(alias string, f types.Finding) string {
+	return "active:" + strings.TrimSpace(alias) + ":" + strings.TrimSpace(f.ID)
+}
+
+func archivedFindingDenyKey(alias string, f types.Finding) string {
+	return "archived:" + strings.TrimSpace(alias) + ":" + strings.TrimSpace(f.ID) + "|" + strings.TrimSpace(f.OptionID)
+}
+
+func lookupFindingDenyDigest(sess *persistence.Session, alias string, f types.Finding, archived bool) string {
+	if sess == nil {
+		return ""
+	}
+	if sess.FindingDenyDigests != nil {
+		if archived {
+			if d := strings.TrimSpace(sess.FindingDenyDigests[archivedFindingDenyKey(alias, f)]); d != "" {
+				return d
+			}
+		}
+		if d := strings.TrimSpace(sess.FindingDenyDigests[activeFindingDenyKey(alias, f)]); d != "" {
+			return d
+		}
+		if fid := strings.TrimSpace(f.ID); fid != "" {
+			if d := strings.TrimSpace(sess.FindingDenyDigests[fid]); d != "" {
+				return d
+			}
+		}
+	}
+	if !archived && !sess.DenyPolicyChanged {
+		if st := sess.Reviewers[alias]; st != nil && strings.TrimSpace(st.EvaluatedDenyPolicyDigest) != "" {
+			return strings.TrimSpace(st.EvaluatedDenyPolicyDigest)
+		}
+		if d := strings.TrimSpace(sess.GraphContextDenyPolicyDigest); d != "" {
+			return d
+		}
+	}
+	return ""
+}
+
+func collectHistoricalLocationsByFinding(sess *persistence.Session, alias string, pendingArch []types.Finding) map[string][]string {
+	out := map[string][]string{}
+	seen := map[string]map[string]struct{}{}
+	record := func(f types.Finding) {
+		loc := strings.TrimSpace(f.Location)
+		if loc == "" {
+			return
+		}
+		id := strings.TrimSpace(f.ID)
+		if seen[id] == nil {
+			seen[id] = map[string]struct{}{}
+		}
+		if _, dup := seen[id][loc]; dup {
+			return
+		}
+		seen[id][loc] = struct{}{}
+		out[id] = append(out[id], loc)
+	}
+	if sess != nil {
+		for _, h := range sess.History {
+			if h.SingleResult != nil && (len(sess.ReviewerOrder) <= 1 || (len(sess.ReviewerOrder) > 0 && sess.ReviewerOrder[0] == alias)) {
+				for _, f := range h.SingleResult.Findings {
+					record(f)
+				}
+			}
+			if h.Report != nil {
+				if mr := h.Report.PerModelResults[alias]; mr != nil {
+					for _, f := range mr.Findings {
+						record(f)
+					}
+				}
+			}
+		}
+		if st := sess.Reviewers[alias]; st != nil {
+			if st.LatestResult != nil {
+				for _, f := range st.LatestResult.Findings {
+					record(f)
+				}
+			}
+			for _, f := range st.ArchivedFindings {
+				record(f)
+			}
+		}
+	}
+	for _, f := range pendingArch {
+		record(f)
+	}
+	return out
+}
+
+func collectSessionSensitivePaths(sb *sandbox.Sandbox, sess *persistence.Session, pendingArchBy map[string][]types.Finding, cs *persistence.CollabState) []string {
+	if sb == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	addPath := func(raw string) {
+		for _, part := range strings.FieldsFunc(strings.TrimSpace(raw), func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r'
+		}) {
+			cand := intel.ParseCitationPath(part)
+			if cand == "" {
+				continue
+			}
+			check := func(p string) {
+				norm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")), "./")
+				if norm == "" || norm == "." || !sb.IsSensitivePath(norm) {
+					return
+				}
+				if _, dup := seen[norm]; dup {
+					return
+				}
+				seen[norm] = struct{}{}
+				out = append(out, norm)
+			}
+			check(cand)
+			if _, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true); err == nil {
+				check(relSlash)
+			}
+		}
+	}
+	addFinding := func(f types.Finding) {
+		addPath(f.Location)
+		for _, txt := range []string{f.Summary, f.Evidence, f.CounterexampleOrImpact, f.WhyTestsMissedIt, f.MinimalFix} {
+			for _, tok := range splitCitationTokens(txt) {
+				if isWorkspacePathCitationToken(tok) {
+					addPath(trimCitationTokenPunct(tok))
+				}
+			}
+		}
+	}
+	if sess != nil {
+		for _, p := range sess.Request.FocusPaths {
+			addPath(p)
+		}
+		for _, p := range sess.Request.ArtifactPaths {
+			addPath(p)
+		}
+		if sess.Request.PlanPath != "" {
+			addPath(sess.Request.PlanPath)
+		}
+		for _, h := range sess.History {
+			if h.SingleResult != nil {
+				for _, f := range h.SingleResult.Findings {
+					addFinding(f)
+				}
+			}
+			if h.Report != nil {
+				for _, mr := range h.Report.PerModelResults {
+					if mr == nil {
+						continue
+					}
+					for _, f := range mr.Findings {
+						addFinding(f)
+					}
+				}
+			}
+		}
+		for _, st := range sess.Reviewers {
+			if st == nil {
+				continue
+			}
+			if st.LatestResult != nil {
+				for _, f := range st.LatestResult.Findings {
+					addFinding(f)
+				}
+			}
+			for _, f := range st.ArchivedFindings {
+				addFinding(f)
+			}
+		}
+	}
+	for _, list := range pendingArchBy {
+		for _, f := range list {
+			addFinding(f)
+		}
+	}
+	if cs != nil {
+		for _, ev := range cs.Evidence {
+			addPath(ev.Path)
+		}
+		for _, enr := range cs.Enrichments {
+			addPath(enr.Lineage.ClaimLocation)
+			for _, p := range enr.AffectedFiles {
+				addPath(p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func redactOutboundFinding(f types.Finding) types.Finding {
+	return types.Finding{
+		ID:                     f.ID,
+		Stage:                  f.Stage,
+		Severity:               f.Severity,
+		Status:                 f.Status,
+		OptionID:               f.OptionID,
+		Location:               redactedDenyPolicyNotice,
+		Summary:                redactedDenyPolicyNotice,
+		Evidence:               redactedDenyPolicyNotice,
+		CounterexampleOrImpact: redactedDenyPolicyNotice,
+		WhyTestsMissedIt:       "",
+		MinimalFix:             "",
+	}
+}
+
+func redactSecretsOnFindingCopy(f types.Finding) types.Finding {
+	cp := f
+	cp.Summary, _ = sandbox.RedactSecrets(cp.Summary)
+	cp.Evidence, _ = sandbox.RedactSecrets(cp.Evidence)
+	cp.CounterexampleOrImpact, _ = sandbox.RedactSecrets(cp.CounterexampleOrImpact)
+	cp.WhyTestsMissedIt, _ = sandbox.RedactSecrets(cp.WhyTestsMissedIt)
+	cp.MinimalFix, _ = sandbox.RedactSecrets(cp.MinimalFix)
+	return cp
+}
+
+func buildCollabEvidenceLookup(cs *persistence.CollabState) (map[string]types.EvidenceReference, map[string][]string) {
 	evByID := map[string]types.EvidenceReference{}
 	evPathsByFinding := map[string][]string{}
 	if cs != nil {
@@ -1129,32 +1548,140 @@ func scrubFindingsForDenyPolicy(
 			}
 		}
 	}
+	return evByID, evPathsByFinding
+}
+
+// scrubOutboundFindingsForGraphPolicy builds a fresh outbound slice of findings without mutating
+// authoritative server-side findings used by Gate v2.0. Any finding whose origin deny digest differs
+// from currentDenyDigest (or is unknown after a deny-policy change), whose current or historical
+// Location resolves to a sensitive path, or whose text cites a denied path is scrubbed unless
+// (for non-archived active findings with only a digest change) all provenance paths verify safe.
+func scrubOutboundFindingsForGraphPolicy(
+	sess *persistence.Session,
+	alias string,
+	sb *sandbox.Sandbox,
+	currentDenyDigest string,
+	findings []types.Finding,
+	archived bool,
+	cs *persistence.CollabState,
+	purgedDeniedPaths []string,
+	historicalLocsByID map[string][]string,
+) []types.Finding {
+	if len(findings) == 0 || sb == nil {
+		return findings
+	}
+	evByID, evPathsByFinding := buildCollabEvidenceLookup(cs)
+	out := make([]types.Finding, len(findings))
+	for i, f := range findings {
+		fid := strings.TrimSpace(f.ID)
+		var histLocs []string
+		if historicalLocsByID != nil {
+			histLocs = historicalLocsByID[fid]
+		}
+		originDigest := lookupFindingDenyDigest(sess, alias, f, archived)
+		digestDrift := currentDenyDigest != "" && ((originDigest != "" && originDigest != currentDenyDigest) || (originDigest == "" && sess != nil && sess.DenyPolicyChanged))
+		hasSensitiveHistoryOrToken := findingHistoricalLocsSensitive(sb, histLocs) || findingTextMentionsDeniedPath(sb, f, purgedDeniedPaths) || findingOwnLocationSensitive(sb, f)
+
+		if hasSensitiveHistoryOrToken {
+			out[i] = redactOutboundFinding(f)
+			continue
+		}
+		if archived && digestDrift {
+			out[i] = redactOutboundFinding(f)
+			continue
+		}
+		if !digestDrift {
+			out[i] = redactSecretsOnFindingCopy(f)
+			continue
+		}
+		if findingHasVerifiedSafeProvenance(sb, f, cs, evByID, evPathsByFinding, purgedDeniedPaths, histLocs) {
+			out[i] = redactSecretsOnFindingCopy(f)
+			continue
+		}
+		out[i] = redactOutboundFinding(f)
+	}
+	return out
+}
+
+func findingOwnLocationSensitive(sb *sandbox.Sandbox, f types.Finding) bool {
+	if sb == nil {
+		return false
+	}
+	for _, part := range strings.FieldsFunc(strings.TrimSpace(f.Location), func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	}) {
+		if pathResolvesSensitive(sb, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func findingHistoricalLocsSensitive(sb *sandbox.Sandbox, histLocs []string) bool {
+	if sb == nil || len(histLocs) == 0 {
+		return false
+	}
+	for _, raw := range histLocs {
+		for _, part := range strings.FieldsFunc(strings.TrimSpace(raw), func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r'
+		}) {
+			if pathResolvesSensitive(sb, part) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func findingTextMentionsDeniedPath(sb *sandbox.Sandbox, f types.Finding, purgedDeniedPaths []string) bool {
+	for _, txt := range []string{f.Summary, f.Evidence, f.CounterexampleOrImpact, f.WhyTestsMissedIt, f.MinimalFix} {
+		if textMentionsDeniedPath(sb, txt, purgedDeniedPaths) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathResolvesSensitive(sb *sandbox.Sandbox, raw string) bool {
+	cand := intel.ParseCitationPath(raw)
+	if cand == "" {
+		return false
+	}
+	if sb.IsSensitivePath(cand) {
+		return true
+	}
+	if _, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true); err == nil {
+		relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
+		if relNorm != "" && relNorm != "." && sb.IsSensitivePath(relNorm) {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubFindingsForDenyPolicy conservatively scrubs free-text fields on carried-over findings
+// during deny-policy-mismatch reverify unless ALL linked file paths resolve safely inside sb.Root()
+// and are non-sensitive and free text does not mention any denied path (F-008).
+// Gate v2.0 finding IDs, stages, severities, and statuses are always preserved.
+func scrubFindingsForDenyPolicy(
+	sb *sandbox.Sandbox,
+	findings []types.Finding,
+	cs *persistence.CollabState,
+	purgedDeniedPaths []string,
+) []types.Finding {
+	if len(findings) == 0 || sb == nil {
+		return findings
+	}
+
+	evByID, evPathsByFinding := buildCollabEvidenceLookup(cs)
 
 	out := make([]types.Finding, len(findings))
 	for i, f := range findings {
-		if findingHasVerifiedSafeProvenance(sb, f, cs, evByID, evPathsByFinding, purgedDeniedPaths) {
-			cp := f
-			cp.Summary, _ = sandbox.RedactSecrets(cp.Summary)
-			cp.Evidence, _ = sandbox.RedactSecrets(cp.Evidence)
-			cp.CounterexampleOrImpact, _ = sandbox.RedactSecrets(cp.CounterexampleOrImpact)
-			cp.WhyTestsMissedIt, _ = sandbox.RedactSecrets(cp.WhyTestsMissedIt)
-			cp.MinimalFix, _ = sandbox.RedactSecrets(cp.MinimalFix)
-			out[i] = cp
+		if findingHasVerifiedSafeProvenance(sb, f, cs, evByID, evPathsByFinding, purgedDeniedPaths, nil) {
+			out[i] = redactSecretsOnFindingCopy(f)
 			continue
 		}
-		out[i] = types.Finding{
-			ID:                     f.ID,
-			Stage:                  f.Stage,
-			Severity:               f.Severity,
-			Status:                 f.Status,
-			OptionID:               f.OptionID,
-			Location:               redactedDenyPolicyNotice,
-			Summary:                redactedDenyPolicyNotice,
-			Evidence:               redactedDenyPolicyNotice,
-			CounterexampleOrImpact: redactedDenyPolicyNotice,
-			WhyTestsMissedIt:       "",
-			MinimalFix:             "",
-		}
+		out[i] = redactOutboundFinding(f)
 	}
 	return out
 }
@@ -1166,8 +1693,12 @@ func findingHasVerifiedSafeProvenance(
 	evByID map[string]types.EvidenceReference,
 	evPathsByFinding map[string][]string,
 	purgedDeniedPaths []string,
+	historicalLocs []string,
 ) bool {
 	if sb == nil {
+		return false
+	}
+	if findingHistoricalLocsSensitive(sb, historicalLocs) {
 		return false
 	}
 
@@ -1241,12 +1772,42 @@ func findingHasVerifiedSafeProvenance(
 	}
 
 	// Also ensure free-text fields do not reference any sensitive or newly denied path.
-	for _, txt := range []string{f.Summary, f.Evidence, f.CounterexampleOrImpact, f.WhyTestsMissedIt, f.MinimalFix} {
-		if textMentionsDeniedPath(sb, txt, purgedDeniedPaths) {
-			return false
+	return !findingTextMentionsDeniedPath(sb, f, purgedDeniedPaths)
+}
+
+var (
+	tokenColonLineSuffixRe = regexp.MustCompile(`:\d+(?:-\d+|:\d+)?$`)
+	tokenAnchorLineRe      = regexp.MustCompile(`(?i)#L\d+(?:-L?\d+)?$`)
+)
+
+func splitCitationTokens(text string) []string {
+	return strings.FieldsFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ',' || r == ';' || r == '(' || r == ')' || r == '[' || r == ']' || r == '{' || r == '}' || r == '"' || r == '\'' || r == '`'
+	})
+}
+
+func trimCitationTokenPunct(tok string) string {
+	return strings.TrimRight(strings.TrimSpace(tok), ".:")
+}
+
+func isWorkspacePathCitationToken(tok string) bool {
+	if strings.Contains(tok, "/") || strings.Contains(tok, `\`) || strings.HasPrefix(tok, ".") {
+		return true
+	}
+	if tokenColonLineSuffixRe.MatchString(tok) || tokenAnchorLineRe.MatchString(tok) {
+		return true
+	}
+	clean := trimCitationTokenPunct(tok)
+	if dot := strings.LastIndex(clean, "."); dot > 0 && dot < len(clean)-1 {
+		ext := clean[dot+1:]
+		for i := 0; i < len(ext); i++ {
+			c := ext[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				return true
+			}
 		}
 	}
-	return true
+	return false
 }
 
 func textMentionsDeniedPath(sb *sandbox.Sandbox, text string, purgedDeniedPaths []string) bool {
@@ -1267,14 +1828,11 @@ func textMentionsDeniedPath(sb *sandbox.Sandbox, text string, purgedDeniedPaths 
 			return true
 		}
 	}
-	tokens := strings.FieldsFunc(text, func(r rune) bool {
-		return unicode.IsSpace(r) || r == ',' || r == ';' || r == '(' || r == ')' || r == '[' || r == ']' || r == '{' || r == '}' || r == '"' || r == '\'' || r == '`'
-	})
-	for _, tok := range tokens {
-		if !strings.Contains(tok, "/") && !strings.Contains(tok, `\`) && !strings.HasPrefix(tok, ".") {
+	for _, tok := range splitCitationTokens(text) {
+		if !isWorkspacePathCitationToken(tok) {
 			continue
 		}
-		cand := intel.ParseCitationPath(tok)
+		cand := intel.ParseCitationPath(trimCitationTokenPunct(tok))
 		if cand == "" {
 			continue
 		}
@@ -1291,36 +1849,46 @@ func textMentionsDeniedPath(sb *sandbox.Sandbox, text string, purgedDeniedPaths 
 	return false
 }
 
+func filterSafePromptPaths(paths []string, sb *sandbox.Sandbox) []string {
+	if len(paths) == 0 || sb == nil {
+		return paths
+	}
+	var kept []string
+	for _, p := range paths {
+		cand := intel.ParseCitationPath(p)
+		if cand == "" || sb.IsSensitivePath(cand) {
+			continue
+		}
+		if _, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true); err == nil {
+			relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
+			if relNorm != "" && relNorm != "." && sb.IsSensitivePath(relNorm) {
+				continue
+			}
+		}
+		kept = append(kept, p)
+	}
+	return kept
+}
+
 func scrubPromptInputForDenyPolicy(in prompts.InitialAuditInput, sb *sandbox.Sandbox) prompts.InitialAuditInput {
 	if sb == nil {
 		return in
 	}
-	filterPaths := func(paths []string) []string {
-		if len(paths) == 0 {
-			return nil
-		}
-		var kept []string
-		for _, p := range paths {
-			cand := intel.ParseCitationPath(p)
-			if cand == "" || sb.IsSensitivePath(cand) {
-				continue
-			}
-			if _, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true); err == nil {
-				relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
-				if relNorm != "" && relNorm != "." && sb.IsSensitivePath(relNorm) {
-					continue
-				}
-			}
-			kept = append(kept, p)
-		}
-		return kept
-	}
 	cp := in
-	cp.FocusPaths = filterPaths(in.FocusPaths)
-	cp.ArtifactPaths = filterPaths(in.ArtifactPaths)
-	if cp.PlanPath != "" && len(filterPaths([]string{cp.PlanPath})) == 0 {
+	cp.FocusPaths = filterSafePromptPaths(in.FocusPaths, sb)
+	cp.ArtifactPaths = filterSafePromptPaths(in.ArtifactPaths, sb)
+	if cp.PlanPath != "" && len(filterSafePromptPaths([]string{cp.PlanPath}, sb)) == 0 {
 		cp.PlanPath = ""
 	}
+	return cp
+}
+
+func scrubReverifyInputForDenyPolicy(in prompts.ReverifyInput, sb *sandbox.Sandbox) prompts.ReverifyInput {
+	if sb == nil {
+		return in
+	}
+	cp := in
+	cp.ArtifactPaths = filterSafePromptPaths(in.ArtifactPaths, sb)
 	return cp
 }
 

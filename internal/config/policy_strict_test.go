@@ -22,6 +22,20 @@ func createTestSymlinkOrSkip(t *testing.T, target, link string) {
 	}
 }
 
+func isDirCaseInsensitive(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, "CaseSensitivityProbeDir")
+	if err := os.MkdirAll(probe, 0o755); err != nil {
+		t.Fatalf("mkdir case probe: %v", err)
+	}
+	fiUpper, err := os.Stat(probe)
+	if err != nil {
+		t.Fatalf("stat case probe: %v", err)
+	}
+	fiLower, errLower := os.Stat(filepath.Join(dir, "casesensitivityprobedir"))
+	return errLower == nil && os.SameFile(fiUpper, fiLower)
+}
+
 func TestWorkspaceIdentityConsistencyAndValidation(t *testing.T) {
 	base := t.TempDir()
 	ws := filepath.Join(base, "MyRepo", "SubDir")
@@ -233,6 +247,76 @@ func TestValidateNoWorkspaceStoreOverlap(t *testing.T) {
 		if err := ValidateNoWorkspaceStoreOverlap(ws, symSafe); err != nil {
 			t.Fatalf("expected symlink to safe outside dir to be allowed, got: %v", err)
 		}
+
+		// Batch A F-001: knowledge symlink pointing OUTSIDE sessionsDir into a subtree containing workspace.
+		sessionsWithOutsideKnowledge := filepath.Join(base, "sessions_with_outside_k")
+		if err := os.MkdirAll(sessionsWithOutsideKnowledge, 0o755); err != nil {
+			t.Fatalf("mkdir sessions_with_outside_k: %v", err)
+		}
+		outsideKnowledgeTarget := filepath.Join(base, "outside_knowledge_target")
+		wsInsideOutsideKnowledge := filepath.Join(outsideKnowledgeTarget, "sub", "workspace")
+		if err := os.MkdirAll(wsInsideOutsideKnowledge, 0o755); err != nil {
+			t.Fatalf("mkdir wsInsideOutsideKnowledge: %v", err)
+		}
+		createTestSymlinkOrSkip(t, outsideKnowledgeTarget, filepath.Join(sessionsWithOutsideKnowledge, "knowledge"))
+		expectOverlap(t, "workspace_nested_under_outside_knowledge_symlink", wsInsideOutsideKnowledge, sessionsWithOutsideKnowledge)
+
+		// Also verify raw ".." in sessionsDir reaching a sessions store with an outside knowledge symlink containing workspace.
+		rawDotDotWithOutsideKnowledge := filepath.Join(base, "decoy_sibling", "..", "sessions_with_outside_k")
+		expectOverlap(t, "raw_dotdot_with_outside_knowledge_symlink", wsInsideOutsideKnowledge, rawDotDotWithOutsideKnowledge)
+	})
+
+	// 8. Batch A F-001: Bidirectional containment (workspace nested below sessionsDir or knowledgeDir, plus raw "..").
+	t.Run("bidirectional_workspace_nested_inside_store", func(t *testing.T) {
+		storeRoot := filepath.Join(base, "bidir_store")
+		wsUnderSessions := filepath.Join(storeRoot, "sub", "workspace")
+		wsUnderKnowledge := filepath.Join(storeRoot, "knowledge", "sub", "workspace")
+		if err := os.MkdirAll(wsUnderSessions, 0o755); err != nil {
+			t.Fatalf("mkdir wsUnderSessions: %v", err)
+		}
+		if err := os.MkdirAll(wsUnderKnowledge, 0o755); err != nil {
+			t.Fatalf("mkdir wsUnderKnowledge: %v", err)
+		}
+
+		expectOverlap(t, "workspace_nested_below_sessions", wsUnderSessions, storeRoot)
+		expectOverlap(t, "workspace_nested_below_knowledge", wsUnderKnowledge, storeRoot)
+
+		// Raw ".." in sessionsDir that resolves to storeRoot above workspace.
+		rawSessDotDot := filepath.Join(storeRoot, "other_nonexistent", "..")
+		expectOverlap(t, "sessions_raw_dotdot_ancestor_of_workspace", wsUnderSessions, rawSessDotDot)
+
+		// Raw ".." in workspacePath that lands inside storeRoot / knowledgeDir.
+		rawWSDotDotIntoSess := filepath.Join(base, "decoy_ws_parent", "..", "bidir_store", "sub", "workspace")
+		expectOverlap(t, "workspace_raw_dotdot_into_sessions", rawWSDotDotIntoSess, storeRoot)
+		rawWSDotDotIntoKnowledge := filepath.Join(base, "decoy_ws_parent", "..", "bidir_store", "knowledge", "sub", "workspace")
+		expectOverlap(t, "workspace_raw_dotdot_into_knowledge", rawWSDotDotIntoKnowledge, storeRoot)
+
+		// Case-insensitive volume overlap when workspace is nested under case-aliased sessionsDir.
+		if isDirCaseInsensitive(t, base) {
+			caseSess := filepath.Join(base, "BIDIR_STORE")
+			expectOverlap(t, "case_alias_workspace_nested_below_sessions", wsUnderSessions, caseSess)
+			expectOverlap(t, "case_alias_workspace_nested_below_knowledge", wsUnderKnowledge, caseSess)
+		}
+
+		// Valid sibling directories sharing a common parent must still be allowed.
+		sharedParent := filepath.Join(base, "shared_parent")
+		siblingWS := filepath.Join(sharedParent, "workspace")
+		siblingStore := filepath.Join(sharedParent, "sessions_store")
+		if err := os.MkdirAll(siblingWS, 0o755); err != nil {
+			t.Fatalf("mkdir siblingWS: %v", err)
+		}
+		if err := os.MkdirAll(siblingStore, 0o755); err != nil {
+			t.Fatalf("mkdir siblingStore: %v", err)
+		}
+		if err := ValidateNoWorkspaceStoreOverlap(siblingWS, siblingStore); err != nil {
+			t.Fatalf("expected existing sibling directories sharing parent to be allowed, got: %v", err)
+		}
+		if err := ValidateNoWorkspaceStoreOverlap(siblingWS, filepath.Join(sharedParent, "future_sessions_store")); err != nil {
+			t.Fatalf("expected nonexistent sibling store sharing parent to be allowed, got: %v", err)
+		}
+		if err := ValidateNoWorkspaceStoreOverlap(siblingWS, filepath.Join(sharedParent, "other_dir", "..", "sessions_store")); err != nil {
+			t.Fatalf("expected raw .. sibling store sharing parent to be allowed, got: %v", err)
+		}
 	})
 }
 
@@ -355,6 +439,75 @@ verify_commands:
 		_, _, err = LoadWorkspaceRepoPolicyStrict(wsDanglingSym)
 		if err == nil || !strings.Contains(err.Error(), "must not be a symlink") {
 			t.Fatalf("expected dangling symlink error mentioning symlink, got: %v", err)
+		}
+	})
+
+	// 8. Batch A F-002: Single-document YAML decoder semantics (empty, comments, multi-doc, trailing garbage).
+	t.Run("single_document_yaml_decoder_enforcement", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			wantErr bool
+		}{
+			{name: "empty_file", content: "", wantErr: false},
+			{name: "whitespace_only", content: "   \n  \n", wantErr: false},
+			{name: "comment_only", content: "# repo policy comment\n# second line\n", wantErr: false},
+			{name: "single_doc_with_markers_and_trailing_comment", content: "---\ndeny_globs:\n  - \"*.pem\"\n...\n# trailing comment\n", wantErr: false},
+			{name: "malformed_trailing_yaml_after_separator", content: "deny_globs:\n  - \"*.pem\"\n---\ndeny_globs: [unclosed\n", wantErr: true},
+			{name: "second_complete_valid_yaml_document", content: "deny_globs:\n  - \"*.pem\"\n---\ndeny_globs:\n  - \"*.key\"\n", wantErr: true},
+			{name: "trailing_empty_second_document", content: "deny_globs:\n  - \"*.pem\"\n---\n", wantErr: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				wsDoc := filepath.Join(base, "doc_"+tc.name)
+				if err := os.MkdirAll(wsDoc, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(wsDoc, ".crossverify.yaml"), []byte(tc.content), 0o600); err != nil {
+					t.Fatalf("write .crossverify.yaml: %v", err)
+				}
+				rc, present, err := LoadWorkspaceRepoPolicyStrict(wsDoc)
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("%s: expected error for invalid multi-doc/trailing YAML, got rc=%+v", tc.name, rc)
+					}
+					if !present {
+						t.Fatalf("%s: expected present=true on existing file error", tc.name)
+					}
+					return
+				}
+				if err != nil || !present || rc == nil {
+					t.Fatalf("%s: unexpected result rc=%+v present=%v err=%v", tc.name, rc, present, err)
+				}
+			})
+		}
+	})
+
+	// 9. Batch C F-002: Reject invalid deny_globs syntax in syntactically valid .crossverify.yaml.
+	t.Run("invalid_deny_globs_rejected_fail_closed", func(t *testing.T) {
+		invalidGlobs := []string{
+			"",
+			"   ",
+			"[unclosed",
+			"secrets/[z-a].key",
+			"a/**/b/**/*.go",
+			"foo**bar",
+			"dir*/**/*.pem",
+			"trailing\\",
+		}
+		for idx, pat := range invalidGlobs {
+			wsGlob := filepath.Join(base, "bad_glob_"+string(rune('a'+idx)))
+			if err := os.MkdirAll(wsGlob, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			yamlBody := "deny_globs:\n  - " + `"` + strings.ReplaceAll(pat, `\`, `\\`) + `"` + "\n"
+			if err := os.WriteFile(filepath.Join(wsGlob, ".crossverify.yaml"), []byte(yamlBody), 0o600); err != nil {
+				t.Fatalf("write .crossverify.yaml: %v", err)
+			}
+			rc, present, err := LoadWorkspaceRepoPolicyStrict(wsGlob)
+			if err == nil || !present || rc != nil {
+				t.Fatalf("glob %q: expected fail-closed error with present=true, got rc=%+v present=%v err=%v", pat, rc, present, err)
+			}
 		}
 	})
 }
@@ -673,5 +826,259 @@ verify_commands:
 			orig.VerifyCommands["test"].Cmd[0] != "go" {
 			t.Fatalf("mutating ResolvedWorkspacePolicy mutated source Config: %+v", orig)
 		}
+	})
+
+	// Batch A F-003: Fail closed on blank/whitespace-only entries in AllowedProviders and AllowedHosts.
+	t.Run("blank_egress_allowlist_entries_fail_closed", func(t *testing.T) {
+		badPolicies := []struct {
+			name string
+			ep   *EgressPolicy
+		}{
+			{name: "providers_blank_only", ep: &EgressPolicy{AllowedProviders: []string{"   "}}},
+			{name: "providers_empty_string", ep: &EgressPolicy{AllowedProviders: []string{""}}},
+			{name: "providers_mixed_blank", ep: &EgressPolicy{AllowedProviders: []string{"openai", "  "}}},
+			{name: "hosts_blank_only", ep: &EgressPolicy{AllowedHosts: []string{"   "}}},
+			{name: "hosts_empty_string", ep: &EgressPolicy{AllowedHosts: []string{""}}},
+			{name: "hosts_mixed_blank", ep: &EgressPolicy{AllowedHosts: []string{"api.openai.com", "  "}}},
+		}
+		for _, tc := range badPolicies {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &Config{
+					Projects: map[string]ProjectConfig{
+						ws: {EgressPolicy: tc.ep},
+					},
+				}
+				if _, err := ResolveWorkspacePolicyStrict(cfg, ws); err == nil {
+					t.Fatalf("%s: expected fail-closed error for blank egress allowlist entry", tc.name)
+				}
+			})
+		}
+
+		// Secondary duplicate alias carrying a blank entry must also fail closed BEFORE comparison.
+		cfgAliasBlank := &Config{
+			Projects: map[string]ProjectConfig{
+				ws:         {EgressPolicy: &EgressPolicy{AllowedProviders: []string{"openai"}}},
+				aliasSlash: {EgressPolicy: &EgressPolicy{AllowedProviders: []string{"openai", "  "}}},
+			},
+		}
+		if _, err := ResolveWorkspacePolicyStrict(cfgAliasBlank, ws); err == nil {
+			t.Fatalf("expected blank entry on duplicate alias to fail closed before comparison")
+		}
+	})
+
+	// Batch C F-002: Reject invalid deny_globs in operator cfg.Projects and in .crossverify.yaml via ResolveWorkspacePolicyStrict.
+	t.Run("invalid_deny_globs_fail_closed_in_resolve", func(t *testing.T) {
+		badGlobs := []string{"[unclosed", "secrets/[z-a].key", "a/**/b/**/*.go", "   ", "foo**bar"}
+		for _, bad := range badGlobs {
+			cfg := &Config{
+				Projects: map[string]ProjectConfig{
+					ws: {DenyGlobs: []string{"*.pem", bad}},
+				},
+			}
+			if _, err := ResolveWorkspacePolicyStrict(cfg, ws); err == nil {
+				t.Fatalf("expected invalid operator deny_glob %q to fail closed", bad)
+			}
+		}
+
+		// Duplicate alias with an invalid glob must fail closed even if primary alias is valid.
+		cfgAliasBad := &Config{
+			Projects: map[string]ProjectConfig{
+				ws:         {DenyGlobs: []string{"*.pem"}},
+				aliasSlash: {DenyGlobs: []string{"*.pem", "secrets/[z-a].key"}},
+			},
+		}
+		if _, err := ResolveWorkspacePolicyStrict(cfgAliasBad, ws); err == nil {
+			t.Fatalf("expected invalid deny_glob on duplicate alias to fail closed")
+		}
+
+		// Syntactically valid .crossverify.yaml with an invalid deny_glob also fails ResolveWorkspacePolicyStrict closed.
+		wsBadRepo := filepath.Join(base, "BadRepoGlob")
+		if err := os.MkdirAll(wsBadRepo, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(wsBadRepo, ".crossverify.yaml"), []byte("deny_globs:\n  - \"secrets/[z-a].key\"\n"), 0o600); err != nil {
+			t.Fatalf("write .crossverify.yaml: %v", err)
+		}
+		if _, err := ResolveWorkspacePolicyStrict(nil, wsBadRepo); err == nil {
+			t.Fatalf("expected invalid deny_glob in .crossverify.yaml to fail ResolveWorkspacePolicyStrict closed")
+		}
+	})
+}
+
+func TestBatchAF005FilesystemCaseAwarenessAndMatcher(t *testing.T) {
+	base := t.TempDir()
+	caseInsensitive := isDirCaseInsensitive(t, base)
+
+	t.Run("dynamic_filesystem_identity_and_policy_resolution", func(t *testing.T) {
+		if caseInsensitive {
+			repo := filepath.Join(base, "CamelCaseRepo", "NestedDir")
+			if err := os.MkdirAll(repo, 0o755); err != nil {
+				t.Fatalf("mkdir repo: %v", err)
+			}
+			lowerAlias := filepath.Join(base, "camelcaserepo", "nesteddir")
+			upperAlias := filepath.Join(base, "CAMELCASEREPO", "NESTEDDIR")
+
+			cOrig, hOrig, err := WorkspaceIdentity(repo)
+			if err != nil {
+				t.Fatalf("WorkspaceIdentity(orig): %v", err)
+			}
+			cLower, hLower, err := WorkspaceIdentity(lowerAlias)
+			if err != nil {
+				t.Fatalf("WorkspaceIdentity(lower): %v", err)
+			}
+			cUpper, hUpper, err := WorkspaceIdentity(upperAlias)
+			if err != nil {
+				t.Fatalf("WorkspaceIdentity(upper): %v", err)
+			}
+			if cOrig != cLower || cOrig != cUpper {
+				t.Fatalf("expected canonical disk spelling across case aliases: orig=%q lower=%q upper=%q", cOrig, cLower, cUpper)
+			}
+			if !strings.HasSuffix(cOrig, "/CamelCaseRepo/NestedDir") {
+				t.Fatalf("expected recovered on-disk spelling suffix '/CamelCaseRepo/NestedDir', got %q", cOrig)
+			}
+			if hOrig != hLower || hOrig != hUpper {
+				t.Fatalf("expected equal WorkspaceHash across case aliases: orig=%q lower=%q upper=%q", hOrig, hLower, hUpper)
+			}
+
+			// Single wrong-case project entry matches real workspace.
+			cfgSingle := &Config{
+				Projects: map[string]ProjectConfig{
+					lowerAlias: {DenyGlobs: []string{"secrets/**"}},
+				},
+			}
+			pol, err := ResolveWorkspacePolicyStrict(cfgSingle, repo)
+			if err != nil {
+				t.Fatalf("ResolveWorkspacePolicyStrict(case alias): %v", err)
+			}
+			if !slices.Equal(pol.DenyGlobs, []string{"secrets/**"}) {
+				t.Fatalf("unexpected DenyGlobs from case-aliased project entry: %v", pol.DenyGlobs)
+			}
+
+			// Conflicting case-aliased project entries fail closed.
+			cfgConflict := &Config{
+				Projects: map[string]ProjectConfig{
+					repo:       {DenyGlobs: []string{"secrets/**"}},
+					lowerAlias: {DenyGlobs: []string{"other/**"}},
+				},
+			}
+			if _, err := ResolveWorkspacePolicyStrict(cfgConflict, repo); err == nil || !strings.Contains(err.Error(), "conflicting project entries") {
+				t.Fatalf("expected conflicting case-alias project entries to fail closed, got: %v", err)
+			}
+		} else {
+			repoA := filepath.Join(base, "CaseRepo")
+			repoB := filepath.Join(base, "caserepo")
+			if err := os.MkdirAll(repoA, 0o755); err != nil {
+				t.Fatalf("mkdir repoA: %v", err)
+			}
+			if err := os.MkdirAll(repoB, 0o755); err != nil {
+				t.Fatalf("mkdir repoB: %v", err)
+			}
+			cA, hA, err := WorkspaceIdentity(repoA)
+			if err != nil {
+				t.Fatalf("WorkspaceIdentity(repoA): %v", err)
+			}
+			cB, hB, err := WorkspaceIdentity(repoB)
+			if err != nil {
+				t.Fatalf("WorkspaceIdentity(repoB): %v", err)
+			}
+			if cA == cB || hA == hB {
+				t.Fatalf("expected distinct identity on case-sensitive FS: A=(%q,%q) B=(%q,%q)", cA, hA, cB, hB)
+			}
+
+			cfg := &Config{
+				Projects: map[string]ProjectConfig{
+					repoA: {DenyGlobs: []string{"a/**"}},
+					repoB: {DenyGlobs: []string{"b/**"}},
+				},
+			}
+			polA, err := ResolveWorkspacePolicyStrict(cfg, repoA)
+			if err != nil {
+				t.Fatalf("ResolveWorkspacePolicyStrict(repoA): %v", err)
+			}
+			polB, err := ResolveWorkspacePolicyStrict(cfg, repoB)
+			if err != nil {
+				t.Fatalf("ResolveWorkspacePolicyStrict(repoB): %v", err)
+			}
+			if !slices.Equal(polA.DenyGlobs, []string{"a/**"}) || !slices.Equal(polB.DenyGlobs, []string{"b/**"}) {
+				t.Fatalf("expected distinct policies on case-sensitive FS: A=%v B=%v", polA.DenyGlobs, polB.DenyGlobs)
+			}
+		}
+	})
+
+	t.Run("segment_canonicalizer_and_samefile_matcher_unit", func(t *testing.T) {
+		dirOne := filepath.Join(base, "MixedDirOne", "InnerCam")
+		dirTwo := filepath.Join(base, "DistinctDirTwo")
+		if err := os.MkdirAll(dirOne, 0o755); err != nil {
+			t.Fatalf("mkdir dirOne: %v", err)
+		}
+		if err := os.MkdirAll(dirTwo, 0o755); err != nil {
+			t.Fatalf("mkdir dirTwo: %v", err)
+		}
+
+		// Exact match recovers exact spelling on every OS.
+		if got := canonicalizeExistingDiskSpelling(dirOne); !strings.HasSuffix(filepath.ToSlash(got), "/MixedDirOne/InnerCam") {
+			t.Fatalf("canonicalizeExistingDiskSpelling(exact) = %q", got)
+		}
+		// Non-existent path safely returns input without crashing.
+		missingPath := filepath.Join(dirOne, "MissingTail", "Leaf")
+		if got := canonicalizeExistingDiskSpelling(missingPath); got != filepath.Clean(missingPath) {
+			t.Fatalf("canonicalizeExistingDiskSpelling(missing) = %q, want %q", got, filepath.Clean(missingPath))
+		}
+		// resolveCanonicalPathWithAnchor preserves non-existent tail casing while recovering existing anchor spelling.
+		if caseInsensitive {
+			lowerExistingWithTail := filepath.Join(base, "mixeddirone", "innercam", "FutureTail")
+			canonJoined, anchor, err := resolveCanonicalPathWithAnchor(lowerExistingWithTail, 0)
+			if err != nil {
+				t.Fatalf("resolveCanonicalPathWithAnchor: %v", err)
+			}
+			if !strings.HasSuffix(filepath.ToSlash(anchor), "/MixedDirOne/InnerCam") {
+				t.Fatalf("expected recovered anchor spelling, got %q", anchor)
+			}
+			if !strings.HasSuffix(filepath.ToSlash(canonJoined), "/MixedDirOne/InnerCam/FutureTail") {
+				t.Fatalf("expected recovered ancestor + preserved tail, got %q", canonJoined)
+			}
+		}
+
+		// equalCanonicalWorkspacePaths unit matrix.
+		fmtOne := formatCanonicalWorkspacePath(dirOne)
+		fmtTwo := formatCanonicalWorkspacePath(dirTwo)
+		if !equalCanonicalWorkspacePaths(fmtOne, fmtOne) {
+			t.Fatalf("expected identical formatted path to match")
+		}
+		if equalCanonicalWorkspacePaths("", fmtOne) || equalCanonicalWorkspacePaths(fmtOne, "") {
+			t.Fatalf("expected empty path comparison to return false")
+		}
+		if equalCanonicalWorkspacePaths(fmtOne, fmtTwo) {
+			t.Fatalf("expected distinct existing directories (%q vs %q) not to match", fmtOne, fmtTwo)
+		}
+		if caseInsensitive {
+			altLower := formatCanonicalWorkspacePath(filepath.Join(base, "mixeddirone", "innercam"))
+			if !equalCanonicalWorkspacePaths(fmtOne, altLower) {
+				t.Fatalf("expected existing case-alias directories to match via os.SameFile (%q vs %q)", fmtOne, altLower)
+			}
+		}
+
+		// Missing paths: EqualFold on Windows, exact match on Unix.
+		missA := formatCanonicalWorkspacePath(filepath.Join(base, "NoSuchDir", "SubA"))
+		missB := formatCanonicalWorkspacePath(filepath.Join(base, "nosuchdir", "suba"))
+		gotMissing := equalCanonicalWorkspacePaths(missA, missB)
+		wantMissing := runtime.GOOS == "windows"
+		if gotMissing != wantMissing {
+			t.Fatalf("equalCanonicalWorkspacePaths(missing %q, %q) = %v, want %v", missA, missB, gotMissing, wantMissing)
+		}
+		// Existing vs genuinely missing path never matches.
+		if equalCanonicalWorkspacePaths(fmtOne, missA) {
+			t.Fatalf("expected existing path not to match missing path")
+		}
+
+		// Symlink alias compared directly via equalCanonicalWorkspacePaths matches via os.SameFile.
+		t.Run("symlink_samefile_match", func(t *testing.T) {
+			symAlias := filepath.Join(base, "sym_dir_one")
+			createTestSymlinkOrSkip(t, dirOne, symAlias)
+			fmtSym := formatCanonicalWorkspacePath(symAlias)
+			if !equalCanonicalWorkspacePaths(fmtOne, fmtSym) {
+				t.Fatalf("expected symlink alias (%q) and target (%q) to match via os.SameFile", fmtSym, fmtOne)
+			}
+		})
 	})
 }

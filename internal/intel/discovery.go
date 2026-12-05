@@ -697,9 +697,12 @@ func MergeModelDiscovery(
 	for _, opp := range base.Opportunities {
 		combinedOpps = append(combinedOpps, types.CloneDiscoveryOpportunity(opp))
 	}
-	combinedRisks := make([]types.DiscoveryOpportunity, 0, len(base.EvolutionRisks)+len(modelRisks))
-	for _, risk := range base.EvolutionRisks {
-		combinedRisks = append(combinedRisks, types.CloneDiscoveryOpportunity(risk))
+	var combinedRisks []types.DiscoveryOpportunity
+	if opts.IncludeEvolutionRisks {
+		combinedRisks = make([]types.DiscoveryOpportunity, 0, len(base.EvolutionRisks)+len(modelRisks))
+		for _, risk := range base.EvolutionRisks {
+			combinedRisks = append(combinedRisks, types.CloneDiscoveryOpportunity(risk))
+		}
 	}
 
 	extraRejected := 0
@@ -712,6 +715,10 @@ func MergeModelDiscovery(
 			continue
 		}
 		if cp.EvolutionCategory != "" {
+			if !opts.IncludeEvolutionRisks {
+				extraRejected++
+				continue
+			}
 			// Model emitted an evolution risk under opportunities: clamp to SPECULATIVE and route to risks.
 			cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
 			combinedRisks = append(combinedRisks, cp)
@@ -721,23 +728,31 @@ func MergeModelDiscovery(
 		combinedOpps = append(combinedOpps, cp)
 	}
 
-	for _, item := range modelRisks {
-		cp := types.CloneDiscoveryOpportunity(item)
-		if filterPersp && !perspSet[cp.Perspective] {
-			extraRejected++
-			continue
+	if !opts.IncludeEvolutionRisks {
+		extraRejected += len(modelRisks)
+	} else {
+		for _, item := range modelRisks {
+			cp := types.CloneDiscoveryOpportunity(item)
+			if filterPersp && !perspSet[cp.Perspective] {
+				extraRejected++
+				continue
+			}
+			if cp.EvolutionCategory == "" {
+				// Entries in evolution_risks MUST specify a valid evolution category.
+				extraRejected++
+				continue
+			}
+			cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
+			combinedRisks = append(combinedRisks, cp)
 		}
-		if cp.EvolutionCategory == "" {
-			// Entries in evolution_risks MUST specify a valid evolution category.
-			extraRejected++
-			continue
-		}
-		cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
-		combinedRisks = append(combinedRisks, cp)
 	}
 
 	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, combinedOpps, opts.MaxOpportunities)
-	validRisks, riskRejected := ValidateAndRankOpportunities(sb, g, combinedRisks, opts.MaxOpportunities)
+	var validRisks []types.DiscoveryOpportunity
+	riskRejected := 0
+	if opts.IncludeEvolutionRisks {
+		validRisks, riskRejected = ValidateAndRankOpportunities(sb, g, combinedRisks, opts.MaxOpportunities)
+	}
 
 	merged.Opportunities = validOpps
 	merged.EvolutionRisks = validRisks

@@ -53,6 +53,7 @@ type reverifyPrepResult struct {
 	graphContext          string
 	collabSnapshot        *persistence.CollabState
 	purgedDeniedPaths     []string
+	historicalLocsBy      map[string]map[string][]string
 	prepErr               error
 }
 
@@ -459,14 +460,20 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		allArch = append(allArch, prepRes.pendingArchivedBy[alias]...)
 		effColdStart := req.ColdStart || (prepRes.coldStartBy != nil && prepRes.coldStartBy[alias])
 		promptOrig := persistedSpecToPromptInput(launchSess.Request)
-		promptPrior := priorF
-		promptArch := allArch
-		if prepRes.policyMismatchBy != nil && prepRes.policyMismatchBy[alias] {
-			promptPrior = scrubFindingsForDenyPolicy(sb, priorF, prepRes.collabSnapshot, prepRes.purgedDeniedPaths)
-			promptArch = scrubFindingsForDenyPolicy(sb, allArch, prepRes.collabSnapshot, prepRes.purgedDeniedPaths)
+		promptRevReq := reverifyRequestToPromptInput(req)
+		promptPrior := append([]types.Finding(nil), priorF...)
+		promptArch := append([]types.Finding(nil), allArch...)
+		if graphEnabled {
+			var histLocs map[string][]string
+			if prepRes.historicalLocsBy != nil {
+				histLocs = prepRes.historicalLocsBy[alias]
+			}
+			promptPrior = scrubOutboundFindingsForGraphPolicy(launchSess, alias, sb, liveDenyDigest, promptPrior, false, prepRes.collabSnapshot, prepRes.purgedDeniedPaths, histLocs)
+			promptArch = scrubOutboundFindingsForGraphPolicy(launchSess, alias, sb, liveDenyDigest, promptArch, true, prepRes.collabSnapshot, prepRes.purgedDeniedPaths, histLocs)
 			promptOrig = scrubPromptInputForDenyPolicy(promptOrig, sb)
+			promptRevReq = scrubReverifyInputForDenyPolicy(promptRevReq, sb)
 		}
-		prompt := rc.prompts.ReverifyUserPromptWithDeltaHints(promptOrig, reverifyRequestToPromptInput(req), promptPrior, promptArch, priorFailed, prepRes.inlineRev, effColdStart, prepRes.gitCtx, prepRes.deltaHintsBy[alias])
+		prompt := rc.prompts.ReverifyUserPromptWithDeltaHints(promptOrig, promptRevReq, promptPrior, promptArch, priorFailed, prepRes.inlineRev, effColdStart, prepRes.gitCtx, prepRes.deltaHintsBy[alias])
 		if prepRes.graphContext != "" && (effColdStart || (prepRes.policyMismatchBy != nil && prepRes.policyMismatchBy[alias])) {
 			prompt += "\n\n" + prepRes.graphContext
 		}
@@ -524,24 +531,24 @@ func (rc *roundCoordinator) prepareReverifyRound(
 		collabSnap        *persistence.CollabState
 		purgedDeniedPaths []string
 	)
-	if graphEnabled && strictPol != nil && (anyPolicyMismatch || req.ColdStart) {
+	if graphEnabled && strictPol != nil {
 		ic := rc.effectiveIntelCoordinator()
-		if anyPolicyMismatch {
-			if prevRec, lerr := ic.knowledge.Load(strictPol.WorkspaceHash); lerr == nil && prevRec != nil && prevRec.Graph != nil {
-				purgedDeniedPaths = collectPurgedDeniedPaths(sb, prevRec.Graph)
-			}
-			if rc.collabStore != nil {
-				if cs, cerr := rc.collabStore.LoadArtifactFree(sess.AuditID); cerr == nil && cs != nil {
-					collabSnap = cs
-				}
+		if rc.collabStore != nil {
+			if cs, cerr := rc.collabStore.LoadArtifactFree(sess.AuditID); cerr == nil && cs != nil {
+				collabSnap = cs
 			}
 		}
-		g, gWarns, gErr := ic.loadOrSyncStaticGraphForAudit(prepCtx, strictPol, sb)
-		if gErr != nil {
-			return &reverifyPrepResult{prepErr: gErr}
+		if prevRec, lerr := ic.knowledge.Load(strictPol.WorkspaceHash); lerr == nil && prevRec != nil && prevRec.Graph != nil {
+			purgedDeniedPaths = collectPurgedDeniedPaths(sb, prevRec.Graph)
 		}
-		warnings = appendUniqueWarnings(warnings, gWarns...)
-		graphContext = intel.BuildCompactGraphContext(sb, g, updatedReq.FocusPaths, defaultGraphContextMaxChars)
+		if anyPolicyMismatch || req.ColdStart {
+			g, gWarns, gErr := ic.loadOrSyncStaticGraphForAudit(prepCtx, strictPol, sb)
+			if gErr != nil {
+				return &reverifyPrepResult{prepErr: gErr}
+			}
+			warnings = appendUniqueWarnings(warnings, gWarns...)
+			graphContext = intel.BuildCompactGraphContext(sb, g, updatedReq.FocusPaths, defaultGraphContextMaxChars)
+		}
 	}
 
 	// Compare inline artifact against the last COMPLETED round's revision; only persist into sess.InlineRevs upon completion.
@@ -864,6 +871,31 @@ func (rc *roundCoordinator) prepareReverifyRound(
 		}
 	}
 
+	historicalLocsBy := map[string]map[string][]string{}
+	if graphEnabled {
+		if extraDenied := collectSessionSensitivePaths(sb, sess, pendingArchivedBy, collabSnap); len(extraDenied) > 0 {
+			seenDP := make(map[string]struct{}, len(purgedDeniedPaths)+len(extraDenied))
+			mergedDP := make([]string, 0, len(purgedDeniedPaths)+len(extraDenied))
+			for _, p := range purgedDeniedPaths {
+				if _, dup := seenDP[p]; !dup {
+					seenDP[p] = struct{}{}
+					mergedDP = append(mergedDP, p)
+				}
+			}
+			for _, p := range extraDenied {
+				if _, dup := seenDP[p]; !dup {
+					seenDP[p] = struct{}{}
+					mergedDP = append(mergedDP, p)
+				}
+			}
+			slices.Sort(mergedDP)
+			purgedDeniedPaths = mergedDP
+		}
+		for _, alias := range sess.ReviewerOrder {
+			historicalLocsBy[alias] = collectHistoricalLocationsByFinding(sess, alias, pendingArchivedBy[alias])
+		}
+	}
+
 	return &reverifyPrepResult{
 		updatedRequest:        updatedReq,
 		warnings:              warnings,
@@ -889,5 +921,6 @@ func (rc *roundCoordinator) prepareReverifyRound(
 		graphContext:          graphContext,
 		collabSnapshot:        collabSnap,
 		purgedDeniedPaths:     purgedDeniedPaths,
+		historicalLocsBy:      historicalLocsBy,
 	}
 }
