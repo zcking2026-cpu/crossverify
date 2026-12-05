@@ -1,7 +1,6 @@
 package session
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -261,15 +260,50 @@ func (c *CollabStore) LoadArtifactFree(auditID string) (*persistence.CollabState
 	return decodeCollabState(raw, auditID)
 }
 
-// LoadWithArchiveFallback reads and validates <sessionsDir>/collab/<auditID>.json first,
-// and on os.ErrNotExist falls back to the verified <sessionsDir>/archive/<auditID>.bundle.json
-// archive bundle (F-014). Returns os.ErrNotExist if the verified bundle has no CollabJSON.
+// LoadArchived reads and validates <sessionsDir>/archive/<auditID>.bundle.json and returns
+// the archived CollabState from that single verified bundle, ignoring any stray live sidecar.
+// Returns os.ErrNotExist if the bundle is absent or has no CollabJSON.
+func (c *CollabStore) LoadArchived(auditID string) (*persistence.CollabState, error) {
+	if err := c.requireInit(); err != nil {
+		return nil, err
+	}
+	if _, err := c.Path(auditID); err != nil {
+		return nil, err
+	}
+	bundle, berr := LoadArchivedAuditBundle(filepath.Dir(c.dir), auditID)
+	if berr != nil {
+		return nil, berr
+	}
+	return decodeArchivedCollabFromBundle(auditID, bundle)
+}
+
+// LoadWithArchiveFallback reads and validates <sessionsDir>/collab/<auditID>.json when the
+// audit is live, and falls back to the verified <sessionsDir>/archive/<auditID>.bundle.json
+// archive bundle (F-014, F-004). If the live session file <sessionsDir>/<auditID>.json is
+// absent and an archive bundle exists, it loads strictly from the verified archive bundle so
+// an orphaned live collab/<auditID>.json sidecar can never shadow archived state.
 func (c *CollabStore) LoadWithArchiveFallback(auditID string) (*persistence.CollabState, error) {
 	if err := c.requireInit(); err != nil {
 		return nil, err
 	}
 	if _, err := c.Path(auditID); err != nil {
 		return nil, err
+	}
+	sessionsDir := filepath.Dir(c.dir)
+	liveSessPath := filepath.Join(sessionsDir, auditID+".json")
+	if serr := lstatNoSymlink(liveSessPath, "session"); serr != nil {
+		if !errors.Is(serr, os.ErrNotExist) {
+			return nil, serr
+		}
+		if aerr := checkExistingNoSymlinkDir(archiveDirPath(sessionsDir), "archive"); aerr == nil {
+			if berr := lstatNoSymlink(archiveBundlePath(sessionsDir, auditID), "archive bundle"); berr == nil {
+				return c.LoadArchived(auditID)
+			} else if !errors.Is(berr, os.ErrNotExist) {
+				return nil, berr
+			}
+		} else if !errors.Is(aerr, os.ErrNotExist) {
+			return nil, aerr
+		}
 	}
 	st, err := c.Load(auditID)
 	if err == nil {
@@ -278,14 +312,7 @@ func (c *CollabStore) LoadWithArchiveFallback(auditID string) (*persistence.Coll
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	bundle, berr := LoadArchivedAuditBundle(filepath.Dir(c.dir), auditID)
-	if berr != nil {
-		return nil, berr
-	}
-	if len(bytes.TrimSpace(bundle.CollabJSON)) == 0 {
-		return nil, fmt.Errorf("archived audit %s has no collab state: %w", auditID, os.ErrNotExist)
-	}
-	return decodeCollabState(bundle.CollabJSON, auditID)
+	return c.LoadArchived(auditID)
 }
 
 type updateTxOptions struct {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -697,6 +698,10 @@ func TestPhase4CLITasksRollbackCleanAndReconcile(t *testing.T) {
 	}
 
 	// 1. Clean rollback: promote edits to app.go + other.go, then run `crossverify tasks rollback`.
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
 	execResp, err := svc.Tasks(ctx, transport.TasksRequest{
 		Action:           "execute",
 		AuditID:          auditID,
@@ -728,7 +733,7 @@ func TestPhase4CLITasksRollbackCleanAndReconcile(t *testing.T) {
 		"--attempt", attempt1,
 		"--config", cfgPath,
 		"--sessions-dir", sessDir,
-	}, strings.NewReader(""), &out, &errOut)
+	}, strings.NewReader("yes\n"), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("clean tasks rollback failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
@@ -789,10 +794,11 @@ func TestPhase4CLITasksRollbackCleanAndReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WorkspaceIdentity: %v", err)
 	}
-	if _, err := svc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, task.ID, attempt2, 300); err != nil {
+	qLease, err := svc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, task.ID, attempt2, 300)
+	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
 	}
-	if _, err := svc.ExecutionLeaseStore().QuarantineLease(wsHash, attempt2, "simulated interrupted promotion", types.PromotionIntentInterrupted); err != nil {
+	if _, err := svc.ExecutionLeaseStore().QuarantineLease(wsHash, attempt2, qLease.OwnerToken, "simulated interrupted promotion", types.PromotionIntentInterrupted); err != nil {
 		t.Fatalf("QuarantineLease: %v", err)
 	}
 
@@ -811,7 +817,7 @@ func TestPhase4CLITasksRollbackCleanAndReconcile(t *testing.T) {
 		"--attempt", attempt2,
 		"--config", cfgPath,
 		"--sessions-dir", sessDir,
-	}, strings.NewReader(""), &out, &errOut)
+	}, strings.NewReader("y\n"), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("conflict rollback without --reconcile failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
@@ -851,7 +857,7 @@ func TestPhase4CLITasksRollbackCleanAndReconcile(t *testing.T) {
 		"--json",
 		"--config", cfgPath,
 		"--sessions-dir", sessDir,
-	}, strings.NewReader(""), &out, &errOut)
+	}, strings.NewReader("yes\n"), &out, &errOut)
 	if code != 0 {
 		t.Fatalf("rollback --reconcile --json failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
@@ -908,4 +914,377 @@ func TestPhase4CLITasksRollbackCleanAndReconcile(t *testing.T) {
 	if !strings.Contains(secretResp.ActiveExecution.LastError, secretSentinel) {
 		t.Fatal("printTasksRollbackResult mutated caller TasksResponse")
 	}
+}
+
+func TestCLITasksRollbackInteractiveTTYAndCancel(t *testing.T) {
+	ctx := context.Background()
+	autonomyYAML := `autonomy:
+  mode: autonomous
+  allow_writes: true
+`
+	ws, sessDir, cfgPath, auditID, task := setupPhase4CLITaskFixture(t, autonomyYAML, []string{"app.go", "other.go"})
+
+	_, svc, _, err := buildTasksService(cfgPath, true, sessDir, true)
+	if err != nil {
+		t.Fatalf("buildTasksService: %v", err)
+	}
+
+	origOtherBytes, err := os.ReadFile(filepath.Join(ws, "other.go"))
+	if err != nil {
+		t.Fatalf("read orig other.go: %v", err)
+	}
+
+	promotedApp := "package app\n\nfunc Value() string { return \"v2_promoted\" }\n"
+	promotedOther := "package app\n\nfunc Other() string { return \"o2_promoted\" }\n"
+	execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: promotedApp},
+			{Path: "other.go", Action: "modify", Content: promotedOther},
+		},
+	})
+	if err != nil {
+		t.Fatalf("svc.Tasks(execute): %v", err)
+	}
+	attemptID := execResp.ActiveExecution.AttemptID
+
+	canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	qLease, err := svc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, task.ID, attemptID, 300)
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if _, err := svc.ExecutionLeaseStore().QuarantineLease(wsHash, attemptID, qLease.OwnerToken, "simulated interrupted promotion", types.PromotionIntentInterrupted); err != nil {
+		t.Fatalf("QuarantineLease: %v", err)
+	}
+
+	externalAppEdit := "package app\n\nfunc Value() string { return \"human_edit_preserved\" }\n"
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte(externalAppEdit), 0o600); err != nil {
+		t.Fatalf("write external edit to app.go: %v", err)
+	}
+
+	rollbackArgs := []string{
+		"tasks", "rollback",
+		"--audit", auditID,
+		"--task", task.ID,
+		"--attempt", attemptID,
+		"--reconcile",
+		"--config", cfgPath,
+		"--sessions-dir", sessDir,
+	}
+
+	assertUnmutatedAndQuarantined := func(t *testing.T, label string) {
+		t.Helper()
+		gotApp, err := os.ReadFile(filepath.Join(ws, "app.go"))
+		if err != nil || string(gotApp) != externalAppEdit {
+			t.Fatalf("%s: app.go unexpectedly mutated: got=%q err=%v", label, string(gotApp), err)
+		}
+		gotOther, err := os.ReadFile(filepath.Join(ws, "other.go"))
+		if err != nil || string(gotOther) != promotedOther {
+			t.Fatalf("%s: other.go unexpectedly mutated: got=%q err=%v", label, string(gotOther), err)
+		}
+		lease, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash)
+		if lerr != nil || lease == nil || lease.Status != types.WorkspaceLeaseQuarantined {
+			t.Fatalf("%s: quarantine must be preserved, got lease=%+v err=%v", label, lease, lerr)
+		}
+	}
+
+	// 1. Non-TTY stdin (even with "yes\n") MUST fail closed with ZERO file mutations and quarantine preserved.
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = nil
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	var out, errOut bytes.Buffer
+	code := Run(ctx, rollbackArgs, strings.NewReader("yes\n"), &out, &errOut)
+	if code == 0 {
+		t.Fatalf("non-TTY tasks rollback expected non-zero exit, got 0 (stdout=%q)", out.String())
+	}
+	if !strings.Contains(errOut.String(), "TTY required") {
+		t.Fatalf("non-TTY tasks rollback expected TTY error, got stderr=%q", errOut.String())
+	}
+	assertUnmutatedAndQuarantined(t, "non-TTY rollback")
+
+	// 2. Interactive TTY + "no\n", empty input "\n", or EOF "" MUST cancel cleanly with ZERO mutations and quarantine preserved.
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{name: "explicit_no", input: "no\n"},
+		{name: "empty_line", input: "\n"},
+		{name: "eof", input: ""},
+	} {
+		t.Run("tty_cancel_"+tc.name, func(t *testing.T) {
+			out.Reset()
+			errOut.Reset()
+			code := Run(ctx, rollbackArgs, strings.NewReader(tc.input), &out, &errOut)
+			if code == 0 {
+				t.Fatalf("cancelled tasks rollback (%s) expected non-zero exit, got 0 (stdout=%q)", tc.name, out.String())
+			}
+			if !strings.Contains(strings.ToLower(errOut.String()), "cancelled") {
+				t.Fatalf("cancelled tasks rollback (%s) expected cancellation message, got stderr=%q", tc.name, errOut.String())
+			}
+			summary := out.String()
+			for _, want := range []string{
+				"Audit ID:",
+				auditID,
+				"Task ID:",
+				task.ID,
+				"Attempt:",
+				attemptID,
+				"Reconcile: true",
+			} {
+				if !strings.Contains(summary, want) {
+					t.Fatalf("rollback prompt summary (%s) missing %q:\n%s", tc.name, want, summary)
+				}
+			}
+			assertUnmutatedAndQuarantined(t, "tty_cancel_"+tc.name)
+		})
+	}
+
+	// 3. Interactive TTY + explicit "yes\n" restores non-conflicted other.go, preserves conflicted app.go, and clears quarantine cleanly.
+	out.Reset()
+	errOut.Reset()
+	code = Run(ctx, rollbackArgs, strings.NewReader("yes\n"), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("interactive TTY tasks rollback with yes failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	if gotOther, _ := os.ReadFile(filepath.Join(ws, "other.go")); string(gotOther) != string(origOtherBytes) {
+		t.Fatalf("confirmed rollback did not restore other.go: got=%q want=%q", string(gotOther), string(origOtherBytes))
+	}
+	if gotApp, _ := os.ReadFile(filepath.Join(ws, "app.go")); string(gotApp) != externalAppEdit {
+		t.Fatalf("confirmed rollback --reconcile must preserve conflicted app.go, got=%q", string(gotApp))
+	}
+	if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("confirmed rollback --reconcile expected quarantine to be cleared, got err=%v", lerr)
+	}
+}
+
+func obtainDeadPIDForTest(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper process for dead PID: %v", err)
+	}
+	pid := cmd.Process.Pid
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait helper process for dead PID: %v", err)
+	}
+	if pid <= 0 || pid == os.Getpid() {
+		t.Fatalf("unexpected dead helper PID %d (self=%d)", pid, os.Getpid())
+	}
+	return pid
+}
+
+func TestCLIRunMCPStartupRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dead_promoting_lease_quarantined_and_task_marked_interrupted", func(t *testing.T) {
+		autonomyYAML := `autonomy:
+  mode: autonomous
+  allow_writes: true
+`
+		ws, sessDir, _, auditID, task := setupPhase4CLITaskFixture(t, autonomyYAML, []string{"app.go"})
+		canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+		if err != nil {
+			t.Fatalf("WorkspaceIdentity: %v", err)
+		}
+		sb, err := sandbox.New(ws, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+
+		crashEdits := []types.FileEditOp{{
+			Path:    "app.go",
+			Action:  "modify",
+			Content: "package app\n\nfunc Value() string { return \"v2_crashed\" }\n",
+		}}
+		normEdits, targetPaths, err := sandbox.ValidateAndNormalizeFileEdits(sb, crashEdits)
+		if err != nil {
+			t.Fatalf("ValidateAndNormalizeFileEdits: %v", err)
+		}
+		_, _, _, expectedPostHashes, err := sandbox.ComputeBaseManifestAndStagedPatchSHA(sb, normEdits)
+		if err != nil {
+			t.Fatalf("ComputeBaseManifestAndStagedPatchSHA: %v", err)
+		}
+		const crashAttemptID = "exec_mcpcrash001"
+		bundlePath := filepath.Join(sessDir, "backups", crashAttemptID+".bundle.json")
+		preHashes, bundleSHA, err := sandbox.CreateVerifiedBackupBundle(sb, targetPaths, bundlePath)
+		if err != nil {
+			t.Fatalf("CreateVerifiedBackupBundle: %v", err)
+		}
+
+		// Seed a dead-PID PROMOTING workspace execution lease on disk using a real exited OS PID.
+		deadPID := obtainDeadPIDForTest(t)
+		setupLeases := session.NewExecutionLeaseStore(sessDir)
+		setupLeases.SetCurrentPID(func() int { return deadPID })
+		setupLeases.SetPIDAlive(func(int) bool { return false })
+
+		acquired, err := setupLeases.AcquireLease(wsHash, canonWS, auditID, task.ID, crashAttemptID, 300)
+		if err != nil {
+			t.Fatalf("AcquireLease(dead PID): %v", err)
+		}
+		now := time.Now().UTC()
+		intent := types.PromotionIntent{
+			AttemptID:               crashAttemptID,
+			WorkspaceHash:           wsHash,
+			AuditID:                 auditID,
+			TaskID:                  task.ID,
+			TaskRevision:            int(task.Revision),
+			Status:                  types.PromotionIntentPromoting,
+			TargetFiles:             targetPaths,
+			PreWriteHashes:          preHashes,
+			ExpectedPostWriteHashes: expectedPostHashes,
+			BackupBundlePath:        bundlePath,
+			BackupBundleSHA256:      bundleSHA,
+			StartedAt:               now,
+			UpdatedAt:               now,
+		}
+		leaseWithIntent, err := setupLeases.BeginPromotionIntent(wsHash, crashAttemptID, acquired.OwnerToken, intent)
+		if err != nil {
+			t.Fatalf("BeginPromotionIntent: %v", err)
+		}
+
+		// Seed matching PROMOTING active execution on the task in CollabStore.
+		collabStore := session.NewCollabStore(sessDir)
+		if _, err := collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			for i := range st.Tasks {
+				if st.Tasks[i].ID == task.ID {
+					st.Tasks[i].ActiveExecution = &types.TaskExecutionAttempt{
+						AttemptID:       crashAttemptID,
+						TaskID:          task.ID,
+						TaskRevision:    int(task.Revision),
+						Status:          types.TaskExecPromoting,
+						TargetFiles:     targetPaths,
+						Edits:           normEdits,
+						PromotionIntent: types.ClonePromotionIntent(leaseWithIntent.PromotionIntent),
+						StartedAt:       now,
+						UpdatedAt:       now,
+					}
+					return nil
+				}
+			}
+			return fmt.Errorf("task %s not found", task.ID)
+		}); err != nil {
+			t.Fatalf("seed PROMOTING task: %v", err)
+		}
+
+		// Exercise actual production `crossverify mcp` startup path with EOF stdin.
+		var stdout, stderr bytes.Buffer
+		code := Run(ctx, []string{"mcp"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("crossverify mcp startup recovery failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("crossverify mcp startup recovery polluted MCP stdout: %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "crossverify mcp startup recovery:") ||
+			!strings.Contains(stderr.String(), "quarantined_leases=1") ||
+			!strings.Contains(stderr.String(), "updated_tasks=1") {
+			t.Fatalf("expected startup recovery summary on stderr, got: %q", stderr.String())
+		}
+
+		// Assert persisted lease transitioned to QUARANTINED + PROMOTION_INTERRUPTED.
+		verifyLeases := session.NewExecutionLeaseStore(sessDir)
+		recoveredLease, err := verifyLeases.LoadLeaseArtifactFree(wsHash)
+		if err != nil {
+			t.Fatalf("LoadLeaseArtifactFree after runMCP: %v", err)
+		}
+		if recoveredLease.Status != types.WorkspaceLeaseQuarantined {
+			t.Fatalf("expected lease status QUARANTINED after runMCP, got %s (%+v)", recoveredLease.Status, recoveredLease)
+		}
+		if recoveredLease.PromotionIntent == nil || recoveredLease.PromotionIntent.Status != types.PromotionIntentInterrupted {
+			t.Fatalf("expected lease promotion intent PROMOTION_INTERRUPTED, got %+v", recoveredLease.PromotionIntent)
+		}
+
+		// Assert persisted task ActiveExecution transitioned to PROMOTION_INTERRUPTED.
+		cs, err := collabStore.LoadArtifactFree(auditID)
+		if err != nil {
+			t.Fatalf("LoadArtifactFree(collab) after runMCP: %v", err)
+		}
+		var recoveredTask *types.ImprovementTask
+		for i := range cs.Tasks {
+			if cs.Tasks[i].ID == task.ID {
+				cp := types.CloneImprovementTask(cs.Tasks[i])
+				recoveredTask = &cp
+				break
+			}
+		}
+		if recoveredTask == nil || recoveredTask.ActiveExecution == nil {
+			t.Fatalf("expected task %s with ActiveExecution after runMCP, got %+v", task.ID, recoveredTask)
+		}
+		if recoveredTask.ActiveExecution.Status != types.TaskExecPromotionInterrupted {
+			t.Fatalf("expected task ActiveExecution status PROMOTION_INTERRUPTED, got %s", recoveredTask.ActiveExecution.Status)
+		}
+		if recoveredTask.ActiveExecution.PromotionIntent == nil || recoveredTask.ActiveExecution.PromotionIntent.Status != types.PromotionIntentInterrupted {
+			t.Fatalf("expected task PromotionIntent PROMOTION_INTERRUPTED, got %+v", recoveredTask.ActiveExecution.PromotionIntent)
+		}
+
+		// Verify a second `crossverify mcp` start with an already-quarantined lease serves clean JSON-RPC on stdout.
+		stdout.Reset()
+		stderr.Reset()
+		initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"recovery-test","version":"1.0"}}}` + "\n"
+		code = Run(ctx, []string{"mcp"}, strings.NewReader(initReq), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("second crossverify mcp run failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		var rpcOut map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &rpcOut); err != nil {
+			t.Fatalf("stdout was not clean JSON-RPC when quarantined lease warning logged to stderr: %v\nstdout=%q\nstderr=%q",
+				err, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "quarantined") {
+			t.Fatalf("expected quarantined lease warning on stderr, got %q", stderr.String())
+		}
+	})
+
+	t.Run("empty_sessions_dir_creates_zero_artifacts", func(t *testing.T) {
+		base := t.TempDir()
+		nonexistentSess := filepath.Join(base, "absent_sessions")
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", nonexistentSess)
+		t.Setenv("CROSSVERIFY_CONFIG", filepath.Join(base, "absent_config.yaml"))
+
+		var stdout, stderr bytes.Buffer
+		code := Run(ctx, []string{"mcp"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("crossverify mcp on empty sessions dir failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("expected empty stdout/stderr on clean startup, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+		if _, err := os.Stat(nonexistentSess); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("runMCP startup recovery must create zero artifacts when sessions dir is absent (stat err=%v)", err)
+		}
+	})
+
+	t.Run("corrupt_lease_fails_startup_cleanly", func(t *testing.T) {
+		base := t.TempDir()
+		sessDir := filepath.Join(base, "sessions")
+		locksDir := filepath.Join(sessDir, "locks")
+		if err := os.MkdirAll(locksDir, 0o700); err != nil {
+			t.Fatalf("mkdir locksDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(locksDir, "exec_0123456789abcdef.json"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatalf("write corrupt lease: %v", err)
+		}
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+		t.Setenv("CROSSVERIFY_CONFIG", filepath.Join(base, "absent_config.yaml"))
+
+		var stdout, stderr bytes.Buffer
+		code := Run(ctx, []string{"mcp"}, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit on corrupt lease startup recovery, got 0 (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("MCP server must not serve requests after fatal startup recovery error, got stdout=%q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "crossverify mcp startup recovery error:") {
+			t.Fatalf("expected fatal startup recovery error on stderr, got %q", stderr.String())
+		}
+	})
 }

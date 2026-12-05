@@ -191,10 +191,11 @@ func TestSessionGCRoot1ActiveInterruptedLeasesAndTasksPinned(t *testing.T) {
 	if _, err := leases.AcquireLease(wsActive, "/repo/a", "aud_r1_lease_active", "task_a", "att_a", 60); err != nil {
 		t.Fatalf("AcquireLease active: %v", err)
 	}
-	if _, err := leases.AcquireLease(wsQuar, "/repo/q", "aud_r1_lease_quarantined", "task_q", "att_q", 60); err != nil {
+	qLease, err := leases.AcquireLease(wsQuar, "/repo/q", "aud_r1_lease_quarantined", "task_q", "att_q", 60)
+	if err != nil {
 		t.Fatalf("AcquireLease quar: %v", err)
 	}
-	if _, err := leases.QuarantineLease(wsQuar, "att_q", "simulated promotion conflict", types.PromotionIntentInterrupted); err != nil {
+	if _, err := leases.QuarantineLease(wsQuar, "att_q", qLease.OwnerToken, "simulated promotion conflict", types.PromotionIntentInterrupted); err != nil {
 		t.Fatalf("QuarantineLease: %v", err)
 	}
 
@@ -1284,4 +1285,586 @@ func TestSessionGCConcurrentRaceSafetyAndSymlinkRefusal(t *testing.T) {
 	if !symStore.SessionExists("aud_sym_1") {
 		t.Fatalf("live session must remain intact when archive bundle target is a symlink")
 	}
+}
+
+func clearGCPolicyTestEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+	t.Setenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES", "")
+	t.Setenv("CROSSVERIFY_CONFIG", "")
+}
+
+func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
+	clearGCPolicyTestEnv(t)
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	nineHoursAgo := now.Add(-9 * time.Hour)
+	twentyFiveHoursAgo := now.Add(-25 * time.Hour)
+
+	gcCtx := &types.TrustedGitContext{
+		Available:         true,
+		InventoryComplete: true,
+		HeadFullSHA:       strings.Repeat("a", 40),
+		HeadTreeSHA:       strings.Repeat("b", 40),
+	}
+
+	seedAuthSessions := func(t *testing.T, store *Store) {
+		t.Helper()
+		pass9h := saveGCSessionFixture(t, store, "aud_ttl_pass_9h", types.JobCompleted, types.VerdictPass, nineHoursAgo)
+		BindPassSnapshot(pass9h, gcCtx, "v2.0", "ev_pass_9h", nineHoursAgo)
+		if err := store.Save(pass9h); err != nil {
+			t.Fatalf("Save pass9h: %v", err)
+		}
+
+		ha9h := saveGCSessionFixture(t, store, "aud_ttl_ha_9h", types.JobCompleted, types.VerdictFail, nineHoursAgo)
+		BindHumanApproval(ha9h, gcCtx, "v2.0", "operator approved 9h", []string{"F-1"}, nineHoursAgo)
+		if err := store.Save(ha9h); err != nil {
+			t.Fatalf("Save ha9h: %v", err)
+		}
+
+		pass25h := saveGCSessionFixture(t, store, "aud_ttl_pass_25h", types.JobCompleted, types.VerdictPass, twentyFiveHoursAgo)
+		BindPassSnapshot(pass25h, gcCtx, "v2.0", "ev_pass_25h", twentyFiveHoursAgo)
+		if err := store.Save(pass25h); err != nil {
+			t.Fatalf("Save pass25h: %v", err)
+		}
+
+		ha25h := saveGCSessionFixture(t, store, "aud_ttl_ha_25h", types.JobCompleted, types.VerdictFail, twentyFiveHoursAgo)
+		BindHumanApproval(ha25h, gcCtx, "v2.0", "operator approved 25h", []string{"F-1"}, twentyFiveHoursAgo)
+		if err := store.Save(ha25h); err != nil {
+			t.Fatalf("Save ha25h: %v", err)
+		}
+
+		saveGCSessionFixture(t, store, "aud_ttl_fail_9h", types.JobCompleted, types.VerdictFail, nineHoursAgo)
+	}
+
+	// 1. Explicit operator config with pass_ttl_minutes: 1440 (24h) and human_approval_ttl_minutes: 1440 (24h)
+	//    with MaxAge: 1h retains BOTH 9h-old PASS and 9h-old HumanApproval sessions, while archiving 25h-old and non-auth FAIL sessions.
+	t.Run("operator_config_24h_ttls_retain_9h_pass_and_approval", func(t *testing.T) {
+		clearGCPolicyTestEnv(t)
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		seedAuthSessions(t, store)
+
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		cfgYAML := `git_policy:
+  mode: protected
+  pass_ttl_minutes: 1440
+  human_approval_ttl_minutes: 1440
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write config.yaml: %v", err)
+		}
+
+		report, err := RunSessionGC(sessionsDir, GCOptions{
+			MaxAge:           1 * time.Hour,
+			PolicyConfigPath: cfgPath,
+			Archive:          true,
+			Now:              now,
+		})
+		if err != nil {
+			t.Fatalf("RunSessionGC: %v", err)
+		}
+
+		if !store.SessionExists("aud_ttl_pass_9h") || !store.SessionExists("aud_ttl_ha_9h") {
+			t.Fatalf("expected 9h PASS and HumanApproval sessions retained under 1440m policy")
+		}
+		assertPinnedHasReasonPrefix(t, report, "aud_ttl_pass_9h", "root2:unexpired_pass_binding")
+		assertPinnedHasReasonPrefix(t, report, "aud_ttl_ha_9h", "root2:unexpired_human_approval")
+
+		wantArchived := []string{"aud_ttl_fail_9h", "aud_ttl_ha_25h", "aud_ttl_pass_25h"}
+		if !reflect.DeepEqual(report.Archived, wantArchived) {
+			t.Fatalf("Archived = %v, want %v", report.Archived, wantArchived)
+		}
+	})
+
+	// 2. Default sessionsDir automatically resolves OperatorConfigPath() when PolicyConfigPath is omitted.
+	t.Run("default_sessions_dir_uses_operator_config_path", func(t *testing.T) {
+		clearGCPolicyTestEnv(t)
+		opHome := t.TempDir()
+		if runtime.GOOS == "windows" {
+			t.Setenv("APPDATA", opHome)
+			t.Setenv("USERPROFILE", opHome)
+		} else {
+			t.Setenv("HOME", opHome)
+		}
+		opCfgDir := filepath.Dir(DefaultSessionsDir())
+		if err := os.MkdirAll(opCfgDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll opCfgDir: %v", err)
+		}
+		cfgYAML := `git_policy:
+  mode: protected
+  pass_ttl_minutes: 1440
+  human_approval_ttl_minutes: 1440
+`
+		if err := os.WriteFile(filepath.Join(opCfgDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write operator config.yaml: %v", err)
+		}
+
+		store, err := NewStore("")
+		if err != nil {
+			t.Fatalf("NewStore default: %v", err)
+		}
+		seedAuthSessions(t, store)
+
+		report, err := RunSessionGC("", GCOptions{
+			MaxAge:  1 * time.Hour,
+			Archive: true,
+			Now:     now,
+		})
+		if err != nil {
+			t.Fatalf("RunSessionGC default: %v", err)
+		}
+		if !store.SessionExists("aud_ttl_pass_9h") || !store.SessionExists("aud_ttl_ha_9h") {
+			t.Fatalf("expected 9h PASS and HumanApproval retained via OperatorConfigPath()")
+		}
+		wantArchived := []string{"aud_ttl_fail_9h", "aud_ttl_ha_25h", "aud_ttl_pass_25h"}
+		if !reflect.DeepEqual(report.Archived, wantArchived) {
+			t.Fatalf("Archived = %v, want %v", report.Archived, wantArchived)
+		}
+	})
+
+	// 3. CROSSVERIFY_HOOK_MAX_AGE_MINUTES and explicit opts.AuthMaxTTL both extend retention floor.
+	t.Run("env_override_and_opts_auth_max_ttl_floor", func(t *testing.T) {
+		clearGCPolicyTestEnv(t)
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		seedAuthSessions(t, store)
+
+		t.Setenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES", "1440")
+		dryRep, err := RunSessionGC(sessionsDir, GCOptions{
+			MaxAge:  1 * time.Hour,
+			DryRun:  true,
+			Archive: true,
+			Now:     now,
+		})
+		if err != nil {
+			t.Fatalf("RunSessionGC(env dry-run): %v", err)
+		}
+		assertPinnedHasReasonPrefix(t, dryRep, "aud_ttl_pass_9h", "root2:unexpired_pass_binding")
+		assertPinnedHasReasonPrefix(t, dryRep, "aud_ttl_ha_9h", "root2:unexpired_human_approval")
+
+		t.Setenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES", "")
+		floorRep, err := RunSessionGC(sessionsDir, GCOptions{
+			MaxAge:     1 * time.Hour,
+			AuthMaxTTL: 48 * time.Hour,
+			Archive:    true,
+			Now:        now,
+		})
+		if err != nil {
+			t.Fatalf("RunSessionGC(AuthMaxTTL floor): %v", err)
+		}
+		for _, id := range []string{"aud_ttl_pass_9h", "aud_ttl_ha_9h", "aud_ttl_pass_25h", "aud_ttl_ha_25h"} {
+			if !store.SessionExists(id) {
+				t.Fatalf("expected %s retained under AuthMaxTTL=48h floor", id)
+			}
+		}
+		if !reflect.DeepEqual(floorRep.Archived, []string{"aud_ttl_fail_9h"}) {
+			t.Fatalf("Archived = %v, want [aud_ttl_fail_9h]", floorRep.Archived)
+		}
+	})
+
+	// 4. Unreadable or invalid policy FAILS SAFE by retaining all auth-candidate sessions
+	//    (and also rejects archival in locked recheck) while still archiving non-auth sessions.
+	t.Run("unreadable_or_invalid_policy_fails_safe_retaining_auth_candidates", func(t *testing.T) {
+		badDirCfg := t.TempDir()
+		badYAML := filepath.Join(t.TempDir(), "bad.yaml")
+		if err := os.WriteFile(badYAML, []byte("git_policy:\n  unknown_key_typo: 123\n"), 0o600); err != nil {
+			t.Fatalf("write bad.yaml: %v", err)
+		}
+
+		cases := []struct {
+			name string
+			env  map[string]string
+			opts GCOptions
+		}{
+			{
+				name: "invalid_yaml_unknown_key",
+				opts: GCOptions{MaxAge: 1 * time.Hour, PolicyConfigPath: badYAML, Archive: true, Now: now},
+			},
+			{
+				name: "relative_policy_path",
+				opts: GCOptions{MaxAge: 1 * time.Hour, PolicyConfigPath: "relative/config.yaml", Archive: true, Now: now},
+			},
+			{
+				name: "unreadable_directory_as_config_path",
+				opts: GCOptions{MaxAge: 1 * time.Hour, PolicyConfigPath: badDirCfg, Archive: true, Now: now},
+			},
+			{
+				name: "conflicting_hook_env_vars",
+				env: map[string]string{
+					"CROSSVERIFY_HOOK_MODE":          "protected",
+					"CROSSVERIFY_STRICT_COMMIT_GATE": "1",
+				},
+				opts: GCOptions{MaxAge: 1 * time.Hour, Archive: true, Now: now},
+			},
+			{
+				name: "invalid_hook_max_age_env",
+				env: map[string]string{
+					"CROSSVERIFY_HOOK_MAX_AGE_MINUTES": "not-an-int",
+				},
+				opts: GCOptions{MaxAge: 1 * time.Hour, Archive: true, Now: now},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearGCPolicyTestEnv(t)
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				sessionsDir := t.TempDir()
+				store, err := NewStore(sessionsDir)
+				if err != nil {
+					t.Fatalf("NewStore: %v", err)
+				}
+				seedAuthSessions(t, store)
+
+				report, err := RunSessionGC(sessionsDir, tc.opts)
+				if err != nil {
+					t.Fatalf("RunSessionGC(%s): %v", tc.name, err)
+				}
+				for _, id := range []string{"aud_ttl_pass_9h", "aud_ttl_ha_9h", "aud_ttl_pass_25h", "aud_ttl_ha_25h"} {
+					if !store.SessionExists(id) {
+						t.Fatalf("%s: expected auth candidate %s to be retained fail-safe", tc.name, id)
+					}
+					assertPinnedHasReasonPrefix(t, report, id, "root2:unverified_auth_policy")
+				}
+				if !reflect.DeepEqual(report.Archived, []string{"aud_ttl_fail_9h"}) {
+					t.Fatalf("%s: Archived = %v, want [aud_ttl_fail_9h]", tc.name, report.Archived)
+				}
+				if len(report.Warnings) == 0 {
+					t.Fatalf("%s: expected warning when auth policy cannot be verified", tc.name)
+				}
+			})
+		}
+
+		// Also verify locked recheck (reverifyUnderLock) catches policy invalidation directly.
+		clearGCPolicyTestEnv(t)
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		seedAuthSessions(t, store)
+		collabStore := NewCollabStore(sessionsDir)
+		recheckOpts := GCOptions{MaxAge: 1 * time.Hour, PolicyConfigPath: badYAML, Archive: true, Now: now}
+		if _, aerr := archiveSessionWithStores(store, collabStore, "aud_ttl_pass_25h", now, func(sessRaw, _ []byte, _ bool) error {
+			freshSess, _, serr := MigrateSessionRaw(sessRaw)
+			if serr != nil {
+				return serr
+			}
+			cand := projectAuthCandidateFromSession(freshSess)
+			if pin, _ := hasEligibleUnexpiredPassBindingWithTTL(cand, now, resolveGCAuthTTLPolicy(sessionsDir, recheckOpts)); pin {
+				return errSessionBecamePinned
+			}
+			return nil
+		}); !errors.Is(aerr, errSessionBecamePinned) {
+			t.Fatalf("locked recheck with invalid policy = %v, want errSessionBecamePinned", aerr)
+		}
+		if !store.SessionExists("aud_ttl_pass_25h") {
+			t.Fatalf("locked recheck failure must preserve live session aud_ttl_pass_25h")
+		}
+	})
+}
+
+func TestSessionGCWithAuditLockSerializationAndVerifiedBundlePairReads(t *testing.T) {
+	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+
+	// 1. WithAuditLock held first serializes ArchiveAuditSession until collab init + attempt claim complete.
+	t.Run("with_audit_lock_serializes_before_archive", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		collab := NewCollabStore(sessionsDir)
+		collab.now = func() time.Time { return now }
+
+		const auditID = "aud_lock_order_1"
+		saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, now)
+
+		lockAcquired := make(chan struct{})
+		allowRelease := make(chan struct{})
+		lockErrCh := make(chan error, 1)
+		archErrCh := make(chan error, 1)
+
+		go func() {
+			lockErrCh <- store.WithAuditLock(auditID, func() error {
+				close(lockAcquired)
+				<-allowRelease
+
+				if _, lerr := store.LoadArtifactFree(auditID); lerr != nil {
+					return fmt.Errorf("LoadArtifactFree under lock: %w", lerr)
+				}
+				if _, uerr := collab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+					cs.CollaborationState = types.CollabFindingsAvailable
+					return nil
+				}); uerr != nil {
+					return fmt.Errorf("collab.UpdateTx under lock: %w", uerr)
+				}
+				if _, _, cerr := collab.ClaimCollabAttempt(auditID, types.CollabAttemptValidate, "", "", types.CollabVerificationRunning); cerr != nil {
+					return fmt.Errorf("ClaimCollabAttempt under lock: %w", cerr)
+				}
+				return nil
+			})
+		}()
+
+		<-lockAcquired
+		go func() {
+			_, aerr := ArchiveAuditSession(sessionsDir, auditID, now)
+			archErrCh <- aerr
+		}()
+
+		// Give ArchiveAuditSession a moment to block on audit.lock and verify bundle is NOT created yet.
+		time.Sleep(40 * time.Millisecond)
+		if _, serr := os.Stat(archiveBundlePath(sessionsDir, auditID)); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("ArchiveAuditSession wrote bundle before WithAuditLock released: stat=%v", serr)
+		}
+
+		close(allowRelease)
+		if lerr := <-lockErrCh; lerr != nil {
+			t.Fatalf("WithAuditLock failed: %v", lerr)
+		}
+		if aerr := <-archErrCh; aerr != nil {
+			t.Fatalf("ArchiveAuditSession failed: %v", aerr)
+		}
+
+		// Verified bundle must capture the collab state committed before archival, with zero stray live collab!
+		if _, cerr := collab.LoadArtifactFree(auditID); !errors.Is(cerr, os.ErrNotExist) {
+			t.Fatalf("live collab should be removed after archive, got %v", cerr)
+		}
+		archSess, archCS, err := LoadArchivedSessionAndCollab(sessionsDir, auditID)
+		if err != nil {
+			t.Fatalf("LoadArchivedSessionAndCollab: %v", err)
+		}
+		if archSess == nil || archSess.AuditID != auditID || archCS == nil ||
+			archCS.CollaborationState != types.CollabVerificationRunning || archCS.ActiveAttempt == nil {
+			t.Fatalf("archived bundle missing pre-archive collab mutation: sess=%+v cs=%+v", archSess, archCS)
+		}
+	})
+
+	// 2. ArchiveAuditSession winning audit.lock first causes WithAuditLock to return os.ErrNotExist
+	//    without invoking fn or writing a stray collab sidecar.
+	t.Run("archive_wins_lock_prevents_stray_sidecar", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		collab := NewCollabStore(sessionsDir)
+		const auditID = "aud_archive_wins_1"
+		saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, now)
+
+		if _, err := ArchiveAuditSession(sessionsDir, auditID, now); err != nil {
+			t.Fatalf("ArchiveAuditSession: %v", err)
+		}
+
+		callbackRan := false
+		err = store.WithAuditLock(auditID, func() error {
+			callbackRan = true
+			_, uerr := collab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+				cs.CollaborationState = types.CollabVerificationRunning
+				return nil
+			})
+			return uerr
+		})
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("WithAuditLock after archive = %v, want os.ErrNotExist", err)
+		}
+		if callbackRan {
+			t.Fatalf("WithAuditLock callback must not run once session is archived")
+		}
+		if _, cerr := os.Stat(filepath.Join(sessionsDir, "collab")); !errors.Is(cerr, os.ErrNotExist) {
+			t.Fatalf("collab dir should not exist, stat=%v", cerr)
+		}
+	})
+
+	// 3. Verified-bundle pair reads ignore any stray live collab/<auditID>.json when the session came from archive.
+	t.Run("verified_bundle_pair_reads_ignore_stray_live_sidecar", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		collab := NewCollabStore(sessionsDir)
+		collab.now = func() time.Time { return now }
+
+		// Case A: Archived with collab in bundle, then stray live collab/<id>.json planted on disk.
+		const idWithCollab = "aud_pair_with_collab"
+		saveGCSessionFixture(t, store, idWithCollab, types.JobCompleted, types.VerdictFail, now)
+		if _, err := collab.UpdateTx(idWithCollab, func(cs *persistence.CollabState) error {
+			cs.CollaborationState = types.CollabVerified
+			cs.Tasks = []types.ImprovementTask{{
+				ID:               "task_verified_bundle",
+				AuditID:          idWithCollab,
+				Revision:         1,
+				Title:            "Verified Bundle Task",
+				VerificationMode: types.TaskVerifyIndependentReviewOnly,
+				Status:           types.TaskVerified,
+			}}
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateTx idWithCollab: %v", err)
+		}
+		if _, err := ArchiveAuditSession(sessionsDir, idWithCollab, now); err != nil {
+			t.Fatalf("ArchiveAuditSession(idWithCollab): %v", err)
+		}
+
+		// Plant stray poisoned live sidecar AFTER archival.
+		if _, err := collab.UpdateTx(idWithCollab, func(cs *persistence.CollabState) error {
+			cs.CollaborationState = types.CollabFailed
+			cs.Tasks = []types.ImprovementTask{{
+				ID:               "task_stray_poison",
+				AuditID:          idWithCollab,
+				Revision:         99,
+				Title:            "STRAY_POISON",
+				VerificationMode: types.TaskVerifyIndependentReviewOnly,
+				Status:           types.TaskOpen,
+			}}
+			return nil
+		}); err != nil {
+			t.Fatalf("plant stray collab(idWithCollab): %v", err)
+		}
+
+		// Case B: Archived WITHOUT collab in bundle, then stray live collab/<id>.json planted on disk.
+		const idNoCollab = "aud_pair_no_collab"
+		saveGCSessionFixture(t, store, idNoCollab, types.JobCompleted, types.VerdictFail, now)
+		if _, err := ArchiveAuditSession(sessionsDir, idNoCollab, now); err != nil {
+			t.Fatalf("ArchiveAuditSession(idNoCollab): %v", err)
+		}
+		if _, err := collab.UpdateTx(idNoCollab, func(cs *persistence.CollabState) error {
+			cs.CollaborationState = types.CollabFailed
+			cs.Tasks = []types.ImprovementTask{{
+				ID:               "task_stray_ghost",
+				AuditID:          idNoCollab,
+				Revision:         1,
+				Title:            "STRAY_GHOST",
+				VerificationMode: types.TaskVerifyIndependentReviewOnly,
+				Status:           types.TaskOpen,
+			}}
+			return nil
+		}); err != nil {
+			t.Fatalf("plant stray collab(idNoCollab): %v", err)
+		}
+
+		// All archive-aware pair readers MUST ignore the stray live sidecars!
+		sA, csA, fromArchA, err := store.LoadSessionAndCollabWithArchiveFallback(collab, idWithCollab)
+		if err != nil || !fromArchA || sA == nil || csA == nil ||
+			csA.CollaborationState != types.CollabVerified || len(csA.Tasks) != 1 || csA.Tasks[0].ID != "task_verified_bundle" {
+			t.Fatalf("LoadSessionAndCollabWithArchiveFallback(idWithCollab) = (sess=%+v, cs=%+v, fromArch=%v, err=%v)", sA, csA, fromArchA, err)
+		}
+		if directCS, err := collab.LoadWithArchiveFallback(idWithCollab); err != nil ||
+			len(directCS.Tasks) != 1 || directCS.Tasks[0].ID != "task_verified_bundle" {
+			t.Fatalf("CollabStore.LoadWithArchiveFallback(idWithCollab) leaked stray sidecar: (%+v, %v)", directCS, err)
+		}
+
+		sB, csB, fromArchB, err := store.LoadSessionAndCollabWithArchiveFallback(collab, idNoCollab)
+		if err != nil || !fromArchB || sB == nil || csB != nil {
+			t.Fatalf("LoadSessionAndCollabWithArchiveFallback(idNoCollab) = (sess=%+v, cs=%+v, fromArch=%v, err=%v), want (sess, nil, true, nil)", sB, csB, fromArchB, err)
+		}
+		if _, err := collab.LoadWithArchiveFallback(idNoCollab); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("CollabStore.LoadWithArchiveFallback(idNoCollab) = %v, want os.ErrNotExist (must ignore stray sidecar)", err)
+		}
+
+		// Live session returns fromArchive=false and its live collab state.
+		const idLive = "aud_pair_live"
+		saveGCSessionFixture(t, store, idLive, types.JobCompleted, types.VerdictFail, now)
+		if _, err := collab.UpdateTx(idLive, func(cs *persistence.CollabState) error {
+			cs.CollaborationState = types.CollabFindingsAvailable
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateTx idLive: %v", err)
+		}
+		sLive, csLive, fromArchLive, err := store.LoadSessionAndCollabWithArchiveFallback(collab, idLive)
+		if err != nil || fromArchLive || sLive == nil || csLive == nil || csLive.CollaborationState != types.CollabFindingsAvailable {
+			t.Fatalf("LoadSessionAndCollabWithArchiveFallback(idLive) = (sess=%+v, cs=%+v, fromArch=%v, err=%v)", sLive, csLive, fromArchLive, err)
+		}
+	})
+
+	// 4. Concurrent -race stress test: WithAuditLock writers vs ArchiveAuditSession vs LoadSessionAndCollabWithArchiveFallback.
+	t.Run("concurrent_race_with_audit_lock_archive_and_pair_reads", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		collab := NewCollabStore(sessionsDir)
+		collab.now = func() time.Time { return now }
+
+		const count = 8
+		for i := 0; i < count; i++ {
+			id := fmt.Sprintf("aud_pair_race_%02d", i)
+			saveGCSessionFixture(t, store, id, types.JobCompleted, types.VerdictFail, now)
+		}
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 128)
+		start := make(chan struct{})
+
+		for i := 0; i < count; i++ {
+			id := fmt.Sprintf("aud_pair_race_%02d", i)
+			wg.Add(3)
+			go func(auditID string) {
+				defer wg.Done()
+				<-start
+				lerr := store.WithAuditLock(auditID, func() error {
+					if _, serr := store.LoadArtifactFree(auditID); serr != nil {
+						return serr
+					}
+					_, uerr := collab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+						cs.CollaborationState = types.CollabFindingsAvailable
+						return nil
+					})
+					return uerr
+				})
+				if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+					errs <- fmt.Errorf("WithAuditLock(%s): %w", auditID, lerr)
+				}
+			}(id)
+
+			go func(auditID string) {
+				defer wg.Done()
+				<-start
+				if _, aerr := ArchiveAuditSession(sessionsDir, auditID, now); aerr != nil && !errors.Is(aerr, os.ErrNotExist) {
+					errs <- fmt.Errorf("ArchiveAuditSession(%s): %w", auditID, aerr)
+				}
+			}(id)
+
+			go func(auditID string) {
+				defer wg.Done()
+				<-start
+				for r := 0; r < 5; r++ {
+					s, _, _, lerr := store.LoadSessionAndCollabWithArchiveFallback(collab, auditID)
+					if lerr != nil {
+						errs <- fmt.Errorf("LoadSessionAndCollabWithArchiveFallback(%s): %w", auditID, lerr)
+						return
+					}
+					if s == nil || s.AuditID != auditID {
+						errs <- fmt.Errorf("LoadSessionAndCollabWithArchiveFallback(%s) returned bad session %+v", auditID, s)
+						return
+					}
+				}
+			}(id)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatalf("concurrent lock/archive/pair-read error: %v", e)
+		}
+		for i := 0; i < count; i++ {
+			id := fmt.Sprintf("aud_pair_race_%02d", i)
+			if _, cerr := collab.LoadArtifactFree(id); !errors.Is(cerr, os.ErrNotExist) {
+				t.Fatalf("orphan live collab %s left after archive: err=%v", id, cerr)
+			}
+		}
+	})
 }

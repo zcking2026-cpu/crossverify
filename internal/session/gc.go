@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,10 +46,12 @@ type ArchivedAuditBundle struct {
 
 // GCOptions configures 4-root pinned session garbage collection and archival.
 type GCOptions struct {
-	MaxAge  time.Duration
-	DryRun  bool
-	Archive bool
-	Now     time.Time
+	MaxAge           time.Duration
+	AuthMaxTTL       time.Duration
+	PolicyConfigPath string
+	DryRun           bool
+	Archive          bool
+	Now              time.Time
 }
 
 // DefaultGCOptions returns production-safe defaults for RunSessionGC.
@@ -270,6 +274,53 @@ func LoadArchivedAuditBundle(sessionsDir, auditID string) (*ArchivedAuditBundle,
 	}
 
 	return &bundle, nil
+}
+
+func decodeArchivedSessionFromBundle(auditID string, bundle *ArchivedAuditBundle) (*persistence.Session, error) {
+	if bundle == nil {
+		return nil, fmt.Errorf("archive bundle %s is nil", auditID)
+	}
+	decoded, err := decodeSessionPayload(auditID, bundle.SessionJSON)
+	if err != nil {
+		return nil, err
+	}
+	if decoded.AuditID != auditID {
+		return nil, fmt.Errorf("archived session audit_id mismatch: got %q, want %q", decoded.AuditID, auditID)
+	}
+	return decoded, nil
+}
+
+func decodeArchivedCollabFromBundle(auditID string, bundle *ArchivedAuditBundle) (*persistence.CollabState, error) {
+	if bundle == nil {
+		return nil, fmt.Errorf("archive bundle %s is nil", auditID)
+	}
+	if len(bytes.TrimSpace(bundle.CollabJSON)) == 0 {
+		return nil, fmt.Errorf("archived audit %s has no collab state: %w", auditID, os.ErrNotExist)
+	}
+	return decodeCollabState(bundle.CollabJSON, auditID)
+}
+
+// LoadArchivedSessionAndCollab loads and verifies <sessionsDir>/archive/<auditID>.bundle.json
+// and decodes both the archived Session and optional CollabState from that single verified
+// bundle (returning nil CollabState when the bundle has no CollabJSON). Any stray live
+// collab/<auditID>.json sidecar is completely ignored (F-004).
+func LoadArchivedSessionAndCollab(sessionsDir, auditID string) (*persistence.Session, *persistence.CollabState, error) {
+	bundle, err := LoadArchivedAuditBundle(sessionsDir, auditID)
+	if err != nil {
+		return nil, nil, err
+	}
+	sess, err := decodeArchivedSessionFromBundle(auditID, bundle)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(bytes.TrimSpace(bundle.CollabJSON)) == 0 {
+		return sess, nil, nil
+	}
+	cs, cerr := decodeCollabState(bundle.CollabJSON, auditID)
+	if cerr != nil {
+		return nil, nil, cerr
+	}
+	return sess, cs, nil
 }
 
 func writeArchiveBundleAtomically(sessionsDir, auditID string, encoded []byte) error {
@@ -568,7 +619,7 @@ func projectAuthCandidateFromSession(sess *persistence.Session) PassAuthCandidat
 	}
 }
 
-func hasEligibleUnexpiredPassBinding(cand PassAuthCandidate, now time.Time) bool {
+func isEligiblePassBindingCandidate(cand PassAuthCandidate) bool {
 	if cand.AuditType != types.AuditCodeDelivery ||
 		cand.Status != types.JobCompleted ||
 		cand.LatestVerdict != types.VerdictPass ||
@@ -576,13 +627,10 @@ func hasEligibleUnexpiredPassBinding(cand PassAuthCandidate, now time.Time) bool
 		return false
 	}
 	pb := cand.PassBinding
-	if pb == nil || pb.GitUnavailable || pb.BoundAt.IsZero() {
-		return false
-	}
-	return now.Sub(pb.BoundAt) <= DefaultGCAuthMaxTTL
+	return pb != nil && !pb.GitUnavailable && !pb.BoundAt.IsZero()
 }
 
-func hasEligibleUnexpiredHumanApproval(cand PassAuthCandidate, now time.Time) bool {
+func isEligibleHumanApprovalCandidate(cand PassAuthCandidate) bool {
 	if cand.AuditType != types.AuditCodeDelivery || cand.Status == types.JobRunning {
 		return false
 	}
@@ -591,10 +639,168 @@ func hasEligibleUnexpiredHumanApproval(cand PassAuthCandidate, now time.Time) bo
 		return false
 	}
 	hb := ha.Binding
-	if hb == nil || hb.GitUnavailable || hb.BoundAt.IsZero() {
+	return hb != nil && !hb.GitUnavailable && !hb.BoundAt.IsZero()
+}
+
+type gcAuthTTLPolicy struct {
+	passTTL  time.Duration
+	humanTTL time.Duration
+	err      error
+}
+
+func equalNormalizedGCPaths(a, b string) bool {
+	if a == "" || b == "" {
 		return false
 	}
-	return now.Sub(hb.BoundAt) <= DefaultGCAuthMaxTTL
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func isDefaultSessionsDirForGC(sessionsDir string) bool {
+	trimmed := strings.TrimSpace(sessionsDir)
+	if trimmed == "" {
+		return true
+	}
+	defSess := DefaultSessionsDir()
+	if defSess == "" {
+		return false
+	}
+	normSess, err1 := config.NormalizeWorkspacePath(trimmed)
+	normDef, err2 := config.NormalizeWorkspacePath(defSess)
+	return err1 == nil && err2 == nil && equalNormalizedGCPaths(normSess, normDef)
+}
+
+func resolveGCPolicyConfigPath(sessionsDir, explicitPath string) (string, error) {
+	if p := strings.TrimSpace(explicitPath); p != "" {
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("operator policy config path %q must be absolute", p)
+		}
+		return p, nil
+	}
+	if isDefaultSessionsDirForGC(sessionsDir) {
+		opPath, err := config.OperatorConfigPath()
+		if err != nil {
+			return "", fmt.Errorf("resolve operator config path: %w", err)
+		}
+		return opPath, nil
+	}
+	return "", nil
+}
+
+// resolveGCAuthTTLPolicy resolves effective PASS and human approval TTLs using the same
+// config/env precedence as internal/hook/policy.go while applying DefaultGCAuthMaxTTL and
+// any positive opts.AuthMaxTTL as protective retention floors. Any unreadable or invalid
+// policy configuration surfaces err so callers fail safe by retaining auth candidates.
+func resolveGCAuthTTLPolicy(sessionsDir string, opts GCOptions) gcAuthTTLPolicy {
+	rawHookMode := strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MODE"))
+	strictEnv := strings.TrimSpace(os.Getenv("CROSSVERIFY_STRICT_COMMIT_GATE")) == "1"
+	if rawHookMode != "" && !strings.EqualFold(rawHookMode, config.GitPolicyModeStrict) && strictEnv {
+		return gcAuthTTLPolicy{err: errors.New("conflicting CROSSVERIFY_HOOK_MODE and CROSSVERIFY_STRICT_COMMIT_GATE=1")}
+	}
+	envMode, err := config.ValidateGitPolicyMode(rawHookMode)
+	if err != nil {
+		return gcAuthTTLPolicy{err: fmt.Errorf("invalid CROSSVERIFY_HOOK_MODE: %w", err)}
+	}
+	if envMode == "" && strictEnv {
+		envMode = config.GitPolicyModeStrict
+	}
+
+	cfgPath, err := resolveGCPolicyConfigPath(sessionsDir, opts.PolicyConfigPath)
+	if err != nil {
+		return gcAuthTTLPolicy{err: err}
+	}
+
+	var cfg *config.Config
+	if cfgPath != "" {
+		if serr := lstatNoSymlink(cfgPath, "policy config"); serr != nil && !errors.Is(serr, os.ErrNotExist) {
+			return gcAuthTTLPolicy{err: serr}
+		}
+		rawCfg, loadErr := config.LoadRaw(cfgPath)
+		if loadErr != nil {
+			if !errors.Is(loadErr, os.ErrNotExist) {
+				return gcAuthTTLPolicy{err: fmt.Errorf("load operator config %q: %w", cfgPath, loadErr)}
+			}
+		} else {
+			resolvedCfg, _, resErr := rawCfg.Resolve()
+			if resErr != nil {
+				return gcAuthTTLPolicy{err: fmt.Errorf("invalid operator config %q: %w", cfgPath, resErr)}
+			}
+			cfg = resolvedCfg
+		}
+	}
+
+	mode := config.GitPolicyModeLegacy
+	if cfg != nil && cfg.GitPolicy.Mode != "" {
+		mode = cfg.GitPolicy.Mode
+	}
+	if envMode != "" {
+		mode = envMode
+	}
+
+	var passTTL, humanTTL time.Duration
+	if s := strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES")); s != "" {
+		n, convErr := strconv.Atoi(s)
+		if convErr != nil || n <= 0 {
+			return gcAuthTTLPolicy{err: fmt.Errorf("invalid CROSSVERIFY_HOOK_MAX_AGE_MINUTES %q", s)}
+		}
+		d := time.Duration(n) * time.Minute
+		passTTL = d
+		humanTTL = d
+	}
+	if passTTL == 0 {
+		passMins := config.DefaultLegacyPassTTLMinutes
+		if mode == config.GitPolicyModeProtected {
+			passMins = config.DefaultProtectedPassTTLMinutes
+		}
+		if cfg != nil && cfg.GitPolicy.PassTTLMinutes > 0 {
+			passMins = cfg.GitPolicy.PassTTLMinutes
+		}
+		humanMins := config.DefaultHumanApprovalTTLMinutes
+		if cfg != nil && cfg.GitPolicy.HumanApprovalTTLMinutes > 0 {
+			humanMins = cfg.GitPolicy.HumanApprovalTTLMinutes
+		}
+		passTTL = time.Duration(passMins) * time.Minute
+		humanTTL = time.Duration(humanMins) * time.Minute
+	}
+
+	if passTTL < DefaultGCAuthMaxTTL {
+		passTTL = DefaultGCAuthMaxTTL
+	}
+	if humanTTL < DefaultGCAuthMaxTTL {
+		humanTTL = DefaultGCAuthMaxTTL
+	}
+	if opts.AuthMaxTTL > passTTL {
+		passTTL = opts.AuthMaxTTL
+	}
+	if opts.AuthMaxTTL > humanTTL {
+		humanTTL = opts.AuthMaxTTL
+	}
+	return gcAuthTTLPolicy{
+		passTTL:  passTTL,
+		humanTTL: humanTTL,
+	}
+}
+
+func hasEligibleUnexpiredPassBindingWithTTL(cand PassAuthCandidate, now time.Time, pol gcAuthTTLPolicy) (pinned bool, unverifiedPolicy bool) {
+	if !isEligiblePassBindingCandidate(cand) {
+		return false, false
+	}
+	if pol.err != nil {
+		return true, true
+	}
+	return now.Sub(cand.PassBinding.BoundAt) <= pol.passTTL, false
+}
+
+func hasEligibleUnexpiredHumanApprovalWithTTL(cand PassAuthCandidate, now time.Time, pol gcAuthTTLPolicy) (pinned bool, unverifiedPolicy bool) {
+	if !isEligibleHumanApprovalCandidate(cand) {
+		return false, false
+	}
+	if pol.err != nil {
+		return true, true
+	}
+	return now.Sub(cand.HumanApproval.Binding.BoundAt) <= pol.humanTTL, false
 }
 
 func sessionAgeTimestamp(sess *persistence.Session, sessionFilePath string) time.Time {
@@ -1271,6 +1477,8 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 	}
 
 	// Root 1 & Root 2 checks across live sessions and collab sidecars.
+	authTTLPolicy := resolveGCAuthTTLPolicy(sessionsDir, opts)
+	warnedAuthPolicy := false
 	for _, auditID := range liveAuditIDs {
 		info, ok := liveSessions[auditID]
 		if !ok {
@@ -1281,11 +1489,27 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 			pinAudit(auditID, "root1:session_status_"+string(sess.Status))
 		}
 		cand := projectAuthCandidateFromSession(sess)
-		if hasEligibleUnexpiredPassBinding(cand, now) {
-			pinAudit(auditID, "root2:unexpired_pass_binding")
+		if passPin, unverified := hasEligibleUnexpiredPassBindingWithTTL(cand, now, authTTLPolicy); passPin {
+			if unverified {
+				pinAudit(auditID, "root2:unverified_auth_policy")
+				if !warnedAuthPolicy {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("retaining auth candidates due to unreadable/invalid policy: %v", authTTLPolicy.err))
+					warnedAuthPolicy = true
+				}
+			} else {
+				pinAudit(auditID, "root2:unexpired_pass_binding")
+			}
 		}
-		if hasEligibleUnexpiredHumanApproval(cand, now) {
-			pinAudit(auditID, "root2:unexpired_human_approval")
+		if humanPin, unverified := hasEligibleUnexpiredHumanApprovalWithTTL(cand, now, authTTLPolicy); humanPin {
+			if unverified {
+				pinAudit(auditID, "root2:unverified_auth_policy")
+				if !warnedAuthPolicy {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("retaining auth candidates due to unreadable/invalid policy: %v", authTTLPolicy.err))
+					warnedAuthPolicy = true
+				}
+			} else {
+				pinAudit(auditID, "root2:unexpired_human_approval")
+			}
 		}
 	}
 	for auditID, cs := range liveCollabs {
@@ -1452,7 +1676,11 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 				return errSessionBecamePinned
 			}
 			cand := projectAuthCandidateFromSession(freshSess)
-			if hasEligibleUnexpiredPassBinding(cand, now) || hasEligibleUnexpiredHumanApproval(cand, now) {
+			freshAuthTTL := resolveGCAuthTTLPolicy(sessionsDir, opts)
+			if passPin, _ := hasEligibleUnexpiredPassBindingWithTTL(cand, now, freshAuthTTL); passPin {
+				return errSessionBecamePinned
+			}
+			if humanPin, _ := hasEligibleUnexpiredHumanApprovalWithTTL(cand, now, freshAuthTTL); humanPin {
 				return errSessionBecamePinned
 			}
 			if hasCollab {

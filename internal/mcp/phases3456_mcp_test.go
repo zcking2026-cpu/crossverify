@@ -140,6 +140,7 @@ func makePhases3456MCPService(
 		if err != nil {
 			t.Fatalf("NormalizeWorkspacePath(%s): %v", ws, err)
 		}
+		cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
 		cfg.Projects = map[string]config.ProjectConfig{
 			normWS: {VerifyCommands: verifyCmds},
 		}
@@ -307,6 +308,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 		"task_check": {
 			Cmd:            []string{exePath, "-test.run=^TestMCPPhases3456HelperTaskMatCmd$"},
 			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
 		},
 	}, eng)
 	h := startRawMCPHarness(t, NewServer(svc, "2.0.0-10x"))

@@ -223,6 +223,23 @@ func runMCP(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int 
 	for _, w := range warnings {
 		writeRedactedErrf(stderr, "crossverify config warning: %s\n", w)
 	}
+	report, err := svc.RecoverOnStartup()
+	if err != nil {
+		writeRedactedErrf(stderr, "crossverify mcp startup recovery error: %v\n", err)
+		return 1
+	}
+	if report != nil && (len(report.QuarantinedLeases) > 0 || len(report.ReleasedDeadLeases) > 0 || len(report.UpdatedTasks) > 0) {
+		writeRedactedErrf(stderr, "crossverify mcp startup recovery: quarantined_leases=%d released_dead_leases=%d updated_tasks=%d\n",
+			len(report.QuarantinedLeases), len(report.ReleasedDeadLeases), len(report.UpdatedTasks))
+		for _, lease := range report.QuarantinedLeases {
+			writeRedactedErrf(stderr, "crossverify mcp startup recovery warning: workspace %s quarantined (audit=%s task=%s attempt=%s reason=%s)\n",
+				fallbackDash(singleLineRedacted(lease.CanonicalWorkspace)),
+				fallbackDash(singleLineRedacted(lease.AuditID)),
+				fallbackDash(singleLineRedacted(lease.TaskID)),
+				fallbackDash(singleLineRedacted(lease.AttemptID)),
+				fallbackDash(singleLineRedacted(lease.QuarantinedReason)))
+		}
+	}
 	srv := mcp.NewServer(svc, Version)
 	if err := srv.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
 		writeRedactedErrf(stderr, "crossverify mcp error: %v\n", err)
@@ -2089,7 +2106,7 @@ func runTasks(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		case "confirm":
 			return runTasksConfirm(ctx, args[1:], stdin, stdout, stderr)
 		case "rollback":
-			return runTasksRollback(ctx, args[1:], stdout, stderr)
+			return runTasksRollback(ctx, args[1:], stdin, stdout, stderr)
 		case "list":
 			args = args[1:]
 		}

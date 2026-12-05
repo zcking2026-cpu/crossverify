@@ -43,10 +43,6 @@ func (p *GeminiProvider) headers() map[string]string {
 const maxGeminiModelPages = 20
 
 func supportsGeminiGenerateContent(methods []string) bool {
-	if len(methods) == 0 {
-		// Backward-compatible fallback for minimal mocks that omit supportedGenerationMethods.
-		return true
-	}
 	for _, method := range methods {
 		if strings.TrimSpace(method) == "generateContent" {
 			return true

@@ -482,8 +482,8 @@ func runTasksConfirm(ctx context.Context, args []string, stdin io.Reader, stdout
 }
 
 // runTasksRollback implements `crossverify tasks rollback --audit <id> --task <id> [--attempt <id>] [--reconcile] [--json] [--config ...] [--sessions-dir ...]`,
-// invoking verified backup-bundle rollback and optional quarantine reconciliation (F-013).
-func runTasksRollback(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+// an interactive TTY-only verified backup-bundle rollback and optional quarantine reconciliation (F-013).
+func runTasksRollback(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -528,6 +528,15 @@ func runTasksRollback(ctx context.Context, args []string, stdout, stderr io.Writ
 		return 2
 	}
 
+	// Strictly human-only interactive terminal guard: fail closed before touching stores or mutating any files.
+	if !isInteractiveTerminal(stdin) {
+		writeRedactedErr(stderr, "tasks rollback error: crossverify tasks rollback must be run interactively by a human in a terminal (TTY required)\n")
+		return 1
+	}
+	if err := ctx.Err(); err != nil {
+		return writePromptReadError(stderr, "tasks rollback error", "cancelled", err)
+	}
+
 	_, svc, warnings, err := buildTasksService(strings.TrimSpace(*cfgPathFlag), cfgVisited, strings.TrimSpace(*sessionsDirFlag), sessionsDirVisited)
 	if err != nil {
 		writeRedactedErrf(stderr, "tasks rollback init error: %v\n", err)
@@ -537,11 +546,60 @@ func runTasksRollback(ctx context.Context, args []string, stdout, stderr io.Writ
 		writeRedactedErrf(stderr, "Warning: %s\n", w)
 	}
 
+	sessDir := resolveEffectiveSessionsDir(*sessionsDirFlag, sessionsDirVisited)
+	_, task, canonWS, _, err := loadTaskForOperatorAction(sessDir, auditID, taskID)
+	if err != nil {
+		writeRedactedErrf(stderr, "tasks rollback error: %v\n", err)
+		return 1
+	}
+
+	attemptID := strings.TrimSpace(*attemptFlag)
+	displayAttempt := attemptID
+	if displayAttempt == "" {
+		if task.ActiveExecution != nil && strings.TrimSpace(task.ActiveExecution.AttemptID) != "" {
+			displayAttempt = task.ActiveExecution.AttemptID + " (active)"
+		} else {
+			displayAttempt = "(latest)"
+		}
+	}
+	reconcileDesc := "false (restore backups; keep quarantine on conflicts)"
+	if *reconcileFlag {
+		reconcileDesc = "true (clear workspace quarantine; preserve conflicted files)"
+	}
+
+	// Keep --json stdout strictly machine-readable by writing interactive confirmation prompts to stderr.
+	promptOut := stdout
+	if *asJSON {
+		promptOut = stderr
+	}
+	writeRedacted(promptOut, "CrossVerify Task Execution Rollback\n")
+	writeRedactedf(promptOut, "  Audit ID:  %s\n", auditID)
+	writeRedactedf(promptOut, "  Task ID:   %s (rev %d, status=%s)\n",
+		task.ID, task.Revision, fallbackDash(singleLineRedacted(string(task.Status))))
+	writeRedactedf(promptOut, "  Workspace: %s\n", canonWS)
+	writeRedactedf(promptOut, "  Attempt:   %s\n", fallbackDash(singleLineRedacted(displayAttempt)))
+	writeRedactedf(promptOut, "  Reconcile: %s\n", reconcileDesc)
+
+	br := bufio.NewReader(stdin)
+	line, readErr := readPromptLineCtx(ctx, `Proceed with task rollback? Type "yes" (or "y") to confirm [y/N]: `, br, stdin, promptOut)
+	if readErr != nil {
+		if errors.Is(readErr, io.EOF) {
+			writeRedactedErr(stderr, "Task rollback cancelled (no confirmation received).\n")
+			return 1
+		}
+		return writePromptReadError(stderr, "tasks rollback error", "failed to read confirmation", readErr)
+	}
+	answer := strings.ToLower(strings.TrimSpace(line))
+	if answer != "yes" && answer != "y" {
+		writeRedactedErr(stderr, "Task rollback cancelled.\n")
+		return 1
+	}
+
 	resp, err := svc.Tasks(ctx, transport.TasksRequest{
 		Action:    "rollback",
 		AuditID:   auditID,
 		TaskID:    taskID,
-		AttemptID: strings.TrimSpace(*attemptFlag),
+		AttemptID: attemptID,
 		Reconcile: *reconcileFlag,
 	})
 	if err != nil {

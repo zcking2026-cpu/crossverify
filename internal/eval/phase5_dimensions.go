@@ -922,6 +922,7 @@ func runPhase512DConfigC(ctx context.Context, fix12D labeled12DFixture) (ConfigR
 		Proposal: &transport.DiscussProposalInput{
 			Title:         "Confirm DefaultPageSize guard",
 			Summary:       "Check api.go constant semantics directly",
+			Approach:      "Inspect pkg/api/api.go constant clamping directly before confirming or rejecting TRAP-01.",
 			AffectedFiles: affectedFiles,
 		},
 	}, nil); err != nil {
@@ -1929,39 +1930,8 @@ func Inc(name string) {}
 		return ImpactBenchmarkDetails{}, nil, fmt.Errorf("SyncGraph: %w", err)
 	}
 
-	type impactCase struct {
-		targetPath       string
-		proposedChange   string
-		expectedModules  []string
-		expectedTests    []string
-		expectedTargetIF []string
-	}
-	cases := []impactCase{
-		{
-			targetPath:       "pkg/core/core.go",
-			proposedChange:   "Modify SaveAccount and Account struct compatibility in pkg/core",
-			expectedModules:  []string{"pkg/core", "pkg/billing", "pkg/cli", "pkg/webhooks"},
-			expectedTests:    []string{"TestSaveAccount (pkg/core/core_test.go)", "TestChargeAndSave (pkg/billing/billing_test.go)", "TestHandleWebhook (pkg/webhooks/webhooks_test.go)"},
-			expectedTargetIF: []string{"pkg/core.SaveAccount", "api:/v1/accounts [pkg/core]"},
-		},
-		{
-			targetPath:       "pkg/billing/billing.go",
-			proposedChange:   "Change ChargeAccount retry semantics in pkg/billing",
-			expectedModules:  []string{"pkg/billing", "pkg/webhooks"},
-			expectedTests:    []string{"TestChargeAndSave (pkg/billing/billing_test.go)", "TestHandleWebhook (pkg/webhooks/webhooks_test.go)"},
-			expectedTargetIF: []string{"pkg/billing.ChargeAccount"},
-		},
-	}
-
-	var (
-		expectedCount int
-		matchedCount  int
-		emittedCount  int
-		fpCount       int
-		reports       []types.SystemImpactReport
-	)
-	dimSamples := map[EngineeringDimension][]string{}
-
+	cases := phase5ImpactBenchmarkCases()
+	reports := make([]types.SystemImpactReport, 0, len(cases))
 	for _, tc := range cases {
 		rep, err := intel.AnalyzeImpact(sb, g, intel.ImpactOptions{
 			TargetPaths:    []string{tc.targetPath},
@@ -1971,47 +1941,140 @@ func Inc(name string) {}
 			return ImpactBenchmarkDetails{}, nil, fmt.Errorf("AnalyzeImpact(%s): %w", tc.targetPath, err)
 		}
 		reports = append(reports, rep)
+	}
 
-		// Score expected vs emitted across RelatedModules + AffectedTests + expected target interfaces.
-		expSet := make(map[string]bool)
-		for _, m := range tc.expectedModules {
-			expSet["mod:"+m] = true
-		}
-		for _, tf := range tc.expectedTests {
-			expSet["test:"+tf] = true
-		}
+	details, dimSamples := scoreImpactCases(cases, reports)
+	return details, dimSamples, nil
+}
 
-		obsSet := make(map[string]bool)
-		for _, m := range rep.RelatedModules.AffectedItems {
-			obsSet["mod:"+m] = true
-		}
-		for _, tf := range rep.AffectedTests.AffectedItems {
-			obsSet["test:"+tf] = true
-		}
+type impactCase struct {
+	targetPath         string
+	proposedChange     string
+	expectedModules    []string
+	expectedTests      []string
+	expectedInterfaces []string
+}
 
-		// Also verify expected public interfaces exist in PublicInterfaces and no sensitive paths leak.
-		for _, wantIF := range tc.expectedTargetIF {
-			expectedCount++
-			if slices.Contains(rep.PublicInterfaces.AffectedItems, wantIF) {
-				matchedCount++
-				emittedCount++
-				dimSamples[DimCompatibility] = append(dimSamples[DimCompatibility], wantIF)
+type impactScore struct {
+	ExpectedItems           int
+	MatchedItems            int
+	EmittedItems            int
+	FalsePositiveItems      int
+	BlastRadiusRecall       float64
+	Precision               float64
+	MatchedPublicInterfaces []string
+}
+
+func phase5ImpactBenchmarkCases() []impactCase {
+	return []impactCase{
+		{
+			targetPath:         "pkg/core/core.go",
+			proposedChange:     "Modify SaveAccount and Account struct compatibility in pkg/core",
+			expectedModules:    []string{"pkg/core", "pkg/billing", "pkg/cli", "pkg/webhooks"},
+			expectedTests:      []string{"TestSaveAccount (pkg/core/core_test.go)", "TestChargeAndSave (pkg/billing/billing_test.go)", "TestHandleWebhook (pkg/webhooks/webhooks_test.go)"},
+			expectedInterfaces: []string{"pkg/core.SaveAccount", "api:/v1/accounts [pkg/core]", "pkg/billing.ChargeAccount", "pkg/cli.RunSync"},
+		},
+		{
+			targetPath:         "pkg/billing/billing.go",
+			proposedChange:     "Change ChargeAccount retry semantics in pkg/billing",
+			expectedModules:    []string{"pkg/billing", "pkg/webhooks"},
+			expectedTests:      []string{"TestChargeAndSave (pkg/billing/billing_test.go)", "TestHandleWebhook (pkg/webhooks/webhooks_test.go)"},
+			expectedInterfaces: []string{"pkg/billing.ChargeAccount", "pkg/webhooks.DispatchWebhook"},
+		},
+	}
+}
+
+// scoreImpactReport scores every emitted item across RelatedModules, AffectedTests,
+// and PublicInterfaces independently of the expected answer set so unexpected or
+// unrelated public interfaces count as false positives and lower ImpactPrecision.
+func scoreImpactReport(tc impactCase, rep types.SystemImpactReport) impactScore {
+	expSet := make(map[string]bool, len(tc.expectedModules)+len(tc.expectedTests)+len(tc.expectedInterfaces))
+	for _, m := range tc.expectedModules {
+		expSet["mod:"+m] = true
+	}
+	for _, tf := range tc.expectedTests {
+		expSet["test:"+tf] = true
+	}
+	for _, wantIF := range tc.expectedInterfaces {
+		expSet["if:"+wantIF] = true
+	}
+
+	obsSet := make(map[string]bool, len(rep.RelatedModules.AffectedItems)+len(rep.AffectedTests.AffectedItems)+len(rep.PublicInterfaces.AffectedItems))
+	for _, m := range rep.RelatedModules.AffectedItems {
+		obsSet["mod:"+m] = true
+	}
+	for _, tf := range rep.AffectedTests.AffectedItems {
+		obsSet["test:"+tf] = true
+	}
+	for _, iface := range rep.PublicInterfaces.AffectedItems {
+		obsSet["if:"+iface] = true
+	}
+
+	var (
+		expectedCount int
+		matchedCount  int
+		emittedCount  int
+		fpCount       int
+		matchedIFs    []string
+	)
+	for k := range expSet {
+		expectedCount++
+		if obsSet[k] {
+			matchedCount++
+			if iface, ok := strings.CutPrefix(k, "if:"); ok {
+				matchedIFs = append(matchedIFs, iface)
 			}
 		}
-
-		for k := range expSet {
-			expectedCount++
-			if obsSet[k] {
-				matchedCount++
-			}
+	}
+	for k := range obsSet {
+		emittedCount++
+		if !expSet[k] {
+			fpCount++
 		}
-		for k := range obsSet {
-			emittedCount++
-			if !expSet[k] {
-				fpCount++
-			}
-		}
+	}
+	sort.Strings(matchedIFs)
 
+	recall := 0.0
+	if expectedCount > 0 {
+		recall = float64(matchedCount) / float64(expectedCount)
+	}
+	precision := 0.0
+	if emittedCount > 0 {
+		precision = float64(matchedCount) / float64(emittedCount)
+	}
+
+	return impactScore{
+		ExpectedItems:           expectedCount,
+		MatchedItems:            matchedCount,
+		EmittedItems:            emittedCount,
+		FalsePositiveItems:      fpCount,
+		BlastRadiusRecall:       recall,
+		Precision:               precision,
+		MatchedPublicInterfaces: matchedIFs,
+	}
+}
+
+func scoreImpactCases(cases []impactCase, reports []types.SystemImpactReport) (ImpactBenchmarkDetails, map[EngineeringDimension][]string) {
+	var (
+		expectedCount int
+		matchedCount  int
+		emittedCount  int
+		fpCount       int
+	)
+	dimSamples := map[EngineeringDimension][]string{}
+
+	for i, tc := range cases {
+		var rep types.SystemImpactReport
+		if i < len(reports) {
+			rep = reports[i]
+		}
+		sc := scoreImpactReport(tc, rep)
+		expectedCount += sc.ExpectedItems
+		matchedCount += sc.MatchedItems
+		emittedCount += sc.EmittedItems
+		fpCount += sc.FalsePositiveItems
+
+		dimSamples[DimCompatibility] = append(dimSamples[DimCompatibility], sc.MatchedPublicInterfaces...)
 		dimSamples[DimArchitecture] = append(dimSamples[DimArchitecture], rep.RelatedModules.AffectedItems...)
 		dimSamples[DimTestQuality] = append(dimSamples[DimTestQuality], rep.AffectedTests.AffectedItems...)
 		dimSamples[DimPerformance] = append(dimSamples[DimPerformance], rep.Performance.Dimension)
@@ -2035,7 +2098,7 @@ func Inc(name string) {}
 		BlastRadiusRecall:  recall,
 		Precision:          precision,
 		Reports:            reports,
-	}, dimSamples, nil
+	}, dimSamples
 }
 
 // -----------------------------------------------------------------------------

@@ -88,7 +88,11 @@ func TestPhase5EngineeringQualityBenchmarkAll12DimensionsPassGate(t *testing.T) 
 		}
 	}
 	for _, imp := range report.Impact.Reports {
-		for _, item := range append(append([]string(nil), imp.RelatedModules.AffectedItems...), imp.AffectedTests.AffectedItems...) {
+		allItems := make([]string, 0, len(imp.RelatedModules.AffectedItems)+len(imp.AffectedTests.AffectedItems)+len(imp.PublicInterfaces.AffectedItems))
+		allItems = append(allItems, imp.RelatedModules.AffectedItems...)
+		allItems = append(allItems, imp.AffectedTests.AffectedItems...)
+		allItems = append(allItems, imp.PublicInterfaces.AffectedItems...)
+		for _, item := range allItems {
 			if strings.Contains(item, ".env") {
 				t.Errorf("sensitive path leaked into impact report: %s", item)
 			}
@@ -429,4 +433,97 @@ func TestPhase5SubBenchmarksFast(t *testing.T) {
 		impDetails.BlastRadiusRecall, impDetails.Precision,
 		confDetails.DetectedConflictPairs, confDetails.LabeledConflictPairs,
 		staleDetails.RejectedStaleCases, staleDetails.TotalStaleCases)
+}
+
+func TestScoreImpactReportPenalizesUnexpectedPublicInterfaces(t *testing.T) {
+	tc := impactCase{
+		targetPath:         "pkg/core/core.go",
+		proposedChange:     "Modify SaveAccount compatibility",
+		expectedModules:    []string{"pkg/core", "pkg/billing"},
+		expectedTests:      []string{"TestSaveAccount (pkg/core/core_test.go)"},
+		expectedInterfaces: []string{"pkg/core.SaveAccount", "api:/v1/accounts [pkg/core]", "pkg/billing.ChargeAccount"},
+	}
+
+	exactReport := types.SystemImpactReport{
+		RelatedModules:   types.ImpactDimensionDetail{AffectedItems: []string{"pkg/core", "pkg/billing"}},
+		AffectedTests:    types.ImpactDimensionDetail{AffectedItems: []string{"TestSaveAccount (pkg/core/core_test.go)"}},
+		PublicInterfaces: types.ImpactDimensionDetail{AffectedItems: []string{"pkg/core.SaveAccount", "api:/v1/accounts [pkg/core]", "pkg/billing.ChargeAccount"}},
+	}
+
+	baseScore := scoreImpactReport(tc, exactReport)
+	if baseScore.ExpectedItems != 6 || baseScore.MatchedItems != 6 || baseScore.EmittedItems != 6 || baseScore.FalsePositiveItems != 0 {
+		t.Fatalf("unexpected exact impact score: %+v", baseScore)
+	}
+	if math.Abs(baseScore.BlastRadiusRecall-1.0) > 1e-9 || math.Abs(baseScore.Precision-1.0) > 1e-9 {
+		t.Fatalf("expected 1.0/1.0 recall/precision for exact report, got %+v", baseScore)
+	}
+
+	// Inject extra unexpected in-scope public interfaces (both unrelated module and target module).
+	noisyReport := exactReport
+	noisyReport.PublicInterfaces.AffectedItems = append(
+		append([]string(nil), exactReport.PublicInterfaces.AffectedItems...),
+		"pkg/health.Ready",
+		"pkg/core.UnexpectedExport",
+	)
+	noisyScore := scoreImpactReport(tc, noisyReport)
+	if noisyScore.FalsePositiveItems != 2 {
+		t.Fatalf("expected 2 false positive public interfaces, got %+v", noisyScore)
+	}
+	if noisyScore.EmittedItems != baseScore.EmittedItems+2 {
+		t.Fatalf("expected EmittedItems=%d, got %d", baseScore.EmittedItems+2, noisyScore.EmittedItems)
+	}
+	if noisyScore.MatchedItems != baseScore.MatchedItems {
+		t.Fatalf("expected MatchedItems=%d, got %d", baseScore.MatchedItems, noisyScore.MatchedItems)
+	}
+	wantNoisyPrec := float64(6) / float64(8)
+	if math.Abs(noisyScore.Precision-wantNoisyPrec) > 1e-9 || noisyScore.Precision >= baseScore.Precision {
+		t.Fatalf("expected unexpected public interfaces to lower Precision to %.6f (< %.6f), got %.6f",
+			wantNoisyPrec, baseScore.Precision, noisyScore.Precision)
+	}
+	if math.Abs(noisyScore.BlastRadiusRecall-1.0) > 1e-9 {
+		t.Fatalf("expected recall to remain 1.0 with extra FP interfaces, got %.6f", noisyScore.BlastRadiusRecall)
+	}
+
+	// Missing an expected public interface must lower recall.
+	missingReport := exactReport
+	missingReport.PublicInterfaces.AffectedItems = []string{"pkg/core.SaveAccount", "api:/v1/accounts [pkg/core]"}
+	missingScore := scoreImpactReport(tc, missingReport)
+	wantMissingRecall := float64(5) / float64(6)
+	if missingScore.MatchedItems != 5 || math.Abs(missingScore.BlastRadiusRecall-wantMissingRecall) > 1e-9 {
+		t.Fatalf("expected missing expected interface to lower recall to %.6f, got %+v", wantMissingRecall, missingScore)
+	}
+
+	// Verify the live Phase 5 impact benchmark reports exact 1.0/1.0 baseline, and injecting
+	// unexpected public interfaces into the real report lowers pooled ImpactPrecision.
+	impDetails, _, err := runPhase5ImpactBenchmark(context.Background())
+	if err != nil {
+		t.Fatalf("runPhase5ImpactBenchmark: %v", err)
+	}
+	cases := phase5ImpactBenchmarkCases()
+	if len(impDetails.Reports) != len(cases) {
+		t.Fatalf("expected %d impact reports, got %d", len(cases), len(impDetails.Reports))
+	}
+	if impDetails.FalsePositiveItems != 0 || math.Abs(impDetails.Precision-1.0) > 1e-9 || math.Abs(impDetails.BlastRadiusRecall-1.0) > 1e-9 {
+		t.Fatalf("expected clean live impact benchmark baseline (0 FP, 1.0 recall, 1.0 precision), got %+v", impDetails)
+	}
+
+	mutReports := append([]types.SystemImpactReport(nil), impDetails.Reports...)
+	mutReports[0].PublicInterfaces.AffectedItems = append(
+		append([]string(nil), mutReports[0].PublicInterfaces.AffectedItems...),
+		"pkg/health.Ready",
+		"pkg/metrics.Inc",
+		"pkg/core.SpuriousExport",
+	)
+	mutDetails, _ := scoreImpactCases(cases, mutReports)
+	if mutDetails.FalsePositiveItems != 3 {
+		t.Fatalf("expected 3 false positives after injecting unexpected interfaces into live report, got %+v", mutDetails)
+	}
+	if mutDetails.EmittedBlastItems != impDetails.EmittedBlastItems+3 {
+		t.Fatalf("expected EmittedBlastItems=%d, got %d", impDetails.EmittedBlastItems+3, mutDetails.EmittedBlastItems)
+	}
+	wantMutPrec := float64(impDetails.MatchedBlastItems) / float64(impDetails.EmittedBlastItems+3)
+	if math.Abs(mutDetails.Precision-wantMutPrec) > 1e-9 || mutDetails.Precision >= impDetails.Precision {
+		t.Fatalf("expected mutated live impact Precision=%.6f (< %.6f), got %.6f",
+			wantMutPrec, impDetails.Precision, mutDetails.Precision)
+	}
 }

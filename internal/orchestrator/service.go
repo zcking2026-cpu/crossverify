@@ -261,25 +261,42 @@ func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob
 	return s.GetStatus(ctx, auditID, 0, nil)
 }
 
-func (s *Service) attachCollabProjection(auditID string, sess *persistence.Session, resp *transport.AuditResponse, recoverInterrupted bool, allowArchiveFallback bool) error {
+func (s *Service) attachCollabProjection(
+	auditID string,
+	sess *persistence.Session,
+	resp *transport.AuditResponse,
+	preloadedCS *persistence.CollabState,
+	hasPreloaded bool,
+	loadedFromArchive bool,
+	recoverInterrupted bool,
+	allowArchiveFallback bool,
+) error {
 	if s.collabStore == nil || resp == nil || strings.TrimSpace(auditID) == "" {
 		return nil
 	}
-	cs, err := s.collabStore.Load(auditID)
-	loadedFromArchive := false
-	if errors.Is(err, os.ErrNotExist) && allowArchiveFallback {
-		cs, err = s.collabStore.LoadWithArchiveFallback(auditID)
-		if err == nil {
-			loadedFromArchive = true
+	var cs *persistence.CollabState
+	if hasPreloaded {
+		cs = preloadedCS
+	} else {
+		loaded, err := s.collabStore.Load(auditID)
+		if errors.Is(err, os.ErrNotExist) && allowArchiveFallback {
+			loaded, err = s.collabStore.LoadWithArchiveFallback(auditID)
+			if err == nil {
+				loadedFromArchive = true
+			}
 		}
-	}
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("load collaboration state %s: %w", auditID, err)
 		}
-		return fmt.Errorf("load collaboration state %s: %w", auditID, err)
+		cs = loaded
 	}
-	if cs != nil && cs.ActiveAttempt != nil && recoverInterrupted && !loadedFromArchive {
+	if cs == nil {
+		return nil
+	}
+	if cs.ActiveAttempt != nil && recoverInterrupted && !loadedFromArchive {
 		recovered, didRecover, rerr := s.collabStore.FinalizeInterruptedCollab(auditID, false)
 		if rerr != nil {
 			if !errors.Is(rerr, os.ErrNotExist) {
@@ -344,7 +361,44 @@ type StartupRecoveryReport struct {
 	UpdatedTasks       []string                        `json:"updated_tasks,omitempty"`
 }
 
-var errStartupRecoverNoOp = errors.New("startup recovery no-op")
+var (
+	errStartupRecoverNoOp         = errors.New("startup recovery no-op")
+	errStartupFinalizeStaleLease  = errors.New("startup recovery finalize stale lease")
+)
+
+func attemptCompletedPromotion(t *types.ImprovementTask, attemptID string) bool {
+	if t == nil {
+		return false
+	}
+	if t.Status != types.TaskImplemented && t.Status != types.TaskVerified {
+		return false
+	}
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return false
+	}
+	matchesCompleted := func(att *types.TaskExecutionAttempt) bool {
+		if att == nil || strings.TrimSpace(att.AttemptID) != attemptID {
+			return false
+		}
+		if att.Status != types.TaskExecPromoted {
+			return false
+		}
+		if att.PromotionIntent != nil && att.PromotionIntent.Status != types.PromotionIntentCommitted && att.PromotionIntent.Status != "" {
+			return false
+		}
+		return true
+	}
+	if matchesCompleted(t.ActiveExecution) {
+		return true
+	}
+	for i := range t.ExecutionHistory {
+		if matchesCompleted(&t.ExecutionHistory[i]) {
+			return true
+		}
+	}
+	return false
+}
 
 // RecoverOnStartup scans persisted workspace execution leases without creating missing
 // directories, quarantines any dead-PID PROMOTING leases, releases dead-PID non-promoting
@@ -374,17 +428,21 @@ func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
 		report.UpdatedTasks = append(report.UpdatedTasks, taskID)
 	}
 
+	remainingQuarantined := make([]types.WorkspaceExecutionLease, 0, len(quarantined))
 	for _, lease := range quarantined {
 		if lease.PromotionIntent == nil || lease.PromotionIntent.Status != types.PromotionIntentInterrupted {
+			remainingQuarantined = append(remainingQuarantined, lease)
 			continue
 		}
 		auditID := strings.TrimSpace(lease.AuditID)
 		taskID := strings.TrimSpace(lease.TaskID)
 		if auditID == "" || taskID == "" {
+			remainingQuarantined = append(remainingQuarantined, lease)
 			continue
 		}
 		if _, lerr := s.collabStore.LoadArtifactFree(auditID); lerr != nil {
 			if errors.Is(lerr, os.ErrNotExist) {
+				remainingQuarantined = append(remainingQuarantined, lease)
 				continue
 			}
 			return nil, fmt.Errorf("load collaboration state %s for quarantined lease recovery: %w", auditID, lerr)
@@ -395,6 +453,9 @@ func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
 				return errStartupRecoverNoOp
 			}
 			t := &st.Tasks[idx]
+			if attemptCompletedPromotion(t, lease.AttemptID) {
+				return errStartupFinalizeStaleLease
+			}
 			now := time.Now().UTC()
 			if t.ActiveExecution == nil {
 				if strings.TrimSpace(lease.AttemptID) == "" {
@@ -442,13 +503,28 @@ func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
 			return nil
 		})
 		if uerr != nil {
+			if errors.Is(uerr, errStartupFinalizeStaleLease) {
+				recTok, _, cerr := s.execLeaseStore.ClaimRecoveryLease(lease.WorkspaceHash, auditID, taskID, lease.AttemptID, os.Getpid())
+				if cerr != nil {
+					return nil, fmt.Errorf("claim stale promotion lease %s/%s: %w", taskID, lease.AttemptID, cerr)
+				}
+				if compErr := s.execLeaseStore.CompleteRecoveryLease(lease.WorkspaceHash, auditID, taskID, lease.AttemptID, recTok, true, ""); compErr != nil {
+					_ = s.execLeaseStore.CompleteRecoveryLease(lease.WorkspaceHash, auditID, taskID, lease.AttemptID, recTok, false, compErr.Error())
+					return nil, fmt.Errorf("finalize stale promotion lease %s/%s: %w", taskID, lease.AttemptID, compErr)
+				}
+				report.ReleasedDeadLeases = append(report.ReleasedDeadLeases, lease)
+				continue
+			}
+			remainingQuarantined = append(remainingQuarantined, lease)
 			if errors.Is(uerr, errStartupRecoverNoOp) {
 				continue
 			}
 			return nil, fmt.Errorf("update task %s in audit %s for quarantined lease recovery: %w", taskID, auditID, uerr)
 		}
+		remainingQuarantined = append(remainingQuarantined, lease)
 		recordUpdatedTask(taskID)
 	}
+	report.QuarantinedLeases = remainingQuarantined
 
 	for _, lease := range releasedDead {
 		auditID := strings.TrimSpace(lease.AuditID)
@@ -538,7 +614,7 @@ func (s *Service) Reverify(ctx context.Context, req transport.ReverifyRequest, o
 		return nil, err
 	}
 	if cancelledResp != nil {
-		if perr := s.attachCollabProjection(auditID, nil, cancelledResp, false, false); perr != nil {
+		if perr := s.attachCollabProjection(auditID, nil, cancelledResp, nil, false, false, false, false); perr != nil {
 			return nil, perr
 		}
 		return applyDetailMode(cancelledResp, detailMode), nil
@@ -564,17 +640,18 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 
 	job, running, failedSave, hasFailedSave := s.jobs.SnapshotState(auditID)
 
-	fromArchive := false
-	sess, err := s.store.Load(auditID)
-	if errors.Is(err, os.ErrNotExist) && !running {
-		archivedSess, aerr := s.store.LoadWithArchiveFallback(auditID)
-		if aerr == nil {
-			sess = archivedSess
-			err = nil
-			fromArchive = true
-		} else {
-			err = aerr
-		}
+	var (
+		sess         *persistence.Session
+		preloadedCS  *persistence.CollabState
+		hasPreloaded bool
+		fromArchive  bool
+		err          error
+	)
+	if running {
+		sess, err = s.store.Load(auditID)
+	} else {
+		sess, preloadedCS, fromArchive, err = s.store.LoadSessionAndCollabWithArchiveFallback(s.collabStore, auditID)
+		hasPreloaded = err == nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
@@ -600,7 +677,7 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 	} else {
 		resp.SessionPath = s.store.SessionPath(auditID)
 	}
-	if err := s.attachCollabProjection(auditID, sess, resp, !running && !fromArchive, fromArchive); err != nil {
+	if err := s.attachCollabProjection(auditID, sess, resp, preloadedCS, hasPreloaded, fromArchive, !running && !fromArchive, fromArchive); err != nil {
 		return nil, err
 	}
 	if running && job != nil {

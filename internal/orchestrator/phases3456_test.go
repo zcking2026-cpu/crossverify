@@ -760,14 +760,17 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 	t.Setenv("PHASE6_ORIG_WS", ws)
 
 	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
 	addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
 		"check_mat": {
 			Cmd:            []string{exePath, "-test.run=^TestPhase6HelperMatPass$"},
 			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
 		},
 		"fail_cmd": {
 			Cmd:            []string{exePath, "-test.run=^TestPhase6HelperMatFail$"},
 			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
 		},
 	})
 

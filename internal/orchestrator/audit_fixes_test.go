@@ -122,10 +122,12 @@ func TestAuditFixF001TaskCommitDriftClearsActiveAttemptAndRecovers(t *testing.T)
 	t.Setenv("AUDIT_FIX_DRIFT_MARKER", driftMarker)
 
 	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
 	addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
 		"mat_check": {
 			Cmd:            []string{exePath, "-test.run=^TestAuditFixHelperCommand$"},
 			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
 		},
 	})
 
@@ -555,6 +557,7 @@ func TestAuditFixF003MaterializedSnapshotRespectsProjectDenyGlobs(t *testing.T) 
 	t.Setenv("AUDIT_FIX_REQUIRE_REL_PATH", "extra.go")
 
 	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
 	normWS, err := config.NormalizeWorkspacePath(ws)
 	if err != nil {
 		t.Fatalf("NormalizeWorkspacePath: %v", err)
@@ -565,6 +568,7 @@ func TestAuditFixF003MaterializedSnapshotRespectsProjectDenyGlobs(t *testing.T) 
 			"check_no_secret": {
 				Cmd:            []string{exePath, "-test.run=^TestAuditFixHelperCommand$"},
 				TimeoutSeconds: 15,
+				ExecutionSafe:  true,
 			},
 		},
 	}
@@ -1442,10 +1446,12 @@ func TestAuditFixF008IdempotencyInFlightConflictAndBaselineIntent(t *testing.T) 
 		t.Setenv("AUDIT_FIX_BARRIER_RELEASE", releaseFile)
 
 		cfg := testConfig()
+		cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
 		addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
 			"barrier_cmd": {
 				Cmd:            []string{exePath, "-test.run=^TestAuditFixHelperCommand$"},
 				TimeoutSeconds: 15,
+				ExecutionSafe:  true,
 			},
 		})
 

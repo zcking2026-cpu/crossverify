@@ -355,7 +355,10 @@ func TestProviderAdaptersContractAllFiveProviders(t *testing.T) {
 			switch r.URL.Path {
 			case "/v1beta/models":
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"models": []any{map[string]any{"name": "models/gemini-2.5-pro"}},
+					"models": []any{map[string]any{
+						"name":                       "models/gemini-2.5-pro",
+						"supportedGenerationMethods": []string{"generateContent"},
+					}},
 				})
 			case "/v1beta/models/gemini-2.5-pro:generateContent":
 				sawPath = r.URL.Path
@@ -819,6 +822,41 @@ func TestGeminiDiscoverModelsPaginationFilteringAndFailClosedBillingBounds(t *te
 		}
 		if len(models) != maxGeminiModelPages {
 			t.Fatalf("expected %d models collected across %d pages, got %d", maxGeminiModelPages, maxGeminiModelPages, len(models))
+		}
+	})
+
+	t.Run("excludes_omitted_null_and_empty_supported_generation_methods", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1beta/models" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"models": [
+					{"name": "models/omitted-methods"},
+					{"name": "models/null-methods", "supportedGenerationMethods": null},
+					{"name": "models/empty-methods", "supportedGenerationMethods": []},
+					{"name": "models/embed-only", "supportedGenerationMethods": ["embedContent"]},
+					{"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+					{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["countTokens", "generateContent"]}
+				]
+			}`)
+		}))
+		defer srv.Close()
+
+		p := NewGeminiProvider("gemini", config.ProviderConfig{
+			Type:    config.ProviderTypeGoogleGemini,
+			BaseURL: srv.URL,
+			APIKey:  "gem-key",
+		})
+		models, err := p.DiscoverModels(context.Background())
+		if err != nil {
+			t.Fatalf("DiscoverModels failed: %v", err)
+		}
+		want := []string{"gemini-2.5-flash", "gemini-2.5-pro"}
+		if !slices.Equal(models, want) {
+			t.Fatalf("DiscoverModels() = %v, want %v (must exclude omitted, null, empty, and non-generateContent methods)", models, want)
 		}
 	})
 }

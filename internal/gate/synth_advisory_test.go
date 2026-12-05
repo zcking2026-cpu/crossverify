@@ -694,3 +694,341 @@ func TestSynthesizeAdvisorySingleModelAndDisjointNilAndZeroLiveFSDeterminism(t *
 		t.Fatalf("expected canonical workspace-relative location after FS delete, got %+v", before.AdvisoryLinks)
 	}
 }
+
+func TestSynthesizeAdvisoryMutuallyExclusiveConcreteValuesConflict(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+		"gemini": "google/gemini-2.5-pro",
+	}
+
+	// 1. Same stage/line/action with mutually exclusive concrete durations -> RelationConflict, never duplicate/refinement.
+	synDur := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Keep the retry timeout at 30 seconds",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Keep the retry timeout at 60 seconds",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synDur.AdvisoryLinks) != 1 || synDur.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+		t.Fatalf("mutually exclusive duration recommendations must emit RelationConflict, got %+v", synDur.AdvisoryLinks)
+	}
+	if !slices.Equal(synDur.AdvisoryLinks[0].FindingIDs, []string{"claude:F-001", "codex:C-001"}) {
+		t.Fatalf("unexpected conflict FindingIDs: %+v", synDur.AdvisoryLinks[0])
+	}
+
+	// 2. 3-model separation: matching 30s/30 seconds cluster together; 60s never enters duplicate/refinement cluster.
+	syn3 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Keep the retry timeout at 30 seconds",
+				}},
+			},
+			"gemini": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "G-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Retain retry timeout of 30s",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Keep the retry timeout at 60 seconds",
+				}},
+			},
+		},
+		[]string{"claude", "gemini", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	var dupCount, conflictCount int
+	for _, rel := range syn3.AdvisoryLinks {
+		switch rel.RelationKind {
+		case types.RelationDuplicate, types.RelationRefinement:
+			dupCount++
+			if slices.Contains(rel.FindingIDs, "codex:C-001") {
+				t.Fatalf("conflicting 60s finding must never enter duplicate/refinement cluster: %+v", rel)
+			}
+		case types.RelationConflict:
+			conflictCount++
+		}
+	}
+	if dupCount != 1 || conflictCount != 2 {
+		t.Fatalf("expected 1 duplicate cluster {claude,gemini} and 2 conflict links against codex, got %+v", syn3.AdvisoryLinks)
+	}
+
+	// 3. Boolean and quoted protocol values on same location/topic -> RelationConflict.
+	for _, tc := range []struct {
+		name string
+		sumA string
+		sumB string
+	}{
+		{name: "boolean_key_val", sumA: "Set enabled=true.", sumB: "Set enabled=false."},
+		{name: "quoted_tls", sumA: `Require "TLS 1.2" for outbound calls`, sumB: `Require "TLS 1.3" for outbound calls`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {
+						Verdict:  types.VerdictFail,
+						Findings: []types.Finding{{ID: "F-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/tls.go:18", Summary: tc.sumA}},
+					},
+					"codex": {
+						Verdict:  types.VerdictFail,
+						Findings: []types.Finding{{ID: "C-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/tls.go:18", Summary: tc.sumB}},
+					},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			if len(syn.AdvisoryLinks) != 1 || syn.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+				t.Fatalf("%s: expected 1 RelationConflict, got %+v", tc.name, syn.AdvisoryLinks)
+			}
+		})
+	}
+}
+
+func TestSynthesizeAdvisoryDifferingOrAmbiguousRecommendationsNeverClustered(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+	}
+
+	// 1. Differing key=value and quoted string recommendations must NEVER enter duplicate/refinement clusters.
+	for _, tc := range []struct {
+		name string
+		sumA string
+		sumB string
+	}{
+		{name: "max_retries_3_vs_5", sumA: "Set max_retries=3", sumB: "Set max_retries=5"},
+		{name: "strict_vs_relaxed", sumA: `Use "strict"`, sumB: `Use "relaxed"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {
+						Verdict:  types.VerdictFail,
+						Findings: []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/cfg.go:12", Summary: tc.sumA}},
+					},
+					"codex": {
+						Verdict:  types.VerdictFail,
+						Findings: []types.Finding{{ID: "C-1", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/cfg.go:12", Summary: tc.sumB}},
+					},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			for _, rel := range syn.AdvisoryLinks {
+				if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+					t.Fatalf("%s: differing parameter recommendations must never enter duplicate/refinement cluster: %+v", tc.name, rel)
+				}
+			}
+			if len(syn.AdvisoryLinks) != 1 || syn.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+				t.Fatalf("%s: expected RelationConflict, got %+v", tc.name, syn.AdvisoryLinks)
+			}
+		})
+	}
+
+	// 2. Ambiguous / unaligned overlapping-line findings without affirmative agreement must stay unlinked (nil).
+	for _, tc := range []struct {
+		name string
+		fA   types.Finding
+		fB   types.Finding
+	}{
+		{
+			name: "different_settings_same_line",
+			fA:   types.Finding{ID: "F-1", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/cfg.go:12", Summary: "Set retry timeout to 30 seconds"},
+			fB:   types.Finding{ID: "C-1", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/cfg.go:13", Summary: "Set max_retries=5"},
+		},
+		{
+			name: "concrete_vs_unspecified_non_defect",
+			fA:   types.Finding{ID: "F-1", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/cfg.go:12", Summary: "Keep retry timeout at 30 seconds"},
+			fB:   types.Finding{ID: "C-1", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/cfg.go:12", Summary: "Keep retry timeout"},
+		},
+		{
+			name: "unrelated_topics_within_5_lines",
+			fA:   types.Finding{ID: "F-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/handler.go:40", Summary: "Missing error check on Close"},
+			fB:   types.Finding{ID: "C-1", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/handler.go:43", Summary: "Integer overflow in size calculation"},
+		},
+		{
+			name: "empty_summaries_same_line",
+			fA:   types.Finding{ID: "F-1", Stage: 2, Severity: types.SeverityLow, Status: types.StatusOpen, Location: "internal/handler.go:40"},
+			fB:   types.Finding{ID: "C-1", Stage: 2, Severity: types.SeverityLow, Status: types.StatusOpen, Location: "internal/handler.go:40"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {Verdict: types.VerdictFail, Findings: []types.Finding{tc.fA}},
+					"codex":  {Verdict: types.VerdictFail, Findings: []types.Finding{tc.fB}},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			if syn.AdvisoryLinks != nil {
+				t.Fatalf("%s: ambiguous/unrelated overlapping findings must stay unlinked, got %+v", tc.name, syn.AdvisoryLinks)
+			}
+		})
+	}
+}
+
+func TestSynthesizeAdvisoryMatchingConcreteValuesDuplicateAndRefinement(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+	}
+
+	// 1. Genuine duplicate with normalized matching concrete values ("30 seconds" vs "30s").
+	synDup := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityMedium,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Keep retry timeout at 30 seconds",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityMedium,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Retain retry timeout of 30s",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synDup.AdvisoryLinks) != 1 || synDup.AdvisoryLinks[0].RelationKind != types.RelationDuplicate {
+		t.Fatalf("expected RelationDuplicate for matching concrete values (30 seconds vs 30s), got %+v", synDup.AdvisoryLinks)
+	}
+
+	// 2. Matching key=value across camelCase vs snake_case ("max_retries=3" vs "maxRetries=3").
+	synKeyDup := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityMedium,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:30",
+					Summary:  "Keep max_retries=3",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityMedium,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:30",
+					Summary:  "Keep maxRetries=3",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synKeyDup.AdvisoryLinks) != 1 || synKeyDup.AdvisoryLinks[0].RelationKind != types.RelationDuplicate {
+		t.Fatalf("expected RelationDuplicate for matching max_retries=3 vs maxRetries=3, got %+v", synKeyDup.AdvisoryLinks)
+	}
+
+	// 3. Genuine refinement with matching concrete value plus substantive CounterexampleOrImpact + MinimalFix.
+	synRef := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityMedium,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Keep retry timeout at 30 seconds",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:                     "C-001",
+					Stage:                  2,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "internal/retry.go:26",
+					Summary:                "Retain retry timeout of 30s",
+					CounterexampleOrImpact: "Shorter timeouts drop slow TLS handshakes under peak load",
+					MinimalFix:             "Configure retryTimeout = 30 * time.Second on http.Client",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synRef.AdvisoryLinks) != 1 || synRef.AdvisoryLinks[0].RelationKind != types.RelationRefinement {
+		t.Fatalf("expected RelationRefinement when matching value is enriched with impact/fix, got %+v", synRef.AdvisoryLinks)
+	}
+}

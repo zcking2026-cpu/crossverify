@@ -3,11 +3,16 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,10 +75,12 @@ func TestPhase5LegacyV1TaskVerificationNoFalseDriftAndDetectsRealMutation(t *tes
 	t.Setenv("GO_WANT_PHASE5_V1_COMMIT_DRIFT", "1")
 
 	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
 	addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
 		"mat_v1_check": {
 			Cmd:            []string{exePath, "-test.run=^TestPhase5HelperV1CommitDrift$"},
 			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
 		},
 	})
 
@@ -121,12 +128,13 @@ func TestPhase5LegacyV1TaskVerificationNoFalseDriftAndDetectsRealMutation(t *tes
 	if err != nil {
 		t.Fatalf("sandbox.New: %v", err)
 	}
-	v1BaselineSHA, err := sb.HashWorkspaceTree()
+	v1BaselineSHA, v1BaselineHashes, err := captureLegacyV1WorkspaceSnapshot(sb)
 	if err != nil {
-		t.Fatalf("HashWorkspaceTree(baseline): %v", err)
+		t.Fatalf("captureLegacyV1WorkspaceSnapshot(baseline): %v", err)
 	}
-	if v1BaselineSHA == "" || sandbox.IsV2WorkspaceFingerprint(v1BaselineSHA) {
-		t.Fatalf("expected non-v2 legacy v1 digest, got %q", v1BaselineSHA)
+	if v1BaselineSHA == "" || sandbox.IsV2WorkspaceFingerprint(v1BaselineSHA) ||
+		v1BaselineSHA != computeMapSnapshotSHA(v1BaselineHashes) || len(v1BaselineHashes) == 0 {
+		t.Fatalf("expected authentic non-v2 legacy v1 digest & hashes, got sha=%q hashes=%+v", v1BaselineSHA, v1BaselineHashes)
 	}
 
 	origAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
@@ -179,16 +187,17 @@ func TestPhase5LegacyV1TaskVerificationNoFalseDriftAndDetectsRealMutation(t *tes
 		t.Fatalf("Tasks(create 2): %v", err)
 	}
 
-	// Edit app.go to fixed_v2 and compute legacy v1 ImplementedSnapshotSHA.
+	// Edit app.go to fixed_v2 and compute legacy v1 ImplementedSnapshotSHA + raw ImplementedFileHashes.
 	if err := os.WriteFile(appPath, []byte("package app\nfunc Run() string { return \"fixed_v2\" }\n"), 0o600); err != nil {
 		t.Fatalf("write app.go v2: %v", err)
 	}
-	v1ImplSHA, err := sb.HashWorkspaceTree()
+	v1ImplSHA, v1ImplHashes, err := captureLegacyV1WorkspaceSnapshot(sb)
 	if err != nil {
-		t.Fatalf("HashWorkspaceTree(impl): %v", err)
+		t.Fatalf("captureLegacyV1WorkspaceSnapshot(impl): %v", err)
 	}
-	if v1ImplSHA == v1BaselineSHA || sandbox.IsV2WorkspaceFingerprint(v1ImplSHA) {
-		t.Fatalf("expected distinct legacy v1 impl digest, got %q", v1ImplSHA)
+	if v1ImplSHA == v1BaselineSHA || sandbox.IsV2WorkspaceFingerprint(v1ImplSHA) ||
+		v1ImplSHA != computeMapSnapshotSHA(v1ImplHashes) || len(v1ImplHashes) == 0 {
+		t.Fatalf("expected distinct authentic legacy v1 impl digest & hashes, got sha=%q hashes=%+v", v1ImplSHA, v1ImplHashes)
 	}
 
 	impl1, err := svc.Tasks(ctx, transport.TasksRequest{
@@ -213,14 +222,14 @@ func TestPhase5LegacyV1TaskVerificationNoFalseDriftAndDetectsRealMutation(t *tes
 		t.Fatalf("Tasks(update 2 DEFERRED): %v", err)
 	}
 
-	// Overwrite Task 1 digests to simulate pre-upgrade v1 stored snapshots (no "v2:" prefix, nil file hash maps).
+	// Overwrite Task 1 digests to simulate authentic pre-upgrade v1 stored snapshots (computeMapSnapshotSHA + raw file hash maps).
 	if _, uerr := collabStore.UpdateTx(origAudit.AuditID, func(st *persistence.CollabState) error {
 		for i := range st.Tasks {
 			if st.Tasks[i].ID == impl1.Task.ID {
 				st.Tasks[i].BaselineSnapshotSHA = v1BaselineSHA
-				st.Tasks[i].BaselineFileHashes = nil
+				st.Tasks[i].BaselineFileHashes = types.CloneStringMap(v1BaselineHashes)
 				st.Tasks[i].ImplementedSnapshotSHA = v1ImplSHA
-				st.Tasks[i].ImplementedFileHashes = nil
+				st.Tasks[i].ImplementedFileHashes = types.CloneStringMap(v1ImplHashes)
 				st.Tasks[i].VerificationProofs = []types.TaskVerificationProof{{
 					Kind:           "snapshot_delta",
 					SnapshotSHA:    v1ImplSHA,
@@ -325,9 +334,9 @@ func TestPhase5LegacyV1TaskVerificationNoFalseDriftAndDetectsRealMutation(t *tes
 		for i := range st.Tasks {
 			if st.Tasks[i].ID == impl2.Task.ID {
 				st.Tasks[i].BaselineSnapshotSHA = v1BaselineSHA
-				st.Tasks[i].BaselineFileHashes = nil
+				st.Tasks[i].BaselineFileHashes = types.CloneStringMap(v1BaselineHashes)
 				st.Tasks[i].ImplementedSnapshotSHA = v1ImplSHA
-				st.Tasks[i].ImplementedFileHashes = nil
+				st.Tasks[i].ImplementedFileHashes = types.CloneStringMap(v1ImplHashes)
 			}
 		}
 		return nil
@@ -829,4 +838,770 @@ func TestPhase5ArchiveFallbackReadsImmutableAndInvisibleToAuthCandidates(t *test
 	if _, lerr := collabStore.Load(origAudit.AuditID); !errors.Is(lerr, os.ErrNotExist) {
 		t.Fatalf("live collab file unexpectedly recreated for archived audit %s: err=%v", origAudit.AuditID, lerr)
 	}
+}
+
+func TestPhase5HelperOver5000FilesCheck(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE5_OVER5K_VERIFY") != "1" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getwd error: %v\n", err)
+		os.Exit(2)
+	}
+	if orig := os.Getenv("PHASE5_OVER5K_LIVE_WS"); orig != "" {
+		normOrig, _ := filepath.EvalSymlinks(orig)
+		normCWD, _ := filepath.EvalSymlinks(cwd)
+		if strings.EqualFold(normOrig, normCWD) {
+			fmt.Fprintf(os.Stderr, "expected materialized snapshot dir, got live workspace %s\n", cwd)
+			os.Exit(3)
+		}
+	}
+	raw, rerr := os.ReadFile(filepath.Join(cwd, "app.go"))
+	if rerr != nil || !strings.Contains(string(raw), "fixed_5k_v2") {
+		fmt.Fprintf(os.Stderr, "app.go mismatch: err=%v content=%q\n", rerr, string(raw))
+		os.Exit(4)
+	}
+	if _, serr := os.Stat(filepath.Join(cwd, "pkg_49", "f_099.txt")); serr != nil {
+		fmt.Fprintf(os.Stderr, "missing expected materialized 5k+ file pkg_49/f_099.txt: %v\n", serr)
+		os.Exit(5)
+	}
+	fmt.Fprintln(os.Stdout, "phase5 >5000 files materialized check ok")
+	os.Exit(0)
+}
+
+func TestPhase5TaskLifecycleAndCommandVerifyOver5000Files(t *testing.T) {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
+		t.Skip("git binary not found")
+	}
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	ws := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, cerr := cmd.CombinedOutput(); cerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, cerr, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	runGit("config", "core.autocrlf", "false")
+
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"bug_5k_v1\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	for d := 0; d < 50; d++ {
+		dirPath := filepath.Join(ws, fmt.Sprintf("pkg_%02d", d))
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dirPath, err)
+		}
+		for f := 0; f < 101; f++ {
+			filePath := filepath.Join(dirPath, fmt.Sprintf("f_%03d.txt", f))
+			if err := os.WriteFile(filePath, []byte(fmt.Sprintf("fixture-%02d-%03d\n", d, f)), 0o600); err != nil {
+				t.Fatalf("write %s: %v", filePath, err)
+			}
+		}
+	}
+	// Total = 5,051 eligible workspace files (> 5,000 legacy WalkDir cap!).
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "initial 5051 files")
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE5_OVER5K_VERIFY", "1")
+	t.Setenv("PHASE5_OVER5K_LIVE_WS", ws)
+
+	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+	addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
+		"check_5k": {
+			Cmd:            []string{exePath, "-test.run=^TestPhase5HelperOver5000FilesCheck$"},
+			TimeoutSeconds: 30,
+			ExecutionSafe:  true,
+		},
+	})
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			raw, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+			if strings.Contains(string(raw), "fixed_5k_v2") {
+				reqText := "F-001: Over-5000-file v2 task lifecycle and command verify"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Over-5000-file v2 task lifecycle and command verify", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Verified fixed_5k_v2 in >5000-file repo",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "bug_5k_v1 present",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix bug_5k_v1", Status: "MISSING", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:2",
+					Summary:  "Returns bug_5k_v1",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	orig, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Over-5000-file repo audit",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || orig.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", orig, err)
+	}
+	dec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    orig.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix app.go in >5000-file repository",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+
+	// 1. Workspace-wide task creation (no AffectedFiles) MUST capture v2 snapshot cleanly without 5,000-file cap!
+	created, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig.AuditID,
+		Title:            "Over-5000-file v2 task lifecycle and command verify",
+		DecisionID:       dec.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		VerificationMode: types.TaskVerifyServerCommandAndReview,
+		VerifyCommandIDs: []string{"check_5k"},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create) on >5000-file repo: %v", err)
+	}
+	if !sandbox.IsV2WorkspaceFingerprint(created.Task.BaselineSnapshotSHA) {
+		t.Fatalf("expected v2 BaselineSnapshotSHA, got %q", created.Task.BaselineSnapshotSHA)
+	}
+	if len(created.Task.BaselineFileHashes) <= 5000 {
+		t.Fatalf("expected >5000 tracked entries in BaselineFileHashes, got %d", len(created.Task.BaselineFileHashes))
+	}
+
+	// 2. Edit app.go, transition to IMPLEMENTED, check zero false drift, run passing re-review.
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_5k_v2\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go fixed_5k_v2: %v", err)
+	}
+	impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: created.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update IMPLEMENTED) on >5000-file repo: %v", err)
+	}
+	if !sandbox.IsV2WorkspaceFingerprint(impl.Task.ImplementedSnapshotSHA) || len(impl.Task.ImplementedFileHashes) <= 5000 {
+		t.Fatalf("expected v2 ImplementedSnapshotSHA & >5000 ImplementedFileHashes, got sha=%q len=%d",
+			impl.Task.ImplementedSnapshotSHA, len(impl.Task.ImplementedFileHashes))
+	}
+
+	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + created.Task.ID,
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rr.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+	}
+
+	// 3. Command-backed verify_tasks(verify) MUST materialize & verify all >5000 files and pass!
+	verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: impl.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	})
+	if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified {
+		t.Fatalf("Tasks(verify) on >5000-file repo failed: resp=%+v err=%v", verResp, err)
+	}
+
+	// 4. Unchanged workspace GetStatus -> CollabVerified, zero drift; real mutation -> drift detected!
+	stClean, err := svc.GetStatus(ctx, orig.AuditID, 0, nil)
+	if err != nil || stClean.OpenTasks != 0 || stClean.CollaborationState != types.CollabVerified {
+		t.Fatalf("expected CollabVerified on unchanged >5000-file workspace, got resp=%+v err=%v", stClean, err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg_49", "f_099.txt"), []byte("mutated-after-verify\n"), 0o600); err != nil {
+		t.Fatalf("mutate pkg_49/f_099.txt: %v", err)
+	}
+	stDrift, err := svc.GetStatus(ctx, orig.AuditID, 0, nil)
+	if err != nil || stDrift.OpenTasks != 1 || stDrift.CollaborationState != types.CollabReReviewPending {
+		t.Fatalf("expected drift transition on >5000-file repo mutation, got resp=%+v err=%v", stDrift, err)
+	}
+}
+
+func TestPhase5WorkspaceWideV2TaskDetectsMutationOfRecordedGitIgnoredFile(t *testing.T) {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
+		t.Skip("git binary not found")
+	}
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	collabStore := session.NewCollabStore(sessionsDir)
+
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{
+		".gitignore": "ignored_build/\n",
+		"app.go":     "package app\nfunc Run() string { return \"bug_v1\" }\n",
+	})
+	ignoredRel := "ignored_build/artifact.txt"
+	ignoredAbs := filepath.Join(ws, "ignored_build", "artifact.txt")
+	if err := os.MkdirAll(filepath.Dir(ignoredAbs), 0o755); err != nil {
+		t.Fatalf("mkdir ignored_build: %v", err)
+	}
+	ignoredV1 := []byte("build-artifact-v1\n")
+	if err := os.WriteFile(ignoredAbs, ignoredV1, 0o600); err != nil {
+		t.Fatalf("write ignored artifact: %v", err)
+	}
+
+	cfg := testConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			raw, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+			if strings.Contains(string(raw), "fixed_v2") {
+				reqText := "F-001: Detect drift on recorded gitignored file"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Detect drift on recorded gitignored file", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent PASS review covering app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "bug_v1 present",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix bug_v1", Status: "MISSING", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:2",
+					Summary:  "Returns bug_v1",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	orig, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Workspace-wide v2 recorded gitignored drift check",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || orig.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", orig, err)
+	}
+	dec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    orig.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix app.go",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	created, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig.AuditID,
+		Title:            "Detect drift on recorded gitignored file",
+		DecisionID:       dec.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_v2\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go fixed_v2: %v", err)
+	}
+	impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: created.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update IMPLEMENTED): %v", err)
+	}
+	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + created.Task.ID,
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rr.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+	}
+	verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: impl.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	})
+	if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified {
+		t.Fatalf("Tasks(verify): resp=%+v err=%v", verResp, err)
+	}
+
+	rawSum := sha256.Sum256(ignoredV1)
+	rawIgnoredDigest := hex.EncodeToString(rawSum[:])
+
+	gitBlobSHA1 := func(data []byte) string {
+		h := sha1.New()
+		_, _ = fmt.Fprintf(h, "blob %d\x00", len(data))
+		_, _ = h.Write(data)
+		return "git:" + hex.EncodeToString(h.Sum(nil))
+	}
+
+	// Subcase A: Eligible Git-ignored file recorded in ImplementedFileHashes with raw SHA-256.
+	if _, uerr := collabStore.UpdateTx(orig.AuditID, func(st *persistence.CollabState) error {
+		st.Tasks[0].ImplementedFileHashes[ignoredRel] = rawIgnoredDigest
+		return nil
+	}); uerr != nil {
+		t.Fatalf("record raw gitignored entry: %v", uerr)
+	}
+	cleanGet, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: orig.AuditID, TaskID: created.Task.ID})
+	if err != nil || cleanGet.Task.Status != types.TaskVerified || cleanGet.Task.DriftDetected {
+		t.Fatalf("expected zero false drift when recorded gitignored file unchanged, got resp=%+v err=%v", cleanGet, err)
+	}
+	if err := os.WriteFile(ignoredAbs, []byte("build-artifact-mutated\n"), 0o600); err != nil {
+		t.Fatalf("mutate ignored artifact: %v", err)
+	}
+	driftedGet, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: orig.AuditID, TaskID: created.Task.ID})
+	if err != nil || driftedGet.Task.Status != types.TaskReReviewPending || !driftedGet.Task.DriftDetected {
+		t.Fatalf("expected mutation of recorded gitignored file to transition task out of VERIFIED, got resp=%+v err=%v", driftedGet, err)
+	}
+
+	// Subcase B: Re-seed TaskVerified with git:<40hex> entry for the Git-ignored file, check unchanged vs delete!
+	if err := os.WriteFile(ignoredAbs, ignoredV1, 0o600); err != nil {
+		t.Fatalf("restore ignored artifact: %v", err)
+	}
+	if _, uerr := collabStore.UpdateTx(orig.AuditID, func(st *persistence.CollabState) error {
+		st.Tasks[0].Status = types.TaskVerified
+		st.Tasks[0].DriftDetected = false
+		st.Tasks[0].DriftReason = ""
+		st.Tasks[0].ImplementedFileHashes[ignoredRel] = gitBlobSHA1(ignoredV1)
+		st.CollaborationState = types.CollabVerified
+		return nil
+	}); uerr != nil {
+		t.Fatalf("re-seed verified task with git blob entry: %v", uerr)
+	}
+	cleanStatus, err := svc.GetStatus(ctx, orig.AuditID, 0, nil)
+	if err != nil || cleanStatus.CollaborationState != types.CollabVerified || cleanStatus.OpenTasks != 0 {
+		t.Fatalf("expected zero false drift on unchanged git: recorded gitignored entry, got resp=%+v err=%v", cleanStatus, err)
+	}
+	if err := os.Remove(ignoredAbs); err != nil {
+		t.Fatalf("remove ignored artifact: %v", err)
+	}
+	deletedStatus, err := svc.GetStatus(ctx, orig.AuditID, 0, nil)
+	if err != nil || deletedStatus.CollaborationState != types.CollabReReviewPending || deletedStatus.OpenTasks != 1 {
+		t.Fatalf("expected deletion of recorded gitignored file to transition VERIFIED task out of VERIFIED, got resp=%+v err=%v", deletedStatus, err)
+	}
+}
+
+func TestPhase5HelperValidateBarrier(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE5_VALIDATE_BARRIER") != "1" {
+		return
+	}
+	if started := os.Getenv("PHASE5_VAL_BARRIER_STARTED"); started != "" {
+		_ = os.WriteFile(started, []byte("started"), 0o600)
+	}
+	if release := os.Getenv("PHASE5_VAL_BARRIER_RELEASE"); release != "" {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(release); err == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	fmt.Fprintln(os.Stdout, "phase5 validate barrier cmd ok")
+	os.Exit(0)
+}
+
+func TestPhase5ValidateVsArchiveRace(t *testing.T) {
+	ctx := context.Background()
+
+	seedFailingAudit := func(t *testing.T, svc *Service, ws string) string {
+		t.Helper()
+		resp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Validate vs archive race audit",
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil || resp.Verdict != types.VerdictFail {
+			t.Fatalf("StartAudit: resp=%+v err=%v", resp, err)
+		}
+		return resp.AuditID
+	}
+
+	makeService := func(t *testing.T, sessionsDir, ws string, extraCmds map[string]types.VerifyCommand) (*Service, *session.Store, *session.CollabStore) {
+		t.Helper()
+		store, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		cfg := testConfig()
+		if len(extraCmds) > 0 {
+			addTrustedVerifyCmdsForWS(t, cfg, ws, extraCmds)
+		}
+		reg := engine.NewRegistry()
+		reg.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "Found bug",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check app.go", Status: "MISSING", Evidence: "app.go:2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Location: "app.go:2",
+						Summary:  "Bug at line 2",
+						Evidence: `app.go:2 return "v1"`,
+						Status:   types.StatusOpen,
+					}},
+					FindingChecks: map[string]types.FindingValidationCheck{
+						"F-001": {ExpectedSubstring: `return "v1"`},
+					},
+				}
+				return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+			},
+		})
+		return New(cfg, store, reg, prompts.NewBuilder("")), store, session.NewCollabStore(sessionsDir)
+	}
+
+	// 1. Archive wins first -> validate fails closed with os.ErrNotExist, zero stray live sidecar created,
+	//    and archived Findings(list/get/replay) + GetStatus ignore any stray sidecar on disk!
+	t.Run("archive_wins_first_prevents_validate_stray_sidecar", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"v1\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+		svc, store, collabStore := makeService(t, sessionsDir, ws, nil)
+		auditID := seedFailingAudit(t, svc, ws)
+
+		// Remove collab/<auditID>.json before archive to prove validate after archive does NOT recreate it!
+		if cp, err := collabStore.Path(auditID); err == nil {
+			_ = os.Remove(cp)
+		}
+		if _, err := session.ArchiveAuditSession(sessionsDir, auditID, time.Now().UTC()); err != nil {
+			t.Fatalf("ArchiveAuditSession: %v", err)
+		}
+		if _, err := svc.Findings(ctx, transport.FindingsRequest{
+			Action:  "validate",
+			AuditID: auditID,
+		}); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected validate on archived session to fail with os.ErrNotExist, got %v", err)
+		}
+		if cp, err := collabStore.Path(auditID); err == nil {
+			if _, serr := os.Lstat(cp); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("validate recreated stray live collab sidecar %s after archival: stat=%v", cp, serr)
+			}
+		}
+
+		// Plant a stray poisoned live collab sidecar; single-bundle reads MUST ignore it completely!
+		if _, err := collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			st.CollaborationState = types.CollabFailed
+			st.Tasks = []types.ImprovementTask{{
+				ID:               "tsk_poisoned_stray",
+				AuditID:          auditID,
+				Revision:         1,
+				Title:            "POISONED_STRAY",
+				VerificationMode: types.TaskVerifyIndependentReviewOnly,
+				Status:           types.TaskOpen,
+			}}
+			return nil
+		}); err != nil {
+			t.Fatalf("plant stray collab: %v", err)
+		}
+		if _, lerr := store.Load(auditID); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected live session absent, got %v", lerr)
+		}
+		gotStatus, err := svc.GetStatus(ctx, auditID, 0, nil)
+		if err != nil || gotStatus.OpenTasks != 0 || gotStatus.CollaborationState == types.CollabFailed {
+			t.Fatalf("GetStatus mixed archived session with stray live collab sidecar: resp=%+v err=%v", gotStatus, err)
+		}
+		listResp, err := svc.Findings(ctx, transport.FindingsRequest{Action: "list", AuditID: auditID})
+		if err != nil || len(listResp.Findings) != 1 || listResp.CollaborationState == types.CollabFailed {
+			t.Fatalf("Findings(list) on archived session mixed stray sidecar: resp=%+v err=%v", listResp, err)
+		}
+		getResp, err := svc.Findings(ctx, transport.FindingsRequest{Action: "get", AuditID: auditID, FindingID: listResp.Findings[0].FindingID})
+		if err != nil || getResp.Finding == nil {
+			t.Fatalf("Findings(get) on archived session: resp=%+v err=%v", getResp, err)
+		}
+		replayResp, err := svc.Findings(ctx, transport.FindingsRequest{Action: "replay", AuditID: auditID})
+		if err != nil || replayResp.ReplayReport == nil || !replayResp.ReplayReport.Verified {
+			t.Fatalf("Findings(replay) on archived session: resp=%+v err=%v", replayResp, err)
+		}
+	})
+
+	// 2. Validate claims attempt first -> RunSessionGC sees active attempt and pins under GC Root 1!
+	t.Run("validate_claim_pins_against_gc_until_completion", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"v1\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+		exePath, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		barrierDir := t.TempDir()
+		startedFile := filepath.Join(barrierDir, "started")
+		releaseFile := filepath.Join(barrierDir, "release")
+		t.Setenv("GO_WANT_PHASE5_VALIDATE_BARRIER", "1")
+		t.Setenv("PHASE5_VAL_BARRIER_STARTED", startedFile)
+		t.Setenv("PHASE5_VAL_BARRIER_RELEASE", releaseFile)
+
+		svc, store, collabStore := makeService(t, sessionsDir, ws, map[string]types.VerifyCommand{
+			"barrier_cmd": {
+				Cmd:            []string{exePath, "-test.run=^TestPhase5HelperValidateBarrier$"},
+				TimeoutSeconds: 20,
+				ExecutionSafe:  true,
+			},
+		})
+		auditID := seedFailingAudit(t, svc, ws)
+
+		// Age session beyond GC MaxAge so ONLY active validation pinning protects it.
+		oldTime := time.Now().UTC().Add(-48 * time.Hour)
+		if _, err := store.Update(auditID, func(s *persistence.Session) error {
+			s.UpdatedAt = oldTime
+			return nil
+		}); err != nil {
+			t.Fatalf("age audit: %v", err)
+		}
+
+		type valRes struct {
+			resp *transport.FindingsResponse
+			err  error
+		}
+		valCh := make(chan valRes, 1)
+		go func() {
+			r, e := svc.Findings(ctx, transport.FindingsRequest{
+				Action:         "validate",
+				AuditID:        auditID,
+				VerifyCommands: []string{"barrier_cmd"},
+			})
+			valCh <- valRes{resp: r, err: e}
+		}()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, serr := os.Stat(startedFile); serr == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, serr := os.Stat(startedFile); serr != nil {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatalf("validate barrier command never started: %v", serr)
+		}
+
+		gcRep, gerr := session.RunSessionGC(sessionsDir, session.GCOptions{
+			MaxAge:  time.Hour,
+			Archive: true,
+			Now:     time.Now().UTC(),
+		})
+		if gerr != nil {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatalf("RunSessionGC during validate: %v", gerr)
+		}
+		for _, aid := range gcRep.Archived {
+			if aid == auditID {
+				_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+				t.Fatalf("RunSessionGC archived %s while active validation attempt was in flight: %+v", auditID, gcRep)
+			}
+		}
+
+		if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write release file: %v", err)
+		}
+		vr := <-valCh
+		if vr.err != nil || vr.resp == nil || len(vr.resp.Findings) != 1 || vr.resp.Findings[0].ValidationState != types.ValidationConfirmed {
+			t.Fatalf("Findings(validate) failed: resp=%+v err=%v", vr.resp, vr.err)
+		}
+		finalCS, err := collabStore.Load(auditID)
+		if err != nil || finalCS.ActiveAttempt != nil {
+			t.Fatalf("expected ActiveAttempt cleared after validate, got cs=%+v err=%v", finalCS, err)
+		}
+	})
+
+	// 3. Concurrent -race stress loop: Findings(validate) vs ArchiveAuditSession vs readers.
+	t.Run("concurrent_validate_vs_archive_race_clean", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"v1\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+		svc, store, collabStore := makeService(t, sessionsDir, ws, nil)
+
+		const n = 10
+		auditIDs := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			aid := seedFailingAudit(t, svc, ws)
+			auditIDs = append(auditIDs, aid)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, n*8)
+
+		for _, aid := range auditIDs {
+			wg.Add(3)
+			go func(id string) {
+				defer wg.Done()
+				<-start
+				resp, verr := svc.Findings(ctx, transport.FindingsRequest{
+					Action:  "validate",
+					AuditID: id,
+				})
+				if verr != nil {
+					if !errors.Is(verr, os.ErrNotExist) && !errors.Is(verr, session.ErrCollabAttemptMismatch) {
+						errs <- fmt.Errorf("validate(%s) unexpected error: %w", id, verr)
+					}
+					return
+				}
+				if resp == nil || len(resp.Findings) != 1 {
+					errs <- fmt.Errorf("validate(%s) unexpected resp: %+v", id, resp)
+				}
+			}(aid)
+
+			go func(id string) {
+				defer wg.Done()
+				<-start
+				if _, aerr := session.ArchiveAuditSession(sessionsDir, id, time.Now().UTC()); aerr != nil {
+					errs <- fmt.Errorf("ArchiveAuditSession(%s): %w", id, aerr)
+				}
+			}(aid)
+
+			go func(id string) {
+				defer wg.Done()
+				<-start
+				for r := 0; r < 4; r++ {
+					st, serr := svc.GetStatus(ctx, id, 0, nil)
+					if serr != nil {
+						errs <- fmt.Errorf("GetStatus(%s): %w", id, serr)
+						return
+					}
+					if st.AuditID != id {
+						errs <- fmt.Errorf("GetStatus(%s) bad audit_id %q", id, st.AuditID)
+						return
+					}
+					lr, lerr := svc.Findings(ctx, transport.FindingsRequest{Action: "list", AuditID: id})
+					if lerr != nil {
+						errs <- fmt.Errorf("Findings(list %s): %w", id, lerr)
+						return
+					}
+					if len(lr.Findings) != 1 {
+						errs <- fmt.Errorf("Findings(list %s) len=%d, want 1", id, len(lr.Findings))
+						return
+					}
+				}
+			}(aid)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			t.Fatal(e)
+		}
+
+		// After all archives finish, ZERO live session or orphaned live collab files may remain!
+		for _, id := range auditIDs {
+			if _, serr := store.Load(id); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("live session %s still present after archival: %v", id, serr)
+			}
+			if _, cerr := collabStore.LoadArtifactFree(id); !errors.Is(cerr, os.ErrNotExist) {
+				t.Fatalf("orphaned live collab sidecar %s remained after archival: %v", id, cerr)
+			}
+			if lr, lerr := svc.Findings(ctx, transport.FindingsRequest{Action: "list", AuditID: id}); lerr != nil || len(lr.Findings) != 1 {
+				t.Fatalf("archived Findings(list %s) after race failed: resp=%+v err=%v", id, lr, lerr)
+			}
+		}
+	})
 }

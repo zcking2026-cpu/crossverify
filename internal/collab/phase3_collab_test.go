@@ -1152,3 +1152,160 @@ func TestPhase3ReplayBackwardCompatAndForgedEpistemicConfirmed(t *testing.T) {
 		t.Fatalf("mutating Phase 3 thread fields did not change RecomputedStateDigest")
 	}
 }
+
+func TestPhase3RefreshEpistemicTierMatchesReplayOnForgedDigestAndMissingPredicate(t *testing.T) {
+	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+
+	fid := "fnd:r1:claude:F-F005#1"
+	exitCode := 2
+	combinedChk := &types.FindingValidationCheck{
+		FindingID:         fid,
+		ExpectedSubstring: "return rawToken",
+		CommandID:         "repro_fail",
+		ExpectedExitCode:  &exitCode,
+		ExpectedOutput:    "reproduced failure exit 2",
+	}
+
+	makeBaseEnr := func() types.FindingEnrichment {
+		return types.FindingEnrichment{
+			FindingID: fid,
+			Lineage: types.FindingLineage{
+				CanonicalID:   fid,
+				RawID:         "F-F005",
+				ClaimLocation: "pkg/auth.go:10-20",
+			},
+			Summary:               "Auth handler returns rawToken and repro_fail reproduced failure exit 2",
+			ClaimEvidence:         "pkg/auth.go:10-20 contains return rawToken",
+			RequirementClass:      types.ReqExplicit,
+			VerificationCheck:     types.CloneFindingValidationCheck(combinedChk),
+			ValidationState:       types.ValidationConfirmed,
+			ValidationSnapshotSHA: "snap_f005_1",
+			EvidenceRefs:          []string{"ev_span_f005", "ev_cmd_f005"},
+		}
+	}
+
+	validSpan := types.EvidenceReference{
+		ID:             "ev_span_f005",
+		Kind:           types.EvidenceFileSpan,
+		FindingIDs:     []string{fid},
+		Path:           "pkg/auth.go",
+		StartLine:      10,
+		EndLine:        20,
+		ContentSHA256:  "sha_span_f005",
+		SnapshotSHA:    "snap_f005_1",
+		ServerObserved: true,
+		ClaimVerified:  true,
+		ProofSource:    "finding_check",
+		CheckSummary:   `matched "return rawToken"`,
+		CreatedAt:      now,
+	}
+	validSpan.CheckDigest = ComputeFindingCheckProofDigest(fid, "snap_f005_1", *combinedChk, validSpan)
+
+	validCmd := types.EvidenceReference{
+		ID:             "ev_cmd_f005",
+		Kind:           types.EvidenceVerifyCommand,
+		FindingIDs:     []string{fid},
+		CommandID:      "repro_fail",
+		Command:        []string{"go", "test", "-run", "TestRepro"},
+		ExitCode:       &exitCode,
+		OutputDigest:   "sha_out_f005",
+		SnapshotSHA:    "snap_f005_1",
+		ServerObserved: true,
+		ClaimVerified:  true,
+		ProofSource:    "finding_check",
+		CheckSummary:   `command repro_fail (exit_code=2, output matched "reproduced failure exit 2")`,
+		CreatedAt:      now,
+	}
+	validCmd.CheckDigest = ComputeFindingCheckProofDigest(fid, "snap_f005_1", *combinedChk, validCmd)
+
+	// 1. Positive control: complete valid proof earns EpistemicConfirmed and passes ReplayAuditState.
+	posEnr := map[string]types.FindingEnrichment{fid: makeBaseEnr()}
+	posEv := []types.EvidenceReference{validSpan, validCmd}
+	RefreshFindingEpistemicTiers(posEnr, posEv, nil)
+	if posEnr[fid].EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("valid finding expected EpistemicConfirmed, got %s", posEnr[fid].EpistemicTier)
+	}
+	if rep := ReplayAuditState(ReplayInput{AuditID: "aud_f005_ok", Enrichments: posEnr, Evidence: posEv}); !rep.Verified {
+		t.Fatalf("expected valid ReplayAuditState to verify, got %+v", rep)
+	}
+
+	// 2. Negative cases: forged/mismatched non-empty CheckDigest, missing predicate proof,
+	//    missing EvidenceRefs linkage, and missing ValidationSnapshotSHA MUST NEVER earn
+	//    EpistemicConfirmed from RefreshFindingEpistemicTiers and MUST match ReplayAuditState rejection.
+	negCases := []struct {
+		name string
+		prep func() (map[string]types.FindingEnrichment, []types.EvidenceReference)
+	}{
+		{
+			name: "forged_nonempty_check_digest",
+			prep: func() (map[string]types.FindingEnrichment, []types.EvidenceReference) {
+				badSpan := validSpan
+				badSpan.CheckDigest = "forged_nonempty_digest_deadbeef"
+				badCmd := validCmd
+				badCmd.CheckDigest = "forged_nonempty_cmd_digest_cafe"
+				return map[string]types.FindingEnrichment{fid: makeBaseEnr()}, []types.EvidenceReference{badSpan, badCmd}
+			},
+		},
+		{
+			name: "mismatched_predicate_check_digest",
+			prep: func() (map[string]types.FindingEnrichment, []types.EvidenceReference) {
+				otherChk := *combinedChk
+				otherChk.ExpectedSubstring = "return otherToken"
+				badSpan := validSpan
+				badSpan.CheckDigest = ComputeFindingCheckProofDigest(fid, "snap_f005_1", otherChk, validSpan)
+				return map[string]types.FindingEnrichment{fid: makeBaseEnr()}, []types.EvidenceReference{badSpan, validCmd}
+			},
+		},
+		{
+			name: "missing_command_predicate_proof",
+			prep: func() (map[string]types.FindingEnrichment, []types.EvidenceReference) {
+				enr := makeBaseEnr()
+				enr.EvidenceRefs = []string{validSpan.ID}
+				return map[string]types.FindingEnrichment{fid: enr}, []types.EvidenceReference{validSpan}
+			},
+		},
+		{
+			name: "missing_finding_owned_evidence_refs",
+			prep: func() (map[string]types.FindingEnrichment, []types.EvidenceReference) {
+				enr := makeBaseEnr()
+				enr.EvidenceRefs = nil
+				return map[string]types.FindingEnrichment{fid: enr}, []types.EvidenceReference{validSpan, validCmd}
+			},
+		},
+		{
+			name: "missing_validation_snapshot_sha",
+			prep: func() (map[string]types.FindingEnrichment, []types.EvidenceReference) {
+				enr := makeBaseEnr()
+				enr.ValidationSnapshotSHA = ""
+				return map[string]types.FindingEnrichment{fid: enr}, []types.EvidenceReference{validSpan, validCmd}
+			},
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			enrMap, evList := tc.prep()
+
+			// RefreshFindingEpistemicTiers must NOT promote to EpistemicConfirmed.
+			RefreshFindingEpistemicTiers(enrMap, evList, nil)
+			if enrMap[fid].EpistemicTier == types.EpistemicConfirmed {
+				t.Fatalf("%s: RefreshFindingEpistemicTiers assigned EpistemicConfirmed despite invalid/incomplete proof", tc.name)
+			}
+			if direct := ComputeFindingEpistemicTier(enrMap[fid], evList, nil); direct == types.EpistemicConfirmed {
+				t.Fatalf("%s: ComputeFindingEpistemicTier assigned EpistemicConfirmed despite invalid/incomplete proof", tc.name)
+			}
+
+			// ReplayAuditState must reject both ValidationConfirmed and any forced EpistemicConfirmed on the same state.
+			if rep := ReplayAuditState(ReplayInput{AuditID: "aud_" + tc.name, Enrichments: enrMap, Evidence: evList}); rep.Verified {
+				t.Fatalf("%s: ReplayAuditState unexpectedly verified invalid CONFIRMED state: %+v", tc.name, rep)
+			}
+			forced := cloneEnrichment(enrMap[fid])
+			forced.EpistemicTier = types.EpistemicConfirmed
+			forcedMap := map[string]types.FindingEnrichment{fid: forced}
+			repForced := ReplayAuditState(ReplayInput{AuditID: "aud_forced_" + tc.name, Enrichments: forcedMap, Evidence: evList})
+			if repForced.Verified || !strings.Contains(strings.Join(repForced.Mismatches, "\n"), "epistemic_tier CONFIRMED") {
+				t.Fatalf("%s: expected ReplayAuditState to reject EpistemicConfirmed consistently, got %+v", tc.name, repForced)
+			}
+		})
+	}
+}

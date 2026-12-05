@@ -5,9 +5,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -406,11 +409,33 @@ func (a actionPolarity) label() string {
 	}
 }
 
+type concreteValueKind uint8
+
+const (
+	valDuration concreteValueKind = iota + 1
+	valSize
+	valPercent
+	valBool
+	valQuoted
+	valNumber
+)
+
+type concreteValue struct {
+	kind          concreteValueKind
+	key           string
+	keyTokens     map[string]struct{}
+	normVal       string
+	raw           string
+	ctxTokens     map[string]struct{}
+	subjectTokens map[string]struct{}
+}
+
 type advisoryFindingMeta struct {
 	tf           synthTaggedFinding
 	canonicalLoc string
 	fullTokens   map[string]struct{}
 	detailTokens [4]map[string]struct{} // Evidence, CounterexampleOrImpact, WhyTestsMissedIt, MinimalFix
+	concreteVals []concreteValue
 	safety       safetyPolarity
 	pureKeep     bool
 	pureAdd      bool
@@ -741,7 +766,7 @@ func singularizeToken(tok string) string {
 }
 
 func tokenizeSubjectTokens(text string) map[string]struct{} {
-	raw := splitIdentifierTokens(text)
+	raw := splitIdentifierTokens(normalizeValueTokens(text))
 	if len(raw) == 0 {
 		return nil
 	}
@@ -755,6 +780,685 @@ func tokenizeSubjectTokens(text string) map[string]struct{} {
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+var (
+	advGenericActionWords = map[string]bool{
+		"keep": true, "retain": true, "preserve": true, "maintain": true,
+		"set": true, "use": true, "add": true, "remove": true, "delete": true,
+		"drop": true, "change": true, "update": true, "make": true,
+		"configure": true, "prefer": true, "require": true, "ensure": true,
+		"leave": true, "specify": true, "pass": true, "return": true,
+		"default": true, "value": true, "setting": true, "option": true,
+		"parameter": true, "config": true,
+	}
+	advNonConfigNumberPrefixes = map[string]bool{
+		"line": true, "lines": true, "col": true, "column": true, "columns": true,
+		"stage": true, "stages": true, "step": true, "steps": true,
+		"phase": true, "round": true, "rounds": true, "row": true, "rows": true,
+		"issue": true, "issues": true, "pr": true, "prs": true,
+		"cve": true, "cwe": true, "rule": true, "rules": true, "inv": true,
+	}
+	advFileExtSuffixes = []string{
+		".go", ".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".java",
+		".c", ".cc", ".cpp", ".h", ".hpp", ".md", ".json", ".yaml", ".yml", ".toml", ".txt",
+	}
+	reGoDurationVal = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*\*\s*time\.(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour)\b`)
+	reDurationVal   = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(?i:(ns|nanoseconds?|us|µs|μs|microseconds?|ms|msecs?|milliseconds?|sec|secs|seconds?|min|mins|minutes?|hr|hrs|hours?|days?))\b|(\d+(?:\.\d+)?)(?i:(s|m|h|d))\b`)
+	reSizeVal     = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(?i:(KiB|MiB|GiB|TiB|KB|MB|GB|TB|bytes?))\b|(\d+(?:\.\d+)?)B\b`)
+	rePercentVal  = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(%|(?i:percent\b))`)
+	reQuotedVal   = regexp.MustCompile(`"([^"\r\n]{1,80})"|'([^'\r\n]{1,80})'`)
+	reBoolVal     = regexp.MustCompile(`(?i)\b(true|false|enabled|disabled|on|off)\b`)
+	reNumberVal   = regexp.MustCompile(`-?\d+(?:\.\d+)?`)
+)
+
+func isASCIIWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isMemberDotBoundary(s string, idx int) bool {
+	return idx < len(s) && s[idx] == '.' && idx+1 < len(s) && isASCIIWordChar(s[idx+1])
+}
+
+func hasUnitTokenBoundary(s string, start, end int) bool {
+	if start > 0 {
+		prev := s[start-1]
+		if isASCIIWordChar(prev) || prev == '.' {
+			return false
+		}
+		if prev == '-' && start >= 2 && isASCIILetter(s[start-2]) {
+			return false
+		}
+	}
+	if end < len(s) {
+		next := s[end]
+		if isASCIIWordChar(next) || isMemberDotBoundary(s, end) {
+			return false
+		}
+	}
+	return true
+}
+
+func durationUnitMultiplierNs(unit string) (float64, bool) {
+	switch strings.ToLower(unit) {
+	case "ns", "nanosecond", "nanoseconds":
+		return 1, true
+	case "us", "µs", "μs", "microsecond", "microseconds":
+		return 1e3, true
+	case "ms", "msec", "msecs", "millisecond", "milliseconds":
+		return 1e6, true
+	case "s", "sec", "secs", "second", "seconds":
+		return 1e9, true
+	case "m", "min", "mins", "minute", "minutes":
+		return 60 * 1e9, true
+	case "h", "hr", "hrs", "hour", "hours":
+		return 3600 * 1e9, true
+	case "d", "day", "days":
+		return 86400 * 1e9, true
+	default:
+		return 0, false
+	}
+}
+
+func sizeUnitMultiplierBytes(unit string) (float64, bool) {
+	switch strings.ToLower(unit) {
+	case "b", "byte", "bytes":
+		return 1, true
+	case "kb":
+		return 1e3, true
+	case "kib":
+		return 1024, true
+	case "mb":
+		return 1e6, true
+	case "mib":
+		return 1024 * 1024, true
+	case "gb":
+		return 1e9, true
+	case "gib":
+		return 1024 * 1024 * 1024, true
+	case "tb":
+		return 1e12, true
+	case "tib":
+		return 1024 * 1024 * 1024 * 1024, true
+	default:
+		return 0, false
+	}
+}
+
+func formatCanonicalDurationNs(numStr, unit string) (string, string, bool) {
+	num, err := strconv.ParseFloat(numStr, 64)
+	if err != nil {
+		return "", "", false
+	}
+	mult, ok := durationUnitMultiplierNs(unit)
+	if !ok {
+		return "", "", false
+	}
+	ns := math.Round(num * mult)
+	if math.IsNaN(ns) || math.IsInf(ns, 0) {
+		return "", "", false
+	}
+	digits := strconv.FormatFloat(ns, 'f', 0, 64)
+	return digits + "ns", "dur" + digits + "nsval", true
+}
+
+func formatCanonicalSizeBytes(numStr, unit string) (string, string, bool) {
+	num, err := strconv.ParseFloat(numStr, 64)
+	if err != nil {
+		return "", "", false
+	}
+	mult, ok := sizeUnitMultiplierBytes(unit)
+	if !ok {
+		return "", "", false
+	}
+	bytesVal := math.Round(num * mult)
+	if math.IsNaN(bytesVal) || math.IsInf(bytesVal, 0) {
+		return "", "", false
+	}
+	digits := strconv.FormatFloat(bytesVal, 'f', 0, 64)
+	return digits + "B", "size" + digits + "bval", true
+}
+
+func formatCanonicalPercent(numStr string) (string, string, bool) {
+	num, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
+		return "", "", false
+	}
+	formatted := strconv.FormatFloat(num, 'f', -1, 64)
+	tok := "pct" + strings.ReplaceAll(formatted, ".", "dot") + "val"
+	return formatted + "%", tok, true
+}
+
+func normalizeValueTokens(text string) string {
+	if text == "" {
+		return ""
+	}
+	type textRepl struct {
+		start, end int
+		tok        string
+	}
+	var repls []textRepl
+	overlaps := func(s, e int) bool {
+		for _, r := range repls {
+			if s < r.end && e > r.start {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, m := range reGoDurationVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if !hasUnitTokenBoundary(text, start, end) || overlaps(start, end) {
+			continue
+		}
+		if _, tok, ok := formatCanonicalDurationNs(text[m[2]:m[3]], text[m[4]:m[5]]); ok {
+			repls = append(repls, textRepl{start: start, end: end, tok: tok})
+		}
+	}
+	for _, m := range reDurationVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if !hasUnitTokenBoundary(text, start, end) || overlaps(start, end) {
+			continue
+		}
+		var numStr, unit string
+		if m[2] >= 0 {
+			numStr = text[m[2]:m[3]]
+			unit = text[m[4]:m[5]]
+		} else {
+			numStr = text[m[6]:m[7]]
+			unit = text[m[8]:m[9]]
+		}
+		if _, tok, ok := formatCanonicalDurationNs(numStr, unit); ok {
+			repls = append(repls, textRepl{start: start, end: end, tok: tok})
+		}
+	}
+	for _, m := range reSizeVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if !hasUnitTokenBoundary(text, start, end) || overlaps(start, end) {
+			continue
+		}
+		var numStr, unit string
+		if m[2] >= 0 {
+			numStr = text[m[2]:m[3]]
+			unit = text[m[4]:m[5]]
+		} else {
+			numStr = text[m[6]:m[7]]
+			unit = "B"
+		}
+		if _, tok, ok := formatCanonicalSizeBytes(numStr, unit); ok {
+			repls = append(repls, textRepl{start: start, end: end, tok: tok})
+		}
+	}
+	for _, m := range rePercentVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if start > 0 && (isASCIIWordChar(text[start-1]) || text[start-1] == '.') {
+			continue
+		}
+		if end < len(text) && (isASCIIWordChar(text[end]) || isMemberDotBoundary(text, end)) {
+			continue
+		}
+		if overlaps(start, end) {
+			continue
+		}
+		if _, tok, ok := formatCanonicalPercent(text[m[2]:m[3]]); ok {
+			repls = append(repls, textRepl{start: start, end: end, tok: tok})
+		}
+	}
+
+	if len(repls) == 0 {
+		return text
+	}
+	sort.Slice(repls, func(i, j int) bool { return repls[i].start < repls[j].start })
+	var b strings.Builder
+	b.Grow(len(text))
+	pos := 0
+	for _, r := range repls {
+		if r.start < pos {
+			continue
+		}
+		b.WriteString(text[pos:r.start])
+		b.WriteString(r.tok)
+		pos = r.end
+	}
+	b.WriteString(text[pos:])
+	return b.String()
+}
+
+func isIdentKeyChar(b byte) bool {
+	return isASCIIWordChar(b) || b == '.' || b == '-'
+}
+
+func extractPrecedingKey(text string, valStart int) (key string, rawIdent string, keyStart int, negated bool) {
+	i := valStart
+	for i > 0 && (text[i-1] == ' ' || text[i-1] == '\t') {
+		i--
+	}
+	if i == 0 {
+		return "", "", valStart, false
+	}
+	opEnd := i
+	switch {
+	case i >= 2 && text[i-2:i] == "!=":
+		return "", "", valStart, true
+	case i >= 2 && (text[i-2:i] == ":=" || text[i-2:i] == "=="):
+		i -= 2
+	case text[i-1] == '=' || text[i-1] == ':':
+		i--
+	default:
+		return "", "", valStart, false
+	}
+	if opEnd == i {
+		return "", "", valStart, false
+	}
+	for i > 0 && (text[i-1] == ' ' || text[i-1] == '\t') {
+		i--
+	}
+	identEnd := i
+	for i > 0 && isIdentKeyChar(text[i-1]) {
+		i--
+	}
+	if i == identEnd {
+		return "", "", valStart, false
+	}
+	ident := text[i:identEnd]
+	if !isASCIILetter(ident[0]) && ident[0] != '_' {
+		return "", "", valStart, false
+	}
+	if i > 0 && (text[i-1] == '/' || text[i-1] == '\\') {
+		return "", "", valStart, false
+	}
+	lowerIdent := strings.ToLower(ident)
+	for _, ext := range advFileExtSuffixes {
+		if strings.HasSuffix(lowerIdent, ext) {
+			return "", "", valStart, false
+		}
+	}
+	if advNonConfigNumberPrefixes[lowerIdent] || lowerIdent == "id" || lowerIdent == "finding" {
+		return "", "", valStart, false
+	}
+	return lowerIdent, ident, i, false
+}
+
+func precedingPlainWord(text string, pos int) string {
+	i := pos
+	for i > 0 && (text[i-1] == ' ' || text[i-1] == '\t') {
+		i--
+	}
+	end := i
+	for i > 0 && isASCIILetter(text[i-1]) {
+		i--
+	}
+	if i == end {
+		return ""
+	}
+	return strings.ToLower(text[i:end])
+}
+
+func nextPlainWord(text string, pos int) string {
+	i := pos
+	for i < len(text) && (text[i] == ' ' || text[i] == '\t') {
+		i++
+	}
+	start := i
+	for i < len(text) && isASCIILetter(text[i]) {
+		i++
+	}
+	if i == start {
+		return ""
+	}
+	return strings.ToLower(text[start:i])
+}
+
+func extractLocalContextTokens(text string, spanStart, spanEnd int) (ctxTokens, subjectTokens map[string]struct{}) {
+	leftBound := 0
+	if spanStart > 80 {
+		leftBound = spanStart - 80
+	}
+	for i := spanStart - 1; i >= leftBound; i-- {
+		switch text[i] {
+		case '.', ';', ',', '\n', '\r', '!', '?':
+			leftBound = i + 1
+			i = leftBound - 1 // break
+		}
+	}
+	rightBound := len(text)
+	if spanEnd+80 < rightBound {
+		rightBound = spanEnd + 80
+	}
+	for i := spanEnd; i < rightBound; i++ {
+		switch text[i] {
+		case '.', ';', ',', '\n', '\r', '!', '?':
+			rightBound = i
+			i = rightBound // break
+		}
+	}
+
+	leftWords := splitIdentifierTokens(text[leftBound:spanStart])
+	rightWords := splitIdentifierTokens(text[spanEnd:rightBound])
+
+	ctxTokens = map[string]struct{}{}
+	subjectTokens = map[string]struct{}{}
+
+	collect := func(words []string, fromLeft bool, limit int) {
+		added := 0
+		if fromLeft {
+			for idx := len(words) - 1; idx >= 0 && added < limit; idx-- {
+				norm := singularizeToken(words[idx])
+				if len(norm) < 2 || advStopWords[norm] {
+					continue
+				}
+				ctxTokens[norm] = struct{}{}
+				if !advGenericActionWords[norm] {
+					subjectTokens[norm] = struct{}{}
+				}
+				added++
+			}
+			return
+		}
+		for idx := 0; idx < len(words) && added < limit; idx++ {
+			norm := singularizeToken(words[idx])
+			if len(norm) < 2 || advStopWords[norm] {
+				continue
+			}
+			ctxTokens[norm] = struct{}{}
+			if !advGenericActionWords[norm] {
+				subjectTokens[norm] = struct{}{}
+			}
+			added++
+		}
+	}
+
+	collect(leftWords, true, 4)
+	collect(rightWords, false, 3)
+
+	if len(ctxTokens) == 0 {
+		ctxTokens = nil
+	}
+	if len(subjectTokens) == 0 {
+		subjectTokens = nil
+	}
+	return ctxTokens, subjectTokens
+}
+
+func extractConcreteValues(text string) []concreteValue {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	type valSpan struct {
+		start, end int
+		kind       concreteValueKind
+		normVal    string
+		raw        string
+	}
+	var spans []valSpan
+	overlaps := func(s, e int) bool {
+		for _, sp := range spans {
+			if s < sp.end && e > sp.start {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Quoted strings ("..." or '...').
+	for _, m := range reQuotedVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if overlaps(start, end) {
+			continue
+		}
+		var inner string
+		if m[2] >= 0 {
+			inner = text[m[2]:m[3]]
+		} else {
+			inner = text[m[4]:m[5]]
+			// Skip English apostrophes/possessives like "don't ... user's".
+			if start > 0 && isASCIIWordChar(text[start-1]) {
+				continue
+			}
+			if end < len(text) && isASCIILetter(text[end]) {
+				continue
+			}
+		}
+		norm := strings.ToLower(strings.Join(strings.Fields(inner), " "))
+		if norm == "" {
+			continue
+		}
+		spans = append(spans, valSpan{
+			start:   start,
+			end:     end,
+			kind:    valQuoted,
+			normVal: norm,
+			raw:     text[start:end],
+		})
+	}
+
+	// 2. Durations (including Go time.<Unit> multiplications).
+	for _, m := range reGoDurationVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if !hasUnitTokenBoundary(text, start, end) || overlaps(start, end) {
+			continue
+		}
+		if norm, _, ok := formatCanonicalDurationNs(text[m[2]:m[3]], text[m[4]:m[5]]); ok {
+			spans = append(spans, valSpan{
+				start:   start,
+				end:     end,
+				kind:    valDuration,
+				normVal: norm,
+				raw:     strings.TrimSpace(text[start:end]),
+			})
+		}
+	}
+	for _, m := range reDurationVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if !hasUnitTokenBoundary(text, start, end) || overlaps(start, end) {
+			continue
+		}
+		var numStr, unit string
+		if m[2] >= 0 {
+			numStr = text[m[2]:m[3]]
+			unit = text[m[4]:m[5]]
+		} else {
+			numStr = text[m[6]:m[7]]
+			unit = text[m[8]:m[9]]
+		}
+		if norm, _, ok := formatCanonicalDurationNs(numStr, unit); ok {
+			spans = append(spans, valSpan{
+				start:   start,
+				end:     end,
+				kind:    valDuration,
+				normVal: norm,
+				raw:     strings.TrimSpace(text[start:end]),
+			})
+		}
+	}
+
+	// 3. Sizes.
+	for _, m := range reSizeVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if !hasUnitTokenBoundary(text, start, end) || overlaps(start, end) {
+			continue
+		}
+		var numStr, unit string
+		if m[2] >= 0 {
+			numStr = text[m[2]:m[3]]
+			unit = text[m[4]:m[5]]
+		} else {
+			numStr = text[m[6]:m[7]]
+			unit = "B"
+		}
+		if norm, _, ok := formatCanonicalSizeBytes(numStr, unit); ok {
+			spans = append(spans, valSpan{
+				start:   start,
+				end:     end,
+				kind:    valSize,
+				normVal: norm,
+				raw:     strings.TrimSpace(text[start:end]),
+			})
+		}
+	}
+
+	// 4. Percentages.
+	for _, m := range rePercentVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if start > 0 && (isASCIIWordChar(text[start-1]) || text[start-1] == '.') {
+			continue
+		}
+		if end < len(text) && (isASCIIWordChar(text[end]) || isMemberDotBoundary(text, end)) {
+			continue
+		}
+		if overlaps(start, end) {
+			continue
+		}
+		if norm, _, ok := formatCanonicalPercent(text[m[2]:m[3]]); ok {
+			spans = append(spans, valSpan{
+				start:   start,
+				end:     end,
+				kind:    valPercent,
+				normVal: norm,
+				raw:     strings.TrimSpace(text[start:end]),
+			})
+		}
+	}
+
+	// 5. Booleans.
+	for _, m := range reBoolVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if overlaps(start, end) {
+			continue
+		}
+		if start > 0 && (text[start-1] == '.' || text[start-1] == '_' || text[start-1] == '-') {
+			continue
+		}
+		if end < len(text) && (isMemberDotBoundary(text, end) || text[end] == '_' || text[end] == '-') {
+			continue
+		}
+		lower := strings.ToLower(text[start:end])
+		if lower == "false" {
+			nw := nextPlainWord(text, end)
+			if nw == "positive" || nw == "positives" || nw == "negative" || nw == "negatives" || nw == "alarm" {
+				continue
+			}
+		}
+		var normBool string
+		switch lower {
+		case "true":
+			normBool = "true"
+		case "false":
+			normBool = "false"
+		case "enabled", "on":
+			key, _, _, _ := extractPrecedingKey(text, start)
+			if key == "" {
+				continue
+			}
+			normBool = "true"
+		case "disabled", "off":
+			key, _, _, _ := extractPrecedingKey(text, start)
+			if key == "" {
+				continue
+			}
+			normBool = "false"
+		}
+		spans = append(spans, valSpan{
+			start:   start,
+			end:     end,
+			kind:    valBool,
+			normVal: normBool,
+			raw:     text[start:end],
+		})
+	}
+
+	// 6. Numbers.
+	for _, m := range reNumberVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if overlaps(start, end) {
+			continue
+		}
+		if start > 0 {
+			prev := text[start-1]
+			if isASCIIWordChar(prev) || prev == '.' || prev == '#' {
+				continue
+			}
+			if text[start] == '-' && prev != ' ' && prev != '\t' && prev != '=' && prev != ':' && prev != '(' && prev != '[' && prev != ',' {
+				continue
+			}
+			if prev == '-' && text[start] != '-' {
+				continue
+			}
+		}
+		if end < len(text) {
+			next := text[end]
+			if isASCIIWordChar(next) || isMemberDotBoundary(text, end) || next == '-' {
+				continue
+			}
+		}
+		if advNonConfigNumberPrefixes[precedingPlainWord(text, start)] {
+			continue
+		}
+		num, err := strconv.ParseFloat(text[start:end], 64)
+		if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
+			continue
+		}
+		spans = append(spans, valSpan{
+			start:   start,
+			end:     end,
+			kind:    valNumber,
+			normVal: strconv.FormatFloat(num, 'f', -1, 64),
+			raw:     text[start:end],
+		})
+	}
+
+	if len(spans) == 0 {
+		return nil
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+
+	out := make([]concreteValue, 0, len(spans))
+	for _, sp := range spans {
+		key, rawIdent, keyStart, negated := extractPrecedingKey(text, sp.start)
+		if negated {
+			continue
+		}
+		spanLeft := sp.start
+		if key != "" && keyStart < spanLeft {
+			spanLeft = keyStart
+		}
+		ctxTokens, subjectTokens := extractLocalContextTokens(text, spanLeft, sp.end)
+		var keyTokens map[string]struct{}
+		if key != "" {
+			keyTokens = tokenizeSubjectTokens(rawIdent)
+			for tok := range keyTokens {
+				if ctxTokens == nil {
+					ctxTokens = map[string]struct{}{}
+				}
+				ctxTokens[tok] = struct{}{}
+				if !advGenericActionWords[tok] {
+					if subjectTokens == nil {
+						subjectTokens = map[string]struct{}{}
+					}
+					subjectTokens[tok] = struct{}{}
+				}
+			}
+		}
+		out = append(out, concreteValue{
+			kind:          sp.kind,
+			key:           key,
+			keyTokens:     keyTokens,
+			normVal:       sp.normVal,
+			raw:           sp.raw,
+			ctxTokens:     ctxTokens,
+			subjectTokens: subjectTokens,
+		})
 	}
 	return out
 }
@@ -921,6 +1625,14 @@ func buildAdvisoryFindingMeta(tf synthTaggedFinding) advisoryFindingMeta {
 		safety = polaritySafe
 	}
 
+	var concreteVals []concreteValue
+	if strings.TrimSpace(summaryClean) != "" || strings.TrimSpace(fixClean) != "" {
+		concreteVals = append(concreteVals, extractConcreteValues(summaryClean)...)
+		concreteVals = append(concreteVals, extractConcreteValues(fixClean)...)
+	} else if strings.TrimSpace(evidenceClean) != "" {
+		concreteVals = append(concreteVals, extractConcreteValues(evidenceClean)...)
+	}
+
 	return advisoryFindingMeta{
 		tf:           tf,
 		canonicalLoc: canonicalLocationString(tf),
@@ -931,11 +1643,12 @@ func buildAdvisoryFindingMeta(tf synthTaggedFinding) advisoryFindingMeta {
 			tokenizeSubjectTokens(missedClean),
 			tokenizeSubjectTokens(fixClean),
 		},
-		safety:      safety,
-		pureKeep:    pureKeep,
-		pureAdd:     pureAdd,
-		claimAction: claimAction,
-		fullAction:  fullAction,
+		concreteVals: concreteVals,
+		safety:       safety,
+		pureKeep:     pureKeep,
+		pureAdd:      pureAdd,
+		claimAction:  claimAction,
+		fullAction:   fullAction,
 	}
 }
 
@@ -1027,15 +1740,237 @@ func isClosedFindingStatus(st types.FindingStatus) bool {
 }
 
 type advisoryPair struct {
-	i, j           int
-	kind           types.FindingRelationKind
-	overlap        bool
-	jaccard        float64
-	sharedNonStop  int
-	lineDist       int
-	opposingOptID  bool
-	opposingStatus bool
-	conflictNote   string
+	i, j             int
+	kind             types.FindingRelationKind
+	overlap          bool
+	jaccard          float64
+	sharedNonStop    int
+	lineDist         int
+	opposingOptID    bool
+	opposingStatus   bool
+	concreteConflict bool
+	conflictNote     string
+}
+
+type concreteValueComparison struct {
+	conflicts          []string
+	matchedCount       int
+	unmatchedA         int
+	unmatchedB         int
+	matchedKeyConflict bool
+}
+
+func tokenSetsEqual(a, b map[string]struct{}) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func countConcreteKind(vals []concreteValue, k concreteValueKind) int {
+	n := 0
+	for _, v := range vals {
+		if v.kind == k {
+			n++
+		}
+	}
+	return n
+}
+
+func concreteValuesComparable(a, b advisoryFindingMeta, va, vb concreteValue, overlap bool) (comparable bool, sameKey bool) {
+	if va.key != "" && vb.key != "" {
+		if strings.EqualFold(va.key, vb.key) || tokenSetsEqual(va.keyTokens, vb.keyTokens) {
+			return true, true
+		}
+		return false, false
+	}
+	if va.kind != vb.kind {
+		return false, false
+	}
+	if va.key != "" && len(va.keyTokens) > 0 {
+		need := len(va.keyTokens)
+		if need > 2 {
+			need = 2
+		}
+		if countSharedTokens(va.keyTokens, vb.ctxTokens) >= need {
+			return true, true
+		}
+		return false, false
+	}
+	if vb.key != "" && len(vb.keyTokens) > 0 {
+		need := len(vb.keyTokens)
+		if need > 2 {
+			need = 2
+		}
+		if countSharedTokens(vb.keyTokens, va.ctxTokens) >= need {
+			return true, true
+		}
+		return false, false
+	}
+
+	if countSharedTokens(va.subjectTokens, vb.subjectTokens) >= 1 {
+		return true, false
+	}
+	if len(va.subjectTokens) > 0 && len(vb.subjectTokens) > 0 {
+		return false, false
+	}
+	if !overlap {
+		return false, false
+	}
+	switch va.kind {
+	case valDuration, valSize, valPercent, valBool:
+		if countConcreteKind(a.concreteVals, va.kind) == 1 && countConcreteKind(b.concreteVals, vb.kind) == 1 {
+			return true, false
+		}
+	case valQuoted:
+		if !(a.safety == polarityDefect && b.safety == polarityDefect) &&
+			countConcreteKind(a.concreteVals, valQuoted) == 1 &&
+			countConcreteKind(b.concreteVals, valQuoted) == 1 {
+			return true, false
+		}
+	case valNumber:
+		if countSharedTokens(va.ctxTokens, vb.ctxTokens) >= 1 &&
+			countConcreteKind(a.concreteVals, valNumber) == 1 &&
+			countConcreteKind(b.concreteVals, valNumber) == 1 {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func concreteValuesMatch(va, vb concreteValue) bool {
+	return va.kind == vb.kind && va.normVal == vb.normVal
+}
+
+func compareConcreteValues(first, second advisoryFindingMeta, overlap bool) concreteValueComparison {
+	var res concreteValueComparison
+	if len(first.concreteVals) == 0 && len(second.concreteVals) == 0 {
+		return res
+	}
+	matchedA := make([]bool, len(first.concreteVals))
+	matchedB := make([]bool, len(second.concreteVals))
+
+	for i, va := range first.concreteVals {
+		for j, vb := range second.concreteVals {
+			comp, _ := concreteValuesComparable(first, second, va, vb, overlap)
+			if comp && concreteValuesMatch(va, vb) {
+				if !matchedA[i] && !matchedB[j] {
+					res.matchedCount++
+				}
+				matchedA[i] = true
+				matchedB[j] = true
+			}
+		}
+	}
+
+	seenConflict := map[string]bool{}
+	for i, va := range first.concreteVals {
+		if matchedA[i] {
+			continue
+		}
+		res.unmatchedA++
+		for j, vb := range second.concreteVals {
+			if matchedB[j] {
+				continue
+			}
+			comp, sameKey := concreteValuesComparable(first, second, va, vb, overlap)
+			if !comp || concreteValuesMatch(va, vb) {
+				continue
+			}
+			if sameKey {
+				res.matchedKeyConflict = true
+			}
+			label := va.raw + "|" + vb.raw
+			if va.key != "" {
+				label = va.key + ":" + label
+			} else if vb.key != "" {
+				label = vb.key + ":" + label
+			}
+			if seenConflict[label] {
+				continue
+			}
+			seenConflict[label] = true
+			if va.key != "" {
+				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting %s values (%s=%s vs %s=%s)", va.key, first.tf.finding.ID, va.raw, second.tf.finding.ID, vb.raw))
+			} else if vb.key != "" {
+				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting %s values (%s=%s vs %s=%s)", vb.key, first.tf.finding.ID, va.raw, second.tf.finding.ID, vb.raw))
+			} else {
+				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting concrete values (%s=%s vs %s=%s)", first.tf.finding.ID, va.raw, second.tf.finding.ID, vb.raw))
+			}
+		}
+	}
+	for j := range second.concreteVals {
+		if !matchedB[j] {
+			res.unmatchedB++
+		}
+	}
+	return res
+}
+
+func hasAffirmativeSemanticAgreement(a, b advisoryFindingMeta, jacc float64, shared int, valCmp concreteValueComparison) bool {
+	if len(a.fullTokens) == 0 || len(b.fullTokens) == 0 {
+		return false
+	}
+	minTokens := len(a.fullTokens)
+	if len(b.fullTokens) < minTokens {
+		minTokens = len(b.fullTokens)
+	}
+	containment := float64(shared) / float64(minTokens)
+	if shared < 2 {
+		return false
+	}
+	if jacc < 0.20 && containment < 0.40 && !(shared >= 3 && containment >= 0.30) {
+		return false
+	}
+
+	if (a.safety == polaritySafe && b.safety != polaritySafe) ||
+		(b.safety == polaritySafe && a.safety != polaritySafe) {
+		return false
+	}
+
+	bothDefect := a.safety == polarityDefect && b.safety == polarityDefect
+	if !bothDefect {
+		if (a.pureKeep && b.pureAdd) || (b.pureKeep && a.pureAdd) {
+			return false
+		}
+	}
+
+	lenA, lenB := len(a.concreteVals), len(b.concreteVals)
+	if lenA > 0 && lenB > 0 {
+		if valCmp.matchedCount == 0 {
+			return false
+		}
+		if valCmp.unmatchedA > 0 && valCmp.unmatchedB > 0 {
+			return false
+		}
+		if valCmp.unmatchedA > 0 || valCmp.unmatchedB > 0 {
+			if valCmp.unmatchedA > 0 && !hasSubstantiveExtraSpecificity(a, b) {
+				return false
+			}
+			if valCmp.unmatchedB > 0 && !hasSubstantiveExtraSpecificity(b, a) {
+				return false
+			}
+		}
+	} else if lenA > 0 || lenB > 0 {
+		// One finding specifies concrete parameters while the other does not:
+		// allow only when both agree on a defect (or one refines an agreed defect diagnosis).
+		if !(a.safety == polarityDefect || b.safety == polarityDefect) {
+			return false
+		}
+		if lenA > 0 && !bothDefect && !hasSubstantiveExtraSpecificity(a, b) {
+			return false
+		}
+		if lenB > 0 && !bothDefect && !hasSubstantiveExtraSpecificity(b, a) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func evaluateAdvisoryPair(i, j int, a, b advisoryFindingMeta) (advisoryPair, bool) {
@@ -1098,24 +2033,31 @@ func evaluateAdvisoryPair(i, j int, a, b advisoryFindingMeta) (advisoryPair, boo
 		reasons = append(reasons, fmt.Sprintf("opposing action stances (%s=%s vs %s=%s)", first.tf.finding.ID, act1.label(), second.tf.finding.ID, act2.label()))
 	}
 
-	hasConflict := len(reasons) > 0
 	overlap := locationsOverlap(a.tf.loc, b.tf.loc)
 	jacc := jaccardSimilarity(a.fullTokens, b.fullTokens)
 	shared := countSharedTokens(a.fullTokens, b.fullTokens)
 
-	if !overlap && jacc < 0.65 && !(hasConflict && shared >= 2) {
+	valCmp := compareConcreteValues(first, second, overlap)
+	concreteConflict := len(valCmp.conflicts) > 0
+	if concreteConflict {
+		reasons = append(reasons, valCmp.conflicts...)
+	}
+
+	hasConflict := len(reasons) > 0
+	if !overlap && jacc < 0.65 && !(hasConflict && (shared >= 2 || valCmp.matchedKeyConflict)) {
 		return advisoryPair{}, false
 	}
 
 	p := advisoryPair{
-		i:              i,
-		j:              j,
-		overlap:        overlap,
-		jaccard:        jacc,
-		sharedNonStop:  shared,
-		lineDist:       parsedLineDistance(a.tf.loc, b.tf.loc),
-		opposingOptID:  opposingOpt,
-		opposingStatus: opposingStatus,
+		i:                i,
+		j:                j,
+		overlap:          overlap,
+		jaccard:          jacc,
+		sharedNonStop:    shared,
+		lineDist:         parsedLineDistance(a.tf.loc, b.tf.loc),
+		opposingOptID:    opposingOpt,
+		opposingStatus:   opposingStatus,
+		concreteConflict: concreteConflict,
 	}
 
 	if hasConflict {
@@ -1124,16 +2066,21 @@ func evaluateAdvisoryPair(i, j int, a, b advisoryFindingMeta) (advisoryPair, boo
 		return p, true
 	}
 
+	if !hasAffirmativeSemanticAgreement(first, second, jacc, shared, valCmp) {
+		return advisoryPair{}, false
+	}
+
 	if !overlap {
 		p.kind = types.RelationDuplicate
 		return p, true
 	}
 
-	if len(a.fullTokens) == 0 && len(b.fullTokens) == 0 {
-		p.kind = types.RelationDuplicate
-		return p, true
-	}
-	if hasSubstantiveExtraSpecificity(a, b) || hasSubstantiveExtraSpecificity(b, a) || jacc < 0.55 {
+	exactMatchedActionDup := valCmp.matchedCount > 0 &&
+		valCmp.unmatchedA == 0 &&
+		valCmp.unmatchedB == 0 &&
+		a.claimAction != actionUnknown &&
+		a.claimAction == b.claimAction
+	if hasSubstantiveExtraSpecificity(a, b) || hasSubstantiveExtraSpecificity(b, a) || (jacc < 0.55 && !exactMatchedActionDup) {
 		p.kind = types.RelationRefinement
 		return p, true
 	}
@@ -1324,14 +2271,14 @@ func buildAdvisoryLinks(all []synthTaggedFinding) []types.AdvisoryFindingRelatio
 	}
 	hasAnchoredConflict := map[nodeEffKey]bool{}
 	for _, p := range conflictPairs {
-		if p.sharedNonStop > 0 || p.opposingOptID || p.opposingStatus {
+		if p.sharedNonStop > 0 || p.opposingOptID || p.opposingStatus || p.concreteConflict {
 			hasAnchoredConflict[nodeEffKey{idx: p.i, eff: metas[p.j].tf.effectiveModel}] = true
 			hasAnchoredConflict[nodeEffKey{idx: p.j, eff: metas[p.i].tf.effectiveModel}] = true
 		}
 	}
 
 	for _, p := range conflictPairs {
-		if p.sharedNonStop == 0 && !p.opposingOptID && !p.opposingStatus {
+		if p.sharedNonStop == 0 && !p.opposingOptID && !p.opposingStatus && !p.concreteConflict {
 			if hasAnchoredConflict[nodeEffKey{idx: p.i, eff: metas[p.j].tf.effectiveModel}] ||
 				hasAnchoredConflict[nodeEffKey{idx: p.j, eff: metas[p.i].tf.effectiveModel}] {
 				continue

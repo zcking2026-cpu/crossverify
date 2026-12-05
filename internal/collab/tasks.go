@@ -1,10 +1,12 @@
 package collab
 
 import (
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"crossverify/internal/sandbox"
@@ -342,10 +345,152 @@ func isSensitiveTreePath(sb *sandbox.Sandbox, relSlash string) bool {
 	return false
 }
 
+const (
+	maxMaterializeFiles     = 50000
+	maxMaterializeBytes     = int64(1 << 30) // 1 GiB
+	materializeStreamBufLen = 64 * 1024
+)
+
+func isLowerHexString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGitBlobExpectation(wantHash string) (isSHA256 bool, ok bool) {
+	if !strings.HasPrefix(wantHash, "git:") {
+		return false, false
+	}
+	oid := strings.TrimPrefix(wantHash, "git:")
+	if !isLowerHexString(oid) {
+		return false, false
+	}
+	switch len(oid) {
+	case 40:
+		return false, true
+	case 64:
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func newGitBlobHasher(size int64, useSHA256 bool) hash.Hash {
+	var h hash.Hash
+	if useSHA256 {
+		h = sha256.New()
+	} else {
+		h = sha1.New()
+	}
+	_, _ = h.Write([]byte("blob "))
+	_, _ = h.Write([]byte(strconv.FormatInt(size, 10)))
+	_, _ = h.Write([]byte{0})
+	return h
+}
+
+// hashLFNormalizedGitBlobFile streams an already-materialized regular file to compute its
+// LF-normalized Git blob hash when Git's core.autocrlf filter checked out CRLF text bytes
+// whose index OID was hashed over LF bytes. Binary files containing NUL bytes or files with
+// zero CRLF sequences return matched=false so raw mismatch fails closed.
+func hashLFNormalizedGitBlobFile(filePath string, rawSize int64, useSHA256 bool, buf []byte) (string, bool, error) {
+	if rawSize <= 0 {
+		return "", false, nil
+	}
+	if len(buf) == 0 {
+		buf = make([]byte, materializeStreamBufLen)
+	}
+
+	// Pass 1: detect NUL bytes (binary) and count exact \r\n sequences across buffer boundaries.
+	f1, err := os.Open(filePath)
+	if err != nil {
+		return "", false, err
+	}
+	var crlfCount int64
+	prevCR := false
+	for {
+		n, rerr := f1.Read(buf)
+		for i := 0; i < n; i++ {
+			b := buf[i]
+			if b == 0 {
+				_ = f1.Close()
+				return "", false, nil
+			}
+			if prevCR && b == '\n' {
+				crlfCount++
+			}
+			prevCR = (b == '\r')
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = f1.Close()
+			return "", false, rerr
+		}
+	}
+	_ = f1.Close()
+	if crlfCount == 0 || crlfCount > rawSize {
+		return "", false, nil
+	}
+
+	// Pass 2: stream LF-normalized bytes into the exact-length Git blob header + hasher.
+	f2, err := os.Open(filePath)
+	if err != nil {
+		return "", false, err
+	}
+	defer f2.Close()
+
+	h := newGitBlobHasher(rawSize-crlfCount, useSHA256)
+	outBuf := make([]byte, 0, len(buf)+1)
+	pendingCR := false
+	for {
+		n, rerr := f2.Read(buf)
+		outBuf = outBuf[:0]
+		for i := 0; i < n; i++ {
+			b := buf[i]
+			if pendingCR {
+				if b == '\n' {
+					outBuf = append(outBuf, '\n')
+					pendingCR = false
+					continue
+				}
+				outBuf = append(outBuf, '\r')
+				pendingCR = false
+			}
+			if b == '\r' {
+				pendingCR = true
+				continue
+			}
+			outBuf = append(outBuf, b)
+		}
+		if len(outBuf) > 0 {
+			_, _ = h.Write(outBuf)
+		}
+		if rerr == io.EOF {
+			if pendingCR {
+				_, _ = h.Write([]byte{'\r'})
+			}
+			break
+		}
+		if rerr != nil {
+			return "", false, rerr
+		}
+	}
+	return "git:" + hex.EncodeToString(h.Sum(nil)), true, nil
+}
+
 // MaterializeSnapshotDir copies non-sensitive regular workspace files (skipping .git,
 // default/project deny_globs, and symlinks during full workspace walks) into an isolated
-// temporary directory, hashes every materialized file, verifies expectedHashes (requiring
-// exact full path-set + SHA-256 agreement when len(filesToCopy)==0 && expectedHashes!=nil),
+// temporary directory, hashes every materialized file, verifies expectedHashes (supporting
+// both raw 64-hex SHA-256 digests and Git blob object IDs "git:<40hex>"/"git:<64hex>", and
+// requiring exact full path-set agreement when len(filesToCopy)==0 && expectedHashes!=nil),
 // and computes composite SnapshotSHA.
 func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes map[string]string, extraDenyGlobs ...string) (*MaterializedSnapshot, error) {
 	if strings.TrimSpace(srcRoot) == "" {
@@ -385,20 +530,73 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 		return nil, cause
 	}
 
-	const (
-		maxSnapshotFiles = 5000
-		maxSnapshotBytes = 100 * 1024 * 1024
+	var (
+		normalizedExpected     map[string]string
+		normalizedExpectedKeys []string
 	)
-	var totalBytes int64
-	fileHashes := make(map[string]string)
-
-	copyRegularFile := func(relSlash, srcPath string, mode fs.FileMode) error {
-		if len(fileHashes) >= maxSnapshotFiles {
-			return fmt.Errorf("materialized snapshot exceeds %d files", maxSnapshotFiles)
+	if expectedHashes != nil {
+		normalizedExpected = make(map[string]string, len(expectedHashes))
+		normalizedExpectedKeys = make([]string, 0, len(expectedHashes))
+		expKeys := make([]string, 0, len(expectedHashes))
+		for k := range expectedHashes {
+			expKeys = append(expKeys, k)
 		}
+		sort.Strings(expKeys)
+		for _, rawKey := range expKeys {
+			normKey, nerr := normalizeSnapshotRelPath(rawKey)
+			if nerr != nil {
+				return fail(fmt.Errorf("%w: invalid expected hash path %q: %v", ErrSnapshotMaterializationMismatch, rawKey, nerr))
+			}
+			wantHash := strings.ToLower(strings.TrimSpace(expectedHashes[rawKey]))
+			if prev, dup := normalizedExpected[normKey]; dup && prev != wantHash {
+				return fail(fmt.Errorf("%w: duplicate expected hash path %q", ErrSnapshotMaterializationMismatch, normKey))
+			}
+			if _, seen := normalizedExpected[normKey]; !seen {
+				normalizedExpectedKeys = append(normalizedExpectedKeys, normKey)
+			}
+			normalizedExpected[normKey] = wantHash
+		}
+	}
+
+	var totalBytes int64
+	fileHashes := make(map[string]string, len(normalizedExpected))
+	verifiedGitHashes := make(map[string]string)
+	copyBuf := make([]byte, materializeStreamBufLen)
+
+	copyRegularFile := func(relSlash, srcPath string, expectedInfo fs.FileInfo, mode fs.FileMode) error {
 		if _, exists := fileHashes[relSlash]; exists {
 			return nil
 		}
+		if len(fileHashes) >= maxMaterializeFiles {
+			return fmt.Errorf("materialized snapshot exceeds %d files", maxMaterializeFiles)
+		}
+
+		var (
+			wantHash  string
+			hasWant   bool
+			expectGit bool
+			gitSHA256 bool
+		)
+		if normalizedExpected != nil {
+			wantHash, hasWant = normalizedExpected[relSlash]
+			if !hasWant && len(filesToCopy) == 0 {
+				return fmt.Errorf("%w: materialized file %q absent from expected manifest", ErrSnapshotMaterializationMismatch, relSlash)
+			}
+			if hasWant {
+				if wantHash == "" {
+					return fmt.Errorf("%w: file %q has empty expected hash", ErrSnapshotMaterializationMismatch, relSlash)
+				}
+				if strings.HasPrefix(wantHash, "git:") {
+					var validGit bool
+					gitSHA256, validGit = parseGitBlobExpectation(wantHash)
+					if !validGit {
+						return fmt.Errorf("%w: file %q has invalid git blob hash %q", ErrSnapshotMaterializationMismatch, relSlash, wantHash)
+					}
+					expectGit = true
+				}
+			}
+		}
+
 		dstPath := filepath.Join(tmpDir, filepath.FromSlash(relSlash))
 		if !isWithinCanonicalRootDir(tmpDir, dstPath) {
 			return fmt.Errorf("path %q escapes materialized snapshot directory", relSlash)
@@ -413,6 +611,26 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 		}
 		defer srcF.Close()
 
+		fdInfo, serr := srcF.Stat()
+		if serr != nil {
+			return serr
+		}
+		if fdInfo.IsDir() || !fdInfo.Mode().IsRegular() {
+			return fmt.Errorf("file %q changed to non-regular during materialization", relSlash)
+		}
+		if expectedInfo != nil && !os.SameFile(expectedInfo, fdInfo) {
+			return fmt.Errorf("file %q changed concurrently during materialization", relSlash)
+		}
+
+		remaining := maxMaterializeBytes - totalBytes
+		if remaining < 0 {
+			remaining = 0
+		}
+		blobSize := fdInfo.Size()
+		if blobSize > remaining {
+			return fmt.Errorf("materialized snapshot exceeds %d bytes", maxMaterializeBytes)
+		}
+
 		perm := fs.FileMode(0o644)
 		if mode&0o111 != 0 {
 			perm = 0o755
@@ -422,8 +640,19 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 			return err
 		}
 
-		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(dstF, h), io.LimitReader(srcF, sandbox.MaxReadFileBytes+1))
+		rawHash := sha256.New()
+		var (
+			gitHash hash.Hash
+			dstW    io.Writer
+		)
+		if expectGit {
+			gitHash = newGitBlobHasher(blobSize, gitSHA256)
+			dstW = io.MultiWriter(dstF, rawHash, gitHash)
+		} else {
+			dstW = io.MultiWriter(dstF, rawHash)
+		}
+
+		n, copyErr := io.CopyBuffer(dstW, io.LimitReader(srcF, remaining+1), copyBuf)
 		closeErr := dstF.Close()
 		if copyErr != nil {
 			return copyErr
@@ -431,14 +660,31 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 		if closeErr != nil {
 			return closeErr
 		}
-		if n > sandbox.MaxReadFileBytes {
-			return fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, sandbox.MaxReadFileBytes)
+		if n > remaining {
+			return fmt.Errorf("materialized snapshot exceeds %d bytes", maxMaterializeBytes)
 		}
 		totalBytes += n
-		if totalBytes > maxSnapshotBytes {
-			return fmt.Errorf("materialized snapshot exceeds %d bytes", maxSnapshotBytes)
+
+		gotRawSHA := hex.EncodeToString(rawHash.Sum(nil))
+		if expectGit {
+			if n != blobSize {
+				return fmt.Errorf("%w: file %q size changed during materialization (stat=%d, copied=%d)", ErrSnapshotMaterializationMismatch, relSlash, blobSize, n)
+			}
+			gotGitHash := "git:" + hex.EncodeToString(gitHash.Sum(nil))
+			if gotGitHash != wantHash {
+				lfHash, okLF, lfErr := hashLFNormalizedGitBlobFile(dstPath, n, gitSHA256, copyBuf)
+				if lfErr == nil && okLF && lfHash == wantHash {
+					gotGitHash = lfHash
+				} else {
+					return fmt.Errorf("%w: file %q git blob mismatch (got=%q, want=%q)", ErrSnapshotMaterializationMismatch, relSlash, gotGitHash, wantHash)
+				}
+			}
+			verifiedGitHashes[relSlash] = gotGitHash
+		} else if hasWant && gotRawSHA != wantHash {
+			return fmt.Errorf("%w: file %q mismatch (got=%q, want=%q)", ErrSnapshotMaterializationMismatch, relSlash, gotRawSHA, wantHash)
 		}
-		fileHashes[relSlash] = hex.EncodeToString(h.Sum(nil))
+
+		fileHashes[relSlash] = gotRawSHA
 		return nil
 	}
 
@@ -488,7 +734,7 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 					// Never recurse into symlinked directories to avoid cycles.
 					return nil
 				}
-				return copyRegularFile(relSlash, evalTarget, tinfo.Mode())
+				return copyRegularFile(relSlash, evalTarget, tinfo, tinfo.Mode())
 			}
 
 			if d.IsDir() {
@@ -497,7 +743,7 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 			if !linfo.Mode().IsRegular() {
 				return nil
 			}
-			return copyRegularFile(relSlash, p, linfo.Mode())
+			return copyRegularFile(relSlash, p, linfo, linfo.Mode())
 		})
 	}
 
@@ -594,7 +840,7 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 				if !tinfo.Mode().IsRegular() {
 					continue
 				}
-				if err := copyRegularFile(relSlash, evalTarget, tinfo.Mode()); err != nil {
+				if err := copyRegularFile(relSlash, evalTarget, tinfo, tinfo.Mode()); err != nil {
 					return fail(err)
 				}
 				continue
@@ -621,32 +867,26 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 			if !linfo.Mode().IsRegular() {
 				continue
 			}
-			if err := copyRegularFile(relSlash, evalCand, linfo.Mode()); err != nil {
+			if err := copyRegularFile(relSlash, evalCand, linfo, linfo.Mode()); err != nil {
 				return fail(err)
 			}
 		}
 	}
 
-	if expectedHashes != nil {
-		normalizedExpected := make(map[string]string, len(expectedHashes))
-		expKeys := make([]string, 0, len(expectedHashes))
-		for k := range expectedHashes {
-			expKeys = append(expKeys, k)
-		}
-		sort.Strings(expKeys)
-		for _, rawKey := range expKeys {
-			normKey, nerr := normalizeSnapshotRelPath(rawKey)
-			if nerr != nil {
-				return fail(fmt.Errorf("%w: invalid expected hash path %q: %v", ErrSnapshotMaterializationMismatch, rawKey, nerr))
+	if normalizedExpected != nil {
+		for _, normKey := range normalizedExpectedKeys {
+			wantHash := normalizedExpected[normKey]
+			gotRawHash, exists := fileHashes[normKey]
+			if !exists || wantHash == "" {
+				return fail(fmt.Errorf("%w: file %q mismatch (got=%q, want=%q)", ErrSnapshotMaterializationMismatch, normKey, gotRawHash, wantHash))
 			}
-			wantHash := strings.ToLower(strings.TrimSpace(expectedHashes[rawKey]))
-			if prev, dup := normalizedExpected[normKey]; dup && prev != wantHash {
-				return fail(fmt.Errorf("%w: duplicate expected hash path %q", ErrSnapshotMaterializationMismatch, normKey))
-			}
-			normalizedExpected[normKey] = wantHash
-			gotHash, exists := fileHashes[normKey]
-			if !exists || wantHash == "" || gotHash != wantHash {
-				return fail(fmt.Errorf("%w: file %q mismatch (got=%q, want=%q)", ErrSnapshotMaterializationMismatch, normKey, gotHash, wantHash))
+			if strings.HasPrefix(wantHash, "git:") {
+				gotGitHash, gitOK := verifiedGitHashes[normKey]
+				if !gitOK || gotGitHash != wantHash {
+					return fail(fmt.Errorf("%w: file %q git blob mismatch (got=%q, want=%q)", ErrSnapshotMaterializationMismatch, normKey, gotGitHash, wantHash))
+				}
+			} else if gotRawHash != wantHash {
+				return fail(fmt.Errorf("%w: file %q mismatch (got=%q, want=%q)", ErrSnapshotMaterializationMismatch, normKey, gotRawHash, wantHash))
 			}
 		}
 		if len(filesToCopy) == 0 {
@@ -684,6 +924,17 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 	}, nil
 }
 
+func needsSnapshotPathNormalization(p string) bool {
+	return strings.TrimSpace(p) != p ||
+		strings.ContainsRune(p, '\\') ||
+		strings.Contains(p, "//") ||
+		strings.Contains(p, "/.") ||
+		strings.HasPrefix(p, "./") ||
+		strings.HasSuffix(p, "/") ||
+		p == "." ||
+		p == ".."
+}
+
 func lookupFileHash(hashes map[string]string, filePath string) (string, bool) {
 	if len(hashes) == 0 {
 		return "", false
@@ -699,6 +950,9 @@ func lookupFileHash(hashes map[string]string, filePath string) (string, bool) {
 		return v, true
 	}
 	for k, v := range hashes {
+		if !needsSnapshotPathNormalization(k) {
+			continue
+		}
 		if kn, kerr := normalizeSnapshotRelPath(k); kerr == nil && kn == norm {
 			return v, true
 		}

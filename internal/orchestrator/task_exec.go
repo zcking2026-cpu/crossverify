@@ -191,7 +191,7 @@ func detectConsequentialOperations(
 		reasons = append(reasons, consequentialReasonExternalDeploy)
 	}
 
-	if len(declaredAffectedFiles) > 0 {
+	if len(targetPaths) > 0 {
 		allowed := make(map[string]bool, len(declaredAffectedFiles))
 		for _, af := range declaredAffectedFiles {
 			norm := normalizeRelSlash(af)
@@ -783,16 +783,18 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		}
 	}
 
-	if _, err := execLease.AcquireLease(wsHash, pol.CanonicalWorkspace, auditID, targetTask.ID, attemptID, defaultExecutionLeaseTTLSeconds); err != nil {
+	acquiredLease, err := execLease.AcquireLease(wsHash, pol.CanonicalWorkspace, auditID, targetTask.ID, attemptID, defaultExecutionLeaseTTLSeconds)
+	if err != nil {
 		return nil, err
 	}
+	ownerToken := acquiredLease.OwnerToken
 	leaseReleased := false
 	leaseKeepHeld := false
 	defer func() {
 		if leaseReleased || leaseKeepHeld {
 			return
 		}
-		_ = execLease.ReleaseLease(wsHash, attemptID)
+		_ = execLease.ReleaseLease(wsHash, attemptID, ownerToken)
 	}()
 
 	// 7. Stage & Run Uniform Confined Tests (F-012).
@@ -886,7 +888,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		}); uerr != nil {
 			return nil, fmt.Errorf("%w (also failed persisting failed attempt: %v)", execFailureErr, uerr)
 		}
-		if rerr := execLease.ReleaseLease(wsHash, attemptID); rerr == nil {
+		if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr == nil {
 			leaseReleased = true
 		}
 		return nil, execFailureErr
@@ -983,7 +985,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			if uerr != nil {
 				return nil, uerr
 			}
-			if rerr := execLease.ReleaseLease(wsHash, attemptID); rerr != nil {
+			if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr != nil {
 				return nil, fmt.Errorf("release execution lease while awaiting confirmation: %w", rerr)
 			}
 			leaseReleased = true
@@ -1055,7 +1057,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		UpdatedAt:               promNow,
 	}
 
-	leaseWithIntent, err := execLease.BeginPromotionIntent(wsHash, attemptID, intent)
+	leaseWithIntent, err := execLease.BeginPromotionIntent(wsHash, attemptID, ownerToken, intent)
 	if err != nil {
 		return nil, fmt.Errorf("begin durable promotion intent: %w", err)
 	}
@@ -1085,6 +1087,28 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		UpdatedAt:              promNow,
 	}
 
+	markPromotionInterruptedInCollab := func(reason string) {
+		_, _ = tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			cIdx := findTaskIdxByID(st.Tasks, taskID)
+			if cIdx < 0 {
+				return nil
+			}
+			t := &st.Tasks[cIdx]
+			if t.ActiveExecution != nil && t.ActiveExecution.AttemptID == attemptID {
+				intNow := time.Now().UTC()
+				t.ActiveExecution.Status = types.TaskExecPromotionInterrupted
+				t.ActiveExecution.LastError = reason
+				t.ActiveExecution.UpdatedAt = intNow
+				if t.ActiveExecution.PromotionIntent != nil {
+					t.ActiveExecution.PromotionIntent.Status = types.PromotionIntentInterrupted
+					t.ActiveExecution.PromotionIntent.UpdatedAt = intNow
+				}
+				t.UpdatedAt = intNow
+			}
+			return nil
+		})
+	}
+
 	if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
 		if st.ActiveAttempt != nil {
 			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
@@ -1103,9 +1127,10 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		return nil
 	}); uerr != nil {
 		// Zero live workspace bytes were touched yet: release unused intent cleanly.
-		if _, cerr := execLease.CommitPromotionIntent(wsHash, attemptID); cerr == nil {
-			if rerr := execLease.ReleaseLease(wsHash, attemptID); rerr == nil {
+		if _, cerr := execLease.CommitPromotionIntent(wsHash, attemptID, ownerToken); cerr == nil {
+			if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr == nil {
 				leaseReleased = true
+				leaseKeepHeld = false
 			}
 		}
 		return nil, uerr
@@ -1114,37 +1139,18 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	// Apply edits atomically to the live workspace.
 	if applyErr := sandbox.ApplyEditsToWorkspaceAtomic(sb, normEdits, bundlePreHashes); applyErr != nil {
 		redactedApplyErr := redactSecretString(applyErr.Error())
-		_, _ = execLease.QuarantineLease(wsHash, attemptID, redactedApplyErr, types.PromotionIntentInterrupted)
-		_, _ = tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
-			cIdx := findTaskIdxByID(st.Tasks, taskID)
-			if cIdx < 0 {
-				return nil
-			}
-			t := &st.Tasks[cIdx]
-			if t.ActiveExecution != nil && t.ActiveExecution.AttemptID == attemptID {
-				intNow := time.Now().UTC()
-				t.ActiveExecution.Status = types.TaskExecPromotionInterrupted
-				t.ActiveExecution.LastError = redactedApplyErr
-				t.ActiveExecution.UpdatedAt = intNow
-				if t.ActiveExecution.PromotionIntent != nil {
-					t.ActiveExecution.PromotionIntent.Status = types.PromotionIntentInterrupted
-					t.ActiveExecution.PromotionIntent.UpdatedAt = intNow
-				}
-				t.UpdatedAt = intNow
-			}
-			return nil
-		})
+		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactedApplyErr, types.PromotionIntentInterrupted)
+		markPromotionInterruptedInCollab(redactedApplyErr)
 		return nil, fmt.Errorf("atomic workspace promotion failed (workspace quarantined): %w", applyErr)
 	}
 
-	if _, cerr := execLease.CommitPromotionIntent(wsHash, attemptID); cerr != nil {
-		_, _ = execLease.QuarantineLease(wsHash, attemptID, cerr.Error(), types.PromotionIntentInterrupted)
-		return nil, fmt.Errorf("commit promotion intent: %w", cerr)
-	}
-
+	// Keep PROMOTING intent recoverable until TaskImplemented + post-write snapshot are durably saved in CollabStore.
 	implSnap, snapErr := captureWorkspaceSnapshot(sb, targetTask.AffectedFiles)
 	if snapErr != nil {
-		return nil, fmt.Errorf("capture post-promotion workspace snapshot: %w", snapErr)
+		redactedSnapErr := redactSecretString(snapErr.Error())
+		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactedSnapErr, types.PromotionIntentInterrupted)
+		markPromotionInterruptedInCollab(redactedSnapErr)
+		return nil, fmt.Errorf("capture post-promotion workspace snapshot (workspace quarantined): %w", snapErr)
 	}
 	implSnapSHA := computeEffectiveTaskSnapshotSHA(targetTask.AffectedFiles, implSnap.fullSnapshotSHA, implSnap.fullFileHashes)
 	implFileHashes := extractTrackedFileHashes(targetTask.AffectedFiles, implSnap.fullFileHashes)
@@ -1215,10 +1221,22 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		redactedSaveErr := redactSecretString(err.Error())
+		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactedSaveErr, types.PromotionIntentInterrupted)
+		markPromotionInterruptedInCollab(redactedSaveErr)
+		return nil, fmt.Errorf("persist implemented task after workspace promotion (workspace quarantined): %w", err)
 	}
 
-	if rerr := execLease.ReleaseLease(wsHash, attemptID); rerr != nil {
+	if cerr := tc.runOnBeforeCommitPromotion(auditID, targetTask.ID, attemptID); cerr != nil {
+		return nil, cerr
+	}
+
+	if _, cerr := execLease.CommitPromotionIntent(wsHash, attemptID, ownerToken); cerr != nil {
+		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactSecretString(cerr.Error()), types.PromotionIntentInterrupted)
+		return nil, fmt.Errorf("commit promotion intent: %w", cerr)
+	}
+
+	if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr != nil {
 		return nil, fmt.Errorf("release workspace execution lease after promotion: %w", rerr)
 	}
 	leaseReleased = true
@@ -1313,6 +1331,9 @@ func (tc *tasksCoordinator) pauseTask(
 						(lease.PromotionIntent != nil && lease.PromotionIntent.Status == types.PromotionIntentPromoting) {
 						return fmt.Errorf("cannot pause task %s while workspace execution lease is %s or PROMOTING", t.ID, lease.Status)
 					}
+					if lease.Status == types.WorkspaceLeaseActive {
+						return fmt.Errorf("%w: cannot pause task %s while active execution holds workspace lease (%s)", session.ErrWorkspaceLeaseBusy, t.ID, ae.AttemptID)
+					}
 				}
 			}
 
@@ -1344,14 +1365,6 @@ func (tc *tasksCoordinator) pauseTask(
 		})
 		if err != nil {
 			return nil, err
-		}
-
-		if !replayed && wsHash != "" && execLease != nil && pausedAttempt != nil {
-			if rerr := execLease.ReleaseLease(wsHash, pausedAttempt.AttemptID); rerr != nil &&
-				!errors.Is(rerr, session.ErrWorkspaceLeaseNotFound) &&
-				!errors.Is(rerr, session.ErrWorkspaceLeaseMismatch) {
-				return nil, fmt.Errorf("release non-promoting execution lease during pause: %w", rerr)
-			}
 		}
 
 		return buildExecTasksResponse(auditID, updatedCS, updatedTask, detailMode, replayed, nil, nil, pausedAttempt, false, nil), nil
@@ -1458,26 +1471,26 @@ func (tc *tasksCoordinator) rollbackTask(
 			return nil, fmt.Errorf("no promotion intent found to roll back for task %s", targetTask.ID)
 		}
 		targetAttemptID := intent.AttemptID
+		if execLease == nil {
+			return nil, errors.New("execution lease store is not initialized for rollback")
+		}
+		recoveryToken, _, cerr := execLease.ClaimRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, os.Getpid())
+		if cerr != nil {
+			return nil, fmt.Errorf("claim recovery lease for task %s attempt %s: %w", targetTask.ID, targetAttemptID, cerr)
+		}
+		recoveryFinalized := false
+		defer func() {
+			if !recoveryFinalized {
+				_ = execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, false, "rollback aborted before completion")
+			}
+		}()
 
 		entries, hasConflicts, err := sandbox.RollbackFromVerifiedBackupBundle(sb, *intent)
 		if err != nil {
-			return nil, fmt.Errorf("rollback from verified backup bundle: %w", err)
-		}
-
-		if execLease != nil {
-			lease, lerr := execLease.LoadLeaseArtifactFree(wsHash)
-			if lerr == nil && lease != nil && lease.Status == types.WorkspaceLeaseQuarantined {
-				if !hasConflicts || req.Reconcile {
-					if rerr := execLease.ReconcileQuarantine(wsHash); rerr != nil && !errors.Is(rerr, session.ErrWorkspaceLeaseNotFound) {
-						return nil, fmt.Errorf("reconcile quarantined workspace lease: %w", rerr)
-					}
-				} else if lease.AttemptID == targetAttemptID {
-					if _, qerr := execLease.QuarantineLease(wsHash, targetAttemptID, "rollback conflict detected", types.PromotionIntentRollbackConflict); qerr != nil &&
-						!errors.Is(qerr, session.ErrWorkspaceLeaseNotFound) {
-						return nil, fmt.Errorf("mark quarantined lease rollback conflict: %w", qerr)
-					}
-				}
+			if compErr := execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, false, redactSecretString(err.Error())); compErr == nil {
+				recoveryFinalized = true
 			}
+			return nil, fmt.Errorf("rollback from verified backup bundle: %w", err)
 		}
 
 		if hasConflicts && !req.Reconcile {
@@ -1511,6 +1524,9 @@ func (tc *tasksCoordinator) rollbackTask(
 			t := &st.Tasks[cIdx]
 			if t.Revision != expectedTaskRev {
 				return fmt.Errorf("%w: task %s revision changed from %d to %d during rollback", collab.ErrTaskRevisionMismatch, t.ID, expectedTaskRev, t.Revision)
+			}
+			if serr := tc.runOnBeforeRollbackSave(auditID, targetTask.ID, targetAttemptID); serr != nil {
+				return serr
 			}
 
 			now := time.Now().UTC()
@@ -1625,8 +1641,21 @@ func (tc *tasksCoordinator) rollbackTask(
 			return nil
 		})
 		if err != nil {
+			if compErr := execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, false, redactSecretString(err.Error())); compErr == nil {
+				recoveryFinalized = true
+			}
 			return nil, err
 		}
+
+		clearQuarantine := !hasConflicts || req.Reconcile
+		updatedReason := ""
+		if !clearQuarantine {
+			updatedReason = "rollback conflict detected"
+		}
+		if compErr := execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, clearQuarantine, updatedReason); compErr != nil {
+			return nil, fmt.Errorf("complete recovery lease after rollback: %w", compErr)
+		}
+		recoveryFinalized = true
 
 		// Best-effort Knowledge Graph refresh after lock release when files changed on disk.
 		if !replayed {

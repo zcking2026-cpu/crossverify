@@ -542,6 +542,7 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 		Proposal: &transport.DiscussProposalInput{
 			Title:         "Evidence-grounded resolution",
 			Summary:       "Resolve contested finding directly from workspace source invariants",
+			Approach:      "Inspect exact workspace lines and verify invariants before confirming or rejecting the contested claim.",
 			AffectedFiles: affectedFiles,
 		},
 	}, nil)
@@ -894,6 +895,7 @@ func buildBenchmarkConfig(wsDir string, gt *GroundTruth) (*config.Config, error)
 	cfg.Defaults.WaitSeconds = matchedReplayWaitSeconds
 	cfg.Defaults.MaxRounds = 3
 	cfg.Defaults.ReviewerCount = 2
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
 
 	pricingOpenAI := &types.ModelPricing{InputPer1M: 2.50, OutputPer1M: 10.00, FixedPerCallUSD: 0.001}
 	pricingGoogle := &types.ModelPricing{InputPer1M: 1.25, OutputPer1M: 5.00, FixedPerCallUSD: 0.001}
@@ -937,6 +939,7 @@ func buildBenchmarkConfig(wsDir string, gt *GroundTruth) (*config.Config, error)
 		"test": {
 			Cmd:            []string{"go", "test", "-count=1", "./..."},
 			TimeoutSeconds: 30,
+			ExecutionSafe:  true,
 		},
 	}
 	if gt != nil {
@@ -958,6 +961,7 @@ func buildBenchmarkConfig(wsDir string, gt *GroundTruth) (*config.Config, error)
 			cmds[cid] = types.VerifyCommand{
 				Cmd:            slices.Clone(it.CheckCommandArgs),
 				TimeoutSeconds: 15,
+				ExecutionSafe:  true,
 			}
 		}
 	}

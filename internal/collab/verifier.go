@@ -1532,25 +1532,12 @@ func hasConfirmedFindingCheckEvidence(fe types.FindingEnrichment, evidence []typ
 		return false
 	}
 	fid := strings.TrimSpace(fe.FindingID)
-	if fid == "" {
+	if fid == "" || len(evidence) == 0 {
 		return false
 	}
-	wantSnap := strings.TrimSpace(fe.ValidationSnapshotSHA)
-	for _, ev := range evidence {
-		if !ev.ServerObserved || !ev.ClaimVerified || ev.ProofSource != "finding_check" {
-			continue
-		}
-		if strings.TrimSpace(ev.SnapshotSHA) == "" || strings.TrimSpace(ev.CheckDigest) == "" {
-			continue
-		}
-		if wantSnap != "" && strings.TrimSpace(ev.SnapshotSHA) != wantSnap {
-			continue
-		}
-		if slices.Contains(ev.FindingIDs, fid) {
-			return true
-		}
-	}
-	return false
+	// Enforce the exact same finding-owned EvidenceRefs, CheckDigest, and full predicate
+	// coverage checks as ReplayAuditState (F-005).
+	return HasClaimVerifiedEvidence(fid, map[string]types.FindingEnrichment{fid: fe}, evidence)
 }
 
 func isDirectServerEvidenceKind(kind types.EvidenceKind) bool {

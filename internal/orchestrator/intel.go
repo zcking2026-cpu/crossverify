@@ -164,6 +164,8 @@ func (ic *intelCoordinator) syncAndCommit(
 	forceFull bool,
 	maxFiles int,
 ) (*persistence.KnowledgeGraphRecord, error) {
+	backfill := ic.collectBackfillDecisionsArtifactFree(pol.CanonicalWorkspace)
+
 	var (
 		expectedGen   int64
 		existingGraph *types.ProjectKnowledgeGraph
@@ -188,6 +190,7 @@ func (ic *intelCoordinator) syncAndCommit(
 	if err != nil {
 		return nil, err
 	}
+	applyBackfillDecisionsToGraph(sb, synced, backfill)
 
 	committed, err := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
 	if err != nil {
@@ -417,6 +420,19 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 		}
 	}
 
+	backfill := ic.collectBackfillDecisionsArtifactFree(pol.CanonicalWorkspace)
+	if len(backfill) > 0 && rec != nil {
+		// Re-load generation after scanning sessions/collabs so CAS window excludes cross-session disk reads.
+		if refreshed, rerr := ic.knowledge.Load(pol.WorkspaceHash); rerr == nil && refreshed != nil {
+			expectedGen = refreshed.Generation
+			existingGraph = refreshed.Graph
+			if refreshed.Graph != nil && refreshed.Graph.DenyPolicyDigest == liveDigest {
+				cloned := types.CloneProjectKnowledgeGraph(*refreshed.Graph)
+				return &cloned, nil, nil
+			}
+		}
+	}
+
 	synced, err := intel.SyncGraph(ctx, graphSB, existingGraph, intel.SyncOptions{
 		WorkspaceHash: pol.WorkspaceHash,
 		WorkspacePath: pol.CanonicalWorkspace,
@@ -426,6 +442,7 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 	if err != nil {
 		return nil, nil, fmt.Errorf("sync knowledge graph for audit context: %w", err)
 	}
+	applyBackfillDecisionsToGraph(graphSB, synced, backfill)
 	committed, cerr := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
 	if cerr != nil {
 		if errors.Is(cerr, session.ErrKnowledgeGenerationMismatch) {
@@ -837,6 +854,69 @@ func sameCanonicalWorkspace(a, b string) bool {
 		return strings.EqualFold(a, b)
 	}
 	return a == b
+}
+
+type backfillDecisionEntry struct {
+	record         types.DecisionRecord
+	candidatePaths []string
+}
+
+// collectBackfillDecisionsArtifactFree scans existing same-workspace sessions and collab sidecars
+// strictly artifact-free (ZERO .lock files created), returning verified DecisionRecords with their
+// candidate paths ready for UpsertDecisionInGraph without holding any CAS window open.
+func (ic *intelCoordinator) collectBackfillDecisionsArtifactFree(canonicalWorkspace string) []backfillDecisionEntry {
+	if ic == nil || ic.store == nil || ic.collab == nil || strings.TrimSpace(canonicalWorkspace) == "" {
+		return nil
+	}
+	auditIDs, err := ic.store.ListAuditIDsArtifactFree()
+	if err != nil || len(auditIDs) == 0 {
+		return nil
+	}
+	sort.Strings(auditIDs)
+	var entries []backfillDecisionEntry
+	for _, aid := range auditIDs {
+		// Load tiny collab sidecar first so sessions with zero decisions avoid decoding Session JSON.
+		cs, cerr := ic.collab.LoadArtifactFree(aid)
+		if cerr != nil || cs == nil || len(cs.Decisions) == 0 {
+			continue
+		}
+		sess, serr := ic.store.LoadArtifactFree(aid)
+		if serr != nil || sess == nil {
+			continue
+		}
+		sessWS := canonicalizeSessionWorkspacePath(session.ResolveSessionWorkspace(sess))
+		if !sameCanonicalWorkspace(sessWS, canonicalWorkspace) {
+			continue
+		}
+		for _, dec := range cs.Decisions {
+			if collab.VerifyDecisionDigest(dec) != nil {
+				continue
+			}
+			candidatePaths := collectDecisionCandidatePaths(cs, dec)
+			if len(candidatePaths) == 0 {
+				continue
+			}
+			entries = append(entries, backfillDecisionEntry{
+				record:         dec,
+				candidatePaths: candidatePaths,
+			})
+		}
+	}
+	return entries
+}
+
+func applyBackfillDecisionsToGraph(
+	sb *sandbox.Sandbox,
+	graph *types.ProjectKnowledgeGraph,
+	entries []backfillDecisionEntry,
+) {
+	if sb == nil || graph == nil || len(entries) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	for _, entry := range entries {
+		intel.UpsertDecisionInGraph(graph, sb, entry.record, entry.candidatePaths, now)
+	}
 }
 
 // loadCrossSessionRefsArtifactFree scans existing sessions and collaboration sidecars strictly

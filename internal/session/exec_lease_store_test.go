@@ -70,21 +70,23 @@ func TestExecutionLeaseStoreNilZeroLazyAndReadOnlyNoArtifacts(t *testing.T) {
 	t0 := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
 
 	for name, err := range map[string]error{
-		"nil LeasePath":           func() error { _, e := (*ExecutionLeaseStore)(nil).LeasePath(wsHash); return e }(),
-		"zero LeasePath":          func() error { _, e := (&ExecutionLeaseStore{}).LeasePath(wsHash); return e }(),
-		"nil AcquireLease":        func() error { _, e := (*ExecutionLeaseStore)(nil).AcquireLease(wsHash, "/ws", "aud", "t1", "att", 60); return e }(),
-		"zero HeartbeatLease":     func() error { _, e := (&ExecutionLeaseStore{}).HeartbeatLease(wsHash, "att"); return e }(),
-		"nil BeginPromotion":      func() error { _, e := (*ExecutionLeaseStore)(nil).BeginPromotionIntent(wsHash, "att", types.PromotionIntent{}); return e }(),
-		"nil CommitPromotion":     func() error { _, e := (*ExecutionLeaseStore)(nil).CommitPromotionIntent(wsHash, "att"); return e }(),
-		"nil QuarantineLease":     func() error { _, e := (*ExecutionLeaseStore)(nil).QuarantineLease(wsHash, "att", "r", ""); return e }(),
-		"nil ReconcileQuarantine": (*ExecutionLeaseStore)(nil).ReconcileQuarantine(wsHash),
-		"nil ReleaseLease":        (*ExecutionLeaseStore)(nil).ReleaseLease(wsHash, "att"),
-		"nil LoadArtifactFree":    func() error { _, e := (*ExecutionLeaseStore)(nil).LoadLeaseArtifactFree(wsHash); return e }(),
-		"nil RecoverAllLeases":    func() error { _, _, e := (*ExecutionLeaseStore)(nil).RecoverAllLeases(); return e }(),
-		"nil SaveTaskApproval":    func() error { _, e := (*ExecutionLeaseStore)(nil).SaveTaskApproval(makeValidTaskApproval(wsHash, t0)); return e }(),
-		"nil FindTaskApproval":    func() error { _, e := (*ExecutionLeaseStore)(nil).FindValidTaskApproval(wsHash, "a", "t", 1, "d", t0); return e }(),
-		"nil SaveConfirm":         func() error { _, e := (*ExecutionLeaseStore)(nil).SaveConsequentialConfirmation(makeValidConsequentialConfirmation(wsHash, t0)); return e }(),
-		"nil FindConfirm":         func() error { _, e := (*ExecutionLeaseStore)(nil).FindValidConsequentialConfirmation(wsHash, "a", "t", 1, "att", "b", "p", "d", t0); return e }(),
+		"nil LeasePath":                    func() error { _, e := (*ExecutionLeaseStore)(nil).LeasePath(wsHash); return e }(),
+		"zero LeasePath":                   func() error { _, e := (&ExecutionLeaseStore{}).LeasePath(wsHash); return e }(),
+		"nil AcquireLease":                 func() error { _, e := (*ExecutionLeaseStore)(nil).AcquireLease(wsHash, "/ws", "aud", "t1", "att", 60); return e }(),
+		"zero HeartbeatLease":              func() error { _, e := (&ExecutionLeaseStore{}).HeartbeatLease(wsHash, "att", "own_x"); return e }(),
+		"nil BeginPromotion":               func() error { _, e := (*ExecutionLeaseStore)(nil).BeginPromotionIntent(wsHash, "att", "own_x", types.PromotionIntent{}); return e }(),
+		"nil CommitPromotion":              func() error { _, e := (*ExecutionLeaseStore)(nil).CommitPromotionIntent(wsHash, "att", "own_x"); return e }(),
+		"nil QuarantineLease":              func() error { _, e := (*ExecutionLeaseStore)(nil).QuarantineLease(wsHash, "att", "own_x", "r", ""); return e }(),
+		"nil ClaimRecoveryLease":           func() error { _, _, e := (*ExecutionLeaseStore)(nil).ClaimRecoveryLease(wsHash, "aud", "t1", "att", 1); return e }(),
+		"nil CompleteRecoveryLease":        (*ExecutionLeaseStore)(nil).CompleteRecoveryLease(wsHash, "aud", "t1", "att", "rec_x", true, ""),
+		"nil ReconcileQuarantineForAttempt": (*ExecutionLeaseStore)(nil).ReconcileQuarantineForAttempt(wsHash, "aud", "t1", "att", "rec_x"),
+		"nil ReleaseLease":                 (*ExecutionLeaseStore)(nil).ReleaseLease(wsHash, "att", "own_x"),
+		"nil LoadArtifactFree":             func() error { _, e := (*ExecutionLeaseStore)(nil).LoadLeaseArtifactFree(wsHash); return e }(),
+		"nil RecoverAllLeases":             func() error { _, _, e := (*ExecutionLeaseStore)(nil).RecoverAllLeases(); return e }(),
+		"nil SaveTaskApproval":             func() error { _, e := (*ExecutionLeaseStore)(nil).SaveTaskApproval(makeValidTaskApproval(wsHash, t0)); return e }(),
+		"nil FindTaskApproval":             func() error { _, e := (*ExecutionLeaseStore)(nil).FindValidTaskApproval(wsHash, "a", "t", 1, "d", t0); return e }(),
+		"nil SaveConfirm":                  func() error { _, e := (*ExecutionLeaseStore)(nil).SaveConsequentialConfirmation(makeValidConsequentialConfirmation(wsHash, t0)); return e }(),
+		"nil FindConfirm":                  func() error { _, e := (*ExecutionLeaseStore)(nil).FindValidConsequentialConfirmation(wsHash, "a", "t", 1, "att", "b", "p", "d", t0); return e }(),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "not initialized") {
 			t.Fatalf("%s error = %v, want initialized error", name, err)
@@ -124,14 +126,17 @@ func TestExecutionLeaseStoreNilZeroLazyAndReadOnlyNoArtifacts(t *testing.T) {
 	}
 
 	// Mutating operations on absent lease must also fail with ErrWorkspaceLeaseNotFound without creating dirs.
-	if _, err := store.HeartbeatLease(wsHash, "att_1"); !errors.Is(err, ErrWorkspaceLeaseNotFound) || !errors.Is(err, os.ErrNotExist) {
+	if _, err := store.HeartbeatLease(wsHash, "att_1", "own_absent"); !errors.Is(err, ErrWorkspaceLeaseNotFound) || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("HeartbeatLease(absent) = %v, want ErrWorkspaceLeaseNotFound + os.ErrNotExist", err)
 	}
-	if err := store.ReleaseLease(wsHash, "att_1"); !errors.Is(err, ErrWorkspaceLeaseNotFound) {
+	if err := store.ReleaseLease(wsHash, "att_1", "own_absent"); !errors.Is(err, ErrWorkspaceLeaseNotFound) {
 		t.Fatalf("ReleaseLease(absent) = %v, want ErrWorkspaceLeaseNotFound", err)
 	}
-	if err := store.ReconcileQuarantine(wsHash); !errors.Is(err, ErrWorkspaceLeaseNotFound) {
-		t.Fatalf("ReconcileQuarantine(absent) = %v, want ErrWorkspaceLeaseNotFound", err)
+	if err := store.ReconcileQuarantineForAttempt(wsHash, "aud_1", "task_1", "att_1", "rec_absent"); !errors.Is(err, ErrWorkspaceLeaseNotFound) {
+		t.Fatalf("ReconcileQuarantineForAttempt(absent) = %v, want ErrWorkspaceLeaseNotFound", err)
+	}
+	if err := store.CompleteRecoveryLease(wsHash, "aud_1", "task_1", "att_1", "rec_absent", true, ""); !errors.Is(err, ErrWorkspaceLeaseNotFound) {
+		t.Fatalf("CompleteRecoveryLease(absent) = %v, want ErrWorkspaceLeaseNotFound", err)
 	}
 
 	if _, err := os.Stat(sessionsDir); !errors.Is(err, os.ErrNotExist) {
@@ -226,7 +231,7 @@ func TestExecutionLeaseStoreAcquireMutualExclusionConcurrentRace(t *testing.T) {
 	}
 }
 
-func TestExecutionLeaseStoreLifecycleHeartbeatTTLAndReentrantRefresh(t *testing.T) {
+func TestExecutionLeaseStoreLifecycleHeartbeatTTLAndOwnerToken(t *testing.T) {
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	now := time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC)
@@ -243,7 +248,7 @@ func TestExecutionLeaseStoreLifecycleHeartbeatTTLAndReentrantRefresh(t *testing.
 	if err != nil {
 		t.Fatalf("AcquireLease initial: %v", err)
 	}
-	if l1.OwnerPID != 4001 || l1.Status != types.WorkspaceLeaseActive || !l1.AcquiredAt.Equal(now) || !l1.HeartbeatAt.Equal(now) {
+	if l1.OwnerPID != 4001 || l1.Status != types.WorkspaceLeaseActive || !l1.AcquiredAt.Equal(now) || !l1.HeartbeatAt.Equal(now) || !strings.HasPrefix(l1.OwnerToken, "own_") {
 		t.Fatalf("unexpected initial lease: %+v", l1)
 	}
 
@@ -259,34 +264,35 @@ func TestExecutionLeaseStoreLifecycleHeartbeatTTLAndReentrantRefresh(t *testing.
 		t.Fatalf("AcquireLease(different attempt, same live PID) = %v, want ErrWorkspaceLeaseBusy", err)
 	}
 
-	// Heartbeat fails on wrong attemptID or wrong OwnerPID.
-	if _, err := store.HeartbeatLease(wsHash, "att_wrong"); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
+	// Same PID + SAME attemptID MUST ALSO FAIL CLOSED with ErrWorkspaceLeaseBusy while live and non-expired (F-003).
+	if _, err := store.AcquireLease(wsHash, "/repo/life", "aud_1", "task_1", "att_1", 30); !errors.Is(err, ErrWorkspaceLeaseBusy) {
+		t.Fatalf("AcquireLease(same attempt, same live PID) = %v, want ErrWorkspaceLeaseBusy", err)
+	}
+
+	// Heartbeat fails on wrong attemptID, wrong OwnerToken, empty OwnerToken, or wrong OwnerPID.
+	if _, err := store.HeartbeatLease(wsHash, "att_wrong", l1.OwnerToken); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
 		t.Fatalf("HeartbeatLease(wrong attempt) = %v, want ErrWorkspaceLeaseMismatch", err)
 	}
+	if _, err := store.HeartbeatLease(wsHash, "att_1", "own_wrong"); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("HeartbeatLease(wrong ownerToken) = %v, want ErrLeaseOwnerMismatch", err)
+	}
+	if _, err := store.HeartbeatLease(wsHash, "att_1", ""); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("HeartbeatLease(empty ownerToken) = %v, want ErrLeaseOwnerMismatch", err)
+	}
 	curPID = 4002
-	if _, err := store.HeartbeatLease(wsHash, "att_1"); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
-		t.Fatalf("HeartbeatLease(wrong pid) = %v, want ErrWorkspaceLeaseMismatch", err)
+	if _, err := store.HeartbeatLease(wsHash, "att_1", l1.OwnerToken); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("HeartbeatLease(wrong pid) = %v, want ErrLeaseOwnerMismatch", err)
 	}
 
-	// Re-entrant AcquireLease by same attemptID & OwnerPID refreshes HeartbeatAt.
+	// HeartbeatLease with matching attemptID, OwnerPID, and OwnerToken advances HeartbeatAt.
 	curPID = 4001
 	now = now.Add(15 * time.Second)
-	refreshed, err := store.AcquireLease(wsHash, "/repo/life", "aud_1", "task_1", "att_1", 30)
-	if err != nil {
-		t.Fatalf("AcquireLease(re-entrant): %v", err)
-	}
-	if !refreshed.AcquiredAt.Equal(l1.AcquiredAt) || !refreshed.HeartbeatAt.Equal(now) {
-		t.Fatalf("re-entrant AcquireLease did not refresh HeartbeatAt properly: %+v", refreshed)
-	}
-
-	// HeartbeatLease advances HeartbeatAt.
-	now = now.Add(10 * time.Second)
-	hb, err := store.HeartbeatLease(wsHash, "att_1")
+	hb, err := store.HeartbeatLease(wsHash, "att_1", l1.OwnerToken)
 	if err != nil {
 		t.Fatalf("HeartbeatLease: %v", err)
 	}
-	if !hb.HeartbeatAt.Equal(now) {
-		t.Fatalf("HeartbeatLease HeartbeatAt = %v, want %v", hb.HeartbeatAt, now)
+	if !hb.AcquiredAt.Equal(l1.AcquiredAt) || !hb.HeartbeatAt.Equal(now) || hb.OwnerToken != l1.OwnerToken {
+		t.Fatalf("HeartbeatLease did not refresh HeartbeatAt properly: %+v", hb)
 	}
 
 	// Just before TTL expiration (29s after last heartbeat), another live PID gets ErrWorkspaceLeaseBusy.
@@ -296,14 +302,18 @@ func TestExecutionLeaseStoreLifecycleHeartbeatTTLAndReentrantRefresh(t *testing.
 		t.Fatalf("AcquireLease(unexpired) = %v, want ErrWorkspaceLeaseBusy", err)
 	}
 
-	// At exact TTL expiration (now == HeartbeatAt + 30s) for non-promoting lease, pid 4002 replaces it cleanly.
+	// At exact TTL expiration (now == HeartbeatAt + 30s) for non-promoting lease, pid 4002 replaces it cleanly with a new OwnerToken.
 	now = hb.HeartbeatAt.Add(30 * time.Second)
 	l2, err := store.AcquireLease(wsHash, "/repo/life", "aud_1", "task_1", "att_2", 0)
 	if err != nil {
 		t.Fatalf("AcquireLease(expired non-promoting): %v", err)
 	}
-	if l2.AttemptID != "att_2" || l2.OwnerPID != 4002 || l2.LeaseTTLSeconds != 0 {
+	if l2.AttemptID != "att_2" || l2.OwnerPID != 4002 || l2.LeaseTTLSeconds != 0 || l2.OwnerToken == "" || l2.OwnerToken == l1.OwnerToken {
 		t.Fatalf("unexpected replaced lease: %+v", l2)
+	}
+	// Old ownerToken cannot touch replaced lease.
+	if _, err := store.HeartbeatLease(wsHash, "att_2", l1.OwnerToken); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("HeartbeatLease(stale ownerToken) = %v, want ErrLeaseOwnerMismatch", err)
 	}
 
 	// TTL <= 0 never expires while owner is alive.
@@ -313,11 +323,15 @@ func TestExecutionLeaseStoreLifecycleHeartbeatTTLAndReentrantRefresh(t *testing.
 		t.Fatalf("AcquireLease(ttl<=0 alive) = %v, want ErrWorkspaceLeaseBusy", err)
 	}
 
-	// ReleaseLease rejects wrong attemptID, succeeds on matching attemptID.
-	if err := store.ReleaseLease(wsHash, "att_wrong"); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
+	// ReleaseLease rejects wrong attemptID and wrong ownerToken, succeeds on matching owner.
+	curPID = 4002
+	if err := store.ReleaseLease(wsHash, "att_wrong", l2.OwnerToken); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
 		t.Fatalf("ReleaseLease(wrong attempt) = %v, want ErrWorkspaceLeaseMismatch", err)
 	}
-	if err := store.ReleaseLease(wsHash, "att_2"); err != nil {
+	if err := store.ReleaseLease(wsHash, "att_2", l1.OwnerToken); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("ReleaseLease(wrong ownerToken) = %v, want ErrLeaseOwnerMismatch", err)
+	}
+	if err := store.ReleaseLease(wsHash, "att_2", l2.OwnerToken); err != nil {
 		t.Fatalf("ReleaseLease(att_2): %v", err)
 	}
 	if _, err := store.LoadLeaseArtifactFree(wsHash); !errors.Is(err, os.ErrNotExist) {
@@ -341,7 +355,8 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 	wsLiveActive := testExecWorkspaceHash("ws-live-active")
 
 	// 1. Setup dead-PID PROMOTING lease for RecoverAllLeases test.
-	if _, err := store.AcquireLease(wsPromDeadRec, "/repo/1", "aud_1", "task_1", "att_p1", 60); err != nil {
+	lProm1, err := store.AcquireLease(wsPromDeadRec, "/repo/1", "aud_1", "task_1", "att_p1", 60)
+	if err != nil {
 		t.Fatalf("AcquireLease wsPromDeadRec: %v", err)
 	}
 	intent := types.PromotionIntent{
@@ -350,7 +365,7 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 		PreWriteHashes:          map[string]string{"a.go": "pre"},
 		ExpectedPostWriteHashes: map[string]string{"a.go": "post"},
 	}
-	withIntent, err := store.BeginPromotionIntent(wsPromDeadRec, "att_p1", intent)
+	withIntent, err := store.BeginPromotionIntent(wsPromDeadRec, "att_p1", lProm1.OwnerToken, intent)
 	if err != nil {
 		t.Fatalf("BeginPromotionIntent: %v", err)
 	}
@@ -366,12 +381,15 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 	}
 
 	// While ACTIVE + PROMOTING (even with live owner), ReleaseLease MUST refuse with ErrWorkspaceLeaseQuarantined!
-	if err := store.ReleaseLease(wsPromDeadRec, "att_p1"); !errors.Is(err, ErrWorkspaceLeaseQuarantined) {
+	if err := store.ReleaseLease(wsPromDeadRec, "att_p1", lProm1.OwnerToken); !errors.Is(err, ErrWorkspaceLeaseQuarantined) {
 		t.Fatalf("ReleaseLease(PROMOTING) = %v, want ErrWorkspaceLeaseQuarantined", err)
 	}
-	// ReconcileQuarantine MUST refuse while ACTIVE with live owner!
-	if err := store.ReconcileQuarantine(wsPromDeadRec); !errors.Is(err, ErrWorkspaceLeaseBusy) {
-		t.Fatalf("ReconcileQuarantine(ACTIVE live) = %v, want ErrWorkspaceLeaseBusy", err)
+	// ClaimRecoveryLease and ReconcileQuarantineForAttempt MUST refuse while ACTIVE with live owner!
+	if _, _, err := store.ClaimRecoveryLease(wsPromDeadRec, "aud_1", "task_1", "att_p1", 5002); !errors.Is(err, ErrWorkspaceLeaseBusy) {
+		t.Fatalf("ClaimRecoveryLease(ACTIVE live) = %v, want ErrWorkspaceLeaseBusy", err)
+	}
+	if err := store.ReconcileQuarantineForAttempt(wsPromDeadRec, "aud_1", "task_1", "att_p1", "rec_x"); !errors.Is(err, ErrWorkspaceLeaseBusy) {
+		t.Fatalf("ReconcileQuarantineForAttempt(ACTIVE live) = %v, want ErrWorkspaceLeaseBusy", err)
 	}
 
 	// 2. Setup dead-PID non-promoting lease and live-PID active lease.
@@ -387,9 +405,9 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 	alive[5001] = false
 	now = now.Add(5 * time.Minute)
 
-	// ReconcileQuarantine refuses an ACTIVE dead non-promoting lease because it is not QUARANTINED.
-	if err := store.ReconcileQuarantine(wsDeadNonProm); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
-		t.Fatalf("ReconcileQuarantine(ACTIVE dead) = %v, want ErrWorkspaceLeaseMismatch", err)
+	// ReconcileQuarantineForAttempt refuses an ACTIVE dead non-promoting lease because it is not QUARANTINED.
+	if err := store.ReconcileQuarantineForAttempt(wsDeadNonProm, "aud_2", "task_2", "att_dead_np", "rec_x"); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
+		t.Fatalf("ReconcileQuarantineForAttempt(ACTIVE dead) = %v, want ErrWorkspaceLeaseMismatch", err)
 	}
 
 	// Run RecoverAllLeases.
@@ -403,7 +421,8 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 	if quarantined[0].Status != types.WorkspaceLeaseQuarantined ||
 		quarantined[0].QuarantinedReason != quarantinedDeadPromotingReason ||
 		quarantined[0].PromotionIntent == nil ||
-		quarantined[0].PromotionIntent.Status != types.PromotionIntentInterrupted {
+		quarantined[0].PromotionIntent.Status != types.PromotionIntentInterrupted ||
+		quarantined[0].PromotionIntent.TargetFiles[0] != "a.go" {
 		t.Fatalf("unexpected quarantined lease record: %+v", quarantined[0])
 	}
 	if len(releasedDead) != 1 || releasedDead[0].WorkspaceHash != wsDeadNonProm || releasedDead[0].AttemptID != "att_dead_np" {
@@ -427,7 +446,7 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 	if _, err := store.AcquireLease(wsPromDeadRec, "/repo/1", "aud_1", "task_new", "att_new", 60); !errors.Is(err, ErrWorkspaceLeaseQuarantined) {
 		t.Fatalf("AcquireLease(QUARANTINED) = %v, want ErrWorkspaceLeaseQuarantined", err)
 	}
-	if err := store.ReleaseLease(wsPromDeadRec, "att_p1"); !errors.Is(err, ErrWorkspaceLeaseQuarantined) {
+	if err := store.ReleaseLease(wsPromDeadRec, "att_p1", lProm1.OwnerToken); !errors.Is(err, ErrWorkspaceLeaseQuarantined) {
 		t.Fatalf("ReleaseLease(QUARANTINED) = %v, want ErrWorkspaceLeaseQuarantined", err)
 	}
 
@@ -437,25 +456,30 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 		t.Fatalf("second RecoverAllLeases = (%+v, %+v, %v)", q2, r2, err)
 	}
 
-	// ReconcileQuarantine clears the quarantined lease, allowing a new AcquireLease.
-	if err := store.ReconcileQuarantine(wsPromDeadRec); err != nil {
-		t.Fatalf("ReconcileQuarantine: %v", err)
+	// ClaimRecoveryLease + ReconcileQuarantineForAttempt clears the quarantined lease, allowing a new AcquireLease.
+	recTok, claimed, err := store.ClaimRecoveryLease(wsPromDeadRec, "aud_1", "task_1", "att_p1", 5002)
+	if err != nil || !strings.HasPrefix(recTok, "rec_") || claimed == nil || claimed.PromotionIntent == nil {
+		t.Fatalf("ClaimRecoveryLease = (%q, %+v, %v)", recTok, claimed, err)
+	}
+	if err := store.ReconcileQuarantineForAttempt(wsPromDeadRec, "aud_1", "task_1", "att_p1", recTok); err != nil {
+		t.Fatalf("ReconcileQuarantineForAttempt: %v", err)
 	}
 	if _, err := store.LoadLeaseArtifactFree(wsPromDeadRec); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("LoadLeaseArtifactFree after ReconcileQuarantine = %v, want os.ErrNotExist", err)
+		t.Fatalf("LoadLeaseArtifactFree after ReconcileQuarantineForAttempt = %v, want os.ErrNotExist", err)
 	}
 	reacquired, err := store.AcquireLease(wsPromDeadRec, "/repo/1", "aud_1", "task_new", "att_new", 60)
 	if err != nil || reacquired.AttemptID != "att_new" {
-		t.Fatalf("AcquireLease after ReconcileQuarantine = (%+v, %v)", reacquired, err)
+		t.Fatalf("AcquireLease after ReconcileQuarantineForAttempt = (%+v, %v)", reacquired, err)
 	}
 
 	// 3. Test AcquireLease encountering a dead-PID PROMOTING lease directly (without prior RecoverAllLeases).
 	alive[5003] = true
 	curPID = 5003
-	if _, err := store.AcquireLease(wsPromDeadAcq, "/repo/4", "aud_4", "task_4", "att_p4", 60); err != nil {
+	lProm4, err := store.AcquireLease(wsPromDeadAcq, "/repo/4", "aud_4", "task_4", "att_p4", 60)
+	if err != nil {
 		t.Fatalf("AcquireLease wsPromDeadAcq: %v", err)
 	}
-	if _, err := store.BeginPromotionIntent(wsPromDeadAcq, "att_p4", types.PromotionIntent{TaskRevision: 1}); err != nil {
+	if _, err := store.BeginPromotionIntent(wsPromDeadAcq, "att_p4", lProm4.OwnerToken, types.PromotionIntent{TaskRevision: 1}); err != nil {
 		t.Fatalf("BeginPromotionIntent wsPromDeadAcq: %v", err)
 	}
 	alive[5003] = false
@@ -475,13 +499,14 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 	wsDeadCommitted := testExecWorkspaceHash("ws-dead-committed")
 	alive[5004] = true
 	curPID = 5004
-	if _, err := store.AcquireLease(wsDeadCommitted, "/repo/5", "aud_5", "task_5", "att_c1", 60); err != nil {
+	lDeadC, err := store.AcquireLease(wsDeadCommitted, "/repo/5", "aud_5", "task_5", "att_c1", 60)
+	if err != nil {
 		t.Fatalf("AcquireLease wsDeadCommitted: %v", err)
 	}
-	if _, err := store.BeginPromotionIntent(wsDeadCommitted, "att_c1", types.PromotionIntent{TaskRevision: 1}); err != nil {
+	if _, err := store.BeginPromotionIntent(wsDeadCommitted, "att_c1", lDeadC.OwnerToken, types.PromotionIntent{TaskRevision: 1}); err != nil {
 		t.Fatalf("BeginPromotionIntent wsDeadCommitted: %v", err)
 	}
-	committed, err := store.CommitPromotionIntent(wsDeadCommitted, "att_c1")
+	committed, err := store.CommitPromotionIntent(wsDeadCommitted, "att_c1", lDeadC.OwnerToken)
 	if err != nil || committed.PromotionIntent.Status != types.PromotionIntentCommitted {
 		t.Fatalf("CommitPromotionIntent = (%+v, %v)", committed, err)
 	}
@@ -492,8 +517,8 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 		t.Fatalf("AcquireLease(dead COMMITTED) = (%+v, %v)", replaced, err)
 	}
 
-	// 5. Test explicit QuarantineLease transition.
-	qExplicit, err := store.QuarantineLease(wsDeadCommitted, "att_c2", "rollback conflict on a.go", types.PromotionIntentRollbackConflict)
+	// 5. Test explicit owner-bound QuarantineLease transition.
+	qExplicit, err := store.QuarantineLease(wsDeadCommitted, "att_c2", replaced.OwnerToken, "rollback conflict on a.go", types.PromotionIntentRollbackConflict)
 	if err != nil {
 		t.Fatalf("QuarantineLease: %v", err)
 	}
@@ -823,5 +848,277 @@ func TestExecutionLeaseStoreSymlinkRefusal(t *testing.T) {
 		if _, err := store.FindValidTaskApproval(wsHash, "aud", "t1", 1, "dig", time.Now().UTC()); err == nil {
 			t.Fatalf("FindValidTaskApproval(symlink) expected error, got nil")
 		}
+	}
+}
+
+func TestExecutionLeaseStoreSamePIDSameAttemptConcurrentAcquireAndOwnerTokenEnforcement(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store := NewExecutionLeaseStore(sessionsDir)
+	t0 := time.Date(2026, 12, 5, 22, 30, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return t0 })
+	store.SetPIDAlive(func(pid int) bool { return pid == 6100 })
+	store.SetCurrentPID(func() int { return 6100 })
+
+	wsHash := testExecWorkspaceHash("ws-same-pid-same-att")
+	const sameAttemptID = "att_shared_001"
+
+	var (
+		wg        sync.WaitGroup
+		succeeded int32
+		busyCount int32
+		otherErr  atomic.Value
+		winner    atomic.Value
+	)
+
+	startGate := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			lease, err := store.AcquireLease(wsHash, "/repo/same", "aud_same", "task_same", sameAttemptID, 120)
+			if err == nil {
+				if lease == nil || lease.OwnerToken == "" || !strings.HasPrefix(lease.OwnerToken, "own_") {
+					otherErr.Store(fmt.Sprintf("winner lease missing OwnerToken: %+v", lease))
+					return
+				}
+				atomic.AddInt32(&succeeded, 1)
+				winner.Store(lease)
+				return
+			}
+			if errors.Is(err, ErrWorkspaceLeaseBusy) {
+				atomic.AddInt32(&busyCount, 1)
+				return
+			}
+			otherErr.Store(fmt.Sprintf("unexpected AcquireLease err: %v", err))
+		}()
+	}
+	close(startGate)
+	wg.Wait()
+
+	if v := otherErr.Load(); v != nil {
+		t.Fatalf("same-PID concurrent AcquireLease unexpected error: %v", v)
+	}
+	if succeeded != 1 || busyCount != 1 {
+		t.Fatalf("same-PID same-AttemptID race got succeeded=%d busy=%d, want 1 and 1", succeeded, busyCount)
+	}
+
+	winLease := winner.Load().(*types.WorkspaceExecutionLease)
+	wrongTokens := []string{"", "own_forged_loser_token", winLease.OwnerToken + "0"}
+	for _, badTok := range wrongTokens {
+		if _, err := store.HeartbeatLease(wsHash, sameAttemptID, badTok); !errors.Is(err, ErrLeaseOwnerMismatch) {
+			t.Fatalf("loser HeartbeatLease(%q) = %v, want ErrLeaseOwnerMismatch", badTok, err)
+		}
+		if _, err := store.BeginPromotionIntent(wsHash, sameAttemptID, badTok, types.PromotionIntent{TaskRevision: 1}); !errors.Is(err, ErrLeaseOwnerMismatch) {
+			t.Fatalf("loser BeginPromotionIntent(%q) = %v, want ErrLeaseOwnerMismatch", badTok, err)
+		}
+		if _, err := store.CommitPromotionIntent(wsHash, sameAttemptID, badTok); !errors.Is(err, ErrLeaseOwnerMismatch) {
+			t.Fatalf("loser CommitPromotionIntent(%q) = %v, want ErrLeaseOwnerMismatch", badTok, err)
+		}
+		if _, err := store.QuarantineLease(wsHash, sameAttemptID, badTok, "hijack", types.PromotionIntentInterrupted); !errors.Is(err, ErrLeaseOwnerMismatch) {
+			t.Fatalf("loser QuarantineLease(%q) = %v, want ErrLeaseOwnerMismatch", badTok, err)
+		}
+		if err := store.ReleaseLease(wsHash, sameAttemptID, badTok); !errors.Is(err, ErrLeaseOwnerMismatch) {
+			t.Fatalf("loser ReleaseLease(%q) = %v, want ErrLeaseOwnerMismatch", badTok, err)
+		}
+	}
+
+	// Winner can drive full lifecycle with its OwnerToken.
+	if _, err := store.HeartbeatLease(wsHash, sameAttemptID, winLease.OwnerToken); err != nil {
+		t.Fatalf("winner HeartbeatLease: %v", err)
+	}
+	if _, err := store.BeginPromotionIntent(wsHash, sameAttemptID, winLease.OwnerToken, types.PromotionIntent{TaskRevision: 1}); err != nil {
+		t.Fatalf("winner BeginPromotionIntent: %v", err)
+	}
+	// Loser still cannot commit or release while PROMOTING.
+	if _, err := store.CommitPromotionIntent(wsHash, sameAttemptID, "own_loser"); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("loser CommitPromotionIntent during PROMOTING = %v, want ErrLeaseOwnerMismatch", err)
+	}
+	if err := store.ReleaseLease(wsHash, sameAttemptID, "own_loser"); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("loser ReleaseLease during PROMOTING = %v, want ErrLeaseOwnerMismatch", err)
+	}
+	if _, err := store.CommitPromotionIntent(wsHash, sameAttemptID, winLease.OwnerToken); err != nil {
+		t.Fatalf("winner CommitPromotionIntent: %v", err)
+	}
+	if err := store.ReleaseLease(wsHash, sameAttemptID, winLease.OwnerToken); err != nil {
+		t.Fatalf("winner ReleaseLease: %v", err)
+	}
+}
+
+func TestExecutionLeaseStoreClaimAndCompleteRecoveryLease(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store := NewExecutionLeaseStore(sessionsDir)
+	now := time.Date(2026, 12, 5, 23, 0, 0, 0, time.UTC)
+	curPID := 7001
+	alive := map[int]bool{7001: true, 7002: true, 7003: true}
+	store.SetClock(func() time.Time { return now })
+	store.SetPIDAlive(func(pid int) bool { return alive[pid] })
+	store.SetCurrentPID(func() int { return curPID })
+
+	// 1. No lease on disk: ClaimRecoveryLease creates recovery-claimed record blocking AcquireLease,
+	//    refuses concurrent recovery claim, and CompleteRecoveryLease(clear=true) removes it cleanly.
+	wsAbsent := testExecWorkspaceHash("ws-rec-absent")
+	recTok1, preLease1, err := store.ClaimRecoveryLease(wsAbsent, "aud_r1", "task_r1", "att_r1", 7001)
+	if err != nil {
+		t.Fatalf("ClaimRecoveryLease(absent): %v", err)
+	}
+	if !strings.HasPrefix(recTok1, "rec_") || preLease1 != nil {
+		t.Fatalf("ClaimRecoveryLease(absent) = (%q, %+v), want (rec_*, nil)", recTok1, preLease1)
+	}
+	if _, err := store.AcquireLease(wsAbsent, "/repo/r", "aud_r1", "task_r2", "att_r2", 60); !errors.Is(err, ErrWorkspaceLeaseQuarantined) {
+		t.Fatalf("AcquireLease during active recovery claim = %v, want ErrWorkspaceLeaseQuarantined", err)
+	}
+	if _, _, err := store.ClaimRecoveryLease(wsAbsent, "aud_r1", "task_r1", "att_r1", 7002); !errors.Is(err, ErrWorkspaceLeaseBusy) {
+		t.Fatalf("concurrent ClaimRecoveryLease = %v, want ErrWorkspaceLeaseBusy", err)
+	}
+	if err := store.CompleteRecoveryLease(wsAbsent, "aud_r1", "task_r1", "att_r1", "rec_wrong", true, ""); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("CompleteRecoveryLease(wrong token) = %v, want ErrLeaseOwnerMismatch", err)
+	}
+	if err := store.CompleteRecoveryLease(wsAbsent, "aud_r1", "task_r1", "att_other", recTok1, true, ""); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
+		t.Fatalf("CompleteRecoveryLease(wrong attempt) = %v, want ErrWorkspaceLeaseMismatch", err)
+	}
+	if err := store.CompleteRecoveryLease(wsAbsent, "aud_r1", "task_r1", "att_r1", recTok1, true, ""); err != nil {
+		t.Fatalf("CompleteRecoveryLease(clear=true): %v", err)
+	}
+	if _, err := store.LoadLeaseArtifactFree(wsAbsent); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadLeaseArtifactFree after CompleteRecoveryLease(clear=true) = %v, want os.ErrNotExist", err)
+	}
+
+	// 2. Live ACTIVE lease (including live expired PROMOTING lease): ClaimRecoveryLease MUST refuse!
+	wsLive := testExecWorkspaceHash("ws-rec-live-writer")
+	lLive, err := store.AcquireLease(wsLive, "/repo/live", "aud_l1", "task_l1", "att_l1", 30)
+	if err != nil {
+		t.Fatalf("AcquireLease wsLive: %v", err)
+	}
+	if _, _, err := store.ClaimRecoveryLease(wsLive, "aud_l1", "task_l1", "att_l1", 7002); !errors.Is(err, ErrWorkspaceLeaseBusy) {
+		t.Fatalf("ClaimRecoveryLease(ACTIVE live) = %v, want ErrWorkspaceLeaseBusy", err)
+	}
+	if _, err := store.BeginPromotionIntent(wsLive, "att_l1", lLive.OwnerToken, types.PromotionIntent{TaskRevision: 1}); err != nil {
+		t.Fatalf("BeginPromotionIntent wsLive: %v", err)
+	}
+	now = now.Add(2 * time.Minute) // expired TTL, but OwnerPID 7001 is STILL ALIVE and PROMOTING!
+	if _, _, err := store.ClaimRecoveryLease(wsLive, "aud_l1", "task_l1", "att_l1", 7002); !errors.Is(err, ErrWorkspaceLeaseBusy) {
+		t.Fatalf("ClaimRecoveryLease(live expired PROMOTING) = %v, want ErrWorkspaceLeaseBusy", err)
+	}
+
+	// 3. Quarantined lease: refuses unrelated attempt, refuses concurrent live recovery,
+	//    preserves quarantine on CompleteRecoveryLease(clear=false), allows re-claim after failure or dead recovery PID!
+	wsQuar := testExecWorkspaceHash("ws-rec-quarantined")
+	lQ, err := store.AcquireLease(wsQuar, "/repo/q", "aud_q1", "task_q1", "att_q1", 60)
+	if err != nil {
+		t.Fatalf("AcquireLease wsQuar: %v", err)
+	}
+	if _, err := store.BeginPromotionIntent(wsQuar, "att_q1", lQ.OwnerToken, types.PromotionIntent{
+		TaskRevision: 2,
+		TargetFiles:  []string{"x.go"},
+	}); err != nil {
+		t.Fatalf("BeginPromotionIntent wsQuar: %v", err)
+	}
+	if _, err := store.QuarantineLease(wsQuar, "att_q1", lQ.OwnerToken, "partial write interrupted", types.PromotionIntentInterrupted); err != nil {
+		t.Fatalf("QuarantineLease wsQuar: %v", err)
+	}
+
+	// Unrelated (auditID, taskID, attemptID) MUST be refused!
+	for _, tc := range []struct {
+		aud, task, att string
+	}{
+		{"aud_other", "task_q1", "att_q1"},
+		{"aud_q1", "task_other", "att_q1"},
+		{"aud_q1", "task_q1", "att_other"},
+	} {
+		if _, _, err := store.ClaimRecoveryLease(wsQuar, tc.aud, tc.task, tc.att, 7002); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
+			t.Fatalf("ClaimRecoveryLease(unrelated %+v) = %v, want ErrWorkspaceLeaseMismatch", tc, err)
+		}
+	}
+
+	// Matching attempt claims recovery exclusively.
+	recTokQ1, qSnapshot1, err := store.ClaimRecoveryLease(wsQuar, "aud_q1", "task_q1", "att_q1", 7002)
+	if err != nil {
+		t.Fatalf("ClaimRecoveryLease(wsQuar): %v", err)
+	}
+	if qSnapshot1 == nil || qSnapshot1.RecoveryToken != recTokQ1 || qSnapshot1.RecoveryPID != 7002 || qSnapshot1.RecoveryAttemptID != "att_q1" || qSnapshot1.RecoveryAcquiredAt == nil {
+		t.Fatalf("unexpected claimed quarantine snapshot: %+v", qSnapshot1)
+	}
+
+	// Concurrent recovery claim by pid 7003 MUST be refused while pid 7002 is alive and not stale!
+	if _, _, err := store.ClaimRecoveryLease(wsQuar, "aud_q1", "task_q1", "att_q1", 7003); !errors.Is(err, ErrWorkspaceLeaseBusy) {
+		t.Fatalf("concurrent ClaimRecoveryLease(wsQuar) = %v, want ErrWorkspaceLeaseBusy", err)
+	}
+
+	// CompleteRecoveryLease(clearQuarantine=false) preserves WorkspaceLeaseQuarantined and updates reason!
+	if err := store.CompleteRecoveryLease(wsQuar, "aud_q1", "task_q1", "att_q1", recTokQ1, false, "rollback conflict detected on x.go"); err != nil {
+		t.Fatalf("CompleteRecoveryLease(clear=false): %v", err)
+	}
+	afterFail, err := store.LoadLeaseArtifactFree(wsQuar)
+	if err != nil {
+		t.Fatalf("LoadLeaseArtifactFree(wsQuar after clear=false): %v", err)
+	}
+	if afterFail.Status != types.WorkspaceLeaseQuarantined ||
+		afterFail.QuarantinedReason != "rollback conflict detected on x.go" ||
+		afterFail.RecoveryToken != "" ||
+		afterFail.RecoveryPID != 0 ||
+		afterFail.RecoveryAttemptID != "" ||
+		afterFail.RecoveryAcquiredAt != nil ||
+		afterFail.PromotionIntent == nil ||
+		afterFail.PromotionIntent.TargetFiles[0] != "x.go" {
+		t.Fatalf("unexpected lease state after CompleteRecoveryLease(clear=false): %+v", afterFail)
+	}
+
+	// AcquireLease still refuses the preserved quarantine; old recovery token can no longer reconcile.
+	if _, err := store.AcquireLease(wsQuar, "/repo/q", "aud_q1", "task_new", "att_new", 60); !errors.Is(err, ErrWorkspaceLeaseQuarantined) {
+		t.Fatalf("AcquireLease(preserved quarantine) = %v, want ErrWorkspaceLeaseQuarantined", err)
+	}
+	if err := store.ReconcileQuarantineForAttempt(wsQuar, "aud_q1", "task_q1", "att_q1", recTokQ1); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("ReconcileQuarantineForAttempt(cleared token) = %v, want ErrLeaseOwnerMismatch", err)
+	}
+
+	// Re-claim recovery by pid 7003, simulate pid 7003 dying, verify RecoverAllLeases clears dead recovery claim while keeping quarantine!
+	recTokQ2, _, err := store.ClaimRecoveryLease(wsQuar, "aud_q1", "task_q1", "att_q1", 7003)
+	if err != nil || recTokQ2 == recTokQ1 {
+		t.Fatalf("re-ClaimRecoveryLease = (%q, %v)", recTokQ2, err)
+	}
+	alive[7003] = false
+	qRec, _, err := store.RecoverAllLeases()
+	if err != nil {
+		t.Fatalf("RecoverAllLeases with dead RecoveryPID: %v", err)
+	}
+	foundCleared := false
+	for _, ql := range qRec {
+		if ql.WorkspaceHash == wsQuar {
+			foundCleared = true
+			if ql.Status != types.WorkspaceLeaseQuarantined || ql.RecoveryToken != "" || ql.RecoveryPID != 0 {
+				t.Fatalf("RecoverAllLeases did not clear dead recovery claim cleanly: %+v", ql)
+			}
+		}
+	}
+	if !foundCleared {
+		t.Fatalf("wsQuar not returned in RecoverAllLeases quarantined list: %+v", qRec)
+	}
+
+	// Re-claim by pid 7002 and test stale recovery claim takeover after DefaultRecoveryLeaseTTL.
+	recTokQ3, _, err := store.ClaimRecoveryLease(wsQuar, "aud_q1", "task_q1", "att_q1", 7002)
+	if err != nil {
+		t.Fatalf("ClaimRecoveryLease(pid 7002): %v", err)
+	}
+	now = now.Add(DefaultRecoveryLeaseTTL + time.Second)
+	alive[7004] = true
+	recTokQ4, _, err := store.ClaimRecoveryLease(wsQuar, "aud_q1", "task_q1", "att_q1", 7004)
+	if err != nil || recTokQ4 == recTokQ3 {
+		t.Fatalf("stale recovery takeover ClaimRecoveryLease = (%q, %v)", recTokQ4, err)
+	}
+	if err := store.ReconcileQuarantineForAttempt(wsQuar, "aud_q1", "task_q1", "att_q1", recTokQ3); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("ReconcileQuarantineForAttempt(superseded token) = %v, want ErrLeaseOwnerMismatch", err)
+	}
+	if err := store.ReconcileQuarantineForAttempt(wsQuar, "aud_q1", "task_q1", "att_q1", "rec_wrong"); !errors.Is(err, ErrLeaseOwnerMismatch) {
+		t.Fatalf("ReconcileQuarantineForAttempt(wrong token) = %v, want ErrLeaseOwnerMismatch", err)
+	}
+	if err := store.ReconcileQuarantineForAttempt(wsQuar, "aud_q1", "task_q1", "att_wrong", recTokQ4); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
+		t.Fatalf("ReconcileQuarantineForAttempt(wrong attempt) = %v, want ErrWorkspaceLeaseMismatch", err)
+	}
+	if err := store.ReconcileQuarantineForAttempt(wsQuar, "aud_q1", "task_q1", "att_q1", recTokQ4); err != nil {
+		t.Fatalf("ReconcileQuarantineForAttempt(valid): %v", err)
+	}
+	if _, err := store.LoadLeaseArtifactFree(wsQuar); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadLeaseArtifactFree after ReconcileQuarantineForAttempt = %v, want os.ErrNotExist", err)
 	}
 }

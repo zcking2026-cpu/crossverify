@@ -148,6 +148,27 @@ func (s *Store) withAuditLock(auditID string, requireExisting bool, fn func() er
 	}, fn)
 }
 
+// WithAuditLock acquires the exclusive per-audit lock (audit.lock) on an existing live
+// session in canonical audit.lock -> collab.lock order, serializing callers against
+// ArchiveAuditSession and session GC. Returns os.ErrNotExist without creating orphan lock
+// files when the live session is absent. Callers must NOT invoke Store.Load, Store.Save,
+// Store.Update, or Store.UpdateTx inside fn (use LoadArtifactFree to read under lock).
+func (s *Store) WithAuditLock(auditID string, fn func() error) error {
+	if fn == nil {
+		return errors.New("audit lock callback is nil")
+	}
+	if err := s.requireInit(); err != nil {
+		return err
+	}
+	if err := validateID(auditID); err != nil {
+		return err
+	}
+	return s.fileStoreCore.withWriteLock(auditID, s.sessionPath(auditID), s.lockPath(auditID), writeLockOpts{
+		requireExisting: true,
+		fastPathMissing: true,
+	}, fn)
+}
+
 func NewAuditID() (string, error) {
 	hexPart, err := cryptoRandHex(8)
 	if err != nil {
@@ -331,14 +352,59 @@ func (s *Store) LoadWithArchiveFallback(auditID string) (*persistence.Session, e
 	if berr != nil {
 		return nil, berr
 	}
-	decoded, derr := decodeSessionPayload(auditID, bundle.SessionJSON)
-	if derr != nil {
-		return nil, derr
+	return decodeArchivedSessionFromBundle(auditID, bundle)
+}
+
+// LoadSessionAndCollabWithArchiveFallback loads both the session and optional collaboration
+// sidecar atomically from live storage under canonical audit.lock -> collab.lock read order,
+// or — when the live session does not exist (os.ErrNotExist) — loads BOTH strictly from the
+// single verified ArchivedAuditBundle so an orphaned live collab/<auditID>.json sidecar is
+// never mixed with an archived session (F-014, F-004).
+func (s *Store) LoadSessionAndCollabWithArchiveFallback(collabStore *CollabStore, auditID string) (*persistence.Session, *persistence.CollabState, bool, error) {
+	if err := s.requireInit(); err != nil {
+		return nil, nil, false, err
 	}
-	if decoded.AuditID != auditID {
-		return nil, fmt.Errorf("archived session audit_id mismatch: got %q, want %q", decoded.AuditID, auditID)
+	if err := validateID(auditID); err != nil {
+		return nil, nil, false, err
 	}
-	return decoded, nil
+	if collabStore == nil {
+		collabStore = NewCollabStore(s.dir)
+	}
+	if err := collabStore.requireInit(); err != nil {
+		return nil, nil, false, err
+	}
+
+	var (
+		liveSess   *persistence.Session
+		liveCollab *persistence.CollabState
+	)
+	err := s.withAuditReadLock(auditID, func() error {
+		var lerr error
+		liveSess, lerr = s.loadLocked(auditID)
+		if lerr != nil {
+			return lerr
+		}
+		cs, cerr := collabStore.Load(auditID)
+		if cerr != nil {
+			if errors.Is(cerr, os.ErrNotExist) {
+				return nil
+			}
+			return cerr
+		}
+		liveCollab = cs
+		return nil
+	})
+	if err == nil {
+		return liveSess, liveCollab, false, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, false, err
+	}
+	archSess, archCollab, berr := LoadArchivedSessionAndCollab(s.dir, auditID)
+	if berr != nil {
+		return nil, nil, false, berr
+	}
+	return archSess, archCollab, true, nil
 }
 
 // UpdateTx atomically loads auditID under the in-process and cross-process lock,

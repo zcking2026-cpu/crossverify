@@ -406,12 +406,17 @@ type WorkspaceExecutionLease struct {
 	WorkspaceHash      string                        `json:"workspace_hash"`
 	CanonicalWorkspace string                        `json:"canonical_workspace"`
 	OwnerPID           int                           `json:"owner_pid"`
+	OwnerToken         string                        `json:"owner_token,omitempty"`
 	AuditID            string                        `json:"audit_id"`
 	TaskID             string                        `json:"task_id"`
 	AttemptID          string                        `json:"attempt_id"`
 	Status             WorkspaceExecutionLeaseStatus `json:"status"`
 	QuarantinedReason  string                        `json:"quarantined_reason,omitempty"`
 	PromotionIntent    *PromotionIntent              `json:"promotion_intent,omitempty"`
+	RecoveryToken      string                        `json:"recovery_token,omitempty"`
+	RecoveryPID        int                           `json:"recovery_pid,omitempty"`
+	RecoveryAttemptID  string                        `json:"recovery_attempt_id,omitempty"`
+	RecoveryAcquiredAt *time.Time                    `json:"recovery_acquired_at,omitempty"`
 	AcquiredAt         time.Time                     `json:"acquired_at"`
 	HeartbeatAt        time.Time                     `json:"heartbeat_at"`
 	LeaseTTLSeconds    int                           `json:"lease_ttl_seconds"`

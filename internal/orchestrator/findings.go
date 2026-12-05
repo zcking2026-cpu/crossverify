@@ -72,40 +72,20 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 	}
 
 	isReadOnly := action == "list" || action == "get" || action == "replay"
-	var (
-		sess        *persistence.Session
-		fromArchive bool
-	)
-	if isReadOnly {
-		sess, err = fc.store.Load(auditID)
-		if errors.Is(err, os.ErrNotExist) {
-			sess, err = fc.store.LoadWithArchiveFallback(auditID)
-			if err == nil {
-				fromArchive = true
-			}
-		}
-		if err != nil {
-			return nil, fmt.Errorf("load audit %s: %w", auditID, err)
-		}
-	} else {
-		sess, err = fc.store.Load(auditID)
-		if err != nil {
-			return nil, fmt.Errorf("load audit %s: %w", auditID, err)
-		}
+	if action == "validate" {
+		return fc.validateFindings(ctx, auditID, req, detailMode)
+	}
+	if !isReadOnly {
+		return nil, fmt.Errorf("unsupported verify_findings action %q (expected list|get|validate|replay)", req.Action)
 	}
 
-	if !fromArchive {
-		if _, _, rerr := fc.collab.FinalizeInterruptedCollab(auditID, false); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return nil, fmt.Errorf("finalize interrupted collaboration %s: %w", auditID, rerr)
-		}
+	cs, lerr := fc.loadReadOnlyCollabState(auditID)
+	if lerr != nil {
+		return nil, lerr
 	}
 
 	switch action {
 	case "list":
-		cs, lerr := fc.loadReadOnlyCollabState(auditID, sess, fromArchive)
-		if lerr != nil {
-			return nil, lerr
-		}
 		filtered := collab.FilterFindings(cs.Enrichments, req.Severity, req.Category, req.RequirementClass, req.ValidationState)
 		var evList []types.EvidenceReference
 		if detailMode == "full" && len(cs.Evidence) > 0 {
@@ -123,10 +103,6 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 		if findingID == "" {
 			return nil, errors.New("finding_id is required for action=get")
 		}
-		cs, lerr := fc.loadReadOnlyCollabState(auditID, sess, fromArchive)
-		if lerr != nil {
-			return nil, lerr
-		}
 		cid, rerr := collab.ResolveFindingID(findingID, cs.Enrichments)
 		if rerr != nil {
 			return nil, rerr
@@ -140,14 +116,7 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 			Evidence:           linked,
 		}, nil
 
-	case "validate":
-		return fc.validateFindings(ctx, auditID, sess, req, detailMode)
-
 	case "replay":
-		cs, lerr := fc.loadReadOnlyCollabState(auditID, sess, fromArchive)
-		if lerr != nil {
-			return nil, lerr
-		}
 		report := collab.ReplayAuditState(collab.ReplayInput{
 			AuditID:     auditID,
 			Baselines:   cs.Baselines,
@@ -167,21 +136,14 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 	}
 }
 
-func (fc *findingsCoordinator) loadReadOnlyCollabState(auditID string, sess *persistence.Session, fromArchive bool) (*persistence.CollabState, error) {
-	if !fromArchive {
-		return fc.loadAndLazyIngest(auditID, sess)
-	}
-	cs, err := fc.collab.LoadWithArchiveFallback(auditID)
-	if err == nil && cs != nil {
+func normalizeArchivedCollabForReadOnly(auditID string, sess *persistence.Session, cs *persistence.CollabState) *persistence.CollabState {
+	if cs != nil {
 		if cs.CollaborationState == "" && sess != nil {
 			cp := *cs
 			cp.CollaborationState = collab.DeriveInitialState(sess.Status, sess.LatestVerdict, countOpenFindingsOnSession(sess))
-			return &cp, nil
+			return &cp
 		}
-		return cs, nil
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("load collaboration state %s: %w", auditID, err)
+		return cs
 	}
 	memCS := &persistence.CollabState{
 		AuditID: auditID,
@@ -190,7 +152,67 @@ func (fc *findingsCoordinator) loadReadOnlyCollabState(auditID string, sess *per
 		memCS.CollaborationState = collab.DeriveInitialState(sess.Status, sess.LatestVerdict, countOpenFindingsOnSession(sess))
 		ensureCollabInitializedWithSession(memCS, sess, sess.UpdatedAt)
 	}
-	return memCS, nil
+	return memCS
+}
+
+func (fc *findingsCoordinator) loadReadOnlyCollabState(auditID string) (*persistence.CollabState, error) {
+	sess, cs, fromArchive, err := fc.store.LoadSessionAndCollabWithArchiveFallback(fc.collab, auditID)
+	if err != nil {
+		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
+	}
+	if fromArchive {
+		return normalizeArchivedCollabForReadOnly(auditID, sess, cs), nil
+	}
+
+	needsFinalize := cs != nil && cs.ActiveAttempt != nil
+	_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
+	needsLazyIngest := hasFindings && (cs == nil || !hasReviewerEnrichments(cs.Enrichments))
+	if needsFinalize || needsLazyIngest {
+		lerr := fc.store.WithAuditLock(auditID, func() error {
+			liveSess, serr := fc.store.LoadArtifactFree(auditID)
+			if serr != nil {
+				return fmt.Errorf("load audit %s: %w", auditID, serr)
+			}
+			if _, _, rerr := fc.collab.FinalizeInterruptedCollab(auditID, false); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("finalize interrupted collaboration %s: %w", auditID, rerr)
+			}
+			loadedCS, lcerr := fc.loadAndLazyIngest(auditID, liveSess)
+			if lcerr != nil {
+				return lcerr
+			}
+			sess = liveSess
+			cs = loadedCS
+			return nil
+		})
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				archSess, archCS, archFrom, archErr := fc.store.LoadSessionAndCollabWithArchiveFallback(fc.collab, auditID)
+				if archErr != nil {
+					return nil, fmt.Errorf("load audit %s: %w", auditID, archErr)
+				}
+				if archFrom {
+					return normalizeArchivedCollabForReadOnly(auditID, archSess, archCS), nil
+				}
+				sess = archSess
+				cs = archCS
+			} else {
+				return nil, lerr
+			}
+		}
+	}
+
+	if cs == nil {
+		return &persistence.CollabState{
+			AuditID:            auditID,
+			CollaborationState: collab.DeriveInitialState(sess.Status, sess.LatestVerdict, countOpenFindingsOnSession(sess)),
+		}, nil
+	}
+	if cs.CollaborationState == "" && sess != nil {
+		cp := *cs
+		cp.CollaborationState = collab.DeriveInitialState(sess.Status, sess.LatestVerdict, countOpenFindingsOnSession(sess))
+		return &cp, nil
+	}
+	return cs, nil
 }
 
 func (fc *findingsCoordinator) loadAndLazyIngest(auditID string, sess *persistence.Session) (*persistence.CollabState, error) {
@@ -247,7 +269,6 @@ func (fc *findingsCoordinator) loadAndLazyIngest(auditID string, sess *persisten
 func (fc *findingsCoordinator) validateFindings(
 	ctx context.Context,
 	auditID string,
-	sess *persistence.Session,
 	req transport.FindingsRequest,
 	detailMode string,
 ) (*transport.FindingsResponse, error) {
@@ -290,97 +311,132 @@ func (fc *findingsCoordinator) validateFindings(
 			fc.inFlight.release(inFlightKey, entry, cloneFindingsResponse(outResp), outErr)
 		}()
 
-		resp, rerr := fc.validateFindingsInner(ctx, auditID, sess, req, detailMode, opKey, idempFP)
+		resp, rerr := fc.validateFindingsInner(ctx, auditID, req, detailMode, opKey, idempFP)
 		outResp = resp
 		outErr = rerr
 		return resp, rerr
 	}
 
-	return fc.validateFindingsInner(ctx, auditID, sess, req, detailMode, "", "")
+	return fc.validateFindingsInner(ctx, auditID, req, detailMode, "", "")
 }
 
 func (fc *findingsCoordinator) validateFindingsInner(
 	ctx context.Context,
 	auditID string,
-	sess *persistence.Session,
 	req transport.FindingsRequest,
 	detailMode string,
 	opKey string,
 	idempFP string,
 ) (*transport.FindingsResponse, error) {
-	preCS, err := fc.loadAndLazyIngest(auditID, sess)
-	if err != nil {
-		return nil, err
-	}
+	var (
+		sess        *persistence.Session
+		preState    types.CollaborationState
+		targetIDs   []string
+		sb          *sandbox.Sandbox
+		trustedCmds map[string]types.VerifyCommand
+		warnings    []string
+		claimedCS   *persistence.CollabState
+		attemptID   string
+		replayResp  *transport.FindingsResponse
+	)
+	// F-004: Hold canonical audit.lock -> collab.lock across live session check, sidecar init,
+	// and validation attempt claim so archival cannot delete the live session mid-claim and
+	// create an orphaned collab sidecar; release audit.lock once ActiveAttempt pins GC Root 1.
+	if err := fc.store.WithAuditLock(auditID, func() error {
+		loadedSess, lerr := fc.store.LoadArtifactFree(auditID)
+		if lerr != nil {
+			return fmt.Errorf("load audit %s: %w", auditID, lerr)
+		}
+		if _, _, rerr := fc.collab.FinalizeInterruptedCollab(auditID, false); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("finalize interrupted collaboration %s: %w", auditID, rerr)
+		}
+		preCS, ierr := fc.loadAndLazyIngest(auditID, loadedSess)
+		if ierr != nil {
+			return ierr
+		}
 
-	if opKey != "" {
-		if prev, exists := preCS.AppliedOpIDs[opKey]; exists {
-			if prev.RequestFingerprint != idempFP {
-				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, strings.TrimSpace(req.IdempotencyKey))
+		if opKey != "" {
+			if prev, exists := preCS.AppliedOpIDs[opKey]; exists {
+				if prev.RequestFingerprint != idempFP {
+					return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q reused with different parameters", session.ErrIdempotencyConflict, strings.TrimSpace(req.IdempotencyKey))
+				}
+				findingsOut := collab.FilterFindings(preCS.Enrichments, "", "", "", "")
+				var evList []types.EvidenceReference
+				if detailMode == "full" {
+					evList = cloneEvidenceSlice(preCS.Evidence)
+				}
+				replayResp = &transport.FindingsResponse{
+					AuditID:            auditID,
+					CollaborationState: preCS.CollaborationState,
+					Findings:           findingsOut,
+					Evidence:           evList,
+					Replayed:           true,
+				}
+				return nil
 			}
-			findingsOut := collab.FilterFindings(preCS.Enrichments, "", "", "", "")
-			var evList []types.EvidenceReference
-			if detailMode == "full" {
-				evList = cloneEvidenceSlice(preCS.Evidence)
+		}
+
+		if preCS.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, preCS.ActiveAttempt.AttemptID, preCS.ActiveAttempt.Kind)
+		}
+		preState = preCS.CollaborationState
+		if verr := validateCollabTransitionPath(preState, types.CollabVerificationRunning); verr != nil {
+			return verr
+		}
+
+		if len(req.FindingIDs) > 0 {
+			resolved, rerr := resolveAndValidateFindingIDs(req.FindingIDs, preCS.Enrichments)
+			if rerr != nil {
+				return rerr
 			}
-			return &transport.FindingsResponse{
-				AuditID:            auditID,
-				CollaborationState: preCS.CollaborationState,
-				Findings:           findingsOut,
-				Evidence:           evList,
-				Replayed:           true,
-			}, nil
+			targetIDs = resolved
+		} else {
+			for cid := range preCS.Enrichments {
+				targetIDs = append(targetIDs, cid)
+			}
+			sort.Strings(targetIDs)
 		}
-	}
-
-	if preCS.ActiveAttempt != nil {
-		return nil, fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, preCS.ActiveAttempt.AttemptID, preCS.ActiveAttempt.Kind)
-	}
-	preState := preCS.CollaborationState
-	if err := validateCollabTransitionPath(preState, types.CollabVerificationRunning); err != nil {
-		return nil, err
-	}
-
-	var targetIDs []string
-	if len(req.FindingIDs) > 0 {
-		targetIDs, err = resolveAndValidateFindingIDs(req.FindingIDs, preCS.Enrichments)
-		if err != nil {
-			return nil, err
+		if len(targetIDs) == 0 {
+			return errors.New("no findings found to validate")
 		}
-	} else {
-		for cid := range preCS.Enrichments {
-			targetIDs = append(targetIDs, cid)
+
+		ws := session.ResolveSessionWorkspace(loadedSess)
+		if ws == "" {
+			return fmt.Errorf("audit %s has no workspace_path for server-side verification", auditID)
 		}
-		sort.Strings(targetIDs)
-	}
-	if len(targetIDs) == 0 {
-		return nil, errors.New("no findings found to validate")
-	}
+		normWS, nerr := config.NormalizeWorkspacePath(ws)
+		if nerr != nil {
+			return nerr
+		}
+		builtSB, builtCmds, builtWarnings, serr := buildWorkspaceSandbox(normWS, loadedSess.AuditType, fc.cfg)
+		if serr != nil {
+			return serr
+		}
+		sb = builtSB
+		trustedCmds = builtCmds
+		warnings = builtWarnings
 
-	ws := session.ResolveSessionWorkspace(sess)
-	if ws == "" {
-		return nil, fmt.Errorf("audit %s has no workspace_path for server-side verification", auditID)
-	}
-	normWS, err := config.NormalizeWorkspacePath(ws)
-	if err != nil {
-		return nil, err
-	}
-	sb, trustedCmds, warnings, err := buildWorkspaceSandbox(normWS, sess.AuditType, fc.cfg)
-	if err != nil {
-		return nil, err
-	}
+		// Ensure collab/<auditID>.json exists before claiming attempt.
+		if _, uerr := fc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			ensureCollabInitializedWithSession(st, loadedSess, time.Now().UTC())
+			return nil
+		}); uerr != nil {
+			return uerr
+		}
 
-	// Ensure collab/<auditID>.json exists before claiming attempt.
-	if _, uerr := fc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
-		ensureCollabInitializedWithSession(st, sess, time.Now().UTC())
+		claimed, aid, cerr := fc.collab.ClaimCollabAttempt(auditID, types.CollabAttemptValidate, "", "", types.CollabVerificationRunning)
+		if cerr != nil {
+			return cerr
+		}
+		claimedCS = claimed
+		attemptID = aid
+		sess = loadedSess
 		return nil
-	}); uerr != nil {
-		return nil, uerr
+	}); err != nil {
+		return nil, err
 	}
-
-	claimedCS, attemptID, cerr := fc.collab.ClaimCollabAttempt(auditID, types.CollabAttemptValidate, "", "", types.CollabVerificationRunning)
-	if cerr != nil {
-		return nil, cerr
+	if replayResp != nil {
+		return replayResp, nil
 	}
 
 	released := false
@@ -393,11 +449,14 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		if restoreState == "" || !restoreState.IsValid() {
 			restoreState = types.CollabFindingsAvailable
 		}
-		_, _ = fc.collab.ReleaseCollabAttempt(auditID, attemptID, "failed", failMsg, func(st *persistence.CollabState) error {
-			if st.CollaborationState == types.CollabVerificationRunning {
-				st.CollaborationState = restoreState
-			}
-			return nil
+		_ = fc.store.WithAuditLock(auditID, func() error {
+			_, rerr := fc.collab.ReleaseCollabAttempt(auditID, attemptID, "failed", failMsg, func(st *persistence.CollabState) error {
+				if st.CollaborationState == types.CollabVerificationRunning {
+					st.CollaborationState = restoreState
+				}
+				return nil
+			})
+			return rerr
 		})
 	}()
 
@@ -441,94 +500,99 @@ func (fc *findingsCoordinator) validateFindingsInner(
 	}
 	var profileChanges map[string]*validationProfileChange
 
-	finalCS, relErr := fc.collab.ReleaseCollabAttempt(auditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
-		profileChanges = nil
-		commitNow := time.Now().UTC()
-		if len(verifyRes.NewEvidence) > 0 {
-			seenEv := make(map[string]bool, len(st.Evidence))
-			for _, ev := range st.Evidence {
-				seenEv[ev.ID] = true
-			}
-			for _, ev := range verifyRes.NewEvidence {
-				if !seenEv[ev.ID] {
-					st.Evidence = append(st.Evidence, ev)
+	var finalCS *persistence.CollabState
+	relErr := fc.store.WithAuditLock(auditID, func() error {
+		var rerr error
+		finalCS, rerr = fc.collab.ReleaseCollabAttempt(auditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
+			profileChanges = nil
+			commitNow := time.Now().UTC()
+			if len(verifyRes.NewEvidence) > 0 {
+				seenEv := make(map[string]bool, len(st.Evidence))
+				for _, ev := range st.Evidence {
 					seenEv[ev.ID] = true
 				}
-			}
-		}
-		if len(verifyRes.UpdatedEnrichments) > 0 {
-			if st.Enrichments == nil {
-				st.Enrichments = map[string]types.FindingEnrichment{}
-			}
-			for _, cid := range targetIDs {
-				if updatedEnr, ok := verifyRes.UpdatedEnrichments[cid]; ok {
-					prevState := st.Enrichments[cid].ValidationState
-					newState := updatedEnr.ValidationState
-					if reviewerAlias := strings.TrimSpace(updatedEnr.Lineage.ReviewerAlias); reviewerAlias != "" && prevState != newState {
-						prevConf := boolToInt(prevState == types.ValidationConfirmed)
-						newConf := boolToInt(newState == types.ValidationConfirmed)
-						prevFP := boolToInt(prevState == types.ValidationRejected)
-						newFP := boolToInt(newState == types.ValidationRejected)
-						confDelta := newConf - prevConf
-						fpDelta := newFP - prevFP
-						if confDelta != 0 || fpDelta != 0 {
-							if profileChanges == nil {
-								profileChanges = map[string]*validationProfileChange{}
-							}
-							ch := profileChanges[reviewerAlias]
-							if ch == nil {
-								ch = &validationProfileChange{}
-								profileChanges[reviewerAlias] = ch
-							}
-							ch.confirmedDelta += confDelta
-							ch.falsePositivesDelta += fpDelta
-						}
+				for _, ev := range verifyRes.NewEvidence {
+					if !seenEv[ev.ID] {
+						st.Evidence = append(st.Evidence, ev)
+						seenEv[ev.ID] = true
 					}
-					st.Enrichments[cid] = updatedEnr
 				}
 			}
-		}
-
-		var latestSynth *types.SynthesizedReport
-		if sess != nil {
-			latestSynth = sess.LatestReport
-		}
-		collab.RefreshFindingEpistemicTiers(st.Enrichments, st.Evidence, latestSynth)
-
-		stalledSettled := false
-		for i := range st.Threads {
-			if st.Threads[i].Status == types.ThreadStalled {
-				next, _ := collab.EvaluateStalledOutcome(st.Threads[i].FindingIDs, st.Enrichments, st.Evidence)
-				if next == types.CollabDecisionPending {
-					st.PendingDecisionThreadIDs = appendUniqueOrderedString(st.PendingDecisionThreadIDs, st.Threads[i].ID)
-					stalledSettled = true
+			if len(verifyRes.UpdatedEnrichments) > 0 {
+				if st.Enrichments == nil {
+					st.Enrichments = map[string]types.FindingEnrichment{}
+				}
+				for _, cid := range targetIDs {
+					if updatedEnr, ok := verifyRes.UpdatedEnrichments[cid]; ok {
+						prevValState := st.Enrichments[cid].ValidationState
+						newValState := updatedEnr.ValidationState
+						if reviewerAlias := strings.TrimSpace(updatedEnr.Lineage.ReviewerAlias); reviewerAlias != "" && prevValState != newValState {
+							prevConf := boolToInt(prevValState == types.ValidationConfirmed)
+							newConf := boolToInt(newValState == types.ValidationConfirmed)
+							prevFP := boolToInt(prevValState == types.ValidationRejected)
+							newFP := boolToInt(newValState == types.ValidationRejected)
+							confDelta := newConf - prevConf
+							fpDelta := newFP - prevFP
+							if confDelta != 0 || fpDelta != 0 {
+								if profileChanges == nil {
+									profileChanges = map[string]*validationProfileChange{}
+								}
+								ch := profileChanges[reviewerAlias]
+								if ch == nil {
+									ch = &validationProfileChange{}
+									profileChanges[reviewerAlias] = ch
+								}
+								ch.confirmedDelta += confDelta
+								ch.falsePositivesDelta += fpDelta
+							}
+						}
+						st.Enrichments[cid] = updatedEnr
+					}
 				}
 			}
-		}
 
-		nextState := types.CollabFindingsAvailable
-		if stalledSettled || preState == types.CollabDecisionPending || len(st.PendingDecisionThreadIDs) > 0 {
-			nextState = types.CollabDecisionPending
-		}
-		if err := collab.ValidateTransition(st.CollaborationState, nextState); err != nil {
-			return err
-		}
-		st.CollaborationState = nextState
-		st.UnresolvedReason = ""
+			var latestSynth *types.SynthesizedReport
+			if sess != nil {
+				latestSynth = sess.LatestReport
+			}
+			collab.RefreshFindingEpistemicTiers(st.Enrichments, st.Evidence, latestSynth)
 
-		if opKey != "" {
-			if st.AppliedOpIDs == nil {
-				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			stalledSettled := false
+			for i := range st.Threads {
+				if st.Threads[i].Status == types.ThreadStalled {
+					next, _ := collab.EvaluateStalledOutcome(st.Threads[i].FindingIDs, st.Enrichments, st.Evidence)
+					if next == types.CollabDecisionPending {
+						st.PendingDecisionThreadIDs = appendUniqueOrderedString(st.PendingDecisionThreadIDs, st.Threads[i].ID)
+						stalledSettled = true
+					}
+				}
 			}
-			st.AppliedOpIDs[opKey] = types.OpReceipt{
-				Key:                opKey,
-				RequestFingerprint: idempFP,
-				ResourceID:         attemptID,
-				Status:             "applied",
-				RecordedAt:         commitNow,
+
+			nextState := types.CollabFindingsAvailable
+			if stalledSettled || preState == types.CollabDecisionPending || len(st.PendingDecisionThreadIDs) > 0 {
+				nextState = types.CollabDecisionPending
 			}
-		}
-		return nil
+			if err := collab.ValidateTransition(st.CollaborationState, nextState); err != nil {
+				return err
+			}
+			st.CollaborationState = nextState
+			st.UnresolvedReason = ""
+
+			if opKey != "" {
+				if st.AppliedOpIDs == nil {
+					st.AppliedOpIDs = map[string]types.OpReceipt{}
+				}
+				st.AppliedOpIDs[opKey] = types.OpReceipt{
+					Key:                opKey,
+					RequestFingerprint: idempFP,
+					ResourceID:         attemptID,
+					Status:             "applied",
+					RecordedAt:         commitNow,
+				}
+			}
+			return nil
+		})
+		return rerr
 	})
 	released = true
 	if relErr != nil {

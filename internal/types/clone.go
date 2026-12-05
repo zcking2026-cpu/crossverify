@@ -204,6 +204,10 @@ func CloneTaskExecutionAttempts(src []TaskExecutionAttempt) []TaskExecutionAttem
 func CloneWorkspaceExecutionLease(src WorkspaceExecutionLease) WorkspaceExecutionLease {
 	dst := src
 	dst.PromotionIntent = ClonePromotionIntent(src.PromotionIntent)
+	if src.RecoveryAcquiredAt != nil {
+		ts := *src.RecoveryAcquiredAt
+		dst.RecoveryAcquiredAt = &ts
+	}
 	return dst
 }
 

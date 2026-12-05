@@ -2,13 +2,16 @@ package collab
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -204,5 +207,344 @@ func TestMaterializeSnapshotDirDenyGlobsSymlinksAndExactManifest(t *testing.T) {
 	defer partialSnap.Cleanup()
 	if len(partialSnap.FileHashes) != 1 || partialSnap.FileHashes["src/main.go"] != mainSHA {
 		t.Fatalf("unexpected partial FileHashes: %+v", partialSnap.FileHashes)
+	}
+}
+
+func gitBlobSHA1Hex(data []byte) string {
+	h := sha1.New()
+	_, _ = h.Write([]byte("blob " + strconv.Itoa(len(data)) + "\x00"))
+	_, _ = h.Write(data)
+	return "git:" + hex.EncodeToString(h.Sum(nil))
+}
+
+func gitBlobSHA256Hex(data []byte) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("blob " + strconv.Itoa(len(data)) + "\x00"))
+	_, _ = h.Write(data)
+	return "git:" + hex.EncodeToString(h.Sum(nil))
+}
+
+func TestMaterializeSnapshotDirScaleOver5000FilesAndGitBlobs(t *testing.T) {
+	ws := t.TempDir()
+	const totalFiles = 5050
+
+	expectedMixed := make(map[string]string, totalFiles)
+	expectedRaw := make(map[string]string, totalFiles)
+	var sha1SampleRel, sha256SampleRel, rawSampleRel string
+
+	for i := 0; i < totalFiles; i++ {
+		dirRel := fmt.Sprintf("pkg_%02d", i/100)
+		dirAbs := filepath.Join(ws, dirRel)
+		if i%100 == 0 {
+			if err := os.MkdirAll(dirAbs, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", dirAbs, err)
+			}
+		}
+		fileName := fmt.Sprintf("file_%04d.txt", i)
+		rel := dirRel + "/" + fileName
+		content := []byte(fmt.Sprintf("payload-%04d\n", i))
+		if err := os.WriteFile(filepath.Join(dirAbs, fileName), content, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+		rawHash := sha256HexString(content)
+		expectedRaw[rel] = rawHash
+		switch i % 3 {
+		case 0:
+			expectedMixed[rel] = gitBlobSHA1Hex(content)
+			if sha1SampleRel == "" {
+				sha1SampleRel = rel
+			}
+		case 1:
+			expectedMixed[rel] = gitBlobSHA256Hex(content)
+			if sha256SampleRel == "" {
+				sha256SampleRel = rel
+			}
+		default:
+			expectedMixed[rel] = rawHash
+			if rawSampleRel == "" {
+				rawSampleRel = rel
+			}
+		}
+	}
+
+	matMixed, err := MaterializeSnapshotDir(ws, nil, expectedMixed)
+	if err != nil {
+		t.Fatalf("MaterializeSnapshotDir >5000 mixed files failed: %v", err)
+	}
+	defer matMixed.Cleanup()
+
+	if len(matMixed.FileHashes) != totalFiles {
+		t.Fatalf("expected %d materialized FileHashes, got %d", totalFiles, len(matMixed.FileHashes))
+	}
+	if matMixed.SnapshotSHA == "" {
+		t.Fatalf("expected non-empty SnapshotSHA")
+	}
+	for rel, wantRaw := range expectedRaw {
+		if got := matMixed.FileHashes[rel]; got != wantRaw {
+			t.Fatalf("matMixed.FileHashes[%q] = %q, want raw sha256 %q", rel, got, wantRaw)
+		}
+	}
+
+	// Pure raw SHA-256 verification on the same 5,050 files must yield the identical SnapshotSHA.
+	matRaw, err := MaterializeSnapshotDir(ws, nil, expectedRaw)
+	if err != nil {
+		t.Fatalf("MaterializeSnapshotDir >5000 raw files failed: %v", err)
+	}
+	defer matRaw.Cleanup()
+	if matRaw.SnapshotSHA != matMixed.SnapshotSHA {
+		t.Fatalf("SnapshotSHA mismatch between git-verified and raw-verified snapshots: %q vs %q", matMixed.SnapshotSHA, matRaw.SnapshotSHA)
+	}
+
+	// Verify tamper rejection for ALL three hash modes (raw SHA-256, git:<40hex>, git:<64hex>).
+	tamperCases := []struct {
+		name      string
+		rel       string
+		newBytes  []byte
+		origBytes []byte
+	}{
+		{
+			name:      "tampered_git_sha1_blob",
+			rel:       sha1SampleRel,
+			newBytes:  []byte("tampered-sha1\n"),
+			origBytes: []byte("payload-0000\n"),
+		},
+		{
+			name:      "tampered_git_sha256_blob",
+			rel:       sha256SampleRel,
+			newBytes:  []byte("tampered-256!\n"),
+			origBytes: []byte("payload-0001\n"),
+		},
+		{
+			name:      "tampered_raw_sha256",
+			rel:       rawSampleRel,
+			newBytes:  []byte("tampered-raw!\n"),
+			origBytes: []byte("payload-0002\n"),
+		},
+	}
+
+	for _, tc := range tamperCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(ws, filepath.FromSlash(tc.rel))
+			if err := os.WriteFile(p, tc.newBytes, 0o644); err != nil {
+				t.Fatalf("write tampered %s: %v", tc.rel, err)
+			}
+			defer func() {
+				if rerr := os.WriteFile(p, tc.origBytes, 0o644); rerr != nil {
+					t.Fatalf("restore %s: %v", tc.rel, rerr)
+				}
+			}()
+
+			if bad, merr := MaterializeSnapshotDir(ws, nil, expectedMixed); !errors.Is(merr, ErrSnapshotMaterializationMismatch) || bad != nil {
+				t.Fatalf("%s: expected ErrSnapshotMaterializationMismatch, got snap=%v err=%v", tc.name, bad, merr)
+			}
+		})
+	}
+}
+
+func TestMaterializeSnapshotDirGitBlobEdgeCasesAndSandboxV2(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	emptyBytes := []byte{}
+	alphaBytes := []byte("alpha content\n")
+	betaBytes := []byte("beta content\n")
+	if err := os.WriteFile(filepath.Join(ws, "empty.txt"), emptyBytes, 0o644); err != nil {
+		t.Fatalf("write empty.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "sub", "alpha.txt"), alphaBytes, 0o644); err != nil {
+		t.Fatalf("write alpha.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "sub", "beta.txt"), betaBytes, 0o644); err != nil {
+		t.Fatalf("write beta.txt: %v", err)
+	}
+
+	// Uppercase "GIT:<40HEX>" and empty-blob git hash normalize and verify cleanly.
+	mat, err := MaterializeSnapshotDir(ws, nil, map[string]string{
+		"empty.txt":     gitBlobSHA1Hex(emptyBytes),
+		"sub/alpha.txt": strings.ToUpper(gitBlobSHA1Hex(alphaBytes)),
+		"sub/beta.txt":  strings.ToUpper(gitBlobSHA256Hex(betaBytes)),
+	})
+	if err != nil {
+		t.Fatalf("MaterializeSnapshotDir git blob edge cases failed: %v", err)
+	}
+	mat.Cleanup()
+
+	// Invalid git: prefix formats and missing files fail closed with ErrSnapshotMaterializationMismatch.
+	invalidManifests := []map[string]string{
+		{"empty.txt": "git:", "sub/alpha.txt": gitBlobSHA1Hex(alphaBytes), "sub/beta.txt": sha256HexString(betaBytes)},
+		{"empty.txt": "git:nothex", "sub/alpha.txt": gitBlobSHA1Hex(alphaBytes), "sub/beta.txt": sha256HexString(betaBytes)},
+		{"empty.txt": gitBlobSHA1Hex(emptyBytes), "sub/alpha.txt": gitBlobSHA1Hex(alphaBytes), "sub/beta.txt": sha256HexString(betaBytes), "sub/missing.txt": gitBlobSHA1Hex([]byte("x"))},
+	}
+	for i, manifest := range invalidManifests {
+		if bad, merr := MaterializeSnapshotDir(ws, nil, manifest); !errors.Is(merr, ErrSnapshotMaterializationMismatch) || bad != nil {
+			t.Fatalf("case %d: expected ErrSnapshotMaterializationMismatch, got snap=%v err=%v", i, bad, merr)
+		}
+	}
+
+	// Integration with real sandbox.ComputeWorkspaceFileSnapshotV2 if git is available.
+	if _, lookErr := exec.LookPath("git"); lookErr == nil {
+		repo := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			if out, cerr := cmd.CombinedOutput(); cerr != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, cerr, string(out))
+			}
+		}
+		runGit("init", "-b", "main")
+		runGit("config", "user.name", "test")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "core.autocrlf", "false")
+
+		if err := os.WriteFile(filepath.Join(repo, "clean.go"), []byte("package main\n"), 0o644); err != nil {
+			t.Fatalf("write clean.go: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "dirty.go"), []byte("package main // v1\n"), 0o644); err != nil {
+			t.Fatalf("write dirty.go: %v", err)
+		}
+		runGit("add", "clean.go", "dirty.go")
+		runGit("commit", "-q", "-m", "init")
+
+		// Make dirty.go unstaged and add untracked.go + sensitive .env
+		if err := os.WriteFile(filepath.Join(repo, "dirty.go"), []byte("package main // v2\n"), 0o644); err != nil {
+			t.Fatalf("modify dirty.go: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "untracked.go"), []byte("package main // new\n"), 0o644); err != nil {
+			t.Fatalf("write untracked.go: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		sb, err := sandbox.New(repo, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+		v2Snap, err := sb.ComputeWorkspaceFileSnapshotV2(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+		if err != nil {
+			t.Fatalf("ComputeWorkspaceFileSnapshotV2: %v", err)
+		}
+		if !strings.HasPrefix(v2Snap.FileHashes["clean.go"], "git:") {
+			t.Fatalf("expected clean.go to have git: prefix, got %q", v2Snap.FileHashes["clean.go"])
+		}
+		if strings.HasPrefix(v2Snap.FileHashes["dirty.go"], "git:") || strings.HasPrefix(v2Snap.FileHashes["untracked.go"], "git:") {
+			t.Fatalf("expected dirty/untracked files to use raw sha256, got %+v", v2Snap.FileHashes)
+		}
+
+		matRepo, err := MaterializeSnapshotDir(repo, nil, v2Snap.FileHashes)
+		if err != nil {
+			t.Fatalf("MaterializeSnapshotDir with ComputeWorkspaceFileSnapshotV2 inventory failed: %v", err)
+		}
+		defer matRepo.Cleanup()
+		if matRepo.FileHashes["clean.go"] != sha256HexString([]byte("package main\n")) {
+			t.Fatalf("expected raw sha256 in matRepo.FileHashes[clean.go], got %q", matRepo.FileHashes["clean.go"])
+		}
+		if _, leaked := matRepo.FileHashes[".env"]; leaked {
+			t.Fatalf("sensitive .env leaked into materialized snapshot")
+		}
+
+		// Tampering clean.go (tracked git: entry) MUST fail closed.
+		if err := os.WriteFile(filepath.Join(repo, "clean.go"), []byte("package main // tampered\n"), 0o644); err != nil {
+			t.Fatalf("tamper clean.go: %v", err)
+		}
+		if bad, merr := MaterializeSnapshotDir(repo, nil, v2Snap.FileHashes); !errors.Is(merr, ErrSnapshotMaterializationMismatch) || bad != nil {
+			t.Fatalf("expected ErrSnapshotMaterializationMismatch on tampered tracked git file, got snap=%v err=%v", bad, merr)
+		}
+	}
+}
+
+func TestCheckTaskSnapshotDriftRawAndGitBlobInventories(t *testing.T) {
+	gitA := gitBlobSHA1Hex([]byte("a-v1"))
+	gitB := gitBlobSHA256Hex([]byte("b-v1"))
+	rawC := sha256HexString([]byte("c-v1"))
+
+	task := types.ImprovementTask{
+		ID:                     "tsk_git_drift",
+		Status:                 types.TaskVerified,
+		AffectedFiles:          []string{"pkg/a.go", "pkg/b.go", "pkg/c.go"},
+		ImplementedSnapshotSHA: "v2:snap_1",
+		ImplementedFileHashes: map[string]string{
+			"pkg/a.go": gitA,
+			"pkg/b.go": gitB,
+			"pkg/c.go": rawC,
+		},
+	}
+
+	// Case-insensitive git: and unchanged mixed hashes -> no drift (even when unrelated files change).
+	if drifted, reason := CheckTaskSnapshotDrift(task, "v2:other", map[string]string{
+		"pkg/a.go":     strings.ToUpper(gitA),
+		"pkg/b.go":     gitB,
+		"pkg/c.go":     rawC,
+		"pkg/other.go": "git:1111111111111111111111111111111111111111",
+	}); drifted || reason != "" {
+		t.Fatalf("unchanged mixed raw/git hashes must not drift: drifted=%v reason=%q", drifted, reason)
+	}
+
+	// Tracked git: file becomes dirty (switches from git:<oid> to raw sha256) -> drifted.
+	if drifted, reason := CheckTaskSnapshotDrift(task, "v2:other", map[string]string{
+		"pkg/a.go": sha256HexString([]byte("a-v2")),
+		"pkg/b.go": gitB,
+		"pkg/c.go": rawC,
+	}); !drifted || !strings.Contains(reason, "pkg/a.go") {
+		t.Fatalf("expected drift when tracked git file becomes dirty, got drifted=%v reason=%q", drifted, reason)
+	}
+
+	// Tracked git: file receives a new commit oid -> drifted.
+	if drifted, reason := CheckTaskSnapshotDrift(task, "v2:other", map[string]string{
+		"pkg/a.go": gitA,
+		"pkg/b.go": gitBlobSHA256Hex([]byte("b-v2")),
+		"pkg/c.go": rawC,
+	}); !drifted || !strings.Contains(reason, "pkg/b.go") {
+		t.Fatalf("expected drift when git:64hex file changes, got drifted=%v reason=%q", drifted, reason)
+	}
+
+	// Raw sha256 file modified or deleted -> drifted.
+	if drifted, reason := CheckTaskSnapshotDrift(task, "v2:other", map[string]string{
+		"pkg/a.go": gitA,
+		"pkg/b.go": gitB,
+	}); !drifted || !strings.Contains(reason, "pkg/c.go") {
+		t.Fatalf("expected drift when raw file deleted, got drifted=%v reason=%q", drifted, reason)
+	}
+}
+
+func TestMaterializeSnapshotDirGitBlobCRLFAutocrlfSupport(t *testing.T) {
+	ws := t.TempDir()
+	lfContent := []byte("module example.com/app\n\ngo 1.24.0\n")
+	crlfContent := []byte("module example.com/app\r\n\r\ngo 1.24.0\r\n")
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), crlfContent, 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+
+	// Clean Windows autocrlf checkout: disk has CRLF while Git index OID hashes LF bytes.
+	mat, err := MaterializeSnapshotDir(ws, nil, map[string]string{
+		"go.mod": gitBlobSHA1Hex(lfContent),
+	})
+	if err != nil {
+		t.Fatalf("MaterializeSnapshotDir CRLF autocrlf match failed: %v", err)
+	}
+	mat.Cleanup()
+
+	// Tampering content must still fail closed even when CRLF is present.
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/tampered\r\n\r\ngo 1.24.0\r\n"), 0o644); err != nil {
+		t.Fatalf("tamper go.mod: %v", err)
+	}
+	if _, err := MaterializeSnapshotDir(ws, nil, map[string]string{
+		"go.mod": gitBlobSHA1Hex(lfContent),
+	}); !errors.Is(err, ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("expected mismatch on tampered CRLF file, got %v", err)
+	}
+
+	// Binary files containing NUL bytes must NEVER undergo CRLF->LF normalization.
+	binWS := t.TempDir()
+	binLF := []byte{0x00, 0x01, '\n', 0x02}
+	binCRLF := []byte{0x00, 0x01, '\r', '\n', 0x02}
+	if err := os.WriteFile(filepath.Join(binWS, "data.bin"), binCRLF, 0o644); err != nil {
+		t.Fatalf("write data.bin: %v", err)
+	}
+	if _, err := MaterializeSnapshotDir(binWS, nil, map[string]string{
+		"data.bin": gitBlobSHA1Hex(binLF),
+	}); !errors.Is(err, ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("expected mismatch on binary file with NUL bytes, got %v", err)
 	}
 }

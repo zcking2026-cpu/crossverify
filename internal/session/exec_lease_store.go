@@ -15,7 +15,12 @@ import (
 	"crossverify/internal/types"
 )
 
-const quarantinedDeadPromotingReason = "owner process died during active promotion"
+const (
+	quarantinedDeadPromotingReason = "owner process died during active promotion"
+	// DefaultRecoveryLeaseTTL bounds how long an uncompleted recovery claim remains
+	// active when its claiming PID is still alive before another recovery caller may reclaim it.
+	DefaultRecoveryLeaseTTL = 10 * time.Minute
+)
 
 var (
 	// ErrWorkspaceLeaseBusy is returned when another live owner holds an active workspace execution lease.
@@ -24,6 +29,8 @@ var (
 	ErrWorkspaceLeaseQuarantined = errors.New("workspace execution lease is quarantined")
 	// ErrWorkspaceLeaseMismatch is returned when an operation's lease status or ownership does not match.
 	ErrWorkspaceLeaseMismatch = errors.New("workspace execution lease ownership mismatch")
+	// ErrLeaseOwnerMismatch is returned when a caller's owner_token or owner PID does not match the lease owner.
+	ErrLeaseOwnerMismatch = fmt.Errorf("%w: owner token mismatch", ErrWorkspaceLeaseMismatch)
 	// ErrWorkspaceLeaseNotFound is returned when no execution lease exists for the workspace.
 	ErrWorkspaceLeaseNotFound = errors.New("workspace execution lease not found")
 	// ErrInvalidApprovalRecord is returned when a TaskApprovalRecord fails validation.
@@ -201,6 +208,37 @@ func isLeaseExpired(lease *types.WorkspaceExecutionLease, now time.Time) bool {
 	return !now.Before(expiresAt)
 }
 
+func mintLeaseToken(prefix string) (string, error) {
+	hexPart, err := cryptoRandHex(16)
+	if err != nil {
+		return "", fmt.Errorf("generate %s token: %w", strings.TrimSuffix(prefix, "_"), err)
+	}
+	return prefix + hexPart, nil
+}
+
+func clearRecoveryClaimFields(lease *types.WorkspaceExecutionLease) {
+	if lease == nil {
+		return
+	}
+	lease.RecoveryToken = ""
+	lease.RecoveryPID = 0
+	lease.RecoveryAttemptID = ""
+	lease.RecoveryAcquiredAt = nil
+}
+
+func (e *ExecutionLeaseStore) isRecoveryClaimActive(lease *types.WorkspaceExecutionLease, now time.Time) bool {
+	if lease == nil || strings.TrimSpace(lease.RecoveryToken) == "" {
+		return false
+	}
+	if !e.isOwnerAlive(lease.RecoveryPID) {
+		return false
+	}
+	if lease.RecoveryAcquiredAt == nil || lease.RecoveryAcquiredAt.IsZero() {
+		return true
+	}
+	return now.Sub(*lease.RecoveryAcquiredAt) < DefaultRecoveryLeaseTTL
+}
+
 func quarantineDeadPromotingLease(lease *types.WorkspaceExecutionLease, now time.Time) {
 	lease.Status = types.WorkspaceLeaseQuarantined
 	lease.QuarantinedReason = quarantinedDeadPromotingReason
@@ -208,6 +246,35 @@ func quarantineDeadPromotingLease(lease *types.WorkspaceExecutionLease, now time
 		lease.PromotionIntent.Status = types.PromotionIntentInterrupted
 		lease.PromotionIntent.UpdatedAt = now
 	}
+}
+
+func (e *ExecutionLeaseStore) verifyLeaseOwnerLocked(wsHash string, lease *types.WorkspaceExecutionLease, attemptID, ownerToken string) error {
+	if lease.Status != types.WorkspaceLeaseActive {
+		return fmt.Errorf("%w: workspace %s lease status is %s",
+			ErrWorkspaceLeaseMismatch, wsHash, lease.Status)
+	}
+	if lease.AttemptID != attemptID {
+		return fmt.Errorf("%w: workspace %s active attempt is %s, not %s",
+			ErrWorkspaceLeaseMismatch, wsHash, lease.AttemptID, attemptID)
+	}
+	curPID := e.getPID()
+	if lease.OwnerPID != curPID {
+		return fmt.Errorf("%w: workspace %s owned by attempt %s pid %d (got attempt %s pid %d)",
+			ErrLeaseOwnerMismatch, wsHash, lease.AttemptID, lease.OwnerPID, attemptID, curPID)
+	}
+	if strings.TrimSpace(lease.OwnerToken) == "" || !verifyDigestHex(ownerToken, lease.OwnerToken) {
+		return fmt.Errorf("%w: workspace %s attempt %s owner token mismatch",
+			ErrLeaseOwnerMismatch, wsHash, attemptID)
+	}
+	return nil
+}
+
+func verifyLeaseTargetBinding(wsHash string, lease *types.WorkspaceExecutionLease, auditID, taskID, attemptID string) error {
+	if lease.AuditID != auditID || lease.TaskID != taskID || lease.AttemptID != attemptID {
+		return fmt.Errorf("%w: workspace %s lease (%s/%s/%s) does not match (%s/%s/%s)",
+			ErrWorkspaceLeaseMismatch, wsHash, lease.AuditID, lease.TaskID, lease.AttemptID, auditID, taskID, attemptID)
+	}
+	return nil
 }
 
 func persistLeaseLocked(target, wsHash string, lease *types.WorkspaceExecutionLease) error {
@@ -242,10 +309,13 @@ func (e *ExecutionLeaseStore) withExistingLeaseLock(wsHash string, fn func(targe
 	return nil
 }
 
-// AcquireLease acquires an exclusive execution lease for wsHash under write lock.
-// Quarantined leases fail closed with ErrWorkspaceLeaseQuarantined, dead-PID PROMOTING
-// leases are quarantined immediately and fail closed with ErrWorkspaceLeaseQuarantined,
-// and dead non-promoting leases are cleanly replaced.
+// AcquireLease acquires an exclusive per-request execution lease for wsHash under write lock,
+// minting a fresh OwnerToken on every acquisition. Any second AcquireLease while a live
+// non-expired lease (or active recovery claim) exists fails closed with ErrWorkspaceLeaseBusy —
+// even if OwnerPID and AttemptID match. Quarantined leases fail closed with
+// ErrWorkspaceLeaseQuarantined, dead-PID PROMOTING leases are quarantined immediately and fail
+// closed with ErrWorkspaceLeaseQuarantined, and dead/expired non-promoting leases without an
+// active recovery claim are cleanly replaced.
 func (e *ExecutionLeaseStore) AcquireLease(wsHash, canonicalWS, auditID, taskID, attemptID string, ttlSeconds int) (*types.WorkspaceExecutionLease, error) {
 	target, err := e.LeasePath(wsHash)
 	if err != nil {
@@ -277,20 +347,10 @@ func (e *ExecutionLeaseStore) AcquireLease(wsHash, canonicalWS, auditID, taskID,
 				return fmt.Errorf("%w: workspace %s (%s)", ErrWorkspaceLeaseQuarantined, wsHash, existing.QuarantinedReason)
 			}
 			if existing.Status == types.WorkspaceLeaseActive {
-				if existing.AttemptID == attemptID && existing.OwnerPID == curPID {
-					if (auditID != "" && existing.AuditID != "" && existing.AuditID != auditID) ||
-						(taskID != "" && existing.TaskID != "" && existing.TaskID != taskID) {
-						return fmt.Errorf("%w: workspace %s attempt %s audit/task mismatch",
-							ErrWorkspaceLeaseMismatch, wsHash, attemptID)
-					}
-					existing.HeartbeatAt = now
-					if err := persistLeaseLocked(target, wsHash, &existing); err != nil {
-						return err
-					}
-					acquired = cloneLeasePtr(existing)
-					return nil
+				if e.isRecoveryClaimActive(&existing, now) {
+					return fmt.Errorf("%w: workspace %s recovery claimed by pid %d (attempt %s)",
+						ErrWorkspaceLeaseBusy, wsHash, existing.RecoveryPID, existing.RecoveryAttemptID)
 				}
-
 				if e.isOwnerAlive(existing.OwnerPID) {
 					if !isLeaseExpired(&existing, now) || isLeasePromoting(&existing) {
 						return fmt.Errorf("%w: workspace %s owned by pid %d (attempt %s)",
@@ -306,10 +366,15 @@ func (e *ExecutionLeaseStore) AcquireLease(wsHash, canonicalWS, auditID, taskID,
 			}
 		}
 
+		ownerToken, terr := mintLeaseToken("own_")
+		if terr != nil {
+			return terr
+		}
 		lease := types.WorkspaceExecutionLease{
 			WorkspaceHash:      wsHash,
 			CanonicalWorkspace: canonicalWS,
 			OwnerPID:           curPID,
+			OwnerToken:         ownerToken,
 			AuditID:            auditID,
 			TaskID:             taskID,
 			AttemptID:          attemptID,
@@ -330,9 +395,9 @@ func (e *ExecutionLeaseStore) AcquireLease(wsHash, canonicalWS, auditID, taskID,
 	return acquired, nil
 }
 
-// HeartbeatLease refreshes HeartbeatAt only when an ACTIVE lease exists matching both
-// attemptID and the current owner PID.
-func (e *ExecutionLeaseStore) HeartbeatLease(wsHash, attemptID string) (*types.WorkspaceExecutionLease, error) {
+// HeartbeatLease refreshes HeartbeatAt only when an ACTIVE lease exists matching attemptID,
+// the current owner PID, and ownerToken.
+func (e *ExecutionLeaseStore) HeartbeatLease(wsHash, attemptID, ownerToken string) (*types.WorkspaceExecutionLease, error) {
 	if err := e.requireInit(); err != nil {
 		return nil, err
 	}
@@ -340,15 +405,17 @@ func (e *ExecutionLeaseStore) HeartbeatLease(wsHash, attemptID string) (*types.W
 	if attemptID == "" {
 		return nil, fmt.Errorf("%w: attempt_id is required", ErrWorkspaceLeaseMismatch)
 	}
+	ownerToken = strings.TrimSpace(ownerToken)
+	if ownerToken == "" {
+		return nil, fmt.Errorf("%w: owner_token is required", ErrLeaseOwnerMismatch)
+	}
 	var updated *types.WorkspaceExecutionLease
 	err := e.withExistingLeaseLock(wsHash, func(target string, lease *types.WorkspaceExecutionLease) error {
 		if lease.Status == types.WorkspaceLeaseQuarantined {
 			return fmt.Errorf("%w: workspace %s (%s)", ErrWorkspaceLeaseQuarantined, wsHash, lease.QuarantinedReason)
 		}
-		curPID := e.getPID()
-		if lease.Status != types.WorkspaceLeaseActive || lease.AttemptID != attemptID || lease.OwnerPID != curPID {
-			return fmt.Errorf("%w: workspace %s owned by attempt %s pid %d (got attempt %s pid %d)",
-				ErrWorkspaceLeaseMismatch, wsHash, lease.AttemptID, lease.OwnerPID, attemptID, curPID)
+		if err := e.verifyLeaseOwnerLocked(wsHash, lease, attemptID, ownerToken); err != nil {
+			return err
 		}
 		lease.HeartbeatAt = e.nowUTC()
 		if err := persistLeaseLocked(target, wsHash, lease); err != nil {
@@ -364,14 +431,19 @@ func (e *ExecutionLeaseStore) HeartbeatLease(wsHash, attemptID string) (*types.W
 }
 
 // BeginPromotionIntent atomically records a PROMOTING write-ahead intent inside the
-// active lease matching attemptID before any live workspace byte is modified.
-func (e *ExecutionLeaseStore) BeginPromotionIntent(wsHash, attemptID string, intent types.PromotionIntent) (*types.WorkspaceExecutionLease, error) {
+// active lease matching attemptID, current owner PID, and ownerToken before any live
+// workspace byte is modified.
+func (e *ExecutionLeaseStore) BeginPromotionIntent(wsHash, attemptID, ownerToken string, intent types.PromotionIntent) (*types.WorkspaceExecutionLease, error) {
 	if err := e.requireInit(); err != nil {
 		return nil, err
 	}
 	attemptID = strings.TrimSpace(attemptID)
 	if attemptID == "" {
 		return nil, fmt.Errorf("%w: attempt_id is required", ErrWorkspaceLeaseMismatch)
+	}
+	ownerToken = strings.TrimSpace(ownerToken)
+	if ownerToken == "" {
+		return nil, fmt.Errorf("%w: owner_token is required", ErrLeaseOwnerMismatch)
 	}
 	if intent.AttemptID != "" && intent.AttemptID != attemptID {
 		return nil, fmt.Errorf("%w: promotion intent attempt_id %q does not match %q",
@@ -387,11 +459,13 @@ func (e *ExecutionLeaseStore) BeginPromotionIntent(wsHash, attemptID string, int
 		if lease.Status == types.WorkspaceLeaseQuarantined {
 			return fmt.Errorf("%w: workspace %s (%s)", ErrWorkspaceLeaseQuarantined, wsHash, lease.QuarantinedReason)
 		}
-		if lease.Status != types.WorkspaceLeaseActive || lease.AttemptID != attemptID {
-			return fmt.Errorf("%w: workspace %s active attempt is %s, not %s",
-				ErrWorkspaceLeaseMismatch, wsHash, lease.AttemptID, attemptID)
+		if err := e.verifyLeaseOwnerLocked(wsHash, lease, attemptID, ownerToken); err != nil {
+			return err
 		}
 		now := e.nowUTC()
+		if e.isRecoveryClaimActive(lease, now) {
+			return fmt.Errorf("%w: workspace %s recovery claimed by pid %d", ErrWorkspaceLeaseBusy, wsHash, lease.RecoveryPID)
+		}
 		cp := types.ClonePromotionIntent(&intent)
 		cp.AttemptID = attemptID
 		cp.WorkspaceHash = wsHash
@@ -422,8 +496,9 @@ func (e *ExecutionLeaseStore) BeginPromotionIntent(wsHash, attemptID string, int
 	return updated, nil
 }
 
-// CommitPromotionIntent atomically transitions an active lease's PROMOTING intent to COMMITTED.
-func (e *ExecutionLeaseStore) CommitPromotionIntent(wsHash, attemptID string) (*types.WorkspaceExecutionLease, error) {
+// CommitPromotionIntent atomically transitions an active lease's PROMOTING intent to COMMITTED
+// after verifying attemptID, current owner PID, and ownerToken.
+func (e *ExecutionLeaseStore) CommitPromotionIntent(wsHash, attemptID, ownerToken string) (*types.WorkspaceExecutionLease, error) {
 	if err := e.requireInit(); err != nil {
 		return nil, err
 	}
@@ -431,15 +506,18 @@ func (e *ExecutionLeaseStore) CommitPromotionIntent(wsHash, attemptID string) (*
 	if attemptID == "" {
 		return nil, fmt.Errorf("%w: attempt_id is required", ErrWorkspaceLeaseMismatch)
 	}
+	ownerToken = strings.TrimSpace(ownerToken)
+	if ownerToken == "" {
+		return nil, fmt.Errorf("%w: owner_token is required", ErrLeaseOwnerMismatch)
+	}
 
 	var updated *types.WorkspaceExecutionLease
 	err := e.withExistingLeaseLock(wsHash, func(target string, lease *types.WorkspaceExecutionLease) error {
 		if lease.Status == types.WorkspaceLeaseQuarantined {
 			return fmt.Errorf("%w: workspace %s (%s)", ErrWorkspaceLeaseQuarantined, wsHash, lease.QuarantinedReason)
 		}
-		if lease.Status != types.WorkspaceLeaseActive || lease.AttemptID != attemptID {
-			return fmt.Errorf("%w: workspace %s active attempt is %s, not %s",
-				ErrWorkspaceLeaseMismatch, wsHash, lease.AttemptID, attemptID)
+		if err := e.verifyLeaseOwnerLocked(wsHash, lease, attemptID, ownerToken); err != nil {
+			return err
 		}
 		if !isLeasePromoting(lease) {
 			return fmt.Errorf("%w: workspace %s has no PROMOTING intent to commit", ErrWorkspaceLeaseMismatch, wsHash)
@@ -460,15 +538,19 @@ func (e *ExecutionLeaseStore) CommitPromotionIntent(wsHash, attemptID string) (*
 	return updated, nil
 }
 
-// QuarantineLease transitions a workspace lease matching attemptID to QUARANTINED and
-// updates its PromotionIntent.Status atomically.
-func (e *ExecutionLeaseStore) QuarantineLease(wsHash, attemptID, reason string, intentStatus types.PromotionIntentStatus) (*types.WorkspaceExecutionLease, error) {
+// QuarantineLease transitions an owner-held workspace lease matching attemptID, current owner PID,
+// and ownerToken to QUARANTINED and updates its PromotionIntent.Status atomically.
+func (e *ExecutionLeaseStore) QuarantineLease(wsHash, attemptID, ownerToken, reason string, intentStatus types.PromotionIntentStatus) (*types.WorkspaceExecutionLease, error) {
 	if err := e.requireInit(); err != nil {
 		return nil, err
 	}
 	attemptID = strings.TrimSpace(attemptID)
 	if attemptID == "" {
 		return nil, fmt.Errorf("%w: attempt_id is required", ErrWorkspaceLeaseMismatch)
+	}
+	ownerToken = strings.TrimSpace(ownerToken)
+	if ownerToken == "" {
+		return nil, fmt.Errorf("%w: owner_token is required", ErrLeaseOwnerMismatch)
 	}
 	if intentStatus != "" && !intentStatus.IsValid() {
 		return nil, fmt.Errorf("invalid promotion intent status %q", intentStatus)
@@ -485,10 +567,18 @@ func (e *ExecutionLeaseStore) QuarantineLease(wsHash, attemptID, reason string, 
 				ErrWorkspaceLeaseMismatch, wsHash, lease.AttemptID, attemptID)
 		}
 		curPID := e.getPID()
-		if lease.Status == types.WorkspaceLeaseActive && lease.OwnerPID != curPID && e.isOwnerAlive(lease.OwnerPID) {
-			return fmt.Errorf("%w: workspace %s owned by live pid %d", ErrWorkspaceLeaseBusy, wsHash, lease.OwnerPID)
+		if lease.OwnerPID != curPID {
+			return fmt.Errorf("%w: workspace %s owned by pid %d (got pid %d)",
+				ErrLeaseOwnerMismatch, wsHash, lease.OwnerPID, curPID)
+		}
+		if strings.TrimSpace(lease.OwnerToken) == "" || !verifyDigestHex(ownerToken, lease.OwnerToken) {
+			return fmt.Errorf("%w: workspace %s attempt %s owner token mismatch",
+				ErrLeaseOwnerMismatch, wsHash, attemptID)
 		}
 		now := e.nowUTC()
+		if e.isRecoveryClaimActive(lease, now) {
+			return fmt.Errorf("%w: workspace %s recovery claimed by pid %d", ErrWorkspaceLeaseBusy, wsHash, lease.RecoveryPID)
+		}
 		lease.Status = types.WorkspaceLeaseQuarantined
 		lease.QuarantinedReason = reason
 		if intentStatus != "" {
@@ -517,9 +607,228 @@ func (e *ExecutionLeaseStore) QuarantineLease(wsHash, attemptID, reason string, 
 	return updated, nil
 }
 
-// ReconcileQuarantine removes a QUARANTINED lease file under write lock after operator
-// reconciliation. It refuses to remove any ACTIVE lease (especially with a live owner).
-func (e *ExecutionLeaseStore) ReconcileQuarantine(wsHash string) error {
+// ClaimRecoveryLease atomically acquires an exclusive recovery claim bound to
+// (wsHash, auditID, taskID, attemptID) under the lease write lock so rollback/recovery
+// cannot race with a live writer, a concurrent recovery caller, or an unrelated attempt's
+// quarantine. When no lease exists on disk, it creates a recovery-claimed quarantined
+// lease record and returns (recoveryToken, nil, nil). When an eligible lease exists on
+// disk, it stamps RecoveryToken, RecoveryPID, RecoveryAttemptID, and RecoveryAcquiredAt
+// and returns (recoveryToken, snapshot, nil).
+func (e *ExecutionLeaseStore) ClaimRecoveryLease(wsHash, auditID, taskID, attemptID string, pid int) (string, *types.WorkspaceExecutionLease, error) {
+	target, err := e.LeasePath(wsHash)
+	if err != nil {
+		return "", nil, err
+	}
+	auditID = strings.TrimSpace(auditID)
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	if auditID == "" {
+		return "", nil, fmt.Errorf("%w: audit_id is required", ErrWorkspaceLeaseMismatch)
+	}
+	if taskID == "" {
+		return "", nil, fmt.Errorf("%w: task_id is required", ErrWorkspaceLeaseMismatch)
+	}
+	if attemptID == "" {
+		return "", nil, fmt.Errorf("%w: attempt_id is required", ErrWorkspaceLeaseMismatch)
+	}
+	if pid == 0 {
+		pid = e.getPID()
+	}
+	if pid <= 0 {
+		return "", nil, errors.New("recovery pid must be positive")
+	}
+
+	var (
+		recoveryToken string
+		existingOut   *types.WorkspaceExecutionLease
+	)
+	err = e.withWriteLock(e.leaseLockKey(wsHash), target, e.leaseLockPath(wsHash), writeLockOpts{}, func() error {
+		now := e.nowUTC()
+		recToken, terr := mintLeaseToken("rec_")
+		if terr != nil {
+			return terr
+		}
+		recAt := now
+
+		raw, rerr := readFileNoSymlink(target, "execution lease")
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return rerr
+		}
+		if errors.Is(rerr, os.ErrNotExist) {
+			lease := types.WorkspaceExecutionLease{
+				WorkspaceHash:      wsHash,
+				AuditID:            auditID,
+				TaskID:             taskID,
+				AttemptID:          attemptID,
+				Status:             types.WorkspaceLeaseQuarantined,
+				QuarantinedReason:  "workspace recovery in progress",
+				RecoveryToken:      recToken,
+				RecoveryPID:        pid,
+				RecoveryAttemptID:  attemptID,
+				RecoveryAcquiredAt: &recAt,
+				AcquiredAt:         now,
+				HeartbeatAt:        now,
+			}
+			if err := persistLeaseLocked(target, wsHash, &lease); err != nil {
+				return err
+			}
+			recoveryToken = recToken
+			existingOut = nil
+			return nil
+		}
+
+		existing, derr := decodeExecutionLease(raw, wsHash)
+		if derr != nil {
+			return derr
+		}
+
+		switch existing.Status {
+		case types.WorkspaceLeaseActive:
+			if e.isOwnerAlive(existing.OwnerPID) && (!isLeaseExpired(&existing, now) || isLeasePromoting(&existing)) {
+				return fmt.Errorf("%w: workspace %s lease is ACTIVE with live pid %d (attempt %s)",
+					ErrWorkspaceLeaseBusy, wsHash, existing.OwnerPID, existing.AttemptID)
+			}
+			if e.isRecoveryClaimActive(&existing, now) {
+				return fmt.Errorf("%w: workspace %s recovery already claimed by pid %d (attempt %s)",
+					ErrWorkspaceLeaseBusy, wsHash, existing.RecoveryPID, existing.RecoveryAttemptID)
+			}
+			if isLeasePromoting(&existing) {
+				quarantineDeadPromotingLease(&existing, now)
+				if err := verifyLeaseTargetBinding(wsHash, &existing, auditID, taskID, attemptID); err != nil {
+					_ = persistLeaseLocked(target, wsHash, &existing)
+					return err
+				}
+			} else if existing.AuditID == auditID && existing.TaskID == taskID && existing.AttemptID == attemptID {
+				existing.Status = types.WorkspaceLeaseQuarantined
+				if strings.TrimSpace(existing.QuarantinedReason) == "" {
+					existing.QuarantinedReason = "workspace recovery in progress"
+				}
+			} else if existing.PromotionIntent != nil {
+				return verifyLeaseTargetBinding(wsHash, &existing, auditID, taskID, attemptID)
+			} else {
+				// Dead/expired non-promoting lease with no promotion intent for another attempt:
+				// replace cleanly with a fresh recovery-claimed lease record.
+				lease := types.WorkspaceExecutionLease{
+					WorkspaceHash:      wsHash,
+					AuditID:            auditID,
+					TaskID:             taskID,
+					AttemptID:          attemptID,
+					Status:             types.WorkspaceLeaseQuarantined,
+					QuarantinedReason:  "workspace recovery in progress",
+					RecoveryToken:      recToken,
+					RecoveryPID:        pid,
+					RecoveryAttemptID:  attemptID,
+					RecoveryAcquiredAt: &recAt,
+					AcquiredAt:         now,
+					HeartbeatAt:        now,
+				}
+				if err := persistLeaseLocked(target, wsHash, &lease); err != nil {
+					return err
+				}
+				recoveryToken = recToken
+				existingOut = nil
+				return nil
+			}
+
+		case types.WorkspaceLeaseQuarantined:
+			if err := verifyLeaseTargetBinding(wsHash, &existing, auditID, taskID, attemptID); err != nil {
+				return err
+			}
+			if e.isRecoveryClaimActive(&existing, now) {
+				return fmt.Errorf("%w: workspace %s recovery already claimed by pid %d (attempt %s)",
+					ErrWorkspaceLeaseBusy, wsHash, existing.RecoveryPID, existing.RecoveryAttemptID)
+			}
+
+		default:
+			return fmt.Errorf("invalid workspace execution lease status %q for %s", existing.Status, wsHash)
+		}
+
+		existing.RecoveryToken = recToken
+		existing.RecoveryPID = pid
+		existing.RecoveryAttemptID = attemptID
+		existing.RecoveryAcquiredAt = &recAt
+		if err := persistLeaseLocked(target, wsHash, &existing); err != nil {
+			return err
+		}
+		recoveryToken = recToken
+		existingOut = cloneLeasePtr(existing)
+		return nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return recoveryToken, existingOut, nil
+}
+
+// CompleteRecoveryLease finalizes a recovery claim held by recoveryToken for
+// (wsHash, auditID, taskID, attemptID) under the lease write lock.
+// If clearQuarantine is true, the lease file is removed cleanly; if false, only the
+// recovery claim fields are cleared while preserving WorkspaceLeaseQuarantined (and
+// updating QuarantinedReason when updatedReason is non-empty).
+func (e *ExecutionLeaseStore) CompleteRecoveryLease(
+	wsHash, auditID, taskID, attemptID, recoveryToken string,
+	clearQuarantine bool,
+	updatedReason string,
+) error {
+	if err := e.requireInit(); err != nil {
+		return err
+	}
+	auditID = strings.TrimSpace(auditID)
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	recoveryToken = strings.TrimSpace(recoveryToken)
+	if auditID == "" || taskID == "" || attemptID == "" {
+		return fmt.Errorf("%w: audit_id, task_id, and attempt_id are required", ErrWorkspaceLeaseMismatch)
+	}
+	if recoveryToken == "" {
+		return fmt.Errorf("%w: recovery_token is required", ErrLeaseOwnerMismatch)
+	}
+
+	return e.withExistingLeaseLock(wsHash, func(target string, lease *types.WorkspaceExecutionLease) error {
+		if err := verifyLeaseTargetBinding(wsHash, lease, auditID, taskID, attemptID); err != nil {
+			return err
+		}
+		if lease.RecoveryAttemptID != "" && lease.RecoveryAttemptID != attemptID {
+			return fmt.Errorf("%w: workspace %s recovery attempt is %s, not %s",
+				ErrWorkspaceLeaseMismatch, wsHash, lease.RecoveryAttemptID, attemptID)
+		}
+		if strings.TrimSpace(lease.RecoveryToken) == "" || !verifyDigestHex(recoveryToken, lease.RecoveryToken) {
+			return fmt.Errorf("%w: workspace %s recovery token mismatch", ErrLeaseOwnerMismatch, wsHash)
+		}
+		if clearQuarantine {
+			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			return nil
+		}
+		clearRecoveryClaimFields(lease)
+		lease.Status = types.WorkspaceLeaseQuarantined
+		if trimmed := strings.TrimSpace(updatedReason); trimmed != "" {
+			lease.QuarantinedReason = trimmed
+		} else if strings.TrimSpace(lease.QuarantinedReason) == "" {
+			lease.QuarantinedReason = "promotion quarantined"
+		}
+		return persistLeaseLocked(target, wsHash, lease)
+	})
+}
+
+// ReconcileQuarantineForAttempt removes a QUARANTINED lease file under write lock after
+// operator reconciliation only when (auditID, taskID, attemptID) and recoveryToken match
+// the lease's quarantined attempt and active recovery claim.
+func (e *ExecutionLeaseStore) ReconcileQuarantineForAttempt(wsHash, auditID, taskID, attemptID, recoveryToken string) error {
+	if err := e.requireInit(); err != nil {
+		return err
+	}
+	auditID = strings.TrimSpace(auditID)
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	recoveryToken = strings.TrimSpace(recoveryToken)
+	if auditID == "" || taskID == "" || attemptID == "" {
+		return fmt.Errorf("%w: audit_id, task_id, and attempt_id are required", ErrWorkspaceLeaseMismatch)
+	}
+	if recoveryToken == "" {
+		return fmt.Errorf("%w: recovery_token is required", ErrLeaseOwnerMismatch)
+	}
 	return e.withExistingLeaseLock(wsHash, func(target string, lease *types.WorkspaceExecutionLease) error {
 		if lease.Status != types.WorkspaceLeaseQuarantined {
 			if lease.Status == types.WorkspaceLeaseActive && e.isOwnerAlive(lease.OwnerPID) {
@@ -529,6 +838,16 @@ func (e *ExecutionLeaseStore) ReconcileQuarantine(wsHash string) error {
 			return fmt.Errorf("%w: workspace %s lease status is %s, expected QUARANTINED",
 				ErrWorkspaceLeaseMismatch, wsHash, lease.Status)
 		}
+		if err := verifyLeaseTargetBinding(wsHash, lease, auditID, taskID, attemptID); err != nil {
+			return err
+		}
+		if lease.RecoveryAttemptID != "" && lease.RecoveryAttemptID != attemptID {
+			return fmt.Errorf("%w: workspace %s recovery attempt is %s, not %s",
+				ErrWorkspaceLeaseMismatch, wsHash, lease.RecoveryAttemptID, attemptID)
+		}
+		if strings.TrimSpace(lease.RecoveryToken) == "" || !verifyDigestHex(recoveryToken, lease.RecoveryToken) {
+			return fmt.Errorf("%w: workspace %s recovery token mismatch", ErrLeaseOwnerMismatch, wsHash)
+		}
 		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -536,10 +855,10 @@ func (e *ExecutionLeaseStore) ReconcileQuarantine(wsHash string) error {
 	})
 }
 
-// ReleaseLease removes an ACTIVE lease matching attemptID under write lock.
-// It refuses with ErrWorkspaceLeaseQuarantined if the lease is QUARANTINED or has
-// PromotionIntent.Status == PROMOTING.
-func (e *ExecutionLeaseStore) ReleaseLease(wsHash, attemptID string) error {
+// ReleaseLease removes an ACTIVE lease matching attemptID, current owner PID, and ownerToken
+// under write lock. It refuses with ErrWorkspaceLeaseQuarantined if the lease is QUARANTINED
+// or has PromotionIntent.Status == PROMOTING.
+func (e *ExecutionLeaseStore) ReleaseLease(wsHash, attemptID, ownerToken string) error {
 	if err := e.requireInit(); err != nil {
 		return err
 	}
@@ -547,17 +866,20 @@ func (e *ExecutionLeaseStore) ReleaseLease(wsHash, attemptID string) error {
 	if attemptID == "" {
 		return fmt.Errorf("%w: attempt_id is required", ErrWorkspaceLeaseMismatch)
 	}
+	ownerToken = strings.TrimSpace(ownerToken)
+	if ownerToken == "" {
+		return fmt.Errorf("%w: owner_token is required", ErrLeaseOwnerMismatch)
+	}
 	return e.withExistingLeaseLock(wsHash, func(target string, lease *types.WorkspaceExecutionLease) error {
 		if lease.Status == types.WorkspaceLeaseQuarantined {
 			return fmt.Errorf("%w: workspace %s (%s)", ErrWorkspaceLeaseQuarantined, wsHash, lease.QuarantinedReason)
 		}
+		if err := e.verifyLeaseOwnerLocked(wsHash, lease, attemptID, ownerToken); err != nil {
+			return err
+		}
 		if isLeasePromoting(lease) {
 			return fmt.Errorf("%w: workspace %s cannot release lease while promotion intent is PROMOTING",
 				ErrWorkspaceLeaseQuarantined, wsHash)
-		}
-		if lease.Status != types.WorkspaceLeaseActive || lease.AttemptID != attemptID {
-			return fmt.Errorf("%w: workspace %s active attempt is %s, not %s",
-				ErrWorkspaceLeaseMismatch, wsHash, lease.AttemptID, attemptID)
 		}
 		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -589,9 +911,9 @@ func (e *ExecutionLeaseStore) LoadLeaseArtifactFree(wsHash string) (*types.Works
 
 // RecoverAllLeases scans <sessionsDir>/locks/exec_*.json without creating any missing
 // directories. Under each lease's write lock:
-//   - Existing QUARANTINED leases are returned in quarantined.
+//   - Existing QUARANTINED leases are returned in quarantined (clearing any dead-PID recovery claims).
 //   - Dead-PID PROMOTING leases are transitioned atomically to QUARANTINED + PROMOTION_INTERRUPTED
-//     and returned in quarantined.
+//     (preserving PromotionIntent) and returned in quarantined.
 //   - Dead-PID non-promoting leases are removed and their prior snapshots returned in releasedDead.
 //   - Live-PID ACTIVE leases are left untouched.
 func (e *ExecutionLeaseStore) RecoverAllLeases() (quarantined []types.WorkspaceExecutionLease, releasedDead []types.WorkspaceExecutionLease, err error) {
@@ -653,6 +975,21 @@ func (e *ExecutionLeaseStore) RecoverAllLeases() (quarantined []types.WorkspaceE
 
 			switch lease.Status {
 			case types.WorkspaceLeaseQuarantined:
+				now := e.nowUTC()
+				dirty := false
+				if isLeasePromoting(&lease) && !e.isOwnerAlive(lease.OwnerPID) {
+					quarantineDeadPromotingLease(&lease, now)
+					dirty = true
+				}
+				if lease.RecoveryToken != "" && !e.isOwnerAlive(lease.RecoveryPID) {
+					clearRecoveryClaimFields(&lease)
+					dirty = true
+				}
+				if dirty {
+					if err := persistLeaseLocked(target, wsHash, &lease); err != nil {
+						return err
+					}
+				}
 				quarantined = append(quarantined, types.CloneWorkspaceExecutionLease(lease))
 				return nil
 
@@ -662,6 +999,7 @@ func (e *ExecutionLeaseStore) RecoverAllLeases() (quarantined []types.WorkspaceE
 				}
 				if isLeasePromoting(&lease) {
 					quarantineDeadPromotingLease(&lease, e.nowUTC())
+					clearRecoveryClaimFields(&lease)
 					if err := persistLeaseLocked(target, wsHash, &lease); err != nil {
 						return err
 					}

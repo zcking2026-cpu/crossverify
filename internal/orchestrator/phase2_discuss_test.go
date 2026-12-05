@@ -649,11 +649,17 @@ func TestPhase2StagnantStalledRound5VerifierTieBreak(t *testing.T) {
 					}
 					return fakeValidatedOutcome(req, res, []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 4)}, testPassCmds(), nil, nil)
 				}
-				// Debate rebuttal: stubborn DEFEND with no new evidence, no proposal, conclusion_changed=false!
+				// Debate rebuttal: stubborn DEFEND/COUNTER with novel approach per round so rounds reach MaxRounds=5 tie-break!
 				defend := &collab.DebateTurnOutput{
-					Stance:            types.StanceDefend,
-					Content:           "Return 42 remains risky.",
+					Stance:            types.StanceCounter,
+					Content:           fmt.Sprintf("Return 42 remains risky (round %d).", req.Round),
 					ConclusionChanged: false,
+					Proposal: &collab.DebateProposalDraft{
+						Title:         fmt.Sprintf("Reviewer counter R%d", req.Round),
+						Summary:       "Require explicit verification",
+						Approach:      fmt.Sprintf("Reviewer verification approach R%d", req.Round),
+						AffectedFiles: []string{"app.go"},
+					},
 				}
 				return fakeValidatedDebateOutcome(req, defend, nil, nil)
 			},
@@ -683,18 +689,45 @@ func TestPhase2StagnantStalledRound5VerifierTieBreak(t *testing.T) {
 		}
 		threadID := stResp.Thread.ID
 
-		// Stagnant turn 1: respond with no proposal -> StagnantTurns == 1
+		// Round 2..4 novel proposals advance to Round 5 (MaxRounds=5) -> triggers internal verifier -> DECISION_PENDING!
 		rTurn1, err := svc.Discuss(context.Background(), transport.DiscussRequest{
 			Action:   "respond",
 			AuditID:  r1.AuditID,
 			ThreadID: threadID,
-			Message:  "42 is intentional",
+			Message:  "42 is intentional R2",
+			Proposal: &transport.DiscussProposalInput{
+				Title:         "Primary intent R2",
+				Summary:       "Keep return 42",
+				Approach:      "Primary approach R2",
+				AffectedFiles: []string{"app.go"},
+			},
 		}, nil)
-		if err != nil || rTurn1.Thread.StagnantTurns != 1 || rTurn1.Thread.Status != types.ThreadOpen {
-			t.Fatalf("expected StagnantTurns=1 after stagnant respond, got resp=%+v err=%v", rTurn1, err)
+		if err != nil || rTurn1.Thread.CurrentRound != 2 || rTurn1.Thread.Status != types.ThreadOpen {
+			t.Fatalf("expected Round 2 ThreadOpen after novel respond, got resp=%+v err=%v", rTurn1, err)
+		}
+		if _, err := svc.Discuss(context.Background(), transport.DiscussRequest{
+			Action:   "rebut",
+			AuditID:  r1.AuditID,
+			ThreadID: threadID,
+		}, nil); err != nil {
+			t.Fatalf("Discuss(rebut R3): %v", err)
+		}
+		if _, err := svc.Discuss(context.Background(), transport.DiscussRequest{
+			Action:   "respond",
+			AuditID:  r1.AuditID,
+			ThreadID: threadID,
+			Message:  "42 is documented R4",
+			Proposal: &transport.DiscussProposalInput{
+				Title:         "Primary doc R4",
+				Summary:       "Document return 42",
+				Approach:      "Primary approach R4",
+				AffectedFiles: []string{"app.go"},
+			},
+		}, nil); err != nil {
+			t.Fatalf("Discuss(respond R4): %v", err)
 		}
 
-		// Stagnant turn 2: rebut -> DEFEND -> StagnantTurns == 2 (STALLED) -> triggers internal verifier -> DECISION_PENDING!
+		// Round 5 (MaxRounds=5) with novel approach -> triggers internal verifier -> DECISION_PENDING!
 		rTurn2, err := svc.Discuss(context.Background(), transport.DiscussRequest{
 			Action:         "rebut",
 			AuditID:        r1.AuditID,
@@ -702,12 +735,11 @@ func TestPhase2StagnantStalledRound5VerifierTieBreak(t *testing.T) {
 			VerifyCommands: []string{"unit_ok"},
 		}, nil)
 		if err != nil {
-			t.Fatalf("Discuss(rebut -> stalled verifier): %v", err)
+			t.Fatalf("Discuss(rebut -> MaxRounds verifier): %v", err)
 		}
 		if rTurn2.CollaborationState != types.CollabDecisionPending ||
-			!slices.Contains(rTurn2.PendingDecisionThreadIDs, threadID) ||
-			rTurn2.Thread.Status != types.ThreadStalled {
-			t.Fatalf("expected DECISION_PENDING + ThreadStalled after verified disk evidence, got %+v", rTurn2)
+			!slices.Contains(rTurn2.PendingDecisionThreadIDs, threadID) {
+			t.Fatalf("expected DECISION_PENDING after verified disk evidence, got %+v", rTurn2)
 		}
 
 		cs, err := collabStore.Load(r1.AuditID)
@@ -760,9 +792,14 @@ func TestPhase2StagnantStalledRound5VerifierTieBreak(t *testing.T) {
 					return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
 				}
 				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
-					Stance:            types.StanceDefend,
-					Content:           "Still ambiguous.",
+					Stance:            types.StanceCounter,
+					Content:           fmt.Sprintf("Still ambiguous (round %d).", req.Round),
 					ConclusionChanged: false,
+					Proposal: &collab.DebateProposalDraft{
+						Title:    fmt.Sprintf("Inline counter R%d", req.Round),
+						Summary:  "Clarify inline flow",
+						Approach: fmt.Sprintf("Inline clarification R%d", req.Round),
+					},
 				}, nil, nil)
 			},
 		})
@@ -791,17 +828,42 @@ func TestPhase2StagnantStalledRound5VerifierTieBreak(t *testing.T) {
 		}
 		threadID := stResp.Thread.ID
 
-		// Stagnant turn 1
+		// Advance novel rounds up to Round 5 (MaxRounds=5) -> internal verifier finds ValidationUnknown -> strict tie-break yields UNRESOLVED!
 		if _, err := svc.Discuss(context.Background(), transport.DiscussRequest{
 			Action:   "respond",
 			AuditID:  r1.AuditID,
 			ThreadID: threadID,
-			Message:  "Inline text is clear enough",
+			Message:  "Inline text is clear enough R2",
+			Proposal: &transport.DiscussProposalInput{
+				Title:    "Inline proposal R2",
+				Summary:  "Add inline details",
+				Approach: "Inline approach R2",
+			},
 		}, nil); err != nil {
-			t.Fatalf("Discuss(respond): %v", err)
+			t.Fatalf("Discuss(respond R2): %v", err)
+		}
+		if _, err := svc.Discuss(context.Background(), transport.DiscussRequest{
+			Action:   "rebut",
+			AuditID:  r1.AuditID,
+			ThreadID: threadID,
+		}, nil); err != nil {
+			t.Fatalf("Discuss(rebut R3): %v", err)
+		}
+		if _, err := svc.Discuss(context.Background(), transport.DiscussRequest{
+			Action:   "respond",
+			AuditID:  r1.AuditID,
+			ThreadID: threadID,
+			Message:  "Inline text clarified R4",
+			Proposal: &transport.DiscussProposalInput{
+				Title:    "Inline proposal R4",
+				Summary:  "Add inline section",
+				Approach: "Inline approach R4",
+			},
+		}, nil); err != nil {
+			t.Fatalf("Discuss(respond R4): %v", err)
 		}
 
-		// Stagnant turn 2 -> STALLED -> Round 5 verifier finds ValidationUnknown -> strict tie-break yields UNRESOLVED!
+		// Round 5 rebut -> MaxRounds=5 verifier finds ValidationUnknown -> strict tie-break yields UNRESOLVED!
 		rTurn2, err := svc.Discuss(context.Background(), transport.DiscussRequest{
 			Action:   "rebut",
 			AuditID:  r1.AuditID,
@@ -1251,8 +1313,10 @@ func TestPhase2CompletedAuditCrashRecoveryAndLazyIngestionAndCancel(t *testing.T
 					Stance:  types.StanceCounter,
 					Content: fmt.Sprintf("Counter proposal in round %d", req.Round),
 					Proposal: &collab.DebateProposalDraft{
-						Title:   fmt.Sprintf("Reviewer counter R%d", req.Round),
-						Summary: "Counter summary",
+						Title:         fmt.Sprintf("Reviewer counter R%d", req.Round),
+						Summary:       "Counter summary",
+						Approach:      fmt.Sprintf("Reviewer counter approach R%d", req.Round),
+						AffectedFiles: []string{"app.go"},
 					},
 				}, nil, nil)
 			},
@@ -1279,8 +1343,10 @@ func TestPhase2CompletedAuditCrashRecoveryAndLazyIngestionAndCancel(t *testing.T
 			FindingIDs: []string{"fnd:r1:claude-opus:F-001#1"},
 			Message:    "Initial challenge from primary",
 			Proposal: &transport.DiscussProposalInput{
-				Title:   "Primary initial proposal",
-				Summary: "Initial summary",
+				Title:         "Primary initial proposal",
+				Summary:       "Initial summary",
+				Approach:      "Primary initial approach R2",
+				AffectedFiles: []string{"app.go"},
 			},
 		}, nil)
 		if err != nil {
@@ -1290,15 +1356,17 @@ func TestPhase2CompletedAuditCrashRecoveryAndLazyIngestionAndCancel(t *testing.T
 			t.Fatalf("expected immediate rebuttal to advance to Round 3 DISCUSSION_ACTIVE, got %+v", stResp)
 		}
 
-		// Round 4 respond with proposal (StagnantTurns stays 0)
+		// Round 4 respond with novel proposal (ZeroNoveltyRounds=0)
 		r4Resp, err := svc.Discuss(context.Background(), transport.DiscussRequest{
 			Action:   "respond",
 			AuditID:  r1.AuditID,
 			ThreadID: stResp.Thread.ID,
 			Message:  "Refined proposal R4",
 			Proposal: &transport.DiscussProposalInput{
-				Title:   "Primary refined R4",
-				Summary: "Refined summary",
+				Title:         "Primary refined R4",
+				Summary:       "Refined summary",
+				Approach:      "Primary refined approach R4",
+				AffectedFiles: []string{"app.go"},
 			},
 		}, nil)
 		if err != nil || r4Resp.Thread.CurrentRound != 4 || r4Resp.Thread.StagnantTurns != 0 {
