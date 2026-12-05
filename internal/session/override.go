@@ -289,6 +289,22 @@ func isValidGitHexOID(s string) bool {
 	return isValidHexLen(s, 40) || isValidHexLen(s, 64)
 }
 
+func isAllZeroHex(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidNonZeroGitHexOID(s string) bool {
+	return isValidGitHexOID(s) && !isAllZeroHex(s)
+}
+
 // IsValidCanonicalGitRef reports whether ref is a valid canonical Git ref under "refs/"
 // (never "(delete)", HEAD, unqualified names, or invalid ref syntax).
 func IsValidCanonicalGitRef(ref string) bool {
@@ -656,6 +672,27 @@ func validateOverrideActionAndSnapshot(rec *persistence.HumanOverride, schemaVer
 			return errors.New("push override requires at least one AuthorizedRefs snapshot")
 		}
 		for _, snap := range rec.AuthorizedRefs {
+			if snap.IsDelete {
+				if schemaVersion < persistence.CurrentOverrideRecordSchemaVersion {
+					return errors.New("legacy v1 push override cannot carry delete authorization")
+				}
+				if !IsValidCanonicalGitRef(snap.RemoteRef) {
+					return fmt.Errorf("push delete override AuthorizedRefs remote_ref %q must be a canonical non-empty refs/* ref", snap.RemoteRef)
+				}
+				if !isValidNonZeroGitHexOID(snap.ExpectedRemoteOID) {
+					return errors.New("push delete override AuthorizedRefs entry requires a valid non-zero expected_remote_oid")
+				}
+				if snap.CommitSHA != "" || snap.TreeSHA != "" {
+					return errors.New("push delete override AuthorizedRefs entry must not carry commit_sha or tree_sha")
+				}
+				if snap.Ref != "" {
+					return fmt.Errorf("push delete override AuthorizedRefs entry must not carry source ref %q", snap.Ref)
+				}
+				continue
+			}
+			if snap.ExpectedRemoteOID != "" {
+				return errors.New("push update override AuthorizedRefs entry must not carry expected_remote_oid")
+			}
 			if !isValidGitHexOID(snap.CommitSHA) || !isValidGitHexOID(snap.TreeSHA) {
 				return errors.New("push override AuthorizedRefs entry has invalid commit/tree SHA")
 			}
@@ -689,6 +726,9 @@ func validateOverrideActionAndSnapshot(rec *persistence.HumanOverride, schemaVer
 			}
 		}
 		for _, snap := range rec.AuthorizedRefs {
+			if snap.IsDelete || snap.ExpectedRemoteOID != "" {
+				return errors.New("merge override AuthorizedRefs entry must not carry delete authorization or expected_remote_oid")
+			}
 			if !isValidGitHexOID(snap.CommitSHA) || !isValidGitHexOID(snap.TreeSHA) {
 				return errors.New("merge override AuthorizedRefs entry has invalid commit/tree SHA")
 			}
@@ -931,6 +971,9 @@ func MatchHumanOverridePushRef(rec *persistence.HumanOverride, sourceRef, remote
 	if rec.SchemaVersion < persistence.CurrentOverrideRecordSchemaVersion {
 		// Legacy v1 push override: allowed ONLY when provably same-ref (no empty-ref wildcard, no cross-ref).
 		for _, authRef := range rec.AuthorizedRefs {
+			if authRef.IsDelete {
+				continue
+			}
 			if authRef.Ref != "" && sourceRef == authRef.Ref && remoteRef == authRef.Ref && (authRef.RemoteRef == "" || authRef.RemoteRef == remoteRef) {
 				refKnown = true
 				if strings.EqualFold(authRef.CommitSHA, commitSHA) && strings.EqualFold(authRef.TreeSHA, treeSHA) {
@@ -942,6 +985,9 @@ func MatchHumanOverridePushRef(rec *persistence.HumanOverride, sourceRef, remote
 	}
 	// v2 push override: requires canonical non-empty Ref, RemoteRef, CommitSHA, TreeSHA matching on all 4 fields.
 	for _, authRef := range rec.AuthorizedRefs {
+		if authRef.IsDelete {
+			continue
+		}
 		if authRef.Ref != "" && authRef.RemoteRef != "" && sourceRef == authRef.Ref && remoteRef == authRef.RemoteRef {
 			refKnown = true
 			if strings.EqualFold(authRef.CommitSHA, commitSHA) && strings.EqualFold(authRef.TreeSHA, treeSHA) {

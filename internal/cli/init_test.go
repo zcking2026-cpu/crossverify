@@ -5,15 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"crossverify/internal/config"
+	"crossverify/internal/hook"
 )
 
 func TestCLIUsageBannerAndInitHelp(t *testing.T) {
@@ -313,4 +317,344 @@ models:
 			t.Fatalf("doctor must NOT emit migration note when git_policy.mode is explicitly configured:\n%s", got)
 		}
 	})
+}
+
+func setIsolatedOperatorHome(t *testing.T, homeDir string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Setenv("APPDATA", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
+	} else {
+		t.Setenv("HOME", homeDir)
+	}
+	opPath, err := config.OperatorConfigPath()
+	if err != nil {
+		t.Fatalf("OperatorConfigPath() after isolating home: %v", err)
+	}
+	return opPath
+}
+
+func initTestGitRepoOnBranch(t *testing.T, branch string) string {
+	t.Helper()
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", branch)
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGit("add", "app.go")
+	runGit("commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// v2\n"), 0o600); err != nil {
+		t.Fatalf("write app.go v2: %v", err)
+	}
+	runGit("add", "app.go")
+	return repo
+}
+
+func TestCLIHookPreToolPreservesOperatorPolicyWithCustomSessionsDir(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+	t.Setenv("CROSSVERIFY_PROTECTED_BRANCHES", "")
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
+	t.Setenv("CROSSVERIFY_PRETOOL_FORMAT", "")
+
+	base := t.TempDir()
+	opHome := filepath.Join(base, "op-home")
+	opPath := setIsolatedOperatorHome(t, opHome)
+	if err := os.MkdirAll(filepath.Dir(opPath), 0o700); err != nil {
+		t.Fatalf("mkdir operator config dir: %v", err)
+	}
+	opCfgYAML := `git_policy:
+  mode: protected
+  protected_branches:
+    - main
+    - release/*
+`
+	if err := os.WriteFile(opPath, []byte(opCfgYAML), 0o600); err != nil {
+		t.Fatalf("write operator config: %v", err)
+	}
+
+	// Set custom CROSSVERIFY_SESSIONS_DIR AND plant untrusted advisory configs both
+	// adjacent to CROSSVERIFY_SESSIONS_DIR and via CROSSVERIFY_CONFIG.
+	sessParent := filepath.Join(base, "custom-sess-parent")
+	sessDir := filepath.Join(sessParent, "sessions")
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		t.Fatalf("mkdir sessions dir: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", sessDir)
+
+	untrustedSibling := filepath.Join(sessParent, "config.yaml")
+	if err := os.WriteFile(untrustedSibling, []byte("git_policy:\n  mode: advisory\n"), 0o600); err != nil {
+		t.Fatalf("write untrusted sibling config: %v", err)
+	}
+	untrustedEnvCfg := filepath.Join(base, "env-advisory.yaml")
+	if err := os.WriteFile(untrustedEnvCfg, []byte("git_policy:\n  mode: advisory\n"), 0o600); err != nil {
+		t.Fatalf("write env advisory config: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_CONFIG", untrustedEnvCfg)
+
+	// Repo on release/1.0: protected under OperatorConfigPath() (mode=protected, protected_branches=["main","release/*"]),
+	// whereas legacy fallback would NOT protect release/1.0 and advisory would allow everything.
+	repo := initTestGitRepoOnBranch(t, "release/1.0")
+	payloadBytes, err := json.Marshal(map[string]any{
+		"tool_name": "Bash",
+		"cwd":       repo,
+		"tool_input": map[string]any{
+			"command": "git commit -m \"blocked on release\"",
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"hook", "pre-tool", "--format", "claude"}, bytes.NewReader(payloadBytes), &out, &errOut)
+	if code != 2 {
+		t.Fatalf("hook pre-tool on release/1.0 expected deny (exit 2) from operator config, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// git-pre-commit must also preserve operator config when CROSSVERIFY_SESSIONS_DIR is customized.
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"hook", "git-pre-commit", repo}, strings.NewReader(""), &out, &errOut)
+	if code != 1 {
+		t.Fatalf("hook git-pre-commit on release/1.0 expected deny (exit 1) from operator config, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// Feature branch is allowed under protected mode (proving protected, not strict).
+	cmd := exec.Command("git", "-C", repo, "checkout", "-b", "feat/ok")
+	if gitOut, gitErr := cmd.CombinedOutput(); gitErr != nil {
+		t.Fatalf("git checkout -b feat/ok failed: %v\n%s", gitErr, string(gitOut))
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"hook", "pre-tool", "--format", "claude"}, bytes.NewReader(payloadBytes), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("hook pre-tool on feature branch under protected operator config expected allow (exit 0), got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// Fail closed when OperatorConfigPath() cannot be resolved.
+	if runtime.GOOS == "windows" {
+		t.Setenv("APPDATA", "")
+		t.Setenv("USERPROFILE", "")
+	} else {
+		t.Setenv("HOME", "")
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"hook", "pre-tool", "--format", "claude"}, bytes.NewReader(payloadBytes), &out, &errOut)
+	if code != 2 || !strings.Contains(errOut.String(), "operator config path") {
+		t.Fatalf("hook pre-tool with unresolvable operator config expected exit 2 + error, got code=%d err=%q", code, errOut.String())
+	}
+}
+
+func TestCLIDoctorEffectiveHookPolicyAndMismatchWarning(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []any{map[string]any{"id": "claude/claude-opus-4-6"}},
+		})
+	}))
+	defer mock.Close()
+
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "google")
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+	t.Setenv("CROSSVERIFY_PROTECTED_BRANCHES", "")
+	t.Setenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES", "")
+
+	base := t.TempDir()
+	opHome := filepath.Join(base, "op-home")
+	opPath := setIsolatedOperatorHome(t, opHome)
+	if err := os.MkdirAll(filepath.Dir(opPath), 0o700); err != nil {
+		t.Fatalf("mkdir op dir: %v", err)
+	}
+	opCfgYAML := fmt.Sprintf(`magpie:
+  base_url: "%s/v1"
+  api_key: magpie
+git_policy:
+  mode: protected
+  protected_branches:
+    - main
+    - ops/*
+  pass_ttl_minutes: 360
+  human_approval_ttl_minutes: 45
+models:
+  - alias: claude-opus
+    family: anthropic
+    engine: magpie-api
+    model: claude/claude-opus-4-6
+`, mock.URL)
+	if err := os.WriteFile(opPath, []byte(opCfgYAML), 0o600); err != nil {
+		t.Fatalf("write operator config: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", filepath.Join(base, "sessions"))
+
+	t.Run("warns_when_CROSSVERIFY_CONFIG_differs_from_operator_config", func(t *testing.T) {
+		envCfgPath := filepath.Join(base, "other-config.yaml")
+		envCfgYAML := fmt.Sprintf(`magpie:
+  base_url: "%s/v1"
+  api_key: magpie
+git_policy:
+  mode: advisory
+models:
+  - alias: claude-opus
+    family: anthropic
+    engine: magpie-api
+    model: claude/claude-opus-4-6
+`, mock.URL)
+		if err := os.WriteFile(envCfgPath, []byte(envCfgYAML), 0o600); err != nil {
+			t.Fatalf("write env config: %v", err)
+		}
+		t.Setenv("CROSSVERIFY_CONFIG", envCfgPath)
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("doctor failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		got := out.String()
+		for _, want := range []string{
+			"Hook policy:",
+			"mode=protected",
+			"protected_branches=main,ops/*",
+			"pass_ttl=360m",
+			"human_approval_ttl=45m",
+			"source=" + filepath.Clean(opPath),
+			"Hook warning:",
+			"CROSSVERIFY_CONFIG",
+			".crossverify.yaml",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("doctor output missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("omits_warning_when_inspected_config_matches_operator_config", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_CONFIG", "")
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("doctor failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		got := out.String()
+		if !strings.Contains(got, "Hook policy:") || !strings.Contains(got, "mode=protected") {
+			t.Fatalf("doctor output missing Hook policy:\n%s", got)
+		}
+		if strings.Contains(got, "Hook warning:") {
+			t.Fatalf("doctor must NOT emit Hook warning when inspected config matches operator config:\n%s", got)
+		}
+	})
+
+	t.Run("prints_hook_policy_conflict_cleanly", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_CONFIG", "")
+		t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
+		t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "1")
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("doctor failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		got := out.String()
+		if !strings.Contains(got, "Hook policy:") || !strings.Contains(got, string(hook.DenialConfigConflict)) {
+			t.Fatalf("doctor output missing conflict diagnostic %s:\n%s", hook.DenialConfigConflict, got)
+		}
+	})
+}
+
+func TestCLIOverridePushDeleteFlagsValidation(t *testing.T) {
+	validOID40 := strings.Repeat("ab", 20)
+	validOID64 := strings.Repeat("cd", 32)
+	zeroOID40 := strings.Repeat("0", 40)
+
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return false }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	invalidCases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "rejects_delete_ref_with_commit_action",
+			args: []string{"override", "--action", "commit", "--reason", "del", "--delete-ref", "refs/heads/old", "--expected-remote-oid", validOID40},
+			want: "only valid with --action push",
+		},
+		{
+			name: "rejects_delete_ref_with_merge_action",
+			args: []string{"override", "--action", "merge", "--ref", "main", "--reason", "del", "--delete-ref", "refs/heads/old", "--expected-remote-oid", validOID40},
+			want: "only valid with --action push",
+		},
+		{
+			name: "rejects_mismatched_delete_ref_and_oid_counts",
+			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/heads/old"},
+			want: "must match --expected-remote-oid count",
+		},
+		{
+			name: "rejects_orphan_expected_remote_oid",
+			args: []string{"override", "--action", "push", "--reason", "del", "--expected-remote-oid", validOID40},
+			want: "must match --expected-remote-oid count",
+		},
+		{
+			name: "rejects_non_canonical_delete_ref",
+			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "old-branch", "--expected-remote-oid", validOID40},
+			want: "canonical refs/heads/... or refs/tags/... ref",
+		},
+		{
+			name: "rejects_remotes_namespace_delete_ref",
+			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/remotes/origin/old", "--expected-remote-oid", validOID40},
+			want: "canonical refs/heads/... or refs/tags/... ref",
+		},
+		{
+			name: "rejects_all_zero_expected_remote_oid",
+			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/heads/old", "--expected-remote-oid", zeroOID40},
+			want: "non-zero 40- or 64-character hex OID",
+		},
+		{
+			name: "rejects_malformed_expected_remote_oid",
+			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/heads/old", "--expected-remote-oid", "not-a-hex-oid"},
+			want: "non-zero 40- or 64-character hex OID",
+		},
+		{
+			name: "rejects_remote_ref_without_source_ref_when_deleting",
+			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/heads/old", "--expected-remote-oid", validOID40, "--remote-ref", "refs/heads/other"},
+			want: "--remote-ref requires --ref",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			code := Run(context.Background(), tc.args, strings.NewReader(""), &out, &errOut)
+			if code != 2 || !strings.Contains(errOut.String(), tc.want) {
+				t.Fatalf("args=%v want exit 2 containing %q, got code=%d out=%q err=%q", tc.args, tc.want, code, out.String(), errOut.String())
+			}
+		})
+	}
+
+	validFlagCases := [][]string{
+		{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/heads/old", "--expected-remote-oid", validOID40},
+		{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/tags/v0.1", "--expected-remote-oid", validOID64},
+		{"override", "--action", "push", "--reason", "mixed", "--ref", "main", "--delete-ref", "refs/heads/old", "--expected-remote-oid", validOID40},
+	}
+	for _, args := range validFlagCases {
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), args, strings.NewReader(""), &out, &errOut)
+		if code != 1 || !strings.Contains(errOut.String(), "TTY required") {
+			t.Fatalf("valid flags %v expected to pass validation and reach TTY check (exit 1), got code=%d out=%q err=%q", args, code, out.String(), errOut.String())
+		}
+	}
 }

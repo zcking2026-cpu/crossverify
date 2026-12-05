@@ -40,6 +40,7 @@ type ResolvedGitTarget struct {
 	TargetRefSpecs    []TargetRefSpec
 	DeletedRefSpecs   []TargetRefSpec
 	DeleteOnly        bool
+	HasMirrorOrPrune  bool
 	ResolutionErr     string
 }
 

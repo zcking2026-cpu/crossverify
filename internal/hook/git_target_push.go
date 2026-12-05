@@ -39,31 +39,75 @@ func normalizeDeletePushDest(raw string) (string, error) {
 }
 
 func populatePreToolPushAncestry(res *ResolvedGitTarget) {
-	if res == nil || res.ResolutionErr != "" || len(res.TargetRefSpecs) == 0 {
+	if res == nil || res.ResolutionErr != "" || (len(res.TargetRefSpecs) == 0 && len(res.DeletedRefSpecs) == 0) {
 		return
 	}
 	remote := strings.TrimSpace(res.PushRemote)
 	if remote == "" {
 		remote = "origin"
 	}
-	if strings.ContainsAny(remote, "/\\:\n\x00") {
-		return
-	}
+	remoteTrackingSafe := !strings.ContainsAny(remote, "/\\:\n\x00")
 	for i := range res.TargetRefSpecs {
 		sp := &res.TargetRefSpecs[i]
-		if !strings.HasPrefix(sp.RemoteRef, "refs/heads/") || sp.CommitSHA == "" {
+		dest := sp.RemoteRef
+		if dest == "" {
+			dest = sp.Ref
+		}
+		if sp.CommitSHA == "" || dest == "" {
 			continue
 		}
-		branch := strings.TrimPrefix(sp.RemoteRef, "refs/heads/")
-		trackingRef := "refs/remotes/" + remote + "/" + branch
-		oldOID := gitResolveCommitSHA(res.RepoRoot, res.GitOpts, trackingRef)
-		if oldOID == "" {
+		switch {
+		case strings.HasPrefix(dest, "refs/heads/"):
+			if !remoteTrackingSafe {
+				continue
+			}
+			branch := strings.TrimPrefix(dest, "refs/heads/")
+			trackingRef := "refs/remotes/" + remote + "/" + branch
+			oldOID := gitResolveCommitSHA(res.RepoRoot, res.GitOpts, trackingRef)
+			if oldOID == "" {
+				continue
+			}
+			sp.RemoteOID = oldOID
+			isAnc, known := gitIsAncestor(res.RepoRoot, res.GitOpts, oldOID, sp.CommitSHA)
+			sp.RemoteAncestryKnown = known
+			sp.IsNonFastForward = known && !isAnc
+		case strings.HasPrefix(dest, "refs/tags/"):
+			oldOID := gitResolveRefOID(res.RepoRoot, res.GitOpts, dest)
+			if oldOID == "" || isAllZeroOID(oldOID) {
+				continue
+			}
+			newOID := ""
+			if sp.Ref != "" {
+				newOID = gitResolveRefOID(res.RepoRoot, res.GitOpts, sp.Ref)
+			}
+			if newOID == "" {
+				newOID = sp.CommitSHA
+			}
+			sp.RemoteOID = oldOID
+			sp.RemoteAncestryKnown = true
+			sp.IsNonFastForward = !strings.EqualFold(oldOID, newOID)
+		}
+	}
+	for i := range res.DeletedRefSpecs {
+		sp := &res.DeletedRefSpecs[i]
+		if sp.RemoteOID != "" || sp.RemoteRef == "" {
 			continue
 		}
-		sp.RemoteOID = oldOID
-		isAnc, known := gitIsAncestor(res.RepoRoot, res.GitOpts, oldOID, sp.CommitSHA)
-		sp.RemoteAncestryKnown = known
-		sp.IsNonFastForward = known && !isAnc
+		switch {
+		case strings.HasPrefix(sp.RemoteRef, "refs/heads/"):
+			if !remoteTrackingSafe {
+				continue
+			}
+			branch := strings.TrimPrefix(sp.RemoteRef, "refs/heads/")
+			trackingRef := "refs/remotes/" + remote + "/" + branch
+			if oldOID := gitResolveRefOID(res.RepoRoot, res.GitOpts, trackingRef); oldOID != "" && !isAllZeroOID(oldOID) {
+				sp.RemoteOID = oldOID
+			}
+		case strings.HasPrefix(sp.RemoteRef, "refs/tags/"):
+			if oldOID := gitResolveRefOID(res.RepoRoot, res.GitOpts, sp.RemoteRef); oldOID != "" && !isAllZeroOID(oldOID) {
+				sp.RemoteOID = oldOID
+			}
+		}
 	}
 }
 
@@ -84,9 +128,19 @@ func populatePrePushStdinAncestry(res *ResolvedGitTarget) {
 		if sp.CommitSHA == "" {
 			continue
 		}
-		isAnc, known := gitIsAncestor(res.RepoRoot, res.GitOpts, sp.RemoteOID, sp.CommitSHA)
-		sp.RemoteAncestryKnown = known
-		sp.IsNonFastForward = known && !isAnc
+		dest := sp.RemoteRef
+		if dest == "" {
+			dest = sp.Ref
+		}
+		switch {
+		case strings.HasPrefix(dest, "refs/tags/"):
+			sp.RemoteAncestryKnown = true
+			sp.IsNonFastForward = !strings.EqualFold(sp.RemoteOID, sp.CommitSHA)
+		case strings.HasPrefix(dest, "refs/heads/"):
+			isAnc, known := gitIsAncestor(res.RepoRoot, res.GitOpts, sp.RemoteOID, sp.CommitSHA)
+			sp.RemoteAncestryKnown = known
+			sp.IsNonFastForward = known && !isAnc
+		}
 	}
 }
 
@@ -135,6 +189,9 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts con
 		return true
 	}
 	usedMirrorConfig := resolveBasePushTargets(res, spec, cfgOpts, addSpec, addDeleted)
+	if spec.hasMirror || usedMirrorConfig || spec.hasPrune {
+		res.HasMirrorOrPrune = true
+	}
 	if res.ResolutionErr != "" || res.DeleteOnly || len(res.TargetRefSpecs) == 0 || spec.hasTags || spec.hasMirror || usedMirrorConfig {
 		return
 	}

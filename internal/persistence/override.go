@@ -13,10 +13,12 @@ const (
 )
 
 type AuthorizedRefSnapshot struct {
-	Ref       string `json:"ref,omitempty"`        // canonical symbolic source ref (e.g. "refs/heads/feat", "refs/tags/v1.0")
-	RemoteRef string `json:"remote_ref,omitempty"` // canonical remote destination ref (e.g. "refs/heads/feat", "refs/heads/main")
-	CommitSHA string `json:"commit_sha"`
-	TreeSHA   string `json:"tree_sha"`
+	Ref               string `json:"ref,omitempty"`                 // canonical symbolic source ref (e.g. "refs/heads/feat", "refs/tags/v1.0")
+	RemoteRef         string `json:"remote_ref,omitempty"`          // canonical remote destination ref (e.g. "refs/heads/feat", "refs/heads/main")
+	CommitSHA         string `json:"commit_sha,omitempty"`          // source commit SHA for updates (empty for explicit delete authorizations)
+	TreeSHA           string `json:"tree_sha,omitempty"`            // source tree SHA for updates (empty for explicit delete authorizations)
+	IsDelete          bool   `json:"is_delete,omitempty"`           // true ONLY for explicit human-authorized remote ref deletions
+	ExpectedRemoteOID string `json:"expected_remote_oid,omitempty"` // expected current remote OID bound to an explicit delete authorization
 }
 
 type HumanOverrideAuth struct {

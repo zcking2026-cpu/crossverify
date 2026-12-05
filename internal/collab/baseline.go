@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -26,10 +25,7 @@ func cloneBaselineItems(items []types.BaselineRequirementItem) []types.BaselineR
 	}
 	out := make([]types.BaselineRequirementItem, len(items))
 	for i, item := range items {
-		cp := item
-		cp.AcceptanceCriteria = slices.Clone(item.AcceptanceCriteria)
-		cp.VerificationCheck = types.CloneFindingValidationCheck(item.VerificationCheck)
-		out[i] = cp
+		out[i] = types.CloneBaselineRequirementItem(item)
 	}
 	return out
 }

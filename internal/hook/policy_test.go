@@ -440,7 +440,10 @@ git_policy:
 		}
 	}
 
-	// Valid push override scoped to refs/heads/main unlocks protected delete, whereas feat/work override does NOT!
+	// F-002: Delete override isolation & expected remote OID binding:
+	// - Ordinary push update override for refs/heads/main MUST NOT authorize deleting main (PreToolUse + native pre-push).
+	// - Delete-scoped override with wrong ExpectedRemoteOID MUST be DENIED when remote tip differs.
+	// - Delete-scoped override with exact ExpectedRemoteOID ALLOWS deleting main, AND MUST be DENIED for normal push updates!
 	now := time.Now().UTC().Truncate(time.Second)
 	if err := session.InitHumanOverrideAuth(authPath, "test-override-passphrase", now); err != nil {
 		t.Fatalf("InitHumanOverrideAuth: %v", err)
@@ -454,6 +457,40 @@ git_policy:
 	mainTree := runGitTestCmd(t, repo, nil, "rev-parse", mainSHA+"^{tree}")
 	featTree := runGitTestCmd(t, repo, nil, "rev-parse", featSHA+"^{tree}")
 
+	mainUpdateTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
+		Action:              "push",
+		WorkspacePath:       normRepo,
+		GitDir:              normGD,
+		Reason:              "ordinary main push update override",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+			{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride main update: %v", err)
+	}
+	mainDelWrongOIDTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
+		Action:              "push",
+		WorkspacePath:       normRepo,
+		GitDir:              normGD,
+		Reason:              "delete override with stale remote OID",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+			{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: featSHA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride main delete wrong OID: %v", err)
+	}
 	mainDelTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		Action:              "push",
 		WorkspacePath:       normRepo,
@@ -465,11 +502,11 @@ git_policy:
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(15 * time.Minute),
 		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
-			{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: mainSHA, TreeSHA: mainTree},
+			{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: mainSHA},
 		},
 	})
 	if err != nil {
-		t.Fatalf("CreateHumanOverride main: %v", err)
+		t.Fatalf("CreateHumanOverride main delete: %v", err)
 	}
 	featOnlyTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
 		Action:              "push",
@@ -488,11 +525,52 @@ git_policy:
 	if err != nil {
 		t.Fatalf("CreateHumanOverride feat: %v", err)
 	}
+
+	prePushDelMain := fmt.Sprintf("(delete) %s refs/heads/main %s\n", zeroSHA, mainSHA)
+	prePushUpdateMain := fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", mainSHA, mainSHA)
+
 	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete main", featOnlyTok)); dec != "deny" {
 		t.Fatalf("feat-scoped override MUST NOT authorize deleting main, got %s", raw)
 	}
+	// Ordinary push update override for refs/heads/main MUST be DENIED for deletion (PreToolUse + native pre-push).
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete main", mainUpdateTok)); dec != "deny" {
+		t.Fatalf("ordinary push update override for main MUST NOT authorize deleting main in PreToolUse, got %s", raw)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainUpdateTok)
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushDelMain), &out, &errOut, opts); code != 1 {
+		t.Fatalf("ordinary push update override for main MUST NOT authorize deleting main in pre-push, got exit %d (%q)", code, errOut.String())
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
+
+	// Delete-scoped override with mismatched ExpectedRemoteOID MUST be DENIED (PreToolUse + native pre-push).
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete main", mainDelWrongOIDTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "moved") {
+		t.Fatalf("delete override with wrong ExpectedRemoteOID MUST deny with stale/moved reason in PreToolUse, got %s", raw)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainDelWrongOIDTok)
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushDelMain), &out, &errOut, opts); code != 1 || !strings.Contains(strings.ToLower(errOut.String()), "moved") {
+		t.Fatalf("delete override with wrong ExpectedRemoteOID MUST deny with stale/moved reason in pre-push, got exit %d (%q)", code, errOut.String())
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
+
+	// Delete-scoped override with matching ExpectedRemoteOID ALLOWS deleting main (PreToolUse + native pre-push)...
 	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete main", mainDelTok)); dec != "allow" {
-		t.Fatalf("main-scoped push override expected to authorize deleting main, got %s", raw)
+		t.Fatalf("delete-scoped override with matching OID expected allow in PreToolUse, got %s", raw)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainDelTok)
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushDelMain), &out, &errOut, opts); code != 0 {
+		t.Fatalf("delete-scoped override with matching OID expected exit 0 in pre-push, got %d (%q)", code, errOut.String())
+	}
+	// ...AND MUST be DENIED if used for a normal push update to refs/heads/main (PreToolUse + native pre-push)!
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushUpdateMain), &out, &errOut, opts); code != 1 {
+		t.Fatalf("delete-scoped override MUST NOT authorize normal push update in pre-push, got exit %d (%q)", code, errOut.String())
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin main", mainDelTok)); dec != "deny" {
+		t.Fatalf("delete-scoped override MUST NOT authorize normal push update in PreToolUse, got %s", raw)
 	}
 
 	// 6. gate_non_protected_force_push: true gates force push and non-FF updates on feature branches.
@@ -737,5 +815,365 @@ func TestCustomSessionsDirIgnoresSiblingConfig(t *testing.T) {
 	}
 	if dec, _, raw := runPreToolWithOptsJSON(t, HookOptions{SessionsDir: sessDir}, repo, `git commit -am "bypass"`); dec != "deny" {
 		t.Fatalf("custom sessionsDir MUST ignore untrusted sibling config.yaml and stay fail-closed on main commit, got %s", raw)
+	}
+}
+
+func TestProtectedModeMirrorAndPruneFailClosed(t *testing.T) {
+	clearPolicyEnv(t)
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	bareRemote := t.TempDir()
+	runGitTestCmd(t, bareRemote, nil, "init", "--bare")
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareRemote)
+	runGitTestCmd(t, repo, nil, "push", "-u", "origin", "main")
+
+	// Create only a non-protected branch locally and delete local main so remote main would be deleted by --mirror/--prune!
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat/only")
+	if err := os.WriteFile(filepath.Join(repo, "feat_only.go"), []byte("package app\nfunc FeatOnly() {}\n"), 0o600); err != nil {
+		t.Fatalf("write feat_only.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "feat_only.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "feat only")
+	runGitTestCmd(t, repo, nil, "branch", "-D", "main")
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	// Even with a valid PASS for feat/only, --mirror and --prune MUST fail closed in protected and strict modes!
+	saveV2PassSessionForRepo(t, store, "aud_feat_only_pass", repo, time.Now().UTC())
+
+	protCfg := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: protected
+  protected_branches:
+    - main
+`)
+	strictCfg := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: strict
+  protected_branches:
+    - main
+`)
+	protOpts := HookOptions{SessionsDir: sessDir, PolicyConfigPath: protCfg}
+	strictOpts := HookOptions{SessionsDir: sessDir, PolicyConfigPath: strictCfg}
+
+	for _, cmdLine := range []string{
+		`git push --mirror origin`,
+		`git push origin --mirror`,
+		`git push --prune origin feat/only`,
+		`git push --prune origin --all`,
+		`git -c remote.origin.mirror=true push origin`,
+	} {
+		dec, reason, raw := runPreToolWithOptsJSON(t, protOpts, repo, cmdLine)
+		if dec != "deny" {
+			t.Fatalf("protected mode %q MUST fail closed, got %s", cmdLine, raw)
+		}
+		low := strings.ToLower(reason)
+		if !strings.Contains(low, "--mirror") || !strings.Contains(low, "--prune") {
+			t.Fatalf("protected mode %q expected --mirror / --prune explanation, got %q", cmdLine, reason)
+		}
+		if sdec, _, sraw := runPreToolWithOptsJSON(t, strictOpts, repo, cmdLine); sdec != "deny" {
+			t.Fatalf("strict mode %q MUST fail closed, got %s", cmdLine, sraw)
+		}
+	}
+
+	// Negating --prune via --no-prune restores normal non-protected feature push allow in protected mode.
+	if dec, _, raw := runPreToolWithOptsJSON(t, protOpts, repo, `git push --prune --no-prune origin feat/only`); dec != "allow" {
+		t.Fatalf("protected mode --prune --no-prune on non-protected branch expected allow, got %s", raw)
+	}
+}
+
+func TestPolicyStrictModeGatesNonProtectedDeletes(t *testing.T) {
+	clearPolicyEnv(t)
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	bareRemote := t.TempDir()
+	runGitTestCmd(t, bareRemote, nil, "init", "--bare")
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareRemote)
+	runGitTestCmd(t, repo, nil, "push", "-u", "origin", "main")
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat/strict-del")
+	if err := os.WriteFile(filepath.Join(repo, "sd.go"), []byte("package app\nfunc SD() {}\n"), 0o600); err != nil {
+		t.Fatalf("write sd.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "sd.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "feat strict del")
+	runGitTestCmd(t, repo, nil, "push", "-u", "origin", "feat/strict-del")
+	featSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	mainSHA := runGitTestCmd(t, repo, nil, "rev-parse", "main")
+	zeroSHA := strings.Repeat("0", len(featSHA))
+
+	sessDir := t.TempDir()
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	saveV2PassSessionForRepo(t, store, "aud_strict_feat_pass", repo, time.Now().UTC())
+
+	strictCfg := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: strict
+  protected_branches:
+    - main
+`)
+	opts := HookOptions{
+		SessionsDir:      sessDir,
+		OverrideAuthPath: authPath,
+		PolicyConfigPath: strictCfg,
+	}
+
+	// Non-protected delete MUST be denied in strict mode (PreToolUse + native pre-push), even with a PASS on feat/strict-del.
+	for _, delCmd := range []string{
+		`git push origin --delete feat/strict-del`,
+		`git push origin :refs/heads/feat/strict-del`,
+	} {
+		dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, delCmd)
+		if dec != "deny" {
+			t.Fatalf("strict mode %q MUST deny non-protected delete, got %s", delCmd, raw)
+		}
+		if !strings.Contains(strings.ToLower(reason), "gate_non_protected_deletes") {
+			t.Fatalf("strict mode %q expected gate_non_protected_deletes message, got %q", delCmd, reason)
+		}
+	}
+	var out, errOut bytes.Buffer
+	prePushDelFeat := fmt.Sprintf("(delete) %s refs/heads/feat/strict-del %s\n", zeroSHA, featSHA)
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushDelFeat), &out, &errOut, opts); code != 1 {
+		t.Fatalf("strict mode RunGitPrePush non-protected delete MUST exit 1, got %d (%q)", code, errOut.String())
+	}
+
+	// Valid delete-scoped override unlocks non-protected delete in strict mode; wrong OID still denies.
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := session.InitHumanOverrideAuth(authPath, "strict-del-passphrase", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	normRepo, _ := config.NormalizeWorkspacePath(repo)
+	normGD, _ := config.NormalizeWorkspacePath(filepath.Join(repo, ".git"))
+
+	wrongTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
+		Action:              "push",
+		WorkspacePath:       normRepo,
+		GitDir:              normGD,
+		Reason:              "stale strict delete",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+			{RemoteRef: "refs/heads/feat/strict-del", IsDelete: true, ExpectedRemoteOID: mainSHA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride wrong strict del: %v", err)
+	}
+	goodTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
+		Action:              "push",
+		WorkspacePath:       normRepo,
+		GitDir:              normGD,
+		Reason:              "valid strict delete",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+			{RemoteRef: "refs/heads/feat/strict-del", IsDelete: true, ExpectedRemoteOID: featSHA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride good strict del: %v", err)
+	}
+
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete feat/strict-del", wrongTok)); dec != "deny" {
+		t.Fatalf("strict mode wrong-OID delete override MUST deny, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete feat/strict-del", goodTok)); dec != "allow" {
+		t.Fatalf("strict mode matching delete override expected allow in PreToolUse, got %s", raw)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", goodTok)
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushDelFeat), &out, &errOut, opts); code != 0 {
+		t.Fatalf("strict mode matching delete override expected exit 0 in pre-push, got %d (%q)", code, errOut.String())
+	}
+}
+
+func TestPolicyTagReplacementIsNonFastForward(t *testing.T) {
+	clearPolicyEnv(t)
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	mainSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, repo, nil, "tag", "dev-1", mainSHA)
+
+	// Create a descendant commit on a feature branch (so mainSHA IS an ancestor of featSHA).
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat/tag-desc")
+	if err := os.WriteFile(filepath.Join(repo, "tag_desc.go"), []byte("package app\nfunc TagDesc() {}\n"), 0o600); err != nil {
+		t.Fatalf("write tag_desc.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "tag_desc.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "descendant commit")
+	featSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	zeroSHA := strings.Repeat("0", len(mainSHA))
+
+	forceCfg := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: protected
+  protected_branches:
+    - main
+  gate_non_protected_force_push: true
+`)
+	opts := HookOptions{
+		SessionsDir:      t.TempDir(),
+		PolicyConfigPath: forceCfg,
+	}
+
+	var out, errOut bytes.Buffer
+	// 1. Native pre-push: replacing existing non-protected tag refs/tags/dev-1 pointing to ancestor commit MUST DENY!
+	replaceTagLine := fmt.Sprintf("refs/tags/dev-1 %s refs/tags/dev-1 %s\n", featSHA, mainSHA)
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(replaceTagLine), &out, &errOut, opts); code != 1 {
+		t.Fatalf("native pre-push replacing existing tag refs/tags/dev-1 (ancestor->descendant) with gate_non_protected_force_push=true MUST exit 1, got %d (%q)", code, errOut.String())
+	}
+
+	// 2. Native pre-push: creating a brand-new non-protected tag (zero remote OID) or no-op (same OID) -> ALLOW.
+	errOut.Reset()
+	newTagLine := fmt.Sprintf("refs/tags/dev-2 %s refs/tags/dev-2 %s\n", featSHA, zeroSHA)
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(newTagLine), &out, &errOut, opts); code != 0 {
+		t.Fatalf("native pre-push creating new non-protected tag expected exit 0, got %d (%q)", code, errOut.String())
+	}
+	errOut.Reset()
+	noopTagLine := fmt.Sprintf("refs/tags/dev-1 %s refs/tags/dev-1 %s\n", mainSHA, mainSHA)
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(noopTagLine), &out, &errOut, opts); code != 0 {
+		t.Fatalf("native pre-push no-op tag update expected exit 0, got %d (%q)", code, errOut.String())
+	}
+
+	// 3. PreToolUse: overwriting existing local tag refs/tags/dev-1 with descendant feat/tag-desc -> DENY!
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/tag-desc:refs/tags/dev-1`); dec != "deny" {
+		t.Fatalf("PreToolUse replacing existing local tag refs/tags/dev-1 with descendant commit MUST deny, got %s", raw)
+	}
+	// PreToolUse: pushing existing tag dev-1 unchanged -> ALLOW.
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin refs/tags/dev-1`); dec != "allow" {
+		t.Fatalf("PreToolUse pushing unchanged non-protected tag refs/tags/dev-1 expected allow, got %s", raw)
+	}
+}
+
+func TestPolicyProtectedRefPatternsGateCommitAndMerge(t *testing.T) {
+	clearPolicyEnv(t)
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other-feat")
+	if err := os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600); err != nil {
+		t.Fatalf("write other.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "other feat")
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat/free", "main")
+	if err := os.WriteFile(filepath.Join(repo, "free.go"), []byte("package app\nfunc Free() {}\n"), 0o600); err != nil {
+		t.Fatalf("write free.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "free.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "free feat")
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "release/v2.0", "main")
+	if err := os.WriteFile(filepath.Join(repo, "rel2.go"), []byte("package app\nfunc Rel2() {}\n"), 0o600); err != nil {
+		t.Fatalf("write rel2.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "rel2.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "rel2 base")
+	relSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+	zeroSHA := strings.Repeat("0", len(relSHA))
+
+	// release/* is protected ONLY via protected_ref_patterns (NOT in protected_branches).
+	cfgPath := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: protected
+  protected_branches:
+    - main
+  protected_ref_patterns:
+    - refs/heads/release/*
+`)
+	opts := HookOptions{
+		SessionsDir:      t.TempDir(),
+		PolicyConfigPath: cfgPath,
+	}
+
+	// Stage a local edit on release/v2.0 and verify commit, pre-commit, merge, and push ALL deny!
+	if err := os.WriteFile(filepath.Join(repo, "rel2_edit.go"), []byte("package app\nfunc Rel2Edit() {}\n"), 0o600); err != nil {
+		t.Fatalf("write rel2_edit.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "rel2_edit.go")
+
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git commit -m "rel edit"`); dec != "deny" {
+		t.Fatalf("commit on branch matched ONLY by protected_ref_patterns MUST deny, got %s", raw)
+	}
+	var out, errOut bytes.Buffer
+	if code := RunGitPreCommitWithOptions(repo, &out, &errOut, opts); code != 1 {
+		t.Fatalf("RunGitPreCommit on branch matched ONLY by protected_ref_patterns MUST exit 1, got %d", code)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git merge other-feat`); dec != "deny" {
+		t.Fatalf("merge on branch matched ONLY by protected_ref_patterns MUST deny, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin release/v2.0`); dec != "deny" {
+		t.Fatalf("push on branch matched ONLY by protected_ref_patterns MUST deny, got %s", raw)
+	}
+	errOut.Reset()
+	prePushRel := fmt.Sprintf("refs/heads/release/v2.0 %s refs/heads/release/v2.0 %s\n", relSHA, zeroSHA)
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushRel), &out, &errOut, opts); code != 1 {
+		t.Fatalf("RunGitPrePush on branch matched ONLY by protected_ref_patterns MUST exit 1, got %d", code)
+	}
+
+	// Legacy mode with protected_ref_patterns also gates commit & merge on release/v2.0!
+	legacyCfg := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: legacy
+  protected_branches:
+    - main
+  protected_ref_patterns:
+    - refs/heads/release/*
+`)
+	legacyOpts := HookOptions{
+		SessionsDir:      t.TempDir(),
+		PolicyConfigPath: legacyCfg,
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, legacyOpts, repo, `git commit -m "legacy rel"`); dec != "deny" {
+		t.Fatalf("legacy mode commit on branch matched ONLY by protected_ref_patterns MUST deny, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, legacyOpts, repo, `git merge other-feat`); dec != "deny" {
+		t.Fatalf("legacy mode merge on branch matched ONLY by protected_ref_patterns MUST deny, got %s", raw)
+	}
+
+	// Non-matching feature branch still allows commit, merge, and push in protected mode.
+	runGitTestCmd(t, repo, nil, "reset", "--hard", "HEAD")
+	runGitTestCmd(t, repo, nil, "checkout", "feat/free")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git commit -m "free wip"`); dec != "allow" {
+		t.Fatalf("commit on non-protected feat/free expected allow, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git merge other-feat`); dec != "allow" {
+		t.Fatalf("merge on non-protected feat/free expected allow, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/free`); dec != "allow" {
+		t.Fatalf("push on non-protected feat/free expected allow, got %s", raw)
 	}
 }

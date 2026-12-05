@@ -167,3 +167,53 @@ func TestInFlightTrackerConcurrentWaitAndConflict(t *testing.T) {
 	}
 	tracker.release(scopeKey, nextEntry, "result-2", nil)
 }
+
+func TestCloneEvidenceHelpersDeepClone(t *testing.T) {
+	src := []types.EvidenceReference{
+		{
+			ID:         "ev-1",
+			FindingIDs: []string{"F-001"},
+			Command:    []string{"go", "test", "./..."},
+			ExitCode:   intPtr(2),
+		},
+	}
+	enr := types.FindingEnrichment{
+		EvidenceRefs: []string{"ev-1"},
+	}
+
+	collected := collectFindingEvidence("F-001", enr, src)
+	if len(collected) != 1 {
+		t.Fatalf("collectFindingEvidence len = %d, want 1", len(collected))
+	}
+	*collected[0].ExitCode = 99
+	collected[0].FindingIDs[0] = "F-MUTATED"
+	collected[0].Command[0] = "rm"
+
+	if src[0].ExitCode == nil || *src[0].ExitCode != 2 {
+		t.Fatalf("collectFindingEvidence mutated original ExitCode: got %v, want 2", src[0].ExitCode)
+	}
+	if src[0].FindingIDs[0] != "F-001" {
+		t.Fatalf("collectFindingEvidence mutated original FindingIDs: got %v", src[0].FindingIDs)
+	}
+	if src[0].Command[0] != "go" {
+		t.Fatalf("collectFindingEvidence mutated original Command: got %v", src[0].Command)
+	}
+
+	cloned := cloneEvidenceSlice(src)
+	if len(cloned) != 1 {
+		t.Fatalf("cloneEvidenceSlice len = %d, want 1", len(cloned))
+	}
+	*cloned[0].ExitCode = 77
+	cloned[0].FindingIDs[0] = "F-CLONE-MUTATED"
+	cloned[0].Command[1] = "vet"
+
+	if src[0].ExitCode == nil || *src[0].ExitCode != 2 {
+		t.Fatalf("cloneEvidenceSlice mutated original ExitCode: got %v, want 2", src[0].ExitCode)
+	}
+	if src[0].FindingIDs[0] != "F-001" {
+		t.Fatalf("cloneEvidenceSlice mutated original FindingIDs: got %v", src[0].FindingIDs)
+	}
+	if src[0].Command[1] != "test" {
+		t.Fatalf("cloneEvidenceSlice mutated original Command: got %v", src[0].Command)
+	}
+}

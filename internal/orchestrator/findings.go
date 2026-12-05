@@ -545,10 +545,7 @@ func collectFindingEvidence(canonicalID string, enr types.FindingEnrichment, all
 	var out []types.EvidenceReference
 	for _, ev := range allEvidence {
 		if refSet[ev.ID] || slices.Contains(ev.FindingIDs, canonicalID) {
-			cp := ev
-			cp.FindingIDs = slices.Clone(ev.FindingIDs)
-			cp.Command = slices.Clone(ev.Command)
-			out = append(out, cp)
+			out = append(out, types.CloneEvidenceReference(ev))
 		}
 	}
 	return out
@@ -560,10 +557,7 @@ func cloneEvidenceSlice(in []types.EvidenceReference) []types.EvidenceReference 
 	}
 	out := make([]types.EvidenceReference, len(in))
 	for i, ev := range in {
-		cp := ev
-		cp.FindingIDs = slices.Clone(ev.FindingIDs)
-		cp.Command = slices.Clone(ev.Command)
-		out[i] = cp
+		out[i] = types.CloneEvidenceReference(ev)
 	}
 	return out
 }

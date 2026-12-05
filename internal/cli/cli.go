@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -280,6 +281,36 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if !cfgMissing && gpModeRaw == "" {
 		writeRedacted(stdout, "  Migration note: existing config.yaml omits git_policy.mode; preserving legacy mode for backward compatibility. Opt into protected mode via `git_policy.mode: protected` in config.yaml or `CROSSVERIFY_HOOK_MODE=protected`.\n")
 	}
+	if opPath, opErr := config.OperatorConfigPath(); opErr != nil {
+		writeRedactedf(stdout, "  Hook policy:   ERROR resolving operator config path (%v)\n", opErr)
+	} else {
+		effPolicy, denialCode, denialErr := hook.ResolveEffectiveHookPolicy(opPath)
+		if denialCode != hook.DenialNone {
+			writeRedactedf(stdout, "  Hook policy:   ERROR [%s] %s (source=%s)\n", denialCode, denialErr, opPath)
+		} else {
+			hookLine := fmt.Sprintf("mode=%s, protected_branches=%s, pass_ttl=%s, human_approval_ttl=%s, source=%s",
+				effPolicy.Mode,
+				strings.Join(effPolicy.ProtectedBranches, ","),
+				formatDurationMinutes(effPolicy.PassTTL),
+				formatDurationMinutes(effPolicy.HumanApprovalTTL),
+				effPolicy.ConfigSource,
+			)
+			if len(effPolicy.ProtectedRefPatterns) > 0 {
+				hookLine += fmt.Sprintf(", protected_ref_patterns=%s", strings.Join(effPolicy.ProtectedRefPatterns, ","))
+			}
+			if effPolicy.GateNonProtectedForcePush {
+				hookLine += ", gate_non_protected_force_push=true"
+			}
+			if effPolicy.GateNonProtectedDeletes {
+				hookLine += ", gate_non_protected_deletes=true"
+			}
+			writeRedactedf(stdout, "  Hook policy:   %s\n", hookLine)
+		}
+		if !sameConfigPath(cfgPath, opPath) {
+			writeRedactedf(stdout, "  Hook warning:  inspected config %s differs from operator config %s; Git/PreToolUse hooks read operator policy strictly from %s (ignoring CROSSVERIFY_CONFIG and repo .crossverify.yaml).\n",
+				cfgPath, opPath, opPath)
+		}
+	}
 	autonomyMode := strings.ToLower(strings.TrimSpace(cfg.Autonomy.Mode))
 	if autonomyMode == "" {
 		autonomyMode = config.AutonomyModeCollaborative
@@ -515,23 +546,67 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			writeRedactedErrf(stderr, "hook pre-tool error: %v\n", err)
 			return 2
 		}
-		return hook.RunPreToolWithFormat(stdin, stdout, stderr, sessionsDir(), format)
+		opPath, err := config.OperatorConfigPath()
+		if err != nil {
+			writeRedactedErrf(stderr, "hook pre-tool error: failed resolving operator config path: %v\n", err)
+			return 2
+		}
+		return hook.RunPreToolWithOptions(stdin, stdout, stderr, hook.HookOptions{
+			SessionsDir:      sessionsDir(),
+			Format:           format,
+			PolicyConfigPath: opPath,
+		})
 	case "git-pre-commit":
 		ws := ""
 		if len(args) > 1 {
 			ws = args[1]
 		}
-		return hook.RunGitPreCommit(ws, stdout, stderr, sessionsDir())
+		opPath, err := config.OperatorConfigPath()
+		if err != nil {
+			writeRedactedErrf(stderr, "hook git-pre-commit error: failed resolving operator config path: %v\n", err)
+			return 1
+		}
+		return hook.RunGitPreCommitWithOptions(ws, stdout, stderr, hook.HookOptions{
+			SessionsDir:      sessionsDir(),
+			PolicyConfigPath: opPath,
+		})
 	case "git-pre-push":
 		ws := ""
 		if len(args) > 1 {
 			ws = args[1]
 		}
-		return hook.RunGitPrePush(ws, stdin, stdout, stderr, sessionsDir())
+		opPath, err := config.OperatorConfigPath()
+		if err != nil {
+			writeRedactedErrf(stderr, "hook git-pre-push error: failed resolving operator config path: %v\n", err)
+			return 1
+		}
+		return hook.RunGitPrePushWithOptions(ws, stdin, stdout, stderr, hook.HookOptions{
+			SessionsDir:      sessionsDir(),
+			PolicyConfigPath: opPath,
+		})
 	default:
 		writeRedactedErrf(stderr, "unknown hook mode %q (expected pre-tool, git-pre-commit, or git-pre-push)\n", args[0])
 		return 2
 	}
+}
+
+func formatDurationMinutes(d time.Duration) string {
+	if d > 0 && d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	return d.String()
+}
+
+func sameConfigPath(a, b string) bool {
+	na, errA := config.NormalizeWorkspacePath(a)
+	nb, errB := config.NormalizeWorkspacePath(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(na, nb)
+	}
+	return na == nb
 }
 
 func splitCSV(s string) []string {
@@ -2503,6 +2578,10 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	fs.Var(&refs, "ref", "Source ref for push (defaults to HEAD) or merge (required; repeatable)")
 	var remoteRefs multiStringFlag
 	fs.Var(&remoteRefs, "remote-ref", "Canonical remote destination ref (refs/*) for push (defaults to local source ref; repeatable)")
+	var deleteRefs multiStringFlag
+	fs.Var(&deleteRefs, "delete-ref", "Canonical remote ref (refs/heads/... or refs/tags/...) to explicitly authorize for deletion on push (repeatable)")
+	var expectedRemoteOIDs multiStringFlag
+	fs.Var(&expectedRemoteOIDs, "expected-remote-oid", "Expected current remote hex OID (40 or 64 non-zero hex chars) paired 1:1 with --delete-ref (repeatable)")
 	ttl := fs.Duration("ttl", session.DefaultOverrideTTL, "Override token TTL (max 60m)")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
@@ -2535,11 +2614,41 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		writeRedactedErr(stderr, "override error: --remote-ref is only valid with --action push\n")
 		return 2
 	}
+	if act != "push" && (len(deleteRefs) > 0 || len(expectedRemoteOIDs) > 0) {
+		writeRedactedErr(stderr, "override error: --delete-ref and --expected-remote-oid are only valid with --action push\n")
+		return 2
+	}
 	if act == "merge" && len(refs) == 0 {
 		writeRedactedErr(stderr, "override error: --ref <source_ref> is required with --action merge\n")
 		return 2
 	}
+	if act == "push" {
+		if len(deleteRefs) != len(expectedRemoteOIDs) {
+			writeRedactedErrf(stderr, "override error: --delete-ref count (%d) must match --expected-remote-oid count (%d)\n", len(deleteRefs), len(expectedRemoteOIDs))
+			return 2
+		}
+		for idx, dr := range deleteRefs {
+			trimmedDR := strings.TrimSpace(dr)
+			if !isValidDeleteTargetRef(trimmedDR) {
+				writeRedactedErrf(stderr, "override error: --delete-ref %q must be a canonical refs/heads/... or refs/tags/... ref\n", dr)
+				return 2
+			}
+			deleteRefs[idx] = trimmedDR
+		}
+		for idx, rawOID := range expectedRemoteOIDs {
+			trimmedOID := strings.ToLower(strings.TrimSpace(rawOID))
+			if !isValidNonZeroGitHexOID(trimmedOID) {
+				writeRedactedErrf(stderr, "override error: --expected-remote-oid %q must be a valid non-zero 40- or 64-character hex OID\n", rawOID)
+				return 2
+			}
+			expectedRemoteOIDs[idx] = trimmedOID
+		}
+	}
 	if act == "push" && len(remoteRefs) > 0 {
+		if len(refs) == 0 && len(deleteRefs) > 0 {
+			writeRedactedErr(stderr, "override error: --remote-ref requires --ref (use --delete-ref for remote ref deletions)\n")
+			return 2
+		}
 		expectedTargets := len(refs)
 		if expectedTargets == 0 {
 			expectedTargets = 1
@@ -2616,7 +2725,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		commitBinding = session.BuildPassBinding(&gc, gate.CurrentPolicyVersion, "", now)
 	case "push":
 		targetRefs := []string(refs)
-		if len(targetRefs) == 0 {
+		if len(targetRefs) == 0 && len(deleteRefs) == 0 {
 			targetRefs = []string{"HEAD"}
 		}
 		for idx, r := range targetRefs {
@@ -2674,6 +2783,13 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 				TreeSHA:   treeSHA,
 			})
 		}
+		for idx, delRef := range deleteRefs {
+			authRefs = append(authRefs, persistence.AuthorizedRefSnapshot{
+				RemoteRef:         delRef,
+				IsDelete:          true,
+				ExpectedRemoteOID: expectedRemoteOIDs[idx],
+			})
+		}
 	case "merge":
 		headOut, _, headCode, headErr := sandbox.RunHardenedGitWithOptions(ctx, rawRepo, sandbox.GitRunOptions{}, nil, "symbolic-ref", "--quiet", "HEAD")
 		if headErr != nil || headCode != 0 {
@@ -2728,6 +2844,10 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		writeRedactedf(stdout, "  Target:    %s\n", targetBranch)
 	}
 	for _, snap := range authRefs {
+		if snap.IsDelete {
+			writeRedactedf(stdout, "  Delete:    %s (expected remote OID %s)\n", snap.RemoteRef, snap.ExpectedRemoteOID)
+			continue
+		}
 		label := snap.Ref
 		if label == "" {
 			label = "(detached)"
@@ -2776,4 +2896,35 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	fmt.Fprintf(stdout, "\nCROSSVERIFY_OVERRIDE_TOKEN=%s\n", rawToken)
 	fmt.Fprintf(stdout, "Override ID: %s (expires %s)\n", rec.OverrideID, rec.ExpiresAt.Format(time.RFC3339))
 	return 0
+}
+
+func isValidDeleteTargetRef(ref string) bool {
+	if !session.IsValidCanonicalGitRef(ref) {
+		return false
+	}
+	if strings.HasPrefix(ref, "refs/heads/") && len(ref) > len("refs/heads/") {
+		return true
+	}
+	if strings.HasPrefix(ref, "refs/tags/") && len(ref) > len("refs/tags/") {
+		return true
+	}
+	return false
+}
+
+func isValidNonZeroGitHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	allZero := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+		if c != '0' {
+			allZero = false
+		}
+	}
+	return !allZero
 }

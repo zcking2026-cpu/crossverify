@@ -195,6 +195,14 @@ func resolvePolicyConfigPathForHook(sessionsDir, explicitPolicyConfigPath string
 	return "", DenialNone, ""
 }
 
+func matchesProtectedLocalBranch(policy EffectiveHookPolicy, branch string) bool {
+	b := strings.TrimSpace(branch)
+	if b == "" {
+		return false
+	}
+	return config.MatchesProtectedRef("refs/heads/"+b, policy.ProtectedBranches, policy.ProtectedRefPatterns)
+}
+
 func shouldGateCommit(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) bool {
 	if resolved == nil {
 		return true
@@ -212,12 +220,12 @@ func shouldGateCommit(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) b
 		case BranchStateDetachedConfirmed:
 			return false
 		case BranchStateNamed:
-			return config.MatchesProtectedBranch(resolved.Branch, policy.ProtectedBranches)
+			return matchesProtectedLocalBranch(policy, resolved.Branch)
 		default: // BranchStateUnknownOrAmbiguous, BranchStateResolutionFailed
 			return true
 		}
 	default: // config.GitPolicyModeLegacy
-		return resolved.ResolutionErr != "" || !resolved.BranchKnown || config.MatchesProtectedBranch(resolved.Branch, policy.ProtectedBranches)
+		return resolved.ResolutionErr != "" || !resolved.BranchKnown || matchesProtectedLocalBranch(policy, resolved.Branch)
 	}
 }
 
@@ -231,9 +239,9 @@ func shouldGateMerge(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) bo
 	case config.GitPolicyModeStrict:
 		return true
 	case config.GitPolicyModeProtected:
-		return resolved.ResolutionErr != "" || resolved.BranchState != BranchStateNamed || config.MatchesProtectedBranch(resolved.Branch, policy.ProtectedBranches)
+		return resolved.ResolutionErr != "" || resolved.BranchState != BranchStateNamed || matchesProtectedLocalBranch(policy, resolved.Branch)
 	default: // config.GitPolicyModeLegacy
-		return resolved.ResolutionErr != "" || !resolved.BranchKnown || config.MatchesProtectedBranch(resolved.Branch, policy.ProtectedBranches)
+		return resolved.ResolutionErr != "" || !resolved.BranchKnown || matchesProtectedLocalBranch(policy, resolved.Branch)
 	}
 }
 
@@ -247,9 +255,14 @@ func evaluatePushPolicy(policy EffectiveHookPolicy, resolved *ResolvedGitTarget)
 	case config.GitPolicyModeLegacy:
 		return resolved.ResolutionErr != "" || !resolved.DeleteOnly, false
 	case config.GitPolicyModeStrict:
+		if resolved.HasMirrorOrPrune {
+			gated = true
+		}
 		for _, d := range resolved.DeletedRefSpecs {
 			if config.MatchesProtectedRef(d.RemoteRef, policy.ProtectedBranches, policy.ProtectedRefPatterns) {
 				deleteProtected = true
+				gated = true
+			} else if policy.GateNonProtectedDeletes {
 				gated = true
 			}
 		}
@@ -258,7 +271,7 @@ func evaluatePushPolicy(policy EffectiveHookPolicy, resolved *ResolvedGitTarget)
 		}
 		return gated, deleteProtected
 	case config.GitPolicyModeProtected:
-		if resolved.ResolutionErr != "" {
+		if resolved.ResolutionErr != "" || resolved.HasMirrorOrPrune {
 			gated = true
 		}
 		for _, d := range resolved.DeletedRefSpecs {
@@ -299,10 +312,11 @@ func gatedDeletedPushRefs(policy EffectiveHookPolicy, resolved *ResolvedGitTarge
 	if resolved == nil || len(resolved.DeletedRefSpecs) == 0 {
 		return nil
 	}
+	gateNonProt := (policy.Mode == config.GitPolicyModeProtected || policy.Mode == config.GitPolicyModeStrict) && policy.GateNonProtectedDeletes
 	var out []TargetRefSpec
 	for _, d := range resolved.DeletedRefSpecs {
 		isProt := config.MatchesProtectedRef(d.RemoteRef, policy.ProtectedBranches, policy.ProtectedRefPatterns)
-		if isProt || (policy.Mode == config.GitPolicyModeProtected && policy.GateNonProtectedDeletes) {
+		if isProt || gateNonProt {
 			out = append(out, d)
 		}
 	}

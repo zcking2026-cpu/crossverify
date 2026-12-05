@@ -83,6 +83,9 @@ func (a *Authorizer) authorizeWithOverride(
 		}
 		authRefs := make([]TargetRefSpec, 0, len(rec.AuthorizedRefs))
 		for _, ar := range rec.AuthorizedRefs {
+			if ar.IsDelete {
+				continue
+			}
 			authRefs = append(authRefs, TargetRefSpec{
 				Ref:       ar.Ref,
 				CommitSHA: ar.CommitSHA,
@@ -372,18 +375,50 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 	}
 
 	for _, delSpec := range gatedDeleted {
+		deleteRefKnown := false
 		matched := false
+		hasKnownRemoteOID := delSpec.RemoteOID != "" && !isAllZeroOID(delSpec.RemoteOID)
 		for _, authRef := range rec.AuthorizedRefs {
-			if authRef.RemoteRef == delSpec.RemoteRef || (authRef.RemoteRef == "" && authRef.Ref == delSpec.RemoteRef) {
-				matched = true
-				break
+			if !authRef.IsDelete {
+				continue
 			}
+			if authRef.RemoteRef != delSpec.RemoteRef {
+				continue
+			}
+			if !isValidHexOID(authRef.ExpectedRemoteOID) || isAllZeroOID(authRef.ExpectedRemoteOID) {
+				continue
+			}
+			deleteRefKnown = true
+			if hasKnownRemoteOID {
+				if strings.EqualFold(authRef.ExpectedRemoteOID, delSpec.RemoteOID) {
+					matched = true
+					break
+				}
+				continue
+			}
+			matched = true
+			break
 		}
 		if !matched {
+			if deleteRefKnown && hasKnownRemoteOID {
+				shortRemote := delSpec.RemoteOID[:min(12, len(delSpec.RemoteOID))]
+				return AuthDecision{
+					Allowed: false,
+					Code:    DenialOverrideSnapshotStale,
+					Reason:  fmt.Sprintf("CrossVerify push gate: remote ref %q (%s) moved after delete human override %s was issued.", delSpec.RemoteRef, shortRemote, rec.OverrideID),
+				}
+			}
+			if deleteProtected {
+				return AuthDecision{
+					Allowed: false,
+					Code:    DenialRefMismatch,
+					Reason:  fmt.Sprintf("CrossVerify push gate: deleting protected ref %q is not explicitly authorized for deletion by human override %s.", delSpec.RemoteRef, rec.OverrideID),
+				}
+			}
 			return AuthDecision{
 				Allowed: false,
 				Code:    DenialRefMismatch,
-				Reason:  fmt.Sprintf("CrossVerify push gate: deleting protected ref %q is not authorized by human override %s.", delSpec.RemoteRef, rec.OverrideID),
+				Reason:  fmt.Sprintf("CrossVerify push gate: deleting remote ref %q is not explicitly authorized for deletion by human override %s.", delSpec.RemoteRef, rec.OverrideID),
 			}
 		}
 	}

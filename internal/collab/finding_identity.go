@@ -125,12 +125,7 @@ func parseFindingLocation(raw string) parsedLocation {
 }
 
 func cloneEnrichment(enr types.FindingEnrichment) types.FindingEnrichment {
-	cp := enr
-	cp.EvidenceRefs = slices.Clone(enr.EvidenceRefs)
-	cp.AffectedFiles = slices.Clone(enr.AffectedFiles)
-	cp.ReproductionSteps = slices.Clone(enr.ReproductionSteps)
-	cp.VerificationCheck = types.CloneFindingValidationCheck(enr.VerificationCheck)
-	return cp
+	return types.CloneFindingEnrichment(enr)
 }
 
 func normalizeRawFindingID(alias, raw string) string {

@@ -276,6 +276,7 @@ func sameTargetCore(a, b commitTarget) bool {
 		a.pushSpec.hasAll != b.pushSpec.hasAll ||
 		a.pushSpec.hasTags != b.pushSpec.hasTags ||
 		a.pushSpec.hasMirror != b.pushSpec.hasMirror ||
+		a.pushSpec.hasPrune != b.pushSpec.hasPrune ||
 		a.pushSpec.hasDelete != b.pushSpec.hasDelete ||
 		a.pushSpec.hasForce != b.pushSpec.hasForce ||
 		a.pushSpec.followTags != b.pushSpec.followTags ||

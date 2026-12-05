@@ -1331,3 +1331,141 @@ func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
 		t.Fatalf("v3 commit expected ErrOverrideInvalid, got %v", err)
 	}
 }
+
+func TestPushDeleteOverrideValidationAndUpdateIsolation(t *testing.T) {
+	sessDir := t.TempDir()
+	store, err := NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := InitHumanOverrideAuth(authPath, "delete-override-passphrase", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+
+	oid40 := strings.Repeat("a", 40)
+	oid64 := strings.Repeat("b", 64)
+	tree40 := strings.Repeat("c", 40)
+	zero40 := strings.Repeat("0", 40)
+	zero64 := strings.Repeat("0", 64)
+
+	mkPush := func(refs ...persistence.AuthorizedRefSnapshot) *persistence.HumanOverride {
+		return &persistence.HumanOverride{
+			WorkspacePath:       "/tmp/repo",
+			GitDir:              "/tmp/repo/.git",
+			Action:              "push",
+			Reason:              "explicit delete test",
+			AuthFingerprint:     fp,
+			CreatedByTTY:        true,
+			HumanSecretVerified: true,
+			CreatedAt:           now,
+			ExpiresAt:           now.Add(DefaultOverrideTTL),
+			AuthorizedRefs:      refs,
+		}
+	}
+
+	// 1. Valid delete overrides (40-hex and 64-hex OIDs) create, verify, and validate cleanly.
+	delTok40, err := store.CreateHumanOverride(mkPush(persistence.AuthorizedRefSnapshot{
+		RemoteRef:         "refs/heads/main",
+		IsDelete:          true,
+		ExpectedRemoteOID: oid40,
+	}))
+	if err != nil {
+		t.Fatalf("CreateHumanOverride valid 40-hex delete: %v", err)
+	}
+	delRec40, err := store.VerifyHumanOverrideToken(delTok40, authPath, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("VerifyHumanOverrideToken valid 40-hex delete: %v", err)
+	}
+	if err := ValidateHumanOverrideRecordForAction(delRec40, "push"); err != nil {
+		t.Fatalf("ValidateHumanOverrideRecordForAction valid delete: %v", err)
+	}
+	if !delRec40.AuthorizedRefs[0].IsDelete || delRec40.AuthorizedRefs[0].ExpectedRemoteOID != oid40 {
+		t.Fatalf("unexpected persisted delete snapshot: %+v", delRec40.AuthorizedRefs[0])
+	}
+	// Delete-only snapshot must NEVER match normal push update matching!
+	if known, matched := MatchHumanOverridePushRef(delRec40, "refs/heads/main", "refs/heads/main", oid40, tree40); known || matched {
+		t.Fatalf("delete-only override MUST NOT satisfy MatchHumanOverridePushRef, got known=%v matched=%v", known, matched)
+	}
+
+	delTok64, err := store.CreateHumanOverride(mkPush(persistence.AuthorizedRefSnapshot{
+		RemoteRef:         "refs/tags/v1.0",
+		IsDelete:          true,
+		ExpectedRemoteOID: oid64,
+	}))
+	if err != nil {
+		t.Fatalf("CreateHumanOverride valid 64-hex delete: %v", err)
+	}
+	if _, err := store.VerifyHumanOverrideToken(delTok64, authPath, now.Add(time.Minute)); err != nil {
+		t.Fatalf("VerifyHumanOverrideToken valid 64-hex delete: %v", err)
+	}
+
+	// 2. Mixed push override (one update ref + one delete ref): update matches only update ref, never delete ref.
+	mixedTok, err := store.CreateHumanOverride(mkPush(
+		persistence.AuthorizedRefSnapshot{Ref: "refs/heads/feat", RemoteRef: "refs/heads/feat", CommitSHA: oid40, TreeSHA: tree40},
+		persistence.AuthorizedRefSnapshot{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: oid40},
+	))
+	if err != nil {
+		t.Fatalf("CreateHumanOverride valid mixed push: %v", err)
+	}
+	mixedRec, err := store.VerifyHumanOverrideToken(mixedTok, authPath, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("VerifyHumanOverrideToken valid mixed push: %v", err)
+	}
+	if known, matched := MatchHumanOverridePushRef(mixedRec, "refs/heads/feat", "refs/heads/feat", oid40, tree40); !known || !matched {
+		t.Fatalf("mixed push update entry expected match, got known=%v matched=%v", known, matched)
+	}
+	if known, matched := MatchHumanOverridePushRef(mixedRec, "refs/heads/main", "refs/heads/main", oid40, tree40); known || matched {
+		t.Fatalf("mixed push delete entry MUST NOT match update, got known=%v matched=%v", known, matched)
+	}
+
+	// 3. Invalid delete and update combinations must fail closed.
+	invalidCases := []struct {
+		name string
+		rec  *persistence.HumanOverride
+	}{
+		{"delete_missing_remote_ref", mkPush(persistence.AuthorizedRefSnapshot{IsDelete: true, ExpectedRemoteOID: oid40})},
+		{"delete_non_canonical_remote_ref", mkPush(persistence.AuthorizedRefSnapshot{RemoteRef: "main", IsDelete: true, ExpectedRemoteOID: oid40})},
+		{"delete_missing_expected_oid", mkPush(persistence.AuthorizedRefSnapshot{RemoteRef: "refs/heads/main", IsDelete: true})},
+		{"delete_bad_hex_oid", mkPush(persistence.AuthorizedRefSnapshot{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: "not-a-hex-oid"})},
+		{"delete_all_zero_40_oid", mkPush(persistence.AuthorizedRefSnapshot{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: zero40})},
+		{"delete_all_zero_64_oid", mkPush(persistence.AuthorizedRefSnapshot{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: zero64})},
+		{"delete_with_commit_sha", mkPush(persistence.AuthorizedRefSnapshot{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: oid40, CommitSHA: oid40})},
+		{"delete_with_tree_sha", mkPush(persistence.AuthorizedRefSnapshot{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: oid40, TreeSHA: tree40})},
+		{"delete_with_source_ref", mkPush(persistence.AuthorizedRefSnapshot{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: oid40})},
+		{"update_with_expected_remote_oid", mkPush(persistence.AuthorizedRefSnapshot{Ref: "refs/heads/main", RemoteRef: "refs/heads/main", CommitSHA: oid40, TreeSHA: tree40, ExpectedRemoteOID: oid40})},
+		{"merge_with_is_delete", &persistence.HumanOverride{
+			WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "bad merge delete",
+			TargetBranch: "refs/heads/main", AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true,
+			CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: oid40}},
+		}},
+		{"merge_with_expected_remote_oid", &persistence.HumanOverride{
+			WorkspacePath: "/tmp/repo", GitDir: "/tmp/repo/.git", Action: "merge", Reason: "bad merge oid",
+			TargetBranch: "refs/heads/main", AuthFingerprint: fp, CreatedByTTY: true, HumanSecretVerified: true,
+			CreatedAt: now, ExpiresAt: now.Add(DefaultOverrideTTL),
+			AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{Ref: "refs/heads/feat", CommitSHA: oid40, TreeSHA: tree40, ExpectedRemoteOID: oid40}},
+		}},
+	}
+	for _, tc := range invalidCases {
+		if _, err := store.CreateHumanOverride(tc.rec); err == nil {
+			t.Fatalf("CreateHumanOverride(%s) expected rejection, got nil", tc.name)
+		}
+	}
+
+	// 4. Legacy v1 push record carrying IsDelete=true must be rejected by ValidateHumanOverrideRecordForAction.
+	v1DelRec := &persistence.HumanOverride{
+		SchemaVersion:  1,
+		OverrideID:     "ovr_0000000000000099",
+		Action:         "push",
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{{RemoteRef: "refs/heads/main", IsDelete: true, ExpectedRemoteOID: oid40}},
+	}
+	if err := ValidateHumanOverrideRecordForAction(v1DelRec, "push"); !errors.Is(err, ErrOverrideInvalid) {
+		t.Fatalf("legacy v1 delete override expected ErrOverrideInvalid, got %v", err)
+	}
+}

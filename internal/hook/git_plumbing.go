@@ -32,6 +32,18 @@ func gitResolveCommitSHA(repoRoot string, gitOpts sandbox.GitRunOptions, ref str
 	return strings.TrimSpace(out)
 }
 
+func gitResolveRefOID(repoRoot string, gitOpts sandbox.GitRunOptions, ref string) string {
+	out, _, code, err := runHardenedGit("gitResolveRefOID", repoRoot, gitOpts, nil, "rev-parse", "--verify", "--quiet", ref)
+	if err != nil || code != 0 {
+		return ""
+	}
+	oid := strings.TrimSpace(out)
+	if !isValidHexOID(oid) {
+		return ""
+	}
+	return oid
+}
+
 func gitResolveTreeSHA(repoRoot string, gitOpts sandbox.GitRunOptions, commitOrRef string) string {
 	out, _, code, err := runHardenedGit("gitResolveTreeSHA", repoRoot, gitOpts, nil, "rev-parse", "--verify", "--quiet", commitOrRef+"^{tree}")
 	if err != nil || code != 0 {

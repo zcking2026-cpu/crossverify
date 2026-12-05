@@ -114,6 +114,7 @@ type pushTargetSpec struct {
 	hasAll          bool
 	hasTags         bool
 	hasMirror       bool
+	hasPrune        bool
 	hasDelete       bool
 	hasForce        bool
 	followTags      int // 0 = unset, 1 = --follow-tags, -1 = --no-follow-tags

@@ -145,6 +145,10 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				spec.hasMirror = true
 			case "--no-mirror":
 				spec.hasMirror = false
+			case "--prune":
+				spec.hasPrune = true
+			case "--no-prune":
+				spec.hasPrune = false
 			case "--delete":
 				spec.hasDelete = true
 			case "--no-delete":

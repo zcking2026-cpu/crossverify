@@ -215,15 +215,17 @@ CrossVerify separates **where Git gates apply** (`git_policy`) from **what opera
 
 `git_policy` also configures independent lifetimes for **`pass_ttl_minutes`** (default `480` in `protected`, `60` in `legacy`) and **`human_approval_ttl_minutes`** (default `60`).
 
-### `autonomy` Modes & Confirmation Boundaries
+### `autonomy` Modes & Confirmation Boundaries *(Phase 1 Configuration Schema)*
 
-| Field | Values / Default | Purpose |
+> **Phase 1 Status:** All `autonomy` fields (`mode`, `allow_writes`, `allow_unconfined_test_subprocesses`, `exec_sandbox_wrapper`, and `require_confirmation_for`) are **Phase 1 operator configuration schema** — they are loaded, validated, initialized by `crossverify init`, and displayed by `crossverify doctor` today. All reviewer and model tools remain **strictly read-only** in Phase 1; active execution, write, and subprocess/sandbox confinement enforcement will be activated in Phase 4.
+
+| Field | Values / Default | Schema Purpose *(active enforcement in Phase 4)* |
 |---|---|---|
-| `autonomy.mode` | `advisory` \| `collaborative` *(default)* \| `autonomous` | Controls whether CrossVerify operates purely as an advisor, collaborates with explicit human checkpoints, or executes bounded autonomous workflows. |
-| `autonomy.allow_writes` | `false` *(default)* | Explicit operator permission required before agent-driven write operations are permitted. |
-| `autonomy.allow_unconfined_test_subprocesses` | `false` *(default)* | Keeps test subprocesses confined by default unless explicitly opted in by the operator. |
-| `autonomy.exec_sandbox_wrapper` | `[]string` *(optional)* | Optional argv wrapper (e.g., `["bwrap", ...]`) for sandboxed command execution. |
-| `autonomy.require_confirmation_for` | `["destructive_ops", "irreversible_migrations", "major_architecture_changes", "external_publish_or_deploy", "outside_workspace"]` | Explicit high-impact action classes that always require operator confirmation. |
+| `autonomy.mode` | `advisory` \| `collaborative` *(default)* \| `autonomous` | Declares intended operator autonomy posture (advisory, collaborative checkpoints, or bounded autonomous workflows). |
+| `autonomy.allow_writes` | `false` *(default)* | Declares whether agent-driven write operations will be permitted once write-capable execution is introduced in Phase 4 (all reviewer/model tools remain strictly read-only in Phase 1). |
+| `autonomy.allow_unconfined_test_subprocesses` | `false` *(default)* | Declares whether test subprocesses may run unconfined once Phase 4 execution confinement is activated. |
+| `autonomy.exec_sandbox_wrapper` | `[]string` *(optional)* | Declares an optional argv wrapper (e.g., `["bwrap", ...]`) to wrap sandboxed command execution in Phase 4. |
+| `autonomy.require_confirmation_for` | `["destructive_ops", "irreversible_migrations", "major_architecture_changes", "external_publish_or_deploy", "outside_workspace"]` | Declares high-impact action classes that will require explicit operator confirmation in Phase 4. |
 
 ---
 
