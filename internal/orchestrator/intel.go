@@ -1324,12 +1324,13 @@ func lookupFindingDenyDigest(sess *persistence.Session, alias string, f types.Fi
 	if sess == nil {
 		return ""
 	}
-	if sess.FindingDenyDigests != nil {
-		if archived {
-			if d := strings.TrimSpace(sess.FindingDenyDigests[archivedFindingDenyKey(alias, f)]); d != "" {
-				return d
-			}
+	if archived {
+		if sess.FindingDenyDigests != nil {
+			return strings.TrimSpace(sess.FindingDenyDigests[archivedFindingDenyKey(alias, f)])
 		}
+		return ""
+	}
+	if sess.FindingDenyDigests != nil {
 		if d := strings.TrimSpace(sess.FindingDenyDigests[activeFindingDenyKey(alias, f)]); d != "" {
 			return d
 		}
@@ -1339,7 +1340,7 @@ func lookupFindingDenyDigest(sess *persistence.Session, alias string, f types.Fi
 			}
 		}
 	}
-	if !archived && !sess.DenyPolicyChanged {
+	if !sess.DenyPolicyChanged {
 		if st := sess.Reviewers[alias]; st != nil && strings.TrimSpace(st.EvaluatedDenyPolicyDigest) != "" {
 			return strings.TrimSpace(st.EvaluatedDenyPolicyDigest)
 		}

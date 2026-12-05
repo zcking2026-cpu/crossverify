@@ -834,16 +834,18 @@ func commitCompletedRound(
 		st.LastTelemetry = &telCopy
 		st.LastError = ""
 
+		var newlyArchived []types.Finding
 		if pend := opts.pendingArchivedBy[r.alias]; len(pend) > 0 {
 			seenArch := map[string]bool{}
 			for _, ex := range st.ArchivedFindings {
-				seenArch[ex.ID+"|"+ex.OptionID] = true
+				seenArch[strings.TrimSpace(ex.ID)+"|"+strings.TrimSpace(ex.OptionID)] = true
 			}
 			for _, pf := range pend {
-				key := pf.ID + "|" + pf.OptionID
+				key := strings.TrimSpace(pf.ID) + "|" + strings.TrimSpace(pf.OptionID)
 				if !seenArch[key] {
 					seenArch[key] = true
 					st.ArchivedFindings = append(st.ArchivedFindings, pf)
+					newlyArchived = append(newlyArchived, pf)
 				}
 			}
 		}
@@ -855,7 +857,7 @@ func commitCompletedRound(
 			for ak, d := range preExistingArchD {
 				persisted.FindingDenyDigests[ak] = d
 			}
-			for _, pf := range opts.pendingArchivedBy[r.alias] {
+			for _, pf := range newlyArchived {
 				ak := archivedFindingDenyKey(r.alias, pf)
 				if strings.TrimSpace(persisted.FindingDenyDigests[ak]) == "" {
 					origD := strings.TrimSpace(persisted.FindingDenyDigests[activeFindingDenyKey(r.alias, pf)])

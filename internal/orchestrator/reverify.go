@@ -456,13 +456,16 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 	}
 
 	job := rc.dispatcher.LaunchRound(launchSess, sb, prepRes.toRun, sysPrompt, func(alias string, st *persistence.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
-		allArch := append([]types.Finding{}, st.ArchivedFindings...)
-		allArch = append(allArch, prepRes.pendingArchivedBy[alias]...)
+		var persistedArch []types.Finding
+		if st != nil {
+			persistedArch = st.ArchivedFindings
+		}
+		promptPersistedArch := append([]types.Finding(nil), persistedArch...)
+		promptPendingArch := append([]types.Finding(nil), prepRes.pendingArchivedBy[alias]...)
 		effColdStart := req.ColdStart || (prepRes.coldStartBy != nil && prepRes.coldStartBy[alias])
 		promptOrig := persistedSpecToPromptInput(launchSess.Request)
 		promptRevReq := reverifyRequestToPromptInput(req)
 		promptPrior := append([]types.Finding(nil), priorF...)
-		promptArch := append([]types.Finding(nil), allArch...)
 		outboundPriorFailed := priorFailed
 		if graphEnabled {
 			var histLocs map[string][]string
@@ -470,7 +473,8 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 				histLocs = prepRes.historicalLocsBy[alias]
 			}
 			promptPrior = scrubOutboundFindingsForGraphPolicy(launchSess, alias, sb, liveDenyDigest, promptPrior, false, prepRes.collabSnapshot, prepRes.purgedDeniedPaths, histLocs)
-			promptArch = scrubOutboundFindingsForGraphPolicy(launchSess, alias, sb, liveDenyDigest, promptArch, true, prepRes.collabSnapshot, prepRes.purgedDeniedPaths, histLocs)
+			promptPersistedArch = scrubOutboundFindingsForGraphPolicy(launchSess, alias, sb, liveDenyDigest, promptPersistedArch, true, prepRes.collabSnapshot, prepRes.purgedDeniedPaths, histLocs)
+			promptPendingArch = scrubOutboundFindingsForGraphPolicy(launchSess, alias, sb, liveDenyDigest, promptPendingArch, false, prepRes.collabSnapshot, prepRes.purgedDeniedPaths, histLocs)
 			promptOrig = scrubPromptInputForDenyPolicy(promptOrig, sb)
 			promptRevReq = scrubReverifyInputForDenyPolicy(promptRevReq, sb)
 			stalePolicy := (prepRes.policyMismatchBy != nil && prepRes.policyMismatchBy[alias]) ||
@@ -480,6 +484,9 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 				outboundPriorFailed = scrubOutboundFailedCommandsForDenyPolicy(priorFailed)
 			}
 		}
+		promptArch := make([]types.Finding, 0, len(promptPersistedArch)+len(promptPendingArch))
+		promptArch = append(promptArch, promptPersistedArch...)
+		promptArch = append(promptArch, promptPendingArch...)
 		prompt := rc.prompts.ReverifyUserPromptWithDeltaHints(promptOrig, promptRevReq, promptPrior, promptArch, outboundPriorFailed, prepRes.inlineRev, effColdStart, prepRes.gitCtx, prepRes.deltaHintsBy[alias])
 		if prepRes.graphContext != "" && (effColdStart || (prepRes.policyMismatchBy != nil && prepRes.policyMismatchBy[alias])) {
 			prompt += "\n\n" + prepRes.graphContext

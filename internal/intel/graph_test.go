@@ -2869,3 +2869,251 @@ func Secret() string { return "hidden" }
 		t.Fatalf("mixed scope TargetPaths = %v, want [pkg/public/pub.go]", mixed.TargetPaths)
 	}
 }
+
+func TestJSTSEscapedImportSpecifierRedactedAndDenyFilteredF006(t *testing.T) {
+	// 1. Direct unit checks for JS/TS string-literal escape decoding semantics.
+	decodeCases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: `./\x76ault_cfg`, want: `./vault_cfg`},
+		{raw: `./runtime-\u0073ettings`, want: `./runtime-settings`},
+		{raw: `\x2e\x2f\u{000076}ault_\cfg`, want: `./vault_cfg`},
+		{raw: `pkg/\x67\x68\x70_abc`, want: `pkg/ghp_abc`},
+		{raw: `pkg/\g\h\p_abc`, want: `pkg/ghp_abc`},
+		{raw: `\.\/a\\b\'c\"d\` + "`" + `e`, want: `./a\b'c"d` + "`" + `e`},
+		{raw: `a\nb\rc\td\ve\bf\fg`, want: "a\nb\rc\td\ve\bf\fg"},
+		{raw: "./vault_\\\ncfg", want: `./vault_cfg`},
+		{raw: `./\166ault_cfg`, want: `./vault_cfg`},
+		{raw: `a\\x67`, want: `a\x67`},
+		{raw: `\uD83D\uDE00`, want: "😀"},
+	}
+	for _, tc := range decodeCases {
+		if got := decodeJSTSStringLiteral(tc.raw); got != tc.want {
+			t.Errorf("decodeJSTSStringLiteral(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// 2. End-to-end SyncGraph + policy tightening checks for escaped credentials and escaped denied relative imports.
+	ws := t.TempDir()
+
+	decodedGHImport := "ghp_" + "1234567890abcdefghijklmnop1234567890"
+	decodedSKRequire := "sk-" + "proj-1234567890abcdefghijklmnop"
+	decodedGHExport := "ghp_" + "abcdef1234567890abcdef1234567890"
+	decodedGHDyn := "ghp_" + "fedcba9876543210fedcba9876543210"
+	decodedGHPartial := "ghp_" + "1234567890tailsecret"
+
+	escapedGHImport := `\x67\x68\x70_1234567890abcdefghijklmnop1234567890`
+	escapedSKRequire := `\u0073\u006b-proj-1234567890abcdefghijklmnop`
+	escapedGHExport := `\u{67}\u{68}\u{70}_abcdef1234567890abcdef1234567890`
+	escapedGHDyn := `\g\h\p_fedcba9876543210fedcba9876543210`
+	escapedGHPartial := `ghp_1234567890\x74\x61\x69\x6c\x73\x65\x63\x72\x65\x74`
+
+	writeTestFiles(t, ws, map[string]string{
+		"src/app.ts": `import "pkg/` + escapedGHImport + `";
+const reqPkg = require('pkg/` + escapedSKRequire + `');
+export { tok } from "pkg/` + escapedGHExport + `";
+const dynPkg = import("pkg/` + escapedGHDyn + `");
+import "pkg/` + escapedGHPartial + `";
+import { x } from "./\x76ault_cfg";
+const c = require("./runtime-\u0073ettings");
+export { x2 } from "\x2e\x2f\u{000076}ault_\cfg";
+const dynCfg = import("./runtime-\u{73}ettings");
+import { p } from "./public";
+
+export function run() {
+	return [reqPkg, dynPkg, x, c, dynCfg, p];
+}
+`,
+		"src/vault_cfg.ts":          "export const x = 1;\nexport const x2 = 2;\n",
+		"src/runtime-settings.json": `{"secret": "hidden"}` + "\n",
+		"src/public.ts":             "export const p = 3;\n",
+	})
+
+	denyGlobs := []string{
+		"src/vault_cfg.ts",
+		"src/runtime-settings.json",
+	}
+	sbDenied := newTestSandbox(t, ws, denyGlobs)
+	sbOpen := newTestSandbox(t, ws, nil)
+
+	forbiddenCreds := []string{
+		decodedGHImport,
+		decodedSKRequire,
+		decodedGHExport,
+		decodedGHDyn,
+		decodedGHPartial,
+		"tailsecret",
+		escapedGHImport,
+		escapedSKRequire,
+		escapedGHExport,
+		escapedGHDyn,
+		escapedGHPartial,
+		`\x67\x68\x70_`,
+		`\u0073\u006b-`,
+		`\u{67}\u{68}\u{70}_`,
+		`\g\h\p_`,
+	}
+	forbiddenEscapedRel := []string{
+		`\x76ault_cfg`,
+		`runtime-\u0073ettings`,
+		`\x2e\x2f`,
+		`\u{000076}`,
+		`\u{73}ettings`,
+		`ault_\cfg`,
+	}
+	forbiddenDeniedRel := append(append([]string{}, forbiddenEscapedRel...), "vault_cfg", "runtime-settings")
+
+	collectGraphStrings := func(g *types.ProjectKnowledgeGraph) string {
+		var b strings.Builder
+		for k, fs := range g.Files {
+			b.WriteString(k)
+			b.WriteByte('\n')
+			b.WriteString(fs.Path)
+			b.WriteByte('\n')
+		}
+		for id, n := range g.Nodes {
+			b.WriteString(id)
+			b.WriteByte('\n')
+			b.WriteString(n.ID)
+			b.WriteByte('\n')
+			b.WriteString(n.Name)
+			b.WriteByte('\n')
+			b.WriteString(n.Path)
+			b.WriteByte('\n')
+			b.WriteString(n.Module)
+			b.WriteByte('\n')
+			b.WriteString(n.Signature)
+			b.WriteByte('\n')
+			b.WriteString(n.Summary)
+			b.WriteByte('\n')
+			for _, sp := range n.SourcePaths {
+				b.WriteString(sp)
+				b.WriteByte('\n')
+			}
+			for mk, mv := range n.Metadata {
+				b.WriteString(mk)
+				b.WriteByte('=')
+				b.WriteString(mv)
+				b.WriteByte('\n')
+			}
+		}
+		for _, e := range g.Edges {
+			b.WriteString(e.ID)
+			b.WriteByte('\n')
+			b.WriteString(e.FromID)
+			b.WriteByte('\n')
+			b.WriteString(e.ToID)
+			b.WriteByte('\n')
+			for _, sp := range e.SourcePaths {
+				b.WriteString(sp)
+				b.WriteByte('\n')
+			}
+			for mk, mv := range e.Metadata {
+				b.WriteString(mk)
+				b.WriteByte('=')
+				b.WriteString(mv)
+				b.WriteByte('\n')
+			}
+		}
+		for _, w := range g.Warnings {
+			b.WriteString(w)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	assertNoCredLeaks := func(label string, g *types.ProjectKnowledgeGraph) (string, string) {
+		t.Helper()
+		raw, err := json.Marshal(g)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", label, err)
+		}
+		jsonStr := string(raw)
+		rawFields := collectGraphStrings(g)
+		for _, needle := range forbiddenCreds {
+			if strings.Contains(jsonStr, needle) || strings.Contains(rawFields, needle) {
+				t.Fatalf("%s leaked escaped/decoded credential %q in graph:\njson=%s\nfields=%s", label, needle, jsonStr, rawFields)
+			}
+		}
+		if !strings.Contains(jsonStr, sandbox.RedactionMarker) {
+			t.Fatalf("%s expected %q in graph JSON for redacted escaped import credentials: %s", label, sandbox.RedactionMarker, jsonStr)
+		}
+		return jsonStr, rawFields
+	}
+
+	assertDeniedClean := func(label string, g *types.ProjectKnowledgeGraph) {
+		t.Helper()
+		jsonStr, rawFields := assertNoCredLeaks(label, g)
+		lowJSON := strings.ToLower(jsonStr)
+		lowFields := strings.ToLower(rawFields)
+		for _, needle := range forbiddenDeniedRel {
+			lowNeedle := strings.ToLower(needle)
+			if strings.Contains(lowJSON, lowNeedle) || strings.Contains(lowFields, lowNeedle) {
+				t.Fatalf("%s leaked denied relative target %q in graph:\njson=%s\nfields=%s", label, needle, jsonStr, rawFields)
+			}
+		}
+		hasPublic := false
+		for _, e := range g.Edges {
+			if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+				continue
+			}
+			if e.Kind == types.EdgeImports &&
+				e.FromID == "module:src" &&
+				e.ToID == "module:src/public" &&
+				e.Metadata["import_path"] == "./public" {
+				hasPublic = true
+			}
+		}
+		if !hasPublic {
+			t.Fatalf("%s expected allowed ./public relative import edge to survive, edges=%+v", label, g.Edges)
+		}
+	}
+
+	// (a) Initial sync under active exact-file deny policy.
+	gDenied, err := SyncGraph(context.Background(), sbDenied, nil, SyncOptions{
+		WorkspaceHash: "ws_f006_escaped",
+		VerifyContent: true,
+	})
+	if err != nil || !gDenied.Complete {
+		t.Fatalf("initial SyncGraph(sbDenied) failed: err=%v sum=%+v", err, SummarizeGraph(gDenied))
+	}
+	assertDeniedClean("initial_denied_sync", gDenied)
+
+	// (b) Open sync: escaped credentials MUST still be redacted, raw escaped relative spellings MUST NOT be persisted,
+	//     and decoded relative edges to vault_cfg and runtime-settings MUST exist before policy tightening.
+	gOpen, err := SyncGraph(context.Background(), sbOpen, nil, SyncOptions{
+		WorkspaceHash: "ws_f006_escaped",
+		VerifyContent: true,
+	})
+	if err != nil || !gOpen.Complete {
+		t.Fatalf("SyncGraph(sbOpen) failed: err=%v sum=%+v", err, SummarizeGraph(gOpen))
+	}
+	openJSON, openFields := assertNoCredLeaks("open_sync", gOpen)
+	for _, escapedRel := range forbiddenEscapedRel {
+		if strings.Contains(openJSON, escapedRel) || strings.Contains(openFields, escapedRel) {
+			t.Fatalf("open_sync persisted raw escaped relative specifier %q:\njson=%s\nfields=%s", escapedRel, openJSON, openFields)
+		}
+	}
+	for _, decodedRel := range []string{"./vault_cfg", "./runtime-settings"} {
+		if !strings.Contains(openFields, decodedRel) {
+			t.Fatalf("precondition failed: open_sync missing decoded relative specifier %q: %s", decodedRel, openFields)
+		}
+	}
+
+	// (c) Policy tightening via PurgeDeniedPaths and incremental re-sync under sbDenied.
+	gPurged := types.CloneProjectKnowledgeGraph(*gOpen)
+	if purged := PurgeDeniedPaths(&gPurged, sbDenied); purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths to remove denied decoded relative edges/nodes")
+	}
+	assertDeniedClean("purged_after_tightening", &gPurged)
+
+	gResynced, err := SyncGraph(context.Background(), sbDenied, gOpen, SyncOptions{
+		WorkspaceHash: "ws_f006_escaped",
+		VerifyContent: true,
+	})
+	if err != nil || !gResynced.Complete {
+		t.Fatalf("resync after tightening failed: err=%v sum=%+v", err, SummarizeGraph(gResynced))
+	}
+	assertDeniedClean("resynced_after_tightening", gResynced)
+}

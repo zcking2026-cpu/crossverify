@@ -3978,6 +3978,572 @@ func TestDenyPolicy4RoundRetainedThenArchivedPreservesD1ProvenanceAndScrubsOnWir
 	}
 }
 
+func TestDenyPolicyPendingArchiveDoesNotBorrowOlderArchiveDigestOnWire(t *testing.T) {
+	ws := t.TempDir()
+	const staleSecret = "STALE_REINTRODUCED_OPTION_SECRET_555"
+
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/batchcf001pending\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "secrets"), 0o700); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	appSrc := strings.Join([]string{
+		"package pkg",
+		"",
+		"func App3() {}",
+		"func App4() {}",
+		"func App5() {}",
+		"func App6() {}",
+		"func App7() {}",
+		"func App8() {}",
+		"func App9() {}",
+		"func App10() {}",
+		"func App11() {}",
+		"func App12() string { return \"app\" }",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte(appSrc), 0o600); err != nil {
+		t.Fatalf("write pkg/app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "secrets", "beta.go"), []byte("package secrets\n\nconst Beta = \""+staleSecret+"\"\n"), 0o600); err != nil {
+		t.Fatalf("write secrets/beta.go: %v", err)
+	}
+
+	// Start under policy D2 (denies secrets/**).
+	policyPath := filepath.Join(ws, ".crossverify.yaml")
+	const d2PolicyYAML = "deny_globs:\n  - \"secrets/**\"\n"
+	if err := os.WriteFile(policyPath, []byte(d2PolicyYAML), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml (D2): %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		phase       atomic.Int32
+		roundBodies = map[int32][]string{}
+	)
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodyStr := string(raw)
+		curPhase := phase.Load()
+		mu.Lock()
+		roundBodies[curPhase] = append(roundBodies[curPhase], bodyStr)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		hasToolResult := strings.Contains(bodyStr, `"role":"tool"`)
+
+		sendReadTools := func(paths ...string) {
+			tcs := make([]map[string]any, 0, len(paths))
+			for idx, p := range paths {
+				arg, _ := json.Marshal(map[string]string{"path": p})
+				tcs = append(tcs, map[string]any{
+					"id":       fmt.Sprintf("r%d_t%d", curPhase, idx+1),
+					"type":     "function",
+					"function": map[string]any{"name": "read_file", "arguments": string(arg)},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message":       map[string]any{"role": "assistant", "tool_calls": tcs},
+				}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+			})
+		}
+
+		sendRoundResult := func(rr types.RoundResult) {
+			b, _ := json.Marshal(rr)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+		}
+
+		switch curPhase {
+		case 1:
+			// Round 1 (D2): clean F-001 on Option B.
+			if !hasToolResult {
+				sendReadTools("pkg/app.go")
+				return
+			}
+			sendRoundResult(types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Round 1 clean D2 findings",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Evaluating A, B, C under D2",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "B", Title: "Opt B", Feasibility: "RISKY", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  3,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						OptionID:               "B",
+						Location:               "pkg/app.go:12",
+						Summary:                "Older clean D2 archive for option B",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Clean D2 impact for B",
+					},
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "A",
+						Location:               "pkg/app.go:12",
+						Summary:                "Clean option A note",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Minor A note",
+					},
+				},
+			})
+			return
+
+		case 2:
+			// Round 2 (D2): Option B removed -> persists archived:<alias>:F-001|B = D2.
+			if !hasToolResult {
+				sendReadTools("pkg/app.go")
+				return
+			}
+			sendRoundResult(types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Round 2 under D2 after removing B",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Evaluating A and C under D2",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "A",
+						Location:               "pkg/app.go:12",
+						Summary:                "Clean option A note r2",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Minor A note",
+					},
+				},
+			})
+			return
+
+		case 3:
+			// Round 3 (D1): Option B reintroduced; active F-001|B cites allowed pkg/app.go:12
+			// while quoting staleSecret (WITHOUT mentioning secrets/beta.go) -> active:<alias>:F-001 = D1.
+			if !hasToolResult {
+				sendReadTools("pkg/app.go", "secrets/beta.go")
+				return
+			}
+			sendRoundResult(types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Round 3 under D1 with reintroduced B",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Evaluating reintroduced B under D1",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "B", Title: "Opt B", Feasibility: "RISKY", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  3,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						OptionID:               "B",
+						Location:               "pkg/app.go:12",
+						Summary:                "Reintroduced option B exposes " + staleSecret,
+						Evidence:               "Quoted value: " + staleSecret,
+						CounterexampleOrImpact: "Leaks " + staleSecret,
+						WhyTestsMissedIt:       "No test checks " + staleSecret,
+						MinimalFix:             "Mask " + staleSecret,
+					},
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "A",
+						Location:               "pkg/app.go:12",
+						Summary:                "Clean option A note r3",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Minor A note",
+					},
+				},
+			})
+			return
+
+		case 4:
+			// Round 4 (D2): Option B still active; reviewer omits F-001 so Gate Rule 1 restores it
+			// verbatim with active provenance D1 while EvaluatedDenyPolicyDigest advances to D2.
+			if !hasToolResult {
+				sendReadTools("pkg/app.go")
+				return
+			}
+			sendRoundResult(types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Round 4 under D2 keeping B",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Keeping A, B, C under D2",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "B", Title: "Opt B", Feasibility: "RISKY", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "A",
+						Location:               "pkg/app.go:12",
+						Summary:                "Fresh D2 option A note r4",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Minor A note",
+					},
+				},
+			})
+			return
+
+		default:
+			// Round 5+ (D2): Option B removed again -> stale D1 active F-001|B enters pendingArchivedBy
+			// while persisted st.ArchivedFindings still holds older D2 F-001|B.
+			if !hasToolResult {
+				sendReadTools("pkg/app.go")
+				return
+			}
+			sendRoundResult(types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           fmt.Sprintf("Round %d under D2 after removing B again", curPhase),
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Only A and C remain under D2",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "A",
+						Location:               "pkg/app.go:12",
+						Summary:                "Fresh D2 option A note r5",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Minor A note",
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Defaults.MaxRounds = 6
+	cfg.Providers = map[string]config.ProviderConfig{
+		"f001pendprov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 10,
+		},
+	}
+	cfg.Models = []types.ModelConfig{{
+		Alias:     "f001pend-model",
+		Family:    "openai",
+		Engine:    "multi-provider",
+		Provider:  "f001pendprov",
+		Model:     "gpt-f001pend",
+		APIFormat: config.APIFormatOpenAIChat,
+	}}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	optsABC := []types.CandidateOption{
+		{ID: "A", Title: "Opt A", Summary: "Option A"},
+		{ID: "B", Title: "Opt B", Summary: "Option B"},
+		{ID: "C", Title: "Opt C", Summary: "Option C"},
+	}
+	optsAC := []types.CandidateOption{
+		{ID: "A", Title: "Opt A", Summary: "Option A"},
+		{ID: "C", Title: "Opt C", Summary: "Option C"},
+	}
+
+	// Round 1 under D2.
+	r1Resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Evaluate options A, B, and C",
+		AuditType:         types.AuditOptionSelection,
+		ArtifactText:      "Choose between A, B, and C",
+		Options:           optsABC,
+		FocusPaths:        []string{"pkg/app.go"},
+		CallerFamily:      "anthropic",
+		Models:            []string{"f001pend-model"},
+		UseKnowledgeGraph: boolPtr(true),
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil || r1Resp.Status != types.JobCompleted || r1Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 failed: err=%v resp=%+v", err, r1Resp)
+	}
+	r1Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 1 session: %v", err)
+	}
+	d2 := r1Sess.GraphContextDenyPolicyDigest
+	if d2 == "" {
+		t.Fatalf("expected non-empty D2 digest")
+	}
+
+	// Round 2 under D2: remove Option B so persisted archive F-001|B is stamped with D2.
+	phase.Store(2)
+	r2Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Removed Option B under D2",
+		Options:        optsAC,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil || r2Resp.Status != types.JobCompleted || r2Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 2 failed: err=%v resp=%+v", err, r2Resp)
+	}
+	r2Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 2 session: %v", err)
+	}
+	archKey := archivedFindingDenyKey("f001pend-model", types.Finding{ID: "F-001", OptionID: "B"})
+	activeKey := activeFindingDenyKey("f001pend-model", types.Finding{ID: "F-001"})
+	if got := r2Sess.FindingDenyDigests[archKey]; got != d2 {
+		t.Fatalf("expected Round 2 persisted archive digest=%q (D2), got %q", d2, got)
+	}
+
+	// Relax deny policy to D1 (remove .crossverify.yaml) and reintroduce Option B in Round 3.
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatalf("remove .crossverify.yaml (D1): %v", err)
+	}
+	phase.Store(3)
+	r3Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Reintroduced Option B under D1",
+		Options:        optsABC,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil || r3Resp.Status != types.JobCompleted || r3Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 3 failed: err=%v resp=%+v", err, r3Resp)
+	}
+	r3Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 3 session: %v", err)
+	}
+	d1 := r3Sess.GraphContextDenyPolicyDigest
+	if d1 == "" || d1 == d2 {
+		t.Fatalf("expected D1 != D2, got d1=%q d2=%q", d1, d2)
+	}
+	if got := r3Sess.FindingDenyDigests[archKey]; got != d2 {
+		t.Fatalf("expected older persisted archive to keep D2 (%q), got %q", d2, got)
+	}
+	if got := r3Sess.FindingDenyDigests[activeKey]; got != d1 {
+		t.Fatalf("expected reintroduced active F-001 to carry D1 (%q), got %q", d1, got)
+	}
+
+	// Tighten deny policy back to D2; Round 4 keeps Option B so EvaluatedDenyPolicyDigest advances to D2
+	// while Gate Rule 1 restores active F-001|B with stale D1 provenance.
+	if err := os.WriteFile(policyPath, []byte(d2PolicyYAML), 0o600); err != nil {
+		t.Fatalf("restore .crossverify.yaml (D2): %v", err)
+	}
+	phase.Store(4)
+	r4Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Tightened back to D2 while keeping Option B",
+		Options:        optsABC,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil || r4Resp.Status != types.JobCompleted || r4Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 4 failed: err=%v resp=%+v", err, r4Resp)
+	}
+	r4Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 4 session: %v", err)
+	}
+	if r4Sess.GraphContextDenyPolicyDigest != d2 || r4Sess.Reviewers["f001pend-model"].EvaluatedDenyPolicyDigest != d2 {
+		t.Fatalf("expected Round 4 digests at D2 (%q), got graph=%q eval=%q", d2, r4Sess.GraphContextDenyPolicyDigest, r4Sess.Reviewers["f001pend-model"].EvaluatedDenyPolicyDigest)
+	}
+	if got := r4Sess.FindingDenyDigests[archKey]; got != d2 {
+		t.Fatalf("expected Round 4 older persisted archive digest=%q (D2), got %q", d2, got)
+	}
+	if got := r4Sess.FindingDenyDigests[activeKey]; got != d1 {
+		t.Fatalf("expected Round 4 active F-001 to retain stale D1 (%q), got %q", d1, got)
+	}
+
+	// Round 5 under SAME D2 (policyMismatchBy=false): remove Option B again so stale D1 active F-001|B
+	// enters pendingArchivedBy while st.ArchivedFindings still holds older D2 F-001|B.
+	phase.Store(5)
+	r5Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Removed Option B again under D2",
+		Options:        optsAC,
+		ColdStart:      false,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil || r5Resp.Status != types.JobCompleted {
+		t.Fatalf("Round 5 failed: err=%v resp=%+v", err, r5Resp)
+	}
+
+	mu.Lock()
+	r4Bodies := append([]string(nil), roundBodies[4]...)
+	r5Bodies := append([]string(nil), roundBodies[5]...)
+	mu.Unlock()
+	for roundIdx, bodies := range map[int][]string{4: r4Bodies, 5: r5Bodies} {
+		if len(bodies) == 0 {
+			t.Fatalf("expected non-empty HTTP payloads for Round %d", roundIdx)
+		}
+		for turnIdx, wire := range bodies {
+			if strings.Contains(wire, staleSecret) {
+				t.Fatalf("Round %d turn %d outbound HTTP wire leaked stale reintroduced secret %q:\n%s", roundIdx, turnIdx+1, staleSecret, wire)
+			}
+		}
+	}
+
+	r5Arch := extractPromptUntrustedJSONSection[[]types.Finding](t, r5Bodies[0], "archived_findings")
+	if len(r5Arch) != 2 {
+		t.Fatalf("expected 2 archived_findings entries on Round 5 wire (persisted D2 + pending stale D1), got %+v", r5Arch)
+	}
+	if r5Arch[0].ID != "F-001" || r5Arch[0].OptionID != "B" || r5Arch[0].Location != "pkg/app.go:12" ||
+		r5Arch[0].Summary != "Older clean D2 archive for option B [archived: candidate option removed]" {
+		t.Fatalf("expected persisted D2 archive entry preserved cleanly, got %+v", r5Arch[0])
+	}
+	if r5Arch[1].ID != "F-001" || r5Arch[1].OptionID != "B" || r5Arch[1].Location != "pkg/app.go:12" ||
+		r5Arch[1].Summary != redactedDenyPolicyNotice {
+		t.Fatalf("expected pending archive entry scrubbed using active D1 provenance rather than borrowing older archive D2 digest, got %+v", r5Arch[1])
+	}
+
+	// Verify strict namespace isolation in lookupFindingDenyDigest & scrubOutboundFindingsForGraphPolicy:
+	// 1. Unknown active/pending provenance (archived=false) MUST NEVER borrow archived:<alias>:<id>|<opt> = D2.
+	// 2. Unknown persisted-archive provenance (archived=true) MUST NEVER borrow active:<alias>:<id> = D2,
+	//    bare f.ID = D2, st.EvaluatedDenyPolicyDigest = D2, or sess.GraphContextDenyPolicyDigest = D2.
+	sbD2, _, _, _, err := buildStrictWorkspaceSandbox(ws, types.AuditOptionSelection, cfg)
+	if err != nil {
+		t.Fatalf("buildStrictWorkspaceSandbox: %v", err)
+	}
+	probeFinding := types.Finding{
+		ID:                     "F-001",
+		Stage:                  3,
+		Severity:               types.SeverityHigh,
+		Status:                 types.StatusWithdrawn,
+		OptionID:               "B",
+		Location:               "pkg/app.go:12",
+		Summary:                "Must not borrow sibling digest: " + staleSecret,
+		Evidence:               staleSecret,
+		CounterexampleOrImpact: staleSecret,
+	}
+
+	pendingUnknownSess := &persistence.Session{
+		GraphContextDenyPolicyDigest: d2,
+		DenyPolicyChanged:            true,
+		Reviewers: map[string]*persistence.ReviewerState{
+			"f001pend-model": {EvaluatedDenyPolicyDigest: d2},
+		},
+		FindingDenyDigests: map[string]string{
+			archKey: d2,
+		},
+	}
+	if got := lookupFindingDenyDigest(pendingUnknownSess, "f001pend-model", probeFinding, false); got != "" {
+		t.Fatalf("pending/active lookup borrowed archived key digest %q instead of returning empty", got)
+	}
+	scrubbedPendingUnknown := scrubOutboundFindingsForGraphPolicy(pendingUnknownSess, "f001pend-model", sbD2, d2, []types.Finding{probeFinding}, false, nil, nil, nil)
+	if len(scrubbedPendingUnknown) != 1 || scrubbedPendingUnknown[0].Summary != redactedDenyPolicyNotice {
+		t.Fatalf("expected unknown-provenance pending archive to be scrubbed when only archived key has D2, got %+v", scrubbedPendingUnknown)
+	}
+
+	persistedUnknownSess := &persistence.Session{
+		GraphContextDenyPolicyDigest: d2,
+		DenyPolicyChanged:            false,
+		Reviewers: map[string]*persistence.ReviewerState{
+			"f001pend-model": {EvaluatedDenyPolicyDigest: d2},
+		},
+		FindingDenyDigests: map[string]string{
+			activeKey: d2,
+			"F-001":   d2,
+		},
+	}
+	if got := lookupFindingDenyDigest(persistedUnknownSess, "f001pend-model", probeFinding, true); got != "" {
+		t.Fatalf("persisted archive lookup borrowed non-archive digest %q instead of returning empty", got)
+	}
+	persistedUnknownSess.DenyPolicyChanged = true
+	scrubbedPersistedUnknown := scrubOutboundFindingsForGraphPolicy(persistedUnknownSess, "f001pend-model", sbD2, d2, []types.Finding{probeFinding}, true, nil, nil, nil)
+	if len(scrubbedPersistedUnknown) != 1 || scrubbedPersistedUnknown[0].Summary != redactedDenyPolicyNotice {
+		t.Fatalf("expected unknown-provenance persisted archive to be scrubbed even when active/bare keys have D2, got %+v", scrubbedPersistedUnknown)
+	}
+}
+
 func TestDenyPolicyReverifyScrubsFailedCommandArgsAndOutputOnWire(t *testing.T) {
 	ws := t.TempDir()
 	const failedCmdSecret = "FAILED_CMD_FIXTURE_SECRET_888"

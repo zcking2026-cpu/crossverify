@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"crossverify/internal/sandbox"
@@ -268,6 +269,218 @@ func decodeEscapedLiteral(raw string) string {
 
 func sanitizeLiteralArg(raw string, maxBytes int) string {
 	return sanitizeText(decodeEscapedLiteral(raw), maxBytes)
+}
+
+func isASCIIHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func parseASCIIHexUint(s string) (uint64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isASCIIHexDigit(s[i]) {
+			return 0, false
+		}
+	}
+	trimmed := strings.TrimLeft(s, "0")
+	if trimmed == "" {
+		return 0, true
+	}
+	if len(trimmed) > 6 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(trimmed, 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseJSTSLowSurrogate(s string) (rune, int, bool) {
+	if len(s) < 6 || s[0] != '\\' || s[1] != 'u' {
+		return 0, 0, false
+	}
+	if s[2] == '{' {
+		end := strings.IndexByte(s[3:], '}')
+		if end <= 0 {
+			return 0, 0, false
+		}
+		v, ok := parseASCIIHexUint(s[3 : 3+end])
+		if ok && v >= 0xDC00 && v <= 0xDFFF {
+			return rune(v), 4 + end, true
+		}
+		return 0, 0, false
+	}
+	v, ok := parseASCIIHexUint(s[2:6])
+	if ok && v >= 0xDC00 && v <= 0xDFFF {
+		return rune(v), 6, true
+	}
+	return 0, 0, false
+}
+
+// decodeJSTSStringLiteral decodes JavaScript/TypeScript string-literal escape sequences:
+// \xHH, \uHHHH (with UTF-16 surrogate pairs), \u{H...}, \\, \', \", \`, \/, \b, \f, \n,
+// \r, \t, \v, line continuations, legacy octal escapes, and identity escapes (\<c> -> <c>).
+func decodeJSTSStringLiteral(raw string) string {
+	if raw == "" || !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+
+	for i := 0; i < len(raw); {
+		if raw[i] != '\\' {
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		if i+1 >= len(raw) {
+			b.WriteByte('\\')
+			i++
+			continue
+		}
+
+		next := raw[i+1]
+		if next == '\n' {
+			i += 2
+			continue
+		}
+		if next == '\r' {
+			if i+2 < len(raw) && raw[i+2] == '\n' {
+				i += 3
+			} else {
+				i += 2
+			}
+			continue
+		}
+		if next >= utf8.RuneSelf {
+			if r, size := utf8.DecodeRuneInString(raw[i+1:]); r == '\u2028' || r == '\u2029' {
+				i += 1 + size
+				continue
+			}
+		}
+
+		switch next {
+		case '\\', '\'', '"', '`', '/':
+			b.WriteByte(next)
+			i += 2
+		case 'b':
+			b.WriteByte('\b')
+			i += 2
+		case 'f':
+			b.WriteByte('\f')
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'v':
+			b.WriteByte('\v')
+			i += 2
+		case 'x':
+			if i+4 <= len(raw) {
+				if v, ok := parseASCIIHexUint(raw[i+2 : i+4]); ok {
+					b.WriteRune(rune(v))
+					i += 4
+					continue
+				}
+			}
+			b.WriteByte('\\')
+			i++
+		case 'u':
+			if i+2 < len(raw) && raw[i+2] == '{' {
+				if end := strings.IndexByte(raw[i+3:], '}'); end > 0 {
+					if v, ok := parseASCIIHexUint(raw[i+3 : i+3+end]); ok && v <= utf8.MaxRune {
+						r := rune(v)
+						nextIdx := i + 4 + end
+						if r >= 0xD800 && r <= 0xDBFF {
+							if r2, adv, okPair := parseJSTSLowSurrogate(raw[nextIdx:]); okPair {
+								b.WriteRune(utf16.DecodeRune(r, r2))
+								i = nextIdx + adv
+								continue
+							}
+							b.WriteRune(utf8.RuneError)
+						} else if utf8.ValidRune(r) {
+							b.WriteRune(r)
+						} else {
+							b.WriteRune(utf8.RuneError)
+						}
+						i = nextIdx
+						continue
+					}
+				}
+			}
+			if i+6 <= len(raw) {
+				if v, ok := parseASCIIHexUint(raw[i+2 : i+6]); ok {
+					r := rune(v)
+					nextIdx := i + 6
+					if r >= 0xD800 && r <= 0xDBFF {
+						if r2, adv, okPair := parseJSTSLowSurrogate(raw[nextIdx:]); okPair {
+							b.WriteRune(utf16.DecodeRune(r, r2))
+							i = nextIdx + adv
+							continue
+						}
+						b.WriteRune(utf8.RuneError)
+					} else if utf8.ValidRune(r) {
+						b.WriteRune(r)
+					} else {
+						b.WriteRune(utf8.RuneError)
+					}
+					i = nextIdx
+					continue
+				}
+			}
+			b.WriteByte('\\')
+			i++
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			maxDigits := 3
+			if next >= '4' {
+				maxDigits = 2
+			}
+			end := i + 2
+			for end < len(raw) && end < i+1+maxDigits && raw[end] >= '0' && raw[end] <= '7' {
+				end++
+			}
+			if v, err := strconv.ParseUint(raw[i+1:end], 8, 32); err == nil {
+				b.WriteRune(rune(v))
+				i = end
+				continue
+			}
+			b.WriteByte('\\')
+			i++
+		default:
+			r, size := utf8.DecodeRuneInString(raw[i+1:])
+			b.WriteRune(r)
+			i += 1 + size
+		}
+	}
+	return b.String()
+}
+
+var redactedTokenTailRe = regexp.MustCompile(regexp.QuoteMeta(sandbox.RedactionMarker) + `[A-Za-z0-9_\-]+`)
+
+func sanitizeJSTSLiteral(raw string, maxBytes int) string {
+	decoded := decodeJSTSStringLiteral(raw)
+	if strings.Contains(raw, sandbox.RedactionMarker+`\`) {
+		decoded = redactedTokenTailRe.ReplaceAllString(decoded, sandbox.RedactionMarker)
+	}
+	return sanitizeText(decoded, maxBytes)
+}
+
+func firstNonEmptySubmatch(m []string, startIdx int) string {
+	for i := startIdx; i < len(m); i++ {
+		if m[i] != "" {
+			return m[i]
+		}
+	}
+	return ""
 }
 
 func redactedLines(data []byte) []string {
@@ -909,16 +1122,24 @@ func extractToolNameArg(args []ast.Expr) (string, bool) {
 	return "", false
 }
 
+const (
+	jsQuotedStringPattern    = `(?:"((?:\\[\s\S]|[^"\\\n])+)"|'((?:\\[\s\S]|[^'\\\n])+)')`
+	jsCallStringPattern      = `(?:"((?:\\[\s\S]|[^"\\\n])+)"|'((?:\\[\s\S]|[^'\\\n])+)'|` + "`" + `((?:\\[\s\S]|[^` + "`" + `\\$])+)` + "`" + `)`
+	jsTestTitleStringPattern = `(?:"((?:\\[\s\S]|[^"\\\n])+)"|'((?:\\[\s\S]|[^'\\\n])+)'|` + "`" + `((?:\\[\s\S]|[^` + "`" + `\\])+)` + "`" + `)`
+)
+
 // Multi-language regex patterns for deterministic heuristic extraction.
 var (
-	jsImportFromRe  = regexp.MustCompile(`(?m)^\s*import\s+.*?\s+from\s+['"]([^'"]+)['"]`)
-	jsImportBareRe  = regexp.MustCompile(`(?m)^\s*import\s+['"]([^'"]+)['"]`)
-	jsRequireRe     = regexp.MustCompile(`require\(\s*['"]([^'"]+)['"]\s*\)`)
-	jsExportFuncRe  = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
-	jsExportConstRe = regexp.MustCompile(`^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>`)
-	jsExportClassRe = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:abstract\s+)?(class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
-	jsTestCallRe    = regexp.MustCompile(`^\s*(?:test|it)\(\s*['"` + "`" + `]([^'"` + "`" + `]+)['"` + "`" + `]`)
-	jsRouteRe       = regexp.MustCompile(`\b(?:app|router|server)\.(get|post|put|delete|patch|use)\(\s*['"]([^'"]+)['"]`)
+	jsImportFromRe    = regexp.MustCompile(`(?m)^\s*import(?:(?:\s+type)?\s*\{[^}]*\}\s*|\s+(?:type\s+)?(?:[A-Za-z_$][A-Za-z0-9_$]*\s*,\s*\{[^}]*\}\s*|[^'"\n;]+?)|\s*\*\s*as\s+[A-Za-z_$][A-Za-z0-9_$]*\s+)\bfrom\s*` + jsQuotedStringPattern)
+	jsImportBareRe    = regexp.MustCompile(`(?m)^\s*import\s*` + jsQuotedStringPattern)
+	jsExportFromRe    = regexp.MustCompile(`(?m)^\s*export(?:(?:\s+type)?\s*(?:\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^}]*\}))\s*\bfrom\s*` + jsQuotedStringPattern)
+	jsRequireRe       = regexp.MustCompile(`\brequire(?:\.resolve)?\s*\(\s*` + jsCallStringPattern + `\s*(?:\)|,)`)
+	jsDynamicImportRe = regexp.MustCompile(`(?m)(?:^|[^A-Za-z0-9_$.])import\s*\(\s*` + jsCallStringPattern + `\s*(?:\)|,)`)
+	jsExportFuncRe    = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	jsExportConstRe   = regexp.MustCompile(`^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>`)
+	jsExportClassRe   = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:abstract\s+)?(class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	jsTestCallRe      = regexp.MustCompile(`^\s*(?:test|it)\(\s*` + jsTestTitleStringPattern)
+	jsRouteRe         = regexp.MustCompile(`\b(?:app|router|server)\.(get|post|put|delete|patch|use)\(\s*` + jsCallStringPattern)
 
 	pyImportRe    = regexp.MustCompile(`^\s*import\s+([A-Za-z0-9_.,\s]+)`)
 	pyFromImpRe   = regexp.MustCompile(`^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\s+`)
@@ -948,7 +1169,7 @@ func isHeuristicTestFile(relPath string) bool {
 }
 
 func resolveRelativeImportDir(modDir, importSpec string) string {
-	clean := path.Clean(path.Join(modDir, importSpec))
+	clean := path.Clean(path.Join(modDir, strings.ReplaceAll(importSpec, "\\", "/")))
 	if strings.HasPrefix(clean, "..") {
 		return ""
 	}
@@ -990,8 +1211,8 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, modID, fileID, relPath, 0.8, nil)}
 
 	seenDeps := map[string]struct{}{}
-	addImport := func(spec string) {
-		spec = sanitizeText(spec, 256)
+	addImport := func(rawSpec string) {
+		spec := sanitizeJSTSLiteral(rawSpec, 256)
 		if spec == "" {
 			return
 		}
@@ -1017,13 +1238,19 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 
 	text := strings.ReplaceAll(redactText(string(data)), "\r\n", "\n")
 	for _, m := range jsImportFromRe.FindAllStringSubmatch(text, -1) {
-		addImport(m[1])
+		addImport(firstNonEmptySubmatch(m, 1))
 	}
 	for _, m := range jsImportBareRe.FindAllStringSubmatch(text, -1) {
-		addImport(m[1])
+		addImport(firstNonEmptySubmatch(m, 1))
+	}
+	for _, m := range jsExportFromRe.FindAllStringSubmatch(text, -1) {
+		addImport(firstNonEmptySubmatch(m, 1))
 	}
 	for _, m := range jsRequireRe.FindAllStringSubmatch(text, -1) {
-		addImport(m[1])
+		addImport(firstNonEmptySubmatch(m, 1))
+	}
+	for _, m := range jsDynamicImportRe.FindAllStringSubmatch(text, -1) {
+		addImport(firstNonEmptySubmatch(m, 1))
 	}
 
 	lines := strings.Split(text, "\n")
@@ -1083,7 +1310,7 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 
 		if m := jsRouteRe.FindStringSubmatch(line); m != nil && !isTest {
 			method := strings.ToLower(m[1])
-			route := sanitizeLiteralArg(m[2], 256)
+			route := sanitizeJSTSLiteral(firstNonEmptySubmatch(m, 2), 256)
 			if route != "" {
 				apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
 				nodes = append(nodes, types.KnowledgeNode{
@@ -1108,7 +1335,7 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 		if isTest {
 			if m := jsTestCallRe.FindStringSubmatch(line); m != nil {
 				testCount++
-				tName := sanitizeLiteralArg(m[1], 256)
+				tName := sanitizeJSTSLiteral(firstNonEmptySubmatch(m, 1), 256)
 				testID := fmt.Sprintf("test:%s:L%d", relPath, lineNo)
 				nodes = append(nodes, types.KnowledgeNode{
 					ID:          testID,
