@@ -14,7 +14,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
@@ -28,20 +27,12 @@ import (
 	"crossverify/internal/types"
 )
 
-type tasksInFlight struct {
-	fingerprint string
-	done        chan struct{}
-	resp        *transport.TasksResponse
-	err         error
-}
-
 type tasksCoordinator struct {
 	cfg    *config.Config
 	store  *session.Store
 	collab *session.CollabStore
 
-	mu       sync.Mutex
-	inFlight map[string]*tasksInFlight
+	inFlight inFlightTracker[*transport.TasksResponse]
 }
 
 func newTasksCoordinator(cfg *config.Config, store *session.Store, collabStore *session.CollabStore) *tasksCoordinator {
@@ -52,10 +43,9 @@ func newTasksCoordinator(cfg *config.Config, store *session.Store, collabStore *
 		collabStore = session.NewCollabStore(filepath.Dir(store.SessionPath("probe")))
 	}
 	return &tasksCoordinator{
-		cfg:      cfg,
-		store:    store,
-		collab:   collabStore,
-		inFlight: map[string]*tasksInFlight{},
+		cfg:    cfg,
+		store:  store,
+		collab: collabStore,
 	}
 }
 
@@ -113,7 +103,7 @@ func (tc *tasksCoordinator) Tasks(ctx context.Context, req transport.TasksReques
 		if idx < 0 {
 			return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
 		}
-		cp := cloneImprovementTask(cs.Tasks[idx])
+		cp := types.CloneImprovementTask(cs.Tasks[idx])
 		return buildTasksResponse(auditID, cs, &cp, nil, detailMode, false, nil), nil
 
 	case "update":
@@ -347,7 +337,7 @@ func (tc *tasksCoordinator) createTask(
 		var baselineFileHashes map[string]string
 		if snapErr == nil {
 			baselineSnapSHA = snap.effectiveSHA
-			baselineFileHashes = cloneStringMap(snap.fullFileHashes)
+			baselineFileHashes = types.CloneStringMap(snap.fullFileHashes)
 		} else {
 			baselineSnapSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
 			warnings = appendUniqueWarnings(warnings, fmt.Sprintf("workspace snapshot capture fell back cleanly: %v", snapErr))
@@ -368,7 +358,7 @@ func (tc *tasksCoordinator) createTask(
 					if idx < 0 {
 						return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, strings.TrimSpace(req.IdempotencyKey))
 					}
-					cp := cloneImprovementTask(st.Tasks[idx])
+					cp := types.CloneImprovementTask(st.Tasks[idx])
 					created = &cp
 					replayed = true
 					return nil
@@ -467,7 +457,7 @@ func (tc *tasksCoordinator) createTask(
 				}
 			}
 
-			cp := cloneImprovementTask(candidate)
+			cp := types.CloneImprovementTask(candidate)
 			created = &cp
 			return nil
 		})
@@ -543,7 +533,7 @@ func (tc *tasksCoordinator) updateTask(
 					if idx < 0 {
 						return fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, strings.TrimSpace(req.IdempotencyKey))
 					}
-					cp := cloneImprovementTask(st.Tasks[idx])
+					cp := types.CloneImprovementTask(st.Tasks[idx])
 					updatedTask = &cp
 					replayed = true
 					return nil
@@ -644,7 +634,7 @@ func (tc *tasksCoordinator) updateTask(
 				}
 			}
 
-			cp := cloneImprovementTask(*t)
+			cp := types.CloneImprovementTask(*t)
 			updatedTask = &cp
 			return nil
 		})
@@ -654,49 +644,6 @@ func (tc *tasksCoordinator) updateTask(
 
 		return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, nil), nil
 	})
-}
-
-func (tc *tasksCoordinator) acquireInFlight(scopeKey, fingerprint string) (*tasksInFlight, bool, error) {
-	if scopeKey == "" {
-		return nil, true, nil
-	}
-	tc.mu.Lock()
-	if cur, exists := tc.inFlight[scopeKey]; exists {
-		if cur.fingerprint != fingerprint {
-			tc.mu.Unlock()
-			displayKey := scopeKey
-			if idx := strings.LastIndexByte(displayKey, '\x00'); idx >= 0 {
-				displayKey = displayKey[idx+1:]
-			}
-			return nil, false, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q already in flight with different parameters", session.ErrIdempotencyConflict, displayKey)
-		}
-		tc.mu.Unlock()
-		return cur, false, nil
-	}
-	entry := &tasksInFlight{
-		fingerprint: fingerprint,
-		done:        make(chan struct{}),
-	}
-	if tc.inFlight == nil {
-		tc.inFlight = map[string]*tasksInFlight{}
-	}
-	tc.inFlight[scopeKey] = entry
-	tc.mu.Unlock()
-	return entry, true, nil
-}
-
-func (tc *tasksCoordinator) releaseInFlight(scopeKey string, entry *tasksInFlight, resp *transport.TasksResponse, err error) {
-	if scopeKey == "" || entry == nil {
-		return
-	}
-	entry.resp = resp
-	entry.err = err
-	tc.mu.Lock()
-	if tc.inFlight[scopeKey] == entry {
-		delete(tc.inFlight, scopeKey)
-	}
-	tc.mu.Unlock()
-	close(entry.done)
 }
 
 func (tc *tasksCoordinator) withIdempotencyInFlight(
@@ -713,7 +660,7 @@ func (tc *tasksCoordinator) withIdempotencyInFlight(
 	idempFP := computeTasksRequestFingerprint(req)
 	inFlightKey := auditID + "\x00" + opKey
 
-	entry, owner, cerr := tc.acquireInFlight(inFlightKey, idempFP)
+	entry, owner, cerr := tc.inFlight.acquire(inFlightKey, idempFP)
 	if cerr != nil {
 		return nil, cerr
 	}
@@ -726,7 +673,7 @@ func (tc *tasksCoordinator) withIdempotencyInFlight(
 			if entry.resp != nil {
 				cp := *entry.resp
 				if entry.resp.Task != nil {
-					tCopy := cloneImprovementTask(*entry.resp.Task)
+					tCopy := types.CloneImprovementTask(*entry.resp.Task)
 					cp.Task = &tCopy
 				}
 				if entry.resp.Tasks != nil {
@@ -742,7 +689,7 @@ func (tc *tasksCoordinator) withIdempotencyInFlight(
 	var outResp *transport.TasksResponse
 	var outErr error
 	defer func() {
-		tc.releaseInFlight(inFlightKey, entry, outResp, outErr)
+		tc.inFlight.release(inFlightKey, entry, outResp, outErr)
 	}()
 
 	resp, rerr := fn(opKey, idempFP)
@@ -800,7 +747,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			if idx < 0 {
 				return nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: task %q missing for key %q", session.ErrIdempotencyConflict, prev.ResourceID, strings.TrimSpace(req.IdempotencyKey))
 			}
-			cp := cloneImprovementTask(preCS.Tasks[idx])
+			cp := types.CloneImprovementTask(preCS.Tasks[idx])
 			return buildTasksResponse(auditID, preCS, &cp, nil, detailMode, true, nil), nil
 		}
 	}
@@ -1166,7 +1113,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			}
 		}
 
-		cp := cloneImprovementTask(*curTask)
+		cp := types.CloneImprovementTask(*curTask)
 		verifiedTask = &cp
 		return nil
 	})
@@ -1298,7 +1245,7 @@ func computeEffectiveTaskSnapshotSHA(affectedFiles []string, fullSnapshotSHA str
 
 func extractTrackedFileHashes(affectedFiles []string, fullFileHashes map[string]string) map[string]string {
 	if len(affectedFiles) == 0 {
-		return cloneStringMap(fullFileHashes)
+		return types.CloneStringMap(fullFileHashes)
 	}
 	out := make(map[string]string, len(affectedFiles))
 	for _, f := range affectedFiles {
@@ -2391,48 +2338,13 @@ func isLegalCallerTaskTransition(from, to types.ImprovementTaskStatus) bool {
 	}
 }
 
-func cloneImprovementTask(in types.ImprovementTask) types.ImprovementTask {
-	cp := in
-	cp.FindingIDs = slices.Clone(in.FindingIDs)
-	cp.DependsOnTaskIDs = slices.Clone(in.DependsOnTaskIDs)
-	cp.AffectedFiles = slices.Clone(in.AffectedFiles)
-	cp.VerifyCommandIDs = slices.Clone(in.VerifyCommandIDs)
-	cp.BaselineFileHashes = cloneStringMap(in.BaselineFileHashes)
-	cp.ImplementedFileHashes = cloneStringMap(in.ImplementedFileHashes)
-	if in.VerificationProofs != nil {
-		cp.VerificationProofs = make([]types.TaskVerificationProof, len(in.VerificationProofs))
-		for i, p := range in.VerificationProofs {
-			pc := p
-			pc.Command = slices.Clone(p.Command)
-			if p.ExitCode != nil {
-				code := *p.ExitCode
-				pc.ExitCode = &code
-			}
-			cp.VerificationProofs[i] = pc
-		}
-	}
-	cp.History = slices.Clone(in.History)
-	return cp
-}
-
 func cloneImprovementTasks(in []types.ImprovementTask) []types.ImprovementTask {
 	if in == nil {
 		return []types.ImprovementTask{}
 	}
 	out := make([]types.ImprovementTask, len(in))
 	for i, t := range in {
-		out[i] = cloneImprovementTask(t)
-	}
-	return out
-}
-
-func cloneStringMap(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
+		out[i] = types.CloneImprovementTask(t)
 	}
 	return out
 }

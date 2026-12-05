@@ -94,9 +94,9 @@ func synthesizeLegacyBinding(s *persistence.Session, boundAt time.Time) *types.P
 		PolicyVersion:       LegacyPolicyVersion,
 		HeadSHA:             s.VerifiedHeadSHA,
 		TreeSHA:             s.VerifiedTreeSHA,
-		FileHashes:          cloneStringMap(s.VerifiedFileHashes),
-		StagedFileHashes:    cloneStringMap(s.VerifiedStagedFileHashes),
-		DeletedFiles:        cloneStringSlice(s.VerifiedDeletedFiles),
+		FileHashes:          types.CloneStringMap(s.VerifiedFileHashes),
+		StagedFileHashes:    types.CloneStringMap(s.VerifiedStagedFileHashes),
+		DeletedFiles:        types.CloneStringSlice(s.VerifiedDeletedFiles),
 		DeletedFilesTracked: s.VerifiedDeletedFilesTracked,
 		FileHashesTracked:   s.VerifiedFileHashesTracked,
 		GitUnavailable:      false,
@@ -310,10 +310,10 @@ func applySnapshotToLegacyFields(sess *persistence.Session, b *types.PassBinding
 	sess.VerifiedHeadSHA = b.HeadSHA
 	sess.VerifiedTreeSHA = b.TreeSHA
 	if b.FileHashes != nil {
-		sess.VerifiedFileHashes = cloneStringMap(b.FileHashes)
+		sess.VerifiedFileHashes = types.CloneStringMap(b.FileHashes)
 	}
 	if len(b.StagedFileHashes) > 0 {
-		sess.VerifiedStagedFileHashes = cloneStringMap(b.StagedFileHashes)
+		sess.VerifiedStagedFileHashes = types.CloneStringMap(b.StagedFileHashes)
 	}
 	sess.VerifiedFileHashesTracked = b.FileHashesTracked
 }
@@ -334,22 +334,3 @@ func sortedMapPairs(m map[string]string) []kvPair {
 	return out
 }
 
-func cloneStringMap(src map[string]string) map[string]string {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[string]string, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
-}
-
-func cloneStringSlice(src []string) []string {
-	if src == nil {
-		return nil
-	}
-	dst := make([]string, len(src))
-	copy(dst, src)
-	return dst
-}

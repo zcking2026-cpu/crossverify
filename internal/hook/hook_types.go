@@ -23,11 +23,25 @@ type GitTargetOptions struct {
 	ConfigEnvErr        string
 }
 
+type BranchResolutionState int
+
+const (
+	BranchStateUnknownOrAmbiguous BranchResolutionState = iota
+	BranchStateNamed
+	BranchStateDetachedConfirmed
+	BranchStateResolutionFailed
+)
+
 type TargetRefSpec struct {
-	Ref       string
-	RemoteRef string
-	CommitSHA string
-	TreeSHA   string
+	Ref                 string
+	RemoteRef           string
+	CommitSHA           string
+	TreeSHA             string
+	RemoteOID           string
+	IsDelete            bool
+	ForceFlag           bool
+	RemoteAncestryKnown bool
+	IsNonFastForward    bool
 }
 
 func isProtectedTrunkBranch(branch string) bool {

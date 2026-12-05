@@ -34,8 +34,11 @@ type ResolvedGitTarget struct {
 	ConfigRawWorkTree string
 	Branch            string
 	BranchKnown       bool
+	BranchState       BranchResolutionState
+	PushRemote        string
 	TargetRefs        []string
 	TargetRefSpecs    []TargetRefSpec
+	DeletedRefSpecs   []TargetRefSpec
 	DeleteOnly        bool
 	ResolutionErr     string
 }
@@ -211,26 +214,39 @@ func resolveGitDirAndCommonDirWithOptions(dir string, opts sandbox.GitRunOptions
 	return resolveOne(lines[0]), resolveOne(lines[1])
 }
 
+// resolveCurrentGitBranchWithOptions distinguishes four branch resolution states:
+//   - BranchStateNamed: HEAD is a symbolic ref under refs/heads/<name>
+//   - BranchStateDetachedConfirmed: HEAD is not symbolic, but rev-parse --verify HEAD succeeds
+//   - BranchStateUnknownOrAmbiguous: HEAD is a non-branch symbolic ref
+//   - BranchStateResolutionFailed: empty dir, non-Git workspace, or Git execution failure
+func resolveCurrentGitBranchWithOptions(dir string, opts sandbox.GitRunOptions) (string, BranchResolutionState) {
+	if strings.TrimSpace(dir) == "" {
+		return "", BranchStateResolutionFailed
+	}
+	out, _, code, err := runHardenedGit("currentGitBranchWithOptions", dir, opts, nil, "symbolic-ref", "--quiet", "HEAD")
+	if err == nil && code == 0 {
+		ref := strings.TrimSpace(out)
+		if strings.HasPrefix(ref, "refs/heads/") {
+			b := strings.TrimPrefix(ref, "refs/heads/")
+			if b != "" {
+				return b, BranchStateNamed
+			}
+		}
+		return "", BranchStateUnknownOrAmbiguous
+	}
+	revOut, _, revCode, revErr := runHardenedGit("resolveCurrentGitBranchWithOptions:rev-parse", dir, opts, nil, "rev-parse", "--verify", "--quiet", "HEAD")
+	if revErr == nil && revCode == 0 && strings.TrimSpace(revOut) != "" {
+		return "", BranchStateDetachedConfirmed
+	}
+	return "", BranchStateResolutionFailed
+}
+
 // currentGitBranchWithOptions returns the positively identified local branch name and known=true.
 // On detached HEAD, empty branch, non-branch symbolic ref, non-Git workspace, or Git error, it
 // returns ("", false) so callers fail closed instead of treating unknown/detached HEAD as exempt.
 func currentGitBranchWithOptions(dir string, opts sandbox.GitRunOptions) (string, bool) {
-	if strings.TrimSpace(dir) == "" {
-		return "", false
-	}
-	out, _, code, err := runHardenedGit("currentGitBranchWithOptions", dir, opts, nil, "symbolic-ref", "--quiet", "HEAD")
-	if err != nil || code != 0 {
-		return "", false
-	}
-	ref := strings.TrimSpace(out)
-	if !strings.HasPrefix(ref, "refs/heads/") {
-		return "", false
-	}
-	b := strings.TrimPrefix(ref, "refs/heads/")
-	if b == "" {
-		return "", false
-	}
-	return b, true
+	b, state := resolveCurrentGitBranchWithOptions(dir, opts)
+	return b, state == BranchStateNamed
 }
 
 func resolveGitIndexWithOptions(dir string, opts sandbox.GitRunOptions) (string, error) {
@@ -392,7 +408,7 @@ func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTa
 		pinnedGitOpts.WorkTree = repoRoot
 	}
 
-	branch, branchKnown := currentGitBranchWithOptions(repoRoot, sandbox.GitRunOptions{
+	branch, branchState := resolveCurrentGitBranchWithOptions(repoRoot, sandbox.GitRunOptions{
 		GitDir:   pinnedGitOpts.GitDir,
 		WorkTree: pinnedGitOpts.WorkTree,
 	})
@@ -406,6 +422,7 @@ func resolveRepoContext(opts GitTargetOptions, actionLabel string) ResolvedGitTa
 		ConfigRawGitDir:   opts.GitDir,
 		ConfigRawWorkTree: opts.WorkTree,
 		Branch:            branch,
-		BranchKnown:       branchKnown,
+		BranchKnown:       branchState == BranchStateNamed,
+		BranchState:       branchState,
 	}
 }

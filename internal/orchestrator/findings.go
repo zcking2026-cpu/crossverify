@@ -10,7 +10,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"crossverify/internal/collab"
@@ -21,21 +20,13 @@ import (
 	"crossverify/internal/types"
 )
 
-type findingsInFlight struct {
-	fingerprint string
-	done        chan struct{}
-	resp        *transport.FindingsResponse
-	err         error
-}
-
 type findingsCoordinator struct {
 	cfg          *config.Config
 	store        *session.Store
 	collab       *session.CollabStore
 	profileStore *session.ProfileStore
 
-	mu       sync.Mutex
-	inFlight map[string]*findingsInFlight
+	inFlight inFlightTracker[*transport.FindingsResponse]
 }
 
 func (fc *findingsCoordinator) setProfileStore(ps *session.ProfileStore) {
@@ -52,10 +43,9 @@ func newFindingsCoordinator(cfg *config.Config, store *session.Store, collabStor
 		collabStore = session.NewCollabStore(filepath.Dir(store.SessionPath("probe")))
 	}
 	return &findingsCoordinator{
-		cfg:      cfg,
-		store:    store,
-		collab:   collabStore,
-		inFlight: map[string]*findingsInFlight{},
+		cfg:    cfg,
+		store:  store,
+		collab: collabStore,
 	}
 }
 
@@ -120,7 +110,7 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 		if rerr != nil {
 			return nil, rerr
 		}
-		enr := cloneFindingEnrichment(cs.Enrichments[cid])
+		enr := types.CloneFindingEnrichment(cs.Enrichments[cid])
 		linked := collectFindingEvidence(cid, enr, cs.Evidence)
 		return &transport.FindingsResponse{
 			AuditID:            auditID,
@@ -207,49 +197,6 @@ func (fc *findingsCoordinator) loadAndLazyIngest(auditID string, sess *persisten
 	}, nil
 }
 
-func (fc *findingsCoordinator) acquireInFlight(scopeKey, fingerprint string) (*findingsInFlight, bool, error) {
-	if scopeKey == "" {
-		return nil, true, nil
-	}
-	fc.mu.Lock()
-	if cur, exists := fc.inFlight[scopeKey]; exists {
-		if cur.fingerprint != fingerprint {
-			fc.mu.Unlock()
-			displayKey := scopeKey
-			if idx := strings.LastIndexByte(displayKey, '\x00'); idx >= 0 {
-				displayKey = displayKey[idx+1:]
-			}
-			return nil, false, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q already in flight with different parameters", session.ErrIdempotencyConflict, displayKey)
-		}
-		fc.mu.Unlock()
-		return cur, false, nil
-	}
-	entry := &findingsInFlight{
-		fingerprint: fingerprint,
-		done:        make(chan struct{}),
-	}
-	if fc.inFlight == nil {
-		fc.inFlight = map[string]*findingsInFlight{}
-	}
-	fc.inFlight[scopeKey] = entry
-	fc.mu.Unlock()
-	return entry, true, nil
-}
-
-func (fc *findingsCoordinator) releaseInFlight(scopeKey string, entry *findingsInFlight, resp *transport.FindingsResponse, err error) {
-	if scopeKey == "" || entry == nil {
-		return
-	}
-	entry.resp = resp
-	entry.err = err
-	fc.mu.Lock()
-	if fc.inFlight[scopeKey] == entry {
-		delete(fc.inFlight, scopeKey)
-	}
-	fc.mu.Unlock()
-	close(entry.done)
-}
-
 func (fc *findingsCoordinator) validateFindings(
 	ctx context.Context,
 	auditID string,
@@ -270,7 +217,7 @@ func (fc *findingsCoordinator) validateFindings(
 		idempFP = computeFindingsRequestFingerprint(req)
 		inFlightKey = auditID + "\x00" + opKey
 
-		entry, owner, cerr := fc.acquireInFlight(inFlightKey, idempFP)
+		entry, owner, cerr := fc.inFlight.acquire(inFlightKey, idempFP)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -292,7 +239,7 @@ func (fc *findingsCoordinator) validateFindings(
 		var outResp *transport.FindingsResponse
 		var outErr error
 		defer func() {
-			fc.releaseInFlight(inFlightKey, entry, outResp, outErr)
+			fc.inFlight.release(inFlightKey, entry, outResp, outErr)
 		}()
 
 		resp, rerr := fc.validateFindingsInner(ctx, auditID, sess, req, detailMode, opKey, idempFP)
@@ -563,7 +510,7 @@ func (fc *findingsCoordinator) validateFindingsInner(
 	validatedFindings := make([]types.FindingEnrichment, 0, len(targetIDs))
 	for _, cid := range targetIDs {
 		if enr, ok := finalCS.Enrichments[cid]; ok {
-			validatedFindings = append(validatedFindings, cloneFindingEnrichment(enr))
+			validatedFindings = append(validatedFindings, types.CloneFindingEnrichment(enr))
 		}
 	}
 	var outEvidence []types.EvidenceReference
@@ -605,22 +552,6 @@ func collectFindingEvidence(canonicalID string, enr types.FindingEnrichment, all
 		}
 	}
 	return out
-}
-
-func cloneFindingEnrichment(in types.FindingEnrichment) types.FindingEnrichment {
-	cp := in
-	cp.EvidenceRefs = slices.Clone(in.EvidenceRefs)
-	cp.AffectedFiles = slices.Clone(in.AffectedFiles)
-	cp.ReproductionSteps = slices.Clone(in.ReproductionSteps)
-	if in.VerificationCheck != nil {
-		vc := *in.VerificationCheck
-		if in.VerificationCheck.ExpectedExitCode != nil {
-			code := *in.VerificationCheck.ExpectedExitCode
-			vc.ExpectedExitCode = &code
-		}
-		cp.VerificationCheck = &vc
-	}
-	return cp
 }
 
 func cloneEvidenceSlice(in []types.EvidenceReference) []types.EvidenceReference {

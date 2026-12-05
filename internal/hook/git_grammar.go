@@ -83,6 +83,7 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 		return false
 	}
 	var spec pushTargetSpec
+	var forceFlag, forceWithLease, forceIfIncludes bool
 	repoFlagRemote := ""
 	var pos []string
 	afterDash := false
@@ -152,6 +153,18 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				spec.followTags = 1
 			case "--no-follow-tags":
 				spec.followTags = -1
+			case "--force":
+				forceFlag = true
+			case "--no-force":
+				forceFlag = false
+			case "--force-with-lease":
+				forceWithLease = true
+			case "--no-force-with-lease":
+				forceWithLease = false
+			case "--force-if-includes":
+				forceIfIncludes = true
+			case "--no-force-if-includes":
+				forceIfIncludes = false
 			}
 			continue
 		}
@@ -176,6 +189,9 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				if r == 'd' {
 					spec.hasDelete = true
 				}
+				if r == 'f' {
+					forceFlag = true
+				}
 			}
 			if takesFollowingArg && i+1 < len(args) {
 				i++
@@ -184,6 +200,7 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 		}
 		pos = append(pos, tok)
 	}
+	spec.hasForce = forceFlag || forceWithLease || forceIfIncludes
 
 	if len(pos) >= 1 {
 		spec.remote = pos[0]
@@ -209,6 +226,7 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				spec.invalidErr = fmt.Sprintf("CrossVerify push gate: malformed git push --delete refspec %q; failing closed.", rawRef)
 				return spec
 			}
+			spec.deletedRefSpecs = append(spec.deletedRefSpecs, rawRef)
 		}
 		spec.deleteOnly = true
 		return spec
@@ -242,6 +260,7 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				}
 				if hasColon && dst != "" {
 					sawDeleteSpec = true
+					spec.deletedRefSpecs = append(spec.deletedRefSpecs, dst)
 					continue
 				}
 				spec.invalidErr = "CrossVerify push gate: malformed empty push refspec; failing closed."

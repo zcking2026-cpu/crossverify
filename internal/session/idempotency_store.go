@@ -64,54 +64,31 @@ type StartIntentTx struct {
 // IdempotencyStore manages <sessionsDir>/idempotency/ledger.json and ledger.lock for the
 // recoverable two-step verify_start intent protocol (F-009).
 type IdempotencyStore struct {
-	dir        string
-	locks      *KeyedMutex
-	now        func() time.Time
-	pidAlive   func(int) bool
-	currentPID func() int
+	fileStoreCore
+	pidLeaseClock
 }
 
 // NewIdempotencyStore creates an IdempotencyStore rooted at <sessionsDir>/idempotency.
 func NewIdempotencyStore(sessionsDir string) *IdempotencyStore {
-	if strings.TrimSpace(sessionsDir) == "" {
-		sessionsDir = DefaultSessionsDir()
-	}
 	return &IdempotencyStore{
-		dir:        filepath.Join(sessionsDir, "idempotency"),
-		locks:      NewKeyedMutex(),
-		now:        func() time.Time { return time.Now().UTC() },
-		pidAlive:   isProcessAlive,
-		currentPID: os.Getpid,
+		fileStoreCore: newSubdirFileStoreCore(sessionsDir, "idempotency", "idempotency", "idempotency ledger"),
+		pidLeaseClock: newPIDLeaseClock(),
 	}
-}
-
-func (s *IdempotencyStore) nowUTC() time.Time {
-	if s != nil && s.now != nil {
-		return s.now().UTC()
-	}
-	return time.Now().UTC()
-}
-
-func (s *IdempotencyStore) isAlive(pid int) bool {
-	if s != nil && s.pidAlive != nil {
-		return s.pidAlive(pid)
-	}
-	return isProcessAlive(pid)
-}
-
-func (s *IdempotencyStore) getPID() int {
-	if s != nil && s.currentPID != nil {
-		return s.currentPID()
-	}
-	return os.Getpid()
 }
 
 // ActiveLockCount returns the number of currently active in-process lock entries.
 func (s *IdempotencyStore) ActiveLockCount() int {
-	if s == nil || s.locks == nil {
+	if s == nil {
 		return 0
 	}
-	return s.locks.Len()
+	return s.fileStoreCore.ActiveLockCount()
+}
+
+func (s *IdempotencyStore) requireInit() error {
+	if s == nil {
+		return errors.New("idempotency store is not initialized")
+	}
+	return s.fileStoreCore.requireInit("idempotency")
 }
 
 // Path returns the path to <sessionsDir>/idempotency/ledger.json.
@@ -127,32 +104,10 @@ func (s *IdempotencyStore) lockPath() string {
 }
 
 func (s *IdempotencyStore) withWriteLock(fn func() error) error {
-	if s == nil || s.locks == nil {
-		return errors.New("idempotency store is not initialized")
-	}
-	unlock := s.locks.Lock("ledger")
-	defer unlock()
-
-	if err := checkNoSymlinkDir(s.dir, "idempotency"); err != nil {
+	if err := s.requireInit(); err != nil {
 		return err
 	}
-	target := s.Path()
-	if err := lstatNoSymlink(target, "idempotency ledger"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return fmt.Errorf("create idempotency dir %s: %w", s.dir, err)
-	}
-
-	fl, err := acquireFileLock(s.lockPath())
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = fl.Unlock()
-	}()
-
-	return fn()
+	return s.fileStoreCore.withWriteLock("ledger", s.Path(), s.lockPath(), writeLockOpts{}, fn)
 }
 
 func decodeIdempotencyLedger(raw []byte) (*persistence.IdempotencyLedger, error) {
@@ -196,41 +151,16 @@ func (s *IdempotencyStore) saveLedgerLocked(ledger *persistence.IdempotencyLedge
 		ledger.Entries = map[string]persistence.IdempotencyEntry{}
 	}
 	ledger.UpdatedAt = now
-	data, err := json.MarshalIndent(ledger, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal idempotency ledger: %w", err)
-	}
-	return writeAtomicFile(s.Path(), data)
+	return writeAtomicJSON(s.Path(), ledger, "idempotency ledger")
 }
 
 // Load reads and validates <sessionsDir>/idempotency/ledger.json under a shared lock.
 // Returns os.ErrNotExist when no ledger file exists yet without creating lock files.
 func (s *IdempotencyStore) Load() (*persistence.IdempotencyLedger, error) {
-	if s == nil || s.locks == nil {
-		return nil, errors.New("idempotency store is not initialized")
-	}
-	unlock := s.locks.Lock("ledger")
-	defer unlock()
-
-	if err := checkNoSymlinkDir(s.dir, "idempotency"); err != nil {
+	if err := s.requireInit(); err != nil {
 		return nil, err
 	}
-	target := s.Path()
-	if err := lstatNoSymlink(target, "idempotency ledger"); err != nil {
-		return nil, err
-	}
-
-	fl, err := acquireFileLockReadOnly(s.lockPath())
-	if err != nil {
-		return nil, err
-	}
-	if fl != nil {
-		defer func() {
-			_ = fl.Unlock()
-		}()
-	}
-
-	raw, err := readFileNoSymlink(target, "idempotency ledger")
+	raw, err := s.readFileLocked("ledger", s.Path(), s.lockPath(), "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -592,8 +522,8 @@ func (s *IdempotencyStore) ReconcileStartWriteError(
 // transaction-scoped StartIntentTx so callers can run Claim -> SaveNew -> Commit/Reconcile
 // under a single idempotency.lock -> audit.lock ordering without deadlocking.
 func (s *IdempotencyStore) WithStartIntentLock(fn func(tx *StartIntentTx) error) error {
-	if s == nil || s.locks == nil {
-		return errors.New("idempotency store is not initialized")
+	if err := s.requireInit(); err != nil {
+		return err
 	}
 	if fn == nil {
 		return errors.New("start intent callback is nil")

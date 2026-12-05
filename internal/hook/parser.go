@@ -170,16 +170,16 @@ func parseCommandWithDialectState(cmdLine, baseDir string, dialect ShellDialect,
 	})
 }
 
-func isPSCreateCallString(s string) bool {
+func hasOpaquePSStaticCall(s, methodSuffix string, matchType func(typeName string) bool) bool {
 	low := strings.ToLower(s)
 	start := 0
 	for {
-		idx := strings.Index(low[start:], "::create")
+		idx := strings.Index(low[start:], methodSuffix)
 		if idx < 0 {
 			return false
 		}
 		abs := start + idx
-		after := abs + len("::create")
+		after := abs + len(methodSuffix)
 		for after < len(low) && (low[after] == ' ' || low[after] == '\t') {
 			after++
 		}
@@ -195,15 +195,26 @@ func isPSCreateCallString(s string) bool {
 					if comma := strings.IndexByte(typeName, ','); comma >= 0 {
 						typeName = strings.TrimSpace(typeName[:comma])
 					}
-					if typeName == "scriptblock" || typeName == "powershell" ||
-						strings.HasSuffix(typeName, ".scriptblock") || strings.HasSuffix(typeName, ".powershell") {
+					if matchType(typeName) {
 						return true
 					}
 				}
 			}
 		}
-		start = abs + len("::create")
+		start = abs + len(methodSuffix)
 	}
+}
+
+func isPSCreateCallString(s string) bool {
+	if hasOpaquePSStaticCall(s, "::create", func(typeName string) bool {
+		return typeName == "scriptblock" || typeName == "powershell" ||
+			strings.HasSuffix(typeName, ".scriptblock") || strings.HasSuffix(typeName, ".powershell")
+	}) {
+		return true
+	}
+	return hasOpaquePSStaticCall(s, "::start", func(typeName string) bool {
+		return typeName == "process" || strings.HasSuffix(typeName, ".process")
+	})
 }
 
 func hasDynamicPSCreateToken(tokens []shellToken) bool {
@@ -1097,6 +1108,7 @@ func parseCommandRecursive(cmdLine string, st *parseChainState) ParseResult {
 					rhsSt.dynGitErr = ""
 					rhsSt.dialect = DialectPowerShell
 					rhsSt.autoCompat = false
+					rhsSt.inPSBlock = false
 					rhsSt.depth = cur.depth + 1
 					rhsSt.pipedInto = false
 					rhsSt.inputRedir = false
@@ -1133,6 +1145,11 @@ func parseCommandRecursive(cmdLine string, st *parseChainState) ParseResult {
 			return *forb
 		} else if unsup != nil {
 			return *unsup
+		}
+
+		if cur.dialect == DialectPowerShell && cur.inPSBlock && isSafePSPipelinePredicateExpr(tokens) {
+			finishSegment()
+			continue
 		}
 
 		firstLow := strings.ToLower(tokens[0].val)
@@ -1556,6 +1573,7 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 				childSt.dynGitErr = ws.childDynEnvErr
 				childSt.dialect = ws.childDialect
 				childSt.autoCompat = childAutoCompat
+				childSt.inPSBlock = false
 				childSt.overrideToken = ws.childOverrideToken
 				childSt.depth = segSt.depth + 1
 				childSt.pipedInto = passPipe
@@ -1631,6 +1649,7 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 				vSt.dynGitErr = ws.childDynEnvErr
 				vSt.dialect = ws.childDialect
 				vSt.autoCompat = childAutoCompat
+				vSt.inPSBlock = false
 				vSt.overrideToken = ws.childOverrideToken
 				vSt.depth = segSt.depth + 1
 				vSt.pipedInto = passPipe
@@ -1845,6 +1864,7 @@ func evaluateCommandTokens(tokens []shellToken, st *parseChainState) ParseResult
 			blkSt := segSt.cloneBranchIsolated()
 			blkSt.dynGitErr = blkDynErr
 			blkSt.dialect = DialectPowerShell
+			blkSt.inPSBlock = true
 			if !isPOSIXFuncHdr {
 				blkSt.autoCompat = false
 			}

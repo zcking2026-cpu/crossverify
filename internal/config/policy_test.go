@@ -1,0 +1,485 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestPolicyRawConfigRoundTripPreservesEnvPlaceholders(t *testing.T) {
+	t.Setenv("CV_POLICY_MAGPIE_KEY", "magpie-live-secret-111")
+	t.Setenv("CV_POLICY_OPENAI_KEY", "openai-live-secret-222")
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+
+	orig := &RawConfig{
+		Magpie: MagpieConfig{
+			BaseURL:               "http://127.0.0.1:3425/v1",
+			APIKey:                "${CV_POLICY_MAGPIE_KEY}",
+			RequestTimeoutSeconds: 180,
+		},
+		Providers: map[string]ProviderConfig{
+			"openai_direct": {
+				Type:      ProviderTypeOpenAICompat,
+				BaseURL:   "https://api.openai.com/v1",
+				APIKey:    "${CV_POLICY_OPENAI_KEY}",
+				APIFormat: APIFormatOpenAIResponses,
+			},
+		},
+		GitPolicy: GitPolicyConfig{
+			Mode:                      " PROTECTED ",
+			ProtectedBranches:         []string{" main ", "master", "release/*"},
+			ProtectedRefPatterns:      []string{" refs/tags/v* "},
+			PassTTLMinutes:            480,
+			HumanApprovalTTLMinutes:   90,
+			GateNonProtectedForcePush: true,
+			GateNonProtectedDeletes:   true,
+		},
+		Autonomy: AutonomyConfig{
+			Mode:                            " Autonomous ",
+			AllowWrites:                     true,
+			AllowUnconfinedTestSubprocesses: true,
+			ExecSandboxWrapper:              []string{"bwrap", "--ro-bind", "/", "/"},
+			RequireConfirmationFor:          []string{"destructive_ops", "external_publish_or_deploy"},
+		},
+	}
+
+	if err := Save(cfgPath, orig); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	diskBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	diskStr := string(diskBytes)
+	if strings.Contains(diskStr, "magpie-live-secret-111") || strings.Contains(diskStr, "openai-live-secret-222") {
+		t.Fatalf("resolved secrets leaked to disk:\n%s", diskStr)
+	}
+	if !strings.Contains(diskStr, "${CV_POLICY_MAGPIE_KEY}") || !strings.Contains(diskStr, "${CV_POLICY_OPENAI_KEY}") {
+		t.Fatalf("env placeholders missing after Save:\n%s", diskStr)
+	}
+	if !strings.Contains(diskStr, "git_policy:") || !strings.Contains(diskStr, "autonomy:") {
+		t.Fatalf("git_policy or autonomy missing from marshaled YAML:\n%s", diskStr)
+	}
+
+	raw, err := LoadRaw(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadRaw: %v", err)
+	}
+	if !reflect.DeepEqual(raw.GitPolicy, orig.GitPolicy) {
+		t.Fatalf("RawConfig.GitPolicy mismatch:\ngot:  %+v\nwant: %+v", raw.GitPolicy, orig.GitPolicy)
+	}
+	if !reflect.DeepEqual(raw.Autonomy, orig.Autonomy) {
+		t.Fatalf("RawConfig.Autonomy mismatch:\ngot:  %+v\nwant: %+v", raw.Autonomy, orig.Autonomy)
+	}
+
+	resolved, warnings, err := raw.Resolve()
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if resolved.Magpie.APIKey != "magpie-live-secret-111" || resolved.Providers["openai_direct"].APIKey != "openai-live-secret-222" {
+		t.Fatalf("Resolve did not expand env vars: magpie=%q openai=%q", resolved.Magpie.APIKey, resolved.Providers["openai_direct"].APIKey)
+	}
+	if resolved.GitPolicy.Mode != GitPolicyModeProtected {
+		t.Fatalf("resolved GitPolicy.Mode = %q, want %q", resolved.GitPolicy.Mode, GitPolicyModeProtected)
+	}
+	if !reflect.DeepEqual(resolved.GitPolicy.ProtectedBranches, []string{"main", "master", "release/*"}) {
+		t.Fatalf("resolved ProtectedBranches = %v", resolved.GitPolicy.ProtectedBranches)
+	}
+	if !reflect.DeepEqual(resolved.GitPolicy.ProtectedRefPatterns, []string{"refs/tags/v*"}) {
+		t.Fatalf("resolved ProtectedRefPatterns = %v", resolved.GitPolicy.ProtectedRefPatterns)
+	}
+	if !resolved.GitPolicy.GateNonProtectedForcePush || !resolved.GitPolicy.GateNonProtectedDeletes ||
+		resolved.GitPolicy.PassTTLMinutes != 480 || resolved.GitPolicy.HumanApprovalTTLMinutes != 90 {
+		t.Fatalf("unexpected resolved GitPolicy: %+v", resolved.GitPolicy)
+	}
+	if resolved.Autonomy.Mode != AutonomyModeAutonomous || !resolved.Autonomy.AllowWrites || !resolved.Autonomy.AllowUnconfinedTestSubprocesses {
+		t.Fatalf("unexpected resolved Autonomy: %+v", resolved.Autonomy)
+	}
+
+	// Ensure Resolve never mutated raw and deep-copied all policy slices.
+	if raw.Magpie.APIKey != "${CV_POLICY_MAGPIE_KEY}" || raw.Providers["openai_direct"].APIKey != "${CV_POLICY_OPENAI_KEY}" {
+		t.Fatalf("Resolve mutated RawConfig placeholders")
+	}
+	if raw.GitPolicy.Mode != " PROTECTED " || raw.GitPolicy.ProtectedBranches[0] != " main " {
+		t.Fatalf("Resolve mutated RawConfig.GitPolicy: %+v", raw.GitPolicy)
+	}
+	if raw.Autonomy.Mode != " Autonomous " {
+		t.Fatalf("Resolve mutated RawConfig.Autonomy: %+v", raw.Autonomy)
+	}
+	resolved.GitPolicy.ProtectedBranches[0] = "mutated"
+	resolved.GitPolicy.ProtectedRefPatterns[0] = "mutated"
+	resolved.Autonomy.ExecSandboxWrapper[0] = "mutated"
+	resolved.Autonomy.RequireConfirmationFor[0] = "mutated"
+	if raw.GitPolicy.ProtectedBranches[0] == "mutated" ||
+		raw.GitPolicy.ProtectedRefPatterns[0] == "mutated" ||
+		raw.Autonomy.ExecSandboxWrapper[0] == "mutated" ||
+		raw.Autonomy.RequireConfirmationFor[0] == "mutated" {
+		t.Fatalf("mutating resolved policy slices affected RawConfig")
+	}
+
+	// Unset git_policy stays empty on Resolve (distinguishable from explicit modes),
+	// while autonomy defaults to collaborative + default confirmation list.
+	minimalPath := filepath.Join(dir, "minimal.yaml")
+	if err := Save(minimalPath, &RawConfig{}); err != nil {
+		t.Fatalf("Save minimal: %v", err)
+	}
+	minimalBytes, err := os.ReadFile(minimalPath)
+	if err != nil {
+		t.Fatalf("ReadFile minimal: %v", err)
+	}
+	if strings.Contains(string(minimalBytes), "git_policy:") || strings.Contains(string(minimalBytes), "autonomy:") {
+		t.Fatalf("zero-value git_policy/autonomy should be omitted in YAML:\n%s", string(minimalBytes))
+	}
+	minCfg, err := Load(minimalPath)
+	if err != nil {
+		t.Fatalf("Load minimal: %v", err)
+	}
+	if minCfg.GitPolicy.Mode != "" {
+		t.Fatalf("unset GitPolicy.Mode should remain empty, got %q", minCfg.GitPolicy.Mode)
+	}
+	if minCfg.Autonomy.Mode != AutonomyModeCollaborative {
+		t.Fatalf("unset Autonomy.Mode = %q, want %q", minCfg.Autonomy.Mode, AutonomyModeCollaborative)
+	}
+	if !reflect.DeepEqual(minCfg.Autonomy.RequireConfirmationFor, DefaultAutonomyConfig().RequireConfirmationFor) {
+		t.Fatalf("unset RequireConfirmationFor = %v, want %v", minCfg.Autonomy.RequireConfirmationFor, DefaultAutonomyConfig().RequireConfirmationFor)
+	}
+}
+
+func TestDefaultConfigAndFreshPolicyHelpers(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.GitPolicy.Mode != "" {
+		t.Fatalf("DefaultConfig().GitPolicy.Mode = %q, want empty for backward compatibility", cfg.GitPolicy.Mode)
+	}
+	wantAutonomy := DefaultAutonomyConfig()
+	if !reflect.DeepEqual(cfg.Autonomy, wantAutonomy) {
+		t.Fatalf("DefaultConfig().Autonomy = %+v, want %+v", cfg.Autonomy, wantAutonomy)
+	}
+	if wantAutonomy.Mode != AutonomyModeCollaborative || wantAutonomy.AllowWrites || wantAutonomy.AllowUnconfinedTestSubprocesses {
+		t.Fatalf("unexpected DefaultAutonomyConfig: %+v", wantAutonomy)
+	}
+	wantConfirm := []string{
+		"destructive_ops",
+		"irreversible_migrations",
+		"major_architecture_changes",
+		"external_publish_or_deploy",
+		"outside_workspace",
+	}
+	if !reflect.DeepEqual(wantAutonomy.RequireConfirmationFor, wantConfirm) {
+		t.Fatalf("RequireConfirmationFor = %v, want %v", wantAutonomy.RequireConfirmationFor, wantConfirm)
+	}
+
+	freshGP := DefaultFreshGitPolicy()
+	if freshGP.Mode != GitPolicyModeProtected ||
+		!reflect.DeepEqual(freshGP.ProtectedBranches, []string{"main", "master"}) ||
+		freshGP.PassTTLMinutes != DefaultProtectedPassTTLMinutes ||
+		freshGP.HumanApprovalTTLMinutes != DefaultHumanApprovalTTLMinutes {
+		t.Fatalf("unexpected DefaultFreshGitPolicy: %+v", freshGP)
+	}
+
+	freshCfg := DefaultFreshConfig()
+	if !reflect.DeepEqual(freshCfg.GitPolicy, freshGP) {
+		t.Fatalf("DefaultFreshConfig().GitPolicy = %+v, want %+v", freshCfg.GitPolicy, freshGP)
+	}
+
+	// Returned slices must be independent copies.
+	b1 := DefaultProtectedBranches()
+	b1[0] = "changed"
+	b2 := DefaultProtectedBranches()
+	if !reflect.DeepEqual(b2, []string{"main", "master"}) {
+		t.Fatalf("DefaultProtectedBranches shared backing slice: %v", b2)
+	}
+}
+
+func TestValidateGitPolicyAndAutonomy(t *testing.T) {
+	// Valid modes (case-folded and empty).
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"  ", ""},
+		{"legacy", GitPolicyModeLegacy},
+		{"PROTECTED", GitPolicyModeProtected},
+		{" Advisory ", GitPolicyModeAdvisory},
+		{"Strict", GitPolicyModeStrict},
+	} {
+		got, err := ValidateGitPolicyMode(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("ValidateGitPolicyMode(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"invalid", "enforce", "off"} {
+		if _, err := ValidateGitPolicyMode(bad); err == nil {
+			t.Fatalf("expected error for invalid git_policy.mode %q", bad)
+		}
+	}
+
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"  ", ""},
+		{"advisory", AutonomyModeAdvisory},
+		{"COLLABORATIVE", AutonomyModeCollaborative},
+		{" Autonomous ", AutonomyModeAutonomous},
+	} {
+		got, err := ValidateAutonomyMode(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("ValidateAutonomyMode(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"full", "yolo", "strict"} {
+		if _, err := ValidateAutonomyMode(bad); err == nil {
+			t.Fatalf("expected error for invalid autonomy.mode %q", bad)
+		}
+	}
+
+	if err := ValidateGitPolicy(nil); err != nil {
+		t.Fatalf("ValidateGitPolicy(nil): %v", err)
+	}
+	if err := ValidateAutonomy(nil); err != nil {
+		t.Fatalf("ValidateAutonomy(nil): %v", err)
+	}
+
+	validGP := &GitPolicyConfig{
+		Mode:                    "protected",
+		ProtectedBranches:       []string{"main", "master", "release/*", "hotfix/[0-9]*"},
+		ProtectedRefPatterns:    []string{"refs/tags/v*", "refs/heads/release/\\*"},
+		PassTTLMinutes:          0,
+		HumanApprovalTTLMinutes: 60,
+	}
+	if err := ValidateGitPolicy(validGP); err != nil {
+		t.Fatalf("ValidateGitPolicy(valid): %v", err)
+	}
+
+	badGitPolicies := []struct {
+		name string
+		gp   GitPolicyConfig
+	}{
+		{"invalid_mode", GitPolicyConfig{Mode: "bogus"}},
+		{"negative_pass_ttl", GitPolicyConfig{PassTTLMinutes: -1}},
+		{"negative_human_ttl", GitPolicyConfig{HumanApprovalTTLMinutes: -5}},
+		{"empty_branch_pattern", GitPolicyConfig{ProtectedBranches: []string{"main", "  "}}},
+		{"empty_ref_pattern", GitPolicyConfig{ProtectedRefPatterns: []string{""}}},
+		{"bad_glob_open_bracket", GitPolicyConfig{ProtectedBranches: []string{"["}}},
+		{"bad_glob_prefixed_bracket", GitPolicyConfig{ProtectedBranches: []string{"release/["}}},
+		{"bad_glob_empty_class", GitPolicyConfig{ProtectedBranches: []string{"release/[]"}}},
+		{"bad_glob_negated_empty_class", GitPolicyConfig{ProtectedBranches: []string{"release/[^]"}}},
+		{"bad_glob_dangling_range", GitPolicyConfig{ProtectedBranches: []string{"release/[a-]"}}},
+		{"bad_glob_trailing_escape", GitPolicyConfig{ProtectedBranches: []string{`release\`}}},
+		{"bad_ref_glob", GitPolicyConfig{ProtectedRefPatterns: []string{"refs/tags/v[1-"}}},
+	}
+	for _, tc := range badGitPolicies {
+		if err := ValidateGitPolicy(&tc.gp); err == nil {
+			t.Fatalf("ValidateGitPolicy(%s): expected error, got nil", tc.name)
+		}
+	}
+
+	badAutonomies := []struct {
+		name string
+		ac   AutonomyConfig
+	}{
+		{"invalid_mode", AutonomyConfig{Mode: "unrestricted"}},
+		{"empty_wrapper_entry", AutonomyConfig{ExecSandboxWrapper: []string{"bwrap", ""}}},
+		{"whitespace_wrapper_entry", AutonomyConfig{ExecSandboxWrapper: []string{"   "}}},
+	}
+	for _, tc := range badAutonomies {
+		if err := ValidateAutonomy(&tc.ac); err == nil {
+			t.Fatalf("ValidateAutonomy(%s): expected error, got nil", tc.name)
+		}
+	}
+
+	// Verify Load fails closed when YAML violates policy validation via validateDefaults.
+	dir := t.TempDir()
+	for i, badYAML := range []string{
+		"git_policy:\n  mode: invalid\n",
+		"git_policy:\n  pass_ttl_minutes: -10\n",
+		"git_policy:\n  human_approval_ttl_minutes: -1\n",
+		"git_policy:\n  protected_branches:\n    - \"release/[\"\n",
+		"git_policy:\n  protected_ref_patterns:\n    - \"[\"\n",
+		"autonomy:\n  mode: rogue\n",
+		"autonomy:\n  exec_sandbox_wrapper:\n    - \"bwrap\"\n    - \" \"\n",
+	} {
+		p := filepath.Join(dir, "bad.yaml")
+		if err := os.WriteFile(p, []byte(badYAML), 0o600); err != nil {
+			t.Fatalf("write bad[%d]: %v", i, err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatalf("Load bad[%d] (%q): expected validation error, got nil", i, badYAML)
+		}
+	}
+}
+
+func TestMatchesProtectedBranchAndRef(t *testing.T) {
+	branchCases := []struct {
+		name     string
+		branch   string
+		patterns []string
+		want     bool
+	}{
+		{"default_main", "main", nil, true},
+		{"default_MAIN_case_folded", "MAIN", nil, true},
+		{"default_Main_case_folded", "Main", nil, true},
+		{"default_master", "master", nil, true},
+		{"default_MASTER_case_folded", "MASTER", nil, true},
+		{"default_feature", "feat/abc", nil, false},
+		{"empty_branch", "", nil, false},
+		{"whitespace_branch", "   ", nil, false},
+		{"glob_release_match", "release/v1", []string{"main", "master", "release/*"}, true},
+		{"glob_release_nested_no_match", "release/v1/hotfix", []string{"main", "master", "release/*"}, false},
+		{"glob_non_protected", "feat/abc", []string{"main", "master", "release/*"}, false},
+		{"custom_exact_case_folded", "Production", []string{"production"}, true},
+	}
+	for _, tc := range branchCases {
+		if got := MatchesProtectedBranch(tc.branch, tc.patterns); got != tc.want {
+			t.Fatalf("MatchesProtectedBranch(%s: %q, %v) = %v, want %v", tc.name, tc.branch, tc.patterns, got, tc.want)
+		}
+	}
+
+	refCases := []struct {
+		name           string
+		remoteRef      string
+		branchPatterns []string
+		refPatterns    []string
+		want           bool
+	}{
+		{"default_refs_heads_main", "refs/heads/main", nil, nil, true},
+		{"default_refs_heads_MAIN", "refs/heads/MAIN", nil, nil, true},
+		{"default_refs_heads_master", "refs/heads/master", nil, nil, true},
+		{"bare_main", "main", nil, nil, true},
+		{"refs_heads_release_glob", "refs/heads/release/v1", []string{"main", "master", "release/*"}, nil, true},
+		{"refs_heads_feature_unprotected", "refs/heads/feat/abc", []string{"main", "master", "release/*"}, []string{"refs/tags/v*"}, false},
+		{"refs_tags_v1_match", "refs/tags/v1.0.0", []string{"main", "master"}, []string{"refs/tags/v*"}, true},
+		{"refs_tags_other_no_match", "refs/tags/beta-1", []string{"main", "master"}, []string{"refs/tags/v*"}, false},
+		{"refs_tags_main_not_treated_as_branch", "refs/tags/main", []string{"main", "master"}, nil, false},
+		{"full_canonical_ref_pattern_on_branch", "refs/heads/prod", []string{"main"}, []string{"refs/heads/prod"}, true},
+		{"empty_ref", "", nil, []string{"refs/tags/v*"}, false},
+	}
+	for _, tc := range refCases {
+		if got := MatchesProtectedRef(tc.remoteRef, tc.branchPatterns, tc.refPatterns); got != tc.want {
+			t.Fatalf("MatchesProtectedRef(%s: %q, %v, %v) = %v, want %v", tc.name, tc.remoteRef, tc.branchPatterns, tc.refPatterns, got, tc.want)
+		}
+	}
+}
+
+func TestOperatorConfigPathIgnoresCrossverifyConfigEnv(t *testing.T) {
+	override := filepath.Join(t.TempDir(), "custom-override.yaml")
+	t.Setenv("CROSSVERIFY_CONFIG", override)
+
+	if got := DefaultConfigPath(); got != override {
+		t.Fatalf("DefaultConfigPath() = %q, want %q", got, override)
+	}
+
+	opPath, err := OperatorConfigPath()
+	if err != nil {
+		t.Fatalf("OperatorConfigPath() error: %v", err)
+	}
+	if !filepath.IsAbs(opPath) {
+		t.Fatalf("OperatorConfigPath() returned non-absolute path: %q", opPath)
+	}
+	if opPath == override {
+		t.Fatalf("OperatorConfigPath() must ignore CROSSVERIFY_CONFIG, got %q", opPath)
+	}
+	want := filepath.Clean(filepath.Join(DefaultConfigDir(), "config.yaml"))
+	if opPath != want {
+		t.Fatalf("OperatorConfigPath() = %q, want %q", opPath, want)
+	}
+
+	// Verify failure when OS home / APPDATA cannot produce an absolute path.
+	if runtime.GOOS == "windows" {
+		t.Setenv("APPDATA", "")
+		t.Setenv("USERPROFILE", "")
+	} else {
+		t.Setenv("HOME", "")
+	}
+	if p, err := OperatorConfigPath(); err == nil {
+		t.Fatalf("expected error when home/APPDATA unset, got path %q", p)
+	}
+}
+
+func TestRepoConfigIgnoresInjectedGitPolicyAndAutonomy(t *testing.T) {
+	// Static structural guarantee: RepoConfig must never expose git_policy or autonomy fields.
+	rt := reflect.TypeOf(RepoConfig{})
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		tag := strings.ToLower(f.Tag.Get("yaml"))
+		name := strings.ToLower(f.Name)
+		if strings.Contains(tag, "git_policy") || strings.Contains(tag, "autonomy") ||
+			strings.Contains(name, "gitpolicy") || strings.Contains(name, "autonomy") {
+			t.Fatalf("RepoConfig must not define git_policy or autonomy field: %s (%q)", f.Name, f.Tag)
+		}
+	}
+
+	base := t.TempDir()
+	ws := filepath.Join(base, "repo")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	injectedRepoYAML := `git_policy:
+  mode: advisory
+  protected_branches:
+    - none
+autonomy:
+  mode: autonomous
+  allow_writes: true
+  allow_unconfined_test_subprocesses: true
+verify_commands:
+  test:
+    cmd: ["go", "version"]
+deny_globs:
+  - "secrets/**"
+`
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte(injectedRepoYAML), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml: %v", err)
+	}
+
+	rc, exists, err := loadRepoConfig(ws)
+	if err != nil || !exists || rc == nil {
+		t.Fatalf("loadRepoConfig failed: rc=%+v exists=%v err=%v", rc, exists, err)
+	}
+	if len(rc.VerifyCommands) != 1 || len(rc.DenyGlobs) != 1 || rc.DenyGlobs[0] != "secrets/**" {
+		t.Fatalf("unexpected RepoConfig parsed fields: %+v", rc)
+	}
+
+	// Global config with strict git_policy and advisory autonomy must remain unaffected.
+	cfgPath := filepath.Join(base, "global.yaml")
+	globalRaw := &RawConfig{
+		GitPolicy: GitPolicyConfig{
+			Mode:              GitPolicyModeStrict,
+			ProtectedBranches: []string{"main"},
+		},
+		Autonomy: AutonomyConfig{
+			Mode:        AutonomyModeAdvisory,
+			AllowWrites: false,
+		},
+	}
+	if err := Save(cfgPath, globalRaw); err != nil {
+		t.Fatalf("Save global: %v", err)
+	}
+	if _, _, err := TrustWorkspaceCommands(cfgPath, ws); err != nil {
+		t.Fatalf("TrustWorkspaceCommands: %v", err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load global: %v", err)
+	}
+	if cfg.GitPolicy.Mode != GitPolicyModeStrict || cfg.Autonomy.Mode != AutonomyModeAdvisory || cfg.Autonomy.AllowWrites {
+		t.Fatalf("repo .crossverify.yaml affected global policy: git_policy=%+v autonomy=%+v", cfg.GitPolicy, cfg.Autonomy)
+	}
+	cmds, warns := ResolveTrustedCommands(cfg, ws)
+	if len(warns) != 0 || len(cmds) != 1 {
+		t.Fatalf("ResolveTrustedCommands: cmds=%v warns=%v", cmds, warns)
+	}
+	globs := ResolveProjectDenyGlobs(cfg, ws)
+	if len(globs) != 1 || globs[0] != "secrets/**" {
+		t.Fatalf("ResolveProjectDenyGlobs: %v", globs)
+	}
+}

@@ -842,6 +842,7 @@ func TestHookInternalLayeringAndGuardInvariants(t *testing.T) {
 		"auth_override.go":          6,
 		"auth.go":                   6,
 		"pretool_protocol.go":       7,
+		"policy.go":                 7,
 		"enforce.go":                8,
 	}
 	for name := range files {
@@ -908,6 +909,7 @@ func TestHookInternalLayeringAndGuardInvariants(t *testing.T) {
 		{"auth_snapshot.go", "auth_override.go"},
 		{"auth.go", "enforce.go"},
 		{"pretool_protocol.go", "enforce.go"},
+		{"policy.go", "enforce.go"},
 	}
 	for _, edge := range forbiddenEdges {
 		if deps[edge[0]][edge[1]] {

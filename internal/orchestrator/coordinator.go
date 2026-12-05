@@ -85,24 +85,6 @@ func newRoundCoordinator(
 	}
 }
 
-func cloneAnalysisBaseline(b types.AnalysisBaseline) types.AnalysisBaseline {
-	cp := b
-	if b.Items != nil {
-		cp.Items = make([]types.BaselineRequirementItem, len(b.Items))
-		for i, item := range b.Items {
-			it := item
-			it.AcceptanceCriteria = slices.Clone(item.AcceptanceCriteria)
-			cp.Items[i] = it
-		}
-	}
-	cp.BusinessRules = slices.Clone(b.BusinessRules)
-	cp.UserJourneys = slices.Clone(b.UserJourneys)
-	cp.EdgeCases = slices.Clone(b.EdgeCases)
-	cp.FailureScenarios = slices.Clone(b.FailureScenarios)
-	cp.ProductOpportunities = slices.Clone(b.ProductOpportunities)
-	return cp
-}
-
 func adoptBaselineIntoCollab(collabStore *session.CollabStore, auditID string, adopted *types.AnalysisBaseline, initialState types.CollaborationState) error {
 	if collabStore == nil || adopted == nil {
 		return nil
@@ -119,7 +101,7 @@ func adoptBaselineIntoCollab(collabStore *session.CollabStore, auditID string, a
 			}
 		}
 		if !found {
-			cs.Baselines = append(cs.Baselines, cloneAnalysisBaseline(*adopted))
+			cs.Baselines = append(cs.Baselines, types.CloneAnalysisBaseline(*adopted))
 		}
 		if cs.CollaborationState == "" && initialState != "" {
 			cs.CollaborationState = initialState
@@ -246,7 +228,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		if verr := collab.VerifyBaselineDigest(rec.Baseline); verr != nil {
 			return "", nil, fmt.Errorf("verify baseline %q integrity: %w", baselineID, verr)
 		}
-		cp := cloneAnalysisBaseline(rec.Baseline)
+		cp := types.CloneAnalysisBaseline(rec.Baseline)
 		adoptedBaseline = &cp
 	}
 	hostFamily := config.DetectHostFamily(req.CallerFamily, os.Getenv("CROSSVERIFY_HOST_FAMILY"), hostClientName)

@@ -55,7 +55,7 @@
 | **`ollama` (`/api/chat`, `/api/tags`)** | **Contract-tested / live-unverified** | Verified via `httptest.Server` (local loopback, zero API key, zero-cost explicit pricing, `local_only` egress policy). No local Ollama daemon running in this environment. |
 
 ### 3.4 Remote 3-OS GitHub Actions CI Status
-- **Status:** Pending push of `feat/crossverify-10x` (will be verified against the exact final pushed SHA across `ubuntu-latest`, `macos-latest`, `windows-latest`, and `cross-compile` once CrossVerify `code_delivery` verification completes and branch is pushed).
+- **Status:** **PASS (4/4 jobs)** — `feat/crossverify-10x` was fast-forward merged to `main` at `95aa225`, and GitHub Actions run `47384041093` (Attempt 2) passed all 4 jobs (`ubuntu-latest`, `macos-latest`, `windows-latest`, `cross-compile`).
 
 ---
 

@@ -289,7 +289,7 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 			ActualBehavior:        enr.ActualBehavior,
 			RootCause:             enr.RootCause,
 			UserImpact:            enr.UserImpact,
-			VerificationCheck:     cloneFindingValidationCheck(enr.VerificationCheck),
+			VerificationCheck:     types.CloneFindingValidationCheck(enr.VerificationCheck),
 			ValidationState:       enr.ValidationState,
 			ValidationSnapshotSHA: enr.ValidationSnapshotSHA,
 			EvidenceRefs:          sortedStringsCopy(enr.EvidenceRefs),

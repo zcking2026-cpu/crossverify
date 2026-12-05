@@ -84,7 +84,7 @@ func (dc *decisionCoordinator) Decide(ctx context.Context, req transport.DecideR
 		}
 		for _, rec := range cs.Decisions {
 			if rec.ID == decID {
-				cp := cloneDecisionRecord(rec)
+				cp := types.CloneDecisionRecord(rec)
 				return buildDecideResponse(auditID, cs, &cp, nil, detailMode, false, nil), nil
 			}
 		}
@@ -190,7 +190,7 @@ func (dc *decisionCoordinator) recordDecision(
 				}
 				for _, existing := range st.Decisions {
 					if existing.ID == prev.ResourceID {
-						cp := cloneDecisionRecord(existing)
+						cp := types.CloneDecisionRecord(existing)
 						recorded = &cp
 						replayed = true
 						return nil
@@ -287,7 +287,7 @@ func (dc *decisionCoordinator) recordDecision(
 			}
 		}
 
-		cp := cloneDecisionRecord(rec)
+		cp := types.CloneDecisionRecord(rec)
 		recorded = &cp
 		return nil
 	})
@@ -475,22 +475,13 @@ func captureSessionLiveSnapshotSHA(sess *persistence.Session) string {
 	return strings.TrimSpace(sess.VerifiedHeadSHA)
 }
 
-func cloneDecisionRecord(rec types.DecisionRecord) types.DecisionRecord {
-	cp := rec
-	cp.FindingIDs = slices.Clone(rec.FindingIDs)
-	cp.ProposalIDs = slices.Clone(rec.ProposalIDs)
-	cp.AcceptedRisks = slices.Clone(rec.AcceptedRisks)
-	cp.RejectedAlternatives = slices.Clone(rec.RejectedAlternatives)
-	return cp
-}
-
 func cloneDecisionRecords(in []types.DecisionRecord) []types.DecisionRecord {
 	if in == nil {
 		return []types.DecisionRecord{}
 	}
 	out := make([]types.DecisionRecord, len(in))
 	for i, rec := range in {
-		out[i] = cloneDecisionRecord(rec)
+		out[i] = types.CloneDecisionRecord(rec)
 	}
 	return out
 }

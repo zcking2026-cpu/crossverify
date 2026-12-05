@@ -3,6 +3,7 @@ package pathutil
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -51,3 +52,30 @@ func TestResolveWorkspacePathContainmentAndPunctuation(t *testing.T) {
 		}
 	})
 }
+
+func TestIsDevNullPath(t *testing.T) {
+	cases := []struct {
+		input string
+		want  bool
+	}{
+		{input: "", want: false},
+		{input: "   \t\n ", want: false},
+		{input: os.DevNull, want: true},
+		{input: " " + os.DevNull + " ", want: true},
+		{input: "/dev/null", want: true},
+		{input: "  /dev/null  ", want: true},
+		{input: "NUL", want: runtime.GOOS == "windows"},
+		{input: "nul", want: runtime.GOOS == "windows"},
+		{input: "  NuL ", want: runtime.GOOS == "windows"},
+		{input: "/dev/null/extra", want: false},
+		{input: "NUL.txt", want: false},
+		{input: "/tmp/config", want: false},
+	}
+
+	for _, tc := range cases {
+		if got := IsDevNullPath(tc.input); got != tc.want {
+			t.Errorf("IsDevNullPath(%q) = %v, want %v (GOOS=%s)", tc.input, got, tc.want, runtime.GOOS)
+		}
+	}
+}
+

@@ -110,6 +110,26 @@ func gitLocalBranchExists(dir string, opts sandbox.GitRunOptions, branch string)
 	return err == nil && code == 0
 }
 
+// gitIsAncestor reports whether ancestorOID is an ancestor of descendantOID.
+// Returns (isAncestor, known); when git cannot inspect either commit (e.g. missing object), known is false.
+func gitIsAncestor(repoRoot string, gitOpts sandbox.GitRunOptions, ancestorOID, descendantOID string) (bool, bool) {
+	if strings.TrimSpace(repoRoot) == "" || strings.TrimSpace(ancestorOID) == "" || strings.TrimSpace(descendantOID) == "" {
+		return false, false
+	}
+	_, _, code, err := runHardenedGit("gitIsAncestor", repoRoot, gitOpts, nil, "merge-base", "--is-ancestor", ancestorOID, descendantOID)
+	if err != nil {
+		return false, false
+	}
+	switch code {
+	case 0:
+		return true, true
+	case 1:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func isValidHexOID(s string) bool {
 	if len(s) != 40 && len(s) != 64 {
 		return false
@@ -140,6 +160,11 @@ func isValidPrePushRemoteRef(ref string) bool {
 }
 
 func parseGitPrePushLines(lines []string) (specs []TargetRefSpec, deleteOnly bool, errMsg string) {
+	specs, _, deleteOnly, errMsg = parseGitPrePushLinesDetailed(lines)
+	return specs, deleteOnly, errMsg
+}
+
+func parseGitPrePushLinesDetailed(lines []string) (specs []TargetRefSpec, deleted []TargetRefSpec, deleteOnly bool, errMsg string) {
 	sawDelete := false
 	expectedOIDLen := 0
 	for _, line := range lines {
@@ -149,30 +174,35 @@ func parseGitPrePushLines(lines []string) (specs []TargetRefSpec, deleteOnly boo
 		}
 		fields := strings.Fields(trimmed)
 		if len(fields) != 4 {
-			return nil, false, "CrossVerify push gate: malformed git pre-push stdin line (expected '<local_ref> <local_sha> <remote_ref> <remote_sha>'); failing closed."
+			return nil, nil, false, "CrossVerify push gate: malformed git pre-push stdin line (expected '<local_ref> <local_sha> <remote_ref> <remote_sha>'); failing closed."
 		}
 		localRef, localSHA, remoteRef, remoteSHA := fields[0], fields[1], fields[2], fields[3]
 		if !isValidHexOID(localSHA) || !isValidHexOID(remoteSHA) || len(localSHA) != len(remoteSHA) {
-			return nil, false, "CrossVerify push gate: invalid or mismatched object SHA in git pre-push stdin; failing closed."
+			return nil, nil, false, "CrossVerify push gate: invalid or mismatched object SHA in git pre-push stdin; failing closed."
 		}
 		if expectedOIDLen == 0 {
 			expectedOIDLen = len(localSHA)
 		} else if len(localSHA) != expectedOIDLen {
-			return nil, false, "CrossVerify push gate: inconsistent object SHA width in git pre-push stdin; failing closed."
+			return nil, nil, false, "CrossVerify push gate: inconsistent object SHA width in git pre-push stdin; failing closed."
 		}
 		if !isValidPrePushRemoteRef(remoteRef) {
-			return nil, false, fmt.Sprintf("CrossVerify push gate: invalid remote ref %q in git pre-push stdin; failing closed.", RedactSensitiveTokens(remoteRef))
+			return nil, nil, false, fmt.Sprintf("CrossVerify push gate: invalid remote ref %q in git pre-push stdin; failing closed.", RedactSensitiveTokens(remoteRef))
 		}
 		localZero := isAllZeroOID(localSHA)
 		if localRef == "(delete)" {
 			if !localZero {
-				return nil, false, "CrossVerify push gate: malformed delete entry with non-zero local SHA in git pre-push stdin; failing closed."
+				return nil, nil, false, "CrossVerify push gate: malformed delete entry with non-zero local SHA in git pre-push stdin; failing closed."
 			}
 			sawDelete = true
+			deleted = append(deleted, TargetRefSpec{
+				RemoteRef: remoteRef,
+				RemoteOID: remoteSHA,
+				IsDelete:  true,
+			})
 			continue
 		}
 		if localZero {
-			return nil, false, fmt.Sprintf("CrossVerify push gate: zero local SHA with non-delete local ref %q in git pre-push stdin; failing closed.", RedactSensitiveTokens(localRef))
+			return nil, nil, false, fmt.Sprintf("CrossVerify push gate: zero local SHA with non-delete local ref %q in git pre-push stdin; failing closed.", RedactSensitiveTokens(localRef))
 		}
 		canonicalRef := ""
 		if strings.HasPrefix(localRef, "refs/") {
@@ -184,10 +214,11 @@ func parseGitPrePushLines(lines []string) (specs []TargetRefSpec, deleteOnly boo
 			Ref:       canonicalRef,
 			RemoteRef: remoteRef,
 			CommitSHA: localSHA,
+			RemoteOID: remoteSHA,
 		})
 	}
 	if len(specs) == 0 && sawDelete {
-		return nil, true, ""
+		return nil, deleted, true, ""
 	}
-	return specs, false, ""
+	return specs, deleted, false, ""
 }

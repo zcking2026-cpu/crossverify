@@ -1,14 +1,14 @@
 ---
 name: crossverify
-description: Use before declaring designs, implementation plans, code deliveries, or critical artifacts complete—delegates independent cross-model 3-stage verification and blind multi-option selection via the crossverify MCP server to catch shared-family blind spots, fake tests, and broken project invariants.
+description: Multi-model AI software engineering intelligence & cross-model verification skill—use to uncover missing requirements, evaluate architectural options blindly, debate tradeoffs, track decisions and improvement tasks, and run independent 3-stage verification before declaring designs, plans, code deliveries, or critical artifacts complete.
 ---
 
-# Cross-Model Independent Verification (`crossverify`)
+# Multi-Model AI Software Engineering Intelligence & Cross-Model Verification (`crossverify`)
 
-Use the `crossverify` MCP tools to get an independent, evidence-backed `PASS` / `FAIL` / `NEEDS_HOST_EVIDENCE` / `ESCALATE` verdict from a different model family before finalizing high-value work.
+Use the `crossverify` MCP tools to collaborate with independent model families across system understanding, requirements baselines, blind architectural evaluation, technical debate, decision/task tracking, and evidence-backed `PASS` / `FAIL` / `NEEDS_HOST_EVIDENCE` / `ESCALATE` verification before finalizing high-value work.
 
 ## When to Invoke & Small-Batch / Parallel Workflow
-- **Verify in small module-sized batches:** Split large multi-module changes into incremental, focused verification batches instead of accumulating a multi-thousand-line diff. Use feature/WIP branches for frequent local WIP commits — CrossVerify's default gate allows local feature-branch commits freely and enforces verification on `git push` and direct `main`/`master` `commit`/`merge` (set `CROSSVERIFY_HOOK_MODE=strict` to gate every local commit).
+- **Verify in small module-sized batches:** Split large multi-module changes into incremental, focused verification batches instead of accumulating a multi-thousand-line diff. Use feature/WIP branches for frequent local WIP commits under the operator's configured `git_policy.mode`: `crossverify init` sets the fresh-install `protected` default (feature-branch commits, merges, and non-protected pushes run freely while `protected_branches`—default `["main", "master"]`—and `protected_ref_patterns` stay guarded); `legacy` (upgrade default when unset) gates `git push` and direct `main`/`master` commits/merges; `advisory` warns without blocking; `strict` (or `CROSSVERIFY_HOOK_MODE=strict`) gates every local commit across all branches.
 - **Mandatory parallel multi-batch audits (`wait_seconds=0`):** Whenever ≥ 2 independent modules or batches need cross-verification, you **MUST** launch `verify_start(..., wait_seconds=0)` in parallel in the same turn to collect every `audit_id` immediately (keep concurrency ≤ 3–4 to avoid upstream gateway rate limits), then poll `verify_status` across those `audit_id`s together — **NEVER** wait for one independent batch to finish before starting the next.
 - **Architectural option selection (`audit_type: "option_selection"`):** When deciding among 2–3 distinct approaches before writing a full design doc—pass `options: [{id, title, summary}, ...]` (plus optional `artifact_paths`/`artifact_text`). The reviewer inspects the real codebase in strict read-only mode and returns an independent recommendation (`option_evaluation`).
 - **Before coding (`audit_type: "design_or_plan"`):** After drafting a design doc, architecture spec, RFC, or implementation plan—pass `artifact_paths` (or `artifact_text`) so the reviewer verifies codebase assumptions and security/invariant risks before implementation starts.
@@ -47,7 +47,7 @@ Use the `crossverify` MCP tools to get an independent, evidence-backed `PASS` / 
   - **`verdict: "ESCALATE"`:** Stop the loop immediately and present both sides' findings/recommendations, total elapsed time/rounds, and options clearly to the user (for `code_delivery`: fix / narrow scope / human terminal `crossverify approve`; for `design_or_plan`, `option_selection`, or `general_artifact`: direct user decision in chat).
   - **`verdict: "PASS"`:** Proceed to deliver / push / merge (or present side-by-side option recommendations for `option_selection`) with the verification summary and telemetry attached.
 
-## CrossVerify 10X Additive Collaboration Workflow (Strictly Advisory)
+## Multi-Model Collaboration Workflow (Strictly Advisory)
 
 > **Hard Gate Rule:** `verify_baseline`, `verify_findings`, `verify_discuss`, `verify_decide`, and `verify_tasks` are **strictly advisory** engineering collaboration tools. They NEVER mint `PassBinding`, NEVER replace a completed `code_delivery` `PASS`, and NEVER bypass `git commit` / `git push` / `git merge` hooks or human-only `crossverify approve` / `override`.
 

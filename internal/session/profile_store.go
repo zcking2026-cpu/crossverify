@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"crossverify/internal/persistence"
 	"crossverify/internal/types"
@@ -52,36 +51,31 @@ type ProfileDelta struct {
 //
 // Callers MUST NEVER acquire ProfileStore locks while holding per-audit or per-collab locks.
 type ProfileStore struct {
-	dir   string
-	locks *KeyedMutex
-	now   func() time.Time
+	fileStoreCore
+	storeClock
 }
 
 // NewProfileStore creates a ProfileStore rooted at <sessionsDir>/profiles.
 func NewProfileStore(sessionsDir string) *ProfileStore {
-	if strings.TrimSpace(sessionsDir) == "" {
-		sessionsDir = DefaultSessionsDir()
-	}
 	return &ProfileStore{
-		dir:   filepath.Join(sessionsDir, "profiles"),
-		locks: NewKeyedMutex(),
-		now:   func() time.Time { return time.Now().UTC() },
+		fileStoreCore: newSubdirFileStoreCore(sessionsDir, "profiles", "profile", "reviewer profiles"),
+		storeClock:    newStoreClock(),
 	}
-}
-
-func (p *ProfileStore) nowUTC() time.Time {
-	if p != nil && p.now != nil {
-		return p.now().UTC()
-	}
-	return time.Now().UTC()
 }
 
 // ActiveLockCount returns the number of currently active in-process lock entries.
 func (p *ProfileStore) ActiveLockCount() int {
-	if p == nil || p.locks == nil {
+	if p == nil {
 		return 0
 	}
-	return p.locks.Len()
+	return p.fileStoreCore.ActiveLockCount()
+}
+
+func (p *ProfileStore) requireInit() error {
+	if p == nil {
+		return errors.New("profile store is not initialized")
+	}
+	return p.fileStoreCore.requireInit("profile")
 }
 
 // Path returns <sessionsDir>/profiles/reviewers.json.
@@ -146,48 +140,10 @@ func clampUnitFloat(v float64) float64 {
 // Returns os.ErrNotExist cleanly when absent without creating orphan directories or lock files.
 // Fails closed on symlinked directories/files and unsupported profile_schema_version != 1.
 func (p *ProfileStore) Load() (*persistence.ReviewerProfileLedger, error) {
-	if p == nil || p.locks == nil {
-		return nil, errors.New("profile store is not initialized")
-	}
-	target := p.Path()
-
-	// Fast path when profiles directory or ledger file does not exist yet:
-	// avoid creating orphan directories/lock files while still refusing symlinks.
-	if fi, serr := os.Lstat(p.dir); serr != nil {
-		if errors.Is(serr, os.ErrNotExist) {
-			return nil, os.ErrNotExist
-		}
-		return nil, serr
-	} else if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlink profiles directory %s", p.dir)
-	} else if !fi.IsDir() {
-		return nil, fmt.Errorf("profiles path %s is not a directory", p.dir)
-	}
-	if err := lstatNoSymlink(target, "reviewer profiles"); err != nil {
+	if err := p.requireInit(); err != nil {
 		return nil, err
 	}
-
-	unlock := p.locks.Lock(profileLedgerLockKey)
-	defer unlock()
-
-	if err := checkNoSymlinkDir(p.dir, "profiles"); err != nil {
-		return nil, err
-	}
-	if err := lstatNoSymlink(target, "reviewer profiles"); err != nil {
-		return nil, err
-	}
-
-	fl, err := acquireFileLockReadOnly(p.lockPath())
-	if err != nil {
-		return nil, err
-	}
-	if fl != nil {
-		defer func() {
-			_ = fl.Unlock()
-		}()
-	}
-
-	raw, err := readFileNoSymlink(target, "reviewer profiles")
+	raw, err := p.readFileLocked(profileLedgerLockKey, p.Path(), p.lockPath(), "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -199,8 +155,8 @@ func (p *ProfileStore) Load() (*persistence.ReviewerProfileLedger, error) {
 // (AvgDurationMs, ConfirmedRate, FalsePositiveRate, WilsonLowerBound, ColdStartExploration),
 // and publishes the updated ledger atomically.
 func (p *ProfileStore) RecordOutcome(delta ProfileDelta) (types.ReviewerPerformanceProfile, error) {
-	if p == nil || p.locks == nil {
-		return types.ReviewerPerformanceProfile{}, errors.New("profile store is not initialized")
+	if err := p.requireInit(); err != nil {
+		return types.ReviewerPerformanceProfile{}, err
 	}
 	alias := strings.TrimSpace(delta.ModelAlias)
 	if alias == "" {
@@ -211,119 +167,98 @@ func (p *ProfileStore) RecordOutcome(delta ProfileDelta) (types.ReviewerPerforma
 	}
 
 	target := p.Path()
-
-	unlock := p.locks.Lock(profileLedgerLockKey)
-	defer unlock()
-
-	if err := checkNoSymlinkDir(p.dir, "profiles"); err != nil {
-		return types.ReviewerPerformanceProfile{}, err
-	}
-	if err := lstatNoSymlink(target, "reviewer profiles"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return types.ReviewerPerformanceProfile{}, err
-	}
-	if err := os.MkdirAll(p.dir, 0o700); err != nil {
-		return types.ReviewerPerformanceProfile{}, fmt.Errorf("create profiles dir %s: %w", p.dir, err)
-	}
-	if err := checkNoSymlinkDir(p.dir, "profiles"); err != nil {
-		return types.ReviewerPerformanceProfile{}, err
-	}
-
-	fl, err := acquireFileLock(p.lockPath())
-	if err != nil {
-		return types.ReviewerPerformanceProfile{}, err
-	}
-	defer func() {
-		_ = fl.Unlock()
-	}()
-
-	var ledger *persistence.ReviewerProfileLedger
-	raw, err := readFileNoSymlink(target, "reviewer profiles")
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return types.ReviewerPerformanceProfile{}, err
-		}
-		ledger = &persistence.ReviewerProfileLedger{
-			ProfileSchemaVersion: persistence.CurrentProfileSchemaVersion,
-			Profiles:             map[string]types.ReviewerPerformanceProfile{},
-		}
-	} else {
-		ledger, err = decodeReviewerProfileLedger(raw)
+	var saved types.ReviewerPerformanceProfile
+	err := p.withWriteLock(profileLedgerLockKey, target, p.lockPath(), writeLockOpts{}, func() error {
+		var ledger *persistence.ReviewerProfileLedger
+		raw, err := readFileNoSymlink(target, "reviewer profiles")
 		if err != nil {
-			return types.ReviewerPerformanceProfile{}, err
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			ledger = &persistence.ReviewerProfileLedger{
+				ProfileSchemaVersion: persistence.CurrentProfileSchemaVersion,
+				Profiles:             map[string]types.ReviewerPerformanceProfile{},
+			}
+		} else {
+			ledger, err = decodeReviewerProfileLedger(raw)
+			if err != nil {
+				return err
+			}
 		}
-	}
 
-	prof := ledger.Profiles[alias]
-	prof.ModelAlias = alias
-	if delta.ReviewsDelta > 0 {
-		if v := strings.TrimSpace(delta.Provider); v != "" {
-			prof.Provider = v
-		}
-		if v := strings.TrimSpace(delta.CanonicalModelID); v != "" {
-			prof.CanonicalModelID = v
-		}
-		if v := strings.TrimSpace(delta.Family); v != "" {
-			prof.Family = v
-		}
-	} else {
-		if prof.Provider == "" {
+		prof := ledger.Profiles[alias]
+		prof.ModelAlias = alias
+		if delta.ReviewsDelta > 0 {
 			if v := strings.TrimSpace(delta.Provider); v != "" {
 				prof.Provider = v
 			}
-		}
-		if prof.CanonicalModelID == "" {
 			if v := strings.TrimSpace(delta.CanonicalModelID); v != "" {
 				prof.CanonicalModelID = v
 			}
-		}
-		if prof.Family == "" {
 			if v := strings.TrimSpace(delta.Family); v != "" {
 				prof.Family = v
 			}
+		} else {
+			if prof.Provider == "" {
+				if v := strings.TrimSpace(delta.Provider); v != "" {
+					prof.Provider = v
+				}
+			}
+			if prof.CanonicalModelID == "" {
+				if v := strings.TrimSpace(delta.CanonicalModelID); v != "" {
+					prof.CanonicalModelID = v
+				}
+			}
+			if prof.Family == "" {
+				if v := strings.TrimSpace(delta.Family); v != "" {
+					prof.Family = v
+				}
+			}
 		}
-	}
 
-	prof.TotalReviews = clampNonNegInt(prof.TotalReviews + delta.ReviewsDelta)
-	prof.TotalFindings = clampNonNegInt(prof.TotalFindings + delta.FindingsDelta)
-	prof.ConfirmedFindings = clampNonNegInt(prof.ConfirmedFindings + delta.ConfirmedDelta)
-	prof.FalsePositives = clampNonNegInt(prof.FalsePositives + delta.FalsePositivesDelta)
-	prof.UniqueFunctionalGaps = clampNonNegInt(prof.UniqueFunctionalGaps + delta.UniqueGapsDelta)
-	prof.ValidRebuttals = clampNonNegInt(prof.ValidRebuttals + delta.ValidRebuttalsDelta)
-	prof.TotalCostUSD = clampNonNegFloat(prof.TotalCostUSD + delta.CostUSDDelta)
-	prof.TotalDurationMs = clampNonNegInt64(prof.TotalDurationMs + delta.DurationMsDelta)
+		prof.TotalReviews = clampNonNegInt(prof.TotalReviews + delta.ReviewsDelta)
+		prof.TotalFindings = clampNonNegInt(prof.TotalFindings + delta.FindingsDelta)
+		prof.ConfirmedFindings = clampNonNegInt(prof.ConfirmedFindings + delta.ConfirmedDelta)
+		prof.FalsePositives = clampNonNegInt(prof.FalsePositives + delta.FalsePositivesDelta)
+		prof.UniqueFunctionalGaps = clampNonNegInt(prof.UniqueFunctionalGaps + delta.UniqueGapsDelta)
+		prof.ValidRebuttals = clampNonNegInt(prof.ValidRebuttals + delta.ValidRebuttalsDelta)
+		prof.TotalCostUSD = clampNonNegFloat(prof.TotalCostUSD + delta.CostUSDDelta)
+		prof.TotalDurationMs = clampNonNegInt64(prof.TotalDurationMs + delta.DurationMsDelta)
 
-	if prof.TotalReviews > 0 {
-		prof.AvgDurationMs = prof.TotalDurationMs / int64(prof.TotalReviews)
-	} else {
-		prof.AvgDurationMs = 0
-	}
+		if prof.TotalReviews > 0 {
+			prof.AvgDurationMs = prof.TotalDurationMs / int64(prof.TotalReviews)
+		} else {
+			prof.AvgDurationMs = 0
+		}
 
-	validated := prof.ConfirmedFindings + prof.FalsePositives
-	if validated > 0 {
-		prof.ConfirmedRate = float64(prof.ConfirmedFindings) / float64(validated)
-		prof.FalsePositiveRate = float64(prof.FalsePositives) / float64(validated)
-		prof.WilsonLowerBound = types.WilsonScoreLowerBound(prof.ConfirmedFindings, validated, wilsonConfidenceZ95)
-	} else {
-		prof.ConfirmedRate = 0
-		prof.FalsePositiveRate = 0
-		prof.WilsonLowerBound = 0
-	}
-	prof.ColdStartExploration = prof.TotalReviews < ColdStartMinReviews
+		validated := prof.ConfirmedFindings + prof.FalsePositives
+		if validated > 0 {
+			prof.ConfirmedRate = float64(prof.ConfirmedFindings) / float64(validated)
+			prof.FalsePositiveRate = float64(prof.FalsePositives) / float64(validated)
+			prof.WilsonLowerBound = types.WilsonScoreLowerBound(prof.ConfirmedFindings, validated, wilsonConfidenceZ95)
+		} else {
+			prof.ConfirmedRate = 0
+			prof.FalsePositiveRate = 0
+			prof.WilsonLowerBound = 0
+		}
+		prof.ColdStartExploration = prof.TotalReviews < ColdStartMinReviews
 
-	now := p.nowUTC()
-	prof.UpdatedAt = now
-	ledger.ProfileSchemaVersion = persistence.CurrentProfileSchemaVersion
-	ledger.Profiles[alias] = prof
-	ledger.UpdatedAt = now
+		now := p.nowUTC()
+		prof.UpdatedAt = now
+		ledger.ProfileSchemaVersion = persistence.CurrentProfileSchemaVersion
+		ledger.Profiles[alias] = prof
+		ledger.UpdatedAt = now
 
-	data, err := json.MarshalIndent(ledger, "", "  ")
+		if err := writeAtomicJSON(target, ledger, "reviewer profile ledger"); err != nil {
+			return err
+		}
+		saved = prof
+		return nil
+	})
 	if err != nil {
-		return types.ReviewerPerformanceProfile{}, fmt.Errorf("marshal reviewer profile ledger: %w", err)
-	}
-	if err := writeAtomicFile(target, data); err != nil {
 		return types.ReviewerPerformanceProfile{}, err
 	}
-	return prof, nil
+	return saved, nil
 }
 
 // ListProfiles returns all persisted ReviewerPerformanceProfile records sorted

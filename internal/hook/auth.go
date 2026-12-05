@@ -41,6 +41,8 @@ type DeliveryRequest struct {
 	ConfigEnvUnset      map[string]bool
 	ConfigEnvIgnoreProc bool
 	ConfigEnvErr        string
+	PassTTL             time.Duration
+	HumanApprovalTTL    time.Duration
 	Now                 time.Time
 }
 
@@ -169,10 +171,7 @@ func (a *Authorizer) authorizeDeliveryCore(req DeliveryRequest, preResolved *Res
 
 	var resolved ResolvedGitTarget
 	if preResolved != nil {
-		resolved = *preResolved
-		resolved.ConfigCSteps = append([]string(nil), preResolved.ConfigCSteps...)
-		resolved.TargetRefs = append([]string(nil), preResolved.TargetRefs...)
-		resolved.TargetRefSpecs = append([]TargetRefSpec(nil), preResolved.TargetRefSpecs...)
+		resolved = cloneResolvedGitTarget(*preResolved)
 	} else {
 		resolved = resolveRepoContext(GitTargetOptions{
 			WorkDir:             req.WorkDir,
@@ -256,6 +255,7 @@ func (a *Authorizer) authorizeDeliveryCore(req DeliveryRequest, preResolved *Res
 			if req.TargetBranchState == BranchStateShellKnown && strings.HasPrefix(req.TargetBranch, "refs/heads/") {
 				resolved.Branch = strings.TrimPrefix(req.TargetBranch, "refs/heads/")
 				resolved.BranchKnown = true
+				resolved.BranchState = BranchStateNamed
 			}
 			resolveMergeTargetsWithConfig(&resolved, targetRefs, configQueryOptions{
 				Overrides:     req.ConfigOverrides,
@@ -324,14 +324,21 @@ func (a *Authorizer) authorizeDeliveryCore(req DeliveryRequest, preResolved *Res
 		}
 	}
 
-	maxAge := maxAgeDuration()
+	passMaxAge := req.PassTTL
+	if passMaxAge <= 0 {
+		passMaxAge = maxAgeDuration()
+	}
+	humanMaxAge := req.HumanApprovalTTL
+	if humanMaxAge <= 0 {
+		humanMaxAge = maxAgeDuration()
+	}
 	var candidates []authCandidate
 	sawGitUnavailable := false
 	gitUnavailAuditID := ""
 	var gitUnavailAt time.Time
 
-	recordGitUnavail := func(auditID string, ts time.Time) {
-		if ts.IsZero() || now.Sub(ts) > maxAge {
+	recordGitUnavail := func(auditID string, ts time.Time, ttl time.Duration) {
+		if ts.IsZero() || now.Sub(ts) > ttl {
 			return
 		}
 		if !sawGitUnavailable || ts.After(gitUnavailAt) {
@@ -364,8 +371,8 @@ func (a *Authorizer) authorizeDeliveryCore(req DeliveryRequest, preResolved *Res
 				if cand.PassBinding != nil && !cand.PassBinding.BoundAt.IsZero() {
 					ts = cand.PassBinding.BoundAt
 				}
-				recordGitUnavail(cand.AuditID, ts)
-			} else if isBindingEligible(cand.MigratedFromLegacy, cand.PassBinding, now, maxAge) {
+				recordGitUnavail(cand.AuditID, ts, passMaxAge)
+			} else if isBindingEligible(cand.MigratedFromLegacy, cand.PassBinding, now, passMaxAge) {
 				candidates = append(candidates, authCandidate{
 					auditID:      cand.AuditID,
 					binding:      cand.PassBinding,
@@ -381,8 +388,8 @@ func (a *Authorizer) authorizeDeliveryCore(req DeliveryRequest, preResolved *Res
 			cand.HumanApproval.Binding != nil {
 			hb := cand.HumanApproval.Binding
 			if hb.GitUnavailable {
-				recordGitUnavail(cand.AuditID, hb.BoundAt)
-			} else if isBindingEligible(cand.MigratedFromLegacy, hb, now, maxAge) {
+				recordGitUnavail(cand.AuditID, hb.BoundAt, humanMaxAge)
+			} else if isBindingEligible(cand.MigratedFromLegacy, hb, now, humanMaxAge) {
 				candidates = append(candidates, authCandidate{
 					auditID:      cand.AuditID,
 					binding:      hb,
@@ -414,10 +421,16 @@ func (a *Authorizer) authorizeDeliveryCore(req DeliveryRequest, preResolved *Res
 				Reason:  fmt.Sprintf("CrossVerify %s gate: PASS audit (%s) completed with unavailable Git context and cannot authorize git %s. Re-run crossverify (verify_start) in a valid Git workspace, or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", req.Action, gitUnavailAuditID, req.Action),
 			}
 		}
+		var reason string
+		if passMaxAge == humanMaxAge {
+			reason = fmt.Sprintf("CrossVerify gate: no recent valid v2 PASS audit or human terminal approval (within %dm) found for %s (git-dir=%s). Run crossverify (verify_start), or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", int(passMaxAge.Minutes()), normRepo, normSelectedGitDir)
+		} else {
+			reason = fmt.Sprintf("CrossVerify gate: no recent valid v2 PASS audit (within %dm) or human terminal approval (within %dm) found for %s (git-dir=%s). Run crossverify (verify_start), or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", int(passMaxAge.Minutes()), int(humanMaxAge.Minutes()), normRepo, normSelectedGitDir)
+		}
 		return AuthDecision{
 			Allowed: false,
 			Code:    DenialNoValidPass,
-			Reason:  fmt.Sprintf("CrossVerify gate: no recent valid v2 PASS audit or human terminal approval (within %dm) found for %s (git-dir=%s). Run crossverify (verify_start), or obtain a human terminal sign-off via `crossverify approve` / `crossverify override`.", int(maxAge.Minutes()), normRepo, normSelectedGitDir),
+			Reason:  reason,
 		}
 	}
 

@@ -2070,7 +2070,7 @@ func TestCollabStoreReserveBudgetCeilingActivatedGuardAndCheckClone(t *testing.T
 			ExpectedOutput:   "FAIL: TestBug",
 		},
 	}
-	clonedEnr := cloneFindingEnrichment(origEnr)
+	clonedEnr := types.CloneFindingEnrichment(origEnr)
 	*clonedEnr.VerificationCheck.ExpectedExitCode = 0
 	clonedEnr.VerificationCheck.ExpectedOutput = "mutated"
 	if *origEnr.VerificationCheck.ExpectedExitCode != 1 || origEnr.VerificationCheck.ExpectedOutput != "FAIL: TestBug" {
@@ -2086,7 +2086,7 @@ func TestCollabStoreReserveBudgetCeilingActivatedGuardAndCheckClone(t *testing.T
 			ExpectedExitCode: &itemExit,
 		},
 	}
-	clonedItem := cloneBaselineRequirementItem(origItem)
+	clonedItem := types.CloneBaselineRequirementItem(origItem)
 	*clonedItem.VerificationCheck.ExpectedExitCode = 2
 	if *origItem.VerificationCheck.ExpectedExitCode != 1 {
 		t.Fatalf("cloneBaselineRequirementItem aliased VerificationCheck: %+v", origItem.VerificationCheck)

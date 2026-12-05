@@ -74,6 +74,10 @@ const (
 	DenialOverrideActionMismatch DenialCode = "OVERRIDE_ACTION_MISMATCH"
 	DenialOverrideRepoMismatch   DenialCode = "OVERRIDE_REPO_MISMATCH"
 	DenialOverrideSnapshotStale  DenialCode = "OVERRIDE_SNAPSHOT_STALE"
+
+	// Policy configuration denial codes
+	DenialConfigConflict DenialCode = "CONFIG_CONFLICT"
+	DenialConfigInvalid  DenialCode = "CONFIG_INVALID"
 )
 
 type ParseResult struct {
@@ -103,17 +107,19 @@ type pushRefSpec struct {
 }
 
 type pushTargetSpec struct {
-	remote     string
-	sourceRefs []string
-	refSpecs   []pushRefSpec
-	hasAll     bool
-	hasTags    bool
-	hasMirror  bool
-	hasDelete  bool
-	followTags int // 0 = unset, 1 = --follow-tags, -1 = --no-follow-tags
-	deleteOnly bool
-	implicit   bool
-	invalidErr string
+	remote          string
+	sourceRefs      []string
+	refSpecs        []pushRefSpec
+	deletedRefSpecs []string
+	hasAll          bool
+	hasTags         bool
+	hasMirror       bool
+	hasDelete       bool
+	hasForce        bool
+	followTags      int // 0 = unset, 1 = --follow-tags, -1 = --no-follow-tags
+	deleteOnly      bool
+	implicit        bool
+	invalidErr      string
 }
 
 type commitTarget struct {
@@ -324,6 +330,7 @@ type parseChainState struct {
 
 	dialect    ShellDialect
 	autoCompat bool
+	inPSBlock  bool
 	depth      int
 	substDepth int
 

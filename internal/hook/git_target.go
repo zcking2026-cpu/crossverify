@@ -20,6 +20,9 @@ func cloneResolvedGitTarget(src ResolvedGitTarget) ResolvedGitTarget {
 	if src.TargetRefSpecs != nil {
 		cp.TargetRefSpecs = append([]TargetRefSpec(nil), src.TargetRefSpecs...)
 	}
+	if src.DeletedRefSpecs != nil {
+		cp.DeletedRefSpecs = append([]TargetRefSpec(nil), src.DeletedRefSpecs...)
+	}
 	return cp
 }
 
@@ -44,13 +47,16 @@ func resolveGitTargetWithContext(base ResolvedGitTarget, opts GitTargetOptions, 
 	if branchHintDetached {
 		res.Branch = ""
 		res.BranchKnown = false
+		res.BranchState = BranchStateUnknownOrAmbiguous
 	} else if branchHint != "" {
 		if branchHintCreated || isProtectedTrunkBranch(branchHint) || gitLocalBranchExists(res.RepoRoot, res.GitOpts, branchHint) {
 			res.Branch = branchHint
 			res.BranchKnown = true
+			res.BranchState = BranchStateNamed
 		} else {
 			res.Branch = ""
 			res.BranchKnown = false
+			res.BranchState = BranchStateUnknownOrAmbiguous
 		}
 	}
 

@@ -95,6 +95,8 @@ type RawConfig struct {
 	Magpie     MagpieConfig              `yaml:"magpie"`
 	Providers  map[string]ProviderConfig `yaml:"providers,omitempty"`
 	Defaults   DefaultsConfig            `yaml:"defaults"`
+	GitPolicy  GitPolicyConfig           `yaml:"git_policy,omitempty"`
+	Autonomy   AutonomyConfig            `yaml:"autonomy,omitempty"`
 	PromptsDir string                    `yaml:"prompts_dir,omitempty"`
 	Models     []types.ModelConfig       `yaml:"models"`
 	Projects   map[string]ProjectConfig  `yaml:"projects,omitempty"`
@@ -105,6 +107,8 @@ type Config struct {
 	Magpie     MagpieConfig              `yaml:"magpie"`
 	Providers  map[string]ProviderConfig `yaml:"providers,omitempty"`
 	Defaults   DefaultsConfig            `yaml:"defaults"`
+	GitPolicy  GitPolicyConfig           `yaml:"git_policy,omitempty"`
+	Autonomy   AutonomyConfig            `yaml:"autonomy,omitempty"`
 	PromptsDir string                    `yaml:"prompts_dir,omitempty"`
 	Models     []types.ModelConfig       `yaml:"models"`
 	Projects   map[string]ProjectConfig  `yaml:"projects,omitempty"`
@@ -159,6 +163,7 @@ func DefaultConfig() *Config {
 			ReverifyScope:           types.ScopeFailingOnly,
 			AllowSameFamily:         false,
 		},
+		Autonomy: DefaultAutonomyConfig(),
 		Models:   []types.ModelConfig{},
 		Projects: map[string]ProjectConfig{},
 	}
@@ -326,6 +331,21 @@ func applyDefaults(cfg *Config) []string {
 		}
 		cfg.Models[i].Family = normalizeFamily(cfg.Models[i].Family)
 	}
+	cfg.GitPolicy.Mode = strings.ToLower(strings.TrimSpace(cfg.GitPolicy.Mode))
+	for i := range cfg.GitPolicy.ProtectedBranches {
+		cfg.GitPolicy.ProtectedBranches[i] = strings.TrimSpace(cfg.GitPolicy.ProtectedBranches[i])
+	}
+	for i := range cfg.GitPolicy.ProtectedRefPatterns {
+		cfg.GitPolicy.ProtectedRefPatterns[i] = strings.TrimSpace(cfg.GitPolicy.ProtectedRefPatterns[i])
+	}
+	cfg.Autonomy.Mode = strings.ToLower(strings.TrimSpace(cfg.Autonomy.Mode))
+	if cfg.Autonomy.Mode == "" {
+		cfg.Autonomy.Mode = AutonomyModeCollaborative
+	}
+	if len(cfg.Autonomy.RequireConfirmationFor) == 0 {
+		cfg.Autonomy.RequireConfirmationFor = DefaultAutonomyConfig().RequireConfirmationFor
+	}
+
 	if cfg.Projects == nil {
 		cfg.Projects = map[string]ProjectConfig{}
 	}
@@ -356,6 +376,8 @@ func (raw *RawConfig) Resolve() (*Config, []string, error) {
 		Magpie:     cloned.Magpie,
 		Providers:  cloned.Providers,
 		Defaults:   cloned.Defaults,
+		GitPolicy:  cloned.GitPolicy,
+		Autonomy:   cloned.Autonomy,
 		PromptsDir: cloned.PromptsDir,
 		Models:     cloned.Models,
 		Projects:   cloned.Projects,
@@ -420,6 +442,12 @@ func validateDefaults(cfg *Config) error {
 	}
 	if d.ReverifyReasoningEffort, err = ValidateReasoningEffort(d.ReverifyReasoningEffort); err != nil {
 		return fmt.Errorf("defaults.reverify_reasoning_effort: %w", err)
+	}
+	if err := ValidateGitPolicy(&cfg.GitPolicy); err != nil {
+		return err
+	}
+	if err := ValidateAutonomy(&cfg.Autonomy); err != nil {
+		return err
 	}
 	for name, p := range cfg.Providers {
 		pType := strings.TrimSpace(p.Type)

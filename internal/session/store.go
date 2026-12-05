@@ -1,7 +1,6 @@
 package session
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,8 +19,7 @@ import (
 var validAuditID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 type Store struct {
-	dir   string
-	locks *KeyedMutex
+	fileStoreCore
 }
 
 type cancelMarkerOp uint8
@@ -55,17 +53,23 @@ func NewStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("create sessions dir %s: %w", dir, err)
 	}
 	return &Store{
-		dir:   dir,
-		locks: NewKeyedMutex(),
+		fileStoreCore: newFileStoreCore(dir, "session", "", "session"),
 	}, nil
 }
 
 // ActiveLockCount returns the number of currently active in-process lock entries.
 func (s *Store) ActiveLockCount() int {
-	if s == nil || s.locks == nil {
+	if s == nil {
 		return 0
 	}
-	return s.locks.Len()
+	return s.fileStoreCore.ActiveLockCount()
+}
+
+func (s *Store) requireInit() error {
+	if s == nil {
+		return errors.New("session store is not initialized")
+	}
+	return s.fileStoreCore.requireInit("session")
 }
 
 func validateID(auditID string) error {
@@ -95,44 +99,16 @@ func (s *Store) cancelPath(auditID string) string {
 	return filepath.Join(s.dir, auditID+".cancel")
 }
 
-func lstatNoSymlink(targetPath, label string) error {
-	fi, err := os.Lstat(targetPath)
-	if err != nil {
-		return err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink %s file %s", label, targetPath)
-	}
-	return nil
-}
-
 func (s *Store) withReadLock(lockKey, targetPath, lockPath, label string, fn func() error) error {
-	if s == nil || s.locks == nil {
-		return errors.New("session store is not initialized")
-	}
-	unlock := s.locks.Lock(lockKey)
-	defer unlock()
-
-	if err := lstatNoSymlink(targetPath, label); err != nil {
+	if err := s.requireInit(); err != nil {
 		return err
 	}
-
-	fl, err := acquireFileLockReadOnly(lockPath)
-	if err != nil {
-		return err
-	}
-	if fl != nil {
-		defer func() {
-			_ = fl.Unlock()
-		}()
-	}
-
-	return fn()
+	return s.fileStoreCore.withReadLock(lockKey, targetPath, lockPath, label, false, fn)
 }
 
 func (s *Store) withAuditReadLock(auditID string, fn func() error) error {
-	if s == nil || s.locks == nil {
-		return errors.New("session store is not initialized")
+	if err := s.requireInit(); err != nil {
+		return err
 	}
 	if err := validateID(auditID); err != nil {
 		return err
@@ -140,52 +116,16 @@ func (s *Store) withAuditReadLock(auditID string, fn func() error) error {
 	return s.withReadLock(auditID, s.sessionPath(auditID), s.lockPath(auditID), "session", fn)
 }
 
-func (s *Store) withAuditTargetLock(auditID, targetPath, label string, requireExisting, ignoreMissing bool, fn func() error) error {
-	if s == nil || s.locks == nil {
-		return errors.New("session store is not initialized")
+func (s *Store) withAuditLock(auditID string, requireExisting bool, fn func() error) error {
+	if err := s.requireInit(); err != nil {
+		return err
 	}
 	if err := validateID(auditID); err != nil {
 		return err
 	}
-	unlock := s.locks.Lock(auditID)
-	defer unlock()
-
-	if requireExisting {
-		if err := lstatNoSymlink(targetPath, label); err != nil {
-			if ignoreMissing && errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-	}
-
-	fl, err := acquireFileLock(s.lockPath(auditID))
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = fl.Unlock()
-	}()
-
-	return fn()
-}
-
-func (s *Store) withAuditLock(auditID string, requireExisting bool, fn func() error) error {
-	if s == nil || s.locks == nil {
-		return errors.New("session store is not initialized")
-	}
-	return s.withAuditTargetLock(auditID, s.sessionPath(auditID), "session", requireExisting, false, fn)
-}
-
-func cryptoRandHex(n int) (string, error) {
-	if n <= 0 {
-		return "", fmt.Errorf("invalid random byte length %d", n)
-	}
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("crypto/rand read: %w", err)
-	}
-	return hex.EncodeToString(b), nil
+	return s.fileStoreCore.withWriteLock(auditID, s.sessionPath(auditID), s.lockPath(auditID), writeLockOpts{
+		requireExisting: requireExisting,
+	}, fn)
 }
 
 func NewAuditID() (string, error) {
@@ -202,59 +142,6 @@ func NewAttemptID() (string, error) {
 		return "", fmt.Errorf("generate attempt_id: %w", err)
 	}
 	return "att_" + hexPart, nil
-}
-
-func writeAtomicFile(target string, data []byte) error {
-	return writeAtomicFileWithPublish(target, data, atomicReplaceFile)
-}
-
-func writeAtomicFileNoReplace(target string, data []byte) error {
-	return writeAtomicFileWithPublish(target, data, atomicCreateFileNoReplace)
-}
-
-func writeAtomicFileWithPublish(target string, data []byte, publish func(src, dst string) error) error {
-	const maxAttempts = 8
-	var tmp string
-	var f *os.File
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		suffix, err := cryptoRandHex(8)
-		if err != nil {
-			return fmt.Errorf("generate temp suffix: %w", err)
-		}
-		cand := target + ".tmp." + suffix
-		opened, err := os.OpenFile(cand, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-		if err != nil {
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			return fmt.Errorf("create temp file: %w", err)
-		}
-		tmp = cand
-		f = opened
-		break
-	}
-	if f == nil {
-		return fmt.Errorf("create temp file: exhausted %d collision retries", maxAttempts)
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("sync temp file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := publish(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("replace file: %w", err)
-	}
-	return nil
 }
 
 func marshalSession(sess *persistence.Session) ([]byte, error) {
@@ -335,50 +222,14 @@ func (s *Store) Save(sess *persistence.Session) error {
 // If the session file already exists (or is a symlink), SaveNew fails with a wrapped
 // os.ErrExist without overwriting the existing file.
 func (s *Store) SaveNew(sess *persistence.Session) error {
-	if s == nil || s.locks == nil {
-		return errors.New("session store is not initialized")
+	if err := s.requireInit(); err != nil {
+		return err
 	}
 	data, err := marshalSession(sess)
 	if err != nil {
 		return err
 	}
-	target := s.sessionPath(sess.AuditID)
-	unlock := s.locks.Lock(sess.AuditID)
-	defer unlock()
-
-	if fi, err := os.Lstat(target); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: refusing symlink session file %s", os.ErrExist, target)
-		}
-		return fmt.Errorf("%w: session %s already exists", os.ErrExist, sess.AuditID)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat session %s: %w", sess.AuditID, err)
-	}
-
-	fl, err := acquireFileLock(s.lockPath(sess.AuditID))
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = fl.Unlock()
-	}()
-
-	if fi, err := os.Lstat(target); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: refusing symlink session file %s", os.ErrExist, target)
-		}
-		return fmt.Errorf("%w: session %s already exists", os.ErrExist, sess.AuditID)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat session %s: %w", sess.AuditID, err)
-	}
-
-	if err := writeAtomicFileNoReplace(target, data); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("session %s already exists: %w", sess.AuditID, err)
-		}
-		return err
-	}
-	return nil
+	return s.writeNewAtomic(sess.AuditID, s.sessionPath(sess.AuditID), s.lockPath(sess.AuditID), data)
 }
 
 // SessionExists reports whether a non-symlink regular session file exists for auditID.

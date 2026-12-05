@@ -51,54 +51,31 @@ var (
 
 // CollabStore manages durable per-audit sidecar state under <sessionsDir>/collab/.
 type CollabStore struct {
-	dir        string
-	locks      *KeyedMutex
-	now        func() time.Time
-	pidAlive   func(int) bool
-	currentPID func() int
+	fileStoreCore
+	pidLeaseClock
 }
 
 // NewCollabStore creates a CollabStore rooted at <sessionsDir>/collab.
 func NewCollabStore(sessionsDir string) *CollabStore {
-	if strings.TrimSpace(sessionsDir) == "" {
-		sessionsDir = DefaultSessionsDir()
-	}
 	return &CollabStore{
-		dir:        filepath.Join(sessionsDir, "collab"),
-		locks:      NewKeyedMutex(),
-		now:        func() time.Time { return time.Now().UTC() },
-		pidAlive:   isProcessAlive,
-		currentPID: os.Getpid,
+		fileStoreCore: newSubdirFileStoreCore(sessionsDir, "collab", "collab", "collab"),
+		pidLeaseClock: newPIDLeaseClock(),
 	}
-}
-
-func (c *CollabStore) nowUTC() time.Time {
-	if c != nil && c.now != nil {
-		return c.now().UTC()
-	}
-	return time.Now().UTC()
-}
-
-func (c *CollabStore) isAlive(pid int) bool {
-	if c != nil && c.pidAlive != nil {
-		return c.pidAlive(pid)
-	}
-	return isProcessAlive(pid)
-}
-
-func (c *CollabStore) getPID() int {
-	if c != nil && c.currentPID != nil {
-		return c.currentPID()
-	}
-	return os.Getpid()
 }
 
 // ActiveLockCount returns the number of currently active in-process lock entries.
 func (c *CollabStore) ActiveLockCount() int {
-	if c == nil || c.locks == nil {
+	if c == nil {
 		return 0
 	}
-	return c.locks.Len()
+	return c.fileStoreCore.ActiveLockCount()
+}
+
+func (c *CollabStore) requireInit() error {
+	if c == nil {
+		return errors.New("collab store is not initialized")
+	}
+	return c.fileStoreCore.requireInit("collab")
 }
 
 // Path validates auditID against path traversal and returns <sessionsDir>/collab/<auditID>.json.
@@ -114,23 +91,6 @@ func (c *CollabStore) Path(auditID string) (string, error) {
 
 func (c *CollabStore) lockPath(auditID string) string {
 	return filepath.Join(c.dir, auditID+".lock")
-}
-
-func checkNoSymlinkDir(dirPath, label string) error {
-	fi, err := os.Lstat(dirPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink %s directory %s", label, dirPath)
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s path %s is not a directory", label, dirPath)
-	}
-	return nil
 }
 
 func decodeCollabState(raw []byte, auditID string) (*persistence.CollabState, error) {
@@ -150,156 +110,12 @@ func decodeCollabState(raw []byte, auditID string) (*persistence.CollabState, er
 	return &st, nil
 }
 
-func cloneCostLedgerSnapshot(src types.CostLedgerSnapshot) types.CostLedgerSnapshot {
-	dst := src
-	if src.Entries != nil {
-		dst.Entries = make([]types.CostEntry, len(src.Entries))
-		copy(dst.Entries, src.Entries)
-	}
-	return dst
-}
-
-func cloneFindingValidationCheck(src *types.FindingValidationCheck) *types.FindingValidationCheck {
-	if src == nil {
-		return nil
-	}
-	dst := *src
-	if src.ExpectedExitCode != nil {
-		code := *src.ExpectedExitCode
-		dst.ExpectedExitCode = &code
-	}
-	return &dst
-}
-
-func cloneFindingEnrichment(src types.FindingEnrichment) types.FindingEnrichment {
-	dst := src
-	dst.EvidenceRefs = cloneStringSlice(src.EvidenceRefs)
-	dst.AffectedFiles = cloneStringSlice(src.AffectedFiles)
-	dst.ReproductionSteps = cloneStringSlice(src.ReproductionSteps)
-	dst.VerificationCheck = cloneFindingValidationCheck(src.VerificationCheck)
-	return dst
-}
-
-func cloneEvidenceReference(src types.EvidenceReference) types.EvidenceReference {
-	dst := src
-	dst.FindingIDs = cloneStringSlice(src.FindingIDs)
-	dst.Command = cloneStringSlice(src.Command)
-	if src.ExitCode != nil {
-		code := *src.ExitCode
-		dst.ExitCode = &code
-	}
-	return dst
-}
-
-func cloneDiscussionMessage(src types.DiscussionMessage) types.DiscussionMessage {
-	dst := src
-	dst.EvidenceRefs = cloneStringSlice(src.EvidenceRefs)
-	dst.ProposalIDs = cloneStringSlice(src.ProposalIDs)
-	return dst
-}
-
-func cloneThreadSummary(src *types.ThreadSummary) *types.ThreadSummary {
-	if src == nil {
-		return nil
-	}
-	dst := *src
-	dst.CompetingProposals = cloneStringSlice(src.CompetingProposals)
-	dst.KeyCounterarguments = cloneStringSlice(src.KeyCounterarguments)
-	dst.VerifiedEvidenceRefs = cloneStringSlice(src.VerifiedEvidenceRefs)
-	dst.UnresolvedQuestions = cloneStringSlice(src.UnresolvedQuestions)
-	return &dst
-}
-
-func cloneDiscussionThread(src types.DiscussionThread) types.DiscussionThread {
-	dst := src
-	dst.FindingIDs = cloneStringSlice(src.FindingIDs)
-	dst.Participants = cloneStringSlice(src.Participants)
-	if src.Messages != nil {
-		dst.Messages = make([]types.DiscussionMessage, len(src.Messages))
-		for i, msg := range src.Messages {
-			dst.Messages[i] = cloneDiscussionMessage(msg)
-		}
-	}
-	dst.Summary = cloneThreadSummary(src.Summary)
-	return dst
-}
-
-func cloneTechnicalProposal(src types.TechnicalProposal) types.TechnicalProposal {
-	dst := src
-	dst.AffectedFiles = cloneStringSlice(src.AffectedFiles)
-	dst.EvidenceRefs = cloneStringSlice(src.EvidenceRefs)
-	return dst
-}
-
-func cloneBaselineRequirementItem(src types.BaselineRequirementItem) types.BaselineRequirementItem {
-	dst := src
-	dst.AcceptanceCriteria = cloneStringSlice(src.AcceptanceCriteria)
-	dst.VerificationCheck = cloneFindingValidationCheck(src.VerificationCheck)
-	return dst
-}
-
-func cloneAnalysisBaseline(src types.AnalysisBaseline) types.AnalysisBaseline {
-	dst := src
-	if src.Items != nil {
-		dst.Items = make([]types.BaselineRequirementItem, len(src.Items))
-		for i, item := range src.Items {
-			dst.Items[i] = cloneBaselineRequirementItem(item)
-		}
-	}
-	dst.BusinessRules = cloneStringSlice(src.BusinessRules)
-	dst.UserJourneys = cloneStringSlice(src.UserJourneys)
-	dst.EdgeCases = cloneStringSlice(src.EdgeCases)
-	dst.FailureScenarios = cloneStringSlice(src.FailureScenarios)
-	dst.ProductOpportunities = cloneStringSlice(src.ProductOpportunities)
-	return dst
-}
-
-func cloneDecisionRecord(src types.DecisionRecord) types.DecisionRecord {
-	dst := src
-	dst.FindingIDs = cloneStringSlice(src.FindingIDs)
-	dst.ProposalIDs = cloneStringSlice(src.ProposalIDs)
-	dst.AcceptedRisks = cloneStringSlice(src.AcceptedRisks)
-	dst.RejectedAlternatives = cloneStringSlice(src.RejectedAlternatives)
-	return dst
-}
-
-func cloneTaskVerificationProof(src types.TaskVerificationProof) types.TaskVerificationProof {
-	dst := src
-	dst.Command = cloneStringSlice(src.Command)
-	if src.ExitCode != nil {
-		code := *src.ExitCode
-		dst.ExitCode = &code
-	}
-	return dst
-}
-
-func cloneImprovementTask(src types.ImprovementTask) types.ImprovementTask {
-	dst := src
-	dst.FindingIDs = cloneStringSlice(src.FindingIDs)
-	dst.DependsOnTaskIDs = cloneStringSlice(src.DependsOnTaskIDs)
-	dst.AffectedFiles = cloneStringSlice(src.AffectedFiles)
-	dst.VerifyCommandIDs = cloneStringSlice(src.VerifyCommandIDs)
-	dst.BaselineFileHashes = cloneStringMap(src.BaselineFileHashes)
-	dst.ImplementedFileHashes = cloneStringMap(src.ImplementedFileHashes)
-	if src.VerificationProofs != nil {
-		dst.VerificationProofs = make([]types.TaskVerificationProof, len(src.VerificationProofs))
-		for i, proof := range src.VerificationProofs {
-			dst.VerificationProofs[i] = cloneTaskVerificationProof(proof)
-		}
-	}
-	if src.History != nil {
-		dst.History = make([]types.TaskTransition, len(src.History))
-		copy(dst.History, src.History)
-	}
-	return dst
-}
-
 func cloneCollabState(src *persistence.CollabState) *persistence.CollabState {
 	if src == nil {
 		return nil
 	}
 	dst := *src
-	dst.PendingDecisionThreadIDs = cloneStringSlice(src.PendingDecisionThreadIDs)
+	dst.PendingDecisionThreadIDs = types.CloneStringSlice(src.PendingDecisionThreadIDs)
 	if src.ActiveAttempt != nil {
 		att := *src.ActiveAttempt
 		dst.ActiveAttempt = &att
@@ -308,7 +124,7 @@ func cloneCollabState(src *persistence.CollabState) *persistence.CollabState {
 		dst.AttemptLog = make([]types.CollabAttemptRecord, len(src.AttemptLog))
 		copy(dst.AttemptLog, src.AttemptLog)
 	}
-	dst.CostLedger = cloneCostLedgerSnapshot(src.CostLedger)
+	dst.CostLedger = types.CloneCostLedgerSnapshot(src.CostLedger)
 	if src.RecipientBindings != nil {
 		dst.RecipientBindings = make(map[string]types.TranscriptRecipientBinding, len(src.RecipientBindings))
 		for k, v := range src.RecipientBindings {
@@ -324,43 +140,43 @@ func cloneCollabState(src *persistence.CollabState) *persistence.CollabState {
 	if src.Baselines != nil {
 		dst.Baselines = make([]types.AnalysisBaseline, len(src.Baselines))
 		for i, b := range src.Baselines {
-			dst.Baselines[i] = cloneAnalysisBaseline(b)
+			dst.Baselines[i] = types.CloneAnalysisBaseline(b)
 		}
 	}
 	if src.Enrichments != nil {
 		dst.Enrichments = make(map[string]types.FindingEnrichment, len(src.Enrichments))
 		for k, v := range src.Enrichments {
-			dst.Enrichments[k] = cloneFindingEnrichment(v)
+			dst.Enrichments[k] = types.CloneFindingEnrichment(v)
 		}
 	}
 	if src.Evidence != nil {
 		dst.Evidence = make([]types.EvidenceReference, len(src.Evidence))
 		for i, ev := range src.Evidence {
-			dst.Evidence[i] = cloneEvidenceReference(ev)
+			dst.Evidence[i] = types.CloneEvidenceReference(ev)
 		}
 	}
 	if src.Threads != nil {
 		dst.Threads = make([]types.DiscussionThread, len(src.Threads))
 		for i, th := range src.Threads {
-			dst.Threads[i] = cloneDiscussionThread(th)
+			dst.Threads[i] = types.CloneDiscussionThread(th)
 		}
 	}
 	if src.Proposals != nil {
 		dst.Proposals = make([]types.TechnicalProposal, len(src.Proposals))
 		for i, prop := range src.Proposals {
-			dst.Proposals[i] = cloneTechnicalProposal(prop)
+			dst.Proposals[i] = types.CloneTechnicalProposal(prop)
 		}
 	}
 	if src.Decisions != nil {
 		dst.Decisions = make([]types.DecisionRecord, len(src.Decisions))
 		for i, dec := range src.Decisions {
-			dst.Decisions[i] = cloneDecisionRecord(dec)
+			dst.Decisions[i] = types.CloneDecisionRecord(dec)
 		}
 	}
 	if src.Tasks != nil {
 		dst.Tasks = make([]types.ImprovementTask, len(src.Tasks))
 		for i, task := range src.Tasks {
-			dst.Tasks[i] = cloneImprovementTask(task)
+			dst.Tasks[i] = types.CloneImprovementTask(task)
 		}
 	}
 	return &dst
@@ -410,50 +226,14 @@ func evictAppliedOpIDs(ops map[string]types.OpReceipt, now time.Time) map[string
 // Load reads and validates <sessionsDir>/collab/<auditID>.json under lock.
 // Returns os.ErrNotExist if absent without creating orphan directories or lock files.
 func (c *CollabStore) Load(auditID string) (*persistence.CollabState, error) {
-	if c == nil || c.locks == nil {
-		return nil, errors.New("collab store is not initialized")
+	if err := c.requireInit(); err != nil {
+		return nil, err
 	}
 	target, err := c.Path(auditID)
 	if err != nil {
 		return nil, err
 	}
-	// Fast path before mutex/file-lock contention when collab directory or sidecar file is absent,
-	// while still refusing symlinked collab directories or files.
-	if fi, serr := os.Lstat(c.dir); serr != nil {
-		if errors.Is(serr, os.ErrNotExist) {
-			return nil, os.ErrNotExist
-		}
-		return nil, serr
-	} else if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlink collab directory %s", c.dir)
-	} else if !fi.IsDir() {
-		return nil, fmt.Errorf("collab path %s is not a directory", c.dir)
-	}
-	if err := lstatNoSymlink(target, "collab"); err != nil {
-		return nil, err
-	}
-
-	unlock := c.locks.Lock(auditID)
-	defer unlock()
-
-	if err := checkNoSymlinkDir(c.dir, "collab"); err != nil {
-		return nil, err
-	}
-	if err := lstatNoSymlink(target, "collab"); err != nil {
-		return nil, err
-	}
-
-	fl, err := acquireFileLockReadOnly(c.lockPath(auditID))
-	if err != nil {
-		return nil, err
-	}
-	if fl != nil {
-		defer func() {
-			_ = fl.Unlock()
-		}()
-	}
-
-	raw, err := readFileNoSymlink(target, "collab")
+	raw, err := c.readFileLocked(auditID, target, c.lockPath(auditID), "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -471,8 +251,8 @@ func (c *CollabStore) updateTxWithOptions(
 	opts updateTxOptions,
 	fn func(*persistence.CollabState) error,
 ) (*persistence.CollabState, bool, error) {
-	if c == nil || c.locks == nil {
-		return nil, false, errors.New("collab store is not initialized")
+	if err := c.requireInit(); err != nil {
+		return nil, false, err
 	}
 	if fn == nil {
 		return nil, false, errors.New("collab update callback is nil")
@@ -482,112 +262,75 @@ func (c *CollabStore) updateTxWithOptions(
 		return nil, false, err
 	}
 
-	if opts.requireExisting {
-		if fi, serr := os.Lstat(c.dir); serr != nil {
-			if errors.Is(serr, os.ErrNotExist) {
-				return nil, false, os.ErrNotExist
-			}
-			return nil, false, serr
-		} else if fi.Mode()&os.ModeSymlink != 0 {
-			return nil, false, fmt.Errorf("refusing symlink collab directory %s", c.dir)
-		} else if !fi.IsDir() {
-			return nil, false, fmt.Errorf("collab path %s is not a directory", c.dir)
-		}
-		if err := lstatNoSymlink(target, "collab"); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, false, os.ErrNotExist
-			}
-			return nil, false, err
-		}
-	}
-
-	unlock := c.locks.Lock(auditID)
-	defer unlock()
-
-	if err := checkNoSymlinkDir(c.dir, "collab"); err != nil {
-		return nil, false, err
-	}
-	if opts.requireExisting {
-		if err := lstatNoSymlink(target, "collab"); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, false, os.ErrNotExist
-			}
-			return nil, false, err
-		}
-	} else {
-		if err := lstatNoSymlink(target, "collab"); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, false, err
-		}
-		if err := os.MkdirAll(c.dir, 0o700); err != nil {
-			return nil, false, fmt.Errorf("create collab dir %s: %w", c.dir, err)
-		}
-	}
-
-	fl, err := acquireFileLock(c.lockPath(auditID))
-	if err != nil {
-		return nil, false, err
-	}
-	defer func() {
-		_ = fl.Unlock()
-	}()
-
-	var base *persistence.CollabState
-	raw, err := readFileNoSymlink(target, "collab")
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, false, err
-		}
-		if opts.requireExisting {
-			return nil, false, os.ErrNotExist
-		}
-		base = &persistence.CollabState{
-			CollabSchemaVersion: persistence.CurrentCollabSchemaVersion,
-			AuditID:             auditID,
-			Revision:            0,
-		}
-	} else {
-		base, err = decodeCollabState(raw, auditID)
+	var (
+		result  *persistence.CollabState
+		changed bool
+	)
+	err = c.withWriteLock(auditID, target, c.lockPath(auditID), writeLockOpts{
+		requireExisting: opts.requireExisting,
+		fastPathMissing: opts.requireExisting,
+	}, func() error {
+		var base *persistence.CollabState
+		raw, err := readFileNoSymlink(target, "collab")
 		if err != nil {
-			return nil, false, err
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if opts.requireExisting {
+				return os.ErrNotExist
+			}
+			base = &persistence.CollabState{
+				CollabSchemaVersion: persistence.CurrentCollabSchemaVersion,
+				AuditID:             auditID,
+				Revision:            0,
+			}
+		} else {
+			base, err = decodeCollabState(raw, auditID)
+			if err != nil {
+				return err
+			}
 		}
-	}
 
-	if opts.checkCAS && base.Revision != opts.expectedRevision {
-		return nil, false, fmt.Errorf("%w: audit %s has revision %d, expected %d",
-			ErrRevisionMismatch, auditID, base.Revision, opts.expectedRevision)
-	}
-
-	work := cloneCollabState(base)
-	if err := fn(work); err != nil {
-		if errors.Is(err, errCollabTxNoOp) {
-			return cloneCollabState(base), false, nil
+		if opts.checkCAS && base.Revision != opts.expectedRevision {
+			return fmt.Errorf("%w: audit %s has revision %d, expected %d",
+				ErrRevisionMismatch, auditID, base.Revision, opts.expectedRevision)
 		}
-		return nil, false, err
-	}
-	if work.AuditID != auditID {
-		return nil, false, fmt.Errorf("collab state audit_id mismatch: got %q, want %q", work.AuditID, auditID)
-	}
-	if work.CollabSchemaVersion != persistence.CurrentCollabSchemaVersion {
-		return nil, false, fmt.Errorf("unsupported collab_schema_version %d (current=%d)",
-			work.CollabSchemaVersion, persistence.CurrentCollabSchemaVersion)
-	}
 
-	now := c.nowUTC()
-	if work.CreatedAt.IsZero() {
-		work.CreatedAt = now
-	}
-	work.UpdatedAt = now
-	work.Revision = base.Revision + 1
-	work.AppliedOpIDs = evictAppliedOpIDs(work.AppliedOpIDs, now)
+		work := cloneCollabState(base)
+		if err := fn(work); err != nil {
+			if errors.Is(err, errCollabTxNoOp) {
+				result = cloneCollabState(base)
+				return nil
+			}
+			return err
+		}
+		if work.AuditID != auditID {
+			return fmt.Errorf("collab state audit_id mismatch: got %q, want %q", work.AuditID, auditID)
+		}
+		if work.CollabSchemaVersion != persistence.CurrentCollabSchemaVersion {
+			return fmt.Errorf("unsupported collab_schema_version %d (current=%d)",
+				work.CollabSchemaVersion, persistence.CurrentCollabSchemaVersion)
+		}
 
-	data, err := json.MarshalIndent(work, "", "  ")
+		now := c.nowUTC()
+		if work.CreatedAt.IsZero() {
+			work.CreatedAt = now
+		}
+		work.UpdatedAt = now
+		work.Revision = base.Revision + 1
+		work.AppliedOpIDs = evictAppliedOpIDs(work.AppliedOpIDs, now)
+
+		if err := writeAtomicJSON(target, work, "collab state "+auditID); err != nil {
+			return err
+		}
+		result = cloneCollabState(work)
+		changed = true
+		return nil
+	})
 	if err != nil {
-		return nil, false, fmt.Errorf("marshal collab state %s: %w", auditID, err)
-	}
-	if err := writeAtomicFile(target, data); err != nil {
 		return nil, false, err
 	}
-	return cloneCollabState(work), true, nil
+	return result, changed, nil
 }
 
 // UpdateTx atomically loads (or initializes) CollabState for auditID under lock,
@@ -731,8 +474,8 @@ func (c *CollabStore) ClaimCollabAttempt(
 	threadID, taskID string,
 	activeState types.CollaborationState,
 ) (*persistence.CollabState, string, error) {
-	if c == nil || c.locks == nil {
-		return nil, "", errors.New("collab store is not initialized")
+	if err := c.requireInit(); err != nil {
+		return nil, "", err
 	}
 	if _, err := c.Path(auditID); err != nil {
 		return nil, "", err
@@ -791,8 +534,8 @@ func (c *CollabStore) ReleaseCollabAttempt(
 	auditID, attemptID, status, errMsg string,
 	mutate func(*persistence.CollabState) error,
 ) (*persistence.CollabState, error) {
-	if c == nil || c.locks == nil {
-		return nil, errors.New("collab store is not initialized")
+	if err := c.requireInit(); err != nil {
+		return nil, err
 	}
 	if _, err := c.Path(auditID); err != nil {
 		return nil, err
@@ -867,9 +610,9 @@ func (c *CollabStore) UpsertRecipientBinding(auditID, reviewerAlias string, bind
 
 // SaveCostLedger atomically persists the audit's cost accounting snapshot.
 func (c *CollabStore) SaveCostLedger(auditID string, snap types.CostLedgerSnapshot) error {
-	copied := cloneCostLedgerSnapshot(snap)
+	copied := types.CloneCostLedgerSnapshot(snap)
 	_, err := c.UpdateTx(auditID, func(st *persistence.CollabState) error {
-		st.CostLedger = cloneCostLedgerSnapshot(copied)
+		st.CostLedger = types.CloneCostLedgerSnapshot(copied)
 		return nil
 	})
 	return err
@@ -885,7 +628,7 @@ func (c *CollabStore) LoadCostLedger(auditID string) (types.CostLedgerSnapshot, 
 		}
 		return types.CostLedgerSnapshot{}, err
 	}
-	return cloneCostLedgerSnapshot(st.CostLedger), nil
+	return types.CloneCostLedgerSnapshot(st.CostLedger), nil
 }
 
 // EnsureBudgetCeiling atomically initializes st.CostLedger.BudgetUSD if it is not yet
@@ -914,8 +657,8 @@ func (c *CollabStore) ReserveBudget(
 	boundUnenforced bool,
 	entry types.CostEntry,
 ) (types.CostEntry, types.CostLedgerSnapshot, error) {
-	if c == nil || c.locks == nil {
-		return types.CostEntry{}, types.CostLedgerSnapshot{}, errors.New("collab store is not initialized")
+	if err := c.requireInit(); err != nil {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, err
 	}
 	if _, err := c.Path(auditID); err != nil {
 		return types.CostEntry{}, types.CostLedgerSnapshot{}, err
@@ -1011,7 +754,7 @@ func (c *CollabStore) ReserveBudget(
 	if err != nil {
 		return types.CostEntry{}, types.CostLedgerSnapshot{}, err
 	}
-	return reserved, cloneCostLedgerSnapshot(updated.CostLedger), nil
+	return reserved, types.CloneCostLedgerSnapshot(updated.CostLedger), nil
 }
 
 // SettleBudget atomically finalizes a "reserved" CostEntry with actualUSD, adjusting
@@ -1023,8 +766,8 @@ func (c *CollabStore) SettleBudget(
 	usageComplete bool,
 	enforceBound bool,
 ) (types.CostLedgerSnapshot, bool, error) {
-	if c == nil || c.locks == nil {
-		return types.CostLedgerSnapshot{}, false, errors.New("collab store is not initialized")
+	if err := c.requireInit(); err != nil {
+		return types.CostLedgerSnapshot{}, false, err
 	}
 	reservationID = strings.TrimSpace(reservationID)
 	if reservationID == "" {
@@ -1077,14 +820,14 @@ func (c *CollabStore) SettleBudget(
 		}
 		return types.CostLedgerSnapshot{}, false, err
 	}
-	return cloneCostLedgerSnapshot(updated.CostLedger), boundViolated, nil
+	return types.CloneCostLedgerSnapshot(updated.CostLedger), boundViolated, nil
 }
 
 // MarkBudgetUncertain atomically transitions a "reserved" CostEntry into "uncertain".
 // If the reservation is missing or already in a non-"reserved" state, it is an idempotent no-op.
 func (c *CollabStore) MarkBudgetUncertain(auditID, reservationID string) (types.CostLedgerSnapshot, error) {
-	if c == nil || c.locks == nil {
-		return types.CostLedgerSnapshot{}, errors.New("collab store is not initialized")
+	if err := c.requireInit(); err != nil {
+		return types.CostLedgerSnapshot{}, err
 	}
 	reservationID = strings.TrimSpace(reservationID)
 	if reservationID == "" {
@@ -1116,14 +859,14 @@ func (c *CollabStore) MarkBudgetUncertain(auditID, reservationID string) (types.
 		}
 		return types.CostLedgerSnapshot{}, err
 	}
-	return cloneCostLedgerSnapshot(updated.CostLedger), nil
+	return types.CloneCostLedgerSnapshot(updated.CostLedger), nil
 }
 
 // ReleaseBudget atomically transitions a "reserved" CostEntry into "released" and frees
 // its reserved headroom. Missing or already non-"reserved" entries are idempotent no-ops.
 func (c *CollabStore) ReleaseBudget(auditID, reservationID string) (types.CostLedgerSnapshot, error) {
-	if c == nil || c.locks == nil {
-		return types.CostLedgerSnapshot{}, errors.New("collab store is not initialized")
+	if err := c.requireInit(); err != nil {
+		return types.CostLedgerSnapshot{}, err
 	}
 	reservationID = strings.TrimSpace(reservationID)
 	if reservationID == "" {
@@ -1153,5 +896,5 @@ func (c *CollabStore) ReleaseBudget(auditID, reservationID string) (types.CostLe
 		}
 		return types.CostLedgerSnapshot{}, err
 	}
-	return cloneCostLedgerSnapshot(updated.CostLedger), nil
+	return types.CloneCostLedgerSnapshot(updated.CostLedger), nil
 }

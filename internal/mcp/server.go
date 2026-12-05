@@ -614,7 +614,7 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "verify_start",
-			"description": "Start an independent cross-model verification audit (code_delivery, design_or_plan, general_artifact, or blind option_selection). Waits up to wait_seconds (default 25s) and returns either the final report or status='running' + audit_id for polling via verify_status.",
+			"description": "Start a multi-model software engineering analysis and review session across independent model families (code_delivery, design_or_plan, general_artifact, or blind option_selection), evaluating functional completeness, architecture, code/test quality, maintainability, and proportional security. Waits up to wait_seconds (default 25s) and returns either the final report or status='running' + audit_id for polling via verify_status.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -649,7 +649,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_status",
-			"description": "Poll an active or completed verification audit by audit_id. Waits up to wait_seconds (default 25s). Defaults to detail='compact' to protect host context (returning status, verdict, severity counts, one-line blocker summaries, telemetry, and session_path); pass detail='full' for the complete report.",
+			"description": "Inspect or poll an active or completed multi-model engineering review session by audit_id. Waits up to wait_seconds (default 25s). Defaults to detail='compact' to protect host context (returning status, verdict, severity counts, prioritized issue summaries, telemetry, and session_path); pass detail='full' for the complete analysis report.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -662,7 +662,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_reverify",
-			"description": "Continue an existing audit session for adversarial re-verification after fixes, code-backed rebuttals, revised inline artifacts/options, or host command outputs.",
+			"description": "Continue an existing engineering review session to re-evaluate updated code, architecture/plan revisions, code-backed technical clarifications, triage alignment (triage_only=true), or fresh host command outputs.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -687,7 +687,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_cancel",
-			"description": "Cancel a running verification audit and terminate any active subprocesses cleanly.",
+			"description": "Cancel an active multi-model engineering review session (or a specific attempt_id) and cleanly terminate any running analysis subprocesses.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -700,7 +700,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_models",
-			"description": "List detected host model family, configured reviewer models, cross-family eligibility, and live Magpie gateway /v1/models reachability.",
+			"description": "List the detected host model family, configured cross-family engineering reviewer models, eligibility, and live provider/gateway reachability (with optional provider health and model profile metadata).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -712,7 +712,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_baseline",
-			"description": "Create, retrieve, or compare an independent pre-rationale functional requirements baseline (actions: create, get, compare). Supports standalone creation on a fresh workspace before verify_start and adoption via baseline_id.",
+			"description": "Create, retrieve, or compare an independent pre-rationale functional requirements baseline (actions: create, get, compare) to capture explicit, implied, optional, and unclear requirements before planning or coding and detect functional coverage gaps afterward.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -734,7 +734,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_findings",
-			"description": "Inspect, filter, server-validate, and deterministically replay canonical audit findings and evidence references (actions: list, get, validate, replay).",
+			"description": "Inspect, filter, server-validate, and deterministically replay canonical engineering analysis findings, requirement mappings, and evidence references across functional, architectural, quality, and security dimensions (actions: list, get, validate, replay).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -772,7 +772,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_discuss",
-			"description": "Coordinate bounded multi-round technical debate over canonical audit findings and competing proposals (actions: start, respond, rebut, history, summarize, park).",
+			"description": "Facilitate bounded multi-round multi-model technical collaboration and design trade-off discussion over findings and competing engineering proposals (actions: start, respond, rebut, history, summarize, park).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -795,7 +795,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_decide",
-			"description": "Record, list, or retrieve immutable, digest-bound engineering decision records over findings and discussion proposals (actions: record, list, get). Strictly advisory and never bypasses Gate delivery authorization.",
+			"description": "Record, list, or retrieve immutable, digest-bound engineering decision records (rationale, accepted risks, rejected alternatives) over findings and technical proposals for durable decision traceability (actions: record, list, get). Strictly advisory and never bypasses Git/Gate delivery authorization.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -819,7 +819,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_tasks",
-			"description": "Manage and server-verify engineering improvement tasks derived from accepted decisions with optimistic revision concurrency, DAG dependencies, and live drift detection (actions: create, list, get, update, verify).",
+			"description": "Create, track, and server-verify engineering improvement tasks derived from accepted findings and decisions with optimistic revision concurrency, DAG dependencies, and live workspace drift detection (actions: create, list, get, update, verify).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

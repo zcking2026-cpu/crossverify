@@ -95,11 +95,6 @@ func sanitizedGitEnv() []string {
 	)
 }
 
-func isDevNullConfigPath(p string) bool {
-	t := strings.TrimSpace(p)
-	return t == os.DevNull || t == "/dev/null" || (runtime.GOOS == "windows" && strings.EqualFold(t, "NUL"))
-}
-
 // SnapshotConfigBaselineEnv returns the exact read-only Git configuration environment
 // used by hardened shadow-config snapshot loading. It strips arbitrary config overrides
 // (non-empty, non-devnull GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM, GIT_CONFIG_PARAMETERS,
@@ -117,14 +112,14 @@ func SnapshotConfigBaselineEnv(gitDir string) []string {
 	if v, ok := os.LookupEnv("GIT_CONFIG_NOSYSTEM"); ok && strings.TrimSpace(v) != "" {
 		env = append(env, "GIT_CONFIG_NOSYSTEM="+v)
 	}
-	if v, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok && (v == "" || isDevNullConfigPath(v)) {
+	if v, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok && (v == "" || pathutil.IsDevNullPath(v)) {
 		if v == "" {
 			env = append(env, "GIT_CONFIG_SYSTEM=")
 		} else {
 			env = append(env, "GIT_CONFIG_SYSTEM="+os.DevNull)
 		}
 	}
-	if v, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok && (v == "" || isDevNullConfigPath(v)) {
+	if v, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok && (v == "" || pathutil.IsDevNullPath(v)) {
 		if v == "" {
 			env = append(env, "GIT_CONFIG_GLOBAL=")
 		} else {

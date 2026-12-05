@@ -277,11 +277,18 @@ func sameTargetCore(a, b commitTarget) bool {
 		a.pushSpec.hasTags != b.pushSpec.hasTags ||
 		a.pushSpec.hasMirror != b.pushSpec.hasMirror ||
 		a.pushSpec.hasDelete != b.pushSpec.hasDelete ||
+		a.pushSpec.hasForce != b.pushSpec.hasForce ||
 		a.pushSpec.followTags != b.pushSpec.followTags ||
 		a.pushSpec.deleteOnly != b.pushSpec.deleteOnly ||
 		a.pushSpec.implicit != b.pushSpec.implicit ||
-		a.pushSpec.invalidErr != b.pushSpec.invalidErr {
+		a.pushSpec.invalidErr != b.pushSpec.invalidErr ||
+		len(a.pushSpec.deletedRefSpecs) != len(b.pushSpec.deletedRefSpecs) {
 		return false
+	}
+	for i := range a.pushSpec.deletedRefSpecs {
+		if a.pushSpec.deletedRefSpecs[i] != b.pushSpec.deletedRefSpecs[i] {
+			return false
+		}
 	}
 	return true
 }

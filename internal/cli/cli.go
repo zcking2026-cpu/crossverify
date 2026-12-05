@@ -67,9 +67,10 @@ func buildService(cfgPath string) (*config.Config, *orchestrator.Service, error)
 }
 
 func printUsage(w io.Writer) {
-	writeRedactedf(w, `crossverify %s — cross-model independent verification gate (MCP + CLI)
+	writeRedactedf(w, `crossverify %s — Multi-Model AI Software Engineering Intelligence Platform (MCP + CLI)
 
 Usage:
+  crossverify init [flags]                Initialize a fresh config.yaml with git_policy and autonomy defaults
   crossverify mcp                         Run Stdio MCP server (for Antigravity, Codex, Claude Desktop)
   crossverify audit [flags]               Run a 3-stage verification audit from the terminal
   crossverify reverify [flags]            Continue an existing audit session for re-verification
@@ -110,6 +111,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "-v", "--version", "version":
 		writeRedactedf(stdout, "crossverify %s\n", Version)
 		return 0
+	case "init":
+		return runInit(rest, stdout, stderr)
 	case "mcp", "--stdio":
 		return runMCP(ctx, stdin, stdout, stderr)
 	case "doctor":
@@ -242,6 +245,46 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	} else {
 		writeRedactedf(stdout, "  Host family:   %s\n", hostFam)
 	}
+	gpModeRaw := strings.ToLower(strings.TrimSpace(cfg.GitPolicy.Mode))
+	gpModeEffective := gpModeRaw
+	gpModeSuffix := ""
+	if gpModeEffective == "" {
+		gpModeEffective = config.GitPolicyModeLegacy
+		if cfgMissing {
+			gpModeSuffix = " (unset — no config.yaml)"
+		} else {
+			gpModeSuffix = " (unset — preserving legacy backward compatibility)"
+		}
+	}
+	gpBranches := cfg.GitPolicy.ProtectedBranches
+	if len(gpBranches) == 0 {
+		gpBranches = config.DefaultProtectedBranches()
+	}
+	gpPassTTL := cfg.GitPolicy.PassTTLMinutes
+	if gpPassTTL <= 0 {
+		gpPassTTL = defaultPassTTLForMode(gpModeEffective)
+	}
+	gpHumanTTL := cfg.GitPolicy.HumanApprovalTTLMinutes
+	if gpHumanTTL <= 0 {
+		gpHumanTTL = config.DefaultHumanApprovalTTLMinutes
+	}
+	gpLine := fmt.Sprintf("mode=%s%s, protected_branches=%s, pass_ttl=%dm, human_approval_ttl=%dm",
+		gpModeEffective, gpModeSuffix, strings.Join(gpBranches, ","), gpPassTTL, gpHumanTTL)
+	if len(cfg.GitPolicy.ProtectedRefPatterns) > 0 {
+		gpLine += fmt.Sprintf(", protected_ref_patterns=%s", strings.Join(cfg.GitPolicy.ProtectedRefPatterns, ","))
+	}
+	if envHookMode := strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MODE")); envHookMode != "" {
+		gpLine += fmt.Sprintf(" [env CROSSVERIFY_HOOK_MODE=%s]", envHookMode)
+	}
+	writeRedactedf(stdout, "  Git policy:    %s\n", gpLine)
+	if !cfgMissing && gpModeRaw == "" {
+		writeRedacted(stdout, "  Migration note: existing config.yaml omits git_policy.mode; preserving legacy mode for backward compatibility. Opt into protected mode via `git_policy.mode: protected` in config.yaml or `CROSSVERIFY_HOOK_MODE=protected`.\n")
+	}
+	autonomyMode := strings.ToLower(strings.TrimSpace(cfg.Autonomy.Mode))
+	if autonomyMode == "" {
+		autonomyMode = config.AutonomyModeCollaborative
+	}
+	writeRedactedf(stdout, "  Autonomy:      mode=%s, allow_writes=%t\n", autonomyMode, cfg.Autonomy.AllowWrites)
 	for _, w := range warnings {
 		writeRedactedf(stdout, "  Config warn:   %s\n", w)
 	}

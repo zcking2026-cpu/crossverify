@@ -187,11 +187,24 @@ func ResolveProjectEgressPolicy(cfg *Config, workspacePath string) *EgressPolicy
 	return &cp
 }
 
+func cloneStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 func cloneRawConfig(raw *RawConfig) *RawConfig {
 	if raw == nil {
 		return &RawConfig{}
 	}
 	out := *raw
+	out.GitPolicy.ProtectedBranches = cloneStringSlice(raw.GitPolicy.ProtectedBranches)
+	out.GitPolicy.ProtectedRefPatterns = cloneStringSlice(raw.GitPolicy.ProtectedRefPatterns)
+	out.Autonomy.ExecSandboxWrapper = cloneStringSlice(raw.Autonomy.ExecSandboxWrapper)
+	out.Autonomy.RequireConfirmationFor = cloneStringSlice(raw.Autonomy.RequireConfirmationFor)
 	if raw.Providers != nil {
 		out.Providers = make(map[string]ProviderConfig, len(raw.Providers))
 		for k, p := range raw.Providers {

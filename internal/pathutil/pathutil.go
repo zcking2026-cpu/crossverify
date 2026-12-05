@@ -151,3 +151,16 @@ func ResolveWorkspacePath(rawPath, workspaceRoot string, stripModelPunct bool) (
 		}
 	}
 }
+
+// IsDevNullPath reports whether p refers to the OS null device (/dev/null or, on Windows, NUL).
+func IsDevNullPath(p string) bool {
+	t := strings.TrimSpace(p)
+	if t == "" {
+		return false
+	}
+	if t == os.DevNull || t == "/dev/null" {
+		return true
+	}
+	return runtime.GOOS == "windows" && strings.EqualFold(t, "NUL")
+}
+

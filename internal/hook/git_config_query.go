@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"crossverify/internal/pathutil"
 	"crossverify/internal/sandbox"
 )
 
@@ -51,17 +52,6 @@ var blockedConfigQueryEnv = map[string]bool{
 	"GIT_WORK_TREE":                    true,
 }
 
-func isDevNullConfigPath(p string) bool {
-	t := strings.TrimSpace(p)
-	if t == "" {
-		return false
-	}
-	if t == os.DevNull || t == "/dev/null" {
-		return true
-	}
-	return runtime.GOOS == "windows" && strings.EqualFold(t, "NUL")
-}
-
 func needsInvocationConfigContextCheck(opts GitTargetOptions) bool {
 	if len(opts.ConfigOverrides) > 0 || len(opts.ConfigEnvOverrides) > 0 || len(opts.ConfigEnvUnset) > 0 || opts.ConfigEnvIgnoreProc {
 		return true
@@ -75,7 +65,7 @@ func needsInvocationConfigContextCheck(opts GitTargetOptions) bool {
 		val := kv[eq+1:]
 		switch {
 		case up == "GIT_CONFIG_GLOBAL", up == "GIT_CONFIG_SYSTEM":
-			if !isDevNullConfigPath(val) {
+			if !pathutil.IsDevNullPath(val) {
 				return true
 			}
 		case up == "GIT_CONFIG_NOSYSTEM", up == "GIT_CONFIG_PARAMETERS", up == "GIT_CONFIG_COUNT":

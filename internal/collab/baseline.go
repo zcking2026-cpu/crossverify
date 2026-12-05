@@ -28,7 +28,7 @@ func cloneBaselineItems(items []types.BaselineRequirementItem) []types.BaselineR
 	for i, item := range items {
 		cp := item
 		cp.AcceptanceCriteria = slices.Clone(item.AcceptanceCriteria)
-		cp.VerificationCheck = cloneFindingValidationCheck(item.VerificationCheck)
+		cp.VerificationCheck = types.CloneFindingValidationCheck(item.VerificationCheck)
 		out[i] = cp
 	}
 	return out
@@ -295,7 +295,7 @@ func ParseBaselineOutput(raw string) (*types.AnalysisBaseline, error) {
 		item.DerivationRationale = strings.TrimSpace(item.DerivationRationale)
 		item.AcceptanceCriteria = normalizeInputStringList(item.AcceptanceCriteria)
 		if item.VerificationCheck != nil {
-			item.VerificationCheck = cloneFindingValidationCheck(item.VerificationCheck)
+			item.VerificationCheck = types.CloneFindingValidationCheck(item.VerificationCheck)
 			item.VerificationCheck.FindingID = strings.TrimSpace(item.VerificationCheck.FindingID)
 			if item.VerificationCheck.FindingID == "" {
 				item.VerificationCheck.FindingID = item.ID
@@ -360,7 +360,7 @@ func BuildAnalysisBaseline(
 		it.DerivationRationale = strings.TrimSpace(it.DerivationRationale)
 		it.AcceptanceCriteria = normalizeInputStringList(it.AcceptanceCriteria)
 		if it.VerificationCheck != nil {
-			it.VerificationCheck = cloneFindingValidationCheck(it.VerificationCheck)
+			it.VerificationCheck = types.CloneFindingValidationCheck(it.VerificationCheck)
 			it.VerificationCheck.FindingID = strings.TrimSpace(it.VerificationCheck.FindingID)
 			if it.VerificationCheck.FindingID == "" {
 				it.VerificationCheck.FindingID = it.ID
@@ -516,7 +516,7 @@ func CompareBaselineToImplementation(in BaselineGapInput) (newEnrichments []type
 
 		var verCheck *types.FindingValidationCheck
 		if item.VerificationCheck != nil {
-			verCheck = cloneFindingValidationCheck(item.VerificationCheck)
+			verCheck = types.CloneFindingValidationCheck(item.VerificationCheck)
 			verCheck.FindingID = canonicalID
 			verCheck.CommandID = strings.TrimSpace(verCheck.CommandID)
 		}

@@ -13,18 +13,101 @@ type pushSpecDedupKey struct {
 	commitSHA string
 }
 
+func normalizeDeletePushDest(raw string) (string, error) {
+	dst := strings.TrimSpace(raw)
+	if dst == "" {
+		return "", fmt.Errorf("CrossVerify push gate: empty delete push refspec; failing closed.")
+	}
+	if strings.EqualFold(dst, "HEAD") {
+		return "", fmt.Errorf("CrossVerify push gate: deleting remote HEAD cannot be verified statically; failing closed.")
+	}
+	if strings.ContainsAny(dst, "*?[") {
+		return "", fmt.Errorf("CrossVerify push gate: wildcard delete refspec %q cannot be verified statically; failing closed.", raw)
+	}
+	canon := dst
+	if !strings.HasPrefix(canon, "refs/") {
+		if strings.HasPrefix(canon, "heads/") || strings.HasPrefix(canon, "tags/") {
+			canon = "refs/" + canon
+		} else {
+			canon = "refs/heads/" + canon
+		}
+	}
+	if !session.IsValidCanonicalGitRef(canon) {
+		return "", fmt.Errorf("CrossVerify push gate: invalid delete destination ref %q; failing closed.", raw)
+	}
+	return canon, nil
+}
+
+func populatePreToolPushAncestry(res *ResolvedGitTarget) {
+	if res == nil || res.ResolutionErr != "" || len(res.TargetRefSpecs) == 0 {
+		return
+	}
+	remote := strings.TrimSpace(res.PushRemote)
+	if remote == "" {
+		remote = "origin"
+	}
+	if strings.ContainsAny(remote, "/\\:\n\x00") {
+		return
+	}
+	for i := range res.TargetRefSpecs {
+		sp := &res.TargetRefSpecs[i]
+		if !strings.HasPrefix(sp.RemoteRef, "refs/heads/") || sp.CommitSHA == "" {
+			continue
+		}
+		branch := strings.TrimPrefix(sp.RemoteRef, "refs/heads/")
+		trackingRef := "refs/remotes/" + remote + "/" + branch
+		oldOID := gitResolveCommitSHA(res.RepoRoot, res.GitOpts, trackingRef)
+		if oldOID == "" {
+			continue
+		}
+		sp.RemoteOID = oldOID
+		isAnc, known := gitIsAncestor(res.RepoRoot, res.GitOpts, oldOID, sp.CommitSHA)
+		sp.RemoteAncestryKnown = known
+		sp.IsNonFastForward = known && !isAnc
+	}
+}
+
+func populatePrePushStdinAncestry(res *ResolvedGitTarget) {
+	if res == nil || res.ResolutionErr != "" || len(res.TargetRefSpecs) == 0 {
+		return
+	}
+	for i := range res.TargetRefSpecs {
+		sp := &res.TargetRefSpecs[i]
+		if sp.RemoteOID == "" {
+			continue
+		}
+		if isAllZeroOID(sp.RemoteOID) {
+			sp.RemoteAncestryKnown = true
+			sp.IsNonFastForward = false
+			continue
+		}
+		if sp.CommitSHA == "" {
+			continue
+		}
+		isAnc, known := gitIsAncestor(res.RepoRoot, res.GitOpts, sp.RemoteOID, sp.CommitSHA)
+		sp.RemoteAncestryKnown = known
+		sp.IsNonFastForward = known && !isAnc
+	}
+}
+
 func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions) {
-	seenSpecs := map[pushSpecDedupKey]bool{}
+	seenSpecs := map[pushSpecDedupKey]int{}
 	seenRefs := map[string]bool{}
+	seenDeleted := map[string]bool{}
 	addSpec := func(sp TargetRefSpec) {
+		if spec.hasForce {
+			sp.ForceFlag = true
+		}
 		key := pushSpecDedupKey{
 			ref:       sp.Ref,
 			remoteRef: sp.RemoteRef,
 			commitSHA: sp.CommitSHA,
 		}
-		if !seenSpecs[key] {
-			seenSpecs[key] = true
+		if idx, exists := seenSpecs[key]; !exists {
+			seenSpecs[key] = len(res.TargetRefSpecs)
 			res.TargetRefSpecs = append(res.TargetRefSpecs, sp)
+		} else if sp.ForceFlag {
+			res.TargetRefSpecs[idx].ForceFlag = true
 		}
 		label := sp.Ref
 		if label == "" {
@@ -35,7 +118,23 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts con
 			res.TargetRefs = append(res.TargetRefs, label)
 		}
 	}
-	usedMirrorConfig := resolveBasePushTargets(res, spec, cfgOpts, addSpec)
+	addDeleted := func(rawDst string) bool {
+		canon, err := normalizeDeletePushDest(rawDst)
+		if err != nil {
+			res.ResolutionErr = err.Error()
+			return false
+		}
+		if !seenDeleted[canon] {
+			seenDeleted[canon] = true
+			res.DeletedRefSpecs = append(res.DeletedRefSpecs, TargetRefSpec{
+				RemoteRef: canon,
+				IsDelete:  true,
+				ForceFlag: spec.hasForce,
+			})
+		}
+		return true
+	}
+	usedMirrorConfig := resolveBasePushTargets(res, spec, cfgOpts, addSpec, addDeleted)
 	if res.ResolutionErr != "" || res.DeleteOnly || len(res.TargetRefSpecs) == 0 || spec.hasTags || spec.hasMirror || usedMirrorConfig {
 		return
 	}
@@ -300,6 +399,7 @@ func resolveExplicitPushRefspec(
 			if berr != nil {
 				return berr
 			}
+			sp.ForceFlag = ps.force
 			addSpec(sp)
 		}
 		return nil
@@ -347,6 +447,7 @@ func resolveExplicitPushRefspec(
 	if berr != nil {
 		return berr
 	}
+	sp.ForceFlag = ps.force
 	addSpec(sp)
 	return nil
 }
@@ -536,6 +637,9 @@ func resolveExplicitPushTargets(
 	}
 	var effRemote string
 	var remotePushSpecs []string
+	if spec.remote != "" {
+		res.PushRemote = spec.remote
+	}
 	if needsRemoteMapping {
 		effRemote = spec.remote
 		if effRemote == "" {
@@ -544,6 +648,7 @@ func resolveExplicitPushTargets(
 			if !ok {
 				return
 			}
+			res.PushRemote = effRemote
 		}
 		queryable, qerr := isQueryablePushRemote(effRemote, getConfiguredRemotes)
 		if qerr != nil {
@@ -656,6 +761,7 @@ func resolveConfiguredRemotePush(
 	remote string,
 	getConfiguredRemotes func() ([]string, error),
 	addSpec func(TargetRefSpec),
+	addDeleted func(string) bool,
 ) (handled bool, usedMirrorConfig bool) {
 	queryRemoteConfig, rerr := isQueryablePushRemote(remote, getConfiguredRemotes)
 	if rerr != nil {
@@ -720,6 +826,9 @@ func resolveConfiguredRemotePush(
 				return true, false
 			}
 			if hasColon && dst != "" {
+				if !addDeleted(dst) {
+					return true, false
+				}
 				sawDeleteSpec = true
 				continue
 			}
@@ -843,10 +952,18 @@ func resolvePushDefault(
 	}
 }
 
-func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions, addSpec func(TargetRefSpec)) (usedMirrorConfig bool) {
+func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions, addSpec func(TargetRefSpec), addDeleted func(string) bool) (usedMirrorConfig bool) {
 	if spec.invalidErr != "" {
 		res.ResolutionErr = spec.invalidErr
 		return false
+	}
+	if spec.remote != "" {
+		res.PushRemote = spec.remote
+	}
+	for _, rawDel := range spec.deletedRefSpecs {
+		if !addDeleted(rawDel) {
+			return false
+		}
 	}
 	if spec.deleteOnly {
 		res.DeleteOnly = true
@@ -891,8 +1008,9 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 			return false
 		}
 	}
+	res.PushRemote = remote
 
-	if handled, usedMirror := resolveConfiguredRemotePush(res, qctx, cfgOpts, remote, getConfiguredRemotes, addSpec); handled {
+	if handled, usedMirror := resolveConfiguredRemotePush(res, qctx, cfgOpts, remote, getConfiguredRemotes, addSpec, addDeleted); handled {
 		return usedMirror
 	}
 

@@ -124,24 +124,12 @@ func parseFindingLocation(raw string) parsedLocation {
 	}
 }
 
-func cloneFindingValidationCheck(src *types.FindingValidationCheck) *types.FindingValidationCheck {
-	if src == nil {
-		return nil
-	}
-	cp := *src
-	if src.ExpectedExitCode != nil {
-		code := *src.ExpectedExitCode
-		cp.ExpectedExitCode = &code
-	}
-	return &cp
-}
-
 func cloneEnrichment(enr types.FindingEnrichment) types.FindingEnrichment {
 	cp := enr
 	cp.EvidenceRefs = slices.Clone(enr.EvidenceRefs)
 	cp.AffectedFiles = slices.Clone(enr.AffectedFiles)
 	cp.ReproductionSteps = slices.Clone(enr.ReproductionSteps)
-	cp.VerificationCheck = cloneFindingValidationCheck(enr.VerificationCheck)
+	cp.VerificationCheck = types.CloneFindingValidationCheck(enr.VerificationCheck)
 	return cp
 }
 
@@ -454,7 +442,7 @@ func IngestRoundFindings(
 					}
 				}
 				if ok {
-					cp := cloneFindingValidationCheck(&chk)
+					cp := types.CloneFindingValidationCheck(&chk)
 					cp.FindingID = canonicalID
 					cp.CommandID = strings.TrimSpace(cp.CommandID)
 					enr.VerificationCheck = cp
@@ -480,7 +468,7 @@ func IngestRoundFindings(
 			}
 			if existed && prev.VerificationCheck != nil {
 				// Finding-owned VerificationCheck is immutable once ingested.
-				enr.VerificationCheck = cloneFindingValidationCheck(prev.VerificationCheck)
+				enr.VerificationCheck = types.CloneFindingValidationCheck(prev.VerificationCheck)
 			}
 
 			out[canonicalID] = enr

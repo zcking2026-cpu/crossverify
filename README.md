@@ -1,29 +1,29 @@
-# CrossVerify 10X
+# CrossVerify
 
-**Multi-Model Collaborative Engineering & Independent Software Verification Platform + Production-Grade AI Coding Security Gate.**
+**Multi-Model AI Software Engineering Intelligence Platform — System Understanding, Requirements Discovery, Architectural Tradeoff Analysis, Collaborative Decision Tracking & Proportionate Verification.**
 
-CrossVerify 10X compiles into a single Go binary (`stdlib` + `gopkg.in/yaml.v3` only, zero daemon) for **Windows, macOS, and Linux**. It pairs a fail-closed, cross-family independent verification gate for AI coding agents (Antigravity, Codex, Claude Code, and Git hooks) with a structured multi-model collaboration engine—covering pre-rationale functional baselines, 10 specialized logical reviewer roles, bounded technical debate, server-observed evidence verification, an immutable advisory decision ledger, and materialized-snapshot improvement task tracking.
+CrossVerify compiles into a single Go binary (`stdlib` + `gopkg.in/yaml.v3` only, zero daemon) for **Windows, macOS, and Linux**. It connects AI coding agents (Antigravity, Codex, Claude Code, and Git hooks) with independent cross-family models to help developers understand complex codebases, uncover missing requirements before coding, evaluate competing architectural tradeoffs, debate and record engineering decisions, track verified improvement tasks, and enforce proportionate Git and security guardrails as a supporting capability.
 
 ---
 
-## Why CrossVerify 10X?
+## Why CrossVerify?
 
-- **Break Same-Family Blind Spots:** Automatically enforces cross-family model selection (`openai`, `anthropic`, `google`, local `ollama`, etc.) so an AI coding agent never grades its own homework.
-- **Production-Grade AI Coding Security Gate:**
+- **Multi-Model Software Engineering Intelligence:** Pair your primary coding agent with independent model families (`openai`, `anthropic`, `google`, local `ollama`, etc.) across the full engineering lifecycle—understanding systems, catching blind spots early, evaluating architecture tradeoffs, and tracking decisions through verified completion.
+- **Proportionate Delivery & Security Guardrails (Supporting Capability):**
   - Deterministic 3-stage verification (`code_delivery`, `design_or_plan`, `general_artifact`, and strict two-way blind `option_selection`) evaluated by a pure Gate `v2.0` engine.
-  - Dual-layer enforcement via universal `PreToolUse` hooks (multi-dialect POSIX/PowerShell/CMD shell parser) and native Git `pre-commit` / `pre-push` hooks.
+  - Operator-governed `git_policy` (`protected` fresh-install default, `legacy`, `advisory`, `strict`) enforced via universal `PreToolUse` hooks (multi-dialect POSIX/PowerShell/CMD shell parser) and native Git `pre-commit` / `pre-push` hooks, paired with operator-configured `autonomy` boundaries (`advisory`, `collaborative` default, `autonomous`).
   - Cryptographically snapshot-bound `PassBinding`, human-only interactive TTY sign-off (`crossverify approve`), and passphrase-enrolled short-lived emergency overrides (`crossverify override`, bound to exact workspace/refs/`RemoteRef`/`TargetBranch`; `CROSSVERIFY_SKIP_HOOK=1` is permanently disabled).
 - **Multi-Provider, Egress-Governed & Budget-Bounded:**
   - Native support for **5 provider adapters** (`magpie`, `openai_compat`, `anthropic`, `google_gemini`, `ollama`) with circuit breakers, jittered retries, and heterogeneous failover.
   - Per-workspace `egress_policy` (`local_only`, `allowed_providers`, `allowed_hosts`), fail-closed HTTP 3xx redirect blocking, digest-bound `TranscriptRecipientBinding` warm-resume, Dual-Plane secret redaction, and provider-backed audit-wide `cost_budget_usd` admission.
-- **Structured Multi-Model Collaborative Engineering (5 Additive MCP Tools):**
+- **Structured Multi-Model Collaboration (5 Additive MCP Tools):**
   - **`verify_baseline`** — Pre-rationale functional requirements extraction & gap diffing before coding starts.
   - **`verify_findings`** — Claim-unique canonical findings, server-observed evidence validation, and deterministic SHA-256 audit replay.
   - **`verify_discuss`** — Bounded 5-round technical debates with fresh-evidence withdrawal checks and stalemate tie-breaking.
   - **`verify_decide`** — Append-only SHA-256 digest-bound engineering decision records.
   - **`verify_tasks`** — Dependency-checked improvement tasks with optimistic CAS revisions, isolated materialized-snapshot command verification, and live post-closure drift detection.
 
-> **Hard Security Boundary (`INV-1`):** Collaboration outputs (`verify_baseline`, `verify_findings`, `verify_discuss`, `verify_decide`, `verify_tasks`) are **strictly advisory** for Git delivery authorization. They NEVER mint `PassBinding`, NEVER modify `HumanApproval`, and NEVER bypass `code_delivery` Git commit/push/merge hooks.
+> **Hard Security Boundary (`INV-1`):** Collaboration outputs (`verify_baseline`, `verify_findings`, `verify_discuss`, `verify_decide`, `verify_tasks`) are **strictly advisory** for Git delivery authorization. They NEVER mint `PassBinding`, NEVER modify `HumanApproval`, and NEVER bypass active `code_delivery` Git commit/push/merge gates.
 
 ---
 
@@ -47,14 +47,20 @@ cp bin/crossverify "$HOME/.local/bin/crossverify"
 "$HOME/.local/bin/crossverify" version
 ```
 
-### 2. Configure Multi-Provider `config.yaml`
+### 2. Initialize & Configure `config.yaml`
 
-Place your configuration at:
+Bootstrap a fresh operator configuration with `crossverify init` (writes `protected` `git_policy` and `collaborative` `autonomy` defaults to your global operator config without touching existing secrets):
+
+```sh
+crossverify init
+```
+
+Operator configuration locations:
 - **Windows:** `%APPDATA%\crossverify\config.yaml`
 - **macOS / Linux:** `~/.config/crossverify/config.yaml`
 - *(Or set `CROSSVERIFY_CONFIG=/path/to/config.yaml`)*
 
-CrossVerify separates on-disk `RawConfig` from in-memory resolved `RuntimeConfig` so `${ENV_VAR}` placeholders are **never** expanded back to disk when commands like `crossverify trust add` update `config.yaml`.
+CrossVerify separates on-disk `RawConfig` from in-memory resolved `RuntimeConfig` so `${ENV_VAR}` placeholders are **never** expanded back to disk when commands like `crossverify trust add` update `config.yaml`. Both `git_policy` and `autonomy` are exclusively operator-configured in the global config and are **never** loaded from repo-local `.crossverify.yaml`.
 
 ```yaml
 # All 5 supported provider types: magpie, openai_compat, anthropic, google_gemini, ollama
@@ -121,6 +127,26 @@ defaults:
   reverify_scope: failing_only          # failing_only | all
   allow_same_family: false
 
+git_policy:
+  mode: protected                       # protected (fresh-install default) | legacy | advisory | strict
+  protected_branches: ["main", "master"] # Literal (case-insensitive) or path.Match globs (e.g. "release/*")
+  protected_ref_patterns: []            # Optional full-ref patterns (e.g. ["refs/tags/v*"])
+  pass_ttl_minutes: 480                 # PASS binding TTL (480m in protected default; 60m in legacy)
+  human_approval_ttl_minutes: 60        # Separate TTL for human `crossverify approve` sign-offs
+  gate_non_protected_force_push: false
+  gate_non_protected_deletes: false
+
+autonomy:
+  mode: collaborative                   # advisory | collaborative (default) | autonomous
+  allow_writes: false                   # Explicit operator opt-in required for write actions
+  allow_unconfined_test_subprocesses: false
+  require_confirmation_for:
+    - destructive_ops
+    - irreversible_migrations
+    - major_architecture_changes
+    - external_publish_or_deploy
+    - outside_workspace
+
 models:
   - alias: claude-opus
     family: anthropic
@@ -174,6 +200,33 @@ For full desktop setup (Antigravity plugin bundle, Codex Desktop, Claude Code, `
 
 ---
 
+## Operator Governance: `git_policy` & `autonomy`
+
+CrossVerify separates **where Git gates apply** (`git_policy`) from **what operational autonomy an agent has** (`autonomy`). Both sections live strictly in the global operator `config.yaml` (`RawConfig` / `RuntimeConfig`) and are ignored if placed in repo-local `.crossverify.yaml`.
+
+### `git_policy` Modes & TTLs
+
+| Mode | Scope & Behavior | Typical Use |
+|---|---|---|
+| `protected` *(fresh-install default via `crossverify init`)* | Feature-branch commits, merges, and non-protected pushes run freely without blocking; commits, merges, and pushes targeting `protected_branches` (default `["main", "master"]`, supports `path.Match` globs) or `protected_ref_patterns` stay gated. Optional `gate_non_protected_force_push` and `gate_non_protected_deletes` add extra branch safety. | Default daily engineering workflow on feature branches with protected release/main branches. |
+| `legacy` *(upgrade-compatible default when `git_policy.mode` is unset)* | Preserves existing behavior: allows local feature-branch commits while gating `git push` and direct `main`/`master` commits and merges. | Existing installations upgrading without `git_policy` configured. |
+| `advisory` | Non-blocking observation/reporting mode for Git operations; does not block commits, merges, or pushes. | Evaluation, onboarding, or advisory-only workflows. |
+| `strict` *(or `CROSSVERIFY_HOOK_MODE=strict`)* | Opt-in maximum gating: requires verification on every local commit across all branches, plus merges and pushes. | High-assurance repositories requiring per-commit verification. |
+
+`git_policy` also configures independent lifetimes for **`pass_ttl_minutes`** (default `480` in `protected`, `60` in `legacy`) and **`human_approval_ttl_minutes`** (default `60`).
+
+### `autonomy` Modes & Confirmation Boundaries
+
+| Field | Values / Default | Purpose |
+|---|---|---|
+| `autonomy.mode` | `advisory` \| `collaborative` *(default)* \| `autonomous` | Controls whether CrossVerify operates purely as an advisor, collaborates with explicit human checkpoints, or executes bounded autonomous workflows. |
+| `autonomy.allow_writes` | `false` *(default)* | Explicit operator permission required before agent-driven write operations are permitted. |
+| `autonomy.allow_unconfined_test_subprocesses` | `false` *(default)* | Keeps test subprocesses confined by default unless explicitly opted in by the operator. |
+| `autonomy.exec_sandbox_wrapper` | `[]string` *(optional)* | Optional argv wrapper (e.g., `["bwrap", ...]`) for sandboxed command execution. |
+| `autonomy.require_confirmation_for` | `["destructive_ops", "irreversible_migrations", "major_architecture_changes", "external_publish_or_deploy", "outside_workspace"]` | Explicit high-impact action classes that always require operator confirmation. |
+
+---
+
 ## 5 Supported Provider Adapters
 
 | Provider `type` | Default `base_url` | Supported `api_format`(s) | Discovery Endpoint | Cost / Egress Notes |
@@ -224,6 +277,7 @@ Logical reviewer specializations are decoupled from physical models. Pass explic
 ## CLI Subcommands Reference
 
 ```text
+crossverify init                            Bootstrap fresh operator config (protected git_policy + collaborative autonomy)
 crossverify mcp                             Run Stdio MCP server (Antigravity, Codex, Claude)
 crossverify audit [flags]                   Run a 3-stage verification audit (--roles, --cost-budget, --idempotency-key, ...)
 crossverify reverify --id <id> [flags]      Continue an audit (--triage-only, --cold-start, --cost-budget, ...)

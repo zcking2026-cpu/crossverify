@@ -757,8 +757,9 @@ func isSafeStaticDotNetCall(t shellToken, allowAlreadyScannedCmdSub bool) bool {
 		baseType = baseType[:comma]
 	}
 	baseType = strings.ToLower(strings.TrimSpace(baseType))
-	if baseType == "scriptblock" || baseType == "powershell" ||
-		strings.HasSuffix(baseType, ".scriptblock") || strings.HasSuffix(baseType, ".powershell") {
+	if baseType == "scriptblock" || baseType == "powershell" || baseType == "process" ||
+		strings.HasSuffix(baseType, ".scriptblock") || strings.HasSuffix(baseType, ".powershell") ||
+		strings.HasSuffix(baseType, ".process") {
 		return false
 	}
 	afterSep := v[sep+2:]
@@ -1131,4 +1132,178 @@ func isPowerShellScalarAssign(tokens []shellToken) (rhsStart string, isScalarLit
 	}
 	covered := allCmdSubsCoveredByParent(tokens, rhsToks)
 	return rhsStr, isSafePowerShellExprRHS(rhsToks, covered), true
+}
+
+var psPredicateCompOps = map[string]bool{
+	"-eq": true, "-ne": true, "-gt": true, "-ge": true, "-lt": true, "-le": true,
+	"-like": true, "-notlike": true, "-match": true, "-notmatch": true,
+	"-ceq": true, "-cne": true, "-cgt": true, "-cge": true, "-clt": true, "-cle": true,
+	"-clike": true, "-cnotlike": true, "-cmatch": true, "-cnotmatch": true,
+	"-ieq": true, "-ine": true, "-igt": true, "-ige": true, "-ilt": true, "-ile": true,
+	"-ilike": true, "-inotlike": true, "-imatch": true, "-inotmatch": true,
+	"-in": true, "-notin": true, "-contains": true, "-notcontains": true,
+	"-is": true, "-isnot": true,
+}
+
+func isPlainUnquotedPSTok(tok shellToken) bool {
+	return !tok.quoted && !tok.leadQuoted() && (tok.raw == "" || tok.raw == tok.val)
+}
+
+func isSafePSPipelineProp(tok shellToken) bool {
+	if !isPlainUnquotedPSTok(tok) {
+		return false
+	}
+	s := tok.val
+	for strings.HasPrefix(s, "!") {
+		s = s[1:]
+	}
+	var rest string
+	if strings.HasPrefix(s, "$_") {
+		rest = s[2:]
+	} else if len(s) >= len("$psitem") && strings.EqualFold(s[:len("$psitem")], "$psitem") {
+		rest = s[len("$psitem"):]
+	} else {
+		return false
+	}
+	for len(rest) > 0 {
+		if rest[0] != '.' {
+			return false
+		}
+		rest = rest[1:]
+		if len(rest) == 0 || !isIdentStartByte(rest[0]) {
+			return false
+		}
+		j := 1
+		for j < len(rest) && isIdentContByte(rest[j]) {
+			j++
+		}
+		rest = rest[j:]
+	}
+	return true
+}
+
+func isSafePSPredicateCompOp(tok shellToken) bool {
+	if !isPlainUnquotedPSTok(tok) || tok.hasExpand {
+		return false
+	}
+	return psPredicateCompOps[strings.ToLower(tok.val)]
+}
+
+func isSafePSPredicateLogicalOp(tok shellToken) bool {
+	if !isPlainUnquotedPSTok(tok) || tok.hasExpand {
+		return false
+	}
+	switch strings.ToLower(tok.val) {
+	case "-and", "-or", "-xor":
+		return true
+	}
+	return false
+}
+
+func isSafePSPredicateNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i = 1
+		if i >= len(s) {
+			return false
+		}
+	}
+	intStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == intStart {
+		return false
+	}
+	if i == len(s) {
+		return true
+	}
+	if s[i] != '.' {
+		return false
+	}
+	i++
+	fracStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return i > fracStart && i == len(s)
+}
+
+func isSafePSPredicateLiteralOperand(tok shellToken) bool {
+	if tok.quoted {
+		if tok.hasCmdSub || len(tok.cmdSubs) > 0 || tok.hasExpand || tok.hasPctExpand {
+			return false
+		}
+		if tok.raw != "" && !isSafePSQuotedLiteral(tok.raw, false) {
+			return false
+		}
+		return true
+	}
+	if !isPlainUnquotedPSTok(tok) {
+		return false
+	}
+	if !tok.hasExpand && isSafePSPredicateNumber(tok.val) {
+		return true
+	}
+	switch strings.ToLower(tok.val) {
+	case "$true", "$false", "$null":
+		return true
+	}
+	return false
+}
+
+// isSafePSPipelinePredicateExpr strictly validates pure PowerShell pipeline-item
+// predicate/property expressions inside scriptblocks (e.g. Where-Object / ForEach-Object):
+//
+//	Expr := Term (LogicalOp Term)*
+//	Term := ('!' | '-not')* (PipelineProp (CompOp LiteralOperand)?)
+func isSafePSPipelinePredicateExpr(tokens []shellToken) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	for _, tok := range tokens {
+		if tok.isBlock || tok.isParenExpr || tok.hasCmdSub || len(tok.cmdSubs) > 0 ||
+			tok.hasInputRedir || tok.hasPctExpand || len(tok.commaElems) > 0 {
+			return false
+		}
+	}
+	idx := 0
+	parseTerm := func() bool {
+		for idx < len(tokens) {
+			t := tokens[idx]
+			if isPlainUnquotedPSTok(t) && !t.hasExpand && (t.val == "!" || strings.EqualFold(t.val, "-not")) {
+				idx++
+				continue
+			}
+			break
+		}
+		if idx >= len(tokens) || !isSafePSPipelineProp(tokens[idx]) {
+			return false
+		}
+		idx++
+		if idx < len(tokens) && isSafePSPredicateCompOp(tokens[idx]) {
+			idx++
+			if idx >= len(tokens) || !isSafePSPredicateLiteralOperand(tokens[idx]) {
+				return false
+			}
+			idx++
+		}
+		return true
+	}
+	if !parseTerm() {
+		return false
+	}
+	for idx < len(tokens) {
+		if !isSafePSPredicateLogicalOp(tokens[idx]) {
+			return false
+		}
+		idx++
+		if !parseTerm() {
+			return false
+		}
+	}
+	return idx == len(tokens)
 }

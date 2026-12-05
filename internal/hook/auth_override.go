@@ -260,3 +260,138 @@ func verifyMergeOverride(
 		AuthorizedBy: "human_override",
 	}, nil
 }
+
+func (a *Authorizer) authorizeDeletedPushRefs(
+	resolved ResolvedGitTarget,
+	gatedDeleted []TargetRefSpec,
+	deleteProtected bool,
+	overrideToken string,
+	now time.Time,
+) AuthDecision {
+	if len(gatedDeleted) == 0 {
+		return AuthDecision{Allowed: true, Code: DenialNone}
+	}
+	names := make([]string, 0, len(gatedDeleted))
+	for _, d := range gatedDeleted {
+		names = append(names, d.RemoteRef)
+	}
+	if strings.TrimSpace(overrideToken) == "" {
+		if deleteProtected {
+			return AuthDecision{
+				Allowed: false,
+				Code:    DenialNoValidPass,
+				Reason:  fmt.Sprintf("CrossVerify push gate: deleting protected ref(s) (%s) is blocked by git_policy. Obtain a human terminal override via `crossverify override` or delete the ref directly outside agent automation.", strings.Join(names, ", ")),
+			}
+		}
+		return AuthDecision{
+			Allowed: false,
+			Code:    DenialNoValidPass,
+			Reason:  fmt.Sprintf("CrossVerify push gate: deleting remote ref(s) (%s) is blocked by git_policy (gate_non_protected_deletes). Obtain a human terminal override via `crossverify override`.", strings.Join(names, ", ")),
+		}
+	}
+
+	normRepo, err := config.NormalizeWorkspacePath(resolved.RepoRoot)
+	if err != nil {
+		return AuthDecision{
+			Allowed: false,
+			Code:    DenialGitTargetError,
+			Reason:  fmt.Sprintf("CrossVerify push gate: could not normalize workspace path %q: %v", resolved.RepoRoot, err),
+		}
+	}
+	normSelectedGitDir := ""
+	if resolved.SelectedGitDir != "" {
+		ng, gerr := config.NormalizeWorkspacePath(resolved.SelectedGitDir)
+		if gerr != nil {
+			return AuthDecision{
+				Allowed: false,
+				Code:    DenialGitTargetError,
+				Reason:  fmt.Sprintf("CrossVerify push gate: could not normalize selected Git directory %q: %v", resolved.SelectedGitDir, gerr),
+			}
+		}
+		normSelectedGitDir = ng
+	}
+
+	store, serr := session.NewStore(a.sessionsDir)
+	if serr != nil {
+		return AuthDecision{
+			Allowed: false,
+			Code:    DenialGitTargetError,
+			Reason:  fmt.Sprintf("CrossVerify push gate: failed to open sessions store: %v", serr),
+		}
+	}
+
+	authPath := strings.TrimSpace(a.overrideAuthPath)
+	if authPath == "" {
+		var perr error
+		authPath, perr = session.DefaultOverrideAuthPath()
+		if perr != nil {
+			return AuthDecision{
+				Allowed: false,
+				Code:    DenialOverrideInvalid,
+				Reason:  fmt.Sprintf("CrossVerify push gate: failed resolving human override auth path (%v).", perr),
+			}
+		}
+	}
+
+	rec, verr := store.VerifyHumanOverrideToken(overrideToken, authPath, now)
+	if verr != nil {
+		code := DenialOverrideInvalid
+		switch {
+		case errors.Is(verr, session.ErrOverrideRevoked):
+			code = DenialOverrideRevoked
+		case errors.Is(verr, session.ErrOverrideExpired):
+			code = DenialOverrideExpired
+		}
+		return AuthDecision{
+			Allowed: false,
+			Code:    code,
+			Reason:  fmt.Sprintf("CrossVerify push gate: %v.", verr),
+		}
+	}
+
+	recNormWS, werr := config.NormalizeWorkspacePath(rec.WorkspacePath)
+	recNormGD, gerr := config.NormalizeWorkspacePath(rec.GitDir)
+	if werr != nil || gerr != nil || !equalNormalizedPaths(recNormWS, normRepo) || !equalNormalizedPaths(recNormGD, normSelectedGitDir) {
+		return AuthDecision{
+			Allowed: false,
+			Code:    DenialOverrideRepoMismatch,
+			Reason:  fmt.Sprintf("CrossVerify push gate: human override %s is bound to workspace %q (git-dir=%q), not %q (git-dir=%q).", rec.OverrideID, rec.WorkspacePath, rec.GitDir, normRepo, normSelectedGitDir),
+		}
+	}
+
+	if err := session.ValidateHumanOverrideRecordForAction(rec, string(DeliveryPush)); err != nil {
+		code := DenialOverrideInvalid
+		if errors.Is(err, session.ErrOverrideActionMismatch) {
+			code = DenialOverrideActionMismatch
+		}
+		return AuthDecision{
+			Allowed: false,
+			Code:    code,
+			Reason:  fmt.Sprintf("CrossVerify push gate: %v.", err),
+		}
+	}
+
+	for _, delSpec := range gatedDeleted {
+		matched := false
+		for _, authRef := range rec.AuthorizedRefs {
+			if authRef.RemoteRef == delSpec.RemoteRef || (authRef.RemoteRef == "" && authRef.Ref == delSpec.RemoteRef) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return AuthDecision{
+				Allowed: false,
+				Code:    DenialRefMismatch,
+				Reason:  fmt.Sprintf("CrossVerify push gate: deleting protected ref %q is not authorized by human override %s.", delSpec.RemoteRef, rec.OverrideID),
+			}
+		}
+	}
+
+	return AuthDecision{
+		Allowed:      true,
+		Code:         DenialNone,
+		AuditID:      rec.OverrideID,
+		AuthorizedBy: "human_override",
+	}
+}

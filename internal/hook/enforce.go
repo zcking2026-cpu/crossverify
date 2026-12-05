@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"crossverify/internal/config"
 )
 
 func gitTargetOptionsCacheKey(opts GitTargetOptions) string {
@@ -67,6 +69,14 @@ func gitTargetOptionsCacheKey(opts GitTargetOptions) string {
 	return b.String()
 }
 
+// HookOptions configures PreToolUse, pre-commit, and pre-push hook execution.
+type HookOptions struct {
+	SessionsDir      string
+	OverrideAuthPath string
+	Format           PreToolFormat
+	PolicyConfigPath string
+}
+
 // isStrictCommitGateMode reports whether every-commit gating (on all branches, including feature/WIP
 // branches) is explicitly enabled via CROSSVERIFY_HOOK_MODE=strict or CROSSVERIFY_STRICT_COMMIT_GATE=1.
 func isStrictCommitGateMode() bool {
@@ -107,13 +117,23 @@ func RunPreToolWithOverrideAuth(stdin io.Reader, stdout, stderr io.Writer, sessi
 // RunPreToolWithOverrideAuthAndFormat handles PreToolUse hook payloads using an explicit
 // overrideAuthPath and launcher-configured PreToolFormat wire protocol.
 func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writer, sessionsDir, overrideAuthPath string, format PreToolFormat) int {
+	return RunPreToolWithOptions(stdin, stdout, stderr, HookOptions{
+		SessionsDir:      sessionsDir,
+		OverrideAuthPath: overrideAuthPath,
+		Format:           format,
+	})
+}
+
+// RunPreToolWithOptions handles PreToolUse hook payloads using explicit HookOptions,
+// including optional operator PolicyConfigPath resolution.
+func RunPreToolWithOptions(stdin io.Reader, stdout, stderr io.Writer, opts HookOptions) int {
 	if stdout == nil {
 		stdout = io.Discard
 	}
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	normalizedFormat, err := ParsePreToolFormat(string(format))
+	normalizedFormat, err := ParsePreToolFormat(string(opts.Format))
 	if err != nil {
 		fmt.Fprintf(stderr, "CrossVerify PreToolUse gate: %s; failing closed.\n", RedactSensitiveTokens(err.Error()))
 		return 2
@@ -160,7 +180,7 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 	})
 
 	// Unconditionally block agents from self-approving or self-overriding via `crossverify approve` / `crossverify override`
-	// (even through shell wrappers).
+	// (even through shell wrappers and even in advisory mode).
 	if parseRes.ForbiddenCmd != "" {
 		if strings.Contains(strings.ToLower(parseRes.ForbiddenCmd), "override") {
 			return reply(false, "CrossVerify policy: 'crossverify override' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve or self-override audits.")
@@ -184,9 +204,20 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 		return reply(true, "")
 	}
 
-	strictMode := isStrictCommitGateMode()
+	policyPath, pathCode, pathErr := resolvePolicyConfigPathForHook(opts.SessionsDir, opts.PolicyConfigPath)
+	if pathCode != DenialNone {
+		return reply(false, pathErr)
+	}
+	policy, policyCode, policyErr := ResolveEffectiveHookPolicy(policyPath)
+	if policyCode != DenialNone {
+		return reply(false, policyErr)
+	}
+	if policy.Mode == config.GitPolicyModeAdvisory {
+		return reply(true, "")
+	}
+
 	now := time.Now().UTC()
-	auth := NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath)
+	auth := NewAuthorizerWithOverrideAuth(opts.SessionsDir, opts.OverrideAuthPath)
 	repoCtxCache := make(map[string]ResolvedGitTarget)
 
 	for _, tgt := range parseRes.Targets {
@@ -222,19 +253,35 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 		resolved := resolveGitTargetWithContext(baseCtx, targetOpts, action, tgt.pushSpec, tgt.targetRefs, tgt.branchHint, tgt.branchHintCreated, tgt.branchHintDetached)
 
 		gated := false
+		deleteProtected := false
 		switch action {
 		case DeliveryPush:
-			gated = resolved.ResolutionErr != "" || !resolved.DeleteOnly
+			if policy.Mode == config.GitPolicyModeProtected && policy.GateNonProtectedForcePush && resolved.ResolutionErr == "" {
+				populatePreToolPushAncestry(&resolved)
+			}
+			gated, deleteProtected = evaluatePushPolicy(policy, &resolved)
 		case DeliveryCommit:
-			gated = resolved.ResolutionErr != "" || strictMode || !resolved.BranchKnown || isProtectedTrunkBranch(resolved.Branch)
+			gated = shouldGateCommit(policy, &resolved)
 		case DeliveryMerge:
-			gated = resolved.ResolutionErr != "" || !resolved.BranchKnown || isProtectedTrunkBranch(resolved.Branch)
+			gated = shouldGateMerge(policy, &resolved)
 		}
 		if !gated {
 			continue
 		}
 		if resolved.ResolutionErr != "" {
 			return reply(false, resolved.ResolutionErr)
+		}
+
+		if action == DeliveryPush {
+			if gatedDeleted := gatedDeletedPushRefs(policy, &resolved); len(gatedDeleted) > 0 {
+				delDec := auth.authorizeDeletedPushRefs(resolved, gatedDeleted, deleteProtected, tgt.overrideToken, now)
+				if !delDec.Allowed {
+					return reply(false, delDec.Reason)
+				}
+				if len(resolved.TargetRefSpecs) == 0 {
+					continue
+				}
+			}
 		}
 
 		var branchState TargetBranchState
@@ -270,6 +317,8 @@ func RunPreToolWithOverrideAuthAndFormat(stdin io.Reader, stdout, stderr io.Writ
 			ConfigEnvUnset:      tgt.configEnvUnset,
 			ConfigEnvIgnoreProc: tgt.configEnvIgnoreProc,
 			ConfigEnvErr:        tgt.configEnvErr,
+			PassTTL:             policy.PassTTL,
+			HumanApprovalTTL:    policy.HumanApprovalTTL,
 			Now:                 now,
 		}, &resolved)
 		if !dec.Allowed {
@@ -288,10 +337,33 @@ func RunGitPreCommit(workspaceDir string, stdout, stderr io.Writer, sessionsDir 
 // RunGitPreCommitWithOverrideAuth enforces the commit gate using an explicit overrideAuthPath
 // (empty overrideAuthPath resolves the OS-homed DefaultOverrideAuthPath in production).
 func RunGitPreCommitWithOverrideAuth(workspaceDir string, stdout, stderr io.Writer, sessionsDir, overrideAuthPath string) int {
+	return RunGitPreCommitWithOptions(workspaceDir, stdout, stderr, HookOptions{
+		SessionsDir:      sessionsDir,
+		OverrideAuthPath: overrideAuthPath,
+	})
+}
+
+// RunGitPreCommitWithOptions enforces the Git pre-commit hook using explicit HookOptions,
+// including optional operator PolicyConfigPath resolution.
+func RunGitPreCommitWithOptions(workspaceDir string, stdout, stderr io.Writer, opts HookOptions) int {
 	_ = stdout
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	policyPath, pathCode, pathErr := resolvePolicyConfigPathForHook(opts.SessionsDir, opts.PolicyConfigPath)
+	if pathCode != DenialNone {
+		fmt.Fprintln(stderr, RedactSensitiveTokens(pathErr))
+		return 1
+	}
+	policy, policyCode, policyErr := ResolveEffectiveHookPolicy(policyPath)
+	if policyCode != DenialNone {
+		fmt.Fprintln(stderr, RedactSensitiveTokens(policyErr))
+		return 1
+	}
+	if policy.Mode == config.GitPolicyModeAdvisory {
+		return 0
+	}
+
 	if strings.TrimSpace(workspaceDir) == "" {
 		wd, err := os.Getwd()
 		if err != nil || strings.TrimSpace(wd) == "" {
@@ -311,7 +383,7 @@ func RunGitPreCommitWithOverrideAuth(workspaceDir string, stdout, stderr io.Writ
 		IndexFile: activeIndex,
 	}, DeliveryCommit, pushTargetSpec{}, nil, "", false, false)
 
-	if !isStrictCommitGateMode() && resolved.ResolutionErr == "" && resolved.BranchKnown && !isProtectedTrunkBranch(resolved.Branch) {
+	if !shouldGateCommit(policy, &resolved) {
 		return 0
 	}
 	if resolved.ResolutionErr != "" {
@@ -319,14 +391,16 @@ func RunGitPreCommitWithOverrideAuth(workspaceDir string, stdout, stderr io.Writ
 		return 1
 	}
 
-	dec := NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath).authorizeDeliveryWithResolved(DeliveryRequest{
-		Action:        DeliveryCommit,
-		WorkDir:       workspaceDir,
-		GitDir:        activeGitDir,
-		WorkTree:      activeWorkTree,
-		IndexFile:     activeIndex,
-		OverrideToken: strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN")),
-		Now:           time.Now().UTC(),
+	dec := NewAuthorizerWithOverrideAuth(opts.SessionsDir, opts.OverrideAuthPath).authorizeDeliveryWithResolved(DeliveryRequest{
+		Action:           DeliveryCommit,
+		WorkDir:          workspaceDir,
+		GitDir:           activeGitDir,
+		WorkTree:         activeWorkTree,
+		IndexFile:        activeIndex,
+		OverrideToken:    strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN")),
+		PassTTL:          policy.PassTTL,
+		HumanApprovalTTL: policy.HumanApprovalTTL,
+		Now:              time.Now().UTC(),
 	}, &resolved)
 	if !dec.Allowed {
 		fmt.Fprintln(stderr, RedactSensitiveTokens(dec.Reason))
@@ -347,10 +421,30 @@ func RunGitPrePush(workspaceDir string, stdin io.Reader, stdout, stderr io.Write
 // RunGitPrePushWithOverrideAuth enforces the push gate using an explicit overrideAuthPath
 // (empty overrideAuthPath resolves the OS-homed DefaultOverrideAuthPath in production).
 func RunGitPrePushWithOverrideAuth(workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, sessionsDir, overrideAuthPath string) int {
+	return RunGitPrePushWithOptions(workspaceDir, stdin, stdout, stderr, HookOptions{
+		SessionsDir:      sessionsDir,
+		OverrideAuthPath: overrideAuthPath,
+	})
+}
+
+// RunGitPrePushWithOptions enforces the Git pre-push hook using explicit HookOptions,
+// including optional operator PolicyConfigPath resolution and shared push policy evaluation.
+func RunGitPrePushWithOptions(workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, opts HookOptions) int {
 	_ = stdout
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	policyPath, pathCode, pathErr := resolvePolicyConfigPathForHook(opts.SessionsDir, opts.PolicyConfigPath)
+	if pathCode != DenialNone {
+		fmt.Fprintln(stderr, RedactSensitiveTokens(pathErr))
+		return 1
+	}
+	policy, policyCode, policyErr := ResolveEffectiveHookPolicy(policyPath)
+	if policyCode != DenialNone {
+		fmt.Fprintln(stderr, RedactSensitiveTokens(policyErr))
+		return 1
+	}
+
 	var raw []byte
 	if stdin != nil {
 		var err error
@@ -365,13 +459,16 @@ func RunGitPrePushWithOverrideAuth(workspaceDir string, stdin io.Reader, stdout,
 		}
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	specs, deleteOnly, parseErr := parseGitPrePushLines(lines)
+	specs, deleted, deleteOnly, parseErr := parseGitPrePushLinesDetailed(lines)
 	if parseErr != "" {
 		fmt.Fprintln(stderr, RedactSensitiveTokens(parseErr))
 		return 1
 	}
 	// Git passes empty stdin to pre-push when 0 refs need updating (already up-to-date).
-	if len(specs) == 0 && !deleteOnly {
+	if len(specs) == 0 && len(deleted) == 0 && !deleteOnly {
+		return 0
+	}
+	if policy.Mode == config.GitPolicyModeAdvisory {
 		return 0
 	}
 
@@ -387,17 +484,57 @@ func RunGitPrePushWithOverrideAuth(workspaceDir string, stdin io.Reader, stdout,
 	activeGitDir := resolveActiveGitIndexPath(os.Getenv("GIT_DIR"), workspaceDir)
 	activeWorkTree := resolveActiveGitIndexPath(os.Getenv("GIT_WORK_TREE"), workspaceDir)
 
-	dec := NewAuthorizerWithOverrideAuth(sessionsDir, overrideAuthPath).AuthorizeDelivery(DeliveryRequest{
-		Action:         DeliveryPush,
-		WorkDir:        workspaceDir,
-		GitDir:         activeGitDir,
-		WorkTree:       activeWorkTree,
-		IndexFile:      activeIndex,
-		TargetRefSpecs: specs,
-		DeleteOnly:     deleteOnly,
-		OverrideToken:  strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN")),
-		Now:            time.Now().UTC(),
-	})
+	resolved := resolveRepoContext(GitTargetOptions{
+		WorkDir:   workspaceDir,
+		GitDir:    activeGitDir,
+		WorkTree:  activeWorkTree,
+		IndexFile: activeIndex,
+	}, string(DeliveryPush))
+	resolved.TargetRefSpecs = specs
+	resolved.DeletedRefSpecs = deleted
+	resolved.DeleteOnly = deleteOnly
+
+	if policy.Mode == config.GitPolicyModeProtected && policy.GateNonProtectedForcePush && resolved.ResolutionErr == "" {
+		populatePrePushStdinAncestry(&resolved)
+	}
+
+	gated, deleteProtected := evaluatePushPolicy(policy, &resolved)
+	if !gated {
+		return 0
+	}
+	if resolved.ResolutionErr != "" {
+		fmt.Fprintln(stderr, RedactSensitiveTokens(resolved.ResolutionErr))
+		return 1
+	}
+
+	now := time.Now().UTC()
+	overrideToken := strings.TrimSpace(os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN"))
+	auth := NewAuthorizerWithOverrideAuth(opts.SessionsDir, opts.OverrideAuthPath)
+
+	if gatedDeleted := gatedDeletedPushRefs(policy, &resolved); len(gatedDeleted) > 0 {
+		delDec := auth.authorizeDeletedPushRefs(resolved, gatedDeleted, deleteProtected, overrideToken, now)
+		if !delDec.Allowed {
+			fmt.Fprintln(stderr, RedactSensitiveTokens(delDec.Reason))
+			return 1
+		}
+		if len(resolved.TargetRefSpecs) == 0 {
+			return 0
+		}
+	}
+
+	dec := auth.authorizeDeliveryWithResolved(DeliveryRequest{
+		Action:           DeliveryPush,
+		WorkDir:          workspaceDir,
+		GitDir:           activeGitDir,
+		WorkTree:         activeWorkTree,
+		IndexFile:        activeIndex,
+		TargetRefSpecs:   resolved.TargetRefSpecs,
+		DeleteOnly:       resolved.DeleteOnly,
+		OverrideToken:    overrideToken,
+		PassTTL:          policy.PassTTL,
+		HumanApprovalTTL: policy.HumanApprovalTTL,
+		Now:              now,
+	}, &resolved)
 	if !dec.Allowed {
 		fmt.Fprintln(stderr, RedactSensitiveTokens(dec.Reason))
 		return 1

@@ -26,13 +26,6 @@ import (
 	"crossverify/internal/types"
 )
 
-type baselineInFlight struct {
-	fingerprint string
-	done        chan struct{}
-	resp        *transport.BaselineResponse
-	err         error
-}
-
 type baselineCoordinator struct {
 	cfg           *config.Config
 	store         *session.Store
@@ -40,8 +33,7 @@ type baselineCoordinator struct {
 	baselineStore *session.BaselineStore
 	engines       *engine.Registry
 
-	mu       sync.Mutex
-	inFlight map[string]*baselineInFlight
+	inFlight inFlightTracker[*transport.BaselineResponse]
 }
 
 func newBaselineCoordinator(
@@ -69,7 +61,6 @@ func newBaselineCoordinator(
 		collab:        collabStore,
 		baselineStore: baselineStore,
 		engines:       engines,
-		inFlight:      map[string]*baselineInFlight{},
 	}
 }
 
@@ -157,49 +148,6 @@ func (bc *baselineCoordinator) resolveWorkspaceAndSession(reqWorkspace, reqAudit
 	return normWS, auditID, sess, cs, nil
 }
 
-func (bc *baselineCoordinator) acquireInFlight(scopeKey, fingerprint string) (*baselineInFlight, bool, error) {
-	if scopeKey == "" {
-		return nil, true, nil
-	}
-	bc.mu.Lock()
-	if cur, exists := bc.inFlight[scopeKey]; exists {
-		if cur.fingerprint != fingerprint {
-			bc.mu.Unlock()
-			displayKey := scopeKey
-			if idx := strings.LastIndexByte(displayKey, '\x00'); idx >= 0 {
-				displayKey = displayKey[idx+1:]
-			}
-			return nil, false, fmt.Errorf("IDEMPOTENCY_CONFLICT: %w: key %q already in flight with different parameters", session.ErrIdempotencyConflict, displayKey)
-		}
-		bc.mu.Unlock()
-		return cur, false, nil
-	}
-	entry := &baselineInFlight{
-		fingerprint: fingerprint,
-		done:        make(chan struct{}),
-	}
-	if bc.inFlight == nil {
-		bc.inFlight = map[string]*baselineInFlight{}
-	}
-	bc.inFlight[scopeKey] = entry
-	bc.mu.Unlock()
-	return entry, true, nil
-}
-
-func (bc *baselineCoordinator) releaseInFlight(scopeKey string, entry *baselineInFlight, resp *transport.BaselineResponse, err error) {
-	if scopeKey == "" || entry == nil {
-		return
-	}
-	entry.resp = resp
-	entry.err = err
-	bc.mu.Lock()
-	if bc.inFlight[scopeKey] == entry {
-		delete(bc.inFlight, scopeKey)
-	}
-	bc.mu.Unlock()
-	close(entry.done)
-}
-
 func (bc *baselineCoordinator) createBaseline(
 	ctx context.Context,
 	req transport.BaselineRequest,
@@ -228,7 +176,7 @@ func (bc *baselineCoordinator) createBaseline(
 		scopeKey = normWS + "\x00verify_baseline\x00" + idempKey
 		fp = computeBaselineRequestFingerprint(normWS, req)
 
-		entry, owner, cerr := bc.acquireInFlight(scopeKey, fp)
+		entry, owner, cerr := bc.inFlight.acquire(scopeKey, fp)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -239,7 +187,7 @@ func (bc *baselineCoordinator) createBaseline(
 					return nil, entry.err
 				}
 				if entry.resp != nil && entry.resp.Baseline != nil {
-					cp := cloneAnalysisBaseline(*entry.resp.Baseline)
+					cp := types.CloneAnalysisBaseline(*entry.resp.Baseline)
 					resp := buildBaselineCreateResponse(auditID, cs, sess, &cp, detailMode, true, entry.resp.Warnings)
 					if resp.CollaborationState == "" && entry.resp.CollaborationState != "" {
 						resp.CollaborationState = entry.resp.CollaborationState
@@ -253,7 +201,7 @@ func (bc *baselineCoordinator) createBaseline(
 		var resultResp *transport.BaselineResponse
 		var resultErr error
 		defer func() {
-			bc.releaseInFlight(scopeKey, entry, resultResp, resultErr)
+			bc.inFlight.release(scopeKey, entry, resultResp, resultErr)
 		}()
 
 		resp, rerr := bc.createBaselineInner(ctx, normWS, auditID, sess, cs, req, hostClientName, detailMode, scopeKey, fp, onProgress)
@@ -566,7 +514,7 @@ func (bc *baselineCoordinator) createBaselineInner(
 					return nil, fmt.Errorf("commit baseline idempotency intent %s: %w", reservedBaselineID, cerr)
 				}
 				committedIntent = true
-				cp := cloneAnalysisBaseline(recDisk.Baseline)
+				cp := types.CloneAnalysisBaseline(recDisk.Baseline)
 				return buildBaselineCreateResponse(auditID, releasedCS, sess, &cp, detailMode, true, nil), nil
 			}
 			if cerr := bc.baselineStore.CommitIdempotencyIntent(scopeKey, fp, reservedBaselineID); cerr != nil {
@@ -582,7 +530,7 @@ func (bc *baselineCoordinator) createBaselineInner(
 
 	updatedCS := cs
 	if auditID != "" && bc.collab != nil {
-		adoptedCopy := cloneAnalysisBaseline(baseline)
+		adoptedCopy := types.CloneAnalysisBaseline(baseline)
 		var replayOtherID string
 		releasedCS, uerr := bc.collab.ReleaseCollabAttempt(auditID, attemptID, "completed", "", func(st *persistence.CollabState) error {
 			var rerr error
@@ -616,7 +564,7 @@ func (bc *baselineCoordinator) createBaselineInner(
 		committedIntent = true
 	}
 
-	cp := cloneAnalysisBaseline(baseline)
+	cp := types.CloneAnalysisBaseline(baseline)
 	warnings = appendUniqueWarnings(warnings, out.Warnings...)
 	return buildBaselineCreateResponse(auditID, updatedCS, sess, &cp, detailMode, false, warnings), nil
 }
@@ -630,7 +578,7 @@ func ensureBaselineInSlice(st *persistence.CollabState, bsl types.AnalysisBaseli
 			return
 		}
 	}
-	st.Baselines = append(st.Baselines, cloneAnalysisBaseline(bsl))
+	st.Baselines = append(st.Baselines, types.CloneAnalysisBaseline(bsl))
 }
 
 func reconcileBaselineAdoptionInState(
@@ -644,7 +592,7 @@ func reconcileBaselineAdoptionInState(
 		now = time.Now().UTC()
 	}
 	ensureCollabInitializedWithSession(st, sess, now)
-	adoptedCopy := cloneAnalysisBaseline(bsl)
+	adoptedCopy := types.CloneAnalysisBaseline(bsl)
 	if opKey != "" {
 		if prev, receiptExists := st.AppliedOpIDs[opKey]; receiptExists {
 			if prev.RequestFingerprint != fp {
@@ -704,7 +652,7 @@ func (bc *baselineCoordinator) replayAndReconcileBaseline(
 		now := time.Now().UTC()
 		updated, uerr := bc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
 			ensureCollabInitializedWithSession(st, sess, now)
-			adoptedCopy := cloneAnalysisBaseline(rec.Baseline)
+			adoptedCopy := types.CloneAnalysisBaseline(rec.Baseline)
 			if opKey != "" {
 				if prev, receiptExists := st.AppliedOpIDs[opKey]; receiptExists {
 					if prev.RequestFingerprint != fp {
@@ -740,7 +688,7 @@ func (bc *baselineCoordinator) replayAndReconcileBaseline(
 		}
 		reconciledCS = updated
 	}
-	cp := cloneAnalysisBaseline(rec.Baseline)
+	cp := types.CloneAnalysisBaseline(rec.Baseline)
 	return buildBaselineCreateResponse(auditID, reconciledCS, sess, &cp, detailMode, true, nil), nil
 }
 
@@ -762,7 +710,7 @@ func (bc *baselineCoordinator) getBaseline(req transport.BaselineRequest, detail
 	if baselineID != "" {
 		rec, err := bc.baselineStore.Load(baselineID)
 		if err == nil && rec != nil {
-			cp := cloneAnalysisBaseline(rec.Baseline)
+			cp := types.CloneAnalysisBaseline(rec.Baseline)
 			var cs *persistence.CollabState
 			if auditID != "" && bc.collab != nil {
 				cs, _ = bc.collab.Load(auditID)
@@ -790,7 +738,7 @@ func (bc *baselineCoordinator) getBaseline(req transport.BaselineRequest, detail
 			if cerr == nil && cs != nil {
 				for _, b := range cs.Baselines {
 					if b.ID == baselineID {
-						cp := cloneAnalysisBaseline(b)
+						cp := types.CloneAnalysisBaseline(b)
 						return &transport.BaselineResponse{
 							BaselineID:         cp.ID,
 							AuditID:            auditID,
@@ -835,7 +783,7 @@ func (bc *baselineCoordinator) getBaseline(req transport.BaselineRequest, detail
 			list = cloneBaselinesList(cs.Baselines)
 			for i := range list {
 				if list[i].ID == activeID {
-					cp := cloneAnalysisBaseline(list[i])
+					cp := types.CloneAnalysisBaseline(list[i])
 					active = &cp
 					break
 				}
@@ -866,7 +814,7 @@ func (bc *baselineCoordinator) getBaseline(req transport.BaselineRequest, detail
 		var latest *types.AnalysisBaseline
 		latestID := ""
 		if len(baselines) > 0 {
-			cp := cloneAnalysisBaseline(baselines[0])
+			cp := types.CloneAnalysisBaseline(baselines[0])
 			latest = &cp
 			latestID = cp.ID
 		}
@@ -910,7 +858,7 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 		if cs != nil {
 			for _, b := range cs.Baselines {
 				if b.ID == baselineID {
-					cp := cloneAnalysisBaseline(b)
+					cp := types.CloneAnalysisBaseline(b)
 					target = &cp
 					break
 				}
@@ -924,13 +872,13 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 			if rec == nil {
 				return nil, fmt.Errorf("baseline %q not found", baselineID)
 			}
-			cp := cloneAnalysisBaseline(rec.Baseline)
+			cp := types.CloneAnalysisBaseline(rec.Baseline)
 			target = &cp
 		}
 	} else if cs != nil && cs.ActiveBaselineID != "" {
 		for _, b := range cs.Baselines {
 			if b.ID == cs.ActiveBaselineID {
-				cp := cloneAnalysisBaseline(b)
+				cp := types.CloneAnalysisBaseline(b)
 				target = &cp
 				break
 			}
@@ -991,7 +939,7 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 				}
 			}
 			if !foundBaseline {
-				st.Baselines = append(st.Baselines, cloneAnalysisBaseline(*target))
+				st.Baselines = append(st.Baselines, types.CloneAnalysisBaseline(*target))
 			}
 			if strings.TrimSpace(st.ActiveBaselineID) == "" {
 				st.ActiveBaselineID = target.ID
@@ -1027,7 +975,7 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 		}
 		var cp *types.AnalysisBaseline
 		if detailMode == "full" {
-			bcp := cloneAnalysisBaseline(*target)
+			bcp := types.CloneAnalysisBaseline(*target)
 			cp = &bcp
 		}
 		return &transport.BaselineResponse{
@@ -1053,7 +1001,7 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 	warnings = appendUniqueWarnings(warnings, cmpWarnings...)
 	var cp *types.AnalysisBaseline
 	if detailMode == "full" {
-		bcp := cloneAnalysisBaseline(*target)
+		bcp := types.CloneAnalysisBaseline(*target)
 		cp = &bcp
 	}
 	return &transport.BaselineResponse{
@@ -1287,7 +1235,7 @@ func cloneBaselinesList(in []types.AnalysisBaseline) []types.AnalysisBaseline {
 	}
 	out := make([]types.AnalysisBaseline, len(in))
 	for i, b := range in {
-		out[i] = cloneAnalysisBaseline(b)
+		out[i] = types.CloneAnalysisBaseline(b)
 	}
 	return out
 }
@@ -1318,7 +1266,7 @@ func buildBaselineCreateResponse(
 			cp.Items = slices.Clone(baseline.Items)
 			outBaseline = &cp
 		} else {
-			cp := cloneAnalysisBaseline(*baseline)
+			cp := types.CloneAnalysisBaseline(*baseline)
 			outBaseline = &cp
 		}
 	}
