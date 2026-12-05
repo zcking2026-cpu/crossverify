@@ -114,6 +114,99 @@ func CloneTaskVerificationProof(src TaskVerificationProof) TaskVerificationProof
 	return dst
 }
 
+// CloneFileEditOps returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneFileEditOps(src []FileEditOp) []FileEditOp {
+	if src == nil {
+		return nil
+	}
+	dst := make([]FileEditOp, len(src))
+	copy(dst, src)
+	return dst
+}
+
+// CloneTaskExecutionPlan returns a deep copy of src.
+func CloneTaskExecutionPlan(src TaskExecutionPlan) TaskExecutionPlan {
+	dst := src
+	dst.TargetPaths = CloneStringSlice(src.TargetPaths)
+	dst.Edits = CloneFileEditOps(src.Edits)
+	dst.VerifyCommandIDs = CloneStringSlice(src.VerifyCommandIDs)
+	dst.ConsequentialReasons = CloneStringSlice(src.ConsequentialReasons)
+	return dst
+}
+
+// ClonePromotionIntent returns a deep copy of src.
+func ClonePromotionIntent(src *PromotionIntent) *PromotionIntent {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.TargetFiles = CloneStringSlice(src.TargetFiles)
+	dst.PreWriteHashes = CloneStringMap(src.PreWriteHashes)
+	dst.ExpectedPostWriteHashes = CloneStringMap(src.ExpectedPostWriteHashes)
+	return &dst
+}
+
+// ClonePromotionRecoveryEntries returns a deep copy of src, preserving nil vs non-nil empty slices.
+func ClonePromotionRecoveryEntries(src []PromotionRecoveryEntry) []PromotionRecoveryEntry {
+	if src == nil {
+		return nil
+	}
+	dst := make([]PromotionRecoveryEntry, len(src))
+	copy(dst, src)
+	return dst
+}
+
+// CloneExecutedCommandResults returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneExecutedCommandResults(src []ExecutedCommandResult) []ExecutedCommandResult {
+	if src == nil {
+		return nil
+	}
+	dst := make([]ExecutedCommandResult, len(src))
+	for i, res := range src {
+		cp := res
+		cp.Command = CloneStringSlice(res.Command)
+		dst[i] = cp
+	}
+	return dst
+}
+
+// CloneTaskExecutionAttempt returns a deep copy of src.
+func CloneTaskExecutionAttempt(src TaskExecutionAttempt) TaskExecutionAttempt {
+	dst := src
+	dst.TargetFiles = CloneStringSlice(src.TargetFiles)
+	dst.Edits = CloneFileEditOps(src.Edits)
+	dst.VerifyCommandIDs = CloneStringSlice(src.VerifyCommandIDs)
+	dst.CommandResults = CloneExecutedCommandResults(src.CommandResults)
+	dst.ConsequentialReasons = CloneStringSlice(src.ConsequentialReasons)
+	dst.PromotionIntent = ClonePromotionIntent(src.PromotionIntent)
+	dst.RecoveryEntries = ClonePromotionRecoveryEntries(src.RecoveryEntries)
+	dst.Warnings = CloneStringSlice(src.Warnings)
+	if src.CompletedAt != nil {
+		ts := *src.CompletedAt
+		dst.CompletedAt = &ts
+	}
+	return dst
+}
+
+// CloneTaskExecutionAttempts returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneTaskExecutionAttempts(src []TaskExecutionAttempt) []TaskExecutionAttempt {
+	if src == nil {
+		return nil
+	}
+	dst := make([]TaskExecutionAttempt, len(src))
+	for i, attempt := range src {
+		dst[i] = CloneTaskExecutionAttempt(attempt)
+	}
+	return dst
+}
+
+// CloneWorkspaceExecutionLease returns a deep copy of src.
+func CloneWorkspaceExecutionLease(src WorkspaceExecutionLease) WorkspaceExecutionLease {
+	dst := src
+	dst.PromotionIntent = ClonePromotionIntent(src.PromotionIntent)
+	return dst
+}
+
 // CloneImprovementTask returns a deep copy of src.
 func CloneImprovementTask(src ImprovementTask) ImprovementTask {
 	dst := src
@@ -133,6 +226,11 @@ func CloneImprovementTask(src ImprovementTask) ImprovementTask {
 		dst.History = make([]TaskTransition, len(src.History))
 		copy(dst.History, src.History)
 	}
+	if src.ActiveExecution != nil {
+		cp := CloneTaskExecutionAttempt(*src.ActiveExecution)
+		dst.ActiveExecution = &cp
+	}
+	dst.ExecutionHistory = CloneTaskExecutionAttempts(src.ExecutionHistory)
 	return dst
 }
 

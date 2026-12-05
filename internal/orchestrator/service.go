@@ -99,6 +99,7 @@ type Service struct {
 	idempStore     *session.IdempotencyStore
 	profileStore   *session.ProfileStore
 	knowledgeStore *session.KnowledgeStore
+	execLeaseStore *session.ExecutionLeaseStore
 	engines        *engine.Registry
 
 	locks       *session.KeyedMutex
@@ -130,6 +131,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	idempStore := session.NewIdempotencyStore(sessionsDir)
 	profileStore := session.NewProfileStore(sessionsDir)
 	knowledgeStore := session.NewKnowledgeStore(sessionsDir)
+	execLeaseStore := session.NewExecutionLeaseStore(sessionsDir)
 	locks := session.NewKeyedMutex()
 	jobs := newJobManagerWithStore(store)
 	seams := &orchestratorTestSeams{}
@@ -180,6 +182,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	findings.setProfileStore(profileStore)
 	tasks := newTasksCoordinator(cfg, store, collabStore)
 	intelCoord := newIntelCoordinator(cfg, store, collabStore, knowledgeStore, engines, sessionsDir)
+	tasks.setExecutionIntegration(execLeaseStore, knowledgeStore, intelCoord, sessionsDir)
 	discuss.setIntelCoordinator(intelCoord)
 	coordinator.setIntelCoordinator(intelCoord)
 	return &Service{
@@ -191,6 +194,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		idempStore:            idempStore,
 		profileStore:          profileStore,
 		knowledgeStore:        knowledgeStore,
+		execLeaseStore:        execLeaseStore,
 		engines:               engines,
 		locks:                 locks,
 		jobs:                  jobs,
@@ -316,6 +320,182 @@ func (s *Service) KnowledgeStore() *session.KnowledgeStore {
 		return nil
 	}
 	return s.knowledgeStore
+}
+
+func (s *Service) ExecutionLeaseStore() *session.ExecutionLeaseStore {
+	if s == nil {
+		return nil
+	}
+	return s.execLeaseStore
+}
+
+// StartupRecoveryReport summarizes orphaned workspace execution leases recovered or
+// quarantined during Service.RecoverOnStartup.
+type StartupRecoveryReport struct {
+	QuarantinedLeases  []types.WorkspaceExecutionLease `json:"quarantined_leases,omitempty"`
+	ReleasedDeadLeases []types.WorkspaceExecutionLease `json:"released_dead_leases,omitempty"`
+	UpdatedTasks       []string                        `json:"updated_tasks,omitempty"`
+}
+
+var errStartupRecoverNoOp = errors.New("startup recovery no-op")
+
+// RecoverOnStartup scans persisted workspace execution leases without creating missing
+// directories, quarantines any dead-PID PROMOTING leases, releases dead-PID non-promoting
+// leases, and reconciles affected task execution states in CollabStore.
+func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
+	if s == nil || s.execLeaseStore == nil {
+		return nil, errors.New("execution lease store is not initialized")
+	}
+	quarantined, releasedDead, err := s.execLeaseStore.RecoverAllLeases()
+	if err != nil {
+		return nil, fmt.Errorf("recover workspace execution leases: %w", err)
+	}
+	report := &StartupRecoveryReport{
+		QuarantinedLeases:  quarantined,
+		ReleasedDeadLeases: releasedDead,
+	}
+	if s.collabStore == nil {
+		return report, nil
+	}
+
+	updatedSet := make(map[string]bool)
+	recordUpdatedTask := func(taskID string) {
+		if taskID == "" || updatedSet[taskID] {
+			return
+		}
+		updatedSet[taskID] = true
+		report.UpdatedTasks = append(report.UpdatedTasks, taskID)
+	}
+
+	for _, lease := range quarantined {
+		if lease.PromotionIntent == nil || lease.PromotionIntent.Status != types.PromotionIntentInterrupted {
+			continue
+		}
+		auditID := strings.TrimSpace(lease.AuditID)
+		taskID := strings.TrimSpace(lease.TaskID)
+		if auditID == "" || taskID == "" {
+			continue
+		}
+		if _, lerr := s.collabStore.LoadArtifactFree(auditID); lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("load collaboration state %s for quarantined lease recovery: %w", auditID, lerr)
+		}
+		_, uerr := s.collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			idx := findTaskIdxByID(st.Tasks, taskID)
+			if idx < 0 {
+				return errStartupRecoverNoOp
+			}
+			t := &st.Tasks[idx]
+			now := time.Now().UTC()
+			if t.ActiveExecution == nil {
+				if strings.TrimSpace(lease.AttemptID) == "" {
+					return errStartupRecoverNoOp
+				}
+				t.ActiveExecution = &types.TaskExecutionAttempt{
+					AttemptID:       lease.AttemptID,
+					TaskID:          t.ID,
+					TaskRevision:    int(t.Revision),
+					Status:          types.TaskExecPromotionInterrupted,
+					TargetFiles:     slices.Clone(lease.PromotionIntent.TargetFiles),
+					PromotionIntent: types.ClonePromotionIntent(lease.PromotionIntent),
+					LastError:       lease.QuarantinedReason,
+					StartedAt:       lease.AcquiredAt,
+					UpdatedAt:       now,
+				}
+				t.UpdatedAt = now
+				return nil
+			}
+			ae := t.ActiveExecution
+			if strings.TrimSpace(lease.AttemptID) != "" && strings.TrimSpace(ae.AttemptID) != "" && ae.AttemptID != lease.AttemptID {
+				return errStartupRecoverNoOp
+			}
+			if ae.Status == types.TaskExecRolledBack || ae.Status == types.TaskExecRollbackConflict || ae.Status == types.TaskExecPromoted {
+				return errStartupRecoverNoOp
+			}
+			alreadyMarked := ae.Status == types.TaskExecPromotionInterrupted &&
+				ae.PromotionIntent != nil &&
+				ae.PromotionIntent.Status == types.PromotionIntentInterrupted
+			if alreadyMarked {
+				return errStartupRecoverNoOp
+			}
+			ae.Status = types.TaskExecPromotionInterrupted
+			ae.UpdatedAt = now
+			if ae.PromotionIntent == nil {
+				ae.PromotionIntent = types.ClonePromotionIntent(lease.PromotionIntent)
+			} else {
+				ae.PromotionIntent.Status = types.PromotionIntentInterrupted
+				ae.PromotionIntent.UpdatedAt = now
+			}
+			if strings.TrimSpace(ae.LastError) == "" && strings.TrimSpace(lease.QuarantinedReason) != "" {
+				ae.LastError = lease.QuarantinedReason
+			}
+			t.UpdatedAt = now
+			return nil
+		})
+		if uerr != nil {
+			if errors.Is(uerr, errStartupRecoverNoOp) {
+				continue
+			}
+			return nil, fmt.Errorf("update task %s in audit %s for quarantined lease recovery: %w", taskID, auditID, uerr)
+		}
+		recordUpdatedTask(taskID)
+	}
+
+	for _, lease := range releasedDead {
+		auditID := strings.TrimSpace(lease.AuditID)
+		taskID := strings.TrimSpace(lease.TaskID)
+		if auditID == "" || taskID == "" {
+			continue
+		}
+		if _, lerr := s.collabStore.LoadArtifactFree(auditID); lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("load collaboration state %s for dead lease recovery: %w", auditID, lerr)
+		}
+		_, uerr := s.collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			idx := findTaskIdxByID(st.Tasks, taskID)
+			if idx < 0 {
+				return errStartupRecoverNoOp
+			}
+			t := &st.Tasks[idx]
+			if t.ActiveExecution == nil {
+				return errStartupRecoverNoOp
+			}
+			ae := t.ActiveExecution
+			if strings.TrimSpace(lease.AttemptID) != "" && strings.TrimSpace(ae.AttemptID) != "" && ae.AttemptID != lease.AttemptID {
+				return errStartupRecoverNoOp
+			}
+			switch ae.Status {
+			case types.TaskExecPromoted,
+				types.TaskExecRolledBack,
+				types.TaskExecRollbackConflict,
+				types.TaskExecFailed,
+				types.TaskExecInterrupted,
+				types.TaskExecPromotionInterrupted:
+				return errStartupRecoverNoOp
+			}
+			now := time.Now().UTC()
+			ae.Status = types.TaskExecInterrupted
+			ae.UpdatedAt = now
+			if strings.TrimSpace(ae.LastError) == "" {
+				ae.LastError = "owner process died during task execution"
+			}
+			t.UpdatedAt = now
+			return nil
+		})
+		if uerr != nil {
+			if errors.Is(uerr, errStartupRecoverNoOp) {
+				continue
+			}
+			return nil, fmt.Errorf("update task %s in audit %s for dead lease recovery: %w", taskID, auditID, uerr)
+		}
+		recordUpdatedTask(taskID)
+	}
+
+	return report, nil
 }
 
 func (s *Service) Project(ctx context.Context, req transport.ProjectRequest, onProgress engine.ProgressCallback) (*transport.ProjectResponse, error) {

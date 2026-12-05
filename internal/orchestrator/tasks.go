@@ -28,9 +28,13 @@ import (
 )
 
 type tasksCoordinator struct {
-	cfg    *config.Config
-	store  *session.Store
-	collab *session.CollabStore
+	cfg         *config.Config
+	store       *session.Store
+	collab      *session.CollabStore
+	execLease   *session.ExecutionLeaseStore
+	knowledge   *session.KnowledgeStore
+	intel       *intelCoordinator
+	sessionsDir string
 
 	inFlight inFlightTracker[*transport.TasksResponse]
 }
@@ -39,14 +43,58 @@ func newTasksCoordinator(cfg *config.Config, store *session.Store, collabStore *
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
-	if collabStore == nil && store != nil {
-		collabStore = session.NewCollabStore(filepath.Dir(store.SessionPath("probe")))
+	sessionsDir := ""
+	if store != nil {
+		sessionsDir = filepath.Dir(store.SessionPath("probe"))
+		if collabStore == nil {
+			collabStore = session.NewCollabStore(sessionsDir)
+		}
+	}
+	var execLease *session.ExecutionLeaseStore
+	if sessionsDir != "" {
+		execLease = session.NewExecutionLeaseStore(sessionsDir)
 	}
 	return &tasksCoordinator{
-		cfg:    cfg,
-		store:  store,
-		collab: collabStore,
+		cfg:         cfg,
+		store:       store,
+		collab:      collabStore,
+		execLease:   execLease,
+		sessionsDir: sessionsDir,
 	}
+}
+
+func (tc *tasksCoordinator) setExecutionIntegration(
+	execLease *session.ExecutionLeaseStore,
+	knowledge *session.KnowledgeStore,
+	intelCoord *intelCoordinator,
+	sessionsDir string,
+) {
+	if tc == nil {
+		return
+	}
+	tc.execLease = execLease
+	tc.knowledge = knowledge
+	tc.intel = intelCoord
+	if strings.TrimSpace(sessionsDir) != "" {
+		tc.sessionsDir = strings.TrimSpace(sessionsDir)
+	}
+}
+
+func (tc *tasksCoordinator) effectiveSessionsDir() string {
+	if tc != nil && strings.TrimSpace(tc.sessionsDir) != "" {
+		return tc.sessionsDir
+	}
+	if tc != nil && tc.store != nil {
+		return filepath.Dir(tc.store.SessionPath("probe"))
+	}
+	return session.DefaultSessionsDir()
+}
+
+func (tc *tasksCoordinator) effectiveExecLeaseStore() *session.ExecutionLeaseStore {
+	if tc != nil && tc.execLease != nil {
+		return tc.execLease
+	}
+	return session.NewExecutionLeaseStore(tc.effectiveSessionsDir())
 }
 
 func (tc *tasksCoordinator) Tasks(ctx context.Context, req transport.TasksRequest) (*transport.TasksResponse, error) {
@@ -59,7 +107,7 @@ func (tc *tasksCoordinator) Tasks(ctx context.Context, req transport.TasksReques
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if action == "" {
-		return nil, errors.New("action is required (create|list|get|update|verify)")
+		return nil, errors.New("action is required (create|list|get|update|verify|plan|execute|pause|resume|rollback)")
 	}
 	detailMode, err := normalizeDetailMode(req.Detail, "full")
 	if err != nil {
@@ -112,8 +160,23 @@ func (tc *tasksCoordinator) Tasks(ctx context.Context, req transport.TasksReques
 	case "verify":
 		return tc.verifyTask(ctx, auditID, sess, req, detailMode)
 
+	case "plan":
+		return tc.planTask(ctx, auditID, sess, req, detailMode)
+
+	case "execute":
+		return tc.executeTask(ctx, auditID, sess, req, detailMode)
+
+	case "pause":
+		return tc.pauseTask(ctx, auditID, sess, req, detailMode)
+
+	case "resume":
+		return tc.resumeTask(ctx, auditID, sess, req, detailMode)
+
+	case "rollback":
+		return tc.rollbackTask(ctx, auditID, sess, req, detailMode)
+
 	default:
-		return nil, fmt.Errorf("unsupported verify_tasks action %q (expected create|list|get|update|verify)", req.Action)
+		return nil, fmt.Errorf("unsupported verify_tasks action %q (expected create|list|get|update|verify|plan|execute|pause|resume|rollback)", req.Action)
 	}
 }
 
@@ -784,9 +847,26 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	if err != nil {
 		return nil, err
 	}
-	sb, trustedCmds, warnings, err := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg)
-	if err != nil {
-		return nil, err
+	var (
+		sb          *sandbox.Sandbox
+		pol         *config.ResolvedWorkspacePolicy
+		trustedCmds map[string]types.VerifyCommand
+		warnings    []string
+	)
+	isAgentAuthored := targetTask.ActiveExecution != nil || len(targetTask.ExecutionHistory) > 0
+	if isAgentAuthored {
+		if oerr := config.ValidateNoWorkspaceStoreOverlap(normWS, tc.effectiveSessionsDir()); oerr != nil {
+			return nil, oerr
+		}
+		sb, pol, trustedCmds, warnings, err = buildStrictWorkspaceSandbox(normWS, sess.AuditType, tc.cfg)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		sb, trustedCmds, warnings, err = buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Capture live snapshot S_verify BEFORE claiming attempt or running proofs.
@@ -839,9 +919,15 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			if !ok || len(cmd.Cmd) == 0 {
 				return nil, fmt.Errorf("verify_command_id %q is not in trusted workspace commands", cid)
 			}
+			if isAgentAuthored && !cmd.ExecutionSafe {
+				return nil, fmt.Errorf("%w: %s", sandbox.ErrCommandNotExecutionSafe, cid)
+			}
 		}
 
 		denyGlobs := config.ResolveProjectDenyGlobs(tc.cfg, normWS)
+		if isAgentAuthored && pol != nil {
+			denyGlobs = pol.DenyGlobs
+		}
 		mat, merr := collab.MaterializeSnapshotDir(normWS, nil, liveSnap.fullFileHashes, denyGlobs...)
 		if merr != nil {
 			return nil, merr
@@ -853,8 +939,39 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			return nil, fmt.Errorf("build materialized verification sandbox: %w", serr)
 		}
 
+		var matTmpDir string
+		if isAgentAuthored {
+			tmpRoot, terr := os.MkdirTemp("", "cv-task-verify-tmp-*")
+			if terr != nil {
+				return nil, fmt.Errorf("create materialized verify tmp dir: %w", terr)
+			}
+			if evalTmp, eerr := filepath.EvalSymlinks(tmpRoot); eerr == nil {
+				tmpRoot = filepath.Clean(evalTmp)
+			}
+			matTmpDir = tmpRoot
+			defer func() {
+				_ = os.RemoveAll(matTmpDir)
+			}()
+		}
+
 		for _, cid := range cmdIDs {
-			execRes, rerr := matSB.RunVerifyCommand(ctx, cid)
+			var (
+				execRes     sandbox.VerifyExecResult
+				cmdWarnings []string
+				rerr        error
+			)
+			if isAgentAuthored {
+				execRes, cmdWarnings, rerr = matSB.RunVerifyCommandConfined(ctx, cid, sandbox.ConfinedExecOptions{
+					StagingDir:           mat.Dir,
+					StagingTmpDir:        matTmpDir,
+					Wrapper:              tc.cfg.Autonomy.ExecSandboxWrapper,
+					AllowUnconfined:      tc.cfg.Autonomy.AllowUnconfinedTestSubprocesses,
+					RequireExecutionSafe: true,
+				})
+				warnings = appendUniqueWarnings(warnings, cmdWarnings...)
+			} else {
+				execRes, rerr = matSB.RunVerifyCommand(ctx, cid)
+			}
 			if rerr != nil {
 				return nil, fmt.Errorf("run materialized verify command %q: %w", cid, rerr)
 			}
@@ -2355,6 +2472,17 @@ func cloneTasksResponse(src *transport.TasksResponse) *transport.TasksResponse {
 	if src.Tasks != nil {
 		dst.Tasks = cloneImprovementTasks(src.Tasks)
 	}
+	if src.ExecutionPlan != nil {
+		pCopy := types.CloneTaskExecutionPlan(*src.ExecutionPlan)
+		dst.ExecutionPlan = &pCopy
+	}
+	if src.ActiveExecution != nil {
+		aCopy := types.CloneTaskExecutionAttempt(*src.ActiveExecution)
+		dst.ActiveExecution = &aCopy
+	}
+	if src.RecoveryEntries != nil {
+		dst.RecoveryEntries = types.ClonePromotionRecoveryEntries(src.RecoveryEntries)
+	}
 	dst.Warnings = types.CloneStringSlice(src.Warnings)
 	return &dst
 }
@@ -2427,23 +2555,32 @@ func buildTasksResponse(
 }
 
 func computeTasksRequestFingerprint(req transport.TasksRequest) string {
+	var edits []types.FileEditOp
+	if len(req.Edits) > 0 {
+		edits = types.CloneFileEditOps(req.Edits)
+	}
 	canonical := transport.TasksRequest{
-		Action:           strings.ToLower(strings.TrimSpace(req.Action)),
-		AuditID:          strings.TrimSpace(req.AuditID),
-		TaskID:           strings.TrimSpace(req.TaskID),
-		ExpectedRevision: req.ExpectedRevision,
-		Title:            strings.TrimSpace(req.Title),
-		Description:      strings.TrimSpace(req.Description),
-		DecisionID:       strings.TrimSpace(req.DecisionID),
-		FindingIDs:       emptyToNil(req.FindingIDs),
-		DependsOnTaskIDs: emptyToNil(req.DependsOnTaskIDs),
-		AffectedFiles:    emptyToNil(req.AffectedFiles),
-		VerificationMode: types.TaskVerificationMode(strings.ToLower(strings.TrimSpace(string(req.VerificationMode)))),
-		VerifyCommandIDs: emptyToNil(req.VerifyCommandIDs),
-		Status:           types.ImprovementTaskStatus(strings.ToUpper(strings.TrimSpace(string(req.Status)))),
-		Reason:           strings.TrimSpace(req.Reason),
-		ReReviewAuditID:  strings.TrimSpace(req.ReReviewAuditID),
-		ReReviewRound:    req.ReReviewRound,
+		Action:                 strings.ToLower(strings.TrimSpace(req.Action)),
+		AuditID:                strings.TrimSpace(req.AuditID),
+		TaskID:                 strings.TrimSpace(req.TaskID),
+		ExpectedRevision:       req.ExpectedRevision,
+		Title:                  strings.TrimSpace(req.Title),
+		Description:            strings.TrimSpace(req.Description),
+		DecisionID:             strings.TrimSpace(req.DecisionID),
+		FindingIDs:             emptyToNil(req.FindingIDs),
+		DependsOnTaskIDs:       emptyToNil(req.DependsOnTaskIDs),
+		AffectedFiles:          emptyToNil(req.AffectedFiles),
+		VerificationMode:       types.TaskVerificationMode(strings.ToLower(strings.TrimSpace(string(req.VerificationMode)))),
+		VerifyCommandIDs:       emptyToNil(req.VerifyCommandIDs),
+		Status:                 types.ImprovementTaskStatus(strings.ToUpper(strings.TrimSpace(string(req.Status)))),
+		Reason:                 strings.TrimSpace(req.Reason),
+		ReReviewAuditID:        strings.TrimSpace(req.ReReviewAuditID),
+		ReReviewRound:          req.ReReviewRound,
+		Edits:                  edits,
+		AttemptID:              strings.TrimSpace(req.AttemptID),
+		Reconcile:              req.Reconcile,
+		MaxDiagnosisIterations: req.MaxDiagnosisIterations,
+		AutonomyMode:           strings.ToLower(strings.TrimSpace(req.AutonomyMode)),
 		// Detail and IdempotencyKey excluded.
 	}
 	raw, _ := json.Marshal(canonical)

@@ -179,13 +179,21 @@ func RunPreToolWithOptions(stdin io.Reader, stdout, stderr io.Writer, opts HookO
 		RepoKeyResolver: resolveRepoKeysAdapter,
 	})
 
-	// Unconditionally block agents from self-approving or self-overriding via `crossverify approve` / `crossverify override`
-	// (even through shell wrappers and even in advisory mode).
+	// Unconditionally block agents from self-approving, self-confirming, or self-overriding via
+	// `crossverify approve`, `crossverify override`, `crossverify tasks approve`, or `crossverify tasks confirm`
+	// (even through shell wrappers and even in advisory or protected mode).
 	if parseRes.ForbiddenCmd != "" {
-		if strings.Contains(strings.ToLower(parseRes.ForbiddenCmd), "override") {
+		lowForb := strings.ToLower(parseRes.ForbiddenCmd)
+		switch {
+		case strings.Contains(lowForb, "override"):
 			return reply(false, "CrossVerify policy: 'crossverify override' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve or self-override audits.")
+		case lowForb == "crossverify tasks approve":
+			return reply(false, "CrossVerify policy: 'crossverify tasks approve' is restricted to interactive human approval in a local terminal. Agents must not self-approve task execution plans.")
+		case lowForb == "crossverify tasks confirm":
+			return reply(false, "CrossVerify policy: 'crossverify tasks confirm' is restricted to interactive human confirmation in a local terminal. Agents must not self-confirm task promotions.")
+		default:
+			return reply(false, "CrossVerify policy: 'crossverify approve' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve audits.")
 		}
-		return reply(false, "CrossVerify policy: 'crossverify approve' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve audits.")
 	}
 
 	if parseRes.Status == ParseUnsupported {

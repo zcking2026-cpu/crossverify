@@ -1307,3 +1307,631 @@ func TestPhase3AdditiveJSONOmitEmptyAndRoundTrip(t *testing.T) {
 		t.Fatalf("SynthesizedReport round-trip mismatch: got %#v, want %#v", decoded, report)
 	}
 }
+
+func TestPhase4TaskExecutionEnums(t *testing.T) {
+	statuses := AllTaskExecutionStatuses()
+	if len(statuses) != 12 {
+		t.Fatalf("AllTaskExecutionStatuses() len = %d, want 12", len(statuses))
+	}
+	seen := make(map[TaskExecutionStatus]bool, len(statuses))
+	for _, s := range statuses {
+		if !s.IsValid() {
+			t.Fatalf("TaskExecutionStatus %q expected valid", s)
+		}
+		if seen[s] {
+			t.Fatalf("duplicate TaskExecutionStatus %q in AllTaskExecutionStatuses()", s)
+		}
+		seen[s] = true
+	}
+	for _, bad := range []TaskExecutionStatus{"", "planned", "UNKNOWN"} {
+		if bad.IsValid() {
+			t.Fatalf("TaskExecutionStatus %q unexpectedly valid", bad)
+		}
+	}
+
+	for _, s := range []PromotionIntentStatus{
+		PromotionIntentPromoting,
+		PromotionIntentCommitted,
+		PromotionIntentInterrupted,
+		PromotionIntentRolledBack,
+		PromotionIntentRollbackConflict,
+	} {
+		if !s.IsValid() {
+			t.Fatalf("PromotionIntentStatus %q expected valid", s)
+		}
+	}
+	for _, bad := range []PromotionIntentStatus{"", "promoting", "UNKNOWN"} {
+		if bad.IsValid() {
+			t.Fatalf("PromotionIntentStatus %q unexpectedly valid", bad)
+		}
+	}
+
+	for _, s := range []WorkspaceExecutionLeaseStatus{WorkspaceLeaseActive, WorkspaceLeaseQuarantined} {
+		if !s.IsValid() {
+			t.Fatalf("WorkspaceExecutionLeaseStatus %q expected valid", s)
+		}
+	}
+	for _, bad := range []WorkspaceExecutionLeaseStatus{"", "active", "EXPIRED"} {
+		if bad.IsValid() {
+			t.Fatalf("WorkspaceExecutionLeaseStatus %q unexpectedly valid", bad)
+		}
+	}
+}
+
+func TestClonePhase4ExecutionTypes(t *testing.T) {
+	now := time.Unix(1700002000, 0).UTC()
+	completed := now.Add(2 * time.Minute)
+
+	// CloneFileEditOps
+	if got := CloneFileEditOps(nil); got != nil {
+		t.Fatalf("CloneFileEditOps(nil) = %#v, want nil", got)
+	}
+	if got := CloneFileEditOps([]FileEditOp{}); got == nil || len(got) != 0 {
+		t.Fatalf("CloneFileEditOps(empty) = %#v, want non-nil empty", got)
+	}
+	origEdits := []FileEditOp{
+		{Path: "a.go", Action: "modify", Content: "package a", ExpectedBaseSHA256: "sha-a"},
+	}
+	clonedEdits := CloneFileEditOps(origEdits)
+	if !reflect.DeepEqual(origEdits, clonedEdits) {
+		t.Fatalf("CloneFileEditOps mismatch: got %#v, want %#v", clonedEdits, origEdits)
+	}
+	clonedEdits[0].Path = "mut.go"
+	clonedEdits[0].Content = "mutated"
+	if origEdits[0].Path != "a.go" || origEdits[0].Content != "package a" {
+		t.Fatalf("mutating cloned FileEditOps mutated original: %#v", origEdits)
+	}
+
+	// CloneTaskExecutionPlan
+	origPlan := TaskExecutionPlan{
+		AttemptID:            "att-1",
+		TaskID:               "task-1",
+		TaskRevision:         2,
+		Summary:              "apply fix",
+		TargetPaths:          []string{"a.go"},
+		Edits:                []FileEditOp{{Path: "a.go", Action: "modify", Content: "v1", ExpectedBaseSHA256: "base1"}},
+		VerifyCommandIDs:     []string{"test"},
+		ConsequentialReasons: []string{"touches_auth"},
+		RequiresConfirmation: true,
+		CreatedAt:            now,
+	}
+	clonedPlan := CloneTaskExecutionPlan(origPlan)
+	if !reflect.DeepEqual(origPlan, clonedPlan) {
+		t.Fatalf("CloneTaskExecutionPlan mismatch: got %#v, want %#v", clonedPlan, origPlan)
+	}
+	clonedPlan.TargetPaths[0] = "b.go"
+	clonedPlan.Edits[0].Content = "v2"
+	clonedPlan.VerifyCommandIDs[0] = "lint"
+	clonedPlan.ConsequentialReasons[0] = "other"
+	if origPlan.TargetPaths[0] != "a.go" ||
+		origPlan.Edits[0].Content != "v1" ||
+		origPlan.VerifyCommandIDs[0] != "test" ||
+		origPlan.ConsequentialReasons[0] != "touches_auth" {
+		t.Fatalf("mutating cloned TaskExecutionPlan mutated original: %#v", origPlan)
+	}
+	nilPlan := CloneTaskExecutionPlan(TaskExecutionPlan{AttemptID: "nil"})
+	if nilPlan.TargetPaths != nil || nilPlan.Edits != nil || nilPlan.VerifyCommandIDs != nil || nilPlan.ConsequentialReasons != nil {
+		t.Fatalf("expected nil slices on TaskExecutionPlan to stay nil, got %#v", nilPlan)
+	}
+	emptyPlan := CloneTaskExecutionPlan(TaskExecutionPlan{
+		AttemptID:            "empty",
+		TargetPaths:          []string{},
+		Edits:                []FileEditOp{},
+		VerifyCommandIDs:     []string{},
+		ConsequentialReasons: []string{},
+	})
+	if emptyPlan.TargetPaths == nil || emptyPlan.Edits == nil || emptyPlan.VerifyCommandIDs == nil || emptyPlan.ConsequentialReasons == nil {
+		t.Fatalf("expected empty slices on TaskExecutionPlan to stay non-nil, got %#v", emptyPlan)
+	}
+
+	// ClonePromotionIntent
+	if got := ClonePromotionIntent(nil); got != nil {
+		t.Fatalf("ClonePromotionIntent(nil) = %#v, want nil", got)
+	}
+	origIntent := &PromotionIntent{
+		AttemptID:               "att-1",
+		WorkspaceHash:           "ws-hash",
+		AuditID:                 "aud-1",
+		TaskID:                  "task-1",
+		TaskRevision:            2,
+		OwnerPID:                1234,
+		Status:                  PromotionIntentPromoting,
+		TargetFiles:             []string{"a.go"},
+		PreWriteHashes:          map[string]string{"a.go": "pre-sha"},
+		ExpectedPostWriteHashes: map[string]string{"a.go": "post-sha"},
+		BackupBundlePath:        "/tmp/backup.tar",
+		BackupBundleSHA256:      "bundle-sha",
+		StartedAt:               now,
+		UpdatedAt:               now,
+	}
+	clonedIntent := ClonePromotionIntent(origIntent)
+	if !reflect.DeepEqual(origIntent, clonedIntent) {
+		t.Fatalf("ClonePromotionIntent mismatch: got %#v, want %#v", clonedIntent, origIntent)
+	}
+	if clonedIntent == origIntent {
+		t.Fatalf("ClonePromotionIntent returned identical pointer")
+	}
+	clonedIntent.TargetFiles[0] = "z.go"
+	clonedIntent.PreWriteHashes["a.go"] = "mut-pre"
+	clonedIntent.PreWriteHashes["b.go"] = "extra"
+	clonedIntent.ExpectedPostWriteHashes["a.go"] = "mut-post"
+	if origIntent.TargetFiles[0] != "a.go" ||
+		origIntent.PreWriteHashes["a.go"] != "pre-sha" ||
+		len(origIntent.PreWriteHashes) != 1 ||
+		origIntent.ExpectedPostWriteHashes["a.go"] != "post-sha" {
+		t.Fatalf("mutating cloned PromotionIntent mutated original: %#v", origIntent)
+	}
+	nilIntent := ClonePromotionIntent(&PromotionIntent{AttemptID: "nil"})
+	if nilIntent.TargetFiles != nil || nilIntent.PreWriteHashes != nil || nilIntent.ExpectedPostWriteHashes != nil {
+		t.Fatalf("expected nil collections on PromotionIntent to stay nil, got %#v", nilIntent)
+	}
+	emptyIntent := ClonePromotionIntent(&PromotionIntent{
+		AttemptID:               "empty",
+		TargetFiles:             []string{},
+		PreWriteHashes:          map[string]string{},
+		ExpectedPostWriteHashes: map[string]string{},
+	})
+	if emptyIntent.TargetFiles == nil || emptyIntent.PreWriteHashes == nil || emptyIntent.ExpectedPostWriteHashes == nil {
+		t.Fatalf("expected empty collections on PromotionIntent to stay non-nil, got %#v", emptyIntent)
+	}
+
+	// ClonePromotionRecoveryEntries
+	if got := ClonePromotionRecoveryEntries(nil); got != nil {
+		t.Fatalf("ClonePromotionRecoveryEntries(nil) = %#v, want nil", got)
+	}
+	if got := ClonePromotionRecoveryEntries([]PromotionRecoveryEntry{}); got == nil || len(got) != 0 {
+		t.Fatalf("ClonePromotionRecoveryEntries(empty) = %#v, want non-nil empty", got)
+	}
+	origEntries := []PromotionRecoveryEntry{
+		{Path: "a.go", Classification: "APPLIED", PreWriteSHA: "pre", ExpectedPostSHA: "post", LiveSHA: "post"},
+	}
+	clonedEntries := ClonePromotionRecoveryEntries(origEntries)
+	if !reflect.DeepEqual(origEntries, clonedEntries) {
+		t.Fatalf("ClonePromotionRecoveryEntries mismatch: got %#v, want %#v", clonedEntries, origEntries)
+	}
+	clonedEntries[0].Classification = "CONFLICTED"
+	if origEntries[0].Classification != "APPLIED" {
+		t.Fatalf("mutating cloned PromotionRecoveryEntries mutated original: %#v", origEntries)
+	}
+
+	// CloneExecutedCommandResults
+	if got := CloneExecutedCommandResults(nil); got != nil {
+		t.Fatalf("CloneExecutedCommandResults(nil) = %#v, want nil", got)
+	}
+	if got := CloneExecutedCommandResults([]ExecutedCommandResult{}); got == nil || len(got) != 0 {
+		t.Fatalf("CloneExecutedCommandResults(empty) = %#v, want non-nil empty", got)
+	}
+	origCmds := []ExecutedCommandResult{
+		{CommandID: "unit", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 0, Output: "ok"},
+		{CommandID: "empty-cmd", Command: []string{}, Status: "unavailable"},
+		{CommandID: "nil-cmd", Command: nil, Status: "unavailable"},
+	}
+	clonedCmds := CloneExecutedCommandResults(origCmds)
+	if !reflect.DeepEqual(origCmds, clonedCmds) {
+		t.Fatalf("CloneExecutedCommandResults mismatch: got %#v, want %#v", clonedCmds, origCmds)
+	}
+	clonedCmds[0].Command[1] = "vet"
+	if origCmds[0].Command[1] != "test" {
+		t.Fatalf("mutating cloned ExecutedCommandResults.Command mutated original: %#v", origCmds)
+	}
+	if clonedCmds[1].Command == nil || clonedCmds[2].Command != nil {
+		t.Fatalf("nil vs empty Command slice semantics broken: %#v", clonedCmds)
+	}
+
+	// CloneTaskExecutionAttempt & CloneTaskExecutionAttempts
+	origAttempt := TaskExecutionAttempt{
+		AttemptID:              "att-1",
+		TaskID:                 "task-1",
+		TaskRevision:           3,
+		AutonomyMode:           "supervised",
+		Status:                 TaskExecAwaitingConfirmation,
+		StagingDir:             "/tmp/stage-1",
+		BaseManifestSHA256:     "base-manifest",
+		StagedPatchSHA256:      "patch-sha",
+		TargetFiles:            []string{"a.go"},
+		Edits:                  []FileEditOp{{Path: "a.go", Action: "modify", Content: "old"}},
+		VerifyCommandIDs:       []string{"unit"},
+		CommandResults:         []ExecutedCommandResult{{CommandID: "unit", Command: []string{"go", "test"}, Status: "executed", ExitCode: 0, Output: "PASS"}},
+		DiagnosisIterations:    1,
+		MaxDiagnosisIterations: 3,
+		ConsequentialReasons:   []string{"security_sensitive"},
+		ConfirmationRequired:   true,
+		ConfirmationID:         "conf-1",
+		ApprovalID:             "appr-1",
+		PromotionIntent:        origIntent,
+		RecoveryEntries:        []PromotionRecoveryEntry{{Path: "a.go", Classification: "UNCHANGED", PreWriteSHA: "pre"}},
+		Warnings:               []string{"warn-1"},
+		LastError:              "none",
+		StartedAt:              now,
+		UpdatedAt:              now,
+		CompletedAt:            &completed,
+	}
+	clonedAttempt := CloneTaskExecutionAttempt(origAttempt)
+	if !reflect.DeepEqual(origAttempt, clonedAttempt) {
+		t.Fatalf("CloneTaskExecutionAttempt mismatch: got %#v, want %#v", clonedAttempt, origAttempt)
+	}
+	if clonedAttempt.PromotionIntent == origAttempt.PromotionIntent {
+		t.Fatalf("expected distinct PromotionIntent pointer on cloned attempt")
+	}
+	if clonedAttempt.CompletedAt == origAttempt.CompletedAt {
+		t.Fatalf("expected distinct CompletedAt pointer on cloned attempt")
+	}
+	clonedAttempt.TargetFiles[0] = "mut.go"
+	clonedAttempt.Edits[0].Content = "mut-content"
+	clonedAttempt.VerifyCommandIDs[0] = "mut-cmd"
+	clonedAttempt.CommandResults[0].Command[0] = "rm"
+	clonedAttempt.ConsequentialReasons[0] = "mut-reason"
+	clonedAttempt.PromotionIntent.TargetFiles[0] = "mut-intent.go"
+	clonedAttempt.PromotionIntent.PreWriteHashes["a.go"] = "mut-hash"
+	clonedAttempt.RecoveryEntries[0].Classification = "CONFLICTED"
+	clonedAttempt.Warnings[0] = "mut-warn"
+	*clonedAttempt.CompletedAt = now.Add(99 * time.Hour)
+
+	if origAttempt.TargetFiles[0] != "a.go" ||
+		origAttempt.Edits[0].Content != "old" ||
+		origAttempt.VerifyCommandIDs[0] != "unit" ||
+		origAttempt.CommandResults[0].Command[0] != "go" ||
+		origAttempt.ConsequentialReasons[0] != "security_sensitive" ||
+		origAttempt.PromotionIntent.TargetFiles[0] != "a.go" ||
+		origAttempt.PromotionIntent.PreWriteHashes["a.go"] != "pre-sha" ||
+		origAttempt.RecoveryEntries[0].Classification != "UNCHANGED" ||
+		origAttempt.Warnings[0] != "warn-1" ||
+		!origAttempt.CompletedAt.Equal(completed) {
+		t.Fatalf("mutating cloned TaskExecutionAttempt mutated original: %#v", origAttempt)
+	}
+
+	if got := CloneTaskExecutionAttempts(nil); got != nil {
+		t.Fatalf("CloneTaskExecutionAttempts(nil) = %#v, want nil", got)
+	}
+	if got := CloneTaskExecutionAttempts([]TaskExecutionAttempt{}); got == nil || len(got) != 0 {
+		t.Fatalf("CloneTaskExecutionAttempts(empty) = %#v, want non-nil empty", got)
+	}
+	origAttempts := []TaskExecutionAttempt{origAttempt}
+	clonedAttempts := CloneTaskExecutionAttempts(origAttempts)
+	if !reflect.DeepEqual(origAttempts, clonedAttempts) {
+		t.Fatalf("CloneTaskExecutionAttempts mismatch: got %#v, want %#v", clonedAttempts, origAttempts)
+	}
+	clonedAttempts[0].CommandResults[0].Command[1] = "build"
+	clonedAttempts[0].PromotionIntent.ExpectedPostWriteHashes["a.go"] = "mut-post"
+	if origAttempts[0].CommandResults[0].Command[1] != "test" ||
+		origAttempts[0].PromotionIntent.ExpectedPostWriteHashes["a.go"] != "post-sha" {
+		t.Fatalf("mutating cloned TaskExecutionAttempts mutated original: %#v", origAttempts)
+	}
+
+	// CloneWorkspaceExecutionLease
+	origLease := WorkspaceExecutionLease{
+		WorkspaceHash:      "ws-hash",
+		CanonicalWorkspace: "/repo/demo",
+		OwnerPID:           5678,
+		AuditID:            "aud-1",
+		TaskID:             "task-1",
+		AttemptID:          "att-1",
+		Status:             WorkspaceLeaseQuarantined,
+		QuarantinedReason:  "promotion_interrupted",
+		PromotionIntent:    origIntent,
+		AcquiredAt:         now,
+		HeartbeatAt:        now,
+		LeaseTTLSeconds:    60,
+	}
+	clonedLease := CloneWorkspaceExecutionLease(origLease)
+	if !reflect.DeepEqual(origLease, clonedLease) {
+		t.Fatalf("CloneWorkspaceExecutionLease mismatch: got %#v, want %#v", clonedLease, origLease)
+	}
+	if clonedLease.PromotionIntent == origLease.PromotionIntent {
+		t.Fatalf("expected distinct PromotionIntent pointer on cloned lease")
+	}
+	clonedLease.PromotionIntent.PreWriteHashes["a.go"] = "mut-lease-hash"
+	if origLease.PromotionIntent.PreWriteHashes["a.go"] != "pre-sha" {
+		t.Fatalf("mutating cloned WorkspaceExecutionLease mutated original: %#v", origLease)
+	}
+	nilIntentLease := CloneWorkspaceExecutionLease(WorkspaceExecutionLease{WorkspaceHash: "ws"})
+	if nilIntentLease.PromotionIntent != nil {
+		t.Fatalf("expected nil PromotionIntent on lease to stay nil")
+	}
+
+	// CloneImprovementTask with ActiveExecution & ExecutionHistory
+	origTask := ImprovementTask{
+		ID:               "task-1",
+		AuditID:          "aud-1",
+		Revision:         3,
+		Title:            "Fix bug",
+		VerificationMode: TaskVerifyServerCommandAndReview,
+		Status:           TaskInProgress,
+		ActiveExecution:  &origAttempt,
+		ExecutionHistory: []TaskExecutionAttempt{origAttempt},
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	clonedTask := CloneImprovementTask(origTask)
+	if !reflect.DeepEqual(origTask, clonedTask) {
+		t.Fatalf("CloneImprovementTask with execution fields mismatch: got %#v, want %#v", clonedTask, origTask)
+	}
+	if clonedTask.ActiveExecution == origTask.ActiveExecution {
+		t.Fatalf("expected distinct ActiveExecution pointer on cloned ImprovementTask")
+	}
+	clonedTask.ActiveExecution.TargetFiles[0] = "mut-active.go"
+	clonedTask.ActiveExecution.PromotionIntent.PreWriteHashes["a.go"] = "mut-active-pre"
+	*clonedTask.ActiveExecution.CompletedAt = now.Add(48 * time.Hour)
+	clonedTask.ExecutionHistory[0].Warnings[0] = "mut-hist-warn"
+	clonedTask.ExecutionHistory[0].Edits[0].Content = "mut-hist-edit"
+	if origTask.ActiveExecution.TargetFiles[0] != "a.go" ||
+		origTask.ActiveExecution.PromotionIntent.PreWriteHashes["a.go"] != "pre-sha" ||
+		!origTask.ActiveExecution.CompletedAt.Equal(completed) ||
+		origTask.ExecutionHistory[0].Warnings[0] != "warn-1" ||
+		origTask.ExecutionHistory[0].Edits[0].Content != "old" {
+		t.Fatalf("mutating cloned ImprovementTask execution fields mutated original: %#v", origTask)
+	}
+
+	nilExecTask := CloneImprovementTask(ImprovementTask{ID: "nil-exec"})
+	if nilExecTask.ActiveExecution != nil || nilExecTask.ExecutionHistory != nil {
+		t.Fatalf("expected nil ActiveExecution and ExecutionHistory to stay nil, got %#v", nilExecTask)
+	}
+	emptyExecTask := CloneImprovementTask(ImprovementTask{
+		ID:               "empty-exec",
+		ExecutionHistory: []TaskExecutionAttempt{},
+	})
+	if emptyExecTask.ActiveExecution != nil || emptyExecTask.ExecutionHistory == nil || len(emptyExecTask.ExecutionHistory) != 0 {
+		t.Fatalf("expected empty ExecutionHistory to stay non-nil empty, got %#v", emptyExecTask)
+	}
+}
+
+func TestPhase4AdditiveJSONOmitEmptyAndRoundTrip(t *testing.T) {
+	checkOmitted := func(t *testing.T, label string, v any, forbiddenKeys []string) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", label, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("%s: unmarshal map: %v", label, err)
+		}
+		for _, k := range forbiddenKeys {
+			if _, exists := m[k]; exists {
+				t.Fatalf("%s: zero field %q should be omitted, raw=%s", label, k, string(raw))
+			}
+		}
+	}
+
+	// VerifyCommand backward-compatibility: ExecutionSafe=false omitted.
+	checkOmitted(t, "VerifyCommand", VerifyCommand{
+		Cmd: []string{"go", "test", "./..."},
+	}, []string{"timeout_seconds", "execution_safe"})
+
+	// VerifyCommand populated round-trip.
+	vc := VerifyCommand{Cmd: []string{"go", "test", "./..."}, TimeoutSeconds: 60, ExecutionSafe: true}
+	vcRaw, err := json.Marshal(vc)
+	if err != nil {
+		t.Fatalf("marshal VerifyCommand: %v", err)
+	}
+	var vcDec VerifyCommand
+	if err := json.Unmarshal(vcRaw, &vcDec); err != nil {
+		t.Fatalf("unmarshal VerifyCommand: %v", err)
+	}
+	if !reflect.DeepEqual(vc, vcDec) {
+		t.Fatalf("VerifyCommand round-trip mismatch: got %#v, want %#v", vcDec, vc)
+	}
+
+	// ImprovementTask backward-compatibility: zero ActiveExecution/ExecutionHistory omitted.
+	now := time.Unix(1700003000, 0).UTC()
+	completed := now.Add(time.Minute)
+	checkOmitted(t, "ImprovementTask", ImprovementTask{
+		ID:               "task-1",
+		AuditID:          "aud-1",
+		Revision:         1,
+		Title:            "Legacy task",
+		VerificationMode: TaskVerifyServerCommandAndReview,
+		Status:           TaskOpen,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}, []string{"active_execution", "execution_history"})
+
+	// OmitEmpty checks on new Phase 4 structs.
+	checkOmitted(t, "FileEditOp", FileEditOp{
+		Path:   "a.go",
+		Action: "delete",
+	}, []string{"content", "expected_base_sha256"})
+
+	checkOmitted(t, "TaskExecutionPlan", TaskExecutionPlan{
+		AttemptID:    "att-1",
+		TaskID:       "task-1",
+		TaskRevision: 1,
+		CreatedAt:    now,
+	}, []string{"summary", "target_paths", "edits", "verify_command_ids", "consequential_reasons", "requires_confirmation"})
+
+	checkOmitted(t, "PromotionIntent", PromotionIntent{
+		AttemptID:     "att-1",
+		WorkspaceHash: "ws-1",
+		AuditID:       "aud-1",
+		TaskID:        "task-1",
+		TaskRevision:  1,
+		OwnerPID:      100,
+		Status:        PromotionIntentPromoting,
+		StartedAt:     now,
+		UpdatedAt:     now,
+	}, []string{"target_files", "pre_write_hashes", "expected_post_write_hashes", "backup_bundle_path", "backup_bundle_sha256"})
+
+	checkOmitted(t, "PromotionRecoveryEntry", PromotionRecoveryEntry{
+		Path:           "a.go",
+		Classification: "UNCHANGED",
+	}, []string{"pre_write_sha", "expected_post_sha", "live_sha"})
+
+	checkOmitted(t, "TaskExecutionAttempt", TaskExecutionAttempt{
+		AttemptID:    "att-1",
+		TaskID:       "task-1",
+		TaskRevision: 1,
+		AutonomyMode: "supervised",
+		Status:       TaskExecPlanned,
+		StartedAt:    now,
+		UpdatedAt:    now,
+	}, []string{
+		"staging_dir", "base_manifest_sha256", "staged_patch_sha256", "target_files",
+		"edits", "verify_command_ids", "command_results", "diagnosis_iterations",
+		"max_diagnosis_iterations", "consequential_reasons", "confirmation_required",
+		"confirmation_id", "approval_id", "promotion_intent", "recovery_entries",
+		"warnings", "last_error", "completed_at",
+	})
+
+	checkOmitted(t, "WorkspaceExecutionLease", WorkspaceExecutionLease{
+		WorkspaceHash:      "ws-1",
+		CanonicalWorkspace: "/repo",
+		OwnerPID:           100,
+		AuditID:            "aud-1",
+		TaskID:             "task-1",
+		AttemptID:          "att-1",
+		Status:             WorkspaceLeaseActive,
+		AcquiredAt:         now,
+		HeartbeatAt:        now,
+		LeaseTTLSeconds:    60,
+	}, []string{"quarantined_reason", "promotion_intent"})
+
+	// Full populated JSON round-trip checks for all Phase 4 structs.
+	assertRoundTrip := func(t *testing.T, label string, src any, dst any) {
+		t.Helper()
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", label, err)
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("%s: unmarshal: %v", label, err)
+		}
+		gotVal := reflect.ValueOf(dst).Elem().Interface()
+		if !reflect.DeepEqual(src, gotVal) {
+			t.Fatalf("%s round-trip mismatch:\n got:  %#v\n want: %#v", label, gotVal, src)
+		}
+	}
+
+	plan := TaskExecutionPlan{
+		AttemptID:            "att-1",
+		TaskID:               "task-1",
+		TaskRevision:         2,
+		Summary:              "fix race",
+		TargetPaths:          []string{"a.go"},
+		Edits:                []FileEditOp{{Path: "a.go", Action: "modify", Content: "fixed", ExpectedBaseSHA256: "base-sha"}},
+		VerifyCommandIDs:     []string{"unit"},
+		ConsequentialReasons: []string{"auth_change"},
+		RequiresConfirmation: true,
+		CreatedAt:            now,
+	}
+	var planDec TaskExecutionPlan
+	assertRoundTrip(t, "TaskExecutionPlan", plan, &planDec)
+
+	approval := TaskApprovalRecord{
+		ApprovalID:          "appr-1",
+		WorkspaceHash:       "ws-hash",
+		CanonicalWorkspace:  "/repo/demo",
+		AuditID:             "aud-1",
+		TaskID:              "task-1",
+		TaskRevision:        2,
+		AffectedFilesDigest: "files-sha",
+		ApprovedBy:          "operator",
+		Reason:              "reviewed task scope",
+		ApprovedAt:          now,
+		ExpiresAt:           now.Add(time.Hour),
+		RecordDigest:        "rec-sha",
+	}
+	var approvalDec TaskApprovalRecord
+	assertRoundTrip(t, "TaskApprovalRecord", approval, &approvalDec)
+
+	confirm := ConsequentialConfirmationRecord{
+		ConfirmationID:             "conf-1",
+		WorkspaceHash:              "ws-hash",
+		CanonicalWorkspace:         "/repo/demo",
+		AuditID:                    "aud-1",
+		TaskID:                     "task-1",
+		TaskRevision:               2,
+		ExecutionAttemptID:         "att-1",
+		PreWriteBaseManifestSHA256: "base-manifest",
+		ImmutableStagedPatchSHA256: "patch-sha",
+		OperationKind:              "promote",
+		TargetPathsDigest:          "targets-sha",
+		ApprovedBy:                 "operator",
+		Reason:                     "verified staged diff",
+		ConfirmedAt:                now,
+		ExpiresAt:                  now.Add(30 * time.Minute),
+		RecordDigest:               "conf-rec-sha",
+	}
+	var confirmDec ConsequentialConfirmationRecord
+	assertRoundTrip(t, "ConsequentialConfirmationRecord", confirm, &confirmDec)
+
+	intent := PromotionIntent{
+		AttemptID:               "att-1",
+		WorkspaceHash:           "ws-hash",
+		AuditID:                 "aud-1",
+		TaskID:                  "task-1",
+		TaskRevision:            2,
+		OwnerPID:                4242,
+		Status:                  PromotionIntentCommitted,
+		TargetFiles:             []string{"a.go"},
+		PreWriteHashes:          map[string]string{"a.go": "pre-sha"},
+		ExpectedPostWriteHashes: map[string]string{"a.go": "post-sha"},
+		BackupBundlePath:        "/tmp/bundle.tar",
+		BackupBundleSHA256:      "bundle-sha",
+		StartedAt:               now,
+		UpdatedAt:               completed,
+	}
+	var intentDec PromotionIntent
+	assertRoundTrip(t, "PromotionIntent", intent, &intentDec)
+
+	attempt := TaskExecutionAttempt{
+		AttemptID:              "att-1",
+		TaskID:                 "task-1",
+		TaskRevision:           2,
+		AutonomyMode:           "autonomous",
+		Status:                 TaskExecPromoted,
+		StagingDir:             "/tmp/stage",
+		BaseManifestSHA256:     "base-sha",
+		StagedPatchSHA256:      "patch-sha",
+		TargetFiles:            []string{"a.go"},
+		Edits:                  []FileEditOp{{Path: "a.go", Action: "modify", Content: "fixed", ExpectedBaseSHA256: "pre-sha"}},
+		VerifyCommandIDs:       []string{"unit"},
+		CommandResults:         []ExecutedCommandResult{{CommandID: "unit", Command: []string{"go", "test"}, Status: "executed", ExitCode: 0, Output: "ok"}},
+		DiagnosisIterations:    1,
+		MaxDiagnosisIterations: 3,
+		ConsequentialReasons:   []string{"auth_change"},
+		ConfirmationRequired:   true,
+		ConfirmationID:         "conf-1",
+		ApprovalID:             "appr-1",
+		PromotionIntent:        &intent,
+		RecoveryEntries:        []PromotionRecoveryEntry{{Path: "a.go", Classification: "APPLIED", PreWriteSHA: "pre-sha", ExpectedPostSHA: "post-sha", LiveSHA: "post-sha"}},
+		Warnings:               []string{"minor warning"},
+		LastError:              "",
+		StartedAt:              now,
+		UpdatedAt:              completed,
+		CompletedAt:            &completed,
+	}
+	var attemptDec TaskExecutionAttempt
+	assertRoundTrip(t, "TaskExecutionAttempt", attempt, &attemptDec)
+
+	lease := WorkspaceExecutionLease{
+		WorkspaceHash:      "ws-hash",
+		CanonicalWorkspace: "/repo/demo",
+		OwnerPID:           4242,
+		AuditID:            "aud-1",
+		TaskID:             "task-1",
+		AttemptID:          "att-1",
+		Status:             WorkspaceLeaseQuarantined,
+		QuarantinedReason:  "interrupted promotion",
+		PromotionIntent:    &intent,
+		AcquiredAt:         now,
+		HeartbeatAt:        completed,
+		LeaseTTLSeconds:    120,
+	}
+	var leaseDec WorkspaceExecutionLease
+	assertRoundTrip(t, "WorkspaceExecutionLease", lease, &leaseDec)
+
+	taskWithExec := ImprovementTask{
+		ID:               "task-1",
+		AuditID:          "aud-1",
+		Revision:         2,
+		Title:            "Fix race",
+		VerificationMode: TaskVerifyServerCommandAndReview,
+		Status:           TaskImplemented,
+		ActiveExecution:  &attempt,
+		ExecutionHistory: []TaskExecutionAttempt{attempt},
+		CreatedAt:        now,
+		UpdatedAt:        completed,
+	}
+	var taskDec ImprovementTask
+	assertRoundTrip(t, "ImprovementTask(with execution)", taskWithExec, &taskDec)
+}

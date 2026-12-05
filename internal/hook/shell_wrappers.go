@@ -485,7 +485,8 @@ func unwrapWrapperOrSubshell(
 	return res
 }
 
-// Block `crossverify approve` and `crossverify override` (and dynamic subcommands / unknown leading flags)
+// Block `crossverify approve`, `crossverify override`, `crossverify tasks approve`,
+// and `crossverify tasks confirm` (plus dynamic subcommands / unknown leading flags).
 func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDialect, autoCompat bool) (ParseResult, bool) {
 	exe := exeBaseNameForDialect(tokens[cmdIdx].val, dialect)
 	if exe != "crossverify" && exe != "crossverify.exe" {
@@ -530,9 +531,10 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 			}, true
 		}
 		if sawUnknownFlag {
-			// Keep scanning remainder in case `approve`/`override` followed a value-bearing unknown flag like `--unknown val approve`.
-			for k := j + 1; k < len(tokens); k++ {
-				if strings.EqualFold(tokens[k].val, "approve") {
+			// Keep scanning remainder in case `approve`/`override`/`tasks approve`/`tasks confirm`
+			// followed a value-bearing unknown flag like `--unknown val approve`.
+			for k := j; k < len(tokens); k++ {
+				if k > j && strings.EqualFold(tokens[k].val, "approve") {
 					return ParseResult{
 						Status:          ParseOKGated,
 						Dialect:         dialect,
@@ -540,7 +542,7 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 						UnsupportedCode: DenialSelfApprovalForbidden,
 					}, true
 				}
-				if strings.EqualFold(tokens[k].val, "override") {
+				if k > j && strings.EqualFold(tokens[k].val, "override") {
 					return ParseResult{
 						Status:          ParseOKGated,
 						Dialect:         dialect,
@@ -548,8 +550,16 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 						UnsupportedCode: DenialSelfApprovalForbidden,
 					}, true
 				}
+				if strings.EqualFold(tokens[k].val, "tasks") {
+					if res := evaluateCrossVerifyTasksArgs(tokens, k+1, dialect, autoCompat); res.ForbiddenCmd != "" {
+						return res, true
+					}
+				}
 			}
 			return failUnsupported(DenialUnsupportedSyntax, "crossverify invocation with unknown flags before subcommand; failing closed"), true
+		}
+		if strings.EqualFold(argTok.val, "tasks") {
+			return evaluateCrossVerifyTasksArgs(tokens, j+1, dialect, autoCompat), true
 		}
 		foundSub = true
 		break
@@ -558,4 +568,101 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 		return failUnsupported(DenialUnsupportedSyntax, "crossverify invocation with unknown flags; failing closed"), true
 	}
 	return ParseResult{Status: ParseOKNonGated, Dialect: dialect}, true
+}
+
+// evaluateCrossVerifyTasksArgs blocks `crossverify tasks approve` and `crossverify tasks confirm`
+// unconditionally (including after flags, `--`, or unknown flags) and fails closed on dynamic
+// subcommands/flags, while keeping read-only `crossverify tasks list` / `crossverify tasks --audit ...` allowed.
+func evaluateCrossVerifyTasksArgs(tokens []shellToken, startIdx int, dialect ShellDialect, autoCompat bool) ParseResult {
+	failUnsupported := func(code DenialCode, msg string) ParseResult {
+		return ParseResult{
+			Status:          ParseUnsupported,
+			Dialect:         dialect,
+			UnsupportedCode: code,
+			UnsupportedErr:  RedactSensitiveTokens(msg),
+		}
+	}
+	isDynamic := func(tok shellToken) bool {
+		return isTokenDynamic(tok, dialect) || ((dialect == DialectPowerShell || autoCompat) && strings.HasPrefix(tok.val, "@") && !tok.quoted)
+	}
+	forbidden := func(cmd string) ParseResult {
+		return ParseResult{
+			Status:          ParseOKGated,
+			Dialect:         dialect,
+			ForbiddenCmd:    cmd,
+			UnsupportedCode: DenialSelfApprovalForbidden,
+		}
+	}
+
+	sawUnknownFlag := false
+	foundSub := false
+	for k := startIdx; k < len(tokens); k++ {
+		tok := tokens[k]
+		if tok.val == "--" {
+			if k+1 < len(tokens) {
+				next := tokens[k+1]
+				if isDynamic(next) {
+					return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify tasks subcommand %q cannot be verified; failing closed", RedactSensitiveTokens(next.val)))
+				}
+				if strings.EqualFold(next.val, "approve") {
+					return forbidden("crossverify tasks approve")
+				}
+				if strings.EqualFold(next.val, "confirm") {
+					return forbidden("crossverify tasks confirm")
+				}
+			}
+			break
+		}
+		if strings.HasPrefix(tok.val, "-") {
+			if isDynamic(tok) {
+				return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify tasks flag %q cannot be verified; failing closed", RedactSensitiveTokens(tok.val)))
+			}
+			flagName := strings.TrimLeft(tok.val, "-")
+			hasEq := false
+			if eq := strings.IndexByte(flagName, '='); eq >= 0 {
+				flagName = flagName[:eq]
+				hasEq = true
+			}
+			switch strings.ToLower(flagName) {
+			case "h", "help", "json":
+				continue
+			case "id", "audit", "config", "status", "detail", "workspace", "sessions-dir":
+				if !hasEq && k+1 < len(tokens) &&
+					!strings.EqualFold(tokens[k+1].val, "approve") &&
+					!strings.EqualFold(tokens[k+1].val, "confirm") {
+					k++
+				}
+				continue
+			default:
+				sawUnknownFlag = true
+				continue
+			}
+		}
+		if isDynamic(tok) {
+			return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify tasks subcommand %q cannot be verified; failing closed", RedactSensitiveTokens(tok.val)))
+		}
+		if strings.EqualFold(tok.val, "approve") {
+			return forbidden("crossverify tasks approve")
+		}
+		if strings.EqualFold(tok.val, "confirm") {
+			return forbidden("crossverify tasks confirm")
+		}
+		if sawUnknownFlag {
+			for m := k + 1; m < len(tokens); m++ {
+				if strings.EqualFold(tokens[m].val, "approve") {
+					return forbidden("crossverify tasks approve")
+				}
+				if strings.EqualFold(tokens[m].val, "confirm") {
+					return forbidden("crossverify tasks confirm")
+				}
+			}
+			return failUnsupported(DenialUnsupportedSyntax, "crossverify tasks invocation with unknown flags before subcommand; failing closed")
+		}
+		foundSub = true
+		break
+	}
+	if sawUnknownFlag && !foundSub {
+		return failUnsupported(DenialUnsupportedSyntax, "crossverify tasks invocation with unknown flags; failing closed")
+	}
+	return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
 }

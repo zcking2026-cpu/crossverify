@@ -136,33 +136,42 @@ type FindingsResponse struct {
 
 // TasksRequest is the wire DTO for the additive MCP tool `verify_tasks` (Phase 6, F-010).
 type TasksRequest struct {
-	Action           string                      `json:"action"` // create | list | get | update | verify
-	AuditID          string                      `json:"audit_id"`
-	TaskID           string                      `json:"task_id,omitempty"`
-	ExpectedRevision uint64                      `json:"expected_revision,omitempty"`
-	Title            string                      `json:"title,omitempty"`
-	Description      string                      `json:"description,omitempty"`
-	DecisionID       string                      `json:"decision_id,omitempty"`
-	FindingIDs       []string                    `json:"finding_ids,omitempty"`
-	DependsOnTaskIDs []string                    `json:"depends_on_task_ids,omitempty"`
-	AffectedFiles    []string                    `json:"affected_files,omitempty"`
-	VerificationMode types.TaskVerificationMode  `json:"verification_mode,omitempty"`
-	VerifyCommandIDs []string                    `json:"verify_command_ids,omitempty"`
-	Status           types.ImprovementTaskStatus `json:"status,omitempty"`
-	Reason           string                      `json:"reason,omitempty"`
-	ReReviewAuditID  string                      `json:"re_review_audit_id,omitempty"`
-	ReReviewRound    int                         `json:"re_review_round,omitempty"`
-	Detail           string                      `json:"detail,omitempty"` // compact | full
-	IdempotencyKey   string                      `json:"idempotency_key,omitempty"`
+	Action                 string                      `json:"action"` // create | list | get | update | verify
+	AuditID                string                      `json:"audit_id"`
+	TaskID                 string                      `json:"task_id,omitempty"`
+	ExpectedRevision       uint64                      `json:"expected_revision,omitempty"`
+	Title                  string                      `json:"title,omitempty"`
+	Description            string                      `json:"description,omitempty"`
+	DecisionID             string                      `json:"decision_id,omitempty"`
+	FindingIDs             []string                    `json:"finding_ids,omitempty"`
+	DependsOnTaskIDs       []string                    `json:"depends_on_task_ids,omitempty"`
+	AffectedFiles          []string                    `json:"affected_files,omitempty"`
+	VerificationMode       types.TaskVerificationMode  `json:"verification_mode,omitempty"`
+	VerifyCommandIDs       []string                    `json:"verify_command_ids,omitempty"`
+	Status                 types.ImprovementTaskStatus `json:"status,omitempty"`
+	Reason                 string                      `json:"reason,omitempty"`
+	ReReviewAuditID        string                      `json:"re_review_audit_id,omitempty"`
+	ReReviewRound          int                         `json:"re_review_round,omitempty"`
+	Detail                 string                      `json:"detail,omitempty"` // compact | full
+	IdempotencyKey         string                      `json:"idempotency_key,omitempty"`
+	Edits                  []types.FileEditOp          `json:"edits,omitempty"`
+	AttemptID              string                      `json:"attempt_id,omitempty"`
+	Reconcile              bool                        `json:"reconcile,omitempty"`
+	MaxDiagnosisIterations int                         `json:"max_diagnosis_iterations,omitempty"`
+	AutonomyMode           string                      `json:"autonomy_mode,omitempty"`
 }
 
 // TasksResponse is returned by `verify_tasks`.
 type TasksResponse struct {
-	AuditID            string                   `json:"audit_id"`
-	CollaborationState types.CollaborationState `json:"collaboration_state"`
-	Task               *types.ImprovementTask   `json:"task,omitempty"`
-	Tasks              []types.ImprovementTask  `json:"tasks,omitempty"`
-	Replayed           bool                     `json:"replayed,omitempty"`
-	NextAction         string                   `json:"next_action,omitempty"`
-	Warnings           []string                 `json:"warnings,omitempty"`
+	AuditID              string                         `json:"audit_id"`
+	CollaborationState   types.CollaborationState       `json:"collaboration_state"`
+	Task                 *types.ImprovementTask         `json:"task,omitempty"`
+	Tasks                []types.ImprovementTask        `json:"tasks,omitempty"`
+	Replayed             bool                           `json:"replayed,omitempty"`
+	NextAction           string                         `json:"next_action,omitempty"`
+	Warnings             []string                       `json:"warnings,omitempty"`
+	ExecutionPlan        *types.TaskExecutionPlan       `json:"execution_plan,omitempty"`
+	ActiveExecution      *types.TaskExecutionAttempt    `json:"active_execution,omitempty"`
+	ConfirmationRequired bool                           `json:"confirmation_required,omitempty"`
+	RecoveryEntries      []types.PromotionRecoveryEntry `json:"recovery_entries,omitempty"`
 }

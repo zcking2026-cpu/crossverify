@@ -958,28 +958,54 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		}
 	}
 
-	// Phase 6 additive verify_tasks enums, types, and bounds parity.
+	// Phase 6 + Phase 4 task execution additive verify_tasks enums, types, and bounds parity.
 	tasksProps := propsByTool["verify_tasks"]
-	assertEnum("verify_tasks", "action", []string{"create", "list", "get", "update", "verify"})
+	assertEnum("verify_tasks", "action", []string{"create", "list", "get", "update", "verify", "plan", "execute", "pause", "resume", "rollback"})
 	assertEnum("verify_tasks", "verification_mode", []string{"server_command_and_review", "independent_review_only"})
 	assertEnum("verify_tasks", "status", []string{"OPEN", "IN_PROGRESS", "IMPLEMENTED", "RE_REVIEW_PENDING", "VERIFIED", "REGRESSED", "DEFERRED"})
 	assertEnum("verify_tasks", "detail", []string{"compact", "full"})
-	for _, field := range []string{"action", "audit_id", "task_id", "title", "description", "decision_id", "verification_mode", "status", "reason", "re_review_audit_id", "detail", "idempotency_key"} {
+	assertEnum("verify_tasks", "autonomy_mode", []string{"advisory", "collaborative", "autonomous"})
+	for _, field := range []string{"action", "audit_id", "task_id", "title", "description", "decision_id", "verification_mode", "status", "reason", "re_review_audit_id", "detail", "idempotency_key", "attempt_id", "autonomy_mode"} {
 		assertPropType(t, tasksProps, field, "string", "verify_tasks.properties")
 	}
+	assertPropType(t, tasksProps, "reconcile", "boolean", "verify_tasks.properties")
 	expectedRevProp := assertPropType(t, tasksProps, "expected_revision", "integer", "verify_tasks.properties")
 	if minVal, ok := expectedRevProp["minimum"].(float64); !ok || minVal != 1 {
 		t.Fatalf("verify_tasks.expected_revision.minimum = %v, want 1", expectedRevProp["minimum"])
 	}
-	rrRoundProp := assertPropType(t, tasksProps, "re_review_round", "integer", "verify_tasks.properties")
-	if minVal, ok := rrRoundProp["minimum"].(float64); !ok || minVal != 0 {
-		t.Fatalf("verify_tasks.re_review_round.minimum = %v, want 0", rrRoundProp["minimum"])
+	for _, field := range []string{"re_review_round", "max_diagnosis_iterations"} {
+		intProp := assertPropType(t, tasksProps, field, "integer", "verify_tasks.properties")
+		if minVal, ok := intProp["minimum"].(float64); !ok || minVal != 0 {
+			t.Fatalf("verify_tasks.%s.minimum = %v, want 0", field, intProp["minimum"])
+		}
 	}
 	for _, field := range []string{"finding_ids", "depends_on_task_ids", "affected_files", "verify_command_ids"} {
 		arrProp := assertPropType(t, tasksProps, field, "array", "verify_tasks.properties")
 		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
 			t.Fatalf("verify_tasks.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
 		}
+	}
+	editsProp := assertPropType(t, tasksProps, "edits", "array", "verify_tasks.properties")
+	editsItems, _ := editsProp["items"].(map[string]any)
+	if editsItems == nil || editsItems["type"] != "object" {
+		t.Fatalf("verify_tasks.properties.edits.items = %+v, want {type: object}", editsProp["items"])
+	}
+	editsReq := toStringSlice(t, editsItems["required"], "verify_tasks.edits.items.required")
+	if !slices.Equal(editsReq, []string{"path", "action"}) {
+		t.Fatalf("verify_tasks.edits.items.required = %v, want [path action]", editsReq)
+	}
+	editsItemProps, _ := editsItems["properties"].(map[string]any)
+	wantEditKeys := structJSONFields(reflect.TypeOf(types.FileEditOp{}))
+	if gotEditKeys := mapKeysSorted(editsItemProps); !reflect.DeepEqual(gotEditKeys, wantEditKeys) {
+		t.Fatalf("verify_tasks.edits.items.properties = %v, want %v", gotEditKeys, wantEditKeys)
+	}
+	for _, field := range []string{"path", "action", "content", "expected_base_sha256"} {
+		assertPropType(t, editsItemProps, field, "string", "verify_tasks.edits.items.properties")
+	}
+	editActionProp, _ := editsItemProps["action"].(map[string]any)
+	gotEditActions := toStringSlice(t, editActionProp["enum"], "verify_tasks.edits.items.properties.action.enum")
+	if !slices.Equal(gotEditActions, []string{"create", "modify", "delete"}) {
+		t.Fatalf("verify_tasks.edits.items.properties.action.enum = %v, want [create modify delete]", gotEditActions)
 	}
 
 	// Phase 2 workflow properties on verify_start.

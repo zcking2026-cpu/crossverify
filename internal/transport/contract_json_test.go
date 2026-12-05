@@ -1073,3 +1073,190 @@ func TestNormalizeAndValidateProjectRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestContractJSONTasksRequestAndResponsePhase4(t *testing.T) {
+	ts := time.Date(2026, 12, 5, 19, 30, 0, 0, time.UTC)
+	completedAt := ts.Add(2 * time.Minute)
+
+	// 1. Legacy TasksRequest with zero Phase 4 fields omits all Phase 4 JSON keys.
+	legacyReq := TasksRequest{
+		Action:           "update",
+		AuditID:          "aud_tasks_legacy",
+		TaskID:           "tsk_1",
+		ExpectedRevision: 2,
+		Status:           types.TaskImplemented,
+		AffectedFiles:    []string{"internal/transport/collab_dto.go"},
+		VerificationMode: types.TaskVerifyServerCommandAndReview,
+		VerifyCommandIDs: []string{"go-test"},
+		Detail:           "compact",
+		IdempotencyKey:   "idem_legacy_1",
+	}
+	rawLegacyReq, err := json.Marshal(legacyReq)
+	if err != nil {
+		t.Fatalf("marshal legacy TasksRequest: %v", err)
+	}
+	assertExactObjectKeys(t, "TasksRequest(legacy)", rawLegacyReq, []string{
+		"action", "audit_id", "task_id", "expected_revision", "status",
+		"affected_files", "verification_mode", "verify_command_ids",
+		"detail", "idempotency_key",
+	})
+
+	// 2. Legacy TasksResponse with zero Phase 4 fields omits all Phase 4 JSON keys.
+	legacyResp := TasksResponse{
+		AuditID:            "aud_tasks_legacy",
+		CollaborationState: types.CollabImprovementPending,
+		Task: &types.ImprovementTask{
+			ID:               "tsk_1",
+			AuditID:          "aud_tasks_legacy",
+			Revision:         2,
+			Title:            "Fix race condition",
+			VerificationMode: types.TaskVerifyServerCommandAndReview,
+			Status:           types.TaskImplemented,
+			CreatedAt:        ts,
+			UpdatedAt:        ts,
+		},
+		Replayed:   true,
+		NextAction: "run verify_tasks action=verify",
+		Warnings:   []string{"warn-legacy"},
+	}
+	rawLegacyResp, err := json.Marshal(legacyResp)
+	if err != nil {
+		t.Fatalf("marshal legacy TasksResponse: %v", err)
+	}
+	assertExactObjectKeys(t, "TasksResponse(legacy)", rawLegacyResp, []string{
+		"audit_id", "collaboration_state", "task", "replayed", "next_action", "warnings",
+	})
+
+	// 3. Phase 4 populated TasksRequest round-trip.
+	phase4Req := TasksRequest{
+		Action:           "execute",
+		AuditID:          "aud_tasks_p4",
+		TaskID:           "tsk_4",
+		ExpectedRevision: 3,
+		Edits: []types.FileEditOp{
+			{
+				Path:               "internal/foo/bar.go",
+				Action:             "modify",
+				Content:            "package foo\n",
+				ExpectedBaseSHA256: "abc123base",
+			},
+			{
+				Path:   "internal/foo/obsolete.go",
+				Action: "delete",
+			},
+		},
+		AttemptID:              "att_p4_01",
+		Reconcile:              true,
+		MaxDiagnosisIterations: 4,
+		AutonomyMode:           "supervised",
+	}
+	rawP4Req, err := json.Marshal(phase4Req)
+	if err != nil {
+		t.Fatalf("marshal Phase 4 TasksRequest: %v", err)
+	}
+	assertExactObjectKeys(t, "TasksRequest(phase4)", rawP4Req, []string{
+		"action", "audit_id", "task_id", "expected_revision",
+		"edits", "attempt_id", "reconcile", "max_diagnosis_iterations", "autonomy_mode",
+	})
+	var decodedReq TasksRequest
+	if err := json.Unmarshal(rawP4Req, &decodedReq); err != nil {
+		t.Fatalf("unmarshal Phase 4 TasksRequest: %v", err)
+	}
+	if !reflect.DeepEqual(decodedReq, phase4Req) {
+		t.Fatalf("TasksRequest(phase4) round-trip mismatch:\n got:  %+v\n want: %+v", decodedReq, phase4Req)
+	}
+
+	// 4. Phase 4 populated TasksResponse round-trip.
+	recoveryEntries := []types.PromotionRecoveryEntry{
+		{
+			Path:            "internal/foo/bar.go",
+			Classification:  "APPLIED",
+			PreWriteSHA:     "pre_sha_1",
+			ExpectedPostSHA: "post_sha_1",
+			LiveSHA:         "post_sha_1",
+		},
+		{
+			Path:            "internal/foo/obsolete.go",
+			Classification:  "CONFLICTED",
+			PreWriteSHA:     "pre_sha_2",
+			ExpectedPostSHA: "",
+			LiveSHA:         "live_sha_2",
+		},
+	}
+	phase4Resp := TasksResponse{
+		AuditID:            "aud_tasks_p4",
+		CollaborationState: types.CollabImplementationRunning,
+		ExecutionPlan: &types.TaskExecutionPlan{
+			AttemptID:            "att_p4_01",
+			TaskID:               "tsk_4",
+			TaskRevision:         3,
+			Summary:              "Apply staged edits and run unit tests",
+			TargetPaths:          []string{"internal/foo/bar.go", "internal/foo/obsolete.go"},
+			Edits:                phase4Req.Edits,
+			VerifyCommandIDs:     []string{"go-test"},
+			ConsequentialReasons: []string{"deletes tracked file"},
+			RequiresConfirmation: true,
+			CreatedAt:            ts,
+		},
+		ActiveExecution: &types.TaskExecutionAttempt{
+			AttemptID:              "att_p4_01",
+			TaskID:                 "tsk_4",
+			TaskRevision:           3,
+			AutonomyMode:           "supervised",
+			Status:                 types.TaskExecAwaitingConfirmation,
+			StagingDir:             "/tmp/staging/att_p4_01",
+			BaseManifestSHA256:     "base_manifest_sha",
+			StagedPatchSHA256:      "staged_patch_sha",
+			TargetFiles:            []string{"internal/foo/bar.go", "internal/foo/obsolete.go"},
+			Edits:                  phase4Req.Edits,
+			VerifyCommandIDs:       []string{"go-test"},
+			CommandResults:         []types.ExecutedCommandResult{{CommandID: "go-test", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 0, Output: "ok"}},
+			DiagnosisIterations:    1,
+			MaxDiagnosisIterations: 4,
+			ConsequentialReasons:   []string{"deletes tracked file"},
+			ConfirmationRequired:   true,
+			ConfirmationID:         "conf_1",
+			ApprovalID:             "appr_1",
+			PromotionIntent: &types.PromotionIntent{
+				AttemptID:               "att_p4_01",
+				WorkspaceHash:           "ws_hash_p4",
+				AuditID:                 "aud_tasks_p4",
+				TaskID:                  "tsk_4",
+				TaskRevision:            3,
+				OwnerPID:                4242,
+				Status:                  types.PromotionIntentInterrupted,
+				TargetFiles:             []string{"internal/foo/bar.go"},
+				PreWriteHashes:          map[string]string{"internal/foo/bar.go": "pre_sha_1"},
+				ExpectedPostWriteHashes: map[string]string{"internal/foo/bar.go": "post_sha_1"},
+				BackupBundlePath:        "/tmp/backup/att_p4_01.tar",
+				BackupBundleSHA256:      "backup_sha_1",
+				StartedAt:               ts,
+				UpdatedAt:               completedAt,
+			},
+			RecoveryEntries: recoveryEntries,
+			Warnings:        []string{"requires operator confirmation"},
+			LastError:       "",
+			StartedAt:       ts,
+			UpdatedAt:       completedAt,
+			CompletedAt:     &completedAt,
+		},
+		ConfirmationRequired: true,
+		RecoveryEntries:      recoveryEntries,
+		NextAction:           "confirm consequential promotion",
+	}
+	rawP4Resp, err := json.Marshal(phase4Resp)
+	if err != nil {
+		t.Fatalf("marshal Phase 4 TasksResponse: %v", err)
+	}
+	assertExactObjectKeys(t, "TasksResponse(phase4)", rawP4Resp, []string{
+		"audit_id", "collaboration_state", "next_action",
+		"execution_plan", "active_execution", "confirmation_required", "recovery_entries",
+	})
+	var decodedResp TasksResponse
+	if err := json.Unmarshal(rawP4Resp, &decodedResp); err != nil {
+		t.Fatalf("unmarshal Phase 4 TasksResponse: %v", err)
+	}
+	if !reflect.DeepEqual(decodedResp, phase4Resp) {
+		t.Fatalf("TasksResponse(phase4) round-trip mismatch:\n got:  %+v\n want: %+v", decodedResp, phase4Resp)
+	}
+}

@@ -81,6 +81,7 @@ type ModelConfig struct {
 type VerifyCommand struct {
 	Cmd            []string `yaml:"cmd" json:"cmd"`
 	TimeoutSeconds int      `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+	ExecutionSafe  bool     `yaml:"execution_safe,omitempty" json:"execution_safe,omitempty"`
 }
 
 type HostCommandOutput struct {

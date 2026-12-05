@@ -1,0 +1,1609 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"crossverify/internal/collab"
+	"crossverify/internal/config"
+	"crossverify/internal/engine"
+	"crossverify/internal/persistence"
+	"crossverify/internal/prompts"
+	"crossverify/internal/sandbox"
+	"crossverify/internal/session"
+	"crossverify/internal/transport"
+	"crossverify/internal/types"
+)
+
+func TestHelperPhase4ConfinedPass(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE4_CONFINED_PASS") != "1" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getwd error: %v\n", err)
+		os.Exit(2)
+	}
+	if orig := os.Getenv("PHASE4_LIVE_WS"); orig != "" {
+		normOrig, _ := filepath.EvalSymlinks(orig)
+		normCWD, _ := filepath.EvalSymlinks(cwd)
+		if strings.EqualFold(normOrig, normCWD) {
+			fmt.Fprintf(os.Stderr, "expected staged/materialized directory, got live workspace %s\n", cwd)
+			os.Exit(3)
+		}
+	}
+	if os.Getenv("OPENAI_API_KEY") != "" || os.Getenv("GITHUB_TOKEN") != "" || os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN") != "" {
+		fmt.Fprintln(os.Stderr, "expected secret environment variables to be stripped")
+		os.Exit(4)
+	}
+	if os.Getenv("NO_PROXY") != "*" {
+		fmt.Fprintf(os.Stderr, "expected NO_PROXY=*, got %q\n", os.Getenv("NO_PROXY"))
+		os.Exit(5)
+	}
+	if expectSub := os.Getenv("PHASE4_EXPECT_SUBSTR"); expectSub != "" {
+		target := os.Getenv("PHASE4_EXPECT_FILE")
+		if target == "" {
+			target = "app.go"
+		}
+		raw, rerr := os.ReadFile(filepath.Join(cwd, filepath.FromSlash(target)))
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "read %s error: %v\n", target, rerr)
+			os.Exit(6)
+		}
+		if !strings.Contains(string(raw), expectSub) {
+			fmt.Fprintf(os.Stderr, "%s did not contain %q: %q\n", target, expectSub, string(raw))
+			os.Exit(7)
+		}
+	}
+	fmt.Fprintln(os.Stdout, "confined verify command passed cleanly")
+	os.Exit(0)
+}
+
+func TestHelperPhase4ConfinedFailSecret(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE4_CONFINED_FAIL") != "1" {
+		return
+	}
+	fmt.Fprintln(os.Stderr, "simulated failure with secret sk-testsecret1234567890abcdef token")
+	os.Exit(1)
+}
+
+func TestHelperPhase4SandboxWrapper(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE4_WRAPPER") != "1" {
+		return
+	}
+	args := flag.Args()
+	if len(args) < 3 {
+		fmt.Fprintf(os.Stderr, "wrapper expected [staging_dir staging_tmp cmd...], got %v\n", args)
+		os.Exit(10)
+	}
+	stagingDir, stagingTmp, innerArgv := args[0], args[1], args[2:]
+	if strings.Contains(stagingDir, "{staging_dir}") || strings.Contains(stagingTmp, "{staging_tmp}") {
+		fmt.Fprintf(os.Stderr, "wrapper placeholders not expanded: dir=%q tmp=%q\n", stagingDir, stagingTmp)
+		os.Exit(11)
+	}
+	if fi, err := os.Stat(stagingDir); err != nil || !fi.IsDir() {
+		fmt.Fprintf(os.Stderr, "invalid wrapper staging_dir %q: %v\n", stagingDir, err)
+		os.Exit(12)
+	}
+	if fi, err := os.Stat(stagingTmp); err != nil || !fi.IsDir() {
+		fmt.Fprintf(os.Stderr, "invalid wrapper staging_tmp %q: %v\n", stagingTmp, err)
+		os.Exit(13)
+	}
+	cmd := exec.Command(innerArgv[0], innerArgv[1:]...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fmt.Fprintf(os.Stderr, "wrapper exec error: %v\n", err)
+		os.Exit(14)
+	}
+	os.Exit(0)
+}
+
+func setupPhase4AuditAndTask(
+	t *testing.T,
+	cfg *config.Config,
+	affectedFiles []string,
+	trustedCmds map[string]types.VerifyCommand,
+	verifyCmdIDs []string,
+	verMode types.TaskVerificationMode,
+) (svc *Service, store *session.Store, sessionsDir, ws, auditID string, task types.ImprovementTask, setReReview func(enabled bool)) {
+	t.Helper()
+	sessionsDir = t.TempDir()
+	var err error
+	store, err = session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	ws = t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"bug_v1\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	if len(trustedCmds) > 0 {
+		addTrustedVerifyCmdsForWS(t, cfg, ws, trustedCmds)
+	}
+
+	var reReviewMode bool
+	setReReview = func(enabled bool) { reReviewMode = enabled }
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			if !reReviewMode {
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "bug_v1 present in app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix bug_v1", Status: "MISSING", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Location: "app.go:2",
+						Summary:  "Returns buggy bug_v1",
+						Evidence: "return \"bug_v1\"",
+						Status:   types.StatusOpen,
+					}},
+				}
+				return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+			}
+			reqText := "F-001: fix bug_v1 return value in app.go"
+			if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+				reqText = fmt.Sprintf("%s (F-001): fix bug_v1 return value in app.go", tid)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictPass,
+				Summary:            "Independent re-review verified app.go cleanly",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
+	})
+
+	svc = New(cfg, store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	origAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Initial audit for Phase 4 task execution",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || origAudit.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(initial): resp=%+v err=%v", origAudit, err)
+	}
+	auditID = origAudit.AuditID
+
+	decResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    auditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix app.go to return fixed_v2",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+
+	if verMode == "" {
+		verMode = types.TaskVerifyIndependentReviewOnly
+	}
+	created, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          auditID,
+		Title:            "Fix bug_v1 return value in app.go",
+		DecisionID:       decResp.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		AffectedFiles:    affectedFiles,
+		VerificationMode: verMode,
+		VerifyCommandIDs: verifyCmdIDs,
+	})
+	if err != nil || created.Task == nil {
+		t.Fatalf("Tasks(create): resp=%+v err=%v", created, err)
+	}
+	task = *created.Task
+	return
+}
+
+func saveTestTaskApproval(t *testing.T, svc *Service, ws, auditID string, task types.ImprovementTask) types.TaskApprovalRecord {
+	t.Helper()
+	canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	now := time.Now().UTC()
+	rec, err := svc.ExecutionLeaseStore().SaveTaskApproval(types.TaskApprovalRecord{
+		WorkspaceHash:       wsHash,
+		CanonicalWorkspace:  canonWS,
+		AuditID:             auditID,
+		TaskID:              task.ID,
+		TaskRevision:        int(task.Revision),
+		AffectedFilesDigest: session.ComputeAffectedFilesDigest(task.AffectedFiles),
+		ApprovedBy:          "operator",
+		Reason:              "approved for phase 4 test",
+		ApprovedAt:          now,
+		ExpiresAt:           now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("SaveTaskApproval: %v", err)
+	}
+	return rec
+}
+
+func saveTestConsequentialConfirm(
+	t *testing.T,
+	svc *Service,
+	ws, auditID, taskID string,
+	taskRev int,
+	ae *types.TaskExecutionAttempt,
+	opKind string,
+) types.ConsequentialConfirmationRecord {
+	t.Helper()
+	canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	now := time.Now().UTC()
+	rec, err := svc.ExecutionLeaseStore().SaveConsequentialConfirmation(types.ConsequentialConfirmationRecord{
+		WorkspaceHash:              wsHash,
+		CanonicalWorkspace:         canonWS,
+		AuditID:                    auditID,
+		TaskID:                     taskID,
+		TaskRevision:               taskRev,
+		ExecutionAttemptID:         ae.AttemptID,
+		PreWriteBaseManifestSHA256: ae.BaseManifestSHA256,
+		ImmutableStagedPatchSHA256: ae.StagedPatchSHA256,
+		OperationKind:              opKind,
+		TargetPathsDigest:          session.ComputeAffectedFilesDigest(ae.TargetFiles),
+		ApprovedBy:                 "operator",
+		Reason:                     "confirmed consequential staged patch",
+		ConfirmedAt:                now,
+		ExpiresAt:                  now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("SaveConsequentialConfirmation: %v", err)
+	}
+	return rec
+}
+
+func TestPhase4AdvisoryAndAllowWritesFalseRejectWrites(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify fresh Service + ExecutionLeaseStore + RecoverOnStartup creates ZERO directories when none exist.
+	lazyRoot := t.TempDir()
+	nonExistentSessions := filepath.Join(lazyRoot, "lazy_sessions")
+	lazyStore := session.NewStoreLazy(nonExistentSessions)
+	lazyCfg := testConfig()
+	lazySvc := New(lazyCfg, lazyStore, engine.NewRegistry(), prompts.NewBuilder(""))
+	if lazySvc.ExecutionLeaseStore() == nil {
+		t.Fatal("expected non-nil ExecutionLeaseStore on Service")
+	}
+	if _, err := os.Stat(nonExistentSessions); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Service.New created sessions dir unexpectedly: %v", err)
+	}
+	rep, err := lazySvc.RecoverOnStartup()
+	if err != nil {
+		t.Fatalf("RecoverOnStartup on empty sessionsDir: %v", err)
+	}
+	if len(rep.QuarantinedLeases) != 0 || len(rep.ReleasedDeadLeases) != 0 || len(rep.UpdatedTasks) != 0 {
+		t.Fatalf("expected empty StartupRecoveryReport, got %+v", rep)
+	}
+	if _, err := os.Stat(nonExistentSessions); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RecoverOnStartup created directories unexpectedly: %v", err)
+	}
+
+	// Case 1: advisory mode with AllowWrites=true -> plan succeeds read-only, execute fails closed even with AutonomyMode="autonomous".
+	cfgAdv := testConfig()
+	cfgAdv.Autonomy.Mode = config.AutonomyModeAdvisory
+	cfgAdv.Autonomy.AllowWrites = true
+	svc, _, sessionsDir, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfgAdv, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly)
+	origBytes, err := os.ReadFile(filepath.Join(ws, "app.go"))
+	if err != nil {
+		t.Fatalf("read app.go: %v", err)
+	}
+
+	edits := []types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"}}
+	planResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "plan",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+		Reason:           "Plan read-only patch",
+	})
+	if err != nil {
+		t.Fatalf("plan in advisory mode should succeed read-only: %v", err)
+	}
+	if planResp.ExecutionPlan == nil || planResp.ActiveExecution == nil || planResp.ActiveExecution.Status != types.TaskExecPlanned {
+		t.Fatalf("unexpected plan response: %+v", planResp)
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "locks")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("plan must not create locks dir, stat=%v", err)
+	}
+
+	for _, reqMode := range []string{"", "advisory", "collaborative", "autonomous"} {
+		_, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           planResp.Task.ID,
+			ExpectedRevision: planResp.Task.Revision,
+			AutonomyMode:     reqMode,
+		})
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "advisory") {
+			t.Fatalf("execute in advisory operator mode (req=%q) must fail closed, got %v", reqMode, err)
+		}
+	}
+	afterAdv, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+	if string(afterAdv) != string(origBytes) {
+		t.Fatalf("advisory mode modified workspace: got %q", afterAdv)
+	}
+
+	// Case 2: autonomous mode with AllowWrites=false -> execute fails closed, zero leases created.
+	cfgNoWrite := testConfig()
+	cfgNoWrite.Autonomy.Mode = config.AutonomyModeAutonomous
+	cfgNoWrite.Autonomy.AllowWrites = false
+	svcNW, _, sessionsDirNW, wsNW, auditIDNW, taskNW, _ := setupPhase4AuditAndTask(t, cfgNoWrite, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly)
+	origNW, _ := os.ReadFile(filepath.Join(wsNW, "app.go"))
+
+	if _, err := svcNW.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditIDNW,
+		TaskID:           taskNW.ID,
+		ExpectedRevision: taskNW.Revision,
+		Edits:            edits,
+		AutonomyMode:     "autonomous",
+	}); err == nil || !strings.Contains(err.Error(), "allow_writes") {
+		t.Fatalf("expected allow_writes=false rejection, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDirNW, "locks")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("allow_writes=false rejection must not create locks dir, stat=%v", err)
+	}
+	afterNW, _ := os.ReadFile(filepath.Join(wsNW, "app.go"))
+	if string(afterNW) != string(origNW) {
+		t.Fatalf("allow_writes=false modified workspace: got %q", afterNW)
+	}
+
+	// Case 3: autonomous operator mode tightened via req.AutonomyMode="advisory" -> fails closed!
+	cfgAuto := testConfig()
+	cfgAuto.Autonomy.Mode = config.AutonomyModeAutonomous
+	cfgAuto.Autonomy.AllowWrites = true
+	svcAuto, _, _, wsAuto, auditIDAuto, taskAuto, _ := setupPhase4AuditAndTask(t, cfgAuto, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly)
+	origAuto, _ := os.ReadFile(filepath.Join(wsAuto, "app.go"))
+	if _, err := svcAuto.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditIDAuto,
+		TaskID:           taskAuto.ID,
+		ExpectedRevision: taskAuto.Revision,
+		Edits:            edits,
+		AutonomyMode:     "advisory",
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "advisory") {
+		t.Fatalf("tightened advisory request must reject writes, got %v", err)
+	}
+	afterAuto, _ := os.ReadFile(filepath.Join(wsAuto, "app.go"))
+	if string(afterAuto) != string(origAuto) {
+		t.Fatalf("tightened advisory request modified workspace")
+	}
+}
+
+func TestPhase4CollaborativeApprovalBindingAndMCPForgeryBlocked(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
+	cfg.Autonomy.AllowWrites = true
+
+	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly)
+	canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	edits := []types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"}}
+
+	// 1. Even if caller requests AutonomyMode="autonomous", operator ceiling keeps mode "collaborative" and requires out-of-band approval.
+	_, err = svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+		AutonomyMode:     "autonomous",
+	})
+	if err == nil || !strings.Contains(err.Error(), "crossverify tasks approve") {
+		t.Fatalf("expected missing collaborative approval error with CLI hint, got %v", err)
+	}
+
+	// 2. MCP forgery attempts via verify_tasks(update -> VERIFIED) fail closed (F-010 / INV-4).
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Status:           types.TaskVerified,
+	}); !errors.Is(err, collab.ErrCallerCannotVerifyTask) {
+		t.Fatalf("expected ErrCallerCannotVerifyTask on MCP self-verify forgery, got %v", err)
+	}
+
+	// 3. Mismatched TaskRevision, AffectedFilesDigest, and tampered RecordDigest MUST be rejected.
+	now := time.Now().UTC()
+	if _, err := svc.ExecutionLeaseStore().SaveTaskApproval(types.TaskApprovalRecord{
+		WorkspaceHash:       wsHash,
+		CanonicalWorkspace:  canonWS,
+		AuditID:             auditID,
+		TaskID:              task.ID,
+		TaskRevision:        int(task.Revision + 1), // wrong revision
+		AffectedFilesDigest: session.ComputeAffectedFilesDigest(task.AffectedFiles),
+		ApprovedBy:          "operator",
+		Reason:              "wrong rev",
+		ApprovedAt:          now,
+		ExpiresAt:           now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveTaskApproval(wrong rev): %v", err)
+	}
+	if _, err := svc.ExecutionLeaseStore().SaveTaskApproval(types.TaskApprovalRecord{
+		WorkspaceHash:       wsHash,
+		CanonicalWorkspace:  canonWS,
+		AuditID:             auditID,
+		TaskID:              task.ID,
+		TaskRevision:        int(task.Revision),
+		AffectedFilesDigest: session.ComputeAffectedFilesDigest([]string{"other.go"}), // wrong affected files digest
+		ApprovedBy:          "operator",
+		Reason:              "wrong digest",
+		ApprovedAt:          now,
+		ExpiresAt:           now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveTaskApproval(wrong digest): %v", err)
+	}
+
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+	}); err == nil || !strings.Contains(err.Error(), "crossverify tasks approve") {
+		t.Fatalf("expected approval mismatch rejection, got %v", err)
+	}
+
+	// Valid approval that gets tampered on disk -> rejected!
+	tamperedRec := saveTestTaskApproval(t, svc, ws, auditID, task)
+	approvalFile := filepath.Join(filepath.Dir(svc.store.SessionPath("probe")), "approvals", "task_"+tamperedRec.ApprovalID+".json")
+	rawApproval, err := os.ReadFile(approvalFile)
+	if err != nil {
+		t.Fatalf("read approval file: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rawApproval, &m); err != nil {
+		t.Fatalf("unmarshal approval: %v", err)
+	}
+	m["approved_by"] = "forged_by_mcp"
+	tamperedBytes, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(approvalFile, tamperedBytes, 0o600); err != nil {
+		t.Fatalf("write tampered approval: %v", err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+	}); err == nil {
+		t.Fatal("tampered TaskApprovalRecord MUST be rejected")
+	}
+	_ = os.Remove(approvalFile)
+
+	// 4. Genuine out-of-band approval matching exact task revision and affected_files_digest -> succeeds!
+	validRec := saveTestTaskApproval(t, svc, ws, auditID, task)
+	execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+		AutonomyMode:     "autonomous", // tightened down to collaborative, still uses approval cleanly
+	})
+	if err != nil {
+		t.Fatalf("execute with valid collaborative approval failed: %v", err)
+	}
+	if execResp.ActiveExecution == nil || execResp.ActiveExecution.Status != types.TaskExecPromoted ||
+		execResp.ActiveExecution.ApprovalID != validRec.ApprovalID ||
+		execResp.ActiveExecution.AutonomyMode != config.AutonomyModeCollaborative {
+		t.Fatalf("unexpected execute response: %+v", execResp.ActiveExecution)
+	}
+	if execResp.Task == nil || execResp.Task.Status != types.TaskImplemented {
+		t.Fatalf("expected TaskImplemented after execute, got %+v", execResp.Task)
+	}
+}
+
+func TestPhase4ConsequentialPatchBoundConfirmationAndOneByteInvalidation(t *testing.T) {
+	// Unit checks for detectConsequentialOperations across all 5 categories and operator policy filtering.
+	t.Run("detectConsequentialOperations_unit", func(t *testing.T) {
+		allCfg := config.DefaultAutonomyConfig().RequireConfirmationFor
+		rDel := detectConsequentialOperations(
+			[]types.FileEditOp{{Path: "old.go", Action: "delete"}},
+			[]string{"old.go"},
+			[]string{"old.go"},
+			allCfg,
+		)
+		if !slices.Contains(rDel, consequentialReasonDestructiveOps) {
+			t.Fatalf("expected %s, got %v", consequentialReasonDestructiveOps, rDel)
+		}
+
+		rMig := detectConsequentialOperations(
+			[]types.FileEditOp{{Path: "db/migrations/001.sql", Action: "create", Content: "CREATE TABLE t(id INT);"}},
+			[]string{"db/migrations/001.sql"},
+			nil,
+			allCfg,
+		)
+		if !slices.Contains(rMig, consequentialReasonIrreversibleMigr) {
+			t.Fatalf("expected %s, got %v", consequentialReasonIrreversibleMigr, rMig)
+		}
+
+		rArch4Mods := detectConsequentialOperations(
+			[]types.FileEditOp{
+				{Path: "mod1/a.go", Action: "modify", Content: "a"},
+				{Path: "mod2/b.go", Action: "modify", Content: "b"},
+				{Path: "mod3/c.go", Action: "modify", Content: "c"},
+				{Path: "mod4/d.go", Action: "modify", Content: "d"},
+			},
+			[]string{"mod1/a.go", "mod2/b.go", "mod3/c.go", "mod4/d.go"},
+			nil,
+			allCfg,
+		)
+		if !slices.Contains(rArch4Mods, consequentialReasonMajorArchitecture) {
+			t.Fatalf("expected %s for 4 modules, got %v", consequentialReasonMajorArchitecture, rArch4Mods)
+		}
+
+		rArchGoMod := detectConsequentialOperations(
+			[]types.FileEditOp{{Path: "go.mod", Action: "modify", Content: "module x\n"}},
+			[]string{"go.mod"},
+			nil,
+			allCfg,
+		)
+		if !slices.Contains(rArchGoMod, consequentialReasonMajorArchitecture) {
+			t.Fatalf("expected %s for go.mod, got %v", consequentialReasonMajorArchitecture, rArchGoMod)
+		}
+
+		rDeploy := detectConsequentialOperations(
+			[]types.FileEditOp{{Path: ".github/workflows/ci.yml", Action: "modify", Content: "name: ci\n"}},
+			[]string{".github/workflows/ci.yml"},
+			nil,
+			allCfg,
+		)
+		if !slices.Contains(rDeploy, consequentialReasonExternalDeploy) {
+			t.Fatalf("expected %s, got %v", consequentialReasonExternalDeploy, rDeploy)
+		}
+
+		// Scope expansion ALWAYS requires confirmation even when RequireConfirmationFor is empty!
+		rScope := detectConsequentialOperations(
+			[]types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "a"},
+				{Path: "extra_unlisted.go", Action: "create", Content: "b"},
+				{Path: "old.go", Action: "delete"},
+			},
+			[]string{"app.go", "extra_unlisted.go", "old.go"},
+			[]string{"app.go"},
+			[]string{}, // operator disabled first 4 categories
+		)
+		if !slices.Equal(rScope, []string{consequentialReasonScopeExpansion}) {
+			t.Fatalf("expected ONLY %s when RequireConfirmationFor is empty, got %v", consequentialReasonScopeExpansion, rScope)
+		}
+	})
+
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+	cfg.Autonomy.AllowWrites = true
+
+	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly)
+	if err := os.WriteFile(filepath.Join(ws, "obsolete.go"), []byte("package app\nfunc Old() {}\n"), 0o600); err != nil {
+		t.Fatalf("write obsolete.go: %v", err)
+	}
+
+	editsV1 := []types.FileEditOp{
+		{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+		{Path: "obsolete.go", Action: "delete"},
+	}
+
+	// 1. Plan identifies both destructive_operations and scope_expansion_beyond_affected_files without writing bytes.
+	planResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "plan",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            editsV1,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(plan): %v", err)
+	}
+	if !planResp.ConfirmationRequired || planResp.ExecutionPlan == nil || !planResp.ExecutionPlan.RequiresConfirmation {
+		t.Fatalf("expected ConfirmationRequired=true on consequential plan, got %+v", planResp)
+	}
+	if !slices.Contains(planResp.ExecutionPlan.ConsequentialReasons, consequentialReasonDestructiveOps) ||
+		!slices.Contains(planResp.ExecutionPlan.ConsequentialReasons, consequentialReasonScopeExpansion) {
+		t.Fatalf("unexpected ConsequentialReasons: %v", planResp.ExecutionPlan.ConsequentialReasons)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "obsolete.go")); err != nil {
+		t.Fatalf("plan unexpectedly deleted obsolete.go: %v", err)
+	}
+
+	// 2. Execute without confirmation stops at AWAITING_CONFIRMATION, releases lease, writes ZERO bytes!
+	awaitResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           planResp.Task.ID,
+		ExpectedRevision: planResp.Task.Revision,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(execute awaiting confirmation): %v", err)
+	}
+	if !awaitResp.ConfirmationRequired || awaitResp.ActiveExecution == nil || awaitResp.ActiveExecution.Status != types.TaskExecAwaitingConfirmation {
+		t.Fatalf("expected AWAITING_CONFIRMATION response, got %+v", awaitResp)
+	}
+	if !strings.Contains(strings.Join(awaitResp.Warnings, "\n"), "crossverify tasks confirm") {
+		t.Fatalf("expected CLI confirm hint in warnings, got %v", awaitResp.Warnings)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "obsolete.go")); err != nil {
+		t.Fatalf("awaiting confirmation unexpectedly modified workspace: %v", err)
+	}
+	_, wsHash, _ := config.WorkspaceIdentity(ws)
+	if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("expected lease released on AWAITING_CONFIRMATION, got err=%v", lerr)
+	}
+
+	// 3. Issue confirmation bound to exact editsV1 BaseManifestSHA256 + StagedPatchSHA256.
+	ae := awaitResp.ActiveExecution
+	conf := saveTestConsequentialConfirm(t, svc, ws, auditID, task.ID, int(awaitResp.Task.Revision), ae, "promote")
+
+	// 4. 1-byte mutation in req.Edits on BOTH `execute` and `resume` MUST invalidate confirmation and write ZERO bytes!
+	editsOneByte := []types.FileEditOp{
+		{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" } \n"}, // +1 space byte!
+		{Path: "obsolete.go", Action: "delete"},
+	}
+	mutExecResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           awaitResp.Task.ID,
+		ExpectedRevision: awaitResp.Task.Revision,
+		Edits:            editsOneByte,
+	})
+	if err != nil {
+		t.Fatalf("execute with 1-byte mutated edits returned unexpected error: %v", err)
+	}
+	if !mutExecResp.ConfirmationRequired || mutExecResp.ActiveExecution.Status != types.TaskExecAwaitingConfirmation {
+		t.Fatalf("1-byte mutated execute MUST require fresh confirmation, got %+v", mutExecResp)
+	}
+	if mutExecResp.ActiveExecution.StagedPatchSHA256 == ae.StagedPatchSHA256 {
+		t.Fatal("1-byte mutated edit did not alter StagedPatchSHA256")
+	}
+
+	// 1-byte mutation via `resume` MUST ALSO reject prior confirmation!
+	mutResumeResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "resume",
+		AuditID:          auditID,
+		TaskID:           awaitResp.Task.ID,
+		AttemptID:        ae.AttemptID,
+		ExpectedRevision: awaitResp.Task.Revision,
+		Edits:            editsOneByte,
+	})
+	if err != nil {
+		t.Fatalf("resume with 1-byte mutated edits returned unexpected error: %v", err)
+	}
+	if !mutResumeResp.ConfirmationRequired || mutResumeResp.ActiveExecution.Status != types.TaskExecAwaitingConfirmation {
+		t.Fatalf("1-byte mutated resume MUST require fresh confirmation, got %+v", mutResumeResp)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "obsolete.go")); err != nil {
+		t.Fatalf("1-byte mutated resume touched workspace: %v", err)
+	}
+
+	// Re-seed editsV1 into ActiveExecution (via plan or execute awaiting) OR confirm mutResumeResp.
+	// Also test 1-byte live workspace mutation invalidating confirmation!
+	if err := os.WriteFile(filepath.Join(ws, "obsolete.go"), []byte("package app\nfunc Old() {} \n"), 0o600); err != nil {
+		t.Fatalf("1-byte live workspace edit: %v", err)
+	}
+	wsDriftResume, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "resume",
+		AuditID:          auditID,
+		TaskID:           awaitResp.Task.ID,
+		AttemptID:        ae.AttemptID,
+		ExpectedRevision: awaitResp.Task.Revision,
+		Edits:            editsV1,
+	})
+	if err != nil {
+		t.Fatalf("resume after 1-byte live workspace edit error: %v", err)
+	}
+	if !wsDriftResume.ConfirmationRequired || wsDriftResume.ActiveExecution.Status != types.TaskExecAwaitingConfirmation {
+		t.Fatalf("1-byte live workspace mutation MUST invalidate prior confirmation, got %+v", wsDriftResume)
+	}
+
+	// Restore exact live obsolete.go matching editsV1 base manifest, then resume with editsV1 -> conf matches & promotes!
+	if err := os.WriteFile(filepath.Join(ws, "obsolete.go"), []byte("package app\nfunc Old() {}\n"), 0o600); err != nil {
+		t.Fatalf("restore obsolete.go: %v", err)
+	}
+	okResume, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "resume",
+		AuditID:          auditID,
+		TaskID:           awaitResp.Task.ID,
+		AttemptID:        ae.AttemptID,
+		ExpectedRevision: awaitResp.Task.Revision,
+		Edits:            editsV1,
+	})
+	if err != nil {
+		t.Fatalf("resume with valid confirmation failed: %v", err)
+	}
+	if okResume.ConfirmationRequired || okResume.ActiveExecution == nil ||
+		okResume.ActiveExecution.Status != types.TaskExecPromoted ||
+		okResume.ActiveExecution.ConfirmationID != conf.ConfirmationID {
+		t.Fatalf("expected promoted attempt with ConfirmationID=%s, got %+v", conf.ConfirmationID, okResume.ActiveExecution)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "obsolete.go")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected obsolete.go deleted after promotion, stat=%v", err)
+	}
+	rawApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+	if !strings.Contains(string(rawApp), "fixed_v2") {
+		t.Fatalf("expected app.go promoted to fixed_v2, got %q", string(rawApp))
+	}
+}
+
+func TestPhase4UniformConfinementCollaborativeAutonomousAndVerifyProof(t *testing.T) {
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE4_CONFINED_PASS", "1")
+	t.Setenv("GO_WANT_PHASE4_CONFINED_FAIL", "1")
+	t.Setenv("GO_WANT_PHASE4_WRAPPER", "1")
+	t.Setenv("OPENAI_API_KEY", "sk-mustbestrippedfromverify1234567890")
+	t.Setenv("GITHUB_TOKEN", "ghp_mustbestripped1234567890")
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "ovr_mustbestripped1234567890")
+	t.Setenv("PHASE4_EXPECT_SUBSTR", "fixed_v2")
+	t.Setenv("PHASE4_EXPECT_FILE", "app.go")
+
+	edits := []types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"}}
+	ctx := context.Background()
+
+	// 1. Default-deny unconfined subprocesses in BOTH collaborative and autonomous modes, and execution_safe: false rejected!
+	for _, mode := range []string{config.AutonomyModeCollaborative, config.AutonomyModeAutonomous} {
+		t.Run("default_deny_"+mode, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Autonomy.Mode = mode
+			cfg.Autonomy.AllowWrites = true
+			cfg.Autonomy.AllowUnconfinedTestSubprocesses = false
+
+			phase4Cmds := map[string]types.VerifyCommand{
+				"unsafe_cmd": {
+					Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedPass$"},
+					TimeoutSeconds: 15,
+					ExecutionSafe:  false,
+				},
+				"safe_pass": {
+					Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedPass$"},
+					TimeoutSeconds: 15,
+					ExecutionSafe:  true,
+				},
+				"safe_fail_secret": {
+					Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedFailSecret$"},
+					TimeoutSeconds: 15,
+					ExecutionSafe:  true,
+				},
+			}
+			svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfg, []string{"app.go"}, phase4Cmds, []string{"safe_pass"}, types.TaskVerifyServerCommandAndReview)
+			t.Setenv("PHASE4_LIVE_WS", ws)
+			if mode == config.AutonomyModeCollaborative {
+				saveTestTaskApproval(t, svc, ws, auditID, task)
+			}
+
+			// (a) execution_safe: false MUST be rejected!
+			_, err := svc.Tasks(ctx, transport.TasksRequest{
+				Action:           "execute",
+				AuditID:          auditID,
+				TaskID:           task.ID,
+				ExpectedRevision: task.Revision,
+				Edits:            edits,
+				VerifyCommandIDs: []string{"unsafe_cmd"},
+			})
+			if !errors.Is(err, sandbox.ErrCommandNotExecutionSafe) {
+				t.Fatalf("[%s] expected ErrCommandNotExecutionSafe, got %v", mode, err)
+			}
+
+			// (b) execution_safe: true without wrapper and AllowUnconfined=false MUST be rejected!
+			_, err = svc.Tasks(ctx, transport.TasksRequest{
+				Action:           "execute",
+				AuditID:          auditID,
+				TaskID:           task.ID,
+				ExpectedRevision: task.Revision,
+				Edits:            edits,
+				VerifyCommandIDs: []string{"safe_pass"},
+			})
+			if !errors.Is(err, sandbox.ErrUnconfinedSubprocessDenied) {
+				t.Fatalf("[%s] expected ErrUnconfinedSubprocessDenied, got %v", mode, err)
+			}
+
+			// Live workspace must remain 100% untouched!
+			rawApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+			if strings.Contains(string(rawApp), "fixed_v2") {
+				t.Fatalf("[%s] denied execution mutated live workspace", mode)
+			}
+
+			// Verify ExecutionHistory recorded TaskExecFailed attempts and lease was released.
+			gotTask, gerr := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+			if gerr != nil || len(gotTask.Task.ExecutionHistory) != 2 {
+				t.Fatalf("[%s] expected 2 failed execution history entries, got %+v err=%v", mode, gotTask, gerr)
+			}
+			_, wsHash, _ := config.WorkspaceIdentity(ws)
+			if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+				t.Fatalf("[%s] expected lease released after failure, got err=%v", mode, lerr)
+			}
+		})
+	}
+
+	// 2. AllowUnconfined=true: execute runs confined in staging (with warning) + secret output redacted on failure + verify_tasks(verify) enforces exact same F-012 confinement!
+	cfgUnconf := testConfig()
+	cfgUnconf.Autonomy.Mode = config.AutonomyModeCollaborative
+	cfgUnconf.Autonomy.AllowWrites = true
+	cfgUnconf.Autonomy.AllowUnconfinedTestSubprocesses = false // start denied, toggle below
+
+	phase4CmdsUnconf := map[string]types.VerifyCommand{
+		"safe_pass": {
+			Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedPass$"},
+			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
+		},
+		"unsafe_cmd": {
+			Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedPass$"},
+			TimeoutSeconds: 15,
+			ExecutionSafe:  false,
+		},
+		"safe_fail_secret": {
+			Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedFailSecret$"},
+			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
+		},
+	}
+	svc, _, _, ws, auditID, task, setReReview := setupPhase4AuditAndTask(t, cfgUnconf, []string{"app.go"}, phase4CmdsUnconf, []string{"safe_pass"}, types.TaskVerifyServerCommandAndReview)
+	t.Setenv("PHASE4_LIVE_WS", ws)
+	saveTestTaskApproval(t, svc, ws, auditID, task)
+
+	// Enable AllowUnconfinedTestSubprocesses to test failing command secret redaction + passing execution.
+	cfgUnconf.Autonomy.AllowUnconfinedTestSubprocesses = true
+	_, failSecretErr := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+		VerifyCommandIDs: []string{"safe_fail_secret"},
+	})
+	if failSecretErr == nil {
+		t.Fatal("expected safe_fail_secret command to fail")
+	}
+	afterFail, _ := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+	if afterFail.Task.ActiveExecution == nil || afterFail.Task.ActiveExecution.Status != types.TaskExecFailed {
+		t.Fatalf("expected TaskExecFailed, got %+v", afterFail.Task.ActiveExecution)
+	}
+	if len(afterFail.Task.ActiveExecution.CommandResults) != 1 ||
+		strings.Contains(afterFail.Task.ActiveExecution.CommandResults[0].Output, "sk-testsecret") ||
+		!strings.Contains(afterFail.Task.ActiveExecution.CommandResults[0].Output, sandbox.RedactionMarker) {
+		t.Fatalf("expected secret redacted in CommandResults, got %+v", afterFail.Task.ActiveExecution.CommandResults)
+	}
+
+	// Execute with safe_pass -> succeeds with unconfined warning, promotes to TaskImplemented (INV-4).
+	execOK, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+		VerifyCommandIDs: []string{"safe_pass"},
+	})
+	if err != nil {
+		t.Fatalf("execute with AllowUnconfined=true failed: %v", err)
+	}
+	if execOK.Task.Status != types.TaskImplemented {
+		t.Fatalf("expected TaskImplemented, got %s", execOK.Task.Status)
+	}
+	if !strings.Contains(strings.Join(execOK.Warnings, "\n"), "unconfined_test_subprocess") {
+		t.Fatalf("expected unconfined_test_subprocess warning on execute, got %v", execOK.Warnings)
+	}
+
+	// Run independent PASS re-review for Proof 3.
+	setReReview(true)
+	rrResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + task.ID,
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || rrResp.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit re-review failed: resp=%+v err=%v", rrResp, err)
+	}
+
+	// Now verify_tasks(verify) on this agent-authored task MUST enforce exact same F-012 confinement!
+	// (a) Disable AllowUnconfinedTestSubprocesses -> verify MUST fail with ErrUnconfinedSubprocessDenied!
+	cfgUnconf.Autonomy.AllowUnconfinedTestSubprocesses = false
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: execOK.Task.Revision,
+		ReReviewAuditID:  rrResp.AuditID,
+	}); !errors.Is(err, sandbox.ErrUnconfinedSubprocessDenied) {
+		t.Fatalf("verify_tasks(verify) on agent-authored task must reject unconfined command, got %v", err)
+	}
+
+	// (b) execution_safe: false command -> verify MUST fail with ErrCommandNotExecutionSafe!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: execOK.Task.Revision,
+		VerifyCommandIDs: []string{"unsafe_cmd"},
+		ReReviewAuditID:  rrResp.AuditID,
+	}); !errors.Is(err, sandbox.ErrCommandNotExecutionSafe) {
+		t.Fatalf("verify_tasks(verify) on agent-authored task must reject execution_safe=false, got %v", err)
+	}
+
+	// (c) Wrapper configured (with AllowUnconfined=false): unsafe_cmd STILL rejected, safe_pass succeeds WITHOUT unconfined warning!
+	cfgUnconf.Autonomy.ExecSandboxWrapper = []string{exePath, "-test.run=^TestHelperPhase4SandboxWrapper$", "--", "{staging_dir}", "{staging_tmp}"}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: execOK.Task.Revision,
+		VerifyCommandIDs: []string{"unsafe_cmd"},
+		ReReviewAuditID:  rrResp.AuditID,
+	}); !errors.Is(err, sandbox.ErrCommandNotExecutionSafe) {
+		t.Fatalf("verify_tasks(verify) with wrapper must still reject execution_safe=false, got %v", err)
+	}
+	verWrapped, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: execOK.Task.Revision,
+		ReReviewAuditID:  rrResp.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("verify_tasks(verify) with ExecSandboxWrapper failed: %v", err)
+	}
+	if verWrapped.Task == nil || verWrapped.Task.Status != types.TaskVerified {
+		t.Fatalf("expected TaskVerified with wrapper, got %+v", verWrapped.Task)
+	}
+	if strings.Contains(strings.Join(verWrapped.Warnings, "\n"), "unconfined_test_subprocess") {
+		t.Fatalf("wrapped verify should not emit unconfined warning, got %v", verWrapped.Warnings)
+	}
+}
+
+func TestPhase4FullLifecyclePlanExecutePromoteVerifyAndKnowledgeGraphSync(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
+	cfg.Autonomy.AllowWrites = true
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE4_CONFINED_PASS", "1")
+	t.Setenv("PHASE4_EXPECT_SUBSTR", "fixed_v2")
+	t.Setenv("PHASE4_EXPECT_FILE", "app.go")
+
+	svc, store, _, ws, auditID, task, setReReview := setupPhase4AuditAndTask(t, cfg, []string{"app.go"}, map[string]types.VerifyCommand{
+		"check_app": {
+			Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedPass$"},
+			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
+		},
+	}, []string{"check_app"}, types.TaskVerifyServerCommandAndReview)
+	t.Setenv("PHASE4_LIVE_WS", ws)
+
+	// Seed PassBinding and HumanApproval on the core Session to verify INV-1 zero-mutation.
+	seedBinding := &types.PassBinding{
+		PolicyVersion:  "v2.0",
+		EvidenceDigest: "ev_seed_digest",
+		HeadSHA:        strings.Repeat("a", 40),
+		TreeSHA:        strings.Repeat("b", 40),
+		BoundAt:        time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC),
+	}
+	seedApproval := &persistence.HumanApproval{
+		ApprovedAt:      time.Date(2026, 12, 5, 10, 5, 0, 0, time.UTC),
+		Reason:          "seed human sign-off",
+		ApprovedByTTY:   true,
+		OriginalVerdict: types.VerdictFail,
+		Binding:         seedBinding,
+	}
+	if _, err := store.Update(auditID, func(s *persistence.Session) error {
+		s.PassBinding = seedBinding
+		s.HumanApproval = seedApproval
+		return nil
+	}); err != nil {
+		t.Fatalf("seed PassBinding/HumanApproval: %v", err)
+	}
+
+	// Sync initial Knowledge Graph BEFORE execution.
+	syncBefore, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil || syncBefore.GraphSummary == nil {
+		t.Fatalf("initial Project(sync) failed: resp=%+v err=%v", syncBefore, err)
+	}
+	_, wsHash, _ := config.WorkspaceIdentity(ws)
+	recBefore, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || recBefore.Graph == nil {
+		t.Fatalf("load initial graph: %v", err)
+	}
+	if _, hasRun := recBefore.Graph.Nodes["func:app.go:Run"]; !hasRun {
+		t.Fatalf("expected initial graph node func:app.go:Run, got %+v", recBefore.Graph.Nodes)
+	}
+
+	// 1. Plan edits adding a new exported symbol RotateToken in app.go.
+	edits := []types.FileEditOp{{
+		Path:   "app.go",
+		Action: "modify",
+		Content: "package app\nfunc Run() string { return \"fixed_v2\" }\nfunc RotateToken(tok string) string { return tok + \"-new\" }\n",
+	}}
+	planResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "plan",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+		Reason:           "Plan bug_v1 fix and RotateToken",
+	})
+	if err != nil {
+		t.Fatalf("Tasks(plan): %v", err)
+	}
+
+	// 2. Out-of-band collaborative approval at post-plan revision.
+	saveTestTaskApproval(t, svc, ws, auditID, *planResp.Task)
+
+	// 3. Execute -> stages, runs confined test, promotes atomically, transitions to TaskImplemented (INV-4), refreshes Knowledge Graph!
+	execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           planResp.Task.ID,
+		ExpectedRevision: planResp.Task.Revision,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(execute): %v", err)
+	}
+	if execResp.Task == nil || execResp.Task.Status != types.TaskImplemented {
+		t.Fatalf("INV-4: expected TaskImplemented after execute (never VERIFIED), got %+v", execResp.Task)
+	}
+	if execResp.ActiveExecution == nil || execResp.ActiveExecution.Status != types.TaskExecPromoted ||
+		len(execResp.Task.ExecutionHistory) != 1 || execResp.Task.ExecutionHistory[0].Status != types.TaskExecPromoted {
+		t.Fatalf("unexpected ActiveExecution/ExecutionHistory: active=%+v hist=%+v", execResp.ActiveExecution, execResp.Task.ExecutionHistory)
+	}
+
+	// Verify Knowledge Graph was refreshed with the promoted RotateToken symbol and updated file hash!
+	recAfter, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || recAfter.Graph == nil {
+		t.Fatalf("load refreshed graph: %v", err)
+	}
+	if recAfter.Generation <= recBefore.Generation {
+		t.Fatalf("expected Knowledge Graph generation bumped after promotion (%d -> %d)", recBefore.Generation, recAfter.Generation)
+	}
+	if _, hasRotate := recAfter.Graph.Nodes["func:app.go:RotateToken"]; !hasRotate {
+		t.Fatalf("expected refreshed graph to contain func:app.go:RotateToken, nodes=%+v", recAfter.Graph.Nodes)
+	}
+	if recAfter.Graph.Files["app.go"].ContentSHA256 == recBefore.Graph.Files["app.go"].ContentSHA256 {
+		t.Fatal("expected refreshed graph app.go ContentSHA256 to update after promotion")
+	}
+
+	// 4. INV-4: verify before independent re-review MUST fail!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          auditID,
+		TaskID:           execResp.Task.ID,
+		ExpectedRevision: execResp.Task.Revision,
+		ReReviewAuditID:  auditID, // original failing audit
+	}); err == nil {
+		t.Fatal("INV-4: verify against original failing audit MUST fail")
+	}
+
+	// 5. Run independent cross-family PASS re-review, then verify_tasks(verify) -> VERIFIED!
+	setReReview(true)
+	rrResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + execResp.Task.ID,
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || rrResp.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit re-review failed: resp=%+v err=%v", rrResp, err)
+	}
+
+	verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          auditID,
+		TaskID:           execResp.Task.ID,
+		ExpectedRevision: execResp.Task.Revision,
+		ReReviewAuditID:  rrResp.AuditID,
+	})
+	if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified {
+		t.Fatalf("Tasks(verify) failed: resp=%+v err=%v", verResp, err)
+	}
+	if verResp.CollaborationState != types.CollabVerified {
+		t.Fatalf("expected CollabVerified, got %s", verResp.CollaborationState)
+	}
+
+	// 6. INV-1: Core Session PassBinding and HumanApproval MUST remain completely untouched!
+	sessAfter, err := store.Load(auditID)
+	if err != nil {
+		t.Fatalf("store.Load after full lifecycle: %v", err)
+	}
+	if !reflect.DeepEqual(sessAfter.PassBinding, seedBinding) {
+		t.Fatalf("INV-1 violation: PassBinding mutated: got %+v want %+v", sessAfter.PassBinding, seedBinding)
+	}
+	if !reflect.DeepEqual(sessAfter.HumanApproval, seedApproval) {
+		t.Fatalf("INV-1 violation: HumanApproval mutated: got %+v want %+v", sessAfter.HumanApproval, seedApproval)
+	}
+}
+
+func TestPhase4SimulatedPromotionCrashQuarantineRollbackConflictAndReconcile(t *testing.T) {
+	ctx := context.Background()
+
+	// Part A: Simulated crash during PROMOTING -> RecoverOnStartup quarantines -> concurrent execute blocked -> partial rollback with conflict -> reconcile: true clears quarantine.
+	t.Run("crash_quarantine_conflict_and_reconcile", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+
+		svc, _, sessionsDir, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfg, []string{"app.go", "b.go", "c.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly)
+		if err := os.WriteFile(filepath.Join(ws, "b.go"), []byte("package app\nfunc B() int { return 1 }\n"), 0o600); err != nil {
+			t.Fatalf("write b.go: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "c.go"), []byte("package app\nfunc C() int { return 1 }\n"), 0o600); err != nil {
+			t.Fatalf("write c.go: %v", err)
+		}
+
+		// Create a second task for dead non-promoting lease recovery verification.
+		task2Resp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "create",
+			AuditID:          auditID,
+			Title:            "Dead non-promoting task",
+			AffectedFiles:    []string{"c.go"},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+		})
+		if err != nil {
+			t.Fatalf("create task2: %v", err)
+		}
+		task2 := task2Resp.Task
+
+		// Create isolated workspace for task2 so each workspace has its own lease file in sessionsDir/locks.
+		canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+		if err != nil {
+			t.Fatalf("WorkspaceIdentity: %v", err)
+		}
+		sb, err := sandbox.New(ws, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+
+		crashEdits := []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"promoted_a\" }\n"},
+			{Path: "b.go", Action: "modify", Content: "package app\nfunc B() int { return 2 }\n"},
+			{Path: "c.go", Action: "modify", Content: "package app\nfunc C() int { return 2 }\n"},
+		}
+		normEdits, targetPaths, err := sandbox.ValidateAndNormalizeFileEdits(sb, crashEdits)
+		if err != nil {
+			t.Fatalf("ValidateAndNormalizeFileEdits: %v", err)
+		}
+		_, _, _, expectedPostHashes, err := sandbox.ComputeBaseManifestAndStagedPatchSHA(sb, normEdits)
+		if err != nil {
+			t.Fatalf("ComputeBaseManifestAndStagedPatchSHA: %v", err)
+		}
+		const crashAttemptID = "exec_crash000001"
+		bundlePath := filepath.Join(sessionsDir, "backups", crashAttemptID+".bundle.json")
+		preHashes, bundleSHA, err := sandbox.CreateVerifiedBackupBundle(sb, targetPaths, bundlePath)
+		if err != nil {
+			t.Fatalf("CreateVerifiedBackupBundle: %v", err)
+		}
+
+		// Simulate dead PID 999999 owning PROMOTING lease on wsHash, and dead PID 999998 owning non-promoting lease on another wsHash.
+		alive := map[int]bool{os.Getpid(): true}
+		curPID := 999999
+		svc.ExecutionLeaseStore().SetPIDAlive(func(pid int) bool { return alive[pid] })
+		svc.ExecutionLeaseStore().SetCurrentPID(func() int { return curPID })
+
+		if _, err := svc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, task.ID, crashAttemptID, 300); err != nil {
+			t.Fatalf("AcquireLease(crash): %v", err)
+		}
+		now := time.Now().UTC()
+		intent := types.PromotionIntent{
+			AttemptID:               crashAttemptID,
+			WorkspaceHash:           wsHash,
+			AuditID:                 auditID,
+			TaskID:                  task.ID,
+			TaskRevision:            int(task.Revision),
+			Status:                  types.PromotionIntentPromoting,
+			TargetFiles:             targetPaths,
+			PreWriteHashes:          preHashes,
+			ExpectedPostWriteHashes: expectedPostHashes,
+			BackupBundlePath:        bundlePath,
+			BackupBundleSHA256:      bundleSHA,
+			StartedAt:               now,
+			UpdatedAt:               now,
+		}
+		leaseWithIntent, err := svc.ExecutionLeaseStore().BeginPromotionIntent(wsHash, crashAttemptID, intent)
+		if err != nil {
+			t.Fatalf("BeginPromotionIntent: %v", err)
+		}
+
+		// Also simulate a dead non-promoting lease for task2 on a second workspace hash.
+		wsOther := t.TempDir()
+		canonOther, wsHashOther, _ := config.WorkspaceIdentity(wsOther)
+		curPID = 999998
+		if _, err := svc.ExecutionLeaseStore().AcquireLease(wsHashOther, canonOther, auditID, task2.ID, "exec_deadnp0001", 300); err != nil {
+			t.Fatalf("AcquireLease(dead non-promoting): %v", err)
+		}
+		// Restore current PID to live process.
+		curPID = os.Getpid()
+
+		// Persist matching in-flight ActiveExecutions in CollabStore.
+		if _, err := svc.collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			for i := range st.Tasks {
+				if st.Tasks[i].ID == task.ID {
+					st.Tasks[i].ActiveExecution = &types.TaskExecutionAttempt{
+						AttemptID:       crashAttemptID,
+						TaskID:          task.ID,
+						TaskRevision:    int(task.Revision),
+						Status:          types.TaskExecPromoting,
+						TargetFiles:     targetPaths,
+						Edits:           normEdits,
+						PromotionIntent: types.ClonePromotionIntent(leaseWithIntent.PromotionIntent),
+						StartedAt:       now,
+						UpdatedAt:       now,
+					}
+				}
+				if st.Tasks[i].ID == task2.ID {
+					st.Tasks[i].ActiveExecution = &types.TaskExecutionAttempt{
+						AttemptID:    "exec_deadnp0001",
+						TaskID:       task2.ID,
+						TaskRevision: int(task2.Revision),
+						Status:       types.TaskExecStaged,
+						StartedAt:    now,
+						UpdatedAt:    now,
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed crashed ActiveExecutions: %v", err)
+		}
+
+		// Simulate partial promotion on disk before crash:
+		// app.go -> APPLIED (promoted_a), b.go -> user externally edited (CONFLICTED!), c.go -> UNCHANGED (still return 1).
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"promoted_a\" }\n"), 0o600); err != nil {
+			t.Fatalf("write partial app.go: %v", err)
+		}
+		userEditB := "package app\nfunc B() int { return 999 /* user manual edit */ }\n"
+		if err := os.WriteFile(filepath.Join(ws, "b.go"), []byte(userEditB), 0o600); err != nil {
+			t.Fatalf("write user conflict b.go: %v", err)
+		}
+
+		// Run RecoverOnStartup!
+		rep, err := svc.RecoverOnStartup()
+		if err != nil {
+			t.Fatalf("RecoverOnStartup: %v", err)
+		}
+		if len(rep.QuarantinedLeases) != 1 || rep.QuarantinedLeases[0].WorkspaceHash != wsHash {
+			t.Fatalf("expected 1 quarantined lease on %s, got %+v", wsHash, rep.QuarantinedLeases)
+		}
+		if len(rep.ReleasedDeadLeases) != 1 || rep.ReleasedDeadLeases[0].WorkspaceHash != wsHashOther {
+			t.Fatalf("expected 1 released dead lease on %s, got %+v", wsHashOther, rep.ReleasedDeadLeases)
+		}
+		if !slices.Contains(rep.UpdatedTasks, task.ID) || !slices.Contains(rep.UpdatedTasks, task2.ID) {
+			t.Fatalf("expected UpdatedTasks to include %s and %s, got %v", task.ID, task2.ID, rep.UpdatedTasks)
+		}
+
+		t1AfterRec, _ := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+		if t1AfterRec.Task.ActiveExecution == nil ||
+			t1AfterRec.Task.ActiveExecution.Status != types.TaskExecPromotionInterrupted ||
+			t1AfterRec.Task.ActiveExecution.PromotionIntent == nil ||
+			t1AfterRec.Task.ActiveExecution.PromotionIntent.Status != types.PromotionIntentInterrupted {
+			t.Fatalf("expected TaskExecPromotionInterrupted + PromotionIntentInterrupted, got %+v", t1AfterRec.Task.ActiveExecution)
+		}
+		t2AfterRec, _ := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task2.ID})
+		if t2AfterRec.Task.ActiveExecution == nil || t2AfterRec.Task.ActiveExecution.Status != types.TaskExecInterrupted {
+			t.Fatalf("expected TaskExecInterrupted for dead non-promoting lease, got %+v", t2AfterRec.Task.ActiveExecution)
+		}
+
+		// Concurrent execute on quarantined workspace (both crashed task and sibling task2) MUST fail closed with ErrWorkspaceLeaseQuarantined!
+		if _, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: t1AfterRec.Task.Revision,
+			Edits:            []types.FileEditOp{{Path: "c.go", Action: "modify", Content: "package app\nfunc C() int { return 3 }\n"}},
+		}); !errors.Is(err, session.ErrWorkspaceLeaseQuarantined) {
+			t.Fatalf("expected ErrWorkspaceLeaseQuarantined on quarantined workspace (task1), got %v", err)
+		}
+		if _, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           t2AfterRec.Task.ID,
+			ExpectedRevision: t2AfterRec.Task.Revision,
+			Edits:            []types.FileEditOp{{Path: "c.go", Action: "modify", Content: "package app\nfunc C() int { return 3 }\n"}},
+		}); !errors.Is(err, session.ErrWorkspaceLeaseQuarantined) {
+			t.Fatalf("expected ErrWorkspaceLeaseQuarantined on quarantined workspace (sibling task2), got %v", err)
+		}
+
+		// Rollback without reconcile: restores APPLIED app.go, preserves CONFLICTED b.go untouched, keeps quarantine!
+		rbResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:    "rollback",
+			AuditID:   auditID,
+			TaskID:    task.ID,
+			AttemptID: crashAttemptID,
+		})
+		if err != nil {
+			t.Fatalf("rollback with conflict failed: %v", err)
+		}
+		if rbResp.ActiveExecution == nil || rbResp.ActiveExecution.Status != types.TaskExecRollbackConflict ||
+			rbResp.ActiveExecution.PromotionIntent == nil || rbResp.ActiveExecution.PromotionIntent.Status != types.PromotionIntentRollbackConflict {
+			t.Fatalf("expected TaskExecRollbackConflict, got %+v", rbResp.ActiveExecution)
+		}
+		classByPath := map[string]string{}
+		for _, e := range rbResp.RecoveryEntries {
+			classByPath[e.Path] = e.Classification
+		}
+		if classByPath["app.go"] != "APPLIED" || classByPath["b.go"] != "CONFLICTED" || classByPath["c.go"] != "UNCHANGED" {
+			t.Fatalf("unexpected recovery classifications: %+v", classByPath)
+		}
+		restoredApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if !strings.Contains(string(restoredApp), "bug_v1") {
+			t.Fatalf("expected app.go restored to bug_v1, got %q", string(restoredApp))
+		}
+		preservedB, _ := os.ReadFile(filepath.Join(ws, "b.go"))
+		if string(preservedB) != userEditB {
+			t.Fatalf("CONFLICTED b.go was overwritten! got %q want %q", string(preservedB), userEditB)
+		}
+
+		// Quarantine STILL blocks new execute until reconcile=true!
+		if _, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: rbResp.Task.Revision,
+			Edits:            []types.FileEditOp{{Path: "c.go", Action: "modify", Content: "package app\nfunc C() int { return 3 }\n"}},
+		}); !errors.Is(err, session.ErrWorkspaceLeaseQuarantined) {
+			t.Fatalf("expected quarantine still active before reconcile=true, got %v", err)
+		}
+
+		// Rollback with reconcile: true clears quarantine while keeping user's CONFLICTED b.go untouched!
+		recResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:    "rollback",
+			AuditID:   auditID,
+			TaskID:    task.ID,
+			AttemptID: crashAttemptID,
+			Reconcile: true,
+		})
+		if err != nil {
+			t.Fatalf("rollback(reconcile=true) failed: %v", err)
+		}
+		if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected quarantined lease cleared after reconcile=true, got err=%v", lerr)
+		}
+		preservedBAfterRec, _ := os.ReadFile(filepath.Join(ws, "b.go"))
+		if string(preservedBAfterRec) != userEditB {
+			t.Fatalf("reconcile=true overwrote CONFLICTED b.go! got %q", string(preservedBAfterRec))
+		}
+
+		// Subsequent execute on workspace succeeds now that quarantine is cleared!
+		nextExec, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: recResp.Task.Revision,
+			Edits:            []types.FileEditOp{{Path: "c.go", Action: "modify", Content: "package app\nfunc C() int { return 3 }\n"}},
+		})
+		if err != nil || nextExec.ActiveExecution == nil || nextExec.ActiveExecution.Status != types.TaskExecPromoted {
+			t.Fatalf("expected execute to succeed after reconcile, got resp=%+v err=%v", nextExec, err)
+		}
+	})
+
+	// Part B: Clean rollback (no conflicts) restores created/modified/deleted files & returns task to TaskInProgress.
+	t.Run("clean_rollback_restores_all_files_and_task_status", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+		cfg.Autonomy.RequireConfirmationFor = []string{} // allow non-confirmed delete for rollback test
+
+		svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfg, nil, nil, nil, types.TaskVerifyIndependentReviewOnly)
+		if err := os.WriteFile(filepath.Join(ws, "del.go"), []byte("package app\nfunc Del() {}\n"), 0o600); err != nil {
+			t.Fatalf("write del.go: %v", err)
+		}
+		origApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+
+		edits := []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			{Path: "new.go", Action: "create", Content: "package app\nfunc New() {}\n"},
+			{Path: "del.go", Action: "delete"},
+		}
+		execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits:            edits,
+		})
+		if err != nil || execResp.Task.Status != types.TaskImplemented {
+			t.Fatalf("execute failed: resp=%+v err=%v", execResp, err)
+		}
+
+		rbResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:    "rollback",
+			AuditID:   auditID,
+			TaskID:    task.ID,
+			AttemptID: execResp.ActiveExecution.AttemptID,
+		})
+		if err != nil {
+			t.Fatalf("clean rollback failed: %v", err)
+		}
+		if rbResp.ActiveExecution == nil || rbResp.ActiveExecution.Status != types.TaskExecRolledBack ||
+			rbResp.ActiveExecution.PromotionIntent == nil || rbResp.ActiveExecution.PromotionIntent.Status != types.PromotionIntentRolledBack {
+			t.Fatalf("expected TaskExecRolledBack + PromotionIntentRolledBack, got %+v", rbResp.ActiveExecution)
+		}
+		if rbResp.Task == nil || rbResp.Task.Status != types.TaskInProgress {
+			t.Fatalf("expected task returned to TaskInProgress after clean rollback, got %+v", rbResp.Task)
+		}
+		gotApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if string(gotApp) != string(origApp) {
+			t.Fatalf("expected app.go restored cleanly, got %q", string(gotApp))
+		}
+		if _, err := os.Stat(filepath.Join(ws, "new.go")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected created new.go removed on rollback, stat=%v", err)
+		}
+		gotDel, err := os.ReadFile(filepath.Join(ws, "del.go"))
+		if err != nil || !strings.Contains(string(gotDel), "func Del()") {
+			t.Fatalf("expected deleted del.go restored on rollback, got %q err=%v", string(gotDel), err)
+		}
+	})
+}
+
+func TestPhase4PauseAndResumeLifecycle(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
+	cfg.Autonomy.AllowWrites = true
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE4_CONFINED_PASS", "1")
+	t.Setenv("PHASE4_EXPECT_SUBSTR", "fixed_v2")
+	t.Setenv("PHASE4_EXPECT_FILE", "app.go")
+
+	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfg, []string{"app.go"}, map[string]types.VerifyCommand{
+		"check_app": {
+			Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedPass$"},
+			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
+		},
+	}, []string{"check_app"}, types.TaskVerifyServerCommandAndReview)
+	t.Setenv("PHASE4_LIVE_WS", ws)
+
+	edits := []types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"}}
+	planResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "plan",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            edits,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(plan): %v", err)
+	}
+
+	// 1. Pause without ExpectedRevision or wrong ExpectedRevision fails CAS!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:  "pause",
+		AuditID: auditID,
+		TaskID:  task.ID,
+	}); !errors.Is(err, collab.ErrTaskRevisionMismatch) {
+		t.Fatalf("expected ErrTaskRevisionMismatch when ExpectedRevision=0 on pause, got %v", err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "pause",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: planResp.Task.Revision + 10,
+	}); !errors.Is(err, collab.ErrTaskRevisionMismatch) {
+		t.Fatalf("expected ErrTaskRevisionMismatch when ExpectedRevision stale on pause, got %v", err)
+	}
+
+	// 2. Valid pause transitions PLANNED -> PAUSED and bumps task revision.
+	pauseResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "pause",
+		AuditID:          auditID,
+		TaskID:           planResp.Task.ID,
+		ExpectedRevision: planResp.Task.Revision,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(pause): %v", err)
+	}
+	if pauseResp.ActiveExecution == nil || pauseResp.ActiveExecution.Status != types.TaskExecPaused {
+		t.Fatalf("expected TaskExecPaused, got %+v", pauseResp.ActiveExecution)
+	}
+	if pauseResp.Task.Revision != planResp.Task.Revision+1 {
+		t.Fatalf("expected task revision bumped on pause (%d -> %d)", planResp.Task.Revision, pauseResp.Task.Revision)
+	}
+
+	// 3. Resume with wrong AttemptID fails.
+	saveTestTaskApproval(t, svc, ws, auditID, *pauseResp.Task)
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "resume",
+		AuditID:          auditID,
+		TaskID:           pauseResp.Task.ID,
+		AttemptID:        "exec_wrong999999",
+		ExpectedRevision: pauseResp.Task.Revision,
+	}); err == nil {
+		t.Fatal("expected resume with wrong AttemptID to fail")
+	}
+
+	// 4. Valid resume revalidates approval, runs confined tests in staging, promotes atomically!
+	resResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "resume",
+		AuditID:          auditID,
+		TaskID:           pauseResp.Task.ID,
+		AttemptID:        pauseResp.ActiveExecution.AttemptID,
+		ExpectedRevision: pauseResp.Task.Revision,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(resume): %v", err)
+	}
+	if resResp.ActiveExecution == nil || resResp.ActiveExecution.Status != types.TaskExecPromoted ||
+		resResp.ActiveExecution.AttemptID != pauseResp.ActiveExecution.AttemptID {
+		t.Fatalf("expected resumed attempt %s PROMOTED, got %+v", pauseResp.ActiveExecution.AttemptID, resResp.ActiveExecution)
+	}
+	if resResp.Task.Status != types.TaskImplemented {
+		t.Fatalf("expected TaskImplemented after resume, got %s", resResp.Task.Status)
+	}
+
+	// 5. Pause MUST refuse when ActiveExecution is PROMOTING.
+	if _, err := svc.collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		for i := range st.Tasks {
+			if st.Tasks[i].ID == task.ID {
+				st.Tasks[i].ActiveExecution.Status = types.TaskExecPromoting
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed PROMOTING status: %v", err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "pause",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: resResp.Task.Revision,
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "promot") {
+		t.Fatalf("expected pause refusal during PROMOTING, got %v", err)
+	}
+}

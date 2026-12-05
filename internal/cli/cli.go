@@ -97,7 +97,7 @@ Usage:
   crossverify status --id <id> [flags]    Inspect status/report of an audit session
   crossverify decisions --id <id> [flags] List advisory decision records for an audit session
   crossverify findings --id <id> [flags]  Inspect enriched findings or replay integrity for an audit session
-  crossverify tasks --id <id> [flags]     List improvement tasks and live drift status for an audit session
+  crossverify tasks [list|approve|confirm|rollback] [flags]  List, approve, confirm, or roll back improvement tasks
   crossverify models [flags]              List configured models, cross-family eligibility, and provider health
   crossverify approve --id <id> --reason "..."  Human-only interactive terminal sign-off for an audit
   crossverify override init [--rotate]    Initialize or rotate human override passphrase (TTY only)
@@ -156,7 +156,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "findings":
 		return runFindings(ctx, rest, stdout, stderr)
 	case "tasks":
-		return runTasks(ctx, rest, stdout, stderr)
+		return runTasks(ctx, rest, stdin, stdout, stderr)
 	case "approve":
 		return runApprove(ctx, rest, stdin, stdout, stderr)
 	case "override":
@@ -336,7 +336,12 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if autonomyMode == "" {
 		autonomyMode = config.AutonomyModeCollaborative
 	}
-	writeRedactedf(stdout, "  Autonomy:      mode=%s, allow_writes=%t\n", autonomyMode, cfg.Autonomy.AllowWrites)
+	wrapperStatus := "none"
+	if len(cfg.Autonomy.ExecSandboxWrapper) > 0 {
+		wrapperStatus = "configured"
+	}
+	writeRedactedf(stdout, "  Autonomy:      mode=%s, allow_writes=%t, allow_unconfined_test_subprocesses=%t, exec_sandbox_wrapper=%s\n",
+		autonomyMode, cfg.Autonomy.AllowWrites, cfg.Autonomy.AllowUnconfinedTestSubprocesses, wrapperStatus)
 	for _, w := range warnings {
 		writeRedactedf(stdout, "  Config warn:   %s\n", w)
 	}
@@ -1418,6 +1423,17 @@ func redactImprovementTaskForCLI(t types.ImprovementTask) types.ImprovementTask 
 		}
 		t.History = hist
 	}
+	if t.ActiveExecution != nil {
+		ae := redactTaskExecutionAttemptForCLI(*t.ActiveExecution)
+		t.ActiveExecution = &ae
+	}
+	if t.ExecutionHistory != nil {
+		eh := make([]types.TaskExecutionAttempt, len(t.ExecutionHistory))
+		for i, att := range t.ExecutionHistory {
+			eh[i] = redactTaskExecutionAttemptForCLI(att)
+		}
+		t.ExecutionHistory = eh
+	}
 	return t
 }
 
@@ -1437,6 +1453,17 @@ func redactTasksResponseForCLI(resp *transport.TasksResponse) *transport.TasksRe
 		for i, t := range resp.Tasks {
 			cp.Tasks[i] = redactImprovementTaskForCLI(t)
 		}
+	}
+	if resp.ExecutionPlan != nil {
+		ep := redactTaskExecutionPlanForCLI(*resp.ExecutionPlan)
+		cp.ExecutionPlan = &ep
+	}
+	if resp.ActiveExecution != nil {
+		ae := redactTaskExecutionAttemptForCLI(*resp.ActiveExecution)
+		cp.ActiveExecution = &ae
+	}
+	if resp.RecoveryEntries != nil {
+		cp.RecoveryEntries = redactPromotionRecoveryEntriesForCLI(resp.RecoveryEntries)
 	}
 	cp.NextAction = redactCLIString(cp.NextAction)
 	cp.Warnings = redactStringSlice(resp.Warnings)
@@ -2048,10 +2075,24 @@ func printTasksResult(w io.Writer, resp *transport.TasksResponse, asJSON bool) {
 	}
 }
 
-func runTasks(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runTasks(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "approve":
+			return runTasksApprove(ctx, args[1:], stdin, stdout, stderr)
+		case "confirm":
+			return runTasksConfirm(ctx, args[1:], stdin, stdout, stderr)
+		case "rollback":
+			return runTasksRollback(ctx, args[1:], stdout, stderr)
+		case "list":
+			args = args[1:]
+		}
+	}
 	fs := flag.NewFlagSet("tasks", flag.ContinueOnError)
-	id := fs.String("id", "", "Audit ID (required)")
+	id := fs.String("id", "", "Audit ID (required; alias of --audit)")
+	audit := fs.String("audit", "", "Audit ID (required; alias of --id)")
 	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	sessionsDirFlag := fs.String("sessions-dir", "", "Optional sessions directory override (defaults to CROSSVERIFY_SESSIONS_DIR or standard path)")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
@@ -2060,16 +2101,29 @@ func runTasks(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		writeRedactedErrf(stderr, "tasks error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
 		return 2
 	}
-	auditID := strings.TrimSpace(*id)
-	if auditID == "" {
-		writeRedactedErr(stderr, "tasks error: --id is required\n")
+	auditID, err := resolveTasksAuditIDFlag(*audit, *id)
+	if err != nil {
+		writeRedactedErrf(stderr, "tasks error: %v\n", err)
 		return 2
 	}
-	cfgPath := strings.TrimSpace(*cfgPathFlag)
-	if cfgPath == "" {
-		cfgPath = config.DefaultConfigPath()
+	var cfgVisited, sessionsDirVisited bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "config":
+			cfgVisited = true
+		case "sessions-dir":
+			sessionsDirVisited = true
+		}
+	})
+	if cfgVisited && strings.TrimSpace(*cfgPathFlag) == "" {
+		writeRedactedErr(stderr, "tasks error: --config must not be empty\n")
+		return 2
 	}
-	_, svc, warnings, err := buildServiceWithWarnings(cfgPath)
+	if sessionsDirVisited && strings.TrimSpace(*sessionsDirFlag) == "" {
+		writeRedactedErr(stderr, "tasks error: --sessions-dir must not be empty\n")
+		return 2
+	}
+	_, svc, warnings, err := buildTasksService(strings.TrimSpace(*cfgPathFlag), cfgVisited, strings.TrimSpace(*sessionsDirFlag), sessionsDirVisited)
 	if err != nil {
 		writeRedactedErrf(stderr, "tasks init error: %v\n", err)
 		return 1

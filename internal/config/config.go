@@ -661,12 +661,14 @@ func ResolveTrustedCommands(cfg *Config, workspacePath string) (map[string]types
 	proj, hasProj := findProjectEntry(cfg, normWS)
 
 	// 1. Directly configured global commands are always trusted.
+	// Operator global config.yaml may explicitly grant execution_safe=true.
 	if hasProj {
 		for k, v := range proj.VerifyCommands {
 			if len(v.Cmd) > 0 {
 				if v.TimeoutSeconds <= 0 {
 					v.TimeoutSeconds = 120
 				}
+				v.Cmd = append([]string(nil), v.Cmd...)
 				out[k] = v
 			}
 		}
@@ -694,11 +696,23 @@ func ResolveTrustedCommands(cfg *Config, workspacePath string) (map[string]types
 		warnings = append(warnings, fmt.Sprintf(".crossverify.yaml in %s has changed since it was trusted (hash mismatch); ignoring repo commands until re-trusted with `crossverify trust add`", normWS))
 		return out, warnings
 	}
-	for k, v := range rc.VerifyCommands {
+	repoKeys := make([]string, 0, len(rc.VerifyCommands))
+	for k := range rc.VerifyCommands {
+		repoKeys = append(repoKeys, k)
+	}
+	sort.Strings(repoKeys)
+	for _, k := range repoKeys {
+		v := rc.VerifyCommands[k]
 		if _, existsGlobal := out[k]; !existsGlobal && len(v.Cmd) > 0 {
 			if v.TimeoutSeconds <= 0 {
 				v.TimeoutSeconds = 120
 			}
+			v.Cmd = append([]string(nil), v.Cmd...)
+			if v.ExecutionSafe {
+				warnings = append(warnings, fmt.Sprintf("repo .crossverify.yaml command %q attempted to set execution_safe=true; stripping to false (configure execution_safe in operator global config.yaml)", k))
+			}
+			// Defense-in-depth: repo .crossverify.yaml must never grant execution_safe=true.
+			v.ExecutionSafe = false
 			out[k] = v
 		}
 	}

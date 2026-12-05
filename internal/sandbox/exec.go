@@ -5,12 +5,35 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
+
+var (
+	// ErrCommandNotExecutionSafe is returned when RequireExecutionSafe is enabled and a command
+	// lacks execution_safe: true in operator configuration.
+	ErrCommandNotExecutionSafe = errors.New("verify command is not marked execution_safe in operator config")
+
+	// ErrUnconfinedSubprocessDenied is returned when confined execution is requested without an
+	// OS sandbox wrapper and AllowUnconfined is false.
+	ErrUnconfinedSubprocessDenied = errors.New("unconfined test subprocess execution is denied by default; configure autonomy.exec_sandbox_wrapper or explicitly set autonomy.allow_unconfined_test_subprocesses=true in operator global config")
+)
+
+// ConfinedExecOptions configures isolated verification command execution inside a staged directory.
+type ConfinedExecOptions struct {
+	StagingDir           string
+	StagingTmpDir        string
+	Wrapper              []string
+	AllowUnconfined      bool
+	RequireExecutionSafe bool
+}
 
 type lockedBuffer struct {
 	mu  sync.Mutex
@@ -81,7 +104,103 @@ func SanitizeVerifyEnv(environ []string) []string {
 	return out
 }
 
+func buildConfinedVerifyEnv(environ []string, stagingTmpDir string) []string {
+	base := SanitizeVerifyEnv(environ)
+	env := make([]string, 0, len(base)+4)
+	for _, kv := range base {
+		eq := strings.IndexByte(kv, '=')
+		if eq > 0 {
+			switch strings.ToUpper(strings.TrimSpace(kv[:eq])) {
+			case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
+				"TMPDIR", "TEMP", "TMP":
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"TMPDIR="+stagingTmpDir,
+		"TEMP="+stagingTmpDir,
+		"TMP="+stagingTmpDir,
+		"NO_PROXY=*",
+	)
+}
+
+func validateRealDirectory(rawDir, label string) (string, error) {
+	if strings.TrimSpace(rawDir) == "" {
+		return "", fmt.Errorf("%s is required", label)
+	}
+	if strings.ContainsRune(rawDir, 0) {
+		return "", fmt.Errorf("%s contains invalid NUL byte", label)
+	}
+	abs, err := filepath.Abs(filepath.FromSlash(rawDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve %s %q: %w", label, rawDir, err)
+	}
+	abs = filepath.Clean(abs)
+
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", fmt.Errorf("%s %q is not an accessible directory: %w", label, rawDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.Mode().Type() != fs.ModeDir {
+		return "", fmt.Errorf("access denied: %s %q must be a real directory, not a symlink", label, rawDir)
+	}
+
+	if err := verifyAbsoluteDirSegmentsNoSymlink(abs, label, rawDir); err != nil {
+		return "", err
+	}
+
+	eval, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s %q: %w", label, rawDir, err)
+	}
+	evalInfo, err := os.Lstat(filepath.Clean(eval))
+	if err != nil {
+		return "", fmt.Errorf("%s %q is not accessible: %w", label, rawDir, err)
+	}
+	if evalInfo.Mode()&os.ModeSymlink != 0 || evalInfo.Mode().Type() != fs.ModeDir {
+		return "", fmt.Errorf("access denied: %s %q must resolve to a real directory", label, rawDir)
+	}
+	return abs, nil
+}
+
+func verifyAbsoluteDirSegmentsNoSymlink(abs, label, rawDir string) error {
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	sep := string(os.PathSeparator)
+	var cur string
+	if vol != "" {
+		cur = vol + sep
+	} else if strings.HasPrefix(rest, sep) {
+		cur = sep
+	}
+	for _, seg := range strings.Split(rest, sep) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		if runtime.GOOS == "darwin" && (cur == "/var" || cur == "/tmp" || cur == "/etc") {
+			continue
+		}
+		si, err := os.Lstat(cur)
+		if err != nil {
+			return fmt.Errorf("%s %q segment %q is not accessible: %w", label, rawDir, cur, err)
+		}
+		if si.Mode()&os.ModeSymlink != 0 || si.Mode().Type() != fs.ModeDir {
+			return fmt.Errorf("access denied: %s %q traverses a symlink or non-directory at %q", label, rawDir, cur)
+		}
+	}
+	return nil
+}
+
 func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (VerifyExecResult, error) {
+	if s == nil {
+		return VerifyExecResult{}, errors.New("sandbox is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	commandID = strings.TrimSpace(commandID)
 	spec, ok := s.trustedCmds[commandID]
 	if !ok || len(spec.Cmd) == 0 {
@@ -91,26 +210,99 @@ func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (Verif
 			Reason:    fmt.Sprintf("command_id %q is not in this workspace's trusted allowlist (available: %v)", commandID, s.TrustedCommandIDs()),
 		}, nil
 	}
+	return executeVerifyArgv(ctx, commandID, spec.Cmd, s.root, SanitizeVerifyEnv(os.Environ()), spec.TimeoutSeconds)
+}
 
-	if _, err := exec.LookPath(spec.Cmd[0]); err != nil {
+// RunVerifyCommandConfined executes a trusted command inside an isolated staging directory with
+// stripped secrets/proxy/temp environment variables, enforcing execution_safe and OS sandbox
+// wrapper / explicit allow_unconfined policy.
+func (s *Sandbox) RunVerifyCommandConfined(ctx context.Context, commandID string, opts ConfinedExecOptions) (VerifyExecResult, []string, error) {
+	if s == nil {
+		return VerifyExecResult{}, nil, errors.New("sandbox is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	commandID = strings.TrimSpace(commandID)
+	spec, ok := s.trustedCmds[commandID]
+	if !ok || len(spec.Cmd) == 0 {
 		return VerifyExecResult{
 			CommandID: commandID,
 			Status:    "unavailable",
-			Command:   spec.Cmd,
-			Reason:    fmt.Sprintf("executable %q not found in PATH: %v", spec.Cmd[0], err),
+			Reason:    fmt.Sprintf("command_id %q is not in this workspace's trusted allowlist (available: %v)", commandID, s.TrustedCommandIDs()),
+		}, nil, nil
+	}
+	if opts.RequireExecutionSafe && !spec.ExecutionSafe {
+		return VerifyExecResult{}, nil, fmt.Errorf("%w: %s", ErrCommandNotExecutionSafe, commandID)
+	}
+
+	stagingDir, err := validateRealDirectory(opts.StagingDir, "staging_dir")
+	if err != nil {
+		return VerifyExecResult{}, nil, err
+	}
+	stagingTmpDir, err := validateRealDirectory(opts.StagingTmpDir, "staging_tmp_dir")
+	if err != nil {
+		return VerifyExecResult{}, nil, err
+	}
+
+	env := buildConfinedVerifyEnv(os.Environ(), stagingTmpDir)
+
+	var argv []string
+	var warnings []string
+	if len(opts.Wrapper) > 0 {
+		argv = make([]string, 0, len(opts.Wrapper)+len(spec.Cmd))
+		for i, part := range opts.Wrapper {
+			if strings.TrimSpace(part) == "" {
+				return VerifyExecResult{}, nil, fmt.Errorf("sandbox wrapper[%d] must not be empty", i)
+			}
+			replaced := strings.ReplaceAll(part, "{staging_dir}", stagingDir)
+			replaced = strings.ReplaceAll(replaced, "{staging_tmp}", stagingTmpDir)
+			argv = append(argv, replaced)
+		}
+		argv = append(argv, spec.Cmd...)
+	} else {
+		if !opts.AllowUnconfined {
+			return VerifyExecResult{}, nil, ErrUnconfinedSubprocessDenied
+		}
+		argv = slices.Clone(spec.Cmd)
+	}
+
+	res, execErr := executeVerifyArgv(ctx, commandID, argv, stagingDir, env, spec.TimeoutSeconds)
+	if execErr != nil {
+		return VerifyExecResult{}, nil, execErr
+	}
+	if len(opts.Wrapper) == 0 && res.Status != "unavailable" {
+		warnings = append(warnings, fmt.Sprintf("unconfined_test_subprocess: executed command %q without OS sandbox wrapper (autonomy.allow_unconfined_test_subprocesses=true)", commandID))
+	}
+	return res, warnings, nil
+}
+
+func executeVerifyArgv(ctx context.Context, commandID string, argv []string, workDir string, env []string, timeoutSeconds int) (VerifyExecResult, error) {
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return VerifyExecResult{
+			CommandID: commandID,
+			Status:    "unavailable",
+			Reason:    fmt.Sprintf("command_id %q has empty argv", commandID),
+		}, nil
+	}
+	if _, err := exec.LookPath(argv[0]); err != nil {
+		return VerifyExecResult{
+			CommandID: commandID,
+			Status:    "unavailable",
+			Command:   slices.Clone(argv),
+			Reason:    fmt.Sprintf("executable %q not found in PATH: %v", argv[0], err),
 		}, nil
 	}
 
-	timeoutSec := spec.TimeoutSeconds
-	if timeoutSec <= 0 {
-		timeoutSec = 120
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = 120
 	}
-	tctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	tctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
 
-	cmd := exec.Command(spec.Cmd[0], spec.Cmd[1:]...)
-	cmd.Dir = s.root
-	cmd.Env = SanitizeVerifyEnv(os.Environ())
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = workDir
+	cmd.Env = env
 	var outBuf lockedBuffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &outBuf
@@ -121,8 +313,8 @@ func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (Verif
 			return VerifyExecResult{
 				CommandID: commandID,
 				Status:    "unavailable",
-				Command:   spec.Cmd,
-				Reason:    fmt.Sprintf("failed to launch %q: %v", spec.Cmd[0], err),
+				Command:   slices.Clone(argv),
+				Reason:    fmt.Sprintf("failed to launch %q: %v", argv[0], err),
 			}, nil
 		}
 		return VerifyExecResult{}, fmt.Errorf("start command %q: %w", commandID, err)
@@ -150,14 +342,14 @@ func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (Verif
 	redactedOut, _ := RedactSecrets(outBuf.String())
 	capped, _ := capText(redactedOut, MaxOutputBytes, "output truncated to 32KB head+tail")
 	if timedOut {
-		reason := fmt.Sprintf("command %q timed out after %ds", commandID, timeoutSec)
+		reason := fmt.Sprintf("command %q timed out after %ds", commandID, timeoutSeconds)
 		if ctx.Err() != nil {
 			reason = fmt.Sprintf("command %q cancelled", commandID)
 		}
 		return VerifyExecResult{
 			CommandID: commandID,
 			Status:    "timeout",
-			Command:   spec.Cmd,
+			Command:   slices.Clone(argv),
 			ExitCode:  -1,
 			Output:    capped,
 			Reason:    reason,
@@ -176,7 +368,7 @@ func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (Verif
 	return VerifyExecResult{
 		CommandID: commandID,
 		Status:    "executed",
-		Command:   spec.Cmd,
+		Command:   slices.Clone(argv),
 		ExitCode:  exitCode,
 		Output:    capped,
 	}, nil

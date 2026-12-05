@@ -1531,3 +1531,253 @@ models: []
 		})
 	})
 }
+
+func TestPhase4ExecutionSafeOperatorOnlyAndRepoRejected(t *testing.T) {
+	const wantRepoErr = "repo .crossverify.yaml cannot set execution_safe=true; configure execution_safe in operator global config.yaml"
+	base := t.TempDir()
+
+	t.Run("repo_execution_safe_true_fails_closed_strict_and_stripped_in_resolve_trusted", func(t *testing.T) {
+		ws := filepath.Join(base, "RepoExecSafeTrue")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatalf("mkdir ws: %v", err)
+		}
+		repoYAML := `verify_commands:
+  repo_unit:
+    cmd: ["go", "test", "./..."]
+    timeout_seconds: 45
+    execution_safe: true
+`
+		if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte(repoYAML), 0o600); err != nil {
+			t.Fatalf("write .crossverify.yaml: %v", err)
+		}
+
+		// 1. LoadWorkspaceRepoPolicyStrict MUST fail closed with clear validation error.
+		rcStrict, present, err := LoadWorkspaceRepoPolicyStrict(ws)
+		if err == nil || !present || rcStrict != nil {
+			t.Fatalf("LoadWorkspaceRepoPolicyStrict: expected fail-closed error (present=true, rc=nil), got rc=%+v present=%v err=%v", rcStrict, present, err)
+		}
+		if !strings.Contains(err.Error(), wantRepoErr) {
+			t.Fatalf("LoadWorkspaceRepoPolicyStrict error = %v, want substring %q", err, wantRepoErr)
+		}
+
+		// 2. Even when the repo config SHA-256 is trusted in operator global config,
+		//    ResolveWorkspacePolicyStrict MUST still fail closed.
+		rawRepo, exists, err := loadRepoConfig(ws)
+		if err != nil || !exists || rawRepo == nil {
+			t.Fatalf("loadRepoConfig: rc=%+v exists=%v err=%v", rawRepo, exists, err)
+		}
+		repoSHA, err := canonicalCommandsHash(rawRepo.VerifyCommands)
+		if err != nil {
+			t.Fatalf("canonicalCommandsHash: %v", err)
+		}
+		cfg := &Config{
+			Projects: map[string]ProjectConfig{
+				ws: {
+					TrustedRepoSHA256: repoSHA,
+					VerifyCommands: map[string]types.VerifyCommand{
+						"op_safe": {
+							Cmd:            []string{"go", "test", "./internal/config"},
+							TimeoutSeconds: 60,
+							ExecutionSafe:  true,
+						},
+					},
+				},
+			},
+		}
+
+		if pol, serr := ResolveWorkspacePolicyStrict(cfg, ws); serr == nil || !strings.Contains(serr.Error(), wantRepoErr) {
+			t.Fatalf("ResolveWorkspacePolicyStrict: expected fail-closed error containing %q, got pol=%+v err=%v", wantRepoErr, pol, serr)
+		}
+
+		// 3. Defense-in-depth: ResolveTrustedCommands MUST strip ExecutionSafe to false on trusted
+		//    repo commands while preserving ExecutionSafe=true on operator global commands.
+		cmds, warns := ResolveTrustedCommands(cfg, ws)
+		repoCmd, ok := cmds["repo_unit"]
+		if !ok {
+			t.Fatalf("expected trusted repo command 'repo_unit' in ResolveTrustedCommands output: %+v (warns=%v)", cmds, warns)
+		}
+		if repoCmd.ExecutionSafe {
+			t.Fatalf("ResolveTrustedCommands MUST strip ExecutionSafe to false on repo command, got %+v", repoCmd)
+		}
+		if !slices.Equal(repoCmd.Cmd, []string{"go", "test", "./..."}) || repoCmd.TimeoutSeconds != 45 {
+			t.Fatalf("unexpected trusted repo command fields: %+v", repoCmd)
+		}
+		if len(warns) == 0 || !strings.Contains(warns[0], "execution_safe=true") {
+			t.Fatalf("expected warning when stripping repo execution_safe=true, got warns=%v", warns)
+		}
+		opCmd, ok := cmds["op_safe"]
+		if !ok || !opCmd.ExecutionSafe {
+			t.Fatalf("expected operator global command 'op_safe' to preserve ExecutionSafe=true, got ok=%v cmd=%+v", ok, opCmd)
+		}
+
+		// 4. YAML merge/alias attempting to smuggle execution_safe: true in .crossverify.yaml also fails closed.
+		wsMerge := filepath.Join(base, "RepoExecSafeMerge")
+		if err := os.MkdirAll(wsMerge, 0o755); err != nil {
+			t.Fatalf("mkdir wsMerge: %v", err)
+		}
+		mergeYAML := `x_safe: &s
+  execution_safe: true
+verify_commands:
+  smuggled:
+    <<: *s
+    cmd: ["go", "vet", "./..."]
+`
+		if err := os.WriteFile(filepath.Join(wsMerge, ".crossverify.yaml"), []byte(mergeYAML), 0o600); err != nil {
+			t.Fatalf("write merge .crossverify.yaml: %v", err)
+		}
+		if _, _, merr := LoadWorkspaceRepoPolicyStrict(wsMerge); merr == nil || !strings.Contains(merr.Error(), wantRepoErr) {
+			t.Fatalf("expected YAML merge smuggling execution_safe=true to fail closed with %q, got %v", wantRepoErr, merr)
+		}
+
+		// 5. Explicit execution_safe: false in repo .crossverify.yaml is permitted and remains false.
+		wsFalse := filepath.Join(base, "RepoExecSafeFalse")
+		if err := os.MkdirAll(wsFalse, 0o755); err != nil {
+			t.Fatalf("mkdir wsFalse: %v", err)
+		}
+		falseYAML := `verify_commands:
+  unit:
+    cmd: ["go", "test", "./..."]
+    execution_safe: false
+`
+		if err := os.WriteFile(filepath.Join(wsFalse, ".crossverify.yaml"), []byte(falseYAML), 0o600); err != nil {
+			t.Fatalf("write false .crossverify.yaml: %v", err)
+		}
+		rcFalse, presentFalse, ferr := LoadWorkspaceRepoPolicyStrict(wsFalse)
+		if ferr != nil || !presentFalse || rcFalse == nil {
+			t.Fatalf("expected execution_safe=false in .crossverify.yaml to succeed, got rc=%+v present=%v err=%v", rcFalse, presentFalse, ferr)
+		}
+		if rcFalse.VerifyCommands["unit"].ExecutionSafe {
+			t.Fatalf("expected unit.ExecutionSafe=false, got %+v", rcFalse.VerifyCommands["unit"])
+		}
+	})
+
+	t.Run("operator_global_execution_safe_preserved", func(t *testing.T) {
+		ws := filepath.Join(base, "OperatorGlobalExecSafe")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatalf("mkdir ws: %v", err)
+		}
+
+		cfg := &Config{
+			Projects: map[string]ProjectConfig{
+				ws: {
+					VerifyCommands: map[string]types.VerifyCommand{
+						"test": {
+							Cmd:            []string{"go", "test", "./..."},
+							TimeoutSeconds: 90,
+							ExecutionSafe:  true,
+						},
+						"vet": {
+							Cmd:           []string{"go", "vet", "./..."},
+							ExecutionSafe: false,
+						},
+					},
+				},
+			},
+		}
+
+		cmds, warns := ResolveTrustedCommands(cfg, ws)
+		if len(warns) != 0 {
+			t.Fatalf("unexpected warnings for operator global commands: %v", warns)
+		}
+		if got, ok := cmds["test"]; !ok || !got.ExecutionSafe || got.TimeoutSeconds != 90 {
+			t.Fatalf("ResolveTrustedCommands did not preserve operator ExecutionSafe=true: ok=%v cmd=%+v", ok, got)
+		}
+		if got, ok := cmds["vet"]; !ok || got.ExecutionSafe || got.TimeoutSeconds != 120 {
+			t.Fatalf("ResolveTrustedCommands unexpected vet command: ok=%v cmd=%+v", ok, got)
+		}
+
+		pol, err := ResolveWorkspacePolicyStrict(cfg, ws)
+		if err != nil {
+			t.Fatalf("ResolveWorkspacePolicyStrict: %v", err)
+		}
+		if got, ok := pol.TrustedVerifyCommands["test"]; !ok || !got.ExecutionSafe || got.TimeoutSeconds != 90 {
+			t.Fatalf("ResolveWorkspacePolicyStrict did not preserve operator ExecutionSafe=true: ok=%v cmd=%+v", ok, got)
+		}
+		if got, ok := pol.TrustedVerifyCommands["vet"]; !ok || got.ExecutionSafe || got.TimeoutSeconds != 120 {
+			t.Fatalf("ResolveWorkspacePolicyStrict unexpected vet command: ok=%v cmd=%+v", ok, got)
+		}
+
+		// Verify full on-disk global config.yaml YAML round-trip preserves execution_safe: true.
+		wsYAMLKey := filepath.ToSlash(ws)
+		opYAML := `projects:
+  "` + wsYAMLKey + `":
+    verify_commands:
+      test:
+        cmd: ["go", "test", "./..."]
+        timeout_seconds: 75
+        execution_safe: true
+models: []
+`
+		cfgPath := filepath.Join(base, "operator-exec-safe.yaml")
+		if err := os.WriteFile(cfgPath, []byte(opYAML), 0o600); err != nil {
+			t.Fatalf("write config.yaml: %v", err)
+		}
+		loaded, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		loadedCmds, loadedWarns := ResolveTrustedCommands(loaded, ws)
+		if len(loadedWarns) != 0 || !loadedCmds["test"].ExecutionSafe {
+			t.Fatalf("YAML round-trip ResolveTrustedCommands lost ExecutionSafe=true: cmds=%+v warns=%v", loadedCmds, loadedWarns)
+		}
+		loadedPol, err := ResolveWorkspacePolicyStrict(loaded, ws)
+		if err != nil {
+			t.Fatalf("YAML round-trip ResolveWorkspacePolicyStrict: %v", err)
+		}
+		if !loadedPol.TrustedVerifyCommands["test"].ExecutionSafe {
+			t.Fatalf("YAML round-trip ResolveWorkspacePolicyStrict lost ExecutionSafe=true: %+v", loadedPol.TrustedVerifyCommands)
+		}
+	})
+
+	t.Run("duplicate_aliases_differing_only_in_execution_safe_fail_closed", func(t *testing.T) {
+		ws := filepath.Join(base, "AliasExecSafeConflict")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatalf("mkdir ws: %v", err)
+		}
+		aliasSlash := filepath.ToSlash(ws) + "/"
+
+		cfgConflict := &Config{
+			Projects: map[string]ProjectConfig{
+				ws: {
+					VerifyCommands: map[string]types.VerifyCommand{
+						"test": {Cmd: []string{"go", "test", "./..."}, TimeoutSeconds: 120, ExecutionSafe: true},
+					},
+				},
+				aliasSlash: {
+					VerifyCommands: map[string]types.VerifyCommand{
+						"test": {Cmd: []string{"go", "test", "./..."}, TimeoutSeconds: 120, ExecutionSafe: false},
+					},
+				},
+			},
+		}
+		_, err := ResolveWorkspacePolicyStrict(cfgConflict, ws)
+		if err == nil ||
+			!strings.Contains(err.Error(), "conflicting project entries in config.yaml map to the same canonical workspace") ||
+			!strings.Contains(err.Error(), "execution_safe") {
+			t.Fatalf("expected duplicate alias execution_safe conflict error, got: %v", err)
+		}
+
+		// Matching ExecutionSafe=true across duplicate aliases succeeds and preserves ExecutionSafe=true.
+		cfgMatch := &Config{
+			Projects: map[string]ProjectConfig{
+				ws: {
+					VerifyCommands: map[string]types.VerifyCommand{
+						"test": {Cmd: []string{"go", "test", "./..."}, TimeoutSeconds: 0, ExecutionSafe: true},
+					},
+				},
+				aliasSlash: {
+					VerifyCommands: map[string]types.VerifyCommand{
+						"test": {Cmd: []string{"go", "test", "./..."}, TimeoutSeconds: 120, ExecutionSafe: true},
+					},
+				},
+			},
+		}
+		polMatch, err := ResolveWorkspacePolicyStrict(cfgMatch, ws)
+		if err != nil {
+			t.Fatalf("expected identical duplicate aliases with ExecutionSafe=true to succeed, got: %v", err)
+		}
+		if got, ok := polMatch.TrustedVerifyCommands["test"]; !ok || !got.ExecutionSafe || got.TimeoutSeconds != 120 {
+			t.Fatalf("expected matching duplicate alias policy to preserve ExecutionSafe=true, got ok=%v cmd=%+v", ok, got)
+		}
+	})
+}

@@ -181,6 +181,238 @@ type ImprovementTask struct {
 	DriftReason              string                  `json:"drift_reason,omitempty"`
 	VerificationProofs       []TaskVerificationProof `json:"verification_proofs,omitempty"`
 	History                  []TaskTransition        `json:"history,omitempty"`
+	ActiveExecution          *TaskExecutionAttempt   `json:"active_execution,omitempty"`
+	ExecutionHistory         []TaskExecutionAttempt  `json:"execution_history,omitempty"`
 	CreatedAt                time.Time               `json:"created_at"`
 	UpdatedAt                time.Time               `json:"updated_at"`
+}
+
+// TaskExecutionStatus tracks the staged autonomous execution lifecycle of a task attempt (Phase 4).
+type TaskExecutionStatus string
+
+const (
+	TaskExecPlanned              TaskExecutionStatus = "PLANNED"
+	TaskExecStaged               TaskExecutionStatus = "STAGED"
+	TaskExecTested               TaskExecutionStatus = "TESTED"
+	TaskExecAwaitingConfirmation TaskExecutionStatus = "AWAITING_CONFIRMATION"
+	TaskExecPromoting            TaskExecutionStatus = "PROMOTING"
+	TaskExecPromoted             TaskExecutionStatus = "PROMOTED"
+	TaskExecPaused               TaskExecutionStatus = "PAUSED"
+	TaskExecRolledBack           TaskExecutionStatus = "ROLLED_BACK"
+	TaskExecRollbackConflict     TaskExecutionStatus = "ROLLBACK_CONFLICT"
+	TaskExecPromotionInterrupted TaskExecutionStatus = "PROMOTION_INTERRUPTED"
+	TaskExecInterrupted          TaskExecutionStatus = "INTERRUPTED"
+	TaskExecFailed               TaskExecutionStatus = "FAILED"
+)
+
+// AllTaskExecutionStatuses returns all 12 supported TaskExecutionStatus values in canonical order.
+func AllTaskExecutionStatuses() []TaskExecutionStatus {
+	return []TaskExecutionStatus{
+		TaskExecPlanned,
+		TaskExecStaged,
+		TaskExecTested,
+		TaskExecAwaitingConfirmation,
+		TaskExecPromoting,
+		TaskExecPromoted,
+		TaskExecPaused,
+		TaskExecRolledBack,
+		TaskExecRollbackConflict,
+		TaskExecPromotionInterrupted,
+		TaskExecInterrupted,
+		TaskExecFailed,
+	}
+}
+
+// IsValid reports whether s is a recognized TaskExecutionStatus.
+func (s TaskExecutionStatus) IsValid() bool {
+	switch s {
+	case TaskExecPlanned,
+		TaskExecStaged,
+		TaskExecTested,
+		TaskExecAwaitingConfirmation,
+		TaskExecPromoting,
+		TaskExecPromoted,
+		TaskExecPaused,
+		TaskExecRolledBack,
+		TaskExecRollbackConflict,
+		TaskExecPromotionInterrupted,
+		TaskExecInterrupted,
+		TaskExecFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// FileEditOp describes a single staged file mutation inside a TaskExecutionPlan or TaskExecutionAttempt.
+type FileEditOp struct {
+	Path               string `json:"path"`
+	Action             string `json:"action"` // "create" | "modify" | "delete"
+	Content            string `json:"content,omitempty"`
+	ExpectedBaseSHA256 string `json:"expected_base_sha256,omitempty"`
+}
+
+// TaskExecutionPlan captures the planned staged edits, verification commands, and consequential flags for an attempt.
+type TaskExecutionPlan struct {
+	AttemptID            string       `json:"attempt_id"`
+	TaskID               string       `json:"task_id"`
+	TaskRevision         int          `json:"task_revision"`
+	Summary              string       `json:"summary,omitempty"`
+	TargetPaths          []string     `json:"target_paths,omitempty"`
+	Edits                []FileEditOp `json:"edits,omitempty"`
+	VerifyCommandIDs     []string     `json:"verify_command_ids,omitempty"`
+	ConsequentialReasons []string     `json:"consequential_reasons,omitempty"`
+	RequiresConfirmation bool         `json:"requires_confirmation,omitempty"`
+	CreatedAt            time.Time    `json:"created_at"`
+}
+
+// TaskApprovalRecord records an out-of-band operator approval for collaborative task execution (F-011).
+type TaskApprovalRecord struct {
+	ApprovalID          string    `json:"approval_id"`
+	WorkspaceHash       string    `json:"workspace_hash"`
+	CanonicalWorkspace  string    `json:"canonical_workspace"`
+	AuditID             string    `json:"audit_id"`
+	TaskID              string    `json:"task_id"`
+	TaskRevision        int       `json:"task_revision"`
+	AffectedFilesDigest string    `json:"affected_files_digest"`
+	ApprovedBy          string    `json:"approved_by"`
+	Reason              string    `json:"reason"`
+	ApprovedAt          time.Time `json:"approved_at"`
+	ExpiresAt           time.Time `json:"expires_at"`
+	RecordDigest        string    `json:"record_digest"`
+}
+
+// ConsequentialConfirmationRecord records an out-of-band immutable patch-bound operator confirmation (F-011).
+type ConsequentialConfirmationRecord struct {
+	ConfirmationID             string    `json:"confirmation_id"`
+	WorkspaceHash              string    `json:"workspace_hash"`
+	CanonicalWorkspace         string    `json:"canonical_workspace"`
+	AuditID                    string    `json:"audit_id"`
+	TaskID                     string    `json:"task_id"`
+	TaskRevision               int       `json:"task_revision"`
+	ExecutionAttemptID         string    `json:"execution_attempt_id"`
+	PreWriteBaseManifestSHA256 string    `json:"pre_write_base_manifest_sha256"`
+	ImmutableStagedPatchSHA256 string    `json:"immutable_staged_patch_sha256"`
+	OperationKind              string    `json:"operation_kind"`
+	TargetPathsDigest          string    `json:"target_paths_digest"`
+	ApprovedBy                 string    `json:"approved_by"`
+	Reason                     string    `json:"reason"`
+	ConfirmedAt                time.Time `json:"confirmed_at"`
+	ExpiresAt                  time.Time `json:"expires_at"`
+	RecordDigest               string    `json:"record_digest"`
+}
+
+// PromotionIntentStatus tracks the durable promotion write-ahead intent state (F-013).
+type PromotionIntentStatus string
+
+const (
+	PromotionIntentPromoting        PromotionIntentStatus = "PROMOTING"
+	PromotionIntentCommitted        PromotionIntentStatus = "COMMITTED"
+	PromotionIntentInterrupted      PromotionIntentStatus = "PROMOTION_INTERRUPTED"
+	PromotionIntentRolledBack       PromotionIntentStatus = "ROLLED_BACK"
+	PromotionIntentRollbackConflict PromotionIntentStatus = "ROLLBACK_CONFLICT"
+)
+
+// IsValid reports whether s is a recognized PromotionIntentStatus.
+func (s PromotionIntentStatus) IsValid() bool {
+	switch s {
+	case PromotionIntentPromoting,
+		PromotionIntentCommitted,
+		PromotionIntentInterrupted,
+		PromotionIntentRolledBack,
+		PromotionIntentRollbackConflict:
+		return true
+	default:
+		return false
+	}
+}
+
+// PromotionIntent records durable pre-write promotion state and hashes for crash-safe recovery (F-013).
+type PromotionIntent struct {
+	AttemptID               string                `json:"attempt_id"`
+	WorkspaceHash           string                `json:"workspace_hash"`
+	AuditID                 string                `json:"audit_id"`
+	TaskID                  string                `json:"task_id"`
+	TaskRevision            int                   `json:"task_revision"`
+	OwnerPID                int                   `json:"owner_pid"`
+	Status                  PromotionIntentStatus `json:"status"`
+	TargetFiles             []string              `json:"target_files,omitempty"`
+	PreWriteHashes          map[string]string     `json:"pre_write_hashes,omitempty"`
+	ExpectedPostWriteHashes map[string]string     `json:"expected_post_write_hashes,omitempty"`
+	BackupBundlePath        string                `json:"backup_bundle_path,omitempty"`
+	BackupBundleSHA256      string                `json:"backup_bundle_sha256,omitempty"`
+	StartedAt               time.Time             `json:"started_at"`
+	UpdatedAt               time.Time             `json:"updated_at"`
+}
+
+// PromotionRecoveryEntry classifies a single target path's live state during interrupted-promotion recovery.
+type PromotionRecoveryEntry struct {
+	Path            string `json:"path"`
+	Classification  string `json:"classification"` // "UNCHANGED" | "APPLIED" | "CONFLICTED"
+	PreWriteSHA     string `json:"pre_write_sha,omitempty"`
+	ExpectedPostSHA string `json:"expected_post_sha,omitempty"`
+	LiveSHA         string `json:"live_sha,omitempty"`
+}
+
+// TaskExecutionAttempt tracks one staged execution and promotion attempt for an ImprovementTask.
+type TaskExecutionAttempt struct {
+	AttemptID              string                   `json:"attempt_id"`
+	TaskID                 string                   `json:"task_id"`
+	TaskRevision           int                      `json:"task_revision"`
+	AutonomyMode           string                   `json:"autonomy_mode"`
+	Status                 TaskExecutionStatus      `json:"status"`
+	StagingDir             string                   `json:"staging_dir,omitempty"`
+	BaseManifestSHA256     string                   `json:"base_manifest_sha256,omitempty"`
+	StagedPatchSHA256      string                   `json:"staged_patch_sha256,omitempty"`
+	TargetFiles            []string                 `json:"target_files,omitempty"`
+	Edits                  []FileEditOp             `json:"edits,omitempty"`
+	VerifyCommandIDs       []string                 `json:"verify_command_ids,omitempty"`
+	CommandResults         []ExecutedCommandResult  `json:"command_results,omitempty"`
+	DiagnosisIterations    int                      `json:"diagnosis_iterations,omitempty"`
+	MaxDiagnosisIterations int                      `json:"max_diagnosis_iterations,omitempty"`
+	ConsequentialReasons   []string                 `json:"consequential_reasons,omitempty"`
+	ConfirmationRequired   bool                     `json:"confirmation_required,omitempty"`
+	ConfirmationID         string                   `json:"confirmation_id,omitempty"`
+	ApprovalID             string                   `json:"approval_id,omitempty"`
+	PromotionIntent        *PromotionIntent         `json:"promotion_intent,omitempty"`
+	RecoveryEntries        []PromotionRecoveryEntry `json:"recovery_entries,omitempty"`
+	Warnings               []string                 `json:"warnings,omitempty"`
+	LastError              string                   `json:"last_error,omitempty"`
+	StartedAt              time.Time                `json:"started_at"`
+	UpdatedAt              time.Time                `json:"updated_at"`
+	CompletedAt            *time.Time               `json:"completed_at,omitempty"`
+}
+
+// WorkspaceExecutionLeaseStatus tracks whether a workspace execution lease is active or quarantined.
+type WorkspaceExecutionLeaseStatus string
+
+const (
+	WorkspaceLeaseActive      WorkspaceExecutionLeaseStatus = "ACTIVE"
+	WorkspaceLeaseQuarantined WorkspaceExecutionLeaseStatus = "QUARANTINED"
+)
+
+// IsValid reports whether s is a recognized WorkspaceExecutionLeaseStatus.
+func (s WorkspaceExecutionLeaseStatus) IsValid() bool {
+	switch s {
+	case WorkspaceLeaseActive, WorkspaceLeaseQuarantined:
+		return true
+	default:
+		return false
+	}
+}
+
+// WorkspaceExecutionLease enforces exclusive task execution per workspace with crash quarantine support.
+type WorkspaceExecutionLease struct {
+	WorkspaceHash      string                        `json:"workspace_hash"`
+	CanonicalWorkspace string                        `json:"canonical_workspace"`
+	OwnerPID           int                           `json:"owner_pid"`
+	AuditID            string                        `json:"audit_id"`
+	TaskID             string                        `json:"task_id"`
+	AttemptID          string                        `json:"attempt_id"`
+	Status             WorkspaceExecutionLeaseStatus `json:"status"`
+	QuarantinedReason  string                        `json:"quarantined_reason,omitempty"`
+	PromotionIntent    *PromotionIntent              `json:"promotion_intent,omitempty"`
+	AcquiredAt         time.Time                     `json:"acquired_at"`
+	HeartbeatAt        time.Time                     `json:"heartbeat_at"`
+	LeaseTTLSeconds    int                           `json:"lease_ttl_seconds"`
 }

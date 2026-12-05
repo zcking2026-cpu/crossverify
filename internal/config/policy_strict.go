@@ -183,6 +183,9 @@ func LoadWorkspaceRepoPolicyStrict(workspaceRoot string) (repoCfg *RepoConfig, p
 	if err := validateDenyGlobs(rc.DenyGlobs); err != nil {
 		return nil, true, fmt.Errorf("repo config .crossverify.yaml: %w", err)
 	}
+	if err := validateRepoVerifyCommands(rc.VerifyCommands); err != nil {
+		return nil, true, fmt.Errorf("repo config .crossverify.yaml: %w", err)
+	}
 	return &rc, true, nil
 }
 
@@ -285,6 +288,7 @@ func ResolveWorkspacePolicyStrict(cfg *Config, workspaceRoot string) (*ResolvedW
 			cp := types.VerifyCommand{
 				Cmd:            append([]string(nil), v.Cmd...),
 				TimeoutSeconds: v.TimeoutSeconds,
+				ExecutionSafe:  v.ExecutionSafe,
 			}
 			if cp.TimeoutSeconds <= 0 {
 				cp.TimeoutSeconds = 120
@@ -305,6 +309,7 @@ func ResolveWorkspacePolicyStrict(cfg *Config, workspaceRoot string) (*ResolvedW
 				cp := types.VerifyCommand{
 					Cmd:            append([]string(nil), v.Cmd...),
 					TimeoutSeconds: v.TimeoutSeconds,
+					ExecutionSafe:  false,
 				}
 				if cp.TimeoutSeconds <= 0 {
 					cp.TimeoutSeconds = 120
@@ -710,6 +715,23 @@ func validateDenyGlobs(globs []string) error {
 	return nil
 }
 
+func validateRepoVerifyCommands(cmds map[string]types.VerifyCommand) error {
+	if len(cmds) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(cmds))
+	for k := range cmds {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if cmds[k].ExecutionSafe {
+			return fmt.Errorf("verify_commands[%q]: repo .crossverify.yaml cannot set execution_safe=true; configure execution_safe in operator global config.yaml", k)
+		}
+	}
+	return nil
+}
+
 // validateRepoPolicyYAMLNodes pre-validates YAML sequence nodes in repository-local
 // .crossverify.yaml before yaml.v3 decodes into Go slices (which would otherwise silently
 // drop null/bare-dash sequence items).
@@ -1052,6 +1074,7 @@ func normalizeVerifyCommandsForCompare(in map[string]types.VerifyCommand) map[st
 		cp := types.VerifyCommand{
 			Cmd:            append([]string(nil), v.Cmd...),
 			TimeoutSeconds: v.TimeoutSeconds,
+			ExecutionSafe:  v.ExecutionSafe,
 		}
 		if len(cp.Cmd) > 0 && cp.TimeoutSeconds <= 0 {
 			cp.TimeoutSeconds = 120
@@ -1113,6 +1136,9 @@ func diffProjectConfigPolicy(a, b ProjectConfig) (string, error) {
 		}
 		if va.TimeoutSeconds != vb.TimeoutSeconds {
 			return fmt.Sprintf("verify_commands[%q].timeout_seconds conflict (%d vs %d)", k, va.TimeoutSeconds, vb.TimeoutSeconds), nil
+		}
+		if va.ExecutionSafe != vb.ExecutionSafe {
+			return fmt.Sprintf("verify_commands[%q].execution_safe conflict (%v vs %v)", k, va.ExecutionSafe, vb.ExecutionSafe), nil
 		}
 	}
 

@@ -692,12 +692,173 @@ func TestAdvisoryModeStillBlocksSelfApproval(t *testing.T) {
 	for _, forbCmd := range []string{
 		`crossverify approve --id aud_1 --reason x`,
 		`crossverify override --action push --reason x`,
+		`crossverify tasks approve --audit aud_1 --task tsk_1 --reason ok`,
+		`crossverify tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok`,
 		`pwsh -Command "crossverify approve --id aud_1 --reason x"`,
 		`sh -c "crossverify override --action commit --reason x"`,
 	} {
 		if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, forbCmd); dec != "deny" {
 			t.Fatalf("advisory mode MUST still block %q, got %s", forbCmd, raw)
 		}
+	}
+}
+
+func TestTasksApproveConfirmBlockedUnconditionally(t *testing.T) {
+	clearPolicyEnv(t)
+	repo := initTestRepo(t)
+
+	// 1. Parser classification across direct invocations, wrappers, flags, and read-only forms.
+	for _, tc := range []struct {
+		cmd          string
+		wantForb     string
+		wantCode     DenialCode
+		wantStatus   ParseStatus
+		onlyDialects []ShellDialect
+	}{
+		{
+			cmd:        `crossverify tasks approve --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks approve",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok`,
+			wantForb:   "crossverify tasks confirm",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify.exe tasks APPROVE --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks approve",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify tasks --config /tmp/cfg.yaml confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok`,
+			wantForb:   "crossverify tasks confirm",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify tasks -- approve --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks approve",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --unknown val tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok`,
+			wantForb:   "crossverify tasks confirm",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:          `sh -c "crossverify tasks approve --audit aud_1 --task tsk_1 --reason ok"`,
+			wantForb:     "crossverify tasks approve",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `pwsh -Command "crossverify tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok"`,
+			wantForb:     "crossverify tasks confirm",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `cmd /c "crossverify tasks approve --audit aud_1 --task tsk_1 --reason ok"`,
+			wantForb:     "crossverify tasks approve",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectCmd},
+		},
+		{
+			cmd:          `crossverify tasks $SUB --audit aud_1`,
+			wantForb:     "",
+			wantCode:     DenialSyntaxDynamicGitSubcmd,
+			wantStatus:   ParseUnsupported,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:        `crossverify tasks list --audit aud_1`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify tasks --audit aud_1`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify tasks --id aud_1 --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+	} {
+		dialects := tc.onlyDialects
+		if len(dialects) == 0 {
+			dialects = []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell, DialectCmd}
+		}
+		for _, d := range dialects {
+			res := ParseCommandWithContext(tc.cmd, ParseContext{BaseDir: repo, HostDialect: d})
+			if res.Status != tc.wantStatus || res.ForbiddenCmd != tc.wantForb || res.UnsupportedCode != tc.wantCode {
+				t.Fatalf("ParseCommandWithContext(%q, %q) = (status=%s, forb=%q, code=%s, err=%q), want (status=%s, forb=%q, code=%s)",
+					tc.cmd, d, res.Status, res.ForbiddenCmd, res.UnsupportedCode, res.UnsupportedErr,
+					tc.wantStatus, tc.wantForb, tc.wantCode)
+			}
+		}
+	}
+
+	// 2. End-to-end PreToolUse enforcement in both advisory and protected modes.
+	for _, mode := range []string{"advisory", "protected"} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			cfgPath := writeTestOperatorConfig(t, t.TempDir(), fmt.Sprintf("git_policy:\n  mode: %s\n", mode))
+			opts := HookOptions{
+				SessionsDir:      t.TempDir(),
+				PolicyConfigPath: cfgPath,
+			}
+
+			for _, blocked := range []struct {
+				cmd          string
+				expectSubstr string
+			}{
+				{
+					cmd:          `crossverify tasks approve --audit aud_1 --task tsk_1 --reason ok`,
+					expectSubstr: "crossverify tasks approve",
+				},
+				{
+					cmd:          `crossverify tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok`,
+					expectSubstr: "crossverify tasks confirm",
+				},
+				{
+					cmd:          `sh -c "crossverify tasks approve --audit aud_1 --task tsk_1 --reason ok"`,
+					expectSubstr: "crossverify tasks approve",
+				},
+				{
+					cmd:          `pwsh -Command "crossverify tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok"`,
+					expectSubstr: "crossverify tasks confirm",
+				},
+			} {
+				dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, blocked.cmd)
+				if dec != "deny" || !strings.Contains(strings.ToLower(reason), blocked.expectSubstr) {
+					t.Fatalf("mode=%s MUST unconditionally deny %q with %q, got %s", mode, blocked.cmd, blocked.expectSubstr, raw)
+				}
+			}
+
+			for _, allowed := range []string{
+				`crossverify tasks list --audit aud_1`,
+				`crossverify tasks --audit aud_1`,
+				`crossverify tasks --id aud_1 --json`,
+			} {
+				dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, allowed)
+				if dec != "allow" {
+					t.Fatalf("mode=%s MUST allow read-only %q, got %s", mode, allowed, raw)
+				}
+			}
+		})
 	}
 }
 
