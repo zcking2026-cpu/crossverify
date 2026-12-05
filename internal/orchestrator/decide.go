@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"crossverify/internal/collab"
+	"crossverify/internal/config"
+	"crossverify/internal/intel"
 	"crossverify/internal/persistence"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
@@ -20,8 +22,11 @@ import (
 )
 
 type decisionCoordinator struct {
-	store  *session.Store
-	collab *session.CollabStore
+	cfg         *config.Config
+	store       *session.Store
+	collab      *session.CollabStore
+	knowledge   *session.KnowledgeStore
+	sessionsDir string
 }
 
 func newDecisionCoordinator(store *session.Store, collabStore *session.CollabStore) *decisionCoordinator {
@@ -32,6 +37,25 @@ func newDecisionCoordinator(store *session.Store, collabStore *session.CollabSto
 		store:  store,
 		collab: collabStore,
 	}
+}
+
+func (dc *decisionCoordinator) setKnowledgeIntegration(cfg *config.Config, knowledgeStore *session.KnowledgeStore, sessionsDir string) {
+	if dc == nil {
+		return
+	}
+	dc.cfg = cfg
+	dc.knowledge = knowledgeStore
+	dc.sessionsDir = strings.TrimSpace(sessionsDir)
+}
+
+func (dc *decisionCoordinator) effectiveSessionsDir() string {
+	if dc != nil && strings.TrimSpace(dc.sessionsDir) != "" {
+		return dc.sessionsDir
+	}
+	if dc != nil && dc.store != nil {
+		return filepath.Dir(dc.store.SessionPath("probe"))
+	}
+	return session.DefaultSessionsDir()
 }
 
 func (dc *decisionCoordinator) Decide(ctx context.Context, req transport.DecideRequest) (*transport.DecideResponse, error) {
@@ -295,11 +319,130 @@ func (dc *decisionCoordinator) recordDecision(
 		return nil, err
 	}
 
+	// Best-effort knowledge graph indexing STRICTLY AFTER collab.lock release (INV-1 + lock ordering).
+	if !replayed && recorded != nil && updatedCS != nil {
+		ws := session.ResolveSessionWorkspace(sess)
+		candidatePaths := collectDecisionCandidatePaths(updatedCS, *recorded)
+		dc.indexCommittedDecisionInKnowledgeGraph(ws, *recorded, candidatePaths)
+	}
+
 	var listOut []types.DecisionRecord
 	if detailMode == "full" && updatedCS != nil {
 		listOut = cloneDecisionRecords(updatedCS.Decisions)
 	}
 	return buildDecideResponse(auditID, updatedCS, recorded, listOut, detailMode, replayed, nil), nil
+}
+
+// collectDecisionCandidatePaths extracts strictly structured candidate paths from a committed
+// DecisionRecord's findings and proposals; unverified free-text Rationale is never inspected.
+func collectDecisionCandidatePaths(cs *persistence.CollabState, dec types.DecisionRecord) []string {
+	if cs == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	addRawPath := func(raw string) {
+		cand := intel.ParseCitationPath(raw)
+		if cand == "" {
+			return
+		}
+		if _, dup := seen[cand]; dup {
+			return
+		}
+		seen[cand] = struct{}{}
+		out = append(out, cand)
+	}
+	addFindingIDs := func(findingIDs []string) {
+		for _, fid := range findingIDs {
+			fid = strings.TrimSpace(fid)
+			if fid == "" {
+				continue
+			}
+			enr, ok := cs.Enrichments[fid]
+			if !ok {
+				continue
+			}
+			for _, af := range enr.AffectedFiles {
+				addRawPath(af)
+			}
+			if loc := strings.TrimSpace(enr.Lineage.ClaimLocation); loc != "" {
+				addRawPath(loc)
+			}
+		}
+	}
+
+	addFindingIDs(dec.FindingIDs)
+
+	if len(dec.ProposalIDs) > 0 && len(cs.Proposals) > 0 {
+		propByID := make(map[string]types.TechnicalProposal, len(cs.Proposals))
+		for _, p := range cs.Proposals {
+			propByID[p.ID] = p
+		}
+		for _, pid := range dec.ProposalIDs {
+			pid = strings.TrimSpace(pid)
+			if pid == "" {
+				continue
+			}
+			if p, ok := propByID[pid]; ok {
+				for _, af := range p.AffectedFiles {
+					addRawPath(af)
+				}
+			}
+		}
+	}
+
+	if len(dec.FindingIDs) == 0 && len(dec.ProposalIDs) == 0 && strings.TrimSpace(dec.ThreadID) != "" {
+		if idx := findThreadIdxByID(cs.Threads, strings.TrimSpace(dec.ThreadID)); idx >= 0 {
+			addFindingIDs(cs.Threads[idx].FindingIDs)
+		}
+	}
+
+	return out
+}
+
+// indexCommittedDecisionInKnowledgeGraph performs best-effort CAS indexing of a committed
+// DecisionRecord into an already-synced KnowledgeStore without holding collab.lock or
+// creating store directories/locks when no knowledge graph record exists.
+func (dc *decisionCoordinator) indexCommittedDecisionInKnowledgeGraph(
+	ws string,
+	committedDec types.DecisionRecord,
+	candidatePaths []string,
+) {
+	if dc == nil || dc.knowledge == nil || strings.TrimSpace(ws) == "" || len(candidatePaths) == 0 {
+		return
+	}
+	sessionsDir := dc.effectiveSessionsDir()
+	if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessionsDir); err != nil {
+		return
+	}
+	pol, err := config.ResolveWorkspacePolicyStrict(dc.cfg, ws)
+	if err != nil || pol == nil {
+		return
+	}
+	sb, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
+	if err != nil || sb == nil {
+		return
+	}
+
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		rec, lerr := dc.knowledge.Load(pol.WorkspaceHash)
+		if lerr != nil || rec == nil || rec.Graph == nil {
+			return
+		}
+		graphCopy := types.CloneProjectKnowledgeGraph(*rec.Graph)
+		if !intel.UpsertDecisionInGraph(&graphCopy, sb, committedDec, candidatePaths, time.Now().UTC()) {
+			return
+		}
+		_, cerr := dc.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, rec.Generation, &graphCopy)
+		if cerr == nil {
+			return
+		}
+		if errors.Is(cerr, session.ErrKnowledgeGenerationMismatch) {
+			continue
+		}
+		return
+	}
 }
 
 func buildDecideResponse(

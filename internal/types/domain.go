@@ -287,16 +287,47 @@ type Disagreement struct {
 	Note          string             `json:"note"`
 }
 
+// FindingRelationKind classifies an advisory semantic relation between findings across reviewers or rounds.
+type FindingRelationKind string
+
+const (
+	RelationDuplicate  FindingRelationKind = "duplicate"
+	RelationRefinement FindingRelationKind = "refinement"
+	RelationConflict   FindingRelationKind = "conflict"
+)
+
+// IsValid reports whether k is a recognized FindingRelationKind.
+func (k FindingRelationKind) IsValid() bool {
+	switch k {
+	case RelationDuplicate, RelationRefinement, RelationConflict:
+		return true
+	default:
+		return false
+	}
+}
+
+// AdvisoryFindingRelation links related or conflicting findings without altering core Gate semantics.
+type AdvisoryFindingRelation struct {
+	ClusterID    string              `json:"cluster_id"`
+	RelationKind FindingRelationKind `json:"relation_kind"`
+	Location     string              `json:"location,omitempty"`
+	Stage        int                 `json:"stage,omitempty"`
+	FindingIDs   []string            `json:"finding_ids"`
+	Models       []string            `json:"models,omitempty"`
+	Note         string              `json:"note,omitempty"`
+}
+
 type SynthesizedReport struct {
-	AggregateVerdict     Verdict                 `json:"aggregate_verdict"`
-	PerModelVerdicts     map[string]Verdict      `json:"per_model_verdicts"`
-	PerModelResults      map[string]*RoundResult `json:"per_model_results"`
-	UsedModels           map[string]string       `json:"used_models,omitempty"`
-	FailedModels         map[string]string       `json:"failed_models,omitempty"`
-	ConsensusIssues      []CorrelationGroup      `json:"consensus_issues"`
-	SingleModelCatches   []SingleModelCatch      `json:"single_model_catches"`
-	DirectDisagreements  []Disagreement          `json:"direct_disagreements"`
-	AllRequestedHostCmds []string                `json:"all_requested_host_commands,omitempty"`
+	AggregateVerdict     Verdict                   `json:"aggregate_verdict"`
+	PerModelVerdicts     map[string]Verdict        `json:"per_model_verdicts"`
+	PerModelResults      map[string]*RoundResult   `json:"per_model_results"`
+	UsedModels           map[string]string         `json:"used_models,omitempty"`
+	FailedModels         map[string]string         `json:"failed_models,omitempty"`
+	ConsensusIssues      []CorrelationGroup        `json:"consensus_issues"`
+	SingleModelCatches   []SingleModelCatch        `json:"single_model_catches"`
+	DirectDisagreements  []Disagreement            `json:"direct_disagreements"`
+	AllRequestedHostCmds []string                  `json:"all_requested_host_commands,omitempty"`
+	AdvisoryLinks        []AdvisoryFindingRelation `json:"advisory_links,omitempty"`
 }
 
 // TrustedGitContext holds server-collected, read-only workspace Git state injected as

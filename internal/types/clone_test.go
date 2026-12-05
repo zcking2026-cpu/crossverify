@@ -76,14 +76,20 @@ func TestCloneFindingValidationCheck(t *testing.T) {
 func TestCloneFindingEnrichment(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	orig := FindingEnrichment{
-		FindingID:             "f1",
-		EvidenceRefs:          []string{"ev1"},
-		AffectedFiles:         []string{"a.go"},
-		ReproductionSteps:     []string{"step1"},
-		VerificationCheck:     &FindingValidationCheck{FindingID: "f1", ExpectedSubstring: "sub", ExpectedExitCode: intPtr(0)},
-		ValidationState:       ValidationConfirmed,
-		ValidationUpdatedAt:   now,
-		ValidationSnapshotSHA: "sha1",
+		FindingID:              "f1",
+		EvidenceRefs:           []string{"ev1"},
+		AffectedFiles:          []string{"a.go"},
+		ReproductionSteps:      []string{"step1"},
+		VerificationCheck:      &FindingValidationCheck{FindingID: "f1", ExpectedSubstring: "sub", ExpectedExitCode: intPtr(0)},
+		ValidationState:        ValidationConfirmed,
+		ValidationUpdatedAt:    now,
+		ValidationSnapshotSHA:  "sha1",
+		ClusterID:              "cl-1",
+		RelatedFindingIDs:      []string{"f2"},
+		ConflictWithFindingIDs: []string{"f3"},
+		RelationKind:           RelationConflict,
+		EpistemicTier:          EpistemicStronglySupported,
+		Assumptions:            []string{"assume-1"},
 	}
 	cloned := CloneFindingEnrichment(orig)
 	if !reflect.DeepEqual(orig, cloned) {
@@ -95,13 +101,101 @@ func TestCloneFindingEnrichment(t *testing.T) {
 	cloned.ReproductionSteps[0] = "step2"
 	*cloned.VerificationCheck.ExpectedExitCode = 7
 	cloned.VerificationCheck.ExpectedSubstring = "changed"
+	cloned.RelatedFindingIDs[0] = "f2-mut"
+	cloned.ConflictWithFindingIDs[0] = "f3-mut"
+	cloned.Assumptions[0] = "assume-mut"
 
 	if orig.EvidenceRefs[0] != "ev1" ||
 		orig.AffectedFiles[0] != "a.go" ||
 		orig.ReproductionSteps[0] != "step1" ||
 		*orig.VerificationCheck.ExpectedExitCode != 0 ||
-		orig.VerificationCheck.ExpectedSubstring != "sub" {
+		orig.VerificationCheck.ExpectedSubstring != "sub" ||
+		orig.RelatedFindingIDs[0] != "f2" ||
+		orig.ConflictWithFindingIDs[0] != "f3" ||
+		orig.Assumptions[0] != "assume-1" {
 		t.Fatalf("mutating cloned FindingEnrichment mutated original: %#v", orig)
+	}
+
+	nilFE := CloneFindingEnrichment(FindingEnrichment{FindingID: "nil"})
+	if nilFE.RelatedFindingIDs != nil || nilFE.ConflictWithFindingIDs != nil || nilFE.Assumptions != nil {
+		t.Fatalf("expected nil slices on FindingEnrichment to stay nil, got %#v", nilFE)
+	}
+	emptyFE := CloneFindingEnrichment(FindingEnrichment{
+		FindingID:              "empty",
+		RelatedFindingIDs:      []string{},
+		ConflictWithFindingIDs: []string{},
+		Assumptions:            []string{},
+	})
+	if emptyFE.RelatedFindingIDs == nil || len(emptyFE.RelatedFindingIDs) != 0 ||
+		emptyFE.ConflictWithFindingIDs == nil || len(emptyFE.ConflictWithFindingIDs) != 0 ||
+		emptyFE.Assumptions == nil || len(emptyFE.Assumptions) != 0 {
+		t.Fatalf("expected empty slices on FindingEnrichment to stay non-nil empty, got %#v", emptyFE)
+	}
+}
+
+func TestCloneAdvisoryFindingRelations(t *testing.T) {
+	for _, kind := range []FindingRelationKind{RelationDuplicate, RelationRefinement, RelationConflict} {
+		if !kind.IsValid() {
+			t.Fatalf("FindingRelationKind %q expected valid", kind)
+		}
+	}
+	for _, bad := range []FindingRelationKind{"", "unrelated", "DUPLICATE"} {
+		if bad.IsValid() {
+			t.Fatalf("FindingRelationKind %q unexpectedly valid", bad)
+		}
+	}
+
+	if got := CloneAdvisoryFindingRelations(nil); got != nil {
+		t.Fatalf("CloneAdvisoryFindingRelations(nil) = %#v, want nil", got)
+	}
+	empty := CloneAdvisoryFindingRelations([]AdvisoryFindingRelation{})
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("CloneAdvisoryFindingRelations(empty) = %#v, want non-nil empty", empty)
+	}
+
+	single := AdvisoryFindingRelation{
+		ClusterID:    "cl-1",
+		RelationKind: RelationRefinement,
+		Location:     "internal/types/domain.go:290",
+		Stage:        2,
+		FindingIDs:   []string{"f1", "f2"},
+		Models:       []string{"codex-gpt", "claude-opus"},
+		Note:         "same root cause",
+	}
+	clonedSingle := CloneAdvisoryFindingRelation(single)
+	if !reflect.DeepEqual(single, clonedSingle) {
+		t.Fatalf("CloneAdvisoryFindingRelation mismatch: got %#v, want %#v", clonedSingle, single)
+	}
+	clonedSingle.FindingIDs[0] = "f-mut"
+	clonedSingle.Models[0] = "m-mut"
+	if single.FindingIDs[0] != "f1" || single.Models[0] != "codex-gpt" {
+		t.Fatalf("mutating cloned AdvisoryFindingRelation mutated original: %#v", single)
+	}
+
+	nilInner := CloneAdvisoryFindingRelation(AdvisoryFindingRelation{ClusterID: "nil"})
+	if nilInner.FindingIDs != nil || nilInner.Models != nil {
+		t.Fatalf("expected nil inner slices to stay nil, got %#v", nilInner)
+	}
+	emptyInner := CloneAdvisoryFindingRelation(AdvisoryFindingRelation{
+		ClusterID:  "empty",
+		FindingIDs: []string{},
+		Models:     []string{},
+	})
+	if emptyInner.FindingIDs == nil || len(emptyInner.FindingIDs) != 0 ||
+		emptyInner.Models == nil || len(emptyInner.Models) != 0 {
+		t.Fatalf("expected empty inner slices to stay non-nil empty, got %#v", emptyInner)
+	}
+
+	origSlice := []AdvisoryFindingRelation{single}
+	clonedSlice := CloneAdvisoryFindingRelations(origSlice)
+	if !reflect.DeepEqual(origSlice, clonedSlice) {
+		t.Fatalf("CloneAdvisoryFindingRelations mismatch: got %#v, want %#v", clonedSlice, origSlice)
+	}
+	clonedSlice[0].FindingIDs[1] = "f2-mut"
+	clonedSlice[0].Models[1] = "m2-mut"
+	clonedSlice[0].Note = "mutated"
+	if origSlice[0].FindingIDs[1] != "f2" || origSlice[0].Models[1] != "claude-opus" || origSlice[0].Note != "same root cause" {
+		t.Fatalf("mutating cloned AdvisoryFindingRelations mutated original: %#v", origSlice)
 	}
 }
 
@@ -306,17 +400,19 @@ func TestCloneEvidenceReference(t *testing.T) {
 func TestCloneDiscussionTypes(t *testing.T) {
 	now := time.Unix(1700000500, 0).UTC()
 	msg := DiscussionMessage{
-		ID:           "m1",
-		ThreadID:     "t1",
-		Sequence:     1,
-		Round:        1,
-		Author:       "primary",
-		AuthorType:   "primary",
-		Stance:       StanceClaim,
-		Content:      "claim",
-		EvidenceRefs: []string{"ev1"},
-		ProposalIDs:  []string{"p1"},
-		CreatedAt:    now,
+		ID:                  "m1",
+		ThreadID:            "t1",
+		Sequence:            1,
+		Round:               1,
+		Author:              "primary",
+		AuthorType:          "primary",
+		Stance:              StanceClaim,
+		Content:             "claim",
+		EvidenceRefs:        []string{"ev1"},
+		ProposalIDs:         []string{"p1"},
+		NoveltyKeys:         []string{"nk1"},
+		ResolvedConflictIDs: []string{"cf1"},
+		CreatedAt:           now,
 	}
 	clonedMsg := CloneDiscussionMessage(msg)
 	if !reflect.DeepEqual(msg, clonedMsg) {
@@ -324,8 +420,26 @@ func TestCloneDiscussionTypes(t *testing.T) {
 	}
 	clonedMsg.EvidenceRefs[0] = "ev2"
 	clonedMsg.ProposalIDs[0] = "p2"
-	if msg.EvidenceRefs[0] != "ev1" || msg.ProposalIDs[0] != "p1" {
+	clonedMsg.NoveltyKeys[0] = "nk2"
+	clonedMsg.ResolvedConflictIDs[0] = "cf2"
+	if msg.EvidenceRefs[0] != "ev1" ||
+		msg.ProposalIDs[0] != "p1" ||
+		msg.NoveltyKeys[0] != "nk1" ||
+		msg.ResolvedConflictIDs[0] != "cf1" {
 		t.Fatalf("mutating cloned DiscussionMessage mutated original: %#v", msg)
+	}
+	nilMsg := CloneDiscussionMessage(DiscussionMessage{ID: "nil"})
+	if nilMsg.NoveltyKeys != nil || nilMsg.ResolvedConflictIDs != nil {
+		t.Fatalf("expected nil slices on DiscussionMessage to stay nil, got %#v", nilMsg)
+	}
+	emptyMsg := CloneDiscussionMessage(DiscussionMessage{
+		ID:                  "empty",
+		NoveltyKeys:         []string{},
+		ResolvedConflictIDs: []string{},
+	})
+	if emptyMsg.NoveltyKeys == nil || len(emptyMsg.NoveltyKeys) != 0 ||
+		emptyMsg.ResolvedConflictIDs == nil || len(emptyMsg.ResolvedConflictIDs) != 0 {
+		t.Fatalf("expected empty slices on DiscussionMessage to stay non-nil empty, got %#v", emptyMsg)
 	}
 
 	if got := CloneThreadSummary(nil); got != nil {
@@ -355,18 +469,23 @@ func TestCloneDiscussionTypes(t *testing.T) {
 	}
 
 	thread := DiscussionThread{
-		ID:           "t1",
-		AuditID:      "aud-1",
-		Topic:        "topic",
-		FindingIDs:   []string{"f1"},
-		Participants: []string{"a", "b"},
-		Status:       ThreadOpen,
-		CurrentRound: 1,
-		MaxRounds:    5,
-		Messages:     []DiscussionMessage{msg},
-		Summary:      summary,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:                    "t1",
+		AuditID:               "aud-1",
+		Topic:                 "topic",
+		FindingIDs:            []string{"f1"},
+		Participants:          []string{"a", "b"},
+		Status:                ThreadOpen,
+		CurrentRound:          1,
+		MaxRounds:             5,
+		SeenNoveltyKeys:       []string{"nk1"},
+		ZeroNoveltyRounds:     1,
+		OpenConflictIDs:       []string{"cf1"},
+		StopReason:            "no_new_evidence",
+		ReferencedDecisionIDs: []string{"dec-1"},
+		Messages:              []DiscussionMessage{msg},
+		Summary:               summary,
+		CreatedAt:             now,
+		UpdatedAt:             now,
 	}
 	clonedThread := CloneDiscussionThread(thread)
 	if !reflect.DeepEqual(thread, clonedThread) {
@@ -374,13 +493,38 @@ func TestCloneDiscussionTypes(t *testing.T) {
 	}
 	clonedThread.FindingIDs[0] = "f2"
 	clonedThread.Participants[0] = "z"
+	clonedThread.SeenNoveltyKeys[0] = "nk9"
+	clonedThread.OpenConflictIDs[0] = "cf9"
+	clonedThread.ReferencedDecisionIDs[0] = "dec-9"
 	clonedThread.Messages[0].EvidenceRefs[0] = "ev9"
+	clonedThread.Messages[0].NoveltyKeys[0] = "nk9"
+	clonedThread.Messages[0].ResolvedConflictIDs[0] = "cf9"
 	clonedThread.Summary.CompetingProposals[0] = "p9"
 	if thread.FindingIDs[0] != "f1" ||
 		thread.Participants[0] != "a" ||
+		thread.SeenNoveltyKeys[0] != "nk1" ||
+		thread.OpenConflictIDs[0] != "cf1" ||
+		thread.ReferencedDecisionIDs[0] != "dec-1" ||
 		thread.Messages[0].EvidenceRefs[0] != "ev1" ||
+		thread.Messages[0].NoveltyKeys[0] != "nk1" ||
+		thread.Messages[0].ResolvedConflictIDs[0] != "cf1" ||
 		thread.Summary.CompetingProposals[0] != "p1" {
 		t.Fatalf("mutating cloned DiscussionThread mutated original: %#v", thread)
+	}
+	nilThread := CloneDiscussionThread(DiscussionThread{ID: "nil"})
+	if nilThread.SeenNoveltyKeys != nil || nilThread.OpenConflictIDs != nil || nilThread.ReferencedDecisionIDs != nil {
+		t.Fatalf("expected nil slices on DiscussionThread to stay nil, got %#v", nilThread)
+	}
+	emptyThread := CloneDiscussionThread(DiscussionThread{
+		ID:                    "empty",
+		SeenNoveltyKeys:       []string{},
+		OpenConflictIDs:       []string{},
+		ReferencedDecisionIDs: []string{},
+	})
+	if emptyThread.SeenNoveltyKeys == nil || len(emptyThread.SeenNoveltyKeys) != 0 ||
+		emptyThread.OpenConflictIDs == nil || len(emptyThread.OpenConflictIDs) != 0 ||
+		emptyThread.ReferencedDecisionIDs == nil || len(emptyThread.ReferencedDecisionIDs) != 0 {
+		t.Fatalf("expected empty slices on DiscussionThread to stay non-nil empty, got %#v", emptyThread)
 	}
 
 	prop := TechnicalProposal{
@@ -1079,5 +1223,87 @@ func TestIntelEnumsAndJSONRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(summary, decoded) {
 		t.Fatalf("KnowledgeGraphSummary round-trip mismatch: got %#v, want %#v", decoded, summary)
+	}
+}
+
+func TestPhase3AdditiveJSONOmitEmptyAndRoundTrip(t *testing.T) {
+	checkOmitted := func(t *testing.T, label string, v any, forbiddenKeys []string) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", label, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("%s: unmarshal map: %v", label, err)
+		}
+		for _, k := range forbiddenKeys {
+			if _, exists := m[k]; exists {
+				t.Fatalf("%s: zero field %q should be omitted, raw=%s", label, k, string(raw))
+			}
+		}
+	}
+
+	checkOmitted(t, "SynthesizedReport", SynthesizedReport{
+		AggregateVerdict:    VerdictPass,
+		PerModelVerdicts:    map[string]Verdict{},
+		PerModelResults:     map[string]*RoundResult{},
+		ConsensusIssues:     []CorrelationGroup{},
+		SingleModelCatches:  []SingleModelCatch{},
+		DirectDisagreements: []Disagreement{},
+	}, []string{"advisory_links"})
+
+	checkOmitted(t, "FindingEnrichment", FindingEnrichment{
+		FindingID:       "f1",
+		ValidationState: ValidationPending,
+	}, []string{"cluster_id", "related_finding_ids", "conflict_with_finding_ids", "relation_kind", "epistemic_tier", "assumptions"})
+
+	checkOmitted(t, "DiscussionMessage", DiscussionMessage{
+		ID:         "m1",
+		ThreadID:   "t1",
+		Sequence:   1,
+		Round:      1,
+		Author:     "a",
+		AuthorType: "primary",
+		Stance:     StanceClaim,
+		Content:    "c",
+	}, []string{"novelty_keys", "resolved_conflict_ids"})
+
+	checkOmitted(t, "DiscussionThread", DiscussionThread{
+		ID:           "t1",
+		AuditID:      "a1",
+		Topic:        "topic",
+		Status:       ThreadOpen,
+		CurrentRound: 1,
+		MaxRounds:    3,
+	}, []string{"seen_novelty_keys", "zero_novelty_rounds", "open_conflict_ids", "stop_reason", "referenced_decision_ids"})
+
+	report := SynthesizedReport{
+		AggregateVerdict:    VerdictFail,
+		PerModelVerdicts:    map[string]Verdict{"m1": VerdictFail},
+		PerModelResults:     map[string]*RoundResult{},
+		ConsensusIssues:     []CorrelationGroup{},
+		SingleModelCatches:  []SingleModelCatch{},
+		DirectDisagreements: []Disagreement{},
+		AdvisoryLinks: []AdvisoryFindingRelation{{
+			ClusterID:    "cl-1",
+			RelationKind: RelationDuplicate,
+			Location:     "a.go:10",
+			Stage:        2,
+			FindingIDs:   []string{"f1", "f2"},
+			Models:       []string{"m1", "m2"},
+			Note:         "duplicate claim",
+		}},
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal SynthesizedReport: %v", err)
+	}
+	var decoded SynthesizedReport
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal SynthesizedReport: %v", err)
+	}
+	if !reflect.DeepEqual(report, decoded) {
+		t.Fatalf("SynthesizedReport round-trip mismatch: got %#v, want %#v", decoded, report)
 	}
 }

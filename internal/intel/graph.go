@@ -1384,15 +1384,34 @@ func isSensitiveRelativeSpec(sb *sandbox.Sandbox, fromDir, spec string) bool {
 	if specSlash == "" {
 		return false
 	}
-	if strings.HasPrefix(specSlash, "./") || strings.HasPrefix(specSlash, "../") || specSlash == "." || specSlash == ".." {
+	specClean := strings.TrimSpace(stripModuleURLQueryFragment(specSlash))
+	if specClean == "" {
+		return false
+	}
+	if strings.HasPrefix(specClean, "./") || strings.HasPrefix(specClean, "../") || specClean == "." || specClean == ".." {
 		var joined string
 		if fromDir == "" || fromDir == "." {
-			joined = path.Clean(specSlash)
+			joined = path.Clean(specClean)
 		} else {
-			joined = path.Clean(path.Join(fromDir, specSlash))
+			joined = path.Clean(path.Join(fromDir, specClean))
 		}
 		norm := normalizeSlashPath(joined)
-		if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+		if norm == "" || norm == ".." || strings.HasPrefix(norm, "../") {
+			return false
+		}
+		if norm == "." {
+			for _, suffix := range jsTSRelativeCandidateSuffixes {
+				if strings.HasPrefix(suffix, "/index.") && isSensitiveMetadataPathValue(sb, strings.TrimPrefix(suffix, "/")) {
+					return true
+				}
+			}
+			if specSlash == "." || specSlash == ".." {
+				for _, suffix := range pyRelativeCandidateSuffixes {
+					if strings.HasPrefix(suffix, "/__init__.") && isSensitiveMetadataPathValue(sb, strings.TrimPrefix(suffix, "/")) {
+						return true
+					}
+				}
+			}
 			return false
 		}
 		if isSensitiveJSTSRelativeTarget(sb, norm) {
@@ -1550,6 +1569,144 @@ func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
 		g.SourceSnapshotDigest = ""
 	}
 	return purged
+}
+
+// UpsertDecisionInGraph indexes a digest-verified DecisionRecord into graph as a NodeDecision
+// linked via EdgeDecidedFor edges to each validated canonical workspace file path (INV-10).
+// It fails closed (returning false without modifying graph) when graph/sb is nil, the decision
+// digest or required identity fields are missing/invalid, or any rawPath is escaping, denied,
+// missing, or non-regular. Unverified free-text rationale is never persisted in the graph.
+func UpsertDecisionInGraph(
+	graph *types.ProjectKnowledgeGraph,
+	sb *sandbox.Sandbox,
+	rec types.DecisionRecord,
+	rawPaths []string,
+	now time.Time,
+) bool {
+	if graph == nil || sb == nil {
+		return false
+	}
+
+	verifiedDigest, ok := verifyStoredDecisionDigest(rec)
+	if !ok {
+		return false
+	}
+	auditID := strings.TrimSpace(rec.AuditID)
+	decisionID := strings.TrimSpace(rec.ID)
+	outcome := strings.TrimSpace(string(rec.Outcome))
+	if auditID == "" || decisionID == "" || outcome == "" || !rec.Outcome.IsValid() {
+		return false
+	}
+
+	safePaths, ok := resolveAndFilterPathsStrict(sb, rawPaths)
+	if !ok || len(safePaths) == 0 {
+		return false
+	}
+
+	nodeID := fmt.Sprintf("decision:%s:%s", auditID, decisionID)
+	safeName, _ := sandbox.RedactSecrets(fmt.Sprintf("Decision %s (%s)", decisionID, outcome))
+
+	meta := map[string]string{
+		"source_audit_id": auditID,
+		"decision_id":     decisionID,
+		"record_digest":   verifiedDigest,
+		"digest_kind":     DigestKindStoredRecord,
+		"outcome":         outcome,
+	}
+	if !rec.CreatedAt.IsZero() {
+		meta["recorded_at"] = rec.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	supersedesID := strings.TrimSpace(rec.SupersedesDecisionID)
+	if supersedesID != "" {
+		meta["supersedes_decision_id"] = supersedesID
+	}
+	if threadID := strings.TrimSpace(rec.ThreadID); threadID != "" {
+		meta["thread_id"] = threadID
+	}
+
+	node := types.KnowledgeNode{
+		ID:          nodeID,
+		Kind:        types.NodeDecision,
+		Name:        safeName,
+		Path:        safePaths[0],
+		Module:      moduleDirForPath(safePaths[0]),
+		SourcePaths: append([]string(nil), safePaths...),
+		Metadata:    meta,
+	}
+	if !isSafeGraphNode(sb, node) {
+		return false
+	}
+
+	if graph.Nodes == nil {
+		graph.Nodes = make(map[string]types.KnowledgeNode)
+	}
+	graph.Nodes[node.ID] = node
+
+	keptEdges := make([]types.KnowledgeEdge, 0, len(graph.Edges)+len(safePaths)+1)
+	for _, e := range graph.Edges {
+		if e.FromID == node.ID {
+			if e.Kind == types.EdgeDecidedFor || e.Kind == types.EdgeRelatesTo {
+				continue
+			}
+			if e.Tombstoned && (e.Metadata["original_kind"] == string(types.EdgeDecidedFor) || e.Metadata["original_kind"] == string(types.EdgeRelatesTo)) {
+				continue
+			}
+		}
+		keptEdges = append(keptEdges, e)
+	}
+
+	for _, p := range safePaths {
+		toID := "file:" + p
+		keptEdges = append(keptEdges, types.KnowledgeEdge{
+			ID:          makeEdgeID(types.EdgeDecidedFor, node.ID, toID),
+			Kind:        types.EdgeDecidedFor,
+			FromID:      node.ID,
+			ToID:        toID,
+			SourcePaths: []string{p},
+			Confidence:  1.0,
+			Metadata: map[string]string{
+				"source_audit_id": auditID,
+				"decision_id":     decisionID,
+				"record_digest":   verifiedDigest,
+			},
+		})
+	}
+
+	if supersedesID != "" {
+		supNodeID := fmt.Sprintf("decision:%s:%s", auditID, supersedesID)
+		if supNodeID != node.ID {
+			if supNode, exists := graph.Nodes[supNodeID]; exists && isSafeGraphNode(sb, supNode) {
+				keptEdges = append(keptEdges, types.KnowledgeEdge{
+					ID:          makeEdgeID(types.EdgeRelatesTo, node.ID, supNodeID),
+					Kind:        types.EdgeRelatesTo,
+					FromID:      node.ID,
+					ToID:        supNodeID,
+					SourcePaths: append([]string(nil), safePaths...),
+					Confidence:  1.0,
+					Metadata: map[string]string{
+						"source_audit_id":        auditID,
+						"decision_id":            decisionID,
+						"record_digest":          verifiedDigest,
+						"supersedes_decision_id": supersedesID,
+					},
+				})
+			}
+		}
+	}
+
+	sort.Slice(keptEdges, func(i, j int) bool {
+		if keptEdges[i].ID != keptEdges[j].ID {
+			return keptEdges[i].ID < keptEdges[j].ID
+		}
+		return string(keptEdges[i].Kind) < string(keptEdges[j].Kind)
+	})
+	graph.Edges = keptEdges
+
+	if now.IsZero() {
+		now = time.Now()
+	}
+	graph.SyncedAt = now.UTC().Round(0)
+	return true
 }
 
 // InvalidatePathsInGraph clears the entire graph if paths is empty, or removes matching file

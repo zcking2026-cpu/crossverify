@@ -174,11 +174,13 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		seams.getCancelWaitTimeout,
 	)
 	decide := newDecisionCoordinator(store, collabStore)
+	decide.setKnowledgeIntegration(cfg, knowledgeStore, sessionsDir)
 	baseline := newBaselineCoordinator(cfg, store, collabStore, baselineStore, engines)
 	findings := newFindingsCoordinator(cfg, store, collabStore)
 	findings.setProfileStore(profileStore)
 	tasks := newTasksCoordinator(cfg, store, collabStore)
 	intelCoord := newIntelCoordinator(cfg, store, collabStore, knowledgeStore, engines, sessionsDir)
+	discuss.setIntelCoordinator(intelCoord)
 	coordinator.setIntelCoordinator(intelCoord)
 	return &Service{
 		orchestratorTestSeams: seams,

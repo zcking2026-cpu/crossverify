@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -234,6 +235,22 @@ func BuildDebateUserPrompt(
 		sb.WriteString("\n### Server-Observed Verified Evidence\n")
 		sb.WriteString(prompts.WrapUntrustedData("verified_evidence", string(enc)))
 		sb.WriteString("\n")
+	}
+
+	if len(thread.OpenConflictIDs) > 0 || len(thread.ReferencedDecisionIDs) > 0 {
+		contextRefs := struct {
+			OpenConflictIDs       []string `json:"open_conflict_ids,omitempty"`
+			ReferencedDecisionIDs []string `json:"referenced_decision_ids,omitempty"`
+		}{
+			OpenConflictIDs:       sortedUniqueNonEmptyStrings(thread.OpenConflictIDs),
+			ReferencedDecisionIDs: sortedUniqueNonEmptyStrings(thread.ReferencedDecisionIDs),
+		}
+		if len(contextRefs.OpenConflictIDs) > 0 || len(contextRefs.ReferencedDecisionIDs) > 0 {
+			enc, _ := json.MarshalIndent(contextRefs, "", "  ")
+			sb.WriteString("\n### Open Conflicts & Referenced Decisions (Untrusted Context)\n")
+			sb.WriteString(prompts.WrapUntrustedData("thread_context_refs", string(enc)))
+			sb.WriteString("\n")
+		}
 	}
 
 	threadProposals := filterThreadProposals(thread.ID, proposals)
@@ -640,7 +657,173 @@ func UpdateStalemateCounter(
 	} else {
 		thread.StagnantTurns = 0
 	}
-	return thread.StagnantTurns >= 2
+	if thread.StagnantTurns >= 2 {
+		return true
+	}
+	return false
+}
+
+func sortedUniqueNonEmptyStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ComputeDebateRoundNoveltyKeys computes deterministic sorted, deduplicated novelty keys
+// across server-observed evidence references, normalized technical proposal approaches/files,
+// and resolved conflict identifiers for zero-novelty convergence/stalling checks.
+func ComputeDebateRoundNoveltyKeys(
+	freshEvidence []types.EvidenceReference,
+	proposals []types.TechnicalProposal,
+	resolvedConflictIDs []string,
+) []string {
+	seen := make(map[string]struct{})
+	addKey := func(k string) {
+		if k == "" {
+			return
+		}
+		seen[k] = struct{}{}
+	}
+
+	for _, ev := range freshEvidence {
+		if !ev.ServerObserved {
+			continue
+		}
+		sha := strings.ToLower(strings.TrimSpace(ev.ContentSHA256))
+		normPath := normalizeEvidencePath(ev.Path)
+		if sha != "" && normPath != "" {
+			addKey("ev:" + sha + "|" + normPath + "|" + strconv.Itoa(ev.StartLine) + "|" + strconv.Itoa(ev.EndLine))
+		}
+		outDigest := strings.ToLower(strings.TrimSpace(ev.OutputDigest))
+		cmdID := strings.TrimSpace(ev.CommandID)
+		if outDigest != "" && cmdID != "" {
+			addKey("evcmd:" + cmdID + "|" + outDigest)
+		}
+	}
+
+	for _, prop := range proposals {
+		if strings.TrimSpace(prop.Approach) == "" {
+			continue
+		}
+		normApproach := strings.ToLower(strings.Join(strings.Fields(prop.Approach), " "))
+		fileSet := make(map[string]struct{}, len(prop.AffectedFiles))
+		sortedFiles := make([]string, 0, len(prop.AffectedFiles))
+		for _, rawPath := range prop.AffectedFiles {
+			np := normalizeEvidencePath(rawPath)
+			if np == "" {
+				continue
+			}
+			if _, dup := fileSet[np]; dup {
+				continue
+			}
+			fileSet[np] = struct{}{}
+			sortedFiles = append(sortedFiles, np)
+		}
+		sort.Strings(sortedFiles)
+		addKey("prop:" + types.SHA256Hex([]byte(normApproach)) + "|" + strings.Join(sortedFiles, ","))
+	}
+
+	for _, rawCID := range resolvedConflictIDs {
+		if cid := strings.TrimSpace(rawCID); cid != "" {
+			addKey("resolved:" + cid)
+		}
+	}
+
+	if len(seen) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// EvaluateDebateNoveltyStop computes newly introduced novelty keys relative to
+// thread.SeenNoveltyKeys, updates thread novelty/conflict tracking state, and immediately
+// terminates the thread on 1 consecutive zero-novelty round (CONVERGED when no conflicts
+// remain open; STALLED when OpenConflictIDs is non-empty).
+func EvaluateDebateNoveltyStop(
+	thread *types.DiscussionThread,
+	roundKeys []string,
+	openConflictIDs []string,
+) (novelKeys []string, stopped bool, newStatus types.ThreadStatus, stopReason string) {
+	if thread == nil {
+		return nil, false, "", ""
+	}
+
+	seenSet := make(map[string]struct{}, len(thread.SeenNoveltyKeys)+len(roundKeys))
+	for _, k := range thread.SeenNoveltyKeys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			seenSet[trimmed] = struct{}{}
+		}
+	}
+
+	sortedRound := sortedUniqueNonEmptyStrings(roundKeys)
+	for _, rk := range sortedRound {
+		if _, exists := seenSet[rk]; !exists {
+			seenSet[rk] = struct{}{}
+			novelKeys = append(novelKeys, rk)
+		}
+	}
+	sort.Strings(novelKeys)
+	if len(novelKeys) == 0 {
+		novelKeys = nil
+	}
+
+	if len(seenSet) == 0 {
+		thread.SeenNoveltyKeys = nil
+	} else {
+		allSeen := make([]string, 0, len(seenSet))
+		for k := range seenSet {
+			allSeen = append(allSeen, k)
+		}
+		sort.Strings(allSeen)
+		thread.SeenNoveltyKeys = allSeen
+	}
+
+	thread.OpenConflictIDs = sortedUniqueNonEmptyStrings(openConflictIDs)
+
+	if len(novelKeys) > 0 {
+		thread.ZeroNoveltyRounds = 0
+		return novelKeys, false, thread.Status, ""
+	}
+
+	thread.ZeroNoveltyRounds++
+	if len(thread.OpenConflictIDs) == 0 {
+		newStatus = types.ThreadConverged
+		stopReason = "zero_novelty_converged"
+		thread.Status = newStatus
+		thread.StopReason = stopReason
+		return nil, true, newStatus, stopReason
+	}
+
+	newStatus = types.ThreadStalled
+	stopReason = "zero_novelty_open_conflicts:" + strings.Join(thread.OpenConflictIDs, ",")
+	thread.Status = newStatus
+	thread.StopReason = stopReason
+	thread.UnresolvedReason = fmt.Sprintf("discussion stalled after zero-novelty round with unresolved open conflicts: %s",
+		strings.Join(thread.OpenConflictIDs, ", "))
+	return nil, true, newStatus, stopReason
 }
 
 func filterThreadProposals(threadID string, proposals []types.TechnicalProposal) []types.TechnicalProposal {
@@ -824,6 +1007,9 @@ func BuildThreadSummary(
 	}
 	if strings.TrimSpace(thread.UnresolvedReason) != "" {
 		addUnresolved(thread.UnresolvedReason)
+	}
+	for _, cid := range sortedUniqueNonEmptyStrings(thread.OpenConflictIDs) {
+		addUnresolved("Open conflict: " + cid)
 	}
 	for _, m := range msgs {
 		if m.Stance == types.StancePark {

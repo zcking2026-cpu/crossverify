@@ -3117,3 +3117,545 @@ export function run() {
 	}
 	assertDeniedClean("resynced_after_tightening", gResynced)
 }
+
+func TestRelativeJSModuleURLQueryAndFragmentDenyF007(t *testing.T) {
+	// 1. Direct unit checks for stripModuleURLQueryFragment & resolveRelativeImportDir.
+	stripCases := []struct {
+		in   string
+		want string
+	}{
+		{in: "./vault_cfg.ts?raw", want: "./vault_cfg.ts"},
+		{in: "./vault_cfg.js?url#x", want: "./vault_cfg.js"},
+		{in: "./vault_cfg.js#x?url", want: "./vault_cfg.js"},
+		{in: "./vault_dir#frag", want: "./vault_dir"},
+		{in: "./public.ts?raw", want: "./public.ts"},
+		{in: "./?raw", want: "./"},
+		{in: "../#hash", want: "../"},
+		{in: ".?raw", want: "."},
+		{in: "..#hash", want: ".."},
+		{in: "?raw", want: ""},
+		{in: "#frag", want: ""},
+		{in: "./plain", want: "./plain"},
+	}
+	for _, tc := range stripCases {
+		if got := stripModuleURLQueryFragment(tc.in); got != tc.want {
+			t.Errorf("stripModuleURLQueryFragment(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	dirCases := []struct {
+		modDir string
+		spec   string
+		want   string
+	}{
+		{modDir: "src", spec: "./vault_cfg.ts?raw", want: "src"},
+		{modDir: "src", spec: "./vault_cfg?url", want: "src/vault_cfg"},
+		{modDir: "src", spec: "./vault_cfg.js#inline", want: "src"},
+		{modDir: "src", spec: "./runtime-settings?raw#1", want: "src/runtime-settings"},
+		{modDir: "src", spec: "./vault_dir#frag", want: "src/vault_dir"},
+		{modDir: "src", spec: "./public.ts?raw", want: "src"},
+		{modDir: "src", spec: "./public#v1", want: "src/public"},
+		{modDir: "src", spec: "./?raw", want: "src"},
+		{modDir: "src/sub", spec: "../#hash", want: "src"},
+		{modDir: "src", spec: "../#hash", want: "."},
+		{modDir: ".", spec: "./?raw", want: "."},
+		{modDir: ".", spec: "../#hash", want: ""},
+	}
+	for _, tc := range dirCases {
+		if got := resolveRelativeImportDir(tc.modDir, tc.spec); got != tc.want {
+			t.Errorf("resolveRelativeImportDir(%q, %q) = %q, want %q", tc.modDir, tc.spec, got, tc.want)
+		}
+	}
+
+	// 2. End-to-end exact-file deny tests across fresh SyncGraph, PurgeDeniedPaths, and resync tightening.
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"src/app.ts": `import rawVault from "./vault_cfg.ts?raw";
+import vaultUrl from "./vault_cfg?url";
+export { inlineVault } from "./vault_cfg.js#inline";
+const rt = require("./runtime-settings?raw#1");
+const vdir = import("./vault_dir#frag");
+import pubRaw from "./public.ts?raw";
+import { p } from "./public#v1";
+
+export function runAll() {
+	return [rawVault, vaultUrl, rt, vdir, pubRaw, p];
+}
+`,
+		"src/vault_dir/allowed_peer.ts": `import dirSelf from "./?raw";
+export function useSelf() { return dirSelf; }
+`,
+		"src/vault_dir/sub/nested.ts": `import parentIdx from "../#hash";
+export function useParent() { return parentIdx; }
+`,
+		"src/vault_cfg.ts":          "export const inlineVault = 1;\nexport default 'hidden';\n",
+		"src/runtime-settings.json": `{"secret": "hidden"}` + "\n",
+		"src/vault_dir/index.ts":    "export default 'vault-dir-index';\n",
+		"src/public.ts":             "export const p = 42;\nexport default 'public';\n",
+		"index.ts":                  "export const rootIdx = 1;\n",
+	})
+
+	denyGlobs := []string{
+		"src/vault_cfg.ts",
+		"src/runtime-settings.json",
+		"src/vault_dir/index.ts",
+	}
+	sbDenied := newTestSandbox(t, ws, denyGlobs)
+	sbOpen := newTestSandbox(t, ws, nil)
+
+	// Direct isSensitiveRelativeSpec checks including bare ./?raw and ../#hash.
+	specChecks := []struct {
+		fromDir string
+		spec    string
+		want    bool
+	}{
+		{"src", "./vault_cfg.ts?raw", true},
+		{"src", "./vault_cfg?url", true},
+		{"src", "./vault_cfg.js#inline", true},
+		{"src", "./vault_cfg.js?url#x", true},
+		{"src", "./runtime-settings?raw#1", true},
+		{"src", "./vault_dir#frag", true},
+		{"src/vault_dir", "./?raw", true},
+		{"src/vault_dir", ".?raw", true},
+		{"src/vault_dir/sub", "../#hash", true},
+		{"src/vault_dir/sub", "..#hash", true},
+		{"src", "./public.ts?raw", false},
+		{"src", "./public#v1", false},
+		{"src", "./?raw", false},
+		{"src", "?raw", false},
+		{"src", "#frag", false},
+	}
+	for _, tc := range specChecks {
+		if got := isSensitiveRelativeSpec(sbDenied, tc.fromDir, tc.spec); got != tc.want {
+			t.Errorf("isSensitiveRelativeSpec(%q, %q) = %v, want %v", tc.fromDir, tc.spec, got, tc.want)
+		}
+	}
+
+	// Also verify root index.ts exact-file denial catches bare ./?raw at "." and ../#hash from "src".
+	sbRootIdx := newTestSandbox(t, ws, []string{"index.ts"})
+	if !isSensitiveRelativeSpec(sbRootIdx, ".", "./?raw") {
+		t.Errorf("expected isSensitiveRelativeSpec(\".\", \"./?raw\") to detect denied root index.ts")
+	}
+	if !isSensitiveRelativeSpec(sbRootIdx, "src", "../#hash") {
+		t.Errorf("expected isSensitiveRelativeSpec(\"src\", \"../#hash\") to detect denied root index.ts")
+	}
+
+	assertDeniedClean := func(label string, g *types.ProjectKnowledgeGraph) {
+		t.Helper()
+		raw, err := json.Marshal(g)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", label, err)
+		}
+		lowJSON := strings.ToLower(string(raw))
+		for _, forbidden := range []string{
+			"vault_cfg",
+			"runtime-settings",
+			"vault_dir/index.ts",
+			"./vault_dir#frag",
+			"\"./?raw\"",
+			"\"../#hash\"",
+		} {
+			if strings.Contains(lowJSON, forbidden) {
+				t.Fatalf("%s leaked denied target %q in graph JSON: %s", label, forbidden, string(raw))
+			}
+		}
+
+		var hasPubRaw, hasPubFrag bool
+		for _, e := range g.Edges {
+			if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+				continue
+			}
+			if strings.HasPrefix(e.ToID, "module:") && strings.ContainsAny(e.ToID, "?#") {
+				t.Fatalf("%s embedded query/fragment in module ToID: %+v", label, e)
+			}
+			if e.Kind == types.EdgeImports && e.FromID == "module:src" {
+				if e.Metadata["import_path"] == "./public.ts?raw" && e.ToID == "module:src" {
+					hasPubRaw = true
+				}
+				if e.Metadata["import_path"] == "./public#v1" && e.ToID == "module:src/public" {
+					hasPubFrag = true
+				}
+			}
+		}
+		if !hasPubRaw || !hasPubFrag {
+			t.Fatalf("%s missing allowed URL-suffixed edges (hasPubRaw=%v hasPubFrag=%v), edges=%+v",
+				label, hasPubRaw, hasPubFrag, g.Edges)
+		}
+	}
+
+	// (a) Fresh SyncGraph under exact-file deny rules.
+	gDenied, err := SyncGraph(context.Background(), sbDenied, nil, SyncOptions{
+		WorkspaceHash: "ws_f007_url",
+		VerifyContent: true,
+	})
+	if err != nil || !gDenied.Complete {
+		t.Fatalf("SyncGraph(sbDenied) failed: err=%v sum=%+v", err, SummarizeGraph(gDenied))
+	}
+	assertDeniedClean("fresh_denied_sync", gDenied)
+
+	// (b) Open SyncGraph: denied URL-suffixed specs exist before tightening, and module ToIDs never embed ?/#.
+	gOpen, err := SyncGraph(context.Background(), sbOpen, nil, SyncOptions{
+		WorkspaceHash: "ws_f007_url",
+		VerifyContent: true,
+	})
+	if err != nil || !gOpen.Complete {
+		t.Fatalf("SyncGraph(sbOpen) failed: err=%v sum=%+v", err, SummarizeGraph(gOpen))
+	}
+	for _, e := range gOpen.Edges {
+		if strings.HasPrefix(e.ToID, "module:") && strings.ContainsAny(e.ToID, "?#") {
+			t.Fatalf("open_sync embedded query/fragment in module ToID: %+v", e)
+		}
+	}
+	openJSON, _ := json.Marshal(gOpen)
+	for _, expected := range []string{"./vault_cfg.ts?raw", "./vault_cfg?url", "./vault_cfg.js#inline", "./runtime-settings?raw#1", "./vault_dir#frag", "./?raw", "../#hash"} {
+		if !strings.Contains(string(openJSON), expected) {
+			t.Fatalf("precondition failed: open_sync missing %q before policy tightening", expected)
+		}
+	}
+
+	// (c) Policy tightening via PurgeDeniedPaths.
+	gPurged := types.CloneProjectKnowledgeGraph(*gOpen)
+	if purged := PurgeDeniedPaths(&gPurged, sbDenied); purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths to purge denied URL-suffixed relative edges")
+	}
+	assertDeniedClean("purged_after_tightening", &gPurged)
+
+	// (d) Policy tightening via incremental SyncGraph.
+	gResynced, err := SyncGraph(context.Background(), sbDenied, gOpen, SyncOptions{
+		WorkspaceHash: "ws_f007_url",
+		VerifyContent: true,
+	})
+	if err != nil || !gResynced.Complete {
+		t.Fatalf("resync after tightening failed: err=%v sum=%+v", err, SummarizeGraph(gResynced))
+	}
+	assertDeniedClean("resynced_after_tightening", gResynced)
+}
+
+func TestUpsertDecisionInGraphProvenanceAndDenyPurge(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/decgraph\n\ngo 1.24\n",
+		"pkg/auth/login.go": `package auth
+
+func Login(user string) bool { return user != "" }
+`,
+		"pkg/auth/tokens.go": `package auth
+
+func IssueToken(user string) string { return user }
+`,
+		"pkg/billing/charge.go": `package billing
+
+func Charge(cents int) error { return nil }
+`,
+		"private/secret.go": `package private
+
+func Key() string { return "secret" }
+`,
+	})
+
+	sb := newTestSandbox(t, ws, []string{"private/**"})
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_dec_upsert",
+		VerifyContent: true,
+	})
+	if err != nil || !g.Complete {
+		t.Fatalf("SyncGraph failed: err=%v sum=%+v", err, SummarizeGraph(g))
+	}
+
+	createdAt := time.Date(2026, 12, 5, 16, 30, 0, 0, time.UTC)
+	upsertNow := time.Date(2026, 12, 5, 17, 0, 0, 0, time.UTC)
+	secretInRationale := "sk-proj-1234567890abcdefghijklmnop"
+	rationaleProse := "UNVERIFIED_RATIONALE_MUST_NOT_LEAK " + secretInRationale
+
+	dec1 := buildCanonicalDecision(t, types.DecisionRecord{
+		ID:        "dec_auth_1",
+		AuditID:   "aud_001",
+		ThreadID:  "thr_auth_1",
+		Outcome:   types.DecisionAccept,
+		Rationale: rationaleProse,
+		CreatedAt: createdAt,
+	})
+
+	// 0. Nil guards fail closed.
+	if UpsertDecisionInGraph(nil, sb, dec1, []string{"pkg/auth/login.go"}, upsertNow) {
+		t.Fatalf("expected false for nil graph")
+	}
+	if UpsertDecisionInGraph(g, nil, dec1, []string{"pkg/auth/login.go"}, upsertNow) {
+		t.Fatalf("expected false for nil sandbox")
+	}
+
+	// 1. Valid digest-verified DecisionRecord -> indexed as NodeDecision + EdgeDecidedFor.
+	if !UpsertDecisionInGraph(g, sb, dec1, []string{"pkg/auth/tokens.go", "pkg/auth/login.go:3"}, upsertNow) {
+		t.Fatalf("expected UpsertDecisionInGraph(dec1) to succeed")
+	}
+	if !g.SyncedAt.Equal(upsertNow) {
+		t.Fatalf("expected graph.SyncedAt=%v, got %v", upsertNow, g.SyncedAt)
+	}
+
+	nodeID1 := "decision:aud_001:dec_auth_1"
+	n1, ok := g.Nodes[nodeID1]
+	if !ok {
+		t.Fatalf("expected NodeDecision %q in graph.Nodes", nodeID1)
+	}
+	if n1.Kind != types.NodeDecision {
+		t.Fatalf("expected Kind=%s, got %s", types.NodeDecision, n1.Kind)
+	}
+	if n1.Name != "Decision dec_auth_1 (ACCEPT)" {
+		t.Fatalf("unexpected node Name=%q", n1.Name)
+	}
+	if n1.Summary != "" {
+		t.Fatalf("expected empty Summary (zero free-text rationale leakage), got %q", n1.Summary)
+	}
+	if n1.Path != "pkg/auth/login.go" || n1.Module != "pkg/auth" {
+		t.Fatalf("unexpected Path=%q Module=%q", n1.Path, n1.Module)
+	}
+	wantPaths := []string{"pkg/auth/login.go", "pkg/auth/tokens.go"}
+	if !reflect.DeepEqual(n1.SourcePaths, wantPaths) {
+		t.Fatalf("SourcePaths = %v, want %v", n1.SourcePaths, wantPaths)
+	}
+	wantMeta := map[string]string{
+		"source_audit_id": "aud_001",
+		"decision_id":     "dec_auth_1",
+		"record_digest":   dec1.RecordDigest,
+		"digest_kind":     DigestKindStoredRecord,
+		"outcome":         "ACCEPT",
+		"recorded_at":     createdAt.UTC().Format(time.RFC3339),
+		"thread_id":       "thr_auth_1",
+	}
+	if !reflect.DeepEqual(n1.Metadata, wantMeta) {
+		t.Fatalf("Metadata = %+v, want %+v", n1.Metadata, wantMeta)
+	}
+
+	// Verify EdgeDecidedFor edges for both validated files and exact provenance metadata.
+	dec1Edges := map[string]types.KnowledgeEdge{}
+	for _, e := range g.Edges {
+		if e.FromID == nodeID1 && e.Kind == types.EdgeDecidedFor {
+			dec1Edges[e.ToID] = e
+		}
+	}
+	if len(dec1Edges) != 2 {
+		t.Fatalf("expected 2 EdgeDecidedFor edges for %s, got %+v", nodeID1, dec1Edges)
+	}
+	for _, p := range wantPaths {
+		e, exists := dec1Edges["file:"+p]
+		if !exists {
+			t.Fatalf("missing EdgeDecidedFor to file:%s", p)
+		}
+		if !reflect.DeepEqual(e.SourcePaths, []string{p}) {
+			t.Fatalf("edge %s SourcePaths=%v, want [%s]", e.ID, e.SourcePaths, p)
+		}
+		if e.Metadata["source_audit_id"] != "aud_001" || e.Metadata["decision_id"] != "dec_auth_1" || e.Metadata["record_digest"] != dec1.RecordDigest {
+			t.Fatalf("edge %s unexpected provenance metadata: %+v", e.ID, e.Metadata)
+		}
+	}
+
+	// Idempotent re-upsert produces no duplicate edges and keeps Edges deterministically sorted.
+	edgeCountBefore := len(g.Edges)
+	if !UpsertDecisionInGraph(g, sb, dec1, []string{"pkg/auth/login.go", "pkg/auth/tokens.go"}, upsertNow) {
+		t.Fatalf("expected idempotent re-upsert to succeed")
+	}
+	if len(g.Edges) != edgeCountBefore {
+		t.Fatalf("re-upsert duplicated edges: before=%d after=%d", edgeCountBefore, len(g.Edges))
+	}
+	for i := 1; i < len(g.Edges); i++ {
+		if g.Edges[i-1].ID > g.Edges[i].ID {
+			t.Fatalf("graph.Edges not sorted deterministically at index %d: %q > %q", i, g.Edges[i-1].ID, g.Edges[i].ID)
+		}
+	}
+
+	// 2. Superseding decision emits EdgeRelatesTo to existing prior decision node.
+	dec2 := buildCanonicalDecision(t, types.DecisionRecord{
+		ID:                   "dec_auth_2",
+		AuditID:              "aud_001",
+		Outcome:              types.DecisionPartialAccept,
+		Rationale:            "SUPERSEDES_PROSE_MUST_NOT_LEAK",
+		SupersedesDecisionID: "dec_auth_1",
+		CreatedAt:            createdAt.Add(5 * time.Minute),
+	})
+	if !UpsertDecisionInGraph(g, sb, dec2, []string{"pkg/auth/login.go"}, upsertNow.Add(time.Minute)) {
+		t.Fatalf("expected UpsertDecisionInGraph(dec2) to succeed")
+	}
+	nodeID2 := "decision:aud_001:dec_auth_2"
+	if n2, exists := g.Nodes[nodeID2]; !exists || n2.Metadata["supersedes_decision_id"] != "dec_auth_1" {
+		t.Fatalf("expected dec2 with supersedes_decision_id=dec_auth_1, got %+v", n2)
+	}
+	hasSupersedesEdge := false
+	for _, e := range g.Edges {
+		if e.Kind == types.EdgeRelatesTo && e.FromID == nodeID2 && e.ToID == nodeID1 {
+			hasSupersedesEdge = true
+		}
+	}
+	if !hasSupersedesEdge {
+		t.Fatalf("expected EdgeRelatesTo from %s -> %s", nodeID2, nodeID1)
+	}
+
+	// Verify ZERO unverified rationale text leaked anywhere in graph JSON.
+	gJSON, err := json.Marshal(g)
+	if err != nil {
+		t.Fatalf("marshal graph: %v", err)
+	}
+	for _, forbidden := range []string{"UNVERIFIED_RATIONALE_MUST_NOT_LEAK", "SUPERSEDES_PROSE_MUST_NOT_LEAK", secretInRationale} {
+		if strings.Contains(string(gJSON), forbidden) {
+			t.Fatalf("rationale/secret %q leaked into graph JSON: %s", forbidden, string(gJSON))
+		}
+	}
+
+	// 3. Queryable via RunQuery(QueryDecisionsForScope) with exact verified provenance (and dedup against CrossSessionRefs).
+	qRes, err := RunQuery(sb, g, types.QueryDecisionsForScope, "pkg/auth", nil, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery(QueryDecisionsForScope) failed: %v", err)
+	}
+	if !qRes.ClosureVerified || qRes.EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("expected CONFIRMED verified query result, got %+v", qRes)
+	}
+	if len(qRes.Nodes) != 2 {
+		t.Fatalf("expected 2 graph-indexed NodeDecision nodes, got %+v", qRes.Nodes)
+	}
+	if len(qRes.Edges) != 4 { // 2 EdgeDecidedFor (dec1) + 1 EdgeDecidedFor (dec2) + 1 EdgeRelatesTo (dec2->dec1)
+		t.Fatalf("expected 4 decision edges in query result, got %+v", qRes.Edges)
+	}
+	if len(qRes.CrossSessionRefs) != 2 {
+		t.Fatalf("expected 2 CrossSessionRefs projected from graph-indexed decisions, got %+v", qRes.CrossSessionRefs)
+	}
+	foundDec1Ref := false
+	for _, ref := range qRes.CrossSessionRefs {
+		if ref.SourceAuditID == "aud_001" && ref.CanonicalID == "dec_auth_1" {
+			foundDec1Ref = true
+			if ref.RecordDigest != dec1.RecordDigest || ref.DigestKind != DigestKindStoredRecord || ref.StatusOrOutcome != "ACCEPT" {
+				t.Fatalf("dec1 CrossSessionRef provenance mismatch: %+v", ref)
+			}
+		}
+	}
+	if !foundDec1Ref {
+		t.Fatalf("expected dec_auth_1 in QueryDecisionsForScope CrossSessionRefs: %+v", qRes.CrossSessionRefs)
+	}
+
+	// Passing an explicit CrossSessionRef for dec1 alongside graph-indexed dec1 must NOT duplicate dec1.
+	explicitRefs := BuildCrossSessionRefs(sb, []RawCrossSessionRecord{
+		{Kind: "decision", Decision: &dec1, RawPaths: []string{"pkg/auth/login.go", "pkg/auth/tokens.go"}},
+	})
+	qDedup, err := RunQuery(sb, g, types.QueryDecisionsForScope, "pkg/auth", nil, 2, explicitRefs)
+	if err != nil {
+		t.Fatalf("RunQuery dedup failed: %v", err)
+	}
+	if len(qDedup.CrossSessionRefs) != 2 {
+		t.Fatalf("expected deduplicated 2 CrossSessionRefs, got %+v", qDedup.CrossSessionRefs)
+	}
+
+	// Query scoped to unrelated package returns zero decisions.
+	qOther, err := RunQuery(sb, g, types.QueryDecisionsForScope, "pkg/billing", nil, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery billing failed: %v", err)
+	}
+	if len(qOther.Nodes) != 0 || len(qOther.Edges) != 0 || len(qOther.CrossSessionRefs) != 0 {
+		t.Fatalf("expected zero decisions for pkg/billing scope, got nodes=%+v edges=%+v refs=%+v", qOther.Nodes, qOther.Edges, qOther.CrossSessionRefs)
+	}
+
+	// 4. Tampered or missing RecordDigest -> rejected (false), graph completely untouched.
+	snapshotBeforeReject := types.CloneProjectKnowledgeGraph(*g)
+
+	tampered := dec1
+	tampered.ID = "dec_tampered"
+	tampered.RecordDigest = strings.Repeat("a", 64)
+	if UpsertDecisionInGraph(g, sb, tampered, []string{"pkg/auth/login.go"}, upsertNow.Add(2*time.Minute)) {
+		t.Fatalf("expected tampered RecordDigest to be rejected")
+	}
+	missingDigest := dec1
+	missingDigest.ID = "dec_missing_digest"
+	missingDigest.RecordDigest = ""
+	if UpsertDecisionInGraph(g, sb, missingDigest, []string{"pkg/auth/login.go"}, upsertNow.Add(2*time.Minute)) {
+		t.Fatalf("expected missing RecordDigest to be rejected")
+	}
+	if !reflect.DeepEqual(*g, snapshotBeforeReject) {
+		t.Fatalf("graph was mutated on tampered/missing digest rejection")
+	}
+
+	// 5. Denied / escaping / missing / directory paths in rawPaths -> rejected (false), graph untouched.
+	decBadPaths := buildCanonicalDecision(t, types.DecisionRecord{
+		ID:        "dec_bad_paths",
+		AuditID:   "aud_001",
+		Outcome:   types.DecisionReject,
+		Rationale: "bad path test",
+		CreatedAt: createdAt,
+	})
+	badPathSets := [][]string{
+		nil,
+		{},
+		{"private/secret.go"},
+		{"pkg/auth/login.go", "private/secret.go"},
+		{"../outside.go"},
+		{"pkg/auth/nonexistent.go"},
+		{"pkg/auth"},
+	}
+	for _, paths := range badPathSets {
+		if UpsertDecisionInGraph(g, sb, decBadPaths, paths, upsertNow.Add(3*time.Minute)) {
+			t.Fatalf("expected UpsertDecisionInGraph to reject rawPaths=%v", paths)
+		}
+	}
+	if !reflect.DeepEqual(*g, snapshotBeforeReject) {
+		t.Fatalf("graph was mutated on invalid/denied rawPaths rejection")
+	}
+
+	// 6. Tightening deny policy later:
+	//    (a) Live RunQuery under tightened sandbox immediately filters dec_auth_1 even before PurgeDeniedPaths
+	//        because one of its backing paths (pkg/auth/tokens.go) is now denied.
+	sbTightTokens := newTestSandbox(t, ws, []string{"private/**", "pkg/auth/tokens.go"})
+	qLiveTight, err := RunQuery(sbTightTokens, g, types.QueryDecisionsForScope, "pkg/auth/login.go", nil, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery under tightened sandbox failed: %v", err)
+	}
+	if len(qLiveTight.Nodes) != 1 || qLiveTight.Nodes[0].ID != nodeID2 {
+		t.Fatalf("expected live RunQuery to hide dec_auth_1 (tainted by tokens.go) and keep dec_auth_2, got nodes=%+v", qLiveTight.Nodes)
+	}
+	for _, e := range qLiveTight.Edges {
+		if e.FromID == nodeID1 || e.ToID == nodeID1 {
+			t.Fatalf("live RunQuery leaked edge referencing tainted dec_auth_1: %+v", e)
+		}
+	}
+
+	//    (b) PurgeDeniedPaths removes NodeDecision dec_auth_1, ALL of its EdgeDecidedFor edges, AND EdgeRelatesTo -> dec_auth_1.
+	gPurgedTokens := types.CloneProjectKnowledgeGraph(*g)
+	if purged := PurgeDeniedPaths(&gPurgedTokens, sbTightTokens); purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths to remove dec_auth_1 and its edges")
+	}
+	if _, exists := gPurgedTokens.Nodes[nodeID1]; exists {
+		t.Fatalf("expected %s to be purged from g.Nodes", nodeID1)
+	}
+	if _, exists := gPurgedTokens.Nodes[nodeID2]; !exists {
+		t.Fatalf("expected unrelated %s (only touching login.go) to survive tokens.go deny", nodeID2)
+	}
+	for _, e := range gPurgedTokens.Edges {
+		if e.FromID == nodeID1 || e.ToID == nodeID1 {
+			t.Fatalf("expected all edges incident to %s to be purged, found %+v", nodeID1, e)
+		}
+	}
+
+	//    (c) Denying pkg/auth/** purges ALL decision nodes and EdgeDecidedFor edges, and unscoped QueryDecisionsForScope is empty.
+	sbTightAuth := newTestSandbox(t, ws, []string{"private/**", "pkg/auth/**"})
+	if purged := PurgeDeniedPaths(g, sbTightAuth); purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths(pkg/auth/**) to purge all auth decisions and edges")
+	}
+	for id, n := range g.Nodes {
+		if n.Kind == types.NodeDecision {
+			t.Fatalf("unexpected surviving NodeDecision %s after pkg/auth/** purge: %+v", id, n)
+		}
+	}
+	for _, e := range g.Edges {
+		if e.Kind == types.EdgeDecidedFor || strings.HasPrefix(e.FromID, "decision:") || strings.HasPrefix(e.ToID, "decision:") {
+			t.Fatalf("unexpected surviving decision edge after pkg/auth/** purge: %+v", e)
+		}
+	}
+	qAfterPurge, err := RunQuery(sbTightAuth, g, types.QueryDecisionsForScope, "", nil, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery after purge failed: %v", err)
+	}
+	if len(qAfterPurge.Nodes) != 0 || len(qAfterPurge.Edges) != 0 || len(qAfterPurge.CrossSessionRefs) != 0 {
+		t.Fatalf("expected empty QueryDecisionsForScope after purge, got %+v", qAfterPurge)
+	}
+	purgedJSON, _ := json.Marshal(g)
+	for _, leaked := range []string{"dec_auth_1", "dec_auth_2", "pkg/auth/login.go", "pkg/auth/tokens.go"} {
+		if strings.Contains(string(purgedJSON), leaked) {
+			t.Fatalf("leaked %q in graph JSON after PurgeDeniedPaths: %s", leaked, string(purgedJSON))
+		}
+	}
+}

@@ -1137,6 +1137,7 @@ func runCrossSessionQuery(
 
 	safeRefs := filterSafeCrossSessionRefsLive(sb, crossRefs)
 	matched := make([]types.CrossSessionRef, 0, len(safeRefs))
+	seenDecisionRef := make(map[string]bool)
 	scopeClosureSet := make(map[string]bool)
 	for _, ref := range safeRefs {
 		if ref.Kind != wantKind {
@@ -1156,11 +1157,132 @@ func runCrossSessionQuery(
 			continue
 		}
 		matched = append(matched, ref)
+		if ref.Kind == "decision" {
+			seenDecisionRef[ref.SourceAuditID+"\x00"+ref.CanonicalID] = true
+		}
 		for _, p := range ref.SafePaths {
 			scopeClosureSet[p] = true
 		}
 	}
+
+	// Surface graph-indexed NodeDecision entries (and their EdgeDecidedFor / EdgeRelatesTo edges)
+	// alongside cross-session refs for decisions_for_scope, re-validating every backing path live
+	// against sb so newly denied or missing paths fail closed even before PurgeDeniedPaths runs.
+	if kind == types.QueryDecisionsForScope && g != nil && sb != nil {
+		matchedDecisionNodes := make([]types.KnowledgeNode, 0)
+		matchedDecisionPaths := make(map[string]map[string]bool)
+		safeGraphDecisionIDs := make(map[string]bool)
+
+		for _, n := range g.Nodes {
+			if n.Kind != types.NodeDecision {
+				continue
+			}
+			if !isSafeGraphNode(sb, n) {
+				continue
+			}
+			auditID := strings.TrimSpace(n.Metadata["source_audit_id"])
+			decisionID := strings.TrimSpace(n.Metadata["decision_id"])
+			recordDigest := strings.TrimSpace(n.Metadata["record_digest"])
+			digestKind := strings.TrimSpace(n.Metadata["digest_kind"])
+			outcome := strings.TrimSpace(n.Metadata["outcome"])
+			if auditID == "" || decisionID == "" || outcome == "" || !types.DecisionOutcome(outcome).IsValid() || !isValidSHA256Hex(recordDigest) || digestKind != DigestKindStoredRecord {
+				continue
+			}
+			if n.ID != fmt.Sprintf("decision:%s:%s", auditID, decisionID) {
+				continue
+			}
+			safePaths, ok := resolveAndFilterPathsStrict(sb, n.SourcePaths)
+			if !ok || len(safePaths) == 0 {
+				continue
+			}
+			safeGraphDecisionIDs[n.ID] = true
+
+			hitsScope := false
+			for _, p := range safePaths {
+				if pathMatchesScope(p, cleanTarget, safeTargetPaths) {
+					hitsScope = true
+					break
+				}
+			}
+			if !hitsScope && cleanTarget != "" && (n.ID == cleanTarget || decisionID == cleanTarget) {
+				hitsScope = true
+			}
+			if !hitsScope {
+				continue
+			}
+
+			cp := types.CloneKnowledgeNode(n)
+			cp.SourcePaths = append([]string(nil), safePaths...)
+			matchedDecisionNodes = append(matchedDecisionNodes, cp)
+
+			pathSet := make(map[string]bool, len(safePaths))
+			for _, p := range safePaths {
+				pathSet[p] = true
+				scopeClosureSet[p] = true
+			}
+			matchedDecisionPaths[n.ID] = pathSet
+
+			refKey := auditID + "\x00" + decisionID
+			if !seenDecisionRef[refKey] {
+				seenDecisionRef[refKey] = true
+				var recordedAt time.Time
+				if rawTS := strings.TrimSpace(n.Metadata["recorded_at"]); rawTS != "" {
+					if parsed, err := time.Parse(time.RFC3339, rawTS); err == nil {
+						recordedAt = parsed.UTC().Round(0)
+					}
+				}
+				matched = append(matched, types.CrossSessionRef{
+					Kind:            "decision",
+					SourceAuditID:   auditID,
+					CanonicalID:     decisionID,
+					RecordDigest:    recordDigest,
+					DigestKind:      DigestKindStoredRecord,
+					StatusOrOutcome: outcome,
+					SafePaths:       append([]string(nil), safePaths...),
+					RecordedAt:      recordedAt,
+				})
+			}
+		}
+
+		if len(matchedDecisionNodes) > 0 {
+			rawEdges := make([]types.KnowledgeEdge, 0)
+			for _, e := range g.Edges {
+				if !isSafeGraphEdge(sb, e) {
+					continue
+				}
+				pathSet, ok := matchedDecisionPaths[e.FromID]
+				if !ok {
+					continue
+				}
+				switch e.Kind {
+				case types.EdgeDecidedFor:
+					if strings.HasPrefix(e.ToID, "file:") {
+						targetPath := strings.TrimPrefix(e.ToID, "file:")
+						if pathSet[targetPath] {
+							rawEdges = append(rawEdges, e)
+						}
+					}
+				case types.EdgeRelatesTo:
+					if safeGraphDecisionIDs[e.ToID] {
+						rawEdges = append(rawEdges, e)
+					}
+				}
+			}
+			res.Nodes = filterSafeNodesLive(sb, matchedDecisionNodes)
+			res.Edges = filterSafeEdgesLive(sb, rawEdges)
+		}
+	}
+
 	if len(matched) > 0 {
+		sort.Slice(matched, func(i, j int) bool {
+			if matched[i].Kind != matched[j].Kind {
+				return matched[i].Kind < matched[j].Kind
+			}
+			if matched[i].SourceAuditID != matched[j].SourceAuditID {
+				return matched[i].SourceAuditID < matched[j].SourceAuditID
+			}
+			return matched[i].CanonicalID < matched[j].CanonicalID
+		})
 		res.CrossSessionRefs = matched
 	}
 

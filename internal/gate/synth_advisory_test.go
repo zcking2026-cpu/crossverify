@@ -1,0 +1,696 @@
+package gate
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"crossverify/internal/types"
+)
+
+func TestSynthesizeAdvisoryLegacyFieldsUnchanged(t *testing.T) {
+	resA := &types.RoundResult{
+		Verdict: types.VerdictPass,
+		Findings: []types.Finding{
+			{
+				ID:                     "F-001",
+				Stage:                  3,
+				Severity:               types.SeverityHigh,
+				Status:                 types.StatusOpen,
+				Location:               "internal/auth.go:40-45",
+				Summary:                "Missing nil check on session user in HandleAuth",
+				Evidence:               "internal/auth.go:42 dereferences user.ID",
+				CounterexampleOrImpact: "Panics when session user is nil",
+			},
+		},
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go vet ./..."}},
+	}
+	resB := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			{
+				ID:                     "F-001",
+				Stage:                  3,
+				Severity:               types.SeverityCritical,
+				Status:                 types.StatusOpen,
+				Location:               "internal/auth.go:42",
+				Summary:                "Missing nil guard on session user in HandleAuth",
+				Evidence:               "internal/auth.go:42 reads user.ID directly",
+				CounterexampleOrImpact: "Session user nil causes panic",
+			},
+			{
+				ID:       "F-002",
+				Stage:    2,
+				Severity: types.SeverityMedium,
+				Status:   types.StatusOpen,
+				Location: "internal/cache.go:10",
+				Summary:  "Unbounded cache growth",
+			},
+		},
+		Stage2CodeAndTests: types.Stage2Result{RequestedHostCommands: []string{"go test -race ./..."}},
+	}
+
+	syn := SynthesizeMultiModel(
+		map[string]*types.RoundResult{"claude-opus": resA, "codex-gpt": resB},
+		[]string{"claude-opus", "codex-gpt"},
+		nil,
+	)
+
+	if syn.AggregateVerdict != types.VerdictFail {
+		t.Fatalf("AggregateVerdict = %q, want FAIL", syn.AggregateVerdict)
+	}
+	wantConsensus := []types.CorrelationGroup{{
+		ID:         "C-001",
+		Location:   "internal/auth.go:40-45",
+		Stage:      3,
+		Severity:   types.SeverityCritical,
+		FindingIDs: []string{"claude-opus:F-001", "codex-gpt:F-001"},
+		Models:     []string{"claude-opus", "codex-gpt"},
+	}}
+	if !reflect.DeepEqual(syn.ConsensusIssues, wantConsensus) {
+		t.Fatalf("ConsensusIssues = %+v, want %+v", syn.ConsensusIssues, wantConsensus)
+	}
+	wantSingle := []types.SingleModelCatch{{
+		ModelAlias: "codex-gpt",
+		Finding: types.Finding{
+			ID:       "codex-gpt:F-002",
+			Stage:    2,
+			Severity: types.SeverityMedium,
+			Status:   types.StatusOpen,
+			Location: "internal/cache.go:10",
+			Summary:  "Unbounded cache growth",
+		},
+	}}
+	if !reflect.DeepEqual(syn.SingleModelCatches, wantSingle) {
+		t.Fatalf("SingleModelCatches = %+v, want %+v", syn.SingleModelCatches, wantSingle)
+	}
+	if len(syn.DirectDisagreements) != 1 || syn.DirectDisagreements[0].Area != "overall_verdict" {
+		t.Fatalf("DirectDisagreements = %+v, want 1 overall_verdict entry", syn.DirectDisagreements)
+	}
+	if !slices.Equal(syn.AllRequestedHostCmds, []string{"go test -race ./...", "go vet ./..."}) {
+		t.Fatalf("AllRequestedHostCmds = %v", syn.AllRequestedHostCmds)
+	}
+	if len(syn.AdvisoryLinks) != 1 || syn.AdvisoryLinks[0].RelationKind != types.RelationDuplicate {
+		t.Fatalf("expected 1 additive RelationDuplicate advisory link, got %+v", syn.AdvisoryLinks)
+	}
+}
+
+func TestSynthesizeAdvisoryDuplicateSameLocationAndHighLexicalSameFile(t *testing.T) {
+	// 1. Overlapping location duplicate across 2 distinct effective models.
+	resA := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{{
+			ID:                     "F-001",
+			Stage:                  3,
+			Severity:               types.SeverityHigh,
+			Status:                 types.StatusOpen,
+			Location:               "internal/auth.go:42",
+			Summary:                "Missing nil check before dereferencing user in HandleAuth",
+			CounterexampleOrImpact: "Panics when user is nil",
+		}},
+	}
+	resB := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{{
+			ID:                     "F-009",
+			Stage:                  3,
+			Severity:               types.SeverityCritical,
+			Status:                 types.StatusOpen,
+			Location:               "internal/auth.go#L44",
+			Summary:                "Missing nil guard before dereferencing user in HandleAuth",
+			CounterexampleOrImpact: "Nil user causes panic",
+		}},
+	}
+	syn := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{"codex": resB, "claude": resA},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		map[string]string{"claude": "anthropic/claude-opus-4-6", "codex": "openai/gpt-5.4"},
+	)
+
+	if len(syn.AdvisoryLinks) != 1 {
+		t.Fatalf("expected 1 advisory link, got %+v", syn.AdvisoryLinks)
+	}
+	rel := syn.AdvisoryLinks[0]
+	if rel.ClusterID != "ADV-001" || rel.RelationKind != types.RelationDuplicate {
+		t.Fatalf("got %+v, want ClusterID=ADV-001 RelationDuplicate", rel)
+	}
+	if rel.Location != "internal/auth.go:42" || rel.Stage != 3 {
+		t.Fatalf("unexpected location/stage: %+v", rel)
+	}
+	if !slices.Equal(rel.FindingIDs, []string{"claude:F-001", "codex:F-009"}) {
+		t.Fatalf("FindingIDs = %v, want [claude:F-001 codex:F-009]", rel.FindingIDs)
+	}
+	if !slices.Equal(rel.Models, []string{"claude", "codex"}) {
+		t.Fatalf("Models = %v, want [claude codex]", rel.Models)
+	}
+	if strings.TrimSpace(rel.Note) == "" {
+		t.Fatalf("expected non-empty Note on AdvisoryFindingRelation")
+	}
+	// Distinct findings & severities must remain preserved in PerModelResults.
+	if syn.PerModelResults["claude"].Findings[0].ID != "claude:F-001" || syn.PerModelResults["claude"].Findings[0].Severity != types.SeverityHigh {
+		t.Fatalf("claude finding altered: %+v", syn.PerModelResults["claude"].Findings)
+	}
+	if syn.PerModelResults["codex"].Findings[0].ID != "codex:F-009" || syn.PerModelResults["codex"].Findings[0].Severity != types.SeverityCritical {
+		t.Fatalf("codex finding altered: %+v", syn.PerModelResults["codex"].Findings)
+	}
+
+	// 2. Non-overlapping lines on same normalized file + same stage with strong lexical similarity (jaccard >= 0.65).
+	synFar := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    3,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/db.go:15",
+					Summary:  "SQL injection in buildUserQuery via unsanitized filter string",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-002",
+					Stage:    3,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/db.go:180",
+					Summary:  "SQL injection in buildUserQuery from unsanitized filter input",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		map[string]string{"claude": "anthropic/claude-opus-4-6", "codex": "openai/gpt-5.4"},
+	)
+	if len(synFar.ConsensusIssues) != 0 {
+		t.Fatalf("distant lines must NOT alter ConsensusIssues: %+v", synFar.ConsensusIssues)
+	}
+	if len(synFar.AdvisoryLinks) != 1 || synFar.AdvisoryLinks[0].RelationKind != types.RelationDuplicate {
+		t.Fatalf("expected RelationDuplicate on same file high-jaccard claim, got %+v", synFar.AdvisoryLinks)
+	}
+}
+
+func TestSynthesizeAdvisoryRefinementModerateSimilarityAndExtraSpecificity(t *testing.T) {
+	// 1. Overlapping location with moderate token similarity (< 0.55).
+	synMod := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    3,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/auth.go:42",
+					Summary:  "Authentication bypass in HandleLogin",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:                     "F-003",
+					Stage:                  3,
+					Severity:               types.SeverityCritical,
+					Status:                 types.StatusOpen,
+					Location:               "internal/auth.go:45",
+					Summary:                "HandleLogin accepts empty bearer header without JWT signature expiry verification",
+					CounterexampleOrImpact: "Unauthenticated caller receives admin session token",
+					MinimalFix:             "Reject empty Authorization header before calling ParseJWT",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		map[string]string{"claude": "anthropic/claude-opus-4-6", "codex": "openai/gpt-5.4"},
+	)
+	if len(synMod.AdvisoryLinks) != 1 || synMod.AdvisoryLinks[0].RelationKind != types.RelationRefinement {
+		t.Fatalf("expected RelationRefinement for moderate similarity, got %+v", synMod.AdvisoryLinks)
+	}
+
+	// 2. High summary overlap (>= 0.55), but second finding adds substantive MinimalFix + CounterexampleOrImpact.
+	synRich := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/query.go:20",
+					Summary:  "SQL injection vulnerability in BuildOrderClause when sort column parameter is interpolated",
+					Evidence: "internal/query.go:20",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:                     "F-002",
+					Stage:                  2,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "internal/query.go:21",
+					Summary:                "SQL injection vulnerability in BuildOrderClause when sort column parameter is interpolated",
+					Evidence:               "internal/query.go:21",
+					CounterexampleOrImpact: "Attacker passes UNION SELECT payload to exfiltrate credentials table",
+					MinimalFix:             "Map sort parameter through strict allowlist switch before formatting query",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		map[string]string{"claude": "anthropic/claude-opus-4-6", "codex": "openai/gpt-5.4"},
+	)
+	if len(synRich.AdvisoryLinks) != 1 || synRich.AdvisoryLinks[0].RelationKind != types.RelationRefinement {
+		t.Fatalf("expected RelationRefinement when second finding supplies extra specificity, got %+v", synRich.AdvisoryLinks)
+	}
+
+	// 3. Two findings agreeing on defect ("broken") with differing MinimalFix verb ("Remove" vs "Add") must NOT falsely conflict.
+	synAgreedDefect := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:         "F-001",
+					Stage:      3,
+					Severity:   types.SeverityHigh,
+					Status:     types.StatusOpen,
+					Location:   "internal/regex.go:18",
+					Summary:    "Regex validation is broken and allows arbitrary bypass",
+					MinimalFix: "Remove permissive wildcard branch",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:         "F-002",
+					Stage:      3,
+					Severity:   types.SeverityHigh,
+					Status:     types.StatusOpen,
+					Location:   "internal/regex.go:19",
+					Summary:    "Regex validation is broken and allows bypass",
+					MinimalFix: "Add anchored strict character class",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		map[string]string{"claude": "anthropic/claude-opus-4-6", "codex": "openai/gpt-5.4"},
+	)
+	if len(synAgreedDefect.AdvisoryLinks) != 1 || synAgreedDefect.AdvisoryLinks[0].RelationKind == types.RelationConflict {
+		t.Fatalf("agreed defect with differing minimal fix suggestions must not emit RelationConflict: %+v", synAgreedDefect.AdvisoryLinks)
+	}
+}
+
+func TestSynthesizeAdvisoryConflictsPolarityAndOptionIDAndNeverMerged(t *testing.T) {
+	// 1. Opposing safety/defect polarity at same location: BOTH findings preserved distinctly!
+	synPol := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    3,
+					Severity: types.SeverityCritical,
+					Status:   types.StatusOpen,
+					Location: "internal/auth.go:42",
+					Summary:  "Must-fix: token signature validation is broken and vulnerable to bypass",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictPass,
+				Findings: []types.Finding{{
+					ID:       "F-002",
+					Stage:    3,
+					Severity: types.SeverityLow,
+					Status:   types.StatusWithdrawn,
+					Location: "internal/auth.go:43",
+					Summary:  "False positive: token signature validation is valid and safe",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		map[string]string{"claude": "anthropic/claude-opus-4-6", "codex": "openai/gpt-5.4"},
+	)
+	if len(synPol.AdvisoryLinks) != 1 {
+		t.Fatalf("expected 1 conflict link, got %+v", synPol.AdvisoryLinks)
+	}
+	cPol := synPol.AdvisoryLinks[0]
+	if cPol.ClusterID != "ADV-001" || cPol.RelationKind != types.RelationConflict {
+		t.Fatalf("want RelationConflict ADV-001, got %+v", cPol)
+	}
+	if !slices.Equal(cPol.FindingIDs, []string{"claude:F-001", "codex:F-002"}) {
+		t.Fatalf("conflict must retain both finding IDs, got %v", cPol.FindingIDs)
+	}
+	if strings.TrimSpace(cPol.Note) == "" {
+		t.Fatalf("conflict must include concise Note describing contradiction")
+	}
+	// Verify distinct canonical findings & severities preserved in ConsensusIssues/PerModelResults.
+	if synPol.PerModelResults["claude"].Findings[0].Severity != types.SeverityCritical ||
+		synPol.PerModelResults["codex"].Findings[0].Severity != types.SeverityLow ||
+		synPol.PerModelResults["codex"].Findings[0].Status != types.StatusWithdrawn {
+		t.Fatalf("conflicting findings must preserve distinct severities and statuses")
+	}
+
+	// 2. Opposing OptionID conclusions on the same anchor -> RelationConflict, both preserved.
+	synOpt := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictPass,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					OptionID: "A",
+					Location: "internal/router.go:30",
+					Summary:  "Global mutex contention under parallel requests",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictPass,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityMedium,
+					Status:   types.StatusOpen,
+					OptionID: "B",
+					Location: "internal/router.go:30",
+					Summary:  "Global mutex contention under parallel requests",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		map[string]string{"claude": "anthropic/claude-opus-4-6", "codex": "openai/gpt-5.4"},
+	)
+	if len(synOpt.AdvisoryLinks) != 1 || synOpt.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+		t.Fatalf("opposing OptionID on same anchor must emit RelationConflict, got %+v", synOpt.AdvisoryLinks)
+	}
+	if !strings.Contains(synOpt.AdvisoryLinks[0].Note, "OptionID") {
+		t.Fatalf("expected OptionID conflict note, got %q", synOpt.AdvisoryLinks[0].Note)
+	}
+	if synOpt.PerModelResults["claude"].Findings[0].OptionID != "A" || synOpt.PerModelResults["codex"].Findings[0].OptionID != "B" {
+		t.Fatalf("both OptionIDs must remain preserved distinctly")
+	}
+
+	// 3. Opposing action polarity (remove vs retain) + 3-model separation (duplicate cluster never absorbs conflict!).
+	syn3 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:50",
+					Summary:  "Retain legacy retry backoff guard; removing it breaks transient reconnects",
+				}},
+			},
+			"gemini": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "G-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:52",
+					Summary:  "Keep legacy retry backoff guard because transient reconnects break without it",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityLow,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:51",
+					Summary:  "Remove redundant legacy retry backoff guard",
+				}},
+			},
+		},
+		[]string{"claude", "gemini", "codex"},
+		nil,
+		"",
+		map[string]string{
+			"claude": "anthropic/claude-opus-4-6",
+			"gemini": "google/gemini-2.5-pro",
+			"codex":  "openai/gpt-5.4",
+		},
+	)
+	var dupCount, conflictCount int
+	for _, rel := range syn3.AdvisoryLinks {
+		switch rel.RelationKind {
+		case types.RelationDuplicate, types.RelationRefinement:
+			dupCount++
+			if slices.Contains(rel.FindingIDs, "codex:C-001") {
+				t.Fatalf("conflicting finding codex:C-001 was merged into non-conflict cluster %+v", rel)
+			}
+		case types.RelationConflict:
+			conflictCount++
+		}
+	}
+	if dupCount != 1 || conflictCount != 2 {
+		t.Fatalf("expected 1 non-conflict cluster {claude,gemini} and 2 RelationConflict links against codex, got %+v", syn3.AdvisoryLinks)
+	}
+
+	// 4. Non-overlapping lines on same file: explicit contradiction with >=2 shared subject tokens links,
+	//    while unrelated distant findings (<2 shared subject tokens) do NOT falsely conflict.
+	synSameFileConflict := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{
+						ID:       "F-001",
+						Stage:    3,
+						Severity: types.SeverityHigh,
+						Status:   types.StatusOpen,
+						Location: "internal/auth.go:10",
+						Summary:  "VerifyJWT signature validation is broken and unsafe",
+					},
+					{
+						ID:       "F-002",
+						Stage:    3,
+						Severity: types.SeverityLow,
+						Status:   types.StatusOpen,
+						Location: "internal/auth.go:120",
+						Summary:  "Session cookie check is valid",
+					},
+				},
+			},
+			"codex": {
+				Verdict: types.VerdictPass,
+				Findings: []types.Finding{
+					{
+						ID:       "C-001",
+						Stage:    3,
+						Severity: types.SeverityLow,
+						Status:   types.StatusOpen,
+						Location: "internal/auth.go:240",
+						Summary:  "VerifyJWT signature validation is valid and safe",
+					},
+					{
+						ID:       "C-002",
+						Stage:    3,
+						Severity: types.SeverityHigh,
+						Status:   types.StatusOpen,
+						Location: "internal/auth.go:320",
+						Summary:  "OAuth header check is broken",
+					},
+				},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		map[string]string{"claude": "anthropic/claude-opus-4-6", "codex": "openai/gpt-5.4"},
+	)
+	if len(synSameFileConflict.AdvisoryLinks) != 1 {
+		t.Fatalf("expected only 1 subject-matched conflict (VerifyJWT) and no spurious conflict on <2 shared tokens, got %+v", synSameFileConflict.AdvisoryLinks)
+	}
+	if !slices.Equal(synSameFileConflict.AdvisoryLinks[0].FindingIDs, []string{"claude:F-001", "codex:C-001"}) {
+		t.Fatalf("unexpected conflict FindingIDs: %+v", synSameFileConflict.AdvisoryLinks[0])
+	}
+}
+
+func TestSynthesizeAdvisoryFailoverSameEffectiveModelNoFalseLinkINV6(t *testing.T) {
+	// Two aliases backed by the same effective model after failover MUST NOT emit cross-model AdvisoryLinks.
+	res1 := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{{
+			ID:       "F-001",
+			Stage:    3,
+			Severity: types.SeverityCritical,
+			Status:   types.StatusOpen,
+			Location: "internal/auth.go:42",
+			Summary:  "Missing nil check before dereferencing user",
+		}},
+	}
+	res2 := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{{
+			ID:       "F-001",
+			Stage:    3,
+			Severity: types.SeverityCritical,
+			Status:   types.StatusOpen,
+			Location: "internal/auth.go:42",
+			Summary:  "Missing nil check before dereferencing user",
+		}},
+	}
+	synDup := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{"slot-a": res1, "slot-b": res2},
+		[]string{"slot-a", "slot-b"},
+		nil,
+		"",
+		map[string]string{
+			"slot-a": "codex/gpt-5.4",
+			"slot-b": "Codex/GPT-5.4", // case-insensitive same effective model
+		},
+	)
+	if synDup.AggregateVerdict != types.VerdictEscalate {
+		t.Fatalf("duplicate effective model must ESCALATE, got %q", synDup.AggregateVerdict)
+	}
+	if len(synDup.ConsensusIssues) != 0 {
+		t.Fatalf("duplicate effective model must not produce ConsensusIssues, got %+v", synDup.ConsensusIssues)
+	}
+	if synDup.AdvisoryLinks != nil {
+		t.Fatalf("INV-6: duplicate effective model after failover MUST leave AdvisoryLinks nil, got %+v", synDup.AdvisoryLinks)
+	}
+
+	// If a 3rd alias with a genuinely distinct effective model participates, the two duplicate-effective
+	// aliases must never form a 3-way consensus or link with each other.
+	syn3 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"slot-a": res1,
+			"slot-b": res2,
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-009",
+					Stage:    3,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/auth.go:42",
+					Summary:  "Missing nil check before dereferencing user",
+				}},
+			},
+		},
+		[]string{"slot-a", "slot-b", "claude"},
+		nil,
+		"",
+		map[string]string{
+			"slot-a": "codex/gpt-5.4",
+			"slot-b": "codex/gpt-5.4",
+			"claude": "anthropic/claude-opus-4-6",
+		},
+	)
+	if len(syn3.AdvisoryLinks) != 1 {
+		t.Fatalf("expected exactly 1 advisory link between distinct effective models, got %+v", syn3.AdvisoryLinks)
+	}
+	if len(syn3.AdvisoryLinks[0].Models) != 2 || !slices.Contains(syn3.AdvisoryLinks[0].Models, "claude") {
+		t.Fatalf("advisory link must only pair distinct effective models, got %+v", syn3.AdvisoryLinks[0])
+	}
+}
+
+func TestSynthesizeAdvisorySingleModelAndDisjointNilAndZeroLiveFSDeterminism(t *testing.T) {
+	// 1. Single-model audit -> AdvisoryLinks is nil and omitted in JSON.
+	single := SynthesizeMultiModel(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:10", Summary: "Missing nil check"},
+					{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:11", Summary: "Missing nil check"},
+				},
+			},
+		},
+		[]string{"claude"},
+		nil,
+	)
+	if single.AdvisoryLinks != nil {
+		t.Fatalf("single-model audit must leave AdvisoryLinks nil, got %+v", single.AdvisoryLinks)
+	}
+	rawSingle, err := json.Marshal(single)
+	if err != nil {
+		t.Fatalf("marshal single report: %v", err)
+	}
+	if strings.Contains(string(rawSingle), "advisory_links") {
+		t.Fatalf("single-model JSON must omit advisory_links, got %s", rawSingle)
+	}
+
+	// 2. Disjoint files across 2 distinct models -> AdvisoryLinks is nil.
+	disjoint := SynthesizeMultiModel(
+		map[string]*types.RoundResult{
+			"claude": {Verdict: types.VerdictFail, Findings: []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "a.go:10", Summary: "Bug in a"}}},
+			"codex":  {Verdict: types.VerdictFail, Findings: []types.Finding{{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "b.go:10", Summary: "Bug in b"}}},
+		},
+		[]string{"claude", "codex"},
+		nil,
+	)
+	if disjoint.AdvisoryLinks != nil {
+		t.Fatalf("disjoint files must leave AdvisoryLinks nil, got %+v", disjoint.AdvisoryLinks)
+	}
+
+	// 3. Zero live FS I/O + permutation invariance after deleting files post-CaptureSynthPathFacts.
+	ws := t.TempDir()
+	authPath := filepath.Join(ws, "internal", "auth.go")
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(authPath, []byte("package internal\n"), 0o600); err != nil {
+		t.Fatalf("write auth.go: %v", err)
+	}
+
+	m1 := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			{ID: "F-002", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/auth.go:90", Summary: "Unused helper"},
+			{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/auth.go:42", Summary: "Missing nil check in HandleAuth"},
+		},
+	}
+	m2 := &types.RoundResult{
+		Verdict: types.VerdictFail,
+		Findings: []types.Finding{
+			{ID: "C-001", Stage: 3, Severity: types.SeverityCritical, Status: types.StatusOpen, Location: authPath + "#L43", Summary: "Missing nil guard in HandleAuth"},
+		},
+	}
+	results := map[string]*types.RoundResult{"m1": m1, "m2": m2}
+	facts := CaptureSynthPathFacts(ws, results)
+	before := SynthesizeMultiModelWithFacts(results, []string{"m1", "m2"}, nil, nil, facts)
+
+	if err := os.Remove(authPath); err != nil {
+		t.Fatalf("remove auth.go: %v", err)
+	}
+	m1Perm := &types.RoundResult{
+		Verdict:  m1.Verdict,
+		Findings: []types.Finding{m1.Findings[1], m1.Findings[0]},
+	}
+	after := SynthesizeMultiModelWithFacts(map[string]*types.RoundResult{"m1": m1Perm, "m2": m2}, []string{"m1", "m2"}, nil, nil, facts)
+
+	b1, _ := json.Marshal(before)
+	b2, _ := json.Marshal(after)
+	if string(b1) != string(b2) {
+		t.Fatalf("AdvisoryLinks/SynthesizedReport diverged after FS delete & permutation:\n1: %s\n2: %s", b1, b2)
+	}
+	if len(before.AdvisoryLinks) != 1 || before.AdvisoryLinks[0].Location != "internal/auth.go:42" {
+		t.Fatalf("expected canonical workspace-relative location after FS delete, got %+v", before.AdvisoryLinks)
+	}
+}

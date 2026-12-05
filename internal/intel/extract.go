@@ -1168,9 +1168,20 @@ func isHeuristicTestFile(relPath string) bool {
 	return isTestFocusPath(relPath)
 }
 
+func stripModuleURLQueryFragment(spec string) string {
+	if idx := strings.IndexAny(spec, "?#"); idx >= 0 {
+		return spec[:idx]
+	}
+	return spec
+}
+
 func resolveRelativeImportDir(modDir, importSpec string) string {
-	clean := path.Clean(path.Join(modDir, strings.ReplaceAll(importSpec, "\\", "/")))
-	if strings.HasPrefix(clean, "..") {
+	specClean := strings.TrimSpace(stripModuleURLQueryFragment(strings.ReplaceAll(importSpec, "\\", "/")))
+	if specClean == "" {
+		return ""
+	}
+	clean := path.Clean(path.Join(modDir, specClean))
+	if clean == ".." || strings.HasPrefix(clean, "../") {
 		return ""
 	}
 	if path.Ext(clean) != "" {

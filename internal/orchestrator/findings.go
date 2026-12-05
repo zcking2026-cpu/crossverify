@@ -438,6 +438,12 @@ func (fc *findingsCoordinator) validateFindingsInner(
 			}
 		}
 
+		var latestSynth *types.SynthesizedReport
+		if sess != nil {
+			latestSynth = sess.LatestReport
+		}
+		collab.RefreshFindingEpistemicTiers(st.Enrichments, st.Evidence, latestSynth)
+
 		stalledSettled := false
 		for i := range st.Threads {
 			if st.Threads[i].Status == types.ThreadStalled {

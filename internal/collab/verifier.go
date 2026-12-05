@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -1327,6 +1328,7 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 			enr.ValidationReason = outcome.reason
 			enr.ValidationSnapshotSHA = snapshotSHA
 			enr.ValidationUpdatedAt = now
+			updateVerifiedTargetEpistemicTier(&enr, res.NewEvidence)
 			res.UpdatedEnrichments[cid] = enr
 			continue
 		}
@@ -1506,8 +1508,463 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 
 		enr.ValidationSnapshotSHA = snapshotSHA
 		enr.ValidationUpdatedAt = now
+		updateVerifiedTargetEpistemicTier(&enr, res.NewEvidence)
 		res.UpdatedEnrichments[cid] = enr
 	}
 
 	return res
+}
+
+func isSpeculativeFinding(fe types.FindingEnrichment) bool {
+	if fe.RequirementClass == types.ReqOptional || len(fe.Assumptions) > 0 {
+		return true
+	}
+	originLower := strings.ToLower(fe.DiscoveryOrigin)
+	return strings.Contains(originLower, "speculative") || strings.Contains(originLower, "evolution")
+}
+
+func hasConfirmedFindingCheckEvidence(fe types.FindingEnrichment, evidence []types.EvidenceReference) bool {
+	if fe.ValidationState != types.ValidationConfirmed {
+		return false
+	}
+	fid := strings.TrimSpace(fe.FindingID)
+	if fid == "" {
+		return false
+	}
+	wantSnap := strings.TrimSpace(fe.ValidationSnapshotSHA)
+	for _, ev := range evidence {
+		if !ev.ServerObserved || !ev.ClaimVerified || ev.ProofSource != "finding_check" {
+			continue
+		}
+		if strings.TrimSpace(ev.SnapshotSHA) == "" || strings.TrimSpace(ev.CheckDigest) == "" {
+			continue
+		}
+		if wantSnap != "" && strings.TrimSpace(ev.SnapshotSHA) != wantSnap {
+			continue
+		}
+		if slices.Contains(ev.FindingIDs, fid) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDirectServerEvidenceKind(kind types.EvidenceKind) bool {
+	switch kind {
+	case types.EvidenceFileSpan,
+		types.EvidenceGitDiff,
+		types.EvidenceVerifyCommand,
+		types.EvidenceStaticCheck,
+		types.EvidenceReproduction:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasDirectServerObservedEvidence(fe types.FindingEnrichment, evidence []types.EvidenceReference) bool {
+	fid := strings.TrimSpace(fe.FindingID)
+	if fid == "" {
+		return false
+	}
+	for _, ev := range evidence {
+		if !ev.ServerObserved || !isDirectServerEvidenceKind(ev.Kind) {
+			continue
+		}
+		if slices.Contains(ev.FindingIDs, fid) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractReviewerAliasFromFindingID(id string) string {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "fnd:") {
+		parts := strings.SplitN(trimmed, ":", 4)
+		if len(parts) == 4 && strings.HasPrefix(parts[1], "r") && len(parts[1]) >= 2 {
+			return strings.TrimSpace(parts[2])
+		}
+		return ""
+	}
+	if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
+		return strings.TrimSpace(trimmed[:colon])
+	}
+	return ""
+}
+
+func parseCanonicalReviewerFindingID(id string) (roundScope, alias, rawID string, seq int, ok bool) {
+	trimmed := strings.TrimSpace(id)
+	if !strings.HasPrefix(trimmed, "fnd:") {
+		return "", "", "", 0, false
+	}
+	parts := strings.SplitN(trimmed, ":", 4)
+	if len(parts) != 4 || !strings.HasPrefix(parts[1], "r") || len(parts[1]) < 2 {
+		return "", "", "", 0, false
+	}
+	roundScope = strings.TrimSpace(parts[1])
+	alias = strings.TrimSpace(parts[2])
+	rest := strings.TrimSpace(parts[3])
+	if alias == "" || rest == "" {
+		return "", "", "", 0, false
+	}
+	seq = 1
+	rawID = rest
+	if hash := strings.LastIndexByte(rest, '#'); hash > 0 && hash+1 < len(rest) {
+		suffix := rest[hash+1:]
+		if isASCIIPositiveDigits(suffix) {
+			var parsed int
+			for i := 0; i < len(suffix); i++ {
+				parsed = parsed*10 + int(suffix[i]-'0')
+			}
+			rawID = rest[:hash]
+			seq = parsed
+		}
+	}
+	return roundScope, alias, rawID, seq, rawID != ""
+}
+
+func resolveEffectiveModelKey(aliasOrModel string, usedModels map[string]string) string {
+	raw := strings.TrimSpace(aliasOrModel)
+	if raw == "" {
+		return ""
+	}
+	if usedModels != nil {
+		if mapped := strings.TrimSpace(usedModels[raw]); mapped != "" {
+			raw = mapped
+		}
+	}
+	return normalizeEffectiveModelID(raw)
+}
+
+func distinctEffectiveModelCount(models []string, findingIDs []string, usedModels map[string]string) int {
+	seen := make(map[string]struct{})
+	if len(models) > 0 {
+		for _, m := range models {
+			if key := resolveEffectiveModelKey(m, usedModels); key != "" {
+				seen[key] = struct{}{}
+			}
+		}
+		return len(seen)
+	}
+	for _, fid := range findingIDs {
+		if alias := extractReviewerAliasFromFindingID(fid); alias != "" {
+			if key := resolveEffectiveModelKey(alias, usedModels); key != "" {
+				seen[key] = struct{}{}
+			}
+		}
+	}
+	return len(seen)
+}
+
+func findingLocationsOverlapOrUnspecified(locA, locB string) bool {
+	if strings.TrimSpace(locA) == "" || strings.TrimSpace(locB) == "" {
+		return true
+	}
+	a := parseFindingLocation(locA)
+	b := parseFindingLocation(locB)
+	if !a.valid || !b.valid {
+		return strings.EqualFold(strings.TrimSpace(locA), strings.TrimSpace(locB))
+	}
+	if a.path != b.path {
+		return false
+	}
+	return lineRangesOverlap(a.startLine, a.endLine, b.startLine, b.endLine, 5)
+}
+
+func findingMatchesRelationTarget(
+	fe types.FindingEnrichment,
+	targetIDs []string,
+	targetModels []string,
+	targetStage int,
+	targetLocation string,
+) bool {
+	if len(targetIDs) == 0 {
+		return false
+	}
+	fid := strings.TrimSpace(fe.FindingID)
+	canonID := strings.TrimSpace(fe.Lineage.CanonicalID)
+	dispID := strings.TrimSpace(fe.Lineage.DisplayID)
+	synthID := strings.TrimSpace(fe.Lineage.SynthesizedID)
+	alias := strings.TrimSpace(fe.Lineage.ReviewerAlias)
+	rawID := strings.TrimSpace(fe.Lineage.RawID)
+	round := fe.Lineage.SourceRound
+
+	var roundScope string
+	seq := 0
+	if parsedScope, parsedAlias, parsedRaw, parsedSeq, ok := parseCanonicalReviewerFindingID(fid); ok {
+		roundScope = parsedScope
+		seq = parsedSeq
+		if alias == "" {
+			alias = parsedAlias
+		}
+		if rawID == "" {
+			rawID = parsedRaw
+		}
+	} else if parsedScope, parsedAlias, parsedRaw, parsedSeq, ok := parseCanonicalReviewerFindingID(canonID); ok {
+		roundScope = parsedScope
+		seq = parsedSeq
+		if alias == "" {
+			alias = parsedAlias
+		}
+		if rawID == "" {
+			rawID = parsedRaw
+		}
+	}
+
+	baseSynthID := ""
+	disambigSynthID := ""
+	if alias != "" && rawID != "" {
+		baseSynthID = alias + ":" + rawID
+		if seq > 0 {
+			disambigSynthID = fmt.Sprintf("%s#%d", baseSynthID, seq)
+		}
+	}
+	derivedDispBase := ""
+	derivedDispSeq := ""
+	if roundScope != "" && baseSynthID != "" {
+		derivedDispBase = roundScope + ":" + baseSynthID
+		if seq > 0 {
+			derivedDispSeq = fmt.Sprintf("%s:%s#%d", roundScope, baseSynthID, seq)
+		}
+	} else if round > 0 && baseSynthID != "" {
+		derivedDispBase = fmt.Sprintf("r%d:%s", round, baseSynthID)
+	}
+
+	for _, rawRef := range targetIDs {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" {
+			continue
+		}
+		if (fid != "" && ref == fid) ||
+			(canonID != "" && ref == canonID) ||
+			(dispID != "" && ref == dispID) ||
+			(synthID != "" && ref == synthID) ||
+			(disambigSynthID != "" && ref == disambigSynthID) ||
+			(derivedDispSeq != "" && ref == derivedDispSeq) {
+			return true
+		}
+
+		isBaseRef := (baseSynthID != "" && ref == baseSynthID) ||
+			(derivedDispBase != "" && ref == derivedDispBase) ||
+			(rawID != "" && alias != "" && ref == rawID && slices.Contains(targetModels, alias))
+		if !isBaseRef {
+			continue
+		}
+
+		// When FindingEnrichment has an explicitly disambiguated SynthesizedID (e.g. "claude:F-001#2"),
+		// require stage and explicit overlapping location before matching an undisambiguated base alias:rawID reference.
+		isDisambiguated := (synthID != "" && strings.Contains(synthID, "#")) || seq > 1
+		if isDisambiguated {
+			if targetStage != 0 && fe.Stage != 0 && targetStage != fe.Stage {
+				continue
+			}
+			if strings.TrimSpace(targetLocation) == "" || strings.TrimSpace(fe.Lineage.ClaimLocation) == "" ||
+				!findingLocationsOverlapOrUnspecified(fe.Lineage.ClaimLocation, targetLocation) {
+				continue
+			}
+		} else if targetStage != 0 && fe.Stage != 0 && targetStage != fe.Stage {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func collectConflictRefsForFinding(fe types.FindingEnrichment, synth *types.SynthesizedReport) []string {
+	var refs []string
+	seen := make(map[string]struct{})
+	addRef := func(r string) {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		refs = append(refs, trimmed)
+	}
+	for _, cid := range fe.ConflictWithFindingIDs {
+		addRef(cid)
+	}
+	if synth != nil {
+		for _, link := range synth.AdvisoryLinks {
+			if link.RelationKind != types.RelationConflict {
+				continue
+			}
+			if !findingMatchesRelationTarget(fe, link.FindingIDs, link.Models, link.Stage, link.Location) {
+				continue
+			}
+			for _, peer := range link.FindingIDs {
+				if findingMatchesRelationTarget(fe, []string{peer}, link.Models, link.Stage, link.Location) {
+					continue
+				}
+				addRef(peer)
+			}
+		}
+	}
+	return refs
+}
+
+func findingRefEquivalent(candID, ref string) bool {
+	c := strings.TrimSpace(candID)
+	r := strings.TrimSpace(ref)
+	if c == "" || r == "" {
+		return false
+	}
+	if c == r {
+		return true
+	}
+	expand := func(id string) (baseSynth, disambigSynth, dispBase, dispSeq string, ok bool) {
+		scope, alias, raw, seq, parsed := parseCanonicalReviewerFindingID(id)
+		if !parsed {
+			return "", "", "", "", false
+		}
+		baseSynth = alias + ":" + raw
+		disambigSynth = fmt.Sprintf("%s#%d", baseSynth, seq)
+		dispBase = scope + ":" + baseSynth
+		dispSeq = fmt.Sprintf("%s:%s#%d", scope, baseSynth, seq)
+		return baseSynth, disambigSynth, dispBase, dispSeq, true
+	}
+	if base, disambig, dispBase, dispSeq, ok := expand(c); ok {
+		if r == base || r == disambig || r == dispBase || r == dispSeq {
+			return true
+		}
+	}
+	if base, disambig, dispBase, dispSeq, ok := expand(r); ok {
+		if c == base || c == disambig || c == dispBase || c == dispSeq {
+			return true
+		}
+	}
+	return false
+}
+
+func consensusGroupNonConflictingModelCount(fe types.FindingEnrichment, cg types.CorrelationGroup, synth *types.SynthesizedReport) int {
+	conflictRefs := collectConflictRefsForFinding(fe, synth)
+	if len(conflictRefs) == 0 || len(cg.FindingIDs) == 0 {
+		return distinctEffectiveModelCount(cg.Models, cg.FindingIDs, synth.UsedModels)
+	}
+	var keptModels []string
+	var keptIDs []string
+	for i, fid := range cg.FindingIDs {
+		conflicted := false
+		for _, cref := range conflictRefs {
+			if findingRefEquivalent(fid, cref) {
+				conflicted = true
+				break
+			}
+		}
+		if conflicted {
+			continue
+		}
+		keptIDs = append(keptIDs, fid)
+		if len(cg.Models) == len(cg.FindingIDs) {
+			keptModels = append(keptModels, cg.Models[i])
+		}
+	}
+	if len(keptIDs) == 0 {
+		return 0
+	}
+	if len(keptModels) == 0 && len(cg.Models) > 0 && len(cg.Models) != len(cg.FindingIDs) {
+		return distinctEffectiveModelCount(nil, keptIDs, synth.UsedModels)
+	}
+	return distinctEffectiveModelCount(keptModels, keptIDs, synth.UsedModels)
+}
+
+func hasMultiModelCorroboration(fe types.FindingEnrichment, synth *types.SynthesizedReport) bool {
+	if synth == nil {
+		return false
+	}
+	corrID := strings.TrimSpace(fe.Lineage.CorrelationGroupID)
+	for _, cg := range synth.ConsensusIssues {
+		matched := false
+		if corrID != "" {
+			matched = cg.ID == corrID
+		} else {
+			matched = findingMatchesRelationTarget(fe, cg.FindingIDs, cg.Models, cg.Stage, cg.Location)
+		}
+		if matched && consensusGroupNonConflictingModelCount(fe, cg, synth) >= 2 {
+			return true
+		}
+	}
+	for _, link := range synth.AdvisoryLinks {
+		if link.RelationKind != types.RelationDuplicate && link.RelationKind != types.RelationRefinement {
+			// RelationConflict (or unknown relation kinds) NEVER counts as multi-model corroboration.
+			continue
+		}
+		matched := false
+		if len(link.FindingIDs) > 0 {
+			matched = findingMatchesRelationTarget(fe, link.FindingIDs, link.Models, link.Stage, link.Location)
+		} else if clusterID := strings.TrimSpace(fe.ClusterID); clusterID != "" && strings.TrimSpace(link.ClusterID) == clusterID {
+			matched = true
+		}
+		if matched && distinctEffectiveModelCount(link.Models, link.FindingIDs, synth.UsedModels) >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
+// ComputeFindingEpistemicTier deterministically computes the 4-tier epistemic grounding
+// for a single FindingEnrichment from its validation state, direct server-observed evidence,
+// and multi-model corroboration (INV-6) without inheriting CONFIRMED across siblings.
+func ComputeFindingEpistemicTier(
+	fe types.FindingEnrichment,
+	evidence []types.EvidenceReference,
+	synth *types.SynthesizedReport,
+) types.EpistemicTier {
+	if isSpeculativeFinding(fe) {
+		return types.EpistemicSpeculative
+	}
+	if hasConfirmedFindingCheckEvidence(fe, evidence) {
+		return types.EpistemicConfirmed
+	}
+	if fe.ValidationState == types.ValidationPartiallyConfirmed ||
+		hasMultiModelCorroboration(fe, synth) ||
+		hasDirectServerObservedEvidence(fe, evidence) {
+		return types.EpistemicStronglySupported
+	}
+	return types.EpistemicInferred
+}
+
+// RefreshFindingEpistemicTiers deterministically recomputes EpistemicTier across all
+// enrichments without mutating ValidationState or inheriting CONFIRMED across siblings.
+func RefreshFindingEpistemicTiers(
+	enrichments map[string]types.FindingEnrichment,
+	evidence []types.EvidenceReference,
+	synth *types.SynthesizedReport,
+) {
+	if len(enrichments) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(enrichments))
+	for k := range enrichments {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		enr := enrichments[k]
+		enr.EpistemicTier = ComputeFindingEpistemicTier(enr, evidence, synth)
+		enrichments[k] = enr
+	}
+}
+
+func updateVerifiedTargetEpistemicTier(enr *types.FindingEnrichment, evidence []types.EvidenceReference) {
+	if enr == nil {
+		return
+	}
+	prevTier := enr.EpistemicTier
+	tier := ComputeFindingEpistemicTier(*enr, evidence, nil)
+	if tier == types.EpistemicInferred &&
+		prevTier == types.EpistemicStronglySupported &&
+		enr.ValidationState != types.ValidationRejected &&
+		(strings.TrimSpace(enr.Lineage.CorrelationGroupID) != "" ||
+			(len(enr.RelatedFindingIDs) > 0 && enr.RelationKind != types.RelationConflict)) {
+		tier = types.EpistemicStronglySupported
+	}
+	enr.EpistemicTier = tier
 }

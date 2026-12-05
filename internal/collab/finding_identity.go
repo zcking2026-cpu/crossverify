@@ -343,6 +343,13 @@ func IngestRoundFindings(
 
 	var newlyIngested []string
 	seenIngested := map[string]bool{}
+	var roundCanonicalIDs []string
+	roundSet := map[string]bool{}
+	roundMeta := make([]ingestedFindingMeta, 0)
+	prevConfirmedTier := map[string]bool{}
+	prevStrongTier := map[string]bool{}
+
+	roundScope := fmt.Sprintf("r%d", round)
 
 	for _, alias := range orderedReviewers {
 		res := perModel[alias]
@@ -363,13 +370,14 @@ func IngestRoundFindings(
 			seq := seqs[rawID]
 			total := totals[rawID]
 
-			canonicalID := types.FormatCanonicalFindingID("reviewer", fmt.Sprintf("r%d", round), alias, rawID, seq)
+			canonicalID := types.FormatCanonicalFindingID("reviewer", roundScope, alias, rawID, seq)
 			baseSynthID := alias + ":" + rawID
+			disambigID := fmt.Sprintf("%s#%d", baseSynthID, seq)
 			synthID := baseSynthID
 			if total > 1 {
-				synthID = fmt.Sprintf("%s#%d", baseSynthID, seq)
+				synthID = disambigID
 			}
-			displayID := fmt.Sprintf("r%d:%s", round, synthID)
+			displayID := fmt.Sprintf("%s:%s", roundScope, synthID)
 			corrGroupID := findCorrelationGroupID(synth, canonicalID, synthID, baseSynthID, rawID, alias, total, f)
 			priorID := findPriorCanonicalID(existing, round, alias, rawID, f.Location)
 
@@ -458,8 +466,26 @@ func IngestRoundFindings(
 				if prev.RequirementClass != "" {
 					enr.RequirementClass = prev.RequirementClass
 				}
+				if prev.DiscoveryOrigin != "" {
+					enr.DiscoveryOrigin = prev.DiscoveryOrigin
+				}
+				if len(prev.Assumptions) > 0 {
+					enr.Assumptions = slices.Clone(prev.Assumptions)
+				}
+				if prev.ValidationState == types.ValidationConfirmed && prev.EpistemicTier == types.EpistemicConfirmed {
+					prevConfirmedTier[canonicalID] = true
+				}
 			} else if existed && len(prev.EvidenceRefs) > 0 {
 				enr.EvidenceRefs = slices.Clone(prev.EvidenceRefs)
+			}
+			if existed && prev.EpistemicTier == types.EpistemicStronglySupported {
+				prevStrongTier[canonicalID] = true
+			}
+			if existed && (synth == nil || len(synth.AdvisoryLinks) == 0) {
+				enr.ClusterID = prev.ClusterID
+				enr.RelatedFindingIDs = slices.Clone(prev.RelatedFindingIDs)
+				enr.ConflictWithFindingIDs = slices.Clone(prev.ConflictWithFindingIDs)
+				enr.RelationKind = prev.RelationKind
 			}
 			if existed && prev.VerificationCheck != nil {
 				// Finding-owned VerificationCheck is immutable once ingested.
@@ -467,6 +493,23 @@ func IngestRoundFindings(
 			}
 
 			out[canonicalID] = enr
+			if !roundSet[canonicalID] {
+				roundSet[canonicalID] = true
+				roundCanonicalIDs = append(roundCanonicalIDs, canonicalID)
+			}
+			roundMeta = append(roundMeta, ingestedFindingMeta{
+				canonicalID: canonicalID,
+				roundScope:  roundScope,
+				alias:       alias,
+				rawID:       rawID,
+				baseSynthID: baseSynthID,
+				disambigID:  disambigID,
+				synthID:     synthID,
+				displayID:   displayID,
+				totalForRaw: total,
+				stage:       f.Stage,
+				location:    strings.TrimSpace(f.Location),
+			})
 			if !existed && !seenIngested[canonicalID] {
 				seenIngested[canonicalID] = true
 				newlyIngested = append(newlyIngested, canonicalID)
@@ -474,8 +517,266 @@ func IngestRoundFindings(
 		}
 	}
 
+	if synth != nil && len(synth.AdvisoryLinks) > 0 {
+		applyAdvisoryLinksToRoundFindings(synth.AdvisoryLinks, roundSet, roundMeta, out)
+	}
+
+	for _, cid := range roundCanonicalIDs {
+		enr := out[cid]
+		switch {
+		case prevConfirmedTier[cid] && !isSpeculativeFinding(enr):
+			enr.EpistemicTier = types.EpistemicConfirmed
+		case synth == nil && prevStrongTier[cid] && !isSpeculativeFinding(enr) &&
+			(strings.TrimSpace(enr.Lineage.CorrelationGroupID) != "" ||
+				(len(enr.RelatedFindingIDs) > 0 && enr.RelationKind != types.RelationConflict)):
+			enr.EpistemicTier = types.EpistemicStronglySupported
+		default:
+			enr.EpistemicTier = ComputeFindingEpistemicTier(enr, nil, synth)
+		}
+		out[cid] = enr
+	}
+
 	sort.Strings(newlyIngested)
 	return out, newlyIngested
+}
+
+type ingestedFindingMeta struct {
+	canonicalID string
+	roundScope  string
+	alias       string
+	rawID       string
+	baseSynthID string
+	disambigID  string
+	synthID     string
+	displayID   string
+	totalForRaw int
+	stage       int
+	location    string
+}
+
+func resolveAdvisoryLinkFindingIDs(
+	link types.AdvisoryFindingRelation,
+	roundMeta []ingestedFindingMeta,
+	out map[string]types.FindingEnrichment,
+) []string {
+	if len(link.FindingIDs) == 0 {
+		return nil
+	}
+	var resolved []string
+	seen := make(map[string]bool, len(link.FindingIDs))
+	addCID := func(cid string) {
+		if cid == "" || seen[cid] {
+			return
+		}
+		seen[cid] = true
+		resolved = append(resolved, cid)
+	}
+
+	for _, rawRef := range link.FindingIDs {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" {
+			continue
+		}
+
+		matchedExact := false
+		for _, m := range roundMeta {
+			if m.canonicalID == ref ||
+				m.displayID == ref ||
+				m.synthID == ref ||
+				m.disambigID == ref ||
+				m.roundScope+":"+m.disambigID == ref {
+				addCID(m.canonicalID)
+				matchedExact = true
+			}
+		}
+		if matchedExact {
+			continue
+		}
+
+		if _, exists := out[ref]; exists {
+			addCID(ref)
+			continue
+		}
+
+		for _, m := range roundMeta {
+			isBaseMatch := m.baseSynthID == ref ||
+				m.roundScope+":"+m.baseSynthID == ref ||
+				(m.rawID == ref && slices.Contains(link.Models, m.alias))
+			if !isBaseMatch {
+				continue
+			}
+			if link.Stage != 0 && m.stage != 0 && link.Stage != m.stage {
+				continue
+			}
+			if m.totalForRaw <= 1 {
+				if strings.TrimSpace(link.Location) != "" && strings.TrimSpace(m.location) != "" &&
+					!findingLocationsOverlapOrUnspecified(m.location, link.Location) {
+					continue
+				}
+				addCID(m.canonicalID)
+				continue
+			}
+			if strings.TrimSpace(link.Location) == "" || strings.TrimSpace(m.location) == "" {
+				continue
+			}
+			mLoc := parseFindingLocation(m.location)
+			lLoc := parseFindingLocation(link.Location)
+			if mLoc.valid && lLoc.valid && mLoc.path == lLoc.path {
+				if mLoc.startLine == 0 || lLoc.startLine == 0 || lineRangesOverlap(mLoc.startLine, mLoc.endLine, lLoc.startLine, lLoc.endLine, 5) {
+					addCID(m.canonicalID)
+				}
+			}
+		}
+	}
+
+	return resolved
+}
+
+func sortedStringSetKeys(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func applyAdvisoryLinksToRoundFindings(
+	links []types.AdvisoryFindingRelation,
+	roundSet map[string]bool,
+	roundMeta []ingestedFindingMeta,
+	out map[string]types.FindingEnrichment,
+) {
+	related := make(map[string]map[string]struct{})
+	conflicts := make(map[string]map[string]struct{})
+	sawConflict := make(map[string]bool)
+	sawDuplicate := make(map[string]bool)
+	sawRefinement := make(map[string]bool)
+	conflictCluster := make(map[string]string)
+	relatedCluster := make(map[string]string)
+	touched := make(map[string]bool)
+
+	seedExisting := func(cid string) {
+		if touched[cid] {
+			return
+		}
+		touched[cid] = true
+		if roundSet[cid] {
+			return
+		}
+		prev := out[cid]
+		if len(prev.RelatedFindingIDs) > 0 {
+			related[cid] = make(map[string]struct{}, len(prev.RelatedFindingIDs))
+			for _, id := range prev.RelatedFindingIDs {
+				if trimmed := strings.TrimSpace(id); trimmed != "" && trimmed != cid {
+					related[cid][trimmed] = struct{}{}
+				}
+			}
+		}
+		if len(prev.ConflictWithFindingIDs) > 0 {
+			conflicts[cid] = make(map[string]struct{}, len(prev.ConflictWithFindingIDs))
+			for _, id := range prev.ConflictWithFindingIDs {
+				if trimmed := strings.TrimSpace(id); trimmed != "" && trimmed != cid {
+					conflicts[cid][trimmed] = struct{}{}
+				}
+			}
+		}
+		switch prev.RelationKind {
+		case types.RelationConflict:
+			sawConflict[cid] = true
+			if prev.ClusterID != "" {
+				conflictCluster[cid] = prev.ClusterID
+			}
+		case types.RelationDuplicate:
+			sawDuplicate[cid] = true
+			if prev.ClusterID != "" {
+				relatedCluster[cid] = prev.ClusterID
+			}
+		case types.RelationRefinement:
+			sawRefinement[cid] = true
+			if prev.ClusterID != "" {
+				relatedCluster[cid] = prev.ClusterID
+			}
+		}
+	}
+
+	for _, link := range links {
+		if link.RelationKind != types.RelationConflict &&
+			link.RelationKind != types.RelationDuplicate &&
+			link.RelationKind != types.RelationRefinement {
+			continue
+		}
+		cids := resolveAdvisoryLinkFindingIDs(link, roundMeta, out)
+		if len(cids) == 0 {
+			continue
+		}
+		clusterID := strings.TrimSpace(link.ClusterID)
+		for _, cid := range cids {
+			if _, ok := out[cid]; !ok {
+				continue
+			}
+			seedExisting(cid)
+			for _, other := range cids {
+				if other == cid {
+					continue
+				}
+				if link.RelationKind == types.RelationConflict {
+					if conflicts[cid] == nil {
+						conflicts[cid] = make(map[string]struct{})
+					}
+					conflicts[cid][other] = struct{}{}
+				} else {
+					if related[cid] == nil {
+						related[cid] = make(map[string]struct{})
+					}
+					related[cid][other] = struct{}{}
+				}
+			}
+			switch link.RelationKind {
+			case types.RelationConflict:
+				sawConflict[cid] = true
+				if clusterID != "" && conflictCluster[cid] == "" {
+					conflictCluster[cid] = clusterID
+				}
+			case types.RelationDuplicate:
+				sawDuplicate[cid] = true
+				if clusterID != "" && relatedCluster[cid] == "" {
+					relatedCluster[cid] = clusterID
+				}
+			case types.RelationRefinement:
+				sawRefinement[cid] = true
+				if clusterID != "" && relatedCluster[cid] == "" {
+					relatedCluster[cid] = clusterID
+				}
+			}
+		}
+	}
+
+	for cid := range touched {
+		enr := out[cid]
+		enr.RelatedFindingIDs = sortedStringSetKeys(related[cid])
+		enr.ConflictWithFindingIDs = sortedStringSetKeys(conflicts[cid])
+		switch {
+		case sawConflict[cid]:
+			enr.RelationKind = types.RelationConflict
+		case sawDuplicate[cid]:
+			enr.RelationKind = types.RelationDuplicate
+		case sawRefinement[cid]:
+			enr.RelationKind = types.RelationRefinement
+		}
+		switch {
+		case sawConflict[cid] && conflictCluster[cid] != "":
+			enr.ClusterID = conflictCluster[cid]
+		case relatedCluster[cid] != "":
+			enr.ClusterID = relatedCluster[cid]
+		case conflictCluster[cid] != "":
+			enr.ClusterID = conflictCluster[cid]
+		}
+		out[cid] = enr
+	}
 }
 
 // ResolveFindingID resolves a canonical ID, DisplayID, SynthesizedID, or RawID to a unique

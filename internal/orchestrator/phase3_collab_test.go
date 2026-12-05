@@ -1,0 +1,1051 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"crossverify/internal/collab"
+	"crossverify/internal/engine"
+	"crossverify/internal/intel"
+	"crossverify/internal/prompts"
+	"crossverify/internal/session"
+	"crossverify/internal/transport"
+	"crossverify/internal/types"
+)
+
+func TestPhase3MultiModelAdvisoryLinksEpistemicNonInheritanceAndReplay(t *testing.T) {
+	ws := t.TempDir()
+	authSrc := strings.Join([]string{
+		"package auth",
+		"",
+		"func HandleLogin(csrfHeader string, token string) error {",
+		"	if csrfHeader == \"\" {",
+		"		return nil",
+		"	}",
+		"	_ = token",
+		"	return nil",
+		"}",
+		"",
+		"// PostAuth handles authenticated request step.",
+		"func PostAuth(hdr string) error {",
+		"	rawCSRF := hdr",
+		"	_ = rawCSRF",
+		"	return nil",
+		"}",
+		"",
+		"// Padding lines for distinct finding ranges.",
+		"func helperOne() {}",
+		"func helperTwo() {}",
+		"func helperThree() {}",
+		"func helperFour() {}",
+		"func helperFive() {}",
+		"func helperSix() {}",
+		"func helperSeven() {}",
+		"func helperEight() {}",
+		"func helperNine() {}",
+		"",
+		"func VerifySignature(sig string) bool {",
+		"	// token signature check",
+		"	return sig != \"\"",
+		"}",
+	}, "\n") + "\n"
+	initTestGitWorkspace(t, ws, map[string]string{
+		"auth.go": authSrc,
+		"requirements.md": "# Requirements\n" +
+			"1. Verify CSRF header on POST.\n" +
+			"2. Optional: dark mode user preference.\n",
+	})
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	collabStore := session.NewCollabStore(sessDir)
+
+	cfg := phase2TwoReviewerConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if req.ReviewerAlias == "baseline" {
+				payload := `{
+  "summary": "Pre-rationale baseline",
+  "items": [
+    {"id": "REQ-001", "title": "Verify CSRF", "description": "Check CSRF on POST", "class": "EXPLICIT", "acceptance_criteria": ["PostAuth"]},
+    {"id": "REQ-OPT", "title": "Dark mode", "description": "Optional UI theme preference", "class": "OPTIONAL", "acceptance_criteria": ["DarkModePreference"]}
+  ]
+}`
+				if req.Validator != nil {
+					vr := req.Validator(engine.TurnValidationInput{
+						Round:            req.Round,
+						Turn:             1,
+						MaxTurns:         req.MaxTurns,
+						RawAssistantText: payload,
+					})
+					if !vr.Accepted || vr.FatalErr != nil {
+						return engine.RoundOutcome{}, fmt.Errorf("baseline validator rejected: accepted=%v fatal=%v", vr.Accepted, vr.FatalErr)
+					}
+				}
+				return engine.RoundOutcome{
+					FinalTurn:        1,
+					RawAssistantText: payload,
+					UsedModel:        req.Target,
+					TurnsUsed:        1,
+				}, nil
+			}
+
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 1, 32)}
+			if req.ReviewerAlias == "rA" {
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "rA detected missing CSRF verification and broken signature check",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Verify CSRF", Status: "PARTIAL", Evidence: "auth.go:12-16"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{
+							ID:                     "F-001",
+							Stage:                  2,
+							Severity:               types.SeverityHigh,
+							Status:                 types.StatusOpen,
+							Location:               "auth.go:12-16",
+							Summary:                "PostAuth handles POST without calling verifyCSRF(",
+							Evidence:               "auth.go:12-16 sets rawCSRF without verifyCSRF(",
+							CounterexampleOrImpact: "Unverified CSRF header bypasses check",
+						},
+						{
+							ID:                     "F-002",
+							Stage:                  2,
+							Severity:               types.SeverityHigh,
+							Status:                 types.StatusOpen,
+							Location:               "auth.go:29-32",
+							Summary:                "Must-fix: token signature validation is broken and vulnerable to bypass",
+							Evidence:               "auth.go:29-32 only checks non-empty sig",
+							CounterexampleOrImpact: "Forged token signature bypasses verification",
+						},
+					},
+					FindingChecks: map[string]types.FindingValidationCheck{
+						"F-001": {
+							ExpectedSubstring:  "rawCSRF := hdr",
+							ForbiddenSubstring: "verifyCSRF(",
+						},
+					},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "rB corroborated CSRF bug and disputed signature bypass",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "Verify CSRF", Status: "PARTIAL", Evidence: "auth.go:12-16"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						Location:               "auth.go:12-16",
+						Summary:                "PostAuth handles POST without calling verifyCSRF(",
+						Evidence:               "auth.go:12-16 sets rawCSRF without verifyCSRF(",
+						CounterexampleOrImpact: "Unverified CSRF header bypasses check",
+					},
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityLow,
+						Status:                 types.StatusWithdrawn,
+						Location:               "auth.go:29-32",
+						Summary:                "False positive: token signature validation is valid and safe",
+						Evidence:               "auth.go:29-32 is non-critical in internal test stub",
+						CounterexampleOrImpact: "No bypass in stub",
+					},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	// Create standalone baseline with OPTIONAL item so we also cover EpistemicSpeculative non-promotion.
+	bslResp, err := svc.Baseline(ctx, transport.BaselineRequest{
+		Action:           "create",
+		WorkspacePath:    ws,
+		RequirementsPath: "requirements.md",
+		Models:           []string{"rA"},
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("Baseline(create): %v", err)
+	}
+
+	stResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Verify multi-model advisory links and epistemic tiers",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"rA", "rB"},
+		BaselineID:    bslResp.BaselineID,
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+	if stResp.Verdict != types.VerdictFail {
+		t.Fatalf("expected FAIL verdict, got %s", stResp.Verdict)
+	}
+
+	// Populate OPTIONAL baseline finding (EpistemicSpeculative).
+	if _, err := svc.Baseline(ctx, transport.BaselineRequest{
+		Action:  "compare",
+		AuditID: stResp.AuditID,
+	}, "", nil); err != nil {
+		t.Fatalf("Baseline(compare): %v", err)
+	}
+
+	listResp, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:  "list",
+		AuditID: stResp.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("Findings(list): %v", err)
+	}
+	byID := map[string]types.FindingEnrichment{}
+	for _, f := range listResp.Findings {
+		byID[f.FindingID] = f
+	}
+
+	idA := "fnd:r1:rA:F-001#1"
+	idB := "fnd:r1:rB:F-001#1"
+	idConfA := "fnd:r1:rA:F-002#1"
+	idConfB := "fnd:r1:rB:F-002#1"
+	idSpec := "fnd:baseline:" + bslResp.BaselineID + ":REQ-OPT#1"
+
+	for _, id := range []string{idA, idB, idConfA, idConfB, idSpec} {
+		if _, ok := byID[id]; !ok {
+			t.Fatalf("missing finding enrichment %q in %+v", id, byID)
+		}
+	}
+
+	// Verify duplicate cluster advisory links and conflict links populated automatically.
+	if byID[idA].ClusterID == "" || byID[idA].RelationKind != types.RelationDuplicate || !slices.Equal(byID[idA].RelatedFindingIDs, []string{idB}) {
+		t.Fatalf("unexpected duplicate cluster links on A: %+v", byID[idA])
+	}
+	if byID[idB].ClusterID != byID[idA].ClusterID || byID[idB].RelationKind != types.RelationDuplicate || !slices.Equal(byID[idB].RelatedFindingIDs, []string{idA}) {
+		t.Fatalf("unexpected duplicate cluster links on B: %+v", byID[idB])
+	}
+	if byID[idConfA].ClusterID == "" || byID[idConfA].RelationKind != types.RelationConflict || !slices.Equal(byID[idConfA].ConflictWithFindingIDs, []string{idConfB}) {
+		t.Fatalf("unexpected conflict links on confA: %+v", byID[idConfA])
+	}
+	if byID[idConfB].RelationKind != types.RelationConflict || !slices.Equal(byID[idConfB].ConflictWithFindingIDs, []string{idConfA}) {
+		t.Fatalf("unexpected conflict links on confB: %+v", byID[idConfB])
+	}
+	if byID[idConfA].EpistemicTier != types.EpistemicInferred || byID[idConfB].EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("expected conflicting siblings initial EpistemicInferred, got A=%s B=%s", byID[idConfA].EpistemicTier, byID[idConfB].EpistemicTier)
+	}
+
+	// Validate ONLY Finding A (immutable finding_check) -> promotes ONLY A to EpistemicConfirmed;
+	// cluster sibling B does NOT inherit CONFIRMED (stays STRONGLY_SUPPORTED), conflicts stay INFERRED,
+	// and speculative item stays SPECULATIVE!
+	valResp, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:     "validate",
+		AuditID:    stResp.AuditID,
+		FindingIDs: []string{idA},
+	})
+	if err != nil {
+		t.Fatalf("Findings(validate idA): %v", err)
+	}
+	if len(valResp.Findings) != 1 || valResp.Findings[0].ValidationState != types.ValidationConfirmed || valResp.Findings[0].EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("expected Finding A CONFIRMED + EpistemicConfirmed, got %+v", valResp.Findings)
+	}
+
+	postList, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:  "list",
+		AuditID: stResp.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("Findings(list post-validate): %v", err)
+	}
+	postByID := map[string]types.FindingEnrichment{}
+	for _, f := range postList.Findings {
+		postByID[f.FindingID] = f
+	}
+	if postByID[idA].EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("postList Finding A tier = %s, want CONFIRMED", postByID[idA].EpistemicTier)
+	}
+	if postByID[idB].ValidationState != types.ValidationPending || postByID[idB].EpistemicTier != types.EpistemicStronglySupported {
+		t.Fatalf("sibling B must stay PENDING + STRONGLY_SUPPORTED without CONFIRMED inheritance, got state=%s tier=%s",
+			postByID[idB].ValidationState, postByID[idB].EpistemicTier)
+	}
+	if postByID[idConfA].EpistemicTier != types.EpistemicInferred || postByID[idConfB].EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("conflicting siblings must stay INFERRED, got confA=%s confB=%s",
+			postByID[idConfA].EpistemicTier, postByID[idConfB].EpistemicTier)
+	}
+	if postByID[idSpec].EpistemicTier != types.EpistemicSpeculative {
+		t.Fatalf("speculative item must stay SPECULATIVE, got %s", postByID[idSpec].EpistemicTier)
+	}
+
+	// Validating sibling B directly (without finding_check) STILL keeps it STRONGLY_SUPPORTED (never CONFIRMED).
+	valBResp, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:     "validate",
+		AuditID:    stResp.AuditID,
+		FindingIDs: []string{idB},
+	})
+	if err != nil {
+		t.Fatalf("Findings(validate idB): %v", err)
+	}
+	if len(valBResp.Findings) != 1 || valBResp.Findings[0].ValidationState != types.ValidationPartiallyConfirmed || valBResp.Findings[0].EpistemicTier != types.EpistemicStronglySupported {
+		t.Fatalf("sibling B span-only validation must stay PARTIALLY_CONFIRMED + STRONGLY_SUPPORTED, got %+v", valBResp.Findings)
+	}
+
+	// Verify ReplayAuditState succeeds cleanly after validation & tier refresh.
+	replayResp, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:  "replay",
+		AuditID: stResp.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("Findings(replay): %v", err)
+	}
+	if replayResp.ReplayReport == nil || !replayResp.ReplayReport.Verified || len(replayResp.ReplayReport.Mismatches) != 0 {
+		t.Fatalf("expected verified replay report, got %+v", replayResp.ReplayReport)
+	}
+
+	// Verify persisted collab state matches and INV-1 holds on core Session.
+	csDisk, err := collabStore.Load(stResp.AuditID)
+	if err != nil || csDisk.Enrichments[idA].EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("unexpected persisted collab state: err=%v tierA=%v", err, csDisk)
+	}
+	sessDisk, err := store.Load(stResp.AuditID)
+	if err != nil {
+		t.Fatalf("store.Load: %v", err)
+	}
+	if sessDisk.LatestVerdict != types.VerdictFail || sessDisk.PassBinding != nil || sessDisk.HumanApproval != nil {
+		t.Fatalf("INV-1 violated by Findings: verdict=%s passBinding=%v humanApproval=%v",
+			sessDisk.LatestVerdict, sessDisk.PassBinding, sessDisk.HumanApproval)
+	}
+
+	// Verify lazy ingestion (no pre-existing collab sidecar) passes LatestReport into IngestRoundFindings
+	// so AdvisoryLinks & initial EpistemicTier populate cleanly on Findings(list).
+	lazySess := *sessDisk
+	lazySess.AuditID = "aud_p3_lazy_findings"
+	if err := store.SaveNew(&lazySess); err != nil {
+		t.Fatalf("store.SaveNew(lazy): %v", err)
+	}
+	lazyList, err := svc.Findings(ctx, transport.FindingsRequest{
+		Action:  "list",
+		AuditID: lazySess.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("Findings(list lazy): %v", err)
+	}
+	lazyByID := map[string]types.FindingEnrichment{}
+	for _, f := range lazyList.Findings {
+		lazyByID[f.FindingID] = f
+	}
+	if lazyByID[idA].RelationKind != types.RelationDuplicate ||
+		lazyByID[idA].ClusterID == "" ||
+		!slices.Equal(lazyByID[idA].RelatedFindingIDs, []string{idB}) ||
+		lazyByID[idB].EpistemicTier != types.EpistemicStronglySupported {
+		t.Fatalf("lazy ingestion missing duplicate advisory links/tier: %+v / %+v", lazyByID[idA], lazyByID[idB])
+	}
+	if lazyByID[idConfA].RelationKind != types.RelationConflict ||
+		!slices.Equal(lazyByID[idConfA].ConflictWithFindingIDs, []string{idConfB}) ||
+		lazyByID[idConfA].EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("lazy ingestion missing conflict links/tier: %+v", lazyByID[idConfA])
+	}
+}
+
+func TestPhase3DebateNoveltyStoppingConvergedVsStalledWithConflicts(t *testing.T) {
+	ws := t.TempDir()
+	authLines := []string{
+		"package auth",
+		"func CheckCSRF(hdr string) bool { return hdr != \"\" }",
+		"// padding", "// padding", "// padding", "// padding", "// padding", "// padding", "// padding", "// padding",
+		"// padding", "// padding", "// padding", "// padding", "// padding", "// padding", "// padding", "// padding",
+		"// padding", "// padding", "// padding", "// padding", "// padding", "// padding", "// padding", "// padding",
+		"// padding", "// padding", "// padding",
+		"func ValidateSig(sig string) bool { return sig != \"\" }",
+	}
+	initTestGitWorkspace(t, ws, map[string]string{
+		".crossverify.yaml": "deny_globs:\n  - \"secret/**\"\n",
+		"auth.go":           strings.Join(authLines, "\n") + "\n",
+		"helper.go":         "package auth\nfunc Helper() string { return \"ok\" }\n",
+		"extra.go":          "package auth\nfunc Extra() string { return \"extra\" }\n",
+		"secret/key.go":     "package secret\nconst Key = \"SECRET\"\n",
+	})
+
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	var mode atomic.Value
+	mode.Store("audit_init")
+
+	cfg := phase2TwoReviewerConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			curMode := mode.Load().(string)
+			evAuth := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 1, 30)}
+			evHelper := []types.FileEvidence{testFileEvidence(t, ws, "helper.go", 1, 2)}
+			evExtra := []types.FileEvidence{testFileEvidence(t, ws, "extra.go", 1, 2)}
+
+			switch curMode {
+			case "audit_prior":
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "prior issues on auth and secret",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "auth.go:2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-SAFE", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:2", Summary: "Prior CSRF header issue"},
+						{ID: "F-SECRET", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "secret/key.go:2", Summary: "Prior secret issue"},
+					},
+				}
+				return fakeValidatedOutcome(req, res, evAuth, testPassCmds(), nil, nil)
+
+			case "audit_init":
+				if req.ReviewerAlias == "rA" {
+					res := &types.RoundResult{
+						Verdict:            types.VerdictFail,
+						Summary:            "rA issues",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "auth.go:2"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+						Findings: []types.Finding{
+							{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:2", Summary: "Missing verifyCSRF header check on POST"},
+							{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:30", Summary: "Must-fix: token signature validation is broken and vulnerable to bypass"},
+						},
+					}
+					return fakeValidatedOutcome(req, res, evAuth, testPassCmds(), nil, nil)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "rB issues",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "auth.go:2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-001", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "auth.go:2", Summary: "Missing verifyCSRF header check on POST"},
+						{ID: "F-002", Stage: 2, Severity: types.SeverityLow, Status: types.StatusWithdrawn, Location: "auth.go:30", Summary: "False positive: token signature validation is valid and safe"},
+					},
+				}
+				return fakeValidatedOutcome(req, res, evAuth, testPassCmds(), nil, nil)
+
+			case "rebut_novel_prop":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:  types.StanceCounter,
+					Content: "Propose constant-time compare + helper inspection.",
+					Proposal: &collab.DebateProposalDraft{
+						Title:         "Constant-time token check",
+						Summary:       "Use subtle.ConstantTimeCompare",
+						Approach:      "Add HMAC subtle compare helper",
+						AffectedFiles: []string{"auth.go"},
+					},
+				}, evHelper, nil)
+
+			case "rebut_repeat_same_prop":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:  types.StanceCounter,
+					Content: "Repeating the exact same constant-time compare proposal without changes.",
+					Proposal: &collab.DebateProposalDraft{
+						Title:         "Constant-time token check",
+						Summary:       "Use subtle.ConstantTimeCompare",
+						Approach:      "Add HMAC subtle compare helper",
+						AffectedFiles: []string{"auth.go"},
+					},
+				}, evHelper, nil)
+
+			case "rebut_novel_ev_conflict":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:         types.StanceChallenge,
+					Content:        "Inspected extra.go while preserving signature conflict.",
+					CitedLocations: []string{"extra.go:1-2"},
+				}, evExtra, nil)
+
+			case "rebut_zero_novel_conflict":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceDefend,
+					Content:           "Signature conflict remains unchanged without any new facts.",
+					ConclusionChanged: false,
+				}, nil, nil)
+
+			case "rebut_resolve_conflict_withdraw":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceWithdraw,
+					Content:           "Verified auth.go:30 directly; withdrawing conflicting defect claim.",
+					ConclusionChanged: true,
+					CitedLocations:    []string{"auth.go:30"},
+				}, evAuth, nil)
+
+			default:
+				return engine.RoundOutcome{}, fmt.Errorf("unexpected test mode %q", curMode)
+			}
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	// Seed prior audit with one safe decision (auth.go) and one denied decision (secret/key.go).
+	mode.Store("audit_prior")
+	priorResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Prior audit for cross-session decision refs",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"rA"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit(prior): %v", err)
+	}
+	decSafe, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    priorResp.AuditID,
+		FindingIDs: []string{"fnd:r1:rA:F-SAFE#1"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix auth token check",
+	})
+	if err != nil {
+		t.Fatalf("Decide(safe): %v", err)
+	}
+	// Manually seed denied-path decision in prior audit (F-SECRET on secret/key.go was scrubbed/filtered or directly recorded).
+	if _, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    priorResp.AuditID,
+		FindingIDs: []string{"fnd:r1:rA:F-SECRET#1"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix secret key",
+	}); err != nil {
+		t.Fatalf("Decide(secret): %v", err)
+	}
+
+	// Start primary test audit with duplicate cluster + conflict on auth.go.
+	mode.Store("audit_init")
+	aud1, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Debate novelty stopping with 0 conflicts",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"rA", "rB"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit(aud1): %v", err)
+	}
+
+	// Remove existing .lock files before Discuss(start) so we verify artifact-free cross-session scan
+	// creates ZERO locks on prior audit sessions.
+	removeAllLockFiles := func() {
+		for _, dir := range []string{sessDir, filepath.Join(sessDir, "collab"), filepath.Join(sessDir, "knowledge")} {
+			entries, _ := os.ReadDir(dir)
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".lock") {
+					_ = os.Remove(filepath.Join(dir, e.Name()))
+				}
+			}
+		}
+	}
+	removeAllLockFiles()
+
+	// (a) + (b): Start Thread 1 on duplicate non-conflicting finding F-001 -> ReferencedDecisionIDs populated artifact-free!
+	st1, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud1.AuditID,
+		FindingIDs:      []string{"fnd:r1:rA:F-001#1"},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start Thread 1): %v", err)
+	}
+	wantRefID := priorResp.AuditID + ":" + decSafe.Decision.ID
+	if !slices.Equal(st1.Thread.ReferencedDecisionIDs, []string{wantRefID}) {
+		t.Fatalf("ReferencedDecisionIDs = %v, want [%s]", st1.Thread.ReferencedDecisionIDs, wantRefID)
+	}
+	if len(st1.Thread.OpenConflictIDs) != 0 {
+		t.Fatalf("expected 0 OpenConflictIDs for non-conflicting F-001, got %v", st1.Thread.OpenConflictIDs)
+	}
+	for _, lockPath := range []string{
+		filepath.Join(sessDir, priorResp.AuditID+".lock"),
+		filepath.Join(sessDir, "collab", priorResp.AuditID+".lock"),
+	} {
+		if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("artifact-free cross-session lookup created unexpected lock file %s", lockPath)
+		}
+	}
+
+	// Round 2 (rebut #1): novel proposal + fresh evidence -> continues OPEN, ZeroNoveltyRounds==0, NoveltyKeys stored on message.
+	mode.Store("rebut_novel_prop")
+	reb1, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud1.AuditID,
+		ThreadID:        st1.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut #1 novel): %v", err)
+	}
+	if reb1.Thread.Status != types.ThreadOpen || reb1.Thread.ZeroNoveltyRounds != 0 || reb1.CollaborationState != types.CollabDiscussionActive {
+		t.Fatalf("novel round unexpectedly stopped: state=%s status=%s zeroRounds=%d",
+			reb1.CollaborationState, reb1.Thread.Status, reb1.Thread.ZeroNoveltyRounds)
+	}
+	lastMsg1 := reb1.Thread.Messages[len(reb1.Thread.Messages)-1]
+	if len(lastMsg1.NoveltyKeys) < 2 {
+		t.Fatalf("expected NoveltyKeys (ev + prop) stored on finalized message, got %v", lastMsg1.NoveltyKeys)
+	}
+
+	// Round 3 (rebut #2): repeats identical proposal/evidence -> 1 zero-novelty round with 0 conflicts -> CONVERGED immediately!
+	mode.Store("rebut_repeat_same_prop")
+	reb2, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud1.AuditID,
+		ThreadID:        st1.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut #2 zero-novelty): %v", err)
+	}
+	if reb2.Thread.Status != types.ThreadConverged ||
+		reb2.Thread.StopReason != "zero_novelty_converged" ||
+		reb2.Thread.ZeroNoveltyRounds != 1 ||
+		reb2.CollaborationState != types.CollabDecisionPending {
+		t.Fatalf("expected immediate ThreadConverged (zero_novelty_converged), got state=%s status=%s stopReason=%q zero=%d",
+			reb2.CollaborationState, reb2.Thread.Status, reb2.Thread.StopReason, reb2.Thread.ZeroNoveltyRounds)
+	}
+
+	// (c) Fresh conflict audit: zero-novelty round with open conflicts stops immediately as STALLED!
+	mode.Store("audit_init")
+	aud2, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Debate novelty stopping with open conflicts",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"rA", "rB"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit(aud2): %v", err)
+	}
+
+	conflictTarget := "fnd:r1:rA:F-002#1"
+	conflictPeer := "fnd:r1:rB:F-002#1"
+
+	st2, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud2.AuditID,
+		FindingIDs:      []string{conflictTarget},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start Thread 2 conflict): %v", err)
+	}
+	if !slices.Equal(st2.Thread.OpenConflictIDs, []string{conflictPeer}) {
+		t.Fatalf("expected OpenConflictIDs=[%s], got %v", conflictPeer, st2.Thread.OpenConflictIDs)
+	}
+
+	// Novel evidence round continues despite open conflict.
+	mode.Store("rebut_novel_ev_conflict")
+	creb1, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud2.AuditID,
+		ThreadID:        st2.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut conflict novel): %v", err)
+	}
+	if creb1.Thread.Status != types.ThreadOpen || creb1.Thread.ZeroNoveltyRounds != 0 || !slices.Equal(creb1.Thread.OpenConflictIDs, []string{conflictPeer}) {
+		t.Fatalf("expected conflict thread to stay OPEN on novel evidence, got %+v", creb1.Thread)
+	}
+
+	// Zero-novelty round with open conflict -> STALLED immediately with explicit StopReason, UnresolvedReason, and UnresolvedQuestions!
+	mode.Store("rebut_zero_novel_conflict")
+	creb2, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud2.AuditID,
+		ThreadID:        st2.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut conflict zero-novelty): %v", err)
+	}
+	if creb2.Thread.Status != types.ThreadStalled ||
+		creb2.Thread.ZeroNoveltyRounds != 1 ||
+		creb2.Thread.StopReason != "zero_novelty_open_conflicts:"+conflictPeer ||
+		!strings.Contains(creb2.Thread.UnresolvedReason, conflictPeer) ||
+		creb2.CollaborationState != types.CollabUnresolved {
+		t.Fatalf("expected ThreadStalled with zero_novelty_open_conflicts, got state=%s status=%s stopReason=%q unresolved=%q",
+			creb2.CollaborationState, creb2.Thread.Status, creb2.Thread.StopReason, creb2.Thread.UnresolvedReason)
+	}
+	if creb2.Thread.Summary == nil || !strings.Contains(strings.Join(creb2.Thread.Summary.UnresolvedQuestions, "\n"), conflictPeer) {
+		t.Fatalf("expected Summary.UnresolvedQuestions to include %s, got %+v", conflictPeer, creb2.Thread.Summary)
+	}
+
+	// Verify conflict resolution via verified WITHDRAW records ResolvedConflictIDs + "resolved:..." novelty key cleanly.
+	mode.Store("audit_init")
+	aud3, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Debate conflict resolution tracking",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"rA", "rB"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit(aud3): %v", err)
+	}
+	st3, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud3.AuditID,
+		FindingIDs:      []string{conflictTarget},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start Thread 3): %v", err)
+	}
+	mode.Store("rebut_resolve_conflict_withdraw")
+	rres, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud3.AuditID,
+		ThreadID:        st3.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut resolve conflict): %v", err)
+	}
+	resMsg := rres.Thread.Messages[len(rres.Thread.Messages)-1]
+	if !slices.Equal(resMsg.ResolvedConflictIDs, []string{conflictPeer}) {
+		t.Fatalf("expected ResolvedConflictIDs=[%s], got %v", conflictPeer, resMsg.ResolvedConflictIDs)
+	}
+	if !slices.Contains(resMsg.NoveltyKeys, "resolved:"+conflictPeer) {
+		t.Fatalf("expected resolved:%s in message NoveltyKeys, got %v", conflictPeer, resMsg.NoveltyKeys)
+	}
+	if len(rres.Thread.OpenConflictIDs) != 0 || rres.Thread.Status != types.ThreadConverged {
+		t.Fatalf("expected resolved conflict thread to clear OpenConflictIDs and converge, got open=%v status=%s",
+			rres.Thread.OpenConflictIDs, rres.Thread.Status)
+	}
+
+	// Check INV-1 on aud2 & aud3 sessions.
+	for _, aid := range []string{aud1.AuditID, aud2.AuditID, aud3.AuditID} {
+		s, lerr := store.Load(aid)
+		if lerr != nil {
+			t.Fatalf("store.Load(%s): %v", aid, lerr)
+		}
+		if s.LatestVerdict != types.VerdictFail || s.PassBinding != nil || s.HumanApproval != nil {
+			t.Fatalf("INV-1 violated on %s after Discuss: verdict=%s passBinding=%v humanApproval=%v",
+				aid, s.LatestVerdict, s.PassBinding, s.HumanApproval)
+		}
+	}
+}
+
+func TestPhase3DecideIndexesKnowledgeGraphAndRespectsINV1AndDenyPolicy(t *testing.T) {
+	t.Run("synced_workspace_indexes_safe_decision_and_blocks_denied_and_respects_INV1", func(t *testing.T) {
+		ws := t.TempDir()
+		initTestGitWorkspace(t, ws, map[string]string{
+			".crossverify.yaml": "deny_globs:\n  - \"secret/**\"\n",
+			"pkg/app.go":        "package pkg\nfunc Handle() string { return \"v1\" }\n",
+			"pkg/extra.go":      "package pkg\nfunc Extra() {}\n",
+			"secret/vault.go":   "package secret\nfunc Vault() string { return \"TOP_SECRET_VALUE\" }\n",
+		})
+
+		sessDir := t.TempDir()
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+
+		reg := engine.NewRegistry()
+		reg.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				ev := []types.FileEvidence{testFileEvidence(t, ws, "pkg/app.go", 1, 2)}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "Issues in pkg/app.go and secret/vault.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "pkg/app.go:1"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-SAFE", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "pkg/app.go:2", Summary: "Handle returns static string"},
+						{ID: "F-DENIED", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "secret/vault.go:2", Summary: "Secret vault check"},
+					},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			},
+		})
+
+		svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+		ctx := context.Background()
+
+		// 1. Sync workspace knowledge graph.
+		syncResp, err := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionSync,
+			WorkspacePath: ws,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Project(sync): %v", err)
+		}
+		wsHash := syncResp.WorkspaceHash
+
+		// 2. Run audit producing findings on both safe and denied files.
+		stResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Decision graph indexing verification",
+			AuditType:     types.AuditCodeDelivery,
+			DeliveryMode:  types.DeliveryPreCommit,
+			Models:        []string{"claude-opus"},
+			CallerFamily:  "google",
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit: %v", err)
+		}
+
+		// 3. Create a discussion proposal touching pkg/extra.go BEFORE accepting findings (CollabFindingsAvailable -> CollabDiscussionActive).
+		thrProp, err := svc.Discuss(ctx, transport.DiscussRequest{
+			Action:     "start",
+			AuditID:    stResp.AuditID,
+			FindingIDs: []string{"fnd:r1:claude-opus:F-SAFE#1"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Discuss(start for proposal decision): %v", err)
+		}
+		respProp, err := svc.Discuss(ctx, transport.DiscussRequest{
+			Action:   "respond",
+			AuditID:  stResp.AuditID,
+			ThreadID: thrProp.Thread.ID,
+			Message:  "Adopt pkg/extra.go helper proposal",
+			Proposal: &transport.DiscussProposalInput{
+				Title:         "Move validation to pkg/extra.go",
+				Summary:       "Extract helper in pkg/extra.go",
+				Approach:      "Add helper in pkg/extra.go",
+				AffectedFiles: []string{"pkg/extra.go"},
+			},
+		}, nil)
+		if err != nil || len(respProp.Proposals) == 0 {
+			t.Fatalf("Discuss(respond with proposal): resp=%+v err=%v", respProp, err)
+		}
+
+		// 4. Record ACCEPT decision on safe finding -> must index NodeDecision + EdgeDecidedFor cleanly.
+		const rationaleCanary = "FREE_TEXT_RATIONALE_MUST_NEVER_BE_IN_GRAPH pkg/app.go"
+		decSafe, err := svc.Decide(ctx, transport.DecideRequest{
+			Action:     "record",
+			AuditID:    stResp.AuditID,
+			FindingIDs: []string{"fnd:r1:claude-opus:F-SAFE#1"},
+			Outcome:    types.DecisionAccept,
+			Rationale:  rationaleCanary,
+		})
+		if err != nil || decSafe.Decision == nil {
+			t.Fatalf("Decide(safe): resp=%+v err=%v", decSafe, err)
+		}
+
+		recAfterSafe, err := svc.KnowledgeStore().Load(wsHash)
+		if err != nil || recAfterSafe == nil || recAfterSafe.Graph == nil {
+			t.Fatalf("KnowledgeStore.Load after Decide(safe): err=%v rec=%+v", err, recAfterSafe)
+		}
+		wantNodeID := fmt.Sprintf("decision:%s:%s", stResp.AuditID, decSafe.Decision.ID)
+		node, ok := recAfterSafe.Graph.Nodes[wantNodeID]
+		if !ok || node.Kind != types.NodeDecision {
+			t.Fatalf("expected NodeDecision %q in persisted KnowledgeGraph, got ok=%v node=%+v", wantNodeID, ok, node)
+		}
+		if node.Metadata["source_audit_id"] != stResp.AuditID ||
+			node.Metadata["decision_id"] != decSafe.Decision.ID ||
+			node.Metadata["record_digest"] != decSafe.Decision.RecordDigest ||
+			node.Metadata["digest_kind"] != intel.DigestKindStoredRecord {
+			t.Fatalf("unexpected NodeDecision metadata: %+v", node.Metadata)
+		}
+		rawGraph, _ := json.Marshal(recAfterSafe.Graph)
+		if strings.Contains(string(rawGraph), "FREE_TEXT_RATIONALE_MUST_NEVER_BE_IN_GRAPH") {
+			t.Fatalf("KnowledgeGraph leaked free-text Rationale")
+		}
+		sawEdge := false
+		for _, e := range recAfterSafe.Graph.Edges {
+			if e.Kind == types.EdgeDecidedFor && e.FromID == wantNodeID && e.ToID == "file:pkg/app.go" &&
+				e.Metadata["source_audit_id"] == stResp.AuditID &&
+				e.Metadata["decision_id"] == decSafe.Decision.ID &&
+				e.Metadata["record_digest"] == decSafe.Decision.RecordDigest {
+				sawEdge = true
+				break
+			}
+		}
+		if !sawEdge {
+			t.Fatalf("expected EdgeDecidedFor from %s to file:pkg/app.go, got %+v", wantNodeID, recAfterSafe.Graph.Edges)
+		}
+
+		// Immediately queryable via Service.Project(query: decisions_for_scope).
+		qSafe, err := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionQuery,
+			WorkspacePath: ws,
+			QueryKind:     types.QueryDecisionsForScope,
+			TargetPaths:   []string{"pkg/app.go"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Project(query decisions_for_scope): %v", err)
+		}
+		if qSafe.QueryResult == nil || len(qSafe.QueryResult.Nodes) != 1 || qSafe.QueryResult.Nodes[0].ID != wantNodeID || len(qSafe.QueryResult.Edges) != 1 {
+			t.Fatalf("expected queried NodeDecision %s and EdgeDecidedFor, got %+v", wantNodeID, qSafe.QueryResult)
+		}
+
+		// 4b. Decision referencing ProposalIDs (even with empty FindingIDs) indexes Proposal.AffectedFiles cleanly.
+		decProp, err := svc.Decide(ctx, transport.DecideRequest{
+			Action:      "record",
+			AuditID:     stResp.AuditID,
+			ThreadID:    thrProp.Thread.ID,
+			ProposalIDs: []string{respProp.Proposals[0].ID},
+			Outcome:     types.DecisionPartialAccept,
+			Rationale:   "Accept proposal structure",
+		})
+		if err != nil || decProp.Decision == nil {
+			t.Fatalf("Decide(proposal): resp=%+v err=%v", decProp, err)
+		}
+		qProp, err := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionQuery,
+			WorkspacePath: ws,
+			QueryKind:     types.QueryDecisionsForScope,
+			TargetPaths:   []string{"pkg/extra.go"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Project(query pkg/extra.go): %v", err)
+		}
+		wantPropNodeID := fmt.Sprintf("decision:%s:%s", stResp.AuditID, decProp.Decision.ID)
+		if qProp.QueryResult == nil || len(qProp.QueryResult.Nodes) != 1 || qProp.QueryResult.Nodes[0].ID != wantPropNodeID {
+			t.Fatalf("expected Proposal-linked NodeDecision %s on pkg/extra.go, got %+v", wantPropNodeID, qProp.QueryResult)
+		}
+		recBeforeDenied, err := svc.KnowledgeStore().Load(wsHash)
+		if err != nil || recBeforeDenied == nil {
+			t.Fatalf("KnowledgeStore.Load before Decide(denied): %v", err)
+		}
+
+		// 5. Record decision referencing denied path (secret/vault.go) -> Decide succeeds cleanly,
+		//    but decision MUST NOT be indexed into KnowledgeGraph (generation stays unchanged)!
+		decDenied, err := svc.Decide(ctx, transport.DecideRequest{
+			Action:     "record",
+			AuditID:    stResp.AuditID,
+			FindingIDs: []string{"fnd:r1:claude-opus:F-DENIED#1"},
+			Outcome:    types.DecisionAccept,
+			Rationale:  "Fix vault check",
+		})
+		if err != nil || decDenied.Decision == nil {
+			t.Fatalf("Decide(denied): resp=%+v err=%v", decDenied, err)
+		}
+
+		recAfterDenied, err := svc.KnowledgeStore().Load(wsHash)
+		if err != nil || recAfterDenied == nil || recAfterDenied.Graph == nil {
+			t.Fatalf("KnowledgeStore.Load after Decide(denied): err=%v", err)
+		}
+		if recAfterDenied.Generation != recBeforeDenied.Generation {
+			t.Fatalf("denied decision unexpectedly modified KnowledgeGraph Generation (%d -> %d)",
+				recBeforeDenied.Generation, recAfterDenied.Generation)
+		}
+		deniedNodeID := fmt.Sprintf("decision:%s:%s", stResp.AuditID, decDenied.Decision.ID)
+		if _, exists := recAfterDenied.Graph.Nodes[deniedNodeID]; exists {
+			t.Fatalf("denied decision %q was unexpectedly indexed into KnowledgeGraph", deniedNodeID)
+		}
+		qDenied, err := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionQuery,
+			WorkspacePath: ws,
+			QueryKind:     types.QueryDecisionsForScope,
+			TargetPaths:   []string{"secret/vault.go"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Project(query denied): %v", err)
+		}
+		if qDenied.QueryResult != nil && (len(qDenied.QueryResult.Nodes) > 0 || len(qDenied.QueryResult.CrossSessionRefs) > 0) {
+			t.Fatalf("denied scope returned decision refs/nodes: %+v", qDenied.QueryResult)
+		}
+
+		// 5. INV-1: core Session Verdict, PassBinding, HumanApproval MUST remain UNTOUCHED!
+		sessDisk, err := store.Load(stResp.AuditID)
+		if err != nil {
+			t.Fatalf("store.Load: %v", err)
+		}
+		if sessDisk.LatestVerdict != types.VerdictFail || sessDisk.PassBinding != nil || sessDisk.HumanApproval != nil {
+			t.Fatalf("INV-1 violation after Decide: verdict=%s passBinding=%v humanApproval=%v",
+				sessDisk.LatestVerdict, sessDisk.PassBinding, sessDisk.HumanApproval)
+		}
+	})
+
+	t.Run("unsynced_workspace_decide_succeeds_and_creates_zero_knowledge_files", func(t *testing.T) {
+		ws2 := t.TempDir()
+		initTestGitWorkspace(t, ws2, map[string]string{
+			"app.go": "package app\nfunc Run() {}\n",
+		})
+		sessDir2 := t.TempDir()
+		store2, err := session.NewStore(sessDir2)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+
+		reg2 := engine.NewRegistry()
+		reg2.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				ev := []types.FileEvidence{testFileEvidence(t, ws2, "app.go", 1, 2)}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "issue in app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "run", Status: "PARTIAL", Evidence: "app.go:1"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:2", Summary: "Empty Run body"},
+					},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			},
+		})
+
+		svc2 := New(testConfig(), store2, reg2, prompts.NewBuilder(""))
+		ctx := context.Background()
+		st2, err := svc2.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws2,
+			Objective:     "Unsynced decide test",
+			AuditType:     types.AuditCodeDelivery,
+			DeliveryMode:  types.DeliveryPreCommit,
+			Models:        []string{"claude-opus"},
+			CallerFamily:  "google",
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit: %v", err)
+		}
+
+		dec2, err := svc2.Decide(ctx, transport.DecideRequest{
+			Action:     "record",
+			AuditID:    st2.AuditID,
+			FindingIDs: []string{"fnd:r1:claude-opus:F-1#1"},
+			Outcome:    types.DecisionAccept,
+			Rationale:  "Implement Run body",
+		})
+		if err != nil || dec2.Decision == nil {
+			t.Fatalf("Decide on unsynced workspace failed: resp=%+v err=%v", dec2, err)
+		}
+
+		knowledgeDir := filepath.Join(sessDir2, "knowledge")
+		entries, rerr := os.ReadDir(knowledgeDir)
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				t.Fatalf("ReadDir(knowledge): %v", rerr)
+			}
+		} else if len(entries) > 0 {
+			t.Fatalf("expected ZERO files inside knowledge/ on unsynced workspace, got %v", entries)
+		}
+	})
+}

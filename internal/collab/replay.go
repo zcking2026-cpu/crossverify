@@ -215,10 +215,16 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		ActualBehavior        string                        `json:"actual_behavior,omitempty"`
 		RootCause             string                        `json:"root_cause,omitempty"`
 		UserImpact            string                        `json:"user_impact,omitempty"`
-		VerificationCheck     *types.FindingValidationCheck `json:"verification_check,omitempty"`
-		ValidationState       types.ValidationState         `json:"validation_state"`
-		ValidationSnapshotSHA string                        `json:"validation_snapshot_sha,omitempty"`
-		EvidenceRefs          []string                      `json:"evidence_refs,omitempty"`
+		VerificationCheck      *types.FindingValidationCheck `json:"verification_check,omitempty"`
+		ValidationState        types.ValidationState         `json:"validation_state"`
+		ValidationSnapshotSHA  string                        `json:"validation_snapshot_sha,omitempty"`
+		EvidenceRefs           []string                      `json:"evidence_refs,omitempty"`
+		ClusterID              string                        `json:"cluster_id,omitempty"`
+		RelatedFindingIDs      []string                      `json:"related_finding_ids,omitempty"`
+		ConflictWithFindingIDs []string                      `json:"conflict_with_finding_ids,omitempty"`
+		RelationKind           types.FindingRelationKind     `json:"relation_kind,omitempty"`
+		EpistemicTier          types.EpistemicTier           `json:"epistemic_tier,omitempty"`
+		Assumptions            []string                      `json:"assumptions,omitempty"`
 	}
 	findingSnapshots := make([]replayFindingDigest, 0, len(findingKeys))
 	for _, fid := range findingKeys {
@@ -278,21 +284,37 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 				mismatches = append(mismatches, fmt.Sprintf("finding %s has validation_state %s without server-observed evidence", fid, enr.ValidationState))
 			}
 		}
+		if enr.EpistemicTier == types.EpistemicConfirmed {
+			switch {
+			case isSpeculativeFinding(enr):
+				mismatches = append(mismatches, fmt.Sprintf("finding %s has epistemic_tier CONFIRMED despite speculative/optional/assumption markers", fid))
+			case enr.ValidationState != types.ValidationConfirmed:
+				mismatches = append(mismatches, fmt.Sprintf("finding %s has epistemic_tier CONFIRMED with non-CONFIRMED validation_state %s", fid, enr.ValidationState))
+			case !HasClaimVerifiedEvidence(fid, in.Enrichments, in.Evidence):
+				mismatches = append(mismatches, fmt.Sprintf("finding %s has epistemic_tier CONFIRMED without valid server-observed finding_check proof", fid))
+			}
+		}
 		findingSnapshots = append(findingSnapshots, replayFindingDigest{
-			Key:                   fid,
-			FindingID:             enr.FindingID,
-			RawID:                 enr.Lineage.RawID,
-			ClaimLocation:         enr.Lineage.ClaimLocation,
-			Summary:               enr.Summary,
-			ClaimEvidence:         enr.ClaimEvidence,
-			ExpectedBehavior:      enr.ExpectedBehavior,
-			ActualBehavior:        enr.ActualBehavior,
-			RootCause:             enr.RootCause,
-			UserImpact:            enr.UserImpact,
-			VerificationCheck:     types.CloneFindingValidationCheck(enr.VerificationCheck),
-			ValidationState:       enr.ValidationState,
-			ValidationSnapshotSHA: enr.ValidationSnapshotSHA,
-			EvidenceRefs:          sortedStringsCopy(enr.EvidenceRefs),
+			Key:                    fid,
+			FindingID:              enr.FindingID,
+			RawID:                  enr.Lineage.RawID,
+			ClaimLocation:          enr.Lineage.ClaimLocation,
+			Summary:                enr.Summary,
+			ClaimEvidence:          enr.ClaimEvidence,
+			ExpectedBehavior:       enr.ExpectedBehavior,
+			ActualBehavior:         enr.ActualBehavior,
+			RootCause:              enr.RootCause,
+			UserImpact:             enr.UserImpact,
+			VerificationCheck:      types.CloneFindingValidationCheck(enr.VerificationCheck),
+			ValidationState:        enr.ValidationState,
+			ValidationSnapshotSHA:  enr.ValidationSnapshotSHA,
+			EvidenceRefs:           sortedStringsCopy(enr.EvidenceRefs),
+			ClusterID:              enr.ClusterID,
+			RelatedFindingIDs:      sortedStringsCopy(enr.RelatedFindingIDs),
+			ConflictWithFindingIDs: sortedStringsCopy(enr.ConflictWithFindingIDs),
+			RelationKind:           enr.RelationKind,
+			EpistemicTier:          enr.EpistemicTier,
+			Assumptions:            sortedStringsCopy(enr.Assumptions),
 		})
 	}
 
@@ -313,9 +335,11 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		Content           string                 `json:"content"`
 		EvidenceRefs      []string               `json:"evidence_refs,omitempty"`
 		ProposalIDs       []string               `json:"proposal_ids,omitempty"`
-		ConclusionChanged bool                   `json:"conclusion_changed,omitempty"`
-		Interrupted       bool                   `json:"interrupted,omitempty"`
-		CreatedAt         time.Time              `json:"created_at,omitempty"`
+		ConclusionChanged   bool                   `json:"conclusion_changed,omitempty"`
+		Interrupted         bool                   `json:"interrupted,omitempty"`
+		CreatedAt           time.Time              `json:"created_at,omitempty"`
+		NoveltyKeys         []string               `json:"novelty_keys,omitempty"`
+		ResolvedConflictIDs []string               `json:"resolved_conflict_ids,omitempty"`
 	}
 	type replayThreadSummaryDigest struct {
 		OriginalClaim        string    `json:"original_claim"`
@@ -335,10 +359,15 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		MaxRounds            int                         `json:"max_rounds,omitempty"`
 		StagnantTurns        int                         `json:"stagnant_turns,omitempty"`
 		UnresolvedReason     string                      `json:"unresolved_reason,omitempty"`
-		MessageCount         int                         `json:"message_count"`
-		Messages             []replayThreadMessageDigest `json:"messages,omitempty"`
-		Summary              *replayThreadSummaryDigest  `json:"summary,omitempty"`
-		VerifiedEvidenceRefs []string                    `json:"verified_evidence_refs,omitempty"`
+		MessageCount          int                         `json:"message_count"`
+		Messages              []replayThreadMessageDigest `json:"messages,omitempty"`
+		Summary               *replayThreadSummaryDigest  `json:"summary,omitempty"`
+		VerifiedEvidenceRefs  []string                    `json:"verified_evidence_refs,omitempty"`
+		SeenNoveltyKeys       []string                    `json:"seen_novelty_keys,omitempty"`
+		ZeroNoveltyRounds     int                         `json:"zero_novelty_rounds,omitempty"`
+		OpenConflictIDs       []string                    `json:"open_conflict_ids,omitempty"`
+		StopReason            string                      `json:"stop_reason,omitempty"`
+		ReferencedDecisionIDs []string                    `json:"referenced_decision_ids,omitempty"`
 	}
 	threadSnapshots := make([]replayThreadDigest, 0, len(threads))
 	for _, th := range threads {
@@ -381,26 +410,33 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 					Content:           msg.Content,
 					EvidenceRefs:      sortedStringsCopy(msg.EvidenceRefs),
 					ProposalIDs:       sortedStringsCopy(msg.ProposalIDs),
-					ConclusionChanged: msg.ConclusionChanged,
-					Interrupted:       msg.Interrupted,
-					CreatedAt:         normalizeDigestTime(msg.CreatedAt),
+					ConclusionChanged:   msg.ConclusionChanged,
+					Interrupted:         msg.Interrupted,
+					CreatedAt:           normalizeDigestTime(msg.CreatedAt),
+					NoveltyKeys:         sortedStringsCopy(msg.NoveltyKeys),
+					ResolvedConflictIDs: sortedStringsCopy(msg.ResolvedConflictIDs),
 				})
 			}
 		}
 		threadSnapshots = append(threadSnapshots, replayThreadDigest{
-			ID:                   th.ID,
-			Topic:                th.Topic,
-			FindingIDs:           sortedStringsCopy(th.FindingIDs),
-			Participants:         sortedStringsCopy(th.Participants),
-			Status:               th.Status,
-			CurrentRound:         th.CurrentRound,
-			MaxRounds:            th.MaxRounds,
-			StagnantTurns:        th.StagnantTurns,
-			UnresolvedReason:     th.UnresolvedReason,
-			MessageCount:         len(th.Messages),
-			Messages:             msgDigests,
-			Summary:              summaryDigest,
-			VerifiedEvidenceRefs: verifiedRefs,
+			ID:                    th.ID,
+			Topic:                 th.Topic,
+			FindingIDs:            sortedStringsCopy(th.FindingIDs),
+			Participants:          sortedStringsCopy(th.Participants),
+			Status:                th.Status,
+			CurrentRound:          th.CurrentRound,
+			MaxRounds:             th.MaxRounds,
+			StagnantTurns:         th.StagnantTurns,
+			UnresolvedReason:      th.UnresolvedReason,
+			MessageCount:          len(th.Messages),
+			Messages:              msgDigests,
+			Summary:               summaryDigest,
+			VerifiedEvidenceRefs:  verifiedRefs,
+			SeenNoveltyKeys:       sortedStringsCopy(th.SeenNoveltyKeys),
+			ZeroNoveltyRounds:     th.ZeroNoveltyRounds,
+			OpenConflictIDs:       sortedStringsCopy(th.OpenConflictIDs),
+			StopReason:            th.StopReason,
+			ReferencedDecisionIDs: sortedStringsCopy(th.ReferencedDecisionIDs),
 		})
 	}
 

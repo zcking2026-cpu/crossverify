@@ -564,3 +564,65 @@ func TestRenderRolePromptSectionFormatting(t *testing.T) {
 		t.Fatalf("unexpected partial RenderRolePromptSection output:\n%s", partial)
 	}
 }
+
+func TestEngineeringPartnerRolesAndEpistemicDiscipline(t *testing.T) {
+	partnerRoles := []types.ReviewerRoleID{
+		RoleArchitecture,
+		RoleFunctionalCompleteness,
+		RoleReliability,
+		RoleUXWorkflow,
+		RoleMaintainability,
+		RoleAdversarialChallenger,
+	}
+
+	for _, id := range partnerRoles {
+		spec, ok := Lookup(string(id))
+		if !ok {
+			t.Fatalf("Lookup(%q) failed", id)
+		}
+		rendered := RenderRolePromptSection(spec)
+		lower := strings.ToLower(rendered)
+
+		for _, want := range []string{
+			"isolated line-level nitpicks",
+			"cross-module",
+			"simplification",
+			"flag concrete conflicts with other perspectives",
+			"glossing over disagreements",
+			"confirmed",
+			"inferred",
+			"speculative",
+		} {
+			if !strings.Contains(lower, want) {
+				t.Errorf("role %q missing engineering-partner guidance %q\nrendered:\n%s", id, want, rendered)
+			}
+		}
+	}
+
+	epistemicChecks := []string{
+		"### Epistemic Discipline",
+		"confirmed facts",
+		"strongly supported inferences",
+		"speculative risks",
+		"CRITICAL/HIGH",
+	}
+
+	for _, spec := range AllRoles() {
+		rendered := RenderRolePromptSection(spec)
+		for _, want := range epistemicChecks {
+			if !strings.Contains(rendered, want) {
+				t.Errorf("RenderRolePromptSection(%q) missing epistemic-discipline clause %q", spec.ID, want)
+			}
+		}
+	}
+
+	partial := RenderRolePromptSection(types.ReviewerRoleSpec{
+		ID:        RoleArchitecture,
+		Objective: "Check package boundaries",
+	})
+	for _, want := range epistemicChecks {
+		if !strings.Contains(partial, want) {
+			t.Errorf("partial RenderRolePromptSection missing epistemic-discipline clause %q", want)
+		}
+	}
+}

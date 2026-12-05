@@ -242,29 +242,35 @@ type FindingLineage struct {
 // FindingEnrichment stores extended 10X collaboration metadata outside comparable types.Finding (F-011).
 // Strictly advisory for code_delivery Gate Rules 1-3 under PolicyVersion v2.0 (F-001, INV-1).
 type FindingEnrichment struct {
-	FindingID             string           `json:"finding_id"` // CanonicalFindingID
-	Lineage               FindingLineage   `json:"lineage"`
-	Stage                 int              `json:"stage,omitempty"`
-	Severity              Severity         `json:"severity,omitempty"`
-	Status                FindingStatus           `json:"status,omitempty"`
-	Summary               string                  `json:"summary,omitempty"`
-	ClaimEvidence         string                  `json:"claim_evidence,omitempty"`
-	Category              FindingCategory         `json:"category,omitempty"`
-	RequirementClass      RequirementClass `json:"requirement_class,omitempty"`
-	Confidence            float64          `json:"confidence,omitempty"`
-	DiscoveryOrigin       string           `json:"discovery_origin,omitempty"`
-	ExpectedBehavior      string           `json:"expected_behavior,omitempty"`
-	ActualBehavior        string           `json:"actual_behavior,omitempty"`
-	RootCause             string           `json:"root_cause,omitempty"`
-	UserImpact            string           `json:"user_impact,omitempty"`
-	EvidenceRefs          []string         `json:"evidence_refs,omitempty"`
-	AffectedFiles         []string                `json:"affected_files,omitempty"`
-	ReproductionSteps     []string                `json:"reproduction_steps,omitempty"`
-	VerificationCheck     *FindingValidationCheck `json:"verification_check,omitempty"`
-	ValidationState       ValidationState         `json:"validation_state"`
-	ValidationReason      string           `json:"validation_reason,omitempty"`
-	ValidationUpdatedAt   time.Time        `json:"validation_updated_at,omitempty"`
-	ValidationSnapshotSHA string           `json:"validation_snapshot_sha,omitempty"`
+	FindingID              string                  `json:"finding_id"` // CanonicalFindingID
+	Lineage                FindingLineage          `json:"lineage"`
+	Stage                  int                     `json:"stage,omitempty"`
+	Severity               Severity                `json:"severity,omitempty"`
+	Status                 FindingStatus           `json:"status,omitempty"`
+	Summary                string                  `json:"summary,omitempty"`
+	ClaimEvidence          string                  `json:"claim_evidence,omitempty"`
+	Category               FindingCategory         `json:"category,omitempty"`
+	RequirementClass       RequirementClass        `json:"requirement_class,omitempty"`
+	Confidence             float64                 `json:"confidence,omitempty"`
+	DiscoveryOrigin        string                  `json:"discovery_origin,omitempty"`
+	ExpectedBehavior       string                  `json:"expected_behavior,omitempty"`
+	ActualBehavior         string                  `json:"actual_behavior,omitempty"`
+	RootCause              string                  `json:"root_cause,omitempty"`
+	UserImpact             string                  `json:"user_impact,omitempty"`
+	EvidenceRefs           []string                `json:"evidence_refs,omitempty"`
+	AffectedFiles          []string                `json:"affected_files,omitempty"`
+	ReproductionSteps      []string                `json:"reproduction_steps,omitempty"`
+	VerificationCheck      *FindingValidationCheck `json:"verification_check,omitempty"`
+	ValidationState        ValidationState         `json:"validation_state"`
+	ValidationReason       string                  `json:"validation_reason,omitempty"`
+	ValidationUpdatedAt    time.Time               `json:"validation_updated_at,omitempty"`
+	ValidationSnapshotSHA  string                  `json:"validation_snapshot_sha,omitempty"`
+	ClusterID              string                  `json:"cluster_id,omitempty"`
+	RelatedFindingIDs      []string                `json:"related_finding_ids,omitempty"`
+	ConflictWithFindingIDs []string                `json:"conflict_with_finding_ids,omitempty"`
+	RelationKind           FindingRelationKind     `json:"relation_kind,omitempty"`
+	EpistemicTier          EpistemicTier           `json:"epistemic_tier,omitempty"`
+	Assumptions            []string                `json:"assumptions,omitempty"`
 }
 
 // EvidenceKind categorizes a server-owned or cited piece of verification evidence.
@@ -352,20 +358,22 @@ type TechnicalProposal struct {
 
 // DiscussionMessage is an immutable turn within a bounded DiscussionThread.
 type DiscussionMessage struct {
-	ID                string           `json:"id"`
-	ThreadID          string           `json:"thread_id"`
-	Sequence          int              `json:"sequence"`
-	Round             int              `json:"round"`
-	Author            string           `json:"author"`
-	AuthorType        string           `json:"author_type"` // primary | reviewer | verifier | system
-	RoleID            string           `json:"role_id,omitempty"`
-	Stance            DiscussionStance `json:"stance"`
-	Content           string           `json:"content"`
-	EvidenceRefs      []string         `json:"evidence_refs,omitempty"`
-	ProposalIDs       []string         `json:"proposal_ids,omitempty"`
-	ConclusionChanged bool             `json:"conclusion_changed,omitempty"`
-	Interrupted       bool             `json:"interrupted,omitempty"`
-	CreatedAt         time.Time        `json:"created_at"`
+	ID                  string           `json:"id"`
+	ThreadID            string           `json:"thread_id"`
+	Sequence            int              `json:"sequence"`
+	Round               int              `json:"round"`
+	Author              string           `json:"author"`
+	AuthorType          string           `json:"author_type"` // primary | reviewer | verifier | system
+	RoleID              string           `json:"role_id,omitempty"`
+	Stance              DiscussionStance `json:"stance"`
+	Content             string           `json:"content"`
+	EvidenceRefs        []string         `json:"evidence_refs,omitempty"`
+	ProposalIDs         []string         `json:"proposal_ids,omitempty"`
+	ConclusionChanged   bool             `json:"conclusion_changed,omitempty"`
+	Interrupted         bool             `json:"interrupted,omitempty"`
+	NoveltyKeys         []string         `json:"novelty_keys,omitempty"`
+	ResolvedConflictIDs []string         `json:"resolved_conflict_ids,omitempty"`
+	CreatedAt           time.Time        `json:"created_at"`
 }
 
 // ThreadSummary is a lossless 5-slot structured summary preserving technical substance without bloat.
@@ -380,20 +388,25 @@ type ThreadSummary struct {
 
 // DiscussionThread coordinates a bounded multi-round technical debate over canonical findings/proposals.
 type DiscussionThread struct {
-	ID               string              `json:"id"`
-	AuditID          string              `json:"audit_id"`
-	Topic            string              `json:"topic"`
-	FindingIDs       []string            `json:"finding_ids,omitempty"`
-	Participants     []string            `json:"participants,omitempty"`
-	Status           ThreadStatus        `json:"status"`
-	CurrentRound     int                 `json:"current_round"`
-	MaxRounds        int                 `json:"max_rounds"`
-	StagnantTurns    int                 `json:"stagnant_turns,omitempty"`
-	UnresolvedReason string              `json:"unresolved_reason,omitempty"`
-	Messages         []DiscussionMessage `json:"messages,omitempty"`
-	Summary          *ThreadSummary      `json:"summary,omitempty"`
-	CreatedAt        time.Time           `json:"created_at"`
-	UpdatedAt        time.Time           `json:"updated_at"`
+	ID                    string              `json:"id"`
+	AuditID               string              `json:"audit_id"`
+	Topic                 string              `json:"topic"`
+	FindingIDs            []string            `json:"finding_ids,omitempty"`
+	Participants          []string            `json:"participants,omitempty"`
+	Status                ThreadStatus        `json:"status"`
+	CurrentRound          int                 `json:"current_round"`
+	MaxRounds             int                 `json:"max_rounds"`
+	StagnantTurns         int                 `json:"stagnant_turns,omitempty"`
+	UnresolvedReason      string              `json:"unresolved_reason,omitempty"`
+	SeenNoveltyKeys       []string            `json:"seen_novelty_keys,omitempty"`
+	ZeroNoveltyRounds     int                 `json:"zero_novelty_rounds,omitempty"`
+	OpenConflictIDs       []string            `json:"open_conflict_ids,omitempty"`
+	StopReason            string              `json:"stop_reason,omitempty"`
+	ReferencedDecisionIDs []string            `json:"referenced_decision_ids,omitempty"`
+	Messages              []DiscussionMessage `json:"messages,omitempty"`
+	Summary               *ThreadSummary      `json:"summary,omitempty"`
+	CreatedAt             time.Time           `json:"created_at"`
+	UpdatedAt             time.Time           `json:"updated_at"`
 }
 
 // CollabAttemptKind identifies the active collaboration operation for independent crash recovery (INV-7).

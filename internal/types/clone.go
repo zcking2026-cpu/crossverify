@@ -42,6 +42,29 @@ func CloneFindingEnrichment(src FindingEnrichment) FindingEnrichment {
 	dst.AffectedFiles = CloneStringSlice(src.AffectedFiles)
 	dst.ReproductionSteps = CloneStringSlice(src.ReproductionSteps)
 	dst.VerificationCheck = CloneFindingValidationCheck(src.VerificationCheck)
+	dst.RelatedFindingIDs = CloneStringSlice(src.RelatedFindingIDs)
+	dst.ConflictWithFindingIDs = CloneStringSlice(src.ConflictWithFindingIDs)
+	dst.Assumptions = CloneStringSlice(src.Assumptions)
+	return dst
+}
+
+// CloneAdvisoryFindingRelation returns a deep copy of r.
+func CloneAdvisoryFindingRelation(r AdvisoryFindingRelation) AdvisoryFindingRelation {
+	dst := r
+	dst.FindingIDs = CloneStringSlice(r.FindingIDs)
+	dst.Models = CloneStringSlice(r.Models)
+	return dst
+}
+
+// CloneAdvisoryFindingRelations returns a deep copy of in, preserving nil vs non-nil empty slices.
+func CloneAdvisoryFindingRelations(in []AdvisoryFindingRelation) []AdvisoryFindingRelation {
+	if in == nil {
+		return nil
+	}
+	dst := make([]AdvisoryFindingRelation, len(in))
+	for i, r := range in {
+		dst[i] = CloneAdvisoryFindingRelation(r)
+	}
 	return dst
 }
 
@@ -130,6 +153,8 @@ func CloneDiscussionMessage(src DiscussionMessage) DiscussionMessage {
 	dst := src
 	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
 	dst.ProposalIDs = CloneStringSlice(src.ProposalIDs)
+	dst.NoveltyKeys = CloneStringSlice(src.NoveltyKeys)
+	dst.ResolvedConflictIDs = CloneStringSlice(src.ResolvedConflictIDs)
 	return dst
 }
 
@@ -151,6 +176,9 @@ func CloneDiscussionThread(src DiscussionThread) DiscussionThread {
 	dst := src
 	dst.FindingIDs = CloneStringSlice(src.FindingIDs)
 	dst.Participants = CloneStringSlice(src.Participants)
+	dst.SeenNoveltyKeys = CloneStringSlice(src.SeenNoveltyKeys)
+	dst.OpenConflictIDs = CloneStringSlice(src.OpenConflictIDs)
+	dst.ReferencedDecisionIDs = CloneStringSlice(src.ReferencedDecisionIDs)
 	if src.Messages != nil {
 		dst.Messages = make([]DiscussionMessage, len(src.Messages))
 		for i, msg := range src.Messages {

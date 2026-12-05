@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -14,9 +16,12 @@ import (
 	"crossverify/internal/collab"
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/intel"
+	"crossverify/internal/pathutil"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/roles"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
@@ -43,6 +48,7 @@ type discussionCoordinator struct {
 	cfg               *config.Config
 	store             *session.Store
 	collab            *session.CollabStore
+	intel             *intelCoordinator
 	engines           *engine.Registry
 	prompts           *prompts.Builder
 	locks             *session.KeyedMutex
@@ -51,6 +57,12 @@ type discussionCoordinator struct {
 	mu            sync.Mutex
 	activeCancels map[string]activeCollabExec
 	inFlight      map[string]*discussInFlight
+}
+
+func (dc *discussionCoordinator) setIntelCoordinator(ic *intelCoordinator) {
+	if dc != nil {
+		dc.intel = ic
+	}
 }
 
 func newDiscussionCoordinator(
@@ -249,23 +261,325 @@ func extractSessionRoundOutputs(sess *persistence.Session) (round int, perModel 
 }
 
 func ensureCollabInitializedAndIngested(st *persistence.CollabState, sess *persistence.Session, now time.Time) bool {
-	if st == nil || sess == nil {
-		return false
+	return ensureCollabInitializedWithSession(st, sess, now)
+}
+
+func collectSafeWorkspacePathsForThreadScope(sb *sandbox.Sandbox, rawPaths []string) map[string]struct{} {
+	if sb == nil || len(rawPaths) == 0 {
+		return nil
 	}
-	changed := false
-	round, perModel, synth, hasFindings, openCount := extractSessionRoundOutputs(sess)
-	if st.CollaborationState == "" {
-		st.CollaborationState = collab.DeriveInitialState(sess.Status, sess.LatestVerdict, openCount)
-		changed = true
+	out := make(map[string]struct{}, len(rawPaths))
+	for _, raw := range rawPaths {
+		cand := intel.ParseCitationPath(raw)
+		if cand == "" {
+			continue
+		}
+		_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+		if err != nil {
+			continue
+		}
+		relNorm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(relSlash), "\\", "/")), "./")
+		if relNorm == "" || relNorm == "." || sb.IsSensitivePath(relNorm) {
+			continue
+		}
+		out[relNorm] = struct{}{}
 	}
-	if len(st.Enrichments) == 0 && hasFindings && len(perModel) > 0 {
-		enr, _ := collab.IngestRoundFindings(round, sess.ReviewerOrder, perModel, synth, st.Enrichments, now)
-		if len(enr) > 0 {
-			st.Enrichments = enr
-			changed = true
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// lookupCrossSessionDecisionRefsArtifactFree resolves verified cross-session decision IDs
+// (<audit_id>:<decision_id>) referencing the thread's safe workspace file scope strictly
+// before acquiring collab.lock and without creating any lock files or directories.
+func (dc *discussionCoordinator) lookupCrossSessionDecisionRefsArtifactFree(
+	sess *persistence.Session,
+	req transport.DiscussRequest,
+) []string {
+	if dc == nil || dc.intel == nil || sess == nil {
+		return nil
+	}
+	ws := session.ResolveSessionWorkspace(sess)
+	if strings.TrimSpace(ws) == "" {
+		return nil
+	}
+	sessionsDir := dc.intel.effectiveSessionsDir()
+	if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessionsDir); err != nil {
+		return nil
+	}
+	pol, err := config.ResolveWorkspacePolicyStrict(dc.cfg, ws)
+	if err != nil || pol == nil {
+		return nil
+	}
+	sb, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
+	if err != nil || sb == nil {
+		return nil
+	}
+
+	var enrichments map[string]types.FindingEnrichment
+	if dc.collab != nil {
+		if cs, lerr := dc.collab.LoadArtifactFree(sess.AuditID); lerr == nil && cs != nil {
+			enrichments = cs.Enrichments
 		}
 	}
-	return changed
+	if !hasReviewerEnrichments(enrichments) {
+		tmp := &persistence.CollabState{
+			AuditID:     sess.AuditID,
+			Enrichments: enrichments,
+		}
+		ensureCollabInitializedWithSession(tmp, sess, time.Now().UTC())
+		enrichments = tmp.Enrichments
+	}
+
+	var candidatePaths []string
+	if len(req.FindingIDs) > 0 && len(enrichments) > 0 {
+		if resolved, rerr := resolveAndValidateFindingIDs(req.FindingIDs, enrichments); rerr == nil {
+			for _, fid := range resolved {
+				if enr, ok := enrichments[fid]; ok {
+					candidatePaths = append(candidatePaths, enr.AffectedFiles...)
+					if loc := strings.TrimSpace(enr.Lineage.ClaimLocation); loc != "" {
+						candidatePaths = append(candidatePaths, loc)
+					}
+				}
+			}
+		}
+	}
+	if req.Proposal != nil {
+		candidatePaths = append(candidatePaths, req.Proposal.AffectedFiles...)
+	}
+
+	threadScopeSet := collectSafeWorkspacePathsForThreadScope(sb, candidatePaths)
+	if len(threadScopeSet) == 0 {
+		return nil
+	}
+
+	refs, _ := dc.intel.loadCrossSessionRefsArtifactFree(sb, pol.CanonicalWorkspace)
+	if len(refs) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	var out []string
+	for _, ref := range refs {
+		if ref.Kind != "decision" || ref.SourceAuditID == sess.AuditID {
+			continue
+		}
+		matched := false
+		for _, sp := range ref.SafePaths {
+			if _, ok := threadScopeSet[sp]; ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		id := strings.TrimSpace(ref.SourceAuditID) + ":" + strings.TrimSpace(ref.CanonicalID)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func collectThreadInitialOpenConflictIDs(findingIDs []string, enrichments map[string]types.FindingEnrichment) []string {
+	if len(findingIDs) == 0 || len(enrichments) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, fid := range findingIDs {
+		enr, ok := enrichments[fid]
+		if !ok {
+			continue
+		}
+		for _, rawCID := range enr.ConflictWithFindingIDs {
+			cid := strings.TrimSpace(rawCID)
+			if cid == "" {
+				continue
+			}
+			if _, dup := seen[cid]; dup {
+				continue
+			}
+			seen[cid] = struct{}{}
+			out = append(out, cid)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mergeSortedUniqueStrings(existing, additions []string) []string {
+	if len(existing) == 0 && len(additions) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(existing)+len(additions))
+	out := make([]string, 0, len(existing)+len(additions))
+	for _, src := range [][]string{existing, additions} {
+		for _, item := range src {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" {
+				continue
+			}
+			if _, dup := seen[trimmed]; dup {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedSetKeys(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isReviewerConflictResolutionTurn(turn *collab.DebateTurnOutput, outcome engine.RoundOutcome) bool {
+	if turn == nil {
+		return false
+	}
+	switch turn.Stance {
+	case types.StanceWithdraw, types.StanceRevise:
+		return true
+	case types.StanceVerify:
+		return turn.ConclusionChanged && (len(outcome.InspectedEvidence) > 0 || len(outcome.ExecutedCmds) > 0)
+	default:
+		return false
+	}
+}
+
+func detectResolvedConflictsForReviewer(
+	openConflicts map[string]struct{},
+	th types.DiscussionThread,
+	enrichments map[string]types.FindingEnrichment,
+	alias string,
+	turn *collab.DebateTurnOutput,
+	outcome engine.RoundOutcome,
+) []string {
+	if len(openConflicts) == 0 || !isReviewerConflictResolutionTurn(turn, outcome) {
+		return nil
+	}
+	var resolved []string
+	for cid := range openConflicts {
+		if enr, ok := enrichments[cid]; ok && strings.TrimSpace(enr.Lineage.ReviewerAlias) == alias {
+			resolved = append(resolved, cid)
+			continue
+		}
+		for _, fid := range th.FindingIDs {
+			fEnr, ok := enrichments[fid]
+			if !ok || strings.TrimSpace(fEnr.Lineage.ReviewerAlias) != alias {
+				continue
+			}
+			if slices.Contains(fEnr.ConflictWithFindingIDs, cid) {
+				resolved = append(resolved, cid)
+				break
+			}
+		}
+	}
+	if len(resolved) == 0 {
+		return nil
+	}
+	sort.Strings(resolved)
+	return resolved
+}
+
+func isConflictResolvedByRejection(cid string, threadFindingIDs []string, enrichments map[string]types.FindingEnrichment) bool {
+	if enr, ok := enrichments[cid]; ok && enr.ValidationState == types.ValidationRejected {
+		return true
+	}
+	var linkedFids []string
+	for _, fid := range threadFindingIDs {
+		if enr, ok := enrichments[fid]; ok && slices.Contains(enr.ConflictWithFindingIDs, cid) {
+			linkedFids = append(linkedFids, fid)
+		}
+	}
+	if len(linkedFids) == 0 {
+		return false
+	}
+	for _, fid := range linkedFids {
+		if enrichments[fid].ValidationState != types.ValidationRejected {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveVerifiedConflicts(
+	openConflictIDs []string,
+	threadFindingIDs []string,
+	enrichments map[string]types.FindingEnrichment,
+) (resolved, remaining []string) {
+	if len(openConflictIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(openConflictIDs))
+	for _, rawCID := range openConflictIDs {
+		cid := strings.TrimSpace(rawCID)
+		if cid == "" {
+			continue
+		}
+		if _, dup := seen[cid]; dup {
+			continue
+		}
+		seen[cid] = struct{}{}
+		if isConflictResolvedByRejection(cid, threadFindingIDs, enrichments) {
+			resolved = append(resolved, cid)
+		} else {
+			remaining = append(remaining, cid)
+		}
+	}
+	sort.Strings(resolved)
+	sort.Strings(remaining)
+	return resolved, remaining
+}
+
+func hasOnlyRev1ApproachlessProposals(proposals []types.TechnicalProposal) bool {
+	if len(proposals) == 0 {
+		return false
+	}
+	for _, p := range proposals {
+		if p.Revision > 1 || strings.TrimSpace(p.Approach) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func recordDiscussReceipt(st *persistence.CollabState, opKey, idempFP, threadID string, round int, status string, now time.Time) {
+	if st == nil || opKey == "" {
+		return
+	}
+	if st.AppliedOpIDs == nil {
+		st.AppliedOpIDs = map[string]types.OpReceipt{}
+	}
+	st.AppliedOpIDs[opKey] = types.OpReceipt{
+		Key:                opKey,
+		RequestFingerprint: idempFP,
+		ResourceID:         threadID,
+		Round:              round,
+		Status:             status,
+		RecordedAt:         now,
+	}
 }
 
 func resolveAndValidateFindingIDs(rawIDs []string, enrichments map[string]types.FindingEnrichment) ([]string, error) {
@@ -690,6 +1004,8 @@ func (dc *discussionCoordinator) handleStart(
 	onProgress engine.ProgressCallback,
 ) (*transport.DiscussResponse, error) {
 	hasImmediateMsg := strings.TrimSpace(req.Message) != ""
+	// Strictly inspect cross-session decisions artifact-free BEFORE acquiring collab.lock.
+	refDecisionIDs := dc.lookupCrossSessionDecisionRefsArtifactFree(sess, req)
 	var (
 		createdThreadID string
 		replayed        bool
@@ -758,18 +1074,21 @@ func (dc *discussionCoordinator) handleStart(
 			return err
 		}
 
+		openConflictIDs := collectThreadInitialOpenConflictIDs(resolvedFindings, st.Enrichments)
 		threadID := collab.NewThreadID()
 		thread := types.DiscussionThread{
-			ID:           threadID,
-			AuditID:      sess.AuditID,
-			Topic:        topic,
-			FindingIDs:   resolvedFindings,
-			Participants: participants,
-			Status:       types.ThreadOpen,
-			CurrentRound: 1,
-			MaxRounds:    collab.DefaultMaxDiscussionRounds,
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:                    threadID,
+			AuditID:               sess.AuditID,
+			Topic:                 topic,
+			FindingIDs:            resolvedFindings,
+			Participants:          participants,
+			Status:                types.ThreadOpen,
+			CurrentRound:          1,
+			MaxRounds:             collab.DefaultMaxDiscussionRounds,
+			OpenConflictIDs:       openConflictIDs,
+			ReferencedDecisionIDs: slices.Clone(refDecisionIDs),
+			CreatedAt:             now,
+			UpdatedAt:             now,
 		}
 
 		if len(resolvedFindings) > 0 {
@@ -830,6 +1149,7 @@ func (dc *discussionCoordinator) handleStart(
 				primaryStance = types.StancePropose
 			}
 			var propIDs []string
+			var msgNoveltyKeys []string
 			msgContent := strings.TrimSpace(req.Message)
 			if req.Proposal != nil {
 				prop, perr := appendProposalToState(st, threadID, "primary", "primary", req.Proposal, nil, now)
@@ -837,6 +1157,10 @@ func (dc *discussionCoordinator) handleStart(
 					return perr
 				}
 				propIDs = []string{prop.ID}
+				msgNoveltyKeys = collab.ComputeDebateRoundNoveltyKeys(nil, []types.TechnicalProposal{prop}, nil)
+				if len(msgNoveltyKeys) > 0 {
+					thread.SeenNoveltyKeys = mergeSortedUniqueStrings(thread.SeenNoveltyKeys, msgNoveltyKeys)
+				}
 				if msgContent == "" {
 					msgContent = prop.Title + ": " + prop.Summary
 				}
@@ -851,6 +1175,7 @@ func (dc *discussionCoordinator) handleStart(
 				Stance:      primaryStance,
 				Content:     msgContent,
 				ProposalIDs: propIDs,
+				NoveltyKeys: msgNoveltyKeys,
 				CreatedAt:   now,
 			})
 		}
@@ -995,6 +1320,7 @@ func (dc *discussionCoordinator) handleRespondOrRebut(
 		}
 
 		var propIDs []string
+		var msgNoveltyKeys []string
 		addedProposals := 0
 		msgContent := strings.TrimSpace(req.Message)
 		if req.Proposal != nil {
@@ -1004,6 +1330,11 @@ func (dc *discussionCoordinator) handleRespondOrRebut(
 			}
 			propIDs = []string{prop.ID}
 			addedProposals = 1
+			msgNoveltyKeys = collab.ComputeDebateRoundNoveltyKeys(nil, []types.TechnicalProposal{prop}, nil)
+			if len(msgNoveltyKeys) > 0 {
+				th.SeenNoveltyKeys = mergeSortedUniqueStrings(th.SeenNoveltyKeys, msgNoveltyKeys)
+				th.ZeroNoveltyRounds = 0
+			}
 			if msgContent == "" {
 				msgContent = prop.Title + ": " + prop.Summary
 			}
@@ -1019,6 +1350,7 @@ func (dc *discussionCoordinator) handleRespondOrRebut(
 			Stance:      stance,
 			Content:     msgContent,
 			ProposalIDs: propIDs,
+			NoveltyKeys: msgNoveltyKeys,
 			CreatedAt:   now,
 		})
 		th.Participants = appendUniqueOrderedString(th.Participants, targetReviewers...)
@@ -1642,6 +1974,16 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 			}
 		}
 
+		openConflictSet := make(map[string]struct{}, len(th.OpenConflictIDs))
+		for _, rawCID := range th.OpenConflictIDs {
+			if cid := strings.TrimSpace(rawCID); cid != "" {
+				openConflictSet[cid] = struct{}{}
+			}
+		}
+		roundResolvedConflictSet := make(map[string]struct{})
+		var roundFreshEvidence []types.EvidenceReference
+		var roundProposals []types.TechnicalProposal
+
 		addedEvidenceCount := 0
 		addedProposalCount := 0
 		anyConclusionChanged := false
@@ -1650,6 +1992,8 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 		for _, r := range succeeded {
 			var msgEvIDs []string
 			var msgPropIDs []string
+			var msgFreshEvidence []types.EvidenceReference
+			var msgProposals []types.TechnicalProposal
 
 			for _, cmd := range r.outcome.ExecutedCmds {
 				outDigest := types.SHA256Hex([]byte(cmd.Output))
@@ -1674,6 +2018,8 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 				}
 				st.Evidence = append(st.Evidence, ev)
 				msgEvIDs = append(msgEvIDs, ev.ID)
+				msgFreshEvidence = append(msgFreshEvidence, ev)
+				roundFreshEvidence = append(roundFreshEvidence, ev)
 				addedEvidenceCount++
 			}
 
@@ -1711,6 +2057,8 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 					}
 					st.Evidence = append(st.Evidence, ev)
 					msgEvIDs = append(msgEvIDs, ev.ID)
+					msgFreshEvidence = append(msgFreshEvidence, ev)
+					roundFreshEvidence = append(roundFreshEvidence, ev)
 					if isNovelPath {
 						addedEvidenceCount++
 					}
@@ -1731,6 +2079,8 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 					return perr
 				}
 				msgPropIDs = append(msgPropIDs, prop.ID)
+				msgProposals = append(msgProposals, prop)
+				roundProposals = append(roundProposals, prop)
 				addedProposalCount++
 			}
 
@@ -1741,27 +2091,51 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 				convergedCount++
 			}
 
+			msgResolvedConflicts := detectResolvedConflictsForReviewer(openConflictSet, *th, st.Enrichments, r.alias, r.turn, r.outcome)
+			for _, cid := range msgResolvedConflicts {
+				delete(openConflictSet, cid)
+				roundResolvedConflictSet[cid] = struct{}{}
+			}
+			msgNoveltyKeys := collab.ComputeDebateRoundNoveltyKeys(msgFreshEvidence, msgProposals, msgResolvedConflicts)
+
 			th.Messages = append(th.Messages, types.DiscussionMessage{
-				ID:                collab.NewMessageID(),
-				ThreadID:          th.ID,
-				Sequence:          len(th.Messages) + 1,
-				Round:             nextRound,
-				Author:            r.alias,
-				AuthorType:        "reviewer",
-				RoleID:            r.roleID,
-				Stance:            r.turn.Stance,
-				Content:           r.turn.Content,
-				EvidenceRefs:      msgEvIDs,
-				ProposalIDs:       msgPropIDs,
-				ConclusionChanged: r.turn.ConclusionChanged,
-				CreatedAt:         now,
+				ID:                  collab.NewMessageID(),
+				ThreadID:            th.ID,
+				Sequence:            len(th.Messages) + 1,
+				Round:               nextRound,
+				Author:              r.alias,
+				AuthorType:          "reviewer",
+				RoleID:              r.roleID,
+				Stance:              r.turn.Stance,
+				Content:             r.turn.Content,
+				EvidenceRefs:        msgEvIDs,
+				ProposalIDs:         msgPropIDs,
+				ConclusionChanged:   r.turn.ConclusionChanged,
+				NoveltyKeys:         msgNoveltyKeys,
+				ResolvedConflictIDs: msgResolvedConflicts,
+				CreatedAt:           now,
 			})
 		}
 
-		allConverged := convergedCount == len(succeeded)
+		for cid := range openConflictSet {
+			if isConflictResolvedByRejection(cid, th.FindingIDs, st.Enrichments) {
+				delete(openConflictSet, cid)
+				roundResolvedConflictSet[cid] = struct{}{}
+			}
+		}
+		remainingOpenConflictIDs := sortedSetKeys(openConflictSet)
+		roundResolvedConflictIDs := sortedSetKeys(roundResolvedConflictSet)
+		roundKeys := collab.ComputeDebateRoundNoveltyKeys(roundFreshEvidence, roundProposals, roundResolvedConflictIDs)
+
+		allConverged := convergedCount == len(succeeded) && len(remainingOpenConflictIDs) == 0
 		if allConverged {
 			th.Status = types.ThreadConverged
 			th.StagnantTurns = 0
+			th.ZeroNoveltyRounds = 0
+			th.OpenConflictIDs = nil
+			if len(roundKeys) > 0 {
+				th.SeenNoveltyKeys = mergeSortedUniqueStrings(th.SeenNoveltyKeys, roundKeys)
+			}
 			sum := collab.BuildThreadSummary(*th, st.Proposals, st.Evidence, now)
 			th.Summary = &sum
 			if err := collab.ValidateTransition(st.CollaborationState, types.CollabDecisionPending); err != nil {
@@ -1769,20 +2143,9 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 			}
 			st.CollaborationState = types.CollabDecisionPending
 			st.PendingDecisionThreadIDs = appendUniqueOrderedString(st.PendingDecisionThreadIDs, th.ID)
-			if opKey != "" {
-				if st.AppliedOpIDs == nil {
-					st.AppliedOpIDs = map[string]types.OpReceipt{}
-				}
-				st.AppliedOpIDs[opKey] = types.OpReceipt{
-					Key:                opKey,
-					RequestFingerprint: idempFP,
-					ResourceID:         th.ID,
-					Round:              th.CurrentRound,
-					Status:             "applied",
-					RecordedAt:         now,
-				}
-			}
+			recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
 		} else {
+			th.OpenConflictIDs = remainingOpenConflictIDs
 			stalled := collab.UpdateStalemateCounter(th, addedEvidenceCount, addedProposalCount, anyConclusionChanged)
 			if stalled {
 				th.Status = types.ThreadStalled
@@ -1792,18 +2155,43 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 				maxR = collab.DefaultMaxDiscussionRounds
 			}
 			needVerifier = stalled || th.CurrentRound >= maxR
-			if !needVerifier && opKey != "" {
-				if st.AppliedOpIDs == nil {
-					st.AppliedOpIDs = map[string]types.OpReceipt{}
+
+			noveltyStopped := false
+			legacyNoNoveltyContinue := len(roundKeys) == 0 &&
+				len(remainingOpenConflictIDs) == 0 &&
+				len(th.SeenNoveltyKeys) == 0 &&
+				hasOnlyRev1ApproachlessProposals(roundProposals)
+
+			if th.Status == types.ThreadOpen && !needVerifier && !legacyNoNoveltyContinue {
+				_, stopped, stopStatus, _ := collab.EvaluateDebateNoveltyStop(th, roundKeys, remainingOpenConflictIDs)
+				if stopped {
+					noveltyStopped = true
+					sum := collab.BuildThreadSummary(*th, st.Proposals, st.Evidence, now)
+					th.Summary = &sum
+					switch stopStatus {
+					case types.ThreadConverged:
+						if err := collab.ValidateTransition(st.CollaborationState, types.CollabDecisionPending); err != nil {
+							return err
+						}
+						st.CollaborationState = types.CollabDecisionPending
+						st.PendingDecisionThreadIDs = appendUniqueOrderedString(st.PendingDecisionThreadIDs, th.ID)
+					case types.ThreadStalled:
+						if err := collab.ValidateTransition(st.CollaborationState, types.CollabUnresolved); err != nil {
+							return err
+						}
+						st.CollaborationState = types.CollabUnresolved
+						st.UnresolvedReason = th.UnresolvedReason
+						st.PendingDecisionThreadIDs = removeString(st.PendingDecisionThreadIDs, th.ID)
+					}
+					recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
 				}
-				st.AppliedOpIDs[opKey] = types.OpReceipt{
-					Key:                opKey,
-					RequestFingerprint: idempFP,
-					ResourceID:         th.ID,
-					Round:              th.CurrentRound,
-					Status:             "applied",
-					RecordedAt:         now,
-				}
+			} else if len(roundKeys) > 0 {
+				th.SeenNoveltyKeys = mergeSortedUniqueStrings(th.SeenNoveltyKeys, roundKeys)
+				th.ZeroNoveltyRounds = 0
+			}
+
+			if !noveltyStopped && !needVerifier {
+				recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
 			}
 		}
 		th.UpdatedAt = now
@@ -1916,6 +2304,11 @@ func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
 			st.Enrichments[cid] = updatedEnr
 		}
 		st.Evidence = append(st.Evidence, verifyRes.NewEvidence...)
+		var latestSynth *types.SynthesizedReport
+		if sess != nil {
+			latestSynth = sess.LatestReport
+		}
+		collab.RefreshFindingEpistemicTiers(st.Enrichments, st.Evidence, latestSynth)
 
 		if st.ActiveAttempt != nil {
 			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
@@ -1930,6 +2323,9 @@ func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
 		for _, ev := range verifyRes.NewEvidence {
 			newEvIDs = append(newEvIDs, ev.ID)
 		}
+		verifierResolvedConflicts, remainingOpenConflicts := resolveVerifiedConflicts(curTh.OpenConflictIDs, curTh.FindingIDs, st.Enrichments)
+		verifierRoundKeys := collab.ComputeDebateRoundNoveltyKeys(verifyRes.NewEvidence, nil, verifierResolvedConflicts)
+		curTh.OpenConflictIDs = remainingOpenConflicts
 
 		nextState, unresolvedReason := collab.EvaluateStalledOutcome(curTh.FindingIDs, st.Enrichments, st.Evidence)
 		if nextState == types.CollabDecisionPending {
@@ -1940,17 +2336,30 @@ func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
 			st.UnresolvedReason = ""
 			st.PendingDecisionThreadIDs = appendUniqueOrderedString(st.PendingDecisionThreadIDs, curTh.ID)
 			curTh.Messages = append(curTh.Messages, types.DiscussionMessage{
-				ID:           collab.NewMessageID(),
-				ThreadID:     curTh.ID,
-				Sequence:     len(curTh.Messages) + 1,
-				Round:        curTh.CurrentRound,
-				Author:       "internal-verifier",
-				AuthorType:   "verifier",
-				Stance:       types.StanceVerify,
-				Content:      fmt.Sprintf("Server-side verification completed with %d verified evidence record(s); ready for decision.", len(verifyRes.NewEvidence)),
-				EvidenceRefs: newEvIDs,
-				CreatedAt:    commitNow,
+				ID:                  collab.NewMessageID(),
+				ThreadID:            curTh.ID,
+				Sequence:            len(curTh.Messages) + 1,
+				Round:               curTh.CurrentRound,
+				Author:              "internal-verifier",
+				AuthorType:          "verifier",
+				Stance:              types.StanceVerify,
+				Content:             fmt.Sprintf("Server-side verification completed with %d verified evidence record(s); ready for decision.", len(verifyRes.NewEvidence)),
+				EvidenceRefs:        newEvIDs,
+				NoveltyKeys:         verifierRoundKeys,
+				ResolvedConflictIDs: verifierResolvedConflicts,
+				CreatedAt:           commitNow,
 			})
+			if curTh.Status == types.ThreadOpen {
+				_, stopped, stopStatus, _ := collab.EvaluateDebateNoveltyStop(curTh, verifierRoundKeys, remainingOpenConflicts)
+				if stopped && stopStatus == types.ThreadStalled {
+					if err := collab.ValidateTransition(st.CollaborationState, types.CollabUnresolved); err != nil {
+						return err
+					}
+					st.CollaborationState = types.CollabUnresolved
+					st.UnresolvedReason = curTh.UnresolvedReason
+					st.PendingDecisionThreadIDs = removeString(st.PendingDecisionThreadIDs, curTh.ID)
+				}
+			}
 		} else {
 			if err := collab.ValidateTransition(st.CollaborationState, types.CollabDiscussionActive); err != nil {
 				return err
@@ -1964,16 +2373,18 @@ func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
 			curTh.Status = types.ThreadUnresolved
 			curTh.UnresolvedReason = unresolvedReason
 			curTh.Messages = append(curTh.Messages, types.DiscussionMessage{
-				ID:           collab.NewMessageID(),
-				ThreadID:     curTh.ID,
-				Sequence:     len(curTh.Messages) + 1,
-				Round:        curTh.CurrentRound,
-				Author:       "internal-verifier",
-				AuthorType:   "verifier",
-				Stance:       types.StanceVerify,
-				Content:      fmt.Sprintf("Server-side verification could not qualify all findings (%s).", unresolvedReason),
-				EvidenceRefs: newEvIDs,
-				CreatedAt:    commitNow,
+				ID:                  collab.NewMessageID(),
+				ThreadID:            curTh.ID,
+				Sequence:            len(curTh.Messages) + 1,
+				Round:               curTh.CurrentRound,
+				Author:              "internal-verifier",
+				AuthorType:          "verifier",
+				Stance:              types.StanceVerify,
+				Content:             fmt.Sprintf("Server-side verification could not qualify all findings (%s).", unresolvedReason),
+				EvidenceRefs:        newEvIDs,
+				NoveltyKeys:         verifierRoundKeys,
+				ResolvedConflictIDs: verifierResolvedConflicts,
+				CreatedAt:           commitNow,
 			})
 		}
 
@@ -1981,19 +2392,7 @@ func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
 		curTh.Summary = &sum
 		curTh.UpdatedAt = commitNow
 
-		if opKey != "" {
-			if st.AppliedOpIDs == nil {
-				st.AppliedOpIDs = map[string]types.OpReceipt{}
-			}
-			st.AppliedOpIDs[opKey] = types.OpReceipt{
-				Key:                opKey,
-				RequestFingerprint: idempFP,
-				ResourceID:         curTh.ID,
-				Round:              curTh.CurrentRound,
-				Status:             "applied",
-				RecordedAt:         commitNow,
-			}
-		}
+		recordDiscussReceipt(st, opKey, idempFP, curTh.ID, curTh.CurrentRound, "applied", commitNow)
 		return nil
 	})
 	released = true

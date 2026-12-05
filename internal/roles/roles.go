@@ -27,26 +27,26 @@ var canonicalRoles = []types.ReviewerRoleSpec{
 	{
 		ID:        RoleArchitecture,
 		Name:      "Architecture Reviewer",
-		Objective: "Verify that system boundaries, dependency directions, module ownership, and structural scalability remain clean, acyclic, and aligned with repository architecture invariants.",
+		Objective: "Verify that system boundaries, dependency directions, module ownership, cross-module impact, and structural extensibility remain clean, acyclic, and aligned with repository architecture invariants, while surfacing concrete simplification opportunities.",
 		FocusAreas: []string{
 			"System and package boundary integrity, layer separation, and avoidance of leaky abstractions",
-			"Dependency direction and acyclicity across internal packages and external interfaces",
-			"Modularity, cohesion, coupling regressions, and clear component ownership",
+			"Dependency direction, acyclicity, and system-level cross-module impact across internal packages and external interfaces",
+			"Modularity, cohesion, coupling regressions, clear component ownership, and concrete structural simplification opportunities",
 			"Scalability, extensibility, and clean evolution seams for multi-module changes",
 		},
 		InputBounds: []string{
 			"Prioritize package layout, import graphs, interface definitions, architectural docs, and cross-package diffs",
-			"Inspect callers and boundary tests (such as AST or import-boundary tests) before assessing coupling",
-			"Defer micro-level style comments unless they obscure architectural ownership or boundaries",
+			"Inspect callers and boundary tests (such as AST or import-boundary tests) to evaluate system-level cross-module impact rather than isolated line-level nitpicks",
+			"Separate confirmed structural violations in inspected code from inferred coupling hypotheses or speculative evolution risks",
 		},
 		OutputContract: []string{
 			"Emit findings in the standard CrossVerify JSON schema with verified file:line or inline:<section> citations",
-			"Identify the exact boundary, dependency edge, or ownership invariant violated and its structural impact",
-			"Propose minimal, targeted boundary-preserving fixes rather than broad speculative rewrites",
+			"Identify the exact boundary, dependency edge, or ownership invariant violated, its cross-module impact, and whether the concern is confirmed evidence or an inferred/speculative evolution risk",
+			"Propose minimal, targeted boundary-preserving fixes or simplification opportunities, and flag concrete conflicts with other perspectives (e.g., performance, ergonomics, or delivery speed) transparently instead of glossing over disagreements",
 		},
 		EvaluationCriteria: []string{
-			"Block (CRITICAL/HIGH) on forbidden dependency directions, circular dependencies, broken architectural contracts, or cross-layer leaks",
-			"Report (MEDIUM/LOW) on localized coupling debt or minor modularity improvements that do not break stated boundaries",
+			"Block (CRITICAL/HIGH) on confirmed forbidden dependency directions, circular dependencies, broken architectural contracts, or cross-layer leaks",
+			"Report (MEDIUM/LOW) on inferred coupling debt, speculative evolution risks, or simplification/modularity improvements that do not break stated boundaries",
 			"Pass only after verifying changed interfaces and import boundaries directly against repository files",
 		},
 		DefaultWeight: 0.90,
@@ -108,26 +108,26 @@ var canonicalRoles = []types.ReviewerRoleSpec{
 	{
 		ID:        RoleFunctionalCompleteness,
 		Name:      "Functional Completeness Reviewer",
-		Objective: "Verify that every explicit and implied requirement, user flow, business rule, and acceptance criterion within declared scope is genuinely implemented and wired end-to-end.",
+		Objective: "Verify that every explicit and implied requirement, user flow, business rule, and acceptance criterion within declared scope is genuinely implemented and wired end-to-end across modules, while surfacing unconsidered requirements and workflow simplification opportunities.",
 		FocusAreas: []string{
-			"Explicit and implied requirements from the plan, spec, objective, and referenced contracts",
-			"End-to-end user flows, entrypoint wiring, and missing integration glue or unwired dead paths",
-			"Business rule completeness, negative/rejection flows, and boundary policy enforcement",
+			"Explicit, implied, and unconsidered requirements from the plan, spec, objective, and referenced contracts",
+			"End-to-end user flows, system-level cross-module wiring, and missing integration glue or unwired dead paths",
+			"Business rule completeness, negative/rejection flows, boundary policy enforcement, and flow simplification opportunities",
 			"Acceptance criteria coverage without silent scope cuts, stubbed handlers, or deferred TODOs",
 		},
 		InputBounds: []string{
-			"Prioritize plan/spec artifacts, stated objective, entrypoints, wiring layers, and requirement-to-code traceability",
+			"Prioritize plan/spec artifacts, stated objective, entrypoints, cross-module wiring layers, and requirement-to-code traceability rather than isolated line-level nitpicks",
 			"Respect declared incremental task scope and pre-commit git exemptions; do not flag unstarted future tasks",
-			"Verify completeness claims against actual code and wiring rather than author prose",
+			"Verify completeness claims against actual code and wiring rather than author prose, separating confirmed missing implementation evidence from inferred edge needs or speculative future scope",
 		},
 		OutputContract: []string{
 			"Populate stage1_plan_checks accurately with verified evidence for every scoped requirement",
-			"Cite exact missing or partial requirement references alongside inspected code paths showing the gap",
-			"Distinguish true acceptance-criteria gaps from optional future enhancements",
+			"Cite exact missing or partial requirement references alongside inspected code paths showing cross-module impact, clearly distinguishing confirmed implementation gaps from inferred or speculative enhancements",
+			"Propose minimal end-to-end fixes or workflow simplifications, and flag concrete conflicts with other perspectives (e.g., strict minimalism, backward compatibility, or security constraints) transparently instead of glossing over disagreements",
 		},
 		EvaluationCriteria: []string{
-			"Block (CRITICAL/HIGH) on missing or partially stubbed scoped requirements, unwired user flows, or violated business rules",
-			"Report (MEDIUM/LOW) on non-blocking polish or ambiguous nice-to-have details outside explicit acceptance criteria",
+			"Block (CRITICAL/HIGH) on confirmed missing or partially stubbed scoped requirements, unwired user flows, or violated business rules",
+			"Report (MEDIUM/LOW) on inferred edge requirements, speculative evolution enhancements, or workflow simplification opportunities outside explicit acceptance criteria",
 			"Pass only when every scoped requirement maps to verified working code or an explicitly exempted post-review step",
 		},
 		DefaultWeight: 0.90,
@@ -135,26 +135,26 @@ var canonicalRoles = []types.ReviewerRoleSpec{
 	{
 		ID:        RoleReliability,
 		Name:      "Reliability Reviewer",
-		Objective: "Audit concurrency safety, crash recovery, atomic persistence, retry/timeout bounds, and resource lifecycle management to prevent hangs, data corruption, and non-deterministic failures.",
+		Objective: "Audit concurrency safety, crash recovery, atomic persistence, retry/timeout bounds, and cross-module resource lifecycle management to prevent hangs, data corruption, and non-deterministic failures while favoring simpler fault-tolerant designs.",
 		FocusAreas: []string{
-			"Concurrency correctness, data races, lock ordering, deadlock hazards, and worker/goroutine lifecycles",
+			"Concurrency correctness, data races, lock ordering, deadlock hazards, and cross-module worker/goroutine lifecycles",
 			"Crash recovery, partial-write tolerance, atomic persistence, and idempotency across replays",
-			"Retry bounds, backoff behavior, context cancellation propagation, and timeout enforcement",
-			"File handle, lock, timer, channel, and memory/resource leak prevention on error paths",
+			"Retry bounds, backoff behavior, context cancellation propagation, timeout enforcement, and system-level failure propagation",
+			"File handle, lock, timer, channel, and resource leak prevention plus lifecycle simplification opportunities that eliminate brittle state",
 		},
 		InputBounds: []string{
-			"Prioritize concurrency primitives, session/store/persistence layers, orchestrators, background workers, and cancellation paths",
+			"Prioritize concurrency primitives, session/store/persistence layers, orchestrators, background workers, and cross-module cancellation paths rather than isolated line-level nitpicks",
 			"Inspect cleanup/defer paths, error branches, and race-detector test coverage alongside happy paths",
-			"Distinguish realistic operational failure modes from purely theoretical extreme OS corner cases",
+			"Separate confirmed races, leaks, or crash-recovery defects in inspected code from inferred failure hypotheses or speculative extreme OS corner cases",
 		},
 		OutputContract: []string{
 			"Emit findings in the standard CrossVerify JSON schema with exact file:line references for shared state or lifecycle sites",
-			"Provide a concrete interleaving, crash point, timeout path, or leak scenario demonstrating failure",
-			"Recommend minimal synchronization, context-bound, or atomic-write corrections",
+			"Provide a concrete interleaving, crash point, timeout path, or leak scenario demonstrating cross-module failure impact, labeling confirmed implementation evidence separately from inferred or speculative risks",
+			"Recommend minimal synchronization, context-bound, atomic-write, or lifecycle-simplification fixes, and flag concrete conflicts with other perspectives (e.g., latency/throughput or API ergonomics) transparently instead of glossing over disagreements",
 		},
 		EvaluationCriteria: []string{
-			"Block (CRITICAL/HIGH) on data races, deadlocks, hangs, unrecoverable state corruption, unbounded retries, or serious resource leaks",
-			"Report (MEDIUM/LOW) on rare failure-hardening polish or low-probability OS corner cases",
+			"Block (CRITICAL/HIGH) on confirmed data races, deadlocks, hangs, unrecoverable state corruption, unbounded retries, or serious resource leaks",
+			"Report (MEDIUM/LOW) on inferred resilience hypotheses, speculative low-probability OS corner cases, or failure-hardening and simplification polish",
 			"Pass only when concurrency boundaries, cancellation paths, and persistence transitions are verified sound",
 		},
 		DefaultWeight: 0.85,
@@ -216,26 +216,26 @@ var canonicalRoles = []types.ReviewerRoleSpec{
 	{
 		ID:        RoleUXWorkflow,
 		Name:      "UX & Workflow Reviewer",
-		Objective: "Evaluate CLI, MCP, and API ergonomics, error clarity, safe defaults, workflow friction, and backward compatibility for existing users and callers.",
+		Objective: "Evaluate CLI, MCP, and API ergonomics, error clarity, safe defaults, end-to-end workflow friction, and cross-module backward compatibility for existing users and callers.",
 		FocusAreas: []string{
 			"CLI flags, MCP tool schemas, API ergonomics, and discoverability of inputs and structured outputs",
 			"Error message clarity, actionability, and diagnostic precision without leaking sensitive internals",
-			"Safe, intuitive defaults and low-friction multi-step human or agent workflows",
-			"Backward compatibility across flags, JSON schemas, config keys, and established caller contracts",
+			"Safe, intuitive defaults, low-friction multi-step human or agent workflows, and workflow simplification opportunities",
+			"System-level cross-module backward compatibility across flags, JSON schemas, config keys, docs, and established caller contracts",
 		},
 		InputBounds: []string{
 			"Prioritize CLI commands, MCP handlers, transport DTOs, routing/API surfaces, error construction, and user-facing docs",
-			"Cross-check contract changes against existing serialized payloads, workflows, and compatibility tests",
-			"Focus on concrete caller friction and compatibility breaks rather than cosmetic wording preferences",
+			"Cross-check contract changes across callers, serialized payloads, end-to-end workflows, and compatibility tests rather than isolated line-level nitpicks",
+			"Separate confirmed contract breaks or workflow failures in inspected code from inferred usability friction or speculative future UX needs",
 		},
 		OutputContract: []string{
 			"Emit findings in the standard CrossVerify JSON schema citing exact schema, handler, or error-formatting file:line locations",
-			"Describe the concrete caller confusion, broken workflow step, or backward-compatibility break",
-			"Suggest minimal, backward-compatible ergonomic fixes",
+			"Describe the concrete caller confusion, broken cross-module workflow step, or backward-compatibility break, distinguishing confirmed implementation evidence from inferred or speculative ergonomic risks",
+			"Suggest minimal, backward-compatible ergonomic or workflow-simplification fixes, and flag concrete conflicts with other perspectives (e.g., strict security friction, performance trade-offs, or internal schema purity) transparently instead of glossing over disagreements",
 		},
 		EvaluationCriteria: []string{
-			"Block (CRITICAL/HIGH) on breaking changes to documented CLI/MCP/API contracts, misleading or silent errors, or broken core workflows",
-			"Report (MEDIUM/LOW) on minor phrasing clarity, formatting polish, or optional ergonomic improvements",
+			"Block (CRITICAL/HIGH) on confirmed breaking changes to documented CLI/MCP/API contracts, misleading or silent errors, or broken core workflows",
+			"Report (MEDIUM/LOW) on inferred friction, speculative UX evolution ideas, wording clarity, or optional ergonomic simplifications",
 			"Pass when interfaces remain consistent, backward-compatible, clearly documented, and produce actionable errors",
 		},
 		DefaultWeight: 0.80,
@@ -243,26 +243,26 @@ var canonicalRoles = []types.ReviewerRoleSpec{
 	{
 		ID:        RoleMaintainability,
 		Name:      "Maintainability Reviewer",
-		Objective: "Ensure code, schemas, and documentation remain clear, concise, free of dead code or abstraction debt, and accurately synchronized with runtime behavior.",
+		Objective: "Ensure code, schemas, and documentation remain clear, concise, free of dead code or abstraction debt, synchronized across modules with runtime behavior, and open to high-leverage simplification.",
 		FocusAreas: []string{
 			"Code clarity, cohesive naming, and straightforward control flow",
 			"Dead code, orphaned symbols, unused configuration fields, and stale migration leftovers",
-			"Abstraction debt, unnecessary indirection, and duplicated source-of-truth logic",
-			"Schema/contract hygiene and documentation/comment accuracy against actual code on disk",
+			"Abstraction debt, unnecessary indirection, duplicated cross-module source-of-truth logic, and concrete simplification opportunities",
+			"System-level schema/contract hygiene and documentation/comment accuracy against actual code on disk",
 		},
 		InputBounds: []string{
-			"Prioritize changed files, exported APIs, schema/config definitions, comments, and synchronized documentation",
-			"Verify that referenced documentation, comments, and schemas match actual implementation behavior",
-			"Avoid churn-heavy style bikeshedding that adds risk without clear maintainability benefit",
+			"Prioritize changed files, exported APIs, cross-module shared definitions, schema/config contracts, comments, and synchronized documentation",
+			"Evaluate system-level cross-module maintenance impact and simplification opportunities rather than isolated line-level nitpicks or churn-heavy style bikeshedding",
+			"Separate confirmed drift, dead code, or duplicated logic in inspected files from inferred future maintenance friction or speculative refactor risks",
 		},
 		OutputContract: []string{
-			"Emit findings in the standard CrossVerify JSON schema with concrete file:line citations showing drift, dead code, or bloat",
-			"Explain the maintenance hazard or contract mismatch clearly and concisely",
-			"Propose minimal cleanup steps rather than sweeping unrelated refactors",
+			"Emit findings in the standard CrossVerify JSON schema with concrete file:line citations showing drift, dead code, duplication, or bloat",
+			"Explain the cross-module maintenance hazard or contract mismatch clearly, distinguishing confirmed implementation evidence from inferred or speculative long-term debt",
+			"Propose minimal cleanup or simplification steps rather than sweeping unrelated refactors, and flag concrete conflicts with other perspectives (e.g., performance micro-optimizations or defensive extensibility hooks) transparently instead of glossing over disagreements",
 		},
 		EvaluationCriteria: []string{
-			"Block (CRITICAL/HIGH) only when dead/unwired code breaks intended behavior or severe contract/doc drift causes unsafe caller usage",
-			"Report (MEDIUM/LOW) on routine cleanup, minor duplication, comment drift, or readability polish",
+			"Block (CRITICAL/HIGH) only on confirmed defects where dead/unwired code breaks intended behavior or severe contract/doc drift causes unsafe caller usage",
+			"Report (MEDIUM/LOW) on routine cleanup, inferred maintenance friction, speculative refactor risks, duplication, or simplification opportunities",
 			"Pass when exported contracts, schemas, and docs match implementation reality without dead or bloated abstractions",
 		},
 		DefaultWeight: 0.75,
@@ -270,26 +270,26 @@ var canonicalRoles = []types.ReviewerRoleSpec{
 	{
 		ID:        RoleAdversarialChallenger,
 		Name:      "Adversarial Challenger",
-		Objective: "Red-team core assumptions, construct concrete counterexamples, uncover hidden failure modes, and surface stronger alternative strategies before defects become entrenched.",
+		Objective: "Red-team core assumptions, construct concrete counterexamples, uncover system-level cross-module failure modes, and surface simpler or stronger alternative strategies before defects become entrenched.",
 		FocusAreas: []string{
 			"Hidden or fragile assumptions embedded in designs, plans, specifications, or implementations",
 			"Concrete counterexamples that falsify happy-path reasoning or boundary guarantees",
-			"Second-order failure modes, cross-component interaction hazards, and operational blind spots",
-			"Viable simpler or safer alternative strategies when the proposed design carries asymmetric downside",
+			"Second-order failure modes, system-level cross-module interaction hazards, and operational blind spots",
+			"Viable simpler or safer alternative strategies and simplification opportunities when the proposed design carries asymmetric downside",
 		},
 		InputBounds: []string{
-			"Prioritize core architectural assumptions, cross-component interaction points, option trade-offs, and rollback/failure paths",
-			"Ground every challenge in verified repository evidence and real system constraints rather than abstract speculation",
-			"Respect severity calibration so speculative alternatives do not block sound, verified implementations",
+			"Prioritize core architectural assumptions, system-level cross-module interaction points, option trade-offs, and rollback/failure paths rather than isolated line-level nitpicks",
+			"Ground every challenge in verified repository evidence, explicitly separating confirmed counterexamples from strongly supported inferences and speculative risks",
+			"Respect severity calibration so inferred hypotheses or speculative alternatives never block sound, verified implementations",
 		},
 		OutputContract: []string{
 			"Emit findings in the standard CrossVerify JSON schema with verified codebase citations and concrete counterexamples",
-			"Clearly distinguish fatal assumption breaks (CRITICAL/HIGH) from strategic trade-off notes (MEDIUM/LOW)",
-			"Pair each challenge with a grounded minimal mitigation or viable alternative strategy",
+			"Clearly distinguish confirmed fatal assumption breaks (CRITICAL/HIGH) from inferred hypotheses, speculative risks, or strategic trade-off notes (MEDIUM/LOW)",
+			"Pair each challenge with a grounded minimal mitigation or simpler alternative strategy, and flag concrete conflicts with other perspectives transparently instead of glossing over disagreements",
 		},
 		EvaluationCriteria: []string{
-			"Block (CRITICAL/HIGH) when a verified counterexample falsifies a core assumption or exposes a fatal hidden failure mode",
-			"Report (MEDIUM/LOW) on plausible trade-offs, alternative approaches, or non-blocking resilience observations",
+			"Block (CRITICAL/HIGH) only when confirmed implementation evidence and a verified counterexample falsify a core assumption or expose a fatal hidden failure mode",
+			"Report (MEDIUM/LOW) on inferred second-order trade-offs, speculative evolution risks, simpler alternative approaches, or non-blocking resilience observations",
 			"Pass when core assumptions survive adversarial scrutiny against verified codebase facts",
 		},
 		DefaultWeight: 0.75,
@@ -381,7 +381,7 @@ func ValidateRoleIDs(ids []string) ([]types.ReviewerRoleSpec, error) {
 }
 
 // RenderRolePromptSection renders a concise, structured Markdown prompt block injecting the role's
-// objective, focus areas, input bounds, output contract, and evaluation criteria.
+// objective, focus areas, input bounds, output contract, evaluation criteria, and epistemic discipline.
 func RenderRolePromptSection(spec types.ReviewerRoleSpec) string {
 	id := strings.TrimSpace(string(spec.ID))
 	name := strings.TrimSpace(spec.Name)
@@ -416,6 +416,9 @@ func RenderRolePromptSection(spec types.ReviewerRoleSpec) string {
 	writeBulletSection(&b, "Input Bounds", inputBounds)
 	writeBulletSection(&b, "Output Contract", outputContract)
 	writeBulletSection(&b, "Evaluation Criteria", evalCriteria)
+
+	b.WriteString("\n### Epistemic Discipline\n")
+	b.WriteString("- Distinguish **confirmed facts** (directly verified in inspected files/commands), **strongly supported inferences** (reasoned from real code paths), and **speculative risks** (hypothetical or future evolution concerns); never escalate speculative risks to blocking CRITICAL/HIGH findings.\n")
 
 	return strings.TrimSpace(b.String())
 }
