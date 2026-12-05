@@ -286,7 +286,7 @@ func RunPreToolWithOptions(stdin io.Reader, stdout, stderr io.Writer, opts HookO
 				}
 			}
 			if gatedDeleted := gatedDeletedPushRefs(policy, &resolved); len(gatedDeleted) > 0 {
-				delDec := auth.authorizeDeletedPushRefs(resolved, gatedDeleted, deleteProtected, tgt.overrideToken, now)
+				delDec := auth.authorizeDeletedPushRefs(resolved, gatedDeleted, deleteProtected, tgt.overrideToken, true, now)
 				if !delDec.Allowed {
 					return reply(false, delDec.Reason)
 				}
@@ -524,7 +524,7 @@ func RunGitPrePushWithOptions(workspaceDir string, stdin io.Reader, stdout, stde
 	auth := NewAuthorizerWithOverrideAuth(opts.SessionsDir, opts.OverrideAuthPath)
 
 	if gatedDeleted := gatedDeletedPushRefs(policy, &resolved); len(gatedDeleted) > 0 {
-		delDec := auth.authorizeDeletedPushRefs(resolved, gatedDeleted, deleteProtected, overrideToken, now)
+		delDec := auth.authorizeDeletedPushRefs(resolved, gatedDeleted, deleteProtected, overrideToken, false, now)
 		if !delDec.Allowed {
 			fmt.Fprintln(stderr, RedactSensitiveTokens(delDec.Reason))
 			return 1

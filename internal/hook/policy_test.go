@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -558,7 +559,7 @@ git_policy:
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 
 	// Delete-scoped override with mismatched ExpectedRemoteOID MUST be DENIED (PreToolUse + native pre-push).
-	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/main", mainDelWrongOIDTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "moved") {
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/main:%s origin --delete refs/heads/main", mainDelWrongOIDTok, featSHA)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "moved") {
 		t.Fatalf("delete override with wrong ExpectedRemoteOID MUST deny with stale/moved reason in PreToolUse, got %s", raw)
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainDelWrongOIDTok)
@@ -568,9 +569,13 @@ git_policy:
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 
-	// Delete-scoped override with matching ExpectedRemoteOID ALLOWS deleting main (PreToolUse + native pre-push)...
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/main", mainDelTok)); dec != "allow" {
-		t.Fatalf("delete-scoped override with matching OID expected allow in PreToolUse, got %s", raw)
+	// Unconditional delete in PreToolUse MUST be DENIED even with matching delete override and matching local tracking ref.
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/main", mainDelTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "conditional lease") {
+		t.Fatalf("unconditional PreToolUse delete MUST require exact --force-with-lease, got %s", raw)
+	}
+	// Delete-scoped override with matching ExpectedRemoteOID + exact conditional lease ALLOWS deleting main (PreToolUse + native pre-push)...
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/main:%s origin --delete refs/heads/main", mainDelTok, mainSHA)); dec != "allow" {
+		t.Fatalf("delete-scoped override with matching OID and exact lease expected allow in PreToolUse, got %s", raw)
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainDelTok)
 	errOut.Reset()
@@ -1016,14 +1021,17 @@ git_policy:
 		t.Fatalf("CreateHumanOverride good strict del: %v", err)
 	}
 
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/feat/strict-del", wrongTok)); dec != "deny" {
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/feat/strict-del:%s origin --delete refs/heads/feat/strict-del", wrongTok, mainSHA)); dec != "deny" {
 		t.Fatalf("strict mode wrong-OID delete override MUST deny, got %s", raw)
 	}
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/feat/strict-del", goodTok)); dec != "allow" {
-		t.Fatalf("strict mode matching delete override expected allow in PreToolUse, got %s", raw)
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/feat/strict-del", goodTok)); dec != "deny" {
+		t.Fatalf("strict mode unconditional delete without --force-with-lease MUST deny in PreToolUse, got %s", raw)
 	}
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete feat/strict-del", goodTok)); dec != "deny" {
-		t.Fatalf("strict mode unqualified delete MUST still deny even with delete override, got %s", raw)
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/feat/strict-del:%s origin --delete refs/heads/feat/strict-del", goodTok, featSHA)); dec != "allow" {
+		t.Fatalf("strict mode matching delete override with exact lease expected allow in PreToolUse, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/feat/strict-del:%s origin --delete feat/strict-del", goodTok, featSHA)); dec != "deny" {
+		t.Fatalf("strict mode unqualified delete MUST still deny even with delete override and lease, got %s", raw)
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", goodTok)
 	errOut.Reset()
@@ -1306,14 +1314,13 @@ git_policy:
 		}
 	}
 
-	// F-002: Protected remote branch absent from local tracking refs MUST DENY in PreToolUse even with a valid delete override
-	// because PreToolUse cannot verify ExpectedRemoteOID locally.
-	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/release/untracked", untrackedBranchDelTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "unresolved") {
-		t.Fatalf("F-002: PreToolUse delete override with missing local remote-tracking ref MUST deny as unresolved, got %s", raw)
+	// F-002: Protected deletions in PreToolUse MUST fail closed without an exact conditional lease
+	// (--force-with-lease=<canonical_ref>:<expected_oid> without --force/-f/+), even with a valid delete override.
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/release/untracked", untrackedBranchDelTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "conditional lease") {
+		t.Fatalf("F-002: PreToolUse unconditional delete override MUST deny requiring conditional lease, got %s", raw)
 	}
-	// Same for remote-only protected tag absent locally:
-	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/tags/v2.0", remoteTagDelTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "unresolved") {
-		t.Fatalf("F-002: PreToolUse delete override for remote-only tag MUST deny as unresolved, got %s", raw)
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/tags/v2.0", remoteTagDelTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "conditional lease") {
+		t.Fatalf("F-002: PreToolUse unconditional tag delete override MUST deny requiring conditional lease, got %s", raw)
 	}
 
 	// Native pre-push receives the verified live remote OID from Git:
@@ -1349,10 +1356,99 @@ git_policy:
 	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushTag), &out, &errOut, opts); code != 0 {
 		t.Fatalf("native pre-push protected tag delete with matching override expected exit 0, got %d (%q)", code, errOut.String())
 	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 
-	// Once local remote-tracking ref is fetched and matches ExpectedRemoteOID, PreToolUse allows the canonical deletion override.
+	// F-002 Round 3 regression: Remote advances while local tracking ref still contains the approved OID (mainSHA),
+	// and native pre-push is suppressed via --no-verify.
 	runGitTestCmd(t, repo, nil, "fetch", "origin", "refs/heads/release/untracked:refs/remotes/origin/release/untracked")
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/release/untracked", untrackedBranchDelTok)); dec != "allow" {
-		t.Fatalf("F-002: PreToolUse delete override after fetching matching tracking ref expected allow, got %s", raw)
+	if got := gitResolveRefOID(repo, sandbox.GitRunOptions{}, "refs/remotes/origin/release/untracked"); got != mainSHA {
+		t.Fatalf("expected stale local tracking ref to hold approved mainSHA %s, got %s", mainSHA, got)
+	}
+	// Advance the remote branch and remote tag from an independent clone without updating local tracking refs.
+	collab := t.TempDir()
+	runGitTestCmd(t, collab, nil, "clone", bareRemote, ".")
+	runGitTestCmd(t, collab, nil, "config", "user.email", "collab@example.com")
+	runGitTestCmd(t, collab, nil, "config", "user.name", "Collab")
+	runGitTestCmd(t, collab, nil, "checkout", "-b", "release/untracked", "origin/release/untracked")
+	if err := os.WriteFile(filepath.Join(collab, "advanced.txt"), []byte("remote advanced\n"), 0o600); err != nil {
+		t.Fatalf("write advanced.txt: %v", err)
+	}
+	runGitTestCmd(t, collab, nil, "add", "advanced.txt")
+	runGitTestCmd(t, collab, nil, "commit", "-m", "remote advance")
+	advancedSHA := runGitTestCmd(t, collab, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, collab, nil, "push", "origin", "HEAD:refs/heads/release/untracked")
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/v2.0", advancedSHA)
+
+	// Confirm local tracking ref is STILL stale at mainSHA while bareRemote is at advancedSHA.
+	if got := gitResolveRefOID(repo, sandbox.GitRunOptions{}, "refs/remotes/origin/release/untracked"); got != mainSHA {
+		t.Fatalf("local tracking ref should remain stale at %s, got %s", mainSHA, got)
+	}
+	if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/heads/release/untracked"); got != advancedSHA {
+		t.Fatalf("bareRemote release/untracked should be at %s, got %s", advancedSHA, got)
+	}
+
+	// 1. Unconditional --no-verify delete MUST be DENIED by PreToolUse despite matching stale local tracking ref.
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify origin --delete refs/heads/release/untracked", untrackedBranchDelTok)); dec != "deny" {
+		t.Fatalf("F-002: unconditional --no-verify delete with stale tracking ref MUST deny in PreToolUse, got %s", raw)
+	}
+	// 2. Malformed / unsafe / bypassed lease spellings MUST all be DENIED by PreToolUse.
+	for _, badLeaseCmd := range []string{
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease origin --delete refs/heads/release/untracked", untrackedBranchDelTok),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked origin --delete refs/heads/release/untracked", untrackedBranchDelTok),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked: origin --delete refs/heads/release/untracked", untrackedBranchDelTok),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked:origin/release/untracked origin --delete refs/heads/release/untracked", untrackedBranchDelTok),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=release/untracked:%s origin --delete refs/heads/release/untracked", untrackedBranchDelTok, mainSHA),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked:%s origin --delete refs/heads/release/untracked", untrackedBranchDelTok, mainSHA[:7]),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked:%s origin --delete refs/heads/release/untracked", untrackedBranchDelTok, advancedSHA),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked:%s --no-force-with-lease origin --delete refs/heads/release/untracked", untrackedBranchDelTok, mainSHA),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked:%s --force-with-lease=refs/heads/release/untracked:%s origin --delete refs/heads/release/untracked", untrackedBranchDelTok, advancedSHA, mainSHA),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force --force-with-lease=refs/heads/release/untracked:%s origin --delete refs/heads/release/untracked", untrackedBranchDelTok, mainSHA),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify -f --force-with-lease=refs/heads/release/untracked:%s origin --delete refs/heads/release/untracked", untrackedBranchDelTok, mainSHA),
+		fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked:%s origin +:refs/heads/release/untracked", untrackedBranchDelTok, mainSHA),
+	} {
+		if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, badLeaseCmd); dec != "deny" {
+			t.Fatalf("F-002: unsafe/mismatched lease command %q MUST deny in PreToolUse, got %s", badLeaseCmd, raw)
+		}
+	}
+
+	// 3. Exact conditional lease matching override is allowed by PreToolUse, AND real Git itself MUST reject
+	// the deletion because bareRemote advanced past mainSHA (even with --no-verify and stale local tracking ref!).
+	leasedBranchCmd := fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked:%s origin --delete refs/heads/release/untracked", untrackedBranchDelTok, mainSHA)
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, leasedBranchCmd); dec != "allow" {
+		t.Fatalf("F-002: exact conditional lease branch delete expected allow in PreToolUse, got %s", raw)
+	}
+	cmd := exec.Command("git", "push", "--no-verify", "--force-with-lease=refs/heads/release/untracked:"+mainSHA, "origin", "--delete", "refs/heads/release/untracked")
+	cmd.Dir = repo
+	if outBytes, pushErr := cmd.CombinedOutput(); pushErr == nil {
+		t.Fatalf("F-002: real git push with stale exact lease MUST fail when remote advanced, but succeeded:\n%s", string(outBytes))
+	}
+	if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/heads/release/untracked"); got != advancedSHA {
+		t.Fatalf("F-002: remote branch must remain intact at %s after rejected leased delete, got %s", advancedSHA, got)
+	}
+
+	// Same real-Git conditional lease check for protected tag deletion when remote tag advanced past approved mainSHA!
+	leasedTagCmd := fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/tags/v2.0:%s origin --delete refs/tags/v2.0", remoteTagDelTok, mainSHA)
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, leasedTagCmd); dec != "allow" {
+		t.Fatalf("F-002: exact conditional lease tag delete expected allow in PreToolUse, got %s", raw)
+	}
+	tagCmd := exec.Command("git", "push", "--no-verify", "--force-with-lease=refs/tags/v2.0:"+mainSHA, "origin", "--delete", "refs/tags/v2.0")
+	tagCmd.Dir = repo
+	if outBytes, pushErr := tagCmd.CombinedOutput(); pushErr == nil {
+		t.Fatalf("F-002: real git push tag delete with stale exact lease MUST fail when remote tag advanced, but succeeded:\n%s", string(outBytes))
+	}
+	if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/tags/v2.0"); got != advancedSHA {
+		t.Fatalf("F-002: remote tag must remain intact at %s after rejected leased delete, got %s", advancedSHA, got)
+	}
+
+	// 4. When remote matches the approved OID (mainSHA), the exact conditional lease succeeds in real Git for both branch and tag.
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/heads/release/untracked", mainSHA)
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/v2.0", mainSHA)
+	runGitTestCmd(t, repo, nil, "push", "--no-verify", "--force-with-lease=refs/heads/release/untracked:"+mainSHA, "origin", "--delete", "refs/heads/release/untracked")
+	runGitTestCmd(t, repo, nil, "push", "--no-verify", "--force-with-lease=refs/tags/v2.0:"+mainSHA, "origin", "--delete", "refs/tags/v2.0")
+	if outBytes, err := exec.Command("git", "-C", bareRemote, "rev-parse", "--verify", "refs/heads/release/untracked").CombinedOutput(); err == nil {
+		t.Fatalf("expected refs/heads/release/untracked to be deleted on bareRemote, still exists: %s", string(outBytes))
+	}
+	if outBytes, err := exec.Command("git", "-C", bareRemote, "rev-parse", "--verify", "refs/tags/v2.0").CombinedOutput(); err == nil {
+		t.Fatalf("expected refs/tags/v2.0 to be deleted on bareRemote, still exists: %s", string(outBytes))
 	}
 }

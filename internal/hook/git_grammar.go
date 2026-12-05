@@ -163,8 +163,14 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				forceFlag = false
 			case "--force-with-lease":
 				forceWithLease = true
+				if hasEq {
+					spec.forceWithLeaseEntries = append(spec.forceWithLeaseEntries, eqVal)
+				} else {
+					spec.forceWithLeaseEntries = append(spec.forceWithLeaseEntries, "")
+				}
 			case "--no-force-with-lease":
 				forceWithLease = false
+				spec.forceWithLeaseEntries = nil
 			case "--force-if-includes":
 				forceIfIncludes = true
 			case "--no-force-if-includes":
@@ -205,6 +211,7 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 		pos = append(pos, tok)
 	}
 	spec.hasForce = forceFlag || forceWithLease || forceIfIncludes
+	spec.hasExplicitForce = forceFlag
 
 	if len(pos) >= 1 {
 		spec.remote = pos[0]
@@ -264,6 +271,9 @@ func parsePushSourceRefs(args []string) pushTargetSpec {
 				}
 				if hasColon && dst != "" {
 					sawDeleteSpec = true
+					if force {
+						spec.hasForcedDeleteSpec = true
+					}
 					spec.deletedRefSpecs = append(spec.deletedRefSpecs, dst)
 					continue
 				}

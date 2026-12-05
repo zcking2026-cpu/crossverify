@@ -142,10 +142,37 @@ func populatePrePushStdinAncestry(res *ResolvedGitTarget) {
 	}
 }
 
+func parsePushConditionalLeases(entries []string) (map[string]string, bool) {
+	if len(entries) == 0 {
+		return nil, false
+	}
+	leases := make(map[string]string, len(entries))
+	for _, raw := range entries {
+		if raw == "" || strings.Count(raw, ":") != 1 {
+			return nil, true
+		}
+		colon := strings.IndexByte(raw, ':')
+		ref := raw[:colon]
+		oid := raw[colon+1:]
+		if !strings.HasPrefix(ref, "refs/") || !session.IsValidCanonicalGitRef(ref) {
+			return nil, true
+		}
+		if !isValidHexOID(oid) || isAllZeroOID(oid) {
+			return nil, true
+		}
+		if _, dup := leases[ref]; dup {
+			return nil, true
+		}
+		leases[ref] = oid
+	}
+	return leases, false
+}
+
 func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions) {
 	seenSpecs := map[pushSpecDedupKey]int{}
 	seenRefs := map[string]bool{}
-	seenDeleted := map[string]bool{}
+	seenDeleted := map[string]int{}
+	leases, unsafeLease := parsePushConditionalLeases(spec.forceWithLeaseEntries)
 	addSpec := func(sp TargetRefSpec) {
 		if spec.hasForce {
 			sp.ForceFlag = true
@@ -170,7 +197,7 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts con
 			res.TargetRefs = append(res.TargetRefs, label)
 		}
 	}
-	addDeleted := func(rawDst string) bool {
+	addDeleted := func(rawDst string, forced bool) bool {
 		canon, unqualified, err := normalizeDeletePushDest(rawDst)
 		if err != nil {
 			res.ResolutionErr = err.Error()
@@ -180,19 +207,32 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts con
 		if unqualified {
 			dedupKey = "unqualified:" + canon
 		}
-		if !seenDeleted[dedupKey] {
-			seenDeleted[dedupKey] = true
+		explicitForce := spec.hasExplicitForce || spec.hasForcedDeleteSpec || forced
+		if idx, exists := seenDeleted[dedupKey]; !exists {
 			sp := TargetRefSpec{
 				IsDelete:              true,
-				ForceFlag:             spec.hasForce,
+				ForceFlag:             spec.hasForce || forced,
+				ExplicitForceFlag:     explicitForce,
 				UnqualifiedDeleteDest: unqualified,
+				UnsafeLease:           unsafeLease,
 			}
 			if unqualified {
 				sp.RawDeleteDest = canon
 			} else {
 				sp.RemoteRef = canon
+				if !unsafeLease {
+					sp.LeaseOID = leases[canon]
+				}
 			}
+			seenDeleted[dedupKey] = len(res.DeletedRefSpecs)
 			res.DeletedRefSpecs = append(res.DeletedRefSpecs, sp)
+		} else {
+			if spec.hasForce || forced {
+				res.DeletedRefSpecs[idx].ForceFlag = true
+			}
+			if explicitForce {
+				res.DeletedRefSpecs[idx].ExplicitForceFlag = true
+			}
 		}
 		return true
 	}
@@ -826,7 +866,7 @@ func resolveConfiguredRemotePush(
 	remote string,
 	getConfiguredRemotes func() ([]string, error),
 	addSpec func(TargetRefSpec),
-	addDeleted func(string) bool,
+	addDeleted func(string, bool) bool,
 ) (handled bool, usedMirrorConfig bool) {
 	queryRemoteConfig, rerr := isQueryablePushRemote(remote, getConfiguredRemotes)
 	if rerr != nil {
@@ -891,7 +931,7 @@ func resolveConfiguredRemotePush(
 				return true, false
 			}
 			if hasColon && dst != "" {
-				if !addDeleted(dst) {
+				if !addDeleted(dst, force) {
 					return true, false
 				}
 				sawDeleteSpec = true
@@ -1017,7 +1057,7 @@ func resolvePushDefault(
 	}
 }
 
-func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions, addSpec func(TargetRefSpec), addDeleted func(string) bool) (usedMirrorConfig bool) {
+func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts configQueryOptions, addSpec func(TargetRefSpec), addDeleted func(string, bool) bool) (usedMirrorConfig bool) {
 	if spec.invalidErr != "" {
 		res.ResolutionErr = spec.invalidErr
 		return false
@@ -1026,7 +1066,7 @@ func resolveBasePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts
 		res.PushRemote = spec.remote
 	}
 	for _, rawDel := range spec.deletedRefSpecs {
-		if !addDeleted(rawDel) {
+		if !addDeleted(rawDel, spec.hasForcedDeleteSpec) {
 			return false
 		}
 	}

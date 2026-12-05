@@ -279,15 +279,23 @@ func sameTargetCore(a, b commitTarget) bool {
 		a.pushSpec.hasPrune != b.pushSpec.hasPrune ||
 		a.pushSpec.hasDelete != b.pushSpec.hasDelete ||
 		a.pushSpec.hasForce != b.pushSpec.hasForce ||
+		a.pushSpec.hasExplicitForce != b.pushSpec.hasExplicitForce ||
+		a.pushSpec.hasForcedDeleteSpec != b.pushSpec.hasForcedDeleteSpec ||
 		a.pushSpec.followTags != b.pushSpec.followTags ||
 		a.pushSpec.deleteOnly != b.pushSpec.deleteOnly ||
 		a.pushSpec.implicit != b.pushSpec.implicit ||
 		a.pushSpec.invalidErr != b.pushSpec.invalidErr ||
-		len(a.pushSpec.deletedRefSpecs) != len(b.pushSpec.deletedRefSpecs) {
+		len(a.pushSpec.deletedRefSpecs) != len(b.pushSpec.deletedRefSpecs) ||
+		len(a.pushSpec.forceWithLeaseEntries) != len(b.pushSpec.forceWithLeaseEntries) {
 		return false
 	}
 	for i := range a.pushSpec.deletedRefSpecs {
 		if a.pushSpec.deletedRefSpecs[i] != b.pushSpec.deletedRefSpecs[i] {
+			return false
+		}
+	}
+	for i := range a.pushSpec.forceWithLeaseEntries {
+		if a.pushSpec.forceWithLeaseEntries[i] != b.pushSpec.forceWithLeaseEntries[i] {
 			return false
 		}
 	}

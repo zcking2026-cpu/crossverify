@@ -269,6 +269,7 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 	gatedDeleted []TargetRefSpec,
 	deleteProtected bool,
 	overrideToken string,
+	requireConditionalLease bool,
 	now time.Time,
 ) AuthDecision {
 	if len(gatedDeleted) == 0 {
@@ -377,7 +378,11 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 	for _, delSpec := range gatedDeleted {
 		deleteRefKnown := false
 		matched := false
+		leaseMissingOrUnsafe := false
+		leaseMismatch := false
+		localMoved := false
 		hasKnownRemoteOID := isValidHexOID(delSpec.RemoteOID) && !isAllZeroOID(delSpec.RemoteOID)
+		hasValidLeaseOID := !delSpec.UnsafeLease && !delSpec.ExplicitForceFlag && isValidHexOID(delSpec.LeaseOID) && !isAllZeroOID(delSpec.LeaseOID)
 		for _, authRef := range rec.AuthorizedRefs {
 			if !authRef.IsDelete {
 				continue
@@ -389,17 +394,47 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 				continue
 			}
 			deleteRefKnown = true
+			if requireConditionalLease {
+				if !hasValidLeaseOID {
+					leaseMissingOrUnsafe = true
+					continue
+				}
+				if !strings.EqualFold(authRef.ExpectedRemoteOID, delSpec.LeaseOID) {
+					leaseMismatch = true
+					continue
+				}
+				if hasKnownRemoteOID && !strings.EqualFold(authRef.ExpectedRemoteOID, delSpec.RemoteOID) {
+					localMoved = true
+					continue
+				}
+				matched = true
+				break
+			}
 			if hasKnownRemoteOID && strings.EqualFold(authRef.ExpectedRemoteOID, delSpec.RemoteOID) {
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			if deleteRefKnown && !hasKnownRemoteOID {
+			if deleteRefKnown && requireConditionalLease && !localMoved && leaseMissingOrUnsafe {
 				return AuthDecision{
 					Allowed: false,
 					Code:    DenialRefUnresolvable,
-					Reason:  fmt.Sprintf("CrossVerify push gate: cannot verify expected remote object ID for deleting %q because the remote ref OID is missing or unresolved locally; fetch the remote ref first or run with verified remote state.", delSpec.RemoteRef),
+					Reason:  fmt.Sprintf("CrossVerify push gate: deleting %q in PreToolUse requires an exact conditional lease (--force-with-lease=%s:<expected_oid> without --force/-f/+) matching human override %s so Git verifies the live remote tip before deleting.", delSpec.RemoteRef, delSpec.RemoteRef, rec.OverrideID),
+				}
+			}
+			if deleteRefKnown && requireConditionalLease && !localMoved && leaseMismatch {
+				return AuthDecision{
+					Allowed: false,
+					Code:    DenialOverrideSnapshotStale,
+					Reason:  fmt.Sprintf("CrossVerify push gate: conditional lease OID for deleting %q does not match expected remote OID authorized by human override %s.", delSpec.RemoteRef, rec.OverrideID),
+				}
+			}
+			if deleteRefKnown && !requireConditionalLease && !hasKnownRemoteOID {
+				return AuthDecision{
+					Allowed: false,
+					Code:    DenialRefUnresolvable,
+					Reason:  fmt.Sprintf("CrossVerify push gate: cannot verify expected remote object ID for deleting %q because the remote ref OID is missing or unresolved.", delSpec.RemoteRef),
 				}
 			}
 			if deleteRefKnown {

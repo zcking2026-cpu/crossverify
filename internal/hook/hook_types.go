@@ -38,10 +38,13 @@ type TargetRefSpec struct {
 	CommitSHA             string
 	TreeSHA               string
 	RemoteOID             string
+	LeaseOID              string
 	IsDelete              bool
 	UnqualifiedDeleteDest bool
 	RawDeleteDest         string
 	ForceFlag             bool
+	ExplicitForceFlag     bool
+	UnsafeLease           bool
 	RemoteAncestryKnown   bool
 	IsNonFastForward      bool
 }

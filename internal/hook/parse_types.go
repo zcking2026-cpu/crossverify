@@ -107,20 +107,23 @@ type pushRefSpec struct {
 }
 
 type pushTargetSpec struct {
-	remote          string
-	sourceRefs      []string
-	refSpecs        []pushRefSpec
-	deletedRefSpecs []string
-	hasAll          bool
-	hasTags         bool
-	hasMirror       bool
-	hasPrune        bool
-	hasDelete       bool
-	hasForce        bool
-	followTags      int // 0 = unset, 1 = --follow-tags, -1 = --no-follow-tags
-	deleteOnly      bool
-	implicit        bool
-	invalidErr      string
+	remote                string
+	sourceRefs            []string
+	refSpecs              []pushRefSpec
+	deletedRefSpecs       []string
+	hasAll                bool
+	hasTags               bool
+	hasMirror             bool
+	hasPrune              bool
+	hasDelete             bool
+	hasForce              bool
+	hasExplicitForce      bool
+	hasForcedDeleteSpec   bool
+	forceWithLeaseEntries []string
+	followTags            int // 0 = unset, 1 = --follow-tags, -1 = --no-follow-tags
+	deleteOnly            bool
+	implicit              bool
+	invalidErr            string
 }
 
 type commitTarget struct {
