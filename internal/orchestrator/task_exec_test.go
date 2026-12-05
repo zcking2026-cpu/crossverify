@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2157,5 +2158,432 @@ func TestPhase4EmptyAffectedFilesTriggersScopeExpansionConfirmation(t *testing.T
 	origApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
 	if !strings.Contains(string(origApp), "bug_v1") {
 		t.Fatalf("execute modified workspace without confirmation! got %q", string(origApp))
+	}
+}
+
+func TestPhase4RecoverOnStartupPreservesQuarantineAfterRollbackSaveFailure(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, seedInterruptedIntent bool) {
+		t.Helper()
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+
+		svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+		)
+		canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+		if err != nil {
+			t.Fatalf("WorkspaceIdentity: %v", err)
+		}
+
+		// 1. Durable promotion -> TaskImplemented + TaskExecPromoted.
+		execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			},
+		})
+		if err != nil || execResp.Task == nil || execResp.Task.Status != types.TaskImplemented {
+			t.Fatalf("Tasks(execute): resp=%+v err=%v", execResp, err)
+		}
+		targetAttID := execResp.ActiveExecution.AttemptID
+
+		if seedInterruptedIntent {
+			// Also test when a stale PromotionIntentInterrupted lease existed before rollback began.
+			ql, aerr := svc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, task.ID, targetAttID, 300)
+			if aerr != nil {
+				t.Fatalf("AcquireLease(seed): %v", aerr)
+			}
+			if _, qerr := svc.ExecutionLeaseStore().QuarantineLease(wsHash, targetAttID, ql.OwnerToken, "interrupted intent before rollback", types.PromotionIntentInterrupted); qerr != nil {
+				t.Fatalf("QuarantineLease(seed): %v", qerr)
+			}
+		}
+
+		// 2. Rollback restores disk files, then CollabStore save fails!
+		injectedSaveErr := errors.New("simulated collab save failure after disk rollback")
+		svc.tasks.setOnBeforeRollbackSaveFn(func(aID, tID, attID string) error {
+			return injectedSaveErr
+		})
+		if _, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:    "rollback",
+			AuditID:   auditID,
+			TaskID:    task.ID,
+			AttemptID: targetAttID,
+		}); !errors.Is(err, injectedSaveErr) {
+			svc.tasks.setOnBeforeRollbackSaveFn(nil)
+			t.Fatalf("expected injected CollabStore save error, got %v", err)
+		}
+		svc.tasks.setOnBeforeRollbackSaveFn(nil)
+
+		// Disk files were reverted to bug_v1, while task in CollabStore is still TaskImplemented!
+		diskAfterSaveFail, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if !strings.Contains(string(diskAfterSaveFail), "bug_v1") {
+			t.Fatalf("expected disk reverted to bug_v1 before save failure, got %q", string(diskAfterSaveFail))
+		}
+		leaseAfterSaveFail, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash)
+		if lerr != nil || leaseAfterSaveFail.Status != types.WorkspaceLeaseQuarantined || !leaseAfterSaveFail.RollbackStarted {
+			t.Fatalf("expected QUARANTINED lease with RollbackStarted=true, got err=%v lease=%+v", lerr, leaseAfterSaveFail)
+		}
+
+		// 3. RecoverOnStartup MUST preserve WorkspaceLeaseQuarantined and RollbackStarted=true!
+		rep, err := svc.RecoverOnStartup()
+		if err != nil {
+			t.Fatalf("RecoverOnStartup: %v", err)
+		}
+		if len(rep.QuarantinedLeases) != 1 || !rep.QuarantinedLeases[0].RollbackStarted {
+			t.Fatalf("expected 1 QuarantinedLease with RollbackStarted=true preserved, got %+v", rep.QuarantinedLeases)
+		}
+		leaseAfterStartup, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash)
+		if lerr != nil || leaseAfterStartup.Status != types.WorkspaceLeaseQuarantined || !leaseAfterStartup.RollbackStarted {
+			t.Fatalf("expected quarantine STILL preserved on disk after RecoverOnStartup, got err=%v lease=%+v", lerr, leaseAfterStartup)
+		}
+
+		// 4. Subsequent execute MUST be refused with ErrWorkspaceLeaseQuarantined until rollback succeeds durably!
+		curTask, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+		if err != nil {
+			t.Fatalf("Tasks(get): %v", err)
+		}
+		if _, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: curTask.Task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v3\" }\n"},
+			},
+		}); !errors.Is(err, session.ErrWorkspaceLeaseQuarantined) {
+			t.Fatalf("expected subsequent execute refused with ErrWorkspaceLeaseQuarantined, got %v", err)
+		}
+
+		// 5. Completing rollback cleanly removes quarantine and returns task to TaskInProgress.
+		rbDone, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "rollback",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        targetAttID,
+			ExpectedRevision: curTask.Task.Revision,
+		})
+		if err != nil || rbDone.Task.Status != types.TaskInProgress {
+			t.Fatalf("expected clean rollback after recovery, got resp=%+v err=%v", rbDone, err)
+		}
+		if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected quarantine cleared after durable rollback, got err=%v", lerr)
+		}
+	}
+
+	t.Run("fresh_rollback_save_failure", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("interrupted_intent_rollback_save_failure", func(t *testing.T) {
+		runCase(t, true)
+	})
+}
+
+func TestPhase4LeaseExclusivePastTTLWithClockAndHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	t.Run("injected_clock_past_ttl_keeps_lease_exclusive_until_completion", func(t *testing.T) {
+		barrierDir := t.TempDir()
+		startedFile := filepath.Join(barrierDir, "started")
+		releaseFile := filepath.Join(barrierDir, "release")
+		t.Setenv("GO_WANT_PHASE4_CONFINED_PASS", "1")
+		t.Setenv("PHASE4_EXPECT_SUBSTR", "fixed_v2")
+		t.Setenv("PHASE4_EXPECT_FILE", "app.go")
+		t.Setenv("PHASE4_BARRIER_STARTED", startedFile)
+		t.Setenv("PHASE4_BARRIER_RELEASE", releaseFile)
+
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+		cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+
+		svc, _, sessionsDir, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfg, []string{"app.go"}, map[string]types.VerifyCommand{
+				"slow_safe": {
+					Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedPass$"},
+					TimeoutSeconds: 20,
+					ExecutionSafe:  true,
+				},
+			}, []string{"slow_safe"}, types.TaskVerifyServerCommandAndReview,
+		)
+		t.Setenv("PHASE4_LIVE_WS", ws)
+
+		var clockOffsetNanos atomic.Int64
+		baseTime := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		svc.ExecutionLeaseStore().SetNowFunc(func() time.Time {
+			return baseTime.Add(time.Duration(clockOffsetNanos.Load()))
+		})
+
+		edits := []types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"}}
+		planResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "plan",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits:            edits,
+			VerifyCommandIDs: []string{"slow_safe"},
+		})
+		if err != nil || planResp.ExecutionPlan == nil {
+			t.Fatalf("Tasks(plan): resp=%+v err=%v", planResp, err)
+		}
+		plannedAttemptID := planResp.ExecutionPlan.AttemptID
+		plannedRev := planResp.Task.Revision
+		stagingRoot := filepath.Join(sessionsDir, "staging", plannedAttemptID)
+
+		type execResult struct {
+			resp *transport.TasksResponse
+			err  error
+		}
+		res1Ch := make(chan execResult, 1)
+		go func() {
+			r, e := svc.Tasks(ctx, transport.TasksRequest{
+				Action:           "execute",
+				AuditID:          auditID,
+				TaskID:           task.ID,
+				AttemptID:        plannedAttemptID,
+				ExpectedRevision: plannedRev,
+			})
+			res1Ch <- execResult{resp: r, err: e}
+		}()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, serr := os.Stat(startedFile); serr == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, serr := os.Stat(startedFile); serr != nil {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatalf("first execute never reached barrier: %v", serr)
+		}
+
+		// Confirm staging dir exists while command is running.
+		if _, serr := os.Stat(stagingRoot); serr != nil {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatalf("expected stagingRoot %s present during execution: %v", stagingRoot, serr)
+		}
+
+		// Advance injected clock +10m past the 300s TTL!
+		clockOffsetNanos.Store(int64(10 * time.Minute))
+
+		// Second concurrent execute for the same planned attempt MUST fail closed with ErrWorkspaceLeaseBusy!
+		_, err2 := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        plannedAttemptID,
+			ExpectedRevision: plannedRev,
+		})
+		if !errors.Is(err2, session.ErrWorkspaceLeaseBusy) {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatalf("expected second execute past TTL to fail with ErrWorkspaceLeaseBusy, got %v", err2)
+		}
+
+		// First attempt's staging dir MUST STILL exist intact!
+		if _, serr := os.Stat(stagingRoot); serr != nil {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatalf("second rejected execute clobbered stagingRoot %s: %v", stagingRoot, serr)
+		}
+
+		if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write release file: %v", err)
+		}
+		res1 := <-res1Ch
+		if res1.err != nil || res1.resp == nil || res1.resp.Task == nil || res1.resp.Task.Status != types.TaskImplemented {
+			t.Fatalf("first execute failed after clock jump: resp=%+v err=%v", res1.resp, res1.err)
+		}
+		_, wsHash, _ := config.WorkspaceIdentity(ws)
+		if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected lease released cleanly after first execute completed, got err=%v", lerr)
+		}
+		if _, serr := os.Stat(stagingRoot); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected stagingRoot cleaned up before lease release, stat=%v", serr)
+		}
+	})
+
+	t.Run("heartbeat_renews_during_command_and_aborts_on_lease_loss", func(t *testing.T) {
+		barrierDir := t.TempDir()
+		startedFile := filepath.Join(barrierDir, "started")
+		releaseFile := filepath.Join(barrierDir, "release")
+		t.Setenv("GO_WANT_PHASE4_CONFINED_PASS", "1")
+		t.Setenv("PHASE4_EXPECT_SUBSTR", "fixed_v2")
+		t.Setenv("PHASE4_EXPECT_FILE", "app.go")
+		t.Setenv("PHASE4_BARRIER_STARTED", startedFile)
+		t.Setenv("PHASE4_BARRIER_RELEASE", releaseFile)
+
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+		cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+
+		svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfg, []string{"app.go"}, map[string]types.VerifyCommand{
+				"slow_safe": {
+					Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedPass$"},
+					TimeoutSeconds: 20,
+					ExecutionSafe:  true,
+				},
+			}, []string{"slow_safe"}, types.TaskVerifyServerCommandAndReview,
+		)
+		t.Setenv("PHASE4_LIVE_WS", ws)
+		svc.tasks.setLeaseHeartbeatInterval(20 * time.Millisecond)
+
+		var clockOffsetNanos atomic.Int64
+		baseTime := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		svc.ExecutionLeaseStore().SetNowFunc(func() time.Time {
+			return baseTime.Add(time.Duration(clockOffsetNanos.Load()))
+		})
+
+		planResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "plan",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			},
+			VerifyCommandIDs: []string{"slow_safe"},
+		})
+		if err != nil {
+			t.Fatalf("Tasks(plan): %v", err)
+		}
+
+		resCh := make(chan error, 1)
+		go func() {
+			_, e := svc.Tasks(ctx, transport.TasksRequest{
+				Action:           "execute",
+				AuditID:          auditID,
+				TaskID:           task.ID,
+				AttemptID:        planResp.ExecutionPlan.AttemptID,
+				ExpectedRevision: planResp.Task.Revision,
+			})
+			resCh <- e
+		}()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, serr := os.Stat(startedFile); serr == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, serr := os.Stat(startedFile); serr != nil {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatalf("execute never reached barrier: %v", serr)
+		}
+
+		_, wsHash, _ := config.WorkspaceIdentity(ws)
+		clockOffsetNanos.Store(int64(2 * time.Minute))
+		hbDeadline := time.Now().Add(3 * time.Second)
+		renewed := false
+		for time.Now().Before(hbDeadline) {
+			if l, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); lerr == nil && l.HeartbeatAt.After(baseTime) {
+				renewed = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !renewed {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatal("expected HeartbeatAt renewed by background heartbeat goroutine")
+		}
+
+		// Simulate out-of-band lease loss (e.g., another owner replaces dead lease or removes file) -> cancels cmd & aborts cleanly!
+		leasePath, _ := svc.ExecutionLeaseStore().LeasePath(wsHash)
+		if err := os.Remove(leasePath); err != nil {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatalf("remove lease file to simulate lease loss: %v", err)
+		}
+		execErr := <-resCh
+		if execErr == nil || !errors.Is(execErr, session.ErrWorkspaceLeaseNotFound) {
+			t.Fatalf("expected execute to abort on lease loss with ErrWorkspaceLeaseNotFound, got %v", execErr)
+		}
+		liveApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if strings.Contains(string(liveApp), "fixed_v2") {
+			t.Fatalf("aborted execution mutated live workspace: %q", string(liveApp))
+		}
+	})
+}
+
+func TestPhase4RollbackEnforcesExpectedRevision(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+	cfg.Autonomy.AllowWrites = true
+
+	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+		t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+	)
+
+	// Attempt 1 (rev 1 -> 2)
+	ex1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"attempt_1\" }\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("execute attempt 1: %v", err)
+	}
+	// Attempt 2 (rev 2 -> 3)
+	ex2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: ex1.Task.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"attempt_2\" }\n"},
+		},
+	})
+	if err != nil || ex2.Task.Revision != 3 {
+		t.Fatalf("execute attempt 2: resp=%+v err=%v", ex2, err)
+	}
+
+	// Stale ExpectedRevision (2 != 3) MUST fail closed BEFORE claiming recovery or touching app.go!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "rollback",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        ex1.ActiveExecution.AttemptID,
+		ExpectedRevision: ex1.Task.Revision,
+	}); !errors.Is(err, collab.ErrTaskRevisionMismatch) {
+		t.Fatalf("expected ErrTaskRevisionMismatch on stale rollback ExpectedRevision, got %v", err)
+	}
+	_, wsHash, _ := config.WorkspaceIdentity(ws)
+	if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("stale rollback created unexpected lease artifact: err=%v", lerr)
+	}
+	curApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+	if !strings.Contains(string(curApp), "attempt_2") {
+		t.Fatalf("stale rollback modified app.go: %q", string(curApp))
+	}
+
+	// Matching ExpectedRevision (3) succeeds cleanly!
+	rbOK, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "rollback",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        ex2.ActiveExecution.AttemptID,
+		ExpectedRevision: ex2.Task.Revision,
+	})
+	if err != nil || rbOK.Task.Status != types.TaskInProgress {
+		t.Fatalf("rollback with matching ExpectedRevision failed: resp=%+v err=%v", rbOK, err)
+	}
+	restoredApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+	if !strings.Contains(string(restoredApp), "attempt_1") {
+		t.Fatalf("expected app.go restored to attempt_1, got %q", string(restoredApp))
 	}
 }

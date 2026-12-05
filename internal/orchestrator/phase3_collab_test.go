@@ -1105,6 +1105,32 @@ func TestPhase3Batch1F002NoveltyStopRespondAndMaxRounds(t *testing.T) {
 				}
 				return fakeValidatedOutcome(req, res, evAuth, testPassCmds(), nil, nil)
 
+			case "rebut_defend_zero":
+				debateCalls.Add(1)
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceDefend,
+					Content:           "Nothing new to add.",
+					ConclusionChanged: false,
+				}, nil, nil)
+
+			case "rebut_verify_seed":
+				debateCalls.Add(1)
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceVerify,
+					Content:           "Verified auth.go:1-9 baseline state.",
+					ConclusionChanged: false,
+					CitedLocations:    []string{"auth.go:1-9"},
+				}, evAuth, nil)
+
+			case "rebut_revise_no_novel_ev":
+				debateCalls.Add(1)
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceRevise,
+					Content:           "Aligning without adding novel evidence or proposals.",
+					ConclusionChanged: true,
+					CitedLocations:    []string{"auth.go:1-9"},
+				}, evAuth, nil)
+
 			case "rebut_novel_step":
 				debateCalls.Add(1)
 				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
@@ -1210,8 +1236,100 @@ func TestPhase3Batch1F002NoveltyStopRespondAndMaxRounds(t *testing.T) {
 			r2.CollaborationState, r2.Thread.Status, r2.Thread.StopReason)
 	}
 
-	// (a3) respond WITH TargetReviewers and empty Approach proposal stops immediately via EvaluateDebateNoveltyStop without invoking reviewer!
+	// (a3) respond WITH TargetReviewers and round budget remaining MUST invoke targeted reviewer BEFORE novelty stopping!
+	// 1. Text-only respond with TargetReviewers=["rA"] on non-conflict thread when rA adds 0 novelty -> invokes rA (calls==1) and converges!
 	debateCalls.Store(0)
+	mode.Store("rebut_defend_zero")
+	stTargetTextZero, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud1.AuditID,
+		FindingIDs:      []string{"fnd:r1:rA:F-001#1"},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start stTargetTextZero): %v", err)
+	}
+	rTextZero, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "respond",
+		AuditID:         aud1.AuditID,
+		ThreadID:        stTargetTextZero.Thread.ID,
+		TargetReviewers: []string{"rA"},
+		Message:         "Please re-check auth.go without new proposal",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(respond text-only zero novelty with targets): %v", err)
+	}
+	if debateCalls.Load() != 1 ||
+		rTextZero.Thread.Status != types.ThreadConverged ||
+		rTextZero.Thread.StopReason != "zero_novelty_converged" ||
+		rTextZero.Thread.ZeroNoveltyRounds != 1 {
+		t.Fatalf("expected rA invoked (calls==1) then CONVERGED via zero_novelty_converged, got calls=%d status=%s stopReason=%q zero=%d",
+			debateCalls.Load(), rTextZero.Thread.Status, rTextZero.Thread.StopReason, rTextZero.Thread.ZeroNoveltyRounds)
+	}
+
+	// 2. Text-only respond with TargetReviewers=["rA"] on conflict thread when rA adds 0 novelty -> invokes rA (calls==1) then STALLED!
+	debateCalls.Store(0)
+	mode.Store("rebut_defend_zero")
+	stTargetConflictZero, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud1.AuditID,
+		FindingIDs:      []string{"fnd:r1:rA:F-002#1"},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start stTargetConflictZero): %v", err)
+	}
+	rConflictZero, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "respond",
+		AuditID:         aud1.AuditID,
+		ThreadID:        stTargetConflictZero.Thread.ID,
+		TargetReviewers: []string{"rA"},
+		Message:         "Re-check F-002 conflict without proposal",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(respond text-only conflict zero novelty with targets): %v", err)
+	}
+	if debateCalls.Load() != 1 ||
+		rConflictZero.Thread.Status != types.ThreadStalled ||
+		rConflictZero.Thread.StopReason != "zero_novelty_open_conflicts:"+conflictPeer ||
+		rConflictZero.Thread.ZeroNoveltyRounds != 1 {
+		t.Fatalf("expected rA invoked (calls==1) then STALLED on open conflict, got calls=%d status=%s stopReason=%q zero=%d",
+			debateCalls.Load(), rConflictZero.Thread.Status, rConflictZero.Thread.StopReason, rConflictZero.Thread.ZeroNoveltyRounds)
+	}
+
+	// 3. Text-only respond with TargetReviewers=["rA"] where rA DOES bring a novel proposal -> invokes rA (calls==1) and stays OPEN!
+	debateCalls.Store(0)
+	mode.Store("rebut_novel_step")
+	stTargetNovel, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud1.AuditID,
+		FindingIDs:      []string{"fnd:r1:rA:F-001#1"},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start stTargetNovel): %v", err)
+	}
+	rTargetNovel, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "respond",
+		AuditID:         aud1.AuditID,
+		ThreadID:        stTargetNovel.Thread.ID,
+		TargetReviewers: []string{"rA"},
+		Message:         "What alternative approach do you suggest?",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(respond text-only with novel reviewer): %v", err)
+	}
+	if debateCalls.Load() != 1 ||
+		rTargetNovel.Thread.Status != types.ThreadOpen ||
+		rTargetNovel.Thread.ZeroNoveltyRounds != 0 ||
+		rTargetNovel.CollaborationState != types.CollabDiscussionActive {
+		t.Fatalf("expected rA invoked (calls==1) and thread OPEN with novel reviewer turn, got calls=%d state=%s status=%s zero=%d",
+			debateCalls.Load(), rTargetNovel.CollaborationState, rTargetNovel.Thread.Status, rTargetNovel.Thread.ZeroNoveltyRounds)
+	}
+
+	// 4. Empty Approach proposal respond with TargetReviewers=["rA"] STILL invokes rA (calls==1) before converging!
+	debateCalls.Store(0)
+	mode.Store("rebut_defend_zero")
 	stTargetEmpty, err := svc.Discuss(ctx, transport.DiscussRequest{
 		Action:          "start",
 		AuditID:         aud1.AuditID,
@@ -1237,11 +1355,52 @@ func TestPhase3Batch1F002NoveltyStopRespondAndMaxRounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Discuss(respond empty approach with targets): %v", err)
 	}
-	if rEmptyTargets.Thread.Status != types.ThreadConverged ||
-		rEmptyTargets.Thread.StopReason != "zero_novelty_converged" ||
-		debateCalls.Load() != 0 {
-		t.Fatalf("expected immediate zero-novelty CONVERGED before invoking reviewer, got status=%s stopReason=%q calls=%d",
+	if debateCalls.Load() != 1 ||
+		rEmptyTargets.Thread.Status != types.ThreadConverged ||
+		rEmptyTargets.Thread.StopReason != "zero_novelty_converged" {
+		t.Fatalf("expected rA invoked (calls==1) then zero-novelty CONVERGED, got status=%s stopReason=%q calls=%d",
 			rEmptyTargets.Thread.Status, rEmptyTargets.Thread.StopReason, debateCalls.Load())
+	}
+
+	// (a4) Conflict-free rebuttal where ALL reviewers emit REVISE without adding novel keys
+	// runs EvaluateDebateNoveltyStop BEFORE allConverged -> ZeroNoveltyRounds==1 and StopReason=="zero_novelty_converged"!
+	stReviseZero, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud1.AuditID,
+		FindingIDs:      []string{"fnd:r1:rA:F-001#1"},
+		TargetReviewers: []string{"rA", "rB"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start stReviseZero): %v", err)
+	}
+	// Seed auth.go:1-9 evidence into thread & SeenNoveltyKeys via StanceVerify.
+	mode.Store("rebut_verify_seed")
+	rSeed, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud1.AuditID,
+		ThreadID:        stReviseZero.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil || rSeed.Thread.Status != types.ThreadOpen {
+		t.Fatalf("Discuss(rebut seed evidence): resp=%+v err=%v", rSeed, err)
+	}
+	// Now ALL reviewers emit REVISE inspecting the already-seen auth.go:1-9 without adding novel keys!
+	mode.Store("rebut_revise_no_novel_ev")
+	rAllReviseZero, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud1.AuditID,
+		ThreadID:        stReviseZero.Thread.ID,
+		TargetReviewers: []string{"rA", "rB"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut all REVISE zero novelty): %v", err)
+	}
+	if rAllReviseZero.Thread.Status != types.ThreadConverged ||
+		rAllReviseZero.Thread.ZeroNoveltyRounds != 1 ||
+		rAllReviseZero.Thread.StopReason != "zero_novelty_converged" ||
+		rAllReviseZero.CollaborationState != types.CollabDecisionPending {
+		t.Fatalf("expected all-REVISE zero-novelty rebuttal to set ZeroNoveltyRounds=1 and zero_novelty_converged, got state=%s status=%s stop=%q zero=%d",
+			rAllReviseZero.CollaborationState, rAllReviseZero.Thread.Status, rAllReviseZero.Thread.StopReason, rAllReviseZero.Thread.ZeroNoveltyRounds)
 	}
 
 	// (b) Repeated proposal keys at MaxRounds return CONVERGED (0 conflicts) / STALLED (with conflicts) instead of UNRESOLVED!
@@ -1429,13 +1588,31 @@ func TestPhase3Batch1F003PreserveOpenConflictsOnReviseAndMultiClaimWithdraw(t *t
 					},
 				}, evClaim2Only, nil)
 
-			case "rebut_withdraw_one_only":
+			case "rebut_withdraw_ambiguous":
 				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
 					Stance:            types.StanceWithdraw,
-					Content:           "Freshly inspected ValidateSig at auth.go:29; withdrawing F-002 only while keeping F-001 open.",
+					Content:           "I withdraw F-002 and keep F-001 open after inspecting both locations.",
 					ConclusionChanged: true,
-					CitedLocations:    []string{"auth.go:29"},
-				}, evClaim2Only, nil)
+					CitedLocations:    []string{"auth.go:2", "auth.go:29"},
+				}, evAll, nil)
+
+			case "rebut_withdraw_target_f002":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceWithdraw,
+					Content:           "I withdraw F-002 and keep F-001 open after inspecting both locations.",
+					ConclusionChanged: true,
+					CitedLocations:    []string{"auth.go:2", "auth.go:29"},
+					TargetFindingIDs:  []string{"F-002"},
+				}, evAll, nil)
+
+			case "rebut_resolve_c1_explicit":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:              types.StanceWithdraw,
+					Content:             "Now withdrawing remaining claim.",
+					ConclusionChanged:   true,
+					CitedLocations:      []string{"auth.go:2"},
+					ResolvedConflictIDs: []string{"fnd:r1:rB:F-001#1"},
+				}, evAll, nil)
 
 			default:
 				return engine.RoundOutcome{}, fmt.Errorf("unexpected mode %q", mode.Load())
@@ -1496,7 +1673,7 @@ func TestPhase3Batch1F003PreserveOpenConflictsOnReviseAndMultiClaimWithdraw(t *t
 		t.Fatalf("REVISE must not record ResolvedConflictIDs, got %v", lastRevMsg.ResolvedConflictIDs)
 	}
 
-	// (b) Same reviewer owns 2 open conflicts: withdrawing F-002 resolves ONLY c2Peer and preserves c1Peer!
+	// (b) Same reviewer owns 2 open conflicts:
 	stMulti, err := svc.Discuss(ctx, transport.DiscussRequest{
 		Action:          "start",
 		AuditID:         aud.AuditID,
@@ -1509,7 +1686,34 @@ func TestPhase3Batch1F003PreserveOpenConflictsOnReviseAndMultiClaimWithdraw(t *t
 	if !slices.Equal(stMulti.Thread.OpenConflictIDs, []string{c1Peer, c2Peer}) {
 		t.Fatalf("expected both open conflicts [%s %s], got %v", c1Peer, c2Peer, stMulti.Thread.OpenConflictIDs)
 	}
-	mode.Store("rebut_withdraw_one_only")
+
+	// (b1) Ambiguous withdrawal: mentions both in prose, freshly inspects and cites BOTH,
+	// and omits target_finding_ids / resolved_conflict_ids -> BOTH conflicts MUST stay OPEN!
+	mode.Store("rebut_withdraw_ambiguous")
+	rebAmb, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud.AuditID,
+		ThreadID:        stMulti.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut ambiguous withdraw): %v", err)
+	}
+	if rebAmb.Thread.Status != types.ThreadOpen {
+		t.Fatalf("ambiguous withdraw must keep thread OPEN, got %s", rebAmb.Thread.Status)
+	}
+	if !slices.Equal(rebAmb.Thread.OpenConflictIDs, []string{c1Peer, c2Peer}) {
+		t.Fatalf("ambiguous withdraw without structured targets resolved conflicts unexpectedly! got=%v want=[%s %s]",
+			rebAmb.Thread.OpenConflictIDs, c1Peer, c2Peer)
+	}
+	lastAmbMsg := rebAmb.Thread.Messages[len(rebAmb.Thread.Messages)-1]
+	if len(lastAmbMsg.ResolvedConflictIDs) != 0 {
+		t.Fatalf("ambiguous withdraw must record 0 ResolvedConflictIDs, got %v", lastAmbMsg.ResolvedConflictIDs)
+	}
+
+	// (b2) Partial withdrawal with explicit target_finding_ids=["F-002"] while prose mentions both
+	// and fresh evidence + citations cover BOTH -> resolves ONLY c2Peer and preserves c1Peer!
+	mode.Store("rebut_withdraw_target_f002")
 	rebMulti, err := svc.Discuss(ctx, transport.DiscussRequest{
 		Action:          "rebut",
 		AuditID:         aud.AuditID,
@@ -1517,7 +1721,7 @@ func TestPhase3Batch1F003PreserveOpenConflictsOnReviseAndMultiClaimWithdraw(t *t
 		TargetReviewers: []string{"rA"},
 	}, nil)
 	if err != nil {
-		t.Fatalf("Discuss(rebut withdraw F-002 only): %v", err)
+		t.Fatalf("Discuss(rebut withdraw F-002 via target_finding_ids): %v", err)
 	}
 	if rebMulti.Thread.Status != types.ThreadOpen {
 		t.Fatalf("withdrawing 1 of 2 conflicts must keep thread OPEN, got %s", rebMulti.Thread.Status)
@@ -1529,6 +1733,25 @@ func TestPhase3Batch1F003PreserveOpenConflictsOnReviseAndMultiClaimWithdraw(t *t
 	lastMultiMsg := rebMulti.Thread.Messages[len(rebMulti.Thread.Messages)-1]
 	if !slices.Equal(lastMultiMsg.ResolvedConflictIDs, []string{c2Peer}) {
 		t.Fatalf("expected ResolvedConflictIDs=[%s], got %v", c2Peer, lastMultiMsg.ResolvedConflictIDs)
+	}
+
+	// (b3) Resolving remaining c1Peer via explicit resolved_conflict_ids resolves it cleanly!
+	mode.Store("rebut_resolve_c1_explicit")
+	rebFinal, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud.AuditID,
+		ThreadID:        stMulti.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut resolve c1 via resolved_conflict_ids): %v", err)
+	}
+	if len(rebFinal.Thread.OpenConflictIDs) != 0 {
+		t.Fatalf("expected all conflicts resolved after explicit resolved_conflict_ids, got %v", rebFinal.Thread.OpenConflictIDs)
+	}
+	lastFinalMsg := rebFinal.Thread.Messages[len(rebFinal.Thread.Messages)-1]
+	if !slices.Equal(lastFinalMsg.ResolvedConflictIDs, []string{c1Peer}) {
+		t.Fatalf("expected ResolvedConflictIDs=[%s], got %v", c1Peer, lastFinalMsg.ResolvedConflictIDs)
 	}
 }
 

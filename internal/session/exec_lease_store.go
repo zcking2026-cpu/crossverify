@@ -74,6 +74,12 @@ func (e *ExecutionLeaseStore) SetClock(fn func() time.Time) {
 	e.now = fn
 }
 
+// SetNowFunc overrides the UTC clock source for deterministic testing.
+// Alias for SetClock.
+func (e *ExecutionLeaseStore) SetNowFunc(fn func() time.Time) {
+	e.SetClock(fn)
+}
+
 // SetPIDAlive overrides the PID-liveness predicate for deterministic testing.
 func (e *ExecutionLeaseStore) SetPIDAlive(fn func(int) bool) {
 	if e == nil {
@@ -200,14 +206,6 @@ func isLeasePromoting(lease *types.WorkspaceExecutionLease) bool {
 	return lease != nil && lease.PromotionIntent != nil && lease.PromotionIntent.Status == types.PromotionIntentPromoting
 }
 
-func isLeaseExpired(lease *types.WorkspaceExecutionLease, now time.Time) bool {
-	if lease == nil || lease.LeaseTTLSeconds <= 0 {
-		return false
-	}
-	expiresAt := lease.HeartbeatAt.Add(time.Duration(lease.LeaseTTLSeconds) * time.Second)
-	return !now.Before(expiresAt)
-}
-
 func mintLeaseToken(prefix string) (string, error) {
 	hexPart, err := cryptoRandHex(16)
 	if err != nil {
@@ -311,11 +309,12 @@ func (e *ExecutionLeaseStore) withExistingLeaseLock(wsHash string, fn func(targe
 
 // AcquireLease acquires an exclusive per-request execution lease for wsHash under write lock,
 // minting a fresh OwnerToken on every acquisition. Any second AcquireLease while a live
-// non-expired lease (or active recovery claim) exists fails closed with ErrWorkspaceLeaseBusy —
-// even if OwnerPID and AttemptID match. Quarantined leases fail closed with
-// ErrWorkspaceLeaseQuarantined, dead-PID PROMOTING leases are quarantined immediately and fail
-// closed with ErrWorkspaceLeaseQuarantined, and dead/expired non-promoting leases without an
-// active recovery claim are cleanly replaced.
+// owner process holds an ACTIVE lease (or while an active recovery claim exists) fails closed
+// with ErrWorkspaceLeaseBusy — even if OwnerPID and AttemptID match or wall-clock time has
+// passed LeaseTTLSeconds. Quarantined leases fail closed with ErrWorkspaceLeaseQuarantined,
+// dead-PID PROMOTING leases are quarantined immediately and fail closed with
+// ErrWorkspaceLeaseQuarantined, and dead-PID non-promoting leases without an active recovery
+// claim are cleanly replaced.
 func (e *ExecutionLeaseStore) AcquireLease(wsHash, canonicalWS, auditID, taskID, attemptID string, ttlSeconds int) (*types.WorkspaceExecutionLease, error) {
 	target, err := e.LeasePath(wsHash)
 	if err != nil {
@@ -352,10 +351,8 @@ func (e *ExecutionLeaseStore) AcquireLease(wsHash, canonicalWS, auditID, taskID,
 						ErrWorkspaceLeaseBusy, wsHash, existing.RecoveryPID, existing.RecoveryAttemptID)
 				}
 				if e.isOwnerAlive(existing.OwnerPID) {
-					if !isLeaseExpired(&existing, now) || isLeasePromoting(&existing) {
-						return fmt.Errorf("%w: workspace %s owned by pid %d (attempt %s)",
-							ErrWorkspaceLeaseBusy, wsHash, existing.OwnerPID, existing.AttemptID)
-					}
+					return fmt.Errorf("%w: workspace %s owned by pid %d (attempt %s)",
+						ErrWorkspaceLeaseBusy, wsHash, existing.OwnerPID, existing.AttemptID)
 				} else if isLeasePromoting(&existing) {
 					quarantineDeadPromotingLease(&existing, now)
 					if err := persistLeaseLocked(target, wsHash, &existing); err != nil {
@@ -610,10 +607,11 @@ func (e *ExecutionLeaseStore) QuarantineLease(wsHash, attemptID, ownerToken, rea
 // ClaimRecoveryLease atomically acquires an exclusive recovery claim bound to
 // (wsHash, auditID, taskID, attemptID) under the lease write lock so rollback/recovery
 // cannot race with a live writer, a concurrent recovery caller, or an unrelated attempt's
-// quarantine. When no lease exists on disk, it creates a recovery-claimed quarantined
-// lease record and returns (recoveryToken, nil, nil). When an eligible lease exists on
-// disk, it stamps RecoveryToken, RecoveryPID, RecoveryAttemptID, and RecoveryAcquiredAt
-// and returns (recoveryToken, snapshot, nil).
+// quarantine. It durably persists RollbackStarted = true alongside the recovery claim before
+// returning. When no lease exists on disk, it creates a recovery-claimed quarantined lease
+// record and returns (recoveryToken, nil, nil). When an eligible lease exists on disk, it
+// stamps RollbackStarted = true, RecoveryToken, RecoveryPID, RecoveryAttemptID, and
+// RecoveryAcquiredAt and returns (recoveryToken, snapshot, nil).
 func (e *ExecutionLeaseStore) ClaimRecoveryLease(wsHash, auditID, taskID, attemptID string, pid int) (string, *types.WorkspaceExecutionLease, error) {
 	target, err := e.LeasePath(wsHash)
 	if err != nil {
@@ -666,6 +664,7 @@ func (e *ExecutionLeaseStore) ClaimRecoveryLease(wsHash, auditID, taskID, attemp
 				RecoveryPID:        pid,
 				RecoveryAttemptID:  attemptID,
 				RecoveryAcquiredAt: &recAt,
+				RollbackStarted:    true,
 				AcquiredAt:         now,
 				HeartbeatAt:        now,
 			}
@@ -684,7 +683,7 @@ func (e *ExecutionLeaseStore) ClaimRecoveryLease(wsHash, auditID, taskID, attemp
 
 		switch existing.Status {
 		case types.WorkspaceLeaseActive:
-			if e.isOwnerAlive(existing.OwnerPID) && (!isLeaseExpired(&existing, now) || isLeasePromoting(&existing)) {
+			if e.isOwnerAlive(existing.OwnerPID) {
 				return fmt.Errorf("%w: workspace %s lease is ACTIVE with live pid %d (attempt %s)",
 					ErrWorkspaceLeaseBusy, wsHash, existing.OwnerPID, existing.AttemptID)
 			}
@@ -706,7 +705,7 @@ func (e *ExecutionLeaseStore) ClaimRecoveryLease(wsHash, auditID, taskID, attemp
 			} else if existing.PromotionIntent != nil {
 				return verifyLeaseTargetBinding(wsHash, &existing, auditID, taskID, attemptID)
 			} else {
-				// Dead/expired non-promoting lease with no promotion intent for another attempt:
+				// Dead non-promoting lease with no promotion intent for another attempt:
 				// replace cleanly with a fresh recovery-claimed lease record.
 				lease := types.WorkspaceExecutionLease{
 					WorkspaceHash:      wsHash,
@@ -719,6 +718,7 @@ func (e *ExecutionLeaseStore) ClaimRecoveryLease(wsHash, auditID, taskID, attemp
 					RecoveryPID:        pid,
 					RecoveryAttemptID:  attemptID,
 					RecoveryAcquiredAt: &recAt,
+					RollbackStarted:    true,
 					AcquiredAt:         now,
 					HeartbeatAt:        now,
 				}
@@ -747,6 +747,7 @@ func (e *ExecutionLeaseStore) ClaimRecoveryLease(wsHash, auditID, taskID, attemp
 		existing.RecoveryPID = pid
 		existing.RecoveryAttemptID = attemptID
 		existing.RecoveryAcquiredAt = &recAt
+		existing.RollbackStarted = true
 		if err := persistLeaseLocked(target, wsHash, &existing); err != nil {
 			return err
 		}
@@ -762,9 +763,9 @@ func (e *ExecutionLeaseStore) ClaimRecoveryLease(wsHash, auditID, taskID, attemp
 
 // CompleteRecoveryLease finalizes a recovery claim held by recoveryToken for
 // (wsHash, auditID, taskID, attemptID) under the lease write lock.
-// If clearQuarantine is true, the lease file is removed cleanly; if false, only the
-// recovery claim fields are cleared while preserving WorkspaceLeaseQuarantined (and
-// updating QuarantinedReason when updatedReason is non-empty).
+// If clearQuarantine is true, the lease file is removed cleanly; if false, only the live
+// recovery claim fields are cleared while preserving WorkspaceLeaseQuarantined and
+// RollbackStarted (and updating QuarantinedReason when updatedReason is non-empty).
 func (e *ExecutionLeaseStore) CompleteRecoveryLease(
 	wsHash, auditID, taskID, attemptID, recoveryToken string,
 	clearQuarantine bool,
@@ -911,7 +912,8 @@ func (e *ExecutionLeaseStore) LoadLeaseArtifactFree(wsHash string) (*types.Works
 
 // RecoverAllLeases scans <sessionsDir>/locks/exec_*.json without creating any missing
 // directories. Under each lease's write lock:
-//   - Existing QUARANTINED leases are returned in quarantined (clearing any dead-PID recovery claims).
+//   - Existing QUARANTINED leases are returned in quarantined (clearing any dead-PID recovery claims
+//     while preserving RollbackStarted).
 //   - Dead-PID PROMOTING leases are transitioned atomically to QUARANTINED + PROMOTION_INTERRUPTED
 //     (preserving PromotionIntent) and returned in quarantined.
 //   - Dead-PID non-promoting leases are removed and their prior snapshots returned in releasedDead.

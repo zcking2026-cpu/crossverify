@@ -487,11 +487,11 @@ func hashLFNormalizedGitBlobFile(filePath string, rawSize int64, useSHA256 bool,
 }
 
 // MaterializeSnapshotDir copies non-sensitive regular workspace files (skipping .git,
-// default/project deny_globs, and symlinks during full workspace walks) into an isolated
-// temporary directory, hashes every materialized file, verifies expectedHashes (supporting
-// both raw 64-hex SHA-256 digests and Git blob object IDs "git:<40hex>"/"git:<64hex>", and
-// requiring exact full path-set agreement when len(filesToCopy)==0 && expectedHashes!=nil),
-// and computes composite SnapshotSHA.
+// excluded workspace directories via sb.ShouldSkipDir, default/project deny_globs, and
+// symlinks during full workspace walks) into an isolated temporary directory, hashes every
+// materialized file, verifies expectedHashes (supporting both raw 64-hex SHA-256 digests
+// and Git blob object IDs "git:<40hex>"/"git:<64hex>", and requiring exact full path-set
+// agreement when len(filesToCopy)==0 && expectedHashes!=nil), and computes composite SnapshotSHA.
 func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes map[string]string, extraDenyGlobs ...string) (*MaterializedSnapshot, error) {
 	if strings.TrimSpace(srcRoot) == "" {
 		return nil, errors.New("srcRoot is required")
@@ -691,6 +691,21 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 	walkSubtree := func(startAbs string, strictExplicit bool) error {
 		return filepath.WalkDir(startAbs, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
+				if p != canonRoot {
+					if rel, rerr := filepath.Rel(canonRoot, p); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+						relSlash := filepath.ToSlash(rel)
+						name := filepath.Base(p)
+						if d != nil && d.Name() != "" {
+							name = d.Name()
+						}
+						if isSensitiveTreePath(sb, relSlash) || name == ".git" || (!strictExplicit && (d == nil || d.IsDir()) && sb.ShouldSkipDir(relSlash, name)) {
+							if d != nil && d.IsDir() {
+								return filepath.SkipDir
+							}
+							return nil
+						}
+					}
+				}
 				return walkErr
 			}
 			if p == canonRoot {
@@ -706,6 +721,9 @@ func MaterializeSnapshotDir(srcRoot string, filesToCopy []string, expectedHashes
 					return filepath.SkipDir
 				}
 				return nil
+			}
+			if !strictExplicit && d.IsDir() && sb.ShouldSkipDir(relSlash, d.Name()) {
+				return filepath.SkipDir
 			}
 
 			linfo, lerr := os.Lstat(p)

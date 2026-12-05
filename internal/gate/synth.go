@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"crossverify/internal/types"
 )
@@ -425,6 +426,7 @@ type concreteValue struct {
 	key           string
 	keyTokens     map[string]struct{}
 	normVal       string
+	exactVal      string
 	raw           string
 	ctxTokens     map[string]struct{}
 	subjectTokens map[string]struct{}
@@ -681,34 +683,58 @@ func stripLocationEcho(text, rawLoc, normFile string) string {
 	rawTrim := strings.TrimSpace(strings.Trim(rawLoc, "`\"'"))
 	var b strings.Builder
 	b.Grow(len(text))
-	for _, field := range strings.Fields(text) {
-		trimmed := strings.Trim(field, "`\"'()[]{}")
-		trimmed = strings.TrimRight(trimmed, ".:,;!?")
-		if trimmed == "" {
+	prevEnd := -1
+	droppedSincePrev := false
+	for i := 0; i < len(text); {
+		r, sz := utf8.DecodeRuneInString(text[i:])
+		if unicode.IsSpace(r) {
+			i += sz
 			continue
 		}
+		tokStart := i
+		i += sz
+		for i < len(text) {
+			r, sz = utf8.DecodeRuneInString(text[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			i += sz
+		}
+		tokEnd := i
+		field := text[tokStart:tokEnd]
+		trimmed := strings.Trim(field, "`\"'()[]{}")
+		trimmed = strings.TrimRight(trimmed, ".:,;!?")
 		isLocEcho := false
-		if rawTrim != "" && strings.EqualFold(trimmed, rawTrim) {
-			isLocEcho = true
-		} else if normFile != "" {
-			cand := filepath.ToSlash(trimmed)
-			cand = strings.TrimPrefix(cand, "./")
-			if cand == normFile {
+		if trimmed != "" {
+			if rawTrim != "" && strings.EqualFold(trimmed, rawTrim) {
 				isLocEcho = true
-			} else if pathPart, _, _, valid := splitLocationLineSuffix(cand); valid && pathPart != "" {
-				normPart := strings.TrimPrefix(filepath.ToSlash(pathPart), "./")
-				if normPart == normFile || strings.HasSuffix(normPart, "/"+normFile) {
+			} else if normFile != "" {
+				cand := filepath.ToSlash(trimmed)
+				cand = strings.TrimPrefix(cand, "./")
+				if cand == normFile {
 					isLocEcho = true
+				} else if pathPart, _, _, valid := splitLocationLineSuffix(cand); valid && pathPart != "" {
+					normPart := strings.TrimPrefix(filepath.ToSlash(pathPart), "./")
+					if normPart == normFile || strings.HasSuffix(normPart, "/"+normFile) {
+						isLocEcho = true
+					}
 				}
 			}
 		}
 		if isLocEcho {
+			droppedSincePrev = true
 			continue
 		}
-		if b.Len() > 0 {
-			b.WriteByte(' ')
+		if prevEnd >= 0 {
+			if droppedSincePrev {
+				b.WriteByte(' ')
+			} else {
+				b.WriteString(text[prevEnd:tokStart])
+			}
 		}
 		b.WriteString(field)
+		prevEnd = tokEnd
+		droppedSincePrev = false
 	}
 	return b.String()
 }
@@ -1199,6 +1225,7 @@ func extractConcreteValues(text string) []concreteValue {
 		start, end int
 		kind       concreteValueKind
 		normVal    string
+		exactVal   string
 		raw        string
 	}
 	var spans []valSpan
@@ -1231,15 +1258,16 @@ func extractConcreteValues(text string) []concreteValue {
 			}
 		}
 		norm := strings.ToLower(strings.Join(strings.Fields(inner), " "))
-		if norm == "" {
+		if inner == "" {
 			continue
 		}
 		spans = append(spans, valSpan{
-			start:   start,
-			end:     end,
-			kind:    valQuoted,
-			normVal: norm,
-			raw:     text[start:end],
+			start:    start,
+			end:      end,
+			kind:     valQuoted,
+			normVal:  norm,
+			exactVal: inner,
+			raw:      text[start:end],
 		})
 	}
 
@@ -1429,6 +1457,9 @@ func extractConcreteValues(text string) []concreteValue {
 		if negated {
 			continue
 		}
+		if sp.kind == valQuoted && sp.normVal == "" && key == "" {
+			continue
+		}
 		spanLeft := sp.start
 		if key != "" && keyStart < spanLeft {
 			spanLeft = keyStart
@@ -1455,6 +1486,7 @@ func extractConcreteValues(text string) []concreteValue {
 			key:           key,
 			keyTokens:     keyTokens,
 			normVal:       sp.normVal,
+			exactVal:      sp.exactVal,
 			raw:           sp.raw,
 			ctxTokens:     ctxTokens,
 			subjectTokens: subjectTokens,
@@ -1844,7 +1876,14 @@ func concreteValuesComparable(a, b advisoryFindingMeta, va, vb concreteValue, ov
 }
 
 func concreteValuesMatch(va, vb concreteValue) bool {
-	return va.kind == vb.kind && va.normVal == vb.normVal
+	if va.kind != vb.kind {
+		return false
+	}
+	// Preserve exact case and significant whitespace for quoted literals tied to an explicit setting.
+	if va.kind == valQuoted && (va.key != "" || vb.key != "") {
+		return va.exactVal == vb.exactVal
+	}
+	return va.normVal == vb.normVal
 }
 
 func compareConcreteValues(first, second advisoryFindingMeta, overlap bool) concreteValueComparison {

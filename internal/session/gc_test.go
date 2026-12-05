@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/config"
 	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
@@ -96,6 +97,7 @@ func assertPinnedHasReasonPrefix(t *testing.T, report *GCReport, auditID, prefix
 }
 
 func TestSessionGCLazyZeroArtifactsAndInvalidIDs(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	base := t.TempDir()
 	missingDir := filepath.Join(base, "nonexistent_sessions")
 
@@ -152,6 +154,7 @@ func TestSessionGCLazyZeroArtifactsAndInvalidIDs(t *testing.T) {
 }
 
 func TestSessionGCRoot1ActiveInterruptedLeasesAndTasksPinned(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -312,6 +315,7 @@ func TestSessionGCRoot1ActiveInterruptedLeasesAndTasksPinned(t *testing.T) {
 }
 
 func TestSessionGCRoot2UnexpiredAuthPinnedAndExpiredArchived(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -406,6 +410,7 @@ func TestSessionGCRoot2UnexpiredAuthPinnedAndExpiredArchived(t *testing.T) {
 }
 
 func TestSessionGCRoot3ProvenanceTransitiveClosureAndKnowledgeGraph(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -596,6 +601,7 @@ func TestSessionGCRoot3ProvenanceTransitiveClosureAndKnowledgeGraph(t *testing.T
 }
 
 func TestSessionGCRoot4IdempotencyReceiptsPinnedAndExpiredRetired(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -727,6 +733,7 @@ func TestSessionGCRoot4IdempotencyReceiptsPinnedAndExpiredRetired(t *testing.T) 
 }
 
 func TestSessionGCArchiveFallbackIsolationAndDeleteMode(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -897,6 +904,7 @@ func TestSessionGCArchiveFallbackIsolationAndDeleteMode(t *testing.T) {
 }
 
 func TestSessionGCCrashTmpCleanupAndTamperedBundleFailClosed(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -1032,6 +1040,7 @@ func TestSessionGCCrashTmpCleanupAndTamperedBundleFailClosed(t *testing.T) {
 }
 
 func TestSessionGCDryRunMakesZeroDiskModifications(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -1118,6 +1127,7 @@ func TestSessionGCDryRunMakesZeroDiskModifications(t *testing.T) {
 }
 
 func TestSessionGCConcurrentRaceSafetyAndSymlinkRefusal(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -1295,6 +1305,17 @@ func clearGCPolicyTestEnv(t *testing.T) {
 	t.Setenv("CROSSVERIFY_CONFIG", "")
 }
 
+func isolateGCOperatorConfigEnv(t *testing.T) string {
+	t.Helper()
+	clearGCPolicyTestEnv(t)
+	opHome := t.TempDir()
+	t.Setenv("APPDATA", opHome)
+	t.Setenv("USERPROFILE", opHome)
+	t.Setenv("XDG_CONFIG_HOME", opHome)
+	t.Setenv("HOME", opHome)
+	return opHome
+}
+
 func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
 	clearGCPolicyTestEnv(t)
 
@@ -1341,7 +1362,7 @@ func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
 	// 1. Explicit operator config with pass_ttl_minutes: 1440 (24h) and human_approval_ttl_minutes: 1440 (24h)
 	//    with MaxAge: 1h retains BOTH 9h-old PASS and 9h-old HumanApproval sessions, while archiving 25h-old and non-auth FAIL sessions.
 	t.Run("operator_config_24h_ttls_retain_9h_pass_and_approval", func(t *testing.T) {
-		clearGCPolicyTestEnv(t)
+		isolateGCOperatorConfigEnv(t)
 		sessionsDir := t.TempDir()
 		store, err := NewStore(sessionsDir)
 		if err != nil {
@@ -1383,15 +1404,12 @@ func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
 
 	// 2. Default sessionsDir automatically resolves OperatorConfigPath() when PolicyConfigPath is omitted.
 	t.Run("default_sessions_dir_uses_operator_config_path", func(t *testing.T) {
-		clearGCPolicyTestEnv(t)
-		opHome := t.TempDir()
-		if runtime.GOOS == "windows" {
-			t.Setenv("APPDATA", opHome)
-			t.Setenv("USERPROFILE", opHome)
-		} else {
-			t.Setenv("HOME", opHome)
+		isolateGCOperatorConfigEnv(t)
+		opPath, err := config.OperatorConfigPath()
+		if err != nil {
+			t.Fatalf("OperatorConfigPath: %v", err)
 		}
-		opCfgDir := filepath.Dir(DefaultSessionsDir())
+		opCfgDir := filepath.Dir(opPath)
 		if err := os.MkdirAll(opCfgDir, 0o700); err != nil {
 			t.Fatalf("MkdirAll opCfgDir: %v", err)
 		}
@@ -1400,7 +1418,7 @@ func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
   pass_ttl_minutes: 1440
   human_approval_ttl_minutes: 1440
 `
-		if err := os.WriteFile(filepath.Join(opCfgDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		if err := os.WriteFile(opPath, []byte(cfgYAML), 0o600); err != nil {
 			t.Fatalf("write operator config.yaml: %v", err)
 		}
 
@@ -1427,9 +1445,95 @@ func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
 		}
 	})
 
+	// 2b. Custom sessionsDir (e.g. CROSSVERIFY_SESSIONS_DIR / --sessions-dir) ALSO resolves
+	//     OperatorConfigPath() when PolicyConfigPath is omitted (Batch 3 F-003).
+	t.Run("custom_sessions_dir_uses_operator_config_path", func(t *testing.T) {
+		isolateGCOperatorConfigEnv(t)
+		opPath, err := config.OperatorConfigPath()
+		if err != nil {
+			t.Fatalf("OperatorConfigPath: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(opPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll opCfgDir: %v", err)
+		}
+		cfgYAML := `git_policy:
+  mode: protected
+  pass_ttl_minutes: 1440
+  human_approval_ttl_minutes: 1440
+`
+		if err := os.WriteFile(opPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write operator config.yaml: %v", err)
+		}
+
+		customSessionsDir := filepath.Join(t.TempDir(), "custom_sessions")
+		if filepath.Clean(customSessionsDir) == filepath.Clean(DefaultSessionsDir()) {
+			t.Fatalf("expected custom sessions dir distinct from DefaultSessionsDir()")
+		}
+		store, err := NewStore(customSessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore custom: %v", err)
+		}
+		seedAuthSessions(t, store)
+
+		report, err := RunSessionGC(customSessionsDir, GCOptions{
+			MaxAge:  1 * time.Hour,
+			Archive: true,
+			Now:     now,
+		})
+		if err != nil {
+			t.Fatalf("RunSessionGC custom: %v", err)
+		}
+		if !store.SessionExists("aud_ttl_pass_9h") || !store.SessionExists("aud_ttl_ha_9h") {
+			t.Fatalf("expected 9h PASS and HumanApproval in custom sessionsDir retained via OperatorConfigPath()")
+		}
+		assertPinnedHasReasonPrefix(t, report, "aud_ttl_pass_9h", "root2:unexpired_pass_binding")
+		assertPinnedHasReasonPrefix(t, report, "aud_ttl_ha_9h", "root2:unexpired_human_approval")
+
+		wantArchived := []string{"aud_ttl_fail_9h", "aud_ttl_ha_25h", "aud_ttl_pass_25h"}
+		if !reflect.DeepEqual(report.Archived, wantArchived) {
+			t.Fatalf("Archived = %v, want %v", report.Archived, wantArchived)
+		}
+	})
+
+	// 2c. Custom sessionsDir with no operator config file on disk (os.ErrNotExist) uses default 480m TTL cleanly.
+	t.Run("custom_sessions_dir_absent_operator_config_uses_defaults", func(t *testing.T) {
+		isolateGCOperatorConfigEnv(t)
+		customSessionsDir := filepath.Join(t.TempDir(), "custom_sessions_no_cfg")
+		store, err := NewStore(customSessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore custom: %v", err)
+		}
+		fourHoursAgo := now.Add(-4 * time.Hour)
+		pass4h := saveGCSessionFixture(t, store, "aud_ttl_pass_4h", types.JobCompleted, types.VerdictPass, fourHoursAgo)
+		BindPassSnapshot(pass4h, gcCtx, "v2.0", "ev_pass_4h", fourHoursAgo)
+		if err := store.Save(pass4h); err != nil {
+			t.Fatalf("Save pass4h: %v", err)
+		}
+		seedAuthSessions(t, store)
+
+		report, err := RunSessionGC(customSessionsDir, GCOptions{
+			MaxAge:  1 * time.Hour,
+			Archive: true,
+			Now:     now,
+		})
+		if err != nil {
+			t.Fatalf("RunSessionGC custom without operator config: %v", err)
+		}
+		if len(report.Warnings) != 0 {
+			t.Fatalf("expected zero warnings when operator config does not exist, got %v", report.Warnings)
+		}
+		if !store.SessionExists("aud_ttl_pass_4h") {
+			t.Fatalf("expected 4h PASS retained under 480m default")
+		}
+		assertPinnedHasReasonPrefix(t, report, "aud_ttl_pass_4h", "root2:unexpired_pass_binding")
+		if store.SessionExists("aud_ttl_pass_9h") || store.SessionExists("aud_ttl_ha_9h") {
+			t.Fatalf("expected 9h PASS/HA archived under 480m default when operator config absent")
+		}
+	})
+
 	// 3. CROSSVERIFY_HOOK_MAX_AGE_MINUTES and explicit opts.AuthMaxTTL both extend retention floor.
 	t.Run("env_override_and_opts_auth_max_ttl_floor", func(t *testing.T) {
-		clearGCPolicyTestEnv(t)
+		isolateGCOperatorConfigEnv(t)
 		sessionsDir := t.TempDir()
 		store, err := NewStore(sessionsDir)
 		if err != nil {
@@ -1515,7 +1619,7 @@ func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				clearGCPolicyTestEnv(t)
+				isolateGCOperatorConfigEnv(t)
 				for k, v := range tc.env {
 					t.Setenv(k, v)
 				}
@@ -1545,8 +1649,84 @@ func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
 			})
 		}
 
+		// Custom sessionsDir with empty PolicyConfigPath must ALSO fail safe when OperatorConfigPath() is invalid YAML.
+		t.Run("custom_sessions_dir_invalid_operator_config_fails_safe", func(t *testing.T) {
+			isolateGCOperatorConfigEnv(t)
+			opPath, err := config.OperatorConfigPath()
+			if err != nil {
+				t.Fatalf("OperatorConfigPath: %v", err)
+			}
+			if err := os.MkdirAll(filepath.Dir(opPath), 0o700); err != nil {
+				t.Fatalf("MkdirAll opCfgDir: %v", err)
+			}
+			if err := os.WriteFile(opPath, []byte("git_policy:\n  mode: invalid_mode\n"), 0o600); err != nil {
+				t.Fatalf("write invalid operator config: %v", err)
+			}
+
+			sessionsDir := filepath.Join(t.TempDir(), "custom_bad_cfg")
+			store, err := NewStore(sessionsDir)
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+			seedAuthSessions(t, store)
+
+			report, err := RunSessionGC(sessionsDir, GCOptions{MaxAge: 1 * time.Hour, Archive: true, Now: now})
+			if err != nil {
+				t.Fatalf("RunSessionGC: %v", err)
+			}
+			for _, id := range []string{"aud_ttl_pass_9h", "aud_ttl_ha_9h", "aud_ttl_pass_25h", "aud_ttl_ha_25h"} {
+				if !store.SessionExists(id) {
+					t.Fatalf("expected auth candidate %s retained fail-safe", id)
+				}
+				assertPinnedHasReasonPrefix(t, report, id, "root2:unverified_auth_policy")
+			}
+			if !reflect.DeepEqual(report.Archived, []string{"aud_ttl_fail_9h"}) {
+				t.Fatalf("Archived = %v, want [aud_ttl_fail_9h]", report.Archived)
+			}
+		})
+
+		// Custom sessionsDir with empty PolicyConfigPath must fail safe when OperatorConfigPath() is a symlink.
+		t.Run("custom_sessions_dir_symlinked_operator_config_fails_safe", func(t *testing.T) {
+			isolateGCOperatorConfigEnv(t)
+			opPath, err := config.OperatorConfigPath()
+			if err != nil {
+				t.Fatalf("OperatorConfigPath: %v", err)
+			}
+			if err := os.MkdirAll(filepath.Dir(opPath), 0o700); err != nil {
+				t.Fatalf("MkdirAll opCfgDir: %v", err)
+			}
+			realCfg := filepath.Join(t.TempDir(), "real_config.yaml")
+			if err := os.WriteFile(realCfg, []byte("git_policy:\n  mode: protected\n  pass_ttl_minutes: 1440\n"), 0o600); err != nil {
+				t.Fatalf("write real_config.yaml: %v", err)
+			}
+			if err := os.Symlink(realCfg, opPath); err != nil {
+				t.Skipf("symlink creation unsupported in this environment: %v", err)
+			}
+
+			sessionsDir := filepath.Join(t.TempDir(), "custom_sym_cfg")
+			store, err := NewStore(sessionsDir)
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+			seedAuthSessions(t, store)
+
+			report, err := RunSessionGC(sessionsDir, GCOptions{MaxAge: 1 * time.Hour, Archive: true, Now: now})
+			if err != nil {
+				t.Fatalf("RunSessionGC: %v", err)
+			}
+			for _, id := range []string{"aud_ttl_pass_9h", "aud_ttl_ha_9h", "aud_ttl_pass_25h", "aud_ttl_ha_25h"} {
+				if !store.SessionExists(id) {
+					t.Fatalf("expected auth candidate %s retained fail-safe on symlinked config", id)
+				}
+				assertPinnedHasReasonPrefix(t, report, id, "root2:unverified_auth_policy")
+			}
+			if !reflect.DeepEqual(report.Archived, []string{"aud_ttl_fail_9h"}) {
+				t.Fatalf("Archived = %v, want [aud_ttl_fail_9h]", report.Archived)
+			}
+		})
+
 		// Also verify locked recheck (reverifyUnderLock) catches policy invalidation directly.
-		clearGCPolicyTestEnv(t)
+		isolateGCOperatorConfigEnv(t)
 		sessionsDir := t.TempDir()
 		store, err := NewStore(sessionsDir)
 		if err != nil {
@@ -1561,7 +1741,7 @@ func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
 				return serr
 			}
 			cand := projectAuthCandidateFromSession(freshSess)
-			if pin, _ := hasEligibleUnexpiredPassBindingWithTTL(cand, now, resolveGCAuthTTLPolicy(sessionsDir, recheckOpts)); pin {
+			if pin, _ := hasEligibleUnexpiredPassBindingWithTTL(cand, now, resolveGCAuthTTLPolicy(recheckOpts)); pin {
 				return errSessionBecamePinned
 			}
 			return nil

@@ -1032,3 +1032,173 @@ func TestSynthesizeAdvisoryMatchingConcreteValuesDuplicateAndRefinement(t *testi
 		t.Fatalf("expected RelationRefinement when matching value is enriched with impact/fix, got %+v", synRef.AdvisoryLinks)
 	}
 }
+
+func TestSynthesizeAdvisoryQuotedSettingCaseAndWhitespaceSensitivity(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+		"gemini": "google/gemini-2.5-pro",
+	}
+
+	// 1. Same setting with quoted literals differing only by case or significant whitespace -> RelationConflict, never clustered.
+	for _, tc := range []struct {
+		name string
+		sumA string
+		sumB string
+	}{
+		{
+			name: "case_difference",
+			sumA: `Set routePrefix="/API" for gateway routes`,
+			sumB: `Set routePrefix="/api" for gateway routes`,
+		},
+		{
+			name: "leading_trailing_whitespace_difference",
+			sumA: `Set prefix=" /api " for gateway routes`,
+			sumB: `Set prefix="/api" for gateway routes`,
+		},
+		{
+			name: "multi_space_difference",
+			sumA: `Set prefix="  /api  " for gateway routes`,
+			sumB: `Set prefix=" /api " for gateway routes`,
+		},
+		{
+			name: "header_whitespace_difference",
+			sumA: `Set header=" X-Token " on request`,
+			sumB: `Set header="X-Token" on request`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {
+						Verdict: types.VerdictFail,
+						Findings: []types.Finding{{
+							ID:       "F-001",
+							Stage:    2,
+							Severity: types.SeverityHigh,
+							Status:   types.StatusOpen,
+							Location: "internal/router.go:25",
+							Summary:  tc.sumA,
+						}},
+					},
+					"codex": {
+						Verdict: types.VerdictFail,
+						Findings: []types.Finding{{
+							ID:       "C-001",
+							Stage:    2,
+							Severity: types.SeverityHigh,
+							Status:   types.StatusOpen,
+							Location: "internal/router.go:25",
+							Summary:  tc.sumB,
+						}},
+					},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			for _, rel := range syn.AdvisoryLinks {
+				if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+					t.Fatalf("%s: differing quoted setting values must never enter duplicate/refinement cluster: %+v", tc.name, rel)
+				}
+			}
+			if len(syn.AdvisoryLinks) != 1 || syn.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+				t.Fatalf("%s: expected 1 RelationConflict, got %+v", tc.name, syn.AdvisoryLinks)
+			}
+		})
+	}
+
+	// 2. Identical exact case-sensitive quoted literals still cluster cleanly as duplicate.
+	synDup := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Set routePrefix="/API" for gateway routes`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Keep routePrefix="/API" for gateway routes`,
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synDup.AdvisoryLinks) != 1 || synDup.AdvisoryLinks[0].RelationKind != types.RelationDuplicate {
+		t.Fatalf("identical case-sensitive quoted literals must cluster as RelationDuplicate, got %+v", synDup.AdvisoryLinks)
+	}
+
+	// 3. 3-model separation: two identical "/API" cluster as duplicate; differing "/api" only produces conflicts.
+	syn3 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Set routePrefix="/API" for gateway routes`,
+				}},
+			},
+			"gemini": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "G-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Keep routePrefix="/API" for gateway routes`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Set routePrefix="/api" for gateway routes`,
+				}},
+			},
+		},
+		[]string{"claude", "gemini", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	var dupCount, conflictCount int
+	for _, rel := range syn3.AdvisoryLinks {
+		switch rel.RelationKind {
+		case types.RelationDuplicate, types.RelationRefinement:
+			dupCount++
+			if slices.Contains(rel.FindingIDs, "codex:C-001") {
+				t.Fatalf("conflicting case finding must never enter duplicate/refinement cluster: %+v", rel)
+			}
+		case types.RelationConflict:
+			conflictCount++
+		}
+	}
+	if dupCount != 1 || conflictCount != 2 {
+		t.Fatalf("expected 1 duplicate cluster {claude,gemini} and 2 conflict links against codex, got %+v", syn3.AdvisoryLinks)
+	}
+}

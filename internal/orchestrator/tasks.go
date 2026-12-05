@@ -44,8 +44,37 @@ type tasksCoordinator struct {
 	mu                        sync.RWMutex
 	onBeforeCommitPromotionFn func(auditID, taskID, attemptID string) error
 	onBeforeRollbackSaveFn    func(auditID, taskID, attemptID string) error
+	leaseHeartbeatInterval    time.Duration
 
 	inFlight inFlightTracker[*transport.TasksResponse]
+}
+
+func (tc *tasksCoordinator) setLeaseHeartbeatInterval(d time.Duration) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.leaseHeartbeatInterval = d
+	tc.mu.Unlock()
+}
+
+func (tc *tasksCoordinator) effectiveLeaseHeartbeatInterval() time.Duration {
+	if tc != nil {
+		tc.mu.RLock()
+		d := tc.leaseHeartbeatInterval
+		tc.mu.RUnlock()
+		if d > 0 {
+			return d
+		}
+	}
+	d := time.Duration(defaultExecutionLeaseTTLSeconds) * time.Second / 3
+	if d > 60*time.Second {
+		d = 60 * time.Second
+	}
+	if d <= 0 {
+		d = 30 * time.Second
+	}
+	return d
 }
 
 func (tc *tasksCoordinator) setOnBeforeCommitPromotionFn(fn func(auditID, taskID, attemptID string) error) {
@@ -303,12 +332,12 @@ func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persis
 		return snap.fullSnapshotSHA, snap.fullFileHashes, nil
 	}
 	checkTaskDrift := func(t types.ImprovementTask, matchSnapSHA string, fileHashes map[string]string) (bool, string) {
-		if drifted, reason := collab.CheckTaskSnapshotDrift(t, matchSnapSHA, fileHashes); drifted {
-			return true, reason
-		}
 		expected := strings.TrimSpace(t.ImplementedSnapshotSHA)
 		if len(t.AffectedFiles) == 0 && len(t.ImplementedFileHashes) > 0 && sandbox.IsV2WorkspaceFingerprint(expected) {
 			return checkRecordedWorkspaceFilesDrift(sb, fileHashes, t.ImplementedFileHashes)
+		}
+		if drifted, reason := collab.CheckTaskSnapshotDrift(t, matchSnapSHA, fileHashes); drifted {
+			return true, reason
 		}
 		return false, ""
 	}
@@ -686,14 +715,22 @@ func (tc *tasksCoordinator) updateTask(
 				liveSnapErr = fmt.Errorf("build workspace sandbox: %w", serr)
 			} else {
 				var targetAffected []string
+				var recordedExtraPaths []string
 				if existingCS, lerr := tc.collab.LoadArtifactFree(auditID); lerr == nil && existingCS != nil {
 					if tidx := findTaskIdxByID(existingCS.Tasks, taskID); tidx >= 0 {
-						targetAffected = slices.Clone(existingCS.Tasks[tidx].AffectedFiles)
+						tExisting := existingCS.Tasks[tidx]
+						targetAffected = slices.Clone(tExisting.AffectedFiles)
+						if len(targetAffected) == 0 {
+							recordedExtraPaths = collectRecordedMapPaths(tExisting.BaselineFileHashes, tExisting.ImplementedFileHashes)
+						}
 					}
 				}
 				if snap, cerr := captureWorkspaceSnapshot(sb, targetAffected); cerr != nil {
 					liveSnapErr = fmt.Errorf("capture workspace snapshot: %w", cerr)
 				} else {
+					if len(targetAffected) == 0 && len(recordedExtraPaths) > 0 {
+						augmentFullHashesWithRecordedDiskPaths(sb, snap.fullFileHashes, recordedExtraPaths)
+					}
 					liveSnap = &snap
 				}
 			}
@@ -1012,8 +1049,8 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		return nil, fmt.Errorf("capture matching implemented workspace snapshot: %w", ierr)
 	}
 	trackedVerifyHashes := extractTrackedFileHashes(targetTask.AffectedFiles, liveImplFullHashes)
-	implFileCheckRequired := sandbox.IsV2WorkspaceFingerprint(recordedImplSHA) || len(targetTask.ImplementedFileHashes) > 0
-	if liveImplSHA != recordedImplSHA || (implFileCheckRequired && !fileHashMapsEqual(targetTask.ImplementedFileHashes, trackedVerifyHashes)) {
+	preVerifyExtraHashes, implOK := recordedWorkspaceMatchesSnapshot(sb, targetTask.AffectedFiles, recordedImplSHA, targetTask.ImplementedFileHashes, liveImplSHA, trackedVerifyHashes)
+	if !implOK {
 		return nil, fmt.Errorf("%w: task %s live workspace snapshot %s diverged from recorded implemented_snapshot_sha %s; record the replacement snapshot via an explicit revisioned update(status=IMPLEMENTED) before verify",
 			collab.ErrSnapshotMaterializationMismatch, targetTask.ID, truncateHex(liveImplSHA), truncateHex(recordedImplSHA))
 	}
@@ -1043,10 +1080,24 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			denyGlobs = pol.DenyGlobs
 		}
 		var matFilesToCopy []string
-		if liveSnap.usedGitFastPath && len(liveSnap.fullFileHashes) > 0 {
-			matFilesToCopy = sortedStringMapKeys(liveSnap.fullFileHashes)
+		matExpectedHashes := liveSnap.fullFileHashes
+		if liveSnap.usedGitFastPath {
+			if len(preVerifyExtraHashes) > 0 {
+				matExpectedHashes = types.CloneStringMap(liveSnap.fullFileHashes)
+				if matExpectedHashes == nil {
+					matExpectedHashes = make(map[string]string, len(preVerifyExtraHashes))
+				}
+				for p, h := range preVerifyExtraHashes {
+					if _, exists := matExpectedHashes[p]; !exists {
+						matExpectedHashes[p] = h
+					}
+				}
+			}
+			if len(matExpectedHashes) > 0 {
+				matFilesToCopy = sortedStringMapKeys(matExpectedHashes)
+			}
 		}
-		mat, merr := collab.MaterializeSnapshotDir(normWS, matFilesToCopy, liveSnap.fullFileHashes, denyGlobs...)
+		mat, merr := collab.MaterializeSnapshotDir(normWS, matFilesToCopy, matExpectedHashes, denyGlobs...)
 		if merr != nil {
 			return nil, merr
 		}
@@ -1225,12 +1276,12 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			return failCommit(fmt.Errorf("commit live matching snapshot recheck failed: %w", cSnapErr))
 		}
 		commitTrackedHashes := extractTrackedFileHashes(curTask.AffectedFiles, commitImplFullHashes)
-		commitImplFileCheckRequired := sandbox.IsV2WorkspaceFingerprint(curTask.ImplementedSnapshotSHA) || len(curTask.ImplementedFileHashes) > 0
+		commitExtraHashes, commitImplOK := recordedWorkspaceMatchesSnapshot(sb, curTask.AffectedFiles, curTask.ImplementedSnapshotSHA, curTask.ImplementedFileHashes, commitImplSHA, commitTrackedHashes)
 		if commitImplSHA != liveImplSHA ||
-			commitImplSHA != strings.TrimSpace(curTask.ImplementedSnapshotSHA) ||
 			commitSnap.fullSnapshotSHA != liveSnap.fullSnapshotSHA ||
 			!fileHashMapsEqual(trackedVerifyHashes, commitTrackedHashes) ||
-			(commitImplFileCheckRequired && !fileHashMapsEqual(curTask.ImplementedFileHashes, commitTrackedHashes)) {
+			!fileHashMapsEqual(preVerifyExtraHashes, commitExtraHashes) ||
+			!commitImplOK {
 			driftedAt := commitNow
 			curTask.Status = types.TaskRegressed
 			curTask.DriftDetected = true
@@ -1619,10 +1670,59 @@ func hashFileMatchingExpectedDigest(sb *sandbox.Sandbox, relPath, expectedDigest
 	return strings.ToLower(strings.TrimSpace(rawHex)), true, nil
 }
 
+func collectRecordedMapPaths(maps ...map[string]string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, m := range maps {
+		for p := range m {
+			norm := normalizeRelSlash(p)
+			if norm == "" || norm == "." || seen[norm] {
+				continue
+			}
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isGitInternalRelPath(norm string) bool {
+	return norm == ".git" || strings.HasPrefix(norm, ".git/") || strings.Contains(norm, "/.git/")
+}
+
+func augmentFullHashesWithRecordedDiskPaths(sb *sandbox.Sandbox, targetHashes map[string]string, recordedPaths []string) map[string]bool {
+	if sb == nil || targetHashes == nil || len(recordedPaths) == 0 {
+		return nil
+	}
+	added := make(map[string]bool)
+	for _, rawP := range recordedPaths {
+		norm := normalizeRelSlash(rawP)
+		if norm == "" || norm == "." || isGitInternalRelPath(norm) || sb.IsSensitivePath(norm) {
+			continue
+		}
+		if _, exists := lookupNormalizedFileHash(targetHashes, norm); exists {
+			continue
+		}
+		rawHex, err := sb.HashWorkspaceFile(norm)
+		if err != nil || strings.TrimSpace(rawHex) == "" {
+			continue
+		}
+		targetHashes[norm] = strings.ToLower(strings.TrimSpace(rawHex))
+		added[norm] = true
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	return added
+}
+
 func checkRecordedWorkspaceFilesDrift(sb *sandbox.Sandbox, liveV2Hashes, recordedHashes map[string]string) (bool, string) {
 	if len(recordedHashes) == 0 {
 		return false, ""
 	}
+	rawCache := make(map[string]string)
+	gitBlobCache := make(map[string]string)
 	paths := make([]string, 0, len(recordedHashes))
 	for p := range recordedHashes {
 		paths = append(paths, p)
@@ -1630,19 +1730,85 @@ func checkRecordedWorkspaceFilesDrift(sb *sandbox.Sandbox, liveV2Hashes, recorde
 	sort.Strings(paths)
 	for _, recPath := range paths {
 		recHash := strings.ToLower(strings.TrimSpace(recordedHashes[recPath]))
+		if recHash == "" {
+			return true, fmt.Sprintf("recorded workspace file %s has empty digest since verified snapshot", recPath)
+		}
 		norm := normalizeRelSlash(recPath)
 		if liveHash, inV2 := lookupNormalizedFileHash(liveV2Hashes, norm); inV2 {
-			if recHash == "" || !strings.EqualFold(strings.TrimSpace(liveHash), recHash) {
+			if !hashesEquivalentAcrossRawAndGit(sb, rawCache, gitBlobCache, liveV2Hashes, norm, recHash, liveHash) {
 				return true, fmt.Sprintf("recorded workspace file %s drifted since verified snapshot", recPath)
 			}
 			continue
 		}
 		diskHash, exists, err := hashFileMatchingExpectedDigest(sb, norm, recHash)
-		if err != nil || !exists || recHash == "" || !strings.EqualFold(diskHash, recHash) {
+		if err != nil || !exists || !strings.EqualFold(diskHash, recHash) {
 			return true, fmt.Sprintf("recorded workspace file %s drifted or missing since verified snapshot", recPath)
 		}
 	}
+	for _, livePath := range sortedStringMapKeys(liveV2Hashes) {
+		normLive := normalizeRelSlash(livePath)
+		if _, inRecorded := lookupNormalizedFileHash(recordedHashes, normLive); !inRecorded {
+			return true, fmt.Sprintf("workspace file %s added since verified snapshot", livePath)
+		}
+	}
 	return false, ""
+}
+
+func recordedWorkspaceMatchesSnapshot(
+	sb *sandbox.Sandbox,
+	affectedFiles []string,
+	recordedSnapSHA string,
+	recordedFileHashes map[string]string,
+	liveImplSHA string,
+	liveTrackedHashes map[string]string,
+) (map[string]string, bool) {
+	recordedSnapSHA = strings.TrimSpace(recordedSnapSHA)
+	implFileCheckRequired := sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) || len(recordedFileHashes) > 0
+	if !implFileCheckRequired {
+		return nil, liveImplSHA == recordedSnapSHA
+	}
+	if len(recordedFileHashes) == 0 {
+		return nil, liveImplSHA == recordedSnapSHA && len(liveTrackedHashes) == 0
+	}
+	if len(affectedFiles) > 0 || !sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) {
+		if liveImplSHA != recordedSnapSHA {
+			return nil, false
+		}
+	}
+
+	rawCache := make(map[string]string)
+	gitBlobCache := make(map[string]string)
+	extraDiskHashes := make(map[string]string)
+
+	for _, recPath := range sortedStringMapKeys(recordedFileHashes) {
+		recHash := strings.ToLower(strings.TrimSpace(recordedFileHashes[recPath]))
+		if recHash == "" {
+			return nil, false
+		}
+		norm := normalizeRelSlash(recPath)
+		if liveHash, inLive := lookupNormalizedFileHash(liveTrackedHashes, norm); inLive {
+			if !hashesEquivalentAcrossRawAndGit(sb, rawCache, gitBlobCache, liveTrackedHashes, norm, recHash, liveHash) {
+				return nil, false
+			}
+			continue
+		}
+		if len(affectedFiles) > 0 {
+			return nil, false
+		}
+		diskHash, exists, err := hashFileMatchingExpectedDigest(sb, norm, recHash)
+		if err != nil || !exists || !strings.EqualFold(diskHash, recHash) {
+			return nil, false
+		}
+		extraDiskHashes[norm] = diskHash
+	}
+
+	for _, livePath := range sortedStringMapKeys(liveTrackedHashes) {
+		normLive := normalizeRelSlash(livePath)
+		if _, inRecorded := lookupNormalizedFileHash(recordedFileHashes, normLive); !inRecorded {
+			return nil, false
+		}
+	}
+	return extraDiskHashes, true
 }
 
 func sortedStringMapKeys(m map[string]string) []string {
@@ -1688,6 +1854,9 @@ func resolveLiveRawSHA256(sb *sandbox.Sandbox, cache, fileHashes map[string]stri
 func hashesEquivalentAcrossRawAndGit(sb *sandbox.Sandbox, rawCache, gitBlobCache, liveHashes map[string]string, relPath, baseHash, liveHash string) bool {
 	a := strings.ToLower(strings.TrimSpace(baseHash))
 	b := strings.ToLower(strings.TrimSpace(liveHash))
+	if a == "" || b == "" {
+		return false
+	}
 	if a == b {
 		return true
 	}
@@ -2513,7 +2682,7 @@ func inspectGitReReviewBinding(
 	ctx context.Context,
 	sb *sandbox.Sandbox,
 	rrSess *persistence.Session,
-	liveSnap workspaceSnapshot,
+	liveFileHashes map[string]string,
 ) gitReReviewBinding {
 	if sb == nil || rrSess == nil {
 		return gitReReviewBinding{}
@@ -2581,7 +2750,7 @@ func inspectGitReReviewBinding(
 				break
 			}
 			if curSHA, ok := lookupNormalizedFileHash(gc.FileContentSHAs, normDF); ok {
-				if liveRaw, hasLive := resolveLiveRawSHA256(sb, map[string]string{}, liveSnap.fullFileHashes, normDF); !hasLive || !strings.EqualFold(curSHA, liveRaw) {
+				if liveRaw, hasLive := resolveLiveRawSHA256(sb, map[string]string{}, liveFileHashes, normDF); !hasLive || !strings.EqualFold(curSHA, liveRaw) {
 					dirtyAndHashesMatch = false
 					break
 				}
@@ -2655,12 +2824,22 @@ func verifyReReviewSnapshotBinding(
 	liveSnap workspaceSnapshot,
 	evaluatedSHA256 map[string]string,
 ) error {
+	effectiveLiveHashes := types.CloneStringMap(liveSnap.fullFileHashes)
+	if effectiveLiveHashes == nil {
+		effectiveLiveHashes = map[string]string{}
+	}
+	var extraDiskSet map[string]bool
+	if len(task.AffectedFiles) == 0 {
+		recordedExtra := collectRecordedMapPaths(task.BaselineFileHashes, task.ImplementedFileHashes)
+		extraDiskSet = augmentFullHashesWithRecordedDiskPaths(sb, effectiveLiveHashes, recordedExtra)
+	}
+
 	liveRawCache := map[string]string{}
 	gitBlobCache := map[string]string{}
 
 	// 1. Any explicit SHA-256 evaluated hashes on rrSess must NOT disagree with live files.
 	for rel, evalHash := range evaluatedSHA256 {
-		if liveRaw, ok := resolveLiveRawSHA256(sb, liveRawCache, liveSnap.fullFileHashes, rel); ok {
+		if liveRaw, ok := resolveLiveRawSHA256(sb, liveRawCache, effectiveLiveHashes, rel); ok {
 			if !strings.EqualFold(liveRaw, evalHash) {
 				return fmt.Errorf("%w: re-review evaluated outdated file %q (rereview=%s, live=%s)", collab.ErrSnapshotMaterializationMismatch, rel, truncateHex(evalHash), truncateHex(liveRaw))
 			}
@@ -2669,18 +2848,18 @@ func verifyReReviewSnapshotBinding(
 		}
 	}
 
-	gitState := inspectGitReReviewBinding(ctx, sb, rrSess, liveSnap)
+	gitState := inspectGitReReviewBinding(ctx, sb, rrSess, effectiveLiveHashes)
 
 	// 2. Explicit AffectedFiles: EVERY affected file MUST be covered (matching live hash or verified deleted).
 	if len(task.AffectedFiles) > 0 {
 		var uncovered []string
 		for _, f := range task.AffectedFiles {
 			normF := normalizeRelSlash(f)
-			if liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, liveSnap.fullFileHashes, normF); hasLive {
+			if liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, effectiveLiveHashes, normF); hasLive {
 				if evalHash, hasEval := lookupNormalizedFileHash(evaluatedSHA256, normF); hasEval && strings.EqualFold(liveRaw, evalHash) {
 					continue
 				}
-				if gitState.coversAffectedLiveFile(sb, liveRawCache, liveSnap.fullFileHashes, normF) {
+				if gitState.coversAffectedLiveFile(sb, liveRawCache, effectiveLiveHashes, normF) {
 					continue
 				}
 				uncovered = append(uncovered, normF)
@@ -2702,11 +2881,11 @@ func verifyReReviewSnapshotBinding(
 	// 3. Unspecified AffectedFiles (F-005): NO single-file shortcut; cover exact baseline->live delta (or full live state on legacy task).
 	if len(task.BaselineFileHashes) == 0 {
 		// Legacy task without BaselineFileHashes (or empty baseline): require every live file covered in evaluatedSHA256
-		// OR full Git-tracked PassBinding covering live HEAD + Tree + dirty files + any ignored live files.
-		if len(liveSnap.fullFileHashes) > 0 {
+		// OR full Git-tracked PassBinding covering live HEAD + Tree + dirty files + any ignored/extra live files.
+		if len(effectiveLiveHashes) > 0 {
 			allLiveCovered := true
-			for p := range liveSnap.fullFileHashes {
-				liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, liveSnap.fullFileHashes, p)
+			for p := range effectiveLiveHashes {
+				liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, effectiveLiveHashes, p)
 				if evalHash, ok := lookupNormalizedFileHash(evaluatedSHA256, p); !ok || !hasLive || !strings.EqualFold(liveRaw, evalHash) {
 					allLiveCovered = false
 					break
@@ -2718,10 +2897,11 @@ func verifyReReviewSnapshotBinding(
 		}
 		if gitState.fullMatch {
 			allIgnoredCovered := true
-			for p := range liveSnap.fullFileHashes {
-				if gitState.ignoredSet[normalizeRelSlash(p)] {
-					liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, liveSnap.fullFileHashes, p)
-					if evalHash, ok := lookupNormalizedFileHash(evaluatedSHA256, p); !ok || !hasLive || !strings.EqualFold(liveRaw, evalHash) {
+			for p := range effectiveLiveHashes {
+				normP := normalizeRelSlash(p)
+				if gitState.ignoredSet[normP] || extraDiskSet[normP] {
+					liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, effectiveLiveHashes, normP)
+					if evalHash, ok := lookupNormalizedFileHash(evaluatedSHA256, normP); !ok || !hasLive || !strings.EqualFold(liveRaw, evalHash) {
 						allIgnoredCovered = false
 						break
 					}
@@ -2736,15 +2916,15 @@ func verifyReReviewSnapshotBinding(
 	}
 
 	var addedOrModified []string
-	for p, liveHash := range liveSnap.fullFileHashes {
+	for p, liveHash := range effectiveLiveHashes {
 		baseHash, existed := lookupNormalizedFileHash(task.BaselineFileHashes, p)
-		if !existed || !hashesEquivalentAcrossRawAndGit(sb, liveRawCache, gitBlobCache, liveSnap.fullFileHashes, p, baseHash, liveHash) {
+		if !existed || !hashesEquivalentAcrossRawAndGit(sb, liveRawCache, gitBlobCache, effectiveLiveHashes, p, baseHash, liveHash) {
 			addedOrModified = append(addedOrModified, p)
 		}
 	}
 	var deleted []string
 	for p := range task.BaselineFileHashes {
-		if _, existsNow := lookupNormalizedFileHash(liveSnap.fullFileHashes, p); !existsNow {
+		if _, existsNow := lookupNormalizedFileHash(effectiveLiveHashes, p); !existsNow {
 			deleted = append(deleted, p)
 		}
 	}
@@ -2761,11 +2941,12 @@ func verifyReReviewSnapshotBinding(
 
 	var uncovered []string
 	for _, p := range addedOrModified {
-		liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, liveSnap.fullFileHashes, p)
-		if evalHash, hasEval := lookupNormalizedFileHash(evaluatedSHA256, p); hasEval && hasLive && strings.EqualFold(liveRaw, evalHash) {
+		normP := normalizeRelSlash(p)
+		liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, effectiveLiveHashes, normP)
+		if evalHash, hasEval := lookupNormalizedFileHash(evaluatedSHA256, normP); hasEval && hasLive && strings.EqualFold(liveRaw, evalHash) {
 			continue
 		}
-		if gitState.fullMatch && !gitState.ignoredSet[normalizeRelSlash(p)] {
+		if gitState.fullMatch && !gitState.ignoredSet[normP] && !extraDiskSet[normP] {
 			continue
 		}
 		uncovered = append(uncovered, p)

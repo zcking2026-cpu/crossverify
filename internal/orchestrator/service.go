@@ -400,6 +400,40 @@ func attemptCompletedPromotion(t *types.ImprovementTask, attemptID string) bool 
 	return false
 }
 
+func attemptCompletedRollback(t *types.ImprovementTask, attemptID string) bool {
+	if t == nil {
+		return false
+	}
+	if t.Status == types.TaskImplemented || t.Status == types.TaskVerified {
+		return false
+	}
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return false
+	}
+	matchesRolledBack := func(att *types.TaskExecutionAttempt) bool {
+		if att == nil || strings.TrimSpace(att.AttemptID) != attemptID {
+			return false
+		}
+		if att.Status != types.TaskExecRolledBack {
+			return false
+		}
+		if att.PromotionIntent != nil && att.PromotionIntent.Status != types.PromotionIntentRolledBack && att.PromotionIntent.Status != "" {
+			return false
+		}
+		return true
+	}
+	if matchesRolledBack(t.ActiveExecution) {
+		return true
+	}
+	for i := range t.ExecutionHistory {
+		if matchesRolledBack(&t.ExecutionHistory[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 // RecoverOnStartup scans persisted workspace execution leases without creating missing
 // directories, quarantines any dead-PID PROMOTING leases, releases dead-PID non-promoting
 // leases, and reconciles affected task execution states in CollabStore.
@@ -430,7 +464,7 @@ func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
 
 	remainingQuarantined := make([]types.WorkspaceExecutionLease, 0, len(quarantined))
 	for _, lease := range quarantined {
-		if lease.PromotionIntent == nil || lease.PromotionIntent.Status != types.PromotionIntentInterrupted {
+		if !lease.RollbackStarted && (lease.PromotionIntent == nil || lease.PromotionIntent.Status != types.PromotionIntentInterrupted) {
 			remainingQuarantined = append(remainingQuarantined, lease)
 			continue
 		}
@@ -453,6 +487,12 @@ func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
 				return errStartupRecoverNoOp
 			}
 			t := &st.Tasks[idx]
+			if lease.RollbackStarted {
+				if attemptCompletedRollback(t, lease.AttemptID) {
+					return errStartupFinalizeStaleLease
+				}
+				return errStartupRecoverNoOp
+			}
 			if attemptCompletedPromotion(t, lease.AttemptID) {
 				return errStartupFinalizeStaleLease
 			}

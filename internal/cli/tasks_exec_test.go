@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1063,6 +1064,303 @@ func TestCLITasksRollbackInteractiveTTYAndCancel(t *testing.T) {
 	if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
 		t.Fatalf("confirmed rollback --reconcile expected quarantine to be cleared, got err=%v", lerr)
 	}
+}
+
+type syncPromptBuffer struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	notify chan struct{}
+}
+
+func newSyncPromptBuffer() *syncPromptBuffer {
+	return &syncPromptBuffer{notify: make(chan struct{}, 1)}
+}
+
+func (b *syncPromptBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	n, err := b.buf.Write(p)
+	b.mu.Unlock()
+	select {
+	case b.notify <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (b *syncPromptBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncPromptBuffer) WaitContains(t *testing.T, substr string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		s := b.String()
+		if strings.Contains(s, substr) {
+			return s
+		}
+		select {
+		case <-b.notify:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %q in output:\n%s", substr, b.String())
+		}
+	}
+}
+
+func TestCLITasksRollbackPromptBoundToDisplayedAttemptAndRevision(t *testing.T) {
+	ctx := context.Background()
+	autonomyYAML := `autonomy:
+  mode: autonomous
+  allow_writes: true
+`
+	ws, sessDir, cfgPath, auditID, task := setupPhase4CLITaskFixture(t, autonomyYAML, []string{"app.go"})
+
+	_, svc, _, err := buildTasksService(cfgPath, true, sessDir, true)
+	if err != nil {
+		t.Fatalf("buildTasksService: %v", err)
+	}
+
+	v2Content := "package app\n\nfunc Value() string { return \"v2\" }\n"
+	execRespA, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{{
+			Path:    "app.go",
+			Action:  "modify",
+			Content: v2Content,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("svc.Tasks(execute A): %v", err)
+	}
+	if execRespA.ActiveExecution == nil || execRespA.Task == nil {
+		t.Fatalf("expected active execution and task after execute A, got %+v", execRespA)
+	}
+	attemptA := execRespA.ActiveExecution.AttemptID
+	revA := execRespA.Task.Revision
+
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	out := newSyncPromptBuffer()
+	errOut := newSyncPromptBuffer()
+	done := make(chan int, 1)
+	go func() {
+		done <- Run(ctx, []string{
+			"tasks", "rollback",
+			"--audit", auditID,
+			"--task", task.ID,
+			"--config", cfgPath,
+			"--sessions-dir", sessDir,
+		}, pr, out, errOut)
+	}()
+
+	// Wait until the confirmation prompt displaying attempt A and revA has been rendered.
+	promptText := out.WaitContains(t, "Proceed with task rollback?", 5*time.Second)
+	for _, want := range []string{
+		task.ID,
+		fmt.Sprintf("rev %d", revA),
+		attemptA,
+	} {
+		if !strings.Contains(promptText, want) {
+			t.Fatalf("rollback prompt missing %q:\n%s", want, promptText)
+		}
+	}
+
+	// While the prompt is blocked waiting for confirmation, promote a newer attempt B (v2 -> v3).
+	v3Content := "package app\n\nfunc Value() string { return \"v3\" }\n"
+	execRespB, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: revA,
+		Edits: []types.FileEditOp{{
+			Path:    "app.go",
+			Action:  "modify",
+			Content: v3Content,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("svc.Tasks(execute B): %v", err)
+	}
+	attemptB := execRespB.ActiveExecution.AttemptID
+	revB := execRespB.Task.Revision
+	if attemptB == attemptA || revB <= revA {
+		t.Fatalf("expected newer attempt B (%s != %s) and higher revision (%d > %d)", attemptB, attemptA, revB, revA)
+	}
+
+	// Now answer "yes" to the stale prompt.
+	if _, err := io.WriteString(pw, "yes\n"); err != nil {
+		t.Fatalf("write yes to prompt pipe: %v", err)
+	}
+	_ = pw.Close()
+
+	var code int
+	select {
+	case code = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for tasks rollback to finish (stdout=%q stderr=%q)", out.String(), errOut.String())
+	}
+
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when task revision/attempt changed while prompt waited, got 0 (stdout=%q stderr=%q)", out.String(), errOut.String())
+	}
+	lowerErr := strings.ToLower(errOut.String())
+	if !strings.Contains(lowerErr, "revision") {
+		t.Fatalf("expected revision mismatch diagnostic on stderr, got %q", errOut.String())
+	}
+
+	// Attempt B's promoted workspace file (v3) MUST remain 100% untouched.
+	gotApp, err := os.ReadFile(filepath.Join(ws, "app.go"))
+	if err != nil {
+		t.Fatalf("read app.go: %v", err)
+	}
+	if string(gotApp) != v3Content {
+		t.Fatalf("attempt B promoted app.go was mutated! got=%q want=%q", string(gotApp), v3Content)
+	}
+
+	// Task state in CollabStore MUST still reflect attempt B at revB.
+	cs, err := session.NewCollabStore(sessDir).LoadArtifactFree(auditID)
+	if err != nil {
+		t.Fatalf("LoadArtifactFree(collab): %v", err)
+	}
+	var persisted *types.ImprovementTask
+	for i := range cs.Tasks {
+		if cs.Tasks[i].ID == task.ID {
+			cp := types.CloneImprovementTask(cs.Tasks[i])
+			persisted = &cp
+			break
+		}
+	}
+	if persisted == nil {
+		t.Fatalf("task %s missing in CollabStore", task.ID)
+	}
+	if persisted.Revision != revB {
+		t.Fatalf("task revision mutated: got %d, want %d", persisted.Revision, revB)
+	}
+	if persisted.Status != types.TaskImplemented {
+		t.Fatalf("task status mutated: got %s, want %s", persisted.Status, types.TaskImplemented)
+	}
+	if persisted.ActiveExecution == nil || persisted.ActiveExecution.AttemptID != attemptB || persisted.ActiveExecution.Status != types.TaskExecPromoted {
+		t.Fatalf("task ActiveExecution mutated: got %+v, want attempt %s PROMOTED", persisted.ActiveExecution, attemptB)
+	}
+
+	// Subtest: no eligible rollback attempt fails closed BEFORE prompting on stdin.
+	t.Run("no_eligible_attempt_fails_closed_before_prompting", func(t *testing.T) {
+		_, freshSessDir, freshCfgPath, freshAuditID, freshTask := setupPhase4CLITaskFixture(t, autonomyYAML, []string{"app.go"})
+		pR, pW := io.Pipe()
+		defer pR.Close()
+		defer pW.Close()
+
+		var stdOutBuf, stdErrBuf bytes.Buffer
+		doneCh := make(chan int, 1)
+		go func() {
+			doneCh <- Run(ctx, []string{
+				"tasks", "rollback",
+				"--audit", freshAuditID,
+				"--task", freshTask.ID,
+				"--config", freshCfgPath,
+				"--sessions-dir", freshSessDir,
+			}, pR, &stdOutBuf, &stdErrBuf)
+		}()
+
+		select {
+		case exitCode := <-doneCh:
+			if exitCode == 0 {
+				t.Fatalf("expected non-zero exit when no promotion intent exists, got 0 (stdout=%q)", stdOutBuf.String())
+			}
+			if strings.Contains(stdOutBuf.String(), "Proceed with task rollback?") {
+				t.Fatalf("must fail closed BEFORE displaying confirmation prompt, stdout=%q", stdOutBuf.String())
+			}
+			if !strings.Contains(stdErrBuf.String(), "no promotion intent found") {
+				t.Fatalf("expected no promotion intent error on stderr, got %q", stdErrBuf.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("tasks rollback blocked on stdin prompt instead of failing closed when no promotion intent exists")
+		}
+	})
+
+	// Subtest: omitted --attempt selects latest ExecutionHistory entry with PromotionIntent
+	// when ActiveExecution has no PromotionIntent (e.g. a subsequent planned attempt).
+	t.Run("omitted_attempt_falls_back_to_latest_history_promotion", func(t *testing.T) {
+		histWS, histSessDir, histCfgPath, histAuditID, histTask := setupPhase4CLITaskFixture(t, autonomyYAML, []string{"app.go"})
+		origApp, err := os.ReadFile(filepath.Join(histWS, "app.go"))
+		if err != nil {
+			t.Fatalf("read orig app.go: %v", err)
+		}
+		_, histSvc, _, err := buildTasksService(histCfgPath, true, histSessDir, true)
+		if err != nil {
+			t.Fatalf("buildTasksService: %v", err)
+		}
+		promResp, err := histSvc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          histAuditID,
+			TaskID:           histTask.ID,
+			ExpectedRevision: histTask.Revision,
+			Edits: []types.FileEditOp{{
+				Path:    "app.go",
+				Action:  "modify",
+				Content: "package app\n\nfunc Value() string { return \"v2_hist\" }\n",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("execute promoted attempt: %v", err)
+		}
+		promotedAttemptID := promResp.ActiveExecution.AttemptID
+		planResp, err := histSvc.Tasks(ctx, transport.TasksRequest{
+			Action:           "plan",
+			AuditID:          histAuditID,
+			TaskID:           histTask.ID,
+			ExpectedRevision: promResp.Task.Revision,
+			Edits: []types.FileEditOp{{
+				Path:    "app.go",
+				Action:  "modify",
+				Content: "package app\n\nfunc Value() string { return \"v3_planned_only\" }\n",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("plan subsequent attempt: %v", err)
+		}
+		plannedAttemptID := planResp.ActiveExecution.AttemptID
+		if plannedAttemptID == promotedAttemptID {
+			t.Fatalf("expected distinct planned attempt ID, got %s", plannedAttemptID)
+		}
+
+		var histOut, histErr bytes.Buffer
+		histCode := Run(ctx, []string{
+			"tasks", "rollback",
+			"--audit", histAuditID,
+			"--task", histTask.ID,
+			"--config", histCfgPath,
+			"--sessions-dir", histSessDir,
+		}, strings.NewReader("yes\n"), &histOut, &histErr)
+		if histCode != 0 {
+			t.Fatalf("history fallback rollback failed: code=%d stdout=%q stderr=%q", histCode, histOut.String(), histErr.String())
+		}
+		if !strings.Contains(histOut.String(), promotedAttemptID) {
+			t.Fatalf("expected prompt/output to target promoted attempt %s, got:\n%s", promotedAttemptID, histOut.String())
+		}
+		if strings.Contains(histOut.String(), plannedAttemptID) {
+			t.Fatalf("prompt/output must not claim planned attempt %s will be rolled back:\n%s", plannedAttemptID, histOut.String())
+		}
+		restored, err := os.ReadFile(filepath.Join(histWS, "app.go"))
+		if err != nil {
+			t.Fatalf("read restored app.go: %v", err)
+		}
+		if string(restored) != string(origApp) {
+			t.Fatalf("expected app.go restored to %q, got %q", string(origApp), string(restored))
+		}
+	})
 }
 
 func obtainDeadPIDForTest(t *testing.T) int {

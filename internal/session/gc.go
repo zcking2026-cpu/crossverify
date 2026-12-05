@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -648,52 +647,25 @@ type gcAuthTTLPolicy struct {
 	err      error
 }
 
-func equalNormalizedGCPaths(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
-}
-
-func isDefaultSessionsDirForGC(sessionsDir string) bool {
-	trimmed := strings.TrimSpace(sessionsDir)
-	if trimmed == "" {
-		return true
-	}
-	defSess := DefaultSessionsDir()
-	if defSess == "" {
-		return false
-	}
-	normSess, err1 := config.NormalizeWorkspacePath(trimmed)
-	normDef, err2 := config.NormalizeWorkspacePath(defSess)
-	return err1 == nil && err2 == nil && equalNormalizedGCPaths(normSess, normDef)
-}
-
-func resolveGCPolicyConfigPath(sessionsDir, explicitPath string) (string, error) {
+func resolveGCPolicyConfigPath(explicitPath string) (string, error) {
 	if p := strings.TrimSpace(explicitPath); p != "" {
 		if !filepath.IsAbs(p) {
 			return "", fmt.Errorf("operator policy config path %q must be absolute", p)
 		}
 		return p, nil
 	}
-	if isDefaultSessionsDirForGC(sessionsDir) {
-		opPath, err := config.OperatorConfigPath()
-		if err != nil {
-			return "", fmt.Errorf("resolve operator config path: %w", err)
-		}
-		return opPath, nil
+	opPath, err := config.OperatorConfigPath()
+	if err != nil {
+		return "", fmt.Errorf("resolve operator config path: %w", err)
 	}
-	return "", nil
+	return opPath, nil
 }
 
 // resolveGCAuthTTLPolicy resolves effective PASS and human approval TTLs using the same
 // config/env precedence as internal/hook/policy.go while applying DefaultGCAuthMaxTTL and
 // any positive opts.AuthMaxTTL as protective retention floors. Any unreadable or invalid
 // policy configuration surfaces err so callers fail safe by retaining auth candidates.
-func resolveGCAuthTTLPolicy(sessionsDir string, opts GCOptions) gcAuthTTLPolicy {
+func resolveGCAuthTTLPolicy(opts GCOptions) gcAuthTTLPolicy {
 	rawHookMode := strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MODE"))
 	strictEnv := strings.TrimSpace(os.Getenv("CROSSVERIFY_STRICT_COMMIT_GATE")) == "1"
 	if rawHookMode != "" && !strings.EqualFold(rawHookMode, config.GitPolicyModeStrict) && strictEnv {
@@ -707,7 +679,7 @@ func resolveGCAuthTTLPolicy(sessionsDir string, opts GCOptions) gcAuthTTLPolicy 
 		envMode = config.GitPolicyModeStrict
 	}
 
-	cfgPath, err := resolveGCPolicyConfigPath(sessionsDir, opts.PolicyConfigPath)
+	cfgPath, err := resolveGCPolicyConfigPath(opts.PolicyConfigPath)
 	if err != nil {
 		return gcAuthTTLPolicy{err: err}
 	}
@@ -1477,7 +1449,7 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 	}
 
 	// Root 1 & Root 2 checks across live sessions and collab sidecars.
-	authTTLPolicy := resolveGCAuthTTLPolicy(sessionsDir, opts)
+	authTTLPolicy := resolveGCAuthTTLPolicy(opts)
 	warnedAuthPolicy := false
 	for _, auditID := range liveAuditIDs {
 		info, ok := liveSessions[auditID]
@@ -1676,7 +1648,7 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 				return errSessionBecamePinned
 			}
 			cand := projectAuthCandidateFromSession(freshSess)
-			freshAuthTTL := resolveGCAuthTTLPolicy(sessionsDir, opts)
+			freshAuthTTL := resolveGCAuthTTLPolicy(opts)
 			if passPin, _ := hasEligibleUnexpiredPassBindingWithTTL(cand, now, freshAuthTTL); passPin {
 				return errSessionBecamePinned
 			}

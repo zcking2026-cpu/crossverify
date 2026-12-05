@@ -12,11 +12,26 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/config"
 	"crossverify/internal/eval"
 	"crossverify/internal/persistence"
 	"crossverify/internal/session"
 	"crossverify/internal/types"
 )
+
+func isolateCLIGCOperatorEnv(t *testing.T) string {
+	t.Helper()
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+	t.Setenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES", "")
+	t.Setenv("CROSSVERIFY_CONFIG", "")
+	opHome := t.TempDir()
+	t.Setenv("APPDATA", opHome)
+	t.Setenv("USERPROFILE", opHome)
+	t.Setenv("XDG_CONFIG_HOME", opHome)
+	t.Setenv("HOME", opHome)
+	return opHome
+}
 
 func savePhase5CLIGCSessionFixture(
 	t *testing.T,
@@ -25,7 +40,7 @@ func savePhase5CLIGCSessionFixture(
 	status types.JobStatus,
 	verdict types.Verdict,
 	updatedAt time.Time,
-) {
+) *persistence.Session {
 	t.Helper()
 	sess := &persistence.Session{
 		AuditID:       auditID,
@@ -43,6 +58,7 @@ func savePhase5CLIGCSessionFixture(
 	if err := store.Save(sess); err != nil {
 		t.Fatalf("Save(%s): %v", auditID, err)
 	}
+	return sess
 }
 
 func snapshotCLIDirTree(t *testing.T, root string) map[string][]byte {
@@ -176,6 +192,7 @@ func TestPhase5ParseGCDuration(t *testing.T) {
 }
 
 func TestPhase5CLIGCDryRunArchiveDeleteAndValidation(t *testing.T) {
+	isolateCLIGCOperatorEnv(t)
 	ctx := context.Background()
 
 	// 1. --dry-run produces valid JSON and makes zero disk modifications.
@@ -373,6 +390,118 @@ func TestPhase5CLIGCDryRunArchiveDeleteAndValidation(t *testing.T) {
 			if errOut.Len() == 0 {
 				t.Errorf("args=%v expected stderr diagnostic", args)
 			}
+		}
+	})
+}
+
+func TestPhase5CLIGCCustomSessionsDirRetainsAuthOlderThan480mUnderOperatorPolicy(t *testing.T) {
+	isolateCLIGCOperatorEnv(t)
+	ctx := context.Background()
+
+	opPath, err := config.OperatorConfigPath()
+	if err != nil {
+		t.Fatalf("config.OperatorConfigPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(opPath), 0o700); err != nil {
+		t.Fatalf("MkdirAll operator config dir: %v", err)
+	}
+	opYAML := "git_policy:\n  mode: protected\n  pass_ttl_minutes: 1440\n"
+	if err := os.WriteFile(opPath, []byte(opYAML), 0o600); err != nil {
+		t.Fatalf("write operator config.yaml: %v", err)
+	}
+
+	customSessDir := filepath.Join(t.TempDir(), "custom_sessions")
+	store, err := session.NewStore(customSessDir)
+	if err != nil {
+		t.Fatalf("NewStore(customSessDir): %v", err)
+	}
+
+	now := time.Now().UTC()
+	nineHoursAgo := now.Add(-9 * time.Hour)         // 540m > 480m default, <= 1440m operator policy
+	twentyFiveHoursAgo := now.Add(-25 * time.Hour)  // 1500m > 1440m operator policy
+	gitCtx := &types.TrustedGitContext{
+		Available:         true,
+		InventoryComplete: true,
+		HeadFullSHA:       strings.Repeat("a", 40),
+		HeadTreeSHA:       strings.Repeat("b", 40),
+	}
+
+	sess9h := savePhase5CLIGCSessionFixture(t, store, "aud_cli_gc_pass_9h", types.JobCompleted, types.VerdictPass, nineHoursAgo)
+	session.BindPassSnapshot(sess9h, gitCtx, "v2.0", "ev_cli_gc_9h", nineHoursAgo)
+	if err := store.Save(sess9h); err != nil {
+		t.Fatalf("Save sess9h: %v", err)
+	}
+
+	sess25h := savePhase5CLIGCSessionFixture(t, store, "aud_cli_gc_pass_25h", types.JobCompleted, types.VerdictPass, twentyFiveHoursAgo)
+	session.BindPassSnapshot(sess25h, gitCtx, "v2.0", "ev_cli_gc_25h", twentyFiveHoursAgo)
+	if err := store.Save(sess25h); err != nil {
+		t.Fatalf("Save sess25h: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	code := Run(ctx, []string{"gc", "--sessions-dir", customSessDir, "--max-age", "1h", "--json"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || errOut.Len() != 0 {
+		t.Fatalf("gc with custom --sessions-dir failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+
+	var report session.GCReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal gc JSON: %v\nraw:\n%s", err, out.String())
+	}
+	if report.Scanned != 2 {
+		t.Fatalf("expected scanned=2, got %+v", report)
+	}
+	if len(report.Warnings) != 0 {
+		t.Fatalf("expected zero warnings with valid operator config, got %+v", report.Warnings)
+	}
+	if len(report.Pinned) != 1 || report.Pinned[0].AuditID != "aud_cli_gc_pass_9h" {
+		t.Fatalf("expected pinned=[aud_cli_gc_pass_9h], got %+v", report.Pinned)
+	}
+	foundRoot2Pin := false
+	for _, r := range report.Pinned[0].Reasons {
+		if r == "root2:unexpired_pass_binding" {
+			foundRoot2Pin = true
+			break
+		}
+	}
+	if !foundRoot2Pin {
+		t.Fatalf("expected root2:unexpired_pass_binding pin reason for aud_cli_gc_pass_9h, got %+v", report.Pinned[0].Reasons)
+	}
+	if len(report.Archived) != 1 || report.Archived[0] != "aud_cli_gc_pass_25h" {
+		t.Fatalf("expected archived=[aud_cli_gc_pass_25h], got %+v", report.Archived)
+	}
+	if len(report.Deleted) != 0 {
+		t.Fatalf("expected deleted=[], got %+v", report.Deleted)
+	}
+
+	// 9-hour-old PASS session remains live on disk; 25-hour-old session is archived.
+	if _, err := os.Stat(filepath.Join(customSessDir, "aud_cli_gc_pass_9h.json")); err != nil {
+		t.Fatalf("expected 9h PASS session retained live on disk, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(customSessDir, "aud_cli_gc_pass_25h.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected 25h PASS session archived off live disk, stat err=%v", err)
+	}
+	if _, err := session.LoadArchivedAuditBundle(customSessDir, "aud_cli_gc_pass_25h"); err != nil {
+		t.Fatalf("LoadArchivedAuditBundle(aud_cli_gc_pass_25h): %v", err)
+	}
+
+	// Unresolvable OperatorConfigPath must fail closed (exit 1) without mutating sessions.
+	t.Run("unresolvable_operator_config_path_fails_closed", func(t *testing.T) {
+		t.Setenv("APPDATA", "")
+		t.Setenv("USERPROFILE", "")
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("HOME", "")
+
+		var failOut, failErr bytes.Buffer
+		failCode := Run(ctx, []string{"gc", "--sessions-dir", customSessDir, "--max-age", "1s", "--json"}, strings.NewReader(""), &failOut, &failErr)
+		if failCode != 1 {
+			t.Fatalf("expected exit 1 when OperatorConfigPath cannot be resolved, got %d (stdout=%q stderr=%q)", failCode, failOut.String(), failErr.String())
+		}
+		if !strings.Contains(failErr.String(), "resolve operator config path") {
+			t.Fatalf("expected operator config path error on stderr, got %q", failErr.String())
+		}
+		if _, err := os.Stat(filepath.Join(customSessDir, "aud_cli_gc_pass_9h.json")); err != nil {
+			t.Fatalf("fail-closed gc must not mutate live session on disk, stat err=%v", err)
 		}
 	})
 }

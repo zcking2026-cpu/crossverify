@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"crossverify/internal/config"
 	"crossverify/internal/session"
 )
 
@@ -134,10 +135,16 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 	}
 
 	sessDir := resolveEffectiveSessionsDir(*sessionsDirFlag, sessionsDirVisited)
+	opPath, err := config.OperatorConfigPath()
+	if err != nil {
+		writeRedactedErrf(stderr, "gc error: resolve operator config path: %v\n", err)
+		return 1
+	}
 	opts := session.GCOptions{
-		MaxAge:  maxAge,
-		DryRun:  *dryRunFlag,
-		Archive: *archiveFlag,
+		MaxAge:           maxAge,
+		PolicyConfigPath: opPath,
+		DryRun:           *dryRunFlag,
+		Archive:          *archiveFlag,
 	}
 
 	report, err := session.RunSessionGC(sessDir, opts)

@@ -548,3 +548,159 @@ func TestMaterializeSnapshotDirGitBlobCRLFAutocrlfSupport(t *testing.T) {
 		t.Fatalf("expected mismatch on binary file with NUL bytes, got %v", err)
 	}
 }
+
+func TestMaterializeSnapshotDirNonGitSkipsExcludedDirsMatchingV2Snapshot(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "vendor", "dep"), 0o755); err != nil {
+		t.Fatalf("mkdir vendor/dep: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "node_modules", "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir node_modules/pkg: %v", err)
+	}
+
+	mainBytes := []byte("package main\n\nfunc main() {}\n")
+	vendorBytes := []byte("package dep\n\nfunc Dep() int { return 42 }\n")
+	nodeBytes := []byte("module.exports = { ok: true };\n")
+
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), mainBytes, 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "vendor", "dep", "lib.go"), vendorBytes, 0o644); err != nil {
+		t.Fatalf("write vendor/dep/lib.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "node_modules", "pkg", "index.js"), nodeBytes, 0o644); err != nil {
+		t.Fatalf("write node_modules/pkg/index.js: %v", err)
+	}
+
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	v2Snap, err := sb.ComputeWorkspaceFileSnapshotV2(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2: %v", err)
+	}
+	if v2Snap.UsedGitFastPath {
+		t.Fatalf("expected non-Git workspace snapshot, got UsedGitFastPath=true")
+	}
+
+	mainSHA := sha256HexString(mainBytes)
+	vendorSHA := sha256HexString(vendorBytes)
+	if len(v2Snap.FileHashes) != 1 || v2Snap.FileHashes["main.go"] != mainSHA {
+		t.Fatalf("unexpected non-Git v2 FileHashes: %+v", v2Snap.FileHashes)
+	}
+
+	// 1. Full workspace materialization matches non-Git v2 snapshot: copies main.go and excludes vendor/ & node_modules/.
+	mat, err := MaterializeSnapshotDir(ws, nil, v2Snap.FileHashes)
+	if err != nil {
+		t.Fatalf("MaterializeSnapshotDir(non-Git, nil, v2Snap.FileHashes) failed: %v", err)
+	}
+	defer mat.Cleanup()
+
+	if len(mat.FileHashes) != 1 || mat.FileHashes["main.go"] != mainSHA {
+		t.Fatalf("unexpected materialized FileHashes: %+v", mat.FileHashes)
+	}
+	gotMain, err := os.ReadFile(filepath.Join(mat.Dir, "main.go"))
+	if err != nil || string(gotMain) != string(mainBytes) {
+		t.Fatalf("materialized main.go mismatch: got=%q err=%v", string(gotMain), err)
+	}
+	for _, excludedRel := range []string{"vendor", "vendor/dep/lib.go", "node_modules", "node_modules/pkg/index.js"} {
+		if _, statErr := os.Stat(filepath.Join(mat.Dir, filepath.FromSlash(excludedRel))); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("excluded non-Git path %q unexpectedly materialized (err=%v)", excludedRel, statErr)
+		}
+	}
+
+	// 2. Unexpected non-excluded regular file (extra.go) MUST still fail closed with ErrSnapshotMaterializationMismatch.
+	extraPath := filepath.Join(ws, "extra.go")
+	if err := os.WriteFile(extraPath, []byte("package main\n\nfunc extra() {}\n"), 0o644); err != nil {
+		t.Fatalf("write extra.go: %v", err)
+	}
+	if bad, merr := MaterializeSnapshotDir(ws, nil, v2Snap.FileHashes); !errors.Is(merr, ErrSnapshotMaterializationMismatch) || bad != nil {
+		t.Fatalf("expected ErrSnapshotMaterializationMismatch when unexpected extra.go is present, got snap=%v err=%v", bad, merr)
+	}
+	if err := os.Remove(extraPath); err != nil {
+		t.Fatalf("remove extra.go: %v", err)
+	}
+
+	// 3. Tampered main.go MUST still fail closed with ErrSnapshotMaterializationMismatch.
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() { panic(1) }\n"), 0o644); err != nil {
+		t.Fatalf("tamper main.go: %v", err)
+	}
+	if bad, merr := MaterializeSnapshotDir(ws, nil, v2Snap.FileHashes); !errors.Is(merr, ErrSnapshotMaterializationMismatch) || bad != nil {
+		t.Fatalf("expected ErrSnapshotMaterializationMismatch on tampered main.go, got snap=%v err=%v", bad, merr)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), mainBytes, 0o644); err != nil {
+		t.Fatalf("restore main.go: %v", err)
+	}
+
+	// 4. Explicit filesToCopy (e.g. Git repo tracking vendor/) STILL materializes and verifies vendor/dep/lib.go cleanly.
+	matExplicit, err := MaterializeSnapshotDir(
+		ws,
+		[]string{"main.go", "vendor/dep/lib.go"},
+		map[string]string{
+			"main.go":           mainSHA,
+			"vendor/dep/lib.go": vendorSHA,
+		},
+	)
+	if err != nil {
+		t.Fatalf("MaterializeSnapshotDir with explicit vendor path failed: %v", err)
+	}
+	defer matExplicit.Cleanup()
+	if len(matExplicit.FileHashes) != 2 || matExplicit.FileHashes["main.go"] != mainSHA || matExplicit.FileHashes["vendor/dep/lib.go"] != vendorSHA {
+		t.Fatalf("unexpected explicit FileHashes: %+v", matExplicit.FileHashes)
+	}
+	gotVendor, err := os.ReadFile(filepath.Join(matExplicit.Dir, "vendor", "dep", "lib.go"))
+	if err != nil || string(gotVendor) != string(vendorBytes) {
+		t.Fatalf("explicit materialized vendor/dep/lib.go mismatch: got=%q err=%v", string(gotVendor), err)
+	}
+	if _, statErr := os.Stat(filepath.Join(matExplicit.Dir, "node_modules", "pkg", "index.js")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unrequested node_modules path unexpectedly materialized (err=%v)", statErr)
+	}
+
+	// 5. Explicit directory in filesToCopy ("vendor") preserves strictExplicit subtree walk without skipping via ShouldSkipDir.
+	matExplicitDir, err := MaterializeSnapshotDir(
+		ws,
+		[]string{"vendor"},
+		map[string]string{
+			"vendor/dep/lib.go": vendorSHA,
+		},
+	)
+	if err != nil {
+		t.Fatalf("MaterializeSnapshotDir with explicit vendor dir failed: %v", err)
+	}
+	defer matExplicitDir.Cleanup()
+	if len(matExplicitDir.FileHashes) != 1 || matExplicitDir.FileHashes["vendor/dep/lib.go"] != vendorSHA {
+		t.Fatalf("unexpected explicit dir FileHashes: %+v", matExplicitDir.FileHashes)
+	}
+
+	// 6. Non-Git workspace with .gitignore-excluded directory also matches v2 snapshot cleanly.
+	wsIgnore := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsIgnore, "build_cache"), 0o755); err != nil {
+		t.Fatalf("mkdir build_cache: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsIgnore, ".gitignore"), []byte("build_cache/\n"), 0o644); err != nil {
+		t.Fatalf("write .gitignore: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsIgnore, "main.go"), mainBytes, 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsIgnore, "build_cache", "out.txt"), []byte("cached\n"), 0o644); err != nil {
+		t.Fatalf("write build_cache/out.txt: %v", err)
+	}
+	sbIgnore, err := sandbox.New(wsIgnore, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New(wsIgnore): %v", err)
+	}
+	v2Ignore, err := sbIgnore.ComputeWorkspaceFileSnapshotV2(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2(wsIgnore): %v", err)
+	}
+	matIgnore, err := MaterializeSnapshotDir(wsIgnore, nil, v2Ignore.FileHashes)
+	if err != nil {
+		t.Fatalf("MaterializeSnapshotDir(wsIgnore, nil, v2Ignore.FileHashes) failed: %v", err)
+	}
+	defer matIgnore.Cleanup()
+	if _, statErr := os.Stat(filepath.Join(matIgnore.Dir, "build_cache", "out.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf(".gitignore-excluded build_cache/out.txt unexpectedly materialized (err=%v)", statErr)
+	}
+}

@@ -59,11 +59,13 @@ type DebateProposalDraft struct {
 
 // DebateTurnOutput is the strict JSON response contract for a single reviewer debate turn.
 type DebateTurnOutput struct {
-	Stance            types.DiscussionStance `json:"stance"`
-	Content           string                 `json:"content"`
-	ConclusionChanged bool                   `json:"conclusion_changed"`
-	CitedLocations    []string               `json:"cited_locations,omitempty"`
-	Proposal          *DebateProposalDraft   `json:"proposal,omitempty"`
+	Stance              types.DiscussionStance `json:"stance"`
+	Content             string                 `json:"content"`
+	ConclusionChanged   bool                   `json:"conclusion_changed"`
+	CitedLocations      []string               `json:"cited_locations,omitempty"`
+	TargetFindingIDs    []string               `json:"target_finding_ids,omitempty"`
+	ResolvedConflictIDs []string               `json:"resolved_conflict_ids,omitempty"`
+	Proposal            *DebateProposalDraft   `json:"proposal,omitempty"`
 }
 
 var (
@@ -98,6 +100,8 @@ Return ONLY a single valid JSON object matching this schema:
   "content": "Concise evidence-grounded technical argument",
   "conclusion_changed": false,
   "cited_locations": ["path/to/file.go:10-25"],
+  "target_finding_ids": ["optional explicit finding IDs withdrawn or resolved by this turn"],
+  "resolved_conflict_ids": ["optional explicit conflict IDs resolved by this turn"],
   "proposal": {
     "title": "Optional concrete proposal title",
     "summary": "Optional concise summary",
@@ -518,6 +522,8 @@ func ParseDebateTurnOutput(raw string) (*DebateTurnOutput, error) {
 		}
 	}
 	out.CitedLocations = cleanLocs
+	out.TargetFindingIDs = sortedUniqueNonEmptyStrings(out.TargetFindingIDs)
+	out.ResolvedConflictIDs = sortedUniqueNonEmptyStrings(out.ResolvedConflictIDs)
 
 	if out.Proposal != nil {
 		out.Proposal.Title = strings.TrimSpace(out.Proposal.Title)

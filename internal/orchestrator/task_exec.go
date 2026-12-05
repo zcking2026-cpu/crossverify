@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"crossverify/internal/collab"
@@ -790,8 +792,12 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	ownerToken := acquiredLease.OwnerToken
 	leaseReleased := false
 	leaseKeepHeld := false
+	var leaseLost atomic.Bool
+	var leaseLostMu sync.Mutex
+	var leaseLostErr error
+	// Register lease release defer FIRST so LIFO executes staging cleanup BEFORE releasing the lease.
 	defer func() {
-		if leaseReleased || leaseKeepHeld {
+		if leaseReleased || leaseKeepHeld || leaseLost.Load() {
 			return
 		}
 		_ = execLease.ReleaseLease(wsHash, attemptID, ownerToken)
@@ -802,20 +808,66 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	if pathutil.IsWithinCanonicalRoot(sb.Root(), stagingRoot) || pathutil.IsWithinCanonicalRoot(stagingRoot, sb.Root()) {
 		return nil, fmt.Errorf("staging root %q overlaps workspace root %q", stagingRoot, sb.Root())
 	}
-	_ = os.RemoveAll(stagingRoot)
-	defer func() {
+	stagingCleaned := false
+	cleanupStaging := func() {
+		if stagingCleaned || leaseLost.Load() {
+			return
+		}
+		stagingCleaned = true
 		_ = os.RemoveAll(stagingRoot)
-	}()
+	}
+	_ = os.RemoveAll(stagingRoot)
+	defer cleanupStaging()
 
 	stagingDir, stagingTmpDir, err := sandbox.StageWorkspaceForExecution(sb, stagingRoot, normEdits)
 	if err != nil {
 		return nil, fmt.Errorf("stage workspace for execution: %w", err)
 	}
 
+	hbCtx, hbCancel := context.WithCancel(ctx)
+	cmdCtx, cmdCancel := context.WithCancel(ctx)
+	hbDone := make(chan struct{})
+	if len(verifyCmdIDs) > 0 {
+		hbInterval := tc.effectiveLeaseHeartbeatInterval()
+		go func() {
+			defer close(hbDone)
+			ticker := time.NewTicker(hbInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-ticker.C:
+					if _, herr := execLease.HeartbeatLease(wsHash, attemptID, ownerToken); herr != nil {
+						if errors.Is(herr, session.ErrWorkspaceLeaseMismatch) ||
+							errors.Is(herr, session.ErrLeaseOwnerMismatch) ||
+							errors.Is(herr, session.ErrWorkspaceLeaseQuarantined) ||
+							errors.Is(herr, session.ErrWorkspaceLeaseNotFound) {
+							leaseLostMu.Lock()
+							leaseLostErr = fmt.Errorf("workspace execution lease lost during verification: %w", herr)
+							leaseLostMu.Unlock()
+							leaseLost.Store(true)
+							cmdCancel()
+							return
+						}
+					}
+				}
+			}
+		}()
+	} else {
+		close(hbDone)
+	}
+	stopHeartbeat := func() {
+		hbCancel()
+		<-hbDone
+		cmdCancel()
+	}
+	defer stopHeartbeat()
+
 	var cmdResults []types.ExecutedCommandResult
 	var execFailureErr error
 	for _, cmdID := range verifyCmdIDs {
-		execRes, cmdWarnings, rerr := sb.RunVerifyCommandConfined(ctx, cmdID, sandbox.ConfinedExecOptions{
+		execRes, cmdWarnings, rerr := sb.RunVerifyCommandConfined(cmdCtx, cmdID, sandbox.ConfinedExecOptions{
 			StagingDir:           stagingDir,
 			StagingTmpDir:        stagingTmpDir,
 			Wrapper:              tc.cfg.Autonomy.ExecSandboxWrapper,
@@ -840,6 +892,16 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 				cmdID, execRes.Status, execRes.ExitCode, strings.TrimSpace(execRes.Reason))
 			break
 		}
+	}
+	stopHeartbeat()
+	if leaseLost.Load() {
+		leaseLostMu.Lock()
+		lerr := leaseLostErr
+		leaseLostMu.Unlock()
+		if lerr == nil {
+			lerr = session.ErrLeaseOwnerMismatch
+		}
+		return nil, lerr
 	}
 
 	redactedCmdResults := redactCommandResults(cmdResults)
@@ -888,6 +950,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		}); uerr != nil {
 			return nil, fmt.Errorf("%w (also failed persisting failed attempt: %v)", execFailureErr, uerr)
 		}
+		cleanupStaging()
 		if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr == nil {
 			leaseReleased = true
 		}
@@ -985,6 +1048,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			if uerr != nil {
 				return nil, uerr
 			}
+			cleanupStaging()
 			if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr != nil {
 				return nil, fmt.Errorf("release execution lease while awaiting confirmation: %w", rerr)
 			}
@@ -1127,6 +1191,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		return nil
 	}); uerr != nil {
 		// Zero live workspace bytes were touched yet: release unused intent cleanly.
+		cleanupStaging()
 		if _, cerr := execLease.CommitPromotionIntent(wsHash, attemptID, ownerToken); cerr == nil {
 			if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr == nil {
 				leaseReleased = true
@@ -1151,6 +1216,9 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactedSnapErr, types.PromotionIntentInterrupted)
 		markPromotionInterruptedInCollab(redactedSnapErr)
 		return nil, fmt.Errorf("capture post-promotion workspace snapshot (workspace quarantined): %w", snapErr)
+	}
+	if len(targetTask.AffectedFiles) == 0 && (len(targetTask.BaselineFileHashes) > 0 || len(targetTask.ImplementedFileHashes) > 0) {
+		augmentFullHashesWithRecordedDiskPaths(sb, implSnap.fullFileHashes, collectRecordedMapPaths(targetTask.BaselineFileHashes, targetTask.ImplementedFileHashes))
 	}
 	implSnapSHA := computeEffectiveTaskSnapshotSHA(targetTask.AffectedFiles, implSnap.fullSnapshotSHA, implSnap.fullFileHashes)
 	implFileHashes := extractTrackedFileHashes(targetTask.AffectedFiles, implSnap.fullFileHashes)
@@ -1236,6 +1304,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		return nil, fmt.Errorf("commit promotion intent: %w", cerr)
 	}
 
+	cleanupStaging()
 	if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr != nil {
 		return nil, fmt.Errorf("release workspace execution lease after promotion: %w", rerr)
 	}
@@ -1500,6 +1569,9 @@ func (tc *tasksCoordinator) rollbackTask(
 		}
 
 		expectedTaskRev := targetTask.Revision
+		if req.ExpectedRevision > 0 {
+			expectedTaskRev = req.ExpectedRevision
+		}
 		var (
 			updatedTask   *types.ImprovementTask
 			attemptOut    *types.TaskExecutionAttempt

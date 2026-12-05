@@ -481,6 +481,60 @@ func runTasksConfirm(ctx context.Context, args []string, stdin io.Reader, stdout
 	return 0
 }
 
+func resolveRollbackTargetAttempt(
+	task *types.ImprovementTask,
+	auditID string,
+	wsHash string,
+	requestedAttemptID string,
+	leaseStore *session.ExecutionLeaseStore,
+) (attemptID string, source string, ok bool) {
+	if task == nil {
+		return "", "", false
+	}
+	reqAtt := strings.TrimSpace(requestedAttemptID)
+	if task.ActiveExecution != nil &&
+		(reqAtt == "" || task.ActiveExecution.AttemptID == reqAtt) &&
+		task.ActiveExecution.PromotionIntent != nil {
+		resolved := strings.TrimSpace(task.ActiveExecution.PromotionIntent.AttemptID)
+		if resolved == "" {
+			resolved = strings.TrimSpace(task.ActiveExecution.AttemptID)
+		}
+		if resolved != "" {
+			return resolved, "active", true
+		}
+	}
+	for i := len(task.ExecutionHistory) - 1; i >= 0; i-- {
+		h := &task.ExecutionHistory[i]
+		if h.PromotionIntent == nil {
+			continue
+		}
+		if reqAtt != "" && h.AttemptID != reqAtt {
+			continue
+		}
+		resolved := strings.TrimSpace(h.PromotionIntent.AttemptID)
+		if resolved == "" {
+			resolved = strings.TrimSpace(h.AttemptID)
+		}
+		if resolved != "" {
+			return resolved, "history", true
+		}
+	}
+	if leaseStore != nil && strings.TrimSpace(wsHash) != "" {
+		if lease, lerr := leaseStore.LoadLeaseArtifactFree(wsHash); lerr == nil && lease != nil && lease.PromotionIntent != nil {
+			if lease.AuditID == auditID && lease.TaskID == task.ID && (reqAtt == "" || lease.AttemptID == reqAtt) {
+				resolved := strings.TrimSpace(lease.PromotionIntent.AttemptID)
+				if resolved == "" {
+					resolved = strings.TrimSpace(lease.AttemptID)
+				}
+				if resolved != "" {
+					return resolved, "lease", true
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
 // runTasksRollback implements `crossverify tasks rollback --audit <id> --task <id> [--attempt <id>] [--reconcile] [--json] [--config ...] [--sessions-dir ...]`,
 // an interactive TTY-only verified backup-bundle rollback and optional quarantine reconciliation (F-013).
 func runTasksRollback(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -503,13 +557,15 @@ func runTasksRollback(ctx context.Context, args []string, stdin io.Reader, stdou
 		return 2
 	}
 
-	var cfgVisited, sessionsDirVisited bool
+	var cfgVisited, sessionsDirVisited, attemptVisited bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "config":
 			cfgVisited = true
 		case "sessions-dir":
 			sessionsDirVisited = true
+		case "attempt":
+			attemptVisited = true
 		}
 	})
 	if cfgVisited && strings.TrimSpace(*cfgPathFlag) == "" {
@@ -518,6 +574,10 @@ func runTasksRollback(ctx context.Context, args []string, stdin io.Reader, stdou
 	}
 	if sessionsDirVisited && strings.TrimSpace(*sessionsDirFlag) == "" {
 		writeRedactedErr(stderr, "tasks rollback error: --sessions-dir must not be empty\n")
+		return 2
+	}
+	if attemptVisited && strings.TrimSpace(*attemptFlag) == "" {
+		writeRedactedErr(stderr, "tasks rollback error: --attempt must not be empty when specified\n")
 		return 2
 	}
 
@@ -547,19 +607,33 @@ func runTasksRollback(ctx context.Context, args []string, stdin io.Reader, stdou
 	}
 
 	sessDir := resolveEffectiveSessionsDir(*sessionsDirFlag, sessionsDirVisited)
-	_, task, canonWS, _, err := loadTaskForOperatorAction(sessDir, auditID, taskID)
+	_, task, canonWS, wsHash, err := loadTaskForOperatorAction(sessDir, auditID, taskID)
 	if err != nil {
 		writeRedactedErrf(stderr, "tasks rollback error: %v\n", err)
 		return 1
 	}
 
-	attemptID := strings.TrimSpace(*attemptFlag)
-	displayAttempt := attemptID
-	if displayAttempt == "" {
-		if task.ActiveExecution != nil && strings.TrimSpace(task.ActiveExecution.AttemptID) != "" {
-			displayAttempt = task.ActiveExecution.AttemptID + " (active)"
+	requestedAttemptID := strings.TrimSpace(*attemptFlag)
+	resolvedAttemptID, attemptSource, ok := resolveRollbackTargetAttempt(task, auditID, wsHash, requestedAttemptID, svc.ExecutionLeaseStore())
+	if !ok {
+		if requestedAttemptID != "" {
+			writeRedactedErrf(stderr, "tasks rollback error: no promotion intent found to roll back for task %s attempt %s\n", task.ID, requestedAttemptID)
 		} else {
-			displayAttempt = "(latest)"
+			writeRedactedErrf(stderr, "tasks rollback error: no promotion intent found to roll back for task %s\n", task.ID)
+		}
+		return 1
+	}
+	displayedRevision := task.Revision
+
+	displayAttempt := resolvedAttemptID
+	if requestedAttemptID == "" {
+		switch attemptSource {
+		case "active":
+			displayAttempt = resolvedAttemptID + " (active)"
+		case "history":
+			displayAttempt = resolvedAttemptID + " (latest history)"
+		case "lease":
+			displayAttempt = resolvedAttemptID + " (lease)"
 		}
 	}
 	reconcileDesc := "false (restore backups; keep quarantine on conflicts)"
@@ -575,7 +649,7 @@ func runTasksRollback(ctx context.Context, args []string, stdin io.Reader, stdou
 	writeRedacted(promptOut, "CrossVerify Task Execution Rollback\n")
 	writeRedactedf(promptOut, "  Audit ID:  %s\n", auditID)
 	writeRedactedf(promptOut, "  Task ID:   %s (rev %d, status=%s)\n",
-		task.ID, task.Revision, fallbackDash(singleLineRedacted(string(task.Status))))
+		task.ID, displayedRevision, fallbackDash(singleLineRedacted(string(task.Status))))
 	writeRedactedf(promptOut, "  Workspace: %s\n", canonWS)
 	writeRedactedf(promptOut, "  Attempt:   %s\n", fallbackDash(singleLineRedacted(displayAttempt)))
 	writeRedactedf(promptOut, "  Reconcile: %s\n", reconcileDesc)
@@ -596,11 +670,12 @@ func runTasksRollback(ctx context.Context, args []string, stdin io.Reader, stdou
 	}
 
 	resp, err := svc.Tasks(ctx, transport.TasksRequest{
-		Action:    "rollback",
-		AuditID:   auditID,
-		TaskID:    taskID,
-		AttemptID: attemptID,
-		Reconcile: *reconcileFlag,
+		Action:           "rollback",
+		AuditID:          auditID,
+		TaskID:           taskID,
+		AttemptID:        resolvedAttemptID,
+		ExpectedRevision: displayedRevision,
+		Reconcile:        *reconcileFlag,
 	})
 	if err != nil {
 		writeRedactedErrf(stderr, "tasks rollback error: %v\n", err)

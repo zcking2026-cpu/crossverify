@@ -295,6 +295,12 @@ func (s *Sandbox) isSensitive(relPath string) bool {
 	return false
 }
 
+// ShouldSkipDir reports whether a directory should be excluded during workspace tree walks
+// (default skip directories such as .git, vendor, node_modules, .venv, plus .gitignore patterns).
+func (s *Sandbox) ShouldSkipDir(relSlash, name string) bool {
+	return s.shouldSkipDir(relSlash, name)
+}
+
 func (s *Sandbox) shouldSkipDir(relSlash, name string) bool {
 	if defaultSkipDirs[name] {
 		return true

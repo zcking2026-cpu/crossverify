@@ -667,11 +667,24 @@ func collectTurnExplicitConflictTargets(
 	th types.DiscussionThread,
 	enrichments map[string]types.FindingEnrichment,
 	alias string,
-	content string,
-) (anyExplicitIDMention bool, matchedByCID map[string]bool) {
-	if strings.TrimSpace(content) == "" {
+	targetFindingIDs []string,
+	resolvedConflictIDs []string,
+) (anyStructuredTarget bool, matchedByCID map[string]bool) {
+	targetSet := make(map[string]struct{}, len(targetFindingIDs)+len(resolvedConflictIDs))
+	for _, raw := range targetFindingIDs {
+		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
+			targetSet[low] = struct{}{}
+		}
+	}
+	for _, raw := range resolvedConflictIDs {
+		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
+			targetSet[low] = struct{}{}
+		}
+	}
+	if len(targetSet) == 0 {
 		return false, nil
 	}
+
 	aliasToCIDs := make(map[string]map[string]struct{})
 	ownedByCID := make(map[string][]types.FindingEnrichment, len(openConflicts))
 	addAliasCID := func(a, cid string) {
@@ -702,26 +715,26 @@ func collectTurnExplicitConflictTargets(
 		}
 	}
 
+	hasTarget := func(id string) bool {
+		_, ok := targetSet[strings.ToLower(strings.TrimSpace(id))]
+		return ok
+	}
+
 	matchedByCID = make(map[string]bool)
 	for cid, claims := range ownedByCID {
-		if containsExactIdentifier(content, cid) {
-			anyExplicitIDMention = true
+		if hasTarget(cid) {
 			matchedByCID[cid] = true
 			continue
 		}
 		for _, cl := range claims {
-			if containsExactIdentifier(content, cl.FindingID) {
-				anyExplicitIDMention = true
+			if hasTarget(cl.FindingID) {
 				matchedByCID[cid] = true
 				break
 			}
 			for _, a := range explicitAliasesForClaim(cl) {
-				if containsExactIdentifier(content, a) {
-					anyExplicitIDMention = true
-					if len(aliasToCIDs[strings.ToLower(a)]) == 1 {
-						matchedByCID[cid] = true
-						break
-					}
+				if hasTarget(a) && len(aliasToCIDs[strings.ToLower(strings.TrimSpace(a))]) == 1 {
+					matchedByCID[cid] = true
+					break
 				}
 			}
 			if matchedByCID[cid] {
@@ -731,18 +744,15 @@ func collectTurnExplicitConflictTargets(
 		if !matchedByCID[cid] {
 			if enr, ok := enrichments[cid]; ok {
 				for _, a := range explicitAliasesForClaim(enr) {
-					if containsExactIdentifier(content, a) {
-						anyExplicitIDMention = true
-						if len(aliasToCIDs[strings.ToLower(a)]) == 1 {
-							matchedByCID[cid] = true
-							break
-						}
+					if hasTarget(a) && len(aliasToCIDs[strings.ToLower(strings.TrimSpace(a))]) == 1 {
+						matchedByCID[cid] = true
+						break
 					}
 				}
 			}
 		}
 	}
-	return anyExplicitIDMention, matchedByCID
+	return true, matchedByCID
 }
 
 func detectResolvedConflictsForReviewer(
@@ -757,7 +767,6 @@ func detectResolvedConflictsForReviewer(
 		return nil
 	}
 
-	fileConflictCount := make(map[string]int)
 	claimsByCID := make(map[string][]types.FindingEnrichment, len(openConflicts))
 	for cid := range openConflicts {
 		claims := collectConflictClaimsForReviewer(cid, th, enrichments, alias)
@@ -765,17 +774,6 @@ func detectResolvedConflictsForReviewer(
 			continue
 		}
 		claimsByCID[cid] = claims
-		seenFiles := make(map[string]struct{})
-		for _, cl := range claims {
-			for _, loc := range claimLocationsForFinding(cl) {
-				if !loc.isInline {
-					seenFiles[loc.path] = struct{}{}
-				}
-			}
-		}
-		for p := range seenFiles {
-			fileConflictCount[p]++
-		}
 	}
 	if len(claimsByCID) == 0 {
 		return nil
@@ -788,58 +786,42 @@ func detectResolvedConflictsForReviewer(
 			parsedCited = append(parsedCited, loc)
 		}
 	}
-	anyExplicitID, matchedByID := collectTurnExplicitConflictTargets(openConflicts, th, enrichments, alias, turn.Content)
+
+	// Bind resolution targets strictly via structured TargetFindingIDs / ResolvedConflictIDs
+	// (NEVER scrape free-form turn.Content prose). When both structured lists are empty,
+	// only allow resolution if the reviewer owns exactly ONE unambiguous open conflict.
+	anyStructuredTarget, matchedByID := collectTurnExplicitConflictTargets(
+		openConflicts, th, enrichments, alias, turn.TargetFindingIDs, turn.ResolvedConflictIDs,
+	)
+	if !anyStructuredTarget && len(claimsByCID) != 1 {
+		return nil
+	}
 
 	var resolved []string
 	for cid, claims := range claimsByCID {
+		if anyStructuredTarget && !matchedByID[cid] {
+			continue
+		}
 		if !hasFreshEvidenceCoveringClaims(claims, outcome) {
 			continue
 		}
 
-		if anyExplicitID {
-			if !matchedByID[cid] {
+		var fileLocs []parsedClaimLoc
+		for _, cl := range claims {
+			for _, loc := range claimLocationsForFinding(cl) {
+				if !loc.isInline {
+					fileLocs = append(fileLocs, loc)
+				}
+			}
+		}
+		if len(fileLocs) > 0 {
+			if len(parsedCited) == 0 {
 				continue
 			}
-			if len(parsedCited) > 0 {
-				var fileLocs []parsedClaimLoc
-				for _, cl := range claims {
-					for _, loc := range claimLocationsForFinding(cl) {
-						if !loc.isInline {
-							fileLocs = append(fileLocs, loc)
-						}
-					}
-				}
-				if len(fileLocs) > 0 {
-					locMatched := false
-					for _, reqLoc := range fileLocs {
-						for _, cited := range parsedCited {
-							if citedLocationMatchesClaimLoc(cited, reqLoc, true) {
-								locMatched = true
-								break
-							}
-						}
-						if locMatched {
-							break
-						}
-					}
-					if !locMatched {
-						continue
-					}
-				}
-			}
-			resolved = append(resolved, cid)
-			continue
-		}
-
-		if len(parsedCited) == 0 {
-			continue
-		}
-		locMatched := false
-		for _, cl := range claims {
-			for _, reqLoc := range claimLocationsForFinding(cl) {
-				uniqueOnFile := !reqLoc.isInline && fileConflictCount[reqLoc.path] <= 1
+			locMatched := false
+			for _, reqLoc := range fileLocs {
 				for _, cited := range parsedCited {
-					if citedLocationMatchesClaimLoc(cited, reqLoc, uniqueOnFile) {
+					if citedLocationMatchesClaimLoc(cited, reqLoc, true) {
 						locMatched = true
 						break
 					}
@@ -848,13 +830,11 @@ func detectResolvedConflictsForReviewer(
 					break
 				}
 			}
-			if locMatched {
-				break
+			if !locMatched {
+				continue
 			}
 		}
-		if locMatched {
-			resolved = append(resolved, cid)
-		}
+		resolved = append(resolved, cid)
 	}
 	if len(resolved) == 0 {
 		return nil
@@ -891,17 +871,67 @@ func selectTargetedRule1LocationsForTurn(
 		}
 	}
 
-	claimExplicitlyMentioned := func(cl types.FindingEnrichment) bool {
-		if containsExactIdentifier(parsed.Content, cl.FindingID) {
+	structuredTargets := make(map[string]struct{}, len(parsed.TargetFindingIDs)+len(parsed.ResolvedConflictIDs))
+	for _, raw := range parsed.TargetFindingIDs {
+		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
+			structuredTargets[low] = struct{}{}
+		}
+	}
+	for _, raw := range parsed.ResolvedConflictIDs {
+		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
+			structuredTargets[low] = struct{}{}
+		}
+	}
+
+	aliasOwners := make(map[string]map[string]struct{})
+	addOwnedAlias := func(a, ownerFID string) {
+		low := strings.ToLower(strings.TrimSpace(a))
+		if low == "" {
+			return
+		}
+		if aliasOwners[low] == nil {
+			aliasOwners[low] = make(map[string]struct{})
+		}
+		aliasOwners[low][ownerFID] = struct{}{}
+	}
+	for _, cl := range owned {
+		for _, a := range explicitAliasesForClaim(cl) {
+			addOwnedAlias(a, cl.FindingID)
+		}
+		for _, cid := range cl.ConflictWithFindingIDs {
+			if enr, ok := enrichments[cid]; ok {
+				for _, a := range explicitAliasesForClaim(enr) {
+					addOwnedAlias(a, cl.FindingID)
+				}
+			}
+		}
+	}
+
+	hasStructuredTarget := func(id string) bool {
+		_, ok := structuredTargets[strings.ToLower(strings.TrimSpace(id))]
+		return ok
+	}
+	claimExplicitlyTargeted := func(cl types.FindingEnrichment) bool {
+		if len(structuredTargets) == 0 {
+			return false
+		}
+		if hasStructuredTarget(cl.FindingID) {
 			return true
 		}
 		for _, cid := range cl.ConflictWithFindingIDs {
-			if containsExactIdentifier(parsed.Content, cid) {
+			if hasStructuredTarget(cid) {
 				return true
+			}
+			if enr, ok := enrichments[cid]; ok {
+				for _, a := range explicitAliasesForClaim(enr) {
+					if hasStructuredTarget(a) && len(aliasOwners[strings.ToLower(strings.TrimSpace(a))]) == 1 {
+						return true
+					}
+				}
 			}
 		}
 		for _, a := range explicitAliasesForClaim(cl) {
-			if containsExactIdentifier(parsed.Content, a) {
+			if hasStructuredTarget(a) && len(aliasOwners[strings.ToLower(strings.TrimSpace(a))]) == 1 {
 				return true
 			}
 		}
@@ -937,34 +967,30 @@ func selectTargetedRule1LocationsForTurn(
 		return out
 	}
 
+	if len(structuredTargets) > 0 {
+		var idMatched []types.FindingEnrichment
+		for _, cl := range owned {
+			if claimExplicitlyTargeted(cl) {
+				idMatched = append(idMatched, cl)
+			}
+		}
+		if len(idMatched) > 0 {
+			return collectUniqueLocs(idMatched)
+		}
+	}
+
 	if len(citedParsed) > 0 {
-		var bothMatched, citedMatched []types.FindingEnrichment
+		var citedMatched []types.FindingEnrichment
 		for _, cl := range owned {
 			if claimMatchesCited(cl) {
 				citedMatched = append(citedMatched, cl)
-				if claimExplicitlyMentioned(cl) {
-					bothMatched = append(bothMatched, cl)
-				}
 			}
-		}
-		if len(bothMatched) > 0 {
-			return collectUniqueLocs(bothMatched)
 		}
 		if len(citedMatched) > 0 {
 			return collectUniqueLocs(citedMatched)
 		}
-		return nil
 	}
 
-	var idMatched []types.FindingEnrichment
-	for _, cl := range owned {
-		if claimExplicitlyMentioned(cl) {
-			idMatched = append(idMatched, cl)
-		}
-	}
-	if len(idMatched) > 0 {
-		return collectUniqueLocs(idMatched)
-	}
 	return fallbackAll
 }
 
@@ -1832,9 +1858,18 @@ func (dc *discussionCoordinator) handleRespondOrRebut(
 		th.UpdatedAt = now
 		st.CollaborationState = types.CollabDiscussionActive
 
-		// Evaluate zero-novelty stopping ONCE against pre-round SeenNoveltyKeys for EVERY
-		// completed respond round (both primary-only and with target reviewers). Zero-novelty
-		// terminal outcomes take precedence over legacy stalemate counter and MaxRounds verifier.
+		// When targetReviewers are explicitly requested and round budget remains after this
+		// primary turn, record the primary turn WITHOUT prematurely triggering zero-novelty stop,
+		// so targeted reviewers run first and novelty is evaluated ONCE across the full exchange.
+		if len(targetReviewers) > 0 && th.CurrentRound < maxRounds {
+			willRunRebuttal = true
+			recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "responded", now)
+			return nil
+		}
+
+		// Primary-only respond (or round budget now exhausted): evaluate zero-novelty stop
+		// ONCE against pre-round SeenNoveltyKeys. Zero-novelty terminal outcomes take precedence
+		// over legacy stalemate counter and MaxRounds verifier.
 		_, noveltyStopped, stopStatus, _ := collab.EvaluateDebateNoveltyStop(th, msgNoveltyKeys, th.OpenConflictIDs)
 		if noveltyStopped {
 			willRunRebuttal = false
@@ -1847,17 +1882,12 @@ func (dc *discussionCoordinator) handleRespondOrRebut(
 		}
 
 		collab.UpdateStalemateCounter(th, 0, addedProposals, false)
-		if len(targetReviewers) == 0 || th.CurrentRound >= maxRounds {
-			willRunRebuttal = false
-			if th.CurrentRound >= maxRounds {
-				willRunVerifier = true
-			} else {
-				recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
-			}
-			return nil
+		willRunRebuttal = false
+		if th.CurrentRound >= maxRounds {
+			willRunVerifier = true
+		} else {
+			recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
 		}
-
-		recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "responded", now)
 		return nil
 	})
 	if err != nil {
@@ -2420,6 +2450,7 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 			return fmt.Errorf("discussion thread %q not found on release", threadID)
 		}
 		th := &st.Threads[idx]
+		prevRound := th.CurrentRound
 		th.CurrentRound = nextRound
 		th.Participants = appendUniqueOrderedString(th.Participants, targets...)
 
@@ -2596,15 +2627,58 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 		roundResolvedConflictIDs := sortedSetKeys(roundResolvedConflictSet)
 		roundKeys := collab.ComputeDebateRoundNoveltyKeys(roundFreshEvidence, roundProposals, roundResolvedConflictIDs)
 
+		seenPreRound := make(map[string]struct{}, len(th.SeenNoveltyKeys))
+		for _, k := range th.SeenNoveltyKeys {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				seenPreRound[trimmed] = struct{}{}
+			}
+		}
+		var pendingPrimaryKeys []string
+		for _, m := range th.Messages {
+			if m.Round != prevRound || m.AuthorType != "primary" {
+				continue
+			}
+			pendingPrimaryKeys = append(pendingPrimaryKeys, m.NoveltyKeys...)
+			if len(m.ProposalIDs) > 0 {
+				hasUnseenPrimaryKey := false
+				for _, k := range m.NoveltyKeys {
+					trimmed := strings.TrimSpace(k)
+					if trimmed != "" {
+						if _, seen := seenPreRound[trimmed]; !seen {
+							hasUnseenPrimaryKey = true
+							break
+						}
+					}
+				}
+				if hasUnseenPrimaryKey {
+					addedProposalCount += len(m.ProposalIDs)
+				}
+			}
+		}
+		if len(pendingPrimaryKeys) > 0 {
+			roundKeys = mergeSortedUniqueStrings(roundKeys, pendingPrimaryKeys)
+		}
+
 		allConverged := convergedCount == len(succeeded) && len(remainingOpenConflictIDs) == 0
-		if allConverged {
+		// Evaluate zero-novelty stopping ONCE against pre-round SeenNoveltyKeys BEFORE the
+		// allConverged shortcut (and even at MaxRounds or with empty proposal approaches), so
+		// conflict-free all-REVISE turns without novel keys still set ZeroNoveltyRounds >= 1
+		// and StopReason = "zero_novelty_converged".
+		_, noveltyStopped, stopStatus, _ := collab.EvaluateDebateNoveltyStop(th, roundKeys, remainingOpenConflictIDs)
+		if noveltyStopped {
+			needVerifier = false
+			if stopStatus == types.ThreadConverged {
+				th.StagnantTurns = 0
+			}
+			if err := applyDebateNoveltyStopOutcome(st, th, stopStatus, now); err != nil {
+				return err
+			}
+			recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
+		} else if allConverged {
 			th.Status = types.ThreadConverged
 			th.StagnantTurns = 0
 			th.ZeroNoveltyRounds = 0
 			th.OpenConflictIDs = nil
-			if len(roundKeys) > 0 {
-				th.SeenNoveltyKeys = mergeSortedUniqueStrings(th.SeenNoveltyKeys, roundKeys)
-			}
 			sum := collab.BuildThreadSummary(*th, st.Proposals, st.Evidence, now)
 			th.Summary = &sum
 			if err := collab.ValidateTransition(st.CollaborationState, types.CollabDecisionPending); err != nil {
@@ -2615,29 +2689,17 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 			recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
 		} else {
 			th.OpenConflictIDs = remainingOpenConflictIDs
-			// Evaluate zero-novelty stopping ONCE against pre-round SeenNoveltyKeys FIRST
-			// (even at MaxRounds or with empty proposal approaches), giving zero-novelty terminal
-			// convergence/stalling strict precedence over legacy stalemate counter and verifier.
-			_, noveltyStopped, stopStatus, _ := collab.EvaluateDebateNoveltyStop(th, roundKeys, remainingOpenConflictIDs)
-			if noveltyStopped {
-				needVerifier = false
-				if err := applyDebateNoveltyStopOutcome(st, th, stopStatus, now); err != nil {
-					return err
-				}
+			stalled := collab.UpdateStalemateCounter(th, addedEvidenceCount, addedProposalCount, anyConclusionChanged)
+			if stalled {
+				th.Status = types.ThreadStalled
+			}
+			maxR := th.MaxRounds
+			if maxR <= 0 {
+				maxR = collab.DefaultMaxDiscussionRounds
+			}
+			needVerifier = stalled || th.CurrentRound >= maxR
+			if !needVerifier {
 				recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
-			} else {
-				stalled := collab.UpdateStalemateCounter(th, addedEvidenceCount, addedProposalCount, anyConclusionChanged)
-				if stalled {
-					th.Status = types.ThreadStalled
-				}
-				maxR := th.MaxRounds
-				if maxR <= 0 {
-					maxR = collab.DefaultMaxDiscussionRounds
-				}
-				needVerifier = stalled || th.CurrentRound >= maxR
-				if !needVerifier {
-					recordDiscussReceipt(st, opKey, idempFP, th.ID, th.CurrentRound, "applied", now)
-				}
 			}
 		}
 		th.UpdatedAt = now

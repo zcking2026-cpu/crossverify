@@ -417,6 +417,7 @@ type WorkspaceExecutionLease struct {
 	RecoveryPID        int                           `json:"recovery_pid,omitempty"`
 	RecoveryAttemptID  string                        `json:"recovery_attempt_id,omitempty"`
 	RecoveryAcquiredAt *time.Time                    `json:"recovery_acquired_at,omitempty"`
+	RollbackStarted    bool                          `json:"rollback_started,omitempty"`
 	AcquiredAt         time.Time                     `json:"acquired_at"`
 	HeartbeatAt        time.Time                     `json:"heartbeat_at"`
 	LeaseTTLSeconds    int                           `json:"lease_ttl_seconds"`
