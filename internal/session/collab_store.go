@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -258,6 +259,33 @@ func (c *CollabStore) LoadArtifactFree(auditID string) (*persistence.CollabState
 		return nil, err
 	}
 	return decodeCollabState(raw, auditID)
+}
+
+// LoadWithArchiveFallback reads and validates <sessionsDir>/collab/<auditID>.json first,
+// and on os.ErrNotExist falls back to the verified <sessionsDir>/archive/<auditID>.bundle.json
+// archive bundle (F-014). Returns os.ErrNotExist if the verified bundle has no CollabJSON.
+func (c *CollabStore) LoadWithArchiveFallback(auditID string) (*persistence.CollabState, error) {
+	if err := c.requireInit(); err != nil {
+		return nil, err
+	}
+	if _, err := c.Path(auditID); err != nil {
+		return nil, err
+	}
+	st, err := c.Load(auditID)
+	if err == nil {
+		return st, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	bundle, berr := LoadArchivedAuditBundle(filepath.Dir(c.dir), auditID)
+	if berr != nil {
+		return nil, berr
+	}
+	if len(bytes.TrimSpace(bundle.CollabJSON)) == 0 {
+		return nil, fmt.Errorf("archived audit %s has no collab state: %w", auditID, os.ErrNotExist)
+	}
+	return decodeCollabState(bundle.CollabJSON, auditID)
 }
 
 type updateTxOptions struct {

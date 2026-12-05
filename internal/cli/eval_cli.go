@@ -1,0 +1,360 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strings"
+
+	"crossverify/internal/config"
+	"crossverify/internal/eval"
+)
+
+func printEvalUsage(w io.Writer) {
+	writeRedacted(w, `Usage:
+  crossverify eval [flags]
+
+Run CrossVerify deterministic engineering quality & release-gate benchmarks.
+
+Flags:
+      --benchmarks-dir <path>   Path to curated benchmark archetypes directory (default testdata/benchmarks)
+      --phase5[=true|false]     Run full Phase 5 12-dimension engineering quality suite (default true; false runs 7-archetype replay)
+      --live[=false|true]       Require live provider execution (fail-closed if live credentials/runner unavailable; default false)
+      --budget-usd <usd>        Positive finite USD budget cap for evaluation (default 1.0)
+      --config <path>           Optional operator config.yaml path for --live credential inspection
+      --json                    Output indented JSON benchmark report
+  -h, --help                    Show this help message
+`)
+}
+
+func countConfiguredLiveModels(cfg *config.Config) int {
+	if cfg == nil || len(cfg.Models) == 0 {
+		return 0
+	}
+	count := 0
+	for _, m := range cfg.Models {
+		if strings.TrimSpace(m.Model) == "" {
+			continue
+		}
+		_, prov, err := cfg.ResolveModelProvider(m)
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(prov.BaseURL) == "" {
+			continue
+		}
+		provType := strings.ToLower(strings.TrimSpace(prov.Type))
+		if provType == config.ProviderTypeOllama {
+			count++
+			continue
+		}
+		apiKey := strings.TrimSpace(prov.APIKey)
+		if apiKey == "" || strings.Contains(apiKey, "${") {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func runEvalLiveFailClosed(cfgPath string, budgetUSD float64, budgetVisited bool, stderr io.Writer) int {
+	cfg, warnings, err := config.LoadWithWarnings(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeRedactedErrf(stderr,
+				"eval --live error: no config found at %s; --live requires configured live provider credentials, at least one reviewer model, and an explicit --budget-usd cap (refusing to synthesize fake live metrics; omit --live for deterministic offline evaluation)\n",
+				cfgPath,
+			)
+			return 1
+		}
+		writeRedactedErrf(stderr,
+			"eval --live error: failed to load config %s (%v); --live requires configured live provider credentials and an explicit --budget-usd cap\n",
+			cfgPath, err,
+		)
+		return 1
+	}
+	for _, warn := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", warn)
+	}
+
+	if !budgetVisited {
+		writeRedactedErr(stderr,
+			"eval --live error: --live requires configured live provider credentials and an explicit --budget-usd cap (e.g. --live --budget-usd 1.0); refusing to run live calls without an explicit budget cap\n",
+		)
+		return 1
+	}
+
+	liveModels := countConfiguredLiveModels(cfg)
+	if liveModels == 0 {
+		writeRedactedErrf(stderr,
+			"eval --live error: no live provider credentials/models configured in %s; --live requires configured live provider credentials, at least one model with valid provider credentials, and an explicit --budget-usd cap (refusing to synthesize fake live metrics; omit --live for deterministic offline evaluation)\n",
+			cfgPath,
+		)
+		return 1
+	}
+
+	writeRedactedErrf(stderr,
+		"eval --live error: live provider benchmark execution is not enabled for the current config (%d configured model(s), --budget-usd %.2f); --live requires configured live provider credentials, an enabled live benchmark runner, and an explicit --budget-usd cap (refusing to synthesize fake live metrics or silently fall back to offline replay; omit --live for deterministic offline evaluation)\n",
+		liveModels, budgetUSD,
+	)
+	return 1
+}
+
+func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
+	var flagBuf bytes.Buffer
+	fs.SetOutput(&flagBuf)
+	fs.Usage = func() {}
+
+	benchmarksDirFlag := fs.String("benchmarks-dir", "testdata/benchmarks", "Path to curated benchmark archetypes directory")
+	phase5Flag := fs.Bool("phase5", true, "Run full Phase 5 12-dimension engineering quality suite")
+	liveFlag := fs.Bool("live", false, "Run live provider benchmark (fail-closed if unavailable)")
+	budgetUSDFlag := fs.Float64("budget-usd", 1.0, "Positive finite USD budget cap")
+	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	asJSON := fs.Bool("json", false, "Output indented JSON benchmark report")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printEvalUsage(stdout)
+			return 0
+		}
+		if flagBuf.Len() > 0 {
+			writeRedactedErr(stderr, flagBuf.String())
+		} else {
+			writeRedactedErrf(stderr, "eval error: %v\n", err)
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "eval error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
+	}
+
+	var benchmarksDirVisited, budgetVisited, cfgVisited bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "benchmarks-dir":
+			benchmarksDirVisited = true
+		case "budget-usd":
+			budgetVisited = true
+		case "config":
+			cfgVisited = true
+		}
+	})
+
+	// Validate numeric budget strictly before touching config, filesystem, or network.
+	budgetUSD := *budgetUSDFlag
+	if math.IsNaN(budgetUSD) || math.IsInf(budgetUSD, 0) || budgetUSD <= 0 {
+		writeRedactedErrf(stderr, "eval error: --budget-usd must be a finite positive number (got %v)\n", budgetUSD)
+		return 2
+	}
+
+	if cfgVisited && strings.TrimSpace(*cfgPathFlag) == "" {
+		writeRedactedErr(stderr, "eval error: --config must not be empty\n")
+		return 2
+	}
+
+	benchmarksDir := strings.TrimSpace(*benchmarksDirFlag)
+	if benchmarksDir == "" {
+		writeRedactedErr(stderr, "eval error: --benchmarks-dir must not be empty\n")
+		return 2
+	}
+	if benchmarksDirVisited {
+		info, statErr := os.Stat(benchmarksDir)
+		if statErr != nil || !info.IsDir() {
+			writeRedactedErrf(stderr, "eval error: --benchmarks-dir %q does not exist or is not a directory\n", benchmarksDir)
+			return 2
+		}
+	}
+
+	if *liveFlag {
+		cfgPath := strings.TrimSpace(*cfgPathFlag)
+		if !cfgVisited {
+			cfgPath = config.DefaultConfigPath()
+		}
+		return runEvalLiveFailClosed(cfgPath, budgetUSD, budgetVisited, stderr)
+	}
+
+	info, statErr := os.Stat(benchmarksDir)
+	if statErr != nil || !info.IsDir() {
+		writeRedactedErrf(stderr, "eval error: --benchmarks-dir %q does not exist or is not a directory\n", benchmarksDir)
+		return 2
+	}
+
+	if *phase5Flag {
+		report, err := eval.RunPhase5EngineeringQualityBenchmark(ctx, benchmarksDir)
+		if err != nil {
+			writeRedactedErrf(stderr, "eval error: %v\n", err)
+			return 1
+		}
+		if err := printPhase5EvalReport(stdout, report, benchmarksDir, *asJSON); err != nil {
+			writeRedactedErrf(stderr, "eval error: encode report: %v\n", err)
+			return 1
+		}
+		if !report.Gate.Passed {
+			return 1
+		}
+		return 0
+	}
+
+	report, err := eval.RunDeterministicReplayBenchmark(ctx, benchmarksDir)
+	if err != nil {
+		writeRedactedErrf(stderr, "eval error: %v\n", err)
+		return 1
+	}
+	if err := printReplayEvalReport(stdout, report, benchmarksDir, *asJSON); err != nil {
+		writeRedactedErrf(stderr, "eval error: encode report: %v\n", err)
+		return 1
+	}
+	if !report.ReleaseGate.Passed {
+		return 1
+	}
+	return 0
+}
+
+func printPhase5EvalReport(w io.Writer, report *eval.Phase5BenchmarkReport, benchmarksDir string, asJSON bool) error {
+	if w == nil || report == nil {
+		return nil
+	}
+	if asJSON {
+		b, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(w, string(b))
+		return err
+	}
+
+	totalDims := len(eval.AllEngineeringDimensions())
+	coveredDims := len(report.Metrics.DimensionsCovered)
+
+	writeRedacted(w, "CrossVerify Engineering Quality Evaluation (Phase 5)\n")
+	writeRedactedf(w, "  Mode:             %s\n", report.EvaluationMode)
+	writeRedactedf(w, "  Benchmarks dir:   %s\n", benchmarksDir)
+	writeRedactedf(w, "  Dimensions:       %d/%d covered\n", coveredDims, totalDims)
+	writeRedacted(w, "\nPooled Config Comparison (7 Archetypes + 12D Suite):\n")
+	writeRedactedf(w, "  Config A (Primary):      defect_recall=%.3f gap_recall=%.3f precision=%.3f dup_rate=%.3f\n",
+		report.PooledConfigA.UniqueKnownDefectRecall,
+		report.PooledConfigA.UniqueFunctionalGapRecall,
+		report.PooledConfigA.ConfirmedFindingPrecision,
+		report.PooledConfigA.DuplicateFindingRate,
+	)
+	writeRedactedf(w, "  Config B (Single-Round): defect_recall=%.3f gap_recall=%.3f precision=%.3f dup_rate=%.3f\n",
+		report.PooledConfigB.UniqueKnownDefectRecall,
+		report.PooledConfigB.UniqueFunctionalGapRecall,
+		report.PooledConfigB.ConfirmedFindingPrecision,
+		report.PooledConfigB.DuplicateFindingRate,
+	)
+	writeRedactedf(w, "  Config C (Full 10X):     defect_recall=%.3f gap_recall=%.3f precision=%.3f dup_rate=%.3f\n",
+		report.PooledConfigC.UniqueKnownDefectRecall,
+		report.PooledConfigC.UniqueFunctionalGapRecall,
+		report.PooledConfigC.ConfirmedFindingPrecision,
+		report.PooledConfigC.DuplicateFindingRate,
+	)
+	writeRedacted(w, "\nPhase 5 Subsystem Metrics:\n")
+	writeRedactedf(w, "  Discovery:        precision=%.3f (useful=%d/%d, ungrounded=%d, rejected=%d)\n",
+		report.Discovery.Precision,
+		report.Discovery.UsefulMatchedCount,
+		report.Discovery.EmittedValidCount,
+		report.Discovery.UngroundedCount,
+		report.Discovery.RejectedCount,
+	)
+	writeRedactedf(w, "  Impact:           recall=%.3f precision=%.3f (matched=%d/%d, fp=%d)\n",
+		report.Impact.BlastRadiusRecall,
+		report.Impact.Precision,
+		report.Impact.MatchedBlastItems,
+		report.Impact.ExpectedBlastItems,
+		report.Impact.FalsePositiveItems,
+	)
+	writeRedactedf(w, "  Conflicts:        recall=%.3f (detected=%d/%d, false_conflicts=%d)\n",
+		report.Conflicts.Recall,
+		report.Conflicts.DetectedConflictPairs,
+		report.Conflicts.LabeledConflictPairs,
+		report.Conflicts.FalseConflictPairs,
+	)
+	writeRedactedf(w, "  Stale evidence:   rejection=%.3f (%d/%d, replay_verified_fail=%t)\n",
+		report.StaleEvidence.RejectionRate,
+		report.StaleEvidence.RejectedStaleCases,
+		report.StaleEvidence.TotalStaleCases,
+		report.StaleEvidence.ReplayVerifiedFail,
+	)
+
+	gateStatus := "FAIL"
+	if report.Gate.Passed {
+		gateStatus = "PASS"
+	}
+	writeRedactedf(w, "\nRelease Gate: %s\n", gateStatus)
+	for _, crit := range report.Gate.Criteria {
+		tag := "FAIL"
+		if crit.Passed {
+			tag = "PASS"
+		}
+		writeRedactedf(w, "  [%s] %-34s actual=%s (threshold: %s)\n", tag, crit.Name, crit.Actual, crit.Threshold)
+	}
+	return nil
+}
+
+func printReplayEvalReport(w io.Writer, report eval.BenchmarkReport, benchmarksDir string, asJSON bool) error {
+	if w == nil {
+		return nil
+	}
+	if asJSON {
+		b, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(w, string(b))
+		return err
+	}
+
+	writeRedacted(w, "CrossVerify Deterministic Replay Evaluation\n")
+	writeRedactedf(w, "  Mode:             %s\n", report.EvaluationMode)
+	writeRedactedf(w, "  Benchmarks dir:   %s\n", benchmarksDir)
+	writeRedactedf(w, "  Archetypes:       %d\n", len(report.PerArchetype))
+	writeRedacted(w, "\nConfig Comparison:\n")
+	writeRedactedf(w, "  Config A (Primary):      defect_recall=%.3f gap_recall=%.3f precision=%.3f fpr=%.3f utility=%d\n",
+		report.ConfigA.UniqueKnownDefectRecall,
+		report.ConfigA.UniqueFunctionalGapRecall,
+		report.ConfigA.ConfirmedFindingPrecision,
+		report.ConfigA.FalsePositiveRate,
+		report.ConfigA.NetUtilityScore,
+	)
+	writeRedactedf(w, "  Config B (Single-Round): defect_recall=%.3f gap_recall=%.3f precision=%.3f fpr=%.3f utility=%d\n",
+		report.ConfigB.UniqueKnownDefectRecall,
+		report.ConfigB.UniqueFunctionalGapRecall,
+		report.ConfigB.ConfirmedFindingPrecision,
+		report.ConfigB.FalsePositiveRate,
+		report.ConfigB.NetUtilityScore,
+	)
+	writeRedactedf(w, "  Config C (Full 10X):     defect_recall=%.3f gap_recall=%.3f precision=%.3f fpr=%.3f utility=%d\n",
+		report.ConfigC.UniqueKnownDefectRecall,
+		report.ConfigC.UniqueFunctionalGapRecall,
+		report.ConfigC.ConfirmedFindingPrecision,
+		report.ConfigC.FalsePositiveRate,
+		report.ConfigC.NetUtilityScore,
+	)
+
+	gateStatus := "FAIL"
+	if report.ReleaseGate.Passed {
+		gateStatus = "PASS"
+	}
+	writeRedactedf(w, "\nRelease Gate: %s (%d passed, %d failed)\n",
+		gateStatus, len(report.ReleaseGate.PassedCriteria), len(report.ReleaseGate.FailedCriteria))
+	for _, crit := range report.ReleaseGate.PassedCriteria {
+		writeRedactedf(w, "  [PASS] %s\n", crit)
+	}
+	for _, crit := range report.ReleaseGate.FailedCriteria {
+		writeRedactedf(w, "  [FAIL] %s\n", crit)
+	}
+	return nil
+}

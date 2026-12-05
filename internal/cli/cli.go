@@ -104,6 +104,8 @@ Usage:
   crossverify override --action <commit|push|merge> --reason "..." [flags]  Issue short-lived human override token (TTY only)
   crossverify override revoke --id <id>   Revoke an issued human override token (TTY only)
   crossverify cancel --id <id> [flags]    Cancel a running audit session
+  crossverify gc [flags]                  Run 4-root pinned session garbage collection and crash-safe archival
+  crossverify eval [flags]                Run deterministic engineering quality & release-gate benchmarks (12 dimensions)
   crossverify doctor [flags]              Verify config, provider connectivity, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
   crossverify hook pre-tool [--format <auto|antigravity|claude|codex>]  PreToolUse commit/push/merge gate (Antigravity / Codex / Claude Code)
@@ -163,6 +165,10 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runOverride(ctx, rest, stdin, stdout, stderr)
 	case "cancel":
 		return runCancel(rest, stdout, stderr)
+	case "gc":
+		return runGC(rest, stdout, stderr)
+	case "eval":
+		return runEval(ctx, rest, stdout, stderr)
 	default:
 		writeRedactedErrf(stderr, "unknown subcommand %q\n\n", sub)
 		printUsage(stderr)

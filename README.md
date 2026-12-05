@@ -239,7 +239,7 @@ CrossVerify separates **where Git gates apply** (`git_policy`) from **what opera
 | `magpie` | `http://127.0.0.1:3425/v1` | `openai_chat`, `anthropic_messages` | `GET /models` | Default gateway; requires a finite `billing_overhead_multiplier >= 1.0` on budgeted runs until real provider-backed preflight token counting is implemented. |
 | `openai_compat` | `https://api.openai.com/v1` | `openai_chat`, `openai_responses` | `GET /models` | Works with OpenAI or any OpenAI-compatible gateway; blocks all 3xx redirects fail-closed. |
 | `anthropic` | `https://api.anthropic.com` | `anthropic_messages` | `GET /v1/models` | Native `x-api-key`, `anthropic-version`, prompt `cache_control`, and `thinking.budget_tokens`. |
-| `google_gemini` | `https://generativelanguage.googleapis.com` | `gemini_generate_content` | `GET /v1beta/models` | Native `x-goog-api-key`, tool declarations, `thinkingConfig`, and `usageMetadata`. |
+| `google_gemini` | `https://generativelanguage.googleapis.com` | `gemini_generate_content` | `GET /v1beta/models` (paginated, `generateContent`-filtered) | Native `x-goog-api-key`, tool declarations, `thinkingConfig`, `usageMetadata`, and `F-002` fail-closed allowlisted `thinkingBudget` billing bounds under active cost budgets. |
 | `ollama` | `http://127.0.0.1:11434` | `ollama_chat` | `GET /api/tags` | No API key required, explicit zero cost, `local_only: true` compatible on loopback. |
 
 ---
@@ -300,6 +300,8 @@ crossverify override init [--rotate]        Human-only TTY passphrase enrollment
 crossverify override --action <commit|push|merge> --reason "..." [flags]  Mint short-lived bound override token (TTY only)
 crossverify override revoke --id <id>       Revoke an issued override token (TTY only)
 crossverify cancel --id <id> [flags]        Cancel a running audit (--attempt-id, --idempotency-key)
+crossverify gc [flags]                      Run 4-root pinned session GC & crash-safe archival (--max-age 30d, --dry-run, --archive=true|false, --sessions-dir, --json)
+crossverify eval [flags]                    Run 12-dimension engineering quality & release-gate benchmarks (--benchmarks-dir, --phase5=true|false, --live, --budget-usd, --json)
 crossverify doctor [--config <path>]        Verify config, provider connectivity, circuit states, and usable cross-family models
 crossverify trust add <workspace_path>      Trust SHA-256 hash of repo-local .crossverify.yaml verify_commands
 crossverify hook pre-tool --format <antigravity|claude|codex>  Universal PreToolUse commit/push/merge gate
@@ -307,6 +309,15 @@ crossverify hook git-pre-commit [dir]       Universal Git pre-commit hook check
 crossverify hook git-pre-push [dir]         Universal Git pre-push hook check
 crossverify --help | --version
 ```
+
+---
+
+## Session Lifecycle, Fingerprinting & Quality Evaluation
+
+- **4-Root Pinned Session GC & Archival (`crossverify gc`):** Retains sessions pinned by active jobs/leases, unexpired Git auth bindings (`PassBinding`/`HumanApproval`), transitive baseline/re-review/knowledge-graph links, or unexpired idempotency receipts. Expired unpinned sessions are atomically archived into self-verifying `archive/<audit_id>.bundle.json` bundles (or deleted with `--archive=false`), supporting read-only lookup fallback by stable `audit_id` while Git hook authorization scans strictly live sessions only.
+- **12-Dimension Quality Benchmarks (`crossverify eval`):** Runs the offline deterministic Phase 5 12-dimension engineering quality suite (`--phase5=true`, enforcing all 7 extended quantitative release floors across defect/gap recall, precision, duplicate rate, discovery, blast-radius impact, conflict detection, and stale-evidence rejection) or the 7-archetype CI replay (`--phase5=false`). `--live` enforces a positive finite `--budget-usd` cap and fails closed when live provider credentials or runner execution are unavailable (never synthesizing fake live metrics).
+- **Streaming `v2:` Workspace Fingerprints:** Computes `v2:<sha256>` workspace fingerprints via a Git fast path (index blob OIDs + live dirty/untracked files) with a bounded streaming non-Git directory-walk fallback, maintaining backward compatibility with legacy `v1` improvement task snapshots.
+- **Gemini Discovery & `F-002` Billing Bounds:** `google_gemini` paginates `GET /v1beta/models` filtering for `generateContent`-capable models and enforces `F-002` fail-closed `thinkingBudget` reservation bounds on an explicit allowlist of documented models whenever `cost_budget_usd` is active.
 
 ---
 

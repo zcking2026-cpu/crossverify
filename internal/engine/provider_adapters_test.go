@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -550,4 +553,272 @@ func TestProviderErrorRedactsSecretsAndCaps4KiBAndRegistryHealthAll(t *testing.T
 	if len(statuses) != 2 || statuses[0].Name != "p_oai" || !statuses[0].Reachable || statuses[1].Name != "p_oll" || statuses[1].Reachable {
 		t.Fatalf("unexpected HealthAll statuses: %+v", statuses)
 	}
+}
+
+func TestGeminiDiscoverModelsPaginationFilteringAndFailClosedBillingBounds(t *testing.T) {
+	t.Run("multi_page_filtering_dedup_sort_and_fail_closed_billing", func(t *testing.T) {
+		var listRequests atomic.Int32
+		var chatHits atomic.Int32
+		var mu sync.Mutex
+		var sawTokens []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("x-goog-api-key") != "gem-key" {
+				t.Errorf("missing x-goog-api-key header: %q", r.Header.Get("x-goog-api-key"))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1beta/models":
+				listRequests.Add(1)
+				if got := r.URL.Query().Get("pageSize"); got != "100" {
+					t.Errorf("expected pageSize=100, got %q (raw=%q)", got, r.URL.RawQuery)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				tok := r.URL.Query().Get("pageToken")
+				mu.Lock()
+				sawTokens = append(sawTokens, tok)
+				mu.Unlock()
+				switch tok {
+				case "":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"models": []any{
+							map[string]any{
+								"name":                       "models/gemini-2.5-pro",
+								"supportedGenerationMethods": []string{"generateContent", "countTokens"},
+							},
+							map[string]any{
+								"name":                       "models/text-embedding-004",
+								"supportedGenerationMethods": []string{"embedContent"},
+							},
+							map[string]any{
+								"name":                       "models/gemini-3-pro",
+								"supportedGenerationMethods": []string{"generateContent"},
+							},
+							map[string]any{
+								"name":                       "models/aqa",
+								"supportedGenerationMethods": []string{"generateAnswer"},
+							},
+							map[string]any{
+								"name":                       "models/",
+								"supportedGenerationMethods": []string{"generateContent"},
+							},
+							map[string]any{
+								"name":                       "models/gemini-2.5-flash",
+								"supportedGenerationMethods": []string{"generateContent"},
+							},
+						},
+						"nextPageToken": "tok2",
+					})
+				case "tok2":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"models": []any{
+							map[string]any{
+								"name":                       "models/gemini-2.5-pro",
+								"supportedGenerationMethods": []string{"generateContent"},
+							},
+							map[string]any{
+								"name":                       "models/embedding-001",
+								"supportedGenerationMethods": []string{"embedContent", "batchEmbedContents"},
+							},
+							map[string]any{
+								"name":                       "models/gemini-2.5-flash-lite",
+								"supportedGenerationMethods": []string{"generateContent", "countTokens"},
+							},
+						},
+						"nextPageToken": "",
+					})
+				default:
+					t.Errorf("unexpected pageToken %q", tok)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+			default:
+				if strings.HasSuffix(r.URL.Path, ":generateContent") {
+					chatHits.Add(1)
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		p := NewGeminiProvider("gemini", config.ProviderConfig{
+			Type:    config.ProviderTypeGoogleGemini,
+			BaseURL: srv.URL,
+			APIKey:  "gem-key",
+		})
+
+		models, err := p.DiscoverModels(context.Background())
+		if err != nil {
+			t.Fatalf("DiscoverModels failed: %v", err)
+		}
+		if listRequests.Load() != 2 {
+			t.Fatalf("expected 2 paginated /v1beta/models requests, got %d", listRequests.Load())
+		}
+		mu.Lock()
+		gotTokens := slices.Clone(sawTokens)
+		mu.Unlock()
+		wantTokens := []string{"", "tok2"}
+		if !slices.Equal(gotTokens, wantTokens) {
+			t.Fatalf("pageToken sequence = %v, want %v", gotTokens, wantTokens)
+		}
+		wantModels := []string{"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3-pro"}
+		if !slices.Equal(models, wantModels) {
+			t.Fatalf("DiscoverModels() = %v, want %v", models, wantModels)
+		}
+
+		// F-002 invariant: discovering an undocumented model supporting generateContent
+		// MUST NOT bypass fail-closed BudgetEnforced billing bounds.
+		pricing := &types.ModelPricing{InputPer1M: 1.25, OutputPer1M: 10.0}
+		if _, err := p.EstimateMaxBillableUnits(ProviderChatRequest{
+			Model:          types.ModelConfig{Model: "gemini-3-pro"},
+			Messages:       []CanonicalMessage{{Role: "user", Content: "check"}},
+			BudgetEnforced: true,
+			Pricing:        pricing,
+		}); !errors.Is(err, ErrUnboundedBillableRequest) {
+			t.Fatalf("expected ErrUnboundedBillableRequest from EstimateMaxBillableUnits for discovered undocumented gemini-3-pro, got %v", err)
+		}
+		if _, err := p.EstimateMaxBillableUnits(ProviderChatRequest{
+			Model:              types.ModelConfig{Model: "gemini-3-pro"},
+			Messages:           []CanonicalMessage{{Role: "user", Content: "check"}},
+			MaxReasoningTokens: 1024,
+			BudgetEnforced:     true,
+			Pricing:            pricing,
+		}); !errors.Is(err, ErrUnboundedBillableRequest) {
+			t.Fatalf("expected ErrUnboundedBillableRequest with explicit MaxReasoningTokens for undocumented gemini-3-pro, got %v", err)
+		}
+		if _, err := p.Chat(context.Background(), ProviderChatRequest{
+			Model:          types.ModelConfig{Model: "gemini-3-pro"},
+			Messages:       []CanonicalMessage{{Role: "user", Content: "check"}},
+			BudgetEnforced: true,
+			Pricing:        pricing,
+		}); !errors.Is(err, ErrUnboundedBillableRequest) {
+			t.Fatalf("expected ErrUnboundedBillableRequest from Chat for discovered undocumented gemini-3-pro, got %v", err)
+		}
+		if chatHits.Load() != 0 {
+			t.Fatalf("expected zero :generateContent HTTP requests when BudgetEnforced fails closed, got %d", chatHits.Load())
+		}
+
+		// Sanity check: a documented allowlisted model from the same discovery remains bounded.
+		bound, err := p.EstimateMaxBillableUnits(ProviderChatRequest{
+			Model:          types.ModelConfig{Model: "gemini-2.5-pro"},
+			Messages:       []CanonicalMessage{{Role: "user", Content: "check"}},
+			BudgetEnforced: true,
+			Pricing:        pricing,
+		})
+		if err != nil || bound.MaxCostUSD <= 0 {
+			t.Fatalf("expected documented gemini-2.5-pro to remain bounded under BudgetEnforced, got bound=%+v err=%v", bound, err)
+		}
+	})
+
+	t.Run("repeated_page_token_cycle_stops_cleanly", func(t *testing.T) {
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1beta/models" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			n := reqCount.Add(1)
+			if n > maxGeminiModelPages {
+				t.Errorf("pagination exceeded maxGeminiModelPages=%d on token cycle", maxGeminiModelPages)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Query().Get("pageToken") {
+			case "":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []any{
+						map[string]any{
+							"name":                       "models/gemini-2.5-flash",
+							"supportedGenerationMethods": []string{"generateContent"},
+						},
+					},
+					"nextPageToken": "tok-a",
+				})
+			case "tok-a":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []any{
+						map[string]any{
+							"name":                       "models/gemini-2.5-pro",
+							"supportedGenerationMethods": []string{"generateContent"},
+						},
+					},
+					"nextPageToken": "tok-b",
+				})
+			case "tok-b":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"models": []any{
+						map[string]any{
+							"name":                       "models/gemini-2.5-flash",
+							"supportedGenerationMethods": []string{"generateContent"},
+						},
+					},
+					"nextPageToken": "tok-a", // cycle back to previously seen token
+				})
+			default:
+				t.Errorf("unexpected pageToken %q", r.URL.Query().Get("pageToken"))
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}))
+		defer srv.Close()
+
+		p := NewGeminiProvider("gemini", config.ProviderConfig{
+			Type:    config.ProviderTypeGoogleGemini,
+			BaseURL: srv.URL,
+			APIKey:  "gem-key",
+		})
+		models, err := p.DiscoverModels(context.Background())
+		if err != nil {
+			t.Fatalf("DiscoverModels failed on token cycle: %v", err)
+		}
+		if reqCount.Load() != 3 {
+			t.Fatalf("expected cycle detection to stop after 3 requests, got %d", reqCount.Load())
+		}
+		want := []string{"gemini-2.5-flash", "gemini-2.5-pro"}
+		if !slices.Equal(models, want) {
+			t.Fatalf("DiscoverModels() = %v, want %v", models, want)
+		}
+	})
+
+	t.Run("max_pages_cap_bounds_unique_tokens", func(t *testing.T) {
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1beta/models" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			n := reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []any{
+					map[string]any{
+						"name":                       fmt.Sprintf("models/gemini-page-%02d", n),
+						"supportedGenerationMethods": []string{"generateContent"},
+					},
+				},
+				"nextPageToken": fmt.Sprintf("tok-%d", n),
+			})
+		}))
+		defer srv.Close()
+
+		p := NewGeminiProvider("gemini", config.ProviderConfig{
+			Type:    config.ProviderTypeGoogleGemini,
+			BaseURL: srv.URL,
+			APIKey:  "gem-key",
+		})
+		models, err := p.DiscoverModels(context.Background())
+		if err != nil {
+			t.Fatalf("DiscoverModels failed under max page cap: %v", err)
+		}
+		if reqCount.Load() != maxGeminiModelPages {
+			t.Fatalf("expected exactly %d requests at maxGeminiModelPages cap, got %d", maxGeminiModelPages, reqCount.Load())
+		}
+		if len(models) != maxGeminiModelPages {
+			t.Fatalf("expected %d models collected across %d pages, got %d", maxGeminiModelPages, maxGeminiModelPages, len(models))
+		}
+	})
 }

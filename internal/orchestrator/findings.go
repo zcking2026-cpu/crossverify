@@ -15,6 +15,7 @@ import (
 	"crossverify/internal/collab"
 	"crossverify/internal/config"
 	"crossverify/internal/persistence"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
@@ -70,18 +71,38 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 		return nil, errors.New("audit_id is required")
 	}
 
-	sess, err := fc.store.Load(auditID)
-	if err != nil {
-		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
+	isReadOnly := action == "list" || action == "get" || action == "replay"
+	var (
+		sess        *persistence.Session
+		fromArchive bool
+	)
+	if isReadOnly {
+		sess, err = fc.store.Load(auditID)
+		if errors.Is(err, os.ErrNotExist) {
+			sess, err = fc.store.LoadWithArchiveFallback(auditID)
+			if err == nil {
+				fromArchive = true
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load audit %s: %w", auditID, err)
+		}
+	} else {
+		sess, err = fc.store.Load(auditID)
+		if err != nil {
+			return nil, fmt.Errorf("load audit %s: %w", auditID, err)
+		}
 	}
 
-	if _, _, rerr := fc.collab.FinalizeInterruptedCollab(auditID, false); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-		return nil, fmt.Errorf("finalize interrupted collaboration %s: %w", auditID, rerr)
+	if !fromArchive {
+		if _, _, rerr := fc.collab.FinalizeInterruptedCollab(auditID, false); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("finalize interrupted collaboration %s: %w", auditID, rerr)
+		}
 	}
 
 	switch action {
 	case "list":
-		cs, lerr := fc.loadAndLazyIngest(auditID, sess)
+		cs, lerr := fc.loadReadOnlyCollabState(auditID, sess, fromArchive)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -102,7 +123,7 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 		if findingID == "" {
 			return nil, errors.New("finding_id is required for action=get")
 		}
-		cs, lerr := fc.loadAndLazyIngest(auditID, sess)
+		cs, lerr := fc.loadReadOnlyCollabState(auditID, sess, fromArchive)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -123,7 +144,7 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 		return fc.validateFindings(ctx, auditID, sess, req, detailMode)
 
 	case "replay":
-		cs, lerr := fc.loadAndLazyIngest(auditID, sess)
+		cs, lerr := fc.loadReadOnlyCollabState(auditID, sess, fromArchive)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -144,6 +165,32 @@ func (fc *findingsCoordinator) Findings(ctx context.Context, req transport.Findi
 	default:
 		return nil, fmt.Errorf("unsupported verify_findings action %q (expected list|get|validate|replay)", req.Action)
 	}
+}
+
+func (fc *findingsCoordinator) loadReadOnlyCollabState(auditID string, sess *persistence.Session, fromArchive bool) (*persistence.CollabState, error) {
+	if !fromArchive {
+		return fc.loadAndLazyIngest(auditID, sess)
+	}
+	cs, err := fc.collab.LoadWithArchiveFallback(auditID)
+	if err == nil && cs != nil {
+		if cs.CollaborationState == "" && sess != nil {
+			cp := *cs
+			cp.CollaborationState = collab.DeriveInitialState(sess.Status, sess.LatestVerdict, countOpenFindingsOnSession(sess))
+			return &cp, nil
+		}
+		return cs, nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("load collaboration state %s: %w", auditID, err)
+	}
+	memCS := &persistence.CollabState{
+		AuditID: auditID,
+	}
+	if sess != nil {
+		memCS.CollaborationState = collab.DeriveInitialState(sess.Status, sess.LatestVerdict, countOpenFindingsOnSession(sess))
+		ensureCollabInitializedWithSession(memCS, sess, sess.UpdatedAt)
+	}
+	return memCS, nil
 }
 
 func (fc *findingsCoordinator) loadAndLazyIngest(auditID string, sess *persistence.Session) (*persistence.CollabState, error) {
@@ -354,7 +401,10 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		})
 	}()
 
-	snapshotSHA, hashErr := sb.HashWorkspaceTree()
+	snapshotSHA, hashErr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{
+		ExcludeSensitive: true,
+		MaxNonGitBytes:   50 * 1024 * 1024,
+	})
 	if hashErr != nil || strings.TrimSpace(snapshotSHA) == "" {
 		snapshotSHA = ""
 		if hashErr != nil {
@@ -367,9 +417,10 @@ func (fc *findingsCoordinator) validateFindingsInner(
 	}
 
 	verifyRes := collab.VerifyEvidenceRefs(ctx, collab.VerifyRequest{
-		Sandbox:         sb,
-		SnapshotSHA:     snapshotSHA,
-		FindingIDs:      targetIDs,
+		Sandbox:                 sb,
+		SnapshotSHA:             snapshotSHA,
+		DisableSnapshotFallback: snapshotSHA == "",
+		FindingIDs:              targetIDs,
 		Enrichments:     claimedCS.Enrichments,
 		TrustedCommands: trustedCmds,
 		CommandIDs:      req.VerifyCommands,

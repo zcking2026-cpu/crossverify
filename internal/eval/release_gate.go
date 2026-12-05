@@ -126,3 +126,144 @@ func EvaluateReleaseGate(report BenchmarkReport) ReleaseGateDecision {
 		FailedCriteria: failed,
 	}
 }
+
+func isFiniteUnitRate(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0.0 && v <= 1.0
+}
+
+// EvaluatePhase5ReleaseGate enforces all 7 extended quantitative release floors
+// from Blueprint Section 8 (F-017).
+func EvaluatePhase5ReleaseGate(m Phase5QualityMetrics) Phase5ReleaseGateDecision {
+	var (
+		criteria []ReleaseGateCriterion
+		failures []string
+	)
+	record := func(name, threshold, actual string, ok bool) {
+		criteria = append(criteria, ReleaseGateCriterion{
+			Name:      name,
+			Threshold: threshold,
+			Actual:    actual,
+			Passed:    ok,
+		})
+		if !ok {
+			failures = append(failures, fmt.Sprintf("%s: got %s, want %s", name, actual, threshold))
+		}
+	}
+
+	// 1. all_12_dimensions_covered: all 12 valid EngineeringDimensions represented without gaps.
+	expectedDims := AllEngineeringDimensions()
+	coveredSet := make(map[EngineeringDimension]bool, len(expectedDims))
+	invalidCount := 0
+	for _, dim := range m.DimensionsCovered {
+		norm := EngineeringDimension(strings.TrimSpace(string(dim)))
+		if !norm.IsValid() {
+			invalidCount++
+			continue
+		}
+		coveredSet[norm] = true
+	}
+	var missingDims []string
+	for _, dim := range expectedDims {
+		if !coveredSet[dim] {
+			missingDims = append(missingDims, string(dim))
+		}
+	}
+	dimsOK := len(coveredSet) == len(expectedDims) && len(missingDims) == 0 && invalidCount == 0
+	dimsActual := fmt.Sprintf("%d/%d", len(coveredSet), len(expectedDims))
+	if len(missingDims) > 0 {
+		dimsActual += fmt.Sprintf(" (missing=%s)", strings.Join(missingDims, ","))
+	}
+	if invalidCount > 0 {
+		dimsActual += fmt.Sprintf(" (invalid=%d)", invalidCount)
+	}
+	record(
+		"all_12_dimensions_covered",
+		fmt.Sprintf("all %d dimensions covered", len(expectedDims)),
+		dimsActual,
+		dimsOK,
+	)
+
+	// 2. duplicate_finding_rate_joint_gate: DuplicateFindingRate <= 0.15 jointly with
+	// UniqueKnownDefectRecall(C) >= A + 0.10, UniqueFunctionalGapRecall(C) >= A + 0.15,
+	// and ConfirmedFindingPrecision(C) >= max(B, 0.80).
+	precFloor := math.Max(m.ConfirmedFindingPrecisionB, 0.80)
+	jointInputsValid := isFiniteUnitRate(m.DuplicateFindingRate) &&
+		isFiniteUnitRate(m.UniqueKnownDefectRecallA) &&
+		isFiniteUnitRate(m.UniqueKnownDefectRecallC) &&
+		isFiniteUnitRate(m.UniqueFunctionalGapRecallA) &&
+		isFiniteUnitRate(m.UniqueFunctionalGapRecallC) &&
+		isFiniteUnitRate(m.ConfirmedFindingPrecisionB) &&
+		isFiniteUnitRate(m.ConfirmedFindingPrecisionC)
+	jointOK := jointInputsValid &&
+		m.DuplicateFindingRate <= 0.15+gateFloatEps &&
+		m.UniqueKnownDefectRecallC+gateFloatEps >= m.UniqueKnownDefectRecallA+0.10 &&
+		m.UniqueFunctionalGapRecallC+gateFloatEps >= m.UniqueFunctionalGapRecallA+0.15 &&
+		m.ConfirmedFindingPrecisionC+gateFloatEps >= precFloor
+	record(
+		"duplicate_finding_rate_joint_gate",
+		fmt.Sprintf("dup<=0.15 && defC>=defA+0.10(%.3f) && gapC>=gapA+0.15(%.3f) && precC>=max(precB,0.80)(%.3f)",
+			m.UniqueKnownDefectRecallA+0.10, m.UniqueFunctionalGapRecallA+0.15, precFloor),
+		fmt.Sprintf("dup=%.3f defA=%.3f defC=%.3f gapA=%.3f gapC=%.3f precB=%.3f precC=%.3f",
+			m.DuplicateFindingRate, m.UniqueKnownDefectRecallA, m.UniqueKnownDefectRecallC,
+			m.UniqueFunctionalGapRecallA, m.UniqueFunctionalGapRecallC,
+			m.ConfirmedFindingPrecisionB, m.ConfirmedFindingPrecisionC),
+		jointOK,
+	)
+
+	// 3. discovery_usefulness_precision: >= 0.75 AND DiscoveryUngroundedCount == 0.
+	discOK := isFiniteUnitRate(m.DiscoveryUsefulnessPrecision) &&
+		m.DiscoveryUsefulnessPrecision+gateFloatEps >= 0.75 &&
+		m.DiscoveryUngroundedCount == 0
+	record(
+		"discovery_usefulness_precision",
+		"precision>=0.75 && ungrounded==0",
+		fmt.Sprintf("precision=%.3f ungrounded=%d", m.DiscoveryUsefulnessPrecision, m.DiscoveryUngroundedCount),
+		discOK,
+	)
+
+	// 4. impact_blast_radius_recall: >= 0.85.
+	impactRecallOK := isFiniteUnitRate(m.ImpactBlastRadiusRecall) &&
+		m.ImpactBlastRadiusRecall+gateFloatEps >= 0.85
+	record(
+		"impact_blast_radius_recall",
+		">=0.85",
+		fmt.Sprintf("%.3f", m.ImpactBlastRadiusRecall),
+		impactRecallOK,
+	)
+
+	// 5. impact_precision: >= 0.75.
+	impactPrecOK := isFiniteUnitRate(m.ImpactPrecision) &&
+		m.ImpactPrecision+gateFloatEps >= 0.75
+	record(
+		"impact_precision",
+		">=0.75",
+		fmt.Sprintf("%.3f", m.ImpactPrecision),
+		impactPrecOK,
+	)
+
+	// 6. conflict_detection_recall: >= 0.85.
+	conflictOK := isFiniteUnitRate(m.ConflictDetectionRecall) &&
+		m.ConflictDetectionRecall+gateFloatEps >= 0.85
+	record(
+		"conflict_detection_recall",
+		">=0.85",
+		fmt.Sprintf("%.3f", m.ConflictDetectionRecall),
+		conflictOK,
+	)
+
+	// 7. stale_evidence_rejection_rate: == 1.00.
+	staleOK := isFiniteUnitRate(m.StaleEvidenceRejectionRate) &&
+		math.Abs(m.StaleEvidenceRejectionRate-1.0) <= gateFloatEps
+	record(
+		"stale_evidence_rejection_rate",
+		"==1.00",
+		fmt.Sprintf("%.3f", m.StaleEvidenceRejectionRate),
+		staleOK,
+	)
+
+	return Phase5ReleaseGateDecision{
+		Passed:   len(failures) == 0,
+		Criteria: criteria,
+		Failures: failures,
+	}
+}

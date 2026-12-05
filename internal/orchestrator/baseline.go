@@ -358,7 +358,11 @@ func (bc *baselineCoordinator) createBaselineInner(
 		maxTurns = 3
 	}
 
-	snapshotSHA, _ := sb.HashWorkspaceTree()
+	snapshotSHA, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if herr != nil {
+		failMsg = fmt.Sprintf("workspace fingerprint failed: %v", herr)
+		return nil, fmt.Errorf("compute workspace fingerprint for baseline: %w", herr)
+	}
 
 	sysPrompt := collab.BuildBaselineSystemPrompt()
 	userPrompt := collab.BuildBaselineUserPrompt(reqText, reqSource)
@@ -908,7 +912,10 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 		return nil, err
 	}
 
-	snapshotSHA, _ := sb.HashWorkspaceTree()
+	snapshotSHA, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if herr != nil {
+		return nil, fmt.Errorf("compute workspace fingerprint for baseline comparison: %w", herr)
+	}
 	implementedFiles, corpus := collectWorkspaceImplementationCorpus(sb, target.RequirementsSource)
 
 	var existingEnrichments map[string]types.FindingEnrichment

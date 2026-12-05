@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	"crossverify/internal/config"
@@ -39,26 +40,82 @@ func (p *GeminiProvider) headers() map[string]string {
 	return h
 }
 
-func (p *GeminiProvider) DiscoverModels(ctx context.Context) ([]string, error) {
-	body, err := p.probeGet(ctx, p.endpoint("/models"), p.headers())
-	if err != nil {
-		return nil, err
+const maxGeminiModelPages = 20
+
+func supportsGeminiGenerateContent(methods []string) bool {
+	if len(methods) == 0 {
+		// Backward-compatible fallback for minimal mocks that omit supportedGenerationMethods.
+		return true
 	}
-	var parsed struct {
-		Models []struct {
-			Name string `json:"name"`
-		} `json:"models"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("parse /v1beta/models warning: %w", err)
-	}
-	models := make([]string, 0, len(parsed.Models))
-	for _, m := range parsed.Models {
-		name := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
-		if name != "" {
-			models = append(models, name)
+	for _, method := range methods {
+		if strings.TrimSpace(method) == "generateContent" {
+			return true
 		}
 	}
+	return false
+}
+
+func (p *GeminiProvider) DiscoverModels(ctx context.Context) ([]string, error) {
+	baseEndpoint, err := url.Parse(p.endpoint("/models"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid /v1beta/models endpoint: %w", err)
+	}
+
+	headers := p.headers()
+	seenTokens := make(map[string]bool)
+	seenModels := make(map[string]struct{})
+	models := make([]string, 0)
+	pageToken := ""
+
+	for page := 0; page < maxGeminiModelPages; page++ {
+		pageURL := *baseEndpoint
+		q := pageURL.Query()
+		q.Set("pageSize", "100")
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		} else {
+			q.Del("pageToken")
+		}
+		pageURL.RawQuery = q.Encode()
+
+		body, err := p.probeGet(ctx, pageURL.String(), headers)
+		if err != nil {
+			return nil, err
+		}
+		var parsed struct {
+			Models []struct {
+				Name                       string   `json:"name"`
+				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, fmt.Errorf("parse /v1beta/models warning: %w", err)
+		}
+		for _, m := range parsed.Models {
+			if !supportsGeminiGenerateContent(m.SupportedGenerationMethods) {
+				continue
+			}
+			name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.Name), "models/"))
+			if name == "" {
+				continue
+			}
+			if _, dup := seenModels[name]; dup {
+				continue
+			}
+			seenModels[name] = struct{}{}
+			models = append(models, name)
+		}
+
+		nextToken := strings.TrimSpace(parsed.NextPageToken)
+		if nextToken == "" || seenTokens[nextToken] {
+			break
+		}
+		seenTokens[nextToken] = true
+		pageToken = nextToken
+	}
+
+	sort.Strings(models)
 	return models, nil
 }
 

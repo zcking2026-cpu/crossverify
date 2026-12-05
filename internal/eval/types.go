@@ -92,6 +92,63 @@ type ArchetypeRunInput struct {
 	DurationMs    int64
 }
 
+// EngineeringDimension classifies one of the 12 engineering quality evaluation dimensions.
+type EngineeringDimension string
+
+const (
+	DimFunctionalCompleteness   EngineeringDimension = "functional_completeness"
+	DimCorrectness              EngineeringDimension = "correctness"
+	DimArchitecture             EngineeringDimension = "architecture"
+	DimMaintainability          EngineeringDimension = "maintainability"
+	DimExtensibility            EngineeringDimension = "extensibility"
+	DimPerformance              EngineeringDimension = "performance"
+	DimReliability              EngineeringDimension = "reliability"
+	DimUserExperience           EngineeringDimension = "user_experience"
+	DimTestQuality              EngineeringDimension = "test_quality"
+	DimCompatibility            EngineeringDimension = "compatibility"
+	DimSecurity                 EngineeringDimension = "security"
+	DimLongTermSustainability   EngineeringDimension = "long_term_sustainability"
+)
+
+// AllEngineeringDimensions returns all 12 blueprint Section 8 engineering quality dimensions.
+func AllEngineeringDimensions() []EngineeringDimension {
+	return []EngineeringDimension{
+		DimFunctionalCompleteness,
+		DimCorrectness,
+		DimArchitecture,
+		DimMaintainability,
+		DimExtensibility,
+		DimPerformance,
+		DimReliability,
+		DimUserExperience,
+		DimTestQuality,
+		DimCompatibility,
+		DimSecurity,
+		DimLongTermSustainability,
+	}
+}
+
+// IsValid reports whether d is one of the 12 recognized EngineeringDimensions.
+func (d EngineeringDimension) IsValid() bool {
+	switch d {
+	case DimFunctionalCompleteness,
+		DimCorrectness,
+		DimArchitecture,
+		DimMaintainability,
+		DimExtensibility,
+		DimPerformance,
+		DimReliability,
+		DimUserExperience,
+		DimTestQuality,
+		DimCompatibility,
+		DimSecurity,
+		DimLongTermSustainability:
+		return true
+	default:
+		return false
+	}
+}
+
 // ConfigRunMetrics holds both raw counts and derived recall/precision/utility metrics
 // for either a single archetype run or an aggregated multi-archetype configuration.
 type ConfigRunMetrics struct {
@@ -107,6 +164,7 @@ type ConfigRunMetrics struct {
 	FalsePositives              int     `json:"false_positives"`
 	FalsePositiveTrapsTriggered int     `json:"false_positive_traps_triggered"`
 	ActiveFindingsCount         int     `json:"active_findings_count"`
+	DuplicateFindingCount       int     `json:"duplicate_finding_count,omitempty"`
 	ServerEvidenceFindings      int     `json:"server_evidence_findings"`
 	ClassifiedFindings          int     `json:"classified_findings"`
 	AccurateClassifications     int     `json:"accurate_classifications"`
@@ -120,6 +178,7 @@ type ConfigRunMetrics struct {
 	UniqueFunctionalGapRecall   float64 `json:"unique_functional_gap_recall"`
 	ConfirmedFindingPrecision   float64 `json:"confirmed_finding_precision"`
 	FalsePositiveRate           float64 `json:"false_positive_rate"`
+	DuplicateFindingRate        float64 `json:"duplicate_finding_rate,omitempty"`
 	EvidencePrecision           float64 `json:"evidence_precision"`
 	RequirementClassAccuracy    float64 `json:"requirement_class_accuracy"`
 	VerifiedImprovementRate     float64 `json:"verified_improvement_rate"`
@@ -154,4 +213,108 @@ type BenchmarkReport struct {
 	ConfigB        ConfigRunMetrics      `json:"config_b"`
 	ConfigC        ConfigRunMetrics      `json:"config_c"`
 	ReleaseGate    ReleaseGateDecision   `json:"release_gate"`
+}
+
+// Phase5QualityMetrics captures all Section 8 (F-017) quantitative release quality inputs.
+type Phase5QualityMetrics struct {
+	DimensionsCovered          []EngineeringDimension `json:"dimensions_covered,omitempty"`
+	DuplicateFindingRate       float64                `json:"duplicate_finding_rate"`
+	UniqueKnownDefectRecallA   float64                `json:"unique_known_defect_recall_a"`
+	UniqueKnownDefectRecallC   float64                `json:"unique_known_defect_recall_c"`
+	UniqueFunctionalGapRecallA float64                `json:"unique_functional_gap_recall_a"`
+	UniqueFunctionalGapRecallC float64                `json:"unique_functional_gap_recall_c"`
+	ConfirmedFindingPrecisionB float64                `json:"confirmed_finding_precision_b"`
+	ConfirmedFindingPrecisionC float64                `json:"confirmed_finding_precision_c"`
+	DiscoveryUsefulnessPrecision float64              `json:"discovery_usefulness_precision"`
+	DiscoveryUngroundedCount   int                    `json:"discovery_ungrounded_count"`
+	ImpactBlastRadiusRecall    float64                `json:"impact_blast_radius_recall"`
+	ImpactPrecision            float64                `json:"impact_precision"`
+	ConflictDetectionRecall    float64                `json:"conflict_detection_recall"`
+	StaleEvidenceRejectionRate float64                `json:"stale_evidence_rejection_rate"`
+}
+
+// ReleaseGateCriterion records the evaluation of a single quantitative release gate floor.
+type ReleaseGateCriterion struct {
+	Name      string `json:"name"`
+	Threshold string `json:"threshold"`
+	Actual    string `json:"actual"`
+	Passed    bool   `json:"passed"`
+}
+
+// Phase5ReleaseGateDecision summarizes pass/fail status against all blueprint Section 8 quantitative floors.
+type Phase5ReleaseGateDecision struct {
+	Passed   bool                   `json:"passed"`
+	Criteria []ReleaseGateCriterion `json:"criteria,omitempty"`
+	Failures []string               `json:"failures,omitempty"`
+}
+
+// DimensionCoverageEntry records verified benchmark coverage for one EngineeringDimension.
+type DimensionCoverageEntry struct {
+	Dimension     EngineeringDimension `json:"dimension"`
+	Covered       bool                 `json:"covered"`
+	Source        string               `json:"source,omitempty"`
+	ObservedCount int                  `json:"observed_count"`
+	SampleIDs     []string             `json:"sample_ids,omitempty"`
+}
+
+// DiscoveryBenchmarkDetails captures measurements from running live static + model-assisted discovery.
+type DiscoveryBenchmarkDetails struct {
+	LabeledExpectedCount int                          `json:"labeled_expected_count"`
+	EmittedValidCount    int                          `json:"emitted_valid_count"`
+	UsefulMatchedCount   int                          `json:"useful_matched_count"`
+	DistractorsInjected  int                          `json:"distractors_injected"`
+	RejectedCount        int                          `json:"rejected_count"`
+	UngroundedCount      int                          `json:"ungrounded_count"`
+	Precision            float64                      `json:"precision"`
+	Opportunities        []types.DiscoveryOpportunity `json:"opportunities,omitempty"`
+	EvolutionRisks       []types.DiscoveryOpportunity `json:"evolution_risks,omitempty"`
+}
+
+// ImpactBenchmarkDetails captures blast-radius recall and precision across labeled cross-module changes.
+type ImpactBenchmarkDetails struct {
+	ExpectedBlastItems int                        `json:"expected_blast_items"`
+	MatchedBlastItems  int                        `json:"matched_blast_items"`
+	EmittedBlastItems  int                        `json:"emitted_blast_items"`
+	FalsePositiveItems int                        `json:"false_positive_items"`
+	BlastRadiusRecall  float64                    `json:"blast_radius_recall"`
+	Precision          float64                    `json:"precision"`
+	Reports            []types.SystemImpactReport `json:"reports,omitempty"`
+}
+
+// ConflictBenchmarkDetails captures cross-model conflict detection recall and false-conflict control counts.
+type ConflictBenchmarkDetails struct {
+	LabeledConflictPairs  int                             `json:"labeled_conflict_pairs"`
+	DetectedConflictPairs int                             `json:"detected_conflict_pairs"`
+	ControlPairsChecked   int                             `json:"control_pairs_checked"`
+	FalseConflictPairs    int                             `json:"false_conflict_pairs"`
+	Recall                float64                         `json:"recall"`
+	AdvisoryLinks         []types.AdvisoryFindingRelation `json:"advisory_links,omitempty"`
+}
+
+// StaleEvidenceBenchmarkDetails captures verification rejection rates across post-citation mutations.
+type StaleEvidenceBenchmarkDetails struct {
+	TotalStaleCases    int      `json:"total_stale_cases"`
+	RejectedStaleCases int      `json:"rejected_stale_cases"`
+	RejectionRate      float64  `json:"rejection_rate"`
+	ObservedStalePaths []string `json:"observed_stale_paths,omitempty"`
+	RejectedFindingIDs []string `json:"rejected_finding_ids,omitempty"`
+	ReplayVerifiedFail bool     `json:"replay_verified_fail"`
+}
+
+// Phase5BenchmarkReport captures full Phase 5D 12-dimension engineering quality evaluation outputs.
+type Phase5BenchmarkReport struct {
+	EvaluationMode    string                        `json:"evaluation_mode"`
+	GeneratedAt       time.Time                     `json:"generated_at"`
+	Metrics           Phase5QualityMetrics          `json:"metrics"`
+	Gate              Phase5ReleaseGateDecision     `json:"gate"`
+	ReplayReport      BenchmarkReport               `json:"replay_report"`
+	Fixture12DMetrics ArchetypeComparison           `json:"fixture_12d_metrics"`
+	PooledConfigA     ConfigRunMetrics              `json:"pooled_config_a"`
+	PooledConfigB     ConfigRunMetrics              `json:"pooled_config_b"`
+	PooledConfigC     ConfigRunMetrics              `json:"pooled_config_c"`
+	DimensionCoverage []DimensionCoverageEntry      `json:"dimension_coverage"`
+	Discovery         DiscoveryBenchmarkDetails     `json:"discovery"`
+	Impact            ImpactBenchmarkDetails        `json:"impact"`
+	Conflicts         ConflictBenchmarkDetails      `json:"conflicts"`
+	StaleEvidence     StaleEvidenceBenchmarkDetails `json:"stale_evidence"`
 }

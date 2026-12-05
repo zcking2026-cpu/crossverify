@@ -610,7 +610,7 @@ func captureSessionLiveSnapshotSHA(sess *persistence.Session) string {
 	ws := session.ResolveSessionWorkspace(sess)
 	if ws != "" {
 		if sb, err := sandbox.New(ws, nil, nil); err == nil {
-			if treeSHA, herr := sb.HashWorkspaceTree(); herr == nil && strings.TrimSpace(treeSHA) != "" {
+			if treeSHA, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); herr == nil && strings.TrimSpace(treeSHA) != "" {
 				return treeSHA
 			}
 		}

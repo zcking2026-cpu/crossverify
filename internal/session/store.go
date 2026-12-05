@@ -204,14 +204,10 @@ func (s *Store) saveLocked(sess *persistence.Session) error {
 	return writeAtomicFile(s.sessionPath(sess.AuditID), data)
 }
 
-func (s *Store) loadRawLocked(auditID string) (*persistence.Session, []byte, error) {
-	data, err := readFileNoSymlink(s.sessionPath(auditID), "session")
-	if err != nil {
-		return nil, nil, err
-	}
+func decodeSessionPayload(auditID string, data []byte) (*persistence.Session, error) {
 	sess, _, err := MigrateSessionRaw(data)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse session %s: %w", auditID, err)
+		return nil, fmt.Errorf("parse session %s: %w", auditID, err)
 	}
 	if sess.Reviewers == nil {
 		sess.Reviewers = map[string]*persistence.ReviewerState{}
@@ -220,6 +216,18 @@ func (s *Store) loadRawLocked(auditID string) (*persistence.Session, []byte, err
 	if sess.Status == types.JobRunning && sess.OwnerPID > 0 && sess.OwnerPID != os.Getpid() && !isProcessAlive(sess.OwnerPID) {
 		sess.Status = types.JobInterrupted
 		sess.LastError = fmt.Sprintf("previous process (pid %d) exited before round completed", sess.OwnerPID)
+	}
+	return sess, nil
+}
+
+func (s *Store) loadRawLocked(auditID string) (*persistence.Session, []byte, error) {
+	data, err := readFileNoSymlink(s.sessionPath(auditID), "session")
+	if err != nil {
+		return nil, nil, err
+	}
+	sess, err := decodeSessionPayload(auditID, data)
+	if err != nil {
+		return nil, nil, err
 	}
 	return sess, data, nil
 }
@@ -300,6 +308,37 @@ func (s *Store) LoadArtifactFree(auditID string) (*persistence.Session, error) {
 		return nil, err
 	}
 	return sess, nil
+}
+
+// LoadWithArchiveFallback loads auditID from the live session file first, and on os.ErrNotExist
+// falls back to the verified <sessionsDir>/archive/<auditID>.bundle.json archive bundle (F-014).
+// Live authorization scanning (ListAuthCandidates / ListSessions) never reads archived bundles.
+func (s *Store) LoadWithArchiveFallback(auditID string) (*persistence.Session, error) {
+	if err := s.requireInit(); err != nil {
+		return nil, err
+	}
+	if err := validateID(auditID); err != nil {
+		return nil, err
+	}
+	sess, err := s.Load(auditID)
+	if err == nil {
+		return sess, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	bundle, berr := LoadArchivedAuditBundle(s.dir, auditID)
+	if berr != nil {
+		return nil, berr
+	}
+	decoded, derr := decodeSessionPayload(auditID, bundle.SessionJSON)
+	if derr != nil {
+		return nil, derr
+	}
+	if decoded.AuditID != auditID {
+		return nil, fmt.Errorf("archived session audit_id mismatch: got %q, want %q", decoded.AuditID, auditID)
+	}
+	return decoded, nil
 }
 
 // UpdateTx atomically loads auditID under the in-process and cross-process lock,

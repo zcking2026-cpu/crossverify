@@ -261,18 +261,25 @@ func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob
 	return s.GetStatus(ctx, auditID, 0, nil)
 }
 
-func (s *Service) attachCollabProjection(auditID string, sess *persistence.Session, resp *transport.AuditResponse, recoverInterrupted bool) error {
+func (s *Service) attachCollabProjection(auditID string, sess *persistence.Session, resp *transport.AuditResponse, recoverInterrupted bool, allowArchiveFallback bool) error {
 	if s.collabStore == nil || resp == nil || strings.TrimSpace(auditID) == "" {
 		return nil
 	}
 	cs, err := s.collabStore.Load(auditID)
+	loadedFromArchive := false
+	if errors.Is(err, os.ErrNotExist) && allowArchiveFallback {
+		cs, err = s.collabStore.LoadWithArchiveFallback(auditID)
+		if err == nil {
+			loadedFromArchive = true
+		}
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("load collaboration state %s: %w", auditID, err)
 	}
-	if cs != nil && cs.ActiveAttempt != nil && recoverInterrupted {
+	if cs != nil && cs.ActiveAttempt != nil && recoverInterrupted && !loadedFromArchive {
 		recovered, didRecover, rerr := s.collabStore.FinalizeInterruptedCollab(auditID, false)
 		if rerr != nil {
 			if !errors.Is(rerr, os.ErrNotExist) {
@@ -282,7 +289,7 @@ func (s *Service) attachCollabProjection(auditID string, sess *persistence.Sessi
 			cs = recovered
 		}
 	}
-	if recoverInterrupted && cs != nil && len(cs.Tasks) > 0 && s.tasks != nil && sess != nil {
+	if recoverInterrupted && !loadedFromArchive && cs != nil && len(cs.Tasks) > 0 && s.tasks != nil && sess != nil {
 		driftedCS, derr := s.tasks.CheckLiveWorkspaceDrift(auditID, sess, cs)
 		if derr != nil {
 			return fmt.Errorf("check live task drift %s: %w", auditID, derr)
@@ -531,7 +538,7 @@ func (s *Service) Reverify(ctx context.Context, req transport.ReverifyRequest, o
 		return nil, err
 	}
 	if cancelledResp != nil {
-		if perr := s.attachCollabProjection(auditID, nil, cancelledResp, false); perr != nil {
+		if perr := s.attachCollabProjection(auditID, nil, cancelledResp, false, false); perr != nil {
 			return nil, perr
 		}
 		return applyDetailMode(cancelledResp, detailMode), nil
@@ -557,7 +564,18 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 
 	job, running, failedSave, hasFailedSave := s.jobs.SnapshotState(auditID)
 
+	fromArchive := false
 	sess, err := s.store.Load(auditID)
+	if errors.Is(err, os.ErrNotExist) && !running {
+		archivedSess, aerr := s.store.LoadWithArchiveFallback(auditID)
+		if aerr == nil {
+			sess = archivedSess
+			err = nil
+			fromArchive = true
+		} else {
+			err = aerr
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
 	}
@@ -569,7 +587,7 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 	}
 
 	// Durably finalize any dead-owner interrupted attempt detected on load (surfacing save failures).
-	if !running && sess.Status == types.JobInterrupted && sess.ActiveAttempt != nil {
+	if !running && !fromArchive && sess.Status == types.JobInterrupted && sess.ActiveAttempt != nil {
 		sess, err = s.recovery.FinalizeInterruptedAudit(auditID)
 		if err != nil {
 			return nil, err
@@ -577,8 +595,12 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 	}
 
 	resp := buildAuditResponse(sess)
-	resp.SessionPath = s.store.SessionPath(auditID)
-	if err := s.attachCollabProjection(auditID, sess, resp, !running); err != nil {
+	if fromArchive {
+		resp.SessionPath = filepath.Join(filepath.Dir(s.store.SessionPath("probe")), "archive", auditID+".bundle.json")
+	} else {
+		resp.SessionPath = s.store.SessionPath(auditID)
+	}
+	if err := s.attachCollabProjection(auditID, sess, resp, !running && !fromArchive, fromArchive); err != nil {
 		return nil, err
 	}
 	if running && job != nil {

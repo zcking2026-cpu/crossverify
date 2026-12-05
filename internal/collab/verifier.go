@@ -20,9 +20,10 @@ import (
 // VerifyRequest configures server-side read-only and trusted-command verification
 // for canonical findings (F-005, F-004).
 type VerifyRequest struct {
-	Sandbox         *sandbox.Sandbox
-	SnapshotSHA     string
-	FindingIDs      []string
+	Sandbox                 *sandbox.Sandbox
+	SnapshotSHA             string
+	DisableSnapshotFallback bool
+	FindingIDs              []string
 	Enrichments     map[string]types.FindingEnrichment
 	TrustedCommands map[string]types.VerifyCommand
 	CommandIDs      []string
@@ -1211,8 +1212,11 @@ func VerifyEvidenceRefs(ctx context.Context, req VerifyRequest) VerifyResult {
 		UpdatedEnrichments: make(map[string]types.FindingEnrichment, len(req.Enrichments)),
 	}
 	snapshotSHA := strings.TrimSpace(req.SnapshotSHA)
-	if snapshotSHA == "" && req.Sandbox != nil {
-		treeSHA, err := req.Sandbox.HashWorkspaceTree()
+	if snapshotSHA == "" && !req.DisableSnapshotFallback && req.Sandbox != nil {
+		treeSHA, err := req.Sandbox.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{
+			ExcludeSensitive: true,
+			MaxNonGitBytes:   50 * 1024 * 1024,
+		})
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("workspace snapshot_sha computation failed: %v", err))
 		} else {

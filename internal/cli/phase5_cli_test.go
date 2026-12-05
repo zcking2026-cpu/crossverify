@@ -1,0 +1,557 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"crossverify/internal/eval"
+	"crossverify/internal/persistence"
+	"crossverify/internal/session"
+	"crossverify/internal/types"
+)
+
+func savePhase5CLIGCSessionFixture(
+	t *testing.T,
+	store *session.Store,
+	auditID string,
+	status types.JobStatus,
+	verdict types.Verdict,
+	updatedAt time.Time,
+) {
+	t.Helper()
+	sess := &persistence.Session{
+		AuditID:       auditID,
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		Status:        status,
+		OwnerPID:      os.Getpid(),
+		HostFamily:    "google",
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: filepath.Join(t.TempDir(), "repo"),
+		LatestVerdict: verdict,
+		Reviewers:     map[string]*persistence.ReviewerState{},
+		CreatedAt:     updatedAt,
+		UpdatedAt:     updatedAt,
+	}
+	if err := store.Save(sess); err != nil {
+		t.Fatalf("Save(%s): %v", auditID, err)
+	}
+}
+
+func snapshotCLIDirTree(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	snap := map[string][]byte{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if d.IsDir() {
+			snap["dir:"+filepath.ToSlash(rel)] = nil
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		snap["file:"+filepath.ToSlash(rel)] = raw
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir(%s): %v", root, err)
+	}
+	return snap
+}
+
+func repoBenchmarksDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.Abs(filepath.Join("..", "..", "testdata", "benchmarks"))
+	if err != nil {
+		t.Fatalf("resolve testdata/benchmarks: %v", err)
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		t.Fatalf("expected benchmarks directory at %s (err=%v)", dir, err)
+	}
+	return dir
+}
+
+func TestCLIHelpDocumentsGCAndEval(t *testing.T) {
+	ctx := context.Background()
+	nonexistentSess := filepath.Join(t.TempDir(), "nonexistent_sessions")
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", nonexistentSess)
+	t.Setenv("CROSSVERIFY_CONFIG", filepath.Join(t.TempDir(), "nonexistent_config.yaml"))
+
+	var out, errOut bytes.Buffer
+	code := Run(ctx, []string{"--help"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("--help failed: code=%d stderr=%q", code, errOut.String())
+	}
+	helpText := out.String()
+	for _, want := range []string{"crossverify gc", "crossverify eval"} {
+		if !strings.Contains(helpText, want) {
+			t.Fatalf("--help missing %q:\n%s", want, helpText)
+		}
+	}
+
+	// Subcommand help pages exit 0 without creating any session files.
+	for _, args := range [][]string{
+		{"gc", "--help"},
+		{"gc", "-h"},
+		{"eval", "--help"},
+		{"eval", "-h"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		code = Run(ctx, args, strings.NewReader(""), &out, &errOut)
+		if code != 0 || errOut.Len() != 0 {
+			t.Fatalf("%v failed: code=%d stdout=%q stderr=%q", args, code, out.String(), errOut.String())
+		}
+	}
+
+	if _, err := os.Stat(nonexistentSess); !os.IsNotExist(err) {
+		t.Fatalf("help commands must not create sessions dir %s (stat err=%v)", nonexistentSess, err)
+	}
+}
+
+func TestPhase5ParseGCDuration(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want time.Duration
+	}{
+		{raw: "30d", want: 30 * 24 * time.Hour},
+		{raw: "7d", want: 7 * 24 * time.Hour},
+		{raw: "1.5d", want: 36 * time.Hour},
+		{raw: "24h", want: 24 * time.Hour},
+		{raw: "30m", want: 30 * time.Minute},
+		{raw: "1s", want: time.Second},
+		{raw: " 2d ", want: 48 * time.Hour},
+	}
+	for _, tc := range validCases {
+		got, err := parseGCDuration(tc.raw)
+		if err != nil {
+			t.Fatalf("parseGCDuration(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Errorf("parseGCDuration(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		"0d",
+		"-5d",
+		"-1d",
+		"0s",
+		"-1h",
+		"abc",
+		"d",
+		"30 d",
+		"30dd",
+		"NaNd",
+		"Infd",
+		"+Infd",
+		"-Infd",
+		"1_0d",
+		"1e20d",
+	}
+	for _, raw := range invalidCases {
+		if got, err := parseGCDuration(raw); err == nil {
+			t.Errorf("parseGCDuration(%q) = %v, want error", raw, got)
+		}
+	}
+}
+
+func TestPhase5CLIGCDryRunArchiveDeleteAndValidation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. --dry-run produces valid JSON and makes zero disk modifications.
+	t.Run("dry_run_zero_modifications", func(t *testing.T) {
+		sessDir := filepath.Join(t.TempDir(), "sessions")
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		oldTime := time.Now().UTC().Add(-2 * time.Hour)
+		savePhase5CLIGCSessionFixture(t, store, "aud_gc_expired_dry", types.JobCompleted, types.VerdictFail, oldTime)
+		savePhase5CLIGCSessionFixture(t, store, "aud_gc_running_dry", types.JobRunning, "", oldTime)
+
+		before := snapshotCLIDirTree(t, sessDir)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"gc", "--dry-run", "--max-age", "1s", "--json", "--sessions-dir", sessDir}, strings.NewReader(""), &out, &errOut)
+		if code != 0 || errOut.Len() != 0 {
+			t.Fatalf("gc --dry-run failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+		}
+
+		var report session.GCReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal gc --dry-run JSON: %v\nraw:\n%s", err, out.String())
+		}
+		if !report.DryRun {
+			t.Fatalf("expected report.DryRun=true, got %+v", report)
+		}
+		if report.Scanned != 2 {
+			t.Fatalf("expected scanned=2, got %+v", report)
+		}
+		if len(report.Archived) != 1 || report.Archived[0] != "aud_gc_expired_dry" {
+			t.Fatalf("expected would-archive [aud_gc_expired_dry], got %+v", report.Archived)
+		}
+		if len(report.Pinned) != 1 || report.Pinned[0].AuditID != "aud_gc_running_dry" {
+			t.Fatalf("expected pinned [aud_gc_running_dry], got %+v", report.Pinned)
+		}
+
+		after := snapshotCLIDirTree(t, sessDir)
+		if !reflect.DeepEqual(before, after) {
+			t.Fatalf("gc --dry-run modified disk state")
+		}
+
+		// Human-readable dry-run output includes dry-run badge and summary lines.
+		out.Reset()
+		errOut.Reset()
+		code = Run(ctx, []string{"gc", "--dry-run", "--max-age", "1s", "--sessions-dir", sessDir}, strings.NewReader(""), &out, &errOut)
+		if code != 0 || errOut.Len() != 0 {
+			t.Fatalf("gc --dry-run human failed: code=%d stderr=%q", code, errOut.String())
+		}
+		human := out.String()
+		for _, want := range []string{"[DRY-RUN]", "Sessions scanned: 2", "Archived:         1", "Pinned:           1", "root1:session_status_running"} {
+			if !strings.Contains(human, want) {
+				t.Fatalf("human gc output missing %q:\n%s", want, human)
+			}
+		}
+	})
+
+	// 2. --archive=true archives expired unpinned session and keeps running/pinned session intact.
+	t.Run("archive_true", func(t *testing.T) {
+		sessDir := filepath.Join(t.TempDir(), "sessions")
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		oldTime := time.Now().UTC().Add(-2 * time.Hour)
+		savePhase5CLIGCSessionFixture(t, store, "aud_gc_expired_arc", types.JobCompleted, types.VerdictFail, oldTime)
+		savePhase5CLIGCSessionFixture(t, store, "aud_gc_pinned_arc", types.JobRunning, "", oldTime)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"gc", "--max-age", "1s", "--archive=true", "--json", "--sessions-dir", sessDir}, strings.NewReader(""), &out, &errOut)
+		if code != 0 || errOut.Len() != 0 {
+			t.Fatalf("gc --archive=true failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+		}
+
+		var report session.GCReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal gc --archive=true JSON: %v\nraw:\n%s", err, out.String())
+		}
+		if report.DryRun {
+			t.Fatalf("expected DryRun=false, got true")
+		}
+		if len(report.Archived) != 1 || report.Archived[0] != "aud_gc_expired_arc" {
+			t.Fatalf("expected archived=[aud_gc_expired_arc], got %+v", report.Archived)
+		}
+		if len(report.Deleted) != 0 {
+			t.Fatalf("expected deleted=[], got %+v", report.Deleted)
+		}
+		if len(report.Pinned) != 1 || report.Pinned[0].AuditID != "aud_gc_pinned_arc" {
+			t.Fatalf("expected pinned=[aud_gc_pinned_arc], got %+v", report.Pinned)
+		}
+
+		// Live file for archived audit removed; archive bundle loads and verifies cleanly.
+		if _, err := os.Stat(filepath.Join(sessDir, "aud_gc_expired_arc.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected live archived session file removed, stat err=%v", err)
+		}
+		if _, err := session.LoadArchivedAuditBundle(sessDir, "aud_gc_expired_arc"); err != nil {
+			t.Fatalf("LoadArchivedAuditBundle failed: %v", err)
+		}
+		// Pinned session remains intact live on disk.
+		if _, err := os.Stat(filepath.Join(sessDir, "aud_gc_pinned_arc.json")); err != nil {
+			t.Fatalf("expected pinned session intact on disk, stat err=%v", err)
+		}
+	})
+
+	// 3. --archive=false deletes expired unpinned session without creating an archive bundle.
+	t.Run("archive_false_deletes_without_bundle", func(t *testing.T) {
+		sessDir := filepath.Join(t.TempDir(), "sessions")
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		oldTime := time.Now().UTC().Add(-2 * time.Hour)
+		savePhase5CLIGCSessionFixture(t, store, "aud_gc_expired_del", types.JobCompleted, types.VerdictFail, oldTime)
+		savePhase5CLIGCSessionFixture(t, store, "aud_gc_pinned_del", types.JobRunning, "", oldTime)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"gc", "--max-age", "1s", "--archive=false", "--json", "--sessions-dir", sessDir}, strings.NewReader(""), &out, &errOut)
+		if code != 0 || errOut.Len() != 0 {
+			t.Fatalf("gc --archive=false failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+		}
+
+		var report session.GCReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal gc --archive=false JSON: %v\nraw:\n%s", err, out.String())
+		}
+		if len(report.Deleted) != 1 || report.Deleted[0] != "aud_gc_expired_del" {
+			t.Fatalf("expected deleted=[aud_gc_expired_del], got %+v", report.Deleted)
+		}
+		if len(report.Archived) != 0 {
+			t.Fatalf("expected archived=[], got %+v", report.Archived)
+		}
+		if _, err := os.Stat(filepath.Join(sessDir, "aud_gc_expired_del.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected deleted session removed, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(sessDir, "archive", "aud_gc_expired_del.bundle.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected no archive bundle for --archive=false, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(sessDir, "aud_gc_pinned_del.json")); err != nil {
+			t.Fatalf("expected pinned session intact on disk, stat err=%v", err)
+		}
+	})
+
+	// 4. Default CROSSVERIFY_SESSIONS_DIR resolution and RunSessionGC fatal error (exit 1).
+	t.Run("env_sessions_dir_and_fatal_error_exit_1", func(t *testing.T) {
+		envSessDir := filepath.Join(t.TempDir(), "env_sessions_not_created")
+		t.Setenv("CROSSVERIFY_SESSIONS_DIR", envSessDir)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"gc", "--json"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 || errOut.Len() != 0 {
+			t.Fatalf("gc with env sessions dir failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+		}
+		var report session.GCReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal env gc JSON: %v", err)
+		}
+		if report.Scanned != 0 {
+			t.Fatalf("expected scanned=0 on nonexistent dir, got %d", report.Scanned)
+		}
+		if _, err := os.Stat(envSessDir); !os.IsNotExist(err) {
+			t.Fatalf("gc must not create nonexistent sessions dir %s (stat err=%v)", envSessDir, err)
+		}
+
+		// Point --sessions-dir at a regular file so RunSessionGC fails cleanly with exit 1.
+		notADir := filepath.Join(t.TempDir(), "file_not_dir")
+		if err := os.WriteFile(notADir, []byte("not a directory"), 0o600); err != nil {
+			t.Fatalf("write file_not_dir: %v", err)
+		}
+		out.Reset()
+		errOut.Reset()
+		code = Run(ctx, []string{"gc", "--sessions-dir", notADir}, strings.NewReader(""), &out, &errOut)
+		if code != 1 || errOut.Len() == 0 {
+			t.Fatalf("expected exit 1 + stderr on invalid sessions dir file, got code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+		}
+	})
+
+	// 5. Invalid flags / durations return exit 2 cleanly.
+	t.Run("validation_errors_exit_2", func(t *testing.T) {
+		badCases := [][]string{
+			{"gc", "--max-age", "-1d"},
+			{"gc", "--max-age", "0d"},
+			{"gc", "--max-age", "bogus"},
+			{"gc", "--max-age", ""},
+			{"gc", "--sessions-dir", ""},
+			{"gc", "--unknown-flag"},
+			{"gc", "extra-positional"},
+		}
+		for _, args := range badCases {
+			var out, errOut bytes.Buffer
+			code := Run(ctx, args, strings.NewReader(""), &out, &errOut)
+			if code != 2 {
+				t.Errorf("args=%v got exit %d, want 2 (stdout=%q stderr=%q)", args, code, out.String(), errOut.String())
+			}
+			if errOut.Len() == 0 {
+				t.Errorf("args=%v expected stderr diagnostic", args)
+			}
+		}
+	})
+}
+
+func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
+	ctx := context.Background()
+	benchDir := repoBenchmarksDir(t)
+
+	// 1. --phase5=false --json returns exit 0 with valid BenchmarkReport JSON.
+	t.Run("phase5_false_replay_json", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"eval", "--benchmarks-dir", benchDir, "--phase5=false", "--json"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("eval --phase5=false --json failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+		}
+		var report eval.BenchmarkReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal replay BenchmarkReport JSON: %v\nraw:\n%s", err, out.String())
+		}
+		if !report.ReleaseGate.Passed {
+			t.Fatalf("expected replay release gate passed, got %+v", report.ReleaseGate)
+		}
+		if len(report.PerArchetype) < 7 {
+			t.Fatalf("expected >= 7 archetypes, got %d", len(report.PerArchetype))
+		}
+
+		// Verify human-readable replay formatter renders cleanly.
+		var human bytes.Buffer
+		if err := printReplayEvalReport(&human, report, benchDir, false); err != nil {
+			t.Fatalf("printReplayEvalReport human: %v", err)
+		}
+		for _, want := range []string{"CrossVerify Deterministic Replay Evaluation", "Release Gate: PASS", "Config C (Full 10X):"} {
+			if !strings.Contains(human.String(), want) {
+				t.Fatalf("human replay output missing %q:\n%s", want, human.String())
+			}
+		}
+	})
+
+	// 2. --phase5=true --json returns exit 0 with 12 covered dimensions and gate.passed == true.
+	t.Run("phase5_true_12d_json", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"eval", "--benchmarks-dir", benchDir, "--phase5=true", "--json"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("eval --phase5=true --json failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+		}
+		var report eval.Phase5BenchmarkReport
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal Phase5BenchmarkReport JSON: %v\nraw:\n%s", err, out.String())
+		}
+		if len(report.Metrics.DimensionsCovered) != 12 {
+			t.Fatalf("expected 12 covered dimensions, got %d (%v)", len(report.Metrics.DimensionsCovered), report.Metrics.DimensionsCovered)
+		}
+		if !report.Gate.Passed {
+			t.Fatalf("expected phase5 gate.passed == true, got %+v", report.Gate)
+		}
+
+		// Verify human-readable Phase 5 formatter includes 12/12, subsystem metrics, and gate criteria.
+		var human bytes.Buffer
+		if err := printPhase5EvalReport(&human, &report, benchDir, false); err != nil {
+			t.Fatalf("printPhase5EvalReport human: %v", err)
+		}
+		for _, want := range []string{
+			"Dimensions:       12/12 covered",
+			"Discovery:",
+			"Impact:",
+			"Conflicts:",
+			"Stale evidence:",
+			"Release Gate: PASS",
+			"[PASS] all_12_dimensions_covered",
+		} {
+			if !strings.Contains(human.String(), want) {
+				t.Fatalf("human phase5 output missing %q:\n%s", want, human.String())
+			}
+		}
+	})
+}
+
+func TestPhase5CLIEvalLiveFailClosedAndFlagValidation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. --live with missing/empty config fails closed (exit 1, mentions live credentials/config, no fake stdout).
+	t.Run("live_missing_config_fails_closed", func(t *testing.T) {
+		emptyCfg := filepath.Join(t.TempDir(), "missing_config.yaml")
+		t.Setenv("CROSSVERIFY_CONFIG", emptyCfg)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"eval", "--live", "--budget-usd", "1.0"}, strings.NewReader(""), &out, &errOut)
+		if code != 1 {
+			t.Fatalf("expected exit 1 on --live with missing config, got %d (stdout=%q stderr=%q)", code, out.String(), errOut.String())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected empty stdout on fail-closed --live (must not fake results), got %q", out.String())
+		}
+		lowerErr := strings.ToLower(errOut.String())
+		if !strings.Contains(lowerErr, "credential") || !strings.Contains(lowerErr, "config") {
+			t.Fatalf("expected stderr to mention live credentials and config, got %q", errOut.String())
+		}
+	})
+
+	// 2. --live with an empty config file (no models/credentials) fails closed.
+	t.Run("live_empty_config_file_fails_closed", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "empty_config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("models: []\n"), 0o600); err != nil {
+			t.Fatalf("write empty config: %v", err)
+		}
+		t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"eval", "--live", "--budget-usd", "1.0", "--json"}, strings.NewReader(""), &out, &errOut)
+		if code != 1 {
+			t.Fatalf("expected exit 1 on --live with empty config, got %d (stdout=%q stderr=%q)", code, out.String(), errOut.String())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected empty stdout on fail-closed --live --json, got %q", out.String())
+		}
+		lowerErr := strings.ToLower(errOut.String())
+		if !strings.Contains(lowerErr, "credential") || !strings.Contains(lowerErr, "--budget-usd") {
+			t.Fatalf("expected stderr to mention live credentials and --budget-usd, got %q", errOut.String())
+		}
+	})
+
+	// 3. --live with configured models/credentials still fails closed (never synthesizes fake live metrics).
+	t.Run("live_configured_models_fails_closed_without_fake_metrics", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "live_config.yaml")
+		cfgYAML := `providers:
+  openai:
+    type: openai_compat
+    base_url: "https://api.openai.com/v1"
+    api_key: "sk-test-placeholder"
+models:
+  - alias: openai-gpt
+    family: openai
+    provider: openai
+    model: "gpt-5.4"
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write live config: %v", err)
+		}
+		t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"eval", "--live", "--budget-usd", "1.0", "--json"}, strings.NewReader(""), &out, &errOut)
+		if code != 1 {
+			t.Fatalf("expected exit 1 on --live without enabled live runner, got %d (stdout=%q stderr=%q)", code, out.String(), errOut.String())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected empty stdout on fail-closed --live (no fake metrics), got %q", out.String())
+		}
+		if !strings.Contains(strings.ToLower(errOut.String()), "not enabled") {
+			t.Fatalf("expected stderr to explain live execution not enabled, got %q", errOut.String())
+		}
+	})
+
+	// 4. Invalid --budget-usd, missing --benchmarks-dir, unknown flags, positional args exit 2.
+	t.Run("budget_and_flag_validation_exit_2", func(t *testing.T) {
+		badCases := [][]string{
+			{"eval", "--budget-usd", "0"},
+			{"eval", "--budget-usd", "-5"},
+			{"eval", "--budget-usd", "NaN"},
+			{"eval", "--budget-usd", "Inf"},
+			{"eval", "--budget-usd", "-Inf"},
+			{"eval", "--live", "--budget-usd", "0"},
+			{"eval", "--live", "--budget-usd", "-5"},
+			{"eval", "--benchmarks-dir", ""},
+			{"eval", "--benchmarks-dir", filepath.Join(t.TempDir(), "does_not_exist")},
+			{"eval", "--unknown-flag"},
+			{"eval", "extra-positional"},
+		}
+		for _, args := range badCases {
+			var out, errOut bytes.Buffer
+			code := Run(ctx, args, strings.NewReader(""), &out, &errOut)
+			if code != 2 {
+				t.Errorf("args=%v got exit %d, want 2 (stdout=%q stderr=%q)", args, code, out.String(), errOut.String())
+			}
+			if errOut.Len() == 0 {
+				t.Errorf("args=%v expected stderr diagnostic", args)
+			}
+		}
+	})
+}

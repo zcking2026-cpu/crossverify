@@ -213,6 +213,20 @@ func computeDerivedRates(m *ConfigRunMetrics) {
 	if m.ActiveFindingsCount > 0 {
 		m.EvidencePrecision = float64(m.ServerEvidenceFindings) / float64(m.ActiveFindingsCount)
 	}
+	// ScoreArchetypeRun already includes false-positive traps and unmatched findings inside
+	// m.FalsePositives, so m.ActiveFindingsCount - uniqueGTMatched - m.FalsePositives isolates
+	// redundant duplicate emissions hitting already-matched ground-truth targets.
+	uniqueGTMatched := m.TPUniqueDefects + m.TPUniqueBlindSpots + m.TPUniqueOptional
+	dupCount := m.ActiveFindingsCount - uniqueGTMatched - m.FalsePositives
+	if dupCount < 0 {
+		dupCount = 0
+	}
+	m.DuplicateFindingCount = dupCount
+	if m.ActiveFindingsCount > 0 {
+		m.DuplicateFindingRate = float64(dupCount) / float64(m.ActiveFindingsCount)
+	} else {
+		m.DuplicateFindingRate = 0
+	}
 	if m.ClassifiedFindings > 0 {
 		m.RequirementClassAccuracy = float64(m.AccurateClassifications) / float64(m.ClassifiedFindings)
 	}

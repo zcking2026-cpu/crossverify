@@ -195,7 +195,7 @@ func computeCodeRevHash(sb *sandbox.Sandbox, gitCtx *types.TrustedGitContext, mo
 	if sb == nil {
 		return "", errors.New("sandbox unavailable")
 	}
-	treeDigest, err := sb.HashWorkspaceTree()
+	treeDigest, err := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
 	if err != nil {
 		return "", err
 	}
