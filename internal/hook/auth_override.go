@@ -380,7 +380,6 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 		matched := false
 		leaseMissingOrUnsafe := false
 		leaseMismatch := false
-		localMoved := false
 		hasKnownRemoteOID := isValidHexOID(delSpec.RemoteOID) && !isAllZeroOID(delSpec.RemoteOID)
 		hasValidLeaseOID := !delSpec.UnsafeLease && !delSpec.ExplicitForceFlag && isValidHexOID(delSpec.LeaseOID) && !isAllZeroOID(delSpec.LeaseOID)
 		for _, authRef := range rec.AuthorizedRefs {
@@ -403,10 +402,6 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 					leaseMismatch = true
 					continue
 				}
-				if hasKnownRemoteOID && !strings.EqualFold(authRef.ExpectedRemoteOID, delSpec.RemoteOID) {
-					localMoved = true
-					continue
-				}
 				matched = true
 				break
 			}
@@ -416,14 +411,14 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 			}
 		}
 		if !matched {
-			if deleteRefKnown && requireConditionalLease && !localMoved && leaseMissingOrUnsafe {
+			if deleteRefKnown && requireConditionalLease && leaseMissingOrUnsafe {
 				return AuthDecision{
 					Allowed: false,
 					Code:    DenialRefUnresolvable,
 					Reason:  fmt.Sprintf("CrossVerify push gate: deleting %q in PreToolUse requires an exact conditional lease (--force-with-lease=%s:<expected_oid> without --force/-f/+) matching human override %s so Git verifies the live remote tip before deleting.", delSpec.RemoteRef, delSpec.RemoteRef, rec.OverrideID),
 				}
 			}
-			if deleteRefKnown && requireConditionalLease && !localMoved && leaseMismatch {
+			if deleteRefKnown && requireConditionalLease && leaseMismatch {
 				return AuthDecision{
 					Allowed: false,
 					Code:    DenialOverrideSnapshotStale,

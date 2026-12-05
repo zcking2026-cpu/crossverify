@@ -8,7 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,14 +185,12 @@ func (bc *baselineCoordinator) createBaseline(
 				if entry.err != nil {
 					return nil, entry.err
 				}
-				if entry.resp != nil && entry.resp.Baseline != nil {
-					cp := types.CloneAnalysisBaseline(*entry.resp.Baseline)
-					resp := buildBaselineCreateResponse(auditID, cs, sess, &cp, detailMode, true, entry.resp.Warnings)
-					if resp.CollaborationState == "" && entry.resp.CollaborationState != "" {
-						resp.CollaborationState = entry.resp.CollaborationState
-					}
-					return resp, nil
+				if entry.resp != nil {
+					cp := cloneBaselineResponse(entry.resp)
+					cp.Replayed = true
+					return cp, nil
 				}
+				return nil, errors.New("in-flight baseline request completed without response")
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -201,7 +198,7 @@ func (bc *baselineCoordinator) createBaseline(
 		var resultResp *transport.BaselineResponse
 		var resultErr error
 		defer func() {
-			bc.inFlight.release(scopeKey, entry, resultResp, resultErr)
+			bc.inFlight.release(scopeKey, entry, cloneBaselineResponse(resultResp), resultErr)
 		}()
 
 		resp, rerr := bc.createBaselineInner(ctx, normWS, auditID, sess, cs, req, hostClientName, detailMode, scopeKey, fp, onProgress)
@@ -960,7 +957,7 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 					st.Enrichments = map[string]types.FindingEnrichment{}
 				}
 				for _, g := range gaps {
-					st.Enrichments[g.FindingID] = g
+					st.Enrichments[g.FindingID] = types.CloneFindingEnrichment(g)
 				}
 				newGaps = gaps
 			}
@@ -1224,7 +1221,7 @@ func collectExistingBaselineGaps(enrichments map[string]types.FindingEnrichment,
 	sort.Strings(keys)
 	out := make([]types.FindingEnrichment, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, enrichments[k])
+		out = append(out, types.CloneFindingEnrichment(enrichments[k]))
 	}
 	return out
 }
@@ -1238,6 +1235,26 @@ func cloneBaselinesList(in []types.AnalysisBaseline) []types.AnalysisBaseline {
 		out[i] = types.CloneAnalysisBaseline(b)
 	}
 	return out
+}
+
+func cloneBaselineResponse(src *transport.BaselineResponse) *transport.BaselineResponse {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.Baseline != nil {
+		cp := types.CloneAnalysisBaseline(*src.Baseline)
+		dst.Baseline = &cp
+	}
+	dst.Baselines = cloneBaselinesList(src.Baselines)
+	if src.GapFindings != nil {
+		dst.GapFindings = make([]types.FindingEnrichment, len(src.GapFindings))
+		for i, f := range src.GapFindings {
+			dst.GapFindings[i] = types.CloneFindingEnrichment(f)
+		}
+	}
+	dst.Warnings = types.CloneStringSlice(src.Warnings)
+	return &dst
 }
 
 func buildBaselineCreateResponse(
@@ -1261,14 +1278,8 @@ func buildBaselineCreateResponse(
 	}
 	var outBaseline *types.AnalysisBaseline
 	if baseline != nil {
-		if detailMode == "compact" {
-			cp := *baseline
-			cp.Items = slices.Clone(baseline.Items)
-			outBaseline = &cp
-		} else {
-			cp := types.CloneAnalysisBaseline(*baseline)
-			outBaseline = &cp
-		}
+		cp := types.CloneAnalysisBaseline(*baseline)
+		outBaseline = &cp
 	}
 	nextAction := "Pass baseline_id to verify_start to bind this independent analysis baseline to an audit, or run verify_baseline(action=compare)."
 	if auditID != "" {
@@ -1281,7 +1292,7 @@ func buildBaselineCreateResponse(
 		Baseline:           outBaseline,
 		Replayed:           replayed,
 		NextAction:         nextAction,
-		Warnings:           slices.Clone(warnings),
+		Warnings:           types.CloneStringSlice(warnings),
 	}
 }
 

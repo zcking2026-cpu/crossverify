@@ -483,3 +483,273 @@ deny_globs:
 		t.Fatalf("ResolveProjectDenyGlobs: %v", globs)
 	}
 }
+
+func TestStrictPolicyYAMLUnknownKeysRejected(t *testing.T) {
+	// Ensure allowed key tables stay in exact sync with struct yaml tags.
+	assertYAMLKeyMapMatchesStruct := func(t *testing.T, structType reflect.Type, allowed map[string]struct{}) {
+		t.Helper()
+		want := map[string]struct{}{}
+		for i := 0; i < structType.NumField(); i++ {
+			tag := strings.Split(structType.Field(i).Tag.Get("yaml"), ",")[0]
+			if tag == "" || tag == "-" {
+				continue
+			}
+			want[tag] = struct{}{}
+		}
+		if !reflect.DeepEqual(allowed, want) {
+			t.Fatalf("%s allowed YAML keys mismatch: got %v, want %v", structType.Name(), allowed, want)
+		}
+	}
+	assertYAMLKeyMapMatchesStruct(t, reflect.TypeOf(GitPolicyConfig{}), allowedGitPolicyYAMLKeys)
+	assertYAMLKeyMapMatchesStruct(t, reflect.TypeOf(AutonomyConfig{}), allowedAutonomyYAMLKeys)
+
+	dir := t.TempDir()
+
+	// (a) Unknown/misspelled keys or non-mapping nodes in operator git_policy must fail closed.
+	badGitPolicyCases := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{
+			name: "misspelled_protected_branches",
+			content: `git_policy:
+  mode: protected
+  protected_branchs:
+    - main
+    - release/*
+`,
+			wantErr: `unknown configuration key "protected_branchs"`,
+		},
+		{
+			name: "wrong_case_mode_key",
+			content: `git_policy:
+  Mode: protected
+`,
+			wantErr: `unknown configuration key "Mode"`,
+		},
+		{
+			name:    "scalar_git_policy",
+			content: "git_policy: protected\n",
+			wantErr: "expected a YAML mapping",
+		},
+		{
+			name:    "sequence_git_policy",
+			content: "git_policy:\n  - main\n",
+			wantErr: "expected a YAML mapping",
+		},
+		{
+			name: "unknown_key_via_yaml_merge",
+			content: `x_base: &bad_gp
+  protected_branchs:
+    - main
+git_policy:
+  <<: *bad_gp
+  mode: protected
+`,
+			wantErr: `unknown configuration key "protected_branchs"`,
+		},
+	}
+
+	for _, tc := range badGitPolicyCases {
+		t.Run("git_policy_"+tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, "gp-"+tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			if _, err := LoadRaw(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadRaw(%s): got err=%v, want error containing %q", tc.name, err, tc.wantErr)
+			}
+			if _, err := Load(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load(%s): got err=%v, want error containing %q", tc.name, err, tc.wantErr)
+			}
+			if _, _, err := LoadWithWarnings(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadWithWarnings(%s): got err=%v, want error containing %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+
+	// (b) Unknown/misspelled keys or non-mapping nodes in operator autonomy must fail closed.
+	badAutonomyCases := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{
+			name: "misspelled_allow_writes",
+			content: `autonomy:
+  mode: collaborative
+  allow_write: true
+`,
+			wantErr: `unknown configuration key "allow_write"`,
+		},
+		{
+			name: "wrong_case_mode_key",
+			content: `autonomy:
+  Mode: autonomous
+`,
+			wantErr: `unknown configuration key "Mode"`,
+		},
+		{
+			name:    "scalar_autonomy",
+			content: "autonomy: autonomous\n",
+			wantErr: "expected a YAML mapping",
+		},
+		{
+			name:    "sequence_autonomy",
+			content: "autonomy:\n  - collaborative\n",
+			wantErr: "expected a YAML mapping",
+		},
+		{
+			name: "unknown_key_via_yaml_merge",
+			content: `x_auto: &bad_auto
+  allow_write: true
+autonomy:
+  <<: *bad_auto
+  mode: collaborative
+`,
+			wantErr: `unknown configuration key "allow_write"`,
+		},
+	}
+
+	for _, tc := range badAutonomyCases {
+		t.Run("autonomy_"+tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, "auto-"+tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			if _, err := LoadRaw(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadRaw(%s): got err=%v, want error containing %q", tc.name, err, tc.wantErr)
+			}
+			if _, err := Load(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load(%s): got err=%v, want error containing %q", tc.name, err, tc.wantErr)
+			}
+			if _, _, err := LoadWithWarnings(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadWithWarnings(%s): got err=%v, want error containing %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+
+	// (c) Valid empty/null/omitted/populated/merged git_policy & autonomy configs continue working.
+	validCases := []struct {
+		name    string
+		content string
+		check   func(t *testing.T, raw *RawConfig, cfg *Config)
+	}{
+		{
+			name:    "null_sections",
+			content: "git_policy:\nautonomy: null\n",
+			check: func(t *testing.T, raw *RawConfig, cfg *Config) {
+				if raw.GitPolicy.Mode != "" || cfg.GitPolicy.Mode != "" {
+					t.Fatalf("expected empty git_policy mode, got raw=%q cfg=%q", raw.GitPolicy.Mode, cfg.GitPolicy.Mode)
+				}
+				if cfg.Autonomy.Mode != AutonomyModeCollaborative {
+					t.Fatalf("expected default autonomy mode %q, got %q", AutonomyModeCollaborative, cfg.Autonomy.Mode)
+				}
+			},
+		},
+		{
+			name:    "empty_mapping_sections",
+			content: "git_policy: {}\nautonomy: {}\n",
+			check: func(t *testing.T, raw *RawConfig, cfg *Config) {
+				if raw.GitPolicy.Mode != "" || cfg.GitPolicy.Mode != "" {
+					t.Fatalf("expected empty git_policy mode, got raw=%q cfg=%q", raw.GitPolicy.Mode, cfg.GitPolicy.Mode)
+				}
+				if cfg.Autonomy.Mode != AutonomyModeCollaborative {
+					t.Fatalf("expected default autonomy mode %q, got %q", AutonomyModeCollaborative, cfg.Autonomy.Mode)
+				}
+			},
+		},
+		{
+			name: "valid_all_keys_and_merge",
+			content: `x_base_gp: &base_gp
+  protected_branches:
+    - main
+    - release/*
+  protected_ref_patterns:
+    - refs/tags/v*
+git_policy:
+  <<: *base_gp
+  mode: protected
+  pass_ttl_minutes: 240
+  human_approval_ttl_minutes: 45
+  gate_non_protected_force_push: true
+  gate_non_protected_deletes: true
+autonomy:
+  mode: autonomous
+  allow_writes: true
+  allow_unconfined_test_subprocesses: false
+  exec_sandbox_wrapper:
+    - bwrap
+  require_confirmation_for:
+    - destructive_ops
+`,
+			check: func(t *testing.T, raw *RawConfig, cfg *Config) {
+				if cfg.GitPolicy.Mode != GitPolicyModeProtected ||
+					!reflect.DeepEqual(cfg.GitPolicy.ProtectedBranches, []string{"main", "release/*"}) ||
+					!reflect.DeepEqual(cfg.GitPolicy.ProtectedRefPatterns, []string{"refs/tags/v*"}) ||
+					cfg.GitPolicy.PassTTLMinutes != 240 ||
+					cfg.GitPolicy.HumanApprovalTTLMinutes != 45 ||
+					!cfg.GitPolicy.GateNonProtectedForcePush ||
+					!cfg.GitPolicy.GateNonProtectedDeletes {
+					t.Fatalf("unexpected resolved GitPolicy: %+v", cfg.GitPolicy)
+				}
+				if cfg.Autonomy.Mode != AutonomyModeAutonomous ||
+					!cfg.Autonomy.AllowWrites ||
+					cfg.Autonomy.AllowUnconfinedTestSubprocesses ||
+					!reflect.DeepEqual(cfg.Autonomy.ExecSandboxWrapper, []string{"bwrap"}) ||
+					!reflect.DeepEqual(cfg.Autonomy.RequireConfirmationFor, []string{"destructive_ops"}) {
+					t.Fatalf("unexpected resolved Autonomy: %+v", cfg.Autonomy)
+				}
+			},
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, "valid-"+tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write valid config: %v", err)
+			}
+			raw, err := LoadRaw(p)
+			if err != nil {
+				t.Fatalf("LoadRaw(%s): %v", tc.name, err)
+			}
+			cfg, err := Load(p)
+			if err != nil {
+				t.Fatalf("Load(%s): %v", tc.name, err)
+			}
+			tc.check(t, raw, cfg)
+		})
+	}
+
+	// (d) Repo-local .crossverify.yaml must continue ignoring git_policy/autonomy cleanly,
+	// even if unknown/misspelled keys appear inside those ignored sections.
+	ws := filepath.Join(dir, "repo-with-ignored-policy")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	repoYAML := `git_policy:
+  mode: advisory
+  protected_branchs:
+    - none
+autonomy:
+  mode: autonomous
+  allow_write: true
+verify_commands:
+  test:
+    cmd: ["go", "version"]
+deny_globs:
+  - "private/**"
+`
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte(repoYAML), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml: %v", err)
+	}
+	rc, exists, err := loadRepoConfig(ws)
+	if err != nil || !exists || rc == nil {
+		t.Fatalf("loadRepoConfig should ignore repo-local git_policy/autonomy cleanly: rc=%+v exists=%v err=%v", rc, exists, err)
+	}
+	if len(rc.VerifyCommands) != 1 || !reflect.DeepEqual(rc.DenyGlobs, []string{"private/**"}) {
+		t.Fatalf("unexpected RepoConfig fields: %+v", rc)
+	}
+}

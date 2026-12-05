@@ -228,10 +228,11 @@ func (fc *findingsCoordinator) validateFindings(
 					return nil, entry.err
 				}
 				if entry.resp != nil {
-					cp := *entry.resp
+					cp := cloneFindingsResponse(entry.resp)
 					cp.Replayed = true
-					return &cp, nil
+					return cp, nil
 				}
+				return nil, errors.New("in-flight findings request completed without response")
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -239,7 +240,7 @@ func (fc *findingsCoordinator) validateFindings(
 		var outResp *transport.FindingsResponse
 		var outErr error
 		defer func() {
-			fc.inFlight.release(inFlightKey, entry, outResp, outErr)
+			fc.inFlight.release(inFlightKey, entry, cloneFindingsResponse(outResp), outErr)
 		}()
 
 		resp, rerr := fc.validateFindingsInner(ctx, auditID, sess, req, detailMode, opKey, idempFP)
@@ -531,7 +532,7 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		Findings:           validatedFindings,
 		Evidence:           outEvidence,
 		NextAction:         nextAction,
-		Warnings:           warnings,
+		Warnings:           types.CloneStringSlice(warnings),
 	}, nil
 }
 
@@ -560,6 +561,31 @@ func cloneEvidenceSlice(in []types.EvidenceReference) []types.EvidenceReference 
 		out[i] = types.CloneEvidenceReference(ev)
 	}
 	return out
+}
+
+func cloneFindingsResponse(src *transport.FindingsResponse) *transport.FindingsResponse {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.Finding != nil {
+		cp := types.CloneFindingEnrichment(*src.Finding)
+		dst.Finding = &cp
+	}
+	if src.Findings != nil {
+		dst.Findings = make([]types.FindingEnrichment, len(src.Findings))
+		for i, f := range src.Findings {
+			dst.Findings[i] = types.CloneFindingEnrichment(f)
+		}
+	}
+	dst.Evidence = cloneEvidenceSlice(src.Evidence)
+	if src.ReplayReport != nil {
+		rr := *src.ReplayReport
+		rr.Mismatches = types.CloneStringSlice(src.ReplayReport.Mismatches)
+		dst.ReplayReport = &rr
+	}
+	dst.Warnings = types.CloneStringSlice(src.Warnings)
+	return &dst
 }
 
 func (fc *findingsCoordinator) resolveProfileIdentityForReviewer(

@@ -671,17 +671,11 @@ func (tc *tasksCoordinator) withIdempotencyInFlight(
 				return nil, entry.err
 			}
 			if entry.resp != nil {
-				cp := *entry.resp
-				if entry.resp.Task != nil {
-					tCopy := types.CloneImprovementTask(*entry.resp.Task)
-					cp.Task = &tCopy
-				}
-				if entry.resp.Tasks != nil {
-					cp.Tasks = cloneImprovementTasks(entry.resp.Tasks)
-				}
+				cp := cloneTasksResponse(entry.resp)
 				cp.Replayed = true
-				return &cp, nil
+				return cp, nil
 			}
+			return nil, errors.New("in-flight tasks request completed without response")
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -689,7 +683,7 @@ func (tc *tasksCoordinator) withIdempotencyInFlight(
 	var outResp *transport.TasksResponse
 	var outErr error
 	defer func() {
-		tc.inFlight.release(inFlightKey, entry, outResp, outErr)
+		tc.inFlight.release(inFlightKey, entry, cloneTasksResponse(outResp), outErr)
 	}()
 
 	resp, rerr := fn(opKey, idempFP)
@@ -2349,6 +2343,22 @@ func cloneImprovementTasks(in []types.ImprovementTask) []types.ImprovementTask {
 	return out
 }
 
+func cloneTasksResponse(src *transport.TasksResponse) *transport.TasksResponse {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.Task != nil {
+		tCopy := types.CloneImprovementTask(*src.Task)
+		dst.Task = &tCopy
+	}
+	if src.Tasks != nil {
+		dst.Tasks = cloneImprovementTasks(src.Tasks)
+	}
+	dst.Warnings = types.CloneStringSlice(src.Warnings)
+	return &dst
+}
+
 func fileHashMapsEqual(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false
@@ -2382,11 +2392,16 @@ func buildTasksResponse(
 	if cs != nil {
 		state = cs.CollaborationState
 	}
+	var outTask *types.ImprovementTask
+	if task != nil {
+		cp := types.CloneImprovementTask(*task)
+		outTask = &cp
+	}
 	var outTasks []types.ImprovementTask
 	if tasks != nil {
 		outTasks = cloneImprovementTasks(tasks)
 	}
-	if detailMode == "compact" && task != nil && len(outTasks) > 0 {
+	if detailMode == "compact" && outTask != nil && len(outTasks) > 0 {
 		outTasks = nil
 	}
 	nextAction := ""
@@ -2403,11 +2418,11 @@ func buildTasksResponse(
 	return &transport.TasksResponse{
 		AuditID:            auditID,
 		CollaborationState: state,
-		Task:               task,
+		Task:               outTask,
 		Tasks:              outTasks,
 		Replayed:           replayed,
 		NextAction:         nextAction,
-		Warnings:           slices.Clone(warnings),
+		Warnings:           types.CloneStringSlice(warnings),
 	}
 }
 

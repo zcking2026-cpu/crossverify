@@ -611,12 +611,17 @@ func TestCLIOverridePushDeleteFlagsValidation(t *testing.T) {
 		{
 			name: "rejects_non_canonical_delete_ref",
 			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "old-branch", "--expected-remote-oid", validOID40},
-			want: "canonical refs/heads/... or refs/tags/... ref",
+			want: "valid canonical refs/* ref",
 		},
 		{
-			name: "rejects_remotes_namespace_delete_ref",
-			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/remotes/origin/old", "--expected-remote-oid", validOID40},
-			want: "canonical refs/heads/... or refs/tags/... ref",
+			name: "rejects_unqualified_heads_delete_ref",
+			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "heads/old", "--expected-remote-oid", validOID40},
+			want: "valid canonical refs/* ref",
+		},
+		{
+			name: "rejects_malformed_canonical_delete_ref",
+			args: []string{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/heads/bad..ref", "--expected-remote-oid", validOID40},
+			want: "valid canonical refs/* ref",
 		},
 		{
 			name: "rejects_all_zero_expected_remote_oid",
@@ -648,6 +653,7 @@ func TestCLIOverridePushDeleteFlagsValidation(t *testing.T) {
 	validFlagCases := [][]string{
 		{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/heads/old", "--expected-remote-oid", validOID40},
 		{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/tags/v0.1", "--expected-remote-oid", validOID64},
+		{"override", "--action", "push", "--reason", "del", "--delete-ref", "refs/notes/commits", "--expected-remote-oid", validOID40},
 		{"override", "--action", "push", "--reason", "mixed", "--ref", "main", "--delete-ref", "refs/heads/old", "--expected-remote-oid", validOID40},
 	}
 	for _, args := range validFlagCases {

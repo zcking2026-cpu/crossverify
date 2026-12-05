@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -49,6 +51,155 @@ type AutonomyConfig struct {
 	AllowUnconfinedTestSubprocesses bool     `yaml:"allow_unconfined_test_subprocesses,omitempty" json:"allow_unconfined_test_subprocesses,omitempty"`
 	ExecSandboxWrapper              []string `yaml:"exec_sandbox_wrapper,omitempty" json:"exec_sandbox_wrapper,omitempty"`
 	RequireConfirmationFor          []string `yaml:"require_confirmation_for,omitempty" json:"require_confirmation_for,omitempty"`
+}
+
+var allowedGitPolicyYAMLKeys = map[string]struct{}{
+	"mode":                          {},
+	"protected_branches":            {},
+	"protected_ref_patterns":        {},
+	"pass_ttl_minutes":              {},
+	"human_approval_ttl_minutes":    {},
+	"gate_non_protected_force_push": {},
+	"gate_non_protected_deletes":    {},
+}
+
+var allowedAutonomyYAMLKeys = map[string]struct{}{
+	"mode":                               {},
+	"allow_writes":                       {},
+	"allow_unconfined_test_subprocesses": {},
+	"exec_sandbox_wrapper":               {},
+	"require_confirmation_for":           {},
+}
+
+// UnmarshalYAML strictly validates YAML mapping keys for GitPolicyConfig so
+// misspelled or unknown operator policy keys fail closed instead of silently
+// falling back to defaults.
+func (g *GitPolicyConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil || (value.Kind == yaml.ScalarNode && value.Tag == "!!null") {
+		*g = GitPolicyConfig{}
+		return nil
+	}
+	if err := validateStrictYAMLMapping("git_policy", value, allowedGitPolicyYAMLKeys, map[*yaml.Node]bool{}); err != nil {
+		return err
+	}
+	type rawGitPolicyConfig GitPolicyConfig
+	var raw rawGitPolicyConfig
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*g = GitPolicyConfig(raw)
+	return nil
+}
+
+// UnmarshalYAML strictly validates YAML mapping keys for AutonomyConfig so
+// misspelled or unknown operator policy keys fail closed instead of being
+// silently ignored.
+func (a *AutonomyConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil || (value.Kind == yaml.ScalarNode && value.Tag == "!!null") {
+		*a = AutonomyConfig{}
+		return nil
+	}
+	if err := validateStrictYAMLMapping("autonomy", value, allowedAutonomyYAMLKeys, map[*yaml.Node]bool{}); err != nil {
+		return err
+	}
+	type rawAutonomyConfig AutonomyConfig
+	var raw rawAutonomyConfig
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*a = AutonomyConfig(raw)
+	return nil
+}
+
+func dereferenceYAMLAlias(node *yaml.Node) (*yaml.Node, error) {
+	seen := map[*yaml.Node]bool{}
+	for node != nil && node.Kind == yaml.AliasNode {
+		if seen[node] {
+			return nil, fmt.Errorf("cyclic YAML alias")
+		}
+		seen[node] = true
+		node = node.Alias
+	}
+	return node, nil
+}
+
+func validateStrictYAMLMapping(section string, value *yaml.Node, allowed map[string]struct{}, active map[*yaml.Node]bool) error {
+	var err error
+	value, err = dereferenceYAMLAlias(value)
+	if err != nil {
+		return fmt.Errorf("%s: %w", section, err)
+	}
+	if value == nil || (value.Kind == yaml.ScalarNode && value.Tag == "!!null") {
+		return nil
+	}
+	if active[value] {
+		return fmt.Errorf("%s: cyclic YAML alias", section)
+	}
+	active[value] = true
+	defer delete(active, value)
+
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("%s: expected a YAML mapping", section)
+	}
+	if len(value.Content)%2 != 0 {
+		return fmt.Errorf("%s: malformed YAML mapping", section)
+	}
+	for i := 0; i < len(value.Content); i += 2 {
+		keyNode, err := dereferenceYAMLAlias(value.Content[i])
+		if err != nil {
+			return fmt.Errorf("%s: %w", section, err)
+		}
+		valNode := value.Content[i+1]
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode {
+			return fmt.Errorf("%s: non-scalar YAML mapping key is not allowed", section)
+		}
+		if keyNode.Tag == "!!merge" {
+			if err := validateMergedYAMLNode(section, valNode, allowed, active); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, ok := allowed[keyNode.Value]; !ok {
+			return fmt.Errorf("%s: unknown configuration key %q", section, keyNode.Value)
+		}
+	}
+	return nil
+}
+
+func validateMergedYAMLNode(section string, node *yaml.Node, allowed map[string]struct{}, active map[*yaml.Node]bool) error {
+	var err error
+	node, err = dereferenceYAMLAlias(node)
+	if err != nil {
+		return fmt.Errorf("%s: %w", section, err)
+	}
+	if node == nil {
+		return fmt.Errorf("%s: invalid YAML merge value", section)
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		return validateStrictYAMLMapping(section, node, allowed, active)
+	case yaml.SequenceNode:
+		if active[node] {
+			return fmt.Errorf("%s: cyclic YAML alias", section)
+		}
+		active[node] = true
+		defer delete(active, node)
+		for _, elem := range node.Content {
+			elem, err = dereferenceYAMLAlias(elem)
+			if err != nil {
+				return fmt.Errorf("%s: %w", section, err)
+			}
+			if elem == nil || elem.Kind != yaml.MappingNode {
+				return fmt.Errorf("%s: YAML merge sequence entries must be mappings", section)
+			}
+			if err := validateStrictYAMLMapping(section, elem, allowed, active); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s: YAML merge key must reference a mapping or sequence of mappings", section)
+	}
 }
 
 // DefaultProtectedBranches returns a fresh slice of default protected branch names.

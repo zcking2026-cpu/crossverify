@@ -2579,7 +2579,7 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	var remoteRefs multiStringFlag
 	fs.Var(&remoteRefs, "remote-ref", "Canonical remote destination ref (refs/*) for push (defaults to local source ref; repeatable)")
 	var deleteRefs multiStringFlag
-	fs.Var(&deleteRefs, "delete-ref", "Canonical remote ref (refs/heads/... or refs/tags/...) to explicitly authorize for deletion on push (repeatable)")
+	fs.Var(&deleteRefs, "delete-ref", "Canonical remote ref (refs/*) to explicitly authorize for deletion on push (repeatable)")
 	var expectedRemoteOIDs multiStringFlag
 	fs.Var(&expectedRemoteOIDs, "expected-remote-oid", "Expected current remote hex OID (40 or 64 non-zero hex chars) paired 1:1 with --delete-ref (repeatable)")
 	ttl := fs.Duration("ttl", session.DefaultOverrideTTL, "Override token TTL (max 60m)")
@@ -2629,8 +2629,8 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 		}
 		for idx, dr := range deleteRefs {
 			trimmedDR := strings.TrimSpace(dr)
-			if !isValidDeleteTargetRef(trimmedDR) {
-				writeRedactedErrf(stderr, "override error: --delete-ref %q must be a canonical refs/heads/... or refs/tags/... ref\n", dr)
+			if !session.IsValidCanonicalGitRef(trimmedDR) {
+				writeRedactedErrf(stderr, "override error: --delete-ref %q must be a valid canonical refs/* ref\n", dr)
 				return 2
 			}
 			deleteRefs[idx] = trimmedDR
@@ -2896,19 +2896,6 @@ func runOverrideCreate(ctx context.Context, args []string, stdin io.Reader, stdo
 	fmt.Fprintf(stdout, "\nCROSSVERIFY_OVERRIDE_TOKEN=%s\n", rawToken)
 	fmt.Fprintf(stdout, "Override ID: %s (expires %s)\n", rec.OverrideID, rec.ExpiresAt.Format(time.RFC3339))
 	return 0
-}
-
-func isValidDeleteTargetRef(ref string) bool {
-	if !session.IsValidCanonicalGitRef(ref) {
-		return false
-	}
-	if strings.HasPrefix(ref, "refs/heads/") && len(ref) > len("refs/heads/") {
-		return true
-	}
-	if strings.HasPrefix(ref, "refs/tags/") && len(ref) > len("refs/tags/") {
-		return true
-	}
-	return false
 }
 
 func isValidNonZeroGitHexOID(s string) bool {

@@ -398,11 +398,22 @@ func appendProposalToState(st *persistence.CollabState, threadID, author, author
 	return prop, nil
 }
 
+func cloneProposalsSlice(in []types.TechnicalProposal) []types.TechnicalProposal {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.TechnicalProposal, len(in))
+	for i, p := range in {
+		out[i] = types.CloneTechnicalProposal(p)
+	}
+	return out
+}
+
 func filterProposalsForThread(threadID string, all []types.TechnicalProposal) []types.TechnicalProposal {
 	var out []types.TechnicalProposal
 	for _, p := range all {
 		if threadID == "" || p.ThreadID == threadID {
-			out = append(out, p)
+			out = append(out, types.CloneTechnicalProposal(p))
 		}
 	}
 	return out
@@ -410,7 +421,7 @@ func filterProposalsForThread(threadID string, all []types.TechnicalProposal) []
 
 func filterEvidenceForThread(thread *types.DiscussionThread, proposals []types.TechnicalProposal, all []types.EvidenceReference) []types.EvidenceReference {
 	if thread == nil {
-		return slices.Clone(all)
+		return cloneEvidenceSlice(all)
 	}
 	refIDs := map[string]bool{}
 	for _, m := range thread.Messages {
@@ -432,12 +443,12 @@ func filterEvidenceForThread(thread *types.DiscussionThread, proposals []types.T
 	var out []types.EvidenceReference
 	for _, ev := range all {
 		if refIDs[ev.ID] {
-			out = append(out, ev)
+			out = append(out, types.CloneEvidenceReference(ev))
 			continue
 		}
 		for _, fid := range ev.FindingIDs {
 			if fids[fid] {
-				out = append(out, ev)
+				out = append(out, types.CloneEvidenceReference(ev))
 				break
 			}
 		}
@@ -483,15 +494,15 @@ func buildDiscussResponse(
 	if cs == nil {
 		return &transport.DiscussResponse{
 			Replayed: replayed,
-			Warnings: slices.Clone(warnings),
+			Warnings: types.CloneStringSlice(warnings),
 		}
 	}
 	resp := &transport.DiscussResponse{
 		AuditID:                  cs.AuditID,
 		CollaborationState:       cs.CollaborationState,
-		PendingDecisionThreadIDs: slices.Clone(cs.PendingDecisionThreadIDs),
+		PendingDecisionThreadIDs: types.CloneStringSlice(cs.PendingDecisionThreadIDs),
 		Replayed:                 replayed,
-		Warnings:                 slices.Clone(warnings),
+		Warnings:                 types.CloneStringSlice(warnings),
 	}
 
 	var compactMsgCounts []int
@@ -499,18 +510,12 @@ func buildDiscussResponse(
 
 	if threadID != "" {
 		if idx := findThreadIdxByID(cs.Threads, threadID); idx >= 0 {
-			th := cs.Threads[idx]
-			th.FindingIDs = slices.Clone(th.FindingIDs)
-			th.Participants = slices.Clone(th.Participants)
-			th.Messages = slices.Clone(th.Messages)
+			th := types.CloneDiscussionThread(cs.Threads[idx])
 			if th.Summary == nil {
 				sum := collab.BuildThreadSummary(th, cs.Proposals, cs.Evidence, now)
 				th.Summary = &sum
-			} else {
-				sumCopy := *th.Summary
-				th.Summary = &sumCopy
 			}
-			resp.Summary = th.Summary
+			resp.Summary = types.CloneThreadSummary(th.Summary)
 			props := filterProposalsForThread(th.ID, cs.Proposals)
 			evs := filterEvidenceForThread(&th, cs.Proposals, cs.Evidence)
 			resp.Proposals = props
@@ -524,16 +529,10 @@ func buildDiscussResponse(
 	} else {
 		threads := make([]types.DiscussionThread, len(cs.Threads))
 		for i, src := range cs.Threads {
-			th := src
-			th.FindingIDs = slices.Clone(src.FindingIDs)
-			th.Participants = slices.Clone(src.Participants)
-			th.Messages = slices.Clone(src.Messages)
+			th := types.CloneDiscussionThread(src)
 			if th.Summary == nil {
 				sum := collab.BuildThreadSummary(th, cs.Proposals, cs.Evidence, now)
 				th.Summary = &sum
-			} else {
-				sumCopy := *th.Summary
-				th.Summary = &sumCopy
 			}
 			if detailMode == "compact" {
 				compactMsgCounts = append(compactMsgCounts, len(th.Messages))
@@ -542,10 +541,10 @@ func buildDiscussResponse(
 			threads[i] = th
 		}
 		resp.Threads = threads
-		resp.Proposals = slices.Clone(cs.Proposals)
-		resp.Evidence = slices.Clone(cs.Evidence)
+		resp.Proposals = cloneProposalsSlice(cs.Proposals)
+		resp.Evidence = cloneEvidenceSlice(cs.Evidence)
 		if len(threads) == 1 && threads[0].Summary != nil {
-			resp.Summary = threads[0].Summary
+			resp.Summary = types.CloneThreadSummary(threads[0].Summary)
 		}
 	}
 

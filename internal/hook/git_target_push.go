@@ -514,6 +514,7 @@ func resolveExplicitPushRefspec(
 		return cerr
 	}
 	var remoteRef string
+	mappedForced := false
 	if !ps.hasColon {
 		if canonicalSrc == "" {
 			return fmt.Errorf("CrossVerify push gate: unqualified push refspec %q does not resolve to a symbolic local ref; specify explicit <src>:<dst>.", src)
@@ -522,12 +523,13 @@ func resolveExplicitPushRefspec(
 		if !ps.force && src != "HEAD" {
 			matched := false
 			if len(remotePushSpecs) > 0 {
-				mappedDst, ok, merr := resolveMappedRemotePushDest(remote, remotePushSpecs, canonicalSrc)
+				mappedDst, ok, forced, merr := resolveMappedRemotePushDest(remote, remotePushSpecs, canonicalSrc)
 				if merr != nil {
 					return merr
 				}
 				if ok {
 					remoteRef = mappedDst
+					mappedForced = forced
 					matched = true
 				}
 			}
@@ -552,7 +554,7 @@ func resolveExplicitPushRefspec(
 	if berr != nil {
 		return berr
 	}
-	sp.ForceFlag = ps.force
+	sp.ForceFlag = ps.force || mappedForced
 	addSpec(sp)
 	return nil
 }
@@ -598,15 +600,16 @@ func resolveExplicitPushUpstreamFallback(qctx configQueryContext, cfgOpts config
 	}
 }
 
-func resolveMappedRemotePushDest(remote string, pushSpecs []string, canonicalSrc string) (string, bool, error) {
+func resolveMappedRemotePushDest(remote string, pushSpecs []string, canonicalSrc string) (string, bool, bool, error) {
 	if len(pushSpecs) == 0 || canonicalSrc == "" {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	var matchedDest string
 	matchedCount := 0
+	matchedForced := false
 	for _, rawSpec := range pushSpecs {
 		if rawSpec == "" || strings.HasPrefix(rawSpec, "^") || strings.Count(rawSpec, ":") > 1 {
-			return "", false, fmt.Errorf("CrossVerify push gate: ambiguous or unsupported remote.%s.push refspec %q; failing closed.", remote, rawSpec)
+			return "", false, false, fmt.Errorf("CrossVerify push gate: ambiguous or unsupported remote.%s.push refspec %q; failing closed.", remote, rawSpec)
 		}
 		colon := strings.IndexByte(rawSpec, ':')
 		hasColon := colon >= 0
@@ -616,28 +619,29 @@ func resolveMappedRemotePushDest(remote string, pushSpecs []string, canonicalSrc
 			srcPat = rawSpec[:colon]
 			dstPat = rawSpec[colon+1:]
 		}
+		forced := strings.HasPrefix(srcPat, "+")
 		srcPat = strings.TrimPrefix(srcPat, "+")
 		if srcPat == "" {
 			if hasColon && dstPat == "" {
-				return "", false, fmt.Errorf("CrossVerify push gate: remote.%s.push contains matching refspec %q; failing closed.", remote, rawSpec)
+				return "", false, false, fmt.Errorf("CrossVerify push gate: remote.%s.push contains matching refspec %q; failing closed.", remote, rawSpec)
 			}
 			if hasColon && dstPat != "" {
 				continue
 			}
-			return "", false, fmt.Errorf("CrossVerify push gate: remote.%s.push contains invalid empty refspec %q; failing closed.", remote, rawSpec)
+			return "", false, false, fmt.Errorf("CrossVerify push gate: remote.%s.push contains invalid empty refspec %q; failing closed.", remote, rawSpec)
 		}
 		if hasColon && dstPat == "" {
-			return "", false, fmt.Errorf("CrossVerify push gate: remote.%s.push refspec %q with empty destination cannot be verified statically; failing closed.", remote, rawSpec)
+			return "", false, false, fmt.Errorf("CrossVerify push gate: remote.%s.push refspec %q with empty destination cannot be verified statically; failing closed.", remote, rawSpec)
 		}
 
 		var mapped string
 		var matches bool
 		if strings.ContainsAny(srcPat, "*?[") {
 			if strings.ContainsAny(srcPat, "?[") || strings.Count(srcPat, "*") != 1 {
-				return "", false, fmt.Errorf("CrossVerify push gate: unsupported wildcard refspec %q in remote.%s.push; failing closed.", rawSpec, remote)
+				return "", false, false, fmt.Errorf("CrossVerify push gate: unsupported wildcard refspec %q in remote.%s.push; failing closed.", rawSpec, remote)
 			}
 			if hasColon && (strings.ContainsAny(dstPat, "?[") || strings.Count(dstPat, "*") != 1) {
-				return "", false, fmt.Errorf("CrossVerify push gate: unsupported wildcard destination %q in remote.%s.push; failing closed.", dstPat, remote)
+				return "", false, false, fmt.Errorf("CrossVerify push gate: unsupported wildcard destination %q in remote.%s.push; failing closed.", dstPat, remote)
 			}
 			star := strings.IndexByte(srcPat, '*')
 			pref, suf := srcPat[:star], srcPat[star+1:]
@@ -648,7 +652,7 @@ func resolveMappedRemotePushDest(remote string, pushSpecs []string, canonicalSrc
 					mappedRaw := strings.Replace(dstPat, "*", captured, 1)
 					qdst, qerr := requireCanonicalPushDest(mappedRaw)
 					if qerr != nil {
-						return "", false, qerr
+						return "", false, false, qerr
 					}
 					mapped = qdst
 				}
@@ -658,7 +662,7 @@ func resolveMappedRemotePushDest(remote string, pushSpecs []string, canonicalSrc
 				matches = true
 				qdst, qerr := requireCanonicalPushDest(dstPat)
 				if qerr != nil {
-					return "", false, qerr
+					return "", false, false, qerr
 				}
 				mapped = qdst
 			}
@@ -668,15 +672,18 @@ func resolveMappedRemotePushDest(remote string, pushSpecs []string, canonicalSrc
 			if matchedCount == 0 {
 				matchedDest = mapped
 			} else if mapped != matchedDest {
-				return "", false, fmt.Errorf("CrossVerify push gate: conflicting remote.%s.push mappings for %q (%q vs %q); failing closed.", remote, canonicalSrc, matchedDest, mapped)
+				return "", false, false, fmt.Errorf("CrossVerify push gate: conflicting remote.%s.push mappings for %q (%q vs %q); failing closed.", remote, canonicalSrc, matchedDest, mapped)
+			}
+			if forced {
+				matchedForced = true
 			}
 			matchedCount++
 		}
 	}
 	if matchedCount == 0 {
-		return "", false, nil
+		return "", false, false, nil
 	}
-	return matchedDest, true, nil
+	return matchedDest, true, matchedForced, nil
 }
 
 func resolveExplicitPushTargets(

@@ -239,6 +239,21 @@ git_policy:
 			t.Fatalf("explicit path = %q, want %q", gotExplicit, explicitCfg)
 		}
 	})
+
+	t.Run("unknown_git_policy_key_fails_closed", func(t *testing.T) {
+		clearPolicyEnv(t)
+		typoCfg := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: protected
+  protected_branchs:
+    - main
+    - release/*
+`)
+		_, code, msg := ResolveEffectiveHookPolicy(typoCfg)
+		if code != DenialConfigInvalid || !strings.Contains(msg, "[CONFIG_INVALID]") {
+			t.Fatalf("unknown git_policy key expected DenialConfigInvalid with [CONFIG_INVALID], got code=%s msg=%q", code, msg)
+		}
+	})
 }
 
 func TestProtectedModeEndToEnd(t *testing.T) {
@@ -558,9 +573,9 @@ git_policy:
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 
-	// Delete-scoped override with mismatched ExpectedRemoteOID MUST be DENIED (PreToolUse + native pre-push).
-	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/main:%s origin --delete refs/heads/main", mainDelWrongOIDTok, featSHA)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "moved") {
-		t.Fatalf("delete override with wrong ExpectedRemoteOID MUST deny with stale/moved reason in PreToolUse, got %s", raw)
+	// Delete-scoped override with mismatched lease/ExpectedRemoteOID MUST be DENIED (PreToolUse lease mismatch + native pre-push moved).
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/main:%s origin --delete refs/heads/main", mainDelWrongOIDTok, mainSHA)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "conditional lease oid") {
+		t.Fatalf("delete override with mismatched conditional lease OID MUST deny in PreToolUse, got %s", raw)
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainDelWrongOIDTok)
 	errOut.Reset()
@@ -1021,9 +1036,15 @@ git_policy:
 		t.Fatalf("CreateHumanOverride good strict del: %v", err)
 	}
 
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/feat/strict-del:%s origin --delete refs/heads/feat/strict-del", wrongTok, mainSHA)); dec != "deny" {
-		t.Fatalf("strict mode wrong-OID delete override MUST deny, got %s", raw)
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --force-with-lease=refs/heads/feat/strict-del:%s origin --delete refs/heads/feat/strict-del", wrongTok, featSHA)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "conditional lease oid") {
+		t.Fatalf("strict mode wrong-OID delete override with mismatched lease MUST deny in PreToolUse, got %s", raw)
 	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", wrongTok)
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushDelFeat), &out, &errOut, opts); code != 1 || !strings.Contains(strings.ToLower(errOut.String()), "moved") {
+		t.Fatalf("strict mode wrong-OID delete override MUST deny with moved reason in pre-push, got exit %d (%q)", code, errOut.String())
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/feat/strict-del", goodTok)); dec != "deny" {
 		t.Fatalf("strict mode unconditional delete without --force-with-lease MUST deny in PreToolUse, got %s", raw)
 	}
@@ -1440,7 +1461,38 @@ git_policy:
 		t.Fatalf("F-002: remote tag must remain intact at %s after rejected leased delete, got %s", advancedSHA, got)
 	}
 
-	// 4. When remote matches the approved OID (mainSHA), the exact conditional lease succeeds in real Git for both branch and tag.
+	// 4. F-003: Stale local tracking cache MUST NOT block a valid exact conditional lease for the LIVE remote OID.
+	// bareRemote's refs/heads/release/untracked is at advancedSHA while local refs/remotes/origin/release/untracked is stale at mainSHA.
+	advancedBranchDelTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
+		Action:              "push",
+		WorkspacePath:       normRepo,
+		GitDir:              normGD,
+		Reason:              "delete live advanced protected release branch while local tracking ref is stale",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+			{RemoteRef: "refs/heads/release/untracked", IsDelete: true, ExpectedRemoteOID: advancedSHA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride advanced branch delete: %v", err)
+	}
+	if got := gitResolveRefOID(repo, sandbox.GitRunOptions{}, "refs/remotes/origin/release/untracked"); got != mainSHA {
+		t.Fatalf("F-003 setup: local tracking ref should still be stale at %s, got %s", mainSHA, got)
+	}
+	staleTrackingLeaseCmd := fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push --no-verify --force-with-lease=refs/heads/release/untracked:%s origin --delete refs/heads/release/untracked", advancedBranchDelTok, advancedSHA)
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, staleTrackingLeaseCmd); dec != "allow" {
+		t.Fatalf("F-003: valid exact conditional lease matching live advancedSHA MUST allow in PreToolUse despite stale local tracking ref, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "push", "--no-verify", "--force-with-lease=refs/heads/release/untracked:"+advancedSHA, "origin", "--delete", "refs/heads/release/untracked")
+	if outBytes, err := exec.Command("git", "-C", bareRemote, "rev-parse", "--verify", "refs/heads/release/untracked").CombinedOutput(); err == nil {
+		t.Fatalf("F-003: expected refs/heads/release/untracked (at advancedSHA) to be deleted on bareRemote, still exists: %s", string(outBytes))
+	}
+
+	// 5. When remote matches the approved OID (mainSHA), the exact conditional lease succeeds in real Git for both branch and tag.
 	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/heads/release/untracked", mainSHA)
 	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/v2.0", mainSHA)
 	runGitTestCmd(t, repo, nil, "push", "--no-verify", "--force-with-lease=refs/heads/release/untracked:"+mainSHA, "origin", "--delete", "refs/heads/release/untracked")
@@ -1450,5 +1502,134 @@ git_policy:
 	}
 	if outBytes, err := exec.Command("git", "-C", bareRemote, "rev-parse", "--verify", "refs/tags/v2.0").CombinedOutput(); err == nil {
 		t.Fatalf("expected refs/tags/v2.0 to be deleted on bareRemote, still exists: %s", string(outBytes))
+	}
+}
+
+func TestPolicyMappedForcedPushRefspec(t *testing.T) {
+	clearPolicyEnv(t)
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	bareRemote := t.TempDir()
+	runGitTestCmd(t, bareRemote, nil, "init", "--bare")
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareRemote)
+	runGitTestCmd(t, repo, nil, "push", "-u", "origin", "main")
+	mainSHA := runGitTestCmd(t, repo, nil, "rev-parse", "main")
+
+	// Create a diverged commit on bareRemote from an independent clone so repo has NO local tracking refs
+	// (and does not even have the diverged commit object locally).
+	collab := t.TempDir()
+	runGitTestCmd(t, collab, nil, "clone", bareRemote, ".")
+	runGitTestCmd(t, collab, nil, "config", "user.email", "collab@example.com")
+	runGitTestCmd(t, collab, nil, "config", "user.name", "Collab")
+	runGitTestCmd(t, collab, nil, "checkout", "-b", "remote-diverge", "origin/main")
+	if err := os.WriteFile(filepath.Join(collab, "diverge.go"), []byte("package app\nfunc Diverge() {}\n"), 0o600); err != nil {
+		t.Fatalf("write diverge.go: %v", err)
+	}
+	runGitTestCmd(t, collab, nil, "add", "diverge.go")
+	runGitTestCmd(t, collab, nil, "commit", "-m", "remote diverge")
+	divergeSHA := runGitTestCmd(t, collab, nil, "rev-parse", "HEAD")
+	runGitTestCmd(t, collab, nil, "push", "origin", divergeSHA+":refs/heads/feat/mapped")
+	runGitTestCmd(t, collab, nil, "push", "origin", divergeSHA+":refs/heads/wild/sub")
+
+	// Create local non-protected branches feat/mapped and wild/sub descending from main (diverged from bareRemote).
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat/mapped", "main")
+	if err := os.WriteFile(filepath.Join(repo, "mapped.go"), []byte("package app\nfunc Mapped() {}\n"), 0o600); err != nil {
+		t.Fatalf("write mapped.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "mapped.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "feat mapped commit")
+	mappedSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
+
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "wild/sub", "main")
+	if err := os.WriteFile(filepath.Join(repo, "wild.go"), []byte("package app\nfunc Wild() {}\n"), 0o600); err != nil {
+		t.Fatalf("write wild.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "wild.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "wild sub commit")
+	runGitTestCmd(t, repo, nil, "checkout", "feat/mapped")
+
+	// Confirm local tracking refs for feat/mapped and wild/sub are absent.
+	if gitResolveRefOID(repo, sandbox.GitRunOptions{}, "refs/remotes/origin/feat/mapped") != "" {
+		t.Fatalf("expected refs/remotes/origin/feat/mapped to be absent locally")
+	}
+	if gitResolveRefOID(repo, sandbox.GitRunOptions{}, "refs/remotes/origin/wild/sub") != "" {
+		t.Fatalf("expected refs/remotes/origin/wild/sub to be absent locally")
+	}
+
+	forceCfg := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: protected
+  protected_branches:
+    - main
+  gate_non_protected_force_push: true
+`)
+	opts := HookOptions{
+		SessionsDir:      t.TempDir(), // fresh sessionsDir without PASS
+		PolicyConfigPath: forceCfg,
+	}
+
+	// 1. Exact forced remote.origin.push mapping (+refs/heads/feat/mapped:refs/heads/feat/mapped) with absent local tracking ref:
+	// real Git treats source-only `git push origin feat/mapped` as forced, so PreToolUse MUST DENY without PASS.
+	runGitTestCmd(t, repo, nil, "config", "--replace-all", "remote.origin.push", "+refs/heads/feat/mapped:refs/heads/feat/mapped")
+	runGitTestCmd(t, repo, nil, "push", "--dry-run", "origin", "feat/mapped") // confirms real Git applies configured `+` force bit
+	for _, cmdLine := range []string{
+		`git push origin feat/mapped`,
+		`git push origin refs/heads/feat/mapped`,
+	} {
+		if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, cmdLine); dec != "deny" {
+			t.Fatalf("F-001: %q with forced remote.origin.push and absent tracking ref MUST deny, got %s", cmdLine, raw)
+		}
+	}
+
+	// 2. Stale local tracking ref pointing at ancestor mainSHA (so ancestry check alone sees fast-forward):
+	// configured `+` force bit MUST STILL cause PreToolUse to DENY without PASS!
+	runGitTestCmd(t, repo, nil, "update-ref", "refs/remotes/origin/feat/mapped", mainSHA)
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/mapped`); dec != "deny" {
+		t.Fatalf("F-001: source-only push with forced remote.origin.push and stale tracking ref MUST deny, got %s", raw)
+	}
+
+	// 3. Duplicate identical mappings where one sets `+` and one does not (both orders) MUST preserve force fail-closed.
+	runGitTestCmd(t, repo, nil, "config", "--replace-all", "remote.origin.push", "refs/heads/feat/mapped:refs/heads/feat/mapped")
+	runGitTestCmd(t, repo, nil, "config", "--add", "remote.origin.push", "+refs/heads/feat/mapped:refs/heads/feat/mapped")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/mapped`); dec != "deny" {
+		t.Fatalf("F-001: duplicate mappings (non-forced then forced) MUST preserve force and deny, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "config", "--replace-all", "remote.origin.push", "+refs/heads/feat/mapped:refs/heads/feat/mapped")
+	runGitTestCmd(t, repo, nil, "config", "--add", "remote.origin.push", "refs/heads/feat/mapped:refs/heads/feat/mapped")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/mapped`); dec != "deny" {
+		t.Fatalf("F-001: duplicate mappings (forced then non-forced) MUST preserve force and deny, got %s", raw)
+	}
+
+	// 4. Wildcard forced mapping (+refs/heads/wild/*:refs/heads/wild/*) with absent local tracking ref MUST DENY.
+	runGitTestCmd(t, repo, nil, "config", "--replace-all", "remote.origin.push", "+refs/heads/wild/*:refs/heads/wild/*")
+	runGitTestCmd(t, repo, nil, "push", "--dry-run", "origin", "wild/sub") // confirms real Git applies wildcard `+` force bit
+	for _, cmdLine := range []string{
+		`git push origin wild/sub`,
+		`git push origin refs/heads/wild/sub`,
+	} {
+		if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, cmdLine); dec != "deny" {
+			t.Fatalf("F-001: %q with wildcard forced remote.origin.push MUST deny, got %s", cmdLine, raw)
+		}
+	}
+
+	// Non-forced wildcard mapping allows fast-forward push.
+	runGitTestCmd(t, repo, nil, "config", "--replace-all", "remote.origin.push", "refs/heads/wild/*:refs/heads/wild/*")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin wild/sub`); dec != "allow" {
+		t.Fatalf("F-001: non-forced wildcard mapping expected allow, got %s", raw)
+	}
+
+	// 5. Non-forced exact mapping (refs/heads/feat/mapped:refs/heads/feat/mapped) ALLOWS fast-forward push.
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/heads/feat/mapped", mainSHA)
+	runGitTestCmd(t, repo, nil, "config", "--replace-all", "remote.origin.push", "refs/heads/feat/mapped:refs/heads/feat/mapped")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/mapped`); dec != "allow" {
+		t.Fatalf("F-001: non-forced remote.origin.push fast-forward push expected allow, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "push", "origin", "feat/mapped")
+	if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/heads/feat/mapped"); got != mappedSHA {
+		t.Fatalf("F-001: expected real fast-forward push to update bareRemote to %s, got %s", mappedSHA, got)
 	}
 }
