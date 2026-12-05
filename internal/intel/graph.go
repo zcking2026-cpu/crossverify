@@ -613,14 +613,15 @@ func SyncGraph(
 	}
 
 	liveDenyDigest := sb.DenyPolicyDigest()
+	denyPolicyChanged := workingExisting != nil && workingExisting.DenyPolicyDigest != liveDenyDigest
 	purgedCount := 0
-	if workingExisting != nil && workingExisting.DenyPolicyDigest != liveDenyDigest {
+	if denyPolicyChanged {
 		purgedCount += PurgeDeniedPaths(workingExisting, sb)
 	}
-	// If deny-policy tightening purged tainted nodes (which may include shared module/edge
-	// entries contributed to by surviving sibling files), force re-extraction of surviving files
-	// so their clean shared module/edge structure is rebuilt without taint.
-	forceReextract := opts.ForceFull || purgedCount > 0
+	// If the sandbox deny policy changed (either tightened or relaxed), force re-extraction of
+	// surviving files so tightening rebuilds clean shared module/edge structure without taint and
+	// relaxing restores previously filtered import/dependency edges to match a fresh sync.
+	forceReextract := opts.ForceFull || denyPolicyChanged
 
 	generation := int64(1)
 	if existing != nil && existing.Generation > 0 {
@@ -1202,6 +1203,12 @@ func edgeOriginDir(e types.KnowledgeEdge) string {
 			return mod
 		}
 	}
+	if strings.HasPrefix(e.FromID, "file:") {
+		p := normalizeSlashPath(strings.TrimPrefix(e.FromID, "file:"))
+		if p != "" && p != "." {
+			return moduleDirForPath(p)
+		}
+	}
 	for _, sp := range e.SourcePaths {
 		if norm := normalizeSlashPath(sp); norm != "" && norm != "." {
 			return moduleDirForPath(norm)
@@ -1245,6 +1252,83 @@ func resolvePythonRelativeImport(fromDir, spec string) (string, bool) {
 	return joined, true
 }
 
+var (
+	jsTSRelativeCandidateSuffixes = []string{
+		".ts",
+		".tsx",
+		".mts",
+		".cts",
+		".js",
+		".jsx",
+		".mjs",
+		".cjs",
+		".d.ts",
+		"/index.ts",
+		"/index.tsx",
+		"/index.mts",
+		"/index.cts",
+		"/index.js",
+		"/index.jsx",
+		"/index.mjs",
+		"/index.cjs",
+		"/index.d.ts",
+	}
+
+	pyRelativeCandidateSuffixes = []string{
+		".py",
+		".pyi",
+		"/__init__.py",
+		"/__init__.pyi",
+	}
+)
+
+func isSensitiveJSTSRelativeTarget(sb *sandbox.Sandbox, norm string) bool {
+	if isSensitiveMetadataPathValue(sb, norm) || isSensitiveModule(sb, norm) {
+		return true
+	}
+	for _, suffix := range jsTSRelativeCandidateSuffixes {
+		if isSensitiveMetadataPathValue(sb, norm+suffix) {
+			return true
+		}
+	}
+	ext := strings.ToLower(path.Ext(norm))
+	switch ext {
+	case ".js", ".jsx", ".mjs", ".cjs":
+		stem := norm[:len(norm)-len(ext)]
+		if stem != "" && stem != "." && !strings.HasSuffix(stem, "/") {
+			var tsExts []string
+			switch ext {
+			case ".js":
+				tsExts = []string{".ts", ".tsx", ".mts", ".cts", ".d.ts"}
+			case ".jsx":
+				tsExts = []string{".tsx", ".ts", ".d.ts"}
+			case ".mjs":
+				tsExts = []string{".mts", ".ts", ".tsx", ".cts", ".d.mts", ".d.ts"}
+			case ".cjs":
+				tsExts = []string{".cts", ".ts", ".tsx", ".mts", ".d.cts", ".d.ts"}
+			}
+			for _, tsExt := range tsExts {
+				if isSensitiveMetadataPathValue(sb, stem+tsExt) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isSensitivePythonRelativeTarget(sb *sandbox.Sandbox, resolved string) bool {
+	if isSensitiveMetadataPathValue(sb, resolved) || isSensitiveModule(sb, resolved) {
+		return true
+	}
+	for _, suffix := range pyRelativeCandidateSuffixes {
+		if isSensitiveMetadataPathValue(sb, resolved+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isSensitiveRelativeSpec(sb *sandbox.Sandbox, fromDir, spec string) bool {
 	specSlash := strings.TrimSpace(strings.ReplaceAll(spec, "\\", "/"))
 	if specSlash == "" {
@@ -1261,11 +1345,17 @@ func isSensitiveRelativeSpec(sb *sandbox.Sandbox, fromDir, spec string) bool {
 		if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
 			return false
 		}
-		return isSensitiveMetadataPathValue(sb, norm) || isSensitiveModule(sb, norm)
+		if isSensitiveJSTSRelativeTarget(sb, norm) {
+			return true
+		}
+		if specSlash == "." || specSlash == ".." {
+			return isSensitivePythonRelativeTarget(sb, norm)
+		}
+		return false
 	}
 	if strings.HasPrefix(specSlash, ".") {
 		if resolved, ok := resolvePythonRelativeImport(fromDir, specSlash); ok {
-			return isSensitiveMetadataPathValue(sb, resolved) || isSensitiveModule(sb, resolved)
+			return isSensitivePythonRelativeTarget(sb, resolved)
 		}
 	}
 	return false

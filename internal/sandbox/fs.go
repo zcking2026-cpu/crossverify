@@ -159,13 +159,26 @@ func (s *Sandbox) EffectiveDenyGlobs() []string {
 	return out
 }
 
-// DenyPolicyDigest returns a deterministic SHA-256 hex digest over the canonical JSON encoding
-// of EffectiveDenyGlobs, invariant to input order, casing, whitespace, and duplicate patterns.
+const denyPolicyMatcherVersion = "v2"
+
+// DenyPolicyDigest returns a deterministic SHA-256 hex digest over the matcher semantics version
+// and the canonical JSON encoding of EffectiveDenyGlobs, invariant to input order, casing,
+// whitespace, and duplicate patterns.
 func (s *Sandbox) DenyPolicyDigest() string {
 	globs := s.EffectiveDenyGlobs()
-	b, err := json.Marshal(globs)
+	payload := struct {
+		MatcherVersion string   `json:"matcher_version"`
+		Globs          []string `json:"globs"`
+	}{
+		MatcherVersion: denyPolicyMatcherVersion,
+		Globs:          globs,
+	}
+	b, err := json.Marshal(payload)
 	if err != nil {
 		var sb strings.Builder
+		sb.WriteString("matcher_version:")
+		sb.WriteString(denyPolicyMatcherVersion)
+		sb.WriteByte('\n')
 		for _, g := range globs {
 			sb.WriteString(strconv.Itoa(len(g)))
 			sb.WriteByte(':')

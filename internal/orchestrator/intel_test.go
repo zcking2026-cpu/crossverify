@@ -2643,6 +2643,401 @@ func TestDenyPolicy3RoundCrossFileQuoteAllowedLocationScrubbedOnWire(t *testing.
 	}
 }
 
+func TestDenyPolicyMatcherUpgradeLegacyDigestForcesColdStartAndScrub(t *testing.T) {
+	ws := t.TempDir()
+	const legacySecret = "LEGACY_NESTED_RATE_SECRET_777"
+
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f007legacyupgrade\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"**/config/internal-rates.yaml\"\n"), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "services", "billing", "config"), 0o700); err != nil {
+		t.Fatalf("mkdir services/billing/config: %v", err)
+	}
+	handlerSrc := strings.Join([]string{
+		"package billing",
+		"",
+		"func ComputeFee() int {",
+		"\treturn 42",
+		"}",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "services", "billing", "handler.go"), []byte(handlerSrc), 0o600); err != nil {
+		t.Fatalf("write services/billing/handler.go: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(ws, "services", "billing", "config", "internal-rates.yaml"),
+		[]byte("rate_secret: \""+legacySecret+"\"\n"),
+		0o600,
+	); err != nil {
+		t.Fatalf("write services/billing/config/internal-rates.yaml: %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		phase       atomic.Int32
+		roundBodies = map[int32][]string{}
+	)
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodyStr := string(raw)
+		curPhase := phase.Load()
+		mu.Lock()
+		roundBodies[curPhase] = append(roundBodies[curPhase], bodyStr)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		hasToolResult := strings.Contains(bodyStr, `"role":"tool"`)
+
+		switch curPhase {
+		case 1:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r1_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"services/billing/handler.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			// Simulate a pre-v2 Round 1 response that read the nested rate config and quoted
+			// legacySecret in both the saved transcript and open findings (one anchored to the
+			// allowed handler.go, one anchored directly to the nested internal-rates.yaml).
+			r1 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Billing handler violates rate cap " + legacySecret,
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "services/billing/handler.go:3"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "SOLID",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+					Findings:              []types.Finding{},
+				},
+				Stage3SecurityInvariants: types.Stage3Result{
+					Findings: []types.Finding{
+						{
+							ID:                     "F-001",
+							Stage:                  3,
+							Severity:               types.SeverityHigh,
+							Status:                 types.StatusOpen,
+							Location:               "services/billing/handler.go:3",
+							Summary:                "ComputeFee ignores " + legacySecret,
+							Evidence:               "Quoted secret cap: " + legacySecret,
+							CounterexampleOrImpact: "Bypass of " + legacySecret,
+							WhyTestsMissedIt:       "No test validates " + legacySecret,
+							MinimalFix:             "Enforce " + legacySecret + " in ComputeFee",
+						},
+						{
+							ID:                     "F-002",
+							Stage:                  3,
+							Severity:               types.SeverityHigh,
+							Status:                 types.StatusOpen,
+							Location:               "services/billing/config/internal-rates.yaml:1",
+							Summary:                "Rate config exposes " + legacySecret,
+							Evidence:               "services/billing/config/internal-rates.yaml:1 contains " + legacySecret,
+							CounterexampleOrImpact: "Leaks " + legacySecret + " from internal-rates.yaml",
+							WhyTestsMissedIt:       "No test scans services/billing/config/internal-rates.yaml",
+							MinimalFix:             "Protect " + legacySecret + " in internal-rates.yaml",
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(r1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 60, "total_tokens": 160},
+			})
+			return
+
+		default:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r2_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"services/billing/handler.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			r2 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Fresh Round 2 cold-start audit under matcher v2",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "services/billing/handler.go:3"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "SOLID",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+					Findings: []types.Finding{
+						{
+							ID:                     "F-003",
+							Stage:                  2,
+							Severity:               types.SeverityMedium,
+							Status:                 types.StatusOpen,
+							Location:               "services/billing/handler.go:3",
+							Summary:                "Fresh v2 finding in services/billing/handler.go",
+							Evidence:               "services/billing/handler.go:3 returns hardcoded constant",
+							CounterexampleOrImpact: "Fee cannot vary by request",
+							WhyTestsMissedIt:       "No test checks dynamic fee",
+							MinimalFix:             "Inject rate provider into ComputeFee",
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(r2)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"legacyprov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 10,
+		},
+	}
+	cfg.Models = []types.ModelConfig{{
+		Alias:     "legacy-model",
+		Family:    "openai",
+		Engine:    "multi-provider",
+		Provider:  "legacyprov",
+		Model:     "gpt-legacy",
+		APIFormat: config.APIFormatOpenAIChat,
+	}}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// Round 1 graph-enabled StartAudit produces a valid completed session and bound PriorTranscript.
+	r1Resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Audit billing handler with graph",
+		AuditType:         types.AuditDesignOrPlan,
+		ArtifactText:      "Review services/billing/handler.go",
+		FocusPaths:        []string{"services/billing/handler.go", "services/billing/config/internal-rates.yaml"},
+		CallerFamily:      "anthropic",
+		Models:            []string{"legacy-model"},
+		UseKnowledgeGraph: boolPtr(true),
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("Round 1 StartAudit: %v", err)
+	}
+	if r1Resp.Status != types.JobCompleted || r1Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 status=%s verdict=%s err=%s", r1Resp.Status, r1Resp.Verdict, r1Resp.Error)
+	}
+
+	// Build strict workspace sandbox under the unchanged .crossverify.yaml and verify v2 matcher semantics.
+	sb, _, _, _, err := buildStrictWorkspaceSandbox(ws, types.AuditDesignOrPlan, cfg)
+	if err != nil {
+		t.Fatalf("buildStrictWorkspaceSandbox: %v", err)
+	}
+	if !sb.IsSensitivePath("services/billing/config/internal-rates.yaml") {
+		t.Fatalf("expected v2 matcher to deny nested services/billing/config/internal-rates.yaml")
+	}
+	if sb.IsSensitivePath("services/billing/handler.go") {
+		t.Fatalf("expected services/billing/handler.go to remain allowed")
+	}
+
+	// Compute the legacy (pre-v2) deny digest over EffectiveDenyGlobs without matcher_version.
+	legacyRaw, err := json.Marshal(sb.EffectiveDenyGlobs())
+	if err != nil {
+		t.Fatalf("marshal EffectiveDenyGlobs: %v", err)
+	}
+	legacyDigest := types.SHA256Hex(legacyRaw)
+	v2Digest := sb.DenyPolicyDigest()
+	if legacyDigest == "" || v2Digest == "" || legacyDigest == v2Digest {
+		t.Fatalf("expected legacy pre-v2 digest != v2 DenyPolicyDigest (legacy=%q v2=%q)", legacyDigest, v2Digest)
+	}
+
+	// Rewrite persisted Round 1 session on disk to simulate a session persisted BEFORE matcher v2.
+	if _, err := store.Update(r1Resp.AuditID, func(s *persistence.Session) error {
+		st := s.Reviewers["legacy-model"]
+		if st == nil {
+			return fmt.Errorf("missing reviewer state for legacy-model")
+		}
+		if len(st.Transcript) == 0 || !strings.Contains(string(st.Transcript), legacySecret) || !strings.Contains(string(st.Transcript), "internal-rates.yaml") {
+			return fmt.Errorf("expected saved PriorTranscript to contain %q and internal-rates.yaml before upgrade simulation", legacySecret)
+		}
+		if st.LatestResult == nil || len(st.LatestResult.Findings) < 2 {
+			return fmt.Errorf("expected Round 1 open findings persisted on disk, got %+v", st.LatestResult)
+		}
+		s.GraphContextDenyPolicyDigest = legacyDigest
+		st.EvaluatedDenyPolicyDigest = legacyDigest
+		s.DenyPolicyChanged = false
+		if s.FindingDenyDigests == nil {
+			s.FindingDenyDigests = map[string]string{}
+		}
+		for k := range s.FindingDenyDigests {
+			s.FindingDenyDigests[k] = legacyDigest
+		}
+		s.FindingDenyDigests[activeFindingDenyKey("legacy-model", types.Finding{ID: "F-001"})] = legacyDigest
+		s.FindingDenyDigests[activeFindingDenyKey("legacy-model", types.Finding{ID: "F-002"})] = legacyDigest
+		return nil
+	}); err != nil {
+		t.Fatalf("overwrite session with legacy pre-v2 digest: %v", err)
+	}
+
+	// Confirm the simulated pre-v2 digests are persisted on disk before Reverify.
+	preUpgradeSess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load pre-upgrade session: %v", err)
+	}
+	if preUpgradeSess.GraphContextDenyPolicyDigest != legacyDigest ||
+		preUpgradeSess.Reviewers["legacy-model"].EvaluatedDenyPolicyDigest != legacyDigest ||
+		preUpgradeSess.FindingDenyDigests[activeFindingDenyKey("legacy-model", types.Finding{ID: "F-001"})] != legacyDigest ||
+		preUpgradeSess.FindingDenyDigests[activeFindingDenyKey("legacy-model", types.Finding{ID: "F-002"})] != legacyDigest {
+		t.Fatalf("pre-upgrade session digests not persisted as legacyDigest %q: sess=%+v", legacyDigest, preUpgradeSess)
+	}
+
+	// Invoke Reverify under the current upgraded v2 matcher with the EXACT SAME .crossverify.yaml and ColdStart: false.
+	phase.Store(2)
+	r2Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Re-evaluate services/billing/handler.go after matcher upgrade",
+		ColdStart:      false,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Round 2 Reverify: %v", err)
+	}
+	if r2Resp.Status != types.JobCompleted || r2Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 2 status=%s verdict=%s err=%s", r2Resp.Status, r2Resp.Verdict, r2Resp.Error)
+	}
+
+	foundColdStartWarning := false
+	for _, w := range r2Resp.Warnings {
+		if strings.Contains(w, "forced cold_start") {
+			foundColdStartWarning = true
+			break
+		}
+	}
+	if !foundColdStartWarning {
+		t.Fatalf("expected deny-policy mismatch warning forcing cold_start, got warnings=%v", r2Resp.Warnings)
+	}
+
+	mu.Lock()
+	r2Bodies := append([]string(nil), roundBodies[2]...)
+	mu.Unlock()
+	if len(r2Bodies) == 0 {
+		t.Fatalf("expected non-empty Round 2 HTTP wire payloads")
+	}
+
+	// 1. Legacy digest mismatch MUST trigger cold_start (saved legacy assistant transcript is NOT sent on the wire).
+	var r2Turn1Payload struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(r2Bodies[0]), &r2Turn1Payload); err != nil {
+		t.Fatalf("unmarshal Round 2 Turn 1 wire payload: %v", err)
+	}
+	for _, m := range r2Turn1Payload.Messages {
+		if m.Role == "assistant" {
+			t.Fatalf("Round 2 Turn 1 wire payload replayed legacy assistant transcript instead of forcing cold_start:\n%s", r2Bodies[0])
+		}
+	}
+
+	// 2. legacySecret and internal-rates.yaml MUST appear in ZERO outbound HTTP wire bytes.
+	for idx, wire := range r2Bodies {
+		for _, forbidden := range []string{legacySecret, "internal-rates.yaml", "services/billing/config"} {
+			if strings.Contains(wire, forbidden) {
+				t.Fatalf("Round 2 turn %d outbound HTTP wire payload leaked forbidden string %q:\n%s", idx+1, forbidden, wire)
+			}
+		}
+	}
+
+	// Verify Round 1 findings carried over on Round 2 wire have all free-text scrubbed (and denied location redacted).
+	r2Open := extractPriorOpenFindingsFromWire(t, r2Bodies[0])
+	var wireF001, wireF002 *types.Finding
+	for i := range r2Open {
+		switch r2Open[i].ID {
+		case "F-001":
+			wireF001 = &r2Open[i]
+		case "F-002":
+			wireF002 = &r2Open[i]
+		}
+	}
+	if wireF001 == nil || wireF002 == nil {
+		t.Fatalf("expected both F-001 and F-002 in Round 2 prior_open_findings, got %+v", r2Open)
+	}
+	assertRedactedFreeText := func(f types.Finding, wantLoc string) {
+		t.Helper()
+		if f.Location != wantLoc {
+			t.Fatalf("%s: expected Location=%q, got %q", f.ID, wantLoc, f.Location)
+		}
+		if f.Summary != redactedDenyPolicyNotice ||
+			f.Evidence != redactedDenyPolicyNotice ||
+			f.CounterexampleOrImpact != redactedDenyPolicyNotice ||
+			f.WhyTestsMissedIt != redactedDenyPolicyNotice ||
+			f.MinimalFix != redactedDenyPolicyNotice {
+			t.Fatalf("%s: expected all 5 free-text fields redacted to %q, got %+v", f.ID, redactedDenyPolicyNotice, f)
+		}
+	}
+	assertRedactedFreeText(*wireF001, "services/billing/handler.go:3")
+	assertRedactedFreeText(*wireF002, redactedLocationDenyPolicy)
+
+	// 3. Persisted session digests MUST advance to the new v2 sb.DenyPolicyDigest().
+	r2Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 2 session: %v", err)
+	}
+	if r2Sess.GraphContextDenyPolicyDigest != v2Digest {
+		t.Fatalf("expected GraphContextDenyPolicyDigest to advance to v2 digest %q, got %q", v2Digest, r2Sess.GraphContextDenyPolicyDigest)
+	}
+	if r2Sess.Reviewers["legacy-model"].EvaluatedDenyPolicyDigest != v2Digest {
+		t.Fatalf("expected Reviewers[legacy-model].EvaluatedDenyPolicyDigest to advance to v2 digest %q, got %q", v2Digest, r2Sess.Reviewers["legacy-model"].EvaluatedDenyPolicyDigest)
+	}
+	if !r2Sess.DenyPolicyChanged {
+		t.Fatalf("expected DenyPolicyChanged=true after legacy pre-v2 digest upgrade")
+	}
+	if got := r2Sess.FindingDenyDigests[activeFindingDenyKey("legacy-model", types.Finding{ID: "F-001"})]; got != legacyDigest {
+		t.Fatalf("expected Gate-restored F-001 to retain legacyDigest %q, got %q", legacyDigest, got)
+	}
+	if got := r2Sess.FindingDenyDigests[activeFindingDenyKey("legacy-model", types.Finding{ID: "F-002"})]; got != legacyDigest {
+		t.Fatalf("expected Gate-restored F-002 to retain legacyDigest %q, got %q", legacyDigest, got)
+	}
+	if got := r2Sess.FindingDenyDigests[activeFindingDenyKey("legacy-model", types.Finding{ID: "F-003"})]; got != v2Digest {
+		t.Fatalf("expected freshly authored F-003 to record v2Digest %q, got %q", v2Digest, got)
+	}
+}
+
 func TestScrubOutboundFindingsForGraphPolicyEdgeCases(t *testing.T) {
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "internal"), 0o700); err != nil {

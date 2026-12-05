@@ -2093,3 +2093,290 @@ def run():
 		}
 	}
 }
+
+func TestExtensionlessRelativeImportExactFileDenyF010(t *testing.T) {
+	// Use non-default-denied stems ("vault_cfg", "vault_dir") so exact file deny rules
+	// (NOT sandbox defaultDenyPatterns like "*secret*") are strictly exercised.
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"src/app.ts": `import { s } from "./vault_cfg";
+import { p } from "./public";
+
+export function runApp() {
+	return [s, p];
+}
+`,
+		"src/vault_cfg.ts": "export const s = 1;\n",
+		"src/public.ts":    "export const p = 2;\n",
+		"pyapp/main.py": `from .vault_cfg import s
+from .public import p
+
+def run_py():
+    return (s, p)
+`,
+		"pyapp/vault_cfg.py": "s = 1\n",
+		"pyapp/public.py":    "p = 2\n",
+	})
+
+	sbDenied := newTestSandbox(t, ws, []string{"src/vault_cfg.ts", "pyapp/vault_cfg.py"})
+	// Preconditions: exact file rules deny the concrete files, NOT the extensionless stems directly.
+	if sbDenied.IsSensitivePath("src/vault_cfg") || !sbDenied.IsSensitivePath("src/vault_cfg.ts") {
+		t.Fatalf("unexpected sandbox exact-file matching for src/vault_cfg")
+	}
+	if sbDenied.IsSensitivePath("pyapp/vault_cfg") || !sbDenied.IsSensitivePath("pyapp/vault_cfg.py") {
+		t.Fatalf("unexpected sandbox exact-file matching for pyapp/vault_cfg")
+	}
+
+	g, err := SyncGraph(context.Background(), sbDenied, nil, SyncOptions{
+		WorkspaceHash: "ws_f010_exact",
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbDenied) failed: %v", err)
+	}
+	if !g.Complete || !g.AuthoritativeEnumeration || g.HintOnly {
+		t.Fatalf("expected Complete=true, AuthoritativeEnumeration=true, HintOnly=false; got %+v", SummarizeGraph(g))
+	}
+
+	rawJSON, err := json.Marshal(g)
+	if err != nil {
+		t.Fatalf("marshal graph: %v", err)
+	}
+	if strings.Contains(strings.ToLower(string(rawJSON)), "vault_cfg") {
+		t.Fatalf("exact-file denied target \"vault_cfg\" leaked into SyncGraph JSON: %s", string(rawJSON))
+	}
+	for id, n := range g.Nodes {
+		if strings.Contains(strings.ToLower(id), "vault_cfg") ||
+			strings.Contains(strings.ToLower(n.Name), "vault_cfg") ||
+			strings.Contains(strings.ToLower(n.Path), "vault_cfg") ||
+			strings.Contains(strings.ToLower(n.Module), "vault_cfg") {
+			t.Fatalf("denied \"vault_cfg\" leaked into node %q: %+v", id, n)
+		}
+	}
+
+	hasTSPublic := false
+	hasPyPublic := false
+	for _, e := range g.Edges {
+		if strings.Contains(strings.ToLower(e.ID), "vault_cfg") ||
+			strings.Contains(strings.ToLower(e.FromID), "vault_cfg") ||
+			strings.Contains(strings.ToLower(e.ToID), "vault_cfg") ||
+			strings.Contains(strings.ToLower(e.Metadata["import_path"]), "vault_cfg") {
+			t.Fatalf("denied \"vault_cfg\" leaked into edge: %+v", e)
+		}
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			continue
+		}
+		if e.Kind == types.EdgeImports && e.FromID == "module:src" && e.ToID == "module:src/public" && e.Metadata["import_path"] == "./public" {
+			hasTSPublic = true
+		}
+		if e.Kind == types.EdgeImports && e.FromID == "module:pyapp" && e.ToID == "module:pyapp" && e.Metadata["import_path"] == ".public" {
+			hasPyPublic = true
+		}
+	}
+	if !hasTSPublic || !hasPyPublic {
+		t.Fatalf("expected allowed sibling imports to survive (tsPublic=%v pyPublic=%v), edges=%+v", hasTSPublic, hasPyPublic, g.Edges)
+	}
+
+	// Verify PurgeDeniedPaths on an open graph created before exact-file denial strips extensionless relative edges too.
+	sbOpen := newTestSandbox(t, ws, nil)
+	gOpen, err := SyncGraph(context.Background(), sbOpen, nil, SyncOptions{
+		WorkspaceHash: "ws_f010_exact",
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbOpen) failed: %v", err)
+	}
+	openJSON, _ := json.Marshal(gOpen)
+	if !strings.Contains(string(openJSON), "vault_cfg") {
+		t.Fatalf("precondition failed: open graph should contain vault_cfg before exact-file denial")
+	}
+	gPurged := types.CloneProjectKnowledgeGraph(*gOpen)
+	if purged := PurgeDeniedPaths(&gPurged, sbDenied); purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths to remove exact-file denied nodes/edges")
+	}
+	purgedJSON, err := json.Marshal(gPurged)
+	if err != nil {
+		t.Fatalf("marshal purged graph: %v", err)
+	}
+	if strings.Contains(strings.ToLower(string(purgedJSON)), "vault_cfg") {
+		t.Fatalf("denied \"vault_cfg\" survived PurgeDeniedPaths: %s", string(purgedJSON))
+	}
+
+	// Verify TypeScript ESM (.js/.mjs/.cjs -> .ts/.mts/.cts), directory index, and Python .pyi/__init__.py candidates.
+	sbExtra := newTestSandbox(t, ws, []string{
+		"src/vault_cfg.ts",
+		"src/esm_mod.mts",
+		"src/cjs_mod.cts",
+		"src/vault_dir/index.ts",
+		"src/types_only.d.ts",
+		"pyapp/vault_cfg.py",
+		"pyapp/stubbed.pyi",
+		"pyapp/vault_dir/__init__.py",
+	})
+	for _, stem := range []string{"src/vault_cfg", "src/esm_mod", "src/cjs_mod", "src/vault_dir", "src/types_only", "pyapp/vault_cfg", "pyapp/stubbed", "pyapp/vault_dir"} {
+		if sbExtra.IsSensitivePath(stem) {
+			t.Fatalf("precondition failed: stem %q should not directly match exact file deny rules", stem)
+		}
+	}
+	sensitiveCases := []struct {
+		fromDir string
+		spec    string
+		want    bool
+	}{
+		{"src", "./vault_cfg", true},
+		{"src", "./vault_cfg.js", true},
+		{"src", "./esm_mod.mjs", true},
+		{"src", "./cjs_mod.cjs", true},
+		{"src", "./vault_dir", true},
+		{"src", "./types_only", true},
+		{"src", "./public", false},
+		{"src", "./public.js", false},
+		{"pyapp", ".vault_cfg", true},
+		{"pyapp", ".stubbed", true},
+		{"pyapp", ".vault_dir", true},
+		{"pyapp", ".public", false},
+	}
+	for _, tc := range sensitiveCases {
+		if got := isSensitiveRelativeSpec(sbExtra, tc.fromDir, tc.spec); got != tc.want {
+			t.Errorf("isSensitiveRelativeSpec(fromDir=%q, spec=%q) = %v, want %v", tc.fromDir, tc.spec, got, tc.want)
+		}
+	}
+
+	// End-to-end SyncGraph check for TypeScript ESM ./vault_cfg.js -> src/vault_cfg.ts and ./vault_dir -> src/vault_dir/index.ts.
+	writeTestFiles(t, ws, map[string]string{
+		"src/esm.ts": `import { s } from "./vault_cfg.js";
+import { v } from "./vault_dir";
+import { p } from "./public.js";
+export function runESM() { return [s, v, p]; }
+`,
+		"src/vault_dir/index.ts": "export const v = 3;\n",
+	})
+	gExtra, err := SyncGraph(context.Background(), sbExtra, nil, SyncOptions{
+		WorkspaceHash: "ws_f010_extra",
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbExtra) failed: %v", err)
+	}
+	extraJSON, err := json.Marshal(gExtra)
+	if err != nil {
+		t.Fatalf("marshal gExtra: %v", err)
+	}
+	for _, forbidden := range []string{"vault_cfg", "vault_dir"} {
+		if strings.Contains(strings.ToLower(string(extraJSON)), forbidden) {
+			t.Fatalf("exact-file denied target %q leaked into gExtra JSON: %s", forbidden, string(extraJSON))
+		}
+	}
+	hasPublicESM := false
+	for _, e := range gExtra.Edges {
+		if !e.Tombstoned && e.Kind == types.EdgeImports && e.FromID == "module:src" && e.ToID == "module:src" && e.Metadata["import_path"] == "./public.js" {
+			hasPublicESM = true
+		}
+	}
+	if !hasPublicESM {
+		t.Fatalf("expected allowed ./public.js edge to survive in gExtra, edges=%+v", gExtra.Edges)
+	}
+}
+
+func TestRelaxingDenyPolicyRestoresEdgesMatchingFreshSyncF011(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/demo\n\ngo 1.24\n",
+		"app/main.go": `package main
+
+import "example.com/demo/private/vault"
+
+func main() {
+	vault.Secret()
+}
+`,
+		"private/vault/vault.go": `package vault
+
+func Secret() {}
+`,
+	})
+
+	// 1. Sync under strict deny glob private/** -> private/vault must be completely absent.
+	sbDenied := newTestSandbox(t, ws, []string{"private/**"})
+	gDenied, err := SyncGraph(context.Background(), sbDenied, nil, SyncOptions{
+		WorkspaceHash: "ws_f011",
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbDenied) failed: %v", err)
+	}
+	if !gDenied.Complete || !gDenied.AuthoritativeEnumeration || gDenied.HintOnly {
+		t.Fatalf("expected complete denied sync, got %+v", SummarizeGraph(gDenied))
+	}
+	deniedJSON, err := json.Marshal(gDenied)
+	if err != nil {
+		t.Fatalf("marshal gDenied: %v", err)
+	}
+	if strings.Contains(string(deniedJSON), "private/vault") {
+		t.Fatalf("private/vault leaked into gDenied JSON: %s", string(deniedJSON))
+	}
+	if fs, ok := gDenied.Files["app/main.go"]; !ok || !fs.ContentDigestVerified || fs.Stale {
+		t.Fatalf("precondition failed: expected app/main.go verified & non-stale in gDenied, got ok=%v fs=%+v", ok, fs)
+	}
+
+	// 2. Relax sandbox deny globs (remove private/**) and run incremental SyncGraph WITHOUT ForceFull.
+	sbRelaxed := newTestSandbox(t, ws, nil)
+	gRelaxed, err := SyncGraph(context.Background(), sbRelaxed, gDenied, SyncOptions{
+		WorkspaceHash: "ws_f011",
+		VerifyContent: true,
+		ForceFull:     false,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbRelaxed, incremental) failed: %v", err)
+	}
+	if !gRelaxed.Complete || !gRelaxed.AuthoritativeEnumeration || gRelaxed.HintOnly {
+		t.Fatalf("expected Complete=true, AuthoritativeEnumeration=true, HintOnly=false on relaxed incremental sync; got %+v", SummarizeGraph(gRelaxed))
+	}
+	if gRelaxed.DenyPolicyDigest != sbRelaxed.DenyPolicyDigest() {
+		t.Fatalf("gRelaxed.DenyPolicyDigest = %q, want %q", gRelaxed.DenyPolicyDigest, sbRelaxed.DenyPolicyDigest())
+	}
+
+	// 3. Run a fresh SyncGraph from scratch under the same relaxed sandbox.
+	gFresh, err := SyncGraph(context.Background(), sbRelaxed, nil, SyncOptions{
+		WorkspaceHash: "ws_f011",
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbRelaxed, fresh) failed: %v", err)
+	}
+	if !gFresh.Complete {
+		t.Fatalf("expected fresh sync Complete=true, got %+v", SummarizeGraph(gFresh))
+	}
+
+	// 4. Incremental relaxed graph must restore the EdgeImports edge from app/main.go (module:app -> module:private/vault)
+	//    and match the fresh sync's nodes, edges, and snapshot digest.
+	restoredImportEdge := false
+	for _, e := range gRelaxed.Edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			continue
+		}
+		if e.Kind == types.EdgeImports &&
+			e.FromID == "module:app" &&
+			e.ToID == "module:private/vault" &&
+			e.Metadata["import_path"] == "example.com/demo/private/vault" {
+			for _, sp := range e.SourcePaths {
+				if sp == "app/main.go" {
+					restoredImportEdge = true
+					break
+				}
+			}
+		}
+	}
+	if !restoredImportEdge {
+		t.Fatalf("incremental relaxed sync failed to restore EdgeImports edge module:app -> module:private/vault from app/main.go; edges=%+v", gRelaxed.Edges)
+	}
+	if gRelaxed.SourceSnapshotDigest != gFresh.SourceSnapshotDigest {
+		t.Fatalf("gRelaxed.SourceSnapshotDigest = %q, want fresh %q", gRelaxed.SourceSnapshotDigest, gFresh.SourceSnapshotDigest)
+	}
+	if !reflect.DeepEqual(gRelaxed.Nodes, gFresh.Nodes) {
+		t.Fatalf("incremental relaxed Nodes do not match fresh sync:\nrelaxed=%+v\nfresh=%+v", gRelaxed.Nodes, gFresh.Nodes)
+	}
+	if !reflect.DeepEqual(gRelaxed.Edges, gFresh.Edges) {
+		t.Fatalf("incremental relaxed Edges do not match fresh sync:\nrelaxed=%+v\nfresh=%+v", gRelaxed.Edges, gFresh.Edges)
+	}
+}

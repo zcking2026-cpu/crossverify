@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -231,6 +232,18 @@ func TestEffectiveDenyGlobsAndDenyPolicyDigest(t *testing.T) {
 	}
 	if dBase := sbBase.DenyPolicyDigest(); dBase == d1 {
 		t.Fatalf("expected removing custom deny globs to change DenyPolicyDigest, both=%q", d1)
+	}
+
+	// Pre-v2 legacy digests hashed EffectiveDenyGlobs directly without a matcher version marker.
+	// Confirm DenyPolicyDigest includes the v2 matcher semantics version marker so legacy graphs/sessions
+	// are forced onto the refresh/cold-start path while preserving order/casing/whitespace/duplicate invariance.
+	legacyRaw, err := json.Marshal(sb1.EffectiveDenyGlobs())
+	if err != nil {
+		t.Fatalf("marshal legacy EffectiveDenyGlobs: %v", err)
+	}
+	legacyDigest := types.SHA256Hex(legacyRaw)
+	if sb1.DenyPolicyDigest() == legacyDigest {
+		t.Fatalf("expected DenyPolicyDigest (%q) to differ from legacy pre-v2 digest (%q)", sb1.DenyPolicyDigest(), legacyDigest)
 	}
 }
 
