@@ -387,13 +387,12 @@ func (d *roundDispatcher) LaunchRound(
 					expectedDigest := opts.expectedDenyPolicyDigest
 					pinnedDigest := sb.DenyPolicyDigest()
 					expectedEgress := egressPolicy
-					targetForCheck := item.targetModel
-					if err := verifyLiveWorkspacePolicyBeforeSend(d.cfg, meta.workspacePath, expectedDigest, expectedEgress, pinnedDigest, targetForCheck); err != nil {
+					if err := verifyLiveWorkspacePolicyBeforeSend(d.cfg, meta.workspacePath, expectedDigest, expectedEgress, pinnedDigest); err != nil {
 						results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: err}
 						return
 					}
 					beforeSend = func(_ context.Context) error {
-						return verifyLiveWorkspacePolicyBeforeSend(d.cfg, meta.workspacePath, expectedDigest, expectedEgress, pinnedDigest, targetForCheck)
+						return verifyLiveWorkspacePolicyBeforeSend(d.cfg, meta.workspacePath, expectedDigest, expectedEgress, pinnedDigest)
 					}
 				}
 
@@ -793,8 +792,6 @@ func commitCompletedRound(
 				if persisted.FindingDenyDigests == nil || strings.TrimSpace(persisted.FindingDenyDigests[ak]) == "" {
 					if d := lookupFindingDenyDigest(persisted, r.alias, ex, true); d != "" {
 						preExistingArchD[ak] = d
-					} else if d := lookupFindingDenyDigest(persisted, r.alias, ex, false); d != "" {
-						preExistingArchD[ak] = d
 					}
 				}
 			}
@@ -861,13 +858,11 @@ func commitCompletedRound(
 			for _, pf := range opts.pendingArchivedBy[r.alias] {
 				ak := archivedFindingDenyKey(r.alias, pf)
 				if strings.TrimSpace(persisted.FindingDenyDigests[ak]) == "" {
-					pid := strings.TrimSpace(pf.ID)
-					origD := prevDigestByID[pid]
+					origD := strings.TrimSpace(persisted.FindingDenyDigests[activeFindingDenyKey(r.alias, pf)])
 					if origD == "" {
-						origD = strings.TrimSpace(st.EvaluatedDenyPolicyDigest)
-					}
-					if origD == "" {
-						origD = strings.TrimSpace(persisted.GraphContextDenyPolicyDigest)
+						if pid := strings.TrimSpace(pf.ID); pid != "" {
+							origD = strings.TrimSpace(persisted.FindingDenyDigests[pid])
+						}
 					}
 					if origD != "" {
 						persisted.FindingDenyDigests[ak] = origD

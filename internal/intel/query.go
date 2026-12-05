@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -672,6 +673,65 @@ func isOpenTaskStatus(status string) bool {
 	}
 }
 
+func filterQueryTargetString(sb *sandbox.Sandbox, target string) (cleanTarget string, filteredOut bool) {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return "", false
+	}
+	if sb == nil {
+		return trimmed, false
+	}
+	if isSensitiveEdgeEndpoint(sb, trimmed) {
+		return "", true
+	}
+	stripped := strings.TrimSpace(stripNodePrefix(trimmed))
+	cand := ParseCitationPath(stripped)
+	if cand == "" {
+		cand = stripped
+	}
+	slashed := strings.ReplaceAll(cand, "\\", "/")
+	if cand == ".." || strings.HasPrefix(slashed, "../") || strings.Contains(slashed, "/../") || strings.HasSuffix(slashed, "/..") {
+		return "", true
+	}
+	if filepath.VolumeName(cand) != "" {
+		_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+		if err != nil {
+			return "", true
+		}
+		norm := normalizeSlashPath(relSlash)
+		if sb.IsSensitivePath(norm) || isSensitiveModule(sb, norm) {
+			return "", true
+		}
+		return trimmed, false
+	}
+	if strings.HasPrefix(slashed, "/") {
+		if _, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true); err == nil {
+			norm := normalizeSlashPath(relSlash)
+			if sb.IsSensitivePath(norm) || isSensitiveModule(sb, norm) {
+				return "", true
+			}
+			return trimmed, false
+		}
+		if sb.IsSensitivePath(cand) || isSensitiveModule(sb, cand) {
+			return "", true
+		}
+		// Reject real host paths outside the workspace root while keeping virtual API routes (e.g. "/v1/login").
+		if _, statErr := os.Lstat(cand); statErr == nil {
+			return "", true
+		}
+		return trimmed, false
+	}
+	_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+	if err != nil {
+		return "", true
+	}
+	norm := normalizeSlashPath(relSlash)
+	if sb.IsSensitivePath(norm) || isSensitiveModule(sb, norm) || sb.IsSensitivePath(cand) || isSensitiveModule(sb, cand) {
+		return "", true
+	}
+	return trimmed, false
+}
+
 // RunQuery executes one of the 7 structured ProjectKnowledgeGraph queries with live sensitive-path
 // filtering, closure/inventory revalidation, and epistemic tier gating.
 func RunQuery(
@@ -693,7 +753,16 @@ func RunQuery(
 		maxDepth = maxQueryMaxDepth
 	}
 
-	cleanTarget := strings.TrimSpace(target)
+	hasRawTargetPaths := false
+	for _, tp := range targetPaths {
+		if strings.TrimSpace(tp) != "" {
+			hasRawTargetPaths = true
+			break
+		}
+	}
+	scopeProvided := hasRawTargetPaths || strings.TrimSpace(target) != ""
+
+	cleanTarget, hadFilteredTarget := filterQueryTargetString(sb, target)
 	safeTargetPaths, hadSensitiveTarget := normalizeQueryTargetPaths(sb, targetPaths)
 
 	res := types.GraphQueryResult{
@@ -702,8 +771,13 @@ func RunQuery(
 		TargetPaths:   safeTargetPaths,
 		EpistemicTier: types.EpistemicInferred,
 	}
-	if hadSensitiveTarget {
+	if hadSensitiveTarget || hadFilteredTarget {
 		res.Warnings = appendUniqueWarning(res.Warnings, "filtered sensitive target path from query scope")
+	}
+	if scopeProvided && len(safeTargetPaths) == 0 && cleanTarget == "" {
+		res.ClosureVerified = false
+		res.Warnings = appendUniqueWarning(res.Warnings, "requested query targets were filtered or unavailable; returning empty scoped result")
+		return res, nil
 	}
 
 	// Cross-session provenance queries (decisions_for_scope, prior_findings_for_scope, open_tasks_for_scope).

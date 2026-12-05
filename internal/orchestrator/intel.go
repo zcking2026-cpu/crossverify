@@ -746,7 +746,7 @@ func (ic *intelCoordinator) runToolFreeModelEnrichment(
 		ColdStart:        true,
 		DisableTools:     true,
 		BeforeSend: func(_ context.Context) error {
-			return verifyLiveWorkspacePolicyBeforeSend(ic.cfg, livePol.CanonicalWorkspace, liveDigest, &egressCopy, "", primary)
+			return verifyLiveWorkspacePolicyBeforeSend(ic.cfg, livePol.CanonicalWorkspace, liveDigest, &egressCopy, "")
 		},
 		MaxTurns:         2,
 		SoftContextBytes: ic.cfg.Defaults.SoftContextBytes,
@@ -1288,7 +1288,6 @@ func verifyLiveWorkspacePolicyBeforeSend(
 	expectedDenyDigest string,
 	expectedEgress *config.EgressPolicy,
 	pinnedSBDigest string,
-	primaryTarget types.ModelConfig,
 ) error {
 	livePol, perr := config.ResolveWorkspacePolicyStrict(cfg, workspacePath)
 	if perr != nil {
@@ -1303,16 +1302,12 @@ func verifyLiveWorkspacePolicyBeforeSend(
 			return errors.New("workspace deny policy changed before outbound provider send; reverify/re-sync required")
 		}
 	}
-	if expectedEgress != nil && !egressPoliciesEqual(livePol.EgressPolicy, *expectedEgress) {
-		return fmt.Errorf("%w: workspace egress policy changed before outbound provider send", engine.ErrEgressPolicyDenied)
+	var wantEgress config.EgressPolicy
+	if expectedEgress != nil {
+		wantEgress = *expectedEgress
 	}
-	hasEgressConstraint := livePol.EgressPolicy.LocalOnly || len(livePol.EgressPolicy.AllowedProviders) > 0 || len(livePol.EgressPolicy.AllowedHosts) > 0
-	if hasEgressConstraint && cfg != nil && strings.TrimSpace(primaryTarget.Engine) != "native-cli" {
-		if provName, provCfg, err := cfg.ResolveModelProvider(primaryTarget); err == nil {
-			if egressErr := engine.CheckEgressPolicy(&livePol.EgressPolicy, provName, provCfg.Type, provCfg.BaseURL); egressErr != nil {
-				return egressErr
-			}
-		}
+	if !egressPoliciesEqual(livePol.EgressPolicy, wantEgress) {
+		return fmt.Errorf("%w: workspace egress policy changed before outbound provider send", engine.ErrEgressPolicyDenied)
 	}
 	return nil
 }
@@ -1924,6 +1919,27 @@ func scrubReverifyInputForDenyPolicy(in prompts.ReverifyInput, sb *sandbox.Sandb
 	cp := in
 	cp.ArtifactPaths = filterSafePromptPaths(in.ArtifactPaths, sb)
 	return cp
+}
+
+func scrubOutboundFailedCommandsForDenyPolicy(cmds []types.ExecutedCommandResult) []types.ExecutedCommandResult {
+	if len(cmds) == 0 {
+		return cmds
+	}
+	out := make([]types.ExecutedCommandResult, len(cmds))
+	for i, cmd := range cmds {
+		cp := types.ExecutedCommandResult{
+			CommandID: cmd.CommandID,
+			Command:   []string{redactedDenyPolicyNotice},
+			Status:    cmd.Status,
+			ExitCode:  cmd.ExitCode,
+			Output:    redactedDenyPolicyNotice,
+		}
+		if strings.TrimSpace(cmd.Reason) != "" {
+			cp.Reason = redactedDenyPolicyNotice
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 func collectPurgedDeniedPaths(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) []string {

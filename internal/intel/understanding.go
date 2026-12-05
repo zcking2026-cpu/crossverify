@@ -378,13 +378,13 @@ func buildSafeGraphView(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) saf
 		}
 	}
 
-	// Count exported symbols per safe module.
+	// Count directly observed exported declarations per safe module (excluding heuristic NodeAPI matches).
 	for _, n := range view.safeNodes {
 		if !n.Exported {
 			continue
 		}
 		switch n.Kind {
-		case types.NodeFunction, types.NodeDataModel, types.NodeAPI:
+		case types.NodeFunction, types.NodeDataModel:
 			if n.Path != "" && isFileMarkedTest(n.Path, view.safeNodes) {
 				continue
 			}
@@ -1044,7 +1044,7 @@ func BuildUnderstanding(
 	var confirmedFacts []types.UnderstandingClaim
 	var inferredRequirements []types.UnderstandingClaim
 
-	addStructuralClaim := func(id, statement, sourceKind string, evidenceRefs []string, nodeStale bool) {
+	addStructuralClaim := func(id, statement, sourceKind string, evidenceRefs []string, nodeStale bool, requireExhaustive bool) {
 		safeRefs := filterSafePathSlice(sb, evidenceRefs)
 		if len(safeRefs) == 0 || pathListHasSensitive(sb, evidenceRefs) {
 			return
@@ -1095,7 +1095,8 @@ func BuildUnderstanding(
 			return
 		}
 
-		if !isStale && allAuthoritative && (sourceKind == "ast_code" || sourceKind == "test_code" || sourceKind == "manifest") {
+		if !isStale && allAuthoritative && (!requireExhaustive || exhaustiveConfirmed) &&
+			(sourceKind == "ast_code" || sourceKind == "test_code" || sourceKind == "manifest") {
 			confirmedFacts = append(confirmedFacts, types.UnderstandingClaim{
 				ID:            id,
 				Statement:     cleanStmt,
@@ -1139,7 +1140,7 @@ func BuildUnderstanding(
 		}
 		stmt := fmt.Sprintf("Manifest %s declares %s project %s (%d declared dependencies)",
 			pn.Path, eco, pn.Name, depsByProject[pn.ID])
-		addStructuralClaim(claimIDStable("fact:manifest", pn.ID), stmt, "manifest", pn.SourcePaths, pn.Stale)
+		addStructuralClaim(claimIDStable("fact:manifest", pn.ID), stmt, "manifest", pn.SourcePaths, pn.Stale, false)
 	}
 
 	for _, m := range modules {
@@ -1147,9 +1148,15 @@ func BuildUnderstanding(
 		if lang == "" {
 			lang = "unknown"
 		}
-		stmt := fmt.Sprintf("Module %s (%s) contains %d file(s) (%d test file(s)) and %d exported symbol(s)",
-			m.Module, lang, m.FileCount, m.TestFileCount, m.ExportedSymbols)
-		addStructuralClaim(claimIDStable("fact:module", m.Module), stmt, "ast_code", m.SourcePaths, m.Stale)
+		var stmt string
+		if exhaustiveConfirmed {
+			stmt = fmt.Sprintf("Module %s (%s) contains %d file(s) (%d test file(s)) and %d exported declaration(s)",
+				m.Module, lang, m.FileCount, m.TestFileCount, m.ExportedSymbols)
+		} else {
+			stmt = fmt.Sprintf("Indexed graph currently observes %d file(s) (%d test file(s)) and %d exported declaration(s) in module %s (%s; inventory incomplete/non-exhaustive)",
+				m.FileCount, m.TestFileCount, m.ExportedSymbols, m.Module, lang)
+		}
+		addStructuralClaim(claimIDStable("fact:module", m.Module), stmt, "ast_code", m.SourcePaths, m.Stale, true)
 	}
 
 	for _, ep := range entrypoints {
@@ -1159,10 +1166,10 @@ func BuildUnderstanding(
 		}
 		if isVerifiedGoEntrypointFile(ep, view.safeNodes, view.safeFiles) {
 			stmt := fmt.Sprintf("Executable entrypoint defined at %s", ep)
-			addStructuralClaim(claimIDStable("fact:entrypoint", ep), stmt, "ast_code", []string{ep}, epNodeStale)
+			addStructuralClaim(claimIDStable("fact:entrypoint", ep), stmt, "ast_code", []string{ep}, epNodeStale, false)
 		} else {
 			stmt := fmt.Sprintf("Candidate executable entrypoint at %s (filename/package heuristic; no verified entrypoint AST)", ep)
-			addStructuralClaim(claimIDStable("fact:entrypoint", ep), stmt, "heuristic", []string{ep}, epNodeStale)
+			addStructuralClaim(claimIDStable("fact:entrypoint", ep), stmt, "heuristic", []string{ep}, epNodeStale, false)
 		}
 	}
 
@@ -1176,7 +1183,7 @@ func BuildUnderstanding(
 			loc = fmt.Sprintf("%s:%d", api.Path, api.Line)
 		}
 		stmt := fmt.Sprintf("Candidate %s registration/call site %s observed in module %s at %s (heuristic selector/struct match)", apiKind, api.Name, api.Module, loc)
-		addStructuralClaim(claimIDStable("fact:api", api.ID), stmt, "heuristic", api.SourcePaths, api.Stale)
+		addStructuralClaim(claimIDStable("fact:api", api.ID), stmt, "heuristic", api.SourcePaths, api.Stale, false)
 	}
 
 	for _, dm := range dataModels {
@@ -1189,7 +1196,7 @@ func BuildUnderstanding(
 			loc = fmt.Sprintf("%s:%d", dm.Path, dm.Line)
 		}
 		stmt := fmt.Sprintf("Module %s defines exported %s %s at %s", dm.Module, typeKind, dm.Name, loc)
-		addStructuralClaim(claimIDStable("fact:model", dm.ID), stmt, "ast_code", dm.SourcePaths, dm.Stale)
+		addStructuralClaim(claimIDStable("fact:model", dm.ID), stmt, "ast_code", dm.SourcePaths, dm.Stale, false)
 	}
 
 	for _, mod := range testedModules {
@@ -1197,9 +1204,15 @@ func BuildUnderstanding(
 		if len(tPaths) == 0 {
 			continue
 		}
-		stmt := fmt.Sprintf("Module %s has %d test file(s) defining %d test function(s)",
-			mod, len(tPaths), testFuncsByModule[mod])
-		addStructuralClaim(claimIDStable("fact:tests", mod), stmt, "test_code", tPaths, modStale[mod])
+		var stmt string
+		if exhaustiveConfirmed {
+			stmt = fmt.Sprintf("Module %s has %d test file(s) defining %d test function(s)",
+				mod, len(tPaths), testFuncsByModule[mod])
+		} else {
+			stmt = fmt.Sprintf("Indexed graph currently observes %d test file(s) defining %d test function(s) in module %s (inventory incomplete/non-exhaustive)",
+				len(tPaths), testFuncsByModule[mod], mod)
+		}
+		addStructuralClaim(claimIDStable("fact:tests", mod), stmt, "test_code", tPaths, modStale[mod], true)
 	}
 
 	// Build DocumentedRequirements strictly from NodeRequirement (always documentation / INFERRED).

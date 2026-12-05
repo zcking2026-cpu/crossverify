@@ -361,9 +361,18 @@ func LoadRaw(path string) (*RawConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	raw := &RawConfig{}
-	if err := yaml.Unmarshal(data, raw); err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := validateOperatorPolicyYAMLNodes(&doc); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	raw := &RawConfig{}
+	if doc.Kind != 0 {
+		if err := doc.Decode(raw); err != nil {
+			return nil, fmt.Errorf("parse config %s: %w", path, err)
+		}
 	}
 	return raw, nil
 }

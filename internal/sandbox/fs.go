@@ -1544,7 +1544,10 @@ func scanGlobClassRune(p string, i int) (rune, int, error) {
 }
 
 func matchGlob(pattern, relSlash string) bool {
-	pattern = filepath.ToSlash(strings.TrimSpace(pattern))
+	// Keep POSIX backslash escapes in pattern intact across platforms (never call
+	// filepath.ToSlash on pattern); normalize only the filesystem path relSlash.
+	pattern = strings.TrimSpace(pattern)
+	relSlash = filepath.ToSlash(relSlash)
 	if pattern == "" || pattern == "*" || pattern == "**/*" {
 		return true
 	}

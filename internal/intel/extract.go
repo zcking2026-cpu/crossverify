@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
@@ -160,6 +161,113 @@ func makeEdge(kind types.GraphEdgeKind, fromID, toID string, relPath string, con
 		Confidence:  confidence,
 		Metadata:    sanitizeMetadata(meta),
 	}
+}
+
+func makeRelativeImportEdge(fromID, toID, relPath string, confidence float64, importPath, baseImportPath string) types.KnowledgeEdge {
+	safeFrom := redactText(fromID)
+	safeTo := redactText(toID)
+	safeSpec := sanitizeText(importPath, 256)
+	meta := map[string]string{
+		"import_path": safeSpec,
+		"internal":    "true",
+	}
+	if base := sanitizeText(baseImportPath, 256); base != "" && base != safeSpec {
+		meta["base_import_path"] = base
+	}
+	edgeID := makeEdgeID(types.EdgeImports, safeFrom, safeTo)
+	if safeSpec != "" {
+		edgeID += ":" + safeSpec
+	}
+	return types.KnowledgeEdge{
+		ID:          edgeID,
+		Kind:        types.EdgeImports,
+		FromID:      safeFrom,
+		ToID:        safeTo,
+		SourcePaths: normalizeSourcePaths(relPath),
+		Confidence:  confidence,
+		Metadata:    sanitizeMetadata(meta),
+	}
+}
+
+func decodeEscapedLiteral(raw string) string {
+	if raw == "" || !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	parseHex := func(s string, maxDigits int) (rune, int, bool) {
+		if len(s) < maxDigits {
+			return 0, 0, false
+		}
+		v, err := strconv.ParseUint(s[:maxDigits], 16, 32)
+		if err != nil {
+			return 0, 0, false
+		}
+		return rune(v), maxDigits, true
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			b.WriteByte(raw[i])
+			continue
+		}
+		next := raw[i+1]
+		switch next {
+		case '\\', '\'', '"':
+			b.WriteByte(next)
+			i++
+		case 'n', 'r', 't':
+			b.WriteByte(' ')
+			i++
+		case 'x', 'X':
+			if r, n, ok := parseHex(raw[i+2:], 2); ok && utf8.ValidRune(r) {
+				b.WriteRune(r)
+				i += 1 + n
+			} else {
+				b.WriteByte(raw[i])
+			}
+		case 'u':
+			if i+2 < len(raw) && raw[i+2] == '{' {
+				if end := strings.IndexByte(raw[i+3:], '}'); end > 0 && end <= 6 {
+					if v, err := strconv.ParseUint(raw[i+3:i+3+end], 16, 32); err == nil && utf8.ValidRune(rune(v)) {
+						b.WriteRune(rune(v))
+						i += 3 + end
+						continue
+					}
+				}
+			}
+			if r, n, ok := parseHex(raw[i+2:], 4); ok && utf8.ValidRune(r) {
+				b.WriteRune(r)
+				i += 1 + n
+			} else {
+				b.WriteByte(raw[i])
+			}
+		case 'U':
+			if r, n, ok := parseHex(raw[i+2:], 8); ok && utf8.ValidRune(r) {
+				b.WriteRune(r)
+				i += 1 + n
+			} else {
+				b.WriteByte(raw[i])
+			}
+		default:
+			if next >= '0' && next <= '7' {
+				end := i + 2
+				for end < len(raw) && end < i+4 && raw[end] >= '0' && raw[end] <= '7' {
+					end++
+				}
+				if v, err := strconv.ParseUint(raw[i+1:end], 8, 32); err == nil && utf8.ValidRune(rune(v)) {
+					b.WriteRune(rune(v))
+					i = end - 1
+					continue
+				}
+			}
+			b.WriteByte(raw[i])
+		}
+	}
+	return b.String()
+}
+
+func sanitizeLiteralArg(raw string, maxBytes int) string {
+	return sanitizeText(decodeEscapedLiteral(raw), maxBytes)
 }
 
 func redactedLines(data []byte) []string {
@@ -458,45 +566,63 @@ func extractGo(relPath string, data []byte, goModulePath string) ExtractedFile {
 			switch expr := n.(type) {
 			case *ast.CallExpr:
 				selName := callSelectorName(expr.Fun)
+				cleanSel := sanitizeIdentifier(selName)
 				line := fset.Position(expr.Pos()).Line
 				switch selName {
 				case "HandleFunc", "Handle", "GET", "POST", "PUT", "DELETE", "PATCH", "Route":
 					if len(expr.Args) >= 1 {
 						if route, ok := stringLiteralValue(expr.Args[0]); ok && route != "" {
-							recordAPI("http", route, formatGoExpr(fset, expr), line, map[string]string{"handler_call": selName})
+							cleanRoute := sanitizeText(route, 256)
+							if cleanRoute != "" {
+								recordAPI("http", cleanRoute, fmt.Sprintf("%s(%s)", cleanSel, cleanRoute), line, map[string]string{"handler_call": cleanSel})
+							}
 						}
 					}
 				case "AddTool", "RegisterTool", "NewTool":
 					if len(expr.Args) >= 1 {
 						if toolName, ok := extractToolNameArg(expr.Args); ok {
-							recordAPI("mcp_tool", toolName, formatGoExpr(fset, expr), line, map[string]string{"registration": selName})
+							cleanName := sanitizeText(toolName, 256)
+							if cleanName != "" {
+								recordAPI("mcp_tool", cleanName, fmt.Sprintf("%s(%s)", cleanSel, cleanName), line, map[string]string{"registration": cleanSel})
+							}
 						}
 					}
 				case "NewFlagSet":
 					if len(expr.Args) >= 1 {
 						if subcmd, ok := stringLiteralValue(expr.Args[0]); ok && subcmd != "" {
-							recordAPI("cli_subcommand", subcmd, formatGoExpr(fset, expr), line, map[string]string{"registration": selName})
+							cleanSubcmd := sanitizeText(subcmd, 256)
+							if cleanSubcmd != "" {
+								recordAPI("cli_subcommand", cleanSubcmd, fmt.Sprintf("%s(%s)", cleanSel, cleanSubcmd), line, map[string]string{"registration": cleanSel})
+							}
 						}
 					}
 				case "AddCommand", "RegisterCommand":
 					if len(expr.Args) >= 1 {
 						if subcmd, ok := stringLiteralValue(expr.Args[0]); ok && subcmd != "" {
-							recordAPI("cli_subcommand", subcmd, formatGoExpr(fset, expr), line, map[string]string{"registration": selName})
+							cleanSubcmd := sanitizeText(subcmd, 256)
+							if cleanSubcmd != "" {
+								recordAPI("cli_subcommand", cleanSubcmd, fmt.Sprintf("%s(%s)", cleanSel, cleanSubcmd), line, map[string]string{"registration": cleanSel})
+							}
 						}
 					}
 				}
 			case *ast.CompositeLit:
 				typeName := compositeTypeName(expr.Type)
+				cleanType := sanitizeIdentifier(typeName)
 				line := fset.Position(expr.Pos()).Line
 				switch typeName {
 				case "Tool", "MCPTool", "ToolDefinition":
 					if name, ok := compositeStringField(expr, "Name"); ok && name != "" {
-						recordAPI("mcp_tool", name, fmt.Sprintf("%s{Name: %q}", typeName, name), line, map[string]string{"struct": typeName})
+						cleanName := sanitizeText(name, 256)
+						if cleanName != "" {
+							recordAPI("mcp_tool", cleanName, fmt.Sprintf("%s{Name: %s}", cleanType, cleanName), line, map[string]string{"struct": cleanType})
+						}
 					}
 				case "Command":
 					if use, ok := compositeStringField(expr, "Use"); ok && use != "" {
-						if fields := strings.Fields(use); len(fields) > 0 {
-							recordAPI("cli_subcommand", fields[0], fmt.Sprintf("%s{Use: %q}", typeName, use), line, map[string]string{"struct": typeName})
+						cleanUse := sanitizeText(use, 256)
+						if fields := strings.Fields(cleanUse); len(fields) > 0 {
+							recordAPI("cli_subcommand", fields[0], fmt.Sprintf("%s{Use: %s}", cleanType, cleanUse), line, map[string]string{"struct": cleanType})
 						}
 					}
 				}
@@ -685,7 +811,11 @@ func formatGoFuncSignature(fset *token.FileSet, fn *ast.FuncDecl) string {
 		Name: fn.Name,
 		Type: fn.Type,
 	}
-	return formatGoExpr(fset, stub)
+	sig := formatGoExpr(fset, stub)
+	if strings.ContainsRune(sig, '\\') {
+		sig = sanitizeText(decodeEscapedLiteral(sig), maxExtractedSignatureBytes)
+	}
+	return sig
 }
 
 func formatGoTypeSignature(name string, expr ast.Expr) string {
@@ -786,12 +916,13 @@ var (
 	jsRequireRe     = regexp.MustCompile(`require\(\s*['"]([^'"]+)['"]\s*\)`)
 	jsExportFuncRe  = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
 	jsExportConstRe = regexp.MustCompile(`^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>`)
-	jsExportClassRe = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:abstract\s+)?(?:class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	jsExportClassRe = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:abstract\s+)?(class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
 	jsTestCallRe    = regexp.MustCompile(`^\s*(?:test|it)\(\s*['"` + "`" + `]([^'"` + "`" + `]+)['"` + "`" + `]`)
 	jsRouteRe       = regexp.MustCompile(`\b(?:app|router|server)\.(get|post|put|delete|patch|use)\(\s*['"]([^'"]+)['"]`)
 
 	pyImportRe    = regexp.MustCompile(`^\s*import\s+([A-Za-z0-9_.,\s]+)`)
 	pyFromImpRe   = regexp.MustCompile(`^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\s+`)
+	pyIdentRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	pyDefRe       = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
 	pyClassRe     = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	pyRouteDecoRe = regexp.MustCompile(`^\s*@[A-Za-z_][A-Za-z0-9_]*\.(?:get|post|put|delete|patch|route)\(\s*['"]([^'"]+)['"]`)
@@ -866,7 +997,7 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 		}
 		if strings.HasPrefix(spec, ".") {
 			if targetDir := resolveRelativeImportDir(modDir, spec); targetDir != "" {
-				edges = append(edges, makeEdge(types.EdgeImports, modID, "module:"+sanitizeIdentifier(targetDir), relPath, 0.7, map[string]string{"import_path": spec, "internal": "true"}))
+				edges = append(edges, makeRelativeImportEdge(modID, "module:"+sanitizeIdentifier(targetDir), relPath, 0.7, spec, ""))
 			}
 			return
 		}
@@ -909,7 +1040,7 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText("export function "+fnName, maxExtractedSignatureBytes),
 				Exported:    true,
 				SourcePaths: normalizeSourcePaths(relPath),
 				Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
@@ -925,14 +1056,15 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText("export const "+fnName, maxExtractedSignatureBytes),
 				Exported:    true,
 				SourcePaths: normalizeSourcePaths(relPath),
 				Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
 			})
 			edges = append(edges, makeEdge(types.EdgeDefines, fileID, fnID, relPath, 0.75, nil))
 		} else if m := jsExportClassRe.FindStringSubmatch(line); m != nil {
-			modelName := sanitizeText(m[1], 256)
+			declKind := sanitizeIdentifier(m[1])
+			modelName := sanitizeText(m[2], 256)
 			modelID := fmt.Sprintf("model:%s:%s", relPath, modelName)
 			nodes = append(nodes, types.KnowledgeNode{
 				ID:          modelID,
@@ -941,7 +1073,7 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText(fmt.Sprintf("export %s %s", declKind, modelName), maxExtractedSignatureBytes),
 				Exported:    true,
 				SourcePaths: normalizeSourcePaths(relPath),
 				Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
@@ -950,30 +1082,33 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 		}
 
 		if m := jsRouteRe.FindStringSubmatch(line); m != nil && !isTest {
-			route := sanitizeText(m[2], 256)
-			apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
-			nodes = append(nodes, types.KnowledgeNode{
-				ID:          apiID,
-				Kind:        types.NodeAPI,
-				Name:        route,
-				Module:      modDir,
-				Path:        relPath,
-				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
-				Exported:    true,
-				SourcePaths: normalizeSourcePaths(relPath),
-				Metadata:    sanitizeMetadata(map[string]string{"language": lang, "api_kind": "http", "method": strings.ToUpper(m[1])}),
-			})
-			edges = append(edges,
-				makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
-				makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
-			)
+			method := strings.ToLower(m[1])
+			route := sanitizeLiteralArg(m[2], 256)
+			if route != "" {
+				apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          apiID,
+					Kind:        types.NodeAPI,
+					Name:        route,
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(fmt.Sprintf("%s(%s)", method, route), maxExtractedSignatureBytes),
+					Exported:    true,
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": lang, "api_kind": "http", "method": strings.ToUpper(m[1])}),
+				})
+				edges = append(edges,
+					makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
+					makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
+				)
+			}
 		}
 
 		if isTest {
 			if m := jsTestCallRe.FindStringSubmatch(line); m != nil {
 				testCount++
-				tName := sanitizeText(m[1], 256)
+				tName := sanitizeLiteralArg(m[1], 256)
 				testID := fmt.Sprintf("test:%s:L%d", relPath, lineNo)
 				nodes = append(nodes, types.KnowledgeNode{
 					ID:          testID,
@@ -982,7 +1117,7 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 					Module:      modDir,
 					Path:        relPath,
 					Line:        lineNo,
-					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Signature:   sanitizeText(fmt.Sprintf("test(%s)", tName), maxExtractedSignatureBytes),
 					SourcePaths: normalizeSourcePaths(relPath),
 					Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
 				})
@@ -1021,6 +1156,69 @@ func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
 	}
 }
 
+func parsePythonFromImportNames(lines []string, startIdx int, afterImport string) (names []string, nextIdx int) {
+	nextIdx = startIdx
+	stripPyComment := func(s string) string {
+		if idx := strings.IndexByte(s, '#'); idx >= 0 {
+			return s[:idx]
+		}
+		return s
+	}
+
+	rawClause := strings.TrimSpace(stripPyComment(afterImport))
+	if strings.HasPrefix(rawClause, "(") {
+		var buf strings.Builder
+		rest := rawClause[1:]
+		if closeIdx := strings.IndexByte(rest, ')'); closeIdx >= 0 {
+			buf.WriteString(rest[:closeIdx])
+		} else {
+			buf.WriteString(rest)
+			for j := startIdx + 1; j < len(lines); j++ {
+				part := stripPyComment(lines[j])
+				if cIdx := strings.IndexByte(part, ')'); cIdx >= 0 {
+					buf.WriteByte(',')
+					buf.WriteString(part[:cIdx])
+					nextIdx = j
+					break
+				}
+				trimmed := strings.TrimSpace(part)
+				if strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "class ") ||
+					strings.HasPrefix(trimmed, "from ") || strings.HasPrefix(trimmed, "import ") {
+					break
+				}
+				buf.WriteByte(',')
+				buf.WriteString(part)
+				nextIdx = j
+			}
+		}
+		rawClause = buf.String()
+	} else {
+		for strings.HasSuffix(rawClause, `\`) && nextIdx+1 < len(lines) {
+			rawClause = strings.TrimSpace(strings.TrimSuffix(rawClause, `\`))
+			nextIdx++
+			rawClause += " " + strings.TrimSpace(stripPyComment(lines[nextIdx]))
+		}
+	}
+
+	seen := make(map[string]struct{})
+	for _, token := range strings.Split(rawClause, ",") {
+		fields := strings.Fields(strings.TrimSpace(token))
+		if len(fields) == 0 {
+			continue
+		}
+		name := sanitizeIdentifier(fields[0])
+		if name == "" || name == "*" || !pyIdentRe.MatchString(name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names, nextIdx
+}
+
 func extractPython(relPath string, data []byte) ExtractedFile {
 	modDir := moduleDirForPath(relPath)
 	modID := "module:" + modDir
@@ -1052,12 +1250,26 @@ func extractPython(relPath string, data []byte) ExtractedFile {
 	seenDeps := map[string]struct{}{}
 	lines := redactedLines(data)
 	testCount := 0
-	for i, line := range lines {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
 		lineNo := i + 1
-		if m := pyFromImpRe.FindStringSubmatch(line); m != nil {
-			spec := sanitizeText(m[1], 256)
+		if loc := pyFromImpRe.FindStringSubmatchIndex(line); loc != nil {
+			spec := sanitizeText(line[loc[2]:loc[3]], 256)
+			names, nextIdx := parsePythonFromImportNames(lines, i, line[loc[1]:])
+			i = nextIdx
 			if strings.HasPrefix(spec, ".") {
-				edges = append(edges, makeEdge(types.EdgeImports, modID, modID, relPath, 0.6, map[string]string{"import_path": spec, "internal": "true"}))
+				if len(names) > 0 {
+					bareDots := strings.TrimLeft(spec, ".") == ""
+					for _, impName := range names {
+						targetSpec := spec + "." + impName
+						if bareDots {
+							targetSpec = spec + impName
+						}
+						edges = append(edges, makeRelativeImportEdge(modID, modID, relPath, 0.6, targetSpec, spec))
+					}
+				} else {
+					edges = append(edges, makeRelativeImportEdge(modID, modID, relPath, 0.6, spec, ""))
+				}
 			} else if spec != "" {
 				top := sanitizeText(strings.Split(spec, ".")[0], 256)
 				if top != "" {
@@ -1104,24 +1316,26 @@ func extractPython(relPath string, data []byte) ExtractedFile {
 			continue
 		}
 		if m := pyRouteDecoRe.FindStringSubmatch(line); m != nil && !isTest {
-			route := sanitizeText(m[1], 256)
-			apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
-			nodes = append(nodes, types.KnowledgeNode{
-				ID:          apiID,
-				Kind:        types.NodeAPI,
-				Name:        route,
-				Module:      modDir,
-				Path:        relPath,
-				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
-				Exported:    true,
-				SourcePaths: normalizeSourcePaths(relPath),
-				Metadata:    sanitizeMetadata(map[string]string{"language": "python", "api_kind": "http"}),
-			})
-			edges = append(edges,
-				makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
-				makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
-			)
+			route := sanitizeLiteralArg(m[1], 256)
+			if route != "" {
+				apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          apiID,
+					Kind:        types.NodeAPI,
+					Name:        route,
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(fmt.Sprintf("@route(%s)", route), maxExtractedSignatureBytes),
+					Exported:    true,
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": "python", "api_kind": "http"}),
+				})
+				edges = append(edges,
+					makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
+					makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
+				)
+			}
 			continue
 		}
 		if m := pyDefRe.FindStringSubmatch(line); m != nil {
@@ -1140,7 +1354,7 @@ func extractPython(relPath string, data []byte) ExtractedFile {
 					Module:      modDir,
 					Path:        relPath,
 					Line:        lineNo,
-					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Signature:   sanitizeText("def "+name, maxExtractedSignatureBytes),
 					Exported:    true,
 					SourcePaths: normalizeSourcePaths(relPath),
 					Metadata:    sanitizeMetadata(map[string]string{"language": "python"}),
@@ -1158,7 +1372,7 @@ func extractPython(relPath string, data []byte) ExtractedFile {
 					Module:      modDir,
 					Path:        relPath,
 					Line:        lineNo,
-					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Signature:   sanitizeText("def "+name, maxExtractedSignatureBytes),
 					Exported:    !strings.HasPrefix(rawName, "_"),
 					SourcePaths: normalizeSourcePaths(relPath),
 					Metadata:    sanitizeMetadata(map[string]string{"language": "python"}),
@@ -1181,7 +1395,7 @@ func extractPython(relPath string, data []byte) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText("class "+name, maxExtractedSignatureBytes),
 				Exported:    !strings.HasPrefix(rawName, "_"),
 				SourcePaths: normalizeSourcePaths(relPath),
 				Metadata:    sanitizeMetadata(map[string]string{"language": "python", "type_kind": "class"}),
@@ -1286,7 +1500,7 @@ func extractRust(relPath string, data []byte) ExtractedFile {
 					Module:      modDir,
 					Path:        relPath,
 					Line:        lineNo,
-					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Signature:   sanitizeText("fn "+tName, maxExtractedSignatureBytes),
 					SourcePaths: normalizeSourcePaths(relPath),
 					Metadata:    sanitizeMetadata(map[string]string{"language": "rust"}),
 				})
@@ -1308,7 +1522,7 @@ func extractRust(relPath string, data []byte) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText("pub fn "+fnName, maxExtractedSignatureBytes),
 				Exported:    true,
 				SourcePaths: normalizeSourcePaths(relPath),
 				Metadata:    sanitizeMetadata(map[string]string{"language": "rust"}),
@@ -1317,6 +1531,7 @@ func extractRust(relPath string, data []byte) ExtractedFile {
 			continue
 		}
 		if m := rsPubTypeRe.FindStringSubmatch(line); m != nil {
+			typeKind := sanitizeIdentifier(m[1])
 			typeName := sanitizeText(m[2], 256)
 			modelID := fmt.Sprintf("model:%s:%s", relPath, typeName)
 			nodes = append(nodes, types.KnowledgeNode{
@@ -1326,10 +1541,10 @@ func extractRust(relPath string, data []byte) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText(fmt.Sprintf("pub %s %s", typeKind, typeName), maxExtractedSignatureBytes),
 				Exported:    true,
 				SourcePaths: normalizeSourcePaths(relPath),
-				Metadata:    sanitizeMetadata(map[string]string{"language": "rust", "type_kind": m[1]}),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "rust", "type_kind": typeKind}),
 			})
 			edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 0.75, nil))
 		}
@@ -1419,27 +1634,30 @@ func extractJava(relPath string, data []byte) ExtractedFile {
 			continue
 		}
 		if m := javaRouteRe.FindStringSubmatch(line); m != nil && !isTest {
-			route := sanitizeText(m[1], 256)
-			apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
-			nodes = append(nodes, types.KnowledgeNode{
-				ID:          apiID,
-				Kind:        types.NodeAPI,
-				Name:        route,
-				Module:      modDir,
-				Path:        relPath,
-				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
-				Exported:    true,
-				SourcePaths: normalizeSourcePaths(relPath),
-				Metadata:    sanitizeMetadata(map[string]string{"language": "java", "api_kind": "http"}),
-			})
-			edges = append(edges,
-				makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
-				makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
-			)
+			route := sanitizeLiteralArg(m[1], 256)
+			if route != "" {
+				apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          apiID,
+					Kind:        types.NodeAPI,
+					Name:        route,
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(fmt.Sprintf("@Mapping(%s)", route), maxExtractedSignatureBytes),
+					Exported:    true,
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": "java", "api_kind": "http"}),
+				})
+				edges = append(edges,
+					makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
+					makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
+				)
+			}
 			continue
 		}
 		if m := javaTypeRe.FindStringSubmatch(line); m != nil {
+			typeKind := sanitizeIdentifier(m[1])
 			typeName := sanitizeText(m[2], 256)
 			modelID := fmt.Sprintf("model:%s:%s", relPath, typeName)
 			nodes = append(nodes, types.KnowledgeNode{
@@ -1449,10 +1667,10 @@ func extractJava(relPath string, data []byte) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText(fmt.Sprintf("public %s %s", typeKind, typeName), maxExtractedSignatureBytes),
 				Exported:    true,
 				SourcePaths: normalizeSourcePaths(relPath),
-				Metadata:    sanitizeMetadata(map[string]string{"language": "java", "type_kind": m[1]}),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "java", "type_kind": typeKind}),
 			})
 			edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 0.75, nil))
 			continue
@@ -1472,7 +1690,7 @@ func extractJava(relPath string, data []byte) ExtractedFile {
 					Module:      modDir,
 					Path:        relPath,
 					Line:        lineNo,
-					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Signature:   sanitizeText("public "+name, maxExtractedSignatureBytes),
 					Exported:    true,
 					SourcePaths: normalizeSourcePaths(relPath),
 					Metadata:    sanitizeMetadata(map[string]string{"language": "java"}),
@@ -1491,7 +1709,7 @@ func extractJava(relPath string, data []byte) ExtractedFile {
 					Module:      modDir,
 					Path:        relPath,
 					Line:        lineNo,
-					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Signature:   sanitizeText("public "+name, maxExtractedSignatureBytes),
 					Exported:    true,
 					SourcePaths: normalizeSourcePaths(relPath),
 					Metadata:    sanitizeMetadata(map[string]string{"language": "java"}),
@@ -1569,7 +1787,7 @@ func extractSQL(relPath string, data []byte) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText(fmt.Sprintf("CREATE %s %s", strings.ToUpper(kind), name), maxExtractedSignatureBytes),
 				Exported:    true,
 				SourcePaths: normalizeSourcePaths(relPath),
 				Metadata:    sanitizeMetadata(map[string]string{"language": "sql", "type_kind": kind}),
@@ -1578,6 +1796,7 @@ func extractSQL(relPath string, data []byte) ExtractedFile {
 			continue
 		}
 		if m := sqlFuncRe.FindStringSubmatch(line); m != nil {
+			routineKind := strings.ToLower(m[1])
 			name := sanitizeText(m[2], 256)
 			fnID := fmt.Sprintf("func:%s:%s", relPath, name)
 			nodes = append(nodes, types.KnowledgeNode{
@@ -1587,10 +1806,10 @@ func extractSQL(relPath string, data []byte) ExtractedFile {
 				Module:      modDir,
 				Path:        relPath,
 				Line:        lineNo,
-				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Signature:   sanitizeText(fmt.Sprintf("CREATE %s %s", strings.ToUpper(routineKind), name), maxExtractedSignatureBytes),
 				Exported:    true,
 				SourcePaths: normalizeSourcePaths(relPath),
-				Metadata:    sanitizeMetadata(map[string]string{"language": "sql", "routine_kind": strings.ToLower(m[1])}),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "sql", "routine_kind": routineKind}),
 			})
 			edges = append(edges, makeEdge(types.EdgeDefines, fileID, fnID, relPath, 0.75, nil))
 		}

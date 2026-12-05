@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	maxStrictRepoConfigBytes    = 1 << 20 // 1 MiB
-	maxStrictSymlinkHops        = 40
-	errWorkspaceStoreOverlapMsg = "sessions/knowledge directory cannot reside inside target workspace for read-only project intelligence"
+	maxStrictRepoConfigBytes      = 1 << 20 // 1 MiB
+	maxStrictSymlinkHops          = 40
+	maxYAMLPolicyValidationVisits = 10000
+	errWorkspaceStoreOverlapMsg   = "sessions/knowledge directory cannot reside inside target workspace for read-only project intelligence"
 )
 
 // ResolvedWorkspacePolicy holds the fail-closed effective policy resolved for a canonical workspace.
@@ -156,19 +157,28 @@ func LoadWorkspaceRepoPolicyStrict(workspaceRoot string) (repoCfg *RepoConfig, p
 	}
 
 	dec := yaml.NewDecoder(bytes.NewReader(data))
-	var rc RepoConfig
-	if err := dec.Decode(&rc); err != nil {
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
 		if errors.Is(err, io.EOF) {
 			return &RepoConfig{}, true, nil
 		}
 		return nil, true, fmt.Errorf("parse repo config .crossverify.yaml: %w", err)
 	}
-	var extra any
+	var extra yaml.Node
 	if err2 := dec.Decode(&extra); !errors.Is(err2, io.EOF) {
 		if err2 != nil {
 			return nil, true, fmt.Errorf("parse repo config .crossverify.yaml: trailing YAML content: %w", err2)
 		}
 		return nil, true, errors.New("parse repo config .crossverify.yaml: multiple YAML documents are not allowed")
+	}
+	if err := validateRepoPolicyYAMLNodes(&doc); err != nil {
+		return nil, true, fmt.Errorf("repo config .crossverify.yaml: %w", err)
+	}
+	var rc RepoConfig
+	if doc.Kind != 0 {
+		if err := doc.Decode(&rc); err != nil {
+			return nil, true, fmt.Errorf("parse repo config .crossverify.yaml: %w", err)
+		}
 	}
 	if err := validateDenyGlobs(rc.DenyGlobs); err != nil {
 		return nil, true, fmt.Errorf("repo config .crossverify.yaml: %w", err)
@@ -698,6 +708,278 @@ func validateDenyGlobs(globs []string) error {
 		}
 	}
 	return nil
+}
+
+// validateRepoPolicyYAMLNodes pre-validates YAML sequence nodes in repository-local
+// .crossverify.yaml before yaml.v3 decodes into Go slices (which would otherwise silently
+// drop null/bare-dash sequence items).
+func validateRepoPolicyYAMLNodes(doc *yaml.Node) error {
+	root, err := unwrapYAMLDocumentRoot(doc)
+	if err != nil {
+		return err
+	}
+	if root == nil {
+		return nil
+	}
+	active := map[*yaml.Node]bool{}
+	visits := 0
+	return walkYAMLMappingEntries(".crossverify.yaml", root, active, &visits, func(keyNode, valNode *yaml.Node) error {
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || isYAMLNullNode(keyNode) {
+			return nil
+		}
+		if keyNode.Value == "deny_globs" {
+			return validateYAMLPolicyStringSeq("deny_globs", valNode)
+		}
+		return nil
+	})
+}
+
+// validateOperatorPolicyYAMLNodes pre-validates YAML sequence nodes in operator config.yaml
+// (projects.<path>.deny_globs, projects.<path>.egress_policy.allowed_providers, and
+// projects.<path>.egress_policy.allowed_hosts) before yaml.v3 decodes into Go slices.
+func validateOperatorPolicyYAMLNodes(doc *yaml.Node) error {
+	root, err := unwrapYAMLDocumentRoot(doc)
+	if err != nil {
+		return err
+	}
+	if root == nil {
+		return nil
+	}
+	active := map[*yaml.Node]bool{}
+	visits := 0
+	return walkYAMLMappingEntries("config.yaml", root, active, &visits, func(keyNode, valNode *yaml.Node) error {
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || isYAMLNullNode(keyNode) {
+			return nil
+		}
+		if keyNode.Value == "projects" {
+			return validateProjectsMappingYAMLNode("projects", valNode, active, &visits)
+		}
+		return nil
+	})
+}
+
+func validateProjectsMappingYAMLNode(section string, node *yaml.Node, active map[*yaml.Node]bool, visits *int) error {
+	return walkYAMLMappingEntries(section, node, active, visits, func(keyNode, valNode *yaml.Node) error {
+		projLabel := "<non-scalar>"
+		if keyNode != nil && keyNode.Kind == yaml.ScalarNode {
+			projLabel = fmt.Sprintf("%q", keyNode.Value)
+		}
+		return validateProjectEntryYAMLNode(fmt.Sprintf("%s[%s]", section, projLabel), valNode, active, visits)
+	})
+}
+
+func validateProjectEntryYAMLNode(section string, node *yaml.Node, active map[*yaml.Node]bool, visits *int) error {
+	return walkYAMLMappingEntries(section, node, active, visits, func(keyNode, valNode *yaml.Node) error {
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || isYAMLNullNode(keyNode) {
+			return nil
+		}
+		switch keyNode.Value {
+		case "deny_globs":
+			return validateYAMLPolicyStringSeq(section+".deny_globs", valNode)
+		case "egress_policy":
+			return validateEgressPolicyYAMLNode(section+".egress_policy", valNode, active, visits)
+		default:
+			return nil
+		}
+	})
+}
+
+func validateEgressPolicyYAMLNode(section string, node *yaml.Node, active map[*yaml.Node]bool, visits *int) error {
+	return walkYAMLMappingEntries(section, node, active, visits, func(keyNode, valNode *yaml.Node) error {
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || isYAMLNullNode(keyNode) {
+			return nil
+		}
+		switch keyNode.Value {
+		case "allowed_providers":
+			return validateYAMLPolicyStringSeq(section+".allowed_providers", valNode)
+		case "allowed_hosts":
+			return validateYAMLPolicyStringSeq(section+".allowed_hosts", valNode)
+		default:
+			return nil
+		}
+	})
+}
+
+func isYAMLNullNode(n *yaml.Node) bool {
+	return n == nil || (n.Kind == yaml.ScalarNode && (n.Tag == "!!null" || n.ShortTag() == "!!null"))
+}
+
+func unwrapYAMLDocumentRoot(doc *yaml.Node) (*yaml.Node, error) {
+	if doc == nil || doc.Kind == 0 {
+		return nil, nil
+	}
+	root := doc
+	if root.Kind == yaml.DocumentNode {
+		if len(root.Content) == 0 {
+			return nil, nil
+		}
+		root = root.Content[0]
+	}
+	root, err := dereferenceYAMLAlias(root)
+	if err != nil {
+		return nil, err
+	}
+	if isYAMLNullNode(root) {
+		return nil, nil
+	}
+	return root, nil
+}
+
+// walkYAMLMappingEntries visits every key/value entry in a YAML mapping node, following
+// aliases and !!merge (<<) references while guarding against cycles and exponential DAG bombs.
+func walkYAMLMappingEntries(
+	section string,
+	node *yaml.Node,
+	active map[*yaml.Node]bool,
+	visits *int,
+	visit func(keyNode, valNode *yaml.Node) error,
+) error {
+	var err error
+	node, err = dereferenceYAMLAlias(node)
+	if err != nil {
+		return fmt.Errorf("%s: %w", section, err)
+	}
+	if isYAMLNullNode(node) {
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return nil
+	}
+	if node.Tag == "!!null" || node.ShortTag() == "!!null" {
+		return fmt.Errorf("%s: mapping must not be tagged !!null", section)
+	}
+	if active[node] {
+		return fmt.Errorf("%s: cyclic YAML alias", section)
+	}
+	*visits++
+	if *visits > maxYAMLPolicyValidationVisits {
+		return fmt.Errorf("%s: YAML alias/merge expansion limit exceeded", section)
+	}
+	if len(node.Content)%2 != 0 {
+		return fmt.Errorf("%s: malformed YAML mapping", section)
+	}
+	active[node] = true
+	defer delete(active, node)
+
+	for i := 0; i < len(node.Content); i += 2 {
+		keyNode, kerr := dereferenceYAMLAlias(node.Content[i])
+		if kerr != nil {
+			return fmt.Errorf("%s: %w", section, kerr)
+		}
+		valNode := node.Content[i+1]
+		if keyNode != nil && keyNode.Kind == yaml.ScalarNode && (keyNode.Tag == "!!merge" || keyNode.ShortTag() == "!!merge") {
+			if merr := walkYAMLMergedMappings(section, valNode, active, visits, visit); merr != nil {
+				return merr
+			}
+			continue
+		}
+		if err := visit(keyNode, valNode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func walkYAMLMergedMappings(
+	section string,
+	node *yaml.Node,
+	active map[*yaml.Node]bool,
+	visits *int,
+	visit func(keyNode, valNode *yaml.Node) error,
+) error {
+	var err error
+	node, err = dereferenceYAMLAlias(node)
+	if err != nil {
+		return fmt.Errorf("%s: %w", section, err)
+	}
+	if node == nil {
+		return fmt.Errorf("%s: invalid YAML merge value", section)
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		return walkYAMLMappingEntries(section, node, active, visits, visit)
+	case yaml.SequenceNode:
+		if active[node] {
+			return fmt.Errorf("%s: cyclic YAML alias", section)
+		}
+		*visits++
+		if *visits > maxYAMLPolicyValidationVisits {
+			return fmt.Errorf("%s: YAML alias/merge expansion limit exceeded", section)
+		}
+		active[node] = true
+		defer delete(active, node)
+		for _, elem := range node.Content {
+			elem, err = dereferenceYAMLAlias(elem)
+			if err != nil {
+				return fmt.Errorf("%s: %w", section, err)
+			}
+			if elem == nil || elem.Kind != yaml.MappingNode {
+				return fmt.Errorf("%s: YAML merge sequence entries must be mappings", section)
+			}
+			if err := walkYAMLMappingEntries(section, elem, active, visits, visit); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s: YAML merge key must reference a mapping or sequence of mappings", section)
+	}
+}
+
+// validateYAMLPolicyStringSeq enforces fail-closed validation on a YAML sequence node
+// representing a security policy string list (deny_globs, allowed_providers, allowed_hosts).
+// Every element must be a non-null, non-empty scalar string (after resolving YAML aliases).
+func validateYAMLPolicyStringSeq(fieldPath string, node *yaml.Node) error {
+	var err error
+	node, err = dereferenceYAMLAlias(node)
+	if err != nil {
+		return fmt.Errorf("%s: %w", fieldPath, err)
+	}
+	if isYAMLNullNode(node) {
+		return nil
+	}
+	if node.Kind != yaml.SequenceNode {
+		return fmt.Errorf("%s: expected a YAML sequence of non-empty strings", fieldPath)
+	}
+	if node.Tag == "!!null" || node.ShortTag() == "!!null" {
+		return fmt.Errorf("%s: sequence must not be tagged !!null", fieldPath)
+	}
+	for i, rawElem := range node.Content {
+		elem, err := dereferenceYAMLAlias(rawElem)
+		if err != nil {
+			return fmt.Errorf("%s[%d]: %w", fieldPath, i, err)
+		}
+		if elem == nil {
+			return fmt.Errorf("%s[%d]: entry must not be null", fieldPath, i)
+		}
+		if elem.Kind != yaml.ScalarNode {
+			return fmt.Errorf("%s[%d]: expected string scalar, got %s", fieldPath, i, yamlNodeKindName(elem.Kind))
+		}
+		if elem.Tag == "!!null" || elem.ShortTag() == "!!null" {
+			return fmt.Errorf("%s[%d]: entry must not be null (YAML null or bare '-' list item is not allowed)", fieldPath, i)
+		}
+		if strings.TrimSpace(elem.Value) == "" {
+			return fmt.Errorf("%s[%d]: entry must not be empty or whitespace", fieldPath, i)
+		}
+	}
+	return nil
+}
+
+func yamlNodeKindName(kind yaml.Kind) string {
+	switch kind {
+	case yaml.MappingNode:
+		return "YAML mapping"
+	case yaml.SequenceNode:
+		return "YAML sequence"
+	case yaml.ScalarNode:
+		return "YAML scalar"
+	case yaml.DocumentNode:
+		return "YAML document"
+	case yaml.AliasNode:
+		return "YAML alias"
+	default:
+		return fmt.Sprintf("YAML node kind %d", kind)
+	}
 }
 
 func normalizeDenyGlobs(in []string) ([]string, error) {

@@ -983,3 +983,151 @@ func TestServe(t *testing.T) {}
 		}
 	}
 }
+
+func TestUnderstandingTotalsRequireExhaustiveAndExcludeHeuristicAPIsF004(t *testing.T) {
+	// 1. Capped verified sync indexing only 1 of 2 Go source files in pkg/mod MUST NOT emit
+	//    exact file/symbol/test totals as CONFIRMED (must route to INFERRED with indexed wording).
+	wsCapped := t.TempDir()
+	writeTestFiles(t, wsCapped, map[string]string{
+		"go.mod": "module example.com/f004cap\n\ngo 1.24\n",
+		"pkg/mod/a.go": `package mod
+
+type Alpha struct {
+	ID string
+}
+
+func First() {}
+`,
+		"pkg/mod/a_test.go": `package mod
+
+import "testing"
+
+func TestFirst(t *testing.T) {}
+`,
+		"pkg/mod/b.go": `package mod
+
+type Beta struct {
+	ID string
+}
+
+func Second() {}
+`,
+	})
+	sbCapped := newTestSandbox(t, wsCapped, nil)
+	gCapped, err := SyncGraph(context.Background(), sbCapped, nil, SyncOptions{
+		WorkspaceHash: "ws_f004_cap",
+		VerifyContent: true,
+		MaxFiles:      3, // walks go.mod, pkg/mod/a.go, pkg/mod/a_test.go and skips pkg/mod/b.go
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph capped failed: %v", err)
+	}
+	if gCapped.Complete || gCapped.AuthoritativeEnumeration {
+		t.Fatalf("precondition failed: expected incomplete/non-authoritative capped graph, got %+v", SummarizeGraph(gCapped))
+	}
+	if _, hasB := gCapped.Files["pkg/mod/b.go"]; hasB {
+		t.Fatalf("precondition failed: expected pkg/mod/b.go to be skipped under MaxFiles=3")
+	}
+
+	uCapped, err := BuildUnderstanding(sbCapped, gCapped, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("BuildUnderstanding capped failed: %v", err)
+	}
+
+	for _, cf := range uCapped.ConfirmedFacts {
+		if cf.ID == "fact:module:pkg/mod" || cf.ID == "fact:tests:pkg/mod" ||
+			strings.Contains(cf.Statement, "contains 2 file(s)") ||
+			strings.Contains(cf.Statement, "contains 1 file(s)") {
+			t.Fatalf("capped non-exhaustive sync must NOT confirm module/test inventory totals: %+v", cf)
+		}
+	}
+
+	var foundInferredMod, foundInferredTests bool
+	for _, ir := range uCapped.InferredRequirements {
+		if ir.ID == "fact:module:pkg/mod" {
+			foundInferredMod = true
+			if ir.EpistemicTier != types.EpistemicInferred || !strings.Contains(ir.Statement, "Indexed graph currently observes") {
+				t.Fatalf("unexpected non-exhaustive module claim: %+v", ir)
+			}
+		}
+		if ir.ID == "fact:tests:pkg/mod" {
+			foundInferredTests = true
+			if ir.EpistemicTier != types.EpistemicInferred || !strings.Contains(ir.Statement, "Indexed graph currently observes") {
+				t.Fatalf("unexpected non-exhaustive test claim: %+v", ir)
+			}
+		}
+	}
+	if !foundInferredMod || !foundInferredTests {
+		t.Fatalf("expected non-exhaustive module and test claims in InferredRequirements, got %+v", uCapped.InferredRequirements)
+	}
+
+	// 2. Complete verified Go graph with heuristic API selector calls (GET / AddTool / HandleFunc)
+	//    must NOT include heuristic NodeAPI entries in confirmed ExportedSymbols declaration counts.
+	wsFull := t.TempDir()
+	writeTestFiles(t, wsFull, map[string]string{
+		"go.mod": "module example.com/f004api\n\ngo 1.24\n",
+		"pkg/svc/svc.go": `package svc
+
+import "net/http"
+
+type ServiceItem struct {
+	ID string
+}
+
+type localRouter struct{}
+
+func (l localRouter) GET(p string, h any) {}
+func AddTool(name string)                 {}
+func helper()                             {}
+
+func StartService() {
+	var r localRouter
+	r.GET("/internal/fake1", nil)
+	r.GET("/internal/fake2", nil)
+	AddTool("local_helper_1")
+	AddTool("local_helper_2")
+	http.HandleFunc("/v1/real", nil)
+}
+`,
+		"pkg/svc/svc_test.go": `package svc
+
+import "testing"
+
+func TestStartService(t *testing.T) {}
+`,
+	})
+	sbFull := newTestSandbox(t, wsFull, nil)
+	gFull, err := SyncGraph(context.Background(), sbFull, nil, SyncOptions{
+		WorkspaceHash: "ws_f004_api",
+		VerifyContent: true,
+	})
+	if err != nil || !gFull.Complete {
+		t.Fatalf("SyncGraph full failed: err=%v sum=%+v", err, SummarizeGraph(gFull))
+	}
+
+	uFull, err := BuildUnderstanding(sbFull, gFull, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("BuildUnderstanding full failed: %v", err)
+	}
+	if len(uFull.APIs) != 5 {
+		t.Fatalf("expected 5 heuristic NodeAPI entries in uFull.APIs, got %d: %+v", len(uFull.APIs), uFull.APIs)
+	}
+	if len(uFull.Modules) != 1 || uFull.Modules[0].Module != "pkg/svc" {
+		t.Fatalf("expected single pkg/svc module summary, got %+v", uFull.Modules)
+	}
+	// Directly observed exported AST declarations in pkg/svc:
+	// ServiceItem (struct), GET (method), AddTool (func), StartService (func) => 4 (NOT 9).
+	if uFull.Modules[0].ExportedSymbols != 4 {
+		t.Fatalf("ExportedSymbols = %d, want 4 (must exclude 5 heuristic NodeAPI nodes)", uFull.Modules[0].ExportedSymbols)
+	}
+	var modConfirmed *types.UnderstandingClaim
+	for i := range uFull.ConfirmedFacts {
+		if uFull.ConfirmedFacts[i].ID == "fact:module:pkg/svc" {
+			modConfirmed = &uFull.ConfirmedFacts[i]
+			break
+		}
+	}
+	if modConfirmed == nil || !strings.Contains(modConfirmed.Statement, "4 exported declaration(s)") {
+		t.Fatalf("expected confirmed module fact with 4 exported declaration(s), got %+v (all=%+v)", modConfirmed, uFull.ConfirmedFacts)
+	}
+}

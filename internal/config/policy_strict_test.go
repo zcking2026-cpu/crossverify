@@ -1153,3 +1153,381 @@ func TestBatchAF005FilesystemCaseAwarenessAndMatcher(t *testing.T) {
 		})
 	})
 }
+
+func TestBatchAF001YAMLNullPolicyListItemsFailClosed(t *testing.T) {
+	base := t.TempDir()
+
+	t.Run("repo_crossverify_yaml_deny_globs", func(t *testing.T) {
+		badCases := []struct {
+			name    string
+			content string
+			wantErr string
+		}{
+			{
+				name:    "bare_dash_item",
+				content: "deny_globs:\n  -\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "explicit_null_item",
+				content: "deny_globs:\n  - null\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "flow_null_item",
+				content: "deny_globs: [null]\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "tilde_null_item",
+				content: "deny_globs:\n  - ~\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "title_and_upper_null_items",
+				content: "deny_globs:\n  - Null\n  - NULL\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "mixed_valid_and_bare_dash",
+				content: "deny_globs:\n  - \"secrets/**\"\n  -\n",
+				wantErr: "deny_globs[1]",
+			},
+			{
+				name:    "explicit_null_tag_on_item",
+				content: "deny_globs:\n  - !!null \"secrets/**\"\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "explicit_null_tag_on_sequence",
+				content: "deny_globs: !!null [\"secrets/**\"]\n",
+				wantErr: "deny_globs",
+			},
+			{
+				name:    "non_scalar_mapping_item",
+				content: "deny_globs:\n  - {pattern: \"*.key\"}\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "non_scalar_sequence_item",
+				content: "deny_globs:\n  - [\"*.key\"]\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "aliased_null_item",
+				content: "x_null: &n null\ndeny_globs:\n  - *n\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "aliased_sequence_with_bare_dash",
+				content: "x_list: &l\n  -\ndeny_globs: *l\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "merge_anchor_with_null_item",
+				content: "x_base: &b\n  deny_globs:\n    - null\n<<: *b\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name:    "merge_sequence_with_bare_dash",
+				content: "x_a: &a\n  verify_commands: {}\nx_b: &b\n  deny_globs:\n    -\n<<: [*a, *b]\n",
+				wantErr: "deny_globs[0]",
+			},
+		}
+
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ws := filepath.Join(base, "repo_bad_"+tc.name)
+				if err := os.MkdirAll(ws, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte(tc.content), 0o600); err != nil {
+					t.Fatalf("write .crossverify.yaml: %v", err)
+				}
+				rc, present, err := LoadWorkspaceRepoPolicyStrict(ws)
+				if err == nil || !present || rc != nil {
+					t.Fatalf("%s: expected fail-closed error (present=true, rc=nil), got rc=%+v present=%v err=%v", tc.name, rc, present, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("%s: expected error containing %q, got: %v", tc.name, tc.wantErr, err)
+				}
+				if _, rerr := ResolveWorkspacePolicyStrict(nil, ws); rerr == nil {
+					t.Fatalf("%s: expected ResolveWorkspacePolicyStrict to fail closed too", tc.name)
+				}
+			})
+		}
+
+		// Valid empty/null-field/aliased/quoted-literal cases still succeed.
+		validCases := []struct {
+			name      string
+			content   string
+			wantGlobs []string
+		}{
+			{name: "empty_sequence", content: "deny_globs: []\n", wantGlobs: nil},
+			{name: "null_field_implicit", content: "deny_globs:\n", wantGlobs: nil},
+			{name: "null_field_explicit", content: "deny_globs: null\n", wantGlobs: nil},
+			{name: "quoted_literal_null", content: "deny_globs:\n  - \"null\"\n", wantGlobs: []string{"null"}},
+			{
+				name:      "valid_merge_and_alias",
+				content:   "x_pat: &p \"secrets/**\"\nx_base: &b\n  deny_globs:\n    - *p\n<<: *b\n",
+				wantGlobs: []string{"secrets/**"},
+			},
+		}
+		for _, tc := range validCases {
+			t.Run("valid_"+tc.name, func(t *testing.T) {
+				ws := filepath.Join(base, "repo_valid_"+tc.name)
+				if err := os.MkdirAll(ws, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte(tc.content), 0o600); err != nil {
+					t.Fatalf("write .crossverify.yaml: %v", err)
+				}
+				rc, present, err := LoadWorkspaceRepoPolicyStrict(ws)
+				if err != nil || !present || rc == nil {
+					t.Fatalf("%s: unexpected error rc=%+v present=%v err=%v", tc.name, rc, present, err)
+				}
+				if !slices.Equal(rc.DenyGlobs, tc.wantGlobs) {
+					t.Fatalf("%s: DenyGlobs = %v, want %v", tc.name, rc.DenyGlobs, tc.wantGlobs)
+				}
+			})
+		}
+	})
+
+	t.Run("operator_config_yaml_policy_lists", func(t *testing.T) {
+		ws := filepath.Join(base, "OpRepo")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatalf("mkdir ws: %v", err)
+		}
+		wsYAMLKey := filepath.ToSlash(ws)
+
+		badCases := []struct {
+			name    string
+			content string
+			wantErr string
+		}{
+			// projects.<path>.deny_globs
+			{
+				name: "project_deny_globs_bare_dash",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      -\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name: "project_deny_globs_explicit_null",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - null\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name: "project_deny_globs_flow_null",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs: [null]\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name: "project_deny_globs_tilde",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - ~\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name: "project_deny_globs_blank_string",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - \"   \"\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name: "project_deny_globs_non_scalar",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - {glob: \"*.pem\"}\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name: "project_deny_globs_aliased_null",
+				content: "x_null: &n null\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - *n\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name: "project_deny_globs_via_project_merge",
+				content: "x_proj: &p\n  deny_globs:\n    -\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    <<: *p\n",
+				wantErr: "deny_globs[0]",
+			},
+			{
+				name: "project_deny_globs_via_projects_merge",
+				content: "x_projs: &ps\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs: [null]\nprojects:\n  <<: *ps\n",
+				wantErr: "deny_globs[0]",
+			},
+
+			// projects.<path>.egress_policy.allowed_providers
+			{
+				name: "allowed_providers_bare_dash",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        -\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+			{
+				name: "allowed_providers_explicit_null",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - null\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+			{
+				name: "allowed_providers_flow_null",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers: [null]\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+			{
+				name: "allowed_providers_mixed_valid_and_bare_dash",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - ollama\n        -\n",
+				wantErr: "egress_policy.allowed_providers[1]",
+			},
+			{
+				name: "allowed_providers_tilde",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - ~\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+			{
+				name: "allowed_providers_blank_string",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - \"\"\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+			{
+				name: "allowed_providers_non_scalar",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - {name: ollama}\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+			{
+				name: "allowed_providers_aliased_null",
+				content: "x_null: &n null\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - *n\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+			{
+				name: "allowed_providers_aliased_list",
+				content: "x_list: &l\n  -\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers: *l\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+			{
+				name: "allowed_providers_via_egress_merge",
+				content: "x_ep: &ep\n  allowed_providers:\n    - null\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      <<: *ep\n      local_only: true\n",
+				wantErr: "egress_policy.allowed_providers[0]",
+			},
+
+			// projects.<path>.egress_policy.allowed_hosts
+			{
+				name: "allowed_hosts_bare_dash",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        -\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+			{
+				name: "allowed_hosts_explicit_null",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - null\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+			{
+				name: "allowed_hosts_flow_null",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts: [null]\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+			{
+				name: "allowed_hosts_mixed_valid_and_null",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - 127.0.0.1:11434\n        - null\n",
+				wantErr: "egress_policy.allowed_hosts[1]",
+			},
+			{
+				name: "allowed_hosts_tilde",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - ~\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+			{
+				name: "allowed_hosts_blank_string",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - \"   \"\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+			{
+				name: "allowed_hosts_non_scalar",
+				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - [127.0.0.1]\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+			{
+				name: "allowed_hosts_aliased_null",
+				content: "x_null: &n null\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - *n\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+			{
+				name: "allowed_hosts_via_egress_merge_seq",
+				content: "x_ep1: &ep1\n  local_only: true\nx_ep2: &ep2\n  allowed_hosts:\n    -\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      <<: [*ep1, *ep2]\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+			{
+				name: "allowed_hosts_via_top_level_merge",
+				content: "x_root: &r\n  projects:\n    " + `"` + wsYAMLKey + `"` + ":\n      egress_policy:\n        allowed_hosts:\n          - null\n<<: *r\n",
+				wantErr: "egress_policy.allowed_hosts[0]",
+			},
+		}
+
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgPath := filepath.Join(base, "bad-op-"+tc.name+".yaml")
+				if err := os.WriteFile(cfgPath, []byte(tc.content), 0o600); err != nil {
+					t.Fatalf("write config.yaml: %v", err)
+				}
+				raw, err := LoadRaw(cfgPath)
+				if err == nil {
+					// If LoadRaw were ever to let this through, verify Resolve -> ResolveWorkspacePolicyStrict too.
+					cfg, _, rerr := raw.Resolve()
+					if rerr == nil {
+						_, perr := ResolveWorkspacePolicyStrict(cfg, ws)
+						t.Fatalf("%s: expected LoadRaw to fail closed, but LoadRaw succeeded and ResolveWorkspacePolicyStrict returned err=%v", tc.name, perr)
+					}
+					t.Fatalf("%s: expected LoadRaw to fail closed, got Resolve err=%v", tc.name, rerr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("%s: LoadRaw error = %v, want error containing %q", tc.name, err, tc.wantErr)
+				}
+				if _, lerr := Load(cfgPath); lerr == nil || !strings.Contains(lerr.Error(), tc.wantErr) {
+					t.Fatalf("%s: Load error = %v, want error containing %q", tc.name, lerr, tc.wantErr)
+				}
+			})
+		}
+
+		// Valid operator config using anchors, merges, empty sequences, and null optional sections
+		// succeeds cleanly through LoadRaw -> Resolve -> ResolveWorkspacePolicyStrict.
+		t.Run("valid_operator_yaml_roundtrip_to_resolve_strict", func(t *testing.T) {
+			otherWS := filepath.ToSlash(filepath.Join(base, "OtherRepo"))
+			validOpYAML := `x_base_ep: &base_ep
+  local_only: true
+  allowed_providers:
+    - Ollama
+  allowed_hosts:
+    - 127.0.0.1:11434
+x_base_globs: &base_globs
+  - "secrets/**"
+projects:
+  "` + wsYAMLKey + `":
+    deny_globs: *base_globs
+    egress_policy:
+      <<: *base_ep
+  "` + otherWS + `":
+    deny_globs: []
+    egress_policy: null
+models: []
+`
+			cfgPath := filepath.Join(base, "valid-op.yaml")
+			if err := os.WriteFile(cfgPath, []byte(validOpYAML), 0o600); err != nil {
+				t.Fatalf("write valid-op.yaml: %v", err)
+			}
+			raw, err := LoadRaw(cfgPath)
+			if err != nil {
+				t.Fatalf("LoadRaw(valid): %v", err)
+			}
+			cfg, _, err := raw.Resolve()
+			if err != nil {
+				t.Fatalf("Resolve(valid): %v", err)
+			}
+			pol, err := ResolveWorkspacePolicyStrict(cfg, ws)
+			if err != nil {
+				t.Fatalf("ResolveWorkspacePolicyStrict(valid): %v", err)
+			}
+			if !slices.Equal(pol.DenyGlobs, []string{"secrets/**"}) {
+				t.Fatalf("DenyGlobs = %v, want [secrets/**]", pol.DenyGlobs)
+			}
+			if !pol.EgressPolicy.LocalOnly ||
+				!slices.Equal(pol.EgressPolicy.AllowedProviders, []string{"ollama"}) ||
+				!slices.Equal(pol.EgressPolicy.AllowedHosts, []string{"127.0.0.1:11434"}) {
+				t.Fatalf("unexpected EgressPolicy: %+v", pol.EgressPolicy)
+			}
+		})
+	})
+}

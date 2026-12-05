@@ -996,3 +996,156 @@ func TestMatchGlobRecursiveMultiSegmentAndWalk(t *testing.T) {
 		}
 	})
 }
+
+func TestEscapedRecursiveDenyGlobValidationWalkAndRead(t *testing.T) {
+	escapedPatterns := []string{
+		`**/config/\[internal\].yaml`,
+		`\[secret\].txt`,
+		`**/config/\[INTERNAL\].YAML`,
+		`\[locked\].txt`,
+	}
+	for _, pat := range escapedPatterns {
+		if err := ValidateDenyGlob(pat); err != nil {
+			t.Fatalf("ValidateDenyGlob(%q) unexpected error: %v", pat, err)
+		}
+	}
+
+	// Verify matchGlob preserves POSIX backslash escapes on all platforms (including Windows)
+	// while normalizing filesystem separators in relSlash.
+	matchCases := []struct {
+		pattern string
+		path    string
+		want    bool
+	}{
+		{`**/config/\[internal\].yaml`, "services/billing/config/[internal].yaml", true},
+		{`**/config/\[internal\].yaml`, filepath.Join("services", "billing", "config", "[internal].yaml"), true},
+		{`**/config/\[internal\].yaml`, "config/[internal].yaml", true},
+		{`**/config/\[internal\].yaml`, "services/billing/config/public.yaml", false},
+		{`**/config/\[internal\].yaml`, "services/billing/config/i.yaml", false},
+		{`\[secret\].txt`, "[secret].txt", true},
+		{`\[secret\].txt`, "nested/[secret].txt", true},
+		{`\[secret\].txt`, filepath.Join("nested", "[secret].txt"), true},
+		{`\[secret\].txt`, "s.txt", false},
+		{`\[locked\].txt`, "[locked].txt", true},
+		{`\[locked\].txt`, "l.txt", false},
+	}
+	for _, tc := range matchCases {
+		if got := matchGlob(tc.pattern, tc.path); got != tc.want {
+			t.Fatalf("matchGlob(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)
+		}
+	}
+
+	ws := t.TempDir()
+	files := map[string]string{
+		"services/billing/config/[internal].yaml": "rate: 0.42\n",
+		"services/billing/config/public.yaml":     "rate: 1.00\n",
+		"[secret].txt":                            "top-secret\n",
+	}
+	for rel, body := range files {
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	sb, err := New(ws, nil, []string{`**/config/\[internal\].yaml`, `\[secret\].txt`})
+	if err != nil {
+		t.Fatalf("New sandbox: %v", err)
+	}
+
+	if !sb.IsSensitivePath("services/billing/config/[internal].yaml") {
+		t.Fatalf("expected IsSensitivePath(services/billing/config/[internal].yaml) == true")
+	}
+	if !sb.IsSensitivePath(filepath.Join("services", "billing", "config", "[internal].yaml")) {
+		t.Fatalf("expected IsSensitivePath with native separators for [internal].yaml == true")
+	}
+	if sb.IsSensitivePath("services/billing/config/public.yaml") {
+		t.Fatalf("expected IsSensitivePath(services/billing/config/public.yaml) == false")
+	}
+	if !sb.IsSensitivePath("[secret].txt") {
+		t.Fatalf("expected IsSensitivePath([secret].txt) == true")
+	}
+	if sb.isSensitiveDirSubtree("services/billing/config", "config") {
+		t.Fatalf("expected isSensitiveDirSubtree(services/billing/config, config) == false")
+	}
+
+	entries, truncated, err := sb.WalkWorkspaceFiles(0)
+	if err != nil || truncated {
+		t.Fatalf("WalkWorkspaceFiles: err=%v truncated=%v", err, truncated)
+	}
+	gotPaths := make([]string, 0, len(entries))
+	for _, e := range entries {
+		gotPaths = append(gotPaths, e.RelPath)
+	}
+	wantPaths := []string{"services/billing/config/public.yaml"}
+	if !reflect.DeepEqual(gotPaths, wantPaths) {
+		t.Fatalf("WalkWorkspaceFiles mismatch:\ngot =%v\nwant=%v", gotPaths, wantPaths)
+	}
+
+	if _, _, _, _, err := sb.ReadWorkspaceBytes("services/billing/config/[internal].yaml"); err == nil {
+		t.Fatalf("expected ReadWorkspaceBytes(services/billing/config/[internal].yaml) to fail closed")
+	}
+	if _, _, _, _, err := sb.ReadWorkspaceBytes("[secret].txt"); err == nil {
+		t.Fatalf("expected ReadWorkspaceBytes([secret].txt) to fail closed")
+	}
+	data, _, relSlash, _, err := sb.ReadWorkspaceBytes("services/billing/config/public.yaml")
+	if err != nil {
+		t.Fatalf("expected ReadWorkspaceBytes(services/billing/config/public.yaml) to succeed, got %v", err)
+	}
+	if relSlash != "services/billing/config/public.yaml" || string(data) != files["services/billing/config/public.yaml"] {
+		t.Fatalf("unexpected ReadWorkspaceBytes result for public.yaml: rel=%q data=%q", relSlash, string(data))
+	}
+
+	t.Run("case_insensitive_escaped_and_non_default_single_segment", func(t *testing.T) {
+		ws2 := t.TempDir()
+		files2 := map[string]string{
+			"services/billing/config/[internal].yaml": "rate: 0.42\n",
+			"services/billing/config/public.yaml":     "rate: 1.00\n",
+			"[locked].txt":                            "locked\n",
+			"l.txt":                                   "allowed\n",
+		}
+		for rel, body := range files2 {
+			full := filepath.Join(ws2, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+
+		sb2, err := New(ws2, nil, []string{`**/config/\[INTERNAL\].YAML`, `\[LOCKED\].TXT`})
+		if err != nil {
+			t.Fatalf("New sandbox: %v", err)
+		}
+		if !sb2.IsSensitivePath("services/billing/config/[internal].yaml") {
+			t.Fatalf("expected lowercased escaped recursive glob to match services/billing/config/[internal].yaml")
+		}
+		if !sb2.IsSensitivePath("[locked].txt") {
+			t.Fatalf("expected lowercased escaped single-segment glob to match [locked].txt")
+		}
+		if sb2.IsSensitivePath("l.txt") || sb2.IsSensitivePath("services/billing/config/public.yaml") {
+			t.Fatalf("expected non-matching files not to be flagged sensitive")
+		}
+		entries2, trunc2, err := sb2.WalkWorkspaceFiles(0)
+		if err != nil || trunc2 {
+			t.Fatalf("WalkWorkspaceFiles: err=%v trunc=%v", err, trunc2)
+		}
+		got2 := make([]string, 0, len(entries2))
+		for _, e := range entries2 {
+			got2 = append(got2, e.RelPath)
+		}
+		want2 := []string{"l.txt", "services/billing/config/public.yaml"}
+		if !reflect.DeepEqual(got2, want2) {
+			t.Fatalf("WalkWorkspaceFiles mismatch:\ngot =%v\nwant=%v", got2, want2)
+		}
+		for _, denied := range []string{"services/billing/config/[internal].yaml", "[locked].txt"} {
+			if _, _, _, _, err := sb2.ReadWorkspaceBytes(denied); err == nil {
+				t.Fatalf("expected ReadWorkspaceBytes(%q) to fail closed", denied)
+			}
+		}
+	})
+}

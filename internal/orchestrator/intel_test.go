@@ -307,6 +307,7 @@ func TestWorkflowCommitPointReplayLegacyReverifyAndAutonomyTightening(t *testing
 		resp1.WorkflowPlan.Depth != types.WorkflowDepthDeep ||
 		!resp1.WorkflowPlan.EnableDiscovery ||
 		!resp1.WorkflowPlan.EnableImpactAnalysis ||
+		resp1.WorkflowPlan.UseKnowledgeGraph ||
 		resp1.WorkflowPlan.EffectiveAutonomyMode != intel.AutonomyModeAutonomous {
 		t.Fatalf("unexpected initial WorkflowPlan: %+v", resp1.WorkflowPlan)
 	}
@@ -3465,5 +3466,1122 @@ func TestCrossSessionRefsIgnoreUnresolvedEvidenceProse(t *testing.T) {
 	ref := qResp.QueryResult.CrossSessionRefs[0]
 	if ref.CanonicalID != "fnd:structured:1" || len(ref.SafePaths) != 1 || ref.SafePaths[0] != "pkg/app.go" {
 		t.Fatalf("unexpected CrossSessionRef: %+v", ref)
+	}
+}
+
+func extractPromptUntrustedJSONSection[T any](t *testing.T, wireBody, label string) T {
+	t.Helper()
+	var payload struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(wireBody), &payload); err != nil {
+		t.Fatalf("unmarshal wire payload: %v", err)
+	}
+	marker := fmt.Sprintf(`label=%q data_only="true">`, label)
+	var last T
+	found := false
+	for _, m := range payload.Messages {
+		if m.Role != "user" {
+			continue
+		}
+		idx := strings.Index(m.Content, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := m.Content[idx+len(marker):]
+		end := strings.Index(rest, "</untrusted_data_")
+		if end < 0 {
+			t.Fatalf("unclosed %s tag in prompt:\n%s", label, m.Content)
+		}
+		rawJSON := strings.TrimSpace(rest[:end])
+		var out T
+		if err := json.Unmarshal([]byte(rawJSON), &out); err != nil {
+			t.Fatalf("unmarshal %s JSON: %v\nraw:\n%s", label, err, rawJSON)
+		}
+		last = out
+		found = true
+	}
+	if found {
+		return last
+	}
+	t.Fatalf("%s block not found in wire payload:\n%s", label, wireBody)
+	var zero T
+	return zero
+}
+
+func TestDenyPolicy4RoundRetainedThenArchivedPreservesD1ProvenanceAndScrubsOnWire(t *testing.T) {
+	ws := t.TempDir()
+	const proprietarySecret = "PROPRIETARY_ARCHIVE_SECRET_444"
+
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/batchcf001\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "secrets"), 0o700); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	appSrc := strings.Join([]string{
+		"package pkg",
+		"",
+		"func App3() {}",
+		"func App4() {}",
+		"func App5() {}",
+		"func App6() {}",
+		"func App7() {}",
+		"func App8() {}",
+		"func App9() {}",
+		"func App10() {}",
+		"func App11() {}",
+		"func App12() string { return \"app\" }",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte(appSrc), 0o600); err != nil {
+		t.Fatalf("write pkg/app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "secrets", "rules.go"), []byte("package secrets\n\nconst Rule = \""+proprietarySecret+"\"\n"), 0o600); err != nil {
+		t.Fatalf("write secrets/rules.go: %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		phase       atomic.Int32
+		roundBodies = map[int32][]string{}
+	)
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodyStr := string(raw)
+		curPhase := phase.Load()
+		mu.Lock()
+		roundBodies[curPhase] = append(roundBodies[curPhase], bodyStr)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		hasToolResult := strings.Contains(bodyStr, `"role":"tool"`)
+
+		switch curPhase {
+		case 1:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r1_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`}},
+								{"id": "r1_t2", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"secrets/rules.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			r1 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Found option issues",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Blocked by findings",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "RISKY", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "B", Title: "Opt B", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  3,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						OptionID:               "A",
+						Location:               "pkg/app.go:12",
+						Summary:                "Option A bypasses " + proprietarySecret,
+						Evidence:               "Quoted secret: " + proprietarySecret,
+						CounterexampleOrImpact: "Caller leaks " + proprietarySecret,
+						WhyTestsMissedIt:       "No test asserts " + proprietarySecret,
+						MinimalFix:             "Enforce " + proprietarySecret,
+					},
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "B",
+						Location:               "pkg/app.go:12",
+						Summary:                "Safe option B note",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Minor B note",
+					},
+				},
+			}
+			b, _ := json.Marshal(r1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 60, "total_tokens": 160},
+			})
+			return
+
+		case 2:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r2_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			// Round 2 keeps Option A & B; reviewer omits F-001 so Gate Rule 1 restores it verbatim (retaining D1 provenance),
+			// while Evaluator advances st.EvaluatedDenyPolicyDigest to D2.
+			r2 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Round 2 under D2 with A and B retained",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Still evaluating",
+					Options: []types.OptionAssessment{
+						{OptionID: "A", Title: "Opt A", Feasibility: "RISKY", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "B", Title: "Opt B", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "B",
+						Location:               "pkg/app.go:12",
+						Summary:                "Fresh D2 option B note",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Minor B note",
+					},
+				},
+			}
+			b, _ := json.Marshal(r2)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+			return
+
+		default:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": fmt.Sprintf("r%d_t1", curPhase), "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			rN := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           fmt.Sprintf("Round %d after option A removed", curPhase),
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "N/A",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				OptionEvaluation: &types.OptionEvaluation{
+					RecommendedOption: "",
+					Rationale:         "Only B and C remain",
+					Options: []types.OptionAssessment{
+						{OptionID: "B", Title: "Opt B", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+						{OptionID: "C", Title: "Opt C", Feasibility: "VIABLE", CodebaseEvidence: []string{"pkg/app.go:12"}},
+					},
+				},
+				Findings: []types.Finding{
+					{
+						ID:                     "F-002",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						OptionID:               "B",
+						Location:               "pkg/app.go:12",
+						Summary:                "Fresh D2 option B note",
+						Evidence:               "pkg/app.go:12",
+						CounterexampleOrImpact: "Minor B note",
+					},
+				},
+			}
+			b, _ := json.Marshal(rN)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"f001prov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 10,
+		},
+	}
+	cfg.Models = []types.ModelConfig{{
+		Alias:     "f001-model",
+		Family:    "openai",
+		Engine:    "multi-provider",
+		Provider:  "f001prov",
+		Model:     "gpt-f001",
+		APIFormat: config.APIFormatOpenAIChat,
+	}}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// Round 1 under D1.
+	r1Resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Evaluate options A, B, and C",
+		AuditType:     types.AuditOptionSelection,
+		ArtifactText:  "Choose between A, B, and C",
+		Options: []types.CandidateOption{
+			{ID: "A", Title: "Opt A", Summary: "Option A"},
+			{ID: "B", Title: "Opt B", Summary: "Option B"},
+			{ID: "C", Title: "Opt C", Summary: "Option C"},
+		},
+		FocusPaths:        []string{"pkg/app.go", "secrets/rules.go"},
+		CallerFamily:      "anthropic",
+		Models:            []string{"f001-model"},
+		UseKnowledgeGraph: boolPtr(true),
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil || r1Resp.Status != types.JobCompleted || r1Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 failed: err=%v resp=%+v", err, r1Resp)
+	}
+	r1Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 1 session: %v", err)
+	}
+	d1 := r1Sess.GraphContextDenyPolicyDigest
+	if d1 == "" {
+		t.Fatalf("expected non-empty D1")
+	}
+
+	// Tighten deny policy before Round 2 -> D2.
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"secrets/**\"\n"), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml: %v", err)
+	}
+
+	// Round 2 under D2: keep Option A so F-001 survives with D1 provenance while EvaluatedDenyPolicyDigest advances to D2.
+	phase.Store(2)
+	r2Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Round 2 keeps A and B under tightened deny policy",
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil || r2Resp.Status != types.JobCompleted || r2Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 2 failed: err=%v resp=%+v", err, r2Resp)
+	}
+	r2Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 2 session: %v", err)
+	}
+	d2 := r2Sess.GraphContextDenyPolicyDigest
+	if d2 == "" || d2 == d1 {
+		t.Fatalf("expected D2 != D1, got d1=%q d2=%q", d1, d2)
+	}
+	if got := r2Sess.Reviewers["f001-model"].EvaluatedDenyPolicyDigest; got != d2 {
+		t.Fatalf("expected Round 2 EvaluatedDenyPolicyDigest=%q, got %q", d2, got)
+	}
+	if !r2Sess.DenyPolicyChanged {
+		t.Fatalf("expected DenyPolicyChanged=true after Round 2")
+	}
+	if got := r2Sess.FindingDenyDigests[activeFindingDenyKey("f001-model", types.Finding{ID: "F-001"})]; got != d1 {
+		t.Fatalf("expected surviving F-001 active provenance=%q (D1), got %q", d1, got)
+	}
+
+	// Round 3 under D2: remove Option A so F-001 is archived!
+	phase.Store(3)
+	r3Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Removed Option A; evaluate B and C",
+		Options: []types.CandidateOption{
+			{ID: "B", Title: "Opt B", Summary: "Option B"},
+			{ID: "C", Title: "Opt C", Summary: "Option C"},
+		},
+		WaitSeconds: intPtr(10),
+	}, nil)
+	if err != nil || r3Resp.Status != types.JobCompleted {
+		t.Fatalf("Round 3 failed: err=%v resp=%+v", err, r3Resp)
+	}
+	r3Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 3 session: %v", err)
+	}
+	archKey := archivedFindingDenyKey("f001-model", types.Finding{ID: "F-001", OptionID: "A"})
+	if got := r3Sess.FindingDenyDigests[archKey]; got != d1 {
+		t.Fatalf("F-001 regression: expected archived provenance to retain D1 (%q), got %q (D2=%q)", d1, got, d2)
+	}
+	if _, stillActive := r3Sess.FindingDenyDigests[activeFindingDenyKey("f001-model", types.Finding{ID: "F-001"})]; stillActive {
+		t.Fatalf("expected active key for archived F-001 to be deleted")
+	}
+
+	// Round 4 under D2: archived F-001 MUST STILL have its summary scrubbed on the wire!
+	phase.Store(4)
+	r4Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Round 4 check",
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil || r4Resp.Status != types.JobCompleted {
+		t.Fatalf("Round 4 failed: err=%v resp=%+v", err, r4Resp)
+	}
+
+	mu.Lock()
+	r2Bodies := append([]string(nil), roundBodies[2]...)
+	r3Bodies := append([]string(nil), roundBodies[3]...)
+	r4Bodies := append([]string(nil), roundBodies[4]...)
+	mu.Unlock()
+	for roundIdx, bodies := range map[int][]string{2: r2Bodies, 3: r3Bodies, 4: r4Bodies} {
+		if len(bodies) == 0 {
+			t.Fatalf("expected non-empty HTTP payloads for Round %d", roundIdx)
+		}
+		for turnIdx, wire := range bodies {
+			for _, forbidden := range []string{proprietarySecret, "secrets/rules.go", "rules.go"} {
+				if strings.Contains(wire, forbidden) {
+					t.Fatalf("Round %d turn %d wire leaked forbidden string %q:\n%s", roundIdx, turnIdx+1, forbidden, wire)
+				}
+			}
+		}
+	}
+
+	r4Arch := extractPromptUntrustedJSONSection[[]types.Finding](t, r4Bodies[0], "archived_findings")
+	if len(r4Arch) != 1 || r4Arch[0].ID != "F-001" {
+		t.Fatalf("expected archived F-001 in Round 4 archived_findings, got %+v", r4Arch)
+	}
+	if r4Arch[0].Location != "pkg/app.go:12" || r4Arch[0].Summary != redactedDenyPolicyNotice {
+		t.Fatalf("expected Round 4 archived F-001 to keep safe location and redact summary, got %+v", r4Arch[0])
+	}
+
+	// Also verify unknown origin provenance is NEVER fabricated as D2 when active key is absent.
+	unknownSess := &persistence.Session{
+		GraphContextDenyPolicyDigest: d2,
+		DenyPolicyChanged:            true,
+		ReviewerOrder:                []string{"f001-model"},
+		Reviewers: map[string]*persistence.ReviewerState{
+			"f001-model": {
+				Model:                     cfg.Models[0],
+				EvaluatedDenyPolicyDigest: d2,
+				LatestVerdict:             types.VerdictFail,
+				LatestResult:              &types.RoundResult{Verdict: types.VerdictFail},
+			},
+		},
+		FindingDenyDigests: map[string]string{},
+	}
+	commitCompletedRound(
+		unknownSess,
+		[]modelExecResult{{
+			alias:   "f001-model",
+			outcome: engine.RoundOutcome{UsedModel: cfg.Models[0]},
+		}},
+		map[string]*preparedReviewerResult{
+			"f001-model": {
+				model:         cfg.Models[0],
+				latestVerdict: types.VerdictFail,
+				latestResult:  &types.RoundResult{Verdict: types.VerdictFail},
+			},
+		},
+		nil,
+		types.RoundTelemetry{},
+		nil,
+		nil,
+		false,
+		"",
+		1,
+		true,
+		roundLaunchOptions{
+			expectedDenyPolicyDigest: d2,
+			pendingArchivedBy: map[string][]types.Finding{
+				"f001-model": {{
+					ID:       "F-UNKNOWN",
+					Stage:    3,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusWithdrawn,
+					OptionID: "Z",
+					Location: "pkg/app.go:12",
+					Summary:  "Should stay scrubbed " + proprietarySecret,
+				}},
+			},
+		},
+		time.Now().UTC(),
+	)
+	unknownArchKey := archivedFindingDenyKey("f001-model", types.Finding{ID: "F-UNKNOWN", OptionID: "Z"})
+	if got := unknownSess.FindingDenyDigests[unknownArchKey]; got != "" {
+		t.Fatalf("expected unknown-origin archived finding to leave provenance empty, got %q", got)
+	}
+	sbD2, _, _, _, err := buildStrictWorkspaceSandbox(ws, types.AuditOptionSelection, cfg)
+	if err != nil {
+		t.Fatalf("buildStrictWorkspaceSandbox: %v", err)
+	}
+	scrubbedUnknown := scrubOutboundFindingsForGraphPolicy(unknownSess, "f001-model", sbD2, d2, unknownSess.Reviewers["f001-model"].ArchivedFindings, true, nil, nil, nil)
+	if len(scrubbedUnknown) != 1 || scrubbedUnknown[0].Summary != redactedDenyPolicyNotice {
+		t.Fatalf("expected unknown-origin archived finding to remain scrubbed when DenyPolicyChanged=true, got %+v", scrubbedUnknown)
+	}
+}
+
+func TestDenyPolicyReverifyScrubsFailedCommandArgsAndOutputOnWire(t *testing.T) {
+	ws := t.TempDir()
+	const failedCmdSecret = "FAILED_CMD_FIXTURE_SECRET_888"
+
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/batchcf002\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "secrets"), 0o700); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc App() string { return \"ok\" }\n"), 0o600); err != nil {
+		t.Fatalf("write pkg/app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "secrets", "vault.go"), []byte("package secrets\n\nconst Key = \"v\"\n"), 0o600); err != nil {
+		t.Fatalf("write secrets/vault.go: %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		phase       atomic.Int32
+		roundBodies = map[int32][]string{}
+	)
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodyStr := string(raw)
+		curPhase := phase.Load()
+		mu.Lock()
+		roundBodies[curPhase] = append(roundBodies[curPhase], bodyStr)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		hasToolResult := strings.Contains(bodyStr, `"role":"tool"`)
+
+		if !hasToolResult {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{
+							{"id": fmt.Sprintf("r%d_t1", curPhase), "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`}},
+						},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+			})
+			return
+		}
+
+		if curPhase == 1 {
+			r1 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Round 1 failing finding",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:3"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "SOLID",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+				},
+				Findings: []types.Finding{{
+					ID:                     "F-001",
+					Stage:                  2,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "pkg/app.go:3",
+					Summary:                "Initial bug",
+					Evidence:               "pkg/app.go:3",
+					CounterexampleOrImpact: "Returns constant",
+				}},
+			}
+			b, _ := json.Marshal(r1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+			return
+		}
+
+		// Rounds 2 & 3 claim PASS with F-001 FIXED and NO commands run: Gate Rule 2 MUST reject PASS
+		// because the unredacted server-side FailedVerifyCmds record remains intact!
+		rNext := types.RoundResult{
+			Verdict:           types.VerdictPass,
+			Summary:           "Claiming pass without re-running failed test command",
+			DerivedInvariants: testPassInvariants(),
+			Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "pkg/app.go:3"}},
+			Stage2CodeAndTests: types.Stage2Result{
+				TestIntegrityStatus:   "SOLID",
+				CommandsRun:           []types.ExecutedCommandResult{},
+				RequestedHostCommands: []string{},
+			},
+			Findings: []types.Finding{{
+				ID:                     "F-001",
+				Stage:                  2,
+				Severity:               types.SeverityHigh,
+				Status:                 types.StatusFixed,
+				Location:               "pkg/app.go:3",
+				Summary:                "Initial bug",
+				Evidence:               "pkg/app.go:3",
+				CounterexampleOrImpact: "Returns constant",
+			}},
+		}
+		b, _ := json.Marshal(rNext)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": string(b)},
+			}},
+			"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+		})
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Defaults.MaxRounds = 5
+	cfg.Providers = map[string]config.ProviderConfig{
+		"f002prov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 10,
+		},
+	}
+	cfg.Models = []types.ModelConfig{{
+		Alias:     "f002-model",
+		Family:    "openai",
+		Engine:    "multi-provider",
+		Provider:  "f002prov",
+		Model:     "gpt-f002",
+		APIFormat: config.APIFormatOpenAIChat,
+	}}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	r1Resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Verify pkg/app.go",
+		AuditType:         types.AuditCodeDelivery,
+		DeliveryMode:      types.DeliveryPreCommit,
+		FocusPaths:        []string{"pkg/app.go"},
+		CallerFamily:      "anthropic",
+		Models:            []string{"f002-model"},
+		UseKnowledgeGraph: boolPtr(true),
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil || r1Resp.Status != types.JobCompleted || r1Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 failed: err=%v resp=%+v", err, r1Resp)
+	}
+
+	// Seed a persisted Round 1 failed command whose Command args and Output contain failedCmdSecret.
+	if _, err := store.Update(r1Resp.AuditID, func(s *persistence.Session) error {
+		st := s.Reviewers["f002-model"]
+		if st == nil {
+			return fmt.Errorf("missing reviewer state")
+		}
+		st.FailedVerifyCmds = []types.ExecutedCommandResult{{
+			CommandID: "test",
+			Command:   []string{"go", "test", "-run", failedCmdSecret, "./..."},
+			Status:    "executed",
+			ExitCode:  1,
+			Output:    "--- FAIL: TestSecretCheck\nleaked stdout: " + failedCmdSecret + "\n",
+		}}
+		st.FailedVerifyCmdsTracked = true
+		return nil
+	}); err != nil {
+		t.Fatalf("seed FailedVerifyCmds: %v", err)
+	}
+
+	// Tighten deny policy before Round 2 -> forces cold start!
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"secrets/**\"\n"), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml: %v", err)
+	}
+
+	phase.Store(2)
+	r2Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Fixed pkg/app.go",
+		ColdStart:      false,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil || r2Resp.Status != types.JobCompleted {
+		t.Fatalf("Round 2 failed: err=%v resp=%+v", err, r2Resp)
+	}
+	if r2Resp.Verdict != types.VerdictFail {
+		t.Fatalf("expected Gate Rule 2 to block PASS due to uncleared FailedVerifyCmds, got %s", r2Resp.Verdict)
+	}
+
+	// Round 3 under same D2 (policyMismatchBy=false, DenyPolicyChanged=true): still scrubs carried-over failed command!
+	phase.Store(3)
+	r3Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Round 3 check",
+		ColdStart:      false,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil || r3Resp.Status != types.JobCompleted || r3Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 3 failed: err=%v resp=%+v", err, r3Resp)
+	}
+
+	mu.Lock()
+	r2Bodies := append([]string(nil), roundBodies[2]...)
+	r3Bodies := append([]string(nil), roundBodies[3]...)
+	mu.Unlock()
+	for roundIdx, bodies := range map[int][]string{2: r2Bodies, 3: r3Bodies} {
+		if len(bodies) == 0 {
+			t.Fatalf("expected non-empty HTTP payloads for Round %d", roundIdx)
+		}
+		for turnIdx, wire := range bodies {
+			if strings.Contains(wire, failedCmdSecret) {
+				t.Fatalf("Round %d turn %d outbound HTTP wire leaked failed command secret %q:\n%s", roundIdx, turnIdx+1, failedCmdSecret, wire)
+			}
+		}
+		type wireFailedCmd struct {
+			CommandID  string   `json:"command_id"`
+			Command    []string `json:"command"`
+			Status     string   `json:"status"`
+			ExitCode   int      `json:"exit_code"`
+			OutputTail string   `json:"output_tail"`
+		}
+		items := extractPromptUntrustedJSONSection[[]wireFailedCmd](t, bodies[0], "prior_failed_commands")
+		if len(items) != 1 {
+			t.Fatalf("Round %d expected 1 prior_failed_commands entry, got %+v", roundIdx, items)
+		}
+		if items[0].CommandID != "test" || items[0].ExitCode != 1 || items[0].Status != "executed" ||
+			len(items[0].Command) != 1 || items[0].Command[0] != redactedDenyPolicyNotice ||
+			items[0].OutputTail != redactedDenyPolicyNotice {
+			t.Fatalf("Round %d unexpected scrubbed prior_failed_commands item: %+v", roundIdx, items[0])
+		}
+	}
+
+	// Verify server-side FailedVerifyCmds stayed intact and unredacted for Gate Rule 2!
+	r3Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 3 session: %v", err)
+	}
+	srvFailed := r3Sess.Reviewers["f002-model"].FailedVerifyCmds
+	if len(srvFailed) != 1 ||
+		srvFailed[0].CommandID != "test" ||
+		len(srvFailed[0].Command) != 5 ||
+		srvFailed[0].Command[3] != failedCmdSecret ||
+		!strings.Contains(srvFailed[0].Output, failedCmdSecret) {
+		t.Fatalf("expected server-side FailedVerifyCmds to remain unredacted, got %+v", srvFailed)
+	}
+}
+
+func TestBeforeSendLocalOnlyAllowsLocalFallbackOnProjectAndStartAudit(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/batchcf003\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\n// App runs local logic.\nfunc App() string { return \"ok\" }\n"), 0o600); err != nil {
+		t.Fatalf("write pkg/app.go: %v", err)
+	}
+
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "anthropic")
+
+	var (
+		localCalls atomic.Int32
+		mode       atomic.Value // "understand" | "audit_pass" | "audit_drift"
+	)
+	mode.Store("understand")
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := localCalls.Add(1)
+		curMode, _ := mode.Load().(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch curMode {
+		case "understand":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"purpose_summary":"Local fallback understanding","inferred_requirements":[{"statement":"App returns ok","epistemic_tier":"INFERRED","evidence_refs":["pkg/app.go"]}]}`,
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+			})
+		case "audit_pass":
+			raw, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(raw), `"role":"tool"`) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{{
+								"id":       "pass_read_1",
+								"type":     "function",
+								"function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`},
+							}},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 15, "total_tokens": 55},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"PASS","summary":"verified via local fallback","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"pkg/app.go:4"}],"stage1_plan_checks":[{"requirement":"r1","status":"IMPLEMENTED","evidence":"pkg/app.go:4"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]}}`,
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+			})
+		case "audit_drift":
+			if n > 1 {
+				t.Errorf("Turn %d must NEVER reach localSrv after mid-round policy drift", n)
+				http.Error(w, "drift abort expected", http.StatusInternalServerError)
+				return
+			}
+			if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"secrets/**\"\n"), 0o600); err != nil {
+				t.Errorf("write .crossverify.yaml during Turn 1: %v", err)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":       "drift_1",
+							"type":     "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"pkg/app.go"}`},
+						}},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 15, "total_tokens": 55},
+			})
+		}
+	}))
+	defer localSrv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	normWS, err := config.NormalizeWorkspacePath(ws)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"remote_openai": {
+			Type:                      config.ProviderTypeOpenAICompat,
+			BaseURL:                   "https://api.openai.com/v1",
+			APIKey:                    "remote-key",
+			APIFormat:                 config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds:     5,
+			BillingOverheadMultiplier: 1.0,
+		},
+		"local_magpie": {
+			Type:                      config.ProviderTypeMagpie,
+			BaseURL:                   localSrv.URL,
+			APIKey:                    "local-key",
+			APIFormat:                 config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds:     5,
+			BillingOverheadMultiplier: 1.0,
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:     "remote-primary",
+			Family:    "openai",
+			Engine:    "multi-provider",
+			Provider:  "remote_openai",
+			Model:     "gpt-remote",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1.0, OutputPer1M: 2.0, FixedPerCallUSD: 0.001},
+		},
+		{
+			Alias:     "local-fallback",
+			Family:    "qwen",
+			Engine:    "multi-provider",
+			Provider:  "local_magpie",
+			Model:     "qwen-local",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 0.1, OutputPer1M: 0.2, FixedPerCallUSD: 0.0005},
+		},
+	}
+	cfg.Projects[normWS] = config.ProjectConfig{
+		EgressPolicy: &config.EgressPolicy{
+			LocalOnly: true,
+		},
+	}
+
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// 1. Model-backed Service.Project(understand) succeeds via allowed local fallback.
+	uResp, err := svc.Project(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspacePath: ws,
+		UseModel:      true,
+		CostBudgetUSD: 5.0,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(understand, use_model=true) with local fallback failed: %v", err)
+	}
+	if uResp.Understanding == nil || uResp.Understanding.PurposeSummary != "Local fallback understanding" {
+		t.Fatalf("unexpected Project understanding result: %+v", uResp.Understanding)
+	}
+	if got := localCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 local fallback HTTP call for Project(understand), got %d", got)
+	}
+
+	// 2. Graph-enabled StartAudit (auto-routed, failover enabled) succeeds via allowed local fallback.
+	mode.Store("audit_pass")
+	localCalls.Store(0)
+	aResp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Verify pkg/app.go under local_only with local fallback",
+		AuditType:         types.AuditDesignOrPlan,
+		ArtifactText:      "Design for pkg/app.go",
+		CallerFamily:      "anthropic",
+		UseKnowledgeGraph: boolPtr(true),
+		CostBudgetUSD:     5.0,
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit with local fallback failed: %v", err)
+	}
+	if aResp.Status != types.JobCompleted || aResp.Verdict != types.VerdictPass {
+		t.Fatalf("expected StartAudit PASS via local fallback, got status=%s verdict=%s err=%q", aResp.Status, aResp.Verdict, aResp.Error)
+	}
+	if got := localCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 local fallback HTTP calls (read_file + PASS) for StartAudit, got %d", got)
+	}
+	if aResp.LatestTelemetry == nil || len(aResp.LatestTelemetry.Attempts) != 2 ||
+		aResp.LatestTelemetry.Attempts[0].ModelAlias != "remote-primary" || aResp.LatestTelemetry.Attempts[0].Succeeded ||
+		aResp.LatestTelemetry.Attempts[1].ModelAlias != "local-fallback" || !aResp.LatestTelemetry.Attempts[1].Succeeded {
+		t.Fatalf("expected remote-primary blocked and local-fallback succeeded in telemetry, got %+v", aResp.LatestTelemetry)
+	}
+
+	// 3. Mid-round policy drift STILL aborts fail-closed before Turn 2 even on the allowed local fallback.
+	mode.Store("audit_drift")
+	localCalls.Store(0)
+	driftResp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Detect mid-round policy drift on local fallback",
+		AuditType:         types.AuditDesignOrPlan,
+		ArtifactText:      "Design for pkg/app.go",
+		CallerFamily:      "anthropic",
+		UseKnowledgeGraph: boolPtr(true),
+		CostBudgetUSD:     5.0,
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit(drift) returned unexpected top-level error: %v", err)
+	}
+	if driftResp.Status != types.JobFailed || !strings.Contains(strings.ToLower(driftResp.Error), "policy") {
+		t.Fatalf("expected JobFailed with policy-drift error, got status=%s err=%q", driftResp.Status, driftResp.Error)
+	}
+	if got := localCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 HTTP call (Turn 2 blocked by BeforeSend), got %d", got)
+	}
+}
+
+func TestWorkflowStartAuditPersistsResolvedUseKnowledgeGraph(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/batchcf004\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc App() string { return \"ok\" }\n"), 0o600); err != nil {
+		t.Fatalf("write pkg/app.go: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		capturedBodies []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		capturedBodies = append(capturedBodies, string(raw))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"clean","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"inline:1"}],"stage1_plan_checks":[{"requirement":"r1","status":"IMPLEMENTED","evidence":"inline:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]}}`,
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+		})
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"f004prov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 10,
+		},
+	}
+	cfg.Models = []types.ModelConfig{{
+		Alias:     "f004-model",
+		Family:    "openai",
+		Engine:    "multi-provider",
+		Provider:  "f004prov",
+		Model:     "gpt-f004",
+		APIFormat: config.APIFormatOpenAIChat,
+	}}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// 1. Default verify_start (UseKnowledgeGraph == nil) persists and returns UseKnowledgeGraph == false without injecting graph context.
+	defaultResp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Default audit without use_knowledge_graph",
+		AuditType:     types.AuditDesignOrPlan,
+		ArtifactText:  "Design doc",
+		CallerFamily:  "anthropic",
+		Models:        []string{"f004-model"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || defaultResp.Status != types.JobCompleted {
+		t.Fatalf("default StartAudit failed: err=%v resp=%+v", err, defaultResp)
+	}
+	if defaultResp.WorkflowPlan == nil || defaultResp.WorkflowPlan.UseKnowledgeGraph {
+		t.Fatalf("expected WorkflowPlan.UseKnowledgeGraph == false when omitted, got %+v", defaultResp.WorkflowPlan)
+	}
+	defaultSess, err := store.Load(defaultResp.AuditID)
+	if err != nil {
+		t.Fatalf("Load default session: %v", err)
+	}
+	if defaultSess.WorkflowPlan == nil || defaultSess.WorkflowPlan.UseKnowledgeGraph {
+		t.Fatalf("expected persisted WorkflowPlan.UseKnowledgeGraph == false, got %+v", defaultSess.WorkflowPlan)
+	}
+
+	// 2. Explicit UseKnowledgeGraph == true persists and returns UseKnowledgeGraph == true AND injects graph context.
+	graphResp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Audit with explicit use_knowledge_graph=true",
+		AuditType:         types.AuditDesignOrPlan,
+		ArtifactText:      "Design doc",
+		CallerFamily:      "anthropic",
+		Models:            []string{"f004-model"},
+		UseKnowledgeGraph: boolPtr(true),
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil || graphResp.Status != types.JobCompleted {
+		t.Fatalf("graph StartAudit failed: err=%v resp=%+v", err, graphResp)
+	}
+	if graphResp.WorkflowPlan == nil || !graphResp.WorkflowPlan.UseKnowledgeGraph {
+		t.Fatalf("expected WorkflowPlan.UseKnowledgeGraph == true when requested, got %+v", graphResp.WorkflowPlan)
+	}
+	graphSess, err := store.Load(graphResp.AuditID)
+	if err != nil {
+		t.Fatalf("Load graph session: %v", err)
+	}
+	if graphSess.WorkflowPlan == nil || !graphSess.WorkflowPlan.UseKnowledgeGraph {
+		t.Fatalf("expected persisted WorkflowPlan.UseKnowledgeGraph == true, got %+v", graphSess.WorkflowPlan)
+	}
+
+	mu.Lock()
+	bodies := append([]string(nil), capturedBodies...)
+	mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 wire payloads, got %d", len(bodies))
+	}
+	if strings.Contains(bodies[0], "[Project Knowledge Graph Context]") {
+		t.Fatalf("default StartAudit (UseKnowledgeGraph=nil) unexpectedly injected graph context")
+	}
+	if !strings.Contains(bodies[1], "[Project Knowledge Graph Context]") {
+		t.Fatalf("explicit StartAudit (UseKnowledgeGraph=true) did not inject graph context")
 	}
 }

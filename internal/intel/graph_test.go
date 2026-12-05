@@ -2169,7 +2169,8 @@ def run_py():
 		if e.Kind == types.EdgeImports && e.FromID == "module:src" && e.ToID == "module:src/public" && e.Metadata["import_path"] == "./public" {
 			hasTSPublic = true
 		}
-		if e.Kind == types.EdgeImports && e.FromID == "module:pyapp" && e.ToID == "module:pyapp" && e.Metadata["import_path"] == ".public" {
+		if e.Kind == types.EdgeImports && e.FromID == "module:pyapp" && e.ToID == "module:pyapp" &&
+			e.Metadata["import_path"] == ".public.p" && e.Metadata["base_import_path"] == ".public" {
 			hasPyPublic = true
 		}
 	}
@@ -2378,5 +2379,493 @@ func Secret() {}
 	}
 	if !reflect.DeepEqual(gRelaxed.Edges, gFresh.Edges) {
 		t.Fatalf("incremental relaxed Edges do not match fresh sync:\nrelaxed=%+v\nfresh=%+v", gRelaxed.Edges, gFresh.Edges)
+	}
+}
+
+func TestCappedSyncAfterDenyPolicyRelaxationPreservesInvalidationF001(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/demo\n\ngo 1.24\n",
+		"a_first.go": `package main
+
+func First() {}
+`,
+		"z_importer.go": `package main
+
+import "example.com/demo/private/vault"
+
+func UseVault() {
+	vault.Secret()
+}
+`,
+		"private/vault/vault.go": `package vault
+
+func Secret() {}
+`,
+	})
+
+	// Step 1: Verified sync under deny private/** -> z_importer.go indexed without edge to private/vault.
+	sbDenied := newTestSandbox(t, ws, []string{"private/**"})
+	g1, err := SyncGraph(context.Background(), sbDenied, nil, SyncOptions{
+		WorkspaceHash: "ws_f001_capped",
+		VerifyContent: true,
+	})
+	if err != nil || !g1.Complete {
+		t.Fatalf("Step 1 SyncGraph(sbDenied) failed: err=%v sum=%+v", err, SummarizeGraph(g1))
+	}
+	if fs, ok := g1.Files["z_importer.go"]; !ok || fs.Stale {
+		t.Fatalf("Step 1 expected z_importer.go non-stale in g1, got ok=%v fs=%+v", ok, fs)
+	}
+	if g1Bytes, _ := json.Marshal(g1); strings.Contains(string(g1Bytes), "private/vault") {
+		t.Fatalf("Step 1 leaked denied private/vault into g1: %s", string(g1Bytes))
+	}
+
+	// Step 2: Relax deny policy and run a capped sync (MaxFiles: 2) so z_importer.go is unvisited and preserved.
+	sbRelaxed := newTestSandbox(t, ws, nil)
+	g2Capped, err := SyncGraph(context.Background(), sbRelaxed, g1, SyncOptions{
+		WorkspaceHash: "ws_f001_capped",
+		VerifyContent: true,
+		MaxFiles:      2,
+		ForceFull:     false,
+	})
+	if err != nil {
+		t.Fatalf("Step 2 capped SyncGraph failed: %v", err)
+	}
+	if g2Capped.Complete || g2Capped.AuthoritativeEnumeration {
+		t.Fatalf("Step 2 expected incomplete/non-authoritative capped graph, got %+v", SummarizeGraph(g2Capped))
+	}
+	if g2Capped.DenyPolicyDigest != sbRelaxed.DenyPolicyDigest() {
+		t.Fatalf("Step 2 expected updated DenyPolicyDigest")
+	}
+	zFS, ok := g2Capped.Files["z_importer.go"]
+	if !ok {
+		t.Fatalf("Step 2 expected unvisited z_importer.go preserved in Files")
+	}
+	if !zFS.Stale {
+		t.Fatalf("Step 2 expected preserved unvisited z_importer.go marked Stale=true after deny policy change, got %+v", zFS)
+	}
+	if fn, ok := g2Capped.Nodes["file:z_importer.go"]; !ok || !fn.Stale {
+		t.Fatalf("Step 2 expected preserved node file:z_importer.go marked Stale=true, got ok=%v node=%+v", ok, fn)
+	}
+
+	// Step 2b: A subsequent capped hint-only pass must preserve z_importer.go with Stale=true as well.
+	g2bCappedHint, err := SyncGraph(context.Background(), sbRelaxed, g2Capped, SyncOptions{
+		WorkspaceHash: "ws_f001_capped",
+		VerifyContent: false,
+		MaxFiles:      2,
+		ForceFull:     false,
+	})
+	if err != nil {
+		t.Fatalf("Step 2b capped hint SyncGraph failed: %v", err)
+	}
+	if zHintFS, ok := g2bCappedHint.Files["z_importer.go"]; !ok || !zHintFS.Stale {
+		t.Fatalf("Step 2b expected z_importer.go to remain Stale=true while unvisited, got ok=%v fs=%+v", ok, zHintFS)
+	}
+
+	// Step 3: Uncapped verified sync (ForceFull: false) under relaxed policy must re-extract stale z_importer.go
+	// and match a fresh sync cleanly.
+	g3Uncapped, err := SyncGraph(context.Background(), sbRelaxed, g2bCappedHint, SyncOptions{
+		WorkspaceHash: "ws_f001_capped",
+		VerifyContent: true,
+		MaxFiles:      100,
+		ForceFull:     false,
+	})
+	if err != nil {
+		t.Fatalf("Step 3 uncapped SyncGraph failed: %v", err)
+	}
+	if !g3Uncapped.Complete || !g3Uncapped.AuthoritativeEnumeration || g3Uncapped.HintOnly {
+		t.Fatalf("Step 3 expected Complete=true, AuthoritativeEnumeration=true, HintOnly=false; got %+v", SummarizeGraph(g3Uncapped))
+	}
+	if zFinalFS, ok := g3Uncapped.Files["z_importer.go"]; !ok || zFinalFS.Stale || zFinalFS.HintReused {
+		t.Fatalf("Step 3 expected re-extracted non-stale z_importer.go, got ok=%v fs=%+v", ok, zFinalFS)
+	}
+
+	gFresh, err := SyncGraph(context.Background(), sbRelaxed, nil, SyncOptions{
+		WorkspaceHash: "ws_f001_capped",
+		VerifyContent: true,
+		MaxFiles:      100,
+	})
+	if err != nil || !gFresh.Complete {
+		t.Fatalf("Fresh SyncGraph failed: err=%v sum=%+v", err, SummarizeGraph(gFresh))
+	}
+
+	hasVaultEdge := false
+	for _, e := range g3Uncapped.Edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			continue
+		}
+		if e.Kind == types.EdgeImports &&
+			e.FromID == "module:." &&
+			e.ToID == "module:private/vault" &&
+			e.Metadata["import_path"] == "example.com/demo/private/vault" {
+			for _, sp := range e.SourcePaths {
+				if sp == "z_importer.go" {
+					hasVaultEdge = true
+					break
+				}
+			}
+		}
+	}
+	if !hasVaultEdge {
+		t.Fatalf("Step 3 failed to restore EdgeImports from z_importer.go -> module:private/vault; edges=%+v", g3Uncapped.Edges)
+	}
+	if !reflect.DeepEqual(g3Uncapped.Nodes, gFresh.Nodes) {
+		t.Fatalf("Step 3 Nodes do not match fresh sync:\nuncapped=%+v\nfresh=%+v", g3Uncapped.Nodes, gFresh.Nodes)
+	}
+	if !reflect.DeepEqual(g3Uncapped.Edges, gFresh.Edges) {
+		t.Fatalf("Step 3 Edges do not match fresh sync:\nuncapped=%+v\nfresh=%+v", g3Uncapped.Edges, gFresh.Edges)
+	}
+}
+
+func TestGoEscapedCredentialOmittedFromSignaturesAndPromptF002(t *testing.T) {
+	ws := t.TempDir()
+	// Split escaped vs decoded spellings so source does not literally trigger plain secret scanners while testing decoding.
+	decodedGH := "ghp_" + "1234567890abcdefghijklmnop1234567890"
+	decodedSKProj := "sk-" + "proj-1234567890abcdefghijklmnop"
+	decodedSKArg2 := "sk-" + "arg2-1234567890abcdefghijklmnop"
+	decodedSKCmd := "sk-" + "cmd-1234567890abcdefghijklmnop"
+	decodedJSRoute := "ghp_" + "fedcba0987654321fedcba0987654321"
+	decodedJSBody := "sk-" + "jsbody-1234567890abcdefghijklmnop"
+
+	escapedGH := `\x67\x68\x70_1234567890abcdefghijklmnop1234567890`
+	escapedSKProj := `\x73\x6b-proj-1234567890abcdefghijklmnop`
+	escapedSKArg2 := `\x73\x6b-arg2-1234567890abcdefghijklmnop`
+	escapedSKCmd := `\x73\x6b-cmd-1234567890abcdefghijklmnop`
+	escapedJSRoute := `\x67\x68\x70_fedcba0987654321fedcba0987654321`
+	escapedJSBody := `\x73\x6b-jsbody-1234567890abcdefghijklmnop`
+
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/f002esc\n\ngo 1.24\n",
+		"pkg/srv/routes.go": `package srv
+
+import "net/http"
+
+type Tool struct {
+	Name string
+}
+
+type Command struct {
+	Use string
+}
+
+func AddTool(t any) {}
+func wrapHandler(tok string) http.HandlerFunc { return nil }
+
+func Register() {
+	http.HandleFunc("/v1/` + escapedGH + `", nil)
+	http.HandleFunc("/v1/safe", wrapHandler("` + escapedSKArg2 + `"))
+	AddTool("` + escapedSKProj + `")
+	AddTool(Tool{Name: "` + escapedGH + `"})
+}
+
+var cliCmd = &Command{Use: "` + escapedSKCmd + ` [flags]"}
+`,
+		"web/routes.ts": `export function setup(app: any) { return "` + escapedJSBody + `"; }
+app.get('/api/` + escapedJSRoute + `', () => "` + escapedJSBody + `");
+`,
+	})
+
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_f002_esc",
+		VerifyContent: true,
+	})
+	if err != nil || !g.Complete {
+		t.Fatalf("SyncGraph failed: err=%v complete=%v warnings=%v", err, g.Complete, g.Warnings)
+	}
+
+	// Verify /v1/safe keeps clean sanitized signature without arg2 expression.
+	safeAPI, ok := g.Nodes["api:pkg/srv/routes.go:http:/v1/safe@L18"]
+	if !ok {
+		t.Fatalf("expected /v1/safe API node, got nodes=%+v", g.Nodes)
+	}
+	if safeAPI.Signature != "HandleFunc(/v1/safe)" {
+		t.Fatalf("expected sanitized HandleFunc(/v1/safe) signature, got %q", safeAPI.Signature)
+	}
+
+	impactRes, err := AnalyzeImpact(sb, g, ImpactOptions{
+		TargetPaths:    []string{"pkg/srv/routes.go"},
+		ProposedChange: "Update route registration",
+		MaxDepth:       3,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeImpact failed: %v", err)
+	}
+	sysPrompt, userPrompt := BuildImpactModelPrompt(impactRes, g)
+
+	graphJSON, err := json.Marshal(g)
+	if err != nil {
+		t.Fatalf("marshal graph: %v", err)
+	}
+	allArtifacts := string(graphJSON) + "\n" + sysPrompt + "\n" + userPrompt
+
+	forbidden := []string{
+		decodedGH,
+		decodedSKProj,
+		decodedSKArg2,
+		decodedSKCmd,
+		decodedJSRoute,
+		decodedJSBody,
+		escapedGH,
+		escapedSKProj,
+		escapedSKArg2,
+		escapedSKCmd,
+		escapedJSRoute,
+		escapedJSBody,
+		`\x67\x68\x70_`,
+		`\x73\x6b-`,
+	}
+	for _, needle := range forbidden {
+		if strings.Contains(allArtifacts, needle) {
+			t.Fatalf("escaped or decoded credential %q leaked into synced graph or BuildImpactModelPrompt:\n%s", needle, allArtifacts)
+		}
+	}
+	if !strings.Contains(string(graphJSON), sandbox.RedactionMarker) {
+		t.Fatalf("expected redaction marker in graph JSON for redacted escaped credentials")
+	}
+}
+
+func TestCommonJSJSONAndPythonRelativeImportListsDenyFilteringF003(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"src/app.js": `const rs = require('./runtime-settings');
+const cd = require('./cfg_dir');
+const ps = require('./public-settings');
+
+export function loadConfig() {
+	return [rs, cd, ps];
+}
+`,
+		"src/runtime-settings.json": `{"api_token": "hidden"}` + "\n",
+		"src/cfg_dir/index.json":    `{"nested": "hidden"}` + "\n",
+		"src/public-settings.json":  `{"public": true}` + "\n",
+		"pyapp/main.py": `from . import vault_sub, public_sub as pub_alias
+from .pkg import (
+    hidden_mod,
+    open_mod,
+)
+from .vault_pkg import helper
+
+def run_all():
+    return (vault_sub, pub_alias, hidden_mod, open_mod, helper)
+`,
+		"pyapp/vault_sub.py":          "v = 1\n",
+		"pyapp/public_sub.py":         "p = 2\n",
+		"pyapp/pkg/__init__.py":       "",
+		"pyapp/pkg/hidden_mod.py":     "h = 1\n",
+		"pyapp/pkg/open_mod.py":       "o = 2\n",
+		"pyapp/vault_pkg/__init__.py": "def helper():\n    return 1\n",
+	})
+
+	denyGlobs := []string{
+		"src/runtime-settings.json",
+		"src/cfg_dir/index.json",
+		"pyapp/vault_sub.py",
+		"pyapp/pkg/hidden_mod.py",
+		"pyapp/vault_pkg/__init__.py",
+	}
+	sbDenied := newTestSandbox(t, ws, denyGlobs)
+	sbOpen := newTestSandbox(t, ws, nil)
+
+	assertFilteredClean := func(label string, g *types.ProjectKnowledgeGraph) {
+		t.Helper()
+		raw, err := json.Marshal(g)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", label, err)
+		}
+		lowJSON := strings.ToLower(string(raw))
+		for _, forbidden := range []string{"runtime-settings", "cfg_dir", "vault_sub", "hidden_mod", "vault_pkg"} {
+			if strings.Contains(lowJSON, forbidden) {
+				t.Fatalf("%s leaked denied target %q in graph JSON: %s", label, forbidden, string(raw))
+			}
+		}
+		var hasJSPublic, hasPyPublicSub, hasPyOpenMod bool
+		for _, e := range g.Edges {
+			if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+				continue
+			}
+			if e.Kind == types.EdgeImports && e.FromID == "module:src" && e.Metadata["import_path"] == "./public-settings" {
+				hasJSPublic = true
+			}
+			if e.Kind == types.EdgeImports && e.FromID == "module:pyapp" && e.Metadata["import_path"] == ".public_sub" {
+				hasPyPublicSub = true
+			}
+			if e.Kind == types.EdgeImports && e.FromID == "module:pyapp" && e.Metadata["import_path"] == ".pkg.open_mod" {
+				hasPyOpenMod = true
+			}
+		}
+		if !hasJSPublic || !hasPyPublicSub || !hasPyOpenMod {
+			t.Fatalf("%s missing allowed sibling edges (jsPublic=%v pyPublicSub=%v pyOpenMod=%v), edges=%+v",
+				label, hasJSPublic, hasPyPublicSub, hasPyOpenMod, g.Edges)
+		}
+	}
+
+	// 1. Initial sync under active exact deny rules.
+	gDenied, err := SyncGraph(context.Background(), sbDenied, nil, SyncOptions{
+		WorkspaceHash: "ws_f003_lists",
+		VerifyContent: true,
+	})
+	if err != nil || !gDenied.Complete {
+		t.Fatalf("initial SyncGraph(sbDenied) failed: err=%v sum=%+v", err, SummarizeGraph(gDenied))
+	}
+	assertFilteredClean("initial_denied_sync", gDenied)
+
+	// 2. Open sync followed by policy tightening via both PurgeDeniedPaths and incremental re-sync.
+	gOpen, err := SyncGraph(context.Background(), sbOpen, nil, SyncOptions{
+		WorkspaceHash: "ws_f003_lists",
+		VerifyContent: true,
+	})
+	if err != nil || !gOpen.Complete {
+		t.Fatalf("SyncGraph(sbOpen) failed: err=%v sum=%+v", err, SummarizeGraph(gOpen))
+	}
+	openRaw, _ := json.Marshal(gOpen)
+	for _, pre := range []string{"runtime-settings", "cfg_dir", "vault_sub", "hidden_mod", "vault_pkg"} {
+		if !strings.Contains(string(openRaw), pre) {
+			t.Fatalf("precondition failed: open graph missing %q before policy tightening", pre)
+		}
+	}
+
+	gPurged := types.CloneProjectKnowledgeGraph(*gOpen)
+	if purged := PurgeDeniedPaths(&gPurged, sbDenied); purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths to purge denied CommonJS JSON and Python relative edges")
+	}
+	assertFilteredClean("purged_after_tightening", &gPurged)
+
+	gResynced, err := SyncGraph(context.Background(), sbDenied, gOpen, SyncOptions{
+		WorkspaceHash: "ws_f003_lists",
+		VerifyContent: true,
+	})
+	if err != nil || !gResynced.Complete {
+		t.Fatalf("resync after tightening failed: err=%v sum=%+v", err, SummarizeGraph(gResynced))
+	}
+	assertFilteredClean("resynced_after_tightening", gResynced)
+}
+
+func TestRunQueryScopedToDeniedPathReturnsEmptyF005(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/f005scope\n\ngo 1.24\n",
+		"pkg/public/pub.go": `package public
+
+func Hello() string { return "ok" }
+`,
+		"pkg/public/pub_test.go": `package public
+
+import "testing"
+
+func TestHello(t *testing.T) {}
+`,
+		"private/vault/vault.go": `package vault
+
+func Secret() string { return "hidden" }
+`,
+		".env": "SECRET_KEY=supersecretvalue123\n",
+	})
+
+	sb := newTestSandbox(t, ws, []string{"private/**"})
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_f005_scope",
+		VerifyContent: true,
+	})
+	if err != nil || !g.Complete {
+		t.Fatalf("SyncGraph failed: err=%v sum=%+v", err, SummarizeGraph(g))
+	}
+
+	now := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
+	dec := buildCanonicalDecision(t, types.DecisionRecord{
+		ID:        "dec_pub_1",
+		AuditID:   "aud_pub",
+		Outcome:   types.DecisionAccept,
+		Rationale: "Approved public API",
+		CreatedAt: now,
+	})
+	crossRefs := BuildCrossSessionRefs(sb, []RawCrossSessionRecord{
+		{
+			Kind:       "decision",
+			Decision:   &dec,
+			RawPaths:   []string{"pkg/public/pub.go:3"},
+			RecordedAt: now,
+		},
+		{
+			Kind:               "finding",
+			SourceAuditID:      "aud_pub",
+			CanonicalID:        "fnd:pub:1",
+			StatusOrOutcome:    "OPEN",
+			Severity:           "MEDIUM",
+			RevisionOrSnapshot: "snap_pub",
+			RawPaths:           []string{"pkg/public/pub.go:3"},
+			RecordedAt:         now,
+		},
+		{
+			Kind:               "task",
+			SourceAuditID:      "aud_pub",
+			CanonicalID:        "tsk:pub:1",
+			StatusOrOutcome:    string(types.TaskOpen),
+			RevisionOrSnapshot: "rev_pub",
+			RawPaths:           []string{"pkg/public/pub.go"},
+			RecordedAt:         now,
+		},
+	})
+
+	// Sanity precondition: unscoped workspace-wide query sees the public cross-session refs.
+	unscoped, err := RunQuery(sb, g, types.QueryPriorFindingsForScope, "", nil, 2, crossRefs)
+	if err != nil || len(unscoped.CrossSessionRefs) != 1 {
+		t.Fatalf("expected unscoped query to return 1 finding ref, got err=%v refs=%+v", err, unscoped.CrossSessionRefs)
+	}
+
+	deniedScopes := []struct {
+		name        string
+		target      string
+		targetPaths []string
+	}{
+		{name: "denied_vault_path", targetPaths: []string{"private/vault/vault.go"}},
+		{name: "denied_env_path", targetPaths: []string{".env"}},
+		{name: "escaping_path", targetPaths: []string{"../outside.go"}},
+		{name: "denied_vault_target", target: "private/vault/vault.go"},
+		{name: "denied_vault_module_target", target: "module:private/vault"},
+		{name: "denied_env_target", target: ".env"},
+		{name: "escaping_target", target: "../outside.go"},
+	}
+
+	for _, sc := range deniedScopes {
+		for _, qk := range types.AllGraphQueryKinds() {
+			res, err := RunQuery(sb, g, qk, sc.target, sc.targetPaths, 3, crossRefs)
+			if err != nil {
+				t.Fatalf("RunQuery(%s, %s) failed: %v", sc.name, qk, err)
+			}
+			if len(res.Nodes) != 0 || len(res.Edges) != 0 || len(res.CrossSessionRefs) != 0 {
+				t.Fatalf("RunQuery(%s, %s) leaked unrelated workspace results: nodes=%+v edges=%+v refs=%+v",
+					sc.name, qk, res.Nodes, res.Edges, res.CrossSessionRefs)
+			}
+			if res.Target != "" || len(res.TargetPaths) != 0 {
+				t.Fatalf("RunQuery(%s, %s) echoed filtered target/targetPaths: target=%q paths=%v",
+					sc.name, qk, res.Target, res.TargetPaths)
+			}
+			if res.ClosureVerified || res.EpistemicTier != types.EpistemicInferred {
+				t.Fatalf("RunQuery(%s, %s) expected ClosureVerified=false and EpistemicTier=INFERRED, got %+v",
+					sc.name, qk, res)
+			}
+			if len(res.Warnings) == 0 {
+				t.Fatalf("RunQuery(%s, %s) expected warning noting filtered/unavailable targets", sc.name, qk)
+			}
+			rawRes, _ := json.Marshal(res)
+			for _, bad := range []string{"private/vault", ".env", "outside.go", "pkg/public", "dec_pub_1", "fnd:pub:1", "tsk:pub:1"} {
+				if strings.Contains(string(rawRes), bad) {
+					t.Fatalf("RunQuery(%s, %s) leaked %q in JSON: %s", sc.name, qk, bad, string(rawRes))
+				}
+			}
+		}
+	}
+
+	// Mixed scope (1 denied + 1 allowed path) still scopes strictly to the allowed path with warning.
+	mixed, err := RunQuery(sb, g, types.QueryPriorFindingsForScope, "", []string{"private/vault/vault.go", "pkg/public/pub.go"}, 2, crossRefs)
+	if err != nil {
+		t.Fatalf("RunQuery mixed scope failed: %v", err)
+	}
+	if len(mixed.CrossSessionRefs) != 1 || mixed.CrossSessionRefs[0].CanonicalID != "fnd:pub:1" {
+		t.Fatalf("mixed scope expected only fnd:pub:1, got %+v", mixed.CrossSessionRefs)
+	}
+	if !reflect.DeepEqual(mixed.TargetPaths, []string{"pkg/public/pub.go"}) {
+		t.Fatalf("mixed scope TargetPaths = %v, want [pkg/public/pub.go]", mixed.TargetPaths)
 	}
 }

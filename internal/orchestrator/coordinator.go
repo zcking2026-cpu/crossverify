@@ -360,6 +360,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		req.UseKnowledgeGraph != nil
 	useRoleHints := len(req.Roles) == 0 && (req.TaskType != "" || req.WorkflowDepth != "")
 	useGraph := req.UseKnowledgeGraph != nil && *req.UseKnowledgeGraph
+	wfPlan.UseKnowledgeGraph = useGraph
 
 	normWS, err := config.NormalizeWorkspacePath(req.WorkspacePath)
 	if err != nil {

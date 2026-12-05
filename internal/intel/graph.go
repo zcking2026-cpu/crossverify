@@ -280,6 +280,8 @@ func buildGraphPass(
 	prevIdx existingFileIndex,
 	entries []sandbox.WorkspaceFileEntry,
 	authoritativeEnum bool,
+	forceReextract bool,
+	goModChanged bool,
 	opts SyncOptions,
 	liveDenyDigest string,
 	generation int64,
@@ -331,10 +333,17 @@ func buildGraphPass(
 			}
 			filesMap[rel] = newFS
 
+			fileNodeStale := false
+			if fn, ok := workingExisting.Nodes["file:"+rel]; ok && fn.Stale {
+				fileNodeStale = true
+			}
 			for _, n := range prevIdx.ownedNodes[rel] {
 				mergeNodeIntoMap(nodesMap, n, rel)
 			}
 			for _, n := range prevIdx.sharedNodes[rel] {
+				if !fileNodeStale {
+					n.Stale = false
+				}
 				mergeNodeIntoMap(nodesMap, n, rel)
 			}
 			for _, e := range prevIdx.fileEdges[rel] {
@@ -396,11 +405,22 @@ func buildGraphPass(
 			if sb != nil && sb.IsSensitivePath(oldPath) {
 				continue
 			}
-			filesMap[oldPath] = oldFS
+			markStale := oldFS.Stale || forceReextract || (goModChanged && isGoFilePath(oldPath))
+			preservedFS := oldFS
+			if markStale {
+				preservedFS.Stale = true
+			}
+			filesMap[oldPath] = preservedFS
 			for _, n := range prevIdx.ownedNodes[oldPath] {
+				if markStale {
+					n.Stale = true
+				}
 				mergeNodeIntoMap(nodesMap, n, oldPath)
 			}
 			for _, n := range prevIdx.sharedNodes[oldPath] {
+				if markStale {
+					n.Stale = true
+				}
 				mergeNodeIntoMap(nodesMap, n, oldPath)
 			}
 			for _, e := range prevIdx.fileEdges[oldPath] {
@@ -769,6 +789,8 @@ func SyncGraph(
 			prevIdx,
 			entries,
 			false,
+			forceReextract,
+			goModChanged,
 			opts,
 			liveDenyDigest,
 			generation,
@@ -966,6 +988,8 @@ func SyncGraph(
 				prevIdx,
 				entries,
 				false,
+				forceReextract,
+				goModChanged,
 				opts,
 				liveDenyDigest,
 				generation,
@@ -991,6 +1015,8 @@ func SyncGraph(
 				prevIdx,
 				entries,
 				true,
+				forceReextract,
+				goModChanged,
 				opts,
 				liveDenyDigest,
 				generation,
@@ -1016,6 +1042,8 @@ func SyncGraph(
 				prevIdx,
 				entries,
 				false,
+				forceReextract,
+				goModChanged,
 				opts,
 				liveDenyDigest,
 				generation,
@@ -1217,13 +1245,13 @@ func edgeOriginDir(e types.KnowledgeEdge) string {
 	return "."
 }
 
-func resolvePythonRelativeImport(fromDir, spec string) (string, bool) {
+func resolvePythonRelativeImportCandidates(fromDir, spec string) ([]string, bool) {
 	dots := 0
 	for dots < len(spec) && spec[dots] == '.' {
 		dots++
 	}
 	if dots == 0 {
-		return "", false
+		return nil, false
 	}
 	base := normalizeSlashPath(fromDir)
 	if base == "" {
@@ -1231,25 +1259,45 @@ func resolvePythonRelativeImport(fromDir, spec string) (string, bool) {
 	}
 	for i := 1; i < dots; i++ {
 		if base == "." || base == ".." || strings.HasPrefix(base, "../") {
-			return "", false
+			return nil, false
 		}
 		base = path.Dir(base)
 	}
 	rest := strings.TrimSpace(spec[dots:])
-	rest = strings.ReplaceAll(rest, ".", "/")
+	restSlash := strings.ReplaceAll(rest, ".", "/")
 	var joined string
-	if rest == "" {
+	if restSlash == "" {
 		joined = base
 	} else if base == "." {
-		joined = path.Clean(rest)
+		joined = path.Clean(restSlash)
 	} else {
-		joined = path.Clean(path.Join(base, rest))
+		joined = path.Clean(path.Join(base, restSlash))
 	}
 	joined = normalizeSlashPath(joined)
 	if joined == "" || joined == "." || joined == ".." || strings.HasPrefix(joined, "../") {
+		return nil, false
+	}
+	candidates := []string{joined}
+	// When spec has dotted submodule/symbol segments after the leading dots (e.g. .pkg.sub
+	// or .vault_cfg.sym), also check each module/package prefix down to base so denying
+	// pyapp/vault_cfg.py or pyapp/vault_pkg/__init__.py catches `from .vault_pkg import helper`.
+	for cur := joined; cur != "" && cur != "." && cur != ".."; cur = path.Dir(cur) {
+		if cur != joined {
+			candidates = append(candidates, cur)
+		}
+		if cur == base {
+			break
+		}
+	}
+	return candidates, true
+}
+
+func resolvePythonRelativeImport(fromDir, spec string) (string, bool) {
+	candidates, ok := resolvePythonRelativeImportCandidates(fromDir, spec)
+	if !ok || len(candidates) == 0 {
 		return "", false
 	}
-	return joined, true
+	return candidates[0], true
 }
 
 var (
@@ -1262,6 +1310,7 @@ var (
 		".jsx",
 		".mjs",
 		".cjs",
+		".json",
 		".d.ts",
 		"/index.ts",
 		"/index.tsx",
@@ -1271,6 +1320,7 @@ var (
 		"/index.jsx",
 		"/index.mjs",
 		"/index.cjs",
+		"/index.json",
 		"/index.d.ts",
 	}
 
@@ -1354,8 +1404,12 @@ func isSensitiveRelativeSpec(sb *sandbox.Sandbox, fromDir, spec string) bool {
 		return false
 	}
 	if strings.HasPrefix(specSlash, ".") {
-		if resolved, ok := resolvePythonRelativeImport(fromDir, specSlash); ok {
-			return isSensitivePythonRelativeTarget(sb, resolved)
+		if candidates, ok := resolvePythonRelativeImportCandidates(fromDir, specSlash); ok {
+			for _, resolved := range candidates {
+				if isSensitivePythonRelativeTarget(sb, resolved) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1385,6 +1439,9 @@ func edgeReferencesSensitiveWorkspacePath(sb *sandbox.Sandbox, e types.Knowledge
 		return true
 	}
 	if imp := strings.TrimSpace(e.Metadata["import_path"]); imp != "" && isSensitiveRelativeSpec(sb, fromDir, imp) {
+		return true
+	}
+	if baseImp := strings.TrimSpace(e.Metadata["base_import_path"]); baseImp != "" && isSensitiveRelativeSpec(sb, fromDir, baseImp) {
 		return true
 	}
 	return false
@@ -1424,8 +1481,34 @@ func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
 		if (node.Path != "" && (sb.IsSensitivePath(node.Path) || isSensitiveModule(sb, node.Path))) ||
 			(node.Module != "" && isSensitiveModule(sb, node.Module)) ||
 			(node.Kind == types.NodeModule && isSensitiveModule(sb, node.Name)) ||
-			isSensitiveEdgeEndpoint(sb, id) ||
-			pathListHasSensitive(sb, node.SourcePaths) {
+			isSensitiveEdgeEndpoint(sb, id) {
+			delete(g.Nodes, id)
+			removedNodes[id] = true
+			purged++
+			continue
+		}
+		if pathListHasSensitive(sb, node.SourcePaths) {
+			if isSharedNodeKind(node.Kind) {
+				remaining := make([]string, 0, len(node.SourcePaths))
+				removedCount := 0
+				for _, sp := range node.SourcePaths {
+					if sp != "" && sb.IsSensitivePath(sp) {
+						removedCount++
+						continue
+					}
+					remaining = append(remaining, sp)
+				}
+				remaining = normalizeSourcePaths(remaining...)
+				if len(remaining) > 0 {
+					cp := types.CloneKnowledgeNode(node)
+					cp.SourcePaths = remaining
+					cp.Stale = true
+					purged += removedCount
+					purged += stripSensitiveNodeMetadata(sb, &cp)
+					g.Nodes[id] = cp
+					continue
+				}
+			}
 			delete(g.Nodes, id)
 			removedNodes[id] = true
 			purged++
