@@ -1,0 +1,2009 @@
+package intel
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"crossverify/internal/sandbox"
+	"crossverify/internal/types"
+)
+
+const (
+	ExtractorGoAST          = "go_ast"
+	ExtractorRegexHeuristic = "regex_heuristic"
+	ExtractorManifest       = "manifest"
+	ExtractorMarkdown       = "markdown"
+	ExtractorMetadataOnly   = "metadata_only"
+
+	maxExtractedSummaryBytes   = 512
+	maxExtractedSignatureBytes = 512
+	maxMarkdownRequirements    = 200
+)
+
+// ExtractedFile captures the structural graph artifacts produced from a single
+// in-memory byte slice of a workspace file (never re-reading disk).
+type ExtractedFile struct {
+	Path          string
+	Language      string
+	ExtractorKind string
+	Module        string
+	Nodes         []types.KnowledgeNode
+	Edges         []types.KnowledgeEdge
+	Warnings      []string
+}
+
+func normalizeSlashPath(p string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	c := path.Clean(s)
+	c = strings.TrimPrefix(c, "./")
+	if c == "" {
+		return "."
+	}
+	return c
+}
+
+func normalizeSourcePaths(paths ...string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		p := normalizeSlashPath(raw)
+		if p == "" || p == "." {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mergeSourcePaths(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	combined := make([]string, 0, len(a)+len(b))
+	combined = append(combined, a...)
+	combined = append(combined, b...)
+	return normalizeSourcePaths(combined...)
+}
+
+func moduleDirForPath(relPath string) string {
+	norm := normalizeSlashPath(relPath)
+	d := path.Dir(norm)
+	if d == "" || d == "." || d == "/" {
+		return "."
+	}
+	return d
+}
+
+func redactText(s string) string {
+	if s == "" {
+		return ""
+	}
+	redacted, _ := sandbox.RedactSecrets(s)
+	return redacted
+}
+
+func sanitizeText(s string, maxBytes int) string {
+	if s == "" {
+		return ""
+	}
+	redacted := redactText(s)
+	collapsed := strings.Join(strings.Fields(redacted), " ")
+	if maxBytes > 0 && len(collapsed) > maxBytes {
+		return strings.TrimSpace(collapsed[:maxBytes]) + "..."
+	}
+	return collapsed
+}
+
+func sanitizeMetadata(meta map[string]string) map[string]string {
+	if len(meta) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(meta))
+	for k, v := range meta {
+		out[k] = sanitizeText(v, maxExtractedSummaryBytes)
+	}
+	return out
+}
+
+func makeEdgeID(kind types.GraphEdgeKind, fromID, toID string) string {
+	return fmt.Sprintf("edge:%s:%s->%s", kind, fromID, toID)
+}
+
+func makeEdge(kind types.GraphEdgeKind, fromID, toID string, relPath string, confidence float64, meta map[string]string) types.KnowledgeEdge {
+	return types.KnowledgeEdge{
+		ID:          makeEdgeID(kind, fromID, toID),
+		Kind:        kind,
+		FromID:      fromID,
+		ToID:        toID,
+		SourcePaths: normalizeSourcePaths(relPath),
+		Confidence:  confidence,
+		Metadata:    sanitizeMetadata(meta),
+	}
+}
+
+func redactedLines(data []byte) []string {
+	redacted := redactText(string(data))
+	return strings.Split(strings.ReplaceAll(redacted, "\r\n", "\n"), "\n")
+}
+
+// ParseGoModModulePath extracts the declared Go module path from go.mod bytes.
+func ParseGoModModulePath(data []byte) string {
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(stripLineComment(line, "//"))
+		if !strings.HasPrefix(trimmed, "module ") && !strings.HasPrefix(trimmed, "module\t") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 2 {
+			mod := strings.Trim(fields[1], `"'`)
+			if mod != "" {
+				return mod
+			}
+		}
+	}
+	return ""
+}
+
+// ExtractFile extracts structural nodes and edges from an already-read file buffer.
+// It NEVER performs filesystem I/O and always passes extracted text through sandbox.RedactSecrets.
+func ExtractFile(relPath string, data []byte, goModulePath string) ExtractedFile {
+	norm := normalizeSlashPath(relPath)
+	base := path.Base(norm)
+	lowBase := strings.ToLower(base)
+	ext := strings.ToLower(path.Ext(base))
+
+	switch lowBase {
+	case "go.mod":
+		return extractGoMod(norm, data)
+	case "package.json":
+		return extractPackageJSON(norm, data)
+	case "cargo.toml":
+		return extractCargoTOML(norm, data)
+	case "pyproject.toml":
+		return extractPyProjectTOML(norm, data)
+	}
+
+	switch ext {
+	case ".go":
+		return extractGo(norm, data, goModulePath)
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return extractJSTS(norm, data, "javascript")
+	case ".ts", ".tsx", ".mts", ".cts":
+		return extractJSTS(norm, data, "typescript")
+	case ".py":
+		return extractPython(norm, data)
+	case ".rs":
+		return extractRust(norm, data)
+	case ".java":
+		return extractJava(norm, data)
+	case ".sql":
+		return extractSQL(norm, data)
+	case ".md", ".markdown":
+		return extractMarkdown(norm, data)
+	default:
+		return extractMetadataOnly(norm, ext)
+	}
+}
+
+func extractMetadataOnly(relPath, ext string) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	lang := strings.TrimPrefix(ext, ".")
+	fileNode := types.KnowledgeNode{
+		ID:          "file:" + relPath,
+		Kind:        types.NodeFile,
+		Name:        path.Base(relPath),
+		Module:      modDir,
+		Path:        relPath,
+		SourcePaths: normalizeSourcePaths(relPath),
+		Metadata:    sanitizeMetadata(map[string]string{"language": lang, "extractor": ExtractorMetadataOnly}),
+	}
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      lang,
+		ExtractorKind: ExtractorMetadataOnly,
+		Module:        modDir,
+		Nodes:         []types.KnowledgeNode{fileNode},
+	}
+}
+
+func extractGo(relPath string, data []byte, goModulePath string) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	modID := "module:" + modDir
+	fileID := "file:" + relPath
+	isTestFile := strings.HasSuffix(relPath, "_test.go")
+
+	fset := token.NewFileSet()
+	astFile, err := parser.ParseFile(fset, relPath, data, parser.ParseComments)
+	if err != nil {
+		modNode := types.KnowledgeNode{
+			ID:          modID,
+			Kind:        types.NodeModule,
+			Name:        modDir,
+			Module:      modDir,
+			Path:        modDir,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "go"}),
+		}
+		fileNode := types.KnowledgeNode{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata: sanitizeMetadata(map[string]string{
+				"language": "go",
+				"is_test":  strconv.FormatBool(isTestFile),
+				"parse":    "error",
+			}),
+		}
+		return ExtractedFile{
+			Path:          relPath,
+			Language:      "go",
+			ExtractorKind: ExtractorMetadataOnly,
+			Module:        modDir,
+			Nodes:         []types.KnowledgeNode{modNode, fileNode},
+			Edges:         []types.KnowledgeEdge{makeEdge(types.EdgeDefines, modID, fileID, relPath, 1.0, nil)},
+			Warnings:      []string{fmt.Sprintf("go parse failed for %s: %s; downgraded to metadata_only", relPath, sanitizeText(err.Error(), 256))},
+		}
+	}
+
+	pkgName := ""
+	if astFile.Name != nil {
+		pkgName = astFile.Name.Name
+	}
+	canonicalPkg := strings.TrimSuffix(pkgName, "_test")
+
+	nodes := make([]types.KnowledgeNode, 0, 16)
+	edges := make([]types.KnowledgeEdge, 0, 24)
+
+	modNode := types.KnowledgeNode{
+		ID:          modID,
+		Kind:        types.NodeModule,
+		Name:        modDir,
+		Module:      modDir,
+		Path:        modDir,
+		SourcePaths: normalizeSourcePaths(relPath),
+		Metadata: sanitizeMetadata(map[string]string{
+			"language": "go",
+			"package":  canonicalPkg,
+		}),
+	}
+	fileNode := types.KnowledgeNode{
+		ID:          fileID,
+		Kind:        types.NodeFile,
+		Name:        path.Base(relPath),
+		Module:      modDir,
+		Path:        relPath,
+		Summary:     goDocSummary(astFile.Doc),
+		SourcePaths: normalizeSourcePaths(relPath),
+		Metadata: sanitizeMetadata(map[string]string{
+			"language": "go",
+			"package":  pkgName,
+			"is_test":  strconv.FormatBool(isTestFile),
+		}),
+	}
+	nodes = append(nodes, modNode, fileNode)
+	edges = append(edges, makeEdge(types.EdgeDefines, modID, fileID, relPath, 1.0, nil))
+
+	seenDeps := map[string]struct{}{}
+	for _, imp := range astFile.Imports {
+		impPath, uerr := strconv.Unquote(imp.Path.Value)
+		if uerr != nil || strings.TrimSpace(impPath) == "" {
+			continue
+		}
+		if goModulePath != "" && (impPath == goModulePath || strings.HasPrefix(impPath, goModulePath+"/")) {
+			targetMod := "."
+			if impPath != goModulePath {
+				targetMod = strings.TrimPrefix(impPath, goModulePath+"/")
+			}
+			targetModID := "module:" + targetMod
+			edges = append(edges, makeEdge(types.EdgeImports, modID, targetModID, relPath, 1.0, map[string]string{
+				"import_path": impPath,
+				"internal":    "true",
+			}))
+		} else if isExternalGoImport(impPath) {
+			depID := "dep:go:" + impPath
+			if _, ok := seenDeps[depID]; !ok {
+				seenDeps[depID] = struct{}{}
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          depID,
+					Kind:        types.NodeDependency,
+					Name:        sanitizeText(impPath, 256),
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "go"}),
+				})
+			}
+			edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 1.0, map[string]string{
+				"import_path": impPath,
+				"internal":    "false",
+			}))
+		}
+	}
+
+	seenAPIs := map[string]struct{}{}
+	recordAPI := func(apiKind, name, sig string, line int, extraMeta map[string]string) {
+		cleanName := sanitizeText(name, 256)
+		if cleanName == "" {
+			return
+		}
+		apiID := fmt.Sprintf("api:%s:%s:%s@L%d", relPath, apiKind, cleanName, line)
+		if _, dup := seenAPIs[apiID]; dup {
+			return
+		}
+		seenAPIs[apiID] = struct{}{}
+		meta := map[string]string{"api_kind": apiKind, "language": "go"}
+		for k, v := range extraMeta {
+			meta[k] = v
+		}
+		nodes = append(nodes, types.KnowledgeNode{
+			ID:          apiID,
+			Kind:        types.NodeAPI,
+			Name:        cleanName,
+			Module:      modDir,
+			Path:        relPath,
+			Line:        line,
+			Signature:   sanitizeText(sig, maxExtractedSignatureBytes),
+			Exported:    true,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(meta),
+		})
+		edges = append(edges,
+			makeEdge(types.EdgeDefines, fileID, apiID, relPath, 1.0, nil),
+			makeEdge(types.EdgeExposes, modID, apiID, relPath, 1.0, map[string]string{"api_kind": apiKind}),
+		)
+	}
+
+	inspectForGoAPIs := func(node ast.Node) {
+		if node == nil {
+			return
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			switch expr := n.(type) {
+			case *ast.CallExpr:
+				selName := callSelectorName(expr.Fun)
+				line := fset.Position(expr.Pos()).Line
+				switch selName {
+				case "HandleFunc", "Handle", "GET", "POST", "PUT", "DELETE", "PATCH", "Route":
+					if len(expr.Args) >= 1 {
+						if route, ok := stringLiteralValue(expr.Args[0]); ok && route != "" {
+							recordAPI("http", route, formatGoExpr(fset, expr), line, map[string]string{"handler_call": selName})
+						}
+					}
+				case "AddTool", "RegisterTool", "NewTool":
+					if len(expr.Args) >= 1 {
+						if toolName, ok := extractToolNameArg(expr.Args); ok {
+							recordAPI("mcp_tool", toolName, formatGoExpr(fset, expr), line, map[string]string{"registration": selName})
+						}
+					}
+				case "NewFlagSet":
+					if len(expr.Args) >= 1 {
+						if subcmd, ok := stringLiteralValue(expr.Args[0]); ok && subcmd != "" {
+							recordAPI("cli_subcommand", subcmd, formatGoExpr(fset, expr), line, map[string]string{"registration": selName})
+						}
+					}
+				case "AddCommand", "RegisterCommand":
+					if len(expr.Args) >= 1 {
+						if subcmd, ok := stringLiteralValue(expr.Args[0]); ok && subcmd != "" {
+							recordAPI("cli_subcommand", subcmd, formatGoExpr(fset, expr), line, map[string]string{"registration": selName})
+						}
+					}
+				}
+			case *ast.CompositeLit:
+				typeName := compositeTypeName(expr.Type)
+				line := fset.Position(expr.Pos()).Line
+				switch typeName {
+				case "Tool", "MCPTool", "ToolDefinition":
+					if name, ok := compositeStringField(expr, "Name"); ok && name != "" {
+						recordAPI("mcp_tool", name, fmt.Sprintf("%s{Name: %q}", typeName, name), line, map[string]string{"struct": typeName})
+					}
+				case "Command":
+					if use, ok := compositeStringField(expr, "Use"); ok && use != "" {
+						cmdName := strings.Fields(use)[0]
+						recordAPI("cli_subcommand", cmdName, fmt.Sprintf("%s{Use: %q}", typeName, use), line, map[string]string{"struct": typeName})
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	for _, decl := range astFile.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Name == nil {
+				continue
+			}
+			name := d.Name.Name
+			line := fset.Position(d.Pos()).Line
+			recv := formatGoReceiver(fset, d.Recv)
+			sig := formatGoFuncSignature(fset, d)
+			summary := goDocSummary(d.Doc)
+			exported := ast.IsExported(name)
+
+			isTestFunc := isTestFile && recv == "" &&
+				(strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Benchmark") || strings.HasPrefix(name, "Fuzz"))
+
+			if isTestFunc {
+				testID := fmt.Sprintf("test:%s:%s", relPath, name)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          testID,
+					Kind:        types.NodeTest,
+					Name:        sanitizeText(name, 256),
+					Module:      modDir,
+					Path:        relPath,
+					Line:        line,
+					Signature:   sig,
+					Exported:    exported,
+					Summary:     summary,
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": "go", "test_kind": goTestKind(name)}),
+				})
+				edges = append(edges,
+					makeEdge(types.EdgeDefines, fileID, testID, relPath, 1.0, nil),
+					makeEdge(types.EdgeTests, testID, modID, relPath, 1.0, nil),
+				)
+			} else {
+				funcID := fmt.Sprintf("func:%s:%s", relPath, name)
+				if recv != "" {
+					funcID = fmt.Sprintf("func:%s:(%s).%s", relPath, recv, name)
+				} else if name == "init" || name == "_" {
+					funcID = fmt.Sprintf("func:%s:%s@L%d", relPath, name, line)
+				}
+				meta := map[string]string{"language": "go"}
+				if recv != "" {
+					meta["receiver"] = recv
+				}
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          funcID,
+					Kind:        types.NodeFunction,
+					Name:        sanitizeText(name, 256),
+					Module:      modDir,
+					Path:        relPath,
+					Line:        line,
+					Signature:   sig,
+					Exported:    exported,
+					Summary:     summary,
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(meta),
+				})
+				edges = append(edges, makeEdge(types.EdgeDefines, fileID, funcID, relPath, 1.0, nil))
+			}
+
+			if !isTestFile && d.Body != nil {
+				inspectForGoAPIs(d.Body)
+			}
+
+		case *ast.GenDecl:
+			switch d.Tok {
+			case token.TYPE:
+				for _, spec := range d.Specs {
+					ts, ok := spec.(*ast.TypeSpec)
+					if !ok || ts.Name == nil || !ast.IsExported(ts.Name.Name) {
+						continue
+					}
+					typeKind := ""
+					switch ts.Type.(type) {
+					case *ast.StructType:
+						typeKind = "struct"
+					case *ast.InterfaceType:
+						typeKind = "interface"
+					default:
+						continue
+					}
+					line := fset.Position(ts.Pos()).Line
+					doc := ts.Doc
+					if doc == nil {
+						doc = d.Doc
+					}
+					modelID := fmt.Sprintf("model:%s:%s", relPath, ts.Name.Name)
+					nodes = append(nodes, types.KnowledgeNode{
+						ID:          modelID,
+						Kind:        types.NodeDataModel,
+						Name:        sanitizeText(ts.Name.Name, 256),
+						Module:      modDir,
+						Path:        relPath,
+						Line:        line,
+						Signature:   formatGoTypeSignature(ts.Name.Name, ts.Type),
+						Exported:    true,
+						Summary:     goDocSummary(doc),
+						SourcePaths: normalizeSourcePaths(relPath),
+						Metadata:    sanitizeMetadata(map[string]string{"language": "go", "type_kind": typeKind}),
+					})
+					edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 1.0, nil))
+				}
+			case token.VAR:
+				if !isTestFile {
+					inspectForGoAPIs(d)
+				}
+			}
+		}
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "go",
+		ExtractorKind: ExtractorGoAST,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func isExternalGoImport(impPath string) bool {
+	if impPath == "" {
+		return false
+	}
+	first := impPath
+	if idx := strings.IndexByte(impPath, '/'); idx >= 0 {
+		first = impPath[:idx]
+	}
+	return strings.Contains(first, ".")
+}
+
+func goDocSummary(doc *ast.CommentGroup) string {
+	if doc == nil {
+		return ""
+	}
+	return sanitizeText(doc.Text(), maxExtractedSummaryBytes)
+}
+
+func goTestKind(name string) string {
+	switch {
+	case strings.HasPrefix(name, "Benchmark"):
+		return "benchmark"
+	case strings.HasPrefix(name, "Fuzz"):
+		return "fuzz"
+	default:
+		return "unit"
+	}
+}
+
+func formatGoExpr(fset *token.FileSet, node ast.Node) string {
+	var buf bytes.Buffer
+	if err := format.Node(&buf, fset, node); err != nil {
+		return ""
+	}
+	return sanitizeText(buf.String(), maxExtractedSignatureBytes)
+}
+
+func formatGoReceiver(fset *token.FileSet, recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 {
+		return ""
+	}
+	return formatGoExpr(fset, recv.List[0].Type)
+}
+
+func formatGoFuncSignature(fset *token.FileSet, fn *ast.FuncDecl) string {
+	stub := &ast.FuncDecl{
+		Recv: fn.Recv,
+		Name: fn.Name,
+		Type: fn.Type,
+	}
+	return formatGoExpr(fset, stub)
+}
+
+func formatGoTypeSignature(name string, expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.StructType:
+		fieldCount := 0
+		if t.Fields != nil {
+			fieldCount = len(t.Fields.List)
+		}
+		return sanitizeText(fmt.Sprintf("type %s struct { /* %d fields */ }", name, fieldCount), maxExtractedSignatureBytes)
+	case *ast.InterfaceType:
+		methodCount := 0
+		if t.Methods != nil {
+			methodCount = len(t.Methods.List)
+		}
+		return sanitizeText(fmt.Sprintf("type %s interface { /* %d methods */ }", name, methodCount), maxExtractedSignatureBytes)
+	default:
+		return sanitizeText("type "+name, maxExtractedSignatureBytes)
+	}
+}
+
+func callSelectorName(fun ast.Expr) string {
+	switch f := fun.(type) {
+	case *ast.SelectorExpr:
+		if f.Sel != nil {
+			return f.Sel.Name
+		}
+	case *ast.Ident:
+		return f.Name
+	}
+	return ""
+}
+
+func stringLiteralValue(expr ast.Expr) (string, bool) {
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	v, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(v), true
+}
+
+func compositeTypeName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name
+	case *ast.SelectorExpr:
+		if t.Sel != nil {
+			return t.Sel.Name
+		}
+	}
+	return ""
+}
+
+func compositeStringField(lit *ast.CompositeLit, fieldName string) (string, bool) {
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		ident, ok := kv.Key.(*ast.Ident)
+		if !ok || ident.Name != fieldName {
+			continue
+		}
+		return stringLiteralValue(kv.Value)
+	}
+	return "", false
+}
+
+func extractToolNameArg(args []ast.Expr) (string, bool) {
+	for _, arg := range args {
+		if s, ok := stringLiteralValue(arg); ok && s != "" {
+			return s, true
+		}
+		if cl, ok := arg.(*ast.CompositeLit); ok {
+			if s, ok := compositeStringField(cl, "Name"); ok && s != "" {
+				return s, true
+			}
+		}
+		if unary, ok := arg.(*ast.UnaryExpr); ok {
+			if cl, ok := unary.X.(*ast.CompositeLit); ok {
+				if s, ok := compositeStringField(cl, "Name"); ok && s != "" {
+					return s, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// Multi-language regex patterns for deterministic heuristic extraction.
+var (
+	jsImportFromRe  = regexp.MustCompile(`(?m)^\s*import\s+.*?\s+from\s+['"]([^'"]+)['"]`)
+	jsImportBareRe  = regexp.MustCompile(`(?m)^\s*import\s+['"]([^'"]+)['"]`)
+	jsRequireRe     = regexp.MustCompile(`require\(\s*['"]([^'"]+)['"]\s*\)`)
+	jsExportFuncRe  = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	jsExportConstRe = regexp.MustCompile(`^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>`)
+	jsExportClassRe = regexp.MustCompile(`^\s*export\s+(?:default\s+)?(?:abstract\s+)?(?:class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	jsTestCallRe    = regexp.MustCompile(`^\s*(?:test|it)\(\s*['"` + "`" + `]([^'"` + "`" + `]+)['"` + "`" + `]`)
+	jsRouteRe       = regexp.MustCompile(`\b(?:app|router|server)\.(get|post|put|delete|patch|use)\(\s*['"]([^'"]+)['"]`)
+
+	pyImportRe    = regexp.MustCompile(`^\s*import\s+([A-Za-z0-9_.,\s]+)`)
+	pyFromImpRe   = regexp.MustCompile(`^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\s+`)
+	pyDefRe       = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	pyClassRe     = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	pyRouteDecoRe = regexp.MustCompile(`^\s*@[A-Za-z_][A-Za-z0-9_]*\.(?:get|post|put|delete|patch|route)\(\s*['"]([^'"]+)['"]`)
+
+	rsUseRe      = regexp.MustCompile(`^\s*(?:pub\s+)?use\s+([A-Za-z0-9_:]+)`)
+	rsPubFnRe    = regexp.MustCompile(`^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	rsFnRe       = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	rsPubTypeRe  = regexp.MustCompile(`^\s*pub(?:\([^)]*\))?\s+(struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	rsTestAttrRe = regexp.MustCompile(`^\s*#\[(?:tokio::)?test\]`)
+
+	javaImportRe  = regexp.MustCompile(`^\s*import\s+(?:static\s+)?([A-Za-z0-9_.]+)\s*;`)
+	javaTypeRe    = regexp.MustCompile(`^\s*public\s+(?:abstract\s+|final\s+|sealed\s+)?(class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	javaMethodRe  = regexp.MustCompile(`^\s*public\s+(?:static\s+|synchronized\s+|final\s+)*[A-Za-z0-9_<>\[\], ?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	javaTestAnnRe = regexp.MustCompile(`^\s*@Test\b`)
+	javaRouteRe   = regexp.MustCompile(`^\s*@(?:Get|Post|Put|Delete|Patch|Request)Mapping\(\s*(?:value\s*=\s*)?["']([^"']+)["']`)
+
+	sqlTableRe = regexp.MustCompile(`(?i)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `]?([A-Za-z_][A-Za-z0-9_.]*)["` + "`" + `]?`)
+	sqlFuncRe  = regexp.MustCompile(`(?i)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(FUNCTION|PROCEDURE)\s+["` + "`" + `]?([A-Za-z_][A-Za-z0-9_.]*)["` + "`" + `]?`)
+)
+
+func isHeuristicTestFile(relPath string) bool {
+	return isTestFocusPath(relPath)
+}
+
+func resolveRelativeImportDir(modDir, importSpec string) string {
+	clean := path.Clean(path.Join(modDir, importSpec))
+	if strings.HasPrefix(clean, "..") {
+		return ""
+	}
+	if path.Ext(clean) != "" {
+		clean = path.Dir(clean)
+	}
+	if clean == "" || clean == "/" {
+		return "."
+	}
+	return clean
+}
+
+func extractJSTS(relPath string, data []byte, lang string) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	modID := "module:" + modDir
+	fileID := "file:" + relPath
+	isTest := isHeuristicTestFile(relPath)
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          modID,
+			Kind:        types.NodeModule,
+			Name:        modDir,
+			Module:      modDir,
+			Path:        modDir,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
+		},
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": lang, "is_test": strconv.FormatBool(isTest)}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, modID, fileID, relPath, 0.8, nil)}
+
+	seenDeps := map[string]struct{}{}
+	addImport := func(spec string) {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			return
+		}
+		if strings.HasPrefix(spec, ".") {
+			if targetDir := resolveRelativeImportDir(modDir, spec); targetDir != "" {
+				edges = append(edges, makeEdge(types.EdgeImports, modID, "module:"+targetDir, relPath, 0.7, map[string]string{"import_path": spec, "internal": "true"}))
+			}
+			return
+		}
+		depID := "dep:npm:" + spec
+		if _, dup := seenDeps[depID]; !dup {
+			seenDeps[depID] = struct{}{}
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          depID,
+				Kind:        types.NodeDependency,
+				Name:        sanitizeText(spec, 256),
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "npm"}),
+			})
+		}
+		edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 0.7, map[string]string{"import_path": spec, "internal": "false"}))
+	}
+
+	text := strings.ReplaceAll(redactText(string(data)), "\r\n", "\n")
+	for _, m := range jsImportFromRe.FindAllStringSubmatch(text, -1) {
+		addImport(m[1])
+	}
+	for _, m := range jsImportBareRe.FindAllStringSubmatch(text, -1) {
+		addImport(m[1])
+	}
+	for _, m := range jsRequireRe.FindAllStringSubmatch(text, -1) {
+		addImport(m[1])
+	}
+
+	lines := strings.Split(text, "\n")
+	testCount := 0
+	for i, line := range lines {
+		lineNo := i + 1
+		if m := jsExportFuncRe.FindStringSubmatch(line); m != nil {
+			fnID := fmt.Sprintf("func:%s:%s", relPath, m[1])
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          fnID,
+				Kind:        types.NodeFunction,
+				Name:        sanitizeText(m[1], 256),
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, fnID, relPath, 0.75, nil))
+		} else if m := jsExportConstRe.FindStringSubmatch(line); m != nil {
+			fnID := fmt.Sprintf("func:%s:%s", relPath, m[1])
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          fnID,
+				Kind:        types.NodeFunction,
+				Name:        sanitizeText(m[1], 256),
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, fnID, relPath, 0.75, nil))
+		} else if m := jsExportClassRe.FindStringSubmatch(line); m != nil {
+			modelID := fmt.Sprintf("model:%s:%s", relPath, m[1])
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          modelID,
+				Kind:        types.NodeDataModel,
+				Name:        sanitizeText(m[1], 256),
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 0.75, nil))
+		}
+
+		if m := jsRouteRe.FindStringSubmatch(line); m != nil && !isTest {
+			route := sanitizeText(m[2], 256)
+			apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          apiID,
+				Kind:        types.NodeAPI,
+				Name:        route,
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": lang, "api_kind": "http", "method": strings.ToUpper(m[1])}),
+			})
+			edges = append(edges,
+				makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
+				makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
+			)
+		}
+
+		if isTest {
+			if m := jsTestCallRe.FindStringSubmatch(line); m != nil {
+				testCount++
+				tName := sanitizeText(m[1], 256)
+				testID := fmt.Sprintf("test:%s:L%d", relPath, lineNo)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          testID,
+					Kind:        types.NodeTest,
+					Name:        tName,
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
+				})
+				edges = append(edges,
+					makeEdge(types.EdgeDefines, fileID, testID, relPath, 0.75, nil),
+					makeEdge(types.EdgeTests, testID, modID, relPath, 0.75, nil),
+				)
+			}
+		}
+	}
+
+	if isTest && testCount == 0 {
+		testID := "test:" + relPath
+		nodes = append(nodes, types.KnowledgeNode{
+			ID:          testID,
+			Kind:        types.NodeTest,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": lang}),
+		})
+		edges = append(edges,
+			makeEdge(types.EdgeDefines, fileID, testID, relPath, 0.7, nil),
+			makeEdge(types.EdgeTests, testID, modID, relPath, 0.7, nil),
+		)
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      lang,
+		ExtractorKind: ExtractorRegexHeuristic,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func extractPython(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	modID := "module:" + modDir
+	fileID := "file:" + relPath
+	isTest := isHeuristicTestFile(relPath)
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          modID,
+			Kind:        types.NodeModule,
+			Name:        modDir,
+			Module:      modDir,
+			Path:        modDir,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "python"}),
+		},
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "python", "is_test": strconv.FormatBool(isTest)}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, modID, fileID, relPath, 0.8, nil)}
+
+	seenDeps := map[string]struct{}{}
+	lines := redactedLines(data)
+	testCount := 0
+	for i, line := range lines {
+		lineNo := i + 1
+		if m := pyFromImpRe.FindStringSubmatch(line); m != nil {
+			spec := strings.TrimSpace(m[1])
+			if strings.HasPrefix(spec, ".") {
+				edges = append(edges, makeEdge(types.EdgeImports, modID, modID, relPath, 0.6, map[string]string{"import_path": spec, "internal": "true"}))
+			} else {
+				top := strings.Split(spec, ".")[0]
+				depID := "dep:python:" + top
+				if _, dup := seenDeps[depID]; !dup {
+					seenDeps[depID] = struct{}{}
+					nodes = append(nodes, types.KnowledgeNode{
+						ID:          depID,
+						Kind:        types.NodeDependency,
+						Name:        sanitizeText(top, 256),
+						SourcePaths: normalizeSourcePaths(relPath),
+						Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "python"}),
+					})
+				}
+				edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 0.7, map[string]string{"import_path": spec}))
+			}
+			continue
+		}
+		if m := pyImportRe.FindStringSubmatch(line); m != nil {
+			for _, part := range strings.Split(m[1], ",") {
+				fields := strings.Fields(strings.TrimSpace(part))
+				if len(fields) == 0 {
+					continue
+				}
+				top := strings.Split(fields[0], ".")[0]
+				if top == "" {
+					continue
+				}
+				depID := "dep:python:" + top
+				if _, dup := seenDeps[depID]; !dup {
+					seenDeps[depID] = struct{}{}
+					nodes = append(nodes, types.KnowledgeNode{
+						ID:          depID,
+						Kind:        types.NodeDependency,
+						Name:        sanitizeText(top, 256),
+						SourcePaths: normalizeSourcePaths(relPath),
+						Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "python"}),
+					})
+				}
+				edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 0.7, map[string]string{"import_path": fields[0]}))
+			}
+			continue
+		}
+		if m := pyRouteDecoRe.FindStringSubmatch(line); m != nil && !isTest {
+			route := sanitizeText(m[1], 256)
+			apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          apiID,
+				Kind:        types.NodeAPI,
+				Name:        route,
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "python", "api_kind": "http"}),
+			})
+			edges = append(edges,
+				makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
+				makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
+			)
+			continue
+		}
+		if m := pyDefRe.FindStringSubmatch(line); m != nil {
+			name := m[1]
+			if isTest && strings.HasPrefix(name, "test_") {
+				testCount++
+				testID := fmt.Sprintf("test:%s:%s", relPath, name)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          testID,
+					Kind:        types.NodeTest,
+					Name:        sanitizeText(name, 256),
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Exported:    true,
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": "python"}),
+				})
+				edges = append(edges,
+					makeEdge(types.EdgeDefines, fileID, testID, relPath, 0.75, nil),
+					makeEdge(types.EdgeTests, testID, modID, relPath, 0.75, nil),
+				)
+			} else {
+				fnID := fmt.Sprintf("func:%s:%s", relPath, name)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          fnID,
+					Kind:        types.NodeFunction,
+					Name:        sanitizeText(name, 256),
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Exported:    !strings.HasPrefix(name, "_"),
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": "python"}),
+				})
+				edges = append(edges, makeEdge(types.EdgeDefines, fileID, fnID, relPath, 0.75, nil))
+			}
+			continue
+		}
+		if m := pyClassRe.FindStringSubmatch(line); m != nil {
+			name := m[1]
+			modelID := fmt.Sprintf("model:%s:%s", relPath, name)
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          modelID,
+				Kind:        types.NodeDataModel,
+				Name:        sanitizeText(name, 256),
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    !strings.HasPrefix(name, "_"),
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "python", "type_kind": "class"}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 0.75, nil))
+		}
+	}
+
+	if isTest && testCount == 0 {
+		testID := "test:" + relPath
+		nodes = append(nodes, types.KnowledgeNode{
+			ID:          testID,
+			Kind:        types.NodeTest,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "python"}),
+		})
+		edges = append(edges,
+			makeEdge(types.EdgeDefines, fileID, testID, relPath, 0.7, nil),
+			makeEdge(types.EdgeTests, testID, modID, relPath, 0.7, nil),
+		)
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "python",
+		ExtractorKind: ExtractorRegexHeuristic,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func extractRust(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	modID := "module:" + modDir
+	fileID := "file:" + relPath
+	isTest := isHeuristicTestFile(relPath)
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          modID,
+			Kind:        types.NodeModule,
+			Name:        modDir,
+			Module:      modDir,
+			Path:        modDir,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "rust"}),
+		},
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "rust", "is_test": strconv.FormatBool(isTest)}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, modID, fileID, relPath, 0.8, nil)}
+
+	seenDeps := map[string]struct{}{}
+	lines := redactedLines(data)
+	nextIsTest := false
+	testCount := 0
+	for i, line := range lines {
+		lineNo := i + 1
+		if rsTestAttrRe.MatchString(line) {
+			nextIsTest = true
+			continue
+		}
+		if m := rsUseRe.FindStringSubmatch(line); m != nil {
+			spec := m[1]
+			first := strings.Split(spec, "::")[0]
+			if first != "" && first != "crate" && first != "self" && first != "super" && first != "std" && first != "core" {
+				depID := "dep:cargo:" + first
+				if _, dup := seenDeps[depID]; !dup {
+					seenDeps[depID] = struct{}{}
+					nodes = append(nodes, types.KnowledgeNode{
+						ID:          depID,
+						Kind:        types.NodeDependency,
+						Name:        sanitizeText(first, 256),
+						SourcePaths: normalizeSourcePaths(relPath),
+						Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "cargo"}),
+					})
+				}
+				edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 0.7, map[string]string{"import_path": spec}))
+			}
+			continue
+		}
+		if nextIsTest {
+			if m := rsFnRe.FindStringSubmatch(line); m != nil {
+				testCount++
+				testID := fmt.Sprintf("test:%s:%s", relPath, m[1])
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          testID,
+					Kind:        types.NodeTest,
+					Name:        sanitizeText(m[1], 256),
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": "rust"}),
+				})
+				edges = append(edges,
+					makeEdge(types.EdgeDefines, fileID, testID, relPath, 0.75, nil),
+					makeEdge(types.EdgeTests, testID, modID, relPath, 0.75, nil),
+				)
+				nextIsTest = false
+				continue
+			}
+		}
+		if m := rsPubFnRe.FindStringSubmatch(line); m != nil {
+			fnID := fmt.Sprintf("func:%s:%s", relPath, m[1])
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          fnID,
+				Kind:        types.NodeFunction,
+				Name:        sanitizeText(m[1], 256),
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "rust"}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, fnID, relPath, 0.75, nil))
+			continue
+		}
+		if m := rsPubTypeRe.FindStringSubmatch(line); m != nil {
+			modelID := fmt.Sprintf("model:%s:%s", relPath, m[2])
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          modelID,
+				Kind:        types.NodeDataModel,
+				Name:        sanitizeText(m[2], 256),
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "rust", "type_kind": m[1]}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 0.75, nil))
+		}
+	}
+
+	if isTest && testCount == 0 {
+		testID := "test:" + relPath
+		nodes = append(nodes, types.KnowledgeNode{
+			ID:          testID,
+			Kind:        types.NodeTest,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "rust"}),
+		})
+		edges = append(edges,
+			makeEdge(types.EdgeDefines, fileID, testID, relPath, 0.7, nil),
+			makeEdge(types.EdgeTests, testID, modID, relPath, 0.7, nil),
+		)
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "rust",
+		ExtractorKind: ExtractorRegexHeuristic,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func extractJava(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	modID := "module:" + modDir
+	fileID := "file:" + relPath
+	isTest := isHeuristicTestFile(relPath) || strings.HasSuffix(strings.ToLower(path.Base(relPath)), "test.java")
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          modID,
+			Kind:        types.NodeModule,
+			Name:        modDir,
+			Module:      modDir,
+			Path:        modDir,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "java"}),
+		},
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "java", "is_test": strconv.FormatBool(isTest)}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, modID, fileID, relPath, 0.8, nil)}
+
+	seenDeps := map[string]struct{}{}
+	lines := redactedLines(data)
+	nextIsTest := false
+	testCount := 0
+	for i, line := range lines {
+		lineNo := i + 1
+		if javaTestAnnRe.MatchString(line) {
+			nextIsTest = true
+			continue
+		}
+		if m := javaImportRe.FindStringSubmatch(line); m != nil {
+			spec := m[1]
+			if !strings.HasPrefix(spec, "java.") && !strings.HasPrefix(spec, "javax.") {
+				depID := "dep:java:" + spec
+				if _, dup := seenDeps[depID]; !dup {
+					seenDeps[depID] = struct{}{}
+					nodes = append(nodes, types.KnowledgeNode{
+						ID:          depID,
+						Kind:        types.NodeDependency,
+						Name:        sanitizeText(spec, 256),
+						SourcePaths: normalizeSourcePaths(relPath),
+						Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "java"}),
+					})
+				}
+				edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 0.7, map[string]string{"import_path": spec}))
+			}
+			continue
+		}
+		if m := javaRouteRe.FindStringSubmatch(line); m != nil && !isTest {
+			route := sanitizeText(m[1], 256)
+			apiID := fmt.Sprintf("api:%s:http:%s@L%d", relPath, route, lineNo)
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          apiID,
+				Kind:        types.NodeAPI,
+				Name:        route,
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "java", "api_kind": "http"}),
+			})
+			edges = append(edges,
+				makeEdge(types.EdgeDefines, fileID, apiID, relPath, 0.7, nil),
+				makeEdge(types.EdgeExposes, modID, apiID, relPath, 0.7, nil),
+			)
+			continue
+		}
+		if m := javaTypeRe.FindStringSubmatch(line); m != nil {
+			modelID := fmt.Sprintf("model:%s:%s", relPath, m[2])
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          modelID,
+				Kind:        types.NodeDataModel,
+				Name:        sanitizeText(m[2], 256),
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "java", "type_kind": m[1]}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 0.75, nil))
+			continue
+		}
+		if m := javaMethodRe.FindStringSubmatch(line); m != nil {
+			name := m[1]
+			if nextIsTest {
+				testCount++
+				testID := fmt.Sprintf("test:%s:%s", relPath, name)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          testID,
+					Kind:        types.NodeTest,
+					Name:        sanitizeText(name, 256),
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Exported:    true,
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": "java"}),
+				})
+				edges = append(edges,
+					makeEdge(types.EdgeDefines, fileID, testID, relPath, 0.75, nil),
+					makeEdge(types.EdgeTests, testID, modID, relPath, 0.75, nil),
+				)
+				nextIsTest = false
+			} else {
+				fnID := fmt.Sprintf("func:%s:%s@L%d", relPath, name, lineNo)
+				nodes = append(nodes, types.KnowledgeNode{
+					ID:          fnID,
+					Kind:        types.NodeFunction,
+					Name:        sanitizeText(name, 256),
+					Module:      modDir,
+					Path:        relPath,
+					Line:        lineNo,
+					Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+					Exported:    true,
+					SourcePaths: normalizeSourcePaths(relPath),
+					Metadata:    sanitizeMetadata(map[string]string{"language": "java"}),
+				})
+				edges = append(edges, makeEdge(types.EdgeDefines, fileID, fnID, relPath, 0.75, nil))
+			}
+		}
+	}
+
+	if isTest && testCount == 0 {
+		testID := "test:" + relPath
+		nodes = append(nodes, types.KnowledgeNode{
+			ID:          testID,
+			Kind:        types.NodeTest,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "java"}),
+		})
+		edges = append(edges,
+			makeEdge(types.EdgeDefines, fileID, testID, relPath, 0.7, nil),
+			makeEdge(types.EdgeTests, testID, modID, relPath, 0.7, nil),
+		)
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "java",
+		ExtractorKind: ExtractorRegexHeuristic,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func extractSQL(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	modID := "module:" + modDir
+	fileID := "file:" + relPath
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          modID,
+			Kind:        types.NodeModule,
+			Name:        modDir,
+			Module:      modDir,
+			Path:        modDir,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "sql"}),
+		},
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "sql"}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, modID, fileID, relPath, 0.8, nil)}
+
+	lines := redactedLines(data)
+	for i, line := range lines {
+		lineNo := i + 1
+		if m := sqlTableRe.FindStringSubmatch(line); m != nil {
+			kind := strings.ToLower(m[1])
+			name := sanitizeText(m[2], 256)
+			modelID := fmt.Sprintf("model:%s:%s", relPath, name)
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          modelID,
+				Kind:        types.NodeDataModel,
+				Name:        name,
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "sql", "type_kind": kind}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 0.75, nil))
+			continue
+		}
+		if m := sqlFuncRe.FindStringSubmatch(line); m != nil {
+			name := sanitizeText(m[2], 256)
+			fnID := fmt.Sprintf("func:%s:%s", relPath, name)
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          fnID,
+				Kind:        types.NodeFunction,
+				Name:        name,
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Signature:   sanitizeText(line, maxExtractedSignatureBytes),
+				Exported:    true,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata:    sanitizeMetadata(map[string]string{"language": "sql", "routine_kind": strings.ToLower(m[1])}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDefines, fileID, fnID, relPath, 0.75, nil))
+		}
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "sql",
+		ExtractorKind: ExtractorRegexHeuristic,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func stripLineComment(line, marker string) string {
+	if idx := strings.Index(line, marker); idx >= 0 {
+		return line[:idx]
+	}
+	return line
+}
+
+func extractGoMod(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	fileID := "file:" + relPath
+	modPath := ParseGoModModulePath(data)
+	projName := modPath
+	if projName == "" {
+		projName = modDir
+	}
+	projID := "project:" + projName
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "gomod", "extractor": ExtractorManifest}),
+		},
+		{
+			ID:          projID,
+			Kind:        types.NodeProject,
+			Name:        sanitizeText(projName, 256),
+			Module:      modDir,
+			Path:        relPath,
+			Exported:    true,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "go", "module_path": modPath}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, fileID, projID, relPath, 1.0, nil)}
+
+	lines := redactedLines(data)
+	inRequire := false
+	seenDeps := map[string]struct{}{}
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(stripLineComment(rawLine, "//"))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "require (") || line == "require(" {
+			inRequire = true
+			continue
+		}
+		if inRequire {
+			if line == ")" {
+				inRequire = false
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				depName := strings.Trim(fields[0], `"'`)
+				depVer := strings.Trim(fields[1], `"'`)
+				addManifestDep(&nodes, &edges, seenDeps, projID, "go", depName, depVer, "require", relPath)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "require ") || strings.HasPrefix(line, "require\t") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 {
+				depName := strings.Trim(fields[1], `"'`)
+				depVer := strings.Trim(fields[2], `"'`)
+				addManifestDep(&nodes, &edges, seenDeps, projID, "go", depName, depVer, "require", relPath)
+			}
+		}
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "gomod",
+		ExtractorKind: ExtractorManifest,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func extractPackageJSON(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	fileID := "file:" + relPath
+
+	var pkg struct {
+		Name             string            `json:"name"`
+		Version          string            `json:"version"`
+		Dependencies     map[string]string `json:"dependencies"`
+		DevDependencies  map[string]string `json:"devDependencies"`
+		PeerDependencies map[string]string `json:"peerDependencies"`
+	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		out := extractMetadataOnly(relPath, ".json")
+		out.Warnings = []string{fmt.Sprintf("package.json parse failed for %s: %s", relPath, sanitizeText(err.Error(), 256))}
+		return out
+	}
+
+	projName := strings.TrimSpace(pkg.Name)
+	if projName == "" {
+		projName = modDir
+	}
+	projID := "project:" + projName
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "json", "extractor": ExtractorManifest}),
+		},
+		{
+			ID:          projID,
+			Kind:        types.NodeProject,
+			Name:        sanitizeText(projName, 256),
+			Module:      modDir,
+			Path:        relPath,
+			Exported:    true,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "npm", "version": pkg.Version}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, fileID, projID, relPath, 1.0, nil)}
+
+	seenDeps := map[string]struct{}{}
+	addMap := func(m map[string]string, scope string) {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			addManifestDep(&nodes, &edges, seenDeps, projID, "npm", k, m[k], scope, relPath)
+		}
+	}
+	addMap(pkg.Dependencies, "dependencies")
+	addMap(pkg.DevDependencies, "devDependencies")
+	addMap(pkg.PeerDependencies, "peerDependencies")
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "json",
+		ExtractorKind: ExtractorManifest,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func extractCargoTOML(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	fileID := "file:" + relPath
+
+	lines := redactedLines(data)
+	section := ""
+	projName := ""
+	type depItem struct {
+		name  string
+		ver   string
+		scope string
+	}
+	var deps []depItem
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(stripLineComment(rawLine, "#"))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:eq])
+		v := strings.Trim(strings.TrimSpace(line[eq+1:]), `"'`)
+		if section == "package" && k == "name" && projName == "" {
+			projName = v
+		} else if section == "dependencies" || section == "dev-dependencies" || section == "build-dependencies" {
+			deps = append(deps, depItem{name: k, ver: v, scope: section})
+		}
+	}
+
+	if projName == "" {
+		projName = modDir
+	}
+	projID := "project:" + projName
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "toml", "extractor": ExtractorManifest}),
+		},
+		{
+			ID:          projID,
+			Kind:        types.NodeProject,
+			Name:        sanitizeText(projName, 256),
+			Module:      modDir,
+			Path:        relPath,
+			Exported:    true,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "cargo"}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, fileID, projID, relPath, 1.0, nil)}
+	seenDeps := map[string]struct{}{}
+	for _, d := range deps {
+		addManifestDep(&nodes, &edges, seenDeps, projID, "cargo", d.name, d.ver, d.scope, relPath)
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "toml",
+		ExtractorKind: ExtractorManifest,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+var pyDepSpecRe = regexp.MustCompile(`^([A-Za-z0-9_.\-]+)`)
+
+func extractPyProjectTOML(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	fileID := "file:" + relPath
+
+	lines := redactedLines(data)
+	section := ""
+	projName := ""
+	inDepArray := false
+	type depItem struct {
+		name  string
+		ver   string
+		scope string
+	}
+	var deps []depItem
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(stripLineComment(rawLine, "#"))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			inDepArray = false
+			continue
+		}
+		if inDepArray {
+			if strings.Contains(line, "]") {
+				inDepArray = false
+			}
+			for _, token := range extractQuotedStrings(line) {
+				if m := pyDepSpecRe.FindStringSubmatch(strings.TrimSpace(token)); m != nil {
+					deps = append(deps, depItem{name: m[1], ver: token, scope: section})
+				}
+			}
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:eq])
+		valRaw := strings.TrimSpace(line[eq+1:])
+		v := strings.Trim(valRaw, `"'`)
+		if (section == "project" || section == "tool.poetry") && k == "name" && projName == "" {
+			projName = v
+		} else if section == "project" && k == "dependencies" {
+			if strings.HasPrefix(valRaw, "[") {
+				if !strings.Contains(valRaw, "]") {
+					inDepArray = true
+				}
+				for _, token := range extractQuotedStrings(valRaw) {
+					if m := pyDepSpecRe.FindStringSubmatch(strings.TrimSpace(token)); m != nil {
+						deps = append(deps, depItem{name: m[1], ver: token, scope: section})
+					}
+				}
+			}
+		} else if section == "tool.poetry.dependencies" || section == "tool.poetry.dev-dependencies" {
+			if strings.ToLower(k) != "python" {
+				deps = append(deps, depItem{name: k, ver: v, scope: section})
+			}
+		}
+	}
+
+	if projName == "" {
+		projName = modDir
+	}
+	projID := "project:" + projName
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "toml", "extractor": ExtractorManifest}),
+		},
+		{
+			ID:          projID,
+			Kind:        types.NodeProject,
+			Name:        sanitizeText(projName, 256),
+			Module:      modDir,
+			Path:        relPath,
+			Exported:    true,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "python"}),
+		},
+	}
+	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, fileID, projID, relPath, 1.0, nil)}
+	seenDeps := map[string]struct{}{}
+	for _, d := range deps {
+		addManifestDep(&nodes, &edges, seenDeps, projID, "python", d.name, d.ver, d.scope, relPath)
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "toml",
+		ExtractorKind: ExtractorManifest,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}
+
+func extractQuotedStrings(s string) []string {
+	var out []string
+	var quote byte
+	start := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote == 0 {
+			if c == '"' || c == '\'' {
+				quote = c
+				start = i + 1
+			}
+		} else if c == quote {
+			if start >= 0 && i > start {
+				out = append(out, s[start:i])
+			}
+			quote = 0
+			start = -1
+		}
+	}
+	return out
+}
+
+func addManifestDep(
+	nodes *[]types.KnowledgeNode,
+	edges *[]types.KnowledgeEdge,
+	seen map[string]struct{},
+	projID, ecosystem, name, version, scope, relPath string,
+) {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return
+	}
+	depID := fmt.Sprintf("dep:%s:%s", ecosystem, cleanName)
+	if _, dup := seen[depID]; !dup {
+		seen[depID] = struct{}{}
+		*nodes = append(*nodes, types.KnowledgeNode{
+			ID:          depID,
+			Kind:        types.NodeDependency,
+			Name:        sanitizeText(cleanName, 256),
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"ecosystem": ecosystem, "version": version, "scope": scope}),
+		})
+	}
+	*edges = append(*edges, makeEdge(types.EdgeDependsOn, projID, depID, relPath, 1.0, map[string]string{"ecosystem": ecosystem, "scope": scope}))
+}
+
+var (
+	mdHeadingRe = regexp.MustCompile(`^(#{1,6})\s+(.+?)\s*#*$`)
+	mdBulletRe  = regexp.MustCompile(`^\s*(?:[-*+]|\d+\.)\s+(.+)$`)
+)
+
+func extractMarkdown(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	fileID := "file:" + relPath
+
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "markdown", "extractor": ExtractorMarkdown}),
+		},
+	}
+	edges := make([]types.KnowledgeEdge, 0, 16)
+
+	lines := redactedLines(data)
+	inFence := false
+	fenceChar := byte(0)
+	currentSection := ""
+	emittedReqs := 0
+
+	for i, rawLine := range lines {
+		lineNo := i + 1
+		trimmed := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			ch := trimmed[0]
+			if !inFence {
+				inFence = true
+				fenceChar = ch
+			} else if ch == fenceChar {
+				inFence = false
+				fenceChar = 0
+			}
+			continue
+		}
+		if inFence || trimmed == "" {
+			continue
+		}
+		if emittedReqs >= maxMarkdownRequirements {
+			break
+		}
+
+		if m := mdHeadingRe.FindStringSubmatch(trimmed); m != nil {
+			title := sanitizeText(m[2], 256)
+			if title == "" {
+				continue
+			}
+			currentSection = title
+			reqID := fmt.Sprintf("req:%s:L%d", relPath, lineNo)
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          reqID,
+				Kind:        types.NodeRequirement,
+				Name:        title,
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Summary:     sanitizeText(trimmed, maxExtractedSummaryBytes),
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata: sanitizeMetadata(map[string]string{
+					"source_kind":   "documentation",
+					"kind":          "heading",
+					"level":         strconv.Itoa(len(m[1])),
+					"epistemic_cap": string(types.EpistemicInferred),
+				}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDocumentedBy, reqID, fileID, relPath, 0.7, map[string]string{"source_kind": "documentation"}))
+			emittedReqs++
+			continue
+		}
+
+		if m := mdBulletRe.FindStringSubmatch(rawLine); m != nil {
+			item := sanitizeText(m[1], maxExtractedSummaryBytes)
+			if len(item) < 6 {
+				continue
+			}
+			name := item
+			if len(name) > 96 {
+				name = strings.TrimSpace(name[:96]) + "..."
+			}
+			reqID := fmt.Sprintf("req:%s:L%d", relPath, lineNo)
+			nodes = append(nodes, types.KnowledgeNode{
+				ID:          reqID,
+				Kind:        types.NodeRequirement,
+				Name:        name,
+				Module:      modDir,
+				Path:        relPath,
+				Line:        lineNo,
+				Summary:     item,
+				SourcePaths: normalizeSourcePaths(relPath),
+				Metadata: sanitizeMetadata(map[string]string{
+					"source_kind":   "documentation",
+					"kind":          "bullet",
+					"section":       currentSection,
+					"epistemic_cap": string(types.EpistemicInferred),
+				}),
+			})
+			edges = append(edges, makeEdge(types.EdgeDocumentedBy, reqID, fileID, relPath, 0.65, map[string]string{"source_kind": "documentation"}))
+			emittedReqs++
+		}
+	}
+
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "markdown",
+		ExtractorKind: ExtractorMarkdown,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
+	}
+}

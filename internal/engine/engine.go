@@ -72,6 +72,7 @@ type RoundRequest struct {
 	PriorFailedCommands   []types.ExecutedCommandResult
 	ColdStart             bool
 	TriageOnly            bool
+	DisableTools          bool
 	MaxTurns              int
 	SoftContextBytes      int
 	HardContextBytes      int

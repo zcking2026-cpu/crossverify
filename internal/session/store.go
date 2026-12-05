@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"crossverify/internal/config"
@@ -55,6 +56,25 @@ func NewStore(dir string) (*Store, error) {
 	return &Store{
 		fileStoreCore: newFileStoreCore(dir, "session", "", "session"),
 	}, nil
+}
+
+// NewStoreLazy constructs a Store rooted at dir without creating dir on disk (F-010).
+// The sessions directory is created lazily only when a write operation occurs.
+func NewStoreLazy(dir string) *Store {
+	if strings.TrimSpace(dir) == "" {
+		dir = DefaultSessionsDir()
+	}
+	return &Store{
+		fileStoreCore: newFileStoreCore(dir, "session", "sessions", "session"),
+	}
+}
+
+// SessionsDir returns the configured root sessions directory path.
+func (s *Store) SessionsDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dir
 }
 
 // ActiveLockCount returns the number of currently active in-process lock entries.
@@ -263,6 +283,25 @@ func (s *Store) Load(auditID string) (*persistence.Session, error) {
 	return sess, nil
 }
 
+// LoadArtifactFree reads and decodes <dir>/<auditID>.json without creating or acquiring
+// any .lock file or directory on disk (F-010). Safe alongside atomic file replacement.
+func (s *Store) LoadArtifactFree(auditID string) (*persistence.Session, error) {
+	if err := s.requireInit(); err != nil {
+		return nil, err
+	}
+	if err := validateID(auditID); err != nil {
+		return nil, err
+	}
+	if err := checkExistingNoSymlinkDir(s.dir, "session"); err != nil {
+		return nil, err
+	}
+	sess, _, err := s.loadRawLocked(auditID)
+	if err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
 // UpdateTx atomically loads auditID under the in-process and cross-process lock,
 // invokes fn(sess, tx), and persists the updated session on success.
 func (s *Store) UpdateTx(auditID string, fn func(*persistence.Session, *StoreTx) error) (*persistence.Session, error) {
@@ -315,6 +354,49 @@ func (s *Store) Update(auditID string, fn func(*persistence.Session) error) (*pe
 	return s.UpdateTx(auditID, func(sess *persistence.Session, _ *StoreTx) error {
 		return fn(sess)
 	})
+}
+
+// ListAuditIDsArtifactFree returns sorted valid audit IDs backed by non-symlink regular
+// <auditID>.json files in s.dir without creating s.dir or any .lock files (F-010).
+// Returns (nil, nil) if s.dir does not exist.
+func (s *Store) ListAuditIDsArtifactFree() ([]string, error) {
+	if err := s.requireInit(); err != nil {
+		return nil, err
+	}
+	if err := checkExistingNoSymlinkDir(s.dir, "session"); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read sessions dir %s: %w", s.dir, err)
+	}
+	var ids []string
+	for _, ent := range entries {
+		if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		auditID := strings.TrimSuffix(name, ".json")
+		if err := validateID(auditID); err != nil {
+			continue
+		}
+		fi, err := os.Lstat(filepath.Join(s.dir, name))
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		ids = append(ids, auditID)
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 // ListSessions scans the store directory for valid session JSON files, loading

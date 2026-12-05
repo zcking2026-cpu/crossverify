@@ -33,6 +33,10 @@ func intPtr(v int) *int {
 	return &v
 }
 
+func boolPtr(v bool) *bool {
+	return &v
+}
+
 func TestSchemaV2TypesAndTransientLegacyTag(t *testing.T) {
 	if CurrentSessionSchemaVersion != 2 {
 		t.Fatalf("CurrentSessionSchemaVersion = %d, want 2", CurrentSessionSchemaVersion)
@@ -474,5 +478,263 @@ func TestContractJSONHumanOverrideV1V2AndAuthV1(t *testing.T) {
 	}
 	if !reflect.DeepEqual(decodedOvrV2Commit, ovrV2Commit) {
 		t.Fatalf("HumanOverride v2 commit round-trip mismatch: got %+v want %+v", decodedOvrV2Commit, ovrV2Commit)
+	}
+}
+
+func TestContractJSONKnowledgeGraphRecord(t *testing.T) {
+	if CurrentKnowledgeSchemaVersion != 1 {
+		t.Fatalf("CurrentKnowledgeSchemaVersion = %d, want 1", CurrentKnowledgeSchemaVersion)
+	}
+
+	ts := time.Date(2026, 12, 5, 11, 30, 0, 0, time.UTC)
+	rec := KnowledgeGraphRecord{
+		KnowledgeSchemaVersion: CurrentKnowledgeSchemaVersion,
+		WorkspaceHash:          "ws_hash_0123456789abcdef",
+		WorkspacePath:          "/repo/demo",
+		Generation:             7,
+		Graph: &types.ProjectKnowledgeGraph{
+			WorkspaceHash:            "ws_hash_0123456789abcdef",
+			WorkspacePath:            "/repo/demo",
+			Generation:               7,
+			DenyPolicyDigest:         "deny_sha256_abc",
+			Complete:                 true,
+			AuthoritativeEnumeration: true,
+			SourceSnapshotDigest:     "snap_sha256_xyz",
+			Files: map[string]types.KnowledgeFileState{
+				"internal/app.go": {
+					Path:                  "internal/app.go",
+					Language:              "go",
+					ExtractorKind:         "go_ast",
+					Size:                  512,
+					ModTimeUnixNano:       ts.UnixNano(),
+					ContentSHA256:         "file_sha256",
+					ContentDigestVerified: true,
+					IndexedAt:             ts,
+				},
+			},
+			Nodes: map[string]types.KnowledgeNode{
+				"file:internal/app.go": {
+					ID:       "file:internal/app.go",
+					Kind:     types.NodeFile,
+					Name:     "app.go",
+					Module:   "internal",
+					Path:     "internal/app.go",
+					Exported: true,
+				},
+			},
+			Edges: []types.KnowledgeEdge{
+				{
+					ID:         "edge:1",
+					Kind:       types.EdgeDefines,
+					FromID:     "file:internal/app.go",
+					ToID:       "fn:internal/app.go:Run",
+					Confidence: 1.0,
+				},
+			},
+			PurgedDeniedCount: 2,
+			Warnings:          []string{"skipped generated file"},
+			SyncedAt:          ts,
+		},
+		CostLedger: types.CostLedgerSnapshot{
+			BudgetUSD: 5.0,
+			SpentUSD:  0.42,
+		},
+		CreatedAt: ts,
+		UpdatedAt: ts.Add(time.Minute),
+	}
+
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal KnowledgeGraphRecord: %v", err)
+	}
+	assertExactObjectKeys(t, "KnowledgeGraphRecord(full)", raw, []string{
+		"knowledge_schema_version",
+		"workspace_hash",
+		"workspace_path",
+		"generation",
+		"graph",
+		"cost_ledger",
+		"created_at",
+		"updated_at",
+	})
+
+	var decoded KnowledgeGraphRecord
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal KnowledgeGraphRecord: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, rec) {
+		t.Fatalf("KnowledgeGraphRecord round-trip mismatch:\n got:  %+v\n want: %+v", decoded, rec)
+	}
+
+	// Verify nil Graph is omitted from JSON.
+	minimal := KnowledgeGraphRecord{
+		KnowledgeSchemaVersion: CurrentKnowledgeSchemaVersion,
+		WorkspaceHash:          "ws_hash_min",
+		WorkspacePath:          "/repo/min",
+		Generation:             1,
+		CreatedAt:              ts,
+		UpdatedAt:              ts,
+	}
+	rawMin, err := json.Marshal(minimal)
+	if err != nil {
+		t.Fatalf("marshal minimal KnowledgeGraphRecord: %v", err)
+	}
+	var mMin map[string]any
+	if err := json.Unmarshal(rawMin, &mMin); err != nil {
+		t.Fatalf("unmarshal minimal KnowledgeGraphRecord map: %v", err)
+	}
+	if _, exists := mMin["graph"]; exists {
+		t.Fatalf("nil Graph must be omitted from KnowledgeGraphRecord JSON, got %s", string(rawMin))
+	}
+}
+
+func TestContractJSONSessionWorkflowPlanAndDenyPolicyDigest(t *testing.T) {
+	ts := time.Date(2026, 12, 5, 11, 45, 0, 0, time.UTC)
+
+	sess := Session{
+		SchemaVersion: CurrentSessionSchemaVersion,
+		AuditID:       "aud_workflow_plan",
+		Status:        types.JobCompleted,
+		OwnerPID:      1234,
+		HostFamily:    "google",
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: "/repo/demo",
+		Request: PersistedAuditSpec{
+			WorkspacePath:         "/repo/demo",
+			Objective:             "verify workflow plan fields",
+			TaskType:              types.TaskFeatureImplementation,
+			WorkflowDepth:         types.WorkflowDepthStandard,
+			IncludeDiscovery:      boolPtr(false),
+			IncludeImpactAnalysis: boolPtr(true),
+			AutonomyMode:          "advisory",
+			UseKnowledgeGraph:     boolPtr(true),
+		},
+		TotalRounds:      1,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Reviewers: map[string]*ReviewerState{
+			"codex-gpt": {
+				Model:                     types.ModelConfig{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4"},
+				EvaluatedPolicyVersion:    "v2.0",
+				EvaluatedEvidenceDigest:   "ev_digest_1",
+				EvaluatedDenyPolicyDigest: "deny_digest_1",
+				TurnsUsed:                 2,
+			},
+		},
+		ReviewerOrder: []string{"codex-gpt"},
+		Progress: types.ProgressSnapshot{
+			AuditID:   "aud_workflow_plan",
+			Status:    types.JobCompleted,
+			Round:     1,
+			Activity:  "completed",
+			UpdatedAt: ts,
+		},
+		WorkflowPlan: &types.EffectiveWorkflowPlan{
+			PlanVersion:              types.CurrentWorkflowPlanVersion,
+			TaskType:                 types.TaskFeatureImplementation,
+			Depth:                    types.WorkflowDepthStandard,
+			AuditType:                types.AuditCodeDelivery,
+			UnderstandingDepth:       "standard",
+			EnableDiscovery:          false,
+			EnableImpactAnalysis:     true,
+			RecommendedRoles:         []string{"architecture", "security"},
+			SuggestedMaxDebateRounds: 2,
+			UseKnowledgeGraph:        true,
+			EffectiveAutonomyMode:    "advisory",
+			Rationale:                "feature implementation with impact check",
+		},
+		WorkflowPlanVersion:          types.CurrentWorkflowPlanVersion,
+		GraphContextDenyPolicyDigest: "deny_digest_1",
+		CreatedAt:                    ts,
+		UpdatedAt:                    ts,
+	}
+
+	raw, err := json.Marshal(sess)
+	if err != nil {
+		t.Fatalf("marshal Session with WorkflowPlan: %v", err)
+	}
+	sessMap := assertExactObjectKeys(t, "Session(workflow_plan)", raw, []string{
+		"schema_version", "audit_id", "status", "owner_pid", "host_family",
+		"audit_type", "workspace_path", "request",
+		"explicit_targets", "total_rounds", "substantive_round", "max_rounds",
+		"cumulative_usage", "reviewers", "reviewer_order", "progress",
+		"workflow_plan", "workflow_plan_version", "graph_context_deny_policy_digest",
+		"created_at", "updated_at",
+	})
+
+	reviewersMap, _ := sessMap["reviewers"].(map[string]any)
+	r1Raw, _ := json.Marshal(reviewersMap["codex-gpt"])
+	assertExactObjectKeys(t, "ReviewerState(evaluated_deny_policy_digest)", r1Raw, []string{
+		"model", "evaluated_policy_version", "evaluated_evidence_digest",
+		"evaluated_deny_policy_digest", "turns_used",
+	})
+
+	var decoded Session
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal Session with WorkflowPlan: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, sess) {
+		t.Fatalf("Session(workflow_plan) round-trip mismatch:\n got:  %+v\n want: %+v", decoded, sess)
+	}
+}
+
+func TestContractJSONPersistedAuditSpecLegacyZeroNewKeysAndExplicitFalse(t *testing.T) {
+	// Legacy spec with all 6 new optional fields omitted must emit ZERO new JSON keys.
+	legacy := PersistedAuditSpec{
+		WorkspacePath: "/repo/legacy",
+		Objective:     "legacy check",
+		AuditType:     types.AuditCodeDelivery,
+	}
+	rawLegacy, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy PersistedAuditSpec: %v", err)
+	}
+	assertExactObjectKeys(t, "PersistedAuditSpec(legacy)", rawLegacy, []string{
+		"workspace_path", "objective", "audit_type",
+	})
+
+	// Explicit &false for all 3 *bool fields MUST serialize false (never omitted).
+	explicitFalse := PersistedAuditSpec{
+		WorkspacePath:         "/repo/explicit",
+		Objective:             "explicit false flags",
+		AuditType:             types.AuditCodeDelivery,
+		TaskType:              types.TaskBugFix,
+		WorkflowDepth:         types.WorkflowDepthFast,
+		IncludeDiscovery:      boolPtr(false),
+		IncludeImpactAnalysis: boolPtr(false),
+		AutonomyMode:          "manual",
+		UseKnowledgeGraph:     boolPtr(false),
+	}
+	rawExplicit, err := json.Marshal(explicitFalse)
+	if err != nil {
+		t.Fatalf("marshal explicitFalse PersistedAuditSpec: %v", err)
+	}
+	m := assertExactObjectKeys(t, "PersistedAuditSpec(explicit_false)", rawExplicit, []string{
+		"workspace_path", "objective", "audit_type",
+		"task_type", "workflow_depth", "include_discovery",
+		"include_impact_analysis", "autonomy_mode", "use_knowledge_graph",
+	})
+	for _, key := range []string{"include_discovery", "include_impact_analysis", "use_knowledge_graph"} {
+		val, ok := m[key].(bool)
+		if !ok || val != false {
+			t.Fatalf("PersistedAuditSpec.%s = %#v (ok=%v), want false", key, m[key], ok)
+		}
+	}
+
+	var decoded PersistedAuditSpec
+	if err := json.Unmarshal(rawExplicit, &decoded); err != nil {
+		t.Fatalf("unmarshal explicitFalse PersistedAuditSpec: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, explicitFalse) {
+		t.Fatalf("PersistedAuditSpec(explicit_false) round-trip mismatch:\n got:  %+v\n want: %+v", decoded, explicitFalse)
+	}
+	if decoded.IncludeDiscovery == nil || *decoded.IncludeDiscovery != false {
+		t.Fatalf("decoded IncludeDiscovery = %v, want non-nil &false", decoded.IncludeDiscovery)
+	}
+	if decoded.IncludeImpactAnalysis == nil || *decoded.IncludeImpactAnalysis != false {
+		t.Fatalf("decoded IncludeImpactAnalysis = %v, want non-nil &false", decoded.IncludeImpactAnalysis)
+	}
+	if decoded.UseKnowledgeGraph == nil || *decoded.UseKnowledgeGraph != false {
+		t.Fatalf("decoded UseKnowledgeGraph = %v, want non-nil &false", decoded.UseKnowledgeGraph)
 	}
 }

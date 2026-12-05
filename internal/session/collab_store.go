@@ -240,6 +240,26 @@ func (c *CollabStore) Load(auditID string) (*persistence.CollabState, error) {
 	return decodeCollabState(raw, auditID)
 }
 
+// LoadArtifactFree reads and validates <sessionsDir>/collab/<auditID>.json without creating
+// or acquiring any .lock file or directory on disk (F-010). Safe alongside atomic replacement.
+func (c *CollabStore) LoadArtifactFree(auditID string) (*persistence.CollabState, error) {
+	if err := c.requireInit(); err != nil {
+		return nil, err
+	}
+	target, err := c.Path(auditID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkExistingNoSymlinkDir(c.dir, "collab"); err != nil {
+		return nil, err
+	}
+	raw, err := readFileNoSymlink(target, "collab")
+	if err != nil {
+		return nil, err
+	}
+	return decodeCollabState(raw, auditID)
+}
+
 type updateTxOptions struct {
 	checkCAS         bool
 	expectedRevision uint64
@@ -390,16 +410,16 @@ func appendInterruptedAttempt(st *persistence.CollabState, now time.Time) {
 	st.ActiveAttempt = nil
 }
 
-func recoverDeadCostReservations(st *persistence.CollabState, isAlive func(int) bool, force bool, targetAttemptID string) bool {
-	if st == nil {
+func recoverDeadLedgerReservations(ledger *types.CostLedgerSnapshot, isAlive func(int) bool, force bool, targetAttemptID string) bool {
+	if ledger == nil {
 		return false
 	}
 	if isAlive == nil {
 		isAlive = isProcessAlive
 	}
 	changed := false
-	for i := range st.CostLedger.Entries {
-		entry := &st.CostLedger.Entries[i]
+	for i := range ledger.Entries {
+		entry := &ledger.Entries[i]
 		if entry.Status != "reserved" {
 			continue
 		}
@@ -410,16 +430,202 @@ func recoverDeadCostReservations(st *persistence.CollabState, isAlive func(int) 
 		if !shouldRecover {
 			continue
 		}
-		st.CostLedger.ReservedUSD -= entry.ReservedUSD
-		if st.CostLedger.ReservedUSD < 1e-12 {
-			st.CostLedger.ReservedUSD = 0
+		ledger.ReservedUSD -= entry.ReservedUSD
+		if ledger.ReservedUSD < 1e-12 {
+			ledger.ReservedUSD = 0
 		}
-		st.CostLedger.UncertainUSD += entry.ReservedUSD
+		ledger.UncertainUSD += entry.ReservedUSD
 		entry.UncertainUSD = entry.ReservedUSD
 		entry.Status = "uncertain"
 		changed = true
 	}
 	return changed
+}
+
+func recoverDeadCostReservations(st *persistence.CollabState, isAlive func(int) bool, force bool, targetAttemptID string) bool {
+	if st == nil {
+		return false
+	}
+	return recoverDeadLedgerReservations(&st.CostLedger, isAlive, force, targetAttemptID)
+}
+
+func validateReserveBudgetInputs(operationBudgetUSD float64, entry types.CostEntry) error {
+	if math.IsNaN(entry.ReservedUSD) || math.IsInf(entry.ReservedUSD, 0) || entry.ReservedUSD < 0 {
+		return fmt.Errorf("invalid reserved_usd %v", entry.ReservedUSD)
+	}
+	if math.IsNaN(operationBudgetUSD) || math.IsInf(operationBudgetUSD, 0) {
+		return fmt.Errorf("invalid operation_budget_usd %v", operationBudgetUSD)
+	}
+	return nil
+}
+
+func reserveLedgerBudget(
+	ledger *types.CostLedgerSnapshot,
+	scopeLabel, scopeID, defaultAuditID string,
+	operationBudgetUSD float64,
+	boundUnenforced bool,
+	entry types.CostEntry,
+	clock *pidLeaseClock,
+) (types.CostEntry, error) {
+	recoverDeadLedgerReservations(ledger, clock.isAlive, false, "")
+
+	stored := ledger.BudgetUSD
+	if stored <= 0 && operationBudgetUSD > 0 {
+		ledger.BudgetUSD = operationBudgetUSD
+		stored = operationBudgetUSD
+	}
+	effectiveCeiling := stored
+	if operationBudgetUSD > 0 && (effectiveCeiling <= 0 || operationBudgetUSD < effectiveCeiling) {
+		effectiveCeiling = operationBudgetUSD
+	}
+
+	if ledger.BoundViolated {
+		return types.CostEntry{}, fmt.Errorf("%w: %s", ErrBudgetBoundViolated, ledger.BoundViolationReason)
+	}
+	if effectiveCeiling > 0 && boundUnenforced {
+		return types.CostEntry{}, fmt.Errorf("%w: %s %s effective ceiling %.6f USD is active; re-estimation required",
+			ErrBudgetCeilingActivated, scopeLabel, scopeID, effectiveCeiling)
+	}
+	if effectiveCeiling > 0 {
+		projected := ledger.SpentUSD + ledger.ReservedUSD + ledger.UncertainUSD + entry.ReservedUSD
+		if projected > effectiveCeiling+1e-12 {
+			return types.CostEntry{}, fmt.Errorf("%w: projected %.6f USD (spent=%.6f reserved=%.6f uncertain=%.6f new=%.6f) exceeds budget %.6f USD",
+				ErrBudgetExceeded, projected, ledger.SpentUSD, ledger.ReservedUSD, ledger.UncertainUSD, entry.ReservedUSD, effectiveCeiling)
+		}
+	}
+
+	hasReservationID := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		for _, existing := range ledger.Entries {
+			if existing.ReservationID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	candidate := entry
+	candidate.ReservationID = strings.TrimSpace(candidate.ReservationID)
+	if candidate.ReservationID == "" || hasReservationID(candidate.ReservationID) {
+		generated := ""
+		for i := 0; i < 8; i++ {
+			hexPart, rerr := cryptoRandHex(6)
+			if rerr != nil {
+				return types.CostEntry{}, fmt.Errorf("generate reservation_id: %w", rerr)
+			}
+			cand := "res_" + hexPart
+			if !hasReservationID(cand) {
+				generated = cand
+				break
+			}
+		}
+		if generated == "" {
+			return types.CostEntry{}, errors.New("failed to generate unique reservation_id")
+		}
+		candidate.ReservationID = generated
+	}
+
+	if strings.TrimSpace(candidate.AuditID) == "" && defaultAuditID != "" {
+		candidate.AuditID = defaultAuditID
+	}
+	candidate.Status = "reserved"
+	candidate.ActualUSD = 0
+	candidate.UncertainUSD = 0
+	candidate.BoundViolated = false
+	if candidate.OwnerPID <= 0 {
+		candidate.OwnerPID = clock.getPID()
+	}
+	if candidate.RecordedAt.IsZero() {
+		candidate.RecordedAt = clock.nowUTC()
+	}
+
+	ledger.ReservedUSD += candidate.ReservedUSD
+	ledger.Entries = append(ledger.Entries, candidate)
+	return candidate, nil
+}
+
+func settleLedgerBudget(
+	ledger *types.CostLedgerSnapshot,
+	reservationID string,
+	actualUSD float64,
+	usageComplete bool,
+	enforceBound bool,
+) (bool, error) {
+	for i := range ledger.Entries {
+		entry := &ledger.Entries[i]
+		if entry.ReservationID != reservationID {
+			continue
+		}
+		if entry.Status != "reserved" {
+			return false, fmt.Errorf("cost reservation %s has status %q, expected \"reserved\"", reservationID, entry.Status)
+		}
+		ledger.ReservedUSD -= entry.ReservedUSD
+		if ledger.ReservedUSD < 1e-12 {
+			ledger.ReservedUSD = 0
+		}
+		ledger.SpentUSD += actualUSD
+		entry.ActualUSD = actualUSD
+		entry.UsageComplete = usageComplete
+
+		if (enforceBound || ledger.BudgetUSD > 0) && actualUSD > entry.ReservedUSD+1e-9 {
+			ledger.BoundViolated = true
+			reason := fmt.Sprintf("reservation %s actual cost %.6f USD exceeded reserved upper bound %.6f USD",
+				reservationID, actualUSD, entry.ReservedUSD)
+			if ledger.BoundViolationReason == "" {
+				ledger.BoundViolationReason = reason
+			} else {
+				ledger.BoundViolationReason += "; " + reason
+			}
+			entry.BoundViolated = true
+			entry.Status = "bound_violated"
+			return true, nil
+		}
+		entry.Status = "settled"
+		return false, nil
+	}
+	return false, fmt.Errorf("%w: %s", ErrBudgetReservationNotFound, reservationID)
+}
+
+func markLedgerBudgetUncertain(ledger *types.CostLedgerSnapshot, reservationID string) bool {
+	for i := range ledger.Entries {
+		entry := &ledger.Entries[i]
+		if entry.ReservationID != reservationID {
+			continue
+		}
+		if entry.Status != "reserved" {
+			return false
+		}
+		ledger.ReservedUSD -= entry.ReservedUSD
+		if ledger.ReservedUSD < 1e-12 {
+			ledger.ReservedUSD = 0
+		}
+		ledger.UncertainUSD += entry.ReservedUSD
+		entry.UncertainUSD = entry.ReservedUSD
+		entry.Status = "uncertain"
+		return true
+	}
+	return false
+}
+
+func releaseLedgerBudget(ledger *types.CostLedgerSnapshot, reservationID string) bool {
+	for i := range ledger.Entries {
+		entry := &ledger.Entries[i]
+		if entry.ReservationID != reservationID {
+			continue
+		}
+		if entry.Status != "reserved" {
+			return false
+		}
+		ledger.ReservedUSD -= entry.ReservedUSD
+		if ledger.ReservedUSD < 1e-12 {
+			ledger.ReservedUSD = 0
+		}
+		entry.Status = "released"
+		return true
+	}
+	return false
 }
 
 // FinalizeInterruptedCollab recovers an orphaned in-flight collaboration attempt and/or
@@ -663,93 +869,24 @@ func (c *CollabStore) ReserveBudget(
 	if _, err := c.Path(auditID); err != nil {
 		return types.CostEntry{}, types.CostLedgerSnapshot{}, err
 	}
-	if math.IsNaN(entry.ReservedUSD) || math.IsInf(entry.ReservedUSD, 0) || entry.ReservedUSD < 0 {
-		return types.CostEntry{}, types.CostLedgerSnapshot{}, fmt.Errorf("invalid reserved_usd %v", entry.ReservedUSD)
-	}
-	if math.IsNaN(operationBudgetUSD) || math.IsInf(operationBudgetUSD, 0) {
-		return types.CostEntry{}, types.CostLedgerSnapshot{}, fmt.Errorf("invalid operation_budget_usd %v", operationBudgetUSD)
+	if err := validateReserveBudgetInputs(operationBudgetUSD, entry); err != nil {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, err
 	}
 
 	var reserved types.CostEntry
 	updated, err := c.UpdateTx(auditID, func(st *persistence.CollabState) error {
-		recoverDeadCostReservations(st, c.isAlive, false, "")
-
-		stored := st.CostLedger.BudgetUSD
-		if stored <= 0 && operationBudgetUSD > 0 {
-			st.CostLedger.BudgetUSD = operationBudgetUSD
-			stored = operationBudgetUSD
-		}
-		effectiveCeiling := stored
-		if operationBudgetUSD > 0 && (effectiveCeiling <= 0 || operationBudgetUSD < effectiveCeiling) {
-			effectiveCeiling = operationBudgetUSD
-		}
-
-		if st.CostLedger.BoundViolated {
-			return fmt.Errorf("%w: %s", ErrBudgetBoundViolated, st.CostLedger.BoundViolationReason)
-		}
-		if effectiveCeiling > 0 && boundUnenforced {
-			return fmt.Errorf("%w: audit %s effective ceiling %.6f USD is active; re-estimation required",
-				ErrBudgetCeilingActivated, auditID, effectiveCeiling)
-		}
-		if effectiveCeiling > 0 {
-			projected := st.CostLedger.SpentUSD + st.CostLedger.ReservedUSD + st.CostLedger.UncertainUSD + entry.ReservedUSD
-			if projected > effectiveCeiling+1e-12 {
-				return fmt.Errorf("%w: projected %.6f USD (spent=%.6f reserved=%.6f uncertain=%.6f new=%.6f) exceeds budget %.6f USD",
-					ErrBudgetExceeded, projected, st.CostLedger.SpentUSD, st.CostLedger.ReservedUSD, st.CostLedger.UncertainUSD, entry.ReservedUSD, effectiveCeiling)
-			}
-		}
-
-		hasReservationID := func(id string) bool {
-			if id == "" {
-				return false
-			}
-			for _, existing := range st.CostLedger.Entries {
-				if existing.ReservationID == id {
-					return true
-				}
-			}
-			return false
-		}
-
-		candidate := entry
-		candidate.ReservationID = strings.TrimSpace(candidate.ReservationID)
-		if candidate.ReservationID == "" || hasReservationID(candidate.ReservationID) {
-			generated := ""
-			for i := 0; i < 8; i++ {
-				hexPart, rerr := cryptoRandHex(6)
-				if rerr != nil {
-					return fmt.Errorf("generate reservation_id: %w", rerr)
-				}
-				cand := "res_" + hexPart
-				if !hasReservationID(cand) {
-					generated = cand
-					break
-				}
-			}
-			if generated == "" {
-				return errors.New("failed to generate unique reservation_id")
-			}
-			candidate.ReservationID = generated
-		}
-
-		if strings.TrimSpace(candidate.AuditID) == "" {
-			candidate.AuditID = auditID
-		}
-		candidate.Status = "reserved"
-		candidate.ActualUSD = 0
-		candidate.UncertainUSD = 0
-		candidate.BoundViolated = false
-		if candidate.OwnerPID <= 0 {
-			candidate.OwnerPID = c.getPID()
-		}
-		if candidate.RecordedAt.IsZero() {
-			candidate.RecordedAt = c.nowUTC()
-		}
-
-		st.CostLedger.ReservedUSD += candidate.ReservedUSD
-		st.CostLedger.Entries = append(st.CostLedger.Entries, candidate)
-		reserved = candidate
-		return nil
+		var rerr error
+		reserved, rerr = reserveLedgerBudget(
+			&st.CostLedger,
+			"audit",
+			auditID,
+			auditID,
+			operationBudgetUSD,
+			boundUnenforced,
+			entry,
+			&c.pidLeaseClock,
+		)
+		return rerr
 	})
 	if err != nil {
 		return types.CostEntry{}, types.CostLedgerSnapshot{}, err
@@ -779,40 +916,9 @@ func (c *CollabStore) SettleBudget(
 
 	var boundViolated bool
 	updated, _, err := c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
-		for i := range st.CostLedger.Entries {
-			entry := &st.CostLedger.Entries[i]
-			if entry.ReservationID != reservationID {
-				continue
-			}
-			if entry.Status != "reserved" {
-				return fmt.Errorf("cost reservation %s has status %q, expected \"reserved\"", reservationID, entry.Status)
-			}
-			st.CostLedger.ReservedUSD -= entry.ReservedUSD
-			if st.CostLedger.ReservedUSD < 1e-12 {
-				st.CostLedger.ReservedUSD = 0
-			}
-			st.CostLedger.SpentUSD += actualUSD
-			entry.ActualUSD = actualUSD
-			entry.UsageComplete = usageComplete
-
-			if (enforceBound || st.CostLedger.BudgetUSD > 0) && actualUSD > entry.ReservedUSD+1e-9 {
-				boundViolated = true
-				st.CostLedger.BoundViolated = true
-				reason := fmt.Sprintf("reservation %s actual cost %.6f USD exceeded reserved upper bound %.6f USD",
-					reservationID, actualUSD, entry.ReservedUSD)
-				if st.CostLedger.BoundViolationReason == "" {
-					st.CostLedger.BoundViolationReason = reason
-				} else {
-					st.CostLedger.BoundViolationReason += "; " + reason
-				}
-				entry.BoundViolated = true
-				entry.Status = "bound_violated"
-			} else {
-				entry.Status = "settled"
-			}
-			return nil
-		}
-		return fmt.Errorf("%w: %s", ErrBudgetReservationNotFound, reservationID)
+		var serr error
+		boundViolated, serr = settleLedgerBudget(&st.CostLedger, reservationID, actualUSD, usageComplete, enforceBound)
+		return serr
 	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -834,24 +940,10 @@ func (c *CollabStore) MarkBudgetUncertain(auditID, reservationID string) (types.
 		return c.LoadCostLedger(auditID)
 	}
 	updated, _, err := c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
-		for i := range st.CostLedger.Entries {
-			entry := &st.CostLedger.Entries[i]
-			if entry.ReservationID != reservationID {
-				continue
-			}
-			if entry.Status != "reserved" {
-				return errCollabTxNoOp
-			}
-			st.CostLedger.ReservedUSD -= entry.ReservedUSD
-			if st.CostLedger.ReservedUSD < 1e-12 {
-				st.CostLedger.ReservedUSD = 0
-			}
-			st.CostLedger.UncertainUSD += entry.ReservedUSD
-			entry.UncertainUSD = entry.ReservedUSD
-			entry.Status = "uncertain"
-			return nil
+		if !markLedgerBudgetUncertain(&st.CostLedger, reservationID) {
+			return errCollabTxNoOp
 		}
-		return errCollabTxNoOp
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -873,22 +965,10 @@ func (c *CollabStore) ReleaseBudget(auditID, reservationID string) (types.CostLe
 		return c.LoadCostLedger(auditID)
 	}
 	updated, _, err := c.updateTxWithOptions(auditID, updateTxOptions{requireExisting: true}, func(st *persistence.CollabState) error {
-		for i := range st.CostLedger.Entries {
-			entry := &st.CostLedger.Entries[i]
-			if entry.ReservationID != reservationID {
-				continue
-			}
-			if entry.Status != "reserved" {
-				return errCollabTxNoOp
-			}
-			st.CostLedger.ReservedUSD -= entry.ReservedUSD
-			if st.CostLedger.ReservedUSD < 1e-12 {
-				st.CostLedger.ReservedUSD = 0
-			}
-			entry.Status = "released"
-			return nil
+		if !releaseLedgerBudget(&st.CostLedger, reservationID) {
+			return errCollabTxNoOp
 		}
-		return errCollabTxNoOp
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

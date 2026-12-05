@@ -243,6 +243,7 @@ func TestPhase2MCPVerifyDiscussOverStdio(t *testing.T) {
 		"verify_discuss",
 		"verify_decide",
 		"verify_tasks",
+		"verify_project",
 	}
 	if len(gotToolNames) < len(wantCorePrefix) || !slices.Equal(gotToolNames[:len(wantCorePrefix)], wantCorePrefix) || !slices.Equal(gotToolNames, wantAllTools) {
 		t.Fatalf("tools/list order mismatch: got %v, want %v", gotToolNames, wantAllTools)

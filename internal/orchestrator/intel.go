@@ -1,0 +1,1359 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"crossverify/internal/collab"
+	"crossverify/internal/config"
+	"crossverify/internal/engine"
+	"crossverify/internal/intel"
+	"crossverify/internal/pathutil"
+	"crossverify/internal/persistence"
+	"crossverify/internal/prompts"
+	"crossverify/internal/sandbox"
+	"crossverify/internal/session"
+	"crossverify/internal/transport"
+	"crossverify/internal/types"
+)
+
+const (
+	defaultGraphContextMaxChars = 4000
+	redactedDenyPolicyNotice    = "[redacted due to updated deny policy]"
+)
+
+type intelCoordinator struct {
+	cfg         *config.Config
+	store       *session.Store
+	collab      *session.CollabStore
+	knowledge   *session.KnowledgeStore
+	engines     *engine.Registry
+	sessionsDir string
+}
+
+func newIntelCoordinator(
+	cfg *config.Config,
+	store *session.Store,
+	collabStore *session.CollabStore,
+	knowledgeStore *session.KnowledgeStore,
+	engines *engine.Registry,
+	sessionsDir string,
+) *intelCoordinator {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	if strings.TrimSpace(sessionsDir) == "" {
+		if store != nil {
+			sessionsDir = filepath.Dir(store.SessionPath("probe"))
+		} else {
+			sessionsDir = session.DefaultSessionsDir()
+		}
+	}
+	if knowledgeStore == nil {
+		knowledgeStore = session.NewKnowledgeStore(sessionsDir)
+	}
+	return &intelCoordinator{
+		cfg:         cfg,
+		store:       store,
+		collab:      collabStore,
+		knowledge:   knowledgeStore,
+		engines:     engines,
+		sessionsDir: sessionsDir,
+	}
+}
+
+func (ic *intelCoordinator) effectiveSessionsDir() string {
+	if ic != nil && strings.TrimSpace(ic.sessionsDir) != "" {
+		return ic.sessionsDir
+	}
+	if ic != nil && ic.store != nil {
+		return filepath.Dir(ic.store.SessionPath("probe"))
+	}
+	return session.DefaultSessionsDir()
+}
+
+// Project executes one of the 6 read-only engineering intelligence actions (sync, invalidate,
+// query, understand, discover, impact) strictly enforcing overlap guards, strict workspace policy
+// resolution, zero-trusted-command sandboxing, artifact-free cross-session reads, tool-free model
+// calls, and durable workspace cost accounting (F-003..F-011, F-014, F-015, INV-1).
+func (ic *intelCoordinator) Project(
+	ctx context.Context,
+	req transport.ProjectRequest,
+	onProgress engine.ProgressCallback,
+) (*transport.ProjectResponse, error) {
+	// 1. Validate & normalize request BEFORE touching disk or network.
+	normReq, err := transport.NormalizeAndValidateProjectRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ic == nil || ic.knowledge == nil {
+		return nil, errors.New("knowledge store is not initialized")
+	}
+
+	// 2. Enforce bidirectional workspace/store overlap guard BEFORE any store dir/lock/read/write (F-010).
+	sessionsDir := ic.effectiveSessionsDir()
+	if err := config.ValidateNoWorkspaceStoreOverlap(normReq.WorkspacePath, sessionsDir); err != nil {
+		return nil, err
+	}
+
+	// 3. Resolve strict fail-closed canonical workspace policy (F-009, F-014).
+	pol, err := config.ResolveWorkspacePolicyStrict(ic.cfg, normReq.WorkspacePath)
+	if err != nil {
+		return nil, err
+	}
+
+	// 4. Construct strictly read-only sandbox with ZERO trusted verify commands.
+	sb, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
+	if err != nil {
+		return nil, err
+	}
+
+	switch normReq.Action {
+	case transport.ProjectActionSync:
+		return ic.projectSync(ctx, sb, pol, normReq)
+	case transport.ProjectActionInvalidate:
+		return ic.projectInvalidate(pol, normReq)
+	case transport.ProjectActionQuery:
+		return ic.projectQuery(sb, pol, normReq)
+	case transport.ProjectActionUnderstand:
+		return ic.projectUnderstand(ctx, sb, pol, normReq, onProgress)
+	case transport.ProjectActionDiscover:
+		return ic.projectDiscover(ctx, sb, pol, normReq, onProgress)
+	case transport.ProjectActionImpact:
+		return ic.projectImpact(ctx, sb, pol, normReq, onProgress)
+	default:
+		return nil, fmt.Errorf("unsupported project action %q", normReq.Action)
+	}
+}
+
+func (ic *intelCoordinator) syncAndCommit(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	verifyContent bool,
+	forceFull bool,
+	maxFiles int,
+) (*persistence.KnowledgeGraphRecord, error) {
+	var (
+		expectedGen   int64
+		existingGraph *types.ProjectKnowledgeGraph
+	)
+	rec, err := ic.knowledge.Load(pol.WorkspaceHash)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("load existing knowledge graph: %w", err)
+		}
+	} else if rec != nil {
+		expectedGen = rec.Generation
+		existingGraph = rec.Graph
+	}
+
+	synced, err := intel.SyncGraph(ctx, sb, existingGraph, intel.SyncOptions{
+		WorkspaceHash: pol.WorkspaceHash,
+		WorkspacePath: pol.CanonicalWorkspace,
+		VerifyContent: verifyContent,
+		ForceFull:     forceFull,
+		MaxFiles:      maxFiles,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	committed, err := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
+	if err != nil {
+		return nil, err
+	}
+	return committed, nil
+}
+
+func (ic *intelCoordinator) projectSync(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+) (*transport.ProjectResponse, error) {
+	verifyContent := req.VerifyContent == nil || *req.VerifyContent
+	committed, err := ic.syncAndCommit(ctx, sb, pol, verifyContent, req.ForceFull, req.MaxFiles)
+	if err != nil {
+		return nil, err
+	}
+	summary := intel.SummarizeGraph(committed.Graph)
+	var warnings []string
+	if committed.Graph != nil {
+		warnings = appendUniqueWarnings(nil, committed.Graph.Warnings...)
+	}
+	nextAction := "knowledge graph synced; run query, understand, discover, or impact"
+	if !summary.Complete {
+		nextAction = "graph is marked incomplete; re-run sync with verify_content=true when workspace is quiescent"
+	}
+	return &transport.ProjectResponse{
+		Action:        req.Action,
+		WorkspaceHash: pol.WorkspaceHash,
+		GraphSummary:  &summary,
+		Warnings:      warnings,
+		NextAction:    nextAction,
+	}, nil
+}
+
+func (ic *intelCoordinator) projectInvalidate(
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+) (*transport.ProjectResponse, error) {
+	rec, err := ic.knowledge.InvalidateGraph(
+		pol.WorkspaceHash,
+		pol.CanonicalWorkspace,
+		req.Paths,
+		func(g *types.ProjectKnowledgeGraph) {
+			intel.InvalidatePathsInGraph(g, req.Paths)
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	scope := "full"
+	if len(req.Paths) > 0 {
+		scope = "paths"
+	}
+
+	var summary types.KnowledgeGraphSummary
+	if rec.Graph != nil {
+		summary = intel.SummarizeGraph(rec.Graph)
+		summary.Generation = rec.Generation
+	} else {
+		summary = types.KnowledgeGraphSummary{
+			WorkspaceHash:            pol.WorkspaceHash,
+			Generation:               rec.Generation,
+			Complete:                 false,
+			AuthoritativeEnumeration: false,
+		}
+	}
+
+	resp := &transport.ProjectResponse{
+		Action:              req.Action,
+		WorkspaceHash:       pol.WorkspaceHash,
+		GraphSummary:        &summary,
+		InvalidatedScope:    scope,
+		CostLedgerPreserved: true,
+		NextAction:          "run action=sync to rebuild invalidated knowledge graph entries",
+	}
+	attachKnowledgeCostLedger(resp, rec.CostLedger)
+	return resp, nil
+}
+
+func needsCrossSessionQuery(kind types.GraphQueryKind) bool {
+	switch kind {
+	case types.QueryDecisionsForScope, types.QueryPriorFindingsForScope, types.QueryOpenTasksForScope:
+		return true
+	default:
+		return false
+	}
+}
+
+func (ic *intelCoordinator) projectQuery(
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+) (*transport.ProjectResponse, error) {
+	var (
+		graph    *types.ProjectKnowledgeGraph
+		summary  *types.KnowledgeGraphSummary
+		warnings []string
+	)
+	rec, err := ic.knowledge.Load(pol.WorkspaceHash)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("load knowledge graph: %w", err)
+		}
+	} else if rec != nil && rec.Graph != nil {
+		cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
+		if cloned.DenyPolicyDigest != sb.DenyPolicyDigest() {
+			purged := intel.PurgeDeniedPaths(&cloned, sb)
+			if purged > 0 {
+				warnings = appendUniqueWarnings(warnings, "knowledge graph deny policy changed since sync; purged denied paths in memory (run action=sync to persist)")
+			} else {
+				warnings = appendUniqueWarnings(warnings, "knowledge graph deny policy changed since sync (run action=sync to refresh)")
+			}
+		}
+		graph = &cloned
+		s := intel.SummarizeGraph(graph)
+		summary = &s
+	}
+
+	if graph == nil && !needsCrossSessionQuery(req.QueryKind) {
+		return nil, errors.New("knowledge graph not found for workspace; run action=sync first")
+	}
+	if graph == nil {
+		warnings = appendUniqueWarnings(warnings, "knowledge graph not yet synced; run action=sync for full structural coverage")
+	}
+
+	var crossRefs []types.CrossSessionRef
+	if needsCrossSessionQuery(req.QueryKind) {
+		refs, refWarns := ic.loadCrossSessionRefsArtifactFree(sb, pol.CanonicalWorkspace)
+		crossRefs = refs
+		warnings = appendUniqueWarnings(warnings, refWarns...)
+	}
+
+	qRes, err := intel.RunQuery(sb, graph, req.QueryKind, req.Target, req.TargetPaths, req.MaxDepth, crossRefs)
+	if err != nil {
+		return nil, err
+	}
+	warnings = appendUniqueWarnings(warnings, qRes.Warnings...)
+
+	return &transport.ProjectResponse{
+		Action:        req.Action,
+		WorkspaceHash: pol.WorkspaceHash,
+		GraphSummary:  summary,
+		QueryResult:   &qRes,
+		Warnings:      warnings,
+	}, nil
+}
+
+func (ic *intelCoordinator) ensureGraphForAnalysis(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+) (*types.ProjectKnowledgeGraph, []string, error) {
+	autoSync := req.AutoSync == nil || *req.AutoSync
+	var warnings []string
+
+	rec, err := ic.knowledge.Load(pol.WorkspaceHash)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("load knowledge graph: %w", err)
+	}
+
+	needSync := rec == nil || rec.Graph == nil || rec.Graph.DenyPolicyDigest != sb.DenyPolicyDigest()
+	if needSync {
+		if autoSync {
+			verifyContent := req.VerifyContent == nil || *req.VerifyContent
+			committed, serr := ic.syncAndCommit(ctx, sb, pol, verifyContent, req.ForceFull, req.MaxFiles)
+			if serr != nil {
+				return nil, nil, serr
+			}
+			if committed.Graph != nil {
+				warnings = appendUniqueWarnings(warnings, committed.Graph.Warnings...)
+			}
+			return committed.Graph, warnings, nil
+		}
+		if rec == nil || rec.Graph == nil {
+			return nil, nil, errors.New("knowledge graph not found for workspace; run action=sync or enable auto_sync")
+		}
+		cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
+		intel.PurgeDeniedPaths(&cloned, sb)
+		warnings = appendUniqueWarnings(warnings, "knowledge graph deny policy differs from active workspace policy; purged denied paths in memory (run action=sync to refresh)")
+		return &cloned, warnings, nil
+	}
+
+	cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
+	return &cloned, warnings, nil
+}
+
+// loadOrSyncStaticGraphForAudit loads or static-syncs the workspace knowledge graph at $0
+// for verify_start / verify_reverify (use_knowledge_graph=true), never touching HTTP or CostLedger.
+func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
+	ctx context.Context,
+	pol *config.ResolvedWorkspacePolicy,
+	sb *sandbox.Sandbox,
+) (*types.ProjectKnowledgeGraph, []string, error) {
+	if ic == nil || ic.knowledge == nil {
+		return nil, nil, errors.New("knowledge store is not initialized")
+	}
+	graphSB, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
+	if err != nil {
+		return nil, nil, err
+	}
+	liveDigest := sb.DenyPolicyDigest()
+	if graphSB.DenyPolicyDigest() != liveDigest {
+		return nil, nil, errors.New("graph sandbox deny policy digest mismatch")
+	}
+
+	var (
+		expectedGen   int64
+		existingGraph *types.ProjectKnowledgeGraph
+		warnings      []string
+	)
+	rec, err := ic.knowledge.Load(pol.WorkspaceHash)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("load knowledge graph: %w", err)
+		}
+	} else if rec != nil {
+		expectedGen = rec.Generation
+		existingGraph = rec.Graph
+		if rec.Graph != nil && rec.Graph.DenyPolicyDigest == liveDigest {
+			cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
+			return &cloned, nil, nil
+		}
+	}
+
+	synced, err := intel.SyncGraph(ctx, graphSB, existingGraph, intel.SyncOptions{
+		WorkspaceHash: pol.WorkspaceHash,
+		WorkspacePath: pol.CanonicalWorkspace,
+		VerifyContent: true,
+		MaxFiles:      transport.DefaultProjectMaxFiles,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("sync knowledge graph for audit context: %w", err)
+	}
+	committed, cerr := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
+	if cerr != nil {
+		if errors.Is(cerr, session.ErrKnowledgeGenerationMismatch) {
+			// Concurrent sync or invalidation won CAS; never overwrite it, use the live deny-filtered snapshot in memory.
+			warnings = appendUniqueWarnings(warnings, "knowledge graph updated concurrently during audit prep; using fresh in-memory deny-filtered snapshot")
+			return synced, warnings, nil
+		}
+		return nil, nil, fmt.Errorf("commit knowledge graph for audit context: %w", cerr)
+	}
+	return committed.Graph, warnings, nil
+}
+
+func (ic *intelCoordinator) projectUnderstand(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+	onProgress engine.ProgressCallback,
+) (*transport.ProjectResponse, error) {
+	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
+	if err != nil {
+		return nil, err
+	}
+	crossRefs, refWarns := ic.loadCrossSessionRefsArtifactFree(sb, pol.CanonicalWorkspace)
+	warnings = appendUniqueWarnings(warnings, refWarns...)
+
+	understanding, err := intel.BuildUnderstanding(sb, graph, req.FocusPaths, crossRefs, req.MaxFiles)
+	if err != nil {
+		return nil, err
+	}
+	warnings = appendUniqueWarnings(warnings, understanding.Warnings...)
+
+	summary := intel.SummarizeGraph(graph)
+	resp := &transport.ProjectResponse{
+		Action:        req.Action,
+		WorkspaceHash: pol.WorkspaceHash,
+		GraphSummary:  &summary,
+		Understanding: &understanding,
+		Warnings:      warnings,
+	}
+
+	if req.UseModel {
+		sysPrompt, userPrompt := intel.BuildUnderstandingModelPrompt(understanding, graph)
+		var (
+			valMu    sync.Mutex
+			accepted = map[modelTurnKey]types.ProjectUnderstanding{}
+		)
+		out, snap, liveSB, merr := ic.runToolFreeModelEnrichment(ctx, pol, sb, graph, req, sysPrompt, userPrompt, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+			merged, perr := intel.MergeModelUnderstanding(understanding, in.RawAssistantText, sendSB, graph)
+			if perr != nil {
+				if in.Turn < in.MaxTurns {
+					return engine.TurnValidationResult{
+						Accepted:    false,
+						RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid ProjectUnderstanding enrichment JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
+					}
+				}
+				return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model understanding output: %w", perr)}
+			}
+			valMu.Lock()
+			accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = merged
+			valMu.Unlock()
+			return engine.TurnValidationResult{Accepted: true}
+		})
+		if merr != nil {
+			return nil, merr
+		}
+		valMu.Lock()
+		merged, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
+		valMu.Unlock()
+		if !ok {
+			var perr error
+			merged, perr = intel.MergeModelUnderstanding(understanding, out.RawAssistantText, liveSB, graph)
+			if perr != nil {
+				return nil, fmt.Errorf("merge final model understanding output: %w", perr)
+			}
+		}
+		resp.Understanding = &merged
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, merged.Warnings...)
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, out.Warnings...)
+		attachKnowledgeCostLedger(resp, snap)
+	}
+
+	return resp, nil
+}
+
+func (ic *intelCoordinator) projectDiscover(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+	onProgress engine.ProgressCallback,
+) (*transport.ProjectResponse, error) {
+	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
+	if err != nil {
+		return nil, err
+	}
+
+	persps := make([]types.DiscoveryPerspective, 0, len(req.Perspectives))
+	for _, p := range req.Perspectives {
+		persps = append(persps, types.DiscoveryPerspective(p))
+	}
+	includeEvo := req.IncludeEvolutionRisks == nil || *req.IncludeEvolutionRisks
+	dOpts := intel.DiscoverOptions{
+		Perspectives:          persps,
+		FocusPaths:            req.FocusPaths,
+		IncludeEvolutionRisks: includeEvo,
+		MaxOpportunities:      req.MaxOpportunities,
+		MaxFiles:              req.MaxFiles,
+	}
+
+	dRes, err := intel.RunDiscovery(sb, graph, dOpts)
+	if err != nil {
+		return nil, err
+	}
+	warnings = appendUniqueWarnings(warnings, dRes.Warnings...)
+
+	summary := intel.SummarizeGraph(graph)
+	resp := &transport.ProjectResponse{
+		Action:         req.Action,
+		WorkspaceHash:  pol.WorkspaceHash,
+		GraphSummary:   &summary,
+		Opportunities:  dRes.Opportunities,
+		EvolutionRisks: dRes.EvolutionRisks,
+		Warnings:       warnings,
+	}
+
+	if req.UseModel {
+		sysPrompt, userPrompt := intel.BuildDiscoveryModelPrompt(graph, dRes, dOpts)
+		var (
+			valMu    sync.Mutex
+			accepted = map[modelTurnKey]intel.DiscoverResult{}
+		)
+		out, snap, liveSB, merr := ic.runToolFreeModelEnrichment(ctx, pol, sb, graph, req, sysPrompt, userPrompt, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+			merged, perr := intel.MergeModelDiscovery(dRes, in.RawAssistantText, sendSB, graph, dOpts)
+			if perr != nil {
+				if in.Turn < in.MaxTurns {
+					return engine.TurnValidationResult{
+						Accepted:    false,
+						RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid discovery JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
+					}
+				}
+				return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model discovery output: %w", perr)}
+			}
+			valMu.Lock()
+			accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = merged
+			valMu.Unlock()
+			return engine.TurnValidationResult{Accepted: true}
+		})
+		if merr != nil {
+			return nil, merr
+		}
+		valMu.Lock()
+		merged, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
+		valMu.Unlock()
+		if !ok {
+			var perr error
+			merged, perr = intel.MergeModelDiscovery(dRes, out.RawAssistantText, liveSB, graph, dOpts)
+			if perr != nil {
+				return nil, fmt.Errorf("merge final model discovery output: %w", perr)
+			}
+		}
+		resp.Opportunities = merged.Opportunities
+		resp.EvolutionRisks = merged.EvolutionRisks
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, merged.Warnings...)
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, out.Warnings...)
+		attachKnowledgeCostLedger(resp, snap)
+	}
+
+	return resp, nil
+}
+
+func (ic *intelCoordinator) projectImpact(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+	onProgress engine.ProgressCallback,
+) (*transport.ProjectResponse, error) {
+	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
+	if err != nil {
+		return nil, err
+	}
+	crossRefs, refWarns := ic.loadCrossSessionRefsArtifactFree(sb, pol.CanonicalWorkspace)
+	warnings = appendUniqueWarnings(warnings, refWarns...)
+
+	iOpts := intel.ImpactOptions{
+		TargetPaths:      req.TargetPaths,
+		ProposedChange:   req.ProposedChange,
+		MaxDepth:         req.MaxDepth,
+		MaxFiles:         req.MaxFiles,
+		CrossSessionRefs: crossRefs,
+	}
+	imp, err := intel.AnalyzeImpact(sb, graph, iOpts)
+	if err != nil {
+		return nil, err
+	}
+	warnings = appendUniqueWarnings(warnings, imp.Warnings...)
+
+	summary := intel.SummarizeGraph(graph)
+	resp := &transport.ProjectResponse{
+		Action:        req.Action,
+		WorkspaceHash: pol.WorkspaceHash,
+		GraphSummary:  &summary,
+		Impact:        &imp,
+		Warnings:      warnings,
+	}
+
+	if req.UseModel {
+		sysPrompt, userPrompt := intel.BuildImpactModelPrompt(imp, graph)
+		var (
+			valMu    sync.Mutex
+			accepted = map[modelTurnKey]types.SystemImpactReport{}
+		)
+		out, snap, liveSB, merr := ic.runToolFreeModelEnrichment(ctx, pol, sb, graph, req, sysPrompt, userPrompt, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+			merged, perr := intel.MergeModelImpact(imp, in.RawAssistantText, sendSB, graph)
+			if perr != nil {
+				if in.Turn < in.MaxTurns {
+					return engine.TurnValidationResult{
+						Accepted:    false,
+						RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid impact JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
+					}
+				}
+				return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model impact output: %w", perr)}
+			}
+			valMu.Lock()
+			accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = merged
+			valMu.Unlock()
+			return engine.TurnValidationResult{Accepted: true}
+		})
+		if merr != nil {
+			return nil, merr
+		}
+		valMu.Lock()
+		merged, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
+		valMu.Unlock()
+		if !ok {
+			var perr error
+			merged, perr = intel.MergeModelImpact(imp, out.RawAssistantText, liveSB, graph)
+			if perr != nil {
+				return nil, fmt.Errorf("merge final model impact output: %w", perr)
+			}
+		}
+		resp.Impact = &merged
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, merged.Warnings...)
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, out.Warnings...)
+		attachKnowledgeCostLedger(resp, snap)
+	}
+
+	return resp, nil
+}
+
+type modelTurnKey struct {
+	candidate int
+	turn      int
+}
+
+func (ic *intelCoordinator) runToolFreeModelEnrichment(
+	ctx context.Context,
+	pol *config.ResolvedWorkspacePolicy,
+	sb *sandbox.Sandbox,
+	graph *types.ProjectKnowledgeGraph,
+	req transport.ProjectRequest,
+	sysPrompt string,
+	userPrompt string,
+	onProgress engine.ProgressCallback,
+	validate func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult,
+) (engine.RoundOutcome, types.CostLedgerSnapshot, *sandbox.Sandbox, error) {
+	if err := ctx.Err(); err != nil {
+		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, err
+	}
+
+	// F-008 & F-009: Re-resolve strict canonical policy & verify live deny digest RIGHT BEFORE send.
+	livePol, err := config.ResolveWorkspacePolicyStrict(ic.cfg, pol.CanonicalWorkspace)
+	if err != nil {
+		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, fmt.Errorf("re-verify workspace policy before model send: %w", err)
+	}
+	liveSB, err := sandbox.New(filepath.FromSlash(livePol.CanonicalWorkspace), nil, livePol.DenyGlobs)
+	if err != nil {
+		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, fmt.Errorf("re-verify workspace sandbox before model send: %w", err)
+	}
+	liveDigest := liveSB.DenyPolicyDigest()
+	if liveDigest != sb.DenyPolicyDigest() || (graph != nil && graph.DenyPolicyDigest != liveDigest) {
+		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, errors.New("workspace deny policy changed before outbound model send; re-sync required")
+	}
+
+	primary, fallbacks, err := ic.resolveModelCandidates(req.Models)
+	if err != nil {
+		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, err
+	}
+	eng, err := resolveReviewerEngine(ic.cfg, ic.engines, primary)
+	if err != nil {
+		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, err
+	}
+
+	attemptID, err := session.NewAttemptID()
+	if err != nil {
+		attemptID = fmt.Sprintf("prj_att_%d", time.Now().UTC().UnixNano())
+	}
+
+	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
+	egressCopy := livePol.EgressPolicy
+	auditLabel := "project:" + livePol.WorkspaceHash
+	if len(livePol.WorkspaceHash) > 12 {
+		auditLabel = "project:" + livePol.WorkspaceHash[:12]
+	}
+
+	out, err := eng.RunRound(ctx, engine.RoundRequest{
+		AuditID:          auditLabel,
+		AttemptID:        attemptID,
+		Round:            1,
+		ReviewerAlias:    "project-" + req.Action,
+		Target:           primary,
+		FallbackTargets:  fallbacks,
+		AllowFailover:    len(req.Models) == 0 || len(fallbacks) > 0,
+		Sandbox:          nil,
+		SystemPrompt:     sysPrompt,
+		UserPrompt:       userPrompt,
+		ColdStart:        true,
+		DisableTools:     true,
+		MaxTurns:         2,
+		SoftContextBytes: ic.cfg.Defaults.SoftContextBytes,
+		HardContextBytes: ic.cfg.Defaults.HardContextBytes,
+		EgressPolicy:     &egressCopy,
+		CostLedger:       costLedger,
+		Validator: func(in engine.TurnValidationInput) engine.TurnValidationResult {
+			return validate(in, liveSB)
+		},
+	}, onProgress)
+	snap := costLedger.Snapshot()
+	if err != nil {
+		return out, snap, liveSB, err
+	}
+	return out, snap, liveSB, nil
+}
+
+func (ic *intelCoordinator) resolveModelCandidates(reqModels []string) (types.ModelConfig, []types.ModelConfig, error) {
+	if ic.cfg == nil || len(ic.cfg.Models) == 0 {
+		return types.ModelConfig{}, nil, errors.New("no models configured in config.yaml for use_model=true")
+	}
+	if len(reqModels) > 0 {
+		selected, err := config.SelectReviewers(ic.cfg, config.SelectionRequest{
+			Models:          reqModels,
+			ReviewerCount:   len(reqModels),
+			AllowSameFamily: true,
+		})
+		if err != nil {
+			return types.ModelConfig{}, nil, err
+		}
+		if len(selected) == 0 {
+			return types.ModelConfig{}, nil, errors.New("no matching model configured for use_model=true")
+		}
+		return selected[0], selected[1:], nil
+	}
+
+	hostFamily := config.DetectHostFamily("", os.Getenv("CROSSVERIFY_HOST_FAMILY"), "")
+	if hostFamily != "" {
+		selected, err := config.SelectReviewers(ic.cfg, config.SelectionRequest{
+			HostFamily:    hostFamily,
+			ReviewerCount: 1,
+		})
+		if err == nil && len(selected) > 0 {
+			fbs := config.FallbackCandidates(ic.cfg, selected[0], hostFamily, nil, ic.cfg.Defaults.AllowSameFamily, nil)
+			return selected[0], fbs, nil
+		}
+	}
+
+	primary := ic.cfg.Models[0]
+	var fallbacks []types.ModelConfig
+	if len(ic.cfg.Models) > 1 {
+		fallbacks = append(fallbacks, ic.cfg.Models[1:]...)
+	}
+	return primary, fallbacks, nil
+}
+
+func attachKnowledgeCostLedger(resp *transport.ProjectResponse, cl types.CostLedgerSnapshot) {
+	if resp == nil {
+		return
+	}
+	if cl.BudgetUSD > 0 || len(cl.Entries) > 0 || cl.SpentUSD > 0 || cl.ReservedUSD > 0 || cl.UncertainUSD > 0 || cl.BoundViolated {
+		snapCopy := types.CloneCostLedgerSnapshot(cl)
+		resp.CostLedger = &snapCopy
+		cost := snapCopy.SpentUSD
+		resp.EstimatedCostUSD = &cost
+	}
+}
+
+func canonicalizeSessionWorkspacePath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if canon, _, err := config.WorkspaceIdentity(trimmed); err == nil && canon != "" {
+		return canon
+	}
+	if norm, err := config.NormalizeWorkspacePath(trimmed); err == nil && norm != "" {
+		return norm
+	}
+	return ""
+}
+
+func sameCanonicalWorkspace(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// loadCrossSessionRefsArtifactFree scans existing sessions and collaboration sidecars strictly
+// read-only and artifact-free (ZERO .lock files created outside knowledge/), joins strictly by
+// canonical WorkspacePath, verifies DecisionRecord digests via collab.VerifyDecisionDigest, and
+// projects safe digest-bound references through intel.BuildCrossSessionRefs (F-007, F-010).
+func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
+	sb *sandbox.Sandbox,
+	canonicalWorkspace string,
+) ([]types.CrossSessionRef, []string) {
+	if ic == nil || ic.store == nil || ic.collab == nil || sb == nil {
+		return nil, nil
+	}
+
+	auditIDs, err := ic.store.ListAuditIDsArtifactFree()
+	if err != nil {
+		return nil, []string{fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err)}
+	}
+	if len(auditIDs) == 0 {
+		return nil, nil
+	}
+
+	var rawRecords []intel.RawCrossSessionRecord
+	for _, aid := range auditIDs {
+		sess, serr := ic.store.LoadArtifactFree(aid)
+		if serr != nil || sess == nil {
+			continue
+		}
+		sessWS := canonicalizeSessionWorkspacePath(session.ResolveSessionWorkspace(sess))
+		if !sameCanonicalWorkspace(sessWS, canonicalWorkspace) {
+			continue
+		}
+
+		cs, cerr := ic.collab.LoadArtifactFree(aid)
+		if cerr != nil || cs == nil {
+			continue
+		}
+
+		evByID := make(map[string]types.EvidenceReference, len(cs.Evidence))
+		evPathsByFinding := make(map[string][]string)
+		for _, ev := range cs.Evidence {
+			evByID[ev.ID] = ev
+			if strings.TrimSpace(ev.Path) != "" {
+				for _, fid := range ev.FindingIDs {
+					fid = strings.TrimSpace(fid)
+					if fid != "" {
+						evPathsByFinding[fid] = append(evPathsByFinding[fid], ev.Path)
+					}
+				}
+			}
+		}
+
+		propByID := make(map[string]types.TechnicalProposal, len(cs.Proposals))
+		for _, p := range cs.Proposals {
+			propByID[p.ID] = p
+		}
+
+		threadByID := make(map[string]types.DiscussionThread, len(cs.Threads))
+		for _, th := range cs.Threads {
+			threadByID[th.ID] = th
+		}
+
+		sessLocByFindingID := collectSessionFindingLocations(sess)
+
+		resolveEvidencePaths := func(refs []string) []string {
+			var out []string
+			for _, ref := range refs {
+				trimmed := strings.TrimSpace(ref)
+				if trimmed == "" {
+					continue
+				}
+				if ev, ok := evByID[trimmed]; ok {
+					if strings.TrimSpace(ev.Path) != "" {
+						out = append(out, ev.Path)
+					}
+					continue
+				}
+				// Unresolved evidence ref or direct path: pass verbatim so BuildCrossSessionRefs validates fail-closed.
+				out = append(out, trimmed)
+			}
+			return out
+		}
+
+		// Collect FindingEnrichment records in deterministic canonical ID order.
+		enrKeys := make([]string, 0, len(cs.Enrichments))
+		for k := range cs.Enrichments {
+			enrKeys = append(enrKeys, k)
+		}
+		sort.Strings(enrKeys)
+
+		enrPathsByAnyID := make(map[string][]string, len(cs.Enrichments)*2)
+		for _, key := range enrKeys {
+			enr := cs.Enrichments[key]
+			fid := strings.TrimSpace(enr.FindingID)
+			if fid == "" {
+				continue
+			}
+			var paths []string
+			paths = append(paths, enr.AffectedFiles...)
+			if loc := strings.TrimSpace(enr.Lineage.ClaimLocation); loc != "" {
+				paths = append(paths, loc)
+			}
+			paths = append(paths, resolveEvidencePaths(enr.EvidenceRefs)...)
+			paths = append(paths, evPathsByFinding[fid]...)
+			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" && rawID != fid {
+				paths = append(paths, evPathsByFinding[rawID]...)
+			}
+			if len(paths) == 0 {
+				if loc := sessLocByFindingID[fid]; loc != "" {
+					paths = append(paths, loc)
+				} else if loc := sessLocByFindingID[strings.TrimSpace(enr.Lineage.RawID)]; loc != "" {
+					paths = append(paths, loc)
+				}
+			}
+			enrPathsByAnyID[fid] = paths
+			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" {
+				enrPathsByAnyID[rawID] = append(enrPathsByAnyID[rawID], paths...)
+			}
+
+			statusOrOutcome := string(enr.ValidationState)
+			if statusOrOutcome == "" {
+				statusOrOutcome = string(enr.Status)
+			}
+			recordedAt := enr.ValidationUpdatedAt
+			if recordedAt.IsZero() {
+				recordedAt = sess.UpdatedAt
+			}
+			revSnap := fmt.Sprintf("r%d:%s", enr.Lineage.SourceRound, strings.TrimSpace(enr.ValidationSnapshotSHA))
+			rawRecords = append(rawRecords, intel.RawCrossSessionRecord{
+				Kind:               "finding",
+				SourceAuditID:      aid,
+				CanonicalID:        fid,
+				StatusOrOutcome:    statusOrOutcome,
+				Severity:           string(enr.Severity),
+				RawPaths:           paths,
+				RevisionOrSnapshot: revSnap,
+				RecordedAt:         recordedAt,
+			})
+		}
+
+		collectFindingIDPaths := func(findingIDs []string) []string {
+			var out []string
+			for _, fid := range findingIDs {
+				fid = strings.TrimSpace(fid)
+				if fid == "" {
+					continue
+				}
+				if ps, ok := enrPathsByAnyID[fid]; ok {
+					if len(ps) == 0 {
+						out = append(out, "inline:unresolved")
+					} else {
+						out = append(out, ps...)
+					}
+					continue
+				}
+				if loc := sessLocByFindingID[fid]; loc != "" {
+					out = append(out, loc)
+					continue
+				}
+				if ps := evPathsByFinding[fid]; len(ps) > 0 {
+					out = append(out, ps...)
+					continue
+				}
+				out = append(out, "inline:unresolved")
+			}
+			return out
+		}
+
+		// Collect verified DecisionRecord entries (F-007: strictly verify canonical digest via collab.VerifyDecisionDigest).
+		for _, dec := range cs.Decisions {
+			if err := collab.VerifyDecisionDigest(dec); err != nil {
+				continue
+			}
+			var decPaths []string
+			decPaths = append(decPaths, collectFindingIDPaths(dec.FindingIDs)...)
+			for _, pid := range dec.ProposalIDs {
+				pid = strings.TrimSpace(pid)
+				if pid == "" {
+					continue
+				}
+				prop, ok := propByID[pid]
+				if !ok {
+					decPaths = append(decPaths, "inline:unresolved")
+					continue
+				}
+				decPaths = append(decPaths, prop.AffectedFiles...)
+				decPaths = append(decPaths, resolveEvidencePaths(prop.EvidenceRefs)...)
+			}
+			if len(dec.FindingIDs) == 0 && len(dec.ProposalIDs) == 0 && strings.TrimSpace(dec.ThreadID) != "" {
+				if th, ok := threadByID[strings.TrimSpace(dec.ThreadID)]; ok {
+					decPaths = append(decPaths, collectFindingIDPaths(th.FindingIDs)...)
+				}
+			}
+
+			decCopy := types.CloneDecisionRecord(dec)
+			rawRecords = append(rawRecords, intel.RawCrossSessionRecord{
+				Kind:            "decision",
+				SourceAuditID:   aid,
+				CanonicalID:     dec.ID,
+				StatusOrOutcome: string(dec.Outcome),
+				RawPaths:        decPaths,
+				RecordDigest:    dec.RecordDigest,
+				Decision:        &decCopy,
+				RecordedAt:      dec.CreatedAt,
+			})
+		}
+
+		// Collect ImprovementTask entries (require non-empty ID and Revision >= 1).
+		for _, task := range cs.Tasks {
+			tid := strings.TrimSpace(task.ID)
+			if tid == "" || task.Revision < 1 {
+				continue
+			}
+			var taskPaths []string
+			taskPaths = append(taskPaths, task.AffectedFiles...)
+			if len(task.FindingIDs) > 0 {
+				taskPaths = append(taskPaths, collectFindingIDPaths(task.FindingIDs)...)
+			}
+			snap := strings.TrimSpace(task.ImplementedSnapshotSHA)
+			if snap == "" {
+				snap = strings.TrimSpace(task.BaselineSnapshotSHA)
+			}
+			ts := task.UpdatedAt
+			if ts.IsZero() {
+				ts = task.CreatedAt
+			}
+			rawRecords = append(rawRecords, intel.RawCrossSessionRecord{
+				Kind:               "task",
+				SourceAuditID:      aid,
+				CanonicalID:        tid,
+				StatusOrOutcome:    string(task.Status),
+				RawPaths:           taskPaths,
+				RevisionOrSnapshot: fmt.Sprintf("rev:%d:%s", task.Revision, snap),
+				RecordedAt:         ts,
+			})
+		}
+	}
+
+	return intel.BuildCrossSessionRefs(sb, rawRecords), nil
+}
+
+func collectSessionFindingLocations(sess *persistence.Session) map[string]string {
+	out := map[string]string{}
+	if sess == nil {
+		return out
+	}
+	record := func(f types.Finding) {
+		id := strings.TrimSpace(f.ID)
+		loc := strings.TrimSpace(f.Location)
+		if id != "" && loc != "" {
+			if _, exists := out[id]; !exists {
+				out[id] = loc
+			}
+		}
+	}
+	if sess.LatestSingle != nil {
+		for _, f := range sess.LatestSingle.Findings {
+			record(f)
+		}
+	}
+	if sess.LatestReport != nil {
+		for _, mr := range sess.LatestReport.PerModelResults {
+			if mr == nil {
+				continue
+			}
+			for _, f := range mr.Findings {
+				record(f)
+			}
+		}
+	}
+	for _, st := range sess.Reviewers {
+		if st != nil && st.LatestResult != nil {
+			for _, f := range st.LatestResult.Findings {
+				record(f)
+			}
+		}
+	}
+	return out
+}
+
+// scrubFindingsForDenyPolicy conservatively scrubs free-text fields on carried-over findings
+// during deny-policy-mismatch reverify unless ALL linked file paths resolve safely inside sb.Root()
+// and are non-sensitive and free text does not mention any denied path (F-008).
+// Gate v2.0 finding IDs, stages, severities, and statuses are always preserved.
+func scrubFindingsForDenyPolicy(
+	sb *sandbox.Sandbox,
+	findings []types.Finding,
+	cs *persistence.CollabState,
+	purgedDeniedPaths []string,
+) []types.Finding {
+	if len(findings) == 0 || sb == nil {
+		return findings
+	}
+
+	evByID := map[string]types.EvidenceReference{}
+	evPathsByFinding := map[string][]string{}
+	if cs != nil {
+		for _, ev := range cs.Evidence {
+			evByID[ev.ID] = ev
+			if strings.TrimSpace(ev.Path) != "" {
+				for _, fid := range ev.FindingIDs {
+					fid = strings.TrimSpace(fid)
+					if fid != "" {
+						evPathsByFinding[fid] = append(evPathsByFinding[fid], ev.Path)
+					}
+				}
+			}
+		}
+	}
+
+	out := make([]types.Finding, len(findings))
+	for i, f := range findings {
+		if findingHasVerifiedSafeProvenance(sb, f, cs, evByID, evPathsByFinding, purgedDeniedPaths) {
+			cp := f
+			cp.Summary, _ = sandbox.RedactSecrets(cp.Summary)
+			cp.Evidence, _ = sandbox.RedactSecrets(cp.Evidence)
+			cp.CounterexampleOrImpact, _ = sandbox.RedactSecrets(cp.CounterexampleOrImpact)
+			cp.WhyTestsMissedIt, _ = sandbox.RedactSecrets(cp.WhyTestsMissedIt)
+			cp.MinimalFix, _ = sandbox.RedactSecrets(cp.MinimalFix)
+			out[i] = cp
+			continue
+		}
+		out[i] = types.Finding{
+			ID:                     f.ID,
+			Stage:                  f.Stage,
+			Severity:               f.Severity,
+			Status:                 f.Status,
+			OptionID:               f.OptionID,
+			Location:               redactedDenyPolicyNotice,
+			Summary:                redactedDenyPolicyNotice,
+			Evidence:               redactedDenyPolicyNotice,
+			CounterexampleOrImpact: redactedDenyPolicyNotice,
+			WhyTestsMissedIt:       "",
+			MinimalFix:             "",
+		}
+	}
+	return out
+}
+
+func findingHasVerifiedSafeProvenance(
+	sb *sandbox.Sandbox,
+	f types.Finding,
+	cs *persistence.CollabState,
+	evByID map[string]types.EvidenceReference,
+	evPathsByFinding map[string][]string,
+	purgedDeniedPaths []string,
+) bool {
+	if sb == nil {
+		return false
+	}
+
+	var linkedRaw []string
+	locTrim := strings.TrimSpace(f.Location)
+	if locTrim == "" {
+		return false
+	}
+	for _, part := range strings.FieldsFunc(locTrim, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	}) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		linkedRaw = append(linkedRaw, part)
+	}
+	if len(linkedRaw) == 0 {
+		return false
+	}
+
+	if cs != nil {
+		fid := strings.TrimSpace(f.ID)
+		for _, enr := range cs.Enrichments {
+			if fid == "" || (enr.FindingID != fid && enr.Lineage.RawID != fid && enr.Lineage.DisplayID != fid) {
+				continue
+			}
+			linkedRaw = append(linkedRaw, enr.AffectedFiles...)
+			if cl := strings.TrimSpace(enr.Lineage.ClaimLocation); cl != "" {
+				linkedRaw = append(linkedRaw, cl)
+			}
+			for _, ref := range enr.EvidenceRefs {
+				ref = strings.TrimSpace(ref)
+				if ref == "" {
+					continue
+				}
+				if ev, ok := evByID[ref]; ok {
+					if strings.TrimSpace(ev.Path) != "" {
+						linkedRaw = append(linkedRaw, ev.Path)
+					}
+				} else {
+					return false
+				}
+			}
+			linkedRaw = append(linkedRaw, evPathsByFinding[enr.FindingID]...)
+			if enr.Lineage.RawID != "" {
+				linkedRaw = append(linkedRaw, evPathsByFinding[enr.Lineage.RawID]...)
+			}
+		}
+		if fid != "" {
+			linkedRaw = append(linkedRaw, evPathsByFinding[fid]...)
+		}
+	}
+
+	for _, rawP := range linkedRaw {
+		cand := intel.ParseCitationPath(rawP)
+		if cand == "" {
+			return false
+		}
+		if sb.IsSensitivePath(cand) {
+			return false
+		}
+		_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+		if err != nil {
+			return false
+		}
+		relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
+		if relNorm == "" || relNorm == "." || sb.IsSensitivePath(relNorm) {
+			return false
+		}
+	}
+
+	// Also ensure free-text fields do not reference any sensitive or newly denied path.
+	for _, txt := range []string{f.Summary, f.Evidence, f.CounterexampleOrImpact, f.WhyTestsMissedIt, f.MinimalFix} {
+		if textMentionsDeniedPath(sb, txt, purgedDeniedPaths) {
+			return false
+		}
+	}
+	return true
+}
+
+func textMentionsDeniedPath(sb *sandbox.Sandbox, text string, purgedDeniedPaths []string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	lowText := strings.ToLower(strings.ReplaceAll(text, "\\", "/"))
+	for _, dp := range purgedDeniedPaths {
+		norm := strings.ToLower(strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(dp), "\\", "/")), "./"))
+		if norm == "" || norm == "." {
+			continue
+		}
+		if strings.Contains(lowText, norm) {
+			return true
+		}
+		base := path.Base(norm)
+		if len(base) >= 4 && strings.Contains(lowText, base) {
+			return true
+		}
+	}
+	tokens := strings.FieldsFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ',' || r == ';' || r == '(' || r == ')' || r == '[' || r == ']' || r == '{' || r == '}' || r == '"' || r == '\'' || r == '`'
+	})
+	for _, tok := range tokens {
+		if !strings.Contains(tok, "/") && !strings.Contains(tok, `\`) && !strings.HasPrefix(tok, ".") {
+			continue
+		}
+		cand := intel.ParseCitationPath(tok)
+		if cand == "" {
+			continue
+		}
+		if sb.IsSensitivePath(cand) {
+			return true
+		}
+		if _, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true); err == nil {
+			relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
+			if relNorm != "" && relNorm != "." && sb.IsSensitivePath(relNorm) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scrubPromptInputForDenyPolicy(in prompts.InitialAuditInput, sb *sandbox.Sandbox) prompts.InitialAuditInput {
+	if sb == nil {
+		return in
+	}
+	filterPaths := func(paths []string) []string {
+		if len(paths) == 0 {
+			return nil
+		}
+		var kept []string
+		for _, p := range paths {
+			cand := intel.ParseCitationPath(p)
+			if cand == "" || sb.IsSensitivePath(cand) {
+				continue
+			}
+			if _, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true); err == nil {
+				relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
+				if relNorm != "" && relNorm != "." && sb.IsSensitivePath(relNorm) {
+					continue
+				}
+			}
+			kept = append(kept, p)
+		}
+		return kept
+	}
+	cp := in
+	cp.FocusPaths = filterPaths(in.FocusPaths)
+	cp.ArtifactPaths = filterPaths(in.ArtifactPaths)
+	if cp.PlanPath != "" && len(filterPaths([]string{cp.PlanPath})) == 0 {
+		cp.PlanPath = ""
+	}
+	return cp
+}
+
+func collectPurgedDeniedPaths(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) []string {
+	if sb == nil || g == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(p string) {
+		norm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")), "./")
+		if norm == "" || norm == "." {
+			return
+		}
+		if !sb.IsSensitivePath(norm) {
+			return
+		}
+		if _, dup := seen[norm]; dup {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	for p, fs := range g.Files {
+		add(p)
+		add(fs.Path)
+	}
+	for _, n := range g.Nodes {
+		add(n.Path)
+		for _, sp := range n.SourcePaths {
+			add(sp)
+		}
+	}
+	sort.Strings(out)
+	return out
+}

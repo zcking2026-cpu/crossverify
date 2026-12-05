@@ -1,0 +1,1083 @@
+package intel
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"crossverify/internal/pathutil"
+	"crossverify/internal/sandbox"
+	"crossverify/internal/types"
+)
+
+const (
+	DigestKindStoredRecord        = "stored_record_digest"
+	DigestKindProjectionReference = "projection_reference_digest"
+
+	defaultQueryMaxDepth = 4
+	maxQueryMaxDepth     = 16
+)
+
+var (
+	citeAnchorLineRe = regexp.MustCompile(`(?i)#L\d+(?:-L?\d+)?$`)
+	citeColonLineRe  = regexp.MustCompile(`:\d+(?:-\d+|:\d+)?$`)
+)
+
+// ParseCitationPath extracts the raw file path from a location citation such as
+// "pkg/a.go:42", "pkg/a.go:10-25", "pkg/a.go#L10-L20", or "C:\repo\pkg\a.go:10-20".
+// Windows drive prefixes (e.g. "C:\...") are preserved safely. Non-file inline citations
+// and empty strings return "".
+func ParseCitationPath(location string) string {
+	trimmed := strings.TrimSpace(location)
+	trimmed = strings.Trim(trimmed, "`\"'")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" {
+		return ""
+	}
+	low := strings.ToLower(trimmed)
+	if low == "inline" || strings.HasPrefix(low, "inline:") {
+		return ""
+	}
+	if m := citeAnchorLineRe.FindStringIndex(trimmed); m != nil {
+		trimmed = strings.TrimSpace(trimmed[:m[0]])
+	} else if m := citeColonLineRe.FindStringIndex(trimmed); m != nil && m[0] > 1 {
+		trimmed = strings.TrimSpace(trimmed[:m[0]])
+	}
+	trimmed = strings.Trim(trimmed, "`\"'")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" {
+		return ""
+	}
+	low = strings.ToLower(trimmed)
+	if low == "inline" || strings.HasPrefix(low, "inline:") {
+		return ""
+	}
+	return trimmed
+}
+
+// RawCrossSessionRecord carries raw cross-session provenance data supplied by the
+// orchestrator from persistence/collab stores so internal/intel never imports
+// persistence or session packages (F-007).
+type RawCrossSessionRecord struct {
+	Kind               string // "decision" | "finding" | "task"
+	SourceAuditID      string
+	CanonicalID        string
+	StatusOrOutcome    string
+	Severity           string
+	RawPaths           []string
+	RevisionOrSnapshot string
+	RecordDigest       string                // stored DecisionRecord digest when Kind == "decision"
+	Decision           *types.DecisionRecord // optional full DecisionRecord for canonical digest verification
+	RecordedAt         time.Time
+}
+
+type projectionReferencePayload struct {
+	Version            string   `json:"version"`
+	Kind               string   `json:"kind"`
+	SourceAuditID      string   `json:"source_audit_id"`
+	CanonicalID        string   `json:"canonical_id"`
+	RevisionOrSnapshot string   `json:"revision_or_snapshot"`
+	SafePaths          []string `json:"safe_paths"`
+}
+
+// ComputeProjectionReferenceDigest computes the versioned v1 SHA-256 digest over canonical
+// structured provenance fields for cross-session findings and improvement tasks.
+func ComputeProjectionReferenceDigest(kind, sourceAuditID, canonicalID, revisionOrSnapshot string, safePaths []string) string {
+	payload := projectionReferencePayload{
+		Version:            "v1",
+		Kind:               strings.ToLower(strings.TrimSpace(kind)),
+		SourceAuditID:      strings.TrimSpace(sourceAuditID),
+		CanonicalID:        strings.TrimSpace(canonicalID),
+		RevisionOrSnapshot: strings.TrimSpace(revisionOrSnapshot),
+		SafePaths:          normalizeSourcePaths(safePaths...),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return types.SHA256Hex([]byte(fmt.Sprintf("v1|%s|%s|%s|%s|%s",
+			payload.Kind, payload.SourceAuditID, payload.CanonicalID, payload.RevisionOrSnapshot, strings.Join(payload.SafePaths, ","))))
+	}
+	return types.SHA256Hex(raw)
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedStringsCopy(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	cp := make([]string, len(in))
+	copy(cp, in)
+	sort.Strings(cp)
+	return cp
+}
+
+// verifyStoredDecisionDigest recomputes the canonical DecisionRecord digest identically to
+// collab.ComputeDecisionDigest without importing internal/collab.
+func verifyStoredDecisionDigest(rec types.DecisionRecord) (string, bool) {
+	stored := strings.TrimSpace(rec.RecordDigest)
+	if !isValidSHA256Hex(stored) {
+		return "", false
+	}
+	cp := rec
+	cp.RecordDigest = ""
+	if !cp.CreatedAt.IsZero() {
+		cp.CreatedAt = cp.CreatedAt.UTC().Round(0)
+	}
+	cp.FindingIDs = sortedStringsCopy(cp.FindingIDs)
+	cp.ProposalIDs = sortedStringsCopy(cp.ProposalIDs)
+	cp.AcceptedRisks = sortedStringsCopy(cp.AcceptedRisks)
+	cp.RejectedAlternatives = sortedStringsCopy(cp.RejectedAlternatives)
+
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return "", false
+	}
+	want := types.SHA256Hex(raw)
+	if len(stored) != len(want) || subtle.ConstantTimeCompare([]byte(stored), []byte(want)) != 1 {
+		return "", false
+	}
+	return stored, true
+}
+
+func resolveAndFilterPathsStrict(sb *sandbox.Sandbox, rawPaths []string) ([]string, bool) {
+	if sb == nil || len(rawPaths) == 0 {
+		return nil, false
+	}
+	root := sb.Root()
+	seen := make(map[string]struct{}, len(rawPaths))
+	safe := make([]string, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		cand := ParseCitationPath(raw)
+		if cand == "" {
+			return nil, false
+		}
+		_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, root, true)
+		if err != nil {
+			return nil, false
+		}
+		relNorm := normalizeSlashPath(relSlash)
+		if relNorm == "" || relNorm == "." {
+			return nil, false
+		}
+		if sb.IsSensitivePath(relNorm) {
+			return nil, false
+		}
+		if _, dup := seen[relNorm]; dup {
+			continue
+		}
+		seen[relNorm] = struct{}{}
+		safe = append(safe, relNorm)
+	}
+	if len(safe) == 0 {
+		return nil, false
+	}
+	sort.Strings(safe)
+	return safe, true
+}
+
+// BuildCrossSessionRefs filters and projects raw cross-session provenance records into safe,
+// digest-bound CrossSessionRef entries (F-007).
+// Every path is resolved via pathutil.ResolveWorkspacePath(p, sb.Root(), true) BEFORE checking
+// sb.IsSensitivePath(rel). Any record with unresolved/escaping paths, zero resolvable paths,
+// invalid/missing DecisionRecord digest, or ANY path matching sb.IsSensitivePath is omitted.
+// Unverified free text (rationale/summary/description) is never emitted.
+func BuildCrossSessionRefs(sb *sandbox.Sandbox, rawRefs []RawCrossSessionRecord) []types.CrossSessionRef {
+	if sb == nil || len(rawRefs) == 0 {
+		return nil
+	}
+
+	out := make([]types.CrossSessionRef, 0, len(rawRefs))
+	for _, raw := range rawRefs {
+		kind := strings.ToLower(strings.TrimSpace(raw.Kind))
+		if kind != "decision" && kind != "finding" && kind != "task" {
+			continue
+		}
+		auditID := strings.TrimSpace(raw.SourceAuditID)
+		canonicalID := strings.TrimSpace(raw.CanonicalID)
+		if raw.Decision != nil {
+			if auditID == "" {
+				auditID = strings.TrimSpace(raw.Decision.AuditID)
+			}
+			if canonicalID == "" {
+				canonicalID = strings.TrimSpace(raw.Decision.ID)
+			}
+		}
+		if auditID == "" || canonicalID == "" {
+			continue
+		}
+
+		safePaths, ok := resolveAndFilterPathsStrict(sb, raw.RawPaths)
+		if !ok {
+			continue
+		}
+
+		var digest, digestKind string
+		statusOrOutcome := strings.TrimSpace(raw.StatusOrOutcome)
+		recordedAt := raw.RecordedAt
+
+		switch kind {
+		case "decision":
+			if raw.Decision != nil {
+				verifiedDigest, valid := verifyStoredDecisionDigest(*raw.Decision)
+				if !valid {
+					continue
+				}
+				if rawDigest := strings.TrimSpace(raw.RecordDigest); rawDigest != "" && rawDigest != verifiedDigest {
+					continue
+				}
+				digest = verifiedDigest
+				if statusOrOutcome == "" {
+					statusOrOutcome = string(raw.Decision.Outcome)
+				}
+				if recordedAt.IsZero() {
+					recordedAt = raw.Decision.CreatedAt
+				}
+			} else {
+				stored := strings.TrimSpace(raw.RecordDigest)
+				if !isValidSHA256Hex(stored) {
+					continue
+				}
+				digest = stored
+			}
+			digestKind = DigestKindStoredRecord
+
+		case "finding", "task":
+			digest = ComputeProjectionReferenceDigest(kind, auditID, canonicalID, raw.RevisionOrSnapshot, safePaths)
+			digestKind = DigestKindProjectionReference
+		}
+
+		if !recordedAt.IsZero() {
+			recordedAt = recordedAt.UTC().Round(0)
+		}
+
+		out = append(out, types.CrossSessionRef{
+			Kind:            kind,
+			SourceAuditID:   auditID,
+			CanonicalID:     canonicalID,
+			RecordDigest:    digest,
+			DigestKind:      digestKind,
+			StatusOrOutcome: statusOrOutcome,
+			Severity:        strings.TrimSpace(raw.Severity),
+			SafePaths:       safePaths,
+			RecordedAt:      recordedAt,
+		})
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		if out[i].SourceAuditID != out[j].SourceAuditID {
+			return out[i].SourceAuditID < out[j].SourceAuditID
+		}
+		return out[i].CanonicalID < out[j].CanonicalID
+	})
+	return out
+}
+
+func filterSafeCrossSessionRefsLive(sb *sandbox.Sandbox, refs []types.CrossSessionRef) []types.CrossSessionRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]types.CrossSessionRef, 0, len(refs))
+	for _, ref := range refs {
+		kind := strings.ToLower(strings.TrimSpace(ref.Kind))
+		if kind != "decision" && kind != "finding" && kind != "task" {
+			continue
+		}
+		if strings.TrimSpace(ref.SourceAuditID) == "" || strings.TrimSpace(ref.CanonicalID) == "" {
+			continue
+		}
+		if kind == "decision" && (ref.DigestKind != DigestKindStoredRecord || !isValidSHA256Hex(strings.TrimSpace(ref.RecordDigest))) {
+			continue
+		}
+		safePaths, ok := resolveAndFilterPathsStrict(sb, ref.SafePaths)
+		if !ok {
+			continue
+		}
+		cp := types.CloneCrossSessionRef(ref)
+		cp.Kind = kind
+		cp.SafePaths = safePaths
+		out = append(out, cp)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func filterSafeNodesLive(sb *sandbox.Sandbox, nodes []types.KnowledgeNode) []types.KnowledgeNode {
+	if len(nodes) == 0 {
+		return nil
+	}
+	out := make([]types.KnowledgeNode, 0, len(nodes))
+	seen := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if _, dup := seen[n.ID]; dup {
+			continue
+		}
+		if sb != nil && ((n.Path != "" && sb.IsSensitivePath(n.Path)) || pathListHasSensitive(sb, n.SourcePaths)) {
+			continue
+		}
+		seen[n.ID] = struct{}{}
+		out = append(out, types.CloneKnowledgeNode(n))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func filterSafeEdgesLive(sb *sandbox.Sandbox, edges []types.KnowledgeEdge) []types.KnowledgeEdge {
+	if len(edges) == 0 {
+		return nil
+	}
+	out := make([]types.KnowledgeEdge, 0, len(edges))
+	seen := make(map[string]struct{}, len(edges))
+	for _, e := range edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			continue
+		}
+		if _, dup := seen[e.ID]; dup {
+			continue
+		}
+		if sb != nil && pathListHasSensitive(sb, e.SourcePaths) {
+			continue
+		}
+		seen[e.ID] = struct{}{}
+		out = append(out, types.CloneKnowledgeEdge(e))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeQueryTargetPaths(sb *sandbox.Sandbox, rawPaths []string) (safePaths []string, hadSensitive bool) {
+	if len(rawPaths) == 0 {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(rawPaths))
+	for _, raw := range rawPaths {
+		cand := ParseCitationPath(raw)
+		if cand == "" {
+			continue
+		}
+		var norm string
+		if sb != nil {
+			_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+			if err != nil {
+				continue
+			}
+			norm = normalizeSlashPath(relSlash)
+			if norm == "" || norm == "." {
+				continue
+			}
+			if sb.IsSensitivePath(norm) {
+				hadSensitive = true
+				continue
+			}
+		} else {
+			norm = normalizeSlashPath(cand)
+			if norm == "" || norm == "." {
+				continue
+			}
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		safePaths = append(safePaths, norm)
+	}
+	sort.Strings(safePaths)
+	return safePaths, hadSensitive
+}
+
+func isSafeGraphNode(sb *sandbox.Sandbox, n types.KnowledgeNode) bool {
+	if sb == nil {
+		return true
+	}
+	if n.Path != "" && sb.IsSensitivePath(n.Path) {
+		return false
+	}
+	return !pathListHasSensitive(sb, n.SourcePaths)
+}
+
+func isSafeGraphEdge(sb *sandbox.Sandbox, e types.KnowledgeEdge) bool {
+	if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+		return false
+	}
+	if sb == nil {
+		return true
+	}
+	return !pathListHasSensitive(sb, e.SourcePaths)
+}
+
+func stripNodePrefix(s string) string {
+	for _, pref := range []string{"module:", "file:", "feature:", "api:", "func:", "model:", "test:", "req:"} {
+		if strings.HasPrefix(s, pref) {
+			return strings.TrimPrefix(s, pref)
+		}
+	}
+	return s
+}
+
+func pathMatchesScope(p, target string, targetPaths []string) bool {
+	normP := normalizeSlashPath(p)
+	if normP == "" || normP == "." {
+		return false
+	}
+	cleanTarget := strings.TrimSpace(target)
+	if cleanTarget == "" && len(targetPaths) == 0 {
+		return true
+	}
+	for _, tp := range targetPaths {
+		if normP == tp || strings.HasPrefix(normP, tp+"/") || path.Dir(normP) == tp {
+			return true
+		}
+	}
+	if cleanTarget != "" {
+		stripped := normalizeSlashPath(stripNodePrefix(cleanTarget))
+		lowP := strings.ToLower(normP)
+		lowT := strings.ToLower(stripped)
+		if stripped != "" && stripped != "." {
+			if normP == stripped || strings.HasPrefix(normP, stripped+"/") || path.Dir(normP) == stripped {
+				return true
+			}
+			if strings.Contains(lowP, lowT) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nodeMatchesTargetPaths(n types.KnowledgeNode, targetPaths []string) bool {
+	if len(targetPaths) == 0 {
+		return false
+	}
+	for _, tp := range targetPaths {
+		if n.Path != "" && (n.Path == tp || strings.HasPrefix(n.Path, tp+"/") || (n.Kind == types.NodeModule && (n.Module == tp || n.Module == path.Dir(tp)))) {
+			return true
+		}
+		if n.Module != "" && (n.Module == tp || strings.HasPrefix(n.Module, tp+"/")) {
+			return true
+		}
+		for _, sp := range n.SourcePaths {
+			if sp == tp || strings.HasPrefix(sp, tp+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nodeMatchesTargetString(n types.KnowledgeNode, target string) bool {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return false
+	}
+	if n.ID == t || n.Name == t || n.Module == t || n.Path == t {
+		return true
+	}
+	stripped := stripNodePrefix(t)
+	lowT := strings.ToLower(stripped)
+	if lowT == "" {
+		return false
+	}
+	if strings.EqualFold(n.Name, stripped) || strings.EqualFold(n.Module, stripped) || strings.EqualFold(n.Path, stripped) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(n.Name), lowT) ||
+		strings.Contains(strings.ToLower(n.Module), lowT) ||
+		strings.Contains(strings.ToLower(n.Path), lowT) {
+		return true
+	}
+	if (n.Kind == types.NodeFeature || n.Kind == types.NodeRequirement || n.Kind == types.NodeAPI) &&
+		strings.Contains(strings.ToLower(n.Summary), lowT) {
+		return true
+	}
+	return false
+}
+
+func expandClosurePaths(g *types.ProjectKnowledgeGraph, nodes []types.KnowledgeNode, edges []types.KnowledgeEdge, targetPaths []string) []string {
+	set := make(map[string]bool)
+	for _, n := range nodes {
+		for _, sp := range n.SourcePaths {
+			if norm := normalizeSlashPath(sp); norm != "" && norm != "." {
+				set[norm] = true
+			}
+		}
+		if n.Kind == types.NodeFile && n.Path != "" {
+			if norm := normalizeSlashPath(n.Path); norm != "" && norm != "." {
+				set[norm] = true
+			}
+		}
+	}
+	for _, e := range edges {
+		for _, sp := range e.SourcePaths {
+			if norm := normalizeSlashPath(sp); norm != "" && norm != "." {
+				set[norm] = true
+			}
+		}
+	}
+	for _, tp := range targetPaths {
+		if g != nil {
+			if _, ok := g.Files[tp]; ok {
+				set[tp] = true
+				continue
+			}
+			matchedDir := false
+			for fp := range g.Files {
+				if strings.HasPrefix(fp, tp+"/") {
+					set[fp] = true
+					matchedDir = true
+				}
+			}
+			if !matchedDir {
+				set[tp] = true
+			}
+		} else {
+			set[tp] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for p := range set {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func buildGraphAdjacency(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) (
+	safeNodes map[string]types.KnowledgeNode,
+	fwd map[string][]types.KnowledgeEdge,
+	rev map[string][]types.KnowledgeEdge,
+) {
+	safeNodes = make(map[string]types.KnowledgeNode)
+	fwd = make(map[string][]types.KnowledgeEdge)
+	rev = make(map[string][]types.KnowledgeEdge)
+	if g == nil {
+		return safeNodes, fwd, rev
+	}
+	for id, n := range g.Nodes {
+		if !isSafeGraphNode(sb, n) {
+			continue
+		}
+		safeNodes[id] = n
+	}
+	for _, e := range g.Edges {
+		if !isSafeGraphEdge(sb, e) {
+			continue
+		}
+		if _, ok := safeNodes[e.FromID]; !ok {
+			continue
+		}
+		if _, ok := safeNodes[e.ToID]; !ok {
+			continue
+		}
+		fwd[e.FromID] = append(fwd[e.FromID], e)
+		rev[e.ToID] = append(rev[e.ToID], e)
+	}
+	return safeNodes, fwd, rev
+}
+
+func isOpenTaskStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case string(types.TaskVerified), string(types.TaskDeferred):
+		return false
+	default:
+		return true
+	}
+}
+
+// RunQuery executes one of the 7 structured ProjectKnowledgeGraph queries with live sensitive-path
+// filtering, closure/inventory revalidation, and epistemic tier gating.
+func RunQuery(
+	sb *sandbox.Sandbox,
+	g *types.ProjectKnowledgeGraph,
+	kind types.GraphQueryKind,
+	target string,
+	targetPaths []string,
+	maxDepth int,
+	crossRefs []types.CrossSessionRef,
+) (types.GraphQueryResult, error) {
+	if !kind.IsValid() {
+		return types.GraphQueryResult{}, fmt.Errorf("invalid graph query kind %q", kind)
+	}
+	if maxDepth <= 0 {
+		maxDepth = defaultQueryMaxDepth
+	}
+	if maxDepth > maxQueryMaxDepth {
+		maxDepth = maxQueryMaxDepth
+	}
+
+	cleanTarget := strings.TrimSpace(target)
+	safeTargetPaths, hadSensitiveTarget := normalizeQueryTargetPaths(sb, targetPaths)
+
+	res := types.GraphQueryResult{
+		Kind:          kind,
+		Target:        cleanTarget,
+		TargetPaths:   safeTargetPaths,
+		EpistemicTier: types.EpistemicInferred,
+	}
+	if hadSensitiveTarget {
+		res.Warnings = appendUniqueWarning(res.Warnings, "filtered sensitive target path from query scope")
+	}
+
+	// Cross-session provenance queries (decisions_for_scope, prior_findings_for_scope, open_tasks_for_scope).
+	switch kind {
+	case types.QueryDecisionsForScope, types.QueryPriorFindingsForScope, types.QueryOpenTasksForScope:
+		return runCrossSessionQuery(sb, g, res, kind, cleanTarget, safeTargetPaths, crossRefs), nil
+	}
+
+	if g == nil {
+		res.Warnings = appendUniqueWarning(res.Warnings, "knowledge graph unavailable")
+		return res, nil
+	}
+
+	safeNodes, fwd, rev := buildGraphAdjacency(sb, g)
+
+	matchedNodes := make(map[string]types.KnowledgeNode)
+	matchedEdges := make(map[string]types.KnowledgeEdge)
+	addNode := func(id string) {
+		if n, ok := safeNodes[id]; ok {
+			matchedNodes[id] = n
+		}
+	}
+	addEdge := func(e types.KnowledgeEdge) {
+		matchedEdges[e.ID] = e
+		addNode(e.FromID)
+		addNode(e.ToID)
+	}
+
+	switch kind {
+	case types.QueryModulesForFeature:
+		// Seed from feature, api, requirement, module, or file nodes matching target/targetPaths.
+		seedIDs := make(map[string]bool)
+		for id, n := range safeNodes {
+			if n.Kind != types.NodeFeature && n.Kind != types.NodeAPI && n.Kind != types.NodeRequirement && n.Kind != types.NodeModule && n.Kind != types.NodeFile {
+				continue
+			}
+			if (cleanTarget == "" && len(safeTargetPaths) == 0) ||
+				nodeMatchesTargetPaths(n, safeTargetPaths) ||
+				nodeMatchesTargetString(n, cleanTarget) {
+				seedIDs[id] = true
+				addNode(id)
+			}
+		}
+
+		// Expand from seeds to owning/implementing modules and their transitive dependencies.
+		type qItem struct {
+			id    string
+			depth int
+		}
+		queue := make([]qItem, 0, len(seedIDs))
+		visited := make(map[string]bool, len(seedIDs))
+		for id := range seedIDs {
+			visited[id] = true
+			queue = append(queue, qItem{id: id, depth: 0})
+		}
+		sort.Slice(queue, func(i, j int) bool { return queue[i].id < queue[j].id })
+
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			curNode := safeNodes[cur.id]
+			if curNode.Module != "" {
+				modID := "module:" + curNode.Module
+				if _, ok := safeNodes[modID]; ok && !visited[modID] {
+					visited[modID] = true
+					addNode(modID)
+					queue = append(queue, qItem{id: modID, depth: cur.depth})
+				}
+			}
+			if cur.depth >= maxDepth {
+				continue
+			}
+			// Reverse structural ownership/implementation edges (e.g. module --exposes--> api, module --implements--> feature).
+			for _, e := range rev[cur.id] {
+				if e.Kind == types.EdgeExposes || e.Kind == types.EdgeImplements || e.Kind == types.EdgeDefines || e.Kind == types.EdgeRelatesTo || e.Kind == types.EdgeDocumentedBy {
+					addEdge(e)
+					if !visited[e.FromID] {
+						visited[e.FromID] = true
+						queue = append(queue, qItem{id: e.FromID, depth: cur.depth + 1})
+					}
+				}
+			}
+			// Forward dependencies from modules/features.
+			for _, e := range fwd[cur.id] {
+				if e.Kind == types.EdgeImports || e.Kind == types.EdgeDependsOn || e.Kind == types.EdgeImplements || e.Kind == types.EdgeDocumentedBy || e.Kind == types.EdgeRelatesTo {
+					nextNode, ok := safeNodes[e.ToID]
+					if !ok {
+						continue
+					}
+					if nextNode.Kind == types.NodeModule || nextNode.Kind == types.NodeFile || nextNode.Kind == types.NodeFeature || nextNode.Kind == types.NodeAPI {
+						addEdge(e)
+						if !visited[e.ToID] {
+							visited[e.ToID] = true
+							queue = append(queue, qItem{id: e.ToID, depth: cur.depth + 1})
+						}
+					}
+				}
+			}
+		}
+
+	case types.QueryFeaturesDependingOnModule:
+		// Seed target module(s).
+		seedMods := make(map[string]bool)
+		for id, n := range safeNodes {
+			if n.Kind == types.NodeModule && (nodeMatchesTargetPaths(n, safeTargetPaths) || nodeMatchesTargetString(n, cleanTarget)) {
+				seedMods[id] = true
+			} else if n.Kind == types.NodeFile && (nodeMatchesTargetPaths(n, safeTargetPaths) || nodeMatchesTargetString(n, cleanTarget)) {
+				if n.Module != "" {
+					if _, ok := safeNodes["module:"+n.Module]; ok {
+						seedMods["module:"+n.Module] = true
+					}
+				}
+			}
+		}
+
+		// Reverse dependency BFS to find all modules/features depending on seed modules.
+		type qItem struct {
+			id    string
+			depth int
+		}
+		visited := make(map[string]bool, len(seedMods))
+		queue := make([]qItem, 0, len(seedMods))
+		for id := range seedMods {
+			visited[id] = true
+			addNode(id)
+			queue = append(queue, qItem{id: id, depth: 0})
+		}
+		sort.Slice(queue, func(i, j int) bool { return queue[i].id < queue[j].id })
+
+		affectedMods := make(map[string]bool)
+		for id := range seedMods {
+			affectedMods[id] = true
+		}
+
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.depth >= maxDepth {
+				continue
+			}
+			for _, e := range rev[cur.id] {
+				if e.Kind == types.EdgeImports || e.Kind == types.EdgeDependsOn || e.Kind == types.EdgeCalls || e.Kind == types.EdgeAffects || e.Kind == types.EdgeRelatesTo {
+					addEdge(e)
+					if !visited[e.FromID] {
+						visited[e.FromID] = true
+						if n, ok := safeNodes[e.FromID]; ok && n.Kind == types.NodeModule {
+							affectedMods[e.FromID] = true
+						}
+						queue = append(queue, qItem{id: e.FromID, depth: cur.depth + 1})
+					}
+				}
+			}
+		}
+
+		// Collect features, APIs, and requirements exposed/implemented by any affected module.
+		for modID := range affectedMods {
+			for _, e := range fwd[modID] {
+				if e.Kind == types.EdgeExposes || e.Kind == types.EdgeImplements || e.Kind == types.EdgeRelatesTo {
+					if targetNode, ok := safeNodes[e.ToID]; ok &&
+						(targetNode.Kind == types.NodeFeature || targetNode.Kind == types.NodeAPI || targetNode.Kind == types.NodeRequirement) {
+						addEdge(e)
+					}
+				}
+			}
+			for _, e := range rev[modID] {
+				if e.Kind == types.EdgeImplements || e.Kind == types.EdgeDependsOn || e.Kind == types.EdgeRelatesTo {
+					if srcNode, ok := safeNodes[e.FromID]; ok &&
+						(srcNode.Kind == types.NodeFeature || srcNode.Kind == types.NodeAPI || srcNode.Kind == types.NodeRequirement) {
+						addEdge(e)
+					}
+				}
+			}
+		}
+
+	case types.QueryBlastRadius:
+		seedIDs := make(map[string]bool)
+		for id, n := range safeNodes {
+			if nodeMatchesTargetPaths(n, safeTargetPaths) || nodeMatchesTargetString(n, cleanTarget) {
+				seedIDs[id] = true
+				addNode(id)
+				if n.Module != "" {
+					modID := "module:" + n.Module
+					if _, ok := safeNodes[modID]; ok {
+						seedIDs[modID] = true
+						addNode(modID)
+					}
+				}
+			}
+		}
+
+		type qItem struct {
+			id    string
+			depth int
+		}
+		visited := make(map[string]bool, len(seedIDs))
+		queue := make([]qItem, 0, len(seedIDs))
+		for id := range seedIDs {
+			visited[id] = true
+			queue = append(queue, qItem{id: id, depth: 0})
+		}
+		sort.Slice(queue, func(i, j int) bool { return queue[i].id < queue[j].id })
+
+		impactedModules := make(map[string]bool)
+		for id := range seedIDs {
+			if n, ok := safeNodes[id]; ok && n.Kind == types.NodeModule {
+				impactedModules[id] = true
+			}
+		}
+
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.depth >= maxDepth {
+				continue
+			}
+			for _, e := range rev[cur.id] {
+				if isDependencyEdgeKind(e.Kind) {
+					addEdge(e)
+					if !visited[e.FromID] {
+						visited[e.FromID] = true
+						if n, ok := safeNodes[e.FromID]; ok && n.Kind == types.NodeModule {
+							impactedModules[e.FromID] = true
+						}
+						queue = append(queue, qItem{id: e.FromID, depth: cur.depth + 1})
+					}
+				}
+			}
+		}
+
+		// Attach exposed APIs and tests for impacted modules.
+		for modID := range impactedModules {
+			for _, e := range fwd[modID] {
+				if e.Kind == types.EdgeExposes || e.Kind == types.EdgeImplements {
+					addEdge(e)
+				}
+			}
+			for _, e := range rev[modID] {
+				if e.Kind == types.EdgeTests {
+					addEdge(e)
+				}
+			}
+		}
+
+	case types.QueryTestsCoveringScope:
+		seedMods := make(map[string]bool)
+		for id, n := range safeNodes {
+			if (cleanTarget == "" && len(safeTargetPaths) == 0) && n.Kind == types.NodeModule {
+				seedMods[id] = true
+				continue
+			}
+			if nodeMatchesTargetPaths(n, safeTargetPaths) || nodeMatchesTargetString(n, cleanTarget) {
+				if n.Kind == types.NodeModule {
+					seedMods[id] = true
+				} else if n.Kind == types.NodeTest {
+					addNode(id)
+					if n.Module != "" {
+						if _, ok := safeNodes["module:"+n.Module]; ok {
+							seedMods["module:"+n.Module] = true
+						}
+					}
+				} else if n.Module != "" {
+					if _, ok := safeNodes["module:"+n.Module]; ok {
+						seedMods["module:"+n.Module] = true
+					}
+				}
+			}
+		}
+
+		// Include target modules and transitive dependents (whose tests can exercise target scope).
+		type qItem struct {
+			id    string
+			depth int
+		}
+		coveredMods := make(map[string]bool, len(seedMods))
+		queue := make([]qItem, 0, len(seedMods))
+		for id := range seedMods {
+			coveredMods[id] = true
+			addNode(id)
+			queue = append(queue, qItem{id: id, depth: 0})
+		}
+		sort.Slice(queue, func(i, j int) bool { return queue[i].id < queue[j].id })
+
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.depth >= maxDepth {
+				continue
+			}
+			for _, e := range rev[cur.id] {
+				if e.Kind == types.EdgeImports || e.Kind == types.EdgeDependsOn {
+					if n, ok := safeNodes[e.FromID]; ok && n.Kind == types.NodeModule {
+						addEdge(e)
+						if !coveredMods[e.FromID] {
+							coveredMods[e.FromID] = true
+							queue = append(queue, qItem{id: e.FromID, depth: cur.depth + 1})
+						}
+					}
+				}
+			}
+		}
+
+		for modID := range coveredMods {
+			for _, e := range rev[modID] {
+				if e.Kind == types.EdgeTests {
+					addEdge(e)
+				}
+			}
+		}
+	}
+
+	rawNodes := make([]types.KnowledgeNode, 0, len(matchedNodes))
+	for _, n := range matchedNodes {
+		rawNodes = append(rawNodes, n)
+	}
+	rawEdges := make([]types.KnowledgeEdge, 0, len(matchedEdges))
+	for _, e := range matchedEdges {
+		rawEdges = append(rawEdges, e)
+	}
+
+	res.Nodes = filterSafeNodesLive(sb, rawNodes)
+	res.Edges = filterSafeEdgesLive(sb, rawEdges)
+
+	closurePaths := expandClosurePaths(g, res.Nodes, res.Edges, safeTargetPaths)
+	exhaustiveConfirmed, closureValid, inventoryDrifted, stalePaths, warnings := RevalidateExhaustiveScope(sb, g, closurePaths, 0)
+	res.ClosureVerified = closureValid
+	res.InventoryDrifted = inventoryDrifted
+	res.StalePaths = stalePaths
+	for _, w := range warnings {
+		res.Warnings = appendUniqueWarning(res.Warnings, w)
+	}
+	if exhaustiveConfirmed {
+		res.EpistemicTier = types.EpistemicConfirmed
+	} else {
+		res.EpistemicTier = types.EpistemicInferred
+	}
+	return res, nil
+}
+
+func runCrossSessionQuery(
+	sb *sandbox.Sandbox,
+	g *types.ProjectKnowledgeGraph,
+	res types.GraphQueryResult,
+	kind types.GraphQueryKind,
+	cleanTarget string,
+	safeTargetPaths []string,
+	crossRefs []types.CrossSessionRef,
+) types.GraphQueryResult {
+	wantKind := ""
+	switch kind {
+	case types.QueryDecisionsForScope:
+		wantKind = "decision"
+	case types.QueryPriorFindingsForScope:
+		wantKind = "finding"
+	case types.QueryOpenTasksForScope:
+		wantKind = "task"
+	}
+
+	safeRefs := filterSafeCrossSessionRefsLive(sb, crossRefs)
+	matched := make([]types.CrossSessionRef, 0, len(safeRefs))
+	scopeClosureSet := make(map[string]bool)
+	for _, ref := range safeRefs {
+		if ref.Kind != wantKind {
+			continue
+		}
+		if kind == types.QueryOpenTasksForScope && !isOpenTaskStatus(ref.StatusOrOutcome) {
+			continue
+		}
+		hitsScope := false
+		for _, p := range ref.SafePaths {
+			if pathMatchesScope(p, cleanTarget, safeTargetPaths) {
+				hitsScope = true
+				break
+			}
+		}
+		if !hitsScope {
+			continue
+		}
+		matched = append(matched, ref)
+		for _, p := range ref.SafePaths {
+			scopeClosureSet[p] = true
+		}
+	}
+	if len(matched) > 0 {
+		res.CrossSessionRefs = matched
+	}
+
+	// Include any concrete or expanded targetPaths (and target-matched files) for freshness verification.
+	for _, p := range expandClosurePaths(g, nil, nil, safeTargetPaths) {
+		scopeClosureSet[p] = true
+	}
+	if g != nil && cleanTarget != "" && len(safeTargetPaths) == 0 {
+		for fp := range g.Files {
+			if pathMatchesScope(fp, cleanTarget, nil) {
+				scopeClosureSet[fp] = true
+			}
+		}
+	}
+	concretePaths := make([]string, 0, len(scopeClosureSet))
+	for p := range scopeClosureSet {
+		concretePaths = append(concretePaths, p)
+	}
+	sort.Strings(concretePaths)
+
+	if g == nil || sb == nil {
+		res.ClosureVerified = false
+		res.InventoryDrifted = false
+		res.EpistemicTier = types.EpistemicInferred
+		res.Warnings = appendUniqueWarning(res.Warnings, "knowledge graph or sandbox unavailable; cross-session query downgraded to INFERRED")
+		return res
+	}
+
+	closureValid, stalePaths := RevalidatePositivePaths(sb, g, concretePaths)
+	denyDrifted := g.DenyPolicyDigest != sb.DenyPolicyDigest()
+	res.ClosureVerified = closureValid
+	res.InventoryDrifted = !closureValid || denyDrifted
+	res.StalePaths = stalePaths
+
+	if !closureValid {
+		res.Warnings = appendUniqueWarning(res.Warnings, "one or more scope files are stale or modified since graph sync")
+	}
+	if denyDrifted {
+		res.Warnings = appendUniqueWarning(res.Warnings, "sandbox deny policy changed since graph sync")
+	}
+	if !g.Complete {
+		res.Warnings = appendUniqueWarning(res.Warnings, "knowledge graph is incomplete")
+	}
+	if g.HintOnly {
+		res.Warnings = appendUniqueWarning(res.Warnings, "knowledge graph is hint-only")
+	}
+
+	if closureValid && !res.InventoryDrifted && g.Complete && !g.HintOnly {
+		res.EpistemicTier = types.EpistemicConfirmed
+	} else {
+		res.EpistemicTier = types.EpistemicInferred
+	}
+	return res
+}

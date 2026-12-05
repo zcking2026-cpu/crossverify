@@ -16,14 +16,15 @@ CrossVerify compiles into a single Go binary (`stdlib` + `gopkg.in/yaml.v3` only
 - **Multi-Provider, Egress-Governed & Budget-Bounded:**
   - Native support for **5 provider adapters** (`magpie`, `openai_compat`, `anthropic`, `google_gemini`, `ollama`) with circuit breakers, jittered retries, and heterogeneous failover.
   - Per-workspace `egress_policy` (`local_only`, `allowed_providers`, `allowed_hosts`), fail-closed HTTP 3xx redirect blocking, digest-bound `TranscriptRecipientBinding` warm-resume, Dual-Plane secret redaction, and provider-backed audit-wide `cost_budget_usd` admission.
-- **Structured Multi-Model Collaboration (5 Additive MCP Tools):**
+- **Engineering Intelligence & Structured Multi-Model Collaboration (6 Additive MCP Tools):**
+  - **`verify_project`** — Read-only workspace knowledge graph & engineering intelligence (`sync`, `invalidate`, `query`, `understand`, `discover`, `impact`), `$0` static by default with optional tool-free `use_model: true` enrichment bounded by workspace `egress_policy`, `deny_globs`, and durable `cost_budget_usd`.
   - **`verify_baseline`** — Pre-rationale functional requirements extraction & gap diffing before coding starts.
   - **`verify_findings`** — Claim-unique canonical findings, server-observed evidence validation, and deterministic SHA-256 audit replay.
   - **`verify_discuss`** — Bounded 5-round technical debates with fresh-evidence withdrawal checks and stalemate tie-breaking.
   - **`verify_decide`** — Append-only SHA-256 digest-bound engineering decision records.
   - **`verify_tasks`** — Dependency-checked improvement tasks with optimistic CAS revisions, isolated materialized-snapshot command verification, and live post-closure drift detection.
 
-> **Hard Security Boundary (`INV-1`):** Collaboration outputs (`verify_baseline`, `verify_findings`, `verify_discuss`, `verify_decide`, `verify_tasks`) are **strictly advisory** for Git delivery authorization. They NEVER mint `PassBinding`, NEVER modify `HumanApproval`, and NEVER bypass active `code_delivery` Git commit/push/merge gates.
+> **Hard Security Boundary (`INV-1`):** Engineering intelligence and collaboration outputs (`verify_project`, `verify_baseline`, `verify_findings`, `verify_discuss`, `verify_decide`, `verify_tasks`) are **strictly advisory** for Git delivery authorization. They NEVER mint `PassBinding`, NEVER modify `HumanApproval`, and NEVER bypass active `code_delivery` Git commit/push/merge gates.
 
 ---
 
@@ -258,16 +259,17 @@ Logical reviewer specializations are decoupled from physical models. Pass explic
 
 ---
 
-## MCP Tools Reference (5 Preserved + 5 Additive = 10 Tools)
+## MCP Tools Reference (5 Preserved + 6 Additive = 11 Tools)
 
 ### Preserved Core Verification Tools (5)
-- **`verify_start`** — Start an independent audit (`code_delivery`, `design_or_plan`, `general_artifact`, or two-way blind `option_selection`). Additive optional parameters: `roles`, `baseline_id`, `cost_budget_usd`, `idempotency_key`, `detail` (`compact|full`).
+- **`verify_start`** — Start an independent audit (`code_delivery`, `design_or_plan`, `general_artifact`, or two-way blind `option_selection`). Additive optional parameters: `roles`, `baseline_id`, `cost_budget_usd`, `idempotency_key`, `detail` (`compact|full`), plus 6 Phase 2 optional workflow parameters: `task_type` (`BUG_FIX`, `FEATURE_IMPLEMENTATION`, `FEATURE_EXTENSION`, `REQUIREMENT_ANALYSIS`, `ARCHITECTURE_REVIEW`, `REFACTORING`, `PERFORMANCE_OPTIMIZATION`, `CODE_MAINTENANCE`, `TEST_IMPROVEMENT`, `DOCUMENTATION`, `TECHNICAL_RESEARCH`, `PRODUCT_IMPROVEMENT`), `workflow_depth` (`fast|standard|deep`), `include_discovery`, `include_impact_analysis`, `autonomy_mode` (tighten-only relative to operator `autonomy.mode`; Phase 4 write execution remains inactive), and `use_knowledge_graph` (static `$0` deny-filtered context injection). `audit_type` remains authoritative for Gate `v2.0` rules.
 - **`verify_status`** — Poll active or completed audits (`detail: "compact"` by default to save host context; pass `detail: "full"` for full evidence); auto-recovers crashed core and collaboration attempts.
 - **`verify_reverify`** — Continue an audit after fixes, code-backed rebuttals, `triage_only: true` pre-code alignment, `cold_start: true`, or fresh `host_command_outputs`. Supports optional `cost_budget_usd` and `idempotency_key`.
 - **`verify_cancel`** — Cancel a running audit cleanly, with optional `attempt_id` fence and `idempotency_key`.
 - **`verify_models`** — Inspect detected host family, configured models, cross-family eligibility, optional `include_providers: true` (per-provider health & circuit state), and optional `include_profiles: true` (Wilson lower-bound reviewer performance profiles).
 
-### Additive CrossVerify 10X Collaboration Tools (5)
+### Additive CrossVerify 10X Intelligence & Collaboration Tools (6)
+- **`verify_project`** (`sync | invalidate | query | understand | discover | impact`) — Read-only engineering intelligence and workspace knowledge graph tool. Runs `$0` static analysis by default (`sync` indexes files/symbols/edges, `invalidate` clears cached graph state while preserving the durable workspace cost ledger, `query` inspects symbols/callers/callees/dependencies, `understand` synthesizes architecture/modules/hotspots, `discover` surfaces grounded opportunities and evolution risks, `impact` traces blast radius). Optional `use_model: true` performs tool-free model enrichment honoring workspace `egress_policy`, `deny_globs`, and durable workspace `cost_budget_usd` (Phase 4 write execution remains inactive). Strictly advisory (`INV-1`): never mints `PassBinding`, never modifies `HumanApproval`, and never bypasses Git gates.
 - **`verify_baseline`** (`create | get | compare`) — Create a standalone, immutable, digest-bound pre-rationale functional requirements baseline (`EXPLICIT`, `IMPLIED`, `OPTIONAL`, `NEEDS_CLARIFICATION`) on a workspace before planning/coding, adopt it into `verify_start(baseline_id=...)`, and run `compare` to emit canonical gap findings (`OPTIONAL` gaps capped at non-blocking `LOW`).
 - **`verify_findings`** (`list | get | validate | replay`) — Filter claim-unique canonical findings (`severity`, `category`, `requirement_class`, `validation_state`), execute server-observed file-span and trusted `verify_commands` evidence validation (`validate`), and verify cryptographic digest/provenance integrity across all baselines, findings, evidence, threads, and decisions (`replay`).
 - **`verify_discuss`** (`start | respond | rebut | history | summarize | park`) — Coordinate bounded 5-round technical debates over canonical findings and structured `proposal` alternatives with Rule 1 fresh-evidence withdrawal guards, lossless 5-slot summaries, and server-side stalemate verification.
@@ -285,6 +287,7 @@ crossverify audit [flags]                   Run a 3-stage verification audit (--
 crossverify reverify --id <id> [flags]      Continue an audit (--triage-only, --cold-start, --cost-budget, ...)
 crossverify status --id <id> [flags]        Inspect status/report of an audit session (--wait, --json)
 crossverify models [flags]                  List configured models, cross-family eligibility, and provider health (--providers, --caller-family, --json)
+crossverify project <sync|invalidate|query|understand|discover|impact> [flags]  Query workspace knowledge graph, architecture understanding, discovery, and impact (read-only)
 crossverify decisions --id <id> [flags]     List immutable advisory decision records for an audit (--json)
 crossverify findings --id <id> [flags]      List/filter enriched findings (--severity, --category, --validation-state) or verify replay (--replay, --json)
 crossverify tasks --id <id> [flags]         List improvement tasks and live workspace drift status (--json)

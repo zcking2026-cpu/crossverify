@@ -1,0 +1,702 @@
+package intel
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"crossverify/internal/roles"
+	"crossverify/internal/types"
+)
+
+const (
+	AutonomyModeAdvisory      = "advisory"
+	AutonomyModeCollaborative = "collaborative"
+	AutonomyModeAutonomous    = "autonomous"
+)
+
+const (
+	UnderstandingFocused  = "focused"
+	UnderstandingStandard = "standard"
+	UnderstandingDeep     = "deep"
+)
+
+// WorkflowPlanInput carries caller and operator inputs for deriving an EffectiveWorkflowPlan.
+type WorkflowPlanInput struct {
+	AuditType             types.AuditType
+	Objective             string
+	FocusPaths            []string
+	TaskType              types.TaskType
+	WorkflowDepth         types.WorkflowDepth
+	IncludeDiscovery      *bool
+	IncludeImpactAnalysis *bool
+	UseKnowledgeGraph     *bool
+	AutonomyMode          string
+	OperatorAutonomyMode  string
+}
+
+type taskPlanDefaults struct {
+	understandingDepth string
+	enableDiscovery    bool
+	enableImpact       bool
+	roles              []types.ReviewerRoleID
+	maxDebateRounds    int
+}
+
+var taskMatrix = map[types.TaskType]taskPlanDefaults{
+	types.TaskBugFix: {
+		understandingDepth: UnderstandingFocused,
+		enableDiscovery:    false,
+		enableImpact:       false,
+		roles:              []types.ReviewerRoleID{roles.RoleCorrectness, roles.RoleTesting},
+		maxDebateRounds:    2,
+	},
+	types.TaskFeatureImplementation: {
+		understandingDepth: UnderstandingStandard,
+		enableDiscovery:    false,
+		enableImpact:       true,
+		roles:              []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleCorrectness, roles.RoleTesting},
+		maxDebateRounds:    3,
+	},
+	types.TaskFeatureExtension: {
+		understandingDepth: UnderstandingStandard,
+		enableDiscovery:    true,
+		enableImpact:       true,
+		roles:              []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleArchitecture, roles.RoleUXWorkflow},
+		maxDebateRounds:    3,
+	},
+	types.TaskRequirementAnalysis: {
+		understandingDepth: UnderstandingDeep,
+		enableDiscovery:    true,
+		enableImpact:       false,
+		roles:              []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleUXWorkflow},
+		maxDebateRounds:    4,
+	},
+	types.TaskArchitectureReview: {
+		understandingDepth: UnderstandingDeep,
+		enableDiscovery:    true,
+		enableImpact:       true,
+		roles:              []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleReliability, roles.RoleMaintainability},
+		maxDebateRounds:    5,
+	},
+	types.TaskRefactoring: {
+		understandingDepth: UnderstandingStandard,
+		enableDiscovery:    false,
+		enableImpact:       true,
+		roles:              []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleMaintainability, roles.RoleCorrectness},
+		maxDebateRounds:    3,
+	},
+	types.TaskPerformanceOptimization: {
+		understandingDepth: UnderstandingFocused,
+		enableDiscovery:    false,
+		enableImpact:       true,
+		roles:              []types.ReviewerRoleID{roles.RolePerformance, roles.RoleReliability},
+		maxDebateRounds:    3,
+	},
+	types.TaskCodeMaintenance: {
+		understandingDepth: UnderstandingFocused,
+		enableDiscovery:    false,
+		enableImpact:       false,
+		roles:              []types.ReviewerRoleID{roles.RoleMaintainability, roles.RoleCorrectness},
+		maxDebateRounds:    2,
+	},
+	types.TaskTestImprovement: {
+		understandingDepth: UnderstandingFocused,
+		enableDiscovery:    false,
+		enableImpact:       false,
+		roles:              []types.ReviewerRoleID{roles.RoleTesting, roles.RoleCorrectness},
+		maxDebateRounds:    2,
+	},
+	types.TaskDocumentation: {
+		understandingDepth: UnderstandingFocused,
+		enableDiscovery:    false,
+		enableImpact:       false,
+		roles:              []types.ReviewerRoleID{roles.RoleUXWorkflow, roles.RoleFunctionalCompleteness},
+		maxDebateRounds:    1,
+	},
+	types.TaskTechnicalResearch: {
+		understandingDepth: UnderstandingDeep,
+		enableDiscovery:    true,
+		enableImpact:       false,
+		roles:              []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleAdversarialChallenger},
+		maxDebateRounds:    4,
+	},
+	types.TaskProductImprovement: {
+		understandingDepth: UnderstandingDeep,
+		enableDiscovery:    true,
+		enableImpact:       true,
+		roles:              []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleUXWorkflow, roles.RoleArchitecture},
+		maxDebateRounds:    4,
+	},
+}
+
+// ValidateTaskType validates an optional TaskType (empty string is accepted as unset).
+func ValidateTaskType(tt types.TaskType) error {
+	if tt == "" {
+		return nil
+	}
+	if tt.IsValid() {
+		return nil
+	}
+	all := types.AllTaskTypes()
+	names := make([]string, len(all))
+	for i, item := range all {
+		names[i] = string(item)
+	}
+	return fmt.Errorf("invalid task_type %q (allowed: %s)", tt, strings.Join(names, ", "))
+}
+
+// ValidateWorkflowDepth validates an optional WorkflowDepth (empty string is accepted as unset).
+func ValidateWorkflowDepth(d types.WorkflowDepth) error {
+	if d == "" {
+		return nil
+	}
+	if d.IsValid() {
+		return nil
+	}
+	all := types.AllWorkflowDepths()
+	names := make([]string, len(all))
+	for i, item := range all {
+		names[i] = string(item)
+	}
+	return fmt.Errorf("invalid workflow_depth %q (allowed: %s)", d, strings.Join(names, ", "))
+}
+
+func autonomyRank(raw string) (string, int, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
+	case AutonomyModeAdvisory:
+		return AutonomyModeAdvisory, 0, nil
+	case AutonomyModeCollaborative:
+		return AutonomyModeCollaborative, 1, nil
+	case AutonomyModeAutonomous:
+		return AutonomyModeAutonomous, 2, nil
+	default:
+		return "", -1, fmt.Errorf("invalid autonomy mode %q (allowed: %s, %s, %s)",
+			raw, AutonomyModeAdvisory, AutonomyModeCollaborative, AutonomyModeAutonomous)
+	}
+}
+
+// TightenAutonomyMode validates operatorMode (defaulting to "collaborative" when empty)
+// and requestedMode, enforcing strict monotonicity:
+// advisory (0) < collaborative (1) < autonomous (2).
+// It returns min(operatorMode, requestedMode) when requestedMode is non-empty and NEVER escalates.
+func TightenAutonomyMode(operatorMode, requestedMode string) (string, error) {
+	opRaw := strings.TrimSpace(operatorMode)
+	if opRaw == "" {
+		opRaw = AutonomyModeCollaborative
+	}
+	opMode, opRank, err := autonomyRank(opRaw)
+	if err != nil {
+		return "", fmt.Errorf("operator %w", err)
+	}
+
+	reqRaw := strings.TrimSpace(requestedMode)
+	if reqRaw == "" {
+		return opMode, nil
+	}
+	reqMode, reqRank, err := autonomyRank(reqRaw)
+	if err != nil {
+		return "", fmt.Errorf("requested %w", err)
+	}
+
+	if reqRank < opRank {
+		return reqMode, nil
+	}
+	return opMode, nil
+}
+
+type taskRule struct {
+	taskType types.TaskType
+	phrases  []weightedPhrase
+}
+
+type weightedPhrase struct {
+	phrase string
+	weight int
+}
+
+// Deterministic keyword rules ordered for stable tie-breaking.
+var classifyRules = []taskRule{
+	{
+		taskType: types.TaskBugFix,
+		phrases: []weightedPhrase{
+			{"bug fix", 5},
+			{"bugfix", 5},
+			{"hotfix", 5},
+			{"nil pointer", 4},
+			{"race condition", 4},
+			{"data race", 4},
+			{"deadlock", 4},
+			{"regression", 4},
+			{"root cause", 3},
+			{"crash", 3},
+			{"panic", 3},
+			{"defect", 3},
+			{"broken", 3},
+			{"bug", 3},
+			{"fix", 2},
+		},
+	},
+	{
+		taskType: types.TaskTestImprovement,
+		phrases: []weightedPhrase{
+			{"test coverage", 6},
+			{"unit test", 5},
+			{"unit tests", 5},
+			{"integration test", 5},
+			{"integration tests", 5},
+			{"flaky test", 6},
+			{"flaky tests", 6},
+			{"regression test", 5},
+			{"regression tests", 5},
+			{"fuzz test", 5},
+			{"test suite", 5},
+			{"test harness", 5},
+			{"improve test", 5},
+			{"improve tests", 5},
+			{"add test", 4},
+			{"add tests", 4},
+			{"testing", 2},
+		},
+	},
+	{
+		taskType: types.TaskDocumentation,
+		phrases: []weightedPhrase{
+			{"documentation", 6},
+			{"api doc", 5},
+			{"api docs", 5},
+			{"readme", 5},
+			{"changelog", 5},
+			{"runbook", 5},
+			{"docstring", 5},
+			{"docstrings", 5},
+			{"user guide", 5},
+			{"markdown", 4},
+			{"docs", 4},
+			{"document", 3},
+			{"comments", 2},
+		},
+	},
+	{
+		taskType: types.TaskPerformanceOptimization,
+		phrases: []weightedPhrase{
+			{"performance optimization", 7},
+			{"optimize performance", 7},
+			{"memory leak", 5},
+			{"hot path", 5},
+			{"bottleneck", 5},
+			{"throughput", 5},
+			{"latency", 5},
+			{"allocations", 4},
+			{"allocation", 4},
+			{"profiling", 4},
+			{"benchmark", 4},
+			{"performance", 4},
+			{"optimize", 3},
+			{"speedup", 4},
+			{"slow", 2},
+		},
+	},
+	{
+		taskType: types.TaskRefactoring,
+		phrases: []weightedPhrase{
+			{"refactor", 6},
+			{"refactoring", 6},
+			{"restructure", 5},
+			{"restructuring", 5},
+			{"decouple", 5},
+			{"modularize", 5},
+			{"decompose", 4},
+			{"split module", 5},
+			{"reorganize", 4},
+			{"simplify architecture", 4},
+			{"extract", 2},
+		},
+	},
+	{
+		taskType: types.TaskCodeMaintenance,
+		phrases: []weightedPhrase{
+			{"code maintenance", 7},
+			{"maintenance", 5},
+			{"housekeeping", 5},
+			{"dead code", 5},
+			{"technical debt", 5},
+			{"tech debt", 5},
+			{"upgrade dependencies", 5},
+			{"upgrade dependency", 5},
+			{"dependency update", 5},
+			{"bump version", 5},
+			{"deprecate", 4},
+			{"cleanup", 4},
+			{"clean up", 4},
+			{"chore", 4},
+			{"tidy", 4},
+			{"lint", 3},
+		},
+	},
+	{
+		taskType: types.TaskRequirementAnalysis,
+		phrases: []weightedPhrase{
+			{"requirement analysis", 7},
+			{"requirements analysis", 7},
+			{"acceptance criteria", 6},
+			{"functional requirements", 6},
+			{"functional analysis", 6},
+			{"business rules", 5},
+			{"business rule", 5},
+			{"user story", 5},
+			{"user stories", 5},
+			{"gap analysis", 5},
+			{"specification", 4},
+			{"requirements", 4},
+			{"requirement", 4},
+			{"prd", 4},
+		},
+	},
+	{
+		taskType: types.TaskArchitectureReview,
+		phrases: []weightedPhrase{
+			{"architecture review", 7},
+			{"architectural review", 7},
+			{"system design", 6},
+			{"design review", 6},
+			{"module boundaries", 5},
+			{"module boundary", 5},
+			{"option selection", 5},
+			{"architecture", 5},
+			{"architectural", 5},
+			{"trade off", 4},
+			{"tradeoff", 4},
+			{"adr", 4},
+			{"topology", 4},
+			{"schema design", 4},
+		},
+	},
+	{
+		taskType: types.TaskTechnicalResearch,
+		phrases: []weightedPhrase{
+			{"technical research", 7},
+			{"proof of concept", 6},
+			{"feasibility", 5},
+			{"investigate", 5},
+			{"investigation", 5},
+			{"research", 5},
+			{"prototype", 4},
+			{"spike", 4},
+			{"poc", 4},
+			{"evaluate", 3},
+			{"explore", 3},
+			{"survey", 3},
+		},
+	},
+	{
+		taskType: types.TaskProductImprovement,
+		phrases: []weightedPhrase{
+			{"product improvement", 7},
+			{"product opportunity", 6},
+			{"product opportunities", 6},
+			{"user experience", 6},
+			{"workflow ergonomics", 6},
+			{"customer journey", 5},
+			{"discoverability", 5},
+			{"onboarding", 5},
+			{"usability", 5},
+			{"ergonomics", 5},
+			{"ux", 4},
+			{"user workflow", 4},
+		},
+	},
+	{
+		taskType: types.TaskFeatureExtension,
+		phrases: []weightedPhrase{
+			{"feature extension", 7},
+			{"extend feature", 6},
+			{"add support for", 6},
+			{"support additional", 5},
+			{"enhancement", 5},
+			{"enhance", 4},
+			{"extend", 4},
+			{"augment", 4},
+			{"add option", 4},
+			{"add flag", 4},
+			{"expand", 3},
+		},
+	},
+	{
+		taskType: types.TaskFeatureImplementation,
+		phrases: []weightedPhrase{
+			{"feature implementation", 7},
+			{"new feature", 6},
+			{"add feature", 5},
+			{"build feature", 5},
+			{"implement", 4},
+			{"implementation", 4},
+			{"scaffold", 4},
+			{"introduce", 3},
+			{"create", 2},
+			{"build", 2},
+		},
+	},
+}
+
+func normalizeObjectiveText(objective string) string {
+	low := strings.ToLower(strings.TrimSpace(objective))
+	if low == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(low) + 2)
+	b.WriteByte(' ')
+	prevSpace := true
+	for i := 0; i < len(low); i++ {
+		c := low[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			prevSpace = false
+		} else if !prevSpace {
+			b.WriteByte(' ')
+			prevSpace = true
+		}
+	}
+	if !prevSpace {
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
+func isDocFocusPath(p string) bool {
+	low := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	if low == "" {
+		return false
+	}
+	if strings.HasPrefix(low, "docs/") || strings.Contains(low, "/docs/") {
+		return true
+	}
+	for _, ext := range []string{".md", ".markdown", ".rst", ".adoc", ".txt"} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	base := low
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return strings.HasPrefix(base, "readme") || strings.HasPrefix(base, "changelog")
+}
+
+func isTestFocusPath(p string) bool {
+	low := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	if low == "" {
+		return false
+	}
+	base := low
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	if strings.HasPrefix(low, "tests/") || strings.Contains(low, "/tests/") || strings.Contains(low, "/__tests__/") {
+		return true
+	}
+	if strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py") {
+		return true
+	}
+	if strings.Contains(base, "_test.") || strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") || strings.Contains(base, "_spec.") {
+		return true
+	}
+	return false
+}
+
+// ClassifyTask deterministically maps an objective, auditType, and focusPaths onto one
+// of the 12 TaskType classes.
+func ClassifyTask(objective string, auditType types.AuditType, focusPaths []string) types.TaskType {
+	normText := normalizeObjectiveText(objective)
+
+	bestType := types.TaskType("")
+	bestScore := 0
+
+	allDocs := len(focusPaths) > 0
+	allTests := len(focusPaths) > 0
+	hasNonEmptyPath := false
+	for _, fp := range focusPaths {
+		if strings.TrimSpace(fp) == "" {
+			continue
+		}
+		hasNonEmptyPath = true
+		if !isDocFocusPath(fp) {
+			allDocs = false
+		}
+		if !isTestFocusPath(fp) {
+			allTests = false
+		}
+	}
+	if !hasNonEmptyPath {
+		allDocs = false
+		allTests = false
+	}
+
+	if normText != "" {
+		for _, rule := range classifyRules {
+			score := 0
+			for _, wp := range rule.phrases {
+				needle := " " + wp.phrase + " "
+				if strings.Contains(normText, needle) {
+					score += wp.weight
+				}
+			}
+			if rule.taskType == types.TaskDocumentation && allDocs {
+				score += 2
+			}
+			if rule.taskType == types.TaskTestImprovement && allTests {
+				score += 2
+			}
+			if score > bestScore {
+				bestScore = score
+				bestType = rule.taskType
+			}
+		}
+	}
+
+	if bestScore > 0 {
+		return bestType
+	}
+
+	if allDocs {
+		return types.TaskDocumentation
+	}
+	if allTests {
+		return types.TaskTestImprovement
+	}
+
+	switch auditType {
+	case types.AuditCodeDelivery:
+		return types.TaskFeatureImplementation
+	case types.AuditDesignOrPlan, types.AuditOptionSelection:
+		return types.TaskArchitectureReview
+	case types.AuditGeneralArtifact:
+		return types.TaskCodeMaintenance
+	default:
+		return types.TaskCodeMaintenance
+	}
+}
+
+func roleStrings(ids []types.ReviewerRoleID) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = string(id)
+	}
+	return out
+}
+
+// PlanWorkflow computes a deterministic EffectiveWorkflowPlan from the 12-class adaptive matrix,
+// depth modifiers, explicit tri-state boolean overrides, and monotonic autonomy tightening.
+func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
+	if err := ValidateTaskType(in.TaskType); err != nil {
+		return types.EffectiveWorkflowPlan{}, err
+	}
+	if err := ValidateWorkflowDepth(in.WorkflowDepth); err != nil {
+		return types.EffectiveWorkflowPlan{}, err
+	}
+	effectiveAutonomy, err := TightenAutonomyMode(in.OperatorAutonomyMode, in.AutonomyMode)
+	if err != nil {
+		return types.EffectiveWorkflowPlan{}, err
+	}
+
+	taskType := in.TaskType
+	taskSource := "explicit"
+	if taskType == "" {
+		taskType = ClassifyTask(in.Objective, in.AuditType, in.FocusPaths)
+		taskSource = "classified"
+	}
+
+	depth := in.WorkflowDepth
+	if depth == "" {
+		depth = types.WorkflowDepthStandard
+	}
+
+	base, ok := taskMatrix[taskType]
+	if !ok {
+		return types.EffectiveWorkflowPlan{}, fmt.Errorf("no workflow defaults registered for task_type %q", taskType)
+	}
+
+	plan := types.EffectiveWorkflowPlan{
+		PlanVersion:              types.CurrentWorkflowPlanVersion,
+		TaskType:                 taskType,
+		Depth:                    depth,
+		AuditType:                in.AuditType,
+		UnderstandingDepth:       base.understandingDepth,
+		EnableDiscovery:          base.enableDiscovery,
+		EnableImpactAnalysis:     base.enableImpact,
+		RecommendedRoles:         roleStrings(base.roles),
+		SuggestedMaxDebateRounds: base.maxDebateRounds,
+		UseKnowledgeGraph:        true,
+		EffectiveAutonomyMode:    effectiveAutonomy,
+	}
+
+	switch depth {
+	case types.WorkflowDepthFast:
+		plan.UnderstandingDepth = UnderstandingFocused
+		plan.EnableDiscovery = false
+		if plan.SuggestedMaxDebateRounds > 2 {
+			plan.SuggestedMaxDebateRounds = 2
+		}
+	case types.WorkflowDepthStandard:
+		// Use matrix defaults.
+	case types.WorkflowDepthDeep:
+		plan.UnderstandingDepth = UnderstandingDeep
+		plan.EnableDiscovery = true
+		plan.EnableImpactAnalysis = true
+		if plan.SuggestedMaxDebateRounds < 4 {
+			plan.SuggestedMaxDebateRounds = 4
+		}
+		if plan.SuggestedMaxDebateRounds > 5 {
+			plan.SuggestedMaxDebateRounds = 5
+		}
+	}
+
+	var overrides []string
+	if in.IncludeDiscovery != nil {
+		plan.EnableDiscovery = *in.IncludeDiscovery
+		overrides = append(overrides, fmt.Sprintf("discovery=%t", *in.IncludeDiscovery))
+	}
+	if in.IncludeImpactAnalysis != nil {
+		plan.EnableImpactAnalysis = *in.IncludeImpactAnalysis
+		overrides = append(overrides, fmt.Sprintf("impact=%t", *in.IncludeImpactAnalysis))
+	}
+	if in.UseKnowledgeGraph != nil {
+		plan.UseKnowledgeGraph = *in.UseKnowledgeGraph
+		overrides = append(overrides, fmt.Sprintf("knowledge_graph=%t", *in.UseKnowledgeGraph))
+	}
+
+	plan.RecommendedRoles = slices.Clone(plan.RecommendedRoles)
+	if len(overrides) > 0 {
+		plan.Rationale = fmt.Sprintf("task_type=%s (%s), depth=%s, overrides=[%s], autonomy=%s",
+			plan.TaskType, taskSource, plan.Depth, strings.Join(overrides, ", "), plan.EffectiveAutonomyMode)
+	} else {
+		plan.Rationale = fmt.Sprintf("task_type=%s (%s), depth=%s, autonomy=%s",
+			plan.TaskType, taskSource, plan.Depth, plan.EffectiveAutonomyMode)
+	}
+
+	return plan, nil
+}
+
+// LegacyDefaultWorkflowPlan returns the deterministic legacy fallback plan when adaptive
+// workflow planning is not active (PlanVersion 0).
+func LegacyDefaultWorkflowPlan(auditType types.AuditType, operatorAutonomyMode string) types.EffectiveWorkflowPlan {
+	effAutonomy, err := TightenAutonomyMode(operatorAutonomyMode, "")
+	if err != nil {
+		// Fail closed to the most restrictive autonomy mode on malformed operator input.
+		effAutonomy = AutonomyModeAdvisory
+	}
+	return types.EffectiveWorkflowPlan{
+		PlanVersion:              0,
+		AuditType:                auditType,
+		Depth:                    types.WorkflowDepthStandard,
+		UnderstandingDepth:       UnderstandingStandard,
+		EnableDiscovery:          false,
+		EnableImpactAnalysis:     false,
+		UseKnowledgeGraph:        false,
+		SuggestedMaxDebateRounds: 5,
+		EffectiveAutonomyMode:    effAutonomy,
+		Rationale:                fmt.Sprintf("legacy default workflow plan (audit_type=%s, autonomy=%s)", auditType, effAutonomy),
+	}
+}

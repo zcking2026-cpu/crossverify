@@ -589,8 +589,11 @@ func (m *MultiProviderEngine) runSingleCandidate(
 		}
 	}
 
-	allowCmd := req.AuditType != types.AuditOptionSelection && req.Sandbox != nil && len(req.Sandbox.TrustedCommandIDs()) > 0
-	tools := reviewerTools(allowCmd)
+	var tools []ToolDef
+	if !req.DisableTools {
+		allowCmd := req.AuditType != types.AuditOptionSelection && req.Sandbox != nil && len(req.Sandbox.TrustedCommandIDs()) > 0
+		tools = reviewerTools(allowCmd)
+	}
 
 	var msgs []CanonicalMessage
 	canResume := false
@@ -762,7 +765,9 @@ func (m *MultiProviderEngine) runSingleCandidate(
 
 		isFinalTurn := turn == maxTurns
 		reqTools := tools
-		if isFinalTurn {
+		if req.DisableTools {
+			reqTools = nil
+		} else if isFinalTurn {
 			reqTools = nil
 			if !finalTurnInjected {
 				finalTurnInjected = true
@@ -805,7 +810,7 @@ func (m *MultiProviderEngine) runSingleCandidate(
 
 		turnTrigger := !isFinalTurn && maxTurns >= 3 && turn == maxTurns-1
 		byteTrigger := !isFinalTurn && wireBytes >= softCap && (len(toolCalls) > 0 || turn >= 2)
-		if !wrapUpInjected && (turnTrigger || byteTrigger) {
+		if !req.DisableTools && !wrapUpInjected && (turnTrigger || byteTrigger) {
 			wrapUpInjected = true
 			if byteTrigger {
 				byteNudgeInjected = true
@@ -882,6 +887,22 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			if strings.TrimSpace(invoked[i].ID) == "" {
 				invoked[i].ID = fmt.Sprintf("call_%d_%d", turn, i+1)
 			}
+		}
+
+		if req.DisableTools && len(invoked) > 0 {
+			if turn >= maxTurns {
+				return failOutcome(errors.New("model attempted tool call while DisableTools is enabled"))
+			}
+			// Never execute any tool and never emit orphaned tool_calls in canonical messages.
+			if strings.TrimSpace(resp.AssistantText) != "" {
+				msgs = append(msgs, CanonicalMessage{
+					Role:           "assistant",
+					Content:        resp.AssistantText,
+					NativeThinking: cloneProviderNativeBlocks(resp.NativeThinking),
+				})
+			}
+			msgs = appendCanonicalUserText(msgs, "Tools are disabled for this request. Do not invoke any tools; respond with a plain valid JSON object matching the requested schema.")
+			continue
 		}
 
 		msgs = append(msgs, CanonicalMessage{

@@ -13,6 +13,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/gate"
+	"crossverify/internal/intel"
 	"crossverify/internal/pathutil"
 	"crossverify/internal/persistence"
 	"crossverify/internal/roles"
@@ -47,6 +48,12 @@ type reverifyPrepResult struct {
 	verifiedStage1KnownBy map[string]bool
 	priorFindingsBy       map[string][]types.Finding
 	pendingArchivedBy     map[string][]types.Finding
+	policyMismatchBy      map[string]bool
+	coldStartBy           map[string]bool
+	graphContext          string
+	collabSnapshot        *persistence.CollabState
+	purgedDeniedPaths     []string
+	prepErr               error
 }
 
 func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.ReverifyRequest) (string, *activeJob, *transport.AuditResponse, error) {
@@ -64,6 +71,9 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		return "", nil, nil, errors.New("cost_budget_usd must be a non-negative finite number")
 	}
 	if _, err := normalizeDetailMode(req.Detail, "full"); err != nil {
+		return "", nil, nil, err
+	}
+	if _, err := intel.TightenAutonomyMode(rc.cfg.Autonomy.Mode, ""); err != nil {
 		return "", nil, nil, err
 	}
 
@@ -177,9 +187,31 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		req.Options = cleanOpts
 	}
 	ws := session.ResolveSessionWorkspace(sess)
-	sb, trustedCmds, trustWarnings, err := buildWorkspaceSandbox(ws, sess.AuditType, rc.cfg)
-	if err != nil {
-		return "", nil, nil, err
+	graphEnabled := strings.TrimSpace(sess.GraphContextDenyPolicyDigest) != "" || (sess.Request.UseKnowledgeGraph != nil && *sess.Request.UseKnowledgeGraph)
+	var (
+		sb             *sandbox.Sandbox
+		strictPol      *config.ResolvedWorkspacePolicy
+		trustedCmds    map[string]types.VerifyCommand
+		trustWarnings  []string
+		egressOverride *config.EgressPolicy
+		liveDenyDigest string
+	)
+	if graphEnabled {
+		sb, strictPol, trustedCmds, trustWarnings, err = buildStrictWorkspaceSandbox(ws, sess.AuditType, rc.cfg)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if err := config.ValidateNoWorkspaceStoreOverlap(strictPol.CanonicalWorkspace, rc.effectiveIntelCoordinator().effectiveSessionsDir()); err != nil {
+			return "", nil, nil, err
+		}
+		epCopy := strictPol.EgressPolicy
+		egressOverride = &epCopy
+		liveDenyDigest = sb.DenyPolicyDigest()
+	} else {
+		sb, trustedCmds, trustWarnings, err = buildWorkspaceSandbox(ws, sess.AuditType, rc.cfg)
+		if err != nil {
+			return "", nil, nil, err
+		}
 	}
 
 	// Step A (Attempt Claim): Atomically finalize any dangling interrupted attempt, clear any stale
@@ -301,9 +333,29 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 	activeCancel = prepCancel
 
 	// Run preparation + test prep hook STRICTLY OUTSIDE locks.
-	prepRes := rc.prepareReverifyRound(prepCtx, claimSess, priorStatus, req, validatedOpts, sb, trustWarnings)
+	prepRes := rc.prepareReverifyRound(prepCtx, claimSess, priorStatus, req, validatedOpts, sb, trustWarnings, graphEnabled, strictPol, liveDenyDigest)
 	if rc.onReverifyPrep != nil {
 		rc.onReverifyPrep(claimSess.AuditID)
+	}
+	if prepRes.prepErr != nil {
+		if errors.Is(prepRes.prepErr, context.Canceled) || placeholder.isCancelled() || prepCtx.Err() != nil {
+			resp, cerr := abortPreLaunchCancel(attemptID, attemptStart)
+			return req.AuditID, nil, resp, cerr
+		}
+		unlock := rc.locks.Lock(claimSess.AuditID)
+		_, _ = rc.store.UpdateTx(claimSess.AuditID, func(clean *persistence.Session, _ *session.StoreTx) error {
+			if clean.ActiveAttempt == nil || clean.ActiveAttempt.AttemptID != attemptID || hasAttemptRecord(clean, attemptID) {
+				return errTxNoChange
+			}
+			nowF := time.Now().UTC()
+			finalizeAttempt(clean, attemptID, attemptStart, nowF, string(types.JobFailed), 0, prepRes.prepErr.Error(), types.RoundTelemetry{})
+			clean.Status = types.JobFailed
+			clean.LastError = prepRes.prepErr.Error()
+			clean.UpdatedAt = nowF
+			return nil
+		})
+		unlock()
+		return "", nil, nil, prepRes.prepErr
 	}
 
 	// Step B (Pre-Launch Commit): Atomically verify neither same-process nor cross-process
@@ -324,6 +376,18 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 			freshSess.UpdatedAt = now
 			freshSess.Request = prepRes.updatedRequest
 			freshSess.Warnings = prepRes.warnings
+			if freshSess.WorkflowPlanVersion == 0 || freshSess.WorkflowPlan == nil {
+				legacyPlan := intel.LegacyDefaultWorkflowPlan(freshSess.AuditType, rc.cfg.Autonomy.Mode)
+				freshSess.WorkflowPlan = &legacyPlan
+			} else {
+				clampedAutonomy, cerr := intel.TightenAutonomyMode(rc.cfg.Autonomy.Mode, freshSess.WorkflowPlan.EffectiveAutonomyMode)
+				if cerr != nil {
+					return cerr
+				}
+				wpCopy := types.CloneEffectiveWorkflowPlan(*freshSess.WorkflowPlan)
+				wpCopy.EffectiveAutonomyMode = clampedAutonomy
+				freshSess.WorkflowPlan = &wpCopy
+			}
 			activityMsg := fmt.Sprintf("starting re-verification round (%d reviewer(s))", len(prepRes.toRun))
 			if req.TriageOnly {
 				activityMsg = fmt.Sprintf("starting pre-code triage alignment round (%d reviewer(s))", len(prepRes.toRun))
@@ -363,34 +427,50 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		}
 	}
 	opts := roundLaunchOptions{
-		maxTurns:              resolveEffectiveMaxTurns(rc.cfg, launchSess.AuditType, isSubstRev, req.MaxTurns),
-		reqEffort:             effOverride,
-		isSubstRev:            isSubstRev,
-		triageOnly:            req.TriageOnly,
-		operationBudgetUSD:    req.CostBudgetUSD,
-		trustedCmds:           trustedCmds,
-		sysPromptsBy:          sysPromptsBy,
-		requiredPathsBy:       prepRes.reqPathsBy,
-		unchangedPriorBy:      prepRes.unchangedPriorBy,
-		unchangedKnownBy:      prepRes.unchangedKnownBy,
-		verifiedStage1By:      prepRes.verifiedStage1By,
-		verifiedStage1KnownBy: prepRes.verifiedStage1KnownBy,
-		codeRevChangedBy:      prepRes.codeRevChangedBy,
-		artifactHashes:        prepRes.artifactHashes,
-		gitCtx:                prepRes.gitCtx,
-		submittedOpts:         prepRes.submittedOpts,
-		candidateHash:         prepRes.candHash,
-		codeRevHash:           prepRes.codeRevHash,
-		priorFindingsBy:       prepRes.priorFindingsBy,
-		pendingArchivedBy:     prepRes.pendingArchivedBy,
-		attemptID:             attemptID,
-		attemptStart:          attemptStart,
+		maxTurns:                 resolveEffectiveMaxTurns(rc.cfg, launchSess.AuditType, isSubstRev, req.MaxTurns),
+		reqEffort:                effOverride,
+		isSubstRev:               isSubstRev,
+		triageOnly:               req.TriageOnly,
+		operationBudgetUSD:       req.CostBudgetUSD,
+		trustedCmds:              trustedCmds,
+		sysPromptsBy:             sysPromptsBy,
+		requiredPathsBy:          prepRes.reqPathsBy,
+		unchangedPriorBy:         prepRes.unchangedPriorBy,
+		unchangedKnownBy:         prepRes.unchangedKnownBy,
+		verifiedStage1By:         prepRes.verifiedStage1By,
+		verifiedStage1KnownBy:    prepRes.verifiedStage1KnownBy,
+		codeRevChangedBy:         prepRes.codeRevChangedBy,
+		artifactHashes:           prepRes.artifactHashes,
+		gitCtx:                   prepRes.gitCtx,
+		submittedOpts:            prepRes.submittedOpts,
+		candidateHash:            prepRes.candHash,
+		codeRevHash:              prepRes.codeRevHash,
+		priorFindingsBy:          prepRes.priorFindingsBy,
+		pendingArchivedBy:        prepRes.pendingArchivedBy,
+		expectedDenyPolicyDigest: liveDenyDigest,
+		egressPolicyOverride:     egressOverride,
+		coldStartBy:              prepRes.coldStartBy,
+		attemptID:                attemptID,
+		attemptStart:             attemptStart,
 	}
 
 	job := rc.dispatcher.LaunchRound(launchSess, sb, prepRes.toRun, sysPrompt, func(alias string, st *persistence.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
 		allArch := append([]types.Finding{}, st.ArchivedFindings...)
 		allArch = append(allArch, prepRes.pendingArchivedBy[alias]...)
-		return rc.prompts.ReverifyUserPromptWithDeltaHints(persistedSpecToPromptInput(launchSess.Request), reverifyRequestToPromptInput(req), priorF, allArch, priorFailed, prepRes.inlineRev, req.ColdStart, prepRes.gitCtx, prepRes.deltaHintsBy[alias])
+		effColdStart := req.ColdStart || (prepRes.coldStartBy != nil && prepRes.coldStartBy[alias])
+		promptOrig := persistedSpecToPromptInput(launchSess.Request)
+		promptPrior := priorF
+		promptArch := allArch
+		if prepRes.policyMismatchBy != nil && prepRes.policyMismatchBy[alias] {
+			promptPrior = scrubFindingsForDenyPolicy(sb, priorF, prepRes.collabSnapshot, prepRes.purgedDeniedPaths)
+			promptArch = scrubFindingsForDenyPolicy(sb, allArch, prepRes.collabSnapshot, prepRes.purgedDeniedPaths)
+			promptOrig = scrubPromptInputForDenyPolicy(promptOrig, sb)
+		}
+		prompt := rc.prompts.ReverifyUserPromptWithDeltaHints(promptOrig, reverifyRequestToPromptInput(req), promptPrior, promptArch, priorFailed, prepRes.inlineRev, effColdStart, prepRes.gitCtx, prepRes.deltaHintsBy[alias])
+		if prepRes.graphContext != "" && (effColdStart || (prepRes.policyMismatchBy != nil && prepRes.policyMismatchBy[alias])) {
+			prompt += "\n\n" + prepRes.graphContext
+		}
+		return prompt
 	}, req.HostCommandOutputs, prepRes.inlineRev, prepRes.commitInlineRev, req.ColdStart, req.AuthorResponse, placeholder, opts)
 	launched = true
 
@@ -405,9 +485,64 @@ func (rc *roundCoordinator) prepareReverifyRound(
 	validatedOpts []types.CandidateOption,
 	sb *sandbox.Sandbox,
 	trustWarnings []string,
+	graphEnabled bool,
+	strictPol *config.ResolvedWorkspacePolicy,
+	liveDenyDigest string,
 ) *reverifyPrepResult {
 	updatedReq := sess.Request
 	warnings := append([]string{}, trustWarnings...)
+
+	policyMismatchBy := map[string]bool{}
+	coldStartBy := map[string]bool{}
+	anyPolicyMismatch := false
+	if graphEnabled && liveDenyDigest != "" {
+		sessionDigestMismatch := strings.TrimSpace(sess.GraphContextDenyPolicyDigest) != "" &&
+			sess.GraphContextDenyPolicyDigest != liveDenyDigest
+		for _, alias := range sess.ReviewerOrder {
+			st := sess.Reviewers[alias]
+			revMismatch := sessionDigestMismatch
+			if !revMismatch && st != nil {
+				if strings.TrimSpace(st.EvaluatedDenyPolicyDigest) != "" && st.EvaluatedDenyPolicyDigest != liveDenyDigest {
+					revMismatch = true
+				} else if len(st.Transcript) > 0 && st.EvaluatedDenyPolicyDigest != liveDenyDigest {
+					revMismatch = true
+				}
+			}
+			if revMismatch {
+				policyMismatchBy[alias] = true
+				coldStartBy[alias] = true
+				anyPolicyMismatch = true
+			}
+		}
+		if anyPolicyMismatch {
+			warnings = appendUniqueWarnings(warnings, "workspace deny policy changed since prior graph-enabled round; forced cold_start, rebuilt deny-filtered graph context, and scrubbed carried-over finding provenance")
+		}
+	}
+
+	var (
+		graphContext      string
+		collabSnap        *persistence.CollabState
+		purgedDeniedPaths []string
+	)
+	if graphEnabled && strictPol != nil && (anyPolicyMismatch || req.ColdStart) {
+		ic := rc.effectiveIntelCoordinator()
+		if anyPolicyMismatch {
+			if prevRec, lerr := ic.knowledge.Load(strictPol.WorkspaceHash); lerr == nil && prevRec != nil && prevRec.Graph != nil {
+				purgedDeniedPaths = collectPurgedDeniedPaths(sb, prevRec.Graph)
+			}
+			if rc.collabStore != nil {
+				if cs, cerr := rc.collabStore.LoadArtifactFree(sess.AuditID); cerr == nil && cs != nil {
+					collabSnap = cs
+				}
+			}
+		}
+		g, gWarns, gErr := ic.loadOrSyncStaticGraphForAudit(prepCtx, strictPol, sb)
+		if gErr != nil {
+			return &reverifyPrepResult{prepErr: gErr}
+		}
+		warnings = appendUniqueWarnings(warnings, gWarns...)
+		graphContext = intel.BuildCompactGraphContext(sb, g, updatedReq.FocusPaths, defaultGraphContextMaxChars)
+	}
 
 	// Compare inline artifact against the last COMPLETED round's revision; only persist into sess.InlineRevs upon completion.
 	var inlineRev *types.InlineArtifactRev
@@ -582,7 +717,7 @@ func (rc *roundCoordinator) prepareReverifyRound(
 		hasValidProvenance := gate.IsSupportedPolicyVersion(st.EvaluatedPolicyVersion) && strings.TrimSpace(st.EvaluatedEvidenceDigest) != ""
 		hasPendingFailedCmds := len(recoverFailedVerifyCmds(sess, alias, st)) > 0
 		if forceAllForRevChange || scope == types.ScopeAll || st.LatestVerdict != types.VerdictPass ||
-			!hasValidProvenance ||
+			!hasValidProvenance || policyMismatchBy[alias] ||
 			strings.TrimSpace(st.LastError) != "" || hasPendingFailedCmds || len(st.PendingInspectPaths) > 0 ||
 			priorStatus == types.JobInterrupted || priorStatus == types.JobFailed {
 			toRun = append(toRun, alias)
@@ -606,7 +741,7 @@ func (rc *roundCoordinator) prepareReverifyRound(
 			}
 		}
 		for _, p := range allScopePaths {
-			mustInspect := req.ColdStart || len(req.ArtifactPaths) > 0 || sess.SubstantiveRound == 0 || unhashableArtifacts[p]
+			mustInspect := req.ColdStart || coldStartBy[alias] || len(req.ArtifactPaths) > 0 || sess.SubstantiveRound == 0 || unhashableArtifacts[p]
 			if !mustInspect {
 				if st == nil || st.EvaluatedArtifactHashes == nil || st.EvaluatedArtifactHashes[p] == "" || st.EvaluatedArtifactHashes[p] != artifactHashes[p] {
 					mustInspect = true
@@ -680,6 +815,9 @@ func (rc *roundCoordinator) prepareReverifyRound(
 	verifiedStage1KnownBy := map[string]bool{}
 	if !req.ColdStart && sess.SubstantiveRound > 0 {
 		for _, alias := range toRun {
+			if coldStartBy[alias] {
+				continue
+			}
 			verifiedStage1KnownBy[alias] = true
 			st := sess.Reviewers[alias]
 			if st == nil {
@@ -746,5 +884,10 @@ func (rc *roundCoordinator) prepareReverifyRound(
 		verifiedStage1KnownBy: verifiedStage1KnownBy,
 		priorFindingsBy:       priorFindingsBy,
 		pendingArchivedBy:     pendingArchivedBy,
+		policyMismatchBy:      policyMismatchBy,
+		coldStartBy:           coldStartBy,
+		graphContext:          graphContext,
+		collabSnapshot:        collabSnap,
+		purgedDeniedPaths:     purgedDeniedPaths,
 	}
 }

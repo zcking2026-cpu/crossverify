@@ -138,7 +138,7 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 		t.Fatalf("initialize error: %+v", initResp)
 	}
 
-	// 2. tools/list -> preserves original 5 core tools in exact prefix order + registers all 5 additive collaboration tools (10 total)
+	// 2. tools/list -> preserves original 5 core tools in exact prefix order + registers all 6 additive tools (11 total)
 	send(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	listResp := recv()
 	resMap := listResp["result"].(map[string]any)
@@ -155,6 +155,7 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 		"verify_discuss",
 		"verify_decide",
 		"verify_tasks",
+		"verify_project",
 	}
 	gotNames := make([]string, 0, len(tools))
 	byToolName := map[string]map[string]any{}
@@ -171,7 +172,7 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 		t.Fatalf("tools/list prefix = %v, want prefix %v", gotNames, wantPrefix)
 	}
 	if !slices.Equal(gotNames, wantAll) {
-		t.Fatalf("tools/list = %v, want exact 10-tool list %v", gotNames, wantAll)
+		t.Fatalf("tools/list = %v, want exact 11-tool list %v", gotNames, wantAll)
 	}
 	if len(gotNames) != len(byToolName) {
 		t.Fatalf("tools/list contains duplicate tool names: %v", gotNames)
@@ -187,6 +188,7 @@ func TestMCPInitializeToolsListAndProgressNotifications(t *testing.T) {
 		"verify_discuss":  {"action", "audit_id"},
 		"verify_decide":   {"action", "audit_id"},
 		"verify_tasks":    {"action", "audit_id"},
+		"verify_project":  {"action", "workspace_path"},
 	}
 	for name, wantReq := range wantRequired {
 		schema, _ := byToolName[name]["inputSchema"].(map[string]any)

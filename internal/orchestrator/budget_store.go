@@ -136,3 +136,87 @@ func newAuditCostLedgerWithTouched(
 	}
 	return engine.NewCostLedger(0, nil)
 }
+
+// knowledgeBudgetStore adapts session.KnowledgeStore to engine.BudgetStore so all
+// model-backed verify_project operations on a workspace share one durable atomic cost
+// ledger in knowledge/<workspaceHash>.json without mutating Graph or Generation (F-006).
+type knowledgeBudgetStore struct {
+	store         *session.KnowledgeStore
+	workspaceHash string
+	workspacePath string
+}
+
+func (s *knowledgeBudgetStore) Reserve(operationBudgetUSD float64, boundUnenforced bool, entry types.CostEntry) (types.CostEntry, types.CostLedgerSnapshot, error) {
+	if s == nil || s.store == nil || strings.TrimSpace(s.workspaceHash) == "" {
+		return types.CostEntry{}, types.CostLedgerSnapshot{}, errors.New("durable workspace budget store is not initialized")
+	}
+	persisted, snap, err := s.store.ReserveBudget(s.workspaceHash, s.workspacePath, operationBudgetUSD, boundUnenforced, entry)
+	if err != nil {
+		switch {
+		case errors.Is(err, session.ErrBudgetCeilingActivated):
+			return persisted, snap, fmt.Errorf("%w: %w", engine.ErrBudgetCeilingActivated, err)
+		case errors.Is(err, session.ErrBudgetExceeded):
+			return persisted, snap, fmt.Errorf("%w: %w", engine.ErrCostBudgetExceeded, err)
+		case errors.Is(err, session.ErrBudgetBoundViolated):
+			return persisted, snap, fmt.Errorf("%w: %w", engine.ErrProviderBillingBoundViolated, err)
+		default:
+			return persisted, snap, err
+		}
+	}
+	return persisted, snap, nil
+}
+
+func (s *knowledgeBudgetStore) Settle(reservationID string, actualUSD float64, usageComplete bool, checkBound bool) (types.CostLedgerSnapshot, bool, error) {
+	if s == nil || s.store == nil || strings.TrimSpace(s.workspaceHash) == "" {
+		return types.CostLedgerSnapshot{}, false, errors.New("durable workspace budget store is not initialized")
+	}
+	snap, boundViolated, err := s.store.SettleBudget(s.workspaceHash, reservationID, actualUSD, usageComplete, checkBound)
+	if err != nil {
+		return snap, boundViolated, err
+	}
+	if boundViolated {
+		reason := strings.TrimSpace(snap.BoundViolationReason)
+		if reason == "" {
+			reason = fmt.Sprintf("reservation %s actual cost %.6f USD exceeded reserved upper bound", reservationID, actualUSD)
+		}
+		return snap, true, fmt.Errorf("%w: %w: %s", engine.ErrProviderBillingBoundViolated, session.ErrBudgetBoundViolated, reason)
+	}
+	return snap, false, nil
+}
+
+func (s *knowledgeBudgetStore) MarkUncertain(reservationID string) (types.CostLedgerSnapshot, error) {
+	if s == nil || s.store == nil || strings.TrimSpace(s.workspaceHash) == "" {
+		return types.CostLedgerSnapshot{}, errors.New("durable workspace budget store is not initialized")
+	}
+	return s.store.MarkUncertainBudget(s.workspaceHash, reservationID)
+}
+
+func (s *knowledgeBudgetStore) Release(reservationID string) (types.CostLedgerSnapshot, error) {
+	if s == nil || s.store == nil || strings.TrimSpace(s.workspaceHash) == "" {
+		return types.CostLedgerSnapshot{}, errors.New("durable workspace budget store is not initialized")
+	}
+	return s.store.ReleaseBudget(s.workspaceHash, reservationID)
+}
+
+func (s *knowledgeBudgetStore) Snapshot() (types.CostLedgerSnapshot, error) {
+	if s == nil || s.store == nil || strings.TrimSpace(s.workspaceHash) == "" {
+		return types.CostLedgerSnapshot{}, errors.New("durable workspace budget store is not initialized")
+	}
+	return s.store.BudgetSnapshot(s.workspaceHash)
+}
+
+// newWorkspaceCostLedger constructs a CostLedger backed by KnowledgeStore for
+// workspace-scoped model-backed engineering intelligence operations (F-006).
+func newWorkspaceCostLedger(ks *session.KnowledgeStore, workspaceHash, workspacePath string, opBudgetUSD float64) *engine.CostLedger {
+	workspaceHash = strings.TrimSpace(workspaceHash)
+	op := sanitizePositiveBudget(opBudgetUSD)
+	if ks != nil && workspaceHash != "" {
+		bs := &knowledgeBudgetStore{
+			store:         ks,
+			workspaceHash: workspaceHash,
+			workspacePath: workspacePath,
+		}
+		return engine.NewCostLedgerWithStore(op, bs)
+	}
+	return engine.NewCostLedger(op, nil)
+}

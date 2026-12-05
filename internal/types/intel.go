@@ -1,0 +1,645 @@
+package types
+
+import "time"
+
+// TaskType classifies the engineering task so workflow orchestration can choose
+// appropriate understanding depth, discovery passes, impact checks, and roles.
+type TaskType string
+
+const (
+	TaskBugFix                  TaskType = "BUG_FIX"
+	TaskFeatureImplementation   TaskType = "FEATURE_IMPLEMENTATION"
+	TaskFeatureExtension        TaskType = "FEATURE_EXTENSION"
+	TaskRequirementAnalysis     TaskType = "REQUIREMENT_ANALYSIS"
+	TaskArchitectureReview      TaskType = "ARCHITECTURE_REVIEW"
+	TaskRefactoring             TaskType = "REFACTORING"
+	TaskPerformanceOptimization TaskType = "PERFORMANCE_OPTIMIZATION"
+	TaskCodeMaintenance         TaskType = "CODE_MAINTENANCE"
+	TaskTestImprovement         TaskType = "TEST_IMPROVEMENT"
+	TaskDocumentation           TaskType = "DOCUMENTATION"
+	TaskTechnicalResearch       TaskType = "TECHNICAL_RESEARCH"
+	TaskProductImprovement      TaskType = "PRODUCT_IMPROVEMENT"
+)
+
+// AllTaskTypes returns all 12 supported TaskType values in canonical order.
+func AllTaskTypes() []TaskType {
+	return []TaskType{
+		TaskBugFix,
+		TaskFeatureImplementation,
+		TaskFeatureExtension,
+		TaskRequirementAnalysis,
+		TaskArchitectureReview,
+		TaskRefactoring,
+		TaskPerformanceOptimization,
+		TaskCodeMaintenance,
+		TaskTestImprovement,
+		TaskDocumentation,
+		TaskTechnicalResearch,
+		TaskProductImprovement,
+	}
+}
+
+// IsValid reports whether t is a recognized TaskType.
+func (t TaskType) IsValid() bool {
+	switch t {
+	case TaskBugFix,
+		TaskFeatureImplementation,
+		TaskFeatureExtension,
+		TaskRequirementAnalysis,
+		TaskArchitectureReview,
+		TaskRefactoring,
+		TaskPerformanceOptimization,
+		TaskCodeMaintenance,
+		TaskTestImprovement,
+		TaskDocumentation,
+		TaskTechnicalResearch,
+		TaskProductImprovement:
+		return true
+	default:
+		return false
+	}
+}
+
+// WorkflowDepth selects the thoroughness budget for an engineering intelligence workflow.
+type WorkflowDepth string
+
+const (
+	WorkflowDepthFast     WorkflowDepth = "fast"
+	WorkflowDepthStandard WorkflowDepth = "standard"
+	WorkflowDepthDeep     WorkflowDepth = "deep"
+)
+
+// AllWorkflowDepths returns all supported WorkflowDepth values in canonical order.
+func AllWorkflowDepths() []WorkflowDepth {
+	return []WorkflowDepth{
+		WorkflowDepthFast,
+		WorkflowDepthStandard,
+		WorkflowDepthDeep,
+	}
+}
+
+// IsValid reports whether d is a recognized WorkflowDepth.
+func (d WorkflowDepth) IsValid() bool {
+	switch d {
+	case WorkflowDepthFast, WorkflowDepthStandard, WorkflowDepthDeep:
+		return true
+	default:
+		return false
+	}
+}
+
+// CurrentWorkflowPlanVersion is the schema version of EffectiveWorkflowPlan.
+const CurrentWorkflowPlanVersion = 1
+
+// EffectiveWorkflowPlan records the resolved, deterministic advisory execution plan
+// derived for a TaskType and WorkflowDepth.
+type EffectiveWorkflowPlan struct {
+	PlanVersion              int           `json:"plan_version"`
+	TaskType                 TaskType      `json:"task_type"`
+	Depth                    WorkflowDepth `json:"depth"`
+	AuditType                AuditType     `json:"audit_type"`
+	UnderstandingDepth       string        `json:"understanding_depth"` // focused | standard | deep
+	EnableDiscovery          bool          `json:"enable_discovery"`
+	EnableImpactAnalysis     bool          `json:"enable_impact_analysis"`
+	RecommendedRoles         []string      `json:"recommended_roles,omitempty"`
+	SuggestedMaxDebateRounds int           `json:"suggested_max_debate_rounds"`
+	UseKnowledgeGraph        bool          `json:"use_knowledge_graph"`
+	EffectiveAutonomyMode    string        `json:"effective_autonomy_mode,omitempty"`
+	Rationale                string        `json:"rationale,omitempty"`
+}
+
+// EpistemicTier communicates the evidential grounding of an engineering intelligence claim or result.
+type EpistemicTier string
+
+const (
+	EpistemicConfirmed         EpistemicTier = "CONFIRMED"
+	EpistemicStronglySupported EpistemicTier = "STRONGLY_SUPPORTED"
+	EpistemicInferred          EpistemicTier = "INFERRED"
+	EpistemicSpeculative       EpistemicTier = "SPECULATIVE"
+)
+
+// AllEpistemicTiers returns all 4 supported EpistemicTier values from strongest to weakest.
+func AllEpistemicTiers() []EpistemicTier {
+	return []EpistemicTier{
+		EpistemicConfirmed,
+		EpistemicStronglySupported,
+		EpistemicInferred,
+		EpistemicSpeculative,
+	}
+}
+
+// IsValid reports whether e is a recognized EpistemicTier.
+func (e EpistemicTier) IsValid() bool {
+	switch e {
+	case EpistemicConfirmed, EpistemicStronglySupported, EpistemicInferred, EpistemicSpeculative:
+		return true
+	default:
+		return false
+	}
+}
+
+// GraphNodeKind identifies the semantic category of a node in ProjectKnowledgeGraph.
+type GraphNodeKind string
+
+const (
+	NodeProject     GraphNodeKind = "project"
+	NodeModule      GraphNodeKind = "module"
+	NodeFile        GraphNodeKind = "file"
+	NodeFunction    GraphNodeKind = "function"
+	NodeAPI         GraphNodeKind = "api"
+	NodeDataModel   GraphNodeKind = "data_model"
+	NodeFeature     GraphNodeKind = "feature"
+	NodeRequirement GraphNodeKind = "requirement"
+	NodeFinding     GraphNodeKind = "finding"
+	NodeDecision    GraphNodeKind = "decision"
+	NodeTask        GraphNodeKind = "task"
+	NodeTest        GraphNodeKind = "test"
+	NodeDependency  GraphNodeKind = "dependency"
+	NodeCommit      GraphNodeKind = "commit"
+)
+
+// AllGraphNodeKinds returns all 14 supported GraphNodeKind values in canonical order.
+func AllGraphNodeKinds() []GraphNodeKind {
+	return []GraphNodeKind{
+		NodeProject,
+		NodeModule,
+		NodeFile,
+		NodeFunction,
+		NodeAPI,
+		NodeDataModel,
+		NodeFeature,
+		NodeRequirement,
+		NodeFinding,
+		NodeDecision,
+		NodeTask,
+		NodeTest,
+		NodeDependency,
+		NodeCommit,
+	}
+}
+
+// IsValid reports whether k is a recognized GraphNodeKind.
+func (k GraphNodeKind) IsValid() bool {
+	switch k {
+	case NodeProject,
+		NodeModule,
+		NodeFile,
+		NodeFunction,
+		NodeAPI,
+		NodeDataModel,
+		NodeFeature,
+		NodeRequirement,
+		NodeFinding,
+		NodeDecision,
+		NodeTask,
+		NodeTest,
+		NodeDependency,
+		NodeCommit:
+		return true
+	default:
+		return false
+	}
+}
+
+// GraphEdgeKind identifies the semantic relationship between two nodes in ProjectKnowledgeGraph.
+type GraphEdgeKind string
+
+const (
+	EdgeDefines      GraphEdgeKind = "defines"
+	EdgeImports      GraphEdgeKind = "imports"
+	EdgeCalls        GraphEdgeKind = "calls"
+	EdgeExposes      GraphEdgeKind = "exposes"
+	EdgeTests        GraphEdgeKind = "tests"
+	EdgeImplements   GraphEdgeKind = "implements"
+	EdgeDependsOn    GraphEdgeKind = "depends_on"
+	EdgeAffects      GraphEdgeKind = "affects"
+	EdgeDerivedFrom  GraphEdgeKind = "derived_from"
+	EdgeDocumentedBy GraphEdgeKind = "documented_by"
+	EdgeDecidedFor   GraphEdgeKind = "decided_for"
+	EdgeRelatesTo    GraphEdgeKind = "relates_to"
+	EdgeTombstoned   GraphEdgeKind = "tombstoned"
+)
+
+// AllGraphEdgeKinds returns all 13 supported GraphEdgeKind values in canonical order.
+func AllGraphEdgeKinds() []GraphEdgeKind {
+	return []GraphEdgeKind{
+		EdgeDefines,
+		EdgeImports,
+		EdgeCalls,
+		EdgeExposes,
+		EdgeTests,
+		EdgeImplements,
+		EdgeDependsOn,
+		EdgeAffects,
+		EdgeDerivedFrom,
+		EdgeDocumentedBy,
+		EdgeDecidedFor,
+		EdgeRelatesTo,
+		EdgeTombstoned,
+	}
+}
+
+// IsValid reports whether k is a recognized GraphEdgeKind.
+func (k GraphEdgeKind) IsValid() bool {
+	switch k {
+	case EdgeDefines,
+		EdgeImports,
+		EdgeCalls,
+		EdgeExposes,
+		EdgeTests,
+		EdgeImplements,
+		EdgeDependsOn,
+		EdgeAffects,
+		EdgeDerivedFrom,
+		EdgeDocumentedBy,
+		EdgeDecidedFor,
+		EdgeRelatesTo,
+		EdgeTombstoned:
+		return true
+	default:
+		return false
+	}
+}
+
+// KnowledgeFileState tracks per-file extraction metadata and staleness inside ProjectKnowledgeGraph.
+type KnowledgeFileState struct {
+	Path                  string    `json:"path"`
+	Language              string    `json:"language,omitempty"`
+	ExtractorKind         string    `json:"extractor_kind"` // go_ast | regex_heuristic | manifest | markdown | metadata_only
+	Size                  int64     `json:"size"`
+	ModTimeUnixNano       int64     `json:"mod_time_unix_nano"`
+	ContentSHA256         string    `json:"content_sha256,omitempty"`
+	ContentDigestVerified bool      `json:"content_digest_verified"`
+	HintReused            bool      `json:"hint_reused,omitempty"`
+	Stale                 bool      `json:"stale,omitempty"`
+	IndexedAt             time.Time `json:"indexed_at"`
+}
+
+// KnowledgeNode represents a single indexed entity in ProjectKnowledgeGraph.
+type KnowledgeNode struct {
+	ID          string            `json:"id"`
+	Kind        GraphNodeKind     `json:"kind"`
+	Name        string            `json:"name"`
+	Module      string            `json:"module,omitempty"`
+	Path        string            `json:"path,omitempty"`
+	Line        int               `json:"line,omitempty"`
+	Signature   string            `json:"signature,omitempty"`
+	Exported    bool              `json:"exported,omitempty"`
+	Summary     string            `json:"summary,omitempty"`
+	SourcePaths []string          `json:"source_paths,omitempty"`
+	Stale       bool              `json:"stale,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// KnowledgeEdge represents a directed relationship between two KnowledgeNodes.
+type KnowledgeEdge struct {
+	ID          string            `json:"id"`
+	Kind        GraphEdgeKind     `json:"kind"`
+	FromID      string            `json:"from_id"`
+	ToID        string            `json:"to_id"`
+	SourcePaths []string          `json:"source_paths,omitempty"`
+	Confidence  float64           `json:"confidence,omitempty"`
+	Tombstoned  bool              `json:"tombstoned,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// ProjectKnowledgeGraph stores the workspace-scoped, deny-policy-filtered structural graph.
+type ProjectKnowledgeGraph struct {
+	WorkspaceHash            string                        `json:"workspace_hash"`
+	WorkspacePath            string                        `json:"workspace_path,omitempty"`
+	Generation               int64                         `json:"generation"`
+	DenyPolicyDigest         string                        `json:"deny_policy_digest,omitempty"`
+	Complete                 bool                          `json:"complete"`
+	HintOnly                 bool                          `json:"hint_only,omitempty"`
+	AuthoritativeEnumeration bool                          `json:"authoritative_enumeration"`
+	SourceSnapshotDigest     string                        `json:"source_snapshot_digest,omitempty"`
+	Files                    map[string]KnowledgeFileState `json:"files,omitempty"`
+	Nodes                    map[string]KnowledgeNode      `json:"nodes,omitempty"`
+	Edges                    []KnowledgeEdge               `json:"edges,omitempty"`
+	PurgedDeniedCount        int                           `json:"purged_denied_count,omitempty"`
+	Warnings                 []string                      `json:"warnings,omitempty"`
+	SyncedAt                 time.Time                     `json:"synced_at"`
+}
+
+// KnowledgeGraphSummary provides compact counts and freshness metadata for a ProjectKnowledgeGraph.
+type KnowledgeGraphSummary struct {
+	WorkspaceHash            string    `json:"workspace_hash"`
+	Generation               int64     `json:"generation"`
+	DenyPolicyDigest         string    `json:"deny_policy_digest,omitempty"`
+	Complete                 bool      `json:"complete"`
+	HintOnly                 bool      `json:"hint_only,omitempty"`
+	AuthoritativeEnumeration bool      `json:"authoritative_enumeration"`
+	FileCount                int       `json:"file_count"`
+	NodeCount                int       `json:"node_count"`
+	EdgeCount                int       `json:"edge_count"`
+	StaleNodeCount           int       `json:"stale_node_count"`
+	PurgedDeniedCount        int       `json:"purged_denied_count,omitempty"`
+	SyncedAt                 time.Time `json:"synced_at"`
+}
+
+// CrossSessionRef links a workspace scope to a historical decision, finding, or improvement task
+// recorded in an earlier audit session without exposing denied paths.
+type CrossSessionRef struct {
+	Kind            string    `json:"kind"` // decision | finding | task
+	SourceAuditID   string    `json:"source_audit_id"`
+	CanonicalID     string    `json:"canonical_id"`
+	RecordDigest    string    `json:"record_digest,omitempty"`
+	DigestKind      string    `json:"digest_kind,omitempty"` // stored_record_digest | projection_reference_digest
+	StatusOrOutcome string    `json:"status_or_outcome,omitempty"`
+	Severity        string    `json:"severity,omitempty"`
+	SafePaths       []string  `json:"safe_paths,omitempty"`
+	RecordedAt      time.Time `json:"recorded_at"`
+}
+
+// GraphQueryKind identifies one of the 7 structured queries supported by ProjectKnowledgeGraph.
+type GraphQueryKind string
+
+const (
+	QueryModulesForFeature         GraphQueryKind = "modules_for_feature"
+	QueryFeaturesDependingOnModule GraphQueryKind = "features_depending_on_module"
+	QueryBlastRadius               GraphQueryKind = "blast_radius"
+	QueryDecisionsForScope         GraphQueryKind = "decisions_for_scope"
+	QueryPriorFindingsForScope     GraphQueryKind = "prior_findings_for_scope"
+	QueryTestsCoveringScope        GraphQueryKind = "tests_covering_scope"
+	QueryOpenTasksForScope         GraphQueryKind = "open_tasks_for_scope"
+)
+
+// AllGraphQueryKinds returns all 7 supported GraphQueryKind values in canonical order.
+func AllGraphQueryKinds() []GraphQueryKind {
+	return []GraphQueryKind{
+		QueryModulesForFeature,
+		QueryFeaturesDependingOnModule,
+		QueryBlastRadius,
+		QueryDecisionsForScope,
+		QueryPriorFindingsForScope,
+		QueryTestsCoveringScope,
+		QueryOpenTasksForScope,
+	}
+}
+
+// IsValid reports whether k is a recognized GraphQueryKind.
+func (k GraphQueryKind) IsValid() bool {
+	switch k {
+	case QueryModulesForFeature,
+		QueryFeaturesDependingOnModule,
+		QueryBlastRadius,
+		QueryDecisionsForScope,
+		QueryPriorFindingsForScope,
+		QueryTestsCoveringScope,
+		QueryOpenTasksForScope:
+		return true
+	default:
+		return false
+	}
+}
+
+// GraphQueryResult returns matched nodes, edges, cross-session references, and freshness diagnostics.
+type GraphQueryResult struct {
+	Kind             GraphQueryKind    `json:"kind"`
+	Target           string            `json:"target,omitempty"`
+	TargetPaths      []string          `json:"target_paths,omitempty"`
+	Nodes            []KnowledgeNode   `json:"nodes,omitempty"`
+	Edges            []KnowledgeEdge   `json:"edges,omitempty"`
+	CrossSessionRefs []CrossSessionRef `json:"cross_session_refs,omitempty"`
+	ClosureVerified  bool              `json:"closure_verified"`
+	InventoryDrifted bool              `json:"inventory_drifted"`
+	StalePaths       []string          `json:"stale_paths,omitempty"`
+	EpistemicTier    EpistemicTier     `json:"epistemic_tier"`
+	Warnings         []string          `json:"warnings,omitempty"`
+}
+
+// UnderstandingClaim records a single grounded, inferred, or assumed statement about the project.
+type UnderstandingClaim struct {
+	ID            string        `json:"id"`
+	Statement     string        `json:"statement"`
+	EpistemicTier EpistemicTier `json:"epistemic_tier"`
+	SourceKind    string        `json:"source_kind"` // ast_code | test_code | manifest | documentation | heuristic | model
+	EvidenceRefs  []string      `json:"evidence_refs,omitempty"`
+	Stale         bool          `json:"stale,omitempty"`
+}
+
+// ModuleSummary summarizes structural and testing inventory for one module/package.
+type ModuleSummary struct {
+	Module          string   `json:"module"`
+	Language        string   `json:"language,omitempty"`
+	FileCount       int      `json:"file_count"`
+	TestFileCount   int      `json:"test_file_count"`
+	ExportedSymbols int      `json:"exported_symbols"`
+	Imports         []string `json:"imports,omitempty"`
+	SourcePaths     []string `json:"source_paths,omitempty"`
+	Stale           bool     `json:"stale,omitempty"`
+}
+
+// TestingProfile summarizes observed test coverage structure across modules.
+type TestingProfile struct {
+	TotalTestFiles     int           `json:"total_test_files"`
+	TotalTestFunctions int           `json:"total_test_functions"`
+	TestedModules      []string      `json:"tested_modules,omitempty"`
+	UntestedModules    []string      `json:"untested_modules,omitempty"`
+	EpistemicTier      EpistemicTier `json:"epistemic_tier"`
+}
+
+// ProjectUnderstanding is a structured, epistemically stratified synthesis of a workspace.
+type ProjectUnderstanding struct {
+	WorkspaceHash          string               `json:"workspace_hash"`
+	PurposeSummary         string               `json:"purpose_summary,omitempty"`
+	ConfirmedFacts         []UnderstandingClaim `json:"confirmed_facts,omitempty"`
+	DocumentedRequirements []UnderstandingClaim `json:"documented_requirements,omitempty"`
+	InferredRequirements   []UnderstandingClaim `json:"inferred_requirements,omitempty"`
+	UnverifiedAssumptions  []UnderstandingClaim `json:"unverified_assumptions,omitempty"`
+	KnownGaps              []UnderstandingClaim `json:"known_gaps,omitempty"`
+	Modules                []ModuleSummary      `json:"modules,omitempty"`
+	Entrypoints            []string             `json:"entrypoints,omitempty"`
+	APIs                   []KnowledgeNode      `json:"apis,omitempty"`
+	DataModels             []KnowledgeNode      `json:"data_models,omitempty"`
+	TestingProfile         TestingProfile       `json:"testing_profile"`
+	HistoricalDecisions    []CrossSessionRef    `json:"historical_decisions,omitempty"`
+	ClosureVerified        bool                 `json:"closure_verified"`
+	InventoryDrifted       bool                 `json:"inventory_drifted"`
+	StalePaths             []string             `json:"stale_paths,omitempty"`
+	Warnings               []string             `json:"warnings,omitempty"`
+	GeneratedAt            time.Time            `json:"generated_at"`
+}
+
+// DiscoveryPerspective classifies the engineering or product lens of a DiscoveryOpportunity.
+type DiscoveryPerspective string
+
+const (
+	PerspectiveFunctionalCompleteness DiscoveryPerspective = "functional_completeness"
+	PerspectiveUserExperience         DiscoveryPerspective = "user_experience"
+	PerspectiveProductOpportunities   DiscoveryPerspective = "product_opportunities"
+	PerspectiveArchitecture           DiscoveryPerspective = "architecture"
+	PerspectiveCodeQuality            DiscoveryPerspective = "code_quality"
+	PerspectiveReliability            DiscoveryPerspective = "reliability"
+	PerspectivePerformance            DiscoveryPerspective = "performance"
+	PerspectiveExtensibility          DiscoveryPerspective = "extensibility"
+	PerspectiveMaintainability        DiscoveryPerspective = "maintainability"
+	PerspectiveCompatibility          DiscoveryPerspective = "compatibility"
+)
+
+// AllDiscoveryPerspectives returns all 10 supported DiscoveryPerspective values in canonical order.
+func AllDiscoveryPerspectives() []DiscoveryPerspective {
+	return []DiscoveryPerspective{
+		PerspectiveFunctionalCompleteness,
+		PerspectiveUserExperience,
+		PerspectiveProductOpportunities,
+		PerspectiveArchitecture,
+		PerspectiveCodeQuality,
+		PerspectiveReliability,
+		PerspectivePerformance,
+		PerspectiveExtensibility,
+		PerspectiveMaintainability,
+		PerspectiveCompatibility,
+	}
+}
+
+// IsValid reports whether p is a recognized DiscoveryPerspective.
+func (p DiscoveryPerspective) IsValid() bool {
+	switch p {
+	case PerspectiveFunctionalCompleteness,
+		PerspectiveUserExperience,
+		PerspectiveProductOpportunities,
+		PerspectiveArchitecture,
+		PerspectiveCodeQuality,
+		PerspectiveReliability,
+		PerspectivePerformance,
+		PerspectiveExtensibility,
+		PerspectiveMaintainability,
+		PerspectiveCompatibility:
+		return true
+	default:
+		return false
+	}
+}
+
+// EvolutionRiskCategory classifies long-term architectural and evolutionary risks.
+type EvolutionRiskCategory string
+
+const (
+	RiskScalability              EvolutionRiskCategory = "scalability"
+	RiskExtensibility            EvolutionRiskCategory = "extensibility"
+	RiskDependencyGrowth         EvolutionRiskCategory = "dependency_growth"
+	RiskAPIEvolution             EvolutionRiskCategory = "api_evolution"
+	RiskDataMigration            EvolutionRiskCategory = "data_migration"
+	RiskPerformanceBottlenecks   EvolutionRiskCategory = "performance_bottlenecks"
+	RiskConcurrency              EvolutionRiskCategory = "concurrency"
+	RiskMaintainability          EvolutionRiskCategory = "maintainability"
+	RiskCompatibility            EvolutionRiskCategory = "compatibility"
+	RiskFailureRecovery          EvolutionRiskCategory = "failure_recovery"
+	RiskArchitecturalConstraints EvolutionRiskCategory = "architectural_constraints"
+)
+
+// AllEvolutionRiskCategories returns all 11 supported EvolutionRiskCategory values in canonical order.
+func AllEvolutionRiskCategories() []EvolutionRiskCategory {
+	return []EvolutionRiskCategory{
+		RiskScalability,
+		RiskExtensibility,
+		RiskDependencyGrowth,
+		RiskAPIEvolution,
+		RiskDataMigration,
+		RiskPerformanceBottlenecks,
+		RiskConcurrency,
+		RiskMaintainability,
+		RiskCompatibility,
+		RiskFailureRecovery,
+		RiskArchitecturalConstraints,
+	}
+}
+
+// IsValid reports whether c is a recognized EvolutionRiskCategory.
+func (c EvolutionRiskCategory) IsValid() bool {
+	switch c {
+	case RiskScalability,
+		RiskExtensibility,
+		RiskDependencyGrowth,
+		RiskAPIEvolution,
+		RiskDataMigration,
+		RiskPerformanceBottlenecks,
+		RiskConcurrency,
+		RiskMaintainability,
+		RiskCompatibility,
+		RiskFailureRecovery,
+		RiskArchitecturalConstraints:
+		return true
+	default:
+		return false
+	}
+}
+
+// DiscoveryOpportunity describes a prioritized missing capability, quality gap, or evolution risk.
+type DiscoveryOpportunity struct {
+	ID                      string                `json:"id"`
+	Title                   string                `json:"title"`
+	Perspective             DiscoveryPerspective  `json:"perspective"`
+	EvolutionCategory       EvolutionRiskCategory `json:"evolution_category,omitempty"`
+	EpistemicTier           EpistemicTier         `json:"epistemic_tier"`
+	WhatIsMissing           string                `json:"what_is_missing"`
+	WhyItMatters            string                `json:"why_it_matters"`
+	AffectedWorkflow        string                `json:"affected_workflow,omitempty"`
+	EvidenceRefs            []string              `json:"evidence_refs,omitempty"`
+	ConsequenceIfUnresolved string                `json:"consequence_if_unresolved,omitempty"`
+	RecommendedSolution     string                `json:"recommended_solution,omitempty"`
+	EstimatedCost           string                `json:"estimated_cost,omitempty"`
+	ExpectedBenefit         string                `json:"expected_benefit,omitempty"`
+	Assumptions             []string              `json:"assumptions,omitempty"`
+	UserValue               int                   `json:"user_value"`
+	EngineeringImpact       int                   `json:"engineering_impact"`
+	ImplementationCost      int                   `json:"implementation_cost"`
+	TechnicalRisk           int                   `json:"technical_risk"`
+	Confidence              float64               `json:"confidence"`
+	PriorityScore           float64               `json:"priority_score"`
+}
+
+// ImpactDimensionDetail captures blast-radius impact along one of the 9 impact dimensions.
+type ImpactDimensionDetail struct {
+	Dimension     string        `json:"dimension"`
+	Severity      string        `json:"severity"` // low | medium | high
+	EpistemicTier EpistemicTier `json:"epistemic_tier"`
+	Summary       string        `json:"summary"`
+	AffectedItems []string      `json:"affected_items,omitempty"`
+	EvidenceRefs  []string      `json:"evidence_refs,omitempty"`
+	Stale         bool          `json:"stale,omitempty"`
+}
+
+// RequirementConflict flags a potential tension between a proposed change and existing requirements or decisions.
+type RequirementConflict struct {
+	ID            string        `json:"id"`
+	Summary       string        `json:"summary"`
+	SourceKind    string        `json:"source_kind"`
+	ReferenceID   string        `json:"reference_id,omitempty"`
+	EvidenceRefs  []string      `json:"evidence_refs,omitempty"`
+	EpistemicTier EpistemicTier `json:"epistemic_tier"`
+}
+
+// SimplificationOpportunity highlights redundant or overly complex paths that a change could streamline.
+type SimplificationOpportunity struct {
+	ID              string        `json:"id"`
+	Summary         string        `json:"summary"`
+	AffectedPaths   []string      `json:"affected_paths,omitempty"`
+	ExpectedBenefit string        `json:"expected_benefit,omitempty"`
+	EpistemicTier   EpistemicTier `json:"epistemic_tier"`
+}
+
+// SystemImpactReport synthesizes multi-dimensional change impact, conflicts, and cross-session history.
+type SystemImpactReport struct {
+	WorkspaceHash               string                      `json:"workspace_hash"`
+	TargetPaths                 []string                    `json:"target_paths,omitempty"`
+	ProposedChange              string                      `json:"proposed_change,omitempty"`
+	RelatedModules              ImpactDimensionDetail       `json:"related_modules"`
+	PublicInterfaces            ImpactDimensionDetail       `json:"public_interfaces"`
+	ExistingBehavior            ImpactDimensionDetail       `json:"existing_behavior"`
+	DataStructures              ImpactDimensionDetail       `json:"data_structures"`
+	Dependencies                ImpactDimensionDetail       `json:"dependencies"`
+	AffectedTests               ImpactDimensionDetail       `json:"affected_tests"`
+	Performance                 ImpactDimensionDetail       `json:"performance"`
+	UserExperience              ImpactDimensionDetail       `json:"user_experience"`
+	BackwardCompatibility       ImpactDimensionDetail       `json:"backward_compatibility"`
+	RequirementConflicts        []RequirementConflict       `json:"requirement_conflicts,omitempty"`
+	SimplificationOpportunities []SimplificationOpportunity `json:"simplification_opportunities,omitempty"`
+	CrossSessionRefs            []CrossSessionRef           `json:"cross_session_refs,omitempty"`
+	ClosureVerified             bool                        `json:"closure_verified"`
+	InventoryDrifted            bool                        `json:"inventory_drifted"`
+	StalePaths                  []string                    `json:"stale_paths,omitempty"`
+	Warnings                    []string                    `json:"warnings,omitempty"`
+	GeneratedAt                 time.Time                   `json:"generated_at"`
+}

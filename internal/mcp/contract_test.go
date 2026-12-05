@@ -724,6 +724,7 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		"verify_discuss",
 		"verify_decide",
 		"verify_tasks",
+		"verify_project",
 	}
 	if len(rawTools) != len(wantOrder) {
 		t.Fatalf("expected exact count %d tools, got %d", len(wantOrder), len(rawTools))
@@ -765,6 +766,7 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		{name: "verify_discuss", wantNamedType: "transport.DiscussRequest", reflectType: reflect.TypeOf(transport.DiscussRequest{}), wantRequired: []string{"action", "audit_id"}},
 		{name: "verify_decide", wantNamedType: "transport.DecideRequest", reflectType: reflect.TypeOf(transport.DecideRequest{}), wantRequired: []string{"action", "audit_id"}},
 		{name: "verify_tasks", wantNamedType: "transport.TasksRequest", reflectType: reflect.TypeOf(transport.TasksRequest{}), wantRequired: []string{"action", "audit_id"}},
+		{name: "verify_project", wantNamedType: "transport.ProjectRequest", reflectType: reflect.TypeOf(transport.ProjectRequest{}), wantRequired: []string{"action", "workspace_path"}},
 	}
 	if len(decoderBindings) != len(specs) {
 		t.Fatalf("server.go (*Server).handleToolCall decoder count = %d, want %d", len(decoderBindings), len(specs))
@@ -977,6 +979,57 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		arrProp := assertPropType(t, tasksProps, field, "array", "verify_tasks.properties")
 		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
 			t.Fatalf("verify_tasks.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
+		}
+	}
+
+	// Phase 2 workflow properties on verify_start.
+	wantTaskTypes := make([]string, 0, len(types.AllTaskTypes()))
+	for _, tt := range types.AllTaskTypes() {
+		wantTaskTypes = append(wantTaskTypes, string(tt))
+	}
+	wantDepths := make([]string, 0, len(types.AllWorkflowDepths()))
+	for _, d := range types.AllWorkflowDepths() {
+		wantDepths = append(wantDepths, string(d))
+	}
+	assertEnum("verify_start", "task_type", wantTaskTypes)
+	assertEnum("verify_start", "workflow_depth", wantDepths)
+	assertEnum("verify_start", "autonomy_mode", []string{"advisory", "collaborative", "autonomous"})
+	for _, field := range []string{"task_type", "workflow_depth", "autonomy_mode"} {
+		assertPropType(t, propsByTool["verify_start"], field, "string", "verify_start.properties")
+	}
+	for _, field := range []string{"include_discovery", "include_impact_analysis", "use_knowledge_graph"} {
+		assertPropType(t, propsByTool["verify_start"], field, "boolean", "verify_start.properties")
+	}
+
+	// Phase 2 additive verify_project enums, types, and bounds parity.
+	projectProps := propsByTool["verify_project"]
+	assertEnum("verify_project", "action", []string{"sync", "invalidate", "query", "understand", "discover", "impact"})
+	wantQueryKinds := make([]string, 0, len(types.AllGraphQueryKinds()))
+	for _, qk := range types.AllGraphQueryKinds() {
+		wantQueryKinds = append(wantQueryKinds, string(qk))
+	}
+	assertEnum("verify_project", "query_kind", wantQueryKinds)
+	assertEnum("verify_project", "detail", []string{"compact", "full"})
+	for _, field := range []string{"action", "workspace_path", "query_kind", "target", "proposed_change", "detail"} {
+		assertPropType(t, projectProps, field, "string", "verify_project.properties")
+	}
+	for _, field := range []string{"verify_content", "force_full", "include_evolution_risks", "auto_sync", "use_model"} {
+		assertPropType(t, projectProps, field, "boolean", "verify_project.properties")
+	}
+	for _, field := range []string{"max_files", "max_opportunities", "max_depth"} {
+		intProp := assertPropType(t, projectProps, field, "integer", "verify_project.properties")
+		if minVal, ok := intProp["minimum"].(float64); !ok || minVal != 0 {
+			t.Fatalf("verify_project.%s.minimum = %v, want 0", field, intProp["minimum"])
+		}
+	}
+	projCostProp := assertPropType(t, projectProps, "cost_budget_usd", "number", "verify_project.properties")
+	if minVal, ok := projCostProp["minimum"].(float64); !ok || minVal != 0 {
+		t.Fatalf("verify_project.cost_budget_usd.minimum = %v, want 0", projCostProp["minimum"])
+	}
+	for _, field := range []string{"paths", "target_paths", "focus_paths", "perspectives", "models"} {
+		arrProp := assertPropType(t, projectProps, field, "array", "verify_project.properties")
+		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
+			t.Fatalf("verify_project.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
 		}
 	}
 }

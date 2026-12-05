@@ -13,6 +13,7 @@ import (
 
 	"crossverify/internal/collab"
 	"crossverify/internal/config"
+	"crossverify/internal/intel"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/roles"
@@ -28,11 +29,37 @@ type roundCoordinator struct {
 	idemp          *session.IdempotencyStore
 	collabStore    *session.CollabStore
 	baselineStore  *session.BaselineStore
+	intel          *intelCoordinator
 	prompts        *prompts.Builder
 	locks          *session.KeyedMutex
 	jobs           *jobManager
 	dispatcher     *roundDispatcher
 	onReverifyPrep func(auditID string)
+}
+
+func (rc *roundCoordinator) setIntelCoordinator(ic *intelCoordinator) {
+	if rc != nil {
+		rc.intel = ic
+	}
+}
+
+func (rc *roundCoordinator) effectiveIntelCoordinator() *intelCoordinator {
+	if rc != nil && rc.intel != nil {
+		return rc.intel
+	}
+	sessionsDir := session.DefaultSessionsDir()
+	if rc != nil && rc.store != nil {
+		sessionsDir = filepath.Dir(rc.store.SessionPath("probe"))
+	}
+	var cfg *config.Config
+	var store *session.Store
+	var collabStore *session.CollabStore
+	if rc != nil {
+		cfg = rc.cfg
+		store = rc.store
+		collabStore = rc.collabStore
+	}
+	return newIntelCoordinator(cfg, store, collabStore, nil, nil, sessionsDir)
 }
 
 func newRoundCoordinator(
@@ -112,28 +139,120 @@ func adoptBaselineIntoCollab(collabStore *session.CollabStore, auditID string, a
 }
 
 type roundLaunchOptions struct {
-	maxTurns              int
-	reqEffort             string
-	isSubstRev            bool
-	triageOnly            bool
-	operationBudgetUSD    float64
-	trustedCmds           map[string]types.VerifyCommand
-	sysPromptsBy          map[string]string
-	requiredPathsBy       map[string][]string
-	unchangedPriorBy      map[string][]string
-	unchangedKnownBy      map[string]bool
-	verifiedStage1By      map[string][]types.VerifiedStage1Citation
-	verifiedStage1KnownBy map[string]bool
-	codeRevChangedBy      map[string]bool
-	artifactHashes        map[string]string
-	gitCtx                *types.TrustedGitContext
-	submittedOpts         []string
-	candidateHash         string
-	codeRevHash           string
-	priorFindingsBy       map[string][]types.Finding
-	pendingArchivedBy     map[string][]types.Finding
-	attemptID             string
-	attemptStart          time.Time
+	maxTurns                 int
+	reqEffort                string
+	isSubstRev               bool
+	triageOnly               bool
+	operationBudgetUSD       float64
+	trustedCmds              map[string]types.VerifyCommand
+	sysPromptsBy             map[string]string
+	requiredPathsBy          map[string][]string
+	unchangedPriorBy         map[string][]string
+	unchangedKnownBy         map[string]bool
+	verifiedStage1By         map[string][]types.VerifiedStage1Citation
+	verifiedStage1KnownBy    map[string]bool
+	codeRevChangedBy         map[string]bool
+	artifactHashes           map[string]string
+	gitCtx                   *types.TrustedGitContext
+	submittedOpts            []string
+	candidateHash            string
+	codeRevHash              string
+	priorFindingsBy          map[string][]types.Finding
+	pendingArchivedBy        map[string][]types.Finding
+	expectedDenyPolicyDigest string
+	egressPolicyOverride     *config.EgressPolicy
+	coldStartBy              map[string]bool
+	attemptID                string
+	attemptStart             time.Time
+}
+
+func buildStrictWorkspaceSandbox(ws string, auditType types.AuditType, cfg *config.Config) (*sandbox.Sandbox, *config.ResolvedWorkspacePolicy, map[string]types.VerifyCommand, []string, error) {
+	pol, err := config.ResolveWorkspacePolicyStrict(cfg, ws)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	var trustedCmds map[string]types.VerifyCommand
+	var trustWarnings []string
+	if auditType != types.AuditOptionSelection {
+		trustedCmds = pol.TrustedVerifyCommands
+		_, trustWarnings = config.ResolveTrustedCommands(cfg, filepath.FromSlash(pol.CanonicalWorkspace))
+	}
+	sb, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), trustedCmds, pol.DenyGlobs)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return sb, pol, trustedCmds, trustWarnings, nil
+}
+
+func selectAuditRoles(
+	auditType types.AuditType,
+	changedPaths []string,
+	objective string,
+	explicitRoles []string,
+	reviewerCount int,
+	wfPlan types.EffectiveWorkflowPlan,
+	applyHints bool,
+) ([]types.ReviewerRoleSpec, error) {
+	baseSelected, err := roles.SelectRoles(roles.SelectionInput{
+		AuditType:     auditType,
+		ChangedPaths:  changedPaths,
+		Objective:     objective,
+		ExplicitRoles: explicitRoles,
+		ReviewerCount: reviewerCount,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(explicitRoles) > 0 || !applyHints || len(wfPlan.RecommendedRoles) == 0 {
+		return baseSelected, nil
+	}
+	hintSpecs, herr := roles.ValidateRoleIDs(wfPlan.RecommendedRoles)
+	if herr != nil || len(hintSpecs) == 0 {
+		return baseSelected, nil
+	}
+	targetCount := reviewerCount
+	if targetCount < 1 {
+		targetCount = 1
+	}
+	merged := make([]types.ReviewerRoleSpec, 0, targetCount)
+	seen := make(map[types.ReviewerRoleID]bool, targetCount)
+	for _, spec := range hintSpecs {
+		if len(merged) >= targetCount {
+			break
+		}
+		if seen[spec.ID] {
+			continue
+		}
+		seen[spec.ID] = true
+		merged = append(merged, spec)
+	}
+	for _, spec := range baseSelected {
+		if len(merged) >= targetCount {
+			break
+		}
+		if seen[spec.ID] {
+			continue
+		}
+		seen[spec.ID] = true
+		merged = append(merged, spec)
+	}
+	return merged, nil
+}
+
+func buildAdvisoryWorkflowGuidance(wfPlan types.EffectiveWorkflowPlan, hasExplicitWorkflowInput bool) string {
+	if !hasExplicitWorkflowInput || (!wfPlan.EnableDiscovery && !wfPlan.EnableImpactAnalysis) {
+		return ""
+	}
+	var bullets []string
+	if wfPlan.EnableDiscovery {
+		bullets = append(bullets, "- **Proactive Discovery (Advisory)**: Surface concrete missing capabilities, edge cases, or workflow opportunities as non-blocking LOW/MEDIUM observations or summary notes.")
+	}
+	if wfPlan.EnableImpactAnalysis {
+		bullets = append(bullets, "- **System Impact Analysis (Advisory)**: Evaluate cross-module consumers, public interface contracts, test coverage gaps, and backward-compatibility risks touched by this change.")
+	}
+	return "### Advisory Workflow Guidance\n" +
+		"Existing `audit_type` Gate v2.0 verification rules remain 100% authoritative; optional discovery or impact notes must never block `PASS` on their own.\n" +
+		strings.Join(bullets, "\n")
 }
 
 func buildWorkspaceSandbox(ws string, auditType types.AuditType, cfg *config.Config) (*sandbox.Sandbox, map[string]types.VerifyCommand, []string, error) {
@@ -206,6 +325,42 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		}
 	}
 
+	req.TaskType = types.TaskType(strings.ToUpper(strings.TrimSpace(string(req.TaskType))))
+	if err := intel.ValidateTaskType(req.TaskType); err != nil {
+		return "", nil, err
+	}
+	req.WorkflowDepth = types.WorkflowDepth(strings.ToLower(strings.TrimSpace(string(req.WorkflowDepth))))
+	if err := intel.ValidateWorkflowDepth(req.WorkflowDepth); err != nil {
+		return "", nil, err
+	}
+	req.AutonomyMode = strings.ToLower(strings.TrimSpace(req.AutonomyMode))
+	if _, err := intel.TightenAutonomyMode(rc.cfg.Autonomy.Mode, req.AutonomyMode); err != nil {
+		return "", nil, err
+	}
+	wfPlan, err := intel.PlanWorkflow(intel.WorkflowPlanInput{
+		AuditType:             req.AuditType,
+		Objective:             req.Objective,
+		FocusPaths:            req.FocusPaths,
+		TaskType:              req.TaskType,
+		WorkflowDepth:         req.WorkflowDepth,
+		IncludeDiscovery:      req.IncludeDiscovery,
+		IncludeImpactAnalysis: req.IncludeImpactAnalysis,
+		UseKnowledgeGraph:     req.UseKnowledgeGraph,
+		AutonomyMode:          req.AutonomyMode,
+		OperatorAutonomyMode:  rc.cfg.Autonomy.Mode,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	hasExplicitWorkflowInput := req.TaskType != "" ||
+		req.WorkflowDepth != "" ||
+		req.IncludeDiscovery != nil ||
+		req.IncludeImpactAnalysis != nil ||
+		req.AutonomyMode != "" ||
+		req.UseKnowledgeGraph != nil
+	useRoleHints := len(req.Roles) == 0 && (req.TaskType != "" || req.WorkflowDepth != "")
+	useGraph := req.UseKnowledgeGraph != nil && *req.UseKnowledgeGraph
+
 	normWS, err := config.NormalizeWorkspacePath(req.WorkspacePath)
 	if err != nil {
 		return "", nil, err
@@ -243,9 +398,30 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		return "", nil, err
 	}
 
-	sb, trustedCmds, trustWarnings, err := buildWorkspaceSandbox(normWS, req.AuditType, rc.cfg)
-	if err != nil {
-		return "", nil, err
+	var (
+		sb              *sandbox.Sandbox
+		strictPol       *config.ResolvedWorkspacePolicy
+		trustedCmds     map[string]types.VerifyCommand
+		trustWarnings   []string
+		egressOverride  *config.EgressPolicy
+		graphDenyDigest string
+	)
+	if useGraph {
+		sb, strictPol, trustedCmds, trustWarnings, err = buildStrictWorkspaceSandbox(normWS, req.AuditType, rc.cfg)
+		if err != nil {
+			return "", nil, err
+		}
+		if err := config.ValidateNoWorkspaceStoreOverlap(strictPol.CanonicalWorkspace, rc.effectiveIntelCoordinator().effectiveSessionsDir()); err != nil {
+			return "", nil, err
+		}
+		epCopy := strictPol.EgressPolicy
+		egressOverride = &epCopy
+		graphDenyDigest = sb.DenyPolicyDigest()
+	} else {
+		sb, trustedCmds, trustWarnings, err = buildWorkspaceSandbox(normWS, req.AuditType, rc.cfg)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 
 	var pendingInline *types.InlineArtifactRev
@@ -254,13 +430,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		pendingInline = &rev
 	}
 
-	initialRoles, rerr := roles.SelectRoles(roles.SelectionInput{
-		AuditType:     req.AuditType,
-		ChangedPaths:  req.FocusPaths,
-		Objective:     req.Objective,
-		ExplicitRoles: req.Roles,
-		ReviewerCount: len(reviewers),
-	})
+	initialRoles, rerr := selectAuditRoles(req.AuditType, req.FocusPaths, req.Objective, req.Roles, len(reviewers), wfPlan, useRoleHints)
 	if rerr != nil {
 		return "", nil, rerr
 	}
@@ -292,22 +462,26 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		if len(initialRoleIDs) > 0 {
 			persistedSpec.Roles = slices.Clone(initialRoleIDs)
 		}
+		wfPlanCopy := types.CloneEffectiveWorkflowPlan(wfPlan)
 		sess := &persistence.Session{
-			SchemaVersion:   persistence.CurrentSessionSchemaVersion,
-			AuditID:         auditID,
-			Status:          types.JobRunning,
-			OwnerPID:        os.Getpid(),
-			HostFamily:      hostFamily,
-			AuditType:       req.AuditType,
-			DeliveryMode:    req.DeliveryMode,
-			WorkspacePath:   normWS,
-			Request:         persistedSpec,
-			ExplicitTargets: len(req.Models) > 0 || len(req.TargetFamilies) > 0,
-			MaxRounds:       rc.cfg.Defaults.MaxRounds,
-			ActiveAttempt:   &persistence.ActiveAttempt{AttemptID: attemptID, StartedAt: now},
-			Reviewers:       map[string]*persistence.ReviewerState{},
-			ReviewerOrder:   make([]string, 0, len(reviewers)),
-			Warnings:        slices.Clone(trustWarnings),
+			SchemaVersion:                persistence.CurrentSessionSchemaVersion,
+			AuditID:                      auditID,
+			Status:                       types.JobRunning,
+			OwnerPID:                     os.Getpid(),
+			HostFamily:                   hostFamily,
+			AuditType:                    req.AuditType,
+			DeliveryMode:                 req.DeliveryMode,
+			WorkspacePath:                normWS,
+			Request:                      persistedSpec,
+			ExplicitTargets:              len(req.Models) > 0 || len(req.TargetFamilies) > 0,
+			MaxRounds:                    rc.cfg.Defaults.MaxRounds,
+			ActiveAttempt:                &persistence.ActiveAttempt{AttemptID: attemptID, StartedAt: now},
+			Reviewers:                    map[string]*persistence.ReviewerState{},
+			ReviewerOrder:                make([]string, 0, len(reviewers)),
+			Warnings:                     slices.Clone(trustWarnings),
+			WorkflowPlan:                 &wfPlanCopy,
+			WorkflowPlanVersion:          wfPlanCopy.PlanVersion,
+			GraphContextDenyPolicyDigest: graphDenyDigest,
 			Progress: types.ProgressSnapshot{
 				AuditID:   auditID,
 				Status:    types.JobRunning,
@@ -320,7 +494,10 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		}
 		for _, m := range reviewers {
 			sess.ReviewerOrder = append(sess.ReviewerOrder, m.Alias)
-			sess.Reviewers[m.Alias] = &persistence.ReviewerState{Model: m}
+			sess.Reviewers[m.Alias] = &persistence.ReviewerState{
+				Model:                     m,
+				EvaluatedDenyPolicyDigest: graphDenyDigest,
+			}
 		}
 		if candHashWarning != "" {
 			sess.Warnings = appendUniqueWarnings(sess.Warnings, candHashWarning)
@@ -549,13 +726,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 	selectedRoles := initialRoles
 	resolvedRoleIDs := initialRoleIDs
 	if len(req.Roles) == 0 && gitCtx != nil && len(gitCtx.ChangedFiles) > 0 {
-		nextRoles, rerr := roles.SelectRoles(roles.SelectionInput{
-			AuditType:     req.AuditType,
-			ChangedPaths:  gitCtx.ChangedFiles,
-			Objective:     req.Objective,
-			ExplicitRoles: req.Roles,
-			ReviewerCount: len(sess.ReviewerOrder),
-		})
+		nextRoles, rerr := selectAuditRoles(req.AuditType, gitCtx.ChangedFiles, req.Objective, req.Roles, len(sess.ReviewerOrder), wfPlan, useRoleHints)
 		if rerr != nil {
 			return abortSavedStart(rerr)
 		}
@@ -588,6 +759,18 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		persistedSpec.Roles = slices.Clone(resolvedRoleIDs)
 	}
 
+	var graphContext string
+	if useGraph && strictPol != nil {
+		g, gWarns, gErr := rc.effectiveIntelCoordinator().loadOrSyncStaticGraphForAudit(prepCtx, strictPol, sb)
+		if gErr != nil {
+			return abortSavedStart(gErr)
+		}
+		graphContext = intel.BuildCompactGraphContext(sb, g, req.FocusPaths, defaultGraphContextMaxChars)
+		if len(gWarns) > 0 {
+			sess.Warnings = appendUniqueWarnings(sess.Warnings, gWarns...)
+		}
+	}
+
 	sysPrompt := rc.prompts.SystemPrompt(req.AuditType, sb.TrustedCommandIDs())
 	var sysPromptsBy map[string]string
 	if len(selectedRoles) > 0 {
@@ -600,21 +783,29 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		}
 	}
 	userPrompt := rc.prompts.InitialUserPromptWithContext(persistedSpecToPromptInput(persistedSpec), gitCtx)
+	if graphContext != "" {
+		userPrompt += "\n\n" + graphContext
+	}
+	if guidance := buildAdvisoryWorkflowGuidance(wfPlan, hasExplicitWorkflowInput); guidance != "" {
+		userPrompt += "\n\n" + guidance
+	}
 
 	opts := roundLaunchOptions{
-		maxTurns:        resolveEffectiveMaxTurns(rc.cfg, req.AuditType, false, req.MaxTurns),
-		reqEffort:       effOverride,
-		isSubstRev:      false,
-		trustedCmds:     trustedCmds,
-		sysPromptsBy:    sysPromptsBy,
-		requiredPathsBy: reqPathsBy,
-		artifactHashes:  artifactHashes,
-		gitCtx:          gitCtx,
-		submittedOpts:   optionIDs(req.Options),
-		candidateHash:   candHash,
-		codeRevHash:     codeRevHash,
-		attemptID:       attemptID,
-		attemptStart:    now,
+		maxTurns:                 resolveEffectiveMaxTurns(rc.cfg, req.AuditType, false, req.MaxTurns),
+		reqEffort:                effOverride,
+		isSubstRev:               false,
+		trustedCmds:              trustedCmds,
+		sysPromptsBy:             sysPromptsBy,
+		requiredPathsBy:          reqPathsBy,
+		artifactHashes:           artifactHashes,
+		gitCtx:                   gitCtx,
+		submittedOpts:            optionIDs(req.Options),
+		candidateHash:            candHash,
+		codeRevHash:              codeRevHash,
+		expectedDenyPolicyDigest: graphDenyDigest,
+		egressPolicyOverride:     egressOverride,
+		attemptID:                attemptID,
+		attemptStart:             now,
 	}
 
 	job := rc.dispatcher.LaunchRound(sess, sb, sess.ReviewerOrder, sysPrompt, func(alias string, st *persistence.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {

@@ -1,0 +1,1310 @@
+package intel
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"sort"
+	"strings"
+	"time"
+
+	"crossverify/internal/sandbox"
+	"crossverify/internal/types"
+)
+
+const (
+	defaultGraphMaxFiles   = 2000
+	defaultGraphMaxRetries = 2
+)
+
+// SyncOptions configures ProjectKnowledgeGraph synchronization and coherent snapshot verification.
+type SyncOptions struct {
+	WorkspaceHash            string
+	WorkspacePath            string
+	VerifyContent            bool
+	ForceFull                bool
+	MaxFiles                 int
+	MaxRetries               int
+	BeforeFinalManifestCheck func()
+}
+
+// DefaultSyncOptions returns production-safe verified snapshot sync defaults.
+func DefaultSyncOptions() SyncOptions {
+	return SyncOptions{
+		VerifyContent: true,
+		MaxFiles:      defaultGraphMaxFiles,
+		MaxRetries:    defaultGraphMaxRetries,
+	}
+}
+
+type cachedRead struct {
+	data     []byte
+	sha      string
+	relSlash string
+	size     int64
+	modTime  int64
+}
+
+type existingFileIndex struct {
+	ownedNodes  map[string][]types.KnowledgeNode // relPath -> non-shared nodes owned by file
+	sharedNodes map[string][]types.KnowledgeNode // relPath -> module/dependency nodes touched by file
+	fileEdges   map[string][]types.KnowledgeEdge // relPath -> live edges contributed by file
+	tombstoned  []types.KnowledgeEdge
+}
+
+func indexExistingGraph(g *types.ProjectKnowledgeGraph) existingFileIndex {
+	idx := existingFileIndex{
+		ownedNodes:  map[string][]types.KnowledgeNode{},
+		sharedNodes: map[string][]types.KnowledgeNode{},
+		fileEdges:   map[string][]types.KnowledgeEdge{},
+	}
+	if g == nil {
+		return idx
+	}
+	for _, n := range g.Nodes {
+		cp := types.CloneKnowledgeNode(n)
+		if isSharedNodeKind(cp.Kind) {
+			for _, sp := range cp.SourcePaths {
+				norm := normalizeSlashPath(sp)
+				if norm == "" || norm == "." {
+					continue
+				}
+				idx.sharedNodes[norm] = append(idx.sharedNodes[norm], cp)
+			}
+			continue
+		}
+		owner := normalizeSlashPath(cp.Path)
+		if (owner == "" || owner == ".") && len(cp.SourcePaths) == 1 {
+			owner = normalizeSlashPath(cp.SourcePaths[0])
+		}
+		if owner != "" && owner != "." {
+			idx.ownedNodes[owner] = append(idx.ownedNodes[owner], cp)
+		}
+	}
+	for _, e := range g.Edges {
+		cp := types.CloneKnowledgeEdge(e)
+		if cp.Tombstoned || cp.Kind == types.EdgeTombstoned {
+			idx.tombstoned = append(idx.tombstoned, cp)
+			continue
+		}
+		for _, sp := range cp.SourcePaths {
+			norm := normalizeSlashPath(sp)
+			if norm == "" || norm == "." {
+				continue
+			}
+			idx.fileEdges[norm] = append(idx.fileEdges[norm], cp)
+		}
+	}
+	return idx
+}
+
+func isSharedNodeKind(kind types.GraphNodeKind) bool {
+	return kind == types.NodeModule || kind == types.NodeDependency
+}
+
+func isDependencyEdgeKind(kind types.GraphEdgeKind) bool {
+	switch kind {
+	case types.EdgeImports,
+		types.EdgeCalls,
+		types.EdgeDependsOn,
+		types.EdgeTests,
+		types.EdgeImplements,
+		types.EdgeDocumentedBy,
+		types.EdgeRelatesTo,
+		types.EdgeAffects,
+		types.EdgeDerivedFrom,
+		types.EdgeDecidedFor:
+		return true
+	default:
+		return false
+	}
+}
+
+func computeManifestDigest(manifest map[string]string) string {
+	keys := make([]string, 0, len(manifest))
+	for k := range manifest {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	h := sha256.New()
+	_, _ = io.WriteString(h, "crossverify:graph_snapshot:v1\n")
+	for _, k := range keys {
+		_, _ = fmt.Fprintf(h, "%d:%s=%s\n", len(k), k, manifest[k])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func manifestsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func appendUniqueWarning(warnings []string, msg string) []string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return warnings
+	}
+	for _, existing := range warnings {
+		if existing == msg {
+			return warnings
+		}
+	}
+	return append(warnings, msg)
+}
+
+func mergeNodeIntoMap(nodes map[string]types.KnowledgeNode, incoming types.KnowledgeNode, contributingPath string) {
+	cp := types.CloneKnowledgeNode(incoming)
+	if isSharedNodeKind(cp.Kind) && contributingPath != "" {
+		cp.SourcePaths = normalizeSourcePaths(contributingPath)
+	} else if len(cp.SourcePaths) == 0 && contributingPath != "" {
+		cp.SourcePaths = normalizeSourcePaths(contributingPath)
+	} else {
+		cp.SourcePaths = normalizeSourcePaths(cp.SourcePaths...)
+	}
+
+	prev, exists := nodes[cp.ID]
+	if !exists {
+		nodes[cp.ID] = cp
+		return
+	}
+	prev.SourcePaths = mergeSourcePaths(prev.SourcePaths, cp.SourcePaths)
+	prev.Stale = prev.Stale || cp.Stale
+	if prev.Summary == "" && cp.Summary != "" {
+		prev.Summary = cp.Summary
+	}
+	if prev.Signature == "" && cp.Signature != "" {
+		prev.Signature = cp.Signature
+	}
+	if len(cp.Metadata) > 0 {
+		if prev.Metadata == nil {
+			prev.Metadata = make(map[string]string, len(cp.Metadata))
+		}
+		for k, v := range cp.Metadata {
+			if prev.Metadata[k] == "" || (k == "package" && !strings.HasSuffix(v, "_test")) {
+				prev.Metadata[k] = v
+			}
+		}
+	}
+	nodes[cp.ID] = prev
+}
+
+func mergeEdgeIntoMap(edges map[string]types.KnowledgeEdge, incoming types.KnowledgeEdge, contributingPath string) {
+	cp := types.CloneKnowledgeEdge(incoming)
+	if contributingPath != "" {
+		cp.SourcePaths = normalizeSourcePaths(contributingPath)
+	} else {
+		cp.SourcePaths = normalizeSourcePaths(cp.SourcePaths...)
+	}
+	prev, exists := edges[cp.ID]
+	if !exists {
+		edges[cp.ID] = cp
+		return
+	}
+	prev.SourcePaths = mergeSourcePaths(prev.SourcePaths, cp.SourcePaths)
+	if cp.Confidence > prev.Confidence {
+		prev.Confidence = cp.Confidence
+	}
+	if len(cp.Metadata) > 0 {
+		if prev.Metadata == nil {
+			prev.Metadata = make(map[string]string, len(cp.Metadata))
+		}
+		for k, v := range cp.Metadata {
+			if prev.Metadata[k] == "" {
+				prev.Metadata[k] = v
+			}
+		}
+	}
+	edges[cp.ID] = prev
+}
+
+func tombstoneEdge(e types.KnowledgeEdge) types.KnowledgeEdge {
+	cp := types.CloneKnowledgeEdge(e)
+	if cp.Metadata == nil {
+		cp.Metadata = map[string]string{}
+	}
+	if !cp.Tombstoned && cp.Kind != types.EdgeTombstoned && cp.Kind != "" {
+		cp.Metadata["original_kind"] = string(cp.Kind)
+	}
+	cp.Kind = types.EdgeTombstoned
+	cp.Tombstoned = true
+	return cp
+}
+
+func collectTransitiveDependents(edges []types.KnowledgeEdge, seedNodeIDs map[string]bool) map[string]bool {
+	revAdj := make(map[string][]string)
+	for _, e := range edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			continue
+		}
+		if !isDependencyEdgeKind(e.Kind) {
+			continue
+		}
+		revAdj[e.ToID] = append(revAdj[e.ToID], e.FromID)
+	}
+	visited := make(map[string]bool)
+	queue := make([]string, 0, len(seedNodeIDs))
+	for id := range seedNodeIDs {
+		queue = append(queue, id)
+	}
+	sort.Strings(queue)
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, dep := range revAdj[cur] {
+			if visited[dep] || seedNodeIDs[dep] {
+				continue
+			}
+			visited[dep] = true
+			queue = append(queue, dep)
+		}
+	}
+	return visited
+}
+
+func buildGraphPass(
+	sb *sandbox.Sandbox,
+	workingExisting *types.ProjectKnowledgeGraph,
+	prevIdx existingFileIndex,
+	entries []sandbox.WorkspaceFileEntry,
+	authoritativeEnum bool,
+	opts SyncOptions,
+	liveDenyDigest string,
+	generation int64,
+	now time.Time,
+	preReadGoMod *cachedRead,
+	fileReads map[string]cachedRead,
+	reusedFiles map[string]bool,
+	extractedFiles map[string]ExtractedFile,
+	warnings []string,
+) *types.ProjectKnowledgeGraph {
+	wsPath := opts.WorkspacePath
+	if strings.TrimSpace(wsPath) == "" && sb != nil {
+		wsPath = sb.Root()
+	}
+	wsHash := opts.WorkspaceHash
+	if strings.TrimSpace(wsHash) == "" && workingExisting != nil {
+		wsHash = workingExisting.WorkspaceHash
+	}
+
+	filesMap := make(map[string]types.KnowledgeFileState, len(entries))
+	nodesMap := make(map[string]types.KnowledgeNode)
+	liveEdgesMap := make(map[string]types.KnowledgeEdge)
+
+	visitedSet := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		rel := entry.RelPath
+		visitedSet[rel] = true
+
+		if reusedFiles[rel] && workingExisting != nil {
+			prevFS := workingExisting.Files[rel]
+			newFS := prevFS
+			newFS.Path = rel
+			newFS.Size = entry.Size
+			newFS.ModTimeUnixNano = entry.ModTimeUnixNano
+			newFS.Stale = false
+			if !opts.VerifyContent {
+				newFS.HintReused = true
+			} else {
+				newFS.HintReused = false
+				if cr, ok := fileReads[rel]; ok {
+					newFS.ContentSHA256 = cr.sha
+					newFS.ContentDigestVerified = true
+					newFS.Size = cr.size
+					newFS.ModTimeUnixNano = cr.modTime
+				}
+			}
+			filesMap[rel] = newFS
+
+			for _, n := range prevIdx.ownedNodes[rel] {
+				mergeNodeIntoMap(nodesMap, n, rel)
+			}
+			for _, n := range prevIdx.sharedNodes[rel] {
+				mergeNodeIntoMap(nodesMap, n, rel)
+			}
+			for _, e := range prevIdx.fileEdges[rel] {
+				mergeEdgeIntoMap(liveEdgesMap, e, rel)
+			}
+			continue
+		}
+
+		ext, ok := extractedFiles[rel]
+		if !ok {
+			continue
+		}
+		cr := fileReads[rel]
+		if rel == "go.mod" && preReadGoMod != nil {
+			cr = *preReadGoMod
+		}
+		filesMap[rel] = types.KnowledgeFileState{
+			Path:                  rel,
+			Language:              ext.Language,
+			ExtractorKind:         ext.ExtractorKind,
+			Size:                  cr.size,
+			ModTimeUnixNano:       cr.modTime,
+			ContentSHA256:         cr.sha,
+			ContentDigestVerified: cr.sha != "",
+			HintReused:            false,
+			Stale:                 false,
+			IndexedAt:             now,
+		}
+		for _, w := range ext.Warnings {
+			warnings = appendUniqueWarning(warnings, w)
+		}
+		for _, n := range ext.Nodes {
+			mergeNodeIntoMap(nodesMap, n, rel)
+		}
+		for _, e := range ext.Edges {
+			mergeEdgeIntoMap(liveEdgesMap, e, rel)
+		}
+	}
+
+	// Preserve unvisited files when enumeration is NOT authoritative (truncated walk).
+	if !authoritativeEnum && workingExisting != nil {
+		for oldPath, oldFS := range workingExisting.Files {
+			if visitedSet[oldPath] {
+				continue
+			}
+			if sb != nil && sb.IsSensitivePath(oldPath) {
+				continue
+			}
+			filesMap[oldPath] = oldFS
+			for _, n := range prevIdx.ownedNodes[oldPath] {
+				mergeNodeIntoMap(nodesMap, n, oldPath)
+			}
+			for _, n := range prevIdx.sharedNodes[oldPath] {
+				mergeNodeIntoMap(nodesMap, n, oldPath)
+			}
+			for _, e := range prevIdx.fileEdges[oldPath] {
+				mergeEdgeIntoMap(liveEdgesMap, e, oldPath)
+			}
+		}
+	}
+
+	// Collect tombstoned edges and handle renames + deletions when authoritative.
+	tombstonesByID := make(map[string]types.KnowledgeEdge)
+	if !opts.ForceFull {
+		for _, te := range prevIdx.tombstoned {
+			if _, resurrected := liveEdgesMap[te.ID]; !resurrected {
+				tombstonesByID[te.ID] = types.CloneKnowledgeEdge(te)
+			}
+		}
+	}
+
+	if authoritativeEnum && workingExisting != nil {
+		absentPaths := make([]string, 0)
+		for oldPath := range workingExisting.Files {
+			if !visitedSet[oldPath] {
+				absentPaths = append(absentPaths, oldPath)
+			}
+		}
+		sort.Strings(absentPaths)
+
+		addedPaths := make([]string, 0)
+		for newPath := range filesMap {
+			if _, existed := workingExisting.Files[newPath]; !existed {
+				addedPaths = append(addedPaths, newPath)
+			}
+		}
+		sort.Strings(addedPaths)
+
+		// Unique 1:1 ContentSHA256 rename detection.
+		absentBySHA := make(map[string][]string)
+		for _, oldPath := range absentPaths {
+			oldFS := workingExisting.Files[oldPath]
+			if oldFS.ContentDigestVerified && oldFS.ContentSHA256 != "" {
+				absentBySHA[oldFS.ContentSHA256] = append(absentBySHA[oldFS.ContentSHA256], oldPath)
+			}
+		}
+		addedBySHA := make(map[string][]string)
+		for _, newPath := range addedPaths {
+			newFS := filesMap[newPath]
+			if newFS.ContentDigestVerified && newFS.ContentSHA256 != "" {
+				addedBySHA[newFS.ContentSHA256] = append(addedBySHA[newFS.ContentSHA256], newPath)
+			}
+		}
+
+		renamedOldToNew := make(map[string]string)
+		renamedNewSet := make(map[string]bool)
+		for sha, oldList := range absentBySHA {
+			if len(oldList) != 1 {
+				continue
+			}
+			newList := addedBySHA[sha]
+			if len(newList) != 1 {
+				continue
+			}
+			renamedOldToNew[oldList[0]] = newList[0]
+			renamedNewSet[newList[0]] = true
+		}
+
+		// Re-key rename provenance and transitively mark dependent nodes Stale.
+		if len(renamedOldToNew) > 0 {
+			renameSeedIDs := make(map[string]bool)
+			for oldPath, newPath := range renamedOldToNew {
+				if fn, ok := nodesMap["file:"+newPath]; ok {
+					if fn.Metadata == nil {
+						fn.Metadata = map[string]string{}
+					}
+					fn.Metadata["renamed_from"] = oldPath
+					nodesMap["file:"+newPath] = fn
+				}
+				for _, oldNode := range prevIdx.ownedNodes[oldPath] {
+					renameSeedIDs[oldNode.ID] = true
+				}
+				renameSeedIDs["module:"+moduleDirForPath(oldPath)] = true
+			}
+			dependentIDs := collectTransitiveDependents(workingExisting.Edges, renameSeedIDs)
+			dependentModules := make(map[string]bool)
+			for depID := range dependentIDs {
+				if n, ok := nodesMap[depID]; ok {
+					n.Stale = true
+					nodesMap[depID] = n
+					if n.Kind == types.NodeModule && n.Module != "" {
+						dependentModules[n.Module] = true
+					}
+				}
+			}
+			if len(dependentModules) > 0 {
+				for id, n := range nodesMap {
+					if n.Module != "" && dependentModules[n.Module] && !renamedNewSet[n.Path] {
+						n.Stale = true
+						nodesMap[id] = n
+					}
+				}
+			}
+		}
+
+		// Identify deleted nodes (nodes present in existing that do not survive in nodesMap).
+		deletedNodeIDs := make(map[string]bool)
+		for oldID := range workingExisting.Nodes {
+			if _, alive := nodesMap[oldID]; !alive {
+				deletedNodeIDs[oldID] = true
+			}
+		}
+
+		if len(deletedNodeIDs) > 0 {
+			// Tombstone any previously existing edge incident to a deleted node.
+			for _, oldEdge := range workingExisting.Edges {
+				if oldEdge.Tombstoned || oldEdge.Kind == types.EdgeTombstoned {
+					continue
+				}
+				if deletedNodeIDs[oldEdge.FromID] || deletedNodeIDs[oldEdge.ToID] {
+					delete(liveEdgesMap, oldEdge.ID)
+					tombstonesByID[oldEdge.ID] = tombstoneEdge(oldEdge)
+				}
+			}
+			// Also tombstone any edge emitted by surviving files that still points to a deleted node.
+			for edgeID, e := range liveEdgesMap {
+				if deletedNodeIDs[e.FromID] || deletedNodeIDs[e.ToID] {
+					delete(liveEdgesMap, edgeID)
+					tombstonesByID[edgeID] = tombstoneEdge(e)
+				}
+			}
+		}
+	}
+
+	allEdges := make([]types.KnowledgeEdge, 0, len(liveEdgesMap)+len(tombstonesByID))
+	for _, e := range liveEdgesMap {
+		allEdges = append(allEdges, e)
+	}
+	for _, te := range tombstonesByID {
+		allEdges = append(allEdges, te)
+	}
+	sort.Slice(allEdges, func(i, j int) bool {
+		if allEdges[i].ID != allEdges[j].ID {
+			return allEdges[i].ID < allEdges[j].ID
+		}
+		return string(allEdges[i].Kind) < string(allEdges[j].Kind)
+	})
+
+	return &types.ProjectKnowledgeGraph{
+		WorkspaceHash:            wsHash,
+		WorkspacePath:            wsPath,
+		Generation:               generation,
+		DenyPolicyDigest:         liveDenyDigest,
+		Complete:                 false,
+		HintOnly:                 !opts.VerifyContent,
+		AuthoritativeEnumeration: authoritativeEnum,
+		Files:                    filesMap,
+		Nodes:                    nodesMap,
+		Edges:                    allEdges,
+		Warnings:                 warnings,
+		SyncedAt:                 now,
+	}
+}
+
+// SyncGraph synchronizes the ProjectKnowledgeGraph against the live workspace through sb.
+// In verified mode (VerifyContent=true), every changed file is read ONCE via sb.ReadWorkspaceBytes,
+// extracted from that exact byte buffer, and verified against a post-scan manifest walk+hash check.
+// In hint-only mode (VerifyContent=false), unchanged (Size, ModTimeUnixNano) entries may be reused
+// when previously digest-verified and non-stale, and the graph is always marked Complete=false, HintOnly=true.
+func SyncGraph(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	existing *types.ProjectKnowledgeGraph,
+	opts SyncOptions,
+) (*types.ProjectKnowledgeGraph, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if sb == nil {
+		return nil, errors.New("sandbox is nil")
+	}
+
+	maxFiles := opts.MaxFiles
+	if maxFiles <= 0 {
+		maxFiles = defaultGraphMaxFiles
+	}
+	maxRetries := opts.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = defaultGraphMaxRetries
+	} else if maxRetries < 0 {
+		maxRetries = 0
+	}
+
+	var workingExisting *types.ProjectKnowledgeGraph
+	if existing != nil {
+		cloned := types.CloneProjectKnowledgeGraph(*existing)
+		workingExisting = &cloned
+	}
+
+	liveDenyDigest := sb.DenyPolicyDigest()
+	purgedCount := 0
+	if workingExisting != nil && workingExisting.DenyPolicyDigest != liveDenyDigest {
+		purgedCount += PurgeDeniedPaths(workingExisting, sb)
+	}
+	// If deny-policy tightening purged tainted nodes (which may include shared module/edge
+	// entries contributed to by surviving sibling files), force re-extraction of surviving files
+	// so their clean shared module/edge structure is rebuilt without taint.
+	forceReextract := opts.ForceFull || purgedCount > 0
+
+	generation := int64(1)
+	if existing != nil && existing.Generation > 0 {
+		generation = existing.Generation + 1
+	}
+
+	prevIdx := indexExistingGraph(workingExisting)
+
+	// Hint-only mode (VerifyContent == false).
+	if !opts.VerifyContent {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entries, truncated, err := sb.WalkWorkspaceFiles(maxFiles)
+		if err != nil {
+			return nil, fmt.Errorf("walk workspace files: %w", err)
+		}
+		authoritativeEnum := !truncated
+		now := time.Now().UTC().Round(0)
+		var warnings []string
+		if truncated {
+			warnings = appendUniqueWarning(warnings, "workspace enumeration truncated at max_files; graph marked incomplete")
+		}
+
+		goModPath := ""
+		var preReadGoMod *cachedRead
+		fileReads := make(map[string]cachedRead, len(entries))
+		reusedFiles := make(map[string]bool, len(entries))
+		extractedFiles := make(map[string]ExtractedFile, len(entries))
+
+		// Resolve go.mod first so Go import resolution is accurate without double reading.
+		for _, e := range entries {
+			if e.RelPath != "go.mod" {
+				continue
+			}
+			if workingExisting != nil && !forceReextract {
+				if prev, ok := workingExisting.Files[e.RelPath]; ok &&
+					prev.ContentDigestVerified &&
+					!prev.Stale &&
+					prev.Size == e.Size &&
+					prev.ModTimeUnixNano == e.ModTimeUnixNano {
+					if existingMod := findExistingGoModulePath(workingExisting); existingMod != "" {
+						goModPath = existingMod
+						reusedFiles[e.RelPath] = true
+						break
+					}
+				}
+			}
+			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(e.RelPath)
+			if rerr == nil {
+				goModPath = ParseGoModModulePath(data)
+				cr := cachedRead{
+					data:     data,
+					sha:      sha,
+					relSlash: relSlash,
+					size:     info.Size(),
+					modTime:  info.ModTime().UnixNano(),
+				}
+				preReadGoMod = &cr
+				fileReads[relSlash] = cr
+				extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+			}
+			break
+		}
+		if goModPath == "" && workingExisting != nil {
+			goModPath = findExistingGoModulePath(workingExisting)
+		}
+
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rel := entry.RelPath
+			if rel == "go.mod" && (preReadGoMod != nil || reusedFiles[rel]) {
+				continue
+			}
+			if workingExisting != nil && !forceReextract {
+				if prev, ok := workingExisting.Files[rel]; ok &&
+					prev.ContentDigestVerified &&
+					!prev.Stale &&
+					prev.Size == entry.Size &&
+					prev.ModTimeUnixNano == entry.ModTimeUnixNano {
+					reusedFiles[rel] = true
+					continue
+				}
+			}
+
+			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(rel)
+			if rerr != nil {
+				if !errors.Is(rerr, os.ErrNotExist) && !sb.IsSensitivePath(rel) {
+					warnings = appendUniqueWarning(warnings, fmt.Sprintf("skipped unreadable file %s: %s", rel, sanitizeText(rerr.Error(), 200)))
+				}
+				continue
+			}
+			fileReads[relSlash] = cachedRead{
+				data:     data,
+				sha:      sha,
+				relSlash: relSlash,
+				size:     info.Size(),
+				modTime:  info.ModTime().UnixNano(),
+			}
+			extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+		}
+
+		graph := buildGraphPass(
+			sb,
+			workingExisting,
+			prevIdx,
+			entries,
+			authoritativeEnum,
+			opts,
+			liveDenyDigest,
+			generation,
+			now,
+			preReadGoMod,
+			fileReads,
+			reusedFiles,
+			extractedFiles,
+			warnings,
+		)
+		graph.Complete = false
+		graph.HintOnly = true
+		graph.SourceSnapshotDigest = ""
+		purgedCount += PurgeDeniedPaths(graph, sb)
+		graph.PurgedDeniedCount = purgedCount
+		return graph, nil
+	}
+
+	// Verified coherent snapshot mode (VerifyContent == true).
+	var finalGraph *types.ProjectKnowledgeGraph
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entries, truncated, err := sb.WalkWorkspaceFiles(maxFiles)
+		if err != nil {
+			return nil, fmt.Errorf("walk workspace files: %w", err)
+		}
+		authoritativeEnum := !truncated
+		now := time.Now().UTC().Round(0)
+		var warnings []string
+		if truncated {
+			warnings = appendUniqueWarning(warnings, "workspace enumeration truncated at max_files; graph marked incomplete")
+		}
+
+		capturedManifest := make(map[string]string, len(entries))
+		fileReads := make(map[string]cachedRead, len(entries))
+		reusedFiles := make(map[string]bool, len(entries))
+		extractedFiles := make(map[string]ExtractedFile, len(entries))
+
+		readMismatch := false
+		goModPath := ""
+		goModChanged := false
+		var preReadGoMod *cachedRead
+
+		// Pre-read go.mod once if present so .go files resolve internal imports accurately.
+		for _, e := range entries {
+			if e.RelPath != "go.mod" {
+				continue
+			}
+			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(e.RelPath)
+			if rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					readMismatch = true
+				} else if !sb.IsSensitivePath(e.RelPath) {
+					readMismatch = true
+					warnings = appendUniqueWarning(warnings, fmt.Sprintf("failed to read %s: %s", e.RelPath, sanitizeText(rerr.Error(), 200)))
+				}
+				break
+			}
+			capturedManifest[relSlash] = sha
+			goModPath = ParseGoModModulePath(data)
+			cr := cachedRead{
+				data:     data,
+				sha:      sha,
+				relSlash: relSlash,
+				size:     info.Size(),
+				modTime:  info.ModTime().UnixNano(),
+			}
+			preReadGoMod = &cr
+			fileReads[relSlash] = cr
+
+			canReuseGoMod := workingExisting != nil && !forceReextract
+			if canReuseGoMod {
+				prev, ok := workingExisting.Files[relSlash]
+				if ok && prev.ContentDigestVerified && prev.ContentSHA256 == sha && !prev.Stale {
+					reusedFiles[relSlash] = true
+				} else {
+					goModChanged = true
+					extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+				}
+			} else {
+				extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+			}
+			break
+		}
+
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rel := entry.RelPath
+			if rel == "go.mod" && preReadGoMod != nil {
+				continue
+			}
+			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(rel)
+			if rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					readMismatch = true
+				} else if !sb.IsSensitivePath(rel) {
+					readMismatch = true
+					warnings = appendUniqueWarning(warnings, fmt.Sprintf("failed to read %s: %s", rel, sanitizeText(rerr.Error(), 200)))
+				}
+				continue
+			}
+			capturedManifest[relSlash] = sha
+			fileReads[relSlash] = cachedRead{
+				data:     data,
+				sha:      sha,
+				relSlash: relSlash,
+				size:     info.Size(),
+				modTime:  info.ModTime().UnixNano(),
+			}
+
+			canReuse := false
+			if workingExisting != nil && !forceReextract && !(goModChanged && strings.HasSuffix(relSlash, ".go")) {
+				if prev, ok := workingExisting.Files[relSlash]; ok &&
+					prev.ContentDigestVerified &&
+					prev.ContentSHA256 == sha &&
+					!prev.Stale {
+					canReuse = true
+				}
+			}
+			if canReuse {
+				reusedFiles[relSlash] = true
+				continue
+			}
+			extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+		}
+
+		candidate := buildGraphPass(
+			sb,
+			workingExisting,
+			prevIdx,
+			entries,
+			authoritativeEnum,
+			opts,
+			liveDenyDigest,
+			generation,
+			now,
+			preReadGoMod,
+			fileReads,
+			reusedFiles,
+			extractedFiles,
+			warnings,
+		)
+
+		if opts.BeforeFinalManifestCheck != nil {
+			opts.BeforeFinalManifestCheck()
+		}
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		finalEntries, finalTruncated, ferr := sb.WalkWorkspaceFiles(maxFiles)
+		if ferr != nil {
+			return nil, fmt.Errorf("final manifest walk: %w", ferr)
+		}
+		finalManifest := make(map[string]string, len(finalEntries))
+		finalHashErr := false
+		for _, fe := range finalEntries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			fsha, herr := sb.HashWorkspaceFile(fe.RelPath)
+			if herr != nil {
+				finalHashErr = true
+				break
+			}
+			finalManifest[fe.RelPath] = fsha
+		}
+
+		if !authoritativeEnum || finalTruncated {
+			candidate.AuthoritativeEnumeration = false
+			candidate.Complete = false
+			candidate.SourceSnapshotDigest = ""
+			candidate.Warnings = appendUniqueWarning(candidate.Warnings, "workspace enumeration truncated at max_files; graph marked incomplete")
+			finalGraph = candidate
+			break
+		}
+
+		if !readMismatch && !finalHashErr && manifestsEqual(capturedManifest, finalManifest) {
+			candidate.Complete = true
+			candidate.HintOnly = false
+			candidate.AuthoritativeEnumeration = true
+			candidate.SourceSnapshotDigest = computeManifestDigest(capturedManifest)
+			finalGraph = candidate
+			break
+		}
+
+		candidate.Complete = false
+		candidate.SourceSnapshotDigest = ""
+		finalGraph = candidate
+		if attempt == maxRetries {
+			finalGraph.Warnings = appendUniqueWarning(finalGraph.Warnings, "workspace mutated during scan; graph marked incomplete")
+		}
+	}
+
+	purgedCount += PurgeDeniedPaths(finalGraph, sb)
+	finalGraph.PurgedDeniedCount = purgedCount
+	return finalGraph, nil
+}
+
+func findExistingGoModulePath(g *types.ProjectKnowledgeGraph) string {
+	if g == nil {
+		return ""
+	}
+	for _, n := range g.Nodes {
+		if n.Kind == types.NodeProject && n.Metadata["ecosystem"] == "go" && n.Metadata["module_path"] != "" {
+			return n.Metadata["module_path"]
+		}
+	}
+	return ""
+}
+
+// SummarizeGraph returns compact counts and freshness metadata for a ProjectKnowledgeGraph.
+func SummarizeGraph(g *types.ProjectKnowledgeGraph) types.KnowledgeGraphSummary {
+	if g == nil {
+		return types.KnowledgeGraphSummary{}
+	}
+	staleNodes := 0
+	for _, n := range g.Nodes {
+		if n.Stale {
+			staleNodes++
+		}
+	}
+	activeEdges := 0
+	for _, e := range g.Edges {
+		if !e.Tombstoned && e.Kind != types.EdgeTombstoned {
+			activeEdges++
+		}
+	}
+	return types.KnowledgeGraphSummary{
+		WorkspaceHash:            g.WorkspaceHash,
+		Generation:               g.Generation,
+		DenyPolicyDigest:         g.DenyPolicyDigest,
+		Complete:                 g.Complete,
+		HintOnly:                 g.HintOnly,
+		AuthoritativeEnumeration: g.AuthoritativeEnumeration,
+		FileCount:                len(g.Files),
+		NodeCount:                len(g.Nodes),
+		EdgeCount:                activeEdges,
+		StaleNodeCount:           staleNodes,
+		PurgedDeniedCount:        g.PurgedDeniedCount,
+		SyncedAt:                 g.SyncedAt,
+	}
+}
+
+func pathListHasSensitive(sb *sandbox.Sandbox, paths []string) bool {
+	if sb == nil {
+		return false
+	}
+	for _, p := range paths {
+		if p != "" && sb.IsSensitivePath(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// PurgeDeniedPaths transitively removes every file entry, node, and edge whose Path or ANY
+// SourcePaths entry matches sb.IsSensitivePath, returning the total count of purged entries.
+func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
+	if g == nil || sb == nil {
+		return 0
+	}
+	purged := 0
+
+	for p, fs := range g.Files {
+		if sb.IsSensitivePath(p) || (fs.Path != "" && sb.IsSensitivePath(fs.Path)) {
+			delete(g.Files, p)
+			purged++
+		}
+	}
+
+	removedNodes := make(map[string]bool)
+	for id, node := range g.Nodes {
+		if (node.Path != "" && sb.IsSensitivePath(node.Path)) || pathListHasSensitive(sb, node.SourcePaths) {
+			delete(g.Nodes, id)
+			removedNodes[id] = true
+			purged++
+		}
+	}
+
+	if len(g.Edges) > 0 {
+		kept := make([]types.KnowledgeEdge, 0, len(g.Edges))
+		for _, edge := range g.Edges {
+			if pathListHasSensitive(sb, edge.SourcePaths) || removedNodes[edge.FromID] || removedNodes[edge.ToID] {
+				purged++
+				continue
+			}
+			kept = append(kept, edge)
+		}
+		g.Edges = kept
+	}
+
+	if purged > 0 {
+		g.Complete = false
+		g.SourceSnapshotDigest = ""
+	}
+	return purged
+}
+
+// InvalidatePathsInGraph clears the entire graph if paths is empty, or removes matching file
+// entries and their nodes/edges while transitively marking dependent nodes Stale=true.
+func InvalidatePathsInGraph(g *types.ProjectKnowledgeGraph, paths []string) {
+	if g == nil {
+		return
+	}
+	g.Complete = false
+	g.SourceSnapshotDigest = ""
+
+	if len(paths) == 0 {
+		g.Files = map[string]types.KnowledgeFileState{}
+		g.Nodes = map[string]types.KnowledgeNode{}
+		g.Edges = nil
+		g.AuthoritativeEnumeration = false
+		return
+	}
+
+	targetSet := make(map[string]bool, len(paths))
+	for _, raw := range paths {
+		norm := normalizeSlashPath(raw)
+		if norm != "" && norm != "." {
+			targetSet[norm] = true
+		}
+	}
+	if len(targetSet) == 0 {
+		return
+	}
+
+	matchesTarget := func(p string) bool {
+		norm := normalizeSlashPath(p)
+		if norm == "" || norm == "." {
+			return false
+		}
+		if targetSet[norm] {
+			return true
+		}
+		for t := range targetSet {
+			if strings.HasPrefix(norm, t+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Capture reverse dependencies before deleting edges.
+	seedNodes := make(map[string]bool)
+	removedNodes := make(map[string]bool)
+
+	for p, fs := range g.Files {
+		if matchesTarget(p) || matchesTarget(fs.Path) {
+			delete(g.Files, p)
+		}
+	}
+
+	for id, node := range g.Nodes {
+		if matchesTarget(node.Path) && !isSharedNodeKind(node.Kind) {
+			delete(g.Nodes, id)
+			removedNodes[id] = true
+			seedNodes[id] = true
+			continue
+		}
+		if len(node.SourcePaths) > 0 {
+			remaining := make([]string, 0, len(node.SourcePaths))
+			hit := false
+			for _, sp := range node.SourcePaths {
+				if matchesTarget(sp) {
+					hit = true
+					continue
+				}
+				remaining = append(remaining, sp)
+			}
+			if hit {
+				seedNodes[id] = true
+				if len(remaining) == 0 {
+					delete(g.Nodes, id)
+					removedNodes[id] = true
+				} else {
+					node.SourcePaths = normalizeSourcePaths(remaining...)
+					node.Stale = true
+					g.Nodes[id] = node
+				}
+			}
+		}
+	}
+
+	dependentIDs := collectTransitiveDependents(g.Edges, seedNodes)
+	dependentModules := make(map[string]bool)
+	for depID := range dependentIDs {
+		if n, ok := g.Nodes[depID]; ok {
+			n.Stale = true
+			g.Nodes[depID] = n
+			if n.Kind == types.NodeModule && n.Module != "" {
+				dependentModules[n.Module] = true
+			}
+		}
+	}
+	if len(dependentModules) > 0 {
+		for id, n := range g.Nodes {
+			if n.Module != "" && dependentModules[n.Module] {
+				n.Stale = true
+				g.Nodes[id] = n
+			}
+		}
+	}
+
+	if len(g.Edges) > 0 {
+		kept := make([]types.KnowledgeEdge, 0, len(g.Edges))
+		for _, edge := range g.Edges {
+			if removedNodes[edge.FromID] || removedNodes[edge.ToID] {
+				continue
+			}
+			if len(edge.SourcePaths) > 0 {
+				remaining := make([]string, 0, len(edge.SourcePaths))
+				for _, sp := range edge.SourcePaths {
+					if !matchesTarget(sp) {
+						remaining = append(remaining, sp)
+					}
+				}
+				if len(remaining) == 0 {
+					continue
+				}
+				edge.SourcePaths = normalizeSourcePaths(remaining...)
+			}
+			kept = append(kept, edge)
+		}
+		g.Edges = kept
+	}
+}
+
+// RevalidatePositivePaths verifies that every path in the positive closure exists in g.Files,
+// is non-denied, has ContentDigestVerified=true and Stale=false, and matches live sb.HashWorkspaceFile.
+func RevalidatePositivePaths(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph, paths []string) (valid bool, stalePaths []string) {
+	normPaths := normalizeSourcePaths(paths...)
+	if sb == nil || g == nil {
+		return false, normPaths
+	}
+	if len(normPaths) == 0 {
+		return true, nil
+	}
+
+	stale := make([]string, 0)
+	for _, p := range normPaths {
+		if sb.IsSensitivePath(p) {
+			stale = append(stale, p)
+			continue
+		}
+		fs, ok := g.Files[p]
+		if !ok || !fs.ContentDigestVerified || fs.ContentSHA256 == "" || fs.Stale {
+			stale = append(stale, p)
+			continue
+		}
+		liveSHA, err := sb.HashWorkspaceFile(p)
+		if err != nil || liveSHA != fs.ContentSHA256 {
+			stale = append(stale, p)
+			continue
+		}
+	}
+	if len(stale) == 0 {
+		return true, nil
+	}
+	sort.Strings(stale)
+	return false, stale
+}
+
+func isGoFilePath(p string) bool {
+	return strings.EqualFold(path.Ext(p), ".go")
+}
+
+// RevalidateExhaustiveScope enforces all 4 F-004 preconditions before promoting an exhaustive
+// graph claim to EpistemicConfirmed:
+//  1. Complete, non-hint-only graph with AuthoritativeEnumeration.
+//  2. Live workspace walk + content hash confirms zero unindexed new files, zero missing files,
+//     and zero content-hash drift anywhere in the workspace/scope (even in previously unrelated files).
+//  3. Authoritative Go AST extractor coverage for code files (regex heuristic non-Go files or
+//     failed Go AST parses downgrade exhaustiveConfirmed to false).
+//  4. RevalidatePositivePaths passes for scopePaths.
+func RevalidateExhaustiveScope(
+	sb *sandbox.Sandbox,
+	g *types.ProjectKnowledgeGraph,
+	scopePaths []string,
+	maxFiles int,
+) (exhaustiveConfirmed bool, closureValid bool, inventoryDrifted bool, stalePaths []string, warnings []string) {
+	if sb == nil || g == nil {
+		return false, false, true, normalizeSourcePaths(scopePaths...), []string{"knowledge graph or sandbox unavailable"}
+	}
+	if maxFiles <= 0 {
+		maxFiles = defaultGraphMaxFiles
+	}
+
+	graphComplete := g.Complete && g.AuthoritativeEnumeration && !g.HintOnly
+	if !g.Complete {
+		warnings = appendUniqueWarning(warnings, "knowledge graph is incomplete; exhaustive claim downgraded")
+	}
+	if !g.AuthoritativeEnumeration {
+		warnings = appendUniqueWarning(warnings, "workspace enumeration is not authoritative; exhaustive claim downgraded")
+	}
+	if g.HintOnly {
+		warnings = appendUniqueWarning(warnings, "knowledge graph is hint-only; exhaustive claim downgraded")
+	}
+
+	staleSet := make(map[string]bool)
+	closureValid, posStale := RevalidatePositivePaths(sb, g, scopePaths)
+	for _, sp := range posStale {
+		staleSet[sp] = true
+	}
+	if !closureValid {
+		warnings = appendUniqueWarning(warnings, "one or more scope files are stale or unverified")
+	}
+
+	if g.DenyPolicyDigest != sb.DenyPolicyDigest() {
+		inventoryDrifted = true
+		warnings = appendUniqueWarning(warnings, "sandbox deny policy changed since graph sync")
+	}
+
+	entries, truncated, err := sb.WalkWorkspaceFiles(maxFiles)
+	if err != nil {
+		inventoryDrifted = true
+		warnings = appendUniqueWarning(warnings, fmt.Sprintf("live workspace walk failed: %s", sanitizeText(err.Error(), 200)))
+	} else {
+		if truncated {
+			inventoryDrifted = true
+			warnings = appendUniqueWarning(warnings, "live workspace walk truncated; exhaustive inventory unverified")
+		}
+		liveSet := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			liveSet[e.RelPath] = true
+			fs, indexed := g.Files[e.RelPath]
+			if !indexed {
+				inventoryDrifted = true
+				staleSet[e.RelPath] = true
+				warnings = appendUniqueWarning(warnings, "unindexed workspace file detected since graph sync")
+				continue
+			}
+			liveSHA, herr := sb.HashWorkspaceFile(e.RelPath)
+			if herr != nil || !fs.ContentDigestVerified || fs.ContentSHA256 == "" || fs.Stale || liveSHA != fs.ContentSHA256 {
+				inventoryDrifted = true
+				staleSet[e.RelPath] = true
+				warnings = appendUniqueWarning(warnings, "workspace file content drifted since graph sync")
+			}
+		}
+		if !truncated {
+			for indexedPath := range g.Files {
+				if !liveSet[indexedPath] {
+					inventoryDrifted = true
+					staleSet[indexedPath] = true
+					warnings = appendUniqueWarning(warnings, "indexed workspace file missing since graph sync")
+				}
+			}
+		}
+	}
+
+	hasHeuristicCode := false
+	hasFailedGoAST := false
+	hasMarkdownInScope := false
+
+	for p, fs := range g.Files {
+		if fs.ExtractorKind == ExtractorRegexHeuristic {
+			hasHeuristicCode = true
+		}
+		if isGoFilePath(p) && fs.ExtractorKind != ExtractorGoAST {
+			hasFailedGoAST = true
+		}
+	}
+	for _, sp := range normalizeSourcePaths(scopePaths...) {
+		if fs, ok := g.Files[sp]; ok {
+			if fs.ExtractorKind == ExtractorMarkdown {
+				hasMarkdownInScope = true
+			}
+			if fs.ExtractorKind == ExtractorRegexHeuristic {
+				hasHeuristicCode = true
+			}
+		}
+	}
+
+	if hasHeuristicCode {
+		warnings = appendUniqueWarning(warnings, "extractor coverage is heuristic for non-Go files")
+	}
+	if hasFailedGoAST {
+		warnings = appendUniqueWarning(warnings, "one or more Go files failed authoritative Go AST extraction")
+	}
+	if hasMarkdownInScope {
+		warnings = appendUniqueWarning(warnings, "documentation markdown nodes cannot be promoted to CONFIRMED code facts")
+	}
+
+	if len(staleSet) > 0 {
+		stalePaths = make([]string, 0, len(staleSet))
+		for p := range staleSet {
+			stalePaths = append(stalePaths, p)
+		}
+		sort.Strings(stalePaths)
+	}
+
+	exhaustiveConfirmed = graphComplete &&
+		closureValid &&
+		!inventoryDrifted &&
+		!hasHeuristicCode &&
+		!hasFailedGoAST &&
+		!hasMarkdownInScope
+
+	return exhaustiveConfirmed, closureValid, inventoryDrifted, stalePaths, warnings
+}

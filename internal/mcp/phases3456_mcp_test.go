@@ -371,6 +371,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	wantTools := []string{
 		"verify_start", "verify_status", "verify_reverify", "verify_cancel", "verify_models",
 		"verify_baseline", "verify_findings", "verify_discuss", "verify_decide", "verify_tasks",
+		"verify_project",
 	}
 	if !slices.Equal(gotTools, wantTools) {
 		t.Fatalf("tools/list = %v, want %v", gotTools, wantTools)

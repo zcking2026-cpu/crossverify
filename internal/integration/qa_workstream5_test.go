@@ -355,12 +355,13 @@ func TestE2ECompiledBinaryMCPStdioSmoke(t *testing.T) {
 		"verify_discuss",
 		"verify_decide",
 		"verify_tasks",
+		"verify_project",
 	}
 	if len(toolNames) < len(wantCorePrefix) || !slices.Equal(toolNames[:len(wantCorePrefix)], wantCorePrefix) {
 		t.Fatalf("binary tools/list prefix = %v, want prefix %v", toolNames, wantCorePrefix)
 	}
 	if !slices.Equal(toolNames, wantAllTools) {
-		t.Fatalf("binary tools/list = %v, want exact 10-tool list %v", toolNames, wantAllTools)
+		t.Fatalf("binary tools/list = %v, want exact 11-tool list %v", toolNames, wantAllTools)
 	}
 	if len(toolNames) != len(byToolName) {
 		t.Fatalf("binary tools/list contains duplicate tool names: %v", toolNames)
@@ -376,6 +377,7 @@ func TestE2ECompiledBinaryMCPStdioSmoke(t *testing.T) {
 		"verify_discuss":  {"action", "audit_id"},
 		"verify_decide":   {"action", "audit_id"},
 		"verify_tasks":    {"action", "audit_id"},
+		"verify_project":  {"action", "workspace_path"},
 	}
 	for name, wantReq := range wantRequired {
 		schema, _ := byToolName[name]["inputSchema"].(map[string]any)

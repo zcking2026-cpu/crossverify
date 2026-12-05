@@ -1,6 +1,7 @@
 package types
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
@@ -430,5 +431,651 @@ func TestCloneCostLedgerSnapshot(t *testing.T) {
 	empty := CloneCostLedgerSnapshot(CostLedgerSnapshot{Entries: []CostEntry{}})
 	if empty.Entries == nil || len(empty.Entries) != 0 {
 		t.Fatalf("expected empty Entries to remain non-nil empty, got %#v", empty.Entries)
+	}
+}
+
+func TestCloneEffectiveWorkflowPlan(t *testing.T) {
+	orig := EffectiveWorkflowPlan{
+		PlanVersion:              CurrentWorkflowPlanVersion,
+		TaskType:                 TaskFeatureImplementation,
+		Depth:                    WorkflowDepthDeep,
+		AuditType:                AuditCodeDelivery,
+		UnderstandingDepth:       "deep",
+		EnableDiscovery:          true,
+		EnableImpactAnalysis:     true,
+		RecommendedRoles:         []string{"architect", "security"},
+		SuggestedMaxDebateRounds: 3,
+		UseKnowledgeGraph:        true,
+		EffectiveAutonomyMode:    "supervised",
+		Rationale:                "full check",
+	}
+	cloned := CloneEffectiveWorkflowPlan(orig)
+	if !reflect.DeepEqual(orig, cloned) {
+		t.Fatalf("cloned mismatch: got %#v, want %#v", cloned, orig)
+	}
+	cloned.RecommendedRoles[0] = "mutated"
+	if orig.RecommendedRoles[0] != "architect" {
+		t.Fatalf("mutating cloned EffectiveWorkflowPlan mutated original: %#v", orig)
+	}
+
+	if got := CloneEffectiveWorkflowPlan(EffectiveWorkflowPlan{}); got.RecommendedRoles != nil {
+		t.Fatalf("expected nil RecommendedRoles to remain nil, got %#v", got.RecommendedRoles)
+	}
+	empty := CloneEffectiveWorkflowPlan(EffectiveWorkflowPlan{RecommendedRoles: []string{}})
+	if empty.RecommendedRoles == nil || len(empty.RecommendedRoles) != 0 {
+		t.Fatalf("expected empty RecommendedRoles to remain non-nil empty, got %#v", empty.RecommendedRoles)
+	}
+}
+
+func TestCloneKnowledgeNodeEdgeAndGraph(t *testing.T) {
+	now := time.Unix(1700000600, 0).UTC()
+	node := KnowledgeNode{
+		ID:          "node-1",
+		Kind:        NodeFunction,
+		Name:        "Handle",
+		Module:      "internal/intel",
+		Path:        "internal/intel/graph.go",
+		Line:        42,
+		Signature:   "func Handle() error",
+		Exported:    true,
+		Summary:     "handles requests",
+		SourcePaths: []string{"internal/intel/graph.go"},
+		Stale:       false,
+		Metadata:    map[string]string{"owner": "core"},
+	}
+	clonedNode := CloneKnowledgeNode(node)
+	if !reflect.DeepEqual(node, clonedNode) {
+		t.Fatalf("cloned node mismatch: got %#v, want %#v", clonedNode, node)
+	}
+	clonedNode.SourcePaths[0] = "other.go"
+	clonedNode.Metadata["owner"] = "mutated"
+	clonedNode.Metadata["extra"] = "added"
+	if node.SourcePaths[0] != "internal/intel/graph.go" || node.Metadata["owner"] != "core" || len(node.Metadata) != 1 {
+		t.Fatalf("mutating cloned KnowledgeNode mutated original: %#v", node)
+	}
+
+	edge := KnowledgeEdge{
+		ID:          "edge-1",
+		Kind:        EdgeCalls,
+		FromID:      "node-1",
+		ToID:        "node-2",
+		SourcePaths: []string{"internal/intel/graph.go"},
+		Confidence:  0.95,
+		Tombstoned:  false,
+		Metadata:    map[string]string{"callsite": "45"},
+	}
+	clonedEdge := CloneKnowledgeEdge(edge)
+	if !reflect.DeepEqual(edge, clonedEdge) {
+		t.Fatalf("cloned edge mismatch: got %#v, want %#v", clonedEdge, edge)
+	}
+	clonedEdge.SourcePaths[0] = "changed.go"
+	clonedEdge.Metadata["callsite"] = "99"
+	clonedEdge.Metadata["new"] = "x"
+	if edge.SourcePaths[0] != "internal/intel/graph.go" || edge.Metadata["callsite"] != "45" || len(edge.Metadata) != 1 {
+		t.Fatalf("mutating cloned KnowledgeEdge mutated original: %#v", edge)
+	}
+
+	graph := ProjectKnowledgeGraph{
+		WorkspaceHash:            "ws-hash",
+		WorkspacePath:            "/repo",
+		Generation:               5,
+		DenyPolicyDigest:         "deny-sha",
+		Complete:                 true,
+		HintOnly:                 false,
+		AuthoritativeEnumeration: true,
+		SourceSnapshotDigest:     "snap-sha",
+		Files: map[string]KnowledgeFileState{
+			"internal/intel/graph.go": {
+				Path:                  "internal/intel/graph.go",
+				Language:              "go",
+				ExtractorKind:         "go_ast",
+				Size:                  1024,
+				ModTimeUnixNano:       1700000600000000000,
+				ContentSHA256:         "file-sha",
+				ContentDigestVerified: true,
+				IndexedAt:             now,
+			},
+		},
+		Nodes: map[string]KnowledgeNode{
+			"node-1": node,
+		},
+		Edges:             []KnowledgeEdge{edge},
+		PurgedDeniedCount: 2,
+		Warnings:          []string{"warn-1"},
+		SyncedAt:          now,
+	}
+	clonedGraph := CloneProjectKnowledgeGraph(graph)
+	if !reflect.DeepEqual(graph, clonedGraph) {
+		t.Fatalf("cloned graph mismatch: got %#v, want %#v", clonedGraph, graph)
+	}
+	clonedGraph.Files["new.go"] = KnowledgeFileState{Path: "new.go"}
+	fState := clonedGraph.Files["internal/intel/graph.go"]
+	fState.Stale = true
+	clonedGraph.Files["internal/intel/graph.go"] = fState
+	clonedGraph.Nodes["node-1"].SourcePaths[0] = "mutated.go"
+	clonedGraph.Nodes["node-1"].Metadata["owner"] = "mutated-graph"
+	clonedGraph.Nodes["node-2"] = KnowledgeNode{ID: "node-2"}
+	clonedGraph.Edges[0].SourcePaths[0] = "mutated-edge.go"
+	clonedGraph.Edges[0].Metadata["callsite"] = "999"
+	clonedGraph.Warnings[0] = "warn-mutated"
+
+	if len(graph.Files) != 1 || graph.Files["internal/intel/graph.go"].Stale ||
+		len(graph.Nodes) != 1 || graph.Nodes["node-1"].SourcePaths[0] != "internal/intel/graph.go" ||
+		graph.Nodes["node-1"].Metadata["owner"] != "core" ||
+		graph.Edges[0].SourcePaths[0] != "internal/intel/graph.go" ||
+		graph.Edges[0].Metadata["callsite"] != "45" ||
+		graph.Warnings[0] != "warn-1" {
+		t.Fatalf("mutating cloned ProjectKnowledgeGraph mutated original: %#v", graph)
+	}
+
+	nilGraph := CloneProjectKnowledgeGraph(ProjectKnowledgeGraph{WorkspaceHash: "nil"})
+	if nilGraph.Files != nil || nilGraph.Nodes != nil || nilGraph.Edges != nil || nilGraph.Warnings != nil {
+		t.Fatalf("expected nil collections to stay nil, got %#v", nilGraph)
+	}
+	emptyGraph := CloneProjectKnowledgeGraph(ProjectKnowledgeGraph{
+		WorkspaceHash: "empty",
+		Files:         map[string]KnowledgeFileState{},
+		Nodes:         map[string]KnowledgeNode{},
+		Edges:         []KnowledgeEdge{},
+		Warnings:      []string{},
+	})
+	if emptyGraph.Files == nil || emptyGraph.Nodes == nil || emptyGraph.Edges == nil || emptyGraph.Warnings == nil {
+		t.Fatalf("expected non-nil empty collections to stay non-nil, got %#v", emptyGraph)
+	}
+}
+
+func TestCloneCrossSessionRefAndGraphQueryResult(t *testing.T) {
+	now := time.Unix(1700000700, 0).UTC()
+	ref := CrossSessionRef{
+		Kind:            "decision",
+		SourceAuditID:   "aud-1",
+		CanonicalID:     "dec-1",
+		RecordDigest:    "dig-1",
+		DigestKind:      "stored_record_digest",
+		StatusOrOutcome: "ACCEPT",
+		Severity:        "HIGH",
+		SafePaths:       []string{"internal/types/intel.go"},
+		RecordedAt:      now,
+	}
+	clonedRef := CloneCrossSessionRef(ref)
+	if !reflect.DeepEqual(ref, clonedRef) {
+		t.Fatalf("cloned ref mismatch: got %#v, want %#v", clonedRef, ref)
+	}
+	clonedRef.SafePaths[0] = "other.go"
+	if ref.SafePaths[0] != "internal/types/intel.go" {
+		t.Fatalf("mutating cloned CrossSessionRef mutated original: %#v", ref)
+	}
+
+	res := GraphQueryResult{
+		Kind:        QueryBlastRadius,
+		Target:      "internal/types",
+		TargetPaths: []string{"internal/types/intel.go"},
+		Nodes: []KnowledgeNode{
+			{ID: "n1", Kind: NodeFile, Name: "intel.go", SourcePaths: []string{"a.go"}, Metadata: map[string]string{"k": "v"}},
+		},
+		Edges: []KnowledgeEdge{
+			{ID: "e1", Kind: EdgeImports, FromID: "n1", ToID: "n2", SourcePaths: []string{"b.go"}, Metadata: map[string]string{"m": "1"}},
+		},
+		CrossSessionRefs: []CrossSessionRef{ref},
+		ClosureVerified:  true,
+		InventoryDrifted: false,
+		StalePaths:       []string{"stale.go"},
+		EpistemicTier:    EpistemicConfirmed,
+		Warnings:         []string{"w1"},
+	}
+	clonedRes := CloneGraphQueryResult(res)
+	if !reflect.DeepEqual(res, clonedRes) {
+		t.Fatalf("cloned query result mismatch: got %#v, want %#v", clonedRes, res)
+	}
+	clonedRes.TargetPaths[0] = "mut.go"
+	clonedRes.Nodes[0].SourcePaths[0] = "mut-n.go"
+	clonedRes.Nodes[0].Metadata["k"] = "mut-v"
+	clonedRes.Edges[0].SourcePaths[0] = "mut-e.go"
+	clonedRes.Edges[0].Metadata["m"] = "mut-1"
+	clonedRes.CrossSessionRefs[0].SafePaths[0] = "mut-ref.go"
+	clonedRes.StalePaths[0] = "mut-stale.go"
+	clonedRes.Warnings[0] = "mut-w"
+
+	if res.TargetPaths[0] != "internal/types/intel.go" ||
+		res.Nodes[0].SourcePaths[0] != "a.go" ||
+		res.Nodes[0].Metadata["k"] != "v" ||
+		res.Edges[0].SourcePaths[0] != "b.go" ||
+		res.Edges[0].Metadata["m"] != "1" ||
+		res.CrossSessionRefs[0].SafePaths[0] != "internal/types/intel.go" ||
+		res.StalePaths[0] != "stale.go" ||
+		res.Warnings[0] != "w1" {
+		t.Fatalf("mutating cloned GraphQueryResult mutated original: %#v", res)
+	}
+
+	nilRes := CloneGraphQueryResult(GraphQueryResult{Kind: QueryBlastRadius})
+	if nilRes.Nodes != nil || nilRes.Edges != nil || nilRes.CrossSessionRefs != nil {
+		t.Fatalf("expected nil slices to stay nil, got %#v", nilRes)
+	}
+	emptyRes := CloneGraphQueryResult(GraphQueryResult{
+		Kind:             QueryBlastRadius,
+		Nodes:            []KnowledgeNode{},
+		Edges:            []KnowledgeEdge{},
+		CrossSessionRefs: []CrossSessionRef{},
+	})
+	if emptyRes.Nodes == nil || emptyRes.Edges == nil || emptyRes.CrossSessionRefs == nil {
+		t.Fatalf("expected empty slices to stay non-nil, got %#v", emptyRes)
+	}
+}
+
+func TestCloneUnderstandingClaimAndProjectUnderstanding(t *testing.T) {
+	now := time.Unix(1700000800, 0).UTC()
+	makeClaim := func(id string) UnderstandingClaim {
+		return UnderstandingClaim{
+			ID:            id,
+			Statement:     "stmt-" + id,
+			EpistemicTier: EpistemicConfirmed,
+			SourceKind:    "ast_code",
+			EvidenceRefs:  []string{"ev-" + id},
+		}
+	}
+
+	claim := makeClaim("c1")
+	clonedClaim := CloneUnderstandingClaim(claim)
+	if !reflect.DeepEqual(claim, clonedClaim) {
+		t.Fatalf("cloned claim mismatch: got %#v, want %#v", clonedClaim, claim)
+	}
+	clonedClaim.EvidenceRefs[0] = "mutated"
+	if claim.EvidenceRefs[0] != "ev-c1" {
+		t.Fatalf("mutating cloned UnderstandingClaim mutated original: %#v", claim)
+	}
+
+	orig := ProjectUnderstanding{
+		WorkspaceHash:          "ws-1",
+		PurposeSummary:         "cross-model verifier",
+		ConfirmedFacts:         []UnderstandingClaim{makeClaim("cf")},
+		DocumentedRequirements: []UnderstandingClaim{makeClaim("dr")},
+		InferredRequirements:   []UnderstandingClaim{makeClaim("ir")},
+		UnverifiedAssumptions:  []UnderstandingClaim{makeClaim("ua")},
+		KnownGaps:              []UnderstandingClaim{makeClaim("kg")},
+		Modules: []ModuleSummary{
+			{
+				Module:          "internal/types",
+				Language:        "go",
+				FileCount:       5,
+				TestFileCount:   3,
+				ExportedSymbols: 40,
+				Imports:         []string{"time"},
+				SourcePaths:     []string{"internal/types/intel.go"},
+			},
+		},
+		Entrypoints: []string{"cmd/crossverify/main.go"},
+		APIs: []KnowledgeNode{
+			{ID: "api-1", Kind: NodeAPI, Name: "verify_start", SourcePaths: []string{"a.go"}, Metadata: map[string]string{"k": "1"}},
+		},
+		DataModels: []KnowledgeNode{
+			{ID: "dm-1", Kind: NodeDataModel, Name: "Session", SourcePaths: []string{"b.go"}, Metadata: map[string]string{"k": "2"}},
+		},
+		TestingProfile: TestingProfile{
+			TotalTestFiles:     10,
+			TotalTestFunctions: 55,
+			TestedModules:      []string{"internal/types"},
+			UntestedModules:    []string{"cmd/crossverify"},
+			EpistemicTier:      EpistemicConfirmed,
+		},
+		HistoricalDecisions: []CrossSessionRef{
+			{Kind: "decision", SourceAuditID: "aud-1", CanonicalID: "dec-1", SafePaths: []string{"a.go"}, RecordedAt: now},
+		},
+		ClosureVerified:  true,
+		InventoryDrifted: false,
+		StalePaths:       []string{"s.go"},
+		Warnings:         []string{"w1"},
+		GeneratedAt:      now,
+	}
+
+	cloned := CloneProjectUnderstanding(orig)
+	if !reflect.DeepEqual(orig, cloned) {
+		t.Fatalf("cloned understanding mismatch: got %#v, want %#v", cloned, orig)
+	}
+
+	cloned.ConfirmedFacts[0].EvidenceRefs[0] = "m1"
+	cloned.DocumentedRequirements[0].EvidenceRefs[0] = "m2"
+	cloned.InferredRequirements[0].EvidenceRefs[0] = "m3"
+	cloned.UnverifiedAssumptions[0].EvidenceRefs[0] = "m4"
+	cloned.KnownGaps[0].EvidenceRefs[0] = "m5"
+	cloned.Modules[0].Imports[0] = "mut-imp"
+	cloned.Modules[0].SourcePaths[0] = "mut-src"
+	cloned.Entrypoints[0] = "mut-entry"
+	cloned.APIs[0].SourcePaths[0] = "mut-api"
+	cloned.APIs[0].Metadata["k"] = "mut-1"
+	cloned.DataModels[0].SourcePaths[0] = "mut-dm"
+	cloned.DataModels[0].Metadata["k"] = "mut-2"
+	cloned.TestingProfile.TestedModules[0] = "mut-tested"
+	cloned.TestingProfile.UntestedModules[0] = "mut-untested"
+	cloned.HistoricalDecisions[0].SafePaths[0] = "mut-dec"
+	cloned.StalePaths[0] = "mut-stale"
+	cloned.Warnings[0] = "mut-warn"
+
+	if orig.ConfirmedFacts[0].EvidenceRefs[0] != "ev-cf" ||
+		orig.DocumentedRequirements[0].EvidenceRefs[0] != "ev-dr" ||
+		orig.InferredRequirements[0].EvidenceRefs[0] != "ev-ir" ||
+		orig.UnverifiedAssumptions[0].EvidenceRefs[0] != "ev-ua" ||
+		orig.KnownGaps[0].EvidenceRefs[0] != "ev-kg" ||
+		orig.Modules[0].Imports[0] != "time" ||
+		orig.Modules[0].SourcePaths[0] != "internal/types/intel.go" ||
+		orig.Entrypoints[0] != "cmd/crossverify/main.go" ||
+		orig.APIs[0].SourcePaths[0] != "a.go" ||
+		orig.APIs[0].Metadata["k"] != "1" ||
+		orig.DataModels[0].SourcePaths[0] != "b.go" ||
+		orig.DataModels[0].Metadata["k"] != "2" ||
+		orig.TestingProfile.TestedModules[0] != "internal/types" ||
+		orig.TestingProfile.UntestedModules[0] != "cmd/crossverify" ||
+		orig.HistoricalDecisions[0].SafePaths[0] != "a.go" ||
+		orig.StalePaths[0] != "s.go" ||
+		orig.Warnings[0] != "w1" {
+		t.Fatalf("mutating cloned ProjectUnderstanding mutated original: %#v", orig)
+	}
+
+	nilPU := CloneProjectUnderstanding(ProjectUnderstanding{WorkspaceHash: "nil"})
+	if nilPU.ConfirmedFacts != nil || nilPU.Modules != nil || nilPU.APIs != nil || nilPU.HistoricalDecisions != nil {
+		t.Fatalf("expected nil slices to remain nil, got %#v", nilPU)
+	}
+	emptyPU := CloneProjectUnderstanding(ProjectUnderstanding{
+		WorkspaceHash:       "empty",
+		ConfirmedFacts:      []UnderstandingClaim{},
+		Modules:             []ModuleSummary{},
+		APIs:                []KnowledgeNode{},
+		HistoricalDecisions: []CrossSessionRef{},
+	})
+	if emptyPU.ConfirmedFacts == nil || emptyPU.Modules == nil || emptyPU.APIs == nil || emptyPU.HistoricalDecisions == nil {
+		t.Fatalf("expected empty slices to remain non-nil, got %#v", emptyPU)
+	}
+}
+
+func TestCloneDiscoveryOpportunity(t *testing.T) {
+	orig := DiscoveryOpportunity{
+		ID:                      "opp-1",
+		Title:                   "Add incremental cache",
+		Perspective:             PerspectivePerformance,
+		EvolutionCategory:       RiskPerformanceBottlenecks,
+		EpistemicTier:           EpistemicStronglySupported,
+		WhatIsMissing:           "file digest cache",
+		WhyItMatters:            "reduces scan latency",
+		AffectedWorkflow:        "graph sync",
+		EvidenceRefs:            []string{"internal/intel/graph.go:10"},
+		ConsequenceIfUnresolved: "slow startup",
+		RecommendedSolution:     "cache file hashes",
+		EstimatedCost:           "low",
+		ExpectedBenefit:         "high",
+		Assumptions:             []string{"mtime changes on write"},
+		UserValue:               4,
+		EngineeringImpact:       5,
+		ImplementationCost:      2,
+		TechnicalRisk:           1,
+		Confidence:              0.85,
+		PriorityScore:           8.2,
+	}
+	cloned := CloneDiscoveryOpportunity(orig)
+	if !reflect.DeepEqual(orig, cloned) {
+		t.Fatalf("cloned opportunity mismatch: got %#v, want %#v", cloned, orig)
+	}
+	cloned.EvidenceRefs[0] = "mut-ev"
+	cloned.Assumptions[0] = "mut-assump"
+	if orig.EvidenceRefs[0] != "internal/intel/graph.go:10" || orig.Assumptions[0] != "mtime changes on write" {
+		t.Fatalf("mutating cloned DiscoveryOpportunity mutated original: %#v", orig)
+	}
+}
+
+func TestCloneImpactDimensionDetailAndSystemImpactReport(t *testing.T) {
+	now := time.Unix(1700000900, 0).UTC()
+	makeDim := func(name string) ImpactDimensionDetail {
+		return ImpactDimensionDetail{
+			Dimension:     name,
+			Severity:      "medium",
+			EpistemicTier: EpistemicConfirmed,
+			Summary:       "summary-" + name,
+			AffectedItems: []string{"item-" + name},
+			EvidenceRefs:  []string{"ev-" + name},
+		}
+	}
+
+	dim := makeDim("related_modules")
+	clonedDim := CloneImpactDimensionDetail(dim)
+	if !reflect.DeepEqual(dim, clonedDim) {
+		t.Fatalf("cloned dimension mismatch: got %#v, want %#v", clonedDim, dim)
+	}
+	clonedDim.AffectedItems[0] = "mut-item"
+	clonedDim.EvidenceRefs[0] = "mut-ev"
+	if dim.AffectedItems[0] != "item-related_modules" || dim.EvidenceRefs[0] != "ev-related_modules" {
+		t.Fatalf("mutating cloned ImpactDimensionDetail mutated original: %#v", dim)
+	}
+
+	orig := SystemImpactReport{
+		WorkspaceHash:         "ws-hash",
+		TargetPaths:           []string{"internal/types/intel.go"},
+		ProposedChange:        "add intel types",
+		RelatedModules:        makeDim("related_modules"),
+		PublicInterfaces:      makeDim("public_interfaces"),
+		ExistingBehavior:      makeDim("existing_behavior"),
+		DataStructures:        makeDim("data_structures"),
+		Dependencies:          makeDim("dependencies"),
+		AffectedTests:         makeDim("affected_tests"),
+		Performance:           makeDim("performance"),
+		UserExperience:        makeDim("user_experience"),
+		BackwardCompatibility: makeDim("backward_compatibility"),
+		RequirementConflicts: []RequirementConflict{
+			{
+				ID:            "rc-1",
+				Summary:       "conflict",
+				SourceKind:    "decision",
+				ReferenceID:   "dec-1",
+				EvidenceRefs:  []string{"ev-rc1"},
+				EpistemicTier: EpistemicStronglySupported,
+			},
+		},
+		SimplificationOpportunities: []SimplificationOpportunity{
+			{
+				ID:              "simp-1",
+				Summary:         "consolidate helper",
+				AffectedPaths:   []string{"a.go"},
+				ExpectedBenefit: "less duplication",
+				EpistemicTier:   EpistemicInferred,
+			},
+		},
+		CrossSessionRefs: []CrossSessionRef{
+			{Kind: "finding", SourceAuditID: "aud-2", CanonicalID: "f-1", SafePaths: []string{"b.go"}, RecordedAt: now},
+		},
+		ClosureVerified:  true,
+		InventoryDrifted: false,
+		StalePaths:       []string{"stale.go"},
+		Warnings:         []string{"warn-1"},
+		GeneratedAt:      now,
+	}
+
+	cloned := CloneSystemImpactReport(orig)
+	if !reflect.DeepEqual(orig, cloned) {
+		t.Fatalf("cloned impact report mismatch: got %#v, want %#v", cloned, orig)
+	}
+
+	cloned.TargetPaths[0] = "mut-target"
+	dims := []*ImpactDimensionDetail{
+		&cloned.RelatedModules,
+		&cloned.PublicInterfaces,
+		&cloned.ExistingBehavior,
+		&cloned.DataStructures,
+		&cloned.Dependencies,
+		&cloned.AffectedTests,
+		&cloned.Performance,
+		&cloned.UserExperience,
+		&cloned.BackwardCompatibility,
+	}
+	for _, d := range dims {
+		d.AffectedItems[0] = "mut-item"
+		d.EvidenceRefs[0] = "mut-ev"
+	}
+	cloned.RequirementConflicts[0].EvidenceRefs[0] = "mut-rc"
+	cloned.SimplificationOpportunities[0].AffectedPaths[0] = "mut-simp"
+	cloned.CrossSessionRefs[0].SafePaths[0] = "mut-ref"
+	cloned.StalePaths[0] = "mut-stale"
+	cloned.Warnings[0] = "mut-warn"
+
+	origDims := []struct {
+		name string
+		val  ImpactDimensionDetail
+	}{
+		{"related_modules", orig.RelatedModules},
+		{"public_interfaces", orig.PublicInterfaces},
+		{"existing_behavior", orig.ExistingBehavior},
+		{"data_structures", orig.DataStructures},
+		{"dependencies", orig.Dependencies},
+		{"affected_tests", orig.AffectedTests},
+		{"performance", orig.Performance},
+		{"user_experience", orig.UserExperience},
+		{"backward_compatibility", orig.BackwardCompatibility},
+	}
+	for _, d := range origDims {
+		if d.val.AffectedItems[0] != "item-"+d.name || d.val.EvidenceRefs[0] != "ev-"+d.name {
+			t.Fatalf("mutating cloned %s mutated original: %#v", d.name, d.val)
+		}
+	}
+	if orig.TargetPaths[0] != "internal/types/intel.go" ||
+		orig.RequirementConflicts[0].EvidenceRefs[0] != "ev-rc1" ||
+		orig.SimplificationOpportunities[0].AffectedPaths[0] != "a.go" ||
+		orig.CrossSessionRefs[0].SafePaths[0] != "b.go" ||
+		orig.StalePaths[0] != "stale.go" ||
+		orig.Warnings[0] != "warn-1" {
+		t.Fatalf("mutating cloned SystemImpactReport mutated original: %#v", orig)
+	}
+
+	nilRep := CloneSystemImpactReport(SystemImpactReport{WorkspaceHash: "nil"})
+	if nilRep.RequirementConflicts != nil || nilRep.SimplificationOpportunities != nil || nilRep.CrossSessionRefs != nil {
+		t.Fatalf("expected nil slices to remain nil, got %#v", nilRep)
+	}
+	emptyRep := CloneSystemImpactReport(SystemImpactReport{
+		WorkspaceHash:               "empty",
+		RequirementConflicts:        []RequirementConflict{},
+		SimplificationOpportunities: []SimplificationOpportunity{},
+		CrossSessionRefs:            []CrossSessionRef{},
+	})
+	if emptyRep.RequirementConflicts == nil || emptyRep.SimplificationOpportunities == nil || emptyRep.CrossSessionRefs == nil {
+		t.Fatalf("expected empty slices to remain non-nil, got %#v", emptyRep)
+	}
+}
+
+func TestIntelEnumsAndJSONRoundTrip(t *testing.T) {
+	if got := len(AllTaskTypes()); got != 12 {
+		t.Fatalf("AllTaskTypes() len = %d, want 12", got)
+	}
+	for _, v := range AllTaskTypes() {
+		if !v.IsValid() {
+			t.Fatalf("TaskType %q expected valid", v)
+		}
+	}
+	if TaskType("UNKNOWN").IsValid() {
+		t.Fatalf("unknown TaskType unexpectedly valid")
+	}
+
+	if got := len(AllWorkflowDepths()); got != 3 {
+		t.Fatalf("AllWorkflowDepths() len = %d, want 3", got)
+	}
+	for _, v := range AllWorkflowDepths() {
+		if !v.IsValid() {
+			t.Fatalf("WorkflowDepth %q expected valid", v)
+		}
+	}
+	if WorkflowDepth("invalid").IsValid() {
+		t.Fatalf("invalid WorkflowDepth unexpectedly valid")
+	}
+
+	if got := len(AllEpistemicTiers()); got != 4 {
+		t.Fatalf("AllEpistemicTiers() len = %d, want 4", got)
+	}
+	for _, v := range AllEpistemicTiers() {
+		if !v.IsValid() {
+			t.Fatalf("EpistemicTier %q expected valid", v)
+		}
+	}
+	if EpistemicTier("GUESS").IsValid() {
+		t.Fatalf("invalid EpistemicTier unexpectedly valid")
+	}
+
+	if got := len(AllGraphNodeKinds()); got != 14 {
+		t.Fatalf("AllGraphNodeKinds() len = %d, want 14", got)
+	}
+	for _, v := range AllGraphNodeKinds() {
+		if !v.IsValid() {
+			t.Fatalf("GraphNodeKind %q expected valid", v)
+		}
+	}
+	if GraphNodeKind("unknown").IsValid() {
+		t.Fatalf("invalid GraphNodeKind unexpectedly valid")
+	}
+
+	if got := len(AllGraphEdgeKinds()); got != 13 {
+		t.Fatalf("AllGraphEdgeKinds() len = %d, want 13", got)
+	}
+	for _, v := range AllGraphEdgeKinds() {
+		if !v.IsValid() {
+			t.Fatalf("GraphEdgeKind %q expected valid", v)
+		}
+	}
+	if GraphEdgeKind("unknown").IsValid() {
+		t.Fatalf("invalid GraphEdgeKind unexpectedly valid")
+	}
+
+	if got := len(AllGraphQueryKinds()); got != 7 {
+		t.Fatalf("AllGraphQueryKinds() len = %d, want 7", got)
+	}
+	for _, v := range AllGraphQueryKinds() {
+		if !v.IsValid() {
+			t.Fatalf("GraphQueryKind %q expected valid", v)
+		}
+	}
+	if GraphQueryKind("unknown").IsValid() {
+		t.Fatalf("invalid GraphQueryKind unexpectedly valid")
+	}
+
+	if got := len(AllDiscoveryPerspectives()); got != 10 {
+		t.Fatalf("AllDiscoveryPerspectives() len = %d, want 10", got)
+	}
+	for _, v := range AllDiscoveryPerspectives() {
+		if !v.IsValid() {
+			t.Fatalf("DiscoveryPerspective %q expected valid", v)
+		}
+	}
+	if DiscoveryPerspective("unknown").IsValid() {
+		t.Fatalf("invalid DiscoveryPerspective unexpectedly valid")
+	}
+
+	if got := len(AllEvolutionRiskCategories()); got != 11 {
+		t.Fatalf("AllEvolutionRiskCategories() len = %d, want 11", got)
+	}
+	for _, v := range AllEvolutionRiskCategories() {
+		if !v.IsValid() {
+			t.Fatalf("EvolutionRiskCategory %q expected valid", v)
+		}
+	}
+	if EvolutionRiskCategory("unknown").IsValid() {
+		t.Fatalf("invalid EvolutionRiskCategory unexpectedly valid")
+	}
+
+	now := time.Unix(1700001000, 0).UTC()
+	summary := KnowledgeGraphSummary{
+		WorkspaceHash:            "ws",
+		Generation:               2,
+		DenyPolicyDigest:         "deny",
+		Complete:                 true,
+		AuthoritativeEnumeration: true,
+		FileCount:                12,
+		NodeCount:                48,
+		EdgeCount:                90,
+		StaleNodeCount:           1,
+		PurgedDeniedCount:        3,
+		SyncedAt:                 now,
+	}
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("marshal KnowledgeGraphSummary: %v", err)
+	}
+	var decoded KnowledgeGraphSummary
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal KnowledgeGraphSummary: %v", err)
+	}
+	if !reflect.DeepEqual(summary, decoded) {
+		t.Fatalf("KnowledgeGraphSummary round-trip mismatch: got %#v, want %#v", decoded, summary)
 	}
 }

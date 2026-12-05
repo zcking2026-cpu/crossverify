@@ -92,13 +92,14 @@ func (s *orchestratorTestSeams) fireOnCancelBeforeReload(auditID string) {
 type Service struct {
 	*orchestratorTestSeams
 
-	cfg           *config.Config
-	store         *session.Store
-	collabStore   *session.CollabStore
-	baselineStore *session.BaselineStore
-	idempStore    *session.IdempotencyStore
-	profileStore  *session.ProfileStore
-	engines       *engine.Registry
+	cfg            *config.Config
+	store          *session.Store
+	collabStore    *session.CollabStore
+	baselineStore  *session.BaselineStore
+	idempStore     *session.IdempotencyStore
+	profileStore   *session.ProfileStore
+	knowledgeStore *session.KnowledgeStore
+	engines        *engine.Registry
 
 	locks       *session.KeyedMutex
 	jobs        *jobManager
@@ -110,6 +111,7 @@ type Service struct {
 	baseline    *baselineCoordinator
 	findings    *findingsCoordinator
 	tasks       *tasksCoordinator
+	intel       *intelCoordinator
 }
 
 func New(cfg *config.Config, store *session.Store, engines *engine.Registry, promptBuilder *prompts.Builder) *Service {
@@ -127,6 +129,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	baselineStore := session.NewBaselineStore(sessionsDir)
 	idempStore := session.NewIdempotencyStore(sessionsDir)
 	profileStore := session.NewProfileStore(sessionsDir)
+	knowledgeStore := session.NewKnowledgeStore(sessionsDir)
 	locks := session.NewKeyedMutex()
 	jobs := newJobManagerWithStore(store)
 	seams := &orchestratorTestSeams{}
@@ -175,6 +178,8 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	findings := newFindingsCoordinator(cfg, store, collabStore)
 	findings.setProfileStore(profileStore)
 	tasks := newTasksCoordinator(cfg, store, collabStore)
+	intelCoord := newIntelCoordinator(cfg, store, collabStore, knowledgeStore, engines, sessionsDir)
+	coordinator.setIntelCoordinator(intelCoord)
 	return &Service{
 		orchestratorTestSeams: seams,
 		cfg:                   cfg,
@@ -183,6 +188,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		baselineStore:         baselineStore,
 		idempStore:            idempStore,
 		profileStore:          profileStore,
+		knowledgeStore:        knowledgeStore,
 		engines:               engines,
 		locks:                 locks,
 		jobs:                  jobs,
@@ -194,6 +200,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		baseline:              baseline,
 		findings:              findings,
 		tasks:                 tasks,
+		intel:                 intelCoord,
 	}
 }
 
@@ -300,6 +307,20 @@ func (s *Service) Findings(ctx context.Context, req transport.FindingsRequest) (
 
 func (s *Service) Tasks(ctx context.Context, req transport.TasksRequest) (*transport.TasksResponse, error) {
 	return s.tasks.Tasks(ctx, req)
+}
+
+func (s *Service) KnowledgeStore() *session.KnowledgeStore {
+	if s == nil {
+		return nil
+	}
+	return s.knowledgeStore
+}
+
+func (s *Service) Project(ctx context.Context, req transport.ProjectRequest, onProgress engine.ProgressCallback) (*transport.ProjectResponse, error) {
+	if s == nil || s.intel == nil {
+		return nil, errors.New("intelligence coordinator is not initialized")
+	}
+	return s.intel.Project(ctx, req, onProgress)
 }
 
 func (s *Service) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {

@@ -228,7 +228,10 @@ func (d *roundDispatcher) LaunchRound(
 	collabExists.Store(collabState != nil || sanitizePositiveBudget(opts.operationBudgetUSD) > 0 || sanitizePositiveBudget(meta.costBudgetUSD) > 0)
 	var costTouched atomic.Bool
 	costLedger := newAuditCostLedgerWithTouched(d.collabStore, meta.auditID, opts.operationBudgetUSD, meta.costBudgetUSD, collabState != nil, &costTouched)
-	egressPolicy := config.ResolveProjectEgressPolicy(d.cfg, sb.Root())
+	egressPolicy := opts.egressPolicyOverride
+	if egressPolicy == nil {
+		egressPolicy = config.ResolveProjectEgressPolicy(d.cfg, sb.Root())
+	}
 	nextRound := meta.totalRounds + 1
 
 	// Snapshot per-reviewer prompts and prior obligations BEFORE entering the background goroutine
@@ -254,6 +257,7 @@ func (d *roundDispatcher) LaunchRound(
 		priorBinding   *types.TranscriptRecipientBinding
 		origEffort     string
 		targetModel    types.ModelConfig
+		coldStart      bool
 	}
 	launchInputs := make([]reviewerLaunchInput, len(aliasesToRun))
 	nextSubstantive := meta.substantiveRound + 1
@@ -313,6 +317,7 @@ func (d *roundDispatcher) LaunchRound(
 			priorBinding:   priorBinding,
 			origEffort:     origEffort,
 			targetModel:    applyEffortCopy(st.Model, effForTarget),
+			coldStart:      coldStart || (opts.coldStartBy != nil && opts.coldStartBy[alias]),
 		}
 	}
 
@@ -371,6 +376,23 @@ func (d *roundDispatcher) LaunchRound(
 				parseRetries := map[int]int{}
 				rule1Retried := map[int]bool{}
 
+				if opts.expectedDenyPolicyDigest != "" {
+					livePol, perr := config.ResolveWorkspacePolicyStrict(d.cfg, meta.workspacePath)
+					if perr != nil {
+						results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: fmt.Errorf("live workspace policy check failed before send: %w", perr)}
+						return
+					}
+					liveSB, sberr := sandbox.New(filepath.FromSlash(livePol.CanonicalWorkspace), nil, livePol.DenyGlobs)
+					if sberr != nil {
+						results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: fmt.Errorf("live workspace sandbox check failed before send: %w", sberr)}
+						return
+					}
+					if liveSB.DenyPolicyDigest() != opts.expectedDenyPolicyDigest || sb.DenyPolicyDigest() != opts.expectedDenyPolicyDigest {
+						results[idx] = modelExecResult{alias: item.alias, origBaseline: item.origEffort, priorFindings: item.priorFindings, priorFailed: item.priorFailed, err: errors.New("workspace deny policy changed before outbound provider send; reverify required")}
+						return
+					}
+				}
+
 				out, err := eng.RunRound(jobCtx, engine.RoundRequest{
 					AuditID:               meta.auditID,
 					AttemptID:             opts.attemptID,
@@ -388,7 +410,7 @@ func (d *roundDispatcher) LaunchRound(
 					PriorDialect:          item.dialect,
 					PriorRecipientBinding: item.priorBinding,
 					PriorFailedCommands:   item.priorFailed,
-					ColdStart:             coldStart,
+					ColdStart:             item.coldStart,
 					TriageOnly:            opts.triageOnly,
 					MaxTurns:              opts.maxTurns,
 					SoftContextBytes:      d.cfg.Defaults.SoftContextBytes,
@@ -423,7 +445,7 @@ func (d *roundDispatcher) LaunchRound(
 							AuditType:                 meta.auditType,
 							DeliveryMode:              meta.deliveryMode,
 							TriageOnly:                opts.triageOnly,
-							ColdStart:                 coldStart,
+							ColdStart:                 item.coldStart,
 							WorkspaceRoot:             sb.Root(),
 							SubstantiveRound:          nextSubstantive,
 							MaxRounds:                 meta.maxRounds,
@@ -813,6 +835,9 @@ func commitCompletedRound(
 				VerifiedStage1Citations: st.VerifiedStage1Citations,
 			})
 		}
+		if opts.expectedDenyPolicyDigest != "" {
+			st.EvaluatedDenyPolicyDigest = opts.expectedDenyPolicyDigest
+		}
 	}
 
 	if reconcileSkippedReviewers(persisted, results, hostOutputs, opts, nextSubstantive) {
@@ -837,6 +862,9 @@ func commitCompletedRound(
 
 	persisted.TotalRounds++
 	persisted.LastRoundTriageOnly = opts.triageOnly
+	if opts.expectedDenyPolicyDigest != "" {
+		persisted.GraphContextDenyPolicyDigest = opts.expectedDenyPolicyDigest
+	}
 	if commitInlineRev && inlineRev != nil {
 		committed := *inlineRev
 		committed.Round = persisted.TotalRounds

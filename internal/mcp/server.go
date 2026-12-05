@@ -562,6 +562,15 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		resp, err := s.svc.Tasks(ctx, arg)
 		replyTool(resp, err)
 
+	case "verify_project":
+		var arg transport.ProjectRequest
+		if err := json.Unmarshal(params.Arguments, &arg); err != nil {
+			replyTool(nil, fmt.Errorf("invalid verify_project arguments: %w", err))
+			return
+		}
+		resp, err := s.svc.Project(ctx, arg, onProgress)
+		replyTool(resp, err)
+
 	default:
 		replyTool(nil, fmt.Errorf("unknown tool %q", params.Name))
 	}
@@ -640,9 +649,15 @@ func toolDefinitions() []map[string]any {
 					"wait_seconds":         map[string]any{"type": "integer", "minimum": 0, "maximum": 50},
 					"detail":               map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Optional response verbosity: 'full' (default) or 'compact'."},
 					"roles":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional reviewer role IDs to assign across reviewers."},
-					"baseline_id":          map[string]any{"type": "string", "description": "Optional baseline identifier for incremental review comparison."},
-					"cost_budget_usd":      map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap for this audit."},
-					"idempotency_key":      map[string]any{"type": "string", "description": "Optional idempotency key for safe start retries."},
+					"baseline_id":             map[string]any{"type": "string", "description": "Optional baseline identifier for incremental review comparison."},
+					"cost_budget_usd":         map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap for this audit."},
+					"task_type":               map[string]any{"type": "string", "enum": []string{"BUG_FIX", "FEATURE_IMPLEMENTATION", "FEATURE_EXTENSION", "REQUIREMENT_ANALYSIS", "ARCHITECTURE_REVIEW", "REFACTORING", "PERFORMANCE_OPTIMIZATION", "CODE_MAINTENANCE", "TEST_IMPROVEMENT", "DOCUMENTATION", "TECHNICAL_RESEARCH", "PRODUCT_IMPROVEMENT"}, "description": "Optional engineering task classification driving deterministic advisory workflow planning."},
+					"workflow_depth":          map[string]any{"type": "string", "enum": []string{"fast", "standard", "deep"}, "description": "Optional workflow thoroughness budget: 'fast', 'standard', or 'deep'."},
+					"include_discovery":       map[string]any{"type": "boolean", "description": "Optional override to enable or disable static multi-perspective feature discovery."},
+					"include_impact_analysis": map[string]any{"type": "boolean", "description": "Optional override to enable or disable static 9-dimension system impact analysis."},
+					"autonomy_mode":           map[string]any{"type": "string", "enum": []string{"advisory", "collaborative", "autonomous"}, "description": "Optional requested autonomy mode (tighten-only relative to operator config; Phase 2 performs zero workspace writes)."},
+					"use_knowledge_graph":     map[string]any{"type": "boolean", "description": "Optional flag enabling static ($0) deny-filtered Project Knowledge Graph context injection."},
+					"idempotency_key":         map[string]any{"type": "string", "description": "Optional idempotency key for safe start retries."},
 				},
 				"required": []string{"workspace_path", "objective"},
 			},
@@ -843,6 +858,36 @@ func toolDefinitions() []map[string]any {
 					"idempotency_key":     map[string]any{"type": "string", "description": "Optional idempotency key for safe retries of create/update/verify actions."},
 				},
 				"required": []string{"action", "audit_id"},
+			},
+		},
+		{
+			"name":        "verify_project",
+			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery, 9-dimension System Impact Analysis, and 7 structured Graph Queries (actions: sync, invalidate, query, understand, discover, impact). Defaults to deterministic static analysis ($0) with optional tool-free model synthesis (use_model=true on understand/discover/impact); strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":                  map[string]any{"type": "string", "enum": []string{"sync", "invalidate", "query", "understand", "discover", "impact"}, "description": "Project intelligence action to execute."},
+					"workspace_path":          map[string]any{"type": "string", "description": "Absolute path to the target repository/workspace root."},
+					"verify_content":          map[string]any{"type": "boolean", "description": "When true (default), verify file content digests during sync to detect same-mtime edits."},
+					"force_full":              map[string]any{"type": "boolean", "description": "When true, bypass incremental cache and perform a full workspace graph sync."},
+					"max_files":               map[string]any{"type": "integer", "minimum": 0, "description": "Optional maximum workspace files to index (0 uses default 2000; max 20000)."},
+					"paths":                   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional workspace-relative paths to invalidate for action='invalidate' (empty invalidates full graph while preserving cost ledger)."},
+					"query_kind":              map[string]any{"type": "string", "enum": []string{"modules_for_feature", "features_depending_on_module", "blast_radius", "decisions_for_scope", "prior_findings_for_scope", "tests_covering_scope", "open_tasks_for_scope"}, "description": "Structured graph query kind (required for action='query')."},
+					"target":                  map[string]any{"type": "string", "description": "Target feature, module, or path for action='query'."},
+					"target_paths":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative target paths for action='query' (e.g. blast_radius) or action='impact'."},
+					"focus_paths":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional workspace-relative paths to scope understand or discover analysis."},
+					"proposed_change":         map[string]any{"type": "string", "description": "Natural-language description of a proposed change for action='impact'."},
+					"perspectives":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional subset of discovery perspectives for action='discover' (functional_completeness, user_experience, product_opportunities, architecture, code_quality, reliability, performance, extensibility, maintainability, compatibility)."},
+					"include_evolution_risks": map[string]any{"type": "boolean", "description": "Optional toggle for long-term architectural evolution risks in action='discover'."},
+					"max_opportunities":       map[string]any{"type": "integer", "minimum": 0, "description": "Optional cap on returned discovery opportunities (0 uses default 20; max 100)."},
+					"max_depth":               map[string]any{"type": "integer", "minimum": 0, "description": "Optional graph traversal depth cap for blast_radius/impact queries (0 uses default 3; max 10)."},
+					"auto_sync":               map[string]any{"type": "boolean", "description": "When true (default), automatically sync an absent or policy-drifted knowledge graph before understand/discover/impact."},
+					"use_model":               map[string]any{"type": "boolean", "description": "Optional tool-free model synthesis opt-in for understand/discover/impact (default false; rejected on static-only sync/invalidate/query)."},
+					"models":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit configured model aliases or provider/model IDs when use_model=true."},
+					"cost_budget_usd":         map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap when use_model=true."},
+					"detail":                  map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Optional response verbosity: 'full' (default) or 'compact'."},
+				},
+				"required": []string{"action", "workspace_path"},
 			},
 		},
 	}

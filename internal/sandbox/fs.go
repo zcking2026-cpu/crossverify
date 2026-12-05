@@ -28,6 +28,9 @@ const (
 	MaxReadFileBytes       = 10 * 1024 * 1024
 	MaxLineBytes           = 4096
 	paginationReserveBytes = 128
+	maxGitIgnoreBytes      = 1024 * 1024
+	defaultWalkMaxFiles    = 2000
+	maxWalkMaxFiles        = 20000
 )
 
 var defaultDenyPatterns = []string{
@@ -64,6 +67,13 @@ type GrepMatch struct {
 	Path string `json:"path"`
 	Line int    `json:"line"`
 	Text string `json:"text"`
+}
+
+// WorkspaceFileEntry describes a regular, non-denied workspace file returned by WalkWorkspaceFiles.
+type WorkspaceFileEntry struct {
+	RelPath         string `json:"rel_path"`
+	Size            int64  `json:"size"`
+	ModTimeUnixNano int64  `json:"mod_time_unix_nano"`
 }
 
 type Sandbox struct {
@@ -125,13 +135,84 @@ func (s *Sandbox) TrustedCommandIDs() []string {
 	return ids
 }
 
-func loadSimpleGitIgnore(root string) []string {
-	data, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+// EffectiveDenyGlobs returns a canonical, sorted, deduplicated slice of lowercased trimmed
+// sensitive-file deny globs configured on this sandbox.
+func (s *Sandbox) EffectiveDenyGlobs() []string {
+	if s == nil || len(s.denyGlobs) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(s.denyGlobs))
+	out := make([]string, 0, len(s.denyGlobs))
+	for _, raw := range s.denyGlobs {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// DenyPolicyDigest returns a deterministic SHA-256 hex digest over the canonical JSON encoding
+// of EffectiveDenyGlobs, invariant to input order, casing, whitespace, and duplicate patterns.
+func (s *Sandbox) DenyPolicyDigest() string {
+	globs := s.EffectiveDenyGlobs()
+	b, err := json.Marshal(globs)
 	if err != nil {
+		var sb strings.Builder
+		for _, g := range globs {
+			sb.WriteString(strconv.Itoa(len(g)))
+			sb.WriteByte(':')
+			sb.WriteString(g)
+			sb.WriteByte('\n')
+		}
+		return types.SHA256Hex([]byte(sb.String()))
+	}
+	return types.SHA256Hex(b)
+}
+
+func loadSimpleGitIgnore(root string) []string {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	ignorePath := filepath.Join(root, ".gitignore")
+	lstatInfo, err := os.Lstat(ignorePath)
+	if err != nil {
+		return nil
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || lstatInfo.IsDir() || !lstatInfo.Mode().IsRegular() {
+		return nil
+	}
+	if lstatInfo.Size() > maxGitIgnoreBytes {
+		return nil
+	}
+	f, err := os.Open(ignorePath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	if fdInfo.IsDir() || !fdInfo.Mode().IsRegular() || fdInfo.Size() > maxGitIgnoreBytes {
+		return nil
+	}
+	if !os.SameFile(lstatInfo, fdInfo) {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxGitIgnoreBytes+1))
+	if err != nil || int64(len(data)) > maxGitIgnoreBytes {
 		return nil
 	}
 	var pats []string
 	sc := bufio.NewScanner(strings.NewReader(string(data)))
+	sc.Buffer(make([]byte, 0, 4096), maxGitIgnoreBytes)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
@@ -215,25 +296,237 @@ func (s *Sandbox) shouldSkipDir(relSlash, name string) bool {
 	return false
 }
 
-func (s *Sandbox) HashWorkspaceFile(relPath string) (string, error) {
+func (s *Sandbox) isSensitiveDirSubtree(relSlash, name string) bool {
+	lowRel := strings.ToLower(strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(relSlash))), "./"))
+	lowName := strings.ToLower(strings.TrimSpace(name))
+	if lowRel == "" || lowRel == "." || lowName == "" {
+		return false
+	}
+	for _, pat := range s.denyGlobs {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p == "" {
+			continue
+		}
+		if !strings.Contains(p, "/") {
+			if ok, _ := path.Match(p, lowName); ok {
+				return true
+			}
+			continue
+		}
+		if strings.HasSuffix(p, "/**") && strings.Count(p, "**") == 1 {
+			prefix := strings.TrimSuffix(p, "/**")
+			if prefix != "" && (lowRel == prefix || strings.HasPrefix(lowRel, prefix+"/")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// verifyInputNoSymlinks checks the caller-supplied path before symlink dereferencing so that
+// in-root file/directory symlinks and reparse points are rejected even when their target lies
+// inside s.root.
+func (s *Sandbox) verifyInputNoSymlinks(relPath string) error {
+	if relPath == "" || relPath == "." {
+		return nil
+	}
+	native := filepath.FromSlash(relPath)
+	if !filepath.IsAbs(native) {
+		rawCand := filepath.Clean(filepath.Join(s.root, native))
+		if !pathutil.IsWithinCanonicalRoot(s.root, rawCand) {
+			return fmt.Errorf("path %q escapes workspace root", relPath)
+		}
+		rawRel, err := filepath.Rel(s.root, rawCand)
+		if err != nil || rawRel == ".." || strings.HasPrefix(rawRel, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("path %q escapes workspace root", relPath)
+		}
+		rawRelSlash := filepath.ToSlash(rawRel)
+		if s.isSensitive(rawRelSlash) {
+			return fmt.Errorf("access denied: %q matches sensitive file denylist", rawRelSlash)
+		}
+		if rawRel == "." {
+			return nil
+		}
+		segs := strings.Split(rawRel, string(os.PathSeparator))
+		cur := s.root
+		for i, seg := range segs {
+			if seg == "" || seg == "." {
+				continue
+			}
+			cur = filepath.Join(cur, seg)
+			segInfo, lerr := os.Lstat(cur)
+			if lerr != nil {
+				return lerr
+			}
+			if segInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("access denied: %q is or traverses a symlink", rawRelSlash)
+			}
+			if i < len(segs)-1 && segInfo.Mode().Type() != fs.ModeDir {
+				return fmt.Errorf("access denied: %q traverses a non-directory or reparse point", rawRelSlash)
+			}
+		}
+		return nil
+	}
+
+	rawCand := filepath.Clean(native)
+	rootInfo, err := os.Stat(s.root)
+	if err != nil {
+		return err
+	}
+	reachedRoot := false
+	cur := rawCand
+	for {
+		fi, lerr := os.Lstat(cur)
+		if lerr != nil {
+			return lerr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if cur != rawCand {
+				if st, serr := os.Stat(cur); serr == nil && os.SameFile(st, rootInfo) {
+					reachedRoot = true
+					break
+				}
+			}
+			return fmt.Errorf("access denied: %q is or traverses a symlink", relPath)
+		}
+		if os.SameFile(fi, rootInfo) {
+			reachedRoot = true
+			break
+		}
+		if cur != rawCand && fi.Mode().Type() != fs.ModeDir {
+			return fmt.Errorf("access denied: %q traverses a non-directory or reparse point", relPath)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if !reachedRoot {
+		return fmt.Errorf("path %q escapes workspace root", relPath)
+	}
+	return nil
+}
+
+// verifyCanonicalSegmentsNoSymlink verifies every path segment from s.root down to resolved
+// is symlink-free and that filepath.EvalSymlinks(resolved) still matches resolved within s.root.
+func (s *Sandbox) verifyCanonicalSegmentsNoSymlink(resolved string) error {
+	cleanResolved := filepath.Clean(resolved)
+	if !pathutil.IsWithinCanonicalRoot(s.root, cleanResolved) {
+		return fmt.Errorf("path %q escapes workspace root", resolved)
+	}
+	rel, err := filepath.Rel(s.root, cleanResolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("path %q escapes workspace root", resolved)
+	}
+	relSlash := filepath.ToSlash(rel)
+	if rel != "." {
+		segs := strings.Split(rel, string(os.PathSeparator))
+		cur := s.root
+		for i, seg := range segs {
+			if seg == "" || seg == "." {
+				continue
+			}
+			cur = filepath.Join(cur, seg)
+			segInfo, lerr := os.Lstat(cur)
+			if lerr != nil {
+				return lerr
+			}
+			if segInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("access denied: %q is or traverses a symlink", relSlash)
+			}
+			if i < len(segs)-1 && segInfo.Mode().Type() != fs.ModeDir {
+				return fmt.Errorf("access denied: %q traverses a non-directory or reparse point", relSlash)
+			}
+		}
+	}
+	evalResolved, err := filepath.EvalSymlinks(cleanResolved)
+	if err != nil {
+		return err
+	}
+	cleanEval := filepath.Clean(evalResolved)
+	if cleanEval != cleanResolved || !pathutil.IsWithinCanonicalRoot(s.root, cleanEval) {
+		return fmt.Errorf("access denied: %q symlink resolution mismatch", relSlash)
+	}
+	return nil
+}
+
+// openSafeRegularFile resolves relPath inside s.root, rejects sensitive paths, symlinks,
+// directories, non-regular files, and oversized files, opens the file once, and verifies
+// descriptor identity (os.SameFile) and post-open symlink-free containment to prevent TOCTOU swaps.
+func (s *Sandbox) openSafeRegularFile(relPath string) (f *os.File, relSlash string, info os.FileInfo, err error) {
+	if s == nil {
+		return nil, "", nil, errors.New("sandbox is nil")
+	}
 	resolved, relSlash, err := s.resolveSafePath(relPath)
 	if err != nil {
-		return "", err
+		return nil, "", nil, err
 	}
 	if s.isSensitive(relSlash) {
-		return "", fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
+		return nil, "", nil, fmt.Errorf("access denied: %q matches sensitive file denylist", relSlash)
 	}
-	info, err := os.Stat(resolved)
+	if err := s.verifyInputNoSymlinks(relPath); err != nil {
+		return nil, "", nil, err
+	}
+	lstatInfo, err := os.Lstat(resolved)
 	if err != nil {
-		return "", err
+		return nil, "", nil, err
 	}
-	if info.IsDir() || !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", relSlash)
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, "", nil, fmt.Errorf("access denied: %q is a symlink", relSlash)
 	}
-	if info.Size() > MaxReadFileBytes {
-		return "", fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+	if lstatInfo.IsDir() {
+		return nil, "", nil, fmt.Errorf("%q is a directory", relSlash)
 	}
-	f, err := os.Open(resolved)
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, "", nil, fmt.Errorf("access denied: %q is not a regular file", relSlash)
+	}
+	if lstatInfo.Size() > MaxReadFileBytes {
+		return nil, "", nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+	}
+	if err := s.verifyCanonicalSegmentsNoSymlink(resolved); err != nil {
+		return nil, "", nil, err
+	}
+
+	f, err = os.Open(resolved)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	fdInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", nil, err
+	}
+	if fdInfo.IsDir() || !fdInfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, "", nil, fmt.Errorf("access denied: %q is not a regular file", relSlash)
+	}
+	if fdInfo.Size() > MaxReadFileBytes {
+		_ = f.Close()
+		return nil, "", nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+	}
+	if !os.SameFile(lstatInfo, fdInfo) {
+		_ = f.Close()
+		return nil, "", nil, fmt.Errorf("access denied: %q changed concurrently during open", relSlash)
+	}
+	if err := s.verifyCanonicalSegmentsNoSymlink(resolved); err != nil {
+		_ = f.Close()
+		return nil, "", nil, err
+	}
+	postInfo, err := os.Lstat(resolved)
+	if err != nil {
+		_ = f.Close()
+		return nil, "", nil, err
+	}
+	if postInfo.Mode()&os.ModeSymlink != 0 || !postInfo.Mode().IsRegular() || !os.SameFile(postInfo, fdInfo) {
+		_ = f.Close()
+		return nil, "", nil, fmt.Errorf("access denied: %q changed concurrently during open", relSlash)
+	}
+	return f, relSlash, fdInfo, nil
+}
+
+func (s *Sandbox) HashWorkspaceFile(relPath string) (string, error) {
+	f, relSlash, _, err := s.openSafeRegularFile(relPath)
 	if err != nil {
 		return "", err
 	}
@@ -247,6 +540,126 @@ func (s *Sandbox) HashWorkspaceFile(relPath string) (string, error) {
 		return "", fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ReadWorkspaceBytes opens a verified non-sensitive regular workspace file once via
+// openSafeRegularFile, reads up to MaxReadFileBytes from that handle, and returns the exact
+// bytes, their SHA-256 hex digest, canonical workspace-relative slash path, and FileInfo.
+func (s *Sandbox) ReadWorkspaceBytes(relPath string) (data []byte, sha256Hex string, relSlash string, info os.FileInfo, err error) {
+	f, relSlash, info, err := s.openSafeRegularFile(relPath)
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	defer f.Close()
+	data, err = io.ReadAll(io.LimitReader(f, MaxReadFileBytes+1))
+	if err != nil {
+		return nil, "", "", nil, err
+	}
+	if int64(len(data)) > MaxReadFileBytes {
+		return nil, "", "", nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+	}
+	return data, types.SHA256Hex(data), relSlash, info, nil
+}
+
+// WalkWorkspaceFiles performs a bounded, deny-filtered walk of regular files under s.root.
+// It skips noise/ignored directories, symlinks, reparse points, non-regular files, and sensitive
+// paths, stopping cleanly with truncated=true when regular non-denied files would exceed maxFiles.
+// Returned entries are sorted lexicographically by RelPath.
+func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry, truncated bool, err error) {
+	if s == nil {
+		return nil, false, errors.New("sandbox is nil")
+	}
+	if maxFiles <= 0 {
+		maxFiles = defaultWalkMaxFiles
+	}
+	if maxFiles > maxWalkMaxFiles {
+		maxFiles = maxWalkMaxFiles
+	}
+
+	entries = make([]WorkspaceFileEntry, 0)
+	walkErr := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			if p == s.root {
+				return werr
+			}
+			return nil
+		}
+		if p == s.root {
+			return nil
+		}
+		if !pathutil.IsWithinCanonicalRoot(s.root, p) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, rerr := filepath.Rel(s.root, p)
+		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+
+		if d.Type()&os.ModeSymlink != 0 || d.Type()&fs.ModeIrregular != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		if d.IsDir() {
+			if s.shouldSkipDir(relSlash, d.Name()) {
+				return filepath.SkipDir
+			}
+			dirInfo, lerr := os.Lstat(p)
+			if lerr != nil || dirInfo.Mode().Type() != fs.ModeDir {
+				return filepath.SkipDir
+			}
+			if s.isSensitiveDirSubtree(relSlash, d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if s.isSensitive(relSlash) {
+			return nil
+		}
+
+		linfo, lerr := os.Lstat(p)
+		if lerr != nil {
+			return nil
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 || linfo.IsDir() || !linfo.Mode().IsRegular() {
+			return nil
+		}
+
+		if len(entries) >= maxFiles {
+			truncated = true
+			return fs.SkipAll
+		}
+
+		entries = append(entries, WorkspaceFileEntry{
+			RelPath:         relSlash,
+			Size:            linfo.Size(),
+			ModTimeUnixNano: linfo.ModTime().UnixNano(),
+		})
+		return nil
+	})
+	if errors.Is(walkErr, fs.SkipAll) {
+		walkErr = nil
+	}
+	if walkErr != nil {
+		return nil, false, walkErr
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].RelPath < entries[j].RelPath
+	})
+	return entries, truncated, nil
 }
 
 // HashWorkspaceTree computes a bounded deterministic SHA-256 digest of non-ignored files

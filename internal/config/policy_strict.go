@@ -1,0 +1,669 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"crossverify/internal/pathutil"
+	"crossverify/internal/types"
+)
+
+const (
+	maxStrictRepoConfigBytes    = 1 << 20 // 1 MiB
+	maxStrictSymlinkHops        = 40
+	errWorkspaceStoreOverlapMsg = "sessions/knowledge directory cannot reside inside target workspace for read-only project intelligence"
+)
+
+// ResolvedWorkspacePolicy holds the fail-closed effective policy resolved for a canonical workspace.
+type ResolvedWorkspacePolicy struct {
+	CanonicalWorkspace    string
+	WorkspaceHash         string
+	DenyGlobs             []string
+	EgressPolicy          EgressPolicy
+	TrustedVerifyCommands map[string]types.VerifyCommand
+	RepoConfigPresent     bool
+}
+
+// WorkspaceIdentity resolves workspacePath to its canonical normalized path and deterministic
+// SHA-256 identity hash. It fails closed if workspacePath is empty, missing, a broken symlink,
+// or not a directory. On Windows the hash key is case-folded to match hook/auth.go identity semantics.
+func WorkspaceIdentity(workspacePath string) (canonicalPath string, workspaceHash string, err error) {
+	evalPath, err := resolveExistingWorkspaceDir(workspacePath)
+	if err != nil {
+		return "", "", err
+	}
+	normPath, err := NormalizeWorkspacePath(evalPath)
+	if err != nil {
+		return "", "", err
+	}
+	if normPath == "" && filepath.ToSlash(evalPath) == "/" {
+		normPath = "/"
+	}
+	hashKey := normPath
+	if runtime.GOOS == "windows" {
+		hashKey = strings.ToLower(hashKey)
+	}
+	return normPath, types.SHA256Hex([]byte(hashKey)), nil
+}
+
+// ValidateNoWorkspaceStoreOverlap enforces fail-closed read-only separation between the target
+// workspace and the sessions/knowledge persistence store (F-010). It rejects any configuration
+// where sessionsDir, filepath.Join(sessionsDir, "knowledge"), or any nonexistent intermediate
+// directory that os.MkdirAll would create equals or resides inside the canonical workspace root.
+func ValidateNoWorkspaceStoreOverlap(workspaceRoot, sessionsDir string) error {
+	canonWorkspace, err := resolveExistingWorkspaceDir(workspaceRoot)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(sessionsDir) == "" {
+		return errors.New("sessions directory is empty")
+	}
+
+	// Guard against raw ".." segments that could cause os.MkdirAll to create nonexistent
+	// intermediate directories inside canonWorkspace or traverse symlinks into canonWorkspace.
+	if err := checkRawPathWorkspaceOverlap(canonWorkspace, sessionsDir); err != nil {
+		return err
+	}
+
+	canonSessions, anchorSessions, err := resolveCanonicalPathWithAnchor(sessionsDir, 0)
+	if err != nil {
+		return fmt.Errorf("resolve sessions directory %q: %w", sessionsDir, err)
+	}
+	if err := checkCandidateAndNonExistentParents(canonWorkspace, canonSessions, anchorSessions); err != nil {
+		return err
+	}
+
+	rawKnowledgeDir := filepath.Join(filepath.FromSlash(strings.TrimSpace(sessionsDir)), "knowledge")
+	canonKnowledge, anchorKnowledge, err := resolveCanonicalPathWithAnchor(rawKnowledgeDir, 0)
+	if err != nil {
+		return fmt.Errorf("resolve knowledge directory %q: %w", rawKnowledgeDir, err)
+	}
+	if err := checkCandidateAndNonExistentParents(canonWorkspace, canonKnowledge, anchorKnowledge); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// LoadWorkspaceRepoPolicyStrict reads <workspaceRoot>/.crossverify.yaml fail-closed (F-009).
+// Only a genuine os.ErrNotExist from os.Lstat returns (nil, false, nil). Symlinks (including
+// dangling symlinks), non-regular files, oversized files (> 1 MiB), TOCTOU swaps, and malformed
+// YAML all fail closed with an explicit error.
+func LoadWorkspaceRepoPolicyStrict(workspaceRoot string) (repoCfg *RepoConfig, present bool, err error) {
+	evalRoot, err := resolveExistingWorkspaceDir(workspaceRoot)
+	if err != nil {
+		return nil, false, err
+	}
+
+	repoCfgPath := filepath.Join(evalRoot, ".crossverify.yaml")
+	lstatInfo, err := os.Lstat(repoCfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("stat repo config .crossverify.yaml: %w", err)
+	}
+
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, true, errors.New("repo config .crossverify.yaml must not be a symlink")
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, true, fmt.Errorf("repo config .crossverify.yaml must be a regular file (mode=%s)", lstatInfo.Mode())
+	}
+	if lstatInfo.Size() > maxStrictRepoConfigBytes {
+		return nil, true, fmt.Errorf("repo config .crossverify.yaml exceeds maximum size of %d bytes (%d bytes)", maxStrictRepoConfigBytes, lstatInfo.Size())
+	}
+
+	resolvedPath, _, missing, err := pathutil.ResolveWorkspacePath(".crossverify.yaml", evalRoot, false)
+	if err != nil {
+		return nil, true, fmt.Errorf("verify repo config .crossverify.yaml containment: %w", err)
+	}
+	if missing {
+		return nil, true, errors.New("repo config .crossverify.yaml disappeared during containment check")
+	}
+
+	f, err := os.Open(resolvedPath)
+	if err != nil {
+		return nil, true, fmt.Errorf("open repo config .crossverify.yaml: %w", err)
+	}
+	defer f.Close()
+
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return nil, true, fmt.Errorf("stat open repo config .crossverify.yaml: %w", err)
+	}
+	if !os.SameFile(lstatInfo, fdInfo) {
+		return nil, true, errors.New("repo config .crossverify.yaml changed between lstat and open")
+	}
+	if !fdInfo.Mode().IsRegular() {
+		return nil, true, fmt.Errorf("repo config .crossverify.yaml must be a regular file (mode=%s)", fdInfo.Mode())
+	}
+	if fdInfo.Size() > maxStrictRepoConfigBytes {
+		return nil, true, fmt.Errorf("repo config .crossverify.yaml exceeds maximum size of %d bytes (%d bytes)", maxStrictRepoConfigBytes, fdInfo.Size())
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxStrictRepoConfigBytes+1))
+	if err != nil {
+		return nil, true, fmt.Errorf("read repo config .crossverify.yaml: %w", err)
+	}
+	if int64(len(data)) > maxStrictRepoConfigBytes {
+		return nil, true, fmt.Errorf("repo config .crossverify.yaml exceeds maximum size of %d bytes", maxStrictRepoConfigBytes)
+	}
+
+	var rc RepoConfig
+	if err := yaml.Unmarshal(data, &rc); err != nil {
+		return nil, true, fmt.Errorf("parse repo config .crossverify.yaml: %w", err)
+	}
+	return &rc, true, nil
+}
+
+// ResolveWorkspacePolicyStrict resolves the complete fail-closed workspace policy by:
+//  1. Computing canonical WorkspaceIdentity;
+//  2. Scanning all cfg.Projects entries in deterministic sorted order and failing closed if
+//     duplicate aliases for the same canonical workspace carry conflicting policy (F-014);
+//  3. Loading repo-local .crossverify.yaml strictly via LoadWorkspaceRepoPolicyStrict (F-009);
+//  4. Merging operator and repo deny_globs additively while keeping operator egress_policy
+//     and verify_commands trust boundaries intact.
+func ResolveWorkspacePolicyStrict(cfg *Config, workspaceRoot string) (*ResolvedWorkspacePolicy, error) {
+	canonWS, wsHash, err := WorkspaceIdentity(workspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	type matchedProject struct {
+		rawKey string
+		cfg    ProjectConfig
+	}
+	var matches []matchedProject
+	if cfg != nil && len(cfg.Projects) > 0 {
+		keys := make([]string, 0, len(cfg.Projects))
+		for k := range cfg.Projects {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		for _, k := range keys {
+			nk, ok := normalizeProjectConfigKey(k)
+			if !ok {
+				continue
+			}
+			if equalCanonicalWorkspacePaths(nk, canonWS) {
+				matches = append(matches, matchedProject{
+					rawKey: k,
+					cfg:    cfg.Projects[k],
+				})
+			}
+		}
+	}
+
+	var baseProj ProjectConfig
+	hasProj := len(matches) > 0
+	if hasProj {
+		baseProj = matches[0].cfg
+		for i := 1; i < len(matches); i++ {
+			if conflict := diffProjectConfigPolicy(baseProj, matches[i].cfg); conflict != "" {
+				return nil, fmt.Errorf(
+					"conflicting project entries in config.yaml map to the same canonical workspace %q (%q vs %q): %s",
+					canonWS, matches[0].rawKey, matches[i].rawKey, conflict,
+				)
+			}
+		}
+	}
+
+	repoCfg, repoPresent, err := LoadWorkspaceRepoPolicyStrict(filepath.FromSlash(canonWS))
+	if err != nil {
+		return nil, err
+	}
+
+	var combinedGlobs []string
+	if hasProj {
+		combinedGlobs = append(combinedGlobs, baseProj.DenyGlobs...)
+	}
+	if repoPresent && repoCfg != nil {
+		combinedGlobs = append(combinedGlobs, repoCfg.DenyGlobs...)
+	}
+	effectiveDenyGlobs := normalizeDenyGlobs(combinedGlobs)
+
+	var effectiveEgress EgressPolicy
+	if hasProj {
+		effectiveEgress = normalizeEgressPolicy(baseProj.EgressPolicy)
+	}
+
+	trustedCmds := map[string]types.VerifyCommand{}
+	if hasProj {
+		for k, v := range baseProj.VerifyCommands {
+			if len(v.Cmd) == 0 {
+				continue
+			}
+			cp := types.VerifyCommand{
+				Cmd:            append([]string(nil), v.Cmd...),
+				TimeoutSeconds: v.TimeoutSeconds,
+			}
+			if cp.TimeoutSeconds <= 0 {
+				cp.TimeoutSeconds = 120
+			}
+			trustedCmds[k] = cp
+		}
+	}
+	if repoPresent && repoCfg != nil && len(repoCfg.VerifyCommands) > 0 && hasProj && strings.TrimSpace(baseProj.TrustedRepoSHA256) != "" {
+		sha, herr := canonicalCommandsHash(repoCfg.VerifyCommands)
+		if herr != nil {
+			return nil, fmt.Errorf("hash repo verify_commands: %w", herr)
+		}
+		if strings.EqualFold(strings.TrimSpace(baseProj.TrustedRepoSHA256), sha) {
+			for k, v := range repoCfg.VerifyCommands {
+				if _, existsGlobal := trustedCmds[k]; existsGlobal || len(v.Cmd) == 0 {
+					continue
+				}
+				cp := types.VerifyCommand{
+					Cmd:            append([]string(nil), v.Cmd...),
+					TimeoutSeconds: v.TimeoutSeconds,
+				}
+				if cp.TimeoutSeconds <= 0 {
+					cp.TimeoutSeconds = 120
+				}
+				trustedCmds[k] = cp
+			}
+		}
+	}
+
+	return &ResolvedWorkspacePolicy{
+		CanonicalWorkspace:    canonWS,
+		WorkspaceHash:         wsHash,
+		DenyGlobs:             effectiveDenyGlobs,
+		EgressPolicy:          effectiveEgress,
+		TrustedVerifyCommands: trustedCmds,
+		RepoConfigPresent:     repoPresent,
+	}, nil
+}
+
+func resolveExistingWorkspaceDir(workspacePath string) (string, error) {
+	trimmed := strings.TrimSpace(workspacePath)
+	if trimmed == "" {
+		return "", errors.New("workspace_path is empty")
+	}
+	abs, err := filepath.Abs(filepath.FromSlash(trimmed))
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace path %q: %w", workspacePath, err)
+	}
+	evalPath, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace path %q: %w", workspacePath, err)
+	}
+	fi, err := os.Stat(evalPath)
+	if err != nil {
+		return "", fmt.Errorf("stat workspace path %q: %w", workspacePath, err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("workspace path %q is not a directory", workspacePath)
+	}
+	return filepath.Clean(evalPath), nil
+}
+
+// resolveCanonicalPathAllowNonExistent resolves p to a canonical absolute path even when p
+// does not yet exist on disk. It walks upward to the deepest existing ancestor (following any
+// live or dangling symlinks along the way), resolves symlinks on that ancestor, and re-joins
+// the remaining relative segments cleanly.
+func resolveCanonicalPathAllowNonExistent(p string) (string, error) {
+	canon, _, err := resolveCanonicalPathWithAnchor(p, 0)
+	return canon, err
+}
+
+func resolveCanonicalPathWithAnchor(p string, depth int) (canonicalPath string, existingAnchor string, err error) {
+	if depth > maxStrictSymlinkHops {
+		return "", "", fmt.Errorf("too many symlink hops while resolving %q", p)
+	}
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return "", "", errors.New("path is empty")
+	}
+	abs, err := filepath.Abs(filepath.FromSlash(trimmed))
+	if err != nil {
+		return "", "", fmt.Errorf("resolve absolute path %q: %w", p, err)
+	}
+	abs = filepath.Clean(abs)
+
+	if resolved, eerr := filepath.EvalSymlinks(abs); eerr == nil {
+		cleanResolved := filepath.Clean(resolved)
+		return cleanResolved, cleanResolved, nil
+	} else if !isNotExistErr(eerr) {
+		return "", "", fmt.Errorf("resolve symlinks for %q: %w", p, eerr)
+	}
+
+	cur := abs
+	var tail []string
+	for {
+		fi, lerr := os.Lstat(cur)
+		if lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				target, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", "", fmt.Errorf("read symlink %q: %w", cur, rerr)
+				}
+				return followSymlinkTarget(cur, target, tail, depth)
+			}
+			if runtime.GOOS == "windows" && fi.Mode()&os.ModeIrregular != 0 {
+				if target, rerr := os.Readlink(cur); rerr == nil {
+					return followSymlinkTarget(cur, target, tail, depth)
+				}
+			}
+			resolvedAnc, eerr := filepath.EvalSymlinks(cur)
+			if eerr != nil {
+				return "", "", fmt.Errorf("resolve ancestor %q: %w", cur, eerr)
+			}
+			resolvedAnc = filepath.Clean(resolvedAnc)
+			if len(tail) == 0 {
+				return resolvedAnc, resolvedAnc, nil
+			}
+			joined := filepath.Clean(filepath.Join(append([]string{resolvedAnc}, tail...)...))
+			return joined, resolvedAnc, nil
+		}
+		if !isNotExistErr(lerr) {
+			return "", "", fmt.Errorf("stat %q: %w", cur, lerr)
+		}
+		parent := filepath.Dir(cur)
+		base := filepath.Base(cur)
+		if parent == cur {
+			return "", "", fmt.Errorf("no existing ancestor found for path %q", p)
+		}
+		tail = append([]string{base}, tail...)
+		cur = parent
+	}
+}
+
+func followSymlinkTarget(linkPath, target string, tail []string, depth int) (string, string, error) {
+	if !filepath.IsAbs(target) {
+		dirAnc, derr := filepath.EvalSymlinks(filepath.Dir(linkPath))
+		if derr != nil {
+			return "", "", fmt.Errorf("resolve symlink parent %q: %w", linkPath, derr)
+		}
+		target = filepath.Join(dirAnc, target)
+	}
+	nextPath := target
+	if len(tail) > 0 {
+		nextPath = filepath.Join(append([]string{target}, tail...)...)
+	}
+	return resolveCanonicalPathWithAnchor(nextPath, depth+1)
+}
+
+func isNotExistErr(err error) bool {
+	return err != nil && (errors.Is(err, os.ErrNotExist) || os.IsNotExist(err))
+}
+
+func checkRawPathWorkspaceOverlap(canonWorkspace, rawPath string) error {
+	rawNative := filepath.FromSlash(strings.TrimSpace(rawPath))
+	if !strings.Contains(rawNative, "..") {
+		return nil
+	}
+	if !filepath.IsAbs(rawNative) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("resolve working directory: %w", err)
+		}
+		rawNative = wd + string(os.PathSeparator) + rawNative
+	}
+	vol := filepath.VolumeName(rawNative)
+	rest := rawNative[len(vol):]
+	if !strings.HasPrefix(rest, string(os.PathSeparator)) {
+		return nil
+	}
+	cur := vol + string(os.PathSeparator)
+	rest = strings.TrimLeft(rest, string(os.PathSeparator))
+
+	for _, seg := range strings.Split(rest, string(os.PathSeparator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			resolvedCur, _, rerr := resolveCanonicalPathWithAnchor(cur, 0)
+			if rerr != nil {
+				return fmt.Errorf("resolve sessions directory %q: %w", rawPath, rerr)
+			}
+			cur = filepath.Dir(resolvedCur)
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		if _, lerr := os.Lstat(cur); isNotExistErr(lerr) {
+			canonCur, _, rerr := resolveCanonicalPathWithAnchor(cur, 0)
+			if rerr != nil {
+				return fmt.Errorf("resolve sessions directory %q: %w", rawPath, rerr)
+			}
+			if isWithinCanonicalWorkspace(canonWorkspace, canonCur) {
+				return fmt.Errorf("%s: %q overlaps workspace %q", errWorkspaceStoreOverlapMsg, canonCur, canonWorkspace)
+			}
+		} else if lerr != nil {
+			return fmt.Errorf("stat sessions directory %q: %w", cur, lerr)
+		}
+	}
+
+	canonFinal, _, rerr := resolveCanonicalPathWithAnchor(cur, 0)
+	if rerr != nil {
+		return fmt.Errorf("resolve sessions directory %q: %w", rawPath, rerr)
+	}
+	if isWithinCanonicalWorkspace(canonWorkspace, canonFinal) {
+		return fmt.Errorf("%s: %q overlaps workspace %q", errWorkspaceStoreOverlapMsg, canonFinal, canonWorkspace)
+	}
+	canonFinalKnowledge, _, kerr := resolveCanonicalPathWithAnchor(filepath.Join(canonFinal, "knowledge"), 0)
+	if kerr != nil {
+		return fmt.Errorf("resolve knowledge directory for %q: %w", rawPath, kerr)
+	}
+	if isWithinCanonicalWorkspace(canonWorkspace, canonFinalKnowledge) {
+		return fmt.Errorf("%s: %q overlaps workspace %q", errWorkspaceStoreOverlapMsg, canonFinalKnowledge, canonWorkspace)
+	}
+	return nil
+}
+
+func checkCandidateAndNonExistentParents(canonWorkspace, candidate, existingAnchor string) error {
+	if isWithinCanonicalWorkspace(canonWorkspace, candidate) {
+		return fmt.Errorf("%s: %q overlaps workspace %q", errWorkspaceStoreOverlapMsg, candidate, canonWorkspace)
+	}
+	cur := filepath.Clean(candidate)
+	anchorClean := filepath.Clean(existingAnchor)
+	for cur != "" && !sameCanonicalPath(cur, anchorClean) {
+		if isWithinCanonicalWorkspace(canonWorkspace, cur) {
+			return fmt.Errorf("%s: %q overlaps workspace %q", errWorkspaceStoreOverlapMsg, cur, canonWorkspace)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+func isWithinCanonicalWorkspace(canonWorkspace, candidate string) bool {
+	if pathutil.IsWithinCanonicalRoot(canonWorkspace, candidate) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		return pathutil.IsWithinCanonicalRoot(strings.ToLower(canonWorkspace), strings.ToLower(candidate))
+	}
+	return false
+}
+
+func sameCanonicalPath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func equalCanonicalWorkspacePaths(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func formatCanonicalWorkspacePath(abs string) string {
+	cleaned := filepath.Clean(abs)
+	slashed := filepath.ToSlash(cleaned)
+	if len(slashed) >= 2 && slashed[1] == ':' {
+		slashed = strings.ToLower(slashed[:1]) + slashed[1:]
+	}
+	if slashed != "/" {
+		slashed = strings.TrimRight(slashed, "/")
+	}
+	if len(slashed) == 2 && slashed[1] == ':' {
+		slashed += "/"
+	}
+	return slashed
+}
+
+func normalizeProjectConfigKey(rawKey string) (string, bool) {
+	trimmed := strings.TrimSpace(rawKey)
+	if trimmed == "" {
+		return "", false
+	}
+	if resolved, err := resolveCanonicalPathAllowNonExistent(trimmed); err == nil {
+		return formatCanonicalWorkspacePath(resolved), true
+	}
+	if nk, err := NormalizeWorkspacePath(trimmed); err == nil {
+		return nk, true
+	}
+	return "", false
+}
+
+func normalizeDenyGlobs(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, g := range in {
+		v := strings.TrimSpace(g)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizeCaseInsensitiveList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, item := range in {
+		v := strings.ToLower(strings.TrimSpace(item))
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizeEgressPolicy(ep *EgressPolicy) EgressPolicy {
+	if ep == nil {
+		return EgressPolicy{}
+	}
+	return EgressPolicy{
+		LocalOnly:        ep.LocalOnly,
+		AllowedProviders: normalizeCaseInsensitiveList(ep.AllowedProviders),
+		AllowedHosts:     normalizeCaseInsensitiveList(ep.AllowedHosts),
+	}
+}
+
+func normalizeVerifyCommandsForCompare(in map[string]types.VerifyCommand) map[string]types.VerifyCommand {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]types.VerifyCommand, len(in))
+	for k, v := range in {
+		cp := types.VerifyCommand{
+			Cmd:            append([]string(nil), v.Cmd...),
+			TimeoutSeconds: v.TimeoutSeconds,
+		}
+		if len(cp.Cmd) > 0 && cp.TimeoutSeconds <= 0 {
+			cp.TimeoutSeconds = 120
+		}
+		out[k] = cp
+	}
+	return out
+}
+
+func diffProjectConfigPolicy(a, b ProjectConfig) string {
+	globsA := normalizeDenyGlobs(a.DenyGlobs)
+	globsB := normalizeDenyGlobs(b.DenyGlobs)
+	if !slices.Equal(globsA, globsB) {
+		return fmt.Sprintf("deny_globs conflict (%v vs %v)", globsA, globsB)
+	}
+
+	egA := normalizeEgressPolicy(a.EgressPolicy)
+	egB := normalizeEgressPolicy(b.EgressPolicy)
+	if egA.LocalOnly != egB.LocalOnly {
+		return fmt.Sprintf("egress_policy.local_only conflict (%v vs %v)", egA.LocalOnly, egB.LocalOnly)
+	}
+	if !slices.Equal(egA.AllowedProviders, egB.AllowedProviders) {
+		return fmt.Sprintf("egress_policy.allowed_providers conflict (%v vs %v)", egA.AllowedProviders, egB.AllowedProviders)
+	}
+	if !slices.Equal(egA.AllowedHosts, egB.AllowedHosts) {
+		return fmt.Sprintf("egress_policy.allowed_hosts conflict (%v vs %v)", egA.AllowedHosts, egB.AllowedHosts)
+	}
+
+	cmdsA := normalizeVerifyCommandsForCompare(a.VerifyCommands)
+	cmdsB := normalizeVerifyCommandsForCompare(b.VerifyCommands)
+	if len(cmdsA) != len(cmdsB) {
+		return fmt.Sprintf("verify_commands conflict (%d vs %d commands)", len(cmdsA), len(cmdsB))
+	}
+	cmdKeys := make([]string, 0, len(cmdsA))
+	for k := range cmdsA {
+		cmdKeys = append(cmdKeys, k)
+	}
+	sort.Strings(cmdKeys)
+	for _, k := range cmdKeys {
+		va := cmdsA[k]
+		vb, ok := cmdsB[k]
+		if !ok {
+			return fmt.Sprintf("verify_commands conflict (missing command %q)", k)
+		}
+		if !slices.Equal(va.Cmd, vb.Cmd) {
+			return fmt.Sprintf("verify_commands[%q].cmd conflict (%v vs %v)", k, va.Cmd, vb.Cmd)
+		}
+		if va.TimeoutSeconds != vb.TimeoutSeconds {
+			return fmt.Sprintf("verify_commands[%q].timeout_seconds conflict (%d vs %d)", k, va.TimeoutSeconds, vb.TimeoutSeconds)
+		}
+	}
+
+	shaA := strings.ToLower(strings.TrimSpace(a.TrustedRepoSHA256))
+	shaB := strings.ToLower(strings.TrimSpace(b.TrustedRepoSHA256))
+	if shaA != shaB {
+		return fmt.Sprintf("trusted_sha256 conflict (%q vs %q)", shaA, shaB)
+	}
+
+	return ""
+}

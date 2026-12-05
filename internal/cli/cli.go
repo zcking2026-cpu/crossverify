@@ -40,6 +40,15 @@ func sessionsDir() string {
 	return session.DefaultSessionsDir()
 }
 
+func buildServiceWithStore(cfg *config.Config, store *session.Store) *orchestrator.Service {
+	pb := prompts.NewBuilder(cfg.PromptsDir)
+	reg := engine.NewRegistry()
+	multi := engine.NewMultiProviderEngineWithRegistry(cfg, reg.Providers(), pb)
+	reg.Register(multi)
+	multi.RegisterAliases(reg)
+	return orchestrator.New(cfg, store, reg, pb)
+}
+
 func buildServiceWithWarnings(cfgPath string) (*config.Config, *orchestrator.Service, []string, error) {
 	cfg, warnings, err := config.LoadWithWarnings(cfgPath)
 	if err != nil {
@@ -54,12 +63,21 @@ func buildServiceWithWarnings(cfgPath string) (*config.Config, *orchestrator.Ser
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	pb := prompts.NewBuilder(cfg.PromptsDir)
-	reg := engine.NewRegistry()
-	multi := engine.NewMultiProviderEngineWithRegistry(cfg, reg.Providers(), pb)
-	reg.Register(multi)
-	multi.RegisterAliases(reg)
-	return cfg, orchestrator.New(cfg, store, reg, pb), warnings, nil
+	return cfg, buildServiceWithStore(cfg, store), warnings, nil
+}
+
+func buildServiceLazyWithWarnings(cfgPath string) (*config.Config, *orchestrator.Service, []string, error) {
+	cfg, warnings, err := config.LoadWithWarnings(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			cfg = config.DefaultConfig()
+			warnings = nil
+		} else {
+			return nil, nil, nil, err
+		}
+	}
+	store := session.NewStoreLazy(sessionsDir())
+	return cfg, buildServiceWithStore(cfg, store), warnings, nil
 }
 
 func buildService(cfgPath string) (*config.Config, *orchestrator.Service, error) {
@@ -73,6 +91,7 @@ func printUsage(w io.Writer) {
 Usage:
   crossverify init [flags]                Initialize a fresh config.yaml with git_policy and autonomy defaults
   crossverify mcp                         Run Stdio MCP server (for Antigravity, Codex, Claude Desktop)
+  crossverify project <sync|invalidate|query|understand|discover|impact> [flags]  Read-only project intelligence & knowledge graph
   crossverify audit [flags]               Run a 3-stage verification audit from the terminal
   crossverify reverify [flags]            Continue an existing audit session for re-verification
   crossverify status --id <id> [flags]    Inspect status/report of an audit session
@@ -116,6 +135,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runInit(rest, stdout, stderr)
 	case "mcp", "--stdio":
 		return runMCP(ctx, stdin, stdout, stderr)
+	case "project":
+		return runProject(ctx, rest, stdout, stderr)
 	case "doctor":
 		return runDoctor(ctx, rest, stdout, stderr)
 	case "models":
@@ -188,7 +209,7 @@ func parseFlagSetRedacted(fs *flag.FlagSet, args []string, stderr io.Writer) err
 }
 
 func runMCP(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
-	_, svc, warnings, err := buildServiceWithWarnings(config.DefaultConfigPath())
+	_, svc, warnings, err := buildServiceLazyWithWarnings(config.DefaultConfigPath())
 	if err != nil {
 		writeRedactedErrf(stderr, "crossverify mcp init error: %v\n", err)
 		return 1

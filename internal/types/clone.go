@@ -178,3 +178,213 @@ func CloneCostLedgerSnapshot(src CostLedgerSnapshot) CostLedgerSnapshot {
 	}
 	return dst
 }
+
+// CloneEffectiveWorkflowPlan returns a deep copy of src.
+func CloneEffectiveWorkflowPlan(src EffectiveWorkflowPlan) EffectiveWorkflowPlan {
+	dst := src
+	dst.RecommendedRoles = CloneStringSlice(src.RecommendedRoles)
+	return dst
+}
+
+// CloneKnowledgeNode returns a deep copy of src.
+func CloneKnowledgeNode(src KnowledgeNode) KnowledgeNode {
+	dst := src
+	dst.SourcePaths = CloneStringSlice(src.SourcePaths)
+	dst.Metadata = CloneStringMap(src.Metadata)
+	return dst
+}
+
+// CloneKnowledgeEdge returns a deep copy of src.
+func CloneKnowledgeEdge(src KnowledgeEdge) KnowledgeEdge {
+	dst := src
+	dst.SourcePaths = CloneStringSlice(src.SourcePaths)
+	dst.Metadata = CloneStringMap(src.Metadata)
+	return dst
+}
+
+func cloneKnowledgeNodes(src []KnowledgeNode) []KnowledgeNode {
+	if src == nil {
+		return nil
+	}
+	dst := make([]KnowledgeNode, len(src))
+	for i, node := range src {
+		dst[i] = CloneKnowledgeNode(node)
+	}
+	return dst
+}
+
+func cloneKnowledgeEdges(src []KnowledgeEdge) []KnowledgeEdge {
+	if src == nil {
+		return nil
+	}
+	dst := make([]KnowledgeEdge, len(src))
+	for i, edge := range src {
+		dst[i] = CloneKnowledgeEdge(edge)
+	}
+	return dst
+}
+
+// CloneProjectKnowledgeGraph returns a deep copy of src.
+func CloneProjectKnowledgeGraph(src ProjectKnowledgeGraph) ProjectKnowledgeGraph {
+	dst := src
+	if src.Files != nil {
+		dst.Files = make(map[string]KnowledgeFileState, len(src.Files))
+		for k, v := range src.Files {
+			dst.Files[k] = v
+		}
+	}
+	if src.Nodes != nil {
+		dst.Nodes = make(map[string]KnowledgeNode, len(src.Nodes))
+		for k, v := range src.Nodes {
+			dst.Nodes[k] = CloneKnowledgeNode(v)
+		}
+	}
+	dst.Edges = cloneKnowledgeEdges(src.Edges)
+	dst.Warnings = CloneStringSlice(src.Warnings)
+	return dst
+}
+
+// CloneCrossSessionRef returns a deep copy of src.
+func CloneCrossSessionRef(src CrossSessionRef) CrossSessionRef {
+	dst := src
+	dst.SafePaths = CloneStringSlice(src.SafePaths)
+	return dst
+}
+
+func cloneCrossSessionRefs(src []CrossSessionRef) []CrossSessionRef {
+	if src == nil {
+		return nil
+	}
+	dst := make([]CrossSessionRef, len(src))
+	for i, ref := range src {
+		dst[i] = CloneCrossSessionRef(ref)
+	}
+	return dst
+}
+
+// CloneGraphQueryResult returns a deep copy of src.
+func CloneGraphQueryResult(src GraphQueryResult) GraphQueryResult {
+	dst := src
+	dst.TargetPaths = CloneStringSlice(src.TargetPaths)
+	dst.Nodes = cloneKnowledgeNodes(src.Nodes)
+	dst.Edges = cloneKnowledgeEdges(src.Edges)
+	dst.CrossSessionRefs = cloneCrossSessionRefs(src.CrossSessionRefs)
+	dst.StalePaths = CloneStringSlice(src.StalePaths)
+	dst.Warnings = CloneStringSlice(src.Warnings)
+	return dst
+}
+
+// CloneUnderstandingClaim returns a deep copy of src.
+func CloneUnderstandingClaim(src UnderstandingClaim) UnderstandingClaim {
+	dst := src
+	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	return dst
+}
+
+func cloneUnderstandingClaims(src []UnderstandingClaim) []UnderstandingClaim {
+	if src == nil {
+		return nil
+	}
+	dst := make([]UnderstandingClaim, len(src))
+	for i, claim := range src {
+		dst[i] = CloneUnderstandingClaim(claim)
+	}
+	return dst
+}
+
+func cloneModuleSummary(src ModuleSummary) ModuleSummary {
+	dst := src
+	dst.Imports = CloneStringSlice(src.Imports)
+	dst.SourcePaths = CloneStringSlice(src.SourcePaths)
+	return dst
+}
+
+func cloneTestingProfile(src TestingProfile) TestingProfile {
+	dst := src
+	dst.TestedModules = CloneStringSlice(src.TestedModules)
+	dst.UntestedModules = CloneStringSlice(src.UntestedModules)
+	return dst
+}
+
+// CloneProjectUnderstanding returns a deep copy of src.
+func CloneProjectUnderstanding(src ProjectUnderstanding) ProjectUnderstanding {
+	dst := src
+	dst.ConfirmedFacts = cloneUnderstandingClaims(src.ConfirmedFacts)
+	dst.DocumentedRequirements = cloneUnderstandingClaims(src.DocumentedRequirements)
+	dst.InferredRequirements = cloneUnderstandingClaims(src.InferredRequirements)
+	dst.UnverifiedAssumptions = cloneUnderstandingClaims(src.UnverifiedAssumptions)
+	dst.KnownGaps = cloneUnderstandingClaims(src.KnownGaps)
+	if src.Modules != nil {
+		dst.Modules = make([]ModuleSummary, len(src.Modules))
+		for i, mod := range src.Modules {
+			dst.Modules[i] = cloneModuleSummary(mod)
+		}
+	}
+	dst.Entrypoints = CloneStringSlice(src.Entrypoints)
+	dst.APIs = cloneKnowledgeNodes(src.APIs)
+	dst.DataModels = cloneKnowledgeNodes(src.DataModels)
+	dst.TestingProfile = cloneTestingProfile(src.TestingProfile)
+	dst.HistoricalDecisions = cloneCrossSessionRefs(src.HistoricalDecisions)
+	dst.StalePaths = CloneStringSlice(src.StalePaths)
+	dst.Warnings = CloneStringSlice(src.Warnings)
+	return dst
+}
+
+// CloneDiscoveryOpportunity returns a deep copy of src.
+func CloneDiscoveryOpportunity(src DiscoveryOpportunity) DiscoveryOpportunity {
+	dst := src
+	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	dst.Assumptions = CloneStringSlice(src.Assumptions)
+	return dst
+}
+
+// CloneImpactDimensionDetail returns a deep copy of src.
+func CloneImpactDimensionDetail(src ImpactDimensionDetail) ImpactDimensionDetail {
+	dst := src
+	dst.AffectedItems = CloneStringSlice(src.AffectedItems)
+	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	return dst
+}
+
+func cloneRequirementConflict(src RequirementConflict) RequirementConflict {
+	dst := src
+	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	return dst
+}
+
+func cloneSimplificationOpportunity(src SimplificationOpportunity) SimplificationOpportunity {
+	dst := src
+	dst.AffectedPaths = CloneStringSlice(src.AffectedPaths)
+	return dst
+}
+
+// CloneSystemImpactReport returns a deep copy of src.
+func CloneSystemImpactReport(src SystemImpactReport) SystemImpactReport {
+	dst := src
+	dst.TargetPaths = CloneStringSlice(src.TargetPaths)
+	dst.RelatedModules = CloneImpactDimensionDetail(src.RelatedModules)
+	dst.PublicInterfaces = CloneImpactDimensionDetail(src.PublicInterfaces)
+	dst.ExistingBehavior = CloneImpactDimensionDetail(src.ExistingBehavior)
+	dst.DataStructures = CloneImpactDimensionDetail(src.DataStructures)
+	dst.Dependencies = CloneImpactDimensionDetail(src.Dependencies)
+	dst.AffectedTests = CloneImpactDimensionDetail(src.AffectedTests)
+	dst.Performance = CloneImpactDimensionDetail(src.Performance)
+	dst.UserExperience = CloneImpactDimensionDetail(src.UserExperience)
+	dst.BackwardCompatibility = CloneImpactDimensionDetail(src.BackwardCompatibility)
+	if src.RequirementConflicts != nil {
+		dst.RequirementConflicts = make([]RequirementConflict, len(src.RequirementConflicts))
+		for i, c := range src.RequirementConflicts {
+			dst.RequirementConflicts[i] = cloneRequirementConflict(c)
+		}
+	}
+	if src.SimplificationOpportunities != nil {
+		dst.SimplificationOpportunities = make([]SimplificationOpportunity, len(src.SimplificationOpportunities))
+		for i, opp := range src.SimplificationOpportunities {
+			dst.SimplificationOpportunities[i] = cloneSimplificationOpportunity(opp)
+		}
+	}
+	dst.CrossSessionRefs = cloneCrossSessionRefs(src.CrossSessionRefs)
+	dst.StalePaths = CloneStringSlice(src.StalePaths)
+	dst.Warnings = CloneStringSlice(src.Warnings)
+	return dst
+}

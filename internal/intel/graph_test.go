@@ -1,0 +1,1182 @@
+package intel
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"crossverify/internal/sandbox"
+	"crossverify/internal/types"
+)
+
+func writeTestFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+}
+
+func newTestSandbox(t *testing.T, root string, extraDeny []string) *sandbox.Sandbox {
+	t.Helper()
+	sb, err := sandbox.New(root, nil, extraDeny)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	return sb
+}
+
+func buildCanonicalDecision(t *testing.T, rec types.DecisionRecord) types.DecisionRecord {
+	t.Helper()
+	cp := rec
+	cp.RecordDigest = ""
+	if !cp.CreatedAt.IsZero() {
+		cp.CreatedAt = cp.CreatedAt.UTC().Round(0)
+	}
+	cp.FindingIDs = sortedStringsCopy(cp.FindingIDs)
+	cp.ProposalIDs = sortedStringsCopy(cp.ProposalIDs)
+	cp.AcceptedRisks = sortedStringsCopy(cp.AcceptedRisks)
+	cp.RejectedAlternatives = sortedStringsCopy(cp.RejectedAlternatives)
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		t.Fatalf("marshal decision: %v", err)
+	}
+	rec.RecordDigest = types.SHA256Hex(raw)
+	return rec
+}
+
+func TestExtractionGoMultiLangManifestMarkdownAndSecretRedaction(t *testing.T) {
+	ws := t.TempDir()
+	secretOpenAI := "sk-proj1234567890abcdef1234567890"
+	secretGitHub := "ghp_1234567890abcdef1234567890"
+	secretPass := "SuperSecretPass999!"
+	secretPEMBody := "MIIEowIBAAKCAQEA1234567890ABCDEFGHIJKLMN"
+
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": `module example.com/demo
+
+go 1.24
+
+require (
+	gopkg.in/yaml.v3 v3.0.1
+)
+`,
+		"pkg/core/core.go": `package core
+
+import (
+	"net/http"
+	"gopkg.in/yaml.v3"
+)
+
+// Account stores user info. Do not expose ` + secretOpenAI + ` in docs.
+type Account struct {
+	ID string
+}
+
+// Store defines persistence operations.
+type Store interface {
+	Load(id string) (*Account, error)
+}
+
+type localHelper struct{}
+
+// NewService constructs the service with token ` + secretGitHub + `.
+func (a *Account) Save() error {
+	_ = yaml.Node{}
+	http.HandleFunc("/v1/accounts", nil)
+	return nil
+}
+
+func RegisterTools(s any) {
+	AddTool("verify_accounts")
+	NewFlagSet("sync")
+}
+
+func AddTool(name string)   {}
+func NewFlagSet(name string) {}
+`,
+		"pkg/core/core_test.go": `package core_test
+
+import "testing"
+
+func TestAccountSave(t *testing.T) {}
+func BenchmarkAccountSave(b *testing.B) {}
+func FuzzAccountSave(f *testing.F) {}
+`,
+		"pkg/broken/bad.go": `package broken
+func Broken( {
+`,
+		"web/app.ts": `import express from 'express';
+import { helper } from './util';
+
+export interface UserDTO { id: string; }
+export async function fetchUser(id: string) { return helper(id); }
+app.get('/api/users', () => {});
+`,
+		"web/app.test.ts": `import { fetchUser } from './app';
+test('fetches user cleanly', () => { fetchUser('1'); });
+`,
+		"py/worker.py": `import requests
+from .local import run
+
+class JobRunner:
+    pass
+
+def process_job(job_id):
+    return job_id
+`,
+		"py/test_worker.py": `def test_process_job():
+    assert True
+`,
+		"rust/lib.rs": `use serde::Deserialize;
+
+pub struct Config { pub port: u16 }
+pub fn start_server() {}
+
+#[test]
+fn test_start() {}
+`,
+		"java/OrderController.java": `import com.example.Service;
+
+public class OrderController {
+    @GetMapping("/orders")
+    public String listOrders() { return ""; }
+}
+`,
+		"db/schema.sql": `CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY);
+CREATE OR REPLACE FUNCTION calc_total() RETURNS INT AS $$ SELECT 1; $$ LANGUAGE SQL;
+`,
+		"package.json": `{
+  "name": "demo-web",
+  "version": "1.0.0",
+  "dependencies": { "express": "^4.18.0" },
+  "devDependencies": { "vitest": "^1.0.0" }
+}`,
+		"Cargo.toml": `[package]
+name = "demo-rs"
+version = "0.1.0"
+
+[dependencies]
+serde = "1.0"
+`,
+		"pyproject.toml": `[project]
+name = "demo-py"
+dependencies = [
+  "requests>=2.31",
+]
+`,
+		"README.md": `# Demo Project
+
+## Authentication Requirement
+- Users MUST authenticate before accessing accounts (password="` + secretPass + `")
+- Never commit private keys:
+-----BEGIN RSA PRIVATE KEY-----
+- ` + secretPEMBody + `
+-----END RSA PRIVATE KEY-----
+
+` + "```go\n# NotAHeadingInsideFence\n- not a requirement\n```" + `
+`,
+	})
+
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_extract",
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+	if !g.Complete || g.HintOnly || !g.AuthoritativeEnumeration {
+		t.Fatalf("expected complete verified sync, got Complete=%v HintOnly=%v AuthEnum=%v Warnings=%v",
+			g.Complete, g.HintOnly, g.AuthoritativeEnumeration, g.Warnings)
+	}
+
+	// Verify extractor kinds.
+	wantExtractors := map[string]string{
+		"pkg/core/core.go":          ExtractorGoAST,
+		"pkg/core/core_test.go":     ExtractorGoAST,
+		"pkg/broken/bad.go":         ExtractorMetadataOnly,
+		"web/app.ts":                ExtractorRegexHeuristic,
+		"web/app.test.ts":           ExtractorRegexHeuristic,
+		"py/worker.py":              ExtractorRegexHeuristic,
+		"py/test_worker.py":         ExtractorRegexHeuristic,
+		"rust/lib.rs":               ExtractorRegexHeuristic,
+		"java/OrderController.java": ExtractorRegexHeuristic,
+		"db/schema.sql":             ExtractorRegexHeuristic,
+		"go.mod":                    ExtractorManifest,
+		"package.json":              ExtractorManifest,
+		"Cargo.toml":                ExtractorManifest,
+		"pyproject.toml":            ExtractorManifest,
+		"README.md":                 ExtractorMarkdown,
+	}
+	for p, want := range wantExtractors {
+		fs, ok := g.Files[p]
+		if !ok {
+			t.Fatalf("missing indexed file %q", p)
+		}
+		if fs.ExtractorKind != want {
+			t.Errorf("file %s ExtractorKind = %q, want %q", p, fs.ExtractorKind, want)
+		}
+		if !fs.ContentDigestVerified || len(fs.ContentSHA256) != 64 {
+			t.Errorf("file %s missing verified SHA-256: %+v", p, fs)
+		}
+	}
+
+	// Broken Go file warning present.
+	foundBrokenWarn := false
+	for _, w := range g.Warnings {
+		if strings.Contains(w, "pkg/broken/bad.go") && strings.Contains(w, "metadata_only") {
+			foundBrokenWarn = true
+		}
+	}
+	if !foundBrokenWarn {
+		t.Errorf("expected parse warning for pkg/broken/bad.go, got %v", g.Warnings)
+	}
+
+	// Check Go AST nodes: exported struct & interface, receiver method, APIs, tests.
+	if _, ok := g.Nodes["model:pkg/core/core.go:Account"]; !ok {
+		t.Errorf("missing exported struct Account")
+	}
+	if _, ok := g.Nodes["model:pkg/core/core.go:Store"]; !ok {
+		t.Errorf("missing exported interface Store")
+	}
+	if _, ok := g.Nodes["model:pkg/core/core.go:localHelper"]; ok {
+		t.Errorf("unexported struct localHelper should not be emitted as data_model")
+	}
+	saveFn, ok := g.Nodes["func:pkg/core/core.go:(*Account).Save"]
+	if !ok || !saveFn.Exported || saveFn.Metadata["receiver"] != "*Account" {
+		t.Errorf("unexpected (*Account).Save node: ok=%v node=%+v", ok, saveFn)
+	}
+
+	// Check Go API nodes (HTTP, MCP tool, CLI subcommand).
+	apiKinds := map[string]bool{}
+	for _, n := range g.Nodes {
+		if n.Kind == types.NodeAPI && n.Path == "pkg/core/core.go" {
+			apiKinds[n.Metadata["api_kind"]+":"+n.Name] = true
+		}
+	}
+	for _, wantAPI := range []string{"http:/v1/accounts", "mcp_tool:verify_accounts", "cli_subcommand:sync"} {
+		if !apiKinds[wantAPI] {
+			t.Errorf("missing Go API node %q; got %v", wantAPI, apiKinds)
+		}
+	}
+
+	// Check Go test nodes & tests edges to module:pkg/core.
+	for _, testName := range []string{"TestAccountSave", "BenchmarkAccountSave", "FuzzAccountSave"} {
+		tid := "test:pkg/core/core_test.go:" + testName
+		if _, ok := g.Nodes[tid]; !ok {
+			t.Errorf("missing Go test node %q", tid)
+		}
+		foundEdge := false
+		for _, e := range g.Edges {
+			if e.Kind == types.EdgeTests && e.FromID == tid && e.ToID == "module:pkg/core" {
+				foundEdge = true
+				break
+			}
+		}
+		if !foundEdge {
+			t.Errorf("missing tests edge %s -> module:pkg/core", tid)
+		}
+	}
+
+	// Check multi-language extracted symbols and manifest dependencies.
+	for _, wantID := range []string{
+		"model:web/app.ts:UserDTO",
+		"func:web/app.ts:fetchUser",
+		"model:py/worker.py:JobRunner",
+		"func:py/worker.py:process_job",
+		"test:py/test_worker.py:test_process_job",
+		"model:rust/lib.rs:Config",
+		"func:rust/lib.rs:start_server",
+		"test:rust/lib.rs:test_start",
+		"model:java/OrderController.java:OrderController",
+		"model:db/schema.sql:users",
+		"func:db/schema.sql:calc_total",
+		"project:example.com/demo",
+		"dep:go:gopkg.in/yaml.v3",
+		"project:demo-web",
+		"dep:npm:express",
+		"project:demo-rs",
+		"dep:cargo:serde",
+		"project:demo-py",
+		"dep:python:requests",
+	} {
+		if _, ok := g.Nodes[wantID]; !ok {
+			t.Errorf("missing expected extracted node %q", wantID)
+		}
+	}
+
+	// Check Markdown requirement nodes (code fence ignored) + documented_by edges.
+	mdReqs := 0
+	for _, n := range g.Nodes {
+		if n.Kind == types.NodeRequirement && n.Path == "README.md" {
+			mdReqs++
+			if strings.Contains(n.Name, "NotAHeadingInsideFence") || strings.Contains(n.Summary, "not a requirement") {
+				t.Errorf("markdown fenced code block leaked into requirement node: %+v", n)
+			}
+		}
+	}
+	if mdReqs < 2 {
+		t.Errorf("expected >= 2 markdown requirement nodes, got %d", mdReqs)
+	}
+
+	// Check EVERY node and edge has sorted deduplicated non-empty SourcePaths.
+	for id, n := range g.Nodes {
+		if len(n.SourcePaths) == 0 || !sort.StringsAreSorted(n.SourcePaths) {
+			t.Errorf("node %s has invalid SourcePaths: %v", id, n.SourcePaths)
+		}
+	}
+	for _, e := range g.Edges {
+		if len(e.SourcePaths) == 0 || !sort.StringsAreSorted(e.SourcePaths) {
+			t.Errorf("edge %s has invalid SourcePaths: %v", e.ID, e.SourcePaths)
+		}
+	}
+
+	// Check secret redaction across entire serialized graph JSON!
+	rawJSON, err := json.Marshal(g)
+	if err != nil {
+		t.Fatalf("marshal graph: %v", err)
+	}
+	serialized := string(rawJSON)
+	for _, secret := range []string{secretOpenAI, secretGitHub, secretPass, secretPEMBody} {
+		if strings.Contains(serialized, secret) {
+			t.Fatalf("unredacted secret %q leaked into knowledge graph!", secret)
+		}
+	}
+	if !strings.Contains(serialized, sandbox.RedactionMarker) {
+		t.Fatalf("expected redaction marker %q in graph output", sandbox.RedactionMarker)
+	}
+}
+
+func TestSyncGraphMidScanMutationRetryAndIncomplete(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/m\n\ngo 1.24\n",
+		"a.go":   "package m\nfunc A() int { return 1 }\n",
+	})
+	sb := newTestSandbox(t, ws, nil)
+
+	// 1. Mutate on EVERY attempt -> exhausts retries and marks Complete=false with exact warning.
+	var attempts atomic.Int32
+	gIncomplete, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_mut",
+		VerifyContent: true,
+		MaxRetries:    2,
+		BeforeFinalManifestCheck: func() {
+			n := attempts.Add(1)
+			_ = os.WriteFile(filepath.Join(ws, "a.go"), []byte("package m\nfunc A() int { return "+string(rune('2'+n))+" }\n"), 0o600)
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph persistent mutation: %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts (1 + 2 retries), got %d", attempts.Load())
+	}
+	if gIncomplete.Complete {
+		t.Fatalf("expected Complete=false when workspace mutates during scan")
+	}
+	foundWarn := false
+	for _, w := range gIncomplete.Warnings {
+		if w == "workspace mutated during scan; graph marked incomplete" {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected mid-scan mutation warning, got %v", gIncomplete.Warnings)
+	}
+
+	// 2. Mutate ONLY on first attempt -> second attempt succeeds and marks Complete=true.
+	var onceCalls atomic.Int32
+	gRecovered, err := SyncGraph(context.Background(), sb, gIncomplete, SyncOptions{
+		WorkspaceHash: "ws_mut",
+		VerifyContent: true,
+		MaxRetries:    2,
+		BeforeFinalManifestCheck: func() {
+			if onceCalls.Add(1) == 1 {
+				_ = os.WriteFile(filepath.Join(ws, "a.go"), []byte("package m\nfunc A() int { return 99 }\n"), 0o600)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph transient mutation: %v", err)
+	}
+	if onceCalls.Load() != 2 {
+		t.Fatalf("expected 2 attempts on single transient mutation, got %d", onceCalls.Load())
+	}
+	if !gRecovered.Complete || gRecovered.SourceSnapshotDigest == "" {
+		t.Fatalf("expected recovered sync Complete=true with SourceSnapshotDigest, got %+v", SummarizeGraph(gRecovered))
+	}
+}
+
+func TestSyncGraphHintOnlyMode(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/h\n\ngo 1.24\n",
+		"a.go":   "package h\nfunc A() {}\n",
+		"b.go":   "package h\nfunc B() {}\n",
+	})
+	sb := newTestSandbox(t, ws, nil)
+
+	// Initial verified full sync.
+	g1, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_hint",
+		VerifyContent: true,
+	})
+	if err != nil || !g1.Complete {
+		t.Fatalf("initial SyncGraph failed: err=%v complete=%v", err, g1.Complete)
+	}
+
+	// Modify b.go only (different size).
+	writeTestFiles(t, ws, map[string]string{
+		"b.go": "package h\nfunc B() int { return 42 }\n",
+	})
+
+	gHint, err := SyncGraph(context.Background(), sb, g1, SyncOptions{
+		WorkspaceHash: "ws_hint",
+		VerifyContent: false,
+	})
+	if err != nil {
+		t.Fatalf("hint-only SyncGraph: %v", err)
+	}
+	if gHint.Complete {
+		t.Fatalf("hint-only graph MUST have Complete=false")
+	}
+	if !gHint.HintOnly {
+		t.Fatalf("hint-only graph MUST have HintOnly=true")
+	}
+	if !gHint.Files["a.go"].HintReused {
+		t.Fatalf("expected unchanged a.go to have HintReused=true, got %+v", gHint.Files["a.go"])
+	}
+	if gHint.Files["b.go"].HintReused {
+		t.Fatalf("expected modified b.go to have HintReused=false, got %+v", gHint.Files["b.go"])
+	}
+	if gHint.Files["b.go"].ContentSHA256 == g1.Files["b.go"].ContentSHA256 {
+		t.Fatalf("expected b.go SHA-256 to update on hint-only re-read")
+	}
+}
+
+func TestSyncGraphTruncatedWalkNeverDeletesUnvisited(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"a.go": "package p\nfunc A() {}\n",
+		"b.go": "package p\nfunc B() {}\n",
+		"c.go": "package p\nfunc C() {}\n",
+		"d.go": "package p\nfunc D() {}\n",
+	})
+	sb := newTestSandbox(t, ws, nil)
+
+	gFull, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_trunc",
+		VerifyContent: true,
+		MaxFiles:      10,
+	})
+	if err != nil || !gFull.Complete || !gFull.AuthoritativeEnumeration {
+		t.Fatalf("full sync failed: err=%v sum=%+v", err, SummarizeGraph(gFull))
+	}
+
+	// Resync with MaxFiles=2 -> truncated! Must NOT delete c.go or d.go.
+	gTrunc, err := SyncGraph(context.Background(), sb, gFull, SyncOptions{
+		WorkspaceHash: "ws_trunc",
+		VerifyContent: true,
+		MaxFiles:      2,
+	})
+	if err != nil {
+		t.Fatalf("truncated sync: %v", err)
+	}
+	if gTrunc.AuthoritativeEnumeration || gTrunc.Complete {
+		t.Fatalf("expected AuthoritativeEnumeration=false and Complete=false, got %+v", SummarizeGraph(gTrunc))
+	}
+	for _, keep := range []string{"a.go", "b.go", "c.go", "d.go"} {
+		if _, ok := gTrunc.Files[keep]; !ok {
+			t.Fatalf("truncated walk falsely deleted unvisited file %q", keep)
+		}
+		if _, ok := gTrunc.Nodes["file:"+keep]; !ok {
+			t.Fatalf("truncated walk falsely deleted node for unvisited file %q", keep)
+		}
+	}
+}
+
+func TestSyncGraphDeletionTombstoningAndRenameTransitiveStaleness(t *testing.T) {
+	ws := t.TempDir()
+	coreSrc := "package core\n\nfunc CoreOp() string { return \"unique-rename-body-123\" }\n"
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod":           "module example.com/app\n\ngo 1.24\n",
+		"pkg/core/core.go": coreSrc,
+		"pkg/service/svc.go": `package service
+import "example.com/app/pkg/core"
+func Run() string { return core.CoreOp() }
+`,
+		"cmd/main/main.go": `package main
+import "example.com/app/pkg/service"
+func main() { _ = service.Run() }
+`,
+		"pkg/obsolete/old.go": `package obsolete
+func Dead() {}
+`,
+	})
+	sb := newTestSandbox(t, ws, nil)
+
+	g1, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_del_ren",
+		VerifyContent: true,
+	})
+	if err != nil || !g1.Complete {
+		t.Fatalf("g1 failed: %v", err)
+	}
+
+	// 1. Delete pkg/obsolete/old.go and rename pkg/core/core.go -> pkg/corev2/core.go (same SHA-256).
+	if err := os.Remove(filepath.Join(ws, "pkg", "obsolete", "old.go")); err != nil {
+		t.Fatalf("remove obsolete: %v", err)
+	}
+	if err := os.Remove(filepath.Join(ws, "pkg", "core", "core.go")); err != nil {
+		t.Fatalf("remove core.go: %v", err)
+	}
+	writeTestFiles(t, ws, map[string]string{
+		"pkg/corev2/core.go": coreSrc,
+	})
+
+	g2, err := SyncGraph(context.Background(), sb, g1, SyncOptions{
+		WorkspaceHash: "ws_del_ren",
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("g2 failed: %v", err)
+	}
+
+	// Deleted file nodes removed, incident edges tombstoned.
+	if _, ok := g2.Files["pkg/obsolete/old.go"]; ok {
+		t.Fatalf("deleted file pkg/obsolete/old.go still in Files")
+	}
+	if _, ok := g2.Nodes["file:pkg/obsolete/old.go"]; ok {
+		t.Fatalf("deleted node file:pkg/obsolete/old.go still in Nodes")
+	}
+	tombstonedObsolete := false
+	for _, e := range g2.Edges {
+		if e.Tombstoned && e.Kind == types.EdgeTombstoned &&
+			(e.FromID == "file:pkg/obsolete/old.go" || e.ToID == "file:pkg/obsolete/old.go") {
+			tombstonedObsolete = true
+			break
+		}
+	}
+	if !tombstonedObsolete {
+		t.Fatalf("expected incident edge to deleted pkg/obsolete/old.go to be tombstoned")
+	}
+
+	// Rename detected, re-keyed, and transitive dependents (pkg/service -> cmd/main) marked Stale=true!
+	renamedFileNode, ok := g2.Nodes["file:pkg/corev2/core.go"]
+	if !ok {
+		t.Fatalf("expected re-keyed file node file:pkg/corev2/core.go")
+	}
+	if renamedFileNode.Metadata["renamed_from"] != "pkg/core/core.go" {
+		t.Fatalf("expected renamed_from=pkg/core/core.go, got %+v", renamedFileNode.Metadata)
+	}
+	if !g2.Nodes["module:pkg/service"].Stale {
+		t.Fatalf("expected direct dependent module:pkg/service marked Stale=true after rename")
+	}
+	if !g2.Nodes["module:cmd/main"].Stale {
+		t.Fatalf("expected transitive dependent module:cmd/main marked Stale=true after rename")
+	}
+	if sum := SummarizeGraph(g2); sum.StaleNodeCount < 2 {
+		t.Fatalf("expected StaleNodeCount >= 2, got %+v", sum)
+	}
+}
+
+func TestInvalidatePathsInGraph(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod":     "module example.com/inv\n\ngo 1.24\n",
+		"pkg/a/a.go": "package a\nfunc A() {}\n",
+		"pkg/b/b.go": "package b\nimport \"example.com/inv/pkg/a\"\nfunc B() { a.A() }\n",
+		"pkg/c/c.go": "package c\nimport \"example.com/inv/pkg/b\"\nfunc C() { b.B() }\n",
+	})
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{WorkspaceHash: "ws_inv", VerifyContent: true})
+	if err != nil || !g.Complete {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+
+	// Targeted invalidation removes pkg/a/a.go and transitively marks pkg/b and pkg/c Stale.
+	InvalidatePathsInGraph(g, []string{"pkg/a/a.go"})
+	if g.Complete {
+		t.Fatalf("expected Complete=false after invalidation")
+	}
+	if _, ok := g.Files["pkg/a/a.go"]; ok {
+		t.Fatalf("expected pkg/a/a.go removed from Files")
+	}
+	if _, ok := g.Nodes["file:pkg/a/a.go"]; ok {
+		t.Fatalf("expected file:pkg/a/a.go removed from Nodes")
+	}
+	if !g.Nodes["module:pkg/b"].Stale || !g.Nodes["module:pkg/c"].Stale {
+		t.Fatalf("expected transitive dependents pkg/b and pkg/c marked Stale=true")
+	}
+
+	// Full clear when paths is empty.
+	InvalidatePathsInGraph(g, nil)
+	if len(g.Files) != 0 || len(g.Nodes) != 0 || len(g.Edges) != 0 {
+		t.Fatalf("expected full clear on empty paths, got files=%d nodes=%d edges=%d", len(g.Files), len(g.Nodes), len(g.Edges))
+	}
+}
+
+func TestPurgeDeniedPathsTransitiveAndDenyDigestChange(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod":                "module example.com/sec\n\ngo 1.24\n",
+		"pkg/public/pub.go":     "package public\nfunc Pub() {}\n",
+		"pkg/mix/public.go":     "package mix\nfunc PublicOK() {}\n",
+		"pkg/mix/private_x.go":  "package mix\nfunc PrivateX() {}\n",
+		"vault/private_keys.go": "package vault\nfunc LoadKey() {}\n",
+	})
+
+	// Initial sync with default deny policy (vault/ and private_x.go are NOT yet denied).
+	sb1 := newTestSandbox(t, ws, nil)
+	g1, err := SyncGraph(context.Background(), sb1, nil, SyncOptions{WorkspaceHash: "ws_deny", VerifyContent: true})
+	if err != nil || !g1.Complete {
+		t.Fatalf("g1 failed: %v", err)
+	}
+	if _, ok := g1.Files["vault/private_keys.go"]; !ok {
+		t.Fatalf("expected vault/private_keys.go indexed before deny policy update")
+	}
+
+	// Tighten deny policy to deny vault/** and *private_x*.
+	sb2 := newTestSandbox(t, ws, []string{"vault/**", "*private_x*"})
+
+	// Direct PurgeDeniedPaths test on a copy.
+	gCopy := types.CloneProjectKnowledgeGraph(*g1)
+	purged := PurgeDeniedPaths(&gCopy, sb2)
+	if purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths to purge vault entries")
+	}
+	for p := range gCopy.Files {
+		if sb2.IsSensitivePath(p) {
+			t.Fatalf("sensitive file %q survived PurgeDeniedPaths", p)
+		}
+	}
+	for id, n := range gCopy.Nodes {
+		if sb2.IsSensitivePath(n.Path) || pathListHasSensitive(sb2, n.SourcePaths) {
+			t.Fatalf("sensitive node %q survived PurgeDeniedPaths: %+v", id, n)
+		}
+	}
+	for _, e := range gCopy.Edges {
+		if pathListHasSensitive(sb2, e.SourcePaths) {
+			t.Fatalf("sensitive edge %q survived PurgeDeniedPaths: %+v", e.ID, e)
+		}
+	}
+
+	// SyncGraph with tightened sandbox automatically purges denied paths on DenyPolicyDigest change!
+	g2, err := SyncGraph(context.Background(), sb2, g1, SyncOptions{WorkspaceHash: "ws_deny", VerifyContent: true})
+	if err != nil {
+		t.Fatalf("g2 sync after deny update: %v", err)
+	}
+	if g2.PurgedDeniedCount == 0 {
+		t.Fatalf("expected PurgedDeniedCount > 0 when deny policy tightened")
+	}
+	if g2.DenyPolicyDigest != sb2.DenyPolicyDigest() {
+		t.Fatalf("expected updated DenyPolicyDigest")
+	}
+	if _, ok := g2.Files["vault/private_keys.go"]; ok {
+		t.Fatalf("denied file survived SyncGraph")
+	}
+	if _, ok := g2.Files["pkg/mix/private_x.go"]; ok {
+		t.Fatalf("denied sibling file pkg/mix/private_x.go survived SyncGraph")
+	}
+	if _, ok := g2.Nodes["module:vault"]; ok {
+		t.Fatalf("denied module node survived SyncGraph")
+	}
+	mixMod, ok := g2.Nodes["module:pkg/mix"]
+	if !ok {
+		t.Fatalf("surviving sibling module:pkg/mix should be cleanly rebuilt after deny purge")
+	}
+	if len(mixMod.SourcePaths) != 1 || mixMod.SourcePaths[0] != "pkg/mix/public.go" {
+		t.Fatalf("module:pkg/mix SourcePaths = %v, want [pkg/mix/public.go]", mixMod.SourcePaths)
+	}
+	if !g2.Complete {
+		t.Fatalf("expected clean post-purge resync to be Complete=true")
+	}
+}
+
+func TestExhaustiveDriftDetectionAndHeuristicDowngrade(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/drift\n\ngo 1.24\n",
+		"pkg/core/core.go": `package core
+func Value() int { return 1 }
+`,
+		"pkg/core/core_test.go": `package core
+import "testing"
+func TestValue(t *testing.T) {}
+`,
+		"pkg/unrelated/u.go": `package unrelated
+func Other() int { return 2 }
+`,
+	})
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{WorkspaceHash: "ws_drift", VerifyContent: true})
+	if err != nil || !g.Complete {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+
+	// 1. Fresh pure-Go workspace -> exhaustive blast_radius is CONFIRMED!
+	resFresh, err := RunQuery(sb, g, types.QueryBlastRadius, "pkg/core", []string{"pkg/core/core.go"}, 3, nil)
+	if err != nil {
+		t.Fatalf("RunQuery fresh: %v", err)
+	}
+	if !resFresh.ClosureVerified || resFresh.InventoryDrifted || resFresh.EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("expected fresh pure-Go blast_radius CONFIRMED, got Closure=%v Drift=%v Tier=%s Warnings=%v",
+			resFresh.ClosureVerified, resFresh.InventoryDrifted, resFresh.EpistemicTier, resFresh.Warnings)
+	}
+
+	// 2. Adversarial F-004 full-scope drift: modify UNRELATED file pkg/unrelated/u.go to import pkg/core!
+	// pkg/core/core.go itself is NOT modified, so positive closure is still valid,
+	// yet exhaustive inventory MUST detect InventoryDrifted=true and downgrade CONFIRMED -> INFERRED!
+	writeTestFiles(t, ws, map[string]string{
+		"pkg/unrelated/u.go": `package unrelated
+import "example.com/drift/pkg/core"
+func Other() int { return core.Value() }
+`,
+	})
+	resDrifted, err := RunQuery(sb, g, types.QueryBlastRadius, "pkg/core", []string{"pkg/core/core.go"}, 3, nil)
+	if err != nil {
+		t.Fatalf("RunQuery drifted: %v", err)
+	}
+	if !resDrifted.ClosureVerified {
+		t.Errorf("expected positive closure for untouched pkg/core to stay verified")
+	}
+	if !resDrifted.InventoryDrifted {
+		t.Fatalf("expected InventoryDrifted=true when unrelated indexed file changed on disk")
+	}
+	if resDrifted.EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("expected exhaustive blast_radius downgraded to INFERRED on drift, got %s", resDrifted.EpistemicTier)
+	}
+
+	// 3. Add a non-Go JS/TS file and re-sync -> full sync succeeds, but exhaustive coverage
+	// MUST downgrade to INFERRED with heuristic warning!
+	writeTestFiles(t, ws, map[string]string{
+		"web/client.ts": `export function ping() { return true; }`,
+	})
+	gMixed, err := SyncGraph(context.Background(), sb, g, SyncOptions{WorkspaceHash: "ws_drift", VerifyContent: true})
+	if err != nil || !gMixed.Complete {
+		t.Fatalf("gMixed sync failed: %v", err)
+	}
+	exhaustive, closureValid, drifted, _, warnings := RevalidateExhaustiveScope(sb, gMixed, []string{"pkg/core/core.go"}, 0)
+	if !closureValid || drifted {
+		t.Fatalf("expected clean synced mixed repo closureValid=true drifted=false, got closure=%v drifted=%v", closureValid, drifted)
+	}
+	if exhaustive {
+		t.Fatalf("expected exhaustiveConfirmed=false when non-Go regex heuristic files exist in workspace")
+	}
+	foundHeuristicWarn := false
+	for _, w := range warnings {
+		if w == "extractor coverage is heuristic for non-Go files" {
+			foundHeuristicWarn = true
+		}
+	}
+	if !foundHeuristicWarn {
+		t.Fatalf("expected heuristic non-Go coverage warning, got %v", warnings)
+	}
+}
+
+func TestParseCitationPathAndCrossSessionProvenanceF007(t *testing.T) {
+	// ParseCitationPath edge cases including Windows drive paths.
+	citeCases := []struct {
+		in   string
+		want string
+	}{
+		{"pkg/a.go:42", "pkg/a.go"},
+		{"  pkg/a.go:10-25  ", "pkg/a.go"},
+		{"`pkg/a.go#L10-L20`", "pkg/a.go"},
+		{`C:\repo\pkg\a.go:10-20`, `C:\repo\pkg\a.go`},
+		{`C:/repo/pkg/a.go:42`, `C:/repo/pkg/a.go`},
+		{`C:\repo\pkg\a.go`, `C:\repo\pkg\a.go`},
+		{"pkg/a.go", "pkg/a.go"},
+		{"inline:section1", ""},
+		{"inline", ""},
+		{"   ", ""},
+	}
+	for _, tc := range citeCases {
+		if got := ParseCitationPath(tc.in); got != tc.want {
+			t.Errorf("ParseCitationPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"pkg/auth/auth.go": "package auth\nfunc Login() {}\n",
+		".env":             "SECRET_KEY=supersecretvalue123\n",
+		"custom_priv/k.go": "package custom_priv\n",
+	})
+	sb := newTestSandbox(t, ws, []string{"custom_priv/**"})
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	validDec := buildCanonicalDecision(t, types.DecisionRecord{
+		ID:        "dec_valid_1",
+		AuditID:   "aud_01",
+		Outcome:   types.DecisionAccept,
+		Rationale: "PRIVATE RATIONALE THAT MUST NEVER APPEAR IN CROSS SESSION REF",
+		CreatedAt: now,
+	})
+	tamperedDec := validDec
+	tamperedDec.ID = "dec_tampered"
+	tamperedDec.Rationale = "tampered without recomputing digest"
+
+	absSafePath := filepath.Join(ws, "pkg", "auth", "auth.go") + ":1-5"
+	absDeniedPath := filepath.Join(ws, ".env") + ":1"
+
+	raw := []RawCrossSessionRecord{
+		// 1. Valid decision with canonical digest and absolute citation path inside workspace.
+		{
+			Kind:       "decision",
+			Decision:   &validDec,
+			RawPaths:   []string{absSafePath},
+			RecordedAt: now,
+		},
+		// 2. Tampered DecisionRecord digest -> MUST be omitted.
+		{
+			Kind:     "decision",
+			Decision: &tamperedDec,
+			RawPaths: []string{"pkg/auth/auth.go:1"},
+		},
+		// 3. Decision missing digest -> MUST be omitted.
+		{
+			Kind:          "decision",
+			SourceAuditID: "aud_01",
+			CanonicalID:   "dec_missing_digest",
+			RawPaths:      []string{"pkg/auth/auth.go"},
+		},
+		// 4. Finding with valid path -> MUST emit v1 projection_reference_digest.
+		{
+			Kind:               "finding",
+			SourceAuditID:      "aud_02",
+			CanonicalID:        "fnd:r1:gpt:F-1#1",
+			StatusOrOutcome:    "OPEN",
+			Severity:           "HIGH",
+			RevisionOrSnapshot: "snap_abc",
+			RawPaths:           []string{"pkg/auth/auth.go:10-12"},
+			RecordedAt:         now,
+		},
+		// 5. Task with valid path -> MUST emit v1 projection_reference_digest.
+		{
+			Kind:               "task",
+			SourceAuditID:      "aud_02",
+			CanonicalID:        "tsk_01",
+			StatusOrOutcome:    string(types.TaskOpen),
+			RevisionOrSnapshot: "rev3",
+			RawPaths:           []string{"pkg/auth/auth.go"},
+			RecordedAt:         now,
+		},
+		// 6. Mixed safe + sensitive path (.env) -> ENTIRE record omitted!
+		{
+			Kind:          "finding",
+			SourceAuditID: "aud_03",
+			CanonicalID:   "fnd:sensitive_mixed",
+			RawPaths:      []string{"pkg/auth/auth.go:1", "pkg/auth/../../.env:1"},
+		},
+		// 7. Absolute path to denied .env -> omitted!
+		{
+			Kind:          "finding",
+			SourceAuditID: "aud_03",
+			CanonicalID:   "fnd:abs_denied",
+			RawPaths:      []string{absDeniedPath},
+		},
+		// 8. Custom deny glob -> omitted!
+		{
+			Kind:          "task",
+			SourceAuditID: "aud_03",
+			CanonicalID:   "tsk_custom_deny",
+			RawPaths:      []string{"custom_priv/k.go"},
+		},
+		// 9. Escaping workspace path -> omitted!
+		{
+			Kind:          "finding",
+			SourceAuditID: "aud_04",
+			CanonicalID:   "fnd:escape",
+			RawPaths:      []string{"../outside.go:1"},
+		},
+		// 10. Zero resolvable / inline-only path -> omitted!
+		{
+			Kind:          "finding",
+			SourceAuditID: "aud_04",
+			CanonicalID:   "fnd:inline_only",
+			RawPaths:      []string{"inline:summary"},
+		},
+		// 11. Empty RawPaths -> omitted!
+		{
+			Kind:          "task",
+			SourceAuditID: "aud_04",
+			CanonicalID:   "tsk_empty",
+			RawPaths:      nil,
+		},
+	}
+
+	refs := BuildCrossSessionRefs(sb, raw)
+	if len(refs) != 3 {
+		t.Fatalf("expected exactly 3 safe cross-session refs, got %d: %+v", len(refs), refs)
+	}
+
+	byID := map[string]types.CrossSessionRef{}
+	for _, r := range refs {
+		byID[r.CanonicalID] = r
+	}
+
+	decRef, ok := byID["dec_valid_1"]
+	if !ok {
+		t.Fatalf("missing valid decision ref")
+	}
+	if decRef.DigestKind != DigestKindStoredRecord || decRef.RecordDigest != validDec.RecordDigest {
+		t.Fatalf("unexpected decision digest fields: %+v", decRef)
+	}
+	if len(decRef.SafePaths) != 1 || decRef.SafePaths[0] != "pkg/auth/auth.go" {
+		t.Fatalf("expected canonical SafePaths [pkg/auth/auth.go], got %v", decRef.SafePaths)
+	}
+
+	fndRef, ok := byID["fnd:r1:gpt:F-1#1"]
+	if !ok {
+		t.Fatalf("missing valid finding ref")
+	}
+	wantFndDigest := ComputeProjectionReferenceDigest("finding", "aud_02", "fnd:r1:gpt:F-1#1", "snap_abc", []string{"pkg/auth/auth.go"})
+	if fndRef.DigestKind != DigestKindProjectionReference || fndRef.RecordDigest != wantFndDigest {
+		t.Fatalf("unexpected finding digest: got (%s,%s) want (%s,%s)", fndRef.DigestKind, fndRef.RecordDigest, DigestKindProjectionReference, wantFndDigest)
+	}
+
+	tskRef, ok := byID["tsk_01"]
+	if !ok {
+		t.Fatalf("missing valid task ref")
+	}
+	if tskRef.DigestKind != DigestKindProjectionReference || len(tskRef.RecordDigest) != 64 {
+		t.Fatalf("unexpected task digest: %+v", tskRef)
+	}
+
+	// Ensure NO free text rationale leaked anywhere in marshaled refs!
+	rawRefsJSON, _ := json.Marshal(refs)
+	if strings.Contains(string(rawRefsJSON), "PRIVATE RATIONALE") {
+		t.Fatalf("unverified free text rationale leaked into CrossSessionRef JSON")
+	}
+}
+
+func TestRunQueryAll7QueriesAndLiveSensitiveFiltering(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/shop\n\ngo 1.24\n",
+		"pkg/crypto/hash.go": `package crypto
+func Hash(s string) string { return s }
+`,
+		"pkg/auth/login.go": `package auth
+import (
+	"net/http"
+	"example.com/shop/pkg/crypto"
+)
+func Login(pw string) string {
+	http.HandleFunc("/v1/login", nil)
+	return crypto.Hash(pw)
+}
+`,
+		"pkg/auth/login_test.go": `package auth
+import "testing"
+func TestLogin(t *testing.T) {}
+`,
+		"pkg/orders/orders.go": `package orders
+import "example.com/shop/pkg/auth"
+func CreateOrder() string { return auth.Login("x") }
+`,
+		"pkg/orders/orders_test.go": `package orders
+import "testing"
+func TestCreateOrder(t *testing.T) {}
+`,
+	})
+
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_queries",
+		VerifyContent: true,
+	})
+	if err != nil || !g.Complete {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+
+	now := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+	dec := buildCanonicalDecision(t, types.DecisionRecord{
+		ID:        "dec_auth_1",
+		AuditID:   "aud_10",
+		Outcome:   types.DecisionAccept,
+		Rationale: "Use salted hash",
+		CreatedAt: now,
+	})
+	crossRefs := BuildCrossSessionRefs(sb, []RawCrossSessionRecord{
+		{
+			Kind:       "decision",
+			Decision:   &dec,
+			RawPaths:   []string{"pkg/auth/login.go:6"},
+			RecordedAt: now,
+		},
+		{
+			Kind:               "finding",
+			SourceAuditID:      "aud_10",
+			CanonicalID:        "fnd:r1:claude:F-9#1",
+			StatusOrOutcome:    "OPEN",
+			Severity:           "HIGH",
+			RevisionOrSnapshot: "snap1",
+			RawPaths:           []string{"pkg/auth/login.go:6-9"},
+			RecordedAt:         now,
+		},
+		{
+			Kind:               "task",
+			SourceAuditID:      "aud_10",
+			CanonicalID:        "tsk_open_1",
+			StatusOrOutcome:    string(types.TaskInProgress),
+			RevisionOrSnapshot: "rev1",
+			RawPaths:           []string{"pkg/auth/login.go"},
+			RecordedAt:         now,
+		},
+		{
+			Kind:               "task",
+			SourceAuditID:      "aud_10",
+			CanonicalID:        "tsk_done_2",
+			StatusOrOutcome:    string(types.TaskVerified),
+			RevisionOrSnapshot: "rev2",
+			RawPaths:           []string{"pkg/auth/login.go"},
+			RecordedAt:         now,
+		},
+		{
+			Kind:               "task",
+			SourceAuditID:      "aud_10",
+			CanonicalID:        "tsk_deferred_3",
+			StatusOrOutcome:    string(types.TaskDeferred),
+			RevisionOrSnapshot: "rev1",
+			RawPaths:           []string{"pkg/auth/login.go"},
+			RecordedAt:         now,
+		},
+	})
+
+	// Also inject a synthetic tainted cross-ref directly to verify live filtering inside RunQuery.
+	crossRefsWithTaint := append(crossRefs, types.CrossSessionRef{
+		Kind:            "finding",
+		SourceAuditID:   "aud_evil",
+		CanonicalID:     "fnd:tainted",
+		StatusOrOutcome: "OPEN",
+		SafePaths:       []string{".env"},
+	})
+
+	hasNode := func(res types.GraphQueryResult, id string) bool {
+		for _, n := range res.Nodes {
+			if n.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. modules_for_feature
+	q1, err := RunQuery(sb, g, types.QueryModulesForFeature, "/v1/login", nil, 3, nil)
+	if err != nil {
+		t.Fatalf("modules_for_feature: %v", err)
+	}
+	if !hasNode(q1, "module:pkg/auth") || !hasNode(q1, "module:pkg/crypto") {
+		t.Fatalf("modules_for_feature missing auth/crypto modules: %+v", q1.Nodes)
+	}
+	if q1.EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("modules_for_feature expected CONFIRMED, got %s (warnings=%v)", q1.EpistemicTier, q1.Warnings)
+	}
+
+	// 2. features_depending_on_module
+	q2, err := RunQuery(sb, g, types.QueryFeaturesDependingOnModule, "pkg/crypto", nil, 3, nil)
+	if err != nil {
+		t.Fatalf("features_depending_on_module: %v", err)
+	}
+	if !hasNode(q2, "module:pkg/auth") || !hasNode(q2, "module:pkg/orders") {
+		t.Fatalf("features_depending_on_module missing dependent modules: %+v", q2.Nodes)
+	}
+	foundLoginAPI := false
+	for _, n := range q2.Nodes {
+		if n.Kind == types.NodeAPI && n.Name == "/v1/login" {
+			foundLoginAPI = true
+		}
+	}
+	if !foundLoginAPI {
+		t.Fatalf("features_depending_on_module missing exposed /v1/login API node: %+v", q2.Nodes)
+	}
+	if q2.EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("features_depending_on_module expected CONFIRMED, got %s", q2.EpistemicTier)
+	}
+
+	// 3. blast_radius
+	q3, err := RunQuery(sb, g, types.QueryBlastRadius, "", []string{"pkg/crypto/hash.go"}, 4, nil)
+	if err != nil {
+		t.Fatalf("blast_radius: %v", err)
+	}
+	if !hasNode(q3, "module:pkg/auth") || !hasNode(q3, "module:pkg/orders") || !hasNode(q3, "test:pkg/auth/login_test.go:TestLogin") {
+		t.Fatalf("blast_radius missing expected impacted nodes: %+v", q3.Nodes)
+	}
+	if q3.EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("blast_radius expected CONFIRMED, got %s", q3.EpistemicTier)
+	}
+
+	// 4. tests_covering_scope
+	q4, err := RunQuery(sb, g, types.QueryTestsCoveringScope, "pkg/crypto", nil, 3, nil)
+	if err != nil {
+		t.Fatalf("tests_covering_scope: %v", err)
+	}
+	if !hasNode(q4, "test:pkg/auth/login_test.go:TestLogin") || !hasNode(q4, "test:pkg/orders/orders_test.go:TestCreateOrder") {
+		t.Fatalf("tests_covering_scope missing covering tests: %+v", q4.Nodes)
+	}
+	if q4.EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("tests_covering_scope expected CONFIRMED, got %s", q4.EpistemicTier)
+	}
+
+	// 5. decisions_for_scope
+	q5, err := RunQuery(sb, g, types.QueryDecisionsForScope, "pkg/auth", nil, 2, crossRefsWithTaint)
+	if err != nil {
+		t.Fatalf("decisions_for_scope: %v", err)
+	}
+	if len(q5.CrossSessionRefs) != 1 || q5.CrossSessionRefs[0].CanonicalID != "dec_auth_1" {
+		t.Fatalf("decisions_for_scope unexpected refs: %+v", q5.CrossSessionRefs)
+	}
+	if !q5.ClosureVerified || q5.EpistemicTier != types.EpistemicConfirmed {
+		t.Fatalf("decisions_for_scope expected CONFIRMED, got %+v", q5)
+	}
+
+	// 6. prior_findings_for_scope (verifying tainted .env ref is filtered live!)
+	q6, err := RunQuery(sb, g, types.QueryPriorFindingsForScope, "", nil, 2, crossRefsWithTaint)
+	if err != nil {
+		t.Fatalf("prior_findings_for_scope: %v", err)
+	}
+	if len(q6.CrossSessionRefs) != 1 || q6.CrossSessionRefs[0].CanonicalID != "fnd:r1:claude:F-9#1" {
+		t.Fatalf("prior_findings_for_scope unexpected refs (tainted must be filtered): %+v", q6.CrossSessionRefs)
+	}
+
+	// 7. open_tasks_for_scope (only OPEN/IN_PROGRESS/REGRESSED, NOT VERIFIED or DEFERRED!)
+	q7, err := RunQuery(sb, g, types.QueryOpenTasksForScope, "pkg/auth", nil, 2, crossRefsWithTaint)
+	if err != nil {
+		t.Fatalf("open_tasks_for_scope: %v", err)
+	}
+	if len(q7.CrossSessionRefs) != 1 || q7.CrossSessionRefs[0].CanonicalID != "tsk_open_1" {
+		t.Fatalf("open_tasks_for_scope unexpected refs: %+v", q7.CrossSessionRefs)
+	}
+
+	// Mutating pkg/auth/login.go downgrades decisions_for_scope via target="pkg/auth" to INFERRED.
+	writeTestFiles(t, ws, map[string]string{
+		"pkg/auth/login.go": "package auth\nfunc Login(pw string) string { return pw }\n",
+	})
+	q5Stale, err := RunQuery(sb, g, types.QueryDecisionsForScope, "pkg/auth", nil, 2, crossRefsWithTaint)
+	if err != nil {
+		t.Fatalf("decisions_for_scope stale: %v", err)
+	}
+	if q5Stale.ClosureVerified || !q5Stale.InventoryDrifted || q5Stale.EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("expected stale decisions_for_scope downgraded to INFERRED, got %+v", q5Stale)
+	}
+
+	// Invalid query kind returns error.
+	if _, err := RunQuery(sb, g, "bogus_query", "", nil, 1, nil); err == nil {
+		t.Fatalf("expected error on invalid GraphQueryKind")
+	}
+}

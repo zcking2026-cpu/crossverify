@@ -17,6 +17,14 @@ import (
 	"crossverify/internal/types"
 )
 
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
 func startRequestToPersistedSpec(req transport.StartAuditRequest) persistence.PersistedAuditSpec {
 	var waitCopy *int
 	if req.WaitSeconds != nil {
@@ -24,30 +32,36 @@ func startRequestToPersistedSpec(req transport.StartAuditRequest) persistence.Pe
 		waitCopy = &w
 	}
 	return persistence.PersistedAuditSpec{
-		WorkspacePath:      req.WorkspacePath,
-		Objective:          req.Objective,
-		AuditType:          req.AuditType,
-		DeliveryMode:       req.DeliveryMode,
-		ArtifactPaths:      slices.Clone(req.ArtifactPaths),
-		ArtifactText:       req.ArtifactText,
-		PlanPath:           req.PlanPath,
-		PlanText:           req.PlanText,
-		DiffBase:           req.DiffBase,
-		FocusPaths:         slices.Clone(req.FocusPaths),
-		Options:            slices.Clone(req.Options),
-		HostCommandOutputs: slices.Clone(req.HostCommandOutputs),
-		Models:             slices.Clone(req.Models),
-		ReviewerCount:      req.ReviewerCount,
-		TargetFamilies:     slices.Clone(req.TargetFamilies),
-		CallerFamily:       req.CallerFamily,
-		AllowSameFamily:    req.AllowSameFamily,
-		ReasoningEffort:    req.ReasoningEffort,
-		MaxTurns:           req.MaxTurns,
-		WaitSeconds:        waitCopy,
-		Detail:             req.Detail,
-		Roles:              slices.Clone(req.Roles),
-		BaselineID:         req.BaselineID,
-		CostBudgetUSD:      req.CostBudgetUSD,
+		WorkspacePath:         req.WorkspacePath,
+		Objective:             req.Objective,
+		AuditType:             req.AuditType,
+		DeliveryMode:          req.DeliveryMode,
+		ArtifactPaths:         slices.Clone(req.ArtifactPaths),
+		ArtifactText:          req.ArtifactText,
+		PlanPath:              req.PlanPath,
+		PlanText:              req.PlanText,
+		DiffBase:              req.DiffBase,
+		FocusPaths:            slices.Clone(req.FocusPaths),
+		Options:               slices.Clone(req.Options),
+		HostCommandOutputs:    slices.Clone(req.HostCommandOutputs),
+		Models:                slices.Clone(req.Models),
+		ReviewerCount:         req.ReviewerCount,
+		TargetFamilies:        slices.Clone(req.TargetFamilies),
+		CallerFamily:          req.CallerFamily,
+		AllowSameFamily:       req.AllowSameFamily,
+		ReasoningEffort:       req.ReasoningEffort,
+		MaxTurns:              req.MaxTurns,
+		WaitSeconds:           waitCopy,
+		Detail:                req.Detail,
+		Roles:                 slices.Clone(req.Roles),
+		BaselineID:            req.BaselineID,
+		CostBudgetUSD:         req.CostBudgetUSD,
+		TaskType:              req.TaskType,
+		WorkflowDepth:         req.WorkflowDepth,
+		IncludeDiscovery:      cloneBoolPtr(req.IncludeDiscovery),
+		IncludeImpactAnalysis: cloneBoolPtr(req.IncludeImpactAnalysis),
+		AutonomyMode:          req.AutonomyMode,
+		UseKnowledgeGraph:     cloneBoolPtr(req.UseKnowledgeGraph),
 	}
 }
 
@@ -335,6 +349,10 @@ func buildAuditResponse(sess *persistence.Session) *transport.AuditResponse {
 	if len(sess.Request.Roles) > 0 {
 		resp.Roles = slices.Clone(sess.Request.Roles)
 	}
+	if sess.WorkflowPlan != nil {
+		wp := types.CloneEffectiveWorkflowPlan(*sess.WorkflowPlan)
+		resp.WorkflowPlan = &wp
+	}
 	if sess.CumulativeUsage.Calls > 0 {
 		cu := sess.CumulativeUsage
 		resp.CumulativeUsage = &cu
@@ -514,28 +532,34 @@ func emptyToNil[T any](in []T) []T {
 
 func computeStartRequestFingerprint(normWorkspace string, req transport.StartAuditRequest) string {
 	canonical := transport.StartAuditRequest{
-		WorkspacePath:      normWorkspace,
-		Objective:          req.Objective,
-		AuditType:          req.AuditType,
-		DeliveryMode:       req.DeliveryMode,
-		ArtifactPaths:      emptyToNil(req.ArtifactPaths),
-		ArtifactText:       req.ArtifactText,
-		PlanPath:           req.PlanPath,
-		PlanText:           req.PlanText,
-		DiffBase:           req.DiffBase,
-		FocusPaths:         emptyToNil(req.FocusPaths),
-		Options:            emptyToNil(req.Options),
-		HostCommandOutputs: emptyToNil(req.HostCommandOutputs),
-		Models:             emptyToNil(req.Models),
-		ReviewerCount:      req.ReviewerCount,
-		TargetFamilies:     emptyToNil(req.TargetFamilies),
-		CallerFamily:       req.CallerFamily,
-		AllowSameFamily:    req.AllowSameFamily,
-		ReasoningEffort:    req.ReasoningEffort,
-		MaxTurns:           req.MaxTurns,
-		Roles:              emptyToNil(req.Roles),
-		BaselineID:         req.BaselineID,
-		CostBudgetUSD:      req.CostBudgetUSD,
+		WorkspacePath:         normWorkspace,
+		Objective:             req.Objective,
+		AuditType:             req.AuditType,
+		DeliveryMode:          req.DeliveryMode,
+		ArtifactPaths:         emptyToNil(req.ArtifactPaths),
+		ArtifactText:          req.ArtifactText,
+		PlanPath:              req.PlanPath,
+		PlanText:              req.PlanText,
+		DiffBase:              req.DiffBase,
+		FocusPaths:            emptyToNil(req.FocusPaths),
+		Options:               emptyToNil(req.Options),
+		HostCommandOutputs:    emptyToNil(req.HostCommandOutputs),
+		Models:                emptyToNil(req.Models),
+		ReviewerCount:         req.ReviewerCount,
+		TargetFamilies:        emptyToNil(req.TargetFamilies),
+		CallerFamily:          req.CallerFamily,
+		AllowSameFamily:       req.AllowSameFamily,
+		ReasoningEffort:       req.ReasoningEffort,
+		MaxTurns:              req.MaxTurns,
+		Roles:                 emptyToNil(req.Roles),
+		BaselineID:            req.BaselineID,
+		CostBudgetUSD:         req.CostBudgetUSD,
+		TaskType:              types.TaskType(strings.ToUpper(strings.TrimSpace(string(req.TaskType)))),
+		WorkflowDepth:         types.WorkflowDepth(strings.ToLower(strings.TrimSpace(string(req.WorkflowDepth)))),
+		IncludeDiscovery:      cloneBoolPtr(req.IncludeDiscovery),
+		IncludeImpactAnalysis: cloneBoolPtr(req.IncludeImpactAnalysis),
+		AutonomyMode:          strings.ToLower(strings.TrimSpace(req.AutonomyMode)),
+		UseKnowledgeGraph:     cloneBoolPtr(req.UseKnowledgeGraph),
 		// WaitSeconds, Detail, and IdempotencyKey intentionally excluded.
 	}
 	raw, _ := json.Marshal(canonical)

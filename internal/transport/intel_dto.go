@@ -1,0 +1,237 @@
+package transport
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+
+	"crossverify/internal/types"
+)
+
+// ProjectAction constants identify the 6 actions supported by both MCP `verify_project`
+// and CLI `crossverify project`.
+const (
+	ProjectActionSync       = "sync"
+	ProjectActionInvalidate = "invalidate"
+	ProjectActionQuery      = "query"
+	ProjectActionUnderstand = "understand"
+	ProjectActionDiscover   = "discover"
+	ProjectActionImpact     = "impact"
+)
+
+const (
+	DefaultProjectMaxFiles         = 2000
+	MaxProjectMaxFiles             = 20000
+	DefaultProjectMaxOpportunities = 20
+	MaxProjectMaxOpportunities     = 100
+	DefaultProjectMaxDepth         = 3
+	MaxProjectMaxDepth             = 10
+)
+
+// ProjectRequest is the unified wire DTO shared by MCP `verify_project` and CLI `crossverify project`.
+type ProjectRequest struct {
+	Action                string               `json:"action"`
+	WorkspacePath         string               `json:"workspace_path"`
+	VerifyContent         *bool                `json:"verify_content,omitempty"`
+	ForceFull             bool                 `json:"force_full,omitempty"`
+	MaxFiles              int                  `json:"max_files,omitempty"`
+	Paths                 []string             `json:"paths,omitempty"`
+	QueryKind             types.GraphQueryKind `json:"query_kind,omitempty"`
+	Target                string               `json:"target,omitempty"`
+	TargetPaths           []string             `json:"target_paths,omitempty"`
+	FocusPaths            []string             `json:"focus_paths,omitempty"`
+	ProposedChange        string               `json:"proposed_change,omitempty"`
+	Perspectives          []string             `json:"perspectives,omitempty"`
+	IncludeEvolutionRisks *bool                `json:"include_evolution_risks,omitempty"`
+	MaxOpportunities      int                  `json:"max_opportunities,omitempty"`
+	MaxDepth              int                  `json:"max_depth,omitempty"`
+	AutoSync              *bool                `json:"auto_sync,omitempty"`
+	UseModel              bool                 `json:"use_model,omitempty"`
+	Models                []string             `json:"models,omitempty"`
+	CostBudgetUSD         float64              `json:"cost_budget_usd,omitempty"`
+	Detail                string               `json:"detail,omitempty"`
+}
+
+// ProjectResponse is returned by both MCP `verify_project` and CLI `crossverify project`.
+type ProjectResponse struct {
+	Action              string                       `json:"action"`
+	WorkspaceHash       string                       `json:"workspace_hash,omitempty"`
+	GraphSummary        *types.KnowledgeGraphSummary `json:"graph_summary,omitempty"`
+	QueryResult         *types.GraphQueryResult      `json:"query_result,omitempty"`
+	Understanding       *types.ProjectUnderstanding  `json:"understanding,omitempty"`
+	Opportunities       []types.DiscoveryOpportunity `json:"opportunities,omitempty"`
+	EvolutionRisks      []types.DiscoveryOpportunity `json:"evolution_risks,omitempty"`
+	Impact              *types.SystemImpactReport    `json:"impact,omitempty"`
+	InvalidatedScope    string                       `json:"invalidated_scope,omitempty"`
+	CostLedgerPreserved bool                         `json:"cost_ledger_preserved,omitempty"`
+	CostLedger          *types.CostLedgerSnapshot    `json:"cost_ledger,omitempty"`
+	EstimatedCostUSD    *float64                     `json:"estimated_cost_usd,omitempty"`
+	Warnings            []string                     `json:"warnings,omitempty"`
+	NextAction          string                       `json:"next_action,omitempty"`
+}
+
+// NormalizeAndValidateProjectRequest is the single shared validator and normalizer
+// used by both MCP `verify_project` and CLI `crossverify project` (F-011).
+func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, error) {
+	rawAction := req.Action
+	action := strings.ToLower(strings.TrimSpace(rawAction))
+	switch action {
+	case ProjectActionSync,
+		ProjectActionInvalidate,
+		ProjectActionQuery,
+		ProjectActionUnderstand,
+		ProjectActionDiscover,
+		ProjectActionImpact:
+	default:
+		return ProjectRequest{}, fmt.Errorf("unsupported project action %q (expected sync|invalidate|query|understand|discover|impact)", rawAction)
+	}
+
+	ws := strings.TrimSpace(req.WorkspacePath)
+	if ws == "" {
+		return ProjectRequest{}, errors.New("workspace_path is required")
+	}
+
+	rawDetail := req.Detail
+	detail := strings.ToLower(strings.TrimSpace(rawDetail))
+	if detail == "" {
+		detail = "full"
+	}
+	if detail != "compact" && detail != "full" {
+		return ProjectRequest{}, fmt.Errorf("invalid detail %q (allowed: compact, full)", rawDetail)
+	}
+
+	if req.CostBudgetUSD < 0 || math.IsNaN(req.CostBudgetUSD) || math.IsInf(req.CostBudgetUSD, 0) {
+		return ProjectRequest{}, errors.New("cost_budget_usd must be a non-negative finite number")
+	}
+
+	if req.MaxFiles < 0 {
+		return ProjectRequest{}, fmt.Errorf("max_files must be >= 0 (got %d)", req.MaxFiles)
+	}
+	maxFiles := req.MaxFiles
+	if maxFiles == 0 {
+		maxFiles = DefaultProjectMaxFiles
+	} else if maxFiles > MaxProjectMaxFiles {
+		return ProjectRequest{}, fmt.Errorf("max_files %d exceeds maximum %d", maxFiles, MaxProjectMaxFiles)
+	}
+
+	if req.MaxOpportunities < 0 {
+		return ProjectRequest{}, fmt.Errorf("max_opportunities must be >= 0 (got %d)", req.MaxOpportunities)
+	}
+	maxOpportunities := req.MaxOpportunities
+	if maxOpportunities == 0 {
+		maxOpportunities = DefaultProjectMaxOpportunities
+	} else if maxOpportunities > MaxProjectMaxOpportunities {
+		return ProjectRequest{}, fmt.Errorf("max_opportunities %d exceeds maximum %d", maxOpportunities, MaxProjectMaxOpportunities)
+	}
+
+	if req.MaxDepth < 0 {
+		return ProjectRequest{}, fmt.Errorf("max_depth must be >= 0 (got %d)", req.MaxDepth)
+	}
+	maxDepth := req.MaxDepth
+	if maxDepth == 0 {
+		maxDepth = DefaultProjectMaxDepth
+	} else if maxDepth > MaxProjectMaxDepth {
+		return ProjectRequest{}, fmt.Errorf("max_depth %d exceeds maximum %d", maxDepth, MaxProjectMaxDepth)
+	}
+
+	out := req
+	out.Action = action
+	out.WorkspacePath = ws
+	out.Detail = detail
+	out.MaxFiles = maxFiles
+	out.MaxOpportunities = maxOpportunities
+	out.MaxDepth = maxDepth
+	if out.CostBudgetUSD == 0 {
+		out.CostBudgetUSD = 0 // normalize -0.0 to +0.0
+	}
+	out.Target = strings.TrimSpace(req.Target)
+	out.ProposedChange = strings.TrimSpace(req.ProposedChange)
+	out.Paths = cleanStringList(req.Paths)
+	out.TargetPaths = cleanStringList(req.TargetPaths)
+	out.FocusPaths = cleanStringList(req.FocusPaths)
+	out.Models = cleanStringList(req.Models)
+	out.VerifyContent = cloneBoolPtr(req.VerifyContent)
+	out.IncludeEvolutionRisks = cloneBoolPtr(req.IncludeEvolutionRisks)
+	out.AutoSync = cloneBoolPtr(req.AutoSync)
+	if len(req.Perspectives) > 0 {
+		out.Perspectives = append([]string(nil), req.Perspectives...)
+	} else {
+		out.Perspectives = nil
+	}
+
+	switch action {
+	case ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery:
+		if out.UseModel {
+			return ProjectRequest{}, fmt.Errorf("action %q is strictly static and does not support use_model=true", action)
+		}
+	}
+
+	switch action {
+	case ProjectActionQuery:
+		rawKind := req.QueryKind
+		kind := types.GraphQueryKind(strings.ToLower(strings.TrimSpace(string(rawKind))))
+		if !kind.IsValid() {
+			return ProjectRequest{}, fmt.Errorf("invalid or missing query_kind %q", rawKind)
+		}
+		out.QueryKind = kind
+		switch kind {
+		case types.QueryModulesForFeature, types.QueryFeaturesDependingOnModule:
+			if out.Target == "" {
+				return ProjectRequest{}, fmt.Errorf("query_kind %q requires non-empty target", kind)
+			}
+		case types.QueryBlastRadius:
+			if len(out.TargetPaths) == 0 && out.Target == "" {
+				return ProjectRequest{}, fmt.Errorf("query_kind %q requires non-empty target_paths or target", kind)
+			}
+		}
+
+	case ProjectActionDiscover:
+		if len(req.Perspectives) > 0 {
+			perspectives := make([]string, 0, len(req.Perspectives))
+			seen := make(map[string]struct{}, len(req.Perspectives))
+			for _, raw := range req.Perspectives {
+				p := strings.ToLower(strings.TrimSpace(raw))
+				if !types.DiscoveryPerspective(p).IsValid() {
+					return ProjectRequest{}, fmt.Errorf("invalid discovery perspective %q", raw)
+				}
+				if _, exists := seen[p]; !exists {
+					seen[p] = struct{}{}
+					perspectives = append(perspectives, p)
+				}
+			}
+			out.Perspectives = perspectives
+		}
+
+	case ProjectActionImpact:
+		if len(out.TargetPaths) == 0 && out.ProposedChange == "" {
+			return ProjectRequest{}, errors.New(`action "impact" requires non-empty target_paths or proposed_change`)
+		}
+	}
+
+	return out, nil
+}
+
+func cleanStringList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}

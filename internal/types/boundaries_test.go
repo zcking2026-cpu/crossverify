@@ -40,6 +40,7 @@ func TestPackageDataArchitectureBoundaries(t *testing.T) {
 		"internal/roles",
 		"internal/collab",
 		"internal/eval",
+		"internal/intel",
 		"internal/session",
 		"internal/hook",
 		"internal/mcp",
@@ -358,6 +359,18 @@ func validateRestrictedImports(pkgDir string, isTest bool, relSlash string, allI
 				}
 			}
 		}
+	case "internal/intel":
+		if !isTest {
+			for _, imp := range allImports {
+				if !isStdlibImport(imp) &&
+					imp != "crossverify/internal/types" &&
+					imp != "crossverify/internal/sandbox" &&
+					imp != "crossverify/internal/roles" &&
+					imp != "crossverify/internal/pathutil" {
+					errs = append(errs, relSlash+": internal/intel may only import stdlib or crossverify/internal/{types,sandbox,roles,pathutil}, forbidden import "+strconv.Quote(imp))
+				}
+			}
+		}
 	}
 	return errs
 }
@@ -431,5 +444,24 @@ func TestBoundaryValidationRejectsThirdPartyImports(t *testing.T) {
 	}
 	if errs := validateRestrictedImports("internal/transport", false, "internal/transport/x.go", []string{"gopkg.in/yaml.v3"}); len(errs) == 0 {
 		t.Fatalf("expected violation for third-party import in internal/transport prod")
+	}
+	if errs := validateRestrictedImports("internal/intel", false, "internal/intel/x.go", []string{
+		"encoding/json",
+		"go/ast",
+		"crossverify/internal/types",
+		"crossverify/internal/sandbox",
+		"crossverify/internal/roles",
+		"crossverify/internal/pathutil",
+	}); len(errs) != 0 {
+		t.Fatalf("unexpected violations for valid intel imports: %v", errs)
+	}
+	if errs := validateRestrictedImports("internal/intel", false, "internal/intel/x.go", []string{"crossverify/internal/persistence"}); len(errs) == 0 {
+		t.Fatalf("expected violation for disallowed internal import in internal/intel prod")
+	}
+	if errs := validateRestrictedImports("internal/intel", false, "internal/intel/x.go", []string{"crossverify/internal/gate"}); len(errs) == 0 {
+		t.Fatalf("expected violation for gate import in internal/intel prod")
+	}
+	if errs := validateRestrictedImports("internal/intel", false, "internal/intel/x.go", []string{"gopkg.in/yaml.v3"}); len(errs) == 0 {
+		t.Fatalf("expected violation for third-party import in internal/intel prod")
 	}
 }
