@@ -403,6 +403,9 @@ func buildSafeGraphView(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) saf
 		if !isSafeGraphEdge(sb, e) {
 			continue
 		}
+		if isSensitiveEdgeEndpoint(sb, e.FromID) || isSensitiveEdgeEndpoint(sb, e.ToID) {
+			continue
+		}
 		if strings.HasPrefix(e.FromID, "module:") {
 			fromMod := normalizeSlashPath(strings.TrimPrefix(e.FromID, "module:"))
 			if isSensitiveModule(sb, fromMod) {
@@ -450,7 +453,7 @@ func buildSafeGraphView(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) saf
 					impLabel = stripNodePrefix(cp.ToID)
 				}
 				impLabel = redactText(impLabel)
-				if impLabel != "" && !sb.IsSensitivePath(impLabel) {
+				if impLabel != "" && !sb.IsSensitivePath(impLabel) && !isSensitiveModule(sb, impLabel) {
 					acc.imports[impLabel] = true
 				}
 			}

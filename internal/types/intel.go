@@ -272,6 +272,7 @@ type KnowledgeFileState struct {
 	ContentDigestVerified bool      `json:"content_digest_verified"`
 	HintReused            bool      `json:"hint_reused,omitempty"`
 	Stale                 bool      `json:"stale,omitempty"`
+	UnreconciledAddition  bool      `json:"unreconciled_addition,omitempty"`
 	IndexedAt             time.Time `json:"indexed_at"`
 }
 
@@ -345,6 +346,7 @@ type CrossSessionRef struct {
 	CanonicalID     string    `json:"canonical_id"`
 	RecordDigest    string    `json:"record_digest,omitempty"`
 	DigestKind      string    `json:"digest_kind,omitempty"` // stored_record_digest | projection_reference_digest
+	ProjectionBasis string    `json:"projection_basis,omitempty"`
 	StatusOrOutcome string    `json:"status_or_outcome,omitempty"`
 	Severity        string    `json:"severity,omitempty"`
 	SafePaths       []string  `json:"safe_paths,omitempty"`

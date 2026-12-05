@@ -32,6 +32,7 @@ import (
 const (
 	defaultGraphContextMaxChars = 4000
 	redactedDenyPolicyNotice    = "[redacted due to updated deny policy]"
+	redactedLocationDenyPolicy  = "[redacted-by-deny-policy]"
 )
 
 type intelCoordinator struct {
@@ -1506,19 +1507,23 @@ func collectSessionSensitivePaths(sb *sandbox.Sandbox, sess *persistence.Session
 	return out
 }
 
-func redactOutboundFinding(f types.Finding) types.Finding {
+func redactOutboundFinding(f types.Finding, retainSafeLocation bool) types.Finding {
+	loc := redactedLocationDenyPolicy
+	if retainSafeLocation && strings.TrimSpace(f.Location) != "" {
+		loc = f.Location
+	}
 	return types.Finding{
 		ID:                     f.ID,
 		Stage:                  f.Stage,
 		Severity:               f.Severity,
 		Status:                 f.Status,
 		OptionID:               f.OptionID,
-		Location:               redactedDenyPolicyNotice,
+		Location:               loc,
 		Summary:                redactedDenyPolicyNotice,
 		Evidence:               redactedDenyPolicyNotice,
 		CounterexampleOrImpact: redactedDenyPolicyNotice,
-		WhyTestsMissedIt:       "",
-		MinimalFix:             "",
+		WhyTestsMissedIt:       redactedDenyPolicyNotice,
+		MinimalFix:             redactedDenyPolicyNotice,
 	}
 }
 
@@ -1552,10 +1557,12 @@ func buildCollabEvidenceLookup(cs *persistence.CollabState) (map[string]types.Ev
 }
 
 // scrubOutboundFindingsForGraphPolicy builds a fresh outbound slice of findings without mutating
-// authoritative server-side findings used by Gate v2.0. Any finding whose origin deny digest differs
-// from currentDenyDigest (or is unknown after a deny-policy change), whose current or historical
-// Location resolves to a sensitive path, or whose text cites a denied path is scrubbed unless
-// (for non-archived active findings with only a digest change) all provenance paths verify safe.
+// authoritative server-side findings used by Gate v2.0. On deny-policy digest drift (including
+// unknown origin digest after a deny-policy change) or when any current/historical/collab path or
+// free-text token references a sensitive path, ALL carried-over free-text fields are unconditionally
+// redacted to redactedDenyPolicyNotice. Location is retained only when primary Location resolves
+// safely to an existing non-denied regular file and no historical or collab-linked path is denied;
+// otherwise Location is redacted to redactedLocationDenyPolicy.
 func scrubOutboundFindingsForGraphPolicy(
 	sess *persistence.Session,
 	alias string,
@@ -1571,6 +1578,10 @@ func scrubOutboundFindingsForGraphPolicy(
 		return findings
 	}
 	evByID, evPathsByFinding := buildCollabEvidenceLookup(cs)
+	policyChanged := currentDenyDigest != "" && sess != nil && (sess.DenyPolicyChanged ||
+		(strings.TrimSpace(sess.GraphContextDenyPolicyDigest) != "" && strings.TrimSpace(sess.GraphContextDenyPolicyDigest) != currentDenyDigest) ||
+		(sess.Reviewers != nil && sess.Reviewers[alias] != nil && strings.TrimSpace(sess.Reviewers[alias].EvaluatedDenyPolicyDigest) != "" && strings.TrimSpace(sess.Reviewers[alias].EvaluatedDenyPolicyDigest) != currentDenyDigest))
+
 	out := make([]types.Finding, len(findings))
 	for i, f := range findings {
 		fid := strings.TrimSpace(f.ID)
@@ -1579,26 +1590,18 @@ func scrubOutboundFindingsForGraphPolicy(
 			histLocs = historicalLocsByID[fid]
 		}
 		originDigest := lookupFindingDenyDigest(sess, alias, f, archived)
-		digestDrift := currentDenyDigest != "" && ((originDigest != "" && originDigest != currentDenyDigest) || (originDigest == "" && sess != nil && sess.DenyPolicyChanged))
-		hasSensitiveHistoryOrToken := findingHistoricalLocsSensitive(sb, histLocs) || findingTextMentionsDeniedPath(sb, f, purgedDeniedPaths) || findingOwnLocationSensitive(sb, f)
+		digestDrift := currentDenyDigest != "" && ((originDigest != "" && originDigest != currentDenyDigest) || (originDigest == "" && policyChanged))
+		hasSensitiveHistoryOrToken := findingHistoricalLocsSensitive(sb, histLocs) ||
+			findingCollabPathsSensitive(sb, f, cs, evByID, evPathsByFinding) ||
+			findingTextMentionsDeniedPath(sb, f, purgedDeniedPaths) ||
+			findingOwnLocationSensitive(sb, f)
 
-		if hasSensitiveHistoryOrToken {
-			out[i] = redactOutboundFinding(f)
+		if digestDrift || hasSensitiveHistoryOrToken {
+			retainLoc := findingHasVerifiedSafeLocation(sb, f, cs, evByID, evPathsByFinding, histLocs)
+			out[i] = redactOutboundFinding(f, retainLoc)
 			continue
 		}
-		if archived && digestDrift {
-			out[i] = redactOutboundFinding(f)
-			continue
-		}
-		if !digestDrift {
-			out[i] = redactSecretsOnFindingCopy(f)
-			continue
-		}
-		if findingHasVerifiedSafeProvenance(sb, f, cs, evByID, evPathsByFinding, purgedDeniedPaths, histLocs) {
-			out[i] = redactSecretsOnFindingCopy(f)
-			continue
-		}
-		out[i] = redactOutboundFinding(f)
+		out[i] = redactSecretsOnFindingCopy(f)
 	}
 	return out
 }
@@ -1660,14 +1663,13 @@ func pathResolvesSensitive(sb *sandbox.Sandbox, raw string) bool {
 }
 
 // scrubFindingsForDenyPolicy conservatively scrubs free-text fields on carried-over findings
-// during deny-policy-mismatch reverify unless ALL linked file paths resolve safely inside sb.Root()
-// and are non-sensitive and free text does not mention any denied path (F-008).
-// Gate v2.0 finding IDs, stages, severities, and statuses are always preserved.
+// during deny-policy-mismatch reverify while retaining verified non-denied Location paths
+// and preserving Gate v2.0 finding IDs, stages, severities, and statuses.
 func scrubFindingsForDenyPolicy(
 	sb *sandbox.Sandbox,
 	findings []types.Finding,
 	cs *persistence.CollabState,
-	purgedDeniedPaths []string,
+	_ []string,
 ) []types.Finding {
 	if len(findings) == 0 || sb == nil {
 		return findings
@@ -1677,22 +1679,98 @@ func scrubFindingsForDenyPolicy(
 
 	out := make([]types.Finding, len(findings))
 	for i, f := range findings {
-		if findingHasVerifiedSafeProvenance(sb, f, cs, evByID, evPathsByFinding, purgedDeniedPaths, nil) {
-			out[i] = redactSecretsOnFindingCopy(f)
-			continue
-		}
-		out[i] = redactOutboundFinding(f)
+		retainLoc := findingHasVerifiedSafeLocation(sb, f, cs, evByID, evPathsByFinding, nil)
+		out[i] = redactOutboundFinding(f, retainLoc)
 	}
 	return out
 }
 
-func findingHasVerifiedSafeProvenance(
+func findingCollabPathsSensitive(
 	sb *sandbox.Sandbox,
 	f types.Finding,
 	cs *persistence.CollabState,
 	evByID map[string]types.EvidenceReference,
 	evPathsByFinding map[string][]string,
-	purgedDeniedPaths []string,
+) bool {
+	if sb == nil || cs == nil {
+		return false
+	}
+	fid := strings.TrimSpace(f.ID)
+	if fid == "" {
+		return false
+	}
+	checkList := func(paths []string) bool {
+		for _, p := range paths {
+			if pathResolvesSensitive(sb, p) {
+				return true
+			}
+		}
+		return false
+	}
+	if checkList(evPathsByFinding[fid]) {
+		return true
+	}
+	for _, enr := range cs.Enrichments {
+		if enr.FindingID != fid && enr.Lineage.RawID != fid && enr.Lineage.DisplayID != fid {
+			continue
+		}
+		if checkList(enr.AffectedFiles) {
+			return true
+		}
+		if cl := strings.TrimSpace(enr.Lineage.ClaimLocation); cl != "" && pathResolvesSensitive(sb, cl) {
+			return true
+		}
+		for _, ref := range enr.EvidenceRefs {
+			ref = strings.TrimSpace(ref)
+			if ref == "" {
+				continue
+			}
+			if ev, ok := evByID[ref]; ok && strings.TrimSpace(ev.Path) != "" && pathResolvesSensitive(sb, ev.Path) {
+				return true
+			}
+		}
+		if checkList(evPathsByFinding[enr.FindingID]) {
+			return true
+		}
+		if enr.Lineage.RawID != "" && checkList(evPathsByFinding[enr.Lineage.RawID]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isVerifiedNonSensitiveWorkspaceFile(sb *sandbox.Sandbox, rawP string) bool {
+	if sb == nil {
+		return false
+	}
+	cand := intel.ParseCitationPath(rawP)
+	if cand == "" {
+		return false
+	}
+	if sb.IsSensitivePath(cand) {
+		return false
+	}
+	absPath, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+	if err != nil || missingOnDisk {
+		return false
+	}
+	relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
+	if relNorm == "" || relNorm == "." || sb.IsSensitivePath(relNorm) {
+		return false
+	}
+	info, lerr := os.Lstat(absPath)
+	if lerr != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	return true
+}
+
+func findingHasVerifiedSafeLocation(
+	sb *sandbox.Sandbox,
+	f types.Finding,
+	cs *persistence.CollabState,
+	evByID map[string]types.EvidenceReference,
+	evPathsByFinding map[string][]string,
 	historicalLocs []string,
 ) bool {
 	if sb == nil {
@@ -1701,12 +1779,15 @@ func findingHasVerifiedSafeProvenance(
 	if findingHistoricalLocsSensitive(sb, historicalLocs) {
 		return false
 	}
+	if findingCollabPathsSensitive(sb, f, cs, evByID, evPathsByFinding) {
+		return false
+	}
 
-	var linkedRaw []string
 	locTrim := strings.TrimSpace(f.Location)
 	if locTrim == "" {
 		return false
 	}
+	var parts []string
 	for _, part := range strings.FieldsFunc(locTrim, func(r rune) bool {
 		return r == ',' || r == ';' || r == '\n' || r == '\r'
 	}) {
@@ -1714,65 +1795,18 @@ func findingHasVerifiedSafeProvenance(
 		if part == "" {
 			continue
 		}
-		linkedRaw = append(linkedRaw, part)
+		parts = append(parts, part)
 	}
-	if len(linkedRaw) == 0 {
+	if len(parts) == 0 {
 		return false
 	}
 
-	if cs != nil {
-		fid := strings.TrimSpace(f.ID)
-		for _, enr := range cs.Enrichments {
-			if fid == "" || (enr.FindingID != fid && enr.Lineage.RawID != fid && enr.Lineage.DisplayID != fid) {
-				continue
-			}
-			linkedRaw = append(linkedRaw, enr.AffectedFiles...)
-			if cl := strings.TrimSpace(enr.Lineage.ClaimLocation); cl != "" {
-				linkedRaw = append(linkedRaw, cl)
-			}
-			for _, ref := range enr.EvidenceRefs {
-				ref = strings.TrimSpace(ref)
-				if ref == "" {
-					continue
-				}
-				if ev, ok := evByID[ref]; ok {
-					if strings.TrimSpace(ev.Path) != "" {
-						linkedRaw = append(linkedRaw, ev.Path)
-					}
-				} else {
-					return false
-				}
-			}
-			linkedRaw = append(linkedRaw, evPathsByFinding[enr.FindingID]...)
-			if enr.Lineage.RawID != "" {
-				linkedRaw = append(linkedRaw, evPathsByFinding[enr.Lineage.RawID]...)
-			}
-		}
-		if fid != "" {
-			linkedRaw = append(linkedRaw, evPathsByFinding[fid]...)
-		}
-	}
-
-	for _, rawP := range linkedRaw {
-		cand := intel.ParseCitationPath(rawP)
-		if cand == "" {
-			return false
-		}
-		if sb.IsSensitivePath(cand) {
-			return false
-		}
-		_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
-		if err != nil {
-			return false
-		}
-		relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
-		if relNorm == "" || relNorm == "." || sb.IsSensitivePath(relNorm) {
+	for _, rawP := range parts {
+		if !isVerifiedNonSensitiveWorkspaceFile(sb, rawP) {
 			return false
 		}
 	}
-
-	// Also ensure free-text fields do not reference any sensitive or newly denied path.
-	return !findingTextMentionsDeniedPath(sb, f, purgedDeniedPaths)
+	return true
 }
 
 var (

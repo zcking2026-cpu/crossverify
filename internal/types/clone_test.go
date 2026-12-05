@@ -587,12 +587,13 @@ func TestCloneKnowledgeNodeEdgeAndGraph(t *testing.T) {
 func TestCloneCrossSessionRefAndGraphQueryResult(t *testing.T) {
 	now := time.Unix(1700000700, 0).UTC()
 	ref := CrossSessionRef{
-		Kind:            "decision",
+		Kind:            "finding",
 		SourceAuditID:   "aud-1",
-		CanonicalID:     "dec-1",
+		CanonicalID:     "fnd-1",
 		RecordDigest:    "dig-1",
-		DigestKind:      "stored_record_digest",
-		StatusOrOutcome: "ACCEPT",
+		DigestKind:      "projection_reference_digest",
+		ProjectionBasis: "r1:snap1",
+		StatusOrOutcome: "OPEN",
 		Severity:        "HIGH",
 		SafePaths:       []string{"internal/types/intel.go"},
 		RecordedAt:      now,
@@ -601,8 +602,9 @@ func TestCloneCrossSessionRefAndGraphQueryResult(t *testing.T) {
 	if !reflect.DeepEqual(ref, clonedRef) {
 		t.Fatalf("cloned ref mismatch: got %#v, want %#v", clonedRef, ref)
 	}
+	clonedRef.ProjectionBasis = "mut-basis"
 	clonedRef.SafePaths[0] = "other.go"
-	if ref.SafePaths[0] != "internal/types/intel.go" {
+	if ref.ProjectionBasis != "r1:snap1" || ref.SafePaths[0] != "internal/types/intel.go" {
 		t.Fatalf("mutating cloned CrossSessionRef mutated original: %#v", ref)
 	}
 

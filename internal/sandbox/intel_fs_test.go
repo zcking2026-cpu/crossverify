@@ -784,3 +784,202 @@ func TestValidateDenyGlob(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchGlobRecursiveMultiSegmentAndWalk(t *testing.T) {
+	// Ensure ValidateDenyGlob accepts multi-segment recursive suffixes.
+	for _, pat := range []string{"**/config/internal-rates.yaml", "services/**/config/*.yaml"} {
+		if err := ValidateDenyGlob(pat); err != nil {
+			t.Fatalf("ValidateDenyGlob(%q) unexpected error: %v", pat, err)
+		}
+	}
+
+	matchCases := []struct {
+		pattern string
+		path    string
+		want    bool
+	}{
+		// "**/config/internal-rates.yaml": zero, one, and multiple intermediate directories; strict component boundaries.
+		{"**/config/internal-rates.yaml", "config/internal-rates.yaml", true},
+		{"**/config/internal-rates.yaml", "billing/config/internal-rates.yaml", true},
+		{"**/config/internal-rates.yaml", "services/billing/config/internal-rates.yaml", true},
+		{"**/config/internal-rates.yaml", "xconfig/internal-rates.yaml", false},
+		{"**/config/internal-rates.yaml", "services/myconfig/internal-rates.yaml", false},
+		{"**/config/internal-rates.yaml", "services/billing/config/sub/internal-rates.yaml", false},
+		{"**/config/internal-rates.yaml", "services/billing/config/public.yaml", false},
+		{"**/config/internal-rates.yaml", "internal-rates.yaml", false},
+
+		// "services/**/config/*.yaml": prefix + 0+ dirs + multi-segment glob suffix.
+		{"services/**/config/*.yaml", "services/config/a.yaml", true},
+		{"services/**/config/*.yaml", "services/billing/config/internal-rates.yaml", true},
+		{"services/**/config/*.yaml", "services/a/b/config/rates.yaml", true},
+		{"services/**/config/*.yaml", "services", false},
+		{"services/**/config/*.yaml", "other/services/config/a.yaml", false},
+		{"services/**/config/*.yaml", "other/services/billing/config/a.yaml", false},
+		{"services/**/config/*.yaml", "myservices/config/a.yaml", false},
+		{"services/**/config/*.yaml", "services/billing/myconfig/a.yaml", false},
+		{"services/**/config/*.yaml", "services/billing/config/sub/a.yaml", false},
+		{"services/**/config/*.yaml", "services/billing/config/a.json", false},
+
+		// "**/*.pem" and "secrets/**" edge cases.
+		{"**/*.pem", "a.pem", true},
+		{"**/*.pem", "a/b/c.pem", true},
+		{"**/*.pem", "a/b/c.txt", false},
+		{"secrets/**", "secrets", true},
+		{"secrets/**", "secrets/a.txt", true},
+		{"secrets/**", "secrets/a/b.txt", true},
+		{"secrets/**", "mysecrets/a.txt", false},
+		{"secrets/**", "other/secrets/a.txt", false},
+
+		// Exact prefix equality with non-empty suffix must not match.
+		{"dir/**/dir", "dir", false},
+		{"dir/**/dir", "dir/dir", true},
+		{"dir/**/dir", "dir/sub/dir", true},
+
+		// Multi-"**" recursive directory patterns.
+		{"**/secrets/**", "secrets", true},
+		{"**/secrets/**", "secrets/a.txt", true},
+		{"**/secrets/**", "a/b/secrets/c.txt", true},
+		{"**/secrets/**", "a/b/secrets/c/d.txt", true},
+		{"**/secrets/**", "a/b/mysecrets/c.txt", false},
+		{"**/secrets/**", "a/b/public.txt", false},
+	}
+	for _, tc := range matchCases {
+		if got := matchGlob(tc.pattern, tc.path); got != tc.want {
+			t.Fatalf("matchGlob(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)
+		}
+	}
+
+	t.Run("sandbox_sensitive_and_walk_multi_segment_suffixes", func(t *testing.T) {
+		ws := t.TempDir()
+		files := []string{
+			"config/internal-rates.yaml",
+			"config/public.yaml",
+			"billing/config/internal-rates.yaml",
+			"services/config/a.yaml",
+			"services/config/readme.md",
+			"services/billing/config/internal-rates.yaml",
+			"services/billing/config/other.yaml",
+			"services/billing/config/public.json",
+			"services/billing/config/sub/internal-rates.yaml",
+			"xconfig/internal-rates.yaml",
+			"services/myconfig/internal-rates.yaml",
+			"other/services/config/a.yaml",
+			"other/services/billing/config/a.yaml",
+		}
+		for _, rel := range files {
+			full := filepath.Join(ws, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(full, []byte("data: "+rel+"\n"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+
+		sb, err := New(ws, nil, []string{"**/config/internal-rates.yaml", "services/**/config/*.yaml"})
+		if err != nil {
+			t.Fatalf("New sandbox: %v", err)
+		}
+
+		// Multi-segment file globs must NOT falsely prune enclosing "config" directories.
+		for _, dir := range []string{"config", "billing/config", "services/config", "services/billing/config"} {
+			if sb.isSensitiveDirSubtree(dir, "config") {
+				t.Fatalf("isSensitiveDirSubtree(%q, %q) = true, want false", dir, "config")
+			}
+		}
+
+		wantDenied := map[string]bool{
+			"config/internal-rates.yaml":                  true,
+			"billing/config/internal-rates.yaml":          true,
+			"services/config/a.yaml":                      true,
+			"services/billing/config/internal-rates.yaml": true,
+			"services/billing/config/other.yaml":          true,
+		}
+		for _, rel := range files {
+			if got, want := sb.IsSensitivePath(rel), wantDenied[rel]; got != want {
+				t.Fatalf("IsSensitivePath(%q) = %v, want %v", rel, got, want)
+			}
+		}
+
+		if _, _, _, _, err := sb.ReadWorkspaceBytes("services/billing/config/internal-rates.yaml"); err == nil {
+			t.Fatalf("expected ReadWorkspaceBytes to deny services/billing/config/internal-rates.yaml")
+		}
+		if _, _, _, _, err := sb.ReadWorkspaceBytes("config/public.yaml"); err != nil {
+			t.Fatalf("expected ReadWorkspaceBytes(config/public.yaml) to succeed, got %v", err)
+		}
+
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if err != nil || truncated {
+			t.Fatalf("WalkWorkspaceFiles: err=%v truncated=%v", err, truncated)
+		}
+		gotPaths := make([]string, 0, len(entries))
+		for _, e := range entries {
+			gotPaths = append(gotPaths, e.RelPath)
+		}
+		wantPaths := []string{
+			"config/public.yaml",
+			"other/services/billing/config/a.yaml",
+			"other/services/config/a.yaml",
+			"services/billing/config/public.json",
+			"services/billing/config/sub/internal-rates.yaml",
+			"services/config/readme.md",
+			"services/myconfig/internal-rates.yaml",
+			"xconfig/internal-rates.yaml",
+		}
+		if !reflect.DeepEqual(gotPaths, wantPaths) {
+			t.Fatalf("WalkWorkspaceFiles mismatch:\ngot =%v\nwant=%v", gotPaths, wantPaths)
+		}
+	})
+
+	t.Run("sandbox_recursive_subtree_double_star_guard", func(t *testing.T) {
+		ws := t.TempDir()
+		files := []string{
+			"a/b/private_vault/c.txt",
+			"private_vault/root.txt",
+			"a/b/my_private_vault/keep.txt",
+			"a/b/public.txt",
+		}
+		for _, rel := range files {
+			full := filepath.Join(ws, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(full, []byte("data\n"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+
+		sb, err := New(ws, nil, []string{"**/private_vault/**"})
+		if err != nil {
+			t.Fatalf("New sandbox: %v", err)
+		}
+		if !sb.isSensitiveDirSubtree("a/b/private_vault", "private_vault") {
+			t.Fatalf("expected a/b/private_vault to be recognized as sensitive dir subtree")
+		}
+		if sb.isSensitiveDirSubtree("a/b", "b") || sb.isSensitiveDirSubtree("a/b/my_private_vault", "my_private_vault") {
+			t.Fatalf("expected non-matching directories not to be pruned as sensitive")
+		}
+		if !sb.IsSensitivePath("a/b/private_vault/c.txt") || !sb.IsSensitivePath("private_vault/root.txt") {
+			t.Fatalf("expected files under **/private_vault/** to be sensitive")
+		}
+		if sb.IsSensitivePath("a/b/my_private_vault/keep.txt") || sb.IsSensitivePath("a/b/public.txt") {
+			t.Fatalf("expected non-matching sibling files not to be sensitive")
+		}
+
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if err != nil || truncated {
+			t.Fatalf("WalkWorkspaceFiles: err=%v truncated=%v", err, truncated)
+		}
+		gotPaths := make([]string, 0, len(entries))
+		for _, e := range entries {
+			gotPaths = append(gotPaths, e.RelPath)
+		}
+		wantPaths := []string{
+			"a/b/my_private_vault/keep.txt",
+			"a/b/public.txt",
+		}
+		if !reflect.DeepEqual(gotPaths, wantPaths) {
+			t.Fatalf("WalkWorkspaceFiles mismatch:\ngot =%v\nwant=%v", gotPaths, wantPaths)
+		}
+	})
+}

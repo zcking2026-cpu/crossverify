@@ -299,6 +299,7 @@ func (s *Sandbox) shouldSkipDir(relSlash, name string) bool {
 
 func (s *Sandbox) isSensitiveDirSubtree(relSlash, name string) bool {
 	lowRel := strings.ToLower(strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(relSlash))), "./"))
+	lowRel = strings.TrimPrefix(lowRel, "/")
 	lowName := strings.ToLower(strings.TrimSpace(name))
 	if lowRel == "" || lowRel == "." || lowName == "" {
 		return false
@@ -314,9 +315,8 @@ func (s *Sandbox) isSensitiveDirSubtree(relSlash, name string) bool {
 			}
 			continue
 		}
-		if strings.HasSuffix(p, "/**") && strings.Count(p, "**") == 1 {
-			prefix := strings.TrimSuffix(p, "/**")
-			if prefix != "" && (lowRel == prefix || strings.HasPrefix(lowRel, prefix+"/")) {
+		if strings.HasSuffix(p, "/**") || strings.HasSuffix(p, "/**/") {
+			if matchGlob(p, lowRel) {
 				return true
 			}
 		}
@@ -1536,29 +1536,90 @@ func matchGlob(pattern, relSlash string) bool {
 		return true
 	}
 	if strings.Contains(pattern, "**") {
-		// Support "**/*.ext" and "dir/**/*.ext"
+		// Support recursive patterns such as "**/*.ext", "**/a/b.yaml", "dir/**/sub/*.ext",
+		// "dir/**", and multi-"**" patterns like "**/secrets/**".
 		parts := strings.Split(pattern, "**")
 		prefix := strings.TrimSuffix(parts[0], "/")
-		suffix := strings.TrimPrefix(parts[len(parts)-1], "/")
-		if prefix != "" && !strings.HasPrefix(relSlash, prefix+"/") && relSlash != prefix {
+		remaining := relSlash
+		if prefix != "" {
+			if relSlash == prefix {
+				remaining = ""
+			} else if strings.HasPrefix(relSlash, prefix+"/") {
+				remaining = strings.TrimPrefix(relSlash, prefix+"/")
+			} else {
+				return false
+			}
+		}
+		restParts := parts[1:]
+		if len(restParts) == 1 {
+			suffix := strings.TrimPrefix(restParts[0], "/")
+			if suffix == "" {
+				return true
+			}
+			if remaining == "" {
+				return false
+			}
+			for cur := remaining; ; {
+				if ok, _ := path.Match(suffix, cur); ok {
+					return true
+				}
+				idx := strings.IndexByte(cur, '/')
+				if idx < 0 {
+					break
+				}
+				cur = cur[idx+1:]
+			}
 			return false
 		}
-		if suffix == "" {
-			return true
-		}
-		if ok, _ := path.Match(suffix, path.Base(relSlash)); ok {
-			return true
-		}
-		if ok, _ := path.Match(suffix, relSlash); ok {
-			return true
-		}
-		return false
+		return matchDoubleStarRest(restParts, remaining)
 	}
 	if ok, _ := path.Match(pattern, relSlash); ok {
 		return true
 	}
 	if !strings.Contains(pattern, "/") {
 		if ok, _ := path.Match(pattern, path.Base(relSlash)); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// matchDoubleStarRest matches the remaining parts after the first "**" when a pattern
+// contains multiple "**" wildcards (e.g. "**/secrets/**" or "a/**/b/**/*.yaml").
+// Each middle part is bounded on both sides by "**", so earliest component-boundary
+// matching is exact and linear in len(restParts)*len(segs).
+func matchDoubleStarRest(restParts []string, remaining string) bool {
+	var segs []string
+	if remaining != "" {
+		segs = strings.Split(remaining, "/")
+	}
+	pos := 0
+	for _, rawMid := range restParts[:len(restParts)-1] {
+		mid := strings.Trim(rawMid, "/")
+		if mid == "" {
+			continue
+		}
+		segCount := strings.Count(mid, "/") + 1
+		matched := false
+		for i := pos; i+segCount <= len(segs); i++ {
+			cand := strings.Join(segs[i:i+segCount], "/")
+			if ok, _ := path.Match(mid, cand); ok {
+				pos = i + segCount
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	suffix := strings.TrimPrefix(restParts[len(restParts)-1], "/")
+	if suffix == "" {
+		return true
+	}
+	for i := pos; i < len(segs); i++ {
+		cand := strings.Join(segs[i:], "/")
+		if ok, _ := path.Match(suffix, cand); ok {
 			return true
 		}
 	}

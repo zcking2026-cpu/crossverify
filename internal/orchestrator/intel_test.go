@@ -26,6 +26,7 @@ import (
 	"crossverify/internal/intel"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
@@ -1412,10 +1413,15 @@ func TestProjectDenyPolicyTighteningReverifyWireScrubAndFailClosed(t *testing.T)
 			t.Fatalf("Round 2 wire payload replayed prior assistant transcript instead of forcing cold_start!")
 		}
 	}
-	// Verify opaque finding IDs preserved + redaction notice emitted + safe F-002 summary preserved!
-	for _, required := range []string{"F-001", "F-002", "F-003", redactedDenyPolicyNotice, "Normal bug in app.go"} {
+	// Verify opaque finding IDs preserved + redaction notice emitted + safe Location retained while D1 free text is redacted!
+	for _, required := range []string{"F-001", "F-002", "F-003", redactedDenyPolicyNotice, redactedLocationDenyPolicy, "pkg/app.go:3"} {
 		if !strings.Contains(round2Wire, required) {
 			t.Fatalf("Round 2 wire payload missing expected marker %q", required)
+		}
+	}
+	for _, redactedText := range []string{"Normal bug in app.go", "Wrong string"} {
+		if strings.Contains(round2Wire, redactedText) {
+			t.Fatalf("Round 2 wire payload leaked carried-over D1 free text %q", redactedText)
 		}
 	}
 
@@ -2091,7 +2097,7 @@ func TestDenyPolicy3RoundGateRestoredAndArchivedScrubbedOnWire(t *testing.T) {
 		t.Fatalf("expected non-empty HTTP request logs for Round 2 (%d) and Round 3 (%d)", len(r2Bodies), len(r3Bodies))
 	}
 
-	// ZERO secret/denied-file content from either Gate-restored findings or archived findings in Round 2 OR Round 3 wire payloads!
+	// ZERO secret/denied-file content from Gate-restored, carried-over, or archived findings in Round 2 OR Round 3 wire payloads!
 	for _, tc := range []struct {
 		label  string
 		bodies []string
@@ -2107,8 +2113,38 @@ func TestDenyPolicy3RoundGateRestoredAndArchivedScrubbedOnWire(t *testing.T) {
 			}
 		}
 	}
-	// Verify Round 3 wire still preserved opaque IDs, redaction notice, and safe F-002 summary.
-	for _, required := range []string{"F-001", "F-002", "F-ARCH", "F-INLINE", redactedDenyPolicyNotice, "Safe finding in app.go"} {
+	// Verify carried-over D1 free text for F-002 is redacted in Round 2 Turn 1 and Round 3's prior_open_findings prompt,
+	// while safe Location pkg/app.go:3 and redaction markers are preserved.
+	for _, forbidden := range []string{"Safe finding in app.go", "Minor return mismatch"} {
+		if strings.Contains(r2Bodies[0], forbidden) {
+			t.Fatalf("Round 2 Turn 1 wire payload leaked D1 free text %q:\n%s", forbidden, r2Bodies[0])
+		}
+	}
+	r2Open := extractPriorOpenFindingsFromWire(t, r2Bodies[0])
+	r3Open := extractPriorOpenFindingsFromWire(t, r3Bodies[0])
+	for _, tc := range []struct {
+		label string
+		open  []types.Finding
+	}{
+		{label: "Round 2", open: r2Open},
+		{label: "Round 3", open: r3Open},
+	} {
+		var f002 *types.Finding
+		for i := range tc.open {
+			if tc.open[i].ID == "F-002" {
+				f002 = &tc.open[i]
+				break
+			}
+		}
+		if f002 == nil {
+			t.Fatalf("%s prior_open_findings missing F-002: %+v", tc.label, tc.open)
+		}
+		if f002.Location != "pkg/app.go:3" || f002.Summary != redactedDenyPolicyNotice || f002.Evidence != redactedDenyPolicyNotice {
+			t.Fatalf("%s expected F-002 to retain pkg/app.go:3 with redacted free text, got %+v", tc.label, *f002)
+		}
+	}
+	// Verify Round 3 wire still preserved opaque IDs, redaction notices, and verified safe F-002 location.
+	for _, required := range []string{"F-001", "F-002", "F-ARCH", "F-INLINE", redactedDenyPolicyNotice, redactedLocationDenyPolicy, "pkg/app.go:3"} {
 		if !strings.Contains(r3Bodies[0], required) {
 			t.Fatalf("Round 3 wire payload missing expected marker %q", required)
 		}
@@ -2132,6 +2168,599 @@ func TestDenyPolicy3RoundGateRestoredAndArchivedScrubbedOnWire(t *testing.T) {
 	if f001Loc != "internal/secret/vault.go:3" {
 		t.Fatalf("expected Gate Rule 1 to keep authoritative F-001 location server-side, got %q", f001Loc)
 	}
+}
+
+func extractPriorOpenFindingsFromWire(t *testing.T, wireBody string) []types.Finding {
+	t.Helper()
+	var payload struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(wireBody), &payload); err != nil {
+		t.Fatalf("unmarshal wire payload: %v", err)
+	}
+	const marker = `label="prior_open_findings" data_only="true">`
+	var last []types.Finding
+	found := false
+	for _, m := range payload.Messages {
+		if m.Role != "user" {
+			continue
+		}
+		idx := strings.Index(m.Content, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := m.Content[idx+len(marker):]
+		end := strings.Index(rest, "</untrusted_data_")
+		if end < 0 {
+			t.Fatalf("unclosed prior_open_findings tag in prompt:\n%s", m.Content)
+		}
+		rawJSON := strings.TrimSpace(rest[:end])
+		var out []types.Finding
+		if err := json.Unmarshal([]byte(rawJSON), &out); err != nil {
+			t.Fatalf("unmarshal prior_open_findings JSON: %v\nraw:\n%s", err, rawJSON)
+		}
+		last = out
+		found = true
+	}
+	if found {
+		return last
+	}
+	t.Fatalf("prior_open_findings block not found in wire payload:\n%s", wireBody)
+	return nil
+}
+
+func TestDenyPolicy3RoundCrossFileQuoteAllowedLocationScrubbedOnWire(t *testing.T) {
+	ws := t.TempDir()
+	const proprietaryRule = "PROPRIETARY_RULE_SECOND_FILE_999"
+
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/crossfilef001\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "internal"), 0o700); err != nil {
+		t.Fatalf("mkdir internal: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "secrets"), 0o700); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	appSrc := strings.Join([]string{
+		"package internal",
+		"",
+		"func App3() {}",
+		"func App4() {}",
+		"func App5() {}",
+		"func App6() {}",
+		"func App7() {}",
+		"func App8() {}",
+		"func App9() {}",
+		"func App10() {}",
+		"func App11() {}",
+		"func App12() string { return \"app\" }",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "internal", "app.go"), []byte(appSrc), 0o600); err != nil {
+		t.Fatalf("write internal/app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "secrets", "rules.go"), []byte("package secrets\n\nconst Rule = \""+proprietaryRule+"\"\n"), 0o600); err != nil {
+		t.Fatalf("write secrets/rules.go: %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		phase       atomic.Int32
+		roundBodies = map[int32][]string{}
+	)
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodyStr := string(raw)
+		curPhase := phase.Load()
+		mu.Lock()
+		roundBodies[curPhase] = append(roundBodies[curPhase], bodyStr)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		hasToolResult := strings.Contains(bodyStr, `"role":"tool"`)
+
+		switch curPhase {
+		case 1:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r1_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"internal/app.go"}`}},
+								{"id": "r1_t2", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"secrets/rules.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			// Round 1 finding is anchored ONLY to allowed internal/app.go:12,
+			// while quoting proprietaryRule from secrets/rules.go WITHOUT naming secrets/rules.go!
+			r1 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "App violates cross-file proprietary invariant",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "internal/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "SOLID",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+					Findings:              []types.Finding{},
+				},
+				Stage3SecurityInvariants: types.Stage3Result{
+					Findings: []types.Finding{
+						{
+							ID:                     "F-001",
+							Stage:                  3,
+							Severity:               types.SeverityHigh,
+							Status:                 types.StatusOpen,
+							Location:               "internal/app.go:12",
+							Summary:                "App12 bypasses " + proprietaryRule,
+							Evidence:               "Quoted invariant: " + proprietaryRule,
+							CounterexampleOrImpact: "Caller bypasses " + proprietaryRule,
+							WhyTestsMissedIt:       "No test checks " + proprietaryRule,
+							MinimalFix:             "Enforce " + proprietaryRule + " in App12",
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(r1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 60, "total_tokens": 160},
+			})
+			return
+
+		case 2:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r2_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"internal/app.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			// Cold-start Round 2 reviewer OMITS F-001 (Gate Rule 1 restores F-001 verbatim server-side with D1)
+			// and freshly authors F-002 under D2 anchored to internal/app.go:12 with harmless text.
+			r2 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Fresh Round 2 audit under tightened deny policy",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "internal/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "SOLID",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+					Findings: []types.Finding{
+						{
+							ID:                     "F-002",
+							Stage:                  2,
+							Severity:               types.SeverityMedium,
+							Status:                 types.StatusOpen,
+							Location:               "internal/app.go:12",
+							Summary:                "Fresh D2 finding in internal/app.go",
+							Evidence:               "internal/app.go:12 returns constant string",
+							CounterexampleOrImpact: "Cannot override return value",
+							WhyTestsMissedIt:       "No test passes runtime override",
+							MinimalFix:             "Accept config parameter in App12",
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(r2)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+			return
+
+		default:
+			if !hasToolResult {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{"id": "r3_t1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"internal/app.go"}`}},
+							},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+				})
+				return
+			}
+			r3 := types.RoundResult{
+				Verdict:           types.VerdictFail,
+				Summary:           "Round 3 confirms F-001 and F-002 remain open",
+				DerivedInvariants: testPassInvariants(),
+				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "req-1", Status: "IMPLEMENTED", Evidence: "internal/app.go:12"}},
+				Stage2CodeAndTests: types.Stage2Result{
+					TestIntegrityStatus:   "SOLID",
+					CommandsRun:           []types.ExecutedCommandResult{},
+					RequestedHostCommands: []string{},
+					Findings: []types.Finding{
+						{
+							ID:                     "F-002",
+							Stage:                  2,
+							Severity:               types.SeverityMedium,
+							Status:                 types.StatusOpen,
+							Location:               "internal/app.go:12",
+							Summary:                "Fresh D2 finding in internal/app.go",
+							Evidence:               "internal/app.go:12 returns constant string",
+							CounterexampleOrImpact: "Cannot override return value",
+							WhyTestsMissedIt:       "No test passes runtime override",
+							MinimalFix:             "Accept config parameter in App12",
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(r3)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": string(b)},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"crossprov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 10,
+		},
+	}
+	cfg.Models = []types.ModelConfig{{
+		Alias:     "cross-model",
+		Family:    "openai",
+		Engine:    "multi-provider",
+		Provider:  "crossprov",
+		Model:     "gpt-cross",
+		APIFormat: config.APIFormatOpenAIChat,
+	}}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// Round 1 under permissive policy D1.
+	r1Resp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Audit internal/app.go with graph",
+		AuditType:         types.AuditDesignOrPlan,
+		ArtifactText:      "Review internal/app.go",
+		FocusPaths:        []string{"internal/app.go", "secrets/rules.go"},
+		CallerFamily:      "anthropic",
+		Models:            []string{"cross-model"},
+		UseKnowledgeGraph: boolPtr(true),
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("Round 1 StartAudit: %v", err)
+	}
+	if r1Resp.Status != types.JobCompleted || r1Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 1 status=%s verdict=%s err=%s", r1Resp.Status, r1Resp.Verdict, r1Resp.Error)
+	}
+	r1Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 1 session: %v", err)
+	}
+	d1 := r1Sess.GraphContextDenyPolicyDigest
+	if d1 == "" {
+		t.Fatalf("expected non-empty D1 GraphContextDenyPolicyDigest")
+	}
+
+	// Before Round 2: operator denies secrets/** in .crossverify.yaml -> D2.
+	if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"secrets/**\"\n"), 0o600); err != nil {
+		t.Fatalf("write .crossverify.yaml: %v", err)
+	}
+
+	// Round 2 under tightened deny policy D2: cold-start reviewer omits F-001 -> Gate Rule 1 restores it verbatim (retaining D1),
+	// and reviewer freshly authors F-002 under D2.
+	phase.Store(2)
+	r2Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Please re-evaluate internal/app.go",
+		ColdStart:      false,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Round 2 Reverify: %v", err)
+	}
+	if r2Resp.Status != types.JobCompleted || r2Resp.Verdict != types.VerdictFail {
+		t.Fatalf("Round 2 status=%s verdict=%s err=%s", r2Resp.Status, r2Resp.Verdict, r2Resp.Error)
+	}
+
+	r2Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 2 session: %v", err)
+	}
+	d2 := r2Sess.GraphContextDenyPolicyDigest
+	if d2 == "" || d2 == d1 {
+		t.Fatalf("expected updated D2 != D1 (%s vs %s)", d2, d1)
+	}
+	if gotD := r2Sess.FindingDenyDigests[activeFindingDenyKey("cross-model", types.Finding{ID: "F-001"})]; gotD != d1 {
+		t.Fatalf("expected Gate-restored F-001 to retain D1 (%s), got %q", d1, gotD)
+	}
+	if gotD := r2Sess.FindingDenyDigests[activeFindingDenyKey("cross-model", types.Finding{ID: "F-002"})]; gotD != d2 {
+		t.Fatalf("expected newly authored F-002 to record D2 (%s), got %q", d2, gotD)
+	}
+
+	// Verify authoritative server-side F-001 remains intact after Round 2.
+	var r2AuthF001 *types.Finding
+	for i := range r2Sess.Reviewers["cross-model"].LatestResult.Findings {
+		f := &r2Sess.Reviewers["cross-model"].LatestResult.Findings[i]
+		if f.ID == "F-001" {
+			r2AuthF001 = f
+			break
+		}
+	}
+	if r2AuthF001 == nil || r2AuthF001.Location != "internal/app.go:12" || !strings.Contains(r2AuthF001.Evidence, proprietaryRule) {
+		t.Fatalf("expected intact authoritative F-001 server-side after Round 2, got %+v", r2AuthF001)
+	}
+
+	// Round 3 under the SAME tightened deny policy D2.
+	phase.Store(3)
+	r3Resp, err := svc.Reverify(context.Background(), transport.ReverifyRequest{
+		AuditID:        r1Resp.AuditID,
+		AuthorResponse: "Round 3 check under same D2 policy",
+		ColdStart:      false,
+		WaitSeconds:    intPtr(10),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Round 3 Reverify: %v", err)
+	}
+	if r3Resp.Status != types.JobCompleted {
+		t.Fatalf("Round 3 status=%s err=%s", r3Resp.Status, r3Resp.Error)
+	}
+
+	mu.Lock()
+	r2Bodies := append([]string(nil), roundBodies[2]...)
+	r3Bodies := append([]string(nil), roundBodies[3]...)
+	mu.Unlock()
+	if len(r2Bodies) == 0 || len(r3Bodies) == 0 {
+		t.Fatalf("expected non-empty HTTP logs for Round 2 (%d) and Round 3 (%d)", len(r2Bodies), len(r3Bodies))
+	}
+
+	// PROPRIETARY_RULE_SECOND_FILE_999 and denied file paths appear in ZERO Round 2 AND ZERO Round 3 wire payloads!
+	for _, tc := range []struct {
+		label  string
+		bodies []string
+	}{
+		{label: "Round 2", bodies: r2Bodies},
+		{label: "Round 3", bodies: r3Bodies},
+	} {
+		for idx, wire := range tc.bodies {
+			for _, forbidden := range []string{proprietaryRule, "secrets/rules.go", "rules.go"} {
+				if strings.Contains(wire, forbidden) {
+					t.Fatalf("%s turn %d wire payload leaked forbidden string %q:\n%s", tc.label, idx+1, forbidden, wire)
+				}
+			}
+		}
+	}
+
+	// Verify exact field-level wire serialization in Round 2 Turn 1 and Round 3 Turn 1.
+	r2Open := extractPriorOpenFindingsFromWire(t, r2Bodies[0])
+	if len(r2Open) != 1 || r2Open[0].ID != "F-001" {
+		t.Fatalf("expected single F-001 in Round 2 prior_open_findings, got %+v", r2Open)
+	}
+	assertRedactedFreeTextWithSafeLoc := func(roundLabel string, f types.Finding) {
+		t.Helper()
+		if f.ID != "F-001" || f.Stage != 3 || f.Severity != types.SeverityHigh || f.Status != types.StatusOpen {
+			t.Fatalf("%s F-001 Gate tracking fields mutated: %+v", roundLabel, f)
+		}
+		if f.Location != "internal/app.go:12" {
+			t.Fatalf("%s expected safe Location internal/app.go:12 retained, got %q", roundLabel, f.Location)
+		}
+		if f.Summary != redactedDenyPolicyNotice ||
+			f.Evidence != redactedDenyPolicyNotice ||
+			f.CounterexampleOrImpact != redactedDenyPolicyNotice ||
+			f.WhyTestsMissedIt != redactedDenyPolicyNotice ||
+			f.MinimalFix != redactedDenyPolicyNotice {
+			t.Fatalf("%s expected all 5 free-text fields redacted to %q, got %+v", roundLabel, redactedDenyPolicyNotice, f)
+		}
+	}
+	assertRedactedFreeTextWithSafeLoc("Round 2", r2Open[0])
+
+	r3Open := extractPriorOpenFindingsFromWire(t, r3Bodies[0])
+	var r3F001, r3F002 *types.Finding
+	for i := range r3Open {
+		switch r3Open[i].ID {
+		case "F-001":
+			r3F001 = &r3Open[i]
+		case "F-002":
+			r3F002 = &r3Open[i]
+		}
+	}
+	if r3F001 == nil || r3F002 == nil {
+		t.Fatalf("expected both F-001 and F-002 in Round 3 prior_open_findings, got %+v", r3Open)
+	}
+	assertRedactedFreeTextWithSafeLoc("Round 3", *r3F001)
+
+	// Freshly authored D2 finding F-002 IS preserved normally on Round 3 wire!
+	if r3F002.Location != "internal/app.go:12" ||
+		r3F002.Summary != "Fresh D2 finding in internal/app.go" ||
+		r3F002.Evidence != "internal/app.go:12 returns constant string" ||
+		r3F002.CounterexampleOrImpact != "Cannot override return value" ||
+		r3F002.WhyTestsMissedIt != "No test passes runtime override" ||
+		r3F002.MinimalFix != "Accept config parameter in App12" {
+		t.Fatalf("expected freshly authored Round 2 finding F-002 preserved intact on Round 3 wire, got %+v", *r3F002)
+	}
+
+	// Authoritative server-side F-001 remains intact for Gate v2.0 after Round 3.
+	r3Sess, err := store.Load(r1Resp.AuditID)
+	if err != nil {
+		t.Fatalf("Load Round 3 session: %v", err)
+	}
+	var r3AuthF001 *types.Finding
+	for i := range r3Sess.Reviewers["cross-model"].LatestResult.Findings {
+		f := &r3Sess.Reviewers["cross-model"].LatestResult.Findings[i]
+		if f.ID == "F-001" {
+			r3AuthF001 = f
+			break
+		}
+	}
+	if r3AuthF001 == nil || r3AuthF001.Location != "internal/app.go:12" ||
+		!strings.Contains(r3AuthF001.Summary, proprietaryRule) ||
+		!strings.Contains(r3AuthF001.Evidence, proprietaryRule) ||
+		!strings.Contains(r3AuthF001.CounterexampleOrImpact, proprietaryRule) ||
+		!strings.Contains(r3AuthF001.WhyTestsMissedIt, proprietaryRule) ||
+		!strings.Contains(r3AuthF001.MinimalFix, proprietaryRule) {
+		t.Fatalf("expected authoritative F-001 untouched server-side after Round 3, got %+v", r3AuthF001)
+	}
+}
+
+func TestScrubOutboundFindingsForGraphPolicyEdgeCases(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "internal"), 0o700); err != nil {
+		t.Fatalf("mkdir internal: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "secrets"), 0o700); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "internal", "app.go"), []byte("package internal\nfunc App() {}\n"), 0o600); err != nil {
+		t.Fatalf("write internal/app.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "secrets", "rules.go"), []byte("package secrets\n"), 0o600); err != nil {
+		t.Fatalf("write secrets/rules.go: %v", err)
+	}
+	sb, err := sandbox.New(ws, nil, []string{"secrets/**"})
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	const d1 = "digest-d1"
+	const d2 = "digest-d2"
+	sess := &persistence.Session{
+		GraphContextDenyPolicyDigest: d2,
+		DenyPolicyChanged:            true,
+		FindingDenyDigests: map[string]string{
+			activeFindingDenyKey("m", types.Finding{ID: "F-SAFE-LOC-DRIFT"}):    d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-DENIED-LOC-DRIFT"}):  d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-INLINE-DRIFT"}):      d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-UNVERIFIED-DRIFT"}):  d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-HIST-DENIED-DRIFT"}): d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-FRESH-D2"}):          d2,
+			activeFindingDenyKey("m", types.Finding{ID: "F-FRESH-INLINE-D2"}):   d2,
+			archivedFindingDenyKey("m", types.Finding{ID: "F-ARCH-SAFE", OptionID: "A"}):   d1,
+			archivedFindingDenyKey("m", types.Finding{ID: "F-ARCH-DENIED", OptionID: "A"}): d1,
+		},
+	}
+
+	activeIn := []types.Finding{
+		{
+			ID: "F-SAFE-LOC-DRIFT", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen,
+			Location: "internal/app.go:2", Summary: "S1", Evidence: "E1", CounterexampleOrImpact: "C1", WhyTestsMissedIt: "W1", MinimalFix: "M1",
+		},
+		{
+			ID: "F-DENIED-LOC-DRIFT", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen,
+			Location: "secrets/rules.go:1", Summary: "S2", Evidence: "E2", CounterexampleOrImpact: "C2", WhyTestsMissedIt: "W2", MinimalFix: "M2",
+		},
+		{
+			ID: "F-INLINE-DRIFT", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen,
+			Location: "inline:architecture", Summary: "S3", Evidence: "E3", CounterexampleOrImpact: "C3", WhyTestsMissedIt: "W3", MinimalFix: "M3",
+		},
+		{
+			ID: "F-UNVERIFIED-DRIFT", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen,
+			Location: "internal/does_not_exist.go:9", Summary: "S4", Evidence: "E4", CounterexampleOrImpact: "C4", WhyTestsMissedIt: "W4", MinimalFix: "M4",
+		},
+		{
+			ID: "F-HIST-DENIED-DRIFT", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen,
+			Location: "internal/app.go:2", Summary: "S5", Evidence: "E5", CounterexampleOrImpact: "C5", WhyTestsMissedIt: "W5", MinimalFix: "M5",
+		},
+		{
+			ID: "F-UNKNOWN-CHANGED", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen,
+			Location: "internal/app.go:2", Summary: "S6", Evidence: "E6", CounterexampleOrImpact: "C6", WhyTestsMissedIt: "W6", MinimalFix: "M6",
+		},
+		{
+			ID: "F-FRESH-D2", Stage: 2, Severity: types.SeverityLow, Status: types.StatusOpen,
+			Location: "internal/app.go:2", Summary: "Fresh S", Evidence: "Fresh E", CounterexampleOrImpact: "Fresh C", WhyTestsMissedIt: "Fresh W", MinimalFix: "Fresh M",
+		},
+		{
+			ID: "F-FRESH-INLINE-D2", Stage: 2, Severity: types.SeverityLow, Status: types.StatusOpen,
+			Location: "inline:plan", Summary: "Fresh Inline S", Evidence: "Fresh Inline E", CounterexampleOrImpact: "Fresh Inline C",
+		},
+	}
+	histLocs := map[string][]string{
+		"F-HIST-DENIED-DRIFT": {"secrets/rules.go:1", "internal/app.go:2"},
+	}
+
+	gotActive := scrubOutboundFindingsForGraphPolicy(sess, "m", sb, d2, activeIn, false, nil, nil, histLocs)
+	if len(gotActive) != len(activeIn) {
+		t.Fatalf("expected %d active findings, got %d", len(activeIn), len(gotActive))
+	}
+
+	checkAllFreeTextRedacted := func(f types.Finding, wantLoc string) {
+		t.Helper()
+		if f.Location != wantLoc {
+			t.Fatalf("%s: expected Location=%q, got %q", f.ID, wantLoc, f.Location)
+		}
+		if f.Summary != redactedDenyPolicyNotice || f.Evidence != redactedDenyPolicyNotice ||
+			f.CounterexampleOrImpact != redactedDenyPolicyNotice || f.WhyTestsMissedIt != redactedDenyPolicyNotice ||
+			f.MinimalFix != redactedDenyPolicyNotice {
+			t.Fatalf("%s: expected all 5 free-text fields redacted, got %+v", f.ID, f)
+		}
+	}
+
+	checkAllFreeTextRedacted(gotActive[0], "internal/app.go:2")
+	checkAllFreeTextRedacted(gotActive[1], redactedLocationDenyPolicy)
+	checkAllFreeTextRedacted(gotActive[2], redactedLocationDenyPolicy)
+	checkAllFreeTextRedacted(gotActive[3], redactedLocationDenyPolicy)
+	checkAllFreeTextRedacted(gotActive[4], redactedLocationDenyPolicy)
+	checkAllFreeTextRedacted(gotActive[5], "internal/app.go:2")
+
+	if gotActive[6] != activeIn[6] {
+		t.Fatalf("expected F-FRESH-D2 untouched, got %+v", gotActive[6])
+	}
+	if gotActive[7] != activeIn[7] {
+		t.Fatalf("expected F-FRESH-INLINE-D2 untouched, got %+v", gotActive[7])
+	}
+
+	// Ensure input slice was not mutated (server-side findings remain intact for Gate v2.0).
+	if activeIn[0].Summary != "S1" || activeIn[1].Location != "secrets/rules.go:1" {
+		t.Fatalf("scrubOutboundFindingsForGraphPolicy mutated caller slice: %+v", activeIn)
+	}
+
+	archIn := []types.Finding{
+		{ID: "F-ARCH-SAFE", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, OptionID: "A", Location: "internal/app.go:2", Summary: "Arch S1", Evidence: "Arch E1", CounterexampleOrImpact: "Arch C1"},
+		{ID: "F-ARCH-DENIED", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, OptionID: "A", Location: "secrets/rules.go:1", Summary: "Arch S2", Evidence: "Arch E2", CounterexampleOrImpact: "Arch C2"},
+	}
+	gotArch := scrubOutboundFindingsForGraphPolicy(sess, "m", sb, d2, archIn, true, nil, nil, nil)
+	checkAllFreeTextRedacted(gotArch[0], "internal/app.go:2")
+	checkAllFreeTextRedacted(gotArch[1], redactedLocationDenyPolicy)
 }
 
 func TestBeforeSendMidRoundPolicyDriftFailsClosedWithoutExtraHTTPOrBudgetLeak(t *testing.T) {

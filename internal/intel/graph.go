@@ -326,6 +326,9 @@ func buildGraphPass(
 					newFS.ModTimeUnixNano = cr.modTime
 				}
 			}
+			if authoritativeEnum {
+				newFS.UnreconciledAddition = false
+			}
 			filesMap[rel] = newFS
 
 			for _, n := range prevIdx.ownedNodes[rel] {
@@ -335,6 +338,9 @@ func buildGraphPass(
 				mergeNodeIntoMap(nodesMap, n, rel)
 			}
 			for _, e := range prevIdx.fileEdges[rel] {
+				if isSensitiveEdge(sb, e) {
+					continue
+				}
 				mergeEdgeIntoMap(liveEdgesMap, e, rel)
 			}
 			continue
@@ -348,6 +354,12 @@ func buildGraphPass(
 		if rel == "go.mod" && preReadGoMod != nil {
 			cr = *preReadGoMod
 		}
+		unreconciledAddition := false
+		if !authoritativeEnum && workingExisting != nil {
+			if prevFS, existed := workingExisting.Files[rel]; !existed || prevFS.UnreconciledAddition {
+				unreconciledAddition = true
+			}
+		}
 		filesMap[rel] = types.KnowledgeFileState{
 			Path:                  rel,
 			Language:              ext.Language,
@@ -358,6 +370,7 @@ func buildGraphPass(
 			ContentDigestVerified: cr.sha != "",
 			HintReused:            false,
 			Stale:                 false,
+			UnreconciledAddition:  unreconciledAddition,
 			IndexedAt:             now,
 		}
 		for _, w := range ext.Warnings {
@@ -367,6 +380,9 @@ func buildGraphPass(
 			mergeNodeIntoMap(nodesMap, n, rel)
 		}
 		for _, e := range ext.Edges {
+			if isSensitiveEdge(sb, e) {
+				continue
+			}
 			mergeEdgeIntoMap(liveEdgesMap, e, rel)
 		}
 	}
@@ -388,6 +404,9 @@ func buildGraphPass(
 				mergeNodeIntoMap(nodesMap, n, oldPath)
 			}
 			for _, e := range prevIdx.fileEdges[oldPath] {
+				if isSensitiveEdge(sb, e) {
+					continue
+				}
 				mergeEdgeIntoMap(liveEdgesMap, e, oldPath)
 			}
 		}
@@ -397,6 +416,9 @@ func buildGraphPass(
 	tombstonesByID := make(map[string]types.KnowledgeEdge)
 	if !opts.ForceFull {
 		for _, te := range prevIdx.tombstoned {
+			if isSensitiveEdge(sb, te) {
+				continue
+			}
 			if _, resurrected := liveEdgesMap[te.ID]; !resurrected {
 				tombstonesByID[te.ID] = types.CloneKnowledgeEdge(te)
 			}
@@ -414,7 +436,7 @@ func buildGraphPass(
 
 		addedPaths := make([]string, 0)
 		for newPath := range filesMap {
-			if _, existed := workingExisting.Files[newPath]; !existed {
+			if prevFS, existed := workingExisting.Files[newPath]; !existed || prevFS.UnreconciledAddition {
 				addedPaths = append(addedPaths, newPath)
 			}
 		}
@@ -503,14 +525,20 @@ func buildGraphPass(
 				}
 				if deletedNodeIDs[oldEdge.FromID] || deletedNodeIDs[oldEdge.ToID] {
 					delete(liveEdgesMap, oldEdge.ID)
-					tombstonesByID[oldEdge.ID] = tombstoneEdge(oldEdge)
+					te := tombstoneEdge(oldEdge)
+					if !isSensitiveEdge(sb, te) {
+						tombstonesByID[oldEdge.ID] = te
+					}
 				}
 			}
 			// Also tombstone any edge emitted by surviving files that still points to a deleted node.
 			for edgeID, e := range liveEdgesMap {
 				if deletedNodeIDs[e.FromID] || deletedNodeIDs[e.ToID] {
 					delete(liveEdgesMap, edgeID)
-					tombstonesByID[edgeID] = tombstoneEdge(e)
+					te := tombstoneEdge(e)
+					if !isSensitiveEdge(sb, te) {
+						tombstonesByID[edgeID] = te
+					}
 				}
 			}
 		}
@@ -610,7 +638,6 @@ func SyncGraph(
 		if err != nil {
 			return nil, fmt.Errorf("walk workspace files: %w", err)
 		}
-		authoritativeEnum := !truncated
 		now := time.Now().UTC().Round(0)
 		var warnings []string
 		if truncated {
@@ -639,7 +666,6 @@ func SyncGraph(
 			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(e.RelPath)
 			if rerr != nil {
 				if !errors.Is(rerr, os.ErrNotExist) && !sb.IsSensitivePath(e.RelPath) {
-					authoritativeEnum = false
 					warnings = appendUniqueWarning(warnings, fmt.Sprintf("skipped unreadable file %s: %s", e.RelPath, sanitizeText(rerr.Error(), 200)))
 				}
 				break
@@ -721,7 +747,6 @@ func SyncGraph(
 			data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(rel)
 			if rerr != nil {
 				if !errors.Is(rerr, os.ErrNotExist) && !sb.IsSensitivePath(rel) {
-					authoritativeEnum = false
 					warnings = appendUniqueWarning(warnings, fmt.Sprintf("skipped unreadable file %s: %s", rel, sanitizeText(rerr.Error(), 200)))
 				}
 				continue
@@ -735,12 +760,14 @@ func SyncGraph(
 			extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
 		}
 
+		// Hint-only sync has no post-scan final manifest check, so enumeration is NEVER authoritative:
+		// unvisited prior entries are always preserved without publishing deletions, tombstones, or renames.
 		graph := buildGraphPass(
 			sb,
 			workingExisting,
 			prevIdx,
 			entries,
-			authoritativeEnum,
+			false,
 			opts,
 			liveDenyDigest,
 			generation,
@@ -751,6 +778,7 @@ func SyncGraph(
 			extractedFiles,
 			warnings,
 		)
+		graph.AuthoritativeEnumeration = false
 		graph.Complete = false
 		graph.HintOnly = true
 		graph.SourceSnapshotDigest = ""
@@ -1100,6 +1128,7 @@ var pathBearingMetadataKeys = []string{
 	"from_path",
 	"source_path",
 	"path",
+	"target_path",
 }
 
 func isSensitiveMetadataPathValue(sb *sandbox.Sandbox, raw string) bool {
@@ -1147,17 +1176,146 @@ func isSensitiveEdgeEndpoint(sb *sandbox.Sandbox, id string) bool {
 		return false
 	}
 	if strings.HasPrefix(id, "file:") {
-		return isSensitiveMetadataPathValue(sb, strings.TrimPrefix(id, "file:"))
+		p := strings.TrimPrefix(id, "file:")
+		return isSensitiveMetadataPathValue(sb, p) || isSensitiveModule(sb, p)
 	}
 	if strings.HasPrefix(id, "module:") {
 		return isSensitiveModule(sb, strings.TrimPrefix(id, "module:"))
 	}
+	for _, pref := range []string{"symbol:", "api:", "func:", "model:", "test:", "req:"} {
+		if strings.HasPrefix(id, pref) {
+			rest := strings.TrimPrefix(id, pref)
+			p := rest
+			if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+				p = rest[:idx]
+			}
+			return isSensitiveMetadataPathValue(sb, p) || isSensitiveModule(sb, p)
+		}
+	}
 	return false
 }
 
-// PurgeDeniedPaths transitively removes every file entry, node, and edge whose Path or ANY
-// SourcePaths entry matches sb.IsSensitivePath, and strips path-bearing metadata (e.g.
-// renamed_from) whose path matches sb.IsSensitivePath, returning the total count of purged items.
+func edgeOriginDir(e types.KnowledgeEdge) string {
+	if strings.HasPrefix(e.FromID, "module:") {
+		mod := normalizeSlashPath(strings.TrimPrefix(e.FromID, "module:"))
+		if mod != "" {
+			return mod
+		}
+	}
+	for _, sp := range e.SourcePaths {
+		if norm := normalizeSlashPath(sp); norm != "" && norm != "." {
+			return moduleDirForPath(norm)
+		}
+	}
+	return "."
+}
+
+func resolvePythonRelativeImport(fromDir, spec string) (string, bool) {
+	dots := 0
+	for dots < len(spec) && spec[dots] == '.' {
+		dots++
+	}
+	if dots == 0 {
+		return "", false
+	}
+	base := normalizeSlashPath(fromDir)
+	if base == "" {
+		base = "."
+	}
+	for i := 1; i < dots; i++ {
+		if base == "." || base == ".." || strings.HasPrefix(base, "../") {
+			return "", false
+		}
+		base = path.Dir(base)
+	}
+	rest := strings.TrimSpace(spec[dots:])
+	rest = strings.ReplaceAll(rest, ".", "/")
+	var joined string
+	if rest == "" {
+		joined = base
+	} else if base == "." {
+		joined = path.Clean(rest)
+	} else {
+		joined = path.Clean(path.Join(base, rest))
+	}
+	joined = normalizeSlashPath(joined)
+	if joined == "" || joined == "." || joined == ".." || strings.HasPrefix(joined, "../") {
+		return "", false
+	}
+	return joined, true
+}
+
+func isSensitiveRelativeSpec(sb *sandbox.Sandbox, fromDir, spec string) bool {
+	specSlash := strings.TrimSpace(strings.ReplaceAll(spec, "\\", "/"))
+	if specSlash == "" {
+		return false
+	}
+	if strings.HasPrefix(specSlash, "./") || strings.HasPrefix(specSlash, "../") || specSlash == "." || specSlash == ".." {
+		var joined string
+		if fromDir == "" || fromDir == "." {
+			joined = path.Clean(specSlash)
+		} else {
+			joined = path.Clean(path.Join(fromDir, specSlash))
+		}
+		norm := normalizeSlashPath(joined)
+		if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+			return false
+		}
+		return isSensitiveMetadataPathValue(sb, norm) || isSensitiveModule(sb, norm)
+	}
+	if strings.HasPrefix(specSlash, ".") {
+		if resolved, ok := resolvePythonRelativeImport(fromDir, specSlash); ok {
+			return isSensitiveMetadataPathValue(sb, resolved) || isSensitiveModule(sb, resolved)
+		}
+	}
+	return false
+}
+
+func edgeReferencesSensitiveWorkspacePath(sb *sandbox.Sandbox, e types.KnowledgeEdge) bool {
+	if sb == nil {
+		return false
+	}
+	fromDir := edgeOriginDir(e)
+	if strings.HasPrefix(e.ToID, "dep:") {
+		rest := strings.TrimPrefix(e.ToID, "dep:")
+		if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+			spec := rest[idx+1:]
+			if isSensitiveRelativeSpec(sb, fromDir, spec) {
+				return true
+			}
+		}
+	}
+	if len(e.Metadata) == 0 {
+		return false
+	}
+	if tm := strings.TrimSpace(e.Metadata["target_module"]); tm != "" && isSensitiveModule(sb, tm) {
+		return true
+	}
+	if tp := strings.TrimSpace(e.Metadata["target_path"]); tp != "" && (isSensitiveMetadataPathValue(sb, tp) || isSensitiveModule(sb, tp)) {
+		return true
+	}
+	if imp := strings.TrimSpace(e.Metadata["import_path"]); imp != "" && isSensitiveRelativeSpec(sb, fromDir, imp) {
+		return true
+	}
+	return false
+}
+
+func isSensitiveEdge(sb *sandbox.Sandbox, e types.KnowledgeEdge) bool {
+	if sb == nil {
+		return false
+	}
+	if pathListHasSensitive(sb, e.SourcePaths) {
+		return true
+	}
+	if isSensitiveEdgeEndpoint(sb, e.FromID) || isSensitiveEdgeEndpoint(sb, e.ToID) {
+		return true
+	}
+	return edgeReferencesSensitiveWorkspacePath(sb, e)
+}
+
+// PurgeDeniedPaths transitively removes every file entry, node, and edge whose Path, endpoint,
+// workspace-relative import/target metadata, or ANY SourcePaths entry matches sb.IsSensitivePath,
+// and strips path-bearing metadata (e.g. renamed_from), returning the total count of purged items.
 func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
 	if g == nil || sb == nil {
 		return 0
@@ -1173,7 +1331,11 @@ func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
 
 	removedNodes := make(map[string]bool)
 	for id, node := range g.Nodes {
-		if (node.Path != "" && sb.IsSensitivePath(node.Path)) || pathListHasSensitive(sb, node.SourcePaths) {
+		if (node.Path != "" && (sb.IsSensitivePath(node.Path) || isSensitiveModule(sb, node.Path))) ||
+			(node.Module != "" && isSensitiveModule(sb, node.Module)) ||
+			(node.Kind == types.NodeModule && isSensitiveModule(sb, node.Name)) ||
+			isSensitiveEdgeEndpoint(sb, id) ||
+			pathListHasSensitive(sb, node.SourcePaths) {
 			delete(g.Nodes, id)
 			removedNodes[id] = true
 			purged++
@@ -1191,12 +1353,7 @@ func PurgeDeniedPaths(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox) int {
 	if len(g.Edges) > 0 {
 		kept := make([]types.KnowledgeEdge, 0, len(g.Edges))
 		for _, edge := range g.Edges {
-			if pathListHasSensitive(sb, edge.SourcePaths) || removedNodes[edge.FromID] || removedNodes[edge.ToID] {
-				purged++
-				continue
-			}
-			if (edge.Tombstoned || edge.Kind == types.EdgeTombstoned) &&
-				(isSensitiveEdgeEndpoint(sb, edge.FromID) || isSensitiveEdgeEndpoint(sb, edge.ToID)) {
+			if removedNodes[edge.FromID] || removedNodes[edge.ToID] || isSensitiveEdge(sb, edge) {
 				purged++
 				continue
 			}
@@ -1466,7 +1623,9 @@ func RevalidateExhaustiveScope(
 			for indexedPath := range g.Files {
 				if !liveSet[indexedPath] {
 					inventoryDrifted = true
-					staleSet[indexedPath] = true
+					if !sb.IsSensitivePath(indexedPath) {
+						staleSet[indexedPath] = true
+					}
 					warnings = appendUniqueWarning(warnings, "indexed workspace file missing since graph sync")
 				}
 			}
@@ -1509,9 +1668,15 @@ func RevalidateExhaustiveScope(
 	if len(staleSet) > 0 {
 		stalePaths = make([]string, 0, len(staleSet))
 		for p := range staleSet {
+			if sb.IsSensitivePath(p) {
+				continue
+			}
 			stalePaths = append(stalePaths, p)
 		}
 		sort.Strings(stalePaths)
+		if len(stalePaths) == 0 {
+			stalePaths = nil
+		}
 	}
 
 	exhaustiveConfirmed = graphComplete &&

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
 
@@ -901,6 +902,76 @@ verify_commands:
 		}
 		if _, err := ResolveWorkspacePolicyStrict(nil, wsBadRepo); err == nil {
 			t.Fatalf("expected invalid deny_glob in .crossverify.yaml to fail ResolveWorkspacePolicyStrict closed")
+		}
+	})
+
+	// Batch C F-002: Multi-segment recursive deny_globs resolved from .crossverify.yaml must deny
+	// nested targets in sandbox.IsSensitivePath and WalkWorkspaceFiles without hiding sibling files.
+	t.Run("recursive_multi_segment_deny_glob_enforced_by_sandbox", func(t *testing.T) {
+		wsGlob := filepath.Join(base, "RecursiveGlobRepo")
+		files := map[string]string{
+			".crossverify.yaml":                           "deny_globs:\n  - \"**/config/internal-rates.yaml\"\n",
+			"services/billing/config/internal-rates.yaml": "rate: 99\n",
+			"services/billing/config/public.yaml":         "rate: 1\n",
+			"config/internal-rates.yaml":                  "rate: 50\n",
+			"xconfig/internal-rates.yaml":                 "rate: 0\n",
+		}
+		for rel, body := range files {
+			full := filepath.Join(wsGlob, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+
+		pol, err := ResolveWorkspacePolicyStrict(nil, wsGlob)
+		if err != nil {
+			t.Fatalf("ResolveWorkspacePolicyStrict: %v", err)
+		}
+		if !pol.RepoConfigPresent || !slices.Equal(pol.DenyGlobs, []string{"**/config/internal-rates.yaml"}) {
+			t.Fatalf("unexpected resolved policy: present=%v deny_globs=%v", pol.RepoConfigPresent, pol.DenyGlobs)
+		}
+
+		sb, err := sandbox.New(pol.CanonicalWorkspace, pol.TrustedVerifyCommands, pol.DenyGlobs)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+		if !sb.IsSensitivePath("services/billing/config/internal-rates.yaml") {
+			t.Fatalf("expected services/billing/config/internal-rates.yaml to be denied")
+		}
+		if !sb.IsSensitivePath("config/internal-rates.yaml") {
+			t.Fatalf("expected config/internal-rates.yaml to be denied")
+		}
+		if sb.IsSensitivePath("services/billing/config/public.yaml") {
+			t.Fatalf("expected services/billing/config/public.yaml to remain visible")
+		}
+		if sb.IsSensitivePath("xconfig/internal-rates.yaml") {
+			t.Fatalf("expected non-boundary xconfig/internal-rates.yaml to remain visible")
+		}
+		if _, _, _, _, err := sb.ReadWorkspaceBytes("services/billing/config/internal-rates.yaml"); err == nil {
+			t.Fatalf("expected ReadWorkspaceBytes to deny services/billing/config/internal-rates.yaml")
+		}
+		if _, _, _, _, err := sb.ReadWorkspaceBytes("services/billing/config/public.yaml"); err != nil {
+			t.Fatalf("expected ReadWorkspaceBytes(services/billing/config/public.yaml) to succeed, got %v", err)
+		}
+
+		entries, truncated, err := sb.WalkWorkspaceFiles(0)
+		if err != nil || truncated {
+			t.Fatalf("WalkWorkspaceFiles: err=%v truncated=%v", err, truncated)
+		}
+		got := make([]string, 0, len(entries))
+		for _, e := range entries {
+			got = append(got, e.RelPath)
+		}
+		want := []string{
+			".crossverify.yaml",
+			"services/billing/config/public.yaml",
+			"xconfig/internal-rates.yaml",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("WalkWorkspaceFiles paths mismatch:\ngot =%v\nwant=%v", got, want)
 		}
 	})
 }
