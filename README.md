@@ -217,7 +217,7 @@ CrossVerify separates **where Git gates apply** (`git_policy`) from **what opera
 
 ### `autonomy` Modes & Confirmation Boundaries *(Phase 1 Configuration Schema)*
 
-> **Phase 1 Status:** All `autonomy` fields (`mode`, `allow_writes`, `allow_unconfined_test_subprocesses`, `exec_sandbox_wrapper`, and `require_confirmation_for`) are **Phase 1 operator configuration schema** — they are loaded, validated, initialized by `crossverify init`, and displayed by `crossverify doctor` today. All reviewer and model tools remain **strictly read-only** in Phase 1; active execution, write, and subprocess/sandbox confinement enforcement will be activated in Phase 4.
+> **Phase 1 Status:** All `autonomy` fields (`mode`, `allow_writes`, `allow_unconfined_test_subprocesses`, `exec_sandbox_wrapper`, and `require_confirmation_for`) are **Phase 1 operator configuration schema** — they are loaded, validated, and initialized by `crossverify init` today, and `crossverify doctor` displays the `autonomy.mode` and `autonomy.allow_writes` settings. All reviewer and model tools remain **strictly read-only** in Phase 1; active execution, write, and subprocess/sandbox confinement enforcement will be activated in Phase 4.
 
 | Field | Values / Default | Schema Purpose *(active enforcement in Phase 4)* |
 |---|---|---|

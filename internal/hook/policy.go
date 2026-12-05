@@ -259,6 +259,10 @@ func evaluatePushPolicy(policy EffectiveHookPolicy, resolved *ResolvedGitTarget)
 			gated = true
 		}
 		for _, d := range resolved.DeletedRefSpecs {
+			if d.UnqualifiedDeleteDest {
+				gated = true
+				continue
+			}
 			if config.MatchesProtectedRef(d.RemoteRef, policy.ProtectedBranches, policy.ProtectedRefPatterns) {
 				deleteProtected = true
 				gated = true
@@ -275,6 +279,10 @@ func evaluatePushPolicy(policy EffectiveHookPolicy, resolved *ResolvedGitTarget)
 			gated = true
 		}
 		for _, d := range resolved.DeletedRefSpecs {
+			if d.UnqualifiedDeleteDest {
+				gated = true
+				continue
+			}
 			if config.MatchesProtectedRef(d.RemoteRef, policy.ProtectedBranches, policy.ProtectedRefPatterns) {
 				gated = true
 				deleteProtected = true

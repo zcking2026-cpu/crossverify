@@ -33,15 +33,17 @@ const (
 )
 
 type TargetRefSpec struct {
-	Ref                 string
-	RemoteRef           string
-	CommitSHA           string
-	TreeSHA             string
-	RemoteOID           string
-	IsDelete            bool
-	ForceFlag           bool
-	RemoteAncestryKnown bool
-	IsNonFastForward    bool
+	Ref                   string
+	RemoteRef             string
+	CommitSHA             string
+	TreeSHA               string
+	RemoteOID             string
+	IsDelete              bool
+	UnqualifiedDeleteDest bool
+	RawDeleteDest         string
+	ForceFlag             bool
+	RemoteAncestryKnown   bool
+	IsNonFastForward      bool
 }
 
 func isProtectedTrunkBranch(branch string) bool {

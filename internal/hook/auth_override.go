@@ -377,7 +377,7 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 	for _, delSpec := range gatedDeleted {
 		deleteRefKnown := false
 		matched := false
-		hasKnownRemoteOID := delSpec.RemoteOID != "" && !isAllZeroOID(delSpec.RemoteOID)
+		hasKnownRemoteOID := isValidHexOID(delSpec.RemoteOID) && !isAllZeroOID(delSpec.RemoteOID)
 		for _, authRef := range rec.AuthorizedRefs {
 			if !authRef.IsDelete {
 				continue
@@ -389,18 +389,20 @@ func (a *Authorizer) authorizeDeletedPushRefs(
 				continue
 			}
 			deleteRefKnown = true
-			if hasKnownRemoteOID {
-				if strings.EqualFold(authRef.ExpectedRemoteOID, delSpec.RemoteOID) {
-					matched = true
-					break
-				}
-				continue
+			if hasKnownRemoteOID && strings.EqualFold(authRef.ExpectedRemoteOID, delSpec.RemoteOID) {
+				matched = true
+				break
 			}
-			matched = true
-			break
 		}
 		if !matched {
-			if deleteRefKnown && hasKnownRemoteOID {
+			if deleteRefKnown && !hasKnownRemoteOID {
+				return AuthDecision{
+					Allowed: false,
+					Code:    DenialRefUnresolvable,
+					Reason:  fmt.Sprintf("CrossVerify push gate: cannot verify expected remote object ID for deleting %q because the remote ref OID is missing or unresolved locally; fetch the remote ref first or run with verified remote state.", delSpec.RemoteRef),
+				}
+			}
+			if deleteRefKnown {
 				shortRemote := delSpec.RemoteOID[:min(12, len(delSpec.RemoteOID))]
 				return AuthDecision{
 					Allowed: false,

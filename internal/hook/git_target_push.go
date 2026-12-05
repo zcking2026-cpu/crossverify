@@ -13,29 +13,27 @@ type pushSpecDedupKey struct {
 	commitSHA string
 }
 
-func normalizeDeletePushDest(raw string) (string, error) {
+func normalizeDeletePushDest(raw string) (string, bool, error) {
 	dst := strings.TrimSpace(raw)
 	if dst == "" {
-		return "", fmt.Errorf("CrossVerify push gate: empty delete push refspec; failing closed.")
+		return "", false, fmt.Errorf("CrossVerify push gate: empty delete push refspec; failing closed.")
 	}
 	if strings.EqualFold(dst, "HEAD") {
-		return "", fmt.Errorf("CrossVerify push gate: deleting remote HEAD cannot be verified statically; failing closed.")
+		return "", false, fmt.Errorf("CrossVerify push gate: deleting remote HEAD cannot be verified statically; failing closed.")
 	}
 	if strings.ContainsAny(dst, "*?[") {
-		return "", fmt.Errorf("CrossVerify push gate: wildcard delete refspec %q cannot be verified statically; failing closed.", raw)
+		return "", false, fmt.Errorf("CrossVerify push gate: wildcard delete refspec %q cannot be verified statically; failing closed.", raw)
 	}
-	canon := dst
-	if !strings.HasPrefix(canon, "refs/") {
-		if strings.HasPrefix(canon, "heads/") || strings.HasPrefix(canon, "tags/") {
-			canon = "refs/" + canon
-		} else {
-			canon = "refs/heads/" + canon
+	if strings.HasPrefix(dst, "refs/") {
+		if !session.IsValidCanonicalGitRef(dst) {
+			return "", false, fmt.Errorf("CrossVerify push gate: invalid delete destination ref %q; failing closed.", raw)
 		}
+		return dst, false, nil
 	}
-	if !session.IsValidCanonicalGitRef(canon) {
-		return "", fmt.Errorf("CrossVerify push gate: invalid delete destination ref %q; failing closed.", raw)
+	if !session.IsValidCanonicalGitRef("refs/heads/" + dst) {
+		return "", false, fmt.Errorf("CrossVerify push gate: invalid delete destination ref %q; failing closed.", raw)
 	}
-	return canon, nil
+	return dst, true, nil
 }
 
 func populatePreToolPushAncestry(res *ResolvedGitTarget) {
@@ -173,18 +171,28 @@ func resolvePushTargets(res *ResolvedGitTarget, spec pushTargetSpec, cfgOpts con
 		}
 	}
 	addDeleted := func(rawDst string) bool {
-		canon, err := normalizeDeletePushDest(rawDst)
+		canon, unqualified, err := normalizeDeletePushDest(rawDst)
 		if err != nil {
 			res.ResolutionErr = err.Error()
 			return false
 		}
-		if !seenDeleted[canon] {
-			seenDeleted[canon] = true
-			res.DeletedRefSpecs = append(res.DeletedRefSpecs, TargetRefSpec{
-				RemoteRef: canon,
-				IsDelete:  true,
-				ForceFlag: spec.hasForce,
-			})
+		dedupKey := canon
+		if unqualified {
+			dedupKey = "unqualified:" + canon
+		}
+		if !seenDeleted[dedupKey] {
+			seenDeleted[dedupKey] = true
+			sp := TargetRefSpec{
+				IsDelete:              true,
+				ForceFlag:             spec.hasForce,
+				UnqualifiedDeleteDest: unqualified,
+			}
+			if unqualified {
+				sp.RawDeleteDest = canon
+			} else {
+				sp.RemoteRef = canon
+			}
+			res.DeletedRefSpecs = append(res.DeletedRefSpecs, sp)
 		}
 		return true
 	}

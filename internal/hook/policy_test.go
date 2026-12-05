@@ -326,9 +326,13 @@ git_policy:
 	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushFeat), &out, &errOut, opts); code != 0 {
 		t.Fatalf("protected mode RunGitPrePush feature branch expected exit 0, got %d (%q)", code, errOut.String())
 	}
-	// Non-protected delete is allowed by default in protected mode.
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin --delete feat/work`); dec != "allow" {
-		t.Fatalf("protected mode non-protected delete expected allow, got %s", raw)
+	// Canonical non-protected delete is allowed by default in protected mode,
+	// while unqualified delete destinations fail closed because branch-vs-tag resolution depends on remote refs.
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin --delete refs/heads/feat/work`); dec != "allow" {
+		t.Fatalf("protected mode canonical non-protected delete expected allow, got %s", raw)
+	}
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin --delete feat/work`); dec != "deny" || !strings.Contains(strings.ToLower(reason), "non-canonical delete destination") {
+		t.Fatalf("protected mode unqualified delete MUST deny, got %s", raw)
 	}
 	// Unstage feat_wip.go so checkout works cleanly.
 	runGitTestCmd(t, repo, nil, "reset", "--hard", "HEAD")
@@ -410,10 +414,10 @@ git_policy:
 	saveV2PassSessionForRepo(t, store, "aud_feat_pass", repo, time.Now().UTC())
 
 	for _, delCmd := range []string{
-		`git push origin --delete main`,
+		`git push origin --delete refs/heads/main`,
 		`git push origin :refs/heads/main`,
-		`git push origin --delete release/v1.0`,
-		`git push origin feat/work :main`,
+		`git push origin --delete refs/heads/release/v1.0`,
+		`git push origin feat/work :refs/heads/main`,
 		`git push origin feat/work :refs/heads/release/v1.0`,
 	} {
 		dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, delCmd)
@@ -422,6 +426,16 @@ git_policy:
 		}
 		if !strings.Contains(strings.ToLower(reason), "deleting protected ref") {
 			t.Fatalf("protected mode %q expected protected-ref deletion reason, got %q", delCmd, reason)
+		}
+	}
+	for _, unqualDelCmd := range []string{
+		`git push origin --delete main`,
+		`git push origin --delete release/v1.0`,
+		`git push origin feat/work :main`,
+	} {
+		dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, unqualDelCmd)
+		if dec != "deny" || !strings.Contains(strings.ToLower(reason), "non-canonical delete destination") {
+			t.Fatalf("protected mode unqualified delete %q MUST fail closed, got %s", unqualDelCmd, raw)
 		}
 	}
 
@@ -529,11 +543,11 @@ git_policy:
 	prePushDelMain := fmt.Sprintf("(delete) %s refs/heads/main %s\n", zeroSHA, mainSHA)
 	prePushUpdateMain := fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", mainSHA, mainSHA)
 
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete main", featOnlyTok)); dec != "deny" {
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/main", featOnlyTok)); dec != "deny" {
 		t.Fatalf("feat-scoped override MUST NOT authorize deleting main, got %s", raw)
 	}
 	// Ordinary push update override for refs/heads/main MUST be DENIED for deletion (PreToolUse + native pre-push).
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete main", mainUpdateTok)); dec != "deny" {
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/main", mainUpdateTok)); dec != "deny" {
 		t.Fatalf("ordinary push update override for main MUST NOT authorize deleting main in PreToolUse, got %s", raw)
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainUpdateTok)
@@ -544,7 +558,7 @@ git_policy:
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 
 	// Delete-scoped override with mismatched ExpectedRemoteOID MUST be DENIED (PreToolUse + native pre-push).
-	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete main", mainDelWrongOIDTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "moved") {
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/main", mainDelWrongOIDTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "moved") {
 		t.Fatalf("delete override with wrong ExpectedRemoteOID MUST deny with stale/moved reason in PreToolUse, got %s", raw)
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainDelWrongOIDTok)
@@ -555,7 +569,7 @@ git_policy:
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 
 	// Delete-scoped override with matching ExpectedRemoteOID ALLOWS deleting main (PreToolUse + native pre-push)...
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete main", mainDelTok)); dec != "allow" {
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/main", mainDelTok)); dec != "allow" {
 		t.Fatalf("delete-scoped override with matching OID expected allow in PreToolUse, got %s", raw)
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", mainDelTok)
@@ -933,9 +947,9 @@ git_policy:
 		PolicyConfigPath: strictCfg,
 	}
 
-	// Non-protected delete MUST be denied in strict mode (PreToolUse + native pre-push), even with a PASS on feat/strict-del.
+	// Non-protected canonical deletes MUST be denied in strict mode (PreToolUse + native pre-push), even with a PASS on feat/strict-del.
 	for _, delCmd := range []string{
-		`git push origin --delete feat/strict-del`,
+		`git push origin --delete refs/heads/feat/strict-del`,
 		`git push origin :refs/heads/feat/strict-del`,
 	} {
 		dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, delCmd)
@@ -945,6 +959,9 @@ git_policy:
 		if !strings.Contains(strings.ToLower(reason), "gate_non_protected_deletes") {
 			t.Fatalf("strict mode %q expected gate_non_protected_deletes message, got %q", delCmd, reason)
 		}
+	}
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin --delete feat/strict-del`); dec != "deny" || !strings.Contains(strings.ToLower(reason), "non-canonical delete destination") {
+		t.Fatalf("strict mode unqualified delete MUST fail closed, got %s", raw)
 	}
 	var out, errOut bytes.Buffer
 	prePushDelFeat := fmt.Sprintf("(delete) %s refs/heads/feat/strict-del %s\n", zeroSHA, featSHA)
@@ -999,11 +1016,14 @@ git_policy:
 		t.Fatalf("CreateHumanOverride good strict del: %v", err)
 	}
 
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete feat/strict-del", wrongTok)); dec != "deny" {
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/feat/strict-del", wrongTok)); dec != "deny" {
 		t.Fatalf("strict mode wrong-OID delete override MUST deny, got %s", raw)
 	}
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete feat/strict-del", goodTok)); dec != "allow" {
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/feat/strict-del", goodTok)); dec != "allow" {
 		t.Fatalf("strict mode matching delete override expected allow in PreToolUse, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete feat/strict-del", goodTok)); dec != "deny" {
+		t.Fatalf("strict mode unqualified delete MUST still deny even with delete override, got %s", raw)
 	}
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", goodTok)
 	errOut.Reset()
@@ -1175,5 +1195,164 @@ git_policy:
 	}
 	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/free`); dec != "allow" {
 		t.Fatalf("push on non-protected feat/free expected allow, got %s", raw)
+	}
+}
+
+func TestPolicyDeleteCanonicalAndVerifiedRemoteOID(t *testing.T) {
+	clearPolicyEnv(t)
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	repo := initTestRepo(t)
+	bareRemote := t.TempDir()
+	runGitTestCmd(t, bareRemote, nil, "init", "--bare")
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareRemote)
+	runGitTestCmd(t, repo, nil, "push", "-u", "origin", "main")
+	mainSHA := runGitTestCmd(t, repo, nil, "rev-parse", "main")
+	zeroSHA := strings.Repeat("0", len(mainSHA))
+
+	// Create a remote-only protected branch (release/untracked) and a remote-only protected tag (v2.0)
+	// directly in bareRemote so neither exists in local refs/remotes/origin/* or local refs/tags/*.
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/heads/release/untracked", mainSHA)
+	runGitTestCmd(t, bareRemote, nil, "update-ref", "refs/tags/v2.0", mainSHA)
+
+	// Confirm neither ref exists locally.
+	if gitResolveRefOID(repo, sandbox.GitRunOptions{}, "refs/remotes/origin/release/untracked") != "" {
+		t.Fatalf("expected refs/remotes/origin/release/untracked to be absent locally")
+	}
+	if gitResolveRefOID(repo, sandbox.GitRunOptions{}, "refs/tags/v2.0") != "" {
+		t.Fatalf("expected refs/tags/v2.0 to be absent locally")
+	}
+
+	sessDir := t.TempDir()
+	authPath := filepath.Join(t.TempDir(), "override_auth.json")
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := session.InitHumanOverrideAuth(authPath, "del-verify-passphrase", now); err != nil {
+		t.Fatalf("InitHumanOverrideAuth: %v", err)
+	}
+	fp, err := session.LoadOverrideAuthFingerprint(authPath)
+	if err != nil {
+		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
+	}
+	normRepo, _ := config.NormalizeWorkspacePath(repo)
+	normGD, _ := config.NormalizeWorkspacePath(filepath.Join(repo, ".git"))
+
+	untrackedBranchDelTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
+		Action:              "push",
+		WorkspacePath:       normRepo,
+		GitDir:              normGD,
+		Reason:              "delete untracked protected release branch",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+			{RemoteRef: "refs/heads/release/untracked", IsDelete: true, ExpectedRemoteOID: mainSHA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride untracked branch delete: %v", err)
+	}
+	remoteTagDelTok, err := store.CreateHumanOverride(&persistence.HumanOverride{
+		Action:              "push",
+		WorkspacePath:       normRepo,
+		GitDir:              normGD,
+		Reason:              "delete remote-only protected tag",
+		AuthFingerprint:     fp,
+		CreatedByTTY:        true,
+		HumanSecretVerified: true,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+		AuthorizedRefs: []persistence.AuthorizedRefSnapshot{
+			{RemoteRef: "refs/tags/v2.0", IsDelete: true, ExpectedRemoteOID: mainSHA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateHumanOverride remote tag delete: %v", err)
+	}
+
+	protCfg := writeTestOperatorConfig(t, t.TempDir(), `
+git_policy:
+  mode: protected
+  protected_branches:
+    - main
+    - release/*
+  protected_ref_patterns:
+    - refs/tags/v*
+`)
+	opts := HookOptions{
+		SessionsDir:      sessDir,
+		OverrideAuthPath: authPath,
+		PolicyConfigPath: protCfg,
+	}
+
+	// F-008: Short name "v2.0" identifies ONLY a protected tag on the remote (no branch named v2.0).
+	// Protected-mode PreToolUse MUST NOT guess refs/heads/v2.0 and allow; it MUST fail closed requiring refs/...!
+	for _, cmd := range []string{
+		`git push origin --delete v2.0`,
+		`git push origin :v2.0`,
+		`git push origin --delete tags/v2.0`,
+	} {
+		dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, cmd)
+		if dec != "deny" || !strings.Contains(strings.ToLower(reason), "non-canonical delete destination") {
+			t.Fatalf("F-008: protected mode %q MUST fail closed as non-canonical delete destination, got %s", cmd, raw)
+		}
+	}
+
+	// F-002: Protected remote branch absent from local tracking refs MUST DENY in PreToolUse even with a valid delete override
+	// because PreToolUse cannot verify ExpectedRemoteOID locally.
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/release/untracked", untrackedBranchDelTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "unresolved") {
+		t.Fatalf("F-002: PreToolUse delete override with missing local remote-tracking ref MUST deny as unresolved, got %s", raw)
+	}
+	// Same for remote-only protected tag absent locally:
+	if dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/tags/v2.0", remoteTagDelTok)); dec != "deny" || !strings.Contains(strings.ToLower(reason), "unresolved") {
+		t.Fatalf("F-002: PreToolUse delete override for remote-only tag MUST deny as unresolved, got %s", raw)
+	}
+
+	// Native pre-push receives the verified live remote OID from Git:
+	// - Without override: DENIED.
+	// - With matching delete override: ALLOWED.
+	// - When remote tip moved: DENIED ("moved").
+	var out, errOut bytes.Buffer
+	prePushUntracked := fmt.Sprintf("(delete) %s refs/heads/release/untracked %s\n", zeroSHA, mainSHA)
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushUntracked), &out, &errOut, opts); code != 1 {
+		t.Fatalf("native pre-push untracked protected delete without override MUST exit 1, got %d", code)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", untrackedBranchDelTok)
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushUntracked), &out, &errOut, opts); code != 0 {
+		t.Fatalf("native pre-push untracked protected delete with matching OID override expected exit 0, got %d (%q)", code, errOut.String())
+	}
+	movedSHA := strings.Repeat("a", len(mainSHA))
+	prePushUntrackedMoved := fmt.Sprintf("(delete) %s refs/heads/release/untracked %s\n", zeroSHA, movedSHA)
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushUntrackedMoved), &out, &errOut, opts); code != 1 || !strings.Contains(strings.ToLower(errOut.String()), "moved") {
+		t.Fatalf("native pre-push untracked protected delete with moved OID MUST exit 1 with moved reason, got %d (%q)", code, errOut.String())
+	}
+
+	// Native pre-push protected tag deletion with matching override:
+	prePushTag := fmt.Sprintf("(delete) %s refs/tags/v2.0 %s\n", zeroSHA, mainSHA)
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushTag), &out, &errOut, opts); code != 1 {
+		t.Fatalf("native pre-push protected tag delete without override MUST exit 1, got %d", code)
+	}
+	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", remoteTagDelTok)
+	errOut.Reset()
+	if code := RunGitPrePushWithOptions(repo, strings.NewReader(prePushTag), &out, &errOut, opts); code != 0 {
+		t.Fatalf("native pre-push protected tag delete with matching override expected exit 0, got %d (%q)", code, errOut.String())
+	}
+
+	// Once local remote-tracking ref is fetched and matches ExpectedRemoteOID, PreToolUse allows the canonical deletion override.
+	runGitTestCmd(t, repo, nil, "fetch", "origin", "refs/heads/release/untracked:refs/remotes/origin/release/untracked")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, fmt.Sprintf("CROSSVERIFY_OVERRIDE_TOKEN=%s git push origin --delete refs/heads/release/untracked", untrackedBranchDelTok)); dec != "allow" {
+		t.Fatalf("F-002: PreToolUse delete override after fetching matching tracking ref expected allow, got %s", raw)
 	}
 }

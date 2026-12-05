@@ -275,8 +275,15 @@ func RunPreToolWithOptions(stdin io.Reader, stdout, stderr io.Writer, opts HookO
 		}
 
 		if action == DeliveryPush {
-			if resolved.HasMirrorOrPrune && (policy.Mode == config.GitPolicyModeProtected || policy.Mode == config.GitPolicyModeStrict) {
-				return reply(false, "CrossVerify push gate: --mirror / --prune pushes can delete remote refs that cannot be statically enumerated before push; failing closed. Specify explicit refspecs instead, or run the mirror/prune push outside agent automation.")
+			if policy.Mode == config.GitPolicyModeProtected || policy.Mode == config.GitPolicyModeStrict {
+				if resolved.HasMirrorOrPrune {
+					return reply(false, "CrossVerify push gate: --mirror / --prune pushes can delete remote refs that cannot be statically enumerated before push; failing closed. Specify explicit refspecs instead, or run the mirror/prune push outside agent automation.")
+				}
+				for _, d := range resolved.DeletedRefSpecs {
+					if d.UnqualifiedDeleteDest {
+						return reply(false, fmt.Sprintf("CrossVerify push gate: non-canonical delete destination %q depends on remote refs (branch vs tag) and cannot be verified statically; specify a canonical refs/... destination (for example refs/heads/%s or refs/tags/%s).", d.RawDeleteDest, d.RawDeleteDest, d.RawDeleteDest))
+					}
+				}
 			}
 			if gatedDeleted := gatedDeletedPushRefs(policy, &resolved); len(gatedDeleted) > 0 {
 				delDec := auth.authorizeDeletedPushRefs(resolved, gatedDeleted, deleteProtected, tgt.overrideToken, now)
