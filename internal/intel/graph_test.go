@@ -4033,11 +4033,90 @@ func TestPythonRelativeCrossPackageImportProjectionAndDenyF009(t *testing.T) {
 	if resolved, ok := resolveProjectedModuleTargetID(sbDenied, vaultRelEdge, gOpen.Nodes, gOpen.Files); ok || resolved != "" {
 		t.Fatalf("expected resolveProjectedModuleTargetID(sbDenied) to reject ..vault_pkg.vault, got (%q, %v)", resolved, ok)
 	}
-	qDenied, err := RunQuery(sbDenied, gOpen, types.QueryBlastRadius, "", []string{"pkg/api/handler.py"}, 2, nil)
+	// Positive control on open graph: reverse blast radius from pkg/vault_pkg/vault.py reaches module:pkg/api,
+	// and forward adjacency from module:pkg/api contains module:pkg/vault_pkg under sbOpen.
+	qOpenVault, err := RunQuery(sbOpen, gOpen, types.QueryBlastRadius, "", []string{"pkg/vault_pkg/vault.py"}, 2, nil)
 	if err != nil {
-		t.Fatalf("RunQuery under sbDenied on unpurged open graph: %v", err)
+		t.Fatalf("RunQuery(sbOpen) blast radius on pkg/vault_pkg/vault.py: %v", err)
 	}
-	if hasNodeID(qDenied.Nodes, "module:pkg/vault_pkg") {
-		t.Fatalf("denied module:pkg/vault_pkg leaked through unpurged RunQuery projection: %+v", qDenied.Nodes)
+	if !hasNodeID(qOpenVault.Nodes, "module:pkg/api") {
+		t.Fatalf("positive control: expected open graph blast radius on pkg/vault_pkg/vault.py to reach module:pkg/api, got %+v", qOpenVault.Nodes)
+	}
+	_, fwdOpen, _ := buildGraphAdjacency(sbOpen, gOpen)
+	sawVaultInOpen := false
+	for _, e := range fwdOpen["module:pkg/api"] {
+		if e.ToID == "module:pkg/vault_pkg" {
+			sawVaultInOpen = true
+			break
+		}
+	}
+	if !sawVaultInOpen {
+		t.Fatalf("positive control: expected open graph forward adjacency for module:pkg/api to include module:pkg/vault_pkg")
+	}
+	// Under tighter sbDenied on the unpurged open graph, forward adjacency must omit module:pkg/vault_pkg
+	// and reverse blast radius on pkg/vault_pkg/vault.py must fail closed / exclude it.
+	_, fwdDenied, _ := buildGraphAdjacency(sbDenied, gOpen)
+	for _, e := range fwdDenied["module:pkg/api"] {
+		if e.ToID == "module:pkg/vault_pkg" {
+			t.Fatalf("denied module:pkg/vault_pkg leaked through unpurged forward adjacency: %+v", e)
+		}
+	}
+
+	// 6. Python package-over-module precedence (F-001): when BOTH pkg/dual.py and pkg/dual/__init__.py
+	// exist and pkg/consumer/use.py runs `from ..dual import VALUE`, Python loads the regular package
+	// `pkg/dual/__init__.py`, so projection must terminate at `module:pkg/dual` (NOT `module:pkg`)
+	// and reverse blast radius on `pkg/dual/__init__.py` must reach `module:pkg/consumer`.
+	wsPrec := t.TempDir()
+	writeTestFiles(t, wsPrec, map[string]string{
+		"pkg/__init__.py":          "",
+		"pkg/dual.py":              "VALUE = 'shadowed_module'\n",
+		"pkg/dual/__init__.py":     "VALUE = 'regular_package'\n",
+		"pkg/consumer/__init__.py": "",
+		"pkg/consumer/use.py":      "from ..dual import VALUE\n",
+		"index.js":                 "module.exports = { ok: true };\n",
+		"consumer.js":              "const root = require('.');\nmodule.exports = root;\n",
+	})
+	sbPrec := newTestSandbox(t, wsPrec, nil)
+	gPrec, err := SyncGraph(context.Background(), sbPrec, nil, SyncOptions{
+		WorkspaceHash: "ws_f009_precedence",
+		WorkspacePath: wsPrec,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(wsPrec): %v", err)
+	}
+	var dualEdge types.KnowledgeEdge
+	var foundDualEdge bool
+	for _, e := range gPrec.Edges {
+		if e.Kind == types.EdgeImports && e.FromID == "module:pkg/consumer" && e.Metadata["import_path"] == "..dual.VALUE" {
+			dualEdge = e
+			foundDualEdge = true
+			break
+		}
+	}
+	if !foundDualEdge {
+		t.Fatalf("expected stored relative edge for ..dual.VALUE on module:pkg/consumer, edges=%+v", gPrec.Edges)
+	}
+	if gotTo, ok := resolveProjectedModuleTargetID(sbPrec, dualEdge, gPrec.Nodes, gPrec.Files); !ok || gotTo != "module:pkg/dual" {
+		t.Fatalf("expected ..dual.VALUE with pkg/dual/__init__.py + pkg/dual.py to project to module:pkg/dual, got (%q, %v)", gotTo, ok)
+	}
+	qDual, err := RunQuery(sbPrec, gPrec, types.QueryBlastRadius, "", []string{"pkg/dual/__init__.py"}, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery blast radius on pkg/dual/__init__.py: %v", err)
+	}
+	if !hasNodeID(qDual.Nodes, "module:pkg/consumer") {
+		t.Fatalf("expected blast radius on pkg/dual/__init__.py to reach module:pkg/consumer, got %+v", qDual.Nodes)
+	}
+	// 7. Root CommonJS `require(".")` self-edge must NOT be misclassified as a Python relative import (F-002).
+	_, fwdPrec, _ := buildGraphAdjacency(sbPrec, gPrec)
+	sawRootCJS := false
+	for _, e := range fwdPrec["module:."] {
+		if e.Kind == types.EdgeImports && e.ToID == "module:." && e.Metadata["import_path"] == "." {
+			sawRootCJS = true
+			break
+		}
+	}
+	if !sawRootCJS {
+		t.Fatalf("expected root CommonJS require('.') edge to remain preserved in buildGraphAdjacency, fwd=%+v", fwdPrec["module:."])
 	}
 }

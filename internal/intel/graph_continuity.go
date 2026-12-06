@@ -136,6 +136,20 @@ func isPythonRelativeImportEdge(e types.KnowledgeEdge) bool {
 	if strings.HasPrefix(imp, "./") || strings.HasPrefix(imp, "../") {
 		return false
 	}
+	// Distinguish Python relative imports from bare-dot CommonJS `require(".")` / `require("..")`
+	// using the edge's source-file provenance whenever available.
+	if len(e.SourcePaths) > 0 {
+		hasPythonSource := false
+		for _, sp := range e.SourcePaths {
+			if isPythonFilePath(sp) {
+				hasPythonSource = true
+				break
+			}
+		}
+		if !hasPythonSource {
+			return false
+		}
+	}
 	return true
 }
 
@@ -160,18 +174,24 @@ func resolvePythonRelativeModuleTargetID(
 	impSpec := strings.TrimSpace(e.Metadata["import_path"])
 	baseSpec := strings.TrimSpace(e.Metadata["base_import_path"])
 
-	resolveExactPath := func(relTarget string) (string, bool) {
+	// Unified Python import precedence:
+	// 1. Regular package initializer (`<target>/__init__.py[i]`) -> `module:<target>`
+	// 2. Module file (`<target>.py[i]`) -> parent `module:<parentDir>`
+	// 3. Indexed namespace directory (`module:<target>`), allowed for exact targets only.
+	resolveTargetPath := func(relTarget string, allowNamespaceDir bool) (string, bool) {
 		if relTarget == "" || relTarget == "." {
 			return "", false
 		}
 		if sb != nil && isSensitivePythonRelativeTarget(sb, relTarget) {
 			return "", false
 		}
-		// 1. Exact package directory match (`module:pkg/shared`)
-		if _, ok := safeNodes["module:"+relTarget]; ok {
-			return "module:" + relTarget, true
+		for _, initFile := range []string{"/__init__.py", "/__init__.pyi"} {
+			if _, ok := filesMap[relTarget+initFile]; ok {
+				if _, hasPkg := safeNodes["module:"+relTarget]; hasPkg {
+					return "module:" + relTarget, true
+				}
+			}
 		}
-		// 2. Exact module file match (`pkg/shared/helper.py`/`.pyi` -> parent `module:pkg/shared`)
 		for _, ext := range []string{".py", ".pyi"} {
 			if _, ok := filesMap[relTarget+ext]; ok {
 				parentDir := path.Dir(relTarget)
@@ -183,37 +203,24 @@ func resolvePythonRelativeModuleTargetID(
 				}
 			}
 		}
+		if allowNamespaceDir {
+			if _, ok := safeNodes["module:"+relTarget]; ok {
+				return "module:" + relTarget, true
+			}
+		}
 		return "", false
 	}
 
 	if targetPath, ok := resolvePythonRelativeImport(fromDir, impSpec); ok {
-		if modID, okMod := resolveExactPath(targetPath); okMod {
+		if modID, okMod := resolveTargetPath(targetPath, true); okMod {
 			return modID, true
 		}
 	}
 
 	if baseSpec != "" && baseSpec != impSpec {
 		if basePath, ok := resolvePythonRelativeImport(fromDir, baseSpec); ok {
-			if sb != nil && isSensitivePythonRelativeTarget(sb, basePath) {
-				return "", false
-			}
-			for _, ext := range []string{".py", ".pyi"} {
-				if _, ok := filesMap[basePath+ext]; ok {
-					parentDir := path.Dir(basePath)
-					if parentDir == "" || parentDir == "/" {
-						parentDir = "."
-					}
-					if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
-						return "module:" + parentDir, true
-					}
-				}
-			}
-			for _, initFile := range []string{"/__init__.py", "/__init__.pyi"} {
-				if _, ok := filesMap[basePath+initFile]; ok {
-					if _, hasPkg := safeNodes["module:"+basePath]; hasPkg {
-						return "module:" + basePath, true
-					}
-				}
+			if modID, okMod := resolveTargetPath(basePath, false); okMod {
+				return modID, true
 			}
 		}
 	}
