@@ -237,7 +237,7 @@ func (tc *tasksCoordinator) tasksWithMode(ctx context.Context, req transport.Tas
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if action == "" {
-		return nil, errors.New("action is required (create|list|get|update|verify|plan|execute|pause|resume|rollback)")
+		return nil, errors.New("action is required (create|list|get|update|verify|plan|execute|pause|resume|cancel|rollback)")
 	}
 	detailMode, err := normalizeDetailMode(req.Detail, "full")
 	if err != nil {
@@ -257,16 +257,20 @@ func (tc *tasksCoordinator) tasksWithMode(ctx context.Context, req transport.Tas
 		return nil, fmt.Errorf("finalize interrupted collaboration %s: %w", auditID, rerr)
 	}
 
+	var (
+		resp *transport.TasksResponse
+		rerr error
+	)
 	switch action {
 	case "create":
-		return tc.createTask(ctx, auditID, sess, req, detailMode)
+		resp, rerr = tc.createTask(ctx, auditID, sess, req, detailMode)
 
 	case "list":
 		cs, lerr := tc.loadWithLiveDrift(auditID, sess)
 		if lerr != nil {
 			return nil, lerr
 		}
-		return buildTasksResponse(auditID, cs, nil, cs.Tasks, detailMode, false, nil), nil
+		resp = buildTasksResponse(auditID, cs, nil, cs.Tasks, detailMode, false, nil)
 
 	case "get":
 		taskID := strings.TrimSpace(req.TaskID)
@@ -282,32 +286,42 @@ func (tc *tasksCoordinator) tasksWithMode(ctx context.Context, req transport.Tas
 			return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
 		}
 		cp := types.CloneImprovementTask(cs.Tasks[idx])
-		return buildTasksResponse(auditID, cs, &cp, nil, detailMode, false, nil), nil
+		resp = buildTasksResponse(auditID, cs, &cp, nil, detailMode, false, nil)
 
 	case "update":
-		return tc.updateTask(ctx, auditID, sess, req, detailMode)
+		resp, rerr = tc.updateTask(ctx, auditID, sess, req, detailMode)
 
 	case "verify":
-		return tc.verifyTask(ctx, auditID, sess, req, detailMode)
+		resp, rerr = tc.verifyTask(ctx, auditID, sess, req, detailMode)
 
 	case "plan":
-		return tc.planTask(ctx, auditID, sess, req, detailMode)
+		resp, rerr = tc.planTask(ctx, auditID, sess, req, detailMode)
 
 	case "execute":
-		return tc.executeTask(ctx, auditID, sess, req, detailMode)
+		resp, rerr = tc.executeTask(ctx, auditID, sess, req, detailMode)
 
 	case "pause":
-		return tc.pauseTask(ctx, auditID, sess, req, detailMode)
+		resp, rerr = tc.pauseTask(ctx, auditID, sess, req, detailMode)
 
 	case "resume":
-		return tc.resumeTask(ctx, auditID, sess, req, detailMode)
+		resp, rerr = tc.resumeTask(ctx, auditID, sess, req, detailMode)
+
+	case "cancel":
+		resp, rerr = tc.cancelTask(ctx, auditID, sess, req, detailMode)
 
 	case "rollback":
-		return tc.rollbackTask(ctx, auditID, sess, req, detailMode, operatorRollback)
+		resp, rerr = tc.rollbackTask(ctx, auditID, sess, req, detailMode, operatorRollback)
 
 	default:
-		return nil, fmt.Errorf("unsupported verify_tasks action %q (expected create|list|get|update|verify|plan|execute|pause|resume|rollback)", req.Action)
+		return nil, fmt.Errorf("unsupported verify_tasks action %q (expected create|list|get|update|verify|plan|execute|pause|resume|cancel|rollback)", req.Action)
 	}
+	if rerr != nil {
+		return nil, rerr
+	}
+	if resp != nil && tc.cfg != nil && resp.PermissionSummary == "" {
+		resp.PermissionSummary = config.ExplainAutonomyPolicy(tc.cfg.Autonomy)
+	}
+	return resp, nil
 }
 
 // CheckLiveWorkspaceDrift inspects all VERIFIED tasks against the live workspace snapshot and

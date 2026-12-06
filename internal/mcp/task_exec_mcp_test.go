@@ -33,6 +33,10 @@ func (f *taskExecMCPFixture) allocID() int {
 }
 
 func setupTaskExecMCPFixture(t *testing.T, operatorMode string, allowWrites bool) *taskExecMCPFixture {
+	return setupTaskExecMCPFixtureWithApproval(t, operatorMode, allowWrites, false)
+}
+
+func setupTaskExecMCPFixtureWithApproval(t *testing.T, operatorMode string, allowWrites bool, requireTaskApproval bool) *taskExecMCPFixture {
 	t.Helper()
 	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
 
@@ -46,6 +50,10 @@ func setupTaskExecMCPFixture(t *testing.T, operatorMode string, allowWrites bool
 	cfg := config.DefaultConfig()
 	cfg.Autonomy.Mode = operatorMode
 	cfg.Autonomy.AllowWrites = allowWrites
+	if requireTaskApproval {
+		v := true
+		cfg.Autonomy.RequireTaskApproval = &v
+	}
 	cfg.Models = []types.ModelConfig{
 		{Alias: "claude-opus", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "openai_chat"},
 		{Alias: "codex-gpt", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
@@ -291,7 +299,7 @@ func TestMCPVerifyTasksPlanReadOnlyAndExecuteSecurity(t *testing.T) {
 	})
 
 	t.Run("collaborative_missing_approval_and_cannot_escalate_to_autonomous", func(t *testing.T) {
-		f := setupTaskExecMCPFixture(t, config.AutonomyModeCollaborative, true)
+		f := setupTaskExecMCPFixtureWithApproval(t, config.AutonomyModeCollaborative, true, true)
 
 		// Passing autonomy_mode="autonomous" in plan must clamp to operator "collaborative" ceiling.
 		planFrame := callMCPToolSync(t, f.harness, f.allocID(), "verify_tasks", map[string]any{
@@ -335,7 +343,7 @@ func TestMCPVerifyTasksPlanReadOnlyAndExecuteSecurity(t *testing.T) {
 	})
 
 	t.Run("tighten_only_request_from_autonomous_operator_fails_closed", func(t *testing.T) {
-		f := setupTaskExecMCPFixture(t, config.AutonomyModeAutonomous, true)
+		f := setupTaskExecMCPFixtureWithApproval(t, config.AutonomyModeAutonomous, true, true)
 
 		// Tightening autonomous -> advisory rejects writes immediately.
 		advFrame := callMCPToolSync(t, f.harness, f.allocID(), "verify_tasks", map[string]any{

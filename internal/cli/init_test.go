@@ -250,15 +250,14 @@ models:
 		got := out.String()
 		for _, want := range []string{
 			"Git policy:",
-			"mode=legacy",
+			"mode=protected",
 			"protected_branches=main,master",
-			"pass_ttl=60m",
+			"pass_ttl=480m",
 			"human_approval_ttl=60m",
-			"Migration note:",
-			"git_policy.mode: protected",
-			"CROSSVERIFY_HOOK_MODE=protected",
+			"Git summary:",
 			"Autonomy:",
 			"mode=collaborative, allow_writes=false",
+			"Autonomy info:",
 		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("doctor output missing %q:\n%s", want, got)

@@ -74,6 +74,17 @@ func runPreToolJSON(t *testing.T, sessDir, cwd, cmdLine string) (decision string
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}
+	if os.Getenv("CROSSVERIFY_HOOK_MODE") == "" && os.Getenv("CROSSVERIFY_STRICT_COMMIT_GATE") == "" {
+		prev, hadPrev := os.LookupEnv("CROSSVERIFY_HOOK_MODE")
+		_ = os.Setenv("CROSSVERIFY_HOOK_MODE", config.GitPolicyModeLegacy)
+		defer func() {
+			if hadPrev {
+				_ = os.Setenv("CROSSVERIFY_HOOK_MODE", prev)
+			} else {
+				_ = os.Unsetenv("CROSSVERIFY_HOOK_MODE")
+			}
+		}()
+	}
 	var out, errOut bytes.Buffer
 	code := RunPreTool(bytes.NewReader(payload), &out, &errOut, sessDir)
 	if code != 0 {
@@ -184,6 +195,7 @@ func TestHookPushAllTagsMirrorAndConfiguredImplicitPush(t *testing.T) {
 	runGitTestCmd(t, repo, nil, "update-ref", "refs/custom/x", unrevSHA)
 
 	// Switch back to main and obtain a valid v2 PASS for main ONLY.
+	t.Setenv("CROSSVERIFY_HOOK_MODE", config.GitPolicyModeLegacy)
 	runGitTestCmd(t, repo, nil, "checkout", "main")
 	saveV2PassSessionForRepo(t, store, "aud_main_ok", repo, time.Now().UTC())
 
@@ -522,9 +534,9 @@ func TestHookAuthorizerPolicyDigestAndLegacyCompleteness(t *testing.T) {
 	})
 }
 
-// Test 5: Detached HEAD / broken branch lookup and NormalizeWorkspacePath errors fail closed in default mode.
+// Test 5: Detached HEAD / broken branch lookup and NormalizeWorkspacePath errors fail closed in legacy mode.
 func TestHookDefaultModeBranchLookupFailureFailsClosed(t *testing.T) {
-	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_HOOK_MODE", config.GitPolicyModeLegacy)
 	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
 
 	repo := initTestRepo(t)
@@ -980,7 +992,8 @@ func TestHookRejectsMatchingColonAndAttachedDeleteOptionAndTagsDelete(t *testing
 	}
 	runGitTestCmd(t, repo, nil, "config", "--unset", "remote.origin.push")
 
-	// Genuine delete-only refspecs MUST still allow.
+	// Genuine delete-only refspecs MUST still allow in legacy mode (protected mode requires canonical refs/... delete destinations).
+	t.Setenv("CROSSVERIFY_HOOK_MODE", config.GitPolicyModeLegacy)
 	for _, cmdLine := range []string{
 		`git push origin :old-branch`,
 		`git push origin +:old-branch`,

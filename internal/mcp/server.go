@@ -843,13 +843,13 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_tasks",
-			"description": "Create, track, plan, execute, pause, resume, rollback, and server-verify engineering improvement tasks derived from accepted findings and decisions with optimistic revision concurrency, DAG dependencies, and live workspace drift detection (actions: create, list, get, update, verify, plan, execute, pause, resume, rollback). Write execution requires operator global autonomy.allow_writes=true and out-of-band CLI approval/confirmation (crossverify tasks approve|confirm); MCP cannot approve tasks, escalate autonomy, or mint Git delivery authorization.",
+			"description": "Create, track, plan, execute, pause, resume, cancel, rollback, and server-verify engineering improvement tasks derived from accepted findings and decisions with optimistic revision concurrency, DAG dependencies, and live workspace drift detection (actions: create, list, get, update, verify, plan, execute, pause, resume, cancel, rollback). Write execution requires operator global autonomy.allow_writes=true; in collaborative mode ordinary scoped edits proceed via isolated staging and confined local tests while consequential operations (deletes, migrations, major architecture changes, deploy/publish configs, or scope expansion) pause for patch-bound out-of-band CLI confirmation (crossverify tasks approve|confirm; set autonomy.require_task_approval=true to also require per-task pre-approval). MCP cannot approve tasks, escalate autonomy, or mint Git delivery authorization.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":                   map[string]any{"type": "string", "enum": []string{"create", "list", "get", "update", "verify", "plan", "execute", "pause", "resume", "rollback"}, "description": "Improvement task lifecycle or execution action to execute."},
+					"action":                   map[string]any{"type": "string", "enum": []string{"create", "list", "get", "update", "verify", "plan", "execute", "pause", "resume", "cancel", "rollback"}, "description": "Improvement task lifecycle or execution action to execute."},
 					"audit_id":                 map[string]any{"type": "string", "description": "Target audit identifier."},
-					"task_id":                  map[string]any{"type": "string", "description": "Improvement task identifier (required for get, update, verify, plan, execute, pause, resume, rollback)."},
+					"task_id":                  map[string]any{"type": "string", "description": "Improvement task identifier (required for get, update, verify, plan, execute, pause, resume, cancel, rollback)."},
 					"expected_revision":        map[string]any{"type": "integer", "minimum": 1, "description": "Required positive (>= 1) expected task revision for optimistic CAS concurrency checks on update, verify, plan, and execute."},
 					"title":                    map[string]any{"type": "string", "description": "Short improvement task title (required for action='create')."},
 					"description":              map[string]any{"type": "string", "description": "Detailed task scope and acceptance notes."},

@@ -960,7 +960,7 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 
 	// Phase 6 + Phase 4 task execution additive verify_tasks enums, types, and bounds parity.
 	tasksProps := propsByTool["verify_tasks"]
-	assertEnum("verify_tasks", "action", []string{"create", "list", "get", "update", "verify", "plan", "execute", "pause", "resume", "rollback"})
+	assertEnum("verify_tasks", "action", []string{"create", "list", "get", "update", "verify", "plan", "execute", "pause", "resume", "cancel", "rollback"})
 	assertEnum("verify_tasks", "verification_mode", []string{"server_command_and_review", "independent_review_only"})
 	assertEnum("verify_tasks", "status", []string{"OPEN", "IN_PROGRESS", "IMPLEMENTED", "RE_REVIEW_PENDING", "VERIFIED", "REGRESSED", "DEFERRED"})
 	assertEnum("verify_tasks", "detail", []string{"compact", "full"})

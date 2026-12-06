@@ -202,6 +202,7 @@ const (
 	TaskExecPromoting            TaskExecutionStatus = "PROMOTING"
 	TaskExecPromoted             TaskExecutionStatus = "PROMOTED"
 	TaskExecPaused               TaskExecutionStatus = "PAUSED"
+	TaskExecCancelled            TaskExecutionStatus = "CANCELLED"
 	TaskExecRolledBack           TaskExecutionStatus = "ROLLED_BACK"
 	TaskExecRollbackConflict     TaskExecutionStatus = "ROLLBACK_CONFLICT"
 	TaskExecPromotionInterrupted TaskExecutionStatus = "PROMOTION_INTERRUPTED"
@@ -209,7 +210,7 @@ const (
 	TaskExecFailed               TaskExecutionStatus = "FAILED"
 )
 
-// AllTaskExecutionStatuses returns all 12 supported TaskExecutionStatus values in canonical order.
+// AllTaskExecutionStatuses returns all 13 supported TaskExecutionStatus values in canonical order.
 func AllTaskExecutionStatuses() []TaskExecutionStatus {
 	return []TaskExecutionStatus{
 		TaskExecPlanned,
@@ -219,6 +220,7 @@ func AllTaskExecutionStatuses() []TaskExecutionStatus {
 		TaskExecPromoting,
 		TaskExecPromoted,
 		TaskExecPaused,
+		TaskExecCancelled,
 		TaskExecRolledBack,
 		TaskExecRollbackConflict,
 		TaskExecPromotionInterrupted,
@@ -237,6 +239,7 @@ func (s TaskExecutionStatus) IsValid() bool {
 		TaskExecPromoting,
 		TaskExecPromoted,
 		TaskExecPaused,
+		TaskExecCancelled,
 		TaskExecRolledBack,
 		TaskExecRollbackConflict,
 		TaskExecPromotionInterrupted,

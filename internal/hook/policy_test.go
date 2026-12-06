@@ -90,23 +90,23 @@ func clearPolicyEnv(t *testing.T) {
 func TestPolicyResolution(t *testing.T) {
 	clearPolicyEnv(t)
 
-	t.Run("unmarked_configless_defaults_to_legacy", func(t *testing.T) {
+	t.Run("unmarked_configless_defaults_to_protected", func(t *testing.T) {
 		missingCfg := filepath.Join(t.TempDir(), "does-not-exist.yaml")
 		pol, code, msg := ResolveEffectiveHookPolicy(missingCfg)
 		if code != DenialNone || msg != "" {
 			t.Fatalf("expected clean resolution for missing config, got code=%s msg=%q", code, msg)
 		}
-		if pol.Mode != config.GitPolicyModeLegacy {
-			t.Fatalf("Mode = %q, want %q", pol.Mode, config.GitPolicyModeLegacy)
+		if pol.Mode != config.GitPolicyModeProtected {
+			t.Fatalf("Mode = %q, want %q", pol.Mode, config.GitPolicyModeProtected)
 		}
-		if pol.PassTTL != 60*time.Minute || pol.HumanApprovalTTL != 60*time.Minute {
-			t.Fatalf("TTLs = (%v, %v), want (60m, 60m)", pol.PassTTL, pol.HumanApprovalTTL)
+		if pol.PassTTL != 480*time.Minute || pol.HumanApprovalTTL != 60*time.Minute {
+			t.Fatalf("TTLs = (%v, %v), want (480m, 60m)", pol.PassTTL, pol.HumanApprovalTTL)
 		}
 		if len(pol.ProtectedBranches) != 2 || pol.ProtectedBranches[0] != "main" || pol.ProtectedBranches[1] != "master" {
 			t.Fatalf("ProtectedBranches = %v, want [main master]", pol.ProtectedBranches)
 		}
 		if pol.GateNonProtectedForcePush || pol.GateNonProtectedDeletes {
-			t.Fatalf("expected non-protected force/delete gates false in legacy default, got %+v", pol)
+			t.Fatalf("expected non-protected force/delete gates false in protected default, got %+v", pol)
 		}
 	})
 
@@ -1867,5 +1867,46 @@ git_policy:
 	runGitTestCmd(t, repo, nil, "push", "origin", "feat/mapped")
 	if got := runGitTestCmd(t, bareRemote, nil, "rev-parse", "refs/heads/feat/mapped"); got != mappedSHA {
 		t.Fatalf("F-001: expected real fast-forward push to update bareRemote to %s, got %s", mappedSHA, got)
+	}
+}
+
+func TestDefaultProtectedPolicyAllowsFeatureBranchCommitAndPush(t *testing.T) {
+	clearPolicyEnv(t)
+
+	repo := initTestRepo(t)
+	bareRemote := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", bareRemote).CombinedOutput(); err != nil {
+		t.Fatalf("init bare remote: %v\n%s", err, string(out))
+	}
+	runGitTestCmd(t, repo, nil, "remote", "add", "origin", bareRemote)
+	runGitTestCmd(t, repo, nil, "push", "origin", "main")
+
+	sessDir := t.TempDir()
+	// Use an absent config path to verify default unconfigured behavior is protected mode.
+	opts := HookOptions{
+		SessionsDir:      sessDir,
+		PolicyConfigPath: filepath.Join(t.TempDir(), "absent-config.yaml"),
+	}
+
+	// 1. Direct commit and push to main MUST deny by default without PASS audit.
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// direct main edit\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "app.go")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git commit -m "direct main"`); dec != "deny" {
+		t.Fatalf("expected direct commit on main to deny by default, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin main`); dec != "deny" {
+		t.Fatalf("expected direct push to main to deny by default, got %s", raw)
+	}
+
+	// 2. Ordinary feature-branch commit AND feature-branch push MUST allow by default!
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat/dev-work")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git commit -m "wip feature"`); dec != "allow" {
+		t.Fatalf("expected ordinary feature-branch commit to allow by default, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "commit", "-m", "wip feature")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/dev-work`); dec != "allow" {
+		t.Fatalf("expected ordinary feature-branch push to allow by default, got %s", raw)
 	}
 }

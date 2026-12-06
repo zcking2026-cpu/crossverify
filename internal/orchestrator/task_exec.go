@@ -721,19 +721,29 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		}
 	}
 
-	// 4. Out-of-Band Collaborative Task Approval (F-011).
+	// 4. Optional Out-of-Band Collaborative Task Pre-Approval (F-011).
+	// By default in collaborative mode (once operator enables allow_writes=true), ordinary
+	// scoped source edits and local tests proceed without repeated manual pre-approval prompts,
+	// while consequential operations (destructive deletes, irreversible migrations, major
+	// architecture changes, external publish/deploy, or scope expansion) still require
+	// patch-bound `crossverify tasks confirm`. Operators who want mandatory per-task
+	// pre-approval even for routine edits set `autonomy.require_task_approval: true`.
 	affDigest := session.ComputeAffectedFilesDigest(targetTask.AffectedFiles)
 	var approvalID string
 	if effectiveMode == config.AutonomyModeCollaborative {
+		requirePreApproval := tc.cfg != nil && tc.cfg.Autonomy.RequireTaskApproval != nil && *tc.cfg.Autonomy.RequireTaskApproval
 		approval, aerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
 		if aerr != nil {
-			return nil, fmt.Errorf("lookup task approval: %w", aerr)
+			if requirePreApproval {
+				return nil, fmt.Errorf("lookup task approval: %w", aerr)
+			}
+		} else if approval != nil {
+			approvalID = approval.ApprovalID
 		}
-		if approval == nil {
+		if requirePreApproval && approval == nil {
 			return nil, fmt.Errorf("collaborative task approval required before executing task %s (rev %d): run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
 				targetTask.ID, expectedTaskRev, auditID, targetTask.ID)
 		}
-		approvalID = approval.ApprovalID
 	}
 
 	// 5. Validate Edits & Compute Manifest/Patch SHA.
@@ -1063,7 +1073,8 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	}
 
 	// 9. Revalidate approvals + Pre-Promotion Durable Intent + Verified Backup Bundle + Atomic Promotion (F-013).
-	if effectiveMode == config.AutonomyModeCollaborative {
+	requirePreApproval := tc.cfg != nil && tc.cfg.Autonomy.RequireTaskApproval != nil && *tc.cfg.Autonomy.RequireTaskApproval
+	if effectiveMode == config.AutonomyModeCollaborative && (requirePreApproval || approvalID != "") {
 		reApp, rerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
 		if rerr != nil {
 			return nil, fmt.Errorf("revalidate task approval: %w", rerr)
@@ -1451,6 +1462,144 @@ func (tc *tasksCoordinator) pauseTask(
 		}
 
 		return buildExecTasksResponse(auditID, updatedCS, updatedTask, detailMode, replayed, nil, nil, pausedAttempt, false, nil), nil
+	})
+}
+
+func (tc *tasksCoordinator) cancelTask(
+	ctx context.Context,
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode string,
+) (*transport.TasksResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		return nil, errors.New("task_id is required for action=cancel")
+	}
+	if req.ExpectedRevision == 0 {
+		return nil, fmt.Errorf("%w: expected_revision (> 0) is required for optimistic CAS task cancel", collab.ErrTaskRevisionMismatch)
+	}
+
+	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
+		var wsHash string
+		if ws := session.ResolveSessionWorkspace(sess); ws != "" {
+			if pol, perr := config.ResolveWorkspacePolicyStrict(tc.cfg, ws); perr == nil && pol != nil {
+				wsHash = pol.WorkspaceHash
+			}
+		}
+		execLease := tc.effectiveExecLeaseStore()
+
+		var (
+			updatedTask      *types.ImprovementTask
+			cancelledAttempt *types.TaskExecutionAttempt
+			cancelledAttID   string
+			replayed         bool
+		)
+		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+				return rerr
+			} else if ok {
+				updatedTask = replayT
+				if replayT.ActiveExecution != nil {
+					cp := types.CloneTaskExecutionAttempt(*replayT.ActiveExecution)
+					cancelledAttempt = &cp
+				}
+				replayed = true
+				return nil
+			}
+			if st.ActiveAttempt != nil {
+				return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+			}
+			idx := findTaskIdxByID(st.Tasks, taskID)
+			if idx < 0 {
+				return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+			}
+			t := &st.Tasks[idx]
+			if t.Revision != req.ExpectedRevision {
+				return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
+			}
+			if t.ActiveExecution == nil {
+				return fmt.Errorf("task %s has no active execution attempt to cancel", t.ID)
+			}
+			ae := t.ActiveExecution
+			if reqAtt := strings.TrimSpace(req.AttemptID); reqAtt != "" && ae.AttemptID != reqAtt {
+				return fmt.Errorf("task %s active execution attempt_id %q does not match requested %q", t.ID, ae.AttemptID, reqAtt)
+			}
+			if ae.Status == types.TaskExecPromoting || ae.Status == types.TaskExecPromotionInterrupted ||
+				(ae.PromotionIntent != nil && ae.PromotionIntent.Status == types.PromotionIntentPromoting) {
+				return fmt.Errorf("cannot cancel task %s while promotion is in progress or interrupted (status=%s); use action=rollback instead", t.ID, ae.Status)
+			}
+			switch ae.Status {
+			case types.TaskExecPlanned, types.TaskExecStaged, types.TaskExecTested, types.TaskExecAwaitingConfirmation, types.TaskExecPaused:
+			default:
+				return fmt.Errorf("task %s active execution status %s cannot be cancelled", t.ID, ae.Status)
+			}
+
+			if wsHash != "" && execLease != nil {
+				if lease, lerr := execLease.LoadLeaseArtifactFree(wsHash); lerr == nil && lease != nil && lease.AttemptID == ae.AttemptID {
+					if lease.Status == types.WorkspaceLeaseQuarantined ||
+						(lease.PromotionIntent != nil && lease.PromotionIntent.Status == types.PromotionIntentPromoting) {
+						return fmt.Errorf("cannot cancel task %s while workspace execution lease is %s or PROMOTING", t.ID, lease.Status)
+					}
+					if lease.Status == types.WorkspaceLeaseActive {
+						return fmt.Errorf("%w: cannot cancel task %s while active execution holds workspace lease (%s)", session.ErrWorkspaceLeaseBusy, t.ID, ae.AttemptID)
+					}
+				}
+			}
+
+			now := time.Now().UTC()
+			t.Revision++
+			t.UpdatedAt = now
+			ae.Status = types.TaskExecCancelled
+			ae.TaskRevision = int(t.Revision)
+			ae.UpdatedAt = now
+			ae.CompletedAt = &now
+			if reason := strings.TrimSpace(req.Reason); reason != "" {
+				ae.LastError = redactSecretString(reason)
+			} else {
+				ae.LastError = "cancelled by user"
+			}
+			t.ExecutionHistory = append(t.ExecutionHistory, types.CloneTaskExecutionAttempt(*ae))
+			cancelledAttID = ae.AttemptID
+
+			if opKey != "" {
+				if st.AppliedOpIDs == nil {
+					st.AppliedOpIDs = map[string]types.OpReceipt{}
+				}
+				st.AppliedOpIDs[opKey] = types.OpReceipt{
+					Key:                opKey,
+					RequestFingerprint: idempFP,
+					ResourceID:         t.ID,
+					Status:             "applied",
+					RecordedAt:         now,
+				}
+			}
+
+			cpTask := types.CloneImprovementTask(*t)
+			updatedTask = &cpTask
+			cpAttempt := types.CloneTaskExecutionAttempt(*ae)
+			cancelledAttempt = &cpAttempt
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		// Best-effort cleanup of any leftover isolated staging directory (never touches live workspace).
+		if !replayed && cancelledAttID != "" {
+			if sessionsDir := tc.effectiveSessionsDir(); sessionsDir != "" {
+				stagingRoot := filepath.Join(sessionsDir, "staging", cancelledAttID)
+				ws := session.ResolveSessionWorkspace(sess)
+				if ws == "" || (!pathutil.IsWithinCanonicalRoot(ws, stagingRoot) && !pathutil.IsWithinCanonicalRoot(stagingRoot, ws)) {
+					_ = os.RemoveAll(stagingRoot)
+				}
+			}
+		}
+
+		return buildExecTasksResponse(auditID, updatedCS, updatedTask, detailMode, replayed, nil, nil, cancelledAttempt, false, nil), nil
 	})
 }
 

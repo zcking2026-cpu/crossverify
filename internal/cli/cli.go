@@ -294,11 +294,11 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	gpModeEffective := gpModeRaw
 	gpModeSuffix := ""
 	if gpModeEffective == "" {
-		gpModeEffective = config.GitPolicyModeLegacy
+		gpModeEffective = config.GitPolicyModeProtected
 		if cfgMissing {
-			gpModeSuffix = " (unset — no config.yaml)"
+			gpModeSuffix = " (default — no config.yaml)"
 		} else {
-			gpModeSuffix = " (unset — preserving legacy backward compatibility)"
+			gpModeSuffix = " (default — protected)"
 		}
 	}
 	gpBranches := cfg.GitPolicy.ProtectedBranches
@@ -322,9 +322,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		gpLine += fmt.Sprintf(" [env CROSSVERIFY_HOOK_MODE=%s]", envHookMode)
 	}
 	writeRedactedf(stdout, "  Git policy:    %s\n", gpLine)
-	if !cfgMissing && gpModeRaw == "" {
-		writeRedacted(stdout, "  Migration note: existing config.yaml omits git_policy.mode; preserving legacy mode for backward compatibility. Opt into protected mode via `git_policy.mode: protected` in config.yaml or `CROSSVERIFY_HOOK_MODE=protected`.\n")
-	}
+	writeRedactedf(stdout, "  Git summary:   %s\n", config.ExplainGitPolicy(cfg.GitPolicy))
 	if opPath, opErr := config.OperatorConfigPath(); opErr != nil {
 		writeRedactedf(stdout, "  Hook policy:   ERROR resolving operator config path (%v)\n", opErr)
 	} else {
@@ -363,8 +361,10 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if len(cfg.Autonomy.ExecSandboxWrapper) > 0 {
 		wrapperStatus = "configured"
 	}
-	writeRedactedf(stdout, "  Autonomy:      mode=%s, allow_writes=%t, allow_unconfined_test_subprocesses=%t, exec_sandbox_wrapper=%s\n",
-		autonomyMode, cfg.Autonomy.AllowWrites, cfg.Autonomy.AllowUnconfinedTestSubprocesses, wrapperStatus)
+	reqPreApproval := cfg.Autonomy.RequireTaskApproval != nil && *cfg.Autonomy.RequireTaskApproval
+	writeRedactedf(stdout, "  Autonomy:      mode=%s, allow_writes=%t, require_task_approval=%t, allow_unconfined_test_subprocesses=%t, exec_sandbox_wrapper=%s\n",
+		autonomyMode, cfg.Autonomy.AllowWrites, reqPreApproval, cfg.Autonomy.AllowUnconfinedTestSubprocesses, wrapperStatus)
+	writeRedactedf(stdout, "  Autonomy info: %s\n", config.ExplainAutonomyPolicy(cfg.Autonomy))
 	for _, w := range warnings {
 		writeRedactedf(stdout, "  Config warn:   %s\n", w)
 	}

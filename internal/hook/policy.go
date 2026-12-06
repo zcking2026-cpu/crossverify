@@ -75,8 +75,10 @@ func ResolveEffectiveHookPolicy(policyConfigPath string) (EffectiveHookPolicy, D
 		}
 	}
 
-	// 4. Mode precedence: non-conflicting env > operator config.yaml > legacy.
-	mode := config.GitPolicyModeLegacy
+	// 4. Mode precedence: non-conflicting env > operator config.yaml > protected default.
+	// Protected mode allows ordinary feature-branch commits and pushes without friction while
+	// keeping protected branches (main/master) and protected ref patterns guarded.
+	mode := config.GitPolicyModeProtected
 	if cfg != nil && cfg.GitPolicy.Mode != "" {
 		mode = cfg.GitPolicy.Mode
 	}

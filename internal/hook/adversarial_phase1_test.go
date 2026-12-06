@@ -1040,6 +1040,7 @@ func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
 
 	// 10. Fuzz-discovered Start-Process extra positional arguments & dual-dialect `start` ambiguity.
 	t.Run("StartProcessAndDualDialectStart", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 		reviewedRepo := initTestRepo(t)
 		unrevRepo := initTestRepo(t)
 		_ = os.WriteFile(filepath.Join(unrevRepo, "dirty.go"), []byte("package app\n"), 0o600)

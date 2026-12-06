@@ -424,6 +424,7 @@ func TestPhase4CollaborativeApprovalBindingAndMCPForgeryBlocked(t *testing.T) {
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
 	cfg.Autonomy.AllowWrites = true
+	cfg.Autonomy.RequireTaskApproval = boolPtr(true)
 
 	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly)
 	canonWS, wsHash, err := config.WorkspaceIdentity(ws)
@@ -3261,5 +3262,145 @@ func TestPhase4RollbackPersistsExpectedModesAndDirectoryConflictReconcile(t *tes
 	}
 	if gotNested, rerr := os.ReadFile(nestedPath); rerr != nil || string(gotNested) != nestedBody {
 		t.Fatalf("reconcile=true touched directory conflict target created.go! err=%v got=%q", rerr, string(gotNested))
+	}
+}
+
+func TestP1DCollaborativePracticalAutonomyAndCancel(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
+	cfg.Autonomy.AllowWrites = true
+	// RequireTaskApproval is nil (practical default): normal scoped edits should NOT
+	// repeatedly require manual `crossverify tasks approve`, while consequential edits
+	// still pause for patch-bound `crossverify tasks confirm`.
+
+	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly)
+
+	// 1. Inspect task -> PermissionSummary explains collaborative policy clearly.
+	gotTask, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:  "get",
+		AuditID: auditID,
+		TaskID:  task.ID,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(get): %v", err)
+	}
+	if !strings.Contains(gotTask.PermissionSummary, "collaborative") || !strings.Contains(gotTask.PermissionSummary, "IMPLEMENTED") {
+		t.Fatalf("unexpected PermissionSummary: %q", gotTask.PermissionSummary)
+	}
+
+	// 2. Plan, pause, and cancel a staged execution attempt cleanly without mutating live workspace.
+	origBytes, err := os.ReadFile(filepath.Join(ws, "app.go"))
+	if err != nil {
+		t.Fatalf("read orig app.go: %v", err)
+	}
+	planned, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "plan",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{{
+			Path:    "app.go",
+			Action:  "modify",
+			Content: "package app\nfunc Run() string { return \"planned_draft\" }\n",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(plan): %v", err)
+	}
+	paused, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "pause",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: planned.Task.Revision,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(pause): %v", err)
+	}
+	if paused.ActiveExecution == nil || paused.ActiveExecution.Status != types.TaskExecPaused {
+		t.Fatalf("expected PAUSED attempt, got %+v", paused.ActiveExecution)
+	}
+	cancelled, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "cancel",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: paused.Task.Revision,
+		Reason:           "changing approach before applying edit",
+	})
+	if err != nil {
+		t.Fatalf("Tasks(cancel): %v", err)
+	}
+	if cancelled.ActiveExecution == nil || cancelled.ActiveExecution.Status != types.TaskExecCancelled {
+		t.Fatalf("expected CANCELLED attempt, got %+v", cancelled.ActiveExecution)
+	}
+	if cancelled.Task == nil || len(cancelled.Task.ExecutionHistory) == 0 || cancelled.Task.ExecutionHistory[len(cancelled.Task.ExecutionHistory)-1].Status != types.TaskExecCancelled {
+		t.Fatalf("expected CANCELLED attempt recorded in ExecutionHistory, got %+v", cancelled.Task)
+	}
+	afterCancelBytes, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+	if string(afterCancelBytes) != string(origBytes) {
+		t.Fatalf("cancel must not mutate live workspace")
+	}
+
+	// 3. Consequential operation (destructive delete) MUST still pause at AWAITING_CONFIRMATION!
+	conseqResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: cancelled.Task.Revision,
+		Edits:            []types.FileEditOp{{Path: "app.go", Action: "delete"}},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(execute destructive): %v", err)
+	}
+	if !conseqResp.ConfirmationRequired || conseqResp.ActiveExecution == nil || conseqResp.ActiveExecution.Status != types.TaskExecAwaitingConfirmation {
+		t.Fatalf("expected destructive delete to pause for confirmation, got confirm=%v exec=%+v", conseqResp.ConfirmationRequired, conseqResp.ActiveExecution)
+	}
+	// Cancel the awaiting confirmation attempt cleanly.
+	cancelledConseq, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "cancel",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: conseqResp.Task.Revision,
+		Reason:           "aborting destructive delete",
+	})
+	if err != nil {
+		t.Fatalf("Tasks(cancel awaiting_confirmation): %v", err)
+	}
+
+	// 4. Ordinary scoped source edit in default collaborative mode proceeds WITHOUT repeated manual approval,
+	// promotes atomically, and transitions strictly to IMPLEMENTED (INV-4: never VERIFIED).
+	execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: cancelledConseq.Task.Revision,
+		Edits: []types.FileEditOp{{
+			Path:    "app.go",
+			Action:  "modify",
+			Content: "package app\nfunc Run() string { return \"practical_v2\" }\n",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ordinary scoped edit in practical collaborative mode failed: %v", err)
+	}
+	if execResp.ActiveExecution == nil || execResp.ActiveExecution.Status != types.TaskExecPromoted {
+		t.Fatalf("expected TaskExecPromoted, got %+v", execResp.ActiveExecution)
+	}
+	if execResp.Task == nil || execResp.Task.Status != types.TaskImplemented {
+		t.Fatalf("INV-4: expected task status IMPLEMENTED after promotion, got %+v", execResp.Task)
+	}
+	finalBytes, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+	if !strings.Contains(string(finalBytes), "practical_v2") {
+		t.Fatalf("expected live workspace updated to practical_v2, got %q", string(finalBytes))
+	}
+
+	// 5. Already-promoted attempt cannot be cancelled (must use rollback).
+	if _, cerr := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "cancel",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: execResp.Task.Revision,
+	}); cerr == nil {
+		t.Fatalf("expected cancelling PROMOTED execution to fail")
 	}
 }

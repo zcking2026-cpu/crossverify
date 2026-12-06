@@ -1310,8 +1310,8 @@ func TestPhase3AdditiveJSONOmitEmptyAndRoundTrip(t *testing.T) {
 
 func TestPhase4TaskExecutionEnums(t *testing.T) {
 	statuses := AllTaskExecutionStatuses()
-	if len(statuses) != 12 {
-		t.Fatalf("AllTaskExecutionStatuses() len = %d, want 12", len(statuses))
+	if len(statuses) != 13 {
+		t.Fatalf("AllTaskExecutionStatuses() len = %d, want 13", len(statuses))
 	}
 	seen := make(map[TaskExecutionStatus]bool, len(statuses))
 	for _, s := range statuses {

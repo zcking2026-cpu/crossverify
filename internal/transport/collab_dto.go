@@ -136,7 +136,7 @@ type FindingsResponse struct {
 
 // TasksRequest is the wire DTO for the additive MCP tool `verify_tasks` (Phase 6, F-010).
 type TasksRequest struct {
-	Action                 string                      `json:"action"` // create | list | get | update | verify
+	Action                 string                      `json:"action"` // create | list | get | update | verify | plan | execute | pause | resume | cancel | rollback
 	AuditID                string                      `json:"audit_id"`
 	TaskID                 string                      `json:"task_id,omitempty"`
 	ExpectedRevision       uint64                      `json:"expected_revision,omitempty"`
@@ -169,6 +169,7 @@ type TasksResponse struct {
 	Tasks                []types.ImprovementTask        `json:"tasks,omitempty"`
 	Replayed             bool                           `json:"replayed,omitempty"`
 	NextAction           string                         `json:"next_action,omitempty"`
+	PermissionSummary    string                         `json:"permission_summary,omitempty"`
 	Warnings             []string                       `json:"warnings,omitempty"`
 	ExecutionPlan        *types.TaskExecutionPlan       `json:"execution_plan,omitempty"`
 	ActiveExecution      *types.TaskExecutionAttempt    `json:"active_execution,omitempty"`

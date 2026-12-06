@@ -48,6 +48,7 @@ type GitPolicyConfig struct {
 type AutonomyConfig struct {
 	Mode                            string   `yaml:"mode,omitempty" json:"mode,omitempty"`
 	AllowWrites                     bool     `yaml:"allow_writes,omitempty" json:"allow_writes,omitempty"`
+	RequireTaskApproval             *bool    `yaml:"require_task_approval,omitempty" json:"require_task_approval,omitempty"`
 	AllowUnconfinedTestSubprocesses bool     `yaml:"allow_unconfined_test_subprocesses,omitempty" json:"allow_unconfined_test_subprocesses,omitempty"`
 	ExecSandboxWrapper              []string `yaml:"exec_sandbox_wrapper,omitempty" json:"exec_sandbox_wrapper,omitempty"`
 	RequireConfirmationFor          []string `yaml:"require_confirmation_for,omitempty" json:"require_confirmation_for,omitempty"`
@@ -66,6 +67,7 @@ var allowedGitPolicyYAMLKeys = map[string]struct{}{
 var allowedAutonomyYAMLKeys = map[string]struct{}{
 	"mode":                               {},
 	"allow_writes":                       {},
+	"require_task_approval":              {},
 	"allow_unconfined_test_subprocesses": {},
 	"exec_sandbox_wrapper":               {},
 	"require_confirmation_for":           {},
@@ -332,6 +334,57 @@ func OperatorConfigPath() (string, error) {
 		return "", fmt.Errorf("operator config path is not absolute: %q", p)
 	}
 	return filepath.Clean(p), nil
+}
+
+// ExplainGitPolicy returns a concise, plain-English summary of what Git operations
+// are unrestricted vs gated under gp.
+func ExplainGitPolicy(gp GitPolicyConfig) string {
+	mode := strings.ToLower(strings.TrimSpace(gp.Mode))
+	if mode == "" {
+		mode = GitPolicyModeProtected
+	}
+	branches := gp.ProtectedBranches
+	if len(branches) == 0 {
+		branches = DefaultProtectedBranches()
+	}
+	branchList := strings.Join(branches, ", ")
+	switch mode {
+	case GitPolicyModeAdvisory:
+		return "advisory: Git commits, merges, and pushes are unrestricted; CrossVerify review is advisory only (agent self-approval remains blocked)."
+	case GitPolicyModeProtected:
+		return fmt.Sprintf("protected (default): ordinary feature-branch commits, merges, and pushes proceed without approval; commits/merges/pushes targeting protected branches (%s) require a fresh PASS audit or operator approval.", branchList)
+	case GitPolicyModeLegacy:
+		return fmt.Sprintf("legacy: feature-branch local commits are unrestricted; direct commits/merges on protected branches (%s) and all git pushes require a fresh PASS audit or operator approval.", branchList)
+	case GitPolicyModeStrict:
+		return "strict: every local commit, merge, and push across all branches requires a fresh PASS audit or operator approval."
+	default:
+		return fmt.Sprintf("%s: operator-configured Git policy (protected branches: %s).", mode, branchList)
+	}
+}
+
+// ExplainAutonomyPolicy returns a concise, plain-English summary of workspace write,
+// local test execution, and confirmation boundaries under ac.
+func ExplainAutonomyPolicy(ac AutonomyConfig) string {
+	mode := strings.ToLower(strings.TrimSpace(ac.Mode))
+	if mode == "" {
+		mode = AutonomyModeCollaborative
+	}
+	conseq := ac.RequireConfirmationFor
+	if len(conseq) == 0 {
+		conseq = DefaultAutonomyConfig().RequireConfirmationFor
+	}
+	conseqList := strings.Join(conseq, ", ")
+	if mode == AutonomyModeAdvisory {
+		return "advisory (read-only): analysis, planning, and verification are allowed; workspace file writes and task promotions are disabled."
+	}
+	if !ac.AllowWrites {
+		return fmt.Sprintf("%s (read-only until allow_writes=true): planning and inspection are allowed; enable autonomy.allow_writes: true in global config.yaml to run staged workspace edits and confined local tests (consequential guardrails: %s).", mode, conseqList)
+	}
+	preApproval := "off (ordinary scoped source edits and local tests proceed via isolated staging + SHA-256 integrity checks without repeated prompts)"
+	if mode == AutonomyModeCollaborative && ac.RequireTaskApproval != nil && *ac.RequireTaskApproval {
+		preApproval = "required (out-of-band `crossverify tasks approve` required before each task execution)"
+	}
+	return fmt.Sprintf("%s (writes enabled): task pre-approval=%s; patch-bound confirmation (`crossverify tasks confirm`) required for [%s]; promotion transitions tasks strictly to IMPLEMENTED (never VERIFIED).", mode, preApproval, conseqList)
 }
 
 // MatchesProtectedBranch reports whether branch matches any protected branch pattern.
