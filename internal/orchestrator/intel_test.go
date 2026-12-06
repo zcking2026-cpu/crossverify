@@ -5487,3 +5487,134 @@ func TestProjectSyncPreservesGitCommitStaleness(t *testing.T) {
 		t.Fatalf("expected commit node %q Stale=true & superseded_by_live_code=true on first-time dirty sync, got %+v", dirtyCommitID, cnDirty)
 	}
 }
+
+func TestProjectSyncDoesNotPinUnpinnedAuditsViaRawFindings(t *testing.T) {
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n\nfunc Run() string { return \"bug_v1\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	_, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, req.Sandbox.Root(), "app.go", 1, 3)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "Failing audit fixture",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check boundary", Status: "MISSING", Evidence: "app.go:1-3"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:3",
+					Summary:  "Defect in app.go",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+
+	// 1. Standalone unpinned failing audit (no decision/task/thread/baseline).
+	unpinned, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Unpinned audit with raw finding only",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || unpinned.Status != types.JobCompleted {
+		t.Fatalf("StartAudit(unpinned): resp=%+v err=%v", unpinned, err)
+	}
+
+	// 2. Collaborative audit with a recorded decision (should backfill both NodeDecision and NodeFinding).
+	pinned, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Pinned audit with recorded decision",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || pinned.Status != types.JobCompleted {
+		t.Fatalf("StartAudit(pinned): resp=%+v err=%v", pinned, err)
+	}
+	if _, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    pinned.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Accept finding for KG continuity",
+	}); err != nil {
+		t.Fatalf("Decide(pinned): %v", err)
+	}
+
+	// Sync KG while BOTH audits are live on disk.
+	if _, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: ws,
+	}, nil); err != nil {
+		t.Fatalf("Project(sync): %v", err)
+	}
+
+	kgRec, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || kgRec == nil || kgRec.Graph == nil {
+		t.Fatalf("Load KG: rec=%+v err=%v", kgRec, err)
+	}
+	var sawPinnedDec, sawPinnedFinding bool
+	for _, n := range kgRec.Graph.Nodes {
+		src := n.Metadata["source_audit_id"]
+		if src == unpinned.AuditID {
+			t.Fatalf("standalone unpinned audit %s must not be backfilled into KG node %+v", unpinned.AuditID, n)
+		}
+		if src == pinned.AuditID && n.Kind == types.NodeDecision {
+			sawPinnedDec = true
+		}
+		if src == pinned.AuditID && n.Kind == types.NodeFinding {
+			sawPinnedFinding = true
+		}
+	}
+	if !sawPinnedDec || !sawPinnedFinding {
+		t.Fatalf("expected pinned audit %s to backfill NodeDecision (%v) and NodeFinding (%v)", pinned.AuditID, sawPinnedDec, sawPinnedFinding)
+	}
+
+	// Age both audits past GC MaxAge and run Session GC: unpinned MUST be archived, pinned MUST remain live.
+	oldTime := time.Now().UTC().Add(-24 * time.Hour)
+	for _, aid := range []string{unpinned.AuditID, pinned.AuditID} {
+		if _, err := store.Update(aid, func(s *persistence.Session) error {
+			s.UpdatedAt = oldTime
+			return nil
+		}); err != nil {
+			t.Fatalf("age audit %s: %v", aid, err)
+		}
+	}
+	if _, err := session.RunSessionGC(sessionsDir, session.GCOptions{
+		MaxAge:  time.Hour,
+		Archive: true,
+		Now:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("RunSessionGC: %v", err)
+	}
+	if _, err := store.Load(unpinned.AuditID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected aged unpinned audit %s to be archived off live store, got err=%v", unpinned.AuditID, err)
+	}
+	if s, err := store.Load(pinned.AuditID); err != nil || s == nil {
+		t.Fatalf("expected aged KG-pinned audit %s to remain live after GC, got s=%+v err=%v", pinned.AuditID, s, err)
+	}
+}

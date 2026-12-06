@@ -742,7 +742,19 @@ func (ic *intelCoordinator) collectBackfillCollabArtifactFree(canonicalWorkspace
 	sort.Strings(auditIDs)
 	for _, aid := range auditIDs {
 		cs, cerr := ic.collab.LoadArtifactFree(aid)
-		if cerr != nil || cs == nil || (len(cs.Decisions) == 0 && len(cs.Enrichments) == 0 && len(cs.Tasks) == 0) {
+		if cerr != nil || cs == nil {
+			continue
+		}
+		// Only backfill historical collaboration entities (decisions, tasks, and their
+		// linked findings) from audits with explicit collaborative continuity. Indexing
+		// raw enrichments from standalone unpinned audits would cause Session GC's
+		// root3:knowledge_graph retention rule (gc.go) to permanently pin every failing
+		// audit and prevent archival of expired unpinned sessions.
+		hasCollaborativeContinuity := len(cs.Decisions) > 0 ||
+			len(cs.Tasks) > 0 ||
+			len(cs.Threads) > 0 ||
+			strings.TrimSpace(cs.ActiveBaselineID) != ""
+		if !hasCollaborativeContinuity {
 			continue
 		}
 		sess, serr := ic.store.LoadArtifactFree(aid)

@@ -2525,13 +2525,30 @@ func TestPhase4LeaseExclusivePastTTLWithClockAndHeartbeat(t *testing.T) {
 			t.Fatal("expected HeartbeatAt renewed by background heartbeat goroutine")
 		}
 
-		// Simulate out-of-band lease loss (e.g., another owner replaces dead lease or removes file) -> cancels cmd & aborts cleanly!
+		// Simulate out-of-band lease loss (e.g., an external process removing the lease file
+		// without holding the flock). On POSIX/macOS, a single unlocked os.Remove can race with
+		// an in-flight HeartbeatLease write-rename and be recreated once, so keep removing until
+		// the heartbeat observes ErrWorkspaceLeaseNotFound and cancels the command.
 		leasePath, _ := svc.ExecutionLeaseStore().LeasePath(wsHash)
-		if err := os.Remove(leasePath); err != nil {
+		if err := os.Remove(leasePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
 			t.Fatalf("remove lease file to simulate lease loss: %v", err)
 		}
-		execErr := <-resCh
+		var execErr error
+		waitDone := false
+		abortDeadline := time.Now().Add(5 * time.Second)
+		for !waitDone && time.Now().Before(abortDeadline) {
+			select {
+			case execErr = <-resCh:
+				waitDone = true
+			case <-time.After(10 * time.Millisecond):
+				_ = os.Remove(leasePath)
+			}
+		}
+		if !waitDone {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			t.Fatal("timed out waiting for execute to abort after lease loss")
+		}
 		if execErr == nil || !errors.Is(execErr, session.ErrWorkspaceLeaseNotFound) {
 			t.Fatalf("expected execute to abort on lease loss with ErrWorkspaceLeaseNotFound, got %v", execErr)
 		}
