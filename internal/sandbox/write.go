@@ -510,7 +510,7 @@ func StageWorkspaceForExecution(sb *Sandbox, stagingRoot string, normEdits []typ
 			} else {
 				return cleanupOnErr(lerr)
 			}
-			if err := writeFileAtomic(dst, []byte(edit.Content), perm); err != nil {
+			if err := writeFileAtomic(dst, []byte(edit.Content), perm, true); err != nil {
 				return cleanupOnErr(fmt.Errorf("stage modified file %q: %w", edit.Path, err))
 			}
 
@@ -652,7 +652,7 @@ func CreateVerifiedBackupBundle(sb *Sandbox, targetPaths []string, bundlePath st
 	if _, err := validateRealDirectory(filepath.Dir(absBundle), "backup_bundle_dir"); err != nil {
 		return nil, "", err
 	}
-	if err := writeFileAtomic(absBundle, bundleBytes, 0o600); err != nil {
+	if err := writeFileAtomic(absBundle, bundleBytes, 0o600, true); err != nil {
 		return nil, "", fmt.Errorf("write backup bundle %q: %w", bundlePath, err)
 	}
 	return preWriteHashes, bundleSHA256, nil
@@ -731,7 +731,8 @@ func ensureSafeWorkspaceParentDirs(sb *Sandbox, relSlash string) error {
 
 // ComputeExpectedPostWriteModes inspects live target paths in sb before promotion writes and
 // returns the effective permission bits (mode & 0o777) that ApplyEditsToWorkspaceAtomic will leave
-// on each non-delete regular target file (0o644 for creates, preserved perm for modifies).
+// on each non-delete regular target file (process-umask-applied 0o644 for creates on Unix or
+// 0o644 on Windows, and preserved perm for modifies).
 func ComputeExpectedPostWriteModes(sb *Sandbox, normEdits []types.FileEditOp) (map[string]uint32, error) {
 	validated, _, err := ValidateAndNormalizeFileEdits(sb, normEdits)
 	if err != nil {
@@ -739,6 +740,8 @@ func ComputeExpectedPostWriteModes(sb *Sandbox, normEdits []types.FileEditOp) (m
 	}
 
 	expectedModes := make(map[string]uint32, len(validated))
+	var createMode uint32
+	var createModeProbed bool
 	for _, edit := range validated {
 		absPath, relSlash, err := validateWorkspaceTargetPath(sb, edit.Path)
 		if err != nil {
@@ -753,7 +756,14 @@ func ComputeExpectedPostWriteModes(sb *Sandbox, normEdits []types.FileEditOp) (m
 			if !errors.Is(lerr, os.ErrNotExist) {
 				return nil, lerr
 			}
-			expectedModes[relSlash] = uint32(0o644)
+			if !createModeProbed {
+				createMode, err = probeEffectiveCreateMode(0o644)
+				if err != nil {
+					return nil, err
+				}
+				createModeProbed = true
+			}
+			expectedModes[relSlash] = createMode
 
 		case "modify", "delete":
 			if lerr != nil {
@@ -775,6 +785,32 @@ func ComputeExpectedPostWriteModes(sb *Sandbox, normEdits []types.FileEditOp) (m
 		}
 	}
 	return expectedModes, nil
+}
+
+// probeEffectiveCreateMode returns the file permission bits that creating a new file with
+// OpenFile(O_CREATE|O_EXCL, baseMode) actually produces under the current process umask on Unix
+// without mutating process-wide umask or the target workspace.
+func probeEffectiveCreateMode(baseMode fs.FileMode) (uint32, error) {
+	if runtime.GOOS == "windows" {
+		return uint32(baseMode) & 0o777, nil
+	}
+	f, probePath, err := createTempExclusive(os.TempDir(), ".cv-umask-probe-", baseMode)
+	if err != nil {
+		return 0, fmt.Errorf("probe process umask mode: %w", err)
+	}
+	info, statErr := f.Stat()
+	closeErr := f.Close()
+	removeErr := os.Remove(probePath)
+	if statErr != nil {
+		return 0, fmt.Errorf("stat umask probe file: %w", statErr)
+	}
+	if closeErr != nil {
+		return 0, fmt.Errorf("close umask probe file: %w", closeErr)
+	}
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return 0, fmt.Errorf("remove umask probe file: %w", removeErr)
+	}
+	return uint32(info.Mode().Perm()) & 0o777, nil
 }
 
 // ApplyEditsToWorkspaceAtomic verifies every target path's live state matches expectedPreWriteHashes
@@ -858,7 +894,8 @@ func ApplyEditsToWorkspaceAtomic(sb *Sandbox, normEdits []types.FileEditOp, expe
 			if perm == 0 {
 				perm = 0o644
 			}
-			if err := writeFileAtomic(pf.absPath, []byte(edit.Content), perm); err != nil {
+			preserveExplicitMode := edit.Action == "modify"
+			if err := writeFileAtomic(pf.absPath, []byte(edit.Content), perm, preserveExplicitMode); err != nil {
 				return fmt.Errorf("apply %s on %q: %w", edit.Action, edit.Path, err)
 			}
 
@@ -888,13 +925,23 @@ func classifyModeConflict(expectedMode, liveMode uint32) bool {
 	return (expectedMode & 0o777) != (liveMode & 0o777)
 }
 
+// classifyWindowsReadOnlyConflict reports whether the Windows owner-write bit (0o200),
+// which Go's os.Lstat uses to represent the Windows read-only attribute (0o666 vs 0o444), differs.
+func classifyWindowsReadOnlyConflict(expectedMode, liveMode uint32) bool {
+	return (expectedMode & 0o200) != (liveMode & 0o200)
+}
+
 func defaultPromotionTargetModeConflict(expectedMode uint32, liveInfo fs.FileInfo) bool {
-	// Windows NTFS does not track POSIX 0o777 mode bits (os.Lstat synthesizes 0o666/0o444),
-	// so mode-conflict checks apply on Unix where chmod bits are preserved on disk.
-	if runtime.GOOS == "windows" || liveInfo == nil {
+	if liveInfo == nil {
 		return false
 	}
-	return classifyModeConflict(expectedMode, uint32(liveInfo.Mode().Perm()))
+	liveMode := uint32(liveInfo.Mode().Perm())
+	if runtime.GOOS == "windows" {
+		// Windows os.Lstat exposes the read-only attribute via the owner-write bit (0o200):
+		// writable files report 0o666 and read-only files report 0o444.
+		return classifyWindowsReadOnlyConflict(expectedMode, liveMode)
+	}
+	return classifyModeConflict(expectedMode, liveMode)
 }
 
 // ClassifyPromotionTargets inspects each target path in intent and classifies its live state
@@ -1142,7 +1189,7 @@ func RollbackFromVerifiedBackupBundle(sb *Sandbox, intent types.PromotionIntent)
 		if perm == 0 {
 			perm = 0o644
 		}
-		if err := writeFileAtomic(absPath, decoded[e.Path], perm); err != nil {
+		if err := writeFileAtomic(absPath, decoded[e.Path], perm, true); err != nil {
 			return nil, hasConflicts, fmt.Errorf("rollback restore %q: %w", e.Path, err)
 		}
 	}
@@ -1182,7 +1229,10 @@ func writeNewFileExclusive(dst string, data []byte, perm fs.FileMode) error {
 	return f.Close()
 }
 
-func writeFileAtomic(dst string, data []byte, perm fs.FileMode) error {
+func writeFileAtomic(dst string, data []byte, perm fs.FileMode, preserveExplicitMode bool) error {
+	if perm == 0 {
+		perm = 0o644
+	}
 	dir := filepath.Dir(dst)
 	f, tmpPath, err := createTempExclusive(dir, ".cv-atomic-", perm)
 	if err != nil {
@@ -1197,9 +1247,10 @@ func writeFileAtomic(dst string, data []byte, perm fs.FileMode) error {
 		cleanupTmp()
 		return err
 	}
-	// Enforce exact target permission bits on Unix regardless of process umask so
-	// ComputeExpectedPostWriteModes and RollbackFromVerifiedBackupBundle match disk state.
-	if runtime.GOOS != "windows" && perm != 0 {
+	// Preserve explicit permissions when modifying or restoring an existing file on Unix;
+	// for newly created files (preserveExplicitMode == false), honor the kernel-applied
+	// process umask from OpenFile without overriding it via f.Chmod.
+	if preserveExplicitMode && runtime.GOOS != "windows" {
 		if err := f.Chmod(perm & fs.ModePerm); err != nil {
 			_ = f.Close()
 			cleanupTmp()

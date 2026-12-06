@@ -350,12 +350,8 @@ func syncDirBestEffort(dirPath string) error {
 
 func writeArchiveBundleAtomically(sessionsDir, auditID string, encoded []byte) error {
 	archiveDir := archiveDirPath(sessionsDir)
-	archiveExisted := true
-	if err := checkExistingNoSymlinkDir(archiveDir, "archive"); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		archiveExisted = false
+	if err := checkExistingNoSymlinkDir(archiveDir, "archive"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	if err := os.MkdirAll(archiveDir, 0o700); err != nil {
 		return fmt.Errorf("create archive dir %s: %w", archiveDir, err)
@@ -363,10 +359,8 @@ func writeArchiveBundleAtomically(sessionsDir, auditID string, encoded []byte) e
 	if err := checkNoSymlinkDir(archiveDir, "archive"); err != nil {
 		return err
 	}
-	if !archiveExisted {
-		if err := syncDirFn(sessionsDir); err != nil {
-			return fmt.Errorf("sync sessions dir %s after creating archive dir: %w", sessionsDir, err)
-		}
+	if err := syncDirFn(sessionsDir); err != nil {
+		return fmt.Errorf("sync sessions dir %s: %w", sessionsDir, err)
 	}
 
 	finalPath := archiveBundlePath(sessionsDir, auditID)

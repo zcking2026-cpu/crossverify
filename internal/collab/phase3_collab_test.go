@@ -107,7 +107,7 @@ func TestPhase3IngestRoundFindingsWithAdvisoryLinksAndNoMerge(t *testing.T) {
 				RelationKind: types.RelationDuplicate,
 				Location:     "pkg/auth/handler.go:25-32",
 				Stage:        2,
-				FindingIDs:   []string{"claude:F-001", "codex:F-001"},
+				FindingIDs:   []string{"claude:F-001#1", "codex:F-001"},
 				Models:       []string{"claude", "codex"},
 				Note:         "Duplicate CSRF finding across claude and codex",
 			},
@@ -124,7 +124,7 @@ func TestPhase3IngestRoundFindingsWithAdvisoryLinksAndNoMerge(t *testing.T) {
 				RelationKind: types.RelationConflict,
 				Location:     "pkg/auth/handler.go:25-32",
 				Stage:        2,
-				FindingIDs:   []string{"claude:F-001", "gemini:F-001"},
+				FindingIDs:   []string{"claude:F-001#1", "gemini:F-001"},
 				Models:       []string{"claude", "gemini"},
 				Note:         "Conflicting claims at exact same location",
 			},
@@ -1504,4 +1504,391 @@ func TestPhase3LocationOnlyConsensusGroupDoesNotPromoteEpistemicTier(t *testing.
 			}
 		})
 	}
+}
+
+func TestPhase3UnambiguousAdvisoryLinkClaimIdentityMatching(t *testing.T) {
+	now := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
+
+	usedModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+	}
+
+	makeAdjacentPerModel := func() map[string]*types.RoundResult {
+		return map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  2,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						Location:               "app.go:10",
+						Summary:                "Missing CSRF validation before processing state change",
+						Evidence:               "app.go:10 handles request without verifyCSRF(",
+						CounterexampleOrImpact: "Cross-site request forgery bypass",
+					},
+					{
+						ID:                     "F-001",
+						Stage:                  2,
+						Severity:               types.SeverityMedium,
+						Status:                 types.StatusOpen,
+						Location:               "app.go:11",
+						Summary:                "Response header omits X-Content-Type-Options nosniff",
+						Evidence:               "app.go:11 writes body without setting nosniff header",
+						CounterexampleOrImpact: "MIME sniffing in legacy browsers",
+					},
+				},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  2,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						Location:               "app.go:10",
+						Summary:                "State-changing handler at app.go:10 skips CSRF check",
+						Evidence:               "app.go:10 omits verifyCSRF(",
+						CounterexampleOrImpact: "Unauthenticated cross-site state mutation",
+					},
+				},
+			},
+		}
+	}
+
+	idClaude1 := "fnd:r1:claude:F-001#1"
+	idClaude2 := "fnd:r1:claude:F-001#2"
+	idCodex1 := "fnd:r1:codex:F-001#1"
+
+	t.Run("disambiguated_adjacent_siblings", func(t *testing.T) {
+		synth := &types.SynthesizedReport{
+			UsedModels: usedModels,
+			AdvisoryLinks: []types.AdvisoryFindingRelation{
+				{
+					ClusterID:    "ADV-001",
+					RelationKind: types.RelationDuplicate,
+					Location:     "app.go:10",
+					Stage:        2,
+					FindingIDs:   []string{"claude:F-001#1", "codex:F-001"},
+					Models:       []string{"claude", "codex"},
+					Note:         "Corroborates only claude:F-001#1 and codex:F-001",
+				},
+			},
+		}
+
+		out, newIDs := IngestRoundFindings(1, []string{"claude", "codex"}, makeAdjacentPerModel(), synth, nil, now)
+		if len(newIDs) != 3 || len(out) != 3 {
+			t.Fatalf("expected 3 findings, got newIDs=%v len(out)=%d", newIDs, len(out))
+		}
+
+		c1 := out[idClaude1]
+		c2 := out[idClaude2]
+		x1 := out[idCodex1]
+
+		if c1.Lineage.SynthesizedID != "claude:F-001#1" || c2.Lineage.SynthesizedID != "claude:F-001#2" || x1.Lineage.SynthesizedID != "codex:F-001" {
+			t.Fatalf("unexpected SynthesizedIDs: c1=%q c2=%q x1=%q", c1.Lineage.SynthesizedID, c2.Lineage.SynthesizedID, x1.Lineage.SynthesizedID)
+		}
+
+		// ONLY claude:F-001#1 and codex:F-001 receive RelatedFindingIDs and STRONGLY_SUPPORTED.
+		if !slices.Equal(c1.RelatedFindingIDs, []string{idCodex1}) || c1.RelationKind != types.RelationDuplicate || c1.ClusterID != "ADV-001" {
+			t.Fatalf("claude#1 expected link to codex#1, got rel=%v kind=%q cluster=%q", c1.RelatedFindingIDs, c1.RelationKind, c1.ClusterID)
+		}
+		if !slices.Equal(x1.RelatedFindingIDs, []string{idClaude1}) || x1.RelationKind != types.RelationDuplicate || x1.ClusterID != "ADV-001" {
+			t.Fatalf("codex#1 expected link to claude#1, got rel=%v kind=%q cluster=%q", x1.RelatedFindingIDs, x1.RelationKind, x1.ClusterID)
+		}
+		if c1.EpistemicTier != types.EpistemicStronglySupported || x1.EpistemicTier != types.EpistemicStronglySupported {
+			t.Fatalf("expected claude#1 and codex#1 STRONGLY_SUPPORTED, got c1=%s x1=%s", c1.EpistemicTier, x1.EpistemicTier)
+		}
+
+		// Adjacent sibling claude:F-001#2 (within 1 line!) MUST remain INFERRED with empty RelatedFindingIDs.
+		if len(c2.RelatedFindingIDs) != 0 || c2.RelationKind != "" || c2.ClusterID != "" {
+			t.Fatalf("adjacent sibling claude#2 must NOT receive advisory links, got rel=%v kind=%q cluster=%q", c2.RelatedFindingIDs, c2.RelationKind, c2.ClusterID)
+		}
+		if c2.EpistemicTier != types.EpistemicInferred {
+			t.Fatalf("adjacent sibling claude#2 expected INFERRED after ingest, got %s", c2.EpistemicTier)
+		}
+
+		// ComputeFindingEpistemicTier agrees for every finding individually.
+		if got := ComputeFindingEpistemicTier(c1, nil, synth); got != types.EpistemicStronglySupported {
+			t.Fatalf("ComputeFindingEpistemicTier(claude#1) = %s, want STRONGLY_SUPPORTED", got)
+		}
+		if got := ComputeFindingEpistemicTier(x1, nil, synth); got != types.EpistemicStronglySupported {
+			t.Fatalf("ComputeFindingEpistemicTier(codex#1) = %s, want STRONGLY_SUPPORTED", got)
+		}
+		if got := ComputeFindingEpistemicTier(c2, nil, synth); got != types.EpistemicInferred {
+			t.Fatalf("ComputeFindingEpistemicTier(claude#2) = %s, want INFERRED", got)
+		}
+
+		// RefreshFindingEpistemicTiers preserves #1/codex and downgrades any stale tier on #2.
+		refreshed := map[string]types.FindingEnrichment{
+			idClaude1: cloneEnrichment(c1),
+			idClaude2: cloneEnrichment(c2),
+			idCodex1:  cloneEnrichment(x1),
+		}
+		staleC2 := refreshed[idClaude2]
+		staleC2.EpistemicTier = types.EpistemicStronglySupported
+		refreshed[idClaude2] = staleC2
+		RefreshFindingEpistemicTiers(refreshed, nil, synth)
+		if refreshed[idClaude1].EpistemicTier != types.EpistemicStronglySupported ||
+			refreshed[idCodex1].EpistemicTier != types.EpistemicStronglySupported ||
+			refreshed[idClaude2].EpistemicTier != types.EpistemicInferred {
+			t.Fatalf("RefreshFindingEpistemicTiers mismatch: c1=%s c2=%s x1=%s",
+				refreshed[idClaude1].EpistemicTier, refreshed[idClaude2].EpistemicTier, refreshed[idCodex1].EpistemicTier)
+		}
+	})
+
+	t.Run("ambiguous_legacy_bare_link_refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			findingIDs []string
+		}{
+			{name: "bare_alias_raw_id", findingIDs: []string{"claude:F-001", "codex:F-001"}},
+			{name: "bare_round_alias_raw_id", findingIDs: []string{"r1:claude:F-001", "codex:F-001"}},
+			{name: "bare_raw_id", findingIDs: []string{"F-001", "codex:F-001"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synth := &types.SynthesizedReport{
+					UsedModels: usedModels,
+					AdvisoryLinks: []types.AdvisoryFindingRelation{
+						{
+							ClusterID:    "ADV-LEGACY-AMB",
+							RelationKind: types.RelationDuplicate,
+							Location:     "app.go:10",
+							Stage:        2,
+							FindingIDs:   tc.findingIDs,
+							Models:       []string{"claude", "codex"},
+						},
+					},
+				}
+
+				out, _ := IngestRoundFindings(1, []string{"claude", "codex"}, makeAdjacentPerModel(), synth, nil, now)
+				for _, cid := range []string{idClaude1, idClaude2, idCodex1} {
+					enr := out[cid]
+					if len(enr.RelatedFindingIDs) != 0 || enr.RelationKind != "" || enr.ClusterID != "" {
+						t.Fatalf("%s (%s): ambiguous legacy link must NOT populate links, got rel=%v kind=%q cluster=%q",
+							tc.name, cid, enr.RelatedFindingIDs, enr.RelationKind, enr.ClusterID)
+					}
+					if enr.EpistemicTier != types.EpistemicInferred {
+						t.Fatalf("%s (%s): expected INFERRED after ingest, got %s", tc.name, cid, enr.EpistemicTier)
+					}
+				}
+
+				// Neither ambiguous claude sibling receives corroboration from ComputeFindingEpistemicTier.
+				if got := ComputeFindingEpistemicTier(out[idClaude1], nil, synth); got != types.EpistemicInferred {
+					t.Fatalf("%s: ComputeFindingEpistemicTier(claude#1) = %s, want INFERRED", tc.name, got)
+				}
+				if got := ComputeFindingEpistemicTier(out[idClaude2], nil, synth); got != types.EpistemicInferred {
+					t.Fatalf("%s: ComputeFindingEpistemicTier(claude#2) = %s, want INFERRED", tc.name, got)
+				}
+
+				// RefreshFindingEpistemicTiers keeps all three at INFERRED (even downgrading stale STRONGLY_SUPPORTED).
+				stale := map[string]types.FindingEnrichment{
+					idClaude1: cloneEnrichment(out[idClaude1]),
+					idClaude2: cloneEnrichment(out[idClaude2]),
+					idCodex1:  cloneEnrichment(out[idCodex1]),
+				}
+				for cid, enr := range stale {
+					enr.EpistemicTier = types.EpistemicStronglySupported
+					stale[cid] = enr
+				}
+				RefreshFindingEpistemicTiers(stale, nil, synth)
+				for _, cid := range []string{idClaude1, idClaude2, idCodex1} {
+					if stale[cid].EpistemicTier != types.EpistemicInferred {
+						t.Fatalf("%s (%s): RefreshFindingEpistemicTiers expected INFERRED, got %s", tc.name, cid, stale[cid].EpistemicTier)
+					}
+				}
+			})
+		}
+
+		// Even when persisted/manual enrichments omit SynthesizedID/DisplayID, RefreshFindingEpistemicTiers
+		// counts matches across enrichments and refuses ambiguous bare "claude:F-001" for BOTH #1 and #2.
+		legacyNoSynthID := map[string]types.FindingEnrichment{
+			idClaude1: {
+				FindingID: idClaude1,
+				Stage:     2,
+				Lineage:   types.FindingLineage{CanonicalID: idClaude1, RawID: "F-001", ReviewerAlias: "claude", SourceRound: 1, ClaimLocation: "app.go:10"},
+			},
+			idClaude2: {
+				FindingID: idClaude2,
+				Stage:     2,
+				Lineage:   types.FindingLineage{CanonicalID: idClaude2, RawID: "F-001", ReviewerAlias: "claude", SourceRound: 1, ClaimLocation: "app.go:11"},
+			},
+			idCodex1: {
+				FindingID: idCodex1,
+				Stage:     2,
+				Lineage:   types.FindingLineage{CanonicalID: idCodex1, RawID: "F-001", ReviewerAlias: "codex", SourceRound: 1, ClaimLocation: "app.go:10"},
+			},
+		}
+		legacySynth := &types.SynthesizedReport{
+			UsedModels: usedModels,
+			AdvisoryLinks: []types.AdvisoryFindingRelation{
+				{
+					ClusterID:    "ADV-NO-SYNTHID",
+					RelationKind: types.RelationDuplicate,
+					Location:     "app.go:10",
+					Stage:        2,
+					FindingIDs:   []string{"claude:F-001", "codex:F-001"},
+					Models:       []string{"claude", "codex"},
+				},
+			},
+		}
+		RefreshFindingEpistemicTiers(legacyNoSynthID, nil, legacySynth)
+		for _, cid := range []string{idClaude1, idClaude2, idCodex1} {
+			if legacyNoSynthID[cid].EpistemicTier != types.EpistemicInferred {
+				t.Fatalf("legacyNoSynthID (%s): expected INFERRED when bare ref matches >1 enrichment, got %s", cid, legacyNoSynthID[cid].EpistemicTier)
+			}
+		}
+
+		// When an ambiguous ref is filtered out of a 3-entry link leaving only 2 refs from the same model,
+		// the surviving single-model findings MUST NOT be promoted as multi-model corroboration.
+		perModelSingleModelSurvives := makeAdjacentPerModel()
+		perModelSingleModelSurvives["codex"].Findings = append(perModelSingleModelSurvives["codex"].Findings, types.Finding{
+			ID:       "F-002",
+			Stage:    2,
+			Severity: types.SeverityMedium,
+			Status:   types.StatusOpen,
+			Location: "app.go:10",
+			Summary:  "Refinement on CSRF check",
+		})
+		threeRefSynth := &types.SynthesizedReport{
+			UsedModels: usedModels,
+			AdvisoryLinks: []types.AdvisoryFindingRelation{
+				{
+					ClusterID:    "ADV-3REF",
+					RelationKind: types.RelationRefinement,
+					Location:     "app.go:10",
+					Stage:        2,
+					FindingIDs:   []string{"claude:F-001", "codex:F-001", "codex:F-002"},
+					Models:       []string{"claude", "codex"},
+				},
+			},
+		}
+		out3, _ := IngestRoundFindings(1, []string{"claude", "codex"}, perModelSingleModelSurvives, threeRefSynth, nil, now)
+		for _, cid := range []string{idClaude1, idClaude2, idCodex1, "fnd:r1:codex:F-002#1"} {
+			if out3[cid].EpistemicTier != types.EpistemicInferred {
+				t.Fatalf("3-ref ambiguous link (%s): surviving single-model codex findings must stay INFERRED, got %s", cid, out3[cid].EpistemicTier)
+			}
+		}
+	})
+
+	t.Run("unique_legacy_bare_link_still_matches", func(t *testing.T) {
+		uniquePerModel := map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  2,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						Location:               "app.go:10",
+						Summary:                "Missing CSRF check",
+						Evidence:               "app.go:10 omits verifyCSRF(",
+						CounterexampleOrImpact: "CSRF bypass",
+					},
+				},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{
+						ID:                     "F-001",
+						Stage:                  2,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						Location:               "app.go:10",
+						Summary:                "Missing CSRF validation",
+						Evidence:               "app.go:10 skips verifyCSRF(",
+						CounterexampleOrImpact: "CSRF bypass",
+					},
+				},
+			},
+		}
+
+		synth := &types.SynthesizedReport{
+			UsedModels: usedModels,
+			AdvisoryLinks: []types.AdvisoryFindingRelation{
+				{
+					ClusterID:    "ADV-UNIQUE",
+					RelationKind: types.RelationDuplicate,
+					Location:     "app.go:10",
+					Stage:        2,
+					FindingIDs:   []string{"claude:F-001", "codex:F-001"},
+					Models:       []string{"claude", "codex"},
+				},
+			},
+		}
+
+		out, _ := IngestRoundFindings(1, []string{"claude", "codex"}, uniquePerModel, synth, nil, now)
+		c1 := out[idClaude1]
+		x1 := out[idCodex1]
+		if c1.Lineage.SynthesizedID != "claude:F-001" || x1.Lineage.SynthesizedID != "codex:F-001" {
+			t.Fatalf("expected unique SynthesizedIDs without #seq, got c1=%q x1=%q", c1.Lineage.SynthesizedID, x1.Lineage.SynthesizedID)
+		}
+		if !slices.Equal(c1.RelatedFindingIDs, []string{idCodex1}) || !slices.Equal(x1.RelatedFindingIDs, []string{idClaude1}) {
+			t.Fatalf("expected mutual RelatedFindingIDs, got c1=%v x1=%v", c1.RelatedFindingIDs, x1.RelatedFindingIDs)
+		}
+		if c1.EpistemicTier != types.EpistemicStronglySupported || x1.EpistemicTier != types.EpistemicStronglySupported {
+			t.Fatalf("expected STRONGLY_SUPPORTED for unique bare link, got c1=%s x1=%s", c1.EpistemicTier, x1.EpistemicTier)
+		}
+		if ComputeFindingEpistemicTier(c1, nil, synth) != types.EpistemicStronglySupported ||
+			ComputeFindingEpistemicTier(x1, nil, synth) != types.EpistemicStronglySupported {
+			t.Fatalf("ComputeFindingEpistemicTier failed to promote unique bare link")
+		}
+
+		// Multi-round: ingesting Round 2 with the same unique raw IDs must still promote Round 2
+		// without treating Round 1 and Round 2 as colliding same-round siblings.
+		r2Out, _ := IngestRoundFindings(2, []string{"claude", "codex"}, uniquePerModel, synth, out, now.Add(time.Minute))
+		idClaudeR2 := "fnd:r2:claude:F-001#1"
+		idCodexR2 := "fnd:r2:codex:F-001#1"
+		if r2Out[idClaudeR2].EpistemicTier != types.EpistemicStronglySupported ||
+			r2Out[idCodexR2].EpistemicTier != types.EpistemicStronglySupported {
+			t.Fatalf("multi-round unique bare link expected STRONGLY_SUPPORTED in round 2, got c2=%s x2=%s",
+				r2Out[idClaudeR2].EpistemicTier, r2Out[idCodexR2].EpistemicTier)
+		}
+		RefreshFindingEpistemicTiers(r2Out, nil, synth)
+		if r2Out[idClaudeR2].EpistemicTier != types.EpistemicStronglySupported ||
+			r2Out[idCodexR2].EpistemicTier != types.EpistemicStronglySupported {
+			t.Fatalf("RefreshFindingEpistemicTiers multi-round unique bare link expected STRONGLY_SUPPORTED, got c2=%s x2=%s",
+				r2Out[idClaudeR2].EpistemicTier, r2Out[idCodexR2].EpistemicTier)
+		}
+
+		// Unique bare rawIDs without alias prefix (when each rawID matches a single finding in Models) still work.
+		uniqueRawPerModel := map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{ID: "F-010", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:20", Summary: "Bug A"},
+				},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{ID: "F-020", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:20", Summary: "Bug A"},
+				},
+			},
+		}
+		rawSynth := &types.SynthesizedReport{
+			UsedModels: usedModels,
+			AdvisoryLinks: []types.AdvisoryFindingRelation{
+				{
+					ClusterID:    "ADV-RAW-UNIQUE",
+					RelationKind: types.RelationDuplicate,
+					Location:     "app.go:20",
+					Stage:        2,
+					FindingIDs:   []string{"F-010", "F-020"},
+					Models:       []string{"claude", "codex"},
+				},
+			},
+		}
+		rawOut, _ := IngestRoundFindings(1, []string{"claude", "codex"}, uniqueRawPerModel, rawSynth, nil, now)
+		if rawOut["fnd:r1:claude:F-010#1"].EpistemicTier != types.EpistemicStronglySupported ||
+			rawOut["fnd:r1:codex:F-020#1"].EpistemicTier != types.EpistemicStronglySupported {
+			t.Fatalf("unique bare rawIDs expected STRONGLY_SUPPORTED, got claude=%s codex=%s",
+				rawOut["fnd:r1:claude:F-010#1"].EpistemicTier, rawOut["fnd:r1:codex:F-020#1"].EpistemicTier)
+		}
+	})
 }

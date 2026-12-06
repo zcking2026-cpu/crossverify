@@ -2070,19 +2070,22 @@ func TestArchiveAuditSessionSyncsParentDirOnFirstArchiveDirCreation(t *testing.T
 		}
 
 		type syncCall struct {
-			dir               string
-			archiveDirExisted bool
-			liveSessionExists bool
+			dir                string
+			archiveDirExisted  bool
+			firstLiveExists    bool
+			secondLiveExists   bool
 		}
 		var calls []syncCall
 		origSyncDirFn := syncDirFn
 		syncDirFn = func(dirPath string) error {
 			archiveInfo, aerr := os.Stat(archiveDir)
-			_, lerr := os.Stat(store.sessionPath(firstID))
+			_, lerr1 := os.Stat(store.sessionPath(firstID))
+			_, lerr2 := os.Stat(store.sessionPath(secondID))
 			calls = append(calls, syncCall{
 				dir:               dirPath,
 				archiveDirExisted: aerr == nil && archiveInfo.IsDir(),
-				liveSessionExists: lerr == nil,
+				firstLiveExists:   lerr1 == nil,
+				secondLiveExists:  lerr2 == nil,
 			})
 			return origSyncDirFn(dirPath)
 		}
@@ -2104,14 +2107,14 @@ func TestArchiveAuditSessionSyncsParentDirOnFirstArchiveDirCreation(t *testing.T
 		if !calls[0].archiveDirExisted {
 			t.Fatalf("syncDirFn called before archiveDir %s existed", archiveDir)
 		}
-		if !calls[0].liveSessionExists {
+		if !calls[0].firstLiveExists {
 			t.Fatalf("syncDirFn called after live session %s was already deleted", firstID)
 		}
 		if _, err := os.Stat(store.sessionPath(firstID)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("live session %s still exists after archive: err=%v", firstID, err)
 		}
 
-		// Second archive reuses existing archiveDir without re-syncing sessionsDir.
+		// Second archive also syncs sessionsDir even though archiveDir already exists.
 		bundle2, err := ArchiveAuditSession(sessionsDir, secondID, now)
 		if err != nil {
 			t.Fatalf("ArchiveAuditSession(%s): %v", secondID, err)
@@ -2119,42 +2122,81 @@ func TestArchiveAuditSessionSyncsParentDirOnFirstArchiveDirCreation(t *testing.T
 		if bundle2 == nil || bundle2.AuditID != secondID {
 			t.Fatalf("ArchiveAuditSession(%s) returned unexpected bundle: %+v", secondID, bundle2)
 		}
-		if len(calls) != 1 {
-			t.Fatalf("syncDirFn call count after second archive = %d, want 1 (%+v)", len(calls), calls)
+		if len(calls) != 2 {
+			t.Fatalf("syncDirFn call count after second archive = %d, want 2 (%+v)", len(calls), calls)
+		}
+		if calls[1].dir != sessionsDir {
+			t.Fatalf("second syncDirFn dir = %q, want %q", calls[1].dir, sessionsDir)
+		}
+		if !calls[1].archiveDirExisted {
+			t.Fatalf("second syncDirFn called before archiveDir %s existed", archiveDir)
+		}
+		if !calls[1].secondLiveExists {
+			t.Fatalf("second syncDirFn called after live session %s was already deleted", secondID)
 		}
 		if _, err := os.Stat(store.sessionPath(secondID)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("live session %s still exists after archive: err=%v", secondID, err)
 		}
 	})
 
-	t.Run("sync_failure_aborts_before_deleting_live_session", func(t *testing.T) {
+	t.Run("sync_failure_aborts_before_deleting_live_session_and_retry_still_syncs", func(t *testing.T) {
 		sessionsDir := t.TempDir()
 		store, err := NewStore(sessionsDir)
 		if err != nil {
 			t.Fatalf("NewStore: %v", err)
 		}
 
-		const auditID = "aud_sync_fail"
+		const auditID = "aud_sync_fail_retry"
 		saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, now)
 
+		archiveDir := archiveDirPath(sessionsDir)
 		injectedErr := errors.New("injected parent dir sync failure")
 		origSyncDirFn := syncDirFn
+		var attemptDirs []string
 		syncDirFn = func(dirPath string) error {
+			attemptDirs = append(attemptDirs, dirPath)
 			if dirPath != sessionsDir {
 				return fmt.Errorf("unexpected dir %q, want %q", dirPath, sessionsDir)
 			}
-			return injectedErr
+			if len(attemptDirs) == 1 {
+				return injectedErr
+			}
+			return origSyncDirFn(dirPath)
 		}
 		t.Cleanup(func() { syncDirFn = origSyncDirFn })
 
 		if _, err := ArchiveAuditSession(sessionsDir, auditID, now); !errors.Is(err, injectedErr) {
-			t.Fatalf("ArchiveAuditSession(%s) err = %v, want %v", auditID, err, injectedErr)
+			t.Fatalf("ArchiveAuditSession(%s) attempt 1 err = %v, want %v", auditID, err, injectedErr)
+		}
+		if len(attemptDirs) != 1 || attemptDirs[0] != sessionsDir {
+			t.Fatalf("attempt 1 syncDirFn calls = %v, want [%q]", attemptDirs, sessionsDir)
+		}
+		if info, err := os.Stat(archiveDir); err != nil || !info.IsDir() {
+			t.Fatalf("archiveDir %s should exist after MkdirAll on attempt 1: info=%v err=%v", archiveDir, info, err)
 		}
 		if _, err := os.Stat(store.sessionPath(auditID)); err != nil {
 			t.Fatalf("live session %s should remain intact on sync failure: stat err=%v", auditID, err)
 		}
 		if _, err := os.Stat(archiveBundlePath(sessionsDir, auditID)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("archive bundle should not exist on sync failure: stat err=%v", err)
+		}
+
+		// Retry with archiveDir already present on disk must still sync sessionsDir before publishing/deleting.
+		bundle, err := ArchiveAuditSession(sessionsDir, auditID, now)
+		if err != nil {
+			t.Fatalf("ArchiveAuditSession(%s) attempt 2: %v", auditID, err)
+		}
+		if bundle == nil || bundle.AuditID != auditID {
+			t.Fatalf("ArchiveAuditSession(%s) attempt 2 returned unexpected bundle: %+v", auditID, bundle)
+		}
+		if len(attemptDirs) != 2 || attemptDirs[1] != sessionsDir {
+			t.Fatalf("syncDirFn calls after retry = %v, want 2 calls to %q", attemptDirs, sessionsDir)
+		}
+		if _, err := os.Stat(archiveBundlePath(sessionsDir, auditID)); err != nil {
+			t.Fatalf("archive bundle should exist after retry succeeds: stat err=%v", err)
+		}
+		if _, err := os.Stat(store.sessionPath(auditID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("live session %s still exists after retry succeeded: err=%v", auditID, err)
 		}
 	})
 

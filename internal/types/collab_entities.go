@@ -172,9 +172,11 @@ type ImprovementTask struct {
 	BaselineSnapshotSHA       string                  `json:"baseline_snapshot_sha,omitempty"`
 	BaselineSnapshotFormat    string                  `json:"baseline_snapshot_format,omitempty"`
 	BaselineFileHashes        map[string]string       `json:"baseline_file_hashes,omitempty"`
+	BaselineMetadataHashes    map[string]string       `json:"baseline_metadata_hashes,omitempty"`
 	ImplementedSnapshotSHA    string                  `json:"implemented_snapshot_sha,omitempty"`
 	ImplementedSnapshotFormat string                  `json:"implemented_snapshot_format,omitempty"`
 	ImplementedFileHashes     map[string]string       `json:"implemented_file_hashes,omitempty"`
+	ImplementedMetadataHashes map[string]string       `json:"implemented_metadata_hashes,omitempty"`
 	ReReviewAuditID          string                  `json:"re_review_audit_id,omitempty"`
 	ReReviewRound            int                     `json:"re_review_round,omitempty"`
 	ReReviewEffectiveModel   string                  `json:"re_review_effective_model,omitempty"`

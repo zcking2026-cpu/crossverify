@@ -369,11 +369,11 @@ func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persis
 	}
 	checkTaskDrift := func(t types.ImprovementTask, matchSnapSHA string, fileHashes map[string]string) (bool, string) {
 		expected := strings.TrimSpace(t.ImplementedSnapshotSHA)
-		if len(t.AffectedFiles) == 0 && len(t.ImplementedFileHashes) > 0 && sandbox.IsV2WorkspaceFingerprint(expected) {
-			if !isPriorFormatV2TaskRecord(sb, t, snap) && matchSnapSHA != expected {
+		if len(t.AffectedFiles) == 0 && (len(t.ImplementedFileHashes) > 0 || len(t.ImplementedMetadataHashes) > 0) && sandbox.IsV2WorkspaceFingerprint(expected) {
+			if !isPriorFormatV2TaskRecord(sb, t, snap) && !snapshotFingerprintMatchesForFormat(snap, expected, t.ImplementedSnapshotFormat) {
 				return true, "workspace snapshot diverged from verified snapshot"
 			}
-			return checkRecordedWorkspaceFilesDrift(sb, fileHashes, t.ImplementedFileHashes)
+			return checkRecordedWorkspaceFilesDrift(sb, fileHashes, snap.metadataHashes, t.ImplementedFileHashes, t.ImplementedMetadataHashes, t.ImplementedSnapshotFormat)
 		}
 		if drifted, reason := collab.CheckTaskSnapshotDrift(t, matchSnapSHA, fileHashes); drifted {
 			return true, reason
@@ -577,10 +577,12 @@ func (tc *tasksCoordinator) createTask(
 		var baselineSnapSHA string
 		var baselineSnapFormat string
 		var baselineFileHashes map[string]string
+		var baselineMetaHashes map[string]string
 		if snapErr == nil {
 			baselineSnapSHA = snap.effectiveSHA
 			baselineSnapFormat = taskSnapshotFormatV2Native
 			baselineFileHashes = types.CloneStringMap(snap.fullFileHashes)
+			baselineMetaHashes = extractTrackedMetadataHashes(normAffected, snap.metadataHashes)
 		} else {
 			baselineSnapSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
 			warnings = appendUniqueWarnings(warnings, fmt.Sprintf("workspace snapshot capture fell back cleanly: %v", snapErr))
@@ -654,7 +656,8 @@ func (tc *tasksCoordinator) createTask(
 				BaselineSnapshotSHA:    baselineSnapSHA,
 				BaselineSnapshotFormat: baselineSnapFormat,
 				BaselineFileHashes:     baselineFileHashes,
-				Status:              types.TaskOpen,
+				BaselineMetadataHashes: baselineMetaHashes,
+				Status:                 types.TaskOpen,
 				History: []types.TaskTransition{
 					{
 						ToStatus:     types.TaskOpen,
@@ -835,6 +838,7 @@ func (tc *tasksCoordinator) updateTask(
 				t.ImplementedSnapshotSHA = snapSHA
 				t.ImplementedSnapshotFormat = taskSnapshotFormatV2Native
 				t.ImplementedFileHashes = extractTrackedFileHashes(t.AffectedFiles, liveSnap.fullFileHashes)
+				t.ImplementedMetadataHashes = extractTrackedMetadataHashes(t.AffectedFiles, liveSnap.metadataHashes)
 				t.DriftDetected = false
 				t.DriftReason = ""
 			}
@@ -1069,8 +1073,11 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	if berr != nil {
 		return nil, fmt.Errorf("capture matching baseline workspace snapshot: %w", berr)
 	}
-	if baselineRecorded != "" && liveBaselineSHA == baselineRecorded && len(targetTask.AffectedFiles) == 0 && len(targetTask.BaselineFileHashes) > 0 {
-		deltaSHA, hasDelta, derr := detectWorkspaceWideBaselineDelta(sb, liveSnap, targetTask.BaselineFileHashes)
+	if len(targetTask.AffectedFiles) == 0 && snapshotFingerprintMatchesForFormat(liveSnap, baselineRecorded, targetTask.BaselineSnapshotFormat) {
+		liveBaselineSHA = baselineRecorded
+	}
+	if baselineRecorded != "" && liveBaselineSHA == baselineRecorded && len(targetTask.AffectedFiles) == 0 && (len(targetTask.BaselineFileHashes) > 0 || len(targetTask.BaselineMetadataHashes) > 0) {
+		deltaSHA, hasDelta, derr := detectWorkspaceWideBaselineDelta(sb, liveSnap, targetTask.BaselineSnapshotFormat, targetTask.BaselineFileHashes, targetTask.BaselineMetadataHashes)
 		if derr != nil {
 			return nil, fmt.Errorf("compare live workspace against baseline recorded files: %w", derr)
 		}
@@ -1101,7 +1108,19 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		return nil, fmt.Errorf("capture matching implemented workspace snapshot: %w", ierr)
 	}
 	trackedVerifyHashes := extractTrackedFileHashes(targetTask.AffectedFiles, liveImplFullHashes)
-	preVerifyExtraHashes, implOK := recordedWorkspaceMatchesSnapshot(sb, targetTask.AffectedFiles, recordedImplSHA, targetTask.ImplementedSnapshotFormat, targetTask.ImplementedFileHashes, liveImplSHA, trackedVerifyHashes)
+	trackedVerifyMeta := extractTrackedMetadataHashes(targetTask.AffectedFiles, liveSnap.metadataHashes)
+	preVerifyExtraHashes, implOK := recordedWorkspaceMatchesSnapshot(
+		sb,
+		targetTask.AffectedFiles,
+		recordedImplSHA,
+		targetTask.ImplementedSnapshotFormat,
+		targetTask.ImplementedFileHashes,
+		targetTask.ImplementedMetadataHashes,
+		liveSnap,
+		liveImplSHA,
+		trackedVerifyHashes,
+		trackedVerifyMeta,
+	)
 	if !implOK {
 		return nil, fmt.Errorf("%w: task %s live workspace snapshot %s diverged from recorded implemented_snapshot_sha %s; record the replacement snapshot via an explicit revisioned update(status=IMPLEMENTED) before verify",
 			collab.ErrSnapshotMaterializationMismatch, targetTask.ID, truncateHex(liveImplSHA), truncateHex(recordedImplSHA))
@@ -1347,10 +1366,23 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			return failCommit(fmt.Errorf("commit live matching snapshot recheck failed: %w", cSnapErr))
 		}
 		commitTrackedHashes := extractTrackedFileHashes(curTask.AffectedFiles, commitImplFullHashes)
-		commitExtraHashes, commitImplOK := recordedWorkspaceMatchesSnapshot(sb, curTask.AffectedFiles, curTask.ImplementedSnapshotSHA, curTask.ImplementedSnapshotFormat, curTask.ImplementedFileHashes, commitImplSHA, commitTrackedHashes)
+		commitTrackedMeta := extractTrackedMetadataHashes(curTask.AffectedFiles, commitSnap.metadataHashes)
+		commitExtraHashes, commitImplOK := recordedWorkspaceMatchesSnapshot(
+			sb,
+			curTask.AffectedFiles,
+			curTask.ImplementedSnapshotSHA,
+			curTask.ImplementedSnapshotFormat,
+			curTask.ImplementedFileHashes,
+			curTask.ImplementedMetadataHashes,
+			commitSnap,
+			commitImplSHA,
+			commitTrackedHashes,
+			commitTrackedMeta,
+		)
 		if commitImplSHA != liveImplSHA ||
 			commitSnap.fullSnapshotSHA != liveSnap.fullSnapshotSHA ||
 			!fileHashMapsEqual(trackedVerifyHashes, commitTrackedHashes) ||
+			!fileHashMapsEqual(trackedVerifyMeta, commitTrackedMeta) ||
 			!fileHashMapsEqual(preVerifyExtraHashes, commitExtraHashes) ||
 			!commitImplOK {
 			driftedAt := commitNow
@@ -1474,10 +1506,12 @@ func (tc *tasksCoordinator) verifyTaskInner(
 }
 
 type workspaceSnapshot struct {
-	fullSnapshotSHA string
-	effectiveSHA    string
-	fullFileHashes  map[string]string
-	usedGitFastPath bool
+	fullSnapshotSHA         string
+	legacySparseFingerprint string
+	effectiveSHA            string
+	fullFileHashes          map[string]string
+	metadataHashes          map[string]string
+	usedGitFastPath         bool
 }
 
 func captureWorkspaceSnapshot(sb *sandbox.Sandbox, affectedFiles []string) (workspaceSnapshot, error) {
@@ -1492,6 +1526,7 @@ func captureWorkspaceSnapshot(sb *sandbox.Sandbox, affectedFiles []string) (work
 	if fullHashes == nil {
 		fullHashes = map[string]string{}
 	}
+	metaHashes := types.CloneStringMap(v2Snap.MetadataHashes)
 	if len(affectedFiles) > 0 {
 		if herr := populateRawHashesForAffectedFiles(sb, fullHashes, affectedFiles); herr != nil {
 			return workspaceSnapshot{}, herr
@@ -1499,10 +1534,12 @@ func captureWorkspaceSnapshot(sb *sandbox.Sandbox, affectedFiles []string) (work
 	}
 	effSHA := computeEffectiveTaskSnapshotSHA(affectedFiles, v2Snap.Fingerprint, fullHashes)
 	return workspaceSnapshot{
-		fullSnapshotSHA: v2Snap.Fingerprint,
-		effectiveSHA:    effSHA,
-		fullFileHashes:  fullHashes,
-		usedGitFastPath: v2Snap.UsedGitFastPath,
+		fullSnapshotSHA:         v2Snap.Fingerprint,
+		legacySparseFingerprint: v2Snap.LegacySparseFingerprint,
+		effectiveSHA:            effSHA,
+		fullFileHashes:          fullHashes,
+		metadataHashes:          metaHashes,
+		usedGitFastPath:         v2Snap.UsedGitFastPath,
 	}, nil
 }
 
@@ -1788,39 +1825,90 @@ func augmentFullHashesWithRecordedDiskPaths(sb *sandbox.Sandbox, targetHashes ma
 	return added
 }
 
-func checkRecordedWorkspaceFilesDrift(sb *sandbox.Sandbox, liveV2Hashes, recordedHashes map[string]string) (bool, string) {
-	if len(recordedHashes) == 0 {
-		return false, ""
+func snapshotFingerprintMatchesForFormat(snap workspaceSnapshot, expectedSHA, snapFormat string) bool {
+	expected := strings.TrimSpace(expectedSHA)
+	if expected == "" {
+		return false
 	}
-	rawCache := make(map[string]string)
-	gitBlobCache := make(map[string]string)
-	paths := make([]string, 0, len(recordedHashes))
-	for p := range recordedHashes {
-		paths = append(paths, p)
+	if snap.fullSnapshotSHA == expected {
+		return true
 	}
-	sort.Strings(paths)
-	for _, recPath := range paths {
-		recHash := strings.ToLower(strings.TrimSpace(recordedHashes[recPath]))
-		if recHash == "" {
-			return true, fmt.Sprintf("recorded workspace file %s has empty digest since verified snapshot", recPath)
-		}
-		norm := normalizeRelSlash(recPath)
-		if liveHash, inV2 := lookupNormalizedFileHash(liveV2Hashes, norm); inV2 {
-			if !hashesEquivalentAcrossRawAndGit(sb, rawCache, gitBlobCache, liveV2Hashes, norm, recHash, liveHash) {
-				return true, fmt.Sprintf("recorded workspace file %s drifted since verified snapshot", recPath)
+	if strings.TrimSpace(snapFormat) != taskSnapshotFormatV2Native &&
+		snap.legacySparseFingerprint != "" &&
+		snap.legacySparseFingerprint == expected {
+		return true
+	}
+	return false
+}
+
+func checkRecordedWorkspaceFilesDrift(
+	sb *sandbox.Sandbox,
+	liveV2Hashes, liveMetaHashes, recordedFileHashes, recordedMetaHashes map[string]string,
+	snapFormat string,
+) (bool, string) {
+	isNative := strings.TrimSpace(snapFormat) == taskSnapshotFormatV2Native
+	if len(recordedFileHashes) > 0 {
+		rawCache := make(map[string]string)
+		gitBlobCache := make(map[string]string)
+		for _, recPath := range sortedStringMapKeys(recordedFileHashes) {
+			recHash := strings.ToLower(strings.TrimSpace(recordedFileHashes[recPath]))
+			if recHash == "" {
+				return true, fmt.Sprintf("recorded workspace file %s has empty digest since verified snapshot", recPath)
 			}
-			continue
+			norm := normalizeRelSlash(recPath)
+			if liveHash, inV2 := lookupNormalizedFileHash(liveV2Hashes, norm); inV2 {
+				if !hashesEquivalentAcrossRawAndGit(sb, rawCache, gitBlobCache, liveV2Hashes, norm, recHash, liveHash) {
+					return true, fmt.Sprintf("recorded workspace file %s drifted since verified snapshot", recPath)
+				}
+				continue
+			}
+			if !isNative {
+				if liveMetaHash, inMeta := lookupNormalizedFileHash(liveMetaHashes, norm); inMeta {
+					if !strings.EqualFold(strings.TrimSpace(liveMetaHash), recHash) {
+						return true, fmt.Sprintf("recorded workspace metadata entry %s drifted since verified snapshot", recPath)
+					}
+					continue
+				}
+			}
+			diskHash, exists, err := hashFileMatchingExpectedDigest(sb, norm, recHash)
+			if err != nil || !exists || !strings.EqualFold(diskHash, recHash) {
+				return true, fmt.Sprintf("recorded workspace file %s drifted or missing since verified snapshot", recPath)
+			}
 		}
-		diskHash, exists, err := hashFileMatchingExpectedDigest(sb, norm, recHash)
-		if err != nil || !exists || !strings.EqualFold(diskHash, recHash) {
-			return true, fmt.Sprintf("recorded workspace file %s drifted or missing since verified snapshot", recPath)
+		for _, livePath := range sortedStringMapKeys(liveV2Hashes) {
+			normLive := normalizeRelSlash(livePath)
+			if _, inRecorded := lookupNormalizedFileHash(recordedFileHashes, normLive); !inRecorded {
+				return true, fmt.Sprintf("workspace file %s added since verified snapshot", livePath)
+			}
 		}
-	}
-	for _, livePath := range sortedStringMapKeys(liveV2Hashes) {
-		normLive := normalizeRelSlash(livePath)
-		if _, inRecorded := lookupNormalizedFileHash(recordedHashes, normLive); !inRecorded {
+	} else if len(liveV2Hashes) > 0 {
+		for _, livePath := range sortedStringMapKeys(liveV2Hashes) {
 			return true, fmt.Sprintf("workspace file %s added since verified snapshot", livePath)
 		}
+	}
+
+	for _, recMetaPath := range sortedStringMapKeys(recordedMetaHashes) {
+		recMetaHash := strings.ToLower(strings.TrimSpace(recordedMetaHashes[recMetaPath]))
+		if recMetaHash == "" {
+			return true, fmt.Sprintf("recorded workspace metadata entry %s has empty digest since verified snapshot", recMetaPath)
+		}
+		norm := normalizeRelSlash(recMetaPath)
+		liveMetaHash, inMeta := lookupNormalizedFileHash(liveMetaHashes, norm)
+		if !inMeta || !strings.EqualFold(strings.TrimSpace(liveMetaHash), recMetaHash) {
+			return true, fmt.Sprintf("recorded workspace metadata entry %s drifted or missing since verified snapshot", recMetaPath)
+		}
+	}
+	for _, liveMetaPath := range sortedStringMapKeys(liveMetaHashes) {
+		normLive := normalizeRelSlash(liveMetaPath)
+		if _, inRecordedMeta := lookupNormalizedFileHash(recordedMetaHashes, normLive); inRecordedMeta {
+			continue
+		}
+		if !isNative {
+			if _, inRecordedLegacy := lookupNormalizedFileHash(recordedFileHashes, normLive); inRecordedLegacy {
+				continue
+			}
+		}
+		return true, fmt.Sprintf("workspace metadata entry %s added since verified snapshot", liveMetaPath)
 	}
 	return false, ""
 }
@@ -1855,7 +1943,8 @@ func isPriorFormatV2WorkspaceRecord(
 	implSnapSHA string,
 	implSnapFormat string,
 	implFileHashes map[string]string,
-	liveFullHashes map[string]string,
+	liveSnap workspaceSnapshot,
+	liveTrackedHashes map[string]string,
 ) bool {
 	if strings.TrimSpace(implSnapFormat) == taskSnapshotFormatV2Native {
 		return false
@@ -1863,13 +1952,16 @@ func isPriorFormatV2WorkspaceRecord(
 	if len(affectedFiles) != 0 || !sandbox.IsV2WorkspaceFingerprint(implSnapSHA) || len(implFileHashes) == 0 {
 		return false
 	}
+	if liveSnap.legacySparseFingerprint != "" && strings.TrimSpace(implSnapSHA) == liveSnap.legacySparseFingerprint {
+		return true
+	}
 	for rawPath, recDigest := range implFileHashes {
 		norm, ok := isEligibleRecordedWorkspacePath(sb, rawPath)
 		if !ok {
 			continue
 		}
 		recLow := strings.ToLower(strings.TrimSpace(recDigest))
-		liveHash, inLive := lookupNormalizedFileHash(liveFullHashes, norm)
+		liveHash, inLive := lookupNormalizedFileHash(liveTrackedHashes, norm)
 		if !inLive {
 			return true
 		}
@@ -1882,7 +1974,7 @@ func isPriorFormatV2WorkspaceRecord(
 }
 
 func isPriorFormatV2TaskRecord(sb *sandbox.Sandbox, t types.ImprovementTask, liveSnap workspaceSnapshot) bool {
-	return isPriorFormatV2WorkspaceRecord(sb, t.AffectedFiles, t.ImplementedSnapshotSHA, t.ImplementedSnapshotFormat, t.ImplementedFileHashes, liveSnap.fullFileHashes)
+	return isPriorFormatV2WorkspaceRecord(sb, t.AffectedFiles, t.ImplementedSnapshotSHA, t.ImplementedSnapshotFormat, t.ImplementedFileHashes, liveSnap, liveSnap.fullFileHashes)
 }
 
 func pathHasSkippedAncestorDir(sb *sandbox.Sandbox, relPath string) bool {
@@ -1918,11 +2010,14 @@ func pathHasSkippedAncestorDir(sb *sandbox.Sandbox, relPath string) bool {
 func detectWorkspaceWideBaselineDelta(
 	sb *sandbox.Sandbox,
 	liveSnap workspaceSnapshot,
+	baselineSnapFormat string,
 	baselineFileHashes map[string]string,
+	baselineMetaHashes map[string]string,
 ) (string, bool, error) {
-	if sb == nil || len(baselineFileHashes) == 0 {
+	if sb == nil || (len(baselineFileHashes) == 0 && len(baselineMetaHashes) == 0) {
 		return "", false, nil
 	}
+	isNative := strings.TrimSpace(baselineSnapFormat) == taskSnapshotFormatV2Native
 	rawCache := make(map[string]string)
 	gitBlobCache := make(map[string]string)
 	changed := make(map[string]string)
@@ -1938,6 +2033,14 @@ func detectWorkspaceWideBaselineDelta(
 				changed[norm] = strings.ToLower(strings.TrimSpace(liveHash))
 			}
 			continue
+		}
+		if !isNative {
+			if liveMetaHash, inMeta := lookupNormalizedFileHash(liveSnap.metadataHashes, norm); inMeta {
+				if baseHash == "" || !strings.EqualFold(strings.TrimSpace(liveMetaHash), baseHash) {
+					changed[norm] = strings.ToLower(strings.TrimSpace(liveMetaHash))
+				}
+				continue
+			}
 		}
 		diskHash, exists, err := hashFileMatchingExpectedDigest(sb, norm, baseHash)
 		if err != nil {
@@ -1962,6 +2065,37 @@ func detectWorkspaceWideBaselineDelta(
 		}
 	}
 
+	for _, rawMetaPath := range sortedStringMapKeys(baselineMetaHashes) {
+		norm, ok := isEligibleRecordedWorkspacePath(sb, rawMetaPath)
+		if !ok {
+			continue
+		}
+		baseMeta := strings.ToLower(strings.TrimSpace(baselineMetaHashes[rawMetaPath]))
+		if liveMeta, inMeta := lookupNormalizedFileHash(liveSnap.metadataHashes, norm); inMeta {
+			if baseMeta == "" || !strings.EqualFold(strings.TrimSpace(liveMeta), baseMeta) {
+				changed[norm] = strings.ToLower(strings.TrimSpace(liveMeta))
+			}
+			continue
+		}
+		changed[norm] = "<deleted>"
+	}
+
+	for _, liveMetaPath := range sortedStringMapKeys(liveSnap.metadataHashes) {
+		normLive, ok := isEligibleRecordedWorkspacePath(sb, liveMetaPath)
+		if !ok {
+			continue
+		}
+		if _, inBaseMeta := lookupNormalizedFileHash(baselineMetaHashes, normLive); inBaseMeta {
+			continue
+		}
+		if !isNative {
+			if _, inBaseLegacy := lookupNormalizedFileHash(baselineFileHashes, normLive); inBaseLegacy {
+				continue
+			}
+		}
+		changed[normLive] = strings.ToLower(strings.TrimSpace(liveSnap.metadataHashes[liveMetaPath]))
+	}
+
 	if len(changed) == 0 {
 		return "", false, nil
 	}
@@ -1980,20 +2114,28 @@ func recordedWorkspaceMatchesSnapshot(
 	recordedSnapSHA string,
 	recordedSnapFormat string,
 	recordedFileHashes map[string]string,
+	recordedMetaHashes map[string]string,
+	liveSnap workspaceSnapshot,
 	liveImplSHA string,
 	liveTrackedHashes map[string]string,
+	liveTrackedMeta map[string]string,
 ) (map[string]string, bool) {
 	recordedSnapSHA = strings.TrimSpace(recordedSnapSHA)
-	implFileCheckRequired := sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) || len(recordedFileHashes) > 0
+	isNative := strings.TrimSpace(recordedSnapFormat) == taskSnapshotFormatV2Native
+	implFileCheckRequired := sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) || len(recordedFileHashes) > 0 || len(recordedMetaHashes) > 0
 	if !implFileCheckRequired {
 		return nil, liveImplSHA == recordedSnapSHA
 	}
-	if len(recordedFileHashes) == 0 {
-		return nil, liveImplSHA == recordedSnapSHA && len(liveTrackedHashes) == 0
+	if len(recordedFileHashes) == 0 && len(recordedMetaHashes) == 0 {
+		return nil, liveImplSHA == recordedSnapSHA && len(liveTrackedHashes) == 0 && len(liveTrackedMeta) == 0
 	}
-	priorFormatV2 := isPriorFormatV2WorkspaceRecord(sb, affectedFiles, recordedSnapSHA, recordedSnapFormat, recordedFileHashes, liveTrackedHashes)
-	if len(affectedFiles) > 0 || !sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) || !priorFormatV2 {
+	priorFormatV2 := isPriorFormatV2WorkspaceRecord(sb, affectedFiles, recordedSnapSHA, recordedSnapFormat, recordedFileHashes, liveSnap, liveTrackedHashes)
+	if len(affectedFiles) > 0 || !sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) {
 		if liveImplSHA != recordedSnapSHA {
+			return nil, false
+		}
+	} else if !priorFormatV2 {
+		if !snapshotFingerprintMatchesForFormat(liveSnap, recordedSnapSHA, recordedSnapFormat) {
 			return nil, false
 		}
 	}
@@ -2017,6 +2159,14 @@ func recordedWorkspaceMatchesSnapshot(
 		if len(affectedFiles) > 0 {
 			return nil, false
 		}
+		if !isNative {
+			if liveMetaHash, inMeta := lookupNormalizedFileHash(liveTrackedMeta, norm); inMeta {
+				if !strings.EqualFold(strings.TrimSpace(liveMetaHash), recHash) {
+					return nil, false
+				}
+				continue
+			}
+		}
 		diskHash, exists, err := hashFileMatchingExpectedDigest(sb, norm, recHash)
 		if err != nil || !exists || !strings.EqualFold(diskHash, recHash) {
 			return nil, false
@@ -2029,6 +2179,30 @@ func recordedWorkspaceMatchesSnapshot(
 		if _, inRecorded := lookupNormalizedFileHash(recordedFileHashes, normLive); !inRecorded {
 			return nil, false
 		}
+	}
+
+	for _, recMetaPath := range sortedStringMapKeys(recordedMetaHashes) {
+		recMetaHash := strings.ToLower(strings.TrimSpace(recordedMetaHashes[recMetaPath]))
+		if recMetaHash == "" {
+			return nil, false
+		}
+		norm := normalizeRelSlash(recMetaPath)
+		liveMetaHash, inMeta := lookupNormalizedFileHash(liveTrackedMeta, norm)
+		if !inMeta || !strings.EqualFold(strings.TrimSpace(liveMetaHash), recMetaHash) {
+			return nil, false
+		}
+	}
+	for _, liveMetaPath := range sortedStringMapKeys(liveTrackedMeta) {
+		normLive := normalizeRelSlash(liveMetaPath)
+		if _, inRecordedMeta := lookupNormalizedFileHash(recordedMetaHashes, normLive); inRecordedMeta {
+			continue
+		}
+		if !isNative {
+			if _, inRecordedLegacy := lookupNormalizedFileHash(recordedFileHashes, normLive); inRecordedLegacy {
+				continue
+			}
+		}
+		return nil, false
 	}
 	return extraDiskHashes, true
 }
@@ -2135,6 +2309,13 @@ func extractTrackedFileHashes(affectedFiles []string, fullFileHashes map[string]
 		}
 	}
 	return out
+}
+
+func extractTrackedMetadataHashes(affectedFiles []string, metaHashes map[string]string) map[string]string {
+	if len(affectedFiles) > 0 || len(metaHashes) == 0 {
+		return nil
+	}
+	return types.CloneStringMap(metaHashes)
 }
 
 func normalizeTaskAffectedFiles(raw []string, normWS string) ([]string, error) {
@@ -2336,6 +2517,9 @@ func verifyIndependentReReviewProof(
 	}
 
 	evaluatedSHA256 := map[string]string{}
+	evaluatedMetaHashes := map[string]string{}
+	evaluatedDeletions := map[string]bool{}
+	inspectedGitDiffPaths := map[string]bool{}
 	var effectiveModels []string
 	for _, alias := range contributingAliases {
 		rs := rrSess.Reviewers[alias]
@@ -2345,9 +2529,23 @@ func verifyIndependentReReviewProof(
 			revProv = strings.TrimSpace(rs.Model.Provider)
 			revModel = strings.TrimSpace(rs.Model.Model)
 			for rel, h := range rs.EvaluatedCitedHashes {
-				if strings.TrimSpace(h) != "" {
-					evaluatedSHA256[rel] = strings.ToLower(strings.TrimSpace(h))
+				lowH := strings.ToLower(strings.TrimSpace(h))
+				if lowH == "" {
+					continue
 				}
+				normRel := normalizeRelSlash(rel)
+				if lowH == "<missing>" {
+					evaluatedDeletions[normRel] = true
+					continue
+				}
+				if isMetadataDigest(lowH) {
+					if prev, conflict := evaluatedMetaHashes[normRel]; conflict && !metadataDigestsMatch(prev, lowH) {
+						return types.EvidenceReference{}, types.TaskVerificationProof{}, fmt.Errorf("%w: re-review recorded conflicting metadata digests for %q", collab.ErrSnapshotMaterializationMismatch, normRel)
+					}
+					evaluatedMetaHashes[normRel] = lowH
+					continue
+				}
+				evaluatedSHA256[rel] = lowH
 			}
 			for rel, h := range rs.EvaluatedArtifactHashes {
 				if strings.TrimSpace(h) != "" {
@@ -2357,6 +2555,15 @@ func verifyIndependentReReviewProof(
 			for _, vc := range rs.VerifiedStage1Citations {
 				if strings.TrimSpace(vc.Path) != "" && strings.TrimSpace(vc.ContentSHA256) != "" {
 					evaluatedSHA256[vc.Path] = strings.ToLower(strings.TrimSpace(vc.ContentSHA256))
+				}
+			}
+			for _, tc := range rs.ToolCalls {
+				if strings.EqualFold(strings.TrimSpace(tc.Tool), "git_diff") && strings.TrimSpace(tc.Error) == "" {
+					for _, p := range tc.PathsInspected {
+						if norm := normalizeRelSlash(p); norm != "" && norm != "." {
+							inspectedGitDiffPaths[norm] = true
+						}
+					}
 				}
 			}
 		}
@@ -2384,7 +2591,12 @@ func verifyIndependentReReviewProof(
 	}
 
 	// Verify snapshot binding of rrSess against current live snapshot S_verify (F-005: full affected/changed coverage).
-	if err := verifyReReviewSnapshotBinding(ctx, sb, rrSess, task, liveSnap, evaluatedSHA256); err != nil {
+	if err := verifyReReviewSnapshotBinding(ctx, sb, rrSess, task, liveSnap, reReviewInspectedEvidence{
+		evaluatedSHA256:       evaluatedSHA256,
+		evaluatedMetaHashes:   evaluatedMetaHashes,
+		evaluatedDeletions:    evaluatedDeletions,
+		inspectedGitDiffPaths: inspectedGitDiffPaths,
+	}); err != nil {
 		return types.EvidenceReference{}, types.TaskVerificationProof{}, err
 	}
 
@@ -3038,14 +3250,48 @@ func stringBoolSetsEqual(a, b map[string]bool) bool {
 	return true
 }
 
+type reReviewInspectedEvidence struct {
+	evaluatedSHA256       map[string]string
+	evaluatedMetaHashes   map[string]string
+	evaluatedDeletions    map[string]bool
+	inspectedGitDiffPaths map[string]bool
+}
+
+func isMetadataDigest(digest string) bool {
+	low := strings.ToLower(strings.TrimSpace(digest))
+	return strings.HasPrefix(low, "git:") ||
+		strings.HasPrefix(low, "160000:") ||
+		strings.HasPrefix(low, "sym:") ||
+		strings.HasPrefix(low, "gitlink:")
+}
+
+func normalizeMetadataDigestForCompare(digest string) string {
+	low := strings.ToLower(strings.TrimSpace(digest))
+	if strings.HasPrefix(low, "160000:") {
+		return "git:" + strings.TrimPrefix(low, "160000:")
+	}
+	return low
+}
+
+func metadataDigestsMatch(a, b string) bool {
+	na := normalizeMetadataDigestForCompare(a)
+	nb := normalizeMetadataDigestForCompare(b)
+	return na != "" && na == nb
+}
+
 func verifyReReviewSnapshotBinding(
 	ctx context.Context,
 	sb *sandbox.Sandbox,
 	rrSess *persistence.Session,
 	task types.ImprovementTask,
 	liveSnap workspaceSnapshot,
-	evaluatedSHA256 map[string]string,
+	ev reReviewInspectedEvidence,
 ) error {
+	evaluatedSHA256 := ev.evaluatedSHA256
+	evaluatedMetaHashes := ev.evaluatedMetaHashes
+	evaluatedDeletions := ev.evaluatedDeletions
+	inspectedGitDiffPaths := ev.inspectedGitDiffPaths
+
 	effectiveLiveHashes := types.CloneStringMap(liveSnap.fullFileHashes)
 	if effectiveLiveHashes == nil {
 		effectiveLiveHashes = map[string]string{}
@@ -3059,7 +3305,7 @@ func verifyReReviewSnapshotBinding(
 	liveRawCache := map[string]string{}
 	gitBlobCache := map[string]string{}
 
-	// 1. Any explicit SHA-256 evaluated hashes on rrSess must NOT disagree with live files.
+	// 1. Any explicit SHA-256 or metadata evaluated hashes on rrSess must NOT disagree with live workspace.
 	for rel, evalHash := range evaluatedSHA256 {
 		if liveRaw, ok := resolveLiveRawSHA256(sb, liveRawCache, effectiveLiveHashes, rel); ok {
 			if !strings.EqualFold(liveRaw, evalHash) {
@@ -3067,6 +3313,24 @@ func verifyReReviewSnapshotBinding(
 			}
 		} else if len(task.AffectedFiles) == 0 || slices.Contains(task.AffectedFiles, normalizeRelSlash(rel)) {
 			return fmt.Errorf("%w: re-review evaluated file %q which is missing from live workspace", collab.ErrSnapshotMaterializationMismatch, rel)
+		}
+	}
+	for rel, evalMeta := range evaluatedMetaHashes {
+		if liveMeta, ok := lookupNormalizedFileHash(liveSnap.metadataHashes, rel); ok {
+			if !metadataDigestsMatch(evalMeta, liveMeta) {
+				return fmt.Errorf("%w: re-review evaluated outdated metadata %q (rereview=%s, live=%s)", collab.ErrSnapshotMaterializationMismatch, rel, truncateHex(evalMeta), truncateHex(liveMeta))
+			}
+		} else if len(task.AffectedFiles) == 0 || slices.Contains(task.AffectedFiles, normalizeRelSlash(rel)) {
+			return fmt.Errorf("%w: re-review evaluated metadata %q which is missing from live workspace", collab.ErrSnapshotMaterializationMismatch, rel)
+		}
+	}
+	for rel := range evaluatedDeletions {
+		if len(task.AffectedFiles) == 0 || slices.Contains(task.AffectedFiles, normalizeRelSlash(rel)) {
+			_, inLiveFiles := lookupNormalizedFileHash(effectiveLiveHashes, rel)
+			_, inLiveMeta := lookupNormalizedFileHash(liveSnap.metadataHashes, rel)
+			if inLiveFiles || inLiveMeta {
+				return fmt.Errorf("%w: re-review evaluated deleted path %q which exists in live workspace", collab.ErrSnapshotMaterializationMismatch, rel)
+			}
 		}
 	}
 
@@ -3100,11 +3364,28 @@ func verifyReReviewSnapshotBinding(
 		return nil
 	}
 
+	isMetadataCoveredByReReview := func(normP, liveMeta string) bool {
+		if !gitState.fullMatch {
+			return false
+		}
+		if evalMeta, hasEval := lookupNormalizedFileHash(evaluatedMetaHashes, normP); hasEval && metadataDigestsMatch(evalMeta, liveMeta) {
+			return true
+		}
+		return inspectedGitDiffPaths[normP]
+	}
+
 	// 3. Unspecified AffectedFiles (F-005): NO single-file shortcut; cover exact baseline->live delta (or full live state on legacy task).
-	if len(task.BaselineFileHashes) == 0 {
-		// Legacy task without BaselineFileHashes (or empty baseline): require every live file covered in evaluatedSHA256
-		// OR full Git-tracked PassBinding covering live HEAD + Tree + dirty files + any ignored/extra live files.
-		if len(effectiveLiveHashes) > 0 {
+	if len(task.BaselineFileHashes) == 0 && len(task.BaselineMetadataHashes) == 0 {
+		// Legacy task without BaselineFileHashes/BaselineMetadataHashes (or empty baseline): require every live file covered in evaluatedSHA256
+		// OR full Git-tracked PassBinding covering live HEAD + Tree + dirty files + any ignored/extra live files + live metadata.
+		allMetaCovered := true
+		for p, liveMeta := range liveSnap.metadataHashes {
+			if !isMetadataCoveredByReReview(normalizeRelSlash(p), liveMeta) {
+				allMetaCovered = false
+				break
+			}
+		}
+		if allMetaCovered && len(effectiveLiveHashes) > 0 {
 			allLiveCovered := true
 			for p := range effectiveLiveHashes {
 				liveRaw, hasLive := resolveLiveRawSHA256(sb, liveRawCache, effectiveLiveHashes, p)
@@ -3117,7 +3398,7 @@ func verifyReReviewSnapshotBinding(
 				return nil
 			}
 		}
-		if gitState.fullMatch {
+		if allMetaCovered && gitState.fullMatch {
 			allIgnoredCovered := true
 			for p := range effectiveLiveHashes {
 				normP := normalizeRelSlash(p)
@@ -3137,6 +3418,23 @@ func verifyReReviewSnapshotBinding(
 			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, truncateHex(liveSnap.effectiveSHA))
 	}
 
+	isNativeBaseline := strings.TrimSpace(task.BaselineSnapshotFormat) == taskSnapshotFormatV2Native
+	effectiveBaselineMeta := types.CloneStringMap(task.BaselineMetadataHashes)
+	if !isNativeBaseline {
+		for p, h := range task.BaselineFileHashes {
+			if _, inLiveFiles := lookupNormalizedFileHash(effectiveLiveHashes, p); !inLiveFiles {
+				if _, inLiveMeta := lookupNormalizedFileHash(liveSnap.metadataHashes, p); inLiveMeta {
+					if effectiveBaselineMeta == nil {
+						effectiveBaselineMeta = map[string]string{}
+					}
+					if _, exists := lookupNormalizedFileHash(effectiveBaselineMeta, p); !exists {
+						effectiveBaselineMeta[p] = h
+					}
+				}
+			}
+		}
+	}
+
 	var addedOrModified []string
 	for p, liveHash := range effectiveLiveHashes {
 		baseHash, existed := lookupNormalizedFileHash(task.BaselineFileHashes, p)
@@ -3147,18 +3445,44 @@ func verifyReReviewSnapshotBinding(
 	var deleted []string
 	for p := range task.BaselineFileHashes {
 		if _, existsNow := lookupNormalizedFileHash(effectiveLiveHashes, p); !existsNow {
+			if !isNativeBaseline {
+				if _, inMetaNow := lookupNormalizedFileHash(liveSnap.metadataHashes, p); inMetaNow {
+					continue
+				}
+			}
 			deleted = append(deleted, p)
 		}
 	}
+
+	var addedOrModifiedMeta []string
+	for p, liveMeta := range liveSnap.metadataHashes {
+		baseMeta, existed := lookupNormalizedFileHash(effectiveBaselineMeta, p)
+		if !existed || !strings.EqualFold(strings.TrimSpace(baseMeta), strings.TrimSpace(liveMeta)) {
+			addedOrModifiedMeta = append(addedOrModifiedMeta, p)
+		}
+	}
+	var deletedMeta []string
+	for p := range effectiveBaselineMeta {
+		if _, existsNow := lookupNormalizedFileHash(liveSnap.metadataHashes, p); !existsNow {
+			deletedMeta = append(deletedMeta, p)
+		}
+	}
+
 	sort.Strings(addedOrModified)
 	sort.Strings(deleted)
+	sort.Strings(addedOrModifiedMeta)
+	sort.Strings(deletedMeta)
 
-	if len(addedOrModified) == 0 && len(deleted) == 0 {
+	if len(addedOrModified) == 0 && len(deleted) == 0 && len(addedOrModifiedMeta) == 0 && len(deletedMeta) == 0 {
 		return fmt.Errorf("%w: no baseline-to-live file changes detected for task %s", collab.ErrSnapshotMaterializationMismatch, task.ID)
 	}
 	if len(deleted) > 0 && !gitState.fullMatch {
 		return fmt.Errorf("%w: re-review audit %s cannot prove deleted workspace files (%s) without Git-tracked PassBinding matching exact live HEAD/Tree/dirty state",
 			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, strings.Join(deleted, ", "))
+	}
+	if len(deletedMeta) > 0 && !gitState.fullMatch {
+		return fmt.Errorf("%w: re-review audit %s cannot prove deleted workspace metadata/gitlink paths (%s) without Git-tracked PassBinding matching exact live HEAD/Tree/dirty state",
+			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, strings.Join(deletedMeta, ", "))
 	}
 
 	var uncovered []string
@@ -3176,6 +3500,25 @@ func verifyReReviewSnapshotBinding(
 	if len(uncovered) > 0 {
 		return fmt.Errorf("%w: re-review audit %s does not cover all changed files since baseline: %s",
 			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, strings.Join(uncovered, ", "))
+	}
+
+	var uncoveredMeta []string
+	for _, p := range addedOrModifiedMeta {
+		normP := normalizeRelSlash(p)
+		liveMeta, hasLiveMeta := lookupNormalizedFileHash(liveSnap.metadataHashes, normP)
+		if !hasLiveMeta || !isMetadataCoveredByReReview(normP, liveMeta) {
+			uncoveredMeta = append(uncoveredMeta, p)
+		}
+	}
+	for _, p := range deletedMeta {
+		normP := normalizeRelSlash(p)
+		if !gitState.fullMatch || (!evaluatedDeletions[normP] && !inspectedGitDiffPaths[normP]) {
+			uncoveredMeta = append(uncoveredMeta, p+" (deleted)")
+		}
+	}
+	if len(uncoveredMeta) > 0 {
+		return fmt.Errorf("%w: re-review audit %s does not cover all changed metadata/gitlink paths since baseline: %s",
+			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, strings.Join(uncoveredMeta, ", "))
 	}
 	return nil
 }

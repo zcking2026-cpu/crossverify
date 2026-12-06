@@ -798,6 +798,13 @@ func TestExpectedPostWriteModesAndPermissionConflictPreservation(t *testing.T) {
 	if !classifyModeConflict(0o644, 0o755) || !classifyModeConflict(0o755, 0o644) {
 		t.Fatal("expected 0644 vs 0755 to report mode conflict")
 	}
+	// Platform-independent Windows read-only bit (0o200) comparison check.
+	if classifyWindowsReadOnlyConflict(0o644, 0o666) || classifyWindowsReadOnlyConflict(0o666, 0o666) || classifyWindowsReadOnlyConflict(0o444, 0o444) {
+		t.Fatal("matching Windows writable/read-only states should not report conflict")
+	}
+	if !classifyWindowsReadOnlyConflict(0o644, 0o444) || !classifyWindowsReadOnlyConflict(0o666, 0o444) || !classifyWindowsReadOnlyConflict(0o444, 0o666) {
+		t.Fatal("differing Windows writable/read-only states (0o200 bit) should report conflict")
+	}
 
 	t.Run("compute_expected_post_write_modes_and_validation", func(t *testing.T) {
 		ws := t.TempDir()
@@ -809,6 +816,14 @@ func TestExpectedPostWriteModesAndPermissionConflictPreservation(t *testing.T) {
 		}
 		if err := os.WriteFile(filepath.Join(ws, "remove.txt"), []byte("del\n"), 0o600); err != nil {
 			t.Fatalf("write remove.txt: %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(filepath.Join(ws, "script.sh"), 0o755); err != nil {
+				t.Fatalf("chmod script.sh: %v", err)
+			}
+			if err := os.Chmod(filepath.Join(ws, "plain.txt"), 0o644); err != nil {
+				t.Fatalf("chmod plain.txt: %v", err)
+			}
 		}
 
 		sb, err := New(ws, nil, nil)
@@ -826,8 +841,12 @@ func TestExpectedPostWriteModesAndPermissionConflictPreservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeExpectedPostWriteModes: %v", err)
 		}
-		if modes["created.sh"] != 0o644 {
-			t.Fatalf("expected created.sh mode 0644, got %#o", modes["created.sh"])
+		wantCreatedMode, err := probeEffectiveCreateMode(0o644)
+		if err != nil {
+			t.Fatalf("probeEffectiveCreateMode: %v", err)
+		}
+		if modes["created.sh"] != wantCreatedMode {
+			t.Fatalf("expected created.sh mode %#o, got %#o", wantCreatedMode, modes["created.sh"])
 		}
 		if _, hasDel := modes["remove.txt"]; hasDel {
 			t.Fatalf("deleted target should not appear in ExpectedPostWriteModes: %+v", modes)
@@ -1034,8 +1053,12 @@ func TestExpectedPostWriteModesAndPermissionConflictPreservation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ComputeExpectedPostWriteModes: %v", err)
 			}
-			if expModes["script.sh"] != 0o644 || expModes["shared.txt"] != 0o775 || expModes["new.txt"] != 0o644 {
-				t.Fatalf("unexpected pre-write modes: %+v", expModes)
+			wantNewMode, err := probeEffectiveCreateMode(0o644)
+			if err != nil {
+				t.Fatalf("probeEffectiveCreateMode: %v", err)
+			}
+			if expModes["script.sh"] != 0o644 || expModes["shared.txt"] != 0o775 || expModes["new.txt"] != wantNewMode {
+				t.Fatalf("unexpected pre-write modes: %+v (want new.txt=%#o)", expModes, wantNewMode)
 			}
 			bundlePath := filepath.Join(parent, "unix-bundle.json")
 			_, bundleSHA, err := CreateVerifiedBackupBundle(sb, targets, bundlePath)
@@ -1105,6 +1128,243 @@ func TestExpectedPostWriteModesAndPermissionConflictPreservation(t *testing.T) {
 			}
 			if _, err := os.Lstat(filepath.Join(ws, "new.txt")); !os.IsNotExist(err) {
 				t.Fatalf("expected new.txt removed on rollback, err=%v", err)
+			}
+		})
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Run("windows_real_readonly_attribute_conflict_detection", func(t *testing.T) {
+			parent := t.TempDir()
+			ws := filepath.Join(parent, "ws")
+			if err := os.MkdirAll(ws, 0o755); err != nil {
+				t.Fatalf("mkdir ws: %v", err)
+			}
+			origA := []byte("a-v1\n")
+			origB := []byte("b-v1\n")
+			aPath := filepath.Join(ws, "a.txt")
+			bPath := filepath.Join(ws, "b.txt")
+			if err := os.WriteFile(aPath, origA, 0o644); err != nil {
+				t.Fatalf("write a.txt: %v", err)
+			}
+			if err := os.WriteFile(bPath, origB, 0o644); err != nil {
+				t.Fatalf("write b.txt: %v", err)
+			}
+
+			sb, err := New(ws, nil, nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			edits := []types.FileEditOp{
+				{Path: "a.txt", Action: "modify", Content: "a-v2\n"},
+				{Path: "b.txt", Action: "modify", Content: "b-v2\n"},
+			}
+			norm, targets, err := ValidateAndNormalizeFileEdits(sb, edits)
+			if err != nil {
+				t.Fatalf("ValidateAndNormalizeFileEdits: %v", err)
+			}
+			_, _, preHashes, postHashes, err := ComputeBaseManifestAndStagedPatchSHA(sb, norm)
+			if err != nil {
+				t.Fatalf("ComputeBaseManifestAndStagedPatchSHA: %v", err)
+			}
+			expModes, err := ComputeExpectedPostWriteModes(sb, norm)
+			if err != nil {
+				t.Fatalf("ComputeExpectedPostWriteModes: %v", err)
+			}
+			bundlePath := filepath.Join(parent, "win-bundle.json")
+			_, bundleSHA, err := CreateVerifiedBackupBundle(sb, targets, bundlePath)
+			if err != nil {
+				t.Fatalf("CreateVerifiedBackupBundle: %v", err)
+			}
+			if err := ApplyEditsToWorkspaceAtomic(sb, norm, preHashes); err != nil {
+				t.Fatalf("ApplyEditsToWorkspaceAtomic: %v", err)
+			}
+
+			intent := types.PromotionIntent{
+				AttemptID:               "att-win-ro",
+				Status:                  types.PromotionIntentPromoting,
+				TargetFiles:             targets,
+				PreWriteHashes:          preHashes,
+				ExpectedPostWriteHashes: postHashes,
+				ExpectedPostWriteModes:  expModes,
+				BackupBundlePath:        bundlePath,
+				BackupBundleSHA256:      bundleSHA,
+			}
+
+			// Before marking read-only, real defaultPromotionTargetModeConflict must classify both as APPLIED.
+			cleanEntries, err := ClassifyPromotionTargets(sb, intent)
+			if err != nil {
+				t.Fatalf("ClassifyPromotionTargets before chmod: %v", err)
+			}
+			for _, e := range cleanEntries {
+				if e.Classification != "APPLIED" {
+					t.Fatalf("expected %q APPLIED before read-only chmod, got %+v", e.Path, e)
+				}
+			}
+
+			// Mark a.txt read-only via Windows FILE_ATTRIBUTE_READONLY (0o444) without changing bytes.
+			if err := os.Chmod(aPath, 0o444); err != nil {
+				t.Fatalf("chmod 0444 a.txt: %v", err)
+			}
+			defer func() { _ = os.Chmod(aPath, 0o644) }()
+
+			entries, hasConflicts, err := RollbackFromVerifiedBackupBundle(sb, intent)
+			if err != nil {
+				t.Fatalf("RollbackFromVerifiedBackupBundle: %v", err)
+			}
+			if !hasConflicts {
+				t.Fatalf("expected hasConflicts=true when a.txt is read-only, got %+v", entries)
+			}
+			byPath := map[string]string{}
+			for _, e := range entries {
+				byPath[e.Path] = e.Classification
+			}
+			if byPath["a.txt"] != "CONFLICTED" || byPath["b.txt"] != "APPLIED" {
+				t.Fatalf("unexpected Windows rollback classifications: %+v", entries)
+			}
+			if b, err := os.ReadFile(aPath); err != nil || string(b) != "a-v2\n" {
+				t.Fatalf("read-only conflicted a.txt was altered: %q err=%v", string(b), err)
+			}
+			if info, err := os.Lstat(aPath); err != nil || info.Mode().Perm()&0o200 != 0 {
+				t.Fatalf("expected a.txt to remain read-only (0o200 cleared), got perm=%#o err=%v", info.Mode().Perm(), err)
+			}
+			if b, err := os.ReadFile(bPath); err != nil || !bytes.Equal(b, origB) {
+				t.Fatalf("b.txt was not restored cleanly: %q err=%v", string(b), err)
+			}
+		})
+
+		t.Run("windows_create_modify_writeFileAtomic_and_bidirectional_mode_conflict", func(t *testing.T) {
+			parent := t.TempDir()
+			ws := filepath.Join(parent, "ws")
+			if err := os.MkdirAll(ws, 0o755); err != nil {
+				t.Fatalf("mkdir ws: %v", err)
+			}
+			origMod := []byte("existing-v1\n")
+			modPath := filepath.Join(ws, "existing.txt")
+			if err := os.WriteFile(modPath, origMod, 0o644); err != nil {
+				t.Fatalf("write existing.txt: %v", err)
+			}
+
+			sb, err := New(ws, nil, nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			edits := []types.FileEditOp{
+				{Path: "existing.txt", Action: "modify", Content: "existing-v2\n"},
+				{Path: "created_ro.txt", Action: "create", Content: "created-ro\n"},
+				{Path: "created_rw.txt", Action: "create", Content: "created-rw\n"},
+			}
+			norm, targets, err := ValidateAndNormalizeFileEdits(sb, edits)
+			if err != nil {
+				t.Fatalf("ValidateAndNormalizeFileEdits: %v", err)
+			}
+			_, _, preHashes, postHashes, err := ComputeBaseManifestAndStagedPatchSHA(sb, norm)
+			if err != nil {
+				t.Fatalf("ComputeBaseManifestAndStagedPatchSHA: %v", err)
+			}
+			expModes, err := ComputeExpectedPostWriteModes(sb, norm)
+			if err != nil {
+				t.Fatalf("ComputeExpectedPostWriteModes: %v", err)
+			}
+			if expModes["created_ro.txt"] != 0o644 || expModes["created_rw.txt"] != 0o644 || expModes["existing.txt"]&0o200 == 0 {
+				t.Fatalf("unexpected Windows ComputeExpectedPostWriteModes: %+v", expModes)
+			}
+			bundlePath := filepath.Join(parent, "win-create-bundle.json")
+			_, bundleSHA, err := CreateVerifiedBackupBundle(sb, targets, bundlePath)
+			if err != nil {
+				t.Fatalf("CreateVerifiedBackupBundle: %v", err)
+			}
+			if err := ApplyEditsToWorkspaceAtomic(sb, norm, preHashes); err != nil {
+				t.Fatalf("ApplyEditsToWorkspaceAtomic: %v", err)
+			}
+
+			createdROPath := filepath.Join(ws, "created_ro.txt")
+			createdRWPath := filepath.Join(ws, "created_rw.txt")
+			for _, p := range []string{modPath, createdROPath, createdRWPath} {
+				info, lerr := os.Lstat(p)
+				if lerr != nil || info.Mode().Perm()&0o200 == 0 {
+					t.Fatalf("expected promoted file %q to be writable, info=%v err=%v", p, info, lerr)
+				}
+			}
+
+			intent := types.PromotionIntent{
+				AttemptID:               "att-win-create-ro",
+				Status:                  types.PromotionIntentPromoting,
+				TargetFiles:             targets,
+				PreWriteHashes:          preHashes,
+				ExpectedPostWriteHashes: postHashes,
+				ExpectedPostWriteModes:  expModes,
+				BackupBundlePath:        bundlePath,
+				BackupBundleSHA256:      bundleSHA,
+			}
+
+			// Verify defaultPromotionTargetModeConflict directly with real FileInfo in both directions.
+			rwInfo, err := os.Lstat(createdRWPath)
+			if err != nil {
+				t.Fatalf("lstat rw: %v", err)
+			}
+			if defaultPromotionTargetModeConflict(0o644, rwInfo) {
+				t.Fatal("expected 0o644 vs writable FileInfo (0o666) to match on Windows")
+			}
+			if !defaultPromotionTargetModeConflict(0o444, rwInfo) {
+				t.Fatal("expected 0o444 vs writable FileInfo (0o666) to detect conflict on Windows")
+			}
+			if defaultPromotionTargetModeConflict(0o644, nil) {
+				t.Fatal("expected nil FileInfo to return false")
+			}
+
+			if err := os.Chmod(createdROPath, 0o444); err != nil {
+				t.Fatalf("chmod 0444 created_ro.txt: %v", err)
+			}
+			defer func() { _ = os.Chmod(createdROPath, 0o644) }()
+
+			roInfo, err := os.Lstat(createdROPath)
+			if err != nil {
+				t.Fatalf("lstat ro: %v", err)
+			}
+			if !defaultPromotionTargetModeConflict(0o644, roInfo) {
+				t.Fatal("expected 0o644 vs read-only FileInfo (0o444) to detect conflict on Windows")
+			}
+			if defaultPromotionTargetModeConflict(0o444, roInfo) {
+				t.Fatal("expected 0o444 vs read-only FileInfo (0o444) to match on Windows")
+			}
+
+			entries, hasConflicts, err := RollbackFromVerifiedBackupBundle(sb, intent)
+			if err != nil {
+				t.Fatalf("RollbackFromVerifiedBackupBundle: %v", err)
+			}
+			if !hasConflicts {
+				t.Fatalf("expected hasConflicts=true, got %+v", entries)
+			}
+			byPath := map[string]string{}
+			for _, e := range entries {
+				byPath[e.Path] = e.Classification
+			}
+			if byPath["created_ro.txt"] != "CONFLICTED" || byPath["created_rw.txt"] != "APPLIED" || byPath["existing.txt"] != "APPLIED" {
+				t.Fatalf("unexpected rollback classifications: %+v", entries)
+			}
+			if b, err := os.ReadFile(createdROPath); err != nil || string(b) != "created-ro\n" {
+				t.Fatalf("read-only created_ro.txt was modified or deleted: %q err=%v", string(b), err)
+			}
+			if info, err := os.Lstat(createdROPath); err != nil || info.Mode().Perm()&0o200 != 0 {
+				t.Fatalf("created_ro.txt did not stay read-only: %#o err=%v", info.Mode().Perm(), err)
+			}
+			if _, err := os.Lstat(createdRWPath); !os.IsNotExist(err) {
+				t.Fatalf("expected created_rw.txt removed on rollback, err=%v", err)
+			}
+			if b, err := os.ReadFile(modPath); err != nil || !bytes.Equal(b, origMod) {
+				t.Fatalf("existing.txt not restored: %q err=%v", string(b), err)
+			}
+
+			// Direct writeFileAtomic verification on Windows (new file + replace).
+			atomicTarget := filepath.Join(parent, "direct_atomic.txt")
+			if err := writeFileAtomic(atomicTarget, []byte("v1"), 0o644, false); err != nil {
+				t.Fatalf("writeFileAtomic create: %v", err)
+			}
+			if err := writeFileAtomic(atomicTarget, []byte("v2"), 0o666, true); err != nil {
+				t.Fatalf("writeFileAtomic replace: %v", err)
+			}
+			if b, err := os.ReadFile(atomicTarget); err != nil || string(b) != "v2" {
+				t.Fatalf("direct_atomic.txt content mismatch: %q err=%v", string(b), err)
 			}
 		})
 	}

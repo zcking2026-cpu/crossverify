@@ -1715,3 +1715,549 @@ func TestSynthesizeAdvisoryEvidenceAndImpactQuotedLiterals(t *testing.T) {
 		t.Fatalf("matching qualifiers and matching Evidence/CounterexampleOrImpact literals must cluster as RelationDuplicate, got %+v", synMatch.AdvisoryLinks)
 	}
 }
+
+func TestSynthesizeAdvisoryOrderedAndDirectionalClauses(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+		"gemini": "google/gemini-2.5-pro",
+	}
+
+	// 1. Reversed operands with identical bag-of-tokens & qualifiers MUST emit RelationConflict and never cluster.
+	for _, tc := range []struct {
+		name string
+		sumA string
+		sumB string
+	}{
+		{
+			name: "before_operand_reversal",
+			sumA: "Publisher starts before subscriber",
+			sumB: "Subscriber starts before publisher",
+		},
+		{
+			name: "above_operand_reversal",
+			sumA: "Cache checked above auth layer",
+			sumB: "Auth layer checked above cache",
+		},
+		{
+			name: "greater_than_reversal",
+			sumA: "Response size is greater than limit",
+			sumB: "Limit is greater than response size",
+		},
+		{
+			name: "from_to_reversal",
+			sumA: "Copy data from primary to replica",
+			sumB: "Copy data from replica to primary",
+		},
+		{
+			name: "instead_of_reversal",
+			sumA: "Use mutex instead of channel",
+			sumB: "Use channel instead of mutex",
+		},
+		{
+			name: "until_reversal",
+			sumA: "Block writes until handshake finishes",
+			sumB: "Handshake finishes until block writes",
+		},
+		{
+			name: "inside_reversal",
+			sumA: "Lock acquired inside retry loop",
+			sumB: "Retry loop inside lock acquired",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {
+						Verdict:  types.VerdictFail,
+						Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: tc.sumA}},
+					},
+					"codex": {
+						Verdict:  types.VerdictFail,
+						Findings: []types.Finding{{ID: "C-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: tc.sumB}},
+					},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			for _, rel := range syn.AdvisoryLinks {
+				if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+					t.Fatalf("%s: reversed directional operands must never cluster as duplicate/refinement: %+v", tc.name, rel)
+				}
+			}
+			if len(syn.AdvisoryLinks) != 1 || syn.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+				t.Fatalf("%s: expected 1 RelationConflict, got %+v", tc.name, syn.AdvisoryLinks)
+			}
+		})
+	}
+
+	// 2. Semantic equivalents using inverse connectors or identical phrasing corroborate cleanly without false conflict.
+	for _, tc := range []struct {
+		name     string
+		fA       types.Finding
+		fB       types.Finding
+		wantKind types.FindingRelationKind
+	}{
+		{
+			name:     "before_vs_after_inverse_equivalent",
+			fA:       types.Finding{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Publisher starts before subscriber"},
+			fB:       types.Finding{ID: "C-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Subscriber starts after publisher"},
+			wantKind: types.RelationDuplicate,
+		},
+		{
+			name:     "before_identical",
+			fA:       types.Finding{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Publisher starts before subscriber"},
+			fB:       types.Finding{ID: "C-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Publisher starts before subscriber"},
+			wantKind: types.RelationDuplicate,
+		},
+		{
+			name:     "above_vs_below_inverse_equivalent",
+			fA:       types.Finding{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Cache checked above auth layer"},
+			fB:       types.Finding{ID: "C-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Auth layer checked below cache"},
+			wantKind: types.RelationDuplicate,
+		},
+		{
+			name:     "higher_vs_lower_than_equivalent",
+			fA:       types.Finding{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Timeout value is higher than threshold"},
+			fB:       types.Finding{ID: "C-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Threshold is lower than timeout value"},
+			wantKind: types.RelationDuplicate,
+		},
+		{
+			name:     "instead_of_vs_rather_than_equivalent",
+			fA:       types.Finding{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Use mutex instead of channel"},
+			fB:       types.Finding{ID: "C-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Use mutex rather than channel"},
+			wantKind: types.RelationDuplicate,
+		},
+		{
+			name: "summary_symptom_and_minimal_fix_identical_no_self_conflict",
+			fA: types.Finding{
+				ID:         "F-001",
+				Stage:      2,
+				Severity:   types.SeverityHigh,
+				Status:     types.StatusOpen,
+				Location:   "internal/order.go:20",
+				Summary:    "Subscriber starts before publisher",
+				MinimalFix: "Start publisher before subscriber",
+			},
+			fB: types.Finding{
+				ID:         "C-001",
+				Stage:      2,
+				Severity:   types.SeverityHigh,
+				Status:     types.StatusOpen,
+				Location:   "internal/order.go:20",
+				Summary:    "Subscriber starts before publisher",
+				MinimalFix: "Start publisher before subscriber",
+			},
+			wantKind: types.RelationDuplicate,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {Verdict: types.VerdictFail, Findings: []types.Finding{tc.fA}},
+					"codex":  {Verdict: types.VerdictFail, Findings: []types.Finding{tc.fB}},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			if len(syn.AdvisoryLinks) != 1 || syn.AdvisoryLinks[0].RelationKind != tc.wantKind {
+				t.Fatalf("%s: expected 1 %s link, got %+v", tc.name, tc.wantKind, syn.AdvisoryLinks)
+			}
+		})
+	}
+
+	// 3. 3-model separation: semantic equivalents cluster together; reversed order stays out and conflicts.
+	syn3 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {Verdict: types.VerdictFail, Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Publisher starts before subscriber"}}},
+			"gemini": {Verdict: types.VerdictFail, Findings: []types.Finding{{ID: "G-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:21", Summary: "Subscriber starts after publisher"}}},
+			"codex":  {Verdict: types.VerdictFail, Findings: []types.Finding{{ID: "C-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: "Subscriber starts before publisher"}}},
+		},
+		[]string{"claude", "gemini", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	var dupCount, conflictCount int
+	for _, rel := range syn3.AdvisoryLinks {
+		switch rel.RelationKind {
+		case types.RelationDuplicate, types.RelationRefinement:
+			dupCount++
+			if !slices.Equal(rel.FindingIDs, []string{"claude:F-001", "gemini:G-001"}) {
+				t.Fatalf("unexpected duplicate cluster members: %+v", rel)
+			}
+		case types.RelationConflict:
+			conflictCount++
+		}
+	}
+	if dupCount != 1 || conflictCount != 2 {
+		t.Fatalf("expected 1 duplicate cluster {claude,gemini} and 2 conflicts against codex, got %+v", syn3.AdvisoryLinks)
+	}
+
+	// 4. Ambiguous / missing operand roles or asymmetric directional clauses must stay unlinked (never duplicate/refinement).
+	for _, tc := range []struct {
+		name string
+		sumA string
+		sumB string
+	}{
+		{
+			name: "missing_right_operand",
+			sumA: "Starts before",
+			sumB: "Starts before subscriber",
+		},
+		{
+			name: "from_to_missing_right_operand",
+			sumA: "From primary to",
+			sumB: "From primary to replica",
+		},
+		{
+			name: "asymmetric_from_to",
+			sumA: "Copy primary data from primary to replica",
+			sumB: "Copy primary replica data",
+		},
+		{
+			name: "disjoint_right_operands",
+			sumA: "Cache service starts before metrics",
+			sumB: "Cache service starts before logging",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {Verdict: types.VerdictFail, Findings: []types.Finding{{ID: "F-001", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: tc.sumA}}},
+					"codex":  {Verdict: types.VerdictFail, Findings: []types.Finding{{ID: "C-001", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "internal/order.go:20", Summary: tc.sumB}}},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			for _, rel := range syn.AdvisoryLinks {
+				if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+					t.Fatalf("%s: ambiguous operand roles must stay unlinked, got %+v", tc.name, rel)
+				}
+			}
+			if syn.AdvisoryLinks != nil {
+				t.Fatalf("%s: expected nil AdvisoryLinks, got %+v", tc.name, syn.AdvisoryLinks)
+			}
+		})
+	}
+}
+
+func TestSynthesizeAdvisoryConcreteValueRoleSeparation(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+		"gemini": "google/gemini-2.5-pro",
+	}
+
+	// 1. Exact counterexample: swapped Evidence observation vs MinimalFix recommendation MUST emit RelationConflict
+	//    and NEVER cross-match Evidence with MinimalFix into RelationDuplicate/RelationRefinement.
+	synCounter := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:         "F-001",
+					Stage:      3,
+					Severity:   types.SeverityHigh,
+					Status:     types.StatusOpen,
+					Location:   "internal/dispatcher.go:55",
+					Summary:    "Dispatcher emits the wrong status",
+					Evidence:   `Observed status="Ready"`,
+					MinimalFix: `Change to status="ready"`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:         "C-001",
+					Stage:      3,
+					Severity:   types.SeverityHigh,
+					Status:     types.StatusOpen,
+					Location:   "internal/dispatcher.go:55",
+					Summary:    "Dispatcher emits the wrong status",
+					Evidence:   `Observed status="ready"`,
+					MinimalFix: `Change to status="Ready"`,
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	for _, rel := range synCounter.AdvisoryLinks {
+		if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+			t.Fatalf("swapped Evidence vs MinimalFix literals must NEVER emit duplicate/refinement or share cluster: %+v", rel)
+		}
+	}
+	if len(synCounter.AdvisoryLinks) != 1 || synCounter.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+		t.Fatalf("expected 1 RelationConflict for swapped Evidence/MinimalFix literals, got %+v", synCounter.AdvisoryLinks)
+	}
+
+	// 2. 3-model separation: matching Evidence+MinimalFix cluster as duplicate; swapped model only conflicts.
+	syn3 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:         "F-001",
+					Stage:      3,
+					Severity:   types.SeverityHigh,
+					Status:     types.StatusOpen,
+					Location:   "internal/dispatcher.go:55",
+					Summary:    "Dispatcher emits the wrong status",
+					Evidence:   `Observed status="Ready"`,
+					MinimalFix: `Change to status="ready"`,
+				}},
+			},
+			"gemini": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:         "G-001",
+					Stage:      3,
+					Severity:   types.SeverityHigh,
+					Status:     types.StatusOpen,
+					Location:   "internal/dispatcher.go:56",
+					Summary:    "Dispatcher emits the wrong status",
+					Evidence:   `Observed status="Ready"`,
+					MinimalFix: `Change to status="ready"`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:         "C-001",
+					Stage:      3,
+					Severity:   types.SeverityHigh,
+					Status:     types.StatusOpen,
+					Location:   "internal/dispatcher.go:55",
+					Summary:    "Dispatcher emits the wrong status",
+					Evidence:   `Observed status="ready"`,
+					MinimalFix: `Change to status="Ready"`,
+				}},
+			},
+		},
+		[]string{"claude", "gemini", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	var dupCount, conflictCount int
+	for _, rel := range syn3.AdvisoryLinks {
+		switch rel.RelationKind {
+		case types.RelationDuplicate, types.RelationRefinement:
+			dupCount++
+			if slices.Contains(rel.FindingIDs, "codex:C-001") {
+				t.Fatalf("swapped role finding codex:C-001 must never enter cluster: %+v", rel)
+			}
+		case types.RelationConflict:
+			conflictCount++
+		}
+	}
+	if dupCount != 1 || conflictCount != 2 {
+		t.Fatalf("expected 1 duplicate cluster {claude,gemini} and 2 conflicts against codex, got %+v", syn3.AdvisoryLinks)
+	}
+
+	// 3. Observation literal vs Summary/MinimalFix literal with ambiguous pairing stays unlinked (never duplicate/refinement).
+	for _, tc := range []struct {
+		name string
+		fA   types.Finding
+		fB   types.Finding
+	}{
+		{
+			name: "evidence_vs_minimal_fix_same_literal",
+			fA:   types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/dispatcher.go:55", Summary: "Dispatcher emits the wrong status", Evidence: `Observed status="Ready"`},
+			fB:   types.Finding{ID: "C-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/dispatcher.go:55", Summary: "Dispatcher emits the wrong status", MinimalFix: `Change to status="Ready"`},
+		},
+		{
+			name: "evidence_vs_minimal_fix_different_literal",
+			fA:   types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/dispatcher.go:55", Summary: "Dispatcher emits the wrong status", Evidence: `Observed status="Ready"`},
+			fB:   types.Finding{ID: "C-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/dispatcher.go:55", Summary: "Dispatcher emits the wrong status", MinimalFix: `Change to status="ready"`},
+		},
+		{
+			name: "evidence_vs_summary_different_literal",
+			fA:   types.Finding{ID: "F-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/dispatcher.go:55", Summary: "Dispatcher emits the wrong status", Evidence: `Observed status="Ready"`},
+			fB:   types.Finding{ID: "C-001", Stage: 3, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "internal/dispatcher.go:55", Summary: `Dispatcher emits wrong status="ready"`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {Verdict: types.VerdictFail, Findings: []types.Finding{tc.fA}},
+					"codex":  {Verdict: types.VerdictFail, Findings: []types.Finding{tc.fB}},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			for _, rel := range syn.AdvisoryLinks {
+				if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+					t.Fatalf("%s: observation must never cross-match recommendation/summary as duplicate/refinement: %+v", tc.name, rel)
+				}
+			}
+			if syn.AdvisoryLinks != nil {
+				t.Fatalf("%s: expected unlinked (nil AdvisoryLinks), got %+v", tc.name, syn.AdvisoryLinks)
+			}
+		})
+	}
+
+	// 4. Buggy Summary (30s) corroborated by Summary (30s) + MinimalFix (60s) refines cleanly without self-conflict.
+	synRefineFix := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/retry.go:25",
+					Summary:  "Retry timeout of 30s causes premature failure",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:         "C-001",
+					Stage:      2,
+					Severity:   types.SeverityHigh,
+					Status:     types.StatusOpen,
+					Location:   "internal/retry.go:25",
+					Summary:    "Retry timeout of 30s causes premature failure",
+					MinimalFix: "Increase retry timeout to 60s on outbound client",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synRefineFix.AdvisoryLinks) != 1 || synRefineFix.AdvisoryLinks[0].RelationKind != types.RelationRefinement {
+		t.Fatalf("expected 1 RelationRefinement when second finding adds MinimalFix value, got %+v", synRefineFix.AdvisoryLinks)
+	}
+}
+
+func TestSynthesizeAdvisoryDisambiguatedClaimIDs(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+	}
+
+	// 1. Reviewer claude reuses F-001 across two distinct claims at adjacent lines (app.go:10 and app.go:11);
+	//    codex corroborates ONLY the first (app.go:10). AdvisoryLinks MUST emit claude:F-001#1 (not bare
+	//    claude:F-001 and not claude:F-001#2), while legacy fields remain bare claude:F-001.
+	syn := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{
+						ID:       "F-001",
+						Stage:    3,
+						Severity: types.SeverityHigh,
+						Status:   types.StatusOpen,
+						Location: "app.go:10",
+						Summary:  "Missing nil check on session user in HandleAuth",
+					},
+					{
+						ID:       "F-001",
+						Stage:    3,
+						Severity: types.SeverityMedium,
+						Status:   types.StatusOpen,
+						Location: "app.go:11",
+						Summary:  "Unbounded slice allocation while parsing request headers",
+					},
+				},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    3,
+					Severity: types.SeverityCritical,
+					Status:   types.StatusOpen,
+					Location: "app.go:10",
+					Summary:  "Missing nil guard on session user in HandleAuth",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(syn.AdvisoryLinks) != 1 {
+		t.Fatalf("expected 1 advisory link, got %+v", syn.AdvisoryLinks)
+	}
+	rel := syn.AdvisoryLinks[0]
+	if rel.RelationKind != types.RelationDuplicate {
+		t.Fatalf("expected RelationDuplicate, got %+v", rel)
+	}
+	if !slices.Equal(rel.FindingIDs, []string{"claude:F-001#1", "codex:F-001"}) {
+		t.Fatalf("AdvisoryLinks.FindingIDs = %v, want [claude:F-001#1 codex:F-001]", rel.FindingIDs)
+	}
+	// Legacy ConsensusIssues and PerModelResults must keep bare claude:F-001 unchanged.
+	if len(syn.ConsensusIssues) != 1 || !slices.Contains(syn.ConsensusIssues[0].FindingIDs, "claude:F-001") {
+		t.Fatalf("legacy ConsensusIssues altered: %+v", syn.ConsensusIssues)
+	}
+	if syn.PerModelResults["claude"].Findings[0].ID != "claude:F-001" || syn.PerModelResults["claude"].Findings[1].ID != "claude:F-001" {
+		t.Fatalf("legacy PerModelResults Finding.ID altered: %+v", syn.PerModelResults["claude"].Findings)
+	}
+
+	// 2. Sequence numbering MUST follow original res.Findings order (matching collab.IngestRoundFindings),
+	//    even when canonical location sorting places #2 before #1, and applies to RelationConflict too.
+	synOrder := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{
+					{
+						ID:       "claude:F-001",
+						Stage:    2,
+						Severity: types.SeverityMedium,
+						Status:   types.StatusOpen,
+						Location: "app.go:50",
+						Summary:  "Unbounded buffer growth in flushQueue",
+					},
+					{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Status:   types.StatusOpen,
+						Location: "app.go:10",
+						Summary:  "Publisher starts before subscriber",
+					},
+				},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "app.go:10",
+					Summary:  "Subscriber starts before publisher",
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synOrder.AdvisoryLinks) != 1 || synOrder.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+		t.Fatalf("expected 1 RelationConflict link, got %+v", synOrder.AdvisoryLinks)
+	}
+	if !slices.Equal(synOrder.AdvisoryLinks[0].FindingIDs, []string{"claude:F-001#2", "codex:C-001"}) {
+		t.Fatalf("expected disambiguated second res.Findings claim claude:F-001#2, got %v", synOrder.AdvisoryLinks[0].FindingIDs)
+	}
+}

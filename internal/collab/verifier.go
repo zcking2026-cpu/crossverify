@@ -1655,31 +1655,23 @@ func distinctEffectiveModelCount(models []string, findingIDs []string, usedModel
 	return len(seen)
 }
 
-func findingLocationsOverlapOrUnspecified(locA, locB string) bool {
-	if strings.TrimSpace(locA) == "" || strings.TrimSpace(locB) == "" {
-		return true
-	}
-	a := parseFindingLocation(locA)
-	b := parseFindingLocation(locB)
-	if !a.valid || !b.valid {
-		return strings.EqualFold(strings.TrimSpace(locA), strings.TrimSpace(locB))
-	}
-	if a.path != b.path {
-		return false
-	}
-	return lineRangesOverlap(a.startLine, a.endLine, b.startLine, b.endLine, 5)
+type enrichmentIdentity struct {
+	fid             string
+	canonID         string
+	dispID          string
+	synthID         string
+	alias           string
+	rawID           string
+	roundScope      string
+	seq             int
+	baseSynthID     string
+	disambigSynthID string
+	derivedDispBase string
+	derivedDispSeq  string
+	isDisambiguated bool
 }
 
-func findingMatchesRelationTarget(
-	fe types.FindingEnrichment,
-	targetIDs []string,
-	targetModels []string,
-	targetStage int,
-	targetLocation string,
-) bool {
-	if len(targetIDs) == 0 {
-		return false
-	}
+func extractEnrichmentIdentity(fe types.FindingEnrichment) enrichmentIdentity {
 	fid := strings.TrimSpace(fe.FindingID)
 	canonID := strings.TrimSpace(fe.Lineage.CanonicalID)
 	dispID := strings.TrimSpace(fe.Lineage.DisplayID)
@@ -1709,6 +1701,9 @@ func findingMatchesRelationTarget(
 			rawID = parsedRaw
 		}
 	}
+	if roundScope == "" && round > 0 {
+		roundScope = fmt.Sprintf("r%d", round)
+	}
 
 	baseSynthID := ""
 	disambigSynthID := ""
@@ -1725,43 +1720,235 @@ func findingMatchesRelationTarget(
 		if seq > 0 {
 			derivedDispSeq = fmt.Sprintf("%s:%s#%d", roundScope, baseSynthID, seq)
 		}
-	} else if round > 0 && baseSynthID != "" {
-		derivedDispBase = fmt.Sprintf("r%d:%s", round, baseSynthID)
 	}
+
+	synthHasSeq := synthID != "" &&
+		((disambigSynthID != "" && synthID == disambigSynthID) ||
+			(baseSynthID == "" && strings.Contains(synthID, "#")) ||
+			(baseSynthID != "" && strings.HasPrefix(synthID, baseSynthID+"#") && isASCIIPositiveDigits(strings.TrimPrefix(synthID, baseSynthID+"#"))))
+	dispHasSeq := dispID != "" &&
+		((derivedDispSeq != "" && dispID == derivedDispSeq) ||
+			(derivedDispBase != "" && strings.HasPrefix(dispID, derivedDispBase+"#") && isASCIIPositiveDigits(strings.TrimPrefix(dispID, derivedDispBase+"#"))))
+
+	return enrichmentIdentity{
+		fid:             fid,
+		canonID:         canonID,
+		dispID:          dispID,
+		synthID:         synthID,
+		alias:           alias,
+		rawID:           rawID,
+		roundScope:      roundScope,
+		seq:             seq,
+		baseSynthID:     baseSynthID,
+		disambigSynthID: disambigSynthID,
+		derivedDispBase: derivedDispBase,
+		derivedDispSeq:  derivedDispSeq,
+		isDisambiguated: synthHasSeq || dispHasSeq || seq > 1,
+	}
+}
+
+func extractMapEnrichmentIdentity(mapKey string, fe types.FindingEnrichment) enrichmentIdentity {
+	if strings.TrimSpace(fe.FindingID) == "" && strings.TrimSpace(mapKey) != "" {
+		fe.FindingID = mapKey
+	}
+	return extractEnrichmentIdentity(fe)
+}
+
+func sameRoundScope(scopeA, scopeB string) bool {
+	if scopeA == "" || scopeB == "" {
+		return true
+	}
+	return scopeA == scopeB
+}
+
+func (id enrichmentIdentity) matchesCanonicalRef(ref string) bool {
+	return (id.fid != "" && ref == id.fid) ||
+		(id.canonID != "" && ref == id.canonID)
+}
+
+func (id enrichmentIdentity) matchesDisambiguatedRef(ref string) bool {
+	if (id.disambigSynthID != "" && ref == id.disambigSynthID) ||
+		(id.derivedDispSeq != "" && ref == id.derivedDispSeq) {
+		return true
+	}
+	if id.isDisambiguated {
+		return (id.synthID != "" && ref == id.synthID) ||
+			(id.dispID != "" && ref == id.dispID)
+	}
+	return false
+}
+
+func (id enrichmentIdentity) matchesUniqueExactRef(ref string) bool {
+	if id.isDisambiguated {
+		return false
+	}
+	return (id.synthID != "" && ref == id.synthID) ||
+		(id.dispID != "" && ref == id.dispID)
+}
+
+func (id enrichmentIdentity) matchesBareRef(ref string, targetModels []string) bool {
+	return (id.baseSynthID != "" && ref == id.baseSynthID) ||
+		(id.derivedDispBase != "" && ref == id.derivedDispBase) ||
+		(id.rawID != "" && id.alias != "" && ref == id.rawID && slices.Contains(targetModels, id.alias))
+}
+
+func countSameRoundBareMatches(
+	ref string,
+	roundScope string,
+	targetModels []string,
+	enrichments map[string]types.FindingEnrichment,
+) (count int, anyDisambiguated bool, singleAlias string) {
+	for k, other := range enrichments {
+		otherID := extractMapEnrichmentIdentity(k, other)
+		if !sameRoundScope(roundScope, otherID.roundScope) {
+			continue
+		}
+		if otherID.matchesUniqueExactRef(ref) || otherID.matchesBareRef(ref, targetModels) {
+			count++
+			if otherID.isDisambiguated {
+				anyDisambiguated = true
+			}
+			if count == 1 {
+				singleAlias = otherID.alias
+			} else {
+				singleAlias = ""
+			}
+		}
+	}
+	return count, anyDisambiguated, singleAlias
+}
+
+func filterUnambiguousLinkTargets(
+	link types.AdvisoryFindingRelation,
+	roundScope string,
+	enrichments map[string]types.FindingEnrichment,
+) ([]string, []string) {
+	if len(enrichments) == 0 || len(link.FindingIDs) == 0 {
+		return link.FindingIDs, link.Models
+	}
+	validFindingIDs := make([]string, 0, len(link.FindingIDs))
+	resolvedAliases := make([]string, 0, len(link.FindingIDs))
+	filteredAny := false
+
+	for _, rawRef := range link.FindingIDs {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" {
+			continue
+		}
+
+		// 1. Canonical ID match across enrichments.
+		canonicalCount := 0
+		canonicalAlias := ""
+		for k, other := range enrichments {
+			otherID := extractMapEnrichmentIdentity(k, other)
+			if otherID.matchesCanonicalRef(ref) {
+				canonicalCount++
+				canonicalAlias = otherID.alias
+			}
+		}
+		if canonicalCount == 1 {
+			validFindingIDs = append(validFindingIDs, ref)
+			if canonicalAlias != "" {
+				resolvedAliases = append(resolvedAliases, canonicalAlias)
+			}
+			continue
+		}
+		if canonicalCount > 1 {
+			filteredAny = true
+			continue
+		}
+
+		// 2. Explicitly sequence-disambiguated ref match within the same round.
+		disambigCount := 0
+		disambigAlias := ""
+		for k, other := range enrichments {
+			otherID := extractMapEnrichmentIdentity(k, other)
+			if !sameRoundScope(roundScope, otherID.roundScope) {
+				continue
+			}
+			if otherID.matchesDisambiguatedRef(ref) {
+				disambigCount++
+				disambigAlias = otherID.alias
+			}
+		}
+		if disambigCount == 1 {
+			validFindingIDs = append(validFindingIDs, ref)
+			if disambigAlias != "" {
+				resolvedAliases = append(resolvedAliases, disambigAlias)
+			}
+			continue
+		}
+		if disambigCount > 1 {
+			filteredAny = true
+			continue
+		}
+
+		// 3. Legacy bare reference (alias:rawID, rN:alias:rawID, or bare rawID without #seq):
+		// allow only if it matches at most 1 non-disambiguated claim in the same round
+		// (0 matches preserves partial-map callers where peer findings aren't loaded).
+		bareCount, anyDisambig, bareAlias := countSameRoundBareMatches(ref, roundScope, link.Models, enrichments)
+		if bareCount > 1 || anyDisambig {
+			filteredAny = true
+			continue
+		}
+		validFindingIDs = append(validFindingIDs, ref)
+		if bareAlias != "" {
+			resolvedAliases = append(resolvedAliases, bareAlias)
+		} else if alias := extractReviewerAliasFromFindingID(ref); alias != "" {
+			resolvedAliases = append(resolvedAliases, alias)
+		}
+	}
+
+	if !filteredAny {
+		return validFindingIDs, link.Models
+	}
+	return validFindingIDs, resolvedAliases
+}
+
+func findingMatchesRelationTarget(
+	fe types.FindingEnrichment,
+	targetIDs []string,
+	targetModels []string,
+	targetStage int,
+	enrichments map[string]types.FindingEnrichment,
+) bool {
+	if len(targetIDs) == 0 {
+		return false
+	}
+	id := extractEnrichmentIdentity(fe)
 
 	for _, rawRef := range targetIDs {
 		ref := strings.TrimSpace(rawRef)
 		if ref == "" {
 			continue
 		}
-		if (fid != "" && ref == fid) ||
-			(canonID != "" && ref == canonID) ||
-			(dispID != "" && ref == dispID) ||
-			(synthID != "" && ref == synthID) ||
-			(disambigSynthID != "" && ref == disambigSynthID) ||
-			(derivedDispSeq != "" && ref == derivedDispSeq) {
+		// Exact canonical or sequence-disambiguated identity matches ONLY that exact claim.
+		if id.matchesCanonicalRef(ref) || id.matchesDisambiguatedRef(ref) {
 			return true
 		}
 
-		isBaseRef := (baseSynthID != "" && ref == baseSynthID) ||
-			(derivedDispBase != "" && ref == derivedDispBase) ||
-			(rawID != "" && alias != "" && ref == rawID && slices.Contains(targetModels, alias))
-		if !isBaseRef {
+		// Disambiguated multi-claim siblings (#1, #2, ...) MUST NEVER match legacy bare references;
+		// no location-tolerance fallback is permitted.
+		if id.isDisambiguated {
 			continue
 		}
 
-		// When FindingEnrichment has an explicitly disambiguated SynthesizedID (e.g. "claude:F-001#2"),
-		// require stage and explicit overlapping location before matching an undisambiguated base alias:rawID reference.
-		isDisambiguated := (synthID != "" && strings.Contains(synthID, "#")) || seq > 1
-		if isDisambiguated {
-			if targetStage != 0 && fe.Stage != 0 && targetStage != fe.Stage {
+		matchedUniqueExact := id.matchesUniqueExactRef(ref)
+		matchedBare := id.matchesBareRef(ref, targetModels)
+		if !matchedUniqueExact && !matchedBare {
+			continue
+		}
+
+		// When an enrichment map is available, refuse any bare reference that matches >1 claim
+		// (or any disambiguated sibling) within the same round.
+		if len(enrichments) > 0 {
+			bareCount, anyDisambig, _ := countSameRoundBareMatches(ref, id.roundScope, targetModels, enrichments)
+			if bareCount > 1 || anyDisambig {
 				continue
 			}
-			if strings.TrimSpace(targetLocation) == "" || strings.TrimSpace(fe.Lineage.ClaimLocation) == "" ||
-				!findingLocationsOverlapOrUnspecified(fe.Lineage.ClaimLocation, targetLocation) {
-				continue
-			}
-		} else if targetStage != 0 && fe.Stage != 0 && targetStage != fe.Stage {
+		}
+
+		if !matchedUniqueExact && targetStage != 0 && fe.Stage != 0 && targetStage != fe.Stage {
 			continue
 		}
 		return true
@@ -1779,10 +1966,15 @@ func distinctFindingRefCount(findingIDs []string) int {
 	return len(seen)
 }
 
-func hasMultiModelCorroboration(fe types.FindingEnrichment, synth *types.SynthesizedReport) bool {
+func hasMultiModelCorroboration(
+	fe types.FindingEnrichment,
+	synth *types.SynthesizedReport,
+	enrichments map[string]types.FindingEnrichment,
+) bool {
 	if synth == nil {
 		return false
 	}
+	feIdentity := extractEnrichmentIdentity(fe)
 	// Multi-model epistemic promotion requires an explicit claim-specific RelationDuplicate
 	// or RelationRefinement advisory relation spanning >=2 distinct effective models (INV-6).
 	// Legacy location-only ConsensusIssues groups MUST NOT promote unrelated or unlinked
@@ -1792,17 +1984,38 @@ func hasMultiModelCorroboration(fe types.FindingEnrichment, synth *types.Synthes
 			// RelationConflict (or unknown relation kinds) NEVER counts as multi-model corroboration.
 			continue
 		}
-		if distinctFindingRefCount(link.FindingIDs) < 2 {
+		validFindingIDs, validModels := filterUnambiguousLinkTargets(link, feIdentity.roundScope, enrichments)
+		if distinctFindingRefCount(validFindingIDs) < 2 {
 			continue
 		}
-		if !findingMatchesRelationTarget(fe, link.FindingIDs, link.Models, link.Stage, link.Location) {
+		if !findingMatchesRelationTarget(fe, validFindingIDs, validModels, link.Stage, enrichments) {
 			continue
 		}
-		if distinctEffectiveModelCount(link.Models, link.FindingIDs, synth.UsedModels) >= 2 {
+		if distinctEffectiveModelCount(validModels, validFindingIDs, synth.UsedModels) >= 2 {
 			return true
 		}
 	}
 	return false
+}
+
+func computeFindingEpistemicTierWithEnrichments(
+	fe types.FindingEnrichment,
+	evidence []types.EvidenceReference,
+	synth *types.SynthesizedReport,
+	enrichments map[string]types.FindingEnrichment,
+) types.EpistemicTier {
+	if isSpeculativeFinding(fe) {
+		return types.EpistemicSpeculative
+	}
+	if hasConfirmedFindingCheckEvidence(fe, evidence) {
+		return types.EpistemicConfirmed
+	}
+	if fe.ValidationState == types.ValidationPartiallyConfirmed ||
+		hasMultiModelCorroboration(fe, synth, enrichments) ||
+		hasDirectServerObservedEvidence(fe, evidence) {
+		return types.EpistemicStronglySupported
+	}
+	return types.EpistemicInferred
 }
 
 // ComputeFindingEpistemicTier deterministically computes the 4-tier epistemic grounding
@@ -1814,18 +2027,7 @@ func ComputeFindingEpistemicTier(
 	evidence []types.EvidenceReference,
 	synth *types.SynthesizedReport,
 ) types.EpistemicTier {
-	if isSpeculativeFinding(fe) {
-		return types.EpistemicSpeculative
-	}
-	if hasConfirmedFindingCheckEvidence(fe, evidence) {
-		return types.EpistemicConfirmed
-	}
-	if fe.ValidationState == types.ValidationPartiallyConfirmed ||
-		hasMultiModelCorroboration(fe, synth) ||
-		hasDirectServerObservedEvidence(fe, evidence) {
-		return types.EpistemicStronglySupported
-	}
-	return types.EpistemicInferred
+	return computeFindingEpistemicTierWithEnrichments(fe, evidence, synth, nil)
 }
 
 // RefreshFindingEpistemicTiers deterministically recomputes EpistemicTier across all
@@ -1845,7 +2047,7 @@ func RefreshFindingEpistemicTiers(
 	sort.Strings(keys)
 	for _, k := range keys {
 		enr := enrichments[k]
-		enr.EpistemicTier = ComputeFindingEpistemicTier(enr, evidence, synth)
+		enr.EpistemicTier = computeFindingEpistemicTierWithEnrichments(enr, evidence, synth, enrichments)
 		enrichments[k] = enr
 	}
 }

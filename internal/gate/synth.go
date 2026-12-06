@@ -151,13 +151,26 @@ func SynthesizeMultiModelWithFacts(perModel map[string]*types.RoundResult, model
 		}
 
 		// Deep-copy per-model result and canonically sort per-model findings BEFORE clustering.
+		// Assign claim-unique advisoryIDs in the exact original res.Findings order to match collab ingestion.
 		cp := cloneRoundResult(res)
+		rawIDTotals := make(map[string]int, len(cp.Findings))
+		for _, f := range cp.Findings {
+			rawIDTotals[normalizeAdvisoryRawFindingID(alias, f.ID)]++
+		}
+		rawIDSeqs := make(map[string]int, len(rawIDTotals))
 		modelTagged := make([]synthTaggedFinding, len(cp.Findings))
 		for i, f := range cp.Findings {
+			rawID := normalizeAdvisoryRawFindingID(alias, f.ID)
+			rawIDSeqs[rawID]++
+			advisoryID := alias + ":" + rawID
+			if rawIDTotals[rawID] > 1 {
+				advisoryID = fmt.Sprintf("%s:%s#%d", alias, rawID, rawIDSeqs[rawID])
+			}
 			f.ID = namespaceFindingID(alias, f.ID)
 			modelTagged[i] = synthTaggedFinding{
 				model:          alias,
 				effectiveModel: eff,
+				advisoryID:     advisoryID,
 				finding:        f,
 				loc:            parseLocationRangeWithFacts(f.Location, facts, hasWorkspaceRoot),
 			}
@@ -322,8 +335,27 @@ func SynthesizeMultiModelWithFacts(perModel map[string]*types.RoundResult, model
 type synthTaggedFinding struct {
 	model          string
 	effectiveModel string
+	advisoryID     string
 	finding        types.Finding
 	loc            parsedLoc
+}
+
+func normalizeAdvisoryRawFindingID(alias, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if alias != "" && strings.HasPrefix(trimmed, alias+":") && len(trimmed) > len(alias)+1 {
+		trimmed = strings.TrimSpace(trimmed[len(alias)+1:])
+	}
+	if trimmed == "" {
+		return "UNSPECIFIED"
+	}
+	return trimmed
+}
+
+func advisoryFindingRef(tf synthTaggedFinding) string {
+	if tf.advisoryID != "" {
+		return tf.advisoryID
+	}
+	return tf.finding.ID
 }
 
 func compareSynthTaggedFindings(a, b synthTaggedFinding) int {
@@ -421,8 +453,17 @@ const (
 	valNumber
 )
 
+type concreteValueRole uint8
+
+const (
+	roleClaimSummary concreteValueRole = iota + 1
+	roleRecommendation
+	roleObservation
+)
+
 type concreteValue struct {
 	kind          concreteValueKind
+	role          concreteValueRole
 	key           string
 	keyTokens     map[string]struct{}
 	normVal       string
@@ -432,6 +473,18 @@ type concreteValue struct {
 	subjectTokens map[string]struct{}
 }
 
+type orderedClause struct {
+	relGroup     string
+	relCanonical string
+	leftTokens   map[string]struct{}
+	rightTokens  map[string]struct{}
+}
+
+type orderedClauseSet struct {
+	clauses         []orderedClause
+	standalonePairs map[string]bool
+}
+
 type semanticQualifiers struct {
 	opposingKeys map[string]struct{}
 	negations    map[string]struct{}
@@ -439,19 +492,22 @@ type semanticQualifiers struct {
 }
 
 type advisoryFindingMeta struct {
-	tf           synthTaggedFinding
-	canonicalLoc string
-	fullTokens   map[string]struct{}
-	detailTokens [4]map[string]struct{} // Evidence, CounterexampleOrImpact, WhyTestsMissedIt, MinimalFix
-	concreteVals []concreteValue
-	summaryQuals semanticQualifiers
-	claimQuals   semanticQualifiers
-	fullQuals    semanticQualifiers
-	safety       safetyPolarity
-	pureKeep     bool
-	pureAdd      bool
-	claimAction  actionPolarity
-	fullAction   actionPolarity
+	tf             synthTaggedFinding
+	canonicalLoc   string
+	fullTokens     map[string]struct{}
+	detailTokens   [4]map[string]struct{} // Evidence, CounterexampleOrImpact, WhyTestsMissedIt, MinimalFix
+	concreteVals   []concreteValue
+	summaryQuals   semanticQualifiers
+	claimQuals     semanticQualifiers
+	fullQuals      semanticQualifiers
+	summaryClauses orderedClauseSet
+	claimClauses   orderedClauseSet
+	fixClauses     orderedClauseSet
+	safety         safetyPolarity
+	pureKeep       bool
+	pureAdd        bool
+	claimAction    actionPolarity
+	fullAction     actionPolarity
 }
 
 var advStopWords = map[string]bool{
@@ -1400,7 +1456,7 @@ func extractLocalContextTokens(text string, spanStart, spanEnd int) (ctxTokens, 
 	return ctxTokens, subjectTokens
 }
 
-func extractConcreteValues(text string) []concreteValue {
+func extractConcreteValues(text string, role concreteValueRole) []concreteValue {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
@@ -1666,6 +1722,7 @@ func extractConcreteValues(text string) []concreteValue {
 		}
 		out = append(out, concreteValue{
 			kind:          sp.kind,
+			role:          role,
 			key:           key,
 			keyTokens:     keyTokens,
 			normVal:       sp.normVal,
@@ -1676,6 +1733,353 @@ func extractConcreteValues(text string) []concreteValue {
 		})
 	}
 	return out
+}
+
+type clauseTextSpan struct {
+	start, end int
+}
+
+func findQuotedSpans(text string) []clauseTextSpan {
+	var spans []clauseTextSpan
+	for _, m := range reQuotedVal.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if m[2] < 0 {
+			// Skip English apostrophes/possessives like "don't ... user's".
+			if start > 0 && isASCIIWordChar(text[start-1]) {
+				continue
+			}
+			if end < len(text) && isASCIILetter(text[end]) {
+				continue
+			}
+		}
+		spans = append(spans, clauseTextSpan{start: start, end: end})
+	}
+	return spans
+}
+
+func spanOverlapsAny(start, end int, spans []clauseTextSpan) bool {
+	for _, sp := range spans {
+		if start < sp.end && end > sp.start {
+			return true
+		}
+	}
+	return false
+}
+
+func splitClauseSegments(text string, quoted []clauseTextSpan) []clauseTextSpan {
+	var segs []clauseTextSpan
+	segStart := 0
+	for i := 0; i < len(text); i++ {
+		if spanOverlapsAny(i, i+1, quoted) {
+			continue
+		}
+		split := false
+		switch text[i] {
+		case ',', ';', '\n', '\r', '!', '?':
+			split = true
+		case '.':
+			prevWord := i > 0 && isASCIIWordChar(text[i-1])
+			nextWord := i+1 < len(text) && isASCIIWordChar(text[i+1])
+			if !(prevWord && nextWord) {
+				split = true
+			}
+		case ':':
+			if i+1 >= len(text) || text[i+1] == ' ' || text[i+1] == '\t' || text[i+1] == '\n' || text[i+1] == '\r' {
+				split = true
+			}
+		}
+		if split {
+			if segStart < i {
+				segs = append(segs, clauseTextSpan{start: segStart, end: i})
+			}
+			segStart = i + 1
+		}
+	}
+	if segStart < len(text) {
+		segs = append(segs, clauseTextSpan{start: segStart, end: len(text)})
+	}
+	return segs
+}
+
+type orderedConnectorDef struct {
+	relGroup     string
+	relCanonical string
+	inverse      bool
+}
+
+var (
+	advTwoWordConnectors = map[string]orderedConnectorDef{
+		"prior to":      {relGroup: "order", relCanonical: "before", inverse: false},
+		"subsequent to": {relGroup: "order", relCanonical: "before", inverse: true},
+		"earlier than":  {relGroup: "order", relCanonical: "before", inverse: false},
+		"later than":    {relGroup: "order", relCanonical: "before", inverse: true},
+		"greater than":  {relGroup: "cmp", relCanonical: "gt", inverse: false},
+		"more than":     {relGroup: "cmp", relCanonical: "gt", inverse: false},
+		"higher than":   {relGroup: "cmp", relCanonical: "gt", inverse: false},
+		"less than":     {relGroup: "cmp", relCanonical: "gt", inverse: true},
+		"fewer than":    {relGroup: "cmp", relCanonical: "gt", inverse: true},
+		"lower than":    {relGroup: "cmp", relCanonical: "gt", inverse: true},
+		"instead of":    {relGroup: "prefer", relCanonical: "prefer", inverse: false},
+		"rather than":   {relGroup: "prefer", relCanonical: "prefer", inverse: false},
+	}
+	advOneWordConnectors = map[string]orderedConnectorDef{
+		"before":  {relGroup: "order", relCanonical: "before", inverse: false},
+		"after":   {relGroup: "order", relCanonical: "before", inverse: true},
+		"above":   {relGroup: "vert_rel", relCanonical: "above", inverse: false},
+		"below":   {relGroup: "vert_rel", relCanonical: "above", inverse: true},
+		"over":    {relGroup: "over_under", relCanonical: "over", inverse: false},
+		"under":   {relGroup: "over_under", relCanonical: "over", inverse: true},
+		"inside":  {relGroup: "containment", relCanonical: "inside", inverse: false},
+		"outside": {relGroup: "containment", relCanonical: "outside", inverse: false},
+		"within":  {relGroup: "bounds", relCanonical: "within", inverse: false},
+		"beyond":  {relGroup: "bounds", relCanonical: "beyond", inverse: false},
+		"until":   {relGroup: "until", relCanonical: "until", inverse: false},
+		"unless":  {relGroup: "unless", relCanonical: "unless", inverse: false},
+	}
+	advStandaloneQualWordPair = map[string]string{
+		"before":     "order",
+		"after":      "order",
+		"prior":      "order",
+		"subsequent": "order",
+		"earlier":    "order",
+		"later":      "order",
+		"above":      "vert_rel",
+		"below":      "vert_rel",
+		"over":       "over_under",
+		"under":      "over_under",
+		"higher":     "level",
+		"lower":      "level",
+		"more":       "qty",
+		"greater":    "qty",
+		"less":       "qty",
+		"fewer":      "qty",
+		"inside":     "containment",
+		"outside":    "containment",
+		"within":     "bounds",
+		"beyond":     "bounds",
+		"instead":    "prefer",
+		"rather":     "prefer",
+	}
+)
+
+func isConnectorBoundaryDisallowed(seg string, start, end int) bool {
+	isBad := func(b byte) bool {
+		return b == '-' || b == '/' || b == '\\' || b == '.' || b == '=' || b == ':'
+	}
+	if start > 0 && isBad(seg[start-1]) {
+		return true
+	}
+	if end < len(seg) && isBad(seg[end]) {
+		return true
+	}
+	return false
+}
+
+func onlySpacesBetween(s string, a, b int) bool {
+	if b <= a {
+		return false
+	}
+	for i := a; i < b; i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func extractOrderedClauses(text string) orderedClauseSet {
+	var out orderedClauseSet
+	if strings.TrimSpace(text) == "" {
+		return out
+	}
+	quoted := findQuotedSpans(text)
+	segs := splitClauseSegments(text, quoted)
+
+	type segWord struct {
+		word  string
+		start int // segment-relative
+		end   int // segment-relative
+		valid bool
+	}
+	type matchedConn struct {
+		def   orderedConnectorDef
+		start int // segment-relative
+		end   int // segment-relative
+	}
+
+	markStandalone := func(pairID string) {
+		if pairID == "" {
+			return
+		}
+		if out.standalonePairs == nil {
+			out.standalonePairs = map[string]bool{}
+		}
+		out.standalonePairs[pairID] = true
+	}
+
+	for _, segSpan := range segs {
+		seg := text[segSpan.start:segSpan.end]
+		var words []segWord
+		for i := 0; i < len(seg); {
+			if !isASCIIWordChar(seg[i]) {
+				i++
+				continue
+			}
+			ws := i
+			for i < len(seg) && isASCIIWordChar(seg[i]) {
+				i++
+			}
+			we := i
+			absStart := segSpan.start + ws
+			absEnd := segSpan.start + we
+			valid := !spanOverlapsAny(absStart, absEnd, quoted) && !isConnectorBoundaryDisallowed(seg, ws, we)
+			words = append(words, segWord{
+				word:  strings.ToLower(seg[ws:we]),
+				start: ws,
+				end:   we,
+				valid: valid,
+			})
+		}
+		if len(words) == 0 {
+			continue
+		}
+
+		consumed := make([]bool, len(words))
+		var regConns []matchedConn
+		for wi := 0; wi < len(words); {
+			w := words[wi]
+			if !w.valid {
+				wi++
+				continue
+			}
+			if wi+1 < len(words) && words[wi+1].valid && onlySpacesBetween(seg, w.end, words[wi+1].start) {
+				pair := w.word + " " + words[wi+1].word
+				if def, ok := advTwoWordConnectors[pair]; ok {
+					consumed[wi] = true
+					consumed[wi+1] = true
+					regConns = append(regConns, matchedConn{
+						def:   def,
+						start: w.start,
+						end:   words[wi+1].end,
+					})
+					wi += 2
+					continue
+				}
+			}
+			if def, ok := advOneWordConnectors[w.word]; ok {
+				consumed[wi] = true
+				regConns = append(regConns, matchedConn{
+					def:   def,
+					start: w.start,
+					end:   w.end,
+				})
+				wi++
+				continue
+			}
+			if pairID, ok := advStandaloneQualWordPair[w.word]; ok {
+				markStandalone(pairID)
+			}
+			wi++
+		}
+
+		for ci, mc := range regConns {
+			leftStart := 0
+			if ci > 0 {
+				leftStart = regConns[ci-1].end
+			}
+			rightEnd := len(seg)
+			if ci+1 < len(regConns) {
+				rightEnd = regConns[ci+1].start
+			}
+			leftTokens := tokenizeSubjectTokens(seg[leftStart:mc.start])
+			rightTokens := tokenizeSubjectTokens(seg[mc.end:rightEnd])
+			if mc.def.inverse {
+				leftTokens, rightTokens = rightTokens, leftTokens
+			}
+			out.clauses = append(out.clauses, orderedClause{
+				relGroup:     mc.def.relGroup,
+				relCanonical: mc.def.relCanonical,
+				leftTokens:   leftTokens,
+				rightTokens:  rightTokens,
+			})
+		}
+
+		// Scan unconsumed words for "from <left> to <right>" directional clauses.
+		hasRegConnBetween := func(a, b int) bool {
+			for _, rc := range regConns {
+				if rc.start >= a && rc.end <= b {
+					return true
+				}
+			}
+			return false
+		}
+		for wi := 0; wi < len(words); wi++ {
+			if consumed[wi] || !words[wi].valid || words[wi].word != "from" {
+				continue
+			}
+			fromW := words[wi]
+			toIdx := -1
+			for wj := wi + 1; wj < len(words); wj++ {
+				if !words[wj].valid || consumed[wj] {
+					continue
+				}
+				if words[wj].word == "from" || hasRegConnBetween(fromW.end, words[wj].start) {
+					break
+				}
+				if words[wj].word == "to" {
+					toIdx = wj
+					break
+				}
+			}
+			if toIdx < 0 {
+				continue
+			}
+			toW := words[toIdx]
+			rightEnd := len(seg)
+			for _, rc := range regConns {
+				if rc.start >= toW.end && rc.start < rightEnd {
+					rightEnd = rc.start
+				}
+			}
+			for wk := toIdx + 1; wk < len(words); wk++ {
+				if !consumed[wk] && words[wk].valid && words[wk].word == "from" {
+					if words[wk].start < rightEnd {
+						rightEnd = words[wk].start
+					}
+					break
+				}
+			}
+			out.clauses = append(out.clauses, orderedClause{
+				relGroup:     "dir",
+				relCanonical: "from_to",
+				leftTokens:   tokenizeSubjectTokens(seg[fromW.end:toW.start]),
+				rightTokens:  tokenizeSubjectTokens(seg[toW.end:rightEnd]),
+			})
+			wi = toIdx
+		}
+	}
+
+	return out
+}
+
+func mergeOrderedClauseSets(sets ...orderedClauseSet) orderedClauseSet {
+	var merged orderedClauseSet
+	for _, s := range sets {
+		if len(s.clauses) > 0 {
+			merged.clauses = append(merged.clauses, s.clauses...)
+		}
+		if len(s.standalonePairs) > 0 {
+			if merged.standalonePairs == nil {
+				merged.standalonePairs = map[string]bool{}
+			}
+			for k, v := range s.standalonePairs {
+				if v {
+					merged.standalonePairs[k] = true
+				}
+			}
+		}
+	}
+	return merged
 }
 
 func splitPolarityWords(text string) []string {
@@ -1842,43 +2246,53 @@ func buildAdvisoryFindingMeta(tf synthTaggedFinding) advisoryFindingMeta {
 
 	var concreteVals []concreteValue
 	if strings.TrimSpace(summaryClean) != "" || strings.TrimSpace(fixClean) != "" {
-		concreteVals = append(concreteVals, extractConcreteValues(summaryClean)...)
-		concreteVals = append(concreteVals, extractConcreteValues(fixClean)...)
+		concreteVals = append(concreteVals, extractConcreteValues(summaryClean, roleClaimSummary)...)
+		concreteVals = append(concreteVals, extractConcreteValues(fixClean, roleRecommendation)...)
 		for _, text := range []string{evidenceClean, impactClean} {
-			for _, cv := range extractConcreteValues(text) {
+			for _, cv := range extractConcreteValues(text, roleObservation) {
 				if cv.kind == valQuoted || cv.key != "" {
 					concreteVals = append(concreteVals, cv)
 				}
 			}
 		}
 	} else {
-		concreteVals = append(concreteVals, extractConcreteValues(evidenceClean)...)
-		for _, cv := range extractConcreteValues(impactClean) {
+		concreteVals = append(concreteVals, extractConcreteValues(evidenceClean, roleObservation)...)
+		for _, cv := range extractConcreteValues(impactClean, roleObservation) {
 			if cv.kind == valQuoted || cv.key != "" {
 				concreteVals = append(concreteVals, cv)
 			}
 		}
 	}
 
+	summaryClauses := extractOrderedClauses(summaryClean)
+	impactClauses := extractOrderedClauses(impactClean)
+	evidenceClauses := extractOrderedClauses(evidenceClean)
+	missedClauses := extractOrderedClauses(missedClean)
+	fixClauses := extractOrderedClauses(fixClean)
+	claimClauses := mergeOrderedClauseSets(summaryClauses, impactClauses, evidenceClauses, missedClauses)
+
 	return advisoryFindingMeta{
-		tf:           tf,
-		canonicalLoc: canonicalLocationString(tf),
-		fullTokens:   tokenizeSubjectTokens(fullText),
+		tf:             tf,
+		canonicalLoc:   canonicalLocationString(tf),
+		fullTokens:     tokenizeSubjectTokens(fullText),
 		detailTokens: [4]map[string]struct{}{
 			tokenizeSubjectTokens(evidenceClean),
 			tokenizeSubjectTokens(impactClean),
 			tokenizeSubjectTokens(missedClean),
 			tokenizeSubjectTokens(fixClean),
 		},
-		concreteVals: concreteVals,
-		summaryQuals: extractSemanticQualifiers(summaryClean),
-		claimQuals:   extractSemanticQualifiers(claimText),
-		fullQuals:    extractSemanticQualifiers(fullText),
-		safety:       safety,
-		pureKeep:     pureKeep,
-		pureAdd:      pureAdd,
-		claimAction:  claimAction,
-		fullAction:   fullAction,
+		concreteVals:   concreteVals,
+		summaryQuals:   extractSemanticQualifiers(summaryClean),
+		claimQuals:     extractSemanticQualifiers(claimText),
+		fullQuals:      extractSemanticQualifiers(fullText),
+		summaryClauses: summaryClauses,
+		claimClauses:   claimClauses,
+		fixClauses:     fixClauses,
+		safety:         safety,
+		pureKeep:       pureKeep,
+		pureAdd:        pureAdd,
+		claimAction:    claimAction,
+		fullAction:     fullAction,
 	}
 }
 
@@ -2012,7 +2426,7 @@ func countConcreteKind(vals []concreteValue, k concreteValueKind) int {
 	return n
 }
 
-func concreteValuesComparable(a, b advisoryFindingMeta, va, vb concreteValue, overlap bool) (comparable bool, sameKey bool) {
+func concreteValuesComparable(a, b advisoryFindingMeta, valsA, valsB []concreteValue, va, vb concreteValue, overlap bool) (comparable bool, sameKey bool) {
 	if va.key != "" && vb.key != "" {
 		if strings.EqualFold(va.key, vb.key) || tokenSetsEqual(va.keyTokens, vb.keyTokens) {
 			return true, true
@@ -2054,19 +2468,20 @@ func concreteValuesComparable(a, b advisoryFindingMeta, va, vb concreteValue, ov
 	}
 	switch va.kind {
 	case valDuration, valSize, valPercent, valBool:
-		if countConcreteKind(a.concreteVals, va.kind) == 1 && countConcreteKind(b.concreteVals, vb.kind) == 1 {
+		if countConcreteKind(valsA, va.kind) == 1 && countConcreteKind(valsB, vb.kind) == 1 {
 			return true, false
 		}
 	case valQuoted:
-		if !(a.safety == polarityDefect && b.safety == polarityDefect) &&
-			countConcreteKind(a.concreteVals, valQuoted) == 1 &&
-			countConcreteKind(b.concreteVals, valQuoted) == 1 {
+		sameNormalizedQuoteCaseDiff := va.normVal != "" && va.normVal == vb.normVal && va.exactVal != vb.exactVal
+		if (!(a.safety == polarityDefect && b.safety == polarityDefect) || sameNormalizedQuoteCaseDiff) &&
+			countConcreteKind(valsA, valQuoted) == 1 &&
+			countConcreteKind(valsB, valQuoted) == 1 {
 			return true, false
 		}
 	case valNumber:
 		if countSharedTokens(va.ctxTokens, vb.ctxTokens) >= 1 &&
-			countConcreteKind(a.concreteVals, valNumber) == 1 &&
-			countConcreteKind(b.concreteVals, valNumber) == 1 {
+			countConcreteKind(valsA, valNumber) == 1 &&
+			countConcreteKind(valsB, valNumber) == 1 {
 			return true, false
 		}
 	}
@@ -2084,38 +2499,86 @@ func concreteValuesMatch(va, vb concreteValue) bool {
 	return va.normVal == vb.normVal
 }
 
-func compareConcreteValues(first, second advisoryFindingMeta, overlap bool) concreteValueComparison {
-	var res concreteValueComparison
-	if len(first.concreteVals) == 0 && len(second.concreteVals) == 0 {
-		return res
+func roleConcreteIndices(vals []concreteValue, role concreteValueRole) []int {
+	var idx []int
+	for i, v := range vals {
+		if v.role == role {
+			idx = append(idx, i)
+		}
 	}
-	matchedA := make([]bool, len(first.concreteVals))
-	matchedB := make([]bool, len(second.concreteVals))
+	return idx
+}
 
-	for i, va := range first.concreteVals {
-		for j, vb := range second.concreteVals {
-			comp, _ := concreteValuesComparable(first, second, va, vb, overlap)
+func collectConcreteByIndex(vals []concreteValue, indices []int) []concreteValue {
+	if len(indices) == 0 {
+		return nil
+	}
+	out := make([]concreteValue, len(indices))
+	for i, idx := range indices {
+		out[i] = vals[idx]
+	}
+	return out
+}
+
+func hasInternalSummaryFixConflict(meta advisoryFindingMeta, sumIdx, fixIdx []int) bool {
+	if len(sumIdx) == 0 || len(fixIdx) == 0 {
+		return false
+	}
+	sumVals := collectConcreteByIndex(meta.concreteVals, sumIdx)
+	fixVals := collectConcreteByIndex(meta.concreteVals, fixIdx)
+	for _, vs := range sumVals {
+		for _, vf := range fixVals {
+			comp, _ := concreteValuesComparable(meta, meta, sumVals, fixVals, vs, vf, true)
+			if comp && !concreteValuesMatch(vs, vf) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func compareConcreteRoleSlice(
+	first, second advisoryFindingMeta,
+	idxA, idxB []int,
+	matchedA, matchedB []bool,
+	overlap bool,
+	res *concreteValueComparison,
+	seenConflict map[string]bool,
+) {
+	if len(idxA) == 0 || len(idxB) == 0 {
+		return
+	}
+	valsA := collectConcreteByIndex(first.concreteVals, idxA)
+	valsB := collectConcreteByIndex(second.concreteVals, idxB)
+	firstRef := advisoryFindingRef(first.tf)
+	secondRef := advisoryFindingRef(second.tf)
+
+	for _, ia := range idxA {
+		va := first.concreteVals[ia]
+		for _, ib := range idxB {
+			vb := second.concreteVals[ib]
+			comp, _ := concreteValuesComparable(first, second, valsA, valsB, va, vb, overlap)
 			if comp && concreteValuesMatch(va, vb) {
-				if !matchedA[i] && !matchedB[j] {
+				if !matchedA[ia] && !matchedB[ib] {
 					res.matchedCount++
 				}
-				matchedA[i] = true
-				matchedB[j] = true
+				matchedA[ia] = true
+				matchedB[ib] = true
 			}
 		}
 	}
 
-	seenConflict := map[string]bool{}
-	for i, va := range first.concreteVals {
-		if matchedA[i] {
+	for _, ia := range idxA {
+		if matchedA[ia] {
 			continue
 		}
-		res.unmatchedA++
-		for j, vb := range second.concreteVals {
-			if matchedB[j] {
+		va := first.concreteVals[ia]
+		for _, ib := range idxB {
+			if matchedB[ib] {
 				continue
 			}
-			comp, sameKey := concreteValuesComparable(first, second, va, vb, overlap)
+			vb := second.concreteVals[ib]
+			comp, sameKey := concreteValuesComparable(first, second, valsA, valsB, va, vb, overlap)
 			if !comp || concreteValuesMatch(va, vb) {
 				continue
 			}
@@ -2133,12 +2596,50 @@ func compareConcreteValues(first, second advisoryFindingMeta, overlap bool) conc
 			}
 			seenConflict[label] = true
 			if va.key != "" {
-				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting %s values (%s=%s vs %s=%s)", va.key, first.tf.finding.ID, va.raw, second.tf.finding.ID, vb.raw))
+				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting %s values (%s=%s vs %s=%s)", va.key, firstRef, va.raw, secondRef, vb.raw))
 			} else if vb.key != "" {
-				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting %s values (%s=%s vs %s=%s)", vb.key, first.tf.finding.ID, va.raw, second.tf.finding.ID, vb.raw))
+				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting %s values (%s=%s vs %s=%s)", vb.key, firstRef, va.raw, secondRef, vb.raw))
 			} else {
-				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting concrete values (%s=%s vs %s=%s)", first.tf.finding.ID, va.raw, second.tf.finding.ID, vb.raw))
+				res.conflicts = append(res.conflicts, fmt.Sprintf("conflicting concrete values (%s=%s vs %s=%s)", firstRef, va.raw, secondRef, vb.raw))
 			}
+		}
+	}
+}
+
+func compareConcreteValues(first, second advisoryFindingMeta, overlap bool) concreteValueComparison {
+	var res concreteValueComparison
+	if len(first.concreteVals) == 0 && len(second.concreteVals) == 0 {
+		return res
+	}
+	matchedA := make([]bool, len(first.concreteVals))
+	matchedB := make([]bool, len(second.concreteVals))
+	seenConflict := map[string]bool{}
+
+	obsIdxA := roleConcreteIndices(first.concreteVals, roleObservation)
+	obsIdxB := roleConcreteIndices(second.concreteVals, roleObservation)
+	sumIdxA := roleConcreteIndices(first.concreteVals, roleClaimSummary)
+	sumIdxB := roleConcreteIndices(second.concreteVals, roleClaimSummary)
+	fixIdxA := roleConcreteIndices(first.concreteVals, roleRecommendation)
+	fixIdxB := roleConcreteIndices(second.concreteVals, roleRecommendation)
+
+	// Pass 1: Compare strictly within matching roles (Observation<->Observation, Summary<->Summary, MinimalFix<->MinimalFix).
+	compareConcreteRoleSlice(first, second, obsIdxA, obsIdxB, matchedA, matchedB, overlap, &res, seenConflict)
+	compareConcreteRoleSlice(first, second, sumIdxA, sumIdxB, matchedA, matchedB, overlap, &res, seenConflict)
+	compareConcreteRoleSlice(first, second, fixIdxA, fixIdxB, matchedA, matchedB, overlap, &res, seenConflict)
+
+	// Pass 2: Allow Summary<->MinimalFix ONLY when one side omitted MinimalFix values and neither side
+	// holds contradictory values between its own Summary and MinimalFix. Observation values NEVER cross-match.
+	if !hasInternalSummaryFixConflict(first, sumIdxA, fixIdxA) && !hasInternalSummaryFixConflict(second, sumIdxB, fixIdxB) {
+		if len(fixIdxA) == 0 && len(fixIdxB) > 0 && len(sumIdxA) > 0 {
+			compareConcreteRoleSlice(first, second, sumIdxA, fixIdxB, matchedA, matchedB, overlap, &res, seenConflict)
+		} else if len(fixIdxB) == 0 && len(fixIdxA) > 0 && len(sumIdxB) > 0 {
+			compareConcreteRoleSlice(first, second, fixIdxA, sumIdxB, matchedA, matchedB, overlap, &res, seenConflict)
+		}
+	}
+
+	for i := range first.concreteVals {
+		if !matchedA[i] {
+			res.unmatchedA++
 		}
 	}
 	for j := range second.concreteVals {
@@ -2170,7 +2671,211 @@ func isQualifierSubset(sub, sup map[string]struct{}) bool {
 	return true
 }
 
-func hasOpposingSemanticQualifiers(a, b advisoryFindingMeta, overlap bool, shared int) (string, bool) {
+type clauseOperandMatch uint8
+
+const (
+	clauseAmbiguous clauseOperandMatch = iota
+	clauseAligned
+	clauseReversed
+)
+
+type orderedClauseEval struct {
+	conflicts       []string
+	reconciledPairs map[string]bool
+	hasAmbiguity    bool
+	unmatchedGroupA bool
+	unmatchedGroupB bool
+}
+
+func splitDistinctClauseOperands(left, right map[string]struct{}) (leftOnly, rightOnly map[string]struct{}) {
+	if len(left) == 0 || len(right) == 0 {
+		return nil, nil
+	}
+	for k := range left {
+		if _, shared := right[k]; !shared {
+			if leftOnly == nil {
+				leftOnly = map[string]struct{}{}
+			}
+			leftOnly[k] = struct{}{}
+		}
+	}
+	for k := range right {
+		if _, shared := left[k]; !shared {
+			if rightOnly == nil {
+				rightOnly = map[string]struct{}{}
+			}
+			rightOnly[k] = struct{}{}
+		}
+	}
+	return leftOnly, rightOnly
+}
+
+func classifyClauseOperands(ca, cb orderedClause) clauseOperandMatch {
+	if ca.relCanonical != cb.relCanonical {
+		return clauseAmbiguous
+	}
+	leftA, rightA := splitDistinctClauseOperands(ca.leftTokens, ca.rightTokens)
+	leftB, rightB := splitDistinctClauseOperands(cb.leftTokens, cb.rightTokens)
+	if len(leftA) == 0 || len(rightA) == 0 || len(leftB) == 0 || len(rightB) == 0 {
+		return clauseAmbiguous
+	}
+	alignedL := countSharedTokens(leftA, leftB)
+	alignedR := countSharedTokens(rightA, rightB)
+	revAB := countSharedTokens(leftA, rightB)
+	revBA := countSharedTokens(rightA, leftB)
+
+	alignedBoth := alignedL > 0 && alignedR > 0
+	reversedBoth := revAB > 0 && revBA > 0
+	alignedSum := alignedL + alignedR
+	reversedSum := revAB + revBA
+
+	if reversedBoth && (!alignedBoth || reversedSum > alignedSum) {
+		return clauseReversed
+	}
+	if alignedBoth && (!reversedBoth || alignedSum > reversedSum) {
+		return clauseAligned
+	}
+	return clauseAmbiguous
+}
+
+func markReconciledClausePairs(relGroup string, aSet, bSet orderedClauseSet, out map[string]bool) {
+	mark := func(pairID string) {
+		if aSet.standalonePairs[pairID] || bSet.standalonePairs[pairID] {
+			return
+		}
+		out[pairID] = true
+	}
+	switch relGroup {
+	case "order":
+		mark("order")
+	case "vert_rel":
+		mark("vert_rel")
+	case "over_under":
+		mark("over_under")
+	case "cmp":
+		mark("level")
+		mark("qty")
+	case "prefer":
+		mark("prefer")
+	}
+}
+
+func evaluateOrderedClauseSets(aSet, bSet orderedClauseSet, aRef, bRef string) orderedClauseEval {
+	var res orderedClauseEval
+	if len(aSet.clauses) == 0 && len(bSet.clauses) == 0 {
+		return res
+	}
+	byGroupA := map[string][]orderedClause{}
+	byGroupB := map[string][]orderedClause{}
+	groupSeen := map[string]bool{}
+	var groups []string
+	for _, c := range aSet.clauses {
+		byGroupA[c.relGroup] = append(byGroupA[c.relGroup], c)
+		if !groupSeen[c.relGroup] {
+			groupSeen[c.relGroup] = true
+			groups = append(groups, c.relGroup)
+		}
+	}
+	for _, c := range bSet.clauses {
+		byGroupB[c.relGroup] = append(byGroupB[c.relGroup], c)
+		if !groupSeen[c.relGroup] {
+			groupSeen[c.relGroup] = true
+			groups = append(groups, c.relGroup)
+		}
+	}
+	sort.Strings(groups)
+
+	for _, grp := range groups {
+		listA := byGroupA[grp]
+		listB := byGroupB[grp]
+		if len(listA) > 0 && len(listB) == 0 {
+			res.unmatchedGroupA = true
+			continue
+		}
+		if len(listB) > 0 && len(listA) == 0 {
+			res.unmatchedGroupB = true
+			continue
+		}
+
+		alignedA := make([]bool, len(listA))
+		alignedB := make([]bool, len(listB))
+		sawReversed := false
+		for ia, ca := range listA {
+			for ib, cb := range listB {
+				switch classifyClauseOperands(ca, cb) {
+				case clauseReversed:
+					sawReversed = true
+				case clauseAligned:
+					alignedA[ia] = true
+					alignedB[ib] = true
+				}
+			}
+		}
+		if sawReversed {
+			res.conflicts = append(res.conflicts, fmt.Sprintf("reversed %s operands (%s vs %s)", grp, aRef, bRef))
+			continue
+		}
+		allAligned := true
+		for _, ok := range alignedA {
+			if !ok {
+				allAligned = false
+				break
+			}
+		}
+		if allAligned {
+			for _, ok := range alignedB {
+				if !ok {
+					allAligned = false
+					break
+				}
+			}
+		}
+		if !allAligned {
+			res.hasAmbiguity = true
+			continue
+		}
+		if res.reconciledPairs == nil {
+			res.reconciledPairs = map[string]bool{}
+		}
+		markReconciledClausePairs(grp, aSet, bSet, res.reconciledPairs)
+	}
+	return res
+}
+
+func isReconciledCriticalKey(k string, reconciled map[string]bool) bool {
+	if len(reconciled) == 0 {
+		return false
+	}
+	if strings.HasPrefix(k, "qual:") {
+		rest := strings.TrimPrefix(k, "qual:")
+		if idx := strings.LastIndexByte(rest, ':'); idx > 0 {
+			return reconciled[rest[:idx]]
+		}
+	}
+	if (k == "instead" || k == "rather") && reconciled["prefer"] {
+		return true
+	}
+	return false
+}
+
+func isCriticalQualifierSubset(sub, sup map[string]struct{}, reconciled map[string]bool) bool {
+	for k := range sub {
+		if _, ok := sup[k]; ok {
+			continue
+		}
+		if isReconciledCriticalKey(k, reconciled) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func criticalQualifiersEquivalent(a, b map[string]struct{}, reconciled map[string]bool) bool {
+	return isCriticalQualifierSubset(a, b, reconciled) && isCriticalQualifierSubset(b, a, reconciled)
+}
+
+func hasOpposingSemanticQualifiers(a, b advisoryFindingMeta, overlap bool, shared int, reconciledPairs map[string]bool) (string, bool) {
 	if len(a.fullTokens) == 0 || len(b.fullTokens) == 0 {
 		return "", false
 	}
@@ -2189,7 +2894,12 @@ func hasOpposingSemanticQualifiers(a, b advisoryFindingMeta, overlap bool, share
 		qa, qb = a.fullQuals, b.fullQuals
 	}
 
+	aRef := advisoryFindingRef(a.tf)
+	bRef := advisoryFindingRef(b.tf)
 	for _, pair := range advOpposingQualifierPairs {
+		if reconciledPairs[pair.id] {
+			continue
+		}
 		k0 := pair.id + ":0"
 		k1 := pair.id + ":1"
 		_, a0 := qa.opposingKeys[k0]
@@ -2197,32 +2907,46 @@ func hasOpposingSemanticQualifiers(a, b advisoryFindingMeta, overlap bool, share
 		_, b0 := qb.opposingKeys[k0]
 		_, b1 := qb.opposingKeys[k1]
 		if a0 && b1 {
-			return fmt.Sprintf("opposing %s/%s qualifiers (%s vs %s)", pair.sideA[0], pair.sideB[0], a.tf.finding.ID, b.tf.finding.ID), true
+			return fmt.Sprintf("opposing %s/%s qualifiers (%s vs %s)", pair.sideA[0], pair.sideB[0], aRef, bRef), true
 		}
 		if a1 && b0 {
-			return fmt.Sprintf("opposing %s/%s qualifiers (%s vs %s)", pair.sideB[0], pair.sideA[0], a.tf.finding.ID, b.tf.finding.ID), true
+			return fmt.Sprintf("opposing %s/%s qualifiers (%s vs %s)", pair.sideB[0], pair.sideA[0], aRef, bRef), true
 		}
 	}
 	return "", false
 }
 
-func hasAsymmetricCriticalQualifiers(a, b advisoryFindingMeta) bool {
+func hasAsymmetricCriticalQualifiers(a, b advisoryFindingMeta, sumOrdEval, claimOrdEval orderedClauseEval) bool {
 	if !qualifierSetsEqual(a.claimQuals.negations, b.claimQuals.negations) {
 		bothDefect := a.safety == polarityDefect && b.safety == polarityDefect
 		if !bothDefect || !qualifierSetsEqual(a.summaryQuals.negations, b.summaryQuals.negations) {
 			return true
 		}
 	}
-	if !qualifierSetsEqual(a.summaryQuals.critical, b.summaryQuals.critical) {
-		richerRefinesDefect := (hasSubstantiveExtraSpecificity(a, b) && b.safety == polarityDefect && isQualifierSubset(b.summaryQuals.critical, a.summaryQuals.critical)) ||
-			(hasSubstantiveExtraSpecificity(b, a) && a.safety == polarityDefect && isQualifierSubset(a.summaryQuals.critical, b.summaryQuals.critical))
+	if !criticalQualifiersEquivalent(a.summaryQuals.critical, b.summaryQuals.critical, sumOrdEval.reconciledPairs) {
+		richerRefinesDefect := (hasSubstantiveExtraSpecificity(a, b) && b.safety == polarityDefect && isCriticalQualifierSubset(b.summaryQuals.critical, a.summaryQuals.critical, sumOrdEval.reconciledPairs)) ||
+			(hasSubstantiveExtraSpecificity(b, a) && a.safety == polarityDefect && isCriticalQualifierSubset(a.summaryQuals.critical, b.summaryQuals.critical, sumOrdEval.reconciledPairs))
 		if !richerRefinesDefect {
 			return true
 		}
 	}
-	if !qualifierSetsEqual(a.claimQuals.critical, b.claimQuals.critical) {
-		richerRefines := (hasSubstantiveExtraSpecificity(a, b) && isQualifierSubset(b.claimQuals.critical, a.claimQuals.critical)) ||
-			(hasSubstantiveExtraSpecificity(b, a) && isQualifierSubset(a.claimQuals.critical, b.claimQuals.critical))
+	if sumOrdEval.unmatchedGroupA || sumOrdEval.unmatchedGroupB {
+		richerRefinesDefect := (hasSubstantiveExtraSpecificity(a, b) && b.safety == polarityDefect && !sumOrdEval.unmatchedGroupB) ||
+			(hasSubstantiveExtraSpecificity(b, a) && a.safety == polarityDefect && !sumOrdEval.unmatchedGroupA)
+		if !richerRefinesDefect {
+			return true
+		}
+	}
+	if !criticalQualifiersEquivalent(a.claimQuals.critical, b.claimQuals.critical, claimOrdEval.reconciledPairs) {
+		richerRefines := (hasSubstantiveExtraSpecificity(a, b) && isCriticalQualifierSubset(b.claimQuals.critical, a.claimQuals.critical, claimOrdEval.reconciledPairs)) ||
+			(hasSubstantiveExtraSpecificity(b, a) && isCriticalQualifierSubset(a.claimQuals.critical, b.claimQuals.critical, claimOrdEval.reconciledPairs))
+		if !richerRefines {
+			return true
+		}
+	}
+	if claimOrdEval.unmatchedGroupA || claimOrdEval.unmatchedGroupB {
+		richerRefines := (hasSubstantiveExtraSpecificity(a, b) && !claimOrdEval.unmatchedGroupB) ||
+			(hasSubstantiveExtraSpecificity(b, a) && !claimOrdEval.unmatchedGroupA)
 		if !richerRefines {
 			return true
 		}
@@ -2230,7 +2954,23 @@ func hasAsymmetricCriticalQualifiers(a, b advisoryFindingMeta) bool {
 	return false
 }
 
-func hasAffirmativeSemanticAgreement(a, b advisoryFindingMeta, jacc float64, shared int, valCmp concreteValueComparison) bool {
+func mergeReconciledPairs(sets ...map[string]bool) map[string]bool {
+	var out map[string]bool
+	for _, s := range sets {
+		for k, v := range s {
+			if !v {
+				continue
+			}
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func hasAffirmativeSemanticAgreement(a, b advisoryFindingMeta, jacc float64, shared int, valCmp concreteValueComparison, sumOrdEval, claimOrdEval, fixOrdEval, crossOrdEval orderedClauseEval) bool {
 	if len(a.fullTokens) == 0 || len(b.fullTokens) == 0 {
 		return false
 	}
@@ -2258,7 +2998,32 @@ func hasAffirmativeSemanticAgreement(a, b advisoryFindingMeta, jacc float64, sha
 		}
 	}
 
-	if hasAsymmetricCriticalQualifiers(a, b) {
+	if sumOrdEval.hasAmbiguity || claimOrdEval.hasAmbiguity || fixOrdEval.hasAmbiguity || crossOrdEval.hasAmbiguity {
+		return false
+	}
+
+	effClaimOrdEval := claimOrdEval
+	if len(crossOrdEval.reconciledPairs) > 0 {
+		effClaimOrdEval.reconciledPairs = mergeReconciledPairs(claimOrdEval.reconciledPairs, crossOrdEval.reconciledPairs)
+		if len(a.claimClauses.clauses) == 0 && len(b.fixClauses.clauses) == 0 {
+			effClaimOrdEval.unmatchedGroupA = false
+			effClaimOrdEval.unmatchedGroupB = false
+		} else if len(b.claimClauses.clauses) == 0 && len(a.fixClauses.clauses) == 0 {
+			effClaimOrdEval.unmatchedGroupA = false
+			effClaimOrdEval.unmatchedGroupB = false
+		}
+	}
+	effSumOrdEval := sumOrdEval
+	if len(crossOrdEval.reconciledPairs) > 0 && len(effClaimOrdEval.reconciledPairs) > 0 {
+		effSumOrdEval.reconciledPairs = mergeReconciledPairs(sumOrdEval.reconciledPairs, crossOrdEval.reconciledPairs)
+		if (len(a.summaryClauses.clauses) == 0 && len(b.fixClauses.clauses) == 0) ||
+			(len(b.summaryClauses.clauses) == 0 && len(a.fixClauses.clauses) == 0) {
+			effSumOrdEval.unmatchedGroupA = false
+			effSumOrdEval.unmatchedGroupB = false
+		}
+	}
+
+	if hasAsymmetricCriticalQualifiers(a, b, effSumOrdEval, effClaimOrdEval) {
 		return false
 	}
 
@@ -2313,6 +3078,8 @@ func evaluateAdvisoryPair(i, j int, a, b advisoryFindingMeta) (advisoryPair, boo
 		first, second = second, first
 	}
 	canonLoc := canonicalLocationString(first.tf)
+	firstRef := advisoryFindingRef(first.tf)
+	secondRef := advisoryFindingRef(second.tf)
 
 	var reasons []string
 	opposingOpt := false
@@ -2320,25 +3087,25 @@ func evaluateAdvisoryPair(i, j int, a, b advisoryFindingMeta) (advisoryPair, boo
 	opt2 := strings.TrimSpace(second.tf.finding.OptionID)
 	if opt1 != "" && opt2 != "" && !strings.EqualFold(opt1, opt2) {
 		opposingOpt = true
-		reasons = append(reasons, fmt.Sprintf("opposing OptionID conclusions (%s=%s vs %s=%s)", first.tf.finding.ID, opt1, second.tf.finding.ID, opt2))
+		reasons = append(reasons, fmt.Sprintf("opposing OptionID conclusions (%s=%s vs %s=%s)", firstRef, opt1, secondRef, opt2))
 	}
 
 	opposingStatus := false
 	if (isClosedFindingStatus(first.tf.finding.Status) && IsUnresolvedFindingStatus(second.tf.finding.Status)) ||
 		(isClosedFindingStatus(second.tf.finding.Status) && IsUnresolvedFindingStatus(first.tf.finding.Status)) {
 		opposingStatus = true
-		reasons = append(reasons, fmt.Sprintf("opposing status conclusions (%s=%s vs %s=%s)", first.tf.finding.ID, first.tf.finding.Status, second.tf.finding.ID, second.tf.finding.Status))
+		reasons = append(reasons, fmt.Sprintf("opposing status conclusions (%s=%s vs %s=%s)", firstRef, first.tf.finding.Status, secondRef, second.tf.finding.Status))
 	}
 
 	if (first.safety == polaritySafe && second.safety == polarityDefect) ||
 		(first.safety == polarityDefect && second.safety == polaritySafe) {
-		reasons = append(reasons, fmt.Sprintf("opposing safety/defect stances (%s=%s vs %s=%s)", first.tf.finding.ID, first.safety.label(), second.tf.finding.ID, second.safety.label()))
+		reasons = append(reasons, fmt.Sprintf("opposing safety/defect stances (%s=%s vs %s=%s)", firstRef, first.safety.label(), secondRef, second.safety.label()))
 	} else if (first.pureKeep && second.safety == polarityDefect) ||
 		(second.pureKeep && first.safety == polarityDefect) {
-		reasons = append(reasons, fmt.Sprintf("opposing keep-as-is vs defect stances (%s vs %s)", first.tf.finding.ID, second.tf.finding.ID))
+		reasons = append(reasons, fmt.Sprintf("opposing keep-as-is vs defect stances (%s vs %s)", firstRef, secondRef))
 	} else if (first.pureAdd && second.safety == polaritySafe) ||
 		(second.pureAdd && first.safety == polaritySafe) {
-		reasons = append(reasons, fmt.Sprintf("opposing add vs safe/redundant stances (%s vs %s)", first.tf.finding.ID, second.tf.finding.ID))
+		reasons = append(reasons, fmt.Sprintf("opposing add vs safe/redundant stances (%s vs %s)", firstRef, secondRef))
 	}
 
 	act1, act2 := first.claimAction, second.claimAction
@@ -2352,14 +3119,39 @@ func evaluateAdvisoryPair(i, j int, a, b advisoryFindingMeta) (advisoryPair, boo
 	}
 	if (act1 == actionAddRetain && act2 == actionRemoveDelete) ||
 		(act1 == actionRemoveDelete && act2 == actionAddRetain) {
-		reasons = append(reasons, fmt.Sprintf("opposing action stances (%s=%s vs %s=%s)", first.tf.finding.ID, act1.label(), second.tf.finding.ID, act2.label()))
+		reasons = append(reasons, fmt.Sprintf("opposing action stances (%s=%s vs %s=%s)", firstRef, act1.label(), secondRef, act2.label()))
 	}
 
 	overlap := locationsOverlap(a.tf.loc, b.tf.loc)
 	jacc := jaccardSimilarity(a.fullTokens, b.fullTokens)
 	shared := countSharedTokens(a.fullTokens, b.fullTokens)
 
-	if qualReason, opposed := hasOpposingSemanticQualifiers(first, second, overlap, shared); opposed {
+	bothDefect := first.safety == polarityDefect && second.safety == polarityDefect
+	sumOrdEval := evaluateOrderedClauseSets(first.summaryClauses, second.summaryClauses, firstRef, secondRef)
+	claimOrdEval := evaluateOrderedClauseSets(first.claimClauses, second.claimClauses, firstRef, secondRef)
+	fixOrdEval := evaluateOrderedClauseSets(first.fixClauses, second.fixClauses, firstRef, secondRef)
+	var crossOrdEval orderedClauseEval
+	if !bothDefect {
+		noInternalFirst := len(evaluateOrderedClauseSets(first.claimClauses, first.fixClauses, firstRef, firstRef).conflicts) == 0
+		noInternalSecond := len(evaluateOrderedClauseSets(second.claimClauses, second.fixClauses, secondRef, secondRef).conflicts) == 0
+		if noInternalFirst && noInternalSecond {
+			if len(first.fixClauses.clauses) == 0 && len(second.fixClauses.clauses) > 0 && len(second.claimClauses.clauses) == 0 {
+				crossOrdEval = evaluateOrderedClauseSets(first.claimClauses, second.fixClauses, firstRef, secondRef)
+			} else if len(second.fixClauses.clauses) == 0 && len(first.fixClauses.clauses) > 0 && len(first.claimClauses.clauses) == 0 {
+				crossOrdEval = evaluateOrderedClauseSets(first.fixClauses, second.claimClauses, firstRef, secondRef)
+			}
+		}
+	}
+
+	reasons = append(reasons, claimOrdEval.conflicts...)
+	reasons = append(reasons, fixOrdEval.conflicts...)
+	reasons = append(reasons, crossOrdEval.conflicts...)
+
+	reconciledPairs := claimOrdEval.reconciledPairs
+	if !bothDefect {
+		reconciledPairs = mergeReconciledPairs(claimOrdEval.reconciledPairs, fixOrdEval.reconciledPairs, crossOrdEval.reconciledPairs)
+	}
+	if qualReason, opposed := hasOpposingSemanticQualifiers(first, second, overlap, shared, reconciledPairs); opposed {
 		reasons = append(reasons, qualReason)
 	}
 
@@ -2392,7 +3184,7 @@ func evaluateAdvisoryPair(i, j int, a, b advisoryFindingMeta) (advisoryPair, boo
 		return p, true
 	}
 
-	if !hasAffirmativeSemanticAgreement(first, second, jacc, shared, valCmp) {
+	if !hasAffirmativeSemanticAgreement(first, second, jacc, shared, valCmp, sumOrdEval, claimOrdEval, fixOrdEval, crossOrdEval) {
 		return advisoryPair{}, false
 	}
 
@@ -2559,7 +3351,7 @@ func buildAdvisoryLinks(all []synthTaggedFinding) []types.AdvisoryFindingRelatio
 		modelSeen := map[string]bool{}
 		var models []string
 		for _, idx := range sortedMembers {
-			ids = append(ids, metas[idx].tf.finding.ID)
+			ids = append(ids, advisoryFindingRef(metas[idx].tf))
 			m := metas[idx].tf.model
 			if !modelSeen[m] {
 				modelSeen[m] = true
@@ -2615,7 +3407,7 @@ func buildAdvisoryLinks(all []synthTaggedFinding) []types.AdvisoryFindingRelatio
 			return compareSynthTaggedFindings(metas[pairMembers[a]].tf, metas[pairMembers[b]].tf) < 0
 		})
 		anchor := metas[pairMembers[0]]
-		ids := []string{metas[p.i].tf.finding.ID, metas[p.j].tf.finding.ID}
+		ids := []string{advisoryFindingRef(metas[p.i].tf), advisoryFindingRef(metas[p.j].tf)}
 		sort.Strings(ids)
 		models := []string{metas[p.i].tf.model, metas[p.j].tf.model}
 		if models[0] == models[1] {

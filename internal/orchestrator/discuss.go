@@ -1097,7 +1097,7 @@ func selectTargetedRule1LocationsForTurn(
 
 func isConflictResolvedByRejection(
 	cid string,
-	threadFindingIDs []string,
+	allThreadNodes []string,
 	withdrawnOrResolved map[string]bool,
 	enrichments map[string]types.FindingEnrichment,
 ) bool {
@@ -1108,7 +1108,10 @@ func isConflictResolvedByRejection(
 		return true
 	}
 	var linkedFids []string
-	for _, fid := range threadFindingIDs {
+	for _, fid := range allThreadNodes {
+		if fid == cid {
+			continue
+		}
 		if findingsHaveConflictEdge(fid, cid, enrichments) {
 			linkedFids = append(linkedFids, fid)
 		}
@@ -1136,6 +1139,7 @@ func resolveVerifiedConflicts(
 	if len(openConflictIDs) == 0 {
 		return nil, nil
 	}
+	allConflictNodes := mergeSortedUniqueStrings(threadFindingIDs, openConflictIDs)
 	seen := make(map[string]struct{}, len(openConflictIDs))
 	for _, rawCID := range openConflictIDs {
 		cid := strings.TrimSpace(rawCID)
@@ -1146,7 +1150,7 @@ func resolveVerifiedConflicts(
 			continue
 		}
 		seen[cid] = struct{}{}
-		if isConflictResolvedByRejection(cid, threadFindingIDs, withdrawnOrResolved, enrichments) {
+		if isConflictResolvedByRejection(cid, allConflictNodes, withdrawnOrResolved, enrichments) {
 			resolved = append(resolved, cid)
 		} else {
 			remaining = append(remaining, cid)
@@ -2757,8 +2761,9 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 		}
 
 		priorOrWithdrawn := collectPriorResolvedConflictIDs(*th)
+		allConflictNodes := mergeSortedUniqueStrings(th.FindingIDs, th.OpenConflictIDs)
 		for cid := range openConflictSet {
-			if isConflictResolvedByRejection(cid, th.FindingIDs, priorOrWithdrawn, st.Enrichments) {
+			if isConflictResolvedByRejection(cid, allConflictNodes, priorOrWithdrawn, st.Enrichments) {
 				delete(openConflictSet, cid)
 				roundResolvedConflictSet[cid] = struct{}{}
 			}

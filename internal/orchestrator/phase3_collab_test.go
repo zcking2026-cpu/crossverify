@@ -2453,3 +2453,185 @@ func TestPhase3Batch1F005ReconcileConcurrentDecisionsOnFirstGraphPublish(t *test
 		assertDecisionIndexed(t, svc, ws, priorAuditID, concurrentDec.ID)
 	})
 }
+
+func TestPhase3Batch1F004WithdrawalPreservesActivePeerToPeerConflict(t *testing.T) {
+	ws := t.TempDir()
+	authLines := []string{
+		"package auth",
+		"func CheckCSRF(hdr string) bool { return hdr != \"\" }",
+		"// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad",
+		"// pad", "// pad", "// pad", "// pad",
+		"func CheckOrigin(origin string) bool { return origin != \"\" }",
+		"// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad",
+		"// pad", "// pad", "// pad", "// pad", "// pad",
+		"func ValidateSig(sig string) bool { return sig != \"\" }",
+	}
+	initTestGitWorkspace(t, ws, map[string]string{
+		"auth.go": strings.Join(authLines, "\n") + "\n",
+	})
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	var mode atomic.Value
+	mode.Store("init")
+	cfg := config.DefaultConfig()
+	cfg.Models = []types.ModelConfig{
+		{Alias: "rA", Family: "anthropic", Engine: "magpie-api", Model: "claude/claude-opus-4-6", APIFormat: "openai_chat"},
+		{Alias: "rB", Family: "openai", Engine: "magpie-api", Model: "codex/gpt-5.4", APIFormat: "openai_chat"},
+		{Alias: "rC", Family: "google", Engine: "magpie-api", Model: "google/gemini-2.5-pro", APIFormat: "openai_chat"},
+	}
+	cfg.Defaults.ReviewerCount = 3
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			evAll := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 1, 29)}
+			evClaimA := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 1, 5)}
+			switch mode.Load().(string) {
+			case "init":
+				switch req.ReviewerAlias {
+				case "rA":
+					res := &types.RoundResult{
+						Verdict:            types.VerdictFail,
+						Summary:            "rA flags CSRF defect",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "auth", Status: "PARTIAL", Evidence: "auth.go:2"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+						Findings: []types.Finding{
+							{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:2", Summary: "Must-fix: CheckCSRF allows spoofed header"},
+						},
+					}
+					return fakeValidatedOutcome(req, res, evAll, testPassCmds(), nil, nil)
+				case "rB":
+					res := &types.RoundResult{
+						Verdict:            types.VerdictFail,
+						Summary:            "rB asserts auth checks are safe",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "auth", Status: "PARTIAL", Evidence: "auth.go:15"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+						Findings: []types.Finding{
+							{ID: "F-001", Stage: 2, Severity: types.SeverityLow, Status: types.StatusOpen, Location: "auth.go:15", Summary: "False positive: CheckOrigin handles validation safely"},
+						},
+					}
+					return fakeValidatedOutcome(req, res, evAll, testPassCmds(), nil, nil)
+				default:
+					res := &types.RoundResult{
+						Verdict:            types.VerdictFail,
+						Summary:            "rC flags ValidateSig defect",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "auth", Status: "PARTIAL", Evidence: "auth.go:29"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+						Findings: []types.Finding{
+							{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:29", Summary: "Must-fix: ValidateSig lacks HMAC verification"},
+						},
+					}
+					return fakeValidatedOutcome(req, res, evAll, testPassCmds(), nil, nil)
+				}
+
+			case "rebut_withdraw_claimA":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceWithdraw,
+					Content:           "Withdrawing claim A after verifying auth.go:2 directly; peer conflict B<->C remains active.",
+					ConclusionChanged: true,
+					CitedLocations:    []string{"auth.go:2"},
+					TargetFindingIDs:  []string{"fnd:r1:rA:F-001#1"},
+				}, evClaimA, nil)
+
+			default:
+				return engine.RoundOutcome{}, fmt.Errorf("unexpected mode %q", mode.Load())
+			}
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	aud, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Batch 1 F-004 withdrawal preserves active peer-to-peer conflict",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"rA", "rB", "rC"},
+		CallerFamily:  "anthropic",
+		AllowSameFamily: true,
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+
+	claimA := "fnd:r1:rA:F-001#1"
+	peerB := "fnd:r1:rB:F-001#1"
+	peerC := "fnd:r1:rC:F-001#1"
+
+	if _, err := svc.Findings(ctx, transport.FindingsRequest{Action: "list", AuditID: aud.AuditID}); err != nil {
+		t.Fatalf("Findings(list): %v", err)
+	}
+	if _, err := svc.collabStore.UpdateTx(aud.AuditID, func(st *persistence.CollabState) error {
+		eA := st.Enrichments[claimA]
+		eA.ConflictWithFindingIDs = []string{peerB, peerC}
+		st.Enrichments[claimA] = eA
+
+		eB := st.Enrichments[peerB]
+		eB.ConflictWithFindingIDs = []string{claimA, peerC}
+		st.Enrichments[peerB] = eB
+
+		eC := st.Enrichments[peerC]
+		eC.ConflictWithFindingIDs = []string{claimA, peerB}
+		st.Enrichments[peerC] = eC
+		return nil
+	}); err != nil {
+		t.Fatalf("seed triangle conflict edges A<->B<->C: %v", err)
+	}
+
+	// Start thread selecting ONLY [A] where A conflicts with [B, C] and B conflicts with C.
+	st, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud.AuditID,
+		FindingIDs:      []string{claimA},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start): %v", err)
+	}
+	wantPeers := []string{peerB, peerC}
+	slices.Sort(wantPeers)
+	if !slices.Equal(st.Thread.OpenConflictIDs, wantPeers) {
+		t.Fatalf("expected initial OpenConflictIDs=%v, got %v", wantPeers, st.Thread.OpenConflictIDs)
+	}
+
+	// Reviewer rA withdraws A with fresh evidence + citation + TargetFindingIDs=[A].
+	// Both B and C MUST remain in OpenConflictIDs and thread MUST NOT converge!
+	mode.Store("rebut_withdraw_claimA")
+	reb, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud.AuditID,
+		ThreadID:        st.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut withdraw A): %v", err)
+	}
+	if !slices.Equal(reb.Thread.WithdrawnFindingIDs, []string{claimA}) {
+		t.Fatalf("expected WithdrawnFindingIDs=[%s], got %v", claimA, reb.Thread.WithdrawnFindingIDs)
+	}
+	if !slices.Equal(reb.Thread.OpenConflictIDs, wantPeers) {
+		t.Fatalf("expected BOTH peer conflicts %v to remain in OpenConflictIDs after withdrawing A, got %v", wantPeers, reb.Thread.OpenConflictIDs)
+	}
+	if reb.Thread.Status == types.ThreadConverged {
+		t.Fatalf("thread MUST NOT converge while peer-to-peer conflict B<->C remains open, got status=%s", reb.Thread.Status)
+	}
+
+	// Verifier finalization path (resolveVerifiedConflicts) MUST also preserve B and C.
+	csAfter, err := svc.collabStore.Load(aud.AuditID)
+	if err != nil {
+		t.Fatalf("Load collab state: %v", err)
+	}
+	resolvedV, remainingV := resolveVerifiedConflicts(reb.Thread.OpenConflictIDs, reb.Thread.FindingIDs, collectPriorResolvedConflictIDs(*reb.Thread), csAfter.Enrichments)
+	if len(resolvedV) != 0 || !slices.Equal(remainingV, wantPeers) {
+		t.Fatalf("expected resolveVerifiedConflicts to keep %v open, got resolved=%v remaining=%v", wantPeers, resolvedV, remainingV)
+	}
+}

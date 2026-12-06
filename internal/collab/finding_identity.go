@@ -530,7 +530,7 @@ func IngestRoundFindings(
 			len(enr.RelatedFindingIDs) > 0 && enr.RelationKind.IsValid():
 			enr.EpistemicTier = types.EpistemicStronglySupported
 		default:
-			enr.EpistemicTier = ComputeFindingEpistemicTier(enr, nil, synth)
+			enr.EpistemicTier = computeFindingEpistemicTierWithEnrichments(enr, nil, synth, out)
 		}
 		out[cid] = enr
 	}
@@ -577,55 +577,65 @@ func resolveAdvisoryLinkFindingIDs(
 			continue
 		}
 
-		matchedExact := false
+		// 1. Exact canonical finding ID match (roundMeta or existing enrichments).
+		canonicalMatched := false
 		for _, m := range roundMeta {
-			if m.canonicalID == ref ||
-				m.displayID == ref ||
-				m.synthID == ref ||
-				m.disambigID == ref ||
-				m.roundScope+":"+m.disambigID == ref {
+			if m.canonicalID == ref {
 				addCID(m.canonicalID)
-				matchedExact = true
+				canonicalMatched = true
+				break
 			}
 		}
-		if matchedExact {
+		if canonicalMatched {
 			continue
 		}
-
 		if _, exists := out[ref]; exists {
 			addCID(ref)
 			continue
 		}
 
+		// 2. Exact match against DisplayID, SynthesizedID, or sequence-disambiguated ID.
+		// When a reviewer repeated rawID (totalForRaw > 1), SynthesizedID and DisplayID
+		// carry "#seq" (e.g. "claude:F-001#1" vs "claude:F-001#2"), so a bare "claude:F-001"
+		// NEVER matches here. Require a unique match in roundMeta.
+		var exactMatches []ingestedFindingMeta
+		for _, m := range roundMeta {
+			if m.displayID == ref ||
+				m.synthID == ref ||
+				m.disambigID == ref ||
+				m.roundScope+":"+m.disambigID == ref {
+				exactMatches = append(exactMatches, m)
+			}
+		}
+		if len(exactMatches) == 1 {
+			addCID(exactMatches[0].canonicalID)
+			continue
+		}
+		if len(exactMatches) > 1 {
+			continue
+		}
+
+		// 3. Legacy bare references (alias:rawID, rN:alias:rawID, or bare rawID without #seq):
+		// ONLY resolve when the reference uniquely identifies a SINGLE non-disambiguated claim
+		// across the round (totalForRaw == 1 and bareMatchCount == 1). Never fall back to
+		// location proximity to disambiguate colliding siblings.
+		var bareMatches []ingestedFindingMeta
 		for _, m := range roundMeta {
 			isBaseMatch := m.baseSynthID == ref ||
 				m.roundScope+":"+m.baseSynthID == ref ||
 				(m.rawID == ref && slices.Contains(link.Models, m.alias))
-			if !isBaseMatch {
-				continue
-			}
-			if link.Stage != 0 && m.stage != 0 && link.Stage != m.stage {
-				continue
-			}
-			if m.totalForRaw <= 1 {
-				if strings.TrimSpace(link.Location) != "" && strings.TrimSpace(m.location) != "" &&
-					!findingLocationsOverlapOrUnspecified(m.location, link.Location) {
-					continue
-				}
-				addCID(m.canonicalID)
-				continue
-			}
-			if strings.TrimSpace(link.Location) == "" || strings.TrimSpace(m.location) == "" {
-				continue
-			}
-			mLoc := parseFindingLocation(m.location)
-			lLoc := parseFindingLocation(link.Location)
-			if mLoc.valid && lLoc.valid && mLoc.path == lLoc.path {
-				if mLoc.startLine == 0 || lLoc.startLine == 0 || lineRangesOverlap(mLoc.startLine, mLoc.endLine, lLoc.startLine, lLoc.endLine, 5) {
-					addCID(m.canonicalID)
-				}
+			if isBaseMatch {
+				bareMatches = append(bareMatches, m)
 			}
 		}
+		if len(bareMatches) != 1 || bareMatches[0].totalForRaw != 1 {
+			continue
+		}
+		m := bareMatches[0]
+		if link.Stage != 0 && m.stage != 0 && link.Stage != m.stage {
+			continue
+		}
+		addCID(m.canonicalID)
 	}
 
 	return resolved
@@ -709,7 +719,7 @@ func applyAdvisoryLinksToRoundFindings(
 			continue
 		}
 		cids := resolveAdvisoryLinkFindingIDs(link, roundMeta, out)
-		if len(cids) == 0 {
+		if len(cids) < 2 {
 			continue
 		}
 		clusterID := strings.TrimSpace(link.ClusterID)

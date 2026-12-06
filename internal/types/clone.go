@@ -225,7 +225,9 @@ func CloneImprovementTask(src ImprovementTask) ImprovementTask {
 	dst.AffectedFiles = CloneStringSlice(src.AffectedFiles)
 	dst.VerifyCommandIDs = CloneStringSlice(src.VerifyCommandIDs)
 	dst.BaselineFileHashes = CloneStringMap(src.BaselineFileHashes)
+	dst.BaselineMetadataHashes = CloneStringMap(src.BaselineMetadataHashes)
 	dst.ImplementedFileHashes = CloneStringMap(src.ImplementedFileHashes)
+	dst.ImplementedMetadataHashes = CloneStringMap(src.ImplementedMetadataHashes)
 	if src.VerificationProofs != nil {
 		dst.VerificationProofs = make([]TaskVerificationProof, len(src.VerificationProofs))
 		for i, proof := range src.VerificationProofs {

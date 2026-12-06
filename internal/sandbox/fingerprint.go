@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -51,11 +52,12 @@ type WorkspaceFingerprintOptions struct {
 // MetadataHashes records non-materializable Git/tree metadata entries (160000 gitlinks,
 // 120000 symlinks, and sparse-checkout skip-worktree entries) that still contribute to Fingerprint.
 type WorkspaceFileSnapshot struct {
-	Fingerprint     string            `json:"fingerprint"`
-	FileHashes      map[string]string `json:"file_hashes,omitempty"`
-	MetadataHashes  map[string]string `json:"metadata_hashes,omitempty"`
-	FileCount       int               `json:"file_count"`
-	UsedGitFastPath bool              `json:"used_git_fast_path"`
+	Fingerprint             string            `json:"fingerprint"`
+	LegacySparseFingerprint string            `json:"legacy_sparse_fingerprint,omitempty"`
+	FileHashes              map[string]string `json:"file_hashes,omitempty"`
+	MetadataHashes          map[string]string `json:"metadata_hashes,omitempty"`
+	FileCount               int               `json:"file_count"`
+	UsedGitFastPath         bool              `json:"used_git_fast_path"`
 }
 
 type fingerprintEntry struct {
@@ -578,7 +580,19 @@ func finalizeWorkspaceSnapshotV2(entries []fingerprintEntry, markers []fingerpri
 		fileHashes = make(map[string]string, len(entries))
 	}
 
+	hasSparse := false
+	for _, e := range entries {
+		if e.sparse {
+			hasSparse = true
+			break
+		}
+	}
+
 	h := sha256.New()
+	var legacySparseH hash.Hash
+	if hasSparse {
+		legacySparseH = sha256.New()
+	}
 	for _, e := range entries {
 		h.Write([]byte("F:"))
 		h.Write([]byte(e.rel))
@@ -590,6 +604,15 @@ func finalizeWorkspaceSnapshotV2(entries []fingerprintEntry, markers []fingerpri
 			h.Write([]byte("|sparse:1"))
 		}
 		h.Write([]byte("\n"))
+		if legacySparseH != nil {
+			legacySparseH.Write([]byte("F:"))
+			legacySparseH.Write([]byte(e.rel))
+			legacySparseH.Write([]byte("|m:"))
+			legacySparseH.Write([]byte(e.mode))
+			legacySparseH.Write([]byte("|h:"))
+			legacySparseH.Write([]byte(e.hash))
+			legacySparseH.Write([]byte("\n"))
+		}
 		if captureFileHashes {
 			if e.metadataOnly || e.mode == "160000" || e.mode == "120000" || e.mode == "040000" {
 				if metadataHashes == nil {
@@ -603,14 +626,23 @@ func finalizeWorkspaceSnapshotV2(entries []fingerprintEntry, markers []fingerpri
 	}
 	for _, m := range markers {
 		h.Write([]byte(m.line))
+		if legacySparseH != nil {
+			legacySparseH.Write([]byte(m.line))
+		}
+	}
+
+	var legacySparseFP string
+	if legacySparseH != nil {
+		legacySparseFP = WorkspaceFingerprintV2Prefix + hex.EncodeToString(legacySparseH.Sum(nil))
 	}
 
 	return &WorkspaceFileSnapshot{
-		Fingerprint:     WorkspaceFingerprintV2Prefix + hex.EncodeToString(h.Sum(nil)),
-		FileHashes:      fileHashes,
-		MetadataHashes:  metadataHashes,
-		FileCount:       len(entries),
-		UsedGitFastPath: usedGitFastPath,
+		Fingerprint:             WorkspaceFingerprintV2Prefix + hex.EncodeToString(h.Sum(nil)),
+		LegacySparseFingerprint: legacySparseFP,
+		FileHashes:              fileHashes,
+		MetadataHashes:          metadataHashes,
+		FileCount:               len(entries),
+		UsedGitFastPath:         usedGitFastPath,
 	}
 }
 

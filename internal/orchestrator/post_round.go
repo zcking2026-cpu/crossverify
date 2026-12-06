@@ -3,7 +3,10 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"crossverify/internal/engine"
 	"crossverify/internal/gate"
@@ -273,6 +276,70 @@ func (d *roundDispatcher) prepareReviewerOutcome(
 	}, anyConsumesFlip
 }
 
+func verifyInspectedGitlinkEvidence(
+	sb *sandbox.Sandbox,
+	ev types.FileEvidence,
+	preGit *types.TrustedGitContext,
+	postSnap *sandbox.WorkspaceFileSnapshot,
+	postGit *types.TrustedGitContext,
+	preDirtySet map[string]bool,
+	requireCleanHeadMatch bool,
+) (string, bool) {
+	if sb == nil || postSnap == nil || postGit == nil || !postGit.Available {
+		return "", false
+	}
+	if ev.Source != "git_diff" || ev.IsDeletion ||
+		ev.ContentSHA256 != "" || ev.ContentLFSHA256 != "" ||
+		ev.SourceContentSHA256 != "" || ev.SourceLFSHA256 != "" {
+		return "", false
+	}
+	norm := normalizeRelSlash(ev.Path)
+	if norm == "" || norm == "." || sb.IsSensitivePath(norm) {
+		return "", false
+	}
+	if _, isRegular := postSnap.FileHashes[norm]; isRegular {
+		return "", false
+	}
+	postMeta, isMeta := postSnap.MetadataHashes[norm]
+	if !isMeta || !strings.HasPrefix(postMeta, "git:") {
+		return "", false
+	}
+	info, lerr := os.Lstat(filepath.Join(sb.Root(), filepath.FromSlash(norm)))
+	if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", false
+	}
+	if !slices.Contains(postGit.NonDocModePaths, norm) {
+		return "", false
+	}
+	if requireCleanHeadMatch {
+		if preGit == nil || preGit.HeadFullSHA == "" || postGit.HeadFullSHA != preGit.HeadFullSHA ||
+			len(postGit.DirtyFiles) > 0 || !slices.Contains(preGit.NonDocModePaths, norm) {
+			return "", false
+		}
+		return postMeta, true
+	}
+	if preGit == nil || !preGit.Available {
+		return "", false
+	}
+	if preDirtySet != nil && preDirtySet[norm] {
+		preFH, hasPreFH := lookupNormalizedFileHash(preGit.FileHashes, norm)
+		if !hasPreFH || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(preFH)), "160000:") {
+			return "", false
+		}
+		preOID := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(preFH)), "160000:")
+		postOID := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(postMeta)), "git:")
+		if preOID == "" || preOID != postOID {
+			return "", false
+		}
+		return postMeta, true
+	}
+	if preGit.HeadFullSHA == "" || postGit.HeadFullSHA != preGit.HeadFullSHA ||
+		!slices.Contains(preGit.NonDocModePaths, norm) || slices.Contains(postGit.DirtyFiles, norm) {
+		return "", false
+	}
+	return postMeta, true
+}
+
 func (d *roundDispatcher) validatePostRoundCommitted(
 	jobCtx context.Context,
 	auditID, diffBase string,
@@ -320,6 +387,17 @@ func (d *roundDispatcher) validatePostRoundCommitted(
 	}
 	pathExistsCache := map[string]pathExistsEntry{}
 	blobMatchCache := map[blobMatchKey]bool{}
+	var postSnap *sandbox.WorkspaceFileSnapshot
+	postSnapAttempted := false
+	getPostSnap := func() *sandbox.WorkspaceFileSnapshot {
+		if !postSnapAttempted {
+			postSnapAttempted = true
+			if s, serr := sb.ComputeWorkspaceFileSnapshotV2(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); serr == nil {
+				postSnap = s
+			}
+		}
+		return postSnap
+	}
 
 	for _, r := range results {
 		if r.err != nil {
@@ -330,6 +408,7 @@ func (d *roundDispatcher) validatePostRoundCommitted(
 			continue
 		}
 		reason := ""
+		verifiedGitlinks := map[string]string{}
 		if checkoutDrifted {
 			reason = "Rule 2: delivery_mode=committed working tree or HEAD changed during review; cannot PASS, defer, or close findings against mutated checkout"
 		} else {
@@ -350,6 +429,13 @@ func (d *roundDispatcher) validatePostRoundCommitted(
 						break
 					}
 					continue
+				}
+				if ev.Source == "git_diff" && ev.ContentSHA256 == "" && ev.ContentLFSHA256 == "" &&
+					ev.SourceContentSHA256 == "" && ev.SourceLFSHA256 == "" {
+					if gitlinkDigest, okGL := verifyInspectedGitlinkEvidence(sb, ev, opts.gitCtx, getPostSnap(), &postGit, nil, true); okGL {
+						verifiedGitlinks[normalizeRelSlash(ev.Path)] = gitlinkDigest
+						continue
+					}
 				}
 				bk := blobMatchKey{path: ev.Path, rawSHA: ev.ContentSHA256, lfSHA: ev.ContentLFSHA256}
 				matched, cached := blobMatchCache[bk]
@@ -376,6 +462,13 @@ func (d *roundDispatcher) validatePostRoundCommitted(
 			pr.evaluatedCodeRevHash = ""
 			pr.evaluatedCitedHashes = nil
 			pr.verifiedStage1Citations = nil
+		} else if len(verifiedGitlinks) > 0 {
+			if pr.evaluatedCitedHashes == nil {
+				pr.evaluatedCitedHashes = map[string]string{}
+			}
+			for k, v := range verifiedGitlinks {
+				pr.evaluatedCitedHashes[k] = v
+			}
 		}
 	}
 	return false, consumesFlip
@@ -455,6 +548,26 @@ func (d *roundDispatcher) validatePostRoundPreCommit(
 		return matched
 	}
 
+	var (
+		postSnap          *sandbox.WorkspaceFileSnapshot
+		postSnapAttempted bool
+		postGit           types.TrustedGitContext
+		postGitAttempted  bool
+	)
+	getPostSnapAndGit := func() (*sandbox.WorkspaceFileSnapshot, *types.TrustedGitContext) {
+		if !postSnapAttempted {
+			postSnapAttempted = true
+			if s, serr := sb.ComputeWorkspaceFileSnapshotV2(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); serr == nil {
+				postSnap = s
+			}
+		}
+		if !postGitAttempted {
+			postGitAttempted = true
+			postGit = sb.CollectTrustedGitContext(jobCtx, "", types.DeliveryPreCommit)
+		}
+		return postSnap, &postGit
+	}
+
 	for _, r := range results {
 		if r.err != nil {
 			continue
@@ -464,6 +577,7 @@ func (d *roundDispatcher) validatePostRoundPreCommit(
 			continue
 		}
 		reason := ""
+		verifiedGitlinks := map[string]string{}
 		for _, ev := range r.outcome.InspectedEvidence {
 			if ev.Path == "" {
 				continue
@@ -504,6 +618,14 @@ func (d *roundDispatcher) validatePostRoundPreCommit(
 					}
 				}
 				continue
+			}
+			if ev.Source == "git_diff" && ev.ContentSHA256 == "" && ev.ContentLFSHA256 == "" &&
+				ev.SourceContentSHA256 == "" && ev.SourceLFSHA256 == "" && !preDeletedSet[ev.Path] {
+				pSnap, pGit := getPostSnapAndGit()
+				if gitlinkDigest, okGL := verifyInspectedGitlinkEvidence(sb, ev, opts.gitCtx, pSnap, pGit, preDirtySet, false); okGL {
+					verifiedGitlinks[normalizeRelSlash(ev.Path)] = gitlinkDigest
+					continue
+				}
 			}
 			if preDeletedSet[ev.Path] {
 				if preSHA, existedDirty := opts.gitCtx.FileContentSHAs[ev.Path]; existedDirty {
@@ -579,6 +701,13 @@ func (d *roundDispatcher) validatePostRoundPreCommit(
 			pr.evaluatedCodeRevHash = ""
 			pr.evaluatedCitedHashes = nil
 			pr.verifiedStage1Citations = nil
+		} else if len(verifiedGitlinks) > 0 {
+			if pr.evaluatedCitedHashes == nil {
+				pr.evaluatedCitedHashes = map[string]string{}
+			}
+			for k, v := range verifiedGitlinks {
+				pr.evaluatedCitedHashes[k] = v
+			}
 		}
 	}
 	return false, consumesFlip

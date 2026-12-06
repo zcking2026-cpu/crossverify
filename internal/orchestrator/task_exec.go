@@ -1227,6 +1227,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	}
 	implSnapSHA := computeEffectiveTaskSnapshotSHA(targetTask.AffectedFiles, implSnap.fullSnapshotSHA, implSnap.fullFileHashes)
 	implFileHashes := extractTrackedFileHashes(targetTask.AffectedFiles, implSnap.fullFileHashes)
+	implMetaHashes := extractTrackedMetadataHashes(targetTask.AffectedFiles, implSnap.metadataHashes)
 
 	var updatedTask *types.ImprovementTask
 	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
@@ -1259,6 +1260,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		t.ImplementedSnapshotSHA = implSnapSHA
 		t.ImplementedSnapshotFormat = taskSnapshotFormatV2Native
 		t.ImplementedFileHashes = implFileHashes
+		t.ImplementedMetadataHashes = types.CloneStringMap(implMetaHashes)
 		t.DriftDetected = false
 		t.DriftReason = ""
 		t.Revision++
@@ -1766,6 +1768,7 @@ func (tc *tasksCoordinator) rollbackTask(
 				t.ImplementedSnapshotSHA = ""
 				t.ImplementedSnapshotFormat = ""
 				t.ImplementedFileHashes = nil
+				t.ImplementedMetadataHashes = nil
 				t.DriftDetected = true
 				t.DriftReason = rollbackReason
 				t.History = append(t.History, types.TaskTransition{
@@ -1787,6 +1790,7 @@ func (tc *tasksCoordinator) rollbackTask(
 				t.ImplementedSnapshotSHA = ""
 				t.ImplementedSnapshotFormat = ""
 				t.ImplementedFileHashes = nil
+				t.ImplementedMetadataHashes = nil
 				t.DriftDetected = false
 				t.DriftReason = ""
 				t.History = append(t.History, types.TaskTransition{
