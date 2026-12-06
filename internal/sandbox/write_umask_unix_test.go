@@ -39,7 +39,7 @@ func TestUnixUmaskCreateHonoredAndModifyRestorePreserved(t *testing.T) {
 
 		edits := []types.FileEditOp{
 			{Path: "exec.sh", Action: "modify", Content: "#!/bin/sh\necho v2\n"},
-			{Path: "new_secret.txt", Action: "create", Content: "created under 0077\n"},
+			{Path: "new_private.txt", Action: "create", Content: "created under 0077\n"},
 		}
 		norm, targets, err := ValidateAndNormalizeFileEdits(sb, edits)
 		if err != nil {
@@ -53,8 +53,8 @@ func TestUnixUmaskCreateHonoredAndModifyRestorePreserved(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeExpectedPostWriteModes: %v", err)
 		}
-		if expModes["new_secret.txt"] != 0o600 {
-			t.Fatalf("expected ComputeExpectedPostWriteModes to honor umask 0077 (0600), got %#o", expModes["new_secret.txt"])
+		if expModes["new_private.txt"] != 0o600 {
+			t.Fatalf("expected ComputeExpectedPostWriteModes to honor umask 0077 (0600), got %#o", expModes["new_private.txt"])
 		}
 		if expModes["exec.sh"] != 0o755 {
 			t.Fatalf("expected ComputeExpectedPostWriteModes to preserve existing 0755, got %#o", expModes["exec.sh"])
@@ -69,7 +69,7 @@ func TestUnixUmaskCreateHonoredAndModifyRestorePreserved(t *testing.T) {
 			t.Fatalf("ApplyEditsToWorkspaceAtomic: %v", err)
 		}
 
-		createdPath := filepath.Join(ws, "new_secret.txt")
+		createdPath := filepath.Join(ws, "new_private.txt")
 		if info, err := os.Lstat(createdPath); err != nil || info.Mode().Perm() != 0o600 {
 			t.Fatalf("expected newly created file mode 0600 under umask 0077, got %#o err=%v", info.Mode().Perm(), err)
 		}
@@ -110,7 +110,7 @@ func TestUnixUmaskCreateHonoredAndModifyRestorePreserved(t *testing.T) {
 			}
 		}
 		if _, err := os.Lstat(createdPath); !os.IsNotExist(err) {
-			t.Fatalf("expected new_secret.txt removed on rollback, err=%v", err)
+			t.Fatalf("expected new_private.txt removed on rollback, err=%v", err)
 		}
 		if b, err := os.ReadFile(execPath); err != nil || !bytes.Equal(b, origExec) {
 			t.Fatalf("exec.sh content not restored: %q err=%v", string(b), err)

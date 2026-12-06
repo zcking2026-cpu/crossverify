@@ -45,3 +45,7 @@ func atomicCreateFileNoReplace(src, dst string) error {
 	}
 	return syncParentDir(dst)
 }
+
+func removeFileWithRetry(path string) error {
+	return os.Remove(path)
+}

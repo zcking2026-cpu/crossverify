@@ -5,6 +5,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"syscall"
@@ -120,9 +121,50 @@ func (l *fileLock) Unlock() error {
 	return closeErr
 }
 
+const (
+	fileShareReadWriteDelete = syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE
+	fileFlagOpenReparsePoint = 0x00200000
+	fileAttrReparsePoint     = 0x00000400
+)
+
 func readFileNoSymlink(path, label string) ([]byte, error) {
 	if err := lstatNoSymlink(path, label); err != nil {
 		return nil, err
 	}
-	return os.ReadFile(path)
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	// Open with FILE_SHARE_DELETE so concurrent MoveFileExW atomic replacements and GC
+	// removals never fail with ERROR_SHARING_VIOLATION while readers hold the handle.
+	// Also pass FILE_FLAG_OPEN_REPARSE_POINT and check handle attributes to reject symlinks
+	// atomically without following reparse points.
+	h, err := syscall.CreateFile(
+		pathPtr,
+		syscall.GENERIC_READ,
+		fileShareReadWriteDelete,
+		nil,
+		syscall.OPEN_EXISTING,
+		syscall.FILE_ATTRIBUTE_NORMAL|fileFlagOpenReparsePoint,
+		0,
+	)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	var fi syscall.ByHandleFileInformation
+	if ierr := syscall.GetFileInformationByHandle(h, &fi); ierr != nil {
+		_ = syscall.CloseHandle(h)
+		return nil, &os.PathError{Op: "stat", Path: path, Err: ierr}
+	}
+	if fi.FileAttributes&fileAttrReparsePoint != 0 {
+		_ = syscall.CloseHandle(h)
+		return nil, fmt.Errorf("refusing symlink %s file %s", label, path)
+	}
+	if fi.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = syscall.CloseHandle(h)
+		return nil, &os.PathError{Op: "read", Path: path, Err: syscall.EISDIR}
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	return io.ReadAll(f)
 }

@@ -57,7 +57,7 @@ type reverifyPrepResult struct {
 	prepErr               error
 }
 
-func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.ReverifyRequest) (string, *activeJob, *transport.AuditResponse, error) {
+func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.ReverifyRequest, progressSub *progressSubscription) (string, *activeJob, *transport.AuditResponse, error) {
 	if strings.TrimSpace(req.AuditID) == "" {
 		return "", nil, nil, errors.New("audit_id is required")
 	}
@@ -100,6 +100,7 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 						return "", nil, nil, fmt.Errorf("IDEMPOTENCY_CONFLICT: reverify idempotency_key %q already committed with different parameters", idempKey)
 					}
 					if curActive, okActive := rc.jobs.GetActive(req.AuditID); okActive && curActive != nil && curActive.attempt() == rec.AttemptID {
+						progressSub.attach(curActive, true)
 						return req.AuditID, curActive, nil, nil
 					}
 					return req.AuditID, nil, buildAuditResponse(preSess), nil
@@ -110,6 +111,7 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 	}
 	if inFlightReplay && existingJob != nil {
 		preCancel()
+		progressSub.attach(existingJob, true)
 		return req.AuditID, existingJob, nil, nil
 	}
 
@@ -455,6 +457,9 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		attemptStart:             attemptStart,
 	}
 
+	// Subscribe caller progress callback BEFORE spawning reviewer goroutines so fast
+	// early progress notifications are never dropped between LaunchRound and waitForJob.
+	progressSub.attach(placeholder, false)
 	job := rc.dispatcher.LaunchRound(launchSess, sb, prepRes.toRun, sysPrompt, func(alias string, st *persistence.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
 		var persistedArch []types.Finding
 		if st != nil {

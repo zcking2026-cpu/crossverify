@@ -438,6 +438,14 @@ func (j *activeJob) attachLaunch(attemptID string, progress types.ProgressSnapsh
 }
 
 func (j *activeJob) subscribe(cb engine.ProgressCallback) func() {
+	return j.subscribeMode(cb, false)
+}
+
+func (j *activeJob) subscribeWithReplay(cb engine.ProgressCallback) func() {
+	return j.subscribeMode(cb, true)
+}
+
+func (j *activeJob) subscribeMode(cb engine.ProgressCallback, replayCurrent bool) func() {
 	if cb == nil {
 		return func() {}
 	}
@@ -448,11 +456,83 @@ func (j *activeJob) subscribe(cb engine.ProgressCallback) func() {
 		j.subscribers = map[int]engine.ProgressCallback{}
 	}
 	j.subscribers[id] = cb
+	snap := j.progress
+	done := false
+	select {
+	case <-j.done:
+		done = true
+	default:
+	}
 	j.mu.Unlock()
+	if replayCurrent && !done && strings.TrimSpace(snap.Activity) != "" {
+		cb(snap)
+	}
 	return func() {
 		j.mu.Lock()
 		delete(j.subscribers, id)
 		j.mu.Unlock()
+	}
+}
+
+// progressSubscription allows StartAudit and Reverify callers to attach a progress callback
+// to the activeJob BEFORE LaunchRound starts background reviewer goroutines, eliminating
+// dropped early progress notifications without risking subscriber leaks.
+type progressSubscription struct {
+	mu       sync.Mutex
+	cb       engine.ProgressCallback
+	attached bool
+	closed   bool
+	unsub    func()
+}
+
+func newProgressSubscription(cb engine.ProgressCallback) *progressSubscription {
+	if cb == nil {
+		return nil
+	}
+	return &progressSubscription{cb: cb}
+}
+
+func (p *progressSubscription) attach(job *activeJob, replayCurrent bool) {
+	if p == nil || job == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed || p.attached || p.cb == nil {
+		p.mu.Unlock()
+		return
+	}
+	p.attached = true
+	cb := p.cb
+	p.mu.Unlock()
+
+	var unsub func()
+	if replayCurrent {
+		unsub = job.subscribeWithReplay(cb)
+	} else {
+		unsub = job.subscribe(cb)
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		unsub()
+		return
+	}
+	p.unsub = unsub
+	p.mu.Unlock()
+}
+
+func (p *progressSubscription) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	unsub := p.unsub
+	p.unsub = nil
+	p.mu.Unlock()
+	if unsub != nil {
+		unsub()
 	}
 }
 

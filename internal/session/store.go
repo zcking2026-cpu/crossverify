@@ -324,11 +324,11 @@ func (s *Store) LoadArtifactFree(auditID string) (*persistence.Session, error) {
 	if err := checkExistingNoSymlinkDir(s.dir, "session"); err != nil {
 		return nil, err
 	}
-	sess, _, err := s.loadRawLocked(auditID)
+	data, err := readFileArtifactFree(s.sessionPath(auditID), "session")
 	if err != nil {
 		return nil, err
 	}
-	return sess, nil
+	return decodeSessionPayload(auditID, data)
 }
 
 // LoadWithArchiveFallback loads auditID from the live session file first, and on os.ErrNotExist
@@ -585,7 +585,7 @@ func (s *Store) writeCancelMarkerLocked(auditID, attemptID string) error {
 }
 
 func (s *Store) isCancelRequestedLocked(auditID, attemptID string) bool {
-	raw, err := os.ReadFile(s.cancelPath(auditID))
+	raw, err := readFileArtifactFree(s.cancelPath(auditID), "cancel marker")
 	if err != nil {
 		return false
 	}
@@ -594,7 +594,7 @@ func (s *Store) isCancelRequestedLocked(auditID, attemptID string) bool {
 }
 
 func (s *Store) clearCancelMarkerLocked(auditID string) error {
-	err := os.Remove(s.cancelPath(auditID))
+	err := removeFileWithRetry(s.cancelPath(auditID))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

@@ -1501,9 +1501,20 @@ func TestRunVerifyCommandConfined(t *testing.T) {
 	if !slices.Contains(warns, wantWarn) {
 		t.Fatalf("expected audit warning %q, got %v", wantWarn, warns)
 	}
+	canonStagingDir, err := filepath.EvalSymlinks(stagingDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(stagingDir): %v", err)
+	}
+	canonStagingDir = filepath.Clean(canonStagingDir)
+	canonStagingTmpDir, err := filepath.EvalSymlinks(stagingTmpDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(stagingTmpDir): %v", err)
+	}
+	canonStagingTmpDir = filepath.Clean(canonStagingTmpDir)
+
 	normOut := strings.ReplaceAll(res.Output, "\r\n", "\n")
 	wantLines := []string{
-		"WD=" + stagingDir,
+		"WD=" + canonStagingDir + "\n",
 		"ENV_OPENAI_API_KEY=\n",
 		"ENV_AWS_SECRET_ACCESS_KEY=\n",
 		"ENV_CROSSVERIFY_OVERRIDE_TOKEN=\n",
@@ -1512,9 +1523,9 @@ func TestRunVerifyCommandConfined(t *testing.T) {
 		"ENV_ALL_PROXY=\n",
 		"ENV_FTP_PROXY=\n",
 		"ENV_NO_PROXY=*\n",
-		"ENV_TMPDIR=" + stagingTmpDir + "\n",
-		"ENV_TEMP=" + stagingTmpDir + "\n",
-		"ENV_TMP=" + stagingTmpDir + "\n",
+		"ENV_TMPDIR=" + canonStagingTmpDir + "\n",
+		"ENV_TEMP=" + canonStagingTmpDir + "\n",
+		"ENV_TMP=" + canonStagingTmpDir + "\n",
 	}
 	for _, want := range wantLines {
 		if !strings.Contains(normOut, want) {
@@ -1576,7 +1587,7 @@ func TestRunVerifyCommandConfined(t *testing.T) {
 		t.Fatalf("expected no unconfined warning when wrapper configured, got %v", warnsWrap)
 	}
 	wantSubArgs := fmt.Sprintf("ARGS=-test.run=^TestConfinedSubprocessHelper$|--|%s|%s|%s|-test.run=^TestConfinedSubprocessHelper$",
-		stagingDir, stagingTmpDir, exe)
+		canonStagingDir, canonStagingTmpDir, exe)
 	if !strings.Contains(strings.ReplaceAll(resWrap.Output, "\r\n", "\n"), wantSubArgs) {
 		t.Fatalf("wrapper substitution mismatch:\nwant substring: %s\ngot:\n%s", wantSubArgs, resWrap.Output)
 	}
@@ -1595,5 +1606,21 @@ func TestRunVerifyCommandConfined(t *testing.T) {
 	}
 	if len(warnsSlow) != 1 {
 		t.Fatalf("expected unconfined warning even on timed-out unconfined command, got %v", warnsSlow)
+	}
+}
+
+func TestValidateRealDirectoryReturnsCanonicalPath(t *testing.T) {
+	dir := t.TempDir()
+	want, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", dir, err)
+	}
+	want = filepath.Clean(want)
+	got, err := validateRealDirectory(dir, "temp_dir")
+	if err != nil {
+		t.Fatalf("validateRealDirectory(%q): %v", dir, err)
+	}
+	if got != want {
+		t.Fatalf("validateRealDirectory(%q) = %q, want canonical %q", dir, got, want)
 	}
 }

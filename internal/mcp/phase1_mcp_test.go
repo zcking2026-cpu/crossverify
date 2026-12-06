@@ -1041,3 +1041,163 @@ func TestMCPPhase1AdditiveParamsWiring(t *testing.T) {
 		t.Fatalf("matching attempt_id verify_cancel expected cancelled, got %+v", realCancelResp)
 	}
 }
+
+func TestMCPFastEngineProgressSubscribedBeforeLaunch(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Fast() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	eng := &phase1FakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if onProgress != nil {
+				onProgress(types.ProgressSnapshot{
+					AuditID:  req.AuditID,
+					Status:   types.JobRunning,
+					Round:    req.Round,
+					Turn:     1,
+					MaxTurns: 4,
+					Activity: fmt.Sprintf("instant-round-%d sk-proj-1234567890abcdefghijklmnop", req.Round),
+				})
+			}
+			ev := []types.FileEvidence{mcpTestFileEvidence(t, ws, "app.go", 1, 2)}
+			verdict := types.VerdictFail
+			var findings []types.Finding
+			if req.Round >= 2 {
+				verdict = types.VerdictPass
+				findings = []types.Finding{{
+					ID:                     "F-001",
+					Stage:                  3,
+					Severity:               types.SeverityMedium,
+					Status:                 types.StatusFixed,
+					Location:               "app.go:1",
+					Summary:                "fast fail fixed",
+					Evidence:               "app.go:1",
+					CounterexampleOrImpact: "resolved",
+					MinimalFix:             "applied",
+				}}
+			} else {
+				findings = []types.Finding{{
+					ID:                     "F-001",
+					Stage:                  3,
+					Severity:               types.SeverityMedium,
+					Status:                 types.StatusOpen,
+					Location:               "app.go:1",
+					Summary:                "fast fail",
+					Evidence:               "app.go:1",
+					CounterexampleOrImpact: "needs round 2",
+					MinimalFix:             "fix",
+				}}
+			}
+			res := &types.RoundResult{
+				Verdict: verdict,
+				Summary: "instant round",
+				DerivedInvariants: []types.DerivedInvariant{
+					{ID: "INV-1", Description: "ok", SourceRef: "app.go:1"},
+				},
+				Stage1PlanChecks: []types.Stage1Check{
+					{Requirement: "fast progress", Status: "IMPLEMENTED", Evidence: "app.go:1"},
+				},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings:           findings,
+			}
+			return mcpValidatedRoundOutcome(req, res, ev, nil, nil)
+		},
+	}
+
+	svc, _ := makePhase1MCPService(t, t.TempDir(), eng)
+	h := startRawMCPHarness(t, NewServer(svc, "2.0.0-phase1"))
+	h.writeJSON(t, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"clientInfo": map[string]any{"name": "antigravity"}},
+	})
+	_, _ = h.readFrame(t)
+
+	nextID := 2
+	for iter := 0; iter < 5; iter++ {
+		startID := nextID
+		nextID++
+		tokStart := fmt.Sprintf("fast-start-%d", iter)
+		h.writeJSON(t, map[string]any{
+			"jsonrpc": "2.0", "id": startID, "method": "tools/call",
+			"params": map[string]any{
+				"name":  "verify_start",
+				"_meta": map[string]any{"progressToken": tokStart},
+				"arguments": map[string]any{
+					"workspace_path":       ws,
+					"objective":            fmt.Sprintf("fast progress iter %d", iter),
+					"audit_type":           "code_delivery",
+					"host_command_outputs": []map[string]any{{"command": "go test ./...", "exit_code": 0, "output": "ok"}},
+					"wait_seconds":         10,
+				},
+			},
+		})
+		sawStartProg := false
+		var startResp transport.AuditResponse
+		for {
+			f, ok := h.readFrame(t)
+			if !ok {
+				t.Fatalf("iter %d: EOF waiting for verify_start", iter)
+			}
+			if method, _ := f.Raw["method"].(string); method == "notifications/progress" {
+				params, _ := f.Raw["params"].(map[string]any)
+				msg, _ := params["message"].(string)
+				if params["progressToken"] == tokStart && strings.Contains(msg, "instant-round-1") && strings.Contains(msg, sandbox.RedactionMarker) && !strings.Contains(msg, "sk-proj-") {
+					sawStartProg = true
+				}
+				continue
+			}
+			startResp = parseAuditResp(t, f.Raw)
+			break
+		}
+		if !sawStartProg {
+			t.Fatalf("iter %d: verify_start dropped instant engine progress notification", iter)
+		}
+
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte(fmt.Sprintf("package app\nfunc Fast() int { return %d }\n", iter+1)), 0o600); err != nil {
+			t.Fatalf("iter %d: update app.go: %v", iter, err)
+		}
+
+		revID := nextID
+		nextID++
+		tokRev := fmt.Sprintf("fast-rev-%d", iter)
+		h.writeJSON(t, map[string]any{
+			"jsonrpc": "2.0", "id": revID, "method": "tools/call",
+			"params": map[string]any{
+				"name":  "verify_reverify",
+				"_meta": map[string]any{"progressToken": tokRev},
+				"arguments": map[string]any{
+					"audit_id":             startResp.AuditID,
+					"author_response":      "fixed",
+					"host_command_outputs": []map[string]any{{"command": "go test ./...", "exit_code": 0, "output": "ok"}},
+					"wait_seconds":         10,
+				},
+			},
+		})
+		sawRevProg := false
+		for {
+			f, ok := h.readFrame(t)
+			if !ok {
+				t.Fatalf("iter %d: EOF waiting for verify_reverify", iter)
+			}
+			if method, _ := f.Raw["method"].(string); method == "notifications/progress" {
+				params, _ := f.Raw["params"].(map[string]any)
+				msg, _ := params["message"].(string)
+				if params["progressToken"] == tokRev && strings.Contains(msg, "instant-round-2") && strings.Contains(msg, sandbox.RedactionMarker) && !strings.Contains(msg, "sk-proj-") {
+					sawRevProg = true
+				}
+				continue
+			}
+			revResp := parseAuditResp(t, f.Raw)
+			if revResp.Verdict != types.VerdictPass {
+				t.Fatalf("iter %d: verify_reverify expected PASS, got %+v", iter, revResp)
+			}
+			break
+		}
+		if !sawRevProg {
+			t.Fatalf("iter %d: verify_reverify dropped instant engine progress notification", iter)
+		}
+	}
+}

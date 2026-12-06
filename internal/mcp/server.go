@@ -375,11 +375,17 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 		params.Arguments = []byte("{}")
 	}
 
+	var (
+		progressGate sync.Mutex
+		toolReplied  bool
+	)
 	var onProgress engine.ProgressCallback
 	if params.Meta.ProgressToken != nil {
 		token := params.Meta.ProgressToken
 		onProgress = func(snap types.ProgressSnapshot) {
-			if ctx.Err() != nil {
+			progressGate.Lock()
+			defer progressGate.Unlock()
+			if toolReplied || ctx.Err() != nil {
 				return
 			}
 			p := map[string]any{
@@ -399,6 +405,9 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 	}
 
 	replyTool := func(result any, err error) {
+		progressGate.Lock()
+		toolReplied = true
+		defer progressGate.Unlock()
 		if err != nil {
 			_ = s.writeJSON(w, rpcResponse{
 				JSONRPC: "2.0",

@@ -168,7 +168,7 @@ func cloneLeasePtr(lease types.WorkspaceExecutionLease) *types.WorkspaceExecutio
 }
 
 func readFileArtifactFree(target, label string) ([]byte, error) {
-	const maxAttempts = 8
+	const maxAttempts = 16
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		raw, err := readFileNoSymlink(target, label)
@@ -179,7 +179,11 @@ func readFileArtifactFree(target, label string) ([]byte, error) {
 		if !isWindowsTransientReplaceErr(err) || attempt == maxAttempts-1 {
 			break
 		}
-		time.Sleep(time.Duration(attempt+1) * 2 * time.Millisecond)
+		delay := time.Duration(attempt+1) * 4 * time.Millisecond
+		if delay > 25*time.Millisecond {
+			delay = 25 * time.Millisecond
+		}
+		time.Sleep(delay)
 	}
 	return nil, lastErr
 }

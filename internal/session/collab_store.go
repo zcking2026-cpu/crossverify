@@ -253,7 +253,7 @@ func (c *CollabStore) LoadArtifactFree(auditID string) (*persistence.CollabState
 	if err := checkExistingNoSymlinkDir(c.dir, "collab"); err != nil {
 		return nil, err
 	}
-	raw, err := readFileNoSymlink(target, "collab")
+	raw, err := readFileArtifactFree(target, "collab")
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +346,7 @@ func (c *CollabStore) updateTxWithOptions(
 		fastPathMissing: opts.requireExisting,
 	}, func() error {
 		var base *persistence.CollabState
-		raw, err := readFileNoSymlink(target, "collab")
+		raw, err := readFileArtifactFree(target, "collab")
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				return err

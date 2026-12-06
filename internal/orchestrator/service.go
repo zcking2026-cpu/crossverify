@@ -240,14 +240,19 @@ func (s *Service) clampWait(explicit *int) int {
 	return w
 }
 
-func waitOnJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) error {
+func waitOnJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback, replayCurrent bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if job == nil {
 		return nil
 	}
-	unsub := job.subscribe(onProgress)
+	var unsub func()
+	if replayCurrent {
+		unsub = job.subscribeWithReplay(onProgress)
+	} else {
+		unsub = job.subscribe(onProgress)
+	}
 	defer unsub()
 
 	if waitSeconds > 0 {
@@ -271,7 +276,7 @@ func waitOnJob(ctx context.Context, auditID string, job *activeJob, waitSeconds 
 }
 
 func (s *Service) waitForJob(ctx context.Context, auditID string, job *activeJob, waitSeconds int, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {
-	if err := waitOnJob(ctx, auditID, job, waitSeconds, onProgress); err != nil {
+	if err := waitOnJob(ctx, auditID, job, waitSeconds, onProgress, false); err != nil {
 		return nil, err
 	}
 	return s.GetStatus(ctx, auditID, 0, nil)
@@ -687,11 +692,21 @@ func (s *Service) StartAudit(ctx context.Context, req transport.StartAuditReques
 	if err != nil {
 		return nil, err
 	}
-	auditID, job, err := s.coordinator.StartAudit(ctx, req, hostClientName)
+	waitSec := s.clampWait(req.WaitSeconds)
+	var progressSub *progressSubscription
+	if waitSec > 0 && onProgress != nil {
+		progressSub = newProgressSubscription(onProgress)
+		defer progressSub.Close()
+	}
+	auditID, job, err := s.coordinator.StartAudit(ctx, req, hostClientName, progressSub)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
+	var waitCB engine.ProgressCallback
+	if progressSub == nil {
+		waitCB = onProgress
+	}
+	resp, err := s.waitForJob(ctx, auditID, job, waitSec, waitCB)
 	if err != nil {
 		return nil, err
 	}
@@ -703,7 +718,13 @@ func (s *Service) Reverify(ctx context.Context, req transport.ReverifyRequest, o
 	if err != nil {
 		return nil, err
 	}
-	auditID, job, cancelledResp, err := s.coordinator.Reverify(ctx, req)
+	waitSec := s.clampWait(req.WaitSeconds)
+	var progressSub *progressSubscription
+	if waitSec > 0 && onProgress != nil {
+		progressSub = newProgressSubscription(onProgress)
+		defer progressSub.Close()
+	}
+	auditID, job, cancelledResp, err := s.coordinator.Reverify(ctx, req, progressSub)
 	if err != nil {
 		return nil, err
 	}
@@ -713,7 +734,11 @@ func (s *Service) Reverify(ctx context.Context, req transport.ReverifyRequest, o
 		}
 		return applyDetailMode(cancelledResp, detailMode), nil
 	}
-	resp, err := s.waitForJob(ctx, auditID, job, s.clampWait(req.WaitSeconds), onProgress)
+	var waitCB engine.ProgressCallback
+	if progressSub == nil {
+		waitCB = onProgress
+	}
+	resp, err := s.waitForJob(ctx, auditID, job, waitSec, waitCB)
 	if err != nil {
 		return nil, err
 	}
@@ -727,7 +752,7 @@ func (s *Service) GetStatus(ctx context.Context, auditID string, waitSeconds int
 
 	job, running := s.jobs.GetActive(auditID)
 	if running && job != nil && waitSeconds > 0 {
-		if err := waitOnJob(ctx, auditID, job, waitSeconds, onProgress); err != nil {
+		if err := waitOnJob(ctx, auditID, job, waitSeconds, onProgress, true); err != nil {
 			return nil, err
 		}
 	}

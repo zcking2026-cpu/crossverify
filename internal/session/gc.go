@@ -383,7 +383,7 @@ func writeArchiveBundleAtomically(sessionsDir, auditID string, encoded []byte) e
 		if fi.IsDir() {
 			return fmt.Errorf("archive temp path %s is a directory", tmpPath)
 		}
-		if rerr := os.Remove(tmpPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		if rerr := removeFileWithRetry(tmpPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return fmt.Errorf("remove stale archive temp file %s: %w", tmpPath, rerr)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -440,7 +440,7 @@ func removeNonSymlinkIfExists(path, label string) error {
 		}
 		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeFileWithRetry(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -874,7 +874,7 @@ func sweepOrphanedArchiveTmpFiles(sessionsDir string, store *Store, dryRun bool)
 		if fi.IsDir() {
 			return false, nil
 		}
-		if rerr := os.Remove(p); rerr != nil {
+		if rerr := removeFileWithRetry(p); rerr != nil {
 			if errors.Is(rerr, os.ErrNotExist) {
 				return false, nil
 			}

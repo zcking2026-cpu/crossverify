@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -51,6 +52,34 @@ func TestResolveWorkspacePathContainmentAndPunctuation(t *testing.T) {
 			t.Fatalf("expected outward symlink to be rejected")
 		}
 	})
+
+	// Windows drive-letter and NTFS case-alias containment must match IsWithinCanonicalRoot.
+	if runtime.GOOS == "windows" {
+		t.Run("windows_case_and_drive_letter_canonicalization", func(t *testing.T) {
+			caseWS := filepath.Join(t.TempDir(), "MixedCaseWS")
+			if err := os.MkdirAll(filepath.Join(caseWS, "SubPkg"), 0o755); err != nil {
+				t.Fatalf("mkdir caseWS: %v", err)
+			}
+			appPath := filepath.Join(caseWS, "SubPkg", "main.go")
+			if err := os.WriteFile(appPath, []byte("package subpkg\n"), 0o600); err != nil {
+				t.Fatalf("write main.go: %v", err)
+			}
+			lowerRoot := strings.ToLower(caseWS)
+			upperFile := strings.ToUpper(appPath)
+			_, rel, missing, err := ResolveWorkspacePath(upperFile, lowerRoot, false)
+			if err != nil || missing || !strings.EqualFold(rel, "SubPkg/main.go") {
+				t.Fatalf("ResolveWorkspacePath(existing mixed case) = (rel=%q, missing=%v, err=%v)", rel, missing, err)
+			}
+			upperMissing := filepath.Join(strings.ToUpper(caseWS), "SubPkg", "NewFile.go")
+			_, relMiss, missingMiss, err := ResolveWorkspacePath(upperMissing, lowerRoot, false)
+			if err != nil || !missingMiss || relMiss != "SubPkg/NewFile.go" {
+				t.Fatalf("ResolveWorkspacePath(missing mixed case) = (rel=%q, missing=%v, err=%v)", relMiss, missingMiss, err)
+			}
+			if _, _, _, err := ResolveWorkspacePath(strings.ToUpper(filepath.Join(outside, "secret.txt")), lowerRoot, false); err == nil {
+				t.Fatalf("expected outside path with different case to be rejected")
+			}
+		})
+	}
 }
 
 func TestIsDevNullPath(t *testing.T) {

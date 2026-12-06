@@ -1087,13 +1087,21 @@ func TestBatchAF005FilesystemCaseAwarenessAndMatcher(t *testing.T) {
 		}
 
 		// Exact match recovers exact spelling on every OS.
-		if got := canonicalizeExistingDiskSpelling(dirOne); !strings.HasSuffix(filepath.ToSlash(got), "/MixedDirOne/InnerCam") {
-			t.Fatalf("canonicalizeExistingDiskSpelling(exact) = %q", got)
+		canonDirOne := canonicalizeExistingDiskSpelling(dirOne)
+		if !strings.HasSuffix(filepath.ToSlash(canonDirOne), "/MixedDirOne/InnerCam") {
+			t.Fatalf("canonicalizeExistingDiskSpelling(exact) = %q", canonDirOne)
 		}
-		// Non-existent path safely returns input without crashing.
+		// Non-existent tail preserves literal tail casing while canonicalizing any existing
+		// ancestor segments (including Windows 8.3 short paths such as RUNNER~1 -> runneradmin).
 		missingPath := filepath.Join(dirOne, "MissingTail", "Leaf")
-		if got := canonicalizeExistingDiskSpelling(missingPath); got != filepath.Clean(missingPath) {
-			t.Fatalf("canonicalizeExistingDiskSpelling(missing) = %q, want %q", got, filepath.Clean(missingPath))
+		wantMissingPath := filepath.Join(canonDirOne, "MissingTail", "Leaf")
+		if got := canonicalizeExistingDiskSpelling(missingPath); got != wantMissingPath {
+			t.Fatalf("canonicalizeExistingDiskSpelling(missing) = %q, want %q", got, wantMissingPath)
+		}
+		// Already-canonical existing prefix with missing tail is preserved verbatim.
+		canonMissingPath := filepath.Join(canonDirOne, "MissingTail", "Leaf")
+		if got := canonicalizeExistingDiskSpelling(canonMissingPath); got != canonMissingPath {
+			t.Fatalf("canonicalizeExistingDiskSpelling(canon missing) = %q, want %q", got, canonMissingPath)
 		}
 		// resolveCanonicalPathWithAnchor preserves non-existent tail casing while recovering existing anchor spelling.
 		if caseInsensitive {

@@ -35,8 +35,9 @@ func moveFileExWithRetry(src, dst string, flags uintptr) error {
 	if err != nil {
 		return fmt.Errorf("encode target path %s: %w", dst, err)
 	}
+	const maxAttempts = 20
 	var lastErr error
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		r1, _, callErr := procMoveFileExW.Call(
 			uintptr(unsafe.Pointer(srcPtr)),
 			uintptr(unsafe.Pointer(dstPtr)),
@@ -49,8 +50,35 @@ func moveFileExWithRetry(src, dst string, flags uintptr) error {
 		if !errors.Is(callErr, errSharingViolation) && !errors.Is(callErr, errAccessDenied) {
 			break
 		}
-		if attempt < 4 {
-			time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+		if attempt < maxAttempts-1 {
+			delay := time.Duration(attempt+1) * 5 * time.Millisecond
+			if delay > 25*time.Millisecond {
+				delay = 25 * time.Millisecond
+			}
+			time.Sleep(delay)
+		}
+	}
+	return lastErr
+}
+
+func removeFileWithRetry(path string) error {
+	const maxAttempts = 20
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err := os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		lastErr = err
+		if !errors.Is(err, errSharingViolation) && !errors.Is(err, errAccessDenied) {
+			break
+		}
+		if attempt < maxAttempts-1 {
+			delay := time.Duration(attempt+1) * 5 * time.Millisecond
+			if delay > 25*time.Millisecond {
+				delay = 25 * time.Millisecond
+			}
+			time.Sleep(delay)
 		}
 	}
 	return lastErr

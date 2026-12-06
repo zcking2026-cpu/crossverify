@@ -269,7 +269,7 @@ func buildWorkspaceSandbox(ws string, auditType types.AuditType, cfg *config.Con
 	return sb, trustedCmds, trustWarnings, nil
 }
 
-func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string) (string, *activeJob, error) {
+func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string, progressSub *progressSubscription) (string, *activeJob, error) {
 	if strings.TrimSpace(req.WorkspacePath) == "" {
 		return "", nil, errors.New("workspace_path is required")
 	}
@@ -600,6 +600,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		}
 		if outcome.Action == session.StartActionReplay {
 			active, _ := rc.jobs.GetActive(outcome.AuditID)
+			progressSub.attach(active, true)
 			return outcome.AuditID, active, nil
 		}
 	} else {
@@ -809,6 +810,9 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		attemptStart:             now,
 	}
 
+	// Subscribe caller progress callback BEFORE spawning reviewer goroutines so fast
+	// early progress notifications are never dropped between LaunchRound and waitForJob.
+	progressSub.attach(placeholder, false)
 	job := rc.dispatcher.LaunchRound(sess, sb, sess.ReviewerOrder, sysPrompt, func(alias string, st *persistence.ReviewerState, priorF []types.Finding, priorFailed []types.ExecutedCommandResult) string {
 		return userPrompt
 	}, req.HostCommandOutputs, pendingInline, true, false, "", placeholder, opts)

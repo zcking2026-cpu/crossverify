@@ -155,14 +155,19 @@ func validateRealDirectory(rawDir, label string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve %s %q: %w", label, rawDir, err)
 	}
-	evalInfo, err := os.Lstat(filepath.Clean(eval))
+	evalClean := filepath.Clean(eval)
+	evalInfo, err := os.Lstat(evalClean)
 	if err != nil {
 		return "", fmt.Errorf("%s %q is not accessible: %w", label, rawDir, err)
 	}
 	if evalInfo.Mode()&os.ModeSymlink != 0 || evalInfo.Mode().Type() != fs.ModeDir {
 		return "", fmt.Errorf("access denied: %s %q must resolve to a real directory", label, rawDir)
 	}
-	return abs, nil
+	return evalClean, nil
+}
+
+func isDarwinSystemRootSymlink(path string) bool {
+	return runtime.GOOS == "darwin" && (path == "/var" || path == "/tmp" || path == "/etc")
 }
 
 func verifyAbsoluteDirSegmentsNoSymlink(abs, label, rawDir string) error {
@@ -180,7 +185,7 @@ func verifyAbsoluteDirSegmentsNoSymlink(abs, label, rawDir string) error {
 			continue
 		}
 		cur = filepath.Join(cur, seg)
-		if runtime.GOOS == "darwin" && (cur == "/var" || cur == "/tmp" || cur == "/etc") {
+		if isDarwinSystemRootSymlink(cur) {
 			continue
 		}
 		si, err := os.Lstat(cur)

@@ -63,6 +63,73 @@ func IsWithinCanonicalRoot(canonRoot, target string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
+// relWithinCanonicalRoot computes target's path relative to canonRoot, returning
+// (rel, true) only when target is verified to lie within canonRoot.
+// On Windows it handles case-insensitive drive letters and NTFS directory casing
+// ONLY when os.SameFile confirms the matched prefix is literally canonRoot.
+func relWithinCanonicalRoot(canonRoot, target string) (string, bool) {
+	if canonRoot == "" || target == "" {
+		return "", false
+	}
+	rootClean := filepath.Clean(canonRoot)
+	candClean := filepath.Clean(target)
+	if rel, err := filepath.Rel(rootClean, candClean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return rel, true
+	}
+	if runtime.GOOS != "windows" {
+		return "", false
+	}
+	rv := filepath.VolumeName(rootClean)
+	cv := filepath.VolumeName(candClean)
+	if !strings.EqualFold(rv, cv) {
+		return "", false
+	}
+	rootRest := rootClean[len(rv):]
+	candRest := candClean[len(cv):]
+	if rel, err := filepath.Rel(rootRest, candRest); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return rel, true
+	}
+	fiR, errR := os.Stat(rootClean)
+	if errR != nil {
+		return "", false
+	}
+	sep := string(os.PathSeparator)
+	rootParts := splitNonEmptyPathParts(rootRest, sep)
+	candParts := splitNonEmptyPathParts(candRest, sep)
+	if len(candParts) < len(rootParts) {
+		return "", false
+	}
+	prefixPath := cv + sep
+	if len(rootParts) > 0 {
+		prefixPath = filepath.Join(append([]string{cv + sep}, candParts[:len(rootParts)]...)...)
+	}
+	fiP, errP := os.Stat(prefixPath)
+	if errP != nil || !os.SameFile(fiR, fiP) {
+		return "", false
+	}
+	rem := candParts[len(rootParts):]
+	if len(rem) == 0 {
+		return ".", true
+	}
+	rel := filepath.Clean(filepath.Join(rem...))
+	if rel == ".." || strings.HasPrefix(rel, ".."+sep) {
+		return "", false
+	}
+	return rel, true
+}
+
+func splitNonEmptyPathParts(rest, sep string) []string {
+	raw := strings.Split(rest, sep)
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "" || seg == "." {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out
+}
+
 // ResolveWorkspacePath is the single shared workspace containment & canonical path identity
 // implementation used by both sandbox reads and gate evidence attribution (F-009).
 //   - Relative paths must stay inside canonRoot both before and after symlink resolution.
@@ -112,8 +179,8 @@ func ResolveWorkspacePath(rawPath, workspaceRoot string, stripModelPunct bool) (
 			}
 			return "", "", false, fmt.Errorf("symlink escapes workspace root: %s", rawPath)
 		}
-		rel, rerr := filepath.Rel(canonRoot, resolved)
-		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		rel, ok := relWithinCanonicalRoot(canonRoot, resolved)
+		if !ok {
 			return "", "", false, fmt.Errorf("path %q escapes workspace root", rawPath)
 		}
 		return resolved, filepath.ToSlash(rel), false, nil
@@ -139,8 +206,8 @@ func ResolveWorkspacePath(rawPath, workspaceRoot string, stripModelPunct bool) (
 			if !IsWithinCanonicalRoot(canonRoot, resolvedAnc) {
 				return "", "", false, fmt.Errorf("path %q escapes workspace root", rawPath)
 			}
-			relAnc, rerr := filepath.Rel(canonRoot, resolvedAnc)
-			if rerr != nil || relAnc == ".." || strings.HasPrefix(relAnc, ".."+string(os.PathSeparator)) {
+			relAnc, ok := relWithinCanonicalRoot(canonRoot, resolvedAnc)
+			if !ok {
 				return "", "", false, fmt.Errorf("path %q escapes workspace root", rawPath)
 			}
 			joinedRel := filepath.Clean(filepath.Join(append([]string{relAnc}, tail...)...))

@@ -883,7 +883,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 			DeliveryMode:       types.DeliveryPreCommit,
 			CallerFamily:       "google",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
-		}, "")
+		}, "", nil)
 		if err != nil {
 			t.Fatalf("coord.StartAudit: %v", err)
 		}
@@ -904,7 +904,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 			AuditID:            auditID,
 			AuthorResponse:     "fixed F-001",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
-		})
+		}, nil)
 		if err != nil || cancelledResp != nil || auditID2 != auditID || job2 == nil {
 			t.Fatalf("coord.Reverify: auditID=%s job=%v cancel=%+v err=%v", auditID2, job2, cancelledResp, err)
 		}
@@ -930,7 +930,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 			AuditID:            auditID,
 			AuthorResponse:     "re-run cancelled in prep",
 			HostCommandOutputs: []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0}},
-		})
+		}, nil)
 		if err != nil {
 			t.Fatalf("pre-launch cancelled coord.Reverify err: %v", err)
 		}

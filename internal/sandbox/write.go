@@ -319,13 +319,20 @@ func resolvePathAllowMissingNoSymlinks(rawPath, label string) (absClean, canonPa
 		info, lerr := os.Lstat(cur)
 		if lerr == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
-				return "", "", fmt.Errorf("access denied: %s %q is or traverses a symlink", label, rawPath)
-			}
-			if walkedUp && info.Mode().Type() != fs.ModeDir {
-				return "", "", fmt.Errorf("access denied: %s %q traverses a non-directory or reparse point", label, rawPath)
-			}
-			if !walkedUp && info.Mode().Type() != fs.ModeDir {
-				return "", "", fmt.Errorf("%s %q exists and is not a directory", label, rawPath)
+				if !isDarwinSystemRootSymlink(cur) {
+					return "", "", fmt.Errorf("access denied: %s %q is or traverses a symlink", label, rawPath)
+				}
+				targetInfo, serr := os.Stat(cur)
+				if serr != nil || targetInfo.Mode().Type() != fs.ModeDir {
+					return "", "", fmt.Errorf("access denied: %s %q traverses a non-directory or broken symlink", label, rawPath)
+				}
+			} else {
+				if walkedUp && info.Mode().Type() != fs.ModeDir {
+					return "", "", fmt.Errorf("access denied: %s %q traverses a non-directory or reparse point", label, rawPath)
+				}
+				if !walkedUp && info.Mode().Type() != fs.ModeDir {
+					return "", "", fmt.Errorf("%s %q exists and is not a directory", label, rawPath)
+				}
 			}
 			if err := verifyAbsoluteDirSegmentsNoSymlink(cur, label, rawPath); err != nil {
 				return "", "", err
@@ -1294,7 +1301,7 @@ func renameAtomicWithRetry(src, dst string) error {
 	var lastErr error
 	attempts := 1
 	if runtime.GOOS == "windows" {
-		attempts = 5
+		attempts = 16
 	}
 	for i := 0; i < attempts; i++ {
 		err := os.Rename(src, dst)
@@ -1309,7 +1316,11 @@ func renameAtomicWithRetry(src, dst string) error {
 			break
 		}
 		if i < attempts-1 {
-			time.Sleep(time.Duration(i+1) * 5 * time.Millisecond)
+			delay := time.Duration(i+1) * 5 * time.Millisecond
+			if delay > 25*time.Millisecond {
+				delay = 25 * time.Millisecond
+			}
+			time.Sleep(delay)
 		}
 	}
 	return lastErr

@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
-	"time"
 
 	"crossverify/internal/persistence"
 	"crossverify/internal/types"
@@ -130,20 +129,7 @@ func isWindowsTransientReplaceErr(err error) bool {
 }
 
 func readKnowledgeFileArtifactFree(target string) ([]byte, error) {
-	const maxAttempts = 8
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		raw, err := readFileNoSymlink(target, "knowledge")
-		if err == nil {
-			return raw, nil
-		}
-		lastErr = err
-		if !isWindowsTransientReplaceErr(err) || attempt == maxAttempts-1 {
-			break
-		}
-		time.Sleep(time.Duration(attempt+1) * 2 * time.Millisecond)
-	}
-	return nil, lastErr
+	return readFileArtifactFree(target, "knowledge")
 }
 
 // Load reads and validates <sessionsDir>/knowledge/<workspaceHash>.json without creating
