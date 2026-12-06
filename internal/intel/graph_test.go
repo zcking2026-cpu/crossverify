@@ -3915,3 +3915,129 @@ def leak():
 		t.Fatalf("expected upgraded v2 app/main.py to be reused on subsequent hint-only sync, got %+v", gHintReuse.Files["app/main.py"])
 	}
 }
+
+func TestPythonRelativeCrossPackageImportProjectionAndDenyF009(t *testing.T) {
+	hasNodeID := func(nodes []types.KnowledgeNode, id string) bool {
+		for _, n := range nodes {
+			if n.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"pkg/__init__.py":            "",
+		"pkg/api/__init__.py":        "",
+		"pkg/api/handler.py":         "from ..shared import helper\nfrom ..secret_pkg import secret_val\nfrom ..vault_pkg import vault\n\ndef handle():\n    return helper.run()\n",
+		"pkg/shared/__init__.py":     "",
+		"pkg/shared/helper.py":       "def run():\n    return 42\n",
+		"pkg/secret_pkg/__init__.py": "",
+		"pkg/secret_pkg/secret_val.py": "def token():\n    return 'hidden'\n",
+		"pkg/vault_pkg/__init__.py":  "",
+		"pkg/vault_pkg/vault.py":     "def key():\n    return 'restricted'\n",
+		"pkg/cycle_a/__init__.py":    "",
+		"pkg/cycle_a/a.py":           "from ..cycle_b import b\n",
+		"pkg/cycle_b/__init__.py":    "",
+		"pkg/cycle_b/b.py":           "from ..cycle_a import a\n",
+	})
+
+	sbDenied := newTestSandbox(t, ws, []string{"*secret*", "pkg/vault_pkg/**"})
+	g, err := SyncGraph(context.Background(), sbDenied, nil, SyncOptions{
+		WorkspaceHash: "ws_f009_py_rel",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbDenied): %v", err)
+	}
+
+	// 1. Stored edge stays intact as a relative self-edge on module:pkg/api with import_path "..shared.helper".
+	var foundStoredRel bool
+	for _, e := range g.Edges {
+		if e.Kind == types.EdgeImports && e.FromID == "module:pkg/api" && e.ToID == "module:pkg/api" && e.Metadata["import_path"] == "..shared.helper" {
+			foundStoredRel = true
+		}
+		if strings.Contains(e.Metadata["import_path"], "secret") {
+			t.Fatalf("denied relative Python import leaked into synced graph: %+v", e)
+		}
+	}
+	if !foundStoredRel {
+		t.Fatalf("expected stored relative self-edge for ..shared.helper on module:pkg/api, got edges=%+v", g.Edges)
+	}
+
+	// 2. Query blast radius on pkg/shared/helper.py reaches module:pkg/api via read-time projection.
+	qRes, err := RunQuery(sbDenied, g, types.QueryBlastRadius, "", []string{"pkg/shared/helper.py"}, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery blast radius on pkg/shared/helper.py: %v", err)
+	}
+	if !hasNodeID(qRes.Nodes, "module:pkg/api") {
+		t.Fatalf("expected RunQuery blast radius on pkg/shared/helper.py to reach module:pkg/api, got nodes=%+v", qRes.Nodes)
+	}
+
+	// 3. AnalyzeImpact on pkg/shared/helper.py surfaces pkg/api in related modules.
+	imp, err := AnalyzeImpact(sbDenied, g, ImpactOptions{
+		TargetPaths:    []string{"pkg/shared/helper.py"},
+		ProposedChange: "Change helper.run signature",
+		MaxDepth:       3,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeImpact on pkg/shared/helper.py: %v", err)
+	}
+	joinedAffected := strings.Join(imp.RelatedModules.AffectedItems, ",")
+	if !strings.Contains(joinedAffected, "pkg/api") {
+		t.Fatalf("expected AnalyzeImpact related modules to contain pkg/api, got %v", imp.RelatedModules.AffectedItems)
+	}
+
+	// 4. Discovery index projects both pkg/api -> pkg/shared and the relative cycle pkg/cycle_a <-> pkg/cycle_b.
+	disc, err := RunDiscovery(sbDenied, g, DiscoverOptions{
+		MaxOpportunities:      25,
+		IncludeEvolutionRisks: true,
+	})
+	if err != nil {
+		t.Fatalf("RunDiscovery: %v", err)
+	}
+	var sawCycle bool
+	for _, opp := range append(disc.Opportunities, disc.EvolutionRisks...) {
+		if strings.Contains(opp.Title, "cycle") && (strings.Contains(opp.Title, "pkg/cycle_a") || strings.Contains(opp.WhatIsMissing, "pkg/cycle_a")) {
+			sawCycle = true
+			break
+		}
+	}
+	if !sawCycle {
+		t.Fatalf("expected RunDiscovery to detect relative Python cross-package cycle pkg/cycle_a <-> pkg/cycle_b, got opps=%+v", disc.Opportunities)
+	}
+
+	// 5. Unpurged denied relative edge (synced under open sandbox, queried under sbDenied) must never project.
+	sbOpen := newTestSandbox(t, ws, nil)
+	gOpen, err := SyncGraph(context.Background(), sbOpen, nil, SyncOptions{
+		WorkspaceHash: "ws_f009_py_rel_open",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbOpen): %v", err)
+	}
+	var vaultRelEdge types.KnowledgeEdge
+	var foundVaultRel bool
+	for _, e := range gOpen.Edges {
+		if e.Kind == types.EdgeImports && e.FromID == "module:pkg/api" && e.Metadata["import_path"] == "..vault_pkg.vault" {
+			vaultRelEdge = e
+			foundVaultRel = true
+			break
+		}
+	}
+	if !foundVaultRel {
+		t.Fatalf("expected open graph to contain ..vault_pkg.vault relative edge")
+	}
+	if resolved, ok := resolveProjectedModuleTargetID(sbDenied, vaultRelEdge, gOpen.Nodes, gOpen.Files); ok || resolved != "" {
+		t.Fatalf("expected resolveProjectedModuleTargetID(sbDenied) to reject ..vault_pkg.vault, got (%q, %v)", resolved, ok)
+	}
+	qDenied, err := RunQuery(sbDenied, gOpen, types.QueryBlastRadius, "", []string{"pkg/api/handler.py"}, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery under sbDenied on unpurged open graph: %v", err)
+	}
+	if hasNodeID(qDenied.Nodes, "module:pkg/vault_pkg") {
+		t.Fatalf("denied module:pkg/vault_pkg leaked through unpurged RunQuery projection: %+v", qDenied.Nodes)
+	}
+}

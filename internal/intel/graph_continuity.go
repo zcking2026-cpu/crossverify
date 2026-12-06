@@ -125,17 +125,122 @@ func resolvePythonDottedModuleTargetID(
 	return "", false
 }
 
-// resolveExtensionlessModuleTargetID maps an EdgeImports edge whose raw ToID is either:
-//   - a non-existent `module:<dir>/<stem>` matching a live file `<dir>/<stem>.<ext>` inside `module:<dir>` (extensionless JS/TS relative imports), OR
-//   - a `dep:python:<top>` whose dotted `import_path` matches a live Python module/file inside the workspace.
-// Returns the resolved live `module:<dir>` node ID without mutating stored graph.Edges.
-func resolveExtensionlessModuleTargetID(
+func isPythonRelativeImportEdge(e types.KnowledgeEdge) bool {
+	if e.Kind != types.EdgeImports || !strings.HasPrefix(e.FromID, "module:") || e.FromID != e.ToID {
+		return false
+	}
+	imp := strings.TrimSpace(e.Metadata["import_path"])
+	if imp == "" || !strings.HasPrefix(imp, ".") {
+		return false
+	}
+	if strings.HasPrefix(imp, "./") || strings.HasPrefix(imp, "../") {
+		return false
+	}
+	return true
+}
+
+// resolvePythonRelativeModuleTargetID resolves a Python relative EdgeImports self-edge
+// (e.g. `from ..shared import helper` stored with FromID==ToID==`module:pkg/api` and
+// `import_path: "..shared.helper"`, `base_import_path: "..shared"`) from the importing
+// directory to the target allowed `module:<dir>` node without mutating stored graph.Edges.
+func resolvePythonRelativeModuleTargetID(
+	sb *sandbox.Sandbox,
+	e types.KnowledgeEdge,
+	safeNodes map[string]types.KnowledgeNode,
+	filesMap map[string]types.KnowledgeFileState,
+) (string, bool) {
+	if !isPythonRelativeImportEdge(e) || len(filesMap) == 0 || len(safeNodes) == 0 {
+		return "", false
+	}
+	if sb != nil && edgeReferencesSensitiveWorkspacePath(sb, e) {
+		return "", false
+	}
+
+	fromDir := edgeOriginDir(e)
+	impSpec := strings.TrimSpace(e.Metadata["import_path"])
+	baseSpec := strings.TrimSpace(e.Metadata["base_import_path"])
+
+	resolveExactPath := func(relTarget string) (string, bool) {
+		if relTarget == "" || relTarget == "." {
+			return "", false
+		}
+		if sb != nil && isSensitivePythonRelativeTarget(sb, relTarget) {
+			return "", false
+		}
+		// 1. Exact package directory match (`module:pkg/shared`)
+		if _, ok := safeNodes["module:"+relTarget]; ok {
+			return "module:" + relTarget, true
+		}
+		// 2. Exact module file match (`pkg/shared/helper.py`/`.pyi` -> parent `module:pkg/shared`)
+		for _, ext := range []string{".py", ".pyi"} {
+			if _, ok := filesMap[relTarget+ext]; ok {
+				parentDir := path.Dir(relTarget)
+				if parentDir == "" || parentDir == "/" {
+					parentDir = "."
+				}
+				if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
+					return "module:" + parentDir, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	if targetPath, ok := resolvePythonRelativeImport(fromDir, impSpec); ok {
+		if modID, okMod := resolveExactPath(targetPath); okMod {
+			return modID, true
+		}
+	}
+
+	if baseSpec != "" && baseSpec != impSpec {
+		if basePath, ok := resolvePythonRelativeImport(fromDir, baseSpec); ok {
+			if sb != nil && isSensitivePythonRelativeTarget(sb, basePath) {
+				return "", false
+			}
+			for _, ext := range []string{".py", ".pyi"} {
+				if _, ok := filesMap[basePath+ext]; ok {
+					parentDir := path.Dir(basePath)
+					if parentDir == "" || parentDir == "/" {
+						parentDir = "."
+					}
+					if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
+						return "module:" + parentDir, true
+					}
+				}
+			}
+			for _, initFile := range []string{"/__init__.py", "/__init__.pyi"} {
+				if _, ok := filesMap[basePath+initFile]; ok {
+					if _, hasPkg := safeNodes["module:"+basePath]; hasPkg {
+						return "module:" + basePath, true
+					}
+				}
+			}
+		}
+	}
+
+	return "", false
+}
+
+// resolveProjectedModuleTargetID maps an EdgeImports edge to a live allowed `module:<dir>`
+// node ID without mutating stored graph.Edges:
+//   - Python relative imports (`from ..shared import helper`) resolved from the importing dir
+//     BEFORE accepting a stored self-endpoint,
+//   - extensionless JS/TS relative imports (`module:<dir>/<stem>` -> `module:<dir>`),
+//   - Python dotted imports (`dep:python:<top>` with full `import_path`).
+func resolveProjectedModuleTargetID(
+	sb *sandbox.Sandbox,
 	e types.KnowledgeEdge,
 	safeNodes map[string]types.KnowledgeNode,
 	filesMap map[string]types.KnowledgeFileState,
 ) (string, bool) {
 	if e.Kind != types.EdgeImports || len(filesMap) == 0 || len(safeNodes) == 0 {
 		return "", false
+	}
+	if sb != nil && edgeReferencesSensitiveWorkspacePath(sb, e) {
+		return "", false
+	}
+	if isPythonRelativeImportEdge(e) {
+		return resolvePythonRelativeModuleTargetID(sb, e, safeNodes, filesMap)
 	}
 	if strings.HasPrefix(e.ToID, "module:") {
 		if _, exists := safeNodes[e.ToID]; exists {
@@ -161,9 +266,19 @@ func resolveExtensionlessModuleTargetID(
 		return "", false
 	}
 	if strings.HasPrefix(e.ToID, "dep:python:") {
-		return resolvePythonDottedModuleTargetID(nil, e, safeNodes, filesMap)
+		return resolvePythonDottedModuleTargetID(sb, e, safeNodes, filesMap)
 	}
 	return "", false
+}
+
+// resolveExtensionlessModuleTargetID preserves the sandbox-less projection entry point
+// while delegating to resolveProjectedModuleTargetID.
+func resolveExtensionlessModuleTargetID(
+	e types.KnowledgeEdge,
+	safeNodes map[string]types.KnowledgeNode,
+	filesMap map[string]types.KnowledgeFileState,
+) (string, bool) {
+	return resolveProjectedModuleTargetID(nil, e, safeNodes, filesMap)
 }
 
 func slugifyFeatureName(raw string) string {
