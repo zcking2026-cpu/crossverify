@@ -2127,3 +2127,662 @@ func TestPhase5NonGitCommandVerifyWithExcludedDirs(t *testing.T) {
 		t.Fatalf("expected CollabReReviewPending after mutating app.go, got resp=%+v err=%v", stDrift, err)
 	}
 }
+
+func TestPhase5HelperPriorV2IgnoredOnlyVerify(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE5_PRIOR_V2_IGNORED_ONLY") != "1" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getwd error: %v\n", err)
+		os.Exit(2)
+	}
+	if orig := os.Getenv("PHASE5_PRIOR_V2_IGNORED_ONLY_LIVE_WS"); orig != "" {
+		normOrig, _ := filepath.EvalSymlinks(orig)
+		normCWD, _ := filepath.EvalSymlinks(cwd)
+		if strings.EqualFold(normOrig, normCWD) {
+			fmt.Fprintf(os.Stderr, "expected materialized snapshot dir, got live workspace %s\n", cwd)
+			os.Exit(3)
+		}
+	}
+	ignoredRaw, err := os.ReadFile(filepath.Join(cwd, "ignored_build", "artifact.txt"))
+	if err != nil || !strings.Contains(string(ignoredRaw), "build-artifact-v2") {
+		fmt.Fprintf(os.Stderr, "ignored_build/artifact.txt mismatch: err=%v content=%q\n", err, string(ignoredRaw))
+		os.Exit(4)
+	}
+	fmt.Fprintln(os.Stdout, "phase5 prior v2 ignored-only verify ok")
+	os.Exit(0)
+}
+
+func TestPhase5PriorFormatV2IgnoredOnlyChangeReachesReReview(t *testing.T) {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
+		t.Skip("git binary not found")
+	}
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	collabStore := session.NewCollabStore(sessionsDir)
+
+	ws := t.TempDir()
+	gitignoreBody := "ignored_build/\n"
+	appBody := "package app\nfunc Run() string { return \"bug_v1\" }\n"
+	cleanBody := "clean-v1\n"
+	initTestGitWorkspace(t, ws, map[string]string{
+		".gitignore": gitignoreBody,
+		"app.go":     appBody,
+		"clean.txt":  cleanBody,
+	})
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, gerr := cmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gerr, string(out))
+		}
+	}
+	runGit("config", "core.autocrlf", "false")
+
+	ignoredRel := "ignored_build/artifact.txt"
+	ignoredAbs := filepath.Join(ws, "ignored_build", "artifact.txt")
+	if err := os.MkdirAll(filepath.Dir(ignoredAbs), 0o755); err != nil {
+		t.Fatalf("mkdir ignored_build: %v", err)
+	}
+	ignoredV1 := []byte("build-artifact-v1\n")
+	ignoredV2 := []byte("build-artifact-v2\n")
+	if err := os.WriteFile(ignoredAbs, ignoredV1, 0o600); err != nil {
+		t.Fatalf("write ignored artifact v1: %v", err)
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE5_PRIOR_V2_IGNORED_ONLY", "1")
+	t.Setenv("PHASE5_PRIOR_V2_IGNORED_ONLY_LIVE_WS", ws)
+
+	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+	addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
+		"prior_v2_ignored_only_cmd": {
+			Cmd:            []string{exePath, "-test.run=^TestPhase5HelperPriorV2IgnoredOnlyVerify$"},
+			TimeoutSeconds: 20,
+			ExecutionSafe:  true,
+		},
+	})
+
+	var reReviewMode atomic.Bool
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			if reReviewMode.Load() {
+				ev := []types.FileEvidence{testFileEvidence(t, ws, ignoredRel, 1, 1)}
+				reqText := "F-001: Update recorded gitignored artifact to v2"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Update recorded gitignored artifact to v2", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent PASS review covering ignored_build/artifact.txt v2",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: ignoredRel + ":1-1"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "Need artifact update",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "update artifact", Status: "MISSING", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:2",
+					Summary:  "Update artifact to build-artifact-v2",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	orig, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Prior-format v2 ignored-only change audit",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || orig.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", orig, err)
+	}
+	dec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    orig.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Update recorded gitignored artifact only",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	created, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig.AuditID,
+		Title:            "Update recorded gitignored artifact to v2",
+		DecisionID:       dec.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		VerificationMode: types.TaskVerifyServerCommandAndReview,
+		VerifyCommandIDs: []string{"prior_v2_ignored_only_cmd"},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create): %v", err)
+	}
+
+	// Seed authentic prior-format v2 record: Git v2: BaselineSnapshotSHA (unchanged by gitignored edits)
+	// + raw 64-hex BaselineFileHashes including ignored_build/artifact.txt at v1.
+	sb, err := sandbox.New(ws, nil, config.ResolveProjectDenyGlobs(cfg, ws))
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	baseV2Snap, err := sb.ComputeWorkspaceFileSnapshotV2(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2: %v", err)
+	}
+	rawHex := func(data []byte) string {
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:])
+	}
+	priorBaselineHashes := map[string]string{
+		".gitignore": rawHex([]byte(gitignoreBody)),
+		"app.go":     rawHex([]byte(appBody)),
+		"clean.txt":  rawHex([]byte(cleanBody)),
+		ignoredRel:   rawHex(ignoredV1),
+	}
+	seededCS, err := collabStore.UpdateTx(orig.AuditID, func(st *persistence.CollabState) error {
+		st.Tasks[0].BaselineSnapshotSHA = baseV2Snap.Fingerprint
+		st.Tasks[0].BaselineFileHashes = priorBaselineHashes
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed prior-format baseline hashes: %v", err)
+	}
+
+	// Edit ONLY the recorded Git-ignored file (clean tracked files remain completely untouched!).
+	if err := os.WriteFile(ignoredAbs, ignoredV2, 0o600); err != nil {
+		t.Fatalf("write ignored artifact v2: %v", err)
+	}
+
+	implResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: seededCS.Tasks[0].Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update IMPLEMENTED): %v", err)
+	}
+	if got := implResp.Task.ImplementedFileHashes[ignoredRel]; got != rawHex(ignoredV2) {
+		t.Fatalf("expected update(IMPLEMENTED) to record %s=%s, got %q", ignoredRel, rawHex(ignoredV2), got)
+	}
+	if implResp.Task.ImplementedSnapshotSHA != seededCS.Tasks[0].BaselineSnapshotSHA {
+		t.Fatalf("expected identical Git v2 fingerprint when only gitignored file changed (%q vs %q)",
+			implResp.Task.ImplementedSnapshotSHA, seededCS.Tasks[0].BaselineSnapshotSHA)
+	}
+
+	reReviewMode.Store(true)
+	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + created.Task.ID,
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{ignoredRel},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || rr.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+	}
+
+	verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: implResp.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	})
+	if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified {
+		t.Fatalf("expected verify to pass Proof 1..4 on ignored-only change to prior-format task, got resp=%+v err=%v", verResp, err)
+	}
+}
+
+func TestPhase5HelperNonGitVendorAffectedVerify(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE5_NONGIT_VENDOR_AFFECTED") != "1" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getwd error: %v\n", err)
+		os.Exit(2)
+	}
+	if orig := os.Getenv("PHASE5_NONGIT_VENDOR_LIVE_WS"); orig != "" {
+		normOrig, _ := filepath.EvalSymlinks(orig)
+		normCWD, _ := filepath.EvalSymlinks(cwd)
+		if strings.EqualFold(normOrig, normCWD) {
+			fmt.Fprintf(os.Stderr, "expected materialized snapshot dir, got live workspace %s\n", cwd)
+			os.Exit(3)
+		}
+	}
+	patchRaw, err := os.ReadFile(filepath.Join(cwd, "vendor", "fix", "patch.go"))
+	if err != nil || !strings.Contains(string(patchRaw), "fixed_vendor_v2") {
+		fmt.Fprintf(os.Stderr, "vendor/fix/patch.go mismatch: err=%v content=%q\n", err, string(patchRaw))
+		os.Exit(4)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "app.go")); err != nil {
+		fmt.Fprintf(os.Stderr, "expected app.go in materialized dir: %v\n", err)
+		os.Exit(5)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "vendor", "untouched", "dep.go")); !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "expected vendor/untouched/dep.go excluded from materialized dir, err=%v\n", err)
+		os.Exit(6)
+	}
+	fmt.Fprintln(os.Stdout, "phase5 nongit vendor affected verify ok")
+	os.Exit(0)
+}
+
+func TestPhase5NonGitCommandVerifyWithExplicitVendorAffectedFile(t *testing.T) {
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	ws := t.TempDir()
+	for rel, body := range map[string]string{
+		"app.go":                   "package app\nfunc Run() string { return \"ok\" }\n",
+		"vendor/untouched/dep.go":  "package untouched\nfunc Dep() string { return \"dep_v1\" }\n",
+		"vendor/fix/patch.go":      "package fix\nfunc Patch() string { return \"bug_vendor_v1\" }\n",
+	} {
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE5_NONGIT_VENDOR_AFFECTED", "1")
+	t.Setenv("PHASE5_NONGIT_VENDOR_LIVE_WS", ws)
+
+	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+	addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
+		"nongit_vendor_cmd": {
+			Cmd:            []string{exePath, "-test.run=^TestPhase5HelperNonGitVendorAffectedVerify$"},
+			TimeoutSeconds: 20,
+			ExecutionSafe:  true,
+		},
+	})
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "vendor/fix/patch.go", 1, 2)}
+			raw, _ := os.ReadFile(filepath.Join(ws, "vendor", "fix", "patch.go"))
+			if strings.Contains(string(raw), "fixed_vendor_v2") {
+				reqText := "F-001: Fix vendor/fix/patch.go in non-Git workspace"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Fix vendor/fix/patch.go in non-Git workspace", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent PASS review covering vendor/fix/patch.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "vendor/fix/patch.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "bug_vendor_v1 present",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix vendor/fix/patch.go", Status: "MISSING", Evidence: "vendor/fix/patch.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "vendor/fix/patch.go:2",
+					Summary:  "Returns bug_vendor_v1",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	orig, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Non-Git explicit affected file under vendor/",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"vendor/fix/patch.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || orig.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", orig, err)
+	}
+	dec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    orig.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix vendor/fix/patch.go",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	created, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig.AuditID,
+		Title:            "Fix vendor/fix/patch.go in non-Git workspace",
+		DecisionID:       dec.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		AffectedFiles:    []string{"vendor/fix/patch.go"},
+		VerificationMode: types.TaskVerifyServerCommandAndReview,
+		VerifyCommandIDs: []string{"nongit_vendor_cmd"},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create): %v", err)
+	}
+	if _, ok := created.Task.BaselineFileHashes["vendor/fix/patch.go"]; !ok {
+		t.Fatalf("expected vendor/fix/patch.go in BaselineFileHashes, got %+v", created.Task.BaselineFileHashes)
+	}
+	if _, ok := created.Task.BaselineFileHashes["vendor/untouched/dep.go"]; ok {
+		t.Fatalf("expected vendor/untouched/dep.go excluded from BaselineFileHashes, got %+v", created.Task.BaselineFileHashes)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "vendor", "fix", "patch.go"), []byte("package fix\nfunc Patch() string { return \"fixed_vendor_v2\" }\n"), 0o600); err != nil {
+		t.Fatalf("write vendor/fix/patch.go: %v", err)
+	}
+	impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: created.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update IMPLEMENTED): %v", err)
+	}
+	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + created.Task.ID,
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"vendor/fix/patch.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || rr.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+	}
+	verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: impl.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	})
+	if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified {
+		t.Fatalf("expected non-Git command verify with explicit vendor/fix/patch.go to reach TaskVerified, got resp=%+v err=%v", verResp, err)
+	}
+}
+
+func TestPhase5NativeWorkspaceWideV2DetectsExecutableModeDrift(t *testing.T) {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
+		t.Skip("git binary not found")
+	}
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{
+		"app.go":    "package app\nfunc Run() string { return \"bug_v1\" }\n",
+		"script.sh": "#!/bin/sh\necho ok\n",
+	})
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, gerr := cmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gerr, string(out))
+		}
+	}
+	runGit("config", "core.autocrlf", "false")
+
+	cfg := testConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			raw, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+			if strings.Contains(string(raw), "fixed_v2") {
+				reqText := "F-001: Fix app.go return value"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Fix app.go return value", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent PASS review covering app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "bug_v1 present",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix app.go", Status: "MISSING", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:2",
+					Summary:  "Returns bug_v1",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	orig, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Native workspace-wide v2 executable mode drift audit",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || orig.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", orig, err)
+	}
+	dec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    orig.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix app.go",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+
+	// Create Task 1 (native workspace-wide v2, AffectedFiles: nil) and take it all the way to TaskVerified + CollabVerified.
+	created1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig.AuditID,
+		Title:            "Fix app.go return value",
+		DecisionID:       dec.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create 1): %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_v2\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go fixed_v2: %v", err)
+	}
+	runGit("add", "app.go")
+	runGit("commit", "-q", "-m", "fix app.go")
+
+	impl1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig.AuditID,
+		TaskID:           created1.Task.ID,
+		ExpectedRevision: created1.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update 1 IMPLEMENTED): %v", err)
+	}
+
+	// Also create & mark Task 2 IMPLEMENTED (at mode 100644), then defer it briefly so verifying Task 1 reaches CollabVerified,
+	// or create Task 2 as DEFERRED? Wait: Task 2 needs ImplementedSnapshotSHA recorded BEFORE mode change, so record Task 2 IMPLEMENTED
+	// at mode 100644 in a second independent audit so Task 1's audit reaches CollabVerified cleanly!
+	orig2, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Native workspace-wide v2 executable mode drift F-006 audit",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit(orig2): %v", err)
+	}
+	created2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig2.AuditID,
+		Title:            "Fix app.go return value",
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create 2): %v", err)
+	}
+	impl2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig2.AuditID,
+		TaskID:           created2.Task.ID,
+		ExpectedRevision: created2.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update 2 IMPLEMENTED): %v", err)
+	}
+
+	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + created1.Task.ID + " " + created2.Task.ID,
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rr.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+	}
+
+	// 1. Before executable-mode change, Task 1 verifies cleanly to TaskVerified + CollabVerified!
+	ver1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig.AuditID,
+		TaskID:           created1.Task.ID,
+		ExpectedRevision: impl1.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	})
+	if err != nil || ver1.Task == nil || ver1.Task.Status != types.TaskVerified || ver1.CollaborationState != types.CollabVerified {
+		t.Fatalf("Tasks(verify 1) before mode change failed: resp=%+v err=%v", ver1, err)
+	}
+
+	// 2. Flip executable mode ONLY (identical bytes, 100644 -> 100755) via git update-index --chmod=+x!
+	runGit("update-index", "--chmod=+x", "script.sh")
+
+	// (a) verify_tasks(verify) on Task 2 MUST reject the mode-drifted workspace at F-006!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig2.AuditID,
+		TaskID:           created2.Task.ID,
+		ExpectedRevision: impl2.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	}); !errors.Is(err, collab.ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("expected F-006 ErrSnapshotMaterializationMismatch on mode-drifted workspace (staged chmod +x), got %v", err)
+	}
+
+	// (b) Commit the mode change too so working tree is 100% clean with identical git:<oid> -> F-006 MUST STILL reject!
+	runGit("commit", "-q", "-m", "chmod +x script.sh")
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig2.AuditID,
+		TaskID:           created2.Task.ID,
+		ExpectedRevision: impl2.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	}); !errors.Is(err, collab.ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("expected F-006 ErrSnapshotMaterializationMismatch on committed mode-drifted workspace (100644->100755), got %v", err)
+	}
+
+	// (c) GetStatus / CheckLiveWorkspaceDrift MUST transition VERIFIED Task 1 to TaskReReviewPending!
+	stDrift, err := svc.GetStatus(ctx, orig.AuditID, 0, nil)
+	if err != nil {
+		t.Fatalf("GetStatus after mode flip: %v", err)
+	}
+	if stDrift.CollaborationState != types.CollabReReviewPending {
+		t.Fatalf("expected CollabReReviewPending after executable mode drift, got %s", stDrift.CollaborationState)
+	}
+	getT1, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: orig.AuditID, TaskID: created1.Task.ID})
+	if err != nil || getT1.Task == nil || getT1.Task.Status != types.TaskReReviewPending || !getT1.Task.DriftDetected {
+		t.Fatalf("expected VERIFIED Task 1 transitioned to TaskReReviewPending with DriftDetected=true, got resp=%+v err=%v", getT1, err)
+	}
+}

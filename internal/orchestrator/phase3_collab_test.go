@@ -16,6 +16,7 @@ import (
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
 	"crossverify/internal/intel"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
@@ -1917,4 +1918,182 @@ func TestPhase3Batch1F004BackfillDecisionsOnProjectSyncAndAuditStaticSync(t *tes
 		}
 		assertBackfilledGraph(t, svc, ws, sessDir, priorAuditID, safeNodeID, deniedNodeID)
 	})
+}
+
+func TestPhase3Batch1F003SharedPeerConflictPreservedOnSingleClaimWithdraw(t *testing.T) {
+	ws := t.TempDir()
+	authLines := []string{
+		"package auth",
+		"func CheckCSRF(hdr string) bool { return hdr != \"\" }",
+		"// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad",
+		"// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad",
+		"// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad",
+		"// pad", "// pad",
+		"func ValidateSig(sig string) bool { return sig != \"\" }",
+	}
+	initTestGitWorkspace(t, ws, map[string]string{
+		"auth.go": strings.Join(authLines, "\n") + "\n",
+	})
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	var mode atomic.Value
+	mode.Store("init")
+	cfg := phase2TwoReviewerConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			evAll := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 1, 29)}
+			evClaim2 := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 25, 29)}
+			evClaim1 := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 1, 5)}
+			switch mode.Load().(string) {
+			case "init":
+				if req.ReviewerAlias == "rA" {
+					res := &types.RoundResult{
+						Verdict:            types.VerdictFail,
+						Summary:            "rA two severe defects sharing peer dispute",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "auth", Status: "PARTIAL", Evidence: "auth.go:2"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+						Findings: []types.Finding{
+							{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:2", Summary: "Must-fix: CSRF check in CheckCSRF is broken"},
+							{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:29", Summary: "Must-fix: token signature validation is broken"},
+						},
+					}
+					return fakeValidatedOutcome(req, res, evAll, testPassCmds(), nil, nil)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "rB asserts auth.go checks are safe",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "auth", Status: "PARTIAL", Evidence: "auth.go:2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-001", Stage: 2, Severity: types.SeverityLow, Status: types.StatusWithdrawn, Location: "auth.go:2", Summary: "False positive: CheckCSRF and ValidateSig are safe"},
+					},
+				}
+				return fakeValidatedOutcome(req, res, evAll, testPassCmds(), nil, nil)
+
+			case "rebut_withdraw_claim2":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceWithdraw,
+					Content:           "Withdrawing claim-2 after inspecting auth.go:29; claim-1 remains open.",
+					ConclusionChanged: true,
+					CitedLocations:    []string{"auth.go:29"},
+					TargetFindingIDs:  []string{"fnd:r1:rA:F-002#1"},
+				}, evClaim2, nil)
+
+			case "rebut_withdraw_claim1":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceWithdraw,
+					Content:           "Now withdrawing claim-1 after inspecting auth.go:2.",
+					ConclusionChanged: true,
+					CitedLocations:    []string{"auth.go:2"},
+					TargetFindingIDs:  []string{"fnd:r1:rA:F-001#1"},
+				}, evClaim1, nil)
+
+			default:
+				return engine.RoundOutcome{}, fmt.Errorf("unexpected mode %q", mode.Load())
+			}
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	aud, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Batch 1 F-003 shared peer conflict preservation",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"rA", "rB"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+
+	claim1 := "fnd:r1:rA:F-001#1"
+	claim2 := "fnd:r1:rA:F-002#1"
+	peerX := "fnd:r1:rB:F-001#1"
+
+	// Ensure CollabState is ingested and wire both claim1 and claim2 to share the SAME peerX conflict.
+	if _, err := svc.Findings(ctx, transport.FindingsRequest{Action: "list", AuditID: aud.AuditID}); err != nil {
+		t.Fatalf("Findings(list): %v", err)
+	}
+	if _, err := svc.collabStore.UpdateTx(aud.AuditID, func(st *persistence.CollabState) error {
+		e1 := st.Enrichments[claim1]
+		e1.ConflictWithFindingIDs = []string{peerX}
+		st.Enrichments[claim1] = e1
+
+		e2 := st.Enrichments[claim2]
+		e2.ConflictWithFindingIDs = []string{peerX}
+		st.Enrichments[claim2] = e2
+
+		ep := st.Enrichments[peerX]
+		ep.ConflictWithFindingIDs = []string{claim1, claim2}
+		st.Enrichments[peerX] = ep
+		return nil
+	}); err != nil {
+		t.Fatalf("seed shared peer conflict edges: %v", err)
+	}
+
+	st, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud.AuditID,
+		FindingIDs:      []string{claim1, claim2, peerX},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start): %v", err)
+	}
+	wantInitOpen := []string{claim1, claim2, peerX}
+	slices.Sort(wantInitOpen)
+	if !slices.Equal(st.Thread.OpenConflictIDs, wantInitOpen) {
+		t.Fatalf("expected initial OpenConflictIDs=%v, got %v", wantInitOpen, st.Thread.OpenConflictIDs)
+	}
+
+	// Withdraw ONLY claim2 explicitly via TargetFindingIDs -> claim2 removed, BOTH claim1 and peerX MUST remain!
+	mode.Store("rebut_withdraw_claim2")
+	reb1, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud.AuditID,
+		ThreadID:        st.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut withdraw claim2): %v", err)
+	}
+	if reb1.Thread.Status != types.ThreadOpen {
+		t.Fatalf("expected thread to remain OPEN while claim1<->peerX is unresolved, got %s", reb1.Thread.Status)
+	}
+	wantAfterClaim2 := []string{claim1, peerX}
+	slices.Sort(wantAfterClaim2)
+	if !slices.Equal(reb1.Thread.OpenConflictIDs, wantAfterClaim2) {
+		t.Fatalf("expected OpenConflictIDs=%v (claim1 & peerX preserved), got %v", wantAfterClaim2, reb1.Thread.OpenConflictIDs)
+	}
+	lastMsg1 := reb1.Thread.Messages[len(reb1.Thread.Messages)-1]
+	if !slices.Equal(lastMsg1.ResolvedConflictIDs, []string{claim2}) {
+		t.Fatalf("expected ResolvedConflictIDs=[%s], got %v", claim2, lastMsg1.ResolvedConflictIDs)
+	}
+
+	// Withdrawing remaining claim1 finally resolves BOTH claim1 and peerX, converging cleanly.
+	mode.Store("rebut_withdraw_claim1")
+	reb2, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud.AuditID,
+		ThreadID:        st.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut withdraw claim1): %v", err)
+	}
+	if len(reb2.Thread.OpenConflictIDs) != 0 || reb2.Thread.Status != types.ThreadConverged {
+		t.Fatalf("expected OpenConflictIDs empty and ThreadConverged after withdrawing remaining claim1, got open=%v status=%s",
+			reb2.Thread.OpenConflictIDs, reb2.Thread.Status)
+	}
 }

@@ -23,11 +23,12 @@ import (
 // orchestratorTestSeams holds mutex-guarded mutable test-only hooks shared between
 // Service and internal orchestrator components without introducing a Service reference cycle.
 type orchestratorTestSeams struct {
-	mu                      sync.RWMutex
-	cancelWaitTimeoutVal    time.Duration
-	onPostRoundValidationFn func(auditID string)
-	onReverifyPrepFn        func(auditID string)
-	onCancelBeforeReloadFn  func(auditID string)
+	mu                                      sync.RWMutex
+	cancelWaitTimeoutVal                    time.Duration
+	onPostRoundValidationFn                 func(auditID string)
+	onReverifyPrepFn                        func(auditID string)
+	onCancelBeforeReloadFn                  func(auditID string)
+	onBeforeStartupFinalizePromotedLeaseFn  func(wsHash, auditID, taskID, attemptID string)
 }
 
 func (s *orchestratorTestSeams) setCancelWaitTimeout(d time.Duration) {
@@ -85,6 +86,21 @@ func (s *orchestratorTestSeams) fireOnCancelBeforeReload(auditID string) {
 	s.mu.RUnlock()
 	if fn != nil {
 		fn(auditID)
+	}
+}
+
+func (s *orchestratorTestSeams) setOnBeforeStartupFinalizePromotedLease(fn func(wsHash, auditID, taskID, attemptID string)) {
+	s.mu.Lock()
+	s.onBeforeStartupFinalizePromotedLeaseFn = fn
+	s.mu.Unlock()
+}
+
+func (s *orchestratorTestSeams) fireOnBeforeStartupFinalizePromotedLease(wsHash, auditID, taskID, attemptID string) {
+	s.mu.RLock()
+	fn := s.onBeforeStartupFinalizePromotedLeaseFn
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(wsHash, auditID, taskID, attemptID)
 	}
 }
 
@@ -362,8 +378,9 @@ type StartupRecoveryReport struct {
 }
 
 var (
-	errStartupRecoverNoOp         = errors.New("startup recovery no-op")
-	errStartupFinalizeStaleLease  = errors.New("startup recovery finalize stale lease")
+	errStartupRecoverNoOp           = errors.New("startup recovery no-op")
+	errStartupFinalizeStaleLease    = errors.New("startup recovery finalize stale lease")
+	errStartupFinalizePromotedLease = errors.New("startup recovery finalize promoted lease")
 )
 
 func attemptCompletedPromotion(t *types.ImprovementTask, attemptID string) bool {
@@ -494,7 +511,7 @@ func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
 				return errStartupRecoverNoOp
 			}
 			if attemptCompletedPromotion(t, lease.AttemptID) {
-				return errStartupFinalizeStaleLease
+				return errStartupFinalizePromotedLease
 			}
 			now := time.Now().UTC()
 			if t.ActiveExecution == nil {
@@ -543,6 +560,36 @@ func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
 			return nil
 		})
 		if uerr != nil {
+			if errors.Is(uerr, errStartupFinalizePromotedLease) {
+				s.fireOnBeforeStartupFinalizePromotedLease(lease.WorkspaceHash, auditID, taskID, lease.AttemptID)
+				var expectedIntentUpdatedAt time.Time
+				if lease.PromotionIntent != nil {
+					expectedIntentUpdatedAt = lease.PromotionIntent.UpdatedAt
+				}
+				cleared, ferr := s.execLeaseStore.FinalizePromotedLeaseIfUnchanged(
+					lease.WorkspaceHash,
+					auditID,
+					taskID,
+					lease.AttemptID,
+					expectedIntentUpdatedAt,
+					lease.QuarantinedReason,
+				)
+				if ferr != nil {
+					return nil, fmt.Errorf("finalize stale promotion lease %s/%s: %w", taskID, lease.AttemptID, ferr)
+				}
+				if cleared {
+					report.ReleasedDeadLeases = append(report.ReleasedDeadLeases, lease)
+					continue
+				}
+				if latest, lerr := s.execLeaseStore.LoadLeaseArtifactFree(lease.WorkspaceHash); lerr == nil && latest != nil {
+					if latest.Status == types.WorkspaceLeaseQuarantined {
+						remainingQuarantined = append(remainingQuarantined, *latest)
+					}
+				} else if !errors.Is(lerr, os.ErrNotExist) {
+					remainingQuarantined = append(remainingQuarantined, lease)
+				}
+				continue
+			}
 			if errors.Is(uerr, errStartupFinalizeStaleLease) {
 				recTok, _, cerr := s.execLeaseStore.ClaimRecoveryLease(lease.WorkspaceHash, auditID, taskID, lease.AttemptID, os.Getpid())
 				if cerr != nil {

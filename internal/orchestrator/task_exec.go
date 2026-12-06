@@ -1511,24 +1511,25 @@ func (tc *tasksCoordinator) rollbackTask(
 		execLease := tc.effectiveExecLeaseStore()
 
 		reqAtt := strings.TrimSpace(req.AttemptID)
-		var intent *types.PromotionIntent
-		if targetTask.ActiveExecution != nil &&
-			(reqAtt == "" || targetTask.ActiveExecution.AttemptID == reqAtt) &&
-			targetTask.ActiveExecution.PromotionIntent != nil {
-			intent = types.ClonePromotionIntent(targetTask.ActiveExecution.PromotionIntent)
-		} else {
-			for i := len(targetTask.ExecutionHistory) - 1; i >= 0; i-- {
-				h := &targetTask.ExecutionHistory[i]
+		resolveAttemptIntent := func(t types.ImprovementTask) (string, *types.PromotionIntent) {
+			if t.ActiveExecution != nil &&
+				(reqAtt == "" || t.ActiveExecution.AttemptID == reqAtt) &&
+				t.ActiveExecution.PromotionIntent != nil {
+				return t.ActiveExecution.AttemptID, types.ClonePromotionIntent(t.ActiveExecution.PromotionIntent)
+			}
+			for i := len(t.ExecutionHistory) - 1; i >= 0; i-- {
+				h := &t.ExecutionHistory[i]
 				if h.PromotionIntent == nil {
 					continue
 				}
 				if reqAtt != "" && h.AttemptID != reqAtt {
 					continue
 				}
-				intent = types.ClonePromotionIntent(h.PromotionIntent)
-				break
+				return h.AttemptID, types.ClonePromotionIntent(h.PromotionIntent)
 			}
+			return "", nil
 		}
+		_, intent := resolveAttemptIntent(targetTask)
 		if intent == nil && execLease != nil {
 			if lease, lerr := execLease.LoadLeaseArtifactFree(wsHash); lerr == nil && lease != nil && lease.PromotionIntent != nil {
 				if lease.AuditID == auditID && lease.TaskID == targetTask.ID && (reqAtt == "" || lease.AttemptID == reqAtt) {
@@ -1543,39 +1544,44 @@ func (tc *tasksCoordinator) rollbackTask(
 		if execLease == nil {
 			return nil, errors.New("execution lease store is not initialized for rollback")
 		}
-		recoveryToken, _, cerr := execLease.ClaimRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, os.Getpid())
+		if herr := tc.runOnAfterRollbackPrecheck(auditID, targetTask.ID, targetAttemptID); herr != nil {
+			return nil, herr
+		}
+		recoveryToken, preClaimLease, cerr := execLease.ClaimRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, os.Getpid())
 		if cerr != nil {
 			return nil, fmt.Errorf("claim recovery lease for task %s attempt %s: %w", targetTask.ID, targetAttemptID, cerr)
 		}
+		hadPreExistingQuarantine := preClaimLease != nil
+		preExistingQuarantineReason := ""
+		if preClaimLease != nil {
+			preExistingQuarantineReason = preClaimLease.QuarantinedReason
+		}
+		restoreStarted := false
 		recoveryFinalized := false
 		defer func() {
 			if !recoveryFinalized {
-				_ = execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, false, "rollback aborted before completion")
+				clearQ := !restoreStarted && !hadPreExistingQuarantine
+				reason := "rollback aborted before completion"
+				if clearQ {
+					reason = ""
+				} else if !restoreStarted && hadPreExistingQuarantine {
+					reason = preExistingQuarantineReason
+				}
+				_ = execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, clearQ, reason)
 			}
 		}()
-
-		entries, hasConflicts, err := sandbox.RollbackFromVerifiedBackupBundle(sb, *intent)
-		if err != nil {
-			if compErr := execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, false, redactSecretString(err.Error())); compErr == nil {
-				recoveryFinalized = true
-			}
-			return nil, fmt.Errorf("rollback from verified backup bundle: %w", err)
-		}
-
-		if hasConflicts && !req.Reconcile {
-			warnings = appendUniqueWarnings(warnings, "rollback conflict detected: externally modified files were preserved untouched; inspect recovery_entries and re-run with reconcile=true to clear workspace quarantine")
-		} else if hasConflicts && req.Reconcile {
-			warnings = appendUniqueWarnings(warnings, "rollback conflict reconciled: quarantined workspace lease cleared while preserving conflicted files untouched")
-		}
 
 		expectedTaskRev := targetTask.Revision
 		if req.ExpectedRevision > 0 {
 			expectedTaskRev = req.ExpectedRevision
 		}
+		baseWarnings := slices.Clone(warnings)
 		var (
-			updatedTask   *types.ImprovementTask
-			attemptOut    *types.TaskExecutionAttempt
-			replayed      bool
+			entries      []types.PromotionRecoveryEntry
+			hasConflicts bool
+			updatedTask  *types.ImprovementTask
+			attemptOut   *types.TaskExecutionAttempt
+			replayed     bool
 		)
 		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
 			if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
@@ -1585,18 +1591,74 @@ func (tc *tasksCoordinator) rollbackTask(
 				if replayT.ActiveExecution != nil && replayT.ActiveExecution.AttemptID == targetAttemptID {
 					cp := types.CloneTaskExecutionAttempt(*replayT.ActiveExecution)
 					attemptOut = &cp
+					entries = types.ClonePromotionRecoveryEntries(cp.RecoveryEntries)
+				} else {
+					for i := len(replayT.ExecutionHistory) - 1; i >= 0; i-- {
+						if replayT.ExecutionHistory[i].AttemptID == targetAttemptID {
+							cp := types.CloneTaskExecutionAttempt(replayT.ExecutionHistory[i])
+							attemptOut = &cp
+							entries = types.ClonePromotionRecoveryEntries(cp.RecoveryEntries)
+							break
+						}
+					}
 				}
 				replayed = true
 				return nil
+			}
+			if st.ActiveAttempt != nil {
+				return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
 			}
 			cIdx := findTaskIdxByID(st.Tasks, taskID)
 			if cIdx < 0 {
 				return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
 			}
 			t := &st.Tasks[cIdx]
-			if t.Revision != expectedTaskRev {
-				return fmt.Errorf("%w: task %s revision changed from %d to %d during rollback", collab.ErrTaskRevisionMismatch, t.ID, expectedTaskRev, t.Revision)
+			if req.ExpectedRevision > 0 && t.Revision != req.ExpectedRevision {
+				return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
 			}
+			if t.Revision != expectedTaskRev {
+				return fmt.Errorf("%w: task %s revision changed from %d to %d before rollback", collab.ErrTaskRevisionMismatch, t.ID, expectedTaskRev, t.Revision)
+			}
+
+			lockedAttID, lockedIntent := resolveAttemptIntent(*t)
+			if lockedIntent != nil {
+				if lockedAttID != targetAttemptID || lockedIntent.AttemptID != targetAttemptID ||
+					lockedIntent.BackupBundleSHA256 != intent.BackupBundleSHA256 ||
+					lockedIntent.BackupBundlePath != intent.BackupBundlePath {
+					return fmt.Errorf("promotion intent for task %s changed concurrently before rollback (expected attempt %s, found %s)", t.ID, targetAttemptID, lockedAttID)
+				}
+			}
+			if preClaimLease != nil && preClaimLease.PromotionIntent != nil {
+				if preClaimLease.AttemptID != targetAttemptID ||
+					(preClaimLease.PromotionIntent.BackupBundleSHA256 != "" && preClaimLease.PromotionIntent.BackupBundleSHA256 != intent.BackupBundleSHA256) {
+					return fmt.Errorf("claimed recovery lease for task %s attempt %s does not match promotion intent", t.ID, targetAttemptID)
+				}
+			}
+			if t.ActiveExecution != nil && t.ActiveExecution.AttemptID == targetAttemptID && t.ActiveExecution.Status == types.TaskExecRolledBack {
+				return fmt.Errorf("attempt %s for task %s is already rolled back", targetAttemptID, t.ID)
+			}
+			for i := range t.ExecutionHistory {
+				if t.ExecutionHistory[i].AttemptID == targetAttemptID && t.ExecutionHistory[i].Status == types.TaskExecRolledBack {
+					return fmt.Errorf("attempt %s for task %s is already rolled back", targetAttemptID, t.ID)
+				}
+			}
+
+			// Locked CAS and attempt-binding checks passed: now restore workspace files safely inside UpdateTx.
+			restoreStarted = true
+			var rerr error
+			entries, hasConflicts, rerr = sandbox.RollbackFromVerifiedBackupBundle(sb, *intent)
+			if rerr != nil {
+				return fmt.Errorf("rollback from verified backup bundle: %w", rerr)
+			}
+
+			txWarnings := slices.Clone(baseWarnings)
+			if hasConflicts && !req.Reconcile {
+				txWarnings = appendUniqueWarnings(txWarnings, "rollback conflict detected: externally modified files were preserved untouched; inspect recovery_entries and re-run with reconcile=true to clear workspace quarantine")
+			} else if hasConflicts && req.Reconcile {
+				txWarnings = appendUniqueWarnings(txWarnings, "rollback conflict reconciled: quarantined workspace lease cleared while preserving conflicted files untouched")
+			}
+			warnings = txWarnings
+
 			if serr := tc.runOnBeforeRollbackSave(auditID, targetTask.ID, targetAttemptID); serr != nil {
 				return serr
 			}
@@ -1627,8 +1689,8 @@ func (tc *tasksCoordinator) rollbackTask(
 					att.PromotionIntent.Status = targetIntentStatus
 					att.PromotionIntent.UpdatedAt = now
 				}
-				if len(warnings) > 0 {
-					att.Warnings = appendUniqueWarnings(att.Warnings, warnings...)
+				if len(txWarnings) > 0 {
+					att.Warnings = appendUniqueWarnings(att.Warnings, txWarnings...)
 				}
 			}
 
@@ -1666,27 +1728,54 @@ func (tc *tasksCoordinator) rollbackTask(
 				t.ExecutionHistory = append(t.ExecutionHistory, types.CloneTaskExecutionAttempt(*attemptOut))
 			}
 
-			if (!hasConflicts || req.Reconcile) && (t.Status == types.TaskImplemented || t.Status == types.TaskRegressed) {
+			rollbackReason := fmt.Sprintf("rolled back attempt %s", targetAttemptID)
+			if hasConflicts && req.Reconcile {
+				rollbackReason = fmt.Sprintf("reconciled rollback conflict for attempt %s", targetAttemptID)
+			} else if hasConflicts {
+				rollbackReason = fmt.Sprintf("rolled back attempt %s with conflicts", targetAttemptID)
+			}
+
+			if t.Status == types.TaskVerified {
+				prevStatus := t.Status
+				t.Status = types.TaskReReviewPending
+				t.ImplementedSnapshotSHA = ""
+				t.ImplementedFileHashes = nil
+				t.DriftDetected = true
+				t.DriftReason = rollbackReason
+				t.History = append(t.History, types.TaskTransition{
+					FromStatus:   prevStatus,
+					ToStatus:     types.TaskReReviewPending,
+					TaskRevision: t.Revision + 1,
+					Actor:        "server",
+					Reason:       rollbackReason,
+					RecordedAt:   now,
+				})
+				if st.CollaborationState == types.CollabVerified {
+					if cerr := collab.ValidateTransition(st.CollaborationState, types.CollabReReviewPending); cerr == nil {
+						st.CollaborationState = types.CollabReReviewPending
+					}
+				}
+			} else if t.Status == types.TaskImplemented || t.Status == types.TaskReReviewPending || t.Status == types.TaskRegressed {
 				prevStatus := t.Status
 				t.Status = types.TaskInProgress
 				t.ImplementedSnapshotSHA = ""
 				t.ImplementedFileHashes = nil
 				t.DriftDetected = false
 				t.DriftReason = ""
-				reason := fmt.Sprintf("rolled back attempt %s", targetAttemptID)
-				if hasConflicts && req.Reconcile {
-					reason = fmt.Sprintf("reconciled rollback conflict for attempt %s", targetAttemptID)
-				}
 				t.History = append(t.History, types.TaskTransition{
 					FromStatus:   prevStatus,
 					ToStatus:     types.TaskInProgress,
 					TaskRevision: t.Revision + 1,
 					Actor:        "primary",
-					Reason:       reason,
+					Reason:       rollbackReason,
 					RecordedAt:   now,
 				})
-				if st.CollaborationState == types.CollabReReviewPending || st.CollaborationState == types.CollabVerified {
-					if err := validateCollabTransitionPath(st.CollaborationState, types.CollabImplementationRunning); err == nil {
+				if st.CollaborationState == types.CollabVerified {
+					if cerr := collab.ValidateTransition(st.CollaborationState, types.CollabReReviewPending); cerr == nil {
+						st.CollaborationState = types.CollabReReviewPending
+					}
+				} else if st.CollaborationState == types.CollabReReviewPending {
+					if cerr := validateCollabTransitionPath(st.CollaborationState, types.CollabImplementationRunning); cerr == nil {
 						st.CollaborationState = types.CollabImplementationRunning
 					}
 				}
@@ -1713,10 +1802,30 @@ func (tc *tasksCoordinator) rollbackTask(
 			return nil
 		})
 		if err != nil {
-			if compErr := execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, false, redactSecretString(err.Error())); compErr == nil {
+			clearOnAbort := !restoreStarted && !hadPreExistingQuarantine
+			abortReason := redactSecretString(err.Error())
+			if clearOnAbort {
+				abortReason = ""
+			} else if !restoreStarted && hadPreExistingQuarantine {
+				abortReason = preExistingQuarantineReason
+			}
+			if compErr := execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, clearOnAbort, abortReason); compErr == nil {
 				recoveryFinalized = true
 			}
 			return nil, err
+		}
+
+		if replayed {
+			clearOnReplay := !hadPreExistingQuarantine
+			replayReason := ""
+			if hadPreExistingQuarantine {
+				replayReason = preExistingQuarantineReason
+			}
+			if compErr := execLease.CompleteRecoveryLease(wsHash, auditID, targetTask.ID, targetAttemptID, recoveryToken, clearOnReplay, replayReason); compErr != nil {
+				return nil, fmt.Errorf("complete recovery lease after replayed rollback: %w", compErr)
+			}
+			recoveryFinalized = true
+			return buildExecTasksResponse(auditID, updatedCS, updatedTask, detailMode, replayed, warnings, nil, attemptOut, false, entries), nil
 		}
 
 		clearQuarantine := !hasConflicts || req.Reconcile

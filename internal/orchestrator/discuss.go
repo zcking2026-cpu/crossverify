@@ -621,34 +621,17 @@ func isReviewerConflictResolutionTurn(turn *collab.DebateTurnOutput, outcome eng
 	}
 }
 
-func collectConflictClaimsForReviewer(
-	cid string,
-	th types.DiscussionThread,
-	enrichments map[string]types.FindingEnrichment,
-	alias string,
-) []types.FindingEnrichment {
-	var claims []types.FindingEnrichment
-	seen := make(map[string]struct{})
-	addClaim := func(enr types.FindingEnrichment) {
-		if _, dup := seen[enr.FindingID]; dup {
-			return
-		}
-		seen[enr.FindingID] = struct{}{}
-		claims = append(claims, enr)
+func findingsHaveConflictEdge(idA, idB string, enrichments map[string]types.FindingEnrichment) bool {
+	if idA == "" || idB == "" || idA == idB {
+		return false
 	}
-	if enr, ok := enrichments[cid]; ok && strings.TrimSpace(enr.Lineage.ReviewerAlias) == alias {
-		addClaim(enr)
+	if enrA, ok := enrichments[idA]; ok && slices.Contains(enrA.ConflictWithFindingIDs, idB) {
+		return true
 	}
-	for _, fid := range th.FindingIDs {
-		fEnr, ok := enrichments[fid]
-		if !ok || strings.TrimSpace(fEnr.Lineage.ReviewerAlias) != alias {
-			continue
-		}
-		if slices.Contains(fEnr.ConflictWithFindingIDs, cid) {
-			addClaim(fEnr)
-		}
+	if enrB, ok := enrichments[idB]; ok && slices.Contains(enrB.ConflictWithFindingIDs, idA) {
+		return true
 	}
-	return claims
+	return false
 }
 
 func explicitAliasesForClaim(enr types.FindingEnrichment) []string {
@@ -662,97 +645,46 @@ func explicitAliasesForClaim(enr types.FindingEnrichment) []string {
 	return out
 }
 
-func collectTurnExplicitConflictTargets(
-	openConflicts map[string]struct{},
-	th types.DiscussionThread,
-	enrichments map[string]types.FindingEnrichment,
-	alias string,
-	targetFindingIDs []string,
-	resolvedConflictIDs []string,
-) (anyStructuredTarget bool, matchedByCID map[string]bool) {
-	targetSet := make(map[string]struct{}, len(targetFindingIDs)+len(resolvedConflictIDs))
-	for _, raw := range targetFindingIDs {
-		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
-			targetSet[low] = struct{}{}
+func collectPriorResolvedConflictIDs(th types.DiscussionThread) map[string]bool {
+	out := make(map[string]bool)
+	for _, msg := range th.Messages {
+		for _, rawCID := range msg.ResolvedConflictIDs {
+			if cid := strings.TrimSpace(rawCID); cid != "" {
+				out[cid] = true
+			}
 		}
 	}
-	for _, raw := range resolvedConflictIDs {
-		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
-			targetSet[low] = struct{}{}
-		}
-	}
-	if len(targetSet) == 0 {
-		return false, nil
-	}
+	return out
+}
 
-	aliasToCIDs := make(map[string]map[string]struct{})
-	ownedByCID := make(map[string][]types.FindingEnrichment, len(openConflicts))
-	addAliasCID := func(a, cid string) {
-		low := strings.ToLower(strings.TrimSpace(a))
-		if low == "" {
-			return
-		}
-		if aliasToCIDs[low] == nil {
-			aliasToCIDs[low] = make(map[string]struct{})
-		}
-		aliasToCIDs[low][cid] = struct{}{}
+func claimPassesConflictResolutionEvidenceAndCitation(
+	cl types.FindingEnrichment,
+	parsedCited []parsedClaimLoc,
+	outcome engine.RoundOutcome,
+) bool {
+	if !hasFreshEvidenceCoveringClaims([]types.FindingEnrichment{cl}, outcome) {
+		return false
 	}
-	for cid := range openConflicts {
-		claims := collectConflictClaimsForReviewer(cid, th, enrichments, alias)
-		if len(claims) == 0 {
-			continue
+	var fileLocs []parsedClaimLoc
+	for _, loc := range claimLocationsForFinding(cl) {
+		if !loc.isInline {
+			fileLocs = append(fileLocs, loc)
 		}
-		ownedByCID[cid] = claims
-		if enr, ok := enrichments[cid]; ok {
-			for _, a := range explicitAliasesForClaim(enr) {
-				addAliasCID(a, cid)
-			}
-		}
-		for _, cl := range claims {
-			for _, a := range explicitAliasesForClaim(cl) {
-				addAliasCID(a, cid)
+	}
+	if len(fileLocs) == 0 {
+		return true
+	}
+	if len(parsedCited) == 0 {
+		return false
+	}
+	for _, reqLoc := range fileLocs {
+		for _, cited := range parsedCited {
+			if citedLocationMatchesClaimLoc(cited, reqLoc, true) {
+				return true
 			}
 		}
 	}
-
-	hasTarget := func(id string) bool {
-		_, ok := targetSet[strings.ToLower(strings.TrimSpace(id))]
-		return ok
-	}
-
-	matchedByCID = make(map[string]bool)
-	for cid, claims := range ownedByCID {
-		if hasTarget(cid) {
-			matchedByCID[cid] = true
-			continue
-		}
-		for _, cl := range claims {
-			if hasTarget(cl.FindingID) {
-				matchedByCID[cid] = true
-				break
-			}
-			for _, a := range explicitAliasesForClaim(cl) {
-				if hasTarget(a) && len(aliasToCIDs[strings.ToLower(strings.TrimSpace(a))]) == 1 {
-					matchedByCID[cid] = true
-					break
-				}
-			}
-			if matchedByCID[cid] {
-				break
-			}
-		}
-		if !matchedByCID[cid] {
-			if enr, ok := enrichments[cid]; ok {
-				for _, a := range explicitAliasesForClaim(enr) {
-					if hasTarget(a) && len(aliasToCIDs[strings.ToLower(strings.TrimSpace(a))]) == 1 {
-						matchedByCID[cid] = true
-						break
-					}
-				}
-			}
-		}
-	}
-	return true, matchedByCID
+	return false
 }
 
 func detectResolvedConflictsForReviewer(
@@ -767,15 +699,37 @@ func detectResolvedConflictsForReviewer(
 		return nil
 	}
 
-	claimsByCID := make(map[string][]types.FindingEnrichment, len(openConflicts))
+	priorResolved := collectPriorResolvedConflictIDs(th)
+
+	// Collect all unresolved claims owned by this reviewer that participate in open conflicts.
+	ownedOpenClaims := make(map[string]types.FindingEnrichment)
 	for cid := range openConflicts {
-		claims := collectConflictClaimsForReviewer(cid, th, enrichments, alias)
-		if len(claims) == 0 {
+		if enr, ok := enrichments[cid]; ok && strings.TrimSpace(enr.Lineage.ReviewerAlias) == alias {
+			if enr.ValidationState != types.ValidationRejected && !priorResolved[enr.FindingID] {
+				ownedOpenClaims[enr.FindingID] = enr
+			}
+		}
+	}
+	for _, fid := range th.FindingIDs {
+		fEnr, ok := enrichments[fid]
+		if !ok || strings.TrimSpace(fEnr.Lineage.ReviewerAlias) != alias {
 			continue
 		}
-		claimsByCID[cid] = claims
+		if fEnr.ValidationState == types.ValidationRejected || priorResolved[fEnr.FindingID] {
+			continue
+		}
+		if _, selfOpen := openConflicts[fEnr.FindingID]; selfOpen {
+			ownedOpenClaims[fEnr.FindingID] = fEnr
+			continue
+		}
+		for openCID := range openConflicts {
+			if findingsHaveConflictEdge(fEnr.FindingID, openCID, enrichments) {
+				ownedOpenClaims[fEnr.FindingID] = fEnr
+				break
+			}
+		}
 	}
-	if len(claimsByCID) == 0 {
+	if len(ownedOpenClaims) == 0 {
 		return nil
 	}
 
@@ -789,52 +743,190 @@ func detectResolvedConflictsForReviewer(
 
 	// Bind resolution targets strictly via structured TargetFindingIDs / ResolvedConflictIDs
 	// (NEVER scrape free-form turn.Content prose). When both structured lists are empty,
-	// only allow resolution if the reviewer owns exactly ONE unambiguous open conflict.
-	anyStructuredTarget, matchedByID := collectTurnExplicitConflictTargets(
-		openConflicts, th, enrichments, alias, turn.TargetFindingIDs, turn.ResolvedConflictIDs,
-	)
-	if !anyStructuredTarget && len(claimsByCID) != 1 {
-		return nil
+	// only allow resolution if the reviewer owns exactly ONE unambiguous open claim.
+	targetSet := make(map[string]struct{}, len(turn.TargetFindingIDs)+len(turn.ResolvedConflictIDs))
+	for _, raw := range turn.TargetFindingIDs {
+		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
+			targetSet[low] = struct{}{}
+		}
+	}
+	for _, raw := range turn.ResolvedConflictIDs {
+		if low := strings.ToLower(strings.TrimSpace(raw)); low != "" {
+			targetSet[low] = struct{}{}
+		}
+	}
+	anyStructuredTarget := len(targetSet) > 0
+	hasTarget := func(id string) bool {
+		_, ok := targetSet[strings.ToLower(strings.TrimSpace(id))]
+		return ok
 	}
 
-	var resolved []string
-	for cid, claims := range claimsByCID {
-		if anyStructuredTarget && !matchedByID[cid] {
-			continue
+	targetedOwned := make(map[string]bool, len(ownedOpenClaims))
+	if !anyStructuredTarget {
+		if len(ownedOpenClaims) != 1 {
+			return nil
 		}
-		if !hasFreshEvidenceCoveringClaims(claims, outcome) {
-			continue
+		for fid := range ownedOpenClaims {
+			targetedOwned[fid] = true
 		}
-
-		var fileLocs []parsedClaimLoc
-		for _, cl := range claims {
-			for _, loc := range claimLocationsForFinding(cl) {
-				if !loc.isInline {
-					fileLocs = append(fileLocs, loc)
+	} else {
+		ownedAliasToFIDs := make(map[string]map[string]struct{})
+		for fid, cl := range ownedOpenClaims {
+			for _, a := range explicitAliasesForClaim(cl) {
+				low := strings.ToLower(strings.TrimSpace(a))
+				if low == "" {
+					continue
 				}
+				if ownedAliasToFIDs[low] == nil {
+					ownedAliasToFIDs[low] = make(map[string]struct{})
+				}
+				ownedAliasToFIDs[low][fid] = struct{}{}
 			}
 		}
-		if len(fileLocs) > 0 {
-			if len(parsedCited) == 0 {
+		for fid, cl := range ownedOpenClaims {
+			if hasTarget(fid) {
+				targetedOwned[fid] = true
 				continue
 			}
-			locMatched := false
-			for _, reqLoc := range fileLocs {
-				for _, cited := range parsedCited {
-					if citedLocationMatchesClaimLoc(cited, reqLoc, true) {
-						locMatched = true
-						break
-					}
-				}
-				if locMatched {
+			for _, a := range explicitAliasesForClaim(cl) {
+				low := strings.ToLower(strings.TrimSpace(a))
+				if hasTarget(a) && len(ownedAliasToFIDs[low]) == 1 {
+					targetedOwned[fid] = true
 					break
 				}
 			}
-			if !locMatched {
-				continue
+		}
+
+		// Also support explicitly targeting a peer conflict ID (e.g. ResolvedConflictIDs: [peerCID]):
+		// apply ONLY to the linked owned claims (requiring all linked owned claims to pass evidence+citation
+		// when multiple owned claims share that peer ID).
+		peerAliasToCIDs := make(map[string]map[string]struct{})
+		for cid := range openConflicts {
+			if enr, ok := enrichments[cid]; ok && strings.TrimSpace(enr.Lineage.ReviewerAlias) != alias {
+				for _, a := range explicitAliasesForClaim(enr) {
+					low := strings.ToLower(strings.TrimSpace(a))
+					if low == "" {
+						continue
+					}
+					if peerAliasToCIDs[low] == nil {
+						peerAliasToCIDs[low] = make(map[string]struct{})
+					}
+					peerAliasToCIDs[low][cid] = struct{}{}
+				}
 			}
 		}
-		resolved = append(resolved, cid)
+		for cid := range openConflicts {
+			if enr, ok := enrichments[cid]; ok && strings.TrimSpace(enr.Lineage.ReviewerAlias) == alias {
+				continue
+			}
+			peerTargeted := hasTarget(cid)
+			if !peerTargeted {
+				if enr, ok := enrichments[cid]; ok {
+					for _, a := range explicitAliasesForClaim(enr) {
+						low := strings.ToLower(strings.TrimSpace(a))
+						if hasTarget(a) && len(peerAliasToCIDs[low]) == 1 && len(ownedAliasToFIDs[low]) == 0 {
+							peerTargeted = true
+							break
+						}
+					}
+				}
+			}
+			if !peerTargeted {
+				continue
+			}
+			var linked []types.FindingEnrichment
+			for _, cl := range ownedOpenClaims {
+				if findingsHaveConflictEdge(cl.FindingID, cid, enrichments) {
+					linked = append(linked, cl)
+				}
+			}
+			if len(linked) == 1 {
+				targetedOwned[linked[0].FindingID] = true
+			} else if len(linked) > 1 {
+				allPass := true
+				for _, cl := range linked {
+					if !claimPassesConflictResolutionEvidenceAndCitation(cl, parsedCited, outcome) {
+						allPass = false
+						break
+					}
+				}
+				if allPass {
+					for _, cl := range linked {
+						targetedOwned[cl.FindingID] = true
+					}
+				}
+			}
+		}
+	}
+
+	resolvedOwned := make(map[string]bool, len(targetedOwned))
+	for fid, isTargeted := range targetedOwned {
+		if !isTargeted {
+			continue
+		}
+		if claimPassesConflictResolutionEvidenceAndCitation(ownedOpenClaims[fid], parsedCited, outcome) {
+			resolvedOwned[fid] = true
+		}
+	}
+	if len(resolvedOwned) == 0 {
+		return nil
+	}
+
+	// Build the full set of thread conflict nodes to verify no remaining unresolved claim
+	// still holds an active conflict edge to a peer conflict ID before clearing it.
+	allNodes := make(map[string]struct{}, len(th.FindingIDs)+len(openConflicts))
+	for _, rawFID := range th.FindingIDs {
+		if fid := strings.TrimSpace(rawFID); fid != "" {
+			allNodes[fid] = struct{}{}
+		}
+	}
+	for cid := range openConflicts {
+		allNodes[cid] = struct{}{}
+	}
+	isClaimStillUnresolved := func(id string) bool {
+		if id == "" || resolvedOwned[id] || priorResolved[id] {
+			return false
+		}
+		if enr, ok := enrichments[id]; ok && enr.ValidationState == types.ValidationRejected {
+			return false
+		}
+		if _, inOpen := openConflicts[id]; inOpen {
+			return true
+		}
+		return slices.Contains(th.FindingIDs, id)
+	}
+
+	var resolved []string
+	for cid := range openConflicts {
+		if enr, ok := enrichments[cid]; ok && strings.TrimSpace(enr.Lineage.ReviewerAlias) == alias {
+			if resolvedOwned[cid] {
+				resolved = append(resolved, cid)
+			}
+			continue
+		}
+		linkedToResolved := false
+		for fid := range resolvedOwned {
+			if findingsHaveConflictEdge(fid, cid, enrichments) {
+				linkedToResolved = true
+				break
+			}
+		}
+		if !linkedToResolved {
+			continue
+		}
+		hasOtherUnresolvedConflict := false
+		for otherID := range allNodes {
+			if otherID == cid {
+				continue
+			}
+			if isClaimStillUnresolved(otherID) && findingsHaveConflictEdge(otherID, cid, enrichments) {
+				hasOtherUnresolvedConflict = true
+				break
+			}
+		}
+		if !hasOtherUnresolvedConflict {
+			resolved = append(resolved, cid)
+		}
 	}
 	if len(resolved) == 0 {
 		return nil

@@ -79,8 +79,12 @@ func TestExecutionLeaseStoreNilZeroLazyAndReadOnlyNoArtifacts(t *testing.T) {
 		"nil CommitPromotion":              func() error { _, e := (*ExecutionLeaseStore)(nil).CommitPromotionIntent(wsHash, "att", "own_x"); return e }(),
 		"nil QuarantineLease":              func() error { _, e := (*ExecutionLeaseStore)(nil).QuarantineLease(wsHash, "att", "own_x", "r", ""); return e }(),
 		"nil ClaimRecoveryLease":           func() error { _, _, e := (*ExecutionLeaseStore)(nil).ClaimRecoveryLease(wsHash, "aud", "t1", "att", 1); return e }(),
-		"nil CompleteRecoveryLease":        (*ExecutionLeaseStore)(nil).CompleteRecoveryLease(wsHash, "aud", "t1", "att", "rec_x", true, ""),
+		"nil CompleteRecoveryLease":         (*ExecutionLeaseStore)(nil).CompleteRecoveryLease(wsHash, "aud", "t1", "att", "rec_x", true, ""),
 		"nil ReconcileQuarantineForAttempt": (*ExecutionLeaseStore)(nil).ReconcileQuarantineForAttempt(wsHash, "aud", "t1", "att", "rec_x"),
+		"nil FinalizePromotedLeaseIfUnchanged": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).FinalizePromotedLeaseIfUnchanged(wsHash, "aud", "t1", "att", t0, "r")
+			return e
+		}(),
 		"nil ReleaseLease":                 (*ExecutionLeaseStore)(nil).ReleaseLease(wsHash, "att", "own_x"),
 		"nil LoadArtifactFree":             func() error { _, e := (*ExecutionLeaseStore)(nil).LoadLeaseArtifactFree(wsHash); return e }(),
 		"nil RecoverAllLeases":             func() error { _, _, e := (*ExecutionLeaseStore)(nil).RecoverAllLeases(); return e }(),
@@ -138,6 +142,9 @@ func TestExecutionLeaseStoreNilZeroLazyAndReadOnlyNoArtifacts(t *testing.T) {
 	}
 	if err := store.CompleteRecoveryLease(wsHash, "aud_1", "task_1", "att_1", "rec_absent", true, ""); !errors.Is(err, ErrWorkspaceLeaseNotFound) {
 		t.Fatalf("CompleteRecoveryLease(absent) = %v, want ErrWorkspaceLeaseNotFound", err)
+	}
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(wsHash, "aud_1", "task_1", "att_1", t0, quarantinedDeadPromotingReason); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(absent) = (%v, %v), want (false, nil)", cleared, err)
 	}
 
 	if _, err := os.Stat(sessionsDir); !errors.Is(err, os.ErrNotExist) {
@@ -857,6 +864,9 @@ func TestExecutionLeaseStoreSymlinkRefusal(t *testing.T) {
 	if _, _, err := store.RecoverAllLeases(); err == nil {
 		t.Fatalf("RecoverAllLeases(symlink) expected error, got nil")
 	}
+	if _, err := store.FinalizePromotedLeaseIfUnchanged(wsHash, "aud", "t1", "att", time.Now().UTC(), "r"); err == nil {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(symlink) expected error, got nil")
+	}
 
 	taskSym := filepath.Join(approvalsDir, "task_tapr_0123456789ab.json")
 	if err := os.Symlink(realTarget, taskSym); err == nil {
@@ -1232,5 +1242,293 @@ func TestExecutionLeaseStoreLiveOwnerRetainsLeasePastTTLUsingSetNowFunc(t *testi
 	}
 	if err := store.ReleaseLease(wsHash, "att_long_2", l2.OwnerToken); err != nil {
 		t.Fatalf("ReleaseLease(l2): %v", err)
+	}
+}
+
+func TestExecutionLeaseStoreFinalizePromotedLeaseIfUnchanged(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store := NewExecutionLeaseStore(sessionsDir)
+	now := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	curPID := 9001
+	alive := map[int]bool{9001: true, 9002: true}
+	store.SetClock(func() time.Time { return now })
+	store.SetPIDAlive(func(pid int) bool { return alive[pid] })
+	store.SetCurrentPID(func() int { return curPID })
+
+	setupDeadQuarantinedPromotion := func(seed, auditID, taskID, attemptID string) (wsHash string, scanned types.WorkspaceExecutionLease) {
+		t.Helper()
+		wsHash = testExecWorkspaceHash(seed)
+		alive[9001] = true
+		curPID = 9001
+		l, err := store.AcquireLease(wsHash, "/repo/"+seed, auditID, taskID, attemptID, 60)
+		if err != nil {
+			t.Fatalf("AcquireLease(%s): %v", seed, err)
+		}
+		if _, err := store.BeginPromotionIntent(wsHash, attemptID, l.OwnerToken, types.PromotionIntent{
+			TaskRevision: 1,
+			TargetFiles:  []string{"a.go"},
+		}); err != nil {
+			t.Fatalf("BeginPromotionIntent(%s): %v", seed, err)
+		}
+		alive[9001] = false
+		now = now.Add(time.Minute)
+		quarantined, _, err := store.RecoverAllLeases()
+		if err != nil {
+			t.Fatalf("RecoverAllLeases(%s): %v", seed, err)
+		}
+		for _, q := range quarantined {
+			if q.WorkspaceHash == wsHash {
+				return wsHash, q
+			}
+		}
+		t.Fatalf("RecoverAllLeases(%s) did not return quarantined lease for %s", seed, wsHash)
+		return "", types.WorkspaceExecutionLease{}
+	}
+
+	// Validation: invalid wsHash or missing binding IDs fail before touching disk.
+	if _, err := store.FinalizePromotedLeaseIfUnchanged("../bad", "aud", "task", "att", now, "r"); err == nil {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(bad wsHash) expected error, got nil")
+	}
+	for _, tc := range []struct{ aud, task, att string }{
+		{"", "task", "att"},
+		{"aud", "", "att"},
+		{"aud", "task", ""},
+	} {
+		if _, err := store.FinalizePromotedLeaseIfUnchanged(testExecWorkspaceHash("ws-val"), tc.aud, tc.task, tc.att, now, "r"); !errors.Is(err, ErrWorkspaceLeaseMismatch) {
+			t.Fatalf("FinalizePromotedLeaseIfUnchanged(%+v) = %v, want ErrWorkspaceLeaseMismatch", tc, err)
+		}
+	}
+
+	// 1. Matching unchanged quarantined promoted lease -> returns (true, nil) and removes lease file cleanly.
+	wsMatch, qMatch := setupDeadQuarantinedPromotion("ws-fin-match", "aud_f1", "task_f1", "att_f1")
+	if qMatch.RollbackStarted || qMatch.PromotionIntent == nil {
+		t.Fatalf("unexpected scanned lease: %+v", qMatch)
+	}
+	cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsMatch,
+		qMatch.AuditID,
+		qMatch.TaskID,
+		qMatch.AttemptID,
+		qMatch.PromotionIntent.UpdatedAt,
+		qMatch.QuarantinedReason,
+	)
+	if err != nil || !cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(matching) = (%v, %v), want (true, nil)", cleared, err)
+	}
+	if _, err := store.LoadLeaseArtifactFree(wsMatch); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadLeaseArtifactFree after FinalizePromotedLeaseIfUnchanged(matching) = %v, want os.ErrNotExist", err)
+	}
+	// Second call on already-removed lease returns (false, nil).
+	if cleared2, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsMatch, qMatch.AuditID, qMatch.TaskID, qMatch.AttemptID,
+		qMatch.PromotionIntent.UpdatedAt, qMatch.QuarantinedReason,
+	); err != nil || cleared2 {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(already removed) = (%v, %v), want (false, nil)", cleared2, err)
+	}
+
+	// 2. Lease whose RollbackStarted flipped to true after scan -> returns (false, nil) and preserves quarantine.
+	wsRollback, qRollback := setupDeadQuarantinedPromotion("ws-fin-rollback", "aud_f2", "task_f2", "att_f2")
+	recTok, _, err := store.ClaimRecoveryLease(wsRollback, qRollback.AuditID, qRollback.TaskID, qRollback.AttemptID, 9002)
+	if err != nil {
+		t.Fatalf("ClaimRecoveryLease(wsRollback): %v", err)
+	}
+	// Even after recovery token is cleared (e.g. failed rollback keeping exact same reason & intent UpdatedAt),
+	// RollbackStarted=true alone MUST prevent FinalizePromotedLeaseIfUnchanged from clearing it.
+	if err := store.CompleteRecoveryLease(wsRollback, qRollback.AuditID, qRollback.TaskID, qRollback.AttemptID, recTok, false, qRollback.QuarantinedReason); err != nil {
+		t.Fatalf("CompleteRecoveryLease(wsRollback): %v", err)
+	}
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsRollback, qRollback.AuditID, qRollback.TaskID, qRollback.AttemptID,
+		qRollback.PromotionIntent.UpdatedAt, qRollback.QuarantinedReason,
+	); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(RollbackStarted=true) = (%v, %v), want (false, nil)", cleared, err)
+	}
+	afterRollback, err := store.LoadLeaseArtifactFree(wsRollback)
+	if err != nil || afterRollback.Status != types.WorkspaceLeaseQuarantined || !afterRollback.RollbackStarted {
+		t.Fatalf("quarantined lease with RollbackStarted=true was not preserved: (%+v, %v)", afterRollback, err)
+	}
+	// Clean up wsRollback so subsequent RecoverAllLeases calls in helper don't interfere.
+	recTokCleanup, _, err := store.ClaimRecoveryLease(wsRollback, qRollback.AuditID, qRollback.TaskID, qRollback.AttemptID, 9002)
+	if err != nil {
+		t.Fatalf("ClaimRecoveryLease(wsRollback cleanup): %v", err)
+	}
+	if err := store.CompleteRecoveryLease(wsRollback, qRollback.AuditID, qRollback.TaskID, qRollback.AttemptID, recTokCleanup, true, ""); err != nil {
+		t.Fatalf("CompleteRecoveryLease(wsRollback cleanup): %v", err)
+	}
+
+	// 3. Lease whose PromotionIntent.UpdatedAt, QuarantinedReason, or AttemptID changed after scan ->
+	//    returns (false, nil) and preserves the quarantined lease without setting RollbackStarted!
+	wsUpdatedAt, qUpdatedAt := setupDeadQuarantinedPromotion("ws-fin-updated-at", "aud_f3", "task_f3", "att_f3")
+	if err := store.withExistingLeaseLock(wsUpdatedAt, func(target string, lease *types.WorkspaceExecutionLease) error {
+		lease.PromotionIntent.UpdatedAt = lease.PromotionIntent.UpdatedAt.Add(10 * time.Second)
+		return persistLeaseLocked(target, wsUpdatedAt, lease)
+	}); err != nil {
+		t.Fatalf("mutate UpdatedAt: %v", err)
+	}
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsUpdatedAt, qUpdatedAt.AuditID, qUpdatedAt.TaskID, qUpdatedAt.AttemptID,
+		qUpdatedAt.PromotionIntent.UpdatedAt, qUpdatedAt.QuarantinedReason,
+	); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(changed UpdatedAt) = (%v, %v), want (false, nil)", cleared, err)
+	}
+	if got, err := store.LoadLeaseArtifactFree(wsUpdatedAt); err != nil || got.Status != types.WorkspaceLeaseQuarantined || got.RollbackStarted {
+		t.Fatalf("changed UpdatedAt lease not preserved cleanly: (%+v, %v)", got, err)
+	}
+
+	wsReason, qReason := setupDeadQuarantinedPromotion("ws-fin-reason", "aud_f4", "task_f4", "att_f4")
+	if err := store.withExistingLeaseLock(wsReason, func(target string, lease *types.WorkspaceExecutionLease) error {
+		lease.QuarantinedReason = "newer quarantine reason"
+		return persistLeaseLocked(target, wsReason, lease)
+	}); err != nil {
+		t.Fatalf("mutate QuarantinedReason: %v", err)
+	}
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsReason, qReason.AuditID, qReason.TaskID, qReason.AttemptID,
+		qReason.PromotionIntent.UpdatedAt, qReason.QuarantinedReason,
+	); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(changed QuarantinedReason) = (%v, %v), want (false, nil)", cleared, err)
+	}
+	if got, err := store.LoadLeaseArtifactFree(wsReason); err != nil || got.Status != types.WorkspaceLeaseQuarantined || got.QuarantinedReason != "newer quarantine reason" || got.RollbackStarted {
+		t.Fatalf("changed QuarantinedReason lease not preserved cleanly: (%+v, %v)", got, err)
+	}
+
+	wsAttempt, qAttempt := setupDeadQuarantinedPromotion("ws-fin-attempt", "aud_f5", "task_f5", "att_f5")
+	if err := store.withExistingLeaseLock(wsAttempt, func(target string, lease *types.WorkspaceExecutionLease) error {
+		lease.AttemptID = "att_f5_newer"
+		return persistLeaseLocked(target, wsAttempt, lease)
+	}); err != nil {
+		t.Fatalf("mutate AttemptID: %v", err)
+	}
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsAttempt, qAttempt.AuditID, qAttempt.TaskID, qAttempt.AttemptID,
+		qAttempt.PromotionIntent.UpdatedAt, qAttempt.QuarantinedReason,
+	); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(changed AttemptID) = (%v, %v), want (false, nil)", cleared, err)
+	}
+	if got, err := store.LoadLeaseArtifactFree(wsAttempt); err != nil || got.Status != types.WorkspaceLeaseQuarantined || got.AttemptID != "att_f5_newer" || got.RollbackStarted {
+		t.Fatalf("changed AttemptID lease not preserved cleanly: (%+v, %v)", got, err)
+	}
+	// Mismatched AuditID or TaskID passed by caller also returns (false, nil) and preserves lease.
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsAttempt, "aud_other", qAttempt.TaskID, "att_f5_newer",
+		qAttempt.PromotionIntent.UpdatedAt, qAttempt.QuarantinedReason,
+	); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(wrong auditID) = (%v, %v), want (false, nil)", cleared, err)
+	}
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsAttempt, qAttempt.AuditID, "task_other", "att_f5_newer",
+		qAttempt.PromotionIntent.UpdatedAt, qAttempt.QuarantinedReason,
+	); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(wrong taskID) = (%v, %v), want (false, nil)", cleared, err)
+	}
+
+	// Nil PromotionIntent or non-quarantined (ACTIVE) lease -> returns (false, nil) and preserves lease.
+	wsNilIntent, qNilIntent := setupDeadQuarantinedPromotion("ws-fin-nil-intent", "aud_f5b", "task_f5b", "att_f5b")
+	if err := store.withExistingLeaseLock(wsNilIntent, func(target string, lease *types.WorkspaceExecutionLease) error {
+		lease.PromotionIntent = nil
+		return persistLeaseLocked(target, wsNilIntent, lease)
+	}); err != nil {
+		t.Fatalf("clear PromotionIntent: %v", err)
+	}
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsNilIntent, qNilIntent.AuditID, qNilIntent.TaskID, qNilIntent.AttemptID,
+		qNilIntent.PromotionIntent.UpdatedAt, qNilIntent.QuarantinedReason,
+	); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(nil PromotionIntent) = (%v, %v), want (false, nil)", cleared, err)
+	}
+	if got, err := store.LoadLeaseArtifactFree(wsNilIntent); err != nil || got.Status != types.WorkspaceLeaseQuarantined || got.RollbackStarted {
+		t.Fatalf("nil PromotionIntent lease not preserved cleanly: (%+v, %v)", got, err)
+	}
+
+	wsActive := testExecWorkspaceHash("ws-fin-active")
+	curPID = 9002
+	lActive, err := store.AcquireLease(wsActive, "/repo/active", "aud_fa", "task_fa", "att_fa", 60)
+	if err != nil {
+		t.Fatalf("AcquireLease(wsActive): %v", err)
+	}
+	bActive, err := store.BeginPromotionIntent(wsActive, "att_fa", lActive.OwnerToken, types.PromotionIntent{TaskRevision: 1})
+	if err != nil {
+		t.Fatalf("BeginPromotionIntent(wsActive): %v", err)
+	}
+	if cleared, ferr := store.FinalizePromotedLeaseIfUnchanged(
+		wsActive, bActive.AuditID, bActive.TaskID, bActive.AttemptID,
+		bActive.PromotionIntent.UpdatedAt, bActive.QuarantinedReason,
+	); ferr != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(ACTIVE) = (%v, %v), want (false, nil)", cleared, ferr)
+	}
+	if gotActive, err := store.LoadLeaseArtifactFree(wsActive); err != nil || gotActive.Status != types.WorkspaceLeaseActive {
+		t.Fatalf("ACTIVE lease was unexpectedly modified or removed: (%+v, %v)", gotActive, err)
+	}
+
+	// 4. Lease with an active live RecoveryToken (even with RollbackStarted=false) ->
+	//    returns (false, nil) and preserves the quarantined lease!
+	wsLiveRec, qLiveRec := setupDeadQuarantinedPromotion("ws-fin-live-rec", "aud_f6", "task_f6", "att_f6")
+	recAcquiredAt := now
+	if err := store.withExistingLeaseLock(wsLiveRec, func(target string, lease *types.WorkspaceExecutionLease) error {
+		lease.RecoveryToken = "rec_live_active"
+		lease.RecoveryPID = 9002 // alive[9002] == true
+		lease.RecoveryAttemptID = qLiveRec.AttemptID
+		lease.RecoveryAcquiredAt = &recAcquiredAt
+		return persistLeaseLocked(target, wsLiveRec, lease)
+	}); err != nil {
+		t.Fatalf("attach active RecoveryToken: %v", err)
+	}
+	if cleared, err := store.FinalizePromotedLeaseIfUnchanged(
+		wsLiveRec, qLiveRec.AuditID, qLiveRec.TaskID, qLiveRec.AttemptID,
+		qLiveRec.PromotionIntent.UpdatedAt, qLiveRec.QuarantinedReason,
+	); err != nil || cleared {
+		t.Fatalf("FinalizePromotedLeaseIfUnchanged(active RecoveryToken) = (%v, %v), want (false, nil)", cleared, err)
+	}
+	if got, err := store.LoadLeaseArtifactFree(wsLiveRec); err != nil || got.Status != types.WorkspaceLeaseQuarantined || got.RecoveryToken != "rec_live_active" || got.RollbackStarted {
+		t.Fatalf("lease with active RecoveryToken not preserved cleanly: (%+v, %v)", got, err)
+	}
+
+	// 5. Concurrent FinalizePromotedLeaseIfUnchanged vs ClaimRecoveryLease race safety.
+	for iter := 0; iter < 12; iter++ {
+		wsRace, qRace := setupDeadQuarantinedPromotion(fmt.Sprintf("ws-fin-race-%d", iter), "aud_fr", "task_fr", fmt.Sprintf("att_fr_%d", iter))
+		var (
+			wg         sync.WaitGroup
+			finCleared bool
+			finErr     error
+			claimTok   string
+			claimPrev  *types.WorkspaceExecutionLease
+			claimErr   error
+		)
+		gate := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-gate
+			finCleared, finErr = store.FinalizePromotedLeaseIfUnchanged(
+				wsRace, qRace.AuditID, qRace.TaskID, qRace.AttemptID,
+				qRace.PromotionIntent.UpdatedAt, qRace.QuarantinedReason,
+			)
+		}()
+		go func() {
+			defer wg.Done()
+			<-gate
+			claimTok, claimPrev, claimErr = store.ClaimRecoveryLease(wsRace, qRace.AuditID, qRace.TaskID, qRace.AttemptID, 9002)
+		}()
+		close(gate)
+		wg.Wait()
+
+		if finErr != nil || claimErr != nil {
+			t.Fatalf("iter %d concurrent finalize/claim err: finErr=%v claimErr=%v", iter, finErr, claimErr)
+		}
+		// Exactly one of (finalize cleared before claim) or (claim ran before finalize) must hold:
+		if finCleared == (claimPrev != nil) {
+			t.Fatalf("iter %d race invariant violated: finCleared=%v claimPrev=%+v", iter, finCleared, claimPrev)
+		}
+		disk, derr := store.LoadLeaseArtifactFree(wsRace)
+		if derr != nil || disk.Status != types.WorkspaceLeaseQuarantined || !disk.RollbackStarted || disk.RecoveryToken != claimTok {
+			t.Fatalf("iter %d expected claimed recovery lease preserved on disk: (%+v, %v)", iter, disk, derr)
+		}
+		if cerr := store.CompleteRecoveryLease(wsRace, qRace.AuditID, qRace.TaskID, qRace.AttemptID, claimTok, true, ""); cerr != nil {
+			t.Fatalf("iter %d cleanup CompleteRecoveryLease: %v", iter, cerr)
+		}
+	}
+
+	if store.ActiveLockCount() != 0 {
+		t.Fatalf("ActiveLockCount() = %d, want 0", store.ActiveLockCount())
 	}
 }

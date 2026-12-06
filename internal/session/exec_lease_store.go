@@ -856,6 +856,56 @@ func (e *ExecutionLeaseStore) ReconcileQuarantineForAttempt(wsHash, auditID, tas
 	})
 }
 
+// FinalizePromotedLeaseIfUnchanged atomically removes a QUARANTINED lease file during
+// startup finalization only if it still matches the exact scanned quarantine state on disk
+// and no rollback or live recovery claim has started. Unlike ClaimRecoveryLease, it never
+// sets RollbackStarted and returns (false, nil) untouched if the lease is missing or changed.
+func (e *ExecutionLeaseStore) FinalizePromotedLeaseIfUnchanged(
+	wsHash, auditID, taskID, attemptID string,
+	expectedIntentUpdatedAt time.Time,
+	expectedQuarantinedReason string,
+) (cleared bool, err error) {
+	if err := e.requireInit(); err != nil {
+		return false, err
+	}
+	auditID = strings.TrimSpace(auditID)
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	if auditID == "" || taskID == "" || attemptID == "" {
+		return false, fmt.Errorf("%w: audit_id, task_id, and attempt_id are required", ErrWorkspaceLeaseMismatch)
+	}
+
+	err = e.withExistingLeaseLock(wsHash, func(target string, lease *types.WorkspaceExecutionLease) error {
+		now := e.nowUTC()
+		if lease.Status != types.WorkspaceLeaseQuarantined ||
+			lease.RollbackStarted ||
+			e.isRecoveryClaimActive(lease, now) ||
+			lease.AuditID != auditID ||
+			lease.TaskID != taskID ||
+			lease.AttemptID != attemptID ||
+			lease.PromotionIntent == nil ||
+			!lease.PromotionIntent.UpdatedAt.Equal(expectedIntentUpdatedAt) ||
+			lease.QuarantinedReason != expectedQuarantinedReason {
+			return nil
+		}
+		if rerr := os.Remove(target); rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return nil
+			}
+			return rerr
+		}
+		cleared = true
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return cleared, nil
+}
+
 // ReleaseLease removes an ACTIVE lease matching attemptID, current owner PID, and ownerToken
 // under write lock. It refuses with ErrWorkspaceLeaseQuarantined if the lease is QUARANTINED
 // or has PromotionIntent.Status == PROMOTING.

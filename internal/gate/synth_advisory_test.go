@@ -1202,3 +1202,169 @@ func TestSynthesizeAdvisoryQuotedSettingCaseAndWhitespaceSensitivity(t *testing.
 		t.Fatalf("expected 1 duplicate cluster {claude,gemini} and 2 conflict links against codex, got %+v", syn3.AdvisoryLinks)
 	}
 }
+
+func TestSynthesizeAdvisoryUnkeyedProseQuotedCaseAndWhitespaceSensitivity(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+		"gemini": "google/gemini-2.5-pro",
+	}
+
+	// 1. Unkeyed natural-language prose quoted literals differing by case or whitespace must NEVER produce duplicate/refinement links or share an advisory cluster.
+	for _, tc := range []struct {
+		name string
+		sumA string
+		sumB string
+	}{
+		{
+			name: "prose_case_difference",
+			sumA: `Keep "/API" as the route prefix`,
+			sumB: `Keep "/api" as the route prefix`,
+		},
+		{
+			name: "prose_whitespace_difference",
+			sumA: `Keep " /api " as the route prefix`,
+			sumB: `Keep "/api" as the route prefix`,
+		},
+		{
+			name: "prose_return_case_difference",
+			sumA: `Return "OK"`,
+			sumB: `Return "ok"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {
+						Verdict: types.VerdictFail,
+						Findings: []types.Finding{{
+							ID:       "F-001",
+							Stage:    2,
+							Severity: types.SeverityHigh,
+							Status:   types.StatusOpen,
+							Location: "internal/router.go:25",
+							Summary:  tc.sumA,
+						}},
+					},
+					"codex": {
+						Verdict: types.VerdictFail,
+						Findings: []types.Finding{{
+							ID:       "C-001",
+							Stage:    2,
+							Severity: types.SeverityHigh,
+							Status:   types.StatusOpen,
+							Location: "internal/router.go:25",
+							Summary:  tc.sumB,
+						}},
+					},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			for _, rel := range syn.AdvisoryLinks {
+				if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+					t.Fatalf("%s: differing unkeyed prose quoted values must never produce duplicate/refinement link or shared cluster: %+v", tc.name, rel)
+				}
+			}
+			if len(syn.AdvisoryLinks) > 0 {
+				for _, rel := range syn.AdvisoryLinks {
+					if rel.RelationKind != types.RelationConflict {
+						t.Fatalf("%s: expected either unlinked or RelationConflict, got %+v", tc.name, rel)
+					}
+				}
+			}
+		})
+	}
+
+	// 2. Identical exact unkeyed prose quoted literals still corroborate cleanly as duplicate.
+	synDup := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Keep "/API" as the route prefix`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Keep "/API" as the route prefix`,
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synDup.AdvisoryLinks) != 1 || synDup.AdvisoryLinks[0].RelationKind != types.RelationDuplicate {
+		t.Fatalf("identical unkeyed prose quoted literals must corroborate as RelationDuplicate, got %+v", synDup.AdvisoryLinks)
+	}
+
+	// 3. 3-model separation: two identical prose "/API" cluster as duplicate; differing "/api" stays out of the cluster.
+	syn3 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Keep "/API" as the route prefix`,
+				}},
+			},
+			"gemini": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "G-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Keep "/API" as the route prefix`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/router.go:25",
+					Summary:  `Keep "/api" as the route prefix`,
+				}},
+			},
+		},
+		[]string{"claude", "gemini", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	var dupCount int
+	for _, rel := range syn3.AdvisoryLinks {
+		if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+			dupCount++
+			if slices.Contains(rel.FindingIDs, "codex:C-001") {
+				t.Fatalf("differing unkeyed prose quoted literal must never enter duplicate/refinement cluster: %+v", rel)
+			}
+		}
+	}
+	if dupCount != 1 {
+		t.Fatalf("expected 1 duplicate cluster {claude,gemini}, got %+v", syn3.AdvisoryLinks)
+	}
+}

@@ -2587,3 +2587,386 @@ func TestPhase4RollbackEnforcesExpectedRevision(t *testing.T) {
 		t.Fatalf("expected app.go restored to attempt_1, got %q", string(restoredApp))
 	}
 }
+
+func TestPhase4RecoverOnStartupSkipsModifiedQuarantinedPromotedLease(t *testing.T) {
+	ctx := context.Background()
+
+	setupCrashAfterSave := func(t *testing.T) (*Service, string, string, types.ImprovementTask, string) {
+		t.Helper()
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+		svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+		)
+		_, wsHash, err := config.WorkspaceIdentity(ws)
+		if err != nil {
+			t.Fatalf("WorkspaceIdentity: %v", err)
+		}
+
+		crashBeforeCommit := errors.New("simulated process crash right after durable TaskImplemented save")
+		svc.tasks.setOnBeforeCommitPromotionFn(func(aID, tID, attID string) error {
+			return crashBeforeCommit
+		})
+		if _, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			},
+		}); !errors.Is(err, crashBeforeCommit) {
+			svc.tasks.setOnBeforeCommitPromotionFn(nil)
+			t.Fatalf("expected crashBeforeCommit error, got %v", err)
+		}
+		svc.tasks.setOnBeforeCommitPromotionFn(nil)
+		return svc, ws, wsHash, task, auditID
+	}
+
+	t.Run("preserves_quarantine_when_rollback_started_concurrently", func(t *testing.T) {
+		svc, _, wsHash, task, auditID := setupCrashAfterSave(t)
+
+		svc.setOnBeforeStartupFinalizePromotedLease(func(wsh, aID, tID, attID string) {
+			recTok, _, cerr := svc.ExecutionLeaseStore().ClaimRecoveryLease(wsh, aID, tID, attID, os.Getpid())
+			if cerr != nil {
+				t.Fatalf("hook ClaimRecoveryLease: %v", cerr)
+			}
+			if compErr := svc.ExecutionLeaseStore().CompleteRecoveryLease(wsh, aID, tID, attID, recTok, false, "concurrent rollback started"); compErr != nil {
+				t.Fatalf("hook CompleteRecoveryLease: %v", compErr)
+			}
+		})
+		svc.ExecutionLeaseStore().SetPIDAlive(func(pid int) bool { return false })
+		rep, err := svc.RecoverOnStartup()
+		svc.ExecutionLeaseStore().SetPIDAlive(nil)
+		svc.setOnBeforeStartupFinalizePromotedLease(nil)
+		if err != nil {
+			t.Fatalf("RecoverOnStartup: %v", err)
+		}
+		if len(rep.ReleasedDeadLeases) != 0 {
+			t.Fatalf("expected 0 ReleasedDeadLeases when RollbackStarted changed concurrently, got %+v", rep.ReleasedDeadLeases)
+		}
+		if len(rep.QuarantinedLeases) != 1 || !rep.QuarantinedLeases[0].RollbackStarted {
+			t.Fatalf("expected 1 QuarantinedLease with RollbackStarted=true preserved, got %+v", rep.QuarantinedLeases)
+		}
+		afterLease, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash)
+		if lerr != nil || afterLease.Status != types.WorkspaceLeaseQuarantined || !afterLease.RollbackStarted {
+			t.Fatalf("expected quarantine preserved on disk with RollbackStarted=true, got err=%v lease=%+v", lerr, afterLease)
+		}
+		_ = task
+		_ = auditID
+	})
+
+	t.Run("preserves_quarantine_when_reason_or_updated_at_changed", func(t *testing.T) {
+		svc, ws, wsHash, task, auditID := setupCrashAfterSave(t)
+		canonWS, _, _ := config.WorkspaceIdentity(ws)
+
+		svc.setOnBeforeStartupFinalizePromotedLease(func(wsh, aID, tID, attID string) {
+			// Simulate a newer quarantine landing with updated reason & timestamp before startup finalized.
+			leasePath, lerr := svc.ExecutionLeaseStore().LeasePath(wsh)
+			if lerr != nil {
+				t.Fatalf("LeasePath: %v", lerr)
+			}
+			curLease, rerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsh)
+			if rerr != nil {
+				t.Fatalf("LoadLeaseArtifactFree: %v", rerr)
+			}
+			curLease.CanonicalWorkspace = canonWS
+			curLease.QuarantinedReason = "newer concurrent quarantine reason"
+			if curLease.PromotionIntent != nil {
+				curLease.PromotionIntent.UpdatedAt = curLease.PromotionIntent.UpdatedAt.Add(time.Minute)
+			}
+			raw, merr := json.Marshal(curLease)
+			if merr != nil {
+				t.Fatalf("Marshal lease: %v", merr)
+			}
+			if werr := os.WriteFile(leasePath, raw, 0o600); werr != nil {
+				t.Fatalf("WriteFile lease: %v", werr)
+			}
+		})
+		svc.ExecutionLeaseStore().SetPIDAlive(func(pid int) bool { return false })
+		rep, err := svc.RecoverOnStartup()
+		svc.ExecutionLeaseStore().SetPIDAlive(nil)
+		svc.setOnBeforeStartupFinalizePromotedLease(nil)
+		if err != nil {
+			t.Fatalf("RecoverOnStartup: %v", err)
+		}
+		if len(rep.ReleasedDeadLeases) != 0 {
+			t.Fatalf("expected 0 ReleasedDeadLeases when lease mutated concurrently, got %+v", rep.ReleasedDeadLeases)
+		}
+		if len(rep.QuarantinedLeases) != 1 || rep.QuarantinedLeases[0].QuarantinedReason != "newer concurrent quarantine reason" {
+			t.Fatalf("expected updated quarantine preserved in report, got %+v", rep.QuarantinedLeases)
+		}
+		afterLease, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash)
+		if lerr != nil || afterLease.Status != types.WorkspaceLeaseQuarantined || afterLease.QuarantinedReason != "newer concurrent quarantine reason" {
+			t.Fatalf("expected updated quarantine preserved on disk, got err=%v lease=%+v", lerr, afterLease)
+		}
+		_ = task
+		_ = auditID
+	})
+}
+
+func TestPhase4RollbackStaleExpectedRevisionDoesNotRestoreFiles(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("no_preexisting_quarantine_preserves_files_and_leaves_no_quarantine", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+
+		svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+		)
+		execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Tasks(execute): %v", err)
+		}
+
+		// Simulate concurrent revision bump right after rollback pre-load check and before ClaimRecoveryLease/UpdateTx.
+		svc.tasks.setOnAfterRollbackPrecheckFn(func(aID, tID, attID string) error {
+			_, uerr := svc.collabStore.UpdateTx(aID, func(st *persistence.CollabState) error {
+				idx := findTaskIdxByID(st.Tasks, tID)
+				if idx >= 0 {
+					st.Tasks[idx].Revision++
+				}
+				return nil
+			})
+			return uerr
+		})
+		_, rbErr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "rollback",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        execResp.ActiveExecution.AttemptID,
+			ExpectedRevision: execResp.Task.Revision,
+		})
+		svc.tasks.setOnAfterRollbackPrecheckFn(nil)
+
+		if !errors.Is(rbErr, collab.ErrTaskRevisionMismatch) {
+			t.Fatalf("expected ErrTaskRevisionMismatch when revision bumped before UpdateTx, got %v", rbErr)
+		}
+		curApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if !strings.Contains(string(curApp), "fixed_v2") {
+			t.Fatalf("stale rollback modified app.go despite revision bump! got %q", string(curApp))
+		}
+		_, wsHash, _ := config.WorkspaceIdentity(ws)
+		if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected no spurious quarantine lease on pre-restore CAS rejection, got err=%v", lerr)
+		}
+	})
+
+	t.Run("preexisting_quarantine_preserved_and_files_untouched", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+
+		svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+		)
+		canonWS, wsHash, _ := config.WorkspaceIdentity(ws)
+		execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Tasks(execute): %v", err)
+		}
+		attID := execResp.ActiveExecution.AttemptID
+		ql, err := svc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, task.ID, attID, 300)
+		if err != nil {
+			t.Fatalf("AcquireLease: %v", err)
+		}
+		if _, err := svc.ExecutionLeaseStore().QuarantineLease(wsHash, attID, ql.OwnerToken, "preexisting quarantine reason", types.PromotionIntentInterrupted); err != nil {
+			t.Fatalf("QuarantineLease: %v", err)
+		}
+
+		svc.tasks.setOnAfterRollbackPrecheckFn(func(aID, tID, aAtt string) error {
+			_, uerr := svc.collabStore.UpdateTx(aID, func(st *persistence.CollabState) error {
+				idx := findTaskIdxByID(st.Tasks, tID)
+				if idx >= 0 {
+					st.Tasks[idx].Revision++
+				}
+				return nil
+			})
+			return uerr
+		})
+		_, rbErr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "rollback",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        attID,
+			ExpectedRevision: execResp.Task.Revision,
+		})
+		svc.tasks.setOnAfterRollbackPrecheckFn(nil)
+
+		if !errors.Is(rbErr, collab.ErrTaskRevisionMismatch) {
+			t.Fatalf("expected ErrTaskRevisionMismatch, got %v", rbErr)
+		}
+		curApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if !strings.Contains(string(curApp), "fixed_v2") {
+			t.Fatalf("stale rollback modified app.go! got %q", string(curApp))
+		}
+		afterLease, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash)
+		if lerr != nil || afterLease.Status != types.WorkspaceLeaseQuarantined || afterLease.QuarantinedReason != "preexisting quarantine reason" {
+			t.Fatalf("expected preexisting quarantine preserved untouched, got err=%v lease=%+v", lerr, afterLease)
+		}
+	})
+}
+
+func TestPhase4RollbackVerifiedTaskInvalidatesStatusAndBlocksDependent(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+	cfg.Autonomy.AllowWrites = true
+
+	svc, _, _, ws, auditID, taskA, setReReview := setupPhase4AuditAndTask(
+		t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+	)
+	if err := os.WriteFile(filepath.Join(ws, "b.go"), []byte("package app\nfunc B() string { return \"b_v1\" }\n"), 0o600); err != nil {
+		t.Fatalf("write b.go: %v", err)
+	}
+
+	// Create Task B depending on Task A, temporarily defer it so verifying Task A reaches CollabVerified.
+	taskBCreated, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          auditID,
+		Title:            "Follow-up task depending on Task A",
+		DependsOnTaskIDs: []string{taskA.ID},
+		AffectedFiles:    []string{"b.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("create Task B: %v", err)
+	}
+	taskBDef, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          auditID,
+		TaskID:           taskBCreated.Task.ID,
+		ExpectedRevision: taskBCreated.Task.Revision,
+		Status:           types.TaskDeferred,
+	})
+	if err != nil {
+		t.Fatalf("defer Task B: %v", err)
+	}
+
+	// Execute Task A and verify it all the way to TaskVerified + CollabVerified.
+	execA, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           taskA.ID,
+		ExpectedRevision: taskA.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("execute Task A: %v", err)
+	}
+	setReReview(true)
+	rrA, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + taskA.ID,
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactPaths: []string{"app.go"},
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil || rrA.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rrA): resp=%+v err=%v", rrA, err)
+	}
+	verA, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          auditID,
+		TaskID:           taskA.ID,
+		ExpectedRevision: execA.Task.Revision,
+		ReReviewAuditID:  rrA.AuditID,
+	})
+	if err != nil || verA.Task.Status != types.TaskVerified || verA.CollaborationState != types.CollabVerified {
+		t.Fatalf("expected Task A TaskVerified + CollabVerified, got resp=%+v err=%v", verA, err)
+	}
+
+	// Re-open Task B (still depending on Task A) while CollaborationState is CollabVerified.
+	taskBOpen, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          auditID,
+		TaskID:           taskBCreated.Task.ID,
+		ExpectedRevision: taskBDef.Task.Revision,
+		Status:           types.TaskOpen,
+	})
+	if err != nil {
+		t.Fatalf("re-open Task B: %v", err)
+	}
+
+	// Roll back Task A cleanly!
+	rbA, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "rollback",
+		AuditID:          auditID,
+		TaskID:           taskA.ID,
+		AttemptID:        execA.ActiveExecution.AttemptID,
+		ExpectedRevision: verA.Task.Revision,
+	})
+	if err != nil {
+		t.Fatalf("rollback Task A: %v", err)
+	}
+	if rbA.Task == nil || rbA.Task.Status == types.TaskVerified {
+		t.Fatalf("expected Task A invalidated out of TaskVerified after rollback, got %+v", rbA.Task)
+	}
+	if rbA.CollaborationState == types.CollabVerified {
+		t.Fatalf("expected CollaborationState invalidated out of CollabVerified after rollback, got %s", rbA.CollaborationState)
+	}
+	restoredApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+	if !strings.Contains(string(restoredApp), "bug_v1") {
+		t.Fatalf("expected app.go restored to bug_v1 on rollback, got %q", string(restoredApp))
+	}
+
+	// Dependent Task B MUST be blocked on execute & verify because Task A is no longer VERIFIED!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           taskBOpen.Task.ID,
+		ExpectedRevision: taskBOpen.Task.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "b.go", Action: "modify", Content: "package app\nfunc B() string { return \"b_v2\" }\n"},
+		},
+	}); err == nil || !strings.Contains(err.Error(), "not yet VERIFIED") {
+		t.Fatalf("expected Task B execute blocked when dependency Task A rolled back, got %v", err)
+	}
+
+	// Even if Task B is manually updated to IMPLEMENTED, verify MUST still block while Task A is not VERIFIED!
+	if err := os.WriteFile(filepath.Join(ws, "b.go"), []byte("package app\nfunc B() string { return \"b_v2\" }\n"), 0o600); err != nil {
+		t.Fatalf("write b.go v2: %v", err)
+	}
+	taskBImpl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          auditID,
+		TaskID:           taskBOpen.Task.ID,
+		ExpectedRevision: taskBOpen.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("update Task B IMPLEMENTED: %v", err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          auditID,
+		TaskID:           taskBOpen.Task.ID,
+		ExpectedRevision: taskBImpl.Task.Revision,
+		ReReviewAuditID:  rrA.AuditID,
+	}); err == nil || !strings.Contains(err.Error(), "not yet VERIFIED") {
+		t.Fatalf("expected Task B verify blocked when dependency Task A rolled back, got %v", err)
+	}
+}

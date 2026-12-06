@@ -1879,8 +1879,8 @@ func concreteValuesMatch(va, vb concreteValue) bool {
 	if va.kind != vb.kind {
 		return false
 	}
-	// Preserve exact case and significant whitespace for quoted literals tied to an explicit setting.
-	if va.kind == valQuoted && (va.key != "" || vb.key != "") {
+	// Preserve exact case and significant whitespace for all quoted literals (keyed and unkeyed prose).
+	if va.kind == valQuoted {
 		return va.exactVal == vb.exactVal
 	}
 	return va.normVal == vb.normVal
