@@ -3052,3 +3052,66 @@ func MergeModelImpact(
 	impactRedactReport(&merged)
 	return merged, nil
 }
+
+// BuildCompactWorkflowImpactContext formats a concise, deny-filtered, token-budgeted
+// summary of blast-radius impact dimensions, requirement conflicts, and simplifications
+// for advisory injection into verify_start workflows.
+func BuildCompactWorkflowImpactContext(sb *sandbox.Sandbox, rep types.SystemImpactReport, maxChars int) string {
+	if maxChars <= 0 {
+		maxChars = 1400
+	}
+	dims := []types.ImpactDimensionDetail{
+		rep.RelatedModules,
+		rep.PublicInterfaces,
+		rep.AffectedTests,
+		rep.BackwardCompatibility,
+		rep.UserExperience,
+		rep.Performance,
+	}
+	var b strings.Builder
+	b.WriteString("### System Impact Blast-Radius Hints (Advisory)\n")
+	written := 0
+	for _, d := range dims {
+		if d.Dimension == "" || strings.TrimSpace(d.Summary) == "" || (d.Severity == "low" && len(d.AffectedItems) == 0) {
+			continue
+		}
+		if sb != nil {
+			hasDenied := false
+			for _, ref := range d.EvidenceRefs {
+				if p := ParseCitationPath(ref); p != "" && sb.IsSensitivePath(p) {
+					hasDenied = true
+					break
+				}
+			}
+			if hasDenied {
+				continue
+			}
+		}
+		line := fmt.Sprintf("- [%s | %s | %s] %s\n", d.Dimension, d.Severity, d.EpistemicTier, sanitizeText(d.Summary, 160))
+		if b.Len()+len(line) > maxChars {
+			break
+		}
+		b.WriteString(line)
+		written++
+	}
+	for _, rc := range rep.RequirementConflicts {
+		line := fmt.Sprintf("- [requirement_conflict | %s] %s\n", rc.EpistemicTier, sanitizeText(rc.Summary, 160))
+		if b.Len()+len(line) > maxChars {
+			break
+		}
+		b.WriteString(line)
+		written++
+	}
+	for _, simp := range rep.SimplificationOpportunities {
+		line := fmt.Sprintf("- [simplification | %s] %s\n", simp.EpistemicTier, sanitizeText(simp.Summary, 160))
+		if b.Len()+len(line) > maxChars {
+			break
+		}
+		b.WriteString(line)
+		written++
+	}
+	if written == 0 {
+		return ""
+	}
+	return strings.TrimSpace(b.String())
+}

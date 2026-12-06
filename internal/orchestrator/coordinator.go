@@ -240,15 +240,26 @@ func selectAuditRoles(
 }
 
 func buildAdvisoryWorkflowGuidance(wfPlan types.EffectiveWorkflowPlan, hasExplicitWorkflowInput bool) string {
-	if !hasExplicitWorkflowInput || (!wfPlan.EnableDiscovery && !wfPlan.EnableImpactAnalysis) {
+	if !hasExplicitWorkflowInput || (!wfPlan.EnableDiscovery && !wfPlan.EnableImpactAnalysis && !wfPlan.RecommendMultiModelDiscussion) {
 		return ""
 	}
 	var bullets []string
+	if wfPlan.ReasoningDepth != "" {
+		bullets = append(bullets, fmt.Sprintf("- **Adaptive Reasoning Depth (%s / %s)**: Match investigation breadth to task_type=%s without expanding unrelated scope.",
+			wfPlan.ReasoningDepth, wfPlan.Depth, wfPlan.TaskType))
+	}
 	if wfPlan.EnableDiscovery {
-		bullets = append(bullets, "- **Proactive Discovery (Advisory)**: Surface concrete missing capabilities, edge cases, or workflow opportunities as non-blocking LOW/MEDIUM observations or summary notes.")
+		mode := wfPlan.DiscoveryMode
+		if mode == "" {
+			mode = intel.DiscoveryModeLightweight
+		}
+		bullets = append(bullets, fmt.Sprintf("- **Proactive Discovery (%s, Advisory)**: Separate required omissions and confirmed defects from strongly supported, inferred, and speculative opportunities; surface non-blocking opportunities without auto-implementing.", mode))
 	}
 	if wfPlan.EnableImpactAnalysis {
-		bullets = append(bullets, "- **System Impact Analysis (Advisory)**: Evaluate cross-module consumers, public interface contracts, test coverage gaps, and backward-compatibility risks touched by this change.")
+		bullets = append(bullets, "- **System Impact Analysis (Advisory)**: Evaluate cross-module consumers, public interface contracts, test coverage gaps, requirement conflicts, and backward-compatibility risks touched by this change.")
+	}
+	if wfPlan.RecommendMultiModelDiscussion {
+		bullets = append(bullets, "- **Multi-Model Architecture Discussion Recommended**: Use `verify_discuss` to compare competing proposals and surface trade-offs before committing to irreversible design decisions.")
 	}
 	return "### Advisory Workflow Guidance\n" +
 		"Existing `audit_type` Gate v2.0 verification rules remain 100% authoritative; optional discovery or impact notes must never block `PASS` on their own.\n" +
@@ -762,6 +773,8 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 	}
 
 	var graphContext string
+	var workflowDiscoveryContext string
+	var workflowImpactContext string
 	if useGraph && strictPol != nil {
 		g, gWarns, gErr := rc.effectiveIntelCoordinator().loadOrSyncStaticGraphForAudit(prepCtx, strictPol, sb)
 		if gErr != nil {
@@ -770,6 +783,46 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		graphContext = intel.BuildCompactGraphContext(sb, g, req.FocusPaths, defaultGraphContextMaxChars)
 		if len(gWarns) > 0 {
 			sess.Warnings = appendUniqueWarnings(sess.Warnings, gWarns...)
+		}
+		// Run adaptive lightweight static discovery & impact analysis directly inside
+		// the audit workflow when enabled by EffectiveWorkflowPlan ($0 deterministic foundation).
+		scopePaths := append([]string(nil), req.FocusPaths...)
+		if len(scopePaths) == 0 && gitCtx != nil && len(gitCtx.ChangedFiles) > 0 {
+			for _, cf := range gitCtx.ChangedFiles {
+				if !sb.IsSensitivePath(cf) {
+					scopePaths = append(scopePaths, cf)
+				}
+			}
+		}
+		if wfPlan.EnableDiscovery && g != nil {
+			persps := make([]types.DiscoveryPerspective, 0, len(wfPlan.DiscoveryPerspectives))
+			for _, p := range wfPlan.DiscoveryPerspectives {
+				if dp := types.DiscoveryPerspective(p); dp.IsValid() {
+					persps = append(persps, dp)
+				}
+			}
+			maxItems := wfPlan.DiscoveryMaxItems
+			if maxItems <= 0 {
+				maxItems = 8
+			}
+			includeEvo := wfPlan.DiscoveryMode == intel.DiscoveryModeDeep || wfPlan.DiscoveryMode == intel.DiscoveryModeComprehensive
+			if dRes, derr := intel.RunDiscovery(sb, g, intel.DiscoverOptions{
+				Perspectives:          persps,
+				FocusPaths:            scopePaths,
+				IncludeEvolutionRisks: includeEvo,
+				MaxOpportunities:      maxItems,
+			}); derr == nil {
+				workflowDiscoveryContext = intel.BuildCompactWorkflowDiscoveryContext(sb, dRes, 1600)
+			}
+		}
+		if wfPlan.EnableImpactAnalysis && g != nil && (len(scopePaths) > 0 || strings.TrimSpace(req.Objective) != "") {
+			if impRep, ierr := intel.AnalyzeImpact(sb, g, intel.ImpactOptions{
+				TargetPaths:    scopePaths,
+				ProposedChange: req.Objective,
+				MaxDepth:       2,
+			}); ierr == nil {
+				workflowImpactContext = intel.BuildCompactWorkflowImpactContext(sb, impRep, 1200)
+			}
 		}
 	}
 
@@ -787,6 +840,12 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 	userPrompt := rc.prompts.InitialUserPromptWithContext(persistedSpecToPromptInput(persistedSpec), gitCtx)
 	if graphContext != "" {
 		userPrompt += "\n\n" + graphContext
+	}
+	if workflowDiscoveryContext != "" {
+		userPrompt += "\n\n" + workflowDiscoveryContext
+	}
+	if workflowImpactContext != "" {
+		userPrompt += "\n\n" + workflowImpactContext
 	}
 	if guidance := buildAdvisoryWorkflowGuidance(wfPlan, hasExplicitWorkflowInput); guidance != "" {
 		userPrompt += "\n\n" + guidance

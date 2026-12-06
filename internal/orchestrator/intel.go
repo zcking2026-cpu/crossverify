@@ -45,6 +45,9 @@ type intelCoordinator struct {
 
 	hookMu                        sync.RWMutex
 	onAfterInitialBackfillCollect func()
+
+	cacheMu        sync.Mutex
+	reasoningCache map[string]cachedReasoningEntry
 }
 
 func (ic *intelCoordinator) setOnAfterInitialBackfillCollect(fn func()) {
@@ -118,6 +121,17 @@ func (ic *intelCoordinator) Project(
 	req transport.ProjectRequest,
 	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
+	return ic.ProjectWithHost(ctx, req, "", onProgress)
+}
+
+// ProjectWithHost executes one of the 6 read-only engineering intelligence actions while
+// preserving caller host-client identity for cross-family model reasoning selection.
+func (ic *intelCoordinator) ProjectWithHost(
+	ctx context.Context,
+	req transport.ProjectRequest,
+	hostClientName string,
+	onProgress engine.ProgressCallback,
+) (*transport.ProjectResponse, error) {
 	// 1. Validate & normalize request BEFORE touching disk or network.
 	normReq, err := transport.NormalizeAndValidateProjectRequest(req)
 	if err != nil {
@@ -163,11 +177,11 @@ func (ic *intelCoordinator) Project(
 	case transport.ProjectActionQuery:
 		resp, rerr = ic.projectQuery(sb, pol, normReq)
 	case transport.ProjectActionUnderstand:
-		resp, rerr = ic.projectUnderstand(ctx, sb, pol, normReq, onProgress)
+		resp, rerr = ic.projectUnderstand(ctx, sb, pol, normReq, hostClientName, onProgress)
 	case transport.ProjectActionDiscover:
-		resp, rerr = ic.projectDiscover(ctx, sb, pol, normReq, onProgress)
+		resp, rerr = ic.projectDiscover(ctx, sb, pol, normReq, hostClientName, onProgress)
 	case transport.ProjectActionImpact:
-		resp, rerr = ic.projectImpact(ctx, sb, pol, normReq, onProgress)
+		resp, rerr = ic.projectImpact(ctx, sb, pol, normReq, hostClientName, onProgress)
 	default:
 		return nil, fmt.Errorf("unsupported project action %q", normReq.Action)
 	}
@@ -188,7 +202,8 @@ func (ic *intelCoordinator) syncAndCommit(
 	forceFull bool,
 	maxFiles int,
 ) (*persistence.KnowledgeGraphRecord, error) {
-	backfill := ic.collectBackfillDecisionsArtifactFree(pol.CanonicalWorkspace)
+	backfill := ic.collectBackfillCollabArtifactFree(pol.CanonicalWorkspace)
+	gitSnap := collectGitCodeChangeSnapshot(ctx, sb)
 	ic.runOnAfterInitialBackfillCollect()
 
 	var (
@@ -216,7 +231,10 @@ func (ic *intelCoordinator) syncAndCommit(
 	if err != nil {
 		return nil, err
 	}
-	applyBackfillDecisionsToGraph(sb, synced, backfill)
+	applyBackfillCollabToGraph(sb, synced, backfill)
+	applyGitCodeChangeSnapshotToGraph(sb, synced, gitSnap)
+	intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, sb)
+	intel.PurgeDeniedPaths(synced, sb)
 
 	committed, err := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
 	if err != nil {
@@ -449,9 +467,10 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 		}
 	}
 
-	backfill := ic.collectBackfillDecisionsArtifactFree(pol.CanonicalWorkspace)
+	backfill := ic.collectBackfillCollabArtifactFree(pol.CanonicalWorkspace)
+	gitSnap := collectGitCodeChangeSnapshot(ctx, graphSB)
 	ic.runOnAfterInitialBackfillCollect()
-	if len(backfill) > 0 && rec != nil {
+	if (len(backfill.decisions) > 0 || len(backfill.findings) > 0 || len(backfill.tasks) > 0) && rec != nil {
 		// Re-load generation after scanning sessions/collabs so CAS window excludes cross-session disk reads.
 		if refreshed, rerr := ic.knowledge.Load(pol.WorkspaceHash); rerr == nil && refreshed != nil {
 			expectedGen = refreshed.Generation
@@ -473,7 +492,10 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 	if err != nil {
 		return nil, nil, fmt.Errorf("sync knowledge graph for audit context: %w", err)
 	}
-	applyBackfillDecisionsToGraph(graphSB, synced, backfill)
+	applyBackfillCollabToGraph(graphSB, synced, backfill)
+	applyGitCodeChangeSnapshotToGraph(graphSB, synced, gitSnap)
+	intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, graphSB)
+	intel.PurgeDeniedPaths(synced, graphSB)
 	committed, cerr := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
 	if cerr != nil {
 		if errors.Is(cerr, session.ErrKnowledgeGenerationMismatch) {
@@ -494,6 +516,7 @@ func (ic *intelCoordinator) projectUnderstand(
 	sb *sandbox.Sandbox,
 	pol *config.ResolvedWorkspacePolicy,
 	req transport.ProjectRequest,
+	hostClientName string,
 	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
 	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
@@ -519,43 +542,13 @@ func (ic *intelCoordinator) projectUnderstand(
 	}
 
 	if req.UseModel {
-		sysPrompt, userPrompt := intel.BuildUnderstandingModelPrompt(understanding, graph)
-		var (
-			valMu    sync.Mutex
-			accepted = map[modelTurnKey]types.ProjectUnderstanding{}
-		)
-		out, snap, liveSB, merr := ic.runToolFreeModelEnrichment(ctx, pol, sb, graph, req, sysPrompt, userPrompt, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
-			merged, perr := intel.MergeModelUnderstanding(understanding, in.RawAssistantText, sendSB, graph)
-			if perr != nil {
-				if in.Turn < in.MaxTurns {
-					return engine.TurnValidationResult{
-						Accepted:    false,
-						RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid ProjectUnderstanding enrichment JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
-					}
-				}
-				return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model understanding output: %w", perr)}
-			}
-			valMu.Lock()
-			accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = merged
-			valMu.Unlock()
-			return engine.TurnValidationResult{Accepted: true}
-		})
+		merged, summary, snap, modelWarns, merr := ic.runUnderstandingModelReasoning(ctx, pol, sb, graph, req, hostClientName, understanding, onProgress)
 		if merr != nil {
 			return nil, merr
 		}
-		valMu.Lock()
-		merged, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
-		valMu.Unlock()
-		if !ok {
-			var perr error
-			merged, perr = intel.MergeModelUnderstanding(understanding, out.RawAssistantText, liveSB, graph)
-			if perr != nil {
-				return nil, fmt.Errorf("merge final model understanding output: %w", perr)
-			}
-		}
 		resp.Understanding = &merged
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, merged.Warnings...)
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, out.Warnings...)
+		resp.ModelReasoning = summary
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
 		attachKnowledgeCostLedger(resp, snap)
 	}
 
@@ -567,6 +560,7 @@ func (ic *intelCoordinator) projectDiscover(
 	sb *sandbox.Sandbox,
 	pol *config.ResolvedWorkspacePolicy,
 	req transport.ProjectRequest,
+	hostClientName string,
 	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
 	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
@@ -604,44 +598,14 @@ func (ic *intelCoordinator) projectDiscover(
 	}
 
 	if req.UseModel {
-		sysPrompt, userPrompt := intel.BuildDiscoveryModelPrompt(graph, dRes, dOpts)
-		var (
-			valMu    sync.Mutex
-			accepted = map[modelTurnKey]intel.DiscoverResult{}
-		)
-		out, snap, liveSB, merr := ic.runToolFreeModelEnrichment(ctx, pol, sb, graph, req, sysPrompt, userPrompt, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
-			merged, perr := intel.MergeModelDiscovery(dRes, in.RawAssistantText, sendSB, graph, dOpts)
-			if perr != nil {
-				if in.Turn < in.MaxTurns {
-					return engine.TurnValidationResult{
-						Accepted:    false,
-						RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid discovery JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
-					}
-				}
-				return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model discovery output: %w", perr)}
-			}
-			valMu.Lock()
-			accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = merged
-			valMu.Unlock()
-			return engine.TurnValidationResult{Accepted: true}
-		})
+		merged, summary, snap, modelWarns, merr := ic.runDiscoveryModelReasoning(ctx, pol, sb, graph, req, hostClientName, dRes, dOpts, onProgress)
 		if merr != nil {
 			return nil, merr
 		}
-		valMu.Lock()
-		merged, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
-		valMu.Unlock()
-		if !ok {
-			var perr error
-			merged, perr = intel.MergeModelDiscovery(dRes, out.RawAssistantText, liveSB, graph, dOpts)
-			if perr != nil {
-				return nil, fmt.Errorf("merge final model discovery output: %w", perr)
-			}
-		}
 		resp.Opportunities = merged.Opportunities
 		resp.EvolutionRisks = merged.EvolutionRisks
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, merged.Warnings...)
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, out.Warnings...)
+		resp.ModelReasoning = summary
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
 		attachKnowledgeCostLedger(resp, snap)
 	}
 
@@ -653,6 +617,7 @@ func (ic *intelCoordinator) projectImpact(
 	sb *sandbox.Sandbox,
 	pol *config.ResolvedWorkspacePolicy,
 	req transport.ProjectRequest,
+	hostClientName string,
 	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
 	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
@@ -685,43 +650,13 @@ func (ic *intelCoordinator) projectImpact(
 	}
 
 	if req.UseModel {
-		sysPrompt, userPrompt := intel.BuildImpactModelPrompt(imp, graph)
-		var (
-			valMu    sync.Mutex
-			accepted = map[modelTurnKey]types.SystemImpactReport{}
-		)
-		out, snap, liveSB, merr := ic.runToolFreeModelEnrichment(ctx, pol, sb, graph, req, sysPrompt, userPrompt, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
-			merged, perr := intel.MergeModelImpact(imp, in.RawAssistantText, sendSB, graph)
-			if perr != nil {
-				if in.Turn < in.MaxTurns {
-					return engine.TurnValidationResult{
-						Accepted:    false,
-						RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid impact JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
-					}
-				}
-				return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model impact output: %w", perr)}
-			}
-			valMu.Lock()
-			accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = merged
-			valMu.Unlock()
-			return engine.TurnValidationResult{Accepted: true}
-		})
+		merged, summary, snap, modelWarns, merr := ic.runImpactModelReasoning(ctx, pol, sb, graph, req, hostClientName, imp, onProgress)
 		if merr != nil {
 			return nil, merr
 		}
-		valMu.Lock()
-		merged, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
-		valMu.Unlock()
-		if !ok {
-			var perr error
-			merged, perr = intel.MergeModelImpact(imp, out.RawAssistantText, liveSB, graph)
-			if perr != nil {
-				return nil, fmt.Errorf("merge final model impact output: %w", perr)
-			}
-		}
 		resp.Impact = &merged
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, merged.Warnings...)
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, out.Warnings...)
+		resp.ModelReasoning = summary
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
 		attachKnowledgeCostLedger(resp, snap)
 	}
 
@@ -731,127 +666,6 @@ func (ic *intelCoordinator) projectImpact(
 type modelTurnKey struct {
 	candidate int
 	turn      int
-}
-
-func (ic *intelCoordinator) runToolFreeModelEnrichment(
-	ctx context.Context,
-	pol *config.ResolvedWorkspacePolicy,
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	req transport.ProjectRequest,
-	sysPrompt string,
-	userPrompt string,
-	onProgress engine.ProgressCallback,
-	validate func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult,
-) (engine.RoundOutcome, types.CostLedgerSnapshot, *sandbox.Sandbox, error) {
-	if err := ctx.Err(); err != nil {
-		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, err
-	}
-
-	// F-008 & F-009: Re-resolve strict canonical policy & verify live deny digest RIGHT BEFORE send.
-	livePol, err := config.ResolveWorkspacePolicyStrict(ic.cfg, pol.CanonicalWorkspace)
-	if err != nil {
-		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, fmt.Errorf("re-verify workspace policy before model send: %w", err)
-	}
-	liveSB, err := sandbox.New(filepath.FromSlash(livePol.CanonicalWorkspace), nil, livePol.DenyGlobs)
-	if err != nil {
-		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, fmt.Errorf("re-verify workspace sandbox before model send: %w", err)
-	}
-	liveDigest := liveSB.DenyPolicyDigest()
-	if liveDigest != sb.DenyPolicyDigest() || (graph != nil && graph.DenyPolicyDigest != liveDigest) {
-		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, errors.New("workspace deny policy changed before outbound model send; re-sync required")
-	}
-
-	primary, fallbacks, err := ic.resolveModelCandidates(req.Models)
-	if err != nil {
-		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, err
-	}
-	eng, err := resolveReviewerEngine(ic.cfg, ic.engines, primary)
-	if err != nil {
-		return engine.RoundOutcome{}, types.CostLedgerSnapshot{}, nil, err
-	}
-
-	attemptID, err := session.NewAttemptID()
-	if err != nil {
-		attemptID = fmt.Sprintf("prj_att_%d", time.Now().UTC().UnixNano())
-	}
-
-	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
-	egressCopy := livePol.EgressPolicy
-	auditLabel := "project:" + livePol.WorkspaceHash
-	if len(livePol.WorkspaceHash) > 12 {
-		auditLabel = "project:" + livePol.WorkspaceHash[:12]
-	}
-
-	out, err := eng.RunRound(ctx, engine.RoundRequest{
-		AuditID:          auditLabel,
-		AttemptID:        attemptID,
-		Round:            1,
-		ReviewerAlias:    "project-" + req.Action,
-		Target:           primary,
-		FallbackTargets:  fallbacks,
-		AllowFailover:    len(req.Models) == 0 || len(fallbacks) > 0,
-		Sandbox:          nil,
-		SystemPrompt:     sysPrompt,
-		UserPrompt:       userPrompt,
-		ColdStart:        true,
-		DisableTools:     true,
-		BeforeSend: func(_ context.Context) error {
-			return verifyLiveWorkspacePolicyBeforeSend(ic.cfg, livePol.CanonicalWorkspace, liveDigest, &egressCopy, "")
-		},
-		MaxTurns:         2,
-		SoftContextBytes: ic.cfg.Defaults.SoftContextBytes,
-		HardContextBytes: ic.cfg.Defaults.HardContextBytes,
-		EgressPolicy:     &egressCopy,
-		CostLedger:       costLedger,
-		Validator: func(in engine.TurnValidationInput) engine.TurnValidationResult {
-			return validate(in, liveSB)
-		},
-	}, onProgress)
-	snap := costLedger.Snapshot()
-	if err != nil {
-		return out, snap, liveSB, err
-	}
-	return out, snap, liveSB, nil
-}
-
-func (ic *intelCoordinator) resolveModelCandidates(reqModels []string) (types.ModelConfig, []types.ModelConfig, error) {
-	if ic.cfg == nil || len(ic.cfg.Models) == 0 {
-		return types.ModelConfig{}, nil, errors.New("no models configured in config.yaml for use_model=true")
-	}
-	if len(reqModels) > 0 {
-		selected, err := config.SelectReviewers(ic.cfg, config.SelectionRequest{
-			Models:          reqModels,
-			ReviewerCount:   len(reqModels),
-			AllowSameFamily: true,
-		})
-		if err != nil {
-			return types.ModelConfig{}, nil, err
-		}
-		if len(selected) == 0 {
-			return types.ModelConfig{}, nil, errors.New("no matching model configured for use_model=true")
-		}
-		return selected[0], selected[1:], nil
-	}
-
-	hostFamily := config.DetectHostFamily("", os.Getenv("CROSSVERIFY_HOST_FAMILY"), "")
-	if hostFamily != "" {
-		selected, err := config.SelectReviewers(ic.cfg, config.SelectionRequest{
-			HostFamily:    hostFamily,
-			ReviewerCount: 1,
-		})
-		if err == nil && len(selected) > 0 {
-			fbs := config.FallbackCandidates(ic.cfg, selected[0], hostFamily, nil, ic.cfg.Defaults.AllowSameFamily, nil)
-			return selected[0], fbs, nil
-		}
-	}
-
-	primary := ic.cfg.Models[0]
-	var fallbacks []types.ModelConfig
-	if len(ic.cfg.Models) > 1 {
-		fallbacks = append(fallbacks, ic.cfg.Models[1:]...)
-	}
-	return primary, fallbacks, nil
 }
 
 func attachKnowledgeCostLedger(resp *transport.ProjectResponse, cl types.CostLedgerSnapshot) {
@@ -895,23 +709,40 @@ type backfillDecisionEntry struct {
 	candidatePaths []string
 }
 
-// collectBackfillDecisionsArtifactFree scans existing same-workspace sessions and collab sidecars
-// strictly artifact-free (ZERO .lock files created), returning verified DecisionRecords with their
-// candidate paths ready for UpsertDecisionInGraph without holding any CAS window open.
-func (ic *intelCoordinator) collectBackfillDecisionsArtifactFree(canonicalWorkspace string) []backfillDecisionEntry {
+type backfillFindingEntry struct {
+	auditID        string
+	enrichment     types.FindingEnrichment
+	candidatePaths []string
+}
+
+type backfillTaskEntry struct {
+	auditID        string
+	task           types.ImprovementTask
+	candidatePaths []string
+}
+
+type backfillCollabBundle struct {
+	decisions []backfillDecisionEntry
+	findings  []backfillFindingEntry
+	tasks     []backfillTaskEntry
+}
+
+// collectBackfillCollabArtifactFree scans existing same-workspace sessions and collab sidecars
+// strictly artifact-free (ZERO .lock files created), returning verified DecisionRecords,
+// FindingEnrichments, and ImprovementTasks with candidate paths ready for Knowledge Graph indexing.
+func (ic *intelCoordinator) collectBackfillCollabArtifactFree(canonicalWorkspace string) backfillCollabBundle {
+	var bundle backfillCollabBundle
 	if ic == nil || ic.store == nil || ic.collab == nil || strings.TrimSpace(canonicalWorkspace) == "" {
-		return nil
+		return bundle
 	}
 	auditIDs, err := ic.store.ListAuditIDsArtifactFree()
 	if err != nil || len(auditIDs) == 0 {
-		return nil
+		return bundle
 	}
 	sort.Strings(auditIDs)
-	var entries []backfillDecisionEntry
 	for _, aid := range auditIDs {
-		// Load tiny collab sidecar first so sessions with zero decisions avoid decoding Session JSON.
 		cs, cerr := ic.collab.LoadArtifactFree(aid)
-		if cerr != nil || cs == nil || len(cs.Decisions) == 0 {
+		if cerr != nil || cs == nil || (len(cs.Decisions) == 0 && len(cs.Enrichments) == 0 && len(cs.Tasks) == 0) {
 			continue
 		}
 		sess, serr := ic.store.LoadArtifactFree(aid)
@@ -922,6 +753,68 @@ func (ic *intelCoordinator) collectBackfillDecisionsArtifactFree(canonicalWorksp
 		if !sameCanonicalWorkspace(sessWS, canonicalWorkspace) {
 			continue
 		}
+
+		evByID := make(map[string]types.EvidenceReference, len(cs.Evidence))
+		evPathsByFinding := make(map[string][]string)
+		for _, ev := range cs.Evidence {
+			evByID[ev.ID] = ev
+			if strings.TrimSpace(ev.Path) != "" {
+				for _, fid := range ev.FindingIDs {
+					fid = strings.TrimSpace(fid)
+					if fid != "" {
+						evPathsByFinding[fid] = append(evPathsByFinding[fid], ev.Path)
+					}
+				}
+			}
+		}
+		sessLocByFinding := collectSessionFindingLocations(sess)
+
+		enrKeys := make([]string, 0, len(cs.Enrichments))
+		for k := range cs.Enrichments {
+			enrKeys = append(enrKeys, k)
+		}
+		sort.Strings(enrKeys)
+		enrPathsByAnyID := make(map[string][]string, len(cs.Enrichments)*2)
+		for _, key := range enrKeys {
+			enr := cs.Enrichments[key]
+			fid := strings.TrimSpace(enr.FindingID)
+			if fid == "" {
+				continue
+			}
+			var paths []string
+			paths = append(paths, enr.AffectedFiles...)
+			if loc := strings.TrimSpace(enr.Lineage.ClaimLocation); loc != "" {
+				paths = append(paths, loc)
+			}
+			for _, ref := range enr.EvidenceRefs {
+				if ev, ok := evByID[strings.TrimSpace(ref)]; ok && strings.TrimSpace(ev.Path) != "" {
+					paths = append(paths, ev.Path)
+				}
+			}
+			paths = append(paths, evPathsByFinding[fid]...)
+			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" && rawID != fid {
+				paths = append(paths, evPathsByFinding[rawID]...)
+			}
+			if len(paths) == 0 {
+				if loc := sessLocByFinding[fid]; loc != "" {
+					paths = append(paths, loc)
+				} else if loc := sessLocByFinding[strings.TrimSpace(enr.Lineage.RawID)]; loc != "" {
+					paths = append(paths, loc)
+				}
+			}
+			enrPathsByAnyID[fid] = paths
+			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" {
+				enrPathsByAnyID[rawID] = append(enrPathsByAnyID[rawID], paths...)
+			}
+			if len(paths) > 0 {
+				bundle.findings = append(bundle.findings, backfillFindingEntry{
+					auditID:        aid,
+					enrichment:     enr,
+					candidatePaths: paths,
+				})
+			}
+		}
+
 		for _, dec := range cs.Decisions {
 			if collab.VerifyDecisionDigest(dec) != nil {
 				continue
@@ -930,26 +823,134 @@ func (ic *intelCoordinator) collectBackfillDecisionsArtifactFree(canonicalWorksp
 			if len(candidatePaths) == 0 {
 				continue
 			}
-			entries = append(entries, backfillDecisionEntry{
+			bundle.decisions = append(bundle.decisions, backfillDecisionEntry{
 				record:         dec,
 				candidatePaths: candidatePaths,
 			})
 		}
+
+		for _, task := range cs.Tasks {
+			tid := strings.TrimSpace(task.ID)
+			if tid == "" || task.Revision < 1 {
+				continue
+			}
+			var taskPaths []string
+			taskPaths = append(taskPaths, task.AffectedFiles...)
+			for _, fid := range task.FindingIDs {
+				fid = strings.TrimSpace(fid)
+				if fid == "" {
+					continue
+				}
+				if ps := enrPathsByAnyID[fid]; len(ps) > 0 {
+					taskPaths = append(taskPaths, ps...)
+				} else if loc := sessLocByFinding[fid]; loc != "" {
+					taskPaths = append(taskPaths, loc)
+				}
+			}
+			if len(taskPaths) > 0 {
+				bundle.tasks = append(bundle.tasks, backfillTaskEntry{
+					auditID:        aid,
+					task:           types.CloneImprovementTask(task),
+					candidatePaths: taskPaths,
+				})
+			}
+		}
 	}
-	return entries
+	return bundle
 }
 
-func applyBackfillDecisionsToGraph(
+// collectBackfillDecisionsArtifactFree scans existing same-workspace sessions and collab sidecars
+// strictly artifact-free (ZERO .lock files created), returning verified DecisionRecords with their
+// candidate paths ready for UpsertDecisionInGraph without holding any CAS window open.
+func (ic *intelCoordinator) collectBackfillDecisionsArtifactFree(canonicalWorkspace string) []backfillDecisionEntry {
+	return ic.collectBackfillCollabArtifactFree(canonicalWorkspace).decisions
+}
+
+func applyBackfillCollabToGraph(
 	sb *sandbox.Sandbox,
 	graph *types.ProjectKnowledgeGraph,
-	entries []backfillDecisionEntry,
+	bundle backfillCollabBundle,
 ) {
-	if sb == nil || graph == nil || len(entries) == 0 {
+	if sb == nil || graph == nil {
 		return
 	}
 	now := time.Now().UTC()
-	for _, entry := range entries {
+	for _, entry := range bundle.decisions {
+		nodeID := fmt.Sprintf("decision:%s:%s", strings.TrimSpace(entry.record.AuditID), strings.TrimSpace(entry.record.ID))
+		if existing, ok := graph.Nodes[nodeID]; ok && existing.Kind == types.NodeDecision && existing.Metadata["record_digest"] == strings.TrimSpace(entry.record.RecordDigest) {
+			continue
+		}
 		intel.UpsertDecisionInGraph(graph, sb, entry.record, entry.candidatePaths, now)
+	}
+	for _, entry := range bundle.findings {
+		nodeID := fmt.Sprintf("finding:%s:%s", strings.TrimSpace(entry.auditID), strings.TrimSpace(entry.enrichment.FindingID))
+		if existing, ok := graph.Nodes[nodeID]; ok && existing.Kind == types.NodeFinding &&
+			existing.Metadata["status"] == string(entry.enrichment.Status) &&
+			existing.Metadata["validation_state"] == string(entry.enrichment.ValidationState) {
+			continue
+		}
+		intel.UpsertFindingInGraph(graph, sb, entry.auditID, entry.enrichment, entry.candidatePaths, now)
+	}
+	for _, entry := range bundle.tasks {
+		nodeID := fmt.Sprintf("task:%s:%s", strings.TrimSpace(entry.auditID), strings.TrimSpace(entry.task.ID))
+		if existing, ok := graph.Nodes[nodeID]; ok && existing.Kind == types.NodeTask &&
+			existing.Metadata["revision"] == fmt.Sprintf("%d", entry.task.Revision) &&
+			existing.Metadata["status"] == string(entry.task.Status) {
+			continue
+		}
+		intel.UpsertTaskInGraph(graph, sb, entry.auditID, entry.task, entry.candidatePaths, now)
+	}
+}
+
+type gitCodeChangeSnapshot struct {
+	available      bool
+	headSHA        string
+	headFullSHA    string
+	branch         string
+	committedPaths []string
+	dirtyPaths     []string
+}
+
+func collectGitCodeChangeSnapshot(ctx context.Context, sb *sandbox.Sandbox) gitCodeChangeSnapshot {
+	if sb == nil {
+		return gitCodeChangeSnapshot{}
+	}
+	headSHA, headFullSHA, branch, committedPaths, dirtyPaths, ok := sb.RecentCodeChangeSnapshot(ctx)
+	if !ok {
+		return gitCodeChangeSnapshot{}
+	}
+	return gitCodeChangeSnapshot{
+		available:      true,
+		headSHA:        headSHA,
+		headFullSHA:    headFullSHA,
+		branch:         branch,
+		committedPaths: committedPaths,
+		dirtyPaths:     dirtyPaths,
+	}
+}
+
+func applyGitCodeChangeSnapshotToGraph(
+	sb *sandbox.Sandbox,
+	graph *types.ProjectKnowledgeGraph,
+	snap gitCodeChangeSnapshot,
+) {
+	if sb == nil || graph == nil || !snap.available {
+		return
+	}
+	now := time.Now().UTC()
+	if len(snap.committedPaths) > 0 {
+		label := fmt.Sprintf("Git HEAD %s", snap.headSHA)
+		if snap.branch != "" {
+			label = fmt.Sprintf("Git HEAD %s (%s)", snap.headSHA, snap.branch)
+		}
+		intel.UpsertCodeChangeInGraph(graph, sb, "git:"+snap.headSHA, "git_commit", label, snap.committedPaths, snap.headFullSHA, now)
+	}
+	if len(snap.dirtyPaths) > 0 {
+		label := fmt.Sprintf("Working tree changes (%s)", snap.headSHA)
+		if snap.branch != "" {
+			label = fmt.Sprintf("Working tree changes on %s (%s)", snap.branch, snap.headSHA)
+		}
+		intel.UpsertCodeChangeInGraph(graph, sb, "worktree:"+snap.headSHA, "git_working_tree", label, snap.dirtyPaths, snap.headFullSHA, now)
 	}
 }
 
@@ -1391,6 +1392,16 @@ func compactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectR
 			q.CrossSessionRefs = q.CrossSessionRefs[:compactMaxQueryItems]
 		}
 		resp.QueryResult = &q
+	}
+	if resp.ModelReasoning != nil {
+		mr := types.CloneModelReasoningSummary(resp.ModelReasoning)
+		if len(mr.IndependentAnalyses) > 3 {
+			mr.IndependentAnalyses = mr.IndependentAnalyses[:3]
+		}
+		if len(mr.Rebuttals) > 5 {
+			mr.Rebuttals = mr.Rebuttals[:5]
+		}
+		resp.ModelReasoning = mr
 	}
 	return resp
 }

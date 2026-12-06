@@ -207,6 +207,9 @@ func ValidateOpportunity(
 		cp.Confidence,
 	)
 
+	// Normalize canonical 5-bucket classification honoring epistemic & model bounds.
+	cp.Classification = ClassifyDiscoveryOpportunity(cp)
+
 	// Assign a stable deterministic ID if omitted.
 	if cp.ID == "" {
 		cp.ID = discDeterministicID(cp)
@@ -396,6 +399,12 @@ func RunDiscovery(
 			rawOpps = append(rawOpps, discCompatibility(idx, exhaustiveTier)...)
 		}
 	}
+	rawOpps = append(rawOpps, discDeepCodeSignals(sb, idx, g, perspSet, structuralTier)...)
+	for i := range rawOpps {
+		if strings.TrimSpace(rawOpps[i].SourceKind) == "" {
+			rawOpps[i].SourceKind = "static_analysis"
+		}
+	}
 
 	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, rawOpps, opts.MaxOpportunities)
 	res.Opportunities = validOpps
@@ -403,6 +412,11 @@ func RunDiscovery(
 
 	if opts.IncludeEvolutionRisks {
 		rawRisks := discEvolutionRisks(idx, g, perspSet)
+		for i := range rawRisks {
+			if strings.TrimSpace(rawRisks[i].SourceKind) == "" {
+				rawRisks[i].SourceKind = "static_analysis"
+			}
+		}
 		validRisks, riskRejected := ValidateAndRankOpportunities(sb, g, rawRisks, opts.MaxOpportunities)
 		res.EvolutionRisks = validRisks
 		res.RejectedCount += riskRejected
@@ -440,10 +454,11 @@ func BuildDiscoveryModelPrompt(
 	sys.WriteString("1. Cite ONLY exact workspace file paths listed in the Indexed Workspace Files section below (optional :line or #Lstart-Lend suffix).\n")
 	sys.WriteString("2. NEVER fabricate paths, never cite sensitive/secret files (e.g. .env, *.key, *.pem), and never emit ungrounded boilerplate.\n")
 	sys.WriteString("3. Model-generated opportunities MUST use epistemic_tier \"INFERRED\" (or \"SPECULATIVE\"); NEVER emit \"CONFIRMED\".\n")
-	sys.WriteString("4. Every item in evolution_risks MUST set evolution_category, epistemic_tier \"SPECULATIVE\", and a non-empty assumptions array.\n")
-	sys.WriteString("5. Every opportunity and evolution risk MUST populate ALL 8 mandatory explanation fields (non-empty):\n")
+	sys.WriteString("4. Classify each item explicitly via \"classification\" (\"required_omission\" | \"strongly_supported_opportunity\" | \"inferred_opportunity\" | \"speculative_future_idea\"; NEVER emit \"confirmed_defect\" from tool-free inference) and NEVER auto-implement proposals.\n")
+	sys.WriteString("5. Every item in evolution_risks MUST set evolution_category, epistemic_tier \"SPECULATIVE\", classification \"speculative_future_idea\", and a non-empty assumptions array.\n")
+	sys.WriteString("6. Every opportunity and evolution risk MUST populate ALL 8 mandatory explanation fields (non-empty):\n")
 	sys.WriteString("   what_is_missing, why_it_matters, affected_workflow, evidence_refs (non-empty array), consequence_if_unresolved, recommended_solution, estimated_cost, expected_benefit.\n")
-	sys.WriteString("6. Every item MUST include bounded scores: user_value (1-5), engineering_impact (1-5), implementation_cost (1-5), technical_risk (1-5), confidence (0.0-1.0).\n")
+	sys.WriteString("7. Every item MUST include bounded scores: user_value (1-5), engineering_impact (1-5), implementation_cost (1-5), technical_risk (1-5), confidence (0.0-1.0).\n")
 	sys.WriteString("   priority_score is recomputed deterministically server-side.\n\n")
 	sys.WriteString("ALLOWED PERSPECTIVES: " + strings.Join(perspNames, ", ") + "\n")
 	sys.WriteString("ALLOWED EVOLUTION CATEGORIES: " + strings.Join(riskCatNames, ", ") + "\n\n")
@@ -710,6 +725,7 @@ func MergeModelDiscovery(
 
 	for _, item := range modelOpps {
 		cp := types.CloneDiscoveryOpportunity(item)
+		cp.SourceKind = "model_inference"
 		if filterPersp && !perspSet[cp.Perspective] {
 			extraRejected++
 			continue
@@ -721,6 +737,7 @@ func MergeModelDiscovery(
 			}
 			// Model emitted an evolution risk under opportunities: clamp to SPECULATIVE and route to risks.
 			cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
+			cp.Classification = types.DiscoverySpeculativeFutureIdea
 			combinedRisks = append(combinedRisks, cp)
 			continue
 		}
@@ -733,6 +750,7 @@ func MergeModelDiscovery(
 	} else {
 		for _, item := range modelRisks {
 			cp := types.CloneDiscoveryOpportunity(item)
+			cp.SourceKind = "model_inference"
 			if filterPersp && !perspSet[cp.Perspective] {
 				extraRejected++
 				continue
@@ -743,6 +761,7 @@ func MergeModelDiscovery(
 				continue
 			}
 			cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
+			cp.Classification = types.DiscoverySpeculativeFutureIdea
 			combinedRisks = append(combinedRisks, cp)
 		}
 	}

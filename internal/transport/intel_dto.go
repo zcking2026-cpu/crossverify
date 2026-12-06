@@ -49,6 +49,8 @@ type ProjectRequest struct {
 	AutoSync              *bool                `json:"auto_sync,omitempty"`
 	UseModel              bool                 `json:"use_model,omitempty"`
 	Models                []string             `json:"models,omitempty"`
+	CallerFamily          string               `json:"caller_family,omitempty"`
+	ReasoningDepth        types.WorkflowDepth  `json:"reasoning_depth,omitempty"`
 	CostBudgetUSD         float64              `json:"cost_budget_usd,omitempty"`
 	Detail                string               `json:"detail,omitempty"`
 }
@@ -63,6 +65,7 @@ type ProjectResponse struct {
 	Opportunities       []types.DiscoveryOpportunity `json:"opportunities,omitempty"`
 	EvolutionRisks      []types.DiscoveryOpportunity `json:"evolution_risks,omitempty"`
 	Impact              *types.SystemImpactReport    `json:"impact,omitempty"`
+	ModelReasoning      *types.ModelReasoningSummary `json:"model_reasoning,omitempty"`
 	InvalidatedScope    string                       `json:"invalidated_scope,omitempty"`
 	CostLedgerPreserved bool                         `json:"cost_ledger_preserved,omitempty"`
 	CostLedger          *types.CostLedgerSnapshot    `json:"cost_ledger,omitempty"`
@@ -135,10 +138,15 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 		return ProjectRequest{}, fmt.Errorf("max_depth %d exceeds maximum %d", maxDepth, MaxProjectMaxDepth)
 	}
 
+	if req.ReasoningDepth != "" && !req.ReasoningDepth.IsValid() {
+		return ProjectRequest{}, fmt.Errorf("invalid reasoning_depth %q (allowed: fast, standard, deep)", req.ReasoningDepth)
+	}
+
 	out := req
 	out.Action = action
 	out.WorkspacePath = ws
 	out.Detail = detail
+	out.CallerFamily = strings.TrimSpace(req.CallerFamily)
 	out.MaxFiles = maxFiles
 	out.MaxOpportunities = maxOpportunities
 	out.MaxDepth = maxDepth

@@ -321,6 +321,7 @@ func CloneCostLedgerSnapshot(src CostLedgerSnapshot) CostLedgerSnapshot {
 // CloneEffectiveWorkflowPlan returns a deep copy of src.
 func CloneEffectiveWorkflowPlan(src EffectiveWorkflowPlan) EffectiveWorkflowPlan {
 	dst := src
+	dst.DiscoveryPerspectives = CloneStringSlice(src.DiscoveryPerspectives)
 	dst.RecommendedRoles = CloneStringSlice(src.RecommendedRoles)
 	return dst
 }
@@ -475,6 +476,32 @@ func CloneDiscoveryOpportunity(src DiscoveryOpportunity) DiscoveryOpportunity {
 	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
 	dst.Assumptions = CloneStringSlice(src.Assumptions)
 	return dst
+}
+
+// CloneModelReasoningSummary returns a deep copy of src.
+func CloneModelReasoningSummary(src *ModelReasoningSummary) *ModelReasoningSummary {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.IndependentAnalyses != nil {
+		dst.IndependentAnalyses = make([]ModelIndependentAnalysis, len(src.IndependentAnalyses))
+		for i, item := range src.IndependentAnalyses {
+			cp := item
+			cp.AddedItemIDs = CloneStringSlice(item.AddedItemIDs)
+			cp.EvidenceRefsUsed = CloneStringSlice(item.EvidenceRefsUsed)
+			dst.IndependentAnalyses[i] = cp
+		}
+	}
+	if src.Rebuttals != nil {
+		dst.Rebuttals = make([]ModelRebuttalNote, len(src.Rebuttals))
+		for i, r := range src.Rebuttals {
+			cp := r
+			cp.EvidenceRefs = CloneStringSlice(r.EvidenceRefs)
+			dst.Rebuttals[i] = cp
+		}
+	}
+	return &dst
 }
 
 // CloneImpactDimensionDetail returns a deep copy of src.

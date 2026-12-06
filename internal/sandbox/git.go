@@ -1224,6 +1224,112 @@ func (s *Sandbox) DiffNamesBetween(ctx context.Context, fromCommit, toCommit str
 	return paths, true
 }
 
+// RecentCodeChangeSnapshot returns a fast, read-only, deny-filtered snapshot of the
+// repository's Git HEAD commit and current working-tree dirty files for Knowledge Graph
+// code-change tracking. Returns ok=false cleanly when the workspace is not a Git repository
+// or has no committed HEAD yet.
+func (s *Sandbox) RecentCodeChangeSnapshot(ctx context.Context) (headSHA, headFullSHA, branch string, committedPaths []string, dirtyPaths []string, ok bool) {
+	if s == nil {
+		return "", "", "", nil, nil, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Fast O(depth) check for a .git entry so non-Git workspaces return immediately
+	// without spawning any git subprocesses.
+	hasGitMarker := false
+	dir := s.root
+	for i := 0; i < 64 && dir != ""; i++ {
+		if _, serr := os.Stat(filepath.Join(dir, ".git")); serr == nil {
+			hasGitMarker = true
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if !hasGitMarker {
+		return "", "", "", nil, nil, false
+	}
+	shortOut, _, code, err := s.runGit(ctx, "rev-parse", "--short", "HEAD")
+	if err != nil || code != 0 {
+		return "", "", "", nil, nil, false
+	}
+	headSHA = strings.TrimSpace(shortOut)
+	if headSHA == "" {
+		return "", "", "", nil, nil, false
+	}
+	if fullOut, _, fCode, fErr := s.runGit(ctx, "rev-parse", "HEAD"); fErr == nil && fCode == 0 {
+		headFullSHA = strings.TrimSpace(fullOut)
+	}
+	if brOut, _, bCode, bErr := s.runGit(ctx, "rev-parse", "--abbrev-ref", "HEAD"); bErr == nil && bCode == 0 {
+		branch = strings.TrimSpace(brOut)
+	}
+
+	prefix, _ := s.gitRepoPrefix(ctx)
+	normRel := func(raw string) string {
+		clean := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(raw), "./"))
+		if clean == "" || clean == "." {
+			return ""
+		}
+		if prefix != "" {
+			if clean == prefix {
+				return ""
+			}
+			if strings.HasPrefix(clean, prefix+"/") {
+				clean = strings.TrimPrefix(clean, prefix+"/")
+			}
+		}
+		clean = filepath.ToSlash(strings.TrimPrefix(clean, "./"))
+		if clean == "" || clean == "." || strings.HasPrefix(clean, "../") || clean == ".." {
+			return ""
+		}
+		if s.IsSensitivePath(clean) {
+			return ""
+		}
+		return clean
+	}
+
+	// Files touched in the HEAD commit (including root initial commit via --root).
+	if treeOut, _, tCode, tErr := s.runGit(ctx, "diff-tree", "--no-commit-id", "--name-only", "--root", "--relative", "-r", "-z", "HEAD", "--", "."); tErr == nil && tCode == 0 {
+		seen := map[string]bool{}
+		for _, raw := range strings.Split(treeOut, "\x00") {
+			p := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(raw), "./"))
+			if p == "" || p == "." || s.IsSensitivePath(p) || seen[p] {
+				continue
+			}
+			seen[p] = true
+			committedPaths = append(committedPaths, p)
+		}
+		sort.Strings(committedPaths)
+	}
+
+	// Current uncommitted/staged dirty files inside the workspace.
+	if statusOut, _, sCode, sErr := s.runGit(ctx, "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty", "--", "."); sErr == nil && sCode == 0 {
+		seen := map[string]bool{}
+		for _, line := range strings.Split(strings.ReplaceAll(statusOut, "\r\n", "\n"), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			_, oldRaw, newRaw, parsed := ParseGitPorcelainLine(line)
+			if !parsed {
+				continue
+			}
+			for _, raw := range []string{oldRaw, newRaw} {
+				if p := normRel(raw); p != "" && !seen[p] {
+					seen[p] = true
+					dirtyPaths = append(dirtyPaths, p)
+				}
+			}
+		}
+		sort.Strings(dirtyPaths)
+	}
+
+	return headSHA, headFullSHA, branch, committedPaths, dirtyPaths, true
+}
+
 // MatchCommittedBlob verifies that wsRelPath exists as a committed file at headFullSHA and
 // its exact committed blob SHA-256 matches the tool-time fingerprint (rawSHA, or lfSHA on
 // Windows when core.autocrlf=true and the committed blob has LF endings).

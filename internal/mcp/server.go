@@ -577,7 +577,7 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 			replyTool(nil, fmt.Errorf("invalid verify_project arguments: %w", err))
 			return
 		}
-		resp, err := s.svc.Project(ctx, arg, onProgress)
+		resp, err := s.svc.ProjectWithHost(ctx, arg, s.getClientName(), onProgress)
 		replyTool(resp, err)
 
 	default:
@@ -911,6 +911,8 @@ func toolDefinitions() []map[string]any {
 					"auto_sync":               map[string]any{"type": "boolean", "description": "When true (default), automatically sync an absent or policy-drifted knowledge graph before understand/discover/impact."},
 					"use_model":               map[string]any{"type": "boolean", "description": "Optional tool-free model synthesis opt-in for understand/discover/impact (default false; rejected on static-only sync/invalidate/query)."},
 					"models":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit configured model aliases or provider/model IDs when use_model=true."},
+					"caller_family":           map[string]any{"type": "string", "description": "Optional caller model family for cross-family model selection when use_model=true."},
+					"reasoning_depth":         map[string]any{"type": "string", "enum": []string{"fast", "standard", "deep"}, "description": "Optional reasoning depth (deep enables independent multi-model analysis and bounded evidence-based rebuttal when multiple cross-family models are configured)."},
 					"cost_budget_usd":         map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap when use_model=true."},
 					"detail":                  map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Optional response verbosity: 'full' (default) or 'compact'."},
 				},

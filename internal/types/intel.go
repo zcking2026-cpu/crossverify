@@ -94,18 +94,24 @@ const CurrentWorkflowPlanVersion = 1
 // EffectiveWorkflowPlan records the resolved, deterministic advisory execution plan
 // derived for a TaskType and WorkflowDepth.
 type EffectiveWorkflowPlan struct {
-	PlanVersion              int           `json:"plan_version"`
-	TaskType                 TaskType      `json:"task_type"`
-	Depth                    WorkflowDepth `json:"depth"`
-	AuditType                AuditType     `json:"audit_type"`
-	UnderstandingDepth       string        `json:"understanding_depth"` // focused | standard | deep
-	EnableDiscovery          bool          `json:"enable_discovery"`
-	EnableImpactAnalysis     bool          `json:"enable_impact_analysis"`
-	RecommendedRoles         []string      `json:"recommended_roles,omitempty"`
-	SuggestedMaxDebateRounds int           `json:"suggested_max_debate_rounds"`
-	UseKnowledgeGraph        bool          `json:"use_knowledge_graph"`
-	EffectiveAutonomyMode    string        `json:"effective_autonomy_mode,omitempty"`
-	Rationale                string        `json:"rationale,omitempty"`
+	PlanVersion                   int           `json:"plan_version"`
+	TaskType                      TaskType      `json:"task_type"`
+	Depth                         WorkflowDepth `json:"depth"`
+	AuditType                     AuditType     `json:"audit_type"`
+	UnderstandingDepth            string        `json:"understanding_depth"` // focused | standard | deep
+	ReasoningDepth                string        `json:"reasoning_depth,omitempty"`
+	EnableDiscovery               bool          `json:"enable_discovery"`
+	DiscoveryMode                 string        `json:"discovery_mode,omitempty"` // none | focused | lightweight | standard | deep | comprehensive
+	DiscoveryPerspectives         []string      `json:"discovery_perspectives,omitempty"`
+	DiscoveryMaxItems             int           `json:"discovery_max_items,omitempty"`
+	EnableImpactAnalysis          bool          `json:"enable_impact_analysis"`
+	RecommendModelReasoning       bool          `json:"recommend_model_reasoning,omitempty"`
+	RecommendMultiModelDiscussion bool          `json:"recommend_multi_model_discussion,omitempty"`
+	RecommendedRoles              []string      `json:"recommended_roles,omitempty"`
+	SuggestedMaxDebateRounds      int           `json:"suggested_max_debate_rounds"`
+	UseKnowledgeGraph             bool          `json:"use_knowledge_graph"`
+	EffectiveAutonomyMode         string        `json:"effective_autonomy_mode,omitempty"`
+	Rationale                     string        `json:"rationale,omitempty"`
 }
 
 // EpistemicTier communicates the evidential grounding of an engineering intelligence claim or result.
@@ -568,28 +574,102 @@ func (c EvolutionRiskCategory) IsValid() bool {
 	}
 }
 
+// DiscoveryClassification separates discovery outputs into clear actionable buckets.
+type DiscoveryClassification string
+
+const (
+	DiscoveryRequiredOmission             DiscoveryClassification = "required_omission"
+	DiscoveryConfirmedDefect              DiscoveryClassification = "confirmed_defect"
+	DiscoveryStronglySupportedOpportunity DiscoveryClassification = "strongly_supported_opportunity"
+	DiscoveryInferredOpportunity          DiscoveryClassification = "inferred_opportunity"
+	DiscoverySpeculativeFutureIdea        DiscoveryClassification = "speculative_future_idea"
+)
+
+// AllDiscoveryClassifications returns all 5 supported DiscoveryClassification values.
+func AllDiscoveryClassifications() []DiscoveryClassification {
+	return []DiscoveryClassification{
+		DiscoveryRequiredOmission,
+		DiscoveryConfirmedDefect,
+		DiscoveryStronglySupportedOpportunity,
+		DiscoveryInferredOpportunity,
+		DiscoverySpeculativeFutureIdea,
+	}
+}
+
+// IsValid reports whether c is a recognized DiscoveryClassification.
+func (c DiscoveryClassification) IsValid() bool {
+	switch c {
+	case DiscoveryRequiredOmission,
+		DiscoveryConfirmedDefect,
+		DiscoveryStronglySupportedOpportunity,
+		DiscoveryInferredOpportunity,
+		DiscoverySpeculativeFutureIdea:
+		return true
+	default:
+		return false
+	}
+}
+
 // DiscoveryOpportunity describes a prioritized missing capability, quality gap, or evolution risk.
 type DiscoveryOpportunity struct {
-	ID                      string                `json:"id"`
-	Title                   string                `json:"title"`
-	Perspective             DiscoveryPerspective  `json:"perspective"`
-	EvolutionCategory       EvolutionRiskCategory `json:"evolution_category,omitempty"`
-	EpistemicTier           EpistemicTier         `json:"epistemic_tier"`
-	WhatIsMissing           string                `json:"what_is_missing"`
-	WhyItMatters            string                `json:"why_it_matters"`
-	AffectedWorkflow        string                `json:"affected_workflow,omitempty"`
-	EvidenceRefs            []string              `json:"evidence_refs,omitempty"`
-	ConsequenceIfUnresolved string                `json:"consequence_if_unresolved,omitempty"`
-	RecommendedSolution     string                `json:"recommended_solution,omitempty"`
-	EstimatedCost           string                `json:"estimated_cost,omitempty"`
-	ExpectedBenefit         string                `json:"expected_benefit,omitempty"`
-	Assumptions             []string              `json:"assumptions,omitempty"`
-	UserValue               int                   `json:"user_value"`
-	EngineeringImpact       int                   `json:"engineering_impact"`
-	ImplementationCost      int                   `json:"implementation_cost"`
-	TechnicalRisk           int                   `json:"technical_risk"`
-	Confidence              float64               `json:"confidence"`
-	PriorityScore           float64               `json:"priority_score"`
+	ID                      string                  `json:"id"`
+	Title                   string                  `json:"title"`
+	Perspective             DiscoveryPerspective    `json:"perspective"`
+	Classification          DiscoveryClassification `json:"classification,omitempty"`
+	SourceKind              string                  `json:"source_kind,omitempty"` // static_analysis | model_inference
+	EvolutionCategory       EvolutionRiskCategory   `json:"evolution_category,omitempty"`
+	EpistemicTier           EpistemicTier           `json:"epistemic_tier"`
+	WhatIsMissing           string                  `json:"what_is_missing"`
+	WhyItMatters            string                  `json:"why_it_matters"`
+	AffectedWorkflow        string                  `json:"affected_workflow,omitempty"`
+	EvidenceRefs            []string                `json:"evidence_refs,omitempty"`
+	ConsequenceIfUnresolved string                  `json:"consequence_if_unresolved,omitempty"`
+	RecommendedSolution     string                  `json:"recommended_solution,omitempty"`
+	EstimatedCost           string                  `json:"estimated_cost,omitempty"`
+	ExpectedBenefit         string                  `json:"expected_benefit,omitempty"`
+	Assumptions             []string                `json:"assumptions,omitempty"`
+	UserValue               int                     `json:"user_value"`
+	EngineeringImpact       int                     `json:"engineering_impact"`
+	ImplementationCost      int                     `json:"implementation_cost"`
+	TechnicalRisk           int                     `json:"technical_risk"`
+	Confidence              float64                 `json:"confidence"`
+	PriorityScore           float64                 `json:"priority_score"`
+}
+
+// ModelIndependentAnalysis summarizes one model's independent tool-free engineering reasoning pass.
+type ModelIndependentAnalysis struct {
+	ModelAlias       string   `json:"model_alias"`
+	ModelFamily      string   `json:"model_family,omitempty"`
+	AddedItemCount   int      `json:"added_item_count"`
+	AddedItemIDs     []string `json:"added_item_ids,omitempty"`
+	RejectedCount    int      `json:"rejected_count,omitempty"`
+	EvidenceRefsUsed []string `json:"evidence_refs_used,omitempty"`
+}
+
+// ModelRebuttalNote captures a single bounded evidence-based challenge or corroboration across models.
+type ModelRebuttalNote struct {
+	ReviewerAlias string        `json:"reviewer_alias"`
+	TargetID      string        `json:"target_id"`
+	Stance        string        `json:"stance"` // CORROBORATE | CHALLENGE | REFINE
+	Rationale     string        `json:"rationale"`
+	EvidenceRefs  []string      `json:"evidence_refs,omitempty"`
+	EpistemicTier EpistemicTier `json:"epistemic_tier"`
+}
+
+// ModelReasoningSummary separates deterministic static facts from model-assisted inference,
+// cross-model rebuttals, novelty caching, and synthesis guidance for the main agent.
+type ModelReasoningSummary struct {
+	Mode                    string                     `json:"mode"` // single_model | independent_multi_model
+	HostFamily              string                     `json:"host_family,omitempty"`
+	ReasoningDepth          string                     `json:"reasoning_depth,omitempty"`
+	NoveltyKey              string                     `json:"novelty_key,omitempty"`
+	ReusedCachedSynthesis   bool                       `json:"reused_cached_synthesis,omitempty"`
+	StaticConfirmedCount    int                        `json:"static_confirmed_count"`
+	ModelInferredCount      int                        `json:"model_inferred_count"`
+	IndependentAnalyses     []ModelIndependentAnalysis `json:"independent_analyses,omitempty"`
+	Rebuttals               []ModelRebuttalNote        `json:"rebuttals,omitempty"`
+	RebuttalStoppedNoNovel  bool                       `json:"rebuttal_stopped_no_novelty,omitempty"`
+	SynthesisGuidance       string                     `json:"synthesis_guidance,omitempty"`
 }
 
 // ImpactDimensionDetail captures blast-radius impact along one of the 9 impact dimensions.

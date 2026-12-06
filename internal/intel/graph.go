@@ -66,6 +66,9 @@ func indexExistingGraph(g *types.ProjectKnowledgeGraph) existingFileIndex {
 		return idx
 	}
 	for _, n := range g.Nodes {
+		if n.Kind == types.NodeFeature || isHistoricalNodeKind(n.Kind) {
+			continue
+		}
 		cp := types.CloneKnowledgeNode(n)
 		if isSharedNodeKind(cp.Kind) {
 			for _, sp := range cp.SourcePaths {
@@ -89,6 +92,9 @@ func indexExistingGraph(g *types.ProjectKnowledgeGraph) existingFileIndex {
 		cp := types.CloneKnowledgeEdge(e)
 		if cp.Tombstoned || cp.Kind == types.EdgeTombstoned {
 			idx.tombstoned = append(idx.tombstoned, cp)
+			continue
+		}
+		if isSynthesizedOrHistoricalEndpoint(cp.FromID) || isSynthesizedOrHistoricalEndpoint(cp.ToID) {
 			continue
 		}
 		for _, sp := range cp.SourcePaths {
@@ -530,8 +536,14 @@ func buildGraphPass(
 		}
 
 		// Identify deleted nodes (nodes present in existing that do not survive in nodesMap).
+		// Synthesized features and historical nodes (decisions, findings, tasks, commits) are
+		// refreshed/reconciled separately after buildGraphPass so live-code sync never spuriously
+		// tombstones historical or freshly re-synthesized feature edges.
 		deletedNodeIDs := make(map[string]bool)
-		for oldID := range workingExisting.Nodes {
+		for oldID, oldNode := range workingExisting.Nodes {
+			if oldNode.Kind == types.NodeFeature || isHistoricalNodeKind(oldNode.Kind) {
+				continue
+			}
 			if _, alive := nodesMap[oldID]; !alive {
 				deletedNodeIDs[oldID] = true
 			}
@@ -805,6 +817,8 @@ func SyncGraph(
 		graph.Complete = false
 		graph.HintOnly = true
 		graph.SourceSnapshotDigest = ""
+		SynthesizeFeatureNodesInGraph(graph, sb)
+		CarryOverAndReconcileHistoricalNodes(graph, workingExisting, sb)
 		purgedCount += PurgeDeniedPaths(graph, sb)
 		graph.PurgedDeniedCount = purgedCount
 		return graph, nil
@@ -1062,6 +1076,8 @@ func SyncGraph(
 		}
 	}
 
+	SynthesizeFeatureNodesInGraph(finalGraph, sb)
+	CarryOverAndReconcileHistoricalNodes(finalGraph, workingExisting, sb)
 	purgedCount += PurgeDeniedPaths(finalGraph, sb)
 	finalGraph.PurgedDeniedCount = purgedCount
 	return finalGraph, nil

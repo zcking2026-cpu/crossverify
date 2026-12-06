@@ -1320,7 +1320,13 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	leaseKeepHeld = false
 
 	// Strictly AFTER releasing collab.lock and workspace lease: best-effort Knowledge Graph refresh.
-	tc.refreshKnowledgeGraphAfterTaskMutation(ctx, pol, targetPaths)
+	tc.refreshKnowledgeGraphAfterTaskMutation(ctx, pol, targetPaths, &taskMutationGraphMeta{
+		auditID:    auditID,
+		task:       updatedTask,
+		attemptID:  attemptID,
+		changeKind: "task_promotion",
+		patchSHA:   stagedPatchSHA,
+	})
 
 	var activeOut *types.TaskExecutionAttempt
 	if updatedTask != nil && updatedTask.ActiveExecution != nil {
@@ -1878,7 +1884,12 @@ func (tc *tasksCoordinator) rollbackTask(
 				}
 			}
 			if len(restoredPaths) > 0 {
-				tc.refreshKnowledgeGraphAfterTaskMutation(ctx, pol, restoredPaths)
+				tc.refreshKnowledgeGraphAfterTaskMutation(ctx, pol, restoredPaths, &taskMutationGraphMeta{
+					auditID:    auditID,
+					task:       updatedTask,
+					attemptID:  targetAttemptID,
+					changeKind: "task_rollback",
+				})
 			}
 		}
 
@@ -1886,10 +1897,19 @@ func (tc *tasksCoordinator) rollbackTask(
 	})
 }
 
+type taskMutationGraphMeta struct {
+	auditID    string
+	task       *types.ImprovementTask
+	attemptID  string
+	changeKind string
+	patchSHA   string
+}
+
 func (tc *tasksCoordinator) refreshKnowledgeGraphAfterTaskMutation(
 	ctx context.Context,
 	pol *config.ResolvedWorkspacePolicy,
 	modifiedPaths []string,
+	meta *taskMutationGraphMeta,
 ) {
 	if tc == nil || pol == nil || len(modifiedPaths) == 0 {
 		return
@@ -1930,6 +1950,27 @@ func (tc *tasksCoordinator) refreshKnowledgeGraphAfterTaskMutation(
 				intel.InvalidatePathsInGraph(g, modifiedPaths)
 			})
 			return
+		}
+		if meta != nil {
+			now := time.Now().UTC()
+			if meta.task != nil {
+				taskPaths := append([]string(nil), meta.task.AffectedFiles...)
+				taskPaths = append(taskPaths, modifiedPaths...)
+				intel.UpsertTaskInGraph(synced, readOnlySB, meta.auditID, *meta.task, taskPaths, now)
+			}
+			if strings.TrimSpace(meta.attemptID) != "" {
+				changeKind := strings.TrimSpace(meta.changeKind)
+				if changeKind == "" {
+					changeKind = "task_mutation"
+				}
+				label := fmt.Sprintf("Task %s (%s)", changeKind, meta.attemptID)
+				if meta.task != nil && strings.TrimSpace(meta.task.ID) != "" {
+					label = fmt.Sprintf("Task %s %s (%s)", meta.task.ID, changeKind, meta.attemptID)
+				}
+				intel.UpsertCodeChangeInGraph(synced, readOnlySB, changeKind+":"+meta.attemptID, changeKind, label, modifiedPaths, meta.patchSHA, now)
+			}
+			intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, readOnlySB)
+			intel.PurgeDeniedPaths(synced, readOnlySB)
 		}
 		_, cerr := knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, rec.Generation, synced)
 		if cerr == nil {

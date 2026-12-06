@@ -21,6 +21,15 @@ const (
 	UnderstandingDeep     = "deep"
 )
 
+const (
+	DiscoveryModeNone          = "none"
+	DiscoveryModeFocused       = "focused"
+	DiscoveryModeLightweight   = "lightweight"
+	DiscoveryModeStandard      = "standard"
+	DiscoveryModeDeep          = "deep"
+	DiscoveryModeComprehensive = "comprehensive"
+)
+
 // WorkflowPlanInput carries caller and operator inputs for deriving an EffectiveWorkflowPlan.
 type WorkflowPlanInput struct {
 	AuditType             types.AuditType
@@ -36,97 +45,181 @@ type WorkflowPlanInput struct {
 }
 
 type taskPlanDefaults struct {
-	understandingDepth string
-	enableDiscovery    bool
-	enableImpact       bool
-	roles              []types.ReviewerRoleID
-	maxDebateRounds    int
+	understandingDepth            string
+	enableDiscovery               bool
+	discoveryMode                 string
+	discoveryPerspectives         []types.DiscoveryPerspective
+	discoveryMaxItems             int
+	enableImpact                  bool
+	recommendModelReasoning       bool
+	recommendMultiModelDiscussion bool
+	roles                         []types.ReviewerRoleID
+	maxDebateRounds               int
 }
 
 var taskMatrix = map[types.TaskType]taskPlanDefaults{
 	types.TaskBugFix: {
 		understandingDepth: UnderstandingFocused,
-		enableDiscovery:    false,
-		enableImpact:       false,
-		roles:              []types.ReviewerRoleID{roles.RoleCorrectness, roles.RoleTesting},
-		maxDebateRounds:    2,
+		enableDiscovery:    true,
+		discoveryMode:      DiscoveryModeFocused,
+		discoveryPerspectives: []types.DiscoveryPerspective{
+			types.PerspectiveReliability,
+			types.PerspectiveCodeQuality,
+			types.PerspectiveFunctionalCompleteness,
+		},
+		discoveryMaxItems:             5,
+		enableImpact:                  false,
+		recommendModelReasoning:       false,
+		recommendMultiModelDiscussion: false,
+		roles:                         []types.ReviewerRoleID{roles.RoleCorrectness, roles.RoleTesting},
+		maxDebateRounds:               2,
 	},
 	types.TaskFeatureImplementation: {
 		understandingDepth: UnderstandingStandard,
-		enableDiscovery:    false,
-		enableImpact:       true,
-		roles:              []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleCorrectness, roles.RoleTesting},
-		maxDebateRounds:    3,
+		enableDiscovery:    true,
+		discoveryMode:      DiscoveryModeLightweight,
+		discoveryPerspectives: []types.DiscoveryPerspective{
+			types.PerspectiveFunctionalCompleteness,
+			types.PerspectiveReliability,
+			types.PerspectiveUserExperience,
+			types.PerspectiveCodeQuality,
+		},
+		discoveryMaxItems:             8,
+		enableImpact:                  true,
+		recommendModelReasoning:       true,
+		recommendMultiModelDiscussion: false,
+		roles:                         []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleCorrectness, roles.RoleTesting},
+		maxDebateRounds:               3,
 	},
 	types.TaskFeatureExtension: {
 		understandingDepth: UnderstandingStandard,
 		enableDiscovery:    true,
-		enableImpact:       true,
-		roles:              []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleArchitecture, roles.RoleUXWorkflow},
-		maxDebateRounds:    3,
+		discoveryMode:      DiscoveryModeDeep,
+		discoveryPerspectives: []types.DiscoveryPerspective{
+			types.PerspectiveFunctionalCompleteness,
+			types.PerspectiveUserExperience,
+			types.PerspectiveProductOpportunities,
+			types.PerspectiveCompatibility,
+			types.PerspectiveReliability,
+		},
+		discoveryMaxItems:             15,
+		enableImpact:                  true,
+		recommendModelReasoning:       true,
+		recommendMultiModelDiscussion: false,
+		roles:                         []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleArchitecture, roles.RoleUXWorkflow},
+		maxDebateRounds:               3,
 	},
 	types.TaskRequirementAnalysis: {
 		understandingDepth: UnderstandingDeep,
 		enableDiscovery:    true,
-		enableImpact:       false,
-		roles:              []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleUXWorkflow},
-		maxDebateRounds:    4,
+		discoveryMode:      DiscoveryModeDeep,
+		discoveryPerspectives: []types.DiscoveryPerspective{
+			types.PerspectiveFunctionalCompleteness,
+			types.PerspectiveUserExperience,
+			types.PerspectiveProductOpportunities,
+			types.PerspectiveCompatibility,
+		},
+		discoveryMaxItems:             20,
+		enableImpact:                  false,
+		recommendModelReasoning:       true,
+		recommendMultiModelDiscussion: true,
+		roles:                         []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleUXWorkflow},
+		maxDebateRounds:               4,
 	},
 	types.TaskArchitectureReview: {
-		understandingDepth: UnderstandingDeep,
-		enableDiscovery:    true,
-		enableImpact:       true,
-		roles:              []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleReliability, roles.RoleMaintainability},
-		maxDebateRounds:    5,
+		understandingDepth:            UnderstandingDeep,
+		enableDiscovery:               true,
+		discoveryMode:                 DiscoveryModeDeep,
+		discoveryMaxItems:             20,
+		enableImpact:                  true,
+		recommendModelReasoning:       true,
+		recommendMultiModelDiscussion: true,
+		roles:                         []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleReliability, roles.RoleMaintainability},
+		maxDebateRounds:               5,
 	},
 	types.TaskRefactoring: {
 		understandingDepth: UnderstandingStandard,
-		enableDiscovery:    false,
-		enableImpact:       true,
-		roles:              []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleMaintainability, roles.RoleCorrectness},
-		maxDebateRounds:    3,
+		enableDiscovery:    true,
+		discoveryMode:      DiscoveryModeLightweight,
+		discoveryPerspectives: []types.DiscoveryPerspective{
+			types.PerspectiveArchitecture,
+			types.PerspectiveMaintainability,
+			types.PerspectiveCompatibility,
+			types.PerspectiveCodeQuality,
+		},
+		discoveryMaxItems:             8,
+		enableImpact:                  true,
+		recommendModelReasoning:       true,
+		recommendMultiModelDiscussion: false,
+		roles:                         []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleMaintainability, roles.RoleCorrectness},
+		maxDebateRounds:               3,
 	},
 	types.TaskPerformanceOptimization: {
 		understandingDepth: UnderstandingFocused,
-		enableDiscovery:    false,
-		enableImpact:       true,
-		roles:              []types.ReviewerRoleID{roles.RolePerformance, roles.RoleReliability},
-		maxDebateRounds:    3,
+		enableDiscovery:    true,
+		discoveryMode:      DiscoveryModeFocused,
+		discoveryPerspectives: []types.DiscoveryPerspective{
+			types.PerspectivePerformance,
+			types.PerspectiveReliability,
+		},
+		discoveryMaxItems:             5,
+		enableImpact:                  true,
+		recommendModelReasoning:       false,
+		recommendMultiModelDiscussion: false,
+		roles:                         []types.ReviewerRoleID{roles.RolePerformance, roles.RoleReliability},
+		maxDebateRounds:               3,
 	},
 	types.TaskCodeMaintenance: {
-		understandingDepth: UnderstandingFocused,
-		enableDiscovery:    false,
-		enableImpact:       false,
-		roles:              []types.ReviewerRoleID{roles.RoleMaintainability, roles.RoleCorrectness},
-		maxDebateRounds:    2,
+		understandingDepth:            UnderstandingFocused,
+		enableDiscovery:               false,
+		discoveryMode:                 DiscoveryModeNone,
+		enableImpact:                  false,
+		recommendModelReasoning:       false,
+		recommendMultiModelDiscussion: false,
+		roles:                         []types.ReviewerRoleID{roles.RoleMaintainability, roles.RoleCorrectness},
+		maxDebateRounds:               2,
 	},
 	types.TaskTestImprovement: {
-		understandingDepth: UnderstandingFocused,
-		enableDiscovery:    false,
-		enableImpact:       false,
-		roles:              []types.ReviewerRoleID{roles.RoleTesting, roles.RoleCorrectness},
-		maxDebateRounds:    2,
+		understandingDepth:            UnderstandingFocused,
+		enableDiscovery:               false,
+		discoveryMode:                 DiscoveryModeNone,
+		enableImpact:                  false,
+		recommendModelReasoning:       false,
+		recommendMultiModelDiscussion: false,
+		roles:                         []types.ReviewerRoleID{roles.RoleTesting, roles.RoleCorrectness},
+		maxDebateRounds:               2,
 	},
 	types.TaskDocumentation: {
-		understandingDepth: UnderstandingFocused,
-		enableDiscovery:    false,
-		enableImpact:       false,
-		roles:              []types.ReviewerRoleID{roles.RoleUXWorkflow, roles.RoleFunctionalCompleteness},
-		maxDebateRounds:    1,
+		understandingDepth:            UnderstandingFocused,
+		enableDiscovery:               false,
+		discoveryMode:                 DiscoveryModeNone,
+		enableImpact:                  false,
+		recommendModelReasoning:       false,
+		recommendMultiModelDiscussion: false,
+		roles:                         []types.ReviewerRoleID{roles.RoleUXWorkflow, roles.RoleFunctionalCompleteness},
+		maxDebateRounds:               1,
 	},
 	types.TaskTechnicalResearch: {
-		understandingDepth: UnderstandingDeep,
-		enableDiscovery:    true,
-		enableImpact:       false,
-		roles:              []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleAdversarialChallenger},
-		maxDebateRounds:    4,
+		understandingDepth:            UnderstandingDeep,
+		enableDiscovery:               true,
+		discoveryMode:                 DiscoveryModeDeep,
+		discoveryMaxItems:             20,
+		enableImpact:                  false,
+		recommendModelReasoning:       true,
+		recommendMultiModelDiscussion: true,
+		roles:                         []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleAdversarialChallenger},
+		maxDebateRounds:               4,
 	},
 	types.TaskProductImprovement: {
-		understandingDepth: UnderstandingDeep,
-		enableDiscovery:    true,
-		enableImpact:       true,
-		roles:              []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleUXWorkflow, roles.RoleArchitecture},
-		maxDebateRounds:    4,
+		understandingDepth:            UnderstandingDeep,
+		enableDiscovery:               true,
+		discoveryMode:                 DiscoveryModeComprehensive,
+		discoveryMaxItems:             25,
+		enableImpact:                  true,
+		recommendModelReasoning:       true,
+		recommendMultiModelDiscussion: true,
+		roles:                         []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleUXWorkflow, roles.RoleArchitecture},
+		maxDebateRounds:               4,
 	},
 }
 
@@ -587,6 +680,17 @@ func roleStrings(ids []types.ReviewerRoleID) []string {
 	return out
 }
 
+func perspectiveStrings(ids []types.DiscoveryPerspective) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = string(id)
+	}
+	return out
+}
+
 // PlanWorkflow computes a deterministic EffectiveWorkflowPlan from the 12-class adaptive matrix,
 // depth modifiers, explicit tri-state boolean overrides, and monotonic autonomy tightening.
 func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
@@ -619,23 +723,35 @@ func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
 	}
 
 	plan := types.EffectiveWorkflowPlan{
-		PlanVersion:              types.CurrentWorkflowPlanVersion,
-		TaskType:                 taskType,
-		Depth:                    depth,
-		AuditType:                in.AuditType,
-		UnderstandingDepth:       base.understandingDepth,
-		EnableDiscovery:          base.enableDiscovery,
-		EnableImpactAnalysis:     base.enableImpact,
-		RecommendedRoles:         roleStrings(base.roles),
-		SuggestedMaxDebateRounds: base.maxDebateRounds,
-		UseKnowledgeGraph:        true,
-		EffectiveAutonomyMode:    effectiveAutonomy,
+		PlanVersion:                   types.CurrentWorkflowPlanVersion,
+		TaskType:                      taskType,
+		Depth:                         depth,
+		AuditType:                     in.AuditType,
+		UnderstandingDepth:            base.understandingDepth,
+		ReasoningDepth:                base.understandingDepth,
+		EnableDiscovery:               base.enableDiscovery,
+		DiscoveryMode:                 base.discoveryMode,
+		DiscoveryPerspectives:         perspectiveStrings(base.discoveryPerspectives),
+		DiscoveryMaxItems:             base.discoveryMaxItems,
+		EnableImpactAnalysis:          base.enableImpact,
+		RecommendModelReasoning:       base.recommendModelReasoning,
+		RecommendMultiModelDiscussion: base.recommendMultiModelDiscussion,
+		RecommendedRoles:              roleStrings(base.roles),
+		SuggestedMaxDebateRounds:      base.maxDebateRounds,
+		UseKnowledgeGraph:             true,
+		EffectiveAutonomyMode:         effectiveAutonomy,
 	}
 
 	switch depth {
 	case types.WorkflowDepthFast:
 		plan.UnderstandingDepth = UnderstandingFocused
+		plan.ReasoningDepth = UnderstandingFocused
 		plan.EnableDiscovery = false
+		plan.DiscoveryMode = DiscoveryModeNone
+		plan.DiscoveryPerspectives = nil
+		plan.DiscoveryMaxItems = 0
+		plan.RecommendModelReasoning = false
+		plan.RecommendMultiModelDiscussion = false
 		if plan.SuggestedMaxDebateRounds > 2 {
 			plan.SuggestedMaxDebateRounds = 2
 		}
@@ -643,8 +759,18 @@ func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
 		// Use matrix defaults.
 	case types.WorkflowDepthDeep:
 		plan.UnderstandingDepth = UnderstandingDeep
+		plan.ReasoningDepth = UnderstandingDeep
 		plan.EnableDiscovery = true
+		if plan.DiscoveryMode != DiscoveryModeComprehensive {
+			plan.DiscoveryMode = DiscoveryModeDeep
+		}
+		plan.DiscoveryPerspectives = nil // all 10 perspectives on deep
+		if plan.DiscoveryMaxItems < 20 {
+			plan.DiscoveryMaxItems = 20
+		}
 		plan.EnableImpactAnalysis = true
+		plan.RecommendModelReasoning = true
+		plan.RecommendMultiModelDiscussion = true
 		if plan.SuggestedMaxDebateRounds < 4 {
 			plan.SuggestedMaxDebateRounds = 4
 		}
@@ -656,6 +782,16 @@ func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
 	var overrides []string
 	if in.IncludeDiscovery != nil {
 		plan.EnableDiscovery = *in.IncludeDiscovery
+		if !plan.EnableDiscovery {
+			plan.DiscoveryMode = DiscoveryModeNone
+			plan.DiscoveryPerspectives = nil
+			plan.DiscoveryMaxItems = 0
+		} else if plan.DiscoveryMode == "" || plan.DiscoveryMode == DiscoveryModeNone {
+			plan.DiscoveryMode = DiscoveryModeLightweight
+			if plan.DiscoveryMaxItems == 0 {
+				plan.DiscoveryMaxItems = 8
+			}
+		}
 		overrides = append(overrides, fmt.Sprintf("discovery=%t", *in.IncludeDiscovery))
 	}
 	if in.IncludeImpactAnalysis != nil {
@@ -668,12 +804,13 @@ func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
 	}
 
 	plan.RecommendedRoles = slices.Clone(plan.RecommendedRoles)
+	plan.DiscoveryPerspectives = slices.Clone(plan.DiscoveryPerspectives)
 	if len(overrides) > 0 {
-		plan.Rationale = fmt.Sprintf("task_type=%s (%s), depth=%s, overrides=[%s], autonomy=%s",
-			plan.TaskType, taskSource, plan.Depth, strings.Join(overrides, ", "), plan.EffectiveAutonomyMode)
+		plan.Rationale = fmt.Sprintf("task_type=%s (%s), depth=%s, reasoning=%s, discovery=%s, overrides=[%s], autonomy=%s",
+			plan.TaskType, taskSource, plan.Depth, plan.ReasoningDepth, plan.DiscoveryMode, strings.Join(overrides, ", "), plan.EffectiveAutonomyMode)
 	} else {
-		plan.Rationale = fmt.Sprintf("task_type=%s (%s), depth=%s, autonomy=%s",
-			plan.TaskType, taskSource, plan.Depth, plan.EffectiveAutonomyMode)
+		plan.Rationale = fmt.Sprintf("task_type=%s (%s), depth=%s, reasoning=%s, discovery=%s, autonomy=%s",
+			plan.TaskType, taskSource, plan.Depth, plan.ReasoningDepth, plan.DiscoveryMode, plan.EffectiveAutonomyMode)
 	}
 
 	return plan, nil

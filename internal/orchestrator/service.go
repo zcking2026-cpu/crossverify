@@ -681,10 +681,14 @@ func (s *Service) RecoverOnStartup() (*StartupRecoveryReport, error) {
 }
 
 func (s *Service) Project(ctx context.Context, req transport.ProjectRequest, onProgress engine.ProgressCallback) (*transport.ProjectResponse, error) {
+	return s.ProjectWithHost(ctx, req, "", onProgress)
+}
+
+func (s *Service) ProjectWithHost(ctx context.Context, req transport.ProjectRequest, hostClientName string, onProgress engine.ProgressCallback) (*transport.ProjectResponse, error) {
 	if s == nil || s.intel == nil {
 		return nil, errors.New("intelligence coordinator is not initialized")
 	}
-	return s.intel.Project(ctx, req, onProgress)
+	return s.intel.ProjectWithHost(ctx, req, hostClientName, onProgress)
 }
 
 func (s *Service) StartAudit(ctx context.Context, req transport.StartAuditRequest, hostClientName string, onProgress engine.ProgressCallback) (*transport.AuditResponse, error) {

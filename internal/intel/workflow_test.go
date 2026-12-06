@@ -151,59 +151,62 @@ func TestClassifyTaskCoversAll12ClassesAndFallbacks(t *testing.T) {
 
 func TestPlanWorkflowAll12MatrixDefaults(t *testing.T) {
 	expected := []struct {
-		taskType     types.TaskType
-		depthStr     string
-		discovery    bool
-		impact       bool
-		roles        []string
-		debateRounds int
+		taskType        types.TaskType
+		depthStr        string
+		discovery       bool
+		discoveryMode   string
+		impact          bool
+		modelReasoning  bool
+		multiModelDebate bool
+		roles           []string
+		debateRounds    int
 	}{
 		{
-			types.TaskBugFix, "focused", false, false,
+			types.TaskBugFix, "focused", true, DiscoveryModeFocused, false, false, false,
 			[]string{string(roles.RoleCorrectness), string(roles.RoleTesting)}, 2,
 		},
 		{
-			types.TaskFeatureImplementation, "standard", false, true,
+			types.TaskFeatureImplementation, "standard", true, DiscoveryModeLightweight, true, true, false,
 			[]string{string(roles.RoleFunctionalCompleteness), string(roles.RoleCorrectness), string(roles.RoleTesting)}, 3,
 		},
 		{
-			types.TaskFeatureExtension, "standard", true, true,
+			types.TaskFeatureExtension, "standard", true, DiscoveryModeDeep, true, true, false,
 			[]string{string(roles.RoleFunctionalCompleteness), string(roles.RoleArchitecture), string(roles.RoleUXWorkflow)}, 3,
 		},
 		{
-			types.TaskRequirementAnalysis, "deep", true, false,
+			types.TaskRequirementAnalysis, "deep", true, DiscoveryModeDeep, false, true, true,
 			[]string{string(roles.RoleFunctionalCompleteness), string(roles.RoleUXWorkflow)}, 4,
 		},
 		{
-			types.TaskArchitectureReview, "deep", true, true,
+			types.TaskArchitectureReview, "deep", true, DiscoveryModeDeep, true, true, true,
 			[]string{string(roles.RoleArchitecture), string(roles.RoleReliability), string(roles.RoleMaintainability)}, 5,
 		},
 		{
-			types.TaskRefactoring, "standard", false, true,
+			types.TaskRefactoring, "standard", true, DiscoveryModeLightweight, true, true, false,
 			[]string{string(roles.RoleArchitecture), string(roles.RoleMaintainability), string(roles.RoleCorrectness)}, 3,
 		},
 		{
-			types.TaskPerformanceOptimization, "focused", false, true,
+			types.TaskPerformanceOptimization, "focused", true, DiscoveryModeFocused, true, false, false,
 			[]string{string(roles.RolePerformance), string(roles.RoleReliability)}, 3,
 		},
 		{
-			types.TaskCodeMaintenance, "focused", false, false,
+			types.TaskCodeMaintenance, "focused", false, DiscoveryModeNone, false, false, false,
 			[]string{string(roles.RoleMaintainability), string(roles.RoleCorrectness)}, 2,
 		},
 		{
-			types.TaskTestImprovement, "focused", false, false,
+			types.TaskTestImprovement, "focused", false, DiscoveryModeNone, false, false, false,
 			[]string{string(roles.RoleTesting), string(roles.RoleCorrectness)}, 2,
 		},
 		{
-			types.TaskDocumentation, "focused", false, false,
+			types.TaskDocumentation, "focused", false, DiscoveryModeNone, false, false, false,
 			[]string{string(roles.RoleUXWorkflow), string(roles.RoleFunctionalCompleteness)}, 1,
 		},
 		{
-			types.TaskTechnicalResearch, "deep", true, false,
+			types.TaskTechnicalResearch, "deep", true, DiscoveryModeDeep, false, true, true,
 			[]string{string(roles.RoleArchitecture), string(roles.RoleAdversarialChallenger)}, 4,
 		},
 		{
-			types.TaskProductImprovement, "deep", true, true,
+			types.TaskProductImprovement, "deep", true, DiscoveryModeComprehensive, true, true, true,
 			[]string{string(roles.RoleFunctionalCompleteness), string(roles.RoleUXWorkflow), string(roles.RoleArchitecture)}, 4,
 		},
 	}
@@ -236,6 +239,18 @@ func TestPlanWorkflowAll12MatrixDefaults(t *testing.T) {
 			}
 			if plan.EnableDiscovery != exp.discovery {
 				t.Errorf("EnableDiscovery = %v, want %v", plan.EnableDiscovery, exp.discovery)
+			}
+			if plan.DiscoveryMode != exp.discoveryMode {
+				t.Errorf("DiscoveryMode = %q, want %q", plan.DiscoveryMode, exp.discoveryMode)
+			}
+			if plan.ReasoningDepth != exp.depthStr {
+				t.Errorf("ReasoningDepth = %q, want %q", plan.ReasoningDepth, exp.depthStr)
+			}
+			if plan.RecommendModelReasoning != exp.modelReasoning {
+				t.Errorf("RecommendModelReasoning = %v, want %v", plan.RecommendModelReasoning, exp.modelReasoning)
+			}
+			if plan.RecommendMultiModelDiscussion != exp.multiModelDebate {
+				t.Errorf("RecommendMultiModelDiscussion = %v, want %v", plan.RecommendMultiModelDiscussion, exp.multiModelDebate)
 			}
 			if plan.EnableImpactAnalysis != exp.impact {
 				t.Errorf("EnableImpactAnalysis = %v, want %v", plan.EnableImpactAnalysis, exp.impact)
