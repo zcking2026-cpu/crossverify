@@ -669,7 +669,9 @@ func runTasksRollback(ctx context.Context, args []string, stdin io.Reader, stdou
 		return 1
 	}
 
-	resp, err := svc.Tasks(ctx, transport.TasksRequest{
+	// Route confirmed interactive human rollback through the Go-internal operator path so recovery
+	// still works when agent writes are disabled (e.g. advisory mode / allow_writes=false).
+	resp, err := svc.TasksOperatorRollback(ctx, transport.TasksRequest{
 		Action:           "rollback",
 		AuditID:          auditID,
 		TaskID:           taskID,

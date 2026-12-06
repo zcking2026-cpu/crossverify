@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"crossverify/internal/config"
@@ -322,16 +324,49 @@ func LoadArchivedSessionAndCollab(sessionsDir, auditID string) (*persistence.Ses
 	return sess, cs, nil
 }
 
+var syncDirFn = syncDirBestEffort
+
+func syncDirBestEffort(dirPath string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(dirPath)
+	if err != nil {
+		return fmt.Errorf("open dir %s: %w", dirPath, err)
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil &&
+		!errors.Is(syncErr, syscall.EINVAL) &&
+		!errors.Is(syncErr, syscall.EROFS) &&
+		!errors.Is(syncErr, syscall.ENOTSUP) {
+		return fmt.Errorf("sync dir %s: %w", dirPath, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close dir %s: %w", dirPath, closeErr)
+	}
+	return nil
+}
+
 func writeArchiveBundleAtomically(sessionsDir, auditID string, encoded []byte) error {
 	archiveDir := archiveDirPath(sessionsDir)
-	if err := checkNoSymlinkDir(archiveDir, "archive"); err != nil {
-		return err
+	archiveExisted := true
+	if err := checkExistingNoSymlinkDir(archiveDir, "archive"); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		archiveExisted = false
 	}
 	if err := os.MkdirAll(archiveDir, 0o700); err != nil {
 		return fmt.Errorf("create archive dir %s: %w", archiveDir, err)
 	}
 	if err := checkNoSymlinkDir(archiveDir, "archive"); err != nil {
 		return err
+	}
+	if !archiveExisted {
+		if err := syncDirFn(sessionsDir); err != nil {
+			return fmt.Errorf("sync sessions dir %s after creating archive dir: %w", sessionsDir, err)
+		}
 	}
 
 	finalPath := archiveBundlePath(sessionsDir, auditID)

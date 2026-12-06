@@ -281,6 +281,12 @@ func TestPhase3EpistemicTierPromotionRefreshAndNoInheritance(t *testing.T) {
 				FindingIDs:   []string{idRefA, idRefB},
 				Models:       []string{"claude", "codex"},
 			},
+			{
+				ClusterID:    "cl-same-model",
+				RelationKind: types.RelationDuplicate,
+				FindingIDs:   []string{idSameModelA, idSameModelB},
+				Models:       []string{"slot1", "slot2"},
+			},
 		},
 	}
 
@@ -1305,6 +1311,196 @@ func TestPhase3RefreshEpistemicTierMatchesReplayOnForgedDigestAndMissingPredicat
 			repForced := ReplayAuditState(ReplayInput{AuditID: "aud_forced_" + tc.name, Enrichments: forcedMap, Evidence: evList})
 			if repForced.Verified || !strings.Contains(strings.Join(repForced.Mismatches, "\n"), "epistemic_tier CONFIRMED") {
 				t.Fatalf("%s: expected ReplayAuditState to reject EpistemicConfirmed consistently, got %+v", tc.name, repForced)
+			}
+		})
+	}
+}
+
+func TestPhase3LocationOnlyConsensusGroupDoesNotPromoteEpistemicTier(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 1, 0, 0, 0, time.UTC)
+
+	perModel := map[string]*types.RoundResult{
+		"claude": {
+			Verdict: types.VerdictFail,
+			Findings: []types.Finding{
+				{
+					ID:                     "F-100",
+					Stage:                  2,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "pkg/auth/handler.go:42",
+					Summary:                "Nil pointer dereference when session user is absent",
+					Evidence:               "handler.go:42 dereferences session.User without nil check",
+					CounterexampleOrImpact: "Request panics on anonymous call",
+				},
+			},
+		},
+		"codex": {
+			Verdict: types.VerdictFail,
+			Findings: []types.Finding{
+				{
+					ID:                     "F-200",
+					Stage:                  2,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "pkg/auth/handler.go:42",
+					Summary:                "Debug log prints raw Authorization bearer token",
+					Evidence:               "handler.go:42 logs req.Header.Get(Authorization)",
+					CounterexampleOrImpact: "Credential exposure in logs",
+				},
+			},
+		},
+	}
+
+	// Legacy ConsensusIssues groups both unrelated findings purely by overlapping stage + line
+	// location across >=2 distinct effective models, while AdvisoryLinks intentionally omits any
+	// duplicate/refinement relation between them.
+	locationOnlySynth := &types.SynthesizedReport{
+		UsedModels: map[string]string{
+			"claude": "anthropic/claude-opus-4-6",
+			"codex":  "openai/gpt-5.4",
+		},
+		ConsensusIssues: []types.CorrelationGroup{
+			{
+				ID:         "C-LOC-ONLY",
+				Location:   "pkg/auth/handler.go:42",
+				Stage:      2,
+				Severity:   types.SeverityHigh,
+				FindingIDs: []string{"claude:F-100", "codex:F-200"},
+				Models:     []string{"claude", "codex"},
+			},
+		},
+	}
+
+	idClaude := "fnd:r1:claude:F-100#1"
+	idCodex := "fnd:r1:codex:F-200#1"
+
+	out, _ := IngestRoundFindings(1, []string{"claude", "codex"}, perModel, locationOnlySynth, nil, now)
+
+	// Legacy CorrelationGroupID metadata remains intact, but epistemic tier MUST stay INFERRED.
+	if out[idClaude].Lineage.CorrelationGroupID != "C-LOC-ONLY" || out[idCodex].Lineage.CorrelationGroupID != "C-LOC-ONLY" {
+		t.Fatalf("expected legacy CorrelationGroupID C-LOC-ONLY preserved, got claude=%q codex=%q",
+			out[idClaude].Lineage.CorrelationGroupID, out[idCodex].Lineage.CorrelationGroupID)
+	}
+	if out[idClaude].EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("location-only ConsensusIssues claude finding must stay INFERRED, got %s", out[idClaude].EpistemicTier)
+	}
+	if out[idCodex].EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("location-only ConsensusIssues codex finding must stay INFERRED, got %s", out[idCodex].EpistemicTier)
+	}
+
+	// RefreshFindingEpistemicTiers MUST also keep (and downgrade stale) location-only findings to INFERRED.
+	staleMap := map[string]types.FindingEnrichment{
+		idClaude: out[idClaude],
+		idCodex:  out[idCodex],
+	}
+	staleClaude := staleMap[idClaude]
+	staleClaude.EpistemicTier = types.EpistemicStronglySupported
+	staleMap[idClaude] = staleClaude
+	RefreshFindingEpistemicTiers(staleMap, nil, locationOnlySynth)
+	if staleMap[idClaude].EpistemicTier != types.EpistemicInferred || staleMap[idCodex].EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("RefreshFindingEpistemicTiers must keep location-only findings INFERRED, got claude=%s codex=%s",
+			staleMap[idClaude].EpistemicTier, staleMap[idCodex].EpistemicTier)
+	}
+
+	// VerifyEvidenceRefs (updateVerifiedTargetEpistemicTier) without direct server evidence MUST NOT
+	// preserve STRONGLY_SUPPORTED solely from Lineage.CorrelationGroupID.
+	ws := t.TempDir()
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	inlineStale := out[idClaude]
+	inlineStale.Lineage.ClaimLocation = "inline:spec"
+	inlineStale.EpistemicTier = types.EpistemicStronglySupported
+	verRes := VerifyEvidenceRefs(ctx, VerifyRequest{
+		Sandbox:     sb,
+		SnapshotSHA: "snap-loc-only",
+		FindingIDs:  []string{idClaude},
+		Enrichments: map[string]types.FindingEnrichment{idClaude: inlineStale},
+		Now:         now,
+	})
+	if got := verRes.UpdatedEnrichments[idClaude].EpistemicTier; got != types.EpistemicInferred {
+		t.Fatalf("VerifyEvidenceRefs preserved STRONGLY_SUPPORTED from legacy CorrelationGroupID alone: got %s", got)
+	}
+
+	// Non-claim-specific (empty or single FindingID) or conflict-only AdvisoryLinks MUST NOT promote.
+	for _, tc := range []struct {
+		name string
+		link types.AdvisoryFindingRelation
+	}{
+		{
+			name: "empty_finding_ids_cluster_only",
+			link: types.AdvisoryFindingRelation{
+				ClusterID:    "cl-empty",
+				RelationKind: types.RelationDuplicate,
+				Location:     "pkg/auth/handler.go:42",
+				Stage:        2,
+				FindingIDs:   nil,
+				Models:       []string{"claude", "codex"},
+			},
+		},
+		{
+			name: "single_finding_id_only",
+			link: types.AdvisoryFindingRelation{
+				ClusterID:    "cl-single",
+				RelationKind: types.RelationDuplicate,
+				Location:     "pkg/auth/handler.go:42",
+				Stage:        2,
+				FindingIDs:   []string{"claude:F-100"},
+				Models:       []string{"claude", "codex"},
+			},
+		},
+		{
+			name: "conflict_relation",
+			link: types.AdvisoryFindingRelation{
+				ClusterID:    "cl-conf",
+				RelationKind: types.RelationConflict,
+				Location:     "pkg/auth/handler.go:42",
+				Stage:        2,
+				FindingIDs:   []string{"claude:F-100", "codex:F-200"},
+				Models:       []string{"claude", "codex"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enr := out[idClaude]
+			enr.ClusterID = tc.link.ClusterID
+			badSynth := &types.SynthesizedReport{
+				UsedModels:      locationOnlySynth.UsedModels,
+				ConsensusIssues: locationOnlySynth.ConsensusIssues,
+				AdvisoryLinks:   []types.AdvisoryFindingRelation{tc.link},
+			}
+			if got := ComputeFindingEpistemicTier(enr, nil, badSynth); got != types.EpistemicInferred {
+				t.Fatalf("%s: expected INFERRED, got %s", tc.name, got)
+			}
+		})
+	}
+
+	// Positive controls: explicit claim-specific RelationDuplicate and RelationRefinement across
+	// >=2 distinct effective models promote both linked findings to STRONGLY_SUPPORTED.
+	for _, kind := range []types.FindingRelationKind{types.RelationDuplicate, types.RelationRefinement} {
+		t.Run("explicit_"+string(kind), func(t *testing.T) {
+			linkedSynth := &types.SynthesizedReport{
+				UsedModels:      locationOnlySynth.UsedModels,
+				ConsensusIssues: locationOnlySynth.ConsensusIssues,
+				AdvisoryLinks: []types.AdvisoryFindingRelation{
+					{
+						ClusterID:    "cl-" + string(kind),
+						RelationKind: kind,
+						Location:     "pkg/auth/handler.go:42",
+						Stage:        2,
+						FindingIDs:   []string{"claude:F-100", "codex:F-200"},
+						Models:       []string{"claude", "codex"},
+					},
+				},
+			}
+			linkedOut, _ := IngestRoundFindings(1, []string{"claude", "codex"}, perModel, linkedSynth, nil, now)
+			if linkedOut[idClaude].EpistemicTier != types.EpistemicStronglySupported ||
+				linkedOut[idCodex].EpistemicTier != types.EpistemicStronglySupported {
+				t.Fatalf("explicit %s across 2 distinct models expected STRONGLY_SUPPORTED, got claude=%s codex=%s",
+					kind, linkedOut[idClaude].EpistemicTier, linkedOut[idCodex].EpistemicTier)
 			}
 		})
 	}

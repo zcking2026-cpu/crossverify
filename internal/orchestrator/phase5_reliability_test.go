@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -2785,4 +2786,829 @@ func TestPhase5NativeWorkspaceWideV2DetectsExecutableModeDrift(t *testing.T) {
 	if err != nil || getT1.Task == nil || getT1.Task.Status != types.TaskReReviewPending || !getT1.Task.DriftDetected {
 		t.Fatalf("expected VERIFIED Task 1 transitioned to TaskReReviewPending with DriftDetected=true, got resp=%+v err=%v", getT1, err)
 	}
+}
+
+func TestPhase5NativeDirtyTrackedEditCommittedWithChmodRejected(t *testing.T) {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
+		t.Skip("git binary not found")
+	}
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{
+		"app.go":    "package app\nfunc Run() string { return \"bug_v1\" }\n",
+		"script.sh": "#!/bin/sh\necho ok\n",
+	})
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, gerr := cmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gerr, string(out))
+		}
+	}
+	runGit("config", "core.autocrlf", "false")
+
+	cfg := testConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			raw, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+			if strings.Contains(string(raw), "fixed_v2") {
+				reqText := "F-001: Fix app.go return value"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Fix app.go return value", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent PASS review covering app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "bug_v1 present",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix app.go", Status: "MISSING", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:2",
+					Summary:  "Returns bug_v1",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	orig1, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Native dirty tracked edit + commit chmod drift (task 1)",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || orig1.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig1): resp=%+v err=%v", orig1, err)
+	}
+	created1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig1.AuditID,
+		Title:            "Fix app.go return value",
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create 1): %v", err)
+	}
+	if created1.Task.BaselineSnapshotFormat != taskSnapshotFormatV2Native {
+		t.Fatalf("expected BaselineSnapshotFormat=%q, got %q", taskSnapshotFormatV2Native, created1.Task.BaselineSnapshotFormat)
+	}
+
+	orig2, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Native dirty tracked edit + commit chmod drift (task 2)",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || orig2.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig2): resp=%+v err=%v", orig2, err)
+	}
+	created2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig2.AuditID,
+		Title:            "Fix app.go return value",
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create 2): %v", err)
+	}
+
+	// Edit app.go and leave it DIRTY (unstaged!) so ImplementedFileHashes["app.go"] is raw SHA-256!
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_v2\" }\n"), 0o600); err != nil {
+		t.Fatalf("write dirty app.go fixed_v2: %v", err)
+	}
+
+	impl1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig1.AuditID,
+		TaskID:           created1.Task.ID,
+		ExpectedRevision: created1.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update 1 IMPLEMENTED): %v", err)
+	}
+	if impl1.Task.ImplementedSnapshotFormat != taskSnapshotFormatV2Native {
+		t.Fatalf("expected ImplementedSnapshotFormat=%q on Task 1, got %q", taskSnapshotFormatV2Native, impl1.Task.ImplementedSnapshotFormat)
+	}
+	if !isRawSHA256Hex(impl1.Task.ImplementedFileHashes["app.go"]) {
+		t.Fatalf("expected dirty app.go recorded as raw SHA-256, got %q", impl1.Task.ImplementedFileHashes["app.go"])
+	}
+
+	impl2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig2.AuditID,
+		TaskID:           created2.Task.ID,
+		ExpectedRevision: created2.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update 2 IMPLEMENTED): %v", err)
+	}
+	if impl2.Task.ImplementedSnapshotFormat != taskSnapshotFormatV2Native {
+		t.Fatalf("expected ImplementedSnapshotFormat=%q on Task 2, got %q", taskSnapshotFormatV2Native, impl2.Task.ImplementedSnapshotFormat)
+	}
+
+	// Independent PASS re-review BEFORE commit+chmod -> verifies Task 1 cleanly.
+	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + created1.Task.ID + " " + created2.Task.ID,
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rr.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+	}
+	ver1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig1.AuditID,
+		TaskID:           created1.Task.ID,
+		ExpectedRevision: impl1.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	})
+	if err != nil || ver1.Task == nil || ver1.Task.Status != types.TaskVerified {
+		t.Fatalf("Tasks(verify 1) before commit+chmod failed: resp=%+v err=%v", ver1, err)
+	}
+
+	// Counterexample: commit exact same app.go bytes TOGETHER with `git update-index --chmod=+x script.sh` (100644 -> 100755)!
+	runGit("add", "app.go")
+	runGit("update-index", "--chmod=+x", "script.sh")
+	runGit("commit", "-q", "-m", "commit app.go and chmod +x script.sh")
+
+	// 1. Task 2 verify MUST reject at F-006 with ErrSnapshotMaterializationMismatch!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig2.AuditID,
+		TaskID:           created2.Task.ID,
+		ExpectedRevision: impl2.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	}); !errors.Is(err, collab.ErrSnapshotMaterializationMismatch) {
+		t.Fatalf("expected F-006 ErrSnapshotMaterializationMismatch when dirty v2_native edit committed with chmod +x, got %v", err)
+	}
+
+	// 2. Task 1 (verified before commit+chmod) MUST transition to TaskReReviewPending on GetStatus!
+	stDrift, err := svc.GetStatus(ctx, orig1.AuditID, 0, nil)
+	if err != nil {
+		t.Fatalf("GetStatus(orig1): %v", err)
+	}
+	if stDrift.CollaborationState != types.CollabReReviewPending {
+		t.Fatalf("expected CollabReReviewPending after commit+chmod drift, got %s", stDrift.CollaborationState)
+	}
+	getT1, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: orig1.AuditID, TaskID: created1.Task.ID})
+	if err != nil || getT1.Task == nil || getT1.Task.Status != types.TaskReReviewPending || !getT1.Task.DriftDetected {
+		t.Fatalf("expected VERIFIED Task 1 transitioned to TaskReReviewPending with DriftDetected=true, got resp=%+v err=%v", getT1, err)
+	}
+}
+
+func TestPhase5HelperGitSubmoduleVerify(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE5_GIT_SUBMODULE") != "1" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getwd error: %v\n", err)
+		os.Exit(2)
+	}
+	if orig := os.Getenv("PHASE5_SUBMOD_LIVE_WS"); orig != "" {
+		normOrig, _ := filepath.EvalSymlinks(orig)
+		normCWD, _ := filepath.EvalSymlinks(cwd)
+		if strings.EqualFold(normOrig, normCWD) {
+			fmt.Fprintf(os.Stderr, "expected materialized snapshot dir, got live workspace %s\n", cwd)
+			os.Exit(3)
+		}
+	}
+	appRaw, err := os.ReadFile(filepath.Join(cwd, "app.go"))
+	if err != nil || !strings.Contains(string(appRaw), "fixed_submod_v2") {
+		fmt.Fprintf(os.Stderr, "app.go mismatch: err=%v content=%q\n", err, string(appRaw))
+		os.Exit(4)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "submod")); !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "expected 160000 submodule directory to be excluded from materialized dir, err=%v\n", err)
+		os.Exit(5)
+	}
+	fmt.Fprintln(os.Stdout, "phase5 git submodule command verify ok")
+	os.Exit(0)
+}
+
+func TestPhase5GitSubmoduleCommandVerifyAndDrift(t *testing.T) {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
+		t.Skip("git binary not found")
+	}
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	childDir := t.TempDir()
+	initTestGitWorkspace(t, childDir, map[string]string{
+		"sub.txt": "sub_v1\n",
+	})
+
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{
+		"app.go": "package app\nfunc Run() string { return \"bug_submod_v1\" }\n",
+	})
+	runGitDir := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, gerr := cmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git -C %s %v failed: %v\n%s", dir, args, gerr, string(out))
+		}
+	}
+	runGitDir(ws, "config", "core.autocrlf", "false")
+	runGitDir(ws, "-c", "protocol.file.allow=always", "submodule", "add", childDir, "submod")
+	runGitDir(ws, "commit", "-q", "-m", "add initialized submodule")
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE5_GIT_SUBMODULE", "1")
+	t.Setenv("PHASE5_SUBMOD_LIVE_WS", ws)
+
+	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+	addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
+		"submod_cmd": {
+			Cmd:            []string{exePath, "-test.run=^TestPhase5HelperGitSubmoduleVerify$"},
+			TimeoutSeconds: 20,
+			ExecutionSafe:  true,
+		},
+	})
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			raw, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+			if strings.Contains(string(raw), "fixed_submod_v2") {
+				reqText := "F-001: Fix app.go in repo with initialized submodule"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Fix app.go in repo with initialized submodule", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent PASS review covering app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "bug_submod_v1 present",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix app.go", Status: "MISSING", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:2",
+					Summary:  "Returns bug_submod_v1",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	orig, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Command verify with initialized submodule",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || orig.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", orig, err)
+	}
+	dec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    orig.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix app.go",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	created, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig.AuditID,
+		Title:            "Fix app.go in repo with initialized submodule",
+		DecisionID:       dec.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		VerificationMode: types.TaskVerifyServerCommandAndReview,
+		VerifyCommandIDs: []string{"submod_cmd"},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create): %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_submod_v2\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go fixed_submod_v2: %v", err)
+	}
+	impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: created.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update IMPLEMENTED): %v", err)
+	}
+
+	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + created.Task.ID,
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rr.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+	}
+
+	verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: impl.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	})
+	if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified || verResp.CollaborationState != types.CollabVerified {
+		t.Fatalf("expected command-backed verify with submodule to reach TaskVerified + CollabVerified, got resp=%+v err=%v", verResp, err)
+	}
+
+	// Advance submodule commit in parent -> GetStatus MUST detect drift via v2: fingerprint!
+	subWorktree := filepath.Join(ws, "submod")
+	runGitDir(subWorktree, "config", "user.email", "test@example.com")
+	runGitDir(subWorktree, "config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(subWorktree, "sub.txt"), []byte("sub_v2\n"), 0o600); err != nil {
+		t.Fatalf("write sub.txt v2: %v", err)
+	}
+	runGitDir(subWorktree, "add", "sub.txt")
+	runGitDir(subWorktree, "commit", "-q", "-m", "advance submodule HEAD")
+	runGitDir(ws, "add", "submod")
+	runGitDir(ws, "commit", "-q", "-m", "advance submodule gitlink in parent")
+
+	stDrift, err := svc.GetStatus(ctx, orig.AuditID, 0, nil)
+	if err != nil {
+		t.Fatalf("GetStatus after submodule advance: %v", err)
+	}
+	if stDrift.CollaborationState != types.CollabReReviewPending {
+		t.Fatalf("expected CollabReReviewPending after submodule commit advance, got %s", stDrift.CollaborationState)
+	}
+	getT, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: orig.AuditID, TaskID: created.Task.ID})
+	if err != nil || getT.Task == nil || getT.Task.Status != types.TaskReReviewPending || !getT.Task.DriftDetected {
+		t.Fatalf("expected TaskReReviewPending + DriftDetected=true after submodule commit advance, got resp=%+v err=%v", getT, err)
+	}
+}
+
+func TestPhase5HelperGitSparseVerify(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE5_GIT_SPARSE") != "1" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getwd error: %v\n", err)
+		os.Exit(2)
+	}
+	if orig := os.Getenv("PHASE5_SPARSE_LIVE_WS"); orig != "" {
+		normOrig, _ := filepath.EvalSymlinks(orig)
+		normCWD, _ := filepath.EvalSymlinks(cwd)
+		if strings.EqualFold(normOrig, normCWD) {
+			fmt.Fprintf(os.Stderr, "expected materialized snapshot dir, got live workspace %s\n", cwd)
+			os.Exit(3)
+		}
+	}
+	appRaw, err := os.ReadFile(filepath.Join(cwd, "app.go"))
+	if err != nil || !strings.Contains(string(appRaw), "fixed_sparse_v2") {
+		fmt.Fprintf(os.Stderr, "app.go mismatch: err=%v content=%q\n", err, string(appRaw))
+		os.Exit(4)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "checkedout", "keep.go")); err != nil {
+		fmt.Fprintf(os.Stderr, "expected checkedout/keep.go materialized: %v\n", err)
+		os.Exit(5)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "omitted", "hidden.go")); !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "expected sparse-omitted omitted/hidden.go absent in materialized dir, err=%v\n", err)
+		os.Exit(6)
+	}
+	fmt.Fprintln(os.Stdout, "phase5 git sparse-checkout command verify ok")
+	os.Exit(0)
+}
+
+func TestPhase5GitSparseCheckoutCommandVerify(t *testing.T) {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
+		t.Skip("git binary not found")
+	}
+	ctx := context.Background()
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{
+		"app.go":             "package app\nfunc Run() string { return \"bug_sparse_v1\" }\n",
+		"checkedout/keep.go": "package checkedout\nfunc Keep() string { return \"keep\" }\n",
+		"omitted/hidden.go":  "package omitted\nfunc Hidden() string { return \"hidden\" }\n",
+	})
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, gerr := cmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gerr, string(out))
+		}
+	}
+	runGit("config", "core.autocrlf", "false")
+	runGit("sparse-checkout", "init", "--cone")
+	runGit("sparse-checkout", "set", "checkedout")
+	if _, serr := os.Stat(filepath.Join(ws, "omitted", "hidden.go")); !os.IsNotExist(serr) {
+		t.Fatalf("expected sparse-checkout to omit omitted/hidden.go from worktree, stat=%v", serr)
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE5_GIT_SPARSE", "1")
+	t.Setenv("PHASE5_SPARSE_LIVE_WS", ws)
+
+	cfg := testConfig()
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+	addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
+		"sparse_cmd": {
+			Cmd:            []string{exePath, "-test.run=^TestPhase5HelperGitSparseVerify$"},
+			TimeoutSeconds: 20,
+			ExecutionSafe:  true,
+		},
+	})
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			raw, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+			if strings.Contains(string(raw), "fixed_sparse_v2") {
+				reqText := "F-001: Fix app.go in sparse-checkout repo"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Fix app.go in sparse-checkout repo", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent PASS review covering app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "bug_sparse_v1 present",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix app.go", Status: "MISSING", Evidence: "app.go:1-2"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "app.go:2",
+					Summary:  "Returns bug_sparse_v1",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	orig, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Command verify with git sparse-checkout",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || orig.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", orig, err)
+	}
+	dec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    orig.AuditID,
+		FindingIDs: []string{"F-001"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Fix app.go",
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	created, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          orig.AuditID,
+		Title:            "Fix app.go in sparse-checkout repo",
+		DecisionID:       dec.Decision.ID,
+		FindingIDs:       []string{"F-001"},
+		VerificationMode: types.TaskVerifyServerCommandAndReview,
+		VerifyCommandIDs: []string{"sparse_cmd"},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(create): %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_sparse_v2\" }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go fixed_sparse_v2: %v", err)
+	}
+	impl, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: created.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(update IMPLEMENTED): %v", err)
+	}
+
+	rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent re-review for " + created.Task.ID,
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rr.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+	}
+
+	verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          orig.AuditID,
+		TaskID:           created.Task.ID,
+		ExpectedRevision: impl.Task.Revision,
+		ReReviewAuditID:  rr.AuditID,
+	})
+	if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified || verResp.CollaborationState != types.CollabVerified {
+		t.Fatalf("expected command-backed verify with sparse-checkout to reach TaskVerified + CollabVerified, got resp=%+v err=%v", verResp, err)
+	}
+}
+
+func TestPhase5ArchiveCorruptReReviewCollabFailsClosed(t *testing.T) {
+	ctx := context.Background()
+
+	setupCorruptCollabVerifyCase := func(t *testing.T) (*Service, string, string, string, uint64, string) {
+		t.Helper()
+		sessionsDir := t.TempDir()
+		store, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		ws := t.TempDir()
+		initTestGitWorkspace(t, ws, map[string]string{
+			"app.go": "package app\nfunc Check() string { return \"bug_v1\" }\n",
+		})
+
+		cfg := testConfig()
+		var modePass atomic.Bool
+		reg := engine.NewRegistry()
+		reg.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+				if modePass.Load() {
+					reqText := "F-001: fix Check in app.go"
+					if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+						reqText = fmt.Sprintf("%s (F-001): Archive corrupt collab check", tid)
+					}
+					res := &types.RoundResult{
+						Verdict:            types.VerdictPass,
+						Summary:            "Independent PASS review covering app.go",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					}
+					return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "bug_v1 present",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix Check", Status: "MISSING", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Location: "app.go:2",
+						Summary:  "Returns bug_v1",
+						Status:   types.StatusOpen,
+					}},
+				}
+				return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+			},
+		})
+
+		svc := New(cfg, store, reg, prompts.NewBuilder(""))
+		liveAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Live audit waiting on archived re-review with collab_json",
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit(live): %v", err)
+		}
+		liveTask, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "create",
+			AuditID:          liveAudit.AuditID,
+			Title:            "Archive corrupt collab check",
+			AffectedFiles:    []string{"app.go"},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+		})
+		if err != nil {
+			t.Fatalf("Tasks(create): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Check() string { return \"fixed_v2\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go fixed_v2: %v", err)
+		}
+		liveImpl, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "update",
+			AuditID:          liveAudit.AuditID,
+			TaskID:           liveTask.Task.ID,
+			ExpectedRevision: liveTask.Task.Revision,
+			Status:           types.TaskImplemented,
+		})
+		if err != nil {
+			t.Fatalf("Tasks(update IMPLEMENTED): %v", err)
+		}
+
+		modePass.Store(true)
+		rrPass, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Independent re-review for " + liveTask.Task.ID,
+			AuditType:     types.AuditCodeDelivery,
+			DeliveryMode:  types.DeliveryPreCommit,
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			HostCommandOutputs: []types.HostCommandOutput{
+				{Command: "go test ./...", ExitCode: 0},
+			},
+			WaitSeconds: intPtr(10),
+		}, "", nil)
+		if err != nil || rrPass.Verdict != types.VerdictPass {
+			t.Fatalf("StartAudit(rrPass): resp=%+v err=%v", rrPass, err)
+		}
+		// Materialize a collab sidecar for rrPass so the sidecar/bundle includes valid collab state.
+		if _, cerr := svc.collabStore.UpdateTx(rrPass.AuditID, func(st *persistence.CollabState) error {
+			st.AuditID = rrPass.AuditID
+			st.CollaborationState = types.CollabVerified
+			return nil
+		}); cerr != nil {
+			t.Fatalf("UpdateTx(collab rrPass): %v", cerr)
+		}
+		return svc, sessionsDir, liveAudit.AuditID, liveTask.Task.ID, liveImpl.Task.Revision, rrPass.AuditID
+	}
+
+	t.Run("archived_tampered_collab_json_fails_closed", func(t *testing.T) {
+		svc, sessionsDir, liveAuditID, liveTaskID, liveRev, rrAuditID := setupCorruptCollabVerifyCase(t)
+		if _, err := session.ArchiveAuditSession(sessionsDir, rrAuditID, time.Now().UTC()); err != nil {
+			t.Fatalf("ArchiveAuditSession(rrPass): %v", err)
+		}
+
+		bundlePath := filepath.Join(sessionsDir, "archive", rrAuditID+".bundle.json")
+		rawBundle, err := os.ReadFile(bundlePath)
+		if err != nil {
+			t.Fatalf("ReadFile(bundle): %v", err)
+		}
+		var bundle session.ArchivedAuditBundle
+		if err := json.Unmarshal(rawBundle, &bundle); err != nil {
+			t.Fatalf("Unmarshal(bundle): %v", err)
+		}
+		if len(bundle.CollabJSON) == 0 {
+			t.Fatal("expected archived re-review bundle to include non-empty collab_json")
+		}
+		// Tamper collab_json payload inside the archive bundle (leaving session_json intact).
+		bundle.CollabJSON = json.RawMessage(`{"audit_id":"tampered_corrupt_collab"}`)
+		tamperedBytes, err := json.MarshalIndent(bundle, "", "  ")
+		if err != nil {
+			t.Fatalf("Marshal tampered bundle: %v", err)
+		}
+		if err := os.WriteFile(bundlePath, tamperedBytes, 0o600); err != nil {
+			t.Fatalf("write tampered bundle: %v", err)
+		}
+
+		if _, verr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "verify",
+			AuditID:          liveAuditID,
+			TaskID:           liveTaskID,
+			ExpectedRevision: liveRev,
+			ReReviewAuditID:  rrAuditID,
+		}); verr == nil {
+			t.Fatalf("expected verify_tasks(verify) to fail closed when archived ReReviewAuditID collab_json is tampered/corrupt")
+		}
+		afterGet, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:  "get",
+			AuditID: liveAuditID,
+			TaskID:  liveTaskID,
+		})
+		if err != nil || afterGet.Task == nil || afterGet.Task.Status != types.TaskImplemented {
+			t.Fatalf("expected task to remain TaskImplemented after failed verify, got resp=%+v err=%v", afterGet, err)
+		}
+	})
+
+	t.Run("live_corrupt_collab_sidecar_fails_closed", func(t *testing.T) {
+		svc, sessionsDir, liveAuditID, liveTaskID, liveRev, rrAuditID := setupCorruptCollabVerifyCase(t)
+		collabPath := filepath.Join(sessionsDir, "collab", rrAuditID+".json")
+		if err := os.WriteFile(collabPath, []byte(`{"audit_id": CORRUPT_JSON`), 0o600); err != nil {
+			t.Fatalf("corrupt live collab sidecar: %v", err)
+		}
+
+		if _, verr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "verify",
+			AuditID:          liveAuditID,
+			TaskID:           liveTaskID,
+			ExpectedRevision: liveRev,
+			ReReviewAuditID:  rrAuditID,
+		}); verr == nil {
+			t.Fatalf("expected verify_tasks(verify) to fail closed when live ReReviewAuditID collab sidecar is corrupt")
+		}
+		afterGet, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:  "get",
+			AuditID: liveAuditID,
+			TaskID:  liveTaskID,
+		})
+		if err != nil || afterGet.Task == nil || afterGet.Task.Status != types.TaskImplemented {
+			t.Fatalf("expected task to remain TaskImplemented after failed verify, got resp=%+v err=%v", afterGet, err)
+		}
+	})
 }

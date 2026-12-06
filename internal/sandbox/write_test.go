@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -612,6 +613,501 @@ func TestAtomicPromotionVerifiedBackupAndRollbackWithConflicts(t *testing.T) {
 			t.Fatalf("user CONFLICTED file d_conflict.go was overwritten! got=%q want=%q err=%v", string(b), string(userContent), err)
 		}
 	})
+}
+
+func TestClassifyAndRollbackDirectoryConflictPreservesDirectoryAndRestoresSiblings(t *testing.T) {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	origMod := []byte("mod-v1\n")
+	origDel := []byte("del-v1\n")
+	origApplied := []byte("applied-v1\n")
+	origUnchanged := []byte("unchanged-v1\n")
+	for rel, data := range map[string][]byte{
+		"mod_to_dir.go":        origMod,
+		"del_to_dir.go":        origDel,
+		"applied_sibling.go":   origApplied,
+		"unchanged_sibling.go": origUnchanged,
+	} {
+		if err := os.WriteFile(filepath.Join(ws, rel), data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	sb, err := New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	edits := []types.FileEditOp{
+		{Path: "mod_to_dir.go", Action: "modify", Content: "mod-v2\n"},
+		{Path: "create_to_dir.go", Action: "create", Content: "create-v2\n"},
+		{Path: "del_to_dir.go", Action: "delete"},
+		{Path: "applied_sibling.go", Action: "modify", Content: "applied-v2\n"},
+		{Path: "unchanged_sibling.go", Action: "modify", Content: "unchanged-v2\n"},
+	}
+	norm, targets, err := ValidateAndNormalizeFileEdits(sb, edits)
+	if err != nil {
+		t.Fatalf("ValidateAndNormalizeFileEdits: %v", err)
+	}
+	_, _, preHashes, postHashes, err := ComputeBaseManifestAndStagedPatchSHA(sb, norm)
+	if err != nil {
+		t.Fatalf("ComputeBaseManifestAndStagedPatchSHA: %v", err)
+	}
+	bundlePath := filepath.Join(parent, "dir-conflict-bundle.json")
+	_, bundleSHA, err := CreateVerifiedBackupBundle(sb, targets, bundlePath)
+	if err != nil {
+		t.Fatalf("CreateVerifiedBackupBundle: %v", err)
+	}
+
+	// Simulate promotion + external directories replacing mod/create/delete targets.
+	if err := os.WriteFile(filepath.Join(ws, "applied_sibling.go"), []byte("applied-v2\n"), 0o600); err != nil {
+		t.Fatalf("write applied_sibling.go: %v", err)
+	}
+	_ = os.Remove(filepath.Join(ws, "mod_to_dir.go"))
+	_ = os.Remove(filepath.Join(ws, "del_to_dir.go"))
+	for _, dirRel := range []string{"mod_to_dir.go", "create_to_dir.go", "del_to_dir.go"} {
+		dirPath := filepath.Join(ws, dirRel)
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dirRel, err)
+		}
+		if err := os.WriteFile(filepath.Join(dirPath, "nested.txt"), []byte("keep-"+dirRel+"\n"), 0o600); err != nil {
+			t.Fatalf("write nested file in %s: %v", dirRel, err)
+		}
+	}
+
+	intent := types.PromotionIntent{
+		AttemptID:               "att-dir-conflict",
+		Status:                  types.PromotionIntentInterrupted,
+		TargetFiles:             targets,
+		PreWriteHashes:          preHashes,
+		ExpectedPostWriteHashes: postHashes,
+		BackupBundlePath:        bundlePath,
+		BackupBundleSHA256:      bundleSHA,
+	}
+
+	classified, err := ClassifyPromotionTargets(sb, intent)
+	if err != nil {
+		t.Fatalf("ClassifyPromotionTargets with directory conflicts failed: %v", err)
+	}
+	byPath := map[string]types.PromotionRecoveryEntry{}
+	for _, e := range classified {
+		byPath[e.Path] = e
+	}
+	for _, dirRel := range []string{"mod_to_dir.go", "create_to_dir.go", "del_to_dir.go"} {
+		e := byPath[dirRel]
+		if e.Classification != "CONFLICTED" || e.LiveSHA != DirectoryFileHashMarker {
+			t.Fatalf("expected directory target %q CONFLICTED with %s, got %+v", dirRel, DirectoryFileHashMarker, e)
+		}
+	}
+	if byPath["applied_sibling.go"].Classification != "APPLIED" {
+		t.Fatalf("expected applied_sibling.go APPLIED, got %+v", byPath["applied_sibling.go"])
+	}
+	if byPath["unchanged_sibling.go"].Classification != "UNCHANGED" {
+		t.Fatalf("expected unchanged_sibling.go UNCHANGED, got %+v", byPath["unchanged_sibling.go"])
+	}
+
+	entries, hasConflicts, err := RollbackFromVerifiedBackupBundle(sb, intent)
+	if err != nil {
+		t.Fatalf("RollbackFromVerifiedBackupBundle with directory conflicts failed: %v", err)
+	}
+	if !hasConflicts || len(entries) != 5 {
+		t.Fatalf("expected hasConflicts=true and 5 entries, got hasConflicts=%v entries=%+v", hasConflicts, entries)
+	}
+
+	// Eligible APPLIED sibling restored, UNCHANGED sibling untouched, and directories preserved intact.
+	if b, err := os.ReadFile(filepath.Join(ws, "applied_sibling.go")); err != nil || !bytes.Equal(b, origApplied) {
+		t.Fatalf("applied_sibling.go not rolled back: %q err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(filepath.Join(ws, "unchanged_sibling.go")); err != nil || !bytes.Equal(b, origUnchanged) {
+		t.Fatalf("unchanged_sibling.go altered: %q err=%v", string(b), err)
+	}
+	for _, dirRel := range []string{"mod_to_dir.go", "create_to_dir.go", "del_to_dir.go"} {
+		info, lerr := os.Lstat(filepath.Join(ws, dirRel))
+		if lerr != nil || !info.IsDir() {
+			t.Fatalf("conflicted directory %q not preserved: info=%v err=%v", dirRel, info, lerr)
+		}
+		if b, err := os.ReadFile(filepath.Join(ws, dirRel, "nested.txt")); err != nil || string(b) != "keep-"+dirRel+"\n" {
+			t.Fatalf("nested content inside conflicted directory %q altered: %q err=%v", dirRel, string(b), err)
+		}
+	}
+
+	// Symlink targets must still fail closed without following symlinks.
+	t.Run("symlink_target_still_fails_closed", func(t *testing.T) {
+		symParent := t.TempDir()
+		symWS := filepath.Join(symParent, "ws")
+		if err := os.MkdirAll(symWS, 0o755); err != nil {
+			t.Fatalf("mkdir symWS: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(symWS, "real.go"), []byte("v1\n"), 0o600); err != nil {
+			t.Fatalf("write real.go: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(symWS, "other.go"), []byte("other\n"), 0o600); err != nil {
+			t.Fatalf("write other.go: %v", err)
+		}
+		symSB, err := New(symWS, nil, nil)
+		if err != nil {
+			t.Fatalf("New symSB: %v", err)
+		}
+		symEdits := []types.FileEditOp{{Path: "real.go", Action: "modify", Content: "v2\n"}}
+		symNorm, symTargets, err := ValidateAndNormalizeFileEdits(symSB, symEdits)
+		if err != nil {
+			t.Fatalf("ValidateAndNormalizeFileEdits: %v", err)
+		}
+		_, _, symPre, symPost, err := ComputeBaseManifestAndStagedPatchSHA(symSB, symNorm)
+		if err != nil {
+			t.Fatalf("ComputeBaseManifestAndStagedPatchSHA: %v", err)
+		}
+		symBundle := filepath.Join(symParent, "bundle.json")
+		_, symBundleSHA, err := CreateVerifiedBackupBundle(symSB, symTargets, symBundle)
+		if err != nil {
+			t.Fatalf("CreateVerifiedBackupBundle: %v", err)
+		}
+		_ = os.Remove(filepath.Join(symWS, "real.go"))
+		if !createSymlinkOrSkip(t, filepath.Join(symWS, "other.go"), filepath.Join(symWS, "real.go")) {
+			t.Skip("symlink creation unavailable")
+		}
+		symIntent := types.PromotionIntent{
+			AttemptID:               "att-sym",
+			Status:                  types.PromotionIntentInterrupted,
+			TargetFiles:             symTargets,
+			PreWriteHashes:          symPre,
+			ExpectedPostWriteHashes: symPost,
+			BackupBundlePath:        symBundle,
+			BackupBundleSHA256:      symBundleSHA,
+		}
+		if _, err := ClassifyPromotionTargets(symSB, symIntent); err == nil {
+			t.Fatal("expected symlink target to fail closed in ClassifyPromotionTargets")
+		}
+		if _, _, err := RollbackFromVerifiedBackupBundle(symSB, symIntent); err == nil {
+			t.Fatal("expected symlink target to fail closed in RollbackFromVerifiedBackupBundle")
+		}
+	})
+}
+
+func TestExpectedPostWriteModesAndPermissionConflictPreservation(t *testing.T) {
+	// Platform-independent POSIX permission comparison check.
+	if classifyModeConflict(0o644, 0o644) {
+		t.Fatal("identical modes 0644/0644 reported conflict")
+	}
+	if classifyModeConflict(0o100644, 0o644) {
+		t.Fatal("masked 0100644/0644 should not report conflict")
+	}
+	if !classifyModeConflict(0o644, 0o755) || !classifyModeConflict(0o755, 0o644) {
+		t.Fatal("expected 0644 vs 0755 to report mode conflict")
+	}
+
+	t.Run("compute_expected_post_write_modes_and_validation", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "script.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write script.sh: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "plain.txt"), []byte("plain\n"), 0o644); err != nil {
+			t.Fatalf("write plain.txt: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "remove.txt"), []byte("del\n"), 0o600); err != nil {
+			t.Fatalf("write remove.txt: %v", err)
+		}
+
+		sb, err := New(ws, nil, nil)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		edits := []types.FileEditOp{
+			{Path: "script.sh", Action: "modify", Content: "#!/bin/sh\necho hi\n"},
+			{Path: "plain.txt", Action: "modify", Content: "plain2\n"},
+			{Path: "created.sh", Action: "create", Content: "#!/bin/sh\n"},
+			{Path: "remove.txt", Action: "delete"},
+		}
+		modes, err := ComputeExpectedPostWriteModes(sb, edits)
+		if err != nil {
+			t.Fatalf("ComputeExpectedPostWriteModes: %v", err)
+		}
+		if modes["created.sh"] != 0o644 {
+			t.Fatalf("expected created.sh mode 0644, got %#o", modes["created.sh"])
+		}
+		if _, hasDel := modes["remove.txt"]; hasDel {
+			t.Fatalf("deleted target should not appear in ExpectedPostWriteModes: %+v", modes)
+		}
+		if _, hasPlain := modes["plain.txt"]; !hasPlain {
+			t.Fatalf("missing plain.txt in ExpectedPostWriteModes: %+v", modes)
+		}
+		if runtime.GOOS != "windows" {
+			if modes["script.sh"] != 0o755 {
+				t.Fatalf("expected script.sh mode 0755 on Unix, got %#o", modes["script.sh"])
+			}
+			if modes["plain.txt"] != 0o644 {
+				t.Fatalf("expected plain.txt mode 0644 on Unix, got %#o", modes["plain.txt"])
+			}
+		}
+
+		if _, err := ComputeExpectedPostWriteModes(nil, edits); err == nil {
+			t.Fatal("expected nil sandbox error")
+		}
+		if _, err := ComputeExpectedPostWriteModes(sb, []types.FileEditOp{{Path: "script.sh", Action: "create", Content: "x"}}); err == nil {
+			t.Fatal("expected create-on-existing error")
+		}
+		if _, err := ComputeExpectedPostWriteModes(sb, []types.FileEditOp{{Path: "missing.txt", Action: "modify", Content: "x"}}); err == nil {
+			t.Fatal("expected modify-on-absent error")
+		}
+	})
+
+	t.Run("mode_conflict_cross_platform_and_legacy_fallback", func(t *testing.T) {
+		parent := t.TempDir()
+		ws := filepath.Join(parent, "ws")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatalf("mkdir ws: %v", err)
+		}
+		origScript := []byte("#!/bin/sh\necho v1\n")
+		origSibling := []byte("package main\nconst V = 1\n")
+		if err := os.WriteFile(filepath.Join(ws, "script.sh"), origScript, 0o644); err != nil {
+			t.Fatalf("write script.sh: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "sibling.go"), origSibling, 0o644); err != nil {
+			t.Fatalf("write sibling.go: %v", err)
+		}
+		sb, err := New(ws, nil, nil)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		edits := []types.FileEditOp{
+			{Path: "script.sh", Action: "modify", Content: "#!/bin/sh\necho v2\n"},
+			{Path: "created.sh", Action: "create", Content: "#!/bin/sh\necho new\n"},
+			{Path: "sibling.go", Action: "modify", Content: "package main\nconst V = 2\n"},
+		}
+		norm, targets, err := ValidateAndNormalizeFileEdits(sb, edits)
+		if err != nil {
+			t.Fatalf("ValidateAndNormalizeFileEdits: %v", err)
+		}
+		_, _, preHashes, postHashes, err := ComputeBaseManifestAndStagedPatchSHA(sb, norm)
+		if err != nil {
+			t.Fatalf("ComputeBaseManifestAndStagedPatchSHA: %v", err)
+		}
+		expModes, err := ComputeExpectedPostWriteModes(sb, norm)
+		if err != nil {
+			t.Fatalf("ComputeExpectedPostWriteModes: %v", err)
+		}
+		bundlePath := filepath.Join(parent, "mode-bundle.json")
+		_, bundleSHA, err := CreateVerifiedBackupBundle(sb, targets, bundlePath)
+		if err != nil {
+			t.Fatalf("CreateVerifiedBackupBundle: %v", err)
+		}
+		if err := ApplyEditsToWorkspaceAtomic(sb, norm, preHashes); err != nil {
+			t.Fatalf("ApplyEditsToWorkspaceAtomic: %v", err)
+		}
+
+		// Simulate external developer chmod changing script.sh and created.sh (same content bytes).
+		origFn := promotionTargetModeConflictFn
+		t.Cleanup(func() { promotionTargetModeConflictFn = origFn })
+		promotionTargetModeConflictFn = func(expectedMode uint32, liveInfo fs.FileInfo) bool {
+			if liveInfo == nil {
+				return false
+			}
+			switch liveInfo.Name() {
+			case "script.sh", "created.sh":
+				return classifyModeConflict(expectedMode, 0o755)
+			default:
+				return classifyModeConflict(expectedMode, expectedMode)
+			}
+		}
+
+		intent := types.PromotionIntent{
+			AttemptID:               "att-mode-conflict",
+			Status:                  types.PromotionIntentPromoting,
+			TargetFiles:             targets,
+			PreWriteHashes:          preHashes,
+			ExpectedPostWriteHashes: postHashes,
+			ExpectedPostWriteModes:  expModes,
+			BackupBundlePath:        bundlePath,
+			BackupBundleSHA256:      bundleSHA,
+		}
+		classified, err := ClassifyPromotionTargets(sb, intent)
+		if err != nil {
+			t.Fatalf("ClassifyPromotionTargets: %v", err)
+		}
+		classMap := map[string]string{}
+		for _, e := range classified {
+			classMap[e.Path] = e.Classification
+		}
+		if classMap["script.sh"] != "CONFLICTED" || classMap["created.sh"] != "CONFLICTED" || classMap["sibling.go"] != "APPLIED" {
+			t.Fatalf("unexpected mode-conflict classifications: %+v", classified)
+		}
+
+		entries, hasConflicts, err := RollbackFromVerifiedBackupBundle(sb, intent)
+		if err != nil {
+			t.Fatalf("RollbackFromVerifiedBackupBundle: %v", err)
+		}
+		if !hasConflicts || len(entries) != 3 {
+			t.Fatalf("expected hasConflicts=true and 3 entries, got hasConflicts=%v entries=%+v", hasConflicts, entries)
+		}
+		// Sibling APPLIED file rolled back, permission-conflicted files preserved!
+		if b, err := os.ReadFile(filepath.Join(ws, "sibling.go")); err != nil || !bytes.Equal(b, origSibling) {
+			t.Fatalf("sibling.go not rolled back: %q err=%v", string(b), err)
+		}
+		if b, err := os.ReadFile(filepath.Join(ws, "script.sh")); err != nil || string(b) != "#!/bin/sh\necho v2\n" {
+			t.Fatalf("mode-conflicted script.sh was overwritten: %q err=%v", string(b), err)
+		}
+		if b, err := os.ReadFile(filepath.Join(ws, "created.sh")); err != nil || string(b) != "#!/bin/sh\necho new\n" {
+			t.Fatalf("mode-conflicted created.sh was removed: %q err=%v", string(b), err)
+		}
+
+		// Legacy intent without ExpectedPostWriteModes must fall back cleanly to content-hash matching.
+		legacyIntent := intent
+		legacyIntent.ExpectedPostWriteModes = nil
+		legacyEntries, err := ClassifyPromotionTargets(sb, legacyIntent)
+		if err != nil {
+			t.Fatalf("legacy ClassifyPromotionTargets: %v", err)
+		}
+		for _, e := range legacyEntries {
+			if e.Path == "sibling.go" {
+				if e.Classification != "UNCHANGED" {
+					t.Fatalf("expected sibling.go UNCHANGED after rollback, got %+v", e)
+				}
+				continue
+			}
+			if e.Classification != "APPLIED" {
+				t.Fatalf("expected legacy intent %q to classify APPLIED, got %+v", e.Path, e)
+			}
+		}
+
+		// Partial ExpectedPostWriteModes missing a key also falls back cleanly for the missing key.
+		partialIntent := intent
+		partialIntent.ExpectedPostWriteModes = map[string]uint32{"created.sh": expModes["created.sh"]}
+		partialEntries, err := ClassifyPromotionTargets(sb, partialIntent)
+		if err != nil {
+			t.Fatalf("partial ClassifyPromotionTargets: %v", err)
+		}
+		for _, e := range partialEntries {
+			if e.Path == "script.sh" && e.Classification != "APPLIED" {
+				t.Fatalf("expected missing ExpectedPostWriteModes key script.sh to fall back to APPLIED, got %+v", e)
+			}
+			if e.Path == "created.sh" && e.Classification != "CONFLICTED" {
+				t.Fatalf("expected present ExpectedPostWriteModes key created.sh to classify CONFLICTED, got %+v", e)
+			}
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("unix_real_os_chmod_preserves_mode_and_detects_conflict", func(t *testing.T) {
+			parent := t.TempDir()
+			ws := filepath.Join(parent, "ws")
+			if err := os.MkdirAll(ws, 0o755); err != nil {
+				t.Fatalf("mkdir ws: %v", err)
+			}
+			origScript := []byte("#!/bin/sh\necho v1\n")
+			origShared := []byte("shared v1\n")
+			if err := os.WriteFile(filepath.Join(ws, "script.sh"), origScript, 0o644); err != nil {
+				t.Fatalf("write script.sh: %v", err)
+			}
+			if err := os.Chmod(filepath.Join(ws, "script.sh"), 0o644); err != nil {
+				t.Fatalf("chmod script.sh: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(ws, "shared.txt"), origShared, 0o775); err != nil {
+				t.Fatalf("write shared.txt: %v", err)
+			}
+			if err := os.Chmod(filepath.Join(ws, "shared.txt"), 0o775); err != nil {
+				t.Fatalf("chmod shared.txt: %v", err)
+			}
+
+			sb, err := New(ws, nil, nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			edits := []types.FileEditOp{
+				{Path: "script.sh", Action: "modify", Content: "#!/bin/sh\necho v2\n"},
+				{Path: "shared.txt", Action: "modify", Content: "shared v2\n"},
+				{Path: "new.txt", Action: "create", Content: "new\n"},
+			}
+			norm, targets, err := ValidateAndNormalizeFileEdits(sb, edits)
+			if err != nil {
+				t.Fatalf("ValidateAndNormalizeFileEdits: %v", err)
+			}
+			_, _, preHashes, postHashes, err := ComputeBaseManifestAndStagedPatchSHA(sb, norm)
+			if err != nil {
+				t.Fatalf("ComputeBaseManifestAndStagedPatchSHA: %v", err)
+			}
+			expModes, err := ComputeExpectedPostWriteModes(sb, norm)
+			if err != nil {
+				t.Fatalf("ComputeExpectedPostWriteModes: %v", err)
+			}
+			if expModes["script.sh"] != 0o644 || expModes["shared.txt"] != 0o775 || expModes["new.txt"] != 0o644 {
+				t.Fatalf("unexpected pre-write modes: %+v", expModes)
+			}
+			bundlePath := filepath.Join(parent, "unix-bundle.json")
+			_, bundleSHA, err := CreateVerifiedBackupBundle(sb, targets, bundlePath)
+			if err != nil {
+				t.Fatalf("CreateVerifiedBackupBundle: %v", err)
+			}
+			if err := ApplyEditsToWorkspaceAtomic(sb, norm, preHashes); err != nil {
+				t.Fatalf("ApplyEditsToWorkspaceAtomic: %v", err)
+			}
+			if info, err := os.Lstat(filepath.Join(ws, "shared.txt")); err != nil || info.Mode().Perm() != 0o775 {
+				t.Fatalf("expected shared.txt to preserve 0775 across atomic write, got %#o err=%v", info.Mode().Perm(), err)
+			}
+
+			intent := types.PromotionIntent{
+				AttemptID:               "att-unix-mode",
+				Status:                  types.PromotionIntentPromoting,
+				TargetFiles:             targets,
+				PreWriteHashes:          preHashes,
+				ExpectedPostWriteHashes: postHashes,
+				ExpectedPostWriteModes:  expModes,
+				BackupBundlePath:        bundlePath,
+				BackupBundleSHA256:      bundleSHA,
+			}
+
+			// Before external chmod, all targets must classify APPLIED.
+			cleanEntries, err := ClassifyPromotionTargets(sb, intent)
+			if err != nil {
+				t.Fatalf("ClassifyPromotionTargets clean: %v", err)
+			}
+			for _, e := range cleanEntries {
+				if e.Classification != "APPLIED" {
+					t.Fatalf("expected APPLIED for %q before chmod, got %+v", e.Path, e)
+				}
+			}
+
+			// Developer runs chmod +x on script.sh without changing bytes.
+			if err := os.Chmod(filepath.Join(ws, "script.sh"), 0o755); err != nil {
+				t.Fatalf("chmod +x script.sh: %v", err)
+			}
+			entries, hasConflicts, err := RollbackFromVerifiedBackupBundle(sb, intent)
+			if err != nil {
+				t.Fatalf("RollbackFromVerifiedBackupBundle after chmod: %v", err)
+			}
+			if !hasConflicts {
+				t.Fatalf("expected hasConflicts=true after external chmod, got %+v", entries)
+			}
+			for _, e := range entries {
+				switch e.Path {
+				case "script.sh":
+					if e.Classification != "CONFLICTED" {
+						t.Fatalf("expected script.sh CONFLICTED after chmod, got %+v", e)
+					}
+				default:
+					if e.Classification != "APPLIED" {
+						t.Fatalf("expected sibling %q APPLIED, got %+v", e.Path, e)
+					}
+				}
+			}
+			if info, err := os.Lstat(filepath.Join(ws, "script.sh")); err != nil || info.Mode().Perm() != 0o755 {
+				t.Fatalf("expected script.sh mode 0755 preserved, got %#o err=%v", info.Mode().Perm(), err)
+			}
+			if b, err := os.ReadFile(filepath.Join(ws, "shared.txt")); err != nil || !bytes.Equal(b, origShared) {
+				t.Fatalf("shared.txt not rolled back: %q err=%v", string(b), err)
+			}
+			if info, err := os.Lstat(filepath.Join(ws, "shared.txt")); err != nil || info.Mode().Perm() != 0o775 {
+				t.Fatalf("expected rolled back shared.txt to restore 0775, got %#o err=%v", info.Mode().Perm(), err)
+			}
+			if _, err := os.Lstat(filepath.Join(ws, "new.txt")); !os.IsNotExist(err) {
+				t.Fatalf("expected new.txt removed on rollback, err=%v", err)
+			}
+		})
+	}
 }
 
 func TestRunVerifyCommandConfined(t *testing.T) {

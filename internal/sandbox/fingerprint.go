@@ -47,17 +47,23 @@ type WorkspaceFingerprintOptions struct {
 }
 
 // WorkspaceFileSnapshot holds a v2 workspace fingerprint and optional per-file hash inventory.
+// FileHashes strictly contains materializable regular working-tree files present on disk;
+// MetadataHashes records non-materializable Git/tree metadata entries (160000 gitlinks,
+// 120000 symlinks, and sparse-checkout skip-worktree entries) that still contribute to Fingerprint.
 type WorkspaceFileSnapshot struct {
 	Fingerprint     string            `json:"fingerprint"`
 	FileHashes      map[string]string `json:"file_hashes,omitempty"`
+	MetadataHashes  map[string]string `json:"metadata_hashes,omitempty"`
 	FileCount       int               `json:"file_count"`
 	UsedGitFastPath bool              `json:"used_git_fast_path"`
 }
 
 type fingerprintEntry struct {
-	rel  string
-	mode string
-	hash string
+	rel          string
+	mode         string
+	hash         string
+	metadataOnly bool
+	sparse       bool
 }
 
 type fingerprintStatusMarker struct {
@@ -66,9 +72,11 @@ type fingerprintStatusMarker struct {
 }
 
 type gitIndexStageEntry struct {
-	mode     string
-	oid      string
-	unmerged bool
+	mode            string
+	oid             string
+	unmerged        bool
+	skipWorktree    bool
+	assumeUnchanged bool
 }
 
 type gitPorcelainZEntry struct {
@@ -134,9 +142,9 @@ func (s *Sandbox) isGitRepoTopLevel(ctx context.Context) bool {
 }
 
 func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts WorkspaceFingerprintOptions, captureFileHashes bool) (*WorkspaceFileSnapshot, error) {
-	lsOut, lsErrOut, lsCode, lsErr := s.runGit(ctx, "ls-files", "--stage", "-z")
+	lsOut, lsErrOut, lsCode, lsErr := s.runGit(ctx, "ls-files", "--stage", "-v", "-z")
 	if lsErr != nil || lsCode != 0 {
-		return nil, fmt.Errorf("git ls-files --stage -z failed (code=%d): %v (%s)", lsCode, lsErr, strings.TrimSpace(lsErrOut))
+		return nil, fmt.Errorf("git ls-files --stage -v -z failed (code=%d): %v (%s)", lsCode, lsErr, strings.TrimSpace(lsErrOut))
 	}
 	indexEntries, err := parseGitLsFilesStageZ(lsOut)
 	if err != nil {
@@ -198,10 +206,25 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 		if opts.ExcludeSensitive && idxEnt.mode == "120000" {
 			continue
 		}
+		isNonRegularMode := idxEnt.mode == "160000" || idxEnt.mode == "120000" || idxEnt.mode == "040000"
+		metadataOnly := isNonRegularMode || idxEnt.skipWorktree
+		sparse := idxEnt.skipWorktree
+		if !metadataOnly && idxEnt.assumeUnchanged {
+			full := filepath.Join(s.root, filepath.FromSlash(rel))
+			linfo, lerr := os.Lstat(full)
+			if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || linfo.IsDir() || !linfo.Mode().IsRegular() {
+				metadataOnly = true
+				if os.IsNotExist(lerr) {
+					sparse = true
+				}
+			}
+		}
 		entries = append(entries, fingerprintEntry{
-			rel:  rel,
-			mode: idxEnt.mode,
-			hash: "git:" + idxEnt.oid,
+			rel:          rel,
+			mode:         idxEnt.mode,
+			hash:         "git:" + idxEnt.oid,
+			metadataOnly: metadataOnly,
+			sparse:       sparse,
 		})
 	}
 
@@ -296,9 +319,10 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 				return nil, rerr
 			}
 			entries = append(entries, fingerprintEntry{
-				rel:  rel,
-				mode: "120000",
-				hash: "sym:" + types.SHA256Hex([]byte(target)),
+				rel:          rel,
+				mode:         "120000",
+				hash:         "sym:" + types.SHA256Hex([]byte(target)),
+				metadataOnly: true,
 			})
 			markers = append(markers, fingerprintStatusMarker{
 				rel:  rel,
@@ -311,9 +335,10 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 			if hasIdx && idxEnt.mode == "160000" {
 				subHash := s.hashSubmoduleHead(ctx, full)
 				entries = append(entries, fingerprintEntry{
-					rel:  rel,
-					mode: "160000",
-					hash: subHash,
+					rel:          rel,
+					mode:         "160000",
+					hash:         subHash,
+					metadataOnly: true,
 				})
 				markers = append(markers, fingerprintStatusMarker{
 					rel:  rel,
@@ -442,9 +467,10 @@ func (s *Sandbox) walkDirEntriesV2(startDir string, opts WorkspaceFingerprintOpt
 					}
 					*fileCount++
 					entries = append(entries, fingerprintEntry{
-						rel:  relSlash,
-						mode: "120000",
-						hash: "sym:" + types.SHA256Hex([]byte(target)),
+						rel:          relSlash,
+						mode:         "120000",
+						hash:         "sym:" + types.SHA256Hex([]byte(target)),
+						metadataOnly: true,
 					})
 				}
 				return filepath.SkipDir
@@ -479,9 +505,10 @@ func (s *Sandbox) walkDirEntriesV2(startDir string, opts WorkspaceFingerprintOpt
 			}
 			*fileCount++
 			entries = append(entries, fingerprintEntry{
-				rel:  relSlash,
-				mode: "120000",
-				hash: "sym:" + types.SHA256Hex([]byte(target)),
+				rel:          relSlash,
+				mode:         "120000",
+				hash:         "sym:" + types.SHA256Hex([]byte(target)),
+				metadataOnly: true,
 			})
 			return nil
 		}
@@ -546,6 +573,7 @@ func finalizeWorkspaceSnapshotV2(entries []fingerprintEntry, markers []fingerpri
 	})
 
 	var fileHashes map[string]string
+	var metadataHashes map[string]string
 	if captureFileHashes {
 		fileHashes = make(map[string]string, len(entries))
 	}
@@ -558,9 +586,19 @@ func finalizeWorkspaceSnapshotV2(entries []fingerprintEntry, markers []fingerpri
 		h.Write([]byte(e.mode))
 		h.Write([]byte("|h:"))
 		h.Write([]byte(e.hash))
+		if e.sparse {
+			h.Write([]byte("|sparse:1"))
+		}
 		h.Write([]byte("\n"))
 		if captureFileHashes {
-			fileHashes[e.rel] = e.hash
+			if e.metadataOnly || e.mode == "160000" || e.mode == "120000" || e.mode == "040000" {
+				if metadataHashes == nil {
+					metadataHashes = make(map[string]string)
+				}
+				metadataHashes[e.rel] = e.hash
+			} else {
+				fileHashes[e.rel] = e.hash
+			}
 		}
 	}
 	for _, m := range markers {
@@ -570,6 +608,7 @@ func finalizeWorkspaceSnapshotV2(entries []fingerprintEntry, markers []fingerpri
 	return &WorkspaceFileSnapshot{
 		Fingerprint:     WorkspaceFingerprintV2Prefix + hex.EncodeToString(h.Sum(nil)),
 		FileHashes:      fileHashes,
+		MetadataHashes:  metadataHashes,
 		FileCount:       len(entries),
 		UsedGitFastPath: usedGitFastPath,
 	}
@@ -685,19 +724,28 @@ func parseGitLsFilesStageZ(raw string) (map[string]gitIndexStageEntry, error) {
 			return nil, fmt.Errorf("malformed git ls-files --stage -z record %q", rec)
 		}
 		meta := strings.Fields(rec[:tab])
-		if len(meta) != 3 {
-			return nil, fmt.Errorf("malformed git ls-files --stage -z metadata %q", rec[:tab])
+		var tag, mode, oid, stage string
+		switch len(meta) {
+		case 4:
+			tag, mode, oid, stage = meta[0], meta[1], meta[2], meta[3]
+		case 3:
+			mode, oid, stage = meta[0], meta[1], meta[2]
+		default:
+			return nil, fmt.Errorf("malformed git ls-files --stage -v -z metadata %q", rec[:tab])
 		}
 		rel := cleanGitRelPath(rec[tab+1:], false)
 		if rel == "" {
 			return nil, fmt.Errorf("invalid git ls-files path %q", rec[tab+1:])
 		}
-		stage := meta[2]
+		isSkipWorktree := tag == "S" || tag == "s"
+		isAssumeUnchanged := len(tag) == 1 && tag[0] >= 'a' && tag[0] <= 'z'
 		prev, exists := entries[rel]
 		entries[rel] = gitIndexStageEntry{
-			mode:     meta[0],
-			oid:      meta[1],
-			unmerged: (exists && prev.unmerged) || stage != "0",
+			mode:            mode,
+			oid:             oid,
+			unmerged:        (exists && prev.unmerged) || stage != "0",
+			skipWorktree:    (exists && prev.skipWorktree) || isSkipWorktree,
+			assumeUnchanged: (exists && prev.assumeUnchanged) || isAssumeUnchanged,
 		}
 	}
 	return entries, nil

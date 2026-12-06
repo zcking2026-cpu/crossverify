@@ -2970,3 +2970,296 @@ func TestPhase4RollbackVerifiedTaskInvalidatesStatusAndBlocksDependent(t *testin
 		t.Fatalf("expected Task B verify blocked when dependency Task A rolled back, got %v", err)
 	}
 }
+
+func TestPhase4MCPRollbackEnforcesWritePolicyAndOperatorBypass(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("advisory_mode_rejects_mcp_rollback_allows_operator_rollback", func(t *testing.T) {
+		cfgExec := testConfig()
+		cfgExec.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfgExec.Autonomy.AllowWrites = true
+
+		svcExec, store, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfgExec, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+		)
+		execResp, err := svcExec.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			},
+		})
+		if err != nil || execResp.Task.Status != types.TaskImplemented {
+			t.Fatalf("execute failed: resp=%+v err=%v", execResp, err)
+		}
+		attID := execResp.ActiveExecution.AttemptID
+		_, wsHash, _ := config.WorkspaceIdentity(ws)
+
+		// Operator switches policy to advisory (AllowWrites=true) -> MCP svc.Tasks(rollback) MUST fail closed!
+		cfgAdv := testConfig()
+		cfgAdv.Autonomy.Mode = config.AutonomyModeAdvisory
+		cfgAdv.Autonomy.AllowWrites = true
+		svcAdv := New(cfgAdv, store, svcExec.engines, prompts.NewBuilder(""))
+
+		if _, rerr := svcAdv.Tasks(ctx, transport.TasksRequest{
+			Action:           "rollback",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        attID,
+			ExpectedRevision: execResp.Task.Revision,
+			AutonomyMode:     "autonomous",
+		}); rerr == nil || !strings.Contains(strings.ToLower(rerr.Error()), "advisory") || !strings.Contains(rerr.Error(), "crossverify tasks rollback") {
+			t.Fatalf("expected MCP rollback denied in advisory mode with CLI hint, got %v", rerr)
+		}
+		if curApp, _ := os.ReadFile(filepath.Join(ws, "app.go")); !strings.Contains(string(curApp), "fixed_v2") {
+			t.Fatalf("rejected advisory MCP rollback mutated workspace: %q", string(curApp))
+		}
+		if _, lerr := svcAdv.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected no recovery lease claimed on rejected MCP rollback, got err=%v", lerr)
+		}
+
+		// Go-internal TasksOperatorRollback succeeds cleanly under advisory mode and restores app.go!
+		opResp, err := svcAdv.TasksOperatorRollback(ctx, transport.TasksRequest{
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        attID,
+			ExpectedRevision: execResp.Task.Revision,
+		})
+		if err != nil {
+			t.Fatalf("TasksOperatorRollback in advisory mode failed: %v", err)
+		}
+		if opResp.ActiveExecution == nil || opResp.ActiveExecution.Status != types.TaskExecRolledBack {
+			t.Fatalf("expected TaskExecRolledBack, got %+v", opResp.ActiveExecution)
+		}
+		if restoredApp, _ := os.ReadFile(filepath.Join(ws, "app.go")); !strings.Contains(string(restoredApp), "bug_v1") {
+			t.Fatalf("expected app.go restored to bug_v1, got %q", string(restoredApp))
+		}
+		if _, lerr := svcAdv.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected recovery lease released after TasksOperatorRollback, got err=%v", lerr)
+		}
+	})
+
+	t.Run("allow_writes_false_rejects_mcp_rollback_allows_operator_rollback", func(t *testing.T) {
+		cfgExec := testConfig()
+		cfgExec.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfgExec.Autonomy.AllowWrites = true
+
+		svcExec, store, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfgExec, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+		)
+		execResp, err := svcExec.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("execute failed: %v", err)
+		}
+		attID := execResp.ActiveExecution.AttemptID
+		_, wsHash, _ := config.WorkspaceIdentity(ws)
+
+		cfgNoWrite := testConfig()
+		cfgNoWrite.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfgNoWrite.Autonomy.AllowWrites = false
+		svcNoWrite := New(cfgNoWrite, store, svcExec.engines, prompts.NewBuilder(""))
+
+		if _, rerr := svcNoWrite.Tasks(ctx, transport.TasksRequest{
+			Action:           "rollback",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        attID,
+			ExpectedRevision: execResp.Task.Revision,
+			AutonomyMode:     "autonomous",
+		}); rerr == nil || !strings.Contains(rerr.Error(), "allow_writes") || !strings.Contains(rerr.Error(), "crossverify tasks rollback") {
+			t.Fatalf("expected MCP rollback denied when AllowWrites=false with CLI hint, got %v", rerr)
+		}
+		if curApp, _ := os.ReadFile(filepath.Join(ws, "app.go")); !strings.Contains(string(curApp), "fixed_v2") {
+			t.Fatalf("rejected AllowWrites=false MCP rollback mutated workspace: %q", string(curApp))
+		}
+		if _, lerr := svcNoWrite.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+			t.Fatalf("expected no recovery lease claimed on rejected MCP rollback, got err=%v", lerr)
+		}
+
+		// Go-internal TasksOperatorRollback succeeds cleanly under AllowWrites=false!
+		opResp, err := svcNoWrite.TasksOperatorRollback(ctx, transport.TasksRequest{
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        attID,
+			ExpectedRevision: execResp.Task.Revision,
+		})
+		if err != nil {
+			t.Fatalf("TasksOperatorRollback with AllowWrites=false failed: %v", err)
+		}
+		if opResp.ActiveExecution == nil || opResp.ActiveExecution.Status != types.TaskExecRolledBack {
+			t.Fatalf("expected TaskExecRolledBack, got %+v", opResp.ActiveExecution)
+		}
+		if restoredApp, _ := os.ReadFile(filepath.Join(ws, "app.go")); !strings.Contains(string(restoredApp), "bug_v1") {
+			t.Fatalf("expected app.go restored to bug_v1, got %q", string(restoredApp))
+		}
+	})
+
+	t.Run("tightened_advisory_request_rejects_mcp_rollback", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+		cfg.Autonomy.AllowWrites = true
+
+		svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+			t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+		)
+		execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("execute failed: %v", err)
+		}
+		if _, rerr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "rollback",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			AttemptID:        execResp.ActiveExecution.AttemptID,
+			ExpectedRevision: execResp.Task.Revision,
+			AutonomyMode:     "advisory",
+		}); rerr == nil || !strings.Contains(strings.ToLower(rerr.Error()), "advisory") {
+			t.Fatalf("expected tightened AutonomyMode=advisory rollback to fail closed, got %v", rerr)
+		}
+		if curApp, _ := os.ReadFile(filepath.Join(ws, "app.go")); !strings.Contains(string(curApp), "fixed_v2") {
+			t.Fatalf("tightened advisory rollback mutated workspace: %q", string(curApp))
+		}
+	})
+}
+
+func TestPhase4RollbackPersistsExpectedModesAndDirectoryConflictReconcile(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+	cfg.Autonomy.AllowWrites = true
+
+	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+		t, cfg, []string{"app.go", "created.go", "other.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+	)
+	origOther := "package app\nfunc Other() string { return \"other_v1\" }\n"
+	if err := os.WriteFile(filepath.Join(ws, "other.go"), []byte(origOther), 0o644); err != nil {
+		t.Fatalf("write other.go: %v", err)
+	}
+
+	execResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"promoted_app\" }\n"},
+			{Path: "created.go", Action: "create", Content: "package app\nfunc Created() string { return \"promoted_created\" }\n"},
+			{Path: "other.go", Action: "modify", Content: "package app\nfunc Other() string { return \"promoted_other\" }\n"},
+		},
+	})
+	if err != nil || execResp.Task.Status != types.TaskImplemented {
+		t.Fatalf("execute failed: resp=%+v err=%v", execResp, err)
+	}
+	if execResp.ActiveExecution == nil || execResp.ActiveExecution.PromotionIntent == nil {
+		t.Fatalf("expected persisted PromotionIntent on ActiveExecution, got %+v", execResp.ActiveExecution)
+	}
+	modes := execResp.ActiveExecution.PromotionIntent.ExpectedPostWriteModes
+	if len(modes) != 3 || modes["created.go"] != 0o644 {
+		t.Fatalf("expected ExpectedPostWriteModes recorded for all 3 regular targets (created.go=0644), got %#v", modes)
+	}
+	diskCS, err := svc.collabStore.Load(auditID)
+	if err != nil {
+		t.Fatalf("collabStore.Load: %v", err)
+	}
+	if diskIdx := findTaskIdxByID(diskCS.Tasks, task.ID); diskIdx < 0 ||
+		diskCS.Tasks[diskIdx].ActiveExecution == nil ||
+		diskCS.Tasks[diskIdx].ActiveExecution.PromotionIntent == nil ||
+		len(diskCS.Tasks[diskIdx].ActiveExecution.PromotionIntent.ExpectedPostWriteModes) != 3 {
+		t.Fatalf("ExpectedPostWriteModes not durably persisted in CollabState: %+v", diskCS.Tasks)
+	}
+
+	// Replace promoted regular target created.go with a directory containing user data!
+	createdPath := filepath.Join(ws, "created.go")
+	if err := os.Remove(createdPath); err != nil {
+		t.Fatalf("remove created.go: %v", err)
+	}
+	if err := os.MkdirAll(createdPath, 0o755); err != nil {
+		t.Fatalf("mkdir created.go: %v", err)
+	}
+	nestedPath := filepath.Join(createdPath, "nested.txt")
+	const nestedBody = "user directory content must stay untouched\n"
+	if err := os.WriteFile(nestedPath, []byte(nestedBody), 0o600); err != nil {
+		t.Fatalf("write nested.txt: %v", err)
+	}
+
+	// Rollback without Reconcile: restores app.go and other.go, preserves created.go dir untouched,
+	// reports CONFLICTED (<directory>) + TaskExecRollbackConflict, and keeps workspace quarantine.
+	rbResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "rollback",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        execResp.ActiveExecution.AttemptID,
+		ExpectedRevision: execResp.Task.Revision,
+		Reconcile:        false,
+	})
+	if err != nil {
+		t.Fatalf("rollback (reconcile=false) failed: %v", err)
+	}
+	if rbResp.ActiveExecution == nil || rbResp.ActiveExecution.Status != types.TaskExecRollbackConflict ||
+		rbResp.ActiveExecution.PromotionIntent == nil || rbResp.ActiveExecution.PromotionIntent.Status != types.PromotionIntentRollbackConflict {
+		t.Fatalf("expected TaskExecRollbackConflict + PromotionIntentRollbackConflict, got %+v", rbResp.ActiveExecution)
+	}
+	entryByPath := map[string]types.PromotionRecoveryEntry{}
+	for _, e := range rbResp.RecoveryEntries {
+		entryByPath[e.Path] = e
+	}
+	if entryByPath["app.go"].Classification != "APPLIED" ||
+		entryByPath["other.go"].Classification != "APPLIED" ||
+		entryByPath["created.go"].Classification != "CONFLICTED" ||
+		entryByPath["created.go"].LiveSHA != sandbox.DirectoryFileHashMarker {
+		t.Fatalf("unexpected recovery classifications: %+v", entryByPath)
+	}
+	if gotApp, _ := os.ReadFile(filepath.Join(ws, "app.go")); !strings.Contains(string(gotApp), "bug_v1") {
+		t.Fatalf("expected sibling app.go restored to bug_v1, got %q", string(gotApp))
+	}
+	if gotOther, _ := os.ReadFile(filepath.Join(ws, "other.go")); string(gotOther) != origOther {
+		t.Fatalf("expected sibling other.go restored to origOther, got %q", string(gotOther))
+	}
+	if gotNested, rerr := os.ReadFile(nestedPath); rerr != nil || string(gotNested) != nestedBody {
+		t.Fatalf("directory conflict target created.go was modified! err=%v got=%q", rerr, string(gotNested))
+	}
+	_, wsHash, _ := config.WorkspaceIdentity(ws)
+	if lease, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); lerr != nil || lease.Status != types.WorkspaceLeaseQuarantined {
+		t.Fatalf("expected quarantined workspace lease before reconcile=true, got err=%v lease=%+v", lerr, lease)
+	}
+
+	// Rollback again with Reconcile=true: keeps created.go dir untouched and clears quarantine cleanly!
+	recResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "rollback",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        execResp.ActiveExecution.AttemptID,
+		ExpectedRevision: rbResp.Task.Revision,
+		Reconcile:        true,
+	})
+	if err != nil {
+		t.Fatalf("rollback (reconcile=true) failed: %v", err)
+	}
+	if recResp.ActiveExecution == nil || recResp.ActiveExecution.Status != types.TaskExecRollbackConflict {
+		t.Fatalf("expected TaskExecRollbackConflict on reconciled rollback, got %+v", recResp.ActiveExecution)
+	}
+	if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("expected quarantine lease cleared after reconcile=true, got err=%v", lerr)
+	}
+	if gotNested, rerr := os.ReadFile(nestedPath); rerr != nil || string(gotNested) != nestedBody {
+		t.Fatalf("reconcile=true touched directory conflict target created.go! err=%v got=%q", rerr, string(gotNested))
+	}
+}

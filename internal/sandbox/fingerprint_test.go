@@ -721,3 +721,266 @@ func TestComputeWorkspaceFingerprintV2NonGitStreamingAndExcludeSensitive(t *test
 		}
 	})
 }
+
+func runGitTestOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestComputeWorkspaceFileSnapshotV2SubmoduleMetadataSeparation(t *testing.T) {
+	parent := t.TempDir()
+	subRepo := filepath.Join(parent, "sub_upstream")
+	mainRepo := filepath.Join(parent, "main_repo")
+	for _, d := range []string{subRepo, mainRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	runGitTestCmd(t, subRepo, "init", "-b", "main")
+	runGitTestCmd(t, subRepo, "config", "user.name", "test")
+	runGitTestCmd(t, subRepo, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(subRepo, "sub.txt"), []byte("sub-v1\n"), 0o600); err != nil {
+		t.Fatalf("write sub.txt v1: %v", err)
+	}
+	runGitTestCmd(t, subRepo, "add", "-A")
+	runGitTestCmd(t, subRepo, "commit", "-q", "-m", "sub v1")
+	subC1 := runGitTestOutput(t, subRepo, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(subRepo, "sub.txt"), []byte("sub-v2\n"), 0o600); err != nil {
+		t.Fatalf("write sub.txt v2: %v", err)
+	}
+	runGitTestCmd(t, subRepo, "add", "-A")
+	runGitTestCmd(t, subRepo, "commit", "-q", "-m", "sub v2")
+	subC2 := runGitTestOutput(t, subRepo, "rev-parse", "HEAD")
+
+	runGitTestCmd(t, mainRepo, "init", "-b", "main")
+	runGitTestCmd(t, mainRepo, "config", "user.name", "test")
+	runGitTestCmd(t, mainRepo, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(mainRepo, "main.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	runGitTestCmd(t, mainRepo, "add", "main.go")
+	runGitTestCmd(t, mainRepo, "commit", "-q", "-m", "init main")
+	runGitTestCmd(t, mainRepo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "deps/sub")
+	runGitTestCmd(t, filepath.Join(mainRepo, "deps", "sub"), "checkout", "-q", subC1)
+	runGitTestCmd(t, mainRepo, "add", ".gitmodules", "deps/sub")
+	runGitTestCmd(t, mainRepo, "commit", "-q", "-m", "add submodule at c1")
+
+	sb, err := New(mainRepo, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	snap1, err := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 clean submodule: %v", err)
+	}
+	if !snap1.UsedGitFastPath {
+		t.Fatalf("expected UsedGitFastPath=true")
+	}
+	if _, hasSub := snap1.FileHashes["deps/sub"]; hasSub {
+		t.Fatalf("gitlink deps/sub must NOT appear in FileHashes: %+v", snap1.FileHashes)
+	}
+	for k := range snap1.FileHashes {
+		if strings.HasPrefix(k, "deps/sub/") {
+			t.Fatalf("submodule child %q must NOT appear in FileHashes: %+v", k, snap1.FileHashes)
+		}
+	}
+	if _, hasMain := snap1.FileHashes["main.go"]; !hasMain {
+		t.Fatalf("expected main.go in FileHashes: %+v", snap1.FileHashes)
+	}
+	if _, hasModules := snap1.FileHashes[".gitmodules"]; !hasModules {
+		t.Fatalf("expected .gitmodules in FileHashes: %+v", snap1.FileHashes)
+	}
+	if snap1.MetadataHashes["deps/sub"] != "git:"+subC1 {
+		t.Fatalf("expected MetadataHashes[deps/sub]=git:%s, got %+v", subC1, snap1.MetadataHashes)
+	}
+
+	// Moving submodule HEAD in working tree must update Fingerprint & MetadataHashes while keeping FileHashes regular-only.
+	runGitTestCmd(t, filepath.Join(mainRepo, "deps", "sub"), "checkout", "-q", subC2)
+	snapMoved, err := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 moved submodule HEAD: %v", err)
+	}
+	if snapMoved.Fingerprint == snap1.Fingerprint {
+		t.Fatalf("submodule HEAD move must change v2 fingerprint")
+	}
+	if _, hasSub := snapMoved.FileHashes["deps/sub"]; hasSub {
+		t.Fatalf("moved gitlink deps/sub must NOT appear in FileHashes: %+v", snapMoved.FileHashes)
+	}
+	if snapMoved.MetadataHashes["deps/sub"] != "git:"+subC2 {
+		t.Fatalf("expected MetadataHashes[deps/sub]=git:%s after HEAD move, got %+v", subC2, snapMoved.MetadataHashes)
+	}
+
+	// Committing the submodule bump in superproject also produces distinct fingerprint and clean MetadataHashes.
+	runGitTestCmd(t, mainRepo, "add", "deps/sub")
+	runGitTestCmd(t, mainRepo, "commit", "-q", "-m", "bump submodule to c2")
+	snapCommitted, err := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 committed submodule bump: %v", err)
+	}
+	if snapCommitted.Fingerprint == snap1.Fingerprint {
+		t.Fatalf("committed submodule bump must change v2 fingerprint")
+	}
+	if _, hasSub := snapCommitted.FileHashes["deps/sub"]; hasSub {
+		t.Fatalf("committed gitlink deps/sub must NOT appear in FileHashes: %+v", snapCommitted.FileHashes)
+	}
+	if snapCommitted.MetadataHashes["deps/sub"] != "git:"+subC2 {
+		t.Fatalf("expected committed MetadataHashes[deps/sub]=git:%s, got %+v", subC2, snapCommitted.MetadataHashes)
+	}
+}
+
+func TestComputeWorkspaceFileSnapshotV2SparseCheckoutMetadataSeparation(t *testing.T) {
+	repo := t.TempDir()
+	runGitTestCmd(t, repo, "init", "-b", "main")
+	runGitTestCmd(t, repo, "config", "user.name", "test")
+	runGitTestCmd(t, repo, "config", "user.email", "test@example.com")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	writeFile("included/keep.go", "package included\n")
+	writeFile("excluded/skip.go", "package excluded // v1\n")
+	writeFile("excluded/deep/omit.txt", "omit v1\n")
+	runGitTestCmd(t, repo, "add", "-A")
+	runGitTestCmd(t, repo, "commit", "-q", "-m", "v1")
+
+	// Prepare branch v2 that updates an excluded sparse file without touching included/keep.go.
+	runGitTestCmd(t, repo, "checkout", "-q", "-b", "v2")
+	writeFile("excluded/skip.go", "package excluded // v2\n")
+	runGitTestCmd(t, repo, "add", "excluded/skip.go")
+	runGitTestCmd(t, repo, "commit", "-q", "-m", "v2 excluded change")
+	runGitTestCmd(t, repo, "checkout", "-q", "main")
+
+	sb, err := New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snapFull, err := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 full: %v", err)
+	}
+	if len(snapFull.FileHashes) != 3 {
+		t.Fatalf("expected 3 FileHashes in full checkout, got %+v", snapFull.FileHashes)
+	}
+
+	// Enable sparse checkout keeping ONLY included/.
+	runGitTestCmd(t, repo, "sparse-checkout", "init", "--no-cone")
+	runGitTestCmd(t, repo, "sparse-checkout", "set", "--no-cone", "/included/")
+	if _, lerr := os.Lstat(filepath.Join(repo, "excluded", "skip.go")); !os.IsNotExist(lerr) {
+		t.Fatalf("expected excluded/skip.go to be absent on disk under sparse checkout, lerr=%v", lerr)
+	}
+
+	snapSparse1, err := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 sparse v1: %v", err)
+	}
+	if snapSparse1.Fingerprint == snapFull.Fingerprint {
+		t.Fatalf("sparse checkout should produce distinct fingerprint from full checkout")
+	}
+	if len(snapSparse1.FileHashes) != 1 {
+		t.Fatalf("expected only included/keep.go in sparse FileHashes, got %+v", snapSparse1.FileHashes)
+	}
+	if _, ok := snapSparse1.FileHashes["included/keep.go"]; !ok {
+		t.Fatalf("missing included/keep.go in sparse FileHashes: %+v", snapSparse1.FileHashes)
+	}
+	for _, omitted := range []string{"excluded/skip.go", "excluded/deep/omit.txt"} {
+		if _, leaked := snapSparse1.FileHashes[omitted]; leaked {
+			t.Fatalf("sparse-omitted file %q leaked into FileHashes", omitted)
+		}
+		if !strings.HasPrefix(snapSparse1.MetadataHashes[omitted], "git:") {
+			t.Fatalf("expected sparse-omitted file %q in MetadataHashes, got %+v", omitted, snapSparse1.MetadataHashes)
+		}
+	}
+
+	// Switching to branch v2 changes only a sparse-omitted file's index OID:
+	// Fingerprint and MetadataHashes must drift while FileHashes still contains only checked-out files.
+	runGitTestCmd(t, repo, "checkout", "-q", "v2")
+	snapSparse2, err := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 sparse v2: %v", err)
+	}
+	if snapSparse2.Fingerprint == snapSparse1.Fingerprint {
+		t.Fatalf("changing sparse-omitted file index OID must trigger v2 fingerprint drift")
+	}
+	if snapSparse2.MetadataHashes["excluded/skip.go"] == snapSparse1.MetadataHashes["excluded/skip.go"] {
+		t.Fatalf("expected MetadataHashes[excluded/skip.go] to update on v2 checkout")
+	}
+	if len(snapSparse2.FileHashes) != 1 || snapSparse2.FileHashes["included/keep.go"] == "" {
+		t.Fatalf("expected sparse v2 FileHashes to contain only included/keep.go, got %+v", snapSparse2.FileHashes)
+	}
+}
+
+func TestComputeWorkspaceFileSnapshotV2GitSymlinkMetadataSeparation(t *testing.T) {
+	repo := t.TempDir()
+	runGitTestCmd(t, repo, "init", "-b", "main")
+	runGitTestCmd(t, repo, "config", "user.name", "test")
+	runGitTestCmd(t, repo, "config", "user.email", "test@example.com")
+
+	if err := os.WriteFile(filepath.Join(repo, "target.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write target.txt: %v", err)
+	}
+	// Hash symlink target payload as a Git blob and stage as mode 120000 so the test covers
+	// tracked Git symlinks deterministically even on platforms without symlink permissions.
+	hashCmd := exec.Command("git", "-C", repo, "hash-object", "-w", "--stdin")
+	hashCmd.Stdin = strings.NewReader("target.txt")
+	out, err := hashCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git hash-object: %v\n%s", err, string(out))
+	}
+	linkOID := strings.TrimSpace(string(out))
+	runGitTestCmd(t, repo, "add", "target.txt")
+	runGitTestCmd(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",link.txt")
+	runGitTestCmd(t, repo, "commit", "-q", "-m", "add symlink")
+	if err := os.Symlink("target.txt", filepath.Join(repo, "link.txt")); err == nil {
+		// Ensure clean working tree when OS symlinks are supported.
+		runGitTestCmd(t, repo, "checkout", "--", "link.txt")
+	} else {
+		// On Windows without symlink privilege, mark assume-unchanged or write matching file bytes
+		// so status doesn't mark link.txt deleted; either way mode 120000 stays in the index.
+		runGitTestCmd(t, repo, "update-index", "--skip-worktree", "link.txt")
+	}
+
+	sb, err := New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snapIncl, err := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: false})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 ExcludeSensitive=false: %v", err)
+	}
+	if _, hasLink := snapIncl.FileHashes["link.txt"]; hasLink {
+		t.Fatalf("git symlink link.txt must NOT appear in FileHashes: %+v", snapIncl.FileHashes)
+	}
+	if snapIncl.MetadataHashes["link.txt"] != "git:"+linkOID {
+		t.Fatalf("expected MetadataHashes[link.txt]=git:%s, got %+v", linkOID, snapIncl.MetadataHashes)
+	}
+	if _, hasTarget := snapIncl.FileHashes["target.txt"]; !hasTarget {
+		t.Fatalf("expected target.txt in FileHashes: %+v", snapIncl.FileHashes)
+	}
+
+	snapExcl, err := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 ExcludeSensitive=true: %v", err)
+	}
+	if _, hasLink := snapExcl.FileHashes["link.txt"]; hasLink {
+		t.Fatalf("link.txt leaked into FileHashes with ExcludeSensitive=true")
+	}
+	if _, hasLinkMeta := snapExcl.MetadataHashes["link.txt"]; hasLinkMeta {
+		t.Fatalf("expected symlink link.txt excluded from MetadataHashes when ExcludeSensitive=true, got %+v", snapExcl.MetadataHashes)
+	}
+}

@@ -1581,6 +1581,10 @@ func extractReviewerAliasFromFindingID(id string) string {
 		}
 		return ""
 	}
+	if parts := strings.SplitN(trimmed, ":", 3); len(parts) == 3 &&
+		strings.HasPrefix(parts[0], "r") && len(parts[0]) >= 2 && isASCIIPositiveDigits(parts[0][1:]) {
+		return strings.TrimSpace(parts[1])
+	}
 	if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
 		return strings.TrimSpace(trimmed[:colon])
 	}
@@ -1765,135 +1769,36 @@ func findingMatchesRelationTarget(
 	return false
 }
 
-func collectConflictRefsForFinding(fe types.FindingEnrichment, synth *types.SynthesizedReport) []string {
-	var refs []string
-	seen := make(map[string]struct{})
-	addRef := func(r string) {
-		trimmed := strings.TrimSpace(r)
-		if trimmed == "" {
-			return
-		}
-		if _, dup := seen[trimmed]; dup {
-			return
-		}
-		seen[trimmed] = struct{}{}
-		refs = append(refs, trimmed)
-	}
-	for _, cid := range fe.ConflictWithFindingIDs {
-		addRef(cid)
-	}
-	if synth != nil {
-		for _, link := range synth.AdvisoryLinks {
-			if link.RelationKind != types.RelationConflict {
-				continue
-			}
-			if !findingMatchesRelationTarget(fe, link.FindingIDs, link.Models, link.Stage, link.Location) {
-				continue
-			}
-			for _, peer := range link.FindingIDs {
-				if findingMatchesRelationTarget(fe, []string{peer}, link.Models, link.Stage, link.Location) {
-					continue
-				}
-				addRef(peer)
-			}
+func distinctFindingRefCount(findingIDs []string) int {
+	seen := make(map[string]struct{}, len(findingIDs))
+	for _, raw := range findingIDs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			seen[trimmed] = struct{}{}
 		}
 	}
-	return refs
-}
-
-func findingRefEquivalent(candID, ref string) bool {
-	c := strings.TrimSpace(candID)
-	r := strings.TrimSpace(ref)
-	if c == "" || r == "" {
-		return false
-	}
-	if c == r {
-		return true
-	}
-	expand := func(id string) (baseSynth, disambigSynth, dispBase, dispSeq string, ok bool) {
-		scope, alias, raw, seq, parsed := parseCanonicalReviewerFindingID(id)
-		if !parsed {
-			return "", "", "", "", false
-		}
-		baseSynth = alias + ":" + raw
-		disambigSynth = fmt.Sprintf("%s#%d", baseSynth, seq)
-		dispBase = scope + ":" + baseSynth
-		dispSeq = fmt.Sprintf("%s:%s#%d", scope, baseSynth, seq)
-		return baseSynth, disambigSynth, dispBase, dispSeq, true
-	}
-	if base, disambig, dispBase, dispSeq, ok := expand(c); ok {
-		if r == base || r == disambig || r == dispBase || r == dispSeq {
-			return true
-		}
-	}
-	if base, disambig, dispBase, dispSeq, ok := expand(r); ok {
-		if c == base || c == disambig || c == dispBase || c == dispSeq {
-			return true
-		}
-	}
-	return false
-}
-
-func consensusGroupNonConflictingModelCount(fe types.FindingEnrichment, cg types.CorrelationGroup, synth *types.SynthesizedReport) int {
-	conflictRefs := collectConflictRefsForFinding(fe, synth)
-	if len(conflictRefs) == 0 || len(cg.FindingIDs) == 0 {
-		return distinctEffectiveModelCount(cg.Models, cg.FindingIDs, synth.UsedModels)
-	}
-	var keptModels []string
-	var keptIDs []string
-	for i, fid := range cg.FindingIDs {
-		conflicted := false
-		for _, cref := range conflictRefs {
-			if findingRefEquivalent(fid, cref) {
-				conflicted = true
-				break
-			}
-		}
-		if conflicted {
-			continue
-		}
-		keptIDs = append(keptIDs, fid)
-		if len(cg.Models) == len(cg.FindingIDs) {
-			keptModels = append(keptModels, cg.Models[i])
-		}
-	}
-	if len(keptIDs) == 0 {
-		return 0
-	}
-	if len(keptModels) == 0 && len(cg.Models) > 0 && len(cg.Models) != len(cg.FindingIDs) {
-		return distinctEffectiveModelCount(nil, keptIDs, synth.UsedModels)
-	}
-	return distinctEffectiveModelCount(keptModels, keptIDs, synth.UsedModels)
+	return len(seen)
 }
 
 func hasMultiModelCorroboration(fe types.FindingEnrichment, synth *types.SynthesizedReport) bool {
 	if synth == nil {
 		return false
 	}
-	corrID := strings.TrimSpace(fe.Lineage.CorrelationGroupID)
-	for _, cg := range synth.ConsensusIssues {
-		matched := false
-		if corrID != "" {
-			matched = cg.ID == corrID
-		} else {
-			matched = findingMatchesRelationTarget(fe, cg.FindingIDs, cg.Models, cg.Stage, cg.Location)
-		}
-		if matched && consensusGroupNonConflictingModelCount(fe, cg, synth) >= 2 {
-			return true
-		}
-	}
+	// Multi-model epistemic promotion requires an explicit claim-specific RelationDuplicate
+	// or RelationRefinement advisory relation spanning >=2 distinct effective models (INV-6).
+	// Legacy location-only ConsensusIssues groups MUST NOT promote unrelated or unlinked
+	// findings to EpistemicStronglySupported.
 	for _, link := range synth.AdvisoryLinks {
 		if link.RelationKind != types.RelationDuplicate && link.RelationKind != types.RelationRefinement {
 			// RelationConflict (or unknown relation kinds) NEVER counts as multi-model corroboration.
 			continue
 		}
-		matched := false
-		if len(link.FindingIDs) > 0 {
-			matched = findingMatchesRelationTarget(fe, link.FindingIDs, link.Models, link.Stage, link.Location)
-		} else if clusterID := strings.TrimSpace(fe.ClusterID); clusterID != "" && strings.TrimSpace(link.ClusterID) == clusterID {
-			matched = true
+		if distinctFindingRefCount(link.FindingIDs) < 2 {
+			continue
 		}
-		if matched && distinctEffectiveModelCount(link.Models, link.FindingIDs, synth.UsedModels) >= 2 {
+		if !findingMatchesRelationTarget(fe, link.FindingIDs, link.Models, link.Stage, link.Location) {
+			continue
+		}
+		if distinctEffectiveModelCount(link.Models, link.FindingIDs, synth.UsedModels) >= 2 {
 			return true
 		}
 	}
@@ -1902,7 +1807,8 @@ func hasMultiModelCorroboration(fe types.FindingEnrichment, synth *types.Synthes
 
 // ComputeFindingEpistemicTier deterministically computes the 4-tier epistemic grounding
 // for a single FindingEnrichment from its validation state, direct server-observed evidence,
-// and multi-model corroboration (INV-6) without inheriting CONFIRMED across siblings.
+// and explicit multi-model duplicate/refinement corroboration (INV-6) without inheriting
+// CONFIRMED across siblings.
 func ComputeFindingEpistemicTier(
 	fe types.FindingEnrichment,
 	evidence []types.EvidenceReference,
@@ -1953,8 +1859,10 @@ func updateVerifiedTargetEpistemicTier(enr *types.FindingEnrichment, evidence []
 	if tier == types.EpistemicInferred &&
 		prevTier == types.EpistemicStronglySupported &&
 		enr.ValidationState != types.ValidationRejected &&
-		(strings.TrimSpace(enr.Lineage.CorrelationGroupID) != "" ||
-			(len(enr.RelatedFindingIDs) > 0 && enr.RelationKind != types.RelationConflict)) {
+		len(enr.RelatedFindingIDs) > 0 &&
+		(enr.RelationKind == types.RelationDuplicate ||
+			enr.RelationKind == types.RelationRefinement ||
+			enr.RelationKind == types.RelationConflict) {
 		tier = types.EpistemicStronglySupported
 	}
 	enr.EpistemicTier = tier

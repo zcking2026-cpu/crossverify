@@ -1368,3 +1368,350 @@ func TestSynthesizeAdvisoryUnkeyedProseQuotedCaseAndWhitespaceSensitivity(t *tes
 		t.Fatalf("expected 1 duplicate cluster {claude,gemini}, got %+v", syn3.AdvisoryLinks)
 	}
 }
+
+func TestSynthesizeAdvisoryOpposingAndAsymmetricQualifiers(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+		"gemini": "google/gemini-2.5-pro",
+	}
+
+	// 1. Opposing temporal/ordering, directional, containment, frequency, and position qualifiers -> RelationConflict, never clustered.
+	for _, tc := range []struct {
+		name string
+		sumA string
+		sumB string
+	}{
+		{
+			name: "before_vs_after",
+			sumA: "Publisher dispatches events before subscriber starts",
+			sumB: "Publisher dispatches events after subscriber starts",
+		},
+		{
+			name: "above_vs_below",
+			sumA: "Threshold check triggers above limit",
+			sumB: "Threshold check triggers below limit",
+		},
+		{
+			name: "inside_vs_outside",
+			sumA: "Lock is acquired inside retry loop",
+			sumB: "Lock is acquired outside retry loop",
+		},
+		{
+			name: "always_vs_never",
+			sumA: "Always flush buffer on error",
+			sumB: "Never flush buffer on error",
+		},
+		{
+			name: "first_vs_last",
+			sumA: "Handler processes first record in batch",
+			sumB: "Handler processes last record in batch",
+		},
+		{
+			name: "sync_vs_async",
+			sumA: "Dispatcher invokes webhook as synchronous call",
+			sumB: "Dispatcher invokes webhook as asynchronous call",
+		},
+		{
+			name: "blocking_vs_nonblocking",
+			sumA: "Queue uses blocking send on full buffer",
+			sumB: "Queue uses non-blocking send on full buffer",
+		},
+		{
+			name: "nil_vs_nonnil",
+			sumA: "Return nil value on cache miss",
+			sumB: "Return non-nil value on cache miss",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {
+						Verdict: types.VerdictFail,
+						Findings: []types.Finding{{
+							ID:       "F-001",
+							Stage:    2,
+							Severity: types.SeverityHigh,
+							Status:   types.StatusOpen,
+							Location: "internal/pubsub.go:40",
+							Summary:  tc.sumA,
+						}},
+					},
+					"codex": {
+						Verdict: types.VerdictFail,
+						Findings: []types.Finding{{
+							ID:       "C-001",
+							Stage:    2,
+							Severity: types.SeverityHigh,
+							Status:   types.StatusOpen,
+							Location: "internal/pubsub.go:40",
+							Summary:  tc.sumB,
+						}},
+					},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			for _, rel := range syn.AdvisoryLinks {
+				if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+					t.Fatalf("%s: opposing qualifiers must never enter duplicate/refinement cluster: %+v", tc.name, rel)
+				}
+			}
+			if len(syn.AdvisoryLinks) != 1 || syn.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+				t.Fatalf("%s: expected 1 RelationConflict, got %+v", tc.name, syn.AdvisoryLinks)
+			}
+		})
+	}
+
+	// 2. 3-model separation: matching "before" claims cluster as duplicate; opposing "after" stays out of cluster and conflicts.
+	syn3 := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/pubsub.go:40",
+					Summary:  "Publisher dispatches events before subscriber starts",
+				}},
+			},
+			"gemini": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "G-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/pubsub.go:41",
+					Summary:  "Publisher dispatches events prior to subscriber starts",
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/pubsub.go:40",
+					Summary:  "Publisher dispatches events after subscriber starts",
+				}},
+			},
+		},
+		[]string{"claude", "gemini", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	var dupCount, conflictCount int
+	for _, rel := range syn3.AdvisoryLinks {
+		switch rel.RelationKind {
+		case types.RelationDuplicate, types.RelationRefinement:
+			dupCount++
+			if slices.Contains(rel.FindingIDs, "codex:C-001") {
+				t.Fatalf("opposing after-qualifier finding must never enter duplicate/refinement cluster: %+v", rel)
+			}
+		case types.RelationConflict:
+			conflictCount++
+		}
+	}
+	if dupCount != 1 || conflictCount != 2 {
+		t.Fatalf("expected 1 duplicate cluster {claude,gemini} and 2 conflict links against codex, got %+v", syn3.AdvisoryLinks)
+	}
+
+	// 3. Asymmetric critical qualifier or negation leaves uncertain pairs unlinked (never duplicate/refinement).
+	for _, tc := range []struct {
+		name string
+		sumA string
+		sumB string
+	}{
+		{
+			name: "asymmetric_before",
+			sumA: "Publisher dispatches events before subscriber starts",
+			sumB: "Publisher dispatches events",
+		},
+		{
+			name: "asymmetric_negation_not",
+			sumA: "Publisher dispatches events",
+			sumB: "Publisher does not dispatch events",
+		},
+		{
+			name: "asymmetric_only",
+			sumA: "Publisher dispatches events only on reconnect",
+			sumB: "Publisher dispatches events on reconnect",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syn := SynthesizeMultiModelForWorkspace(
+				map[string]*types.RoundResult{
+					"claude": {
+						Verdict: types.VerdictFail,
+						Findings: []types.Finding{{
+							ID:       "F-001",
+							Stage:    2,
+							Severity: types.SeverityMedium,
+							Status:   types.StatusOpen,
+							Location: "internal/pubsub.go:40",
+							Summary:  tc.sumA,
+						}},
+					},
+					"codex": {
+						Verdict: types.VerdictFail,
+						Findings: []types.Finding{{
+							ID:       "C-001",
+							Stage:    2,
+							Severity: types.SeverityMedium,
+							Status:   types.StatusOpen,
+							Location: "internal/pubsub.go:40",
+							Summary:  tc.sumB,
+						}},
+					},
+				},
+				[]string{"claude", "codex"},
+				nil,
+				"",
+				effModels,
+			)
+			for _, rel := range syn.AdvisoryLinks {
+				if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+					t.Fatalf("%s: asymmetric qualifier/negation must remain unlinked, got %+v", tc.name, rel)
+				}
+			}
+		})
+	}
+}
+
+func TestSynthesizeAdvisoryEvidenceAndImpactQuotedLiterals(t *testing.T) {
+	effModels := map[string]string{
+		"claude": "anthropic/claude-opus-4-6",
+		"codex":  "openai/gpt-5.4",
+		"gemini": "google/gemini-2.5-pro",
+	}
+
+	// 1. Contradictory quoted literals ONLY in Evidence -> RelationConflict, never clustered.
+	synEv := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    3,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/dispatcher.go:55",
+					Summary:  "Dispatcher emits the wrong status",
+					Evidence: `dispatcher.go:55 sets status="Ready"`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:       "C-001",
+					Stage:    3,
+					Severity: types.SeverityHigh,
+					Status:   types.StatusOpen,
+					Location: "internal/dispatcher.go:55",
+					Summary:  "Dispatcher emits the wrong status",
+					Evidence: `dispatcher.go:55 sets status="ready"`,
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	for _, rel := range synEv.AdvisoryLinks {
+		if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+			t.Fatalf("contradictory quoted literal in Evidence must never cluster as duplicate/refinement: %+v", rel)
+		}
+	}
+	if len(synEv.AdvisoryLinks) != 1 || synEv.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+		t.Fatalf("expected 1 RelationConflict for contradictory Evidence status literals, got %+v", synEv.AdvisoryLinks)
+	}
+
+	// 2. Contradictory quoted literals ONLY in CounterexampleOrImpact -> RelationConflict, never clustered.
+	synImpact := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:                     "F-001",
+					Stage:                  3,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "internal/dispatcher.go:55",
+					Summary:                "Dispatcher emits the wrong status",
+					CounterexampleOrImpact: `Request fails when header="X-Auth" is forwarded`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:                     "C-001",
+					Stage:                  3,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "internal/dispatcher.go:55",
+					Summary:                "Dispatcher emits the wrong status",
+					CounterexampleOrImpact: `Request fails when header="x-auth" is forwarded`,
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	for _, rel := range synImpact.AdvisoryLinks {
+		if rel.RelationKind == types.RelationDuplicate || rel.RelationKind == types.RelationRefinement {
+			t.Fatalf("contradictory quoted literal in CounterexampleOrImpact must never cluster as duplicate/refinement: %+v", rel)
+		}
+	}
+	if len(synImpact.AdvisoryLinks) != 1 || synImpact.AdvisoryLinks[0].RelationKind != types.RelationConflict {
+		t.Fatalf("expected 1 RelationConflict for contradictory CounterexampleOrImpact header literals, got %+v", synImpact.AdvisoryLinks)
+	}
+
+	// 3. Matching qualifiers + matching Evidence & CounterexampleOrImpact quoted literals still cluster cleanly as RelationDuplicate.
+	synMatch := SynthesizeMultiModelForWorkspace(
+		map[string]*types.RoundResult{
+			"claude": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:                     "F-001",
+					Stage:                  3,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "internal/dispatcher.go:55",
+					Summary:                "Dispatcher emits the wrong status before initialization completes",
+					Evidence:               `dispatcher.go:55 sets status="Ready"`,
+					CounterexampleOrImpact: `Request fails when header="X-Auth" is forwarded`,
+				}},
+			},
+			"codex": {
+				Verdict: types.VerdictFail,
+				Findings: []types.Finding{{
+					ID:                     "C-001",
+					Stage:                  3,
+					Severity:               types.SeverityHigh,
+					Status:                 types.StatusOpen,
+					Location:               "internal/dispatcher.go:55",
+					Summary:                "Dispatcher emits the wrong status before initialization completes",
+					Evidence:               `dispatcher.go:55 sets status="Ready"`,
+					CounterexampleOrImpact: `Request fails when header="X-Auth" is forwarded`,
+				}},
+			},
+		},
+		[]string{"claude", "codex"},
+		nil,
+		"",
+		effModels,
+	)
+	if len(synMatch.AdvisoryLinks) != 1 || synMatch.AdvisoryLinks[0].RelationKind != types.RelationDuplicate {
+		t.Fatalf("matching qualifiers and matching Evidence/CounterexampleOrImpact literals must cluster as RelationDuplicate, got %+v", synMatch.AdvisoryLinks)
+	}
+}

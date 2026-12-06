@@ -32,6 +32,8 @@ import (
 	"crossverify/internal/types"
 )
 
+const taskSnapshotFormatV2Native = "v2_native"
+
 type tasksCoordinator struct {
 	cfg         *config.Config
 	store       *session.Store
@@ -203,6 +205,17 @@ func (tc *tasksCoordinator) effectiveExecLeaseStore() *session.ExecutionLeaseSto
 }
 
 func (tc *tasksCoordinator) Tasks(ctx context.Context, req transport.TasksRequest) (*transport.TasksResponse, error) {
+	return tc.tasksWithMode(ctx, req, false)
+}
+
+// RollbackOperator executes an operator-authorized interactive CLI rollback that may
+// recover workspaces even when agent writes are disabled in config.
+func (tc *tasksCoordinator) RollbackOperator(ctx context.Context, req transport.TasksRequest) (*transport.TasksResponse, error) {
+	req.Action = "rollback"
+	return tc.tasksWithMode(ctx, req, true)
+}
+
+func (tc *tasksCoordinator) tasksWithMode(ctx context.Context, req transport.TasksRequest, operatorRollback bool) (*transport.TasksResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -278,7 +291,7 @@ func (tc *tasksCoordinator) Tasks(ctx context.Context, req transport.TasksReques
 		return tc.resumeTask(ctx, auditID, sess, req, detailMode)
 
 	case "rollback":
-		return tc.rollbackTask(ctx, auditID, sess, req, detailMode)
+		return tc.rollbackTask(ctx, auditID, sess, req, detailMode, operatorRollback)
 
 	default:
 		return nil, fmt.Errorf("unsupported verify_tasks action %q (expected create|list|get|update|verify|plan|execute|pause|resume|rollback)", req.Action)
@@ -562,9 +575,11 @@ func (tc *tasksCoordinator) createTask(
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
 		snap, snapErr := captureWorkspaceSnapshot(sb, normAffected)
 		var baselineSnapSHA string
+		var baselineSnapFormat string
 		var baselineFileHashes map[string]string
 		if snapErr == nil {
 			baselineSnapSHA = snap.effectiveSHA
+			baselineSnapFormat = taskSnapshotFormatV2Native
 			baselineFileHashes = types.CloneStringMap(snap.fullFileHashes)
 		} else {
 			baselineSnapSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
@@ -636,8 +651,9 @@ func (tc *tasksCoordinator) createTask(
 				AffectedFiles:       slices.Clone(normAffected),
 				VerificationMode:    mode,
 				VerifyCommandIDs:    slices.Clone(verifyCmdIDs),
-				BaselineSnapshotSHA: baselineSnapSHA,
-				BaselineFileHashes:  baselineFileHashes,
+				BaselineSnapshotSHA:    baselineSnapSHA,
+				BaselineSnapshotFormat: baselineSnapFormat,
+				BaselineFileHashes:     baselineFileHashes,
 				Status:              types.TaskOpen,
 				History: []types.TaskTransition{
 					{
@@ -817,6 +833,7 @@ func (tc *tasksCoordinator) updateTask(
 					return fmt.Errorf("failed to compute implementation snapshot SHA for task %s", t.ID)
 				}
 				t.ImplementedSnapshotSHA = snapSHA
+				t.ImplementedSnapshotFormat = taskSnapshotFormatV2Native
 				t.ImplementedFileHashes = extractTrackedFileHashes(t.AffectedFiles, liveSnap.fullFileHashes)
 				t.DriftDetected = false
 				t.DriftReason = ""
@@ -1084,7 +1101,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		return nil, fmt.Errorf("capture matching implemented workspace snapshot: %w", ierr)
 	}
 	trackedVerifyHashes := extractTrackedFileHashes(targetTask.AffectedFiles, liveImplFullHashes)
-	preVerifyExtraHashes, implOK := recordedWorkspaceMatchesSnapshot(sb, targetTask.AffectedFiles, recordedImplSHA, targetTask.ImplementedFileHashes, liveImplSHA, trackedVerifyHashes)
+	preVerifyExtraHashes, implOK := recordedWorkspaceMatchesSnapshot(sb, targetTask.AffectedFiles, recordedImplSHA, targetTask.ImplementedSnapshotFormat, targetTask.ImplementedFileHashes, liveImplSHA, trackedVerifyHashes)
 	if !implOK {
 		return nil, fmt.Errorf("%w: task %s live workspace snapshot %s diverged from recorded implemented_snapshot_sha %s; record the replacement snapshot via an explicit revisioned update(status=IMPLEMENTED) before verify",
 			collab.ErrSnapshotMaterializationMismatch, targetTask.ID, truncateHex(liveImplSHA), truncateHex(recordedImplSHA))
@@ -1231,7 +1248,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	if reReviewAuditID == "" {
 		return nil, errors.New("re_review_audit_id is required for server-side task verification")
 	}
-	rrSess, rerr := tc.store.LoadWithArchiveFallback(reReviewAuditID)
+	rrSess, _, _, rerr := tc.store.LoadSessionAndCollabWithArchiveFallback(tc.collab, reReviewAuditID)
 	if rerr != nil {
 		return nil, fmt.Errorf("load re_review_audit_id %q: %w", reReviewAuditID, rerr)
 	}
@@ -1330,7 +1347,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			return failCommit(fmt.Errorf("commit live matching snapshot recheck failed: %w", cSnapErr))
 		}
 		commitTrackedHashes := extractTrackedFileHashes(curTask.AffectedFiles, commitImplFullHashes)
-		commitExtraHashes, commitImplOK := recordedWorkspaceMatchesSnapshot(sb, curTask.AffectedFiles, curTask.ImplementedSnapshotSHA, curTask.ImplementedFileHashes, commitImplSHA, commitTrackedHashes)
+		commitExtraHashes, commitImplOK := recordedWorkspaceMatchesSnapshot(sb, curTask.AffectedFiles, curTask.ImplementedSnapshotSHA, curTask.ImplementedSnapshotFormat, curTask.ImplementedFileHashes, commitImplSHA, commitTrackedHashes)
 		if commitImplSHA != liveImplSHA ||
 			commitSnap.fullSnapshotSHA != liveSnap.fullSnapshotSHA ||
 			!fileHashMapsEqual(trackedVerifyHashes, commitTrackedHashes) ||
@@ -1836,9 +1853,13 @@ func isPriorFormatV2WorkspaceRecord(
 	sb *sandbox.Sandbox,
 	affectedFiles []string,
 	implSnapSHA string,
+	implSnapFormat string,
 	implFileHashes map[string]string,
 	liveFullHashes map[string]string,
 ) bool {
+	if strings.TrimSpace(implSnapFormat) == taskSnapshotFormatV2Native {
+		return false
+	}
 	if len(affectedFiles) != 0 || !sandbox.IsV2WorkspaceFingerprint(implSnapSHA) || len(implFileHashes) == 0 {
 		return false
 	}
@@ -1861,7 +1882,7 @@ func isPriorFormatV2WorkspaceRecord(
 }
 
 func isPriorFormatV2TaskRecord(sb *sandbox.Sandbox, t types.ImprovementTask, liveSnap workspaceSnapshot) bool {
-	return isPriorFormatV2WorkspaceRecord(sb, t.AffectedFiles, t.ImplementedSnapshotSHA, t.ImplementedFileHashes, liveSnap.fullFileHashes)
+	return isPriorFormatV2WorkspaceRecord(sb, t.AffectedFiles, t.ImplementedSnapshotSHA, t.ImplementedSnapshotFormat, t.ImplementedFileHashes, liveSnap.fullFileHashes)
 }
 
 func pathHasSkippedAncestorDir(sb *sandbox.Sandbox, relPath string) bool {
@@ -1957,6 +1978,7 @@ func recordedWorkspaceMatchesSnapshot(
 	sb *sandbox.Sandbox,
 	affectedFiles []string,
 	recordedSnapSHA string,
+	recordedSnapFormat string,
 	recordedFileHashes map[string]string,
 	liveImplSHA string,
 	liveTrackedHashes map[string]string,
@@ -1969,7 +1991,7 @@ func recordedWorkspaceMatchesSnapshot(
 	if len(recordedFileHashes) == 0 {
 		return nil, liveImplSHA == recordedSnapSHA && len(liveTrackedHashes) == 0
 	}
-	priorFormatV2 := isPriorFormatV2WorkspaceRecord(sb, affectedFiles, recordedSnapSHA, recordedFileHashes, liveTrackedHashes)
+	priorFormatV2 := isPriorFormatV2WorkspaceRecord(sb, affectedFiles, recordedSnapSHA, recordedSnapFormat, recordedFileHashes, liveTrackedHashes)
 	if len(affectedFiles) > 0 || !sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) || !priorFormatV2 {
 		if liveImplSHA != recordedSnapSHA {
 			return nil, false

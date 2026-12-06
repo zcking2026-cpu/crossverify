@@ -179,9 +179,9 @@ func RunPreToolWithOptions(stdin io.Reader, stdout, stderr io.Writer, opts HookO
 		RepoKeyResolver: resolveRepoKeysAdapter,
 	})
 
-	// Unconditionally block agents from self-approving, self-confirming, or self-overriding via
-	// `crossverify approve`, `crossverify override`, `crossverify tasks approve`, or `crossverify tasks confirm`
-	// (even through shell wrappers and even in advisory or protected mode).
+	// Unconditionally block agents from self-approving, self-confirming, self-rolling-back, or self-overriding via
+	// `crossverify approve`, `crossverify override`, `crossverify tasks approve`, `crossverify tasks confirm`,
+	// or `crossverify tasks rollback` (even through shell wrappers and even in advisory or protected mode).
 	if parseRes.ForbiddenCmd != "" {
 		lowForb := strings.ToLower(parseRes.ForbiddenCmd)
 		switch {
@@ -191,6 +191,8 @@ func RunPreToolWithOptions(stdin io.Reader, stdout, stderr io.Writer, opts HookO
 			return reply(false, "CrossVerify policy: 'crossverify tasks approve' is restricted to interactive human approval in a local terminal. Agents must not self-approve task execution plans.")
 		case lowForb == "crossverify tasks confirm":
 			return reply(false, "CrossVerify policy: 'crossverify tasks confirm' is restricted to interactive human confirmation in a local terminal. Agents must not self-confirm task promotions.")
+		case lowForb == "crossverify tasks rollback":
+			return reply(false, "CrossVerify policy: 'crossverify tasks rollback' is restricted to interactive human operator rollback in a local terminal. Agents must not invoke CLI rollback directly; use verify_tasks(action=\"rollback\") instead (which respects operator autonomy/write policy).")
 		default:
 			return reply(false, "CrossVerify policy: 'crossverify approve' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve audits.")
 		}

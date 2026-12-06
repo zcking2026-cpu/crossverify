@@ -143,6 +143,12 @@ func ClonePromotionIntent(src *PromotionIntent) *PromotionIntent {
 	dst.TargetFiles = CloneStringSlice(src.TargetFiles)
 	dst.PreWriteHashes = CloneStringMap(src.PreWriteHashes)
 	dst.ExpectedPostWriteHashes = CloneStringMap(src.ExpectedPostWriteHashes)
+	if src.ExpectedPostWriteModes != nil {
+		dst.ExpectedPostWriteModes = make(map[string]uint32, len(src.ExpectedPostWriteModes))
+		for k, v := range src.ExpectedPostWriteModes {
+			dst.ExpectedPostWriteModes[k] = v
+		}
+	}
 	return &dst
 }
 
@@ -280,6 +286,7 @@ func CloneDiscussionThread(src DiscussionThread) DiscussionThread {
 	dst.Participants = CloneStringSlice(src.Participants)
 	dst.SeenNoveltyKeys = CloneStringSlice(src.SeenNoveltyKeys)
 	dst.OpenConflictIDs = CloneStringSlice(src.OpenConflictIDs)
+	dst.WithdrawnFindingIDs = CloneStringSlice(src.WithdrawnFindingIDs)
 	dst.ReferencedDecisionIDs = CloneStringSlice(src.ReferencedDecisionIDs)
 	if src.Messages != nil {
 		dst.Messages = make([]DiscussionMessage, len(src.Messages))

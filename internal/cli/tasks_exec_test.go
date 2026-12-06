@@ -1066,6 +1066,215 @@ func TestCLITasksRollbackInteractiveTTYAndCancel(t *testing.T) {
 	}
 }
 
+func TestCLITasksRollbackWorksInAdvisoryModeWhenOperatorConfirmsOnTTY(t *testing.T) {
+	ctx := context.Background()
+	autonomyYAML := `autonomy:
+  mode: autonomous
+  allow_writes: true
+`
+	ws, sessDir, cfgPath, auditID, task := setupPhase4CLITaskFixture(t, autonomyYAML, []string{"app.go", "other.go"})
+
+	_, setupSvc, _, err := buildTasksService(cfgPath, true, sessDir, true)
+	if err != nil {
+		t.Fatalf("buildTasksService (setup): %v", err)
+	}
+
+	origAppBytes, err := os.ReadFile(filepath.Join(ws, "app.go"))
+	if err != nil {
+		t.Fatalf("read orig app.go: %v", err)
+	}
+	origOtherBytes, err := os.ReadFile(filepath.Join(ws, "other.go"))
+	if err != nil {
+		t.Fatalf("read orig other.go: %v", err)
+	}
+
+	promotedApp := "package app\n\nfunc Value() string { return \"v2_advisory_rollback\" }\n"
+	promotedOther := "package app\n\nfunc Other() string { return \"o2_advisory_rollback\" }\n"
+	execResp, err := setupSvc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: promotedApp},
+			{Path: "other.go", Action: "modify", Content: promotedOther},
+		},
+	})
+	if err != nil {
+		t.Fatalf("svc.Tasks(execute): %v", err)
+	}
+	if execResp.ActiveExecution == nil || execResp.Task == nil {
+		t.Fatalf("expected active execution and task after execute, got %+v", execResp)
+	}
+	attemptID := execResp.ActiveExecution.AttemptID
+	promotedRev := execResp.Task.Revision
+
+	canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	qLease, err := setupSvc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, task.ID, attemptID, 300)
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if _, err := setupSvc.ExecutionLeaseStore().QuarantineLease(wsHash, attemptID, qLease.OwnerToken, "simulated interrupted promotion", types.PromotionIntentInterrupted); err != nil {
+		t.Fatalf("QuarantineLease: %v", err)
+	}
+
+	// Switch operator config to advisory mode with allow_writes=false (agent writes disabled).
+	advisoryCfgYAML := `magpie:
+  base_url: "http://127.0.0.1:3425/v1"
+  api_key: "magpie"
+autonomy:
+  mode: advisory
+  allow_writes: false
+models:
+  - alias: rA
+    family: openai
+    engine: magpie-api
+    model: codex/gpt-5.4
+`
+	if err := os.WriteFile(cfgPath, []byte(advisoryCfgYAML), 0o600); err != nil {
+		t.Fatalf("write advisory config: %v", err)
+	}
+
+	advisoryCfg, advisorySvc, _, err := buildTasksService(cfgPath, true, sessDir, true)
+	if err != nil {
+		t.Fatalf("buildTasksService (advisory): %v", err)
+	}
+	if advisoryCfg.Autonomy.Mode != config.AutonomyModeAdvisory || advisoryCfg.Autonomy.AllowWrites {
+		t.Fatalf("expected advisory mode with allow_writes=false, got %+v", advisoryCfg.Autonomy)
+	}
+
+	assertUnmutatedAndQuarantined := func(t *testing.T, label string) {
+		t.Helper()
+		gotApp, err := os.ReadFile(filepath.Join(ws, "app.go"))
+		if err != nil || string(gotApp) != promotedApp {
+			t.Fatalf("%s: app.go unexpectedly mutated: got=%q want=%q err=%v", label, string(gotApp), promotedApp, err)
+		}
+		gotOther, err := os.ReadFile(filepath.Join(ws, "other.go"))
+		if err != nil || string(gotOther) != promotedOther {
+			t.Fatalf("%s: other.go unexpectedly mutated: got=%q want=%q err=%v", label, string(gotOther), promotedOther, err)
+		}
+		lease, lerr := advisorySvc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash)
+		if lerr != nil || lease == nil || lease.Status != types.WorkspaceLeaseQuarantined {
+			t.Fatalf("%s: quarantine must be preserved, got lease=%+v err=%v", label, lease, lerr)
+		}
+		cs, cerr := session.NewCollabStore(sessDir).LoadArtifactFree(auditID)
+		if cerr != nil {
+			t.Fatalf("%s: LoadArtifactFree(collab): %v", label, cerr)
+		}
+		for i := range cs.Tasks {
+			if cs.Tasks[i].ID == task.ID {
+				if cs.Tasks[i].Revision != promotedRev {
+					t.Fatalf("%s: task revision unexpectedly mutated: got=%d want=%d", label, cs.Tasks[i].Revision, promotedRev)
+				}
+				if cs.Tasks[i].ActiveExecution == nil || cs.Tasks[i].ActiveExecution.Status != types.TaskExecPromoted {
+					t.Fatalf("%s: task ActiveExecution unexpectedly mutated: %+v", label, cs.Tasks[i].ActiveExecution)
+				}
+				return
+			}
+		}
+		t.Fatalf("%s: task %s missing from CollabStore", label, task.ID)
+	}
+
+	// 1. MCP-exposed svc.Tasks(action="rollback") MUST fail closed in advisory/allow_writes=false with zero workspace mutations.
+	if resp, mcpErr := advisorySvc.Tasks(ctx, transport.TasksRequest{
+		Action:           "rollback",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        attemptID,
+		ExpectedRevision: promotedRev,
+		Reconcile:        true,
+	}); mcpErr == nil {
+		t.Fatalf("expected MCP svc.Tasks(rollback) to fail closed in advisory mode, got resp=%+v", resp)
+	}
+	assertUnmutatedAndQuarantined(t, "mcp rollback in advisory mode")
+
+	rollbackArgs := []string{
+		"tasks", "rollback",
+		"--audit", auditID,
+		"--task", task.ID,
+		"--attempt", attemptID,
+		"--reconcile",
+		"--config", cfgPath,
+		"--sessions-dir", sessDir,
+	}
+
+	// 2. Non-TTY `crossverify tasks rollback` MUST fail closed with zero workspace mutations.
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = nil
+	t.Cleanup(func() { isInteractiveTerminalHook = prevTTY })
+
+	var out, errOut bytes.Buffer
+	code := Run(ctx, rollbackArgs, strings.NewReader("yes\n"), &out, &errOut)
+	if code == 0 {
+		t.Fatalf("non-TTY tasks rollback in advisory mode expected non-zero exit, got 0 (stdout=%q)", out.String())
+	}
+	if !strings.Contains(errOut.String(), "TTY required") {
+		t.Fatalf("non-TTY tasks rollback in advisory mode expected TTY error, got stderr=%q", errOut.String())
+	}
+	assertUnmutatedAndQuarantined(t, "non-TTY rollback in advisory mode")
+
+	// 3. Interactive TTY `crossverify tasks rollback` with explicit "yes\n" confirmation SUCCEEDS cleanly,
+	// restoring workspace files and reconciling/clearing workspace quarantine.
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	out.Reset()
+	errOut.Reset()
+	code = Run(ctx, rollbackArgs, strings.NewReader("yes\n"), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("interactive TTY tasks rollback in advisory mode failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	gotOut := out.String()
+	for _, want := range []string{
+		"Audit ID: " + auditID,
+		"Task: " + task.ID,
+		"Attempt: " + attemptID,
+		"status=ROLLED_BACK",
+		"Recovery Entries (2) [UNCHANGED=0, APPLIED=2, CONFLICTED=0]:",
+		"app.go",
+		"other.go",
+	} {
+		if !strings.Contains(gotOut, want) {
+			t.Fatalf("advisory interactive rollback output missing %q:\n%s", want, gotOut)
+		}
+	}
+
+	restoredApp, err := os.ReadFile(filepath.Join(ws, "app.go"))
+	if err != nil {
+		t.Fatalf("read restored app.go: %v", err)
+	}
+	restoredOther, err := os.ReadFile(filepath.Join(ws, "other.go"))
+	if err != nil {
+		t.Fatalf("read restored other.go: %v", err)
+	}
+	if string(restoredApp) != string(origAppBytes) {
+		t.Fatalf("advisory interactive rollback did not restore app.go: got=%q want=%q", string(restoredApp), string(origAppBytes))
+	}
+	if string(restoredOther) != string(origOtherBytes) {
+		t.Fatalf("advisory interactive rollback did not restore other.go: got=%q want=%q", string(restoredOther), string(origOtherBytes))
+	}
+	if _, lerr := advisorySvc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("expected quarantined workspace lease to be cleared after interactive advisory rollback, got err=%v", lerr)
+	}
+
+	cs, err := session.NewCollabStore(sessDir).LoadArtifactFree(auditID)
+	if err != nil {
+		t.Fatalf("LoadArtifactFree(collab) after advisory rollback: %v", err)
+	}
+	var updatedTask *types.ImprovementTask
+	for i := range cs.Tasks {
+		if cs.Tasks[i].ID == task.ID {
+			cp := types.CloneImprovementTask(cs.Tasks[i])
+			updatedTask = &cp
+			break
+		}
+	}
+	if updatedTask == nil || updatedTask.ActiveExecution == nil || updatedTask.ActiveExecution.Status != types.TaskExecRolledBack {
+		t.Fatalf("expected task ActiveExecution status ROLLED_BACK after advisory rollback, got %+v", updatedTask)
+	}
+}
+
 type syncPromptBuffer struct {
 	mu     sync.Mutex
 	buf    bytes.Buffer

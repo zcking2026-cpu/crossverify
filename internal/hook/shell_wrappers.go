@@ -486,7 +486,7 @@ func unwrapWrapperOrSubshell(
 }
 
 // Block `crossverify approve`, `crossverify override`, `crossverify tasks approve`,
-// and `crossverify tasks confirm` (plus dynamic subcommands / unknown leading flags).
+// `crossverify tasks confirm`, and `crossverify tasks rollback` (plus dynamic subcommands / unknown leading flags).
 func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDialect, autoCompat bool) (ParseResult, bool) {
 	exe := exeBaseNameForDialect(tokens[cmdIdx].val, dialect)
 	if exe != "crossverify" && exe != "crossverify.exe" {
@@ -531,7 +531,7 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 			}, true
 		}
 		if sawUnknownFlag {
-			// Keep scanning remainder in case `approve`/`override`/`tasks approve`/`tasks confirm`
+			// Keep scanning remainder in case `approve`/`override`/`tasks approve`/`tasks confirm`/`tasks rollback`
 			// followed a value-bearing unknown flag like `--unknown val approve`.
 			for k := j; k < len(tokens); k++ {
 				if k > j && strings.EqualFold(tokens[k].val, "approve") {
@@ -570,9 +570,10 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 	return ParseResult{Status: ParseOKNonGated, Dialect: dialect}, true
 }
 
-// evaluateCrossVerifyTasksArgs blocks `crossverify tasks approve` and `crossverify tasks confirm`
-// unconditionally (including after flags, `--`, or unknown flags) and fails closed on dynamic
-// subcommands/flags, while keeping read-only `crossverify tasks list` / `crossverify tasks --audit ...` allowed.
+// evaluateCrossVerifyTasksArgs blocks `crossverify tasks approve`, `crossverify tasks confirm`,
+// and `crossverify tasks rollback` unconditionally (including after flags, `--`, or unknown flags)
+// and fails closed on dynamic subcommands/flags, while keeping read-only `crossverify tasks list`
+// / `crossverify tasks --audit ...` allowed.
 func evaluateCrossVerifyTasksArgs(tokens []shellToken, startIdx int, dialect ShellDialect, autoCompat bool) ParseResult {
 	failUnsupported := func(code DenialCode, msg string) ParseResult {
 		return ParseResult{
@@ -593,6 +594,18 @@ func evaluateCrossVerifyTasksArgs(tokens []shellToken, startIdx int, dialect She
 			UnsupportedCode: DenialSelfApprovalForbidden,
 		}
 	}
+	forbiddenSubcmd := func(val string) (string, bool) {
+		switch strings.ToLower(val) {
+		case "approve":
+			return "crossverify tasks approve", true
+		case "confirm":
+			return "crossverify tasks confirm", true
+		case "rollback":
+			return "crossverify tasks rollback", true
+		default:
+			return "", false
+		}
+	}
 
 	sawUnknownFlag := false
 	foundSub := false
@@ -604,11 +617,8 @@ func evaluateCrossVerifyTasksArgs(tokens []shellToken, startIdx int, dialect She
 				if isDynamic(next) {
 					return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify tasks subcommand %q cannot be verified; failing closed", RedactSensitiveTokens(next.val)))
 				}
-				if strings.EqualFold(next.val, "approve") {
-					return forbidden("crossverify tasks approve")
-				}
-				if strings.EqualFold(next.val, "confirm") {
-					return forbidden("crossverify tasks confirm")
+				if cmd, ok := forbiddenSubcmd(next.val); ok {
+					return forbidden(cmd)
 				}
 			}
 			break
@@ -627,10 +637,10 @@ func evaluateCrossVerifyTasksArgs(tokens []shellToken, startIdx int, dialect She
 			case "h", "help", "json":
 				continue
 			case "id", "audit", "config", "status", "detail", "workspace", "sessions-dir":
-				if !hasEq && k+1 < len(tokens) &&
-					!strings.EqualFold(tokens[k+1].val, "approve") &&
-					!strings.EqualFold(tokens[k+1].val, "confirm") {
-					k++
+				if !hasEq && k+1 < len(tokens) {
+					if _, ok := forbiddenSubcmd(tokens[k+1].val); !ok {
+						k++
+					}
 				}
 				continue
 			default:
@@ -641,19 +651,13 @@ func evaluateCrossVerifyTasksArgs(tokens []shellToken, startIdx int, dialect She
 		if isDynamic(tok) {
 			return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify tasks subcommand %q cannot be verified; failing closed", RedactSensitiveTokens(tok.val)))
 		}
-		if strings.EqualFold(tok.val, "approve") {
-			return forbidden("crossverify tasks approve")
-		}
-		if strings.EqualFold(tok.val, "confirm") {
-			return forbidden("crossverify tasks confirm")
+		if cmd, ok := forbiddenSubcmd(tok.val); ok {
+			return forbidden(cmd)
 		}
 		if sawUnknownFlag {
 			for m := k + 1; m < len(tokens); m++ {
-				if strings.EqualFold(tokens[m].val, "approve") {
-					return forbidden("crossverify tasks approve")
-				}
-				if strings.EqualFold(tokens[m].val, "confirm") {
-					return forbidden("crossverify tasks confirm")
+				if cmd, ok := forbiddenSubcmd(tokens[m].val); ok {
+					return forbidden(cmd)
 				}
 			}
 			return failUnsupported(DenialUnsupportedSyntax, "crossverify tasks invocation with unknown flags before subcommand; failing closed")

@@ -355,6 +355,13 @@ func (s *Service) Tasks(ctx context.Context, req transport.TasksRequest) (*trans
 	return s.tasks.Tasks(ctx, req)
 }
 
+// TasksOperatorRollback executes an operator-confirmed interactive CLI rollback
+// that may recover quarantined or promoted workspaces even when agent writes are disabled.
+// This method is intentionally NOT exposed on the MCP tool surface.
+func (s *Service) TasksOperatorRollback(ctx context.Context, req transport.TasksRequest) (*transport.TasksResponse, error) {
+	return s.tasks.RollbackOperator(ctx, req)
+}
+
 func (s *Service) KnowledgeStore() *session.KnowledgeStore {
 	if s == nil {
 		return nil

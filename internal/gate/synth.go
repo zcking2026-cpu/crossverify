@@ -432,12 +432,21 @@ type concreteValue struct {
 	subjectTokens map[string]struct{}
 }
 
+type semanticQualifiers struct {
+	opposingKeys map[string]struct{}
+	negations    map[string]struct{}
+	critical     map[string]struct{}
+}
+
 type advisoryFindingMeta struct {
 	tf           synthTaggedFinding
 	canonicalLoc string
 	fullTokens   map[string]struct{}
 	detailTokens [4]map[string]struct{} // Evidence, CounterexampleOrImpact, WhyTestsMissedIt, MinimalFix
 	concreteVals []concreteValue
+	summaryQuals semanticQualifiers
+	claimQuals   semanticQualifiers
+	fullQuals    semanticQualifiers
 	safety       safetyPolarity
 	pureKeep     bool
 	pureAdd      bool
@@ -448,22 +457,104 @@ type advisoryFindingMeta struct {
 var advStopWords = map[string]bool{
 	"a": true, "an": true, "the": true, "and": true, "or": true, "but": true,
 	"for": true, "from": true, "into": true, "onto": true, "upon": true, "via": true,
-	"per": true, "with": true, "without": true, "to": true, "of": true, "in": true,
+	"per": true, "with": true, "to": true, "of": true, "in": true,
 	"on": true, "at": true, "by": true, "as": true, "is": true, "are": true,
 	"was": true, "were": true, "be": true, "been": true, "being": true,
 	"has": true, "have": true, "had": true, "do": true, "does": true, "did": true,
-	"will": true, "would": true, "should": true, "could": true, "can": true,
-	"may": true, "might": true, "must": true, "shall": true,
+	"would": true, "could": true, "might": true, "shall": true,
 	"it": true, "its": true, "this": true, "that": true, "these": true, "those": true,
 	"we": true, "our": true, "you": true, "your": true, "they": true, "their": true,
 	"if": true, "then": true, "else": true, "when": true, "while": true, "where": true,
 	"which": true, "who": true, "whom": true, "whose": true, "what": true,
-	"not": true, "no": true, "yes": true, "all": true, "any": true, "some": true,
-	"each": true, "every": true, "both": true, "few": true, "more": true, "most": true,
-	"only": true, "also": true, "even": true, "still": true, "just": true, "very": true,
+	"some": true, "also": true, "even": true, "still": true, "just": true, "very": true,
 	"than": true, "so": true, "such": true, "yet": true, "there": true, "here": true,
-	"before": true, "after": true, "during": true, "because": true, "since": true,
-	"about": true, "between": true, "through": true, "under": true, "over": true,
+	"because": true, "about": true, "through": true,
+}
+
+type opposingQualifierPair struct {
+	id                 string
+	asymmetricCritical bool
+	sideA              []string
+	sideB              []string
+}
+
+type opposingSideRef struct {
+	pairID             string
+	side               uint8
+	key                string
+	asymmetricCritical bool
+}
+
+var (
+	advOpposingQualifierPairs = []opposingQualifierPair{
+		{id: "order", asymmetricCritical: true, sideA: []string{"before", "prior", "earlier"}, sideB: []string{"after", "subsequent", "later"}},
+		{id: "vert_rel", asymmetricCritical: true, sideA: []string{"above"}, sideB: []string{"below"}},
+		{id: "over_under", asymmetricCritical: true, sideA: []string{"over"}, sideB: []string{"under"}},
+		{id: "level", asymmetricCritical: true, sideA: []string{"higher"}, sideB: []string{"lower"}},
+		{id: "qty", asymmetricCritical: true, sideA: []string{"more", "greater"}, sideB: []string{"less", "fewer"}},
+		{id: "trend", sideA: []string{"increase", "increases", "increased", "increasing"}, sideB: []string{"decrease", "decreases", "decreased", "decreasing"}},
+		{id: "containment", asymmetricCritical: true, sideA: []string{"inside"}, sideB: []string{"outside"}},
+		{id: "bounds", asymmetricCritical: true, sideA: []string{"within"}, sideB: []string{"beyond"}},
+		{id: "position", asymmetricCritical: true, sideA: []string{"first"}, sideB: []string{"last"}},
+		{id: "freq", asymmetricCritical: true, sideA: []string{"always"}, sideB: []string{"never"}},
+		{id: "quantifier", asymmetricCritical: true, sideA: []string{"all"}, sideB: []string{"none"}},
+		{id: "exclusivity", asymmetricCritical: true, sideA: []string{"inclusive"}, sideB: []string{"exclusive"}},
+		{id: "sort", asymmetricCritical: true, sideA: []string{"ascending", "asc"}, sideB: []string{"descending", "desc"}},
+		{id: "sync", asymmetricCritical: true, sideA: []string{"sync", "synchronous"}, sideB: []string{"async", "asynchronous"}},
+		{id: "blocking", asymmetricCritical: true, sideA: []string{"blocking"}, sideB: []string{"nonblocking"}},
+		{id: "role", sideA: []string{"client"}, sideB: []string{"server"}},
+		{id: "rw", sideA: []string{"read", "reads", "reading"}, sideB: []string{"write", "writes", "writing"}},
+		{id: "codec", sideA: []string{"encode", "encodes", "encoded", "encoding"}, sideB: []string{"decode", "decodes", "decoded", "decoding"}},
+		{id: "crypto", sideA: []string{"encrypt", "encrypts", "encrypted", "encrypting"}, sideB: []string{"decrypt", "decrypts", "decrypted", "decrypting"}},
+		{id: "comp", sideA: []string{"compress", "compresses", "compressed", "compressing"}, sideB: []string{"decompress", "decompresses", "decompressed", "decompressing"}},
+		{id: "stream", sideA: []string{"upstream"}, sideB: []string{"downstream"}},
+		{id: "net_dir", sideA: []string{"ingress"}, sideB: []string{"egress"}},
+		{id: "traffic", sideA: []string{"inbound"}, sideB: []string{"outbound"}},
+		{id: "affix", sideA: []string{"prefix"}, sideB: []string{"suffix"}},
+		{id: "sign", sideA: []string{"positive"}, sideB: []string{"negative"}},
+		{id: "presence", sideA: []string{"present"}, sideB: []string{"absent"}},
+		{id: "emptiness", asymmetricCritical: true, sideA: []string{"empty"}, sideB: []string{"nonempty"}},
+		{id: "nullability", asymmetricCritical: true, sideA: []string{"nil", "null"}, sideB: []string{"nonnil", "nonnull"}},
+		{id: "permission", sideA: []string{"allow", "allows", "allowed", "allowing"}, sideB: []string{"deny", "denies", "denied", "denying", "disallow", "disallows", "disallowed", "disallowing", "forbid", "forbids", "forbidden", "forbidding", "prohibit", "prohibits", "prohibited", "prohibiting"}},
+		{id: "mandate", sideA: []string{"require", "requires", "required", "requiring"}, sideB: []string{"forbid", "forbids", "forbidden", "forbidding", "prohibit", "prohibits", "prohibited", "prohibiting"}},
+		{id: "toggle", sideA: []string{"enable", "enables", "enabled", "enabling"}, sideB: []string{"disable", "disables", "disabled", "disabling"}},
+	}
+	advQualifierSideLookup = buildQualifierSideLookup()
+	advNegationQualifiers  = map[string]bool{
+		"not": true, "never": true, "no": true, "none": true,
+		"cannot": true, "cant": true, "dont": true, "doesnt": true, "didnt": true,
+		"isnt": true, "arent": true, "wasnt": true, "werent": true,
+		"hasnt": true, "havent": true, "hadnt": true,
+		"wont": true, "wouldnt": true, "couldnt": true, "shouldnt": true, "mustnt": true,
+		"unless": true, "except": true,
+	}
+	advCriticalStandaloneQualifiers = map[string]string{
+		"only": "only", "until": "until", "instead": "instead", "rather": "rather",
+		"any": "any", "each": "quant:each", "every": "quant:each", "between": "between",
+		"without": "without",
+	}
+	advNonCompoundSuffixes = map[string]bool{
+		"blocking": true, "empty": true, "nil": true, "null": true,
+		"negative": true, "positive": true, "zero": true,
+	}
+	advPronounObjects = map[string]bool{
+		"it": true, "this": true, "that": true, "them": true,
+	}
+)
+
+func buildQualifierSideLookup() map[string][]opposingSideRef {
+	lookup := make(map[string][]opposingSideRef)
+	for _, p := range advOpposingQualifierPairs {
+		k0 := p.id + ":0"
+		k1 := p.id + ":1"
+		for _, w := range p.sideA {
+			lookup[w] = append(lookup[w], opposingSideRef{pairID: p.id, side: 0, key: k0, asymmetricCritical: p.asymmetricCritical})
+		}
+		for _, w := range p.sideB {
+			lookup[w] = append(lookup[w], opposingSideRef{pairID: p.id, side: 1, key: k1, asymmetricCritical: p.asymmetricCritical})
+		}
+	}
+	return lookup
 }
 
 var (
@@ -789,6 +880,98 @@ func singularizeToken(tok string) string {
 		}
 	}
 	return tok
+}
+
+func stripIntraWordApostrophes(text string) string {
+	if !strings.ContainsRune(text, '\'') {
+		return text
+	}
+	runes := []rune(text)
+	var b strings.Builder
+	b.Grow(len(text))
+	for i, r := range runes {
+		if r == '\'' && i > 0 && i+1 < len(runes) && unicode.IsLetter(runes[i-1]) && unicode.IsLetter(runes[i+1]) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func extractSemanticQualifiers(text string) semanticQualifiers {
+	var res semanticQualifiers
+	if strings.TrimSpace(text) == "" {
+		return res
+	}
+	raw := splitIdentifierTokens(stripIntraWordApostrophes(text))
+	if len(raw) == 0 {
+		return res
+	}
+
+	var pairSideSeen map[string]uint8
+	addOpposing := func(ref opposingSideRef) {
+		if res.opposingKeys == nil {
+			res.opposingKeys = map[string]struct{}{}
+		}
+		res.opposingKeys[ref.key] = struct{}{}
+		if ref.asymmetricCritical {
+			if res.critical == nil {
+				res.critical = map[string]struct{}{}
+			}
+			res.critical["qual:"+ref.key] = struct{}{}
+		}
+		if pairSideSeen == nil {
+			pairSideSeen = map[string]uint8{}
+		}
+		mask := uint8(1 << ref.side)
+		pairSideSeen[ref.pairID] |= mask
+	}
+
+	for i := 0; i < len(raw); {
+		tok := raw[i]
+		// Combine "non-blocking", "non_empty", "nonNil", etc. into "nonblocking", "nonempty", "nonnil".
+		if tok == "non" && i+1 < len(raw) && advNonCompoundSuffixes[raw[i+1]] {
+			tok = "non" + raw[i+1]
+			i += 2
+		} else if i+1 < len(raw) && (tok == "false" || tok == "true") && (raw[i+1] == "positive" || raw[i+1] == "negative") {
+			// Skip "false positive" / "false negative" diagnostic idioms from numeric sign opposition.
+			i += 2
+			continue
+		} else if tok == "without" && i+1 < len(raw) && advPronounObjects[raw[i+1]] {
+			// Skip pronoun-backed causal "without it/this/that/them".
+			i += 2
+			continue
+		} else {
+			i++
+		}
+
+		if advNegationQualifiers[tok] {
+			if res.negations == nil {
+				res.negations = map[string]struct{}{}
+			}
+			res.negations[tok] = struct{}{}
+		}
+		if canon, ok := advCriticalStandaloneQualifiers[tok]; ok {
+			if res.critical == nil {
+				res.critical = map[string]struct{}{}
+			}
+			res.critical[canon] = struct{}{}
+		}
+		if refs, ok := advQualifierSideLookup[tok]; ok {
+			for _, ref := range refs {
+				addOpposing(ref)
+			}
+		}
+	}
+
+	// Cancel opposing-side stance for any pair where a single text mentions both sides (e.g., "read and write").
+	for pairID, mask := range pairSideSeen {
+		if mask == 0x3 {
+			delete(res.opposingKeys, pairID+":0")
+			delete(res.opposingKeys, pairID+":1")
+		}
+	}
+	return res
 }
 
 func tokenizeSubjectTokens(text string) map[string]struct{} {
@@ -1661,8 +1844,20 @@ func buildAdvisoryFindingMeta(tf synthTaggedFinding) advisoryFindingMeta {
 	if strings.TrimSpace(summaryClean) != "" || strings.TrimSpace(fixClean) != "" {
 		concreteVals = append(concreteVals, extractConcreteValues(summaryClean)...)
 		concreteVals = append(concreteVals, extractConcreteValues(fixClean)...)
-	} else if strings.TrimSpace(evidenceClean) != "" {
+		for _, text := range []string{evidenceClean, impactClean} {
+			for _, cv := range extractConcreteValues(text) {
+				if cv.kind == valQuoted || cv.key != "" {
+					concreteVals = append(concreteVals, cv)
+				}
+			}
+		}
+	} else {
 		concreteVals = append(concreteVals, extractConcreteValues(evidenceClean)...)
+		for _, cv := range extractConcreteValues(impactClean) {
+			if cv.kind == valQuoted || cv.key != "" {
+				concreteVals = append(concreteVals, cv)
+			}
+		}
 	}
 
 	return advisoryFindingMeta{
@@ -1676,6 +1871,9 @@ func buildAdvisoryFindingMeta(tf synthTaggedFinding) advisoryFindingMeta {
 			tokenizeSubjectTokens(fixClean),
 		},
 		concreteVals: concreteVals,
+		summaryQuals: extractSemanticQualifiers(summaryClean),
+		claimQuals:   extractSemanticQualifiers(claimText),
+		fullQuals:    extractSemanticQualifiers(fullText),
 		safety:       safety,
 		pureKeep:     pureKeep,
 		pureAdd:      pureAdd,
@@ -1951,6 +2149,87 @@ func compareConcreteValues(first, second advisoryFindingMeta, overlap bool) conc
 	return res
 }
 
+func qualifierSetsEqual(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isQualifierSubset(sub, sup map[string]struct{}) bool {
+	for k := range sub {
+		if _, ok := sup[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func hasOpposingSemanticQualifiers(a, b advisoryFindingMeta, overlap bool, shared int) (string, bool) {
+	if len(a.fullTokens) == 0 || len(b.fullTokens) == 0 {
+		return "", false
+	}
+	minTokens := min(len(a.fullTokens), len(b.fullTokens))
+	if minTokens == 0 {
+		return "", false
+	}
+	sameSubject := shared >= 2 || (overlap && shared >= 1 && float64(shared)/float64(minTokens) >= 0.45)
+	if !sameSubject {
+		return "", false
+	}
+
+	bothDefect := a.safety == polarityDefect && b.safety == polarityDefect
+	qa, qb := a.claimQuals, b.claimQuals
+	if !bothDefect {
+		qa, qb = a.fullQuals, b.fullQuals
+	}
+
+	for _, pair := range advOpposingQualifierPairs {
+		k0 := pair.id + ":0"
+		k1 := pair.id + ":1"
+		_, a0 := qa.opposingKeys[k0]
+		_, a1 := qa.opposingKeys[k1]
+		_, b0 := qb.opposingKeys[k0]
+		_, b1 := qb.opposingKeys[k1]
+		if a0 && b1 {
+			return fmt.Sprintf("opposing %s/%s qualifiers (%s vs %s)", pair.sideA[0], pair.sideB[0], a.tf.finding.ID, b.tf.finding.ID), true
+		}
+		if a1 && b0 {
+			return fmt.Sprintf("opposing %s/%s qualifiers (%s vs %s)", pair.sideB[0], pair.sideA[0], a.tf.finding.ID, b.tf.finding.ID), true
+		}
+	}
+	return "", false
+}
+
+func hasAsymmetricCriticalQualifiers(a, b advisoryFindingMeta) bool {
+	if !qualifierSetsEqual(a.claimQuals.negations, b.claimQuals.negations) {
+		bothDefect := a.safety == polarityDefect && b.safety == polarityDefect
+		if !bothDefect || !qualifierSetsEqual(a.summaryQuals.negations, b.summaryQuals.negations) {
+			return true
+		}
+	}
+	if !qualifierSetsEqual(a.summaryQuals.critical, b.summaryQuals.critical) {
+		richerRefinesDefect := (hasSubstantiveExtraSpecificity(a, b) && b.safety == polarityDefect && isQualifierSubset(b.summaryQuals.critical, a.summaryQuals.critical)) ||
+			(hasSubstantiveExtraSpecificity(b, a) && a.safety == polarityDefect && isQualifierSubset(a.summaryQuals.critical, b.summaryQuals.critical))
+		if !richerRefinesDefect {
+			return true
+		}
+	}
+	if !qualifierSetsEqual(a.claimQuals.critical, b.claimQuals.critical) {
+		richerRefines := (hasSubstantiveExtraSpecificity(a, b) && isQualifierSubset(b.claimQuals.critical, a.claimQuals.critical)) ||
+			(hasSubstantiveExtraSpecificity(b, a) && isQualifierSubset(a.claimQuals.critical, b.claimQuals.critical))
+		if !richerRefines {
+			return true
+		}
+	}
+	return false
+}
+
 func hasAffirmativeSemanticAgreement(a, b advisoryFindingMeta, jacc float64, shared int, valCmp concreteValueComparison) bool {
 	if len(a.fullTokens) == 0 || len(b.fullTokens) == 0 {
 		return false
@@ -1977,6 +2256,10 @@ func hasAffirmativeSemanticAgreement(a, b advisoryFindingMeta, jacc float64, sha
 		if (a.pureKeep && b.pureAdd) || (b.pureKeep && a.pureAdd) {
 			return false
 		}
+	}
+
+	if hasAsymmetricCriticalQualifiers(a, b) {
+		return false
 	}
 
 	lenA, lenB := len(a.concreteVals), len(b.concreteVals)
@@ -2075,6 +2358,10 @@ func evaluateAdvisoryPair(i, j int, a, b advisoryFindingMeta) (advisoryPair, boo
 	overlap := locationsOverlap(a.tf.loc, b.tf.loc)
 	jacc := jaccardSimilarity(a.fullTokens, b.fullTokens)
 	shared := countSharedTokens(a.fullTokens, b.fullTokens)
+
+	if qualReason, opposed := hasOpposingSemanticQualifiers(first, second, overlap, shared); opposed {
+		reasons = append(reasons, qualReason)
+	}
 
 	valCmp := compareConcreteValues(first, second, overlap)
 	concreteConflict := len(valCmp.conflicts) > 0

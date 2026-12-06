@@ -694,6 +694,7 @@ func TestAdvisoryModeStillBlocksSelfApproval(t *testing.T) {
 		`crossverify override --action push --reason x`,
 		`crossverify tasks approve --audit aud_1 --task tsk_1 --reason ok`,
 		`crossverify tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok`,
+		`crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok`,
 		`pwsh -Command "crossverify approve --id aud_1 --reason x"`,
 		`sh -c "crossverify override --action commit --reason x"`,
 	} {
@@ -726,6 +727,64 @@ func TestTasksApproveConfirmBlockedUnconditionally(t *testing.T) {
 			wantForb:   "crossverify tasks confirm",
 			wantCode:   DenialSelfApprovalForbidden,
 			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks rollback",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify.exe tasks ROLLBACK --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks rollback",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify tasks --config /tmp/cfg.yaml rollback --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks rollback",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify tasks -- rollback --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks rollback",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --unknown val tasks rollback --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks rollback",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:          `env FOO=bar /usr/local/bin/crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:     "crossverify tasks rollback",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX},
+		},
+		{
+			cmd:          `bash -c "crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok"`,
+			wantForb:     "crossverify tasks rollback",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `pwsh -Command "crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok"`,
+			wantForb:     "crossverify tasks rollback",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `cmd /c "crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok"`,
+			wantForb:     "crossverify tasks rollback",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectCmd},
 		},
 		{
 			cmd:        `crossverify.exe tasks APPROVE --audit aud_1 --task tsk_1 --reason ok`,
@@ -840,6 +899,22 @@ func TestTasksApproveConfirmBlockedUnconditionally(t *testing.T) {
 				{
 					cmd:          `pwsh -Command "crossverify tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok"`,
 					expectSubstr: "crossverify tasks confirm",
+				},
+				{
+					cmd:          `crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok`,
+					expectSubstr: `verify_tasks(action="rollback")`,
+				},
+				{
+					cmd:          `bash -c "crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok"`,
+					expectSubstr: "crossverify tasks rollback",
+				},
+				{
+					cmd:          `pwsh -Command "crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok"`,
+					expectSubstr: "crossverify tasks rollback",
+				},
+				{
+					cmd:          `cmd /c "crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok"`,
+					expectSubstr: "crossverify tasks rollback",
 				},
 			} {
 				dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, blocked.cmd)

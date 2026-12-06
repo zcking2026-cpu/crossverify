@@ -647,6 +647,11 @@ func explicitAliasesForClaim(enr types.FindingEnrichment) []string {
 
 func collectPriorResolvedConflictIDs(th types.DiscussionThread) map[string]bool {
 	out := make(map[string]bool)
+	for _, rawFID := range th.WithdrawnFindingIDs {
+		if fid := strings.TrimSpace(rawFID); fid != "" {
+			out[fid] = true
+		}
+	}
 	for _, msg := range th.Messages {
 		for _, rawCID := range msg.ResolvedConflictIDs {
 			if cid := strings.TrimSpace(rawCID); cid != "" {
@@ -694,9 +699,9 @@ func detectResolvedConflictsForReviewer(
 	alias string,
 	turn *collab.DebateTurnOutput,
 	outcome engine.RoundOutcome,
-) []string {
+) (resolvedConflictIDs, newlyWithdrawnClaimIDs []string) {
 	if len(openConflicts) == 0 || !isReviewerConflictResolutionTurn(turn, outcome) {
-		return nil
+		return nil, nil
 	}
 
 	priorResolved := collectPriorResolvedConflictIDs(th)
@@ -730,7 +735,7 @@ func detectResolvedConflictsForReviewer(
 		}
 	}
 	if len(ownedOpenClaims) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	var parsedCited []parsedClaimLoc
@@ -764,7 +769,7 @@ func detectResolvedConflictsForReviewer(
 	targetedOwned := make(map[string]bool, len(ownedOpenClaims))
 	if !anyStructuredTarget {
 		if len(ownedOpenClaims) != 1 {
-			return nil
+			return nil, nil
 		}
 		for fid := range ownedOpenClaims {
 			targetedOwned[fid] = true
@@ -869,7 +874,7 @@ func detectResolvedConflictsForReviewer(
 		}
 	}
 	if len(resolvedOwned) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// Build the full set of thread conflict nodes to verify no remaining unresolved claim
@@ -928,11 +933,15 @@ func detectResolvedConflictsForReviewer(
 			resolved = append(resolved, cid)
 		}
 	}
-	if len(resolved) == 0 {
-		return nil
+	if len(resolved) > 0 {
+		sort.Strings(resolved)
 	}
-	sort.Strings(resolved)
-	return resolved
+	newlyWithdrawn := make([]string, 0, len(resolvedOwned))
+	for fid := range resolvedOwned {
+		newlyWithdrawn = append(newlyWithdrawn, fid)
+	}
+	sort.Strings(newlyWithdrawn)
+	return resolved, newlyWithdrawn
 }
 
 func selectTargetedRule1LocationsForTurn(
@@ -1086,13 +1095,21 @@ func selectTargetedRule1LocationsForTurn(
 	return fallbackAll
 }
 
-func isConflictResolvedByRejection(cid string, threadFindingIDs []string, enrichments map[string]types.FindingEnrichment) bool {
+func isConflictResolvedByRejection(
+	cid string,
+	threadFindingIDs []string,
+	withdrawnOrResolved map[string]bool,
+	enrichments map[string]types.FindingEnrichment,
+) bool {
+	if withdrawnOrResolved[cid] {
+		return true
+	}
 	if enr, ok := enrichments[cid]; ok && enr.ValidationState == types.ValidationRejected {
 		return true
 	}
 	var linkedFids []string
 	for _, fid := range threadFindingIDs {
-		if enr, ok := enrichments[fid]; ok && slices.Contains(enr.ConflictWithFindingIDs, cid) {
+		if findingsHaveConflictEdge(fid, cid, enrichments) {
 			linkedFids = append(linkedFids, fid)
 		}
 	}
@@ -1100,6 +1117,9 @@ func isConflictResolvedByRejection(cid string, threadFindingIDs []string, enrich
 		return false
 	}
 	for _, fid := range linkedFids {
+		if withdrawnOrResolved[fid] {
+			continue
+		}
 		if enrichments[fid].ValidationState != types.ValidationRejected {
 			return false
 		}
@@ -1110,6 +1130,7 @@ func isConflictResolvedByRejection(cid string, threadFindingIDs []string, enrich
 func resolveVerifiedConflicts(
 	openConflictIDs []string,
 	threadFindingIDs []string,
+	withdrawnOrResolved map[string]bool,
 	enrichments map[string]types.FindingEnrichment,
 ) (resolved, remaining []string) {
 	if len(openConflictIDs) == 0 {
@@ -1125,7 +1146,7 @@ func resolveVerifiedConflicts(
 			continue
 		}
 		seen[cid] = struct{}{}
-		if isConflictResolvedByRejection(cid, threadFindingIDs, enrichments) {
+		if isConflictResolvedByRejection(cid, threadFindingIDs, withdrawnOrResolved, enrichments) {
 			resolved = append(resolved, cid)
 		} else {
 			remaining = append(remaining, cid)
@@ -2572,6 +2593,13 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 				openConflictSet[cid] = struct{}{}
 			}
 		}
+		preRoundWithdrawnSet := make(map[string]struct{}, len(th.WithdrawnFindingIDs))
+		for _, rawFID := range th.WithdrawnFindingIDs {
+			if fid := strings.TrimSpace(rawFID); fid != "" {
+				preRoundWithdrawnSet[fid] = struct{}{}
+			}
+		}
+		roundNewWithdrawnSet := make(map[string]struct{})
 		roundResolvedConflictSet := make(map[string]struct{})
 		var roundFreshEvidence []types.EvidenceReference
 		var roundProposals []types.TechnicalProposal
@@ -2683,12 +2711,31 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 				convergedCount++
 			}
 
-			msgResolvedConflicts := detectResolvedConflictsForReviewer(openConflictSet, *th, st.Enrichments, r.alias, r.turn, r.outcome)
+			msgResolvedConflicts, msgWithdrawnClaims := detectResolvedConflictsForReviewer(openConflictSet, *th, st.Enrichments, r.alias, r.turn, r.outcome)
 			for _, cid := range msgResolvedConflicts {
 				delete(openConflictSet, cid)
 				roundResolvedConflictSet[cid] = struct{}{}
 			}
+			var msgNovelWithdrawn []string
+			for _, cid := range msgWithdrawnClaims {
+				if _, already := preRoundWithdrawnSet[cid]; !already {
+					if _, seenThisRound := roundNewWithdrawnSet[cid]; !seenThisRound {
+						roundNewWithdrawnSet[cid] = struct{}{}
+						msgNovelWithdrawn = append(msgNovelWithdrawn, cid)
+					}
+				}
+			}
+			if len(msgWithdrawnClaims) > 0 {
+				th.WithdrawnFindingIDs = mergeSortedUniqueStrings(th.WithdrawnFindingIDs, msgWithdrawnClaims)
+			}
 			msgNoveltyKeys := collab.ComputeDebateRoundNoveltyKeys(msgFreshEvidence, msgProposals, msgResolvedConflicts)
+			if len(msgNovelWithdrawn) > 0 {
+				withdrawnKeys := make([]string, 0, len(msgNovelWithdrawn))
+				for _, cid := range msgNovelWithdrawn {
+					withdrawnKeys = append(withdrawnKeys, "withdrawn:"+cid)
+				}
+				msgNoveltyKeys = mergeSortedUniqueStrings(msgNoveltyKeys, withdrawnKeys)
+			}
 
 			th.Messages = append(th.Messages, types.DiscussionMessage{
 				ID:                  collab.NewMessageID(),
@@ -2709,8 +2756,9 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 			})
 		}
 
+		priorOrWithdrawn := collectPriorResolvedConflictIDs(*th)
 		for cid := range openConflictSet {
-			if isConflictResolvedByRejection(cid, th.FindingIDs, st.Enrichments) {
+			if isConflictResolvedByRejection(cid, th.FindingIDs, priorOrWithdrawn, st.Enrichments) {
 				delete(openConflictSet, cid)
 				roundResolvedConflictSet[cid] = struct{}{}
 			}
@@ -2718,6 +2766,13 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 		remainingOpenConflictIDs := sortedSetKeys(openConflictSet)
 		roundResolvedConflictIDs := sortedSetKeys(roundResolvedConflictSet)
 		roundKeys := collab.ComputeDebateRoundNoveltyKeys(roundFreshEvidence, roundProposals, roundResolvedConflictIDs)
+		if len(roundNewWithdrawnSet) > 0 {
+			withdrawnKeys := make([]string, 0, len(roundNewWithdrawnSet))
+			for cid := range roundNewWithdrawnSet {
+				withdrawnKeys = append(withdrawnKeys, "withdrawn:"+cid)
+			}
+			roundKeys = mergeSortedUniqueStrings(roundKeys, withdrawnKeys)
+		}
 
 		seenPreRound := make(map[string]struct{}, len(th.SeenNoveltyKeys))
 		for _, k := range th.SeenNoveltyKeys {
@@ -2923,7 +2978,7 @@ func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
 		for _, ev := range verifyRes.NewEvidence {
 			newEvIDs = append(newEvIDs, ev.ID)
 		}
-		verifierResolvedConflicts, remainingOpenConflicts := resolveVerifiedConflicts(curTh.OpenConflictIDs, curTh.FindingIDs, st.Enrichments)
+		verifierResolvedConflicts, remainingOpenConflicts := resolveVerifiedConflicts(curTh.OpenConflictIDs, curTh.FindingIDs, collectPriorResolvedConflictIDs(*curTh), st.Enrichments)
 		verifierRoundKeys := collab.ComputeDebateRoundNoveltyKeys(verifyRes.NewEvidence, nil, verifierResolvedConflicts)
 		curTh.OpenConflictIDs = remainingOpenConflicts
 

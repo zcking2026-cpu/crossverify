@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -2096,4 +2097,359 @@ func TestPhase3Batch1F003SharedPeerConflictPreservedOnSingleClaimWithdraw(t *tes
 		t.Fatalf("expected OpenConflictIDs empty and ThreadConverged after withdrawing remaining claim1, got open=%v status=%s",
 			reb2.Thread.OpenConflictIDs, reb2.Thread.Status)
 	}
+}
+
+func TestPhase3Batch1F004WithdrawnFindingsPersistedAcrossTurnsWhenPeerOmitted(t *testing.T) {
+	ws := t.TempDir()
+	authLines := []string{
+		"package auth",
+		"func CheckCSRF(hdr string) bool { return hdr != \"\" }",
+		"// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad",
+		"// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad",
+		"// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad", "// pad",
+		"// pad", "// pad",
+		"func ValidateSig(sig string) bool { return sig != \"\" }",
+	}
+	initTestGitWorkspace(t, ws, map[string]string{
+		"auth.go": strings.Join(authLines, "\n") + "\n",
+	})
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	var mode atomic.Value
+	mode.Store("init")
+	cfg := phase2TwoReviewerConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			evAll := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 1, 29)}
+			evClaim2 := []types.FileEvidence{testFileEvidence(t, ws, "auth.go", 25, 29)}
+			switch mode.Load().(string) {
+			case "init":
+				if req.ReviewerAlias == "rA" {
+					res := &types.RoundResult{
+						Verdict:            types.VerdictFail,
+						Summary:            "rA two claims sharing peer C",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "auth", Status: "PARTIAL", Evidence: "auth.go:2"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+						Findings: []types.Finding{
+							{ID: "F-001", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:2", Summary: "Must-fix: CSRF check in CheckCSRF is broken"},
+							{ID: "F-002", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "auth.go:29", Summary: "Must-fix: token signature validation is broken"},
+						},
+					}
+					return fakeValidatedOutcome(req, res, evAll, testPassCmds(), nil, nil)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "rB asserts auth.go checks are safe",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "auth", Status: "PARTIAL", Evidence: "auth.go:2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-001", Stage: 2, Severity: types.SeverityLow, Status: types.StatusWithdrawn, Location: "auth.go:2", Summary: "False positive: CheckCSRF and ValidateSig are safe"},
+					},
+				}
+				return fakeValidatedOutcome(req, res, evAll, testPassCmds(), nil, nil)
+
+			case "rebut_withdraw_claimA":
+				// Reuse evAll (already recorded in Round 1) so Turn 1 proves withdrawn novelty prevents zero-novelty stall!
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceWithdraw,
+					Content:           "Withdrawing claim A after verifying auth.go:2; claim B remains open.",
+					ConclusionChanged: true,
+					CitedLocations:    []string{"auth.go:2"},
+					TargetFindingIDs:  []string{"fnd:r1:rA:F-001#1"},
+				}, evAll, nil)
+
+			case "rebut_withdraw_claimB":
+				return fakeValidatedDebateOutcome(req, &collab.DebateTurnOutput{
+					Stance:            types.StanceWithdraw,
+					Content:           "Now withdrawing claim B after verifying auth.go:29; peer conflict C resolved.",
+					ConclusionChanged: true,
+					CitedLocations:    []string{"auth.go:29"},
+					TargetFindingIDs:  []string{"fnd:r1:rA:F-002#1"},
+				}, evClaim2, nil)
+
+			default:
+				return engine.RoundOutcome{}, fmt.Errorf("unexpected mode %q", mode.Load())
+			}
+		},
+	})
+
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	aud, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Batch 1 F-004 withdrawn findings persisted when peer C omitted",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"rA", "rB"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+
+	claimA := "fnd:r1:rA:F-001#1"
+	claimB := "fnd:r1:rA:F-002#1"
+	peerC := "fnd:r1:rB:F-001#1"
+
+	if _, err := svc.Findings(ctx, transport.FindingsRequest{Action: "list", AuditID: aud.AuditID}); err != nil {
+		t.Fatalf("Findings(list): %v", err)
+	}
+	if _, err := svc.collabStore.UpdateTx(aud.AuditID, func(st *persistence.CollabState) error {
+		eA := st.Enrichments[claimA]
+		eA.ConflictWithFindingIDs = []string{peerC}
+		st.Enrichments[claimA] = eA
+
+		eB := st.Enrichments[claimB]
+		eB.ConflictWithFindingIDs = []string{peerC}
+		st.Enrichments[claimB] = eB
+
+		eC := st.Enrichments[peerC]
+		eC.ConflictWithFindingIDs = []string{claimA, claimB}
+		st.Enrichments[peerC] = eC
+		return nil
+	}); err != nil {
+		t.Fatalf("seed shared peer conflict edges: %v", err)
+	}
+
+	// Start thread selecting ONLY [A, B] (peer C omitted from FindingIDs!).
+	st, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "start",
+		AuditID:         aud.AuditID,
+		FindingIDs:      []string{claimA, claimB},
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(start): %v", err)
+	}
+	if !slices.Equal(st.Thread.OpenConflictIDs, []string{peerC}) {
+		t.Fatalf("expected initial OpenConflictIDs=[%s], got %v", peerC, st.Thread.OpenConflictIDs)
+	}
+
+	// Turn 1: withdraw A -> A persisted in WithdrawnFindingIDs, C stays in OpenConflictIDs, thread remains OPEN (did NOT stall!).
+	mode.Store("rebut_withdraw_claimA")
+	reb1, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud.AuditID,
+		ThreadID:        st.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut withdraw A): %v", err)
+	}
+	if reb1.Thread.Status != types.ThreadOpen {
+		t.Fatalf("expected thread to remain OPEN after partial withdrawal of A, got status=%s reason=%q", reb1.Thread.Status, reb1.Thread.StopReason)
+	}
+	if !slices.Equal(reb1.Thread.WithdrawnFindingIDs, []string{claimA}) {
+		t.Fatalf("expected WithdrawnFindingIDs=[%s], got %v", claimA, reb1.Thread.WithdrawnFindingIDs)
+	}
+	if !slices.Equal(reb1.Thread.OpenConflictIDs, []string{peerC}) {
+		t.Fatalf("expected OpenConflictIDs=[%s] after Turn 1, got %v", peerC, reb1.Thread.OpenConflictIDs)
+	}
+
+	// Turn 2: withdraw B -> B added to WithdrawnFindingIDs, C cleared from OpenConflictIDs, thread converges cleanly!
+	mode.Store("rebut_withdraw_claimB")
+	reb2, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:          "rebut",
+		AuditID:         aud.AuditID,
+		ThreadID:        st.Thread.ID,
+		TargetReviewers: []string{"rA"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss(rebut withdraw B): %v", err)
+	}
+	wantWithdrawn := []string{claimA, claimB}
+	slices.Sort(wantWithdrawn)
+	if !slices.Equal(reb2.Thread.WithdrawnFindingIDs, wantWithdrawn) {
+		t.Fatalf("expected WithdrawnFindingIDs=%v, got %v", wantWithdrawn, reb2.Thread.WithdrawnFindingIDs)
+	}
+	if len(reb2.Thread.OpenConflictIDs) != 0 || reb2.Thread.Status != types.ThreadConverged {
+		t.Fatalf("expected OpenConflictIDs cleared and ThreadConverged after Turn 2, got open=%v status=%s",
+			reb2.Thread.OpenConflictIDs, reb2.Thread.Status)
+	}
+}
+
+func TestPhase3Batch1F005ReconcileConcurrentDecisionsOnFirstGraphPublish(t *testing.T) {
+	setupUnsyncedAudit := func(t *testing.T) (*Service, string, string, string) {
+		t.Helper()
+		ws := t.TempDir()
+		initTestGitWorkspace(t, ws, map[string]string{
+			"pkg/app.go": "package pkg\nfunc Handle() string { return \"v1\" }\n",
+		})
+		sessDir := t.TempDir()
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+
+		reg := engine.NewRegistry()
+		reg.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				ev := []types.FileEvidence{testFileEvidence(t, ws, "pkg/app.go", 1, 2)}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "Issue in pkg/app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "pkg/app.go:1"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-CONC", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "pkg/app.go:2", Summary: "Handle returns static string"},
+					},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			},
+		})
+
+		svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+		aud, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Unsynced workspace prior audit",
+			AuditType:     types.AuditCodeDelivery,
+			DeliveryMode:  types.DeliveryPreCommit,
+			Models:        []string{"claude-opus"},
+			CallerFamily:  "google",
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit: %v", err)
+		}
+		return svc, ws, sessDir, aud.AuditID
+	}
+
+	assertDecisionIndexed := func(t *testing.T, svc *Service, ws, priorAuditID, decID string) {
+		t.Helper()
+		_, wsHash, err := config.WorkspaceIdentity(ws)
+		if err != nil {
+			t.Fatalf("WorkspaceIdentity: %v", err)
+		}
+		rec, err := svc.KnowledgeStore().Load(wsHash)
+		if err != nil || rec == nil || rec.Graph == nil {
+			t.Fatalf("KnowledgeStore.Load: err=%v rec=%+v", err, rec)
+		}
+		wantNodeID := fmt.Sprintf("decision:%s:%s", priorAuditID, decID)
+		node, ok := rec.Graph.Nodes[wantNodeID]
+		if !ok || node.Kind != types.NodeDecision {
+			t.Fatalf("expected reconciled NodeDecision %q in graph, got ok=%v node=%+v", wantNodeID, ok, node)
+		}
+		var sawEdge bool
+		for _, e := range rec.Graph.Edges {
+			if e.Kind == types.EdgeDecidedFor && e.FromID == wantNodeID && e.ToID == "file:pkg/app.go" {
+				sawEdge = true
+				break
+			}
+		}
+		if !sawEdge {
+			t.Fatalf("expected reconciled EdgeDecidedFor from %s to file:pkg/app.go, got %+v", wantNodeID, rec.Graph.Edges)
+		}
+	}
+
+	t.Run("project_sync_reconciles_concurrent_decision_on_first_publish", func(t *testing.T) {
+		svc, ws, sessDir, priorAuditID := setupUnsyncedAudit(t)
+		ctx := context.Background()
+
+		var (
+			once          sync.Once
+			concurrentDec *types.DecisionRecord
+			decideErr     error
+		)
+		svc.intel.setOnAfterInitialBackfillCollect(func() {
+			once.Do(func() {
+				resp, derr := svc.Decide(ctx, transport.DecideRequest{
+					Action:     "record",
+					AuditID:    priorAuditID,
+					FindingIDs: []string{"fnd:r1:claude-opus:F-CONC#1"},
+					Outcome:    types.DecisionAccept,
+					Rationale:  "Concurrent decision during initial sync",
+				})
+				if derr != nil || resp == nil || resp.Decision == nil {
+					decideErr = fmt.Errorf("Decide failed: resp=%+v err=%v", resp, derr)
+					return
+				}
+				concurrentDec = resp.Decision
+				knowledgeDir := filepath.Join(sessDir, "knowledge")
+				if entries, rerr := os.ReadDir(knowledgeDir); rerr == nil && len(entries) > 0 {
+					decideErr = fmt.Errorf("expected zero files in knowledge/ after unsynced Decide, got %v", entries)
+				} else if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					decideErr = fmt.Errorf("ReadDir(knowledge): %w", rerr)
+				}
+			})
+		})
+		defer svc.intel.setOnAfterInitialBackfillCollect(nil)
+
+		if _, err := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionSync,
+			WorkspacePath: ws,
+		}, nil); err != nil {
+			t.Fatalf("Project(sync): %v", err)
+		}
+		if decideErr != nil {
+			t.Fatalf("concurrent Decide check failed: %v", decideErr)
+		}
+		if concurrentDec == nil {
+			t.Fatal("hook did not commit concurrent decision")
+		}
+		assertDecisionIndexed(t, svc, ws, priorAuditID, concurrentDec.ID)
+	})
+
+	t.Run("audit_static_sync_reconciles_concurrent_decision_on_first_publish", func(t *testing.T) {
+		svc, ws, sessDir, priorAuditID := setupUnsyncedAudit(t)
+		ctx := context.Background()
+
+		var (
+			once          sync.Once
+			concurrentDec *types.DecisionRecord
+			decideErr     error
+		)
+		svc.intel.setOnAfterInitialBackfillCollect(func() {
+			once.Do(func() {
+				resp, derr := svc.Decide(ctx, transport.DecideRequest{
+					Action:     "record",
+					AuditID:    priorAuditID,
+					FindingIDs: []string{"fnd:r1:claude-opus:F-CONC#1"},
+					Outcome:    types.DecisionAccept,
+					Rationale:  "Concurrent decision during audit static sync",
+				})
+				if derr != nil || resp == nil || resp.Decision == nil {
+					decideErr = fmt.Errorf("Decide failed: resp=%+v err=%v", resp, derr)
+					return
+				}
+				concurrentDec = resp.Decision
+				knowledgeDir := filepath.Join(sessDir, "knowledge")
+				if entries, rerr := os.ReadDir(knowledgeDir); rerr == nil && len(entries) > 0 {
+					decideErr = fmt.Errorf("expected zero files in knowledge/ after unsynced Decide, got %v", entries)
+				} else if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					decideErr = fmt.Errorf("ReadDir(knowledge): %w", rerr)
+				}
+			})
+		})
+		defer svc.intel.setOnAfterInitialBackfillCollect(nil)
+
+		if _, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath:     ws,
+			Objective:         "Audit static sync concurrent decision reconciliation",
+			AuditType:         types.AuditCodeDelivery,
+			DeliveryMode:      types.DeliveryPreCommit,
+			Models:            []string{"claude-opus"},
+			UseKnowledgeGraph: boolPtr(true),
+			CallerFamily:      "google",
+			WaitSeconds:       intPtr(10),
+		}, "", nil); err != nil {
+			t.Fatalf("StartAudit(UseKnowledgeGraph=true): %v", err)
+		}
+		if decideErr != nil {
+			t.Fatalf("concurrent Decide check failed: %v", decideErr)
+		}
+		if concurrentDec == nil {
+			t.Fatal("hook did not commit concurrent decision")
+		}
+		assertDecisionIndexed(t, svc, ws, priorAuditID, concurrentDec.ID)
+	})
 }

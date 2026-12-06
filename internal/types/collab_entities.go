@@ -169,10 +169,12 @@ type ImprovementTask struct {
 	AffectedFiles            []string                `json:"affected_files,omitempty"`
 	VerificationMode         TaskVerificationMode    `json:"verification_mode"`
 	VerifyCommandIDs         []string                `json:"verify_command_ids,omitempty"`
-	BaselineSnapshotSHA      string                  `json:"baseline_snapshot_sha,omitempty"`
-	BaselineFileHashes       map[string]string       `json:"baseline_file_hashes,omitempty"`
-	ImplementedSnapshotSHA   string                  `json:"implemented_snapshot_sha,omitempty"`
-	ImplementedFileHashes    map[string]string       `json:"implemented_file_hashes,omitempty"`
+	BaselineSnapshotSHA       string                  `json:"baseline_snapshot_sha,omitempty"`
+	BaselineSnapshotFormat    string                  `json:"baseline_snapshot_format,omitempty"`
+	BaselineFileHashes        map[string]string       `json:"baseline_file_hashes,omitempty"`
+	ImplementedSnapshotSHA    string                  `json:"implemented_snapshot_sha,omitempty"`
+	ImplementedSnapshotFormat string                  `json:"implemented_snapshot_format,omitempty"`
+	ImplementedFileHashes     map[string]string       `json:"implemented_file_hashes,omitempty"`
 	ReReviewAuditID          string                  `json:"re_review_audit_id,omitempty"`
 	ReReviewRound            int                     `json:"re_review_round,omitempty"`
 	ReReviewEffectiveModel   string                  `json:"re_review_effective_model,omitempty"`
@@ -339,6 +341,7 @@ type PromotionIntent struct {
 	TargetFiles             []string              `json:"target_files,omitempty"`
 	PreWriteHashes          map[string]string     `json:"pre_write_hashes,omitempty"`
 	ExpectedPostWriteHashes map[string]string     `json:"expected_post_write_hashes,omitempty"`
+	ExpectedPostWriteModes  map[string]uint32     `json:"expected_post_write_modes,omitempty"`
 	BackupBundlePath        string                `json:"backup_bundle_path,omitempty"`
 	BackupBundleSHA256      string                `json:"backup_bundle_sha256,omitempty"`
 	StartedAt               time.Time             `json:"started_at"`

@@ -42,6 +42,30 @@ type intelCoordinator struct {
 	knowledge   *session.KnowledgeStore
 	engines     *engine.Registry
 	sessionsDir string
+
+	hookMu                        sync.RWMutex
+	onAfterInitialBackfillCollect func()
+}
+
+func (ic *intelCoordinator) setOnAfterInitialBackfillCollect(fn func()) {
+	if ic == nil {
+		return
+	}
+	ic.hookMu.Lock()
+	ic.onAfterInitialBackfillCollect = fn
+	ic.hookMu.Unlock()
+}
+
+func (ic *intelCoordinator) runOnAfterInitialBackfillCollect() {
+	if ic == nil {
+		return
+	}
+	ic.hookMu.RLock()
+	fn := ic.onAfterInitialBackfillCollect
+	ic.hookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func newIntelCoordinator(
@@ -165,6 +189,7 @@ func (ic *intelCoordinator) syncAndCommit(
 	maxFiles int,
 ) (*persistence.KnowledgeGraphRecord, error) {
 	backfill := ic.collectBackfillDecisionsArtifactFree(pol.CanonicalWorkspace)
+	ic.runOnAfterInitialBackfillCollect()
 
 	var (
 		expectedGen   int64
@@ -179,6 +204,7 @@ func (ic *intelCoordinator) syncAndCommit(
 		expectedGen = rec.Generation
 		existingGraph = rec.Graph
 	}
+	wasFirstPublish := rec == nil || rec.Graph == nil
 
 	synced, err := intel.SyncGraph(ctx, sb, existingGraph, intel.SyncOptions{
 		WorkspaceHash: pol.WorkspaceHash,
@@ -195,6 +221,9 @@ func (ic *intelCoordinator) syncAndCommit(
 	committed, err := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
 	if err != nil {
 		return nil, err
+	}
+	if wasFirstPublish {
+		committed = ic.reconcileDecisionsAfterFirstGraphPublish(pol, sb, committed)
 	}
 	return committed, nil
 }
@@ -421,6 +450,7 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 	}
 
 	backfill := ic.collectBackfillDecisionsArtifactFree(pol.CanonicalWorkspace)
+	ic.runOnAfterInitialBackfillCollect()
 	if len(backfill) > 0 && rec != nil {
 		// Re-load generation after scanning sessions/collabs so CAS window excludes cross-session disk reads.
 		if refreshed, rerr := ic.knowledge.Load(pol.WorkspaceHash); rerr == nil && refreshed != nil {
@@ -432,6 +462,7 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 			}
 		}
 	}
+	wasFirstPublish := existingGraph == nil
 
 	synced, err := intel.SyncGraph(ctx, graphSB, existingGraph, intel.SyncOptions{
 		WorkspaceHash: pol.WorkspaceHash,
@@ -451,6 +482,9 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 			return synced, warnings, nil
 		}
 		return nil, nil, fmt.Errorf("commit knowledge graph for audit context: %w", cerr)
+	}
+	if wasFirstPublish {
+		committed = ic.reconcileDecisionsAfterFirstGraphPublish(pol, graphSB, committed)
 	}
 	return committed.Graph, warnings, nil
 }
@@ -917,6 +951,87 @@ func applyBackfillDecisionsToGraph(
 	for _, entry := range entries {
 		intel.UpsertDecisionInGraph(graph, sb, entry.record, entry.candidatePaths, now)
 	}
+}
+
+func missingBackfillDecisionsForGraph(
+	graph *types.ProjectKnowledgeGraph,
+	entries []backfillDecisionEntry,
+) []backfillDecisionEntry {
+	if graph == nil || len(entries) == 0 {
+		return nil
+	}
+	var missing []backfillDecisionEntry
+	for _, entry := range entries {
+		auditID := strings.TrimSpace(entry.record.AuditID)
+		decID := strings.TrimSpace(entry.record.ID)
+		if auditID == "" || decID == "" {
+			continue
+		}
+		nodeID := fmt.Sprintf("decision:%s:%s", auditID, decID)
+		existing, exists := graph.Nodes[nodeID]
+		if !exists || existing.Kind != types.NodeDecision {
+			missing = append(missing, entry)
+			continue
+		}
+		if wantDigest := strings.TrimSpace(entry.record.RecordDigest); wantDigest != "" && existing.Metadata["record_digest"] != wantDigest {
+			missing = append(missing, entry)
+		}
+	}
+	return missing
+}
+
+// reconcileDecisionsAfterFirstGraphPublish re-checks for decisions committed concurrently
+// between initial artifact-free backfill collection and the first CommitGraphCAS, merging any
+// missing verified, deny-filtered decisions via bounded generation-checked CAS outside collab.lock.
+func (ic *intelCoordinator) reconcileDecisionsAfterFirstGraphPublish(
+	pol *config.ResolvedWorkspacePolicy,
+	sb *sandbox.Sandbox,
+	publishedRec *persistence.KnowledgeGraphRecord,
+) *persistence.KnowledgeGraphRecord {
+	if ic == nil || ic.knowledge == nil || pol == nil || sb == nil || publishedRec == nil || publishedRec.Graph == nil {
+		return publishedRec
+	}
+	latestBackfill := ic.collectBackfillDecisionsArtifactFree(pol.CanonicalWorkspace)
+	if len(missingBackfillDecisionsForGraph(publishedRec.Graph, latestBackfill)) == 0 {
+		return publishedRec
+	}
+
+	const maxAttempts = 3
+	liveDigest := sb.DenyPolicyDigest()
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		rec, lerr := ic.knowledge.Load(pol.WorkspaceHash)
+		if lerr != nil || rec == nil || rec.Graph == nil {
+			return publishedRec
+		}
+		if rec.Graph.DenyPolicyDigest != liveDigest {
+			return publishedRec
+		}
+		missing := missingBackfillDecisionsForGraph(rec.Graph, latestBackfill)
+		if len(missing) == 0 {
+			return rec
+		}
+
+		graphCopy := types.CloneProjectKnowledgeGraph(*rec.Graph)
+		now := time.Now().UTC()
+		appliedAny := false
+		for _, entry := range missing {
+			if intel.UpsertDecisionInGraph(&graphCopy, sb, entry.record, entry.candidatePaths, now) {
+				appliedAny = true
+			}
+		}
+		if !appliedAny {
+			return rec
+		}
+		nextRec, cerr := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, rec.Generation, &graphCopy)
+		if cerr == nil {
+			return nextRec
+		}
+		if errors.Is(cerr, session.ErrKnowledgeGenerationMismatch) {
+			continue
+		}
+		return publishedRec
+	}
+	return publishedRec
 }
 
 // loadCrossSessionRefsArtifactFree scans existing sessions and collaboration sidecars strictly

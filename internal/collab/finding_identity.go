@@ -527,8 +527,7 @@ func IngestRoundFindings(
 		case prevConfirmedTier[cid] && !isSpeculativeFinding(enr):
 			enr.EpistemicTier = types.EpistemicConfirmed
 		case synth == nil && prevStrongTier[cid] && !isSpeculativeFinding(enr) &&
-			(strings.TrimSpace(enr.Lineage.CorrelationGroupID) != "" ||
-				(len(enr.RelatedFindingIDs) > 0 && enr.RelationKind != types.RelationConflict)):
+			len(enr.RelatedFindingIDs) > 0 && enr.RelationKind.IsValid():
 			enr.EpistemicTier = types.EpistemicStronglySupported
 		default:
 			enr.EpistemicTier = ComputeFindingEpistemicTier(enr, nil, synth)

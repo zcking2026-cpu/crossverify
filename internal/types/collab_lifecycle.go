@@ -401,6 +401,7 @@ type DiscussionThread struct {
 	SeenNoveltyKeys       []string            `json:"seen_novelty_keys,omitempty"`
 	ZeroNoveltyRounds     int                 `json:"zero_novelty_rounds,omitempty"`
 	OpenConflictIDs       []string            `json:"open_conflict_ids,omitempty"`
+	WithdrawnFindingIDs   []string            `json:"withdrawn_finding_ids,omitempty"`
 	StopReason            string              `json:"stop_reason,omitempty"`
 	ReferencedDecisionIDs []string            `json:"referenced_decision_ids,omitempty"`
 	Messages              []DiscussionMessage `json:"messages,omitempty"`

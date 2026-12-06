@@ -1102,6 +1102,10 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	if !fileHashMapsEqual(bundlePreHashes, preWriteHashes) {
 		return nil, errors.New("live workspace files drifted between staging validation and backup bundle creation; aborting before promotion")
 	}
+	expectedPostModes, err := sandbox.ComputeExpectedPostWriteModes(sb, normEdits)
+	if err != nil {
+		return nil, fmt.Errorf("compute expected post-write modes: %w", err)
+	}
 
 	promNow := time.Now().UTC()
 	intent := types.PromotionIntent{
@@ -1115,6 +1119,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		TargetFiles:             slices.Clone(targetPaths),
 		PreWriteHashes:          types.CloneStringMap(bundlePreHashes),
 		ExpectedPostWriteHashes: types.CloneStringMap(expectedPostHashes),
+		ExpectedPostWriteModes:  expectedPostModes,
 		BackupBundlePath:        bundlePath,
 		BackupBundleSHA256:      bundleSHA256,
 		StartedAt:               promNow,
@@ -1252,6 +1257,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		// INV-4: Execution promotion ALWAYS transitions task to IMPLEMENTED, NEVER VERIFIED.
 		t.Status = types.TaskImplemented
 		t.ImplementedSnapshotSHA = implSnapSHA
+		t.ImplementedSnapshotFormat = taskSnapshotFormatV2Native
 		t.ImplementedFileHashes = implFileHashes
 		t.DriftDetected = false
 		t.DriftReason = ""
@@ -1446,6 +1452,7 @@ func (tc *tasksCoordinator) rollbackTask(
 	sess *persistence.Session,
 	req transport.TasksRequest,
 	detailMode string,
+	operatorAuthorized bool,
 ) (*transport.TasksResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1481,6 +1488,24 @@ func (tc *tasksCoordinator) rollbackTask(
 				}
 			}
 			return buildExecTasksResponse(auditID, preCS, replayedTask, detailMode, true, nil, nil, activeOut, false, entries), nil
+		}
+
+		// Operator Autonomy Ceiling (F-011): MCP verify_tasks(rollback) cannot mutate workspace files
+		// when effective autonomy is advisory or allow_writes is false; only Go-internal interactive CLI
+		// operator rollback bypasses this agent write ceiling.
+		if !operatorAuthorized {
+			effectiveMode, err := intel.TightenAutonomyMode(tc.cfg.Autonomy.Mode, req.AutonomyMode)
+			if err != nil {
+				return nil, err
+			}
+			if effectiveMode == config.AutonomyModeAdvisory {
+				return nil, fmt.Errorf("task rollback denied in %q autonomy mode: workspace writes require collaborative or autonomous mode (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
+					effectiveMode, auditID, taskID)
+			}
+			if !tc.cfg.Autonomy.AllowWrites {
+				return nil, fmt.Errorf("task rollback denied: autonomy.allow_writes must be true in operator global config (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
+					auditID, taskID)
+			}
 		}
 
 		if preCS.ActiveAttempt != nil {
@@ -1739,6 +1764,7 @@ func (tc *tasksCoordinator) rollbackTask(
 				prevStatus := t.Status
 				t.Status = types.TaskReReviewPending
 				t.ImplementedSnapshotSHA = ""
+				t.ImplementedSnapshotFormat = ""
 				t.ImplementedFileHashes = nil
 				t.DriftDetected = true
 				t.DriftReason = rollbackReason
@@ -1759,6 +1785,7 @@ func (tc *tasksCoordinator) rollbackTask(
 				prevStatus := t.Status
 				t.Status = types.TaskInProgress
 				t.ImplementedSnapshotSHA = ""
+				t.ImplementedSnapshotFormat = ""
 				t.ImplementedFileHashes = nil
 				t.DriftDetected = false
 				t.DriftReason = ""

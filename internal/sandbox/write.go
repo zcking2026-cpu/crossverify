@@ -30,6 +30,9 @@ const (
 	// DeletedFileHashMarker represents a deleted target file in expected post-write hashes.
 	DeletedFileHashMarker = "<deleted>"
 
+	// DirectoryFileHashMarker represents a live target path replaced by a directory on disk.
+	DirectoryFileHashMarker = "<directory>"
+
 	maxStageWorkspaceFiles = 10000
 	backupBundleVersion    = 1
 )
@@ -726,6 +729,54 @@ func ensureSafeWorkspaceParentDirs(sb *Sandbox, relSlash string) error {
 	return sb.verifyCanonicalSegmentsNoSymlink(cur)
 }
 
+// ComputeExpectedPostWriteModes inspects live target paths in sb before promotion writes and
+// returns the effective permission bits (mode & 0o777) that ApplyEditsToWorkspaceAtomic will leave
+// on each non-delete regular target file (0o644 for creates, preserved perm for modifies).
+func ComputeExpectedPostWriteModes(sb *Sandbox, normEdits []types.FileEditOp) (map[string]uint32, error) {
+	validated, _, err := ValidateAndNormalizeFileEdits(sb, normEdits)
+	if err != nil {
+		return nil, err
+	}
+
+	expectedModes := make(map[string]uint32, len(validated))
+	for _, edit := range validated {
+		absPath, relSlash, err := validateWorkspaceTargetPath(sb, edit.Path)
+		if err != nil {
+			return nil, err
+		}
+		linfo, lerr := os.Lstat(absPath)
+		switch edit.Action {
+		case "create":
+			if lerr == nil {
+				return nil, fmt.Errorf("create target %q already exists", relSlash)
+			}
+			if !errors.Is(lerr, os.ErrNotExist) {
+				return nil, lerr
+			}
+			expectedModes[relSlash] = uint32(0o644)
+
+		case "modify", "delete":
+			if lerr != nil {
+				if errors.Is(lerr, os.ErrNotExist) {
+					return nil, fmt.Errorf("%s target %q does not exist", edit.Action, relSlash)
+				}
+				return nil, lerr
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 || linfo.IsDir() || !linfo.Mode().IsRegular() {
+				return nil, fmt.Errorf("access denied: target %q is a symlink, directory, or non-regular file", relSlash)
+			}
+			if edit.Action == "modify" {
+				perm := linfo.Mode().Perm()
+				if perm == 0 {
+					perm = 0o644
+				}
+				expectedModes[relSlash] = uint32(perm) & 0o777
+			}
+		}
+	}
+	return expectedModes, nil
+}
+
 // ApplyEditsToWorkspaceAtomic verifies every target path's live state matches expectedPreWriteHashes
 // before writing any byte, and then atomically applies creates, modifications, and deletions to sb.Root().
 func ApplyEditsToWorkspaceAtomic(sb *Sandbox, normEdits []types.FileEditOp, expectedPreWriteHashes map[string]string) error {
@@ -830,8 +881,25 @@ func ApplyEditsToWorkspaceAtomic(sb *Sandbox, normEdits []types.FileEditOp, expe
 	return nil
 }
 
+var promotionTargetModeConflictFn = defaultPromotionTargetModeConflict
+
+// classifyModeConflict reports whether expected and live POSIX permission bits (masked to 0o777) differ.
+func classifyModeConflict(expectedMode, liveMode uint32) bool {
+	return (expectedMode & 0o777) != (liveMode & 0o777)
+}
+
+func defaultPromotionTargetModeConflict(expectedMode uint32, liveInfo fs.FileInfo) bool {
+	// Windows NTFS does not track POSIX 0o777 mode bits (os.Lstat synthesizes 0o666/0o444),
+	// so mode-conflict checks apply on Unix where chmod bits are preserved on disk.
+	if runtime.GOOS == "windows" || liveInfo == nil {
+		return false
+	}
+	return classifyModeConflict(expectedMode, uint32(liveInfo.Mode().Perm()))
+}
+
 // ClassifyPromotionTargets inspects each target path in intent and classifies its live state
-// as UNCHANGED, APPLIED, or CONFLICTED relative to pre-write and expected post-write hashes.
+// as UNCHANGED, APPLIED, or CONFLICTED relative to pre-write and expected post-write hashes
+// (plus expected post-write file modes when recorded).
 func ClassifyPromotionTargets(sb *Sandbox, intent types.PromotionIntent) ([]types.PromotionRecoveryEntry, error) {
 	if sb == nil {
 		return nil, errors.New("sandbox is nil")
@@ -854,17 +922,31 @@ func ClassifyPromotionTargets(sb *Sandbox, intent types.PromotionIntent) ([]type
 			return nil, err
 		}
 		var liveSHA string
+		var liveRegular bool
 		linfo, lerr := os.Lstat(absPath)
 		switch {
 		case errors.Is(lerr, os.ErrNotExist):
 			liveSHA = AbsentFileHashMarker
 		case lerr == nil:
-			if linfo.Mode()&os.ModeSymlink != 0 || linfo.IsDir() || !linfo.Mode().IsRegular() {
-				return nil, fmt.Errorf("access denied: live target %q is a symlink, directory, or non-regular file", relSlash)
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("access denied: live target %q is a symlink", relSlash)
 			}
-			liveSHA, err = sb.HashWorkspaceFile(relSlash)
-			if err != nil {
-				return nil, fmt.Errorf("hash live target %q: %w", relSlash, err)
+			if linfo.IsDir() {
+				if linfo.Mode().Type() != fs.ModeDir {
+					return nil, fmt.Errorf("access denied: live target %q is a symlink, reparse point, or non-directory", relSlash)
+				}
+				// Directory replacing a promoted target file classifies as CONFLICTED without traversing
+				// or modifying its contents so rollback can restore other targets and preserve it.
+				liveSHA = DirectoryFileHashMarker
+			} else {
+				if !linfo.Mode().IsRegular() {
+					return nil, fmt.Errorf("access denied: live target %q is not a regular file", relSlash)
+				}
+				liveSHA, err = sb.HashWorkspaceFile(relSlash)
+				if err != nil {
+					return nil, fmt.Errorf("hash live target %q: %w", relSlash, err)
+				}
+				liveRegular = true
 			}
 		default:
 			return nil, lerr
@@ -872,10 +954,20 @@ func ClassifyPromotionTargets(sb *Sandbox, intent types.PromotionIntent) ([]type
 
 		var classification string
 		switch {
+		case liveSHA == DirectoryFileHashMarker:
+			classification = "CONFLICTED"
 		case liveSHA == preSHA:
 			classification = "UNCHANGED"
 		case liveSHA == postSHA || (postSHA == DeletedFileHashMarker && liveSHA == AbsentFileHashMarker):
 			classification = "APPLIED"
+			// Require both content and file mode to match before treating a live regular file as
+			// APPLIED. Older persisted intents without ExpectedPostWriteModes (or missing the target
+			// key) explicitly fall back to content-hash matching for backward compatibility.
+			if liveRegular && intent.ExpectedPostWriteModes != nil {
+				if expMode, hasMode := intent.ExpectedPostWriteModes[relSlash]; hasMode && promotionTargetModeConflictFn(expMode, linfo) {
+					classification = "CONFLICTED"
+				}
+			}
 		default:
 			classification = "CONFLICTED"
 		}
@@ -1104,6 +1196,15 @@ func writeFileAtomic(dst string, data []byte, perm fs.FileMode) error {
 		_ = f.Close()
 		cleanupTmp()
 		return err
+	}
+	// Enforce exact target permission bits on Unix regardless of process umask so
+	// ComputeExpectedPostWriteModes and RollbackFromVerifiedBackupBundle match disk state.
+	if runtime.GOOS != "windows" && perm != 0 {
+		if err := f.Chmod(perm & fs.ModePerm); err != nil {
+			_ = f.Close()
+			cleanupTmp()
+			return err
+		}
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
