@@ -4119,4 +4119,54 @@ func TestPythonRelativeCrossPackageImportProjectionAndDenyF009(t *testing.T) {
 	if !sawRootCJS {
 		t.Fatalf("expected root CommonJS require('.') edge to remain preserved in buildGraphAdjacency, fwd=%+v", fwdPrec["module:."])
 	}
+
+	// 8. Module-file shadows namespace directory at base: when pkg/shadowed.py exists alongside
+	// a namespace dir pkg/shadowed/helper.py (no pkg/shadowed/__init__.py), `from ..shadowed import helper`
+	// loads pkg/shadowed.py (module:pkg), NOT pkg/shadowed/helper.py (module:pkg/shadowed).
+	wsShadow := t.TempDir()
+	writeTestFiles(t, wsShadow, map[string]string{
+		"pkg/__init__.py":          "",
+		"pkg/shadowed.py":          "helper = 'from_module_file'\n",
+		"pkg/shadowed/helper.py":   "def shadowed_descendant():\n    return 0\n",
+		"pkg/consumer/__init__.py": "",
+		"pkg/consumer/use.py":      "from ..shadowed import helper\n",
+	})
+	sbShadow := newTestSandbox(t, wsShadow, nil)
+	gShadow, err := SyncGraph(context.Background(), sbShadow, nil, SyncOptions{
+		WorkspaceHash: "ws_f009_shadowed_ns",
+		WorkspacePath: wsShadow,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(wsShadow): %v", err)
+	}
+	var shadowEdge types.KnowledgeEdge
+	var foundShadowEdge bool
+	for _, e := range gShadow.Edges {
+		if e.Kind == types.EdgeImports && e.FromID == "module:pkg/consumer" && e.Metadata["import_path"] == "..shadowed.helper" {
+			shadowEdge = e
+			foundShadowEdge = true
+			break
+		}
+	}
+	if !foundShadowEdge {
+		t.Fatalf("expected stored relative edge for ..shadowed.helper on module:pkg/consumer, edges=%+v", gShadow.Edges)
+	}
+	if gotTo, ok := resolveProjectedModuleTargetID(sbShadow, shadowEdge, gShadow.Nodes, gShadow.Files); !ok || gotTo != "module:pkg" {
+		t.Fatalf("expected ..shadowed.helper shadowed by pkg/shadowed.py to project to module:pkg, got (%q, %v)", gotTo, ok)
+	}
+	qShadowMod, err := RunQuery(sbShadow, gShadow, types.QueryBlastRadius, "", []string{"pkg/shadowed.py"}, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery blast radius on pkg/shadowed.py: %v", err)
+	}
+	if !hasNodeID(qShadowMod.Nodes, "module:pkg/consumer") {
+		t.Fatalf("expected reverse blast radius on pkg/shadowed.py to reach module:pkg/consumer, got %+v", qShadowMod.Nodes)
+	}
+	qShadowDir, err := RunQuery(sbShadow, gShadow, types.QueryBlastRadius, "", []string{"pkg/shadowed/helper.py"}, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery blast radius on shadowed pkg/shadowed/helper.py: %v", err)
+	}
+	if hasNodeID(qShadowDir.Nodes, "module:pkg/consumer") {
+		t.Fatalf("shadowed namespace descendant pkg/shadowed/helper.py must NOT attract module:pkg/consumer, got %+v", qShadowDir.Nodes)
+	}
 }

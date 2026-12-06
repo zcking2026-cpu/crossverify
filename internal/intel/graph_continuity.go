@@ -174,6 +174,23 @@ func resolvePythonRelativeModuleTargetID(
 	impSpec := strings.TrimSpace(e.Metadata["import_path"])
 	baseSpec := strings.TrimSpace(e.Metadata["base_import_path"])
 
+	hasRegularPackageInit := func(relTarget string) bool {
+		for _, initFile := range []string{"/__init__.py", "/__init__.pyi"} {
+			if _, ok := filesMap[relTarget+initFile]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	hasModuleFile := func(relTarget string) bool {
+		for _, ext := range []string{".py", ".pyi"} {
+			if _, ok := filesMap[relTarget+ext]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Unified Python import precedence:
 	// 1. Regular package initializer (`<target>/__init__.py[i]`) -> `module:<target>`
 	// 2. Module file (`<target>.py[i]`) -> parent `module:<parentDir>`
@@ -185,22 +202,18 @@ func resolvePythonRelativeModuleTargetID(
 		if sb != nil && isSensitivePythonRelativeTarget(sb, relTarget) {
 			return "", false
 		}
-		for _, initFile := range []string{"/__init__.py", "/__init__.pyi"} {
-			if _, ok := filesMap[relTarget+initFile]; ok {
-				if _, hasPkg := safeNodes["module:"+relTarget]; hasPkg {
-					return "module:" + relTarget, true
-				}
+		if hasRegularPackageInit(relTarget) {
+			if _, hasPkg := safeNodes["module:"+relTarget]; hasPkg {
+				return "module:" + relTarget, true
 			}
 		}
-		for _, ext := range []string{".py", ".pyi"} {
-			if _, ok := filesMap[relTarget+ext]; ok {
-				parentDir := path.Dir(relTarget)
-				if parentDir == "" || parentDir == "/" {
-					parentDir = "."
-				}
-				if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
-					return "module:" + parentDir, true
-				}
+		if hasModuleFile(relTarget) {
+			parentDir := path.Dir(relTarget)
+			if parentDir == "" || parentDir == "/" {
+				parentDir = "."
+			}
+			if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
+				return "module:" + parentDir, true
 			}
 		}
 		if allowNamespaceDir {
@@ -209,6 +222,21 @@ func resolvePythonRelativeModuleTargetID(
 			}
 		}
 		return "", false
+	}
+
+	// When `from <base> import <name>` specifies a non-bare-dot base module/package, classify
+	// the base first: if a module file `<base>.py[i]` wins over a namespace directory (no
+	// `<base>/__init__.py[i]`), Python loads `<base>.py[i]` and never descends into the
+	// shadowed directory `<base>/<name>`.
+	if baseSpec != "" && baseSpec != impSpec && strings.TrimLeft(baseSpec, ".") != "" {
+		if basePath, ok := resolvePythonRelativeImport(fromDir, baseSpec); ok {
+			if sb != nil && isSensitivePythonRelativeTarget(sb, basePath) {
+				return "", false
+			}
+			if !hasRegularPackageInit(basePath) && hasModuleFile(basePath) {
+				return resolveTargetPath(basePath, false)
+			}
+		}
 	}
 
 	if targetPath, ok := resolvePythonRelativeImport(fromDir, impSpec); ok {
