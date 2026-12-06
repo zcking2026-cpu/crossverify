@@ -436,7 +436,7 @@ func installHelperGitHooks(t *testing.T, hooksDir, testBin, authPath string) {
 	slashBin := filepath.ToSlash(testBin)
 	slashAuth := filepath.ToSlash(authPath)
 	for _, mode := range []string{"pre-commit", "pre-push"} {
-		script := fmt.Sprintf("#!/bin/sh\nexport CROSSVERIFY_TEST_HELPER_HOOK=%s\nexport CROSSVERIFY_TEST_HELPER_AUTH=%s\nexec %s '-test.run=^TestHelperInstalledGitHook$'\n",
+		script := fmt.Sprintf("#!/bin/sh\nexport CROSSVERIFY_HOOK_MODE=\"${CROSSVERIFY_HOOK_MODE:-legacy}\"\nexport CROSSVERIFY_TEST_HELPER_HOOK=%s\nexport CROSSVERIFY_TEST_HELPER_AUTH=%s\nexec %s '-test.run=^TestHelperInstalledGitHook$'\n",
 			posixSingleQuote(mode),
 			posixSingleQuote(slashAuth),
 			posixSingleQuote(slashBin),
@@ -508,7 +508,7 @@ func TestE2EHumanOverrideCommitPushAndAnnotatedTagParity(t *testing.T) {
 	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 	t.Setenv("CROSSVERIFY_SKIP_HOOK", "")
-	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
 
 	for _, dir := range []string{bareDir, repoDir} {

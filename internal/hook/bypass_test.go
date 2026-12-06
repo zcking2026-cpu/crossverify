@@ -6165,7 +6165,7 @@ func TestAuditF002SudoWrapperOpaqueGitContext(t *testing.T) {
 }
 
 func TestPhase2HookDifferentialAndOverrideBypassRegressions(t *testing.T) {
-	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 	repo := initTestRepo(t)
 	bareDir := filepath.Join(t.TempDir(), "remote.git")
 	if out, err := exec.Command("git", "init", "--bare", bareDir).CombinedOutput(); err != nil {
@@ -6758,6 +6758,7 @@ func TestHookExplicitDestinationlessPushRemoteConfigParity(t *testing.T) {
 	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
 	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 
 	repo := initTestRepo(t)
 	bareRemote := filepath.Join(t.TempDir(), "remote_push_map.git")
@@ -7115,7 +7116,7 @@ func TestAuditF002DestinationlessPushParityWithInstalledPrePushHook(t *testing.T
 	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
 	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
-	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 	t.Setenv("CROSSVERIFY_SKIP_HOOK", "")
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", "")
 

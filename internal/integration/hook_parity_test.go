@@ -249,6 +249,7 @@ func clearHookEnv(t *testing.T) {
 
 func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 	clearHookEnv(t)
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 
 	// Scenario 1: No PASS (1a main commit + feature exemption vs Auth, 1b push, 1c main merge).
 	t.Run("01_No_PASS", func(t *testing.T) {
@@ -842,7 +843,7 @@ func TestHookDifferential16ScenarioMatrix(t *testing.T) {
 		if dec := e.auth.AuthorizeDelivery(hook.DeliveryRequest{Action: hook.DeliveryCommit, WorkDir: wtDir, Now: now}); dec.Allowed || dec.Code != hook.DenialNoValidPass {
 			t.Fatalf("7 Auth commit in worktree expected DenialNoValidPass, got %+v", dec)
 		}
-		t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+		t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 
 		if dec, _ := e.runPreTool(wtDir, `git push origin wt-main-copy`); dec != "deny" {
 			t.Fatalf("7 PreTool push in worktree expected deny, got %s", dec)

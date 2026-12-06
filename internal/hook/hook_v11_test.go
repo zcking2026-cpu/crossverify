@@ -1187,6 +1187,7 @@ func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
 }
 
 func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 	repo := initTestRepo(t)
 	runGit := func(args ...string) {
 		t.Helper()
@@ -1263,7 +1264,7 @@ func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
 	if code := RunGitPreCommit(repo, &gitOut, &gitErr, sessDir); code == 0 {
 		t.Fatalf("strict mode RunGitPreCommit must deny feature-branch commit without PASS")
 	}
-	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 
 	// 4. HumanApproval unlocks git push & main commit, and subsequent file edits invalidate it!
 	runGit("add", "app.go")
@@ -1321,6 +1322,7 @@ func TestV11Step2PushTrunkGateApproveBlockAndHumanSignOff(t *testing.T) {
 }
 
 func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
