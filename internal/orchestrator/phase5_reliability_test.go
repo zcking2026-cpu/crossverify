@@ -4322,3 +4322,468 @@ func TestPhase5GitSubmoduleOnlyUpdateCompletesReReviewAndVerifies(t *testing.T) 
 		t.Fatalf("expected submodule-only update with git_diff evidence to verify cleanly, got resp=%+v err=%v", verResp, err)
 	}
 }
+
+func TestPhase5SubmoduleUpgradeCompatV1AndPreMetadataV2Native(t *testing.T) {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
+		t.Skip("git binary not found")
+	}
+
+	setupSubmoduleRepo := func(t *testing.T) (string, func(dir string, args ...string)) {
+		t.Helper()
+		childDir := t.TempDir()
+		initTestGitWorkspace(t, childDir, map[string]string{
+			"sub.txt": "sub_v1\n",
+		})
+		ws := t.TempDir()
+		initTestGitWorkspace(t, ws, map[string]string{
+			"app.go": "package app\nfunc Run() string { return \"bug_v1\" }\n",
+		})
+		runGitDir := func(dir string, args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			if out, gerr := cmd.CombinedOutput(); gerr != nil {
+				t.Fatalf("git -C %s %v failed: %v\n%s", dir, args, gerr, string(out))
+			}
+		}
+		runGitDir(ws, "config", "core.autocrlf", "false")
+		runGitDir(ws, "-c", "protocol.file.allow=always", "submodule", "add", childDir, "submod")
+		runGitDir(ws, "commit", "-q", "-m", "add initialized submodule")
+		return ws, runGitDir
+	}
+
+	newServiceAndSeededTask := func(t *testing.T, ws string) (*Service, *session.CollabStore, string, *types.ImprovementTask, *atomic.Bool) {
+		t.Helper()
+		ctx := context.Background()
+		sessionsDir := t.TempDir()
+		store, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		exePath, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		t.Setenv("GO_WANT_PHASE5_GIT_SUBMODULE", "1")
+		t.Setenv("PHASE5_SUBMOD_LIVE_WS", ws)
+
+		cfg := testConfig()
+		cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+		addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
+			"submod_cmd": {
+				Cmd:            []string{exePath, "-test.run=^TestPhase5HelperGitSubmoduleVerify$"},
+				TimeoutSeconds: 20,
+				ExecutionSafe:  true,
+			},
+		})
+
+		var reReviewMode atomic.Bool
+		reg := engine.NewRegistry()
+		reg.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				appEV := testFileEvidence(t, ws, "app.go", 1, 2)
+				if reReviewMode.Load() {
+					reqText := "F-001: Fix app.go in submodule workspace"
+					if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+						reqText = fmt.Sprintf("%s (F-001): Fix app.go in submodule workspace", tid)
+					}
+					res := &types.RoundResult{
+						Verdict:            types.VerdictPass,
+						Summary:            "Independent PASS review covering app.go",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					}
+					return fakeValidatedOutcome(req, res, []types.FileEvidence{appEV}, testPassCmds(), nil, nil)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "bug_v1 in app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix app.go", Status: "MISSING", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Location: "app.go:2",
+						Summary:  "app.go returns bug_v1",
+						Status:   types.StatusOpen,
+					}},
+				}
+				return fakeValidatedOutcome(req, res, []types.FileEvidence{appEV}, nil, nil, nil)
+			},
+		})
+
+		svc := New(cfg, store, reg, prompts.NewBuilder(""))
+		orig, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Upgrade compat in submodule repo",
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil || orig.Verdict != types.VerdictFail {
+			t.Fatalf("StartAudit(orig): resp=%+v err=%v", orig, err)
+		}
+		dec, err := svc.Decide(ctx, transport.DecideRequest{
+			Action:     "record",
+			AuditID:    orig.AuditID,
+			FindingIDs: []string{"F-001"},
+			Outcome:    types.DecisionAccept,
+			Rationale:  "Fix app.go",
+		})
+		if err != nil {
+			t.Fatalf("Decide: %v", err)
+		}
+		created, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "create",
+			AuditID:          orig.AuditID,
+			Title:            "Fix app.go in submodule workspace",
+			DecisionID:       dec.Decision.ID,
+			FindingIDs:       []string{"F-001"},
+			VerificationMode: types.TaskVerifyServerCommandAndReview,
+			VerifyCommandIDs: []string{"submod_cmd"},
+		})
+		if err != nil {
+			t.Fatalf("Tasks(create): %v", err)
+		}
+		collabStore := session.NewCollabStore(sessionsDir)
+		return svc, collabStore, orig.AuditID, created.Task, &reReviewMode
+	}
+
+	t.Run("pre_phase5_v1_in_submodule_repo", func(t *testing.T) {
+		ctx := context.Background()
+		ws, _ := setupSubmoduleRepo(t)
+		svc, collabStore, auditID, task, reReviewMode := newServiceAndSeededTask(t, ws)
+
+		sb, err := sandbox.New(ws, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+		baseV1SHA, baseV1Hashes, err := captureLegacyV1WorkspaceSnapshot(sb)
+		if err != nil {
+			t.Fatalf("captureLegacyV1WorkspaceSnapshot(base): %v", err)
+		}
+		if sandbox.IsV2WorkspaceFingerprint(baseV1SHA) {
+			t.Fatalf("expected unprefixed v1 SHA, got %q", baseV1SHA)
+		}
+
+		// 1. Unchanged pre-Phase-5 v1 task in a submodule repo MUST NOT fabricate a false baseline delta.
+		seededUnchanged, err := collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			st.Tasks[0].Status = types.TaskImplemented
+			st.Tasks[0].BaselineSnapshotSHA = baseV1SHA
+			st.Tasks[0].BaselineSnapshotFormat = ""
+			st.Tasks[0].BaselineFileHashes = types.CloneStringMap(baseV1Hashes)
+			st.Tasks[0].BaselineMetadataHashes = nil
+			st.Tasks[0].ImplementedSnapshotSHA = baseV1SHA
+			st.Tasks[0].ImplementedSnapshotFormat = ""
+			st.Tasks[0].ImplementedFileHashes = types.CloneStringMap(baseV1Hashes)
+			st.Tasks[0].ImplementedMetadataHashes = nil
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("seed unchanged v1 task: %v", err)
+		}
+		reReviewMode.Store(true)
+		rrUnchanged, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Re-review unchanged v1 " + task.ID,
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil || rrUnchanged.Verdict != types.VerdictPass {
+			t.Fatalf("StartAudit(rrUnchanged): resp=%+v err=%v", rrUnchanged, err)
+		}
+		if _, verr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "verify",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: seededUnchanged.Tasks[0].Revision,
+			ReReviewAuditID:  rrUnchanged.AuditID,
+		}); !errors.Is(verr, collab.ErrSnapshotUnchanged) {
+			t.Fatalf("expected ErrSnapshotUnchanged on unchanged v1 task in submodule repo, got %v", verr)
+		}
+
+		// 2. Edit app.go and seed pre-Phase-5 v1 implemented snapshot (submodule untouched).
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_submod_v2\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go v2: %v", err)
+		}
+		implV1SHA, implV1Hashes, err := captureLegacyV1WorkspaceSnapshot(sb)
+		if err != nil {
+			t.Fatalf("captureLegacyV1WorkspaceSnapshot(impl): %v", err)
+		}
+		seededImpl, err := collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			st.Tasks[0].Status = types.TaskImplemented
+			st.Tasks[0].ImplementedSnapshotSHA = implV1SHA
+			st.Tasks[0].ImplementedSnapshotFormat = ""
+			st.Tasks[0].ImplementedFileHashes = types.CloneStringMap(implV1Hashes)
+			st.Tasks[0].ImplementedMetadataHashes = nil
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("seed implemented v1 task: %v", err)
+		}
+
+		rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Re-review v1 " + task.ID,
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil || rr.Verdict != types.VerdictPass {
+			t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+		}
+
+		verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "verify",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: seededImpl.Tasks[0].Revision,
+			ReReviewAuditID:  rr.AuditID,
+		})
+		if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified || verResp.CollaborationState != types.CollabVerified {
+			t.Fatalf("expected pre-Phase-5 v1 task in submodule repo to verify cleanly, got resp=%+v err=%v", verResp, err)
+		}
+
+		// 3. Unchanged workspace MUST remain TaskVerified with zero false drift.
+		stUnchanged, err := svc.GetStatus(ctx, auditID, 0, nil)
+		if err != nil || stUnchanged.CollaborationState != types.CollabVerified || stUnchanged.OpenTasks != 0 {
+			t.Fatalf("expected CollabVerified on unchanged v1 submodule repo, got %+v err=%v", stUnchanged, err)
+		}
+
+		// 4. Subsequent regular-file edit MUST trigger drift -> TaskReReviewPending.
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"drifted_v3\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go v3: %v", err)
+		}
+		getDrifted, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+		if err != nil || getDrifted.Task == nil || getDrifted.Task.Status != types.TaskReReviewPending || !getDrifted.Task.DriftDetected {
+			t.Fatalf("expected TaskReReviewPending with DriftDetected after regular-file mutation on v1 task, got resp=%+v err=%v", getDrifted, err)
+		}
+	})
+
+	t.Run("pre_metadata_v2_native_in_submodule_repo", func(t *testing.T) {
+		ctx := context.Background()
+		ws, runGitDir := setupSubmoduleRepo(t)
+		svc, collabStore, auditID, task, reReviewMode := newServiceAndSeededTask(t, ws)
+
+		sb, err := sandbox.New(ws, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+		baseV2, err := sb.ComputeWorkspaceFileSnapshotV2(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+		if err != nil {
+			t.Fatalf("ComputeWorkspaceFileSnapshotV2(base): %v", err)
+		}
+		if len(baseV2.MetadataHashes) == 0 || baseV2.MetadataHashes["submod"] == "" {
+			t.Fatalf("expected submod in live MetadataHashes, got %+v", baseV2.MetadataHashes)
+		}
+
+		// 1. Unchanged pre-metadata v2_native (ccbc233-format) task MUST NOT fabricate a false baseline delta.
+		seededUnchanged, err := collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			st.Tasks[0].Status = types.TaskImplemented
+			st.Tasks[0].BaselineSnapshotSHA = baseV2.Fingerprint
+			st.Tasks[0].BaselineSnapshotFormat = taskSnapshotFormatV2NativeLegacy
+			st.Tasks[0].BaselineFileHashes = types.CloneStringMap(baseV2.FileHashes)
+			st.Tasks[0].BaselineMetadataHashes = nil
+			st.Tasks[0].ImplementedSnapshotSHA = baseV2.Fingerprint
+			st.Tasks[0].ImplementedSnapshotFormat = taskSnapshotFormatV2NativeLegacy
+			st.Tasks[0].ImplementedFileHashes = types.CloneStringMap(baseV2.FileHashes)
+			st.Tasks[0].ImplementedMetadataHashes = nil
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("seed unchanged pre-metadata v2_native task: %v", err)
+		}
+		reReviewMode.Store(true)
+		rrUnchanged, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Re-review unchanged v2_native " + task.ID,
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil || rrUnchanged.Verdict != types.VerdictPass {
+			t.Fatalf("StartAudit(rrUnchanged): resp=%+v err=%v", rrUnchanged, err)
+		}
+		if _, verr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "verify",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: seededUnchanged.Tasks[0].Revision,
+			ReReviewAuditID:  rrUnchanged.AuditID,
+		}); !errors.Is(verr, collab.ErrSnapshotUnchanged) {
+			t.Fatalf("expected ErrSnapshotUnchanged on unchanged pre-metadata v2_native task, got %v", verr)
+		}
+
+		// 2. Edit app.go and seed pre-metadata v2_native implemented snapshot (ImplementedMetadataHashes == nil).
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_submod_v2\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go v2: %v", err)
+		}
+		implV2, err := sb.ComputeWorkspaceFileSnapshotV2(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+		if err != nil {
+			t.Fatalf("ComputeWorkspaceFileSnapshotV2(impl): %v", err)
+		}
+		seededImpl, err := collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			st.Tasks[0].Status = types.TaskImplemented
+			st.Tasks[0].ImplementedSnapshotSHA = implV2.Fingerprint
+			st.Tasks[0].ImplementedSnapshotFormat = taskSnapshotFormatV2NativeLegacy
+			st.Tasks[0].ImplementedFileHashes = types.CloneStringMap(implV2.FileHashes)
+			st.Tasks[0].ImplementedMetadataHashes = nil
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("seed implemented pre-metadata v2_native task: %v", err)
+		}
+
+		rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Re-review v2_native " + task.ID,
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil || rr.Verdict != types.VerdictPass {
+			t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+		}
+
+		verResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "verify",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: seededImpl.Tasks[0].Revision,
+			ReReviewAuditID:  rr.AuditID,
+		})
+		if err != nil || verResp.Task == nil || verResp.Task.Status != types.TaskVerified || verResp.CollaborationState != types.CollabVerified {
+			t.Fatalf("expected pre-metadata v2_native task in submodule repo to verify cleanly, got resp=%+v err=%v", verResp, err)
+		}
+
+		// 3. Unchanged workspace MUST remain TaskVerified with zero false drift.
+		stUnchanged, err := svc.GetStatus(ctx, auditID, 0, nil)
+		if err != nil || stUnchanged.CollaborationState != types.CollabVerified || stUnchanged.OpenTasks != 0 {
+			t.Fatalf("expected CollabVerified on unchanged pre-metadata v2_native task, got %+v err=%v", stUnchanged, err)
+		}
+		getUnchanged, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+		if err != nil || getUnchanged.Task == nil || getUnchanged.Task.Status != types.TaskVerified || getUnchanged.Task.DriftDetected {
+			t.Fatalf("expected TaskVerified without drift on unchanged pre-metadata v2_native task, got resp=%+v err=%v", getUnchanged, err)
+		}
+
+		// 4. Advance ONLY submodule commit -> fullSnapshotSHA diverges -> MUST detect drift!
+		subWorktree := filepath.Join(ws, "submod")
+		runGitDir(subWorktree, "config", "user.email", "test@example.com")
+		runGitDir(subWorktree, "config", "user.name", "Test User")
+		if err := os.WriteFile(filepath.Join(subWorktree, "sub.txt"), []byte("sub_v2\n"), 0o600); err != nil {
+			t.Fatalf("write sub.txt v2: %v", err)
+		}
+		runGitDir(subWorktree, "add", "sub.txt")
+		runGitDir(subWorktree, "commit", "-q", "-m", "advance submodule HEAD to v2")
+		runGitDir(ws, "add", "submod")
+
+		getDrifted, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+		if err != nil || getDrifted.Task == nil || getDrifted.Task.Status != types.TaskReReviewPending || !getDrifted.Task.DriftDetected {
+			t.Fatalf("expected TaskReReviewPending with DriftDetected after submodule advance on pre-metadata v2_native task, got resp=%+v err=%v", getDrifted, err)
+		}
+
+		// 5. F-006 fail-closed: verifying a pre-metadata v2_native task whose recorded ImplementedSnapshotSHA
+		// predates the submodule advance MUST still fail with ErrSnapshotMaterializationMismatch.
+		resetImpl, err := collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			st.Tasks[0].Status = types.TaskImplemented
+			st.Tasks[0].DriftDetected = false
+			st.Tasks[0].DriftReason = ""
+			st.Tasks[0].ImplementedSnapshotSHA = implV2.Fingerprint
+			st.Tasks[0].ImplementedSnapshotFormat = taskSnapshotFormatV2NativeLegacy
+			st.Tasks[0].ImplementedFileHashes = types.CloneStringMap(implV2.FileHashes)
+			st.Tasks[0].ImplementedMetadataHashes = nil
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("reset task to stale pre-metadata v2_native impl: %v", err)
+		}
+		if _, verr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "verify",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: resetImpl.Tasks[0].Revision,
+			ReReviewAuditID:  rr.AuditID,
+		}); !errors.Is(verr, collab.ErrSnapshotMaterializationMismatch) {
+			t.Fatalf("expected ErrSnapshotMaterializationMismatch when submodule advanced after pre-metadata v2_native impl, got %v", verr)
+		}
+	})
+
+	t.Run("current_v2_native_meta_added_submodule_still_requires_rereview_coverage", func(t *testing.T) {
+		ctx := context.Background()
+		childDir := t.TempDir()
+		initTestGitWorkspace(t, childDir, map[string]string{"sub.txt": "sub_v1\n"})
+
+		ws := t.TempDir()
+		initTestGitWorkspace(t, ws, map[string]string{
+			"app.go": "package app\nfunc Run() string { return \"bug_v1\" }\n",
+		})
+		runGitDir := func(dir string, args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			if out, gerr := cmd.CombinedOutput(); gerr != nil {
+				t.Fatalf("git -C %s %v failed: %v\n%s", dir, args, gerr, string(out))
+			}
+		}
+		runGitDir(ws, "config", "core.autocrlf", "false")
+
+		svc, _, auditID, task, reReviewMode := newServiceAndSeededTask(t, ws)
+		if task.BaselineSnapshotFormat != taskSnapshotFormatV2Native || len(task.BaselineMetadataHashes) != 0 {
+			t.Fatalf("expected current format %q with empty BaselineMetadataHashes, got format=%q meta=%v",
+				taskSnapshotFormatV2Native, task.BaselineSnapshotFormat, task.BaselineMetadataHashes)
+		}
+
+		// Edit app.go AND newly add a submodule after baseline creation.
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"fixed_submod_v2\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go v2: %v", err)
+		}
+		runGitDir(ws, "-c", "protocol.file.allow=always", "submodule", "add", childDir, "submod")
+
+		impl, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "update",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Status:           types.TaskImplemented,
+		})
+		if err != nil {
+			t.Fatalf("Tasks(update IMPLEMENTED): %v", err)
+		}
+
+		// Re-review inspecting ONLY app.go (omitting newly added submod) MUST fail closed!
+		reReviewMode.Store(true)
+		rr, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Re-review missing added submod " + task.ID,
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil || rr.Verdict != types.VerdictPass {
+			t.Fatalf("StartAudit(rr): resp=%+v err=%v", rr, err)
+		}
+		if _, verr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "verify",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: impl.Task.Revision,
+			ReReviewAuditID:  rr.AuditID,
+		}); !errors.Is(verr, collab.ErrSnapshotMaterializationMismatch) {
+			t.Fatalf("expected ErrSnapshotMaterializationMismatch when current v2_native_meta task adds submodule omitted by re-review, got %v", verr)
+		}
+	})
+}

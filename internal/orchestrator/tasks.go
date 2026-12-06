@@ -32,7 +32,19 @@ import (
 	"crossverify/internal/types"
 )
 
-const taskSnapshotFormatV2Native = "v2_native"
+const (
+	// taskSnapshotFormatV2NativeLegacy identifies pre-metadata v2_native snapshots written
+	// before BaselineMetadataHashes/ImplementedMetadataHashes were persisted on ImprovementTask.
+	taskSnapshotFormatV2NativeLegacy = "v2_native"
+	// taskSnapshotFormatV2Native identifies current native v2 snapshots that persist both
+	// regular file hashes and separated Git/tree metadata hashes.
+	taskSnapshotFormatV2Native = "v2_native_meta"
+)
+
+func isNativeV2SnapshotFormat(snapFormat string) bool {
+	trimmed := strings.TrimSpace(snapFormat)
+	return trimmed == taskSnapshotFormatV2Native || trimmed == taskSnapshotFormatV2NativeLegacy
+}
 
 type tasksCoordinator struct {
 	cfg         *config.Config
@@ -373,7 +385,15 @@ func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persis
 			if !isPriorFormatV2TaskRecord(sb, t, snap) && !snapshotFingerprintMatchesForFormat(snap, expected, t.ImplementedSnapshotFormat) {
 				return true, "workspace snapshot diverged from verified snapshot"
 			}
-			return checkRecordedWorkspaceFilesDrift(sb, fileHashes, snap.metadataHashes, t.ImplementedFileHashes, t.ImplementedMetadataHashes, t.ImplementedSnapshotFormat)
+			return checkRecordedWorkspaceFilesDrift(
+				sb,
+				fileHashes,
+				snap.metadataHashes,
+				t.ImplementedFileHashes,
+				t.ImplementedMetadataHashes,
+				t.ImplementedSnapshotFormat,
+				allowUnrecordedLiveMetadata(snap, expected, t.ImplementedSnapshotFormat, t.ImplementedMetadataHashes),
+			)
 		}
 		if drifted, reason := collab.CheckTaskSnapshotDrift(t, matchSnapSHA, fileHashes); drifted {
 			return true, reason
@@ -1077,7 +1097,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		liveBaselineSHA = baselineRecorded
 	}
 	if baselineRecorded != "" && liveBaselineSHA == baselineRecorded && len(targetTask.AffectedFiles) == 0 && (len(targetTask.BaselineFileHashes) > 0 || len(targetTask.BaselineMetadataHashes) > 0) {
-		deltaSHA, hasDelta, derr := detectWorkspaceWideBaselineDelta(sb, liveSnap, targetTask.BaselineSnapshotFormat, targetTask.BaselineFileHashes, targetTask.BaselineMetadataHashes)
+		deltaSHA, hasDelta, derr := detectWorkspaceWideBaselineDelta(sb, liveSnap, baselineRecorded, targetTask.BaselineSnapshotFormat, targetTask.BaselineFileHashes, targetTask.BaselineMetadataHashes)
 		if derr != nil {
 			return nil, fmt.Errorf("compare live workspace against baseline recorded files: %w", derr)
 		}
@@ -1833,7 +1853,7 @@ func snapshotFingerprintMatchesForFormat(snap workspaceSnapshot, expectedSHA, sn
 	if snap.fullSnapshotSHA == expected {
 		return true
 	}
-	if strings.TrimSpace(snapFormat) != taskSnapshotFormatV2Native &&
+	if !isNativeV2SnapshotFormat(snapFormat) &&
 		snap.legacySparseFingerprint != "" &&
 		snap.legacySparseFingerprint == expected {
 		return true
@@ -1841,12 +1861,40 @@ func snapshotFingerprintMatchesForFormat(snap workspaceSnapshot, expectedSHA, sn
 	return false
 }
 
+// allowUnrecordedLiveMetadata reports whether live Git/tree metadata entries (160000 gitlinks,
+// 120000 symlinks, sparse skip-worktree entries) may be absent from recordedMetaHashes without
+// indicating drift or a fabricated baseline delta:
+//   - Pre-Phase-5 v1 records (unprefixed SHA, empty recordedMetaHashes) never tracked Git metadata.
+//   - Pre-metadata v2_native records (written before Baseline/ImplementedMetadataHashes existed)
+//     have recordedSnapFormat == "v2_native", empty recordedMetaHashes, and an exact match against
+//     liveSnap.fullSnapshotSHA, which already cryptographically binds every live metadata entry.
+func allowUnrecordedLiveMetadata(
+	liveSnap workspaceSnapshot,
+	recordedSnapSHA string,
+	recordedSnapFormat string,
+	recordedMetaHashes map[string]string,
+) bool {
+	if len(recordedMetaHashes) > 0 {
+		return false
+	}
+	expected := strings.TrimSpace(recordedSnapSHA)
+	if expected == "" {
+		return false
+	}
+	if !sandbox.IsV2WorkspaceFingerprint(expected) {
+		return true
+	}
+	return strings.TrimSpace(recordedSnapFormat) == taskSnapshotFormatV2NativeLegacy &&
+		liveSnap.fullSnapshotSHA == expected
+}
+
 func checkRecordedWorkspaceFilesDrift(
 	sb *sandbox.Sandbox,
 	liveV2Hashes, liveMetaHashes, recordedFileHashes, recordedMetaHashes map[string]string,
 	snapFormat string,
+	skipUnrecordedLiveMeta bool,
 ) (bool, string) {
-	isNative := strings.TrimSpace(snapFormat) == taskSnapshotFormatV2Native
+	isNative := isNativeV2SnapshotFormat(snapFormat)
 	if len(recordedFileHashes) > 0 {
 		rawCache := make(map[string]string)
 		gitBlobCache := make(map[string]string)
@@ -1898,17 +1946,19 @@ func checkRecordedWorkspaceFilesDrift(
 			return true, fmt.Sprintf("recorded workspace metadata entry %s drifted or missing since verified snapshot", recMetaPath)
 		}
 	}
-	for _, liveMetaPath := range sortedStringMapKeys(liveMetaHashes) {
-		normLive := normalizeRelSlash(liveMetaPath)
-		if _, inRecordedMeta := lookupNormalizedFileHash(recordedMetaHashes, normLive); inRecordedMeta {
-			continue
-		}
-		if !isNative {
-			if _, inRecordedLegacy := lookupNormalizedFileHash(recordedFileHashes, normLive); inRecordedLegacy {
+	if !skipUnrecordedLiveMeta {
+		for _, liveMetaPath := range sortedStringMapKeys(liveMetaHashes) {
+			normLive := normalizeRelSlash(liveMetaPath)
+			if _, inRecordedMeta := lookupNormalizedFileHash(recordedMetaHashes, normLive); inRecordedMeta {
 				continue
 			}
+			if !isNative {
+				if _, inRecordedLegacy := lookupNormalizedFileHash(recordedFileHashes, normLive); inRecordedLegacy {
+					continue
+				}
+			}
+			return true, fmt.Sprintf("workspace metadata entry %s added since verified snapshot", liveMetaPath)
 		}
-		return true, fmt.Sprintf("workspace metadata entry %s added since verified snapshot", liveMetaPath)
 	}
 	return false, ""
 }
@@ -1946,7 +1996,7 @@ func isPriorFormatV2WorkspaceRecord(
 	liveSnap workspaceSnapshot,
 	liveTrackedHashes map[string]string,
 ) bool {
-	if strings.TrimSpace(implSnapFormat) == taskSnapshotFormatV2Native {
+	if isNativeV2SnapshotFormat(implSnapFormat) {
 		return false
 	}
 	if len(affectedFiles) != 0 || !sandbox.IsV2WorkspaceFingerprint(implSnapSHA) || len(implFileHashes) == 0 {
@@ -2010,6 +2060,7 @@ func pathHasSkippedAncestorDir(sb *sandbox.Sandbox, relPath string) bool {
 func detectWorkspaceWideBaselineDelta(
 	sb *sandbox.Sandbox,
 	liveSnap workspaceSnapshot,
+	baselineSnapSHA string,
 	baselineSnapFormat string,
 	baselineFileHashes map[string]string,
 	baselineMetaHashes map[string]string,
@@ -2017,7 +2068,8 @@ func detectWorkspaceWideBaselineDelta(
 	if sb == nil || (len(baselineFileHashes) == 0 && len(baselineMetaHashes) == 0) {
 		return "", false, nil
 	}
-	isNative := strings.TrimSpace(baselineSnapFormat) == taskSnapshotFormatV2Native
+	isNative := isNativeV2SnapshotFormat(baselineSnapFormat)
+	skipUnrecordedLiveMeta := allowUnrecordedLiveMetadata(liveSnap, baselineSnapSHA, baselineSnapFormat, baselineMetaHashes)
 	rawCache := make(map[string]string)
 	gitBlobCache := make(map[string]string)
 	changed := make(map[string]string)
@@ -2080,20 +2132,22 @@ func detectWorkspaceWideBaselineDelta(
 		changed[norm] = "<deleted>"
 	}
 
-	for _, liveMetaPath := range sortedStringMapKeys(liveSnap.metadataHashes) {
-		normLive, ok := isEligibleRecordedWorkspacePath(sb, liveMetaPath)
-		if !ok {
-			continue
-		}
-		if _, inBaseMeta := lookupNormalizedFileHash(baselineMetaHashes, normLive); inBaseMeta {
-			continue
-		}
-		if !isNative {
-			if _, inBaseLegacy := lookupNormalizedFileHash(baselineFileHashes, normLive); inBaseLegacy {
+	if !skipUnrecordedLiveMeta {
+		for _, liveMetaPath := range sortedStringMapKeys(liveSnap.metadataHashes) {
+			normLive, ok := isEligibleRecordedWorkspacePath(sb, liveMetaPath)
+			if !ok {
 				continue
 			}
+			if _, inBaseMeta := lookupNormalizedFileHash(baselineMetaHashes, normLive); inBaseMeta {
+				continue
+			}
+			if !isNative {
+				if _, inBaseLegacy := lookupNormalizedFileHash(baselineFileHashes, normLive); inBaseLegacy {
+					continue
+				}
+			}
+			changed[normLive] = strings.ToLower(strings.TrimSpace(liveSnap.metadataHashes[liveMetaPath]))
 		}
-		changed[normLive] = strings.ToLower(strings.TrimSpace(liveSnap.metadataHashes[liveMetaPath]))
 	}
 
 	if len(changed) == 0 {
@@ -2121,16 +2175,18 @@ func recordedWorkspaceMatchesSnapshot(
 	liveTrackedMeta map[string]string,
 ) (map[string]string, bool) {
 	recordedSnapSHA = strings.TrimSpace(recordedSnapSHA)
-	isNative := strings.TrimSpace(recordedSnapFormat) == taskSnapshotFormatV2Native
-	implFileCheckRequired := sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) || len(recordedFileHashes) > 0 || len(recordedMetaHashes) > 0
+	isV2 := sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA)
+	isNative := isNativeV2SnapshotFormat(recordedSnapFormat)
+	skipUnrecordedLiveMeta := allowUnrecordedLiveMetadata(liveSnap, recordedSnapSHA, recordedSnapFormat, recordedMetaHashes)
+	implFileCheckRequired := isV2 || len(recordedFileHashes) > 0 || len(recordedMetaHashes) > 0
 	if !implFileCheckRequired {
 		return nil, liveImplSHA == recordedSnapSHA
 	}
 	if len(recordedFileHashes) == 0 && len(recordedMetaHashes) == 0 {
-		return nil, liveImplSHA == recordedSnapSHA && len(liveTrackedHashes) == 0 && len(liveTrackedMeta) == 0
+		return nil, liveImplSHA == recordedSnapSHA && len(liveTrackedHashes) == 0 && (len(liveTrackedMeta) == 0 || skipUnrecordedLiveMeta)
 	}
 	priorFormatV2 := isPriorFormatV2WorkspaceRecord(sb, affectedFiles, recordedSnapSHA, recordedSnapFormat, recordedFileHashes, liveSnap, liveTrackedHashes)
-	if len(affectedFiles) > 0 || !sandbox.IsV2WorkspaceFingerprint(recordedSnapSHA) {
+	if len(affectedFiles) > 0 || !isV2 {
 		if liveImplSHA != recordedSnapSHA {
 			return nil, false
 		}
@@ -2192,17 +2248,19 @@ func recordedWorkspaceMatchesSnapshot(
 			return nil, false
 		}
 	}
-	for _, liveMetaPath := range sortedStringMapKeys(liveTrackedMeta) {
-		normLive := normalizeRelSlash(liveMetaPath)
-		if _, inRecordedMeta := lookupNormalizedFileHash(recordedMetaHashes, normLive); inRecordedMeta {
-			continue
-		}
-		if !isNative {
-			if _, inRecordedLegacy := lookupNormalizedFileHash(recordedFileHashes, normLive); inRecordedLegacy {
+	if !skipUnrecordedLiveMeta {
+		for _, liveMetaPath := range sortedStringMapKeys(liveTrackedMeta) {
+			normLive := normalizeRelSlash(liveMetaPath)
+			if _, inRecordedMeta := lookupNormalizedFileHash(recordedMetaHashes, normLive); inRecordedMeta {
 				continue
 			}
+			if !isNative {
+				if _, inRecordedLegacy := lookupNormalizedFileHash(recordedFileHashes, normLive); inRecordedLegacy {
+					continue
+				}
+			}
+			return nil, false
 		}
-		return nil, false
 	}
 	return extraDiskHashes, true
 }
@@ -3418,7 +3476,7 @@ func verifyReReviewSnapshotBinding(
 			collab.ErrSnapshotMaterializationMismatch, rrSess.AuditID, truncateHex(liveSnap.effectiveSHA))
 	}
 
-	isNativeBaseline := strings.TrimSpace(task.BaselineSnapshotFormat) == taskSnapshotFormatV2Native
+	isNativeBaseline := isNativeV2SnapshotFormat(task.BaselineSnapshotFormat)
 	effectiveBaselineMeta := types.CloneStringMap(task.BaselineMetadataHashes)
 	if !isNativeBaseline {
 		for p, h := range task.BaselineFileHashes {
@@ -3454,11 +3512,21 @@ func verifyReReviewSnapshotBinding(
 		}
 	}
 
+	baselineTrimmed := strings.TrimSpace(task.BaselineSnapshotSHA)
+	isLegacyNoBaselineMeta := len(task.BaselineMetadataHashes) == 0 &&
+		((baselineTrimmed != "" && !sandbox.IsV2WorkspaceFingerprint(baselineTrimmed)) ||
+			strings.TrimSpace(task.BaselineSnapshotFormat) == taskSnapshotFormatV2NativeLegacy)
+	// Pre-Phase-5 v1 and pre-metadata ccbc233 v2_native baselines never persisted
+	// BaselineMetadataHashes; avoid false-failing unchanged submodules when regular files
+	// changed, while still requiring metadata coverage for metadata-only updates.
+	skipUnrecordedBaselineMeta := isLegacyNoBaselineMeta && (len(addedOrModified) > 0 || len(deleted) > 0)
 	var addedOrModifiedMeta []string
-	for p, liveMeta := range liveSnap.metadataHashes {
-		baseMeta, existed := lookupNormalizedFileHash(effectiveBaselineMeta, p)
-		if !existed || !strings.EqualFold(strings.TrimSpace(baseMeta), strings.TrimSpace(liveMeta)) {
-			addedOrModifiedMeta = append(addedOrModifiedMeta, p)
+	if !skipUnrecordedBaselineMeta {
+		for p, liveMeta := range liveSnap.metadataHashes {
+			baseMeta, existed := lookupNormalizedFileHash(effectiveBaselineMeta, p)
+			if !existed || !strings.EqualFold(strings.TrimSpace(baseMeta), strings.TrimSpace(liveMeta)) {
+				addedOrModifiedMeta = append(addedOrModifiedMeta, p)
+			}
 		}
 	}
 	var deletedMeta []string
