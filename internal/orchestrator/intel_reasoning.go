@@ -2,11 +2,14 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -30,41 +33,38 @@ const (
 	maxRebuttalNotes         = 8
 )
 
+type cachedModelOutput struct {
+	target   types.ModelConfig
+	rawText  string
+	warnings []string
+}
+
 type cachedReasoningEntry struct {
 	createdAt     time.Time
-	understanding *types.ProjectUnderstanding
-	opportunities []types.DiscoveryOpportunity
-	evolutionRisk []types.DiscoveryOpportunity
-	impact        *types.SystemImpactReport
-	reasoning     *types.ModelReasoningSummary
-	warnings      []string
+	modelOutputs  []cachedModelOutput
+	rebuttalAlias string
+	rebuttalRaw   string
+	rebuttalWarns []string
+	extraWarnings []string
 }
 
 func cloneCachedReasoningEntry(src cachedReasoningEntry) cachedReasoningEntry {
 	dst := cachedReasoningEntry{
-		createdAt: src.createdAt,
-		reasoning: types.CloneModelReasoningSummary(src.reasoning),
-		warnings:  types.CloneStringSlice(src.warnings),
+		createdAt:     src.createdAt,
+		rebuttalAlias: src.rebuttalAlias,
+		rebuttalRaw:   src.rebuttalRaw,
+		rebuttalWarns: types.CloneStringSlice(src.rebuttalWarns),
+		extraWarnings: types.CloneStringSlice(src.extraWarnings),
 	}
-	if src.understanding != nil {
-		cp := types.CloneProjectUnderstanding(*src.understanding)
-		dst.understanding = &cp
-	}
-	if src.opportunities != nil {
-		dst.opportunities = make([]types.DiscoveryOpportunity, len(src.opportunities))
-		for i, o := range src.opportunities {
-			dst.opportunities[i] = types.CloneDiscoveryOpportunity(o)
+	if src.modelOutputs != nil {
+		dst.modelOutputs = make([]cachedModelOutput, len(src.modelOutputs))
+		for i, mo := range src.modelOutputs {
+			dst.modelOutputs[i] = cachedModelOutput{
+				target:   mo.target,
+				rawText:  mo.rawText,
+				warnings: types.CloneStringSlice(mo.warnings),
+			}
 		}
-	}
-	if src.evolutionRisk != nil {
-		dst.evolutionRisk = make([]types.DiscoveryOpportunity, len(src.evolutionRisk))
-		for i, o := range src.evolutionRisk {
-			dst.evolutionRisk[i] = types.CloneDiscoveryOpportunity(o)
-		}
-	}
-	if src.impact != nil {
-		cp := types.CloneSystemImpactReport(*src.impact)
-		dst.impact = &cp
 	}
 	return dst
 }
@@ -112,12 +112,74 @@ func (ic *intelCoordinator) putCachedReasoning(key string, entry cachedReasoning
 	ic.reasoningCache[key] = cloneCachedReasoningEntry(entry)
 }
 
+func computeGraphFilesDigest(g *types.ProjectKnowledgeGraph) string {
+	if g == nil || len(g.Files) == 0 {
+		return ""
+	}
+	paths := make([]string, 0, len(g.Files))
+	for p := range g.Files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	h := sha256.New()
+	for _, p := range paths {
+		fs := g.Files[p]
+		_, _ = fmt.Fprintf(h, "%d:%s|%s|%t|%t\n", len(p), p, fs.ContentSHA256, fs.ContentDigestVerified, fs.Stale)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func computeDiscoveryStaticDigest(dRes intel.DiscoverResult) string {
+	raw, err := json.Marshal(dRes)
+	if err != nil {
+		return ""
+	}
+	return types.SHA256Hex(raw)
+}
+
+func computeUnderstandingStaticDigest(u types.ProjectUnderstanding) string {
+	cp := types.CloneProjectUnderstanding(u)
+	cp.GeneratedAt = time.Time{}
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return ""
+	}
+	return types.SHA256Hex(raw)
+}
+
+func computeImpactStaticDigest(imp types.SystemImpactReport) string {
+	cp := types.CloneSystemImpactReport(imp)
+	cp.GeneratedAt = time.Time{}
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return ""
+	}
+	return types.SHA256Hex(raw)
+}
+
+// detectLiveWorkspaceDrift verifies that graph matches live workspace contents on disk and is
+// complete/non-hint-only so stale or drifted workspaces never read from or write to the novelty cache.
+func detectLiveWorkspaceDrift(liveSB *sandbox.Sandbox, graph *types.ProjectKnowledgeGraph, maxFiles int) bool {
+	if liveSB == nil || graph == nil {
+		return true
+	}
+	if graph.DenyPolicyDigest != liveSB.DenyPolicyDigest() {
+		return true
+	}
+	if graph.HintOnly || !graph.Complete || !graph.AuthoritativeEnumeration {
+		return true
+	}
+	_, closureValid, inventoryDrifted, stalePaths, _ := intel.RevalidateExhaustiveScope(liveSB, graph, nil, maxFiles)
+	return !closureValid || inventoryDrifted || len(stalePaths) > 0
+}
+
 func computeReasoningNoveltyKey(
 	pol *config.ResolvedWorkspacePolicy,
 	g *types.ProjectKnowledgeGraph,
 	req transport.ProjectRequest,
 	hostFamily string,
 	selectedAliases []string,
+	staticDigest string,
 ) string {
 	focus := slices.Clone(req.FocusPaths)
 	sort.Strings(focus)
@@ -130,11 +192,12 @@ func computeReasoningNoveltyKey(
 
 	includeEvo := req.IncludeEvolutionRisks == nil || *req.IncludeEvolutionRisks
 	var gen int64
-	var snapDigest, denyDigest string
+	var snapDigest, denyDigest, filesDigest string
 	if g != nil {
 		gen = g.Generation
 		snapDigest = g.SourceSnapshotDigest
 		denyDigest = g.DenyPolicyDigest
+		filesDigest = computeGraphFilesDigest(g)
 	}
 	wsHash := ""
 	egressKey := ""
@@ -147,11 +210,13 @@ func computeReasoningNoveltyKey(
 		egressKey = fmt.Sprintf("local=%t;prov=%s;host=%s", pol.EgressPolicy.LocalOnly, strings.Join(ap, ","), strings.Join(ah, ","))
 	}
 	payload := fmt.Sprintf(
-		"v2|act=%s|ws=%s|gen=%d|snap=%s|deny=%s|egress=%s|host=%s|depth=%s|models=%s|focus=%s|targets=%s|change=%s|persps=%s|evo=%t|maxOpp=%d|maxDepth=%d",
+		"v3|act=%s|ws=%s|gen=%d|snap=%s|files=%s|static=%s|deny=%s|egress=%s|host=%s|depth=%s|models=%s|focus=%s|targets=%s|change=%s|persps=%s|evo=%t|maxOpp=%d|maxDepth=%d",
 		req.Action,
 		wsHash,
 		gen,
 		snapDigest,
+		filesDigest,
+		staticDigest,
 		denyDigest,
 		egressKey,
 		strings.ToLower(strings.TrimSpace(hostFamily)),
@@ -208,6 +273,9 @@ func (ic *intelCoordinator) verifyReasoningPreflight(
 			return types.CostLedgerSnapshot{}, false, firstEgressErr
 		}
 	}
+	if ic == nil || ic.knowledge == nil {
+		return types.CostLedgerSnapshot{}, false, nil
+	}
 	snap, serr := ic.knowledge.BudgetSnapshot(livePol.WorkspaceHash)
 	if serr != nil {
 		return types.CostLedgerSnapshot{}, false, nil
@@ -215,7 +283,11 @@ func (ic *intelCoordinator) verifyReasoningPreflight(
 	if snap.BoundViolated {
 		return snap, false, nil
 	}
-	if req.CostBudgetUSD > 0 && (snap.SpentUSD+snap.ReservedUSD+snap.UncertainUSD) >= req.CostBudgetUSD {
+	effectiveCeiling := snap.BudgetUSD
+	if req.CostBudgetUSD > 0 && (effectiveCeiling <= 0 || req.CostBudgetUSD < effectiveCeiling) {
+		effectiveCeiling = req.CostBudgetUSD
+	}
+	if effectiveCeiling > 0 && (snap.SpentUSD+snap.ReservedUSD+snap.UncertainUSD) >= effectiveCeiling-1e-12 {
 		return snap, false, nil
 	}
 	return snap, true, nil
@@ -261,25 +333,32 @@ func (ic *intelCoordinator) resolveReasoningModels(
 		if wantMulti {
 			wantCount = maxIndependentModels
 		}
+		allowSame := ic.cfg.Defaults.AllowSameFamily
 		selected, serr := config.SelectReviewers(ic.cfg, config.SelectionRequest{
-			HostFamily:    hostFamily,
-			ReviewerCount: wantCount,
+			HostFamily:      hostFamily,
+			ReviewerCount:   wantCount,
+			AllowSameFamily: allowSame,
 		})
-		if serr == nil && len(selected) > 0 {
-			fbs := config.FallbackCandidates(ic.cfg, selected[0], hostFamily, nil, ic.cfg.Defaults.AllowSameFamily, nil)
-			return selected, fbs, hostFamily, nil
-		}
-		if wantCount > 1 {
+		if (serr != nil || len(selected) == 0) && wantCount > 1 {
 			// Gracefully degrade to 1 cross-family model when only 1 cross-family model is configured.
-			selected1, serr1 := config.SelectReviewers(ic.cfg, config.SelectionRequest{
-				HostFamily:    hostFamily,
-				ReviewerCount: 1,
+			selected, serr = config.SelectReviewers(ic.cfg, config.SelectionRequest{
+				HostFamily:      hostFamily,
+				ReviewerCount:   1,
+				AllowSameFamily: allowSame,
 			})
-			if serr1 == nil && len(selected1) > 0 {
-				fbs := config.FallbackCandidates(ic.cfg, selected1[0], hostFamily, nil, ic.cfg.Defaults.AllowSameFamily, nil)
-				return selected1, fbs, hostFamily, nil
-			}
 		}
+		if serr != nil || len(selected) == 0 {
+			if serr == nil {
+				serr = fmt.Errorf("no eligible reviewer models found for host_family=%q", hostFamily)
+			}
+			return nil, nil, hostFamily, serr
+		}
+		excludeAliases := make([]string, len(selected))
+		for i, m := range selected {
+			excludeAliases[i] = m.Alias
+		}
+		fbs := config.FallbackCandidates(ic.cfg, selected[0], hostFamily, nil, allowSame, excludeAliases)
+		return selected, fbs, hostFamily, nil
 	}
 
 	if wantMulti && len(ic.cfg.Models) >= 2 {
@@ -390,25 +469,222 @@ type rawRebuttalResponse struct {
 	Rebuttals []types.ModelRebuttalNote `json:"rebuttals"`
 }
 
+type peerClaimRecord struct {
+	ID           string
+	Perspective  string
+	Title        string
+	DisplayRefs  []string
+	EvidenceRefs []string
+	Modules      []string
+}
+
+func reasoningNormalizeRelPath(raw string) string {
+	p := intel.ParseCitationPath(raw)
+	if p == "" {
+		p = strings.TrimSpace(raw)
+	}
+	clean := path.Clean(strings.ReplaceAll(p, "\\", "/"))
+	clean = strings.TrimPrefix(clean, "./")
+	if clean == "" || clean == "." {
+		return ""
+	}
+	return clean
+}
+
+func reasoningModuleDir(relPath string) string {
+	norm := reasoningNormalizeRelPath(relPath)
+	if norm == "" {
+		return "."
+	}
+	d := path.Dir(norm)
+	if d == "" || d == "." || d == "/" {
+		return "."
+	}
+	return d
+}
+
+func buildPeerClaimRecords(items []types.DiscoveryOpportunity, staticIDs map[string]bool) ([]peerClaimRecord, map[string]peerClaimRecord, []string, []string) {
+	var (
+		addedIDs []string
+		refs     []string
+		records  []peerClaimRecord
+	)
+	claimMap := make(map[string]peerClaimRecord)
+	refSet := make(map[string]bool)
+
+	for _, o := range items {
+		if staticIDs[o.ID] {
+			continue
+		}
+		addedIDs = append(addedIDs, o.ID)
+		normRefs := make([]string, 0, len(o.EvidenceRefs))
+		modSet := make(map[string]bool)
+		var mods []string
+		for _, rf := range o.EvidenceRefs {
+			if !refSet[rf] {
+				refSet[rf] = true
+				refs = append(refs, rf)
+			}
+			norm := reasoningNormalizeRelPath(rf)
+			if norm == "" {
+				continue
+			}
+			normRefs = append(normRefs, norm)
+			mod := reasoningModuleDir(norm)
+			if !modSet[mod] {
+				modSet[mod] = true
+				mods = append(mods, mod)
+			}
+		}
+		sort.Strings(normRefs)
+		sort.Strings(mods)
+		rec := peerClaimRecord{
+			ID:           o.ID,
+			Perspective:  string(o.Perspective),
+			Title:        o.Title,
+			DisplayRefs:  types.CloneStringSlice(o.EvidenceRefs),
+			EvidenceRefs: normRefs,
+			Modules:      mods,
+		}
+		if existing, exists := claimMap[rec.ID]; exists {
+			mergedRefs := make(map[string]bool, len(existing.EvidenceRefs)+len(rec.EvidenceRefs))
+			for _, er := range existing.EvidenceRefs {
+				mergedRefs[er] = true
+			}
+			for _, nr := range rec.EvidenceRefs {
+				if !mergedRefs[nr] {
+					mergedRefs[nr] = true
+					existing.EvidenceRefs = append(existing.EvidenceRefs, nr)
+				}
+			}
+			sort.Strings(existing.EvidenceRefs)
+			mergedMods := make(map[string]bool, len(existing.Modules)+len(rec.Modules))
+			for _, em := range existing.Modules {
+				mergedMods[em] = true
+			}
+			for _, nm := range rec.Modules {
+				if !mergedMods[nm] {
+					mergedMods[nm] = true
+					existing.Modules = append(existing.Modules, nm)
+				}
+			}
+			sort.Strings(existing.Modules)
+			claimMap[rec.ID] = existing
+			continue
+		}
+		claimMap[rec.ID] = rec
+		records = append(records, rec)
+	}
+	sort.Strings(addedIDs)
+	sort.Strings(refs)
+	return records, claimMap, addedIDs, refs
+}
+
+func buildImportModuleAdjacency(graph *types.ProjectKnowledgeGraph) map[string]map[string]bool {
+	adj := make(map[string]map[string]bool)
+	if graph == nil || len(graph.Edges) == 0 {
+		return adj
+	}
+	resolveModuleEndpoint := func(raw string) string {
+		if strings.HasPrefix(raw, "module:") {
+			cand := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimPrefix(raw, "module:"), "\\", "/")), "./")
+			if cand == "" {
+				return "."
+			}
+			if _, ok := graph.Nodes["module:"+cand]; ok {
+				return cand
+			}
+			parent := path.Dir(cand)
+			if parent == "" || parent == "/" {
+				parent = "."
+			}
+			if _, ok := graph.Nodes["module:"+parent]; ok {
+				for _, ext := range []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py"} {
+					if _, exists := graph.Files[cand+ext]; exists {
+						return parent
+					}
+				}
+			}
+			return cand
+		}
+		if strings.HasPrefix(raw, "dep:python:") {
+			spec := strings.TrimPrefix(raw, "dep:python:")
+			cand := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(spec), ".", "/")), "./")
+			if cand != "" {
+				if _, ok := graph.Nodes["module:"+cand]; ok {
+					return cand
+				}
+				if _, ok := graph.Files[cand+".py"]; ok {
+					parent := path.Dir(cand)
+					if parent == "" || parent == "/" {
+						parent = "."
+					}
+					if _, hasParent := graph.Nodes["module:"+parent]; hasParent {
+						return parent
+					}
+				}
+			}
+		}
+		return ""
+	}
+	addEdge := func(a, b string) {
+		if a == "" || b == "" || a == b {
+			return
+		}
+		if adj[a] == nil {
+			adj[a] = make(map[string]bool)
+		}
+		if adj[b] == nil {
+			adj[b] = make(map[string]bool)
+		}
+		adj[a][b] = true
+		adj[b][a] = true
+	}
+
+	for _, e := range graph.Edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned || e.Kind != types.EdgeImports {
+			continue
+		}
+		fromMod := resolveModuleEndpoint(e.FromID)
+		toMod := resolveModuleEndpoint(e.ToID)
+		if toMod == "" && e.Metadata != nil {
+			if tm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(e.Metadata["target_module"]), "\\", "/")), "./"); tm != "" {
+				toMod = tm
+			}
+		}
+		addEdge(fromMod, toMod)
+	}
+	return adj
+}
+
 func buildEvidenceRebuttalPrompt(
 	action string,
 	graph *types.ProjectKnowledgeGraph,
 	peerAlias string,
-	peerClaims []string,
+	peerClaims []peerClaimRecord,
 ) (string, string) {
 	sys := "You are an independent peer engineering reviewer performing a bounded, tool-free evidence check.\n" +
 		"Review the competing model inferences below strictly against the indexed workspace files.\n" +
 		"Emit ONLY valid JSON: {\"rebuttals\":[{\"target_id\":\"...\",\"stance\":\"CORROBORATE|CHALLENGE|REFINE\",\"rationale\":\"...\",\"evidence_refs\":[\"path/file.go\"]}]}.\n" +
 		"RULES:\n" +
 		"1. Cite ONLY exact non-sensitive file paths from Indexed Workspace Files.\n" +
-		"2. If you have no new grounded evidence to add, emit {\"rebuttals\":[]}.\n" +
-		"3. Never fabricate file paths or claim CONFIRMED without direct workspace evidence.\n"
+		"2. Every target_id MUST exactly match one of the peer item IDs listed below, and evidence_refs must ground the claim.\n" +
+		"3. If you have no new grounded evidence to add, emit {\"rebuttals\":[]}.\n" +
+		"4. Never fabricate file paths or claim CONFIRMED without direct workspace evidence.\n"
 
 	var usr strings.Builder
 	usr.WriteString(fmt.Sprintf("# Bounded Evidence Rebuttal (%s)\n", action))
 	usr.WriteString(fmt.Sprintf("Peer model %s proposed these INFERRED items:\n", peerAlias))
 	for _, claim := range peerClaims {
-		usr.WriteString("- " + claim + "\n")
+		refs := claim.DisplayRefs
+		if len(refs) == 0 {
+			refs = claim.EvidenceRefs
+		}
+		if claim.Perspective != "" {
+			usr.WriteString(fmt.Sprintf("- %s [%s]: %s (%s)\n", claim.ID, claim.Perspective, claim.Title, strings.Join(refs, ", ")))
+		} else {
+			usr.WriteString(fmt.Sprintf("- %s: %s (%s)\n", claim.ID, claim.Title, strings.Join(refs, ", ")))
+		}
 	}
 	if graph != nil && len(graph.Files) > 0 {
 		usr.WriteString("\n## Indexed Workspace Files\n")
@@ -432,7 +708,11 @@ func parseAndValidateRebuttals(
 	reviewerAlias string,
 	sb *sandbox.Sandbox,
 	graph *types.ProjectKnowledgeGraph,
+	peerClaims map[string]peerClaimRecord,
 ) ([]types.ModelRebuttalNote, error) {
+	if sb == nil {
+		return nil, errors.New("sandbox is nil")
+	}
 	cleaned := strings.TrimSpace(raw)
 	if strings.HasPrefix(cleaned, "```") {
 		if nl := strings.IndexByte(cleaned, '\n'); nl >= 0 {
@@ -450,6 +730,7 @@ func parseAndValidateRebuttals(
 		return nil, errors.New("trailing data after rebuttal JSON")
 	}
 
+	importAdj := buildImportModuleAdjacency(graph)
 	var valid []types.ModelRebuttalNote
 	seen := map[string]bool{}
 	for _, item := range parsed.Rebuttals {
@@ -465,18 +746,38 @@ func parseAndValidateRebuttals(
 		if targetID == "" || rationale == "" {
 			continue
 		}
+		claim, knownTarget := peerClaims[targetID]
+		if !knownTarget {
+			continue
+		}
+
+		claimRefSet := make(map[string]bool, len(claim.EvidenceRefs))
+		for _, cr := range claim.EvidenceRefs {
+			claimRefSet[cr] = true
+		}
+		claimModSet := make(map[string]bool, len(claim.Modules))
+		for _, cm := range claim.Modules {
+			claimModSet[cm] = true
+		}
+
 		var safeRefs []string
+		safeRefSeen := make(map[string]bool, len(item.EvidenceRefs))
+		tiedToClaim := false
 		for _, ref := range item.EvidenceRefs {
 			p := intel.ParseCitationPath(ref)
 			if p == "" {
 				continue
 			}
-			_, relSlash, _, err := pathutil.ResolveWorkspacePath(p, sb.Root(), true)
-			if err != nil {
+			absPath, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(p, sb.Root(), true)
+			if err != nil || missingOnDisk {
 				continue
 			}
-			relNorm := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(relSlash)), "./")
-			if sb.IsSensitivePath(relNorm) {
+			info, lerr := os.Lstat(absPath)
+			if lerr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
+			if relNorm == "" || relNorm == "." || sb.IsSensitivePath(relNorm) {
 				continue
 			}
 			if graph != nil {
@@ -484,9 +785,27 @@ func parseAndValidateRebuttals(
 					continue
 				}
 			}
-			safeRefs = append(safeRefs, relNorm)
+			if !safeRefSeen[relNorm] {
+				safeRefSeen[relNorm] = true
+				safeRefs = append(safeRefs, relNorm)
+			}
+			if claimRefSet[relNorm] {
+				tiedToClaim = true
+				continue
+			}
+			refMod := reasoningModuleDir(relNorm)
+			if claimModSet[refMod] {
+				tiedToClaim = true
+				continue
+			}
+			for cm := range claimModSet {
+				if importAdj[cm][refMod] {
+					tiedToClaim = true
+					break
+				}
+			}
 		}
-		if len(safeRefs) == 0 {
+		if len(safeRefs) == 0 || !tiedToClaim {
 			continue
 		}
 		sort.Strings(safeRefs)
@@ -505,6 +824,169 @@ func parseAndValidateRebuttals(
 		})
 	}
 	return valid, nil
+}
+
+type modelDiscOutcome struct {
+	target       types.ModelConfig
+	rawText      string
+	merged       intel.DiscoverResult
+	addedIDs     []string
+	claimRecords []peerClaimRecord
+	claimMap     map[string]peerClaimRecord
+	refs         []string
+	outWarnings  []string
+	warnings     []string
+	err          error
+}
+
+func buildDiscoveryReasoningMerge(
+	liveSB *sandbox.Sandbox,
+	graph *types.ProjectKnowledgeGraph,
+	req transport.ProjectRequest,
+	hostFamily string,
+	noveltyKey string,
+	dRes intel.DiscoverResult,
+	dOpts intel.DiscoverOptions,
+	staticIDs map[string]bool,
+	outcomes []modelDiscOutcome,
+) (intel.DiscoverResult, *types.ModelReasoningSummary, []string, []modelDiscOutcome) {
+	var (
+		combinedOpps  []types.DiscoveryOpportunity
+		combinedRisks []types.DiscoveryOpportunity
+		allWarnings   []string
+		analyses      []types.ModelIndependentAnalysis
+		succeeded     []modelDiscOutcome
+	)
+	combinedOpps = append(combinedOpps, dRes.Opportunities...)
+	combinedRisks = append(combinedRisks, dRes.EvolutionRisks...)
+
+	for _, oc := range outcomes {
+		if oc.err != nil {
+			if len(outcomes) > 1 {
+				allWarnings = appendUniqueWarnings(allWarnings, fmt.Sprintf("independent model %s failed: %v", oc.target.Alias, oc.err))
+			}
+			continue
+		}
+		succeeded = append(succeeded, oc)
+		combinedOpps = append(combinedOpps, oc.merged.Opportunities...)
+		combinedRisks = append(combinedRisks, oc.merged.EvolutionRisks...)
+		allWarnings = appendUniqueWarnings(allWarnings, oc.warnings...)
+		analyses = append(analyses, types.ModelIndependentAnalysis{
+			ModelAlias:       oc.target.Alias,
+			ModelFamily:      oc.target.Family,
+			AddedItemCount:   len(oc.addedIDs),
+			AddedItemIDs:     oc.addedIDs,
+			RejectedCount:    oc.merged.RejectedCount - dRes.RejectedCount,
+			EvidenceRefsUsed: oc.refs,
+		})
+	}
+	if len(succeeded) == 0 {
+		return dRes, nil, allWarnings, nil
+	}
+
+	validOpps, _ := intel.ValidateAndRankOpportunities(liveSB, graph, combinedOpps, dOpts.MaxOpportunities)
+	var validRisks []types.DiscoveryOpportunity
+	if dOpts.IncludeEvolutionRisks {
+		validRisks, _ = intel.ValidateAndRankOpportunities(liveSB, graph, combinedRisks, dOpts.MaxOpportunities)
+	}
+	finalRes := dRes
+	finalRes.Opportunities = validOpps
+	finalRes.EvolutionRisks = validRisks
+
+	staticCount := 0
+	modelCount := 0
+	for _, o := range append(append([]types.DiscoveryOpportunity{}, finalRes.Opportunities...), finalRes.EvolutionRisks...) {
+		if o.SourceKind == "model_inference" {
+			modelCount++
+		} else {
+			staticCount++
+		}
+	}
+	mode := "single_model"
+	if len(succeeded) >= 2 {
+		mode = "independent_multi_model"
+	}
+	depthLabel := string(req.ReasoningDepth)
+	if depthLabel == "" {
+		depthLabel = string(types.WorkflowDepthStandard)
+	}
+	summary := &types.ModelReasoningSummary{
+		Mode:                 mode,
+		HostFamily:           hostFamily,
+		ReasoningDepth:       depthLabel,
+		NoveltyKey:           noveltyKey,
+		StaticConfirmedCount: staticCount,
+		ModelInferredCount:   modelCount,
+		IndependentAnalyses:  analyses,
+	}
+	return finalRes, summary, allWarnings, succeeded
+}
+
+func formatDiscoverySynthesisGuidance(staticCount, modelCount, modelNum, rebuttalCount int) string {
+	return fmt.Sprintf(
+		"Synthesize %d deterministic static signal(s) with %d model-inferred opportunity/risk item(s) across %d model(s) (%d evidence-backed rebuttal note(s)); verify all INFERRED/SPECULATIVE items against source code before creating tasks.",
+		staticCount, modelCount, modelNum, rebuttalCount,
+	)
+}
+
+func replayCachedDiscovery(
+	liveSB *sandbox.Sandbox,
+	graph *types.ProjectKnowledgeGraph,
+	req transport.ProjectRequest,
+	hostFamily string,
+	noveltyKey string,
+	dRes intel.DiscoverResult,
+	dOpts intel.DiscoverOptions,
+	staticIDs map[string]bool,
+	cached cachedReasoningEntry,
+) (intel.DiscoverResult, *types.ModelReasoningSummary, []string, bool) {
+	if len(cached.modelOutputs) == 0 {
+		return dRes, nil, nil, false
+	}
+	outcomes := make([]modelDiscOutcome, len(cached.modelOutputs))
+	for i, mo := range cached.modelOutputs {
+		m, perr := intel.MergeModelDiscovery(dRes, mo.rawText, liveSB, graph, dOpts)
+		if perr != nil {
+			return dRes, nil, nil, false
+		}
+		allItems := append(append([]types.DiscoveryOpportunity{}, m.Opportunities...), m.EvolutionRisks...)
+		claimRecords, claimMap, addedIDs, refs := buildPeerClaimRecords(allItems, staticIDs)
+		outcomes[i] = modelDiscOutcome{
+			target:       mo.target,
+			rawText:      mo.rawText,
+			merged:       m,
+			addedIDs:     addedIDs,
+			claimRecords: claimRecords,
+			claimMap:     claimMap,
+			refs:         refs,
+			warnings:     appendUniqueWarnings(m.Warnings, mo.warnings...),
+		}
+	}
+	finalRes, summary, allWarnings, succeeded := buildDiscoveryReasoningMerge(liveSB, graph, req, hostFamily, noveltyKey, dRes, dOpts, staticIDs, outcomes)
+	if summary == nil {
+		return dRes, nil, nil, false
+	}
+	allWarnings = appendUniqueWarnings(allWarnings, cached.extraWarnings...)
+
+	var rebuttals []types.ModelRebuttalNote
+	stoppedNoNovelty := false
+	if len(succeeded) >= 2 && len(succeeded[0].claimRecords) > 0 && !slices.Equal(succeeded[0].addedIDs, succeeded[1].addedIDs) {
+		if strings.TrimSpace(cached.rebuttalRaw) != "" {
+			rebuttals, _ = parseAndValidateRebuttals(cached.rebuttalRaw, cached.rebuttalAlias, liveSB, graph, succeeded[0].claimMap)
+			allWarnings = appendUniqueWarnings(allWarnings, cached.rebuttalWarns...)
+		}
+		if len(rebuttals) == 0 {
+			stoppedNoNovelty = true
+		}
+	} else if len(succeeded) >= 2 {
+		stoppedNoNovelty = true
+	}
+
+	summary.ReusedCachedSynthesis = true
+	summary.Rebuttals = rebuttals
+	summary.RebuttalStoppedNoNovel = stoppedNoNovelty
+	summary.SynthesisGuidance = formatDiscoverySynthesisGuidance(summary.StaticConfirmedCount, summary.ModelInferredCount, len(succeeded), len(rebuttals))
+	return finalRes, summary, allWarnings, true
 }
 
 func (ic *intelCoordinator) runDiscoveryModelReasoning(
@@ -530,26 +1012,9 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 	for i, t := range targets {
 		selectedAliases[i] = t.Alias
 	}
-	noveltyKey := computeReasoningNoveltyKey(livePol, graph, req, hostFamily, selectedAliases)
-
-	// Enforce live context, egress policy, and budget bounds BEFORE consulting novelty cache.
-	preflightSnap, cacheEligible, preflightErr := ic.verifyReasoningPreflight(ctx, livePol, req, targets, fallbacks)
-	if preflightErr != nil {
-		return dRes, nil, preflightSnap, nil, preflightErr
-	}
-	if cacheEligible {
-		if cached, ok := ic.getCachedReasoning(noveltyKey); ok && cached.reasoning != nil {
-			res := dRes
-			res.Opportunities = cached.opportunities
-			res.EvolutionRisks = cached.evolutionRisk
-			reasonCopy := types.CloneModelReasoningSummary(cached.reasoning)
-			reasonCopy.ReusedCachedSynthesis = true
-			return res, reasonCopy, preflightSnap, cached.warnings, nil
-		}
-	}
-
-	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
-	sysPrompt, userPrompt := intel.BuildDiscoveryModelPrompt(graph, dRes, dOpts)
+	staticDigest := computeDiscoveryStaticDigest(dRes)
+	noveltyKey := computeReasoningNoveltyKey(livePol, graph, req, hostFamily, selectedAliases, staticDigest)
+	workspaceDrifted := dRes.InventoryDrifted || !dRes.ClosureVerified || len(dRes.StalePaths) > 0 || detectLiveWorkspaceDrift(liveSB, graph, req.MaxFiles)
 
 	staticIDs := map[string]bool{}
 	for _, o := range dRes.Opportunities {
@@ -559,15 +1024,21 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 		staticIDs[r.ID] = true
 	}
 
-	type modelDiscOutcome struct {
-		target   types.ModelConfig
-		merged   intel.DiscoverResult
-		addedIDs []string
-		claims   []string
-		refs     []string
-		warnings []string
-		err      error
+	// Enforce live context, egress policy, and budget bounds BEFORE consulting novelty cache.
+	preflightSnap, cacheEligible, preflightErr := ic.verifyReasoningPreflight(ctx, livePol, req, targets, fallbacks)
+	if preflightErr != nil {
+		return dRes, nil, preflightSnap, nil, preflightErr
 	}
+	if cacheEligible && !workspaceDrifted {
+		if cached, ok := ic.getCachedReasoning(noveltyKey); ok {
+			if replayedRes, replayedSummary, replayedWarns, applied := replayCachedDiscovery(liveSB, graph, req, hostFamily, noveltyKey, dRes, dOpts, staticIDs, cached); applied {
+				return replayedRes, replayedSummary, preflightSnap, replayedWarns, nil
+			}
+		}
+	}
+
+	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
+	sysPrompt, userPrompt := intel.BuildDiscoveryModelPrompt(graph, dRes, dOpts)
 
 	outcomes := make([]modelDiscOutcome, len(targets))
 	var wg sync.WaitGroup
@@ -612,90 +1083,50 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 					return
 				}
 			}
-			var addedIDs, claims, refs []string
-			refSet := map[string]bool{}
-			for _, o := range append(append([]types.DiscoveryOpportunity{}, m.Opportunities...), m.EvolutionRisks...) {
-				if !staticIDs[o.ID] {
-					addedIDs = append(addedIDs, o.ID)
-					claims = append(claims, fmt.Sprintf("%s [%s]: %s (%s)", o.ID, o.Perspective, o.Title, strings.Join(o.EvidenceRefs, ", ")))
-					for _, rf := range o.EvidenceRefs {
-						if !refSet[rf] {
-							refSet[rf] = true
-							refs = append(refs, rf)
-						}
-					}
-				}
-			}
-			sort.Strings(addedIDs)
-			sort.Strings(refs)
+			allItems := append(append([]types.DiscoveryOpportunity{}, m.Opportunities...), m.EvolutionRisks...)
+			claimRecords, claimMap, addedIDs, refs := buildPeerClaimRecords(allItems, staticIDs)
 			outcomes[idx] = modelDiscOutcome{
-				target:   target,
-				merged:   m,
-				addedIDs: addedIDs,
-				claims:   claims,
-				refs:     refs,
-				warnings: appendUniqueWarnings(m.Warnings, out.Warnings...),
+				target:       target,
+				rawText:      out.RawAssistantText,
+				merged:       m,
+				addedIDs:     addedIDs,
+				claimRecords: claimRecords,
+				claimMap:     claimMap,
+				refs:         refs,
+				outWarnings:  types.CloneStringSlice(out.Warnings),
+				warnings:     appendUniqueWarnings(m.Warnings, out.Warnings...),
 			}
 		}(i, tgt)
 	}
 	wg.Wait()
 
-	var (
-		combinedOpps  []types.DiscoveryOpportunity
-		combinedRisks []types.DiscoveryOpportunity
-		allWarnings   []string
-		analyses      []types.ModelIndependentAnalysis
-		succeeded     []modelDiscOutcome
-		firstErr      error
-	)
-	combinedOpps = append(combinedOpps, dRes.Opportunities...)
-	combinedRisks = append(combinedRisks, dRes.EvolutionRisks...)
-
+	var firstErr error
 	for _, oc := range outcomes {
-		if oc.err != nil {
-			if firstErr == nil {
-				firstErr = oc.err
-			}
-			if len(targets) > 1 {
-				allWarnings = appendUniqueWarnings(allWarnings, fmt.Sprintf("independent model %s failed: %v", oc.target.Alias, oc.err))
-			}
-			continue
+		if oc.err != nil && firstErr == nil {
+			firstErr = oc.err
 		}
-		succeeded = append(succeeded, oc)
-		combinedOpps = append(combinedOpps, oc.merged.Opportunities...)
-		combinedRisks = append(combinedRisks, oc.merged.EvolutionRisks...)
-		allWarnings = appendUniqueWarnings(allWarnings, oc.warnings...)
-		analyses = append(analyses, types.ModelIndependentAnalysis{
-			ModelAlias:       oc.target.Alias,
-			ModelFamily:      oc.target.Family,
-			AddedItemCount:   len(oc.addedIDs),
-			AddedItemIDs:     oc.addedIDs,
-			RejectedCount:    oc.merged.RejectedCount - dRes.RejectedCount,
-			EvidenceRefsUsed: oc.refs,
-		})
 	}
-	if len(succeeded) == 0 {
+
+	finalRes, summary, allWarnings, succeeded := buildDiscoveryReasoningMerge(liveSB, graph, req, hostFamily, noveltyKey, dRes, dOpts, staticIDs, outcomes)
+	if summary == nil {
 		return dRes, nil, costLedger.Snapshot(), allWarnings, firstErr
 	}
 
-	validOpps, _ := intel.ValidateAndRankOpportunities(liveSB, graph, combinedOpps, dOpts.MaxOpportunities)
-	var validRisks []types.DiscoveryOpportunity
-	if dOpts.IncludeEvolutionRisks {
-		validRisks, _ = intel.ValidateAndRankOpportunities(liveSB, graph, combinedRisks, dOpts.MaxOpportunities)
-	}
-	finalRes := dRes
-	finalRes.Opportunities = validOpps
-	finalRes.EvolutionRisks = validRisks
-
 	// Pass 2: Bounded 1-round evidence-based rebuttal when 2 independent models succeeded
 	// and produced novel non-identical items.
-	var rebuttals []types.ModelRebuttalNote
-	stoppedNoNovelty := false
-	if len(succeeded) >= 2 && len(succeeded[0].claims) > 0 && !slices.Equal(succeeded[0].addedIDs, succeeded[1].addedIDs) {
-		rebSys, rebUsr := buildEvidenceRebuttalPrompt(req.Action, graph, succeeded[0].target.Alias, succeeded[0].claims)
+	var (
+		rebuttals        []types.ModelRebuttalNote
+		rebuttalRaw      string
+		rebuttalAlias    string
+		rebuttalWarns    []string
+		stoppedNoNovelty bool
+	)
+	if len(succeeded) >= 2 && len(succeeded[0].claimRecords) > 0 && !slices.Equal(succeeded[0].addedIDs, succeeded[1].addedIDs) {
+		peerClaimsMap := succeeded[0].claimMap
+		rebSys, rebUsr := buildEvidenceRebuttalPrompt(req.Action, graph, succeeded[0].target.Alias, succeeded[0].claimRecords)
 		var parsedReb []types.ModelRebuttalNote
 		rebOut, rebErr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, succeeded[1].target, nil, "project-rebut-"+succeeded[1].target.Alias, rebSys, rebUsr, costLedger, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
-			notes, perr := parseAndValidateRebuttals(in.RawAssistantText, succeeded[1].target.Alias, sendSB, graph)
+			notes, perr := parseAndValidateRebuttals(in.RawAssistantText, succeeded[1].target.Alias, sendSB, graph, peerClaimsMap)
 			if perr != nil {
 				if in.Turn < in.MaxTurns {
 					return engine.TurnValidationResult{Accepted: false, RetryPrompt: "Emit ONLY valid JSON matching {\"rebuttals\":[...]}."}
@@ -706,12 +1137,18 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 			return engine.TurnValidationResult{Accepted: true}
 		})
 		if rebErr != nil {
-			allWarnings = appendUniqueWarnings(allWarnings, fmt.Sprintf("bounded evidence rebuttal skipped: %v", rebErr))
+			warn := fmt.Sprintf("bounded evidence rebuttal skipped: %v", rebErr)
+			allWarnings = appendUniqueWarnings(allWarnings, warn)
+			rebuttalWarns = appendUniqueWarnings(rebuttalWarns, warn)
 		} else {
 			if len(parsedReb) == 0 {
-				parsedReb, _ = parseAndValidateRebuttals(rebOut.RawAssistantText, succeeded[1].target.Alias, liveSB, graph)
+				parsedReb, _ = parseAndValidateRebuttals(rebOut.RawAssistantText, succeeded[1].target.Alias, liveSB, graph, peerClaimsMap)
 			}
 			rebuttals = parsedReb
+			rebuttalAlias = succeeded[1].target.Alias
+			rebuttalRaw = rebOut.RawAssistantText
+			rebuttalWarns = types.CloneStringSlice(rebOut.Warnings)
+			allWarnings = appendUniqueWarnings(allWarnings, rebOut.Warnings...)
 			if len(rebuttals) == 0 {
 				stoppedNoNovelty = true
 			}
@@ -720,46 +1157,104 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 		stoppedNoNovelty = true
 	}
 
-	staticCount := 0
-	modelCount := 0
-	for _, o := range append(append([]types.DiscoveryOpportunity{}, finalRes.Opportunities...), finalRes.EvolutionRisks...) {
-		if o.SourceKind == "model_inference" {
-			modelCount++
-		} else {
-			staticCount++
+	summary.Rebuttals = rebuttals
+	summary.RebuttalStoppedNoNovel = stoppedNoNovelty
+	summary.SynthesisGuidance = formatDiscoverySynthesisGuidance(summary.StaticConfirmedCount, summary.ModelInferredCount, len(succeeded), len(rebuttals))
+
+	if !workspaceDrifted {
+		cachedOutputs := make([]cachedModelOutput, len(succeeded))
+		for i, oc := range succeeded {
+			cachedOutputs[i] = cachedModelOutput{
+				target:   oc.target,
+				rawText:  oc.rawText,
+				warnings: types.CloneStringSlice(oc.outWarnings),
+			}
 		}
+		var extraWarns []string
+		for _, oc := range outcomes {
+			if oc.err != nil && len(outcomes) > 1 {
+				extraWarns = appendUniqueWarnings(extraWarns, fmt.Sprintf("independent model %s failed: %v", oc.target.Alias, oc.err))
+			}
+		}
+		ic.putCachedReasoning(noveltyKey, cachedReasoningEntry{
+			modelOutputs:  cachedOutputs,
+			rebuttalAlias: rebuttalAlias,
+			rebuttalRaw:   rebuttalRaw,
+			rebuttalWarns: rebuttalWarns,
+			extraWarnings: extraWarns,
+		})
 	}
+	return finalRes, summary, costLedger.Snapshot(), allWarnings, nil
+}
+
+func buildUnderstandingSummary(
+	hostFamily string,
+	req transport.ProjectRequest,
+	noveltyKey string,
+	merged types.ProjectUnderstanding,
+	analyses []types.ModelIndependentAnalysis,
+	reusedCache bool,
+) *types.ModelReasoningSummary {
 	mode := "single_model"
-	if len(succeeded) >= 2 {
+	if len(analyses) >= 2 {
 		mode = "independent_multi_model"
 	}
 	depthLabel := string(req.ReasoningDepth)
 	if depthLabel == "" {
 		depthLabel = string(types.WorkflowDepthStandard)
 	}
-	summary := &types.ModelReasoningSummary{
-		Mode:                   mode,
-		HostFamily:             hostFamily,
-		ReasoningDepth:         depthLabel,
-		NoveltyKey:             noveltyKey,
-		StaticConfirmedCount:   staticCount,
-		ModelInferredCount:     modelCount,
-		IndependentAnalyses:    analyses,
-		Rebuttals:              rebuttals,
-		RebuttalStoppedNoNovel: stoppedNoNovelty,
+	modelInferred := len(merged.InferredRequirements) + len(merged.UnverifiedAssumptions) + len(merged.KnownGaps)
+	return &types.ModelReasoningSummary{
+		Mode:                  mode,
+		HostFamily:            hostFamily,
+		ReasoningDepth:        depthLabel,
+		NoveltyKey:            noveltyKey,
+		ReusedCachedSynthesis: reusedCache,
+		StaticConfirmedCount:  len(merged.ConfirmedFacts),
+		ModelInferredCount:    modelInferred,
+		IndependentAnalyses:   analyses,
 		SynthesisGuidance: fmt.Sprintf(
-			"Synthesize %d deterministic static signal(s) with %d model-inferred opportunity/risk item(s) across %d model(s) (%d evidence-backed rebuttal note(s)); verify all INFERRED/SPECULATIVE items against source code before creating tasks.",
-			staticCount, modelCount, len(succeeded), len(rebuttals),
+			"Keep %d static confirmed fact(s) authoritative while evaluating %d inferred requirement/gap/assumption claim(s) from %d model(s).",
+			len(merged.ConfirmedFacts), modelInferred, len(analyses),
 		),
 	}
+}
 
-	ic.putCachedReasoning(noveltyKey, cachedReasoningEntry{
-		opportunities: finalRes.Opportunities,
-		evolutionRisk: finalRes.EvolutionRisks,
-		reasoning:     summary,
-		warnings:      allWarnings,
-	})
-	return finalRes, summary, costLedger.Snapshot(), allWarnings, nil
+func replayCachedUnderstanding(
+	liveSB *sandbox.Sandbox,
+	graph *types.ProjectKnowledgeGraph,
+	req transport.ProjectRequest,
+	hostFamily string,
+	noveltyKey string,
+	understanding types.ProjectUnderstanding,
+	cached cachedReasoningEntry,
+) (types.ProjectUnderstanding, *types.ModelReasoningSummary, []string, bool) {
+	if len(cached.modelOutputs) == 0 {
+		return understanding, nil, nil, false
+	}
+	merged := types.CloneProjectUnderstanding(understanding)
+	var analyses []types.ModelIndependentAnalysis
+	var allWarnings []string
+	for _, mo := range cached.modelOutputs {
+		nextMerged, perr := intel.MergeModelUnderstanding(merged, mo.rawText, liveSB, graph)
+		if perr != nil {
+			return understanding, nil, nil, false
+		}
+		addedCount := (len(nextMerged.InferredRequirements) - len(merged.InferredRequirements)) +
+			(len(nextMerged.KnownGaps) - len(merged.KnownGaps)) +
+			(len(nextMerged.UnverifiedAssumptions) - len(merged.UnverifiedAssumptions))
+		merged = nextMerged
+		allWarnings = appendUniqueWarnings(allWarnings, merged.Warnings...)
+		allWarnings = appendUniqueWarnings(allWarnings, mo.warnings...)
+		analyses = append(analyses, types.ModelIndependentAnalysis{
+			ModelAlias:     mo.target.Alias,
+			ModelFamily:    mo.target.Family,
+			AddedItemCount: addedCount,
+		})
+	}
+	allWarnings = appendUniqueWarnings(allWarnings, cached.extraWarnings...)
+	summary := buildUnderstandingSummary(hostFamily, req, noveltyKey, merged, analyses, true)
+	return merged, summary, allWarnings, true
 }
 
 func (ic *intelCoordinator) runUnderstandingModelReasoning(
@@ -784,17 +1279,19 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 	for i, t := range targets {
 		selectedAliases[i] = t.Alias
 	}
-	noveltyKey := computeReasoningNoveltyKey(livePol, graph, req, hostFamily, selectedAliases)
+	staticDigest := computeUnderstandingStaticDigest(understanding)
+	noveltyKey := computeReasoningNoveltyKey(livePol, graph, req, hostFamily, selectedAliases, staticDigest)
+	workspaceDrifted := understanding.InventoryDrifted || !understanding.ClosureVerified || len(understanding.StalePaths) > 0 || detectLiveWorkspaceDrift(liveSB, graph, req.MaxFiles)
 
 	preflightSnap, cacheEligible, preflightErr := ic.verifyReasoningPreflight(ctx, livePol, req, targets, fallbacks)
 	if preflightErr != nil {
 		return understanding, nil, preflightSnap, nil, preflightErr
 	}
-	if cacheEligible {
-		if cached, ok := ic.getCachedReasoning(noveltyKey); ok && cached.understanding != nil && cached.reasoning != nil {
-			reasonCopy := types.CloneModelReasoningSummary(cached.reasoning)
-			reasonCopy.ReusedCachedSynthesis = true
-			return *cached.understanding, reasonCopy, preflightSnap, cached.warnings, nil
+	if cacheEligible && !workspaceDrifted {
+		if cached, ok := ic.getCachedReasoning(noveltyKey); ok {
+			if replayedU, replayedSummary, replayedWarns, applied := replayCachedUnderstanding(liveSB, graph, req, hostFamily, noveltyKey, understanding, cached); applied {
+				return replayedU, replayedSummary, preflightSnap, replayedWarns, nil
+			}
 		}
 	}
 
@@ -803,9 +1300,10 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 
 	merged := types.CloneProjectUnderstanding(understanding)
 	var analyses []types.ModelIndependentAnalysis
+	var modelOutputs []cachedModelOutput
 	var allWarnings []string
+	var extraWarnings []string
 	var firstErr error
-	succeededCount := 0
 
 	for _, tgt := range targets {
 		var fbs []types.ModelConfig
@@ -835,7 +1333,9 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 				firstErr = rerr
 			}
 			if len(targets) > 1 {
-				allWarnings = appendUniqueWarnings(allWarnings, fmt.Sprintf("independent model %s failed: %v", tgt.Alias, rerr))
+				warn := fmt.Sprintf("independent model %s failed: %v", tgt.Alias, rerr)
+				allWarnings = appendUniqueWarnings(allWarnings, warn)
+				extraWarnings = appendUniqueWarnings(extraWarnings, warn)
 				continue
 			}
 			return understanding, nil, costLedger.Snapshot(), allWarnings, rerr
@@ -848,7 +1348,9 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 			nextMerged, perr = intel.MergeModelUnderstanding(merged, out.RawAssistantText, liveSB, graph)
 			if perr != nil {
 				if len(targets) > 1 {
-					allWarnings = appendUniqueWarnings(allWarnings, fmt.Sprintf("merge model %s understanding failed: %v", tgt.Alias, perr))
+					warn := fmt.Sprintf("merge model %s understanding failed: %v", tgt.Alias, perr)
+					allWarnings = appendUniqueWarnings(allWarnings, warn)
+					extraWarnings = appendUniqueWarnings(extraWarnings, warn)
 					continue
 				}
 				return understanding, nil, costLedger.Snapshot(), allWarnings, fmt.Errorf("merge final model understanding output: %w", perr)
@@ -860,46 +1362,98 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 		merged = nextMerged
 		allWarnings = appendUniqueWarnings(allWarnings, merged.Warnings...)
 		allWarnings = appendUniqueWarnings(allWarnings, out.Warnings...)
-		succeededCount++
+		modelOutputs = append(modelOutputs, cachedModelOutput{
+			target:   tgt,
+			rawText:  out.RawAssistantText,
+			warnings: types.CloneStringSlice(out.Warnings),
+		})
 		analyses = append(analyses, types.ModelIndependentAnalysis{
 			ModelAlias:     tgt.Alias,
 			ModelFamily:    tgt.Family,
 			AddedItemCount: addedCount,
 		})
 	}
-	if succeededCount == 0 {
+	if len(modelOutputs) == 0 {
 		return understanding, nil, costLedger.Snapshot(), allWarnings, firstErr
 	}
 
+	summary := buildUnderstandingSummary(hostFamily, req, noveltyKey, merged, analyses, false)
+	if !workspaceDrifted {
+		ic.putCachedReasoning(noveltyKey, cachedReasoningEntry{
+			modelOutputs:  modelOutputs,
+			extraWarnings: extraWarnings,
+		})
+	}
+	return merged, summary, costLedger.Snapshot(), allWarnings, nil
+}
+
+func buildImpactSummary(
+	hostFamily string,
+	req transport.ProjectRequest,
+	noveltyKey string,
+	merged types.SystemImpactReport,
+	analyses []types.ModelIndependentAnalysis,
+	reusedCache bool,
+) *types.ModelReasoningSummary {
 	mode := "single_model"
-	if succeededCount >= 2 {
+	if len(analyses) >= 2 {
 		mode = "independent_multi_model"
 	}
 	depthLabel := string(req.ReasoningDepth)
 	if depthLabel == "" {
 		depthLabel = string(types.WorkflowDepthStandard)
 	}
-	modelInferred := len(merged.InferredRequirements) + len(merged.UnverifiedAssumptions) + len(merged.KnownGaps)
-	summary := &types.ModelReasoningSummary{
-		Mode:                 mode,
-		HostFamily:           hostFamily,
-		ReasoningDepth:       depthLabel,
-		NoveltyKey:           noveltyKey,
-		StaticConfirmedCount: len(merged.ConfirmedFacts),
-		ModelInferredCount:   modelInferred,
-		IndependentAnalyses:  analyses,
+	modelInferred := len(merged.RequirementConflicts) + len(merged.SimplificationOpportunities)
+	return &types.ModelReasoningSummary{
+		Mode:                  mode,
+		HostFamily:            hostFamily,
+		ReasoningDepth:        depthLabel,
+		NoveltyKey:            noveltyKey,
+		ReusedCachedSynthesis: reusedCache,
+		StaticConfirmedCount:  len(merged.TargetPaths),
+		ModelInferredCount:    modelInferred,
+		IndependentAnalyses:   analyses,
 		SynthesisGuidance: fmt.Sprintf(
-			"Keep %d static confirmed fact(s) authoritative while evaluating %d inferred requirement/gap/assumption claim(s) from %d model(s).",
-			len(merged.ConfirmedFacts), modelInferred, succeededCount,
+			"Combine static 9-dimension blast-radius facts (%d target path(s)) with %d conflict/simplification insight(s) from %d model(s).",
+			len(merged.TargetPaths), modelInferred, len(analyses),
 		),
 	}
-	mergedCopy := types.CloneProjectUnderstanding(merged)
-	ic.putCachedReasoning(noveltyKey, cachedReasoningEntry{
-		understanding: &mergedCopy,
-		reasoning:     summary,
-		warnings:      allWarnings,
-	})
-	return merged, summary, costLedger.Snapshot(), allWarnings, nil
+}
+
+func replayCachedImpact(
+	liveSB *sandbox.Sandbox,
+	graph *types.ProjectKnowledgeGraph,
+	req transport.ProjectRequest,
+	hostFamily string,
+	noveltyKey string,
+	imp types.SystemImpactReport,
+	cached cachedReasoningEntry,
+) (types.SystemImpactReport, *types.ModelReasoningSummary, []string, bool) {
+	if len(cached.modelOutputs) == 0 {
+		return imp, nil, nil, false
+	}
+	merged := types.CloneSystemImpactReport(imp)
+	var analyses []types.ModelIndependentAnalysis
+	var allWarnings []string
+	for _, mo := range cached.modelOutputs {
+		nextMerged, perr := intel.MergeModelImpact(merged, mo.rawText, liveSB, graph)
+		if perr != nil {
+			return imp, nil, nil, false
+		}
+		addedCount := (len(nextMerged.RequirementConflicts) - len(merged.RequirementConflicts)) +
+			(len(nextMerged.SimplificationOpportunities) - len(merged.SimplificationOpportunities))
+		merged = nextMerged
+		allWarnings = appendUniqueWarnings(allWarnings, merged.Warnings...)
+		allWarnings = appendUniqueWarnings(allWarnings, mo.warnings...)
+		analyses = append(analyses, types.ModelIndependentAnalysis{
+			ModelAlias:     mo.target.Alias,
+			ModelFamily:    mo.target.Family,
+			AddedItemCount: addedCount,
+		})
+	}
+	allWarnings = appendUniqueWarnings(allWarnings, cached.extraWarnings...)
+	summary := buildImpactSummary(hostFamily, req, noveltyKey, merged, analyses, true)
+	return merged, summary, allWarnings, true
 }
 
 func (ic *intelCoordinator) runImpactModelReasoning(
@@ -924,17 +1478,19 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 	for i, t := range targets {
 		selectedAliases[i] = t.Alias
 	}
-	noveltyKey := computeReasoningNoveltyKey(livePol, graph, req, hostFamily, selectedAliases)
+	staticDigest := computeImpactStaticDigest(imp)
+	noveltyKey := computeReasoningNoveltyKey(livePol, graph, req, hostFamily, selectedAliases, staticDigest)
+	workspaceDrifted := imp.InventoryDrifted || !imp.ClosureVerified || len(imp.StalePaths) > 0 || detectLiveWorkspaceDrift(liveSB, graph, req.MaxFiles)
 
 	preflightSnap, cacheEligible, preflightErr := ic.verifyReasoningPreflight(ctx, livePol, req, targets, fallbacks)
 	if preflightErr != nil {
 		return imp, nil, preflightSnap, nil, preflightErr
 	}
-	if cacheEligible {
-		if cached, ok := ic.getCachedReasoning(noveltyKey); ok && cached.impact != nil && cached.reasoning != nil {
-			reasonCopy := types.CloneModelReasoningSummary(cached.reasoning)
-			reasonCopy.ReusedCachedSynthesis = true
-			return *cached.impact, reasonCopy, preflightSnap, cached.warnings, nil
+	if cacheEligible && !workspaceDrifted {
+		if cached, ok := ic.getCachedReasoning(noveltyKey); ok {
+			if replayedImp, replayedSummary, replayedWarns, applied := replayCachedImpact(liveSB, graph, req, hostFamily, noveltyKey, imp, cached); applied {
+				return replayedImp, replayedSummary, preflightSnap, replayedWarns, nil
+			}
 		}
 	}
 
@@ -943,9 +1499,10 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 
 	merged := types.CloneSystemImpactReport(imp)
 	var analyses []types.ModelIndependentAnalysis
+	var modelOutputs []cachedModelOutput
 	var allWarnings []string
+	var extraWarnings []string
 	var firstErr error
-	succeededCount := 0
 
 	for _, tgt := range targets {
 		var fbs []types.ModelConfig
@@ -975,7 +1532,9 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 				firstErr = rerr
 			}
 			if len(targets) > 1 {
-				allWarnings = appendUniqueWarnings(allWarnings, fmt.Sprintf("independent model %s failed: %v", tgt.Alias, rerr))
+				warn := fmt.Sprintf("independent model %s failed: %v", tgt.Alias, rerr)
+				allWarnings = appendUniqueWarnings(allWarnings, warn)
+				extraWarnings = appendUniqueWarnings(extraWarnings, warn)
 				continue
 			}
 			return imp, nil, costLedger.Snapshot(), allWarnings, rerr
@@ -988,7 +1547,9 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 			nextMerged, perr = intel.MergeModelImpact(merged, out.RawAssistantText, liveSB, graph)
 			if perr != nil {
 				if len(targets) > 1 {
-					allWarnings = appendUniqueWarnings(allWarnings, fmt.Sprintf("merge model %s impact failed: %v", tgt.Alias, perr))
+					warn := fmt.Sprintf("merge model %s impact failed: %v", tgt.Alias, perr)
+					allWarnings = appendUniqueWarnings(allWarnings, warn)
+					extraWarnings = appendUniqueWarnings(extraWarnings, warn)
 					continue
 				}
 				return imp, nil, costLedger.Snapshot(), allWarnings, fmt.Errorf("merge final model impact output: %w", perr)
@@ -999,44 +1560,27 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 		merged = nextMerged
 		allWarnings = appendUniqueWarnings(allWarnings, merged.Warnings...)
 		allWarnings = appendUniqueWarnings(allWarnings, out.Warnings...)
-		succeededCount++
+		modelOutputs = append(modelOutputs, cachedModelOutput{
+			target:   tgt,
+			rawText:  out.RawAssistantText,
+			warnings: types.CloneStringSlice(out.Warnings),
+		})
 		analyses = append(analyses, types.ModelIndependentAnalysis{
 			ModelAlias:     tgt.Alias,
 			ModelFamily:    tgt.Family,
 			AddedItemCount: addedCount,
 		})
 	}
-	if succeededCount == 0 {
+	if len(modelOutputs) == 0 {
 		return imp, nil, costLedger.Snapshot(), allWarnings, firstErr
 	}
 
-	mode := "single_model"
-	if succeededCount >= 2 {
-		mode = "independent_multi_model"
+	summary := buildImpactSummary(hostFamily, req, noveltyKey, merged, analyses, false)
+	if !workspaceDrifted {
+		ic.putCachedReasoning(noveltyKey, cachedReasoningEntry{
+			modelOutputs:  modelOutputs,
+			extraWarnings: extraWarnings,
+		})
 	}
-	depthLabel := string(req.ReasoningDepth)
-	if depthLabel == "" {
-		depthLabel = string(types.WorkflowDepthStandard)
-	}
-	modelInferred := len(merged.RequirementConflicts) + len(merged.SimplificationOpportunities)
-	summary := &types.ModelReasoningSummary{
-		Mode:                 mode,
-		HostFamily:           hostFamily,
-		ReasoningDepth:       depthLabel,
-		NoveltyKey:           noveltyKey,
-		StaticConfirmedCount: len(merged.TargetPaths),
-		ModelInferredCount:   modelInferred,
-		IndependentAnalyses:  analyses,
-		SynthesisGuidance: fmt.Sprintf(
-			"Combine static 9-dimension blast-radius facts (%d target path(s)) with %d conflict/simplification insight(s) from %d model(s).",
-			len(merged.TargetPaths), modelInferred, succeededCount,
-		),
-	}
-	mergedCopy := types.CloneSystemImpactReport(merged)
-	ic.putCachedReasoning(noveltyKey, cachedReasoningEntry{
-		impact:    &mergedCopy,
-		reasoning: summary,
-		warnings:  allWarnings,
-	})
 	return merged, summary, costLedger.Snapshot(), allWarnings, nil
 }

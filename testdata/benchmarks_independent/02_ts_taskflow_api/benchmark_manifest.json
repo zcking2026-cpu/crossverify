@@ -17,25 +17,112 @@
       "id": "REQ-TS-1",
       "kind": "requirement_omission",
       "file": "src/services/workflow.ts",
-      "keywords": ["todo", "optimistic", "version", "incomplete"]
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["optimistic version", "unfinished requirement", "concurrent transitions"]
     },
     {
       "id": "FUNC-TS-1",
       "kind": "functional_gap",
       "file": "src/services/workflow.ts",
-      "keywords": ["not implemented", "stub", "cancelbatch"]
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unimplemented stub", "stub placeholder", "not implemented"]
     },
     {
       "id": "FUNC-TS-2",
       "kind": "functional_gap",
       "file": "src/services/workflow.ts",
-      "keywords": ["catch", "swallow", "error", "empty"]
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["empty catch", "swallows errors", "swallows thrown exceptions"]
     },
     {
       "id": "ARCH-TS-1",
       "kind": "architecture_insight",
       "file": "src/models/task.ts",
-      "keywords": ["src/services", "src/api", "blast", "module"]
+      "allowed_perspectives": ["architecture", "maintainability", "performance"],
+      "keywords": ["safeguard refactoring", "fan-in=2", "performance bottleneck", "hotspot"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-TS-01",
+      "file": "src/services/workflow.ts",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["empty catch", "swallows errors", "swallows thrown exceptions"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Confirmed defect: empty catch silently swallows webhook delivery failures."
+    },
+    {
+      "id": "ORC-TS-02",
+      "file": "src/services/workflow.ts",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unimplemented stub", "stub placeholder", "not implemented"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: cancelBatch throws unimplemented error at runtime."
+    },
+    {
+      "id": "ORC-TS-03",
+      "file": "src/services/workflow.ts",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["optimistic version", "unfinished requirement", "concurrent transitions"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: optimistic concurrency check TODO in transitionTask."
+    },
+    {
+      "id": "ORC-TS-04",
+      "file": "docs/requirements.md",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["webhook delivery", "optimistic version", "unmatched documented requirement"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Real requirement omissions documented in docs/requirements.md."
+    },
+    {
+      "id": "ORC-TS-05",
+      "file": "src/",
+      "allowed_perspectives": ["reliability", "maintainability", "user_experience"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Core src/api, src/models, and src/services modules lack automated unit test suites."
+    },
+    {
+      "id": "ORC-TS-06",
+      "file": "src/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional contract-test awareness, deferred behind baseline tests and defects."
+    },
+    {
+      "id": "ORC-TS-07",
+      "file": "src/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional micro-benchmark observation; not accepted for immediate remediation."
+    },
+    {
+      "id": "ORC-TS-08",
+      "file": "src/models/task.ts",
+      "allowed_perspectives": ["extensibility"],
+      "keywords": ["concrete-only boundary", "lacks interface abstractions"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Optional interface abstraction observation on model module; deferred."
+    },
+    {
+      "id": "ORC-TS-09",
+      "file": "src/models/task.ts",
+      "allowed_perspectives": ["product_opportunities"],
+      "keywords": ["expose internal capabilities", "public cli/api surface"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Task models are already exposed via src/api/routes.ts; exposing models directly is noise."
     }
   ],
   "regressions": [

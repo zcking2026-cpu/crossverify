@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1089,5 +1091,155 @@ func TestKnowledgeStoreLoadPopulatedWithoutLockCreatesZeroArtifacts(t *testing.T
 	assertNoLockFilesUnder(t, sessionsDir)
 	if ks.ActiveLockCount() != 0 {
 		t.Fatalf("ActiveLockCount = %d, want 0", ks.ActiveLockCount())
+	}
+}
+
+func TestKnowledgeStoreOpenReadHandleAndReplaceRetryWindow(t *testing.T) {
+	sessionsDir := t.TempDir()
+	ks := NewKnowledgeStore(sessionsDir)
+	wsHash := testWorkspaceHash("open-handle-replace")
+	wsPath := "/repo/open-handle-replace"
+
+	rec1, err := ks.CommitGraphCAS(wsHash, wsPath, 0, makeTestKnowledgeGraph(wsHash, wsPath, "gen1.go"))
+	if err != nil || rec1.Generation != 1 {
+		t.Fatalf("CommitGraphCAS(0->1): rec=%+v err=%v", rec1, err)
+	}
+	target, err := ks.Path(wsHash)
+	if err != nil {
+		t.Fatalf("ks.Path: %v", err)
+	}
+
+	// 1. Concurrent share-delete reads (ks.Load -> readFileNoSymlink with FILE_SHARE_DELETE on Windows)
+	//    interleaved with sequential CommitGraphCAS mutations remain 100% consistent.
+	const mutations = 12
+	stopReads := make(chan struct{})
+	readErrCh := make(chan error, 1)
+	var readWG sync.WaitGroup
+	readWG.Add(1)
+	go func() {
+		defer readWG.Done()
+		var maxSeen int64
+		for {
+			select {
+			case <-stopReads:
+				return
+			default:
+				r, lerr := ks.Load(wsHash)
+				if lerr != nil {
+					readErrCh <- fmt.Errorf("concurrent ks.Load: %w", lerr)
+					return
+				}
+				if r.Generation < maxSeen {
+					readErrCh <- fmt.Errorf("generation regressed: %d < %d", r.Generation, maxSeen)
+					return
+				}
+				maxSeen = r.Generation
+			}
+		}
+	}()
+	curGen := rec1.Generation
+	for i := 0; i < mutations; i++ {
+		next, cerr := ks.CommitGraphCAS(wsHash, wsPath, curGen, makeTestKnowledgeGraph(wsHash, wsPath, fmt.Sprintf("gen_%d.go", curGen+1)))
+		if cerr != nil {
+			close(stopReads)
+			readWG.Wait()
+			t.Fatalf("CommitGraphCAS(%d->%d): %v", curGen, curGen+1, cerr)
+		}
+		curGen = next.Generation
+	}
+	close(stopReads)
+	readWG.Wait()
+	select {
+	case rerr := <-readErrCh:
+		t.Fatalf("concurrent share-delete reader failed: %v", rerr)
+	default:
+	}
+
+	// 2. Open read handle released INSIDE moveFileExWithRetry's bounded retry window (~425ms)
+	//    allows CommitGraphCAS to retry and succeed cleanly without corrupting the held read.
+	hShort, err := os.Open(target)
+	if err != nil {
+		t.Fatalf("os.Open(%s): %v", target, err)
+	}
+	prevGen := curGen
+	shortReadErrCh := make(chan error, 1)
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		b, rerr := io.ReadAll(hShort)
+		_ = hShort.Close()
+		if rerr != nil {
+			shortReadErrCh <- rerr
+			return
+		}
+		var rec persistence.KnowledgeGraphRecord
+		if uerr := json.Unmarshal(b, &rec); uerr != nil || rec.Generation != prevGen {
+			shortReadErrCh <- fmt.Errorf("short-handle decoded gen=%d err=%v, want gen=%d", rec.Generation, uerr, prevGen)
+			return
+		}
+		shortReadErrCh <- nil
+	}()
+	nextGraph := makeTestKnowledgeGraph(wsHash, wsPath, "after_short_handle.go")
+	recAfterShort, err := ks.CommitGraphCAS(wsHash, wsPath, curGen, nextGraph)
+	if err != nil {
+		_ = hShort.Close()
+		t.Fatalf("CommitGraphCAS with handle released inside retry window failed: %v", err)
+	}
+	if srErr := <-shortReadErrCh; srErr != nil {
+		t.Fatalf("short-handle concurrent read failed: %v", srErr)
+	}
+	curGen = recAfterShort.Generation
+	loadedShort, err := ks.Load(wsHash)
+	if err != nil || loadedShort.Generation != curGen {
+		t.Fatalf("Load after short-handle commit: rec=%+v err=%v", loadedShort, err)
+	}
+	if _, ok := loadedShort.Graph.Files["after_short_handle.go"]; !ok {
+		t.Fatalf("expected updated graph file after short-handle commit, got %+v", loadedShort.Graph.Files)
+	}
+
+	// 3. On Windows, an open handle lacking FILE_SHARE_DELETE (os.Open) held PAST the retry window
+	//    causes MoveFileExW replacement to fail cleanly and preserves the previous record intact.
+	if runtime.GOOS == "windows" {
+		hLong, err := os.Open(target)
+		if err != nil {
+			t.Fatalf("os.Open(%s) long: %v", target, err)
+		}
+		heldBytes, rerr := io.ReadAll(hLong)
+		if rerr != nil {
+			_ = hLong.Close()
+			t.Fatalf("read held handle: %v", rerr)
+		}
+		var heldRec persistence.KnowledgeGraphRecord
+		if uerr := json.Unmarshal(heldBytes, &heldRec); uerr != nil || heldRec.Generation != curGen {
+			_ = hLong.Close()
+			t.Fatalf("held handle decoded invalid record: rec=%+v err=%v", heldRec, uerr)
+		}
+
+		_, cerr := ks.CommitGraphCAS(wsHash, wsPath, curGen, makeTestKnowledgeGraph(wsHash, wsPath, "blocked_by_long_handle.go"))
+		_ = hLong.Close()
+		if cerr == nil {
+			t.Fatal("expected CommitGraphCAS to fail cleanly when open handle is held past Windows retry window")
+		}
+
+		preserved, lerr := ks.Load(wsHash)
+		if lerr != nil || preserved.Generation != curGen {
+			t.Fatalf("expected previous record (gen=%d) preserved intact after failed replace, got rec=%+v err=%v", curGen, preserved, lerr)
+		}
+		if _, leaked := preserved.Graph.Files["blocked_by_long_handle.go"]; leaked {
+			t.Fatalf("failed replacement leaked uncommitted graph state: %+v", preserved.Graph.Files)
+		}
+		if _, stillThere := preserved.Graph.Files["after_short_handle.go"]; !stillThere {
+			t.Fatalf("previous committed file missing after failed replace: %+v", preserved.Graph.Files)
+		}
+
+		// Ensure no orphaned .tmp.* files remain in knowledge directory.
+		entries, derr := os.ReadDir(filepath.Dir(target))
+		if derr != nil {
+			t.Fatalf("ReadDir(knowledge): %v", derr)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp.") {
+				t.Fatalf("orphaned temp file remained after failed replacement: %s", e.Name())
+			}
+		}
 	}
 }

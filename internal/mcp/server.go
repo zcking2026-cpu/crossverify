@@ -850,7 +850,7 @@ func toolDefinitions() []map[string]any {
 					"action":                   map[string]any{"type": "string", "enum": []string{"create", "list", "get", "update", "verify", "plan", "execute", "pause", "resume", "cancel", "rollback"}, "description": "Improvement task lifecycle or execution action to execute."},
 					"audit_id":                 map[string]any{"type": "string", "description": "Target audit identifier."},
 					"task_id":                  map[string]any{"type": "string", "description": "Improvement task identifier (required for get, update, verify, plan, execute, pause, resume, cancel, rollback)."},
-					"expected_revision":        map[string]any{"type": "integer", "minimum": 1, "description": "Required positive (>= 1) expected task revision for optimistic CAS concurrency checks on update, verify, plan, and execute."},
+					"expected_revision":        map[string]any{"type": "integer", "minimum": 1, "description": "Required positive (>= 1) expected task revision for optimistic CAS concurrency checks on update, verify, plan, execute, pause, and cancel (optional CAS guard on resume and rollback)."},
 					"title":                    map[string]any{"type": "string", "description": "Short improvement task title (required for action='create')."},
 					"description":              map[string]any{"type": "string", "description": "Detailed task scope and acceptance notes."},
 					"decision_id":              map[string]any{"type": "string", "description": "Optional originating decision_id for traceability."},

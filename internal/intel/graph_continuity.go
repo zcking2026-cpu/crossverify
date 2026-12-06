@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"strings"
 	"time"
 
+	"crossverify/internal/pathutil"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
@@ -35,9 +37,97 @@ var extensionlessImportSuffixes = []string{
 	".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py",
 }
 
+// resolvePythonDottedModuleTargetID resolves a `dep:python:<top>` EdgeImports edge using its
+// full dotted `import_path` (and optional `base_import_path` from `from <base> import <name>`)
+// to the most specific allowed live `module:<dir>` node in safeNodes/filesMap.
+// When sb is non-nil, any sensitive dotted target is rejected immediately without falling back
+// to an allowed ancestor/sibling module.
+func resolvePythonDottedModuleTargetID(
+	sb *sandbox.Sandbox,
+	e types.KnowledgeEdge,
+	safeNodes map[string]types.KnowledgeNode,
+	filesMap map[string]types.KnowledgeFileState,
+) (string, bool) {
+	if e.Kind != types.EdgeImports || !strings.HasPrefix(e.ToID, "dep:python:") || len(filesMap) == 0 || len(safeNodes) == 0 {
+		return "", false
+	}
+	if sb != nil && edgeReferencesSensitiveWorkspacePath(sb, e) {
+		return "", false
+	}
+
+	impSpec := strings.TrimSpace(e.Metadata["import_path"])
+	baseSpec := strings.TrimSpace(e.Metadata["base_import_path"])
+	if impSpec == "" {
+		impSpec = strings.TrimSpace(strings.TrimPrefix(e.ToID, "dep:python:"))
+	}
+	if impSpec == "" || strings.HasPrefix(impSpec, ".") {
+		return "", false
+	}
+
+	resolveExact := func(spec string) (string, bool) {
+		cands := pythonDottedSpecCandidates(spec)
+		if len(cands) == 0 {
+			return "", false
+		}
+		exact := cands[0]
+		// 1. Exact package directory match (`module:pkg/sub/client` or `module:pkg`)
+		if _, ok := safeNodes["module:"+exact]; ok {
+			return "module:" + exact, true
+		}
+		// 2. Exact module file match (`pkg/sub/client.py`/`.pyi` -> parent `module:pkg/sub`)
+		for _, ext := range []string{".py", ".pyi"} {
+			if _, ok := filesMap[exact+ext]; ok {
+				parentDir := path.Dir(exact)
+				if parentDir == "" || parentDir == "/" {
+					parentDir = "."
+				}
+				if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
+					return "module:" + parentDir, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	if modID, ok := resolveExact(impSpec); ok {
+		return modID, true
+	}
+
+	// For `from <baseSpec> import <symbol>`, if `<baseSpec>.<symbol>` is not itself a submodule
+	// or subpackage, resolve `<baseSpec>` only when backed by an actual live Python file
+	// (`<base>.py`/`.pyi`) or package init (`<base>/__init__.py`/`.pyi`). Never fall back to
+	// an arbitrary ancestor module when a deeper submodule target is missing or denied.
+	if baseSpec != "" && baseSpec != impSpec {
+		baseCands := pythonDottedSpecCandidates(baseSpec)
+		if len(baseCands) > 0 {
+			basePath := baseCands[0]
+			for _, ext := range []string{".py", ".pyi"} {
+				if _, ok := filesMap[basePath+ext]; ok {
+					parentDir := path.Dir(basePath)
+					if parentDir == "" || parentDir == "/" {
+						parentDir = "."
+					}
+					if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
+						return "module:" + parentDir, true
+					}
+				}
+			}
+			for _, initFile := range []string{"/__init__.py", "/__init__.pyi"} {
+				if _, ok := filesMap[basePath+initFile]; ok {
+					if _, hasPkg := safeNodes["module:"+basePath]; hasPkg {
+						return "module:" + basePath, true
+					}
+				}
+			}
+		}
+	}
+
+	return "", false
+}
+
 // resolveExtensionlessModuleTargetID maps an EdgeImports edge whose raw ToID is either:
 //   - a non-existent `module:<dir>/<stem>` matching a live file `<dir>/<stem>.<ext>` inside `module:<dir>` (extensionless JS/TS relative imports), OR
-//   - a `dep:python:<pkg.mod>` matching a live Python module/file `<pkg>/<mod>.py` or `<pkg>/...` inside the workspace.
+//   - a `dep:python:<top>` whose dotted `import_path` matches a live Python module/file inside the workspace.
 // Returns the resolved live `module:<dir>` node ID without mutating stored graph.Edges.
 func resolveExtensionlessModuleTargetID(
 	e types.KnowledgeEdge,
@@ -71,25 +161,7 @@ func resolveExtensionlessModuleTargetID(
 		return "", false
 	}
 	if strings.HasPrefix(e.ToID, "dep:python:") {
-		spec := strings.TrimPrefix(e.ToID, "dep:python:")
-		cand := strings.ReplaceAll(strings.TrimSpace(spec), ".", "/")
-		if cand == "" {
-			return "", false
-		}
-		// Exact package match (`import pipeline`)
-		if _, ok := safeNodes["module:"+cand]; ok {
-			return "module:" + cand, true
-		}
-		// Submodule file match (`from pipeline.formatter import ...` -> `pipeline/formatter.py` in `module:pipeline`)
-		if _, ok := filesMap[cand+".py"]; ok {
-			parentDir := path.Dir(cand)
-			if parentDir == "" || parentDir == "/" {
-				parentDir = "."
-			}
-			if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
-				return "module:" + parentDir, true
-			}
-		}
+		return resolvePythonDottedModuleTargetID(nil, e, safeNodes, filesMap)
 	}
 	return "", false
 }
@@ -636,6 +708,288 @@ func UpsertCodeChangeInGraph(
 			Metadata: map[string]string{
 				"change_id":   changeID,
 				"source_kind": strings.TrimSpace(sourceKind),
+			},
+		})
+	}
+	upsertHistoricalNodeEdges(graph, nodeID, map[types.GraphEdgeKind]bool{types.EdgeAffects: true}, newEdges)
+	if !now.IsZero() {
+		graph.SyncedAt = now.UTC().Round(0)
+	}
+	return true
+}
+
+func filterSafeCommittedPaths(sb *sandbox.Sandbox, rawPaths []string, dirtySet map[string]bool) (safePaths []string, hasDirtyCommitted bool) {
+	if sb == nil || len(rawPaths) == 0 {
+		return nil, false
+	}
+	root := sb.Root()
+	seen := make(map[string]struct{}, len(rawPaths))
+	safe := make([]string, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		cand := ParseCitationPath(raw)
+		if cand == "" {
+			continue
+		}
+		absPath, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(cand, root, true)
+		if err != nil {
+			continue
+		}
+		relNorm := normalizeSlashPath(relSlash)
+		if relNorm == "" || relNorm == "." {
+			continue
+		}
+		if sb.IsSensitivePath(relNorm) || isSensitiveModule(sb, relNorm) {
+			continue
+		}
+		if dirtySet[relNorm] {
+			hasDirtyCommitted = true
+		}
+		if missingOnDisk {
+			continue
+		}
+		info, lerr := os.Lstat(absPath)
+		if lerr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if _, dup := seen[relNorm]; dup {
+			continue
+		}
+		seen[relNorm] = struct{}{}
+		safe = append(safe, relNorm)
+	}
+	if len(safe) == 0 {
+		return nil, hasDirtyCommitted
+	}
+	sort.Strings(safe)
+	return safe, hasDirtyCommitted
+}
+
+// UpsertGitCommitInGraph indexes or preserves an immutable Git commit node in graph
+// under the stable full-SHA ID "commit:git:<fullSHA>" (migrating any legacy short-SHA
+// "commit:git:<shortSHA>" node and its edges if present). Existing commit nodes preserve
+// their original source_files_digest and Stale/superseded markers across re-syncs instead
+// of overwriting them with mutated working-tree digests. When any safe committed path is
+// present in dirtyPaths, the commit node is marked Stale=true / superseded_by_live_code=true
+// without recording dirty working-tree digests as the committed baseline.
+func UpsertGitCommitInGraph(
+	graph *types.ProjectKnowledgeGraph,
+	sb *sandbox.Sandbox,
+	fullSHA, shortSHA, label string,
+	committedPaths, dirtyPaths []string,
+	now time.Time,
+) bool {
+	if graph == nil || sb == nil {
+		return false
+	}
+	fullSHA = strings.TrimSpace(fullSHA)
+	shortSHA = strings.TrimSpace(shortSHA)
+	idSuffix := fullSHA
+	if idSuffix == "" {
+		idSuffix = shortSHA
+	}
+	if idSuffix == "" {
+		return false
+	}
+	changeID := "git:" + idSuffix
+	nodeID := "commit:" + changeID
+
+	dirtySet := make(map[string]bool, len(dirtyPaths))
+	for _, dp := range dirtyPaths {
+		norm := normalizeSlashPath(dp)
+		if norm == "" || norm == "." {
+			continue
+		}
+		if sb.IsSensitivePath(norm) || isSensitiveModule(sb, norm) {
+			continue
+		}
+		dirtySet[norm] = true
+	}
+
+	// Check for an already-indexed immutable commit node (canonical full-SHA ID or legacy short-SHA ID).
+	var (
+		existing     types.KnowledgeNode
+		found        bool
+		migratedFrom string
+	)
+	if graph.Nodes != nil {
+		if n, ok := graph.Nodes[nodeID]; ok && n.Kind == types.NodeCommit {
+			existing = n
+			found = true
+		} else if shortSHA != "" && shortSHA != idSuffix {
+			legacyID := "commit:git:" + shortSHA
+			if legacy, ok := graph.Nodes[legacyID]; ok && legacy.Kind == types.NodeCommit {
+				legacySHA := strings.TrimSpace(legacy.Metadata["commit_or_patch_sha"])
+				if (fullSHA != "" && legacySHA == fullSHA) ||
+					legacySHA == shortSHA ||
+					(legacySHA == "" && legacy.Metadata["change_id"] == "git:"+shortSHA) {
+					existing = legacy
+					found = true
+					migratedFrom = legacyID
+				}
+			}
+		}
+	}
+
+	if found {
+		cp := types.CloneKnowledgeNode(existing)
+		if !isSafeGraphNode(sb, cp) {
+			return false
+		}
+		if cp.Metadata == nil {
+			cp.Metadata = map[string]string{}
+		}
+		cp.ID = nodeID
+		cp.Metadata["change_id"] = changeID
+		if cp.Metadata["source_kind"] == "" {
+			cp.Metadata["source_kind"] = "git_commit"
+		}
+		if cp.Metadata["epistemic_role"] == "" {
+			cp.Metadata["epistemic_role"] = "historical_advisory"
+		}
+		if fullSHA != "" {
+			cp.Metadata["commit_or_patch_sha"] = fullSHA
+		} else if cp.Metadata["commit_or_patch_sha"] == "" && shortSHA != "" {
+			cp.Metadata["commit_or_patch_sha"] = shortSHA
+		}
+
+		// Preserve existing source_files_digest, Stale, superseded_by_live_code, and stale_reason;
+		// additionally mark stale/superseded if any safe committed path is currently dirty or drifted.
+		dirtyOverlap := false
+		for _, sp := range cp.SourcePaths {
+			if dirtySet[normalizeSlashPath(sp)] {
+				dirtyOverlap = true
+				break
+			}
+		}
+		if !dirtyOverlap {
+			_, dirtyOverlap = filterSafeCommittedPaths(sb, committedPaths, dirtySet)
+		}
+		if dirtyOverlap {
+			cp.Stale = true
+			cp.Metadata["superseded_by_live_code"] = "true"
+			if cp.Metadata["stale_reason"] == "" {
+				cp.Metadata["stale_reason"] = "working tree has uncommitted modifications to committed file(s)"
+			}
+		}
+		if recDigest := cp.Metadata["source_files_digest"]; recDigest != "" {
+			if liveDigest := computeSourceFilesDigest(graph, cp.SourcePaths); liveDigest != "" && liveDigest != recDigest {
+				cp.Stale = true
+				cp.Metadata["superseded_by_live_code"] = "true"
+			}
+		}
+
+		if migratedFrom != "" {
+			delete(graph.Nodes, migratedFrom)
+		}
+		graph.Nodes[nodeID] = cp
+
+		if migratedFrom != "" && len(graph.Edges) > 0 {
+			edgeByID := make(map[string]types.KnowledgeEdge, len(graph.Edges))
+			for _, e := range graph.Edges {
+				ec := types.CloneKnowledgeEdge(e)
+				changed := false
+				if ec.FromID == migratedFrom {
+					ec.FromID = nodeID
+					changed = true
+				}
+				if ec.ToID == migratedFrom {
+					ec.ToID = nodeID
+					changed = true
+				}
+				if changed {
+					idKind := ec.Kind
+					if ec.Tombstoned && ec.Metadata != nil && ec.Metadata["original_kind"] != "" {
+						idKind = types.GraphEdgeKind(ec.Metadata["original_kind"])
+					}
+					ec.ID = makeEdgeID(idKind, ec.FromID, ec.ToID)
+					if ec.Metadata != nil && ec.Metadata["change_id"] == "git:"+shortSHA {
+						ec.Metadata["change_id"] = changeID
+					}
+				}
+				edgeByID[ec.ID] = ec
+			}
+			migratedEdges := make([]types.KnowledgeEdge, 0, len(edgeByID))
+			for _, e := range edgeByID {
+				migratedEdges = append(migratedEdges, e)
+			}
+			sort.Slice(migratedEdges, func(i, j int) bool {
+				if migratedEdges[i].ID != migratedEdges[j].ID {
+					return migratedEdges[i].ID < migratedEdges[j].ID
+				}
+				return string(migratedEdges[i].Kind) < string(migratedEdges[j].Kind)
+			})
+			graph.Edges = migratedEdges
+		}
+		if !now.IsZero() && (migratedFrom != "" || dirtyOverlap) {
+			graph.SyncedAt = now.UTC().Round(0)
+		}
+		return true
+	}
+
+	safePaths, hasDirtyCommitted := filterSafeCommittedPaths(sb, committedPaths, dirtySet)
+	if len(safePaths) == 0 {
+		return false
+	}
+
+	safeLabel, _ := sandbox.RedactSecrets(strings.TrimSpace(label))
+	if safeLabel == "" {
+		safeLabel = fmt.Sprintf("Git HEAD %s", idSuffix)
+	}
+	meta := map[string]string{
+		"change_id":      changeID,
+		"source_kind":    "git_commit",
+		"epistemic_role": "historical_advisory",
+	}
+	if fullSHA != "" {
+		meta["commit_or_patch_sha"] = fullSHA
+	} else if shortSHA != "" {
+		meta["commit_or_patch_sha"] = shortSHA
+	}
+	if !now.IsZero() {
+		meta["recorded_at"] = now.UTC().Format(time.RFC3339)
+	}
+
+	stale := false
+	if hasDirtyCommitted {
+		stale = true
+		meta["superseded_by_live_code"] = "true"
+		meta["stale_reason"] = "working tree has uncommitted modifications to committed file(s)"
+		// Never record dirty working-tree digests as the committed baseline.
+	} else {
+		recordLiveFileSnapshotsInMeta(graph, meta, safePaths)
+	}
+
+	node := types.KnowledgeNode{
+		ID:          nodeID,
+		Kind:        types.NodeCommit,
+		Name:        sanitizeText(safeLabel, 120),
+		Path:        safePaths[0],
+		Module:      moduleDirForPath(safePaths[0]),
+		SourcePaths: append([]string(nil), safePaths...),
+		Stale:       stale,
+		Metadata:    meta,
+	}
+	if !isSafeGraphNode(sb, node) {
+		return false
+	}
+	if graph.Nodes == nil {
+		graph.Nodes = make(map[string]types.KnowledgeNode)
+	}
+	graph.Nodes[nodeID] = node
+
+	var newEdges []types.KnowledgeEdge
+	for _, p := range safePaths {
+		toID := "file:" + p
+		newEdges = append(newEdges, types.KnowledgeEdge{
+			ID:          makeEdgeID(types.EdgeAffects, nodeID, toID),
+			Kind:        types.EdgeAffects,
+			FromID:      nodeID,
+			ToID:        toID,
+			SourcePaths: []string{p},
+			Confidence:  1.0,
+			Metadata: map[string]string{
+				"change_id":   changeID,
+				"source_kind": "git_commit",
 			},
 		})
 	}

@@ -27,9 +27,10 @@ const (
 	ExtractorMarkdown       = "markdown"
 	ExtractorMetadataOnly   = "metadata_only"
 
-	maxExtractedSummaryBytes   = 512
-	maxExtractedSignatureBytes = 512
-	maxMarkdownRequirements    = 200
+	maxExtractedSummaryBytes    = 512
+	maxExtractedSignatureBytes  = 512
+	maxMarkdownRequirements     = 200
+	pythonSpecProvenanceVersion = "v2"
 )
 
 // ExtractedFile captures the structural graph artifacts produced from a single
@@ -177,6 +178,33 @@ func makeRelativeImportEdge(fromID, toID, relPath string, confidence float64, im
 	}
 	edgeID := makeEdgeID(types.EdgeImports, safeFrom, safeTo)
 	if safeSpec != "" {
+		edgeID += ":" + safeSpec
+	}
+	return types.KnowledgeEdge{
+		ID:          edgeID,
+		Kind:        types.EdgeImports,
+		FromID:      safeFrom,
+		ToID:        safeTo,
+		SourcePaths: normalizeSourcePaths(relPath),
+		Confidence:  confidence,
+		Metadata:    sanitizeMetadata(meta),
+	}
+}
+
+func makePythonImportEdge(fromID, depID, relPath string, confidence float64, importPath, baseImportPath string) types.KnowledgeEdge {
+	safeFrom := redactText(fromID)
+	safeTo := redactText(depID)
+	safeSpec := sanitizeText(importPath, 256)
+	meta := map[string]string{
+		"import_path":            safeSpec,
+		"python_spec_provenance": pythonSpecProvenanceVersion,
+	}
+	if base := sanitizeText(baseImportPath, 256); base != "" && base != safeSpec {
+		meta["base_import_path"] = base
+	}
+	top := strings.TrimPrefix(safeTo, "dep:python:")
+	edgeID := makeEdgeID(types.EdgeImports, safeFrom, safeTo)
+	if safeSpec != "" && safeSpec != top {
 		edgeID += ":" + safeSpec
 	}
 	return types.KnowledgeEdge{
@@ -1480,7 +1508,11 @@ func extractPython(relPath string, data []byte) ExtractedFile {
 			Module:      modDir,
 			Path:        relPath,
 			SourcePaths: normalizeSourcePaths(relPath),
-			Metadata:    sanitizeMetadata(map[string]string{"language": "python", "is_test": strconv.FormatBool(isTest)}),
+			Metadata: sanitizeMetadata(map[string]string{
+				"language":               "python",
+				"is_test":                strconv.FormatBool(isTest),
+				"python_spec_provenance": pythonSpecProvenanceVersion,
+			}),
 		},
 	}
 	edges := []types.KnowledgeEdge{makeEdge(types.EdgeDefines, modID, fileID, relPath, 0.8, nil)}
@@ -1522,7 +1554,14 @@ func extractPython(relPath string, data []byte) ExtractedFile {
 							Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "python"}),
 						})
 					}
-					edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 0.7, map[string]string{"import_path": spec}))
+					if len(names) > 0 {
+						for _, impName := range names {
+							targetSpec := sanitizeText(spec+"."+impName, 256)
+							edges = append(edges, makePythonImportEdge(modID, depID, relPath, 0.7, targetSpec, spec))
+						}
+					} else {
+						edges = append(edges, makePythonImportEdge(modID, depID, relPath, 0.7, spec, ""))
+					}
 				}
 			}
 			continue
@@ -1549,7 +1588,7 @@ func extractPython(relPath string, data []byte) ExtractedFile {
 						Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "python"}),
 					})
 				}
-				edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 0.7, map[string]string{"import_path": impSpec}))
+				edges = append(edges, makePythonImportEdge(modID, depID, relPath, 0.7, impSpec, ""))
 			}
 			continue
 		}

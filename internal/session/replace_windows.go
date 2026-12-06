@@ -26,6 +26,22 @@ const (
 	errAlreadyExists    syscall.Errno = 183
 )
 
+// moveFileExWithRetry wraps Win32 MoveFileExW with bounded backoff retries across
+// ERROR_SHARING_VIOLATION (32) and ERROR_ACCESS_DENIED (5).
+//
+// Windows open-handle behavior:
+//   - Internal readers (readFileNoSymlink in filelock_windows.go) open files with
+//     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE so concurrent replacement/unlink
+//     does not immediately fail on share-mode exclusion; once unlinked/superseded, existing
+//     reader handles drain cleanly.
+//   - Even so, MoveFileExW(MOVEFILE_REPLACE_EXISTING) does NOT replace an indefinitely
+//     conflicting open destination without closing/retrying: a handle opened without
+//     FILE_SHARE_DELETE (e.g., os.Open or external AV/indexer scans) causes
+//     ERROR_SHARING_VIOLATION, and a handle-draining delete-pending target causes
+//     ERROR_ACCESS_DENIED.
+//   - Retrying across up to 20 attempts (~425ms max sleep budget) lets transient handles close
+//     cleanly; if held past the retry window, MoveFileExW returns the error and atomicReplaceFile
+//     fails cleanly while leaving the previous destination file intact.
 func moveFileExWithRetry(src, dst string, flags uintptr) error {
 	srcPtr, err := syscall.UTF16PtrFromString(src)
 	if err != nil {

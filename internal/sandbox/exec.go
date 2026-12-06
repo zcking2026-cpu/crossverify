@@ -143,7 +143,15 @@ func validateRealDirectory(rawDir, label string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s %q is not an accessible directory: %w", label, rawDir, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || info.Mode().Type() != fs.ModeDir {
+	if info.Mode()&os.ModeSymlink != 0 {
+		if !isDarwinSystemRootAlias(runtime.GOOS, abs) {
+			return "", fmt.Errorf("access denied: %s %q must be a real directory, not a symlink", label, rawDir)
+		}
+		targetInfo, serr := os.Stat(abs)
+		if serr != nil || targetInfo.Mode().Type() != fs.ModeDir {
+			return "", fmt.Errorf("access denied: %s %q must be a real directory, not a symlink", label, rawDir)
+		}
+	} else if info.Mode().Type() != fs.ModeDir {
 		return "", fmt.Errorf("access denied: %s %q must be a real directory, not a symlink", label, rawDir)
 	}
 
@@ -166,8 +174,12 @@ func validateRealDirectory(rawDir, label string) (string, error) {
 	return evalClean, nil
 }
 
+func isDarwinSystemRootAlias(goos, path string) bool {
+	return goos == "darwin" && (path == "/var" || path == "/tmp" || path == "/etc")
+}
+
 func isDarwinSystemRootSymlink(path string) bool {
-	return runtime.GOOS == "darwin" && (path == "/var" || path == "/tmp" || path == "/etc")
+	return isDarwinSystemRootAlias(runtime.GOOS, path)
 }
 
 func verifyAbsoluteDirSegmentsNoSymlink(abs, label, rawDir string) error {

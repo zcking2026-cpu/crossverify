@@ -3,9 +3,6 @@ package hook
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -30,138 +27,26 @@ type EffectiveHookPolicy struct {
 // and the optional absolute operator config.yaml path, failing closed on conflicting
 // or invalid settings.
 func ResolveEffectiveHookPolicy(policyConfigPath string) (EffectiveHookPolicy, DenialCode, string) {
-	rawHookMode := strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MODE"))
-	strictEnv := strings.TrimSpace(os.Getenv("CROSSVERIFY_STRICT_COMMIT_GATE")) == "1"
-
-	// 1. Check conflicting env settings FIRST.
-	if rawHookMode != "" && !strings.EqualFold(rawHookMode, config.GitPolicyModeStrict) && strictEnv {
-		return EffectiveHookPolicy{}, DenialConfigConflict,
-			"CrossVerify policy [CONFIG_CONFLICT]: conflicting CROSSVERIFY_HOOK_MODE and CROSSVERIFY_STRICT_COMMIT_GATE=1; failing closed."
-	}
-
-	// 2. Validate CROSSVERIFY_HOOK_MODE if set.
-	envMode, err := config.ValidateGitPolicyMode(rawHookMode)
+	eff, err := config.ResolveEffectiveGitPolicy(policyConfigPath)
 	if err != nil {
+		if errors.Is(err, config.ErrGitPolicyConflict) {
+			msg := strings.TrimPrefix(err.Error(), config.ErrGitPolicyConflict.Error()+": ")
+			return EffectiveHookPolicy{}, DenialConfigConflict,
+				fmt.Sprintf("CrossVerify policy [%s]: %s", DenialConfigConflict, msg)
+		}
+		msg := strings.TrimPrefix(err.Error(), config.ErrGitPolicyInvalid.Error()+": ")
 		return EffectiveHookPolicy{}, DenialConfigInvalid,
-			fmt.Sprintf("CrossVerify policy [%s]: invalid CROSSVERIFY_HOOK_MODE: %v; failing closed.", DenialConfigInvalid, err)
+			fmt.Sprintf("CrossVerify policy [%s]: %s", DenialConfigInvalid, msg)
 	}
-	if envMode == "" && strictEnv {
-		envMode = config.GitPolicyModeStrict
-	}
-
-	// 3. Validate and load operator config if path is provided.
-	var cfg *config.Config
-	configSource := ""
-	trimmedPath := strings.TrimSpace(policyConfigPath)
-	if trimmedPath != "" {
-		if !filepath.IsAbs(trimmedPath) {
-			return EffectiveHookPolicy{}, DenialConfigInvalid,
-				fmt.Sprintf("CrossVerify policy [%s]: operator policy config path %q must be absolute; failing closed.", DenialConfigInvalid, trimmedPath)
-		}
-		rawCfg, loadErr := config.LoadRaw(trimmedPath)
-		if loadErr != nil {
-			if !errors.Is(loadErr, os.ErrNotExist) {
-				return EffectiveHookPolicy{}, DenialConfigInvalid,
-					fmt.Sprintf("CrossVerify policy [%s]: failed loading operator config %q: %v; failing closed.", DenialConfigInvalid, trimmedPath, loadErr)
-			}
-		} else {
-			resolvedCfg, _, resErr := rawCfg.Resolve()
-			if resErr != nil {
-				return EffectiveHookPolicy{}, DenialConfigInvalid,
-					fmt.Sprintf("CrossVerify policy [%s]: invalid operator config %q: %v; failing closed.", DenialConfigInvalid, trimmedPath, resErr)
-			}
-			cfg = resolvedCfg
-			configSource = filepath.Clean(trimmedPath)
-		}
-	}
-
-	// 4. Mode precedence: non-conflicting env > operator config.yaml > protected default.
-	// Protected mode allows ordinary feature-branch commits and pushes without friction while
-	// keeping protected branches (main/master) and protected ref patterns guarded.
-	mode := config.GitPolicyModeProtected
-	if cfg != nil && cfg.GitPolicy.Mode != "" {
-		mode = cfg.GitPolicy.Mode
-	}
-	if envMode != "" {
-		mode = envMode
-		if configSource == "" {
-			configSource = "env"
-		}
-	}
-	if configSource == "" {
-		configSource = "default"
-	}
-
-	// 5. ProtectedBranches: CROSSVERIFY_PROTECTED_BRANCHES env > config > defaults.
-	var protectedBranches []string
-	if rawEnvBranches := strings.TrimSpace(os.Getenv("CROSSVERIFY_PROTECTED_BRANCHES")); rawEnvBranches != "" {
-		parts := strings.Split(rawEnvBranches, ",")
-		parsed := make([]string, 0, len(parts))
-		for _, p := range parts {
-			parsed = append(parsed, strings.TrimSpace(p))
-		}
-		if verr := config.ValidateGitPolicy(&config.GitPolicyConfig{ProtectedBranches: parsed}); verr != nil {
-			return EffectiveHookPolicy{}, DenialConfigInvalid,
-				fmt.Sprintf("CrossVerify policy [%s]: invalid CROSSVERIFY_PROTECTED_BRANCHES: %v; failing closed.", DenialConfigInvalid, verr)
-		}
-		protectedBranches = parsed
-	} else if cfg != nil && len(cfg.GitPolicy.ProtectedBranches) > 0 {
-		protectedBranches = append([]string(nil), cfg.GitPolicy.ProtectedBranches...)
-	} else {
-		protectedBranches = config.DefaultProtectedBranches()
-	}
-
-	// 6. ProtectedRefPatterns from operator config.
-	var protectedRefPatterns []string
-	if cfg != nil && len(cfg.GitPolicy.ProtectedRefPatterns) > 0 {
-		protectedRefPatterns = append([]string(nil), cfg.GitPolicy.ProtectedRefPatterns...)
-	}
-
-	// 7. TTLs: CROSSVERIFY_HOOK_MAX_AGE_MINUTES overrides both; otherwise mode defaults + config.
-	var passTTL, humanTTL time.Duration
-	if s := strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES")); s != "" {
-		if n, convErr := strconv.Atoi(s); convErr == nil && n > 0 {
-			d := time.Duration(n) * time.Minute
-			passTTL = d
-			humanTTL = d
-		}
-	}
-	if passTTL == 0 {
-		passMins := config.DefaultLegacyPassTTLMinutes
-		if mode == config.GitPolicyModeProtected {
-			passMins = config.DefaultProtectedPassTTLMinutes
-		}
-		if cfg != nil && cfg.GitPolicy.PassTTLMinutes > 0 {
-			passMins = cfg.GitPolicy.PassTTLMinutes
-		}
-		humanMins := config.DefaultHumanApprovalTTLMinutes
-		if cfg != nil && cfg.GitPolicy.HumanApprovalTTLMinutes > 0 {
-			humanMins = cfg.GitPolicy.HumanApprovalTTLMinutes
-		}
-		passTTL = time.Duration(passMins) * time.Minute
-		humanTTL = time.Duration(humanMins) * time.Minute
-	}
-
-	// 8. Non-protected force-push and delete toggles.
-	gateForcePush := false
-	gateDeletes := false
-	if mode == config.GitPolicyModeStrict {
-		gateForcePush = true
-		gateDeletes = true
-	} else if cfg != nil {
-		gateForcePush = cfg.GitPolicy.GateNonProtectedForcePush
-		gateDeletes = cfg.GitPolicy.GateNonProtectedDeletes
-	}
-
 	return EffectiveHookPolicy{
-		Mode:                      mode,
-		ProtectedBranches:         protectedBranches,
-		ProtectedRefPatterns:      protectedRefPatterns,
-		PassTTL:                   passTTL,
-		HumanApprovalTTL:          humanTTL,
-		GateNonProtectedForcePush: gateForcePush,
-		GateNonProtectedDeletes:   gateDeletes,
-		ConfigSource:              configSource,
+		Mode:                      eff.Mode,
+		ProtectedBranches:         eff.ProtectedBranches,
+		ProtectedRefPatterns:      eff.ProtectedRefPatterns,
+		PassTTL:                   eff.PassTTL,
+		HumanApprovalTTL:          eff.HumanTTL,
+		GateNonProtectedForcePush: eff.GateNonProtectedForcePush,
+		GateNonProtectedDeletes:   eff.GateNonProtectedDeletes,
+		ConfigSource:              eff.ConfigSource,
 	}, DenialNone, ""
 }
 

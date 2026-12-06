@@ -943,7 +943,7 @@ func applyGitCodeChangeSnapshotToGraph(
 		if snap.branch != "" {
 			label = fmt.Sprintf("Git HEAD %s (%s)", snap.headSHA, snap.branch)
 		}
-		intel.UpsertCodeChangeInGraph(graph, sb, "git:"+snap.headSHA, "git_commit", label, snap.committedPaths, snap.headFullSHA, now)
+		intel.UpsertGitCommitInGraph(graph, sb, snap.headFullSHA, snap.headSHA, label, snap.committedPaths, snap.dirtyPaths, now)
 	}
 	if len(snap.dirtyPaths) > 0 {
 		label := fmt.Sprintf("Working tree changes (%s)", snap.headSHA)

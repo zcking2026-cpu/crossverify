@@ -1624,3 +1624,56 @@ func TestValidateRealDirectoryReturnsCanonicalPath(t *testing.T) {
 		t.Fatalf("validateRealDirectory(%q) = %q, want canonical %q", dir, got, want)
 	}
 }
+
+func TestValidateRealDirectoryDarwinAliasesAndSymlinkRejection(t *testing.T) {
+	// Only the three exact Darwin system root aliases (/tmp, /var, /etc) are allowed.
+	for _, tc := range []struct {
+		goos string
+		path string
+		want bool
+	}{
+		{"darwin", "/tmp", true},
+		{"darwin", "/var", true},
+		{"darwin", "/etc", true},
+		{"darwin", "/tmp/sub", false},
+		{"darwin", "/var/folders", false},
+		{"darwin", "/private/tmp", false},
+		{"darwin", "/usr", false},
+		{"linux", "/tmp", false},
+		{"windows", "/tmp", false},
+	} {
+		if got := isDarwinSystemRootAlias(tc.goos, tc.path); got != tc.want {
+			t.Fatalf("isDarwinSystemRootAlias(%q, %q) = %v, want %v", tc.goos, tc.path, got, tc.want)
+		}
+	}
+
+	if runtime.GOOS == "darwin" {
+		for _, alias := range []string{"/tmp", "/var", "/etc"} {
+			want, err := filepath.EvalSymlinks(alias)
+			if err != nil {
+				t.Fatalf("EvalSymlinks(%q): %v", alias, err)
+			}
+			got, err := validateRealDirectory(alias, "darwin_alias")
+			if err != nil {
+				t.Fatalf("validateRealDirectory(%q) failed on darwin: %v", alias, err)
+			}
+			if got != filepath.Clean(want) {
+				t.Fatalf("validateRealDirectory(%q) = %q, want %q", alias, got, filepath.Clean(want))
+			}
+		}
+	}
+
+	// Non-alias symlinked directories MUST always be rejected.
+	parent := t.TempDir()
+	realDir := filepath.Join(parent, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir realDir: %v", err)
+	}
+	symDir := filepath.Join(parent, "sym")
+	if !createSymlinkOrSkip(t, realDir, symDir) {
+		t.Skip("symlink creation unavailable")
+	}
+	if _, err := validateRealDirectory(symDir, "sym_dir"); err == nil {
+		t.Fatalf("expected validateRealDirectory(%q) to reject symlinked directory", symDir)
+	}
+}

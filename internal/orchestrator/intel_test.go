@@ -5151,3 +5151,339 @@ func TestWorkflowStartAuditPersistsResolvedUseKnowledgeGraph(t *testing.T) {
 		t.Fatalf("explicit StartAudit (UseKnowledgeGraph=true) did not inject graph context")
 	}
 }
+
+func TestWorkflowReportsSkippedStaticDiscoveryWhenUseKnowledgeGraphFalse(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f008skip\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc App() string { return \"ok\" }\n"), 0o600); err != nil {
+		t.Fatalf("write pkg/app.go: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"PASS","summary":"clean","derived_invariants":[{"id":"INV-1","description":"ok","source_ref":"inline:1"}],"stage1_plan_checks":[{"requirement":"r1","status":"IMPLEMENTED","evidence":"inline:1"}],"stage2_code_and_tests":{"test_integrity_status":"SOLID","commands_run":[],"requested_host_commands":[],"findings":[]},"stage3_security_invariants":{"findings":[]}}`,
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+		})
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"f008prov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 10,
+		},
+	}
+	cfg.Models = []types.ModelConfig{{
+		Alias:     "f008-model",
+		Family:    "openai",
+		Engine:    "multi-provider",
+		Provider:  "f008prov",
+		Model:     "gpt-f008",
+		APIFormat: config.APIFormatOpenAIChat,
+	}}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// 1. When EnableDiscovery=true and UseKnowledgeGraph=false, Rationale & Warnings report skipped static discovery.
+	skipResp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Implement feature workflow",
+		AuditType:         types.AuditDesignOrPlan,
+		ArtifactText:      "Design doc",
+		TaskType:          types.TaskFeatureImplementation,
+		UseKnowledgeGraph: boolPtr(false),
+		CallerFamily:      "anthropic",
+		Models:            []string{"f008-model"},
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil || skipResp.Status != types.JobCompleted {
+		t.Fatalf("StartAudit(UseKnowledgeGraph=false) failed: err=%v resp=%+v", err, skipResp)
+	}
+	if skipResp.WorkflowPlan == nil || !skipResp.WorkflowPlan.EnableDiscovery || skipResp.WorkflowPlan.UseKnowledgeGraph {
+		t.Fatalf("expected EnableDiscovery=true & UseKnowledgeGraph=false, got %+v", skipResp.WorkflowPlan)
+	}
+	if !strings.Contains(skipResp.WorkflowPlan.Rationale, "static discovery scan skipped because use_knowledge_graph=false") {
+		t.Fatalf("expected WorkflowPlan.Rationale to report skipped static discovery, got %q", skipResp.WorkflowPlan.Rationale)
+	}
+	if !strings.Contains(strings.Join(skipResp.Warnings, "\n"), "static discovery scan skipped because use_knowledge_graph=false") {
+		t.Fatalf("expected Warnings to report skipped static discovery, got %v", skipResp.Warnings)
+	}
+
+	// 2. When UseKnowledgeGraph=true, static discovery runs normally and skip note is absent.
+	kgResp, err := svc.StartAudit(context.Background(), transport.StartAuditRequest{
+		WorkspacePath:     ws,
+		Objective:         "Implement feature workflow with graph",
+		AuditType:         types.AuditDesignOrPlan,
+		ArtifactText:      "Design doc",
+		TaskType:          types.TaskFeatureImplementation,
+		UseKnowledgeGraph: boolPtr(true),
+		CallerFamily:      "anthropic",
+		Models:            []string{"f008-model"},
+		WaitSeconds:       intPtr(10),
+	}, "", nil)
+	if err != nil || kgResp.Status != types.JobCompleted {
+		t.Fatalf("StartAudit(UseKnowledgeGraph=true) failed: err=%v resp=%+v", err, kgResp)
+	}
+	if kgResp.WorkflowPlan == nil || !kgResp.WorkflowPlan.EnableDiscovery || !kgResp.WorkflowPlan.UseKnowledgeGraph {
+		t.Fatalf("expected EnableDiscovery=true & UseKnowledgeGraph=true, got %+v", kgResp.WorkflowPlan)
+	}
+	if strings.Contains(kgResp.WorkflowPlan.Rationale, "static discovery scan skipped") {
+		t.Fatalf("unexpected skipped-discovery note when UseKnowledgeGraph=true: %q", kgResp.WorkflowPlan.Rationale)
+	}
+	if strings.Contains(strings.Join(kgResp.Warnings, "\n"), "static discovery scan skipped") {
+		t.Fatalf("unexpected skipped-discovery warning when UseKnowledgeGraph=true: %v", kgResp.Warnings)
+	}
+}
+
+func TestJobProgressReplayCannotBeOvertakenByLivePublish(t *testing.T) {
+	// 1. Deterministic interleave: hold replay callback open while a concurrent publish runs.
+	job := newPlaceholderJob("aud_prog_1", "att_1", "initial replay snapshot", nil)
+
+	replayEntered := make(chan struct{})
+	releaseReplay := make(chan struct{})
+	var mu sync.Mutex
+	var received []string
+
+	subDone := make(chan func(), 1)
+	go func() {
+		unsub := job.subscribeWithReplay(func(snap types.ProgressSnapshot) {
+			mu.Lock()
+			received = append(received, snap.Activity)
+			mu.Unlock()
+			if snap.Activity == "initial replay snapshot" {
+				close(replayEntered)
+				<-releaseReplay
+			}
+		})
+		subDone <- unsub
+	}()
+
+	<-replayEntered
+
+	pubDone := make(chan struct{})
+	go func() {
+		job.publish(types.ProgressSnapshot{
+			AuditID:   "aud_prog_1",
+			Status:    types.JobRunning,
+			Round:     1,
+			Turn:      1,
+			Activity:  "live update",
+			UpdatedAt: time.Now().UTC(),
+		})
+		close(pubDone)
+	}()
+
+	// Wait until publish has updated j.progress under j.mu and is attempting to deliver to subscribers.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if job.snapshotProgress().Activity == "live update" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if job.snapshotProgress().Activity != "live update" {
+		close(releaseReplay)
+		t.Fatalf("timed out waiting for live publish to commit snapshot")
+	}
+
+	// While replay is still blocked, live update MUST NOT overtake replay!
+	mu.Lock()
+	mid := append([]string(nil), received...)
+	mu.Unlock()
+	if len(mid) != 1 || mid[0] != "initial replay snapshot" {
+		close(releaseReplay)
+		t.Fatalf("live publish overtook replay while replay was active: %v", mid)
+	}
+
+	close(releaseReplay)
+	unsub := <-subDone
+	<-pubDone
+	unsub()
+
+	mu.Lock()
+	final := append([]string(nil), received...)
+	mu.Unlock()
+	if len(final) != 2 || final[0] != "initial replay snapshot" || final[1] != "live update" {
+		t.Fatalf("expected strictly ordered [initial replay snapshot, live update], got %v", final)
+	}
+
+	// 2. Concurrent race stress: replay must never arrive after a newer live step.
+	for iter := 0; iter < 50; iter++ {
+		j := newPlaceholderJob("aud_prog_race", "att_race", "step-0", nil)
+		var rMu sync.Mutex
+		var events []int
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		var unsubFn func()
+		go func() {
+			defer wg.Done()
+			<-start
+			unsubFn = j.subscribeWithReplay(func(snap types.ProgressSnapshot) {
+				var step int
+				_, _ = fmt.Sscanf(snap.Activity, "step-%d", &step)
+				rMu.Lock()
+				events = append(events, step)
+				rMu.Unlock()
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for s := 1; s <= 5; s++ {
+				j.publish(types.ProgressSnapshot{
+					AuditID:  "aud_prog_race",
+					Status:   types.JobRunning,
+					Turn:     s,
+					Activity: fmt.Sprintf("step-%d", s),
+				})
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+		if unsubFn != nil {
+			unsubFn()
+		}
+
+		rMu.Lock()
+		for i := 1; i < len(events); i++ {
+			if events[i] < events[i-1] {
+				t.Fatalf("iter %d: out-of-order progress delivery (replay/older event after newer event): %v", iter, events)
+			}
+		}
+		rMu.Unlock()
+	}
+}
+
+func TestProjectSyncPreservesGitCommitStaleness(t *testing.T) {
+	ctx := context.Background()
+
+	// Part A & B: Clean Git repo sync -> dirty uncommitted edit -> re-sync marks commit stale & superseded.
+	ws := t.TempDir()
+	fullSHA := initTestGitWorkspace(t, ws, map[string]string{
+		"go.mod":     "module example.com/f005gitstale\n\ngo 1.24\n",
+		"pkg/app.go": "package pkg\n\nfunc App() int { return 1 }\n",
+	})
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	svc := New(testConfig(), store, engine.NewRegistry(), prompts.NewBuilder(""))
+	_, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+
+	if _, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: ws,
+	}, nil); err != nil {
+		t.Fatalf("initial Project(sync): %v", err)
+	}
+
+	rec1, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || rec1 == nil || rec1.Graph == nil {
+		t.Fatalf("Load graph after initial sync: err=%v rec=%+v", err, rec1)
+	}
+	commitID := "commit:git:" + fullSHA
+	cn1, ok := rec1.Graph.Nodes[commitID]
+	if !ok {
+		t.Fatalf("expected commit node %q after initial sync, nodes=%+v", commitID, rec1.Graph.Nodes)
+	}
+	if cn1.Stale || cn1.Metadata["superseded_by_live_code"] == "true" {
+		t.Fatalf("expected clean initial commit node %q to be non-stale, got %+v", commitID, cn1)
+	}
+
+	// Edit committed file without committing and re-sync.
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc App() int { return 2 }\n"), 0o600); err != nil {
+		t.Fatalf("edit pkg/app.go: %v", err)
+	}
+	if _, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: ws,
+	}, nil); err != nil {
+		t.Fatalf("second Project(sync) on dirty repo: %v", err)
+	}
+
+	rec2, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || rec2 == nil || rec2.Graph == nil {
+		t.Fatalf("Load graph after dirty sync: err=%v rec=%+v", err, rec2)
+	}
+	cn2, ok := rec2.Graph.Nodes[commitID]
+	if !ok {
+		t.Fatalf("expected commit node %q preserved after dirty sync, nodes=%+v", commitID, rec2.Graph.Nodes)
+	}
+	if !cn2.Stale || cn2.Metadata["superseded_by_live_code"] != "true" {
+		t.Fatalf("expected commit node %q Stale=true & superseded_by_live_code=true after uncommitted edit, got %+v", commitID, cn2)
+	}
+	hasWorktree := false
+	for id, n := range rec2.Graph.Nodes {
+		if strings.HasPrefix(id, "commit:worktree:") && n.Kind == types.NodeCommit {
+			hasWorktree = true
+			break
+		}
+	}
+	if !hasWorktree {
+		t.Fatalf("expected working-tree commit node alongside stale commit node")
+	}
+
+	// Part C: First-time sync on an already dirty Git repo marks commit stale/superseded immediately.
+	wsDirty := t.TempDir()
+	dirtyHeadSHA := initTestGitWorkspace(t, wsDirty, map[string]string{
+		"go.mod":     "module example.com/f005dirtyfirst\n\ngo 1.24\n",
+		"pkg/app.go": "package pkg\n\nfunc App() int { return 1 }\n",
+	})
+	if err := os.WriteFile(filepath.Join(wsDirty, "pkg", "app.go"), []byte("package pkg\n\nfunc App() int { return 99 }\n"), 0o600); err != nil {
+		t.Fatalf("dirty pkg/app.go before first sync: %v", err)
+	}
+	_, dirtyWSHash, err := config.WorkspaceIdentity(wsDirty)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity(wsDirty): %v", err)
+	}
+	if _, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: wsDirty,
+	}, nil); err != nil {
+		t.Fatalf("first-time Project(sync) on dirty repo: %v", err)
+	}
+
+	recDirty, err := svc.KnowledgeStore().Load(dirtyWSHash)
+	if err != nil || recDirty == nil || recDirty.Graph == nil {
+		t.Fatalf("Load graph after first-time dirty sync: err=%v rec=%+v", err, recDirty)
+	}
+	dirtyCommitID := "commit:git:" + dirtyHeadSHA
+	cnDirty, ok := recDirty.Graph.Nodes[dirtyCommitID]
+	if !ok {
+		t.Fatalf("expected commit node %q on first-time dirty sync, nodes=%+v", dirtyCommitID, recDirty.Graph.Nodes)
+	}
+	if !cnDirty.Stale || cnDirty.Metadata["superseded_by_live_code"] != "true" {
+		t.Fatalf("expected commit node %q Stale=true & superseded_by_live_code=true on first-time dirty sync, got %+v", dirtyCommitID, cnDirty)
+	}
+}

@@ -525,6 +525,8 @@ models:
 		}
 		got := out.String()
 		for _, want := range []string{
+			"Git summary:   protected (default):",
+			"Config Git summary: advisory:",
 			"Hook policy:",
 			"mode=protected",
 			"protected_branches=main,ops/*",
@@ -541,8 +543,31 @@ models:
 		}
 	})
 
+	t.Run("strict_env_updates_git_summary_and_distinguishes_config_git_summary", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_CONFIG", "")
+		t.Setenv("CROSSVERIFY_HOOK_MODE", "strict")
+		t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("doctor failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+		}
+		got := out.String()
+		for _, want := range []string{
+			"Git summary:   strict: every local commit, merge, and push across all branches requires a fresh PASS audit or operator approval.",
+			"Config Git summary: protected (default):",
+			"Hook policy:",
+			"mode=strict",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("doctor output missing %q under CROSSVERIFY_HOOK_MODE=strict:\n%s", want, got)
+			}
+		}
+	})
+
 	t.Run("omits_warning_when_inspected_config_matches_operator_config", func(t *testing.T) {
 		t.Setenv("CROSSVERIFY_CONFIG", "")
+		t.Setenv("CROSSVERIFY_HOOK_MODE", "")
 		var out, errOut bytes.Buffer
 		code := Run(context.Background(), []string{"doctor"}, strings.NewReader(""), &out, &errOut)
 		if code != 0 {
@@ -552,8 +577,8 @@ models:
 		if !strings.Contains(got, "Hook policy:") || !strings.Contains(got, "mode=protected") {
 			t.Fatalf("doctor output missing Hook policy:\n%s", got)
 		}
-		if strings.Contains(got, "Hook warning:") {
-			t.Fatalf("doctor must NOT emit Hook warning when inspected config matches operator config:\n%s", got)
+		if strings.Contains(got, "Hook warning:") || strings.Contains(got, "Config Git summary:") {
+			t.Fatalf("doctor must NOT emit Hook warning or Config Git summary when inspected config matches operator config:\n%s", got)
 		}
 	})
 
@@ -567,6 +592,9 @@ models:
 			t.Fatalf("doctor failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
 		}
 		got := out.String()
+		if !strings.Contains(got, "Git summary:   fail-closed ["+string(hook.DenialConfigConflict)+"]") {
+			t.Fatalf("doctor Git summary missing fail-closed conflict diagnostic:\n%s", got)
+		}
 		if !strings.Contains(got, "Hook policy:") || !strings.Contains(got, string(hook.DenialConfigConflict)) {
 			t.Fatalf("doctor output missing conflict diagnostic %s:\n%s", hook.DenialConfigConflict, got)
 		}

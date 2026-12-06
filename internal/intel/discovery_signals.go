@@ -243,46 +243,126 @@ func discDetectArchitecturalConstraints(
 		}
 	}
 
-	// Detect direct or 2-3 hop internal import cycles (e.g. TS/Python circular imports).
+	// Detect 2-hop and 3-hop internal import cycles (including read-time resolved JS/TS and Python imports).
+	out = append(out, detectModuleCycles(idx, structuralTier)...)
+	return out
+}
+
+func canonicalizeModuleCycle(cycle []string) []string {
+	if len(cycle) <= 1 {
+		return append([]string(nil), cycle...)
+	}
+	minIdx := 0
+	for i := 1; i < len(cycle); i++ {
+		if cycle[i] < cycle[minIdx] {
+			minIdx = i
+		}
+	}
+	out := make([]string, len(cycle))
+	for i := range cycle {
+		out[i] = cycle[(minIdx+i)%len(cycle)]
+	}
+	return out
+}
+
+func detectModuleCycles(
+	idx *discWorkspaceIndex,
+	structuralTier types.EpistemicTier,
+) []types.DiscoveryOpportunity {
+	var out []types.DiscoveryOpportunity
 	seenCycles := map[string]bool{}
 	for _, a := range idx.moduleOrder {
 		ma := idx.modules[a]
-		if !ma.InScope || len(ma.SourceFiles) == 0 {
+		if ma == nil || len(ma.SourceFiles) == 0 {
 			continue
 		}
 		for _, b := range ma.InternalImports {
-			mb, ok := idx.modules[b]
-			if !ok || b <= a {
+			if b == a {
 				continue
 			}
-			if discSliceContains(mb.InternalImports, a) {
-				key := a + "<->" + b
+			mb, ok := idx.modules[b]
+			if !ok || mb == nil || len(mb.SourceFiles) == 0 {
+				continue
+			}
+
+			// 2-hop mutual cycle: a -> b -> a.
+			if discSliceContains(mb.InternalImports, a) && (ma.InScope || mb.InScope) {
+				canon := canonicalizeModuleCycle([]string{a, b})
+				key := strings.Join(canon, "->")
+				if !seenCycles[key] {
+					seenCycles[key] = true
+					m0, m1 := idx.modules[canon[0]], idx.modules[canon[1]]
+					refs := discModulePrimaryRefs(m0, 1)
+					refs = append(refs, discModulePrimaryRefs(m1, 1)...)
+					out = append(out, types.DiscoveryOpportunity{
+						ID:                      fmt.Sprintf("disc:architecture:cycle:%s:%s", canon[0], canon[1]),
+						Title:                   fmt.Sprintf("Circular module dependency between %s and %s", canon[0], canon[1]),
+						Perspective:             types.PerspectiveArchitecture,
+						Classification:          types.DiscoveryStronglySupportedOpportunity,
+						SourceKind:              "static_analysis",
+						EpistemicTier:           structuralTier,
+						WhatIsMissing:           fmt.Sprintf("Modules %s and %s mutually import each other, creating an architectural dependency cycle.", canon[0], canon[1]),
+						WhyItMatters:            "Mutual module cycles complicate initialization order, break modular builds/bundlers, and prevent isolated reasoning or testing.",
+						AffectedWorkflow:        fmt.Sprintf("Building, bundling, and modifying %s and %s.", canon[0], canon[1]),
+						EvidenceRefs:            refs,
+						ConsequenceIfUnresolved: "Changes in either module risk runtime initialization bugs and cascading regressions across both packages.",
+						RecommendedSolution:     fmt.Sprintf("Extract shared contracts or helper primitives into a lower-level module imported by both %s and %s.", canon[0], canon[1]),
+						EstimatedCost:           "Medium (1-2 days to extract shared interfaces/types).",
+						ExpectedBenefit:         "Eliminates circular initialization fragility and simplifies module boundaries.",
+						UserValue:               2,
+						EngineeringImpact:       5,
+						ImplementationCost:      3,
+						TechnicalRisk:           2,
+						Confidence:              0.92,
+					})
+				}
+			}
+
+			// 3-hop cycle: a -> b -> c -> a.
+			for _, c := range mb.InternalImports {
+				if c == a || c == b {
+					continue
+				}
+				mc, okC := idx.modules[c]
+				if !okC || mc == nil || len(mc.SourceFiles) == 0 {
+					continue
+				}
+				if !discSliceContains(mc.InternalImports, a) {
+					continue
+				}
+				if !ma.InScope && !mb.InScope && !mc.InScope {
+					continue
+				}
+				canon := canonicalizeModuleCycle([]string{a, b, c})
+				key := strings.Join(canon, "->")
 				if seenCycles[key] {
 					continue
 				}
 				seenCycles[key] = true
-				refs := discModulePrimaryRefs(ma, 1)
-				refs = append(refs, discModulePrimaryRefs(mb, 1)...)
+				m0, m1, m2 := idx.modules[canon[0]], idx.modules[canon[1]], idx.modules[canon[2]]
+				refs := discModulePrimaryRefs(m0, 1)
+				refs = append(refs, discModulePrimaryRefs(m1, 1)...)
+				refs = append(refs, discModulePrimaryRefs(m2, 1)...)
 				out = append(out, types.DiscoveryOpportunity{
-					ID:                      fmt.Sprintf("disc:architecture:cycle:%s:%s", a, b),
-					Title:                   fmt.Sprintf("Circular module dependency between %s and %s", a, b),
+					ID:                      fmt.Sprintf("disc:architecture:cycle:%s:%s:%s", canon[0], canon[1], canon[2]),
+					Title:                   fmt.Sprintf("Circular module dependency cycle: %s -> %s -> %s -> %s", canon[0], canon[1], canon[2], canon[0]),
 					Perspective:             types.PerspectiveArchitecture,
 					Classification:          types.DiscoveryStronglySupportedOpportunity,
 					SourceKind:              "static_analysis",
 					EpistemicTier:           structuralTier,
-					WhatIsMissing:           fmt.Sprintf("Modules %s and %s mutually import each other, creating an architectural dependency cycle.", a, b),
-					WhyItMatters:            "Mutual module cycles complicate initialization order, break modular builds/bundlers, and prevent isolated reasoning or testing.",
-					AffectedWorkflow:        fmt.Sprintf("Building, bundling, and modifying %s and %s.", a, b),
+					WhatIsMissing:           fmt.Sprintf("Modules %s, %s, and %s form a 3-hop circular import cycle (%s -> %s -> %s -> %s).", canon[0], canon[1], canon[2], canon[0], canon[1], canon[2], canon[0]),
+					WhyItMatters:            "Circular module dependency chains complicate initialization order, break modular builds/bundlers, and prevent isolated reasoning or testing.",
+					AffectedWorkflow:        fmt.Sprintf("Building, bundling, and modifying %s, %s, and %s.", canon[0], canon[1], canon[2]),
 					EvidenceRefs:            refs,
-					ConsequenceIfUnresolved: "Changes in either module risk runtime initialization bugs and cascading regressions across both packages.",
-					RecommendedSolution:     fmt.Sprintf("Extract shared contracts or helper primitives into a lower-level module imported by both %s and %s.", a, b),
+					ConsequenceIfUnresolved: "Changes in any module in the cycle risk runtime initialization bugs and cascading regressions across all three packages.",
+					RecommendedSolution:     fmt.Sprintf("Extract shared contracts or helper primitives into a lower-level module to break the %s -> %s -> %s -> %s cycle.", canon[0], canon[1], canon[2], canon[0]),
 					EstimatedCost:           "Medium (1-2 days to extract shared interfaces/types).",
 					ExpectedBenefit:         "Eliminates circular initialization fragility and simplifies module boundaries.",
 					UserValue:               2,
 					EngineeringImpact:       5,
 					ImplementationCost:      3,
 					TechnicalRisk:           2,
-					Confidence:              0.92,
+					Confidence:              0.90,
 				})
 			}
 		}

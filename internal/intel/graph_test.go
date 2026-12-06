@@ -3659,3 +3659,259 @@ func Key() string { return "secret" }
 		}
 	}
 }
+
+func TestPythonDottedImportProvenanceDenyAndLegacyRebuildF006(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"pkg/__init__.py":           "VERSION = '1.0'\n",
+		"pkg/public.py":             "def pub():\n    return 1\n",
+		"pkg/other.py":              "def other_fn():\n    return 2\n",
+		"pkg/secret_mod.py":         "SECRET_KEY = 'hidden'\n",
+		"pkg/vault_mod.py":          "VAULT_TOKEN = 'hidden'\n",
+		"pkg/sub/__init__.py":       "",
+		"pkg/sub/client.py":         "class Client:\n    pass\n",
+		"pkg/sub/secret_client.py":  "class SecretClient:\n    pass\n",
+		"pipeline/__init__.py":      "",
+		"pipeline/formatter.py":     "def format_record(r):\n    return str(r)\n",
+		"app/main.py": `from pkg.sub.client import Client
+from pkg.other import other_fn
+from pipeline.formatter import format_record
+import pkg.sub.client
+import pkg.secret_mod
+from pkg import secret_mod
+from pkg import vault_mod
+from pkg.sub.secret_client import SecretClient
+
+def run():
+    return (Client, other_fn, format_record, secret_mod, vault_mod, SecretClient)
+`,
+		"isolated/only_secret.py": `import pkg.secret_mod
+
+def leak():
+    return pkg.secret_mod
+`,
+	})
+
+	sbDenied := newTestSandbox(t, ws, []string{"*secret*", "pkg/vault_mod.py"})
+	sbOpen := newTestSandbox(t, ws, nil)
+
+	// 1. Sync under deny policy: distinct dotted imports survive without collapsing,
+	//    while denied dotted imports are excluded without falling back to allowed sibling modules.
+	g, err := SyncGraph(context.Background(), sbDenied, nil, SyncOptions{
+		WorkspaceHash: "ws_f006_py_dotted",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbDenied): %v", err)
+	}
+	if !g.Complete {
+		t.Fatalf("expected Complete=true on clean SyncGraph under deny policy, sum=%+v", SummarizeGraph(g))
+	}
+
+	rawJSON, err := json.Marshal(g)
+	if err != nil {
+		t.Fatalf("marshal graph: %v", err)
+	}
+	for _, forbidden := range []string{"secret_mod", "secret_client", "vault_mod"} {
+		if strings.Contains(string(rawJSON), forbidden) {
+			t.Fatalf("denied dotted Python target %q leaked into SyncGraph JSON: %s", forbidden, string(rawJSON))
+		}
+	}
+
+	// Verify distinct v2 provenance edges exist for pkg.sub.client and pkg.other (no collapse).
+	var hasSubClientFrom, hasSubClientImport, hasOther, hasFormatter bool
+	for _, e := range g.Edges {
+		if e.Tombstoned || e.Kind != types.EdgeImports || e.FromID != "module:app" {
+			continue
+		}
+		if e.ToID == "dep:python:pkg" {
+			if e.Metadata["python_spec_provenance"] != pythonSpecProvenanceVersion {
+				t.Fatalf("expected python_spec_provenance=%s on edge %+v", pythonSpecProvenanceVersion, e)
+			}
+			switch e.Metadata["import_path"] {
+			case "pkg.sub.client.Client":
+				hasSubClientFrom = true
+			case "pkg.sub.client":
+				hasSubClientImport = true
+			case "pkg.other.other_fn":
+				hasOther = true
+			}
+		}
+		if e.ToID == "dep:python:pipeline" && e.Metadata["import_path"] == "pipeline.formatter.format_record" {
+			hasFormatter = true
+		}
+	}
+	if !hasSubClientFrom || !hasSubClientImport || !hasOther || !hasFormatter {
+		t.Fatalf("expected distinct dotted Python edges (subFrom=%v subImp=%v other=%v fmt=%v), edges=%+v",
+			hasSubClientFrom, hasSubClientImport, hasOther, hasFormatter, g.Edges)
+	}
+
+	// Verify RunQuery, AnalyzeImpact, and RunDiscovery resolve pkg.sub.client -> module:pkg/sub,
+	// pkg.other -> module:pkg, and pipeline.formatter -> module:pipeline!
+	blastSub, err := RunQuery(sbDenied, g, types.QueryBlastRadius, "", []string{"pkg/sub/client.py"}, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery blast radius for pkg/sub/client.py: %v", err)
+	}
+	foundAppInBlast := false
+	for _, n := range blastSub.Nodes {
+		if n.ID == "module:app" {
+			foundAppInBlast = true
+		}
+	}
+	if !foundAppInBlast {
+		t.Fatalf("expected module:app in blast radius of pkg/sub/client.py, got nodes=%+v", blastSub.Nodes)
+	}
+
+	impactSub, err := AnalyzeImpact(sbDenied, g, ImpactOptions{
+		TargetPaths: []string{"pkg/sub/client.py"},
+		MaxDepth:    2,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeImpact for pkg/sub/client.py: %v", err)
+	}
+	foundAppInImpact := false
+	for _, item := range impactSub.RelatedModules.AffectedItems {
+		if item == "app" || item == "module:app" || strings.Contains(item, "app") {
+			foundAppInImpact = true
+		}
+	}
+	if !foundAppInImpact {
+		t.Fatalf("expected module app in AnalyzeImpact RelatedModules.AffectedItems for pkg/sub/client.py, got %+v", impactSub.RelatedModules)
+	}
+
+	discIdx := discBuildWorkspaceIndex(sbDenied, g, nil, false)
+	appMod := discIdx.modules["app"]
+	if appMod == nil {
+		t.Fatalf("expected module app in discovery index")
+	}
+	for _, wantImp := range []string{"pkg/sub", "pkg", "pipeline"} {
+		if !discSliceContains(appMod.InternalImports, wantImp) {
+			t.Fatalf("expected discovery index app.InternalImports to include %q, got %v", wantImp, appMod.InternalImports)
+		}
+	}
+	// isolated/only_secret.py ONLY imported denied pkg.secret_mod — must NOT fall back to allowed sibling module:pkg!
+	if isoMod := discIdx.modules["isolated"]; isoMod != nil && discSliceContains(isoMod.InternalImports, "pkg") {
+		t.Fatalf("denied dotted import pkg.secret_mod erroneously fell back to allowed module:pkg in discovery index: %+v", isoMod.InternalImports)
+	}
+
+	// 2. Open graph followed by PurgeDeniedPaths + unpurged read-time projection checks.
+	gOpen, err := SyncGraph(context.Background(), sbOpen, nil, SyncOptions{
+		WorkspaceHash: "ws_f006_py_dotted",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(sbOpen): %v", err)
+	}
+	// Note: sbOpen still has sandbox default deny `*secret*`, so also verify exact-file non-default deny `pkg/vault_mod.py`!
+	if openRaw, _ := json.Marshal(gOpen); !strings.Contains(string(openRaw), "vault_mod") {
+		t.Fatalf("precondition failed: expected vault_mod in open graph before tightening")
+	}
+	// Inject a synthetic unpurged edge for `import pkg.secret_mod` to test both PurgeDeniedPaths AND read-time rejection.
+	unpurgedSecretEdge := makePythonImportEdge("module:isolated", "dep:python:pkg", "isolated/only_secret.py", 0.7, "pkg.secret_mod", "")
+	gOpenWithSecret := types.CloneProjectKnowledgeGraph(*gOpen)
+	gOpenWithSecret.Edges = append(gOpenWithSecret.Edges, unpurgedSecretEdge)
+
+	// Direct read-time helper MUST reject denied dotted import under sbDenied AND MUST NOT fall back to module:pkg even when pkg/secret_mod.py is absent!
+	if resolved, ok := resolvePythonDottedModuleTargetID(sbDenied, unpurgedSecretEdge, g.Nodes, g.Files); ok || resolved != "" {
+		t.Fatalf("expected resolvePythonDottedModuleTargetID(sbDenied) to reject pkg.secret_mod, got (%q, %v)", resolved, ok)
+	}
+	if resolved, ok := resolveExtensionlessModuleTargetID(unpurgedSecretEdge, g.Nodes, g.Files); ok || resolved != "" {
+		t.Fatalf("expected resolveExtensionlessModuleTargetID not to fall back to allowed module:pkg for missing/denied pkg.secret_mod, got (%q, %v)", resolved, ok)
+	}
+	// Unpurged RunQuery under sbDenied must never project module:isolated -> module:pkg.
+	blastPkg, err := RunQuery(sbDenied, &gOpenWithSecret, types.QueryBlastRadius, "", []string{"pkg/public.py"}, 2, nil)
+	if err != nil {
+		t.Fatalf("RunQuery blast radius on unpurged graph: %v", err)
+	}
+	for _, n := range blastPkg.Nodes {
+		if n.ID == "module:isolated" {
+			t.Fatalf("unpurged denied edge pkg.secret_mod leaked into blast radius of pkg/public.py: %+v", blastPkg.Nodes)
+		}
+	}
+
+	// PurgeDeniedPaths must strip BOTH pkg.secret_mod and pkg.vault_mod edges while keeping module:pkg and allowed edges!
+	gPurged := types.CloneProjectKnowledgeGraph(gOpenWithSecret)
+	if purged := PurgeDeniedPaths(&gPurged, sbDenied); purged == 0 {
+		t.Fatalf("expected PurgeDeniedPaths to purge denied dotted Python edges")
+	}
+	if _, hasPkg := gPurged.Nodes["module:pkg"]; !hasPkg {
+		t.Fatalf("expected allowed sibling module:pkg to remain after PurgeDeniedPaths")
+	}
+	purgedRaw, _ := json.Marshal(gPurged)
+	for _, forbidden := range []string{"secret_mod", "secret_client", "vault_mod"} {
+		if strings.Contains(string(purgedRaw), forbidden) {
+			t.Fatalf("denied dotted Python target %q survived PurgeDeniedPaths: %s", forbidden, string(purgedRaw))
+		}
+	}
+
+	// 3. Legacy persisted graph with collapsed Python edge (no python_spec_provenance) must trigger
+	//    re-extraction of app/main.py on the next incremental SyncGraph (without modifying app/main.py on disk).
+	legacy := types.CloneProjectKnowledgeGraph(*g)
+	if fn, ok := legacy.Nodes["file:app/main.py"]; ok {
+		delete(fn.Metadata, "python_spec_provenance")
+		legacy.Nodes["file:app/main.py"] = fn
+	}
+	keptEdges := make([]types.KnowledgeEdge, 0, len(legacy.Edges))
+	for _, e := range legacy.Edges {
+		if e.FromID == "module:app" && e.ToID == "dep:python:pkg" {
+			continue
+		}
+		keptEdges = append(keptEdges, e)
+	}
+	keptEdges = append(keptEdges, types.KnowledgeEdge{
+		ID:          makeEdgeID(types.EdgeImports, "module:app", "dep:python:pkg"),
+		Kind:        types.EdgeImports,
+		FromID:      "module:app",
+		ToID:        "dep:python:pkg",
+		SourcePaths: []string{"app/main.py"},
+		Confidence:  0.7,
+		Metadata:    map[string]string{"import_path": "pkg.other"},
+	})
+	legacy.Edges = keptEdges
+
+	gRebuilt, err := SyncGraph(context.Background(), sbDenied, &legacy, SyncOptions{
+		WorkspaceHash: "ws_f006_py_dotted",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("incremental SyncGraph from legacy collapsed Python graph: %v", err)
+	}
+	if !gRebuilt.Complete {
+		t.Fatalf("expected Complete=true after rebuilding legacy Python edges")
+	}
+	var rebuiltSubClient, rebuiltOther bool
+	for _, e := range gRebuilt.Edges {
+		if e.Tombstoned || e.Kind != types.EdgeImports || e.FromID != "module:app" || e.ToID != "dep:python:pkg" {
+			continue
+		}
+		if e.Metadata["python_spec_provenance"] != pythonSpecProvenanceVersion {
+			t.Fatalf("legacy collapsed edge survived rebuild: %+v", e)
+		}
+		if e.Metadata["import_path"] == "pkg.sub.client.Client" {
+			rebuiltSubClient = true
+		}
+		if e.Metadata["import_path"] == "pkg.other.other_fn" {
+			rebuiltOther = true
+		}
+	}
+	if !rebuiltSubClient || !rebuiltOther {
+		t.Fatalf("expected legacy Python rebuild to restore both pkg.sub.client and pkg.other edges (sub=%v other=%v), edges=%+v",
+			rebuiltSubClient, rebuiltOther, gRebuilt.Edges)
+	}
+
+	// Subsequent incremental hint-only sync after rebuild must reuse unchanged app/main.py!
+	gHintReuse, err := SyncGraph(context.Background(), sbDenied, gRebuilt, SyncOptions{
+		WorkspaceHash: "ws_f006_py_dotted",
+		WorkspacePath: ws,
+		VerifyContent: false,
+	})
+	if err != nil {
+		t.Fatalf("hint-only incremental SyncGraph after v2 rebuild: %v", err)
+	}
+	if !gHintReuse.Files["app/main.py"].HintReused {
+		t.Fatalf("expected upgraded v2 app/main.py to be reused on subsequent hint-only sync, got %+v", gHintReuse.Files["app/main.py"])
+	}
+}

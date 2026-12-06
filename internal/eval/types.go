@@ -319,3 +319,97 @@ type Phase5BenchmarkReport struct {
 	StaleEvidence     StaleEvidenceBenchmarkDetails   `json:"stale_evidence"`
 	Independent       *IndependentIntelligenceReport  `json:"independent,omitempty"`
 }
+
+// IndependentTargetSpec declares one labeled ground-truth expectation in an independent project.
+type IndependentTargetSpec struct {
+	ID                  string   `json:"id"`
+	Kind                string   `json:"kind"` // requirement_omission | functional_gap | architecture_insight
+	File                string   `json:"file"`
+	AllowedPerspectives []string `json:"allowed_perspectives,omitempty"`
+	Keywords            []string `json:"keywords"`
+}
+
+// RecommendationOracleRule captures an independently authored usefulness and acceptance
+// judgment for recommendations in an independent benchmark project.
+type RecommendationOracleRule struct {
+	ID                  string   `json:"id"`
+	File                string   `json:"file,omitempty"` // exact relative path or trailing-slash directory prefix
+	AllowedPerspectives []string `json:"allowed_perspectives,omitempty"`
+	Keywords            []string `json:"keywords"`
+	Useful              bool     `json:"useful"`
+	Acceptable          bool     `json:"acceptable"`
+	Rationale           string   `json:"rationale,omitempty"`
+}
+
+// IndependentRegressionSpec declares a live source-code regression mutation used to measure
+// incremental Knowledge Graph + impact + discovery regression detection.
+type IndependentRegressionSpec struct {
+	ID                     string   `json:"id"`
+	File                   string   `json:"file"`
+	OldSnippet             string   `json:"old_snippet"`
+	NewSnippet             string   `json:"new_snippet"`
+	ExpectedBlastModules   []string `json:"expected_blast_modules"`
+	ExpectedSignalKeywords []string `json:"expected_signal_keywords"`
+}
+
+// IndependentProjectManifest is loaded from benchmark_manifest.json inside each independent project.
+type IndependentProjectManifest struct {
+	ProjectID            string                      `json:"project_id"`
+	Language             string                      `json:"language"`
+	Description          string                      `json:"description"`
+	ControlFiles         []string                    `json:"control_files"`
+	ImpactTargetFiles    []string                    `json:"impact_target_files"`
+	ExpectedBlastModules []string                    `json:"expected_blast_modules"`
+	Targets              []IndependentTargetSpec     `json:"targets"`
+	RecommendationOracle []RecommendationOracleRule  `json:"recommendation_oracle"`
+	Regressions          []IndependentRegressionSpec `json:"regressions"`
+}
+
+// IndependentProjectResult records measured metrics for one independent real-world project.
+type IndependentProjectResult struct {
+	ProjectID                   string   `json:"project_id"`
+	Language                    string   `json:"language"`
+	IsLiveProductionCode        bool     `json:"is_live_production_code,omitempty"`
+	IndexedFiles                int      `json:"indexed_files"`
+	IndexedNodes                int      `json:"indexed_nodes"`
+	RequirementOmissionsTotal   int      `json:"requirement_omissions_total"`
+	RequirementOmissionsMatched int      `json:"requirement_omissions_matched"`
+	FunctionalGapsTotal         int      `json:"functional_gaps_total"`
+	FunctionalGapsMatched       int      `json:"functional_gaps_matched"`
+	ArchitectureInsightsTotal   int      `json:"architecture_insights_total"`
+	ArchitectureInsightsMatched int      `json:"architecture_insights_matched"`
+	BlastRadiusTotal            int      `json:"blast_radius_total"`
+	BlastRadiusMatched          int      `json:"blast_radius_matched"`
+	EmittedRecommendations      int      `json:"emitted_recommendations"`
+	UsefulRecommendations       int      `json:"useful_recommendations"`
+	AcceptedRecommendations     int      `json:"accepted_recommendations"`
+	ControlFilesTotal           int      `json:"control_files_total"`
+	ControlFilesFlagged         int      `json:"control_files_flagged"`
+	EvidenceRefsTotal           int      `json:"evidence_refs_total"`
+	EvidenceRefsVerified        int      `json:"evidence_refs_verified"`
+	RegressionsTotal            int      `json:"regressions_total"`
+	RegressionsDetected         int      `json:"regressions_detected"`
+	CostUSD                     float64  `json:"cost_usd"`
+	LatencyMs                   int64    `json:"latency_ms"`
+	MissedTargetIDs             []string `json:"missed_target_ids,omitempty"`
+	FlaggedControlFiles         []string `json:"flagged_control_files,omitempty"`
+}
+
+// IndependentIntelligenceReport aggregates engineering intelligence metrics across
+// independent multi-language projects and live production codebase packages.
+type IndependentIntelligenceReport struct {
+	EvaluationMode                string                     `json:"evaluation_mode"`
+	GeneratedAt                   time.Time                  `json:"generated_at"`
+	Projects                      []IndependentProjectResult `json:"projects"`
+	RequirementOmissionRecall     float64                    `json:"requirement_omission_recall"`
+	FunctionalCompletenessRecall  float64                    `json:"functional_completeness_recall"`
+	ArchitectureInsightQuality    float64                    `json:"architecture_insight_quality"`
+	BlastRadiusRecall             float64                    `json:"blast_radius_recall"`
+	UsefulRecommendationPrecision float64                    `json:"useful_recommendation_precision"`
+	FalsePositiveRate             float64                    `json:"false_positive_rate"`
+	EvidenceAccuracy              float64                    `json:"evidence_accuracy"`
+	RecommendationAcceptanceRate  float64                    `json:"recommendation_acceptance_rate"`
+	RegressionDetectionRate       float64                    `json:"regression_detection_rate"`
+	TotalCostUSD                  float64                    `json:"total_cost_usd"`
+	TotalLatencyMs                int64                      `json:"total_latency_ms"`
+}

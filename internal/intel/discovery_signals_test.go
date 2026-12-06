@@ -190,3 +190,101 @@ func main() {
 		t.Fatalf("unexpected compact workflow discovery context:\n%s", compact)
 	}
 }
+
+func TestDetectModuleCyclesThreeHopAndAcyclicF007(t *testing.T) {
+	runDiscoveryCycleIDs := func(t *testing.T, files map[string]string, focusPaths []string) []string {
+		t.Helper()
+		ws := t.TempDir()
+		for rel, body := range files {
+			full := filepath.Join(ws, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+		sb, err := sandbox.New(ws, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+		g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+			WorkspaceHash: "ws_cycles_f007",
+			WorkspacePath: ws,
+			VerifyContent: true,
+		})
+		if err != nil {
+			t.Fatalf("SyncGraph: %v", err)
+		}
+		res, err := RunDiscovery(sb, g, DiscoverOptions{
+			FocusPaths:       focusPaths,
+			Perspectives:     []types.DiscoveryPerspective{types.PerspectiveArchitecture},
+			MaxOpportunities: 20,
+		})
+		if err != nil {
+			t.Fatalf("RunDiscovery: %v", err)
+		}
+		var cycleIDs []string
+		for _, opp := range res.Opportunities {
+			if strings.HasPrefix(opp.ID, "disc:architecture:cycle:") {
+				cycleIDs = append(cycleIDs, opp.ID)
+			}
+		}
+		return cycleIDs
+	}
+
+	// 1. 3-module TypeScript extensionless cycle: mod_a -> mod_b -> mod_c -> mod_a.
+	//    Must emit exactly 1 canonicalized cycle finding even when focused on mod_c.
+	tsCycleIDs := runDiscoveryCycleIDs(t, map[string]string{
+		"mod_a/a.ts": `import { runB } from "../mod_b/b";
+export function runA() { return runB(); }
+`,
+		"mod_b/b.ts": `import { runC } from "../mod_c/c";
+export function runB() { return runC(); }
+`,
+		"mod_c/c.ts": `import { runA } from "../mod_a/a";
+export function runC() { return runA(); }
+`,
+	}, []string{"mod_c"})
+	if len(tsCycleIDs) != 1 || tsCycleIDs[0] != "disc:architecture:cycle:mod_a:mod_b:mod_c" {
+		t.Fatalf("expected 1 canonical 3-module TS cycle [disc:architecture:cycle:mod_a:mod_b:mod_c], got %v", tsCycleIDs)
+	}
+
+	// 2. 3-module Python dotted import cycle: pkg/alpha -> pkg/beta -> pkg/gamma -> pkg/alpha.
+	pyCycleIDs := runDiscoveryCycleIDs(t, map[string]string{
+		"pkg/__init__.py":       "",
+		"pkg/alpha/__init__.py": "",
+		"pkg/alpha/a.py": `from pkg.beta.b import run_b
+def run_a():
+    return run_b()
+`,
+		"pkg/beta/__init__.py": "",
+		"pkg/beta/b.py": `from pkg.gamma.c import run_c
+def run_b():
+    return run_c()
+`,
+		"pkg/gamma/__init__.py": "",
+		"pkg/gamma/c.py": `from pkg.alpha.a import run_a
+def run_c():
+    return run_a()
+`,
+	}, nil)
+	if len(pyCycleIDs) != 1 || pyCycleIDs[0] != "disc:architecture:cycle:pkg/alpha:pkg/beta:pkg/gamma" {
+		t.Fatalf("expected 1 canonical 3-module Python cycle [disc:architecture:cycle:pkg/alpha:pkg/beta:pkg/gamma], got %v", pyCycleIDs)
+	}
+
+	// 3. Acyclic 3-module chain: mod_a -> mod_b -> mod_c must emit 0 cycle findings.
+	acyclicIDs := runDiscoveryCycleIDs(t, map[string]string{
+		"mod_a/a.ts": `import { runB } from "../mod_b/b";
+export function runA() { return runB(); }
+`,
+		"mod_b/b.ts": `import { runC } from "../mod_c/c";
+export function runB() { return runC(); }
+`,
+		"mod_c/c.ts": `export function runC() { return 42; }
+`,
+	}, nil)
+	if len(acyclicIDs) != 0 {
+		t.Fatalf("expected 0 cycle findings for acyclic 3-module chain, got %v", acyclicIDs)
+	}
+}

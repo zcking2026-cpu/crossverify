@@ -49,6 +49,24 @@ func RunPhase5EngineeringQualityBenchmark(ctx context.Context, benchmarksDir str
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if info, err := os.Stat(benchmarksDir); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("part A replay benchmark: benchmarks dir %q unavailable: %w", benchmarksDir, err)
+	}
+
+	// Optional Part F: Independent multi-language real-world intelligence benchmark (when present).
+	// Run early so malformed independent manifests or live-codebase errors fail fast before multi-minute replay suites.
+	var indReport *IndependentIntelligenceReport
+	indDir := filepath.Join(filepath.Dir(benchmarksDir), "benchmarks_independent")
+	if info, serr := os.Stat(indDir); serr == nil && info.IsDir() {
+		liveRepoDir := filepath.Dir(filepath.Dir(benchmarksDir))
+		r, ierr := RunIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir)
+		if ierr != nil {
+			return nil, fmt.Errorf("part F independent intelligence benchmark: %w", ierr)
+		}
+		indReport = r
+	} else if serr != nil && !os.IsNotExist(serr) {
+		return nil, fmt.Errorf("stat independent benchmarks dir %q: %w", indDir, serr)
+	}
 
 	// Part A1: Existing 7-archetype deterministic CI replay (preserved 100% compatible).
 	replayReport, err := RunDeterministicReplayBenchmark(ctx, benchmarksDir)
@@ -114,16 +132,6 @@ func RunPhase5EngineeringQualityBenchmark(ctx context.Context, benchmarksDir str
 	}
 
 	gateDecision := EvaluatePhase5ReleaseGate(metrics)
-
-	// Optional Part F: Independent multi-language real-world intelligence benchmark (when present).
-	var indReport *IndependentIntelligenceReport
-	indDir := filepath.Join(filepath.Dir(benchmarksDir), "benchmarks_independent")
-	if info, serr := os.Stat(indDir); serr == nil && info.IsDir() {
-		liveRepoDir := filepath.Dir(filepath.Dir(benchmarksDir))
-		if r, ierr := RunIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir); ierr == nil {
-			indReport = r
-		}
-	}
 
 	return &Phase5BenchmarkReport{
 		EvaluationMode:    EvaluationModePhase5Quality,

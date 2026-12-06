@@ -22,83 +22,6 @@ import (
 // engineering intelligence benchmark suite.
 const EvaluationModeIndependentRealWorld = "independent_realworld_intelligence_benchmark"
 
-// IndependentTargetSpec declares one labeled ground-truth expectation in an independent project.
-type IndependentTargetSpec struct {
-	ID       string   `json:"id"`
-	Kind     string   `json:"kind"` // requirement_omission | functional_gap | architecture_insight
-	File     string   `json:"file"`
-	Keywords []string `json:"keywords"`
-}
-
-// IndependentRegressionSpec declares a live source-code regression mutation used to measure
-// incremental Knowledge Graph + impact + discovery regression detection.
-type IndependentRegressionSpec struct {
-	ID                     string   `json:"id"`
-	File                   string   `json:"file"`
-	OldSnippet             string   `json:"old_snippet"`
-	NewSnippet             string   `json:"new_snippet"`
-	ExpectedBlastModules   []string `json:"expected_blast_modules"`
-	ExpectedSignalKeywords []string `json:"expected_signal_keywords"`
-}
-
-// IndependentProjectManifest is loaded from benchmark_manifest.json inside each independent project.
-type IndependentProjectManifest struct {
-	ProjectID            string                      `json:"project_id"`
-	Language             string                      `json:"language"`
-	Description          string                      `json:"description"`
-	ControlFiles         []string                    `json:"control_files"`
-	ImpactTargetFiles    []string                    `json:"impact_target_files"`
-	ExpectedBlastModules []string                    `json:"expected_blast_modules"`
-	Targets              []IndependentTargetSpec     `json:"targets"`
-	Regressions          []IndependentRegressionSpec `json:"regressions"`
-}
-
-// IndependentProjectResult records measured metrics for one independent real-world project.
-type IndependentProjectResult struct {
-	ProjectID                     string   `json:"project_id"`
-	Language                      string   `json:"language"`
-	IsLiveProductionCode          bool     `json:"is_live_production_code,omitempty"`
-	IndexedFiles                  int      `json:"indexed_files"`
-	IndexedNodes                  int      `json:"indexed_nodes"`
-	RequirementOmissionsTotal     int      `json:"requirement_omissions_total"`
-	RequirementOmissionsMatched   int      `json:"requirement_omissions_matched"`
-	FunctionalGapsTotal           int      `json:"functional_gaps_total"`
-	FunctionalGapsMatched         int      `json:"functional_gaps_matched"`
-	ArchitectureInsightsTotal     int      `json:"architecture_insights_total"`
-	ArchitectureInsightsMatched   int      `json:"architecture_insights_matched"`
-	EmittedRecommendations        int      `json:"emitted_recommendations"`
-	UsefulRecommendations         int      `json:"useful_recommendations"`
-	AcceptedRecommendations       int      `json:"accepted_recommendations"`
-	ControlFilesTotal             int      `json:"control_files_total"`
-	ControlFilesFlagged           int      `json:"control_files_flagged"`
-	EvidenceRefsTotal             int      `json:"evidence_refs_total"`
-	EvidenceRefsVerified          int      `json:"evidence_refs_verified"`
-	RegressionsTotal              int      `json:"regressions_total"`
-	RegressionsDetected           int      `json:"regressions_detected"`
-	CostUSD                       float64  `json:"cost_usd"`
-	LatencyMs                     int64    `json:"latency_ms"`
-	MissedTargetIDs               []string `json:"missed_target_ids,omitempty"`
-	FlaggedControlFiles           []string `json:"flagged_control_files,omitempty"`
-}
-
-// IndependentIntelligenceReport aggregates all 10 required engineering intelligence metrics
-// across independent multi-language projects and live production codebase packages.
-type IndependentIntelligenceReport struct {
-	EvaluationMode                string                     `json:"evaluation_mode"`
-	GeneratedAt                   time.Time                  `json:"generated_at"`
-	Projects                      []IndependentProjectResult `json:"projects"`
-	RequirementOmissionRecall     float64                    `json:"requirement_omission_recall"`
-	FunctionalCompletenessRecall  float64                    `json:"functional_completeness_recall"`
-	ArchitectureInsightQuality    float64                    `json:"architecture_insight_quality"`
-	UsefulRecommendationPrecision float64                    `json:"useful_recommendation_precision"`
-	FalsePositiveRate             float64                    `json:"false_positive_rate"`
-	EvidenceAccuracy              float64                    `json:"evidence_accuracy"`
-	RecommendationAcceptanceRate  float64                    `json:"recommendation_acceptance_rate"`
-	RegressionDetectionRate       float64                    `json:"regression_detection_rate"`
-	TotalCostUSD                  float64                    `json:"total_cost_usd"`
-	TotalLatencyMs                int64                      `json:"total_latency_ms"`
-}
-
 // RunIndependentIntelligenceBenchmark executes CrossVerify's real static intelligence pipeline
 // (SyncGraph -> BuildUnderstanding -> RunDiscovery -> AnalyzeImpact -> incremental regression delta)
 // across all independent project directories in independentDir, plus real production Go packages
@@ -141,7 +64,11 @@ func RunIndependentIntelligenceBenchmark(
 	}
 
 	if liveRepoDir != "" {
-		if liveRes, ok, lerr := evaluateLiveProductionCodebase(ctx, liveRepoDir); lerr == nil && ok {
+		liveRes, ok, lerr := evaluateLiveProductionCodebase(ctx, liveRepoDir)
+		if lerr != nil {
+			return nil, fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, lerr)
+		}
+		if ok {
 			report.Projects = append(report.Projects, liveRes)
 		}
 	}
@@ -254,7 +181,6 @@ func evaluateIndependentProject(ctx context.Context, projDir string) (Independen
 
 	// 3. Evaluate Requirement Omission, Functional Completeness, and Architecture Insight targets.
 	allDiscItems := append(append([]types.DiscoveryOpportunity{}, discRes.Opportunities...), discRes.EvolutionRisks...)
-	impactBlob := strings.ToLower(strings.Join(impactReport.RelatedModules.AffectedItems, " ") + " " + impactReport.RelatedModules.Summary)
 
 	for _, tgt := range manifest.Targets {
 		switch tgt.Kind {
@@ -265,7 +191,7 @@ func evaluateIndependentProject(ctx context.Context, projDir string) (Independen
 		case "architecture_insight":
 			res.ArchitectureInsightsTotal++
 		}
-		matched := matchesIndependentTarget(tgt, allDiscItems, understanding, impactBlob)
+		matched := matchesIndependentTarget(tgt, allDiscItems, understanding)
 		if matched {
 			switch tgt.Kind {
 			case "requirement_omission":
@@ -280,37 +206,24 @@ func evaluateIndependentProject(ctx context.Context, projDir string) (Independen
 		}
 	}
 
-	// Also verify blast-radius module coverage if declared.
-	if len(manifest.ExpectedBlastModules) > 0 {
-		for _, wantMod := range manifest.ExpectedBlastModules {
-			res.ArchitectureInsightsTotal++
-			if strings.Contains(impactBlob, strings.ToLower(wantMod)) {
-				res.ArchitectureInsightsMatched++
-			} else {
-				res.MissedTargetIDs = append(res.MissedTargetIDs, "BLAST:"+wantMod)
-			}
+	// Score blast-radius module coverage separately from architecture discovery insights.
+	for _, wantMod := range manifest.ExpectedBlastModules {
+		res.BlastRadiusTotal++
+		if matchesBlastModule(impactReport.RelatedModules.AffectedItems, wantMod) {
+			res.BlastRadiusMatched++
+		} else {
+			res.MissedTargetIDs = append(res.MissedTargetIDs, "BLAST:"+wantMod)
 		}
 	}
 
-	// 4. Evaluate Useful Recommendation Precision and Recommendation Acceptance Rate.
+	// 4. Evaluate Useful Recommendation Precision and Recommendation Acceptance Rate
+	// against the independently authored project oracle rubric.
 	res.EmittedRecommendations = len(discRes.Opportunities)
 	for _, opp := range discRes.Opportunities {
-		hitsControlOnly := oppTouchesControlOnly(opp, controlSet)
-		refsValid := len(opp.EvidenceRefs) > 0
-		for _, ref := range opp.EvidenceRefs {
-			if !verifyEvidenceRefOnDisk(sb, wsDir, ref) {
-				refsValid = false
-				break
-			}
-		}
-		useful := !hitsControlOnly && refsValid && strings.TrimSpace(opp.WhatIsMissing) != ""
+		useful, accepted := scoreRecommendationAgainstOracle(opp, sb, wsDir, controlSet, manifest.RecommendationOracle)
 		if useful {
 			res.UsefulRecommendations++
 		}
-		accepted := useful &&
-			strings.TrimSpace(opp.RecommendedSolution) != "" &&
-			opp.Classification.IsValid() &&
-			opp.EpistemicTier.IsValid()
 		if accepted {
 			res.AcceptedRecommendations++
 		}
@@ -338,13 +251,28 @@ func evaluateIndependentProject(ctx context.Context, projDir string) (Independen
 // so the benchmark includes non-synthetic real-world multi-package production Go source code.
 func evaluateLiveProductionCodebase(ctx context.Context, liveRepoDir string) (IndependentProjectResult, bool, error) {
 	goModPath := filepath.Join(liveRepoDir, "go.mod")
-	if _, err := os.Stat(goModPath); err != nil {
-		return IndependentProjectResult{}, false, nil
+	goModInfo, err := os.Stat(goModPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return IndependentProjectResult{}, false, nil
+		}
+		return IndependentProjectResult{}, false, fmt.Errorf("stat go.mod: %w", err)
+	}
+	if goModInfo.IsDir() {
+		return IndependentProjectResult{}, false, fmt.Errorf("go.mod path %q is a directory", goModPath)
 	}
 	prodPkgs := []string{"internal/pathutil", "internal/config", "internal/transport"}
 	for _, pkg := range prodPkgs {
-		if _, err := os.Stat(filepath.Join(liveRepoDir, filepath.FromSlash(pkg))); err != nil {
-			return IndependentProjectResult{}, false, nil
+		pkgPath := filepath.Join(liveRepoDir, filepath.FromSlash(pkg))
+		pInfo, serr := os.Stat(pkgPath)
+		if serr != nil {
+			if os.IsNotExist(serr) {
+				return IndependentProjectResult{}, false, nil
+			}
+			return IndependentProjectResult{}, false, fmt.Errorf("stat live package %s: %w", pkg, serr)
+		}
+		if !pInfo.IsDir() {
+			return IndependentProjectResult{}, false, fmt.Errorf("live package %s is not a directory", pkg)
 		}
 	}
 
@@ -355,8 +283,12 @@ func evaluateLiveProductionCodebase(ctx context.Context, liveRepoDir string) (In
 	}
 	defer os.RemoveAll(tmpDir)
 
-	if data, rerr := os.ReadFile(goModPath); rerr == nil {
-		_ = os.WriteFile(filepath.Join(tmpDir, "go.mod"), data, 0o600)
+	goModData, err := os.ReadFile(goModPath)
+	if err != nil {
+		return IndependentProjectResult{}, false, fmt.Errorf("read go.mod: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), goModData, 0o600); err != nil {
+		return IndependentProjectResult{}, false, fmt.Errorf("write temp go.mod: %w", err)
 	}
 	for _, pkg := range prodPkgs {
 		srcDir := filepath.Join(liveRepoDir, filepath.FromSlash(pkg))
@@ -399,22 +331,47 @@ func evaluateLiveProductionCodebase(ctx context.Context, liveRepoDir string) (In
 	}
 
 	res := IndependentProjectResult{
-		ProjectID:                 "04_live_go_production_packages",
-		Language:                  "go",
-		IsLiveProductionCode:      true,
-		IndexedFiles:              len(graph.Files),
-		IndexedNodes:              len(graph.Nodes),
-		ArchitectureInsightsTotal: 1,
-		ControlFilesTotal:         1,
-		RegressionsTotal:          1,
+		ProjectID:            "04_live_go_production_packages",
+		Language:             "go",
+		IsLiveProductionCode: true,
+		IndexedFiles:         len(graph.Files),
+		IndexedNodes:         len(graph.Nodes),
+		ControlFilesTotal:    1,
+		RegressionsTotal:     1,
 	}
 
-	// Verify real cross-package blast radius: internal/config imports internal/pathutil.
-	impactBlob := strings.ToLower(strings.Join(impactReport.RelatedModules.AffectedItems, " ") + " " + impactReport.RelatedModules.Summary)
-	if strings.Contains(impactBlob, "internal/config") {
-		res.ArchitectureInsightsMatched = 1
+	// Score real cross-package blast radius separately from discovery architecture insights:
+	// internal/config imports internal/pathutil.
+	res.BlastRadiusTotal = 1
+	if matchesBlastModule(impactReport.RelatedModules.AffectedItems, "internal/config") {
+		res.BlastRadiusMatched = 1
 	} else {
 		res.MissedTargetIDs = append(res.MissedTargetIDs, "LIVE-BLAST:internal/config")
+	}
+
+	// Evaluate separately authored architecture discovery targets on the live production packages.
+	allDiscItems := append(append([]types.DiscoveryOpportunity{}, discRes.Opportunities...), discRes.EvolutionRisks...)
+	for _, tgt := range liveGoProductionTargets() {
+		switch tgt.Kind {
+		case "requirement_omission":
+			res.RequirementOmissionsTotal++
+		case "functional_gap":
+			res.FunctionalGapsTotal++
+		case "architecture_insight":
+			res.ArchitectureInsightsTotal++
+		}
+		if matchesIndependentTarget(tgt, allDiscItems, understanding) {
+			switch tgt.Kind {
+			case "requirement_omission":
+				res.RequirementOmissionsMatched++
+			case "functional_gap":
+				res.FunctionalGapsMatched++
+			case "architecture_insight":
+				res.ArchitectureInsightsMatched++
+			}
+		} else {
+			res.MissedTargetIDs = append(res.MissedTargetIDs, tgt.ID)
+		}
 	}
 
 	// Verify 100% live evidence accuracy across all emitted citations on production code.
@@ -427,6 +384,7 @@ func evaluateLiveProductionCodebase(ctx context.Context, liveRepoDir string) (In
 	}
 
 	// Verify clean production utility internal/pathutil/pathutil.go is not spuriously flagged as a defect.
+	controlSet := map[string]bool{"internal/pathutil/pathutil.go": true}
 	for _, opp := range discRes.Opportunities {
 		if opp.Classification == types.DiscoveryConfirmedDefect {
 			for _, ref := range opp.EvidenceRefs {
@@ -438,20 +396,16 @@ func evaluateLiveProductionCodebase(ctx context.Context, liveRepoDir string) (In
 		}
 	}
 
+	// Score recommendation usefulness and acceptance against the separately authored live Go oracle.
+	liveOracle := liveGoProductionRecommendationOracle()
 	res.EmittedRecommendations = len(discRes.Opportunities)
 	for _, opp := range discRes.Opportunities {
-		refsValid := len(opp.EvidenceRefs) > 0
-		for _, ref := range opp.EvidenceRefs {
-			if !verifyEvidenceRefOnDisk(sb, tmpDir, ref) {
-				refsValid = false
-				break
-			}
-		}
-		if refsValid && strings.TrimSpace(opp.WhatIsMissing) != "" {
+		useful, accepted := scoreRecommendationAgainstOracle(opp, sb, tmpDir, controlSet, liveOracle)
+		if useful {
 			res.UsefulRecommendations++
-			if strings.TrimSpace(opp.RecommendedSolution) != "" && opp.Classification.IsValid() && opp.EpistemicTier.IsValid() {
-				res.AcceptedRecommendations++
-			}
+		}
+		if accepted {
+			res.AcceptedRecommendations++
 		}
 	}
 
@@ -582,47 +536,270 @@ func runRegressionDetectionProbe(
 	return signalFound && blastOK, nil
 }
 
+func liveGoProductionTargets() []IndependentTargetSpec {
+	return []IndependentTargetSpec{
+		{
+			ID:                  "ARCH-LIVE-1",
+			Kind:                "architecture_insight",
+			File:                "internal/config/config.go",
+			AllowedPerspectives: []string{string(types.PerspectiveArchitecture), string(types.PerspectiveMaintainability)},
+			Keywords:            []string{"monolithic module", "concentrates high code volume", "high code volume", "maintainability decay"},
+		},
+	}
+}
+
+func liveGoProductionRecommendationOracle() []RecommendationOracleRule {
+	return []RecommendationOracleRule{
+		{
+			ID:                  "ORC-LIVE-01",
+			File:                "internal/config/",
+			AllowedPerspectives: []string{string(types.PerspectiveCodeQuality)},
+			Keywords:            []string{"simplification opportunity", "nesting depth", "parameters"},
+			Useful:              true,
+			Acceptable:          true,
+			Rationale:           "Actionable complexity reduction in policy validation logic.",
+		},
+		{
+			ID:                  "ORC-LIVE-02",
+			File:                "internal/config/",
+			AllowedPerspectives: []string{string(types.PerspectiveCodeQuality)},
+			Keywords:            []string{"oversized source file", "modular decomposition"},
+			Useful:              true,
+			Acceptable:          true,
+			Rationale:           "Actionable file decomposition for large multi-responsibility config/policy files.",
+		},
+		{
+			ID:                  "ORC-LIVE-03",
+			File:                "internal/config/",
+			AllowedPerspectives: []string{string(types.PerspectiveMaintainability)},
+			Keywords:            []string{"monolithic module", "concentrates high code volume"},
+			Useful:              true,
+			Acceptable:          true,
+			Rationale:           "Actionable structural boundary insight on internal/config volume concentration.",
+		},
+		{
+			ID:                  "ORC-LIVE-04",
+			File:                "internal/config/",
+			AllowedPerspectives: []string{string(types.PerspectiveCompatibility)},
+			Keywords:            []string{"compatibility/contract tests", "golden schema"},
+			Useful:              true,
+			Acceptable:          false,
+			Rationale:           "Useful optional config schema contract hardening, deferred since unit tests already cover config.",
+		},
+		{
+			ID:                  "ORC-LIVE-05",
+			File:                "internal/",
+			AllowedPerspectives: []string{string(types.PerspectivePerformance)},
+			Keywords:            []string{"lacks benchmark coverage", "zero benchmark* tests"},
+			Useful:              true,
+			Acceptable:          false,
+			Rationale:           "Useful optional benchmark observation; config loading and DTO packages are not hot-path bottlenecks.",
+		},
+		{
+			ID:                  "ORC-LIVE-06",
+			File:                "internal/config/",
+			AllowedPerspectives: []string{string(types.PerspectiveExtensibility)},
+			Keywords:            []string{"concrete-only boundary", "lacks interface abstractions"},
+			Useful:              true,
+			Acceptable:          false,
+			Rationale:           "Optional abstraction suggestion on config structs; useful context but not immediately accepted.",
+		},
+		{
+			ID:                  "ORC-LIVE-07",
+			File:                "internal/transport/",
+			AllowedPerspectives: []string{string(types.PerspectiveExtensibility)},
+			Keywords:            []string{"concrete-only boundary", "lacks interface abstractions"},
+			Useful:              false,
+			Acceptable:          false,
+			Rationale:           "Transport DTO package intentionally exports serializable concrete structs rather than interfaces.",
+		},
+		{
+			ID:                  "ORC-LIVE-08",
+			File:                "internal/",
+			AllowedPerspectives: []string{string(types.PerspectiveProductOpportunities)},
+			Keywords:            []string{"expose internal capabilities", "public cli/api surface"},
+			Useful:              false,
+			Acceptable:          false,
+			Rationale:           "Internal utility, config, and DTO packages should not be exposed as direct external surfaces.",
+		},
+	}
+}
+
+func scoreRecommendationAgainstOracle(
+	opp types.DiscoveryOpportunity,
+	sb *sandbox.Sandbox,
+	wsDir string,
+	controlSet map[string]bool,
+	oracle []RecommendationOracleRule,
+) (useful bool, accepted bool) {
+	if len(opp.EvidenceRefs) == 0 || len(oracle) == 0 {
+		return false, false
+	}
+	if oppTouchesControlOnly(opp, controlSet) {
+		return false, false
+	}
+	for _, ref := range opp.EvidenceRefs {
+		if !verifyEvidenceRefOnDisk(sb, wsDir, ref) {
+			return false, false
+		}
+	}
+	blob := strings.ToLower(opp.Title + " " + opp.WhatIsMissing + " " + opp.WhyItMatters + " " + opp.RecommendedSolution)
+
+	matchedUseful := false
+	matchedAcceptable := false
+	for _, rule := range oracle {
+		if !recommendationMatchesOracleRule(opp, blob, rule) {
+			continue
+		}
+		if !rule.Useful {
+			// Explicit negative judgment vetoes usefulness and acceptance.
+			return false, false
+		}
+		matchedUseful = true
+		if rule.Acceptable {
+			matchedAcceptable = true
+		}
+	}
+	if !matchedUseful {
+		return false, false
+	}
+	useful = true
+	accepted = matchedAcceptable &&
+		strings.TrimSpace(opp.WhatIsMissing) != "" &&
+		strings.TrimSpace(opp.RecommendedSolution) != "" &&
+		opp.Classification.IsValid() &&
+		opp.EpistemicTier.IsValid()
+	return useful, accepted
+}
+
+func recommendationMatchesOracleRule(opp types.DiscoveryOpportunity, blob string, rule RecommendationOracleRule) bool {
+	if len(rule.AllowedPerspectives) > 0 && !perspectiveAllowed(string(opp.Perspective), rule.AllowedPerspectives) {
+		return false
+	}
+	if strings.TrimSpace(rule.File) != "" && !evidenceRefsMatchPath(opp.EvidenceRefs, rule.File) {
+		return false
+	}
+	return containsAnyKeyword(blob, rule.Keywords)
+}
+
+func defaultAllowedPerspectivesForTargetKind(kind string) []string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "architecture_insight":
+		return []string{
+			string(types.PerspectiveArchitecture),
+			string(types.PerspectiveMaintainability),
+			string(types.PerspectivePerformance),
+		}
+	case "requirement_omission":
+		return []string{
+			"requirement",
+			string(types.PerspectiveFunctionalCompleteness),
+			string(types.PerspectiveUserExperience),
+		}
+	case "functional_gap":
+		return []string{
+			string(types.PerspectiveFunctionalCompleteness),
+			string(types.PerspectiveReliability),
+			"error_handling",
+			string(types.PerspectiveUserExperience),
+		}
+	default:
+		return nil
+	}
+}
+
+func perspectiveAllowed(persp string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	p := strings.ToLower(strings.TrimSpace(persp))
+	for _, cand := range allowed {
+		if p == strings.ToLower(strings.TrimSpace(cand)) {
+			return true
+		}
+	}
+	return false
+}
+
+func evidenceRefsMatchPath(refs []string, targetPath string) bool {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return true
+	}
+	isPrefix := strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, "\\")
+	want := normBenchPath(trimmed)
+	if want == "" {
+		return true
+	}
+	for _, ref := range refs {
+		p := normBenchPath(intel.ParseCitationPath(ref))
+		if p == "" {
+			continue
+		}
+		if p == want {
+			return true
+		}
+		if isPrefix && strings.HasPrefix(p, want+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAnyKeyword(blob string, keywords []string) bool {
+	for _, kw := range keywords {
+		kwLow := strings.ToLower(strings.TrimSpace(kw))
+		if kwLow != "" && strings.Contains(blob, kwLow) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesBlastModule(affectedItems []string, wantMod string) bool {
+	want := normBenchPath(wantMod)
+	if want == "" {
+		return false
+	}
+	for _, item := range affectedItems {
+		norm := normBenchPath(item)
+		if strings.EqualFold(norm, want) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesIndependentTarget(
 	tgt IndependentTargetSpec,
 	items []types.DiscoveryOpportunity,
 	understanding types.ProjectUnderstanding,
-	impactBlob string,
 ) bool {
-	targetFile := normBenchPath(tgt.File)
+	allowedPersps := tgt.AllowedPerspectives
+	if len(allowedPersps) == 0 {
+		allowedPersps = defaultAllowedPerspectivesForTargetKind(tgt.Kind)
+	}
+
 	for _, item := range items {
-		fileMatch := targetFile == ""
-		if !fileMatch {
-			for _, ref := range item.EvidenceRefs {
-				if normBenchPath(intel.ParseCitationPath(ref)) == targetFile {
-					fileMatch = true
-					break
-				}
-			}
-		}
-		if !fileMatch {
+		if !perspectiveAllowed(string(item.Perspective), allowedPersps) {
 			continue
 		}
-		blob := strings.ToLower(item.Title + " " + item.WhatIsMissing + " " + item.WhyItMatters + " " + item.RecommendedSolution + " " + string(item.Perspective))
-		for _, kw := range tgt.Keywords {
-			if strings.Contains(blob, strings.ToLower(kw)) {
-				return true
-			}
+		if !evidenceRefsMatchPath(item.EvidenceRefs, tgt.File) {
+			continue
 		}
-	}
-	if tgt.Kind == "architecture_insight" && impactBlob != "" {
-		for _, kw := range tgt.Keywords {
-			if strings.Contains(impactBlob, strings.ToLower(kw)) {
-				return true
-			}
+		blob := strings.ToLower(item.Title + " " + item.WhatIsMissing + " " + item.WhyItMatters + " " + item.RecommendedSolution)
+		if containsAnyKeyword(blob, tgt.Keywords) {
+			return true
 		}
 	}
 	if tgt.Kind == "requirement_omission" {
 		for _, gap := range understanding.KnownGaps {
-			blob := strings.ToLower(gap.Statement + " " + strings.Join(gap.EvidenceRefs, " "))
-			for _, kw := range tgt.Keywords {
-				if strings.Contains(blob, strings.ToLower(kw)) {
-					return true
-				}
+			if !evidenceRefsMatchPath(gap.EvidenceRefs, tgt.File) {
+				continue
+			}
+			blob := strings.ToLower(gap.Statement)
+			if containsAnyKeyword(blob, tgt.Keywords) {
+				return true
 			}
 		}
 	}
@@ -666,7 +843,7 @@ func verifyEvidenceRefOnDisk(sb *sandbox.Sandbox, wsDir, rawRef string) bool {
 		return false
 	}
 	relPath := normBenchPath(intel.ParseCitationPath(trimmed))
-	if relPath == "" || sb.IsSensitivePath(relPath) {
+	if relPath == "" || (sb != nil && sb.IsSensitivePath(relPath)) {
 		return false
 	}
 	full := filepath.Join(wsDir, filepath.FromSlash(relPath))
@@ -804,6 +981,7 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 		reqTotal, reqHit         int
 		funcTotal, funcHit       int
 		archTotal, archHit       int
+		blastTotal, blastHit     int
 		recTotal, recUse, recAcc int
 		ctrlTotal, ctrlFlag      int
 		evTotal, evVerified      int
@@ -816,6 +994,8 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 		funcHit += p.FunctionalGapsMatched
 		archTotal += p.ArchitectureInsightsTotal
 		archHit += p.ArchitectureInsightsMatched
+		blastTotal += p.BlastRadiusTotal
+		blastHit += p.BlastRadiusMatched
 		recTotal += p.EmittedRecommendations
 		recUse += p.UsefulRecommendations
 		recAcc += p.AcceptedRecommendations
@@ -831,6 +1011,7 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 	r.RequirementOmissionRecall = safeBenchRatio(reqHit, reqTotal)
 	r.FunctionalCompletenessRecall = safeBenchRatio(funcHit, funcTotal)
 	r.ArchitectureInsightQuality = safeBenchRatio(archHit, archTotal)
+	r.BlastRadiusRecall = safeBenchRatio(blastHit, blastTotal)
 	r.UsefulRecommendationPrecision = safeBenchRatio(recUse, recTotal)
 	if ctrlTotal > 0 {
 		r.FalsePositiveRate = float64(ctrlFlag) / float64(ctrlTotal)

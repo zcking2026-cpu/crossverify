@@ -17,31 +17,180 @@
       "id": "REQ-INV-1",
       "kind": "requirement_omission",
       "file": "pkg/domain/invoice.go",
-      "keywords": ["todo", "refund", "proration", "incomplete"]
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["proration", "partial refund", "unfinished requirement"]
     },
     {
       "id": "FUNC-INV-1",
       "kind": "functional_gap",
       "file": "pkg/transport/http_handler.go",
-      "keywords": ["not implemented", "stub", "panic", "refund"]
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unimplemented stub", "not implemented", "handlerefund"]
     },
     {
       "id": "FUNC-INV-2",
       "kind": "functional_gap",
       "file": "pkg/storage/repo.go",
-      "keywords": ["error", "ignored", "discard", "writefile", "teardown", "close"]
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["ignored error", "discards the error", "writefile"]
     },
     {
       "id": "FUNC-INV-3",
       "kind": "functional_gap",
       "file": "pkg/transport/http_handler.go",
-      "keywords": ["body", "maxbytes", "unbounded", "500", "internal error"]
+      "allowed_perspectives": ["reliability", "user_experience"],
+      "keywords": ["without size limit", "maxbytesreader", "oversized", "raw internal error"]
     },
     {
       "id": "ARCH-INV-1",
       "kind": "architecture_insight",
       "file": "pkg/domain/invoice.go",
-      "keywords": ["layer", "transport", "coupling", "boundary", "dependency"]
+      "allowed_perspectives": ["architecture"],
+      "keywords": ["boundary violation", "outer layer", "inverting clean dependency", "architectural layering"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-INV-01",
+      "file": "pkg/storage/repo.go",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["ignored error", "writefile", "blank identifier"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Confirmed defect: discarded os.WriteFile error can silently lose persisted invoices."
+    },
+    {
+      "id": "ORC-INV-02",
+      "file": "pkg/transport/http_handler.go",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["without size limit", "maxbytesreader", "oversized"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable HTTP reliability hardening against unbounded request body reads."
+    },
+    {
+      "id": "ORC-INV-03",
+      "file": "pkg/transport/http_handler.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unimplemented stub", "not implemented", "handlerefund"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: HandleRefund panics at runtime with not implemented."
+    },
+    {
+      "id": "ORC-INV-04",
+      "file": "pkg/transport/http_handler.go",
+      "allowed_perspectives": ["user_experience"],
+      "keywords": ["raw internal error", "err.error()", "http 5xx"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable API ergonomics fix to stop leaking raw internal error strings."
+    },
+    {
+      "id": "ORC-INV-05",
+      "file": "pkg/domain/invoice.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["proration", "partial refund", "unfinished requirement"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: partial refund proration TODO tracked in domain logic."
+    },
+    {
+      "id": "ORC-INV-06",
+      "file": "pkg/domain/invoice.go",
+      "allowed_perspectives": ["architecture"],
+      "keywords": ["boundary violation", "outer layer", "inverting clean dependency"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Critical layering fix: core domain package must not import HTTP transport."
+    },
+    {
+      "id": "ORC-INV-07",
+      "file": "cmd/invoiced/main.go",
+      "allowed_perspectives": ["user_experience"],
+      "keywords": ["help/usage guidance", "os.args", "--help"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Explicitly required by docs/requirements.md: invoiced CLI needs --help usage output."
+    },
+    {
+      "id": "ORC-INV-08",
+      "file": "docs/requirements.md",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unmatched documented requirement", "--help", "--port"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Real requirement omission for invoiced CLI flags."
+    },
+    {
+      "id": "ORC-INV-09",
+      "file": "pkg/transport/http_handler.go",
+      "allowed_perspectives": ["reliability", "maintainability", "user_experience"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "HTTP handler module has zero automated tests."
+    },
+    {
+      "id": "ORC-INV-10",
+      "file": "pkg/storage/repo.go",
+      "allowed_perspectives": ["reliability", "maintainability"],
+      "keywords": ["untested module", "zero test files"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "File persistence module has zero automated tests."
+    },
+    {
+      "id": "ORC-INV-11",
+      "file": "pkg/domain/invoice.go",
+      "allowed_perspectives": ["reliability", "maintainability"],
+      "keywords": ["untested module", "zero test files"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Core domain invoice calculation module has zero automated tests."
+    },
+    {
+      "id": "ORC-INV-12",
+      "file": "cmd/invoiced/main.go",
+      "allowed_perspectives": ["maintainability", "user_experience"],
+      "keywords": ["zero test files", "error-feedback tests"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "CLI entrypoint has zero automated tests."
+    },
+    {
+      "id": "ORC-INV-13",
+      "file": "pkg/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional contract-test awareness, deferred behind functional defects and baseline unit tests."
+    },
+    {
+      "id": "ORC-INV-14",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional micro-benchmark observation; not accepted for immediate remediation."
+    },
+    {
+      "id": "ORC-INV-15",
+      "file": "pkg/",
+      "allowed_perspectives": ["extensibility"],
+      "keywords": ["concrete-only boundary", "lacks interface abstractions"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Optional interface abstraction hint on concrete domain/DTO types; not accepted immediately."
+    },
+    {
+      "id": "ORC-INV-16",
+      "allowed_perspectives": ["product_opportunities"],
+      "keywords": ["expose internal capabilities", "public cli/api surface"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Internal domain and utility packages are already fronted by pkg/transport and should not be exposed directly."
     }
   ],
   "regressions": [

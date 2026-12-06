@@ -1,10 +1,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -334,6 +338,174 @@ func OperatorConfigPath() (string, error) {
 		return "", fmt.Errorf("operator config path is not absolute: %q", p)
 	}
 	return filepath.Clean(p), nil
+}
+
+var (
+	// ErrGitPolicyConflict indicates conflicting Git hook policy environment settings.
+	ErrGitPolicyConflict = errors.New("CONFIG_CONFLICT")
+	// ErrGitPolicyInvalid indicates invalid Git hook policy configuration or environment settings.
+	ErrGitPolicyInvalid = errors.New("CONFIG_INVALID")
+)
+
+// EffectiveGitPolicy holds the resolved operator Git hook policy for a single evaluation.
+type EffectiveGitPolicy struct {
+	GitPolicyConfig
+	PassTTL      time.Duration
+	HumanTTL     time.Duration
+	ConfigSource string
+}
+
+// ResolveEffectiveGitPolicy resolves operator Git policy from environment variables
+// and the optional absolute operator config.yaml path, failing closed on conflicting
+// or invalid settings. Mode precedence: non-conflicting env > operator config > protected default.
+func ResolveEffectiveGitPolicy(policyConfigPath string) (EffectiveGitPolicy, error) {
+	rawHookMode := strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MODE"))
+	strictEnv := strings.TrimSpace(os.Getenv("CROSSVERIFY_STRICT_COMMIT_GATE")) == "1"
+
+	// 1. Check conflicting env settings FIRST.
+	if rawHookMode != "" && !strings.EqualFold(rawHookMode, GitPolicyModeStrict) && strictEnv {
+		return EffectiveGitPolicy{}, fmt.Errorf("%w: conflicting CROSSVERIFY_HOOK_MODE and CROSSVERIFY_STRICT_COMMIT_GATE=1; failing closed.", ErrGitPolicyConflict)
+	}
+
+	// 2. Validate CROSSVERIFY_HOOK_MODE if set.
+	envMode, err := ValidateGitPolicyMode(rawHookMode)
+	if err != nil {
+		return EffectiveGitPolicy{}, fmt.Errorf("%w: invalid CROSSVERIFY_HOOK_MODE: %v; failing closed.", ErrGitPolicyInvalid, err)
+	}
+	if envMode == "" && strictEnv {
+		envMode = GitPolicyModeStrict
+	}
+
+	// 3. Validate and load operator config if path is provided.
+	var cfg *Config
+	configSource := ""
+	trimmedPath := strings.TrimSpace(policyConfigPath)
+	if trimmedPath != "" {
+		if !filepath.IsAbs(trimmedPath) {
+			return EffectiveGitPolicy{}, fmt.Errorf("%w: operator policy config path %q must be absolute; failing closed.", ErrGitPolicyInvalid, trimmedPath)
+		}
+		rawCfg, loadErr := LoadRaw(trimmedPath)
+		if loadErr != nil {
+			if !errors.Is(loadErr, os.ErrNotExist) {
+				return EffectiveGitPolicy{}, fmt.Errorf("%w: failed loading operator config %q: %v; failing closed.", ErrGitPolicyInvalid, trimmedPath, loadErr)
+			}
+		} else {
+			resolvedCfg, _, resErr := rawCfg.Resolve()
+			if resErr != nil {
+				return EffectiveGitPolicy{}, fmt.Errorf("%w: invalid operator config %q: %v; failing closed.", ErrGitPolicyInvalid, trimmedPath, resErr)
+			}
+			cfg = resolvedCfg
+			configSource = filepath.Clean(trimmedPath)
+		}
+	}
+
+	// 4. Mode precedence: non-conflicting env > operator config.yaml > protected default.
+	mode := GitPolicyModeProtected
+	if cfg != nil && cfg.GitPolicy.Mode != "" {
+		mode = cfg.GitPolicy.Mode
+	}
+	if envMode != "" {
+		mode = envMode
+		if configSource == "" {
+			configSource = "env"
+		}
+	}
+	if configSource == "" {
+		configSource = "default"
+	}
+
+	// 5. ProtectedBranches: CROSSVERIFY_PROTECTED_BRANCHES env > config > defaults.
+	var protectedBranches []string
+	if rawEnvBranches := strings.TrimSpace(os.Getenv("CROSSVERIFY_PROTECTED_BRANCHES")); rawEnvBranches != "" {
+		parts := strings.Split(rawEnvBranches, ",")
+		parsed := make([]string, 0, len(parts))
+		for _, p := range parts {
+			parsed = append(parsed, strings.TrimSpace(p))
+		}
+		if verr := ValidateGitPolicy(&GitPolicyConfig{ProtectedBranches: parsed}); verr != nil {
+			return EffectiveGitPolicy{}, fmt.Errorf("%w: invalid CROSSVERIFY_PROTECTED_BRANCHES: %v; failing closed.", ErrGitPolicyInvalid, verr)
+		}
+		protectedBranches = parsed
+	} else if cfg != nil && len(cfg.GitPolicy.ProtectedBranches) > 0 {
+		protectedBranches = append([]string(nil), cfg.GitPolicy.ProtectedBranches...)
+	} else {
+		protectedBranches = DefaultProtectedBranches()
+	}
+
+	// 6. ProtectedRefPatterns from operator config.
+	var protectedRefPatterns []string
+	if cfg != nil && len(cfg.GitPolicy.ProtectedRefPatterns) > 0 {
+		protectedRefPatterns = append([]string(nil), cfg.GitPolicy.ProtectedRefPatterns...)
+	}
+
+	// 7. TTLs: CROSSVERIFY_HOOK_MAX_AGE_MINUTES overrides both; otherwise mode defaults + config.
+	var passTTL, humanTTL time.Duration
+	var passMins, humanMins int
+	if s := strings.TrimSpace(os.Getenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES")); s != "" {
+		if n, convErr := strconv.Atoi(s); convErr == nil && n > 0 {
+			d := time.Duration(n) * time.Minute
+			passTTL = d
+			humanTTL = d
+			passMins = n
+			humanMins = n
+		}
+	}
+	if passTTL == 0 {
+		passMins = DefaultLegacyPassTTLMinutes
+		if mode == GitPolicyModeProtected {
+			passMins = DefaultProtectedPassTTLMinutes
+		}
+		if cfg != nil && cfg.GitPolicy.PassTTLMinutes > 0 {
+			passMins = cfg.GitPolicy.PassTTLMinutes
+		}
+		humanMins = DefaultHumanApprovalTTLMinutes
+		if cfg != nil && cfg.GitPolicy.HumanApprovalTTLMinutes > 0 {
+			humanMins = cfg.GitPolicy.HumanApprovalTTLMinutes
+		}
+		passTTL = time.Duration(passMins) * time.Minute
+		humanTTL = time.Duration(humanMins) * time.Minute
+	}
+
+	// 8. Non-protected force-push and delete toggles.
+	gateForcePush := false
+	gateDeletes := false
+	if mode == GitPolicyModeStrict {
+		gateForcePush = true
+		gateDeletes = true
+	} else if cfg != nil {
+		gateForcePush = cfg.GitPolicy.GateNonProtectedForcePush
+		gateDeletes = cfg.GitPolicy.GateNonProtectedDeletes
+	}
+
+	return EffectiveGitPolicy{
+		GitPolicyConfig: GitPolicyConfig{
+			Mode:                      mode,
+			ProtectedBranches:         protectedBranches,
+			ProtectedRefPatterns:      protectedRefPatterns,
+			PassTTLMinutes:            passMins,
+			HumanApprovalTTLMinutes:   humanMins,
+			GateNonProtectedForcePush: gateForcePush,
+			GateNonProtectedDeletes:   gateDeletes,
+		},
+		PassTTL:      passTTL,
+		HumanTTL:     humanTTL,
+		ConfigSource: configSource,
+	}, nil
+}
+
+// ExplainEffectiveGitPolicy resolves the effective operator Git hook policy (operator config.yaml
+// + environment overrides, defaulting to protected when unconfigured) and returns a concise
+// summary, or an explicit fail-closed/unavailable message when resolution fails.
+func ExplainEffectiveGitPolicy() string {
+	opPath, opErr := OperatorConfigPath()
+	if opErr != nil {
+		return fmt.Sprintf("unavailable (fail-closed resolving operator config path: %v)", opErr)
+	}
+	eff, err := ResolveEffectiveGitPolicy(opPath)
+	if err != nil {
+		return fmt.Sprintf("fail-closed (%v)", err)
+	}
+	return ExplainGitPolicy(eff.GitPolicyConfig)
 }
 
 // ExplainGitPolicy returns a concise, plain-English summary of what Git operations

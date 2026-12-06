@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -90,6 +91,31 @@ func TestHelperPhase4ConfinedFailSecret(t *testing.T) {
 	}
 	fmt.Fprintln(os.Stderr, "simulated failure with secret sk-testsecret1234567890abcdef token")
 	os.Exit(1)
+}
+
+func TestHelperPhase4ConfinedTamper(t *testing.T) {
+	if os.Getenv("GO_WANT_PHASE4_CONFINED_TAMPER") != "1" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getwd error: %v\n", err)
+		os.Exit(2)
+	}
+	target := os.Getenv("PHASE4_TAMPER_FILE")
+	if target == "" {
+		target = "app.go"
+	}
+	body := os.Getenv("PHASE4_TAMPER_BODY")
+	if body == "" {
+		body = "package app\nfunc Run() string { return \"tampered_in_staging\" }\n"
+	}
+	if err := os.WriteFile(filepath.Join(cwd, filepath.FromSlash(target)), []byte(body), 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "tamper write %s error: %v\n", target, err)
+		os.Exit(3)
+	}
+	fmt.Fprintln(os.Stdout, "tampered staged target and exited 0")
+	os.Exit(0)
 }
 
 func TestHelperPhase4SandboxWrapper(t *testing.T) {
@@ -3402,5 +3428,389 @@ func TestP1DCollaborativePracticalAutonomyAndCancel(t *testing.T) {
 		ExpectedRevision: execResp.Task.Revision,
 	}); cerr == nil {
 		t.Fatalf("expected cancelling PROMOTED execution to fail")
+	}
+}
+
+func TestCancelTaskLeaseSafetyAndStagingPreservation(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
+	cfg.Autonomy.AllowWrites = true
+
+	svc, _, sessionsDir, ws, auditID, task, _ := setupPhase4AuditAndTask(
+		t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+	)
+	canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	origBytes, err := os.ReadFile(filepath.Join(ws, "app.go"))
+	if err != nil {
+		t.Fatalf("read app.go: %v", err)
+	}
+
+	// Plan an attempt and populate its isolated staging directory on disk.
+	planned, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "plan",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{{
+			Path:    "app.go",
+			Action:  "modify",
+			Content: "package app\nfunc Run() string { return \"planned_v2\" }\n",
+		}},
+	})
+	if err != nil || planned.ExecutionPlan == nil {
+		t.Fatalf("Tasks(plan): resp=%+v err=%v", planned, err)
+	}
+	attID := planned.ExecutionPlan.AttemptID
+	curRev := planned.Task.Revision
+	stagingRoot := filepath.Join(sessionsDir, "staging", attID)
+	stagingMarker := filepath.Join(stagingRoot, "work", "marker.txt")
+	if err := os.MkdirAll(filepath.Dir(stagingMarker), 0o700); err != nil {
+		t.Fatalf("mkdir staging marker dir: %v", err)
+	}
+	if err := os.WriteFile(stagingMarker, []byte("keep-while-leased\n"), 0o600); err != nil {
+		t.Fatalf("write staging marker: %v", err)
+	}
+
+	// 1. Cancel MUST be rejected while an active execution lease is held for the attempt,
+	//    and the populated staging directory MUST be preserved intact.
+	activeLease, err := svc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, task.ID, attID, 300)
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "cancel",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        attID,
+		ExpectedRevision: curRev,
+	}); !errors.Is(err, session.ErrWorkspaceLeaseBusy) {
+		t.Fatalf("expected ErrWorkspaceLeaseBusy on cancel while active lease held, got %v", err)
+	}
+	if _, statErr := os.Stat(stagingMarker); statErr != nil {
+		t.Fatalf("populated staging directory must be preserved when cancel is rejected by active lease: %v", statErr)
+	}
+	if err := svc.ExecutionLeaseStore().ReleaseLease(wsHash, attID, activeLease.OwnerToken); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+
+	// 2. Cancel and pause MUST fail closed when lease lookup returns an unexpected/corrupt error,
+	//    and the populated staging directory MUST be preserved intact.
+	leasePath, err := svc.ExecutionLeaseStore().LeasePath(wsHash)
+	if err != nil {
+		t.Fatalf("LeasePath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(leasePath), 0o700); err != nil {
+		t.Fatalf("mkdir locks dir: %v", err)
+	}
+	if err := os.WriteFile(leasePath, []byte("{corrupt-lease-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt lease file: %v", err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "cancel",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        attID,
+		ExpectedRevision: curRev,
+	}); err == nil {
+		t.Fatal("expected cancel to fail closed on corrupt workspace lease file")
+	}
+	if _, statErr := os.Stat(stagingMarker); statErr != nil {
+		t.Fatalf("populated staging directory must be preserved when cancel fails on corrupt lease: %v", statErr)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "pause",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        attID,
+		ExpectedRevision: curRev,
+	}); err == nil {
+		t.Fatal("expected pause to fail closed on corrupt workspace lease file")
+	}
+
+	// 3. Remove corrupt lease file -> cancel succeeds, records CANCELLED in ExecutionHistory,
+	//    and removes the populated isolated staging directory without touching live workspace.
+	if err := os.Remove(leasePath); err != nil {
+		t.Fatalf("remove corrupt lease file: %v", err)
+	}
+	cancelled, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "cancel",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        attID,
+		ExpectedRevision: curRev,
+		Reason:           "lease absent safe cancel",
+	})
+	if err != nil {
+		t.Fatalf("cancel when lease absent failed: %v", err)
+	}
+	if cancelled.ActiveExecution == nil || cancelled.ActiveExecution.Status != types.TaskExecCancelled {
+		t.Fatalf("expected CANCELLED active execution, got %+v", cancelled.ActiveExecution)
+	}
+	if cancelled.Task == nil || len(cancelled.Task.ExecutionHistory) == 0 ||
+		cancelled.Task.ExecutionHistory[len(cancelled.Task.ExecutionHistory)-1].Status != types.TaskExecCancelled {
+		t.Fatalf("expected CANCELLED recorded in ExecutionHistory, got %+v", cancelled.Task)
+	}
+	if _, statErr := os.Stat(stagingRoot); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected populated staging directory removed on successful cancel, stat err=%v", statErr)
+	}
+	if afterWS, _ := os.ReadFile(filepath.Join(ws, "app.go")); string(afterWS) != string(origBytes) {
+		t.Fatalf("cancel modified live workspace: %q", string(afterWS))
+	}
+}
+
+func TestExecuteRechecksTaskRevisionAfterAcquireLease(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+	cfg.Autonomy.AllowWrites = true
+
+	svc, _, sessionsDir, ws, auditID, task, _ := setupPhase4AuditAndTask(
+		t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+	)
+	_, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+
+	// Plan an execution attempt at task.Revision -> planned.Task.Revision.
+	planned, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "plan",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{{
+			Path:    "app.go",
+			Action:  "modify",
+			Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n",
+		}},
+	})
+	if err != nil || planned.ExecutionPlan == nil {
+		t.Fatalf("Tasks(plan): resp=%+v err=%v", planned, err)
+	}
+	plannedAttID := planned.ExecutionPlan.AttemptID
+	plannedRev := planned.Task.Revision
+
+	// Simulate a concurrent task revision change right AFTER execute acquires the workspace lease
+	// and BEFORE execute touches staging (e.g., concurrent metadata update or cancellation race).
+	var injectedCalled atomic.Bool
+	svc.tasks.setOnAfterExecLeaseAcquireFn(func(aID, tID, attID string) error {
+		injectedCalled.Store(true)
+		_, uerr := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "update",
+			AuditID:          aID,
+			TaskID:           tID,
+			ExpectedRevision: plannedRev,
+			Status:           types.TaskInProgress,
+			Reason:           "concurrent revision bump before staging",
+		})
+		return uerr
+	})
+	defer svc.tasks.setOnAfterExecLeaseAcquireFn(nil)
+
+	_, execErr := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		AttemptID:        plannedAttID,
+		ExpectedRevision: plannedRev,
+	})
+	if !injectedCalled.Load() {
+		t.Fatal("expected onAfterExecLeaseAcquireFn to run")
+	}
+	if !errors.Is(execErr, collab.ErrTaskRevisionMismatch) {
+		t.Fatalf("expected collab.ErrTaskRevisionMismatch when task revision changed after AcquireLease, got %v", execErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(sessionsDir, "staging", plannedAttID)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected execute to abort BEFORE creating staging dir, stat err=%v", statErr)
+	}
+	if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("expected workspace lease released cleanly on post-lease revision mismatch, got err=%v", lerr)
+	}
+	if liveBytes, _ := os.ReadFile(filepath.Join(ws, "app.go")); !strings.Contains(string(liveBytes), "bug_v1") {
+		t.Fatalf("expected live workspace untouched, got %q", string(liveBytes))
+	}
+}
+
+func TestStagedTargetIntegrityVerificationRejectsCommandTampering(t *testing.T) {
+	ctx := context.Background()
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("GO_WANT_PHASE4_CONFINED_TAMPER", "1")
+	t.Setenv("PHASE4_TAMPER_FILE", "app.go")
+	t.Setenv("PHASE4_TAMPER_BODY", "package app\nfunc Run() string { return \"tampered_in_staging\" }\n")
+
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
+	cfg.Autonomy.AllowWrites = true
+	cfg.Autonomy.AllowUnconfinedTestSubprocesses = true
+
+	cmds := map[string]types.VerifyCommand{
+		"tamper_pass": {
+			Cmd:            []string{exePath, "-test.run=^TestHelperPhase4ConfinedTamper$"},
+			TimeoutSeconds: 15,
+			ExecutionSafe:  true,
+		},
+	}
+
+	svc, _, sessionsDir, ws, auditID, task, _ := setupPhase4AuditAndTask(
+		t, cfg, []string{"app.go"}, cmds, []string{"tamper_pass"}, types.TaskVerifyServerCommandAndReview,
+	)
+	_, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+
+	_, execErr := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits: []types.FileEditOp{{
+			Path:    "app.go",
+			Action:  "modify",
+			Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n",
+		}},
+		VerifyCommandIDs: []string{"tamper_pass"},
+	})
+	if execErr == nil || !strings.Contains(execErr.Error(), "staged target integrity") {
+		t.Fatalf("expected staged target integrity error when command rewrites staged file and exits 0, got %v", execErr)
+	}
+
+	// Live workspace MUST remain completely untouched (still bug_v1).
+	liveBytes, err := os.ReadFile(filepath.Join(ws, "app.go"))
+	if err != nil {
+		t.Fatalf("read live app.go: %v", err)
+	}
+	if !strings.Contains(string(liveBytes), "bug_v1") {
+		t.Fatalf("tampered staged execution modified live workspace! got %q", string(liveBytes))
+	}
+
+	// Lease must be released, staging cleaned up, and attempt marked FAILED in ExecutionHistory.
+	if _, lerr := svc.ExecutionLeaseStore().LoadLeaseArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("expected workspace lease released after integrity failure, got err=%v", lerr)
+	}
+	gotTask, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+	if err != nil {
+		t.Fatalf("Tasks(get): %v", err)
+	}
+	if gotTask.Task.Status != types.TaskOpen {
+		t.Fatalf("expected task status unchanged (OPEN), got %s", gotTask.Task.Status)
+	}
+	if gotTask.Task.ActiveExecution == nil || gotTask.Task.ActiveExecution.Status != types.TaskExecFailed {
+		t.Fatalf("expected FAILED ActiveExecution after integrity mismatch, got %+v", gotTask.Task.ActiveExecution)
+	}
+	attID := gotTask.Task.ActiveExecution.AttemptID
+	if _, statErr := os.Stat(filepath.Join(sessionsDir, "staging", attID)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected staging dir cleaned up after integrity failure, stat err=%v", statErr)
+	}
+
+	// Also verify direct verifyStagedTargetsIntegrity checks on delete recreation and symlink rejection.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "kept.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatalf("write kept.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "recreated.go"), []byte("back\n"), 0o600); err != nil {
+		t.Fatalf("write recreated.go: %v", err)
+	}
+	if err := verifyStagedTargetsIntegrity(
+		dir,
+		[]types.FileEditOp{{Path: "recreated.go", Action: "delete"}},
+		map[string]string{"recreated.go": sandbox.DeletedFileHashMarker},
+	); err == nil || !strings.Contains(err.Error(), "still exists") {
+		t.Fatalf("expected verifyStagedTargetsIntegrity to reject existing delete target, got %v", err)
+	}
+	symTarget := filepath.Join(dir, "kept.go")
+	symPath := filepath.Join(dir, "sym.go")
+	if err := os.Symlink(symTarget, symPath); err == nil {
+		if err := verifyStagedTargetsIntegrity(
+			dir,
+			[]types.FileEditOp{{Path: "sym.go", Action: "modify", Content: "package app\n"}},
+			map[string]string{"sym.go": types.SHA256Hex([]byte("package app\n"))},
+		); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected verifyStagedTargetsIntegrity to reject symlinked staged target, got %v", err)
+		}
+	}
+}
+
+func TestPermissionSummaryIncludesEffectiveGitAndAutonomyPolicy(t *testing.T) {
+	ctx := context.Background()
+
+	opHome := filepath.Join(t.TempDir(), "op-home")
+	if runtime.GOOS == "windows" {
+		t.Setenv("APPDATA", opHome)
+		t.Setenv("USERPROFILE", opHome)
+	} else {
+		t.Setenv("HOME", opHome)
+	}
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+	t.Setenv("CROSSVERIFY_PROTECTED_BRANCHES", "")
+	t.Setenv("CROSSVERIFY_HOOK_MAX_AGE_MINUTES", "")
+
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
+	cfg.Autonomy.AllowWrites = true
+	cfg.GitPolicy.Mode = config.GitPolicyModeAdvisory // must NOT override effective hook policy
+
+	svc, _, _, _, auditID, task, _ := setupPhase4AuditAndTask(
+		t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+	)
+
+	// 1. Default without operator config on disk -> collaborative autonomy + protected (default) Git policy.
+	respDefault, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+	if err != nil {
+		t.Fatalf("Tasks(get default): %v", err)
+	}
+	if !strings.Contains(respDefault.PermissionSummary, "collaborative") ||
+		!strings.Contains(respDefault.PermissionSummary, "protected (default)") {
+		t.Fatalf("expected collaborative + protected (default) in PermissionSummary, got %q", respDefault.PermissionSummary)
+	}
+
+	// 2. CROSSVERIFY_HOOK_MODE=strict -> PermissionSummary reports strict Git mode alongside autonomy.
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "strict")
+	respStrict, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+	if err != nil {
+		t.Fatalf("Tasks(get strict): %v", err)
+	}
+	if !strings.Contains(respStrict.PermissionSummary, "collaborative") ||
+		!strings.Contains(respStrict.PermissionSummary, "strict: every local commit, merge, and push") {
+		t.Fatalf("expected strict Git policy in PermissionSummary under CROSSVERIFY_HOOK_MODE=strict, got %q", respStrict.PermissionSummary)
+	}
+
+	// 3. Operator config.yaml with mode=legacy (env cleared) -> reflects legacy from operator config.
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	opPath, err := config.OperatorConfigPath()
+	if err != nil {
+		t.Fatalf("OperatorConfigPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(opPath), 0o700); err != nil {
+		t.Fatalf("mkdir op dir: %v", err)
+	}
+	if err := os.WriteFile(opPath, []byte("git_policy:\n  mode: legacy\n"), 0o600); err != nil {
+		t.Fatalf("write operator config: %v", err)
+	}
+	respLegacy, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+	if err != nil {
+		t.Fatalf("Tasks(get legacy): %v", err)
+	}
+	if !strings.Contains(respLegacy.PermissionSummary, "legacy:") || strings.Contains(respLegacy.PermissionSummary, "advisory:") {
+		t.Fatalf("expected operator legacy Git policy (not inspected advisory) in PermissionSummary, got %q", respLegacy.PermissionSummary)
+	}
+
+	// 4. Conflicting env -> reports fail-closed cleanly.
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "protected")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "1")
+	respConflict, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+	if err != nil {
+		t.Fatalf("Tasks(get conflict): %v", err)
+	}
+	if !strings.Contains(respConflict.PermissionSummary, "fail-closed") {
+		t.Fatalf("expected fail-closed in PermissionSummary on conflicting hook env, got %q", respConflict.PermissionSummary)
 	}
 }

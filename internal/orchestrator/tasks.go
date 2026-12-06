@@ -59,6 +59,7 @@ type tasksCoordinator struct {
 	onBeforeCommitPromotionFn func(auditID, taskID, attemptID string) error
 	onAfterRollbackPrecheckFn func(auditID, taskID, attemptID string) error
 	onBeforeRollbackSaveFn    func(auditID, taskID, attemptID string) error
+	onAfterExecLeaseAcquireFn func(auditID, taskID, attemptID string) error
 	leaseHeartbeatInterval    time.Duration
 
 	inFlight inFlightTracker[*transport.TasksResponse]
@@ -151,6 +152,28 @@ func (tc *tasksCoordinator) runOnBeforeRollbackSave(auditID, taskID, attemptID s
 	}
 	tc.mu.RLock()
 	fn := tc.onBeforeRollbackSaveFn
+	tc.mu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(auditID, taskID, attemptID)
+}
+
+func (tc *tasksCoordinator) setOnAfterExecLeaseAcquireFn(fn func(auditID, taskID, attemptID string) error) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.onAfterExecLeaseAcquireFn = fn
+	tc.mu.Unlock()
+}
+
+func (tc *tasksCoordinator) runOnAfterExecLeaseAcquire(auditID, taskID, attemptID string) error {
+	if tc == nil {
+		return nil
+	}
+	tc.mu.RLock()
+	fn := tc.onAfterExecLeaseAcquireFn
 	tc.mu.RUnlock()
 	if fn == nil {
 		return nil
@@ -319,7 +342,7 @@ func (tc *tasksCoordinator) tasksWithMode(ctx context.Context, req transport.Tas
 		return nil, rerr
 	}
 	if resp != nil && tc.cfg != nil && resp.PermissionSummary == "" {
-		resp.PermissionSummary = config.ExplainAutonomyPolicy(tc.cfg.Autonomy)
+		resp.PermissionSummary = config.ExplainAutonomyPolicy(tc.cfg.Autonomy) + " | Git: " + config.ExplainEffectiveGitPolicy()
 	}
 	return resp, nil
 }

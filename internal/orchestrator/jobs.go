@@ -305,6 +305,12 @@ func (jm *jobManager) ClearFailedSaveIfAttempt(auditID, attemptID string) {
 	jm.mu.Unlock()
 }
 
+type progressSubscriber struct {
+	mu      sync.Mutex
+	fn      engine.ProgressCallback
+	lastSeq uint64
+}
+
 type activeJob struct {
 	mu          sync.Mutex
 	cancel      context.CancelFunc
@@ -314,15 +320,21 @@ type activeJob struct {
 	idempFP     string
 	done        chan struct{}
 	progress    types.ProgressSnapshot
+	progressSeq uint64
 	saveErr     error
-	subscribers map[int]engine.ProgressCallback
+	subscribers map[int]*progressSubscriber
 	nextSubID   int
 }
 
 func newPlaceholderJob(auditID, attemptID, activity string, cancelFn context.CancelFunc) *activeJob {
+	var initSeq uint64
+	if strings.TrimSpace(activity) != "" {
+		initSeq = 1
+	}
 	j := &activeJob{
-		attemptID: attemptID,
-		done:      make(chan struct{}),
+		attemptID:   attemptID,
+		done:        make(chan struct{}),
+		progressSeq: initSeq,
 		progress: types.ProgressSnapshot{
 			AuditID:   auditID,
 			Status:    types.JobRunning,
@@ -427,6 +439,7 @@ func (j *activeJob) attachLaunch(attemptID string, progress types.ProgressSnapsh
 		j.attemptID = attemptID
 	}
 	j.progress = progress
+	j.progressSeq++
 	j.cancel = func() {
 		j.markCancelled()
 		if cancelFn != nil {
@@ -449,23 +462,35 @@ func (j *activeJob) subscribeMode(cb engine.ProgressCallback, replayCurrent bool
 	if cb == nil {
 		return func() {}
 	}
+	sub := &progressSubscriber{fn: cb}
 	j.mu.Lock()
 	id := j.nextSubID
 	j.nextSubID++
 	if j.subscribers == nil {
-		j.subscribers = map[int]engine.ProgressCallback{}
+		j.subscribers = map[int]*progressSubscriber{}
 	}
-	j.subscribers[id] = cb
 	snap := j.progress
+	replaySeq := j.progressSeq
 	done := false
 	select {
 	case <-j.done:
 		done = true
 	default:
 	}
+	shouldReplay := replayCurrent && !done && strings.TrimSpace(snap.Activity) != ""
+	if shouldReplay {
+		// Hold sub.mu before registering sub in j.subscribers so concurrent publish()
+		// cannot invoke cb with a newer snapshot ahead of the replay snapshot.
+		sub.mu.Lock()
+	}
+	j.subscribers[id] = sub
 	j.mu.Unlock()
-	if replayCurrent && !done && strings.TrimSpace(snap.Activity) != "" {
-		cb(snap)
+	if shouldReplay {
+		func() {
+			defer sub.mu.Unlock()
+			sub.lastSeq = replaySeq
+			sub.fn(snap)
+		}()
 	}
 	return func() {
 		j.mu.Lock()
@@ -538,14 +563,25 @@ func (p *progressSubscription) Close() {
 
 func (j *activeJob) publish(snap types.ProgressSnapshot) {
 	j.mu.Lock()
+	j.progressSeq++
+	seq := j.progressSeq
 	j.progress = snap
-	cbs := make([]engine.ProgressCallback, 0, len(j.subscribers))
-	for _, cb := range j.subscribers {
-		cbs = append(cbs, cb)
+	subs := make([]*progressSubscriber, 0, len(j.subscribers))
+	for _, sub := range j.subscribers {
+		if sub != nil {
+			subs = append(subs, sub)
+		}
 	}
 	j.mu.Unlock()
-	for _, cb := range cbs {
-		cb(snap)
+	for _, sub := range subs {
+		func() {
+			sub.mu.Lock()
+			defer sub.mu.Unlock()
+			if seq > sub.lastSeq {
+				sub.lastSeq = seq
+				sub.fn(snap)
+			}
+		}()
 	}
 }
 

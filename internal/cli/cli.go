@@ -322,14 +322,34 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		gpLine += fmt.Sprintf(" [env CROSSVERIFY_HOOK_MODE=%s]", envHookMode)
 	}
 	writeRedactedf(stdout, "  Git policy:    %s\n", gpLine)
-	writeRedactedf(stdout, "  Git summary:   %s\n", config.ExplainGitPolicy(cfg.GitPolicy))
-	if opPath, opErr := config.OperatorConfigPath(); opErr != nil {
+	opPath, opErr := config.OperatorConfigPath()
+	var (
+		effPolicy  hook.EffectiveHookPolicy
+		denialCode hook.DenialCode
+		denialErr  string
+	)
+	if opErr != nil {
+		writeRedactedf(stdout, "  Git summary:   unavailable (fail-closed resolving operator config path: %v)\n", opErr)
+		writeRedactedf(stdout, "  Config Git summary: %s\n", config.ExplainGitPolicy(cfg.GitPolicy))
 		writeRedactedf(stdout, "  Hook policy:   ERROR resolving operator config path (%v)\n", opErr)
 	} else {
-		effPolicy, denialCode, denialErr := hook.ResolveEffectiveHookPolicy(opPath)
+		effPolicy, denialCode, denialErr = hook.ResolveEffectiveHookPolicy(opPath)
 		if denialCode != hook.DenialNone {
+			writeRedactedf(stdout, "  Git summary:   fail-closed [%s] (%s)\n", denialCode, denialErr)
+			writeRedactedf(stdout, "  Config Git summary: %s\n", config.ExplainGitPolicy(cfg.GitPolicy))
 			writeRedactedf(stdout, "  Hook policy:   ERROR [%s] %s (source=%s)\n", denialCode, denialErr, opPath)
 		} else {
+			effGP := config.GitPolicyConfig{
+				Mode:                      effPolicy.Mode,
+				ProtectedBranches:         effPolicy.ProtectedBranches,
+				ProtectedRefPatterns:      effPolicy.ProtectedRefPatterns,
+				GateNonProtectedForcePush: effPolicy.GateNonProtectedForcePush,
+				GateNonProtectedDeletes:   effPolicy.GateNonProtectedDeletes,
+			}
+			writeRedactedf(stdout, "  Git summary:   %s\n", config.ExplainGitPolicy(effGP))
+			if !sameConfigPath(cfgPath, opPath) || gpModeEffective != effPolicy.Mode || !slices.Equal(gpBranches, effPolicy.ProtectedBranches) {
+				writeRedactedf(stdout, "  Config Git summary: %s\n", config.ExplainGitPolicy(cfg.GitPolicy))
+			}
 			hookLine := fmt.Sprintf("mode=%s, protected_branches=%s, pass_ttl=%s, human_approval_ttl=%s, source=%s",
 				effPolicy.Mode,
 				strings.Join(effPolicy.ProtectedBranches, ","),

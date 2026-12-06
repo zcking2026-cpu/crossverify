@@ -277,3 +277,138 @@ func RegisterRoutes(mux *http.ServeMux) {
 		}
 	}
 }
+
+func TestUpsertGitCommitInGraphPreservesStalenessAndDirtyBaselineF005(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod":             "module example.com/gitf005\n\ngo 1.24\n",
+		"pkg/core/engine.go": "package core\n\nfunc Run() int { return 1 }\n",
+		"pkg/core/other.go":  "package core\n\nfunc Helper() int { return 2 }\n",
+	})
+	sb := newTestSandbox(t, ws, nil)
+	g1, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_git_f005",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph initial: %v", err)
+	}
+
+	fullSHA1 := "111122223333444455556666777788889999aaaa"
+	shortSHA1 := "1111222"
+	t1 := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+
+	// 1. Clean brand-new commit records clean committed baseline digest and Stale=false.
+	if !UpsertGitCommitInGraph(g1, sb, fullSHA1, shortSHA1, "Git HEAD 1111222", []string{"pkg/core/engine.go"}, []string{"pkg/core/other.go"}, t1) {
+		t.Fatalf("expected clean UpsertGitCommitInGraph to succeed")
+	}
+	fullID1 := "commit:git:" + fullSHA1
+	n1, ok := g1.Nodes[fullID1]
+	if !ok {
+		t.Fatalf("expected commit node %s in graph", fullID1)
+	}
+	if n1.Stale || n1.Metadata["superseded_by_live_code"] == "true" {
+		t.Fatalf("expected clean commit node to be non-stale, got %+v", n1)
+	}
+	origCleanDigest := n1.Metadata["source_files_digest"]
+	if origCleanDigest == "" {
+		t.Fatalf("expected clean commit node to record source_files_digest")
+	}
+
+	// Mutate pkg/core/engine.go in the working tree and re-sync.
+	writeTestFiles(t, ws, map[string]string{
+		"pkg/core/engine.go": "package core\n\nfunc Run() int { return 999 }\n",
+	})
+	g2, err := SyncGraph(context.Background(), sb, g1, SyncOptions{
+		WorkspaceHash: "ws_git_f005",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph after mutation: %v", err)
+	}
+	mutatedDigest := computeSourceFilesDigest(g2, []string{"pkg/core/engine.go"})
+	if mutatedDigest == "" || mutatedDigest == origCleanDigest {
+		t.Fatalf("expected mutated file digest to differ from original clean digest")
+	}
+
+	// Re-upserting the existing full-SHA commit node MUST preserve Stale=true,
+	// superseded_by_live_code=true, and original source_files_digest (never overwrite with dirty digest).
+	if !UpsertGitCommitInGraph(g2, sb, fullSHA1, shortSHA1, "Git HEAD 1111222", []string{"pkg/core/engine.go"}, []string{"pkg/core/engine.go"}, t1.Add(time.Minute)) {
+		t.Fatalf("expected re-upsert of existing full-SHA commit to succeed")
+	}
+	n1After := g2.Nodes[fullID1]
+	if !n1After.Stale || n1After.Metadata["superseded_by_live_code"] != "true" {
+		t.Fatalf("expected existing full-SHA commit to preserve Stale=true and superseded_by_live_code=true, got %+v", n1After)
+	}
+	if n1After.Metadata["source_files_digest"] != origCleanDigest {
+		t.Fatalf("expected original clean source_files_digest %q to be preserved, got %q", origCleanDigest, n1After.Metadata["source_files_digest"])
+	}
+
+	// 2. Legacy short-SHA commit node upgrade: migrates node & EdgeAffects to full-SHA ID
+	//    while preserving Stale=true, superseded_by_live_code=true, and original digest.
+	fullSHA2 := "abcdef0123456789abcdef0123456789abcdef01"
+	shortSHA2 := "abcdef0"
+	legacyID := "commit:git:" + shortSHA2
+	fullID2 := "commit:git:" + fullSHA2
+	if !UpsertCodeChangeInGraph(g2, sb, "git:"+shortSHA2, "git_commit", "Legacy HEAD abcdef0", []string{"pkg/core/engine.go"}, fullSHA2, t1) {
+		t.Fatalf("expected legacy UpsertCodeChangeInGraph setup to succeed")
+	}
+	legNode := g2.Nodes[legacyID]
+	legNode.Stale = true
+	legNode.Metadata["superseded_by_live_code"] = "true"
+	legNode.Metadata["source_files_digest"] = origCleanDigest
+	g2.Nodes[legacyID] = legNode
+
+	if !UpsertGitCommitInGraph(g2, sb, fullSHA2, shortSHA2, "Git HEAD abcdef0", []string{"pkg/core/engine.go"}, nil, t1.Add(2*time.Minute)) {
+		t.Fatalf("expected legacy short-SHA migration upsert to succeed")
+	}
+	if _, stillLegacy := g2.Nodes[legacyID]; stillLegacy {
+		t.Fatalf("expected legacy short-SHA node %s to be deleted after migration", legacyID)
+	}
+	upgraded, ok := g2.Nodes[fullID2]
+	if !ok {
+		t.Fatalf("expected migrated full-SHA node %s in graph", fullID2)
+	}
+	if !upgraded.Stale || upgraded.Metadata["superseded_by_live_code"] != "true" {
+		t.Fatalf("expected migrated commit node to preserve Stale=true and superseded_by_live_code=true, got %+v", upgraded)
+	}
+	if upgraded.Metadata["source_files_digest"] != origCleanDigest {
+		t.Fatalf("expected migrated commit node to preserve original source_files_digest %q, got %q", origCleanDigest, upgraded.Metadata["source_files_digest"])
+	}
+	foundMigratedEdge := false
+	for _, e := range g2.Edges {
+		if e.FromID == legacyID || e.ToID == legacyID {
+			t.Fatalf("found unmigrated edge referencing legacy ID %s: %+v", legacyID, e)
+		}
+		if e.FromID == fullID2 && e.ToID == "file:pkg/core/engine.go" && e.Kind == types.EdgeAffects {
+			foundMigratedEdge = true
+		}
+	}
+	if !foundMigratedEdge {
+		t.Fatalf("expected migrated EdgeAffects from %s to file:pkg/core/engine.go", fullID2)
+	}
+
+	// 3. Brand-new commit indexed while one of its committed paths is dirty is immediately
+	//    marked Stale=true / superseded_by_live_code=true WITHOUT recording the dirty digest.
+	fullSHA3 := "fedcba9876543210fedcba9876543210fedcba98"
+	shortSHA3 := "fedcba9"
+	fullID3 := "commit:git:" + fullSHA3
+	if !UpsertGitCommitInGraph(g2, sb, fullSHA3, shortSHA3, "Git HEAD fedcba9", []string{"pkg/core/engine.go", "pkg/core/other.go"}, []string{"pkg/core/engine.go"}, t1.Add(3*time.Minute)) {
+		t.Fatalf("expected brand-new dirty commit upsert to succeed")
+	}
+	n3, ok := g2.Nodes[fullID3]
+	if !ok {
+		t.Fatalf("expected brand-new dirty commit node %s in graph", fullID3)
+	}
+	if !n3.Stale || n3.Metadata["superseded_by_live_code"] != "true" {
+		t.Fatalf("expected brand-new dirty commit to be marked Stale=true and superseded_by_live_code=true, got %+v", n3)
+	}
+	if n3.Metadata["stale_reason"] == "" {
+		t.Fatalf("expected stale_reason metadata on dirty brand-new commit, got %+v", n3.Metadata)
+	}
+	if gotDigest := n3.Metadata["source_files_digest"]; gotDigest != "" {
+		t.Fatalf("expected dirty brand-new commit not to record dirty working-tree baseline digest, got %q", gotDigest)
+	}
+}

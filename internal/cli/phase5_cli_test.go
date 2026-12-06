@@ -559,8 +559,26 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 		if !report.Gate.Passed {
 			t.Fatalf("expected phase5 gate.passed == true, got %+v", report.Gate)
 		}
+		if report.Independent == nil {
+			t.Fatalf("expected non-nil independent intelligence report in Phase 5 JSON output")
+		}
+		wantProjectIDs := []string{
+			"01_go_invoice_service",
+			"02_ts_taskflow_api",
+			"03_py_pipeline_worker",
+			"04_live_go_production_packages",
+		}
+		gotProjectIDs := make(map[string]bool, len(report.Independent.Projects))
+		for _, p := range report.Independent.Projects {
+			gotProjectIDs[p.ProjectID] = true
+		}
+		for _, wantID := range wantProjectIDs {
+			if !gotProjectIDs[wantID] {
+				t.Fatalf("expected independent report to include project %q, got %v", wantID, gotProjectIDs)
+			}
+		}
 
-		// Verify human-readable Phase 5 formatter includes 12/12, subsystem metrics, and gate criteria.
+		// Verify human-readable Phase 5 formatter includes 12/12, subsystem metrics, independent suite, and gate criteria.
 		var human bytes.Buffer
 		if err := printPhase5EvalReport(&human, &report, benchDir, false); err != nil {
 			t.Fatalf("printPhase5EvalReport human: %v", err)
@@ -571,6 +589,7 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"Impact:",
 			"Conflicts:",
 			"Stale evidence:",
+			"Independent Real-World Intelligence Benchmark (4 project(s)):",
 			"Release Gate: PASS",
 			"[PASS] all_12_dimensions_covered",
 		} {

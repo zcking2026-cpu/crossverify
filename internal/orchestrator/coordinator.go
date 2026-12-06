@@ -253,7 +253,11 @@ func buildAdvisoryWorkflowGuidance(wfPlan types.EffectiveWorkflowPlan, hasExplic
 		if mode == "" {
 			mode = intel.DiscoveryModeLightweight
 		}
-		bullets = append(bullets, fmt.Sprintf("- **Proactive Discovery (%s, Advisory)**: Separate required omissions and confirmed defects from strongly supported, inferred, and speculative opportunities; surface non-blocking opportunities without auto-implementing.", mode))
+		if !wfPlan.UseKnowledgeGraph {
+			bullets = append(bullets, fmt.Sprintf("- **Proactive Discovery (%s, Advisory; static discovery scan skipped because use_knowledge_graph=false)**: Separate required omissions and confirmed defects from strongly supported, inferred, and speculative opportunities; surface non-blocking opportunities without auto-implementing.", mode))
+		} else {
+			bullets = append(bullets, fmt.Sprintf("- **Proactive Discovery (%s, Advisory)**: Separate required omissions and confirmed defects from strongly supported, inferred, and speculative opportunities; surface non-blocking opportunities without auto-implementing.", mode))
+		}
 	}
 	if wfPlan.EnableImpactAnalysis {
 		bullets = append(bullets, "- **System Impact Analysis (Advisory)**: Evaluate cross-module consumers, public interface contracts, test coverage gaps, requirement conflicts, and backward-compatibility risks touched by this change.")
@@ -372,6 +376,16 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 	useRoleHints := len(req.Roles) == 0 && (req.TaskType != "" || req.WorkflowDepth != "")
 	useGraph := req.UseKnowledgeGraph != nil && *req.UseKnowledgeGraph
 	wfPlan.UseKnowledgeGraph = useGraph
+	var workflowSkipWarning string
+	if wfPlan.EnableDiscovery && !useGraph {
+		const skipNote = "static discovery scan skipped because use_knowledge_graph=false (set use_knowledge_graph=true to run static project discovery)"
+		if strings.TrimSpace(wfPlan.Rationale) != "" {
+			wfPlan.Rationale += "; " + skipNote
+		} else {
+			wfPlan.Rationale = skipNote
+		}
+		workflowSkipWarning = skipNote
+	}
 
 	normWS, err := config.NormalizeWorkspacePath(req.WorkspacePath)
 	if err != nil {
@@ -513,6 +527,9 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		}
 		if candHashWarning != "" {
 			sess.Warnings = appendUniqueWarnings(sess.Warnings, candHashWarning)
+		}
+		if workflowSkipWarning != "" {
+			sess.Warnings = appendUniqueWarnings(sess.Warnings, workflowSkipWarning)
 		}
 		return sess, persistedSpec
 	}

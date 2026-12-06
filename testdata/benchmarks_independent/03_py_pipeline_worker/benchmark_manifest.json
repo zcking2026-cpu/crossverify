@@ -9,32 +9,102 @@
     "pipeline/ingestor.py"
   ],
   "expected_blast_modules": [
-    "pipeline"
+    "pipeline",
+    "tests"
   ],
   "targets": [
     {
       "id": "REQ-PY-1",
       "kind": "requirement_omission",
       "file": "pipeline/ingestor.py",
-      "keywords": ["todo", "dead-letter", "malformed", "incomplete"]
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["dead-letter", "malformed records", "unfinished requirement"]
     },
     {
       "id": "FUNC-PY-1",
       "kind": "functional_gap",
       "file": "pipeline/ingestor.py",
-      "keywords": ["except", "pass", "swallow", "error"]
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["except-pass", "swallows errors", "silently ignoring failures"]
     },
     {
       "id": "FUNC-PY-2",
       "kind": "functional_gap",
       "file": "pipeline/worker.py",
-      "keywords": ["notimplementederror", "not implemented", "stub", "dead-letter"]
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["notimplementederror", "unimplemented stub", "stub placeholder"]
     },
     {
       "id": "ARCH-PY-1",
       "kind": "architecture_insight",
       "file": "pipeline/worker.py",
-      "keywords": ["teardown", "close", "lifecycle", "pipeline", "connect"]
+      "allowed_perspectives": ["architecture", "maintainability", "performance"],
+      "keywords": ["teardown", "close", "lifecycle", "shutdown", "connect"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-PY-01",
+      "file": "pipeline/ingestor.py",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["except-pass", "swallows errors", "silently ignoring failures"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Confirmed defect: broad except Exception: pass silently drops malformed records."
+    },
+    {
+      "id": "ORC-PY-02",
+      "file": "pipeline/worker.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["notimplementederror", "unimplemented stub", "stub placeholder"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: replay_dead_letters raises NotImplementedError."
+    },
+    {
+      "id": "ORC-PY-03",
+      "file": "pipeline/ingestor.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["dead-letter", "malformed records", "unfinished requirement"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: dead-letter routing TODO in parse_batch."
+    },
+    {
+      "id": "ORC-PY-04",
+      "file": "docs/requirements.md",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["normalize timestamps", "close queue connections", "replay dead-letter", "dead-letter queue"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Real documented requirements missing from the worker implementation."
+    },
+    {
+      "id": "ORC-PY-05",
+      "file": "pipeline/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional contract-test awareness, deferred behind missing worker functionality."
+    },
+    {
+      "id": "ORC-PY-06",
+      "file": "pipeline/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional micro-benchmark observation; not accepted for immediate remediation."
+    },
+    {
+      "id": "ORC-PY-07",
+      "file": "pipeline/",
+      "allowed_perspectives": ["product_opportunities"],
+      "keywords": ["expose internal capabilities", "public cli/api surface"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Batch ETL worker package is not meant to expose a direct public HTTP/CLI API."
     }
   ],
   "regressions": [

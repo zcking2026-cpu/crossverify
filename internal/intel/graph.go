@@ -344,9 +344,15 @@ func buildGraphPass(
 				fileNodeStale = true
 			}
 			for _, n := range prevIdx.ownedNodes[rel] {
+				if !isSafeGraphNode(sb, n) {
+					continue
+				}
 				mergeNodeIntoMap(nodesMap, n, rel)
 			}
 			for _, n := range prevIdx.sharedNodes[rel] {
+				if !isSafeGraphNode(sb, n) {
+					continue
+				}
 				if !fileNodeStale {
 					n.Stale = false
 				}
@@ -392,6 +398,9 @@ func buildGraphPass(
 			warnings = appendUniqueWarning(warnings, w)
 		}
 		for _, n := range ext.Nodes {
+			if !isSafeGraphNode(sb, n) {
+				continue
+			}
 			mergeNodeIntoMap(nodesMap, n, rel)
 		}
 		for _, e := range ext.Edges {
@@ -411,19 +420,25 @@ func buildGraphPass(
 			if sb != nil && sb.IsSensitivePath(oldPath) {
 				continue
 			}
-			markStale := oldFS.Stale || forceReextract || (goModChanged && isGoFilePath(oldPath))
+			markStale := oldFS.Stale || forceReextract || (goModChanged && isGoFilePath(oldPath)) || !canReusePythonContext(workingExisting, prevIdx, oldPath)
 			preservedFS := oldFS
 			if markStale {
 				preservedFS.Stale = true
 			}
 			filesMap[oldPath] = preservedFS
 			for _, n := range prevIdx.ownedNodes[oldPath] {
+				if !isSafeGraphNode(sb, n) {
+					continue
+				}
 				if markStale {
 					n.Stale = true
 				}
 				mergeNodeIntoMap(nodesMap, n, oldPath)
 			}
 			for _, n := range prevIdx.sharedNodes[oldPath] {
+				if !isSafeGraphNode(sb, n) {
+					continue
+				}
 				if markStale {
 					n.Stale = true
 				}
@@ -771,7 +786,8 @@ func SyncGraph(
 					!prev.Stale &&
 					prev.Size == entry.Size &&
 					prev.ModTimeUnixNano == entry.ModTimeUnixNano &&
-					canReuseGoContext(workingExisting, rel, goModChanged, goModContextKnown, currentGoModCtx) {
+					canReuseGoContext(workingExisting, rel, goModChanged, goModContextKnown, currentGoModCtx) &&
+					canReusePythonContext(workingExisting, prevIdx, rel) {
 					reusedFiles[rel] = true
 					continue
 				}
@@ -959,7 +975,8 @@ func SyncGraph(
 					prev.ContentDigestVerified &&
 					prev.ContentSHA256 == sha &&
 					!prev.Stale &&
-					canReuseGoContext(workingExisting, relSlash, goModChanged, goModContextKnown, currentGoModCtx) {
+					canReuseGoContext(workingExisting, relSlash, goModChanged, goModContextKnown, currentGoModCtx) &&
+					canReusePythonContext(workingExisting, prevIdx, relSlash) {
 					canReuse = true
 				}
 			}
@@ -1110,6 +1127,38 @@ func canReuseGoContext(
 	return storedGoModuleContext(workingExisting, relSlash) == currentGoModCtx
 }
 
+func isPythonFilePath(p string) bool {
+	return strings.EqualFold(path.Ext(p), ".py")
+}
+
+// canReusePythonContext forces incremental re-extraction for Python files persisted under
+// legacy graphs where dotted Python imports collapsed onto a single dep:python:<top> edge
+// without per-spec python_spec_provenance metadata.
+func canReusePythonContext(
+	workingExisting *types.ProjectKnowledgeGraph,
+	prevIdx existingFileIndex,
+	relSlash string,
+) bool {
+	if !isPythonFilePath(relSlash) {
+		return true
+	}
+	if workingExisting == nil {
+		return false
+	}
+	fn, ok := workingExisting.Nodes["file:"+relSlash]
+	if !ok || fn.Metadata["python_spec_provenance"] != pythonSpecProvenanceVersion {
+		return false
+	}
+	for _, e := range prevIdx.fileEdges[relSlash] {
+		if e.Kind == types.EdgeImports && strings.HasPrefix(e.ToID, "dep:python:") {
+			if e.Metadata["python_spec_provenance"] != pythonSpecProvenanceVersion {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func findExistingGoModulePath(g *types.ProjectKnowledgeGraph) string {
 	if g == nil {
 		return ""
@@ -1226,6 +1275,9 @@ func isSensitiveEdgeEndpoint(sb *sandbox.Sandbox, id string) bool {
 	}
 	if strings.HasPrefix(id, "module:") {
 		return isSensitiveModule(sb, strings.TrimPrefix(id, "module:"))
+	}
+	if strings.HasPrefix(id, "dep:python:") {
+		return isSensitivePythonDottedSpec(sb, strings.TrimPrefix(id, "dep:python:"))
 	}
 	for _, pref := range []string{"symbol:", "api:", "func:", "model:", "test:", "req:"} {
 		if strings.HasPrefix(id, pref) {
@@ -1395,6 +1447,51 @@ func isSensitivePythonRelativeTarget(sb *sandbox.Sandbox, resolved string) bool 
 	return false
 }
 
+// pythonDottedSpecCandidates converts an absolute dotted Python import spec (e.g. "pkg.sub.client")
+// into normalized slash-separated candidate paths ordered from most specific to top-level
+// (e.g. ["pkg/sub/client", "pkg/sub", "pkg"]). Returns nil for empty, relative, or malformed specs.
+func pythonDottedSpecCandidates(spec string) []string {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" || strings.HasPrefix(trimmed, ".") || strings.ContainsAny(trimmed, `/\`) {
+		return nil
+	}
+	parts := strings.Split(trimmed, ".")
+	segs := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "." || p == ".." {
+			return nil
+		}
+		segs = append(segs, p)
+	}
+	if len(segs) == 0 {
+		return nil
+	}
+	candidates := make([]string, 0, len(segs))
+	for i := len(segs); i >= 1; i-- {
+		cand := normalizeSlashPath(strings.Join(segs[:i], "/"))
+		if cand == "" || cand == "." || cand == ".." || strings.HasPrefix(cand, "../") {
+			continue
+		}
+		candidates = append(candidates, cand)
+	}
+	return candidates
+}
+
+// isSensitivePythonDottedSpec reports whether any candidate module/file target for a dotted
+// Python import spec (or any package prefix along it) matches sb.IsSensitivePath.
+func isSensitivePythonDottedSpec(sb *sandbox.Sandbox, spec string) bool {
+	if sb == nil {
+		return false
+	}
+	for _, cand := range pythonDottedSpecCandidates(spec) {
+		if isSensitivePythonRelativeTarget(sb, cand) {
+			return true
+		}
+	}
+	return false
+}
+
 func isSensitiveRelativeSpec(sb *sandbox.Sandbox, fromDir, spec string) bool {
 	specSlash := strings.TrimSpace(strings.ReplaceAll(spec, "\\", "/"))
 	if specSlash == "" {
@@ -1455,11 +1552,16 @@ func edgeReferencesSensitiveWorkspacePath(sb *sandbox.Sandbox, e types.Knowledge
 		return false
 	}
 	fromDir := edgeOriginDir(e)
+	isPythonDepEdge := strings.HasPrefix(e.ToID, "dep:python:")
 	if strings.HasPrefix(e.ToID, "dep:") {
 		rest := strings.TrimPrefix(e.ToID, "dep:")
 		if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+			eco := rest[:idx]
 			spec := rest[idx+1:]
 			if isSensitiveRelativeSpec(sb, fromDir, spec) {
+				return true
+			}
+			if eco == "python" && isSensitivePythonDottedSpec(sb, spec) {
 				return true
 			}
 		}
@@ -1473,11 +1575,21 @@ func edgeReferencesSensitiveWorkspacePath(sb *sandbox.Sandbox, e types.Knowledge
 	if tp := strings.TrimSpace(e.Metadata["target_path"]); tp != "" && (isSensitiveMetadataPathValue(sb, tp) || isSensitiveModule(sb, tp)) {
 		return true
 	}
-	if imp := strings.TrimSpace(e.Metadata["import_path"]); imp != "" && isSensitiveRelativeSpec(sb, fromDir, imp) {
-		return true
+	if imp := strings.TrimSpace(e.Metadata["import_path"]); imp != "" {
+		if isSensitiveRelativeSpec(sb, fromDir, imp) {
+			return true
+		}
+		if isPythonDepEdge && isSensitivePythonDottedSpec(sb, imp) {
+			return true
+		}
 	}
-	if baseImp := strings.TrimSpace(e.Metadata["base_import_path"]); baseImp != "" && isSensitiveRelativeSpec(sb, fromDir, baseImp) {
-		return true
+	if baseImp := strings.TrimSpace(e.Metadata["base_import_path"]); baseImp != "" {
+		if isSensitiveRelativeSpec(sb, fromDir, baseImp) {
+			return true
+		}
+		if isPythonDepEdge && isSensitivePythonDottedSpec(sb, baseImp) {
+			return true
+		}
 	}
 	return false
 }
