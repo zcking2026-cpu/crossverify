@@ -1412,8 +1412,21 @@ func discBuildWorkspaceIndex(
 			continue
 		}
 		fromMod := strings.TrimPrefix(e.FromID, "module:")
+		resolvedToMod := ""
 		if strings.HasPrefix(e.ToID, "module:") {
-			toMod := strings.TrimPrefix(e.ToID, "module:")
+			candMod := strings.TrimPrefix(e.ToID, "module:")
+			if _, ok := idx.modules[candMod]; ok {
+				resolvedToMod = candMod
+			} else if resolvedID, okRes := resolveExtensionlessModuleTargetID(e, g.Nodes, g.Files); okRes && strings.HasPrefix(resolvedID, "module:") {
+				resolvedToMod = strings.TrimPrefix(resolvedID, "module:")
+			}
+		} else if strings.HasPrefix(e.ToID, "dep:python:") {
+			if resolvedID, okRes := resolveExtensionlessModuleTargetID(e, g.Nodes, g.Files); okRes && strings.HasPrefix(resolvedID, "module:") {
+				resolvedToMod = strings.TrimPrefix(resolvedID, "module:")
+			}
+		}
+		if resolvedToMod != "" {
+			toMod := resolvedToMod
 			if fromMod == toMod {
 				continue
 			}
@@ -1431,6 +1444,16 @@ func discBuildWorkspaceIndex(
 				impIn[toMod] = map[string]bool{}
 			}
 			impIn[toMod][fromMod] = true
+			// Credit cross-directory test files (e.g. Python tests/test_*.py importing pipeline/*)
+			// as covering the imported target module so multi-language projects aren't falsely flagged untested.
+			for _, sp := range e.SourcePaths {
+				if isTestFocusPath(sp) {
+					targetMod := idx.modules[toMod]
+					if !discSliceContains(targetMod.TestFiles, sp) {
+						targetMod.TestFiles = append(targetMod.TestFiles, sp)
+					}
+				}
+			}
 		} else if strings.HasPrefix(e.ToID, "dep:") {
 			if extByMod[fromMod] == nil {
 				extByMod[fromMod] = map[string]bool{}

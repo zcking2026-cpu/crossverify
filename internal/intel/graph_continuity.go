@@ -31,6 +31,69 @@ func isSynthesizedOrHistoricalEndpoint(id string) bool {
 		strings.HasPrefix(id, "commit:")
 }
 
+var extensionlessImportSuffixes = []string{
+	".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py",
+}
+
+// resolveExtensionlessModuleTargetID maps an EdgeImports edge whose raw ToID is either:
+//   - a non-existent `module:<dir>/<stem>` matching a live file `<dir>/<stem>.<ext>` inside `module:<dir>` (extensionless JS/TS relative imports), OR
+//   - a `dep:python:<pkg.mod>` matching a live Python module/file `<pkg>/<mod>.py` or `<pkg>/...` inside the workspace.
+// Returns the resolved live `module:<dir>` node ID without mutating stored graph.Edges.
+func resolveExtensionlessModuleTargetID(
+	e types.KnowledgeEdge,
+	safeNodes map[string]types.KnowledgeNode,
+	filesMap map[string]types.KnowledgeFileState,
+) (string, bool) {
+	if e.Kind != types.EdgeImports || len(filesMap) == 0 || len(safeNodes) == 0 {
+		return "", false
+	}
+	if strings.HasPrefix(e.ToID, "module:") {
+		if _, exists := safeNodes[e.ToID]; exists {
+			return e.ToID, true
+		}
+		cand := strings.TrimPrefix(e.ToID, "module:")
+		if cand == "" || cand == "." {
+			return "", false
+		}
+		parentDir := path.Dir(cand)
+		if parentDir == "" || parentDir == "/" {
+			parentDir = "."
+		}
+		parentModID := "module:" + parentDir
+		if _, hasParent := safeNodes[parentModID]; !hasParent {
+			return "", false
+		}
+		for _, ext := range extensionlessImportSuffixes {
+			if _, ok := filesMap[cand+ext]; ok {
+				return parentModID, true
+			}
+		}
+		return "", false
+	}
+	if strings.HasPrefix(e.ToID, "dep:python:") {
+		spec := strings.TrimPrefix(e.ToID, "dep:python:")
+		cand := strings.ReplaceAll(strings.TrimSpace(spec), ".", "/")
+		if cand == "" {
+			return "", false
+		}
+		// Exact package match (`import pipeline`)
+		if _, ok := safeNodes["module:"+cand]; ok {
+			return "module:" + cand, true
+		}
+		// Submodule file match (`from pipeline.formatter import ...` -> `pipeline/formatter.py` in `module:pipeline`)
+		if _, ok := filesMap[cand+".py"]; ok {
+			parentDir := path.Dir(cand)
+			if parentDir == "" || parentDir == "/" {
+				parentDir = "."
+			}
+			if _, hasParent := safeNodes["module:"+parentDir]; hasParent {
+				return "module:" + parentDir, true
+			}
+		}
+	}
+	return "", false
+}
+
 func slugifyFeatureName(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {

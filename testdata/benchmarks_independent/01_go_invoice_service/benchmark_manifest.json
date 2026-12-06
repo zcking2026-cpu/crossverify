@@ -1,0 +1,57 @@
+{
+  "project_id": "01_go_invoice_service",
+  "language": "go",
+  "description": "Multi-module Go invoice HTTP service with clean money/auditlog control modules and planted requirement omissions, error-handling gaps, stub handler, unbounded body read, and domain->transport layer leak",
+  "control_files": [
+    "pkg/money/money.go",
+    "pkg/auditlog/logger.go"
+  ],
+  "impact_target_files": [
+    "pkg/domain/invoice.go"
+  ],
+  "expected_blast_modules": [
+    "pkg/storage"
+  ],
+  "targets": [
+    {
+      "id": "REQ-INV-1",
+      "kind": "requirement_omission",
+      "file": "pkg/domain/invoice.go",
+      "keywords": ["todo", "refund", "proration", "incomplete"]
+    },
+    {
+      "id": "FUNC-INV-1",
+      "kind": "functional_gap",
+      "file": "pkg/transport/http_handler.go",
+      "keywords": ["not implemented", "stub", "panic", "refund"]
+    },
+    {
+      "id": "FUNC-INV-2",
+      "kind": "functional_gap",
+      "file": "pkg/storage/repo.go",
+      "keywords": ["error", "ignored", "discard", "writefile", "teardown", "close"]
+    },
+    {
+      "id": "FUNC-INV-3",
+      "kind": "functional_gap",
+      "file": "pkg/transport/http_handler.go",
+      "keywords": ["body", "maxbytes", "unbounded", "500", "internal error"]
+    },
+    {
+      "id": "ARCH-INV-1",
+      "kind": "architecture_insight",
+      "file": "pkg/domain/invoice.go",
+      "keywords": ["layer", "transport", "coupling", "boundary", "dependency"]
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-INV-1",
+      "file": "pkg/money/money.go",
+      "old_snippet": "if minorUnits < 0 {\n\t\treturn Amount{}, errors.New(\"amount must be non-negative\")\n\t}",
+      "new_snippet": "// TODO: restore negative amount validation\n\tif minorUnits < -1000000 {\n\t\tpanic(\"not implemented\")\n\t}",
+      "expected_blast_modules": ["pkg/domain"],
+      "expected_signal_keywords": ["todo", "not implemented", "stub", "panic", "incomplete"]
+    }
+  ]
+}

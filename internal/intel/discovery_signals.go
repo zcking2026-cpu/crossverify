@@ -26,6 +26,9 @@ var (
 	discEmptyCatchRe      = regexp.MustCompile(`(?m)\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}`)
 	discPythonBareExcept  = regexp.MustCompile(`(?m)^[ \t]*except(?:\s+Exception)?\s*:\s*(?:#[^\n]*)?\r?\n[ \t]+pass\b`)
 	discTodoMarkerRe      = regexp.MustCompile(`(?i)\b(TODO|FIXME|TBD|NOT IMPLEMENTED|UNIMPLEMENTED)\b`)
+	discCodeTodoCommentRe = regexp.MustCompile(`(?i)\b(TODO|FIXME|TBD)\s*(?:\([^)]*\))?\s*:\s*(.{6,})`)
+	discJSStubRe          = regexp.MustCompile(`(?i)\bthrow\s+new\s+\w*Error\s*\(\s*['"\x60][^'"\x60]*(?:not implemented|unimplemented|todo)[^'"\x60]*['"\x60]`)
+	discPythonStubRe      = regexp.MustCompile(`(?m)\braise\s+NotImplementedError\b`)
 	discUncheckedErrFuncs = map[string]bool{
 		"Decode":      true,
 		"Unmarshal":   true,
@@ -78,15 +81,17 @@ func ClassifyDiscoveryOpportunity(opp types.DiscoveryOpportunity) types.Discover
 		return types.DiscoveryRequiredOmission
 	}
 
-	if !isModel && (opp.EpistemicTier == types.EpistemicConfirmed ||
-		strings.Contains(strings.ToLower(opp.ID), "parse_error") ||
-		strings.Contains(strings.ToLower(opp.ID), "ignored_err") ||
-		strings.Contains(strings.ToLower(opp.ID), "empty_catch") ||
-		strings.Contains(strings.ToLower(opp.ID), "stub_impl")) {
+	lowID := strings.ToLower(opp.ID)
+	if !isModel && (strings.Contains(lowID, "parse_error") ||
+		strings.Contains(lowID, "ignored_err") ||
+		strings.Contains(lowID, "empty_catch") ||
+		strings.Contains(lowID, "raw_500") ||
+		strings.Contains(lowID, "empty_slice_index") ||
+		strings.Contains(lowID, "unbounded_body")) {
 		return types.DiscoveryConfirmedDefect
 	}
 
-	if !isModel && opp.EpistemicTier == types.EpistemicStronglySupported {
+	if !isModel && (opp.EpistemicTier == types.EpistemicConfirmed || opp.EpistemicTier == types.EpistemicStronglySupported) {
 		return types.DiscoveryStronglySupportedOpportunity
 	}
 	return types.DiscoveryInferredOpportunity
@@ -429,6 +434,54 @@ func discScanGoSourceAST(
 	hasUsageOrHelp := strings.Contains(strings.ToLower(string(raw)), "usage") ||
 		strings.Contains(strings.ToLower(string(raw)), "help")
 
+	// 0. Source-comment TODO/FIXME/TBD requirement omission markers.
+	if allow(types.PerspectiveFunctionalCompleteness) {
+		for _, cg := range file.Comments {
+			if cg == nil {
+				continue
+			}
+			emittedInGroup := false
+			for _, c := range cg.List {
+				if emittedInGroup || c == nil {
+					continue
+				}
+				m := discCodeTodoCommentRe.FindStringSubmatch(c.Text)
+				if len(m) < 3 {
+					continue
+				}
+				marker := strings.ToUpper(strings.TrimSpace(m[1]))
+				detail := sanitizeText(strings.TrimSpace(strings.TrimSuffix(m[2], "*/")), 160)
+				line := fset.Position(c.Pos()).Line
+				ref := discFormatCitation(fp, line)
+				out = append(out, discTaggedSignal{
+					kind: "incomplete_req_code",
+					opp: types.DiscoveryOpportunity{
+						ID:                      fmt.Sprintf("disc:functional_completeness:incomplete_req:%s:%d", fp, line),
+						Title:                   fmt.Sprintf("Unfinished requirement (%s) in %s", marker, ref),
+						Perspective:             types.PerspectiveFunctionalCompleteness,
+						Classification:          types.DiscoveryRequiredOmission,
+						SourceKind:              "static_analysis",
+						EpistemicTier:           types.EpistemicStronglySupported,
+						WhatIsMissing:           fmt.Sprintf("Source comment at %s records unfinished requirement work (%s: %s).", ref, marker, detail),
+						WhyItMatters:            "Unresolved TODO/FIXME/TBD markers in production code frequently indicate omitted business rules, missing validation, or incomplete user workflows.",
+						AffectedWorkflow:        fmt.Sprintf("Feature behavior implemented in %s.", fp),
+						EvidenceRefs:            []string{ref},
+						ConsequenceIfUnresolved: "Shipped behavior remains incomplete relative to stated requirements or edge cases.",
+						RecommendedSolution:     fmt.Sprintf("Implement the missing requirement noted at %s (%s) with unit tests, or explicitly track and scope it as deferred.", ref, detail),
+						EstimatedCost:           "Low-Medium (0.5-1 day depending on scope).",
+						ExpectedBenefit:         "Closes tracked requirement omissions before release.",
+						UserValue:               4,
+						EngineeringImpact:       4,
+						ImplementationCost:      2,
+						TechnicalRisk:           1,
+						Confidence:              0.88,
+					},
+				})
+				emittedInGroup = true
+			}
+		}
+	}
+
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
@@ -666,6 +719,88 @@ func discScanScriptSource(
 	allow func(types.DiscoveryPerspective) bool,
 ) []discTaggedSignal {
 	var out []discTaggedSignal
+
+	// 1. Source-comment TODO/FIXME/TBD requirement omissions & unimplemented stubs.
+	if allow(types.PerspectiveFunctionalCompleteness) {
+		lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+		for idx, rawLine := range lines {
+			trimmed := strings.TrimSpace(rawLine)
+			isComment := (ext == ".py" && strings.HasPrefix(trimmed, "#")) ||
+				(ext != ".py" && (strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*")))
+			if !isComment {
+				continue
+			}
+			m := discCodeTodoCommentRe.FindStringSubmatch(trimmed)
+			if len(m) < 3 {
+				continue
+			}
+			line := idx + 1
+			ref := discFormatCitation(fp, line)
+			marker := strings.ToUpper(strings.TrimSpace(m[1]))
+			detail := sanitizeText(strings.TrimSpace(strings.TrimSuffix(m[2], "*/")), 160)
+			out = append(out, discTaggedSignal{
+				kind: "incomplete_req_code",
+				opp: types.DiscoveryOpportunity{
+					ID:                      fmt.Sprintf("disc:functional_completeness:incomplete_req:%s:%d", fp, line),
+					Title:                   fmt.Sprintf("Unfinished requirement (%s) in %s", marker, ref),
+					Perspective:             types.PerspectiveFunctionalCompleteness,
+					Classification:          types.DiscoveryRequiredOmission,
+					SourceKind:              "static_analysis",
+					EpistemicTier:           types.EpistemicStronglySupported,
+					WhatIsMissing:           fmt.Sprintf("Source comment at %s records unfinished requirement work (%s: %s).", ref, marker, detail),
+					WhyItMatters:            "Unresolved TODO/FIXME/TBD markers in production code indicate omitted business rules, missing validation, or incomplete user workflows.",
+					AffectedWorkflow:        fmt.Sprintf("Feature behavior implemented in %s.", fp),
+					EvidenceRefs:            []string{ref},
+					ConsequenceIfUnresolved: "Shipped behavior remains incomplete relative to stated requirements.",
+					RecommendedSolution:     fmt.Sprintf("Complete the omitted requirement noted at %s (%s) with regression tests, or explicitly defer it.", ref, detail),
+					EstimatedCost:           "Low-Medium (0.5-1 day).",
+					ExpectedBenefit:         "Closes tracked requirement omissions before release.",
+					UserValue:               4,
+					EngineeringImpact:       4,
+					ImplementationCost:      2,
+					TechnicalRisk:           1,
+					Confidence:              0.88,
+				},
+			})
+			break
+		}
+
+		var stubLoc []int
+		if ext == ".py" {
+			stubLoc = discPythonStubRe.FindStringIndex(src)
+		} else {
+			stubLoc = discJSStubRe.FindStringIndex(src)
+		}
+		if stubLoc != nil {
+			line := 1 + strings.Count(src[:stubLoc[0]], "\n")
+			ref := discFormatCitation(fp, line)
+			out = append(out, discTaggedSignal{
+				kind: "stub_impl",
+				opp: types.DiscoveryOpportunity{
+					ID:                      fmt.Sprintf("disc:functional_completeness:stub_impl:%s:%d", fp, line),
+					Title:                   fmt.Sprintf("Unimplemented stub placeholder at %s", ref),
+					Perspective:             types.PerspectiveFunctionalCompleteness,
+					Classification:          types.DiscoveryRequiredOmission,
+					SourceKind:              "static_analysis",
+					EpistemicTier:           types.EpistemicConfirmed,
+					WhatIsMissing:           fmt.Sprintf("Source file %s throws an unimplemented / NotImplementedError placeholder at %s.", fp, ref),
+					WhyItMatters:            "Stubbed functions fail at runtime when users exercise the advertised feature or endpoint.",
+					AffectedWorkflow:        fmt.Sprintf("User workflow handled by %s.", fp),
+					EvidenceRefs:            []string{ref},
+					ConsequenceIfUnresolved: "Callers hit runtime NotImplementedError or unimplemented errors in production.",
+					RecommendedSolution:     fmt.Sprintf("Implement the stubbed workflow at %s with edge-case tests, or explicitly gate the unfinished entrypoint.", ref),
+					EstimatedCost:           "Medium (0.5-2 days).",
+					ExpectedBenefit:         "Eliminates runtime failures on unfinished feature paths.",
+					UserValue:               5,
+					EngineeringImpact:       5,
+					ImplementationCost:      2,
+					TechnicalRisk:           2,
+					Confidence:              0.96,
+				},
+			})
+		}
+	}
+
 	if !allow(types.PerspectiveReliability) {
 		return out
 	}

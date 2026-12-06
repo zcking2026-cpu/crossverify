@@ -1,0 +1,50 @@
+{
+  "project_id": "03_py_pipeline_worker",
+  "language": "python",
+  "description": "Multi-module Python ETL pipeline worker with clean formatter control module and planted dead-letter requirement omission, bare except pass, and NotImplementedError stub",
+  "control_files": [
+    "pipeline/formatter.py"
+  ],
+  "impact_target_files": [
+    "pipeline/ingestor.py"
+  ],
+  "expected_blast_modules": [
+    "pipeline"
+  ],
+  "targets": [
+    {
+      "id": "REQ-PY-1",
+      "kind": "requirement_omission",
+      "file": "pipeline/ingestor.py",
+      "keywords": ["todo", "dead-letter", "malformed", "incomplete"]
+    },
+    {
+      "id": "FUNC-PY-1",
+      "kind": "functional_gap",
+      "file": "pipeline/ingestor.py",
+      "keywords": ["except", "pass", "swallow", "error"]
+    },
+    {
+      "id": "FUNC-PY-2",
+      "kind": "functional_gap",
+      "file": "pipeline/worker.py",
+      "keywords": ["notimplementederror", "not implemented", "stub", "dead-letter"]
+    },
+    {
+      "id": "ARCH-PY-1",
+      "kind": "architecture_insight",
+      "file": "pipeline/worker.py",
+      "keywords": ["teardown", "close", "lifecycle", "pipeline", "connect"]
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-PY-1",
+      "file": "pipeline/formatter.py",
+      "old_snippet": "if not cleaned_source:\n        raise ValueError(\"source must be non-empty\")",
+      "new_snippet": "# TODO: reject empty source names\n    try:\n        if not cleaned_source:\n            raise ValueError(\"source must be non-empty\")\n    except Exception:\n        pass",
+      "expected_blast_modules": ["pipeline"],
+      "expected_signal_keywords": ["except", "todo", "incomplete", "error"]
+    }
+  ]
+}

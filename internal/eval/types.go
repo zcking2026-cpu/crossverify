@@ -315,6 +315,7 @@ type Phase5BenchmarkReport struct {
 	DimensionCoverage []DimensionCoverageEntry      `json:"dimension_coverage"`
 	Discovery         DiscoveryBenchmarkDetails     `json:"discovery"`
 	Impact            ImpactBenchmarkDetails        `json:"impact"`
-	Conflicts         ConflictBenchmarkDetails      `json:"conflicts"`
-	StaleEvidence     StaleEvidenceBenchmarkDetails `json:"stale_evidence"`
+	Conflicts         ConflictBenchmarkDetails        `json:"conflicts"`
+	StaleEvidence     StaleEvidenceBenchmarkDetails   `json:"stale_evidence"`
+	Independent       *IndependentIntelligenceReport  `json:"independent,omitempty"`
 }

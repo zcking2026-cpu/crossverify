@@ -1,0 +1,51 @@
+{
+  "project_id": "02_ts_taskflow_api",
+  "language": "typescript",
+  "description": "Multi-module TypeScript workflow API with clean utils/ids control module and planted optimistic-concurrency omission, empty catch block, and unimplemented batch-cancel stub",
+  "control_files": [
+    "src/utils/ids.ts"
+  ],
+  "impact_target_files": [
+    "src/models/task.ts"
+  ],
+  "expected_blast_modules": [
+    "src/services",
+    "src/api"
+  ],
+  "targets": [
+    {
+      "id": "REQ-TS-1",
+      "kind": "requirement_omission",
+      "file": "src/services/workflow.ts",
+      "keywords": ["todo", "optimistic", "version", "incomplete"]
+    },
+    {
+      "id": "FUNC-TS-1",
+      "kind": "functional_gap",
+      "file": "src/services/workflow.ts",
+      "keywords": ["not implemented", "stub", "cancelbatch"]
+    },
+    {
+      "id": "FUNC-TS-2",
+      "kind": "functional_gap",
+      "file": "src/services/workflow.ts",
+      "keywords": ["catch", "swallow", "error", "empty"]
+    },
+    {
+      "id": "ARCH-TS-1",
+      "kind": "architecture_insight",
+      "file": "src/models/task.ts",
+      "keywords": ["src/services", "src/api", "blast", "module"]
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-TS-1",
+      "file": "src/utils/ids.ts",
+      "old_snippet": "if (seq < 1) {\n    throw new Error(\"sequence must be positive\");\n  }",
+      "new_snippet": "// TODO: validate sequence bounds\n  try { if (seq < 1) { throw new Error(\"not implemented\"); } } catch (e) {}",
+      "expected_blast_modules": ["src/services"],
+      "expected_signal_keywords": ["catch", "todo", "not implemented", "incomplete"]
+    }
+  ]
+}

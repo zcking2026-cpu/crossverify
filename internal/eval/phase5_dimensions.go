@@ -115,6 +115,16 @@ func RunPhase5EngineeringQualityBenchmark(ctx context.Context, benchmarksDir str
 
 	gateDecision := EvaluatePhase5ReleaseGate(metrics)
 
+	// Optional Part F: Independent multi-language real-world intelligence benchmark (when present).
+	var indReport *IndependentIntelligenceReport
+	indDir := filepath.Join(filepath.Dir(benchmarksDir), "benchmarks_independent")
+	if info, serr := os.Stat(indDir); serr == nil && info.IsDir() {
+		liveRepoDir := filepath.Dir(filepath.Dir(benchmarksDir))
+		if r, ierr := RunIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir); ierr == nil {
+			indReport = r
+		}
+	}
+
 	return &Phase5BenchmarkReport{
 		EvaluationMode:    EvaluationModePhase5Quality,
 		GeneratedAt:       time.Now().UTC(),
@@ -130,6 +140,7 @@ func RunPhase5EngineeringQualityBenchmark(ctx context.Context, benchmarksDir str
 		Impact:            impactDetails,
 		Conflicts:         conflictDetails,
 		StaleEvidence:     staleDetails,
+		Independent:       indReport,
 	}, nil
 }
 

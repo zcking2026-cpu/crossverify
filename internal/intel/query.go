@@ -655,11 +655,26 @@ func buildGraphAdjacency(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) (
 		if _, ok := safeNodes[e.FromID]; !ok {
 			continue
 		}
-		if _, ok := safeNodes[e.ToID]; !ok {
-			continue
+		effectiveEdge := e
+		if _, ok := safeNodes[effectiveEdge.ToID]; !ok {
+			if resolvedTo, okRes := resolveExtensionlessModuleTargetID(effectiveEdge, safeNodes, g.Files); okRes {
+				effectiveEdge = types.CloneKnowledgeEdge(effectiveEdge)
+				effectiveEdge.ToID = resolvedTo
+			} else {
+				continue
+			}
 		}
-		fwd[e.FromID] = append(fwd[e.FromID], e)
-		rev[e.ToID] = append(rev[e.ToID], e)
+		fwd[effectiveEdge.FromID] = append(fwd[effectiveEdge.FromID], effectiveEdge)
+		rev[effectiveEdge.ToID] = append(rev[effectiveEdge.ToID], effectiveEdge)
+		// Also project internal Python module edges when `dep:python:<pkg.mod>` resolves to a workspace module.
+		if strings.HasPrefix(e.ToID, "dep:python:") {
+			if resolvedTo, okRes := resolveExtensionlessModuleTargetID(e, safeNodes, g.Files); okRes && resolvedTo != e.ToID {
+				proj := types.CloneKnowledgeEdge(e)
+				proj.ToID = resolvedTo
+				fwd[proj.FromID] = append(fwd[proj.FromID], proj)
+				rev[proj.ToID] = append(rev[proj.ToID], proj)
+			}
+		}
 	}
 	return safeNodes, fwd, rev
 }
