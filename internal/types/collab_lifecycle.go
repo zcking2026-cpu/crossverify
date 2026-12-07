@@ -349,9 +349,10 @@ type TechnicalProposal struct {
 	Tradeoffs      string    `json:"tradeoffs,omitempty"`
 	Risks          string    `json:"risks,omitempty"`
 	EffortEstimate string    `json:"effort_estimate,omitempty"`
-	AffectedFiles  []string  `json:"affected_files,omitempty"`
-	EvidenceRefs   []string  `json:"evidence_refs,omitempty"`
-	Status         string    `json:"status"` // PROPOSED | COUNTERED | ACCEPTED | REJECTED | SUPERSEDED
+	AffectedFiles  []string               `json:"affected_files,omitempty"`
+	EvidenceRefs   []string               `json:"evidence_refs,omitempty"`
+	Evaluation     *AlternativeEvaluation `json:"evaluation,omitempty"`
+	Status         string                 `json:"status"` // PROPOSED | COUNTERED | ACCEPTED | REJECTED | SUPERSEDED
 	Revision       int       `json:"revision"`
 	CreatedAt      time.Time `json:"created_at"`
 }

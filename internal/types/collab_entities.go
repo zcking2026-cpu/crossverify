@@ -23,22 +23,112 @@ func (o DecisionOutcome) IsValid() bool {
 	}
 }
 
-// DecisionRecord is an append-only, digest-bound engineering decision record (Phase 3).
+// DecisionContractSignature records a digest-bound structural baseline for one non-sensitive
+// workspace file captured from live bytes at decision-recording time (INV-10, F-005).
+type DecisionContractSignature struct {
+	Path                    string `json:"path"`
+	FileSHA256              string `json:"file_sha256"`
+	ExportedSignatureDigest string `json:"exported_signature_digest,omitempty"`
+}
+
+// AlternativeDimensionScores captures the 10-dimension structured engineering comparison
+// for a proposed alternative (1..5 scale where 0 = unset).
+type AlternativeDimensionScores struct {
+	FunctionalCompleteness  int `json:"functional_completeness,omitempty"`
+	UserExperience          int `json:"user_experience,omitempty"`
+	Complexity              int `json:"complexity,omitempty"`
+	Maintainability         int `json:"maintainability,omitempty"`
+	Performance             int `json:"performance,omitempty"`
+	Reliability             int `json:"reliability,omitempty"`
+	Compatibility           int `json:"compatibility,omitempty"`
+	Extensibility           int `json:"extensibility,omitempty"`
+	ImplementationCost      int `json:"implementation_cost,omitempty"`
+	LongTermOperationalCost int `json:"long_term_operational_cost,omitempty"`
+}
+
+// AlternativeEvaluation structures the evidence, trade-offs, hidden dependencies, long-term
+// consequences, and uncertainties of an engineering alternative (Phase 7 Sec 5).
+type AlternativeEvaluation struct {
+	Dimensions              AlternativeDimensionScores `json:"dimensions,omitempty"`
+	SupportingEvidence      []string                   `json:"supporting_evidence,omitempty"`
+	Advantages              []string                   `json:"advantages,omitempty"`
+	Disadvantages           []string                   `json:"disadvantages,omitempty"`
+	HiddenDependencies      []string                   `json:"hidden_dependencies,omitempty"`
+	LongTermConsequences    []string                   `json:"long_term_consequences,omitempty"`
+	Confidence              float64                    `json:"confidence,omitempty"`
+	UnresolvedUncertainties []string                   `json:"unresolved_uncertainties,omitempty"`
+}
+
+// AlternativeComparisonRow summarizes one evaluated alternative in a DecisionBrief matrix.
+type AlternativeComparisonRow struct {
+	ProposalID string                 `json:"proposal_id,omitempty"`
+	Title      string                 `json:"title"`
+	Status     string                 `json:"status,omitempty"`
+	Author     string                 `json:"author,omitempty"`
+	Evaluation *AlternativeEvaluation `json:"evaluation,omitempty"`
+}
+
+// DecisionBrief assembles the 8-part engineering decision summary while explicitly keeping
+// final decision authority with the host agent or human developer.
+type DecisionBrief struct {
+	DecisionAuthority        string                     `json:"decision_authority"` // host_or_human_only
+	DecisionID               string                     `json:"decision_id,omitempty"`
+	Outcome                  DecisionOutcome            `json:"outcome,omitempty"`
+	AlternativesEvaluated    []AlternativeComparisonRow `json:"alternatives_evaluated,omitempty"`
+	SupportingEvidence       []string                   `json:"supporting_evidence,omitempty"`
+	Advantages               []string                   `json:"advantages,omitempty"`
+	Disadvantages            []string                   `json:"disadvantages,omitempty"`
+	HiddenDependencies       []string                   `json:"hidden_dependencies,omitempty"`
+	LongTermConsequences     []string                   `json:"long_term_consequences,omitempty"`
+	RejectedAlternatives     []string                   `json:"rejected_alternatives,omitempty"`
+	Confidence               float64                    `json:"confidence,omitempty"`
+	UnresolvedUncertainties  []string                   `json:"unresolved_uncertainties,omitempty"`
+	ProposalDispositionsUsed map[string]string          `json:"proposal_dispositions_used,omitempty"`
+}
+
+// DecisionFreshnessStatus describes comparable live-code freshness for one DecisionRecord.
+type DecisionFreshnessStatus struct {
+	DecisionID         string   `json:"decision_id"`
+	Outcome            string   `json:"outcome,omitempty"`
+	Stale              bool     `json:"stale"`
+	StaleReason        string   `json:"stale_reason,omitempty"`
+	SupersededBy       string   `json:"superseded_by,omitempty"`
+	SnapshotFormat     string   `json:"snapshot_format,omitempty"`
+	SnapshotComparison string   `json:"snapshot_comparison"` // fresh | drifted | commit_provenance_only | unknown
+	ContractComparison string   `json:"contract_comparison"` // unchanged | changed | unknown
+	ContractChanged    bool     `json:"contract_changed,omitempty"`
+	ChangedPaths       []string `json:"changed_paths,omitempty"`
+	FreshnessVerified  bool     `json:"freshness_verified"`
+}
+
+// DecisionFreshnessReport reports live-code-authoritative freshness across audit decisions.
+type DecisionFreshnessReport struct {
+	LiveCodeAuthoritative bool                      `json:"live_code_authoritative"`
+	LiveSnapshotFormat    string                    `json:"live_snapshot_format,omitempty"`
+	LiveSnapshotSHA       string                    `json:"live_snapshot_sha,omitempty"`
+	Entries               []DecisionFreshnessStatus `json:"entries,omitempty"`
+}
+
+// DecisionRecord is an append-only, digest-bound engineering decision record (Phase 3 / Phase 7).
 type DecisionRecord struct {
-	ID                   string          `json:"id"`
-	AuditID              string          `json:"audit_id"`
-	ThreadID             string          `json:"thread_id,omitempty"`
-	FindingIDs           []string        `json:"finding_ids,omitempty"`
-	ProposalIDs          []string        `json:"proposal_ids,omitempty"`
-	Outcome              DecisionOutcome `json:"outcome"`
-	Rationale            string          `json:"rationale"`
-	AcceptedRisks        []string        `json:"accepted_risks,omitempty"`
-	RejectedAlternatives []string        `json:"rejected_alternatives,omitempty"`
-	SnapshotSHA          string          `json:"snapshot_sha,omitempty"`
-	SupersedesDecisionID string          `json:"supersedes_decision_id,omitempty"`
-	Author               string          `json:"author,omitempty"`
-	RecordDigest         string          `json:"record_digest"`
-	CreatedAt            time.Time       `json:"created_at"`
+	ID                   string                      `json:"id"`
+	AuditID              string                      `json:"audit_id"`
+	ThreadID             string                      `json:"thread_id,omitempty"`
+	FindingIDs           []string                    `json:"finding_ids,omitempty"`
+	ProposalIDs          []string                    `json:"proposal_ids,omitempty"`
+	ProposalDispositions map[string]string           `json:"proposal_dispositions,omitempty"`
+	Outcome              DecisionOutcome             `json:"outcome"`
+	Rationale            string                      `json:"rationale"`
+	AcceptedRisks        []string                    `json:"accepted_risks,omitempty"`
+	RejectedAlternatives []string                    `json:"rejected_alternatives,omitempty"`
+	SnapshotSHA          string                      `json:"snapshot_sha,omitempty"`
+	SnapshotFormat       string                      `json:"snapshot_format,omitempty"` // workspace_fingerprint_v2 | git_head_sha
+	ContractBaseline     []DecisionContractSignature `json:"contract_baseline,omitempty"`
+	Evaluation           *AlternativeEvaluation      `json:"evaluation,omitempty"`
+	SupersedesDecisionID string                      `json:"supersedes_decision_id,omitempty"`
+	Author               string                      `json:"author,omitempty"`
+	RecordDigest         string                      `json:"record_digest"`
+	CreatedAt            time.Time                   `json:"created_at"`
 }
 
 // BaselineRequirementItem captures one independently extracted requirement before seeing primary rationale (Phase 4).

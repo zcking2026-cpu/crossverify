@@ -4,13 +4,14 @@ import "crossverify/internal/types"
 
 // DiscussProposalInput carries a technical proposal submitted via verify_discuss.
 type DiscussProposalInput struct {
-	Title          string   `json:"title"`
-	Summary        string   `json:"summary"`
-	Approach       string   `json:"approach,omitempty"`
-	Tradeoffs      string   `json:"tradeoffs,omitempty"`
-	Risks          string   `json:"risks,omitempty"`
-	EffortEstimate string   `json:"effort_estimate,omitempty"`
-	AffectedFiles  []string `json:"affected_files,omitempty"`
+	Title          string                       `json:"title"`
+	Summary        string                       `json:"summary"`
+	Approach       string                       `json:"approach,omitempty"`
+	Tradeoffs      string                       `json:"tradeoffs,omitempty"`
+	Risks          string                       `json:"risks,omitempty"`
+	EffortEstimate string                       `json:"effort_estimate,omitempty"`
+	AffectedFiles  []string                     `json:"affected_files,omitempty"`
+	Evaluation     *types.AlternativeEvaluation `json:"evaluation,omitempty"`
 }
 
 // DiscussRequest is the wire DTO for the additive MCP tool `verify_discuss`.
@@ -39,6 +40,7 @@ type DiscussResponse struct {
 	Proposals                []types.TechnicalProposal `json:"proposals,omitempty"`
 	Evidence                 []types.EvidenceReference `json:"evidence,omitempty"`
 	Summary                  *types.ThreadSummary      `json:"summary,omitempty"`
+	DecisionBrief            *types.DecisionBrief      `json:"decision_brief,omitempty"`
 	PendingDecisionThreadIDs []string                  `json:"pending_decision_thread_ids,omitempty"`
 	Replayed                 bool                      `json:"replayed,omitempty"`
 	NextAction               string                    `json:"next_action,omitempty"`
@@ -51,13 +53,15 @@ type DecideRequest struct {
 	AuditID              string                `json:"audit_id"`
 	DecisionID           string                `json:"decision_id,omitempty"`
 	ThreadID             string                `json:"thread_id,omitempty"`
-	FindingIDs           []string              `json:"finding_ids,omitempty"`
-	ProposalIDs          []string              `json:"proposal_ids,omitempty"`
-	Outcome              types.DecisionOutcome `json:"outcome,omitempty"`
-	Rationale            string                `json:"rationale,omitempty"`
-	AcceptedRisks        []string              `json:"accepted_risks,omitempty"`
-	RejectedAlternatives []string              `json:"rejected_alternatives,omitempty"`
-	SupersedesDecisionID string                `json:"supersedes_decision_id,omitempty"`
+	FindingIDs           []string                     `json:"finding_ids,omitempty"`
+	ProposalIDs          []string                     `json:"proposal_ids,omitempty"`
+	ProposalDispositions map[string]string            `json:"proposal_dispositions,omitempty"`
+	Outcome              types.DecisionOutcome        `json:"outcome,omitempty"`
+	Rationale            string                       `json:"rationale,omitempty"`
+	AcceptedRisks        []string                     `json:"accepted_risks,omitempty"`
+	RejectedAlternatives []string                     `json:"rejected_alternatives,omitempty"`
+	Evaluation           *types.AlternativeEvaluation `json:"evaluation,omitempty"`
+	SupersedesDecisionID string                       `json:"supersedes_decision_id,omitempty"`
 	Author               string                `json:"author,omitempty"`
 	Detail               string                `json:"detail,omitempty"` // compact | full
 	IdempotencyKey       string                `json:"idempotency_key,omitempty"`
@@ -65,13 +69,15 @@ type DecideRequest struct {
 
 // DecideResponse is returned by `verify_decide`.
 type DecideResponse struct {
-	AuditID            string                   `json:"audit_id"`
-	CollaborationState types.CollaborationState `json:"collaboration_state"`
-	Decision           *types.DecisionRecord    `json:"decision,omitempty"`
-	Decisions          []types.DecisionRecord   `json:"decisions,omitempty"`
-	Replayed           bool                     `json:"replayed,omitempty"`
-	NextAction         string                   `json:"next_action,omitempty"`
-	Warnings           []string                 `json:"warnings,omitempty"`
+	AuditID            string                         `json:"audit_id"`
+	CollaborationState types.CollaborationState       `json:"collaboration_state"`
+	Decision           *types.DecisionRecord          `json:"decision,omitempty"`
+	Decisions          []types.DecisionRecord         `json:"decisions,omitempty"`
+	DecisionBrief      *types.DecisionBrief           `json:"decision_brief,omitempty"`
+	Freshness          *types.DecisionFreshnessReport `json:"freshness,omitempty"`
+	Replayed           bool                           `json:"replayed,omitempty"`
+	NextAction         string                         `json:"next_action,omitempty"`
+	Warnings           []string                       `json:"warnings,omitempty"`
 }
 
 // BaselineRequest is the wire DTO for the additive MCP tool `verify_baseline` (Phase 4, F-016).

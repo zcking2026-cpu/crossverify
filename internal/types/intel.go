@@ -351,16 +351,112 @@ type KnowledgeGraphSummary struct {
 // CrossSessionRef links a workspace scope to a historical decision, finding, or improvement task
 // recorded in an earlier audit session without exposing denied paths.
 type CrossSessionRef struct {
-	Kind            string    `json:"kind"` // decision | finding | task
-	SourceAuditID   string    `json:"source_audit_id"`
-	CanonicalID     string    `json:"canonical_id"`
-	RecordDigest    string    `json:"record_digest,omitempty"`
-	DigestKind      string    `json:"digest_kind,omitempty"` // stored_record_digest | projection_reference_digest
-	ProjectionBasis string    `json:"projection_basis,omitempty"`
-	StatusOrOutcome string    `json:"status_or_outcome,omitempty"`
-	Severity        string    `json:"severity,omitempty"`
-	SafePaths       []string  `json:"safe_paths,omitempty"`
-	RecordedAt      time.Time `json:"recorded_at"`
+	Kind               string    `json:"kind"` // decision | finding | task
+	SourceAuditID      string    `json:"source_audit_id"`
+	CanonicalID        string    `json:"canonical_id"`
+	RecordDigest       string    `json:"record_digest,omitempty"`
+	DigestKind         string    `json:"digest_kind,omitempty"` // stored_record_digest | projection_reference_digest
+	ProjectionBasis    string    `json:"projection_basis,omitempty"`
+	StatusOrOutcome    string    `json:"status_or_outcome,omitempty"`
+	Severity           string    `json:"severity,omitempty"`
+	SafePaths          []string  `json:"safe_paths,omitempty"`
+	Stale              bool      `json:"stale,omitempty"`
+	StaleReason        string    `json:"stale_reason,omitempty"`
+	SupersededBy       string    `json:"superseded_by,omitempty"`
+	SnapshotFormat     string    `json:"snapshot_format,omitempty"`
+	SnapshotComparison string    `json:"snapshot_comparison,omitempty"` // fresh | drifted | commit_provenance_only | unknown
+	ContractComparison string    `json:"contract_comparison,omitempty"` // unchanged | changed | unknown
+	ContractChanged    bool      `json:"contract_changed,omitempty"`
+	ExecutionOutcome   string    `json:"execution_outcome,omitempty"` // PROMOTED | ROLLED_BACK | ROLLBACK_CONFLICT | FAILED | PAUSED
+	RollbackCount      int       `json:"rollback_count,omitempty"`
+	LastAttemptID      string    `json:"last_attempt_id,omitempty"`
+	RecordedAt         time.Time `json:"recorded_at"`
+}
+
+// RejectionMemoryEntry is an in-memory orchestrator projection of a digest-verified rejection
+// decision used by discovery and continuous improvement to suppress unchanged re-recommendations
+// and automatically reconsider when governed files or contracts change (never persisted as
+// unverified free text in Knowledge Graph per INV-10).
+type RejectionMemoryEntry struct {
+	DecisionID           string   `json:"decision_id"`
+	SourceAuditID        string   `json:"source_audit_id"`
+	Outcome              string   `json:"outcome"`
+	RejectedAlternatives []string `json:"rejected_alternatives,omitempty"`
+	SafePaths            []string `json:"safe_paths,omitempty"`
+	FreshnessVerified    bool     `json:"freshness_verified"`
+	Stale                bool     `json:"stale,omitempty"`
+	StaleReason          string   `json:"stale_reason,omitempty"`
+	ContractChanged      bool     `json:"contract_changed,omitempty"`
+	SupersededBy         string   `json:"superseded_by,omitempty"`
+}
+
+// SuppressedRecommendation explains why a candidate recommendation was suppressed by a verified
+// unchanged historical rejection decision.
+type SuppressedRecommendation struct {
+	OpportunityID          string `json:"opportunity_id"`
+	Title                  string `json:"title"`
+	SuppressedByDecisionID string `json:"suppressed_by_decision_id"`
+	Reason                 string `json:"reason"`
+	RejectedAlternative    string `json:"rejected_alternative,omitempty"`
+}
+
+// KnowledgeQualityReport surfaces structural quality, staleness, defect recurrence, rollback
+// history, and contract-drift health of the workspace Knowledge Graph.
+type KnowledgeQualityReport struct {
+	ExtractorDistribution         map[string]int `json:"extractor_distribution,omitempty"`
+	SemanticEdgeCount             int            `json:"semantic_edge_count"`
+	SemanticEdgeDensity           float64        `json:"semantic_edge_density"`
+	UnresolvedInternalImportRatio float64        `json:"unresolved_internal_import_ratio"`
+	TotalDecisions                int            `json:"total_decisions"`
+	StaleDecisionCount            int            `json:"stale_decision_count"`
+	UnknownFreshnessDecisionCount int            `json:"unknown_freshness_decision_count"`
+	SupersededDecisionCount       int            `json:"superseded_decision_count"`
+	RepeatedDefectClusterCount    int            `json:"repeated_defect_cluster_count"`
+	RolledBackTaskCount           int            `json:"rolled_back_task_count"`
+	RollbackConflictCount         int            `json:"rollback_conflict_count"`
+	ContractDriftWarnings         []string       `json:"contract_drift_warnings,omitempty"`
+}
+
+// ImprovementItem describes one prioritized, strictly advisory continuous-improvement finding.
+type ImprovementItem struct {
+	ID                       string              `json:"id"`
+	Category                 string              `json:"category"` // repeated_defect | regressed_or_rolled_back_task | unfinished_task | architectural_degradation | missing_tests | stale_decision | simplification | recent_change_gap
+	Title                    string              `json:"title"`
+	ActionTier               DiscoveryActionTier `json:"action_tier"`
+	EpistemicTier            EpistemicTier       `json:"epistemic_tier"`
+	Summary                  string              `json:"summary"`
+	EvidenceRefs             []string            `json:"evidence_refs,omitempty"`
+	RecommendedAction        string              `json:"recommended_action,omitempty"`
+	RelatedIDs               []string            `json:"related_ids,omitempty"`
+	PriorityScore            float64             `json:"priority_score"`
+	ReconsiderationJustified bool                `json:"reconsideration_justified,omitempty"`
+	ReconsiderationReason    string              `json:"reconsideration_reason,omitempty"`
+}
+
+// SuggestedImprovementTask is an optional, developer-controlled task DAG candidate produced by
+// continuous improvement analysis for explicit creation via verify_tasks(action="create").
+type SuggestedImprovementTask struct {
+	Title         string              `json:"title"`
+	Description   string              `json:"description"`
+	AffectedFiles []string            `json:"affected_files,omitempty"`
+	FindingIDs    []string            `json:"finding_ids,omitempty"`
+	DecisionID    string              `json:"decision_id,omitempty"`
+	PriorityScore float64             `json:"priority_score"`
+	ActionTier    DiscoveryActionTier `json:"action_tier"`
+}
+
+// ImprovementReport is returned by verify_project(action="improve") and CLI `crossverify project improve`.
+// It is strictly read-only and advisory (INV-1) and never modifies workspace files automatically.
+type ImprovementReport struct {
+	WorkspaceHash             string                     `json:"workspace_hash"`
+	ReadOnly                  bool                       `json:"read_only"`
+	AdvisoryOnly              bool                       `json:"advisory_only"`
+	Items                     []ImprovementItem          `json:"items,omitempty"`
+	SuppressedRecommendations []SuppressedRecommendation `json:"suppressed_recommendations,omitempty"`
+	SuggestedTasks            []SuggestedImprovementTask `json:"suggested_tasks,omitempty"`
+	KnowledgeQuality          KnowledgeQualityReport     `json:"knowledge_quality"`
+	Warnings                  []string                   `json:"warnings,omitempty"`
+	GeneratedAt               time.Time                  `json:"generated_at"`
 }
 
 // GraphQueryKind identifies one of the 7 structured queries supported by ProjectKnowledgeGraph.
@@ -681,6 +777,8 @@ type DiscoveryOpportunity struct {
 	LongTermMaintenanceBenefit int                     `json:"long_term_maintenance_benefit,omitempty"`
 	Confidence                 float64                 `json:"confidence"`
 	PriorityScore              float64                 `json:"priority_score"`
+	ReconsiderationJustified   bool                    `json:"reconsideration_justified,omitempty"`
+	ReconsiderationReason      string                  `json:"reconsideration_reason,omitempty"`
 }
 
 // ModelIndependentAnalysis summarizes one model's independent tool-free engineering reasoning pass.

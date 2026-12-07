@@ -615,6 +615,35 @@ func toolDefinitions() []map[string]any {
 		},
 	}
 
+	alternativeEvalSchema := map[string]any{
+		"type":        "object",
+		"description": "Optional structured 10-dimension engineering trade-off evaluation for an alternative or decision.",
+		"properties": map[string]any{
+			"dimensions": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"functional_completeness":    map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"user_experience":            map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"complexity":                 map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"maintainability":            map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"performance":                map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"reliability":                map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"compatibility":              map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"extensibility":              map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"implementation_cost":        map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"long_term_operational_cost": map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+				},
+			},
+			"supporting_evidence":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"advantages":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"disadvantages":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"hidden_dependencies":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"long_term_consequences":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"confidence":               map[string]any{"type": "number", "minimum": 0, "maximum": 1},
+			"unresolved_uncertainties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		},
+	}
+
 	discussProposalSchema := map[string]any{
 		"type":        "object",
 		"description": "Structured technical proposal for verify_discuss (requires at least one of title or summary).",
@@ -626,6 +655,7 @@ func toolDefinitions() []map[string]any {
 			"risks":           map[string]any{"type": "string", "description": "Known risks and mitigations."},
 			"effort_estimate": map[string]any{"type": "string", "description": "Rough implementation effort estimate."},
 			"affected_files":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative file paths affected by this proposal."},
+			"evaluation":      alternativeEvalSchema,
 		},
 	}
 
@@ -829,10 +859,12 @@ func toolDefinitions() []map[string]any {
 					"thread_id":              map[string]any{"type": "string", "description": "Optional discussion thread identifier being resolved by this decision."},
 					"finding_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Canonical or unambiguous finding IDs covered by this decision."},
 					"proposal_ids":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Proposal identifiers accepted or evaluated by this decision."},
+					"proposal_dispositions":  map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string", "enum": []string{"ACCEPTED", "REJECTED", "SUPERSEDED", "PROPOSED", "COUNTERED"}}, "description": "Explicit per-proposal status map (required to synchronize individual proposal statuses on PARTIAL_ACCEPT)."},
 					"outcome":                map[string]any{"type": "string", "enum": []string{"ACCEPT", "PARTIAL_ACCEPT", "REJECT", "DEFER", "NEEDS_MORE_EVIDENCE"}, "description": "Structured engineering decision outcome (required for action='record')."},
 					"rationale":              map[string]any{"type": "string", "description": "Explicit technical rationale justifying the decision outcome."},
 					"accepted_risks":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Known residual risks explicitly accepted by this decision."},
 					"rejected_alternatives":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Alternative designs or fixes considered and rejected."},
+					"evaluation":             alternativeEvalSchema,
 					"supersedes_decision_id": map[string]any{"type": "string", "description": "Optional prior decision_id superseded by this append-only decision record."},
 					"author":                 map[string]any{"type": "string", "description": "Optional decision author label (defaults to primary)."},
 					"detail":                 map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Response verbosity: 'full' (default) or 'compact'."},
@@ -889,11 +921,11 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_project",
-			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery with 7-factor opportunity ranking, 9-dimension System Impact Analysis, and 7 structured Graph Queries (actions: sync, invalidate, query, understand, discover, impact). Defaults to deterministic static analysis ($0) with optional adaptive task-aware tool-free model synthesis (use_model=true on understand/discover/impact); strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
+			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery with 7-factor opportunity ranking, 9-dimension System Impact Analysis, Continuous Improvement Scan, and 7 structured Graph Queries (actions: sync, invalidate, query, understand, discover, impact, improve). Defaults to deterministic static analysis ($0) with optional adaptive task-aware tool-free model synthesis (use_model=true or adaptive_reasoning=true on understand/discover/impact); strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":                  map[string]any{"type": "string", "enum": []string{"sync", "invalidate", "query", "understand", "discover", "impact"}, "description": "Project intelligence action to execute."},
+					"action":                  map[string]any{"type": "string", "enum": []string{"sync", "invalidate", "query", "understand", "discover", "impact", "improve"}, "description": "Project intelligence action to execute."},
 					"workspace_path":          map[string]any{"type": "string", "description": "Absolute path to the target repository/workspace root."},
 					"verify_content":          map[string]any{"type": "boolean", "description": "When true (default), verify file content digests during sync to detect same-mtime edits."},
 					"force_full":              map[string]any{"type": "boolean", "description": "When true, bypass incremental cache and perform a full workspace graph sync."},

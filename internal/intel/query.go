@@ -1,7 +1,6 @@
 package intel
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -75,6 +74,16 @@ type RawCrossSessionRecord struct {
 	RevisionOrSnapshot string
 	RecordDigest       string                // stored DecisionRecord digest when Kind == "decision"
 	Decision           *types.DecisionRecord // required when Kind == "decision" for canonical digest verification
+	Stale              bool
+	StaleReason        string
+	SupersededBy       string
+	SnapshotFormat     string
+	SnapshotComparison string
+	ContractComparison string
+	ContractChanged    bool
+	ExecutionOutcome   string
+	RollbackCount      int
+	LastAttemptID      string
 	RecordedAt         time.Time
 }
 
@@ -119,39 +128,14 @@ func isValidSHA256Hex(s string) bool {
 	return true
 }
 
-func sortedStringsCopy(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	cp := make([]string, len(in))
-	copy(cp, in)
-	sort.Strings(cp)
-	return cp
-}
-
-// verifyStoredDecisionDigest recomputes the canonical DecisionRecord digest identically to
-// collab.ComputeDecisionDigest without importing internal/collab.
+// verifyStoredDecisionDigest delegates to the single shared pure canonicalizer in internal/types
+// so internal/intel and internal/collab never diverge on canonical DecisionRecord digests (INV-11, F-007).
 func verifyStoredDecisionDigest(rec types.DecisionRecord) (string, bool) {
 	stored := strings.TrimSpace(rec.RecordDigest)
 	if !isValidSHA256Hex(stored) {
 		return "", false
 	}
-	cp := rec
-	cp.RecordDigest = ""
-	if !cp.CreatedAt.IsZero() {
-		cp.CreatedAt = cp.CreatedAt.UTC().Round(0)
-	}
-	cp.FindingIDs = sortedStringsCopy(cp.FindingIDs)
-	cp.ProposalIDs = sortedStringsCopy(cp.ProposalIDs)
-	cp.AcceptedRisks = sortedStringsCopy(cp.AcceptedRisks)
-	cp.RejectedAlternatives = sortedStringsCopy(cp.RejectedAlternatives)
-
-	raw, err := json.Marshal(cp)
-	if err != nil {
-		return "", false
-	}
-	want := types.SHA256Hex(raw)
-	if len(stored) != len(want) || subtle.ConstantTimeCompare([]byte(stored), []byte(want)) != 1 {
+	if err := types.VerifyDecisionRecordDigest(rec); err != nil {
 		return "", false
 	}
 	return stored, true
@@ -289,16 +273,26 @@ func BuildCrossSessionRefs(sb *sandbox.Sandbox, rawRefs []RawCrossSessionRecord)
 		}
 
 		out = append(out, types.CrossSessionRef{
-			Kind:            kind,
-			SourceAuditID:   auditID,
-			CanonicalID:     canonicalID,
-			RecordDigest:    digest,
-			DigestKind:      digestKind,
-			ProjectionBasis: projectionBasis,
-			StatusOrOutcome: statusOrOutcome,
-			Severity:        strings.TrimSpace(raw.Severity),
-			SafePaths:       safePaths,
-			RecordedAt:      recordedAt,
+			Kind:               kind,
+			SourceAuditID:      auditID,
+			CanonicalID:        canonicalID,
+			RecordDigest:       digest,
+			DigestKind:         digestKind,
+			ProjectionBasis:    projectionBasis,
+			StatusOrOutcome:    statusOrOutcome,
+			Severity:           strings.TrimSpace(raw.Severity),
+			SafePaths:          safePaths,
+			Stale:              raw.Stale,
+			StaleReason:        strings.TrimSpace(raw.StaleReason),
+			SupersededBy:       strings.TrimSpace(raw.SupersededBy),
+			SnapshotFormat:     strings.TrimSpace(raw.SnapshotFormat),
+			SnapshotComparison: strings.TrimSpace(raw.SnapshotComparison),
+			ContractComparison: strings.TrimSpace(raw.ContractComparison),
+			ContractChanged:    raw.ContractChanged,
+			ExecutionOutcome:   strings.TrimSpace(raw.ExecutionOutcome),
+			RollbackCount:      raw.RollbackCount,
+			LastAttemptID:      strings.TrimSpace(raw.LastAttemptID),
+			RecordedAt:         recordedAt,
 		})
 	}
 
@@ -1358,4 +1352,28 @@ func runCrossSessionQuery(
 		res.EpistemicTier = types.EpistemicInferred
 	}
 	return res
+}
+
+func sortedStringsCopy(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
 }

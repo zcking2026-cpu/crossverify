@@ -84,6 +84,7 @@ Actions:
   understand  Synthesize epistemically stratified project understanding (static by default; --use-model optional)
   discover    Discover prioritized capability gaps, quality issues, and evolution risks (static by default; --use-model optional)
   impact      Analyze 9-dimension change blast radius, requirement conflicts, and simplifications (static by default; --use-model optional)
+  improve     Run a read-only continuous improvement scan over repeated defects, rolled-back tasks, stale decisions, and architectural hotspots (static, advisory)
 
 Flags:
   -w, --workspace <path>                  Target workspace root path (defaults to current working directory)
@@ -383,6 +384,13 @@ func redactCrossSessionRefForCLI(r types.CrossSessionRef) types.CrossSessionRef 
 	r.StatusOrOutcome = redactCLIString(r.StatusOrOutcome)
 	r.Severity = redactCLIString(r.Severity)
 	r.SafePaths = redactStringSlice(r.SafePaths)
+	r.StaleReason = redactCLIString(r.StaleReason)
+	r.SupersededBy = redactCLIString(r.SupersededBy)
+	r.SnapshotFormat = redactCLIString(r.SnapshotFormat)
+	r.SnapshotComparison = redactCLIString(r.SnapshotComparison)
+	r.ContractComparison = redactCLIString(r.ContractComparison)
+	r.ExecutionOutcome = redactCLIString(r.ExecutionOutcome)
+	r.LastAttemptID = redactCLIString(r.LastAttemptID)
 	return r
 }
 
@@ -433,6 +441,7 @@ func redactDiscoveryOpportunitiesForCLI(in []types.DiscoveryOpportunity) []types
 		d.EstimatedCost = redactCLIString(d.EstimatedCost)
 		d.ExpectedBenefit = redactCLIString(d.ExpectedBenefit)
 		d.Assumptions = redactStringSlice(d.Assumptions)
+		d.ReconsiderationReason = redactCLIString(d.ReconsiderationReason)
 		out[i] = d
 	}
 	return out
@@ -519,6 +528,76 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 	if resp.DiscoverySummary != nil {
 		ds := *resp.DiscoverySummary
 		cp.DiscoverySummary = &ds
+	}
+	if resp.SuppressedRecommendations != nil {
+		sup := make([]types.SuppressedRecommendation, len(resp.SuppressedRecommendations))
+		for i, s := range resp.SuppressedRecommendations {
+			s.OpportunityID = redactCLIString(s.OpportunityID)
+			s.Title = redactCLIString(s.Title)
+			s.SuppressedByDecisionID = redactCLIString(s.SuppressedByDecisionID)
+			s.Reason = redactCLIString(s.Reason)
+			s.RejectedAlternative = redactCLIString(s.RejectedAlternative)
+			sup[i] = s
+		}
+		cp.SuppressedRecommendations = sup
+	}
+	if resp.KnowledgeQuality != nil {
+		kq := *resp.KnowledgeQuality
+		kq.ContractDriftWarnings = redactStringSlice(kq.ContractDriftWarnings)
+		if kq.ExtractorDistribution != nil {
+			dist := make(map[string]int, len(kq.ExtractorDistribution))
+			for k, v := range kq.ExtractorDistribution {
+				dist[redactCLIString(k)] = v
+			}
+			kq.ExtractorDistribution = dist
+		}
+		cp.KnowledgeQuality = &kq
+	}
+	if resp.Improvement != nil {
+		imp := *resp.Improvement
+		imp.WorkspaceHash = redactCLIString(imp.WorkspaceHash)
+		imp.Warnings = redactStringSlice(imp.Warnings)
+		if imp.Items != nil {
+			items := make([]types.ImprovementItem, len(imp.Items))
+			for i, it := range imp.Items {
+				it.ID = redactCLIString(it.ID)
+				it.Category = redactCLIString(it.Category)
+				it.Title = redactCLIString(it.Title)
+				it.Summary = redactCLIString(it.Summary)
+				it.EvidenceRefs = redactStringSlice(it.EvidenceRefs)
+				it.RecommendedAction = redactCLIString(it.RecommendedAction)
+				it.RelatedIDs = redactStringSlice(it.RelatedIDs)
+				it.ReconsiderationReason = redactCLIString(it.ReconsiderationReason)
+				items[i] = it
+			}
+			imp.Items = items
+		}
+		if imp.SuppressedRecommendations != nil {
+			sup := make([]types.SuppressedRecommendation, len(imp.SuppressedRecommendations))
+			for i, s := range imp.SuppressedRecommendations {
+				s.OpportunityID = redactCLIString(s.OpportunityID)
+				s.Title = redactCLIString(s.Title)
+				s.SuppressedByDecisionID = redactCLIString(s.SuppressedByDecisionID)
+				s.Reason = redactCLIString(s.Reason)
+				s.RejectedAlternative = redactCLIString(s.RejectedAlternative)
+				sup[i] = s
+			}
+			imp.SuppressedRecommendations = sup
+		}
+		if imp.SuggestedTasks != nil {
+			tasks := make([]types.SuggestedImprovementTask, len(imp.SuggestedTasks))
+			for i, t := range imp.SuggestedTasks {
+				t.Title = redactCLIString(t.Title)
+				t.Description = redactCLIString(t.Description)
+				t.AffectedFiles = redactStringSlice(t.AffectedFiles)
+				t.FindingIDs = redactStringSlice(t.FindingIDs)
+				t.DecisionID = redactCLIString(t.DecisionID)
+				tasks[i] = t
+			}
+			imp.SuggestedTasks = tasks
+		}
+		imp.KnowledgeQuality.ContractDriftWarnings = redactStringSlice(imp.KnowledgeQuality.ContractDriftWarnings)
+		cp.Improvement = &imp
 	}
 	if resp.WorkflowPlan != nil {
 		wp := types.CloneEffectiveWorkflowPlan(*resp.WorkflowPlan)
@@ -934,6 +1013,53 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 			if len(imp.StalePaths) > 0 {
 				writeRedactedf(w, "\nStale Paths: %s\n", singleLineRedacted(strings.Join(imp.StalePaths, ", ")))
 			}
+		}
+
+	case transport.ProjectActionImprove:
+		if rep := resp.Improvement; rep != nil {
+			writeRedactedf(w, "Improvement Scan: read_only=%t | advisory_only=%t | candidates=%d | suggested_tasks=%d | suppressed=%d\n",
+				rep.ReadOnly, rep.AdvisoryOnly, len(rep.Items), len(rep.SuggestedTasks), len(rep.SuppressedRecommendations))
+			if len(rep.Items) == 0 {
+				writeRedacted(w, "\nImprovement Candidates: (none)\n")
+			} else {
+				writeRedactedf(w, "\nImprovement Candidates (%d):\n", len(rep.Items))
+				for _, it := range rep.Items {
+					writeRedactedf(w, "  - %s [%s|%s|%s|score=%.1f] %s\n",
+						fallbackDash(singleLineRedacted(it.ID)),
+						fallbackDash(singleLineRedacted(it.Category)),
+						fallbackDash(singleLineRedacted(string(it.ActionTier))),
+						fallbackDash(singleLineRedacted(string(it.EpistemicTier))),
+						it.PriorityScore,
+						fallbackDash(singleLineRedacted(it.Title)))
+					if !compact && strings.TrimSpace(it.RecommendedAction) != "" {
+						writeRedactedf(w, "      action: %s\n", singleLineRedacted(it.RecommendedAction))
+					}
+				}
+			}
+			if len(rep.SuggestedTasks) > 0 {
+				writeRedactedf(w, "\nSuggested Tasks (%d):\n", len(rep.SuggestedTasks))
+				for _, t := range rep.SuggestedTasks {
+					writeRedactedf(w, "  - [%s|score=%.1f] %s\n",
+						fallbackDash(singleLineRedacted(string(t.ActionTier))),
+						t.PriorityScore,
+						fallbackDash(singleLineRedacted(t.Title)))
+				}
+			}
+		}
+	}
+
+	if kq := resp.KnowledgeQuality; kq != nil {
+		writeRedactedf(w, "\nKnowledge Quality: semantic_edges=%d (density=%.2f) | decisions=%d (stale=%d, superseded=%d) | repeated_defect_clusters=%d | rolled_back_tasks=%d | rollback_conflicts=%d\n",
+			kq.SemanticEdgeCount, kq.SemanticEdgeDensity, kq.TotalDecisions, kq.StaleDecisionCount, kq.SupersededDecisionCount,
+			kq.RepeatedDefectClusterCount, kq.RolledBackTaskCount, kq.RollbackConflictCount)
+	}
+	if len(resp.SuppressedRecommendations) > 0 {
+		writeRedactedf(w, "\nSuppressed Unchanged Rejections (%d):\n", len(resp.SuppressedRecommendations))
+		for _, s := range resp.SuppressedRecommendations {
+			writeRedactedf(w, "  - %s (suppressed by %s: %s)\n",
+				fallbackDash(singleLineRedacted(s.Title)),
+				fallbackDash(singleLineRedacted(s.SuppressedByDecisionID)),
+				fallbackDash(singleLineRedacted(s.Reason)))
 		}
 	}
 

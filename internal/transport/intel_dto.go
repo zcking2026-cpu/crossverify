@@ -10,7 +10,7 @@ import (
 	"crossverify/internal/types"
 )
 
-// ProjectAction constants identify the 6 actions supported by both MCP `verify_project`
+// ProjectAction constants identify the 7 actions supported by both MCP `verify_project`
 // and CLI `crossverify project`.
 const (
 	ProjectActionSync       = "sync"
@@ -19,6 +19,7 @@ const (
 	ProjectActionUnderstand = "understand"
 	ProjectActionDiscover   = "discover"
 	ProjectActionImpact     = "impact"
+	ProjectActionImprove    = "improve"
 )
 
 const (
@@ -112,9 +113,12 @@ type ProjectResponse struct {
 	Understanding       *types.ProjectUnderstanding    `json:"understanding,omitempty"`
 	Opportunities       []types.DiscoveryOpportunity   `json:"opportunities,omitempty"`
 	EvolutionRisks      []types.DiscoveryOpportunity   `json:"evolution_risks,omitempty"`
-	DiscoverySummary    *types.DiscoveryRankingSummary `json:"discovery_summary,omitempty"`
-	Impact              *types.SystemImpactReport      `json:"impact,omitempty"`
-	ModelReasoning      *types.ModelReasoningSummary   `json:"model_reasoning,omitempty"`
+	DiscoverySummary          *types.DiscoveryRankingSummary  `json:"discovery_summary,omitempty"`
+	SuppressedRecommendations []types.SuppressedRecommendation `json:"suppressed_recommendations,omitempty"`
+	Impact                    *types.SystemImpactReport       `json:"impact,omitempty"`
+	Improvement               *types.ImprovementReport        `json:"improvement,omitempty"`
+	KnowledgeQuality          *types.KnowledgeQualityReport   `json:"knowledge_quality,omitempty"`
+	ModelReasoning            *types.ModelReasoningSummary    `json:"model_reasoning,omitempty"`
 	ReasoningTrace      []types.ReasoningLayerRecord   `json:"reasoning_trace,omitempty"`
 	DeveloperSummary    *types.EngineeringSummary      `json:"developer_summary,omitempty"`
 	InvalidatedScope    string                         `json:"invalidated_scope,omitempty"`
@@ -136,9 +140,10 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 		ProjectActionQuery,
 		ProjectActionUnderstand,
 		ProjectActionDiscover,
-		ProjectActionImpact:
+		ProjectActionImpact,
+		ProjectActionImprove:
 	default:
-		return ProjectRequest{}, fmt.Errorf("unsupported project action %q (expected sync|invalidate|query|understand|discover|impact)", rawAction)
+		return ProjectRequest{}, fmt.Errorf("unsupported project action %q (expected sync|invalidate|query|understand|discover|impact|improve)", rawAction)
 	}
 
 	ws := strings.TrimSpace(req.WorkspacePath)

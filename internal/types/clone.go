@@ -93,13 +93,34 @@ func CloneAnalysisBaseline(src AnalysisBaseline) AnalysisBaseline {
 	return dst
 }
 
+// CloneAlternativeEvaluation returns a deep copy of src.
+func CloneAlternativeEvaluation(src *AlternativeEvaluation) *AlternativeEvaluation {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.SupportingEvidence = CloneStringSlice(src.SupportingEvidence)
+	dst.Advantages = CloneStringSlice(src.Advantages)
+	dst.Disadvantages = CloneStringSlice(src.Disadvantages)
+	dst.HiddenDependencies = CloneStringSlice(src.HiddenDependencies)
+	dst.LongTermConsequences = CloneStringSlice(src.LongTermConsequences)
+	dst.UnresolvedUncertainties = CloneStringSlice(src.UnresolvedUncertainties)
+	return &dst
+}
+
 // CloneDecisionRecord returns a deep copy of src.
 func CloneDecisionRecord(src DecisionRecord) DecisionRecord {
 	dst := src
 	dst.FindingIDs = CloneStringSlice(src.FindingIDs)
 	dst.ProposalIDs = CloneStringSlice(src.ProposalIDs)
+	dst.ProposalDispositions = CloneStringMap(src.ProposalDispositions)
 	dst.AcceptedRisks = CloneStringSlice(src.AcceptedRisks)
 	dst.RejectedAlternatives = CloneStringSlice(src.RejectedAlternatives)
+	if src.ContractBaseline != nil {
+		dst.ContractBaseline = make([]DecisionContractSignature, len(src.ContractBaseline))
+		copy(dst.ContractBaseline, src.ContractBaseline)
+	}
+	dst.Evaluation = CloneAlternativeEvaluation(src.Evaluation)
 	return dst
 }
 
@@ -305,6 +326,7 @@ func CloneTechnicalProposal(src TechnicalProposal) TechnicalProposal {
 	dst := src
 	dst.AffectedFiles = CloneStringSlice(src.AffectedFiles)
 	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	dst.Evaluation = CloneAlternativeEvaluation(src.Evaluation)
 	return dst
 }
 

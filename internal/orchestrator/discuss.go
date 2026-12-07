@@ -1326,6 +1326,7 @@ func appendProposalToState(st *persistence.CollabState, threadID, author, author
 		EffortEstimate: strings.TrimSpace(in.EffortEstimate),
 		AffectedFiles:  slices.Clone(in.AffectedFiles),
 		EvidenceRefs:   slices.Clone(evidenceRefs),
+		Evaluation:     types.CloneAlternativeEvaluation(in.Evaluation),
 		Status:         "PROPOSED",
 		Revision:       maxRev + 1,
 		CreatedAt:      now,
@@ -1484,6 +1485,9 @@ func buildDiscussResponse(
 		}
 	}
 
+	if len(resp.Proposals) > 0 || resp.Summary != nil {
+		resp.DecisionBrief = buildDecisionBrief(cs, nil, threadID, nil)
+	}
 	resp.NextAction = nextActionForDiscussState(cs.CollaborationState, detailMode, compactMsgCounts)
 	return resp
 }

@@ -120,4 +120,22 @@ func TestPhase7CLIProjectFlagsRedactionAndRendering(t *testing.T) {
 	if strings.Contains(string(rawRedacted), secretToken) {
 		t.Fatalf("secret leaked in redacted ProjectResponse: %s", string(rawRedacted))
 	}
+
+	// 5. `project improve` runs read-only continuous improvement scan and prints DeveloperSummary + KnowledgeQuality.
+	out.Reset()
+	errBuf.Reset()
+	code = runProject(context.Background(), []string{
+		"improve",
+		"-w", ws,
+		"--sessions-dir", sessDir,
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("project improve failed (code=%d): stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Improvement Scan: read_only=true | advisory_only=true") {
+		t.Fatalf("expected read_only/advisory_only Improvement Scan summary, got:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "Knowledge Quality:") {
+		t.Fatalf("expected Knowledge Quality line in project improve output, got:\n%s", out.String())
+	}
 }

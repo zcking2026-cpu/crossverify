@@ -237,6 +237,8 @@ func (ic *intelCoordinator) ProjectWithHost(
 		resp, rerr = ic.projectDiscover(ctx, sb, pol, normReq, hostClientName, explicitReasoningDepth, adaptivePlan, onProgress)
 	case transport.ProjectActionImpact:
 		resp, rerr = ic.projectImpact(ctx, sb, pol, normReq, hostClientName, explicitReasoningDepth, adaptivePlan, onProgress)
+	case transport.ProjectActionImprove:
+		resp, rerr = ic.projectImprove(ctx, sb, pol, normReq)
 	default:
 		return nil, fmt.Errorf("unsupported project action %q", normReq.Action)
 	}
@@ -249,7 +251,7 @@ func (ic *intelCoordinator) ProjectWithHost(
 	}
 	if resp != nil {
 		switch normReq.Action {
-		case transport.ProjectActionUnderstand, transport.ProjectActionDiscover, transport.ProjectActionImpact:
+		case transport.ProjectActionUnderstand, transport.ProjectActionDiscover, transport.ProjectActionImpact, transport.ProjectActionImprove:
 			resp.DeveloperSummary = buildProjectDeveloperSummary(resp)
 		}
 	}
@@ -879,6 +881,43 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 			}
 			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Use verify_decide(action='record') to log accepted trade-offs or verify_tasks(action='create') for follow-up improvements")
 		}
+
+	case transport.ProjectActionImprove:
+		if rep := resp.Improvement; rep != nil {
+			sum.Understood = fmt.Sprintf("Completed read-only continuous improvement scan: %d prioritized candidate(s), %d suggested task(s), %d suppressed unchanged rejection(s).",
+				len(rep.Items), len(rep.SuggestedTasks), len(rep.SuppressedRecommendations))
+			for _, it := range rep.Items {
+				if it.EpistemicTier == types.EpistemicConfirmed {
+					sum.VerifiedCount++
+				} else {
+					sum.InferredCount++
+				}
+			}
+			for i, it := range rep.Items {
+				if i >= 5 {
+					break
+				}
+				sum.Discovered = append(sum.Discovered, fmt.Sprintf("[%s|%s] %s", it.Category, it.ActionTier, it.Title))
+				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
+					ID:           it.ID,
+					Title:        it.Title,
+					ActionTier:   it.ActionTier,
+					Why:          it.Summary,
+					EvidenceRefs: types.CloneStringSlice(it.EvidenceRefs),
+					SourceKind:   it.Category,
+				})
+			}
+			if rep.KnowledgeQuality.StaleDecisionCount > 0 {
+				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d historical decision(s) drifted against live code", rep.KnowledgeQuality.StaleDecisionCount))
+			}
+			if rep.KnowledgeQuality.RollbackConflictCount > 0 {
+				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d task(s) have unresolved ROLLBACK_CONFLICT state", rep.KnowledgeQuality.RollbackConflictCount))
+			}
+			if len(rep.SuggestedTasks) > 0 {
+				sum.NextExecutableTasks = append(sum.NextExecutableTasks, fmt.Sprintf("Create scoped task(s) via verify_tasks(action='create') from %d suggested candidate(s)", len(rep.SuggestedTasks)))
+			}
+			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Record accept/reject/supersede decisions via verify_decide(action='record')")
+		}
 	}
 
 	if resp.ModelReasoning != nil {
@@ -919,12 +958,14 @@ func (ic *intelCoordinator) projectUnderstand(
 	warnings = appendUniqueWarnings(warnings, understanding.Warnings...)
 
 	summary := intel.SummarizeGraph(graph)
+	kq := intel.ComputeKnowledgeQualityReport(sb, graph, crossRefs)
 	resp := &transport.ProjectResponse{
-		Action:        req.Action,
-		WorkspaceHash: pol.WorkspaceHash,
-		GraphSummary:  &summary,
-		Understanding: &understanding,
-		Warnings:      warnings,
+		Action:           req.Action,
+		WorkspaceHash:    pol.WorkspaceHash,
+		GraphSummary:     &summary,
+		Understanding:    &understanding,
+		KnowledgeQuality: &kq,
+		Warnings:         warnings,
 	}
 
 	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, false)
@@ -977,6 +1018,10 @@ func (ic *intelCoordinator) projectDiscover(
 		return nil, err
 	}
 
+	crossRefs, rejMemory, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionIntelligenceArtifactFree(sb, pol.CanonicalWorkspace)
+	warnings = appendUniqueWarnings(warnings, refWarns...)
+	suppressInvalidAuthoritativeDecisionNodes(graph, crossRefs, authDecNodeIDs, authAuditIDs)
+
 	persps := make([]types.DiscoveryPerspective, 0, len(req.Perspectives))
 	for _, p := range req.Perspectives {
 		persps = append(persps, types.DiscoveryPerspective(p))
@@ -988,6 +1033,7 @@ func (ic *intelCoordinator) projectDiscover(
 		IncludeEvolutionRisks: includeEvo,
 		MaxOpportunities:      req.MaxOpportunities,
 		MaxFiles:              req.MaxFiles,
+		RejectionMemory:       rejMemory,
 	}
 
 	dRes, err := intel.RunDiscovery(sb, graph, dOpts)
@@ -998,14 +1044,17 @@ func (ic *intelCoordinator) projectDiscover(
 	warnings = appendUniqueWarnings(warnings, dRes.Warnings...)
 
 	summary := intel.SummarizeGraph(graph)
+	kq := intel.ComputeKnowledgeQualityReport(sb, graph, crossRefs)
 	resp := &transport.ProjectResponse{
-		Action:           req.Action,
-		WorkspaceHash:    pol.WorkspaceHash,
-		GraphSummary:     &summary,
-		Opportunities:    dRes.Opportunities,
-		EvolutionRisks:   dRes.EvolutionRisks,
-		DiscoverySummary: types.CloneDiscoveryRankingSummary(dRes.Summary),
-		Warnings:         warnings,
+		Action:                    req.Action,
+		WorkspaceHash:             pol.WorkspaceHash,
+		GraphSummary:              &summary,
+		Opportunities:             dRes.Opportunities,
+		EvolutionRisks:            dRes.EvolutionRisks,
+		DiscoverySummary:          types.CloneDiscoveryRankingSummary(dRes.Summary),
+		SuppressedRecommendations: dRes.SuppressedRecommendations,
+		KnowledgeQuality:          &kq,
+		Warnings:                  warnings,
 	}
 
 	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, false)
@@ -1039,6 +1088,7 @@ func (ic *intelCoordinator) projectDiscover(
 	resp.Opportunities = merged.Opportunities
 	resp.EvolutionRisks = merged.EvolutionRisks
 	resp.DiscoverySummary = types.CloneDiscoveryRankingSummary(merged.Summary)
+	resp.SuppressedRecommendations = merged.SuppressedRecommendations
 	resp.ModelReasoning = mSummary
 	resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
 	attachKnowledgeCostLedger(resp, snap)
@@ -1079,12 +1129,14 @@ func (ic *intelCoordinator) projectImpact(
 	warnings = appendUniqueWarnings(warnings, imp.Warnings...)
 
 	summary := intel.SummarizeGraph(graph)
+	kq := intel.ComputeKnowledgeQualityReport(sb, graph, crossRefs)
 	resp := &transport.ProjectResponse{
-		Action:        req.Action,
-		WorkspaceHash: pol.WorkspaceHash,
-		GraphSummary:  &summary,
-		Impact:        &imp,
-		Warnings:      warnings,
+		Action:           req.Action,
+		WorkspaceHash:    pol.WorkspaceHash,
+		GraphSummary:     &summary,
+		Impact:           &imp,
+		KnowledgeQuality: &kq,
+		Warnings:         warnings,
 	}
 
 	highBlast := imp.RelatedModules.Severity == "high" || len(imp.RelatedModules.AffectedItems) >= 3
@@ -1120,6 +1172,52 @@ func (ic *intelCoordinator) projectImpact(
 	resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
 	attachKnowledgeCostLedger(resp, snap)
 	return resp, nil
+}
+
+func (ic *intelCoordinator) projectImprove(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+) (*transport.ProjectResponse, error) {
+	staticStart := time.Now()
+	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
+	if err != nil {
+		return nil, err
+	}
+	crossRefs, rejMemory, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionIntelligenceArtifactFree(sb, pol.CanonicalWorkspace)
+	warnings = appendUniqueWarnings(warnings, refWarns...)
+	suppressInvalidAuthoritativeDecisionNodes(graph, crossRefs, authDecNodeIDs, authAuditIDs)
+
+	rep, err := intel.RunImprovementScan(sb, graph, intel.ImproveOptions{
+		FocusPaths:       req.FocusPaths,
+		MaxItems:         req.MaxOpportunities,
+		MaxFiles:         req.MaxFiles,
+		CrossSessionRefs: crossRefs,
+		RejectionMemory:  rejMemory,
+	})
+	if err != nil {
+		return nil, err
+	}
+	staticDurMs := time.Since(staticStart).Milliseconds()
+	warnings = appendUniqueWarnings(warnings, rep.Warnings...)
+
+	summary := intel.SummarizeGraph(graph)
+	kq := rep.KnowledgeQuality
+	return &transport.ProjectResponse{
+		Action:                    req.Action,
+		WorkspaceHash:             pol.WorkspaceHash,
+		GraphSummary:              &summary,
+		Improvement:               &rep,
+		KnowledgeQuality:          &kq,
+		SuppressedRecommendations: rep.SuppressedRecommendations,
+		ReasoningTrace: []types.ReasoningLayerRecord{
+			{Layer: "static_graph", Status: "executed", DurationMs: staticDurMs},
+			{Layer: "model_reasoning", Status: "skipped", Reason: "static_continuous_improvement_scan"},
+		},
+		Warnings:   warnings,
+		NextAction: "Review prioritized improvement candidates; create developer-controlled tasks via verify_tasks(action='create') or record decisions via verify_decide(action='record')",
+	}, nil
 }
 
 type modelTurnKey struct {
@@ -1721,19 +1819,74 @@ func (ic *intelCoordinator) loadCrossSessionRefsWithAuthoritativeDecisionsArtifa
 	sb *sandbox.Sandbox,
 	canonicalWorkspace string,
 ) ([]types.CrossSessionRef, map[string]struct{}, map[string]struct{}, []string) {
+	refs, _, authDecNodeIDs, authAuditIDs, warns := ic.loadCrossSessionIntelligenceArtifactFree(sb, canonicalWorkspace)
+	return refs, authDecNodeIDs, authAuditIDs, warns
+}
+
+func summarizeTaskExecutionOutcomes(task types.ImprovementTask) (outcome string, rollbackCount int, lastAttemptID string) {
+	seenAttempt := map[string]bool{}
+	var latest *types.TaskExecutionAttempt
+	inspect := func(att types.TaskExecutionAttempt) {
+		if att.AttemptID != "" {
+			if seenAttempt[att.AttemptID] {
+				return
+			}
+			seenAttempt[att.AttemptID] = true
+		}
+		if att.Status == types.TaskExecRolledBack || att.Status == types.TaskExecRollbackConflict ||
+			(att.PromotionIntent != nil && (att.PromotionIntent.Status == types.PromotionIntentRolledBack || att.PromotionIntent.Status == types.PromotionIntentRollbackConflict)) {
+			rollbackCount++
+		}
+		if latest == nil || att.UpdatedAt.After(latest.UpdatedAt) || (att.UpdatedAt.Equal(latest.UpdatedAt) && att.StartedAt.After(latest.StartedAt)) {
+			cp := att
+			latest = &cp
+		}
+	}
+	for _, h := range task.ExecutionHistory {
+		inspect(h)
+	}
+	if task.ActiveExecution != nil {
+		inspect(*task.ActiveExecution)
+	}
+	if task.ActiveExecution != nil && task.ActiveExecution.Status == types.TaskExecRollbackConflict {
+		return string(types.TaskExecRollbackConflict), rollbackCount, task.ActiveExecution.AttemptID
+	}
+	if latest != nil {
+		return string(latest.Status), rollbackCount, latest.AttemptID
+	}
+	return "", rollbackCount, ""
+}
+
+type pendingCrossDecision struct {
+	auditID string
+	dec     types.DecisionRecord
+	paths   []string
+}
+
+func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
+	sb *sandbox.Sandbox,
+	canonicalWorkspace string,
+) ([]types.CrossSessionRef, []types.RejectionMemoryEntry, map[string]struct{}, map[string]struct{}, []string) {
 	if ic == nil || ic.store == nil || ic.collab == nil || sb == nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 
 	auditIDs, err := ic.store.ListAuditIDsArtifactFree()
 	if err != nil {
-		return nil, nil, nil, []string{fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err)}
+		return nil, nil, nil, nil, []string{fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err)}
 	}
 	if len(auditIDs) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
+	}
+
+	liveFPv2 := ""
+	if fp, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); herr == nil {
+		liveFPv2 = strings.TrimSpace(fp)
 	}
 
 	var rawRecords []intel.RawCrossSessionRecord
+	var pendingDecisions []pendingCrossDecision
+	var allVerifiedDecisions []types.DecisionRecord
 	authoritativeDecisionNodeIDs := map[string]struct{}{}
 	authoritativeAuditIDs := map[string]struct{}{}
 	for _, aid := range auditIDs {
@@ -1820,21 +1973,16 @@ func (ic *intelCoordinator) loadCrossSessionRefsWithAuthoritativeDecisionsArtifa
 				continue
 			}
 			decPaths := collectDecisionCandidatePathsWithSandbox(sb, cs, dec, decResolver)
-
 			decCopy := types.CloneDecisionRecord(dec)
-			rawRecords = append(rawRecords, intel.RawCrossSessionRecord{
-				Kind:            "decision",
-				SourceAuditID:   aid,
-				CanonicalID:     dec.ID,
-				StatusOrOutcome: string(dec.Outcome),
-				RawPaths:        decPaths,
-				RecordDigest:    dec.RecordDigest,
-				Decision:        &decCopy,
-				RecordedAt:      dec.CreatedAt,
+			allVerifiedDecisions = append(allVerifiedDecisions, decCopy)
+			pendingDecisions = append(pendingDecisions, pendingCrossDecision{
+				auditID: aid,
+				dec:     decCopy,
+				paths:   decPaths,
 			})
 		}
 
-		// Collect ImprovementTask entries (require non-empty ID and Revision >= 1).
+		// Collect ImprovementTask entries with typed execution outcomes (F-009).
 		for _, task := range cs.Tasks {
 			tid := strings.TrimSpace(task.ID)
 			if tid == "" || task.Revision < 1 {
@@ -1853,6 +2001,7 @@ func (ic *intelCoordinator) loadCrossSessionRefsWithAuthoritativeDecisionsArtifa
 			if ts.IsZero() {
 				ts = task.CreatedAt
 			}
+			execOutcome, rollbackCnt, lastAttID := summarizeTaskExecutionOutcomes(task)
 			rawRecords = append(rawRecords, intel.RawCrossSessionRecord{
 				Kind:               "task",
 				SourceAuditID:      aid,
@@ -1860,12 +2009,73 @@ func (ic *intelCoordinator) loadCrossSessionRefsWithAuthoritativeDecisionsArtifa
 				StatusOrOutcome:    string(task.Status),
 				RawPaths:           taskPaths,
 				RevisionOrSnapshot: fmt.Sprintf("rev:%d:%s", task.Revision, snap),
+				ExecutionOutcome:   execOutcome,
+				RollbackCount:      rollbackCnt,
+				LastAttemptID:      lastAttID,
 				RecordedAt:         ts,
 			})
 		}
 	}
 
-	return intel.BuildCrossSessionRefs(sb, rawRecords), authoritativeDecisionNodeIDs, authoritativeAuditIDs, nil
+	// Evaluate live decision freshness across all workspace verified decisions (F-005).
+	freshByKey := make(map[string]types.DecisionFreshnessStatus, len(pendingDecisions))
+	decByKey := make(map[string]types.DecisionRecord, len(pendingDecisions))
+	for _, pd := range pendingDecisions {
+		fresh := intel.EvaluateDecisionFreshnessAgainstSandbox(sb, pd.dec, allVerifiedDecisions, liveFPv2)
+		key := pd.auditID + "|" + pd.dec.ID
+		freshByKey[key] = fresh
+		decByKey[key] = pd.dec
+		decCopy := types.CloneDecisionRecord(pd.dec)
+		rawRecords = append(rawRecords, intel.RawCrossSessionRecord{
+			Kind:               "decision",
+			SourceAuditID:      pd.auditID,
+			CanonicalID:        pd.dec.ID,
+			StatusOrOutcome:    string(pd.dec.Outcome),
+			RawPaths:           pd.paths,
+			RecordDigest:       pd.dec.RecordDigest,
+			Decision:           &decCopy,
+			Stale:              fresh.Stale,
+			StaleReason:        fresh.StaleReason,
+			SupersededBy:       fresh.SupersededBy,
+			SnapshotFormat:     fresh.SnapshotFormat,
+			SnapshotComparison: fresh.SnapshotComparison,
+			ContractComparison: fresh.ContractComparison,
+			ContractChanged:    fresh.ContractChanged,
+			RecordedAt:         pd.dec.CreatedAt,
+		})
+	}
+
+	refs := intel.BuildCrossSessionRefs(sb, rawRecords)
+
+	// Project safe, deny-filtered RejectionMemoryEntries strictly from verified CrossSessionRefs.
+	var rejMemory []types.RejectionMemoryEntry
+	for _, ref := range refs {
+		if ref.Kind != "decision" {
+			continue
+		}
+		key := ref.SourceAuditID + "|" + ref.CanonicalID
+		dec, ok := decByKey[key]
+		if !ok {
+			continue
+		}
+		if dec.Outcome != types.DecisionReject && len(dec.RejectedAlternatives) == 0 {
+			continue
+		}
+		fresh := freshByKey[key]
+		rejMemory = append(rejMemory, types.RejectionMemoryEntry{
+			DecisionID:           dec.ID,
+			SourceAuditID:        ref.SourceAuditID,
+			Outcome:              string(dec.Outcome),
+			SafePaths:            types.CloneStringSlice(ref.SafePaths),
+			RejectedAlternatives: types.CloneStringSlice(dec.RejectedAlternatives),
+			Stale:                fresh.Stale,
+			StaleReason:          fresh.StaleReason,
+			SupersededBy:         fresh.SupersededBy,
+			ContractChanged:      fresh.ContractChanged,
+			FreshnessVerified:    fresh.FreshnessVerified,
+		})
+	}
+	return refs, rejMemory, authoritativeDecisionNodeIDs, authoritativeAuditIDs, nil
 }
 
 func collectSessionFindingLocations(sess *persistence.Session) map[string]string {
@@ -2001,6 +2211,22 @@ func compactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectR
 			mr.Rebuttals = mr.Rebuttals[:5]
 		}
 		resp.ModelReasoning = mr
+	}
+	if len(resp.SuppressedRecommendations) > 5 {
+		resp.SuppressedRecommendations = resp.SuppressedRecommendations[:5]
+	}
+	if resp.Improvement != nil {
+		imp := *resp.Improvement
+		if len(imp.Items) > compactMaxDiscoveryItems {
+			imp.Items = imp.Items[:compactMaxDiscoveryItems]
+		}
+		if len(imp.SuggestedTasks) > 5 {
+			imp.SuggestedTasks = imp.SuggestedTasks[:5]
+		}
+		if len(imp.SuppressedRecommendations) > 5 {
+			imp.SuppressedRecommendations = imp.SuppressedRecommendations[:5]
+		}
+		resp.Improvement = &imp
 	}
 	if resp.DeveloperSummary != nil {
 		ds := types.CloneEngineeringSummary(resp.DeveloperSummary)

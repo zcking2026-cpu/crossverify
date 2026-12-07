@@ -1,11 +1,8 @@
 package collab
 
 import (
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,15 +13,6 @@ import (
 // NewDecisionID generates a random dec_<12hex> decision identifier using crypto/rand.
 func NewDecisionID() string {
 	return randomHexID("dec", 6)
-}
-
-func sortedStringsCopy(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	cp := slices.Clone(in)
-	sort.Strings(cp)
-	return cp
 }
 
 func normalizeInputStringList(in []string) []string {
@@ -50,54 +38,33 @@ func normalizeInputStringList(in []string) []string {
 	return out
 }
 
-// ComputeDecisionDigest computes the deterministic canonical JSON SHA-256 hex digest
-// over all immutable fields of a DecisionRecord (with RecordDigest zeroed and slices
-// sorted deterministically on a defensive copy).
+// ComputeDecisionDigest delegates to the single shared pure canonicalizer in internal/types
+// so internal/collab and internal/intel can never diverge on canonical JSON bytes (INV-11, F-007).
 func ComputeDecisionDigest(rec types.DecisionRecord) (string, error) {
-	cp := rec
-	cp.RecordDigest = ""
-	if !cp.CreatedAt.IsZero() {
-		cp.CreatedAt = cp.CreatedAt.UTC().Round(0)
-	}
-	cp.FindingIDs = sortedStringsCopy(cp.FindingIDs)
-	cp.ProposalIDs = sortedStringsCopy(cp.ProposalIDs)
-	cp.AcceptedRisks = sortedStringsCopy(cp.AcceptedRisks)
-	cp.RejectedAlternatives = sortedStringsCopy(cp.RejectedAlternatives)
-
-	raw, err := json.Marshal(cp)
-	if err != nil {
-		return "", fmt.Errorf("marshal canonical decision record: %w", err)
-	}
-	return types.SHA256Hex(raw), nil
+	return types.ComputeDecisionRecordDigest(rec)
 }
 
 // VerifyDecisionDigest recomputes the canonical DecisionRecord digest and rejects
 // any empty or mismatched RecordDigest.
 func VerifyDecisionDigest(rec types.DecisionRecord) error {
-	if strings.TrimSpace(rec.RecordDigest) == "" {
-		return fmt.Errorf("decision %q record_digest is empty", rec.ID)
-	}
-	want, err := ComputeDecisionDigest(rec)
-	if err != nil {
-		return err
-	}
-	if len(rec.RecordDigest) != len(want) || subtle.ConstantTimeCompare([]byte(rec.RecordDigest), []byte(want)) != 1 {
-		return fmt.Errorf("decision %q record_digest mismatch: got %q, want %q", rec.ID, rec.RecordDigest, want)
-	}
-	return nil
+	return types.VerifyDecisionRecordDigest(rec)
 }
 
-// DecisionInput carries validated inputs for constructing an immutable Phase 3 DecisionRecord.
+// DecisionInput carries validated inputs for constructing an immutable Phase 3 / Phase 7 DecisionRecord.
 type DecisionInput struct {
 	AuditID              string
 	ThreadID             string
 	FindingIDs           []string
 	ProposalIDs          []string
+	ProposalDispositions map[string]string
 	Outcome              types.DecisionOutcome
 	Rationale            string
 	AcceptedRisks        []string
 	RejectedAlternatives []string
 	SnapshotSHA          string
+	SnapshotFormat       string
+	ContractBaseline     []types.DecisionContractSignature
+	Evaluation           *types.AlternativeEvaluation
 	SupersedesDecisionID string
 	Author               string
 	Now                  time.Time
@@ -155,17 +122,41 @@ func BuildDecisionRecord(in DecisionInput, existing []types.DecisionRecord) (typ
 	}
 	ts = ts.UTC().Round(0)
 
+	var baselineCopy []types.DecisionContractSignature
+	if len(in.ContractBaseline) > 0 {
+		baselineCopy = make([]types.DecisionContractSignature, len(in.ContractBaseline))
+		copy(baselineCopy, in.ContractBaseline)
+	}
+	var dispCopy map[string]string
+	if len(in.ProposalDispositions) > 0 {
+		dispCopy = make(map[string]string, len(in.ProposalDispositions))
+		for k, v := range in.ProposalDispositions {
+			tk := strings.TrimSpace(k)
+			tv := strings.ToUpper(strings.TrimSpace(v))
+			if tk != "" && tv != "" {
+				dispCopy[tk] = tv
+			}
+		}
+		if len(dispCopy) == 0 {
+			dispCopy = nil
+		}
+	}
+
 	rec := types.DecisionRecord{
 		ID:                   decID,
 		AuditID:              auditID,
 		ThreadID:             strings.TrimSpace(in.ThreadID),
 		FindingIDs:           normalizeInputStringList(in.FindingIDs),
 		ProposalIDs:          normalizeInputStringList(in.ProposalIDs),
+		ProposalDispositions: dispCopy,
 		Outcome:              in.Outcome,
 		Rationale:            rationale,
 		AcceptedRisks:        normalizeInputStringList(in.AcceptedRisks),
 		RejectedAlternatives: normalizeInputStringList(in.RejectedAlternatives),
 		SnapshotSHA:          strings.TrimSpace(in.SnapshotSHA),
+		SnapshotFormat:       strings.TrimSpace(in.SnapshotFormat),
+		ContractBaseline:     baselineCopy,
+		Evaluation:           types.CloneAlternativeEvaluation(in.Evaluation),
 		SupersedesDecisionID: supersedesID,
 		Author:               strings.TrimSpace(in.Author),
 		CreatedAt:            ts,
@@ -177,4 +168,28 @@ func BuildDecisionRecord(in DecisionInput, existing []types.DecisionRecord) (typ
 	}
 	rec.RecordDigest = digest
 	return rec, nil
+}
+
+func sortedStringsCopy(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
 }

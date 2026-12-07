@@ -41,23 +41,25 @@ type DiscoverOptions struct {
 	IncludeEvolutionRisks bool
 	MaxOpportunities      int
 	MaxFiles              int
+	RejectionMemory       []types.RejectionMemoryEntry
 }
 
 // DiscoverResult holds validated, ranked discovery opportunities, forward-looking evolution
 // risks, ranking/pruning summary, and live freshness/closure diagnostics.
 type DiscoverResult struct {
-	Opportunities        []types.DiscoveryOpportunity   `json:"opportunities,omitempty"`
-	EvolutionRisks       []types.DiscoveryOpportunity   `json:"evolution_risks,omitempty"`
-	Summary              *types.DiscoveryRankingSummary `json:"summary,omitempty"`
-	ModelPrunedCount     int                            `json:"-"`
-	ModelPrunedKeys      []string                       `json:"-"`
-	PreCapOpportunities  []types.DiscoveryOpportunity   `json:"-"`
-	PreCapEvolutionRisks []types.DiscoveryOpportunity   `json:"-"`
-	RejectedCount        int                            `json:"rejected_count,omitempty"`
-	ClosureVerified      bool                           `json:"closure_verified"`
-	InventoryDrifted     bool                           `json:"inventory_drifted"`
-	StalePaths           []string                       `json:"stale_paths,omitempty"`
-	Warnings             []string                       `json:"warnings,omitempty"`
+	Opportunities             []types.DiscoveryOpportunity   `json:"opportunities,omitempty"`
+	EvolutionRisks            []types.DiscoveryOpportunity   `json:"evolution_risks,omitempty"`
+	Summary                   *types.DiscoveryRankingSummary `json:"summary,omitempty"`
+	SuppressedRecommendations []types.SuppressedRecommendation `json:"suppressed_recommendations,omitempty"`
+	ModelPrunedCount          int                            `json:"-"`
+	ModelPrunedKeys           []string                       `json:"-"`
+	PreCapOpportunities       []types.DiscoveryOpportunity   `json:"-"`
+	PreCapEvolutionRisks      []types.DiscoveryOpportunity   `json:"-"`
+	RejectedCount             int                            `json:"rejected_count,omitempty"`
+	ClosureVerified           bool                           `json:"closure_verified"`
+	InventoryDrifted          bool                           `json:"inventory_drifted"`
+	StalePaths                []string                       `json:"stale_paths,omitempty"`
+	Warnings                  []string                       `json:"warnings,omitempty"`
 }
 
 // ComputePriorityScore computes the legacy 5-factor deterministic priority score rounded to 2 decimal places (F-011).
@@ -758,10 +760,12 @@ func RunDiscovery(
 	}
 
 	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, rawOpps, maxDiscoveryMaxItems)
-	prunedOpps, preCapOpps, prunedOppKeys, _ := pruneLowValueOpportunitiesDetailed(validOpps, opts.MaxOpportunities)
+	filteredOpps, suppressed := ApplyRejectionFeedback(validOpps, opts.RejectionMemory)
+	prunedOpps, preCapOpps, prunedOppKeys, _ := pruneLowValueOpportunitiesDetailed(filteredOpps, opts.MaxOpportunities)
 	prunedCount := len(prunedOppKeys)
 	res.Opportunities = prunedOpps
 	res.PreCapOpportunities = preCapOpps
+	res.SuppressedRecommendations = suppressed
 	res.RejectedCount = oppRejected
 
 	if opts.IncludeEvolutionRisks {
@@ -1023,6 +1027,43 @@ func BuildDiscoveryModelPrompt(
 		}
 	}
 
+	if len(opts.RejectionMemory) > 0 {
+		usr.WriteString("\n## Prior Rejected Alternatives (verified decisions; do not repeat unchanged rejections)\n")
+		shownRej := 0
+		for _, mem := range opts.RejectionMemory {
+			if shownRej >= 15 {
+				break
+			}
+			if mem.SupersededBy != "" {
+				continue
+			}
+			var safePaths []string
+			for _, p := range mem.SafePaths {
+				norm := normalizeSlashPath(p)
+				if norm == "" || discIsDefaultSensitivePath(norm) {
+					continue
+				}
+				safePaths = append(safePaths, norm)
+			}
+			var safeAlts []string
+			for _, alt := range mem.RejectedAlternatives {
+				if s := sanitizeText(alt, 120); s != "" {
+					safeAlts = append(safeAlts, s)
+				}
+			}
+			if len(safePaths) == 0 && len(safeAlts) == 0 {
+				continue
+			}
+			status := "active_verified"
+			if mem.Stale || mem.ContractChanged || !mem.FreshnessVerified {
+				status = "reconsideration_allowed"
+			}
+			usr.WriteString(fmt.Sprintf("- decision=%s [%s] paths=[%s] rejected=[%s]\n",
+				sanitizeText(mem.DecisionID, 48), status, strings.Join(safePaths, ", "), strings.Join(safeAlts, "; ")))
+			shownRej++
+		}
+	}
+
 	if !opts.IncludeEvolutionRisks {
 		usr.WriteString("\nReturn an empty array [] for \"evolution_risks\".\n")
 	}
@@ -1133,7 +1174,8 @@ func MergeModelDiscovery(
 	}
 
 	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, combinedOpps, maxDiscoveryMaxItems)
-	prunedOpps, preCapOpps, prunedOppKeys, modelPrunedOppKeys := pruneLowValueOpportunitiesDetailed(validOpps, opts.MaxOpportunities)
+	filteredOpps, mergedSuppressed := ApplyRejectionFeedback(validOpps, opts.RejectionMemory)
+	prunedOpps, preCapOpps, prunedOppKeys, modelPrunedOppKeys := pruneLowValueOpportunitiesDetailed(filteredOpps, opts.MaxOpportunities)
 	var validRisks []types.DiscoveryOpportunity
 	var preCapRisks []types.DiscoveryOpportunity
 	riskRejected := 0
@@ -1155,11 +1197,31 @@ func MergeModelDiscovery(
 	merged.EvolutionRisks = validRisks
 	merged.PreCapOpportunities = preCapOpps
 	merged.PreCapEvolutionRisks = preCapRisks
+	merged.SuppressedRecommendations = mergeSuppressedRecommendations(base.SuppressedRecommendations, mergedSuppressed)
 	merged.ModelPrunedKeys = modelPrunedKeys
 	merged.ModelPrunedCount = len(modelPrunedKeys)
 	merged.Summary = BuildDiscoveryRankingSummary(merged.Opportunities, merged.EvolutionRisks, basePruned+len(prunedOppKeys)+len(prunedRiskKeys))
 	merged.RejectedCount = base.RejectedCount + extraRejected + oppRejected + riskRejected
 	return merged, nil
+}
+
+func mergeSuppressedRecommendations(base, added []types.SuppressedRecommendation) []types.SuppressedRecommendation {
+	if len(base) == 0 && len(added) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(base)+len(added))
+	out := make([]types.SuppressedRecommendation, 0, len(base)+len(added))
+	for _, list := range [][]types.SuppressedRecommendation{base, added} {
+		for _, item := range list {
+			key := item.OpportunityID + "|" + item.SuppressedByDecisionID
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // -----------------------------------------------------------------------------

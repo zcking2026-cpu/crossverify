@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -96,7 +98,15 @@ func (dc *decisionCoordinator) Decide(ctx context.Context, req transport.DecideR
 		if err != nil {
 			return nil, err
 		}
-		return buildDecideResponse(auditID, cs, nil, cs.Decisions, detailMode, false, nil), nil
+		resp := buildDecideResponse(auditID, cs, nil, cs.Decisions, detailMode, false, nil)
+		resp.Freshness = dc.evaluateAuditDecisionsFreshness(sess, cs.Decisions)
+		if len(cs.Decisions) > 0 {
+			latest := cs.Decisions[len(cs.Decisions)-1]
+			resp.DecisionBrief = buildDecisionBrief(cs, &latest, latest.ThreadID, latest.ProposalDispositions)
+		} else if len(cs.Proposals) > 0 {
+			resp.DecisionBrief = buildDecisionBrief(cs, nil, "", nil)
+		}
+		return resp, nil
 
 	case "get":
 		decID := strings.TrimSpace(req.DecisionID)
@@ -110,7 +120,10 @@ func (dc *decisionCoordinator) Decide(ctx context.Context, req transport.DecideR
 		for _, rec := range cs.Decisions {
 			if rec.ID == decID {
 				cp := types.CloneDecisionRecord(rec)
-				return buildDecideResponse(auditID, cs, &cp, nil, detailMode, false, nil), nil
+				resp := buildDecideResponse(auditID, cs, &cp, nil, detailMode, false, nil)
+				resp.Freshness = dc.evaluateAuditDecisionsFreshness(sess, []types.DecisionRecord{cp})
+				resp.DecisionBrief = buildDecisionBrief(cs, &cp, cp.ThreadID, cp.ProposalDispositions)
+				return resp, nil
 			}
 		}
 		return nil, fmt.Errorf("decision %q not found in audit %s", decID, auditID)
@@ -253,12 +266,15 @@ func (dc *decisionCoordinator) recordDecision(
 		idempFP = computeDecideRequestFingerprint(req)
 	}
 
-	// Capture live workspace snapshot SHA cleanly before acquiring collab.lock.
-	snapshotSHA := captureSessionLiveSnapshotSHA(sess)
+	// Capture live workspace snapshot SHA, typed snapshot format, and live-bytes contract baseline
+	// cleanly BEFORE acquiring collab.lock (F-005).
+	snapshotSHA, snapshotFormat, contractBaseline := dc.captureSessionLiveSnapshotAndContracts(auditID, sess, req)
 
 	var (
-		recorded *types.DecisionRecord
-		replayed bool
+		recorded            *types.DecisionRecord
+		replayed            bool
+		appliedDispositions map[string]string
+		warnings            []string
 	)
 
 	updatedCS, err := dc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
@@ -274,6 +290,7 @@ func (dc *decisionCoordinator) recordDecision(
 					if existing.ID == prev.ResourceID {
 						cp := types.CloneDecisionRecord(existing)
 						recorded = &cp
+						appliedDispositions = types.CloneStringMap(existing.ProposalDispositions)
 						replayed = true
 						return nil
 					}
@@ -303,16 +320,25 @@ func (dc *decisionCoordinator) recordDecision(
 			return ferr
 		}
 
+		normDispositions, derr := validateProposalDispositions(req.ProposalDispositions, st.Proposals)
+		if derr != nil {
+			return derr
+		}
+
 		rec, berr := collab.BuildDecisionRecord(collab.DecisionInput{
 			AuditID:              auditID,
 			ThreadID:             threadID,
 			FindingIDs:           resolvedFindingIDs,
 			ProposalIDs:          req.ProposalIDs,
+			ProposalDispositions: normDispositions,
 			Outcome:              req.Outcome,
 			Rationale:            req.Rationale,
 			AcceptedRisks:        req.AcceptedRisks,
 			RejectedAlternatives: req.RejectedAlternatives,
 			SnapshotSHA:          snapshotSHA,
+			SnapshotFormat:       snapshotFormat,
+			ContractBaseline:     contractBaseline,
+			Evaluation:           req.Evaluation,
 			SupersedesDecisionID: req.SupersedesDecisionID,
 			Author:               req.Author,
 			Now:                  now,
@@ -320,6 +346,12 @@ func (dc *decisionCoordinator) recordDecision(
 		if berr != nil {
 			return berr
 		}
+
+		// Synchronize linked proposal statuses via explicit disposition table (F-006).
+		// Never guess partial acceptance from ProposalIDs list order.
+		var syncWarns []string
+		appliedDispositions, syncWarns = applyDecisionProposalDispositions(st, rec, normDispositions)
+		warnings = append(warnings, syncWarns...)
 
 		// Transition settled thread out of PendingDecisionThreadIDs cleanly.
 		if threadIdx >= 0 {
@@ -387,7 +419,16 @@ func (dc *decisionCoordinator) recordDecision(
 	if detailMode == "full" && updatedCS != nil {
 		listOut = cloneDecisionRecords(updatedCS.Decisions)
 	}
-	return buildDecideResponse(auditID, updatedCS, recorded, listOut, detailMode, replayed, nil), nil
+	resp := buildDecideResponse(auditID, updatedCS, recorded, listOut, detailMode, replayed, warnings)
+	if recorded != nil {
+		resp.DecisionBrief = buildDecisionBrief(updatedCS, recorded, recorded.ThreadID, appliedDispositions)
+		if updatedCS != nil {
+			resp.Freshness = dc.evaluateAuditDecisionsFreshness(sess, updatedCS.Decisions)
+		} else {
+			resp.Freshness = dc.evaluateAuditDecisionsFreshness(sess, []types.DecisionRecord{*recorded})
+		}
+	}
+	return resp, nil
 }
 
 type decisionCandidatePathResolver struct {
@@ -970,18 +1011,346 @@ func validateCollabTransitionPath(from, target types.CollaborationState) error {
 }
 
 func captureSessionLiveSnapshotSHA(sess *persistence.Session) string {
+	sha, _ := captureSessionLiveSnapshotWithFormat(nil, sess)
+	return sha
+}
+
+func captureSessionLiveSnapshotWithFormat(cfg *config.Config, sess *persistence.Session) (string, string) {
 	if sess == nil {
-		return ""
+		return "", ""
 	}
 	ws := session.ResolveSessionWorkspace(sess)
 	if ws != "" {
-		if sb, err := sandbox.New(ws, nil, nil); err == nil {
+		sb := openSessionSandboxReadOnly(cfg, ws)
+		if sb != nil {
 			if treeSHA, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); herr == nil && strings.TrimSpace(treeSHA) != "" {
-				return treeSHA
+				return strings.TrimSpace(treeSHA), "workspace_fingerprint_v2"
 			}
 		}
 	}
-	return strings.TrimSpace(sess.VerifiedHeadSHA)
+	if head := strings.TrimSpace(sess.VerifiedHeadSHA); head != "" {
+		return head, "git_head_sha"
+	}
+	return "", ""
+}
+
+func openSessionSandboxReadOnly(cfg *config.Config, ws string) *sandbox.Sandbox {
+	if strings.TrimSpace(ws) == "" {
+		return nil
+	}
+	if pol, err := config.ResolveWorkspacePolicyStrict(cfg, ws); err == nil && pol != nil {
+		if sb, sberr := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs); sberr == nil && sb != nil {
+			return sb
+		}
+	}
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		return nil
+	}
+	return sb
+}
+
+func (dc *decisionCoordinator) captureSessionLiveSnapshotAndContracts(
+	auditID string,
+	sess *persistence.Session,
+	req transport.DecideRequest,
+) (string, string, []types.DecisionContractSignature) {
+	snapshotSHA, snapshotFormat := captureSessionLiveSnapshotWithFormat(dc.cfg, sess)
+	if sess == nil {
+		return snapshotSHA, snapshotFormat, nil
+	}
+	ws := session.ResolveSessionWorkspace(sess)
+	sb := openSessionSandboxReadOnly(dc.cfg, ws)
+	if sb == nil {
+		return snapshotSHA, snapshotFormat, nil
+	}
+
+	var cs *persistence.CollabState
+	if dc.collab != nil {
+		cs, _ = dc.collab.LoadArtifactFree(auditID)
+	}
+	if cs == nil {
+		cs = &persistence.CollabState{AuditID: auditID}
+	}
+	ensureCollabInitializedWithSession(cs, sess, time.Now().UTC())
+	resolvedFindingIDs, _ := resolveAndValidateFindingIDs(req.FindingIDs, cs.Enrichments)
+	probeDec := types.DecisionRecord{
+		AuditID:     auditID,
+		ThreadID:    strings.TrimSpace(req.ThreadID),
+		FindingIDs:  resolvedFindingIDs,
+		ProposalIDs: req.ProposalIDs,
+	}
+	resolver := buildDecisionCandidatePathResolver(sess, cs)
+	rawPaths := collectDecisionCandidatePathsWithSandbox(sb, cs, probeDec, resolver)
+	if len(rawPaths) == 0 {
+		return snapshotSHA, snapshotFormat, nil
+	}
+
+	seen := map[string]struct{}{}
+	var baseline []types.DecisionContractSignature
+	for _, raw := range rawPaths {
+		cand := intel.ParseCitationPath(raw)
+		if cand == "" {
+			continue
+		}
+		_, relSlash, missing, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+		if err != nil || missing {
+			continue
+		}
+		relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(relSlash))), "./")
+		if relNorm == "" || relNorm == "." || sb.IsSensitivePath(relNorm) {
+			continue
+		}
+		if _, dup := seen[relNorm]; dup {
+			continue
+		}
+		data, _, _, _, rerr := sb.ReadWorkspaceBytes(relNorm)
+		if rerr != nil {
+			continue
+		}
+		seen[relNorm] = struct{}{}
+		baseline = append(baseline, intel.ComputeFileContractSignatureFromBytes(relNorm, data))
+	}
+	sort.Slice(baseline, func(i, j int) bool { return baseline[i].Path < baseline[j].Path })
+	return snapshotSHA, snapshotFormat, baseline
+}
+
+func (dc *decisionCoordinator) evaluateAuditDecisionsFreshness(
+	sess *persistence.Session,
+	decisions []types.DecisionRecord,
+) *types.DecisionFreshnessReport {
+	if sess == nil {
+		return nil
+	}
+	liveSHA, liveFmt := captureSessionLiveSnapshotWithFormat(dc.cfg, sess)
+	liveFPv2 := ""
+	if liveFmt == "workspace_fingerprint_v2" {
+		liveFPv2 = liveSHA
+	}
+	ws := session.ResolveSessionWorkspace(sess)
+	sb := openSessionSandboxReadOnly(dc.cfg, ws)
+	entries := make([]types.DecisionFreshnessStatus, 0, len(decisions))
+	for _, rec := range decisions {
+		entries = append(entries, intel.EvaluateDecisionFreshnessAgainstSandbox(sb, rec, decisions, liveFPv2))
+	}
+	return &types.DecisionFreshnessReport{
+		LiveCodeAuthoritative: true,
+		LiveSnapshotFormat:    liveFmt,
+		LiveSnapshotSHA:       liveSHA,
+		Entries:               entries,
+	}
+}
+
+func validateProposalDispositions(
+	raw map[string]string,
+	proposals []types.TechnicalProposal,
+) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	propSet := make(map[string]bool, len(proposals))
+	for _, p := range proposals {
+		propSet[p.ID] = true
+	}
+	out := make(map[string]string, len(raw))
+	for pid, status := range raw {
+		cleanID := strings.TrimSpace(pid)
+		cleanSt := strings.ToUpper(strings.TrimSpace(status))
+		if cleanID == "" {
+			return nil, errors.New("proposal_dispositions cannot contain an empty proposal_id")
+		}
+		if !propSet[cleanID] {
+			return nil, fmt.Errorf("proposal_dispositions references unknown proposal %q", cleanID)
+		}
+		switch cleanSt {
+		case "ACCEPTED", "REJECTED", "SUPERSEDED", "PROPOSED", "COUNTERED":
+		default:
+			return nil, fmt.Errorf("invalid proposal disposition %q for proposal %q (expected ACCEPTED|REJECTED|SUPERSEDED|PROPOSED|COUNTERED)", status, cleanID)
+		}
+		out[cleanID] = cleanSt
+	}
+	return out, nil
+}
+
+func applyDecisionProposalDispositions(
+	st *persistence.CollabState,
+	rec types.DecisionRecord,
+	explicitDispositions map[string]string,
+) (map[string]string, []string) {
+	if st == nil {
+		return nil, nil
+	}
+	propIdxByID := make(map[string]int, len(st.Proposals))
+	for i, p := range st.Proposals {
+		propIdxByID[p.ID] = i
+	}
+	applied := map[string]string{}
+	var warnings []string
+
+	// 1. Apply validated explicit proposal_dispositions first.
+	for pid, status := range explicitDispositions {
+		if idx, ok := propIdxByID[pid]; ok {
+			st.Proposals[idx].Status = status
+			applied[pid] = status
+		}
+	}
+
+	// 2. Apply explicit outcome-to-disposition table for remaining ProposalIDs.
+	partialUnmapped := false
+	for _, rawPID := range rec.ProposalIDs {
+		pid := strings.TrimSpace(rawPID)
+		if pid == "" {
+			continue
+		}
+		if _, alreadySet := applied[pid]; alreadySet {
+			continue
+		}
+		idx, ok := propIdxByID[pid]
+		if !ok {
+			continue
+		}
+		switch rec.Outcome {
+		case types.DecisionAccept:
+			st.Proposals[idx].Status = "ACCEPTED"
+			applied[pid] = "ACCEPTED"
+		case types.DecisionReject:
+			st.Proposals[idx].Status = "REJECTED"
+			applied[pid] = "REJECTED"
+		case types.DecisionDefer, types.DecisionNeedsMoreEvidence:
+			// Explicitly leave proposal status unchanged.
+		case types.DecisionPartialAccept:
+			// Never guess which proposal was accepted vs rejected from ProposalIDs order (F-006).
+			partialUnmapped = true
+		}
+	}
+	if partialUnmapped {
+		warnings = append(warnings, "PARTIAL_ACCEPT without explicit proposal_dispositions leaves unmapped proposal statuses unchanged")
+	}
+
+	// 3. When superseding a prior decision, mark previously ACCEPTED proposals from that decision
+	// as SUPERSEDED unless explicitly re-accepted in this decision.
+	if supID := strings.TrimSpace(rec.SupersedesDecisionID); supID != "" {
+		for _, prev := range st.Decisions {
+			if prev.ID != supID {
+				continue
+			}
+			for _, pid := range prev.ProposalIDs {
+				pid = strings.TrimSpace(pid)
+				if applied[pid] == "ACCEPTED" {
+					continue
+				}
+				if idx, ok := propIdxByID[pid]; ok && st.Proposals[idx].Status == "ACCEPTED" {
+					st.Proposals[idx].Status = "SUPERSEDED"
+					if _, exists := applied[pid]; !exists {
+						applied[pid] = "SUPERSEDED"
+					}
+				}
+			}
+			break
+		}
+	}
+
+	if len(applied) == 0 {
+		return nil, warnings
+	}
+	return applied, warnings
+}
+
+func buildDecisionBrief(
+	cs *persistence.CollabState,
+	dec *types.DecisionRecord,
+	threadID string,
+	appliedDispositions map[string]string,
+) *types.DecisionBrief {
+	brief := &types.DecisionBrief{
+		DecisionAuthority: "host_or_human_only",
+	}
+	if dec != nil {
+		brief.DecisionID = dec.ID
+		brief.Outcome = dec.Outcome
+		brief.RejectedAlternatives = appendUniqueOrderedString(brief.RejectedAlternatives, dec.RejectedAlternatives...)
+		brief.UnresolvedUncertainties = appendUniqueOrderedString(brief.UnresolvedUncertainties, dec.AcceptedRisks...)
+		if dec.Evaluation != nil {
+			brief.SupportingEvidence = appendUniqueOrderedString(brief.SupportingEvidence, dec.Evaluation.SupportingEvidence...)
+			brief.Advantages = appendUniqueOrderedString(brief.Advantages, dec.Evaluation.Advantages...)
+			brief.Disadvantages = appendUniqueOrderedString(brief.Disadvantages, dec.Evaluation.Disadvantages...)
+			brief.HiddenDependencies = appendUniqueOrderedString(brief.HiddenDependencies, dec.Evaluation.HiddenDependencies...)
+			brief.LongTermConsequences = appendUniqueOrderedString(brief.LongTermConsequences, dec.Evaluation.LongTermConsequences...)
+			brief.UnresolvedUncertainties = appendUniqueOrderedString(brief.UnresolvedUncertainties, dec.Evaluation.UnresolvedUncertainties...)
+			if dec.Evaluation.Confidence > 0 {
+				brief.Confidence = dec.Evaluation.Confidence
+			}
+		}
+	}
+	if len(appliedDispositions) > 0 {
+		brief.ProposalDispositionsUsed = types.CloneStringMap(appliedDispositions)
+	} else if dec != nil && len(dec.ProposalDispositions) > 0 {
+		brief.ProposalDispositionsUsed = types.CloneStringMap(dec.ProposalDispositions)
+	}
+
+	if cs != nil {
+		wantProp := map[string]bool{}
+		if dec != nil {
+			for _, pid := range dec.ProposalIDs {
+				wantProp[strings.TrimSpace(pid)] = true
+			}
+			for pid := range dec.ProposalDispositions {
+				wantProp[strings.TrimSpace(pid)] = true
+			}
+		}
+		var confSum float64
+		var confCount int
+		for _, p := range cs.Proposals {
+			include := false
+			if len(wantProp) > 0 && wantProp[p.ID] {
+				include = true
+			} else if threadID != "" && p.ThreadID == threadID {
+				include = true
+			} else if dec == nil && threadID == "" {
+				include = true
+			}
+			if !include {
+				continue
+			}
+			brief.AlternativesEvaluated = append(brief.AlternativesEvaluated, types.AlternativeComparisonRow{
+				ProposalID: p.ID,
+				Title:      p.Title,
+				Status:     p.Status,
+				Author:     p.Author,
+				Evaluation: types.CloneAlternativeEvaluation(p.Evaluation),
+			})
+			brief.SupportingEvidence = appendUniqueOrderedString(brief.SupportingEvidence, p.EvidenceRefs...)
+			if p.Evaluation != nil {
+				brief.SupportingEvidence = appendUniqueOrderedString(brief.SupportingEvidence, p.Evaluation.SupportingEvidence...)
+				brief.Advantages = appendUniqueOrderedString(brief.Advantages, p.Evaluation.Advantages...)
+				brief.Disadvantages = appendUniqueOrderedString(brief.Disadvantages, p.Evaluation.Disadvantages...)
+				brief.HiddenDependencies = appendUniqueOrderedString(brief.HiddenDependencies, p.Evaluation.HiddenDependencies...)
+				brief.LongTermConsequences = appendUniqueOrderedString(brief.LongTermConsequences, p.Evaluation.LongTermConsequences...)
+				brief.UnresolvedUncertainties = appendUniqueOrderedString(brief.UnresolvedUncertainties, p.Evaluation.UnresolvedUncertainties...)
+				if p.Evaluation.Confidence > 0 {
+					confSum += p.Evaluation.Confidence
+					confCount++
+				}
+			} else {
+				if strings.TrimSpace(p.Tradeoffs) != "" {
+					brief.Disadvantages = appendUniqueOrderedString(brief.Disadvantages, p.Tradeoffs)
+				}
+				if strings.TrimSpace(p.Risks) != "" {
+					brief.LongTermConsequences = appendUniqueOrderedString(brief.LongTermConsequences, p.Risks)
+				}
+			}
+		}
+		if brief.Confidence == 0 && confCount > 0 {
+			brief.Confidence = confSum / float64(confCount)
+		}
+		if threadID != "" {
+			if idx := findThreadIdxByID(cs.Threads, threadID); idx >= 0 && cs.Threads[idx].Summary != nil {
+				brief.SupportingEvidence = appendUniqueOrderedString(brief.SupportingEvidence, cs.Threads[idx].Summary.VerifiedEvidenceRefs...)
+				brief.UnresolvedUncertainties = appendUniqueOrderedString(brief.UnresolvedUncertainties, cs.Threads[idx].Summary.UnresolvedQuestions...)
+			}
+		}
+	}
+	return brief
 }
 
 func cloneDecisionRecords(in []types.DecisionRecord) []types.DecisionRecord {
@@ -996,6 +1365,13 @@ func cloneDecisionRecords(in []types.DecisionRecord) []types.DecisionRecord {
 }
 
 func computeDecideRequestFingerprint(req transport.DecideRequest) string {
+	var normDispositions map[string]string
+	if len(req.ProposalDispositions) > 0 {
+		normDispositions = make(map[string]string, len(req.ProposalDispositions))
+		for k, v := range req.ProposalDispositions {
+			normDispositions[strings.TrimSpace(k)] = strings.ToUpper(strings.TrimSpace(v))
+		}
+	}
 	canonical := transport.DecideRequest{
 		Action:               strings.ToLower(strings.TrimSpace(req.Action)),
 		AuditID:              strings.TrimSpace(req.AuditID),
@@ -1003,10 +1379,12 @@ func computeDecideRequestFingerprint(req transport.DecideRequest) string {
 		ThreadID:             strings.TrimSpace(req.ThreadID),
 		FindingIDs:           emptyToNil(req.FindingIDs),
 		ProposalIDs:          emptyToNil(req.ProposalIDs),
+		ProposalDispositions: normDispositions,
 		Outcome:              types.DecisionOutcome(strings.ToUpper(strings.TrimSpace(string(req.Outcome)))),
 		Rationale:            strings.TrimSpace(req.Rationale),
 		AcceptedRisks:        emptyToNil(req.AcceptedRisks),
 		RejectedAlternatives: emptyToNil(req.RejectedAlternatives),
+		Evaluation:           types.CloneAlternativeEvaluation(req.Evaluation),
 		SupersedesDecisionID: strings.TrimSpace(req.SupersedesDecisionID),
 		Author:               strings.TrimSpace(req.Author),
 		// Detail and IdempotencyKey excluded.

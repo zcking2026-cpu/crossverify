@@ -1027,9 +1027,11 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		assertPropType(t, propsByTool["verify_start"], field, "boolean", "verify_start.properties")
 	}
 
-	// Phase 2 additive verify_project enums, types, and bounds parity.
+	// Phase 2 + Phase 7 additive verify_project enums, types, and bounds parity.
 	projectProps := propsByTool["verify_project"]
-	assertEnum("verify_project", "action", []string{"sync", "invalidate", "query", "understand", "discover", "impact"})
+	assertEnum("verify_project", "action", []string{"sync", "invalidate", "query", "understand", "discover", "impact", "improve"})
+	assertPropType(t, propsByTool["verify_decide"], "proposal_dispositions", "object", "verify_decide.properties")
+	assertPropType(t, propsByTool["verify_decide"], "evaluation", "object", "verify_decide.properties")
 	wantQueryKinds := make([]string, 0, len(types.AllGraphQueryKinds()))
 	for _, qk := range types.AllGraphQueryKinds() {
 		wantQueryKinds = append(wantQueryKinds, string(qk))
