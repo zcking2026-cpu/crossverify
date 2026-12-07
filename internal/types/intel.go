@@ -688,21 +688,63 @@ type ModelRebuttalNote struct {
 	EpistemicTier EpistemicTier `json:"epistemic_tier"`
 }
 
+// ReasoningLayerRecord records one deterministic or model-assisted reasoning layer's
+// actual execution outcome for transparent observability and honest degradation reporting.
+type ReasoningLayerRecord struct {
+	Layer      string   `json:"layer"`
+	Status     string   `json:"status"` // executed | skipped | degraded | cached
+	Reason     string   `json:"reason,omitempty"`
+	ModelsUsed []string `json:"models_used,omitempty"`
+	DurationMs int64    `json:"duration_ms,omitempty"`
+}
+
+// ActionableRecommendation summarizes a prioritized recommendation with rationale and evidence
+// for developer-facing UX summaries.
+type ActionableRecommendation struct {
+	ID           string              `json:"id,omitempty"`
+	Title        string              `json:"title"`
+	ActionTier   DiscoveryActionTier `json:"action_tier,omitempty"`
+	Why          string              `json:"why"`
+	EvidenceRefs []string            `json:"evidence_refs,omitempty"`
+	Confidence   float64             `json:"confidence,omitempty"`
+	SourceKind   string              `json:"source_kind,omitempty"`
+}
+
+// EngineeringSummary provides a concise developer-facing summary of what was understood,
+// discovered, recommended, which models contributed, what is verified vs uncertain,
+// and concrete optional next executable tasks.
+type EngineeringSummary struct {
+	Understood          string                     `json:"understood"`
+	Discovered          []string                   `json:"discovered,omitempty"`
+	Recommendations     []ActionableRecommendation `json:"recommendations,omitempty"`
+	ContributingModels  []string                   `json:"contributing_models,omitempty"`
+	VerifiedCount       int                        `json:"verified_count"`
+	InferredCount       int                        `json:"inferred_count"`
+	Uncertainties       []string                   `json:"uncertainties,omitempty"`
+	NextExecutableTasks []string                   `json:"next_executable_tasks,omitempty"`
+}
+
 // ModelReasoningSummary separates deterministic static facts from model-assisted inference,
-// cross-model rebuttals, novelty caching, and synthesis guidance for the main agent.
+// cross-model rebuttals, novelty caching, executed layers, degradation state, and synthesis guidance.
 type ModelReasoningSummary struct {
-	Mode                    string                     `json:"mode"` // single_model | independent_multi_model
-	TaskType                TaskType                   `json:"task_type,omitempty"`
-	HostFamily              string                     `json:"host_family,omitempty"`
-	ReasoningDepth          string                     `json:"reasoning_depth,omitempty"`
-	NoveltyKey              string                     `json:"novelty_key,omitempty"`
-	ReusedCachedSynthesis   bool                       `json:"reused_cached_synthesis,omitempty"`
-	StaticConfirmedCount    int                        `json:"static_confirmed_count"`
-	ModelInferredCount      int                        `json:"model_inferred_count"`
-	IndependentAnalyses     []ModelIndependentAnalysis `json:"independent_analyses,omitempty"`
-	Rebuttals               []ModelRebuttalNote        `json:"rebuttals,omitempty"`
-	RebuttalStoppedNoNovel  bool                       `json:"rebuttal_stopped_no_novelty,omitempty"`
-	SynthesisGuidance       string                     `json:"synthesis_guidance,omitempty"`
+	Mode                   string                     `json:"mode"` // single_model | independent_multi_model | same_family_multi_model | static_only_degraded
+	TriggerMode            string                     `json:"trigger_mode,omitempty"` // explicit_model | adaptive | static_only
+	TaskType               TaskType                   `json:"task_type,omitempty"`
+	HostFamily             string                     `json:"host_family,omitempty"`
+	ReasoningDepth         string                     `json:"reasoning_depth,omitempty"`
+	NoveltyKey             string                     `json:"novelty_key,omitempty"`
+	ReusedCachedSynthesis  bool                       `json:"reused_cached_synthesis,omitempty"`
+	Degraded               bool                       `json:"degraded,omitempty"`
+	DegradedReason         string                     `json:"degraded_reason,omitempty"`
+	CallsUsed              int                        `json:"calls_used,omitempty"`
+	MaxModelCalls          int                        `json:"max_model_calls,omitempty"`
+	StaticConfirmedCount   int                        `json:"static_confirmed_count"`
+	ModelInferredCount     int                        `json:"model_inferred_count"`
+	IndependentAnalyses    []ModelIndependentAnalysis `json:"independent_analyses,omitempty"`
+	Rebuttals              []ModelRebuttalNote        `json:"rebuttals,omitempty"`
+	RebuttalStoppedNoNovel bool                       `json:"rebuttal_stopped_no_novelty,omitempty"`
+	ExecutedLayers         []ReasoningLayerRecord     `json:"executed_layers,omitempty"`
+	SynthesisGuidance      string                     `json:"synthesis_guidance,omitempty"`
 }
 
 // ImpactDimensionDetail captures blast-radius impact along one of the 9 impact dimensions.

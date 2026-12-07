@@ -19,6 +19,11 @@ import (
 // for provider failover.
 var ErrBeforeSendAborted = errors.New("outbound provider send aborted by BeforeSend policy check")
 
+// ErrModelCallCapReached is returned from BeforeSend when a request-scoped
+// MaxModelCalls ceiling has been exhausted across concurrent workers, retries,
+// failover attempts, repair turns, and rebuttals.
+var ErrModelCallCapReached = errors.New("request max_model_calls ceiling reached")
+
 type ProgressCallback func(snap types.ProgressSnapshot)
 
 type EngineHealth struct {

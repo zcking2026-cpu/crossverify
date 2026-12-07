@@ -232,11 +232,11 @@ func (ic *intelCoordinator) ProjectWithHost(
 	case transport.ProjectActionQuery:
 		resp, rerr = ic.projectQuery(sb, pol, normReq)
 	case transport.ProjectActionUnderstand:
-		resp, rerr = ic.projectUnderstand(ctx, sb, pol, normReq, hostClientName, onProgress)
+		resp, rerr = ic.projectUnderstand(ctx, sb, pol, normReq, hostClientName, explicitReasoningDepth, adaptivePlan, onProgress)
 	case transport.ProjectActionDiscover:
-		resp, rerr = ic.projectDiscover(ctx, sb, pol, normReq, hostClientName, onProgress)
+		resp, rerr = ic.projectDiscover(ctx, sb, pol, normReq, hostClientName, explicitReasoningDepth, adaptivePlan, onProgress)
 	case transport.ProjectActionImpact:
-		resp, rerr = ic.projectImpact(ctx, sb, pol, normReq, hostClientName, onProgress)
+		resp, rerr = ic.projectImpact(ctx, sb, pol, normReq, hostClientName, explicitReasoningDepth, adaptivePlan, onProgress)
 	default:
 		return nil, fmt.Errorf("unsupported project action %q", normReq.Action)
 	}
@@ -246,6 +246,12 @@ func (ic *intelCoordinator) ProjectWithHost(
 	if adaptivePlan != nil && resp != nil {
 		planCopy := types.CloneEffectiveWorkflowPlan(*adaptivePlan)
 		resp.WorkflowPlan = &planCopy
+	}
+	if resp != nil {
+		switch normReq.Action {
+		case transport.ProjectActionUnderstand, transport.ProjectActionDiscover, transport.ProjectActionImpact:
+			resp.DeveloperSummary = buildProjectDeveloperSummary(resp)
+		}
 	}
 	if normReq.Detail == "compact" {
 		resp = compactProjectResponse(resp)
@@ -620,14 +626,278 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 	return lastSynced, warnings, nil
 }
 
+func (ic *intelCoordinator) resolveReasoningPolicy(
+	req transport.ProjectRequest,
+	explicitReasoningDepth bool,
+	adaptivePlan *types.EffectiveWorkflowPlan,
+	highBlastRadius bool,
+) intel.ProjectReasoningPolicy {
+	var cfgDefault bool
+	if ic != nil && ic.cfg != nil {
+		cfgDefault = ic.cfg.Defaults.AdaptiveProjectReasoning
+	}
+	var explicitDepth types.WorkflowDepth
+	if explicitReasoningDepth {
+		explicitDepth = req.ReasoningDepth
+	}
+	return intel.ResolveProjectReasoningPolicy(intel.ProjectReasoningPolicyInput{
+		UseModel:              req.UseModel,
+		UseModelExplicitFalse: req.IsUseModelExplicitFalse(),
+		DisableModel:          req.DisableModel,
+		AdaptiveReasoning:     req.AdaptiveReasoning,
+		ConfigAdaptiveDefault: cfgDefault,
+		HasTaskContext:        req.TaskType != "" || strings.TrimSpace(req.Objective) != "",
+		ExplicitModelsCount:   len(req.Models),
+		ExplicitDepth:         explicitDepth,
+		MaxModelCalls:         req.MaxModelCalls,
+		HighBlastRadius:       highBlastRadius,
+		Plan:                  adaptivePlan,
+	})
+}
+
+func prependStaticReasoningLayer(staticDurMs int64, modelLayers []types.ReasoningLayerRecord) []types.ReasoningLayerRecord {
+	out := make([]types.ReasoningLayerRecord, 0, 1+len(modelLayers))
+	out = append(out, types.ReasoningLayerRecord{
+		Layer:      "static_graph",
+		Status:     "executed",
+		DurationMs: staticDurMs,
+	})
+	out = append(out, modelLayers...)
+	return out
+}
+
+func buildAdaptiveDegradedSummary(
+	req transport.ProjectRequest,
+	policy intel.ProjectReasoningPolicy,
+	staticDurMs int64,
+	staticConfirmedCount int,
+	callsUsed int,
+	degradeErr error,
+) (*types.ModelReasoningSummary, []types.ReasoningLayerRecord, string) {
+	reason := "model_provider_unavailable"
+	if degradeErr != nil {
+		reason = strings.TrimSpace(degradeErr.Error())
+		if len(reason) > 200 {
+			reason = reason[:200]
+		}
+	}
+	layers := []types.ReasoningLayerRecord{
+		{
+			Layer:      "static_graph",
+			Status:     "executed",
+			DurationMs: staticDurMs,
+		},
+		{
+			Layer:  "model_reasoning",
+			Status: "degraded",
+			Reason: reason,
+		},
+	}
+	depthLabel := string(policy.EffectiveDepth)
+	if depthLabel == "" {
+		depthLabel = string(req.ReasoningDepth)
+	}
+	summary := &types.ModelReasoningSummary{
+		Mode:                 "static_only_degraded",
+		TriggerMode:          policy.TriggerMode,
+		TaskType:             req.TaskType,
+		ReasoningDepth:       depthLabel,
+		Degraded:             true,
+		DegradedReason:       reason,
+		CallsUsed:            callsUsed,
+		MaxModelCalls:        policy.MaxModelCalls,
+		StaticConfirmedCount: staticConfirmedCount,
+		ModelInferredCount:   0,
+		ExecutedLayers:       types.CloneReasoningLayerRecords(layers),
+		SynthesisGuidance:    "Adaptive model reasoning degraded gracefully to deterministic static analysis; zero model inferences are included.",
+	}
+	return summary, layers, fmt.Sprintf("adaptive model reasoning degraded to static-only: %s", reason)
+}
+
+func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.EngineeringSummary {
+	if resp == nil {
+		return nil
+	}
+	sum := &types.EngineeringSummary{}
+
+	// Contributing models vs static_only.
+	if resp.ModelReasoning != nil && !resp.ModelReasoning.Degraded && len(resp.ModelReasoning.IndependentAnalyses) > 0 {
+		for _, a := range resp.ModelReasoning.IndependentAnalyses {
+			label := a.ModelAlias
+			if fam := strings.TrimSpace(a.ModelFamily); fam != "" {
+				label = fmt.Sprintf("%s (%s)", a.ModelAlias, fam)
+			}
+			sum.ContributingModels = append(sum.ContributingModels, label)
+		}
+	} else {
+		sum.ContributingModels = []string{"static_only"}
+	}
+
+	if resp.ModelReasoning != nil && resp.ModelReasoning.Degraded {
+		sum.Uncertainties = append(sum.Uncertainties, "model reasoning degraded to static-only: "+resp.ModelReasoning.DegradedReason)
+	}
+
+	switch resp.Action {
+	case transport.ProjectActionUnderstand:
+		if u := resp.Understanding; u != nil {
+			sum.Understood = strings.TrimSpace(u.PurposeSummary)
+			if sum.Understood == "" {
+				sum.Understood = fmt.Sprintf("Indexed %d module(s), %d entrypoint(s), %d API(s), and %d data model(s).", len(u.Modules), len(u.Entrypoints), len(u.APIs), len(u.DataModels))
+			}
+			sum.VerifiedCount = len(u.ConfirmedFacts)
+			sum.InferredCount = len(u.InferredRequirements) + len(u.KnownGaps) + len(u.UnverifiedAssumptions)
+			for i, g := range u.KnownGaps {
+				if i >= 5 {
+					break
+				}
+				sum.Discovered = append(sum.Discovered, g.Statement)
+				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
+					ID:           g.ID,
+					Title:        g.Statement,
+					ActionTier:   types.ActionTierOptionalImprovement,
+					Why:          "Identified project understanding gap",
+					EvidenceRefs: types.CloneStringSlice(g.EvidenceRefs),
+					SourceKind:   g.SourceKind,
+				})
+			}
+			for i, ua := range u.UnverifiedAssumptions {
+				if i >= 3 {
+					break
+				}
+				sum.Uncertainties = append(sum.Uncertainties, ua.Statement)
+			}
+			if len(u.StalePaths) > 0 {
+				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d workspace path(s) drifted since last graph sync", len(u.StalePaths)))
+			}
+			if len(u.TestingProfile.UntestedModules) > 0 {
+				sum.NextExecutableTasks = append(sum.NextExecutableTasks, fmt.Sprintf("Inspect gaps in %d untested module(s) with verify_project(action='discover')", len(u.TestingProfile.UntestedModules)))
+			}
+			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Run verify_project(action='impact', target_paths=[...]) before editing high-impact modules")
+		}
+
+	case transport.ProjectActionDiscover:
+		allItems := append(append([]types.DiscoveryOpportunity{}, resp.Opportunities...), resp.EvolutionRisks...)
+		fileCount := 0
+		if resp.GraphSummary != nil {
+			fileCount = resp.GraphSummary.FileCount
+		}
+		sum.Understood = fmt.Sprintf("Analyzed %d indexed file(s) and prioritized %d opportunity(ies) plus %d evolution risk(s).", fileCount, len(resp.Opportunities), len(resp.EvolutionRisks))
+		for _, item := range allItems {
+			if item.EpistemicTier == types.EpistemicConfirmed {
+				sum.VerifiedCount++
+			} else {
+				sum.InferredCount++
+			}
+		}
+		for i, item := range allItems {
+			if i >= 5 {
+				break
+			}
+			sum.Discovered = append(sum.Discovered, fmt.Sprintf("[%s] %s", item.ActionTier, item.Title))
+			why := strings.TrimSpace(item.WhyItMatters)
+			if why == "" {
+				why = strings.TrimSpace(item.WhatIsMissing)
+			}
+			sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
+				ID:           item.ID,
+				Title:        item.Title,
+				ActionTier:   item.ActionTier,
+				Why:          why,
+				EvidenceRefs: types.CloneStringSlice(item.EvidenceRefs),
+				Confidence:   item.Confidence,
+				SourceKind:   item.SourceKind,
+			})
+			if len(item.Assumptions) > 0 && len(sum.Uncertainties) < 4 {
+				sum.Uncertainties = append(sum.Uncertainties, item.Assumptions[0])
+			}
+		}
+		if len(resp.Opportunities) > 0 {
+			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Record accept/reject/defer decision via verify_decide(action='record') or track work via verify_tasks(action='create')")
+		}
+		if resp.ModelReasoning != nil && len(resp.ModelReasoning.Rebuttals) > 0 {
+			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Review cross-model evidence rebuttals or open bounded debate via verify_discuss(action='start')")
+		}
+
+	case transport.ProjectActionImpact:
+		if imp := resp.Impact; imp != nil {
+			sum.Understood = fmt.Sprintf("Evaluated 9-dimension change impact across %d target path(s); related_modules severity=%s, affected_tests severity=%s.",
+				len(imp.TargetPaths), imp.RelatedModules.Severity, imp.AffectedTests.Severity)
+			dims := []types.ImpactDimensionDetail{
+				imp.RelatedModules, imp.PublicInterfaces, imp.ExistingBehavior,
+				imp.DataStructures, imp.Dependencies, imp.AffectedTests,
+				imp.Performance, imp.UserExperience, imp.BackwardCompatibility,
+			}
+			for _, d := range dims {
+				if d.EpistemicTier == types.EpistemicConfirmed {
+					sum.VerifiedCount++
+				} else {
+					sum.InferredCount++
+				}
+				if d.Severity == "high" && len(sum.Discovered) < 5 {
+					sum.Discovered = append(sum.Discovered, fmt.Sprintf("[%s:%s] %s", d.Dimension, d.Severity, d.Summary))
+				}
+			}
+			for i, c := range imp.RequirementConflicts {
+				if i >= 3 {
+					break
+				}
+				sum.InferredCount++
+				sum.Discovered = append(sum.Discovered, "Conflict: "+c.Summary)
+				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
+					ID:           c.ID,
+					Title:        c.Summary,
+					ActionTier:   types.ActionTierMandatoryCorrection,
+					Why:          "Potential conflict with existing requirement or historical decision (" + c.SourceKind + ")",
+					EvidenceRefs: types.CloneStringSlice(c.EvidenceRefs),
+					SourceKind:   c.SourceKind,
+				})
+			}
+			for i, s := range imp.SimplificationOpportunities {
+				if i >= 2 {
+					break
+				}
+				sum.InferredCount++
+				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
+					ID:           s.ID,
+					Title:        s.Summary,
+					ActionTier:   types.ActionTierOptionalImprovement,
+					Why:          s.ExpectedBenefit,
+					EvidenceRefs: types.CloneStringSlice(s.AffectedPaths),
+					SourceKind:   string(s.EpistemicTier),
+				})
+			}
+			if len(imp.StalePaths) > 0 {
+				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d workspace path(s) stale during impact analysis", len(imp.StalePaths)))
+			}
+			if len(imp.AffectedTests.AffectedItems) > 0 {
+				sum.NextExecutableTasks = append(sum.NextExecutableTasks, fmt.Sprintf("Run %d affected test target(s) before finalizing edits", len(imp.AffectedTests.AffectedItems)))
+			}
+			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Use verify_decide(action='record') to log accepted trade-offs or verify_tasks(action='create') for follow-up improvements")
+		}
+	}
+
+	if resp.ModelReasoning != nil {
+		for _, reb := range resp.ModelReasoning.Rebuttals {
+			if reb.Stance == "CHALLENGE" && len(sum.Uncertainties) < 5 {
+				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("Challenge by %s on %s: %s", reb.ReviewerAlias, reb.TargetID, reb.Rationale))
+			}
+		}
+	}
+
+	return sum
+}
+
 func (ic *intelCoordinator) projectUnderstand(
 	ctx context.Context,
 	sb *sandbox.Sandbox,
 	pol *config.ResolvedWorkspacePolicy,
 	req transport.ProjectRequest,
 	hostClientName string,
+	explicitReasoningDepth bool,
+	adaptivePlan *types.EffectiveWorkflowPlan,
 	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
+	staticStart := time.Now()
 	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
 	if err != nil {
 		return nil, err
@@ -640,6 +910,7 @@ func (ic *intelCoordinator) projectUnderstand(
 	if err != nil {
 		return nil, err
 	}
+	staticDurMs := time.Since(staticStart).Milliseconds()
 	warnings = appendUniqueWarnings(warnings, understanding.Warnings...)
 
 	summary := intel.SummarizeGraph(graph)
@@ -651,17 +922,37 @@ func (ic *intelCoordinator) projectUnderstand(
 		Warnings:      warnings,
 	}
 
-	if req.UseModel {
-		merged, summary, snap, modelWarns, merr := ic.runUnderstandingModelReasoning(ctx, pol, sb, graph, req, hostClientName, understanding, onProgress)
-		if merr != nil {
-			return nil, merr
+	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, false)
+	if !policy.ShouldUseModel {
+		resp.ReasoningTrace = []types.ReasoningLayerRecord{
+			{Layer: "static_graph", Status: "executed", DurationMs: staticDurMs},
+			{Layer: "model_reasoning", Status: "skipped", Reason: policy.SkipReason},
 		}
-		resp.Understanding = &merged
-		resp.ModelReasoning = summary
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
-		attachKnowledgeCostLedger(resp, snap)
+		return resp, nil
 	}
 
+	limiter := newRequestCallLimiter(policy.MaxModelCalls)
+	merged, mSummary, snap, modelWarns, merr := ic.runUnderstandingModelReasoning(ctx, pol, sb, graph, req, hostClientName, policy, limiter, understanding, onProgress)
+	if merr != nil {
+		if !policy.AllowDegrade || ctx.Err() != nil {
+			return nil, merr
+		}
+		degSummary, degLayers, degWarn := buildAdaptiveDegradedSummary(req, policy, staticDurMs, len(understanding.ConfirmedFacts), limiter.Used(), merr)
+		resp.ModelReasoning = degSummary
+		resp.ReasoningTrace = degLayers
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, degWarn)
+		attachKnowledgeCostLedger(resp, snap)
+		return resp, nil
+	}
+	if mSummary != nil {
+		mSummary.ExecutedLayers = prependStaticReasoningLayer(staticDurMs, mSummary.ExecutedLayers)
+		resp.ReasoningTrace = types.CloneReasoningLayerRecords(mSummary.ExecutedLayers)
+	}
+	resp.Understanding = &merged
+	resp.ModelReasoning = mSummary
+	resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
+	attachKnowledgeCostLedger(resp, snap)
 	return resp, nil
 }
 
@@ -671,8 +962,11 @@ func (ic *intelCoordinator) projectDiscover(
 	pol *config.ResolvedWorkspacePolicy,
 	req transport.ProjectRequest,
 	hostClientName string,
+	explicitReasoningDepth bool,
+	adaptivePlan *types.EffectiveWorkflowPlan,
 	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
+	staticStart := time.Now()
 	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
 	if err != nil {
 		return nil, err
@@ -695,6 +989,7 @@ func (ic *intelCoordinator) projectDiscover(
 	if err != nil {
 		return nil, err
 	}
+	staticDurMs := time.Since(staticStart).Milliseconds()
 	warnings = appendUniqueWarnings(warnings, dRes.Warnings...)
 
 	summary := intel.SummarizeGraph(graph)
@@ -708,19 +1003,40 @@ func (ic *intelCoordinator) projectDiscover(
 		Warnings:         warnings,
 	}
 
-	if req.UseModel {
-		merged, summary, snap, modelWarns, merr := ic.runDiscoveryModelReasoning(ctx, pol, sb, graph, req, hostClientName, dRes, dOpts, onProgress)
-		if merr != nil {
-			return nil, merr
+	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, false)
+	if !policy.ShouldUseModel {
+		resp.ReasoningTrace = []types.ReasoningLayerRecord{
+			{Layer: "static_graph", Status: "executed", DurationMs: staticDurMs},
+			{Layer: "model_reasoning", Status: "skipped", Reason: policy.SkipReason},
 		}
-		resp.Opportunities = merged.Opportunities
-		resp.EvolutionRisks = merged.EvolutionRisks
-		resp.DiscoverySummary = types.CloneDiscoveryRankingSummary(merged.Summary)
-		resp.ModelReasoning = summary
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
-		attachKnowledgeCostLedger(resp, snap)
+		return resp, nil
 	}
 
+	limiter := newRequestCallLimiter(policy.MaxModelCalls)
+	merged, mSummary, snap, modelWarns, merr := ic.runDiscoveryModelReasoning(ctx, pol, sb, graph, req, hostClientName, policy, limiter, dRes, dOpts, onProgress)
+	if merr != nil {
+		if !policy.AllowDegrade || ctx.Err() != nil {
+			return nil, merr
+		}
+		staticCount := len(dRes.Opportunities) + len(dRes.EvolutionRisks)
+		degSummary, degLayers, degWarn := buildAdaptiveDegradedSummary(req, policy, staticDurMs, staticCount, limiter.Used(), merr)
+		resp.ModelReasoning = degSummary
+		resp.ReasoningTrace = degLayers
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, degWarn)
+		attachKnowledgeCostLedger(resp, snap)
+		return resp, nil
+	}
+	if mSummary != nil {
+		mSummary.ExecutedLayers = prependStaticReasoningLayer(staticDurMs, mSummary.ExecutedLayers)
+		resp.ReasoningTrace = types.CloneReasoningLayerRecords(mSummary.ExecutedLayers)
+	}
+	resp.Opportunities = merged.Opportunities
+	resp.EvolutionRisks = merged.EvolutionRisks
+	resp.DiscoverySummary = types.CloneDiscoveryRankingSummary(merged.Summary)
+	resp.ModelReasoning = mSummary
+	resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
+	attachKnowledgeCostLedger(resp, snap)
 	return resp, nil
 }
 
@@ -730,8 +1046,11 @@ func (ic *intelCoordinator) projectImpact(
 	pol *config.ResolvedWorkspacePolicy,
 	req transport.ProjectRequest,
 	hostClientName string,
+	explicitReasoningDepth bool,
+	adaptivePlan *types.EffectiveWorkflowPlan,
 	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
+	staticStart := time.Now()
 	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
 	if err != nil {
 		return nil, err
@@ -751,6 +1070,7 @@ func (ic *intelCoordinator) projectImpact(
 	if err != nil {
 		return nil, err
 	}
+	staticDurMs := time.Since(staticStart).Milliseconds()
 	warnings = appendUniqueWarnings(warnings, imp.Warnings...)
 
 	summary := intel.SummarizeGraph(graph)
@@ -762,17 +1082,38 @@ func (ic *intelCoordinator) projectImpact(
 		Warnings:      warnings,
 	}
 
-	if req.UseModel {
-		merged, summary, snap, modelWarns, merr := ic.runImpactModelReasoning(ctx, pol, sb, graph, req, hostClientName, imp, onProgress)
-		if merr != nil {
-			return nil, merr
+	highBlast := imp.RelatedModules.Severity == "high" || len(imp.RelatedModules.AffectedItems) >= 3
+	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, highBlast)
+	if !policy.ShouldUseModel {
+		resp.ReasoningTrace = []types.ReasoningLayerRecord{
+			{Layer: "static_graph", Status: "executed", DurationMs: staticDurMs},
+			{Layer: "model_reasoning", Status: "skipped", Reason: policy.SkipReason},
 		}
-		resp.Impact = &merged
-		resp.ModelReasoning = summary
-		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
-		attachKnowledgeCostLedger(resp, snap)
+		return resp, nil
 	}
 
+	limiter := newRequestCallLimiter(policy.MaxModelCalls)
+	merged, mSummary, snap, modelWarns, merr := ic.runImpactModelReasoning(ctx, pol, sb, graph, req, hostClientName, policy, limiter, imp, onProgress)
+	if merr != nil {
+		if !policy.AllowDegrade || ctx.Err() != nil {
+			return nil, merr
+		}
+		degSummary, degLayers, degWarn := buildAdaptiveDegradedSummary(req, policy, staticDurMs, len(imp.TargetPaths), limiter.Used(), merr)
+		resp.ModelReasoning = degSummary
+		resp.ReasoningTrace = degLayers
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, degWarn)
+		attachKnowledgeCostLedger(resp, snap)
+		return resp, nil
+	}
+	if mSummary != nil {
+		mSummary.ExecutedLayers = prependStaticReasoningLayer(staticDurMs, mSummary.ExecutedLayers)
+		resp.ReasoningTrace = types.CloneReasoningLayerRecords(mSummary.ExecutedLayers)
+	}
+	resp.Impact = &merged
+	resp.ModelReasoning = mSummary
+	resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
+	attachKnowledgeCostLedger(resp, snap)
 	return resp, nil
 }
 
@@ -1655,6 +1996,27 @@ func compactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectR
 			mr.Rebuttals = mr.Rebuttals[:5]
 		}
 		resp.ModelReasoning = mr
+	}
+	if resp.DeveloperSummary != nil {
+		ds := types.CloneEngineeringSummary(resp.DeveloperSummary)
+		if len(ds.Discovered) > 3 {
+			ds.Discovered = ds.Discovered[:3]
+		}
+		if len(ds.Recommendations) > 3 {
+			ds.Recommendations = ds.Recommendations[:3]
+		}
+		for i := range ds.Recommendations {
+			if len(ds.Recommendations[i].EvidenceRefs) > compactMaxEvidenceRefs {
+				ds.Recommendations[i].EvidenceRefs = ds.Recommendations[i].EvidenceRefs[:compactMaxEvidenceRefs]
+			}
+		}
+		if len(ds.Uncertainties) > 3 {
+			ds.Uncertainties = ds.Uncertainties[:3]
+		}
+		if len(ds.NextExecutableTasks) > 2 {
+			ds.NextExecutableTasks = ds.NextExecutableTasks[:2]
+		}
+		resp.DeveloperSummary = ds
 	}
 	return resp
 }

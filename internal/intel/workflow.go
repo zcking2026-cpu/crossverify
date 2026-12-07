@@ -853,6 +853,131 @@ func AdaptiveProjectReasoningDepth(plan types.EffectiveWorkflowPlan, explicit ty
 	return types.WorkflowDepthFast
 }
 
+// ProjectReasoningPolicyInput carries all request, workflow-plan, and config inputs needed
+// to make a single deterministic reasoning execution decision shared by MCP, CLI, and Go callers.
+type ProjectReasoningPolicyInput struct {
+	UseModel              bool
+	UseModelExplicitFalse bool
+	DisableModel          bool
+	AdaptiveReasoning     *bool
+	ConfigAdaptiveDefault bool
+	HasTaskContext        bool
+	ExplicitModelsCount   int
+	ExplicitDepth         types.WorkflowDepth
+	MaxModelCalls         int
+	HighBlastRadius       bool
+	Plan                  *types.EffectiveWorkflowPlan
+}
+
+// ProjectReasoningPolicy describes the resolved reasoning execution plan for a verify_project request.
+type ProjectReasoningPolicy struct {
+	ShouldUseModel  bool
+	TriggerMode     string // explicit_model | adaptive | static_only
+	AllowDegrade    bool
+	SkipReason      string
+	TargetCount     int
+	AllowRebuttal   bool
+	MaxTurnsPerCall int
+	EffectiveDepth  types.WorkflowDepth
+	MaxModelCalls   int
+}
+
+// ResolveProjectReasoningPolicy is the single shared precedence resolver for project model reasoning:
+//  1. Hard opt-out (disable_model, explicit use_model=false, or adaptive_reasoning=false) -> $0 static_only.
+//  2. Explicit use_model=true -> explicit_model (fail-closed on policy/egress/budget).
+//  3. Explicit adaptive_reasoning=true (or operator config defaults.adaptive_project_reasoning=true when unset)
+//     -> task-adaptive escalation with graceful degradation to static_only_degraded when providers are unavailable.
+//  4. Legacy default -> $0 static_only (preserves backward compatibility for legacy callers).
+func ResolveProjectReasoningPolicy(in ProjectReasoningPolicyInput) ProjectReasoningPolicy {
+	out := ProjectReasoningPolicy{
+		TriggerMode:   "static_only",
+		MaxModelCalls: in.MaxModelCalls,
+	}
+
+	// 1. Hard opt-out unconditionally wins (unless caller violated validation earlier).
+	if in.DisableModel || in.UseModelExplicitFalse || (in.AdaptiveReasoning != nil && !*in.AdaptiveReasoning && !in.UseModel) {
+		out.SkipReason = "disabled_by_caller"
+		return out
+	}
+
+	// Determine effective reasoning depth.
+	depth := in.ExplicitDepth
+	if depth == "" && in.Plan != nil {
+		depth = AdaptiveProjectReasoningDepth(*in.Plan, "")
+	}
+	if depth == "" {
+		depth = types.WorkflowDepthStandard
+	}
+	out.EffectiveDepth = depth
+
+	applyModelPlan := func(triggerMode string, allowDegrade bool) ProjectReasoningPolicy {
+		out.ShouldUseModel = true
+		out.TriggerMode = triggerMode
+		out.AllowDegrade = allowDegrade
+
+		wantMulti := depth == types.WorkflowDepthDeep || in.ExplicitModelsCount >= 2
+		if in.Plan != nil {
+			if in.Plan.RecommendMultiModelDiscussion {
+				wantMulti = true
+			}
+			// Feature extension / refactoring escalates to multi-model when blast radius is high.
+			if in.HighBlastRadius && (in.Plan.TaskType == types.TaskFeatureExtension || in.Plan.TaskType == types.TaskRefactoring) {
+				wantMulti = true
+			}
+		}
+
+		targetCount := 1
+		if wantMulti {
+			targetCount = 2
+		}
+		allowRebuttal := targetCount >= 2
+		maxTurns := 2
+		if depth == types.WorkflowDepthFast || (in.Plan != nil && in.Plan.TaskType == types.TaskFeatureImplementation && !wantMulti) {
+			maxTurns = 1
+		}
+
+		// Apply explicit MaxModelCalls budget cleanly to scheduled layers.
+		if in.MaxModelCalls > 0 {
+			if in.MaxModelCalls == 1 {
+				targetCount = 1
+				allowRebuttal = false
+				maxTurns = 1
+			} else if in.MaxModelCalls == 2 {
+				allowRebuttal = false
+				maxTurns = 1
+			}
+		}
+
+		out.TargetCount = targetCount
+		out.AllowRebuttal = allowRebuttal
+		out.MaxTurnsPerCall = maxTurns
+		return out
+	}
+
+	// 2. Explicit use_model=true preserves existing fail-closed behavior.
+	if in.UseModel {
+		return applyModelPlan("explicit_model", false)
+	}
+
+	// 3. Adaptive reasoning enabled via explicit request flag or operator config default.
+	adaptiveEnabled := (in.AdaptiveReasoning != nil && *in.AdaptiveReasoning) ||
+		(in.AdaptiveReasoning == nil && in.ConfigAdaptiveDefault)
+	if !adaptiveEnabled {
+		out.SkipReason = "legacy_static_default"
+		return out
+	}
+
+	if !in.HasTaskContext || in.Plan == nil {
+		out.SkipReason = "no_task_context"
+		return out
+	}
+	if !in.Plan.RecommendModelReasoning && in.ExplicitDepth != types.WorkflowDepthDeep {
+		out.SkipReason = "task_type_static_sufficient"
+		return out
+	}
+	return applyModelPlan("adaptive", true)
+}
+
 // TaskReasoningFocusGuidance returns task-tailored prompt instructions for tool-free
 // engineering reasoning so model analysis adapts cleanly to task complexity.
 func TaskReasoningFocusGuidance(taskType types.TaskType, depth types.WorkflowDepth) string {

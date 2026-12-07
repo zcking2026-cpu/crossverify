@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -27,6 +28,7 @@ const (
 	MaxProjectMaxOpportunities     = 100
 	DefaultProjectMaxDepth         = 3
 	MaxProjectMaxDepth             = 10
+	MaxProjectModelCalls           = 16
 )
 
 // ProjectRequest is the unified wire DTO shared by MCP `verify_project` and CLI `crossverify project`.
@@ -50,11 +52,54 @@ type ProjectRequest struct {
 	TaskType              types.TaskType       `json:"task_type,omitempty"`
 	Objective             string               `json:"objective,omitempty"`
 	UseModel              bool                 `json:"use_model,omitempty"`
+	DisableModel          bool                 `json:"disable_model,omitempty"`
+	AdaptiveReasoning     *bool                `json:"adaptive_reasoning,omitempty"`
+	MaxModelCalls         int                  `json:"max_model_calls,omitempty"`
 	Models                []string             `json:"models,omitempty"`
 	CallerFamily          string               `json:"caller_family,omitempty"`
 	ReasoningDepth        types.WorkflowDepth  `json:"reasoning_depth,omitempty"`
 	CostBudgetUSD         float64              `json:"cost_budget_usd,omitempty"`
 	Detail                string               `json:"detail,omitempty"`
+
+	// useModelExplicitFalse tracks whether JSON decoding or CLI parsing explicitly
+	// supplied `use_model: false` (distinguished from omitted while keeping Go
+	// struct JSON round-trips reflect.DeepEqual-compatible).
+	useModelExplicitFalse bool
+}
+
+// UnmarshalJSON preserves exact compatibility with ProjectRequest JSON fields while
+// recording whether `use_model: false` was explicitly present in the payload.
+func (r *ProjectRequest) UnmarshalJSON(data []byte) error {
+	type projectRequestAlias ProjectRequest
+	var alias projectRequestAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	if !alias.UseModel {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(data, &raw); err == nil {
+			if _, ok := raw["use_model"]; ok {
+				alias.useModelExplicitFalse = true
+			}
+		}
+	}
+	*r = ProjectRequest(alias)
+	return nil
+}
+
+// SetUseModelExplicitFalse records that the caller explicitly passed use_model=false
+// (for example via CLI `--use-model=false`), overriding adaptive escalation.
+func (r *ProjectRequest) SetUseModelExplicitFalse() {
+	if r == nil {
+		return
+	}
+	r.UseModel = false
+	r.useModelExplicitFalse = true
+}
+
+// IsUseModelExplicitFalse reports whether the caller explicitly specified use_model=false.
+func (r ProjectRequest) IsUseModelExplicitFalse() bool {
+	return r.useModelExplicitFalse && !r.UseModel
 }
 
 // ProjectResponse is returned by both MCP `verify_project` and CLI `crossverify project`.
@@ -70,6 +115,8 @@ type ProjectResponse struct {
 	DiscoverySummary    *types.DiscoveryRankingSummary `json:"discovery_summary,omitempty"`
 	Impact              *types.SystemImpactReport      `json:"impact,omitempty"`
 	ModelReasoning      *types.ModelReasoningSummary   `json:"model_reasoning,omitempty"`
+	ReasoningTrace      []types.ReasoningLayerRecord   `json:"reasoning_trace,omitempty"`
+	DeveloperSummary    *types.EngineeringSummary      `json:"developer_summary,omitempty"`
 	InvalidatedScope    string                         `json:"invalidated_scope,omitempty"`
 	CostLedgerPreserved bool                           `json:"cost_ledger_preserved,omitempty"`
 	CostLedger          *types.CostLedgerSnapshot      `json:"cost_ledger,omitempty"`
@@ -110,6 +157,16 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 
 	if req.CostBudgetUSD < 0 || math.IsNaN(req.CostBudgetUSD) || math.IsInf(req.CostBudgetUSD, 0) {
 		return ProjectRequest{}, errors.New("cost_budget_usd must be a non-negative finite number")
+	}
+
+	if req.UseModel && req.DisableModel {
+		return ProjectRequest{}, errors.New("use_model=true and disable_model=true cannot both be set")
+	}
+	if req.MaxModelCalls < 0 {
+		return ProjectRequest{}, fmt.Errorf("max_model_calls must be >= 0 (got %d)", req.MaxModelCalls)
+	}
+	if req.MaxModelCalls > MaxProjectModelCalls {
+		return ProjectRequest{}, fmt.Errorf("max_model_calls %d exceeds maximum %d", req.MaxModelCalls, MaxProjectModelCalls)
 	}
 
 	if req.MaxFiles < 0 {
@@ -172,6 +229,7 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 	out.VerifyContent = cloneBoolPtr(req.VerifyContent)
 	out.IncludeEvolutionRisks = cloneBoolPtr(req.IncludeEvolutionRisks)
 	out.AutoSync = cloneBoolPtr(req.AutoSync)
+	out.AdaptiveReasoning = cloneBoolPtr(req.AdaptiveReasoning)
 	if len(req.Perspectives) > 0 {
 		out.Perspectives = append([]string(nil), req.Perspectives...)
 	} else {
@@ -182,6 +240,12 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 	case ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery:
 		if out.UseModel {
 			return ProjectRequest{}, fmt.Errorf("action %q is strictly static and does not support use_model=true", action)
+		}
+		if out.AdaptiveReasoning != nil && *out.AdaptiveReasoning {
+			return ProjectRequest{}, fmt.Errorf("action %q is strictly static and does not support adaptive_reasoning=true", action)
+		}
+		if out.MaxModelCalls > 0 {
+			return ProjectRequest{}, fmt.Errorf("action %q is strictly static and does not support max_model_calls", action)
 		}
 	}
 

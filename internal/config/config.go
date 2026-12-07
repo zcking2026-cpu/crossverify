@@ -46,6 +46,7 @@ type DefaultsConfig struct {
 	ReviewerCount                  int                 `yaml:"reviewer_count"`
 	ReverifyScope                  types.ReverifyScope `yaml:"reverify_scope"`
 	AllowSameFamily                bool                `yaml:"allow_same_family"`
+	AdaptiveProjectReasoning       bool                `yaml:"adaptive_project_reasoning,omitempty"`
 }
 
 // ValidateReasoningEffort validates an optional reasoning_effort string ("" = inherit).

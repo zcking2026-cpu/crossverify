@@ -106,7 +106,10 @@ Flags:
       --task-type <type>                  Engineering task type adapting discovery/impact/reasoning depth (BUG_FIX|FEATURE_IMPLEMENTATION|FEATURE_EXTENSION|ARCHITECTURE_REVIEW|PRODUCT_IMPROVEMENT|...)
       --objective <text>                  Short engineering objective used to classify task complexity and focus reasoning
       --reasoning-depth <fast|standard|deep>  Reasoning depth override (when unset, adapts from --task-type/--objective)
-      --use-model                         Enable optional tool-free model enrichment (understand/discover/impact only)
+      --use-model[=true|false]            Enable or explicitly disable optional tool-free model enrichment (understand/discover/impact only)
+      --disable-model                     Hard opt-out forcing deterministic $0 static-only execution
+      --adaptive[=true|false]             Enable or disable task-aware adaptive model reasoning with graceful static degradation
+      --max-model-calls <int>             Optional request-wide ceiling on outbound provider send attempts (0 uses depth default, max 16)
       --models <alias>                    Explicit reviewer model alias/ID for --use-model (repeatable or comma-separated)
       --budget <usd>                      Optional non-negative USD cost budget cap for --use-model
       --detail <full|compact>             Response detail level (default full)
@@ -181,7 +184,12 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	taskTypeFlag := fs.String("task-type", "", "Engineering task type adapting discovery/impact/reasoning depth")
 	objectiveFlag := fs.String("objective", "", "Short engineering objective for adaptive workflow classification")
 	reasoningDepthFlag := fs.String("reasoning-depth", "", "Reasoning depth override (fast|standard|deep)")
-	useModel := fs.Bool("use-model", false, "Enable tool-free model enrichment")
+	var useModelFlag optionalBoolFlag
+	fs.Var(&useModelFlag, "use-model", "Enable or explicitly disable tool-free model enrichment (true|false)")
+	disableModel := fs.Bool("disable-model", false, "Hard opt-out forcing deterministic $0 static-only execution")
+	var adaptiveFlag optionalBoolFlag
+	fs.Var(&adaptiveFlag, "adaptive", "Enable or disable task-aware adaptive model reasoning (true|false)")
+	maxModelCalls := fs.Int("max-model-calls", 0, "Optional request-wide cap on outbound provider send attempts")
 	var modelsFlag multiStringFlag
 	fs.Var(&modelsFlag, "models", "Explicit model aliases/IDs for --use-model (repeatable or comma-separated)")
 	budget := fs.Float64("budget", 0, "Optional USD cost budget cap")
@@ -255,10 +263,16 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		TaskType:              types.TaskType(*taskTypeFlag),
 		Objective:             *objectiveFlag,
 		ReasoningDepth:        types.WorkflowDepth(*reasoningDepthFlag),
-		UseModel:              *useModel,
+		UseModel:              useModelFlag.val != nil && *useModelFlag.val,
+		DisableModel:          *disableModel,
+		AdaptiveReasoning:     adaptiveFlag.val,
+		MaxModelCalls:         *maxModelCalls,
 		Models:                expandMultiCSV(modelsFlag),
 		CostBudgetUSD:         *budget,
 		Detail:                *detail,
+	}
+	if useModelFlag.val != nil && !*useModelFlag.val {
+		rawReq.SetUseModelExplicitFalse()
 	}
 
 	// Step 2: Shared validation BEFORE touching config, store, or network (F-011).
@@ -297,13 +311,14 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	svc := buildServiceWithStore(cfg, store)
 
 	var onProgress engine.ProgressCallback
-	if !*asJSON && req.UseModel {
+	wantProgress := !*asJSON && (req.UseModel || (req.AdaptiveReasoning != nil && *req.AdaptiveReasoning))
+	if wantProgress {
 		var stopProgress func()
 		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)
 		defer stopProgress()
 	}
 
-	resp, err := svc.Project(ctx, rawReq, onProgress)
+	resp, err := svc.ProjectWithHost(ctx, rawReq, "crossverify-cli", onProgress)
 	if err != nil {
 		writeRedactedErrf(stderr, "project %s error: %v\n", req.Action, err)
 		return 1
@@ -553,6 +568,62 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 		imp.StalePaths = redactStringSlice(imp.StalePaths)
 		imp.Warnings = redactStringSlice(imp.Warnings)
 		cp.Impact = &imp
+	}
+	if resp.ModelReasoning != nil {
+		mr := types.CloneModelReasoningSummary(resp.ModelReasoning)
+		mr.Mode = redactCLIString(mr.Mode)
+		mr.TriggerMode = redactCLIString(mr.TriggerMode)
+		mr.HostFamily = redactCLIString(mr.HostFamily)
+		mr.ReasoningDepth = redactCLIString(mr.ReasoningDepth)
+		mr.NoveltyKey = redactCLIString(mr.NoveltyKey)
+		mr.DegradedReason = redactCLIString(mr.DegradedReason)
+		mr.SynthesisGuidance = redactCLIString(mr.SynthesisGuidance)
+		for i := range mr.IndependentAnalyses {
+			mr.IndependentAnalyses[i].ModelAlias = redactCLIString(mr.IndependentAnalyses[i].ModelAlias)
+			mr.IndependentAnalyses[i].ModelFamily = redactCLIString(mr.IndependentAnalyses[i].ModelFamily)
+			mr.IndependentAnalyses[i].AddedItemIDs = redactStringSlice(mr.IndependentAnalyses[i].AddedItemIDs)
+			mr.IndependentAnalyses[i].EvidenceRefsUsed = redactStringSlice(mr.IndependentAnalyses[i].EvidenceRefsUsed)
+		}
+		for i := range mr.Rebuttals {
+			mr.Rebuttals[i].ReviewerAlias = redactCLIString(mr.Rebuttals[i].ReviewerAlias)
+			mr.Rebuttals[i].TargetID = redactCLIString(mr.Rebuttals[i].TargetID)
+			mr.Rebuttals[i].Stance = redactCLIString(mr.Rebuttals[i].Stance)
+			mr.Rebuttals[i].Rationale = redactCLIString(mr.Rebuttals[i].Rationale)
+			mr.Rebuttals[i].EvidenceRefs = redactStringSlice(mr.Rebuttals[i].EvidenceRefs)
+		}
+		for i := range mr.ExecutedLayers {
+			mr.ExecutedLayers[i].Layer = redactCLIString(mr.ExecutedLayers[i].Layer)
+			mr.ExecutedLayers[i].Status = redactCLIString(mr.ExecutedLayers[i].Status)
+			mr.ExecutedLayers[i].Reason = redactCLIString(mr.ExecutedLayers[i].Reason)
+			mr.ExecutedLayers[i].ModelsUsed = redactStringSlice(mr.ExecutedLayers[i].ModelsUsed)
+		}
+		cp.ModelReasoning = mr
+	}
+	if resp.ReasoningTrace != nil {
+		tr := types.CloneReasoningLayerRecords(resp.ReasoningTrace)
+		for i := range tr {
+			tr[i].Layer = redactCLIString(tr[i].Layer)
+			tr[i].Status = redactCLIString(tr[i].Status)
+			tr[i].Reason = redactCLIString(tr[i].Reason)
+			tr[i].ModelsUsed = redactStringSlice(tr[i].ModelsUsed)
+		}
+		cp.ReasoningTrace = tr
+	}
+	if resp.DeveloperSummary != nil {
+		ds := types.CloneEngineeringSummary(resp.DeveloperSummary)
+		ds.Understood = redactCLIString(ds.Understood)
+		ds.Discovered = redactStringSlice(ds.Discovered)
+		ds.ContributingModels = redactStringSlice(ds.ContributingModels)
+		ds.Uncertainties = redactStringSlice(ds.Uncertainties)
+		ds.NextExecutableTasks = redactStringSlice(ds.NextExecutableTasks)
+		for i := range ds.Recommendations {
+			ds.Recommendations[i].ID = redactCLIString(ds.Recommendations[i].ID)
+			ds.Recommendations[i].Title = redactCLIString(ds.Recommendations[i].Title)
+			ds.Recommendations[i].Why = redactCLIString(ds.Recommendations[i].Why)
+			ds.Recommendations[i].EvidenceRefs = redactStringSlice(ds.Recommendations[i].EvidenceRefs)
+			ds.Recommendations[i].SourceKind = redactCLIString(ds.Recommendations[i].SourceKind)
+		}
+		cp.DeveloperSummary = ds
 	}
 	cp.CostLedger = redactCostLedgerForCLI(resp.CostLedger)
 	if resp.EstimatedCostUSD != nil {
@@ -863,6 +934,58 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 			if len(imp.StalePaths) > 0 {
 				writeRedactedf(w, "\nStale Paths: %s\n", singleLineRedacted(strings.Join(imp.StalePaths, ", ")))
 			}
+		}
+	}
+
+	if mr := resp.ModelReasoning; mr != nil {
+		writeRedactedf(w, "\nModel Reasoning: mode=%s | trigger=%s | depth=%s | static=%d | model_inferred=%d | calls=%d\n",
+			fallbackDash(singleLineRedacted(mr.Mode)),
+			fallbackDash(singleLineRedacted(mr.TriggerMode)),
+			fallbackDash(singleLineRedacted(mr.ReasoningDepth)),
+			mr.StaticConfirmedCount,
+			mr.ModelInferredCount,
+			mr.CallsUsed)
+		if mr.Degraded {
+			writeRedactedf(w, "  Degraded: %s\n", singleLineRedacted(mr.DegradedReason))
+		}
+		if len(mr.IndependentAnalyses) > 0 {
+			models := make([]string, 0, len(mr.IndependentAnalyses))
+			for _, a := range mr.IndependentAnalyses {
+				models = append(models, fmt.Sprintf("%s(%s:+%d)", singleLineRedacted(a.ModelAlias), singleLineRedacted(a.ModelFamily), a.AddedItemCount))
+			}
+			writeRedactedf(w, "  Models: %s\n", strings.Join(models, ", "))
+		}
+		if len(mr.Rebuttals) > 0 {
+			writeRedactedf(w, "  Evidence Rebuttals (%d):\n", len(mr.Rebuttals))
+			for _, r := range mr.Rebuttals {
+				writeRedactedf(w, "    - [%s] %s on %s: %s\n",
+					singleLineRedacted(r.Stance),
+					singleLineRedacted(r.ReviewerAlias),
+					singleLineRedacted(r.TargetID),
+					singleLineRedacted(r.Rationale))
+			}
+		}
+	}
+	if ds := resp.DeveloperSummary; ds != nil {
+		writeRedactedf(w, "\nDeveloper Summary:\n")
+		writeRedactedf(w, "  Understood: %s\n", fallbackDash(singleLineRedacted(ds.Understood)))
+		writeRedactedf(w, "  Models: %s | Verified: %d | Inferred: %d\n",
+			fallbackDash(singleLineRedacted(strings.Join(ds.ContributingModels, ", "))),
+			ds.VerifiedCount, ds.InferredCount)
+		if len(ds.Recommendations) > 0 {
+			writeRedactedf(w, "  Top Recommendations (%d):\n", len(ds.Recommendations))
+			for _, rec := range ds.Recommendations {
+				writeRedactedf(w, "    - [%s] %s — %s\n",
+					fallbackDash(singleLineRedacted(string(rec.ActionTier))),
+					singleLineRedacted(rec.Title),
+					singleLineRedacted(rec.Why))
+			}
+		}
+		if len(ds.Uncertainties) > 0 {
+			writeRedactedf(w, "  Uncertainties: %s\n", singleLineRedacted(strings.Join(ds.Uncertainties, "; ")))
+		}
+		if len(ds.NextExecutableTasks) > 0 {
+			writeRedactedf(w, "  Next Tasks: %s\n", singleLineRedacted(strings.Join(ds.NextExecutableTasks, " | ")))
 		}
 	}
 

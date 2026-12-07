@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"crossverify/internal/config"
@@ -32,6 +34,61 @@ const (
 	maxIndependentModels     = 2
 	maxRebuttalNotes         = 8
 )
+
+// requestCallLimiter enforces a request-wide atomic cap on outbound adapter.Chat
+// send attempts across concurrent primary workers, retries, failover, validator
+// repair turns, and bounded rebuttals (enforced inside BeforeSend).
+type requestCallLimiter struct {
+	limit int64 // 0 = unlimited
+	used  atomic.Int64
+}
+
+func newRequestCallLimiter(limit int) *requestCallLimiter {
+	if limit < 0 {
+		limit = 0
+	}
+	return &requestCallLimiter{limit: int64(limit)}
+}
+
+func (l *requestCallLimiter) TryAcquire() error {
+	if l == nil {
+		return nil
+	}
+	for {
+		cur := l.used.Load()
+		if l.limit > 0 && cur >= l.limit {
+			return fmt.Errorf("%w: used %d/%d provider calls", engine.ErrModelCallCapReached, cur, l.limit)
+		}
+		if l.used.CompareAndSwap(cur, cur+1) {
+			return nil
+		}
+	}
+}
+
+func (l *requestCallLimiter) Used() int {
+	if l == nil {
+		return 0
+	}
+	return int(l.used.Load())
+}
+
+func (l *requestCallLimiter) Remaining() int {
+	if l == nil || l.limit <= 0 {
+		return math.MaxInt32
+	}
+	rem := int(l.limit - l.used.Load())
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (l *requestCallLimiter) Limit() int {
+	if l == nil {
+		return 0
+	}
+	return int(l.limit)
+}
 
 type cachedModelOutput struct {
 	target   types.ModelConfig
@@ -210,7 +267,7 @@ func computeReasoningNoveltyKey(
 		egressKey = fmt.Sprintf("local=%t;prov=%s;host=%s", pol.EgressPolicy.LocalOnly, strings.Join(ap, ","), strings.Join(ah, ","))
 	}
 	payload := fmt.Sprintf(
-		"v4|act=%s|ws=%s|gen=%d|snap=%s|files=%s|static=%s|deny=%s|egress=%s|host=%s|task=%s|obj=%s|depth=%s|models=%s|focus=%s|targets=%s|change=%s|persps=%s|evo=%t|maxOpp=%d|maxDepth=%d",
+		"v5|act=%s|ws=%s|gen=%d|snap=%s|files=%s|static=%s|deny=%s|egress=%s|host=%s|task=%s|obj=%s|depth=%s|models=%s|focus=%s|targets=%s|change=%s|persps=%s|evo=%t|maxOpp=%d|maxDepth=%d|maxCalls=%d",
 		req.Action,
 		wsHash,
 		gen,
@@ -231,6 +288,7 @@ func computeReasoningNoveltyKey(
 		includeEvo,
 		req.MaxOpportunities,
 		req.MaxDepth,
+		req.MaxModelCalls,
 	)
 	return types.SHA256Hex([]byte(payload))[:24]
 }
@@ -323,11 +381,25 @@ func (ic *intelCoordinator) resolveReasoningModels(
 	req transport.ProjectRequest,
 	hostClientName string,
 ) (targets []types.ModelConfig, fallbacks []types.ModelConfig, hostFamily string, err error) {
+	return ic.resolveReasoningModelsWithPolicy(req, hostClientName, intel.ProjectReasoningPolicy{})
+}
+
+func (ic *intelCoordinator) resolveReasoningModelsWithPolicy(
+	req transport.ProjectRequest,
+	hostClientName string,
+	policy intel.ProjectReasoningPolicy,
+) (targets []types.ModelConfig, fallbacks []types.ModelConfig, hostFamily string, err error) {
 	if ic.cfg == nil || len(ic.cfg.Models) == 0 {
-		return nil, nil, "", errors.New("no models configured in config.yaml for use_model=true")
+		return nil, nil, "", errors.New("no models configured in config.yaml for model reasoning")
 	}
 	hostFamily = config.DetectHostFamily(req.CallerFamily, os.Getenv("CROSSVERIFY_HOST_FAMILY"), hostClientName)
-	wantMulti := req.ReasoningDepth == types.WorkflowDepthDeep || len(req.Models) >= 2
+	wantMulti := policy.TargetCount >= 2
+	if policy.TargetCount <= 0 {
+		wantMulti = req.ReasoningDepth == types.WorkflowDepthDeep || len(req.Models) >= 2
+	}
+	if policy.MaxModelCalls == 1 {
+		wantMulti = false
+	}
 
 	if len(req.Models) > 0 {
 		selected, serr := config.SelectReviewers(ic.cfg, config.SelectionRequest{
@@ -470,6 +542,8 @@ func (ic *intelCoordinator) runSingleToolFreeTarget(
 	sysPrompt string,
 	userPrompt string,
 	costLedger *engine.CostLedger,
+	limiter *requestCallLimiter,
+	maxTurns int,
 	onProgress engine.ProgressCallback,
 	validate func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult,
 ) (engine.RoundOutcome, error) {
@@ -483,6 +557,9 @@ func (ic *intelCoordinator) runSingleToolFreeTarget(
 	attemptID, err := session.NewAttemptID()
 	if err != nil {
 		attemptID = fmt.Sprintf("prj_att_%d", time.Now().UTC().UnixNano())
+	}
+	if maxTurns <= 0 {
+		maxTurns = 2
 	}
 	egressCopy := livePol.EgressPolicy
 	auditLabel := "project:" + livePol.WorkspaceHash
@@ -503,9 +580,15 @@ func (ic *intelCoordinator) runSingleToolFreeTarget(
 		ColdStart:       true,
 		DisableTools:    true,
 		BeforeSend: func(_ context.Context) error {
-			return verifyLiveWorkspacePolicyBeforeSend(ic.cfg, livePol.CanonicalWorkspace, liveDigest, &egressCopy, "")
+			if err := verifyLiveWorkspacePolicyBeforeSend(ic.cfg, livePol.CanonicalWorkspace, liveDigest, &egressCopy, ""); err != nil {
+				return err
+			}
+			if err := limiter.TryAcquire(); err != nil {
+				return err
+			}
+			return nil
 		},
-		MaxTurns:         2,
+		MaxTurns:         maxTurns,
 		SoftContextBytes: ic.cfg.Defaults.SoftContextBytes,
 		HardContextBytes: ic.cfg.Defaults.HardContextBytes,
 		EgressPolicy:     &egressCopy,
@@ -1115,6 +1198,220 @@ func replayCachedDiscovery(
 	return finalRes, summary, allWarnings, true
 }
 
+func buildUnderstandingPeerClaimRecords(u types.ProjectUnderstanding, baseIDs map[string]bool) ([]peerClaimRecord, map[string]peerClaimRecord, []string, []string) {
+	var (
+		addedIDs []string
+		refs     []string
+		records  []peerClaimRecord
+	)
+	claimMap := make(map[string]peerClaimRecord)
+	refSet := make(map[string]bool)
+	addClaims := func(kind string, claims []types.UnderstandingClaim) {
+		for _, c := range claims {
+			id := strings.TrimSpace(c.ID)
+			if id == "" || baseIDs[id] {
+				continue
+			}
+			addedIDs = append(addedIDs, id)
+			normRefs := make([]string, 0, len(c.EvidenceRefs))
+			modSet := make(map[string]bool)
+			var mods []string
+			for _, rf := range c.EvidenceRefs {
+				if !refSet[rf] {
+					refSet[rf] = true
+					refs = append(refs, rf)
+				}
+				norm := reasoningNormalizeRelPath(rf)
+				if norm == "" {
+					continue
+				}
+				normRefs = append(normRefs, norm)
+				mod := reasoningModuleDir(norm)
+				if !modSet[mod] {
+					modSet[mod] = true
+					mods = append(mods, mod)
+				}
+			}
+			sort.Strings(normRefs)
+			sort.Strings(mods)
+			rec := peerClaimRecord{
+				ID:           id,
+				Perspective:  kind,
+				Title:        c.Statement,
+				DisplayRefs:  types.CloneStringSlice(c.EvidenceRefs),
+				EvidenceRefs: normRefs,
+				Modules:      mods,
+			}
+			if _, exists := claimMap[id]; !exists {
+				claimMap[id] = rec
+				records = append(records, rec)
+			}
+		}
+	}
+	addClaims("inferred_requirement", u.InferredRequirements)
+	addClaims("known_gap", u.KnownGaps)
+	addClaims("unverified_assumption", u.UnverifiedAssumptions)
+	sort.Strings(addedIDs)
+	sort.Strings(refs)
+	return records, claimMap, addedIDs, refs
+}
+
+func buildImpactPeerClaimRecords(imp types.SystemImpactReport, baseIDs map[string]bool) ([]peerClaimRecord, map[string]peerClaimRecord, []string, []string) {
+	var (
+		addedIDs []string
+		refs     []string
+		records  []peerClaimRecord
+	)
+	claimMap := make(map[string]peerClaimRecord)
+	refSet := make(map[string]bool)
+	addRec := func(id, kind, title string, rawRefs []string) {
+		id = strings.TrimSpace(id)
+		if id == "" || baseIDs[id] {
+			return
+		}
+		addedIDs = append(addedIDs, id)
+		normRefs := make([]string, 0, len(rawRefs))
+		modSet := make(map[string]bool)
+		var mods []string
+		for _, rf := range rawRefs {
+			if !refSet[rf] {
+				refSet[rf] = true
+				refs = append(refs, rf)
+			}
+			norm := reasoningNormalizeRelPath(rf)
+			if norm == "" {
+				continue
+			}
+			normRefs = append(normRefs, norm)
+			mod := reasoningModuleDir(norm)
+			if !modSet[mod] {
+				modSet[mod] = true
+				mods = append(mods, mod)
+			}
+		}
+		sort.Strings(normRefs)
+		sort.Strings(mods)
+		rec := peerClaimRecord{
+			ID:           id,
+			Perspective:  kind,
+			Title:        title,
+			DisplayRefs:  types.CloneStringSlice(rawRefs),
+			EvidenceRefs: normRefs,
+			Modules:      mods,
+		}
+		if _, exists := claimMap[id]; !exists {
+			claimMap[id] = rec
+			records = append(records, rec)
+		}
+	}
+	for _, c := range imp.RequirementConflicts {
+		addRec(c.ID, "requirement_conflict", c.Summary, c.EvidenceRefs)
+	}
+	for _, s := range imp.SimplificationOpportunities {
+		addRec(s.ID, "simplification_opportunity", s.Summary, s.AffectedPaths)
+	}
+	sort.Strings(addedIDs)
+	sort.Strings(refs)
+	return records, claimMap, addedIDs, refs
+}
+
+func collectUnderstandingBaseIDs(u types.ProjectUnderstanding) map[string]bool {
+	ids := make(map[string]bool)
+	for _, c := range u.ConfirmedFacts {
+		ids[c.ID] = true
+	}
+	for _, c := range u.DocumentedRequirements {
+		ids[c.ID] = true
+	}
+	for _, c := range u.InferredRequirements {
+		ids[c.ID] = true
+	}
+	for _, c := range u.UnverifiedAssumptions {
+		ids[c.ID] = true
+	}
+	for _, c := range u.KnownGaps {
+		ids[c.ID] = true
+	}
+	return ids
+}
+
+func collectImpactBaseIDs(imp types.SystemImpactReport) map[string]bool {
+	ids := make(map[string]bool)
+	for _, c := range imp.RequirementConflicts {
+		ids[c.ID] = true
+	}
+	for _, s := range imp.SimplificationOpportunities {
+		ids[s.ID] = true
+	}
+	return ids
+}
+
+func distinctReasoningFamilies(a, b types.ModelConfig) bool {
+	fa := normalizeReasoningFamily(a.Family)
+	fb := normalizeReasoningFamily(b.Family)
+	return fa != "" && fb != "" && fa != fb
+}
+
+func buildExecutedModelLayers(
+	policy intel.ProjectReasoningPolicy,
+	targets []types.ModelConfig,
+	succeededAliases []string,
+	failedReasons []string,
+	primaryDurMs int64,
+	rebuttalStatus string,
+	rebuttalReason string,
+	rebuttalAlias string,
+	rebuttalDurMs int64,
+	cached bool,
+) []types.ReasoningLayerRecord {
+	var layers []types.ReasoningLayerRecord
+	status := "executed"
+	if cached {
+		status = "cached"
+	}
+	if len(succeededAliases) > 0 {
+		layers = append(layers, types.ReasoningLayerRecord{
+			Layer:      "primary_model",
+			Status:     status,
+			ModelsUsed: []string{succeededAliases[0]},
+			DurationMs: primaryDurMs,
+		})
+	}
+	if len(succeededAliases) >= 2 {
+		layers = append(layers, types.ReasoningLayerRecord{
+			Layer:      "secondary_model",
+			Status:     status,
+			ModelsUsed: []string{succeededAliases[1]},
+			DurationMs: primaryDurMs,
+		})
+	} else if policy.MaxModelCalls == 1 && (policy.EffectiveDepth == types.WorkflowDepthDeep || len(targets) < 2) {
+		layers = append(layers, types.ReasoningLayerRecord{
+			Layer:  "secondary_model",
+			Status: "skipped",
+			Reason: "max_model_calls_cap",
+		})
+	} else if len(targets) >= 2 && len(failedReasons) > 0 {
+		layers = append(layers, types.ReasoningLayerRecord{
+			Layer:  "secondary_model",
+			Status: "degraded",
+			Reason: failedReasons[0],
+		})
+	}
+	if rebuttalStatus != "" {
+		rec := types.ReasoningLayerRecord{
+			Layer:      "evidence_rebuttal",
+			Status:     rebuttalStatus,
+			Reason:     rebuttalReason,
+			DurationMs: rebuttalDurMs,
+		}
+		if rebuttalAlias != "" {
+			rec.ModelsUsed = []string{rebuttalAlias}
+		}
+		layers = append(layers, rec)
+	}
+	return layers
+}
+
 func (ic *intelCoordinator) runDiscoveryModelReasoning(
 	ctx context.Context,
 	pol *config.ResolvedWorkspacePolicy,
@@ -1122,6 +1419,8 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 	graph *types.ProjectKnowledgeGraph,
 	req transport.ProjectRequest,
 	hostClientName string,
+	policy intel.ProjectReasoningPolicy,
+	limiter *requestCallLimiter,
 	dRes intel.DiscoverResult,
 	dOpts intel.DiscoverOptions,
 	onProgress engine.ProgressCallback,
@@ -1130,7 +1429,7 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 	if err != nil {
 		return dRes, nil, types.CostLedgerSnapshot{}, nil, err
 	}
-	targets, fallbacks, hostFamily, err := ic.resolveReasoningModels(req, hostClientName)
+	targets, fallbacks, hostFamily, err := ic.resolveReasoningModelsWithPolicy(req, hostClientName, policy)
 	if err != nil {
 		return dRes, nil, types.CostLedgerSnapshot{}, nil, err
 	}
@@ -1164,6 +1463,19 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 	if cacheEligible && !workspaceDrifted {
 		if cached, ok := ic.getCachedReasoning(noveltyKey); ok {
 			if replayedRes, replayedSummary, replayedWarns, applied := replayCachedDiscovery(liveSB, graph, req, hostFamily, noveltyKey, dRes, dOpts, staticIDs, cached); applied {
+				replayedSummary.TriggerMode = policy.TriggerMode
+				replayedSummary.MaxModelCalls = policy.MaxModelCalls
+				aliases := make([]string, len(replayedSummary.IndependentAnalyses))
+				for i, a := range replayedSummary.IndependentAnalyses {
+					aliases[i] = a.ModelAlias
+				}
+				rebStatus := ""
+				if cached.rebuttalRaw != "" {
+					rebStatus = "cached"
+				} else if !policy.AllowRebuttal && policy.MaxModelCalls > 0 && policy.MaxModelCalls <= 2 {
+					rebStatus = "skipped"
+				}
+				replayedSummary.ExecutedLayers = buildExecutedModelLayers(policy, targets, aliases, nil, 0, rebStatus, "max_model_calls_cap", cached.rebuttalAlias, 0, true)
 				return replayedRes, replayedSummary, preflightSnap, replayedWarns, nil
 			}
 		}
@@ -1173,6 +1485,7 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 	sysPrompt, userPrompt := intel.BuildDiscoveryModelPrompt(graph, dRes, dOpts)
 	userPrompt = appendTaskReasoningContext(userPrompt, req)
 
+	primaryStart := time.Now()
 	outcomes := make([]modelDiscOutcome, len(targets))
 	var wg sync.WaitGroup
 	for i, tgt := range targets {
@@ -1185,7 +1498,7 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 			}
 			var valMu sync.Mutex
 			accepted := map[modelTurnKey]intel.DiscoverResult{}
-			out, rerr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, target, fbs, "project-discover-"+target.Alias, sysPrompt, userPrompt, costLedger, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+			out, rerr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, target, fbs, "project-discover-"+target.Alias, sysPrompt, userPrompt, costLedger, limiter, policy.MaxTurnsPerCall, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
 				m, perr := intel.MergeModelDiscovery(dRes, in.RawAssistantText, sendSB, graph, dOpts)
 				if perr != nil {
 					if in.Turn < in.MaxTurns {
@@ -1232,11 +1545,20 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 		}(i, tgt)
 	}
 	wg.Wait()
+	primaryDurMs := time.Since(primaryStart).Milliseconds()
 
 	var firstErr error
+	var failedReasons []string
 	for _, oc := range outcomes {
-		if oc.err != nil && firstErr == nil {
-			firstErr = oc.err
+		if oc.err != nil {
+			if firstErr == nil {
+				firstErr = oc.err
+			}
+			if errors.Is(oc.err, engine.ErrModelCallCapReached) {
+				failedReasons = append(failedReasons, "max_model_calls_reached")
+			} else {
+				failedReasons = append(failedReasons, oc.err.Error())
+			}
 		}
 	}
 
@@ -1245,53 +1567,90 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 		return dRes, nil, costLedger.Snapshot(), allWarnings, firstErr
 	}
 
-	// Pass 2: Bounded 1-round evidence-based rebuttal when 2 independent models succeeded
-	// and produced novel non-identical items.
+	// Pass 2: Bounded 1-round evidence-based rebuttal when 2 independent models succeeded,
+	// produced novel non-identical items, policy allows rebuttal, and call cap permits.
 	var (
 		rebuttals        []types.ModelRebuttalNote
 		rebuttalRaw      string
 		rebuttalAlias    string
 		rebuttalWarns    []string
 		stoppedNoNovelty bool
+		rebStatus        string
+		rebReason        string
+		rebDurMs         int64
 	)
-	if len(succeeded) >= 2 && len(succeeded[0].claimRecords) > 0 && !slices.Equal(succeeded[0].addedIDs, succeeded[1].addedIDs) {
-		peerClaimsMap := succeeded[0].claimMap
-		rebSys, rebUsr := buildEvidenceRebuttalPrompt(req.Action, graph, succeeded[0].target.Alias, succeeded[0].claimRecords)
-		var parsedReb []types.ModelRebuttalNote
-		rebOut, rebErr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, succeeded[1].target, nil, "project-rebut-"+succeeded[1].target.Alias, rebSys, rebUsr, costLedger, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
-			notes, perr := parseAndValidateRebuttals(in.RawAssistantText, succeeded[1].target.Alias, sendSB, graph, peerClaimsMap)
-			if perr != nil {
-				if in.Turn < in.MaxTurns {
-					return engine.TurnValidationResult{Accepted: false, RetryPrompt: "Emit ONLY valid JSON matching {\"rebuttals\":[...]}."}
-				}
-				return engine.TurnValidationResult{FatalErr: perr}
-			}
-			parsedReb = notes
-			return engine.TurnValidationResult{Accepted: true}
-		})
-		if rebErr != nil {
-			warn := fmt.Sprintf("bounded evidence rebuttal skipped: %v", rebErr)
+	if !policy.AllowRebuttal {
+		if policy.MaxModelCalls > 0 && policy.MaxModelCalls <= 2 && (policy.EffectiveDepth == types.WorkflowDepthDeep || len(succeeded) >= 2) {
+			rebStatus = "skipped"
+			rebReason = "max_model_calls_cap"
+		}
+	} else if len(succeeded) >= 2 && len(succeeded[0].claimRecords) > 0 && !slices.Equal(succeeded[0].addedIDs, succeeded[1].addedIDs) {
+		if limiter.Remaining() < 1 {
+			rebStatus = "skipped"
+			rebReason = "max_model_calls_reached"
+			warn := "bounded evidence rebuttal skipped: request max_model_calls ceiling reached"
 			allWarnings = appendUniqueWarnings(allWarnings, warn)
 			rebuttalWarns = appendUniqueWarnings(rebuttalWarns, warn)
 		} else {
-			if len(parsedReb) == 0 {
-				parsedReb, _ = parseAndValidateRebuttals(rebOut.RawAssistantText, succeeded[1].target.Alias, liveSB, graph, peerClaimsMap)
-			}
-			rebuttals = parsedReb
-			rebuttalAlias = succeeded[1].target.Alias
-			rebuttalRaw = rebOut.RawAssistantText
-			rebuttalWarns = types.CloneStringSlice(rebOut.Warnings)
-			allWarnings = appendUniqueWarnings(allWarnings, rebOut.Warnings...)
-			if len(rebuttals) == 0 {
-				stoppedNoNovelty = true
+			rebStart := time.Now()
+			peerClaimsMap := succeeded[0].claimMap
+			rebSys, rebUsr := buildEvidenceRebuttalPrompt(req.Action, graph, succeeded[0].target.Alias, succeeded[0].claimRecords)
+			var parsedReb []types.ModelRebuttalNote
+			rebOut, rebErr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, succeeded[1].target, nil, "project-rebut-"+succeeded[1].target.Alias, rebSys, rebUsr, costLedger, limiter, 1, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+				notes, perr := parseAndValidateRebuttals(in.RawAssistantText, succeeded[1].target.Alias, sendSB, graph, peerClaimsMap)
+				if perr != nil {
+					if in.Turn < in.MaxTurns {
+						return engine.TurnValidationResult{Accepted: false, RetryPrompt: "Emit ONLY valid JSON matching {\"rebuttals\":[...]}."}
+					}
+					return engine.TurnValidationResult{FatalErr: perr}
+				}
+				parsedReb = notes
+				return engine.TurnValidationResult{Accepted: true}
+			})
+			rebDurMs = time.Since(rebStart).Milliseconds()
+			if rebErr != nil {
+				if errors.Is(rebErr, engine.ErrModelCallCapReached) {
+					rebStatus = "skipped"
+					rebReason = "max_model_calls_reached"
+				} else {
+					rebStatus = "degraded"
+					rebReason = rebErr.Error()
+				}
+				warn := fmt.Sprintf("bounded evidence rebuttal skipped: %v", rebErr)
+				allWarnings = appendUniqueWarnings(allWarnings, warn)
+				rebuttalWarns = appendUniqueWarnings(rebuttalWarns, warn)
+			} else {
+				rebStatus = "executed"
+				if len(parsedReb) == 0 {
+					parsedReb, _ = parseAndValidateRebuttals(rebOut.RawAssistantText, succeeded[1].target.Alias, liveSB, graph, peerClaimsMap)
+				}
+				rebuttals = parsedReb
+				rebuttalAlias = succeeded[1].target.Alias
+				rebuttalRaw = rebOut.RawAssistantText
+				rebuttalWarns = types.CloneStringSlice(rebOut.Warnings)
+				allWarnings = appendUniqueWarnings(allWarnings, rebOut.Warnings...)
+				if len(rebuttals) == 0 {
+					stoppedNoNovelty = true
+					rebReason = "no_novel_rebuttals"
+				}
 			}
 		}
 	} else if len(succeeded) >= 2 {
 		stoppedNoNovelty = true
+		rebStatus = "skipped"
+		rebReason = "no_novel_claims"
 	}
 
+	succeededAliases := make([]string, len(succeeded))
+	for i, s := range succeeded {
+		succeededAliases[i] = s.target.Alias
+	}
+	summary.TriggerMode = policy.TriggerMode
+	summary.CallsUsed = limiter.Used()
+	summary.MaxModelCalls = policy.MaxModelCalls
 	summary.Rebuttals = rebuttals
 	summary.RebuttalStoppedNoNovel = stoppedNoNovelty
+	summary.ExecutedLayers = buildExecutedModelLayers(policy, targets, succeededAliases, failedReasons, primaryDurMs, rebStatus, rebReason, rebuttalAlias, rebDurMs, false)
 	summary.SynthesisGuidance = formatDiscoverySynthesisGuidance(summary.StaticConfirmedCount, summary.ModelInferredCount, len(succeeded), len(rebuttals))
 
 	if !workspaceDrifted {
@@ -1318,6 +1677,19 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 		})
 	}
 	return finalRes, summary, costLedger.Snapshot(), allWarnings, nil
+}
+
+type modelUnderstandOutcome struct {
+	target       types.ModelConfig
+	rawText      string
+	merged       types.ProjectUnderstanding
+	addedIDs     []string
+	claimRecords []peerClaimRecord
+	claimMap     map[string]peerClaimRecord
+	refs         []string
+	outWarnings  []string
+	warnings     []string
+	err          error
 }
 
 func buildUnderstandingSummary(
@@ -1363,13 +1735,19 @@ func replayCachedUnderstanding(
 	if len(cached.modelOutputs) == 0 {
 		return understanding, nil, nil, false
 	}
+	baseIDs := collectUnderstandingBaseIDs(understanding)
 	merged := types.CloneProjectUnderstanding(understanding)
 	var analyses []types.ModelIndependentAnalysis
 	var allWarnings []string
-	for _, mo := range cached.modelOutputs {
+	var firstClaimMap map[string]peerClaimRecord
+	for i, mo := range cached.modelOutputs {
 		nextMerged, perr := intel.MergeModelUnderstanding(merged, mo.rawText, liveSB, graph)
 		if perr != nil {
 			return understanding, nil, nil, false
+		}
+		_, claimMap, addedIDs, refs := buildUnderstandingPeerClaimRecords(nextMerged, baseIDs)
+		if i == 0 {
+			firstClaimMap = claimMap
 		}
 		addedCount := (len(nextMerged.InferredRequirements) - len(merged.InferredRequirements)) +
 			(len(nextMerged.KnownGaps) - len(merged.KnownGaps)) +
@@ -1378,13 +1756,23 @@ func replayCachedUnderstanding(
 		allWarnings = appendUniqueWarnings(allWarnings, merged.Warnings...)
 		allWarnings = appendUniqueWarnings(allWarnings, mo.warnings...)
 		analyses = append(analyses, types.ModelIndependentAnalysis{
-			ModelAlias:     mo.target.Alias,
-			ModelFamily:    mo.target.Family,
-			AddedItemCount: addedCount,
+			ModelAlias:       mo.target.Alias,
+			ModelFamily:      mo.target.Family,
+			AddedItemCount:   addedCount,
+			AddedItemIDs:     addedIDs,
+			EvidenceRefsUsed: refs,
 		})
 	}
 	allWarnings = appendUniqueWarnings(allWarnings, cached.extraWarnings...)
 	summary := buildUnderstandingSummary(hostFamily, req, noveltyKey, merged, analyses, true)
+	if cached.rebuttalRaw != "" && len(firstClaimMap) > 0 {
+		rebuttals, _ := parseAndValidateRebuttals(cached.rebuttalRaw, cached.rebuttalAlias, liveSB, graph, firstClaimMap)
+		summary.Rebuttals = rebuttals
+		allWarnings = appendUniqueWarnings(allWarnings, cached.rebuttalWarns...)
+		if len(rebuttals) == 0 {
+			summary.RebuttalStoppedNoNovel = true
+		}
+	}
 	return merged, summary, allWarnings, true
 }
 
@@ -1395,6 +1783,8 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 	graph *types.ProjectKnowledgeGraph,
 	req transport.ProjectRequest,
 	hostClientName string,
+	policy intel.ProjectReasoningPolicy,
+	limiter *requestCallLimiter,
 	understanding types.ProjectUnderstanding,
 	onProgress engine.ProgressCallback,
 ) (types.ProjectUnderstanding, *types.ModelReasoningSummary, types.CostLedgerSnapshot, []string, error) {
@@ -1402,7 +1792,7 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 	if err != nil {
 		return understanding, nil, types.CostLedgerSnapshot{}, nil, err
 	}
-	targets, fallbacks, hostFamily, err := ic.resolveReasoningModels(req, hostClientName)
+	targets, fallbacks, hostFamily, err := ic.resolveReasoningModelsWithPolicy(req, hostClientName, policy)
 	if err != nil {
 		return understanding, nil, types.CostLedgerSnapshot{}, nil, err
 	}
@@ -1421,6 +1811,19 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 	if cacheEligible && !workspaceDrifted {
 		if cached, ok := ic.getCachedReasoning(noveltyKey); ok {
 			if replayedU, replayedSummary, replayedWarns, applied := replayCachedUnderstanding(liveSB, graph, req, hostFamily, noveltyKey, understanding, cached); applied {
+				replayedSummary.TriggerMode = policy.TriggerMode
+				replayedSummary.MaxModelCalls = policy.MaxModelCalls
+				aliases := make([]string, len(replayedSummary.IndependentAnalyses))
+				for i, a := range replayedSummary.IndependentAnalyses {
+					aliases[i] = a.ModelAlias
+				}
+				rebStatus := ""
+				if cached.rebuttalRaw != "" {
+					rebStatus = "cached"
+				} else if !policy.AllowRebuttal && policy.MaxModelCalls > 0 && policy.MaxModelCalls <= 2 {
+					rebStatus = "skipped"
+				}
+				replayedSummary.ExecutedLayers = buildExecutedModelLayers(policy, targets, aliases, nil, 0, rebStatus, "max_model_calls_cap", cached.rebuttalAlias, 0, true)
 				return replayedU, replayedSummary, preflightSnap, replayedWarns, nil
 			}
 		}
@@ -1429,94 +1832,238 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
 	sysPrompt, userPrompt := intel.BuildUnderstandingModelPrompt(understanding, graph)
 	userPrompt = appendTaskReasoningContext(userPrompt, req)
+	baseIDs := collectUnderstandingBaseIDs(understanding)
+
+	primaryStart := time.Now()
+	outcomes := make([]modelUnderstandOutcome, len(targets))
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		go func(idx int, target types.ModelConfig) {
+			defer wg.Done()
+			var fbs []types.ModelConfig
+			if len(targets) == 1 {
+				fbs = fallbacks
+			}
+			baseCopy := types.CloneProjectUnderstanding(understanding)
+			var valMu sync.Mutex
+			accepted := map[modelTurnKey]types.ProjectUnderstanding{}
+			out, rerr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, target, fbs, "project-understand-"+target.Alias, sysPrompt, userPrompt, costLedger, limiter, policy.MaxTurnsPerCall, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+				m, perr := intel.MergeModelUnderstanding(baseCopy, in.RawAssistantText, sendSB, graph)
+				if perr != nil {
+					if in.Turn < in.MaxTurns {
+						return engine.TurnValidationResult{
+							Accepted:    false,
+							RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid ProjectUnderstanding enrichment JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
+						}
+					}
+					return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model understanding output: %w", perr)}
+				}
+				valMu.Lock()
+				accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = m
+				valMu.Unlock()
+				return engine.TurnValidationResult{Accepted: true}
+			})
+			if rerr != nil {
+				outcomes[idx] = modelUnderstandOutcome{target: target, err: rerr}
+				return
+			}
+			valMu.Lock()
+			m, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
+			valMu.Unlock()
+			if !ok {
+				var perr error
+				m, perr = intel.MergeModelUnderstanding(baseCopy, out.RawAssistantText, liveSB, graph)
+				if perr != nil {
+					outcomes[idx] = modelUnderstandOutcome{target: target, err: fmt.Errorf("merge final model understanding output: %w", perr)}
+					return
+				}
+			}
+			claimRecords, claimMap, addedIDs, refs := buildUnderstandingPeerClaimRecords(m, baseIDs)
+			outcomes[idx] = modelUnderstandOutcome{
+				target:       target,
+				rawText:      out.RawAssistantText,
+				merged:       m,
+				addedIDs:     addedIDs,
+				claimRecords: claimRecords,
+				claimMap:     claimMap,
+				refs:         refs,
+				outWarnings:  types.CloneStringSlice(out.Warnings),
+				warnings:     appendUniqueWarnings(m.Warnings, out.Warnings...),
+			}
+		}(i, tgt)
+	}
+	wg.Wait()
+	primaryDurMs := time.Since(primaryStart).Milliseconds()
 
 	merged := types.CloneProjectUnderstanding(understanding)
 	var analyses []types.ModelIndependentAnalysis
 	var modelOutputs []cachedModelOutput
+	var succeeded []modelUnderstandOutcome
 	var allWarnings []string
 	var extraWarnings []string
+	var failedReasons []string
 	var firstErr error
 
-	for _, tgt := range targets {
-		var fbs []types.ModelConfig
-		if len(targets) == 1 {
-			fbs = fallbacks
-		}
-		var valMu sync.Mutex
-		accepted := map[modelTurnKey]types.ProjectUnderstanding{}
-		out, rerr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, tgt, fbs, "project-understand-"+tgt.Alias, sysPrompt, userPrompt, costLedger, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
-			m, perr := intel.MergeModelUnderstanding(merged, in.RawAssistantText, sendSB, graph)
-			if perr != nil {
-				if in.Turn < in.MaxTurns {
-					return engine.TurnValidationResult{
-						Accepted:    false,
-						RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid ProjectUnderstanding enrichment JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
-					}
-				}
-				return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model understanding output: %w", perr)}
-			}
-			valMu.Lock()
-			accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = m
-			valMu.Unlock()
-			return engine.TurnValidationResult{Accepted: true}
-		})
-		if rerr != nil {
+	for _, oc := range outcomes {
+		if oc.err != nil {
 			if firstErr == nil {
-				firstErr = rerr
+				firstErr = oc.err
 			}
-			if len(targets) > 1 {
-				warn := fmt.Sprintf("independent model %s failed: %v", tgt.Alias, rerr)
+			if errors.Is(oc.err, engine.ErrModelCallCapReached) {
+				failedReasons = append(failedReasons, "max_model_calls_reached")
+			} else {
+				failedReasons = append(failedReasons, oc.err.Error())
+			}
+			if len(outcomes) > 1 {
+				warn := fmt.Sprintf("independent model %s failed: %v", oc.target.Alias, oc.err)
 				allWarnings = appendUniqueWarnings(allWarnings, warn)
 				extraWarnings = appendUniqueWarnings(extraWarnings, warn)
-				continue
 			}
-			return understanding, nil, costLedger.Snapshot(), allWarnings, rerr
+			continue
 		}
-		valMu.Lock()
-		nextMerged, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
-		valMu.Unlock()
-		if !ok {
-			var perr error
-			nextMerged, perr = intel.MergeModelUnderstanding(merged, out.RawAssistantText, liveSB, graph)
-			if perr != nil {
-				if len(targets) > 1 {
-					warn := fmt.Sprintf("merge model %s understanding failed: %v", tgt.Alias, perr)
-					allWarnings = appendUniqueWarnings(allWarnings, warn)
-					extraWarnings = appendUniqueWarnings(extraWarnings, warn)
-					continue
-				}
-				return understanding, nil, costLedger.Snapshot(), allWarnings, fmt.Errorf("merge final model understanding output: %w", perr)
+		nextMerged, perr := intel.MergeModelUnderstanding(merged, oc.rawText, liveSB, graph)
+		if perr != nil {
+			if firstErr == nil {
+				firstErr = perr
 			}
+			if len(outcomes) > 1 {
+				warn := fmt.Sprintf("merge model %s understanding failed: %v", oc.target.Alias, perr)
+				allWarnings = appendUniqueWarnings(allWarnings, warn)
+				extraWarnings = appendUniqueWarnings(extraWarnings, warn)
+			}
+			continue
 		}
 		addedCount := (len(nextMerged.InferredRequirements) - len(merged.InferredRequirements)) +
 			(len(nextMerged.KnownGaps) - len(merged.KnownGaps)) +
 			(len(nextMerged.UnverifiedAssumptions) - len(merged.UnverifiedAssumptions))
 		merged = nextMerged
+		succeeded = append(succeeded, oc)
 		allWarnings = appendUniqueWarnings(allWarnings, merged.Warnings...)
-		allWarnings = appendUniqueWarnings(allWarnings, out.Warnings...)
+		allWarnings = appendUniqueWarnings(allWarnings, oc.outWarnings...)
 		modelOutputs = append(modelOutputs, cachedModelOutput{
-			target:   tgt,
-			rawText:  out.RawAssistantText,
-			warnings: types.CloneStringSlice(out.Warnings),
+			target:   oc.target,
+			rawText:  oc.rawText,
+			warnings: types.CloneStringSlice(oc.outWarnings),
 		})
 		analyses = append(analyses, types.ModelIndependentAnalysis{
-			ModelAlias:     tgt.Alias,
-			ModelFamily:    tgt.Family,
-			AddedItemCount: addedCount,
+			ModelAlias:       oc.target.Alias,
+			ModelFamily:      oc.target.Family,
+			AddedItemCount:   addedCount,
+			AddedItemIDs:     oc.addedIDs,
+			EvidenceRefsUsed: oc.refs,
 		})
 	}
 	if len(modelOutputs) == 0 {
 		return understanding, nil, costLedger.Snapshot(), allWarnings, firstErr
 	}
 
+	var (
+		rebuttals        []types.ModelRebuttalNote
+		rebuttalRaw      string
+		rebuttalAlias    string
+		rebuttalWarns    []string
+		stoppedNoNovelty bool
+		rebStatus        string
+		rebReason        string
+		rebDurMs         int64
+	)
+	if !policy.AllowRebuttal {
+		if policy.MaxModelCalls > 0 && policy.MaxModelCalls <= 2 && (policy.EffectiveDepth == types.WorkflowDepthDeep || len(succeeded) >= 2) {
+			rebStatus = "skipped"
+			rebReason = "max_model_calls_cap"
+		}
+	} else if len(succeeded) >= 2 && distinctReasoningFamilies(succeeded[0].target, succeeded[1].target) && len(succeeded[0].claimRecords) > 0 && !slices.Equal(succeeded[0].addedIDs, succeeded[1].addedIDs) {
+		if limiter.Remaining() < 1 {
+			rebStatus = "skipped"
+			rebReason = "max_model_calls_reached"
+			warn := "bounded evidence rebuttal skipped: request max_model_calls ceiling reached"
+			allWarnings = appendUniqueWarnings(allWarnings, warn)
+			rebuttalWarns = appendUniqueWarnings(rebuttalWarns, warn)
+		} else {
+			rebStart := time.Now()
+			peerClaimsMap := succeeded[0].claimMap
+			rebSys, rebUsr := buildEvidenceRebuttalPrompt(req.Action, graph, succeeded[0].target.Alias, succeeded[0].claimRecords)
+			var parsedReb []types.ModelRebuttalNote
+			rebOut, rebErr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, succeeded[1].target, nil, "project-rebut-"+succeeded[1].target.Alias, rebSys, rebUsr, costLedger, limiter, 1, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+				notes, perr := parseAndValidateRebuttals(in.RawAssistantText, succeeded[1].target.Alias, sendSB, graph, peerClaimsMap)
+				if perr != nil {
+					if in.Turn < in.MaxTurns {
+						return engine.TurnValidationResult{Accepted: false, RetryPrompt: "Emit ONLY valid JSON matching {\"rebuttals\":[...]}."}
+					}
+					return engine.TurnValidationResult{FatalErr: perr}
+				}
+				parsedReb = notes
+				return engine.TurnValidationResult{Accepted: true}
+			})
+			rebDurMs = time.Since(rebStart).Milliseconds()
+			if rebErr != nil {
+				if errors.Is(rebErr, engine.ErrModelCallCapReached) {
+					rebStatus = "skipped"
+					rebReason = "max_model_calls_reached"
+				} else {
+					rebStatus = "degraded"
+					rebReason = rebErr.Error()
+				}
+				warn := fmt.Sprintf("bounded evidence rebuttal skipped: %v", rebErr)
+				allWarnings = appendUniqueWarnings(allWarnings, warn)
+				rebuttalWarns = appendUniqueWarnings(rebuttalWarns, warn)
+			} else {
+				rebStatus = "executed"
+				if len(parsedReb) == 0 {
+					parsedReb, _ = parseAndValidateRebuttals(rebOut.RawAssistantText, succeeded[1].target.Alias, liveSB, graph, peerClaimsMap)
+				}
+				rebuttals = parsedReb
+				rebuttalAlias = succeeded[1].target.Alias
+				rebuttalRaw = rebOut.RawAssistantText
+				rebuttalWarns = types.CloneStringSlice(rebOut.Warnings)
+				allWarnings = appendUniqueWarnings(allWarnings, rebOut.Warnings...)
+				if len(rebuttals) == 0 {
+					stoppedNoNovelty = true
+					rebReason = "no_novel_rebuttals"
+				}
+			}
+		}
+	} else if len(succeeded) >= 2 {
+		stoppedNoNovelty = true
+		rebStatus = "skipped"
+		rebReason = "no_novel_claims"
+	}
+
+	succeededAliases := make([]string, len(succeeded))
+	for i, s := range succeeded {
+		succeededAliases[i] = s.target.Alias
+	}
 	summary := buildUnderstandingSummary(hostFamily, req, noveltyKey, merged, analyses, false)
+	summary.TriggerMode = policy.TriggerMode
+	summary.CallsUsed = limiter.Used()
+	summary.MaxModelCalls = policy.MaxModelCalls
+	summary.Rebuttals = rebuttals
+	summary.RebuttalStoppedNoNovel = stoppedNoNovelty
+	summary.ExecutedLayers = buildExecutedModelLayers(policy, targets, succeededAliases, failedReasons, primaryDurMs, rebStatus, rebReason, rebuttalAlias, rebDurMs, false)
 	if !workspaceDrifted {
 		ic.putCachedReasoning(noveltyKey, cachedReasoningEntry{
 			modelOutputs:  modelOutputs,
+			rebuttalAlias: rebuttalAlias,
+			rebuttalRaw:   rebuttalRaw,
+			rebuttalWarns: rebuttalWarns,
 			extraWarnings: extraWarnings,
 		})
 	}
 	return merged, summary, costLedger.Snapshot(), allWarnings, nil
+}
+
+type modelImpactOutcome struct {
+	target       types.ModelConfig
+	rawText      string
+	merged       types.SystemImpactReport
+	addedIDs     []string
+	claimRecords []peerClaimRecord
+	claimMap     map[string]peerClaimRecord
+	refs         []string
+	outWarnings  []string
+	warnings     []string
+	err          error
 }
 
 func buildImpactSummary(
@@ -1562,13 +2109,19 @@ func replayCachedImpact(
 	if len(cached.modelOutputs) == 0 {
 		return imp, nil, nil, false
 	}
+	baseIDs := collectImpactBaseIDs(imp)
 	merged := types.CloneSystemImpactReport(imp)
 	var analyses []types.ModelIndependentAnalysis
 	var allWarnings []string
-	for _, mo := range cached.modelOutputs {
+	var firstClaimMap map[string]peerClaimRecord
+	for i, mo := range cached.modelOutputs {
 		nextMerged, perr := intel.MergeModelImpact(merged, mo.rawText, liveSB, graph)
 		if perr != nil {
 			return imp, nil, nil, false
+		}
+		_, claimMap, addedIDs, refs := buildImpactPeerClaimRecords(nextMerged, baseIDs)
+		if i == 0 {
+			firstClaimMap = claimMap
 		}
 		addedCount := (len(nextMerged.RequirementConflicts) - len(merged.RequirementConflicts)) +
 			(len(nextMerged.SimplificationOpportunities) - len(merged.SimplificationOpportunities))
@@ -1576,13 +2129,23 @@ func replayCachedImpact(
 		allWarnings = appendUniqueWarnings(allWarnings, merged.Warnings...)
 		allWarnings = appendUniqueWarnings(allWarnings, mo.warnings...)
 		analyses = append(analyses, types.ModelIndependentAnalysis{
-			ModelAlias:     mo.target.Alias,
-			ModelFamily:    mo.target.Family,
-			AddedItemCount: addedCount,
+			ModelAlias:       mo.target.Alias,
+			ModelFamily:      mo.target.Family,
+			AddedItemCount:   addedCount,
+			AddedItemIDs:     addedIDs,
+			EvidenceRefsUsed: refs,
 		})
 	}
 	allWarnings = appendUniqueWarnings(allWarnings, cached.extraWarnings...)
 	summary := buildImpactSummary(hostFamily, req, noveltyKey, merged, analyses, true)
+	if cached.rebuttalRaw != "" && len(firstClaimMap) > 0 {
+		rebuttals, _ := parseAndValidateRebuttals(cached.rebuttalRaw, cached.rebuttalAlias, liveSB, graph, firstClaimMap)
+		summary.Rebuttals = rebuttals
+		allWarnings = appendUniqueWarnings(allWarnings, cached.rebuttalWarns...)
+		if len(rebuttals) == 0 {
+			summary.RebuttalStoppedNoNovel = true
+		}
+	}
 	return merged, summary, allWarnings, true
 }
 
@@ -1593,6 +2156,8 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 	graph *types.ProjectKnowledgeGraph,
 	req transport.ProjectRequest,
 	hostClientName string,
+	policy intel.ProjectReasoningPolicy,
+	limiter *requestCallLimiter,
 	imp types.SystemImpactReport,
 	onProgress engine.ProgressCallback,
 ) (types.SystemImpactReport, *types.ModelReasoningSummary, types.CostLedgerSnapshot, []string, error) {
@@ -1600,7 +2165,7 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 	if err != nil {
 		return imp, nil, types.CostLedgerSnapshot{}, nil, err
 	}
-	targets, fallbacks, hostFamily, err := ic.resolveReasoningModels(req, hostClientName)
+	targets, fallbacks, hostFamily, err := ic.resolveReasoningModelsWithPolicy(req, hostClientName, policy)
 	if err != nil {
 		return imp, nil, types.CostLedgerSnapshot{}, nil, err
 	}
@@ -1619,6 +2184,19 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 	if cacheEligible && !workspaceDrifted {
 		if cached, ok := ic.getCachedReasoning(noveltyKey); ok {
 			if replayedImp, replayedSummary, replayedWarns, applied := replayCachedImpact(liveSB, graph, req, hostFamily, noveltyKey, imp, cached); applied {
+				replayedSummary.TriggerMode = policy.TriggerMode
+				replayedSummary.MaxModelCalls = policy.MaxModelCalls
+				aliases := make([]string, len(replayedSummary.IndependentAnalyses))
+				for i, a := range replayedSummary.IndependentAnalyses {
+					aliases[i] = a.ModelAlias
+				}
+				rebStatus := ""
+				if cached.rebuttalRaw != "" {
+					rebStatus = "cached"
+				} else if !policy.AllowRebuttal && policy.MaxModelCalls > 0 && policy.MaxModelCalls <= 2 {
+					rebStatus = "skipped"
+				}
+				replayedSummary.ExecutedLayers = buildExecutedModelLayers(policy, targets, aliases, nil, 0, rebStatus, "max_model_calls_cap", cached.rebuttalAlias, 0, true)
 				return replayedImp, replayedSummary, preflightSnap, replayedWarns, nil
 			}
 		}
@@ -1627,89 +2205,220 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
 	sysPrompt, userPrompt := intel.BuildImpactModelPrompt(imp, graph)
 	userPrompt = appendTaskReasoningContext(userPrompt, req)
+	baseIDs := collectImpactBaseIDs(imp)
+
+	primaryStart := time.Now()
+	outcomes := make([]modelImpactOutcome, len(targets))
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		go func(idx int, target types.ModelConfig) {
+			defer wg.Done()
+			var fbs []types.ModelConfig
+			if len(targets) == 1 {
+				fbs = fallbacks
+			}
+			baseCopy := types.CloneSystemImpactReport(imp)
+			var valMu sync.Mutex
+			accepted := map[modelTurnKey]types.SystemImpactReport{}
+			out, rerr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, target, fbs, "project-impact-"+target.Alias, sysPrompt, userPrompt, costLedger, limiter, policy.MaxTurnsPerCall, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+				m, perr := intel.MergeModelImpact(baseCopy, in.RawAssistantText, sendSB, graph)
+				if perr != nil {
+					if in.Turn < in.MaxTurns {
+						return engine.TurnValidationResult{
+							Accepted:    false,
+							RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid impact JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
+						}
+					}
+					return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model impact output: %w", perr)}
+				}
+				valMu.Lock()
+				accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = m
+				valMu.Unlock()
+				return engine.TurnValidationResult{Accepted: true}
+			})
+			if rerr != nil {
+				outcomes[idx] = modelImpactOutcome{target: target, err: rerr}
+				return
+			}
+			valMu.Lock()
+			m, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
+			valMu.Unlock()
+			if !ok {
+				var perr error
+				m, perr = intel.MergeModelImpact(baseCopy, out.RawAssistantText, liveSB, graph)
+				if perr != nil {
+					outcomes[idx] = modelImpactOutcome{target: target, err: fmt.Errorf("merge final model impact output: %w", perr)}
+					return
+				}
+			}
+			claimRecords, claimMap, addedIDs, refs := buildImpactPeerClaimRecords(m, baseIDs)
+			outcomes[idx] = modelImpactOutcome{
+				target:       target,
+				rawText:      out.RawAssistantText,
+				merged:       m,
+				addedIDs:     addedIDs,
+				claimRecords: claimRecords,
+				claimMap:     claimMap,
+				refs:         refs,
+				outWarnings:  types.CloneStringSlice(out.Warnings),
+				warnings:     appendUniqueWarnings(m.Warnings, out.Warnings...),
+			}
+		}(i, tgt)
+	}
+	wg.Wait()
+	primaryDurMs := time.Since(primaryStart).Milliseconds()
 
 	merged := types.CloneSystemImpactReport(imp)
 	var analyses []types.ModelIndependentAnalysis
 	var modelOutputs []cachedModelOutput
+	var succeeded []modelImpactOutcome
 	var allWarnings []string
 	var extraWarnings []string
+	var failedReasons []string
 	var firstErr error
 
-	for _, tgt := range targets {
-		var fbs []types.ModelConfig
-		if len(targets) == 1 {
-			fbs = fallbacks
-		}
-		var valMu sync.Mutex
-		accepted := map[modelTurnKey]types.SystemImpactReport{}
-		out, rerr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, tgt, fbs, "project-impact-"+tgt.Alias, sysPrompt, userPrompt, costLedger, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
-			m, perr := intel.MergeModelImpact(merged, in.RawAssistantText, sendSB, graph)
-			if perr != nil {
-				if in.Turn < in.MaxTurns {
-					return engine.TurnValidationResult{
-						Accepted:    false,
-						RetryPrompt: fmt.Sprintf("Your response could not be parsed as valid impact JSON (%v). Emit ONLY a single valid JSON object matching the schema now.", perr),
-					}
-				}
-				return engine.TurnValidationResult{FatalErr: fmt.Errorf("parse model impact output: %w", perr)}
-			}
-			valMu.Lock()
-			accepted[modelTurnKey{candidate: in.CandidateIndex, turn: in.Turn}] = m
-			valMu.Unlock()
-			return engine.TurnValidationResult{Accepted: true}
-		})
-		if rerr != nil {
+	for _, oc := range outcomes {
+		if oc.err != nil {
 			if firstErr == nil {
-				firstErr = rerr
+				firstErr = oc.err
 			}
-			if len(targets) > 1 {
-				warn := fmt.Sprintf("independent model %s failed: %v", tgt.Alias, rerr)
+			if errors.Is(oc.err, engine.ErrModelCallCapReached) {
+				failedReasons = append(failedReasons, "max_model_calls_reached")
+			} else {
+				failedReasons = append(failedReasons, oc.err.Error())
+			}
+			if len(outcomes) > 1 {
+				warn := fmt.Sprintf("independent model %s failed: %v", oc.target.Alias, oc.err)
 				allWarnings = appendUniqueWarnings(allWarnings, warn)
 				extraWarnings = appendUniqueWarnings(extraWarnings, warn)
-				continue
 			}
-			return imp, nil, costLedger.Snapshot(), allWarnings, rerr
+			continue
 		}
-		valMu.Lock()
-		nextMerged, ok := accepted[modelTurnKey{candidate: out.WinningCandidateIndex, turn: out.FinalTurn}]
-		valMu.Unlock()
-		if !ok {
-			var perr error
-			nextMerged, perr = intel.MergeModelImpact(merged, out.RawAssistantText, liveSB, graph)
-			if perr != nil {
-				if len(targets) > 1 {
-					warn := fmt.Sprintf("merge model %s impact failed: %v", tgt.Alias, perr)
-					allWarnings = appendUniqueWarnings(allWarnings, warn)
-					extraWarnings = appendUniqueWarnings(extraWarnings, warn)
-					continue
-				}
-				return imp, nil, costLedger.Snapshot(), allWarnings, fmt.Errorf("merge final model impact output: %w", perr)
+		nextMerged, perr := intel.MergeModelImpact(merged, oc.rawText, liveSB, graph)
+		if perr != nil {
+			if firstErr == nil {
+				firstErr = perr
 			}
+			if len(outcomes) > 1 {
+				warn := fmt.Sprintf("merge model %s impact failed: %v", oc.target.Alias, perr)
+				allWarnings = appendUniqueWarnings(allWarnings, warn)
+				extraWarnings = appendUniqueWarnings(extraWarnings, warn)
+			}
+			continue
 		}
 		addedCount := (len(nextMerged.RequirementConflicts) - len(merged.RequirementConflicts)) +
 			(len(nextMerged.SimplificationOpportunities) - len(merged.SimplificationOpportunities))
 		merged = nextMerged
+		succeeded = append(succeeded, oc)
 		allWarnings = appendUniqueWarnings(allWarnings, merged.Warnings...)
-		allWarnings = appendUniqueWarnings(allWarnings, out.Warnings...)
+		allWarnings = appendUniqueWarnings(allWarnings, oc.outWarnings...)
 		modelOutputs = append(modelOutputs, cachedModelOutput{
-			target:   tgt,
-			rawText:  out.RawAssistantText,
-			warnings: types.CloneStringSlice(out.Warnings),
+			target:   oc.target,
+			rawText:  oc.rawText,
+			warnings: types.CloneStringSlice(oc.outWarnings),
 		})
 		analyses = append(analyses, types.ModelIndependentAnalysis{
-			ModelAlias:     tgt.Alias,
-			ModelFamily:    tgt.Family,
-			AddedItemCount: addedCount,
+			ModelAlias:       oc.target.Alias,
+			ModelFamily:      oc.target.Family,
+			AddedItemCount:   addedCount,
+			AddedItemIDs:     oc.addedIDs,
+			EvidenceRefsUsed: oc.refs,
 		})
 	}
 	if len(modelOutputs) == 0 {
 		return imp, nil, costLedger.Snapshot(), allWarnings, firstErr
 	}
 
+	var (
+		rebuttals        []types.ModelRebuttalNote
+		rebuttalRaw      string
+		rebuttalAlias    string
+		rebuttalWarns    []string
+		stoppedNoNovelty bool
+		rebStatus        string
+		rebReason        string
+		rebDurMs         int64
+	)
+	if !policy.AllowRebuttal {
+		if policy.MaxModelCalls > 0 && policy.MaxModelCalls <= 2 && (policy.EffectiveDepth == types.WorkflowDepthDeep || len(succeeded) >= 2) {
+			rebStatus = "skipped"
+			rebReason = "max_model_calls_cap"
+		}
+	} else if len(succeeded) >= 2 && distinctReasoningFamilies(succeeded[0].target, succeeded[1].target) && len(succeeded[0].claimRecords) > 0 && !slices.Equal(succeeded[0].addedIDs, succeeded[1].addedIDs) {
+		if limiter.Remaining() < 1 {
+			rebStatus = "skipped"
+			rebReason = "max_model_calls_reached"
+			warn := "bounded evidence rebuttal skipped: request max_model_calls ceiling reached"
+			allWarnings = appendUniqueWarnings(allWarnings, warn)
+			rebuttalWarns = appendUniqueWarnings(rebuttalWarns, warn)
+		} else {
+			rebStart := time.Now()
+			peerClaimsMap := succeeded[0].claimMap
+			rebSys, rebUsr := buildEvidenceRebuttalPrompt(req.Action, graph, succeeded[0].target.Alias, succeeded[0].claimRecords)
+			var parsedReb []types.ModelRebuttalNote
+			rebOut, rebErr := ic.runSingleToolFreeTarget(ctx, livePol, liveSB, liveDigest, req, succeeded[1].target, nil, "project-rebut-"+succeeded[1].target.Alias, rebSys, rebUsr, costLedger, limiter, 1, onProgress, func(in engine.TurnValidationInput, sendSB *sandbox.Sandbox) engine.TurnValidationResult {
+				notes, perr := parseAndValidateRebuttals(in.RawAssistantText, succeeded[1].target.Alias, sendSB, graph, peerClaimsMap)
+				if perr != nil {
+					if in.Turn < in.MaxTurns {
+						return engine.TurnValidationResult{Accepted: false, RetryPrompt: "Emit ONLY valid JSON matching {\"rebuttals\":[...]}."}
+					}
+					return engine.TurnValidationResult{FatalErr: perr}
+				}
+				parsedReb = notes
+				return engine.TurnValidationResult{Accepted: true}
+			})
+			rebDurMs = time.Since(rebStart).Milliseconds()
+			if rebErr != nil {
+				if errors.Is(rebErr, engine.ErrModelCallCapReached) {
+					rebStatus = "skipped"
+					rebReason = "max_model_calls_reached"
+				} else {
+					rebStatus = "degraded"
+					rebReason = rebErr.Error()
+				}
+				warn := fmt.Sprintf("bounded evidence rebuttal skipped: %v", rebErr)
+				allWarnings = appendUniqueWarnings(allWarnings, warn)
+				rebuttalWarns = appendUniqueWarnings(rebuttalWarns, warn)
+			} else {
+				rebStatus = "executed"
+				if len(parsedReb) == 0 {
+					parsedReb, _ = parseAndValidateRebuttals(rebOut.RawAssistantText, succeeded[1].target.Alias, liveSB, graph, peerClaimsMap)
+				}
+				rebuttals = parsedReb
+				rebuttalAlias = succeeded[1].target.Alias
+				rebuttalRaw = rebOut.RawAssistantText
+				rebuttalWarns = types.CloneStringSlice(rebOut.Warnings)
+				allWarnings = appendUniqueWarnings(allWarnings, rebOut.Warnings...)
+				if len(rebuttals) == 0 {
+					stoppedNoNovelty = true
+					rebReason = "no_novel_rebuttals"
+				}
+			}
+		}
+	} else if len(succeeded) >= 2 {
+		stoppedNoNovelty = true
+		rebStatus = "skipped"
+		rebReason = "no_novel_claims"
+	}
+
+	succeededAliases := make([]string, len(succeeded))
+	for i, s := range succeeded {
+		succeededAliases[i] = s.target.Alias
+	}
 	summary := buildImpactSummary(hostFamily, req, noveltyKey, merged, analyses, false)
+	summary.TriggerMode = policy.TriggerMode
+	summary.CallsUsed = limiter.Used()
+	summary.MaxModelCalls = policy.MaxModelCalls
+	summary.Rebuttals = rebuttals
+	summary.RebuttalStoppedNoNovel = stoppedNoNovelty
+	summary.ExecutedLayers = buildExecutedModelLayers(policy, targets, succeededAliases, failedReasons, primaryDurMs, rebStatus, rebReason, rebuttalAlias, rebDurMs, false)
 	if !workspaceDrifted {
 		ic.putCachedReasoning(noveltyKey, cachedReasoningEntry{
 			modelOutputs:  modelOutputs,
+			rebuttalAlias: rebuttalAlias,
+			rebuttalRaw:   rebuttalRaw,
+			rebuttalWarns: rebuttalWarns,
 			extraWarnings: extraWarnings,
 		})
 	}

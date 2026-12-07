@@ -487,6 +487,41 @@ func CloneDiscoveryRankingSummary(src *DiscoveryRankingSummary) *DiscoveryRankin
 	return &cp
 }
 
+// CloneReasoningLayerRecords returns a deep copy of src.
+func CloneReasoningLayerRecords(src []ReasoningLayerRecord) []ReasoningLayerRecord {
+	if src == nil {
+		return nil
+	}
+	dst := make([]ReasoningLayerRecord, len(src))
+	for i, item := range src {
+		cp := item
+		cp.ModelsUsed = CloneStringSlice(item.ModelsUsed)
+		dst[i] = cp
+	}
+	return dst
+}
+
+// CloneEngineeringSummary returns a deep copy of src.
+func CloneEngineeringSummary(src *EngineeringSummary) *EngineeringSummary {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.Discovered = CloneStringSlice(src.Discovered)
+	dst.ContributingModels = CloneStringSlice(src.ContributingModels)
+	dst.Uncertainties = CloneStringSlice(src.Uncertainties)
+	dst.NextExecutableTasks = CloneStringSlice(src.NextExecutableTasks)
+	if src.Recommendations != nil {
+		dst.Recommendations = make([]ActionableRecommendation, len(src.Recommendations))
+		for i, rec := range src.Recommendations {
+			cp := rec
+			cp.EvidenceRefs = CloneStringSlice(rec.EvidenceRefs)
+			dst.Recommendations[i] = cp
+		}
+	}
+	return &dst
+}
+
 // CloneModelReasoningSummary returns a deep copy of src.
 func CloneModelReasoningSummary(src *ModelReasoningSummary) *ModelReasoningSummary {
 	if src == nil {
@@ -510,6 +545,7 @@ func CloneModelReasoningSummary(src *ModelReasoningSummary) *ModelReasoningSumma
 			dst.Rebuttals[i] = cp
 		}
 	}
+	dst.ExecutedLayers = CloneReasoningLayerRecords(src.ExecutedLayers)
 	return &dst
 }
 
