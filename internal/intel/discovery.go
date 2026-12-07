@@ -1528,7 +1528,7 @@ func discPathMatchesFocus(p string, focus []string) bool {
 
 func discIsCodeFile(fs types.KnowledgeFileState) bool {
 	switch fs.ExtractorKind {
-	case ExtractorGoAST, ExtractorRegexHeuristic:
+	case ExtractorGoAST, ExtractorTSJSParser, ExtractorPythonParser, ExtractorRegexHeuristic:
 		return true
 	case ExtractorMetadataOnly:
 		return isGoFilePath(fs.Path)

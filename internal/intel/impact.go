@@ -41,17 +41,21 @@ type ImpactOptions struct {
 }
 
 type impactModuleTopology struct {
-	targetModules             map[string]bool
-	directImpactedModules     map[string]bool
-	transitiveImpactedModules map[string]bool
-	blastModules              map[string]bool // target + direct + transitive importers
-	forwardDepModules         map[string]bool // internal modules imported by blastModules
-	importerDepth             map[string]int  // module -> min reverse hops from targetModules
-	moduleFanIn               map[string]int  // module -> count of distinct importing modules in graph
-	moduleFanOut              map[string]int  // module -> count of distinct outgoing imports/deps in graph
-	internalEdges             []types.KnowledgeEdge
-	externalDeps              map[string]types.KnowledgeNode
-	externalDepEdges          []types.KnowledgeEdge
+	targetModules                map[string]bool
+	directImpactedModules        map[string]bool
+	transitiveImpactedModules    map[string]bool
+	blastModules                 map[string]bool // target + direct + transitive importers
+	forwardDepModules            map[string]bool // internal modules imported by blastModules
+	importerDepth                map[string]int  // module -> min reverse hops from targetModules
+	moduleFanIn                  map[string]int  // module -> count of distinct importing modules in graph
+	moduleFanOut                 map[string]int  // module -> count of distinct outgoing imports/deps in graph
+	internalEdges                []types.KnowledgeEdge
+	externalDeps                 map[string]types.KnowledgeNode
+	externalDepEdges             []types.KnowledgeEdge
+	symbolLinkedTests            map[string]types.KnowledgeNode // test node ID -> symbol-level EdgeTests hits
+	usedNonAuthoritativeBlast    bool                           // true if any traversed blast edge is lexical/cross-language (INV-13)
+	usedNonAuthoritativeTests    bool                           // true if any symbol-level test link is non-authoritative
+	usedNonAuthoritativeCrossSvc bool                           // true if any cross-language service link contributed to blast radius
 }
 
 // AnalyzeImpact performs a deterministic 9-dimension system-level impact analysis over g,
@@ -511,6 +515,7 @@ func impactBuildTopology(
 		moduleFanIn:               make(map[string]int),
 		moduleFanOut:              make(map[string]int),
 		externalDeps:              make(map[string]types.KnowledgeNode),
+		symbolLinkedTests:         make(map[string]types.KnowledgeNode),
 	}
 
 	// Compute whole-graph module fan-in / fan-out over safe nodes & edges.
@@ -601,6 +606,12 @@ func impactBuildTopology(
 				continue
 			}
 			internalEdgeMap[e.ID] = e
+			if !IsAuthoritativeSemanticEdge(e) {
+				topo.usedNonAuthoritativeBlast = true
+				if e.Metadata != nil && e.Metadata["cross_language_service"] == "true" {
+					topo.usedNonAuthoritativeCrossSvc = true
+				}
+			}
 			nextDepth := cur.depth + 1
 			if prev, seen := topo.importerDepth[srcNode.Module]; !seen || nextDepth < prev {
 				topo.importerDepth[srcNode.Module] = nextDepth
@@ -614,6 +625,78 @@ func impactBuildTopology(
 					}
 				}
 				queue = append(queue, qItem{mod: srcNode.Module, depth: nextDepth})
+			}
+		}
+	}
+
+	// Traverse symbol-level semantic edges (EdgeCalls, EdgeImplements, EdgeAffects, EdgeTests,
+	// and cross-language service EdgeDependsOn) from target/blast symbols to elevate module & test recall
+	// while tracking edge provenance so lexical/cross-language inferences NEVER mis-promote to CONFIRMED.
+	targetSymIDs := make([]string, 0)
+	for id, n := range safeNodes {
+		if n.Kind != types.NodeFunction && n.Kind != types.NodeDataModel && n.Kind != types.NodeAPI {
+			continue
+		}
+		if nodeMatchesTargetPaths(n, resolvedTargets) || topo.targetModules[n.Module] {
+			targetSymIDs = append(targetSymIDs, id)
+		}
+	}
+	sort.Strings(targetSymIDs)
+	symVisited := make(map[string]bool, len(targetSymIDs))
+	type symQItem struct {
+		id    string
+		depth int
+	}
+	symQueue := make([]symQItem, 0, len(targetSymIDs))
+	for _, id := range targetSymIDs {
+		symVisited[id] = true
+		symQueue = append(symQueue, symQItem{id: id, depth: 0})
+	}
+	for len(symQueue) > 0 {
+		cur := symQueue[0]
+		symQueue = symQueue[1:]
+		if cur.depth >= maxDepth {
+			continue
+		}
+		for _, e := range rev[cur.id] {
+			switch e.Kind {
+			case types.EdgeCalls, types.EdgeImplements, types.EdgeAffects, types.EdgeDependsOn:
+				srcNode, ok := safeNodes[e.FromID]
+				if !ok {
+					continue
+				}
+				internalEdgeMap[e.ID] = e
+				if !IsAuthoritativeSemanticEdge(e) {
+					topo.usedNonAuthoritativeBlast = true
+					if e.Metadata != nil && e.Metadata["cross_language_service"] == "true" {
+						topo.usedNonAuthoritativeCrossSvc = true
+					}
+				}
+				if srcNode.Module != "" && srcNode.Module != "." {
+					if _, modOK := safeNodes["module:"+srcNode.Module]; modOK && !topo.blastModules[srcNode.Module] {
+						topo.blastModules[srcNode.Module] = true
+						if !topo.targetModules[srcNode.Module] {
+							if cur.depth == 0 {
+								topo.directImpactedModules[srcNode.Module] = true
+							} else {
+								topo.transitiveImpactedModules[srcNode.Module] = true
+							}
+						}
+					}
+				}
+				if !symVisited[srcNode.ID] {
+					symVisited[srcNode.ID] = true
+					symQueue = append(symQueue, symQItem{id: srcNode.ID, depth: cur.depth + 1})
+				}
+			case types.EdgeTests:
+				srcNode, ok := safeNodes[e.FromID]
+				if !ok || srcNode.Kind != types.NodeTest {
+					continue
+				}
+				topo.symbolLinkedTests[srcNode.ID] = srcNode
+				if !IsAuthoritativeSemanticEdge(e) {
+					topo.usedNonAuthoritativeTests = true
+				}
 			}
 		}
 	}
@@ -924,8 +1007,10 @@ func impactBuildRelatedModules(
 
 	tier := types.EpistemicInferred
 	stale := !canConfirmExhaustive || !closureVerified || inventoryDrifted
-	if canConfirmExhaustive {
+	if canConfirmExhaustive && !topo.usedNonAuthoritativeBlast {
 		tier = types.EpistemicConfirmed
+		stale = false
+	} else if closureVerified && !inventoryDrifted && topo.usedNonAuthoritativeBlast {
 		stale = false
 	}
 
@@ -1302,8 +1387,10 @@ func impactBuildDependencies(
 
 	tier := types.EpistemicInferred
 	stale := !canConfirmExhaustive || !closureVerified || inventoryDrifted
-	if canConfirmExhaustive {
+	if canConfirmExhaustive && !topo.usedNonAuthoritativeBlast {
 		tier = types.EpistemicConfirmed
+		stale = false
+	} else if closureVerified && !inventoryDrifted && topo.usedNonAuthoritativeBlast {
 		stale = false
 	}
 
@@ -1358,6 +1445,29 @@ func impactBuildAffectedTests(
 			}
 		}
 	}
+	// Include cross-module symbol-linked tests discovered via EdgeTests(test -> symbol).
+	for _, n := range topo.symbolLinkedTests {
+		normP := normalizeSlashPath(n.Path)
+		if normP == "" || normP == "." || sb.IsSensitivePath(normP) {
+			continue
+		}
+		label := fmt.Sprintf("%s (%s)", n.Name, normP)
+		if !itemSet[label] {
+			testNodeCount++
+			itemSet[label] = true
+			testFilesWithFuncs[normP] = true
+			testFiles[normP] = true
+			if n.Module != "" {
+				testedMods[n.Module] = true
+			}
+			for mod := range topo.targetModules {
+				testedMods[mod] = true
+			}
+			if ref := impactNodeEvidenceRef(sb, n); ref != "" {
+				evSet[ref] = true
+			}
+		}
+	}
 	for tf := range testFiles {
 		if !testFilesWithFuncs[tf] {
 			itemSet[tf] = true
@@ -1403,8 +1513,10 @@ func impactBuildAffectedTests(
 
 	tier := types.EpistemicInferred
 	stale := !canConfirmExhaustive || !closureVerified || inventoryDrifted
-	if canConfirmExhaustive {
+	if canConfirmExhaustive && !topo.usedNonAuthoritativeBlast && !topo.usedNonAuthoritativeTests {
 		tier = types.EpistemicConfirmed
+		stale = false
+	} else if closureVerified && !inventoryDrifted && (topo.usedNonAuthoritativeBlast || topo.usedNonAuthoritativeTests) {
 		stale = false
 	}
 

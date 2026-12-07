@@ -504,7 +504,7 @@ func (ic *intelCoordinator) ensureGraphForAnalysis(
 		return nil, nil, fmt.Errorf("load knowledge graph: %w", err)
 	}
 
-	needSync := rec == nil || rec.Graph == nil || rec.Graph.DenyPolicyDigest != sb.DenyPolicyDigest()
+	needSync := rec == nil || rec.Graph == nil || rec.Graph.DenyPolicyDigest != sb.DenyPolicyDigest() || rec.Graph.ExtractorVersion < intel.CurrentGraphExtractorVersion
 	if needSync {
 		if autoSync {
 			verifyContent := req.VerifyContent == nil || *req.VerifyContent
@@ -522,7 +522,12 @@ func (ic *intelCoordinator) ensureGraphForAnalysis(
 		}
 		cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
 		intel.PurgeDeniedPaths(&cloned, sb)
-		warnings = appendUniqueWarnings(warnings, "knowledge graph deny policy differs from active workspace policy; purged denied paths in memory (run action=sync to refresh)")
+		if rec.Graph.DenyPolicyDigest != sb.DenyPolicyDigest() {
+			warnings = appendUniqueWarnings(warnings, "knowledge graph deny policy differs from active workspace policy; purged denied paths in memory (run action=sync to refresh)")
+		}
+		if rec.Graph.ExtractorVersion < intel.CurrentGraphExtractorVersion {
+			warnings = appendUniqueWarnings(warnings, "knowledge graph extractor version is outdated; run action=sync to upgrade semantic extraction")
+		}
 		return &cloned, warnings, nil
 	}
 
@@ -574,7 +579,7 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 		} else if rec != nil {
 			expectedGen = rec.Generation
 			existingGraph = rec.Graph
-			if rec.Graph != nil && rec.Graph.DenyPolicyDigest == liveDigest {
+			if rec.Graph != nil && rec.Graph.DenyPolicyDigest == liveDigest && rec.Graph.ExtractorVersion >= intel.CurrentGraphExtractorVersion {
 				cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
 				if graphHasDecisionNodes(&cloned) {
 					refs, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(graphSB, pol.CanonicalWorkspace)

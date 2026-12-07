@@ -367,6 +367,12 @@ func cloneKnowledgeEdges(src []KnowledgeEdge) []KnowledgeEdge {
 // CloneProjectKnowledgeGraph returns a deep copy of src.
 func CloneProjectKnowledgeGraph(src ProjectKnowledgeGraph) ProjectKnowledgeGraph {
 	dst := src
+	if src.ResolutionManifestDigests != nil {
+		dst.ResolutionManifestDigests = make(map[string]string, len(src.ResolutionManifestDigests))
+		for k, v := range src.ResolutionManifestDigests {
+			dst.ResolutionManifestDigests[k] = v
+		}
+	}
 	if src.Files != nil {
 		dst.Files = make(map[string]KnowledgeFileState, len(src.Files))
 		for k, v := range src.Files {
@@ -464,6 +470,15 @@ func CloneProjectUnderstanding(src ProjectUnderstanding) ProjectUnderstanding {
 	dst.APIs = cloneKnowledgeNodes(src.APIs)
 	dst.DataModels = cloneKnowledgeNodes(src.DataModels)
 	dst.TestingProfile = cloneTestingProfile(src.TestingProfile)
+	if src.LanguageCapabilities != nil {
+		dst.LanguageCapabilities = make([]LanguageCapabilityProfile, len(src.LanguageCapabilities))
+		for i, capProf := range src.LanguageCapabilities {
+			cp := capProf
+			cp.Capabilities = CloneStringSlice(capProf.Capabilities)
+			cp.Limitations = CloneStringSlice(capProf.Limitations)
+			dst.LanguageCapabilities[i] = cp
+		}
+	}
 	dst.HistoricalDecisions = cloneCrossSessionRefs(src.HistoricalDecisions)
 	dst.StalePaths = CloneStringSlice(src.StalePaths)
 	dst.Warnings = CloneStringSlice(src.Warnings)

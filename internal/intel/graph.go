@@ -288,6 +288,9 @@ func buildGraphPass(
 	authoritativeEnum bool,
 	forceReextract bool,
 	goModChanged bool,
+	tsManifestChanged bool,
+	pyManifestChanged bool,
+	manifestDigests map[string]string,
 	opts SyncOptions,
 	liveDenyDigest string,
 	generation int64,
@@ -392,6 +395,7 @@ func buildGraphPass(
 			HintReused:            false,
 			Stale:                 false,
 			UnreconciledAddition:  unreconciledAddition,
+			ExtractorVersion:      CurrentGraphExtractorVersion,
 			IndexedAt:             now,
 		}
 		for _, w := range ext.Warnings {
@@ -420,7 +424,13 @@ func buildGraphPass(
 			if sb != nil && sb.IsSensitivePath(oldPath) {
 				continue
 			}
-			markStale := oldFS.Stale || forceReextract || (goModChanged && isGoFilePath(oldPath)) || !canReusePythonContext(workingExisting, prevIdx, oldPath)
+			markStale := oldFS.Stale ||
+				forceReextract ||
+				oldFS.ExtractorVersion != CurrentGraphExtractorVersion ||
+				(goModChanged && isGoFilePath(oldPath)) ||
+				(tsManifestChanged && isTSJSFilePath(oldPath)) ||
+				(pyManifestChanged && isPythonFilePath(oldPath)) ||
+				!canReusePythonContext(workingExisting, prevIdx, oldPath)
 			preservedFS := oldFS
 			if markStale {
 				preservedFS.Stale = true
@@ -605,19 +615,28 @@ func buildGraphPass(
 		return string(allEdges[i].Kind) < string(allEdges[j].Kind)
 	})
 
+	var manifestDigestsCopy map[string]string
+	if len(manifestDigests) > 0 {
+		manifestDigestsCopy = make(map[string]string, len(manifestDigests))
+		for k, v := range manifestDigests {
+			manifestDigestsCopy[k] = v
+		}
+	}
 	return &types.ProjectKnowledgeGraph{
-		WorkspaceHash:            wsHash,
-		WorkspacePath:            wsPath,
-		Generation:               generation,
-		DenyPolicyDigest:         liveDenyDigest,
-		Complete:                 false,
-		HintOnly:                 !opts.VerifyContent,
-		AuthoritativeEnumeration: authoritativeEnum,
-		Files:                    filesMap,
-		Nodes:                    nodesMap,
-		Edges:                    allEdges,
-		Warnings:                 warnings,
-		SyncedAt:                 now,
+		WorkspaceHash:             wsHash,
+		WorkspacePath:             wsPath,
+		Generation:                generation,
+		ExtractorVersion:          CurrentGraphExtractorVersion,
+		DenyPolicyDigest:          liveDenyDigest,
+		ResolutionManifestDigests: manifestDigestsCopy,
+		Complete:                  false,
+		HintOnly:                  !opts.VerifyContent,
+		AuthoritativeEnumeration:  authoritativeEnum,
+		Files:                     filesMap,
+		Nodes:                     nodesMap,
+		Edges:                     allEdges,
+		Warnings:                  warnings,
+		SyncedAt:                  now,
 	}
 }
 
@@ -668,7 +687,7 @@ func SyncGraph(
 	// If the sandbox deny policy changed (either tightened or relaxed), force re-extraction of
 	// surviving files so tightening rebuilds clean shared module/edge structure without taint and
 	// relaxing restores previously filtered import/dependency edges to match a fresh sync.
-	forceReextract := opts.ForceFull || denyPolicyChanged
+	forceReextract := opts.ForceFull || denyPolicyChanged || (workingExisting != nil && workingExisting.ExtractorVersion != CurrentGraphExtractorVersion)
 
 	generation := int64(1)
 	if existing != nil && existing.Generation > 0 {
@@ -706,6 +725,20 @@ func SyncGraph(
 		reusedFiles := make(map[string]bool, len(entries))
 		extractedFiles := make(map[string]ExtractedFile, len(entries))
 
+		wsCtx := collectWorkspaceResolutionContext(sb, entries)
+		goModPath = wsCtx.GoModPath
+		goLocalReplaces = mergeGoReplacesAndWork(wsCtx.GoLocalReplaces, wsCtx.GoWorkModules)
+		var prevManifestDigests map[string]string
+		if workingExisting != nil {
+			prevManifestDigests = workingExisting.ResolutionManifestDigests
+		}
+		goWorkChanged := manifestDigestChangedForLanguage(prevManifestDigests, wsCtx.ManifestDigests, "go")
+		tsManifestChanged := manifestDigestChangedForLanguage(prevManifestDigests, wsCtx.ManifestDigests, "tsjs")
+		pyManifestChanged := manifestDigestChangedForLanguage(prevManifestDigests, wsCtx.ManifestDigests, "python")
+		if goWorkChanged {
+			goModChanged = true
+		}
+
 		// Resolve go.mod first so Go import resolution and go_module_context checks are accurate.
 		for _, e := range entries {
 			if e.RelPath != "go.mod" {
@@ -720,7 +753,10 @@ func SyncGraph(
 				break
 			}
 			goModPath = ParseGoModModulePath(data)
-			goLocalReplaces = ParseGoModLocalReplaces(data)
+			goLocalReplaces = mergeGoReplacesAndWork(ParseGoModLocalReplaces(data), wsCtx.GoWorkModules)
+			wsCtx.GoModPath = goModPath
+			wsCtx.GoLocalReplaces = ParseGoModLocalReplaces(data)
+			wsCtx.ManifestDigests[relSlash] = sha
 			goModContextKnown = true
 			cr := cachedRead{
 				sha:      sha,
@@ -787,11 +823,14 @@ func SyncGraph(
 			}
 			if workingExisting != nil && !forceReextract {
 				if prev, ok := workingExisting.Files[rel]; ok &&
+					prev.ExtractorVersion == CurrentGraphExtractorVersion &&
 					prev.ContentDigestVerified &&
 					!prev.Stale &&
 					prev.Size == entry.Size &&
 					prev.ModTimeUnixNano == entry.ModTimeUnixNano &&
 					canReuseGoContext(workingExisting, rel, goModChanged, goModContextKnown, currentGoModCtx) &&
+					!(tsManifestChanged && isTSJSFilePath(rel)) &&
+					!(pyManifestChanged && isPythonFilePath(rel)) &&
 					canReusePythonContext(workingExisting, prevIdx, rel) {
 					reusedFiles[rel] = true
 					continue
@@ -811,7 +850,7 @@ func SyncGraph(
 				size:     info.Size(),
 				modTime:  info.ModTime().UnixNano(),
 			}
-			extractedFiles[relSlash] = extractFileWithGoContext(relSlash, data, goModPath, goLocalReplaces)
+			extractedFiles[relSlash] = extractFileWithContext(relSlash, data, wsCtx)
 		}
 
 		// Hint-only sync has no post-scan final manifest check, so enumeration is NEVER authoritative:
@@ -824,6 +863,9 @@ func SyncGraph(
 			false,
 			forceReextract,
 			goModChanged,
+			tsManifestChanged,
+			pyManifestChanged,
+			wsCtx.ManifestDigests,
 			opts,
 			liveDenyDigest,
 			generation,
@@ -838,6 +880,7 @@ func SyncGraph(
 		graph.Complete = false
 		graph.HintOnly = true
 		graph.SourceSnapshotDigest = ""
+		LinkWorkspaceSemantics(graph, sb)
 		SynthesizeFeatureNodesInGraph(graph, sb)
 		CarryOverAndReconcileHistoricalNodes(graph, workingExisting, sb)
 		purgedCount += PurgeDeniedPaths(graph, sb)
@@ -878,6 +921,18 @@ func SyncGraph(
 		}
 		var preReadGoMod *cachedRead
 
+		wsCtx := collectWorkspaceResolutionContext(sb, entries)
+		var prevManifestDigests map[string]string
+		if workingExisting != nil {
+			prevManifestDigests = workingExisting.ResolutionManifestDigests
+		}
+		goWorkChanged := manifestDigestChangedForLanguage(prevManifestDigests, wsCtx.ManifestDigests, "go")
+		tsManifestChanged := manifestDigestChangedForLanguage(prevManifestDigests, wsCtx.ManifestDigests, "tsjs")
+		pyManifestChanged := manifestDigestChangedForLanguage(prevManifestDigests, wsCtx.ManifestDigests, "python")
+		if goWorkChanged {
+			goModChanged = true
+		}
+
 		// Pre-read go.mod once if present so .go files resolve internal imports accurately.
 		for _, e := range entries {
 			if e.RelPath != "go.mod" {
@@ -896,7 +951,10 @@ func SyncGraph(
 			}
 			capturedManifest[relSlash] = sha
 			goModPath = ParseGoModModulePath(data)
-			goLocalReplaces = ParseGoModLocalReplaces(data)
+			goLocalReplaces = mergeGoReplacesAndWork(ParseGoModLocalReplaces(data), wsCtx.GoWorkModules)
+			wsCtx.GoModPath = goModPath
+			wsCtx.GoLocalReplaces = ParseGoModLocalReplaces(data)
+			wsCtx.ManifestDigests[relSlash] = sha
 			goModContextKnown = true
 			cr := cachedRead{
 				sha:      sha,
@@ -982,10 +1040,13 @@ func SyncGraph(
 			canReuse := false
 			if workingExisting != nil && !forceReextract {
 				if prev, ok := workingExisting.Files[relSlash]; ok &&
+					prev.ExtractorVersion == CurrentGraphExtractorVersion &&
 					prev.ContentDigestVerified &&
 					prev.ContentSHA256 == sha &&
 					!prev.Stale &&
 					canReuseGoContext(workingExisting, relSlash, goModChanged, goModContextKnown, currentGoModCtx) &&
+					!(tsManifestChanged && isTSJSFilePath(relSlash)) &&
+					!(pyManifestChanged && isPythonFilePath(relSlash)) &&
 					canReusePythonContext(workingExisting, prevIdx, relSlash) {
 					canReuse = true
 				}
@@ -994,7 +1055,7 @@ func SyncGraph(
 				reusedFiles[relSlash] = true
 				continue
 			}
-			extractedFiles[relSlash] = extractFileWithGoContext(relSlash, data, goModPath, goLocalReplaces)
+			extractedFiles[relSlash] = extractFileWithContext(relSlash, data, wsCtx)
 		}
 
 		if opts.BeforeFinalManifestCheck != nil {
@@ -1031,6 +1092,9 @@ func SyncGraph(
 				false,
 				forceReextract,
 				goModChanged,
+				tsManifestChanged,
+				pyManifestChanged,
+				wsCtx.ManifestDigests,
 				opts,
 				liveDenyDigest,
 				generation,
@@ -1058,6 +1122,9 @@ func SyncGraph(
 				true,
 				forceReextract,
 				goModChanged,
+				tsManifestChanged,
+				pyManifestChanged,
+				wsCtx.ManifestDigests,
 				opts,
 				liveDenyDigest,
 				generation,
@@ -1085,6 +1152,9 @@ func SyncGraph(
 				false,
 				forceReextract,
 				goModChanged,
+				tsManifestChanged,
+				pyManifestChanged,
+				wsCtx.ManifestDigests,
 				opts,
 				liveDenyDigest,
 				generation,
@@ -1103,6 +1173,7 @@ func SyncGraph(
 		}
 	}
 
+	LinkWorkspaceSemantics(finalGraph, sb)
 	SynthesizeFeatureNodesInGraph(finalGraph, sb)
 	CarryOverAndReconcileHistoricalNodes(finalGraph, workingExisting, sb)
 	purgedCount += PurgeDeniedPaths(finalGraph, sb)
@@ -2109,13 +2180,13 @@ func RevalidateExhaustiveScope(
 		}
 	}
 
-	hasHeuristicCode := false
+	hasNonAuthoritativeCode := false
 	hasFailedGoAST := false
 	hasMarkdownInScope := false
 
 	for p, fs := range g.Files {
-		if fs.ExtractorKind == ExtractorRegexHeuristic {
-			hasHeuristicCode = true
+		if !IsAuthoritativeCodeExtractor(fs.ExtractorKind) && fs.ExtractorKind != ExtractorMarkdown {
+			hasNonAuthoritativeCode = true
 		}
 		if isGoFilePath(p) && fs.ExtractorKind != ExtractorGoAST {
 			hasFailedGoAST = true
@@ -2126,13 +2197,13 @@ func RevalidateExhaustiveScope(
 			if fs.ExtractorKind == ExtractorMarkdown {
 				hasMarkdownInScope = true
 			}
-			if fs.ExtractorKind == ExtractorRegexHeuristic {
-				hasHeuristicCode = true
+			if !IsAuthoritativeCodeExtractor(fs.ExtractorKind) && fs.ExtractorKind != ExtractorMarkdown {
+				hasNonAuthoritativeCode = true
 			}
 		}
 	}
 
-	if hasHeuristicCode {
+	if hasNonAuthoritativeCode {
 		warnings = appendUniqueWarning(warnings, "extractor coverage is heuristic for non-Go files")
 	}
 	if hasFailedGoAST {
@@ -2159,7 +2230,7 @@ func RevalidateExhaustiveScope(
 	exhaustiveConfirmed = graphComplete &&
 		closureValid &&
 		!inventoryDrifted &&
-		!hasHeuristicCode &&
+		!hasNonAuthoritativeCode &&
 		!hasFailedGoAST &&
 		!hasMarkdownInScope
 

@@ -280,6 +280,7 @@ type KnowledgeFileState struct {
 	HintReused            bool      `json:"hint_reused,omitempty"`
 	Stale                 bool      `json:"stale,omitempty"`
 	UnreconciledAddition  bool      `json:"unreconciled_addition,omitempty"`
+	ExtractorVersion      int       `json:"extractor_version,omitempty"`
 	IndexedAt             time.Time `json:"indexed_at"`
 }
 
@@ -313,11 +314,13 @@ type KnowledgeEdge struct {
 
 // ProjectKnowledgeGraph stores the workspace-scoped, deny-policy-filtered structural graph.
 type ProjectKnowledgeGraph struct {
-	WorkspaceHash            string                        `json:"workspace_hash"`
-	WorkspacePath            string                        `json:"workspace_path,omitempty"`
-	Generation               int64                         `json:"generation"`
-	DenyPolicyDigest         string                        `json:"deny_policy_digest,omitempty"`
-	Complete                 bool                          `json:"complete"`
+	WorkspaceHash             string                        `json:"workspace_hash"`
+	WorkspacePath             string                        `json:"workspace_path,omitempty"`
+	Generation                int64                         `json:"generation"`
+	ExtractorVersion          int                           `json:"extractor_version,omitempty"`
+	DenyPolicyDigest          string                        `json:"deny_policy_digest,omitempty"`
+	ResolutionManifestDigests map[string]string             `json:"resolution_manifest_digests,omitempty"`
+	Complete                  bool                          `json:"complete"`
 	HintOnly                 bool                          `json:"hint_only,omitempty"`
 	AuthoritativeEnumeration bool                          `json:"authoritative_enumeration"`
 	SourceSnapshotDigest     string                        `json:"source_snapshot_digest,omitempty"`
@@ -448,21 +451,33 @@ type TestingProfile struct {
 	EpistemicTier      EpistemicTier `json:"epistemic_tier"`
 }
 
+// LanguageCapabilityProfile honestly reports the semantic extraction tier,
+// confidence ceiling, supported relations, and known limitations per language.
+type LanguageCapabilityProfile struct {
+	Language          string   `json:"language"`
+	ExtractorKind     string   `json:"extractor_kind"`
+	FileCount         int      `json:"file_count"`
+	ConfidenceCeiling float64  `json:"confidence_ceiling"`
+	Capabilities      []string `json:"capabilities,omitempty"`
+	Limitations       []string `json:"limitations,omitempty"`
+}
+
 // ProjectUnderstanding is a structured, epistemically stratified synthesis of a workspace.
 type ProjectUnderstanding struct {
-	WorkspaceHash          string               `json:"workspace_hash"`
-	PurposeSummary         string               `json:"purpose_summary,omitempty"`
-	ConfirmedFacts         []UnderstandingClaim `json:"confirmed_facts,omitempty"`
-	DocumentedRequirements []UnderstandingClaim `json:"documented_requirements,omitempty"`
-	InferredRequirements   []UnderstandingClaim `json:"inferred_requirements,omitempty"`
-	UnverifiedAssumptions  []UnderstandingClaim `json:"unverified_assumptions,omitempty"`
-	KnownGaps              []UnderstandingClaim `json:"known_gaps,omitempty"`
-	Modules                []ModuleSummary      `json:"modules,omitempty"`
-	Entrypoints            []string             `json:"entrypoints,omitempty"`
-	APIs                   []KnowledgeNode      `json:"apis,omitempty"`
-	DataModels             []KnowledgeNode      `json:"data_models,omitempty"`
-	TestingProfile         TestingProfile       `json:"testing_profile"`
-	HistoricalDecisions    []CrossSessionRef    `json:"historical_decisions,omitempty"`
+	WorkspaceHash          string                      `json:"workspace_hash"`
+	PurposeSummary         string                      `json:"purpose_summary,omitempty"`
+	ConfirmedFacts         []UnderstandingClaim        `json:"confirmed_facts,omitempty"`
+	DocumentedRequirements []UnderstandingClaim        `json:"documented_requirements,omitempty"`
+	InferredRequirements   []UnderstandingClaim        `json:"inferred_requirements,omitempty"`
+	UnverifiedAssumptions  []UnderstandingClaim        `json:"unverified_assumptions,omitempty"`
+	KnownGaps              []UnderstandingClaim        `json:"known_gaps,omitempty"`
+	Modules                []ModuleSummary             `json:"modules,omitempty"`
+	Entrypoints            []string                    `json:"entrypoints,omitempty"`
+	APIs                   []KnowledgeNode             `json:"apis,omitempty"`
+	DataModels             []KnowledgeNode             `json:"data_models,omitempty"`
+	TestingProfile         TestingProfile              `json:"testing_profile"`
+	LanguageCapabilities   []LanguageCapabilityProfile `json:"language_capabilities,omitempty"`
+	HistoricalDecisions    []CrossSessionRef           `json:"historical_decisions,omitempty"`
 	ClosureVerified        bool                 `json:"closure_verified"`
 	InventoryDrifted       bool                 `json:"inventory_drifted"`
 	StalePaths             []string             `json:"stale_paths,omitempty"`

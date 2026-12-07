@@ -152,7 +152,7 @@ func warningMentionsDeniedPath(w string, deniedPaths []string) bool {
 
 func isCodeModuleFile(relPath string, fs types.KnowledgeFileState) bool {
 	switch fs.ExtractorKind {
-	case ExtractorGoAST, ExtractorRegexHeuristic:
+	case ExtractorGoAST, ExtractorTSJSParser, ExtractorPythonParser, ExtractorRegexHeuristic:
 		return true
 	case ExtractorMetadataOnly:
 		return isGoFilePath(relPath)
@@ -418,19 +418,29 @@ func buildSafeGraphView(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph) saf
 			continue
 		}
 
-		if strings.HasPrefix(e.ToID, "module:") {
-			toMod := normalizeSlashPath(strings.TrimPrefix(e.ToID, "module:"))
+		resolvedToID := e.ToID
+		if e.Kind == types.EdgeImports {
+			if projected, ok := resolveProjectedModuleTargetID(sb, e, view.safeNodes, view.safeFiles); ok && projected != "" {
+				resolvedToID = projected
+			}
+		}
+		if isSensitiveEdgeEndpoint(sb, resolvedToID) {
+			continue
+		}
+		if strings.HasPrefix(resolvedToID, "module:") {
+			toMod := normalizeSlashPath(strings.TrimPrefix(resolvedToID, "module:"))
 			if isSensitiveModule(sb, toMod) {
 				continue
 			}
 			if _, ok := view.modules[toMod]; !ok {
 				continue
 			}
-		} else if _, ok := view.safeNodes[e.ToID]; !ok {
+		} else if _, ok := view.safeNodes[resolvedToID]; !ok {
 			continue
 		}
 
 		cp := types.CloneKnowledgeEdge(e)
+		cp.ToID = resolvedToID
 		if len(cp.Metadata) > 0 {
 			stripSensitiveMetadataMap(sb, cp.Metadata)
 			redMeta := make(map[string]string, len(cp.Metadata))
@@ -1075,7 +1085,7 @@ func BuildUnderstanding(
 			case ExtractorMarkdown:
 				hasMarkdown = true
 				allAuthoritative = false
-			case ExtractorRegexHeuristic:
+			case ExtractorRegexHeuristic, ExtractorTSJSParser, ExtractorPythonParser:
 				hasHeuristic = true
 				allAuthoritative = false
 			case ExtractorManifest:
@@ -1475,7 +1485,7 @@ func BuildUnderstanding(
 	var heuristicFiles []string
 	var failedGoFiles []string
 	for p, fs := range view.safeFiles {
-		if fs.ExtractorKind == ExtractorRegexHeuristic {
+		if fs.ExtractorKind == ExtractorRegexHeuristic || fs.ExtractorKind == ExtractorTSJSParser || fs.ExtractorKind == ExtractorPythonParser {
 			heuristicFiles = append(heuristicFiles, p)
 		}
 		if isGoFilePath(p) && fs.ExtractorKind != ExtractorGoAST {
@@ -1690,6 +1700,7 @@ func BuildUnderstanding(
 		APIs:                   apis,
 		DataModels:             dataModels,
 		TestingProfile:         testingProfile,
+		LanguageCapabilities:   BuildLanguageCapabilities(g, sb),
 		HistoricalDecisions:    historicalDecisions,
 		ClosureVerified:        closureValid && !focusEmptyAfterFilter,
 		InventoryDrifted:       inventoryDrifted,

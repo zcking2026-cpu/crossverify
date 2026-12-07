@@ -24,6 +24,8 @@ import (
 
 const (
 	ExtractorGoAST          = "go_ast"
+	ExtractorTSJSParser     = "ts_js_lexical_parser"
+	ExtractorPythonParser   = "python_indent_parser"
 	ExtractorRegexHeuristic = "regex_heuristic"
 	ExtractorManifest       = "manifest"
 	ExtractorMarkdown       = "markdown"
@@ -671,6 +673,13 @@ func ExtractFile(relPath string, data []byte, goModulePath string) ExtractedFile
 }
 
 func extractFileWithGoContext(relPath string, data []byte, goModulePath string, goLocalReplaces map[string]string) ExtractedFile {
+	return extractFileWithContext(relPath, data, WorkspaceResolutionContext{
+		GoModPath:       goModulePath,
+		GoLocalReplaces: goLocalReplaces,
+	})
+}
+
+func extractFileWithContext(relPath string, data []byte, wsCtx WorkspaceResolutionContext) ExtractedFile {
 	norm := normalizeSlashPath(relPath)
 	base := path.Base(norm)
 	lowBase := strings.ToLower(base)
@@ -679,6 +688,8 @@ func extractFileWithGoContext(relPath string, data []byte, goModulePath string, 
 	switch lowBase {
 	case "go.mod":
 		return extractGoMod(norm, data)
+	case "go.work":
+		return extractGoWork(norm, data)
 	case "package.json":
 		return extractPackageJSON(norm, data)
 	case "cargo.toml":
@@ -686,16 +697,20 @@ func extractFileWithGoContext(relPath string, data []byte, goModulePath string, 
 	case "pyproject.toml":
 		return extractPyProjectTOML(norm, data)
 	}
+	if strings.HasPrefix(lowBase, "requirements") && strings.HasSuffix(lowBase, ".txt") {
+		return extractRequirementsTxt(norm, data)
+	}
 
 	switch ext {
 	case ".go":
-		return extractGo(norm, data, goModulePath, goLocalReplaces)
+		mergedReplaces := mergeGoReplacesAndWork(wsCtx.GoLocalReplaces, wsCtx.GoWorkModules)
+		return extractGo(norm, data, wsCtx.GoModPath, mergedReplaces)
 	case ".js", ".jsx", ".mjs", ".cjs":
-		return extractJSTS(norm, data, "javascript")
+		return extractJSTSWithContext(norm, data, "javascript", wsCtx.TSJS)
 	case ".ts", ".tsx", ".mts", ".cts":
-		return extractJSTS(norm, data, "typescript")
+		return extractJSTSWithContext(norm, data, "typescript", wsCtx.TSJS)
 	case ".py":
-		return extractPython(norm, data)
+		return extractPythonIndentParser(norm, data)
 	case ".rs":
 		return extractRust(norm, data)
 	case ".java":
@@ -706,6 +721,58 @@ func extractFileWithGoContext(relPath string, data []byte, goModulePath string, 
 		return extractMarkdown(norm, data)
 	default:
 		return extractMetadataOnly(norm, ext)
+	}
+}
+
+func mergeGoReplacesAndWork(replaces, workMods map[string]string) map[string]string {
+	if len(replaces) == 0 && len(workMods) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(replaces)+len(workMods))
+	for k, v := range workMods {
+		out[k] = v
+	}
+	for k, v := range replaces {
+		out[k] = v
+	}
+	return out
+}
+
+func extractGoWork(relPath string, data []byte) ExtractedFile {
+	modDir := moduleDirForPath(relPath)
+	fileID := "file:" + relPath
+	projID := "project:go:work:" + relPath
+	useDirs := ParseGoWorkUseDirs(data)
+	nodes := []types.KnowledgeNode{
+		{
+			ID:          fileID,
+			Kind:        types.NodeFile,
+			Name:        path.Base(relPath),
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"language": "manifest", "manifest_kind": "go_work"}),
+		},
+		{
+			ID:          projID,
+			Kind:        types.NodeProject,
+			Name:        "go.work",
+			Module:      modDir,
+			Path:        relPath,
+			SourcePaths: normalizeSourcePaths(relPath),
+			Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "go", "manifest_kind": "go_work", "use_dirs": strings.Join(useDirs, ",")}),
+		},
+	}
+	edges := []types.KnowledgeEdge{
+		makeEdge(types.EdgeDefines, fileID, projID, relPath, 1.0, map[string]string{"extractor": ExtractorManifest}),
+	}
+	return ExtractedFile{
+		Path:          relPath,
+		Language:      "manifest",
+		ExtractorKind: ExtractorManifest,
+		Module:        modDir,
+		Nodes:         nodes,
+		Edges:         edges,
 	}
 }
 
@@ -955,7 +1022,17 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 						if route, ok := stringLiteralValue(expr.Args[0]); ok && route != "" {
 							cleanRoute := sanitizeText(route, 256)
 							if cleanRoute != "" {
-								recordAPI("http", cleanRoute, fmt.Sprintf("%s(%s)", cleanSel, cleanRoute), line, map[string]string{"handler_call": cleanSel})
+								meta := map[string]string{
+									"handler_call": cleanSel,
+									"route":        normalizeHTTPServiceRoute(cleanRoute),
+									"extractor":    ExtractorGoAST,
+								}
+								if len(expr.Args) >= 2 {
+									if hSym := goExprSymbolName(expr.Args[len(expr.Args)-1]); hSym != "" {
+										meta["handler_symbol"] = hSym
+									}
+								}
+								recordAPI("http", cleanRoute, fmt.Sprintf("%s(%s)", cleanSel, cleanRoute), line, meta)
 							}
 						}
 					}
@@ -1034,6 +1111,13 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 
 			if isTestFunc {
 				testID := fmt.Sprintf("test:%s:%s", relPath, name)
+				tMeta := map[string]string{"language": "go", "test_kind": goTestKind(rawName), "extractor": ExtractorGoAST}
+				if d.Body != nil {
+					tCalls, _, _, _ := inspectGoFuncBody(d.Body, "", rawName)
+					if len(tCalls) > 0 {
+						tMeta["test_calls"] = strings.Join(tCalls, ",")
+					}
+				}
 				nodes = append(nodes, types.KnowledgeNode{
 					ID:          testID,
 					Kind:        types.NodeTest,
@@ -1045,11 +1129,11 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 					Exported:    exported,
 					Summary:     summary,
 					SourcePaths: normalizeSourcePaths(relPath),
-					Metadata:    sanitizeMetadata(map[string]string{"language": "go", "test_kind": goTestKind(rawName)}),
+					Metadata:    sanitizeMetadata(tMeta),
 				})
 				edges = append(edges,
-					makeEdge(types.EdgeDefines, fileID, testID, relPath, 1.0, nil),
-					makeEdge(types.EdgeTests, testID, modID, relPath, 1.0, nil),
+					makeEdge(types.EdgeDefines, fileID, testID, relPath, 1.0, map[string]string{"extractor": ExtractorGoAST}),
+					makeEdge(types.EdgeTests, testID, modID, relPath, 1.0, map[string]string{"extractor": ExtractorGoAST}),
 				)
 			} else {
 				funcID := fmt.Sprintf("func:%s:%s", relPath, name)
@@ -1058,9 +1142,25 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 				} else if name == "init" || name == "_" {
 					funcID = fmt.Sprintf("func:%s:%s@L%d", relPath, name, line)
 				}
-				meta := map[string]string{"language": "go"}
+				meta := map[string]string{"language": "go", "extractor": ExtractorGoAST}
 				if recv != "" {
 					meta["receiver"] = recv
+				}
+				if d.Body != nil {
+					recvIdent := goReceiverIdentName(d.Recv)
+					rawCalls, indirectCalls, stateTargets, httpTargets := inspectGoFuncBody(d.Body, recvIdent, rawName)
+					if len(rawCalls) > 0 {
+						meta["raw_calls"] = strings.Join(rawCalls, ",")
+					}
+					if len(indirectCalls) > 0 {
+						meta["indirect_calls"] = strings.Join(indirectCalls, ",")
+					}
+					if len(stateTargets) > 0 {
+						meta["state_targets"] = strings.Join(stateTargets, ",")
+					}
+					if len(httpTargets) > 0 {
+						meta["http_client_targets"] = strings.Join(httpTargets, ",")
+					}
 				}
 				nodes = append(nodes, types.KnowledgeNode{
 					ID:          funcID,
@@ -1075,7 +1175,7 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 					SourcePaths: normalizeSourcePaths(relPath),
 					Metadata:    sanitizeMetadata(meta),
 				})
-				edges = append(edges, makeEdge(types.EdgeDefines, fileID, funcID, relPath, 1.0, nil))
+				edges = append(edges, makeEdge(types.EdgeDefines, fileID, funcID, relPath, 1.0, map[string]string{"extractor": ExtractorGoAST}))
 			}
 
 			if !isTestFile && d.Body != nil {
@@ -1090,19 +1190,43 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 					if !ok || ts.Name == nil || !ast.IsExported(ts.Name.Name) {
 						continue
 					}
+					exportedType := true
 					typeKind := ""
-					switch ts.Type.(type) {
+					tMeta := map[string]string{"language": "go", "extractor": ExtractorGoAST}
+					switch tt := ts.Type.(type) {
 					case *ast.StructType:
 						typeKind = "struct"
+						fields, embedded := extractGoStructDetails(tt)
+						if len(fields) > 0 {
+							tMeta["fields"] = strings.Join(fields, ",")
+						}
+						if len(embedded) > 0 {
+							tMeta["embedded_types"] = strings.Join(embedded, ",")
+						}
 					case *ast.InterfaceType:
 						typeKind = "interface"
+						methods, embedded := extractGoInterfaceDetails(tt)
+						if len(methods) > 0 {
+							tMeta["methods"] = strings.Join(methods, ",")
+						}
+						if len(embedded) > 0 {
+							tMeta["embedded_types"] = strings.Join(embedded, ",")
+						}
 					default:
-						continue
+						if !exportedType {
+							continue
+						}
+						if ts.Assign.IsValid() {
+							typeKind = "type_alias"
+						} else {
+							continue
+						}
 					}
 					typeName := sanitizeIdentifier(ts.Name.Name)
 					if typeName == "" {
 						continue
 					}
+					tMeta["type_kind"] = typeKind
 					line := fset.Position(ts.Pos()).Line
 					doc := ts.Doc
 					if doc == nil {
@@ -1117,12 +1241,12 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 						Path:        relPath,
 						Line:        line,
 						Signature:   formatGoTypeSignature(typeName, ts.Type),
-						Exported:    true,
+						Exported:    exportedType,
 						Summary:     goDocSummary(doc),
 						SourcePaths: normalizeSourcePaths(relPath),
-						Metadata:    sanitizeMetadata(map[string]string{"language": "go", "type_kind": typeKind}),
+						Metadata:    sanitizeMetadata(tMeta),
 					})
-					edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 1.0, nil))
+					edges = append(edges, makeEdge(types.EdgeDefines, fileID, modelID, relPath, 1.0, map[string]string{"extractor": ExtractorGoAST}))
 				}
 			case token.VAR:
 				if !isTestFile {
@@ -1158,6 +1282,203 @@ func goDocSummary(doc *ast.CommentGroup) string {
 		return ""
 	}
 	return sanitizeText(doc.Text(), maxExtractedSummaryBytes)
+}
+
+func goReceiverIdentName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 || len(recv.List[0].Names) == 0 {
+		return ""
+	}
+	return recv.List[0].Names[0].Name
+}
+
+func goExprSymbolName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return sanitizeIdentifier(e.Name)
+	case *ast.SelectorExpr:
+		if x, ok := e.X.(*ast.Ident); ok {
+			return sanitizeIdentifier(x.Name + "." + e.Sel.Name)
+		}
+		return sanitizeIdentifier(e.Sel.Name)
+	case *ast.StarExpr:
+		return goExprSymbolName(e.X)
+	case *ast.IndexExpr:
+		return goExprSymbolName(e.X)
+	case *ast.IndexListExpr:
+		return goExprSymbolName(e.X)
+	default:
+		return ""
+	}
+}
+
+func extractGoStructDetails(st *ast.StructType) (fields []string, embedded []string) {
+	if st == nil || st.Fields == nil {
+		return nil, nil
+	}
+	fieldSeen := map[string]bool{}
+	embSeen := map[string]bool{}
+	for _, f := range st.Fields.List {
+		if len(f.Names) == 0 {
+			if emb := goExprSymbolName(f.Type); emb != "" && !embSeen[emb] {
+				embSeen[emb] = true
+				embedded = append(embedded, emb)
+			}
+			continue
+		}
+		for _, n := range f.Names {
+			if name := sanitizeIdentifier(n.Name); name != "" && !fieldSeen[name] {
+				fieldSeen[name] = true
+				fields = append(fields, name)
+			}
+		}
+	}
+	sort.Strings(fields)
+	sort.Strings(embedded)
+	if len(fields) > 24 {
+		fields = fields[:24]
+	}
+	return fields, embedded
+}
+
+func extractGoInterfaceDetails(it *ast.InterfaceType) (methods []string, embedded []string) {
+	if it == nil || it.Methods == nil {
+		return nil, nil
+	}
+	methSeen := map[string]bool{}
+	embSeen := map[string]bool{}
+	for _, m := range it.Methods.List {
+		if len(m.Names) == 0 {
+			if emb := goExprSymbolName(m.Type); emb != "" && !embSeen[emb] {
+				embSeen[emb] = true
+				embedded = append(embedded, emb)
+			}
+			continue
+		}
+		for _, n := range m.Names {
+			if name := sanitizeIdentifier(n.Name); name != "" && !methSeen[name] {
+				methSeen[name] = true
+				methods = append(methods, name)
+			}
+		}
+	}
+	sort.Strings(methods)
+	sort.Strings(embedded)
+	return methods, embedded
+}
+
+var goBuiltinSkip = map[string]bool{
+	"append": true, "cap": true, "clear": true, "close": true, "complex": true, "copy": true,
+	"delete": true, "imag": true, "len": true, "make": true, "max": true, "min": true,
+	"new": true, "panic": true, "print": true, "println": true, "real": true, "recover": true,
+	"string": true, "byte": true, "rune": true, "int": true, "int64": true, "uint64": true,
+	"float64": true, "bool": true, "error": true, "any": true,
+}
+
+func inspectGoFuncBody(body *ast.BlockStmt, recvIdent, selfName string) (calls, indirectCalls, stateTargets, httpTargets []string) {
+	if body == nil {
+		return nil, nil, nil, nil
+	}
+	callSeen := map[string]bool{}
+	indSeen := map[string]bool{}
+	stateSeen := map[string]bool{}
+	httpSeen := map[string]bool{}
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			sym := goExprSymbolName(node.Fun)
+			if sym != "" && sym != selfName && !goBuiltinSkip[sym] {
+				callSeen[sym] = true
+			}
+			// Outbound HTTP client calls (http.Get/Post/Head/NewRequest/NewRequestWithContext).
+			sel := callSelectorName(node.Fun)
+			switch sel {
+			case "Get", "Post", "PostForm", "Head":
+				if len(node.Args) >= 1 {
+					if rawURL, ok := stringLiteralValue(node.Args[0]); ok {
+						if norm := normalizeHTTPServiceRoute(rawURL); norm != "" {
+							httpSeen[norm] = true
+						}
+					}
+				}
+			case "NewRequest":
+				if len(node.Args) >= 2 {
+					if rawURL, ok := stringLiteralValue(node.Args[1]); ok {
+						if norm := normalizeHTTPServiceRoute(rawURL); norm != "" {
+							httpSeen[norm] = true
+						}
+					}
+				}
+			case "NewRequestWithContext":
+				if len(node.Args) >= 3 {
+					if rawURL, ok := stringLiteralValue(node.Args[2]); ok {
+						if norm := normalizeHTTPServiceRoute(rawURL); norm != "" {
+							httpSeen[norm] = true
+						}
+					}
+				}
+			}
+			// Callback/function-value indirect arguments (e.g. HandleFunc("/x", fn), Do(cb)).
+			for _, arg := range node.Args {
+				if argSym := goExprSymbolName(arg); argSym != "" && argSym != selfName && !goBuiltinSkip[argSym] {
+					if _, isIdent := arg.(*ast.Ident); isIdent && len(argSym) >= 2 && argSym[0] >= 'A' && argSym[0] <= 'Z' {
+						indSeen[argSym] = true
+					} else if selArg, ok := arg.(*ast.SelectorExpr); ok && selArg.Sel != nil && ast.IsExported(selArg.Sel.Name) {
+						indSeen[argSym] = true
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if node.Tok == token.ASSIGN || node.Tok == token.ADD_ASSIGN || node.Tok == token.SUB_ASSIGN {
+				for _, lhs := range node.Lhs {
+					switch l := lhs.(type) {
+					case *ast.SelectorExpr:
+						if recvIdent != "" {
+							if x, ok := l.X.(*ast.Ident); ok && x.Name == recvIdent && l.Sel != nil {
+								stateSeen[l.Sel.Name] = true
+							}
+						} else if l.Sel != nil {
+							stateSeen[l.Sel.Name] = true
+						}
+					case *ast.IndexExpr:
+						if sel, ok := l.X.(*ast.SelectorExpr); ok && sel.Sel != nil {
+							stateSeen[sel.Sel.Name] = true
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	for k := range callSeen {
+		calls = append(calls, k)
+	}
+	for k := range indSeen {
+		if !callSeen[k] {
+			indirectCalls = append(indirectCalls, k)
+		}
+	}
+	for k := range stateSeen {
+		stateTargets = append(stateTargets, k)
+	}
+	for k := range httpSeen {
+		httpTargets = append(httpTargets, k)
+	}
+	sort.Strings(calls)
+	sort.Strings(indirectCalls)
+	sort.Strings(stateTargets)
+	sort.Strings(httpTargets)
+	if len(calls) > 24 {
+		calls = calls[:24]
+	}
+	if len(indirectCalls) > 12 {
+		indirectCalls = indirectCalls[:12]
+	}
+	if len(stateTargets) > 12 {
+		stateTargets = stateTargets[:12]
+	}
+	return calls, indirectCalls, stateTargets, httpTargets
 }
 
 func goTestKind(name string) string {
