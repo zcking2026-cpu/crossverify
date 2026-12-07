@@ -484,6 +484,9 @@ func (tc *tasksCoordinator) planTask(
 			replayed    bool
 		)
 		updatedCS, err := tc.collab.UpdateTxCAS(auditID, preCS.Revision, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
 				return rerr
 			} else if ok {
@@ -1023,6 +1026,9 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			CompletedAt:            &failAt,
 		}
 		if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			cIdx := findTaskIdxByID(st.Tasks, taskID)
 			if cIdx < 0 {
 				return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
@@ -1104,6 +1110,9 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			var updatedTask *types.ImprovementTask
 			var replayed bool
 			updatedCS, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+				if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+					return err
+				}
 				if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
 					return rerr
 				} else if ok {
@@ -1256,6 +1265,9 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 
 	markPromotionInterruptedInCollab := func(reason string) {
 		_, _ = tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			cIdx := findTaskIdxByID(st.Tasks, taskID)
 			if cIdx < 0 {
 				return nil
@@ -1277,6 +1289,9 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	}
 
 	if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
 		if st.ActiveAttempt != nil {
 			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
 		}
@@ -1329,6 +1344,9 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 
 	var updatedTask *types.ImprovementTask
 	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
 		cIdx := findTaskIdxByID(st.Tasks, taskID)
 		if cIdx < 0 {
 			return fmt.Errorf("improvement task %q disappeared after promotion", taskID)
@@ -1465,6 +1483,9 @@ func (tc *tasksCoordinator) pauseTask(
 			replayed      bool
 		)
 		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
 				return rerr
 			} else if ok {
@@ -1574,6 +1595,9 @@ func (tc *tasksCoordinator) cancelTask(
 			replayed         bool
 		)
 		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
 				return rerr
 			} else if ok {
@@ -2013,6 +2037,9 @@ func (tc *tasksCoordinator) rollbackTask(
 			replayed     bool
 		)
 		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
 				return rerr
 			} else if ok {

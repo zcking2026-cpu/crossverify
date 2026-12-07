@@ -136,6 +136,41 @@ func ensureLiveSessionInStore(store *session.Store, auditID string) error {
 	return nil
 }
 
+func claimCollabAttemptIfLive(
+	store *session.Store,
+	collabStore *session.CollabStore,
+	auditID string,
+	kind types.CollabAttemptKind,
+	threadID, taskID string,
+	activeState types.CollaborationState,
+) (*persistence.CollabState, string, error) {
+	if store == nil {
+		return nil, "", errors.New("session store is not initialized")
+	}
+	if collabStore == nil {
+		return nil, "", errors.New("collaboration store is not initialized")
+	}
+	var (
+		claimed   *persistence.CollabState
+		attemptID string
+	)
+	err := store.WithAuditLock(auditID, func() error {
+		if err := ensureLiveSessionInStore(store, auditID); err != nil {
+			return err
+		}
+		var cerr error
+		claimed, attemptID, cerr = collabStore.ClaimCollabAttempt(auditID, kind, threadID, taskID, activeState)
+		return cerr
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("audit %s is no longer active in live store (archived or deleted): %w", auditID, err)
+		}
+		return nil, "", err
+	}
+	return claimed, attemptID, nil
+}
+
 func (dc *decisionCoordinator) loadOrDeriveCollab(auditID string, sess *persistence.Session, allowUncreated bool) (*persistence.CollabState, error) {
 	cs, err := dc.collab.Load(auditID)
 	if err == nil && cs != nil {

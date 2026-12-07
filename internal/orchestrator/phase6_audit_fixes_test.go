@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,9 +14,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"crossverify/internal/collab"
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
@@ -693,5 +697,491 @@ func TestPhase6Audit2F003AndF004TaskDecisionScopeValidationAndProjection(t *test
 	deniedNodeID := "decision:" + stResp.AuditID + ":" + decDeniedResp.Decision.ID
 	if _, leaked := kgAfterDenied.Graph.Nodes[deniedNodeID]; leaked {
 		t.Fatalf("denied-path task decision %q leaked into KG nodes", deniedNodeID)
+	}
+}
+
+// TestPhase6Audit1F007DiscussWriterAbortsAfterGCArchivesAudit verifies that Discuss
+// writers fail closed without stranding an orphaned collab/<auditID>.json sidecar when
+// Session GC has archived the audit (both before Discuss begins and in the race after
+// session snapshot load before UpdateTx/ClaimCollabAttempt fires).
+func TestPhase6Audit1F007DiscussWriterAbortsAfterGCArchivesAudit(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{
+		"go.mod": "module example.com/gc_discuss\n\ngo 1.24\n",
+		"app.go": "package app\nfunc Run() {}\n",
+	})
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "issue in app.go",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "run", Status: "PARTIAL", Evidence: "app.go:1"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{
+					{ID: "F-1", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "app.go:2", Summary: "Empty body"},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
+	})
+
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	startAndAge := func(obj string) string {
+		stResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     obj,
+			AuditType:     types.AuditCodeDelivery,
+			DeliveryMode:  types.DeliveryPreCommit,
+			Models:        []string{"claude-opus"},
+			CallerFamily:  "google",
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit(%s): %v", obj, err)
+		}
+		if _, err := store.Update(stResp.AuditID, func(s *persistence.Session) error {
+			s.UpdatedAt = time.Now().UTC().Add(-48 * time.Hour)
+			return nil
+		}); err != nil {
+			t.Fatalf("age audit %s: %v", stResp.AuditID, err)
+		}
+		return stResp.AuditID
+	}
+
+	// 1. Expired session archived by Session GC before svc.Discuss is called.
+	auditID1 := startAndAge("Discuss after GC archive")
+	gcRep1, err := session.RunSessionGC(sessionsDir, session.GCOptions{
+		MaxAge:  time.Hour,
+		Archive: true,
+		Now:     time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("RunSessionGC(1): %v", err)
+	}
+	if !slices.Contains(gcRep1.Archived, auditID1) {
+		t.Fatalf("expected RunSessionGC to archive %s, got Archived=%v Pinned=%+v", auditID1, gcRep1.Archived, gcRep1.Pinned)
+	}
+	if _, err := svc.collabStore.LoadArtifactFree(auditID1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no live collab sidecar after GC archive, got err=%v", err)
+	}
+
+	if _, derr := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:  "start",
+		AuditID: auditID1,
+		Topic:   "Late discuss after GC",
+		Message: "Attempt late start",
+	}, nil); derr == nil || !strings.Contains(derr.Error(), "no longer active in live store") {
+		t.Fatalf("expected Discuss after GC to fail with 'no longer active in live store', got %v", derr)
+	}
+	if _, err := svc.collabStore.LoadArtifactFree(auditID1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Discuss(start) after GC stranded orphaned collab sidecar: err=%v", err)
+	}
+
+	// 2. Race: Discuss handler already loaded session snapshot BEFORE GC archived it, then UpdateTx/ClaimCollabAttempt fires.
+	auditID2 := startAndAge("Discuss race with GC archive")
+	preSess2, err := store.Load(auditID2)
+	if err != nil {
+		t.Fatalf("store.Load before GC: %v", err)
+	}
+	gcRep2, err := session.RunSessionGC(sessionsDir, session.GCOptions{
+		MaxAge:  time.Hour,
+		Archive: true,
+		Now:     time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("RunSessionGC(2): %v", err)
+	}
+	if !slices.Contains(gcRep2.Archived, auditID2) {
+		t.Fatalf("expected RunSessionGC to archive %s, got Archived=%v Pinned=%+v", auditID2, gcRep2.Archived, gcRep2.Pinned)
+	}
+	if _, err := svc.collabStore.LoadArtifactFree(auditID2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no live collab sidecar after GC archive (2), got err=%v", err)
+	}
+
+	if _, herr := svc.discuss.handleStart(ctx, preSess2, transport.DiscussRequest{
+		Action:  "start",
+		AuditID: auditID2,
+		Topic:   "Race discuss start",
+		Message: "Should abort inside UpdateTx",
+	}, nil, "", "", "", "full", nil); herr == nil || !strings.Contains(herr.Error(), "no longer active in live store") {
+		t.Fatalf("expected handleStart race after GC to fail with 'no longer active in live store', got %v", herr)
+	}
+	if _, err := svc.collabStore.LoadArtifactFree(auditID2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("handleStart race stranded orphaned collab sidecar: err=%v", err)
+	}
+
+	if _, rerr := svc.discuss.handleRespondOrRebut(ctx, preSess2, "respond", transport.DiscussRequest{
+		Action:   "respond",
+		AuditID:  auditID2,
+		ThreadID: "thr_missing",
+		Message:  "Race respond",
+	}, nil, "", "", "", "full", nil); rerr == nil || !strings.Contains(rerr.Error(), "no longer active in live store") {
+		t.Fatalf("expected handleRespondOrRebut race after GC to fail with 'no longer active in live store', got %v", rerr)
+	}
+	if _, err := svc.collabStore.LoadArtifactFree(auditID2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("handleRespondOrRebut race stranded orphaned collab sidecar: err=%v", err)
+	}
+
+	if _, serr := svc.discuss.handleSummarize(preSess2, "thr_missing", "", "", "", "full"); serr == nil || !strings.Contains(serr.Error(), "no longer active in live store") {
+		t.Fatalf("expected handleSummarize race after GC to fail with 'no longer active in live store', got %v", serr)
+	}
+	if _, err := svc.collabStore.LoadArtifactFree(auditID2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("handleSummarize race stranded orphaned collab sidecar: err=%v", err)
+	}
+
+	if _, perr := svc.discuss.handlePark(preSess2, transport.DiscussRequest{
+		Action:   "park",
+		AuditID:  auditID2,
+		ThreadID: "thr_missing",
+		Reason:   "Race park",
+	}, "", "", "", "full"); perr == nil || !strings.Contains(perr.Error(), "no longer active in live store") {
+		t.Fatalf("expected handlePark race after GC to fail with 'no longer active in live store', got %v", perr)
+	}
+	if _, err := svc.collabStore.LoadArtifactFree(auditID2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("handlePark race stranded orphaned collab sidecar: err=%v", err)
+	}
+}
+
+// TestPhase6Audit2F002ReadOnlyBlocksFixtureWritingCommandsAcrossAllEntryPoints verifies
+// that Read-only (advisory) mode — both via operator config autonomy.mode=advisory and
+// via request-tightened autonomy_mode=advisory on a collaborative operator config —
+// strips or refuses live-workspace verify commands across StartAudit, Reverify, Baseline,
+// Discuss, and Findings(validate), while leaving collaborative mode unaffected.
+func TestPhase6Audit2F002ReadOnlyBlocksFixtureWritingCommandsAcrossAllEntryPoints(t *testing.T) {
+	cases := []struct {
+		name              string
+		cfgAutonomy       string
+		reqAutonomy       string
+		expectReadOnly    bool
+		runStandaloneBase bool
+	}{
+		{
+			name:              "operator_advisory_mode",
+			cfgAutonomy:       config.AutonomyModeAdvisory,
+			reqAutonomy:       "",
+			expectReadOnly:    true,
+			runStandaloneBase: true,
+		},
+		{
+			name:              "request_tightened_advisory_mode",
+			cfgAutonomy:       config.AutonomyModeCollaborative,
+			reqAutonomy:       config.AutonomyModeAdvisory,
+			expectReadOnly:    true,
+			runStandaloneBase: false,
+		},
+		{
+			name:              "default_collaborative_mode_keeps_commands",
+			cfgAutonomy:       config.AutonomyModeCollaborative,
+			reqAutonomy:       "",
+			expectReadOnly:    false,
+			runStandaloneBase: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			initTestGitWorkspace(t, ws, map[string]string{
+				"go.mod": "module example.com/ro_cmd_guard\n\ngo 1.24\n",
+				"app.go": "package app\nfunc Run() bool { return true }\n",
+				"app_test.go": `package app
+import (
+	"os"
+	"testing"
+)
+func TestWriteFixture(t *testing.T) {
+	if err := os.WriteFile("live_mutated.txt", []byte("mutated\n"), 0o600); err != nil {
+		t.Fatalf("write live_mutated.txt: %v", err)
+	}
+}
+`,
+				"requirements.md": "1. Ensure Run returns true.\n",
+			})
+			sentinelPath := filepath.Join(ws, "live_mutated.txt")
+			assertNoLiveMutation := func(step string) {
+				t.Helper()
+				if _, err := os.Stat(sentinelPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s mutated live workspace (%s exists or stat err=%v)", step, sentinelPath, err)
+				}
+			}
+
+			cfg := testConfig()
+			cfg.Autonomy.Mode = tc.cfgAutonomy
+			addTrustedVerifyCmdsForWS(t, cfg, ws, map[string]types.VerifyCommand{
+				"write_fixture": {Cmd: []string{"go", "test", "-count=1", "./..."}, TimeoutSeconds: 30},
+			})
+
+			sessionsDir := t.TempDir()
+			store, err := session.NewStore(sessionsDir)
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			var mu sync.Mutex
+			seenCmdIDsByPhase := map[string][]string{}
+			seenStatusByPhase := map[string]string{}
+			recordCmdCheck := func(phase string, req engine.RoundRequest) error {
+				mu.Lock()
+				seenCmdIDsByPhase[phase] = req.Sandbox.TrustedCommandIDs()
+				mu.Unlock()
+				if tc.expectReadOnly {
+					execRes, rerr := req.Sandbox.RunVerifyCommand(context.Background(), "write_fixture")
+					if rerr != nil {
+						return rerr
+					}
+					mu.Lock()
+					seenStatusByPhase[phase] = execRes.Status
+					mu.Unlock()
+				}
+				return nil
+			}
+
+			reg := engine.NewRegistry()
+			reg.Register(&fakeEngine{
+				handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+					if req.ReviewerAlias == "baseline" {
+						if rerr := recordCmdCheck("baseline", req); rerr != nil {
+							return engine.RoundOutcome{}, rerr
+						}
+						payload := `{"summary":"bsl","items":[{"id":"REQ-001","title":"Check Run","description":"Ensure Run returns true","class":"EXPLICIT"}]}`
+						if req.Validator != nil {
+							vr := req.Validator(engine.TurnValidationInput{Round: 1, Turn: 1, MaxTurns: req.MaxTurns, RawAssistantText: payload})
+							if !vr.Accepted || vr.FatalErr != nil {
+								return engine.RoundOutcome{}, fmt.Errorf("baseline validator: %v", vr.FatalErr)
+							}
+						}
+						return engine.RoundOutcome{FinalTurn: 1, RawAssistantText: payload, UsedModel: req.Target, TurnsUsed: 1}, nil
+					}
+					if strings.Contains(req.UserPrompt, "Discussion Thread") || strings.Contains(req.SystemPrompt, "DEBATE") {
+						if rerr := recordCmdCheck("discuss", req); rerr != nil {
+							return engine.RoundOutcome{}, rerr
+						}
+						turn := &collab.DebateTurnOutput{
+							Stance:            types.StanceDefend,
+							Content:           "Finding remains open pending verification.",
+							ConclusionChanged: false,
+						}
+						return fakeValidatedDebateOutcome(req, turn, nil, nil)
+					}
+
+					phase := "start"
+					if req.Round > 1 {
+						phase = "reverify"
+					}
+					if rerr := recordCmdCheck(phase, req); rerr != nil {
+						return engine.RoundOutcome{}, rerr
+					}
+
+					ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+					if req.Round == 1 {
+						res := &types.RoundResult{
+							Verdict:            types.VerdictFail,
+							Summary:            "needs follow-up",
+							DerivedInvariants:  testPassInvariants(),
+							Stage1PlanChecks:   []types.Stage1Check{{Requirement: "run", Status: "PARTIAL", Evidence: "app.go:1-2"}},
+							Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+							Findings: []types.Finding{
+								{
+									ID:       "F-1",
+									Stage:    2,
+									Severity: types.SeverityMedium,
+									Status:   types.StatusOpen,
+									Location: "app.go:2",
+									Summary:  "Check return",
+								},
+							},
+							FindingChecks: map[string]types.FindingValidationCheck{
+								"F-1": {
+									FindingID:        "F-1",
+									CommandID:        "write_fixture",
+									ExpectedExitCode: intPtr(0),
+								},
+							},
+						}
+						return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+					}
+					passRes := &types.RoundResult{
+						Verdict:            types.VerdictPass,
+						Summary:            "verified via host output",
+						DerivedInvariants:  testPassInvariants(),
+						Stage1PlanChecks:   []types.Stage1Check{{Requirement: "run", Status: "IMPLEMENTED", Evidence: "app.go:1-2"}},
+						Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+						Findings: []types.Finding{
+							{ID: "F-1", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusFixed, Location: "app.go:2", Summary: "Check return"},
+						},
+					}
+					return fakeValidatedOutcome(req, passRes, ev, nil, nil, nil)
+				},
+			})
+
+			svc := New(cfg, store, reg, prompts.NewBuilder(""))
+			ctx := context.Background()
+			hostOut := []types.HostCommandOutput{{Command: "go test ./...", ExitCode: 0, Output: "ok"}}
+
+			// Optional standalone Baseline(create) before StartAudit.
+			if tc.runStandaloneBase {
+				if _, err := svc.Baseline(ctx, transport.BaselineRequest{
+					Action:           "create",
+					WorkspacePath:    ws,
+					RequirementsPath: "requirements.md",
+					CallerFamily:     "google",
+				}, "", nil); err != nil {
+					t.Fatalf("Baseline(create standalone): %v", err)
+				}
+				assertNoLiveMutation("Baseline(create standalone)")
+			}
+
+			// (a) StartAudit
+			stResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+				WorkspacePath:      ws,
+				Objective:          "Read-only guard verification",
+				AuditType:          types.AuditCodeDelivery,
+				DeliveryMode:       types.DeliveryPreCommit,
+				AutonomyMode:       tc.reqAutonomy,
+				HostCommandOutputs: hostOut,
+				Models:             []string{"claude-opus"},
+				CallerFamily:       "google",
+				WaitSeconds:        intPtr(10),
+			}, "", nil)
+			if err != nil {
+				t.Fatalf("StartAudit: %v", err)
+			}
+			assertNoLiveMutation("StartAudit")
+
+			// (c) Session-backed Baseline(create)
+			if _, err := svc.Baseline(ctx, transport.BaselineRequest{
+				Action:           "create",
+				WorkspacePath:    ws,
+				AuditID:          stResp.AuditID,
+				RequirementsPath: "requirements.md",
+				CallerFamily:     "google",
+			}, "", nil); err != nil {
+				t.Fatalf("Baseline(create session-backed): %v", err)
+			}
+			assertNoLiveMutation("Baseline(create session-backed)")
+
+			// (d) Discuss(start)
+			discResp, err := svc.Discuss(ctx, transport.DiscussRequest{
+				Action:     "start",
+				AuditID:    stResp.AuditID,
+				FindingIDs: []string{"F-1"},
+				Message:    "Discuss F-1",
+			}, nil)
+			if err != nil {
+				t.Fatalf("Discuss(start): %v", err)
+			}
+			assertNoLiveMutation("Discuss(start)")
+
+			if tc.expectReadOnly {
+				if _, err := svc.Discuss(ctx, transport.DiscussRequest{
+					Action:         "respond",
+					AuditID:        stResp.AuditID,
+					ThreadID:       discResp.Thread.ID,
+					Message:        "Attempt command in discuss",
+					VerifyCommands: []string{"write_fixture"},
+				}, nil); err == nil || !strings.Contains(strings.ToLower(err.Error()), "read-only") {
+					t.Fatalf("Discuss(respond verify_commands) in read-only mode expected refusal, got %v", err)
+				}
+				assertNoLiveMutation("Discuss(respond verify_commands)")
+			}
+
+			// (e) Findings(validate, verify_commands=["write_fixture"])
+			if tc.expectReadOnly {
+				if _, ferr := svc.Findings(ctx, transport.FindingsRequest{
+					Action:         "validate",
+					AuditID:        stResp.AuditID,
+					VerifyCommands: []string{"write_fixture"},
+				}); ferr == nil || !strings.Contains(strings.ToLower(ferr.Error()), "read-only") {
+					t.Fatalf("Findings(validate verify_commands) in read-only mode expected refusal, got %v", ferr)
+				}
+				assertNoLiveMutation("Findings(validate verify_commands)")
+
+				if _, ferr := svc.Findings(ctx, transport.FindingsRequest{
+					Action:  "validate",
+					AuditID: stResp.AuditID,
+					FindingChecks: []types.FindingValidationCheck{
+						{FindingID: "F-1", CommandID: "write_fixture", ExpectedExitCode: intPtr(0)},
+					},
+				}); ferr == nil || !strings.Contains(strings.ToLower(ferr.Error()), "read-only") {
+					t.Fatalf("Findings(validate finding_checks command_id) in read-only mode expected refusal, got %v", ferr)
+				}
+				assertNoLiveMutation("Findings(validate finding_checks)")
+			}
+
+			// Read-only file-span Findings(validate) without verify_commands must still work
+			// without executing F-1's embedded VerificationCheck.CommandID in read-only mode.
+			if tc.expectReadOnly {
+				valResp, verr := svc.Findings(ctx, transport.FindingsRequest{
+					Action:  "validate",
+					AuditID: stResp.AuditID,
+				})
+				if verr != nil {
+					t.Fatalf("Findings(validate read-only file-span): %v", verr)
+				}
+				if len(valResp.Findings) != 1 || valResp.Findings[0].ValidationState == types.ValidationConfirmed {
+					t.Fatalf("expected F-1 not confirmed via disabled command in read-only mode, got %+v", valResp.Findings)
+				}
+				assertNoLiveMutation("Findings(validate file-span)")
+			}
+
+			// (b) Reverify
+			revResp, err := svc.Reverify(ctx, transport.ReverifyRequest{
+				AuditID:            stResp.AuditID,
+				AuthorResponse:     "Addressed finding",
+				HostCommandOutputs: hostOut,
+				WaitSeconds:        intPtr(10),
+			}, nil)
+			if err != nil {
+				t.Fatalf("Reverify: %v", err)
+			}
+			if revResp.Verdict != types.VerdictPass {
+				t.Fatalf("expected Reverify PASS, got %+v", revResp)
+			}
+			assertNoLiveMutation("Reverify")
+
+			// Positive control: in default collaborative mode, Findings(validate, verify_commands=["write_fixture"])
+			// still has access to trusted commands and executes write_fixture.
+			if !tc.expectReadOnly {
+				if _, ferr := svc.Findings(ctx, transport.FindingsRequest{
+					Action:         "validate",
+					AuditID:        stResp.AuditID,
+					VerifyCommands: []string{"write_fixture"},
+				}); ferr != nil {
+					t.Fatalf("Findings(validate) in collaborative mode failed: %v", ferr)
+				}
+				if _, serr := os.Stat(sentinelPath); serr != nil {
+					t.Fatalf("expected collaborative positive control to execute write_fixture and create %s, err=%v", sentinelPath, serr)
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			for _, phase := range []string{"baseline", "start", "discuss", "reverify"} {
+				ids := seenCmdIDsByPhase[phase]
+				if tc.expectReadOnly {
+					if len(ids) != 0 {
+						t.Fatalf("phase %s in read-only mode exposed trusted commands %v, want empty", phase, ids)
+					}
+					if seenStatusByPhase[phase] != "unavailable" {
+						t.Fatalf("phase %s RunVerifyCommand status = %q, want unavailable", phase, seenStatusByPhase[phase])
+					}
+				} else {
+					if len(ids) != 1 || ids[0] != "write_fixture" {
+						t.Fatalf("phase %s in collaborative mode expected [write_fixture], got %v", phase, ids)
+					}
+				}
+			}
+		})
 	}
 }

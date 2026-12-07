@@ -1,7 +1,9 @@
 package eval
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -87,9 +89,11 @@ func resolveIndependentManifestPath(projDir, oracleDir string) (string, error) {
 	return filepath.Join(oracleDir, projName+".json"), nil
 }
 
-// verifyNoOracleLeakage walks projDir and fails closed if any file matches
-// benchmark_manifest.json or <projectName>.json (case-insensitive).
-func verifyNoOracleLeakage(projDir string, projectNames ...string) error {
+// verifyNoOracleLeakage walks projDir and fails closed if any file:
+//   - matches benchmark_manifest.json or <projectName>.json (case-insensitive),
+//   - matches the raw SHA-256 or canonicalized JSON SHA-256 of any .json file in oracleDir, or
+//   - is a JSON file matching the IndependentProjectManifest oracle schema.
+func verifyNoOracleLeakage(projDir, oracleDir string, projectNames ...string) error {
 	forbidden := make([]string, 0, 1+len(projectNames))
 	forbidden = append(forbidden, "benchmark_manifest.json")
 	for _, name := range projectNames {
@@ -98,6 +102,12 @@ func verifyNoOracleLeakage(projDir string, projectNames ...string) error {
 			forbidden = append(forbidden, trimmed+".json")
 		}
 	}
+
+	oracleRawHashes, oracleCanonHashes, err := loadOracleContentHashes(oracleDir)
+	if err != nil {
+		return err
+	}
+
 	return filepath.WalkDir(projDir, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
@@ -111,14 +121,95 @@ func verifyNoOracleLeakage(projDir string, projectNames ...string) error {
 				return fmt.Errorf("oracle leakage: forbidden oracle file %q found inside fixture workspace %q (oracles must reside strictly in the sibling *_oracles directory)", p, projDir)
 			}
 		}
+
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return fmt.Errorf("read fixture file %q during oracle-leakage check: %w", p, rerr)
+		}
+		rawHash := sha256.Sum256(raw)
+		if oracleName, ok := oracleRawHashes[rawHash]; ok {
+			return fmt.Errorf("oracle leakage: file %q inside fixture workspace %q matches sibling oracle %q by SHA-256 (oracles must reside strictly in the sibling *_oracles directory)", p, projDir, oracleName)
+		}
+
+		isJSONExt := strings.EqualFold(filepath.Ext(base), ".json")
+		trimmed := bytes.TrimSpace(raw)
+		if isJSONExt || bytes.HasPrefix(trimmed, []byte("{")) {
+			if canonHash, ok := canonicalJSONSHA256(raw); ok {
+				if oracleName, matched := oracleCanonHashes[canonHash]; matched {
+					return fmt.Errorf("oracle leakage: file %q inside fixture workspace %q matches sibling oracle %q by canonicalized JSON SHA-256 (oracles must reside strictly in the sibling *_oracles directory)", p, projDir, oracleName)
+				}
+			}
+			if isJSONExt && looksLikeIndependentOracleJSON(raw) {
+				return fmt.Errorf("oracle leakage: JSON file %q inside fixture workspace %q matches IndependentProjectManifest oracle schema (oracles must reside strictly in the sibling *_oracles directory)", p, projDir)
+			}
+		}
 		return nil
 	})
+}
+
+func loadOracleContentHashes(oracleDir string) (map[[32]byte]string, map[[32]byte]string, error) {
+	rawHashes := make(map[[32]byte]string)
+	canonHashes := make(map[[32]byte]string)
+	if strings.TrimSpace(oracleDir) == "" {
+		return rawHashes, canonHashes, nil
+	}
+	entries, err := os.ReadDir(oracleDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return rawHashes, canonHashes, nil
+		}
+		return nil, nil, fmt.Errorf("read oracle directory %q: %w", oracleDir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
+			continue
+		}
+		oraclePath := filepath.Join(oracleDir, entry.Name())
+		raw, rerr := os.ReadFile(oraclePath)
+		if rerr != nil {
+			return nil, nil, fmt.Errorf("read oracle file %q: %w", oraclePath, rerr)
+		}
+		rawHashes[sha256.Sum256(raw)] = entry.Name()
+		if canonHash, ok := canonicalJSONSHA256(raw); ok {
+			canonHashes[canonHash] = entry.Name()
+		}
+	}
+	return rawHashes, canonHashes, nil
+}
+
+func canonicalJSONSHA256(raw []byte) ([32]byte, bool) {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return [32]byte{}, false
+	}
+	canon, err := json.Marshal(v)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	return sha256.Sum256(canon), true
+}
+
+func looksLikeIndependentOracleJSON(raw []byte) bool {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return false
+	}
+	var manifest IndependentProjectManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return false
+	}
+	_, hasTargets := top["targets"]
+	_, hasOracle := top["recommendation_oracle"]
+	if hasTargets && hasOracle {
+		return true
+	}
+	return len(manifest.Targets) > 0 || len(manifest.RecommendationOracle) > 0
 }
 
 func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) (IndependentProjectResult, error) {
 	start := time.Now()
 	projName := filepath.Base(projDir)
-	if err := verifyNoOracleLeakage(projDir, projName); err != nil {
+	if err := verifyNoOracleLeakage(projDir, oracleDir, projName); err != nil {
 		return IndependentProjectResult{}, err
 	}
 	manifestPath, err := resolveIndependentManifestPath(projDir, oracleDir)
@@ -137,7 +228,7 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		manifest.ProjectID = projName
 	}
 	if !strings.EqualFold(manifest.ProjectID, projName) {
-		if err := verifyNoOracleLeakage(projDir, manifest.ProjectID); err != nil {
+		if err := verifyNoOracleLeakage(projDir, oracleDir, manifest.ProjectID); err != nil {
 			return IndependentProjectResult{}, err
 		}
 	}

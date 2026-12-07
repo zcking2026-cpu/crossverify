@@ -283,6 +283,23 @@ func buildAdvisoryWorkflowGuidance(wfPlan types.EffectiveWorkflowPlan, hasExplic
 		strings.Join(bullets, "\n")
 }
 
+func isEffectiveReadOnlyAutonomy(cfg *config.Config, sess *persistence.Session) bool {
+	operatorMode := ""
+	if cfg != nil {
+		operatorMode = cfg.Autonomy.Mode
+	}
+	persistedMode := ""
+	if sess != nil && sess.WorkflowPlan != nil {
+		persistedMode = sess.WorkflowPlan.EffectiveAutonomyMode
+	}
+	effMode, err := intel.TightenAutonomyMode(operatorMode, persistedMode)
+	if err != nil {
+		// Fail closed as read-only if autonomy metadata is invalid.
+		return true
+	}
+	return effMode == config.AutonomyModeAdvisory
+}
+
 func buildWorkspaceSandbox(ws string, auditType types.AuditType, cfg *config.Config) (*sandbox.Sandbox, map[string]types.VerifyCommand, []string, error) {
 	return buildWorkspaceSandboxWithOptions(ws, auditType, cfg, false)
 }

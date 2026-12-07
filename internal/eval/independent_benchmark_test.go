@@ -545,6 +545,106 @@ func TestIndependentRejectsLeakedProjectNamedOracleInFixture(t *testing.T) {
 			t.Fatalf("expected read oracle manifest error, got: %v", err)
 		}
 	})
+
+	t.Run("rejects_renamed_sibling_oracle_copy", func(t *testing.T) {
+		indDir, projDir := setupFixture(t, true)
+		siblingSrc := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles", "01_go_invoice_service.json")
+		siblingBytes, err := os.ReadFile(siblingSrc)
+		if err != nil {
+			t.Fatalf("read sibling oracle %s: %v", siblingSrc, err)
+		}
+		siblingDst := filepath.Join(filepath.Dir(indDir), "benchmarks_independent_oracles", "01_go_invoice_service.json")
+		if err := os.WriteFile(siblingDst, siblingBytes, 0o600); err != nil {
+			t.Fatalf("write sibling oracle %s: %v", siblingDst, err)
+		}
+
+		leakedPath := filepath.Join(projDir, "notes", "custom_labels.json")
+		if err := os.MkdirAll(filepath.Dir(leakedPath), 0o755); err != nil {
+			t.Fatalf("mkdir notes: %v", err)
+		}
+		if err := os.WriteFile(leakedPath, siblingBytes, 0o600); err != nil {
+			t.Fatalf("write renamed sibling oracle copy: %v", err)
+		}
+
+		isolatedTmp := t.TempDir()
+		t.Setenv("TMP", isolatedTmp)
+		t.Setenv("TEMP", isolatedTmp)
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, ""); err == nil {
+			t.Fatalf("expected oracle-leakage error for renamed sibling oracle copy %s, got nil", leakedPath)
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") || !strings.Contains(err.Error(), "custom_labels.json") {
+			t.Fatalf("expected oracle leakage error naming custom_labels.json, got: %v", err)
+		}
+		if copied, gerr := filepath.Glob(filepath.Join(isolatedTmp, "cv-ind-bench-*")); gerr != nil || len(copied) > 0 {
+			t.Fatalf("expected leaked fixture to never be copied into analyzer temp workspace, got matches=%v err=%v", copied, gerr)
+		}
+	})
+
+	t.Run("rejects_reformatted_pretty_printed_oracle_copy", func(t *testing.T) {
+		indDir, projDir := setupFixture(t, true)
+		var rawObj any
+		if err := json.Unmarshal(oracleBytes, &rawObj); err != nil {
+			t.Fatalf("unmarshal oracle: %v", err)
+		}
+		reformatted, err := json.MarshalIndent(rawObj, "", "    ")
+		if err != nil {
+			t.Fatalf("marshal pretty oracle: %v", err)
+		}
+		reformatted = append(reformatted, '\n')
+
+		leakedPath := filepath.Join(projDir, "misc", "truth.json")
+		if err := os.MkdirAll(filepath.Dir(leakedPath), 0o755); err != nil {
+			t.Fatalf("mkdir misc: %v", err)
+		}
+		if err := os.WriteFile(leakedPath, reformatted, 0o600); err != nil {
+			t.Fatalf("write reformatted oracle copy: %v", err)
+		}
+
+		isolatedTmp := t.TempDir()
+		t.Setenv("TMP", isolatedTmp)
+		t.Setenv("TEMP", isolatedTmp)
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, ""); err == nil {
+			t.Fatalf("expected oracle-leakage error for reformatted oracle copy %s, got nil", leakedPath)
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") || !strings.Contains(err.Error(), "truth.json") {
+			t.Fatalf("expected oracle leakage error naming truth.json, got: %v", err)
+		}
+		if copied, gerr := filepath.Glob(filepath.Join(isolatedTmp, "cv-ind-bench-*")); gerr != nil || len(copied) > 0 {
+			t.Fatalf("expected leaked fixture to never be copied into analyzer temp workspace, got matches=%v err=%v", copied, gerr)
+		}
+	})
+
+	t.Run("rejects_edited_renamed_oracle_manifest_schema", func(t *testing.T) {
+		indDir, projDir := setupFixture(t, true)
+		var edited IndependentProjectManifest
+		if err := json.Unmarshal(oracleBytes, &edited); err != nil {
+			t.Fatalf("unmarshal oracle manifest: %v", err)
+		}
+		edited.ProjectID = "custom_alias"
+		edited.Description = "slightly edited copy to evade exact and canonical JSON hashes"
+		editedBytes, err := json.MarshalIndent(edited, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal edited oracle: %v", err)
+		}
+
+		leakedPath := filepath.Join(projDir, "docs", "ground_truth.json")
+		if err := os.MkdirAll(filepath.Dir(leakedPath), 0o755); err != nil {
+			t.Fatalf("mkdir docs: %v", err)
+		}
+		if err := os.WriteFile(leakedPath, editedBytes, 0o600); err != nil {
+			t.Fatalf("write edited oracle copy: %v", err)
+		}
+
+		isolatedTmp := t.TempDir()
+		t.Setenv("TMP", isolatedTmp)
+		t.Setenv("TEMP", isolatedTmp)
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, ""); err == nil {
+			t.Fatalf("expected oracle-leakage error for edited oracle schema copy %s, got nil", leakedPath)
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") || !strings.Contains(err.Error(), "ground_truth.json") {
+			t.Fatalf("expected oracle leakage error naming ground_truth.json, got: %v", err)
+		}
+		if copied, gerr := filepath.Glob(filepath.Join(isolatedTmp, "cv-ind-bench-*")); gerr != nil || len(copied) > 0 {
+			t.Fatalf("expected leaked fixture to never be copied into analyzer temp workspace, got matches=%v err=%v", copied, gerr)
+		}
+	})
 }
 
 func TestIndependentArchitectureInsightPrecisionAndSymmetry(t *testing.T) {

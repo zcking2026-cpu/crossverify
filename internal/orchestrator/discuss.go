@@ -1521,10 +1521,16 @@ func (dc *discussionCoordinator) Discuss(ctx context.Context, req transport.Disc
 
 	sess, err := dc.store.Load(auditID)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("audit %s is no longer active in live store (archived or deleted): %w", auditID, err)
+		}
 		return nil, fmt.Errorf("load audit %s: %w", auditID, err)
 	}
 	if sess.Status == types.JobRunning && action != "history" {
 		return nil, fmt.Errorf("audit %s core verification round is currently running; wait for completion before verify_discuss", auditID)
+	}
+	if action != "history" && isEffectiveReadOnlyAutonomy(dc.cfg, sess) && hasNonEmptyStrings(req.VerifyCommands) {
+		return nil, fmt.Errorf("verify_discuss refused: live workspace verify_commands are disabled in read-only (%s) autonomy mode", config.AutonomyModeAdvisory)
 	}
 
 	targetReviewers, err := validateTargetReviewers(sess, req.TargetReviewers)
@@ -1635,6 +1641,9 @@ func (dc *discussionCoordinator) handleStart(
 	)
 
 	updated, err := dc.collab.UpdateTx(sess.AuditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(dc.store, sess.AuditID); err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		ensureCollabInitializedAndIngested(st, sess, now)
 
@@ -1868,6 +1877,9 @@ func (dc *discussionCoordinator) handleRespondOrRebut(
 	replayThreadID := threadID
 
 	updated, err := dc.collab.UpdateTx(sess.AuditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(dc.store, sess.AuditID); err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		lazyChanged := ensureCollabInitializedAndIngested(st, sess, now)
 
@@ -2044,6 +2056,9 @@ func (dc *discussionCoordinator) handleSummarize(
 	var replayed bool
 	replayThreadID := threadID
 	updated, err := dc.collab.UpdateTx(sess.AuditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(dc.store, sess.AuditID); err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		ensureCollabInitializedAndIngested(st, sess, now)
 		if opKey != "" {
@@ -2117,6 +2132,9 @@ func (dc *discussionCoordinator) handlePark(
 	var replayed bool
 	replayThreadID := threadID
 	updated, err := dc.collab.UpdateTx(sess.AuditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(dc.store, sess.AuditID); err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		ensureCollabInitializedAndIngested(st, sess, now)
 		if opKey != "" {
@@ -2132,9 +2150,6 @@ func (dc *discussionCoordinator) handlePark(
 					return errDiscussIdempotentReplay
 				}
 			}
-		}
-		if st.ActiveAttempt != nil {
-			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
 		}
 		if st.ActiveAttempt != nil {
 			return fmt.Errorf("%w: audit %s attempt %s", session.ErrCollabAttemptActive, sess.AuditID, st.ActiveAttempt.AttemptID)
@@ -2304,12 +2319,13 @@ func (dc *discussionCoordinator) runReviewerRebuttalTurn(
 	}
 
 	ws := session.ResolveSessionWorkspace(sess)
-	sb, _, trustWarnings, err := buildWorkspaceSandbox(ws, sess.AuditType, dc.cfg)
+	disableCommands := isEffectiveReadOnlyAutonomy(dc.cfg, sess)
+	sb, _, trustWarnings, err := buildWorkspaceSandboxWithOptions(ws, sess.AuditType, dc.cfg, disableCommands)
 	if err != nil {
 		return nil, err
 	}
 
-	claimedCS, attemptID, err := dc.collab.ClaimCollabAttempt(sess.AuditID, types.CollabAttemptDiscuss, threadID, "", types.CollabDiscussionActive)
+	claimedCS, attemptID, err := claimCollabAttemptIfLive(dc.store, dc.collab, sess.AuditID, types.CollabAttemptDiscuss, threadID, "", types.CollabDiscussionActive)
 	if err != nil {
 		return nil, err
 	}
@@ -2890,12 +2906,16 @@ func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
 	}
 
 	ws := session.ResolveSessionWorkspace(sess)
-	sb, trustedCmds, trustWarnings, err := buildWorkspaceSandbox(ws, sess.AuditType, dc.cfg)
+	disableCommands := isEffectiveReadOnlyAutonomy(dc.cfg, sess)
+	if disableCommands && hasNonEmptyStrings(verifyCommands) {
+		return nil, fmt.Errorf("verify_discuss verification refused: live workspace verify_commands are disabled in read-only (%s) autonomy mode", config.AutonomyModeAdvisory)
+	}
+	sb, trustedCmds, trustWarnings, err := buildWorkspaceSandboxWithOptions(ws, sess.AuditType, dc.cfg, disableCommands)
 	if err != nil {
 		return nil, err
 	}
 
-	claimedCS, valAttemptID, err := dc.collab.ClaimCollabAttempt(sess.AuditID, types.CollabAttemptValidate, threadID, "", types.CollabVerificationRunning)
+	claimedCS, valAttemptID, err := claimCollabAttemptIfLive(dc.store, dc.collab, sess.AuditID, types.CollabAttemptValidate, threadID, "", types.CollabVerificationRunning)
 	if err != nil {
 		return nil, err
 	}
@@ -3060,4 +3080,13 @@ func (dc *discussionCoordinator) runInternalVerifierAndFinalize(
 		return nil, relErr
 	}
 	return buildDiscussResponse(finalizedCS, threadID, detailMode, false, warnings), nil
+}
+
+func hasNonEmptyStrings(items []string) bool {
+	for _, s := range items {
+		if strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
 }

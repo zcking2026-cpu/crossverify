@@ -221,6 +221,9 @@ func (fc *findingsCoordinator) loadAndLazyIngest(auditID string, sess *persisten
 		_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
 		if hasFindings && !hasReviewerEnrichments(cs.Enrichments) {
 			updated, uerr := fc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+				if err := ensureLiveSessionInStore(fc.store, auditID); err != nil {
+					return err
+				}
 				if !ensureCollabInitializedWithSession(st, sess, time.Now().UTC()) {
 					return errTxNoChange
 				}
@@ -247,6 +250,9 @@ func (fc *findingsCoordinator) loadAndLazyIngest(auditID string, sess *persisten
 	_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
 	if hasFindings {
 		updated, uerr := fc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(fc.store, auditID); err != nil {
+				return err
+			}
 			if !ensureCollabInitializedWithSession(st, sess, time.Now().UTC()) {
 				return errTxNoChange
 			}
@@ -347,6 +353,10 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		if lerr != nil {
 			return fmt.Errorf("load audit %s: %w", auditID, lerr)
 		}
+		disableCommands := isEffectiveReadOnlyAutonomy(fc.cfg, loadedSess)
+		if disableCommands && findingsRequestRequestsCommands(req) {
+			return fmt.Errorf("verify_findings action=validate refused: live workspace verify_commands are disabled in read-only (%s) autonomy mode", config.AutonomyModeAdvisory)
+		}
 		if _, _, rerr := fc.collab.FinalizeInterruptedCollab(auditID, false); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return fmt.Errorf("finalize interrupted collaboration %s: %w", auditID, rerr)
 		}
@@ -408,7 +418,7 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		if nerr != nil {
 			return nerr
 		}
-		builtSB, builtCmds, builtWarnings, serr := buildWorkspaceSandbox(normWS, loadedSess.AuditType, fc.cfg)
+		builtSB, builtCmds, builtWarnings, serr := buildWorkspaceSandboxWithOptions(normWS, loadedSess.AuditType, fc.cfg, disableCommands)
 		if serr != nil {
 			return serr
 		}
@@ -418,6 +428,9 @@ func (fc *findingsCoordinator) validateFindingsInner(
 
 		// Ensure collab/<auditID>.json exists before claiming attempt.
 		if _, uerr := fc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(fc.store, auditID); err != nil {
+				return err
+			}
 			ensureCollabInitializedWithSession(st, loadedSess, time.Now().UTC())
 			return nil
 		}); uerr != nil {
@@ -795,6 +808,20 @@ func computeFindingsRequestFingerprint(req transport.FindingsRequest) string {
 	}
 	raw, _ := json.Marshal(canonical)
 	return types.SHA256Hex(raw)
+}
+
+func findingsRequestRequestsCommands(req transport.FindingsRequest) bool {
+	for _, cmdID := range req.VerifyCommands {
+		if strings.TrimSpace(cmdID) != "" {
+			return true
+		}
+	}
+	for _, chk := range req.FindingChecks {
+		if strings.TrimSpace(chk.CommandID) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func boolToInt(b bool) int {

@@ -457,6 +457,9 @@ func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persis
 	}
 
 	updated, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		changed := false
 		for i := range st.Tasks {
@@ -531,6 +534,9 @@ func (tc *tasksCoordinator) loadAndLazyIngest(auditID string, sess *persistence.
 		_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
 		if hasFindings && !hasReviewerEnrichments(cs.Enrichments) {
 			updated, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+				if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+					return err
+				}
 				if !ensureCollabInitializedWithSession(st, sess, time.Now().UTC()) {
 					return errTxNoChange
 				}
@@ -557,6 +563,9 @@ func (tc *tasksCoordinator) loadAndLazyIngest(auditID string, sess *persistence.
 	_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
 	if hasFindings {
 		updated, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			if !ensureCollabInitializedWithSession(st, sess, time.Now().UTC()) {
 				return errTxNoChange
 			}
@@ -1358,17 +1367,26 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	newEvidence = append(newEvidence, rrEvidence)
 	proofs = append(proofs, rrProof)
 
-	// Claim attempt for Proof 4 & atomic VERIFIED commit.
-	if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
-		ensureCollabInitializedWithSession(st, sess, time.Now().UTC())
-		return nil
-	}); uerr != nil {
-		return nil, uerr
-	}
-
-	_, attemptID, cerr := tc.collab.ClaimCollabAttempt(auditID, types.CollabAttemptTaskVerify, "", targetTask.ID, types.CollabReReviewPending)
-	if cerr != nil {
-		return nil, cerr
+	// Claim attempt for Proof 4 & atomic VERIFIED commit under canonical audit.lock -> collab.lock order.
+	var attemptID string
+	if lerr := tc.store.WithAuditLock(auditID, func() error {
+		if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
+			ensureCollabInitializedWithSession(st, sess, time.Now().UTC())
+			return nil
+		}); uerr != nil {
+			return uerr
+		}
+		var cerr error
+		_, attemptID, cerr = tc.collab.ClaimCollabAttempt(auditID, types.CollabAttemptTaskVerify, "", targetTask.ID, types.CollabReReviewPending)
+		return cerr
+	}); lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("audit %s is no longer active in live store (archived or deleted): %w", auditID, lerr)
+		}
+		return nil, lerr
 	}
 
 	released := false

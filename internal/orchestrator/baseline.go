@@ -278,7 +278,8 @@ func (bc *baselineCoordinator) createBaselineInner(
 		}
 	}
 
-	sb, _, warnings, err := buildWorkspaceSandbox(normWS, "", bc.cfg)
+	disableCommands := isEffectiveReadOnlyAutonomy(bc.cfg, sess)
+	sb, _, warnings, err := buildWorkspaceSandboxWithOptions(normWS, "", bc.cfg, disableCommands)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +325,7 @@ func (bc *baselineCoordinator) createBaselineInner(
 		failMsg    = "baseline analysis aborted"
 	)
 	if auditID != "" {
-		_, claimedAttemptID, cerr := bc.collab.ClaimCollabAttempt(auditID, types.CollabAttemptBaseline, "", "", "")
+		_, claimedAttemptID, cerr := claimCollabAttemptIfLive(bc.store, bc.collab, auditID, types.CollabAttemptBaseline, "", "", "")
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -647,11 +648,14 @@ func (bc *baselineCoordinator) replayAndReconcileBaseline(
 	}
 	var reconciledCS *persistence.CollabState
 	if auditID != "" {
-		if bc.collab == nil {
+		if bc.collab == nil || bc.store == nil {
 			return nil, errors.New("collaboration store is not initialized")
 		}
 		now := time.Now().UTC()
 		updated, uerr := bc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(bc.store, auditID); err != nil {
+				return err
+			}
 			ensureCollabInitializedWithSession(st, sess, now)
 			adoptedCopy := types.CloneAnalysisBaseline(rec.Baseline)
 			if opKey != "" {
@@ -907,7 +911,8 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 		return nil, fmt.Errorf("baseline %q workspace %q does not match workspace %q", target.ID, target.NormalizedWorkspacePath, normWS)
 	}
 
-	sb, _, warnings, err := buildWorkspaceSandbox(normWS, "", bc.cfg)
+	disableCommands := isEffectiveReadOnlyAutonomy(bc.cfg, sess)
+	sb, _, warnings, err := buildWorkspaceSandboxWithOptions(normWS, "", bc.cfg, disableCommands)
 	if err != nil {
 		return nil, err
 	}
@@ -930,6 +935,9 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 		var newGaps []types.FindingEnrichment
 		var cmpWarnings []string
 		updatedCS, uerr := bc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(bc.store, auditID); err != nil {
+				return err
+			}
 			ensureCollabInitializedWithSession(st, sess, now)
 			if st.ActiveAttempt != nil {
 				return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
