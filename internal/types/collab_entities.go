@@ -44,6 +44,10 @@ type AlternativeDimensionScores struct {
 	Extensibility           int `json:"extensibility,omitempty"`
 	ImplementationCost      int `json:"implementation_cost,omitempty"`
 	LongTermOperationalCost int `json:"long_term_operational_cost,omitempty"`
+	Correctness             int `json:"correctness,omitempty"`
+	Simplicity              int `json:"simplicity,omitempty"`
+	OperationalCost         int `json:"operational_cost,omitempty"`
+	ImplementationEffort    int `json:"implementation_effort,omitempty"`
 }
 
 // AlternativeEvaluation structures the evidence, trade-offs, hidden dependencies, long-term
@@ -68,37 +72,52 @@ type AlternativeComparisonRow struct {
 	Evaluation *AlternativeEvaluation `json:"evaluation,omitempty"`
 }
 
+// DimensionComparisonRow summarizes per-proposal scores and the leading option for one dimension.
+type DimensionComparisonRow struct {
+	Dimension         string         `json:"dimension"`
+	ScoresByProposal  map[string]int `json:"scores_by_proposal,omitempty"`
+	LeadingProposalID string         `json:"leading_proposal_id,omitempty"` // proposal ID, "tie", or ""
+	TradeoffNote      string         `json:"tradeoff_note,omitempty"`
+}
+
 // DecisionBrief assembles the 8-part engineering decision summary while explicitly keeping
 // final decision authority with the host agent or human developer.
 type DecisionBrief struct {
-	DecisionAuthority        string                     `json:"decision_authority"` // host_or_human_only
-	DecisionID               string                     `json:"decision_id,omitempty"`
-	Outcome                  DecisionOutcome            `json:"outcome,omitempty"`
-	AlternativesEvaluated    []AlternativeComparisonRow `json:"alternatives_evaluated,omitempty"`
-	SupportingEvidence       []string                   `json:"supporting_evidence,omitempty"`
-	Advantages               []string                   `json:"advantages,omitempty"`
-	Disadvantages            []string                   `json:"disadvantages,omitempty"`
-	HiddenDependencies       []string                   `json:"hidden_dependencies,omitempty"`
-	LongTermConsequences     []string                   `json:"long_term_consequences,omitempty"`
-	RejectedAlternatives     []string                   `json:"rejected_alternatives,omitempty"`
-	Confidence               float64                    `json:"confidence,omitempty"`
-	UnresolvedUncertainties  []string                   `json:"unresolved_uncertainties,omitempty"`
-	ProposalDispositionsUsed map[string]string          `json:"proposal_dispositions_used,omitempty"`
+	DecisionAuthority          string                     `json:"decision_authority"` // host_or_human_only
+	DecisionID                 string                     `json:"decision_id,omitempty"`
+	Outcome                    DecisionOutcome            `json:"outcome,omitempty"`
+	AlternativesEvaluated      []AlternativeComparisonRow `json:"alternatives_evaluated,omitempty"`
+	TradeoffComparison         []DimensionComparisonRow   `json:"tradeoff_comparison,omitempty"`
+	SupportingEvidence         []string                   `json:"supporting_evidence,omitempty"`
+	Advantages                 []string                   `json:"advantages,omitempty"`
+	Disadvantages              []string                   `json:"disadvantages,omitempty"`
+	HiddenDependencies         []string                   `json:"hidden_dependencies,omitempty"`
+	LongTermConsequences       []string                   `json:"long_term_consequences,omitempty"`
+	AcceptedRecommendations    []string                   `json:"accepted_recommendations,omitempty"`
+	RejectedAlternatives       []string                   `json:"rejected_alternatives,omitempty"`
+	RejectedAlternativeReasons map[string]string          `json:"rejected_alternative_reasons,omitempty"`
+	Confidence                 float64                    `json:"confidence,omitempty"`
+	UnresolvedUncertainties    []string                   `json:"unresolved_uncertainties,omitempty"`
+	ProposalDispositionsUsed   map[string]string          `json:"proposal_dispositions_used,omitempty"`
 }
 
 // DecisionFreshnessStatus describes comparable live-code freshness for one DecisionRecord.
 type DecisionFreshnessStatus struct {
-	DecisionID         string   `json:"decision_id"`
-	Outcome            string   `json:"outcome,omitempty"`
-	Stale              bool     `json:"stale"`
-	StaleReason        string   `json:"stale_reason,omitempty"`
-	SupersededBy       string   `json:"superseded_by,omitempty"`
-	SnapshotFormat     string   `json:"snapshot_format,omitempty"`
-	SnapshotComparison string   `json:"snapshot_comparison"` // fresh | drifted | commit_provenance_only | unknown
-	ContractComparison string   `json:"contract_comparison"` // unchanged | changed | unknown
-	ContractChanged    bool     `json:"contract_changed,omitempty"`
-	ChangedPaths       []string `json:"changed_paths,omitempty"`
-	FreshnessVerified  bool     `json:"freshness_verified"`
+	DecisionID              string   `json:"decision_id"`
+	Outcome                 string   `json:"outcome,omitempty"`
+	Stale                   bool     `json:"stale"`
+	StaleReason             string   `json:"stale_reason,omitempty"`
+	SupersededBy            string   `json:"superseded_by,omitempty"`
+	SnapshotFormat          string   `json:"snapshot_format,omitempty"`
+	SnapshotComparison      string   `json:"snapshot_comparison"` // fresh | drifted | commit_provenance_only | unknown
+	ContractComparison      string   `json:"contract_comparison"` // unchanged | changed | unknown
+	ContractChanged         bool     `json:"contract_changed,omitempty"`
+	ChangedPaths            []string `json:"changed_paths,omitempty"`
+	RequirementComparison   string   `json:"requirement_comparison,omitempty"` // unchanged | changed | unknown
+	RequirementsChanged     bool     `json:"requirements_changed,omitempty"`
+	ChangedRequirementPaths []string `json:"changed_requirement_paths,omitempty"`
+	CodeInventoryComparison string   `json:"code_inventory_comparison,omitempty"` // unchanged | changed | unknown
+	FreshnessVerified       bool     `json:"freshness_verified"`
 }
 
 // DecisionFreshnessReport reports live-code-authoritative freshness across audit decisions.
@@ -111,24 +130,29 @@ type DecisionFreshnessReport struct {
 
 // DecisionRecord is an append-only, digest-bound engineering decision record (Phase 3 / Phase 7).
 type DecisionRecord struct {
-	ID                   string                      `json:"id"`
-	AuditID              string                      `json:"audit_id"`
-	ThreadID             string                      `json:"thread_id,omitempty"`
-	FindingIDs           []string                    `json:"finding_ids,omitempty"`
-	ProposalIDs          []string                    `json:"proposal_ids,omitempty"`
-	ProposalDispositions map[string]string           `json:"proposal_dispositions,omitempty"`
-	Outcome              DecisionOutcome             `json:"outcome"`
-	Rationale            string                      `json:"rationale"`
-	AcceptedRisks        []string                    `json:"accepted_risks,omitempty"`
-	RejectedAlternatives []string                    `json:"rejected_alternatives,omitempty"`
-	SnapshotSHA          string                      `json:"snapshot_sha,omitempty"`
-	SnapshotFormat       string                      `json:"snapshot_format,omitempty"` // workspace_fingerprint_v2 | git_head_sha
-	ContractBaseline     []DecisionContractSignature `json:"contract_baseline,omitempty"`
-	Evaluation           *AlternativeEvaluation      `json:"evaluation,omitempty"`
-	SupersedesDecisionID string                      `json:"supersedes_decision_id,omitempty"`
-	Author               string                      `json:"author,omitempty"`
-	RecordDigest         string                      `json:"record_digest"`
-	CreatedAt            time.Time                   `json:"created_at"`
+	ID                          string                      `json:"id"`
+	AuditID                     string                      `json:"audit_id"`
+	ThreadID                    string                      `json:"thread_id,omitempty"`
+	FindingIDs                  []string                    `json:"finding_ids,omitempty"`
+	ProposalIDs                 []string                    `json:"proposal_ids,omitempty"`
+	ProposalDispositions        map[string]string           `json:"proposal_dispositions,omitempty"`
+	Outcome                     DecisionOutcome             `json:"outcome"`
+	Rationale                   string                      `json:"rationale"`
+	AcceptedRisks               []string                    `json:"accepted_risks,omitempty"`
+	AcceptedRecommendations     []string                    `json:"accepted_recommendations,omitempty"`
+	RejectedAlternatives        []string                    `json:"rejected_alternatives,omitempty"`
+	RejectedAlternativeReasons  map[string]string           `json:"rejected_alternative_reasons,omitempty"`
+	SnapshotSHA                 string                      `json:"snapshot_sha,omitempty"`
+	SnapshotFormat              string                      `json:"snapshot_format,omitempty"` // workspace_fingerprint_v2 | git_head_sha
+	ContractBaseline            []DecisionContractSignature `json:"contract_baseline,omitempty"`
+	RequirementBaseline         []DecisionContractSignature `json:"requirement_baseline,omitempty"`
+	RequirementBaselineCaptured bool                        `json:"requirement_baseline_captured,omitempty"`
+	CodeInventorySHA256         string                      `json:"code_inventory_sha256,omitempty"`
+	Evaluation                  *AlternativeEvaluation      `json:"evaluation,omitempty"`
+	SupersedesDecisionID        string                      `json:"supersedes_decision_id,omitempty"`
+	Author                      string                      `json:"author,omitempty"`
+	RecordDigest                string                      `json:"record_digest"`
+	CreatedAt                   time.Time                   `json:"created_at"`
 }
 
 // BaselineRequirementItem captures one independently extracted requirement before seeing primary rationale (Phase 4).
@@ -257,6 +281,7 @@ type ImprovementTask struct {
 	FindingIDs               []string                `json:"finding_ids,omitempty"`
 	DependsOnTaskIDs         []string                `json:"depends_on_task_ids,omitempty"`
 	AffectedFiles            []string                `json:"affected_files,omitempty"`
+	AcceptedSolutionKeys     []string                `json:"accepted_solution_keys,omitempty"`
 	VerificationMode         TaskVerificationMode    `json:"verification_mode"`
 	VerifyCommandIDs         []string                `json:"verify_command_ids,omitempty"`
 	BaselineSnapshotSHA       string                  `json:"baseline_snapshot_sha,omitempty"`

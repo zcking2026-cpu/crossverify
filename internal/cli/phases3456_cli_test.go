@@ -683,9 +683,10 @@ func TestPhase3456CLISecretRedactionTextAndJSON(t *testing.T) {
 			Status:           types.TaskReReviewPending,
 			DriftDetected:    true,
 			DriftReason:      "file diverged with " + ghpSentinel + " and " + akiaSentinel,
-			VerificationMode: types.TaskVerifyServerCommandAndReview,
-			Title:            "Fix " + aizaSentinel,
-			AffectedFiles:    []string{"app.go"},
+			VerificationMode:     types.TaskVerifyServerCommandAndReview,
+			Title:                "Fix " + aizaSentinel,
+			AffectedFiles:        []string{"app.go"},
+			AcceptedSolutionKeys: []string{"sol-" + skSentinel},
 		}},
 	}
 	for _, asJSON := range []bool{false, true} {
@@ -695,8 +696,18 @@ func TestPhase3456CLISecretRedactionTextAndJSON(t *testing.T) {
 		if !strings.Contains(buf.String(), sandbox.RedactionMarker) {
 			t.Fatalf("direct drifted task (json=%v) missing redaction marker:\n%s", asJSON, buf.String())
 		}
+		if asJSON {
+			var parsed transport.TasksResponse
+			if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+				t.Fatalf("direct drifted task JSON unmarshal failed: %v\n%s", err, buf.String())
+			}
+			if len(parsed.Tasks) != 1 || len(parsed.Tasks[0].AcceptedSolutionKeys) != 1 || !strings.Contains(parsed.Tasks[0].AcceptedSolutionKeys[0], sandbox.RedactionMarker) {
+				t.Fatalf("expected redacted AcceptedSolutionKeys in tasks JSON: %+v", parsed.Tasks)
+			}
+		}
 	}
-	if !strings.Contains(origTaskResp.Tasks[0].DriftReason, ghpSentinel) {
+	if !strings.Contains(origTaskResp.Tasks[0].DriftReason, ghpSentinel) ||
+		!strings.Contains(origTaskResp.Tasks[0].AcceptedSolutionKeys[0], skSentinel) {
 		t.Fatal("printTasksResult mutated caller TasksResponse")
 	}
 
@@ -713,6 +724,124 @@ func TestPhase3456CLISecretRedactionTextAndJSON(t *testing.T) {
 	assertNoSecretLeaks(t, "audit BaselineID JSON", auditBuf.String(), "")
 	if !strings.Contains(origAudit.BaselineID, skSentinel) {
 		t.Fatal("printAuditResult mutated caller BaselineID")
+	}
+
+	// 5. Phase 7.2 DecisionRecord, DecisionBrief, DecisionFreshness, and Task AcceptedSolutionKeys
+	//    secret redaction across BOTH human text AND --json CLI modes (non-mutating).
+	origDecide := &transport.DecideResponse{
+		AuditID:            auditID,
+		CollaborationState: types.CollabImprovementPending,
+		Decisions: []types.DecisionRecord{{
+			ID:                      "dec_phase72_redact",
+			AuditID:                 auditID,
+			Outcome:                 types.DecisionPartialAccept,
+			Rationale:               "Keep minimal fix with explicit tradeoff",
+			AcceptedRecommendations: []string{"Add idempotency key " + skSentinel + " and Authorization: Bearer " + bearerSentinel},
+			RejectedAlternativeReasons: map[string]string{
+				"alt-key-" + ghpSentinel: "Rejected due to " + aizaSentinel + "\n" + pemSentinel,
+			},
+			RequirementBaseline: []types.DecisionContractSignature{{
+				Path:                    "docs/spec-" + skSentinel + ".md",
+				FileSHA256:              "sha-" + ghpSentinel,
+				ExportedSignatureDigest: "sig-" + aizaSentinel,
+			}},
+			CodeInventorySHA256: "inv Authorization: Bearer " + bearerSentinel,
+			RecordDigest:        "digest_clean_hex",
+		}},
+		DecisionBrief: &types.DecisionBrief{
+			DecisionAuthority: "host_or_human_only",
+			DecisionID:        "dec_phase72_redact",
+			Outcome:           types.DecisionPartialAccept,
+			TradeoffComparison: []types.DimensionComparisonRow{{
+				Dimension:         "correctness-" + skSentinel,
+				ScoresByProposal:  map[string]int{"prop-" + ghpSentinel: 5},
+				LeadingProposalID: "prop-" + aizaSentinel,
+				TradeoffNote:      "Prefer safe path over Authorization: Bearer " + bearerSentinel + "\n" + pemSentinel,
+			}},
+			AcceptedRecommendations: []string{"Brief recommendation " + skSentinel},
+			RejectedAlternativeReasons: map[string]string{
+				"brief-alt-" + ghpSentinel: "Brief rejection reason " + aizaSentinel + "\n" + pemSentinel,
+			},
+		},
+		Freshness: &types.DecisionFreshnessReport{
+			LiveCodeAuthoritative: true,
+			Entries: []types.DecisionFreshnessStatus{{
+				DecisionID:              "dec_phase72_redact",
+				SnapshotComparison:      "drifted",
+				ContractComparison:      "unchanged",
+				RequirementComparison:   "changed-" + skSentinel,
+				RequirementsChanged:     true,
+				ChangedRequirementPaths: []string{"docs/requirements-" + ghpSentinel + ".md"},
+				CodeInventoryComparison: "changed-" + aizaSentinel,
+			}},
+		},
+	}
+	for _, asJSON := range []bool{false, true} {
+		var buf bytes.Buffer
+		printDecisionsResult(&buf, origDecide, asJSON)
+		outStr := buf.String()
+		assertNoSecretLeaks(t, fmt.Sprintf("phase72 decisions/brief json=%v", asJSON), outStr, "")
+		if !strings.Contains(outStr, sandbox.RedactionMarker) {
+			t.Fatalf("phase72 decisions/brief (json=%v) missing redaction marker:\n%s", asJSON, outStr)
+		}
+		if asJSON {
+			var parsed transport.DecideResponse
+			if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+				t.Fatalf("phase72 decisions/brief --json invalid JSON: %v\n%s", err, outStr)
+			}
+			if len(parsed.Decisions) != 1 {
+				t.Fatalf("expected 1 decision in JSON: %+v", parsed)
+			}
+			dec := parsed.Decisions[0]
+			if !strings.Contains(dec.AcceptedRecommendations[0], sandbox.RedactionMarker) ||
+				!strings.Contains(dec.RequirementBaseline[0].Path, sandbox.RedactionMarker) ||
+				!strings.Contains(dec.CodeInventorySHA256, sandbox.RedactionMarker) {
+				t.Fatalf("expected redacted Phase 7.2 DecisionRecord fields: %+v", dec)
+			}
+			for k, v := range dec.RejectedAlternativeReasons {
+				if !strings.Contains(k, sandbox.RedactionMarker) || !strings.Contains(v, sandbox.RedactionMarker) {
+					t.Fatalf("expected redacted RejectedAlternativeReasons key & value, got %q=%q", k, v)
+				}
+			}
+			if parsed.DecisionBrief == nil || len(parsed.DecisionBrief.TradeoffComparison) != 1 {
+				t.Fatalf("expected DecisionBrief.TradeoffComparison in JSON: %+v", parsed.DecisionBrief)
+			}
+			row := parsed.DecisionBrief.TradeoffComparison[0]
+			if !strings.Contains(row.Dimension, sandbox.RedactionMarker) ||
+				!strings.Contains(row.LeadingProposalID, sandbox.RedactionMarker) ||
+				!strings.Contains(row.TradeoffNote, sandbox.RedactionMarker) {
+				t.Fatalf("expected redacted TradeoffComparison row: %+v", row)
+			}
+			for pk := range row.ScoresByProposal {
+				if !strings.Contains(pk, sandbox.RedactionMarker) {
+					t.Fatalf("expected redacted ScoresByProposal key, got %q", pk)
+				}
+			}
+			if parsed.Freshness == nil || len(parsed.Freshness.Entries) != 1 ||
+				!strings.Contains(parsed.Freshness.Entries[0].RequirementComparison, sandbox.RedactionMarker) ||
+				!strings.Contains(parsed.Freshness.Entries[0].ChangedRequirementPaths[0], sandbox.RedactionMarker) ||
+				!strings.Contains(parsed.Freshness.Entries[0].CodeInventoryComparison, sandbox.RedactionMarker) {
+				t.Fatalf("expected redacted DecisionFreshnessStatus Phase 7.2 fields: %+v", parsed.Freshness)
+			}
+		} else {
+			for _, want := range []string{
+				"accepted_recommendations:",
+				"rejected_reason[",
+				"Decision Brief (authority=host_or_human_only):",
+				"Tradeoff Comparison (1):",
+				"Accepted Recommendations:",
+				"Rejected Alternative Reason [",
+				"Decision Freshness (1):",
+			} {
+				if !strings.Contains(outStr, want) {
+					t.Fatalf("phase72 decisions/brief text output missing %q:\n%s", want, outStr)
+				}
+			}
+		}
+	}
+	if !strings.Contains(origDecide.Decisions[0].AcceptedRecommendations[0], skSentinel) ||
+		!strings.Contains(origDecide.DecisionBrief.TradeoffComparison[0].TradeoffNote, bearerSentinel) {
+		t.Fatal("printDecisionsResult mutated caller DecideResponse")
 	}
 }
 

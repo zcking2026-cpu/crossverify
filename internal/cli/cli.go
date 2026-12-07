@@ -1266,8 +1266,38 @@ func redactStringMapForCLI(in map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[redactCLIString(k)] = redactCLIString(v)
+	for _, k := range sortedMapKeys(in) {
+		out[redactCLIString(k)] = redactCLIString(in[k])
+	}
+	return out
+}
+
+func redactStringIntMapForCLI(in map[string]int) map[string]int {
+	if in == nil {
+		return nil
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make(map[string]int, len(in))
+	for _, k := range keys {
+		out[redactCLIString(k)] = in[k]
+	}
+	return out
+}
+
+func redactDecisionContractSignaturesForCLI(in []types.DecisionContractSignature) []types.DecisionContractSignature {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.DecisionContractSignature, len(in))
+	for i, c := range in {
+		c.Path = redactCLIString(c.Path)
+		c.FileSHA256 = redactCLIString(c.FileSHA256)
+		c.ExportedSignatureDigest = redactCLIString(c.ExportedSignatureDigest)
+		out[i] = c
 	}
 	return out
 }
@@ -1305,12 +1335,24 @@ func redactDecisionBriefForCLI(brief *types.DecisionBrief) *types.DecisionBrief 
 			cp.AlternativesEvaluated[i] = row
 		}
 	}
+	if brief.TradeoffComparison != nil {
+		cp.TradeoffComparison = make([]types.DimensionComparisonRow, len(brief.TradeoffComparison))
+		for i, row := range brief.TradeoffComparison {
+			row.Dimension = redactCLIString(row.Dimension)
+			row.ScoresByProposal = redactStringIntMapForCLI(row.ScoresByProposal)
+			row.LeadingProposalID = redactCLIString(row.LeadingProposalID)
+			row.TradeoffNote = redactCLIString(row.TradeoffNote)
+			cp.TradeoffComparison[i] = row
+		}
+	}
 	cp.SupportingEvidence = redactStringSlice(brief.SupportingEvidence)
 	cp.Advantages = redactStringSlice(brief.Advantages)
 	cp.Disadvantages = redactStringSlice(brief.Disadvantages)
 	cp.HiddenDependencies = redactStringSlice(brief.HiddenDependencies)
 	cp.LongTermConsequences = redactStringSlice(brief.LongTermConsequences)
+	cp.AcceptedRecommendations = redactStringSlice(brief.AcceptedRecommendations)
 	cp.RejectedAlternatives = redactStringSlice(brief.RejectedAlternatives)
+	cp.RejectedAlternativeReasons = redactStringMapForCLI(brief.RejectedAlternativeReasons)
 	cp.UnresolvedUncertainties = redactStringSlice(brief.UnresolvedUncertainties)
 	cp.ProposalDispositionsUsed = redactStringMapForCLI(brief.ProposalDispositionsUsed)
 	return &cp
@@ -1334,6 +1376,9 @@ func redactDecisionFreshnessForCLI(rep *types.DecisionFreshnessReport) *types.De
 			e.SnapshotComparison = redactCLIString(e.SnapshotComparison)
 			e.ContractComparison = redactCLIString(e.ContractComparison)
 			e.ChangedPaths = redactStringSlice(e.ChangedPaths)
+			e.RequirementComparison = redactCLIString(e.RequirementComparison)
+			e.ChangedRequirementPaths = redactStringSlice(e.ChangedRequirementPaths)
+			e.CodeInventoryComparison = redactCLIString(e.CodeInventoryComparison)
 			cp.Entries[i] = e
 		}
 	}
@@ -1350,19 +1395,14 @@ func redactDecisionRecordForCLI(rec types.DecisionRecord) types.DecisionRecord {
 	rec.Outcome = types.DecisionOutcome(redactCLIString(string(rec.Outcome)))
 	rec.Rationale = redactCLIString(rec.Rationale)
 	rec.AcceptedRisks = redactStringSlice(rec.AcceptedRisks)
+	rec.AcceptedRecommendations = redactStringSlice(rec.AcceptedRecommendations)
 	rec.RejectedAlternatives = redactStringSlice(rec.RejectedAlternatives)
+	rec.RejectedAlternativeReasons = redactStringMapForCLI(rec.RejectedAlternativeReasons)
 	rec.SnapshotSHA = redactCLIString(rec.SnapshotSHA)
 	rec.SnapshotFormat = redactCLIString(rec.SnapshotFormat)
-	if rec.ContractBaseline != nil {
-		base := make([]types.DecisionContractSignature, len(rec.ContractBaseline))
-		for i, c := range rec.ContractBaseline {
-			c.Path = redactCLIString(c.Path)
-			c.FileSHA256 = redactCLIString(c.FileSHA256)
-			c.ExportedSignatureDigest = redactCLIString(c.ExportedSignatureDigest)
-			base[i] = c
-		}
-		rec.ContractBaseline = base
-	}
+	rec.ContractBaseline = redactDecisionContractSignaturesForCLI(rec.ContractBaseline)
+	rec.RequirementBaseline = redactDecisionContractSignaturesForCLI(rec.RequirementBaseline)
+	rec.CodeInventorySHA256 = redactCLIString(rec.CodeInventorySHA256)
 	rec.Evaluation = redactAlternativeEvaluationForCLI(rec.Evaluation)
 	rec.SupersedesDecisionID = redactCLIString(rec.SupersedesDecisionID)
 	rec.Author = redactCLIString(rec.Author)
@@ -1510,24 +1550,17 @@ func redactImprovementTaskForCLI(t types.ImprovementTask) types.ImprovementTask 
 	t.FindingIDs = redactStringSlice(t.FindingIDs)
 	t.DependsOnTaskIDs = redactStringSlice(t.DependsOnTaskIDs)
 	t.AffectedFiles = redactStringSlice(t.AffectedFiles)
+	t.AcceptedSolutionKeys = redactStringSlice(t.AcceptedSolutionKeys)
 	t.VerificationMode = types.TaskVerificationMode(redactCLIString(string(t.VerificationMode)))
 	t.VerifyCommandIDs = redactStringSlice(t.VerifyCommandIDs)
 	t.BaselineSnapshotSHA = redactCLIString(t.BaselineSnapshotSHA)
-	if t.BaselineFileHashes != nil {
-		bfh := make(map[string]string, len(t.BaselineFileHashes))
-		for _, k := range sortedMapKeys(t.BaselineFileHashes) {
-			bfh[redactCLIString(k)] = redactCLIString(t.BaselineFileHashes[k])
-		}
-		t.BaselineFileHashes = bfh
-	}
+	t.BaselineSnapshotFormat = redactCLIString(t.BaselineSnapshotFormat)
+	t.BaselineFileHashes = redactStringMapForCLI(t.BaselineFileHashes)
+	t.BaselineMetadataHashes = redactStringMapForCLI(t.BaselineMetadataHashes)
 	t.ImplementedSnapshotSHA = redactCLIString(t.ImplementedSnapshotSHA)
-	if t.ImplementedFileHashes != nil {
-		fh := make(map[string]string, len(t.ImplementedFileHashes))
-		for _, k := range sortedMapKeys(t.ImplementedFileHashes) {
-			fh[redactCLIString(k)] = redactCLIString(t.ImplementedFileHashes[k])
-		}
-		t.ImplementedFileHashes = fh
-	}
+	t.ImplementedSnapshotFormat = redactCLIString(t.ImplementedSnapshotFormat)
+	t.ImplementedFileHashes = redactStringMapForCLI(t.ImplementedFileHashes)
+	t.ImplementedMetadataHashes = redactStringMapForCLI(t.ImplementedMetadataHashes)
 	t.ReReviewAuditID = redactCLIString(t.ReReviewAuditID)
 	t.ReReviewEffectiveModel = redactCLIString(t.ReReviewEffectiveModel)
 	t.Status = types.ImprovementTaskStatus(redactCLIString(string(t.Status)))
@@ -1963,13 +1996,17 @@ func printDecisionsResult(w io.Writer, resp *transport.DecideResponse, asJSON bo
 		return
 	}
 	writeRedactedf(w, "Audit ID: %s | Collaboration State: %s\n", resp.AuditID, fallbackDash(string(resp.CollaborationState)))
-	if len(resp.Decisions) == 0 {
+	decisions := resp.Decisions
+	if len(decisions) == 0 && resp.Decision != nil {
+		decisions = []types.DecisionRecord{*resp.Decision}
+	}
+	if len(decisions) == 0 {
 		writeRedacted(w, "\nDecisions: (none)\n")
 	} else {
-		writeRedactedf(w, "\nDecisions (%d):\n", len(resp.Decisions))
+		writeRedactedf(w, "\nDecisions (%d):\n", len(decisions))
 		writeRedactedf(w, "  %-18s %-19s %-16s %-24s %-32s %s\n",
 			"ID", "OUTCOME", "THREAD_ID", "FINDINGS", "RATIONALE", "RECORD_DIGEST")
-		for _, d := range resp.Decisions {
+		for _, d := range decisions {
 			threadID := fallbackDash(singleLineRedacted(d.ThreadID))
 			findings := fallbackDash(singleLineRedacted(strings.Join(d.FindingIDs, ",")))
 			rationale := fallbackDash(singleLineRedacted(d.Rationale))
@@ -1981,6 +2018,72 @@ func printDecisionsResult(w io.Writer, resp *transport.DecideResponse, asJSON bo
 				findings,
 				rationale,
 				digest)
+			if acc := redactSingleLineList(d.AcceptedRecommendations); len(acc) > 0 {
+				writeRedactedf(w, "      accepted_recommendations: %s\n", strings.Join(acc, "; "))
+			}
+			for _, k := range sortedMapKeys(d.RejectedAlternativeReasons) {
+				writeRedactedf(w, "      rejected_reason[%s]: %s\n",
+					fallbackDash(singleLineRedacted(k)),
+					fallbackDash(singleLineRedacted(d.RejectedAlternativeReasons[k])))
+			}
+		}
+	}
+	if brief := resp.DecisionBrief; brief != nil {
+		writeRedactedf(w, "\nDecision Brief (authority=%s):\n", fallbackDash(singleLineRedacted(brief.DecisionAuthority)))
+		if len(brief.TradeoffComparison) > 0 {
+			writeRedactedf(w, "  Tradeoff Comparison (%d):\n", len(brief.TradeoffComparison))
+			for _, row := range brief.TradeoffComparison {
+				scoreKeys := make([]string, 0, len(row.ScoresByProposal))
+				for k := range row.ScoresByProposal {
+					scoreKeys = append(scoreKeys, k)
+				}
+				slices.Sort(scoreKeys)
+				scoreParts := make([]string, 0, len(scoreKeys))
+				for _, k := range scoreKeys {
+					scoreParts = append(scoreParts, fmt.Sprintf("%s=%d", fallbackDash(singleLineRedacted(k)), row.ScoresByProposal[k]))
+				}
+				scoresStr := "-"
+				if len(scoreParts) > 0 {
+					scoresStr = strings.Join(scoreParts, ", ")
+				}
+				notePart := ""
+				if note := singleLineRedacted(row.TradeoffNote); note != "" {
+					notePart = " | note=" + note
+				}
+				writeRedactedf(w, "    - %s | leading=%s | scores=%s%s\n",
+					fallbackDash(singleLineRedacted(row.Dimension)),
+					fallbackDash(singleLineRedacted(row.LeadingProposalID)),
+					scoresStr,
+					notePart)
+			}
+		}
+		if acc := redactSingleLineList(brief.AcceptedRecommendations); len(acc) > 0 {
+			writeRedactedf(w, "  Accepted Recommendations: %s\n", strings.Join(acc, "; "))
+		}
+		for _, k := range sortedMapKeys(brief.RejectedAlternativeReasons) {
+			writeRedactedf(w, "  Rejected Alternative Reason [%s]: %s\n",
+				fallbackDash(singleLineRedacted(k)),
+				fallbackDash(singleLineRedacted(brief.RejectedAlternativeReasons[k])))
+		}
+	}
+	if fresh := resp.Freshness; fresh != nil && len(fresh.Entries) > 0 {
+		writeRedactedf(w, "\nDecision Freshness (%d):\n", len(fresh.Entries))
+		for _, e := range fresh.Entries {
+			reqPart := ""
+			if rc := singleLineRedacted(e.RequirementComparison); rc != "" {
+				reqPart += " | requirements=" + rc
+			}
+			if cic := singleLineRedacted(e.CodeInventoryComparison); cic != "" {
+				reqPart += " | code_inventory=" + cic
+			}
+			if paths := redactSingleLineList(e.ChangedRequirementPaths); len(paths) > 0 {
+				reqPart += " | changed_req_paths=" + strings.Join(paths, ", ")
+			}
+			writeRedactedf(w, "  - %s | snapshot=%s | contract=%s%s\n",
+				fallbackDash(singleLineRedacted(e.DecisionID)),
+				fallbackDash(singleLineRedacted(e.SnapshotComparison)),
+				fallbackDash(singleLineRedacted(e.ContractComparison)),
+				reqPart)
 		}
 	}
 	for _, warn := range resp.Warnings {

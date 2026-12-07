@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -890,6 +891,13 @@ func BuildUnderstanding(
 		}
 	}
 
+	// Run bounded business workflow analysis (read-only on Sandbox + ProjectKnowledgeGraph).
+	var wfMap *types.BusinessWorkflowMap
+	if !focusEmptyAfterFilter {
+		wfMap = AnalyzeBusinessWorkflows(sb, g, safeFocusPaths)
+	}
+	codeownersRules := loadCodeownersRules(sb)
+
 	// Build scoped Modules list and TestingProfile.
 	modules := make([]types.ModuleSummary, 0, len(view.modules))
 	modSourcePaths := make(map[string][]string, len(view.modules))
@@ -915,6 +923,9 @@ func BuildUnderstanding(
 		modTestPaths[mod] = testPaths
 		modStale[mod] = isStale
 
+		owners := resolveModuleOwners(sb, mod, srcPaths, codeownersRules)
+		responsibility := deriveModuleResponsibility(mod, srcPaths, view.safeNodes, wfMap)
+
 		modules = append(modules, types.ModuleSummary{
 			Module:          mod,
 			Language:        acc.primaryLanguage(),
@@ -923,6 +934,8 @@ func BuildUnderstanding(
 			ExportedSymbols: acc.exportedCount,
 			Imports:         acc.sortedImports(),
 			SourcePaths:     srcPaths,
+			Owners:          owners,
+			Responsibility:  responsibility,
 			Stale:           isStale,
 		})
 	}
@@ -1223,6 +1236,79 @@ func BuildUnderstanding(
 				len(tPaths), testFuncsByModule[mod], mod)
 		}
 		addStructuralClaim(claimIDStable("fact:tests", mod), stmt, "test_code", tPaths, modStale[mod], true)
+	}
+
+	// Stratify extracted BusinessWorkflows claims into ConfirmedFacts (direct Go AST facts)
+	// vs InferredRequirements (multi-hop / heuristic / TS / JS / Python workflows, INV-13).
+	if wfMap != nil {
+		for _, ent := range wfMap.Entities {
+			if !inFocusPath(ent.Path) {
+				continue
+			}
+			var stmt string
+			if len(ent.States) > 0 {
+				stmt = fmt.Sprintf("Business entity %s in %s tracks states [%s]", ent.Name, ent.Module, strings.Join(ent.States, ", "))
+			} else if len(ent.StatusFields) > 0 {
+				stmt = fmt.Sprintf("Business entity %s in %s declares status field(s) [%s]", ent.Name, ent.Module, strings.Join(ent.StatusFields, ", "))
+			} else {
+				stmt = fmt.Sprintf("Business entity %s in %s participates in domain lifecycle", ent.Name, ent.Module)
+			}
+			if ent.EpistemicTier == types.EpistemicConfirmed {
+				addStructuralClaim(claimIDStable("fact:wf_entity", ent.ID), stmt, "ast_code", []string{ent.Path}, modStale[ent.Module], false)
+			} else if refs := filterSafePathSlice(sb, []string{ent.Path}); len(refs) > 0 {
+				inferredRequirements = append(inferredRequirements, types.UnderstandingClaim{
+					ID:            claimIDStable("inferred:wf_entity", ent.ID),
+					Statement:     sanitizeText(stmt, maxUnderstandingTextBytes),
+					EpistemicTier: types.EpistemicInferred,
+					SourceKind:    "heuristic",
+					EvidenceRefs:  refs,
+					Stale:         modStale[ent.Module] || g.HintOnly,
+				})
+			}
+		}
+
+		for _, tr := range wfMap.StateTransitions {
+			trPath := ParseCitationPath(tr.EvidenceRef)
+			if trPath == "" || !inFocusPath(trPath) {
+				continue
+			}
+			stmt := fmt.Sprintf("Function %s transitions %s to state %s", tr.TriggerSymbol, tr.Entity, tr.ToState)
+			if tr.FromState != "" {
+				stmt = fmt.Sprintf("Function %s transitions %s from %s to %s", tr.TriggerSymbol, tr.Entity, tr.FromState, tr.ToState)
+			}
+			if tr.EpistemicTier == types.EpistemicConfirmed {
+				addStructuralClaim(claimIDStable("fact:wf_transition", tr.EvidenceRef+":"+tr.ToState), stmt, "ast_code", []string{trPath}, modStale[moduleDirForPath(trPath)], false)
+			}
+		}
+
+		for _, wf := range wfMap.Workflows {
+			var wfPaths []string
+			for _, step := range wf.Steps {
+				if p := ParseCitationPath(step.EvidenceRef); p != "" && inFocusPath(p) {
+					wfPaths = append(wfPaths, p)
+				}
+			}
+			safeWfPaths := filterSafePathSlice(sb, wfPaths)
+			if len(safeWfPaths) == 0 {
+				continue
+			}
+			stmt := fmt.Sprintf("Business workflow %s spans %d step(s) across module(s) [%s]", wf.Name, len(wf.Steps), strings.Join(wf.CrossModulePath, ", "))
+			if len(wf.Entities) > 0 {
+				stmt += fmt.Sprintf(" affecting [%s]", strings.Join(wf.Entities, ", "))
+			}
+			if wf.EpistemicTier == types.EpistemicConfirmed && len(wf.CrossModulePath) <= 1 && !wf.Stale {
+				addStructuralClaim(claimIDStable("fact:workflow", wf.ID), stmt, "ast_code", safeWfPaths, wf.Stale, false)
+			} else {
+				inferredRequirements = append(inferredRequirements, types.UnderstandingClaim{
+					ID:            claimIDStable("inferred:workflow", wf.ID),
+					Statement:     sanitizeText(stmt, maxUnderstandingTextBytes),
+					EpistemicTier: types.EpistemicInferred,
+					SourceKind:    "heuristic",
+					EvidenceRefs:  safeWfPaths,
+					Stale:         wf.Stale || g.HintOnly,
+				})
+			}
+		}
 	}
 
 	// Build DocumentedRequirements strictly from NodeRequirement (always documentation / INFERRED).
@@ -1699,6 +1785,7 @@ func BuildUnderstanding(
 		Entrypoints:            entrypoints,
 		APIs:                   apis,
 		DataModels:             dataModels,
+		BusinessWorkflows:      wfMap,
 		TestingProfile:         testingProfile,
 		LanguageCapabilities:   BuildLanguageCapabilities(g, sb),
 		HistoricalDecisions:    historicalDecisions,
@@ -2104,6 +2191,31 @@ func redactProjectUnderstandingCopy(u types.ProjectUnderstanding) types.ProjectU
 		for j := range cp.Modules[i].Imports {
 			cp.Modules[i].Imports[j] = redactText(cp.Modules[i].Imports[j])
 		}
+		for j := range cp.Modules[i].Owners {
+			cp.Modules[i].Owners[j] = redactText(cp.Modules[i].Owners[j])
+		}
+		cp.Modules[i].Responsibility = sanitizeText(cp.Modules[i].Responsibility, 240)
+	}
+	if cp.BusinessWorkflows != nil {
+		for i := range cp.BusinessWorkflows.Entities {
+			cp.BusinessWorkflows.Entities[i].Name = redactText(cp.BusinessWorkflows.Entities[i].Name)
+		}
+		for i := range cp.BusinessWorkflows.StateTransitions {
+			cp.BusinessWorkflows.StateTransitions[i].Entity = redactText(cp.BusinessWorkflows.StateTransitions[i].Entity)
+			cp.BusinessWorkflows.StateTransitions[i].TriggerSymbol = redactText(cp.BusinessWorkflows.StateTransitions[i].TriggerSymbol)
+			cp.BusinessWorkflows.StateTransitions[i].GuardSummary = redactText(cp.BusinessWorkflows.StateTransitions[i].GuardSummary)
+		}
+		for i := range cp.BusinessWorkflows.Workflows {
+			cp.BusinessWorkflows.Workflows[i].Name = redactText(cp.BusinessWorkflows.Workflows[i].Name)
+			cp.BusinessWorkflows.Workflows[i].Entrypoint = redactText(cp.BusinessWorkflows.Workflows[i].Entrypoint)
+		}
+		for i := range cp.BusinessWorkflows.Gaps {
+			cp.BusinessWorkflows.Gaps[i].Title = redactText(cp.BusinessWorkflows.Gaps[i].Title)
+			cp.BusinessWorkflows.Gaps[i].RecommendedFix = redactText(cp.BusinessWorkflows.Gaps[i].RecommendedFix)
+		}
+		for i := range cp.BusinessWorkflows.Warnings {
+			cp.BusinessWorkflows.Warnings[i] = redactText(cp.BusinessWorkflows.Warnings[i])
+		}
 	}
 	for i := range cp.APIs {
 		cp.APIs[i] = redactKnowledgeNode(cp.APIs[i])
@@ -2418,4 +2530,288 @@ func MergeModelUnderstanding(
 
 	sort.Strings(merged.Warnings)
 	return merged, nil
+}
+
+type codeownersRule struct {
+	pattern  string
+	owners   []string
+	anchored bool
+	dirOnly  bool
+	re       *regexp.Regexp
+}
+
+func loadCodeownersRules(sb *sandbox.Sandbox) []codeownersRule {
+	if sb == nil {
+		return nil
+	}
+	candidates := []string{"CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"}
+	for _, cand := range candidates {
+		if sb.IsSensitivePath(cand) {
+			continue
+		}
+		data, _, _, _, err := sb.ReadWorkspaceBytes(cand)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		return parseCodeownersBytes(data)
+	}
+	return nil
+}
+
+func parseCodeownersBytes(data []byte) []codeownersRule {
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	var rules []codeownersRule
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
+			continue
+		}
+		// Strip inline trailing comment outside escaped chars.
+		if idx := strings.Index(line, " #"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		pat := fields[0]
+		var owners []string
+		for _, ow := range fields[1:] {
+			if strings.HasPrefix(ow, "#") {
+				break
+			}
+			clean := strings.TrimSpace(redactText(ow))
+			if clean != "" {
+				owners = append(owners, clean)
+			}
+		}
+		rule, ok := compileCodeownersRule(pat, owners)
+		if ok {
+			rules = append(rules, rule)
+		}
+	}
+	return rules
+}
+
+func compileCodeownersRule(rawPattern string, owners []string) (codeownersRule, bool) {
+	pat := strings.TrimSpace(strings.ReplaceAll(rawPattern, "\\", "/"))
+	if pat == "" {
+		return codeownersRule{}, false
+	}
+	dirOnly := strings.HasSuffix(pat, "/")
+	anchored := strings.HasPrefix(pat, "/")
+	trimmed := strings.TrimPrefix(pat, "/")
+	if !anchored && strings.Contains(strings.TrimSuffix(trimmed, "/"), "/") {
+		anchored = true
+	}
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	if trimmed == "" {
+		if dirOnly || pat == "/" {
+			re, err := regexp.Compile(`^.*$`)
+			if err != nil {
+				return codeownersRule{}, false
+			}
+			return codeownersRule{pattern: pat, owners: owners, anchored: true, dirOnly: true, re: re}, true
+		}
+		return codeownersRule{}, false
+	}
+
+	var expr strings.Builder
+	if anchored {
+		expr.WriteByte('^')
+	} else {
+		expr.WriteString(`(?:^|/)`)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == '*' {
+			if i+1 < len(trimmed) && trimmed[i+1] == '*' {
+				if i+2 < len(trimmed) && trimmed[i+2] == '/' {
+					expr.WriteString(`(?:.*/)?`)
+					i += 2
+				} else {
+					expr.WriteString(`.*`)
+					i++
+				}
+			} else {
+				expr.WriteString(`[^/]*`)
+			}
+			continue
+		}
+		if trimmed[i] == '?' {
+			expr.WriteString(`[^/]`)
+			continue
+		}
+		expr.WriteString(regexp.QuoteMeta(string(trimmed[i])))
+	}
+	if dirOnly || (!strings.Contains(path.Base(trimmed), ".") && trimmed != "*") {
+		expr.WriteString(`(?:/.*)?$`)
+	} else if trimmed == "*" {
+		expr.WriteString(`(?:/.*)?$`)
+	} else {
+		expr.WriteByte('$')
+	}
+	re, err := regexp.Compile(expr.String())
+	if err != nil {
+		return codeownersRule{}, false
+	}
+	return codeownersRule{
+		pattern:  pat,
+		owners:   owners,
+		anchored: anchored,
+		dirOnly:  dirOnly,
+		re:       re,
+	}, true
+}
+
+func resolveOwnersForPath(relPath string, rules []codeownersRule) []string {
+	norm := normalizeSlashPath(relPath)
+	if norm == "" || len(rules) == 0 {
+		return nil
+	}
+	var matched []string
+	for _, r := range rules {
+		if r.re != nil && r.re.MatchString(norm) {
+			matched = r.owners
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	return append([]string(nil), matched...)
+}
+
+func resolveModuleOwners(sb *sandbox.Sandbox, mod string, srcPaths []string, rules []codeownersRule) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	ownerSet := map[string]bool{}
+	targets := srcPaths
+	if len(targets) == 0 && mod != "" && mod != "." {
+		targets = []string{mod + "/_"}
+	}
+	for _, p := range targets {
+		if sb != nil && sb.IsSensitivePath(p) {
+			continue
+		}
+		for _, ow := range resolveOwnersForPath(p, rules) {
+			clean := strings.TrimSpace(redactText(ow))
+			if clean != "" {
+				ownerSet[clean] = true
+			}
+		}
+	}
+	if len(ownerSet) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ownerSet))
+	for ow := range ownerSet {
+		out = append(out, ow)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func deriveModuleResponsibility(
+	mod string,
+	srcPaths []string,
+	safeNodes map[string]types.KnowledgeNode,
+	wfMap *types.BusinessWorkflowMap,
+) string {
+	// 1. Package doc comment from non-test file node summary (prefer doc.go, else sorted file order).
+	var docSummaries []string
+	var apiNames []string
+	var modelNames []string
+	var funcNames []string
+
+	sortedSrc := append([]string(nil), srcPaths...)
+	sort.Strings(sortedSrc)
+	// Put doc.go first if present.
+	sort.SliceStable(sortedSrc, func(i, j int) bool {
+		iDoc := strings.EqualFold(path.Base(sortedSrc[i]), "doc.go")
+		jDoc := strings.EqualFold(path.Base(sortedSrc[j]), "doc.go")
+		if iDoc != jDoc {
+			return iDoc
+		}
+		return sortedSrc[i] < sortedSrc[j]
+	})
+
+	for _, sp := range sortedSrc {
+		if isTestFocusPath(sp) {
+			continue
+		}
+		if fn, ok := safeNodes["file:"+sp]; ok && strings.TrimSpace(fn.Summary) != "" {
+			docSummaries = append(docSummaries, strings.TrimSpace(fn.Summary))
+			break
+		}
+	}
+
+	if wfMap != nil {
+		for _, ent := range wfMap.Entities {
+			if ent.Module == mod && ent.Name != "" {
+				modelNames = append(modelNames, ent.Name)
+			}
+		}
+	}
+	for _, n := range safeNodes {
+		if normalizeSlashPath(n.Module) != mod && moduleDirForPath(n.Path) != mod {
+			continue
+		}
+		if n.Path != "" && isTestFocusPath(n.Path) {
+			continue
+		}
+		switch n.Kind {
+		case types.NodeAPI:
+			if n.Name != "" {
+				apiNames = append(apiNames, n.Name)
+			}
+		case types.NodeDataModel:
+			if n.Exported && n.Name != "" {
+				modelNames = append(modelNames, n.Name)
+			}
+		case types.NodeFunction:
+			if n.Exported && n.Name != "" {
+				funcNames = append(funcNames, n.Name)
+			}
+		}
+	}
+
+	dedupSortCap := func(in []string, max int) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		seen := map[string]bool{}
+		var out []string
+		for _, item := range in {
+			if item == "" || seen[item] {
+				continue
+			}
+			seen[item] = true
+			out = append(out, item)
+		}
+		sort.Strings(out)
+		if max > 0 && len(out) > max {
+			out = out[:max]
+		}
+		return out
+	}
+	apiNames = dedupSortCap(apiNames, 3)
+	modelNames = dedupSortCap(modelNames, 3)
+	funcNames = dedupSortCap(funcNames, 3)
+
+	var parts []string
+	if len(docSummaries) > 0 {
+		parts = append(parts, docSummaries[0])
+	}
+	if len(apiNames) > 0 {
+		parts = append(parts, "Exposes APIs ["+strings.Join(apiNames, ", ")+"]")
+	}
+	if len(modelNames) > 0 {
+		parts = append(parts, "manages models ["+strings.Join(modelNames, ", ")+"]")
+	} else if len(parts) == 0 && len(funcNames) > 0 {
+		parts = append(parts, "Provides ["+strings.Join(funcNames, ", ")+"]")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return sanitizeText(strings.Join(parts, "; "), 240)
 }

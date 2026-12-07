@@ -49,22 +49,24 @@ type DiscussResponse struct {
 
 // DecideRequest is the wire DTO for the additive MCP tool `verify_decide` (Phase 3).
 type DecideRequest struct {
-	Action               string                `json:"action"` // record | list | get
-	AuditID              string                `json:"audit_id"`
-	DecisionID           string                `json:"decision_id,omitempty"`
-	ThreadID             string                `json:"thread_id,omitempty"`
-	FindingIDs           []string                     `json:"finding_ids,omitempty"`
-	ProposalIDs          []string                     `json:"proposal_ids,omitempty"`
-	ProposalDispositions map[string]string            `json:"proposal_dispositions,omitempty"`
-	Outcome              types.DecisionOutcome        `json:"outcome,omitempty"`
-	Rationale            string                       `json:"rationale,omitempty"`
-	AcceptedRisks        []string                     `json:"accepted_risks,omitempty"`
-	RejectedAlternatives []string                     `json:"rejected_alternatives,omitempty"`
-	Evaluation           *types.AlternativeEvaluation `json:"evaluation,omitempty"`
-	SupersedesDecisionID string                       `json:"supersedes_decision_id,omitempty"`
-	Author               string                `json:"author,omitempty"`
-	Detail               string                `json:"detail,omitempty"` // compact | full
-	IdempotencyKey       string                `json:"idempotency_key,omitempty"`
+	Action                     string                       `json:"action"` // record | list | get
+	AuditID                    string                       `json:"audit_id"`
+	DecisionID                 string                       `json:"decision_id,omitempty"`
+	ThreadID                   string                       `json:"thread_id,omitempty"`
+	FindingIDs                 []string                     `json:"finding_ids,omitempty"`
+	ProposalIDs                []string                     `json:"proposal_ids,omitempty"`
+	ProposalDispositions       map[string]string            `json:"proposal_dispositions,omitempty"`
+	Outcome                    types.DecisionOutcome        `json:"outcome,omitempty"`
+	Rationale                  string                       `json:"rationale,omitempty"`
+	AcceptedRisks              []string                     `json:"accepted_risks,omitempty"`
+	AcceptedRecommendations    []string                     `json:"accepted_recommendations,omitempty"`
+	RejectedAlternatives       []string                     `json:"rejected_alternatives,omitempty"`
+	RejectedAlternativeReasons map[string]string            `json:"rejected_alternative_reasons,omitempty"`
+	Evaluation                 *types.AlternativeEvaluation `json:"evaluation,omitempty"`
+	SupersedesDecisionID       string                       `json:"supersedes_decision_id,omitempty"`
+	Author                     string                       `json:"author,omitempty"`
+	Detail                     string                       `json:"detail,omitempty"` // compact | full
+	IdempotencyKey             string                       `json:"idempotency_key,omitempty"`
 }
 
 // DecideResponse is returned by `verify_decide`.
@@ -152,6 +154,7 @@ type TasksRequest struct {
 	FindingIDs             []string                    `json:"finding_ids,omitempty"`
 	DependsOnTaskIDs       []string                    `json:"depends_on_task_ids,omitempty"`
 	AffectedFiles          []string                    `json:"affected_files,omitempty"`
+	AcceptedSolutionKeys   []string                    `json:"accepted_solution_keys,omitempty"`
 	VerificationMode       types.TaskVerificationMode  `json:"verification_mode,omitempty"`
 	VerifyCommandIDs       []string                    `json:"verify_command_ids,omitempty"`
 	Status                 types.ImprovementTaskStatus `json:"status,omitempty"`

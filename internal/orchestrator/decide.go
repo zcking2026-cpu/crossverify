@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -282,6 +283,16 @@ func (dc *decisionCoordinator) recordDecision(
 	}
 	req.ProposalDispositions = normDispositions
 
+	if err := validateAlternativeEvaluation(req.Evaluation); err != nil {
+		return nil, err
+	}
+	normRejectedReasons, rerr := types.NormalizeStringMapTrimmed(req.RejectedAlternativeReasons, "rejected_alternative_reasons")
+	if rerr != nil {
+		return nil, rerr
+	}
+	req.RejectedAlternativeReasons = normRejectedReasons
+	req.AcceptedRecommendations = types.NormalizeStringSliceTrimmedUnique(req.AcceptedRecommendations)
+
 	idempKey := strings.TrimSpace(req.IdempotencyKey)
 	opKey := ""
 	idempFP := ""
@@ -290,9 +301,9 @@ func (dc *decisionCoordinator) recordDecision(
 		idempFP = computeDecideRequestFingerprint(req)
 	}
 
-	// Capture live workspace snapshot SHA, typed snapshot format, and live-bytes contract baseline
-	// cleanly BEFORE acquiring collab.lock (F-005).
-	snapshotSHA, snapshotFormat, contractBaseline := dc.captureSessionLiveSnapshotAndContracts(auditID, sess, req)
+	// Capture live workspace snapshot SHA, typed snapshot format, and live-bytes contract/requirement/code
+	// baselines cleanly BEFORE acquiring collab.lock strictly via policy-bound sandbox (F-005, F-008).
+	capture := dc.captureSessionLiveSnapshotAndContracts(auditID, sess, req)
 
 	var (
 		recorded            *types.DecisionRecord
@@ -350,22 +361,27 @@ func (dc *decisionCoordinator) recordDecision(
 		}
 
 		rec, berr := collab.BuildDecisionRecord(collab.DecisionInput{
-			AuditID:              auditID,
-			ThreadID:             threadID,
-			FindingIDs:           resolvedFindingIDs,
-			ProposalIDs:          req.ProposalIDs,
-			ProposalDispositions: validatedDispositions,
-			Outcome:              req.Outcome,
-			Rationale:            req.Rationale,
-			AcceptedRisks:        req.AcceptedRisks,
-			RejectedAlternatives: req.RejectedAlternatives,
-			SnapshotSHA:          snapshotSHA,
-			SnapshotFormat:       snapshotFormat,
-			ContractBaseline:     contractBaseline,
-			Evaluation:           req.Evaluation,
-			SupersedesDecisionID: req.SupersedesDecisionID,
-			Author:               req.Author,
-			Now:                  now,
+			AuditID:                     auditID,
+			ThreadID:                    threadID,
+			FindingIDs:                  resolvedFindingIDs,
+			ProposalIDs:                 req.ProposalIDs,
+			ProposalDispositions:        validatedDispositions,
+			Outcome:                     req.Outcome,
+			Rationale:                   req.Rationale,
+			AcceptedRisks:               req.AcceptedRisks,
+			AcceptedRecommendations:     req.AcceptedRecommendations,
+			RejectedAlternatives:        req.RejectedAlternatives,
+			RejectedAlternativeReasons:  req.RejectedAlternativeReasons,
+			SnapshotSHA:                 capture.snapshotSHA,
+			SnapshotFormat:              capture.snapshotFormat,
+			ContractBaseline:            capture.contractBaseline,
+			RequirementBaseline:         capture.requirementBaseline,
+			RequirementBaselineCaptured: capture.requirementBaselineCaptured,
+			CodeInventorySHA256:         capture.codeInventorySHA256,
+			Evaluation:                  req.Evaluation,
+			SupersedesDecisionID:        req.SupersedesDecisionID,
+			Author:                      req.Author,
+			Now:                         now,
 		}, st.Decisions)
 		if berr != nil {
 			return berr
@@ -375,6 +391,7 @@ func (dc *decisionCoordinator) recordDecision(
 		// Never guess partial acceptance from ProposalIDs list order.
 		var syncWarns []string
 		appliedDispositions, syncWarns = applyDecisionProposalDispositions(st, rec, validatedDispositions)
+		warnings = append(warnings, capture.warnings...)
 		warnings = append(warnings, syncWarns...)
 
 		// Transition settled thread out of PendingDecisionThreadIDs cleanly.
@@ -1080,8 +1097,7 @@ func captureSessionLiveSnapshotWithFormat(cfg *config.Config, sess *persistence.
 	}
 	ws := session.ResolveSessionWorkspace(sess)
 	if ws != "" {
-		sb := openSessionSandboxReadOnly(cfg, ws)
-		if sb != nil {
+		if sb, err := openSessionSandboxReadOnly(cfg, ws); err == nil && sb != nil {
 			if treeSHA, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); herr == nil && strings.TrimSpace(treeSHA) != "" {
 				return strings.TrimSpace(treeSHA), "workspace_fingerprint_v2"
 			}
@@ -1093,35 +1109,73 @@ func captureSessionLiveSnapshotWithFormat(cfg *config.Config, sess *persistence.
 	return "", ""
 }
 
-func openSessionSandboxReadOnly(cfg *config.Config, ws string) *sandbox.Sandbox {
+func openSessionSandboxReadOnly(cfg *config.Config, ws string) (*sandbox.Sandbox, error) {
 	if strings.TrimSpace(ws) == "" {
-		return nil
+		return nil, errors.New("workspace path is empty")
 	}
-	if pol, err := config.ResolveWorkspacePolicyStrict(cfg, ws); err == nil && pol != nil {
-		if sb, sberr := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs); sberr == nil && sb != nil {
-			return sb
+	pol, err := config.ResolveWorkspacePolicyStrict(cfg, ws)
+	if err != nil || pol == nil {
+		if err == nil {
+			err = errors.New("workspace policy unavailable")
 		}
+		return nil, err
 	}
-	sb, err := sandbox.New(ws, nil, nil)
-	if err != nil {
-		return nil
+	sb, sberr := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
+	if sberr != nil || sb == nil {
+		if sberr == nil {
+			sberr = errors.New("sandbox creation failed")
+		}
+		return nil, sberr
 	}
-	return sb
+	return sb, nil
+}
+
+type decisionBaselineCapture struct {
+	snapshotSHA                 string
+	snapshotFormat              string
+	contractBaseline            []types.DecisionContractSignature
+	requirementBaseline         []types.DecisionContractSignature
+	requirementBaselineCaptured bool
+	codeInventorySHA256         string
+	warnings                    []string
 }
 
 func (dc *decisionCoordinator) captureSessionLiveSnapshotAndContracts(
 	auditID string,
 	sess *persistence.Session,
 	req transport.DecideRequest,
-) (string, string, []types.DecisionContractSignature) {
-	snapshotSHA, snapshotFormat := captureSessionLiveSnapshotWithFormat(dc.cfg, sess)
+) decisionBaselineCapture {
+	var out decisionBaselineCapture
 	if sess == nil {
-		return snapshotSHA, snapshotFormat, nil
+		return out
 	}
 	ws := session.ResolveSessionWorkspace(sess)
-	sb := openSessionSandboxReadOnly(dc.cfg, ws)
-	if sb == nil {
-		return snapshotSHA, snapshotFormat, nil
+	sb, sberr := openSessionSandboxReadOnly(dc.cfg, ws)
+	if sberr != nil || sb == nil {
+		if head := strings.TrimSpace(sess.VerifiedHeadSHA); head != "" {
+			out.snapshotSHA = head
+			out.snapshotFormat = "git_head_sha"
+		}
+		out.warnings = append(out.warnings, fmt.Sprintf("skipped baseline capture: workspace policy resolution failed (%v)", sberr))
+		return out
+	}
+
+	if treeSHA, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); herr == nil && strings.TrimSpace(treeSHA) != "" {
+		out.snapshotSHA = strings.TrimSpace(treeSHA)
+		out.snapshotFormat = "workspace_fingerprint_v2"
+	} else if head := strings.TrimSpace(sess.VerifiedHeadSHA); head != "" {
+		out.snapshotSHA = head
+		out.snapshotFormat = "git_head_sha"
+	}
+
+	if reqBaseline, rerr := intel.CollectRequirementBaseline(sb, transport.DefaultProjectMaxFiles); rerr == nil {
+		out.requirementBaseline = reqBaseline
+		out.requirementBaselineCaptured = true
+	} else {
+		out.warnings = append(out.warnings, fmt.Sprintf("skipped requirement baseline capture: %v", rerr))
+	}
+	if codeInvSHA, complete, cerr := intel.ComputeCodeInventorySHA256(sb, transport.DefaultProjectMaxFiles); cerr == nil && complete {
+		out.codeInventorySHA256 = strings.TrimSpace(codeInvSHA)
 	}
 
 	var cs *persistence.CollabState
@@ -1143,7 +1197,7 @@ func (dc *decisionCoordinator) captureSessionLiveSnapshotAndContracts(
 	resolver := buildDecisionCandidatePathResolver(sess, cs)
 	rawPaths := collectDecisionCandidatePathsWithSandbox(sb, cs, probeDec, resolver)
 	if len(rawPaths) == 0 {
-		return snapshotSHA, snapshotFormat, nil
+		return out
 	}
 
 	seen := map[string]struct{}{}
@@ -1172,7 +1226,8 @@ func (dc *decisionCoordinator) captureSessionLiveSnapshotAndContracts(
 		baseline = append(baseline, intel.ComputeFileContractSignatureFromBytes(relNorm, data))
 	}
 	sort.Slice(baseline, func(i, j int) bool { return baseline[i].Path < baseline[j].Path })
-	return snapshotSHA, snapshotFormat, baseline
+	out.contractBaseline = baseline
+	return out
 }
 
 func (dc *decisionCoordinator) evaluateAuditDecisionsFreshness(
@@ -1193,16 +1248,49 @@ func (dc *decisionCoordinator) evaluateAuditDecisionsFreshnessForTargets(
 	if len(allDecisions) == 0 {
 		allDecisions = targetDecisions
 	}
-	liveSHA, liveFmt := captureSessionLiveSnapshotWithFormat(dc.cfg, sess)
-	liveFPv2 := ""
-	if liveFmt == "workspace_fingerprint_v2" {
-		liveFPv2 = liveSHA
-	}
 	ws := session.ResolveSessionWorkspace(sess)
-	sb := openSessionSandboxReadOnly(dc.cfg, ws)
+	sb, _ := openSessionSandboxReadOnly(dc.cfg, ws)
+
+	var (
+		liveSHA         string
+		liveFmt         string
+		liveFPv2        string
+		liveReqBaseline []types.DecisionContractSignature
+		liveReqCaptured bool
+		liveCodeInvSHA  string
+	)
+	if sb != nil {
+		if treeSHA, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); herr == nil && strings.TrimSpace(treeSHA) != "" {
+			liveSHA = strings.TrimSpace(treeSHA)
+			liveFmt = "workspace_fingerprint_v2"
+			liveFPv2 = liveSHA
+		}
+		if rb, rerr := intel.CollectRequirementBaseline(sb, transport.DefaultProjectMaxFiles); rerr == nil {
+			liveReqBaseline = rb
+			liveReqCaptured = true
+		}
+		if sha, complete, cerr := intel.ComputeCodeInventorySHA256(sb, transport.DefaultProjectMaxFiles); cerr == nil && complete {
+			liveCodeInvSHA = strings.TrimSpace(sha)
+		}
+	}
+	if liveSHA == "" {
+		if head := strings.TrimSpace(sess.VerifiedHeadSHA); head != "" {
+			liveSHA = head
+			liveFmt = "git_head_sha"
+		}
+	}
+
 	entries := make([]types.DecisionFreshnessStatus, 0, len(targetDecisions))
 	for _, rec := range targetDecisions {
-		entries = append(entries, intel.EvaluateDecisionFreshnessAgainstSandbox(sb, rec, allDecisions, liveFPv2))
+		entries = append(entries, intel.EvaluateDecisionFreshnessWithOptions(
+			sb,
+			rec,
+			allDecisions,
+			liveFPv2,
+			liveReqBaseline,
+			liveReqCaptured,
+			liveCodeInvSHA,
+		))
 	}
 	return &types.DecisionFreshnessReport{
 		LiveCodeAuthoritative: true,
@@ -1446,6 +1534,202 @@ func applyDecisionProposalDispositions(
 	return applied, warnings
 }
 
+func validateAlternativeEvaluation(eval *types.AlternativeEvaluation) error {
+	if eval == nil {
+		return nil
+	}
+	dims := eval.Dimensions
+	checks := []struct {
+		name string
+		val  int
+	}{
+		{"functional_completeness", dims.FunctionalCompleteness},
+		{"user_experience", dims.UserExperience},
+		{"complexity", dims.Complexity},
+		{"maintainability", dims.Maintainability},
+		{"performance", dims.Performance},
+		{"reliability", dims.Reliability},
+		{"compatibility", dims.Compatibility},
+		{"extensibility", dims.Extensibility},
+		{"implementation_cost", dims.ImplementationCost},
+		{"long_term_operational_cost", dims.LongTermOperationalCost},
+		{"correctness", dims.Correctness},
+		{"simplicity", dims.Simplicity},
+		{"operational_cost", dims.OperationalCost},
+		{"implementation_effort", dims.ImplementationEffort},
+	}
+	for _, c := range checks {
+		if c.val != 0 && (c.val < 1 || c.val > 5) {
+			return fmt.Errorf("evaluation dimension %s must be between 1 and 5 (or 0 when unset), got %d", c.name, c.val)
+		}
+	}
+	if math.IsNaN(eval.Confidence) || math.IsInf(eval.Confidence, 0) || eval.Confidence < 0 || eval.Confidence > 1 {
+		return fmt.Errorf("evaluation confidence must be between 0 and 1, got %v", eval.Confidence)
+	}
+	return nil
+}
+
+type tradeoffDimensionSpec struct {
+	name    string
+	resolve func(d types.AlternativeDimensionScores) int
+}
+
+var canonicalTradeoffDimensions = []tradeoffDimensionSpec{
+	{
+		name: "correctness",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			if d.Correctness > 0 {
+				return d.Correctness
+			}
+			return d.Reliability
+		},
+	},
+	{
+		name: "functional_completeness",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.FunctionalCompleteness
+		},
+	},
+	{
+		name: "simplicity",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			if d.Simplicity > 0 {
+				return d.Simplicity
+			}
+			if d.Complexity >= 1 && d.Complexity <= 5 {
+				return 6 - d.Complexity
+			}
+			return 0
+		},
+	},
+	{
+		name: "maintainability",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.Maintainability
+		},
+	},
+	{
+		name: "extensibility",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.Extensibility
+		},
+	},
+	{
+		name: "performance",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.Performance
+		},
+	},
+	{
+		name: "compatibility",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.Compatibility
+		},
+	},
+	{
+		name: "operational_cost",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			if d.OperationalCost > 0 {
+				return d.OperationalCost
+			}
+			return d.LongTermOperationalCost
+		},
+	},
+	{
+		name: "implementation_effort",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			if d.ImplementationEffort > 0 {
+				return d.ImplementationEffort
+			}
+			return d.ImplementationCost
+		},
+	},
+}
+
+func computeDecisionTradeoffComparison(alternatives []types.AlternativeComparisonRow) []types.DimensionComparisonRow {
+	rows := make([]types.DimensionComparisonRow, 0, len(canonicalTradeoffDimensions))
+	for _, spec := range canonicalTradeoffDimensions {
+		var scores map[string]int
+		for i, alt := range alternatives {
+			if alt.Evaluation == nil {
+				continue
+			}
+			score := spec.resolve(alt.Evaluation.Dimensions)
+			if score <= 0 {
+				continue
+			}
+			key := strings.TrimSpace(alt.ProposalID)
+			if key == "" {
+				key = strings.TrimSpace(alt.Title)
+			}
+			if key == "" {
+				key = fmt.Sprintf("alternative_%d", i+1)
+			}
+			if scores == nil {
+				scores = make(map[string]int, len(alternatives))
+			}
+			scores[key] = score
+		}
+
+		row := types.DimensionComparisonRow{
+			Dimension:        spec.name,
+			ScoresByProposal: scores,
+		}
+		if len(scores) == 0 {
+			row.TradeoffNote = "not scored"
+			rows = append(rows, row)
+			continue
+		}
+
+		keys := make([]string, 0, len(scores))
+		maxScore := 0
+		for k, s := range scores {
+			keys = append(keys, k)
+			if s > maxScore {
+				maxScore = s
+			}
+		}
+		sort.Strings(keys)
+
+		var leaders []string
+		for _, k := range keys {
+			if scores[k] == maxScore {
+				leaders = append(leaders, k)
+			}
+		}
+
+		if len(leaders) >= 2 {
+			row.LeadingProposalID = "tie"
+			row.TradeoffNote = fmt.Sprintf("tie at %d/5 (%s)", maxScore, strings.Join(leaders, ", "))
+		} else {
+			leader := leaders[0]
+			row.LeadingProposalID = leader
+			if len(keys) == 1 {
+				row.TradeoffNote = fmt.Sprintf("leader: %s (%d/5)", leader, maxScore)
+			} else if len(keys) == 2 {
+				otherScore := 0
+				for _, k := range keys {
+					if k != leader {
+						otherScore = scores[k]
+						break
+					}
+				}
+				row.TradeoffNote = fmt.Sprintf("leader: %s (%d/5 vs %d/5)", leader, maxScore, otherScore)
+			} else {
+				others := make([]string, 0, len(keys)-1)
+				for _, k := range keys {
+					if k != leader {
+						others = append(others, fmt.Sprintf("%s %d/5", k, scores[k]))
+					}
+				}
+				row.TradeoffNote = fmt.Sprintf("leader: %s (%d/5 vs %s)", leader, maxScore, strings.Join(others, ", "))
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 func buildDecisionBrief(
 	cs *persistence.CollabState,
 	dec *types.DecisionRecord,
@@ -1458,7 +1742,15 @@ func buildDecisionBrief(
 	if dec != nil {
 		brief.DecisionID = dec.ID
 		brief.Outcome = dec.Outcome
+		brief.AcceptedRecommendations = appendUniqueOrderedString(brief.AcceptedRecommendations, dec.AcceptedRecommendations...)
 		brief.RejectedAlternatives = appendUniqueOrderedString(brief.RejectedAlternatives, dec.RejectedAlternatives...)
+		if len(dec.RejectedAlternativeReasons) > 0 {
+			if normReasons, rerr := types.NormalizeStringMapTrimmed(dec.RejectedAlternativeReasons, "rejected_alternative_reasons"); rerr == nil && len(normReasons) > 0 {
+				brief.RejectedAlternativeReasons = normReasons
+			} else {
+				brief.RejectedAlternativeReasons = types.CloneStringMap(dec.RejectedAlternativeReasons)
+			}
+		}
 		brief.UnresolvedUncertainties = appendUniqueOrderedString(brief.UnresolvedUncertainties, dec.AcceptedRisks...)
 		if dec.Evaluation != nil {
 			brief.SupportingEvidence = appendUniqueOrderedString(brief.SupportingEvidence, dec.Evaluation.SupportingEvidence...)
@@ -1478,6 +1770,7 @@ func buildDecisionBrief(
 		brief.ProposalDispositionsUsed = types.CloneStringMap(dec.ProposalDispositions)
 	}
 
+	seenRowIDs := map[string]bool{}
 	if cs != nil {
 		wantProp := map[string]bool{}
 		if dec != nil {
@@ -1499,6 +1792,7 @@ func buildDecisionBrief(
 			if !include {
 				continue
 			}
+			seenRowIDs[p.ID] = true
 			brief.AlternativesEvaluated = append(brief.AlternativesEvaluated, types.AlternativeComparisonRow{
 				ProposalID: p.ID,
 				Title:      p.Title,
@@ -1537,6 +1831,22 @@ func buildDecisionBrief(
 			}
 		}
 	}
+	if dec != nil && dec.Evaluation != nil {
+		decRowID := strings.TrimSpace(dec.ID)
+		if decRowID == "" {
+			decRowID = "decision"
+		}
+		if !seenRowIDs[decRowID] {
+			brief.AlternativesEvaluated = append(brief.AlternativesEvaluated, types.AlternativeComparisonRow{
+				ProposalID: decRowID,
+				Title:      "Decision evaluation",
+				Status:     string(dec.Outcome),
+				Author:     dec.Author,
+				Evaluation: types.CloneAlternativeEvaluation(dec.Evaluation),
+			})
+		}
+	}
+	brief.TradeoffComparison = computeDecisionTradeoffComparison(brief.AlternativesEvaluated)
 	return brief
 }
 
@@ -1554,23 +1864,37 @@ func cloneDecisionRecords(in []types.DecisionRecord) []types.DecisionRecord {
 func computeDecideRequestFingerprint(req transport.DecideRequest) string {
 	var normDispositions map[string]string
 	if len(req.ProposalDispositions) > 0 {
-		normDispositions = types.CloneStringMap(req.ProposalDispositions)
+		if norm, err := types.NormalizeProposalDispositions(req.ProposalDispositions); err == nil {
+			normDispositions = norm
+		} else {
+			normDispositions = types.CloneStringMap(req.ProposalDispositions)
+		}
+	}
+	var normRejectedReasons map[string]string
+	if len(req.RejectedAlternativeReasons) > 0 {
+		if norm, err := types.NormalizeStringMapTrimmed(req.RejectedAlternativeReasons, "rejected_alternative_reasons"); err == nil {
+			normRejectedReasons = norm
+		} else {
+			normRejectedReasons = types.CloneStringMap(req.RejectedAlternativeReasons)
+		}
 	}
 	canonical := transport.DecideRequest{
-		Action:               strings.ToLower(strings.TrimSpace(req.Action)),
-		AuditID:              strings.TrimSpace(req.AuditID),
-		DecisionID:           strings.TrimSpace(req.DecisionID),
-		ThreadID:             strings.TrimSpace(req.ThreadID),
-		FindingIDs:           emptyToNil(req.FindingIDs),
-		ProposalIDs:          emptyToNil(req.ProposalIDs),
-		ProposalDispositions: normDispositions,
-		Outcome:              types.DecisionOutcome(strings.ToUpper(strings.TrimSpace(string(req.Outcome)))),
-		Rationale:            strings.TrimSpace(req.Rationale),
-		AcceptedRisks:        emptyToNil(req.AcceptedRisks),
-		RejectedAlternatives: emptyToNil(req.RejectedAlternatives),
-		Evaluation:           types.CloneAlternativeEvaluation(req.Evaluation),
-		SupersedesDecisionID: strings.TrimSpace(req.SupersedesDecisionID),
-		Author:               strings.TrimSpace(req.Author),
+		Action:                     strings.ToLower(strings.TrimSpace(req.Action)),
+		AuditID:                    strings.TrimSpace(req.AuditID),
+		DecisionID:                 strings.TrimSpace(req.DecisionID),
+		ThreadID:                   strings.TrimSpace(req.ThreadID),
+		FindingIDs:                 emptyToNil(req.FindingIDs),
+		ProposalIDs:                emptyToNil(req.ProposalIDs),
+		ProposalDispositions:       normDispositions,
+		Outcome:                    types.DecisionOutcome(strings.ToUpper(strings.TrimSpace(string(req.Outcome)))),
+		Rationale:                  strings.TrimSpace(req.Rationale),
+		AcceptedRisks:              emptyToNil(req.AcceptedRisks),
+		AcceptedRecommendations:    types.NormalizeStringSliceTrimmedUnique(req.AcceptedRecommendations),
+		RejectedAlternatives:       emptyToNil(req.RejectedAlternatives),
+		RejectedAlternativeReasons: normRejectedReasons,
+		Evaluation:                 types.CloneAlternativeEvaluation(req.Evaluation),
+		SupersedesDecisionID:       strings.TrimSpace(req.SupersedesDecisionID),
+		Author:                     strings.TrimSpace(req.Author),
 		// Detail and IdempotencyKey excluded.
 	}
 	raw, _ := json.Marshal(canonical)

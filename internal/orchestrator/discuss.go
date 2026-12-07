@@ -217,6 +217,9 @@ func validateProposalInput(p *transport.DiscussProposalInput) error {
 	if strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.Summary) == "" {
 		return errors.New("proposal requires non-empty title or summary")
 	}
+	if err := validateAlternativeEvaluation(p.Evaluation); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -12,6 +13,132 @@ import (
 	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
+
+func isRequirementBaselinePath(relPath string) bool {
+	norm := normalizeSlashPath(relPath)
+	if norm == "" || norm == "." || isNonRequirementMarkdownPath(norm) {
+		return false
+	}
+	low := strings.ToLower(norm)
+	base := strings.ToLower(path.Base(norm))
+	if !strings.HasSuffix(base, ".md") {
+		return false
+	}
+	if base == "readme.md" ||
+		strings.HasPrefix(base, "spec") ||
+		strings.HasPrefix(base, "requirements") ||
+		strings.HasPrefix(base, "prd") ||
+		strings.HasPrefix(base, "design") {
+		return true
+	}
+	return strings.HasPrefix(low, "docs/")
+}
+
+// CollectRequirementBaseline captures live SHA-256 signatures for non-sensitive requirement
+// markdown documents matching the authoritative allowlist (README.md, SPEC*.md, REQUIREMENTS*.md,
+// PRD*.md, DESIGN*.md, docs/*.md excluding non-requirement markdown files such as CHANGELOG.md).
+func CollectRequirementBaseline(sb *sandbox.Sandbox, maxFiles int) ([]types.DecisionContractSignature, error) {
+	if sb == nil {
+		return nil, errors.New("sandbox is nil")
+	}
+	entries, truncated, err := sb.WalkWorkspaceFiles(maxFiles)
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return nil, fmt.Errorf("workspace walk truncated while collecting requirement baseline (max_files=%d)", maxFiles)
+	}
+	var out []types.DecisionContractSignature
+	for _, entry := range entries {
+		norm := normalizeSlashPath(entry.RelPath)
+		if !isRequirementBaselinePath(norm) || sb.IsSensitivePath(norm) {
+			continue
+		}
+		_, sha, relSlash, _, rerr := sb.ReadWorkspaceBytes(norm)
+		if rerr != nil {
+			return nil, fmt.Errorf("read requirement baseline %q: %w", norm, rerr)
+		}
+		out = append(out, types.DecisionContractSignature{
+			Path:       normalizeSlashPath(relSlash),
+			FileSHA256: sha,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Path < out[j].Path
+	})
+	return out, nil
+}
+
+func isNonCodeDocPathForInventory(relPath string) bool {
+	norm := normalizeSlashPath(relPath)
+	base := strings.ToLower(path.Base(norm))
+	if base == "" || base == "." {
+		return true
+	}
+	ext := strings.ToLower(path.Ext(base))
+	// Preserve real source/config/manifest files even if their name starts with a doc prefix.
+	switch ext {
+	case ".go", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+		".py", ".pyi", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
+		".cs", ".rb", ".php", ".swift", ".scala", ".sql", ".sh", ".ps1",
+		".mod", ".work", ".sum", ".toml", ".yaml", ".yml", ".json":
+		return false
+	}
+	if strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt") {
+		return false
+	}
+	if isNonRequirementMarkdownPath(norm) {
+		return true
+	}
+	switch ext {
+	case ".md", ".markdown", ".txt", ".rst", ".adoc":
+		return true
+	}
+	for _, prefix := range []string{"license", "copying", "changelog", "notice"} {
+		if strings.HasPrefix(base, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ComputeCodeInventorySHA256 computes a deterministic SHA-256 over all non-sensitive workspace
+// code/manifest files (skipping sensitive paths and non-code documentation files such as
+// .md, .txt, .rst, LICENSE*, COPYING*, CHANGELOG*, NOTICE*). Returns (shaHex, complete, err)
+// where complete=false if the bounded workspace walk was truncated.
+func ComputeCodeInventorySHA256(sb *sandbox.Sandbox, maxFiles int) (string, bool, error) {
+	if sb == nil {
+		return "", false, errors.New("sandbox is nil")
+	}
+	entries, truncated, err := sb.WalkWorkspaceFiles(maxFiles)
+	if err != nil {
+		return "", false, err
+	}
+	type codeHashEntry struct {
+		path string
+		sha  string
+	}
+	items := make([]codeHashEntry, 0, len(entries))
+	for _, entry := range entries {
+		norm := normalizeSlashPath(entry.RelPath)
+		if norm == "" || norm == "." || sb.IsSensitivePath(norm) || isNonCodeDocPathForInventory(norm) {
+			continue
+		}
+		sha, herr := sb.HashWorkspaceFile(norm)
+		if herr != nil {
+			return "", false, fmt.Errorf("hash code inventory file %q: %w", norm, herr)
+		}
+		items = append(items, codeHashEntry{path: norm, sha: sha})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].path < items[j].path
+	})
+	h := sha256.New()
+	for _, it := range items {
+		_, _ = fmt.Fprintf(h, "%s\x00%s\n", it.path, it.sha)
+	}
+	return hex.EncodeToString(h.Sum(nil)), !truncated, nil
+}
 
 // ComputeFileContractSignatureFromBytes derives both FileSHA256 and ExportedSignatureDigest
 // deterministically from the exact same live file bytes so decision contract baselines never
@@ -58,12 +185,29 @@ func EvaluateDecisionFreshnessAgainstSandbox(
 	allDecisions []types.DecisionRecord,
 	liveFingerprintV2 string,
 ) types.DecisionFreshnessStatus {
+	return EvaluateDecisionFreshnessWithOptions(sb, rec, allDecisions, liveFingerprintV2, nil, false, "")
+}
+
+// EvaluateDecisionFreshnessWithOptions evaluates full 4-level freshness supporting supersession,
+// scoped ContractBaseline, scoped RequirementBaseline (distinguishing captured empty vs legacy
+// unknown), CodeInventorySHA256, and typed SnapshotFormat.
+func EvaluateDecisionFreshnessWithOptions(
+	sb *sandbox.Sandbox,
+	rec types.DecisionRecord,
+	allDecisions []types.DecisionRecord,
+	liveFingerprintV2 string,
+	liveReqBaseline []types.DecisionContractSignature,
+	liveReqCaptured bool,
+	liveCodeInventorySHA string,
+) types.DecisionFreshnessStatus {
 	st := types.DecisionFreshnessStatus{
-		DecisionID:         rec.ID,
-		Outcome:            string(rec.Outcome),
-		SnapshotFormat:     strings.TrimSpace(rec.SnapshotFormat),
-		SnapshotComparison: "unknown",
-		ContractComparison: "unknown",
+		DecisionID:              rec.ID,
+		Outcome:                 string(rec.Outcome),
+		SnapshotFormat:          strings.TrimSpace(rec.SnapshotFormat),
+		SnapshotComparison:      "unknown",
+		ContractComparison:      "unknown",
+		RequirementComparison:   "unknown",
+		CodeInventoryComparison: "unknown",
 	}
 
 	// 1. Supersession chain check.
@@ -76,29 +220,7 @@ func EvaluateDecisionFreshnessAgainstSandbox(
 		}
 	}
 
-	// 2. Typed snapshot provenance comparison.
-	snapFormat := strings.TrimSpace(rec.SnapshotFormat)
-	snapSHA := strings.TrimSpace(rec.SnapshotSHA)
-	switch snapFormat {
-	case "workspace_fingerprint_v2":
-		if snapSHA != "" && strings.TrimSpace(liveFingerprintV2) != "" {
-			if snapSHA == strings.TrimSpace(liveFingerprintV2) {
-				st.SnapshotComparison = "fresh"
-			} else {
-				st.SnapshotComparison = "drifted"
-				if !st.Stale {
-					st.Stale = true
-					st.StaleReason = "workspace_snapshot_drifted"
-				}
-			}
-		}
-	case "git_head_sha":
-		st.SnapshotComparison = "commit_provenance_only"
-	default:
-		st.SnapshotComparison = "unknown"
-	}
-
-	// 3. Digest-bound live-bytes contract baseline comparison.
+	// 2. Digest-bound live-bytes contract baseline comparison.
 	if sb != nil && len(rec.ContractBaseline) > 0 {
 		var changedPaths []string
 		for _, base := range rec.ContractBaseline {
@@ -123,7 +245,7 @@ func EvaluateDecisionFreshnessAgainstSandbox(
 			st.ContractChanged = true
 			st.ChangedPaths = changedPaths
 			st.Stale = true
-			if st.StaleReason == "" || st.StaleReason == "workspace_snapshot_drifted" {
+			if st.StaleReason == "" {
 				st.StaleReason = "contract_or_evidence_changed"
 			}
 		} else {
@@ -131,13 +253,109 @@ func EvaluateDecisionFreshnessAgainstSandbox(
 		}
 	}
 
-	// 4. Suppression gate: require verified non-stale freshness (live-code authoritative).
+	// 3. Scoped RequirementBaseline comparison (legacy uncaptured records stay "unknown").
+	if rec.RequirementBaselineCaptured && liveReqCaptured {
+		recReqMap := make(map[string]string, len(rec.RequirementBaseline))
+		for _, b := range rec.RequirementBaseline {
+			norm := normalizeSlashPath(b.Path)
+			if norm == "" || norm == "." || (sb != nil && sb.IsSensitivePath(norm)) {
+				continue
+			}
+			recReqMap[norm] = b.FileSHA256
+		}
+		liveReqMap := make(map[string]string, len(liveReqBaseline))
+		for _, l := range liveReqBaseline {
+			norm := normalizeSlashPath(l.Path)
+			if norm == "" || norm == "." || (sb != nil && sb.IsSensitivePath(norm)) {
+				continue
+			}
+			liveReqMap[norm] = l.FileSHA256
+		}
+
+		changedReqSet := make(map[string]bool)
+		for p, recSHA := range recReqMap {
+			liveSHA, ok := liveReqMap[p]
+			if !ok || liveSHA != recSHA {
+				changedReqSet[p] = true
+			}
+		}
+		for p := range liveReqMap {
+			if _, ok := recReqMap[p]; !ok {
+				changedReqSet[p] = true
+			}
+		}
+		if len(changedReqSet) > 0 {
+			changedReqPaths := make([]string, 0, len(changedReqSet))
+			for p := range changedReqSet {
+				changedReqPaths = append(changedReqPaths, p)
+			}
+			sort.Strings(changedReqPaths)
+			st.RequirementComparison = "changed"
+			st.RequirementsChanged = true
+			st.ChangedRequirementPaths = changedReqPaths
+			st.Stale = true
+			if st.StaleReason == "" {
+				st.StaleReason = "requirements_changed"
+			}
+		} else {
+			st.RequirementComparison = "unchanged"
+		}
+	}
+
+	// 4. Code inventory digest comparison.
+	recCodeSHA := strings.TrimSpace(rec.CodeInventorySHA256)
+	liveCodeSHA := strings.TrimSpace(liveCodeInventorySHA)
+	if recCodeSHA != "" && liveCodeSHA != "" {
+		if recCodeSHA == liveCodeSHA {
+			st.CodeInventoryComparison = "unchanged"
+		} else {
+			st.CodeInventoryComparison = "changed"
+			st.Stale = true
+			if st.StaleReason == "" {
+				st.StaleReason = "code_inventory_changed"
+			}
+		}
+	}
+
+	// 5. Typed snapshot provenance comparison.
+	snapFormat := strings.TrimSpace(rec.SnapshotFormat)
+	snapSHA := strings.TrimSpace(rec.SnapshotSHA)
+	switch snapFormat {
+	case "workspace_fingerprint_v2":
+		if snapSHA != "" && strings.TrimSpace(liveFingerprintV2) != "" {
+			if snapSHA == strings.TrimSpace(liveFingerprintV2) {
+				st.SnapshotComparison = "fresh"
+			} else {
+				st.SnapshotComparison = "drifted"
+				unrelatedDocSafe := !st.Stale &&
+					st.CodeInventoryComparison == "unchanged" &&
+					(!rec.RequirementBaselineCaptured || st.RequirementComparison == "unchanged") &&
+					(len(rec.ContractBaseline) == 0 || st.ContractComparison == "unchanged")
+				if !unrelatedDocSafe {
+					st.Stale = true
+					if st.StaleReason == "" {
+						st.StaleReason = "workspace_snapshot_drifted"
+					}
+				}
+			}
+		}
+	case "git_head_sha":
+		st.SnapshotComparison = "commit_provenance_only"
+	default:
+		st.SnapshotComparison = "unknown"
+	}
+
+	// 6. Suppression gate: require verified non-stale freshness (live-code authoritative).
 	// git_head_sha is strictly commit_provenance_only and NEVER verifies live worktree freshness,
-	// even if a ContractBaseline is unchanged.
+	// even if baselines are unchanged.
+	unrelatedDocSafe := st.SnapshotComparison == "drifted" &&
+		st.CodeInventoryComparison == "unchanged" &&
+		(!rec.RequirementBaselineCaptured || st.RequirementComparison == "unchanged") &&
+		(len(rec.ContractBaseline) == 0 || st.ContractComparison == "unchanged")
 	if !st.Stale &&
 		snapFormat != "git_head_sha" &&
 		st.SnapshotComparison != "commit_provenance_only" &&
-		(st.SnapshotComparison == "fresh" || st.ContractComparison == "unchanged") {
+		(st.SnapshotComparison == "fresh" || st.ContractComparison == "unchanged" || unrelatedDocSafe) {
 		st.FreshnessVerified = true
 	}
 	return st
@@ -198,7 +416,9 @@ func ComputeKnowledgeQualityReport(
 	}
 
 	findingHitsByPath := map[string]map[string]bool{}
+	findingHitsByMod := map[string]map[string]bool{}
 	var driftWarns []string
+	var reqDriftWarns []string
 	for _, ref := range crossRefs {
 		switch ref.Kind {
 		case "decision":
@@ -215,12 +435,29 @@ func ComputeKnowledgeQualityReport(
 			if ref.ContractChanged {
 				driftWarns = appendUniqueWarning(driftWarns, fmt.Sprintf("decision %s contract/evidence drifted on %s", ref.CanonicalID, strings.Join(ref.SafePaths, ", ")))
 			}
+			lowReason := strings.ToLower(strings.TrimSpace(ref.StaleReason))
+			if ref.Stale && (lowReason == "requirements_changed" || strings.Contains(lowReason, "requirement")) {
+				rep.RequirementsDriftedDecisionCount++
+				scopeDesc := "workspace"
+				if len(ref.SafePaths) > 0 {
+					scopeDesc = strings.Join(ref.SafePaths, ", ")
+				}
+				reqDriftWarns = appendUniqueWarning(reqDriftWarns, fmt.Sprintf("decision %s requirements drifted on %s", ref.CanonicalID, scopeDesc))
+			}
 		case "finding":
+			hitKey := ref.SourceAuditID + ":" + ref.CanonicalID
 			for _, sp := range ref.SafePaths {
 				if findingHitsByPath[sp] == nil {
 					findingHitsByPath[sp] = map[string]bool{}
 				}
-				findingHitsByPath[sp][ref.SourceAuditID+":"+ref.CanonicalID] = true
+				findingHitsByPath[sp][hitKey] = true
+				mod := moduleDirForPath(sp)
+				if mod != "" && !isSensitiveModule(sb, mod) {
+					if findingHitsByMod[mod] == nil {
+						findingHitsByMod[mod] = map[string]bool{}
+					}
+					findingHitsByMod[mod][hitKey] = true
+				}
 			}
 		case "task":
 			if ref.ExecutionOutcome == "ROLLED_BACK" || ref.RollbackCount > 0 {
@@ -229,6 +466,10 @@ func ComputeKnowledgeQualityReport(
 			if ref.ExecutionOutcome == "ROLLBACK_CONFLICT" {
 				rep.RollbackConflictCount++
 			}
+			if strings.EqualFold(strings.TrimSpace(ref.StatusOrOutcome), string(types.TaskRegressed)) ||
+				strings.EqualFold(strings.TrimSpace(ref.ExecutionOutcome), "REGRESSED") {
+				rep.RegressedTaskCount++
+			}
 		}
 	}
 	for _, hits := range findingHitsByPath {
@@ -236,8 +477,18 @@ func ComputeKnowledgeQualityReport(
 			rep.RepeatedDefectClusterCount++
 		}
 	}
+	var hotspotMods []string
+	for mod, hits := range findingHitsByMod {
+		if len(hits) >= 2 {
+			hotspotMods = append(hotspotMods, mod)
+		}
+	}
+	sort.Strings(hotspotMods)
 	sort.Strings(driftWarns)
+	sort.Strings(reqDriftWarns)
+	rep.DefectHotspotModules = hotspotMods
 	rep.ContractDriftWarnings = driftWarns
+	rep.RequirementDriftWarnings = reqDriftWarns
 	return rep
 }
 
@@ -268,12 +519,17 @@ func recommendationRejectionKey(candID, title, recommendedSolution string) strin
 	return fmt.Sprintf("%s@sol:%s", id, digest)
 }
 
-func rejectionEntryMatchesCandidate(entry types.RejectionMemoryEntry, candID, title, recommendedSolution string, refs []string) (bool, string) {
-	if len(entry.RejectedAlternatives) == 0 {
+func candidateAlternativesMatch(
+	alternatives []string,
+	safePaths []string,
+	candID, title, recommendedSolution string,
+	refs []string,
+) (bool, string) {
+	if len(alternatives) == 0 {
 		return false, ""
 	}
 	// Check path overlap when entry carries workspace paths.
-	pathMatch := len(entry.SafePaths) == 0
+	pathMatch := len(safePaths) == 0
 	if !pathMatch && len(refs) > 0 {
 		refSet := map[string]bool{}
 		for _, r := range refs {
@@ -282,7 +538,7 @@ func rejectionEntryMatchesCandidate(entry types.RejectionMemoryEntry, candID, ti
 				refSet[norm] = true
 			}
 		}
-		for _, sp := range entry.SafePaths {
+		for _, sp := range safePaths {
 			if refSet[normalizeSlashPath(sp)] {
 				pathMatch = true
 				break
@@ -304,7 +560,7 @@ func rejectionEntryMatchesCandidate(entry types.RejectionMemoryEntry, candID, ti
 			normCombined = normalizeRejectionMatchText(title + ": " + recommendedSolution)
 		}
 	}
-	for _, alt := range entry.RejectedAlternatives {
+	for _, alt := range alternatives {
 		trimmedAlt := strings.TrimSpace(alt)
 		if trimmedAlt == "" {
 			continue
@@ -339,6 +595,68 @@ func rejectionEntryMatchesCandidate(entry types.RejectionMemoryEntry, candID, ti
 	return false, ""
 }
 
+func rejectionEntryMatchesCandidate(entry types.RejectionMemoryEntry, candID, title, recommendedSolution string, refs []string) (bool, string) {
+	return candidateAlternativesMatch(entry.RejectedAlternatives, entry.SafePaths, candID, title, recommendedSolution, refs)
+}
+
+func lookupRejectedAlternativeReason(reasons map[string]string, matchedAlt string, opp types.DiscoveryOpportunity) string {
+	if len(reasons) == 0 {
+		return ""
+	}
+	if direct := strings.TrimSpace(reasons[matchedAlt]); direct != "" {
+		return redactText(direct)
+	}
+	trimmedMatched := strings.TrimSpace(matchedAlt)
+	if trimmedMatched != "" {
+		if direct := strings.TrimSpace(reasons[trimmedMatched]); direct != "" {
+			return redactText(direct)
+		}
+	}
+
+	keys := make([]string, 0, len(reasons))
+	for k := range reasons {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	normMatched := normalizeRejectionMatchText(matchedAlt)
+	for _, k := range keys {
+		val := strings.TrimSpace(reasons[k])
+		if val == "" {
+			continue
+		}
+		tk := strings.TrimSpace(k)
+		if trimmedMatched != "" && strings.EqualFold(tk, trimmedMatched) {
+			return redactText(val)
+		}
+		if normMatched != "" && normalizeRejectionMatchText(tk) == normMatched {
+			return redactText(val)
+		}
+	}
+
+	solKey := recommendationRejectionKey(opp.ID, opp.Title, opp.RecommendedSolution)
+	normSol := normalizeRejectionMatchText(opp.RecommendedSolution)
+	normComb := ""
+	if normSol != "" && normalizeRejectionMatchText(opp.Title) != "" {
+		normComb = normalizeRejectionMatchText(opp.Title + ": " + opp.RecommendedSolution)
+	}
+	for _, k := range keys {
+		val := strings.TrimSpace(reasons[k])
+		if val == "" {
+			continue
+		}
+		tk := strings.TrimSpace(k)
+		if solKey != "" && strings.EqualFold(tk, solKey) {
+			return redactText(val)
+		}
+		nk := normalizeRejectionMatchText(tk)
+		if normSol != "" && (nk == normSol || (normComb != "" && nk == normComb)) {
+			return redactText(val)
+		}
+	}
+	return ""
+}
+
 // ApplyRejectionFeedback filters opportunities against verified historical rejection memory:
 //   - Active, non-stale rejections with verified fresh evidence suppress matching unchanged recommendations.
 //   - Stale or contract-drifted rejections allow the recommendation through with ReconsiderationJustified=true!
@@ -346,7 +664,18 @@ func ApplyRejectionFeedback(
 	opps []types.DiscoveryOpportunity,
 	memory []types.RejectionMemoryEntry,
 ) ([]types.DiscoveryOpportunity, []types.SuppressedRecommendation) {
-	if len(opps) == 0 || len(memory) == 0 {
+	return ApplyDecisionFeedback(opps, memory, nil)
+}
+
+// ApplyDecisionFeedback filters discovery opportunities against both historical rejection memory
+// (with rejection reasons and staleness/requirements-drift reconsideration) and accepted memory
+// (suppressing active verified accepted items while reopening reverted/regressed or drifted ones).
+func ApplyDecisionFeedback(
+	opps []types.DiscoveryOpportunity,
+	rejections []types.RejectionMemoryEntry,
+	acceptances []types.AcceptedMemoryEntry,
+) ([]types.DiscoveryOpportunity, []types.SuppressedRecommendation) {
+	if len(opps) == 0 || (len(rejections) == 0 && len(acceptances) == 0) {
 		return opps, nil
 	}
 	kept := make([]types.DiscoveryOpportunity, 0, len(opps))
@@ -354,7 +683,9 @@ func ApplyRejectionFeedback(
 	for _, opp := range opps {
 		suppressedHere := false
 		reconsiderationReason := ""
-		for _, mem := range memory {
+
+		// 1. Rejection memory evaluation.
+		for _, mem := range rejections {
 			if mem.SupersededBy != "" {
 				continue
 			}
@@ -362,13 +693,14 @@ func ApplyRejectionFeedback(
 			if !matched {
 				continue
 			}
-			if mem.FreshnessVerified && !mem.Stale && !mem.ContractChanged {
+			if mem.FreshnessVerified && !mem.Stale && !mem.ContractChanged && !mem.RequirementsChanged {
 				suppressed = append(suppressed, types.SuppressedRecommendation{
 					OpportunityID:          opp.ID,
 					Title:                  opp.Title,
 					SuppressedByDecisionID: mem.DecisionID,
 					Reason:                 "suppressed_by_verified_unchanged_rejection",
 					RejectedAlternative:    alt,
+					RejectionReason:        lookupRejectedAlternativeReason(mem.RejectedAlternativeReasons, alt, opp),
 				})
 				suppressedHere = true
 				break
@@ -376,7 +708,9 @@ func ApplyRejectionFeedback(
 			// Record the first stale/unverified reconsideration reason without breaking so a later
 			// eligible fresh rejection still suppresses this candidate (F-008).
 			if reconsiderationReason == "" {
-				if mem.ContractChanged {
+				if mem.RequirementsChanged {
+					reconsiderationReason = fmt.Sprintf("previous rejection %s is stale: requirements changed", mem.DecisionID)
+				} else if mem.ContractChanged {
 					reconsiderationReason = fmt.Sprintf("previous rejection %s is stale: contract/evidence changed", mem.DecisionID)
 				} else if mem.Stale {
 					reconsiderationReason = fmt.Sprintf("previous rejection %s is stale (%s)", mem.DecisionID, mem.StaleReason)
@@ -385,6 +719,51 @@ func ApplyRejectionFeedback(
 				}
 			}
 		}
+
+		// 2. Acceptance memory evaluation (if not already suppressed by rejection).
+		if !suppressedHere {
+			for _, acc := range acceptances {
+				if acc.SupersededBy != "" {
+					continue
+				}
+				matched, _ := candidateAlternativesMatch(acc.AcceptedRecommendations, acc.SafePaths, opp.ID, opp.Title, opp.RecommendedSolution, opp.EvidenceRefs)
+				if !matched {
+					continue
+				}
+				if acc.Reverted {
+					reason := strings.TrimSpace(acc.RevertedReason)
+					if reason == "" {
+						reason = fmt.Sprintf("previously accepted recommendation %s was rolled back or regressed", acc.DecisionID)
+					} else {
+						reason = redactText(reason)
+					}
+					reconsiderationReason = reason
+					continue
+				}
+				if acc.FreshnessVerified && !acc.Stale && !acc.ContractChanged && !acc.RequirementsChanged {
+					suppressed = append(suppressed, types.SuppressedRecommendation{
+						OpportunityID:          opp.ID,
+						Title:                  opp.Title,
+						SuppressedByDecisionID: acc.DecisionID,
+						Reason:                 "suppressed_by_accepted_decision",
+					})
+					suppressedHere = true
+					break
+				}
+				if reconsiderationReason == "" {
+					if acc.RequirementsChanged {
+						reconsiderationReason = fmt.Sprintf("previous acceptance %s is stale: requirements changed", acc.DecisionID)
+					} else if acc.ContractChanged {
+						reconsiderationReason = fmt.Sprintf("previous acceptance %s is stale: contract/evidence changed", acc.DecisionID)
+					} else if acc.Stale {
+						reconsiderationReason = fmt.Sprintf("previous acceptance %s is stale (%s)", acc.DecisionID, acc.StaleReason)
+					} else {
+						reconsiderationReason = fmt.Sprintf("previous acceptance %s lacks verified live baseline; reconsideration allowed", acc.DecisionID)
+					}
+				}
+			}
+		}
+
 		if !suppressedHere {
 			if reconsiderationReason != "" {
 				opp.ReconsiderationJustified = true
@@ -398,11 +777,13 @@ func ApplyRejectionFeedback(
 
 // ImproveOptions configures a read-only, advisory continuous improvement scan (Phase 7 Sec 6).
 type ImproveOptions struct {
-	FocusPaths       []string
-	MaxItems         int
-	MaxFiles         int
-	CrossSessionRefs []types.CrossSessionRef
-	RejectionMemory  []types.RejectionMemoryEntry
+	FocusPaths          []string
+	MaxItems            int
+	MaxFiles            int
+	CrossSessionRefs    []types.CrossSessionRef
+	RejectionMemory     []types.RejectionMemoryEntry
+	AcceptedMemory      []types.AcceptedMemoryEntry
+	HistoricalTradeoffs []types.HistoricalTradeoffSummary
 }
 
 // RunImprovementScan executes a purely read-only, strictly advisory (INV-1) continuous
@@ -430,6 +811,28 @@ func RunImprovementScan(
 
 	safeCrossRefs := filterSafeCrossSessionRefsLive(sb, opts.CrossSessionRefs)
 	kq := ComputeKnowledgeQualityReport(sb, g, safeCrossRefs)
+	if len(opts.HistoricalTradeoffs) > 0 {
+		kq.HistoricalTradeoffs = sanitizeHistoricalTradeoffs(sb, opts.HistoricalTradeoffs)
+		seenReqDriftIDs := map[string]bool{}
+		for _, ref := range safeCrossRefs {
+			if ref.Kind == "decision" && ref.Stale && strings.Contains(strings.ToLower(ref.StaleReason), "requirement") {
+				seenReqDriftIDs[ref.CanonicalID] = true
+			}
+		}
+		for _, tr := range kq.HistoricalTradeoffs {
+			if tr.RequirementsChanged && tr.DecisionID != "" && !seenReqDriftIDs[tr.DecisionID] {
+				seenReqDriftIDs[tr.DecisionID] = true
+				kq.RequirementsDriftedDecisionCount++
+				scopeDesc := "workspace"
+				if len(tr.SafePaths) > 0 {
+					scopeDesc = strings.Join(tr.SafePaths, ", ")
+				}
+				kq.RequirementDriftWarnings = appendUniqueWarning(kq.RequirementDriftWarnings,
+					fmt.Sprintf("decision %s requirements drifted on %s", tr.DecisionID, scopeDesc))
+			}
+		}
+		sort.Strings(kq.RequirementDriftWarnings)
+	}
 	var items []types.ImprovementItem
 	var warnings []string
 
@@ -540,6 +943,7 @@ func RunImprovementScan(
 		MaxOpportunities:      maxItems,
 		MaxFiles:              opts.MaxFiles,
 		RejectionMemory:       opts.RejectionMemory,
+		AcceptedMemory:        opts.AcceptedMemory,
 	})
 	if derr != nil {
 		warnings = appendUniqueWarning(warnings, "discovery sub-scan warning: "+derr.Error())
@@ -549,30 +953,18 @@ func RunImprovementScan(
 		}
 		allOpps := append(append([]types.DiscoveryOpportunity{}, dRes.Opportunities...), dRes.EvolutionRisks...)
 		for _, opp := range allOpps {
-			cat := "simplification"
-			switch opp.Perspective {
-			case types.PerspectiveArchitecture, types.PerspectiveMaintainability, types.PerspectiveExtensibility:
-				cat = "architectural_degradation"
-			case types.PerspectiveReliability, types.PerspectiveCodeQuality:
-				if strings.Contains(strings.ToLower(opp.Title), "test") {
-					cat = "missing_tests"
-				}
-			case types.PerspectiveFunctionalCompleteness, types.PerspectiveCompatibility:
-				cat = "recent_change_gap"
-			}
-			items = append(items, types.ImprovementItem{
-				ID:                       "improve:" + opp.ID,
-				Category:                 cat,
-				Title:                    opp.Title,
-				ActionTier:               opp.ActionTier,
-				EpistemicTier:            opp.EpistemicTier,
-				Summary:                  opp.WhatIsMissing,
-				EvidenceRefs:             types.CloneStringSlice(opp.EvidenceRefs),
-				RecommendedAction:        opp.RecommendedSolution,
-				PriorityScore:            opp.PriorityScore,
-				ReconsiderationJustified: opp.ReconsiderationJustified,
-				ReconsiderationReason:    opp.ReconsiderationReason,
-			})
+			items = append(items, improvementItemFromDiscoveryOpp(opp))
+		}
+	}
+
+	// 5. Surface any remaining unresolved BusinessWorkflowMap gaps not suppressed by feedback memory.
+	wfMap := AnalyzeBusinessWorkflows(sb, g, opts.FocusPaths)
+	if wfMap != nil && len(wfMap.Gaps) > 0 {
+		wfOpps := workflowGapsToDiscoveryOpportunities(sb, g, wfMap, nil)
+		wfValid, _ := ValidateAndRankAllOpportunities(sb, g, wfOpps)
+		wfFiltered, _ := ApplyDecisionFeedback(wfValid, opts.RejectionMemory, opts.AcceptedMemory)
+		for _, opp := range wfFiltered {
+			items = append(items, improvementItemFromDiscoveryOpp(opp))
 		}
 	}
 
@@ -636,6 +1028,55 @@ func RunImprovementScan(
 		Warnings:                  warnings,
 		GeneratedAt:               time.Now().UTC().Round(0),
 	}, nil
+}
+
+func improvementItemFromDiscoveryOpp(opp types.DiscoveryOpportunity) types.ImprovementItem {
+	cat := "simplification"
+	switch opp.Perspective {
+	case types.PerspectiveArchitecture, types.PerspectiveMaintainability, types.PerspectiveExtensibility:
+		cat = "architectural_degradation"
+	case types.PerspectiveReliability, types.PerspectiveCodeQuality:
+		if strings.Contains(strings.ToLower(opp.Title), "test") {
+			cat = "missing_tests"
+		}
+	case types.PerspectiveFunctionalCompleteness, types.PerspectiveCompatibility:
+		cat = "recent_change_gap"
+	}
+	return types.ImprovementItem{
+		ID:                       "improve:" + opp.ID,
+		Category:                 cat,
+		Title:                    opp.Title,
+		ActionTier:               opp.ActionTier,
+		EpistemicTier:            opp.EpistemicTier,
+		Summary:                  opp.WhatIsMissing,
+		EvidenceRefs:             types.CloneStringSlice(opp.EvidenceRefs),
+		RecommendedAction:        opp.RecommendedSolution,
+		PriorityScore:            opp.PriorityScore,
+		ReconsiderationJustified: opp.ReconsiderationJustified,
+		ReconsiderationReason:    opp.ReconsiderationReason,
+	}
+}
+
+func sanitizeHistoricalTradeoffs(sb *sandbox.Sandbox, in []types.HistoricalTradeoffSummary) []types.HistoricalTradeoffSummary {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]types.HistoricalTradeoffSummary, 0, len(in))
+	for _, item := range in {
+		cp := types.CloneHistoricalTradeoffSummary(item)
+		cp.DecisionID = sanitizeText(cp.DecisionID, 128)
+		cp.Outcome = sanitizeText(cp.Outcome, 64)
+		cp.StaleReason = sanitizeText(cp.StaleReason, 160)
+		cp.SafePaths = filterSafePathSlice(sb, cp.SafePaths)
+		for i := range cp.AcceptedRecommendations {
+			cp.AcceptedRecommendations[i] = redactText(strings.TrimSpace(cp.AcceptedRecommendations[i]))
+		}
+		for i := range cp.RejectedAlternatives {
+			cp.RejectedAlternatives[i] = redactText(strings.TrimSpace(cp.RejectedAlternatives[i]))
+		}
+		out = append(out, cp)
+	}
+	return out
 }
 
 func minInt(a, b int) int {

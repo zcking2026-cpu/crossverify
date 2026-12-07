@@ -624,6 +624,10 @@ func (tc *tasksCoordinator) createTask(
 	}
 	verifyCmdIDs := normalizeCommandIDList(req.VerifyCommandIDs)
 	deps := normalizeCommandIDList(req.DependsOnTaskIDs)
+	normSolutionKeys := types.NormalizeStringSliceTrimmedUnique(req.AcceptedSolutionKeys)
+	if len(normSolutionKeys) > 0 && strings.TrimSpace(req.DecisionID) == "" {
+		return nil, errors.New("decision_id is required when accepted_solution_keys are specified")
+	}
 
 	sb, _, trustedCmds, warnings, err := buildStrictWorkspaceSandboxForTasks(normWS, tc.cfg)
 	if err != nil {
@@ -687,17 +691,57 @@ func (tc *tasksCoordinator) createTask(
 			}
 
 			decID := strings.TrimSpace(req.DecisionID)
+			var taskSolutionKeys []string
 			if decID != "" {
-				foundDec := false
-				for _, dec := range st.Decisions {
-					if dec.ID == decID {
-						foundDec = true
+				var linkedDec *types.DecisionRecord
+				for i := range st.Decisions {
+					if st.Decisions[i].ID == decID {
+						linkedDec = &st.Decisions[i]
 						break
 					}
 				}
-				if !foundDec {
+				if linkedDec == nil {
 					return fmt.Errorf("decision_id %q not found in audit %s", decID, auditID)
 				}
+				if len(normSolutionKeys) > 0 {
+					if verr := types.VerifyDecisionRecordDigest(*linkedDec); verr != nil {
+						return fmt.Errorf("decision_id %q failed digest verification and cannot bind accepted_solution_keys: %w", decID, verr)
+					}
+					acceptedRecs := types.NormalizeStringSliceTrimmedUnique(linkedDec.AcceptedRecommendations)
+					if len(acceptedRecs) == 0 {
+						return fmt.Errorf("decision_id %q has no accepted_recommendations to bind accepted_solution_keys", decID)
+					}
+					matched := make([]string, 0, len(normSolutionKeys))
+					for _, k := range normSolutionKeys {
+						canonicalMatch := ""
+						for _, recKey := range acceptedRecs {
+							if recKey == k {
+								canonicalMatch = recKey
+								break
+							}
+						}
+						if canonicalMatch == "" {
+							for _, recKey := range acceptedRecs {
+								if strings.EqualFold(recKey, k) {
+									canonicalMatch = recKey
+									break
+								}
+							}
+						}
+						if canonicalMatch == "" {
+							return fmt.Errorf("accepted_solution_keys contains %q which is not in decision %q accepted_recommendations", k, decID)
+						}
+						matched = append(matched, canonicalMatch)
+					}
+					taskSolutionKeys = types.NormalizeStringSliceTrimmedUnique(matched)
+				} else if types.VerifyDecisionRecordDigest(*linkedDec) == nil {
+					acceptedRecs := types.NormalizeStringSliceTrimmedUnique(linkedDec.AcceptedRecommendations)
+					if len(acceptedRecs) == 1 {
+						taskSolutionKeys = []string{acceptedRecs[0]}
+					}
+				}
+			} else if len(normSolutionKeys) > 0 {
+				return errors.New("decision_id is required when accepted_solution_keys are specified")
 			}
 
 			resolvedFindingIDs, ferr := resolveAndValidateFindingIDs(req.FindingIDs, st.Enrichments)
@@ -711,17 +755,18 @@ func (tc *tasksCoordinator) createTask(
 			}
 
 			candidate := types.ImprovementTask{
-				ID:                  taskID,
-				AuditID:             auditID,
-				Revision:            1,
-				Title:               title,
-				Description:         strings.TrimSpace(req.Description),
-				DecisionID:          decID,
-				FindingIDs:          resolvedFindingIDs,
-				DependsOnTaskIDs:    deps,
-				AffectedFiles:       slices.Clone(normAffected),
-				VerificationMode:    mode,
-				VerifyCommandIDs:    slices.Clone(verifyCmdIDs),
+				ID:                     taskID,
+				AuditID:                auditID,
+				Revision:               1,
+				Title:                  title,
+				Description:            strings.TrimSpace(req.Description),
+				DecisionID:             decID,
+				FindingIDs:             resolvedFindingIDs,
+				DependsOnTaskIDs:       deps,
+				AffectedFiles:          slices.Clone(normAffected),
+				AcceptedSolutionKeys:   slices.Clone(taskSolutionKeys),
+				VerificationMode:       mode,
+				VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
 				BaselineSnapshotSHA:    baselineSnapSHA,
 				BaselineSnapshotFormat: baselineSnapFormat,
 				BaselineFileHashes:     baselineFileHashes,
@@ -3829,6 +3874,7 @@ func computeTasksRequestFingerprint(req transport.TasksRequest) string {
 		FindingIDs:             emptyToNil(req.FindingIDs),
 		DependsOnTaskIDs:       emptyToNil(req.DependsOnTaskIDs),
 		AffectedFiles:          emptyToNil(req.AffectedFiles),
+		AcceptedSolutionKeys:   types.NormalizeStringSliceTrimmedUnique(req.AcceptedSolutionKeys),
 		VerificationMode:       types.TaskVerificationMode(strings.ToLower(strings.TrimSpace(string(req.VerificationMode)))),
 		VerifyCommandIDs:       emptyToNil(req.VerifyCommandIDs),
 		Status:                 types.ImprovementTaskStatus(strings.ToUpper(strings.TrimSpace(string(req.Status)))),

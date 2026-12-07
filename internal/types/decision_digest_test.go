@@ -140,4 +140,218 @@ func TestComputeDecisionRecordDigestDeterminismAndLegacyCompatibility(t *testing
 	if string(canonRaw) != wantLegacyJSON {
 		t.Fatalf("legacy canonical JSON drifted:\n got: %s\nwant: %s", canonRaw, wantLegacyJSON)
 	}
+
+	// Non-nil empty Wave 2A collections must also collapse cleanly to preserve exact legacy JSON.
+	legacyWithEmptyWave2A := legacy
+	legacyWithEmptyWave2A.AcceptedRecommendations = []string{}
+	legacyWithEmptyWave2A.RejectedAlternativeReasons = map[string]string{}
+	legacyWithEmptyWave2A.RequirementBaseline = []DecisionContractSignature{}
+	canonEmptyRaw, err := json.Marshal(CanonicalizeDecisionRecord(legacyWithEmptyWave2A))
+	if err != nil {
+		t.Fatalf("marshal legacyWithEmptyWave2A: %v", err)
+	}
+	if string(canonEmptyRaw) != wantLegacyJSON {
+		t.Fatalf("legacy canonical JSON drifted with empty Wave 2A slices/maps:\n got: %s\nwant: %s", canonEmptyRaw, wantLegacyJSON)
+	}
+}
+
+func TestNormalizeStringMapTrimmedAndSliceUnique(t *testing.T) {
+	// nil and empty maps collapse to nil without error.
+	for _, tc := range []map[string]string{nil, {}} {
+		got, err := NormalizeStringMapTrimmed(tc, "rejected_alternative_reasons")
+		if err != nil {
+			t.Fatalf("NormalizeStringMapTrimmed(%v) unexpected error: %v", tc, err)
+		}
+		if got != nil {
+			t.Fatalf("NormalizeStringMapTrimmed(%v) = %v, want nil", tc, got)
+		}
+	}
+
+	// Empty or whitespace-only keys or values must be rejected deterministically.
+	emptyCases := []map[string]string{
+		{"": "reason"},
+		{"   ": "reason"},
+		{"alt1": ""},
+		{"alt1": "   "},
+		{" alt1": "", "alt1": "reason"},
+	}
+	for _, tc := range emptyCases {
+		_, err := NormalizeStringMapTrimmed(tc, "rejected_alternative_reasons")
+		if err == nil {
+			t.Fatalf("expected error for empty key/value in %v, got nil", tc)
+		}
+		if !strings.Contains(err.Error(), "rejected_alternative_reasons cannot contain an empty key or value") {
+			t.Fatalf("unexpected error for %v: %v", tc, err)
+		}
+	}
+
+	// Colliding normalized keys must fail deterministically regardless of map iteration order.
+	for i := 0; i < 20; i++ {
+		_, err := NormalizeStringMapTrimmed(map[string]string{
+			" alt1": "reason a",
+			"alt1 ": "reason b",
+		}, "rejected_alternative_reasons")
+		if err == nil {
+			t.Fatalf("iteration %d: expected collision error, got nil", i)
+		}
+		if !strings.Contains(err.Error(), `conflicting rejected_alternative_reasons keys normalizing to "alt1"`) {
+			t.Fatalf("iteration %d: unexpected collision error: %v", i, err)
+		}
+	}
+
+	// Valid map trims both keys and values.
+	normMap, err := NormalizeStringMapTrimmed(map[string]string{
+		" alt1 ": " too complex ",
+		"alt2":   "breaks invariant",
+	}, "rejected_alternative_reasons")
+	if err != nil {
+		t.Fatalf("NormalizeStringMapTrimmed valid failed: %v", err)
+	}
+	if len(normMap) != 2 || normMap["alt1"] != "too complex" || normMap["alt2"] != "breaks invariant" {
+		t.Fatalf("unexpected normalized map: %#v", normMap)
+	}
+
+	// NormalizeStringSliceTrimmedUnique trims, drops empty, deduplicates, sorts, returns nil on empty.
+	for _, emptySlice := range [][]string{nil, {}, {"", "   ", "\t"}} {
+		if got := NormalizeStringSliceTrimmedUnique(emptySlice); got != nil {
+			t.Fatalf("NormalizeStringSliceTrimmedUnique(%v) = %v, want nil", emptySlice, got)
+		}
+	}
+	gotSlice := NormalizeStringSliceTrimmedUnique([]string{" rec-c ", "rec-a", "rec-b", "rec-a ", "   "})
+	wantSlice := []string{"rec-a", "rec-b", "rec-c"}
+	if len(gotSlice) != len(wantSlice) {
+		t.Fatalf("NormalizeStringSliceTrimmedUnique len = %d, want %d (%v)", len(gotSlice), len(wantSlice), gotSlice)
+	}
+	for i := range wantSlice {
+		if gotSlice[i] != wantSlice[i] {
+			t.Fatalf("NormalizeStringSliceTrimmedUnique[%d] = %q, want %q (all=%v)", i, gotSlice[i], wantSlice[i], gotSlice)
+		}
+	}
+}
+
+func TestWave2ADecisionRecordDigestBindingAndTamperDetection(t *testing.T) {
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+
+	// Invalid RejectedAlternativeReasons fails ComputeDecisionRecordDigest deterministically,
+	// while CanonicalizeDecisionRecord stays deterministic across repeated calls.
+	badRec := DecisionRecord{
+		ID:                         "dec_bad_reasons",
+		AuditID:                    "aud_w2a",
+		Outcome:                    DecisionReject,
+		Rationale:                  "Reject colliding reasons",
+		RejectedAlternativeReasons: map[string]string{" alt1": "r1", "alt1": "r2"},
+		CreatedAt:                  now,
+	}
+	if _, err := ComputeDecisionRecordDigest(badRec); err == nil {
+		t.Fatalf("expected ComputeDecisionRecordDigest to fail on colliding RejectedAlternativeReasons")
+	}
+	c1, err1 := json.Marshal(CanonicalizeDecisionRecord(badRec))
+	c2, err2 := json.Marshal(CanonicalizeDecisionRecord(badRec))
+	if err1 != nil || err2 != nil {
+		t.Fatalf("marshal canonical colliding record failed: %v %v", err1, err2)
+	}
+	if !bytes.Equal(c1, c2) {
+		t.Fatalf("CanonicalizeDecisionRecord non-deterministic on colliding RejectedAlternativeReasons: %s vs %s", c1, c2)
+	}
+
+	emptyValRec := badRec
+	emptyValRec.RejectedAlternativeReasons = map[string]string{"alt1": "   "}
+	if _, err := ComputeDecisionRecordDigest(emptyValRec); err == nil {
+		t.Fatalf("expected ComputeDecisionRecordDigest to fail on empty value in RejectedAlternativeReasons")
+	}
+
+	// Equivalent Wave 2A whitespace/order inputs yield identical digests.
+	recA := DecisionRecord{
+		ID:                      "dec_w2a",
+		AuditID:                 "aud_w2a",
+		Outcome:                 DecisionPartialAccept,
+		Rationale:               "Accept modular boundary with explicit tradeoff record.",
+		AcceptedRecommendations: []string{" rec_b ", "rec_a", "rec_b", " "},
+		RejectedAlternatives:    []string{"alt_2", "alt_1"},
+		RejectedAlternativeReasons: map[string]string{
+			" alt_1 ": " global lock contention ",
+			"alt_2":   " breaks wire compatibility",
+		},
+		RequirementBaseline: []DecisionContractSignature{
+			{Path: "docs/b.md", FileSHA256: "sha_b"},
+			{Path: "docs/a.md", FileSHA256: "sha_a", ExportedSignatureDigest: "sig_a"},
+		},
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         "  inv_sha256_deadbeef  ",
+		Evaluation: &AlternativeEvaluation{
+			Dimensions: AlternativeDimensionScores{
+				Correctness:          5,
+				Simplicity:           4,
+				OperationalCost:      2,
+				ImplementationEffort: 3,
+			},
+		},
+		CreatedAt: now,
+	}
+	recB := DecisionRecord{
+		ID:                      "dec_w2a",
+		AuditID:                 "aud_w2a",
+		Outcome:                 DecisionPartialAccept,
+		Rationale:               "Accept modular boundary with explicit tradeoff record.",
+		AcceptedRecommendations: []string{"rec_a", "rec_b"},
+		RejectedAlternatives:    []string{"alt_1", "alt_2"},
+		RejectedAlternativeReasons: map[string]string{
+			"alt_2": "breaks wire compatibility",
+			"alt_1": "global lock contention",
+		},
+		RequirementBaseline: []DecisionContractSignature{
+			{Path: "docs/a.md", FileSHA256: "sha_a", ExportedSignatureDigest: "sig_a"},
+			{Path: "docs/b.md", FileSHA256: "sha_b"},
+		},
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         "inv_sha256_deadbeef",
+		Evaluation: &AlternativeEvaluation{
+			Dimensions: AlternativeDimensionScores{
+				Correctness:          5,
+				Simplicity:           4,
+				OperationalCost:      2,
+				ImplementationEffort: 3,
+			},
+		},
+		CreatedAt: now,
+	}
+
+	digA, err := ComputeDecisionRecordDigest(recA)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(recA): %v", err)
+	}
+	digB, err := ComputeDecisionRecordDigest(recB)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(recB): %v", err)
+	}
+	if digA != digB {
+		t.Fatalf("expected identical digests for equivalent Wave 2A records: %s vs %s", digA, digB)
+	}
+	recB.RecordDigest = digA
+	if err := VerifyDecisionRecordDigest(recB); err != nil {
+		t.Fatalf("VerifyDecisionRecordDigest(recB): %v", err)
+	}
+
+	// Tampering any Wave 2A field must fail VerifyDecisionRecordDigest.
+	tamperCases := []struct {
+		name   string
+		mutate func(r *DecisionRecord)
+	}{
+		{"AcceptedRecommendations", func(r *DecisionRecord) { r.AcceptedRecommendations[0] = "rec_tampered" }},
+		{"RejectedAlternativeReasons", func(r *DecisionRecord) { r.RejectedAlternativeReasons["alt_1"] = "tampered" }},
+		{"RequirementBaseline.FileSHA256", func(r *DecisionRecord) { r.RequirementBaseline[0].FileSHA256 = "tampered" }},
+		{"RequirementBaselineCaptured", func(r *DecisionRecord) { r.RequirementBaselineCaptured = false }},
+		{"CodeInventorySHA256", func(r *DecisionRecord) { r.CodeInventorySHA256 = "tampered_inv" }},
+		{"Dimensions.Correctness", func(r *DecisionRecord) { r.Evaluation.Dimensions.Correctness = 1 }},
+		{"Dimensions.Simplicity", func(r *DecisionRecord) { r.Evaluation.Dimensions.Simplicity = 1 }},
+		{"Dimensions.OperationalCost", func(r *DecisionRecord) { r.Evaluation.Dimensions.OperationalCost = 5 }},
+		{"Dimensions.ImplementationEffort", func(r *DecisionRecord) { r.Evaluation.Dimensions.ImplementationEffort = 5 }},
+	}
+	for _, tc := range tamperCases {
+		tampered := CloneDecisionRecord(recB)
+		tc.mutate(&tampered)
+		if err := VerifyDecisionRecordDigest(tampered); err == nil {
+			t.Fatalf("expected VerifyDecisionRecordDigest to fail after tampering %s", tc.name)
+		}
+	}
 }

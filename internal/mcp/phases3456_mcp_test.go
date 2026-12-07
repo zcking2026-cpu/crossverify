@@ -1103,3 +1103,184 @@ func TestMCPPhases3456SecretRedactionAndInvalidArgErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
+	entities := make([]types.BusinessEntitySummary, 12)
+	for i := range entities {
+		entities[i] = types.BusinessEntitySummary{
+			ID:            fmt.Sprintf("ent_%02d", i),
+			Name:          fmt.Sprintf("OrderEntity%02d", i),
+			Module:        "internal/orders",
+			Fields:        []string{"ID", "Status"},
+			States:        []string{"PENDING", "PAID"},
+			EpistemicTier: types.EpistemicStronglySupported,
+		}
+	}
+	globalTransitions := make([]types.BusinessStateTransition, 18)
+	for i := range globalTransitions {
+		globalTransitions[i] = types.BusinessStateTransition{
+			Entity:        "Order",
+			FromState:     fmt.Sprintf("S%02d", i),
+			ToState:       fmt.Sprintf("S%02d", i+1),
+			TriggerSymbol: fmt.Sprintf("Advance%02d", i),
+			EpistemicTier: types.EpistemicStronglySupported,
+		}
+	}
+	workflows := make([]types.BusinessWorkflow, 10)
+	for i := range workflows {
+		steps := make([]types.BusinessWorkflowStep, 9)
+		for s := range steps {
+			steps[s] = types.BusinessWorkflowStep{
+				Symbol:      fmt.Sprintf("WF%02dStep%02d", i, s),
+				Module:      "internal/orders",
+				Kind:        "business_logic",
+				EvidenceRef: fmt.Sprintf("internal/orders/wf.go:%d", s+1),
+			}
+		}
+		localTrans := make([]types.BusinessStateTransition, 8)
+		for tr := range localTrans {
+			localTrans[tr] = types.BusinessStateTransition{
+				Entity:        "Order",
+				FromState:     fmt.Sprintf("L%02d", tr),
+				ToState:       fmt.Sprintf("L%02d", tr+1),
+				TriggerSymbol: fmt.Sprintf("LocalStep%02d", tr),
+				EpistemicTier: types.EpistemicInferred,
+			}
+		}
+		workflows[i] = types.BusinessWorkflow{
+			ID:               fmt.Sprintf("wf_%02d", i),
+			Name:             fmt.Sprintf("CheckoutWorkflow%02d", i),
+			Entrypoint:       fmt.Sprintf("POST /orders/%d", i),
+			Entities:         []string{"Order"},
+			Steps:            steps,
+			StateTransitions: localTrans,
+			EpistemicTier:    types.EpistemicStronglySupported,
+		}
+	}
+	gaps := make([]types.BusinessWorkflowGap, 12)
+	for i := range gaps {
+		gaps[i] = types.BusinessWorkflowGap{
+			ID:             fmt.Sprintf("gap_%02d", i),
+			Kind:           types.WorkflowGapMissingIdempotency,
+			WorkflowID:     "wf_00",
+			Entity:         "Order",
+			Title:          fmt.Sprintf("Missing idempotency check %02d", i),
+			Severity:       "high",
+			EpistemicTier:  types.EpistemicInferred,
+			RecommendedFix: fmt.Sprintf("Add idempotency key %02d", i),
+		}
+	}
+
+	fullResp := &transport.ProjectResponse{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspaceHash: "ws_bw_compact_test",
+		Understanding: &types.ProjectUnderstanding{
+			WorkspaceHash: "ws_bw_compact_test",
+			BusinessWorkflows: &types.BusinessWorkflowMap{
+				Entities:           entities,
+				StateTransitions:   globalTransitions,
+				Workflows:          workflows,
+				Gaps:               gaps,
+				CoverageIncomplete: true,
+				ScannedFileCount:   77,
+				AbstainedDetectors: []string{"distributed_tx", "race_detector"},
+				Warnings:           []string{"partial graph coverage"},
+			},
+		},
+	}
+
+	// 1. Compact mode truncates according to Phase 7.2 caps while preserving coverage/abstention metadata.
+	compactResp := compactProjectResponse(fullResp)
+	if compactResp == nil || compactResp.Understanding == nil || compactResp.Understanding.BusinessWorkflows == nil {
+		t.Fatalf("expected non-nil compacted BusinessWorkflows")
+	}
+	if compactResp.Understanding == fullResp.Understanding {
+		t.Fatalf("expected distinct ProjectUnderstanding pointer in compact response")
+	}
+	cbw := compactResp.Understanding.BusinessWorkflows
+	fbw := fullResp.Understanding.BusinessWorkflows
+	if cbw == fbw {
+		t.Fatalf("expected distinct BusinessWorkflowMap pointer in compact response")
+	}
+	if len(cbw.Entities) != 10 {
+		t.Fatalf("compact Entities = %d, want 10", len(cbw.Entities))
+	}
+	if len(cbw.StateTransitions) != 15 {
+		t.Fatalf("compact StateTransitions = %d, want 15", len(cbw.StateTransitions))
+	}
+	if len(cbw.Workflows) != 8 {
+		t.Fatalf("compact Workflows = %d, want 8", len(cbw.Workflows))
+	}
+	for i, wf := range cbw.Workflows {
+		if len(wf.Steps) != 6 {
+			t.Fatalf("compact Workflows[%d].Steps = %d, want 6", i, len(wf.Steps))
+		}
+		if len(wf.StateTransitions) != 6 {
+			t.Fatalf("compact Workflows[%d].StateTransitions = %d, want 6", i, len(wf.StateTransitions))
+		}
+	}
+	if len(cbw.Gaps) != 10 {
+		t.Fatalf("compact Gaps = %d, want 10", len(cbw.Gaps))
+	}
+	if !cbw.CoverageIncomplete || cbw.ScannedFileCount != 77 {
+		t.Fatalf("compact coverage metadata lost: incomplete=%v scanned=%d", cbw.CoverageIncomplete, cbw.ScannedFileCount)
+	}
+	if len(cbw.AbstainedDetectors) != 2 || cbw.AbstainedDetectors[0] != "distributed_tx" || cbw.AbstainedDetectors[1] != "race_detector" {
+		t.Fatalf("compact AbstainedDetectors mismatch: %+v", cbw.AbstainedDetectors)
+	}
+	if len(cbw.Warnings) != 1 || cbw.Warnings[0] != "partial graph coverage" {
+		t.Fatalf("compact Warnings mismatch: %+v", cbw.Warnings)
+	}
+
+	// 2. Full response remains completely untruncated and unmutated (even if compact copy is mutated afterwards).
+	cbw.Entities[0].Name = "MUTATED_ENTITY"
+	cbw.Workflows[0].Steps[0].Symbol = "MUTATED_STEP"
+	cbw.Workflows[0].StateTransitions[0].ToState = "MUTATED_STATE"
+	cbw.Gaps[0].Title = "MUTATED_GAP"
+	cbw.AbstainedDetectors[0] = "MUTATED_DETECTOR"
+	cbw.Warnings[0] = "MUTATED_WARNING"
+
+	if len(fbw.Entities) != 12 || fbw.Entities[0].Name != "OrderEntity00" {
+		t.Fatalf("fullResp Entities mutated or truncated: len=%d first=%+v", len(fbw.Entities), fbw.Entities[0])
+	}
+	if len(fbw.StateTransitions) != 18 {
+		t.Fatalf("fullResp StateTransitions truncated: len=%d", len(fbw.StateTransitions))
+	}
+	if len(fbw.Workflows) != 10 || len(fbw.Workflows[0].Steps) != 9 || fbw.Workflows[0].Steps[0].Symbol != "WF00Step00" {
+		t.Fatalf("fullResp Workflows/Steps mutated or truncated: wfLen=%d stepsLen=%d firstStep=%+v",
+			len(fbw.Workflows), len(fbw.Workflows[0].Steps), fbw.Workflows[0].Steps[0])
+	}
+	if len(fbw.Workflows[0].StateTransitions) != 8 || fbw.Workflows[0].StateTransitions[0].ToState != "L01" {
+		t.Fatalf("fullResp local StateTransitions mutated or truncated: len=%d first=%+v",
+			len(fbw.Workflows[0].StateTransitions), fbw.Workflows[0].StateTransitions[0])
+	}
+	if len(fbw.Gaps) != 12 || fbw.Gaps[0].Title != "Missing idempotency check 00" {
+		t.Fatalf("fullResp Gaps mutated or truncated: len=%d first=%+v", len(fbw.Gaps), fbw.Gaps[0])
+	}
+	if fbw.AbstainedDetectors[0] != "distributed_tx" || fbw.Warnings[0] != "partial graph coverage" {
+		t.Fatalf("fullResp metadata mutated: abstained=%+v warnings=%+v", fbw.AbstainedDetectors, fbw.Warnings)
+	}
+
+	// 3. Full serialization retains all 9 steps while compact serialization caps to 6 steps.
+	fullJSON, err := marshalAndRedactResult(fullResp)
+	if err != nil {
+		t.Fatalf("marshal fullResp: %v", err)
+	}
+	compactJSON, err := marshalAndRedactResult(compactProjectResponse(fullResp))
+	if err != nil {
+		t.Fatalf("marshal compactResp: %v", err)
+	}
+	var parsedFull, parsedCompact transport.ProjectResponse
+	if err := json.Unmarshal([]byte(fullJSON), &parsedFull); err != nil {
+		t.Fatalf("unmarshal fullJSON: %v", err)
+	}
+	if err := json.Unmarshal([]byte(compactJSON), &parsedCompact); err != nil {
+		t.Fatalf("unmarshal compactJSON: %v", err)
+	}
+	if len(parsedFull.Understanding.BusinessWorkflows.Workflows[0].Steps) != 9 {
+		t.Fatalf("full JSON truncated steps: got %d, want 9", len(parsedFull.Understanding.BusinessWorkflows.Workflows[0].Steps))
+	}
+	if len(parsedCompact.Understanding.BusinessWorkflows.Workflows[0].Steps) != 6 {
+		t.Fatalf("compact JSON step cap mismatch: got %d, want 6", len(parsedCompact.Understanding.BusinessWorkflows.Workflows[0].Steps))
+	}
+}

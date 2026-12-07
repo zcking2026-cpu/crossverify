@@ -13,6 +13,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/intel"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
 	"crossverify/internal/session"
@@ -1496,5 +1497,1096 @@ func TestPhase7DecisionBriefIdenticalAcrossRecordReplayAndGet(t *testing.T) {
 	}
 	if d2GetAfterD3.DecisionBrief == nil || !reflect.DeepEqual(d2GetAfterD3.DecisionBrief.ProposalDispositionsUsed, wantD2Dispositions) {
 		t.Fatalf("D2 get after D3 ProposalDispositionsUsed = %+v, want %v", d2GetAfterD3.DecisionBrief, wantD2Dispositions)
+	}
+}
+
+func TestPhase7TradeoffComparisonNineDimensionsAndValidation(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/tradeoff\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n\nfunc Run() error { return nil }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	pb := prompts.NewBuilder("")
+	eng := engine.NewMultiProviderEngine(cfg, pb)
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, pb)
+
+	auditID := "aud_p7_tradeoff_9dim"
+	seedPhase7AuditSession(t, svc, ws, auditID, "app.go:3")
+
+	// Bounds check for the 4 additive dimensions in both verify_discuss and verify_decide.
+	badDims := []types.AlternativeDimensionScores{
+		{Correctness: 6},
+		{Simplicity: -1},
+		{OperationalCost: 7},
+		{ImplementationEffort: 9},
+	}
+	for _, dims := range badDims {
+		if _, err := svc.Discuss(ctx, transport.DiscussRequest{
+			Action:     "start",
+			AuditID:    auditID,
+			Topic:      "Validation check",
+			FindingIDs: []string{"F-1"},
+			Proposal: &transport.DiscussProposalInput{
+				Title:      "Invalid dim",
+				Summary:    "Out of range score",
+				Evaluation: &types.AlternativeEvaluation{Dimensions: dims},
+			},
+		}, nil); err == nil {
+			t.Fatalf("expected Discuss to reject out-of-range dimension %+v", dims)
+		}
+		if _, err := svc.Decide(ctx, transport.DecideRequest{
+			Action:     "record",
+			AuditID:    auditID,
+			Outcome:    types.DecisionReject,
+			Rationale:  "Invalid evaluation bounds",
+			Evaluation: &types.AlternativeEvaluation{Dimensions: dims},
+		}); err == nil {
+			t.Fatalf("expected Decide to reject out-of-range dimension %+v", dims)
+		}
+	}
+
+	// Proposal 1 uses legacy dimension fields (Reliability -> correctness, 6-Complexity -> simplicity, etc.).
+	startResp, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:     "start",
+		AuditID:    auditID,
+		Topic:      "Compare 9-dimension alternatives",
+		FindingIDs: []string{"F-1"},
+		Proposal: &transport.DiscussProposalInput{
+			Title:         "Legacy-scored Option A",
+			Summary:       "Uses legacy Reliability/Complexity/Operational/Implementation fields",
+			AffectedFiles: []string{"app.go"},
+			Evaluation: &types.AlternativeEvaluation{
+				Dimensions: types.AlternativeDimensionScores{
+					FunctionalCompleteness:  5,
+					Complexity:              2, // Simplicity fallback: 6 - 2 = 4
+					Maintainability:         4,
+					Performance:             5,
+					Reliability:             5, // Correctness fallback: 5
+					Compatibility:           4,
+					Extensibility:           4,
+					ImplementationCost:      1, // ImplementationEffort fallback: 1
+					LongTermOperationalCost: 2, // OperationalCost fallback: 2
+				},
+				Confidence: 0.9,
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss start: %v", err)
+	}
+	thID := startResp.Thread.ID
+	p1ID := startResp.Proposals[0].ID
+
+	// Proposal 2 uses explicit additive dimensions + leaves Performance & Compatibility unset (0).
+	p2Resp, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:   "respond",
+		AuditID:  auditID,
+		ThreadID: thID,
+		Stance:   "COUNTER",
+		Proposal: &transport.DiscussProposalInput{
+			Title:         "Explicit-scored Option B",
+			Summary:       "Uses additive Correctness/Simplicity/OperationalCost/ImplementationEffort",
+			AffectedFiles: []string{"app.go"},
+			Evaluation: &types.AlternativeEvaluation{
+				Dimensions: types.AlternativeDimensionScores{
+					Correctness:            5, // ties with p1 Reliability=5
+					FunctionalCompleteness: 3,
+					Simplicity:             5, // beats p1 6-2=4
+					Maintainability:        4, // ties with p1=4
+					Extensibility:          5, // beats p1=4
+					OperationalCost:        4, // beats p1=2
+					ImplementationEffort:   3, // beats p1=1
+				},
+				Confidence: 0.8,
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss respond p2: %v", err)
+	}
+	var p2ID string
+	for _, p := range p2Resp.Proposals {
+		if p.ID != p1ID {
+			p2ID = p.ID
+		}
+	}
+	if p2ID == "" {
+		t.Fatalf("expected p2ID")
+	}
+
+	sumResp, err := svc.Discuss(ctx, transport.DiscussRequest{
+		Action:   "summarize",
+		AuditID:  auditID,
+		ThreadID: thID,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Discuss summarize: %v", err)
+	}
+	if sumResp.DecisionBrief == nil || sumResp.DecisionBrief.DecisionAuthority != "host_or_human_only" {
+		t.Fatalf("expected host_or_human_only DecisionBrief, got %+v", sumResp.DecisionBrief)
+	}
+
+	wantOrder := []string{
+		"correctness",
+		"functional_completeness",
+		"simplicity",
+		"maintainability",
+		"extensibility",
+		"performance",
+		"compatibility",
+		"operational_cost",
+		"implementation_effort",
+	}
+	rows := sumResp.DecisionBrief.TradeoffComparison
+	if len(rows) != len(wantOrder) {
+		t.Fatalf("expected %d TradeoffComparison rows, got %d: %+v", len(wantOrder), len(rows), rows)
+	}
+	for i, wantDim := range wantOrder {
+		if rows[i].Dimension != wantDim {
+			t.Fatalf("row[%d].Dimension = %q, want %q", i, rows[i].Dimension, wantDim)
+		}
+	}
+
+	// Row 0: correctness (tie at 5/5)
+	if rows[0].LeadingProposalID != "tie" || rows[0].ScoresByProposal[p1ID] != 5 || rows[0].ScoresByProposal[p2ID] != 5 || !strings.Contains(rows[0].TradeoffNote, "tie at 5/5") {
+		t.Fatalf("unexpected correctness row: %+v", rows[0])
+	}
+	// Row 1: functional_completeness (p1 leads 5 vs 3)
+	if rows[1].LeadingProposalID != p1ID || rows[1].ScoresByProposal[p1ID] != 5 || rows[1].ScoresByProposal[p2ID] != 3 || !strings.Contains(rows[1].TradeoffNote, p1ID) {
+		t.Fatalf("unexpected functional_completeness row: %+v", rows[1])
+	}
+	// Row 2: simplicity (p2=5 beats p1=6-2=4)
+	if rows[2].LeadingProposalID != p2ID || rows[2].ScoresByProposal[p1ID] != 4 || rows[2].ScoresByProposal[p2ID] != 5 {
+		t.Fatalf("unexpected simplicity row: %+v", rows[2])
+	}
+	// Row 3: maintainability (tie at 4/5)
+	if rows[3].LeadingProposalID != "tie" || rows[3].ScoresByProposal[p1ID] != 4 || rows[3].ScoresByProposal[p2ID] != 4 {
+		t.Fatalf("unexpected maintainability row: %+v", rows[3])
+	}
+	// Row 5: performance (p2 unset -> omitted!)
+	if rows[5].LeadingProposalID != p1ID || len(rows[5].ScoresByProposal) != 1 || rows[5].ScoresByProposal[p1ID] != 5 {
+		t.Fatalf("expected unset performance score omitted for p2, got %+v", rows[5])
+	}
+	// Row 7 & 8: operational_cost and implementation_effort
+	if rows[7].LeadingProposalID != p2ID || rows[7].ScoresByProposal[p1ID] != 2 || rows[7].ScoresByProposal[p2ID] != 4 {
+		t.Fatalf("unexpected operational_cost row: %+v", rows[7])
+	}
+	if rows[8].LeadingProposalID != p2ID || rows[8].ScoresByProposal[p1ID] != 1 || rows[8].ScoresByProposal[p2ID] != 3 {
+		t.Fatalf("unexpected implementation_effort row: %+v", rows[8])
+	}
+
+	// Verify Decide also includes TradeoffComparison + decision's own Evaluation when present,
+	// without breaking DecisionRecord digest verification.
+	decResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:      "record",
+		AuditID:     auditID,
+		ThreadID:    thID,
+		FindingIDs:  []string{"F-1"},
+		ProposalIDs: []string{p1ID, p2ID},
+		ProposalDispositions: map[string]string{
+			p1ID: "ACCEPTED",
+			p2ID: "REJECTED",
+		},
+		Outcome:   types.DecisionPartialAccept,
+		Rationale: "Select Option A after comparing all 9 dimensions.",
+		Evaluation: &types.AlternativeEvaluation{
+			Dimensions: types.AlternativeDimensionScores{
+				Correctness: 5,
+			},
+			Confidence: 0.95,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Decide record: %v", err)
+	}
+	if err := types.VerifyDecisionRecordDigest(*decResp.Decision); err != nil {
+		t.Fatalf("VerifyDecisionRecordDigest failed: %v", err)
+	}
+	if decResp.DecisionBrief == nil || len(decResp.DecisionBrief.TradeoffComparison) != 9 {
+		t.Fatalf("expected 9-row TradeoffComparison on DecideResponse, got %+v", decResp.DecisionBrief)
+	}
+	if len(decResp.DecisionBrief.AlternativesEvaluated) != 3 {
+		t.Fatalf("expected 2 proposals + decision evaluation in AlternativesEvaluated, got %d", len(decResp.DecisionBrief.AlternativesEvaluated))
+	}
+	if decResp.DecisionBrief.TradeoffComparison[0].ScoresByProposal[decResp.Decision.ID] != 5 {
+		t.Fatalf("expected decision's own evaluation scored in TradeoffComparison, got %+v", decResp.DecisionBrief.TradeoffComparison[0])
+	}
+}
+
+func TestPhase7RejectedAlternativeReasonsAndAcceptedRecsIdempotencyAndBrief(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/reasons\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() {}\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	pb := prompts.NewBuilder("")
+	eng := engine.NewMultiProviderEngine(cfg, pb)
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, pb)
+
+	auditID := "aud_p7_reasons_idemp"
+	seedPhase7AuditSession(t, svc, ws, auditID, "app.go:2")
+
+	// 1. Colliding and empty keys/values in RejectedAlternativeReasons must fail deterministically before persisting.
+	for i := 0; i < 10; i++ {
+		if _, err := svc.Decide(ctx, transport.DecideRequest{
+			Action:               "record",
+			AuditID:              auditID,
+			Outcome:              types.DecisionReject,
+			Rationale:            "Collision check",
+			RejectedAlternatives: []string{"altA"},
+			RejectedAlternativeReasons: map[string]string{
+				" altA": "too slow",
+				"altA ": "too complex",
+			},
+			IdempotencyKey: "bad_reasons_key",
+		}); err == nil {
+			t.Fatalf("iteration %d: expected collision rejection for RejectedAlternativeReasons", i)
+		}
+	}
+	if _, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:                     "record",
+		AuditID:                    auditID,
+		Outcome:                    types.DecisionReject,
+		Rationale:                  "Empty reason check",
+		RejectedAlternativeReasons: map[string]string{"altA": "   "},
+		IdempotencyKey:             "bad_reasons_empty",
+	}); err == nil {
+		t.Fatalf("expected error for whitespace-only RejectedAlternativeReasons value")
+	}
+
+	// 2. Record normalized AcceptedRecommendations + RejectedAlternativeReasons with idempotency key.
+	recReq := transport.DecideRequest{
+		Action:                  "record",
+		AuditID:                 auditID,
+		FindingIDs:              []string{"F-1"},
+		Outcome:                 types.DecisionPartialAccept,
+		Rationale:               "Accept validated recommendations while recording rejection reasons.",
+		AcceptedRecommendations: []string{" sol_b ", "sol_a", "sol_b", "  "},
+		RejectedAlternatives:    []string{"alt_x"},
+		RejectedAlternativeReasons: map[string]string{
+			" alt_x ": " increases tail latency ",
+		},
+		IdempotencyKey: "w2a_decide_key_1",
+	}
+	recResp, err := svc.Decide(ctx, recReq)
+	if err != nil {
+		t.Fatalf("Decide record: %v", err)
+	}
+	wantAcc := []string{"sol_a", "sol_b"}
+	wantRejReasons := map[string]string{"alt_x": "increases tail latency"}
+	if !reflect.DeepEqual(recResp.Decision.AcceptedRecommendations, wantAcc) {
+		t.Fatalf("Decision.AcceptedRecommendations = %v, want %v", recResp.Decision.AcceptedRecommendations, wantAcc)
+	}
+	if !reflect.DeepEqual(recResp.Decision.RejectedAlternativeReasons, wantRejReasons) {
+		t.Fatalf("Decision.RejectedAlternativeReasons = %v, want %v", recResp.Decision.RejectedAlternativeReasons, wantRejReasons)
+	}
+	if recResp.DecisionBrief == nil ||
+		!reflect.DeepEqual(recResp.DecisionBrief.AcceptedRecommendations, wantAcc) ||
+		!reflect.DeepEqual(recResp.DecisionBrief.RejectedAlternativeReasons, wantRejReasons) {
+		t.Fatalf("DecisionBrief missing normalized fields: %+v", recResp.DecisionBrief)
+	}
+
+	// Equivalent whitespace/order replay MUST succeed with Replayed=true.
+	equivReplayReq := recReq
+	equivReplayReq.AcceptedRecommendations = []string{"sol_a", "sol_b"}
+	equivReplayReq.RejectedAlternativeReasons = map[string]string{"alt_x": "increases tail latency"}
+	replayResp, err := svc.Decide(ctx, equivReplayReq)
+	if err != nil || !replayResp.Replayed {
+		t.Fatalf("expected idempotent replay, err=%v replayed=%v", err, replayResp != nil && replayResp.Replayed)
+	}
+	if replayResp.DecisionBrief == nil ||
+		!reflect.DeepEqual(replayResp.DecisionBrief.AcceptedRecommendations, wantAcc) ||
+		!reflect.DeepEqual(replayResp.DecisionBrief.RejectedAlternativeReasons, wantRejReasons) {
+		t.Fatalf("replayed DecisionBrief mismatch: %+v", replayResp.DecisionBrief)
+	}
+
+	// Replay with changed RejectedAlternativeReasons MUST fail with IDEMPOTENCY_CONFLICT.
+	badReasonsReplay := equivReplayReq
+	badReasonsReplay.RejectedAlternativeReasons = map[string]string{"alt_x": "different reason"}
+	if _, err := svc.Decide(ctx, badReasonsReplay); !errors.Is(err, session.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict on changed RejectedAlternativeReasons, got %v", err)
+	}
+
+	// Replay with changed AcceptedRecommendations MUST fail with IDEMPOTENCY_CONFLICT.
+	badAccReplay := equivReplayReq
+	badAccReplay.AcceptedRecommendations = []string{"sol_a", "sol_c"}
+	if _, err := svc.Decide(ctx, badAccReplay); !errors.Is(err, session.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict on changed AcceptedRecommendations, got %v", err)
+	}
+
+	// get & list must preserve both fields on Decision and DecisionBrief.
+	getResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "get",
+		AuditID:    auditID,
+		DecisionID: recResp.Decision.ID,
+	})
+	if err != nil {
+		t.Fatalf("Decide get: %v", err)
+	}
+	if getResp.DecisionBrief == nil ||
+		!reflect.DeepEqual(getResp.DecisionBrief.AcceptedRecommendations, wantAcc) ||
+		!reflect.DeepEqual(getResp.DecisionBrief.RejectedAlternativeReasons, wantRejReasons) {
+		t.Fatalf("Decide get DecisionBrief mismatch: %+v", getResp.DecisionBrief)
+	}
+	listResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:  "list",
+		AuditID: auditID,
+	})
+	if err != nil {
+		t.Fatalf("Decide list: %v", err)
+	}
+	if listResp.DecisionBrief == nil ||
+		!reflect.DeepEqual(listResp.DecisionBrief.AcceptedRecommendations, wantAcc) ||
+		!reflect.DeepEqual(listResp.DecisionBrief.RejectedAlternativeReasons, wantRejReasons) {
+		t.Fatalf("Decide list DecisionBrief mismatch: %+v", listResp.DecisionBrief)
+	}
+}
+
+func TestPhase7PolicyBoundSandboxStrictCaptureF008(t *testing.T) {
+	ctx := context.Background()
+	writeWS := func(t *testing.T, ws, rel, body string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// 1. Custom deny_globs in .crossverify.yaml prevents secret/SPEC.md and secret/code.go from entering
+	// RequirementBaseline or ContractBaseline.
+	wsDeny := t.TempDir()
+	writeWS(t, wsDeny, "go.mod", "module example.com/f008deny\n\ngo 1.24\n")
+	writeWS(t, wsDeny, ".crossverify.yaml", "deny_globs:\n  - \"secret/**\"\n")
+	writeWS(t, wsDeny, "SPEC.md", "# Allowed Spec\n")
+	writeWS(t, wsDeny, "secret/SPEC.md", "# Denied Spec\n")
+	writeWS(t, wsDeny, "pkg/app.go", "package pkg\nfunc Allowed() {}\n")
+	writeWS(t, wsDeny, "secret/code.go", "package secret\nfunc Leak() {}\n")
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	pb := prompts.NewBuilder("")
+	eng := engine.NewMultiProviderEngine(cfg, pb)
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, pb)
+
+	auditDeny := "aud_f008_custom_deny"
+	now := time.Now().UTC()
+	if err := store.Save(&persistence.Session{
+		AuditID:       auditDeny,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: wsDeny,
+		Status:        types.JobCompleted,
+		LatestVerdict: types.VerdictFail,
+		TotalRounds:   1,
+		ReviewerOrder: []string{"revA"},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Reviewers: map[string]*persistence.ReviewerState{
+			"revA": {
+				Model: types.ModelConfig{Alias: "revA"},
+				LatestResult: &types.RoundResult{
+					Verdict: types.VerdictFail,
+					Findings: []types.Finding{
+						{ID: "F-ALLOW", Severity: types.SeverityMedium, Location: "pkg/app.go:2", Summary: "Allowed finding", Status: types.StatusOpen},
+						{ID: "F-DENY", Severity: types.SeverityHigh, Location: "secret/code.go:2", Summary: "Denied path finding", Status: types.StatusOpen},
+					},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("save session: %v", err)
+	}
+
+	decDeny, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    auditDeny,
+		FindingIDs: []string{"F-ALLOW", "F-DENY"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Check deny glob isolation in baseline capture.",
+	})
+	if err != nil {
+		t.Fatalf("Decide(custom deny): %v", err)
+	}
+	if !decDeny.Decision.RequirementBaselineCaptured {
+		t.Fatalf("expected RequirementBaselineCaptured=true")
+	}
+	for _, rb := range decDeny.Decision.RequirementBaseline {
+		if strings.Contains(rb.Path, "secret") {
+			t.Fatalf("F-008 violation: denied path %q leaked into RequirementBaseline", rb.Path)
+		}
+	}
+	if len(decDeny.Decision.RequirementBaseline) != 1 || decDeny.Decision.RequirementBaseline[0].Path != "SPEC.md" {
+		t.Fatalf("expected only SPEC.md in RequirementBaseline, got %+v", decDeny.Decision.RequirementBaseline)
+	}
+	for _, cb := range decDeny.Decision.ContractBaseline {
+		if strings.Contains(cb.Path, "secret") {
+			t.Fatalf("F-008 violation: denied path %q leaked into ContractBaseline", cb.Path)
+		}
+	}
+	if len(decDeny.Decision.ContractBaseline) != 1 || decDeny.Decision.ContractBaseline[0].Path != "pkg/app.go" {
+		t.Fatalf("expected only pkg/app.go in ContractBaseline, got %+v", decDeny.Decision.ContractBaseline)
+	}
+
+	// 2. Malformed .crossverify.yaml causes ResolveWorkspacePolicyStrict to fail:
+	// MUST NEVER fall back to nil deny globs; must warn and capture ZERO baselines!
+	wsBadPolicy := t.TempDir()
+	writeWS(t, wsBadPolicy, "go.mod", "module example.com/f008badpol\n\ngo 1.24\n")
+	writeWS(t, wsBadPolicy, ".crossverify.yaml", "deny_globs: [unclosed_yaml\n")
+	writeWS(t, wsBadPolicy, "SPEC.md", "# Spec\n")
+	writeWS(t, wsBadPolicy, "secret/key.go", "package secret\nconst Key = \"top-secret\"\n")
+
+	auditBad := "aud_f008_bad_policy"
+	seedPhase7AuditSession(t, svc, wsBadPolicy, auditBad, "secret/key.go:2")
+
+	decBad, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    auditBad,
+		FindingIDs: []string{"F-1"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Broken policy must skip baseline capture instead of falling back to nil deny globs.",
+	})
+	if err != nil {
+		t.Fatalf("Decide(bad policy): %v", err)
+	}
+	if len(decBad.Decision.ContractBaseline) != 0 ||
+		len(decBad.Decision.RequirementBaseline) != 0 ||
+		decBad.Decision.RequirementBaselineCaptured ||
+		decBad.Decision.CodeInventorySHA256 != "" {
+		t.Fatalf("F-008 violation: failed policy resolution leaked baselines: %+v", decBad.Decision)
+	}
+	foundSkipWarn := false
+	for _, w := range decBad.Warnings {
+		if strings.Contains(w, "skipped baseline capture: workspace policy resolution failed") {
+			foundSkipWarn = true
+			break
+		}
+	}
+	if !foundSkipWarn {
+		t.Fatalf("expected explicit baseline skip warning on failed policy resolution, got %v", decBad.Warnings)
+	}
+}
+
+func TestPhase7FourLevelFreshnessDocSafeSpecAndUncitedCodeF007(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("go.mod", "module example.com/fresh4\n\ngo 1.24\n")
+	mustWrite("SPEC.md", "# Billing Spec\nAll orders must validate IDs.\n")
+	mustWrite("CHANGELOG.md", "# Changelog\n## v0.1.0\nInitial release.\n")
+	mustWrite("orders/handler.go", "package orders\n\nfunc CreateOrder(id string) error {\n\treturn nil\n}\n")
+	mustWrite("orders/helper.go", "package orders\n\nfunc Helper() string {\n\treturn \"v1\"\n}\n")
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	pb := prompts.NewBuilder("")
+	eng := engine.NewMultiProviderEngine(cfg, pb)
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, pb)
+
+	discInit, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("initial discover: %v", err)
+	}
+	if len(discInit.Opportunities) == 0 {
+		t.Fatalf("expected discovery opportunities")
+	}
+	var targetOpp types.DiscoveryOpportunity
+	for _, o := range discInit.Opportunities {
+		for _, r := range o.EvidenceRefs {
+			if strings.HasPrefix(intel.ParseCitationPath(r), "orders/") {
+				targetOpp = o
+				break
+			}
+		}
+		if targetOpp.ID != "" {
+			break
+		}
+	}
+	if targetOpp.ID == "" {
+		targetOpp = discInit.Opportunities[0]
+	}
+	solKey := intel.RecommendationRejectionKey(targetOpp)
+
+	audit1 := "aud_f007_fresh_1"
+	seedPhase7AuditSession(t, svc, ws, audit1, "orders/handler.go:3")
+	dec1, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:               "record",
+		AuditID:              audit1,
+		FindingIDs:           []string{"F-1"},
+		Outcome:              types.DecisionReject,
+		Rationale:            "Reject recommendation under current SPEC and code inventory.",
+		RejectedAlternatives: []string{solKey},
+		RejectedAlternativeReasons: map[string]string{
+			solKey: "deferred for v1 milestone",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Decide 1: %v", err)
+	}
+	if !dec1.Decision.RequirementBaselineCaptured || dec1.Decision.CodeInventorySHA256 == "" {
+		t.Fatalf("expected RequirementBaselineCaptured=true and non-empty CodeInventorySHA256, got %+v", dec1.Decision)
+	}
+
+	// 1. Editing CHANGELOG.md ONLY leaves RequirementBaseline and CodeInventorySHA256 unchanged ->
+	// decision stays fresh & recommendation stays suppressed with RejectionReason!
+	mustWrite("CHANGELOG.md", "# Changelog\n## v0.1.1\nDoc typo fix.\n")
+	listAfterDoc, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:  "list",
+		AuditID: audit1,
+	})
+	if err != nil {
+		t.Fatalf("Decide list after CHANGELOG edit: %v", err)
+	}
+	stDoc := listAfterDoc.Freshness.Entries[0]
+	if stDoc.Stale || !stDoc.FreshnessVerified || stDoc.CodeInventoryComparison != "unchanged" || stDoc.RequirementComparison != "unchanged" {
+		t.Fatalf("expected CHANGELOG.md edit to stay fresh & verified, got %+v", stDoc)
+	}
+	discAfterDoc, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after CHANGELOG edit: %v", err)
+	}
+	foundSupWithReason := false
+	for _, s := range discAfterDoc.SuppressedRecommendations {
+		if s.OpportunityID == targetOpp.ID && s.SuppressedByDecisionID == dec1.Decision.ID && s.RejectionReason == "deferred for v1 milestone" {
+			foundSupWithReason = true
+			break
+		}
+	}
+	if !foundSupWithReason {
+		t.Fatalf("expected suppressed recommendation with RejectionReason after CHANGELOG.md edit, got %+v", discAfterDoc.SuppressedRecommendations)
+	}
+
+	// 2. Editing SPEC.md ONLY flips RequirementsChanged=true & triggers ReconsiderationJustified in both discover & improve!
+	mustWrite("SPEC.md", "# Billing Spec\nAll orders must validate IDs and enforce strict idempotency.\n")
+	listAfterSpec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:  "list",
+		AuditID: audit1,
+	})
+	if err != nil {
+		t.Fatalf("Decide list after SPEC edit: %v", err)
+	}
+	stSpec := listAfterSpec.Freshness.Entries[0]
+	if !stSpec.Stale || !stSpec.RequirementsChanged || stSpec.RequirementComparison != "changed" || stSpec.FreshnessVerified {
+		t.Fatalf("expected SPEC.md edit to mark RequirementsChanged=true and Stale=true, got %+v", stSpec)
+	}
+	discAfterSpec, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after SPEC edit: %v", err)
+	}
+	reconsideredDisc := false
+	for _, o := range discAfterSpec.Opportunities {
+		if o.ID == targetOpp.ID && o.ReconsiderationJustified && strings.Contains(o.ReconsiderationReason, "requirements") {
+			reconsideredDisc = true
+			break
+		}
+	}
+	if !reconsideredDisc {
+		t.Fatalf("expected ReconsiderationJustified in discover after SPEC.md edit, opps=%+v sup=%+v", discAfterSpec.Opportunities, discAfterSpec.SuppressedRecommendations)
+	}
+
+	impAfterSpec, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionImprove,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("improve after SPEC edit: %v", err)
+	}
+	reconsideredImp := false
+	for _, it := range impAfterSpec.Improvement.Items {
+		if it.ReconsiderationJustified && strings.Contains(it.ReconsiderationReason, "requirements") {
+			reconsideredImp = true
+			break
+		}
+	}
+	if !reconsideredImp {
+		t.Fatalf("expected ReconsiderationJustified in improve after SPEC.md edit, items=%+v", impAfterSpec.Improvement.Items)
+	}
+	if impAfterSpec.KnowledgeQuality == nil || impAfterSpec.KnowledgeQuality.RequirementsDriftedDecisionCount < 1 || len(impAfterSpec.KnowledgeQuality.HistoricalTradeoffs) == 0 {
+		t.Fatalf("expected KnowledgeQuality requirement drift count and HistoricalTradeoffs, got %+v", impAfterSpec.KnowledgeQuality)
+	}
+
+	// 3. Supersede dec1 cleanly after SPEC edit, then edit uncited code file orders/helper.go ONLY ->
+	// CodeInventoryComparison="changed" triggers reconsideration!
+	dec2, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:               "record",
+		AuditID:              audit1,
+		FindingIDs:           []string{"F-1"},
+		Outcome:              types.DecisionReject,
+		Rationale:            "Re-affirm rejection under updated SPEC.",
+		RejectedAlternatives: []string{solKey},
+		SupersedesDecisionID: dec1.Decision.ID,
+	})
+	if err != nil {
+		t.Fatalf("Decide 2: %v", err)
+	}
+	mustWrite("orders/helper.go", "package orders\n\nfunc Helper() string {\n\treturn \"v2_uncited_change\"\n}\n")
+	getAfterHelper, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "get",
+		AuditID:    audit1,
+		DecisionID: dec2.Decision.ID,
+	})
+	if err != nil {
+		t.Fatalf("Decide get after helper edit: %v", err)
+	}
+	stHelper := getAfterHelper.Freshness.Entries[0]
+	if !stHelper.Stale || stHelper.CodeInventoryComparison != "changed" || stHelper.FreshnessVerified {
+		t.Fatalf("expected uncited helper.go edit to set CodeInventoryComparison=changed and Stale=true, got %+v", stHelper)
+	}
+	discAfterHelper, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after helper edit: %v", err)
+	}
+	reconsideredHelper := false
+	for _, o := range discAfterHelper.Opportunities {
+		if o.ID == targetOpp.ID && o.ReconsiderationJustified {
+			reconsideredHelper = true
+			break
+		}
+	}
+	if !reconsideredHelper {
+		t.Fatalf("expected ReconsiderationJustified after uncited helper.go edit, opps=%+v sup=%+v", discAfterHelper.Opportunities, discAfterHelper.SuppressedRecommendations)
+	}
+}
+
+func TestPhase7TaskSolutionJoinSuppressionRollbackQuarantineAndRecoveryF009(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("go.mod", "module example.com/f009join\n\ngo 1.24\n")
+	mustWrite("orders/handler.go", "package orders\n\nfunc CreateOrder(id string) error {\n\treturn nil\n}\n")
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	pb := prompts.NewBuilder("")
+	eng := engine.NewMultiProviderEngine(cfg, pb)
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, pb)
+
+	discInit, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("initial discover: %v", err)
+	}
+	if len(discInit.Opportunities) == 0 {
+		t.Fatalf("expected discovery opportunities")
+	}
+	targetOpp := discInit.Opportunities[0]
+	solKey := intel.RecommendationRejectionKey(targetOpp)
+	otherSolKey := "sol_secondary_guard"
+
+	auditID := "aud_f009_task_join"
+	seedPhase7AuditSession(t, svc, ws, auditID, "orders/handler.go:3")
+
+	// 1. Validate AcceptedSolutionKeys rules on verify_tasks(create):
+	// 1a. AcceptedSolutionKeys without DecisionID fails.
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              auditID,
+		Title:                "Task without decision",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{solKey},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	}); err == nil {
+		t.Fatalf("expected error when AcceptedSolutionKeys provided without DecisionID")
+	}
+
+	// 1b. Decision with 2 AcceptedRecommendations -> explicit key validates (case-insensitively),
+	// unknown key fails, and empty AcceptedSolutionKeys stays empty (no guessing).
+	decMulti, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:                  "record",
+		AuditID:                 auditID,
+		FindingIDs:              []string{"F-1"},
+		Outcome:                 types.DecisionAccept,
+		Rationale:               "Accept primary and secondary solutions.",
+		AcceptedRecommendations: []string{solKey, otherSolKey},
+	})
+	if err != nil {
+		t.Fatalf("Decide multi: %v", err)
+	}
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              auditID,
+		DecisionID:           decMulti.Decision.ID,
+		Title:                "Unknown key task",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{"nonexistent_sol"},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	}); err == nil {
+		t.Fatalf("expected error for unknown AcceptedSolutionKeys entry")
+	}
+
+	tskExplicit, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              auditID,
+		DecisionID:           decMulti.Decision.ID,
+		Title:                "Explicit bound task",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{" " + strings.ToUpper(solKey) + " "},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+		IdempotencyKey:       "tsk_sol_idemp_1",
+	})
+	if err != nil {
+		t.Fatalf("Tasks create explicit: %v", err)
+	}
+	if !reflect.DeepEqual(tskExplicit.Task.AcceptedSolutionKeys, []string{solKey}) {
+		t.Fatalf("expected canonical bound AcceptedSolutionKeys=%v, got %v", []string{solKey}, tskExplicit.Task.AcceptedSolutionKeys)
+	}
+	// Changing AcceptedSolutionKeys with same IdempotencyKey triggers ErrIdempotencyConflict.
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              auditID,
+		DecisionID:           decMulti.Decision.ID,
+		Title:                "Explicit bound task",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{otherSolKey},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+		IdempotencyKey:       "tsk_sol_idemp_1",
+	}); !errors.Is(err, session.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict when AcceptedSolutionKeys changes, got %v", err)
+	}
+
+	tskNoGuess, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          auditID,
+		DecisionID:       decMulti.Decision.ID,
+		Title:            "Multi-rec without explicit key",
+		AffectedFiles:    []string{"orders/handler.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create multi no-guess: %v", err)
+	}
+	if len(tskNoGuess.Task.AcceptedSolutionKeys) != 0 {
+		t.Fatalf("expected empty AcceptedSolutionKeys when decision has 2 accepted recommendations, got %v", tskNoGuess.Task.AcceptedSolutionKeys)
+	}
+
+	// 1c. Supersede decMulti with a single-recommendation decision and verify auto-inference + suppression!
+	decSingle, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:                  "record",
+		AuditID:                 auditID,
+		FindingIDs:              []string{"F-1"},
+		Outcome:                 types.DecisionAccept,
+		Rationale:               "Focus on single accepted recommendation.",
+		AcceptedRecommendations: []string{solKey},
+		SupersedesDecisionID:    decMulti.Decision.ID,
+	})
+	if err != nil {
+		t.Fatalf("Decide single: %v", err)
+	}
+	tskAuto, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          auditID,
+		DecisionID:       decSingle.Decision.ID,
+		Title:            "Auto-inferred solution task",
+		AffectedFiles:    []string{"orders/handler.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create auto-infer: %v", err)
+	}
+	if !reflect.DeepEqual(tskAuto.Task.AcceptedSolutionKeys, []string{solKey}) {
+		t.Fatalf("expected auto-inferred AcceptedSolutionKeys=%v, got %v", []string{solKey}, tskAuto.Task.AcceptedSolutionKeys)
+	}
+
+	// 2. While fresh & not reverted -> accepted recommendation is SUPPRESSED in discover and improve.
+	discSup, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover accepted fresh: %v", err)
+	}
+	if len(discSup.SuppressedRecommendations) == 0 || discSup.SuppressedRecommendations[0].SuppressedByDecisionID != decSingle.Decision.ID {
+		t.Fatalf("expected fresh accepted decision to suppress %q, got %+v", targetOpp.Title, discSup.SuppressedRecommendations)
+	}
+
+	// 3. Active workspace PromotionIntent quarantine -> ReconsiderationJustified=true!
+	_, wsHash, err := config.WorkspaceIdentity(ws)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	canonWS, _, _ := config.WorkspaceIdentity(ws)
+	lease, err := svc.ExecutionLeaseStore().AcquireLease(wsHash, canonWS, auditID, tskAuto.Task.ID, "exec_quar_1", 300)
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if _, err := svc.ExecutionLeaseStore().QuarantineLease(wsHash, "exec_quar_1", lease.OwnerToken, "interrupted promotion during test", types.PromotionIntentInterrupted); err != nil {
+		t.Fatalf("QuarantineLease: %v", err)
+	}
+
+	discQuar, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover while quarantined: %v", err)
+	}
+	if len(discQuar.SuppressedRecommendations) != 0 || len(discQuar.Opportunities) == 0 || !discQuar.Opportunities[0].ReconsiderationJustified {
+		t.Fatalf("expected quarantine to reopen accepted recommendation with ReconsiderationJustified=true, opps=%+v sup=%+v", discQuar.Opportunities, discQuar.SuppressedRecommendations)
+	}
+
+	// Clear quarantine lease by claiming and completing recovery.
+	recTok, _, err := svc.ExecutionLeaseStore().ClaimRecoveryLease(wsHash, auditID, tskAuto.Task.ID, "exec_quar_1", os.Getpid())
+	if err != nil {
+		t.Fatalf("ClaimRecoveryLease: %v", err)
+	}
+	if err := svc.ExecutionLeaseStore().CompleteRecoveryLease(wsHash, auditID, tskAuto.Task.ID, "exec_quar_1", recTok, true, ""); err != nil {
+		t.Fatalf("CompleteRecoveryLease: %v", err)
+	}
+
+	// 4. Rolled-back attempt on tskAuto -> ReconsiderationJustified=true in BOTH discover & improve!
+	t1 := time.Now().UTC().Add(-2 * time.Minute)
+	if _, err := svc.decide.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		idx := findTaskIdxByID(st.Tasks, tskAuto.Task.ID)
+		st.Tasks[idx].Status = types.TaskInProgress
+		st.Tasks[idx].UpdatedAt = t1
+		st.Tasks[idx].ExecutionHistory = append(st.Tasks[idx].ExecutionHistory, types.TaskExecutionAttempt{
+			AttemptID:    "exec_rb_hist_1",
+			TaskID:       tskAuto.Task.ID,
+			TaskRevision: int(st.Tasks[idx].Revision),
+			AutonomyMode: "collaborative",
+			Status:       types.TaskExecRolledBack,
+			StartedAt:    t1.Add(-time.Minute),
+			UpdatedAt:    t1,
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("seed rollback on tskAuto: %v", err)
+	}
+
+	discRB, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after rollback: %v", err)
+	}
+	if len(discRB.SuppressedRecommendations) != 0 || len(discRB.Opportunities) == 0 || !discRB.Opportunities[0].ReconsiderationJustified {
+		t.Fatalf("expected rollback to reopen recommendation with ReconsiderationJustified=true, opps=%+v sup=%+v", discRB.Opportunities, discRB.SuppressedRecommendations)
+	}
+	impRB, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionImprove,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("improve after rollback: %v", err)
+	}
+	if len(impRB.SuppressedRecommendations) != 0 {
+		t.Fatalf("expected improve not to suppress rolled-back recommendation, got %+v", impRB.SuppressedRecommendations)
+	}
+
+	// 5. Chronologically LATER task for the SAME solKey reaches TaskVerified -> suppression RESTORED!
+	t2 := time.Now().UTC()
+	if _, err := svc.decide.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		st.Tasks = append(st.Tasks, types.ImprovementTask{
+			ID:                   "tsk_recovery_verified_2",
+			AuditID:              auditID,
+			Revision:             2,
+			Title:                "Verified follow-up task for same solution key",
+			DecisionID:           decSingle.Decision.ID,
+			AffectedFiles:        []string{"orders/handler.go"},
+			AcceptedSolutionKeys: []string{solKey},
+			VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+			Status:               types.TaskVerified,
+			History: []types.TaskTransition{
+				{
+					FromStatus:   types.TaskReReviewPending,
+					ToStatus:     types.TaskVerified,
+					TaskRevision: 2,
+					Actor:        "server",
+					Reason:       "server verified recovery task",
+					RecordedAt:   t2,
+				},
+			},
+			CreatedAt: t2.Add(-30 * time.Second),
+			UpdatedAt: t2,
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("seed later verified task: %v", err)
+	}
+
+	discRestored, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after later verified task: %v", err)
+	}
+	if len(discRestored.SuppressedRecommendations) == 0 || discRestored.SuppressedRecommendations[0].SuppressedByDecisionID != decSingle.Decision.ID {
+		t.Fatalf("expected later VERIFIED task for same solKey to restore suppression, opps=%+v sup=%+v", discRestored.Opportunities, discRestored.SuppressedRecommendations)
+	}
+	impRestored, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionImprove,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("improve after later verified task: %v", err)
+	}
+	if len(impRestored.SuppressedRecommendations) == 0 {
+		t.Fatalf("expected improve to restore suppression after later VERIFIED task, got %+v", impRestored.SuppressedRecommendations)
+	}
+
+	// 6. Subsequent regression on the later verified task -> ReconsiderationJustified=true again!
+	t3 := time.Now().UTC().Add(time.Minute)
+	if _, err := svc.decide.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		idx := findTaskIdxByID(st.Tasks, "tsk_recovery_verified_2")
+		st.Tasks[idx].Status = types.TaskRegressed
+		st.Tasks[idx].DriftDetected = true
+		st.Tasks[idx].DriftReason = "post-verification regression detected"
+		st.Tasks[idx].UpdatedAt = t3
+		st.Tasks[idx].History = append(st.Tasks[idx].History, types.TaskTransition{
+			FromStatus:   types.TaskVerified,
+			ToStatus:     types.TaskRegressed,
+			TaskRevision: 3,
+			Actor:        "server",
+			Reason:       "post-verification regression detected",
+			RecordedAt:   t3,
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("seed regression on tsk_recovery_verified_2: %v", err)
+	}
+	discRegressed, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after regression: %v", err)
+	}
+	if len(discRegressed.SuppressedRecommendations) != 0 || len(discRegressed.Opportunities) == 0 || !discRegressed.Opportunities[0].ReconsiderationJustified {
+		t.Fatalf("expected regression after verification to reopen recommendation, opps=%+v sup=%+v", discRegressed.Opportunities, discRegressed.SuppressedRecommendations)
+	}
+
+	// 7. Single-task retry recovery: same task has earlier TaskExecRolledBack attempt in ExecutionHistory
+	// and a chronologically later TaskVerified transition -> suppression RESTORED!
+	t4 := time.Now().UTC().Add(2 * time.Minute)
+	if _, err := svc.decide.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		st.Tasks = []types.ImprovementTask{
+			{
+				ID:                   "tsk_single_retry_1",
+				AuditID:              auditID,
+				Revision:             3,
+				Title:                "Single task retry after rollback",
+				DecisionID:           decSingle.Decision.ID,
+				AffectedFiles:        []string{"orders/handler.go"},
+				AcceptedSolutionKeys: []string{solKey},
+				VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+				Status:               types.TaskVerified,
+				ExecutionHistory: []types.TaskExecutionAttempt{
+					{
+						AttemptID:    "exec_single_rb",
+						TaskID:       "tsk_single_retry_1",
+						TaskRevision: 1,
+						AutonomyMode: "collaborative",
+						Status:       types.TaskExecRolledBack,
+						StartedAt:    t4.Add(-2 * time.Minute),
+						UpdatedAt:    t4.Add(-time.Minute),
+					},
+				},
+				ActiveExecution: &types.TaskExecutionAttempt{
+					AttemptID:    "exec_single_ok",
+					TaskID:       "tsk_single_retry_1",
+					TaskRevision: 2,
+					AutonomyMode: "collaborative",
+					Status:       types.TaskExecPromoted,
+					StartedAt:    t4.Add(-30 * time.Second),
+					UpdatedAt:    t4.Add(-10 * time.Second),
+				},
+				History: []types.TaskTransition{
+					{
+						FromStatus:   types.TaskReReviewPending,
+						ToStatus:     types.TaskVerified,
+						TaskRevision: 3,
+						Actor:        "server",
+						Reason:       "verified after second attempt",
+						RecordedAt:   t4,
+					},
+				},
+				CreatedAt: t4.Add(-3 * time.Minute),
+				UpdatedAt: t4,
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed single-task retry recovery: %v", err)
+	}
+	discSingleRetry, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after single-task retry verification: %v", err)
+	}
+	if len(discSingleRetry.SuppressedRecommendations) == 0 || discSingleRetry.SuppressedRecommendations[0].SuppressedByDecisionID != decSingle.Decision.ID {
+		t.Fatalf("expected single-task retry reaching VERIFIED to restore suppression, opps=%+v sup=%+v", discSingleRetry.Opportunities, discSingleRetry.SuppressedRecommendations)
 	}
 }

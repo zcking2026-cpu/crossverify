@@ -951,9 +951,9 @@ func (ic *intelCoordinator) projectDiscover(
 		return nil, err
 	}
 
-	crossRefs, rejMemory, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionIntelligenceArtifactFree(sb, pol.CanonicalWorkspace)
-	warnings = appendUniqueWarnings(warnings, refWarns...)
-	suppressInvalidAuthoritativeDecisionNodes(graph, crossRefs, authDecNodeIDs, authAuditIDs)
+	csi := ic.loadCrossSessionIntelligenceArtifactFree(sb, pol.CanonicalWorkspace)
+	warnings = appendUniqueWarnings(warnings, csi.warnings...)
+	suppressInvalidAuthoritativeDecisionNodes(graph, csi.refs, csi.authoritativeDecisionNodeIDs, csi.authoritativeAuditIDs)
 
 	persps := make([]types.DiscoveryPerspective, 0, len(req.Perspectives))
 	for _, p := range req.Perspectives {
@@ -966,7 +966,8 @@ func (ic *intelCoordinator) projectDiscover(
 		IncludeEvolutionRisks: includeEvo,
 		MaxOpportunities:      req.MaxOpportunities,
 		MaxFiles:              req.MaxFiles,
-		RejectionMemory:       rejMemory,
+		RejectionMemory:       csi.rejectionMemory,
+		AcceptedMemory:        csi.acceptedMemory,
 	}
 
 	dRes, err := intel.RunDiscovery(sb, graph, dOpts)
@@ -977,7 +978,7 @@ func (ic *intelCoordinator) projectDiscover(
 	warnings = appendUniqueWarnings(warnings, dRes.Warnings...)
 
 	summary := intel.SummarizeGraph(graph)
-	kq := intel.ComputeKnowledgeQualityReport(sb, graph, crossRefs)
+	kq := intel.ComputeKnowledgeQualityReport(sb, graph, csi.refs)
 	resp := &transport.ProjectResponse{
 		Action:                    req.Action,
 		WorkspaceHash:             pol.WorkspaceHash,
@@ -1127,16 +1128,18 @@ func (ic *intelCoordinator) projectImprove(
 	if err != nil {
 		return nil, err
 	}
-	crossRefs, rejMemory, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionIntelligenceArtifactFree(sb, pol.CanonicalWorkspace)
-	warnings = appendUniqueWarnings(warnings, refWarns...)
-	suppressInvalidAuthoritativeDecisionNodes(graph, crossRefs, authDecNodeIDs, authAuditIDs)
+	csi := ic.loadCrossSessionIntelligenceArtifactFree(sb, pol.CanonicalWorkspace)
+	warnings = appendUniqueWarnings(warnings, csi.warnings...)
+	suppressInvalidAuthoritativeDecisionNodes(graph, csi.refs, csi.authoritativeDecisionNodeIDs, csi.authoritativeAuditIDs)
 
 	rep, err := intel.RunImprovementScan(sb, graph, intel.ImproveOptions{
-		FocusPaths:       req.FocusPaths,
-		MaxItems:         req.MaxOpportunities,
-		MaxFiles:         req.MaxFiles,
-		CrossSessionRefs: crossRefs,
-		RejectionMemory:  rejMemory,
+		FocusPaths:          req.FocusPaths,
+		MaxItems:            req.MaxOpportunities,
+		MaxFiles:            req.MaxFiles,
+		CrossSessionRefs:    csi.refs,
+		RejectionMemory:     csi.rejectionMemory,
+		AcceptedMemory:      csi.acceptedMemory,
+		HistoricalTradeoffs: csi.historicalTradeoffs,
 	})
 	if err != nil {
 		return nil, err
@@ -1761,8 +1764,8 @@ func (ic *intelCoordinator) loadCrossSessionRefsWithAuthoritativeDecisionsArtifa
 	sb *sandbox.Sandbox,
 	canonicalWorkspace string,
 ) ([]types.CrossSessionRef, map[string]struct{}, map[string]struct{}, []string) {
-	refs, _, authDecNodeIDs, authAuditIDs, warns := ic.loadCrossSessionIntelligenceArtifactFree(sb, canonicalWorkspace)
-	return refs, authDecNodeIDs, authAuditIDs, warns
+	csi := ic.loadCrossSessionIntelligenceArtifactFree(sb, canonicalWorkspace)
+	return csi.refs, csi.authoritativeDecisionNodeIDs, csi.authoritativeAuditIDs, csi.warnings
 }
 
 func summarizeTaskExecutionOutcomes(task types.ImprovementTask) (outcome string, rollbackCount int, lastAttemptID string) {
@@ -1805,30 +1808,394 @@ type pendingCrossDecision struct {
 	paths   []string
 }
 
+type taskWithAudit struct {
+	auditID string
+	task    types.ImprovementTask
+}
+
+type crossSessionIntelligence struct {
+	refs                         []types.CrossSessionRef
+	rejectionMemory              []types.RejectionMemoryEntry
+	acceptedMemory               []types.AcceptedMemoryEntry
+	historicalTradeoffs          []types.HistoricalTradeoffSummary
+	authoritativeDecisionNodeIDs map[string]struct{}
+	authoritativeAuditIDs        map[string]struct{}
+	warnings                     []string
+}
+
+func taskMatchesDecisionSolution(ta taskWithAudit, decAuditID, decID, solKey string, acceptedCount int) bool {
+	t := ta.task
+	tDecID := strings.TrimSpace(t.DecisionID)
+	if len(t.AcceptedSolutionKeys) > 0 {
+		if tDecID != decID && !(tDecID == "" && ta.auditID == decAuditID) {
+			return false
+		}
+		for _, rawKey := range t.AcceptedSolutionKeys {
+			if strings.EqualFold(strings.TrimSpace(rawKey), solKey) {
+				return true
+			}
+		}
+		return false
+	}
+	return acceptedCount == 1 && tDecID == decID
+}
+
+func collectSafeTaskPathsForMemory(sb *sandbox.Sandbox, basePaths, affectedFiles []string) []string {
+	seen := make(map[string]struct{}, len(basePaths)+len(affectedFiles))
+	var out []string
+	addSafe := func(norm string) {
+		norm = strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(norm))), "./")
+		if norm == "" || norm == "." || (sb != nil && sb.IsSensitivePath(norm)) {
+			return
+		}
+		if _, dup := seen[norm]; dup {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	for _, p := range basePaths {
+		addSafe(p)
+	}
+	if sb != nil {
+		for _, af := range affectedFiles {
+			cand := intel.ParseCitationPath(af)
+			if cand == "" {
+				continue
+			}
+			_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+			if err != nil {
+				continue
+			}
+			addSafe(relSlash)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isLeaseQuarantinedForMemory(lease *types.WorkspaceExecutionLease) bool {
+	if lease == nil {
+		return false
+	}
+	if lease.Status == types.WorkspaceLeaseQuarantined {
+		return true
+	}
+	if lease.PromotionIntent != nil {
+		switch lease.PromotionIntent.Status {
+		case types.PromotionIntentInterrupted, types.PromotionIntentRollbackConflict, types.PromotionIntentRolledBack:
+			return true
+		}
+	}
+	return false
+}
+
+func buildAcceptedMemoryEntryForSolution(
+	sb *sandbox.Sandbox,
+	ref types.CrossSessionRef,
+	dec types.DecisionRecord,
+	fresh types.DecisionFreshnessStatus,
+	solKey string,
+	acceptedCount int,
+	allTasks []taskWithAudit,
+	activeLease *types.WorkspaceExecutionLease,
+) types.AcceptedMemoryEntry {
+	var linked []taskWithAudit
+	for _, ta := range allTasks {
+		if taskMatchesDecisionSolution(ta, ref.SourceAuditID, dec.ID, solKey, acceptedCount) {
+			linked = append(linked, ta)
+		}
+	}
+
+	sort.Slice(linked, func(i, j int) bool {
+		ti, tj := linked[i].task, linked[j].task
+		ui, uj := ti.UpdatedAt, tj.UpdatedAt
+		if ui.IsZero() {
+			ui = ti.CreatedAt
+		}
+		if uj.IsZero() {
+			uj = tj.CreatedAt
+		}
+		if !ui.Equal(uj) {
+			return ui.Before(uj)
+		}
+		if !ti.CreatedAt.Equal(tj.CreatedAt) {
+			return ti.CreatedAt.Before(tj.CreatedAt)
+		}
+		if ti.Revision != tj.Revision {
+			return ti.Revision < tj.Revision
+		}
+		if linked[i].auditID != linked[j].auditID {
+			return linked[i].auditID < linked[j].auditID
+		}
+		return ti.ID < tj.ID
+	})
+
+	type solutionOutcomeEvent struct {
+		ts       time.Time
+		taskIdx  int
+		seq      int
+		reverted bool
+		reason   string
+	}
+	var events []solutionOutcomeEvent
+	var taskIDs []string
+	seenTaskIDs := map[string]struct{}{}
+	latestTaskStatus := ""
+	safePaths := collectSafeTaskPathsForMemory(sb, ref.SafePaths, nil)
+	leaseQuarantined := isLeaseQuarantinedForMemory(activeLease)
+
+	for taskIdx, ta := range linked {
+		t := ta.task
+		if tid := strings.TrimSpace(t.ID); tid != "" {
+			if _, dup := seenTaskIDs[tid]; !dup {
+				seenTaskIDs[tid] = struct{}{}
+				taskIDs = append(taskIDs, tid)
+			}
+		}
+		latestTaskStatus = string(t.Status)
+		safePaths = collectSafeTaskPathsForMemory(sb, safePaths, t.AffectedFiles)
+
+		// Collect unique attempts in chronological execution order, preferring ActiveExecution
+		// when AttemptID appears in both ExecutionHistory and ActiveExecution.
+		var attempts []types.TaskExecutionAttempt
+		attIdxByID := map[string]int{}
+		for _, h := range t.ExecutionHistory {
+			aid := strings.TrimSpace(h.AttemptID)
+			if aid != "" {
+				if prevIdx, exists := attIdxByID[aid]; exists {
+					attempts[prevIdx] = h
+					continue
+				}
+				attIdxByID[aid] = len(attempts)
+			}
+			attempts = append(attempts, h)
+		}
+		if t.ActiveExecution != nil {
+			aid := strings.TrimSpace(t.ActiveExecution.AttemptID)
+			if aid != "" {
+				if prevIdx, exists := attIdxByID[aid]; exists {
+					attempts[prevIdx] = *t.ActiveExecution
+				} else {
+					attIdxByID[aid] = len(attempts)
+					attempts = append(attempts, *t.ActiveExecution)
+				}
+			} else {
+				attempts = append(attempts, *t.ActiveExecution)
+			}
+		}
+
+		for attIdx, att := range attempts {
+			attTS := att.UpdatedAt
+			if attTS.IsZero() && att.CompletedAt != nil {
+				attTS = *att.CompletedAt
+			}
+			if attTS.IsZero() {
+				attTS = att.StartedAt
+			}
+			if attTS.IsZero() && att.PromotionIntent != nil {
+				attTS = att.PromotionIntent.UpdatedAt
+			}
+			if attTS.IsZero() {
+				attTS = t.UpdatedAt
+			}
+			switch {
+			case att.Status == types.TaskExecRollbackConflict ||
+				(att.PromotionIntent != nil && att.PromotionIntent.Status == types.PromotionIntentRollbackConflict):
+				events = append(events, solutionOutcomeEvent{
+					ts:       attTS,
+					taskIdx:  taskIdx,
+					seq:      attIdx,
+					reverted: true,
+					reason:   fmt.Sprintf("task %s attempt %s recorded ROLLBACK_CONFLICT", t.ID, att.AttemptID),
+				})
+			case att.Status == types.TaskExecPromotionInterrupted ||
+				(att.PromotionIntent != nil && att.PromotionIntent.Status == types.PromotionIntentInterrupted):
+				events = append(events, solutionOutcomeEvent{
+					ts:       attTS,
+					taskIdx:  taskIdx,
+					seq:      attIdx,
+					reverted: true,
+					reason:   fmt.Sprintf("task %s attempt %s promotion interrupted (quarantined)", t.ID, att.AttemptID),
+				})
+			case att.Status == types.TaskExecRolledBack ||
+				(att.PromotionIntent != nil && att.PromotionIntent.Status == types.PromotionIntentRolledBack):
+				events = append(events, solutionOutcomeEvent{
+					ts:       attTS,
+					taskIdx:  taskIdx,
+					seq:      attIdx,
+					reverted: true,
+					reason:   fmt.Sprintf("task %s attempt %s rolled back", t.ID, att.AttemptID),
+				})
+			}
+		}
+
+		sawHistoryVerified := false
+		sawHistoryRegressed := false
+		for hIdx, tr := range t.History {
+			trTS := tr.RecordedAt
+			if trTS.IsZero() {
+				trTS = t.UpdatedAt
+			}
+			switch tr.ToStatus {
+			case types.TaskRegressed:
+				sawHistoryRegressed = true
+				reason := strings.TrimSpace(tr.Reason)
+				if reason == "" {
+					reason = strings.TrimSpace(t.DriftReason)
+				}
+				if reason == "" {
+					reason = fmt.Sprintf("task %s regressed after verification", t.ID)
+				}
+				events = append(events, solutionOutcomeEvent{
+					ts:       trTS,
+					taskIdx:  taskIdx,
+					seq:      len(attempts) + hIdx,
+					reverted: true,
+					reason:   reason,
+				})
+			case types.TaskVerified:
+				if t.Status == types.TaskVerified {
+					sawHistoryVerified = true
+					events = append(events, solutionOutcomeEvent{
+						ts:       trTS,
+						taskIdx:  taskIdx,
+						seq:      len(attempts) + hIdx,
+						reverted: false,
+					})
+				}
+			}
+		}
+		if t.Status == types.TaskVerified && !sawHistoryVerified {
+			events = append(events, solutionOutcomeEvent{
+				ts:       t.UpdatedAt,
+				taskIdx:  taskIdx,
+				seq:      len(attempts) + len(t.History) + 1,
+				reverted: false,
+			})
+		}
+		if t.Status == types.TaskRegressed && !sawHistoryRegressed {
+			reason := strings.TrimSpace(t.DriftReason)
+			if reason == "" {
+				reason = fmt.Sprintf("task %s regressed", t.ID)
+			}
+			events = append(events, solutionOutcomeEvent{
+				ts:       t.UpdatedAt,
+				taskIdx:  taskIdx,
+				seq:      len(attempts) + len(t.History) + 1,
+				reverted: true,
+				reason:   reason,
+			})
+		}
+
+		if leaseQuarantined && activeLease.AuditID == ta.auditID && activeLease.TaskID == t.ID {
+			var leaseTS time.Time
+			if activeLease.PromotionIntent != nil && !activeLease.PromotionIntent.UpdatedAt.IsZero() {
+				leaseTS = activeLease.PromotionIntent.UpdatedAt
+			} else if !activeLease.HeartbeatAt.IsZero() {
+				leaseTS = activeLease.HeartbeatAt
+			} else {
+				leaseTS = activeLease.AcquiredAt
+			}
+			reason := strings.TrimSpace(activeLease.QuarantinedReason)
+			if reason == "" {
+				reason = fmt.Sprintf("task %s workspace promotion quarantined", t.ID)
+			}
+			events = append(events, solutionOutcomeEvent{
+				ts:       leaseTS,
+				taskIdx:  taskIdx,
+				seq:      len(attempts) + len(t.History) + 2,
+				reverted: true,
+				reason:   reason,
+			})
+		}
+	}
+
+	sort.Strings(taskIDs)
+	sort.Slice(events, func(i, j int) bool {
+		if !events[i].ts.Equal(events[j].ts) {
+			return events[i].ts.Before(events[j].ts)
+		}
+		if events[i].taskIdx != events[j].taskIdx {
+			return events[i].taskIdx < events[j].taskIdx
+		}
+		return events[i].seq < events[j].seq
+	})
+
+	reverted := false
+	revertedReason := ""
+	if len(events) > 0 {
+		last := events[len(events)-1]
+		reverted = last.reverted
+		revertedReason = last.reason
+	}
+
+	return types.AcceptedMemoryEntry{
+		DecisionID:              dec.ID,
+		Outcome:                 string(dec.Outcome),
+		SafePaths:               safePaths,
+		AcceptedRecommendations: []string{solKey},
+		TaskIDs:                 taskIDs,
+		LatestTaskStatus:        latestTaskStatus,
+		Reverted:                reverted,
+		RevertedReason:          revertedReason,
+		Stale:                   fresh.Stale,
+		StaleReason:             fresh.StaleReason,
+		ContractChanged:         fresh.ContractChanged,
+		RequirementsChanged:     fresh.RequirementsChanged,
+		SupersededBy:            fresh.SupersededBy,
+		FreshnessVerified:       fresh.FreshnessVerified,
+	}
+}
+
 func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 	sb *sandbox.Sandbox,
 	canonicalWorkspace string,
-) ([]types.CrossSessionRef, []types.RejectionMemoryEntry, map[string]struct{}, map[string]struct{}, []string) {
+) crossSessionIntelligence {
 	if ic == nil || ic.store == nil || ic.collab == nil || sb == nil {
-		return nil, nil, nil, nil, nil
+		return crossSessionIntelligence{}
 	}
 
 	auditIDs, err := ic.store.ListAuditIDsArtifactFree()
 	if err != nil {
-		return nil, nil, nil, nil, []string{fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err)}
+		return crossSessionIntelligence{
+			warnings: []string{fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err)},
+		}
 	}
 	if len(auditIDs) == 0 {
-		return nil, nil, nil, nil, nil
+		return crossSessionIntelligence{}
 	}
 
 	liveFPv2 := ""
 	if fp, herr := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true}); herr == nil {
 		liveFPv2 = strings.TrimSpace(fp)
 	}
+	var liveReqBaseline []types.DecisionContractSignature
+	var liveReqCaptured bool
+	if rb, rerr := intel.CollectRequirementBaseline(sb, transport.DefaultProjectMaxFiles); rerr == nil {
+		liveReqBaseline = rb
+		liveReqCaptured = true
+	}
+	liveCodeInvSHA := ""
+	if sha, complete, cerr := intel.ComputeCodeInventorySHA256(sb, transport.DefaultProjectMaxFiles); cerr == nil && complete {
+		liveCodeInvSHA = strings.TrimSpace(sha)
+	}
+
+	var activeLease *types.WorkspaceExecutionLease
+	if _, wsHash, werr := config.WorkspaceIdentity(canonicalWorkspace); werr == nil && wsHash != "" {
+		leaseStore := session.NewExecutionLeaseStore(ic.effectiveSessionsDir())
+		if lease, lerr := leaseStore.LoadLeaseArtifactFree(wsHash); lerr == nil && lease != nil {
+			activeLease = lease
+		}
+	}
 
 	var rawRecords []intel.RawCrossSessionRecord
 	var pendingDecisions []pendingCrossDecision
 	var allVerifiedDecisions []types.DecisionRecord
+	var allTasks []taskWithAudit
 	authoritativeDecisionNodeIDs := map[string]struct{}{}
 	authoritativeAuditIDs := map[string]struct{}{}
 	for _, aid := range auditIDs {
@@ -1930,6 +2297,10 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 			if tid == "" || task.Revision < 1 {
 				continue
 			}
+			allTasks = append(allTasks, taskWithAudit{
+				auditID: aid,
+				task:    types.CloneImprovementTask(task),
+			})
 			var taskPaths []string
 			taskPaths = append(taskPaths, task.AffectedFiles...)
 			if len(task.FindingIDs) > 0 {
@@ -1963,7 +2334,15 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 	freshByKey := make(map[string]types.DecisionFreshnessStatus, len(pendingDecisions))
 	decByKey := make(map[string]types.DecisionRecord, len(pendingDecisions))
 	for _, pd := range pendingDecisions {
-		fresh := intel.EvaluateDecisionFreshnessAgainstSandbox(sb, pd.dec, allVerifiedDecisions, liveFPv2)
+		fresh := intel.EvaluateDecisionFreshnessWithOptions(
+			sb,
+			pd.dec,
+			allVerifiedDecisions,
+			liveFPv2,
+			liveReqBaseline,
+			liveReqCaptured,
+			liveCodeInvSHA,
+		)
 		key := pd.auditID + "|" + pd.dec.ID
 		freshByKey[key] = fresh
 		decByKey[key] = pd.dec
@@ -1989,8 +2368,13 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 
 	refs := intel.BuildCrossSessionRefs(sb, rawRecords)
 
-	// Project safe, deny-filtered RejectionMemoryEntries strictly from verified CrossSessionRefs.
-	var rejMemory []types.RejectionMemoryEntry
+	// Project transient, deny-filtered RejectionMemoryEntry, AcceptedMemoryEntry, and HistoricalTradeoffSummary
+	// strictly from digest-verified DecisionRecords and CrossSessionRefs (INV-10: never persisted in KG).
+	var (
+		rejMemory           []types.RejectionMemoryEntry
+		accMemory           []types.AcceptedMemoryEntry
+		historicalTradeoffs []types.HistoricalTradeoffSummary
+	)
 	for _, ref := range refs {
 		if ref.Kind != "decision" {
 			continue
@@ -2000,24 +2384,63 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 		if !ok {
 			continue
 		}
-		if dec.Outcome != types.DecisionReject && len(dec.RejectedAlternatives) == 0 {
-			continue
-		}
 		fresh := freshByKey[key]
-		rejMemory = append(rejMemory, types.RejectionMemoryEntry{
-			DecisionID:           dec.ID,
-			SourceAuditID:        ref.SourceAuditID,
-			Outcome:              string(dec.Outcome),
-			SafePaths:            types.CloneStringSlice(ref.SafePaths),
-			RejectedAlternatives: types.CloneStringSlice(dec.RejectedAlternatives),
-			Stale:                fresh.Stale,
-			StaleReason:          fresh.StaleReason,
-			SupersededBy:         fresh.SupersededBy,
-			ContractChanged:      fresh.ContractChanged,
-			FreshnessVerified:    fresh.FreshnessVerified,
+		acceptedRecs := types.NormalizeStringSliceTrimmedUnique(dec.AcceptedRecommendations)
+
+		historicalTradeoffs = append(historicalTradeoffs, types.HistoricalTradeoffSummary{
+			DecisionID:              dec.ID,
+			Outcome:                 string(dec.Outcome),
+			SafePaths:               types.CloneStringSlice(ref.SafePaths),
+			AcceptedRecommendations: types.CloneStringSlice(acceptedRecs),
+			RejectedAlternatives:    types.CloneStringSlice(dec.RejectedAlternatives),
+			Stale:                   fresh.Stale,
+			StaleReason:             fresh.StaleReason,
+			ContractChanged:         fresh.ContractChanged,
+			RequirementsChanged:     fresh.RequirementsChanged,
 		})
+
+		if dec.Outcome == types.DecisionReject || len(dec.RejectedAlternatives) > 0 || len(dec.RejectedAlternativeReasons) > 0 {
+			rejMemory = append(rejMemory, types.RejectionMemoryEntry{
+				DecisionID:                 dec.ID,
+				SourceAuditID:              ref.SourceAuditID,
+				Outcome:                    string(dec.Outcome),
+				SafePaths:                  types.CloneStringSlice(ref.SafePaths),
+				RejectedAlternatives:       types.CloneStringSlice(dec.RejectedAlternatives),
+				RejectedAlternativeReasons: types.CloneStringMap(dec.RejectedAlternativeReasons),
+				Stale:                      fresh.Stale,
+				StaleReason:                fresh.StaleReason,
+				SupersededBy:               fresh.SupersededBy,
+				ContractChanged:            fresh.ContractChanged,
+				RequirementsChanged:        fresh.RequirementsChanged,
+				FreshnessVerified:          fresh.FreshnessVerified,
+			})
+		}
+
+		if fresh.SupersededBy == "" &&
+			(dec.Outcome == types.DecisionAccept || dec.Outcome == types.DecisionPartialAccept) &&
+			len(acceptedRecs) > 0 {
+			for _, solKey := range acceptedRecs {
+				accMemory = append(accMemory, buildAcceptedMemoryEntryForSolution(
+					sb,
+					ref,
+					dec,
+					fresh,
+					solKey,
+					len(acceptedRecs),
+					allTasks,
+					activeLease,
+				))
+			}
+		}
 	}
-	return refs, rejMemory, authoritativeDecisionNodeIDs, authoritativeAuditIDs, nil
+	return crossSessionIntelligence{
+		refs:                         refs,
+		rejectionMemory:              rejMemory,
+		acceptedMemory:               accMemory,
+		historicalTradeoffs:          historicalTradeoffs,
+		authoritativeDecisionNodeIDs: authoritativeDecisionNodeIDs,
+		authoritativeAuditIDs:        authoritativeAuditIDs,
+	}
 }
 
 func collectSessionFindingLocations(sess *persistence.Session) map[string]string {

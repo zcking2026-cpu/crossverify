@@ -892,6 +892,41 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	if affItems, _ := affProp["items"].(map[string]any); affItems == nil || affItems["type"] != "string" {
 		t.Fatalf("verify_discuss.proposal.properties.affected_files.items = %+v, want {type: string}", affProp["items"])
 	}
+	assertAlternativeEvalSchema := func(evalSchema map[string]any, prefix string) {
+		t.Helper()
+		evalFields, _ := evalSchema["properties"].(map[string]any)
+		wantEvalKeys := structJSONFields(reflect.TypeOf(types.AlternativeEvaluation{}))
+		if gotEvalKeys := mapKeysSorted(evalFields); !reflect.DeepEqual(gotEvalKeys, wantEvalKeys) {
+			t.Fatalf("%s.properties = %v, want %v", prefix, gotEvalKeys, wantEvalKeys)
+		}
+		dimSchema := assertPropType(t, evalFields, "dimensions", "object", prefix+".properties")
+		dimFields, _ := dimSchema["properties"].(map[string]any)
+		wantDimKeys := structJSONFields(reflect.TypeOf(types.AlternativeDimensionScores{}))
+		if gotDimKeys := mapKeysSorted(dimFields); !reflect.DeepEqual(gotDimKeys, wantDimKeys) {
+			t.Fatalf("%s.dimensions.properties = %v, want %v", prefix, gotDimKeys, wantDimKeys)
+		}
+		for _, dimName := range []string{
+			"functional_completeness", "user_experience", "complexity", "maintainability",
+			"performance", "reliability", "compatibility", "extensibility",
+			"implementation_cost", "long_term_operational_cost",
+			"correctness", "simplicity", "operational_cost", "implementation_effort",
+		} {
+			dimProp := assertPropType(t, dimFields, dimName, "integer", prefix+".dimensions.properties")
+			assertIntBounds(t, dimProp, 0, 5, prefix+".dimensions."+dimName)
+		}
+		for _, arrField := range []string{
+			"supporting_evidence", "advantages", "disadvantages",
+			"hidden_dependencies", "long_term_consequences", "unresolved_uncertainties",
+		} {
+			arrProp := assertPropType(t, evalFields, arrField, "array", prefix+".properties")
+			if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
+				t.Fatalf("%s.%s.items = %+v, want {type: string}", prefix, arrField, arrProp["items"])
+			}
+		}
+		assertPropType(t, evalFields, "confidence", "number", prefix+".properties")
+	}
+	discussEvalProp := assertPropType(t, propFields, "evaluation", "object", "verify_discuss.proposal.properties")
+	assertAlternativeEvalSchema(discussEvalProp, "verify_discuss.proposal.evaluation")
 
 	// Phase 4 additive verify_baseline enums, types, and bounds parity.
 	baselineProps := propsByTool["verify_baseline"]
@@ -951,12 +986,18 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	for _, field := range []string{"action", "audit_id", "decision_id", "thread_id", "outcome", "rationale", "supersedes_decision_id", "author", "detail", "idempotency_key"} {
 		assertPropType(t, decideProps, field, "string", "verify_decide.properties")
 	}
-	for _, field := range []string{"finding_ids", "proposal_ids", "accepted_risks", "rejected_alternatives"} {
+	for _, field := range []string{"finding_ids", "proposal_ids", "accepted_risks", "accepted_recommendations", "rejected_alternatives"} {
 		arrProp := assertPropType(t, decideProps, field, "array", "verify_decide.properties")
 		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
 			t.Fatalf("verify_decide.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
 		}
 	}
+	rejReasonsProp := assertPropType(t, decideProps, "rejected_alternative_reasons", "object", "verify_decide.properties")
+	if rejAddl, _ := rejReasonsProp["additionalProperties"].(map[string]any); rejAddl == nil || rejAddl["type"] != "string" {
+		t.Fatalf("verify_decide.properties.rejected_alternative_reasons.additionalProperties = %+v, want {type: string}", rejReasonsProp["additionalProperties"])
+	}
+	decideEvalProp := assertPropType(t, decideProps, "evaluation", "object", "verify_decide.properties")
+	assertAlternativeEvalSchema(decideEvalProp, "verify_decide.evaluation")
 
 	// Phase 6 + Phase 4 task execution additive verify_tasks enums, types, and bounds parity.
 	tasksProps := propsByTool["verify_tasks"]
@@ -979,7 +1020,7 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 			t.Fatalf("verify_tasks.%s.minimum = %v, want 0", field, intProp["minimum"])
 		}
 	}
-	for _, field := range []string{"finding_ids", "depends_on_task_ids", "affected_files", "verify_command_ids"} {
+	for _, field := range []string{"finding_ids", "depends_on_task_ids", "affected_files", "accepted_solution_keys", "verify_command_ids"} {
 		arrProp := assertPropType(t, tasksProps, field, "array", "verify_tasks.properties")
 		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
 			t.Fatalf("verify_tasks.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])

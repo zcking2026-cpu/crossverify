@@ -578,11 +578,64 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 			return
 		}
 		resp, err := s.svc.ProjectWithHost(ctx, arg, s.getClientName(), onProgress)
+		if err == nil && strings.EqualFold(strings.TrimSpace(arg.Detail), "compact") {
+			resp = compactProjectResponse(resp)
+		}
 		replyTool(resp, err)
 
 	default:
 		replyTool(nil, fmt.Errorf("unknown tool %q", params.Name))
 	}
+}
+
+const (
+	mcpCompactMaxWorkflowEntities         = 10
+	mcpCompactMaxWorkflowTransitions      = 15
+	mcpCompactMaxWorkflows                = 8
+	mcpCompactMaxWorkflowSteps            = 6
+	mcpCompactMaxWorkflowLocalTransitions = 6
+	mcpCompactMaxWorkflowGaps             = 10
+)
+
+func compactBusinessWorkflowMap(src *types.BusinessWorkflowMap) *types.BusinessWorkflowMap {
+	if src == nil {
+		return nil
+	}
+	bw := types.CloneBusinessWorkflowMap(src)
+	if len(bw.Entities) > mcpCompactMaxWorkflowEntities {
+		bw.Entities = bw.Entities[:mcpCompactMaxWorkflowEntities:mcpCompactMaxWorkflowEntities]
+	}
+	if len(bw.StateTransitions) > mcpCompactMaxWorkflowTransitions {
+		bw.StateTransitions = bw.StateTransitions[:mcpCompactMaxWorkflowTransitions:mcpCompactMaxWorkflowTransitions]
+	}
+	if len(bw.Workflows) > mcpCompactMaxWorkflows {
+		bw.Workflows = bw.Workflows[:mcpCompactMaxWorkflows:mcpCompactMaxWorkflows]
+	}
+	for i := range bw.Workflows {
+		if len(bw.Workflows[i].Steps) > mcpCompactMaxWorkflowSteps {
+			bw.Workflows[i].Steps = bw.Workflows[i].Steps[:mcpCompactMaxWorkflowSteps:mcpCompactMaxWorkflowSteps]
+		}
+		if len(bw.Workflows[i].StateTransitions) > mcpCompactMaxWorkflowLocalTransitions {
+			bw.Workflows[i].StateTransitions = bw.Workflows[i].StateTransitions[:mcpCompactMaxWorkflowLocalTransitions:mcpCompactMaxWorkflowLocalTransitions]
+		}
+	}
+	if len(bw.Gaps) > mcpCompactMaxWorkflowGaps {
+		bw.Gaps = bw.Gaps[:mcpCompactMaxWorkflowGaps:mcpCompactMaxWorkflowGaps]
+	}
+	return bw
+}
+
+func compactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectResponse {
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	if resp.Understanding != nil {
+		u := types.CloneProjectUnderstanding(*resp.Understanding)
+		u.BusinessWorkflows = compactBusinessWorkflowMap(u.BusinessWorkflows)
+		cp.Understanding = &u
+	}
+	return &cp
 }
 
 func toolDefinitions() []map[string]any {
@@ -617,7 +670,7 @@ func toolDefinitions() []map[string]any {
 
 	alternativeEvalSchema := map[string]any{
 		"type":        "object",
-		"description": "Optional structured 10-dimension engineering trade-off evaluation for an alternative or decision.",
+		"description": "Optional structured engineering trade-off evaluation for an alternative or decision (1..5 scale per dimension; 0=unset).",
 		"properties": map[string]any{
 			"dimensions": map[string]any{
 				"type": "object",
@@ -632,6 +685,10 @@ func toolDefinitions() []map[string]any {
 					"extensibility":              map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
 					"implementation_cost":        map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
 					"long_term_operational_cost": map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"correctness":                map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"simplicity":                 map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"operational_cost":           map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+					"implementation_effort":      map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
 				},
 			},
 			"supporting_evidence":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -862,8 +919,10 @@ func toolDefinitions() []map[string]any {
 					"proposal_dispositions":  map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string", "enum": []string{"ACCEPTED", "REJECTED", "SUPERSEDED", "PROPOSED", "COUNTERED"}}, "description": "Explicit per-proposal status map (required to synchronize individual proposal statuses on PARTIAL_ACCEPT)."},
 					"outcome":                map[string]any{"type": "string", "enum": []string{"ACCEPT", "PARTIAL_ACCEPT", "REJECT", "DEFER", "NEEDS_MORE_EVIDENCE"}, "description": "Structured engineering decision outcome (required for action='record')."},
 					"rationale":              map[string]any{"type": "string", "description": "Explicit technical rationale justifying the decision outcome."},
-					"accepted_risks":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Known residual risks explicitly accepted by this decision."},
-					"rejected_alternatives":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Alternative designs or fixes considered and rejected."},
+					"accepted_risks":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Known residual risks explicitly accepted by this decision."},
+					"accepted_recommendations":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional accepted recommendations recorded by this decision for downstream memory and task tracking."},
+					"rejected_alternatives":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Alternative designs or fixes considered and rejected."},
+					"rejected_alternative_reasons": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional map from rejected alternative label to concise rejection reason."},
 					"evaluation":             alternativeEvalSchema,
 					"supersedes_decision_id": map[string]any{"type": "string", "description": "Optional prior decision_id superseded by this append-only decision record."},
 					"author":                 map[string]any{"type": "string", "description": "Optional decision author label (defaults to primary)."},
@@ -889,6 +948,7 @@ func toolDefinitions() []map[string]any {
 					"finding_ids":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Canonical or unambiguous finding IDs addressed by this task."},
 					"depends_on_task_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional upstream task_ids that must be satisfied before this task (acyclic DAG)."},
 					"affected_files":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative file paths expected to be modified and monitored for drift."},
+					"accepted_solution_keys":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional accepted solution or recommendation keys tracked by this improvement task."},
 					"verification_mode":        map[string]any{"type": "string", "enum": []string{"server_command_and_review", "independent_review_only"}, "description": "Server-verification mode governing whether trusted commands are executed alongside independent re-review."},
 					"verify_command_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Trusted project verify_command IDs executed in isolated materialized workspace during action='verify' or task execution."},
 					"status":                   map[string]any{"type": "string", "enum": []string{"OPEN", "IN_PROGRESS", "IMPLEMENTED", "RE_REVIEW_PENDING", "VERIFIED", "REGRESSED", "DEFERRED"}, "description": "Target improvement task status for action='update' (VERIFIED and REGRESSED are server-owned via action='verify')."},

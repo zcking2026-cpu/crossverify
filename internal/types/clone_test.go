@@ -1935,3 +1935,399 @@ func TestPhase4AdditiveJSONOmitEmptyAndRoundTrip(t *testing.T) {
 	var taskDec ImprovementTask
 	assertRoundTrip(t, "ImprovementTask(with execution)", taskWithExec, &taskDec)
 }
+
+func TestCloneWave2ACollabAndIntelTypes(t *testing.T) {
+	now := time.Unix(1700004000, 0).UTC()
+
+	// 1. BusinessWorkflowGapKind enum coverage.
+	gapKinds := AllBusinessWorkflowGapKinds()
+	if len(gapKinds) != 7 {
+		t.Fatalf("AllBusinessWorkflowGapKinds() len = %d, want 7", len(gapKinds))
+	}
+	for _, k := range gapKinds {
+		if !k.IsValid() {
+			t.Fatalf("BusinessWorkflowGapKind %q expected valid", k)
+		}
+	}
+	if BusinessWorkflowGapKind("bogus").IsValid() {
+		t.Fatalf("invalid BusinessWorkflowGapKind unexpectedly valid")
+	}
+
+	// 2. CloneBusinessWorkflowMap & CloneProjectUnderstanding (with ModuleSummary.Owners & BusinessWorkflows).
+	if got := CloneBusinessWorkflowMap(nil); got != nil {
+		t.Fatalf("CloneBusinessWorkflowMap(nil) = %#v, want nil", got)
+	}
+	emptyBW := CloneBusinessWorkflowMap(&BusinessWorkflowMap{
+		Entities:           []BusinessEntitySummary{},
+		StateTransitions:   []BusinessStateTransition{},
+		Workflows:          []BusinessWorkflow{},
+		Gaps:               []BusinessWorkflowGap{},
+		AbstainedDetectors: []string{},
+		Warnings:           []string{},
+	})
+	if emptyBW.Entities == nil || emptyBW.StateTransitions == nil || emptyBW.Workflows == nil ||
+		emptyBW.Gaps == nil || emptyBW.AbstainedDetectors == nil || emptyBW.Warnings == nil {
+		t.Fatalf("expected empty BusinessWorkflowMap slices to remain non-nil empty, got %#v", emptyBW)
+	}
+
+	origPU := ProjectUnderstanding{
+		WorkspaceHash: "ws-w2a",
+		Modules: []ModuleSummary{
+			{
+				Module:         "internal/orders",
+				Imports:        []string{"internal/db"},
+				SourcePaths:    []string{"internal/orders/service.go"},
+				Owners:         []string{"team-checkout"},
+				Responsibility: "order lifecycle orchestration",
+			},
+		},
+		BusinessWorkflows: &BusinessWorkflowMap{
+			Entities: []BusinessEntitySummary{
+				{
+					ID:            "ent-order",
+					Name:          "Order",
+					Module:        "internal/orders",
+					Path:          "internal/orders/model.go",
+					Fields:        []string{"ID", "Total"},
+					StatusFields:  []string{"Status"},
+					States:        []string{"PENDING", "PAID"},
+					LifecycleOps:  []string{"PayOrder"},
+					EvidenceRefs:  []string{"internal/orders/model.go:10"},
+					EpistemicTier: EpistemicConfirmed,
+				},
+			},
+			StateTransitions: []BusinessStateTransition{
+				{
+					Entity:        "Order",
+					FromState:     "PENDING",
+					ToState:       "PAID",
+					TriggerSymbol: "PayOrder",
+					GuardSummary:  "status == PENDING",
+					EvidenceRef:   "internal/orders/service.go:25",
+					EpistemicTier: EpistemicConfirmed,
+				},
+			},
+			Workflows: []BusinessWorkflow{
+				{
+					ID:                        "wf-checkout",
+					Name:                      "Checkout",
+					Entrypoint:                "HandleCheckout",
+					Entities:                  []string{"Order"},
+					Steps:                     []BusinessWorkflowStep{{Symbol: "PayOrder", Module: "internal/orders", Kind: "state_write", EvidenceRef: "service.go:20"}},
+					CrossModulePath:           []string{"internal/api", "internal/orders"},
+					StateTransitions:          []BusinessStateTransition{{Entity: "Order", FromState: "PENDING", ToState: "PAID", EpistemicTier: EpistemicConfirmed}},
+					ErrorAndCompensationPaths: []string{"RefundPayment"},
+					RelevantTests:             []string{"internal/orders/service_test.go"},
+					EpistemicTier:             EpistemicStronglySupported,
+				},
+			},
+			Gaps: []BusinessWorkflowGap{
+				{
+					ID:             "gap-1",
+					Kind:           WorkflowGapMissingIdempotency,
+					WorkflowID:     "wf-checkout",
+					Entity:         "Order",
+					Title:          "Missing idempotency key on payment retry",
+					Severity:       "high",
+					EpistemicTier:  EpistemicInferred,
+					EvidenceRefs:   []string{"internal/orders/service.go:40"},
+					RecommendedFix: "persist idempotency key",
+				},
+			},
+			CoverageIncomplete: true,
+			ScannedFileCount:   12,
+			AbstainedDetectors: []string{"distributed_tx"},
+			Warnings:           []string{"partial graph"},
+		},
+		GeneratedAt: now,
+	}
+	clonedPU := CloneProjectUnderstanding(origPU)
+	if !reflect.DeepEqual(origPU, clonedPU) {
+		t.Fatalf("CloneProjectUnderstanding Wave 2A mismatch: got %#v, want %#v", clonedPU, origPU)
+	}
+	if clonedPU.BusinessWorkflows == origPU.BusinessWorkflows {
+		t.Fatalf("expected distinct BusinessWorkflows pointer")
+	}
+	clonedPU.Modules[0].Owners[0] = "mut-owner"
+	clonedPU.BusinessWorkflows.Entities[0].Fields[0] = "MutField"
+	clonedPU.BusinessWorkflows.Entities[0].StatusFields[0] = "MutStatus"
+	clonedPU.BusinessWorkflows.Entities[0].States[0] = "MUT_STATE"
+	clonedPU.BusinessWorkflows.Entities[0].LifecycleOps[0] = "MutOp"
+	clonedPU.BusinessWorkflows.Entities[0].EvidenceRefs[0] = "mut-ev"
+	clonedPU.BusinessWorkflows.StateTransitions[0].ToState = "CANCELLED"
+	clonedPU.BusinessWorkflows.Workflows[0].Entities[0] = "MutEnt"
+	clonedPU.BusinessWorkflows.Workflows[0].Steps[0].Symbol = "MutStep"
+	clonedPU.BusinessWorkflows.Workflows[0].CrossModulePath[0] = "mut/mod"
+	clonedPU.BusinessWorkflows.Workflows[0].StateTransitions[0].ToState = "FAILED"
+	clonedPU.BusinessWorkflows.Workflows[0].ErrorAndCompensationPaths[0] = "MutComp"
+	clonedPU.BusinessWorkflows.Workflows[0].RelevantTests[0] = "mut_test.go"
+	clonedPU.BusinessWorkflows.Gaps[0].EvidenceRefs[0] = "mut-gap-ev"
+	clonedPU.BusinessWorkflows.AbstainedDetectors[0] = "mut-det"
+	clonedPU.BusinessWorkflows.Warnings[0] = "mut-warn"
+
+	if origPU.Modules[0].Owners[0] != "team-checkout" ||
+		origPU.BusinessWorkflows.Entities[0].Fields[0] != "ID" ||
+		origPU.BusinessWorkflows.Entities[0].StatusFields[0] != "Status" ||
+		origPU.BusinessWorkflows.Entities[0].States[0] != "PENDING" ||
+		origPU.BusinessWorkflows.Entities[0].LifecycleOps[0] != "PayOrder" ||
+		origPU.BusinessWorkflows.Entities[0].EvidenceRefs[0] != "internal/orders/model.go:10" ||
+		origPU.BusinessWorkflows.StateTransitions[0].ToState != "PAID" ||
+		origPU.BusinessWorkflows.Workflows[0].Entities[0] != "Order" ||
+		origPU.BusinessWorkflows.Workflows[0].Steps[0].Symbol != "PayOrder" ||
+		origPU.BusinessWorkflows.Workflows[0].CrossModulePath[0] != "internal/api" ||
+		origPU.BusinessWorkflows.Workflows[0].StateTransitions[0].ToState != "PAID" ||
+		origPU.BusinessWorkflows.Workflows[0].ErrorAndCompensationPaths[0] != "RefundPayment" ||
+		origPU.BusinessWorkflows.Workflows[0].RelevantTests[0] != "internal/orders/service_test.go" ||
+		origPU.BusinessWorkflows.Gaps[0].EvidenceRefs[0] != "internal/orders/service.go:40" ||
+		origPU.BusinessWorkflows.AbstainedDetectors[0] != "distributed_tx" ||
+		origPU.BusinessWorkflows.Warnings[0] != "partial graph" {
+		t.Fatalf("mutating cloned ProjectUnderstanding mutated original: %#v", origPU)
+	}
+
+	// 3. CloneKnowledgeQualityReport & CloneImprovementReport.
+	origKQ := KnowledgeQualityReport{
+		ExtractorDistribution:            map[string]int{"go_ast": 10},
+		RegressedTaskCount:               2,
+		RequirementsDriftedDecisionCount: 1,
+		ContractDriftWarnings:            []string{"cd-1"},
+		RequirementDriftWarnings:         []string{"rd-1"},
+		DefectHotspotModules:             []string{"internal/orders"},
+		HistoricalTradeoffs: []HistoricalTradeoffSummary{
+			{
+				DecisionID:              "dec-1",
+				Outcome:                 "PARTIAL_ACCEPT",
+				SafePaths:               []string{"a.go"},
+				AcceptedRecommendations: []string{"rec-1"},
+				RejectedAlternatives:    []string{"alt-1"},
+			},
+		},
+	}
+	clonedKQ := CloneKnowledgeQualityReport(origKQ)
+	if !reflect.DeepEqual(origKQ, clonedKQ) {
+		t.Fatalf("CloneKnowledgeQualityReport mismatch: got %#v, want %#v", clonedKQ, origKQ)
+	}
+	clonedKQ.ExtractorDistribution["go_ast"] = 99
+	clonedKQ.ExtractorDistribution["extra"] = 1
+	clonedKQ.ContractDriftWarnings[0] = "mut-cd"
+	clonedKQ.RequirementDriftWarnings[0] = "mut-rd"
+	clonedKQ.DefectHotspotModules[0] = "mut-mod"
+	clonedKQ.HistoricalTradeoffs[0].SafePaths[0] = "mut.go"
+	clonedKQ.HistoricalTradeoffs[0].AcceptedRecommendations[0] = "mut-rec"
+	clonedKQ.HistoricalTradeoffs[0].RejectedAlternatives[0] = "mut-alt"
+	if origKQ.ExtractorDistribution["go_ast"] != 10 || len(origKQ.ExtractorDistribution) != 1 ||
+		origKQ.ContractDriftWarnings[0] != "cd-1" || origKQ.RequirementDriftWarnings[0] != "rd-1" ||
+		origKQ.DefectHotspotModules[0] != "internal/orders" ||
+		origKQ.HistoricalTradeoffs[0].SafePaths[0] != "a.go" ||
+		origKQ.HistoricalTradeoffs[0].AcceptedRecommendations[0] != "rec-1" ||
+		origKQ.HistoricalTradeoffs[0].RejectedAlternatives[0] != "alt-1" {
+		t.Fatalf("mutating cloned KnowledgeQualityReport mutated original: %#v", origKQ)
+	}
+
+	nilKQ := CloneKnowledgeQualityReport(KnowledgeQualityReport{})
+	if nilKQ.ExtractorDistribution != nil || nilKQ.RequirementDriftWarnings != nil ||
+		nilKQ.DefectHotspotModules != nil || nilKQ.HistoricalTradeoffs != nil {
+		t.Fatalf("expected nil KnowledgeQualityReport collections to remain nil, got %#v", nilKQ)
+	}
+	emptyKQ := CloneKnowledgeQualityReport(KnowledgeQualityReport{
+		ExtractorDistribution:    map[string]int{},
+		RequirementDriftWarnings: []string{},
+		DefectHotspotModules:     []string{},
+		HistoricalTradeoffs:      []HistoricalTradeoffSummary{},
+	})
+	if emptyKQ.ExtractorDistribution == nil || emptyKQ.RequirementDriftWarnings == nil ||
+		emptyKQ.DefectHotspotModules == nil || emptyKQ.HistoricalTradeoffs == nil {
+		t.Fatalf("expected empty KnowledgeQualityReport collections to remain non-nil empty, got %#v", emptyKQ)
+	}
+
+	origIR := ImprovementReport{
+		WorkspaceHash: "ws-w2a",
+		ReadOnly:      true,
+		AdvisoryOnly:  true,
+		Items: []ImprovementItem{
+			{
+				ID:            "imp-1",
+				Category:      "repeated_defect",
+				Title:         "Fix hotspot",
+				ActionTier:    ActionTierMandatoryCorrection,
+				EpistemicTier: EpistemicConfirmed,
+				Summary:       "Repeated failures",
+				EvidenceRefs:  []string{"ev-1"},
+				RelatedIDs:    []string{"f-1"},
+			},
+		},
+		SuppressedRecommendations: []SuppressedRecommendation{
+			{
+				OpportunityID:          "opp-1",
+				Title:                  "Use global lock",
+				SuppressedByDecisionID: "dec-1",
+				Reason:                 "previously rejected",
+				RejectedAlternative:    "alt-1",
+				RejectionReason:        "contention",
+			},
+		},
+		SuggestedTasks: []SuggestedImprovementTask{
+			{
+				Title:         "Add guard",
+				Description:   "Add guard",
+				AffectedFiles: []string{"a.go"},
+				FindingIDs:    []string{"f-1"},
+				ActionTier:    ActionTierOptionalImprovement,
+			},
+		},
+		KnowledgeQuality: origKQ,
+		Warnings:         []string{"w1"},
+		GeneratedAt:      now,
+	}
+	clonedIR := CloneImprovementReport(origIR)
+	if !reflect.DeepEqual(origIR, clonedIR) {
+		t.Fatalf("CloneImprovementReport mismatch: got %#v, want %#v", clonedIR, origIR)
+	}
+	clonedIR.Items[0].EvidenceRefs[0] = "mut-ev"
+	clonedIR.Items[0].RelatedIDs[0] = "mut-rel"
+	clonedIR.SuppressedRecommendations[0].RejectionReason = "mut-reason"
+	clonedIR.SuggestedTasks[0].AffectedFiles[0] = "mut.go"
+	clonedIR.SuggestedTasks[0].FindingIDs[0] = "mut-f"
+	clonedIR.KnowledgeQuality.DefectHotspotModules[0] = "mut-mod"
+	clonedIR.Warnings[0] = "mut-w"
+	if origIR.Items[0].EvidenceRefs[0] != "ev-1" ||
+		origIR.Items[0].RelatedIDs[0] != "f-1" ||
+		origIR.SuppressedRecommendations[0].RejectionReason != "contention" ||
+		origIR.SuggestedTasks[0].AffectedFiles[0] != "a.go" ||
+		origIR.SuggestedTasks[0].FindingIDs[0] != "f-1" ||
+		origIR.KnowledgeQuality.DefectHotspotModules[0] != "internal/orders" ||
+		origIR.Warnings[0] != "w1" {
+		t.Fatalf("mutating cloned ImprovementReport mutated original: %#v", origIR)
+	}
+
+	// 4. RejectionMemoryEntry & AcceptedMemoryEntry.
+	rejMem := RejectionMemoryEntry{
+		DecisionID:                 "dec-rej",
+		SourceAuditID:              "aud-1",
+		Outcome:                    "REJECT",
+		RejectedAlternatives:       []string{"alt-1"},
+		RejectedAlternativeReasons: map[string]string{"alt-1": "unsafe"},
+		SafePaths:                  []string{"a.go"},
+		RequirementsChanged:        true,
+		FreshnessVerified:          true,
+	}
+	clonedRejMem := CloneRejectionMemoryEntry(rejMem)
+	if !reflect.DeepEqual(rejMem, clonedRejMem) {
+		t.Fatalf("CloneRejectionMemoryEntry mismatch: got %#v, want %#v", clonedRejMem, rejMem)
+	}
+	clonedRejMem.RejectedAlternatives[0] = "mut-alt"
+	clonedRejMem.RejectedAlternativeReasons["alt-1"] = "mut-reason"
+	clonedRejMem.SafePaths[0] = "mut.go"
+	if rejMem.RejectedAlternatives[0] != "alt-1" || rejMem.RejectedAlternativeReasons["alt-1"] != "unsafe" || rejMem.SafePaths[0] != "a.go" {
+		t.Fatalf("mutating cloned RejectionMemoryEntry mutated original: %#v", rejMem)
+	}
+
+	accMem := AcceptedMemoryEntry{
+		DecisionID:              "dec-acc",
+		Outcome:                 "ACCEPT",
+		SafePaths:               []string{"b.go"},
+		AcceptedRecommendations: []string{"rec-1"},
+		TaskIDs:                 []string{"tsk-1"},
+		FreshnessVerified:       true,
+	}
+	clonedAccMem := CloneAcceptedMemoryEntry(accMem)
+	if !reflect.DeepEqual(accMem, clonedAccMem) {
+		t.Fatalf("CloneAcceptedMemoryEntry mismatch: got %#v, want %#v", clonedAccMem, accMem)
+	}
+	clonedAccMem.SafePaths[0] = "mut.go"
+	clonedAccMem.AcceptedRecommendations[0] = "mut-rec"
+	clonedAccMem.TaskIDs[0] = "mut-tsk"
+	if accMem.SafePaths[0] != "b.go" || accMem.AcceptedRecommendations[0] != "rec-1" || accMem.TaskIDs[0] != "tsk-1" {
+		t.Fatalf("mutating cloned AcceptedMemoryEntry mutated original: %#v", accMem)
+	}
+
+	// 5. CloneDecisionRecord, CloneImprovementTask, CloneDecisionBrief, CloneDecisionFreshnessReport Wave 2A fields.
+	dec := DecisionRecord{
+		ID:                          "dec-w2a",
+		AuditID:                     "aud-1",
+		Outcome:                     DecisionPartialAccept,
+		Rationale:                   "reason",
+		AcceptedRecommendations:     []string{"rec-1"},
+		RejectedAlternativeReasons:  map[string]string{"alt-1": "slow"},
+		ContractBaseline:            []DecisionContractSignature{{Path: "api.go", FileSHA256: "h1"}},
+		RequirementBaseline:         []DecisionContractSignature{{Path: "SPEC.md", FileSHA256: "h2"}},
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         "inv-sha",
+		RecordDigest:                "dig",
+		CreatedAt:                   now,
+	}
+	clonedDec := CloneDecisionRecord(dec)
+	if !reflect.DeepEqual(dec, clonedDec) {
+		t.Fatalf("CloneDecisionRecord Wave 2A mismatch: got %#v, want %#v", clonedDec, dec)
+	}
+	clonedDec.AcceptedRecommendations[0] = "mut-rec"
+	clonedDec.RejectedAlternativeReasons["alt-1"] = "mut-reason"
+	clonedDec.ContractBaseline[0].FileSHA256 = "mut-h1"
+	clonedDec.RequirementBaseline[0].FileSHA256 = "mut-h2"
+	if dec.AcceptedRecommendations[0] != "rec-1" || dec.RejectedAlternativeReasons["alt-1"] != "slow" ||
+		dec.ContractBaseline[0].FileSHA256 != "h1" || dec.RequirementBaseline[0].FileSHA256 != "h2" {
+		t.Fatalf("mutating cloned DecisionRecord mutated original: %#v", dec)
+	}
+
+	tsk := ImprovementTask{
+		ID:                   "tsk-w2a",
+		AuditID:              "aud-1",
+		Revision:             1,
+		Title:                "Task",
+		AcceptedSolutionKeys: []string{"sol-1"},
+		VerificationMode:     TaskVerifyIndependentReviewOnly,
+		Status:               TaskOpen,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	clonedTsk := CloneImprovementTask(tsk)
+	if !reflect.DeepEqual(tsk, clonedTsk) {
+		t.Fatalf("CloneImprovementTask Wave 2A mismatch: got %#v, want %#v", clonedTsk, tsk)
+	}
+	clonedTsk.AcceptedSolutionKeys[0] = "mut-sol"
+	if tsk.AcceptedSolutionKeys[0] != "sol-1" {
+		t.Fatalf("mutating cloned ImprovementTask.AcceptedSolutionKeys mutated original: %#v", tsk)
+	}
+
+	brief := &DecisionBrief{
+		DecisionAuthority:          "host_or_human_only",
+		TradeoffComparison:         []DimensionComparisonRow{{Dimension: "correctness", ScoresByProposal: map[string]int{"p1": 5}, LeadingProposalID: "p1"}},
+		AcceptedRecommendations:    []string{"rec-1"},
+		RejectedAlternativeReasons: map[string]string{"alt-1": "slow"},
+	}
+	clonedBrief := CloneDecisionBrief(brief)
+	if !reflect.DeepEqual(brief, clonedBrief) {
+		t.Fatalf("CloneDecisionBrief mismatch: got %#v, want %#v", clonedBrief, brief)
+	}
+	clonedBrief.TradeoffComparison[0].ScoresByProposal["p1"] = 1
+	clonedBrief.AcceptedRecommendations[0] = "mut-rec"
+	clonedBrief.RejectedAlternativeReasons["alt-1"] = "mut-reason"
+	if brief.TradeoffComparison[0].ScoresByProposal["p1"] != 5 ||
+		brief.AcceptedRecommendations[0] != "rec-1" ||
+		brief.RejectedAlternativeReasons["alt-1"] != "slow" {
+		t.Fatalf("mutating cloned DecisionBrief mutated original: %#v", brief)
+	}
+
+	freshRep := &DecisionFreshnessReport{
+		LiveCodeAuthoritative: true,
+		Entries: []DecisionFreshnessStatus{
+			{
+				DecisionID:              "dec-w2a",
+				SnapshotComparison:      "fresh",
+				ContractComparison:      "unchanged",
+				RequirementComparison:   "changed",
+				RequirementsChanged:     true,
+				ChangedRequirementPaths: []string{"SPEC.md"},
+				CodeInventoryComparison: "unchanged",
+				FreshnessVerified:       true,
+			},
+		},
+	}
+	clonedFresh := CloneDecisionFreshnessReport(freshRep)
+	if !reflect.DeepEqual(freshRep, clonedFresh) {
+		t.Fatalf("CloneDecisionFreshnessReport mismatch: got %#v, want %#v", clonedFresh, freshRep)
+	}
+	clonedFresh.Entries[0].ChangedRequirementPaths[0] = "MUT.md"
+	if freshRep.Entries[0].ChangedRequirementPaths[0] != "SPEC.md" {
+		t.Fatalf("mutating cloned DecisionFreshnessReport mutated original: %#v", freshRep)
+	}
+}

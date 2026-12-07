@@ -378,16 +378,18 @@ type CrossSessionRef struct {
 // and automatically reconsider when governed files or contracts change (never persisted as
 // unverified free text in Knowledge Graph per INV-10).
 type RejectionMemoryEntry struct {
-	DecisionID           string   `json:"decision_id"`
-	SourceAuditID        string   `json:"source_audit_id"`
-	Outcome              string   `json:"outcome"`
-	RejectedAlternatives []string `json:"rejected_alternatives,omitempty"`
-	SafePaths            []string `json:"safe_paths,omitempty"`
-	FreshnessVerified    bool     `json:"freshness_verified"`
-	Stale                bool     `json:"stale,omitempty"`
-	StaleReason          string   `json:"stale_reason,omitempty"`
-	ContractChanged      bool     `json:"contract_changed,omitempty"`
-	SupersededBy         string   `json:"superseded_by,omitempty"`
+	DecisionID                 string            `json:"decision_id"`
+	SourceAuditID              string            `json:"source_audit_id"`
+	Outcome                    string            `json:"outcome"`
+	RejectedAlternatives       []string          `json:"rejected_alternatives,omitempty"`
+	RejectedAlternativeReasons map[string]string `json:"rejected_alternative_reasons,omitempty"`
+	SafePaths                  []string          `json:"safe_paths,omitempty"`
+	FreshnessVerified          bool              `json:"freshness_verified"`
+	Stale                      bool              `json:"stale,omitempty"`
+	StaleReason                string            `json:"stale_reason,omitempty"`
+	ContractChanged            bool              `json:"contract_changed,omitempty"`
+	RequirementsChanged        bool              `json:"requirements_changed,omitempty"`
+	SupersededBy               string            `json:"superseded_by,omitempty"`
 }
 
 // SuppressedRecommendation explains why a candidate recommendation was suppressed by a verified
@@ -398,23 +400,62 @@ type SuppressedRecommendation struct {
 	SuppressedByDecisionID string `json:"suppressed_by_decision_id"`
 	Reason                 string `json:"reason"`
 	RejectedAlternative    string `json:"rejected_alternative,omitempty"`
+	RejectionReason        string `json:"rejection_reason,omitempty"`
+}
+
+// AcceptedMemoryEntry is an in-memory orchestrator projection of a digest-verified acceptance
+// decision and its downstream task status/regression feedback (INV-10, INV-11).
+type AcceptedMemoryEntry struct {
+	DecisionID              string   `json:"decision_id"`
+	Outcome                 string   `json:"outcome,omitempty"`
+	SafePaths               []string `json:"safe_paths,omitempty"`
+	AcceptedRecommendations []string `json:"accepted_recommendations,omitempty"`
+	TaskIDs                 []string `json:"task_ids,omitempty"`
+	LatestTaskStatus        string   `json:"latest_task_status,omitempty"`
+	Reverted                bool     `json:"reverted,omitempty"`
+	RevertedReason          string   `json:"reverted_reason,omitempty"`
+	Stale                   bool     `json:"stale,omitempty"`
+	StaleReason             string   `json:"stale_reason,omitempty"`
+	ContractChanged         bool     `json:"contract_changed,omitempty"`
+	RequirementsChanged     bool     `json:"requirements_changed,omitempty"`
+	SupersededBy            string   `json:"superseded_by,omitempty"`
+	FreshnessVerified       bool     `json:"freshness_verified"`
+}
+
+// HistoricalTradeoffSummary captures a compact, digest-verified summary of past accepted and
+// rejected trade-offs along with staleness and drift status.
+type HistoricalTradeoffSummary struct {
+	DecisionID              string   `json:"decision_id"`
+	Outcome                 string   `json:"outcome"`
+	SafePaths               []string `json:"safe_paths,omitempty"`
+	AcceptedRecommendations []string `json:"accepted_recommendations,omitempty"`
+	RejectedAlternatives    []string `json:"rejected_alternatives,omitempty"`
+	Stale                   bool     `json:"stale,omitempty"`
+	StaleReason             string   `json:"stale_reason,omitempty"`
+	ContractChanged         bool     `json:"contract_changed,omitempty"`
+	RequirementsChanged     bool     `json:"requirements_changed,omitempty"`
 }
 
 // KnowledgeQualityReport surfaces structural quality, staleness, defect recurrence, rollback
 // history, and contract-drift health of the workspace Knowledge Graph.
 type KnowledgeQualityReport struct {
-	ExtractorDistribution         map[string]int `json:"extractor_distribution,omitempty"`
-	SemanticEdgeCount             int            `json:"semantic_edge_count"`
-	SemanticEdgeDensity           float64        `json:"semantic_edge_density"`
-	UnresolvedInternalImportRatio float64        `json:"unresolved_internal_import_ratio"`
-	TotalDecisions                int            `json:"total_decisions"`
-	StaleDecisionCount            int            `json:"stale_decision_count"`
-	UnknownFreshnessDecisionCount int            `json:"unknown_freshness_decision_count"`
-	SupersededDecisionCount       int            `json:"superseded_decision_count"`
-	RepeatedDefectClusterCount    int            `json:"repeated_defect_cluster_count"`
-	RolledBackTaskCount           int            `json:"rolled_back_task_count"`
-	RollbackConflictCount         int            `json:"rollback_conflict_count"`
-	ContractDriftWarnings         []string       `json:"contract_drift_warnings,omitempty"`
+	ExtractorDistribution            map[string]int              `json:"extractor_distribution,omitempty"`
+	SemanticEdgeCount                int                         `json:"semantic_edge_count"`
+	SemanticEdgeDensity              float64                     `json:"semantic_edge_density"`
+	UnresolvedInternalImportRatio    float64                     `json:"unresolved_internal_import_ratio"`
+	TotalDecisions                   int                         `json:"total_decisions"`
+	StaleDecisionCount               int                         `json:"stale_decision_count"`
+	UnknownFreshnessDecisionCount    int                         `json:"unknown_freshness_decision_count"`
+	SupersededDecisionCount          int                         `json:"superseded_decision_count"`
+	RepeatedDefectClusterCount       int                         `json:"repeated_defect_cluster_count"`
+	RolledBackTaskCount              int                         `json:"rolled_back_task_count"`
+	RollbackConflictCount            int                         `json:"rollback_conflict_count"`
+	RegressedTaskCount               int                         `json:"regressed_task_count,omitempty"`
+	RequirementsDriftedDecisionCount int                         `json:"requirements_drifted_decision_count,omitempty"`
+	ContractDriftWarnings            []string                    `json:"contract_drift_warnings,omitempty"`
+	RequirementDriftWarnings         []string                    `json:"requirement_drift_warnings,omitempty"`
+	DefectHotspotModules             []string                    `json:"defect_hotspot_modules,omitempty"`
+	HistoricalTradeoffs              []HistoricalTradeoffSummary `json:"historical_tradeoffs,omitempty"`
 }
 
 // ImprovementItem describes one prioritized, strictly advisory continuous-improvement finding.
@@ -535,7 +576,124 @@ type ModuleSummary struct {
 	ExportedSymbols int      `json:"exported_symbols"`
 	Imports         []string `json:"imports,omitempty"`
 	SourcePaths     []string `json:"source_paths,omitempty"`
+	Owners          []string `json:"owners,omitempty"`
+	Responsibility  string   `json:"responsibility,omitempty"`
 	Stale           bool     `json:"stale,omitempty"`
+}
+
+// BusinessWorkflowGapKind classifies a structural or behavioral gap discovered in business workflows.
+type BusinessWorkflowGapKind string
+
+const (
+	WorkflowGapMissingStateTransition    BusinessWorkflowGapKind = "missing_state_transition"
+	WorkflowGapIncompleteFailureHandling BusinessWorkflowGapKind = "incomplete_failure_handling"
+	WorkflowGapInconsistentBusinessRule  BusinessWorkflowGapKind = "inconsistent_business_rule"
+	WorkflowGapMissingIdempotency        BusinessWorkflowGapKind = "missing_idempotency"
+	WorkflowGapPartialTransactionFailure BusinessWorkflowGapKind = "partial_transaction_failure"
+	WorkflowGapRetryRecoveryGap          BusinessWorkflowGapKind = "retry_recovery_gap"
+	WorkflowGapOperationRaceCondition    BusinessWorkflowGapKind = "operation_race_condition"
+)
+
+// AllBusinessWorkflowGapKinds returns all 7 supported BusinessWorkflowGapKind values in canonical order.
+func AllBusinessWorkflowGapKinds() []BusinessWorkflowGapKind {
+	return []BusinessWorkflowGapKind{
+		WorkflowGapMissingStateTransition,
+		WorkflowGapIncompleteFailureHandling,
+		WorkflowGapInconsistentBusinessRule,
+		WorkflowGapMissingIdempotency,
+		WorkflowGapPartialTransactionFailure,
+		WorkflowGapRetryRecoveryGap,
+		WorkflowGapOperationRaceCondition,
+	}
+}
+
+// IsValid reports whether k is a recognized BusinessWorkflowGapKind.
+func (k BusinessWorkflowGapKind) IsValid() bool {
+	switch k {
+	case WorkflowGapMissingStateTransition,
+		WorkflowGapIncompleteFailureHandling,
+		WorkflowGapInconsistentBusinessRule,
+		WorkflowGapMissingIdempotency,
+		WorkflowGapPartialTransactionFailure,
+		WorkflowGapRetryRecoveryGap,
+		WorkflowGapOperationRaceCondition:
+		return true
+	default:
+		return false
+	}
+}
+
+// BusinessEntitySummary captures a domain entity's lifecycle fields, states, and evidence.
+type BusinessEntitySummary struct {
+	ID            string        `json:"id"`
+	Name          string        `json:"name"`
+	Module        string        `json:"module,omitempty"`
+	Path          string        `json:"path,omitempty"`
+	Fields        []string      `json:"fields,omitempty"`
+	StatusFields  []string      `json:"status_fields,omitempty"`
+	States        []string      `json:"states,omitempty"`
+	LifecycleOps  []string      `json:"lifecycle_ops,omitempty"`
+	EvidenceRefs  []string      `json:"evidence_refs,omitempty"`
+	EpistemicTier EpistemicTier `json:"epistemic_tier"`
+}
+
+// BusinessStateTransition describes one observed or inferred entity state transition.
+type BusinessStateTransition struct {
+	Entity        string        `json:"entity"`
+	FromState     string        `json:"from_state,omitempty"`
+	ToState       string        `json:"to_state"`
+	TriggerSymbol string        `json:"trigger_symbol,omitempty"`
+	GuardSummary  string        `json:"guard_summary,omitempty"`
+	EvidenceRef   string        `json:"evidence_ref,omitempty"`
+	EpistemicTier EpistemicTier `json:"epistemic_tier"`
+}
+
+// BusinessWorkflowStep represents one ordered step in a traced business workflow.
+type BusinessWorkflowStep struct {
+	Symbol      string `json:"symbol"`
+	Module      string `json:"module,omitempty"`
+	Kind        string `json:"kind"` // api_entry | validation | business_logic | state_write | external_call | compensation | persistence
+	EvidenceRef string `json:"evidence_ref,omitempty"`
+}
+
+// BusinessWorkflow summarizes an end-to-end domain workflow, state transitions, and test coverage.
+type BusinessWorkflow struct {
+	ID                        string                    `json:"id"`
+	Name                      string                    `json:"name"`
+	Entrypoint                string                    `json:"entrypoint,omitempty"`
+	Entities                  []string                  `json:"entities,omitempty"`
+	Steps                     []BusinessWorkflowStep    `json:"steps,omitempty"`
+	CrossModulePath           []string                  `json:"cross_module_path,omitempty"`
+	StateTransitions          []BusinessStateTransition `json:"state_transitions,omitempty"`
+	ErrorAndCompensationPaths []string                  `json:"error_and_compensation_paths,omitempty"`
+	RelevantTests             []string                  `json:"relevant_tests,omitempty"`
+	EpistemicTier             EpistemicTier             `json:"epistemic_tier"`
+	Stale                     bool                      `json:"stale,omitempty"`
+}
+
+// BusinessWorkflowGap flags a detected gap or risk across extracted business workflows.
+type BusinessWorkflowGap struct {
+	ID             string                  `json:"id"`
+	Kind           BusinessWorkflowGapKind `json:"kind"`
+	WorkflowID     string                  `json:"workflow_id,omitempty"`
+	Entity         string                  `json:"entity,omitempty"`
+	Title          string                  `json:"title"`
+	Severity       string                  `json:"severity"` // high | medium | low
+	EpistemicTier  EpistemicTier           `json:"epistemic_tier"`
+	EvidenceRefs   []string                `json:"evidence_refs,omitempty"`
+	RecommendedFix string                  `json:"recommended_fix,omitempty"`
+}
+
+// BusinessWorkflowMap aggregates extracted entities, transitions, workflows, and workflow gaps.
+type BusinessWorkflowMap struct {
+	Entities           []BusinessEntitySummary   `json:"entities,omitempty"`
+	StateTransitions   []BusinessStateTransition `json:"state_transitions,omitempty"`
+	Workflows          []BusinessWorkflow        `json:"workflows,omitempty"`
+	Gaps               []BusinessWorkflowGap     `json:"gaps,omitempty"`
+	CoverageIncomplete bool                      `json:"coverage_incomplete,omitempty"`
+	ScannedFileCount   int                       `json:"scanned_file_count,omitempty"`
+	AbstainedDetectors []string                  `json:"abstained_detectors,omitempty"`
+	Warnings           []string                  `json:"warnings,omitempty"`
 }
 
 // TestingProfile summarizes observed test coverage structure across modules.
@@ -571,6 +729,7 @@ type ProjectUnderstanding struct {
 	Entrypoints            []string                    `json:"entrypoints,omitempty"`
 	APIs                   []KnowledgeNode             `json:"apis,omitempty"`
 	DataModels             []KnowledgeNode             `json:"data_models,omitempty"`
+	BusinessWorkflows      *BusinessWorkflowMap        `json:"business_workflows,omitempty"`
 	TestingProfile         TestingProfile              `json:"testing_profile"`
 	LanguageCapabilities   []LanguageCapabilityProfile `json:"language_capabilities,omitempty"`
 	HistoricalDecisions    []CrossSessionRef           `json:"historical_decisions,omitempty"`

@@ -504,3 +504,411 @@ func TestPhase7RunImprovementScanAggregatesSignalsReadOnly(t *testing.T) {
 		t.Fatalf("expected non-empty SuggestedTasks for actionable improvement candidates")
 	}
 }
+
+func TestPhase7RequirementBaselineCodeInventoryAndDecisionFreshnessOptions(t *testing.T) {
+	ws := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	origCharge := "package billing\n\nfunc Charge(id string) error { return nil }\n"
+	mustWrite("go.mod", "module example.com/b3\n\ngo 1.22\n")
+	mustWrite("billing/charge.go", origCharge)
+	mustWrite("billing/helper.go", "package billing\n\nfunc Helper() int { return 1 }\n")
+	mustWrite("README.md", "# Service\n- Supports billing charges.\n")
+	mustWrite("SPEC_v1.md", "# Spec\n- Must validate currency.\n")
+	mustWrite("REQUIREMENTS.md", "- Must emit audit events.\n")
+	mustWrite("PRD.md", "- Must stay idempotent.\n")
+	mustWrite("DESIGN.md", "- Must use billing package.\n")
+	mustWrite("docs/arch.md", "- Layered billing architecture.\n")
+	mustWrite("CHANGELOG.md", "## v1.0\n- Initial release.\n")
+	mustWrite("LICENSE", "MIT License\n")
+	mustWrite("notes/scratch.md", "random scratch notes not in baseline allowlist\n")
+	mustWrite("docs/secrets_notes.md", "sensitive doc skipped\n")
+	mustWrite("requirements.txt", "requests==2.32.0\n")
+	mustWrite(".env", "API_KEY=supersecret\n")
+
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	reqBase, err := CollectRequirementBaseline(sb, 100)
+	if err != nil {
+		t.Fatalf("CollectRequirementBaseline: %v", err)
+	}
+	gotReqPaths := map[string]bool{}
+	for _, r := range reqBase {
+		gotReqPaths[r.Path] = true
+		if r.FileSHA256 == "" {
+			t.Fatalf("expected FileSHA256 for %q", r.Path)
+		}
+	}
+	for _, want := range []string{"DESIGN.md", "PRD.md", "README.md", "REQUIREMENTS.md", "SPEC_v1.md", "docs/arch.md"} {
+		if !gotReqPaths[want] {
+			t.Fatalf("expected requirement baseline to include %q, got %+v", want, gotReqPaths)
+		}
+	}
+	for _, forbid := range []string{"CHANGELOG.md", "LICENSE", "notes/scratch.md", "docs/secrets_notes.md", ".env", "requirements.txt"} {
+		if gotReqPaths[forbid] {
+			t.Fatalf("expected requirement baseline NOT to include %q, got %+v", forbid, gotReqPaths)
+		}
+	}
+
+	codeSHA1, complete1, err := ComputeCodeInventorySHA256(sb, 100)
+	if err != nil {
+		t.Fatalf("ComputeCodeInventorySHA256: %v", err)
+	}
+	if !complete1 || codeSHA1 == "" {
+		t.Fatalf("expected complete non-empty code inventory sha, got sha=%q complete=%v", codeSHA1, complete1)
+	}
+
+	// Truncated walk reports complete=false.
+	_, completeSmall, err := ComputeCodeInventorySHA256(sb, 2)
+	if err != nil {
+		t.Fatalf("ComputeCodeInventorySHA256 truncated: %v", err)
+	}
+	if completeSmall {
+		t.Fatalf("expected complete=false when maxFiles=2 truncates walk")
+	}
+
+	// Capture live baseline snapshots.
+	liveFP1, err := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFingerprint: %v", err)
+	}
+	sigCharge := ComputeFileContractSignatureFromBytes("billing/charge.go", []byte(origCharge))
+
+	// 1. Legacy uncaptured record (RequirementBaselineCaptured=false) must NOT falsely report requirements drift.
+	legacyRec := types.DecisionRecord{
+		ID:                          "dec_legacy",
+		Outcome:                     types.DecisionAccept,
+		SnapshotSHA:                 liveFP1,
+		SnapshotFormat:              "workspace_fingerprint_v2",
+		ContractBaseline:            []types.DecisionContractSignature{sigCharge},
+		RequirementBaselineCaptured: false,
+		CodeInventorySHA256:         codeSHA1,
+	}
+	stLegacy := EvaluateDecisionFreshnessWithOptions(sb, legacyRec, []types.DecisionRecord{legacyRec}, liveFP1, reqBase, true, codeSHA1)
+	if stLegacy.RequirementComparison != "unknown" || stLegacy.RequirementsChanged || stLegacy.Stale || !stLegacy.FreshnessVerified {
+		t.Fatalf("legacy uncaptured decision must stay RequirementComparison=unknown & FreshnessVerified=true, got %+v", stLegacy)
+	}
+
+	// 2. Unrelated CHANGELOG.md edit drifts workspace_fingerprint_v2 ONLY while CodeInventorySHA256,
+	//    RequirementBaseline, and ContractBaseline stay unchanged -> FreshnessVerified=true, Stale=false!
+	fullRec := types.DecisionRecord{
+		ID:                          "dec_full",
+		Outcome:                     types.DecisionReject,
+		SnapshotSHA:                 liveFP1,
+		SnapshotFormat:              "workspace_fingerprint_v2",
+		ContractBaseline:            []types.DecisionContractSignature{sigCharge},
+		RequirementBaseline:         reqBase,
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         codeSHA1,
+	}
+	mustWrite("CHANGELOG.md", "## v1.0.1\n- Updated release notes.\n")
+	reqBaseAfterChangelog, _ := CollectRequirementBaseline(sb, 100)
+	codeSHAAfterChangelog, _, _ := ComputeCodeInventorySHA256(sb, 100)
+	liveFPAfterChangelog, _ := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if codeSHAAfterChangelog != codeSHA1 {
+		t.Fatalf("editing CHANGELOG.md must NOT change CodeInventorySHA256")
+	}
+	stDocOnly := EvaluateDecisionFreshnessWithOptions(sb, fullRec, []types.DecisionRecord{fullRec}, liveFPAfterChangelog, reqBaseAfterChangelog, true, codeSHAAfterChangelog)
+	if stDocOnly.Stale || !stDocOnly.FreshnessVerified || stDocOnly.CodeInventoryComparison != "unchanged" || stDocOnly.RequirementComparison != "unchanged" {
+		t.Fatalf("unrelated CHANGELOG.md edit must keep Stale=false and FreshnessVerified=true, got %+v", stDocOnly)
+	}
+
+	// 3. Uncited code edit (helper.go, NOT in ContractBaseline) -> CodeInventoryComparison="changed", Stale=true!
+	mustWrite("billing/helper.go", "package billing\n\nfunc Helper() int { return 42 }\n")
+	codeSHAAfterCode, _, _ := ComputeCodeInventorySHA256(sb, 100)
+	liveFPAfterCode, _ := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	stCodeEdit := EvaluateDecisionFreshnessWithOptions(sb, fullRec, []types.DecisionRecord{fullRec}, liveFPAfterCode, reqBaseAfterChangelog, true, codeSHAAfterCode)
+	if !stCodeEdit.Stale || stCodeEdit.FreshnessVerified || stCodeEdit.CodeInventoryComparison != "changed" || stCodeEdit.StaleReason != "code_inventory_changed" {
+		t.Fatalf("uncited code edit must mark code_inventory_changed & Stale=true & FreshnessVerified=false, got %+v", stCodeEdit)
+	}
+
+	// 4. Captured empty RequirementBaseline -> newly added SPEC_v2.md triggers requirements_changed!
+	emptyReqRec := types.DecisionRecord{
+		ID:                          "dec_empty_req",
+		Outcome:                     types.DecisionAccept,
+		SnapshotSHA:                 liveFPAfterCode,
+		SnapshotFormat:              "workspace_fingerprint_v2",
+		RequirementBaseline:         nil,
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         codeSHAAfterCode,
+	}
+	mustWrite("SPEC_v2.md", "# New Phase Requirement\n- Enforce webhook backoff.\n")
+	reqBaseWithNewSpec, _ := CollectRequirementBaseline(sb, 100)
+	liveFPAfterSpec, _ := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	stEmptyToNew := EvaluateDecisionFreshnessWithOptions(sb, emptyReqRec, []types.DecisionRecord{emptyReqRec}, liveFPAfterSpec, reqBaseWithNewSpec, true, codeSHAAfterCode)
+	if !stEmptyToNew.Stale || !stEmptyToNew.RequirementsChanged || stEmptyToNew.RequirementComparison != "changed" || stEmptyToNew.StaleReason != "requirements_changed" || stEmptyToNew.FreshnessVerified {
+		t.Fatalf("expected captured empty -> added SPEC_v2.md to report requirements_changed, got %+v", stEmptyToNew)
+	}
+	foundSpecV2 := false
+	for _, cp := range stEmptyToNew.ChangedRequirementPaths {
+		if cp == "SPEC_v2.md" {
+			foundSpecV2 = true
+		}
+	}
+	if !foundSpecV2 {
+		t.Fatalf("expected SPEC_v2.md in ChangedRequirementPaths, got %v", stEmptyToNew.ChangedRequirementPaths)
+	}
+
+	// 5. git_head_sha stays commit_provenance_only and FreshnessVerified=false even with identical baselines.
+	gitRec := types.DecisionRecord{
+		ID:                          "dec_git_rev",
+		Outcome:                     types.DecisionAccept,
+		SnapshotSHA:                 "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+		SnapshotFormat:              "git_head_sha",
+		ContractBaseline:            []types.DecisionContractSignature{sigCharge},
+		RequirementBaseline:         reqBaseWithNewSpec,
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         codeSHAAfterCode,
+	}
+	stGit := EvaluateDecisionFreshnessWithOptions(sb, gitRec, []types.DecisionRecord{gitRec}, liveFPAfterSpec, reqBaseWithNewSpec, true, codeSHAAfterCode)
+	if stGit.SnapshotComparison != "commit_provenance_only" || stGit.FreshnessVerified {
+		t.Fatalf("expected git_head_sha FreshnessVerified=false, got %+v", stGit)
+	}
+}
+
+func TestPhase7ApplyDecisionFeedbackAcceptedMemoryAndImproveSignals(t *testing.T) {
+	oppRej := types.DiscoveryOpportunity{
+		ID:                  "disc-rej",
+		Title:               "Add cache to endpoint",
+		WhatIsMissing:       "endpoint lacks cache",
+		RecommendedSolution: "wrap handler with Redis LRU cache",
+		EvidenceRefs:        []string{"api/handler.go:10"},
+	}
+	oppAccFresh := types.DiscoveryOpportunity{
+		ID:                  "disc-acc-fresh",
+		Title:               "Add timeout to HTTP client",
+		WhatIsMissing:       "client lacks timeout",
+		RecommendedSolution: "use context.WithTimeout on outbound client",
+		EvidenceRefs:        []string{"client/http.go:22"},
+	}
+	oppAccReverted := types.DiscoveryOpportunity{
+		ID:                  "disc-acc-reverted",
+		Title:               "Add batching to writer",
+		WhatIsMissing:       "writer flushes per item",
+		RecommendedSolution: "batch writer calls every 50ms",
+		EvidenceRefs:        []string{"store/writer.go:15"},
+	}
+	oppReqDrifted := types.DiscoveryOpportunity{
+		ID:                  "disc-req-drifted",
+		Title:               "Support OAuth scopes",
+		WhatIsMissing:       "token check ignores scopes",
+		RecommendedSolution: "validate OAuth bearer scopes in middleware",
+		EvidenceRefs:        []string{"auth/mw.go:8"},
+	}
+
+	rejMem := []types.RejectionMemoryEntry{
+		{
+			DecisionID:           "dec_rej_fresh",
+			Outcome:              string(types.DecisionReject),
+			SafePaths:            []string{"api/handler.go"},
+			RejectedAlternatives: []string{RecommendationRejectionKey(oppRej)},
+			RejectedAlternativeReasons: map[string]string{
+				"  " + strings.ToUpper(RecommendationRejectionKey(oppRej)) + " ": "Considered out of scope; Redis adds operational complexity; token=ghp_1234567890abcdefghijklmnop",
+			},
+			FreshnessVerified: true,
+		},
+		{
+			DecisionID:           "dec_rej_req_drift",
+			Outcome:              string(types.DecisionReject),
+			SafePaths:            []string{"auth/mw.go"},
+			RejectedAlternatives: []string{RecommendationRejectionKey(oppReqDrifted)},
+			RequirementsChanged:  true,
+			Stale:                true,
+			StaleReason:          "requirements_changed",
+			FreshnessVerified:    false,
+		},
+	}
+
+	accMem := []types.AcceptedMemoryEntry{
+		{
+			DecisionID:              "dec_acc_active",
+			Outcome:                 string(types.DecisionAccept),
+			SafePaths:               []string{"client/http.go"},
+			AcceptedRecommendations: []string{RecommendationRejectionKey(oppAccFresh)},
+			FreshnessVerified:       true,
+		},
+		{
+			DecisionID:              "dec_acc_reverted",
+			Outcome:                 string(types.DecisionAccept),
+			SafePaths:               []string{"store/writer.go"},
+			AcceptedRecommendations: []string{oppAccReverted.RecommendedSolution},
+			Reverted:                true,
+			RevertedReason:          "task tsk_batch rolled back after latency regression",
+			FreshnessVerified:       true,
+		},
+	}
+
+	kept, suppressed := ApplyDecisionFeedback(
+		[]types.DiscoveryOpportunity{oppRej, oppAccFresh, oppAccReverted, oppReqDrifted},
+		rejMem,
+		accMem,
+	)
+
+	if len(suppressed) != 2 {
+		t.Fatalf("expected 2 suppressed items (1 fresh rejection + 1 active acceptance), got %+v", suppressed)
+	}
+	supByID := map[string]types.SuppressedRecommendation{}
+	for _, s := range suppressed {
+		supByID[s.OpportunityID] = s
+	}
+	if sr, ok := supByID["disc-rej"]; !ok || sr.Reason != "suppressed_by_verified_unchanged_rejection" || sr.RejectionReason == "" || strings.Contains(sr.RejectionReason, "ghp_") {
+		t.Fatalf("expected rejection suppression with redacted RejectionReason, got %+v", sr)
+	}
+	if sa, ok := supByID["disc-acc-fresh"]; !ok || sa.Reason != "suppressed_by_accepted_decision" || sa.SuppressedByDecisionID != "dec_acc_active" {
+		t.Fatalf("expected accepted decision suppression, got %+v", sa)
+	}
+
+	if len(kept) != 2 {
+		t.Fatalf("expected 2 reopened items (reverted acceptance + req-drifted rejection), got %+v", kept)
+	}
+	keptByID := map[string]types.DiscoveryOpportunity{}
+	for _, k := range kept {
+		keptByID[k.ID] = k
+	}
+	if kr := keptByID["disc-acc-reverted"]; !kr.ReconsiderationJustified || !strings.Contains(kr.ReconsiderationReason, "rolled back") {
+		t.Fatalf("expected reverted acceptance reopened with ReconsiderationJustified, got %+v", kr)
+	}
+	if kd := keptByID["disc-req-drifted"]; !kd.ReconsiderationJustified || kd.ReconsiderationReason != "previous rejection dec_rej_req_drift is stale: requirements changed" {
+		t.Fatalf("expected exact requirements drift reason, got %+v", kd)
+	}
+
+	// Verify RunImprovementScan populates 8-signal KnowledgeQuality fields and workflow gaps.
+	ws := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("go.mod", "module example.com/scan\n\ngo 1.22\n")
+	mustWrite("pay/svc.go", `package pay
+
+type Store interface{ Save(id string) error }
+
+func Charge(s Store, id string) {
+	_ = s.Save(id)
+}
+`)
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_b3_scan",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+
+	now := time.Now().UTC()
+	decReq := types.DecisionRecord{
+		ID:        "dec_req_1",
+		AuditID:   "aud_1",
+		Outcome:   types.DecisionAccept,
+		Rationale: "Approved on initial requirements",
+		CreatedAt: now,
+	}
+	decReqDigest, err := types.ComputeDecisionRecordDigest(decReq)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest: %v", err)
+	}
+	decReq.RecordDigest = decReqDigest
+
+	crossRefs := BuildCrossSessionRefs(sb, []RawCrossSessionRecord{
+		{
+			Kind:            "finding",
+			SourceAuditID:   "aud_1",
+			CanonicalID:     "F-10",
+			StatusOrOutcome: "CONFIRMED",
+			RawPaths:        []string{"pay/svc.go"},
+			RecordedAt:      now,
+		},
+		{
+			Kind:            "finding",
+			SourceAuditID:   "aud_2",
+			CanonicalID:     "F-11",
+			StatusOrOutcome: "CONFIRMED",
+			RawPaths:        []string{"pay/svc.go"},
+			RecordedAt:      now,
+		},
+		{
+			Kind:            "task",
+			SourceAuditID:   "aud_1",
+			CanonicalID:     "tsk_reg_1",
+			StatusOrOutcome: string(types.TaskRegressed),
+			RawPaths:        []string{"pay/svc.go"},
+			RecordedAt:      now,
+		},
+		{
+			Kind:            "decision",
+			SourceAuditID:   "aud_1",
+			CanonicalID:     "dec_req_1",
+			StatusOrOutcome: string(types.DecisionAccept),
+			RecordDigest:    decReq.RecordDigest,
+			Decision:        &decReq,
+			Stale:           true,
+			StaleReason:     "requirements_changed",
+			RawPaths:        []string{"pay/svc.go"},
+			RecordedAt:      now,
+		},
+	})
+
+	rep, err := RunImprovementScan(sb, g, ImproveOptions{
+		MaxItems:         25,
+		CrossSessionRefs: crossRefs,
+		HistoricalTradeoffs: []types.HistoricalTradeoffSummary{
+			{
+				DecisionID:          "dec_hist_2",
+				Outcome:             string(types.DecisionAccept),
+				SafePaths:           []string{"pay/svc.go"},
+				RequirementsChanged: true,
+				AcceptedRecommendations: []string{
+					"Use sync writes initially",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunImprovementScan: %v", err)
+	}
+	if rep.KnowledgeQuality.RegressedTaskCount != 1 {
+		t.Fatalf("expected RegressedTaskCount=1, got %+v", rep.KnowledgeQuality)
+	}
+	if rep.KnowledgeQuality.RequirementsDriftedDecisionCount != 2 || len(rep.KnowledgeQuality.RequirementDriftWarnings) != 2 {
+		t.Fatalf("expected RequirementsDriftedDecisionCount=2 and 2 RequirementDriftWarnings, got %+v", rep.KnowledgeQuality)
+	}
+	if len(rep.KnowledgeQuality.DefectHotspotModules) != 1 || rep.KnowledgeQuality.DefectHotspotModules[0] != "pay" {
+		t.Fatalf("expected DefectHotspotModules=[pay], got %v", rep.KnowledgeQuality.DefectHotspotModules)
+	}
+	if len(rep.KnowledgeQuality.HistoricalTradeoffs) != 1 || rep.KnowledgeQuality.HistoricalTradeoffs[0].DecisionID != "dec_hist_2" {
+		t.Fatalf("expected HistoricalTradeoffs propagated, got %+v", rep.KnowledgeQuality.HistoricalTradeoffs)
+	}
+	// Verify BusinessWorkflowMap gap (`incomplete_failure_handling`) surfaced in improvement scan items.
+	sawWFItem := false
+	for _, it := range rep.Items {
+		if strings.Contains(it.ID, "incomplete_failure_handling") {
+			sawWFItem = true
+		}
+	}
+	if !sawWFItem {
+		t.Fatalf("expected incomplete_failure_handling workflow gap surfaced in ImprovementReport.Items, got %+v", rep.Items)
+	}
+}

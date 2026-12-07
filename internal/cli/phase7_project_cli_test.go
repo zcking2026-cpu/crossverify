@@ -487,3 +487,244 @@ func TestPhase7CLIProjectImproveStaticOnlyValidationAndHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase72CLIProjectNestedFieldsRenderingAndRedaction(t *testing.T) {
+	const (
+		skSentinel     = "sk-proj-Phase72ProjectOpenAIKey1234567890AB"
+		ghpSentinel    = "ghp_Phase72ProjectGitHubToken1234567890"
+		aizaSentinel   = "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe"
+		bearerSentinel = "Phase72ProjectBearerToken987654321"
+		pemBody        = "MIIEpAIBAAKCAQEA0123456789abcdefPROJ72KEY"
+		pemSentinel    = "-----BEGIN RSA PRIVATE KEY-----\n" + pemBody + "\n-----END RSA PRIVATE KEY-----"
+	)
+	sentinels := []string{skSentinel, ghpSentinel, aizaSentinel, bearerSentinel, pemBody}
+	assertCleanRedacted := func(t *testing.T, label, out string) {
+		t.Helper()
+		if !strings.Contains(out, sandbox.RedactionMarker) {
+			t.Fatalf("%s missing %s marker:\n%s", label, sandbox.RedactionMarker, out)
+		}
+		for _, secret := range sentinels {
+			if strings.Contains(out, secret) {
+				t.Fatalf("%s leaked sentinel secret %q:\n%s", label, secret, out)
+			}
+		}
+	}
+
+	// 1. Understand response with secrets in ModuleSummary.Owners, Responsibility, and BusinessWorkflows.
+	origUnderstand := &transport.ProjectResponse{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspaceHash: "ws_phase72_understand",
+		Understanding: &types.ProjectUnderstanding{
+			WorkspaceHash: "ws_phase72_understand",
+			Modules: []types.ModuleSummary{{
+				Module:          "internal/orders",
+				Language:        "go",
+				FileCount:       3,
+				TestFileCount:   1,
+				ExportedSymbols: 4,
+				Owners:          []string{"@team-checkout-" + skSentinel, "codeowners-" + ghpSentinel},
+				Responsibility:  "Handles order billing with Authorization: Bearer " + bearerSentinel + "\n" + pemSentinel,
+			}},
+			BusinessWorkflows: &types.BusinessWorkflowMap{
+				Entities: []types.BusinessEntitySummary{{
+					ID:            "ent_1",
+					Name:          "Order-" + skSentinel,
+					Module:        "internal/orders-" + aizaSentinel,
+					Path:          "internal/orders/model.go",
+					Fields:        []string{"Token-" + ghpSentinel},
+					StatusFields:  []string{"Status-" + skSentinel},
+					States:        []string{"PENDING", "PAID-" + aizaSentinel},
+					LifecycleOps:  []string{"Charge-" + ghpSentinel},
+					EvidenceRefs:  []string{"internal/orders/model.go:10 Authorization: Bearer " + bearerSentinel},
+					EpistemicTier: types.EpistemicStronglySupported,
+				}},
+				StateTransitions: []types.BusinessStateTransition{{
+					Entity:        "Order-" + skSentinel,
+					FromState:     "PENDING",
+					ToState:       "PAID-" + ghpSentinel,
+					TriggerSymbol: "PayOrder-" + aizaSentinel,
+					GuardSummary:  "Authorization: Bearer " + bearerSentinel,
+					EvidenceRef:   "internal/orders/service.go:20\n" + pemSentinel,
+					EpistemicTier: types.EpistemicStronglySupported,
+				}},
+				Workflows: []types.BusinessWorkflow{{
+					ID:         "wf_checkout",
+					Name:       "Checkout-" + aizaSentinel,
+					Entrypoint: "POST /checkout?key=" + skSentinel,
+					Entities:   []string{"Order-" + ghpSentinel},
+					Steps: []types.BusinessWorkflowStep{{
+						Symbol:      "ChargeGateway-" + ghpSentinel,
+						Module:      "internal/billing-" + aizaSentinel,
+						Kind:        "external_call",
+						EvidenceRef: "internal/billing/pay.go:42 Authorization: Bearer " + bearerSentinel,
+					}},
+					CrossModulePath:           []string{"internal/api", "internal/orders-" + skSentinel},
+					ErrorAndCompensationPaths: []string{"Refund-" + pemSentinel},
+					RelevantTests:             []string{"internal/orders/service_test.go#" + ghpSentinel},
+					EpistemicTier:             types.EpistemicStronglySupported,
+				}},
+				Gaps: []types.BusinessWorkflowGap{{
+					ID:             "gap_1",
+					Kind:           types.WorkflowGapMissingIdempotency,
+					WorkflowID:     "wf_checkout",
+					Entity:         "Order-" + skSentinel,
+					Title:          "Missing idempotency guard " + aizaSentinel,
+					Severity:       "high",
+					EpistemicTier:  types.EpistemicInferred,
+					EvidenceRefs:   []string{"internal/orders/service.go:30 " + ghpSentinel},
+					RecommendedFix: "Require idempotency key instead of Authorization: Bearer " + bearerSentinel + "\n" + pemSentinel,
+				}},
+				CoverageIncomplete: true,
+				ScannedFileCount:   19,
+				AbstainedDetectors: []string{"detector-" + skSentinel},
+				Warnings:           []string{"workflow warning " + ghpSentinel},
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name   string
+		detail string
+		asJSON bool
+	}{
+		{name: "understand_text_full", detail: "full", asJSON: false},
+		{name: "understand_text_compact", detail: "compact", asJSON: false},
+		{name: "understand_json", detail: "full", asJSON: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			printProjectResult(&buf, origUnderstand, tc.detail, tc.asJSON)
+			out := buf.String()
+			assertCleanRedacted(t, tc.name, out)
+			if tc.asJSON {
+				var parsed transport.ProjectResponse
+				if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+					t.Fatalf("%s invalid JSON: %v\n%s", tc.name, err, out)
+				}
+				if parsed.Understanding == nil || parsed.Understanding.BusinessWorkflows == nil {
+					t.Fatalf("%s missing BusinessWorkflows in JSON: %+v", tc.name, parsed.Understanding)
+				}
+				if len(parsed.Understanding.Modules) != 1 || !strings.Contains(parsed.Understanding.Modules[0].Responsibility, sandbox.RedactionMarker) {
+					t.Fatalf("%s expected redacted ModuleSummary.Responsibility: %+v", tc.name, parsed.Understanding.Modules)
+				}
+				if !strings.Contains(parsed.Understanding.BusinessWorkflows.Entities[0].Name, sandbox.RedactionMarker) ||
+					!strings.Contains(parsed.Understanding.BusinessWorkflows.Workflows[0].Steps[0].Symbol, sandbox.RedactionMarker) ||
+					!strings.Contains(parsed.Understanding.BusinessWorkflows.Gaps[0].RecommendedFix, sandbox.RedactionMarker) {
+					t.Fatalf("%s expected redacted BusinessWorkflows fields: %+v", tc.name, parsed.Understanding.BusinessWorkflows)
+				}
+			} else {
+				for _, want := range []string{
+					"owners=",
+					"responsibility:",
+					"Business Workflows: entities=1 | transitions=1 | workflows=1 | gaps=1 | scanned_files=19 | coverage_incomplete=true",
+					"Top Workflows (1/1):",
+					"Workflow Gaps (1/1):",
+					"fix:",
+					"Abstained Detectors:",
+					"Workflow Warning:",
+				} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("%s text output missing %q:\n%s", tc.name, want, out)
+					}
+				}
+			}
+		})
+	}
+	if !strings.Contains(origUnderstand.Understanding.Modules[0].Owners[0], skSentinel) ||
+		!strings.Contains(origUnderstand.Understanding.BusinessWorkflows.Workflows[0].Steps[0].Symbol, ghpSentinel) {
+		t.Fatal("printProjectResult mutated caller ProjectUnderstanding/BusinessWorkflows")
+	}
+
+	// 2. Improve response with secrets in KnowledgeQualityReport Phase 7.2 fields and SuppressedRecommendation.RejectionReason.
+	origImprove := &transport.ProjectResponse{
+		Action:        transport.ProjectActionImprove,
+		WorkspaceHash: "ws_phase72_improve",
+		Improvement: &types.ImprovementReport{
+			WorkspaceHash: "ws_phase72_improve",
+			ReadOnly:      true,
+			AdvisoryOnly:  true,
+			SuppressedRecommendations: []types.SuppressedRecommendation{{
+				OpportunityID:          "opp_1",
+				Title:                  "Use direct DB write",
+				SuppressedByDecisionID: "dec_prev",
+				Reason:                 "previously rejected",
+				RejectedAlternative:    "direct-write-" + skSentinel,
+				RejectionReason:        "conflicts with Authorization: Bearer " + bearerSentinel + " and " + aizaSentinel + "\n" + pemSentinel,
+			}},
+			KnowledgeQuality: types.KnowledgeQualityReport{
+				SemanticEdgeCount:                12,
+				SemanticEdgeDensity:              0.75,
+				TotalDecisions:                   4,
+				StaleDecisionCount:               1,
+				SupersededDecisionCount:          1,
+				RegressedTaskCount:               3,
+				RequirementsDriftedDecisionCount: 2,
+				RequirementDriftWarnings:         []string{"docs/spec.md drifted with " + skSentinel},
+				DefectHotspotModules:             []string{"internal/billing-" + ghpSentinel},
+				HistoricalTradeoffs: []types.HistoricalTradeoffSummary{{
+					DecisionID:              "dec_tradeoff_1",
+					Outcome:                 "PARTIAL_ACCEPT",
+					SafePaths:               []string{"internal/billing/" + aizaSentinel},
+					AcceptedRecommendations: []string{"add retry backoff " + skSentinel},
+					RejectedAlternatives:    []string{"global mutex Authorization: Bearer " + bearerSentinel},
+					Stale:                   true,
+					StaleReason:             "changed contract\n" + pemSentinel,
+					ContractChanged:         true,
+					RequirementsChanged:     true,
+				}},
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name   string
+		detail string
+		asJSON bool
+	}{
+		{name: "improve_text_full", detail: "full", asJSON: false},
+		{name: "improve_text_compact", detail: "compact", asJSON: false},
+		{name: "improve_json", detail: "full", asJSON: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			printProjectResult(&buf, origImprove, tc.detail, tc.asJSON)
+			out := buf.String()
+			assertCleanRedacted(t, tc.name, out)
+			if tc.asJSON {
+				var parsed transport.ProjectResponse
+				if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+					t.Fatalf("%s invalid JSON: %v\n%s", tc.name, err, out)
+				}
+				if parsed.Improvement == nil {
+					t.Fatalf("%s missing Improvement in JSON", tc.name)
+				}
+				if !strings.Contains(parsed.Improvement.SuppressedRecommendations[0].RejectionReason, sandbox.RedactionMarker) {
+					t.Fatalf("%s expected redacted RejectionReason: %+v", tc.name, parsed.Improvement.SuppressedRecommendations)
+				}
+				kq := parsed.Improvement.KnowledgeQuality
+				if kq.RegressedTaskCount != 3 ||
+					!strings.Contains(kq.RequirementDriftWarnings[0], sandbox.RedactionMarker) ||
+					!strings.Contains(kq.DefectHotspotModules[0], sandbox.RedactionMarker) ||
+					!strings.Contains(kq.HistoricalTradeoffs[0].AcceptedRecommendations[0], sandbox.RedactionMarker) {
+					t.Fatalf("%s expected redacted KnowledgeQuality Phase 7.2 fields: %+v", tc.name, kq)
+				}
+			} else {
+				for _, want := range []string{
+					"regressed_tasks=3",
+					"Requirement Drift Warnings:",
+					"Defect Hotspot Modules:",
+					"Historical Tradeoffs (1):",
+					"rejection_reason:",
+				} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("%s text output missing %q:\n%s", tc.name, want, out)
+					}
+				}
+			}
+		})
+	}
+	if !strings.Contains(origImprove.Improvement.SuppressedRecommendations[0].RejectionReason, bearerSentinel) ||
+		!strings.Contains(origImprove.Improvement.KnowledgeQuality.DefectHotspotModules[0], ghpSentinel) {
+		t.Fatal("printProjectResult mutated caller ImprovementReport")
+	}
+}
