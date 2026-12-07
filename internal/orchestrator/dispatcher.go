@@ -39,21 +39,51 @@ type authoritativeEvalEntry struct {
 }
 
 type roundDispatcher struct {
-	cfg                   *config.Config
-	store                 *session.Store
-	collabStore           *session.CollabStore
-	profileStore          *session.ProfileStore
-	engines               *engine.Registry
-	prompts               *prompts.Builder
-	locks                 *session.KeyedMutex
-	jobs                  *jobManager
-	onPostRoundValidation func(auditID string)
+	cfg                         *config.Config
+	store                       *session.Store
+	collabStore                 *session.CollabStore
+	profileStore                *session.ProfileStore
+	engines                     *engine.Registry
+	prompts                     *prompts.Builder
+	locks                       *session.KeyedMutex
+	jobs                        *jobManager
+	onPostRoundValidation       func(auditID string)
+	onBeforePostRoundCollabSync func(auditID string)
 }
 
 func (d *roundDispatcher) setProfileStore(ps *session.ProfileStore) {
 	if d != nil {
 		d.profileStore = ps
 	}
+}
+
+func (d *roundDispatcher) setOnBeforePostRoundCollabSync(fn func(auditID string)) {
+	if d != nil {
+		d.onBeforePostRoundCollabSync = fn
+	}
+}
+
+func (d *roundDispatcher) upsertRecipientBindingIfLive(auditID, reviewerAlias string, binding types.TranscriptRecipientBinding) error {
+	if d == nil || d.collabStore == nil {
+		return nil
+	}
+	alias := strings.TrimSpace(reviewerAlias)
+	if alias == "" {
+		return errors.New("reviewer_alias is required")
+	}
+	_, err := d.collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if d.store != nil {
+			if err := ensureLiveSessionInStore(d.store, auditID); err != nil {
+				return err
+			}
+		}
+		if st.RecipientBindings == nil {
+			st.RecipientBindings = make(map[string]types.TranscriptRecipientBinding, 1)
+		}
+		st.RecipientBindings[alias] = binding
+		return nil
+	})
+	return err
 }
 
 func newRoundDispatcher(
@@ -553,13 +583,15 @@ func (d *roundDispatcher) LaunchRound(
 					if sha == "" {
 						sha = types.SHA256Hex(out.Transcript)
 					}
-					if bindErr := d.collabStore.UpsertRecipientBinding(meta.auditID, item.alias, types.TranscriptRecipientBinding{
+					if bindErr := d.upsertRecipientBindingIfLive(meta.auditID, item.alias, types.TranscriptRecipientBinding{
 						Identity:             out.RecipientIdentity,
 						TranscriptSHA256:     sha,
 						TranscriptGeneration: uint64(nextRound),
 						BoundAt:              time.Now().UTC(),
 					}); bindErr != nil {
-						out.Warnings = appendUniqueWarnings(out.Warnings, fmt.Sprintf("failed to persist recipient binding for %s: %v", item.alias, bindErr))
+						if !errors.Is(bindErr, os.ErrNotExist) {
+							out.Warnings = appendUniqueWarnings(out.Warnings, fmt.Sprintf("failed to persist recipient binding for %s: %v", item.alias, bindErr))
+						}
 					} else {
 						collabExists.Store(true)
 					}
@@ -1146,7 +1178,16 @@ func (d *roundDispatcher) syncCollabAfterRound(
 		round = 1
 	}
 
+	if d.onBeforePostRoundCollabSync != nil {
+		d.onBeforePostRoundCollabSync(meta.auditID)
+	}
+
 	_, _ = d.collabStore.UpdateTx(meta.auditID, func(st *persistence.CollabState) error {
+		if d.store != nil {
+			if err := ensureLiveSessionInStore(d.store, meta.auditID); err != nil {
+				return err
+			}
+		}
 		if len(perModelResults) > 0 && hasAnyFindings {
 			enr, _ := collab.IngestRoundFindings(
 				round,

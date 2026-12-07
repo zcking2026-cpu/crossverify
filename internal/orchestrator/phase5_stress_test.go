@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -154,6 +155,32 @@ func TestPhase5SustainedMultiSessionEngineeringIntelligenceStress(t *testing.T) 
 		}
 	}
 
+	// Helper to backdate an existing collab sidecar's UpdatedAt alongside session UpdatedAt
+	// during quiescent test setup/teardown so GC treats the audit as genuinely aged.
+	ageCollabSidecar := func(auditID string, ts time.Time) {
+		t.Helper()
+		collabPath := filepath.Join(sessionsDir, "collab", auditID+".json")
+		raw, rerr := os.ReadFile(collabPath)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return
+			}
+			t.Fatalf("read collab sidecar %s: %v", auditID, rerr)
+		}
+		var st persistence.CollabState
+		if uerr := json.Unmarshal(raw, &st); uerr != nil {
+			t.Fatalf("unmarshal collab sidecar %s: %v", auditID, uerr)
+		}
+		st.UpdatedAt = ts
+		out, merr := json.MarshalIndent(&st, "", "  ")
+		if merr != nil {
+			t.Fatalf("marshal collab sidecar %s: %v", auditID, merr)
+		}
+		if werr := os.WriteFile(collabPath, out, 0o600); werr != nil {
+			t.Fatalf("write aged collab sidecar %s: %v", auditID, werr)
+		}
+	}
+
 	// Seed an initial pool of expired unpinned sessions so GC archives real historical data during the run.
 	const seededExpired = 6
 	expiredIDs := make([]string, 0, seededExpired)
@@ -177,6 +204,7 @@ func TestPhase5SustainedMultiSessionEngineeringIntelligenceStress(t *testing.T) 
 		}); err != nil {
 			t.Fatalf("age seeded expired %s: %v", st.AuditID, err)
 		}
+		ageCollabSidecar(st.AuditID, oldTime)
 		expiredIDs = append(expiredIDs, st.AuditID)
 	}
 
@@ -473,6 +501,14 @@ func TestPhase5SustainedMultiSessionEngineeringIntelligenceStress(t *testing.T) 
 	if got := store.ActiveLockCount(); got != 0 {
 		t.Fatalf("store.ActiveLockCount() = %d after quiescence, want 0", got)
 	}
+
+	// Age collab sidecars for dynamically aged audits under quiescence before final GC pass
+	// so both session and sidecar timestamps reflect expired unpinned history.
+	archivedMu.Lock()
+	for _, aid := range archived {
+		ageCollabSidecar(aid, oldTime)
+	}
+	archivedMu.Unlock()
 
 	// Run final quiescent GC pass to ensure all aged unpinned sessions are archived cleanly.
 	if _, err := session.RunSessionGC(sessionsDir, session.GCOptions{

@@ -295,9 +295,30 @@ func (ic *intelCoordinator) verifyReasoningPreflight(
 	return snap, true, nil
 }
 
+func normalizeReasoningFamily(family string) string {
+	return config.DetectHostFamily(family, "", "")
+}
+
+func reasoningModeForAnalyses(analyses []types.ModelIndependentAnalysis) string {
+	if len(analyses) < 2 {
+		return "single_model"
+	}
+	distinctFamilies := make(map[string]bool, len(analyses))
+	for _, a := range analyses {
+		if fam := normalizeReasoningFamily(a.ModelFamily); fam != "" {
+			distinctFamilies[fam] = true
+		}
+	}
+	if len(distinctFamilies) >= 2 {
+		return "independent_multi_model"
+	}
+	return "same_family_multi_model"
+}
+
 // resolveReasoningModels reuses config.SelectReviewers and DetectHostFamily to pick
-// 1 cross-family model for standard reasoning, or up to 2 distinct independent models
-// when multi-model deep reasoning or explicit multiple models are requested.
+// 1 cross-family model for standard reasoning, or up to 2 distinct-family models
+// when multi-model deep reasoning is requested automatically (explicit req.Models
+// pins are honored as requested and labeled accurately by distinct normalized family).
 func (ic *intelCoordinator) resolveReasoningModels(
 	req transport.ProjectRequest,
 	hostClientName string,
@@ -355,6 +376,27 @@ func (ic *intelCoordinator) resolveReasoningModels(
 			}
 			return nil, nil, hostFamily, serr
 		}
+		// Automatic multi-model selection MUST only add a second model from a distinct
+		// non-empty normalized family; keep same-family candidates as fallbacks instead.
+		if len(selected) > 1 {
+			distinct := make([]types.ModelConfig, 0, len(selected))
+			seenFam := make(map[string]bool, len(selected))
+			for _, m := range selected {
+				fam := normalizeReasoningFamily(m.Family)
+				if len(distinct) == 0 {
+					distinct = append(distinct, m)
+					if fam != "" {
+						seenFam[fam] = true
+					}
+					continue
+				}
+				if fam != "" && !seenFam[fam] {
+					distinct = append(distinct, m)
+					seenFam[fam] = true
+				}
+			}
+			selected = distinct
+		}
 		excludeAliases := make([]string, len(selected))
 		for i, m := range selected {
 			excludeAliases[i] = m.Alias
@@ -364,21 +406,28 @@ func (ic *intelCoordinator) resolveReasoningModels(
 	}
 
 	if wantMulti && len(ic.cfg.Models) >= 2 {
-		// Pick up to 2 models from distinct families if available.
+		// Pick up to 2 models from distinct non-empty normalized families if available;
+		// never pad automatic multi-model selection with a same-family second target.
 		picked := []types.ModelConfig{ic.cfg.Models[0]}
-		seenFam := map[string]bool{strings.ToLower(ic.cfg.Models[0].Family): true}
-		for _, m := range ic.cfg.Models[1:] {
-			fam := strings.ToLower(strings.TrimSpace(m.Family))
-			if fam != "" && !seenFam[fam] {
-				picked = append(picked, m)
-				seenFam[fam] = true
-				break
+		primaryFam := normalizeReasoningFamily(ic.cfg.Models[0].Family)
+		pickedIdx := map[int]bool{0: true}
+		if primaryFam != "" {
+			for i, m := range ic.cfg.Models[1:] {
+				fam := normalizeReasoningFamily(m.Family)
+				if fam != "" && fam != primaryFam {
+					picked = append(picked, m)
+					pickedIdx[i+1] = true
+					break
+				}
 			}
 		}
-		if len(picked) < 2 {
-			picked = append(picked, ic.cfg.Models[1])
+		var fbs []types.ModelConfig
+		for i, m := range ic.cfg.Models {
+			if !pickedIdx[i] {
+				fbs = append(fbs, m)
+			}
 		}
-		return picked, nil, hostFamily, nil
+		return picked, fbs, hostFamily, nil
 	}
 
 	primary := ic.cfg.Models[0]
@@ -862,9 +911,9 @@ func buildDiscoveryReasoningMerge(
 	combinedOpps = append(combinedOpps, dRes.Opportunities...)
 	combinedRisks = append(combinedRisks, dRes.EvolutionRisks...)
 
-	totalPruned := 0
+	baseStaticPruned := 0
 	if dRes.Summary != nil && dRes.Summary.PrunedLowValueCount > 0 {
-		totalPruned = dRes.Summary.PrunedLowValueCount
+		baseStaticPruned = dRes.Summary.PrunedLowValueCount
 	}
 	for _, oc := range outcomes {
 		if oc.err != nil {
@@ -874,7 +923,6 @@ func buildDiscoveryReasoningMerge(
 			continue
 		}
 		succeeded = append(succeeded, oc)
-		totalPruned += oc.merged.ModelPrunedCount
 		combinedOpps = append(combinedOpps, oc.merged.Opportunities...)
 		combinedRisks = append(combinedRisks, oc.merged.EvolutionRisks...)
 		allWarnings = appendUniqueWarnings(allWarnings, oc.warnings...)
@@ -892,17 +940,53 @@ func buildDiscoveryReasoningMerge(
 	}
 
 	validOpps, _ := intel.ValidateAndRankOpportunities(liveSB, graph, combinedOpps, 100)
-	prunedOpps, prunedCount := intel.PruneLowValueOpportunities(validOpps, dOpts.MaxOpportunities)
+	prunedOpps, finalPrunedOppKeys := intel.PruneLowValueOpportunitiesDetailed(validOpps, dOpts.MaxOpportunities)
 	var validRisks []types.DiscoveryOpportunity
-	prunedRiskCount := 0
+	var finalPrunedRiskKeys []string
 	if dOpts.IncludeEvolutionRisks {
 		validRisks, _ = intel.ValidateAndRankOpportunities(liveSB, graph, combinedRisks, 100)
-		validRisks, prunedRiskCount = intel.PruneLowValueEvolutionRisks(validRisks, dOpts.MaxOpportunities)
+		validRisks, finalPrunedRiskKeys = intel.PruneLowValueEvolutionRisksDetailed(validRisks, dOpts.MaxOpportunities)
 	}
 	finalRes := dRes
 	finalRes.Opportunities = prunedOpps
 	finalRes.EvolutionRisks = validRisks
-	finalRes.Summary = intel.BuildDiscoveryRankingSummary(finalRes.Opportunities, finalRes.EvolutionRisks, totalPruned+prunedCount+prunedRiskCount)
+
+	survivingKeys := make(map[string]bool, len(finalRes.Opportunities)+len(finalRes.EvolutionRisks))
+	for _, opp := range finalRes.Opportunities {
+		survivingKeys["opp:"+intel.DiscoveryClaimKey(opp)] = true
+	}
+	for _, risk := range finalRes.EvolutionRisks {
+		survivingKeys["risk:"+intel.DiscoveryClaimKey(risk)] = true
+	}
+
+	uniquePrunedKeys := make(map[string]bool, len(finalPrunedOppKeys)+len(finalPrunedRiskKeys))
+	for _, k := range finalPrunedOppKeys {
+		if k != "" && !survivingKeys[k] {
+			uniquePrunedKeys[k] = true
+		}
+	}
+	for _, k := range finalPrunedRiskKeys {
+		if k != "" && !survivingKeys[k] {
+			uniquePrunedKeys[k] = true
+		}
+	}
+	unkeyedModelPruned := 0
+	for _, oc := range succeeded {
+		if len(oc.merged.ModelPrunedKeys) > 0 {
+			for _, k := range oc.merged.ModelPrunedKeys {
+				if k != "" && !survivingKeys[k] {
+					uniquePrunedKeys[k] = true
+				}
+			}
+		} else if oc.merged.ModelPrunedCount > 0 {
+			unkeyedModelPruned += oc.merged.ModelPrunedCount
+		}
+	}
+	finalRes.Summary = intel.BuildDiscoveryRankingSummary(
+		finalRes.Opportunities,
+		finalRes.EvolutionRisks,
+		baseStaticPruned+len(uniquePrunedKeys)+unkeyedModelPruned,
+	)
 
 	staticCount := 0
 	modelCount := 0
@@ -913,10 +997,7 @@ func buildDiscoveryReasoningMerge(
 			staticCount++
 		}
 	}
-	mode := "single_model"
-	if len(succeeded) >= 2 {
-		mode = "independent_multi_model"
-	}
+	mode := reasoningModeForAnalyses(analyses)
 	depthLabel := string(req.ReasoningDepth)
 	if depthLabel == "" {
 		depthLabel = string(types.WorkflowDepthStandard)
@@ -1222,10 +1303,7 @@ func buildUnderstandingSummary(
 	analyses []types.ModelIndependentAnalysis,
 	reusedCache bool,
 ) *types.ModelReasoningSummary {
-	mode := "single_model"
-	if len(analyses) >= 2 {
-		mode = "independent_multi_model"
-	}
+	mode := reasoningModeForAnalyses(analyses)
 	depthLabel := string(req.ReasoningDepth)
 	if depthLabel == "" {
 		depthLabel = string(types.WorkflowDepthStandard)
@@ -1424,10 +1502,7 @@ func buildImpactSummary(
 	analyses []types.ModelIndependentAnalysis,
 	reusedCache bool,
 ) *types.ModelReasoningSummary {
-	mode := "single_model"
-	if len(analyses) >= 2 {
-		mode = "independent_multi_model"
-	}
+	mode := reasoningModeForAnalyses(analyses)
 	depthLabel := string(req.ReasoningDepth)
 	if depthLabel == "" {
 		depthLabel = string(types.WorkflowDepthStandard)

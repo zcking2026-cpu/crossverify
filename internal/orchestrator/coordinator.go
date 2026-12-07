@@ -113,10 +113,19 @@ func newRoundCoordinator(
 }
 
 func adoptBaselineIntoCollab(collabStore *session.CollabStore, auditID string, adopted *types.AnalysisBaseline, initialState types.CollaborationState) error {
+	return adoptBaselineIntoCollabIfLive(nil, collabStore, auditID, adopted, initialState)
+}
+
+func adoptBaselineIntoCollabIfLive(store *session.Store, collabStore *session.CollabStore, auditID string, adopted *types.AnalysisBaseline, initialState types.CollaborationState) error {
 	if collabStore == nil || adopted == nil {
 		return nil
 	}
 	_, err := collabStore.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+		if store != nil {
+			if err := ensureLiveSessionInStore(store, auditID); err != nil {
+				return err
+			}
+		}
 		if strings.TrimSpace(cs.ActiveBaselineID) == "" {
 			cs.ActiveBaselineID = adopted.ID
 		}
@@ -638,7 +647,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 
 				// Lock order: idempotency.lock -> (audit.lock released by SaveNew) -> collab.lock.
 				if adoptedBaseline != nil {
-					if berr := adoptBaselineIntoCollab(rc.collabStore, claimedAuditID, adoptedBaseline, types.CollabReviewRunning); berr != nil {
+					if berr := adoptBaselineIntoCollabIfLive(rc.store, rc.collabStore, claimedAuditID, adoptedBaseline, types.CollabReviewRunning); berr != nil {
 						adoptErr = fmt.Errorf("adopt baseline %q into audit %s: %w", adoptedBaseline.ID, claimedAuditID, berr)
 					}
 				}
@@ -706,7 +715,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		}
 		rc.jobs.ClearFailedSave(auditID)
 		if adoptedBaseline != nil {
-			if berr := adoptBaselineIntoCollab(rc.collabStore, auditID, adoptedBaseline, types.CollabReviewRunning); berr != nil {
+			if berr := adoptBaselineIntoCollabIfLive(rc.store, rc.collabStore, auditID, adoptedBaseline, types.CollabReviewRunning); berr != nil {
 				adoptErr = fmt.Errorf("adopt baseline %q into audit %s: %w", adoptedBaseline.ID, auditID, berr)
 			}
 		}

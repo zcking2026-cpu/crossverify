@@ -693,6 +693,7 @@ func SyncGraph(
 		}
 
 		goModPath := ""
+		var goLocalReplaces map[string]string
 		goModChanged := false
 		goModContextKnown := false
 		goModSeen := false
@@ -719,6 +720,7 @@ func SyncGraph(
 				break
 			}
 			goModPath = ParseGoModModulePath(data)
+			goLocalReplaces = ParseGoModLocalReplaces(data)
 			goModContextKnown = true
 			cr := cachedRead{
 				sha:      sha,
@@ -736,30 +738,33 @@ func SyncGraph(
 					reusedFiles[relSlash] = true
 				} else {
 					goModChanged = true
-					extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+					extractedFiles[relSlash] = extractFileWithGoContext(relSlash, data, goModPath, goLocalReplaces)
 				}
 			} else {
-				extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+				extractedFiles[relSlash] = extractFileWithGoContext(relSlash, data, goModPath, goLocalReplaces)
 			}
 			break
 		}
 		if !goModSeen {
 			if !truncated {
 				goModPath = ""
+				goLocalReplaces = nil
 				goModContextKnown = true
 				if hadExistingGoMod {
 					goModChanged = true
 				}
 			} else if !sb.IsSensitivePath("go.mod") {
-				data, _, _, _, rerr := sb.ReadWorkspaceBytes("go.mod")
+				data, sha, _, _, rerr := sb.ReadWorkspaceBytes("go.mod")
 				if rerr == nil {
 					goModPath = ParseGoModModulePath(data)
+					goLocalReplaces = ParseGoModLocalReplaces(data)
 					goModContextKnown = true
-					if !hadExistingGoMod || findExistingGoModulePath(workingExisting) != goModPath {
+					if !hadExistingGoMod || findExistingGoModulePath(workingExisting) != goModPath || workingExisting.Files["go.mod"].ContentSHA256 != sha {
 						goModChanged = true
 					}
 				} else if errors.Is(rerr, os.ErrNotExist) {
 					goModPath = ""
+					goLocalReplaces = nil
 					goModContextKnown = true
 					if hadExistingGoMod {
 						goModChanged = true
@@ -769,7 +774,7 @@ func SyncGraph(
 		}
 		currentGoModCtx := ""
 		if goModContextKnown {
-			currentGoModCtx = canonicalGoModuleContext(goModPath)
+			currentGoModCtx = canonicalGoModuleContextWithReplaces(goModPath, goLocalReplaces)
 		}
 
 		for _, entry := range entries {
@@ -806,7 +811,7 @@ func SyncGraph(
 				size:     info.Size(),
 				modTime:  info.ModTime().UnixNano(),
 			}
-			extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+			extractedFiles[relSlash] = extractFileWithGoContext(relSlash, data, goModPath, goLocalReplaces)
 		}
 
 		// Hint-only sync has no post-scan final manifest check, so enumeration is NEVER authoritative:
@@ -863,6 +868,7 @@ func SyncGraph(
 
 		readMismatch := false
 		goModPath := ""
+		var goLocalReplaces map[string]string
 		goModChanged := false
 		goModContextKnown := false
 		goModSeen := false
@@ -890,6 +896,7 @@ func SyncGraph(
 			}
 			capturedManifest[relSlash] = sha
 			goModPath = ParseGoModModulePath(data)
+			goLocalReplaces = ParseGoModLocalReplaces(data)
 			goModContextKnown = true
 			cr := cachedRead{
 				sha:      sha,
@@ -907,30 +914,33 @@ func SyncGraph(
 					reusedFiles[relSlash] = true
 				} else {
 					goModChanged = true
-					extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+					extractedFiles[relSlash] = extractFileWithGoContext(relSlash, data, goModPath, goLocalReplaces)
 				}
 			} else {
-				extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+				extractedFiles[relSlash] = extractFileWithGoContext(relSlash, data, goModPath, goLocalReplaces)
 			}
 			break
 		}
 		if !goModSeen {
 			if !truncated {
 				goModPath = ""
+				goLocalReplaces = nil
 				goModContextKnown = true
 				if hadExistingGoMod {
 					goModChanged = true
 				}
 			} else if !sb.IsSensitivePath("go.mod") {
-				data, _, _, _, rerr := sb.ReadWorkspaceBytes("go.mod")
+				data, sha, _, _, rerr := sb.ReadWorkspaceBytes("go.mod")
 				if rerr == nil {
 					goModPath = ParseGoModModulePath(data)
+					goLocalReplaces = ParseGoModLocalReplaces(data)
 					goModContextKnown = true
-					if !hadExistingGoMod || findExistingGoModulePath(workingExisting) != goModPath {
+					if !hadExistingGoMod || findExistingGoModulePath(workingExisting) != goModPath || workingExisting.Files["go.mod"].ContentSHA256 != sha {
 						goModChanged = true
 					}
 				} else if errors.Is(rerr, os.ErrNotExist) {
 					goModPath = ""
+					goLocalReplaces = nil
 					goModContextKnown = true
 					if hadExistingGoMod {
 						goModChanged = true
@@ -940,7 +950,7 @@ func SyncGraph(
 		}
 		currentGoModCtx := ""
 		if goModContextKnown {
-			currentGoModCtx = canonicalGoModuleContext(goModPath)
+			currentGoModCtx = canonicalGoModuleContextWithReplaces(goModPath, goLocalReplaces)
 		}
 
 		for _, entry := range entries {
@@ -984,7 +994,7 @@ func SyncGraph(
 				reusedFiles[relSlash] = true
 				continue
 			}
-			extractedFiles[relSlash] = ExtractFile(relSlash, data, goModPath)
+			extractedFiles[relSlash] = extractFileWithGoContext(relSlash, data, goModPath, goLocalReplaces)
 		}
 
 		if opts.BeforeFinalManifestCheck != nil {
@@ -1163,12 +1173,21 @@ func findExistingGoModulePath(g *types.ProjectKnowledgeGraph) string {
 	if g == nil {
 		return ""
 	}
+	fallbackPath := ""
+	fallbackMod := ""
 	for _, n := range g.Nodes {
 		if n.Kind == types.NodeProject && n.Metadata["ecosystem"] == "go" && n.Metadata["module_path"] != "" {
-			return n.Metadata["module_path"]
+			normPath := normalizeSlashPath(n.Path)
+			if normPath == "go.mod" {
+				return n.Metadata["module_path"]
+			}
+			if fallbackMod == "" || normPath < fallbackPath {
+				fallbackPath = normPath
+				fallbackMod = n.Metadata["module_path"]
+			}
 		}
 	}
-	return ""
+	return fallbackMod
 }
 
 // SummarizeGraph returns compact counts and freshness metadata for a ProjectKnowledgeGraph.

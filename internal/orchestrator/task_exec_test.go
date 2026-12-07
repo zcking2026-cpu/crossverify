@@ -3992,3 +3992,271 @@ func TestPhase6CollaborativeRoutineEditsVsRestrictedPathsConfirmation(t *testing
 		}
 	})
 }
+
+// TestPhase6Audit2F001PersistedReadOnlyAuditBlocksTaskExecutionAndUpdatesPermissionSummary
+// verifies that when operator config enables collaborative writes (mode=collaborative,
+// allow_writes=true), an audit persisted with Read-only (advisory) autonomy mode strictly
+// propagates Read-only into task planning, execution, resume, MCP rollback, and
+// PermissionSummary (list/get/plan).
+func TestPhase6Audit2F001PersistedReadOnlyAuditBlocksTaskExecutionAndUpdatesPermissionSummary(t *testing.T) {
+	ctx := context.Background()
+
+	setupPersistedReadOnlyAudit := func(t *testing.T, startReqMode string, mutateSession func(*persistence.Session)) (*Service, *session.Store, string, string, string, types.ImprovementTask) {
+		t.Helper()
+		sessionsDir := t.TempDir()
+		store, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() string { return \"bug_v1\" }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+
+		cfg := testConfig()
+		cfg.Autonomy.Mode = config.AutonomyModeCollaborative
+		cfg.Autonomy.AllowWrites = true
+
+		reg := engine.NewRegistry()
+		reg.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				ev := []types.FileEvidence{testFileEvidence(t, ws, "app.go", 1, 2)}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "bug_v1 present in app.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "fix bug_v1", Status: "MISSING", Evidence: "app.go:1-2"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Location: "app.go:2",
+						Summary:  "Returns buggy bug_v1",
+						Evidence: "return \"bug_v1\"",
+						Status:   types.StatusOpen,
+					}},
+				}
+				return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+			},
+		})
+
+		svc := New(cfg, store, reg, prompts.NewBuilder(""))
+		origAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Read-only audit under writable collaborative operator",
+			AuditType:     types.AuditGeneralArtifact,
+			ArtifactPaths: []string{"app.go"},
+			AutonomyMode:  startReqMode,
+			CallerFamily:  "anthropic",
+			Models:        []string{"codex-gpt"},
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil || origAudit.Verdict != types.VerdictFail {
+			t.Fatalf("StartAudit: resp=%+v err=%v", origAudit, err)
+		}
+		if mutateSession != nil {
+			if _, err := store.Update(origAudit.AuditID, func(s *persistence.Session) error {
+				mutateSession(s)
+				return nil
+			}); err != nil {
+				t.Fatalf("store.Update: %v", err)
+			}
+		}
+
+		decResp, err := svc.Decide(ctx, transport.DecideRequest{
+			Action:     "record",
+			AuditID:    origAudit.AuditID,
+			FindingIDs: []string{"F-001"},
+			Outcome:    types.DecisionAccept,
+			Rationale:  "Track fix task for app.go",
+		})
+		if err != nil || decResp.Decision == nil {
+			t.Fatalf("Decide: resp=%+v err=%v", decResp, err)
+		}
+
+		created, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "create",
+			AuditID:          origAudit.AuditID,
+			Title:            "Fix bug_v1 in app.go",
+			DecisionID:       decResp.Decision.ID,
+			FindingIDs:       []string{"F-001"},
+			AffectedFiles:    []string{"app.go"},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+		})
+		if err != nil || created.Task == nil {
+			t.Fatalf("Tasks(create): resp=%+v err=%v", created, err)
+		}
+		return svc, store, sessionsDir, ws, origAudit.AuditID, *created.Task
+	}
+
+	assertReadOnlySummary := func(t *testing.T, label, summary string) {
+		t.Helper()
+		if !strings.Contains(summary, "Read-only (mode=advisory)") {
+			t.Fatalf("%s PermissionSummary expected Read-only (mode=advisory), got %q", label, summary)
+		}
+		if strings.Contains(summary, "Collaborative Development (writes enabled)") {
+			t.Fatalf("%s PermissionSummary leaked writable collaborative mode: %q", label, summary)
+		}
+	}
+
+	t.Run("request_and_workflow_plan_advisory", func(t *testing.T) {
+		svc, _, sessionsDir, ws, auditID, task := setupPersistedReadOnlyAudit(t, config.AutonomyModeAdvisory, nil)
+		origBytes, err := os.ReadFile(filepath.Join(ws, "app.go"))
+		if err != nil {
+			t.Fatalf("read app.go: %v", err)
+		}
+
+		// 1. list and get PermissionSummary MUST report Read-only (mode=advisory).
+		listResp, err := svc.Tasks(ctx, transport.TasksRequest{Action: "list", AuditID: auditID})
+		if err != nil {
+			t.Fatalf("Tasks(list): %v", err)
+		}
+		assertReadOnlySummary(t, "list", listResp.PermissionSummary)
+
+		getResp, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+		if err != nil {
+			t.Fatalf("Tasks(get): %v", err)
+		}
+		assertReadOnlySummary(t, "get", getResp.PermissionSummary)
+
+		// 2. plan succeeds read-only, persists effective AutonomyMode="advisory", reports Read-only summary, and creates no locks.
+		edits := []types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"}}
+		planResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "plan",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits:            edits,
+			AutonomyMode:     config.AutonomyModeAutonomous, // must NOT escalate above persisted advisory!
+			Reason:           "Plan read-only patch on advisory audit",
+		})
+		if err != nil {
+			t.Fatalf("Tasks(plan) on persisted advisory audit should succeed read-only: %v", err)
+		}
+		if planResp.ActiveExecution == nil || planResp.ActiveExecution.AutonomyMode != config.AutonomyModeAdvisory {
+			t.Fatalf("expected planned ActiveExecution.AutonomyMode=%q, got %+v", config.AutonomyModeAdvisory, planResp.ActiveExecution)
+		}
+		assertReadOnlySummary(t, "plan", planResp.PermissionSummary)
+		if _, err := os.Stat(filepath.Join(sessionsDir, "locks")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("plan on persisted advisory audit created locks dir: %v", err)
+		}
+
+		// 3. execute MUST fail closed with Read-only/advisory error regardless of requested mode.
+		for _, reqMode := range []string{"", config.AutonomyModeCollaborative, config.AutonomyModeAutonomous} {
+			_, err := svc.Tasks(ctx, transport.TasksRequest{
+				Action:           "execute",
+				AuditID:          auditID,
+				TaskID:           planResp.Task.ID,
+				ExpectedRevision: planResp.Task.Revision,
+				AutonomyMode:     reqMode,
+			})
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), "read-only") || !strings.Contains(strings.ToLower(err.Error()), "advisory") {
+				t.Fatalf("Tasks(execute, reqMode=%q) on persisted advisory audit must fail closed with Read-only/advisory error, got %v", reqMode, err)
+			}
+		}
+
+		// 4. Pause the planned attempt, then verify resume MUST fail closed with Read-only/advisory error.
+		pausedResp, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "pause",
+			AuditID:          auditID,
+			TaskID:           planResp.Task.ID,
+			ExpectedRevision: planResp.Task.Revision,
+			AttemptID:        planResp.ActiveExecution.AttemptID,
+		})
+		if err != nil {
+			t.Fatalf("Tasks(pause): %v", err)
+		}
+		assertReadOnlySummary(t, "pause", pausedResp.PermissionSummary)
+		for _, reqMode := range []string{"", config.AutonomyModeCollaborative, config.AutonomyModeAutonomous} {
+			_, err := svc.Tasks(ctx, transport.TasksRequest{
+				Action:       "resume",
+				AuditID:      auditID,
+				TaskID:       pausedResp.Task.ID,
+				AttemptID:    pausedResp.ActiveExecution.AttemptID,
+				AutonomyMode: reqMode,
+			})
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), "read-only") || !strings.Contains(strings.ToLower(err.Error()), "advisory") {
+				t.Fatalf("Tasks(resume, reqMode=%q) on persisted advisory audit must fail closed with Read-only/advisory error, got %v", reqMode, err)
+			}
+		}
+
+		// 5. MCP rollback (non-operator) MUST also fail closed with Read-only/advisory error.
+		for _, reqMode := range []string{"", config.AutonomyModeAutonomous} {
+			_, err := svc.Tasks(ctx, transport.TasksRequest{
+				Action:       "rollback",
+				AuditID:      auditID,
+				TaskID:       pausedResp.Task.ID,
+				AutonomyMode: reqMode,
+			})
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), "read-only") || !strings.Contains(strings.ToLower(err.Error()), "advisory") {
+				t.Fatalf("Tasks(rollback, reqMode=%q) on persisted advisory audit must fail closed with Read-only/advisory error, got %v", reqMode, err)
+			}
+		}
+
+		afterBytes, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if string(afterBytes) != string(origBytes) {
+			t.Fatalf("persisted advisory audit modified app.go: got %q", afterBytes)
+		}
+		if _, err := os.Stat(filepath.Join(sessionsDir, "locks")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rejected execute/resume/rollback created locks dir: %v", err)
+		}
+	})
+
+	t.Run("workflow_plan_only_advisory", func(t *testing.T) {
+		svc, _, _, ws, auditID, task := setupPersistedReadOnlyAudit(t, "", func(s *persistence.Session) {
+			s.Request.AutonomyMode = ""
+			s.WorkflowPlan = &types.EffectiveWorkflowPlan{
+				PlanVersion:           types.CurrentWorkflowPlanVersion,
+				EffectiveAutonomyMode: config.AutonomyModeAdvisory,
+			}
+		})
+		listResp, err := svc.Tasks(ctx, transport.TasksRequest{Action: "list", AuditID: auditID})
+		if err != nil {
+			t.Fatalf("Tasks(list): %v", err)
+		}
+		assertReadOnlySummary(t, "workflow_plan_only list", listResp.PermissionSummary)
+
+		edits := []types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"}}
+		if _, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits:            edits,
+		}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "advisory") {
+			t.Fatalf("expected execute rejected when only WorkflowPlan.EffectiveAutonomyMode=advisory, got %v", err)
+		}
+		afterBytes, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if !strings.Contains(string(afterBytes), "bug_v1") {
+			t.Fatalf("workflow_plan_only advisory modified app.go: %q", afterBytes)
+		}
+	})
+
+	t.Run("request_only_advisory_without_workflow_plan", func(t *testing.T) {
+		svc, _, _, ws, auditID, task := setupPersistedReadOnlyAudit(t, "", func(s *persistence.Session) {
+			s.Request.AutonomyMode = config.AutonomyModeAdvisory
+			s.WorkflowPlan = nil
+		})
+		getResp, err := svc.Tasks(ctx, transport.TasksRequest{Action: "get", AuditID: auditID, TaskID: task.ID})
+		if err != nil {
+			t.Fatalf("Tasks(get): %v", err)
+		}
+		assertReadOnlySummary(t, "request_only get", getResp.PermissionSummary)
+
+		edits := []types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"}}
+		if _, err := svc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          auditID,
+			TaskID:           task.ID,
+			ExpectedRevision: task.Revision,
+			Edits:            edits,
+		}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "advisory") {
+			t.Fatalf("expected execute rejected when only Request.AutonomyMode=advisory, got %v", err)
+		}
+		afterBytes, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+		if !strings.Contains(string(afterBytes), "bug_v1") {
+			t.Fatalf("request_only advisory modified app.go: %q", afterBytes)
+		}
+	})
+}

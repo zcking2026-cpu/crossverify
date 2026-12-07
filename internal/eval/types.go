@@ -357,10 +357,14 @@ type IndependentRegressionSpec struct {
 type IndependentProjectManifest struct {
 	ProjectID            string                      `json:"project_id"`
 	Language             string                      `json:"language"`
+	SourceKind           string                      `json:"source_kind,omitempty"`
 	Description          string                      `json:"description"`
+	LivePackages         []string                    `json:"live_packages,omitempty"`
 	ControlFiles         []string                    `json:"control_files"`
 	ImpactTargetFiles    []string                    `json:"impact_target_files"`
+	ImpactProposal       string                      `json:"impact_proposal,omitempty"`
 	ExpectedBlastModules []string                    `json:"expected_blast_modules"`
+	RegressionTargetFile string                      `json:"regression_target_file,omitempty"`
 	Targets              []IndependentTargetSpec     `json:"targets"`
 	RecommendationOracle []RecommendationOracleRule  `json:"recommendation_oracle"`
 	Regressions          []IndependentRegressionSpec `json:"regressions"`
@@ -417,4 +421,6 @@ type IndependentIntelligenceReport struct {
 	RegressionDetectionRate       float64                    `json:"regression_detection_rate"`
 	TotalCostUSD                  float64                    `json:"total_cost_usd"`
 	TotalLatencyMs                int64                      `json:"total_latency_ms"`
+	GateCoverage                  string                     `json:"gate_coverage,omitempty"`
+	Limitations                   []string                   `json:"limitations,omitempty"`
 }

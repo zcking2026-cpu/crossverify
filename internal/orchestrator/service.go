@@ -23,12 +23,14 @@ import (
 // orchestratorTestSeams holds mutex-guarded mutable test-only hooks shared between
 // Service and internal orchestrator components without introducing a Service reference cycle.
 type orchestratorTestSeams struct {
-	mu                                      sync.RWMutex
-	cancelWaitTimeoutVal                    time.Duration
-	onPostRoundValidationFn                 func(auditID string)
-	onReverifyPrepFn                        func(auditID string)
-	onCancelBeforeReloadFn                  func(auditID string)
-	onBeforeStartupFinalizePromotedLeaseFn  func(wsHash, auditID, taskID, attemptID string)
+	mu                                     sync.RWMutex
+	cancelWaitTimeoutVal                   time.Duration
+	onPostRoundValidationFn                func(auditID string)
+	onBeforePostRoundCollabSyncFn          func(auditID string)
+	onReverifyPrepFn                       func(auditID string)
+	onCancelBeforeReloadFn                 func(auditID string)
+	onCancelBeforeCollabUpdateFn           func(auditID string)
+	onBeforeStartupFinalizePromotedLeaseFn func(wsHash, auditID, taskID, attemptID string)
 }
 
 func (s *orchestratorTestSeams) setCancelWaitTimeout(d time.Duration) {
@@ -59,6 +61,21 @@ func (s *orchestratorTestSeams) fireOnPostRoundValidation(auditID string) {
 	}
 }
 
+func (s *orchestratorTestSeams) setOnBeforePostRoundCollabSync(fn func(string)) {
+	s.mu.Lock()
+	s.onBeforePostRoundCollabSyncFn = fn
+	s.mu.Unlock()
+}
+
+func (s *orchestratorTestSeams) fireOnBeforePostRoundCollabSync(auditID string) {
+	s.mu.RLock()
+	fn := s.onBeforePostRoundCollabSyncFn
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(auditID)
+	}
+}
+
 func (s *orchestratorTestSeams) setOnReverifyPrep(fn func(string)) {
 	s.mu.Lock()
 	s.onReverifyPrepFn = fn
@@ -83,6 +100,21 @@ func (s *orchestratorTestSeams) setOnCancelBeforeReload(fn func(string)) {
 func (s *orchestratorTestSeams) fireOnCancelBeforeReload(auditID string) {
 	s.mu.RLock()
 	fn := s.onCancelBeforeReloadFn
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(auditID)
+	}
+}
+
+func (s *orchestratorTestSeams) setOnCancelBeforeCollabUpdate(fn func(string)) {
+	s.mu.Lock()
+	s.onCancelBeforeCollabUpdateFn = fn
+	s.mu.Unlock()
+}
+
+func (s *orchestratorTestSeams) fireOnCancelBeforeCollabUpdate(auditID string) {
+	s.mu.RLock()
+	fn := s.onCancelBeforeCollabUpdateFn
 	s.mu.RUnlock()
 	if fn != nil {
 		fn(auditID)
@@ -170,6 +202,7 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		seams.fireOnPostRoundValidation,
 	)
 	dispatcher.setProfileStore(profileStore)
+	dispatcher.setOnBeforePostRoundCollabSync(seams.fireOnBeforePostRoundCollabSync)
 	coordinator := newRoundCoordinator(
 		cfg,
 		store,
@@ -861,7 +894,11 @@ func (s *Service) CancelWithRequest(req transport.CancelRequest) (*transport.Aud
 					if s.discuss != nil {
 						s.discuss.CancelActiveAttempt(auditID, targetCollabAttempt)
 					}
+					s.fireOnCancelBeforeCollabUpdate(auditID)
 					released, rerr := s.collabStore.ReleaseCollabAttempt(auditID, targetCollabAttempt, "cancelled", "cancelled by user", func(st *persistence.CollabState) error {
+						if err := ensureLiveSessionInStore(s.store, auditID); err != nil {
+							return err
+						}
 						st.CollaborationState = types.CollabCancelled
 						return nil
 					})
@@ -871,14 +908,23 @@ func (s *Service) CancelWithRequest(req transport.CancelRequest) (*transport.Aud
 						if reloaded, lerr := s.collabStore.Load(auditID); lerr == nil && reloaded != nil {
 							cs = reloaded
 						}
+					} else if errors.Is(rerr, os.ErrNotExist) {
+						// Audit retired by Session GC before collab cancellation; never recreate sidecar.
 					} else if rerr != nil {
 						return nil, fmt.Errorf("cancel active collaboration attempt %s: %w", targetCollabAttempt, rerr)
 					}
 				}
 			} else if cs.ActiveAttempt == nil && resp.Status == types.JobCancelled && (cs.CollaborationState == "" || cs.CollaborationState == types.CollabReviewRunning) {
+				s.fireOnCancelBeforeCollabUpdate(auditID)
 				if updated, uerr := s.collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+					if err := ensureLiveSessionInStore(s.store, auditID); err != nil {
+						return err
+					}
 					if st.ActiveAttempt != nil {
-						return nil
+						return errTxNoChange
+					}
+					if st.CollaborationState != "" && st.CollaborationState != types.CollabReviewRunning {
+						return errTxNoChange
 					}
 					st.CollaborationState = types.CollabCancelled
 					return nil

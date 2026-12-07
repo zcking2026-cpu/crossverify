@@ -1610,3 +1610,756 @@ func TestIntelModelReasoningPreservesPrunedLowValueCountF005(t *testing.T) {
 		t.Fatalf("buildDiscoveryReasoningMerge Summary.PrunedLowValueCount = %+v, want 6", finalMerged.Summary)
 	}
 }
+
+func TestIntelModelReasoningPrunedCountOverlapAndDedupF003(t *testing.T) {
+	setupWorkspace := func(t *testing.T) string {
+		t.Helper()
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "pkg", "app"), 0o755); err != nil {
+			t.Fatalf("mkdir pkg/app: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f003overlap\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "pkg", "app", "app.go"), []byte("package app\n\nfunc Run() int { return 1 }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+		return ws
+	}
+
+	makeRiskJSON := func(id, title string, lowValue bool) string {
+		if lowValue {
+			return fmt.Sprintf(`{
+  "opportunities": [],
+  "evolution_risks": [
+    {
+      "id": %q,
+      "title": %q,
+      "perspective": "architecture",
+      "evolution_category": "concurrency",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Minor speculative concurrency note.",
+      "why_it_matters": "Low likelihood edge case.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Negligible impact.",
+      "recommended_solution": "Defer until needed.",
+      "estimated_cost": "High (5 days).",
+      "expected_benefit": "Minimal gain.",
+      "assumptions": ["Unlikely future concurrent callers"],
+      "user_value": 1,
+      "engineering_impact": 1,
+      "implementation_cost": 5,
+      "technical_risk": 5,
+      "confidence": 0.1
+    }
+  ]
+}`, id, title)
+		}
+		return fmt.Sprintf(`{
+  "opportunities": [],
+  "evolution_risks": [
+    {
+      "id": %q,
+      "title": %q,
+      "perspective": "architecture",
+      "evolution_category": "concurrency",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Shared state synchronization plan for Run.",
+      "why_it_matters": "Future parallel callers will race on mutable package state.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Data races under parallel traffic.",
+      "recommended_solution": "Isolate mutable state behind mutex or worker.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Prevents future race conditions.",
+      "assumptions": ["Concurrent callers will be introduced"],
+      "user_value": 4,
+      "engineering_impact": 5,
+      "implementation_cost": 2,
+      "technical_risk": 2,
+      "confidence": 0.85
+    }
+  ]
+}`, id, title)
+	}
+
+	newTwoModelService := func(t *testing.T, gptContent, geminiContent string) (*Service, *atomic.Int32, *config.Config) {
+		t.Helper()
+		var totalHTTPCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			totalHTTPCalls.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			var wire struct {
+				Model    string `json:"model"`
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.Unmarshal(raw, &wire)
+			isRebuttal := false
+			for _, m := range wire.Messages {
+				if strings.Contains(m.Content, "# Bounded Evidence Rebuttal") {
+					isRebuttal = true
+					break
+				}
+			}
+			content := gptContent
+			switch {
+			case isRebuttal:
+				content = `{"rebuttals":[]}`
+			case wire.Model == "gemini-rev":
+				content = geminiContent
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": content},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		store, err := session.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		cfg := config.DefaultConfig()
+		cfg.Providers = map[string]config.ProviderConfig{
+			"mockprov": {
+				Type:                  config.ProviderTypeOpenAICompat,
+				BaseURL:               srv.URL,
+				APIKey:                "test-key",
+				APIFormat:             config.APIFormatOpenAIChat,
+				RequestTimeoutSeconds: 5,
+			},
+		}
+		cfg.Models = []types.ModelConfig{
+			{
+				Alias:     "openai-rev",
+				Family:    "openai",
+				Engine:    "multi-provider",
+				Provider:  "mockprov",
+				Model:     "gpt-rev",
+				APIFormat: config.APIFormatOpenAIChat,
+				Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+			},
+			{
+				Alias:     "gemini-rev",
+				Family:    "google",
+				Engine:    "multi-provider",
+				Provider:  "mockprov",
+				Model:     "gemini-rev",
+				APIFormat: config.APIFormatOpenAIChat,
+				Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+			},
+		}
+		eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+		reg := engine.NewRegistry()
+		eng.RegisterAliases(reg)
+		return New(cfg, store, reg, prompts.NewBuilder("")), &totalHTTPCalls, cfg
+	}
+
+	t.Run("returned_substantive_risk_not_counted_as_pruned_live_and_cached", func(t *testing.T) {
+		ws := setupWorkspace(t)
+		gptLow := makeRiskJSON("risk:low-a", "Shared concurrency bottleneck", true)
+		geminiHigh := makeRiskJSON("risk:high-b", "  SHARED Concurrency Bottleneck  ", false)
+		svc, calls, _ := newTwoModelService(t, gptLow, geminiHigh)
+
+		includeEvo := true
+		staticResp, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+			Action:                transport.ProjectActionDiscover,
+			WorkspacePath:         ws,
+			Perspectives:          []string{string(types.PerspectiveArchitecture)},
+			IncludeEvolutionRisks: &includeEvo,
+			MaxOpportunities:      10,
+			CallerFamily:          "anthropic",
+			UseModel:              false,
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("static discover: %v", err)
+		}
+		staticPruned := 0
+		if staticResp.DiscoverySummary != nil {
+			staticPruned = staticResp.DiscoverySummary.PrunedLowValueCount
+		}
+
+		deepReq := transport.ProjectRequest{
+			Action:                transport.ProjectActionDiscover,
+			WorkspacePath:         ws,
+			Perspectives:          []string{string(types.PerspectiveArchitecture)},
+			IncludeEvolutionRisks: &includeEvo,
+			MaxOpportunities:      10,
+			CallerFamily:          "anthropic",
+			UseModel:              true,
+			ReasoningDepth:        types.WorkflowDepthDeep,
+			CostBudgetUSD:         5.0,
+			Detail:                "full",
+		}
+
+		liveResp, err := svc.ProjectWithHost(context.Background(), deepReq, "", nil)
+		if err != nil {
+			t.Fatalf("live deep discover: %v", err)
+		}
+		if liveResp.ModelReasoning == nil || liveResp.ModelReasoning.ReusedCachedSynthesis {
+			t.Fatalf("expected fresh live synthesis, got %+v", liveResp.ModelReasoning)
+		}
+		foundReturned := false
+		for _, r := range liveResp.EvolutionRisks {
+			if r.ID == "risk:high-b" {
+				foundReturned = true
+				break
+			}
+		}
+		if !foundReturned {
+			t.Fatalf("expected substantive risk:high-b to survive in EvolutionRisks, got %+v", liveResp.EvolutionRisks)
+		}
+		if liveResp.DiscoverySummary == nil || liveResp.DiscoverySummary.PrunedLowValueCount != staticPruned {
+			t.Fatalf("live PrunedLowValueCount = %+v, want %d (must NOT count returned risk as pruned)", liveResp.DiscoverySummary, staticPruned)
+		}
+
+		callsAfterLive := calls.Load()
+		cachedResp, err := svc.ProjectWithHost(context.Background(), deepReq, "", nil)
+		if err != nil {
+			t.Fatalf("cached deep discover: %v", err)
+		}
+		if calls.Load() != callsAfterLive {
+			t.Fatalf("expected 0 extra HTTP calls on cached replay, before=%d after=%d", callsAfterLive, calls.Load())
+		}
+		if cachedResp.ModelReasoning == nil || !cachedResp.ModelReasoning.ReusedCachedSynthesis {
+			t.Fatalf("expected ReusedCachedSynthesis=true, got %+v", cachedResp.ModelReasoning)
+		}
+		if cachedResp.DiscoverySummary == nil || cachedResp.DiscoverySummary.PrunedLowValueCount != staticPruned {
+			t.Fatalf("cached PrunedLowValueCount = %+v, want %d (must NOT count returned risk as pruned)", cachedResp.DiscoverySummary, staticPruned)
+		}
+	})
+
+	t.Run("duplicate_pruned_low_value_risk_counted_once_live_and_cached", func(t *testing.T) {
+		ws := setupWorkspace(t)
+		gptLow := makeRiskJSON("risk:low-gpt", "Shared speculative noise", true)
+		geminiLow := makeRiskJSON("risk:low-gemini", "shared SPECULATIVE noise", true)
+		svc, calls, _ := newTwoModelService(t, gptLow, geminiLow)
+
+		includeEvo := true
+		staticResp, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+			Action:                transport.ProjectActionDiscover,
+			WorkspacePath:         ws,
+			Perspectives:          []string{string(types.PerspectiveArchitecture)},
+			IncludeEvolutionRisks: &includeEvo,
+			MaxOpportunities:      10,
+			CallerFamily:          "anthropic",
+			UseModel:              false,
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("static discover: %v", err)
+		}
+		staticPruned := 0
+		if staticResp.DiscoverySummary != nil {
+			staticPruned = staticResp.DiscoverySummary.PrunedLowValueCount
+		}
+
+		deepReq := transport.ProjectRequest{
+			Action:                transport.ProjectActionDiscover,
+			WorkspacePath:         ws,
+			Perspectives:          []string{string(types.PerspectiveArchitecture)},
+			IncludeEvolutionRisks: &includeEvo,
+			MaxOpportunities:      10,
+			CallerFamily:          "anthropic",
+			UseModel:              true,
+			ReasoningDepth:        types.WorkflowDepthDeep,
+			CostBudgetUSD:         5.0,
+			Detail:                "full",
+		}
+
+		liveResp, err := svc.ProjectWithHost(context.Background(), deepReq, "", nil)
+		if err != nil {
+			t.Fatalf("live deep discover: %v", err)
+		}
+		for _, r := range liveResp.EvolutionRisks {
+			if r.ID == "risk:low-gpt" || r.ID == "risk:low-gemini" {
+				t.Fatalf("expected low-value risk %q to be pruned, got %+v", r.ID, liveResp.EvolutionRisks)
+			}
+		}
+		wantPruned := staticPruned + 1
+		if liveResp.DiscoverySummary == nil || liveResp.DiscoverySummary.PrunedLowValueCount != wantPruned {
+			t.Fatalf("live PrunedLowValueCount = %+v, want %d (duplicate pruned claim must be counted once)", liveResp.DiscoverySummary, wantPruned)
+		}
+
+		callsAfterLive := calls.Load()
+		cachedResp, err := svc.ProjectWithHost(context.Background(), deepReq, "", nil)
+		if err != nil {
+			t.Fatalf("cached deep discover: %v", err)
+		}
+		if calls.Load() != callsAfterLive {
+			t.Fatalf("expected 0 extra HTTP calls on cached replay, before=%d after=%d", callsAfterLive, calls.Load())
+		}
+		if cachedResp.ModelReasoning == nil || !cachedResp.ModelReasoning.ReusedCachedSynthesis {
+			t.Fatalf("expected ReusedCachedSynthesis=true, got %+v", cachedResp.ModelReasoning)
+		}
+		if cachedResp.DiscoverySummary == nil || cachedResp.DiscoverySummary.PrunedLowValueCount != wantPruned {
+			t.Fatalf("cached PrunedLowValueCount = %+v, want %d (duplicate pruned claim must be counted once)", cachedResp.DiscoverySummary, wantPruned)
+		}
+	})
+
+	t.Run("spec_cap_overlap_between_model_merge_and_final_synthesis_counted_once", func(t *testing.T) {
+		ws := setupWorkspace(t)
+		svc, _, cfg := newTwoModelService(t, `{"opportunities":[],"evolution_risks":[]}`, `{"opportunities":[],"evolution_risks":[]}`)
+		if _, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+			Action:        transport.ProjectActionSync,
+			WorkspacePath: ws,
+		}, "", nil); err != nil {
+			t.Fatalf("Project(sync): %v", err)
+		}
+		pol, err := config.ResolveWorkspacePolicyStrict(cfg, ws)
+		if err != nil {
+			t.Fatalf("ResolveWorkspacePolicyStrict: %v", err)
+		}
+		liveSB, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+		rec, err := svc.KnowledgeStore().Load(pol.WorkspaceHash)
+		if err != nil || rec == nil || rec.Graph == nil {
+			t.Fatalf("KnowledgeStore.Load: rec=%v err=%v", rec, err)
+		}
+
+		makeStaticSpec := func(id, title string) types.DiscoveryOpportunity {
+			return types.DiscoveryOpportunity{
+				ID:                      id,
+				Title:                   title,
+				Perspective:             types.PerspectiveArchitecture,
+				EpistemicTier:           types.EpistemicSpeculative,
+				Classification:          types.DiscoverySpeculativeFutureIdea,
+				ActionTier:              types.ActionTierSpeculativeIdea,
+				SourceKind:              "static_analysis",
+				WhatIsMissing:           "Speculative modularity option.",
+				WhyItMatters:            "Could simplify future extension.",
+				AffectedWorkflow:        "App architecture.",
+				EvidenceRefs:            []string{"pkg/app/app.go:3"},
+				ConsequenceIfUnresolved: "Moderate coupling.",
+				RecommendedSolution:     "Extract boundary.",
+				EstimatedCost:           "Medium.",
+				ExpectedBenefit:         "Cleaner separation.",
+				UserValue:               5,
+				EngineeringImpact:       5,
+				ImplementationCost:      1,
+				TechnicalRisk:           1,
+				Confidence:              0.9,
+			}
+		}
+
+		// MaxOpportunities=10 => specCap=2. Base has 2 high-scoring static speculative items and 0 optional/mandatory.
+		base := intel.DiscoverResult{
+			Opportunities: []types.DiscoveryOpportunity{
+				makeStaticSpec("static:spec:1", "Static speculative one"),
+				makeStaticSpec("static:spec:2", "Static speculative two"),
+			},
+			Summary:         &types.DiscoveryRankingSummary{SpeculativeIdeas: 2, PrunedLowValueCount: 0},
+			ClosureVerified: true,
+		}
+		dOpts := intel.DiscoverOptions{
+			Perspectives:          []types.DiscoveryPerspective{types.PerspectiveArchitecture},
+			IncludeEvolutionRisks: false,
+			MaxOpportunities:      10,
+		}
+
+		// Model A emits an optional opp (activating specCap=2) + lower-ranked speculative opp Y (pruned by specCap in A).
+		modelAJSON := `{
+  "opportunities": [
+    {
+      "id": "mod:opt:a",
+      "title": "Optional boundary check",
+      "perspective": "architecture",
+      "epistemic_tier": "INFERRED",
+      "what_is_missing": "Boundary check.",
+      "why_it_matters": "Decouples callers.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Tighter coupling.",
+      "recommended_solution": "Extract interface.",
+      "estimated_cost": "Low.",
+      "expected_benefit": "Cleaner API.",
+      "user_value": 4,
+      "engineering_impact": 4,
+      "implementation_cost": 1,
+      "technical_risk": 1,
+      "confidence": 0.8
+    },
+    {
+      "id": "mod:spec:y-a",
+      "title": "Shared speculative future plugin bus",
+      "perspective": "architecture",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Plugin bus.",
+      "why_it_matters": "Future extensibility.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Harder plugins.",
+      "recommended_solution": "Add bus later.",
+      "estimated_cost": "Medium.",
+      "expected_benefit": "Flexible plugins.",
+      "user_value": 3,
+      "engineering_impact": 3,
+      "implementation_cost": 3,
+      "technical_risk": 3,
+      "confidence": 0.6
+    }
+  ],
+  "evolution_risks": []
+}`
+		// Model B emits ONLY the same speculative opp Y (no optional opp, so specCap is NOT active in B -> Y survives B's merge, then gets pruned in final synthesis!).
+		modelBJSON := `{
+  "opportunities": [
+    {
+      "id": "mod:spec:y-b",
+      "title": "Shared speculative future plugin bus",
+      "perspective": "architecture",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Plugin bus.",
+      "why_it_matters": "Future extensibility.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Harder plugins.",
+      "recommended_solution": "Add bus later.",
+      "estimated_cost": "Medium.",
+      "expected_benefit": "Flexible plugins.",
+      "user_value": 3,
+      "engineering_impact": 3,
+      "implementation_cost": 3,
+      "technical_risk": 3,
+      "confidence": 0.6
+    }
+  ],
+  "evolution_risks": []
+}`
+		mA, err := intel.MergeModelDiscovery(base, modelAJSON, liveSB, rec.Graph, dOpts)
+		if err != nil {
+			t.Fatalf("MergeModelDiscovery A: %v", err)
+		}
+		if len(mA.ModelPrunedKeys) != 1 {
+			t.Fatalf("expected Model A to prune Y once via specCap, got ModelPrunedKeys=%v", mA.ModelPrunedKeys)
+		}
+		mB, err := intel.MergeModelDiscovery(base, modelBJSON, liveSB, rec.Graph, dOpts)
+		if err != nil {
+			t.Fatalf("MergeModelDiscovery B: %v", err)
+		}
+		if len(mB.ModelPrunedKeys) != 0 {
+			t.Fatalf("expected Model B not to prune Y without optional/mandatory opp, got ModelPrunedKeys=%v", mB.ModelPrunedKeys)
+		}
+
+		finalMerged, _, _, _ := buildDiscoveryReasoningMerge(
+			liveSB,
+			rec.Graph,
+			transport.ProjectRequest{Action: transport.ProjectActionDiscover, ReasoningDepth: types.WorkflowDepthDeep},
+			"anthropic",
+			"f003-speccap-key",
+			base,
+			dOpts,
+			map[string]bool{"static:spec:1": true, "static:spec:2": true},
+			[]modelDiscOutcome{
+				{target: cfg.Models[0], merged: mA},
+				{target: cfg.Models[1], merged: mB},
+			},
+		)
+		if finalMerged.Summary == nil || finalMerged.Summary.PrunedLowValueCount != 1 {
+			t.Fatalf("expected Y pruned in A and final synthesis to be counted ONCE, got %+v", finalMerged.Summary)
+		}
+	})
+}
+
+func TestIntelModelReasoningSameFamilyIndependenceAndModesF004(t *testing.T) {
+	setupWorkspace := func(t *testing.T) string {
+		t.Helper()
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "pkg", "app"), 0o755); err != nil {
+			t.Fatalf("mkdir pkg/app: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f004family\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "pkg", "app", "app.go"), []byte("package app\n\nfunc Run(id string) string { return id }\n"), 0o600); err != nil {
+			t.Fatalf("write app.go: %v", err)
+		}
+		return ws
+	}
+
+	newServiceWithModels := func(t *testing.T, models []types.ModelConfig) (*Service, *atomic.Int32, *[]string, *sync.Mutex) {
+		t.Helper()
+		var httpCalls atomic.Int32
+		var mu sync.Mutex
+		var calledModels []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpCalls.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			body := string(raw)
+			var wire struct {
+				Model string `json:"model"`
+			}
+			_ = json.Unmarshal(raw, &wire)
+			mu.Lock()
+			calledModels = append(calledModels, wire.Model)
+			mu.Unlock()
+
+			var content string
+			switch {
+			case strings.Contains(body, "# Bounded Evidence Rebuttal"):
+				content = `{"rebuttals":[]}`
+			case strings.Contains(body, "# Discovery Request"):
+				content = fmt.Sprintf(`{"opportunities":[{"id":"opp-%s","perspective":"reliability","title":"Validate input in Run (%s)","what_is_missing":"Input guard","why_it_matters":"Prevents empty IDs","affected_workflow":"Run","evidence_refs":["pkg/app/app.go:3"],"consequence_if_unresolved":"Empty ID propagation","recommended_solution":"Return error on empty id","estimated_cost":"low","expected_benefit":"Safer contract","epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":1,"technical_risk":1,"confidence":0.8}],"evolution_risks":[]}`, wire.Model, wire.Model)
+			case strings.Contains(body, "ProjectUnderstanding"):
+				content = fmt.Sprintf(`{"purpose_summary":"App package (%s)","inferred_requirements":[{"id":"u-%s","statement":"Run returns valid ID (%s)","epistemic_tier":"INFERRED","evidence_refs":["pkg/app/app.go"]}]}`, wire.Model, wire.Model, wire.Model)
+			default:
+				content = fmt.Sprintf(`{"dimension_updates":{"existing_behavior":{"summary":"Run echoes ID (%s)","severity":"low","epistemic_tier":"INFERRED","evidence_refs":["pkg/app/app.go"]}},"requirement_conflicts":[{"id":"c-%s","summary":"Empty ID contract (%s)","evidence_refs":["pkg/app/app.go:3"],"epistemic_tier":"INFERRED"}]}`, wire.Model, wire.Model, wire.Model)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": content},
+				}},
+				"usage": map[string]any{"prompt_tokens": 90, "completion_tokens": 40, "total_tokens": 130},
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		store, err := session.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		cfg := config.DefaultConfig()
+		cfg.Providers = map[string]config.ProviderConfig{
+			"mockprov": {
+				Type:                  config.ProviderTypeOpenAICompat,
+				BaseURL:               srv.URL,
+				APIKey:                "test-key",
+				APIFormat:             config.APIFormatOpenAIChat,
+				RequestTimeoutSeconds: 5,
+			},
+		}
+		cfg.Models = models
+		eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+		reg := engine.NewRegistry()
+		eng.RegisterAliases(reg)
+		return New(cfg, store, reg, prompts.NewBuilder("")), &httpCalls, &calledModels, &mu
+	}
+
+	sameFamilyModels := []types.ModelConfig{
+		{
+			Alias:     "gpt-primary",
+			Family:    "openai",
+			Engine:    "multi-provider",
+			Provider:  "mockprov",
+			Model:     "gpt-primary",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+		{
+			Alias:     "codex-secondary",
+			Family:    "codex", // Normalizes to "openai" via config.DetectHostFamily/normalizeFamily.
+			Engine:    "multi-provider",
+			Provider:  "mockprov",
+			Model:     "codex-secondary",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+	}
+
+	distinctFamilyModels := []types.ModelConfig{
+		{
+			Alias:     "codex-primary",
+			Family:    "codex", // Normalizes to "openai".
+			Engine:    "multi-provider",
+			Provider:  "mockprov",
+			Model:     "codex-primary",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+		{
+			Alias:     "gemini-peer",
+			Family:    "gemini", // Normalizes to "google".
+			Engine:    "multi-provider",
+			Provider:  "mockprov",
+			Model:     "gemini-peer",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+	}
+
+	t.Run("deep_adaptive_same_family_only_uses_single_target_plus_fallback", func(t *testing.T) {
+		t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+		for _, callerFam := range []string{"", "anthropic"} {
+			label := callerFam
+			if label == "" {
+				label = "unknown_host"
+			}
+			t.Run(label, func(t *testing.T) {
+				ws := setupWorkspace(t)
+				svc, _, calledModels, mu := newServiceWithModels(t, sameFamilyModels)
+
+				targets, fbs, _, err := svc.intel.resolveReasoningModels(transport.ProjectRequest{
+					Action:         transport.ProjectActionDiscover,
+					WorkspacePath:  ws,
+					CallerFamily:   callerFam,
+					ReasoningDepth: types.WorkflowDepthDeep,
+					UseModel:       true,
+				}, "")
+				if err != nil {
+					t.Fatalf("resolveReasoningModels: %v", err)
+				}
+				if len(targets) != 1 || targets[0].Alias != "gpt-primary" {
+					t.Fatalf("expected 1 primary target [gpt-primary] when only same-family models exist, got %+v", targets)
+				}
+				if len(fbs) != 1 || fbs[0].Alias != "codex-secondary" {
+					t.Fatalf("expected same-family candidate [codex-secondary] demoted to fallbacks, got %+v", fbs)
+				}
+
+				for _, act := range []struct {
+					name    string
+					action  string
+					targets []string
+				}{
+					{name: "discover", action: transport.ProjectActionDiscover},
+					{name: "understand", action: transport.ProjectActionUnderstand},
+					{name: "impact", action: transport.ProjectActionImpact, targets: []string{"pkg/app/app.go"}},
+				} {
+					resp, perr := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+						Action:         act.action,
+						WorkspacePath:  ws,
+						TargetPaths:    act.targets,
+						CallerFamily:   callerFam,
+						TaskType:       types.TaskArchitectureReview,
+						ReasoningDepth: types.WorkflowDepthDeep,
+						UseModel:       true,
+						CostBudgetUSD:  5.0,
+						Detail:         "full",
+					}, "", nil)
+					if perr != nil {
+						t.Fatalf("%s deep adaptive: %v", act.name, perr)
+					}
+					if resp.ModelReasoning == nil {
+						t.Fatalf("%s: expected ModelReasoning", act.name)
+					}
+					if resp.ModelReasoning.Mode != "single_model" {
+						t.Fatalf("%s: Mode = %q, want \"single_model\"", act.name, resp.ModelReasoning.Mode)
+					}
+					if len(resp.ModelReasoning.IndependentAnalyses) != 1 || resp.ModelReasoning.IndependentAnalyses[0].ModelAlias != "gpt-primary" {
+						t.Fatalf("%s: expected 1 analysis from gpt-primary, got %+v", act.name, resp.ModelReasoning.IndependentAnalyses)
+					}
+				}
+
+				mu.Lock()
+				for _, m := range *calledModels {
+					if m == "codex-secondary" {
+						mu.Unlock()
+						t.Fatalf("same-family fallback codex-secondary should not have been called as a peer target; called=%v", *calledModels)
+					}
+				}
+				mu.Unlock()
+			})
+		}
+	})
+
+	t.Run("explicit_same_family_models_labeled_same_family_multi_model_live_and_cached", func(t *testing.T) {
+		ws := setupWorkspace(t)
+		svc, calls, _, _ := newServiceWithModels(t, sameFamilyModels)
+
+		for _, act := range []struct {
+			name    string
+			action  string
+			targets []string
+		}{
+			{name: "discover", action: transport.ProjectActionDiscover},
+			{name: "understand", action: transport.ProjectActionUnderstand},
+			{name: "impact", action: transport.ProjectActionImpact, targets: []string{"pkg/app/app.go"}},
+		} {
+			req := transport.ProjectRequest{
+				Action:        act.action,
+				WorkspacePath: ws,
+				TargetPaths:   act.targets,
+				Models:        []string{"gpt-primary", "codex-secondary"},
+				UseModel:      true,
+				CostBudgetUSD: 5.0,
+				Detail:        "full",
+			}
+			liveResp, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("%s live explicit same-family: %v", act.name, err)
+			}
+			if liveResp.ModelReasoning == nil {
+				t.Fatalf("%s: expected ModelReasoning", act.name)
+			}
+			if liveResp.ModelReasoning.Mode != "same_family_multi_model" {
+				t.Fatalf("%s live: Mode = %q, want \"same_family_multi_model\" (must NOT be independent_multi_model)", act.name, liveResp.ModelReasoning.Mode)
+			}
+			if len(liveResp.ModelReasoning.IndependentAnalyses) != 2 {
+				t.Fatalf("%s live: expected 2 analyses for explicit same-family pins, got %+v", act.name, liveResp.ModelReasoning.IndependentAnalyses)
+			}
+
+			callsBeforeCache := calls.Load()
+			cachedResp, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("%s cached explicit same-family: %v", act.name, err)
+			}
+			if calls.Load() != callsBeforeCache {
+				t.Fatalf("%s cached: expected 0 extra HTTP calls, before=%d after=%d", act.name, callsBeforeCache, calls.Load())
+			}
+			if cachedResp.ModelReasoning == nil || !cachedResp.ModelReasoning.ReusedCachedSynthesis {
+				t.Fatalf("%s cached: expected ReusedCachedSynthesis=true, got %+v", act.name, cachedResp.ModelReasoning)
+			}
+			if cachedResp.ModelReasoning.Mode != "same_family_multi_model" {
+				t.Fatalf("%s cached: Mode = %q, want \"same_family_multi_model\"", act.name, cachedResp.ModelReasoning.Mode)
+			}
+		}
+	})
+
+	t.Run("distinct_normalized_families_labeled_independent_multi_model_live_and_cached", func(t *testing.T) {
+		ws := setupWorkspace(t)
+		svc, calls, _, _ := newServiceWithModels(t, distinctFamilyModels)
+
+		for _, act := range []struct {
+			name    string
+			action  string
+			targets []string
+		}{
+			{name: "discover", action: transport.ProjectActionDiscover},
+			{name: "understand", action: transport.ProjectActionUnderstand},
+			{name: "impact", action: transport.ProjectActionImpact, targets: []string{"pkg/app/app.go"}},
+		} {
+			req := transport.ProjectRequest{
+				Action:         act.action,
+				WorkspacePath:  ws,
+				TargetPaths:    act.targets,
+				CallerFamily:   "anthropic",
+				ReasoningDepth: types.WorkflowDepthDeep,
+				UseModel:       true,
+				CostBudgetUSD:  5.0,
+				Detail:         "full",
+			}
+			liveResp, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("%s live distinct families: %v", act.name, err)
+			}
+			if liveResp.ModelReasoning == nil || liveResp.ModelReasoning.Mode != "independent_multi_model" {
+				t.Fatalf("%s live: expected Mode=\"independent_multi_model\", got %+v", act.name, liveResp.ModelReasoning)
+			}
+			if len(liveResp.ModelReasoning.IndependentAnalyses) != 2 {
+				t.Fatalf("%s live: expected 2 analyses, got %+v", act.name, liveResp.ModelReasoning.IndependentAnalyses)
+			}
+
+			callsBeforeCache := calls.Load()
+			cachedResp, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("%s cached distinct families: %v", act.name, err)
+			}
+			if calls.Load() != callsBeforeCache {
+				t.Fatalf("%s cached: expected 0 extra HTTP calls, before=%d after=%d", act.name, callsBeforeCache, calls.Load())
+			}
+			if cachedResp.ModelReasoning == nil || !cachedResp.ModelReasoning.ReusedCachedSynthesis || cachedResp.ModelReasoning.Mode != "independent_multi_model" {
+				t.Fatalf("%s cached: expected ReusedCachedSynthesis=true and Mode=\"independent_multi_model\", got %+v", act.name, cachedResp.ModelReasoning)
+			}
+		}
+	})
+}

@@ -2,6 +2,8 @@ package intel
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -122,6 +124,26 @@ func canonicalGoModuleContext(goModulePath string) string {
 		return "none"
 	}
 	return "mod:" + clean
+}
+
+func canonicalGoModuleContextWithReplaces(goModulePath string, localReplaces map[string]string) string {
+	base := canonicalGoModuleContext(goModulePath)
+	if len(localReplaces) == 0 {
+		return base
+	}
+	keys := make([]string, 0, len(localReplaces))
+	for k := range localReplaces {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	_, _ = h.Write([]byte("crossverify:gomod_local_replaces:v1\n"))
+	for _, k := range keys {
+		v := localReplaces[k]
+		_, _ = fmt.Fprintf(h, "%d:%s=>%d:%s\n", len(k), k, len(v), v)
+	}
+	digest := hex.EncodeToString(h.Sum(nil)[:8])
+	return base + "|replaces:" + digest
 }
 
 func sanitizeText(s string, maxBytes int) string {
@@ -535,9 +557,120 @@ func ParseGoModModulePath(data []byte) string {
 	return ""
 }
 
+// ParseGoModLocalReplaces extracts single-level in-workspace local directory `replace`
+// directives from a root go.mod file, mapping replaced Go module path -> clean
+// workspace-relative slash directory. Non-local module replacements, absolute paths,
+// and targets escaping the workspace root (`..`) are rejected fail-safely.
+func ParseGoModLocalReplaces(data []byte) map[string]string {
+	lines := redactedLines(data)
+	replaces := make(map[string]string)
+	inReplaceBlock := false
+
+	parseEntry := func(entry string) {
+		parts := strings.Split(entry, "=>")
+		if len(parts) != 2 {
+			return
+		}
+		lhsFields := strings.Fields(strings.TrimSpace(parts[0]))
+		if len(lhsFields) < 1 || len(lhsFields) > 2 {
+			return
+		}
+		rhsFields := strings.Fields(strings.TrimSpace(parts[1]))
+		if len(rhsFields) != 1 {
+			return
+		}
+		oldMod := sanitizeIdentifier(strings.Trim(lhsFields[0], "\"'`"))
+		if oldMod == "" || strings.HasPrefix(oldMod, ".") || strings.Contains(oldMod, "..") {
+			return
+		}
+		rawTarget := strings.Trim(rhsFields[0], "\"'`")
+		if rawTarget == "" {
+			return
+		}
+		// Reject absolute POSIX/UNC paths, Windows volume paths, and non-local module targets.
+		if strings.HasPrefix(rawTarget, "/") || strings.HasPrefix(rawTarget, "\\") || (len(rawTarget) >= 2 && rawTarget[1] == ':') {
+			return
+		}
+		if rawTarget != "." && !strings.HasPrefix(rawTarget, "./") && !strings.HasPrefix(rawTarget, ".\\") {
+			return
+		}
+		cleanTarget := normalizeSlashPath(rawTarget)
+		if cleanTarget == "" || cleanTarget == ".." || strings.HasPrefix(cleanTarget, "../") || strings.HasPrefix(cleanTarget, "/") {
+			return
+		}
+		replaces[oldMod] = cleanTarget
+	}
+
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(stripLineComment(rawLine, "//"))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "replace (") || line == "replace(" {
+			inReplaceBlock = true
+			continue
+		}
+		if inReplaceBlock {
+			if line == ")" {
+				inReplaceBlock = false
+				continue
+			}
+			parseEntry(line)
+			continue
+		}
+		if strings.HasPrefix(line, "replace ") || strings.HasPrefix(line, "replace\t") {
+			parseEntry(strings.TrimSpace(line[len("replace"):]))
+		}
+	}
+	if len(replaces) == 0 {
+		return nil
+	}
+	return replaces
+}
+
+func resolveGoLocalReplaceImport(impPath string, localReplaces map[string]string) (targetMod string, replacedMod string, ok bool) {
+	if impPath == "" || len(localReplaces) == 0 {
+		return "", "", false
+	}
+	bestMod := ""
+	for repMod := range localReplaces {
+		if impPath != repMod && !strings.HasPrefix(impPath, repMod+"/") {
+			continue
+		}
+		if len(repMod) > len(bestMod) || (len(repMod) == len(bestMod) && repMod < bestMod) {
+			bestMod = repMod
+		}
+	}
+	if bestMod == "" {
+		return "", "", false
+	}
+	repDir := normalizeSlashPath(localReplaces[bestMod])
+	if repDir == "" || repDir == ".." || strings.HasPrefix(repDir, "../") || strings.HasPrefix(repDir, "/") {
+		return "", "", false
+	}
+	if impPath == bestMod {
+		return repDir, bestMod, true
+	}
+	sub := strings.TrimPrefix(impPath, bestMod+"/")
+	var joined string
+	if repDir == "." {
+		joined = normalizeSlashPath(sub)
+	} else {
+		joined = normalizeSlashPath(path.Join(repDir, sub))
+	}
+	if joined == "" || joined == ".." || strings.HasPrefix(joined, "../") || strings.HasPrefix(joined, "/") {
+		return "", "", false
+	}
+	return joined, bestMod, true
+}
+
 // ExtractFile extracts structural nodes and edges from an already-read file buffer.
 // It NEVER performs filesystem I/O and always passes extracted text through sandbox.RedactSecrets.
 func ExtractFile(relPath string, data []byte, goModulePath string) ExtractedFile {
+	return extractFileWithGoContext(relPath, data, goModulePath, nil)
+}
+
+func extractFileWithGoContext(relPath string, data []byte, goModulePath string, goLocalReplaces map[string]string) ExtractedFile {
 	norm := normalizeSlashPath(relPath)
 	base := path.Base(norm)
 	lowBase := strings.ToLower(base)
@@ -556,7 +689,7 @@ func ExtractFile(relPath string, data []byte, goModulePath string) ExtractedFile
 
 	switch ext {
 	case ".go":
-		return extractGo(norm, data, goModulePath)
+		return extractGo(norm, data, goModulePath, goLocalReplaces)
 	case ".js", ".jsx", ".mjs", ".cjs":
 		return extractJSTS(norm, data, "javascript")
 	case ".ts", ".tsx", ".mts", ".cts":
@@ -616,13 +749,13 @@ func isExecutableGoMainDecl(fn *ast.FuncDecl) bool {
 	return true
 }
 
-func extractGo(relPath string, data []byte, goModulePath string) ExtractedFile {
+func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces map[string]string) ExtractedFile {
 	modDir := moduleDirForPath(relPath)
 	modID := "module:" + modDir
 	fileID := "file:" + relPath
 	isTestFile := strings.HasSuffix(relPath, "_test.go")
 	goModulePath = sanitizeIdentifier(goModulePath)
-	goModCtx := canonicalGoModuleContext(goModulePath)
+	goModCtx := canonicalGoModuleContextWithReplaces(goModulePath, goLocalReplaces)
 
 	rawSrc := string(data)
 	redactedSrc := redactText(rawSrc)
@@ -734,7 +867,14 @@ func extractGo(relPath string, data []byte, goModulePath string) ExtractedFile {
 		if impPath == "" {
 			continue
 		}
-		if goModulePath != "" && (impPath == goModulePath || strings.HasPrefix(impPath, goModulePath+"/")) {
+		if targetMod, replacedMod, ok := resolveGoLocalReplaceImport(impPath, goLocalReplaces); ok {
+			targetModID := "module:" + targetMod
+			edges = append(edges, makeEdge(types.EdgeImports, modID, targetModID, relPath, 1.0, map[string]string{
+				"import_path":     impPath,
+				"internal":        "true",
+				"replaced_module": replacedMod,
+			}))
+		} else if goModulePath != "" && (impPath == goModulePath || strings.HasPrefix(impPath, goModulePath+"/")) {
 			targetMod := "."
 			if impPath != goModulePath {
 				targetMod = sanitizeIdentifier(strings.TrimPrefix(impPath, goModulePath+"/"))

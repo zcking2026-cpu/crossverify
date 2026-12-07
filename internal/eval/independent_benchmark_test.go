@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"crossverify/internal/intel"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
@@ -159,6 +160,78 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 	}
 	if report.RegressionDetectionRate < 0.75 {
 		t.Fatalf("expected RegressionDetectionRate >= 0.75, got %.3f", report.RegressionDetectionRate)
+	}
+	if !strings.Contains(report.GateCoverage, "Phase 5 Release Gate") || !strings.Contains(strings.ToLower(report.GateCoverage), "separately") {
+		t.Fatalf("expected GateCoverage to explain separation from Phase 5 Release Gate, got %q", report.GateCoverage)
+	}
+	if len(report.Limitations) < 4 {
+		t.Fatalf("expected >= 4 honest measurement Limitations, got %+v", report.Limitations)
+	}
+	joinedLims := strings.ToLower(strings.Join(report.Limitations, "\n"))
+	for _, wantSub := range []string{"static-only", "curated synthetic", "internal go package", "line numbers", "connect()", "replace"} {
+		if !strings.Contains(joinedLims, wantSub) {
+			t.Fatalf("expected Limitations to disclose %q, got:\n%s", wantSub, joinedLims)
+		}
+	}
+}
+
+func TestIndependentProject04CrossModuleGoEdgeAndImpact(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	proj04Dir := filepath.Join(repoRoot, "testdata", "benchmarks_independent", "04_go_multi_module_order_platform")
+	sb, err := sandbox.New(proj04Dir, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	g, err := intel.SyncGraph(context.Background(), sb, nil, intel.SyncOptions{
+		WorkspaceHash: "test-proj04-crossmod",
+		WorkspacePath: proj04Dir,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph(project 04): %v", err)
+	}
+
+	if _, ok := g.Nodes["project:example.com/orderplatform"]; !ok {
+		t.Fatalf("expected root Go module node project:example.com/orderplatform in project 04 graph")
+	}
+	if _, ok := g.Nodes["project:example.com/orderplatform-domain"]; !ok {
+		t.Fatalf("expected second Go module node project:example.com/orderplatform-domain in project 04 graph")
+	}
+
+	foundCrossModEdge := false
+	for _, e := range g.Edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			continue
+		}
+		if e.Kind == types.EdgeImports &&
+			e.FromID == "module:cmd/orderd" &&
+			e.ToID == "module:pkg/domain" &&
+			e.Metadata["import_path"] == "example.com/orderplatform-domain" &&
+			e.Metadata["internal"] == "true" &&
+			e.Metadata["replaced_module"] == "example.com/orderplatform-domain" {
+			foundCrossModEdge = true
+			break
+		}
+	}
+	if !foundCrossModEdge {
+		t.Fatalf("expected resolved cross-module EdgeImports from module:cmd/orderd -> module:pkg/domain via local replace example.com/orderplatform-domain, edges=%+v", g.Edges)
+	}
+
+	// Impact probe originating in the second Go module (pkg/domain) must traverse the local replace edge
+	// into the root Go module (cmd/orderd).
+	imp, err := intel.AnalyzeImpact(sb, g, intel.ImpactOptions{
+		TargetPaths:    []string{"pkg/domain/order.go"},
+		ProposedChange: "Change Order domain struct across Go module boundary",
+		MaxDepth:       4,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeImpact(pkg/domain/order.go): %v", err)
+	}
+	if !matchesBlastModule(imp.RelatedModules.AffectedItems, "cmd/orderd") {
+		t.Fatalf("expected cross-module impact from pkg/domain/order.go to include cmd/orderd, got affected=%v", imp.RelatedModules.AffectedItems)
 	}
 }
 
@@ -645,6 +718,195 @@ func TestIndependentRejectsLeakedProjectNamedOracleInFixture(t *testing.T) {
 			t.Fatalf("expected leaked fixture to never be copied into analyzer temp workspace, got matches=%v err=%v", copied, gerr)
 		}
 	})
+
+	t.Run("rejects_edited_oracle_manifest_with_markdown_extension", func(t *testing.T) {
+		indDir, projDir := setupFixture(t, true)
+		var edited IndependentProjectManifest
+		if err := json.Unmarshal(oracleBytes, &edited); err != nil {
+			t.Fatalf("unmarshal oracle manifest: %v", err)
+		}
+		edited.ProjectID = "markdown_alias"
+		edited.Description = "edited oracle manifest saved under a Markdown extension"
+		editedBytes, err := json.MarshalIndent(edited, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal edited oracle: %v", err)
+		}
+
+		leakedPath := filepath.Join(projDir, "docs", "notes.md")
+		if err := os.MkdirAll(filepath.Dir(leakedPath), 0o755); err != nil {
+			t.Fatalf("mkdir docs: %v", err)
+		}
+		if err := os.WriteFile(leakedPath, editedBytes, 0o600); err != nil {
+			t.Fatalf("write edited markdown oracle copy: %v", err)
+		}
+
+		isolatedTmp := t.TempDir()
+		t.Setenv("TMP", isolatedTmp)
+		t.Setenv("TEMP", isolatedTmp)
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, ""); err == nil {
+			t.Fatalf("expected oracle-leakage error for edited oracle schema saved as %s, got nil", leakedPath)
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") || !strings.Contains(err.Error(), "notes.md") {
+			t.Fatalf("expected oracle leakage error naming notes.md, got: %v", err)
+		}
+		if copied, gerr := filepath.Glob(filepath.Join(isolatedTmp, "cv-ind-bench-*")); gerr != nil || len(copied) > 0 {
+			t.Fatalf("expected leaked fixture to never be copied into analyzer temp workspace, got matches=%v err=%v", copied, gerr)
+		}
+	})
+}
+
+func TestIndependentLiveSliceSiblingOracleAndLeakage(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	srcFixture := filepath.Join(repoRoot, "testdata", "benchmarks_independent", "01_go_invoice_service")
+	srcOracle01 := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles", "01_go_invoice_service.json")
+	srcOracle06 := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles", "06_live_crossverify_core_packages.json")
+	oracle01Bytes, err := os.ReadFile(srcOracle01)
+	if err != nil {
+		t.Fatalf("read oracle 01: %v", err)
+	}
+	oracle06Bytes, err := os.ReadFile(srcOracle06)
+	if err != nil {
+		t.Fatalf("read oracle 06: %v", err)
+	}
+
+	setupTempSuite := func(t *testing.T) (indDir, oracleDir string) {
+		t.Helper()
+		tmpRoot := t.TempDir()
+		indDir = filepath.Join(tmpRoot, "benchmarks_independent")
+		oracleDir = filepath.Join(tmpRoot, "benchmarks_independent_oracles")
+		if err := copyDirRecursive(srcFixture, filepath.Join(indDir, "01_go_invoice_service")); err != nil {
+			t.Fatalf("copy fixture 01: %v", err)
+		}
+		if err := os.MkdirAll(oracleDir, 0o755); err != nil {
+			t.Fatalf("mkdir oracleDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(oracleDir, "01_go_invoice_service.json"), oracle01Bytes, 0o600); err != nil {
+			t.Fatalf("write oracle 01: %v", err)
+		}
+		return indDir, oracleDir
+	}
+
+	t.Run("missing_sibling_manifest_fails_closed_when_live_packages_exist", func(t *testing.T) {
+		indDir, _ := setupTempSuite(t)
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, repoRoot); err == nil {
+			t.Fatalf("expected missing sibling manifest for live slice 06 to fail closed, got nil")
+		} else if !strings.Contains(err.Error(), "missing sibling oracle manifest") || !strings.Contains(err.Error(), "06_live_crossverify_core_packages") {
+			t.Fatalf("expected missing sibling oracle manifest error for 06_live_crossverify_core_packages, got: %v", err)
+		}
+	})
+
+	t.Run("malformed_sibling_manifest_fails_closed", func(t *testing.T) {
+		indDir, oracleDir := setupTempSuite(t)
+		if err := os.WriteFile(filepath.Join(oracleDir, "06_live_crossverify_core_packages.json"), []byte("{invalid json"), 0o600); err != nil {
+			t.Fatalf("write malformed oracle 06: %v", err)
+		}
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, repoRoot); err == nil {
+			t.Fatalf("expected malformed sibling manifest for live slice 06 to fail closed, got nil")
+		} else if !strings.Contains(err.Error(), "parse oracle manifest") {
+			t.Fatalf("expected parse oracle manifest error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects_oracle_leakage_in_materialized_live_slice_before_analysis", func(t *testing.T) {
+		oracleDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles")
+		manifest06, err := loadIndependentManifest("06_live_crossverify_core_packages", oracleDir)
+		if err != nil {
+			t.Fatalf("loadIndependentManifest(06): %v", err)
+		}
+
+		// Case 1: Leaked sibling JSON inside materialized slice temp dir.
+		tmpSlice1, err := materializeLiveGoSlice(repoRoot, filepath.Join(repoRoot, "go.mod"), manifest06.LivePackages)
+		if err != nil {
+			t.Fatalf("materializeLiveGoSlice: %v", err)
+		}
+		defer os.RemoveAll(tmpSlice1)
+		if err := os.WriteFile(filepath.Join(tmpSlice1, "internal", "pathutil", "06_live_crossverify_core_packages.json"), oracle06Bytes, 0o600); err != nil {
+			t.Fatalf("write leaked live oracle: %v", err)
+		}
+		if _, err := evaluateMaterializedLiveGoSlice(context.Background(), tmpSlice1, oracleDir, manifest06); err == nil {
+			t.Fatalf("expected oracle leakage error in materialized live slice, got nil")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") {
+			t.Fatalf("expected oracle leakage error, got: %v", err)
+		}
+
+		// Case 2: Edited oracle schema saved with Markdown extension inside materialized slice temp dir.
+		tmpSlice2, err := materializeLiveGoSlice(repoRoot, filepath.Join(repoRoot, "go.mod"), manifest06.LivePackages)
+		if err != nil {
+			t.Fatalf("materializeLiveGoSlice(2): %v", err)
+		}
+		defer os.RemoveAll(tmpSlice2)
+		edited := manifest06
+		edited.Description = "edited live oracle copy disguised as markdown"
+		editedBytes, err := json.MarshalIndent(edited, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal edited live oracle: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpSlice2, "docs_leak.md"), editedBytes, 0o600); err != nil {
+			t.Fatalf("write disguised live oracle: %v", err)
+		}
+		if _, err := evaluateMaterializedLiveGoSlice(context.Background(), tmpSlice2, oracleDir, manifest06); err == nil {
+			t.Fatalf("expected oracle leakage error for disguised markdown oracle in materialized live slice, got nil")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") || !strings.Contains(err.Error(), "docs_leak.md") {
+			t.Fatalf("expected oracle leakage error naming docs_leak.md, got: %v", err)
+		}
+
+		// Case 3: End-to-end RunIndependentIntelligenceBenchmark rejects leaked oracle file copied from a live package dir.
+		indDir, tmpOracleDir := setupTempSuite(t)
+		if err := os.WriteFile(filepath.Join(tmpOracleDir, "06_live_crossverify_core_packages.json"), oracle06Bytes, 0o600); err != nil {
+			t.Fatalf("write oracle 06: %v", err)
+		}
+		fakeLiveRepo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeLiveRepo, "go.mod"), []byte("module crossverify\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatalf("write fake go.mod: %v", err)
+		}
+		for _, pkg := range manifest06.LivePackages {
+			pkgDir := filepath.Join(fakeLiveRepo, filepath.FromSlash(pkg))
+			if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", pkg, err)
+			}
+			if err := os.WriteFile(filepath.Join(pkgDir, "stub.go"), []byte("package "+filepath.Base(pkg)+"\n"), 0o600); err != nil {
+				t.Fatalf("write stub.go: %v", err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(fakeLiveRepo, "internal", "pathutil", "leaked_oracle.go"), editedBytes, 0o600); err != nil {
+			t.Fatalf("write leaked_oracle.go: %v", err)
+		}
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, fakeLiveRepo); err == nil {
+			t.Fatalf("expected RunIndependentIntelligenceBenchmark to reject leaked oracle inside live slice, got nil")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") || !strings.Contains(err.Error(), "leaked_oracle.go") {
+			t.Fatalf("expected oracle leakage error naming leaked_oracle.go, got: %v", err)
+		}
+	})
+}
+
+func TestIndependentSharedControlFileScoringRule(t *testing.T) {
+	controlSet := buildControlSet([]string{"pkg/clean/a.go", "pkg/clean/b.go"})
+	opps := []types.DiscoveryOpportunity{
+		{
+			ID:             "opt-perf",
+			Perspective:    types.PerspectivePerformance,
+			Classification: types.DiscoveryStronglySupportedOpportunity,
+			EvidenceRefs:   []string{"pkg/clean/a.go:1"},
+		},
+		{
+			ID:             "speculative",
+			Perspective:    types.PerspectiveCodeQuality,
+			Classification: types.DiscoverySpeculativeFutureIdea,
+			EvidenceRefs:   []string{"pkg/clean/a.go:1"},
+		},
+		{
+			ID:             "code-quality-alert",
+			Perspective:    types.PerspectiveCodeQuality,
+			Classification: types.DiscoveryStronglySupportedOpportunity,
+			EvidenceRefs:   []string{"pkg/clean/b.go:12"},
+		},
+	}
+	got := scoreFlaggedControlFiles(opps, controlSet)
+	if len(got) != 1 || got[0] != "pkg/clean/b.go" {
+		t.Fatalf("scoreFlaggedControlFiles() = %v, want [pkg/clean/b.go]", got)
+	}
 }
 
 func TestIndependentArchitectureInsightPrecisionAndSymmetry(t *testing.T) {

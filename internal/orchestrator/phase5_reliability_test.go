@@ -639,7 +639,8 @@ func TestPhase5ArchiveFallbackReadsImmutableAndInvisibleToAuthCandidates(t *test
 		t.Fatalf("Decide: %v", err)
 	}
 
-	// Age origAudit so RunSessionGC archives it cleanly.
+	// Age origAudit so RunSessionGC archives it cleanly (advance GC Now past MaxAge so
+	// both session and its recent collab sidecar are expired).
 	oldTime := time.Now().UTC().Add(-48 * time.Hour)
 	if _, err := store.Update(origAudit.AuditID, func(s *persistence.Session) error {
 		s.UpdatedAt = oldTime
@@ -650,7 +651,7 @@ func TestPhase5ArchiveFallbackReadsImmutableAndInvisibleToAuthCandidates(t *test
 	gcRep, err := session.RunSessionGC(sessionsDir, session.GCOptions{
 		MaxAge:  time.Hour,
 		Archive: true,
-		Now:     time.Now().UTC(),
+		Now:     time.Now().UTC().Add(2 * time.Hour),
 	})
 	if err != nil {
 		t.Fatalf("RunSessionGC: %v", err)

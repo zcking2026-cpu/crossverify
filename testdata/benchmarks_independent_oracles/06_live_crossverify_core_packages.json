@@ -1,0 +1,105 @@
+{
+  "project_id": "06_live_crossverify_core_packages",
+  "language": "go",
+  "source_kind": "live_go_slice",
+  "description": "Live production Go package slice of CrossVerify internal/pathutil, internal/config, and internal/transport packages",
+  "live_packages": [
+    "internal/pathutil",
+    "internal/config",
+    "internal/transport"
+  ],
+  "control_files": [
+    "internal/pathutil/pathutil.go"
+  ],
+  "impact_target_files": [
+    "internal/pathutil/pathutil.go"
+  ],
+  "impact_proposal": "Change canonical path resolution contract",
+  "expected_blast_modules": [
+    "internal/config"
+  ],
+  "regression_target_file": "internal/pathutil/pathutil.go",
+  "targets": [
+    {
+      "id": "ARCH-LIVE-1",
+      "kind": "architecture_insight",
+      "file": "internal/config/config.go",
+      "allowed_perspectives": ["architecture", "maintainability"],
+      "keywords": ["monolithic module", "concentrates high code volume", "high code volume", "maintainability decay"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-LIVE-01",
+      "file": "internal/config/",
+      "allowed_perspectives": ["code_quality"],
+      "keywords": ["simplification opportunity", "nesting depth", "parameters"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable complexity reduction in policy validation logic."
+    },
+    {
+      "id": "ORC-LIVE-02",
+      "file": "internal/config/",
+      "allowed_perspectives": ["code_quality"],
+      "keywords": ["oversized source file", "modular decomposition"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable file decomposition for large multi-responsibility config/policy files."
+    },
+    {
+      "id": "ORC-LIVE-03",
+      "file": "internal/config/",
+      "allowed_perspectives": ["maintainability"],
+      "keywords": ["monolithic module", "concentrates high code volume"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable structural boundary insight on internal/config volume concentration."
+    },
+    {
+      "id": "ORC-LIVE-04",
+      "file": "internal/config/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional config schema contract hardening, deferred since unit tests already cover config."
+    },
+    {
+      "id": "ORC-LIVE-05",
+      "file": "internal/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional benchmark observation; config loading and DTO packages are not hot-path bottlenecks."
+    },
+    {
+      "id": "ORC-LIVE-06",
+      "file": "internal/config/",
+      "allowed_perspectives": ["extensibility"],
+      "keywords": ["concrete-only boundary", "lacks interface abstractions"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Optional abstraction suggestion on config structs; useful context but not immediately accepted."
+    },
+    {
+      "id": "ORC-LIVE-07",
+      "file": "internal/transport/",
+      "allowed_perspectives": ["extensibility"],
+      "keywords": ["concrete-only boundary", "lacks interface abstractions"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Transport DTO package intentionally exports serializable concrete structs rather than interfaces."
+    },
+    {
+      "id": "ORC-LIVE-08",
+      "file": "internal/",
+      "allowed_perspectives": ["product_opportunities"],
+      "keywords": ["expose internal capabilities", "public cli/api surface"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Internal utility, config, and DTO packages should not be exposed as direct external surfaces."
+    }
+  ]
+}

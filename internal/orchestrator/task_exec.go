@@ -364,6 +364,56 @@ func buildExecTasksResponse(
 	return resp
 }
 
+// resolveEffectiveTaskAutonomyMode computes the monotonically tightened effective
+// autonomy mode across operator config, persisted audit session settings
+// (sess.Request.AutonomyMode and sess.WorkflowPlan.EffectiveAutonomyMode), and
+// the incoming task request mode. It never escalates beyond the tightest bound.
+func resolveEffectiveTaskAutonomyMode(cfg *config.Config, sess *persistence.Session, reqMode string) (string, error) {
+	operatorMode := ""
+	if cfg != nil {
+		operatorMode = cfg.Autonomy.Mode
+	}
+	effectiveMode, err := intel.TightenAutonomyMode(operatorMode, "")
+	if err != nil {
+		return "", err
+	}
+	if sess != nil {
+		if reqAutonomy := strings.TrimSpace(sess.Request.AutonomyMode); reqAutonomy != "" {
+			effectiveMode, err = intel.TightenAutonomyMode(effectiveMode, reqAutonomy)
+			if err != nil {
+				return "", err
+			}
+		}
+		if sess.WorkflowPlan != nil {
+			if planAutonomy := strings.TrimSpace(sess.WorkflowPlan.EffectiveAutonomyMode); planAutonomy != "" {
+				effectiveMode, err = intel.TightenAutonomyMode(effectiveMode, planAutonomy)
+				if err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	return intel.TightenAutonomyMode(effectiveMode, reqMode)
+}
+
+func buildEffectiveTaskPermissionSummary(cfg *config.Config, sess *persistence.Session, reqMode string) string {
+	if cfg == nil {
+		return ""
+	}
+	effAutonomy := cfg.Autonomy
+	if effMode, err := resolveEffectiveTaskAutonomyMode(cfg, sess, reqMode); err == nil {
+		effAutonomy.Mode = effMode
+		if effMode == config.AutonomyModeAdvisory {
+			effAutonomy.AllowWrites = false
+		}
+	} else {
+		// Fail closed as Read-only when persisted or requested autonomy metadata is invalid.
+		effAutonomy.Mode = config.AutonomyModeAdvisory
+		effAutonomy.AllowWrites = false
+	}
+	return config.ExplainAutonomyPolicy(effAutonomy) + " | Git: " + config.ExplainEffectiveGitPolicy()
+}
+
 func (tc *tasksCoordinator) planTask(
 	ctx context.Context,
 	auditID string,
@@ -382,7 +432,7 @@ func (tc *tasksCoordinator) planTask(
 		return nil, fmt.Errorf("%w: expected_revision (> 0) is required for optimistic CAS task plan", collab.ErrTaskRevisionMismatch)
 	}
 
-	effectiveMode, err := intel.TightenAutonomyMode(tc.cfg.Autonomy.Mode, req.AutonomyMode)
+	effectiveMode, err := resolveEffectiveTaskAutonomyMode(tc.cfg, sess, req.AutonomyMode)
 	if err != nil {
 		return nil, err
 	}
@@ -664,13 +714,13 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		return buildExecTasksResponse(auditID, preCS, replayedTask, detailMode, true, nil, nil, activeOut, confReq, nil), nil
 	}
 
-	// 1. Operator Autonomy Ceiling (F-011): fail closed BEFORE touching workspace, leases, or store dirs.
-	effectiveMode, err := intel.TightenAutonomyMode(tc.cfg.Autonomy.Mode, req.AutonomyMode)
+	// 1. Operator & Audit Autonomy Ceiling (F-011): fail closed BEFORE touching workspace, leases, or store dirs.
+	effectiveMode, err := resolveEffectiveTaskAutonomyMode(tc.cfg, sess, req.AutonomyMode)
 	if err != nil {
 		return nil, err
 	}
 	if effectiveMode == config.AutonomyModeAdvisory {
-		return nil, fmt.Errorf("task execution denied in %q autonomy mode: workspace writes require collaborative or autonomous mode", effectiveMode)
+		return nil, fmt.Errorf("task execution denied in Read-only (%q) autonomy mode: workspace writes require collaborative or autonomous mode", effectiveMode)
 	}
 	if !tc.cfg.Autonomy.AllowWrites {
 		return nil, errors.New("task execution denied: autonomy.allow_writes must be true in operator global config")
@@ -1922,12 +1972,12 @@ func (tc *tasksCoordinator) rollbackTask(
 		// when effective autonomy is advisory or allow_writes is false; only Go-internal interactive CLI
 		// operator rollback bypasses this agent write ceiling.
 		if !operatorAuthorized {
-			effectiveMode, err := intel.TightenAutonomyMode(tc.cfg.Autonomy.Mode, req.AutonomyMode)
+			effectiveMode, err := resolveEffectiveTaskAutonomyMode(tc.cfg, sess, req.AutonomyMode)
 			if err != nil {
 				return nil, err
 			}
 			if effectiveMode == config.AutonomyModeAdvisory {
-				return nil, fmt.Errorf("task rollback denied in %q autonomy mode: workspace writes require collaborative or autonomous mode (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
+				return nil, fmt.Errorf("task rollback denied in Read-only (%q) autonomy mode: workspace writes require collaborative or autonomous mode (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
 					effectiveMode, auditID, taskID)
 			}
 			if !tc.cfg.Autonomy.AllowWrites {

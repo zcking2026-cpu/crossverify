@@ -342,7 +342,7 @@ func (tc *tasksCoordinator) tasksWithMode(ctx context.Context, req transport.Tas
 		return nil, rerr
 	}
 	if resp != nil && tc.cfg != nil && resp.PermissionSummary == "" {
-		resp.PermissionSummary = config.ExplainAutonomyPolicy(tc.cfg.Autonomy) + " | Git: " + config.ExplainEffectiveGitPolicy()
+		resp.PermissionSummary = buildEffectiveTaskPermissionSummary(tc.cfg, sess, req.AutonomyMode)
 	}
 	return resp, nil
 }

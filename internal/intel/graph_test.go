@@ -4170,3 +4170,135 @@ func TestPythonRelativeCrossPackageImportProjectionAndDenyF009(t *testing.T) {
 		t.Fatalf("shadowed namespace descendant pkg/shadowed/helper.py must NOT attract module:pkg/consumer, got %+v", qShadowDir.Nodes)
 	}
 }
+
+func TestSyncGraphGoModLocalReplaceCrossModuleEdge(t *testing.T) {
+	// 1. Parser unit checks: accepts single-line & block local replaces; rejects non-local, absolute, and path-escaping targets.
+	parsed := ParseGoModLocalReplaces([]byte(`module example.com/root
+
+go 1.24
+
+replace example.com/domain => ./pkg/domain // inline comment
+replace (
+	example.com/shared v0.0.0 => "./libs/shared"
+	example.com/remote => example.com/fork v1.2.3
+	example.com/escape => ../outside
+	example.com/escape2 => ./pkg/../../outside
+	example.com/abs => /etc/passwd
+	example.com/win => C:\Windows\System32
+)
+`))
+	wantParsed := map[string]string{
+		"example.com/domain": "pkg/domain",
+		"example.com/shared": "libs/shared",
+	}
+	if !reflect.DeepEqual(parsed, wantParsed) {
+		t.Fatalf("ParseGoModLocalReplaces() = %+v, want %+v", parsed, wantParsed)
+	}
+
+	// 2. End-to-end SyncGraph across a real Go module boundary (root go.mod + pkg/domain/go.mod).
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": `module example.com/root
+
+go 1.24
+
+require example.com/domain v0.0.0
+
+replace example.com/domain => ./pkg/domain
+`,
+		"pkg/domain/go.mod": `module example.com/domain
+
+go 1.24
+`,
+		"pkg/domain/order.go": `package domain
+
+type Order struct{ ID string }
+`,
+		"pkg/domain/subpkg/helper.go": `package subpkg
+
+func Tag() string { return "ok" }
+`,
+		"cmd/app/main.go": `package main
+
+import (
+	domain "example.com/domain"
+	"example.com/domain/subpkg"
+)
+
+func main() {
+	_ = domain.Order{ID: subpkg.Tag()}
+}
+`,
+	})
+
+	sb := newTestSandbox(t, ws, nil)
+	g1, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "ws_gomod_replace",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil || !g1.Complete {
+		t.Fatalf("SyncGraph initial failed: err=%v complete=%v", err, g1.Complete)
+	}
+
+	hasEdge := func(g *types.ProjectKnowledgeGraph, fromID, toID, impPath, internal string) bool {
+		for _, e := range g.Edges {
+			if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+				continue
+			}
+			if e.Kind == types.EdgeImports && e.FromID == fromID && e.ToID == toID &&
+				e.Metadata["import_path"] == impPath && e.Metadata["internal"] == internal {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasEdge(g1, "module:cmd/app", "module:pkg/domain", "example.com/domain", "true") {
+		t.Fatalf("expected cross-module local replace edge module:cmd/app -> module:pkg/domain, edges=%+v", g1.Edges)
+	}
+	if !hasEdge(g1, "module:cmd/app", "module:pkg/domain/subpkg", "example.com/domain/subpkg", "true") {
+		t.Fatalf("expected cross-module local replace subpackage edge module:cmd/app -> module:pkg/domain/subpkg, edges=%+v", g1.Edges)
+	}
+
+	// 3. Removing the replace directive in go.mod invalidates cached .go files and reclassifies as external dep.
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/root\n\ngo 1.24\n",
+	})
+	g2, err := SyncGraph(context.Background(), sb, g1, SyncOptions{
+		WorkspaceHash: "ws_gomod_replace",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil || !g2.Complete {
+		t.Fatalf("SyncGraph after removing replace failed: err=%v complete=%v", err, g2.Complete)
+	}
+	if hasEdge(g2, "module:cmd/app", "module:pkg/domain", "example.com/domain", "true") {
+		t.Fatalf("expected internal cross-module edge removed after deleting go.mod replace, edges=%+v", g2.Edges)
+	}
+	if !hasEdge(g2, "module:cmd/app", "dep:go:example.com/domain", "example.com/domain", "false") {
+		t.Fatalf("expected external dep edge after deleting go.mod replace, edges=%+v", g2.Edges)
+	}
+
+	// 4. Deny policy on the replaced local directory suppresses the cross-module import edge.
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": `module example.com/root
+
+go 1.24
+
+replace example.com/domain => ./pkg/domain
+`,
+	})
+	sbDeny := newTestSandbox(t, ws, []string{"pkg/domain/**"})
+	gDeny, err := SyncGraph(context.Background(), sbDeny, nil, SyncOptions{
+		WorkspaceHash: "ws_gomod_replace_deny",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph with deny failed: %v", err)
+	}
+	if hasEdge(gDeny, "module:cmd/app", "module:pkg/domain", "example.com/domain", "true") {
+		t.Fatalf("denied replaced directory pkg/domain/** must not appear as import edge")
+	}
+}

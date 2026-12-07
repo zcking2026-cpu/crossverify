@@ -1652,8 +1652,8 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 		if cs.ActiveAttempt != nil {
 			pinAudit(auditID, "root1:collab_active_attempt")
 		}
-		if !cs.UpdatedAt.IsZero() && !cs.UpdatedAt.Before(now) {
-			pinAudit(auditID, "root1:concurrent_collab_write")
+		if !cs.UpdatedAt.IsZero() && now.Sub(cs.UpdatedAt) < opts.MaxAge {
+			pinAudit(auditID, "root1:recent_collab_activity")
 		}
 		for _, task := range cs.Tasks {
 			if task.ActiveExecution != nil && isNonTerminalTaskExecutionStatus(task.ActiveExecution.Status) {
@@ -1801,10 +1801,8 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 		// Re-verify under audit -> collab write locks to eliminate TOCTOU races with active writers.
 		prevCS := liveCollabs[auditID]
 		prevDecCount := 0
-		var prevCollabUpdatedAt time.Time
 		if prevCS != nil {
 			prevDecCount = len(prevCS.Decisions)
-			prevCollabUpdatedAt = prevCS.UpdatedAt
 		}
 		reverifyUnderLock := func(sessRaw, collabRaw []byte, hasCollab bool) error {
 			freshSess, _, serr := MigrateSessionRaw(sessRaw)
@@ -1846,7 +1844,7 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 				if len(freshCS.Decisions) > prevDecCount {
 					return errSessionBecamePinned
 				}
-				if !freshCS.UpdatedAt.IsZero() && (!freshCS.UpdatedAt.Before(now) || (!freshCS.UpdatedAt.Equal(prevCollabUpdatedAt) && now.Sub(freshCS.UpdatedAt) < opts.MaxAge)) {
+				if !freshCS.UpdatedAt.IsZero() && now.Sub(freshCS.UpdatedAt) < opts.MaxAge {
 					return errSessionBecamePinned
 				}
 				for _, task := range freshCS.Tasks {

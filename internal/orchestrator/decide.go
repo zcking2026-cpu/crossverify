@@ -380,7 +380,7 @@ func (dc *decisionCoordinator) recordDecision(
 	// Best-effort knowledge graph indexing STRICTLY AFTER collab.lock release (INV-1 + lock ordering).
 	if !replayed && recorded != nil && updatedCS != nil {
 		ws := session.ResolveSessionWorkspace(sess)
-		dc.indexCommittedDecisionInKnowledgeGraph(ws, updatedCS, *recorded)
+		dc.indexCommittedDecisionInKnowledgeGraph(ws, sess, updatedCS, *recorded)
 	}
 
 	var listOut []types.DecisionRecord
@@ -394,6 +394,136 @@ type decisionCandidatePathResolver struct {
 	resolveFindingIDs             func([]string) []string
 	resolveEvidencePaths          func([]string) []string
 	markMissingProposalUnresolved bool
+}
+
+func isInlineCitationRef(raw string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "`\"'")
+	trimmed = strings.TrimSpace(trimmed)
+	low := strings.ToLower(trimmed)
+	return low == "inline" || strings.HasPrefix(low, "inline:")
+}
+
+// resolveCollabEvidenceRefPaths resolves evidence references against evByID.
+// When preserveUnresolved is true (used for proposal/decision evidence citations),
+// non-file or unknown evidence refs are preserved verbatim (or as "inline:unresolved")
+// so strict decision validators fail closed. When preserveUnresolved is false
+// (used for FindingEnrichment evidence refs), plain prose / unknown refs are ignored
+// unless explicitly marked inline:....
+func resolveCollabEvidenceRefPaths(
+	refs []string,
+	evByID map[string]types.EvidenceReference,
+	preserveUnresolved bool,
+) []string {
+	var out []string
+	for _, ref := range refs {
+		trimmed := strings.TrimSpace(ref)
+		if trimmed == "" {
+			continue
+		}
+		if ev, ok := evByID[trimmed]; ok {
+			if p := strings.TrimSpace(ev.Path); p != "" {
+				out = append(out, p)
+			} else if ev.Kind == types.EvidenceFileSpan {
+				out = append(out, "inline:unresolved")
+			} else if preserveUnresolved && ev.Kind != types.EvidenceVerifyCommand && ev.Kind != types.EvidenceReviewRound {
+				out = append(out, "inline:unresolved")
+			}
+			continue
+		}
+		if preserveUnresolved || isInlineCitationRef(trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// buildDecisionCandidatePathResolver builds the single shared strict citation resolver
+// used across immediate KG decision indexing, sync backfill, and artifact-free queries.
+func buildDecisionCandidatePathResolver(
+	sess *persistence.Session,
+	cs *persistence.CollabState,
+) *decisionCandidatePathResolver {
+	evByID, evPathsByFinding := buildCollabEvidenceLookup(cs)
+	sessLocByFindingID := collectSessionFindingLocations(sess)
+
+	enrPathsByAnyID := map[string][]string{}
+	if cs != nil && len(cs.Enrichments) > 0 {
+		enrKeys := make([]string, 0, len(cs.Enrichments))
+		for k := range cs.Enrichments {
+			enrKeys = append(enrKeys, k)
+		}
+		slices.Sort(enrKeys)
+		enrPathsByAnyID = make(map[string][]string, len(cs.Enrichments)*2)
+		for _, key := range enrKeys {
+			enr := cs.Enrichments[key]
+			fid := strings.TrimSpace(enr.FindingID)
+			if fid == "" {
+				continue
+			}
+			var paths []string
+			paths = append(paths, enr.AffectedFiles...)
+			if loc := strings.TrimSpace(enr.Lineage.ClaimLocation); loc != "" {
+				paths = append(paths, loc)
+			}
+			paths = append(paths, resolveCollabEvidenceRefPaths(enr.EvidenceRefs, evByID, false)...)
+			paths = append(paths, evPathsByFinding[fid]...)
+			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" && rawID != fid {
+				paths = append(paths, evPathsByFinding[rawID]...)
+			}
+			if len(paths) == 0 {
+				if loc := sessLocByFindingID[fid]; loc != "" {
+					paths = append(paths, loc)
+				} else if loc := sessLocByFindingID[strings.TrimSpace(enr.Lineage.RawID)]; loc != "" {
+					paths = append(paths, loc)
+				}
+			}
+			enrPathsByAnyID[fid] = paths
+			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" && rawID != fid {
+				enrPathsByAnyID[rawID] = append(enrPathsByAnyID[rawID], paths...)
+			}
+			if dispID := strings.TrimSpace(enr.Lineage.DisplayID); dispID != "" && dispID != fid && dispID != strings.TrimSpace(enr.Lineage.RawID) {
+				enrPathsByAnyID[dispID] = append(enrPathsByAnyID[dispID], paths...)
+			}
+		}
+	}
+
+	resolveFindingIDs := func(findingIDs []string) []string {
+		var out []string
+		for _, fid := range findingIDs {
+			fid = strings.TrimSpace(fid)
+			if fid == "" {
+				continue
+			}
+			if ps, ok := enrPathsByAnyID[fid]; ok {
+				if len(ps) == 0 {
+					out = append(out, "inline:unresolved")
+				} else {
+					out = append(out, ps...)
+				}
+				continue
+			}
+			if loc := sessLocByFindingID[fid]; loc != "" {
+				out = append(out, loc)
+				continue
+			}
+			if ps := evPathsByFinding[fid]; len(ps) > 0 {
+				out = append(out, ps...)
+				continue
+			}
+			out = append(out, "inline:unresolved")
+		}
+		return out
+	}
+
+	resolveProposalEvidencePaths := func(refs []string) []string {
+		return resolveCollabEvidenceRefPaths(refs, evByID, true)
+	}
+
+	return &decisionCandidatePathResolver{
+		resolveFindingIDs:             resolveFindingIDs,
+		resolveEvidencePaths:          resolveProposalEvidencePaths,
+		markMissingProposalUnresolved: true,
+	}
 }
 
 // collectDecisionTaskAffectedPaths validates each task.AffectedFiles entry for tasks bound
@@ -473,6 +603,9 @@ func collectDecisionCandidatePathsWithSandbox(
 ) []string {
 	if cs == nil {
 		return nil
+	}
+	if resolver == nil {
+		resolver = buildDecisionCandidatePathResolver(nil, cs)
 	}
 	seen := make(map[string]struct{})
 	var out []string
@@ -578,13 +711,15 @@ func collectDecisionCandidatePathsWithSandbox(
 // creating store directories/locks when no knowledge graph record exists.
 func (dc *decisionCoordinator) indexCommittedDecisionInKnowledgeGraph(
 	ws string,
+	sess *persistence.Session,
 	cs *persistence.CollabState,
 	committedDec types.DecisionRecord,
 ) {
 	if dc == nil || dc.knowledge == nil || strings.TrimSpace(ws) == "" || cs == nil {
 		return
 	}
-	if len(collectDecisionCandidatePaths(cs, committedDec)) == 0 {
+	resolver := buildDecisionCandidatePathResolver(sess, cs)
+	if len(collectDecisionCandidatePathsWithSandbox(nil, cs, committedDec, resolver)) == 0 {
 		return
 	}
 	sessionsDir := dc.effectiveSessionsDir()
@@ -599,7 +734,7 @@ func (dc *decisionCoordinator) indexCommittedDecisionInKnowledgeGraph(
 	if err != nil || sb == nil {
 		return
 	}
-	candidatePaths := collectDecisionCandidatePathsWithSandbox(sb, cs, committedDec, nil)
+	candidatePaths := collectDecisionCandidatePathsWithSandbox(sb, cs, committedDec, resolver)
 	if len(candidatePaths) == 0 {
 		return
 	}

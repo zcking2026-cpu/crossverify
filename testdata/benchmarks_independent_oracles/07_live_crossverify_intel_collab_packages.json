@@ -1,0 +1,114 @@
+{
+  "project_id": "07_live_crossverify_intel_collab_packages",
+  "language": "go",
+  "source_kind": "live_go_slice",
+  "description": "Live production Go package slice of CrossVerify internal/types, internal/roles, internal/collab, internal/gate, and internal/intel packages",
+  "live_packages": [
+    "internal/types",
+    "internal/roles",
+    "internal/collab",
+    "internal/gate",
+    "internal/intel"
+  ],
+  "control_files": [
+    "internal/roles/router.go"
+  ],
+  "impact_target_files": [
+    "internal/types/intel.go"
+  ],
+  "impact_proposal": "Change core engineering intelligence DTO and Knowledge Graph types",
+  "expected_blast_modules": [
+    "internal/intel"
+  ],
+  "regression_target_file": "internal/roles/router.go",
+  "targets": [
+    {
+      "id": "ARCH-LIVE-IC-1",
+      "kind": "architecture_insight",
+      "file": "internal/intel/",
+      "allowed_perspectives": ["architecture", "maintainability"],
+      "keywords": ["monolithic module", "concentrates high code volume", "high code volume", "maintainability decay"]
+    },
+    {
+      "id": "ARCH-LIVE-IC-2",
+      "kind": "architecture_insight",
+      "file": "internal/types/",
+      "allowed_perspectives": ["architecture", "maintainability"],
+      "keywords": ["hotspot", "fan-in", "safeguard refactoring", "monolithic module", "high code volume"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-IC-01",
+      "file": "internal/",
+      "allowed_perspectives": ["code_quality"],
+      "keywords": ["simplification opportunity", "nesting depth", "parameters"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable complexity reduction in deep parsing/discovery/gate functions."
+    },
+    {
+      "id": "ORC-IC-02",
+      "file": "internal/",
+      "allowed_perspectives": ["code_quality"],
+      "keywords": ["oversized source file", "modular decomposition"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable decomposition suggestion for large intel/collab/gate files."
+    },
+    {
+      "id": "ORC-IC-03",
+      "file": "internal/",
+      "allowed_perspectives": ["maintainability", "architecture"],
+      "keywords": ["monolithic module", "concentrates high code volume", "safeguard refactoring", "hotspot", "fan-in"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable architectural volume/fan-in structural guidance."
+    },
+    {
+      "id": "ORC-IC-04",
+      "file": "internal/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional schema compatibility reminder; deferred behind existing unit tests."
+    },
+    {
+      "id": "ORC-IC-05",
+      "file": "internal/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests", "performance bottleneck"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional benchmark observation; not immediately accepted."
+    },
+    {
+      "id": "ORC-IC-06",
+      "file": "internal/intel/",
+      "allowed_perspectives": ["extensibility"],
+      "keywords": ["concrete-only boundary", "lacks interface abstractions"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Optional abstraction observation on internal/intel analyzers."
+    },
+    {
+      "id": "ORC-IC-07",
+      "file": "internal/types/",
+      "allowed_perspectives": ["extensibility"],
+      "keywords": ["concrete-only boundary", "lacks interface abstractions"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "internal/types intentionally exports concrete serializable domain structs rather than interfaces."
+    },
+    {
+      "id": "ORC-IC-08",
+      "file": "internal/",
+      "allowed_perspectives": ["product_opportunities"],
+      "keywords": ["expose internal capabilities", "public cli/api surface"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Internal engine packages are already fronted by MCP/CLI and should not be exposed directly."
+    }
+  ]
+}

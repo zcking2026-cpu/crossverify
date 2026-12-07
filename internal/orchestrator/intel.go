@@ -428,9 +428,15 @@ func (ic *intelCoordinator) projectQuery(
 
 	var crossRefs []types.CrossSessionRef
 	if needsCrossSessionQuery(req.QueryKind) {
-		refs, refWarns := ic.loadCrossSessionRefsArtifactFree(sb, pol.CanonicalWorkspace)
+		refs, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(sb, pol.CanonicalWorkspace)
 		crossRefs = refs
 		warnings = appendUniqueWarnings(warnings, refWarns...)
+		if graph != nil && req.QueryKind == types.QueryDecisionsForScope {
+			if suppressInvalidAuthoritativeDecisionNodes(graph, crossRefs, authDecNodeIDs, authAuditIDs) > 0 {
+				s := intel.SummarizeGraph(graph)
+				summary = &s
+			}
+		}
 	}
 
 	qRes, err := intel.RunQuery(sb, graph, req.QueryKind, req.Target, req.TargetPaths, req.MaxDepth, crossRefs)
@@ -582,8 +588,9 @@ func (ic *intelCoordinator) projectUnderstand(
 	if err != nil {
 		return nil, err
 	}
-	crossRefs, refWarns := ic.loadCrossSessionRefsArtifactFree(sb, pol.CanonicalWorkspace)
+	crossRefs, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(sb, pol.CanonicalWorkspace)
 	warnings = appendUniqueWarnings(warnings, refWarns...)
+	suppressInvalidAuthoritativeDecisionNodes(graph, crossRefs, authDecNodeIDs, authAuditIDs)
 
 	understanding, err := intel.BuildUnderstanding(sb, graph, req.FocusPaths, crossRefs, req.MaxFiles)
 	if err != nil {
@@ -685,8 +692,9 @@ func (ic *intelCoordinator) projectImpact(
 	if err != nil {
 		return nil, err
 	}
-	crossRefs, refWarns := ic.loadCrossSessionRefsArtifactFree(sb, pol.CanonicalWorkspace)
+	crossRefs, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(sb, pol.CanonicalWorkspace)
 	warnings = appendUniqueWarnings(warnings, refWarns...)
+	suppressInvalidAuthoritativeDecisionNodes(graph, crossRefs, authDecNodeIDs, authAuditIDs)
 
 	iOpts := intel.ImpactOptions{
 		TargetPaths:      req.TargetPaths,
@@ -768,6 +776,7 @@ func sameCanonicalWorkspace(a, b string) bool {
 type backfillDecisionEntry struct {
 	record         types.DecisionRecord
 	candidatePaths []string
+	validDigest    bool
 }
 
 type backfillFindingEntry struct {
@@ -783,9 +792,10 @@ type backfillTaskEntry struct {
 }
 
 type backfillCollabBundle struct {
-	decisions []backfillDecisionEntry
-	findings  []backfillFindingEntry
-	tasks     []backfillTaskEntry
+	decisions             []backfillDecisionEntry
+	findings              []backfillFindingEntry
+	tasks                 []backfillTaskEntry
+	authoritativeAuditIDs map[string]struct{}
 }
 
 // collectBackfillCollabArtifactFree scans existing same-workspace sessions and collab sidecars
@@ -837,20 +847,12 @@ func (ic *intelCoordinator) collectBackfillCollabArtifactFree(sb *sandbox.Sandbo
 		if !sameCanonicalWorkspace(sessWS, canonicalWorkspace) {
 			continue
 		}
-
-		evByID := make(map[string]types.EvidenceReference, len(cs.Evidence))
-		evPathsByFinding := make(map[string][]string)
-		for _, ev := range cs.Evidence {
-			evByID[ev.ID] = ev
-			if strings.TrimSpace(ev.Path) != "" {
-				for _, fid := range ev.FindingIDs {
-					fid = strings.TrimSpace(fid)
-					if fid != "" {
-						evPathsByFinding[fid] = append(evPathsByFinding[fid], ev.Path)
-					}
-				}
-			}
+		if bundle.authoritativeAuditIDs == nil {
+			bundle.authoritativeAuditIDs = map[string]struct{}{}
 		}
+		bundle.authoritativeAuditIDs[aid] = struct{}{}
+
+		evByID, evPathsByFinding := buildCollabEvidenceLookup(cs)
 		sessLocByFinding := collectSessionFindingLocations(sess)
 
 		enrKeys := make([]string, 0, len(cs.Enrichments))
@@ -870,11 +872,7 @@ func (ic *intelCoordinator) collectBackfillCollabArtifactFree(sb *sandbox.Sandbo
 			if loc := strings.TrimSpace(enr.Lineage.ClaimLocation); loc != "" {
 				paths = append(paths, loc)
 			}
-			for _, ref := range enr.EvidenceRefs {
-				if ev, ok := evByID[strings.TrimSpace(ref)]; ok && strings.TrimSpace(ev.Path) != "" {
-					paths = append(paths, ev.Path)
-				}
-			}
+			paths = append(paths, resolveCollabEvidenceRefPaths(enr.EvidenceRefs, evByID, false)...)
 			paths = append(paths, evPathsByFinding[fid]...)
 			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" && rawID != fid {
 				paths = append(paths, evPathsByFinding[rawID]...)
@@ -902,17 +900,17 @@ func (ic *intelCoordinator) collectBackfillCollabArtifactFree(sb *sandbox.Sandbo
 			}
 		}
 
+		decResolver := buildDecisionCandidatePathResolver(sess, cs)
 		for _, dec := range cs.Decisions {
-			if collab.VerifyDecisionDigest(dec) != nil {
-				continue
-			}
-			candidatePaths := collectDecisionCandidatePathsWithSandbox(sb, cs, dec, nil)
-			if len(candidatePaths) == 0 {
-				continue
+			validDigest := collab.VerifyDecisionDigest(dec) == nil
+			var candidatePaths []string
+			if validDigest {
+				candidatePaths = collectDecisionCandidatePathsWithSandbox(sb, cs, dec, decResolver)
 			}
 			bundle.decisions = append(bundle.decisions, backfillDecisionEntry{
 				record:         dec,
 				candidatePaths: candidatePaths,
+				validDigest:    validDigest,
 			})
 		}
 
@@ -953,26 +951,158 @@ func (ic *intelCoordinator) collectBackfillDecisionsArtifactFree(sb *sandbox.San
 	return ic.collectBackfillCollabArtifactFree(sb, canonicalWorkspace).decisions
 }
 
-func decisionNodeCoversCandidatePaths(existingSourcePaths, candidatePaths []string) bool {
-	if len(candidatePaths) == 0 {
-		return true
+func sortedNormalizedDecisionPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
 	}
-	have := make(map[string]struct{}, len(existingSourcePaths))
-	for _, p := range existingSourcePaths {
-		if norm := filepath.ToSlash(strings.TrimSpace(p)); norm != "" {
-			have[norm] = struct{}{}
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		norm := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(raw))), "./")
+		if norm == "" || norm == "." {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func resolveDecisionCandidatePathsStrict(sb *sandbox.Sandbox, rawPaths []string) ([]string, bool) {
+	if sb == nil || len(rawPaths) == 0 {
+		return nil, false
+	}
+	root := sb.Root()
+	seen := make(map[string]struct{}, len(rawPaths))
+	safe := make([]string, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		cand := intel.ParseCitationPath(raw)
+		if cand == "" {
+			return nil, false
+		}
+		absPath, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(cand, root, true)
+		if err != nil || missingOnDisk {
+			return nil, false
+		}
+		relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(relSlash))), "./")
+		if relNorm == "" || relNorm == "." || sb.IsSensitivePath(relNorm) {
+			return nil, false
+		}
+		info, lerr := os.Lstat(absPath)
+		if lerr != nil || !info.Mode().IsRegular() {
+			return nil, false
+		}
+		if _, dup := seen[relNorm]; dup {
+			continue
+		}
+		seen[relNorm] = struct{}{}
+		safe = append(safe, relNorm)
+	}
+	if len(safe) == 0 {
+		return nil, false
+	}
+	sort.Strings(safe)
+	return safe, true
+}
+
+func removeGraphNodeAndIncidentEdges(graph *types.ProjectKnowledgeGraph, nodeID string) bool {
+	if graph == nil || strings.TrimSpace(nodeID) == "" {
+		return false
+	}
+	_, existed := graph.Nodes[nodeID]
+	delete(graph.Nodes, nodeID)
+	removedEdge := false
+	if len(graph.Edges) > 0 {
+		kept := graph.Edges[:0]
+		for _, e := range graph.Edges {
+			if e.FromID == nodeID || e.ToID == nodeID {
+				removedEdge = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+		graph.Edges = kept
+	}
+	return existed || removedEdge
+}
+
+func suppressInvalidAuthoritativeDecisionNodes(
+	graph *types.ProjectKnowledgeGraph,
+	validRefs []types.CrossSessionRef,
+	authoritativeDecisionNodeIDs map[string]struct{},
+	authoritativeAuditIDs map[string]struct{},
+) int {
+	if graph == nil || len(graph.Nodes) == 0 || (len(authoritativeDecisionNodeIDs) == 0 && len(authoritativeAuditIDs) == 0) {
+		return 0
+	}
+	validByNodeID := make(map[string]types.CrossSessionRef, len(validRefs))
+	for _, ref := range validRefs {
+		if ref.Kind != "decision" {
+			continue
+		}
+		nodeID := fmt.Sprintf("decision:%s:%s", strings.TrimSpace(ref.SourceAuditID), strings.TrimSpace(ref.CanonicalID))
+		validByNodeID[nodeID] = ref
+	}
+	var toRemove []string
+	for nodeID, n := range graph.Nodes {
+		if n.Kind != types.NodeDecision {
+			continue
+		}
+		aid := strings.TrimSpace(n.Metadata["source_audit_id"])
+		did := strings.TrimSpace(n.Metadata["decision_id"])
+		authKey := nodeID
+		if aid != "" && did != "" {
+			authKey = fmt.Sprintf("decision:%s:%s", aid, did)
+		}
+		_, isAuthDec := authoritativeDecisionNodeIDs[nodeID]
+		if !isAuthDec {
+			_, isAuthDec = authoritativeDecisionNodeIDs[authKey]
+		}
+		_, isAuthAudit := authoritativeAuditIDs[aid]
+		if !isAuthDec && !isAuthAudit {
+			continue
+		}
+		validRef, isValid := validByNodeID[authKey]
+		if !isValid {
+			toRemove = append(toRemove, nodeID)
+			continue
+		}
+		if strings.TrimSpace(n.Metadata["record_digest"]) != strings.TrimSpace(validRef.RecordDigest) ||
+			!slices.Equal(sortedNormalizedDecisionPaths(n.SourcePaths), sortedNormalizedDecisionPaths(validRef.SafePaths)) {
+			toRemove = append(toRemove, nodeID)
 		}
 	}
+	removed := 0
+	for _, nodeID := range toRemove {
+		if removeGraphNodeAndIncidentEdges(graph, nodeID) {
+			removed++
+		}
+	}
+	return removed
+}
+
+func decisionNodeCoversCandidatePaths(existingSourcePaths, candidatePaths []string) bool {
+	if len(candidatePaths) == 0 {
+		return false
+	}
+	have := sortedNormalizedDecisionPaths(existingSourcePaths)
+	want := make([]string, 0, len(candidatePaths))
 	for _, raw := range candidatePaths {
 		cand := intel.ParseCitationPath(raw)
 		if cand == "" {
-			continue
-		}
-		if _, ok := have[cand]; !ok {
 			return false
 		}
+		want = append(want, cand)
 	}
-	return true
+	wantNorm := sortedNormalizedDecisionPaths(want)
+	if len(wantNorm) == 0 {
+		return false
+	}
+	return slices.Equal(have, wantNorm)
 }
 
 func applyBackfillCollabToGraph(
@@ -984,14 +1114,50 @@ func applyBackfillCollabToGraph(
 		return
 	}
 	now := time.Now().UTC()
+	validDecisionNodeIDs := make(map[string]struct{}, len(bundle.decisions))
 	for _, entry := range bundle.decisions {
-		nodeID := fmt.Sprintf("decision:%s:%s", strings.TrimSpace(entry.record.AuditID), strings.TrimSpace(entry.record.ID))
-		if existing, ok := graph.Nodes[nodeID]; ok && existing.Kind == types.NodeDecision &&
-			existing.Metadata["record_digest"] == strings.TrimSpace(entry.record.RecordDigest) &&
-			decisionNodeCoversCandidatePaths(existing.SourcePaths, entry.candidatePaths) {
+		auditID := strings.TrimSpace(entry.record.AuditID)
+		decID := strings.TrimSpace(entry.record.ID)
+		if auditID == "" || decID == "" {
 			continue
 		}
-		intel.UpsertDecisionInGraph(graph, sb, entry.record, entry.candidatePaths, now)
+		nodeID := fmt.Sprintf("decision:%s:%s", auditID, decID)
+		safePaths, pathsOK := resolveDecisionCandidatePathsStrict(sb, entry.candidatePaths)
+		if !entry.validDigest || !entry.record.Outcome.IsValid() || !pathsOK {
+			removeGraphNodeAndIncidentEdges(graph, nodeID)
+			continue
+		}
+		if existing, ok := graph.Nodes[nodeID]; ok && existing.Kind == types.NodeDecision &&
+			existing.Metadata["record_digest"] == strings.TrimSpace(entry.record.RecordDigest) &&
+			existing.Metadata["digest_kind"] == intel.DigestKindStoredRecord &&
+			existing.Metadata["outcome"] == strings.TrimSpace(string(entry.record.Outcome)) &&
+			slices.Equal(sortedNormalizedDecisionPaths(existing.SourcePaths), safePaths) {
+			validDecisionNodeIDs[nodeID] = struct{}{}
+			continue
+		}
+		if intel.UpsertDecisionInGraph(graph, sb, entry.record, entry.candidatePaths, now) {
+			validDecisionNodeIDs[nodeID] = struct{}{}
+		} else {
+			removeGraphNodeAndIncidentEdges(graph, nodeID)
+		}
+	}
+	if len(bundle.authoritativeAuditIDs) > 0 {
+		var staleDecisionNodeIDs []string
+		for nodeID, n := range graph.Nodes {
+			if n.Kind != types.NodeDecision {
+				continue
+			}
+			aid := strings.TrimSpace(n.Metadata["source_audit_id"])
+			if _, isAuthAudit := bundle.authoritativeAuditIDs[aid]; !isAuthAudit {
+				continue
+			}
+			if _, stillValid := validDecisionNodeIDs[nodeID]; !stillValid {
+				staleDecisionNodeIDs = append(staleDecisionNodeIDs, nodeID)
+			}
+		}
+		for _, nodeID := range staleDecisionNodeIDs {
+			removeGraphNodeAndIncidentEdges(graph, nodeID)
+		}
 	}
 	for _, entry := range bundle.findings {
 		nodeID := fmt.Sprintf("finding:%s:%s", strings.TrimSpace(entry.auditID), strings.TrimSpace(entry.enrichment.FindingID))
@@ -1074,6 +1240,9 @@ func missingBackfillDecisionsForGraph(
 	}
 	var missing []backfillDecisionEntry
 	for _, entry := range entries {
+		if !entry.validDigest || len(entry.candidatePaths) == 0 {
+			continue
+		}
 		auditID := strings.TrimSpace(entry.record.AuditID)
 		decID := strings.TrimSpace(entry.record.ID)
 		if auditID == "" || decID == "" {
@@ -1154,19 +1323,29 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 	sb *sandbox.Sandbox,
 	canonicalWorkspace string,
 ) ([]types.CrossSessionRef, []string) {
+	refs, _, _, warns := ic.loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(sb, canonicalWorkspace)
+	return refs, warns
+}
+
+func (ic *intelCoordinator) loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(
+	sb *sandbox.Sandbox,
+	canonicalWorkspace string,
+) ([]types.CrossSessionRef, map[string]struct{}, map[string]struct{}, []string) {
 	if ic == nil || ic.store == nil || ic.collab == nil || sb == nil {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 
 	auditIDs, err := ic.store.ListAuditIDsArtifactFree()
 	if err != nil {
-		return nil, []string{fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err)}
+		return nil, nil, nil, []string{fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err)}
 	}
 	if len(auditIDs) == 0 {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 
 	var rawRecords []intel.RawCrossSessionRecord
+	authoritativeDecisionNodeIDs := map[string]struct{}{}
+	authoritativeAuditIDs := map[string]struct{}{}
 	for _, aid := range auditIDs {
 		sess, serr := ic.store.LoadArtifactFree(aid)
 		if serr != nil || sess == nil {
@@ -1181,46 +1360,10 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 		if cerr != nil || cs == nil {
 			continue
 		}
+		authoritativeAuditIDs[aid] = struct{}{}
 
-		evByID := make(map[string]types.EvidenceReference, len(cs.Evidence))
-		evPathsByFinding := make(map[string][]string)
-		for _, ev := range cs.Evidence {
-			evByID[ev.ID] = ev
-			if strings.TrimSpace(ev.Path) != "" {
-				for _, fid := range ev.FindingIDs {
-					fid = strings.TrimSpace(fid)
-					if fid != "" {
-						evPathsByFinding[fid] = append(evPathsByFinding[fid], ev.Path)
-					}
-				}
-			}
-		}
-
-		propByID := make(map[string]types.TechnicalProposal, len(cs.Proposals))
-		for _, p := range cs.Proposals {
-			propByID[p.ID] = p
-		}
-
-		threadByID := make(map[string]types.DiscussionThread, len(cs.Threads))
-		for _, th := range cs.Threads {
-			threadByID[th.ID] = th
-		}
-
+		evByID, evPathsByFinding := buildCollabEvidenceLookup(cs)
 		sessLocByFindingID := collectSessionFindingLocations(sess)
-
-		resolveEvidencePaths := func(refs []string) []string {
-			var out []string
-			for _, ref := range refs {
-				trimmed := strings.TrimSpace(ref)
-				if trimmed == "" {
-					continue
-				}
-				if ev, ok := evByID[trimmed]; ok && strings.TrimSpace(ev.Path) != "" {
-					out = append(out, ev.Path)
-				}
-			}
-			return out
-		}
 
 		// Collect FindingEnrichment records in deterministic canonical ID order.
 		enrKeys := make([]string, 0, len(cs.Enrichments))
@@ -1229,7 +1372,6 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 		}
 		sort.Strings(enrKeys)
 
-		enrPathsByAnyID := make(map[string][]string, len(cs.Enrichments)*2)
 		for _, key := range enrKeys {
 			enr := cs.Enrichments[key]
 			fid := strings.TrimSpace(enr.FindingID)
@@ -1241,7 +1383,7 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 			if loc := strings.TrimSpace(enr.Lineage.ClaimLocation); loc != "" {
 				paths = append(paths, loc)
 			}
-			paths = append(paths, resolveEvidencePaths(enr.EvidenceRefs)...)
+			paths = append(paths, resolveCollabEvidenceRefPaths(enr.EvidenceRefs, evByID, false)...)
 			paths = append(paths, evPathsByFinding[fid]...)
 			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" && rawID != fid {
 				paths = append(paths, evPathsByFinding[rawID]...)
@@ -1252,10 +1394,6 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 				} else if loc := sessLocByFindingID[strings.TrimSpace(enr.Lineage.RawID)]; loc != "" {
 					paths = append(paths, loc)
 				}
-			}
-			enrPathsByAnyID[fid] = paths
-			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" {
-				enrPathsByAnyID[rawID] = append(enrPathsByAnyID[rawID], paths...)
 			}
 
 			statusOrOutcome := string(enr.ValidationState)
@@ -1279,41 +1417,15 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 			})
 		}
 
-		collectFindingIDPaths := func(findingIDs []string) []string {
-			var out []string
-			for _, fid := range findingIDs {
-				fid = strings.TrimSpace(fid)
-				if fid == "" {
-					continue
-				}
-				if ps, ok := enrPathsByAnyID[fid]; ok {
-					if len(ps) == 0 {
-						out = append(out, "inline:unresolved")
-					} else {
-						out = append(out, ps...)
-					}
-					continue
-				}
-				if loc := sessLocByFindingID[fid]; loc != "" {
-					out = append(out, loc)
-					continue
-				}
-				if ps := evPathsByFinding[fid]; len(ps) > 0 {
-					out = append(out, ps...)
-					continue
-				}
-				out = append(out, "inline:unresolved")
-			}
-			return out
-		}
-
 		// Collect verified DecisionRecord entries (F-007: strictly verify canonical digest via collab.VerifyDecisionDigest).
-		decResolver := &decisionCandidatePathResolver{
-			resolveFindingIDs:             collectFindingIDPaths,
-			resolveEvidencePaths:          resolveEvidencePaths,
-			markMissingProposalUnresolved: true,
-		}
+		decResolver := buildDecisionCandidatePathResolver(sess, cs)
 		for _, dec := range cs.Decisions {
+			if did := strings.TrimSpace(dec.ID); did != "" {
+				authoritativeDecisionNodeIDs[fmt.Sprintf("decision:%s:%s", aid, did)] = struct{}{}
+				if decAuditID := strings.TrimSpace(dec.AuditID); decAuditID != "" && decAuditID != aid {
+					authoritativeDecisionNodeIDs[fmt.Sprintf("decision:%s:%s", decAuditID, did)] = struct{}{}
+				}
+			}
 			if err := collab.VerifyDecisionDigest(dec); err != nil {
 				continue
 			}
@@ -1341,7 +1453,7 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 			var taskPaths []string
 			taskPaths = append(taskPaths, task.AffectedFiles...)
 			if len(task.FindingIDs) > 0 {
-				taskPaths = append(taskPaths, collectFindingIDPaths(task.FindingIDs)...)
+				taskPaths = append(taskPaths, decResolver.resolveFindingIDs(task.FindingIDs)...)
 			}
 			snap := strings.TrimSpace(task.ImplementedSnapshotSHA)
 			if snap == "" {
@@ -1363,7 +1475,7 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 		}
 	}
 
-	return intel.BuildCrossSessionRefs(sb, rawRecords), nil
+	return intel.BuildCrossSessionRefs(sb, rawRecords), authoritativeDecisionNodeIDs, authoritativeAuditIDs, nil
 }
 
 func collectSessionFindingLocations(sess *persistence.Session) map[string]string {

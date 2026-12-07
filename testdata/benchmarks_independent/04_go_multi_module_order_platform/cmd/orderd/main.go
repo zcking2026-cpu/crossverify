@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"os"
 
+	domain "example.com/orderplatform-domain"
 	"example.com/orderplatform/pkg/catalog"
 	"example.com/orderplatform/pkg/clock"
-	"example.com/orderplatform/pkg/domain"
 	"example.com/orderplatform/pkg/events"
 	"example.com/orderplatform/pkg/inventory"
 	"example.com/orderplatform/pkg/pricing"

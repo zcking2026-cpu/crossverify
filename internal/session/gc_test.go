@@ -2980,7 +2980,7 @@ func TestSessionGCProtectsTopicOnlyDiscussionCommittedDuringScan(t *testing.T) {
 		if slices.Contains(rep.Deleted, auditID) {
 			t.Fatalf("audit %s with discussion committed during scan must NOT be deleted: %+v", auditID, rep)
 		}
-		assertPinnedExactReason(t, rep, auditID, "root1:concurrent_collab_write")
+		assertPinnedExactReason(t, rep, auditID, "root1:recent_collab_activity")
 		assertPreservedLiveWithDiscussion(t, sessionsDir, store, writerCollab, archive && !dryRun)
 	}
 
@@ -3103,6 +3103,25 @@ func TestSessionGCProtectsTopicOnlyDiscussionCommittedDuringScan(t *testing.T) {
 	t.Run("during_scan_absent_sidecar_dry_run", func(t *testing.T) {
 		runCommittedBeforeCollabScan(t, false, true, true, now)
 	})
+	preStartTS := now.Add(-time.Second)
+	t.Run("during_scan_pre_start_ts_absent_sidecar_archive_true", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, false, true, false, preStartTS)
+	})
+	t.Run("during_scan_pre_start_ts_absent_sidecar_archive_false", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, false, false, false, preStartTS)
+	})
+	t.Run("during_scan_pre_start_ts_existing_sidecar_archive_true", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, true, true, false, preStartTS)
+	})
+	t.Run("during_scan_pre_start_ts_existing_sidecar_archive_false", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, true, false, false, preStartTS)
+	})
+	t.Run("during_scan_pre_start_ts_absent_sidecar_dry_run", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, false, true, true, preStartTS)
+	})
+	t.Run("during_scan_pre_start_ts_existing_sidecar_dry_run", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, true, true, true, preStartTS)
+	})
 	t.Run("reverify_under_lock_absent_sidecar_archive_true", func(t *testing.T) {
 		runCommittedBeforeCollabLockReverify(t, false, true, now)
 	})
@@ -3114,5 +3133,78 @@ func TestSessionGCProtectsTopicOnlyDiscussionCommittedDuringScan(t *testing.T) {
 	})
 	t.Run("reverify_under_lock_existing_sidecar_archive_false", func(t *testing.T) {
 		runCommittedBeforeCollabLockReverify(t, true, false, now.Add(time.Second))
+	})
+	t.Run("reverify_under_lock_pre_start_ts_absent_sidecar_archive_true", func(t *testing.T) {
+		runCommittedBeforeCollabLockReverify(t, false, true, preStartTS)
+	})
+	t.Run("reverify_under_lock_pre_start_ts_absent_sidecar_archive_false", func(t *testing.T) {
+		runCommittedBeforeCollabLockReverify(t, false, false, preStartTS)
+	})
+	t.Run("reverify_under_lock_pre_start_ts_existing_sidecar_archive_true", func(t *testing.T) {
+		runCommittedBeforeCollabLockReverify(t, true, true, preStartTS)
+	})
+	t.Run("reverify_under_lock_pre_start_ts_existing_sidecar_archive_false", func(t *testing.T) {
+		runCommittedBeforeCollabLockReverify(t, true, false, preStartTS)
+	})
+	t.Run("recent_collab_activity_max_age_boundary_and_root3_closure", func(t *testing.T) {
+		isolateGCOperatorConfigEnv(t)
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		const maxAge = 30 * 24 * time.Hour
+		const (
+			idExact   = "aud_collab_age_exact"
+			idUnder   = "aud_collab_age_under"
+			idHop     = "aud_collab_age_under_rereview_hop"
+		)
+		saveGCSessionFixture(t, store, idExact, types.JobCompleted, types.VerdictFail, old)
+		saveGCSessionFixture(t, store, idUnder, types.JobCompleted, types.VerdictFail, old)
+		saveGCSessionFixture(t, store, idHop, types.JobCompleted, types.VerdictPass, old)
+
+		exactCollab := NewCollabStore(sessionsDir)
+		exactCollab.now = func() time.Time { return now.Add(-maxAge) }
+		if _, err := exactCollab.UpdateTx(idExact, func(cs *persistence.CollabState) error {
+			cs.CollaborationState = types.CollabDiscussionPending
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateTx(%s): %v", idExact, err)
+		}
+
+		underCollab := NewCollabStore(sessionsDir)
+		underCollab.now = func() time.Time { return now.Add(-maxAge + time.Second) }
+		if _, err := underCollab.UpdateTx(idUnder, func(cs *persistence.CollabState) error {
+			cs.CollaborationState = types.CollabDiscussionPending
+			cs.Tasks = []types.ImprovementTask{{
+				ID:               "task_recent_hop",
+				AuditID:          idUnder,
+				Revision:         1,
+				Title:            "Referenced re-review audit",
+				VerificationMode: types.TaskVerifyIndependentReviewOnly,
+				ReReviewAuditID:  idHop,
+				Status:           types.TaskVerified,
+			}}
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateTx(%s): %v", idUnder, err)
+		}
+
+		rep, err := RunSessionGC(sessionsDir, GCOptions{
+			MaxAge:  maxAge,
+			Archive: true,
+			Now:     now,
+		})
+		if err != nil {
+			t.Fatalf("RunSessionGC: %v", err)
+		}
+		if !reflect.DeepEqual(rep.Archived, []string{idExact}) {
+			t.Fatalf("Archived = %v, want [%s]", rep.Archived, idExact)
+		}
+		if !store.SessionExists(idUnder) || !store.SessionExists(idHop) {
+			t.Fatalf("expected %s and its Root 3 hop %s to stay live", idUnder, idHop)
+		}
+		assertPinnedExactReason(t, rep, idUnder, "root1:recent_collab_activity")
+		assertPinnedExactReason(t, rep, idHop, "root3:task_re_review_audit")
 	})
 }

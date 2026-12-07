@@ -297,13 +297,20 @@ func printPhase5EvalReport(w io.Writer, report *eval.Phase5BenchmarkReport, benc
 			ind.UsefulRecommendationPrecision, ind.RecommendationAcceptanceRate, ind.FalsePositiveRate)
 		writeRedactedf(w, "  Evidence acc:     %.3f  Regression detect: %.3f  Cost: $%.4f  Latency: %dms\n",
 			ind.EvidenceAccuracy, ind.RegressionDetectionRate, ind.TotalCostUSD, ind.TotalLatencyMs)
+		if len(ind.Limitations) > 0 {
+			writeRedacted(w, "  Limitations:\n")
+			for _, lim := range ind.Limitations {
+				writeRedactedf(w, "    - %s\n", lim)
+			}
+		}
 	}
 
 	gateStatus := "FAIL"
 	if report.Gate.Passed {
 		gateStatus = "PASS"
 	}
-	writeRedactedf(w, "\nRelease Gate: %s\n", gateStatus)
+	writeRedactedf(w, "\nPhase 5 Release Gate: %s\n", gateStatus)
+	writeRedacted(w, "  Scope: evaluates the deterministic 12D + 7-archetype suite separately from the independent 7-project benchmark scores.\n")
 	for _, crit := range report.Gate.Criteria {
 		tag := "FAIL"
 		if crit.Passed {

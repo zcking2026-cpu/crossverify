@@ -1,7 +1,7 @@
 {
   "project_id": "04_go_multi_module_order_platform",
   "language": "go",
-  "description": "Complex 7-package Go order platform with clean clock/catalog controls, multi-hop catalog->pricing->domain blast radius, domain->api layering leak, silent snapshot write error, TTL expiration omission, dead-letter panic stub, unbounded HTTP body read, and missing CLI --help",
+  "description": "Complex 2-module (go.mod + pkg/domain/go.mod via local replace) 7-package Go order platform with clean clock/catalog controls, cross-module catalog->pricing->domain->orderd blast radius, domain->api layering leak, silent snapshot write error, TTL expiration omission, dead-letter panic stub, unbounded HTTP body read, and missing CLI --help",
   "control_files": [
     "pkg/clock/clock.go",
     "pkg/catalog/catalog.go"
@@ -11,7 +11,8 @@
   ],
   "expected_blast_modules": [
     "pkg/pricing",
-    "pkg/domain"
+    "pkg/domain",
+    "cmd/orderd"
   ],
   "targets": [
     {

@@ -605,8 +605,20 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 				t.Fatalf("expected independent report to include project %q, got %v", wantID, gotProjectIDs)
 			}
 		}
+		if len(report.Independent.Limitations) < 4 {
+			t.Fatalf("expected >= 4 measurement Limitations in Phase 5 JSON independent report, got %+v", report.Independent.Limitations)
+		}
+		joinedLims := strings.ToLower(strings.Join(report.Independent.Limitations, "\n"))
+		for _, wantLim := range []string{"static-only", "synthetic", "internal go package", "line numbers", "connect()", "replace"} {
+			if !strings.Contains(joinedLims, wantLim) {
+				t.Fatalf("expected independent JSON Limitations to mention %q, got:\n%s", wantLim, joinedLims)
+			}
+		}
+		if !strings.Contains(report.Independent.GateCoverage, "Phase 5 Release Gate") || !strings.Contains(strings.ToLower(report.Independent.GateCoverage), "separately") {
+			t.Fatalf("expected independent JSON GateCoverage to explain separation from Phase 5 Release Gate, got %q", report.Independent.GateCoverage)
+		}
 
-		// Verify human-readable Phase 5 formatter includes 12/12, subsystem metrics, independent suite, and gate criteria.
+		// Verify human-readable Phase 5 formatter includes 12/12, subsystem metrics, independent suite, limitations, and labeled gate scope.
 		var human bytes.Buffer
 		if err := printPhase5EvalReport(&human, &report, benchDir, false); err != nil {
 			t.Fatalf("printPhase5EvalReport human: %v", err)
@@ -619,7 +631,9 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"Stale evidence:",
 			"Independent Real-World Intelligence Benchmark (7 project(s)):",
 			"Arch prec:",
-			"Release Gate: PASS",
+			"Limitations:",
+			"Phase 5 Release Gate: PASS",
+			"separately from the independent",
 			"[PASS] all_12_dimensions_covered",
 		} {
 			if !strings.Contains(human.String(), want) {

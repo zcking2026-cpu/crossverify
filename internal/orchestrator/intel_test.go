@@ -5594,7 +5594,8 @@ func TestProjectSyncDoesNotPinUnpinnedAuditsViaRawFindings(t *testing.T) {
 		t.Fatalf("expected pinned audit %s to backfill NodeDecision (%v) and NodeFinding (%v)", pinned.AuditID, sawPinnedDec, sawPinnedFinding)
 	}
 
-	// Age both audits past GC MaxAge and run Session GC: unpinned MUST be archived, pinned MUST remain live.
+	// Age both audits past GC MaxAge and run Session GC (advance Now past MaxAge so both
+	// sessions and their collab sidecars are expired): unpinned MUST be archived, pinned MUST remain live.
 	oldTime := time.Now().UTC().Add(-24 * time.Hour)
 	for _, aid := range []string{unpinned.AuditID, pinned.AuditID} {
 		if _, err := store.Update(aid, func(s *persistence.Session) error {
@@ -5607,7 +5608,7 @@ func TestProjectSyncDoesNotPinUnpinnedAuditsViaRawFindings(t *testing.T) {
 	if _, err := session.RunSessionGC(sessionsDir, session.GCOptions{
 		MaxAge:  time.Hour,
 		Archive: true,
-		Now:     time.Now().UTC(),
+		Now:     time.Now().UTC().Add(2 * time.Hour),
 	}); err != nil {
 		t.Fatalf("RunSessionGC: %v", err)
 	}
