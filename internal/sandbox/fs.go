@@ -595,7 +595,7 @@ func isCrossVerifyAtomicTempFile(name string) bool {
 	}
 	body := strings.TrimSuffix(strings.TrimPrefix(name, ".cv-atomic-"), ".tmp")
 	pidStr, randHex, ok := strings.Cut(body, "-")
-	if !ok || pidStr == "" || len(randHex) != 16 {
+	if !ok || pidStr == "" || pidStr[0] < '1' || pidStr[0] > '9' || len(randHex) != 16 {
 		return false
 	}
 	for i := 0; i < len(pidStr); i++ {
