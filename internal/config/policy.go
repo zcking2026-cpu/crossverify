@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,12 @@ const (
 	AutonomyModeAdvisory      = "advisory"
 	AutonomyModeCollaborative = "collaborative"
 	AutonomyModeAutonomous    = "autonomous"
+)
+
+const (
+	WorkingModeReadOnly      = "read-only"
+	WorkingModeCollaborative = "collaborative"
+	WorkingModeAutonomous    = "autonomous"
 )
 
 const (
@@ -56,6 +63,7 @@ type AutonomyConfig struct {
 	AllowUnconfinedTestSubprocesses bool     `yaml:"allow_unconfined_test_subprocesses,omitempty" json:"allow_unconfined_test_subprocesses,omitempty"`
 	ExecSandboxWrapper              []string `yaml:"exec_sandbox_wrapper,omitempty" json:"exec_sandbox_wrapper,omitempty"`
 	RequireConfirmationFor          []string `yaml:"require_confirmation_for,omitempty" json:"require_confirmation_for,omitempty"`
+	RestrictedPaths                 []string `yaml:"restricted_paths,omitempty" json:"restricted_paths,omitempty"`
 }
 
 var allowedGitPolicyYAMLKeys = map[string]struct{}{
@@ -75,6 +83,7 @@ var allowedAutonomyYAMLKeys = map[string]struct{}{
 	"allow_unconfined_test_subprocesses": {},
 	"exec_sandbox_wrapper":               {},
 	"require_confirmation_for":           {},
+	"restricted_paths":                   {},
 }
 
 // UnmarshalYAML strictly validates YAML mapping keys for GitPolicyConfig so
@@ -278,6 +287,52 @@ func ValidateAutonomyMode(raw string) (string, error) {
 	}
 }
 
+// NormalizeWorkingMode maps user-friendly working mode names onto canonical autonomy.mode values:
+//   - "read-only" (or "advisory") -> "advisory" (Read-only)
+//   - "collaborative" (or "collaborative-dev") -> "collaborative" (Collaborative Development)
+//   - "autonomous" (or "autonomous-dev") -> "autonomous" (Autonomous Development)
+func NormalizeWorkingMode(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", nil
+	}
+	switch v {
+	case WorkingModeReadOnly, "readonly", "read_only", AutonomyModeAdvisory:
+		return AutonomyModeAdvisory, nil
+	case WorkingModeCollaborative, "collaborative-dev", "collaborative_dev", "collaborative-development", "collaborative_development":
+		return AutonomyModeCollaborative, nil
+	case WorkingModeAutonomous, "autonomous-dev", "autonomous_dev", "autonomous-development", "autonomous_development":
+		return AutonomyModeAutonomous, nil
+	default:
+		return "", fmt.Errorf("invalid working mode %q (allowed: %s, %s, %s)",
+			raw, WorkingModeReadOnly, WorkingModeCollaborative, WorkingModeAutonomous)
+	}
+}
+
+// WorkingModeDisplayName returns a clear human-readable name for the active working mode.
+func WorkingModeDisplayName(ac AutonomyConfig) string {
+	mode := strings.ToLower(strings.TrimSpace(ac.Mode))
+	if mode == "" {
+		mode = AutonomyModeCollaborative
+	}
+	switch mode {
+	case AutonomyModeAdvisory:
+		return "Read-only"
+	case AutonomyModeCollaborative:
+		if ac.AllowWrites {
+			return "Collaborative Development (writes enabled)"
+		}
+		return "Collaborative Development (read-only until allow_writes=true)"
+	case AutonomyModeAutonomous:
+		if ac.AllowWrites {
+			return "Autonomous Development (writes enabled)"
+		}
+		return "Autonomous Development (read-only until allow_writes=true)"
+	default:
+		return mode
+	}
+}
+
 // ValidateGitPolicy validates all fields of a GitPolicyConfig without mutating it.
 func ValidateGitPolicy(gp *GitPolicyConfig) error {
 	if gp == nil {
@@ -324,6 +379,24 @@ func ValidateAutonomy(ac *AutonomyConfig) error {
 	for i, arg := range ac.ExecSandboxWrapper {
 		if strings.TrimSpace(arg) == "" {
 			return fmt.Errorf("autonomy.exec_sandbox_wrapper[%d]: wrapper argv entry must not be empty", i)
+		}
+	}
+	for i, rawPat := range ac.RestrictedPaths {
+		pat := strings.TrimSpace(rawPat)
+		if pat == "" {
+			return fmt.Errorf("autonomy.restricted_paths[%d]: pattern must not be empty", i)
+		}
+		norm := strings.ReplaceAll(pat, "\\", "/")
+		if strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':') {
+			return fmt.Errorf("autonomy.restricted_paths[%d] (%q): must be a workspace-relative path or glob pattern", i, rawPat)
+		}
+		for _, seg := range strings.Split(norm, "/") {
+			if seg == ".." {
+				return fmt.Errorf("autonomy.restricted_paths[%d] (%q): parent traversal '..' is not allowed", i, rawPat)
+			}
+		}
+		if err := validatePathMatchPattern(norm); err != nil {
+			return fmt.Errorf("autonomy.restricted_paths[%d] (%q): invalid glob pattern: %w", i, rawPat, err)
 		}
 	}
 	return nil
@@ -541,22 +614,94 @@ func ExplainAutonomyPolicy(ac AutonomyConfig) string {
 	if mode == "" {
 		mode = AutonomyModeCollaborative
 	}
+	displayName := WorkingModeDisplayName(ac)
 	conseq := ac.RequireConfirmationFor
 	if len(conseq) == 0 {
 		conseq = DefaultAutonomyConfig().RequireConfirmationFor
 	}
 	conseqList := strings.Join(conseq, ", ")
+	restrictedNote := ""
+	if len(ac.RestrictedPaths) > 0 {
+		restrictedNote = fmt.Sprintf("; restricted_paths=[%s] always require confirmation", strings.Join(ac.RestrictedPaths, ", "))
+	}
 	if mode == AutonomyModeAdvisory {
-		return "advisory (read-only): analysis, planning, and verification are allowed; workspace file writes and task promotions are disabled."
+		return fmt.Sprintf("%s (mode=advisory): analysis, planning, and verification are allowed; workspace file writes and task promotions are disabled.", displayName)
 	}
 	if !ac.AllowWrites {
-		return fmt.Sprintf("%s (read-only until allow_writes=true): planning and inspection are allowed; enable autonomy.allow_writes: true in global config.yaml to run staged workspace edits and confined local tests (consequential guardrails: %s).", mode, conseqList)
+		return fmt.Sprintf("%s (mode=%s): planning and inspection are allowed; enable autonomy.allow_writes: true (or run `crossverify init --working-mode %s --allow-writes`) to run routine scoped source edits and confined local tests (confirmation reserved for: %s%s).", displayName, mode, mode, conseqList, restrictedNote)
 	}
-	preApproval := "off (ordinary scoped source edits and local tests proceed via isolated staging + SHA-256 integrity checks without repeated prompts)"
+	preApproval := "off (routine scoped source edits and local tests proceed via isolated staging + SHA-256 integrity checks without repeated approvals)"
 	if mode == AutonomyModeCollaborative && ac.RequireTaskApproval != nil && *ac.RequireTaskApproval {
 		preApproval = "required (out-of-band `crossverify tasks approve` required before each task execution)"
 	}
-	return fmt.Sprintf("%s (writes enabled): task pre-approval=%s; patch-bound confirmation (`crossverify tasks confirm`) required for [%s]; promotion transitions tasks strictly to IMPLEMENTED (never VERIFIED).", mode, preApproval, conseqList)
+	return fmt.Sprintf("%s (mode=%s): task pre-approval=%s; patch-bound confirmation (`crossverify tasks confirm`) reserved for [%s]%s; sandbox isolation, rollback, and INV-4 (IMPLEMENTED != VERIFIED) remain active.", displayName, mode, preApproval, conseqList, restrictedNote)
+}
+
+// MatchRestrictedPath reports whether a workspace-relative path matches any operator-configured
+// restricted_paths glob pattern. Supports trailing "/" directory prefixes, single-segment
+// path.Match wildcards (*, ?, [...]), and recursive "**" directory wildcards.
+func MatchRestrictedPath(relPath string, patterns []string) bool {
+	normPath := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/")), "./")
+	if normPath == "" || normPath == "." || len(patterns) == 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		normPath = strings.ToLower(normPath)
+	}
+	pathSegs := strings.Split(normPath, "/")
+	for _, rawPat := range patterns {
+		pat := strings.TrimSpace(rawPat)
+		if pat == "" {
+			continue
+		}
+		normPat := strings.ReplaceAll(pat, "\\", "/")
+		if runtime.GOOS == "windows" {
+			normPat = strings.ToLower(normPat)
+		}
+		isDirPrefix := strings.HasSuffix(normPat, "/")
+		normPat = strings.TrimPrefix(path.Clean(strings.TrimSuffix(normPat, "/")), "./")
+		if normPat == "" || normPat == "." {
+			continue
+		}
+		if isDirPrefix {
+			if normPath == normPat || strings.HasPrefix(normPath, normPat+"/") {
+				return true
+			}
+			continue
+		}
+		if !strings.Contains(normPat, "/") {
+			if ok, err := path.Match(normPat, path.Base(normPath)); err == nil && ok {
+				return true
+			}
+		}
+		if matchGlobSegments(strings.Split(normPat, "/"), pathSegs) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchGlobSegments(patSegs, pathSegs []string) bool {
+	if len(patSegs) == 0 {
+		return len(pathSegs) == 0
+	}
+	if patSegs[0] == "**" {
+		if matchGlobSegments(patSegs[1:], pathSegs) {
+			return true
+		}
+		if len(pathSegs) > 0 {
+			return matchGlobSegments(patSegs, pathSegs[1:])
+		}
+		return false
+	}
+	if len(pathSegs) == 0 {
+		return false
+	}
+	ok, err := path.Match(patSegs[0], pathSegs[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchGlobSegments(patSegs[1:], pathSegs[1:])
 }
 
 // MatchesProtectedBranch reports whether branch matches any protected branch pattern.

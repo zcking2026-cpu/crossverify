@@ -184,6 +184,15 @@ func buildStrictWorkspaceSandbox(ws string, auditType types.AuditType, cfg *conf
 	return sb, pol, trustedCmds, trustWarnings, nil
 }
 
+// buildStrictWorkspaceSandboxForTasks resolves strict workspace policy and trusted
+// verification commands for improvement task creation, planning, execution, rollback,
+// and server-owned verification. Unlike option_selection review rounds (where reviewer
+// models must not run shell commands), tasks created from an option_selection or design
+// decision implement real code and must be able to execute operator-trusted verify_commands.
+func buildStrictWorkspaceSandboxForTasks(ws string, cfg *config.Config) (*sandbox.Sandbox, *config.ResolvedWorkspacePolicy, map[string]types.VerifyCommand, []string, error) {
+	return buildStrictWorkspaceSandbox(ws, types.AuditCodeDelivery, cfg)
+}
+
 func selectAuditRoles(
 	auditType types.AuditType,
 	changedPaths []string,

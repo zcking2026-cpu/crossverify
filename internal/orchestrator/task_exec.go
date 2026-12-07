@@ -34,6 +34,7 @@ const (
 	consequentialReasonMajorArchitecture    = "major_architectural_changes"
 	consequentialReasonExternalDeploy       = "external_publication_or_deployment"
 	consequentialReasonScopeExpansion       = "scope_expansion_beyond_affected_files"
+	consequentialReasonRestrictedActions    = "restricted_actions"
 	defaultExecutionLeaseTTLSeconds         = 300
 	maxKnowledgeRefreshCASRetries           = 3
 )
@@ -58,6 +59,8 @@ func normalizeConfirmationCategory(raw string) string {
 		return consequentialReasonExternalDeploy
 	case consequentialReasonScopeExpansion:
 		return consequentialReasonScopeExpansion
+	case consequentialReasonRestrictedActions, "restricted_paths":
+		return consequentialReasonRestrictedActions
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -140,6 +143,18 @@ func detectConsequentialOperations(
 	declaredAffectedFiles []string,
 	requireConfirmationFor []string,
 ) []string {
+	return detectConsequentialOperationsWithRestricted(normEdits, targetPaths, declaredAffectedFiles, requireConfirmationFor, nil)
+}
+
+// detectConsequentialOperationsWithRestricted extends consequential-operation detection with
+// operator-configured autonomy.restricted_paths globs, which always require confirmation.
+func detectConsequentialOperationsWithRestricted(
+	normEdits []types.FileEditOp,
+	targetPaths []string,
+	declaredAffectedFiles []string,
+	requireConfirmationFor []string,
+	restrictedPaths []string,
+) []string {
 	if len(targetPaths) == 0 && len(normEdits) > 0 {
 		targetPaths = make([]string, 0, len(normEdits))
 		for _, e := range normEdits {
@@ -155,11 +170,12 @@ func detectConsequentialOperations(
 	}
 
 	var (
-		hasDelete       bool
-		hasMigration    bool
-		hasCoreArchPath bool
-		hasDeployConfig bool
-		modules         = make(map[string]bool, len(targetPaths))
+		hasDelete         bool
+		hasMigration      bool
+		hasCoreArchPath   bool
+		hasDeployConfig   bool
+		hasRestrictedPath bool
+		modules           = make(map[string]bool, len(targetPaths))
 	)
 	for _, edit := range normEdits {
 		if strings.EqualFold(strings.TrimSpace(edit.Action), "delete") {
@@ -177,6 +193,9 @@ func detectConsequentialOperations(
 		if isExternalDeployOrPublishPath(p) {
 			hasDeployConfig = true
 		}
+		if config.MatchRestrictedPath(p, restrictedPaths) {
+			hasRestrictedPath = true
+		}
 		modules[topLevelModuleKey(p)] = true
 	}
 
@@ -192,6 +211,9 @@ func detectConsequentialOperations(
 	}
 	if enabled[consequentialReasonExternalDeploy] && hasDeployConfig {
 		reasons = append(reasons, consequentialReasonExternalDeploy)
+	}
+	if hasRestrictedPath {
+		reasons = append(reasons, consequentialReasonRestrictedActions)
 	}
 
 	if len(targetPaths) > 0 {
@@ -427,7 +449,7 @@ func (tc *tasksCoordinator) planTask(
 		if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessionsDir); err != nil {
 			return nil, err
 		}
-		sb, _, trustedCmds, warnings, err := buildStrictWorkspaceSandbox(ws, sess.AuditType, tc.cfg)
+		sb, _, trustedCmds, warnings, err := buildStrictWorkspaceSandboxForTasks(ws, tc.cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -449,7 +471,7 @@ func (tc *tasksCoordinator) planTask(
 			return nil, err
 		}
 
-		consequentialReasons := detectConsequentialOperations(normEdits, targetPaths, preTask.AffectedFiles, tc.cfg.Autonomy.RequireConfirmationFor)
+		consequentialReasons := detectConsequentialOperationsWithRestricted(normEdits, targetPaths, preTask.AffectedFiles, tc.cfg.Autonomy.RequireConfirmationFor, tc.cfg.Autonomy.RestrictedPaths)
 		attemptID, err := newExecutionAttemptID()
 		if err != nil {
 			return nil, err
@@ -660,7 +682,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessionsDir); err != nil {
 		return nil, err
 	}
-	sb, pol, trustedCmds, warnings, err := buildStrictWorkspaceSandbox(ws, sess.AuditType, tc.cfg)
+	sb, pol, trustedCmds, warnings, err := buildStrictWorkspaceSandboxForTasks(ws, tc.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -972,7 +994,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	}
 
 	redactedCmdResults := redactCommandResults(cmdResults)
-	consequentialReasons := detectConsequentialOperations(normEdits, targetPaths, targetTask.AffectedFiles, tc.cfg.Autonomy.RequireConfirmationFor)
+	consequentialReasons := detectConsequentialOperationsWithRestricted(normEdits, targetPaths, targetTask.AffectedFiles, tc.cfg.Autonomy.RequireConfirmationFor, tc.cfg.Autonomy.RestrictedPaths)
 
 	failStagedAttempt := func(cause error) (*transport.TasksResponse, error) {
 		failAt := time.Now().UTC()
@@ -1910,7 +1932,7 @@ func (tc *tasksCoordinator) rollbackTask(
 		if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessionsDir); err != nil {
 			return nil, err
 		}
-		sb, pol, _, warnings, err := buildStrictWorkspaceSandbox(ws, sess.AuditType, tc.cfg)
+		sb, pol, _, warnings, err := buildStrictWorkspaceSandboxForTasks(ws, tc.cfg)
 		if err != nil {
 			return nil, err
 		}

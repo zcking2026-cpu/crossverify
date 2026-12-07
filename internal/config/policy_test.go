@@ -753,3 +753,116 @@ deny_globs:
 		t.Fatalf("unexpected RepoConfig fields: %+v", rc)
 	}
 }
+
+func TestWorkingModesAndRestrictedPaths(t *testing.T) {
+	// 1. Working mode normalization across all 3 canonical modes and aliases.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"read-only", AutonomyModeAdvisory},
+		{"ReadOnly", AutonomyModeAdvisory},
+		{"advisory", AutonomyModeAdvisory},
+		{"collaborative", AutonomyModeCollaborative},
+		{"collaborative-dev", AutonomyModeCollaborative},
+		{"autonomous", AutonomyModeAutonomous},
+		{"autonomous-development", AutonomyModeAutonomous},
+	} {
+		got, err := NormalizeWorkingMode(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeWorkingMode(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	if _, err := NormalizeWorkingMode("yolo"); err == nil {
+		t.Fatalf("expected invalid working mode to error")
+	}
+
+	// 2. Display names and policy explanations clearly name all 3 working modes.
+	if got := WorkingModeDisplayName(AutonomyConfig{Mode: AutonomyModeAdvisory}); got != "Read-only" {
+		t.Fatalf("WorkingModeDisplayName(advisory) = %q, want Read-only", got)
+	}
+	if got := WorkingModeDisplayName(AutonomyConfig{Mode: AutonomyModeCollaborative, AllowWrites: true}); !strings.Contains(got, "Collaborative Development") || !strings.Contains(got, "writes enabled") {
+		t.Fatalf("unexpected collaborative writes display name: %q", got)
+	}
+	if got := WorkingModeDisplayName(AutonomyConfig{Mode: AutonomyModeAutonomous, AllowWrites: true}); !strings.Contains(got, "Autonomous Development") || !strings.Contains(got, "writes enabled") {
+		t.Fatalf("unexpected autonomous writes display name: %q", got)
+	}
+	expl := ExplainAutonomyPolicy(AutonomyConfig{
+		Mode:            AutonomyModeCollaborative,
+		AllowWrites:     true,
+		RestrictedPaths: []string{"auth/**", "billing/ledger.go"},
+	})
+	if !strings.Contains(expl, "Collaborative Development") || !strings.Contains(expl, "restricted_paths=[auth/**, billing/ledger.go]") {
+		t.Fatalf("ExplainAutonomyPolicy missing working mode or restricted_paths: %q", expl)
+	}
+
+	// 3. ValidateAutonomy rejects empty, absolute, traversal, and malformed restricted_paths.
+	for _, bad := range []string{"", "   ", "/etc/passwd", "C:/secret.txt", "../outside.go", "auth/[unclosed"} {
+		if err := ValidateAutonomy(&AutonomyConfig{Mode: AutonomyModeCollaborative, RestrictedPaths: []string{bad}}); err == nil {
+			t.Fatalf("expected ValidateAutonomy to reject restricted_paths=%q", bad)
+		}
+	}
+	if err := ValidateAutonomy(&AutonomyConfig{
+		Mode:            AutonomyModeCollaborative,
+		RestrictedPaths: []string{"auth/**", "pkg/**/billing_*.go", "deploy/", "*.sql"},
+	}); err != nil {
+		t.Fatalf("expected valid restricted_paths to pass, got %v", err)
+	}
+
+	// 4. MatchRestrictedPath handles recursive **, dir prefixes, single-segment globs, and exact paths.
+	pats := []string{"auth/**", "pkg/**/secret_*.go", "deploy/", "*.sql", "config/prod.yaml"}
+	for _, hit := range []string{
+		"auth/token.go",
+		"auth/oauth/refresh.go",
+		"pkg/service/secret_keys.go",
+		"pkg/secret_init.go",
+		"deploy/k8s.yaml",
+		"db/001_init.sql",
+		"config/prod.yaml",
+	} {
+		if !MatchRestrictedPath(hit, pats) {
+			t.Fatalf("expected MatchRestrictedPath(%q) = true", hit)
+		}
+	}
+	for _, miss := range []string{
+		"pkg/service/handler.go",
+		"internal/authz/check.go",
+		"deployment_notes.md",
+		"config/dev.yaml",
+	} {
+		if MatchRestrictedPath(miss, pats) {
+			t.Fatalf("expected MatchRestrictedPath(%q) = false", miss)
+		}
+	}
+
+	// 5. YAML round-trip + Resolve deep-copy preserves restricted_paths without mutating RawConfig.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "restricted.yaml")
+	yamlText := `autonomy:
+  mode: collaborative
+  allow_writes: true
+  restricted_paths:
+    - "auth/**"
+    - "billing/core.go"
+models: []
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlText), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	raw, err := LoadRaw(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadRaw: %v", err)
+	}
+	resolved, _, err := raw.Resolve()
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if !reflect.DeepEqual(resolved.Autonomy.RestrictedPaths, []string{"auth/**", "billing/core.go"}) {
+		t.Fatalf("unexpected resolved RestrictedPaths: %v", resolved.Autonomy.RestrictedPaths)
+	}
+	resolved.Autonomy.RestrictedPaths[0] = "mutated/**"
+	if raw.Autonomy.RestrictedPaths[0] != "auth/**" {
+		t.Fatalf("Resolve mutated RawConfig.Autonomy.RestrictedPaths: %v", raw.Autonomy.RestrictedPaths)
+	}
+}

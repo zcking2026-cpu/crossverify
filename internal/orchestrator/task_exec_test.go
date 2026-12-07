@@ -3831,3 +3831,107 @@ func TestPermissionSummaryIncludesEffectiveGitAndAutonomyPolicy(t *testing.T) {
 		t.Fatalf("expected fail-closed in PermissionSummary on conflicting hook env, got %q", respConflict.PermissionSummary)
 	}
 }
+
+func TestPhase6CollaborativeRoutineEditsVsRestrictedPathsConfirmation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Collaborative Development mode with allow_writes=true and restricted_paths=["auth/**"]:
+	//    - Routine edit on declared AffectedFiles ("app.go") proceeds WITHOUT repeated approvals.
+	//    - Edit targeting declared AffectedFiles matching restricted_paths ("auth/token.go") pauses
+	//      in AWAITING_CONFIRMATION with consequential_reasons=["restricted_actions"], even if
+	//      RequireConfirmationFor is empty.
+	cfg := testConfig()
+	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
+	cfg.Autonomy.AllowWrites = true
+	cfg.Autonomy.RequireConfirmationFor = []string{} // prove restricted_paths still enforces confirmation!
+	cfg.Autonomy.RestrictedPaths = []string{"auth/**"}
+
+	svc, _, _, ws, auditID, routineTask, _ := setupPhase4AuditAndTask(
+		t, cfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+	)
+
+	// Routine scoped edit -> executes cleanly without repeated pre-approval or confirmation!
+	routineResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           routineTask.ID,
+		ExpectedRevision: routineTask.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"routine_ok\" }\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("routine collaborative execute failed: %v", err)
+	}
+	if routineResp.ConfirmationRequired || routineResp.Task == nil || routineResp.Task.Status != types.TaskImplemented {
+		t.Fatalf("expected routine collaborative edit to promote directly to IMPLEMENTED without confirmation, got %+v", routineResp)
+	}
+	if !strings.Contains(routineResp.PermissionSummary, "Collaborative Development (writes enabled)") ||
+		!strings.Contains(routineResp.PermissionSummary, "restricted_paths=[auth/**]") {
+		t.Fatalf("expected clear Working Mode and restricted_paths in PermissionSummary, got %q", routineResp.PermissionSummary)
+	}
+
+	// Create a restricted-path file and task whose AffectedFiles explicitly includes auth/token.go.
+	authDir := filepath.Join(ws, "auth")
+	if err := os.MkdirAll(authDir, 0o755); err != nil {
+		t.Fatalf("mkdir auth: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "token.go"), []byte("package auth\nfunc Sign() string { return \"v1\" }\n"), 0o600); err != nil {
+		t.Fatalf("write auth/token.go: %v", err)
+	}
+	createRestricted, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          auditID,
+		Title:            "Rotate token signing helper",
+		Description:      "Update restricted auth helper",
+		AffectedFiles:    []string{"auth/token.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil || createRestricted.Task == nil {
+		t.Fatalf("Tasks(create restricted): resp=%+v err=%v", createRestricted, err)
+	}
+	restrictedTask := createRestricted.Task
+
+	// Execute restricted edit -> MUST pause in AWAITING_CONFIRMATION with restricted_actions!
+	pausedResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           restrictedTask.ID,
+		ExpectedRevision: restrictedTask.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "auth/token.go", Action: "modify", Content: "package auth\nfunc Sign() string { return \"v2\" }\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(execute restricted): %v", err)
+	}
+	if !pausedResp.ConfirmationRequired || pausedResp.ActiveExecution == nil ||
+		pausedResp.ActiveExecution.Status != types.TaskExecAwaitingConfirmation ||
+		!slices.Contains(pausedResp.ActiveExecution.ConsequentialReasons, consequentialReasonRestrictedActions) {
+		t.Fatalf("expected AWAITING_CONFIRMATION with %s for restricted_paths edit, got %+v", consequentialReasonRestrictedActions, pausedResp)
+	}
+	diskAuth, _ := os.ReadFile(filepath.Join(authDir, "token.go"))
+	if !strings.Contains(string(diskAuth), `"v1"`) {
+		t.Fatalf("restricted file modified on disk without confirmation: %q", string(diskAuth))
+	}
+
+	// Record out-of-band patch-bound confirmation and resume -> promotes cleanly to IMPLEMENTED!
+	att := pausedResp.ActiveExecution
+	saveTestConsequentialConfirm(t, svc, ws, auditID, restrictedTask.ID, att.TaskRevision, att, consequentialReasonRestrictedActions)
+	resumedResp, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:    "resume",
+		AuditID:   auditID,
+		TaskID:    restrictedTask.ID,
+		AttemptID: att.AttemptID,
+	})
+	if err != nil {
+		t.Fatalf("Tasks(resume restricted): %v", err)
+	}
+	if resumedResp.ConfirmationRequired || resumedResp.Task == nil || resumedResp.Task.Status != types.TaskImplemented {
+		t.Fatalf("expected confirmed restricted edit to promote to IMPLEMENTED, got %+v", resumedResp)
+	}
+	diskAuthAfter, _ := os.ReadFile(filepath.Join(authDir, "token.go"))
+	if !strings.Contains(string(diskAuthAfter), `"v2"`) {
+		t.Fatalf("expected confirmed restricted edit on disk, got %q", string(diskAuthAfter))
+	}
+}

@@ -345,6 +345,9 @@ func applyDefaults(cfg *Config) []string {
 	if len(cfg.Autonomy.RequireConfirmationFor) == 0 {
 		cfg.Autonomy.RequireConfirmationFor = DefaultAutonomyConfig().RequireConfirmationFor
 	}
+	for i := range cfg.Autonomy.RestrictedPaths {
+		cfg.Autonomy.RestrictedPaths[i] = strings.TrimSpace(cfg.Autonomy.RestrictedPaths[i])
+	}
 
 	if cfg.Projects == nil {
 		cfg.Projects = map[string]ProjectConfig{}

@@ -691,3 +691,81 @@ func TestCLIOverridePushDeleteFlagsValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIInitThreeWorkingModesAndRestrictedPaths(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Collaborative Development mode with explicit --allow-writes and --restricted-paths.
+	collabCfg := filepath.Join(base, "collab.yaml")
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{
+		"init",
+		"--config", collabCfg,
+		"--working-mode", "collaborative",
+		"--allow-writes",
+		"--allow-unconfined-tests",
+		"--restricted-paths", "auth/**, billing/ledger.go",
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("init collaborative failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "Working mode: Collaborative Development (writes enabled)") ||
+		!strings.Contains(out.String(), "Restricted:   auth/**, billing/ledger.go") {
+		t.Fatalf("unexpected init output:\n%s", out.String())
+	}
+	raw, err := config.LoadRaw(collabCfg)
+	if err != nil {
+		t.Fatalf("LoadRaw(collab): %v", err)
+	}
+	if raw.Autonomy.Mode != config.AutonomyModeCollaborative ||
+		!raw.Autonomy.AllowWrites ||
+		!raw.Autonomy.AllowUnconfinedTestSubprocesses ||
+		!reflect.DeepEqual(raw.Autonomy.RestrictedPaths, []string{"auth/**", "billing/ledger.go"}) {
+		t.Fatalf("unexpected collaborative raw.Autonomy: %+v", raw.Autonomy)
+	}
+
+	// 2. Read-only mode succeeds without writes, and rejects --allow-writes fail-closed.
+	roCfg := filepath.Join(base, "readonly.yaml")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"init", "--config", roCfg, "--working-mode", "read-only"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("init read-only failed: code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Working mode: Read-only") {
+		t.Fatalf("expected Read-only display name in init output:\n%s", out.String())
+	}
+	roBad := filepath.Join(base, "readonly-bad.yaml")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"init", "--config", roBad, "--working-mode", "read-only", "--allow-writes"}, strings.NewReader(""), &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 for read-only + --allow-writes, got code=%d err=%q", code, errOut.String())
+	}
+	if _, serr := os.Stat(roBad); !os.IsNotExist(serr) {
+		t.Fatalf("invalid init invocation created %s", roBad)
+	}
+
+	// 3. Conflicting --working-mode and --autonomy fails closed.
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"init", "--config", roBad, "--working-mode", "read-only", "--autonomy", "autonomous"}, strings.NewReader(""), &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 for conflicting working-mode and autonomy, got code=%d err=%q", code, errOut.String())
+	}
+
+	// 4. Invalid --restricted-paths fails closed without writing file.
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"init", "--config", roBad, "--working-mode", "collaborative", "--restricted-paths", "../escape.go"}, strings.NewReader(""), &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 for traversal restricted-paths, got code=%d err=%q", code, errOut.String())
+	}
+
+	// 5. Autonomous Development mode with --allow-writes.
+	autoCfg := filepath.Join(base, "auto.yaml")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"init", "--config", autoCfg, "--working-mode", "autonomous", "--allow-writes"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("init autonomous failed: code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Working mode: Autonomous Development (writes enabled)") {
+		t.Fatalf("expected Autonomous Development display name in init output:\n%s", out.String())
+	}
+}

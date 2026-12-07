@@ -50,10 +50,17 @@ cp bin/crossverify "$HOME/.local/bin/crossverify"
 
 ### 2. Initialize & Configure `config.yaml`
 
-Bootstrap a fresh operator configuration with `crossverify init` (writes `protected` `git_policy` and `collaborative` `autonomy` defaults to your global operator config without touching existing secrets):
+Bootstrap a fresh operator configuration with `crossverify init` by selecting one of the **three clear working modes** (**Read-only**, **Collaborative Development**, or **Autonomous Development**):
 
 ```sh
-crossverify init
+# 1. Read-only mode (analysis, discovery, review, and verification only — no workspace writes)
+crossverify init --working-mode read-only
+
+# 2. Collaborative Development mode (default; add --allow-writes to enable routine scoped edits & confined local tests without repeated approvals)
+crossverify init --working-mode collaborative --allow-writes --restricted-paths "auth/**,billing/**"
+
+# 3. Autonomous Development mode (staged execution + confined tests, reserving confirmation for consequential/restricted operations)
+crossverify init --working-mode autonomous --allow-writes
 ```
 
 Operator configuration locations:
@@ -149,6 +156,7 @@ autonomy:
     - major_architecture_changes
     - external_publish_or_deploy
     - outside_workspace
+  restricted_paths: []                  # Optional workspace-relative globs (e.g. ["auth/**", "billing/*.go"]) that always require patch-bound confirmation
 
 models:
   - alias: claude-opus
@@ -218,19 +226,35 @@ CrossVerify separates **where Git gates apply** (`git_policy`) from **what opera
 
 `git_policy` also configures independent lifetimes for **`pass_ttl_minutes`** (default `480` in `protected`, `60` in `legacy`) and **`human_approval_ttl_minutes`** (default `60`).
 
-### `autonomy` Modes, Confinement & Confirmation Boundaries
+### Three Working Modes (`autonomy`) & Confirmation Boundaries
 
-> **Operator-Only Enforcement (`INV-1` & `INV-4`):** All `autonomy` settings and `verify_commands.*.execution_safe: true` live exclusively in the global operator `config.yaml` (any repo-local `.crossverify.yaml` attempt to set `execution_safe: true` is stripped to `false` with a warning). Reviewer/model inspection tools remain read-only; workspace writes happen only via autonomy-bounded `verify_tasks` execution with explicit operator opt-in (`autonomy.allow_writes: true`), patch-bound out-of-band interactive TTY CLI confirmation (`crossverify tasks confirm`) for consequential edits (plus optional per-task pre-approval `crossverify tasks approve` when `autonomy.require_task_approval: true`; both unconditionally blocked for agents in `PreToolUse`), and crash-safe `PromotionIntent` quarantine. Task promotion always transitions to `IMPLEMENTED`—never directly to `VERIFIED` (`INV-4`)—and never unlocks Git delivery gates (`INV-1`).
+CrossVerify organizes workspace autonomy into **three clear working modes** configured strictly in operator global `config.yaml` (never in repo-local `.crossverify.yaml`):
+
+| Working Mode | `crossverify init` Flag | Config (`autonomy.mode`) | Routine Scoped Edits & Local Tests | Confirmation-Gated Operations |
+|---|---|---|---|---|
+| **Read-only** | `--working-mode read-only` | `advisory` | Disabled (analysis, project understanding, discovery, debate, and verification only) | All workspace writes denied |
+| **Collaborative Development** *(default)* | `--working-mode collaborative [--allow-writes]` | `collaborative` | Enabled once operator opts in via `allow_writes: true` — routine edits inside declared `affected_files` and confined local tests run without repeated per-task approvals (unless opt-in `require_task_approval: true`) | Destructive deletes, irreversible migrations, major architecture changes, external publish/deploy, scope expansion beyond `affected_files`, and any `restricted_paths` match require patch-bound TTY `crossverify tasks confirm` |
+| **Autonomous Development** | `--working-mode autonomous --allow-writes` | `autonomous` | Enabled once `allow_writes: true`; never requires per-task pre-approval | Same consequential & `restricted_paths` guardrails, sandbox isolation, SHA-256 integrity checks, rollback, and `INV-4` (`IMPLEMENTED` != `VERIFIED`) remain strictly enforced |
+
+> **Operator-Only Enforcement (`INV-1` & `INV-4`):** All `autonomy` settings and `verify_commands.*.execution_safe: true` live exclusively in the global operator `config.yaml` (any repo-local `.crossverify.yaml` attempt to set `execution_safe: true` is stripped to `false` with a warning). Reviewer/model inspection tools remain read-only; workspace writes happen only via autonomy-bounded `verify_tasks` execution with explicit operator opt-in (`autonomy.allow_writes: true`), patch-bound out-of-band interactive TTY CLI confirmation (`crossverify tasks confirm`) for consequential or `restricted_paths` edits (plus optional per-task pre-approval `crossverify tasks approve` when `autonomy.require_task_approval: true`; both unconditionally blocked for agents in `PreToolUse`), and crash-safe `PromotionIntent` quarantine. Task promotion always transitions to `IMPLEMENTED`—never directly to `VERIFIED` (`INV-4`)—and never unlocks Git delivery gates (`INV-1`).
 
 | Field | Values / Default | Active Enforcement Behavior |
 |---|---|---|
-| `autonomy.mode` | `advisory` \| `collaborative` *(default)* \| `autonomous` | Operator autonomy ceiling (request `autonomy_mode` can only tighten). `advisory` denies all task writes; `collaborative` allows routine scoped edits and confined tests when `allow_writes: true` without repeated per-task pre-approval (unless `require_task_approval: true`) while pausing consequential edits for patch-bound `crossverify tasks confirm`; `autonomous` runs non-consequential task executions without per-task pre-approval even if `require_task_approval: true` while still requiring confirmation on consequential ops. |
+| `autonomy.mode` | `advisory` \| `collaborative` *(default)* \| `autonomous` | Operator autonomy ceiling (request `autonomy_mode` can only tighten). |
 | `autonomy.allow_writes` | `false` *(default)* | Explicit operator opt-in required before `verify_tasks` (`execute`/`resume`) may stage or promote workspace edits. |
 | `autonomy.require_task_approval` | `false` *(default, opt-in)* | When `true` in `collaborative` mode, requires out-of-band TTY `crossverify tasks approve` per task revision before execution; when `false` (default), routine scoped edits proceed without repeated per-task approval once `allow_writes: true`. |
 | `verify_commands.<id>.execution_safe` | `false` *(default)* | Operator global config opt-in required on trusted verification commands run during staged task execution (stripped to `false` if declared in repo `.crossverify.yaml`). |
 | `autonomy.exec_sandbox_wrapper` | `[]string` *(optional)* | Optional OS sandbox argv prefix (e.g., `["bwrap", ...]`) wrapping staged verification subprocesses. |
 | `autonomy.allow_unconfined_test_subprocesses` | `false` *(default)* | Fail-closed when `exec_sandbox_wrapper` is empty; set `true` only to explicitly allow unconfined staged verification subprocesses. |
 | `autonomy.require_confirmation_for` | `["destructive_ops", "irreversible_migrations", "major_architecture_changes", "external_publish_or_deploy", "outside_workspace"]` | Triggers `AWAITING_CONFIRMATION` on matching high-impact edits or scope expansion beyond `affected_files`, requiring out-of-band TTY `crossverify tasks confirm` bound to exact `attempt_id`, `staged_patch_sha256`, and `base_manifest_sha256`. |
+| `autonomy.restricted_paths` | `[]string` *(optional)* | Operator-defined workspace-relative path/glob patterns (e.g. `["auth/**", "billing/*.go"]`) that ALWAYS trigger `AWAITING_CONFIRMATION` (`restricted_actions`) before promotion. |
+
+### Host Coding Agent vs CrossVerify Responsibilities
+
+CrossVerify acts as a **multi-model engineering intelligence, staging, verification, and knowledge partner** alongside your host coding agent (Antigravity, Codex, Claude Code):
+
+- **Host Coding Agent** owns authoring feature designs, generating and repairing source code edits, choosing between architectural approaches, and issuing MCP tool calls.
+- **CrossVerify** owns deterministic Knowledge Graph indexing (`verify_project`), adaptive task-complexity engineering reasoning (`task_type`: `BUG_FIX` -> `fast`, `FEATURE_IMPLEMENTATION`/`FEATURE_EXTENSION` -> `standard`, `ARCHITECTURE_REVIEW`/`PRODUCT_IMPROVEMENT` -> `deep`), 7-factor opportunity ranking (`mandatory_correction` / `optional_improvement` / `speculative_idea`), independent cross-family model reviews (`verify_start`, `verify_baseline`, `verify_discuss`), isolated staging + confined test execution + atomic promotion/rollback (`verify_tasks`), immutable decision persistence (`verify_decide`), and server-verified task closure (`VERIFIED`). CrossVerify never misrepresents external host-generated code patches as native CrossVerify code generation.
 
 ---
 

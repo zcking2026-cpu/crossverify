@@ -397,6 +397,21 @@ func collectDecisionCandidatePaths(cs *persistence.CollabState, dec types.Decisi
 		}
 	}
 
+	// Also link validated task.AffectedFiles for tasks explicitly bound to this decision
+	// (e.g. option_selection architectural decisions or deferred follow-up improvement tasks
+	// that have no blocking findings, preserving INV-10 without parsing free-text rationale).
+	decID := strings.TrimSpace(dec.ID)
+	if decID != "" {
+		for _, task := range cs.Tasks {
+			if strings.TrimSpace(task.DecisionID) != decID {
+				continue
+			}
+			for _, af := range task.AffectedFiles {
+				addRawPath(af)
+			}
+		}
+	}
+
 	return out
 }
 

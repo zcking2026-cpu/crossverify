@@ -382,8 +382,13 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		wrapperStatus = "configured"
 	}
 	reqPreApproval := cfg.Autonomy.RequireTaskApproval != nil && *cfg.Autonomy.RequireTaskApproval
-	writeRedactedf(stdout, "  Autonomy:      mode=%s, allow_writes=%t, require_task_approval=%t, allow_unconfined_test_subprocesses=%t, exec_sandbox_wrapper=%s\n",
+	writeRedactedf(stdout, "  Working mode:  %s\n", config.WorkingModeDisplayName(cfg.Autonomy))
+	autonomySummaryLine := fmt.Sprintf("mode=%s, allow_writes=%t, require_task_approval=%t, allow_unconfined_test_subprocesses=%t, exec_sandbox_wrapper=%s",
 		autonomyMode, cfg.Autonomy.AllowWrites, reqPreApproval, cfg.Autonomy.AllowUnconfinedTestSubprocesses, wrapperStatus)
+	if len(cfg.Autonomy.RestrictedPaths) > 0 {
+		autonomySummaryLine += fmt.Sprintf(", restricted_paths=%s", strings.Join(cfg.Autonomy.RestrictedPaths, ","))
+	}
+	writeRedactedf(stdout, "  Autonomy:      %s\n", autonomySummaryLine)
 	writeRedactedf(stdout, "  Autonomy info: %s\n", config.ExplainAutonomyPolicy(cfg.Autonomy))
 	for _, w := range warnings {
 		writeRedactedf(stdout, "  Config warn:   %s\n", w)

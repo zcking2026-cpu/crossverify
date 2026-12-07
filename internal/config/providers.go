@@ -205,6 +205,11 @@ func cloneRawConfig(raw *RawConfig) *RawConfig {
 	out.GitPolicy.ProtectedRefPatterns = cloneStringSlice(raw.GitPolicy.ProtectedRefPatterns)
 	out.Autonomy.ExecSandboxWrapper = cloneStringSlice(raw.Autonomy.ExecSandboxWrapper)
 	out.Autonomy.RequireConfirmationFor = cloneStringSlice(raw.Autonomy.RequireConfirmationFor)
+	out.Autonomy.RestrictedPaths = cloneStringSlice(raw.Autonomy.RestrictedPaths)
+	if raw.Autonomy.RequireTaskApproval != nil {
+		v := *raw.Autonomy.RequireTaskApproval
+		out.Autonomy.RequireTaskApproval = &v
+	}
 	if raw.Providers != nil {
 		out.Providers = make(map[string]ProviderConfig, len(raw.Providers))
 		for k, p := range raw.Providers {

@@ -616,7 +616,7 @@ func (tc *tasksCoordinator) createTask(
 	verifyCmdIDs := normalizeCommandIDList(req.VerifyCommandIDs)
 	deps := normalizeCommandIDList(req.DependsOnTaskIDs)
 
-	sb, trustedCmds, warnings, err := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg)
+	sb, _, trustedCmds, warnings, err := buildStrictWorkspaceSandboxForTasks(normWS, tc.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -1109,7 +1109,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	if oerr := config.ValidateNoWorkspaceStoreOverlap(normWS, tc.effectiveSessionsDir()); oerr != nil {
 		return nil, oerr
 	}
-	sb, pol, trustedCmds, warnings, err := buildStrictWorkspaceSandbox(normWS, sess.AuditType, tc.cfg)
+	sb, pol, trustedCmds, warnings, err := buildStrictWorkspaceSandboxForTasks(normWS, tc.cfg)
 	if err != nil {
 		return nil, err
 	}
