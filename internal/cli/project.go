@@ -103,6 +103,9 @@ Flags:
       --max-opportunities <int>           Maximum discovery opportunities (default 20, max 100)
       --max-depth <int>                   Maximum graph traversal depth for query/impact (default 3, max 10)
       --auto-sync[=true|false]            Auto-sync missing/drifted graph before understand/discover/impact (unset defaults to true)
+      --task-type <type>                  Engineering task type adapting discovery/impact/reasoning depth (BUG_FIX|FEATURE_IMPLEMENTATION|FEATURE_EXTENSION|ARCHITECTURE_REVIEW|PRODUCT_IMPROVEMENT|...)
+      --objective <text>                  Short engineering objective used to classify task complexity and focus reasoning
+      --reasoning-depth <fast|standard|deep>  Reasoning depth override (when unset, adapts from --task-type/--objective)
       --use-model                         Enable optional tool-free model enrichment (understand/discover/impact only)
       --models <alias>                    Explicit reviewer model alias/ID for --use-model (repeatable or comma-separated)
       --budget <usd>                      Optional non-negative USD cost budget cap for --use-model
@@ -175,6 +178,9 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 
 	var autoSyncFlag optionalBoolFlag
 	fs.Var(&autoSyncFlag, "auto-sync", "Auto-sync graph before understand/discover/impact (true|false)")
+	taskTypeFlag := fs.String("task-type", "", "Engineering task type adapting discovery/impact/reasoning depth")
+	objectiveFlag := fs.String("objective", "", "Short engineering objective for adaptive workflow classification")
+	reasoningDepthFlag := fs.String("reasoning-depth", "", "Reasoning depth override (fast|standard|deep)")
 	useModel := fs.Bool("use-model", false, "Enable tool-free model enrichment")
 	var modelsFlag multiStringFlag
 	fs.Var(&modelsFlag, "models", "Explicit model aliases/IDs for --use-model (repeatable or comma-separated)")
@@ -229,7 +235,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		}
 	}
 
-	req := transport.ProjectRequest{
+	rawReq := transport.ProjectRequest{
 		Action:                action,
 		WorkspacePath:         ws,
 		VerifyContent:         verifyContentFlag.val,
@@ -246,6 +252,9 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		MaxOpportunities:      *maxOpportunities,
 		MaxDepth:              *maxDepth,
 		AutoSync:              autoSyncFlag.val,
+		TaskType:              types.TaskType(*taskTypeFlag),
+		Objective:             *objectiveFlag,
+		ReasoningDepth:        types.WorkflowDepth(*reasoningDepthFlag),
 		UseModel:              *useModel,
 		Models:                expandMultiCSV(modelsFlag),
 		CostBudgetUSD:         *budget,
@@ -253,7 +262,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 
 	// Step 2: Shared validation BEFORE touching config, store, or network (F-011).
-	req, err := transport.NormalizeAndValidateProjectRequest(req)
+	req, err := transport.NormalizeAndValidateProjectRequest(rawReq)
 	if err != nil {
 		writeRedactedErrf(stderr, "project error: %v\n", err)
 		return 2
@@ -294,7 +303,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		defer stopProgress()
 	}
 
-	resp, err := svc.Project(ctx, req, onProgress)
+	resp, err := svc.Project(ctx, rawReq, onProgress)
 	if err != nil {
 		writeRedactedErrf(stderr, "project %s error: %v\n", req.Action, err)
 		return 1
@@ -492,6 +501,15 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 	}
 	cp.Opportunities = redactDiscoveryOpportunitiesForCLI(resp.Opportunities)
 	cp.EvolutionRisks = redactDiscoveryOpportunitiesForCLI(resp.EvolutionRisks)
+	if resp.DiscoverySummary != nil {
+		ds := *resp.DiscoverySummary
+		cp.DiscoverySummary = &ds
+	}
+	if resp.WorkflowPlan != nil {
+		wp := types.CloneEffectiveWorkflowPlan(*resp.WorkflowPlan)
+		wp.Rationale = redactCLIString(wp.Rationale)
+		cp.WorkflowPlan = &wp
+	}
 	if resp.Impact != nil {
 		imp := *resp.Impact
 		imp.WorkspaceHash = redactCLIString(imp.WorkspaceHash)
@@ -613,8 +631,9 @@ func printProjectOpportunities(w io.Writer, heading string, items []types.Discov
 		if isEvolution && strings.TrimSpace(string(item.EvolutionCategory)) != "" {
 			tag = string(item.EvolutionCategory)
 		}
-		writeRedactedf(w, "  - %s [%s|%s|score=%.2f] %s\n",
+		writeRedactedf(w, "  - %s [%s|%s|%s|score=%.2f] %s\n",
 			fallbackDash(singleLineRedacted(item.ID)),
+			fallbackDash(singleLineRedacted(string(item.ActionTier))),
 			fallbackDash(singleLineRedacted(tag)),
 			fallbackDash(singleLineRedacted(string(item.EpistemicTier))),
 			item.PriorityScore,
@@ -664,6 +683,15 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 	}
 
 	printProjectGraphSummary(w, resp.GraphSummary, compact)
+	if wp := resp.WorkflowPlan; wp != nil {
+		writeRedactedf(w, "Workflow Plan: task_type=%s | depth=%s | reasoning=%s | discovery=%s | impact=%t (max_depth=%d)\n",
+			fallbackDash(singleLineRedacted(string(wp.TaskType))),
+			fallbackDash(singleLineRedacted(string(wp.Depth))),
+			fallbackDash(singleLineRedacted(wp.ReasoningDepth)),
+			fallbackDash(singleLineRedacted(wp.DiscoveryMode)),
+			wp.EnableImpactAnalysis,
+			wp.ImpactMaxDepth)
+	}
 
 	switch resp.Action {
 	case transport.ProjectActionQuery:
@@ -768,6 +796,10 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 		}
 
 	case transport.ProjectActionDiscover:
+		if ds := resp.DiscoverySummary; ds != nil {
+			writeRedactedf(w, "Ranking Summary: mandatory=%d | optional=%d | speculative=%d | pruned_low_value=%d\n",
+				ds.MandatoryCorrections, ds.OptionalImprovements, ds.SpeculativeIdeas, ds.PrunedLowValueCount)
+		}
 		printProjectOpportunities(w, "Opportunities", resp.Opportunities, compact, false)
 		printProjectOpportunities(w, "Evolution Risks", resp.EvolutionRisks, compact, true)
 

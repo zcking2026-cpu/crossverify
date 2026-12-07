@@ -132,6 +132,13 @@ func (ic *intelCoordinator) ProjectWithHost(
 	hostClientName string,
 	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
+	// Capture explicit caller overrides BEFORE normalization applies static defaults so
+	// task-complexity workflow adaptation only fills unset fields.
+	explicitMaxOpp := req.MaxOpportunities > 0
+	explicitMaxDepth := req.MaxDepth > 0
+	explicitPersp := len(req.Perspectives) > 0
+	explicitReasoningDepth := req.ReasoningDepth != ""
+
 	// 1. Validate & normalize request BEFORE touching disk or network.
 	normReq, err := transport.NormalizeAndValidateProjectRequest(req)
 	if err != nil {
@@ -165,6 +172,52 @@ func (ic *intelCoordinator) ProjectWithHost(
 		return nil, err
 	}
 
+	// 5. Derive adaptive workflow plan when task_type or objective is provided on analysis actions.
+	var adaptivePlan *types.EffectiveWorkflowPlan
+	switch normReq.Action {
+	case transport.ProjectActionUnderstand, transport.ProjectActionDiscover, transport.ProjectActionImpact:
+		if normReq.TaskType != "" || normReq.Objective != "" {
+			focusPaths := normReq.FocusPaths
+			if len(focusPaths) == 0 {
+				focusPaths = normReq.TargetPaths
+			}
+			opAutonomy := ""
+			if ic.cfg != nil {
+				opAutonomy = ic.cfg.Autonomy.Mode
+			}
+			plan, perr := intel.PlanWorkflow(intel.WorkflowPlanInput{
+				AuditType:            types.AuditCodeDelivery,
+				Objective:            normReq.Objective,
+				FocusPaths:           focusPaths,
+				TaskType:             normReq.TaskType,
+				WorkflowDepth:        normReq.ReasoningDepth,
+				OperatorAutonomyMode: opAutonomy,
+			})
+			if perr != nil {
+				return nil, perr
+			}
+			if normReq.TaskType == "" {
+				normReq.TaskType = plan.TaskType
+			}
+			if !explicitReasoningDepth {
+				normReq.ReasoningDepth = intel.AdaptiveProjectReasoningDepth(plan, "")
+			}
+			if normReq.Action == transport.ProjectActionDiscover {
+				if !explicitPersp && len(plan.DiscoveryPerspectives) > 0 {
+					normReq.Perspectives = append([]string(nil), plan.DiscoveryPerspectives...)
+				}
+				if !explicitMaxOpp && plan.DiscoveryMaxItems > 0 {
+					normReq.MaxOpportunities = plan.DiscoveryMaxItems
+				}
+			}
+			if normReq.Action == transport.ProjectActionImpact && !explicitMaxDepth && plan.ImpactMaxDepth > 0 {
+				normReq.MaxDepth = plan.ImpactMaxDepth
+			}
+			planCopy := types.CloneEffectiveWorkflowPlan(plan)
+			adaptivePlan = &planCopy
+		}
+	}
+
 	var (
 		resp *transport.ProjectResponse
 		rerr error
@@ -187,6 +240,10 @@ func (ic *intelCoordinator) ProjectWithHost(
 	}
 	if rerr != nil {
 		return nil, rerr
+	}
+	if adaptivePlan != nil && resp != nil {
+		planCopy := types.CloneEffectiveWorkflowPlan(*adaptivePlan)
+		resp.WorkflowPlan = &planCopy
 	}
 	if normReq.Detail == "compact" {
 		resp = compactProjectResponse(resp)
@@ -589,12 +646,13 @@ func (ic *intelCoordinator) projectDiscover(
 
 	summary := intel.SummarizeGraph(graph)
 	resp := &transport.ProjectResponse{
-		Action:         req.Action,
-		WorkspaceHash:  pol.WorkspaceHash,
-		GraphSummary:   &summary,
-		Opportunities:  dRes.Opportunities,
-		EvolutionRisks: dRes.EvolutionRisks,
-		Warnings:       warnings,
+		Action:           req.Action,
+		WorkspaceHash:    pol.WorkspaceHash,
+		GraphSummary:     &summary,
+		Opportunities:    dRes.Opportunities,
+		EvolutionRisks:   dRes.EvolutionRisks,
+		DiscoverySummary: types.CloneDiscoveryRankingSummary(dRes.Summary),
+		Warnings:         warnings,
 	}
 
 	if req.UseModel {
@@ -604,6 +662,7 @@ func (ic *intelCoordinator) projectDiscover(
 		}
 		resp.Opportunities = merged.Opportunities
 		resp.EvolutionRisks = merged.EvolutionRisks
+		resp.DiscoverySummary = types.CloneDiscoveryRankingSummary(merged.Summary)
 		resp.ModelReasoning = summary
 		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
 		attachKnowledgeCostLedger(resp, snap)
@@ -746,16 +805,27 @@ func (ic *intelCoordinator) collectBackfillCollabArtifactFree(canonicalWorkspace
 			continue
 		}
 		// Only backfill historical collaboration entities (decisions, tasks, and their
-		// linked findings) from audits with explicit collaborative continuity. Indexing
-		// raw enrichments from standalone unpinned audits would cause Session GC's
-		// root3:knowledge_graph retention rule (gc.go) to permanently pin every failing
-		// audit and prevent archival of expired unpinned sessions.
-		hasCollaborativeContinuity := len(cs.Decisions) > 0 ||
-			len(cs.Tasks) > 0 ||
-			len(cs.Threads) > 0 ||
-			strings.TrimSpace(cs.ActiveBaselineID) != ""
-		if !hasCollaborativeContinuity {
+		// linked findings) from audits with explicit durable continuity (recorded decisions
+		// or improvement tasks). Indexing raw enrichments from standalone audits, parked
+		// threads, or expired baselines would cause Session GC's root3:knowledge_graph
+		// retention rule (gc.go) to permanently pin audits that should be archived.
+		hasDecisions := len(cs.Decisions) > 0
+		hasTasks := len(cs.Tasks) > 0
+		if !hasDecisions && !hasTasks {
 			continue
+		}
+		activeTaskFindingRefs := map[string]bool{}
+		if !hasDecisions {
+			for _, task := range cs.Tasks {
+				if task.Status == types.TaskVerified || task.Status == types.TaskDeferred {
+					continue
+				}
+				for _, fid := range task.FindingIDs {
+					if trimmed := strings.TrimSpace(fid); trimmed != "" {
+						activeTaskFindingRefs[trimmed] = true
+					}
+				}
+			}
 		}
 		sess, serr := ic.store.LoadArtifactFree(aid)
 		if serr != nil || sess == nil {
@@ -819,11 +889,14 @@ func (ic *intelCoordinator) collectBackfillCollabArtifactFree(canonicalWorkspace
 				enrPathsByAnyID[rawID] = append(enrPathsByAnyID[rawID], paths...)
 			}
 			if len(paths) > 0 {
-				bundle.findings = append(bundle.findings, backfillFindingEntry{
-					auditID:        aid,
-					enrichment:     enr,
-					candidatePaths: paths,
-				})
+				rawID := strings.TrimSpace(enr.Lineage.RawID)
+				if hasDecisions || activeTaskFindingRefs[fid] || (rawID != "" && activeTaskFindingRefs[rawID]) {
+					bundle.findings = append(bundle.findings, backfillFindingEntry{
+						auditID:        aid,
+						enrichment:     enr,
+						candidatePaths: paths,
+					})
+				}
 			}
 		}
 

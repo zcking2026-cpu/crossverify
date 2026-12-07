@@ -44,23 +44,257 @@ type DiscoverOptions struct {
 }
 
 // DiscoverResult holds validated, ranked discovery opportunities, forward-looking evolution
-// risks, and live freshness/closure diagnostics.
+// risks, ranking/pruning summary, and live freshness/closure diagnostics.
 type DiscoverResult struct {
-	Opportunities    []types.DiscoveryOpportunity `json:"opportunities,omitempty"`
-	EvolutionRisks   []types.DiscoveryOpportunity `json:"evolution_risks,omitempty"`
-	RejectedCount    int                          `json:"rejected_count,omitempty"`
-	ClosureVerified  bool                         `json:"closure_verified"`
-	InventoryDrifted bool                         `json:"inventory_drifted"`
-	StalePaths       []string                     `json:"stale_paths,omitempty"`
-	Warnings         []string                     `json:"warnings,omitempty"`
+	Opportunities    []types.DiscoveryOpportunity   `json:"opportunities,omitempty"`
+	EvolutionRisks   []types.DiscoveryOpportunity   `json:"evolution_risks,omitempty"`
+	Summary          *types.DiscoveryRankingSummary `json:"summary,omitempty"`
+	RejectedCount    int                            `json:"rejected_count,omitempty"`
+	ClosureVerified  bool                           `json:"closure_verified"`
+	InventoryDrifted bool                           `json:"inventory_drifted"`
+	StalePaths       []string                       `json:"stale_paths,omitempty"`
+	Warnings         []string                       `json:"warnings,omitempty"`
 }
 
-// ComputePriorityScore computes the deterministic priority score for a discovery opportunity
-// rounded to 2 decimal places (F-011).
+// ComputePriorityScore computes the legacy 5-factor deterministic priority score rounded to 2 decimal places (F-011).
 func ComputePriorityScore(userValue, engImpact, implCost, techRisk int, confidence float64) float64 {
 	raw := (0.35*float64(userValue) + 0.35*float64(engImpact) + 0.30*(confidence*5.0)) /
 		(1.0 + 0.15*float64(implCost) + 0.15*float64(techRisk))
 	return math.Round(raw*100) / 100
+}
+
+// ComputeOpportunityPriorityScore computes the full 7-factor engineering opportunity priority score
+// evaluating user value, engineering impact, dependency impact, long-term maintenance benefit,
+// confidence, implementation cost, and technical risk, rounded to 2 decimal places.
+func ComputeOpportunityPriorityScore(userValue, engImpact, implCost, techRisk, depImpact, maintBenefit int, confidence float64) float64 {
+	raw := (0.25*float64(userValue) +
+		0.25*float64(engImpact) +
+		0.15*float64(depImpact) +
+		0.15*float64(maintBenefit) +
+		0.20*(confidence*5.0)) /
+		(1.0 + 0.15*float64(implCost) + 0.15*float64(techRisk))
+	return math.Round(raw*100) / 100
+}
+
+// ActionTierForOpportunity maps a DiscoveryOpportunity to one of three explicit decision tiers:
+// mandatory_correction, optional_improvement, or speculative_idea.
+func ActionTierForOpportunity(opp types.DiscoveryOpportunity) types.DiscoveryActionTier {
+	cls := ClassifyDiscoveryOpportunity(opp)
+	switch cls {
+	case types.DiscoveryRequiredOmission, types.DiscoveryConfirmedDefect:
+		return types.ActionTierMandatoryCorrection
+	case types.DiscoverySpeculativeFutureIdea:
+		return types.ActionTierSpeculativeIdea
+	default:
+		return types.ActionTierOptionalImprovement
+	}
+}
+
+func actionTierRank(t types.DiscoveryActionTier) int {
+	switch t {
+	case types.ActionTierMandatoryCorrection:
+		return 0
+	case types.ActionTierOptionalImprovement:
+		return 1
+	case types.ActionTierSpeculativeIdea:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func deriveDependencyImpact(g *types.ProjectKnowledgeGraph, opp types.DiscoveryOpportunity) int {
+	base := 2
+	switch opp.Perspective {
+	case types.PerspectiveArchitecture, types.PerspectiveCompatibility, types.PerspectiveExtensibility:
+		base = 3
+	case types.PerspectiveReliability, types.PerspectiveFunctionalCompleteness:
+		base = 3
+	case types.PerspectiveUserExperience, types.PerspectiveProductOpportunities:
+		base = 2
+	}
+	if g == nil || len(opp.EvidenceRefs) == 0 {
+		return base
+	}
+	refMods := make(map[string]bool)
+	for _, ref := range opp.EvidenceRefs {
+		p := normalizeSlashPath(ParseCitationPath(ref))
+		if p == "" {
+			continue
+		}
+		dir := path.Dir(p)
+		if dir == "" || dir == "/" {
+			dir = "."
+		}
+		refMods[dir] = true
+	}
+	if len(refMods) == 0 {
+		return base
+	}
+	importers := make(map[string]bool)
+	for _, e := range g.Edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			continue
+		}
+		if e.Kind != types.EdgeImports && e.Kind != types.EdgeDependsOn {
+			continue
+		}
+		toMod := strings.TrimPrefix(e.ToID, "module:")
+		if toMod == e.ToID && e.Metadata != nil {
+			toMod = strings.TrimSpace(e.Metadata["target_module"])
+		}
+		if toMod == "" {
+			continue
+		}
+		toMod = normalizeSlashPath(toMod)
+		if refMods[toMod] {
+			fromMod := strings.TrimPrefix(e.FromID, "module:")
+			if fromMod != toMod && fromMod != "" {
+				importers[fromMod] = true
+			}
+		}
+	}
+	score := base
+	switch n := len(importers); {
+	case n >= 4:
+		score = 5
+	case n >= 2:
+		if score < 4 {
+			score = 4
+		}
+	case n == 1:
+		if score < 3 {
+			score = 3
+		}
+	}
+	if score < 1 {
+		score = 1
+	}
+	if score > 5 {
+		score = 5
+	}
+	return score
+}
+
+func deriveLongTermMaintenanceBenefit(opp types.DiscoveryOpportunity) int {
+	score := 3
+	switch opp.Perspective {
+	case types.PerspectiveMaintainability, types.PerspectiveArchitecture, types.PerspectiveExtensibility, types.PerspectiveCodeQuality:
+		score = 4
+		if opp.EngineeringImpact >= 4 {
+			score = 5
+		}
+	case types.PerspectiveReliability, types.PerspectiveCompatibility:
+		score = 4
+	case types.PerspectiveFunctionalCompleteness:
+		if opp.Classification == types.DiscoveryRequiredOmission || opp.Classification == types.DiscoveryConfirmedDefect {
+			score = 4
+		} else {
+			score = 3
+		}
+	case types.PerspectivePerformance:
+		score = 3
+	case types.PerspectiveUserExperience, types.PerspectiveProductOpportunities:
+		score = 2
+		if opp.EngineeringImpact >= 4 {
+			score = 3
+		}
+	}
+	if opp.EvolutionCategory != "" && opp.EngineeringImpact <= 2 && score > 2 {
+		score = 2
+	}
+	if score < 1 {
+		score = 1
+	}
+	if score > 5 {
+		score = 5
+	}
+	return score
+}
+
+// PruneLowValueOpportunities suppresses low-signal optional/speculative filler while NEVER
+// pruning mandatory corrections, preventing large noisy recommendation lists.
+func PruneLowValueOpportunities(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, int) {
+	if len(items) == 0 {
+		return nil, 0
+	}
+	limit := discNormalizeMaxItems(maxItems)
+	kept := make([]types.DiscoveryOpportunity, 0, len(items))
+	pruned := 0
+
+	mandatoryOrOptionalCount := 0
+	for _, it := range items {
+		tier := it.ActionTier
+		if !tier.IsValid() {
+			tier = ActionTierForOpportunity(it)
+		}
+		if tier == types.ActionTierMandatoryCorrection || tier == types.ActionTierOptionalImprovement {
+			mandatoryOrOptionalCount++
+		}
+	}
+
+	specCap := limit / 4
+	if specCap < 2 {
+		specCap = 2
+	}
+	specKept := 0
+
+	for _, it := range items {
+		tier := it.ActionTier
+		if !tier.IsValid() {
+			tier = ActionTierForOpportunity(it)
+		}
+		switch tier {
+		case types.ActionTierMandatoryCorrection:
+			kept = append(kept, it)
+		case types.ActionTierOptionalImprovement:
+			if it.PriorityScore < 1.15 && it.UserValue <= 2 && it.EngineeringImpact <= 2 && it.Confidence < 0.45 {
+				pruned++
+				continue
+			}
+			kept = append(kept, it)
+		case types.ActionTierSpeculativeIdea:
+			if it.PriorityScore < 1.15 && it.UserValue <= 2 && it.EngineeringImpact <= 2 && it.Confidence < 0.45 {
+				pruned++
+				continue
+			}
+			if mandatoryOrOptionalCount > 0 && specKept >= specCap {
+				pruned++
+				continue
+			}
+			specKept++
+			kept = append(kept, it)
+		default:
+			kept = append(kept, it)
+		}
+	}
+	if len(kept) > limit {
+		kept = kept[:limit]
+	}
+	return kept, pruned
+}
+
+// BuildDiscoveryRankingSummary builds tier counts and pruned low-value diagnostics.
+func BuildDiscoveryRankingSummary(opps, risks []types.DiscoveryOpportunity, prunedLowValue int) *types.DiscoveryRankingSummary {
+	sum := &types.DiscoveryRankingSummary{
+		PrunedLowValueCount: prunedLowValue,
+	}
+	for _, it := range opps {
+		tier := it.ActionTier
+		if !tier.IsValid() {
+			tier = ActionTierForOpportunity(it)
+		}
+		switch tier {
+		case types.ActionTierMandatoryCorrection:
+			sum.MandatoryCorrections++
+		case types.ActionTierOptionalImprovement:
+			sum.OptionalImprovements++
+		case types.ActionTierSpeculativeIdea:
+			sum.SpeculativeIdeas++
+		}
+	}
+	sum.SpeculativeIdeas += len(risks)
+	return sum
 }
 
 // ValidateOpportunity enforces all structural, epistemic, scoring, explanation, secret-redaction,
@@ -174,6 +408,12 @@ func ValidateOpportunity(
 	if math.IsNaN(cp.Confidence) || math.IsInf(cp.Confidence, 0) || cp.Confidence < 0.0 || cp.Confidence > 1.0 {
 		return types.DiscoveryOpportunity{}, fmt.Errorf("confidence %v must be finite and in [0.0, 1.0]", cp.Confidence)
 	}
+	if cp.DependencyImpact < 0 || cp.DependencyImpact > 5 {
+		return types.DiscoveryOpportunity{}, fmt.Errorf("dependency_impact %d out of range [1, 5]", cp.DependencyImpact)
+	}
+	if cp.LongTermMaintenanceBenefit < 0 || cp.LongTermMaintenanceBenefit > 5 {
+		return types.DiscoveryOpportunity{}, fmt.Errorf("long_term_maintenance_benefit %d out of range [1, 5]", cp.LongTermMaintenanceBenefit)
+	}
 
 	// Enforce grounded, non-denied EvidenceRefs against sb and g.Files.
 	if len(cp.EvidenceRefs) == 0 {
@@ -198,17 +438,28 @@ func ValidateOpportunity(
 	sort.Strings(normalizedRefs)
 	cp.EvidenceRefs = normalizedRefs
 
-	// Deterministically recompute priority score.
-	cp.PriorityScore = ComputePriorityScore(
+	// Normalize canonical 5-bucket classification and 3-tier action tier honoring epistemic & model bounds.
+	cp.Classification = ClassifyDiscoveryOpportunity(cp)
+	cp.ActionTier = ActionTierForOpportunity(cp)
+
+	// Derive missing dependency_impact and long_term_maintenance_benefit deterministically from KG + perspective.
+	if cp.DependencyImpact == 0 {
+		cp.DependencyImpact = deriveDependencyImpact(g, cp)
+	}
+	if cp.LongTermMaintenanceBenefit == 0 {
+		cp.LongTermMaintenanceBenefit = deriveLongTermMaintenanceBenefit(cp)
+	}
+
+	// Deterministically recompute 7-factor priority score.
+	cp.PriorityScore = ComputeOpportunityPriorityScore(
 		cp.UserValue,
 		cp.EngineeringImpact,
 		cp.ImplementationCost,
 		cp.TechnicalRisk,
+		cp.DependencyImpact,
+		cp.LongTermMaintenanceBenefit,
 		cp.Confidence,
 	)
-
-	// Normalize canonical 5-bucket classification honoring epistemic & model bounds.
-	cp.Classification = ClassifyDiscoveryOpportunity(cp)
 
 	// Assign a stable deterministic ID if omitted.
 	if cp.ID == "" {
@@ -406,8 +657,9 @@ func RunDiscovery(
 		}
 	}
 
-	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, rawOpps, opts.MaxOpportunities)
-	res.Opportunities = validOpps
+	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, rawOpps, maxDiscoveryMaxItems)
+	prunedOpps, prunedCount := PruneLowValueOpportunities(validOpps, opts.MaxOpportunities)
+	res.Opportunities = prunedOpps
 	res.RejectedCount = oppRejected
 
 	if opts.IncludeEvolutionRisks {
@@ -421,6 +673,7 @@ func RunDiscovery(
 		res.EvolutionRisks = validRisks
 		res.RejectedCount += riskRejected
 	}
+	res.Summary = BuildDiscoveryRankingSummary(res.Opportunities, res.EvolutionRisks, prunedCount)
 
 	return res, nil
 }
@@ -458,8 +711,8 @@ func BuildDiscoveryModelPrompt(
 	sys.WriteString("5. Every item in evolution_risks MUST set evolution_category, epistemic_tier \"SPECULATIVE\", classification \"speculative_future_idea\", and a non-empty assumptions array.\n")
 	sys.WriteString("6. Every opportunity and evolution risk MUST populate ALL 8 mandatory explanation fields (non-empty):\n")
 	sys.WriteString("   what_is_missing, why_it_matters, affected_workflow, evidence_refs (non-empty array), consequence_if_unresolved, recommended_solution, estimated_cost, expected_benefit.\n")
-	sys.WriteString("7. Every item MUST include bounded scores: user_value (1-5), engineering_impact (1-5), implementation_cost (1-5), technical_risk (1-5), confidence (0.0-1.0).\n")
-	sys.WriteString("   priority_score is recomputed deterministically server-side.\n\n")
+	sys.WriteString("7. Every item MUST include bounded scores: user_value (1-5), engineering_impact (1-5), implementation_cost (1-5), technical_risk (1-5), confidence (0.0-1.0), and optional dependency_impact (1-5) & long_term_maintenance_benefit (1-5).\n")
+	sys.WriteString("   priority_score and action_tier (mandatory_correction|optional_improvement|speculative_idea) are recomputed deterministically server-side across all 7 criteria.\n\n")
 	sys.WriteString("ALLOWED PERSPECTIVES: " + strings.Join(perspNames, ", ") + "\n")
 	sys.WriteString("ALLOWED EVOLUTION CATEGORIES: " + strings.Join(riskCatNames, ", ") + "\n\n")
 	sys.WriteString("REQUIRED JSON OUTPUT SCHEMA:\n")
@@ -766,15 +1019,17 @@ func MergeModelDiscovery(
 		}
 	}
 
-	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, combinedOpps, opts.MaxOpportunities)
+	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, combinedOpps, maxDiscoveryMaxItems)
+	prunedOpps, prunedCount := PruneLowValueOpportunities(validOpps, opts.MaxOpportunities)
 	var validRisks []types.DiscoveryOpportunity
 	riskRejected := 0
 	if opts.IncludeEvolutionRisks {
 		validRisks, riskRejected = ValidateAndRankOpportunities(sb, g, combinedRisks, opts.MaxOpportunities)
 	}
 
-	merged.Opportunities = validOpps
+	merged.Opportunities = prunedOpps
 	merged.EvolutionRisks = validRisks
+	merged.Summary = BuildDiscoveryRankingSummary(merged.Opportunities, merged.EvolutionRisks, prunedCount)
 	merged.RejectedCount = base.RejectedCount + extraRejected + oppRejected + riskRejected
 	return merged, nil
 }
@@ -869,6 +1124,11 @@ func discDedupKey(opp types.DiscoveryOpportunity) string {
 }
 
 func discOpportunityBefore(a, b types.DiscoveryOpportunity) bool {
+	tierA := actionTierRank(ActionTierForOpportunity(a))
+	tierB := actionTierRank(ActionTierForOpportunity(b))
+	if tierA != tierB {
+		return tierA < tierB
+	}
 	if a.PriorityScore != b.PriorityScore {
 		return a.PriorityScore > b.PriorityScore
 	}
@@ -877,6 +1137,12 @@ func discOpportunityBefore(a, b types.DiscoveryOpportunity) bool {
 	}
 	if a.EngineeringImpact != b.EngineeringImpact {
 		return a.EngineeringImpact > b.EngineeringImpact
+	}
+	if a.DependencyImpact != b.DependencyImpact {
+		return a.DependencyImpact > b.DependencyImpact
+	}
+	if a.LongTermMaintenanceBenefit != b.LongTermMaintenanceBenefit {
+		return a.LongTermMaintenanceBenefit > b.LongTermMaintenanceBenefit
 	}
 	if a.ID != b.ID {
 		return a.ID < b.ID

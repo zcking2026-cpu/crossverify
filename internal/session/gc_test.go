@@ -2207,3 +2207,88 @@ func TestArchiveAuditSessionSyncsParentDirOnFirstArchiveDirCreation(t *testing.T
 		}
 	})
 }
+
+func TestSessionGCReverifyProtectsConcurrentDecisionWrite(t *testing.T) {
+	isolateGCOperatorConfigEnv(t)
+	sessionsDir := t.TempDir()
+	store, err := NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	collab := NewCollabStore(sessionsDir)
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-45 * 24 * time.Hour)
+	collab.now = func() time.Time { return old }
+
+	const auditID = "aud_gc_toctou_dec"
+	saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, old)
+	if _, err := collab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+		cs.CollaborationState = types.CollabFindingsAvailable
+		return nil
+	}); err != nil {
+		t.Fatalf("seed collab: %v", err)
+	}
+
+	// Simulate a concurrent writer appending a fresh DecisionRecord while holding the collab lock
+	// just before archival runs: RunSessionGC's reverifyUnderLock must detect the new decision and abort archival.
+	collab.now = func() time.Time { return now }
+	fl, err := acquireFileLock(collab.lockPath(auditID))
+	if err != nil {
+		t.Fatalf("acquire collab lock: %v", err)
+	}
+	gcDone := make(chan *GCReport, 1)
+	gcErr := make(chan error, 1)
+	go func() {
+		rep, rerr := RunSessionGC(sessionsDir, GCOptions{
+			MaxAge:  30 * 24 * time.Hour,
+			Archive: true,
+			Now:     now,
+		})
+		if rerr != nil {
+			gcErr <- rerr
+			return
+		}
+		gcDone <- rep
+	}()
+
+	// Wait briefly so GC completes Step 3 scan (seeing 0 decisions) and blocks on Step 4 collab lock.
+	time.Sleep(80 * time.Millisecond)
+	cs, lerr := collab.LoadArtifactFree(auditID)
+	if lerr != nil {
+		_ = fl.Unlock()
+		t.Fatalf("LoadArtifactFree: %v", lerr)
+	}
+	cs.Decisions = append(cs.Decisions, types.DecisionRecord{
+		ID:        "dec_concurrent_1",
+		AuditID:   auditID,
+		Outcome:   types.DecisionAccept,
+		Rationale: "Concurrent decision recorded before GC archive lock",
+		CreatedAt: now,
+	})
+	cs.UpdatedAt = now
+	raw, merr := json.MarshalIndent(cs, "", "  ")
+	if merr != nil {
+		_ = fl.Unlock()
+		t.Fatalf("marshal collab: %v", merr)
+	}
+	if werr := os.WriteFile(filepath.Join(sessionsDir, "collab", auditID+".json"), raw, 0o600); werr != nil {
+		_ = fl.Unlock()
+		t.Fatalf("write updated collab: %v", werr)
+	}
+	_ = fl.Unlock()
+
+	select {
+	case rerr := <-gcErr:
+		t.Fatalf("RunSessionGC: %v", rerr)
+	case rep := <-gcDone:
+		if slices.Contains(rep.Archived, auditID) {
+			t.Fatalf("audit %s with concurrently recorded decision must NOT be archived: %+v", auditID, rep)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for RunSessionGC")
+	}
+	if _, err := store.Load(auditID); err != nil {
+		t.Fatalf("expected audit %s to remain live after concurrent decision write, got %v", auditID, err)
+	}
+}

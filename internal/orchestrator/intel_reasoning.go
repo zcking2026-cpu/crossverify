@@ -210,7 +210,7 @@ func computeReasoningNoveltyKey(
 		egressKey = fmt.Sprintf("local=%t;prov=%s;host=%s", pol.EgressPolicy.LocalOnly, strings.Join(ap, ","), strings.Join(ah, ","))
 	}
 	payload := fmt.Sprintf(
-		"v3|act=%s|ws=%s|gen=%d|snap=%s|files=%s|static=%s|deny=%s|egress=%s|host=%s|depth=%s|models=%s|focus=%s|targets=%s|change=%s|persps=%s|evo=%t|maxOpp=%d|maxDepth=%d",
+		"v4|act=%s|ws=%s|gen=%d|snap=%s|files=%s|static=%s|deny=%s|egress=%s|host=%s|task=%s|obj=%s|depth=%s|models=%s|focus=%s|targets=%s|change=%s|persps=%s|evo=%t|maxOpp=%d|maxDepth=%d",
 		req.Action,
 		wsHash,
 		gen,
@@ -220,6 +220,8 @@ func computeReasoningNoveltyKey(
 		denyDigest,
 		egressKey,
 		strings.ToLower(strings.TrimSpace(hostFamily)),
+		string(req.TaskType),
+		strings.TrimSpace(req.Objective),
 		string(req.ReasoningDepth),
 		strings.Join(aliases, ","),
 		strings.Join(focus, ","),
@@ -884,14 +886,16 @@ func buildDiscoveryReasoningMerge(
 		return dRes, nil, allWarnings, nil
 	}
 
-	validOpps, _ := intel.ValidateAndRankOpportunities(liveSB, graph, combinedOpps, dOpts.MaxOpportunities)
+	validOpps, _ := intel.ValidateAndRankOpportunities(liveSB, graph, combinedOpps, 100)
+	prunedOpps, prunedCount := intel.PruneLowValueOpportunities(validOpps, dOpts.MaxOpportunities)
 	var validRisks []types.DiscoveryOpportunity
 	if dOpts.IncludeEvolutionRisks {
 		validRisks, _ = intel.ValidateAndRankOpportunities(liveSB, graph, combinedRisks, dOpts.MaxOpportunities)
 	}
 	finalRes := dRes
-	finalRes.Opportunities = validOpps
+	finalRes.Opportunities = prunedOpps
 	finalRes.EvolutionRisks = validRisks
+	finalRes.Summary = intel.BuildDiscoveryRankingSummary(finalRes.Opportunities, finalRes.EvolutionRisks, prunedCount)
 
 	staticCount := 0
 	modelCount := 0
@@ -912,6 +916,7 @@ func buildDiscoveryReasoningMerge(
 	}
 	summary := &types.ModelReasoningSummary{
 		Mode:                 mode,
+		TaskType:             req.TaskType,
 		HostFamily:           hostFamily,
 		ReasoningDepth:       depthLabel,
 		NoveltyKey:           noveltyKey,
@@ -920,6 +925,20 @@ func buildDiscoveryReasoningMerge(
 		IndependentAnalyses:  analyses,
 	}
 	return finalRes, summary, allWarnings, succeeded
+}
+
+func appendTaskReasoningContext(userPrompt string, req transport.ProjectRequest) string {
+	guidance := intel.TaskReasoningFocusGuidance(req.TaskType, req.ReasoningDepth)
+	var b strings.Builder
+	b.WriteString(guidance)
+	if obj := strings.TrimSpace(req.Objective); obj != "" {
+		redactedObj, _ := sandbox.RedactSecrets(obj)
+		b.WriteString("\nTASK OBJECTIVE: ")
+		b.WriteString(redactedObj)
+	}
+	b.WriteString("\n\n")
+	b.WriteString(userPrompt)
+	return b.String()
 }
 
 func formatDiscoverySynthesisGuidance(staticCount, modelCount, modelNum, rebuttalCount int) string {
@@ -1039,6 +1058,7 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 
 	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
 	sysPrompt, userPrompt := intel.BuildDiscoveryModelPrompt(graph, dRes, dOpts)
+	userPrompt = appendTaskReasoningContext(userPrompt, req)
 
 	outcomes := make([]modelDiscOutcome, len(targets))
 	var wg sync.WaitGroup
@@ -1206,6 +1226,7 @@ func buildUnderstandingSummary(
 	modelInferred := len(merged.InferredRequirements) + len(merged.UnverifiedAssumptions) + len(merged.KnownGaps)
 	return &types.ModelReasoningSummary{
 		Mode:                  mode,
+		TaskType:              req.TaskType,
 		HostFamily:            hostFamily,
 		ReasoningDepth:        depthLabel,
 		NoveltyKey:            noveltyKey,
@@ -1297,6 +1318,7 @@ func (ic *intelCoordinator) runUnderstandingModelReasoning(
 
 	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
 	sysPrompt, userPrompt := intel.BuildUnderstandingModelPrompt(understanding, graph)
+	userPrompt = appendTaskReasoningContext(userPrompt, req)
 
 	merged := types.CloneProjectUnderstanding(understanding)
 	var analyses []types.ModelIndependentAnalysis
@@ -1406,6 +1428,7 @@ func buildImpactSummary(
 	modelInferred := len(merged.RequirementConflicts) + len(merged.SimplificationOpportunities)
 	return &types.ModelReasoningSummary{
 		Mode:                  mode,
+		TaskType:              req.TaskType,
 		HostFamily:            hostFamily,
 		ReasoningDepth:        depthLabel,
 		NoveltyKey:            noveltyKey,
@@ -1496,6 +1519,7 @@ func (ic *intelCoordinator) runImpactModelReasoning(
 
 	costLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
 	sysPrompt, userPrompt := intel.BuildImpactModelPrompt(imp, graph)
+	userPrompt = appendTaskReasoningContext(userPrompt, req)
 
 	merged := types.CloneSystemImpactReport(imp)
 	var analyses []types.ModelIndependentAnalysis

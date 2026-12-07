@@ -51,6 +51,7 @@ type taskPlanDefaults struct {
 	discoveryPerspectives         []types.DiscoveryPerspective
 	discoveryMaxItems             int
 	enableImpact                  bool
+	impactMaxDepth                int
 	recommendModelReasoning       bool
 	recommendMultiModelDiscussion bool
 	roles                         []types.ReviewerRoleID
@@ -68,7 +69,8 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 			types.PerspectiveFunctionalCompleteness,
 		},
 		discoveryMaxItems:             5,
-		enableImpact:                  false,
+		enableImpact:                  true,
+		impactMaxDepth:                2,
 		recommendModelReasoning:       false,
 		recommendMultiModelDiscussion: false,
 		roles:                         []types.ReviewerRoleID{roles.RoleCorrectness, roles.RoleTesting},
@@ -86,6 +88,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		},
 		discoveryMaxItems:             8,
 		enableImpact:                  true,
+		impactMaxDepth:                3,
 		recommendModelReasoning:       true,
 		recommendMultiModelDiscussion: false,
 		roles:                         []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleCorrectness, roles.RoleTesting},
@@ -104,6 +107,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		},
 		discoveryMaxItems:             15,
 		enableImpact:                  true,
+		impactMaxDepth:                3,
 		recommendModelReasoning:       true,
 		recommendMultiModelDiscussion: false,
 		roles:                         []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleArchitecture, roles.RoleUXWorkflow},
@@ -121,6 +125,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		},
 		discoveryMaxItems:             20,
 		enableImpact:                  false,
+		impactMaxDepth:                3,
 		recommendModelReasoning:       true,
 		recommendMultiModelDiscussion: true,
 		roles:                         []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleUXWorkflow},
@@ -132,6 +137,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		discoveryMode:                 DiscoveryModeDeep,
 		discoveryMaxItems:             20,
 		enableImpact:                  true,
+		impactMaxDepth:                5,
 		recommendModelReasoning:       true,
 		recommendMultiModelDiscussion: true,
 		roles:                         []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleReliability, roles.RoleMaintainability},
@@ -149,6 +155,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		},
 		discoveryMaxItems:             8,
 		enableImpact:                  true,
+		impactMaxDepth:                3,
 		recommendModelReasoning:       true,
 		recommendMultiModelDiscussion: false,
 		roles:                         []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleMaintainability, roles.RoleCorrectness},
@@ -164,6 +171,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		},
 		discoveryMaxItems:             5,
 		enableImpact:                  true,
+		impactMaxDepth:                2,
 		recommendModelReasoning:       false,
 		recommendMultiModelDiscussion: false,
 		roles:                         []types.ReviewerRoleID{roles.RolePerformance, roles.RoleReliability},
@@ -174,6 +182,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		enableDiscovery:               false,
 		discoveryMode:                 DiscoveryModeNone,
 		enableImpact:                  false,
+		impactMaxDepth:                2,
 		recommendModelReasoning:       false,
 		recommendMultiModelDiscussion: false,
 		roles:                         []types.ReviewerRoleID{roles.RoleMaintainability, roles.RoleCorrectness},
@@ -184,6 +193,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		enableDiscovery:               false,
 		discoveryMode:                 DiscoveryModeNone,
 		enableImpact:                  false,
+		impactMaxDepth:                2,
 		recommendModelReasoning:       false,
 		recommendMultiModelDiscussion: false,
 		roles:                         []types.ReviewerRoleID{roles.RoleTesting, roles.RoleCorrectness},
@@ -194,6 +204,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		enableDiscovery:               false,
 		discoveryMode:                 DiscoveryModeNone,
 		enableImpact:                  false,
+		impactMaxDepth:                1,
 		recommendModelReasoning:       false,
 		recommendMultiModelDiscussion: false,
 		roles:                         []types.ReviewerRoleID{roles.RoleUXWorkflow, roles.RoleFunctionalCompleteness},
@@ -205,6 +216,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		discoveryMode:                 DiscoveryModeDeep,
 		discoveryMaxItems:             20,
 		enableImpact:                  false,
+		impactMaxDepth:                4,
 		recommendModelReasoning:       true,
 		recommendMultiModelDiscussion: true,
 		roles:                         []types.ReviewerRoleID{roles.RoleArchitecture, roles.RoleAdversarialChallenger},
@@ -216,6 +228,7 @@ var taskMatrix = map[types.TaskType]taskPlanDefaults{
 		discoveryMode:                 DiscoveryModeComprehensive,
 		discoveryMaxItems:             25,
 		enableImpact:                  true,
+		impactMaxDepth:                4,
 		recommendModelReasoning:       true,
 		recommendMultiModelDiscussion: true,
 		roles:                         []types.ReviewerRoleID{roles.RoleFunctionalCompleteness, roles.RoleUXWorkflow, roles.RoleArchitecture},
@@ -734,6 +747,7 @@ func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
 		DiscoveryPerspectives:         perspectiveStrings(base.discoveryPerspectives),
 		DiscoveryMaxItems:             base.discoveryMaxItems,
 		EnableImpactAnalysis:          base.enableImpact,
+		ImpactMaxDepth:                base.impactMaxDepth,
 		RecommendModelReasoning:       base.recommendModelReasoning,
 		RecommendMultiModelDiscussion: base.recommendMultiModelDiscussion,
 		RecommendedRoles:              roleStrings(base.roles),
@@ -750,6 +764,9 @@ func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
 		plan.DiscoveryMode = DiscoveryModeNone
 		plan.DiscoveryPerspectives = nil
 		plan.DiscoveryMaxItems = 0
+		if plan.ImpactMaxDepth == 0 || plan.ImpactMaxDepth > 2 {
+			plan.ImpactMaxDepth = 2
+		}
 		plan.RecommendModelReasoning = false
 		plan.RecommendMultiModelDiscussion = false
 		if plan.SuggestedMaxDebateRounds > 2 {
@@ -769,6 +786,9 @@ func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
 			plan.DiscoveryMaxItems = 20
 		}
 		plan.EnableImpactAnalysis = true
+		if plan.ImpactMaxDepth < 4 {
+			plan.ImpactMaxDepth = 4
+		}
 		plan.RecommendModelReasoning = true
 		plan.RecommendMultiModelDiscussion = true
 		if plan.SuggestedMaxDebateRounds < 4 {
@@ -814,6 +834,54 @@ func PlanWorkflow(in WorkflowPlanInput) (types.EffectiveWorkflowPlan, error) {
 	}
 
 	return plan, nil
+}
+
+// AdaptiveProjectReasoningDepth resolves the bounded reasoning depth (fast|standard|deep)
+// for verify_project calls from an EffectiveWorkflowPlan unless explicitly overridden.
+// Trivial/focused tasks map to fast (single lightweight pass if use_model=true),
+// feature implementation/extension map to standard, and architecture/product tasks map to deep.
+func AdaptiveProjectReasoningDepth(plan types.EffectiveWorkflowPlan, explicit types.WorkflowDepth) types.WorkflowDepth {
+	if explicit != "" && explicit.IsValid() {
+		return explicit
+	}
+	if plan.RecommendMultiModelDiscussion || plan.ReasoningDepth == UnderstandingDeep {
+		return types.WorkflowDepthDeep
+	}
+	if plan.RecommendModelReasoning || plan.ReasoningDepth == UnderstandingStandard {
+		return types.WorkflowDepthStandard
+	}
+	return types.WorkflowDepthFast
+}
+
+// TaskReasoningFocusGuidance returns task-tailored prompt instructions for tool-free
+// engineering reasoning so model analysis adapts cleanly to task complexity.
+func TaskReasoningFocusGuidance(taskType types.TaskType, depth types.WorkflowDepth) string {
+	switch taskType {
+	case types.TaskBugFix:
+		return "TASK FOCUS (BUG_FIX / focused): Prioritize root-cause analysis, adjacent edge-case defects in the same call path, and direct regression risks. Keep output concise and avoid speculative feature expansion."
+	case types.TaskFeatureImplementation:
+		return "TASK FOCUS (FEATURE_IMPLEMENTATION / standard): Prioritize missing functional workflows, boundary/error-handling omissions, API contract gaps, and immediate integration risks."
+	case types.TaskFeatureExtension:
+		return "TASK FOCUS (FEATURE_EXTENSION / exploratory): Prioritize overlooked requirement extensions, user-experience friction, backward compatibility with existing workflows, and state-transition edge cases."
+	case types.TaskArchitectureReview:
+		return "TASK FOCUS (ARCHITECTURE_REVIEW / deep): Prioritize system-level invariants, cross-module coupling, boundary violations, extensibility bottlenecks, failure recovery, and concrete architectural tradeoffs."
+	case types.TaskProductImprovement:
+		return "TASK FOCUS (PRODUCT_IMPROVEMENT / comprehensive): Prioritize high-value product opportunities, competing alternative solutions, workflow simplification, and user-facing usability gaps ranked by practical ROI."
+	case types.TaskRefactoring:
+		return "TASK FOCUS (REFACTORING / standard): Prioritize structural simplification, behavior preservation, interface stability, and test-coverage gaps."
+	case types.TaskPerformanceOptimization:
+		return "TASK FOCUS (PERFORMANCE_OPTIMIZATION / focused): Prioritize hot-path complexity, memory/I/O bottlenecks, and measurable correctness regressions."
+	case types.TaskCodeMaintenance, types.TaskTestImprovement, types.TaskDocumentation:
+		return fmt.Sprintf("TASK FOCUS (%s / focused): Keep analysis tightly scoped to direct correctness, maintainability, or test/documentation gaps without speculative architectural churn.", taskType)
+	default:
+		if depth == types.WorkflowDepthDeep {
+			return "TASK FOCUS (deep): Perform system-level architectural, cross-module, and forward-looking tradeoff analysis grounded strictly in indexed workspace files."
+		}
+		if depth == types.WorkflowDepthFast {
+			return "TASK FOCUS (fast): Keep analysis concise, focused on high-confidence defects and immediate regressions."
+		}
+		return "TASK FOCUS (standard): Balance functional completeness, reliability, maintainability, and practical engineering ROI."
+	}
 }
 
 // LegacyDefaultWorkflowPlan returns the deterministic legacy fallback plan when adaptive

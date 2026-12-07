@@ -889,7 +889,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_project",
-			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery, 9-dimension System Impact Analysis, and 7 structured Graph Queries (actions: sync, invalidate, query, understand, discover, impact). Defaults to deterministic static analysis ($0) with optional tool-free model synthesis (use_model=true on understand/discover/impact); strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
+			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery with 7-factor opportunity ranking, 9-dimension System Impact Analysis, and 7 structured Graph Queries (actions: sync, invalidate, query, understand, discover, impact). Defaults to deterministic static analysis ($0) with optional adaptive task-aware tool-free model synthesis (use_model=true on understand/discover/impact); strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -906,13 +906,15 @@ func toolDefinitions() []map[string]any {
 					"proposed_change":         map[string]any{"type": "string", "description": "Natural-language description of a proposed change for action='impact'."},
 					"perspectives":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional subset of discovery perspectives for action='discover' (functional_completeness, user_experience, product_opportunities, architecture, code_quality, reliability, performance, extensibility, maintainability, compatibility)."},
 					"include_evolution_risks": map[string]any{"type": "boolean", "description": "Optional toggle for long-term architectural evolution risks in action='discover'."},
-					"max_opportunities":       map[string]any{"type": "integer", "minimum": 0, "description": "Optional cap on returned discovery opportunities (0 uses default 20; max 100)."},
-					"max_depth":               map[string]any{"type": "integer", "minimum": 0, "description": "Optional graph traversal depth cap for blast_radius/impact queries (0 uses default 3; max 10)."},
+					"max_opportunities":       map[string]any{"type": "integer", "minimum": 0, "description": "Optional cap on returned discovery opportunities (0 adapts from task_type or uses default 20; max 100)."},
+					"max_depth":               map[string]any{"type": "integer", "minimum": 0, "description": "Optional graph traversal depth cap for blast_radius/impact queries (0 adapts from task_type or uses default 3; max 10)."},
 					"auto_sync":               map[string]any{"type": "boolean", "description": "When true (default), automatically sync an absent or policy-drifted knowledge graph before understand/discover/impact."},
+					"task_type":               map[string]any{"type": "string", "enum": []string{"BUG_FIX", "FEATURE_IMPLEMENTATION", "FEATURE_EXTENSION", "REQUIREMENT_ANALYSIS", "ARCHITECTURE_REVIEW", "REFACTORING", "PERFORMANCE_OPTIMIZATION", "CODE_MAINTENANCE", "TEST_IMPROVEMENT", "DOCUMENTATION", "TECHNICAL_RESEARCH", "PRODUCT_IMPROVEMENT"}, "description": "Optional engineering task type adapting understanding/discovery scope, impact depth, and model reasoning depth to task complexity."},
+					"objective":               map[string]any{"type": "string", "description": "Optional short engineering objective used to classify task complexity and focus understand/discover/impact reasoning."},
 					"use_model":               map[string]any{"type": "boolean", "description": "Optional tool-free model synthesis opt-in for understand/discover/impact (default false; rejected on static-only sync/invalidate/query)."},
 					"models":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit configured model aliases or provider/model IDs when use_model=true."},
 					"caller_family":           map[string]any{"type": "string", "description": "Optional caller model family for cross-family model selection when use_model=true."},
-					"reasoning_depth":         map[string]any{"type": "string", "enum": []string{"fast", "standard", "deep"}, "description": "Optional reasoning depth (deep enables independent multi-model analysis and bounded evidence-based rebuttal when multiple cross-family models are configured)."},
+					"reasoning_depth":         map[string]any{"type": "string", "enum": []string{"fast", "standard", "deep"}, "description": "Optional reasoning depth override (when unset, adapts from task_type/objective; deep enables independent multi-model analysis and bounded evidence-based rebuttal when multiple cross-family models are configured)."},
 					"cost_budget_usd":         map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap when use_model=true."},
 					"detail":                  map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Optional response verbosity: 'full' (default) or 'compact'."},
 				},

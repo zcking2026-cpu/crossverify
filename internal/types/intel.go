@@ -105,6 +105,7 @@ type EffectiveWorkflowPlan struct {
 	DiscoveryPerspectives         []string      `json:"discovery_perspectives,omitempty"`
 	DiscoveryMaxItems             int           `json:"discovery_max_items,omitempty"`
 	EnableImpactAnalysis          bool          `json:"enable_impact_analysis"`
+	ImpactMaxDepth                int           `json:"impact_max_depth,omitempty"`
 	RecommendModelReasoning       bool          `json:"recommend_model_reasoning,omitempty"`
 	RecommendMultiModelDiscussion bool          `json:"recommend_multi_model_discussion,omitempty"`
 	RecommendedRoles              []string      `json:"recommended_roles,omitempty"`
@@ -610,30 +611,61 @@ func (c DiscoveryClassification) IsValid() bool {
 	}
 }
 
+// DiscoveryActionTier separates discovery outputs into three explicit decision tiers:
+// mandatory corrections, optional improvements, and speculative ideas.
+type DiscoveryActionTier string
+
+const (
+	ActionTierMandatoryCorrection DiscoveryActionTier = "mandatory_correction"
+	ActionTierOptionalImprovement DiscoveryActionTier = "optional_improvement"
+	ActionTierSpeculativeIdea     DiscoveryActionTier = "speculative_idea"
+)
+
+// IsValid reports whether t is a recognized DiscoveryActionTier.
+func (t DiscoveryActionTier) IsValid() bool {
+	switch t {
+	case ActionTierMandatoryCorrection, ActionTierOptionalImprovement, ActionTierSpeculativeIdea:
+		return true
+	default:
+		return false
+	}
+}
+
+// DiscoveryRankingSummary summarizes opportunity tier counts and low-value noise pruning.
+type DiscoveryRankingSummary struct {
+	MandatoryCorrections int `json:"mandatory_corrections"`
+	OptionalImprovements int `json:"optional_improvements"`
+	SpeculativeIdeas     int `json:"speculative_ideas"`
+	PrunedLowValueCount  int `json:"pruned_low_value_count,omitempty"`
+}
+
 // DiscoveryOpportunity describes a prioritized missing capability, quality gap, or evolution risk.
 type DiscoveryOpportunity struct {
-	ID                      string                  `json:"id"`
-	Title                   string                  `json:"title"`
-	Perspective             DiscoveryPerspective    `json:"perspective"`
-	Classification          DiscoveryClassification `json:"classification,omitempty"`
-	SourceKind              string                  `json:"source_kind,omitempty"` // static_analysis | model_inference
-	EvolutionCategory       EvolutionRiskCategory   `json:"evolution_category,omitempty"`
-	EpistemicTier           EpistemicTier           `json:"epistemic_tier"`
-	WhatIsMissing           string                  `json:"what_is_missing"`
-	WhyItMatters            string                  `json:"why_it_matters"`
-	AffectedWorkflow        string                  `json:"affected_workflow,omitempty"`
-	EvidenceRefs            []string                `json:"evidence_refs,omitempty"`
-	ConsequenceIfUnresolved string                  `json:"consequence_if_unresolved,omitempty"`
-	RecommendedSolution     string                  `json:"recommended_solution,omitempty"`
-	EstimatedCost           string                  `json:"estimated_cost,omitempty"`
-	ExpectedBenefit         string                  `json:"expected_benefit,omitempty"`
-	Assumptions             []string                `json:"assumptions,omitempty"`
-	UserValue               int                     `json:"user_value"`
-	EngineeringImpact       int                     `json:"engineering_impact"`
-	ImplementationCost      int                     `json:"implementation_cost"`
-	TechnicalRisk           int                     `json:"technical_risk"`
-	Confidence              float64                 `json:"confidence"`
-	PriorityScore           float64                 `json:"priority_score"`
+	ID                         string                  `json:"id"`
+	Title                      string                  `json:"title"`
+	Perspective                DiscoveryPerspective    `json:"perspective"`
+	Classification             DiscoveryClassification `json:"classification,omitempty"`
+	ActionTier                 DiscoveryActionTier     `json:"action_tier,omitempty"`
+	SourceKind                 string                  `json:"source_kind,omitempty"` // static_analysis | model_inference
+	EvolutionCategory          EvolutionRiskCategory   `json:"evolution_category,omitempty"`
+	EpistemicTier              EpistemicTier           `json:"epistemic_tier"`
+	WhatIsMissing              string                  `json:"what_is_missing"`
+	WhyItMatters               string                  `json:"why_it_matters"`
+	AffectedWorkflow           string                  `json:"affected_workflow,omitempty"`
+	EvidenceRefs               []string                `json:"evidence_refs,omitempty"`
+	ConsequenceIfUnresolved    string                  `json:"consequence_if_unresolved,omitempty"`
+	RecommendedSolution        string                  `json:"recommended_solution,omitempty"`
+	EstimatedCost              string                  `json:"estimated_cost,omitempty"`
+	ExpectedBenefit            string                  `json:"expected_benefit,omitempty"`
+	Assumptions                []string                `json:"assumptions,omitempty"`
+	UserValue                  int                     `json:"user_value"`
+	EngineeringImpact          int                     `json:"engineering_impact"`
+	ImplementationCost         int                     `json:"implementation_cost"`
+	TechnicalRisk              int                     `json:"technical_risk"`
+	DependencyImpact           int                     `json:"dependency_impact,omitempty"`
+	LongTermMaintenanceBenefit int                     `json:"long_term_maintenance_benefit,omitempty"`
+	Confidence                 float64                 `json:"confidence"`
+	PriorityScore              float64                 `json:"priority_score"`
 }
 
 // ModelIndependentAnalysis summarizes one model's independent tool-free engineering reasoning pass.
@@ -660,6 +692,7 @@ type ModelRebuttalNote struct {
 // cross-model rebuttals, novelty caching, and synthesis guidance for the main agent.
 type ModelReasoningSummary struct {
 	Mode                    string                     `json:"mode"` // single_model | independent_multi_model
+	TaskType                TaskType                   `json:"task_type,omitempty"`
 	HostFamily              string                     `json:"host_family,omitempty"`
 	ReasoningDepth          string                     `json:"reasoning_depth,omitempty"`
 	NoveltyKey              string                     `json:"novelty_key,omitempty"`

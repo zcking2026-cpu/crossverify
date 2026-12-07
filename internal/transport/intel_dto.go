@@ -47,6 +47,8 @@ type ProjectRequest struct {
 	MaxOpportunities      int                  `json:"max_opportunities,omitempty"`
 	MaxDepth              int                  `json:"max_depth,omitempty"`
 	AutoSync              *bool                `json:"auto_sync,omitempty"`
+	TaskType              types.TaskType       `json:"task_type,omitempty"`
+	Objective             string               `json:"objective,omitempty"`
 	UseModel              bool                 `json:"use_model,omitempty"`
 	Models                []string             `json:"models,omitempty"`
 	CallerFamily          string               `json:"caller_family,omitempty"`
@@ -57,21 +59,23 @@ type ProjectRequest struct {
 
 // ProjectResponse is returned by both MCP `verify_project` and CLI `crossverify project`.
 type ProjectResponse struct {
-	Action              string                       `json:"action"`
-	WorkspaceHash       string                       `json:"workspace_hash,omitempty"`
-	GraphSummary        *types.KnowledgeGraphSummary `json:"graph_summary,omitempty"`
-	QueryResult         *types.GraphQueryResult      `json:"query_result,omitempty"`
-	Understanding       *types.ProjectUnderstanding  `json:"understanding,omitempty"`
-	Opportunities       []types.DiscoveryOpportunity `json:"opportunities,omitempty"`
-	EvolutionRisks      []types.DiscoveryOpportunity `json:"evolution_risks,omitempty"`
-	Impact              *types.SystemImpactReport    `json:"impact,omitempty"`
-	ModelReasoning      *types.ModelReasoningSummary `json:"model_reasoning,omitempty"`
-	InvalidatedScope    string                       `json:"invalidated_scope,omitempty"`
-	CostLedgerPreserved bool                         `json:"cost_ledger_preserved,omitempty"`
-	CostLedger          *types.CostLedgerSnapshot    `json:"cost_ledger,omitempty"`
-	EstimatedCostUSD    *float64                     `json:"estimated_cost_usd,omitempty"`
-	Warnings            []string                     `json:"warnings,omitempty"`
-	NextAction          string                       `json:"next_action,omitempty"`
+	Action              string                         `json:"action"`
+	WorkspaceHash       string                         `json:"workspace_hash,omitempty"`
+	WorkflowPlan        *types.EffectiveWorkflowPlan   `json:"workflow_plan,omitempty"`
+	GraphSummary        *types.KnowledgeGraphSummary   `json:"graph_summary,omitempty"`
+	QueryResult         *types.GraphQueryResult        `json:"query_result,omitempty"`
+	Understanding       *types.ProjectUnderstanding    `json:"understanding,omitempty"`
+	Opportunities       []types.DiscoveryOpportunity   `json:"opportunities,omitempty"`
+	EvolutionRisks      []types.DiscoveryOpportunity   `json:"evolution_risks,omitempty"`
+	DiscoverySummary    *types.DiscoveryRankingSummary `json:"discovery_summary,omitempty"`
+	Impact              *types.SystemImpactReport      `json:"impact,omitempty"`
+	ModelReasoning      *types.ModelReasoningSummary   `json:"model_reasoning,omitempty"`
+	InvalidatedScope    string                         `json:"invalidated_scope,omitempty"`
+	CostLedgerPreserved bool                           `json:"cost_ledger_preserved,omitempty"`
+	CostLedger          *types.CostLedgerSnapshot      `json:"cost_ledger,omitempty"`
+	EstimatedCostUSD    *float64                       `json:"estimated_cost_usd,omitempty"`
+	Warnings            []string                       `json:"warnings,omitempty"`
+	NextAction          string                         `json:"next_action,omitempty"`
 }
 
 // NormalizeAndValidateProjectRequest is the single shared validator and normalizer
@@ -141,11 +145,17 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 	if req.ReasoningDepth != "" && !req.ReasoningDepth.IsValid() {
 		return ProjectRequest{}, fmt.Errorf("invalid reasoning_depth %q (allowed: fast, standard, deep)", req.ReasoningDepth)
 	}
+	normTaskType := types.TaskType(strings.ToUpper(strings.TrimSpace(string(req.TaskType))))
+	if normTaskType != "" && !normTaskType.IsValid() {
+		return ProjectRequest{}, fmt.Errorf("invalid task_type %q", req.TaskType)
+	}
 
 	out := req
 	out.Action = action
 	out.WorkspacePath = ws
 	out.Detail = detail
+	out.TaskType = normTaskType
+	out.Objective = strings.TrimSpace(req.Objective)
 	out.CallerFamily = strings.TrimSpace(req.CallerFamily)
 	out.MaxFiles = maxFiles
 	out.MaxOpportunities = maxOpportunities

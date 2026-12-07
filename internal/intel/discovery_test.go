@@ -2,6 +2,7 @@ package intel
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -142,9 +143,26 @@ func Handle() {}
 	if err != nil {
 		t.Fatalf("expected valid opportunity to pass, got error: %v", err)
 	}
-	wantScore := ComputePriorityScore(good.UserValue, good.EngineeringImpact, good.ImplementationCost, good.TechnicalRisk, good.Confidence)
+	wantScore := ComputeOpportunityPriorityScore(
+		good.UserValue,
+		good.EngineeringImpact,
+		good.ImplementationCost,
+		good.TechnicalRisk,
+		validated.DependencyImpact,
+		validated.LongTermMaintenanceBenefit,
+		good.Confidence,
+	)
 	if validated.PriorityScore != wantScore {
 		t.Fatalf("PriorityScore = %v, want %v", validated.PriorityScore, wantScore)
+	}
+	if validated.DependencyImpact < 1 || validated.DependencyImpact > 5 {
+		t.Fatalf("DependencyImpact = %d, want [1..5]", validated.DependencyImpact)
+	}
+	if validated.LongTermMaintenanceBenefit < 1 || validated.LongTermMaintenanceBenefit > 5 {
+		t.Fatalf("LongTermMaintenanceBenefit = %d, want [1..5]", validated.LongTermMaintenanceBenefit)
+	}
+	if !validated.ActionTier.IsValid() {
+		t.Fatalf("expected valid ActionTier, got %q", validated.ActionTier)
 	}
 	if validated.ID == "" {
 		t.Fatalf("expected deterministic ID to be generated when omitted")
@@ -195,6 +213,10 @@ func Handle() {}
 		{name: "confidence_nan", mutate: func(o *types.DiscoveryOpportunity) { o.Confidence = math.NaN() }},
 		{name: "confidence_pos_inf", mutate: func(o *types.DiscoveryOpportunity) { o.Confidence = math.Inf(1) }},
 		{name: "confidence_neg_inf", mutate: func(o *types.DiscoveryOpportunity) { o.Confidence = math.Inf(-1) }},
+		{name: "dep_impact_negative", mutate: func(o *types.DiscoveryOpportunity) { o.DependencyImpact = -1 }},
+		{name: "dep_impact_six", mutate: func(o *types.DiscoveryOpportunity) { o.DependencyImpact = 6 }},
+		{name: "maint_benefit_negative", mutate: func(o *types.DiscoveryOpportunity) { o.LongTermMaintenanceBenefit = -1 }},
+		{name: "maint_benefit_six", mutate: func(o *types.DiscoveryOpportunity) { o.LongTermMaintenanceBenefit = 6 }},
 		{name: "nonexistent_file_path", mutate: func(o *types.DiscoveryOpportunity) { o.EvidenceRefs = []string{"pkg/api/phantom.go:10"} }},
 		{name: "inline_evidence_ref", mutate: func(o *types.DiscoveryOpportunity) { o.EvidenceRefs = []string{"inline:summary"} }},
 		{name: "denied_env_path", mutate: func(o *types.DiscoveryOpportunity) { o.EvidenceRefs = []string{".env"} }},
@@ -1103,5 +1125,152 @@ func TestMergeModelDiscoveryDropsEvolutionRisksWhenDisabledF009(t *testing.T) {
 	}
 	if merged.RejectedCount != 2 {
 		t.Fatalf("expected RejectedCount=2 (1 smuggled + 1 explicit risk dropped), got %d", merged.RejectedCount)
+	}
+}
+
+func TestOpportunitySevenFactorRankingActionTiersAndLowValuePruning(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/rank7\n\ngo 1.24\n",
+		"pkg/core/core.go": `package core
+func Core() int { return 1 }
+`,
+		"pkg/leaf/leaf.go": `package leaf
+func Leaf() int { return 2 }
+`,
+		"pkg/s1/s1.go": `package s1
+import "example.com/rank7/pkg/core"
+func F1() int { return core.Core() }
+`,
+		"pkg/s2/s2.go": `package s2
+import "example.com/rank7/pkg/core"
+func F2() int { return core.Core() }
+`,
+		"pkg/s3/s3.go": `package s3
+import "example.com/rank7/pkg/core"
+func F3() int { return core.Core() }
+`,
+		"pkg/s4/s4.go": `package s4
+import "example.com/rank7/pkg/core"
+func F4() int { return core.Core() }
+`,
+	})
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, DefaultSyncOptions())
+	if err != nil {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+
+	// 1. All 7 factors monotonically influence ComputeOpportunityPriorityScore.
+	base := ComputeOpportunityPriorityScore(3, 3, 2, 2, 3, 3, 0.75)
+	if got := ComputeOpportunityPriorityScore(5, 3, 2, 2, 3, 3, 0.75); got <= base {
+		t.Fatalf("higher UserValue did not increase score: %v <= %v", got, base)
+	}
+	if got := ComputeOpportunityPriorityScore(3, 5, 2, 2, 3, 3, 0.75); got <= base {
+		t.Fatalf("higher EngineeringImpact did not increase score: %v <= %v", got, base)
+	}
+	if got := ComputeOpportunityPriorityScore(3, 3, 2, 2, 5, 3, 0.75); got <= base {
+		t.Fatalf("higher DependencyImpact did not increase score: %v <= %v", got, base)
+	}
+	if got := ComputeOpportunityPriorityScore(3, 3, 2, 2, 3, 5, 0.75); got <= base {
+		t.Fatalf("higher LongTermMaintenanceBenefit did not increase score: %v <= %v", got, base)
+	}
+	if got := ComputeOpportunityPriorityScore(3, 3, 2, 2, 3, 3, 0.95); got <= base {
+		t.Fatalf("higher Confidence did not increase score: %v <= %v", got, base)
+	}
+	if got := ComputeOpportunityPriorityScore(3, 3, 5, 2, 3, 3, 0.75); got >= base {
+		t.Fatalf("higher ImplementationCost did not decrease score: %v >= %v", got, base)
+	}
+	if got := ComputeOpportunityPriorityScore(3, 3, 2, 5, 3, 3, 0.75); got >= base {
+		t.Fatalf("higher TechnicalRisk did not decrease score: %v >= %v", got, base)
+	}
+
+	// 2. DependencyImpact scales from Knowledge Graph reverse importers (pkg/core imported by 4 modules vs pkg/leaf by 0).
+	coreOpp := makeValidTestOpportunity("pkg/core/core.go")
+	coreOpp.ID = "core-opt"
+	coreOpp.Title = "Improve core contract"
+	leafOpp := makeValidTestOpportunity("pkg/leaf/leaf.go")
+	leafOpp.ID = "leaf-opt"
+	leafOpp.Title = "Improve leaf helper"
+
+	valCore, err := ValidateOpportunity(sb, g, coreOpp)
+	if err != nil {
+		t.Fatalf("ValidateOpportunity(core): %v", err)
+	}
+	valLeaf, err := ValidateOpportunity(sb, g, leafOpp)
+	if err != nil {
+		t.Fatalf("ValidateOpportunity(leaf): %v", err)
+	}
+	if valCore.DependencyImpact <= valLeaf.DependencyImpact {
+		t.Fatalf("expected core DependencyImpact (%d) > leaf DependencyImpact (%d)", valCore.DependencyImpact, valLeaf.DependencyImpact)
+	}
+	if valCore.PriorityScore <= valLeaf.PriorityScore {
+		t.Fatalf("expected core PriorityScore (%v) > leaf PriorityScore (%v)", valCore.PriorityScore, valLeaf.PriorityScore)
+	}
+
+	// 3. ActionTier separation: mandatory_correction ALWAYS ranks ahead of optional_improvement and speculative_idea.
+	mandatory := makeValidTestOpportunity("pkg/leaf/leaf.go")
+	mandatory.ID = "mandatory-defect"
+	mandatory.Title = "Confirmed defect in leaf"
+	mandatory.EpistemicTier = types.EpistemicConfirmed
+	mandatory.Classification = types.DiscoveryConfirmedDefect
+	mandatory.UserValue, mandatory.EngineeringImpact, mandatory.ImplementationCost, mandatory.TechnicalRisk, mandatory.Confidence = 3, 3, 3, 3, 0.75
+
+	optionalHigh := makeValidTestOpportunity("pkg/core/core.go")
+	optionalHigh.ID = "optional-high"
+	optionalHigh.Title = "High-value optional enhancement"
+	optionalHigh.Classification = types.DiscoveryStronglySupportedOpportunity
+	optionalHigh.UserValue, optionalHigh.EngineeringImpact, optionalHigh.ImplementationCost, optionalHigh.TechnicalRisk, optionalHigh.Confidence = 5, 5, 1, 1, 1.0
+
+	speculative := makeValidTestOpportunity("pkg/leaf/leaf.go")
+	speculative.ID = "spec-idea-1"
+	speculative.Title = "Speculative future idea"
+	speculative.EpistemicTier = types.EpistemicSpeculative
+	speculative.Classification = types.DiscoverySpeculativeFutureIdea
+	speculative.UserValue, speculative.EngineeringImpact, speculative.ImplementationCost, speculative.TechnicalRisk, speculative.Confidence = 4, 4, 1, 1, 0.8
+
+	ranked, rej := ValidateAndRankOpportunities(sb, g, []types.DiscoveryOpportunity{speculative, optionalHigh, mandatory}, 10)
+	if rej != 0 || len(ranked) != 3 {
+		t.Fatalf("ranked len=%d rej=%d, want 3/0", len(ranked), rej)
+	}
+	if ranked[0].ID != "mandatory-defect" || ranked[0].ActionTier != types.ActionTierMandatoryCorrection {
+		t.Fatalf("expected mandatory correction ranked first, got %+v", ranked[0])
+	}
+	if ranked[1].ID != "optional-high" || ranked[1].ActionTier != types.ActionTierOptionalImprovement {
+		t.Fatalf("expected optional improvement ranked second, got %+v", ranked[1])
+	}
+	if ranked[2].ID != "spec-idea-1" || ranked[2].ActionTier != types.ActionTierSpeculativeIdea {
+		t.Fatalf("expected speculative idea ranked third, got %+v", ranked[2])
+	}
+
+	// 4. Low-value noise pruning drops low-confidence filler and excess speculative items while NEVER pruning mandatory corrections.
+	lowNoiseOpt := makeValidTestOpportunity("pkg/leaf/leaf.go")
+	lowNoiseOpt.ID = "noise-opt"
+	lowNoiseOpt.Title = "Low value noise"
+	lowNoiseOpt.Classification = types.DiscoveryInferredOpportunity
+	lowNoiseOpt.EpistemicTier = types.EpistemicInferred
+	lowNoiseOpt.UserValue, lowNoiseOpt.EngineeringImpact, lowNoiseOpt.ImplementationCost, lowNoiseOpt.TechnicalRisk, lowNoiseOpt.Confidence = 1, 1, 5, 5, 0.30
+	lowNoiseOptVal, err := ValidateOpportunity(sb, g, lowNoiseOpt)
+	if err != nil {
+		t.Fatalf("ValidateOpportunity(noise): %v", err)
+	}
+	pool := []types.DiscoveryOpportunity{ranked[0], ranked[1], lowNoiseOptVal}
+	for i := 0; i < 6; i++ {
+		sp := speculative
+		sp.ID = fmt.Sprintf("spec-filler-%d", i)
+		sp.Title = fmt.Sprintf("Speculative filler #%d", i)
+		spVal, serr := ValidateOpportunity(sb, g, sp)
+		if serr != nil {
+			t.Fatalf("ValidateOpportunity(spec %d): %v", i, serr)
+		}
+		pool = append(pool, spVal)
+	}
+	kept, pruned := PruneLowValueOpportunities(pool, 8)
+	if pruned < 5 {
+		t.Fatalf("expected >=5 pruned items (1 low-value noise + 4 excess speculative), got pruned=%d kept=%d", pruned, len(kept))
+	}
+	summary := BuildDiscoveryRankingSummary(kept, nil, pruned)
+	if summary.MandatoryCorrections != 1 || summary.OptionalImprovements != 1 || summary.SpeculativeIdeas != 2 || summary.PrunedLowValueCount != pruned {
+		t.Fatalf("unexpected ranking summary: %+v", summary)
 	}
 }

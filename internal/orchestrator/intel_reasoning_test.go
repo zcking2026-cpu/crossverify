@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -997,5 +998,172 @@ func TestIntelModelReasoningFailClosedCrossFamilyAutoSelection(t *testing.T) {
 	}
 	if got := httpCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 HTTP call for explicit pin, got %d", got)
+	}
+}
+
+func TestAdaptiveTaskComplexityReasoningAcrossAllProfiles(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/adapt\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "service.go"), []byte("package pkg\n\nfunc Serve(id string) error { return nil }\n"), 0o600); err != nil {
+		t.Fatalf("write service.go: %v", err)
+	}
+
+	var mu sync.Mutex
+	var capturedPrompts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		rawBody := string(body)
+		mu.Lock()
+		capturedPrompts = append(capturedPrompts, rawBody)
+		mu.Unlock()
+		var content string
+		if strings.Contains(rawBody, "Bounded Evidence Rebuttal") {
+			content = `{"rebuttals":[]}`
+		} else {
+			tag := "std"
+			if strings.Contains(rawBody, "gpt-b") {
+				tag = "alt"
+			}
+			content = fmt.Sprintf(`{"opportunities":[{"id":"mod-%s-1","title":"Adaptive finding %s","perspective":"reliability","epistemic_tier":"INFERRED","what_is_missing":"Missing validation","why_it_matters":"Prevents bad input","affected_workflow":"Serve","evidence_refs":["pkg/service.go:3"],"consequence_if_unresolved":"Silent failure","recommended_solution":"Validate id","estimated_cost":"Low","expected_benefit":"Safe input handling","user_value":4,"engineering_impact":4,"implementation_cost":1,"technical_risk":1,"confidence":0.8}],"evolution_risks":[]}`, tag, tag)
+		}
+		resp := map[string]any{
+			"id":      "chatcmpl-adapt",
+			"object":  "chat.completion",
+			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 120, "completion_tokens": 60, "total_tokens": 180},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mockprov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 5,
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:     "gpt-a",
+			Family:    "openai",
+			Engine:    "multi-provider",
+			Provider:  "mockprov",
+			Model:     "gpt-a",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+		{
+			Alias:     "gemini-b",
+			Family:    "google",
+			Engine:    "multi-provider",
+			Provider:  "mockprov",
+			Model:     "gpt-b",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+	}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// 1. BUG_FIX -> fast depth, single model (never multi-model!), focused perspectives, max 5 items.
+	bugResp, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskBugFix,
+		Objective:     "Fix empty id bug in Serve",
+		CallerFamily:  "anthropic",
+		UseModel:      true,
+		CostBudgetUSD: 5.0,
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("BUG_FIX discover: %v", err)
+	}
+	if bugResp.WorkflowPlan == nil || bugResp.WorkflowPlan.TaskType != types.TaskBugFix || bugResp.WorkflowPlan.DiscoveryMaxItems != 5 {
+		t.Fatalf("unexpected BUG_FIX workflow plan: %+v", bugResp.WorkflowPlan)
+	}
+	if bugResp.ModelReasoning == nil || bugResp.ModelReasoning.ReasoningDepth != "fast" || bugResp.ModelReasoning.Mode != "single_model" || bugResp.ModelReasoning.TaskType != types.TaskBugFix {
+		t.Fatalf("expected fast single_model reasoning for BUG_FIX, got %+v", bugResp.ModelReasoning)
+	}
+	if bugResp.DiscoverySummary == nil {
+		t.Fatalf("expected non-nil DiscoverySummary on discover response")
+	}
+
+	// 2. FEATURE_IMPLEMENTATION -> standard depth, single model.
+	featResp, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskFeatureImplementation,
+		Objective:     "Implement batch export endpoint",
+		CallerFamily:  "anthropic",
+		UseModel:      true,
+		CostBudgetUSD: 5.0,
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("FEATURE_IMPLEMENTATION discover: %v", err)
+	}
+	if featResp.ModelReasoning == nil || featResp.ModelReasoning.ReasoningDepth != "standard" || featResp.ModelReasoning.Mode != "single_model" {
+		t.Fatalf("expected standard single_model reasoning for FEATURE_IMPLEMENTATION, got %+v", featResp.ModelReasoning)
+	}
+
+	// 3. ARCHITECTURE_REVIEW -> deep depth, independent_multi_model across both cross-family models!
+	archResp, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskArchitectureReview,
+		Objective:     "Evaluate module boundaries and scalability",
+		CallerFamily:  "anthropic",
+		UseModel:      true,
+		CostBudgetUSD: 5.0,
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("ARCHITECTURE_REVIEW discover: %v", err)
+	}
+	if archResp.ModelReasoning == nil || archResp.ModelReasoning.ReasoningDepth != "deep" || archResp.ModelReasoning.Mode != "independent_multi_model" {
+		t.Fatalf("expected deep independent_multi_model reasoning for ARCHITECTURE_REVIEW, got %+v", archResp.ModelReasoning)
+	}
+	if len(archResp.ModelReasoning.IndependentAnalyses) != 2 {
+		t.Fatalf("expected 2 independent analyses for deep ARCHITECTURE_REVIEW, got %d", len(archResp.ModelReasoning.IndependentAnalyses))
+	}
+
+	// 4. Static BUG_FIX impact automatically adapts max_depth=2 without requiring model calls ($0).
+	impResp, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionImpact,
+		WorkspacePath: ws,
+		TargetPaths:   []string{"pkg/service.go"},
+		TaskType:      types.TaskBugFix,
+		UseModel:      false,
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("BUG_FIX static impact: %v", err)
+	}
+	if impResp.WorkflowPlan == nil || impResp.WorkflowPlan.ImpactMaxDepth != 2 {
+		t.Fatalf("expected BUG_FIX WorkflowPlan.ImpactMaxDepth=2, got %+v", impResp.WorkflowPlan)
+	}
+
+	// Verify task-tailored prompt instructions actually reached the model.
+	mu.Lock()
+	joined := strings.Join(capturedPrompts, "\n")
+	mu.Unlock()
+	for _, want := range []string{"TASK FOCUS (BUG_FIX", "TASK FOCUS (FEATURE_IMPLEMENTATION", "TASK FOCUS (ARCHITECTURE_REVIEW"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected captured model prompts to contain %q", want)
+		}
 	}
 }

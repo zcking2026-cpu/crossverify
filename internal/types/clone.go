@@ -478,6 +478,15 @@ func CloneDiscoveryOpportunity(src DiscoveryOpportunity) DiscoveryOpportunity {
 	return dst
 }
 
+// CloneDiscoveryRankingSummary returns a deep copy of src.
+func CloneDiscoveryRankingSummary(src *DiscoveryRankingSummary) *DiscoveryRankingSummary {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
 // CloneModelReasoningSummary returns a deep copy of src.
 func CloneModelReasoningSummary(src *ModelReasoningSummary) *ModelReasoningSummary {
 	if src == nil {

@@ -1661,6 +1661,13 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 		}
 
 		// Re-verify under audit -> collab write locks to eliminate TOCTOU races with active writers.
+		prevCS := liveCollabs[auditID]
+		prevDecCount := 0
+		var prevCollabUpdatedAt time.Time
+		if prevCS != nil {
+			prevDecCount = len(prevCS.Decisions)
+			prevCollabUpdatedAt = prevCS.UpdatedAt
+		}
 		reverifyUnderLock := func(sessRaw, collabRaw []byte, hasCollab bool) error {
 			freshSess, _, serr := MigrateSessionRaw(sessRaw)
 			if serr != nil {
@@ -1690,6 +1697,15 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 					return cerr
 				}
 				if freshCS.ActiveAttempt != nil {
+					return errSessionBecamePinned
+				}
+				// Guard against concurrent verify_decide / collab writes arriving between Step 3 scan
+				// and Step 4 write-lock acquisition so newly recorded decisions or active collab updates
+				// are never archived out from under live writers.
+				if len(freshCS.Decisions) > prevDecCount {
+					return errSessionBecamePinned
+				}
+				if !freshCS.UpdatedAt.IsZero() && !freshCS.UpdatedAt.Equal(prevCollabUpdatedAt) && now.Sub(freshCS.UpdatedAt) < opts.MaxAge {
 					return errSessionBecamePinned
 				}
 				for _, task := range freshCS.Tasks {

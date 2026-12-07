@@ -162,7 +162,7 @@ func TestPlanWorkflowAll12MatrixDefaults(t *testing.T) {
 		debateRounds    int
 	}{
 		{
-			types.TaskBugFix, "focused", true, DiscoveryModeFocused, false, false, false,
+			types.TaskBugFix, "focused", true, DiscoveryModeFocused, true, false, false,
 			[]string{string(roles.RoleCorrectness), string(roles.RoleTesting)}, 2,
 		},
 		{
@@ -405,5 +405,51 @@ func TestLegacyDefaultWorkflowPlan(t *testing.T) {
 	pBad := LegacyDefaultWorkflowPlan(types.AuditGeneralArtifact, "invalid-mode")
 	if pBad.EffectiveAutonomyMode != AutonomyModeAdvisory {
 		t.Fatalf("expected fail-closed advisory mode on invalid operator mode, got %q", pBad.EffectiveAutonomyMode)
+	}
+}
+
+func TestAdaptiveProjectReasoningDepthAndTaskGuidance(t *testing.T) {
+	cases := []struct {
+		taskType           types.TaskType
+		wantDepth          types.WorkflowDepth
+		wantImpact         bool
+		wantImpactMaxDepth int
+		wantMultiDiscuss   bool
+		wantGuidanceSubstr string
+	}{
+		{types.TaskBugFix, types.WorkflowDepthFast, true, 2, false, "root-cause"},
+		{types.TaskFeatureImplementation, types.WorkflowDepthStandard, true, 3, false, "functional workflows"},
+		{types.TaskFeatureExtension, types.WorkflowDepthStandard, true, 3, false, "backward compatibility"},
+		{types.TaskArchitectureReview, types.WorkflowDepthDeep, true, 5, true, "system-level invariants"},
+		{types.TaskProductImprovement, types.WorkflowDepthDeep, true, 4, true, "alternative solutions"},
+		{types.TaskDocumentation, types.WorkflowDepthFast, false, 1, false, "tightly scoped"},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.taskType), func(t *testing.T) {
+			plan, err := PlanWorkflow(WorkflowPlanInput{
+				AuditType: types.AuditCodeDelivery,
+				TaskType:  tc.taskType,
+			})
+			if err != nil {
+				t.Fatalf("PlanWorkflow(%s): %v", tc.taskType, err)
+			}
+			gotDepth := AdaptiveProjectReasoningDepth(plan, "")
+			if gotDepth != tc.wantDepth {
+				t.Fatalf("AdaptiveProjectReasoningDepth(%s) = %q, want %q", tc.taskType, gotDepth, tc.wantDepth)
+			}
+			if plan.EnableImpactAnalysis != tc.wantImpact || plan.ImpactMaxDepth != tc.wantImpactMaxDepth {
+				t.Fatalf("impact=(%t,%d), want (%t,%d)", plan.EnableImpactAnalysis, plan.ImpactMaxDepth, tc.wantImpact, tc.wantImpactMaxDepth)
+			}
+			if plan.RecommendMultiModelDiscussion != tc.wantMultiDiscuss {
+				t.Fatalf("RecommendMultiModelDiscussion=%t, want %t", plan.RecommendMultiModelDiscussion, tc.wantMultiDiscuss)
+			}
+			if override := AdaptiveProjectReasoningDepth(plan, types.WorkflowDepthFast); override != types.WorkflowDepthFast {
+				t.Fatalf("explicit depth override not honored: got %q", override)
+			}
+			guidance := TaskReasoningFocusGuidance(tc.taskType, gotDepth)
+			if !strings.Contains(strings.ToLower(guidance), strings.ToLower(tc.wantGuidanceSubstr)) {
+				t.Fatalf("guidance %q missing %q", guidance, tc.wantGuidanceSubstr)
+			}
+		})
 	}
 }
