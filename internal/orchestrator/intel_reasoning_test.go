@@ -18,6 +18,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/intel"
 	"crossverify/internal/prompts"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
@@ -1165,5 +1166,447 @@ func TestAdaptiveTaskComplexityReasoningAcrossAllProfiles(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected captured model prompts to contain %q", want)
 		}
+	}
+}
+
+func TestIntelModelReasoningPreservesPrunedLowValueCountF005(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "pkg", "app"), 0o755); err != nil {
+		t.Fatalf("mkdir pkg/app: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f005pruned\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app", "app.go"), []byte("package app\n\nfunc Run() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	gptModelJSON := `{
+  "opportunities": [],
+  "evolution_risks": [
+    {
+      "id": "risk:low-filler-gpt",
+      "title": "Low-value speculative filler risk from GPT",
+      "perspective": "architecture",
+      "evolution_category": "scalability",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Minor speculative scalability note.",
+      "why_it_matters": "Low likelihood future edge case.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Negligible impact.",
+      "recommended_solution": "Defer until needed.",
+      "estimated_cost": "High (5 days).",
+      "expected_benefit": "Minimal gain.",
+      "assumptions": ["Unlikely future traffic spike"],
+      "user_value": 1,
+      "engineering_impact": 1,
+      "implementation_cost": 5,
+      "technical_risk": 5,
+      "confidence": 0.1
+    },
+    {
+      "id": "risk:substantive-gpt",
+      "title": "Substantive concurrency evolution risk from GPT",
+      "perspective": "architecture",
+      "evolution_category": "concurrency",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Shared state synchronization plan.",
+      "why_it_matters": "Future parallel callers could race.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Data races under concurrency.",
+      "recommended_solution": "Isolate mutable state behind mutex or worker.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Prevents future race bugs.",
+      "assumptions": ["Concurrent callers will be introduced"],
+      "user_value": 4,
+      "engineering_impact": 5,
+      "implementation_cost": 2,
+      "technical_risk": 2,
+      "confidence": 0.8
+    }
+  ]
+}`
+
+	geminiModelJSON := `{
+  "opportunities": [],
+  "evolution_risks": [
+    {
+      "id": "risk:low-filler-gemini",
+      "title": "Low-value speculative filler risk from Gemini",
+      "perspective": "architecture",
+      "evolution_category": "maintainability",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Minor cosmetic layering note.",
+      "why_it_matters": "Low likelihood future refactor concern.",
+      "affected_workflow": "App maintenance.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Negligible friction.",
+      "recommended_solution": "Defer until package grows.",
+      "estimated_cost": "High (4 days).",
+      "expected_benefit": "Minimal clarity gain.",
+      "assumptions": ["Package expands dramatically"],
+      "user_value": 1,
+      "engineering_impact": 1,
+      "implementation_cost": 5,
+      "technical_risk": 5,
+      "confidence": 0.1
+    },
+    {
+      "id": "risk:substantive-gemini",
+      "title": "Substantive failure recovery evolution risk from Gemini",
+      "perspective": "architecture",
+      "evolution_category": "failure_recovery",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Structured failure recovery hooks for Run.",
+      "why_it_matters": "Production failures will lack graceful degradation as workloads grow.",
+      "affected_workflow": "App execution recovery.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Uncaught transient failures cascade under load.",
+      "recommended_solution": "Expose context-aware retry and error recovery hooks at entry point.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Resilient recovery from transient errors.",
+      "assumptions": ["Service grows to handle external production traffic"],
+      "user_value": 4,
+      "engineering_impact": 4,
+      "implementation_cost": 2,
+      "technical_risk": 2,
+      "confidence": 0.75
+    }
+  ]
+}`
+
+	var totalHTTPCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHTTPCalls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var wire struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &wire)
+
+		isRebuttal := false
+		for _, m := range wire.Messages {
+			if strings.Contains(m.Content, "# Bounded Evidence Rebuttal") {
+				isRebuttal = true
+				break
+			}
+		}
+
+		content := gptModelJSON
+		switch {
+		case isRebuttal:
+			content = `{"rebuttals":[]}`
+		case wire.Model == "gemini-rev":
+			content = geminiModelJSON
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": content},
+			}},
+			"usage": map[string]any{"prompt_tokens": 120, "completion_tokens": 60, "total_tokens": 180},
+		})
+	}))
+	defer srv.Close()
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mockprov": {
+			Type:                  config.ProviderTypeOpenAICompat,
+			BaseURL:               srv.URL,
+			APIKey:                "test-key",
+			APIFormat:             config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds: 5,
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:     "openai-rev",
+			Family:    "openai",
+			Engine:    "multi-provider",
+			Provider:  "mockprov",
+			Model:     "gpt-rev",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+		{
+			Alias:     "gemini-rev",
+			Family:    "google",
+			Engine:    "multi-provider",
+			Provider:  "mockprov",
+			Model:     "gemini-rev",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+	}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	includeEvo := true
+	baseReq := transport.ProjectRequest{
+		Action:                transport.ProjectActionDiscover,
+		WorkspacePath:         ws,
+		Perspectives:          []string{string(types.PerspectiveArchitecture)},
+		IncludeEvolutionRisks: &includeEvo,
+		MaxOpportunities:      10,
+		CallerFamily:          "anthropic",
+		CostBudgetUSD:         5.0,
+		Detail:                "full",
+	}
+
+	// 1. Baseline static-only discovery count.
+	staticReq := baseReq
+	staticReq.UseModel = false
+	staticResp, err := svc.ProjectWithHost(context.Background(), staticReq, "", nil)
+	if err != nil {
+		t.Fatalf("static discover: %v", err)
+	}
+	staticPruned := 0
+	if staticResp.DiscoverySummary != nil {
+		staticPruned = staticResp.DiscoverySummary.PrunedLowValueCount
+	}
+
+	assertRiskPresence := func(t *testing.T, label string, risks []types.DiscoveryOpportunity, wantPresent, wantAbsent []string) {
+		t.Helper()
+		seen := make(map[string]bool, len(risks))
+		for _, r := range risks {
+			seen[r.ID] = true
+		}
+		for _, id := range wantPresent {
+			if !seen[id] {
+				t.Fatalf("%s: expected substantive risk %q to be present, got risks=%+v", label, id, risks)
+			}
+		}
+		for _, id := range wantAbsent {
+			if seen[id] {
+				t.Fatalf("%s: expected low-value risk %q to be pruned, got risks=%+v", label, id, risks)
+			}
+		}
+	}
+
+	// 2. Single-model use_model=true discovery MUST preserve the low-value model risk pruned in pass 1.
+	singleReq := baseReq
+	singleReq.UseModel = true
+	singleReq.ReasoningDepth = types.WorkflowDepthStandard
+	resp1, err := svc.ProjectWithHost(context.Background(), singleReq, "", nil)
+	if err != nil {
+		t.Fatalf("single-model discover: %v", err)
+	}
+	if resp1.DiscoverySummary == nil {
+		t.Fatalf("expected non-nil DiscoverySummary")
+	}
+	if want := staticPruned + 1; resp1.DiscoverySummary.PrunedLowValueCount != want {
+		t.Fatalf("single-model DiscoverySummary.PrunedLowValueCount = %d, want %d (staticPruned=%d + 1)",
+			resp1.DiscoverySummary.PrunedLowValueCount, want, staticPruned)
+	}
+	assertRiskPresence(t, "single-model", resp1.EvolutionRisks, []string{"risk:substantive-gpt"}, []string{"risk:low-filler-gpt"})
+
+	// 3. Cached replay MUST preserve the exact same PrunedLowValueCount with 0 extra HTTP calls.
+	callsAfterFirst := totalHTTPCalls.Load()
+	resp2, err := svc.ProjectWithHost(context.Background(), singleReq, "", nil)
+	if err != nil {
+		t.Fatalf("cached single-model discover: %v", err)
+	}
+	if totalHTTPCalls.Load() != callsAfterFirst {
+		t.Fatalf("expected 0 extra HTTP calls on cached replay, before=%d after=%d", callsAfterFirst, totalHTTPCalls.Load())
+	}
+	if resp2.ModelReasoning == nil || !resp2.ModelReasoning.ReusedCachedSynthesis {
+		t.Fatalf("expected ReusedCachedSynthesis=true on cached replay, got %+v", resp2.ModelReasoning)
+	}
+	if resp2.DiscoverySummary == nil || resp2.DiscoverySummary.PrunedLowValueCount != staticPruned+1 {
+		t.Fatalf("cached replay DiscoverySummary.PrunedLowValueCount = %+v, want %d", resp2.DiscoverySummary, staticPruned+1)
+	}
+	assertRiskPresence(t, "cached-replay", resp2.EvolutionRisks, []string{"risk:substantive-gpt"}, []string{"risk:low-filler-gpt"})
+
+	// 4. Multi-model deep discovery counts each model's pruned item while counting shared static input once.
+	deepReq := baseReq
+	deepReq.UseModel = true
+	deepReq.ReasoningDepth = types.WorkflowDepthDeep
+	respDeep, err := svc.ProjectWithHost(context.Background(), deepReq, "", nil)
+	if err != nil {
+		t.Fatalf("multi-model deep discover: %v", err)
+	}
+	if respDeep.ModelReasoning == nil || len(respDeep.ModelReasoning.IndependentAnalyses) != 2 {
+		t.Fatalf("expected 2 independent analyses for deep discover, got %+v", respDeep.ModelReasoning)
+	}
+	if respDeep.DiscoverySummary == nil {
+		t.Fatalf("expected non-nil DiscoverySummary on deep discover")
+	}
+	if want := staticPruned + 2; respDeep.DiscoverySummary.PrunedLowValueCount != want {
+		t.Fatalf("deep DiscoverySummary.PrunedLowValueCount = %d, want %d (staticPruned=%d + 2)",
+			respDeep.DiscoverySummary.PrunedLowValueCount, want, staticPruned)
+	}
+	assertRiskPresence(
+		t,
+		"multi-model-deep",
+		respDeep.EvolutionRisks,
+		[]string{"risk:substantive-gpt", "risk:substantive-gemini"},
+		[]string{"risk:low-filler-gpt", "risk:low-filler-gemini"},
+	)
+
+	// 5. Direct multi-model merge check with non-zero static PrunedLowValueCount + static speculative items
+	// pushed past specCap proves shared static pruning is counted ONCE (never multiplied per model).
+	pol, err := config.ResolveWorkspacePolicyStrict(cfg, ws)
+	if err != nil {
+		t.Fatalf("ResolveWorkspacePolicyStrict: %v", err)
+	}
+	liveSB, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	rec, err := svc.KnowledgeStore().Load(pol.WorkspaceHash)
+	if err != nil || rec == nil || rec.Graph == nil {
+		t.Fatalf("KnowledgeStore.Load: rec=%v err=%v", rec, err)
+	}
+
+	makeStaticSpecOpp := func(id, title string) types.DiscoveryOpportunity {
+		return types.DiscoveryOpportunity{
+			ID:                      id,
+			Title:                   title,
+			Perspective:             types.PerspectiveArchitecture,
+			EpistemicTier:           types.EpistemicSpeculative,
+			Classification:          types.DiscoverySpeculativeFutureIdea,
+			ActionTier:              types.ActionTierSpeculativeIdea,
+			SourceKind:              "static_analysis",
+			WhatIsMissing:           "Speculative static modularity enhancement.",
+			WhyItMatters:            "Could simplify future extension.",
+			AffectedWorkflow:        "App architecture.",
+			EvidenceRefs:            []string{"pkg/app/app.go:3"},
+			ConsequenceIfUnresolved: "Moderate coupling over time.",
+			RecommendedSolution:     "Introduce package boundary when needed.",
+			EstimatedCost:           "Medium (1 day).",
+			ExpectedBenefit:         "Cleaner module separation.",
+			UserValue:               4,
+			EngineeringImpact:       4,
+			ImplementationCost:      2,
+			TechnicalRisk:           2,
+			Confidence:              0.7,
+		}
+	}
+
+	// 3 static speculative opps (specCap=2 for MaxOpportunities=10) + 3 prior static pruned items.
+	// Adding a model optional opp triggers pruning 1 static speculative opp in each MergeModelDiscovery AND once in final synthesis.
+	synthBase := intel.DiscoverResult{
+		Opportunities: []types.DiscoveryOpportunity{
+			makeStaticSpecOpp("static:spec:1", "Static speculative idea one"),
+			makeStaticSpecOpp("static:spec:2", "Static speculative idea two"),
+			makeStaticSpecOpp("static:spec:3", "Static speculative idea three"),
+		},
+		Summary: &types.DiscoveryRankingSummary{
+			SpeculativeIdeas:    3,
+			PrunedLowValueCount: 3,
+		},
+		ClosureVerified: true,
+	}
+	dOpts := intel.DiscoverOptions{
+		Perspectives:          []types.DiscoveryPerspective{types.PerspectiveArchitecture},
+		IncludeEvolutionRisks: true,
+		MaxOpportunities:      10,
+	}
+	modelWithOptAndLowRisk := func(tag string) string {
+		return fmt.Sprintf(`{
+  "opportunities": [
+    {
+      "id": "model:opt:%s",
+      "title": "Add boundary interface %s",
+      "perspective": "architecture",
+      "epistemic_tier": "INFERRED",
+      "what_is_missing": "Explicit interface boundary for Run.",
+      "why_it_matters": "Decouples callers from implementation details.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Tight caller coupling.",
+      "recommended_solution": "Extract narrow Runner interface.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Easier testing and swapping.",
+      "user_value": 4,
+      "engineering_impact": 4,
+      "implementation_cost": 1,
+      "technical_risk": 1,
+      "confidence": 0.8
+    }
+  ],
+  "evolution_risks": [
+    {
+      "id": "risk:low:%s",
+      "title": "Low-value risk %s",
+      "perspective": "architecture",
+      "evolution_category": "scalability",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Minor speculative note.",
+      "why_it_matters": "Low likelihood edge case.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Negligible impact.",
+      "recommended_solution": "Defer.",
+      "estimated_cost": "High (5 days).",
+      "expected_benefit": "Minimal gain.",
+      "assumptions": ["Unlikely spike"],
+      "user_value": 1,
+      "engineering_impact": 1,
+      "implementation_cost": 5,
+      "technical_risk": 5,
+      "confidence": 0.1
+    }
+  ]
+}`, tag, tag, tag, tag)
+	}
+
+	m1, err := intel.MergeModelDiscovery(synthBase, modelWithOptAndLowRisk("m1"), liveSB, rec.Graph, dOpts)
+	if err != nil {
+		t.Fatalf("MergeModelDiscovery m1: %v", err)
+	}
+	if m1.ModelPrunedCount != 1 {
+		t.Fatalf("m1.ModelPrunedCount = %d, want 1 (only model-originated low-value risk, not static specCap item)", m1.ModelPrunedCount)
+	}
+	if m1.Summary == nil || m1.Summary.PrunedLowValueCount != 5 {
+		t.Fatalf("m1.Summary.PrunedLowValueCount = %+v, want 5 (3 base + 1 static specCap + 1 model low-value risk)", m1.Summary)
+	}
+
+	m2, err := intel.MergeModelDiscovery(synthBase, modelWithOptAndLowRisk("m2"), liveSB, rec.Graph, dOpts)
+	if err != nil {
+		t.Fatalf("MergeModelDiscovery m2: %v", err)
+	}
+	if m2.ModelPrunedCount != 1 {
+		t.Fatalf("m2.ModelPrunedCount = %d, want 1", m2.ModelPrunedCount)
+	}
+
+	staticIDs := map[string]bool{"static:spec:1": true, "static:spec:2": true, "static:spec:3": true}
+	finalMerged, _, _, _ := buildDiscoveryReasoningMerge(
+		liveSB,
+		rec.Graph,
+		deepReq,
+		"anthropic",
+		"f005-test-key",
+		synthBase,
+		dOpts,
+		staticIDs,
+		[]modelDiscOutcome{
+			{target: cfg.Models[0], merged: m1},
+			{target: cfg.Models[1], merged: m2},
+		},
+	)
+	// Expected total pruned = 3 (shared static base, counted ONCE)
+	//   + 1 (m1 low-value model risk)
+	//   + 1 (m2 low-value model risk)
+	//   + 1 (static speculative opp exceeding specCap=2 in final synthesis, counted ONCE)
+	//   = 6.
+	if finalMerged.Summary == nil || finalMerged.Summary.PrunedLowValueCount != 6 {
+		t.Fatalf("buildDiscoveryReasoningMerge Summary.PrunedLowValueCount = %+v, want 6", finalMerged.Summary)
 	}
 }

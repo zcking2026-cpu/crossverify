@@ -21,6 +21,7 @@ import (
 	"crossverify/internal/engine"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
@@ -1183,5 +1184,213 @@ func TestWriteFixture(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestPhase6Audit2F006MixedInlineAndFileBackedDecisionRejectedFailClosed verifies that a
+// digest-valid DecisionRecord citing BOTH an inline finding ("inline:plan") and a file-backed
+// finding ("pkg/app.go:1") preserves "inline:plan" in collectDecisionCandidatePathsWithSandbox
+// so strict path resolution fails closed in artifact-free decisions_for_scope queries and KG
+// backfill, while a sibling decision citing only "pkg/app.go:1" (even with an optional
+// nonexistent task AffectedFiles entry) still appears in decisions_for_scope and KG.
+func TestPhase6Audit2F006MixedInlineAndFileBackedDecisionRejectedFailClosed(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{
+		"go.mod":     "module example.com/f006_inline_mix\n\ngo 1.24\n",
+		"pkg/app.go": "package pkg\nfunc Run() int { return 1 }\n",
+	})
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "pkg/app.go", 1, 2)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "mixed inline and file-backed findings",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "run", Status: "PARTIAL", Evidence: "pkg/app.go:1"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{
+					{
+						ID:       "F-1",
+						Stage:    1,
+						Severity: types.SeverityMedium,
+						Status:   types.StatusOpen,
+						Location: "inline:plan",
+						Summary:  "Inline plan ambiguity",
+					},
+					{
+						ID:       "F-2",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Status:   types.StatusOpen,
+						Location: "pkg/app.go:1",
+						Summary:  "Check Run implementation",
+					},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
+	})
+
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	stResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Audit mixed inline and file-backed findings",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		PlanText:      "Ensure pkg/app.go Run returns 1.",
+		Models:        []string{"claude-opus"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+
+	mixedResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    stResp.AuditID,
+		FindingIDs: []string{"F-1", "F-2"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Accept both inline:plan and pkg/app.go findings",
+	})
+	if err != nil || mixedResp.Decision == nil {
+		t.Fatalf("Decide(mixed): resp=%+v err=%v", mixedResp, err)
+	}
+	mixedDec := *mixedResp.Decision
+	if err := collab.VerifyDecisionDigest(mixedDec); err != nil {
+		t.Fatalf("VerifyDecisionDigest(mixed): %v", err)
+	}
+
+	fileOnlyResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    stResp.AuditID,
+		FindingIDs: []string{"F-2"},
+		Outcome:    types.DecisionPartialAccept,
+		Rationale:  "Accept file-backed pkg/app.go finding only",
+	})
+	if err != nil || fileOnlyResp.Decision == nil {
+		t.Fatalf("Decide(file-only): resp=%+v err=%v", fileOnlyResp, err)
+	}
+	fileOnlyDec := *fileOnlyResp.Decision
+	if err := collab.VerifyDecisionDigest(fileOnlyDec); err != nil {
+		t.Fatalf("VerifyDecisionDigest(file-only): %v", err)
+	}
+
+	// Bind a task with an optional planned nonexistent file to fileOnlyDec to confirm the
+	// optional missing-file skip remains confined to collectDecisionTaskAffectedPaths.
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "create",
+		AuditID:          stResp.AuditID,
+		Title:            "Follow up on pkg/app.go with planned test file",
+		DecisionID:       fileOnlyDec.ID,
+		AffectedFiles:    []string{"pkg/app.go", "pkg/app_planned_test.go"},
+		VerificationMode: types.TaskVerifyIndependentReviewOnly,
+	}); err != nil {
+		t.Fatalf("Tasks(create): %v", err)
+	}
+
+	cs, err := svc.collabStore.LoadArtifactFree(stResp.AuditID)
+	if err != nil || cs == nil {
+		t.Fatalf("LoadArtifactFree collab: cs=%+v err=%v", cs, err)
+	}
+	sb, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	// 1. collectDecisionCandidatePathsWithSandbox preserves "inline:plan" alongside "pkg/app.go"
+	//    both without a custom resolver and with a finding/evidence resolver.
+	gotNoResolver := collectDecisionCandidatePathsWithSandbox(sb, cs, mixedDec, nil)
+	if !slices.Contains(gotNoResolver, "inline:plan") || !slices.Contains(gotNoResolver, "pkg/app.go") {
+		t.Fatalf("collectDecisionCandidatePathsWithSandbox(nil resolver) = %v, want both inline:plan and pkg/app.go", gotNoResolver)
+	}
+	gotWithResolver := collectDecisionCandidatePathsWithSandbox(sb, cs, mixedDec, &decisionCandidatePathResolver{
+		resolveFindingIDs: func(ids []string) []string {
+			return []string{"inline:plan", "pkg/app.go:1"}
+		},
+		markMissingProposalUnresolved: true,
+	})
+	if !slices.Contains(gotWithResolver, "inline:plan") || !slices.Contains(gotWithResolver, "pkg/app.go") {
+		t.Fatalf("collectDecisionCandidatePathsWithSandbox(with resolver) = %v, want both inline:plan and pkg/app.go", gotWithResolver)
+	}
+	gotFileOnly := collectDecisionCandidatePathsWithSandbox(sb, cs, fileOnlyDec, nil)
+	if !slices.Equal(gotFileOnly, []string{"pkg/app.go"}) {
+		t.Fatalf("collectDecisionCandidatePathsWithSandbox(fileOnlyDec) = %v, want [pkg/app.go]", gotFileOnly)
+	}
+
+	// 2. Artifact-free Project(query: decisions_for_scope) BEFORE sync strictly omits mixedDec
+	//    while still returning fileOnlyDec.
+	qBefore, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionQuery,
+		WorkspacePath: ws,
+		QueryKind:     types.QueryDecisionsForScope,
+		TargetPaths:   []string{"pkg/app.go"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(query decisions_for_scope before sync): %v", err)
+	}
+	if qBefore.QueryResult == nil {
+		t.Fatalf("expected non-nil QueryResult before sync")
+	}
+	var gotBeforeIDs []string
+	for _, ref := range qBefore.QueryResult.CrossSessionRefs {
+		gotBeforeIDs = append(gotBeforeIDs, ref.CanonicalID)
+	}
+	if slices.Contains(gotBeforeIDs, mixedDec.ID) {
+		t.Fatalf("mixed inline:plan + pkg/app.go decision %q leaked into decisions_for_scope: %v", mixedDec.ID, gotBeforeIDs)
+	}
+	if !slices.Contains(gotBeforeIDs, fileOnlyDec.ID) {
+		t.Fatalf("sibling file-backed decision %q missing from decisions_for_scope: %v", fileOnlyDec.ID, gotBeforeIDs)
+	}
+
+	// 3. Project(sync) backfill and post-sync query likewise fail closed on mixedDec and index fileOnlyDec.
+	syncResp, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(sync): %v", err)
+	}
+	kgRec, err := svc.KnowledgeStore().Load(syncResp.WorkspaceHash)
+	if err != nil || kgRec == nil || kgRec.Graph == nil {
+		t.Fatalf("KnowledgeStore.Load: rec=%+v err=%v", kgRec, err)
+	}
+	mixedNodeID := "decision:" + stResp.AuditID + ":" + mixedDec.ID
+	if _, leaked := kgRec.Graph.Nodes[mixedNodeID]; leaked {
+		t.Fatalf("mixed inline:plan + pkg/app.go decision %q leaked into KG nodes", mixedNodeID)
+	}
+	fileOnlyNodeID := "decision:" + stResp.AuditID + ":" + fileOnlyDec.ID
+	fileOnlyNode, ok := kgRec.Graph.Nodes[fileOnlyNodeID]
+	if !ok || !slices.Equal(fileOnlyNode.SourcePaths, []string{"pkg/app.go"}) {
+		t.Fatalf("expected file-only decision node %q with SourcePaths=[pkg/app.go], got ok=%v node=%+v", fileOnlyNodeID, ok, fileOnlyNode)
+	}
+	qAfter, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionQuery,
+		WorkspacePath: ws,
+		QueryKind:     types.QueryDecisionsForScope,
+		TargetPaths:   []string{"pkg/app.go"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(query decisions_for_scope after sync): %v", err)
+	}
+	var gotAfterIDs []string
+	for _, ref := range qAfter.QueryResult.CrossSessionRefs {
+		gotAfterIDs = append(gotAfterIDs, ref.CanonicalID)
+	}
+	if slices.Contains(gotAfterIDs, mixedDec.ID) {
+		t.Fatalf("mixed inline:plan + pkg/app.go decision %q leaked into post-sync decisions_for_scope: %v", mixedDec.ID, gotAfterIDs)
+	}
+	if !slices.Contains(gotAfterIDs, fileOnlyDec.ID) {
+		t.Fatalf("sibling file-backed decision %q missing from post-sync decisions_for_scope: %v", fileOnlyDec.ID, gotAfterIDs)
 	}
 }

@@ -898,6 +898,7 @@ func TestSessionGCArchiveFallbackIsolationAndDeleteMode(t *testing.T) {
 	delDir := t.TempDir()
 	delStore, _ := NewStore(delDir)
 	delCollab := NewCollabStore(delDir)
+	delCollab.now = func() time.Time { return old }
 	saveGCSessionFixture(t, delStore, "aud_del_1", types.JobCompleted, types.VerdictFail, old)
 	_, _ = delCollab.UpdateTx("aud_del_1", func(cs *persistence.CollabState) error {
 		cs.CollaborationState = types.CollabFailed
@@ -2792,4 +2793,326 @@ func TestSessionGCKnowledgeGraphHistoricalFindingUnpinnedAfterTaskDeferredOrVeri
 	if !store.SessionExists(auditReopen) {
 		t.Fatalf("pass 3: expected %s to remain live after task reopened under lock", auditReopen)
 	}
+}
+
+func TestSessionGCProtectsTopicOnlyDiscussionCommittedDuringScan(t *testing.T) {
+	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
+	old := now.Add(-45 * 24 * time.Hour)
+
+	const (
+		auditID  = "aud_gc_topic_discuss_race"
+		threadID = "th_topic_only_1"
+		topic    = "Concurrent topic-only discussion during GC"
+	)
+
+	commitTopicOnlyDiscussion := func(store *Store, collab *CollabStore, ts time.Time) error {
+		_, uerr := collab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+			if _, lerr := store.LoadArtifactFree(auditID); lerr != nil {
+				return lerr
+			}
+			// Topic-only verify_discuss commits a thread with no ActiveAttempt and no Decisions.
+			cs.ActiveAttempt = nil
+			cs.CollaborationState = types.CollabDiscussionPending
+			cs.Threads = append(cs.Threads, types.DiscussionThread{
+				ID:           threadID,
+				AuditID:      auditID,
+				Topic:        topic,
+				Status:       types.ThreadOpen,
+				CurrentRound: 1,
+				MaxRounds:    5,
+				Messages: []types.DiscussionMessage{{
+					ID:         "msg_topic_1",
+					ThreadID:   threadID,
+					Sequence:   1,
+					Round:      1,
+					Author:     "primary",
+					AuthorType: "primary",
+					Stance:     types.StanceClaim,
+					Content:    "Discussing tradeoff concurrently with GC scan",
+					CreatedAt:  ts,
+				}},
+				CreatedAt: ts,
+				UpdatedAt: ts,
+			})
+			return nil
+		})
+		return uerr
+	}
+
+	assertPinnedExactReason := func(t *testing.T, report *GCReport, id, wantReason string) {
+		t.Helper()
+		for _, p := range report.Pinned {
+			if p.AuditID == id {
+				if slices.Contains(p.Reasons, wantReason) {
+					return
+				}
+				t.Fatalf("audit %s pinned with reasons %v, want %q", id, p.Reasons, wantReason)
+			}
+		}
+		t.Fatalf("expected audit %s in report.Pinned with reason %q; pinned=%+v", id, wantReason, report.Pinned)
+	}
+
+	assertPreservedLiveWithDiscussion := func(t *testing.T, sessionsDir string, store *Store, collab *CollabStore, archive bool) {
+		t.Helper()
+		if _, err := store.Load(auditID); err != nil {
+			t.Fatalf("expected live session %s to remain intact on disk, got %v", auditID, err)
+		}
+		gotCS, err := collab.Load(auditID)
+		if err != nil {
+			t.Fatalf("expected live collab sidecar %s to remain intact on disk, got %v", auditID, err)
+		}
+		if gotCS.ActiveAttempt != nil {
+			t.Fatalf("expected nil ActiveAttempt for topic-only discussion, got %+v", gotCS.ActiveAttempt)
+		}
+		if len(gotCS.Decisions) != 0 {
+			t.Fatalf("expected 0 decisions for topic-only discussion, got %+v", gotCS.Decisions)
+		}
+		if len(gotCS.Threads) != 1 || gotCS.Threads[0].ID != threadID || gotCS.Threads[0].Topic != topic {
+			t.Fatalf("expected committed discussion thread %q preserved, got %+v", threadID, gotCS.Threads)
+		}
+		if _, err := LoadArchivedAuditBundle(sessionsDir, auditID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no archive bundle for %s, got err=%v", auditID, err)
+		}
+		if !archive {
+			if _, err := os.Stat(archiveDirPath(sessionsDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Archive=false must not create archive directory, stat err=%v", err)
+			}
+		}
+	}
+
+	runCommittedBeforeCollabScan := func(t *testing.T, seedExistingCollab, archive, dryRun bool, writeTS time.Time) {
+		t.Helper()
+		isolateGCOperatorConfigEnv(t)
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		seedCollab := NewCollabStore(sessionsDir)
+		seedCollab.now = func() time.Time { return old }
+
+		saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, old)
+		if seedExistingCollab {
+			if _, err := seedCollab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+				cs.CollaborationState = types.CollabFindingsAvailable
+				return nil
+			}); err != nil {
+				t.Fatalf("seed collab: %v", err)
+			}
+		}
+
+		writerCollab := NewCollabStore(sessionsDir)
+		writerCollab.now = func() time.Time { return writeTS }
+
+		gcBeforeCollabScan := make(chan struct{})
+		writerCommitted := make(chan struct{})
+		var hookOnce, releaseOnce sync.Once
+		releaseScan := func() {
+			releaseOnce.Do(func() { close(writerCommitted) })
+		}
+		defer releaseScan()
+
+		origScanHook := beforeGCCollabScanHook
+		beforeGCCollabScanHook = func() {
+			hookOnce.Do(func() {
+				close(gcBeforeCollabScan)
+				<-writerCommitted
+			})
+		}
+		t.Cleanup(func() { beforeGCCollabScanHook = origScanHook })
+
+		gcDone := make(chan *GCReport, 1)
+		gcErr := make(chan error, 1)
+		go func() {
+			rep, rerr := RunSessionGC(sessionsDir, GCOptions{
+				MaxAge:  30 * 24 * time.Hour,
+				DryRun:  dryRun,
+				Archive: archive,
+				Now:     now,
+			})
+			if rerr != nil {
+				gcErr <- rerr
+				return
+			}
+			gcDone <- rep
+		}()
+
+		select {
+		case <-gcBeforeCollabScan:
+		case <-time.After(10 * time.Second):
+			releaseScan()
+			t.Fatal("timed out waiting for RunSessionGC to reach beforeGCCollabScanHook")
+		}
+
+		// Commit the topic-only discussion AFTER session scan and BEFORE scanCollabsArtifactFree resumes.
+		writerErrCh := make(chan error, 1)
+		go func() {
+			writerErrCh <- commitTopicOnlyDiscussion(store, writerCollab, writeTS)
+		}()
+
+		var writerErr error
+		select {
+		case writerErr = <-writerErrCh:
+		case <-time.After(10 * time.Second):
+			releaseScan()
+			t.Fatal("timed out waiting for topic-only discussion commit")
+		}
+		releaseScan()
+
+		var rep *GCReport
+		var gcRunErr error
+		select {
+		case gcRunErr = <-gcErr:
+		case rep = <-gcDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for RunSessionGC completion")
+		}
+		if writerErr != nil {
+			t.Fatalf("concurrent topic-only discussion commit failed: %v", writerErr)
+		}
+		if gcRunErr != nil {
+			t.Fatalf("RunSessionGC: %v", gcRunErr)
+		}
+
+		if slices.Contains(rep.Archived, auditID) {
+			t.Fatalf("audit %s with discussion committed during scan must NOT be archived: %+v", auditID, rep)
+		}
+		if slices.Contains(rep.Deleted, auditID) {
+			t.Fatalf("audit %s with discussion committed during scan must NOT be deleted: %+v", auditID, rep)
+		}
+		assertPinnedExactReason(t, rep, auditID, "root1:concurrent_collab_write")
+		assertPreservedLiveWithDiscussion(t, sessionsDir, store, writerCollab, archive && !dryRun)
+	}
+
+	runCommittedBeforeCollabLockReverify := func(t *testing.T, seedExistingCollab, archive bool, writeTS time.Time) {
+		t.Helper()
+		isolateGCOperatorConfigEnv(t)
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		seedCollab := NewCollabStore(sessionsDir)
+		seedCollab.now = func() time.Time { return old }
+
+		saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, old)
+		if seedExistingCollab {
+			if _, err := seedCollab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+				cs.CollaborationState = types.CollabFindingsAvailable
+				return nil
+			}); err != nil {
+				t.Fatalf("seed collab: %v", err)
+			}
+		}
+
+		writerCollab := NewCollabStore(sessionsDir)
+		writerCollab.now = func() time.Time { return writeTS }
+
+		gcBeforeCollabLock := make(chan struct{})
+		writerCommitted := make(chan struct{})
+		var hookOnce, releaseOnce sync.Once
+		releaseLockHook := func() {
+			releaseOnce.Do(func() { close(writerCommitted) })
+		}
+		defer releaseLockHook()
+
+		origLockHook := beforeGCCollabLockHook
+		beforeGCCollabLockHook = func(id string) {
+			if id == auditID {
+				hookOnce.Do(func() {
+					close(gcBeforeCollabLock)
+					<-writerCommitted
+				})
+			}
+		}
+		t.Cleanup(func() { beforeGCCollabLockHook = origLockHook })
+
+		gcDone := make(chan *GCReport, 1)
+		gcErr := make(chan error, 1)
+		go func() {
+			rep, rerr := RunSessionGC(sessionsDir, GCOptions{
+				MaxAge:  30 * 24 * time.Hour,
+				Archive: archive,
+				Now:     now,
+			})
+			if rerr != nil {
+				gcErr <- rerr
+				return
+			}
+			gcDone <- rep
+		}()
+
+		select {
+		case <-gcBeforeCollabLock:
+		case <-time.After(10 * time.Second):
+			releaseLockHook()
+			t.Fatal("timed out waiting for RunSessionGC to reach beforeGCCollabLockHook")
+		}
+
+		// Commit the topic-only discussion AFTER scanCollabsArtifactFree and BEFORE GC acquires collab.lock.
+		writerErrCh := make(chan error, 1)
+		go func() {
+			writerErrCh <- commitTopicOnlyDiscussion(store, writerCollab, writeTS)
+		}()
+
+		var writerErr error
+		select {
+		case writerErr = <-writerErrCh:
+		case <-time.After(10 * time.Second):
+			releaseLockHook()
+			t.Fatal("timed out waiting for topic-only discussion commit before collab lock")
+		}
+		releaseLockHook()
+
+		var rep *GCReport
+		var gcRunErr error
+		select {
+		case gcRunErr = <-gcErr:
+		case rep = <-gcDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for RunSessionGC completion")
+		}
+		if writerErr != nil {
+			t.Fatalf("concurrent topic-only discussion commit failed: %v", writerErr)
+		}
+		if gcRunErr != nil {
+			t.Fatalf("RunSessionGC: %v", gcRunErr)
+		}
+
+		if slices.Contains(rep.Archived, auditID) {
+			t.Fatalf("audit %s with discussion committed before collab lock must NOT be archived: %+v", auditID, rep)
+		}
+		if slices.Contains(rep.Deleted, auditID) {
+			t.Fatalf("audit %s with discussion committed before collab lock must NOT be deleted: %+v", auditID, rep)
+		}
+		assertPreservedLiveWithDiscussion(t, sessionsDir, store, writerCollab, archive)
+	}
+
+	t.Run("during_scan_absent_sidecar_archive_true", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, false, true, false, now)
+	})
+	t.Run("during_scan_absent_sidecar_archive_false", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, false, false, false, now)
+	})
+	t.Run("during_scan_existing_sidecar_archive_true", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, true, true, false, now.Add(time.Second))
+	})
+	t.Run("during_scan_existing_sidecar_archive_false", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, true, false, false, now.Add(time.Second))
+	})
+	t.Run("during_scan_absent_sidecar_dry_run", func(t *testing.T) {
+		runCommittedBeforeCollabScan(t, false, true, true, now)
+	})
+	t.Run("reverify_under_lock_absent_sidecar_archive_true", func(t *testing.T) {
+		runCommittedBeforeCollabLockReverify(t, false, true, now)
+	})
+	t.Run("reverify_under_lock_absent_sidecar_archive_false", func(t *testing.T) {
+		runCommittedBeforeCollabLockReverify(t, false, false, now)
+	})
+	t.Run("reverify_under_lock_existing_sidecar_archive_true", func(t *testing.T) {
+		runCommittedBeforeCollabLockReverify(t, true, true, now.Add(time.Second))
+	})
+	t.Run("reverify_under_lock_existing_sidecar_archive_false", func(t *testing.T) {
+		runCommittedBeforeCollabLockReverify(t, true, false, now.Add(time.Second))
+	})
 }

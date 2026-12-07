@@ -469,6 +469,7 @@ func verifyArchivedBundleDecodes(sessionsDir, auditID string) (*ArchivedAuditBun
 var errSessionBecamePinned = errors.New("session became retained/pinned under lock")
 
 var (
+	beforeGCCollabScanHook func()
 	beforeGCCollabLockHook func(auditID string)
 	insideGCCollabLockHook func(auditID string)
 )
@@ -1593,6 +1594,9 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 		}
 	}
 
+	if beforeGCCollabScanHook != nil {
+		beforeGCCollabScanHook()
+	}
 	liveCollabs, err := scanCollabsArtifactFree(sessionsDir, collabStore, pinAudit, report)
 	if err != nil {
 		return nil, err
@@ -1647,6 +1651,9 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 	for auditID, cs := range liveCollabs {
 		if cs.ActiveAttempt != nil {
 			pinAudit(auditID, "root1:collab_active_attempt")
+		}
+		if !cs.UpdatedAt.IsZero() && !cs.UpdatedAt.Before(now) {
+			pinAudit(auditID, "root1:concurrent_collab_write")
 		}
 		for _, task := range cs.Tasks {
 			if task.ActiveExecution != nil && isNonTerminalTaskExecutionStatus(task.ActiveExecution.Status) {
@@ -1832,13 +1839,14 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 				if freshCS.ActiveAttempt != nil {
 					return errSessionBecamePinned
 				}
-				// Guard against concurrent verify_decide / collab writes arriving between Step 3 scan
-				// and Step 4 write-lock acquisition so newly recorded decisions or active collab updates
-				// are never archived out from under live writers.
+				// Guard against concurrent verify_decide / verify_discuss / collab writes arriving
+				// during Step 3 scan or before Step 4 write-lock acquisition so newly recorded
+				// decisions, discussions, or active collab updates are never archived or deleted
+				// out from under live writers.
 				if len(freshCS.Decisions) > prevDecCount {
 					return errSessionBecamePinned
 				}
-				if !freshCS.UpdatedAt.IsZero() && !freshCS.UpdatedAt.Equal(prevCollabUpdatedAt) && now.Sub(freshCS.UpdatedAt) < opts.MaxAge {
+				if !freshCS.UpdatedAt.IsZero() && (!freshCS.UpdatedAt.Before(now) || (!freshCS.UpdatedAt.Equal(prevCollabUpdatedAt) && now.Sub(freshCS.UpdatedAt) < opts.MaxAge)) {
 					return errSessionBecamePinned
 				}
 				for _, task := range freshCS.Tasks {

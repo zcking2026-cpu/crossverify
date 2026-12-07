@@ -49,6 +49,7 @@ type DiscoverResult struct {
 	Opportunities    []types.DiscoveryOpportunity   `json:"opportunities,omitempty"`
 	EvolutionRisks   []types.DiscoveryOpportunity   `json:"evolution_risks,omitempty"`
 	Summary          *types.DiscoveryRankingSummary `json:"summary,omitempty"`
+	ModelPrunedCount int                            `json:"-"`
 	RejectedCount    int                            `json:"rejected_count,omitempty"`
 	ClosureVerified  bool                           `json:"closure_verified"`
 	InventoryDrifted bool                           `json:"inventory_drifted"`
@@ -219,12 +220,18 @@ func isLowValueDiscoveryNoise(opp types.DiscoveryOpportunity) bool {
 // PruneLowValueOpportunities suppresses low-signal optional/speculative filler while NEVER
 // pruning mandatory corrections, preventing large noisy recommendation lists.
 func PruneLowValueOpportunities(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, int) {
+	kept, pruned, _ := pruneLowValueOpportunitiesDetailed(items, maxItems)
+	return kept, pruned
+}
+
+func pruneLowValueOpportunitiesDetailed(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, int, int) {
 	if len(items) == 0 {
-		return nil, 0
+		return nil, 0, 0
 	}
 	limit := discNormalizeMaxItems(maxItems)
 	kept := make([]types.DiscoveryOpportunity, 0, len(items))
 	pruned := 0
+	modelPruned := 0
 
 	mandatoryOrOptionalCount := 0
 	for _, it := range items {
@@ -254,16 +261,25 @@ func PruneLowValueOpportunities(items []types.DiscoveryOpportunity, maxItems int
 		case types.ActionTierOptionalImprovement:
 			if isLowValueDiscoveryNoise(it) {
 				pruned++
+				if it.SourceKind == "model_inference" {
+					modelPruned++
+				}
 				continue
 			}
 			kept = append(kept, it)
 		case types.ActionTierSpeculativeIdea:
 			if isLowValueDiscoveryNoise(it) {
 				pruned++
+				if it.SourceKind == "model_inference" {
+					modelPruned++
+				}
 				continue
 			}
 			if mandatoryOrOptionalCount > 0 && specKept >= specCap {
 				pruned++
+				if it.SourceKind == "model_inference" {
+					modelPruned++
+				}
 				continue
 			}
 			specKept++
@@ -275,21 +291,30 @@ func PruneLowValueOpportunities(items []types.DiscoveryOpportunity, maxItems int
 	if len(kept) > limit {
 		kept = kept[:limit]
 	}
-	return kept, pruned
+	return kept, pruned, modelPruned
 }
 
 // PruneLowValueEvolutionRisks suppresses low-signal speculative evolution-risk filler
 // while preserving valid evolution risks up to maxItems.
 func PruneLowValueEvolutionRisks(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, int) {
+	kept, pruned, _ := pruneLowValueEvolutionRisksDetailed(items, maxItems)
+	return kept, pruned
+}
+
+func pruneLowValueEvolutionRisksDetailed(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, int, int) {
 	if len(items) == 0 {
-		return nil, 0
+		return nil, 0, 0
 	}
 	limit := discNormalizeMaxItems(maxItems)
 	kept := make([]types.DiscoveryOpportunity, 0, len(items))
 	pruned := 0
+	modelPruned := 0
 	for _, it := range items {
 		if isLowValueDiscoveryNoise(it) {
 			pruned++
+			if it.SourceKind == "model_inference" {
+				modelPruned++
+			}
 			continue
 		}
 		kept = append(kept, it)
@@ -297,7 +322,7 @@ func PruneLowValueEvolutionRisks(items []types.DiscoveryOpportunity, maxItems in
 	if len(kept) > limit {
 		kept = kept[:limit]
 	}
-	return kept, pruned
+	return kept, pruned, modelPruned
 }
 
 // BuildDiscoveryRankingSummary builds tier counts and pruned low-value diagnostics.
@@ -1048,18 +1073,24 @@ func MergeModelDiscovery(
 	}
 
 	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, combinedOpps, maxDiscoveryMaxItems)
-	prunedOpps, prunedCount := PruneLowValueOpportunities(validOpps, opts.MaxOpportunities)
+	prunedOpps, prunedCount, modelPrunedOpps := pruneLowValueOpportunitiesDetailed(validOpps, opts.MaxOpportunities)
 	var validRisks []types.DiscoveryOpportunity
 	riskRejected := 0
 	prunedRiskCount := 0
+	modelPrunedRisks := 0
 	if opts.IncludeEvolutionRisks {
 		validRisks, riskRejected = ValidateAndRankOpportunities(sb, g, combinedRisks, maxDiscoveryMaxItems)
-		validRisks, prunedRiskCount = PruneLowValueEvolutionRisks(validRisks, opts.MaxOpportunities)
+		validRisks, prunedRiskCount, modelPrunedRisks = pruneLowValueEvolutionRisksDetailed(validRisks, opts.MaxOpportunities)
 	}
 
+	basePruned := 0
+	if base.Summary != nil && base.Summary.PrunedLowValueCount > 0 {
+		basePruned = base.Summary.PrunedLowValueCount
+	}
 	merged.Opportunities = prunedOpps
 	merged.EvolutionRisks = validRisks
-	merged.Summary = BuildDiscoveryRankingSummary(merged.Opportunities, merged.EvolutionRisks, prunedCount+prunedRiskCount)
+	merged.ModelPrunedCount = modelPrunedOpps + modelPrunedRisks
+	merged.Summary = BuildDiscoveryRankingSummary(merged.Opportunities, merged.EvolutionRisks, basePruned+prunedCount+prunedRiskCount)
 	merged.RejectedCount = base.RejectedCount + extraRejected + oppRejected + riskRejected
 	return merged, nil
 }

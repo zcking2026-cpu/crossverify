@@ -862,6 +862,10 @@ func buildDiscoveryReasoningMerge(
 	combinedOpps = append(combinedOpps, dRes.Opportunities...)
 	combinedRisks = append(combinedRisks, dRes.EvolutionRisks...)
 
+	totalPruned := 0
+	if dRes.Summary != nil && dRes.Summary.PrunedLowValueCount > 0 {
+		totalPruned = dRes.Summary.PrunedLowValueCount
+	}
 	for _, oc := range outcomes {
 		if oc.err != nil {
 			if len(outcomes) > 1 {
@@ -870,6 +874,7 @@ func buildDiscoveryReasoningMerge(
 			continue
 		}
 		succeeded = append(succeeded, oc)
+		totalPruned += oc.merged.ModelPrunedCount
 		combinedOpps = append(combinedOpps, oc.merged.Opportunities...)
 		combinedRisks = append(combinedRisks, oc.merged.EvolutionRisks...)
 		allWarnings = appendUniqueWarnings(allWarnings, oc.warnings...)
@@ -897,7 +902,7 @@ func buildDiscoveryReasoningMerge(
 	finalRes := dRes
 	finalRes.Opportunities = prunedOpps
 	finalRes.EvolutionRisks = validRisks
-	finalRes.Summary = intel.BuildDiscoveryRankingSummary(finalRes.Opportunities, finalRes.EvolutionRisks, prunedCount+prunedRiskCount)
+	finalRes.Summary = intel.BuildDiscoveryRankingSummary(finalRes.Opportunities, finalRes.EvolutionRisks, totalPruned+prunedCount+prunedRiskCount)
 
 	staticCount := 0
 	modelCount := 0

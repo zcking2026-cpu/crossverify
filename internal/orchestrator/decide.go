@@ -477,9 +477,16 @@ func collectDecisionCandidatePathsWithSandbox(
 	seen := make(map[string]struct{})
 	var out []string
 	addRawPath := func(raw string) {
-		cand := intel.ParseCitationPath(raw)
-		if cand == "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
 			return
+		}
+		cand := intel.ParseCitationPath(trimmed)
+		if cand == "" {
+			// Preserve non-empty unresolved finding/evidence/proposal locations (e.g., "inline:plan",
+			// "inline:unresolved") so strict resolvers (resolveAndFilterPathsStrict) fail closed
+			// instead of silently dropping them when sibling file-backed citations exist.
+			cand = trimmed
 		}
 		if _, dup := seen[cand]; dup {
 			return
@@ -489,18 +496,7 @@ func collectDecisionCandidatePathsWithSandbox(
 	}
 	addResolvedSlice := func(paths []string) {
 		for _, p := range paths {
-			trimmed := strings.TrimSpace(p)
-			if trimmed == "" {
-				continue
-			}
-			if trimmed == "inline:unresolved" {
-				if _, dup := seen[trimmed]; !dup {
-					seen[trimmed] = struct{}{}
-					out = append(out, trimmed)
-				}
-				continue
-			}
-			addRawPath(trimmed)
+			addRawPath(p)
 		}
 	}
 	addFindingIDs := func(findingIDs []string) {
