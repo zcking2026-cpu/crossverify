@@ -1182,9 +1182,13 @@ func TestWalkWorkspaceFilesSkipsTransientCrossVerifyAtomicTempFiles(t *testing.T
 	}
 
 	// Simulate the exact Linux CI TOCTOU race: atomicTmp disappears right before Lstat.
+	// Use sb.Root() (canonicalized root, e.g. /private/var/... on macOS) so hooks match WalkDir paths on all OSes.
+	atomicTmpCanonical := filepath.Join(sb.Root(), ".cv-atomic-155780-91661ecc229e2026.tmp")
+	zeroPaddedCanonical := filepath.Join(sb.Root(), ".cv-atomic-0155780-91661ecc229e2026.tmp")
+
 	origLstat := walkLstatFn
 	walkLstatFn = func(p string) (os.FileInfo, error) {
-		if filepath.Clean(p) == filepath.Clean(atomicTmp) {
+		if filepath.Clean(p) == filepath.Clean(atomicTmpCanonical) {
 			return nil, os.ErrNotExist
 		}
 		return os.Lstat(p)
@@ -1205,14 +1209,16 @@ func TestWalkWorkspaceFilesSkipsTransientCrossVerifyAtomicTempFiles(t *testing.T
 	}
 
 	// Verify Lstat ENOENT on zero-padded PID still propagates fail-closed.
+	zeroPaddedHookHit := false
 	walkLstatFn = func(p string) (os.FileInfo, error) {
-		if filepath.Clean(p) == filepath.Clean(zeroPaddedPID) {
+		if filepath.Clean(p) == filepath.Clean(zeroPaddedCanonical) {
+			zeroPaddedHookHit = true
 			return nil, os.ErrNotExist
 		}
 		return os.Lstat(p)
 	}
-	if _, _, lerr := sb.WalkWorkspaceFiles(0); !errors.Is(lerr, os.ErrNotExist) {
-		t.Fatalf("expected ENOENT to propagate for zero-padded PID near-miss, got %v", lerr)
+	if _, _, lerr := sb.WalkWorkspaceFiles(0); !errors.Is(lerr, os.ErrNotExist) || !zeroPaddedHookHit {
+		t.Fatalf("expected ENOENT to propagate for zero-padded PID near-miss (hookHit=%v), got %v", zeroPaddedHookHit, lerr)
 	}
 	walkLstatFn = origLstat
 
