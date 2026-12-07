@@ -1922,7 +1922,34 @@ func TestPhase6Audit2F003SyncAndQueryEvictStaleCachedDecisionNodes(t *testing.T)
 		}
 	}
 
-	// 1. BEFORE Project(sync): decisions_for_scope MUST suppress cached NodeDecision fallback for all 3 invalid decisions!
+	assertBlastRadiusClean := func(label string, qRes *types.GraphQueryResult) {
+		t.Helper()
+		if qRes == nil {
+			t.Fatalf("%s: nil QueryResult", label)
+		}
+		var nodeIDs []string
+		for _, n := range qRes.Nodes {
+			nodeIDs = append(nodeIDs, n.ID)
+		}
+		for _, badNID := range evictedNodeIDs {
+			if slices.Contains(nodeIDs, badNID) {
+				t.Fatalf("%s: stale cached NodeDecision %q leaked into blast_radius Nodes: %v", label, badNID, nodeIDs)
+			}
+		}
+		if !slices.Contains(nodeIDs, cleanNodeID) {
+			t.Fatalf("%s: valid sibling NodeDecision %q missing from blast_radius Nodes: %v", label, cleanNodeID, nodeIDs)
+		}
+		for _, e := range qRes.Edges {
+			for _, badNID := range evictedNodeIDs {
+				if e.FromID == badNID || e.ToID == badNID {
+					t.Fatalf("%s: stale edge referencing %q leaked into blast_radius Edges: %+v", label, badNID, e)
+				}
+			}
+		}
+	}
+
+	// 1. BEFORE Project(sync): BOTH decisions_for_scope AND blast_radius MUST suppress cached
+	//    NodeDecision fallback for all 3 invalid decisions!
 	qBeforeSync, err := svc.Project(ctx, transport.ProjectRequest{
 		Action:        transport.ProjectActionQuery,
 		WorkspacePath: ws,
@@ -1930,9 +1957,20 @@ func TestPhase6Audit2F003SyncAndQueryEvictStaleCachedDecisionNodes(t *testing.T)
 		TargetPaths:   []string{"pkg/app.go"},
 	}, nil)
 	if err != nil {
-		t.Fatalf("Project(query before sync): %v", err)
+		t.Fatalf("Project(query decisions_for_scope before sync): %v", err)
 	}
 	assertQueryClean("before_sync", qBeforeSync.QueryResult)
+
+	blastBeforeSync, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionQuery,
+		WorkspacePath: ws,
+		QueryKind:     types.QueryBlastRadius,
+		TargetPaths:   []string{"pkg/app.go"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(query blast_radius before sync): %v", err)
+	}
+	assertBlastRadiusClean("blast_radius_before_sync", blastBeforeSync.QueryResult)
 
 	// 2. Project(sync): MUST evict all 3 invalid NodeDecision nodes AND all incident edges from the persisted KG!
 	if _, err := svc.Project(ctx, transport.ProjectRequest{
@@ -1970,7 +2008,297 @@ func TestPhase6Audit2F003SyncAndQueryEvictStaleCachedDecisionNodes(t *testing.T)
 		t.Fatalf("expected valid EdgeDecidedFor for %q to survive sync", cleanNodeID)
 	}
 
-	// 3. AFTER Project(sync): decisions_for_scope continues returning ONLY decClean.
+	// 3. AFTER Project(sync): decisions_for_scope and blast_radius continue returning ONLY decClean.
+	qAfterSync, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionQuery,
+		WorkspacePath: ws,
+		QueryKind:     types.QueryDecisionsForScope,
+		TargetPaths:   []string{"pkg/app.go"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(query decisions_for_scope after sync): %v", err)
+	}
+	assertQueryClean("after_sync", qAfterSync.QueryResult)
+
+	blastAfterSync, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionQuery,
+		WorkspacePath: ws,
+		QueryKind:     types.QueryBlastRadius,
+		TargetPaths:   []string{"pkg/app.go"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(query blast_radius after sync): %v", err)
+	}
+	assertBlastRadiusClean("blast_radius_after_sync", blastAfterSync.QueryResult)
+}
+
+// TestPhase6Audit2F002CitedFindingUnresolvedEvidenceRejectedFailClosed verifies that when a
+// DecisionRecord cites a finding with a valid file location (pkg/app.go:1) AND unresolved
+// evidence on enr.EvidenceRefs — either a dangling structured evidence ID ("ev_missing_999"),
+// an EvidenceFileSpan pointing to "inline:plan", or an EvidenceFileSpan with an empty Path —
+// ALL THREE projection paths (immediate KG indexing, Project(sync) backfill, and artifact-free
+// decisions_for_scope query) reject the decision fail-closed, while a sibling decision citing
+// a finding with valid file_span + verify_command evidence is indexed and returned cleanly.
+func TestPhase6Audit2F002CitedFindingUnresolvedEvidenceRejectedFailClosed(t *testing.T) {
+	ws := t.TempDir()
+	initTestGitWorkspace(t, ws, map[string]string{
+		"go.mod":     "module example.com/f002_finding_ev\n\ngo 1.24\n",
+		"pkg/app.go": "package pkg\nfunc Run() int { return 1 }\n",
+	})
+
+	sessionsDir := t.TempDir()
+	store, err := session.NewStore(sessionsDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{testFileEvidence(t, ws, "pkg/app.go", 1, 2)}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "four file-located findings",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "run", Status: "PARTIAL", Evidence: "pkg/app.go:1"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{
+					{ID: "F-DANGLING", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "pkg/app.go:1", Summary: "Finding with dangling evidence ID"},
+					{ID: "F-EVINLINE", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "pkg/app.go:1", Summary: "Finding with inline file_span evidence"},
+					{ID: "F-EVEMPTY", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "pkg/app.go:1", Summary: "Finding with empty file_span evidence"},
+					{ID: "F-VALID", Stage: 2, Severity: types.SeverityMedium, Status: types.StatusOpen, Location: "pkg/app.go:1", Summary: "Finding with valid file_span + command evidence"},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+		},
+	})
+
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+	ctx := context.Background()
+
+	// Sync KG first so Decide(record) exercises immediate KG indexing.
+	initSync, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("initial Project(sync): %v", err)
+	}
+	wsHash := initSync.WorkspaceHash
+
+	stResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Audit cited finding evidence validation",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		Models:        []string{"claude-opus"},
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(10),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+	auditID := stResp.AuditID
+
+	now := time.Now().UTC()
+	exitZero := 0
+	if _, err := svc.collabStore.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		sess, lerr := store.Load(auditID)
+		if lerr != nil {
+			return lerr
+		}
+		ensureCollabInitializedWithSession(st, sess, now)
+		st.Evidence = append(st.Evidence,
+			types.EvidenceReference{
+				ID:        "ev_finding_inline_plan",
+				Kind:      types.EvidenceFileSpan,
+				Path:      "inline:plan",
+				Summary:   "Inline plan file_span",
+				CreatedAt: now,
+			},
+			types.EvidenceReference{
+				ID:        "ev_finding_empty_span",
+				Kind:      types.EvidenceFileSpan,
+				Path:      "",
+				Summary:   "Empty path file_span",
+				CreatedAt: now,
+			},
+			types.EvidenceReference{
+				ID:        "ev_finding_valid_app",
+				Kind:      types.EvidenceFileSpan,
+				Path:      "pkg/app.go",
+				StartLine: 1,
+				EndLine:   2,
+				Summary:   "Valid file span",
+				CreatedAt: now,
+			},
+			types.EvidenceReference{
+				ID:        "ev_finding_valid_cmd",
+				Kind:      types.EvidenceVerifyCommand,
+				CommandID: "go_test",
+				ExitCode:  &exitZero,
+				Summary:   "Valid verify_command",
+				CreatedAt: now,
+			},
+		)
+		for k, enr := range st.Enrichments {
+			switch enr.Lineage.RawID {
+			case "F-DANGLING":
+				enr.EvidenceRefs = []string{"ev_missing_999"}
+			case "F-EVINLINE":
+				enr.EvidenceRefs = []string{"ev_finding_inline_plan"}
+			case "F-EVEMPTY":
+				enr.EvidenceRefs = []string{"ev_finding_empty_span"}
+			case "F-VALID":
+				enr.EvidenceRefs = []string{"ev_finding_valid_app", "ev_finding_valid_cmd"}
+			}
+			st.Enrichments[k] = enr
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed finding evidence refs: %v", err)
+	}
+
+	kgBefore, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || kgBefore == nil {
+		t.Fatalf("KnowledgeStore.Load before Decide: rec=%+v err=%v", kgBefore, err)
+	}
+
+	decDangling, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    auditID,
+		FindingIDs: []string{"F-DANGLING"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Accept finding with dangling structured evidence ID",
+	})
+	if err != nil || decDangling.Decision == nil {
+		t.Fatalf("Decide(F-DANGLING): resp=%+v err=%v", decDangling, err)
+	}
+
+	decEvInline, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    auditID,
+		FindingIDs: []string{"F-EVINLINE"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Accept finding with inline:plan evidence",
+	})
+	if err != nil || decEvInline.Decision == nil {
+		t.Fatalf("Decide(F-EVINLINE): resp=%+v err=%v", decEvInline, err)
+	}
+
+	decEvEmpty, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    auditID,
+		FindingIDs: []string{"F-EVEMPTY"},
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Accept finding with empty file_span evidence",
+	})
+	if err != nil || decEvEmpty.Decision == nil {
+		t.Fatalf("Decide(F-EVEMPTY): resp=%+v err=%v", decEvEmpty, err)
+	}
+
+	// 1. Immediate KG indexing MUST reject all three fail-closed without mutating KG generation.
+	kgAfterRejected, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || kgAfterRejected == nil || kgAfterRejected.Graph == nil {
+		t.Fatalf("KnowledgeStore.Load after rejected decisions: rec=%+v err=%v", kgAfterRejected, err)
+	}
+	if kgAfterRejected.Generation != kgBefore.Generation {
+		t.Fatalf("rejected finding-evidence decisions mutated KG generation (%d -> %d)", kgBefore.Generation, kgAfterRejected.Generation)
+	}
+	rejectedIDs := []string{decDangling.Decision.ID, decEvInline.Decision.ID, decEvEmpty.Decision.ID}
+	for _, did := range rejectedIDs {
+		nodeID := fmt.Sprintf("decision:%s:%s", auditID, did)
+		if _, leaked := kgAfterRejected.Graph.Nodes[nodeID]; leaked {
+			t.Fatalf("immediate KG indexing leaked finding-evidence decision %q", nodeID)
+		}
+	}
+
+	// Positive control: valid file_span + verify_command evidence IS immediately indexed.
+	decValid, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:     "record",
+		AuditID:    auditID,
+		FindingIDs: []string{"F-VALID"},
+		Outcome:    types.DecisionPartialAccept,
+		Rationale:  "Accept finding with valid file_span and verify_command evidence",
+	})
+	if err != nil || decValid.Decision == nil {
+		t.Fatalf("Decide(F-VALID): resp=%+v err=%v", decValid, err)
+	}
+	validNodeID := fmt.Sprintf("decision:%s:%s", auditID, decValid.Decision.ID)
+	kgAfterValid, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || kgAfterValid == nil || kgAfterValid.Graph == nil {
+		t.Fatalf("KnowledgeStore.Load after valid decision: rec=%+v err=%v", kgAfterValid, err)
+	}
+	validNode, ok := kgAfterValid.Graph.Nodes[validNodeID]
+	if !ok || !slices.Equal(validNode.SourcePaths, []string{"pkg/app.go"}) {
+		t.Fatalf("expected immediately indexed valid decision %q with [pkg/app.go], got ok=%v node=%+v", validNodeID, ok, validNode)
+	}
+
+	assertOnlyValid := func(label string, qRes *types.GraphQueryResult) {
+		t.Helper()
+		if qRes == nil {
+			t.Fatalf("%s: nil QueryResult", label)
+		}
+		var refIDs []string
+		for _, ref := range qRes.CrossSessionRefs {
+			refIDs = append(refIDs, ref.CanonicalID)
+		}
+		for _, badID := range rejectedIDs {
+			if slices.Contains(refIDs, badID) {
+				t.Fatalf("%s: unresolved finding-evidence decision %q leaked into CrossSessionRefs: %v", label, badID, refIDs)
+			}
+		}
+		if !slices.Contains(refIDs, decValid.Decision.ID) {
+			t.Fatalf("%s: valid finding-evidence decision %q missing from CrossSessionRefs: %v", label, decValid.Decision.ID, refIDs)
+		}
+		var nodeIDs []string
+		for _, n := range qRes.Nodes {
+			nodeIDs = append(nodeIDs, n.ID)
+		}
+		for _, badID := range rejectedIDs {
+			badNID := fmt.Sprintf("decision:%s:%s", auditID, badID)
+			if slices.Contains(nodeIDs, badNID) {
+				t.Fatalf("%s: unresolved finding-evidence NodeDecision %q leaked into query Nodes: %v", label, badNID, nodeIDs)
+			}
+		}
+		if !slices.Contains(nodeIDs, validNodeID) {
+			t.Fatalf("%s: valid NodeDecision %q missing from query Nodes: %v", label, validNodeID, nodeIDs)
+		}
+	}
+
+	// 2. Artifact-free decisions_for_scope BEFORE sync omits all 3 rejected decisions and returns decValid.
+	qBeforeSync, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionQuery,
+		WorkspacePath: ws,
+		QueryKind:     types.QueryDecisionsForScope,
+		TargetPaths:   []string{"pkg/app.go"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Project(query before sync): %v", err)
+	}
+	assertOnlyValid("query_before_sync", qBeforeSync.QueryResult)
+
+	// 3. Project(sync) backfill and post-sync query omit all 3 rejected decisions and preserve decValid.
+	if _, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: ws,
+	}, nil); err != nil {
+		t.Fatalf("Project(sync): %v", err)
+	}
+	kgAfterSync, err := svc.KnowledgeStore().Load(wsHash)
+	if err != nil || kgAfterSync == nil || kgAfterSync.Graph == nil {
+		t.Fatalf("KnowledgeStore.Load after sync: rec=%+v err=%v", kgAfterSync, err)
+	}
+	for _, badID := range rejectedIDs {
+		nodeID := fmt.Sprintf("decision:%s:%s", auditID, badID)
+		if _, leaked := kgAfterSync.Graph.Nodes[nodeID]; leaked {
+			t.Fatalf("sync backfill leaked finding-evidence decision %q", nodeID)
+		}
+	}
+	if _, ok := kgAfterSync.Graph.Nodes[validNodeID]; !ok {
+		t.Fatalf("sync backfill dropped valid finding-evidence decision %q", validNodeID)
+	}
+
 	qAfterSync, err := svc.Project(ctx, transport.ProjectRequest{
 		Action:        transport.ProjectActionQuery,
 		WorkspacePath: ws,
@@ -1980,5 +2308,229 @@ func TestPhase6Audit2F003SyncAndQueryEvictStaleCachedDecisionNodes(t *testing.T)
 	if err != nil {
 		t.Fatalf("Project(query after sync): %v", err)
 	}
-	assertQueryClean("after_sync", qAfterSync.QueryResult)
+	assertOnlyValid("query_after_sync", qAfterSync.QueryResult)
+}
+
+// TestPhase6Audit2F005ExistingGraphRefreshPreservesConcurrentDecision verifies that when a
+// Knowledge Graph ALREADY exists on disk (Generation >= 1) and a concurrent Decide(record)
+// commits and immediately indexes a new valid DecisionRecord (bumping Generation N -> N+1)
+// AFTER collectBackfillCollabArtifactFree has scanned the audit, BOTH Project(sync) AND
+// audit-context static graph refresh (StartAudit with UseKnowledgeGraph=true after policy drift)
+// detect ErrKnowledgeGenerationMismatch, retry with a fresh backfill snapshot, and preserve
+// the concurrently indexed NodeDecision instead of erasing it.
+func TestPhase6Audit2F005ExistingGraphRefreshPreservesConcurrentDecision(t *testing.T) {
+	setupSyncedAudit := func(t *testing.T) (*Service, string, string, string, string) {
+		t.Helper()
+		ws := t.TempDir()
+		initTestGitWorkspace(t, ws, map[string]string{
+			"go.mod":       "module example.com/f005_conc_existing\n\ngo 1.24\n",
+			"pkg/app.go":   "package pkg\nfunc Run() int { return 1 }\n",
+			"pkg/extra.go": "package pkg\nfunc Extra() int { return 2 }\n",
+		})
+		sessionsDir := t.TempDir()
+		store, err := session.NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+
+		reg := engine.NewRegistry()
+		reg.Register(&fakeEngine{
+			handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+				ev := []types.FileEvidence{
+					testFileEvidence(t, ws, "pkg/app.go", 1, 2),
+					testFileEvidence(t, ws, "pkg/extra.go", 1, 2),
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictFail,
+					Summary:            "issues in app.go and extra.go",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: "check", Status: "PARTIAL", Evidence: "pkg/app.go:1"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+					Findings: []types.Finding{
+						{ID: "F-APP", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "pkg/app.go:1", Summary: "Issue in app"},
+						{ID: "F-EXTRA", Stage: 2, Severity: types.SeverityHigh, Status: types.StatusOpen, Location: "pkg/extra.go:1", Summary: "Issue in extra"},
+					},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			},
+		})
+
+		svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+		ctx := context.Background()
+
+		stResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath: ws,
+			Objective:     "Prior audit with two findings",
+			AuditType:     types.AuditCodeDelivery,
+			DeliveryMode:  types.DeliveryPreCommit,
+			Models:        []string{"claude-opus"},
+			CallerFamily:  "google",
+			WaitSeconds:   intPtr(10),
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("StartAudit: %v", err)
+		}
+
+		// Record an initial decision so the audit is already authoritative in backfill.
+		dec1Resp, err := svc.Decide(ctx, transport.DecideRequest{
+			Action:     "record",
+			AuditID:    stResp.AuditID,
+			FindingIDs: []string{"F-APP"},
+			Outcome:    types.DecisionAccept,
+			Rationale:  "Initial decision on pkg/app.go",
+		})
+		if err != nil || dec1Resp.Decision == nil {
+			t.Fatalf("Decide(initial): resp=%+v err=%v", dec1Resp, err)
+		}
+
+		// Initial Project(sync) persists Generation == 1 on disk.
+		syncResp, err := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionSync,
+			WorkspacePath: ws,
+		}, nil)
+		if err != nil {
+			t.Fatalf("initial Project(sync): %v", err)
+		}
+		rec1, err := svc.KnowledgeStore().Load(syncResp.WorkspaceHash)
+		if err != nil || rec1 == nil || rec1.Graph == nil || rec1.Generation != 1 {
+			t.Fatalf("expected existing persisted KG at Generation=1, got rec=%+v err=%v", rec1, err)
+		}
+		return svc, ws, syncResp.WorkspaceHash, stResp.AuditID, dec1Resp.Decision.ID
+	}
+
+	assertBothDecisionsPreserved := func(t *testing.T, svc *Service, wsHash, auditID, dec1ID, dec2ID string) {
+		t.Helper()
+		finalRec, err := svc.KnowledgeStore().Load(wsHash)
+		if err != nil || finalRec == nil || finalRec.Graph == nil {
+			t.Fatalf("KnowledgeStore.Load final: rec=%+v err=%v", finalRec, err)
+		}
+		if finalRec.Generation < 3 {
+			t.Fatalf("expected final KG Generation >= 3 after concurrent Decide + CAS retry, got %d", finalRec.Generation)
+		}
+		node1ID := fmt.Sprintf("decision:%s:%s", auditID, dec1ID)
+		node2ID := fmt.Sprintf("decision:%s:%s", auditID, dec2ID)
+		if _, ok := finalRec.Graph.Nodes[node1ID]; !ok {
+			t.Fatalf("initial NodeDecision %q missing after refresh", node1ID)
+		}
+		node2, ok := finalRec.Graph.Nodes[node2ID]
+		if !ok || node2.Kind != types.NodeDecision || !slices.Equal(node2.SourcePaths, []string{"pkg/extra.go"}) {
+			t.Fatalf("concurrently indexed NodeDecision %q erased or corrupted after refresh: ok=%v node=%+v", node2ID, ok, node2)
+		}
+		sawEdge2 := false
+		for _, e := range finalRec.Graph.Edges {
+			if e.Kind == types.EdgeDecidedFor && e.FromID == node2ID && e.ToID == "file:pkg/extra.go" {
+				sawEdge2 = true
+				break
+			}
+		}
+		if !sawEdge2 {
+			t.Fatalf("expected EdgeDecidedFor %s -> file:pkg/extra.go to survive refresh", node2ID)
+		}
+	}
+
+	t.Run("project_sync_on_existing_graph_preserves_concurrent_decision", func(t *testing.T) {
+		svc, ws, wsHash, auditID, dec1ID := setupSyncedAudit(t)
+		ctx := context.Background()
+
+		var (
+			once          sync.Once
+			concurrentDec *types.DecisionRecord
+			hookErr       error
+		)
+		svc.intel.setOnAfterInitialBackfillCollect(func() {
+			once.Do(func() {
+				resp, derr := svc.Decide(ctx, transport.DecideRequest{
+					Action:     "record",
+					AuditID:    auditID,
+					FindingIDs: []string{"F-EXTRA"},
+					Outcome:    types.DecisionAccept,
+					Rationale:  "Concurrent decision during existing-graph Project(sync)",
+				})
+				if derr != nil || resp == nil || resp.Decision == nil {
+					hookErr = fmt.Errorf("concurrent Decide failed: resp=%+v err=%v", resp, derr)
+					return
+				}
+				concurrentDec = resp.Decision
+				rec2, lerr := svc.KnowledgeStore().Load(wsHash)
+				if lerr != nil || rec2 == nil || rec2.Generation != 2 {
+					hookErr = fmt.Errorf("expected concurrent Decide to bump existing KG to Generation=2, got rec=%+v err=%v", rec2, lerr)
+					return
+				}
+			})
+		})
+		defer svc.intel.setOnAfterInitialBackfillCollect(nil)
+
+		if _, err := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionSync,
+			WorkspacePath: ws,
+		}, nil); err != nil {
+			t.Fatalf("Project(sync) on existing graph failed: %v", err)
+		}
+		if hookErr != nil {
+			t.Fatalf("after-backfill hook failed: %v", hookErr)
+		}
+		if concurrentDec == nil {
+			t.Fatal("after-backfill hook did not fire")
+		}
+		assertBothDecisionsPreserved(t, svc, wsHash, auditID, dec1ID, concurrentDec.ID)
+	})
+
+	t.Run("audit_context_refresh_on_existing_graph_preserves_concurrent_decision", func(t *testing.T) {
+		svc, ws, wsHash, auditID, dec1ID := setupSyncedAudit(t)
+		ctx := context.Background()
+
+		// Update .crossverify.yaml deny policy so StartAudit(UseKnowledgeGraph=true) refreshes
+		// the existing Generation=1 graph in loadOrSyncStaticGraphForAudit.
+		if err := os.WriteFile(filepath.Join(ws, ".crossverify.yaml"), []byte("deny_globs:\n  - \"ignored_tmp/**\"\n"), 0o600); err != nil {
+			t.Fatalf("write .crossverify.yaml: %v", err)
+		}
+
+		var (
+			once          sync.Once
+			concurrentDec *types.DecisionRecord
+			hookErr       error
+		)
+		svc.intel.setOnAfterInitialBackfillCollect(func() {
+			once.Do(func() {
+				resp, derr := svc.Decide(ctx, transport.DecideRequest{
+					Action:     "record",
+					AuditID:    auditID,
+					FindingIDs: []string{"F-EXTRA"},
+					Outcome:    types.DecisionAccept,
+					Rationale:  "Concurrent decision during existing-graph audit refresh",
+				})
+				if derr != nil || resp == nil || resp.Decision == nil {
+					hookErr = fmt.Errorf("concurrent Decide failed: resp=%+v err=%v", resp, derr)
+					return
+				}
+				concurrentDec = resp.Decision
+				rec2, lerr := svc.KnowledgeStore().Load(wsHash)
+				if lerr != nil || rec2 == nil || rec2.Generation != 2 {
+					hookErr = fmt.Errorf("expected concurrent Decide to bump existing KG to Generation=2, got rec=%+v err=%v", rec2, lerr)
+					return
+				}
+			})
+		})
+		defer svc.intel.setOnAfterInitialBackfillCollect(nil)
+
+		if _, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			WorkspacePath:     ws,
+			Objective:         "Audit refresh on existing graph with concurrent decision",
+			AuditType:         types.AuditCodeDelivery,
+			DeliveryMode:      types.DeliveryPreCommit,
+			Models:            []string{"claude-opus"},
+			UseKnowledgeGraph: boolPtr(true),
+			CallerFamily:      "google",
+			WaitSeconds:       intPtr(10),
+		}, "", nil); err != nil {
+			t.Fatalf("StartAudit(UseKnowledgeGraph=true) on existing graph failed: %v", err)
+		}
+		if hookErr != nil {
+			t.Fatalf("after-backfill hook failed: %v", hookErr)
+		}
+		if concurrentDec == nil {
+			t.Fatal("after-backfill hook did not fire")
+		}
+		assertBothDecisionsPreserved(t, svc, wsHash, auditID, dec1ID, concurrentDec.ID)
+	})
 }

@@ -2068,6 +2068,238 @@ func TestIntelModelReasoningPrunedCountOverlapAndDedupF003(t *testing.T) {
 			t.Fatalf("expected Y pruned in A and final synthesis to be counted ONCE, got %+v", finalMerged.Summary)
 		}
 	})
+
+	t.Run("capped_substantive_overlap_not_counted_as_pruned_live_and_cached", func(t *testing.T) {
+		ws := setupWorkspace(t)
+		// Model A emits low-value risk X and low-value opportunity X (both pruned by isLowValueDiscoveryNoise),
+		// plus a distinct unmatched low-value risk Z that SHOULD still be counted once.
+		gptCapped := `{
+  "opportunities": [
+    {
+      "id": "opp:low-x",
+      "title": "Shared capped architecture interface",
+      "perspective": "architecture",
+      "epistemic_tier": "INFERRED",
+      "what_is_missing": "Minor speculative interface note.",
+      "why_it_matters": "Low likelihood edge case.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Negligible impact.",
+      "recommended_solution": "Defer until needed.",
+      "estimated_cost": "High (5 days).",
+      "expected_benefit": "Minimal gain.",
+      "user_value": 1,
+      "engineering_impact": 1,
+      "implementation_cost": 5,
+      "technical_risk": 5,
+      "confidence": 0.1
+    }
+  ],
+  "evolution_risks": [
+    {
+      "id": "risk:low-x",
+      "title": "Shared capped concurrency risk",
+      "perspective": "architecture",
+      "evolution_category": "concurrency",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Minor speculative concurrency note.",
+      "why_it_matters": "Low likelihood edge case.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Negligible impact.",
+      "recommended_solution": "Defer until needed.",
+      "estimated_cost": "High (5 days).",
+      "expected_benefit": "Minimal gain.",
+      "assumptions": ["Unlikely future concurrent callers"],
+      "user_value": 1,
+      "engineering_impact": 1,
+      "implementation_cost": 5,
+      "technical_risk": 5,
+      "confidence": 0.1
+    },
+    {
+      "id": "risk:low-z",
+      "title": "Unmatched capped speculative filler",
+      "perspective": "architecture",
+      "evolution_category": "scalability",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Minor speculative scalability note.",
+      "why_it_matters": "Low likelihood edge case.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Negligible impact.",
+      "recommended_solution": "Defer until needed.",
+      "estimated_cost": "High (5 days).",
+      "expected_benefit": "Minimal gain.",
+      "assumptions": ["Unlikely future load spike"],
+      "user_value": 1,
+      "engineering_impact": 1,
+      "implementation_cost": 5,
+      "technical_risk": 5,
+      "confidence": 0.1
+    }
+  ]
+}`
+		// Model B emits higher-ranked substantive items Y that fill MaxOpportunities=1,
+		// PLUS substantive versions of claim X (valid, non-low-value, excluded ONLY by MaxOpportunities=1).
+		geminiCapped := `{
+  "opportunities": [
+    {
+      "id": "opp:top-y",
+      "title": "Top priority modular execution contract",
+      "perspective": "architecture",
+      "epistemic_tier": "INFERRED",
+      "what_is_missing": "Explicit service boundary for Run.",
+      "why_it_matters": "Prevents callers from coupling directly to package internals.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Hard to evolve execution pipeline safely.",
+      "recommended_solution": "Define a clean Runner interface at the package boundary.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Enables safe modular extension.",
+      "user_value": 5,
+      "engineering_impact": 5,
+      "implementation_cost": 1,
+      "technical_risk": 1,
+      "confidence": 0.95
+    },
+    {
+      "id": "opp:sub-x",
+      "title": "  SHARED Capped Architecture Interface  ",
+      "perspective": "architecture",
+      "epistemic_tier": "INFERRED",
+      "what_is_missing": "Interface abstraction around Run.",
+      "why_it_matters": "Decouples callers from concrete implementation.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Tighter coupling across callers.",
+      "recommended_solution": "Introduce minimal interface for callers.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Improves testability and flexibility.",
+      "user_value": 4,
+      "engineering_impact": 4,
+      "implementation_cost": 2,
+      "technical_risk": 2,
+      "confidence": 0.8
+    }
+  ],
+  "evolution_risks": [
+    {
+      "id": "risk:top-y",
+      "title": "Top priority failure recovery risk",
+      "perspective": "architecture",
+      "evolution_category": "failure_recovery",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Graceful recovery boundaries for Run.",
+      "why_it_matters": "Transient faults will cascade as dependencies grow.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Cascading failures under partial outages.",
+      "recommended_solution": "Add structured error boundaries and retry hooks.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Resilient failure handling under load.",
+      "assumptions": ["Service grows to integrate external I/O"],
+      "user_value": 5,
+      "engineering_impact": 5,
+      "implementation_cost": 1,
+      "technical_risk": 1,
+      "confidence": 0.95
+    },
+    {
+      "id": "risk:sub-x",
+      "title": "  SHARED Capped Concurrency Risk  ",
+      "perspective": "architecture",
+      "evolution_category": "concurrency",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Shared state synchronization plan for Run.",
+      "why_it_matters": "Future parallel callers could race on mutable state.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:3"],
+      "consequence_if_unresolved": "Data races under parallel traffic.",
+      "recommended_solution": "Isolate mutable state behind mutex or worker.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Prevents future race conditions.",
+      "assumptions": ["Concurrent callers will be introduced"],
+      "user_value": 4,
+      "engineering_impact": 4,
+      "implementation_cost": 2,
+      "technical_risk": 2,
+      "confidence": 0.8
+    }
+  ]
+}`
+		svc, calls, _ := newTwoModelService(t, gptCapped, geminiCapped)
+
+		includeEvo := true
+		staticResp, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+			Action:                transport.ProjectActionDiscover,
+			WorkspacePath:         ws,
+			Perspectives:          []string{string(types.PerspectiveArchitecture)},
+			IncludeEvolutionRisks: &includeEvo,
+			MaxOpportunities:      1,
+			CallerFamily:          "anthropic",
+			UseModel:              false,
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("static discover (MaxOpportunities=1): %v", err)
+		}
+		staticPruned := 0
+		if staticResp.DiscoverySummary != nil {
+			staticPruned = staticResp.DiscoverySummary.PrunedLowValueCount
+		}
+
+		deepReq := transport.ProjectRequest{
+			Action:                transport.ProjectActionDiscover,
+			WorkspacePath:         ws,
+			Perspectives:          []string{string(types.PerspectiveArchitecture)},
+			IncludeEvolutionRisks: &includeEvo,
+			MaxOpportunities:      1,
+			CallerFamily:          "anthropic",
+			UseModel:              true,
+			ReasoningDepth:        types.WorkflowDepthDeep,
+			CostBudgetUSD:         5.0,
+			Detail:                "full",
+		}
+
+		assertCappedResp := func(label string, resp *transport.ProjectResponse) {
+			t.Helper()
+			if len(resp.Opportunities) != 1 || resp.Opportunities[0].ID != "opp:top-y" {
+				t.Fatalf("%s: expected MaxOpportunities=1 to keep only opp:top-y, got %+v", label, resp.Opportunities)
+			}
+			if len(resp.EvolutionRisks) != 1 || resp.EvolutionRisks[0].ID != "risk:top-y" {
+				t.Fatalf("%s: expected MaxOpportunities=1 to keep only risk:top-y, got %+v", label, resp.EvolutionRisks)
+			}
+			// Only unmatched low-value risk:low-z may be counted (+1); neither opp:low-x nor risk:low-x
+			// may be miscounted because Model B produced substantive counterparts truncated only by MaxOpportunities=1.
+			wantPruned := staticPruned + 1
+			if resp.DiscoverySummary == nil || resp.DiscoverySummary.PrunedLowValueCount != wantPruned {
+				t.Fatalf("%s: PrunedLowValueCount = %+v, want %d (staticPruned=%d + 1 unmatched low-value risk only)",
+					label, resp.DiscoverySummary, wantPruned, staticPruned)
+			}
+		}
+
+		liveResp, err := svc.ProjectWithHost(context.Background(), deepReq, "", nil)
+		if err != nil {
+			t.Fatalf("live capped deep discover: %v", err)
+		}
+		if liveResp.ModelReasoning == nil || liveResp.ModelReasoning.ReusedCachedSynthesis {
+			t.Fatalf("expected fresh live synthesis, got %+v", liveResp.ModelReasoning)
+		}
+		assertCappedResp("live", liveResp)
+
+		callsAfterLive := calls.Load()
+		cachedResp, err := svc.ProjectWithHost(context.Background(), deepReq, "", nil)
+		if err != nil {
+			t.Fatalf("cached capped deep discover: %v", err)
+		}
+		if calls.Load() != callsAfterLive {
+			t.Fatalf("expected 0 extra HTTP calls on cached replay, before=%d after=%d", callsAfterLive, calls.Load())
+		}
+		if cachedResp.ModelReasoning == nil || !cachedResp.ModelReasoning.ReusedCachedSynthesis {
+			t.Fatalf("expected ReusedCachedSynthesis=true on cached replay, got %+v", cachedResp.ModelReasoning)
+		}
+		assertCappedResp("cached", cachedResp)
+	})
 }
 
 func TestIntelModelReasoningSameFamilyIndependenceAndModesF004(t *testing.T) {

@@ -908,8 +908,16 @@ func buildDiscoveryReasoningMerge(
 		analyses      []types.ModelIndependentAnalysis
 		succeeded     []modelDiscOutcome
 	)
-	combinedOpps = append(combinedOpps, dRes.Opportunities...)
-	combinedRisks = append(combinedRisks, dRes.EvolutionRisks...)
+	baseOpps := dRes.PreCapOpportunities
+	if len(baseOpps) == 0 {
+		baseOpps = dRes.Opportunities
+	}
+	baseRisks := dRes.PreCapEvolutionRisks
+	if len(baseRisks) == 0 {
+		baseRisks = dRes.EvolutionRisks
+	}
+	combinedOpps = append(combinedOpps, baseOpps...)
+	combinedRisks = append(combinedRisks, baseRisks...)
 
 	baseStaticPruned := 0
 	if dRes.Summary != nil && dRes.Summary.PrunedLowValueCount > 0 {
@@ -923,8 +931,16 @@ func buildDiscoveryReasoningMerge(
 			continue
 		}
 		succeeded = append(succeeded, oc)
-		combinedOpps = append(combinedOpps, oc.merged.Opportunities...)
-		combinedRisks = append(combinedRisks, oc.merged.EvolutionRisks...)
+		oppCandidates := oc.merged.PreCapOpportunities
+		if len(oppCandidates) == 0 {
+			oppCandidates = oc.merged.Opportunities
+		}
+		riskCandidates := oc.merged.PreCapEvolutionRisks
+		if len(riskCandidates) == 0 {
+			riskCandidates = oc.merged.EvolutionRisks
+		}
+		combinedOpps = append(combinedOpps, oppCandidates...)
+		combinedRisks = append(combinedRisks, riskCandidates...)
 		allWarnings = appendUniqueWarnings(allWarnings, oc.warnings...)
 		analyses = append(analyses, types.ModelIndependentAnalysis{
 			ModelAlias:       oc.target.Alias,
@@ -939,23 +955,26 @@ func buildDiscoveryReasoningMerge(
 		return dRes, nil, allWarnings, nil
 	}
 
-	validOpps, _ := intel.ValidateAndRankOpportunities(liveSB, graph, combinedOpps, 100)
-	prunedOpps, finalPrunedOppKeys := intel.PruneLowValueOpportunitiesDetailed(validOpps, dOpts.MaxOpportunities)
+	validOpps, _ := intel.ValidateAndRankAllOpportunities(liveSB, graph, combinedOpps)
+	prunedOpps, finalPreCapOpps, finalPrunedOppKeys := intel.PruneLowValueOpportunitiesWithPreCap(validOpps, dOpts.MaxOpportunities)
 	var validRisks []types.DiscoveryOpportunity
+	var finalPreCapRisks []types.DiscoveryOpportunity
 	var finalPrunedRiskKeys []string
 	if dOpts.IncludeEvolutionRisks {
-		validRisks, _ = intel.ValidateAndRankOpportunities(liveSB, graph, combinedRisks, 100)
-		validRisks, finalPrunedRiskKeys = intel.PruneLowValueEvolutionRisksDetailed(validRisks, dOpts.MaxOpportunities)
+		validRisks, _ = intel.ValidateAndRankAllOpportunities(liveSB, graph, combinedRisks)
+		validRisks, finalPreCapRisks, finalPrunedRiskKeys = intel.PruneLowValueEvolutionRisksWithPreCap(validRisks, dOpts.MaxOpportunities)
 	}
 	finalRes := dRes
 	finalRes.Opportunities = prunedOpps
 	finalRes.EvolutionRisks = validRisks
+	finalRes.PreCapOpportunities = finalPreCapOpps
+	finalRes.PreCapEvolutionRisks = finalPreCapRisks
 
-	survivingKeys := make(map[string]bool, len(finalRes.Opportunities)+len(finalRes.EvolutionRisks))
-	for _, opp := range finalRes.Opportunities {
+	survivingKeys := make(map[string]bool, len(finalPreCapOpps)+len(finalPreCapRisks))
+	for _, opp := range finalPreCapOpps {
 		survivingKeys["opp:"+intel.DiscoveryClaimKey(opp)] = true
 	}
-	for _, risk := range finalRes.EvolutionRisks {
+	for _, risk := range finalPreCapRisks {
 		survivingKeys["risk:"+intel.DiscoveryClaimKey(risk)] = true
 	}
 
@@ -1127,7 +1146,13 @@ func (ic *intelCoordinator) runDiscoveryModelReasoning(
 	for _, o := range dRes.Opportunities {
 		staticIDs[o.ID] = true
 	}
+	for _, o := range dRes.PreCapOpportunities {
+		staticIDs[o.ID] = true
+	}
 	for _, r := range dRes.EvolutionRisks {
+		staticIDs[r.ID] = true
+	}
+	for _, r := range dRes.PreCapEvolutionRisks {
 		staticIDs[r.ID] = true
 	}
 

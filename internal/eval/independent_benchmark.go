@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"crossverify/internal/intel"
+	"crossverify/internal/pathutil"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
@@ -26,6 +27,8 @@ import (
 const EvaluationModeIndependentRealWorld = "independent_realworld_intelligence_benchmark"
 
 const independentProjectMaxOpportunities = 35
+
+var errUnsafeBenchmarkPath = errors.New("unsafe benchmark path")
 
 // RunIndependentIntelligenceBenchmark executes CrossVerify's real static intelligence pipeline
 // (SyncGraph -> BuildUnderstanding -> RunDiscovery -> AnalyzeImpact -> incremental regression delta)
@@ -397,7 +400,13 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 	}
 	for _, reg := range manifest.Regressions {
 		detected, rerr := runRegressionDetectionProbe(ctx, wsDir, sb, graph, baselineIDs, reg)
-		if rerr == nil && detected {
+		if rerr != nil {
+			if errors.Is(rerr, errUnsafeBenchmarkPath) {
+				return IndependentProjectResult{}, fmt.Errorf("regression probe %s: %w", reg.ID, rerr)
+			}
+			continue
+		}
+		if detected {
 			res.RegressionsDetected++
 		}
 	}
@@ -454,27 +463,170 @@ func evaluateLiveProductionCodebases(ctx context.Context, liveRepoDir, oracleDir
 	return out, nil
 }
 
+func validateStrictRelativeSubpath(rawPath, kind string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: empty %s path", errUnsafeBenchmarkPath, kind)
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("%w: %s path %q contains NUL byte", errUnsafeBenchmarkPath, kind, rawPath)
+	}
+	unquoted := strings.Trim(trimmed, "`\"'")
+	if unquoted == "" || unquoted != trimmed {
+		return "", fmt.Errorf("%w: %s path %q contains disallowed surrounding quotes", errUnsafeBenchmarkPath, kind, rawPath)
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") {
+		return "", fmt.Errorf("%w: %s path %q must be relative to workspace root", errUnsafeBenchmarkPath, kind, rawPath)
+	}
+	native := filepath.FromSlash(trimmed)
+	if filepath.IsAbs(native) || filepath.VolumeName(native) != "" || (len(trimmed) >= 2 && trimmed[1] == ':') {
+		return "", fmt.Errorf("%w: %s path %q must not be absolute or volume-qualified", errUnsafeBenchmarkPath, kind, rawPath)
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: %s path %q escapes workspace root", errUnsafeBenchmarkPath, kind, rawPath)
+		}
+	}
+	cleanSlash := path.Clean(slashed)
+	if cleanSlash == "" || cleanSlash == "." || cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") || strings.HasPrefix(cleanSlash, "/") {
+		return "", fmt.Errorf("%w: %s path %q must reference a subpath beneath workspace root", errUnsafeBenchmarkPath, kind, rawPath)
+	}
+	return cleanSlash, nil
+}
+
+func inspectContainedComponents(canonRoot, relSlash string, allowMissing bool) (os.FileInfo, bool, error) {
+	parts := strings.Split(relSlash, "/")
+	cur := canonRoot
+	var lastInfo os.FileInfo
+	for i, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, false, fmt.Errorf("%w: invalid relative component %q in %q", errUnsafeBenchmarkPath, seg, relSlash)
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) && allowMissing {
+				return nil, true, nil
+			}
+			return nil, false, err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, false, fmt.Errorf("%w: symlink component %q is not allowed", errUnsafeBenchmarkPath, strings.Join(parts[:i+1], "/"))
+		}
+		if i < len(parts)-1 && fi.Mode()&fs.ModeType != fs.ModeDir {
+			return nil, false, fmt.Errorf("%w: intermediate component %q is not a directory", errUnsafeBenchmarkPath, strings.Join(parts[:i+1], "/"))
+		}
+		lastInfo = fi
+	}
+	return lastInfo, false, nil
+}
+
+func resolveContainedLivePackagePath(rootDir, rawPkg string, mustExist bool) (string, string, bool, error) {
+	cleanRel, err := validateStrictRelativeSubpath(rawPkg, "live package")
+	if err != nil {
+		return "", "", false, err
+	}
+	canonRoot, err := pathutil.CanonicalizeRoot(rootDir)
+	if err != nil {
+		return "", "", false, fmt.Errorf("canonicalize root %q: %w", rootDir, err)
+	}
+	resolvedAbs, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(cleanRel, canonRoot, true)
+	if err != nil {
+		return "", "", false, fmt.Errorf("%w: live package %q: %v", errUnsafeBenchmarkPath, rawPkg, err)
+	}
+	if relSlash == "" || relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		return "", "", false, fmt.Errorf("%w: live package %q resolves outside workspace subpath", errUnsafeBenchmarkPath, rawPkg)
+	}
+	info, compMissing, cerr := inspectContainedComponents(canonRoot, cleanRel, !mustExist)
+	if cerr != nil {
+		return "", "", false, fmt.Errorf("inspect live package %q: %w", rawPkg, cerr)
+	}
+	if missingOnDisk || compMissing {
+		if mustExist {
+			return "", "", true, fmt.Errorf("live package %s does not exist under %q", rawPkg, rootDir)
+		}
+		return resolvedAbs, relSlash, true, nil
+	}
+	resolvedInfo, lerr := os.Lstat(resolvedAbs)
+	if lerr != nil {
+		return "", "", false, fmt.Errorf("lstat live package %s: %w", rawPkg, lerr)
+	}
+	if info.Mode()&fs.ModeType != fs.ModeDir || resolvedInfo.Mode()&fs.ModeType != fs.ModeDir {
+		return "", "", false, fmt.Errorf("live package %s is not a directory", rawPkg)
+	}
+	return resolvedAbs, relSlash, false, nil
+}
+
+func resolveContainedRegularFile(rootDir, rawTarget, kind string) (string, string, error) {
+	cleanRel, err := validateStrictRelativeSubpath(rawTarget, kind)
+	if err != nil {
+		return "", "", err
+	}
+	canonRoot, err := pathutil.CanonicalizeRoot(rootDir)
+	if err != nil {
+		return "", "", fmt.Errorf("canonicalize root %q: %w", rootDir, err)
+	}
+	resolvedAbs, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(cleanRel, canonRoot, true)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %s %q: %v", errUnsafeBenchmarkPath, kind, rawTarget, err)
+	}
+	if relSlash == "" || relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		return "", "", fmt.Errorf("%w: %s %q resolves outside workspace subpath", errUnsafeBenchmarkPath, kind, rawTarget)
+	}
+	if missingOnDisk {
+		return "", "", fmt.Errorf("%w: %s %q does not exist under workspace root", errUnsafeBenchmarkPath, kind, rawTarget)
+	}
+	compInfo, _, cerr := inspectContainedComponents(canonRoot, cleanRel, false)
+	if cerr != nil {
+		return "", "", fmt.Errorf("%w: %s %q: %v", errUnsafeBenchmarkPath, kind, rawTarget, cerr)
+	}
+	if !compInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%w: %s %q is not a regular file", errUnsafeBenchmarkPath, kind, rawTarget)
+	}
+	resolvedInfo, lerr := os.Lstat(resolvedAbs)
+	if lerr != nil {
+		return "", "", fmt.Errorf("%w: lstat %s %q: %v", errUnsafeBenchmarkPath, kind, rawTarget, lerr)
+	}
+	if !resolvedInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%w: %s %q is not a regular file", errUnsafeBenchmarkPath, kind, rawTarget)
+	}
+	return resolvedAbs, relSlash, nil
+}
+
 func checkLivePackagesPresent(liveRepoDir string, packages []string) (bool, error) {
 	if len(packages) == 0 {
 		return false, nil
 	}
 	for _, pkg := range packages {
-		pkgPath := filepath.Join(liveRepoDir, filepath.FromSlash(pkg))
-		pInfo, serr := os.Stat(pkgPath)
-		if serr != nil {
-			if os.IsNotExist(serr) {
-				return false, nil
-			}
-			return false, fmt.Errorf("stat live package %s: %w", pkg, serr)
+		_, _, missing, err := resolveContainedLivePackagePath(liveRepoDir, pkg, false)
+		if err != nil {
+			return false, err
 		}
-		if !pInfo.IsDir() {
-			return false, fmt.Errorf("live package %s is not a directory", pkg)
+		if missing {
+			return false, nil
 		}
 	}
 	return true, nil
 }
 
 func materializeLiveGoSlice(liveRepoDir, goModPath string, packages []string) (string, error) {
+	if len(packages) == 0 {
+		return "", fmt.Errorf("%w: live slice requires at least one package", errUnsafeBenchmarkPath)
+	}
+	type resolvedLivePkg struct {
+		raw    string
+		srcDir string
+	}
+	resolvedPkgs := make([]resolvedLivePkg, 0, len(packages))
+	for _, pkg := range packages {
+		srcDir, _, _, err := resolveContainedLivePackagePath(liveRepoDir, pkg, true)
+		if err != nil {
+			return "", err
+		}
+		resolvedPkgs = append(resolvedPkgs, resolvedLivePkg{raw: pkg, srcDir: srcDir})
+	}
+
 	tmpDir, err := os.MkdirTemp("", "cv-ind-live-*")
 	if err != nil {
 		return "", err
@@ -488,10 +640,13 @@ func materializeLiveGoSlice(liveRepoDir, goModPath string, packages []string) (s
 		_ = os.RemoveAll(tmpDir)
 		return "", fmt.Errorf("write temp go.mod: %w", err)
 	}
-	for _, pkg := range packages {
-		srcDir := filepath.Join(liveRepoDir, filepath.FromSlash(pkg))
-		dstDir := filepath.Join(tmpDir, filepath.FromSlash(pkg))
-		if cerr := copyGoPackageFiles(srcDir, dstDir); cerr != nil {
+	for _, rp := range resolvedPkgs {
+		dstDir, _, _, derr := resolveContainedLivePackagePath(tmpDir, rp.raw, false)
+		if derr != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", derr
+		}
+		if cerr := copyGoPackageFiles(rp.srcDir, dstDir); cerr != nil {
 			_ = os.RemoveAll(tmpDir)
 			return "", cerr
 		}
@@ -553,6 +708,9 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 	}
 	if regressionTargetFile == "" {
 		return IndependentProjectResult{}, fmt.Errorf("live slice manifest %s missing regression_target_file", manifest.ProjectID)
+	}
+	if _, _, err := resolveContainedRegularFile(tmpDir, regressionTargetFile, "live regression target"); err != nil {
+		return IndependentProjectResult{}, fmt.Errorf("live slice manifest %s invalid regression_target_file %q: %w", manifest.ProjectID, regressionTargetFile, err)
 	}
 	impactProposal := strings.TrimSpace(manifest.ImpactProposal)
 	if impactProposal == "" {
@@ -666,8 +824,11 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 	res.ArchitectureInsightPrecision = safePrecisionRatio(res.ArchitectureInsightsValid, res.ArchitectureInsightsEmitted)
 
 	// Live regression probe on control file copy: inject an unimplemented panic stub.
-	origPath := filepath.Join(tmpDir, filepath.FromSlash(regressionTargetFile))
-	origBase := strings.ToLower(path.Base(regressionTargetFile))
+	origPath, origRelSlash, rerr := resolveContainedRegularFile(tmpDir, regressionTargetFile, "live regression target")
+	if rerr != nil {
+		return IndependentProjectResult{}, fmt.Errorf("live regression target %s: %w", regressionTargetFile, rerr)
+	}
+	origBase := strings.ToLower(path.Base(origRelSlash))
 	origRaw, rerr := os.ReadFile(origPath)
 	if rerr != nil {
 		return IndependentProjectResult{}, fmt.Errorf("read live regression target %s: %w", regressionTargetFile, rerr)
@@ -677,22 +838,21 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 		baselineIDs[o.ID] = true
 	}
 	mutated := string(origRaw) + "\n// TODO: restore production fallback behavior\nfunc ProbeRegressionStub() { panic(\"not implemented\") }\n"
-	if werr := os.WriteFile(origPath, []byte(mutated), 0o600); werr == nil {
-		g2, serr := intel.SyncGraph(ctx, sb, graph, intel.SyncOptions{
-			WorkspaceHash: "ind-" + manifest.ProjectID,
-			WorkspacePath: tmpDir,
-			VerifyContent: true,
-		})
-		if serr == nil {
-			d2, derr := intel.RunDiscovery(sb, g2, intel.DiscoverOptions{MaxOpportunities: 30})
-			if derr == nil {
-				for _, o := range d2.Opportunities {
-					if !baselineIDs[o.ID] {
-						blob := strings.ToLower(o.Title + " " + o.WhatIsMissing + " " + strings.Join(o.EvidenceRefs, " "))
-						if strings.Contains(blob, origBase) && (strings.Contains(blob, "stub") || strings.Contains(blob, "not implemented") || strings.Contains(blob, "todo")) {
-							res.RegressionsDetected = 1
-							break
-						}
+	if werr := os.WriteFile(origPath, []byte(mutated), 0o600); werr != nil {
+		return IndependentProjectResult{}, fmt.Errorf("write live regression target %s: %w", regressionTargetFile, werr)
+	}
+	if g2, serr := intel.SyncGraph(ctx, sb, graph, intel.SyncOptions{
+		WorkspaceHash: "ind-" + manifest.ProjectID,
+		WorkspacePath: tmpDir,
+		VerifyContent: true,
+	}); serr == nil {
+		if d2, derr := intel.RunDiscovery(sb, g2, intel.DiscoverOptions{MaxOpportunities: 30}); derr == nil {
+			for _, o := range d2.Opportunities {
+				if !baselineIDs[o.ID] {
+					blob := strings.ToLower(o.Title + " " + o.WhatIsMissing + " " + strings.Join(o.EvidenceRefs, " "))
+					if strings.Contains(blob, origBase) && (strings.Contains(blob, "stub") || strings.Contains(blob, "not implemented") || strings.Contains(blob, "todo")) {
+						res.RegressionsDetected = 1
+						break
 					}
 				}
 			}
@@ -712,7 +872,10 @@ func runRegressionDetectionProbe(
 	baselineIDs map[string]bool,
 	reg IndependentRegressionSpec,
 ) (bool, error) {
-	fullPath := filepath.Join(wsDir, filepath.FromSlash(reg.File))
+	fullPath, relSlash, err := resolveContainedRegularFile(wsDir, reg.File, "regression target")
+	if err != nil {
+		return false, err
+	}
 	origBytes, err := os.ReadFile(fullPath)
 	if err != nil {
 		return false, err
@@ -746,8 +909,8 @@ func runRegressionDetectionProbe(
 		return false, err
 	}
 	imp2, err := intel.AnalyzeImpact(sb, g2, intel.ImpactOptions{
-		TargetPaths:    []string{reg.File},
-		ProposedChange: "Regression probe mutation on " + reg.File,
+		TargetPaths:    []string{relSlash},
+		ProposedChange: "Regression probe mutation on " + relSlash,
 		MaxDepth:       4,
 	})
 	if err != nil {
@@ -755,7 +918,7 @@ func runRegressionDetectionProbe(
 	}
 
 	signalFound := false
-	targetNorm := normBenchPath(reg.File)
+	targetNorm := normBenchPath(relSlash)
 	for _, o := range d2.Opportunities {
 		if baselineIDs[o.ID] {
 			continue
@@ -1227,7 +1390,15 @@ func copyGoPackageFiles(srcDir, dstDir string) error {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(srcDir, e.Name()))
+		srcFile := filepath.Join(srcDir, e.Name())
+		fi, serr := os.Lstat(srcFile)
+		if serr != nil {
+			return serr
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: live package source file %q is not a regular file", errUnsafeBenchmarkPath, srcFile)
+		}
+		data, err := os.ReadFile(srcFile)
 		if err != nil {
 			return err
 		}

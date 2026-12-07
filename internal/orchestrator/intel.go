@@ -261,48 +261,62 @@ func (ic *intelCoordinator) syncAndCommit(
 	forceFull bool,
 	maxFiles int,
 ) (*persistence.KnowledgeGraphRecord, error) {
-	backfill := ic.collectBackfillCollabArtifactFree(sb, pol.CanonicalWorkspace)
-	gitSnap := collectGitCodeChangeSnapshot(ctx, sb)
-	ic.runOnAfterInitialBackfillCollect()
-
-	var (
-		expectedGen   int64
-		existingGraph *types.ProjectKnowledgeGraph
-	)
-	rec, err := ic.knowledge.Load(pol.WorkspaceHash)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("load existing knowledge graph: %w", err)
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	} else if rec != nil {
-		expectedGen = rec.Generation
-		existingGraph = rec.Graph
-	}
-	wasFirstPublish := rec == nil || rec.Graph == nil
 
-	synced, err := intel.SyncGraph(ctx, sb, existingGraph, intel.SyncOptions{
-		WorkspaceHash: pol.WorkspaceHash,
-		WorkspacePath: pol.CanonicalWorkspace,
-		VerifyContent: verifyContent,
-		ForceFull:     forceFull,
-		MaxFiles:      maxFiles,
-	})
-	if err != nil {
+		// Always bind expectedGen BEFORE scanning collab/session state so any concurrent
+		// decision publication (generation N -> N+1) triggers CAS mismatch + fresh re-collect
+		// instead of being overwritten by a stale backfill snapshot.
+		var (
+			expectedGen   int64
+			existingGraph *types.ProjectKnowledgeGraph
+		)
+		rec, err := ic.knowledge.Load(pol.WorkspaceHash)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("load existing knowledge graph: %w", err)
+			}
+		} else if rec != nil {
+			expectedGen = rec.Generation
+			existingGraph = rec.Graph
+		}
+		wasFirstPublish := rec == nil || rec.Graph == nil
+
+		backfill := ic.collectBackfillCollabArtifactFree(sb, pol.CanonicalWorkspace)
+		gitSnap := collectGitCodeChangeSnapshot(ctx, sb)
+		ic.runOnAfterInitialBackfillCollect()
+
+		synced, err := intel.SyncGraph(ctx, sb, existingGraph, intel.SyncOptions{
+			WorkspaceHash: pol.WorkspaceHash,
+			WorkspacePath: pol.CanonicalWorkspace,
+			VerifyContent: verifyContent,
+			ForceFull:     forceFull,
+			MaxFiles:      maxFiles,
+		})
+		if err != nil {
+			return nil, err
+		}
+		applyBackfillCollabToGraph(sb, synced, backfill)
+		applyGitCodeChangeSnapshotToGraph(sb, synced, gitSnap)
+		intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, sb)
+		intel.PurgeDeniedPaths(synced, sb)
+
+		committed, err := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
+		if err == nil {
+			if wasFirstPublish {
+				committed = ic.reconcileDecisionsAfterFirstGraphPublish(pol, sb, committed)
+			}
+			return committed, nil
+		}
+		if errors.Is(err, session.ErrKnowledgeGenerationMismatch) && attempt+1 < maxAttempts {
+			continue
+		}
 		return nil, err
 	}
-	applyBackfillCollabToGraph(sb, synced, backfill)
-	applyGitCodeChangeSnapshotToGraph(sb, synced, gitSnap)
-	intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, sb)
-	intel.PurgeDeniedPaths(synced, sb)
-
-	committed, err := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
-	if err != nil {
-		return nil, err
-	}
-	if wasFirstPublish {
-		committed = ic.reconcileDecisionsAfterFirstGraphPublish(pol, sb, committed)
-	}
-	return committed, nil
+	return nil, session.ErrKnowledgeGenerationMismatch
 }
 
 func (ic *intelCoordinator) projectSync(
@@ -380,6 +394,18 @@ func (ic *intelCoordinator) projectInvalidate(
 	return resp, nil
 }
 
+func graphHasDecisionNodes(graph *types.ProjectKnowledgeGraph) bool {
+	if graph == nil || len(graph.Nodes) == 0 {
+		return false
+	}
+	for _, n := range graph.Nodes {
+		if n.Kind == types.NodeDecision {
+			return true
+		}
+	}
+	return false
+}
+
 func needsCrossSessionQuery(kind types.GraphQueryKind) bool {
 	switch kind {
 	case types.QueryDecisionsForScope, types.QueryPriorFindingsForScope, types.QueryOpenTasksForScope:
@@ -427,12 +453,16 @@ func (ic *intelCoordinator) projectQuery(
 	}
 
 	var crossRefs []types.CrossSessionRef
-	if needsCrossSessionQuery(req.QueryKind) {
+	needsCross := needsCrossSessionQuery(req.QueryKind)
+	hasDecisionNodes := graphHasDecisionNodes(graph)
+	if needsCross || hasDecisionNodes {
 		refs, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(sb, pol.CanonicalWorkspace)
-		crossRefs = refs
+		if needsCross {
+			crossRefs = refs
+		}
 		warnings = appendUniqueWarnings(warnings, refWarns...)
-		if graph != nil && req.QueryKind == types.QueryDecisionsForScope {
-			if suppressInvalidAuthoritativeDecisionNodes(graph, crossRefs, authDecNodeIDs, authAuditIDs) > 0 {
+		if hasDecisionNodes {
+			if suppressInvalidAuthoritativeDecisionNodes(graph, refs, authDecNodeIDs, authAuditIDs) > 0 {
 				s := intel.SummarizeGraph(graph)
 				summary = &s
 			}
@@ -513,67 +543,81 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 		return nil, nil, errors.New("graph sandbox deny policy digest mismatch")
 	}
 
+	const maxAttempts = 3
 	var (
-		expectedGen   int64
-		existingGraph *types.ProjectKnowledgeGraph
-		warnings      []string
+		warnings   []string
+		lastSynced *types.ProjectKnowledgeGraph
 	)
-	rec, err := ic.knowledge.Load(pol.WorkspaceHash)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, nil, fmt.Errorf("load knowledge graph: %w", err)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
 		}
-	} else if rec != nil {
-		expectedGen = rec.Generation
-		existingGraph = rec.Graph
-		if rec.Graph != nil && rec.Graph.DenyPolicyDigest == liveDigest {
-			cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
-			return &cloned, nil, nil
-		}
-	}
 
-	backfill := ic.collectBackfillCollabArtifactFree(graphSB, pol.CanonicalWorkspace)
-	gitSnap := collectGitCodeChangeSnapshot(ctx, graphSB)
-	ic.runOnAfterInitialBackfillCollect()
-	if (len(backfill.decisions) > 0 || len(backfill.findings) > 0 || len(backfill.tasks) > 0) && rec != nil {
-		// Re-load generation after scanning sessions/collabs so CAS window excludes cross-session disk reads.
-		if refreshed, rerr := ic.knowledge.Load(pol.WorkspaceHash); rerr == nil && refreshed != nil {
-			expectedGen = refreshed.Generation
-			existingGraph = refreshed.Graph
-			if refreshed.Graph != nil && refreshed.Graph.DenyPolicyDigest == liveDigest {
-				cloned := types.CloneProjectKnowledgeGraph(*refreshed.Graph)
-				return &cloned, nil, nil
+		// Always bind expectedGen BEFORE scanning collab/session state so any concurrent
+		// decision publication (generation N -> N+1) triggers CAS mismatch + fresh re-collect
+		// instead of being overwritten by a stale backfill snapshot.
+		var (
+			expectedGen   int64
+			existingGraph *types.ProjectKnowledgeGraph
+		)
+		rec, err := ic.knowledge.Load(pol.WorkspaceHash)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, nil, fmt.Errorf("load knowledge graph: %w", err)
+			}
+		} else if rec != nil {
+			expectedGen = rec.Generation
+			existingGraph = rec.Graph
+			if rec.Graph != nil && rec.Graph.DenyPolicyDigest == liveDigest {
+				cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
+				if graphHasDecisionNodes(&cloned) {
+					refs, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(graphSB, pol.CanonicalWorkspace)
+					warnings = appendUniqueWarnings(warnings, refWarns...)
+					suppressInvalidAuthoritativeDecisionNodes(&cloned, refs, authDecNodeIDs, authAuditIDs)
+				}
+				return &cloned, warnings, nil
 			}
 		}
-	}
-	wasFirstPublish := existingGraph == nil
 
-	synced, err := intel.SyncGraph(ctx, graphSB, existingGraph, intel.SyncOptions{
-		WorkspaceHash: pol.WorkspaceHash,
-		WorkspacePath: pol.CanonicalWorkspace,
-		VerifyContent: true,
-		MaxFiles:      transport.DefaultProjectMaxFiles,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("sync knowledge graph for audit context: %w", err)
-	}
-	applyBackfillCollabToGraph(graphSB, synced, backfill)
-	applyGitCodeChangeSnapshotToGraph(graphSB, synced, gitSnap)
-	intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, graphSB)
-	intel.PurgeDeniedPaths(synced, graphSB)
-	committed, cerr := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
-	if cerr != nil {
+		backfill := ic.collectBackfillCollabArtifactFree(graphSB, pol.CanonicalWorkspace)
+		gitSnap := collectGitCodeChangeSnapshot(ctx, graphSB)
+		ic.runOnAfterInitialBackfillCollect()
+		wasFirstPublish := existingGraph == nil
+
+		synced, err := intel.SyncGraph(ctx, graphSB, existingGraph, intel.SyncOptions{
+			WorkspaceHash: pol.WorkspaceHash,
+			WorkspacePath: pol.CanonicalWorkspace,
+			VerifyContent: true,
+			MaxFiles:      transport.DefaultProjectMaxFiles,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("sync knowledge graph for audit context: %w", err)
+		}
+		applyBackfillCollabToGraph(graphSB, synced, backfill)
+		applyGitCodeChangeSnapshotToGraph(graphSB, synced, gitSnap)
+		intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, graphSB)
+		intel.PurgeDeniedPaths(synced, graphSB)
+		lastSynced = synced
+
+		committed, cerr := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
+		if cerr == nil {
+			if wasFirstPublish {
+				committed = ic.reconcileDecisionsAfterFirstGraphPublish(pol, graphSB, committed)
+			}
+			return committed.Graph, warnings, nil
+		}
 		if errors.Is(cerr, session.ErrKnowledgeGenerationMismatch) {
-			// Concurrent sync or invalidation won CAS; never overwrite it, use the live deny-filtered snapshot in memory.
+			if attempt+1 < maxAttempts {
+				continue
+			}
+			// Concurrent sync or invalidation won CAS across all bounded retries; never overwrite it,
+			// use the live deny-filtered snapshot in memory.
 			warnings = appendUniqueWarnings(warnings, "knowledge graph updated concurrently during audit prep; using fresh in-memory deny-filtered snapshot")
-			return synced, warnings, nil
+			return lastSynced, warnings, nil
 		}
 		return nil, nil, fmt.Errorf("commit knowledge graph for audit context: %w", cerr)
 	}
-	if wasFirstPublish {
-		committed = ic.reconcileDecisionsAfterFirstGraphPublish(pol, graphSB, committed)
-	}
-	return committed.Graph, warnings, nil
+	return lastSynced, warnings, nil
 }
 
 func (ic *intelCoordinator) projectUnderstand(

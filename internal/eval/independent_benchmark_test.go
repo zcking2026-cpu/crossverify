@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"math"
 	"os"
@@ -1024,6 +1025,365 @@ func TestIndependentArchitectureInsightPrecisionAndSymmetry(t *testing.T) {
 	if !matchesIndependentTarget(targets[0], []types.DiscoveryOpportunity{validArch}, types.ProjectUnderstanding{}) {
 		t.Fatalf("expected architecture-lens opportunity to match architecture_insight target")
 	}
+}
+
+func TestIndependentLiveSliceAndRegressionPathContainment(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	srcFixture := filepath.Join(repoRoot, "testdata", "benchmarks_independent", "01_go_invoice_service")
+	srcOracle01 := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles", "01_go_invoice_service.json")
+	oracle01Bytes, err := os.ReadFile(srcOracle01)
+	if err != nil {
+		t.Fatalf("read oracle 01: %v", err)
+	}
+
+	writeFile := func(t *testing.T, p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	setupMinimalSuite := func(t *testing.T, manifest06 IndependentProjectManifest) (indDir, oracleDir string) {
+		t.Helper()
+		suiteRoot := t.TempDir()
+		indDir = filepath.Join(suiteRoot, "benchmarks_independent")
+		oracleDir = filepath.Join(suiteRoot, "benchmarks_independent_oracles")
+		if err := copyDirRecursive(srcFixture, filepath.Join(indDir, "01_go_invoice_service")); err != nil {
+			t.Fatalf("copy fixture 01: %v", err)
+		}
+		if err := os.MkdirAll(oracleDir, 0o755); err != nil {
+			t.Fatalf("mkdir oracleDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(oracleDir, "01_go_invoice_service.json"), oracle01Bytes, 0o600); err != nil {
+			t.Fatalf("write oracle 01: %v", err)
+		}
+		raw06, err := json.MarshalIndent(manifest06, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal manifest 06: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(oracleDir, "06_live_crossverify_core_packages.json"), raw06, 0o600); err != nil {
+			t.Fatalf("write oracle 06: %v", err)
+		}
+		return indDir, oracleDir
+	}
+
+	t.Run("rejects_out_of_root_live_packages_before_copy_or_write", func(t *testing.T) {
+		parentDir := t.TempDir()
+		outsidePkgDir := filepath.Join(parentDir, "outside_pkg")
+		writeFile(t, filepath.Join(outsidePkgDir, "secret.go"), "package outside\n\nconst Secret = \"DO_NOT_COPY\"\n")
+
+		liveRepoDir := filepath.Join(parentDir, "repo")
+		goModPath := filepath.Join(liveRepoDir, "go.mod")
+		writeFile(t, goModPath, "module example.com/live\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(liveRepoDir, "internal", "pathutil", "pathutil.go"), "package pathutil\n\nfunc Clean(p string) string { return p }\n")
+
+		cases := []struct {
+			name string
+			pkgs []string
+		}{
+			{name: "parent_traversal", pkgs: []string{"../outside_pkg"}},
+			{name: "nested_traversal", pkgs: []string{"internal/../../outside_pkg"}},
+			{name: "absolute_path", pkgs: []string{outsidePkgDir}},
+			{name: "workspace_root_dot", pkgs: []string{"."}},
+			{name: "empty_entry", pkgs: []string{""}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				isolatedTmp := t.TempDir()
+				t.Setenv("TMP", isolatedTmp)
+				t.Setenv("TEMP", isolatedTmp)
+				t.Setenv("TMPDIR", isolatedTmp)
+
+				manifest := IndependentProjectManifest{
+					ProjectID:            "06_live_crossverify_core_packages",
+					Language:             "go",
+					SourceKind:           "live_go_slice",
+					LivePackages:         tc.pkgs,
+					ControlFiles:         []string{"internal/pathutil/pathutil.go"},
+					ImpactTargetFiles:    []string{"internal/pathutil/pathutil.go"},
+					RegressionTargetFile: "internal/pathutil/pathutil.go",
+				}
+				indDir, _ := setupMinimalSuite(t, manifest)
+
+				if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, liveRepoDir); err == nil {
+					t.Fatalf("expected out-of-root live_packages %v to fail closed, got nil", tc.pkgs)
+				} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+					t.Fatalf("expected errUnsafeBenchmarkPath for live_packages %v, got: %v", tc.pkgs, err)
+				}
+				if _, err := materializeLiveGoSlice(liveRepoDir, goModPath, tc.pkgs); err == nil {
+					t.Fatalf("expected materializeLiveGoSlice(%v) to fail closed, got nil", tc.pkgs)
+				} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+					t.Fatalf("expected errUnsafeBenchmarkPath from materializeLiveGoSlice(%v), got: %v", tc.pkgs, err)
+				}
+				if _, err := os.Stat(filepath.Join(isolatedTmp, "outside_pkg")); !os.IsNotExist(err) {
+					t.Fatalf("expected nothing written to %s, stat err=%v", filepath.Join(isolatedTmp, "outside_pkg"), err)
+				}
+				if matches, gerr := filepath.Glob(filepath.Join(isolatedTmp, "cv-ind-live-*")); gerr != nil || len(matches) > 0 {
+					t.Fatalf("expected invalid live_packages to fail before creating temp live slice dir, got matches=%v err=%v", matches, gerr)
+				}
+			})
+		}
+
+		t.Run("symlinked_live_package_rejected", func(t *testing.T) {
+			linkPkg := filepath.Join(liveRepoDir, "internal", "escaped_link")
+			if serr := os.Symlink(outsidePkgDir, linkPkg); serr != nil {
+				t.Skipf("symlink unavailable: %v", serr)
+			}
+			defer os.Remove(linkPkg)
+
+			if _, err := materializeLiveGoSlice(liveRepoDir, goModPath, []string{"internal/escaped_link"}); err == nil {
+				t.Fatalf("expected symlinked live_packages dir to fail closed, got nil")
+			} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+				t.Fatalf("expected errUnsafeBenchmarkPath for symlinked live package, got: %v", err)
+			}
+		})
+	})
+
+	t.Run("rejects_out_of_root_regression_target_file_and_leaves_sentinel_untouched", func(t *testing.T) {
+		parentDir := t.TempDir()
+		sentinelPath := filepath.Join(parentDir, "outside_sentinel.go")
+		const sentinelContent = "package outside\n\nconst Sentinel = \"UNTOUCHED_SENTINEL\"\n"
+		writeFile(t, sentinelPath, sentinelContent)
+
+		sliceDir := filepath.Join(parentDir, "slice")
+		writeFile(t, filepath.Join(sliceDir, "go.mod"), "module example.com/live\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(sliceDir, "internal", "pathutil", "pathutil.go"), "package pathutil\n\nfunc Clean(p string) string { return p }\n")
+		oracleDir := filepath.Join(parentDir, "oracles")
+		if err := os.MkdirAll(oracleDir, 0o755); err != nil {
+			t.Fatalf("mkdir oracleDir: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name   string
+			target string
+		}{
+			{name: "relative_parent_escape", target: "../outside_sentinel.go"},
+			{name: "absolute_sentinel_path", target: sentinelPath},
+			{name: "workspace_root_dot", target: "."},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				manifest := IndependentProjectManifest{
+					ProjectID:            "06_live_crossverify_core_packages",
+					Language:             "go",
+					SourceKind:           "live_go_slice",
+					LivePackages:         []string{"internal/pathutil"},
+					ControlFiles:         []string{"internal/pathutil/pathutil.go"},
+					ImpactTargetFiles:    []string{"internal/pathutil/pathutil.go"},
+					RegressionTargetFile: tc.target,
+				}
+				if _, err := evaluateMaterializedLiveGoSlice(context.Background(), sliceDir, oracleDir, manifest); err == nil {
+					t.Fatalf("expected out-of-root regression_target_file %q to fail closed, got nil", tc.target)
+				} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+					t.Fatalf("expected errUnsafeBenchmarkPath for regression_target_file %q, got: %v", tc.target, err)
+				}
+				got, err := os.ReadFile(sentinelPath)
+				if err != nil {
+					t.Fatalf("read sentinel file: %v", err)
+				}
+				if string(got) != sentinelContent {
+					t.Fatalf("outside sentinel file was modified! got:\n%s\nwant:\n%s", string(got), sentinelContent)
+				}
+			})
+		}
+
+		// Also verify end-to-end RunIndependentIntelligenceBenchmark when temp live slice is created inside parentDir.
+		t.Run("end_to_end_live_benchmark_leaves_parent_sentinel_untouched", func(t *testing.T) {
+			t.Setenv("TMP", parentDir)
+			t.Setenv("TEMP", parentDir)
+			t.Setenv("TMPDIR", parentDir)
+
+			liveRepoDir := filepath.Join(t.TempDir(), "repo")
+			writeFile(t, filepath.Join(liveRepoDir, "go.mod"), "module example.com/live\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(liveRepoDir, "internal", "pathutil", "pathutil.go"), "package pathutil\n\nfunc Clean(p string) string { return p }\n")
+
+			manifest := IndependentProjectManifest{
+				ProjectID:            "06_live_crossverify_core_packages",
+				Language:             "go",
+				SourceKind:           "live_go_slice",
+				LivePackages:         []string{"internal/pathutil"},
+				ControlFiles:         []string{"internal/pathutil/pathutil.go"},
+				ImpactTargetFiles:    []string{"internal/pathutil/pathutil.go"},
+				RegressionTargetFile: "../outside_sentinel.go",
+			}
+			indDir, _ := setupMinimalSuite(t, manifest)
+
+			if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, liveRepoDir); err == nil {
+				t.Fatalf("expected end-to-end live benchmark with ../outside_sentinel.go to fail closed, got nil")
+			} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+				t.Fatalf("expected errUnsafeBenchmarkPath from end-to-end live benchmark, got: %v", err)
+			}
+			got, err := os.ReadFile(sentinelPath)
+			if err != nil {
+				t.Fatalf("read sentinel file: %v", err)
+			}
+			if string(got) != sentinelContent {
+				t.Fatalf("outside sentinel file was modified during end-to-end run! got:\n%s\nwant:\n%s", string(got), sentinelContent)
+			}
+		})
+	})
+
+	t.Run("rejects_missing_directory_and_symlinked_regression_target_file", func(t *testing.T) {
+		parentDir := t.TempDir()
+		sentinelPath := filepath.Join(parentDir, "outside_sentinel.go")
+		const sentinelContent = "package outside\n\nconst Sentinel = \"SYMLINK_UNTOUCHED\"\n"
+		writeFile(t, sentinelPath, sentinelContent)
+
+		sliceDir := filepath.Join(parentDir, "slice")
+		const insideContent = "package pathutil\n\nfunc Clean(p string) string { return p }\n"
+		insideFile := filepath.Join(sliceDir, "internal", "pathutil", "pathutil.go")
+		writeFile(t, filepath.Join(sliceDir, "go.mod"), "module example.com/live\n\ngo 1.24\n")
+		writeFile(t, insideFile, insideContent)
+
+		oracleDir := filepath.Join(parentDir, "oracles")
+		if err := os.MkdirAll(oracleDir, 0o755); err != nil {
+			t.Fatalf("mkdir oracleDir: %v", err)
+		}
+
+		baseManifest := func(target string) IndependentProjectManifest {
+			return IndependentProjectManifest{
+				ProjectID:            "06_live_crossverify_core_packages",
+				Language:             "go",
+				SourceKind:           "live_go_slice",
+				LivePackages:         []string{"internal/pathutil"},
+				ControlFiles:         []string{"internal/pathutil/pathutil.go"},
+				ImpactTargetFiles:    []string{"internal/pathutil/pathutil.go"},
+				RegressionTargetFile: target,
+			}
+		}
+
+		t.Run("missing_file", func(t *testing.T) {
+			if _, err := evaluateMaterializedLiveGoSlice(context.Background(), sliceDir, oracleDir, baseManifest("internal/pathutil/missing.go")); err == nil {
+				t.Fatalf("expected missing regression_target_file to fail closed, got nil")
+			} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+				t.Fatalf("expected errUnsafeBenchmarkPath for missing regression_target_file, got: %v", err)
+			}
+		})
+
+		t.Run("directory_target", func(t *testing.T) {
+			if _, err := evaluateMaterializedLiveGoSlice(context.Background(), sliceDir, oracleDir, baseManifest("internal/pathutil")); err == nil {
+				t.Fatalf("expected directory regression_target_file to fail closed, got nil")
+			} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+				t.Fatalf("expected errUnsafeBenchmarkPath for directory regression_target_file, got: %v", err)
+			}
+		})
+
+		t.Run("symlink_pointing_outside", func(t *testing.T) {
+			linkPath := filepath.Join(sliceDir, "internal", "pathutil", "link_outside.go")
+			if serr := os.Symlink(sentinelPath, linkPath); serr != nil {
+				t.Skipf("symlink unavailable: %v", serr)
+			}
+			defer os.Remove(linkPath)
+
+			if _, err := evaluateMaterializedLiveGoSlice(context.Background(), sliceDir, oracleDir, baseManifest("internal/pathutil/link_outside.go")); err == nil {
+				t.Fatalf("expected outward symlink regression_target_file to fail closed, got nil")
+			} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+				t.Fatalf("expected errUnsafeBenchmarkPath for outward symlink, got: %v", err)
+			}
+			got, err := os.ReadFile(sentinelPath)
+			if err != nil {
+				t.Fatalf("read sentinel: %v", err)
+			}
+			if string(got) != sentinelContent {
+				t.Fatalf("outside sentinel modified via symlink! got:\n%s", string(got))
+			}
+		})
+
+		t.Run("symlink_pointing_inside", func(t *testing.T) {
+			linkPath := filepath.Join(sliceDir, "internal", "pathutil", "link_inside.go")
+			if serr := os.Symlink(insideFile, linkPath); serr != nil {
+				t.Skipf("symlink unavailable: %v", serr)
+			}
+			defer os.Remove(linkPath)
+
+			if _, err := evaluateMaterializedLiveGoSlice(context.Background(), sliceDir, oracleDir, baseManifest("internal/pathutil/link_inside.go")); err == nil {
+				t.Fatalf("expected in-workspace symlink regression_target_file to fail closed, got nil")
+			} else if !errors.Is(err, errUnsafeBenchmarkPath) {
+				t.Fatalf("expected errUnsafeBenchmarkPath for in-workspace symlink, got: %v", err)
+			}
+			got, err := os.ReadFile(insideFile)
+			if err != nil {
+				t.Fatalf("read inside file: %v", err)
+			}
+			if string(got) != insideContent {
+				t.Fatalf("inside target file modified via symlink! got:\n%s", string(got))
+			}
+		})
+	})
+
+	t.Run("runRegressionDetectionProbe_enforces_fixture_containment", func(t *testing.T) {
+		parentDir := t.TempDir()
+		sentinelPath := filepath.Join(parentDir, "outside_fixture_sentinel.go")
+		const sentinelContent = "package outside\n\nfunc Keep() string { return \"KEEP\" }\n"
+		writeFile(t, sentinelPath, sentinelContent)
+
+		wsDir := filepath.Join(parentDir, "ws")
+		insideFile := filepath.Join(wsDir, "pkg", "money", "money.go")
+		const insideContent = "package money\n\nfunc Keep() string { return \"KEEP\" }\n"
+		writeFile(t, insideFile, insideContent)
+
+		sb, err := sandbox.New(wsDir, nil, nil)
+		if err != nil {
+			t.Fatalf("sandbox.New: %v", err)
+		}
+		baseGraph := &types.ProjectKnowledgeGraph{WorkspaceHash: "test-reg-containment"}
+
+		// Out-of-root relative traversal leaves sentinel untouched.
+		detected, err := runRegressionDetectionProbe(context.Background(), wsDir, sb, baseGraph, map[string]bool{}, IndependentRegressionSpec{
+			ID:         "REG-ESCAPE",
+			File:       "../outside_fixture_sentinel.go",
+			OldSnippet: `return "KEEP"`,
+			NewSnippet: `panic("mutated")`,
+		})
+		if detected || err == nil || !errors.Is(err, errUnsafeBenchmarkPath) {
+			t.Fatalf("expected errUnsafeBenchmarkPath for escaping reg.File, got detected=%v err=%v", detected, err)
+		}
+		got, rerr := os.ReadFile(sentinelPath)
+		if rerr != nil {
+			t.Fatalf("read sentinel: %v", rerr)
+		}
+		if string(got) != sentinelContent {
+			t.Fatalf("outside fixture sentinel modified! got:\n%s", string(got))
+		}
+
+		// Missing file fails closed cleanly.
+		if detected, err := runRegressionDetectionProbe(context.Background(), wsDir, sb, baseGraph, map[string]bool{}, IndependentRegressionSpec{
+			ID:         "REG-MISSING",
+			File:       "pkg/money/missing.go",
+			OldSnippet: `return "KEEP"`,
+			NewSnippet: `panic("mutated")`,
+		}); detected || err == nil || !errors.Is(err, errUnsafeBenchmarkPath) {
+			t.Fatalf("expected errUnsafeBenchmarkPath for missing reg.File, got detected=%v err=%v", detected, err)
+		}
+
+		// Symlinked reg.File fails closed cleanly and leaves target untouched.
+		linkPath := filepath.Join(wsDir, "pkg", "money", "link.go")
+		if serr := os.Symlink(insideFile, linkPath); serr != nil {
+			t.Skipf("symlink unavailable: %v", serr)
+		}
+		defer os.Remove(linkPath)
+		if detected, err := runRegressionDetectionProbe(context.Background(), wsDir, sb, baseGraph, map[string]bool{}, IndependentRegressionSpec{
+			ID:         "REG-SYMLINK",
+			File:       "pkg/money/link.go",
+			OldSnippet: `return "KEEP"`,
+			NewSnippet: `panic("mutated")`,
+		}); detected || err == nil || !errors.Is(err, errUnsafeBenchmarkPath) {
+			t.Fatalf("expected errUnsafeBenchmarkPath for symlinked reg.File, got detected=%v err=%v", detected, err)
+		}
+		gotInside, rerr := os.ReadFile(insideFile)
+		if rerr != nil {
+			t.Fatalf("read inside file: %v", rerr)
+		}
+		if string(gotInside) != insideContent {
+			t.Fatalf("inside file modified via symlinked reg.File! got:\n%s", string(gotInside))
+		}
+	})
 }
 
 func copyDirRecursive(srcDir, dstDir string) error {

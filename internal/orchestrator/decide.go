@@ -403,12 +403,23 @@ func isInlineCitationRef(raw string) bool {
 	return low == "inline" || strings.HasPrefix(low, "inline:")
 }
 
+func isStructuredEvidenceIDRef(raw string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "`\"'")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" || strings.ContainsAny(trimmed, "/\\ \t\r\n") {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	return (strings.HasPrefix(low, "ev_") && len(low) > len("ev_")) ||
+		(strings.HasPrefix(low, "evd_") && len(low) > len("evd_"))
+}
+
 // resolveCollabEvidenceRefPaths resolves evidence references against evByID.
-// When preserveUnresolved is true (used for proposal/decision evidence citations),
-// non-file or unknown evidence refs are preserved verbatim (or as "inline:unresolved")
-// so strict decision validators fail closed. When preserveUnresolved is false
-// (used for FindingEnrichment evidence refs), plain prose / unknown refs are ignored
-// unless explicitly marked inline:....
+// When preserveUnresolved is true (used for decision finding/proposal evidence citations),
+// non-file or unknown evidence refs are preserved (with dangling structured evidence IDs
+// mapped to "inline:unresolved") so strict decision validators fail closed. When
+// preserveUnresolved is false (used for standalone FindingEnrichment cross-session refs),
+// plain prose / unknown refs are ignored unless explicitly marked inline:....
 func resolveCollabEvidenceRefPaths(
 	refs []string,
 	evByID map[string]types.EvidenceReference,
@@ -430,7 +441,15 @@ func resolveCollabEvidenceRefPaths(
 			}
 			continue
 		}
-		if preserveUnresolved || isInlineCitationRef(trimmed) {
+		if preserveUnresolved {
+			if isStructuredEvidenceIDRef(trimmed) {
+				out = append(out, "inline:unresolved")
+			} else {
+				out = append(out, trimmed)
+			}
+			continue
+		}
+		if isInlineCitationRef(trimmed) {
 			out = append(out, trimmed)
 		}
 	}
@@ -443,7 +462,31 @@ func buildDecisionCandidatePathResolver(
 	sess *persistence.Session,
 	cs *persistence.CollabState,
 ) *decisionCandidatePathResolver {
-	evByID, evPathsByFinding := buildCollabEvidenceLookup(cs)
+	evByID := map[string]types.EvidenceReference{}
+	evStrictPathsByFinding := map[string][]string{}
+	if cs != nil {
+		for _, ev := range cs.Evidence {
+			id := strings.TrimSpace(ev.ID)
+			if id != "" {
+				evByID[id] = ev
+			}
+			var evPath string
+			if p := strings.TrimSpace(ev.Path); p != "" {
+				evPath = p
+			} else if ev.Kind != types.EvidenceVerifyCommand && ev.Kind != types.EvidenceReviewRound {
+				evPath = "inline:unresolved"
+			}
+			if evPath == "" {
+				continue
+			}
+			for _, fid := range ev.FindingIDs {
+				fid = strings.TrimSpace(fid)
+				if fid != "" {
+					evStrictPathsByFinding[fid] = append(evStrictPathsByFinding[fid], evPath)
+				}
+			}
+		}
+	}
 	sessLocByFindingID := collectSessionFindingLocations(sess)
 
 	enrPathsByAnyID := map[string][]string{}
@@ -460,28 +503,33 @@ func buildDecisionCandidatePathResolver(
 			if fid == "" {
 				continue
 			}
+			rawID := strings.TrimSpace(enr.Lineage.RawID)
+			dispID := strings.TrimSpace(enr.Lineage.DisplayID)
 			var paths []string
 			paths = append(paths, enr.AffectedFiles...)
 			if loc := strings.TrimSpace(enr.Lineage.ClaimLocation); loc != "" {
 				paths = append(paths, loc)
 			}
-			paths = append(paths, resolveCollabEvidenceRefPaths(enr.EvidenceRefs, evByID, false)...)
-			paths = append(paths, evPathsByFinding[fid]...)
-			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" && rawID != fid {
-				paths = append(paths, evPathsByFinding[rawID]...)
+			paths = append(paths, resolveCollabEvidenceRefPaths(enr.EvidenceRefs, evByID, true)...)
+			paths = append(paths, evStrictPathsByFinding[fid]...)
+			if rawID != "" && rawID != fid {
+				paths = append(paths, evStrictPathsByFinding[rawID]...)
+			}
+			if dispID != "" && dispID != fid && dispID != rawID {
+				paths = append(paths, evStrictPathsByFinding[dispID]...)
 			}
 			if len(paths) == 0 {
 				if loc := sessLocByFindingID[fid]; loc != "" {
 					paths = append(paths, loc)
-				} else if loc := sessLocByFindingID[strings.TrimSpace(enr.Lineage.RawID)]; loc != "" {
+				} else if loc := sessLocByFindingID[rawID]; loc != "" {
 					paths = append(paths, loc)
 				}
 			}
 			enrPathsByAnyID[fid] = paths
-			if rawID := strings.TrimSpace(enr.Lineage.RawID); rawID != "" && rawID != fid {
+			if rawID != "" && rawID != fid {
 				enrPathsByAnyID[rawID] = append(enrPathsByAnyID[rawID], paths...)
 			}
-			if dispID := strings.TrimSpace(enr.Lineage.DisplayID); dispID != "" && dispID != fid && dispID != strings.TrimSpace(enr.Lineage.RawID) {
+			if dispID != "" && dispID != fid && dispID != rawID {
 				enrPathsByAnyID[dispID] = append(enrPathsByAnyID[dispID], paths...)
 			}
 		}
@@ -502,12 +550,15 @@ func buildDecisionCandidatePathResolver(
 				}
 				continue
 			}
+			var fallback []string
 			if loc := sessLocByFindingID[fid]; loc != "" {
-				out = append(out, loc)
-				continue
+				fallback = append(fallback, loc)
 			}
-			if ps := evPathsByFinding[fid]; len(ps) > 0 {
-				out = append(out, ps...)
+			if ps := evStrictPathsByFinding[fid]; len(ps) > 0 {
+				fallback = append(fallback, ps...)
+			}
+			if len(fallback) > 0 {
+				out = append(out, fallback...)
 				continue
 			}
 			out = append(out, "inline:unresolved")
