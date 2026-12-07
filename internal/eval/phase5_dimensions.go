@@ -757,6 +757,9 @@ func runPhase512DConfigB(ctx context.Context, fix BenchmarkFixture) (ConfigRunMe
 		WaitSeconds:    &waitSec,
 		IdempotencyKey: "p5-12d-b-start",
 	}, "", nil)
+	if err == nil {
+		resp, err = waitForBenchmarkAuditTerminal(ctx, svc, resp)
+	}
 	elapsedMs := time.Since(startTime).Milliseconds()
 	if err != nil {
 		return ConfigRunMetrics{}, err
@@ -860,6 +863,9 @@ func runPhase512DConfigC(ctx context.Context, fix12D labeled12DFixture) (ConfigR
 		WaitSeconds:    &waitSec,
 		IdempotencyKey: "p5-12d-c-start",
 	}, "", nil)
+	if err == nil {
+		startResp, err = waitForBenchmarkAuditTerminal(ctx, svc, startResp)
+	}
 	if err != nil {
 		return ConfigRunMetrics{}, nil, fmt.Errorf("StartAudit: %w", err)
 	}
@@ -1112,6 +1118,9 @@ func runPhase512DConfigC(ctx context.Context, fix12D labeled12DFixture) (ConfigR
 		WaitSeconds:    &waitSec,
 		IdempotencyKey: "p5-12d-rerev",
 	}, "", nil)
+	if err == nil {
+		reRevResp, err = waitForBenchmarkAuditTerminal(ctx, svc, reRevResp)
+	}
 	if err != nil {
 		return ConfigRunMetrics{}, nil, fmt.Errorf("re-review StartAudit: %w", err)
 	}
@@ -2226,6 +2235,9 @@ func CallUpstream(url string) error {
 		WaitSeconds:    &waitSec,
 		IdempotencyKey: "p5-conflict-start",
 	}, "", nil)
+	if err == nil {
+		resp, err = waitForBenchmarkAuditTerminal(ctx, svc, resp)
+	}
 	if err != nil {
 		return ConflictBenchmarkDetails{}, fmt.Errorf("StartAudit(conflict benchmark): %w", err)
 	}

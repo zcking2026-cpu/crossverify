@@ -298,6 +298,22 @@ func runConfigA(fix BenchmarkFixture) ConfigRunMetrics {
 	})
 }
 
+func waitForBenchmarkAuditTerminal(
+	ctx context.Context,
+	svc *orchestrator.Service,
+	resp *transport.AuditResponse,
+) (*transport.AuditResponse, error) {
+	const maxPolls = 6
+	for poll := 0; resp != nil && resp.Status == types.JobRunning && poll < maxPolls; poll++ {
+		next, err := svc.GetStatus(ctx, resp.AuditID, matchedReplayWaitSeconds, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp = next
+	}
+	return resp, nil
+}
+
 func runConfigB(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, error) {
 	tmpRoot, err := os.MkdirTemp("", "cv-bench-b-*")
 	if err != nil {
@@ -338,6 +354,9 @@ func runConfigB(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 		WaitSeconds:    &waitSec,
 		IdempotencyKey: "bench-b-start-" + fix.Archetype,
 	}, "", nil)
+	if err == nil {
+		resp, err = waitForBenchmarkAuditTerminal(ctx, svc, resp)
+	}
 	elapsedMs := time.Since(startTime).Milliseconds()
 	if err != nil {
 		return ConfigRunMetrics{}, err
@@ -444,6 +463,9 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 		WaitSeconds:    &waitSec,
 		IdempotencyKey: "bench-c-start-" + fix.Archetype,
 	}, "", nil)
+	if err == nil {
+		startResp, err = waitForBenchmarkAuditTerminal(ctx, svc, startResp)
+	}
 	if err != nil {
 		return ConfigRunMetrics{}, fmt.Errorf("StartAudit(baseline_id): %w", err)
 	}
@@ -732,6 +754,9 @@ func runConfigC(ctx context.Context, fix BenchmarkFixture) (ConfigRunMetrics, er
 		WaitSeconds:    &waitSec,
 		IdempotencyKey: "bench-c-rerev-" + fix.Archetype,
 	}, "", nil)
+	if err == nil {
+		reRevResp, err = waitForBenchmarkAuditTerminal(ctx, svc, reRevResp)
+	}
 	if err != nil {
 		return ConfigRunMetrics{}, fmt.Errorf("StartAudit(re-review): %w", err)
 	}
