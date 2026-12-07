@@ -829,8 +829,8 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			}
 		}
 
-		budgetEnforced := (req.CostLedger != nil && req.CostLedger.BudgetUSD() > 0) ||
-			(req.SecondaryCostLedger != nil && req.SecondaryCostLedger.BudgetUSD() > 0)
+		activeLedgers := DeduplicateCostLedgers(req.CostLedger, req.SecondaryCostLedger, req.AdditionalCostLedgers)
+		budgetEnforced := AnyLedgerHasBudget(activeLedgers)
 		if budgetEnforced && (!hasPricing || (adapter.Type() != config.ProviderTypeOllama && !pricing.IsConfigured())) {
 			return failOutcome(fmt.Errorf("%w: model %q (%s) has no configured pricing under active cost budget", ErrUnknownModelPricing, req.Target.Alias, req.Target.Model))
 		}
@@ -920,10 +920,11 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			AttemptID:           req.AttemptID,
 			ReviewerAlias:       req.ReviewerAlias,
 			Phase:               fmt.Sprintf("round_%d_turn_%d", req.Round, turn),
-			Breaker:             m.breakerFor(adapter),
-			Ledger:              req.CostLedger,
-			SecondaryLedger:     req.SecondaryCostLedger,
-			Bound:               bound,
+			Breaker:               m.breakerFor(adapter),
+			Ledger:                req.CostLedger,
+			SecondaryLedger:       req.SecondaryCostLedger,
+			AdditionalCostLedgers: req.AdditionalCostLedgers,
+			Bound:                 bound,
 			Pricing:             effPricing,
 			BudgetEnforced:      budgetEnforced,
 			ReestimateOnCeiling: func() (BillableUpperBound, types.ModelPricing, error) { return reestimateBound(true) },

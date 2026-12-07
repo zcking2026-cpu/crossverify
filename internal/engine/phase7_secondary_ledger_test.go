@@ -2,11 +2,15 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"crossverify/internal/config"
 	"crossverify/internal/types"
 )
 
@@ -563,6 +567,262 @@ func TestPhase7SecondaryCostLedgerRollbackReleaseErrorDiagnostic(t *testing.T) {
 		}
 		if snap := storeLedger.Snapshot(); snap.ReservedUSD != 0 || snap.Entries[0].Status != "released" {
 			t.Fatalf("expected reservation released once store recovers, got %+v", snap)
+		}
+	})
+}
+
+func TestPhase7AdditionalCostLedgersDeduplicationAndMultiLedgerEnforcement(t *testing.T) {
+	pricing := types.ModelPricing{
+		InputPer1M:  10.0,
+		OutputPer1M: 10.0,
+	}
+	bound := BillableUpperBound{
+		MaxInputTokens:  1000,
+		MaxOutputTokens: 1000,
+		Pricing:         pricing,
+		MaxCostUSD:      0.02,
+	}
+
+	t.Run("deduplicates_duplicate_pointers_and_enforces_three_ledgers", func(t *testing.T) {
+		wsLedger := NewCostLedger(0, nil)     // uncapped durable workspace
+		reqLedger := NewCostLedger(0.05, nil) // request cap $0.05
+		suiteLedger := NewCostLedger(0.10, nil)
+
+		_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:        "mock",
+			Model:           "m1",
+			AuditID:         "dedup_3",
+			Ledger:          wsLedger,
+			SecondaryLedger: suiteLedger,
+			AdditionalCostLedgers: []*CostLedger{
+				nil,
+				wsLedger,
+				reqLedger,
+				suiteLedger,
+				reqLedger,
+			},
+			Bound:          bound,
+			Pricing:        pricing,
+			BudgetEnforced: true,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			return ProviderChatResponse{
+				AssistantText: "ok",
+				Usage: types.TokenUsage{
+					PromptTokens:     500,
+					CompletionTokens: 1000,
+					UsageComplete:    true,
+				},
+			}, nil
+		})
+		if err != nil {
+			t.Fatalf("DoWithRetryAndBreaker: %v", err)
+		}
+		for name, l := range map[string]*CostLedger{"ws": wsLedger, "req": reqLedger, "suite": suiteLedger} {
+			tot := l.Totals()
+			if tot.EntryCount != 1 || math.Abs(tot.SpentUSD-0.015) > 1e-9 || tot.ReservedUSD != 0 || tot.UncertainUSD != 0 {
+				t.Fatalf("ledger %s double-charged or mis-settled: %+v", name, tot)
+			}
+		}
+	})
+
+	t.Run("uncertain_failure_and_retry_respects_remaining_headroom_across_all_active_ledgers", func(t *testing.T) {
+		wsLedger := NewCostLedger(0, nil)
+		reqLedger := NewCostLedger(0.03, nil) // fits 1 call ($0.02), blocks retry after uncertain $0.02
+		suiteLedger := NewCostLedger(0.50, nil)
+
+		calls := 0
+		_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:              "mock",
+			Model:                 "m1",
+			AuditID:               "retry_headroom_block",
+			Ledger:                wsLedger,
+			SecondaryLedger:       suiteLedger,
+			AdditionalCostLedgers: []*CostLedger{reqLedger},
+			Bound:                 bound,
+			Pricing:               pricing,
+			BudgetEnforced:        true,
+			MaxRetries:            1,
+			BaseDelay:             1,
+			MaxDelay:              1,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			calls++
+			return ProviderChatResponse{}, &ProviderError{HTTPStatus: http.StatusInternalServerError, Retryable: true, BodySnippet: "boom"}
+		})
+		if !errors.Is(err, ErrCostBudgetExceeded) {
+			t.Fatalf("expected ErrCostBudgetExceeded on retry after uncertain failure exhausted reqLedger headroom, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected retry aborted pre-send after 1 HTTP call, got %d", calls)
+		}
+		for name, l := range map[string]*CostLedger{"ws": wsLedger, "suite": suiteLedger} {
+			snap := l.Snapshot()
+			if len(snap.Entries) != 2 || snap.Entries[0].Status != "uncertain" || snap.Entries[1].Status != "released" || math.Abs(snap.UncertainUSD-0.02) > 1e-9 || snap.ReservedUSD != 0 {
+				t.Fatalf("expected uncertain+released entries and $0.02 uncertain on %s, got %+v", name, snap)
+			}
+		}
+		if reqSnap := reqLedger.Snapshot(); len(reqSnap.Entries) != 1 || reqSnap.Entries[0].Status != "uncertain" || math.Abs(reqSnap.UncertainUSD-0.02) > 1e-9 || reqSnap.ReservedUSD != 0 {
+			t.Fatalf("expected 1 uncertain entry and $0.02 uncertain on reqLedger, got %+v", reqSnap)
+		}
+
+		// With $0.05 request cap, attempt 0 uncertain ($0.02) + attempt 1 success ($0.015) both fit and track across all ledgers.
+		ws2 := NewCostLedger(0, nil)
+		req2 := NewCostLedger(0.05, nil)
+		suite2 := NewCostLedger(0.50, nil)
+		calls2 := 0
+		_, err2 := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:              "mock",
+			Model:                 "m1",
+			AuditID:               "retry_headroom_ok",
+			Ledger:                ws2,
+			SecondaryLedger:       suite2,
+			AdditionalCostLedgers: []*CostLedger{req2},
+			Bound:                 bound,
+			Pricing:               pricing,
+			BudgetEnforced:        true,
+			MaxRetries:            1,
+			BaseDelay:             1,
+			MaxDelay:              1,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			calls2++
+			if calls2 == 1 {
+				return ProviderChatResponse{}, &ProviderError{HTTPStatus: http.StatusInternalServerError, Retryable: true, BodySnippet: "transient"}
+			}
+			return ProviderChatResponse{
+				AssistantText: "recovered",
+				Usage:         types.TokenUsage{PromptTokens: 500, CompletionTokens: 1000, UsageComplete: true},
+			}, nil
+		})
+		if err2 != nil {
+			t.Fatalf("retry_headroom_ok failed: %v", err2)
+		}
+		if calls2 != 2 {
+			t.Fatalf("expected 2 HTTP calls, got %d", calls2)
+		}
+		for name, l := range map[string]*CostLedger{"ws": ws2, "req": req2, "suite": suite2} {
+			tot := l.Totals()
+			if tot.EntryCount != 2 || math.Abs(tot.UncertainUSD-0.02) > 1e-9 || math.Abs(tot.SpentUSD-0.015) > 1e-9 || tot.ReservedUSD != 0 {
+				t.Fatalf("unexpected totals after uncertain+success on %s: %+v", name, tot)
+			}
+		}
+	})
+
+	t.Run("third_ledger_denial_rolls_back_all_prior_and_joins_release_error", func(t *testing.T) {
+		wsLedger := NewCostLedger(0.10, nil)
+		reqReleaseErr := errors.New("req release io err")
+		reqStore := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0.25})
+		reqStore.releaseErr = reqReleaseErr
+		reqLedger := NewCostLedgerWithStore(0.25, reqStore)
+		suiteLedger := NewCostLedger(0.01, nil) // below bound $0.02 -> denies admission
+
+		_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:              "mock",
+			Model:                 "m1",
+			AuditID:               "third_deny",
+			Ledger:                wsLedger,
+			SecondaryLedger:       reqLedger,
+			AdditionalCostLedgers: []*CostLedger{suiteLedger},
+			Bound:                 bound,
+			Pricing:               pricing,
+			BudgetEnforced:        true,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			t.Fatalf("sendFn must not execute when 3rd ledger denies")
+			return ProviderChatResponse{}, nil
+		})
+		if !errors.Is(err, ErrCostBudgetExceeded) || !errors.Is(err, reqReleaseErr) {
+			t.Fatalf("expected ErrCostBudgetExceeded joined with reqReleaseErr, got %v", err)
+		}
+		// wsLedger (index 0) must still be rolled back cleanly even though reqLedger (index 1) failed ReleaseWithError!
+		if tot := wsLedger.Totals(); tot.ReservedUSD != 0 || tot.EntryCount != 1 {
+			t.Fatalf("expected primary ledger rolled back cleanly, got %+v", tot)
+		}
+		if tot := reqLedger.Totals(); math.Abs(tot.ReservedUSD-0.02) > 1e-9 {
+			t.Fatalf("expected reqLedger reservation retained conservatively on release failure, got %+v", tot)
+		}
+	})
+
+	t.Run("independent_three_ledger_settlement_orders_bound_violation_first", func(t *testing.T) {
+		storeErr := errors.New("ws store settle io error")
+		wsStore := newFakeBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0.10})
+		wsStore.settleErr = storeErr
+		wsLedger := NewCostLedgerWithStore(0.10, wsStore)
+		reqLedger := NewCostLedger(0.25, nil)
+		suiteLedger := NewCostLedger(0.50, nil)
+
+		_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+			Provider:              "mock",
+			Model:                 "m1",
+			AuditID:               "settle_order",
+			Ledger:                wsLedger,
+			SecondaryLedger:       suiteLedger,
+			AdditionalCostLedgers: []*CostLedger{reqLedger},
+			Bound:                 bound,
+			Pricing:               pricing,
+			BudgetEnforced:        true,
+		}, func(ctx context.Context) (ProviderChatResponse, error) {
+			return ProviderChatResponse{
+				AssistantText: "over",
+				Usage:         types.TokenUsage{PromptTokens: 2000, CompletionTokens: 3000, UsageComplete: true},
+			}, nil
+		})
+		if !errors.Is(err, ErrProviderBillingBoundViolated) || !errors.Is(err, storeErr) {
+			t.Fatalf("expected joined ErrProviderBillingBoundViolated + storeErr, got %v", err)
+		}
+		if !strings.HasPrefix(err.Error(), ErrProviderBillingBoundViolated.Error()) {
+			t.Fatalf("expected ErrProviderBillingBoundViolated ordered first in joined error, got %q", err.Error())
+		}
+		if tot := reqLedger.Totals(); !tot.BoundViolated || math.Abs(tot.SpentUSD-0.05) > 1e-9 {
+			t.Fatalf("expected reqLedger independently settled at $0.05 and flagged BoundViolated, got %+v", tot)
+		}
+		if tot := suiteLedger.Totals(); !tot.BoundViolated || math.Abs(tot.SpentUSD-0.05) > 1e-9 {
+			t.Fatalf("expected suiteLedger independently settled at $0.05 and flagged BoundViolated, got %+v", tot)
+		}
+	})
+
+	t.Run("runner_detects_request_only_cap_when_primary_workspace_uncapped", func(t *testing.T) {
+		var sawSend bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawSend = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": "ok"},
+				}},
+			})
+		}))
+		defer srv.Close()
+
+		oai := NewOpenAICompatProvider("oai_req_cap", config.ProviderConfig{
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: srv.URL + "/v1",
+			APIKey:  "k",
+		})
+		reg := NewProviderRegistry()
+		reg.RegisterProvider(oai)
+		eng := NewMultiProviderEngineWithRegistry(&config.Config{}, reg, nil)
+		sb := makeTempWorkspace(t)
+
+		wsUncapped := NewCostLedger(0, nil)
+		reqCapped := NewCostLedger(0.25, nil)
+
+		// Unconfigured pricing must fail pre-send with ErrUnknownModelPricing when ONLY AdditionalCostLedgers has a positive cap!
+		_, err := eng.RunRound(context.Background(), RoundRequest{
+			AuditID:               "req_only_cap_no_price",
+			Target:                types.ModelConfig{Alias: "m1", Provider: "oai_req_cap", Model: "gpt-test"},
+			Sandbox:               sb,
+			SystemPrompt:          "sys",
+			UserPrompt:            "usr",
+			Round:                 1,
+			MaxTurns:              1,
+			DisableTools:          true,
+			CostLedger:            wsUncapped,
+			AdditionalCostLedgers: []*CostLedger{reqCapped},
+		}, nil)
+		if !errors.Is(err, ErrUnknownModelPricing) {
+			t.Fatalf("expected ErrUnknownModelPricing when AdditionalCostLedgers has cap $0.25 and model lacks pricing, got %v", err)
+		}
+		if sawSend {
+			t.Fatalf("provider should not be called without pricing under active AdditionalCostLedgers cap")
 		}
 	})
 }

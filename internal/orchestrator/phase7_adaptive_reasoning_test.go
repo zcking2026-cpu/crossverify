@@ -60,7 +60,7 @@ func buildPhase7MockDualModelService(t *testing.T, serverURL string, adaptiveDef
 	t.Helper()
 	sessionsDir := t.TempDir()
 	cfg := config.DefaultConfig()
-	cfg.Defaults.AdaptiveProjectReasoning = adaptiveDefault
+	cfg.Defaults.AdaptiveProjectReasoning = config.BoolPtr(adaptiveDefault)
 	cfg.Providers = map[string]config.ProviderConfig{
 		"mock-openai": {
 			Type:                  config.ProviderTypeOpenAICompat,
@@ -557,5 +557,257 @@ func TestPhase7UnderstandingAndImpactConcurrentMultiModelWithRebuttalAndCompactS
 	}
 	if iResp.DeveloperSummary == nil || len(iResp.DeveloperSummary.ContributingModels) != 2 {
 		t.Fatalf("compact impact must preserve DeveloperSummary, got %+v", iResp.DeveloperSummary)
+	}
+}
+
+func TestPhase7DualLedgerRequestBudgetIsolationAndCumulativeWorkspaceTracking(t *testing.T) {
+	ws := setupPhase7AdaptiveWorkspace(t)
+	ctx := context.Background()
+
+	var httpCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		content := `{"opportunities":[{"id":"m1","perspective":"functional_completeness","title":"Add validation","what_is_missing":"Validation","why_it_matters":"Prevents bad data","affected_workflow":"create_order","consequence_if_unresolved":"Invalid requests reach handler","recommended_solution":"Validate request body schema","estimated_cost":"low","expected_benefit":"Fail fast on invalid requests","evidence_refs":["pkg/orders/handler.go:5"],"epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":2,"technical_risk":1,"confidence":0.85}]}`
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+		})
+	}))
+	defer srv.Close()
+
+	svc, cfg := buildPhase7MockDualModelService(t, srv.URL, true)
+	cfg.Defaults.ProjectReasoningBudgetUSD = 0.25
+	// Each call reserves and settles ~$0.15 USD (so 1 call fits in $0.25, while 2 cumulative calls exceed $0.25).
+	priced := &types.ModelPricing{FixedPerCallUSD: 0.15}
+	for i := range cfg.Models {
+		cfg.Models[i].Pricing = priced
+	}
+
+	// Request 1: spends $0.15 under fresh $0.25 requestLedger; durable workspace stays uncapped (BudgetUSD=0).
+	r1, err := svc.ProjectWithHost(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskFeatureImplementation,
+		Objective:     "Implement order cancellation workflow",
+	}, "google-host", nil)
+	if err != nil {
+		t.Fatalf("request 1 failed: %v", err)
+	}
+	if httpCalls.Load() != 1 || r1.ModelReasoning == nil || r1.ModelReasoning.Degraded {
+		t.Fatalf("expected 1 non-degraded call on request 1, calls=%d mr=%+v", httpCalls.Load(), r1.ModelReasoning)
+	}
+	if r1.CostLedger == nil || r1.CostLedger.BudgetUSD != 0 || r1.CostLedger.SpentUSD < 0.14 || r1.CostLedger.SpentUSD > 0.16 {
+		t.Fatalf("request 1 workspace ledger should track cumulative spend ~$0.15 with BudgetUSD=0, got %+v", r1.CostLedger)
+	}
+
+	// Request 2 (new objective -> cache miss): gets a FRESH $0.25 request balance even though cumulative workspace spend will reach ~$0.30 (> $0.25)!
+	r2, err := svc.ProjectWithHost(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskFeatureImplementation,
+		Objective:     "Implement order refund workflow",
+	}, "google-host", nil)
+	if err != nil {
+		t.Fatalf("request 2 failed: %v", err)
+	}
+	if httpCalls.Load() != 2 || r2.ModelReasoning == nil || r2.ModelReasoning.Degraded {
+		t.Fatalf("expected request 2 to get fresh $0.25 headroom, calls=%d mr=%+v", httpCalls.Load(), r2.ModelReasoning)
+	}
+	if r2.CostLedger == nil || r2.CostLedger.BudgetUSD != 0 || r2.CostLedger.SpentUSD < 0.29 || r2.CostLedger.SpentUSD > 0.32 {
+		t.Fatalf("expected durable workspace cumulative spend ~$0.30 with BudgetUSD=0, got %+v", r2.CostLedger)
+	}
+
+	// Request 3: lower ProjectReasoningBudgetUSD to $0.10 -> single $0.15 call exceeds per-request cap -> adaptive degrades without hitting HTTP!
+	cfg.Defaults.ProjectReasoningBudgetUSD = 0.10
+	callsBeforeCap := httpCalls.Load()
+	r3, err := svc.ProjectWithHost(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskFeatureImplementation,
+		Objective:     "Implement invoice export workflow",
+	}, "google-host", nil)
+	if err != nil {
+		t.Fatalf("adaptive request exceeding request cap should degrade cleanly, got %v", err)
+	}
+	if httpCalls.Load() != callsBeforeCap {
+		t.Fatalf("request budget cap $0.10 should block $0.15 call before HTTP send (calls=%d->%d)", callsBeforeCap, httpCalls.Load())
+	}
+	if r3.ModelReasoning == nil || !r3.ModelReasoning.Degraded {
+		t.Fatalf("expected degraded adaptive summary when request cap blocks model send, got %+v", r3.ModelReasoning)
+	}
+}
+
+func TestPhase7UniformHighBlastEscalationAcrossUnderstandDiscoverImpactAndRefactoring(t *testing.T) {
+	ws := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	write("go.mod", "module example.com/blastdemo\n\ngo 1.24\n")
+	write("pkg/core/core.go", "package core\n\nfunc CoreID() string { return \"c\" }\n")
+	write("pkg/m1/m1.go", "package m1\n\nimport \"example.com/blastdemo/pkg/core\"\n\nfunc F1() string { return core.CoreID() }\n")
+	write("pkg/m2/m2.go", "package m2\n\nimport \"example.com/blastdemo/pkg/core\"\n\nfunc F2() string { return core.CoreID() }\n")
+	write("pkg/m3/m3.go", "package m3\n\nimport \"example.com/blastdemo/pkg/core\"\n\nfunc F3() string { return core.CoreID() }\n")
+	write("pkg/leaf/leaf.go", "package leaf\n\nfunc LeafHelper() int { return 42 }\n")
+
+	var totalCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalCalls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var wire struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &wire)
+		joined := ""
+		for _, m := range wire.Messages {
+			joined += "\n" + m.Content
+		}
+		var content string
+		switch {
+		case strings.Contains(joined, "# Bounded Evidence Rebuttal"):
+			content = `{"rebuttals":[]}`
+		case strings.Contains(joined, "ProjectUnderstanding"):
+			if wire.Model == "gpt-reviewer" {
+				content = `{"inferred_requirements":[{"id":"u1","statement":"CoreID stability needed across m1..m3","evidence_refs":["pkg/core/core.go:3"]}],"known_gaps":[],"unverified_assumptions":[]}`
+			} else {
+				content = `{"inferred_requirements":[],"known_gaps":[{"id":"u2","statement":"m1..m3 depend directly on CoreID","evidence_refs":["pkg/m1/m1.go:5"]}],"unverified_assumptions":[]}`
+			}
+		case strings.Contains(joined, "# Discovery Request"):
+			if wire.Model == "gpt-reviewer" {
+				content = `{"opportunities":[{"id":"d1","perspective":"compatibility","title":"Add CoreID contract tests","what_is_missing":"Contract tests","why_it_matters":"3 direct callers","affected_workflow":"core","consequence_if_unresolved":"Silent caller breakage across m1..m3","recommended_solution":"Add cross-module CoreID contract tests","estimated_cost":"low","expected_benefit":"Prevents regressions","evidence_refs":["pkg/core/core.go:3"],"epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":2,"technical_risk":1,"confidence":0.85}]}`
+			} else {
+				content = `{"opportunities":[{"id":"d2","perspective":"architecture","title":"Define Core provider interface","what_is_missing":"Interface boundary","why_it_matters":"Reduces direct coupling","affected_workflow":"core","consequence_if_unresolved":"Tight direct coupling across modules","recommended_solution":"Introduce Core interface wrapper","estimated_cost":"medium","expected_benefit":"Decouples dependents","evidence_refs":["pkg/m1/m1.go:5"],"epistemic_tier":"INFERRED","user_value":3,"engineering_impact":4,"implementation_cost":2,"technical_risk":2,"confidence":0.85}]}`
+			}
+		default:
+			if wire.Model == "gpt-reviewer" {
+				content = `{"requirement_conflicts":[{"id":"c1","summary":"Core change impacts m1..m3","source_kind":"code_dependency","evidence_refs":["pkg/core/core.go:3"]}],"simplification_opportunities":[]}`
+			} else {
+				content = `{"requirement_conflicts":[],"simplification_opportunities":[{"id":"s1","summary":"Wrap CoreID access","affected_paths":["pkg/core/core.go"],"expected_benefit":"Easier evolution"}]}`
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+		})
+	}))
+	defer srv.Close()
+
+	svc, _ := buildPhase7MockDualModelService(t, srv.URL, true)
+	ctx := context.Background()
+
+	// 1. High-blast scope (pkg/core has 3 direct dependents) escalates FEATURE_EXTENSION consistently across understand, discover, and impact.
+	for _, req := range []transport.ProjectRequest{
+		{Action: transport.ProjectActionUnderstand, WorkspacePath: ws, FocusPaths: []string{"pkg/core"}, TaskType: types.TaskFeatureExtension, Objective: "Extend core API"},
+		{Action: transport.ProjectActionDiscover, WorkspacePath: ws, FocusPaths: []string{"pkg/core"}, TaskType: types.TaskFeatureExtension, Objective: "Extend core API"},
+		{Action: transport.ProjectActionImpact, WorkspacePath: ws, TargetPaths: []string{"pkg/core/core.go"}, ProposedChange: "Extend CoreID", TaskType: types.TaskFeatureExtension},
+	} {
+		totalCalls.Store(0)
+		resp, err := svc.ProjectWithHost(ctx, req, "google-host", nil)
+		if err != nil {
+			t.Fatalf("%s high-blast FEATURE_EXTENSION failed: %v", req.Action, err)
+		}
+		if resp.ModelReasoning == nil || resp.ModelReasoning.Mode != "independent_multi_model" || resp.ModelReasoning.MaxModelCalls != 3 || totalCalls.Load() != 3 {
+			t.Fatalf("%s expected high-blast multi-model escalation (MaxModelCalls=3, calls=3), got calls=%d mr=%+v", req.Action, totalCalls.Load(), resp.ModelReasoning)
+		}
+	}
+
+	// 2. Low-blast REFACTORING (pkg/leaf has 0 dependents) stays $0 static!
+	totalCalls.Store(0)
+	respLeafRefac, err := svc.ProjectWithHost(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		FocusPaths:    []string{"pkg/leaf/leaf.go"},
+		TaskType:      types.TaskRefactoring,
+		Objective:     "Tidy local helper in leaf",
+	}, "google-host", nil)
+	if err != nil {
+		t.Fatalf("low-blast REFACTORING failed: %v", err)
+	}
+	if totalCalls.Load() != 0 || respLeafRefac.ModelReasoning != nil {
+		t.Fatalf("low-blast REFACTORING must stay $0 static, got calls=%d mr=%+v", totalCalls.Load(), respLeafRefac.ModelReasoning)
+	}
+	if len(respLeafRefac.ReasoningTrace) < 2 || respLeafRefac.ReasoningTrace[1].Reason != "task_type_static_sufficient" {
+		t.Fatalf("expected task_type_static_sufficient for low-blast REFACTORING, got %+v", respLeafRefac.ReasoningTrace)
+	}
+
+	// 3. High-blast REFACTORING (pkg/core) escalates to multi-model (MaxModelCalls=3, calls=3).
+	totalCalls.Store(0)
+	respCoreRefac, err := svc.ProjectWithHost(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		FocusPaths:    []string{"pkg/core/core.go"},
+		TaskType:      types.TaskRefactoring,
+		Objective:     "Refactor shared core package",
+	}, "google-host", nil)
+	if err != nil {
+		t.Fatalf("high-blast REFACTORING failed: %v", err)
+	}
+	if totalCalls.Load() != 3 || respCoreRefac.ModelReasoning == nil || respCoreRefac.ModelReasoning.Mode != "independent_multi_model" {
+		t.Fatalf("high-blast REFACTORING expected multi-model escalation (calls=3), got calls=%d mr=%+v", totalCalls.Load(), respCoreRefac.ModelReasoning)
+	}
+}
+
+func TestPhase7ExplicitSlotAllocationPreventsRetryStarvation(t *testing.T) {
+	ws := setupPhase7AdaptiveWorkspace(t)
+	ctx := context.Background()
+
+	var gptCalls, claudeCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var wire struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(raw, &wire)
+		if wire.Model == "gpt-reviewer" {
+			gptCalls.Add(1)
+			http.Error(w, "primary 1 transient failure", http.StatusInternalServerError)
+			return
+		}
+		claudeCalls.Add(1)
+		content := `{"opportunities":[{"id":"m2","perspective":"reliability","title":"Validate order payload","what_is_missing":"Payload check","why_it_matters":"Prevents bad state","affected_workflow":"create_order","consequence_if_unresolved":"Corrupt state on malformed payload","recommended_solution":"Decode and validate payload schema","estimated_cost":"low","expected_benefit":"Prevents bad orders","evidence_refs":["pkg/orders/handler.go:5"],"epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":2,"technical_risk":1,"confidence":0.90}]}`
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+		})
+	}))
+	defer srv.Close()
+
+	svc, _ := buildPhase7MockDualModelService(t, srv.URL, true)
+
+	// Deep ARCHITECTURE_REVIEW allocates MaxModelCalls=4: PrimarySlots=2, RebuttalSlots=1, RetryMargin=1.
+	// Even though gpt-reviewer fails every attempt and consumes the entire RetryMargin (1+1=2 calls),
+	// Primary 2 (claude-reviewer) MUST retain its dedicated PrimarySlot and succeed!
+	resp, err := svc.ProjectWithHost(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskArchitectureReview,
+		Objective:     "Evaluate architecture resilience",
+	}, "google-host", nil)
+	if err != nil {
+		t.Fatalf("expected Primary 2 to succeed when Primary 1 retries hit margin cap, got %v", err)
+	}
+	if claudeCalls.Load() != 1 {
+		t.Fatalf("expected Primary 2 (claude-reviewer) to receive its guaranteed slot (1 call), got %d (gptCalls=%d)", claudeCalls.Load(), gptCalls.Load())
+	}
+	if gptCalls.Load() != 2 {
+		t.Fatalf("expected Primary 1 (gpt-reviewer) bounded at 1 primary + 1 retry = 2 calls, got %d", gptCalls.Load())
+	}
+	if resp.ModelReasoning == nil || resp.ModelReasoning.CallsUsed != 3 || resp.ModelReasoning.MaxModelCalls != 4 {
+		t.Fatalf("expected CallsUsed=3 (2 failed primary1 + 1 primary2) and MaxModelCalls=4, got %+v", resp.ModelReasoning)
+	}
+	if len(resp.ModelReasoning.IndependentAnalyses) != 1 || resp.ModelReasoning.IndependentAnalyses[0].ModelAlias != "claude-rev" {
+		t.Fatalf("expected surviving analysis from claude-rev, got %+v", resp.ModelReasoning.IndependentAnalyses)
 	}
 }

@@ -250,10 +250,12 @@ func DefaultAutonomyConfig() AutonomyConfig {
 }
 
 // DefaultFreshConfig returns a DefaultConfig populated with DefaultFreshGitPolicy
-// for fresh `crossverify init` installations.
+// and fresh-install adaptive project reasoning defaults for `crossverify init`.
 func DefaultFreshConfig() *Config {
 	cfg := DefaultConfig()
 	cfg.GitPolicy = DefaultFreshGitPolicy()
+	cfg.Defaults.AdaptiveProjectReasoning = BoolPtr(true)
+	cfg.Defaults.ProjectReasoningBudgetUSD = DefaultFreshProjectReasoningBudgetUSD
 	return cfg
 }
 

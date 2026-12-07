@@ -213,10 +213,11 @@ type RetryOptions struct {
 	AttemptID           string
 	ReviewerAlias       string
 	Phase               string
-	Breaker             *CircuitBreaker
-	Ledger              *CostLedger
-	SecondaryLedger     *CostLedger
-	Bound               BillableUpperBound
+	Breaker               *CircuitBreaker
+	Ledger                *CostLedger
+	SecondaryLedger       *CostLedger
+	AdditionalCostLedgers []*CostLedger
+	Bound                 BillableUpperBound
 	Pricing             types.ModelPricing
 	BudgetEnforced      bool
 	ReestimateOnCeiling func() (BillableUpperBound, types.ModelPricing, error)
@@ -413,51 +414,53 @@ func DoWithRetryAndBreaker(
 			}
 		}
 
-		secLedger := opts.SecondaryLedger
-		if secLedger == opts.Ledger {
-			secLedger = nil
-		}
-		reserveLedgersOnce := func() (string, string, bool, error) {
-			var r1, r2 string
-			var err error
-			if opts.Ledger != nil {
-				r1, err = opts.Ledger.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
-				if err != nil {
-					return "", "", false, err
-				}
+		activeLedgers := DeduplicateCostLedgers(opts.Ledger, opts.SecondaryLedger, opts.AdditionalCostLedgers)
+		reserveLedgersOnce := func() ([]string, bool, error) {
+			if len(activeLedgers) == 0 {
+				return nil, false, nil
 			}
-			if secLedger != nil {
-				var secErr error
-				r2, secErr = secLedger.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
-				if secErr != nil {
-					if opts.Ledger != nil && r1 != "" {
-						if relErr := opts.Ledger.ReleaseWithError(r1); relErr != nil {
-							return "", "", true, errors.Join(secErr, fmt.Errorf("rollback primary ledger reservation %s: %w", r1, relErr))
+			resIDs := make([]string, len(activeLedgers))
+			for i, l := range activeLedgers {
+				resID, err := l.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
+				if err != nil {
+					var rollbackErrs []error
+					for j := i - 1; j >= 0; j-- {
+						if resIDs[j] == "" {
+							continue
+						}
+						if relErr := activeLedgers[j].ReleaseWithError(resIDs[j]); relErr != nil {
+							if j == 0 && activeLedgers[0] == opts.Ledger {
+								rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback primary ledger reservation %s: %w", resIDs[j], relErr))
+							} else {
+								rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback ledger[%d] reservation %s: %w", j, resIDs[j], relErr))
+							}
 						}
 					}
-					return "", "", false, secErr
+					if len(rollbackErrs) > 0 {
+						return nil, true, errors.Join(append([]error{err}, rollbackErrs...)...)
+					}
+					return nil, false, err
+				}
+				resIDs[i] = resID
+			}
+			return resIDs, false, nil
+		}
+		releaseLedgers := func(resIDs []string) {
+			for i, l := range activeLedgers {
+				if i < len(resIDs) && resIDs[i] != "" {
+					l.Release(resIDs[i])
 				}
 			}
-			return r1, r2, false, nil
 		}
-		releaseLedgers := func(r1, r2 string) {
-			if opts.Ledger != nil && r1 != "" {
-				opts.Ledger.Release(r1)
-			}
-			if secLedger != nil && r2 != "" {
-				secLedger.Release(r2)
-			}
-		}
-		markLedgersUncertain := func(r1, r2 string) {
-			if opts.Ledger != nil && r1 != "" {
-				opts.Ledger.MarkUncertain(r1)
-			}
-			if secLedger != nil && r2 != "" {
-				secLedger.MarkUncertain(r2)
+		markLedgersUncertain := func(resIDs []string) {
+			for i, l := range activeLedgers {
+				if i < len(resIDs) && resIDs[i] != "" {
+					l.MarkUncertain(resIDs[i])
+				}
 			}
 		}
 
-		resID, secResID, rollbackFailed, rerr := reserveLedgersOnce()
+		resIDs, rollbackFailed, rerr := reserveLedgersOnce()
 		if !rollbackFailed && errors.Is(rerr, ErrBudgetCeilingActivated) {
 			if opts.ReestimateOnCeiling == nil {
 				if opts.Breaker != nil {
@@ -475,7 +478,7 @@ func DoWithRetryAndBreaker(
 			opts.Bound = newBound
 			opts.Pricing = newPricing
 			opts.BudgetEnforced = true
-			resID, secResID, _, rerr = reserveLedgersOnce()
+			resIDs, _, rerr = reserveLedgersOnce()
 		}
 		if rerr != nil {
 			if opts.Breaker != nil {
@@ -485,7 +488,7 @@ func DoWithRetryAndBreaker(
 		}
 
 		if err := ctx.Err(); err != nil {
-			releaseLedgers(resID, secResID)
+			releaseLedgers(resIDs)
 			if opts.Breaker != nil {
 				opts.Breaker.CancelProbe()
 			}
@@ -497,25 +500,26 @@ func DoWithRetryAndBreaker(
 			if opts.Breaker != nil {
 				opts.Breaker.RecordSuccess()
 			}
-			if opts.Ledger != nil || secLedger != nil {
+			if len(activeLedgers) > 0 {
 				settlePricing := opts.Pricing
 				if opts.Bound.Pricing.IsConfigured() {
 					settlePricing = opts.Bound.Pricing
 				}
-				anyBudgetActive := opts.BudgetEnforced ||
-					(opts.Ledger != nil && opts.Ledger.BudgetUSD() > 0) ||
-					(secLedger != nil && secLedger.BudgetUSD() > 0)
+				anyBudgetActive := opts.BudgetEnforced || AnyLedgerHasBudget(activeLedgers)
 				if !resp.Usage.UsageComplete && settlePricing.IsConfigured() && anyBudgetActive {
-					markLedgersUncertain(resID, secResID)
+					markLedgersUncertain(resIDs)
 				} else {
-					var primaryErr, secErr error
-					if opts.Ledger != nil {
-						primaryErr = opts.Ledger.Settle(resID, resp.Usage, settlePricing)
+					settleErrs := make([]error, 0, len(activeLedgers))
+					for i, l := range activeLedgers {
+						var resID string
+						if i < len(resIDs) {
+							resID = resIDs[i]
+						}
+						if sErr := l.Settle(resID, resp.Usage, settlePricing); sErr != nil {
+							settleErrs = append(settleErrs, sErr)
+						}
 					}
-					if secLedger != nil {
-						secErr = secLedger.Settle(secResID, resp.Usage, settlePricing)
-					}
-					if err := joinSettlementErrors(primaryErr, secErr); err != nil {
+					if err := joinAllSettlementErrors(settleErrs); err != nil {
 						return ProviderChatResponse{}, err
 					}
 				}
@@ -524,11 +528,11 @@ func DoWithRetryAndBreaker(
 		}
 
 		lastErr = sendErr
-		if opts.Ledger != nil || secLedger != nil {
+		if len(activeLedgers) > 0 {
 			if isPreSendLocalError(sendErr) {
-				releaseLedgers(resID, secResID)
+				releaseLedgers(resIDs)
 			} else {
-				markLedgersUncertain(resID, secResID)
+				markLedgersUncertain(resIDs)
 			}
 		}
 
@@ -582,15 +586,31 @@ func DoWithRetryAndBreaker(
 	return ProviderChatResponse{}, lastErr
 }
 
-func joinSettlementErrors(primaryErr, secErr error) error {
-	switch {
-	case primaryErr == nil:
-		return secErr
-	case secErr == nil:
-		return primaryErr
-	case errors.Is(secErr, ErrProviderBillingBoundViolated) && !errors.Is(primaryErr, ErrProviderBillingBoundViolated):
-		return errors.Join(secErr, primaryErr)
+func joinAllSettlementErrors(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	boundErrs := make([]error, 0, len(errs))
+	otherErrs := make([]error, 0, len(errs))
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, ErrProviderBillingBoundViolated) {
+			boundErrs = append(boundErrs, err)
+		} else {
+			otherErrs = append(otherErrs, err)
+		}
+	}
+	ordered := make([]error, 0, len(boundErrs)+len(otherErrs))
+	ordered = append(ordered, boundErrs...)
+	ordered = append(ordered, otherErrs...)
+	switch len(ordered) {
+	case 0:
+		return nil
+	case 1:
+		return ordered[0]
 	default:
-		return errors.Join(primaryErr, secErr)
+		return errors.Join(ordered...)
 	}
 }

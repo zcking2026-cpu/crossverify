@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"math"
 	"os"
 	"strings"
 
@@ -26,6 +27,8 @@ type initOptions struct {
 	allowWrites          bool
 	allowUnconfinedTests bool
 	restrictedPaths      []string
+	adaptiveReasoning    *bool
+	projectBudgetUSD     *float64
 }
 
 func buildFreshRawConfigWithOptions(opts initOptions) *config.RawConfig {
@@ -43,10 +46,28 @@ func buildFreshRawConfigWithOptions(opts initOptions) *config.RawConfig {
 		ac.RestrictedPaths = append([]string(nil), opts.restrictedPaths...)
 	}
 
+	defaults := fresh.Defaults
+	adaptiveEnabled := opts.autonomyMode != config.AutonomyModeAdvisory
+	if opts.adaptiveReasoning != nil {
+		adaptiveEnabled = *opts.adaptiveReasoning
+	}
+	defaults.AdaptiveProjectReasoning = config.BoolPtr(adaptiveEnabled)
+	if opts.projectBudgetUSD != nil {
+		b := *opts.projectBudgetUSD
+		if b == 0 {
+			b = 0
+		}
+		defaults.ProjectReasoningBudgetUSD = b
+	} else if !adaptiveEnabled {
+		defaults.ProjectReasoningBudgetUSD = 0
+	} else {
+		defaults.ProjectReasoningBudgetUSD = config.DefaultFreshProjectReasoningBudgetUSD
+	}
+
 	return &config.RawConfig{
 		Magpie:    fresh.Magpie,
 		Providers: fresh.Providers,
-		Defaults:  fresh.Defaults,
+		Defaults:  defaults,
 		GitPolicy: gp,
 		Autonomy:  ac,
 		Models:    []types.ModelConfig{},
@@ -69,6 +90,8 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	allowWritesFlag := fs.Bool("allow-writes", false, "Explicit operator opt-in enabling staged scoped edits and local tests in collaborative/autonomous mode")
 	allowUnconfinedTestsFlag := fs.Bool("allow-unconfined-tests", false, "Explicit operator opt-in allowing unconfined staged test subprocesses when exec_sandbox_wrapper is unset")
 	restrictedPathsFlag := fs.String("restricted-paths", "", "Comma-separated workspace-relative path/glob patterns that always require confirmation")
+	adaptiveReasoningFlag := fs.Bool("adaptive-reasoning", true, "Enable task-gated adaptive multi-model project reasoning (defaults true for collaborative/autonomous, false for read-only)")
+	projectBudgetFlag := fs.Float64("project-budget-usd", config.DefaultFreshProjectReasoningBudgetUSD, "Per-request adaptive project reasoning USD cap (0 disables automatic cap)")
 	forceFlag := fs.Bool("force", false, "Overwrite existing config.yaml if it already exists")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
@@ -80,12 +103,18 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 
 	workingModeVisited := false
 	autonomyVisited := false
+	adaptiveVisited := false
+	projectBudgetVisited := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "working-mode":
 			workingModeVisited = true
 		case "autonomy":
 			autonomyVisited = true
+		case "adaptive-reasoning":
+			adaptiveVisited = true
+		case "project-budget-usd":
+			projectBudgetVisited = true
 		}
 	})
 
@@ -160,14 +189,34 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	var adaptiveOpt *bool
+	if adaptiveVisited {
+		adaptiveOpt = config.BoolPtr(*adaptiveReasoningFlag)
+	}
+	var projectBudgetOpt *float64
+	if projectBudgetVisited {
+		if math.IsNaN(*projectBudgetFlag) || math.IsInf(*projectBudgetFlag, 0) || *projectBudgetFlag < 0 {
+			writeRedactedErr(stderr, "init error: --project-budget-usd must be finite and >= 0\n")
+			return 2
+		}
+		v := *projectBudgetFlag
+		projectBudgetOpt = &v
+	}
+
 	raw := buildFreshRawConfigWithOptions(initOptions{
 		gitMode:              mode,
 		autonomyMode:         autonomyMode,
 		allowWrites:          *allowWritesFlag,
 		allowUnconfinedTests: *allowUnconfinedTestsFlag,
 		restrictedPaths:      restrictedPaths,
+		adaptiveReasoning:    adaptiveOpt,
+		projectBudgetUSD:     projectBudgetOpt,
 	})
-	if verr := config.ValidateAutonomy(&raw.Autonomy); verr != nil {
+	if verr := config.Validate(&config.Config{
+		Defaults:  raw.Defaults,
+		GitPolicy: raw.GitPolicy,
+		Autonomy:  raw.Autonomy,
+	}); verr != nil {
 		writeRedactedErrf(stderr, "init error: %v\n", verr)
 		return 2
 	}
@@ -210,6 +259,8 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	)
 	autonomyLine := "  Autonomy:     mode=%s, allow_writes=%t, allow_unconfined_test_subprocesses=%t\n"
 	writeRedactedf(stdout, autonomyLine, raw.Autonomy.Mode, raw.Autonomy.AllowWrites, raw.Autonomy.AllowUnconfinedTestSubprocesses)
+	writeRedactedf(stdout, "  Reasoning:    adaptive_project_reasoning=%t, project_reasoning_budget_usd=%.2f\n",
+		raw.Defaults.EffectiveAdaptiveProjectReasoning(), raw.Defaults.ProjectReasoningBudgetUSD)
 	if len(raw.Autonomy.RestrictedPaths) > 0 {
 		writeRedactedf(stdout, "  Restricted:   %s\n", strings.Join(raw.Autonomy.RestrictedPaths, ", "))
 	}

@@ -133,15 +133,29 @@ func runEvalLive(ctx context.Context, cfgPath, benchmarksDir string, budgetUSD f
 	}
 	writeRedactedf(stdout, "CrossVerify Live Independent Intelligence Benchmark (%d project(s), cap=$%.4f)\n", len(report.Projects), budgetUSD)
 	if report.StaticOnly != nil {
-		writeRedactedf(stdout, "  StaticOnly:    omission=%.3f func=%.3f arch=%.3f useful=%.3f fpr=%.3f ev=%.3f cost=$%.4f\n",
-			report.StaticOnly.RequirementOmissionRecall, report.StaticOnly.FunctionalCompletenessRecall,
-			report.StaticOnly.ArchitectureInsightQuality, report.StaticOnly.UsefulRecommendationPrecision,
-			report.StaticOnly.FalsePositiveRate, report.StaticOnly.EvidenceAccuracy, report.StaticOnly.TotalCostUSD)
+		writeRedactedf(stdout, "  StaticOnly:    omission=%s func=%s arch=%.3f arch_prec=%s blast=%.3f useful=%.3f accept=%.3f fpr=%.3f ev=%.3f reg=%s cost=$%.4f\n",
+			formatApplicableMetric(report.StaticOnly.RequirementOmissionRecall, report.StaticOnly.OmissionApplicable),
+			formatApplicableMetric(report.StaticOnly.FunctionalCompletenessRecall, report.StaticOnly.FunctionalApplicable),
+			report.StaticOnly.ArchitectureInsightQuality,
+			formatApplicableMetric(report.StaticOnly.ArchitectureInsightPrecision, report.StaticOnly.ArchPrecisionApplicable),
+			report.StaticOnly.BlastRadiusRecall,
+			report.StaticOnly.UsefulRecommendationPrecision,
+			report.StaticOnly.RecommendationAcceptanceRate,
+			report.StaticOnly.FalsePositiveRate,
+			report.StaticOnly.EvidenceAccuracy,
+			formatApplicableMetric(report.StaticOnly.RegressionDetectionRate, report.StaticOnly.RegressionApplicable),
+			report.StaticOnly.TotalCostUSD)
+	}
+	if report.CuratedFixtures != nil || report.ExternalRepos != nil || report.LiveInternalRepos != nil {
+		writeRedacted(stdout, "  Separated Static Cohorts (disjoint):\n")
+		printIndependentCohortSummary(stdout, "CuratedFixtures", report.CuratedFixtures)
+		printIndependentCohortSummary(stdout, "ExternalRepos", report.ExternalRepos)
+		printIndependentCohortSummary(stdout, "LiveInternalRepos", report.LiveInternalRepos)
 	}
 	if ma := report.ModelAssisted; ma != nil {
-		writeRedactedf(stdout, "  ModelAssisted: executed=%t paired=%d skipped=%d degraded=%d stop=%s bound_violated=%t cost=$%.4f uncertain=$%.4f latency=%dms\n",
+		writeRedactedf(stdout, "  ModelAssisted: executed=%t paired=%d skipped=%d degraded=%d stop=%s bound_violated=%t regression_paired_applicable=%t cost=$%.4f uncertain=$%.4f latency=%dms\n",
 			ma.Executed, len(ma.PairedProjectIDs), len(ma.SkippedProjectIDs), len(ma.DegradedProjectIDs),
-			ma.StopReason, ma.BoundViolated, ma.TotalCostUSD, ma.UncertainCostUSD, ma.TotalLatencyMs)
+			ma.StopReason, ma.BoundViolated, ma.RegressionPairedApplicable, ma.TotalCostUSD, ma.UncertainCostUSD, ma.TotalLatencyMs)
 		if ma.BoundViolated && strings.TrimSpace(ma.BoundViolationReason) != "" {
 			writeRedactedf(stdout, "  BoundViolation: %s\n", ma.BoundViolationReason)
 		}
@@ -151,6 +165,9 @@ func runEvalLive(ctx context.Context, cfgPath, benchmarksDir string, budgetUSD f
 				d.PairedProjectCount, d.RequirementOmissionRecallDelta, d.FunctionalCompletenessRecallDelta,
 				d.ArchitectureInsightQualityDelta, d.UsefulRecommendationPrecisionDelta, d.FalsePositiveRateDelta, d.AdditionalCostUSD)
 		}
+	}
+	if he := report.HumanEvaluation; he != nil {
+		writeRedactedf(stdout, "  HumanEvaluation: executed=%t status=%s\n", he.Executed, he.Status)
 	}
 	return 0
 }
@@ -347,17 +364,27 @@ func printPhase5EvalReport(w io.Writer, report *eval.Phase5BenchmarkReport, benc
 			ind.UsefulRecommendationPrecision, ind.RecommendationAcceptanceRate, ind.FalsePositiveRate)
 		writeRedactedf(w, "  Evidence acc:     %.3f  Regression detect: %.3f  Cost: $%.4f  Latency: %dms\n",
 			ind.EvidenceAccuracy, ind.RegressionDetectionRate, ind.TotalCostUSD, ind.TotalLatencyMs)
+		if ind.CuratedFixtures != nil || ind.ExternalRepos != nil || ind.LiveInternalRepos != nil {
+			writeRedacted(w, "  Separated Static Cohorts (disjoint):\n")
+			printIndependentCohortSummary(w, "CuratedFixtures", ind.CuratedFixtures)
+			printIndependentCohortSummary(w, "ExternalRepos", ind.ExternalRepos)
+			printIndependentCohortSummary(w, "LiveInternalRepos", ind.LiveInternalRepos)
+		}
 		if cl := ind.CrossLanguageQuality; cl != nil {
 			writeRedactedf(w, "  Cross-language:   semantic_coverage=%.3f  service_edge_applicable=%t  service_edge_recall=%.3f\n",
 				cl.SemanticExtractorCoverage, cl.CrossLanguageServiceEdgeApplicable, cl.CrossLanguageServiceEdgeRecall)
 		}
 		if ma := ind.ModelAssisted; ma != nil {
 			if ma.Executed {
-				writeRedactedf(w, "  Model-assisted:   executed=%t  stop=%s  bound_violated=%t  cost=$%.4f  uncertain=$%.4f\n",
-					ma.Executed, ma.StopReason, ma.BoundViolated, ma.TotalCostUSD, ma.UncertainCostUSD)
+				writeRedactedf(w, "  ModelAssisted:    executed=%t stop=%s bound_violated=%t regression_paired_applicable=%t cost=$%.4f uncertain=$%.4f\n",
+					ma.Executed, ma.StopReason, ma.BoundViolated, ma.RegressionPairedApplicable, ma.TotalCostUSD, ma.UncertainCostUSD)
 			} else {
-				writeRedactedf(w, "  Model-assisted:   executed=%t  skip_reason=%s\n", ma.Executed, ma.SkipReason)
+				writeRedactedf(w, "  ModelAssisted:    executed=%t skip_reason=%s regression_paired_applicable=%t\n",
+					ma.Executed, ma.SkipReason, ma.RegressionPairedApplicable)
 			}
+		}
+		if he := ind.HumanEvaluation; he != nil {
+			writeRedactedf(w, "  HumanEvaluation:  executed=%t status=%s\n", he.Executed, he.Status)
 		}
 		if len(ind.Limitations) > 0 {
 			writeRedacted(w, "  Limitations:\n")
@@ -385,6 +412,37 @@ func printPhase5EvalReport(w io.Writer, report *eval.Phase5BenchmarkReport, benc
 		writeRedactedf(w, "  [%s] %-34s actual=%s (threshold: %s)\n", tag, crit.Name, crit.Actual, crit.Threshold)
 	}
 	return nil
+}
+
+func formatApplicableMetric(val float64, applicable bool) string {
+	if !applicable {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.3f", val)
+}
+
+func printIndependentCohortSummary(w io.Writer, label string, s *eval.IndependentMetricSummary) {
+	if w == nil || s == nil {
+		return
+	}
+	if s.ProjectCount == 0 {
+		writeRedactedf(w, "    %-18s (0 project(s)): omission=n/a func=n/a arch=n/a arch_prec=n/a blast=n/a useful=n/a accept=n/a fpr=n/a ev=n/a reg=n/a\n", label)
+		return
+	}
+	writeRedactedf(w, "    %-18s (%d project(s)): omission=%s func=%s arch=%.3f arch_prec=%s blast=%.3f useful=%.3f accept=%.3f fpr=%.3f ev=%.3f reg=%s\n",
+		label,
+		s.ProjectCount,
+		formatApplicableMetric(s.RequirementOmissionRecall, s.OmissionApplicable),
+		formatApplicableMetric(s.FunctionalCompletenessRecall, s.FunctionalApplicable),
+		s.ArchitectureInsightQuality,
+		formatApplicableMetric(s.ArchitectureInsightPrecision, s.ArchPrecisionApplicable),
+		s.BlastRadiusRecall,
+		s.UsefulRecommendationPrecision,
+		s.RecommendationAcceptanceRate,
+		s.FalsePositiveRate,
+		s.EvidenceAccuracy,
+		formatApplicableMetric(s.RegressionDetectionRate, s.RegressionApplicable),
+	)
 }
 
 func printReplayEvalReport(w io.Writer, report eval.BenchmarkReport, benchmarksDir string, asJSON bool) error {

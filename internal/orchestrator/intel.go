@@ -783,7 +783,7 @@ func (ic *intelCoordinator) resolveReasoningPolicy(
 ) intel.ProjectReasoningPolicy {
 	var cfgDefault bool
 	if ic != nil && ic.cfg != nil {
-		cfgDefault = ic.cfg.Defaults.AdaptiveProjectReasoning
+		cfgDefault = ic.cfg.Defaults.EffectiveAdaptiveProjectReasoning()
 	}
 	var explicitDepth types.WorkflowDepth
 	if explicitReasoningDepth {
@@ -863,216 +863,6 @@ func buildAdaptiveDegradedSummary(
 	return summary, layers, fmt.Sprintf("adaptive model reasoning degraded to static-only: %s", reason)
 }
 
-func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.EngineeringSummary {
-	if resp == nil {
-		return nil
-	}
-	sum := &types.EngineeringSummary{}
-
-	// Contributing models vs static_only.
-	if resp.ModelReasoning != nil && !resp.ModelReasoning.Degraded && len(resp.ModelReasoning.IndependentAnalyses) > 0 {
-		for _, a := range resp.ModelReasoning.IndependentAnalyses {
-			label := a.ModelAlias
-			if fam := strings.TrimSpace(a.ModelFamily); fam != "" {
-				label = fmt.Sprintf("%s (%s)", a.ModelAlias, fam)
-			}
-			sum.ContributingModels = append(sum.ContributingModels, label)
-		}
-	} else {
-		sum.ContributingModels = []string{"static_only"}
-	}
-
-	if resp.ModelReasoning != nil && resp.ModelReasoning.Degraded {
-		sum.Uncertainties = append(sum.Uncertainties, "model reasoning degraded to static-only: "+resp.ModelReasoning.DegradedReason)
-	}
-
-	switch resp.Action {
-	case transport.ProjectActionUnderstand:
-		if u := resp.Understanding; u != nil {
-			sum.Understood = strings.TrimSpace(u.PurposeSummary)
-			if sum.Understood == "" {
-				sum.Understood = fmt.Sprintf("Indexed %d module(s), %d entrypoint(s), %d API(s), and %d data model(s).", len(u.Modules), len(u.Entrypoints), len(u.APIs), len(u.DataModels))
-			}
-			sum.VerifiedCount = len(u.ConfirmedFacts)
-			sum.InferredCount = len(u.InferredRequirements) + len(u.KnownGaps) + len(u.UnverifiedAssumptions)
-			for i, g := range u.KnownGaps {
-				if i >= 5 {
-					break
-				}
-				sum.Discovered = append(sum.Discovered, g.Statement)
-				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
-					ID:           g.ID,
-					Title:        g.Statement,
-					ActionTier:   types.ActionTierOptionalImprovement,
-					Why:          "Identified project understanding gap",
-					EvidenceRefs: types.CloneStringSlice(g.EvidenceRefs),
-					SourceKind:   g.SourceKind,
-				})
-			}
-			for i, ua := range u.UnverifiedAssumptions {
-				if i >= 3 {
-					break
-				}
-				sum.Uncertainties = append(sum.Uncertainties, ua.Statement)
-			}
-			if len(u.StalePaths) > 0 {
-				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d workspace path(s) drifted since last graph sync", len(u.StalePaths)))
-			}
-			if len(u.TestingProfile.UntestedModules) > 0 {
-				sum.NextExecutableTasks = append(sum.NextExecutableTasks, fmt.Sprintf("Inspect gaps in %d untested module(s) with verify_project(action='discover')", len(u.TestingProfile.UntestedModules)))
-			}
-			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Run verify_project(action='impact', target_paths=[...]) before editing high-impact modules")
-		}
-
-	case transport.ProjectActionDiscover:
-		allItems := append(append([]types.DiscoveryOpportunity{}, resp.Opportunities...), resp.EvolutionRisks...)
-		fileCount := 0
-		if resp.GraphSummary != nil {
-			fileCount = resp.GraphSummary.FileCount
-		}
-		sum.Understood = fmt.Sprintf("Analyzed %d indexed file(s) and prioritized %d opportunity(ies) plus %d evolution risk(s).", fileCount, len(resp.Opportunities), len(resp.EvolutionRisks))
-		for _, item := range allItems {
-			if item.EpistemicTier == types.EpistemicConfirmed {
-				sum.VerifiedCount++
-			} else {
-				sum.InferredCount++
-			}
-		}
-		for i, item := range allItems {
-			if i >= 5 {
-				break
-			}
-			sum.Discovered = append(sum.Discovered, fmt.Sprintf("[%s] %s", item.ActionTier, item.Title))
-			why := strings.TrimSpace(item.WhyItMatters)
-			if why == "" {
-				why = strings.TrimSpace(item.WhatIsMissing)
-			}
-			sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
-				ID:           item.ID,
-				Title:        item.Title,
-				ActionTier:   item.ActionTier,
-				Why:          why,
-				EvidenceRefs: types.CloneStringSlice(item.EvidenceRefs),
-				Confidence:   item.Confidence,
-				SourceKind:   item.SourceKind,
-			})
-			if len(item.Assumptions) > 0 && len(sum.Uncertainties) < 4 {
-				sum.Uncertainties = append(sum.Uncertainties, item.Assumptions[0])
-			}
-		}
-		if len(resp.Opportunities) > 0 {
-			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Record accept/reject/defer decision via verify_decide(action='record') or track work via verify_tasks(action='create')")
-		}
-		if resp.ModelReasoning != nil && len(resp.ModelReasoning.Rebuttals) > 0 {
-			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Review cross-model evidence rebuttals or open bounded debate via verify_discuss(action='start')")
-		}
-
-	case transport.ProjectActionImpact:
-		if imp := resp.Impact; imp != nil {
-			sum.Understood = fmt.Sprintf("Evaluated 9-dimension change impact across %d target path(s); related_modules severity=%s, affected_tests severity=%s.",
-				len(imp.TargetPaths), imp.RelatedModules.Severity, imp.AffectedTests.Severity)
-			dims := []types.ImpactDimensionDetail{
-				imp.RelatedModules, imp.PublicInterfaces, imp.ExistingBehavior,
-				imp.DataStructures, imp.Dependencies, imp.AffectedTests,
-				imp.Performance, imp.UserExperience, imp.BackwardCompatibility,
-			}
-			for _, d := range dims {
-				if d.EpistemicTier == types.EpistemicConfirmed {
-					sum.VerifiedCount++
-				} else {
-					sum.InferredCount++
-				}
-				if d.Severity == "high" && len(sum.Discovered) < 5 {
-					sum.Discovered = append(sum.Discovered, fmt.Sprintf("[%s:%s] %s", d.Dimension, d.Severity, d.Summary))
-				}
-			}
-			for i, c := range imp.RequirementConflicts {
-				if i >= 3 {
-					break
-				}
-				sum.InferredCount++
-				sum.Discovered = append(sum.Discovered, "Conflict: "+c.Summary)
-				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
-					ID:           c.ID,
-					Title:        c.Summary,
-					ActionTier:   types.ActionTierMandatoryCorrection,
-					Why:          "Potential conflict with existing requirement or historical decision (" + c.SourceKind + ")",
-					EvidenceRefs: types.CloneStringSlice(c.EvidenceRefs),
-					SourceKind:   c.SourceKind,
-				})
-			}
-			for i, s := range imp.SimplificationOpportunities {
-				if i >= 2 {
-					break
-				}
-				sum.InferredCount++
-				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
-					ID:           s.ID,
-					Title:        s.Summary,
-					ActionTier:   types.ActionTierOptionalImprovement,
-					Why:          s.ExpectedBenefit,
-					EvidenceRefs: types.CloneStringSlice(s.AffectedPaths),
-					SourceKind:   string(s.EpistemicTier),
-				})
-			}
-			if len(imp.StalePaths) > 0 {
-				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d workspace path(s) stale during impact analysis", len(imp.StalePaths)))
-			}
-			if len(imp.AffectedTests.AffectedItems) > 0 {
-				sum.NextExecutableTasks = append(sum.NextExecutableTasks, fmt.Sprintf("Run %d affected test target(s) before finalizing edits", len(imp.AffectedTests.AffectedItems)))
-			}
-			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Use verify_decide(action='record') to log accepted trade-offs or verify_tasks(action='create') for follow-up improvements")
-		}
-
-	case transport.ProjectActionImprove:
-		if rep := resp.Improvement; rep != nil {
-			sum.Understood = fmt.Sprintf("Completed read-only continuous improvement scan: %d prioritized candidate(s), %d suggested task(s), %d suppressed unchanged rejection(s).",
-				len(rep.Items), len(rep.SuggestedTasks), len(rep.SuppressedRecommendations))
-			for _, it := range rep.Items {
-				if it.EpistemicTier == types.EpistemicConfirmed {
-					sum.VerifiedCount++
-				} else {
-					sum.InferredCount++
-				}
-			}
-			for i, it := range rep.Items {
-				if i >= 5 {
-					break
-				}
-				sum.Discovered = append(sum.Discovered, fmt.Sprintf("[%s|%s] %s", it.Category, it.ActionTier, it.Title))
-				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
-					ID:           it.ID,
-					Title:        it.Title,
-					ActionTier:   it.ActionTier,
-					Why:          it.Summary,
-					EvidenceRefs: types.CloneStringSlice(it.EvidenceRefs),
-					SourceKind:   it.Category,
-				})
-			}
-			if rep.KnowledgeQuality.StaleDecisionCount > 0 {
-				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d historical decision(s) drifted against live code", rep.KnowledgeQuality.StaleDecisionCount))
-			}
-			if rep.KnowledgeQuality.RollbackConflictCount > 0 {
-				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d task(s) have unresolved ROLLBACK_CONFLICT state", rep.KnowledgeQuality.RollbackConflictCount))
-			}
-			if len(rep.SuggestedTasks) > 0 {
-				sum.NextExecutableTasks = append(sum.NextExecutableTasks, fmt.Sprintf("Create scoped task(s) via verify_tasks(action='create') from %d suggested candidate(s)", len(rep.SuggestedTasks)))
-			}
-			sum.NextExecutableTasks = append(sum.NextExecutableTasks, "Record accept/reject/supersede decisions via verify_decide(action='record')")
-		}
-	}
-
-	if resp.ModelReasoning != nil {
-		for _, reb := range resp.ModelReasoning.Rebuttals {
-			if reb.Stance == "CHALLENGE" && len(sum.Uncertainties) < 5 {
-				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("Challenge by %s on %s: %s", reb.ReviewerAlias, reb.TargetID, reb.Rationale))
-			}
-		}
-	}
-
-	return sum
-}
-
 func (ic *intelCoordinator) projectUnderstand(
 	ctx context.Context,
 	sb *sandbox.Sandbox,
@@ -1110,7 +900,8 @@ func (ic *intelCoordinator) projectUnderstand(
 		Warnings:         warnings,
 	}
 
-	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, false)
+	_, _, highBlast := intel.EstimateStaticScopeBlastRadius(sb, graph, req.FocusPaths)
+	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, highBlast)
 	if !policy.ShouldUseModel {
 		resp.ReasoningTrace = []types.ReasoningLayerRecord{
 			{Layer: "static_graph", Status: "executed", DurationMs: staticDurMs},
@@ -1119,7 +910,7 @@ func (ic *intelCoordinator) projectUnderstand(
 		return resp, nil
 	}
 
-	limiter := newRequestCallLimiter(policy.MaxModelCalls)
+	limiter := newRequestCallLimiterForPolicy(policy, policy.TargetCount)
 	merged, mSummary, snap, modelWarns, merr := ic.runUnderstandingModelReasoning(ctx, pol, sb, graph, req, hostClientName, policy, limiter, understanding, onProgress)
 	if merr != nil {
 		if !policy.AllowDegrade || ctx.Err() != nil {
@@ -1199,7 +990,8 @@ func (ic *intelCoordinator) projectDiscover(
 		Warnings:                  warnings,
 	}
 
-	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, false)
+	_, _, highBlast := intel.EstimateStaticScopeBlastRadius(sb, graph, req.FocusPaths)
+	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, highBlast)
 	if !policy.ShouldUseModel {
 		resp.ReasoningTrace = []types.ReasoningLayerRecord{
 			{Layer: "static_graph", Status: "executed", DurationMs: staticDurMs},
@@ -1208,7 +1000,7 @@ func (ic *intelCoordinator) projectDiscover(
 		return resp, nil
 	}
 
-	limiter := newRequestCallLimiter(policy.MaxModelCalls)
+	limiter := newRequestCallLimiterForPolicy(policy, policy.TargetCount)
 	merged, mSummary, snap, modelWarns, merr := ic.runDiscoveryModelReasoning(ctx, pol, sb, graph, req, hostClientName, policy, limiter, dRes, dOpts, onProgress)
 	if merr != nil {
 		if !policy.AllowDegrade || ctx.Err() != nil {
@@ -1281,7 +1073,14 @@ func (ic *intelCoordinator) projectImpact(
 		Warnings:         warnings,
 	}
 
-	highBlast := imp.RelatedModules.Severity == "high" || len(imp.RelatedModules.AffectedItems) >= 3
+	impactScope := imp.TargetPaths
+	if len(impactScope) == 0 {
+		impactScope = req.TargetPaths
+	}
+	if len(impactScope) == 0 {
+		impactScope = req.FocusPaths
+	}
+	_, _, highBlast := intel.EstimateStaticScopeBlastRadius(sb, graph, impactScope)
 	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, highBlast)
 	if !policy.ShouldUseModel {
 		resp.ReasoningTrace = []types.ReasoningLayerRecord{
@@ -1291,7 +1090,7 @@ func (ic *intelCoordinator) projectImpact(
 		return resp, nil
 	}
 
-	limiter := newRequestCallLimiter(policy.MaxModelCalls)
+	limiter := newRequestCallLimiterForPolicy(policy, policy.TargetCount)
 	merged, mSummary, snap, modelWarns, merr := ic.runImpactModelReasoning(ctx, pol, sb, graph, req, hostClientName, policy, limiter, imp, onProgress)
 	if merr != nil {
 		if !policy.AllowDegrade || ctx.Err() != nil {

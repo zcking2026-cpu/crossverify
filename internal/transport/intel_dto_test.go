@@ -296,3 +296,102 @@ func TestNormalizeAndValidateProjectRequestImproveStaticOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestProjectRequestReasoningPrecedenceTruthTable(t *testing.T) {
+	// Pin every static-only action rejection rule.
+	for _, action := range []string{ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery, ProjectActionImprove} {
+		for _, tc := range []struct {
+			suffix  string
+			payload string
+		}{
+			{"use_model_true", `{"action":"` + action + `","workspace_path":".","query_kind":"blast_radius","target":"x","use_model":true}`},
+			{"adaptive_true", `{"action":"` + action + `","workspace_path":".","query_kind":"blast_radius","target":"x","adaptive_reasoning":true}`},
+			{"max_model_calls_pos", `{"action":"` + action + `","workspace_path":".","query_kind":"blast_radius","target":"x","max_model_calls":1}`},
+		} {
+			var req ProjectRequest
+			if err := json.Unmarshal([]byte(tc.payload), &req); err != nil {
+				t.Fatalf("%s/%s unmarshal: %v", action, tc.suffix, err)
+			}
+			if _, err := NormalizeAndValidateProjectRequest(req); err == nil {
+				t.Fatalf("expected rejection for static action %s with %s", action, tc.suffix)
+			}
+		}
+	}
+
+	// Pin all reasoning precedence combinations on discover.
+	t.Run("disable_model_and_use_model_true_rejected", func(t *testing.T) {
+		var req ProjectRequest
+		if err := json.Unmarshal([]byte(`{"action":"discover","workspace_path":".","use_model":true,"disable_model":true}`), &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, err := NormalizeAndValidateProjectRequest(req); err == nil {
+			t.Fatalf("expected error when both use_model=true and disable_model=true")
+		}
+	})
+
+	t.Run("disable_model_true_with_adaptive_true_allowed_and_preserved", func(t *testing.T) {
+		var req ProjectRequest
+		if err := json.Unmarshal([]byte(`{"action":"discover","workspace_path":".","disable_model":true,"adaptive_reasoning":true}`), &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		got, err := NormalizeAndValidateProjectRequest(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !got.DisableModel || got.UseModel || got.AdaptiveReasoning == nil || !*got.AdaptiveReasoning {
+			t.Fatalf("unexpected normalized DTO: %+v", got)
+		}
+	})
+
+	t.Run("explicit_use_model_false_with_adaptive_true_preserved", func(t *testing.T) {
+		var req ProjectRequest
+		if err := json.Unmarshal([]byte(`{"action":"discover","workspace_path":".","use_model":false,"adaptive_reasoning":true}`), &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		got, err := NormalizeAndValidateProjectRequest(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got.UseModel || !got.IsUseModelExplicitFalse() || got.AdaptiveReasoning == nil || !*got.AdaptiveReasoning {
+			t.Fatalf("explicit use_model=false not preserved: %+v", got)
+		}
+	})
+
+	t.Run("explicit_use_model_true_with_adaptive_false_preserved", func(t *testing.T) {
+		var req ProjectRequest
+		if err := json.Unmarshal([]byte(`{"action":"discover","workspace_path":".","use_model":true,"adaptive_reasoning":false}`), &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		got, err := NormalizeAndValidateProjectRequest(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !got.UseModel || got.IsUseModelExplicitFalse() || got.AdaptiveReasoning == nil || *got.AdaptiveReasoning {
+			t.Fatalf("unexpected normalized DTO: %+v", got)
+		}
+	})
+
+	t.Run("adaptive_false_alone_and_all_omitted_distinguished", func(t *testing.T) {
+		var reqFalse, reqOmitted ProjectRequest
+		if err := json.Unmarshal([]byte(`{"action":"discover","workspace_path":".","adaptive_reasoning":false}`), &reqFalse); err != nil {
+			t.Fatalf("unmarshal adaptive false: %v", err)
+		}
+		if err := json.Unmarshal([]byte(`{"action":"discover","workspace_path":"."}`), &reqOmitted); err != nil {
+			t.Fatalf("unmarshal omitted: %v", err)
+		}
+		gotFalse, err := NormalizeAndValidateProjectRequest(reqFalse)
+		if err != nil {
+			t.Fatalf("normalize adaptive false: %v", err)
+		}
+		gotOmitted, err := NormalizeAndValidateProjectRequest(reqOmitted)
+		if err != nil {
+			t.Fatalf("normalize omitted: %v", err)
+		}
+		if gotFalse.AdaptiveReasoning == nil || *gotFalse.AdaptiveReasoning || gotFalse.IsUseModelExplicitFalse() {
+			t.Fatalf("expected explicit adaptive=false without explicit use_model=false, got %+v", gotFalse)
+		}
+		if gotOmitted.AdaptiveReasoning != nil || gotOmitted.UseModel || gotOmitted.IsUseModelExplicitFalse() {
+			t.Fatalf("expected nil AdaptiveReasoning when omitted, got %+v", gotOmitted)
+		}
+	})
+}

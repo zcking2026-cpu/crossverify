@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"crossverify/internal/roles"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/types"
 )
 
@@ -452,4 +453,409 @@ func TestAdaptiveProjectReasoningDepthAndTaskGuidance(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveProjectReasoningPolicyTruthTableAndSlotBudgets(t *testing.T) {
+	mustPlan := func(tt types.TaskType) *types.EffectiveWorkflowPlan {
+		p, err := PlanWorkflow(WorkflowPlanInput{
+			AuditType: types.AuditCodeDelivery,
+			TaskType:  tt,
+		})
+		if err != nil {
+			t.Fatalf("PlanWorkflow(%s): %v", tt, err)
+		}
+		return &p
+	}
+
+	archPlan := mustPlan(types.TaskArchitectureReview)
+	featImplPlan := mustPlan(types.TaskFeatureImplementation)
+	featExtPlan := mustPlan(types.TaskFeatureExtension)
+	refacPlan := mustPlan(types.TaskRefactoring)
+	bugPlan := mustPlan(types.TaskBugFix)
+	docPlan := mustPlan(types.TaskDocumentation)
+	prodPlan := mustPlan(types.TaskProductImprovement)
+
+	// 1. Precedence truth table rows.
+	truthRows := []struct {
+		name         string
+		in           ProjectReasoningPolicyInput
+		wantUse      bool
+		wantMode     string
+		wantDegrade  bool
+		wantSkip     string
+	}{
+		{
+			name: "disable_model_true_beats_adaptive_true",
+			in: ProjectReasoningPolicyInput{
+				DisableModel:      true,
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				Plan:              archPlan,
+			},
+			wantUse:  false,
+			wantMode: "static_only",
+			wantSkip: "disabled_by_caller",
+		},
+		{
+			name: "explicit_use_model_false_beats_adaptive_true",
+			in: ProjectReasoningPolicyInput{
+				UseModelExplicitFalse: true,
+				AdaptiveReasoning:     boolPtr(true),
+				ConfigAdaptiveDefault: true,
+				HasTaskContext:        true,
+				Plan:                  archPlan,
+			},
+			wantUse:  false,
+			wantMode: "static_only",
+			wantSkip: "disabled_by_caller",
+		},
+		{
+			name: "use_model_true_with_adaptive_false_runs_explicit_fail_closed",
+			in: ProjectReasoningPolicyInput{
+				UseModel:          true,
+				AdaptiveReasoning: boolPtr(false),
+				HasTaskContext:    true,
+				Plan:              bugPlan,
+			},
+			wantUse:     true,
+			wantMode:    "explicit_model",
+			wantDegrade: false,
+		},
+		{
+			name: "adaptive_false_with_omitted_use_model_stays_static",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning:     boolPtr(false),
+				ConfigAdaptiveDefault: true,
+				HasTaskContext:        true,
+				Plan:                  archPlan,
+			},
+			wantUse:  false,
+			wantMode: "static_only",
+			wantSkip: "disabled_by_caller",
+		},
+		{
+			name: "adaptive_nil_uses_config_default_true",
+			in: ProjectReasoningPolicyInput{
+				ConfigAdaptiveDefault: true,
+				HasTaskContext:        true,
+				Plan:                  featImplPlan,
+			},
+			wantUse:     true,
+			wantMode:    "adaptive",
+			wantDegrade: true,
+		},
+		{
+			name: "adaptive_nil_and_config_default_false_preserves_legacy_static",
+			in: ProjectReasoningPolicyInput{
+				ConfigAdaptiveDefault: false,
+				HasTaskContext:        true,
+				Plan:                  archPlan,
+			},
+			wantUse:  false,
+			wantMode: "static_only",
+			wantSkip: "legacy_static_default",
+		},
+		{
+			name: "adaptive_true_without_task_context_skips_no_task_context",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    false,
+				Plan:              archPlan,
+			},
+			wantUse:  false,
+			wantMode: "static_only",
+			wantSkip: "no_task_context",
+		},
+	}
+
+	for _, tc := range truthRows {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveProjectReasoningPolicy(tc.in)
+			if got.ShouldUseModel != tc.wantUse || got.TriggerMode != tc.wantMode || got.AllowDegrade != tc.wantDegrade || got.SkipReason != tc.wantSkip {
+				t.Fatalf("got=%+v, want ShouldUseModel=%t TriggerMode=%q AllowDegrade=%t SkipReason=%q",
+					got, tc.wantUse, tc.wantMode, tc.wantDegrade, tc.wantSkip)
+			}
+		})
+	}
+
+	// 2. Adaptive task-gating & explicit layer slot allocation invariants.
+	staticTasks := []struct {
+		name string
+		plan *types.EffectiveWorkflowPlan
+	}{
+		{"BUG_FIX", bugPlan},
+		{"DOCUMENTATION", docPlan},
+		{"low_blast_REFACTORING", refacPlan},
+	}
+	for _, tc := range staticTasks {
+		t.Run("adaptive_static_"+tc.name, func(t *testing.T) {
+			got := ResolveProjectReasoningPolicy(ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				Plan:              tc.plan,
+			})
+			if got.ShouldUseModel || got.TriggerMode != "static_only" || got.SkipReason != "task_type_static_sufficient" {
+				t.Fatalf("%s expected static_only (task_type_static_sufficient), got %+v", tc.name, got)
+			}
+		})
+	}
+
+	slotCases := []struct {
+		name         string
+		in           ProjectReasoningPolicyInput
+		wantTargets  int
+		wantRebuttal bool
+		wantPrimary  int
+		wantRebSlots int
+		wantRetry    int
+		wantMaxCalls int
+	}{
+		{
+			name: "moderate_FEATURE_IMPLEMENTATION",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				Plan:              featImplPlan,
+			},
+			wantTargets:  1,
+			wantRebuttal: false,
+			wantPrimary:  1,
+			wantRebSlots: 0,
+			wantRetry:    1,
+			wantMaxCalls: 2,
+		},
+		{
+			name: "moderate_low_blast_FEATURE_EXTENSION",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				HighBlastRadius:   false,
+				Plan:              featExtPlan,
+			},
+			wantTargets:  1,
+			wantRebuttal: false,
+			wantPrimary:  1,
+			wantRebSlots: 0,
+			wantRetry:    1,
+			wantMaxCalls: 2,
+		},
+		{
+			name: "high_blast_FEATURE_EXTENSION",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				HighBlastRadius:   true,
+				Plan:              featExtPlan,
+			},
+			wantTargets:  2,
+			wantRebuttal: true,
+			wantPrimary:  2,
+			wantRebSlots: 1,
+			wantRetry:    0,
+			wantMaxCalls: 3,
+		},
+		{
+			name: "high_blast_REFACTORING",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				HighBlastRadius:   true,
+				Plan:              refacPlan,
+			},
+			wantTargets:  2,
+			wantRebuttal: true,
+			wantPrimary:  2,
+			wantRebSlots: 1,
+			wantRetry:    0,
+			wantMaxCalls: 3,
+		},
+		{
+			name: "deep_ARCHITECTURE_REVIEW",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				Plan:              archPlan,
+			},
+			wantTargets:  2,
+			wantRebuttal: true,
+			wantPrimary:  2,
+			wantRebSlots: 1,
+			wantRetry:    1,
+			wantMaxCalls: 4,
+		},
+		{
+			name: "deep_PRODUCT_IMPROVEMENT",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				Plan:              prodPlan,
+			},
+			wantTargets:  2,
+			wantRebuttal: true,
+			wantPrimary:  2,
+			wantRebSlots: 1,
+			wantRetry:    1,
+			wantMaxCalls: 4,
+		},
+		{
+			name: "explicit_max_calls_1_on_deep",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				MaxModelCalls:     1,
+				Plan:              archPlan,
+			},
+			wantTargets:  1,
+			wantRebuttal: false,
+			wantPrimary:  1,
+			wantRebSlots: 0,
+			wantRetry:    0,
+			wantMaxCalls: 1,
+		},
+		{
+			name: "explicit_max_calls_2_on_deep",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				MaxModelCalls:     2,
+				Plan:              archPlan,
+			},
+			wantTargets:  2,
+			wantRebuttal: false,
+			wantPrimary:  2,
+			wantRebSlots: 0,
+			wantRetry:    0,
+			wantMaxCalls: 2,
+		},
+		{
+			name: "explicit_max_calls_5_on_deep",
+			in: ProjectReasoningPolicyInput{
+				AdaptiveReasoning: boolPtr(true),
+				HasTaskContext:    true,
+				MaxModelCalls:     5,
+				Plan:              archPlan,
+			},
+			wantTargets:  2,
+			wantRebuttal: true,
+			wantPrimary:  2,
+			wantRebSlots: 1,
+			wantRetry:    2,
+			wantMaxCalls: 5,
+		},
+		{
+			name: "explicit_use_model_preserves_unlimited_calls_when_zero",
+			in: ProjectReasoningPolicyInput{
+				UseModel:       true,
+				HasTaskContext: true,
+				Plan:           archPlan,
+			},
+			wantTargets:  2,
+			wantRebuttal: true,
+			wantPrimary:  2,
+			wantRebSlots: 1,
+			wantRetry:    0,
+			wantMaxCalls: 0,
+		},
+	}
+
+	for _, tc := range slotCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveProjectReasoningPolicy(tc.in)
+			if !got.ShouldUseModel ||
+				got.TargetCount != tc.wantTargets ||
+				got.AllowRebuttal != tc.wantRebuttal ||
+				got.PrimarySlots != tc.wantPrimary ||
+				got.RebuttalSlots != tc.wantRebSlots ||
+				got.RetryMargin != tc.wantRetry ||
+				got.MaxModelCalls != tc.wantMaxCalls {
+				t.Fatalf("%s mismatch:\ngot:  %+v\nwant: targets=%d reb=%t primary=%d rebSlots=%d retry=%d maxCalls=%d",
+					tc.name, got, tc.wantTargets, tc.wantRebuttal, tc.wantPrimary, tc.wantRebSlots, tc.wantRetry, tc.wantMaxCalls)
+			}
+			if got.MaxModelCalls > 0 && got.PrimarySlots+got.RebuttalSlots+got.RetryMargin != got.MaxModelCalls {
+				t.Fatalf("%s invariant failed: PrimarySlots(%d)+RebuttalSlots(%d)+RetryMargin(%d) != MaxModelCalls(%d)",
+					tc.name, got.PrimarySlots, got.RebuttalSlots, got.RetryMargin, got.MaxModelCalls)
+			}
+		})
+	}
+}
+
+func TestEstimateStaticScopeBlastRadius(t *testing.T) {
+	ws := t.TempDir()
+	sb, err := sandbox.New(ws, nil, []string{"secrets/**"})
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	if d, tot, hb := EstimateStaticScopeBlastRadius(sb, nil, []string{"core"}); d != 0 || tot != 0 || hb {
+		t.Fatalf("nil graph expected (0,0,false), got (%d,%d,%t)", d, tot, hb)
+	}
+
+	addMod := func(g *types.ProjectKnowledgeGraph, mod string) {
+		g.Nodes["module:"+mod] = types.KnowledgeNode{
+			ID:     "module:" + mod,
+			Kind:   types.NodeModule,
+			Name:   mod,
+			Module: mod,
+			Path:   mod,
+		}
+	}
+	addImp := func(g *types.ProjectKnowledgeGraph, fromMod, toMod string, kind types.GraphEdgeKind) {
+		g.Edges = append(g.Edges, types.KnowledgeEdge{
+			ID:     fromMod + "->" + toMod,
+			Kind:   kind,
+			FromID: "module:" + fromMod,
+			ToID:   "module:" + toMod,
+		})
+	}
+
+	t.Run("low_blast_and_sensitive_exclusion_and_depth_3_cap", func(t *testing.T) {
+		g := &types.ProjectKnowledgeGraph{Nodes: map[string]types.KnowledgeNode{}}
+		for _, m := range []string{"core", "d1a", "d1b", "d2a", "d3a", "d4_too_deep", "secrets"} {
+			addMod(g, m)
+		}
+		addImp(g, "d1a", "core", types.EdgeImports)
+		addImp(g, "d1b", "core", types.EdgeDependsOn)
+		addImp(g, "d2a", "d1a", types.EdgeImports)
+		addImp(g, "d3a", "d2a", types.EdgeImports)
+		addImp(g, "d4_too_deep", "d3a", types.EdgeImports) // depth 4: must NOT count
+		addImp(g, "secrets", "core", types.EdgeImports)     // denied by sandbox: must NOT count
+
+		direct, total, high := EstimateStaticScopeBlastRadius(sb, g, []string{"core", "secrets/key.txt"})
+		if direct != 2 || total != 4 || high {
+			t.Fatalf("expected direct=2 total=4 high=false, got (%d,%d,%t)", direct, total, high)
+		}
+	})
+
+	t.Run("direct_3_triggers_high_blast", func(t *testing.T) {
+		g := &types.ProjectKnowledgeGraph{Nodes: map[string]types.KnowledgeNode{}}
+		for _, m := range []string{"core", "m1", "m2", "m3"} {
+			addMod(g, m)
+		}
+		addImp(g, "m1", "core", types.EdgeImports)
+		addImp(g, "m2", "core", types.EdgeImports)
+		addImp(g, "m3", "core", types.EdgeDependsOn)
+
+		direct, total, high := EstimateStaticScopeBlastRadius(sb, g, []string{"core/a.go"})
+		if direct != 3 || total != 3 || !high {
+			t.Fatalf("expected direct=3 total=3 high=true, got (%d,%d,%t)", direct, total, high)
+		}
+	})
+
+	t.Run("total_6_across_3_hops_triggers_high_blast", func(t *testing.T) {
+		g := &types.ProjectKnowledgeGraph{Nodes: map[string]types.KnowledgeNode{}}
+		for _, m := range []string{"core", "d1", "d2a", "d2b", "d3a", "d3b", "d3c"} {
+			addMod(g, m)
+		}
+		addImp(g, "d1", "core", types.EdgeImports)
+		addImp(g, "d2a", "d1", types.EdgeImports)
+		addImp(g, "d2b", "d1", types.EdgeImports)
+		addImp(g, "d3a", "d2a", types.EdgeImports)
+		addImp(g, "d3b", "d2a", types.EdgeImports)
+		addImp(g, "d3c", "d2b", types.EdgeDependsOn)
+
+		direct, total, high := EstimateStaticScopeBlastRadius(sb, g, []string{"core"})
+		if direct != 1 || total != 6 || !high {
+			t.Fatalf("expected direct=1 total=6 high=true, got (%d,%d,%t)", direct, total, high)
+		}
+	})
 }

@@ -18,6 +18,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/hook"
+	"crossverify/internal/transport"
 )
 
 func TestCLIUsageBannerAndInitHelp(t *testing.T) {
@@ -768,4 +769,168 @@ func TestCLIInitThreeWorkingModesAndRestrictedPaths(t *testing.T) {
 	if !strings.Contains(out.String(), "Working mode: Autonomous Development (writes enabled)") {
 		t.Fatalf("expected Autonomous Development display name in init output:\n%s", out.String())
 	}
+}
+
+func TestCLIInitAdaptiveProjectReasoningDefaultsAndFlags(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Fresh default collaborative init enables adaptive_project_reasoning=true & $0.25 request cap.
+	collabCfg := filepath.Join(base, "default_collab.yaml")
+	var out, errOut bytes.Buffer
+	if code := Run(context.Background(), []string{"init", "--config", collabCfg}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("init default failed: code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "  Reasoning:    adaptive_project_reasoning=true, project_reasoning_budget_usd=0.25\n") {
+		t.Fatalf("init stdout missing Reasoning summary:\n%s", out.String())
+	}
+	rawCollab, err := config.LoadRaw(collabCfg)
+	if err != nil {
+		t.Fatalf("LoadRaw(default_collab): %v", err)
+	}
+	if rawCollab.Defaults.AdaptiveProjectReasoning == nil || !*rawCollab.Defaults.AdaptiveProjectReasoning || rawCollab.Defaults.ProjectReasoningBudgetUSD != 0.25 {
+		t.Fatalf("unexpected collaborative reasoning defaults: %+v", rawCollab.Defaults)
+	}
+	diskCollab, _ := os.ReadFile(collabCfg)
+	if !strings.Contains(string(diskCollab), "adaptive_project_reasoning: true") || !strings.Contains(string(diskCollab), "project_reasoning_budget_usd: 0.25") {
+		t.Fatalf("disk YAML missing adaptive_project_reasoning/project_reasoning_budget_usd:\n%s", string(diskCollab))
+	}
+
+	// 2. Read-only mode defaults adaptive_project_reasoning=false & budget=0.
+	roCfg := filepath.Join(base, "read_only.yaml")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"init", "--config", roCfg, "--working-mode", "read-only"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("init read-only failed: code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "  Reasoning:    adaptive_project_reasoning=false, project_reasoning_budget_usd=0.00\n") {
+		t.Fatalf("read-only init stdout missing expected Reasoning summary:\n%s", out.String())
+	}
+	rawRO, err := config.LoadRaw(roCfg)
+	if err != nil {
+		t.Fatalf("LoadRaw(read_only): %v", err)
+	}
+	if rawRO.Defaults.AdaptiveProjectReasoning == nil || *rawRO.Defaults.AdaptiveProjectReasoning || rawRO.Defaults.ProjectReasoningBudgetUSD != 0 {
+		t.Fatalf("read-only mode should set adaptive_project_reasoning=false and budget=0, got %+v", rawRO.Defaults)
+	}
+	diskRO, _ := os.ReadFile(roCfg)
+	if !strings.Contains(string(diskRO), "adaptive_project_reasoning: false") {
+		t.Fatalf("read-only disk YAML missing explicit adaptive_project_reasoning: false:\n%s", string(diskRO))
+	}
+
+	// 3. Explicit --adaptive-reasoning=false overrides collaborative default.
+	optOutCfg := filepath.Join(base, "collab_opt_out.yaml")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"init", "--config", optOutCfg, "--adaptive-reasoning=false"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("init collaborative opt-out failed: code=%d err=%q", code, errOut.String())
+	}
+	rawOptOut, err := config.LoadRaw(optOutCfg)
+	if err != nil {
+		t.Fatalf("LoadRaw(collab_opt_out): %v", err)
+	}
+	if rawOptOut.Defaults.AdaptiveProjectReasoning == nil || *rawOptOut.Defaults.AdaptiveProjectReasoning || rawOptOut.Defaults.ProjectReasoningBudgetUSD != 0 {
+		t.Fatalf("collaborative --adaptive-reasoning=false should yield false & $0, got %+v", rawOptOut.Defaults)
+	}
+
+	// 4. Explicit --adaptive-reasoning=true and --project-budget-usd overrides read-only default.
+	roOptInCfg := filepath.Join(base, "readonly_opt_in.yaml")
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"init", "--config", roOptInCfg, "--working-mode", "read-only", "--adaptive-reasoning=true", "--project-budget-usd=0.60"}, strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("init read-only opt-in failed: code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "  Reasoning:    adaptive_project_reasoning=true, project_reasoning_budget_usd=0.60\n") {
+		t.Fatalf("unexpected Reasoning summary for opt-in:\n%s", out.String())
+	}
+	rawROOptIn, err := config.LoadRaw(roOptInCfg)
+	if err != nil {
+		t.Fatalf("LoadRaw(readonly_opt_in): %v", err)
+	}
+	if rawROOptIn.Defaults.AdaptiveProjectReasoning == nil || !*rawROOptIn.Defaults.AdaptiveProjectReasoning || rawROOptIn.Defaults.ProjectReasoningBudgetUSD != 0.60 {
+		t.Fatalf("unexpected read-only opt-in defaults: %+v", rawROOptIn.Defaults)
+	}
+
+	// 5. Invalid --project-budget-usd fails closed with exit 2 without creating file.
+	for _, bad := range []string{"-0.5", "NaN", "Inf"} {
+		badCfg := filepath.Join(base, "bad_"+bad+".yaml")
+		out.Reset()
+		errOut.Reset()
+		if code := Run(context.Background(), []string{"init", "--config", badCfg, "--project-budget-usd", bad}, strings.NewReader(""), &out, &errOut); code != 2 {
+			t.Fatalf("--project-budget-usd=%s expected exit 2, got %d (err=%q)", bad, code, errOut.String())
+		}
+		if _, serr := os.Stat(badCfg); !os.IsNotExist(serr) {
+			t.Fatalf("--project-budget-usd=%s created file unexpectedly", bad)
+		}
+	}
+}
+
+func TestCLIProjectReasoningPrecedenceTruthTable(t *testing.T) {
+	isolateCLIGCOperatorEnv(t)
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/cliprec\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	sessDir := t.TempDir()
+
+	// Config with adaptive_project_reasoning: true + no usable models -> deterministic degraded vs static_only distinction.
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	var initOut, initErr bytes.Buffer
+	if code := Run(context.Background(), []string{"init", "--config", cfgPath}, strings.NewReader(""), &initOut, &initErr); code != 0 {
+		t.Fatalf("init failed: %d err=%s", code, initErr.String())
+	}
+
+	assertTraceReason := func(t *testing.T, args []string, wantExit int, wantSkipReason string, wantDegraded bool) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), append([]string{"project"}, args...), strings.NewReader(""), &out, &errBuf)
+		if code != wantExit {
+			t.Fatalf("args=%v code=%d (want %d) stdout=%s stderr=%s", args, code, wantExit, out.String(), errBuf.String())
+		}
+		if wantExit != 0 {
+			return
+		}
+		var resp transport.ProjectResponse
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatalf("args=%v decode json: %v\nraw=%s", args, err, out.String())
+		}
+		if wantDegraded {
+			if resp.ModelReasoning == nil || !resp.ModelReasoning.Degraded {
+				t.Fatalf("args=%v expected degraded adaptive summary, got %+v", args, resp.ModelReasoning)
+			}
+			return
+		}
+		if resp.ModelReasoning != nil {
+			t.Fatalf("args=%v expected $0 static_only (ModelReasoning=nil), got %+v", args, resp.ModelReasoning)
+		}
+		if len(resp.ReasoningTrace) < 2 || resp.ReasoningTrace[1].Reason != wantSkipReason {
+			t.Fatalf("args=%v expected skip reason %q, got trace %+v", args, wantSkipReason, resp.ReasoningTrace)
+		}
+	}
+
+	// 1. Static actions reject model/adaptive/max-model-calls flags.
+	assertTraceReason(t, []string{"improve", "-w", ws, "--config", cfgPath, "--adaptive=true"}, 2, "", false)
+	assertTraceReason(t, []string{"sync", "-w", ws, "--config", cfgPath, "--use-model=true"}, 2, "", false)
+	assertTraceReason(t, []string{"query", "-w", ws, "--config", cfgPath, "--query-kind", "blast_radius", "--target", "main.go", "--max-model-calls", "1"}, 2, "", false)
+
+	// 2. Contradictory --use-model=true + --disable-model fails closed (exit 2).
+	assertTraceReason(t, []string{"discover", "-w", ws, "--config", cfgPath, "--use-model=true", "--disable-model"}, 2, "", false)
+
+	// 3. --disable-model beats --adaptive=true -> disabled_by_caller.
+	assertTraceReason(t, []string{"discover", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath, "--task-type", "ARCHITECTURE_REVIEW", "--adaptive=true", "--disable-model", "--json"}, 0, "disabled_by_caller", false)
+
+	// 4. Explicit --use-model=false beats --adaptive=true and config adaptive default -> disabled_by_caller.
+	assertTraceReason(t, []string{"discover", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath, "--task-type", "ARCHITECTURE_REVIEW", "--adaptive=true", "--use-model=false", "--json"}, 0, "disabled_by_caller", false)
+
+	// 5. Explicit --adaptive=false overrides config adaptive default -> disabled_by_caller.
+	assertTraceReason(t, []string{"discover", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath, "--task-type", "ARCHITECTURE_REVIEW", "--adaptive=false", "--json"}, 0, "disabled_by_caller", false)
+
+	// 6. Config adaptive default (nil CLI flag) triggers adaptive for FEATURE_IMPLEMENTATION -> degrades gracefully (no models configured).
+	assertTraceReason(t, []string{"discover", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath, "--task-type", "FEATURE_IMPLEMENTATION", "--json"}, 0, "", true)
+
+	// 7. --use-model=true + --adaptive=false fails closed when no models configured (exit 1, NOT degraded!).
+	assertTraceReason(t, []string{"discover", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath, "--use-model=true", "--adaptive=false", "--json"}, 1, "", false)
 }

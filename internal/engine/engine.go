@@ -94,10 +94,11 @@ type RoundRequest struct {
 	MaxTurns              int
 	SoftContextBytes      int
 	HardContextBytes      int
-	EgressPolicy        *config.EgressPolicy
-	CostLedger          *CostLedger
-	SecondaryCostLedger *CostLedger
-	Validator           PostTurnValidator
+	EgressPolicy          *config.EgressPolicy
+	CostLedger            *CostLedger
+	SecondaryCostLedger   *CostLedger
+	AdditionalCostLedgers []*CostLedger
+	Validator             PostTurnValidator
 	IsCancelled         func() bool
 }
 

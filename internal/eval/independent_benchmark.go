@@ -26,6 +26,10 @@ import (
 // engineering intelligence benchmark suite.
 const EvaluationModeIndependentRealWorld = "independent_realworld_intelligence_benchmark"
 
+// RegressionPairedStaticOnlyNote explicitly discloses that mutation-based regression probes
+// execute strictly on static project cohorts and are not paired in the live model-assisted arm.
+const RegressionPairedStaticOnlyNote = "regression_detection_measured_on_static_cohorts_only_not_paired_in_live_model_arm"
+
 const independentProjectMaxOpportunities = 35
 
 // independentDiscoveryPerspectives returns the canonical full discovery perspective set
@@ -98,6 +102,21 @@ func RunIndependentIntelligenceBenchmark(
 	return report, nil
 }
 
+func defaultHumanEvaluationReport() *HumanEvaluationReport {
+	return &HumanEvaluationReport{
+		Executed: false,
+		Status:   "not_conducted",
+		RubricDimensions: []string{
+			"requirement_omission_relevance",
+			"business_workflow_accuracy",
+			"architecture_tradeoff_quality",
+			"recommendation_actionability",
+			"false_positive_burden",
+		},
+		Disclaimer: "Human engineering evaluation has not been conducted; automated curated fixtures, external OSS slices, and internal Go slices do NOT establish human-evaluated general engineering intelligence.",
+	}
+}
+
 func populateIndependentReportDisclosures(report *IndependentIntelligenceReport) {
 	if report == nil {
 		return
@@ -107,13 +126,16 @@ func populateIndependentReportDisclosures(report *IndependentIntelligenceReport)
 	liveCount := 0
 	for _, p := range report.Projects {
 		switch {
-		case p.IsLiveProductionCode:
-			liveCount++
 		case p.IsExternalOSSSlice:
 			externalOSSCount++
+		case p.IsLiveProductionCode:
+			liveCount++
 		default:
 			syntheticCount++
 		}
+	}
+	if report.HumanEvaluation == nil {
+		report.HumanEvaluation = defaultHumanEvaluationReport()
 	}
 	report.GateCoverage = "Advisory diagnostic benchmark reported alongside, and evaluated separately from, the Phase 5 Release Gate (which gates the deterministic 12D and 7-archetype suite)."
 	report.Limitations = []string{
@@ -121,6 +143,7 @@ func populateIndependentReportDisclosures(report *IndependentIntelligenceReport)
 		fmt.Sprintf("Scope covers %d curated synthetic fixture(s), %d pinned MIT/BSD external open-source project slice(s) (go-chi/chi, honojs/hono, Kludex/starlette), plus %d selected internal Go package slice(s) of CrossVerify.", syntheticCount, externalOSSCount, liveCount),
 		"Evidence accuracy verifies that cited workspace paths and line numbers exist on disk (not full semantic runtime equivalence).",
 		"Known static signal bounds: boolean-only connect() methods without concrete resource handles are not flagged as connection leaks, TS/JS and Python extraction uses pure-Go structural parsers (capped below Go AST epistemic CONFIRMED), and Go cross-module resolution supports go.work and single-level local go.mod replace directives.",
+		"Human evaluation has not been conducted (status=not_conducted); automated static fixtures and external OSS slices do NOT establish human-evaluated general engineering intelligence.",
 	}
 }
 
@@ -1470,6 +1493,15 @@ func safePrecisionRatio(num, denom int) float64 {
 	return float64(num) / float64(denom)
 }
 
+// safeApplicableRatio computes num/denom and returns (0.0, false) whenever denom <= 0,
+// preventing vacuous 1.0 scores on empty or zero-denominator cohorts.
+func safeApplicableRatio(num, denom int) (float64, bool) {
+	if denom <= 0 {
+		return 0.0, false
+	}
+	return float64(num) / float64(denom), true
+}
+
 func countSemanticExtractorCoverage(g *types.ProjectKnowledgeGraph) (codeFiles int, semanticFiles int) {
 	if g == nil {
 		return 0, 0
@@ -1516,6 +1548,7 @@ func scoreExpectedServiceEdges(g *types.ProjectKnowledgeGraph, expected []Expect
 
 func summarizeIndependentProjects(projects []IndependentProjectResult) IndependentMetricSummary {
 	var (
+		projectIDs               []string
 		reqTotal, reqHit         int
 		funcTotal, funcHit       int
 		archTotal, archHit       int
@@ -1528,7 +1561,11 @@ func summarizeIndependentProjects(projects []IndependentProjectResult) Independe
 		totalCost                float64
 		totalLatency             int64
 	)
+	if len(projects) > 0 {
+		projectIDs = make([]string, 0, len(projects))
+	}
 	for _, p := range projects {
+		projectIDs = append(projectIDs, p.ProjectID)
 		reqTotal += p.RequirementOmissionsTotal
 		reqHit += p.RequirementOmissionsMatched
 		funcTotal += p.FunctionalGapsTotal
@@ -1551,22 +1588,34 @@ func summarizeIndependentProjects(projects []IndependentProjectResult) Independe
 		totalCost += p.CostUSD
 		totalLatency += p.LatencyMs
 	}
-	fpr := 0.0
-	if ctrlTotal > 0 {
-		fpr = float64(ctrlFlag) / float64(ctrlTotal)
-	}
+	reqRecall, reqApplicable := safeApplicableRatio(reqHit, reqTotal)
+	funcRecall, funcApplicable := safeApplicableRatio(funcHit, funcTotal)
+	archRecall, _ := safeApplicableRatio(archHit, archTotal)
+	archPrec, archPrecApplicable := safeApplicableRatio(archValid, archEmitted)
+	blastRecall, _ := safeApplicableRatio(blastHit, blastTotal)
+	usefulPrec, _ := safeApplicableRatio(recUse, recTotal)
+	fpr, _ := safeApplicableRatio(ctrlFlag, ctrlTotal)
+	evAcc, _ := safeApplicableRatio(evVerified, evTotal)
+	recAccept, _ := safeApplicableRatio(recAcc, recTotal)
+	regRate, regApplicable := safeApplicableRatio(regDetected, regTotal)
+
 	return IndependentMetricSummary{
 		ProjectCount:                  len(projects),
-		RequirementOmissionRecall:     safeBenchRatio(reqHit, reqTotal),
-		FunctionalCompletenessRecall:  safeBenchRatio(funcHit, funcTotal),
-		ArchitectureInsightQuality:    safeBenchRatio(archHit, archTotal),
-		ArchitectureInsightPrecision:  safePrecisionRatio(archValid, archEmitted),
-		BlastRadiusRecall:             safeBenchRatio(blastHit, blastTotal),
-		UsefulRecommendationPrecision: safeBenchRatio(recUse, recTotal),
+		ProjectIDs:                    projectIDs,
+		OmissionApplicable:            reqApplicable,
+		FunctionalApplicable:          funcApplicable,
+		ArchPrecisionApplicable:       archPrecApplicable,
+		RegressionApplicable:          regApplicable,
+		RequirementOmissionRecall:     reqRecall,
+		FunctionalCompletenessRecall:  funcRecall,
+		ArchitectureInsightQuality:    archRecall,
+		ArchitectureInsightPrecision:  archPrec,
+		BlastRadiusRecall:             blastRecall,
+		UsefulRecommendationPrecision: usefulPrec,
 		FalsePositiveRate:             fpr,
-		EvidenceAccuracy:              safeBenchRatio(evVerified, evTotal),
-		RecommendationAcceptanceRate:  safeBenchRatio(recAcc, recTotal),
-		RegressionDetectionRate:       safeBenchRatio(regDetected, regTotal),
+		EvidenceAccuracy:              evAcc,
+		RecommendationAcceptanceRate:  recAccept,
+		RegressionDetectionRate:       regRate,
 		TotalCostUSD:                  totalCost,
 		TotalLatencyMs:                totalLatency,
 	}
@@ -1666,10 +1715,40 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 	r.CrossLanguageQuality = buildCrossLanguageQualityReport(r.Projects)
 	staticCopy := sum
 	r.StaticOnly = &staticCopy
+
+	// Partition static projects into 3 strictly disjoint cohorts:
+	//   1. CuratedFixtures:   !IsExternalOSSSlice && !IsLiveProductionCode (01..05)
+	//   2. ExternalRepos:     IsExternalOSSSlice == true                   (08..10)
+	//   3. LiveInternalRepos: IsLiveProductionCode && !IsExternalOSSSlice  (06..07)
+	var curatedProjects, externalProjects, liveInternalProjects []IndependentProjectResult
+	for _, p := range r.Projects {
+		switch {
+		case p.IsExternalOSSSlice:
+			externalProjects = append(externalProjects, p)
+		case p.IsLiveProductionCode:
+			liveInternalProjects = append(liveInternalProjects, p)
+		default:
+			curatedProjects = append(curatedProjects, p)
+		}
+	}
+	curatedSum := summarizeIndependentProjects(curatedProjects)
+	externalSum := summarizeIndependentProjects(externalProjects)
+	liveInternalSum := summarizeIndependentProjects(liveInternalProjects)
+	r.CuratedFixtures = &curatedSum
+	r.ExternalRepos = &externalSum
+	r.LiveInternalRepos = &liveInternalSum
+
 	if r.ModelAssisted == nil {
 		r.ModelAssisted = &ModelAssistedBenchmarkReport{
-			Executed:   false,
-			SkipReason: "offline_static_only_mode",
+			Executed:                   false,
+			SkipReason:                 "offline_static_only_mode",
+			RegressionPairedApplicable: false,
+			RegressionPairedNote:       RegressionPairedStaticOnlyNote,
 		}
+	} else if !r.ModelAssisted.RegressionPairedApplicable && strings.TrimSpace(r.ModelAssisted.RegressionPairedNote) == "" {
+		r.ModelAssisted.RegressionPairedNote = RegressionPairedStaticOnlyNote
+	}
+	if r.HumanEvaluation == nil {
+		r.HumanEvaluation = defaultHumanEvaluationReport()
 	}
 }

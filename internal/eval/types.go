@@ -448,55 +448,71 @@ type CrossLanguageQualityReport struct {
 
 // IndependentMetricSummary holds an aggregate metric snapshot over a set of evaluated projects.
 type IndependentMetricSummary struct {
-	ProjectCount                  int     `json:"project_count"`
-	RequirementOmissionRecall     float64 `json:"requirement_omission_recall"`
-	FunctionalCompletenessRecall  float64 `json:"functional_completeness_recall"`
-	ArchitectureInsightQuality    float64 `json:"architecture_insight_quality"`
-	ArchitectureInsightPrecision  float64 `json:"architecture_insight_precision"`
-	BlastRadiusRecall             float64 `json:"blast_radius_recall"`
-	UsefulRecommendationPrecision float64 `json:"useful_recommendation_precision"`
-	FalsePositiveRate             float64 `json:"false_positive_rate"`
-	EvidenceAccuracy              float64 `json:"evidence_accuracy"`
-	RecommendationAcceptanceRate  float64 `json:"recommendation_acceptance_rate"`
-	RegressionDetectionRate       float64 `json:"regression_detection_rate"`
-	TotalCostUSD                  float64 `json:"total_cost_usd"`
-	TotalLatencyMs                int64   `json:"total_latency_ms"`
+	ProjectCount                  int      `json:"project_count"`
+	ProjectIDs                    []string `json:"project_ids,omitempty"`
+	OmissionApplicable            bool     `json:"omission_applicable,omitempty"`
+	FunctionalApplicable          bool     `json:"functional_applicable,omitempty"`
+	ArchPrecisionApplicable       bool     `json:"arch_precision_applicable,omitempty"`
+	RegressionApplicable          bool     `json:"regression_applicable,omitempty"`
+	RequirementOmissionRecall     float64  `json:"requirement_omission_recall"`
+	FunctionalCompletenessRecall  float64  `json:"functional_completeness_recall"`
+	ArchitectureInsightQuality    float64  `json:"architecture_insight_quality"`
+	ArchitectureInsightPrecision  float64  `json:"architecture_insight_precision"`
+	BlastRadiusRecall             float64  `json:"blast_radius_recall"`
+	UsefulRecommendationPrecision float64  `json:"useful_recommendation_precision"`
+	FalsePositiveRate             float64  `json:"false_positive_rate"`
+	EvidenceAccuracy              float64  `json:"evidence_accuracy"`
+	RecommendationAcceptanceRate  float64  `json:"recommendation_acceptance_rate"`
+	RegressionDetectionRate       float64  `json:"regression_detection_rate"`
+	TotalCostUSD                  float64  `json:"total_cost_usd"`
+	TotalLatencyMs                int64    `json:"total_latency_ms"`
 }
 
 // BenchmarkDeltaSummary records paired (ModelAssisted - StaticOnly) metric deltas computed
 // strictly over PairedProjectIDs with identical projects, inputs, and oracle rules (F-010).
 type BenchmarkDeltaSummary struct {
-	PairedProjectCount                int     `json:"paired_project_count"`
-	RequirementOmissionRecallDelta    float64 `json:"requirement_omission_recall_delta"`
-	FunctionalCompletenessRecallDelta float64 `json:"functional_completeness_recall_delta"`
-	ArchitectureInsightQualityDelta   float64 `json:"architecture_insight_quality_delta"`
+	PairedProjectCount                 int     `json:"paired_project_count"`
+	RequirementOmissionRecallDelta     float64 `json:"requirement_omission_recall_delta"`
+	FunctionalCompletenessRecallDelta  float64 `json:"functional_completeness_recall_delta"`
+	ArchitectureInsightQualityDelta    float64 `json:"architecture_insight_quality_delta"`
 	UsefulRecommendationPrecisionDelta float64 `json:"useful_recommendation_precision_delta"`
-	FalsePositiveRateDelta            float64 `json:"false_positive_rate_delta"`
-	EvidenceAccuracyDelta             float64 `json:"evidence_accuracy_delta"`
-	RecommendationAcceptanceDelta     float64 `json:"recommendation_acceptance_delta"`
-	AdditionalCostUSD                 float64 `json:"additional_cost_usd"`
-	AdditionalLatencyMs               int64   `json:"additional_latency_ms"`
+	FalsePositiveRateDelta             float64 `json:"false_positive_rate_delta"`
+	EvidenceAccuracyDelta              float64 `json:"evidence_accuracy_delta"`
+	RecommendationAcceptanceDelta      float64 `json:"recommendation_acceptance_delta"`
+	AdditionalCostUSD                  float64 `json:"additional_cost_usd"`
+	AdditionalLatencyMs                int64   `json:"additional_latency_ms"`
 }
 
 // ModelAssistedBenchmarkReport records live model-assisted benchmark execution separately from
 // StaticOnly baselines, never fabricating metrics when offline or budget-capped (F-008, F-010).
 type ModelAssistedBenchmarkReport struct {
-	Executed             bool                       `json:"executed"`
-	SkipReason           string                     `json:"skip_reason,omitempty"`
-	BudgetCapUSD         float64                    `json:"budget_cap_usd,omitempty"`
-	StopReason           string                     `json:"stop_reason,omitempty"`
-	BoundViolated        bool                       `json:"bound_violated,omitempty"`
-	BoundViolationReason string                     `json:"bound_violation_reason,omitempty"`
-	PairedProjectIDs     []string                   `json:"paired_project_ids,omitempty"`
-	SkippedProjectIDs    []string                   `json:"skipped_project_ids,omitempty"`
-	DegradedProjectIDs   []string                   `json:"degraded_project_ids,omitempty"`
-	Projects             []IndependentProjectResult `json:"projects,omitempty"`
-	StaticPaired         *IndependentMetricSummary  `json:"static_paired,omitempty"`
-	ModelPaired          *IndependentMetricSummary  `json:"model_paired,omitempty"`
-	DeltaSummary         *BenchmarkDeltaSummary     `json:"delta_summary,omitempty"`
-	TotalCostUSD         float64                    `json:"total_cost_usd"`
-	UncertainCostUSD     float64                    `json:"uncertain_cost_usd,omitempty"`
-	TotalLatencyMs       int64                      `json:"total_latency_ms"`
+	Executed                   bool                       `json:"executed"`
+	SkipReason                 string                     `json:"skip_reason,omitempty"`
+	BudgetCapUSD               float64                    `json:"budget_cap_usd,omitempty"`
+	StopReason                 string                     `json:"stop_reason,omitempty"`
+	BoundViolated              bool                       `json:"bound_violated,omitempty"`
+	BoundViolationReason       string                     `json:"bound_violation_reason,omitempty"`
+	RegressionPairedApplicable bool                       `json:"regression_paired_applicable"`
+	RegressionPairedNote       string                     `json:"regression_paired_note,omitempty"`
+	PairedProjectIDs           []string                   `json:"paired_project_ids,omitempty"`
+	SkippedProjectIDs          []string                   `json:"skipped_project_ids,omitempty"`
+	DegradedProjectIDs         []string                   `json:"degraded_project_ids,omitempty"`
+	Projects                   []IndependentProjectResult `json:"projects,omitempty"`
+	StaticPaired               *IndependentMetricSummary  `json:"static_paired,omitempty"`
+	ModelPaired                *IndependentMetricSummary  `json:"model_paired,omitempty"`
+	DeltaSummary               *BenchmarkDeltaSummary     `json:"delta_summary,omitempty"`
+	TotalCostUSD               float64                    `json:"total_cost_usd"`
+	UncertainCostUSD           float64                    `json:"uncertain_cost_usd,omitempty"`
+	TotalLatencyMs             int64                      `json:"total_latency_ms"`
+}
+
+// HumanEvaluationReport explicitly discloses whether independent human-evaluated
+// engineering-intelligence assessment has been conducted (never implied by automated suites).
+type HumanEvaluationReport struct {
+	Executed         bool     `json:"executed"`
+	Status           string   `json:"status"` // e.g. "not_conducted"
+	RubricDimensions []string `json:"rubric_dimensions,omitempty"`
+	Disclaimer       string   `json:"disclaimer,omitempty"`
 }
 
 // IndependentIntelligenceReport aggregates engineering intelligence metrics across
@@ -519,7 +535,11 @@ type IndependentIntelligenceReport struct {
 	TotalLatencyMs                int64                         `json:"total_latency_ms"`
 	CrossLanguageQuality          *CrossLanguageQualityReport   `json:"cross_language_quality,omitempty"`
 	StaticOnly                    *IndependentMetricSummary     `json:"static_only,omitempty"`
+	CuratedFixtures               *IndependentMetricSummary     `json:"curated_fixtures,omitempty"`
+	ExternalRepos                 *IndependentMetricSummary     `json:"external_repos,omitempty"`
+	LiveInternalRepos             *IndependentMetricSummary     `json:"live_internal_repos,omitempty"`
 	ModelAssisted                 *ModelAssistedBenchmarkReport `json:"model_assisted,omitempty"`
+	HumanEvaluation               *HumanEvaluationReport        `json:"human_evaluation,omitempty"`
 	GateCoverage                  string                        `json:"gate_coverage,omitempty"`
 	Limitations                   []string                      `json:"limitations,omitempty"`
 }

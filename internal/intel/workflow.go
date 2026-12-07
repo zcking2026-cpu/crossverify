@@ -880,10 +880,13 @@ type ProjectReasoningPolicy struct {
 	MaxTurnsPerCall int
 	EffectiveDepth  types.WorkflowDepth
 	MaxModelCalls   int
+	PrimarySlots    int
+	RebuttalSlots   int
+	RetryMargin     int
 }
 
 // ResolveProjectReasoningPolicy is the single shared precedence resolver for project model reasoning:
-//  1. Hard opt-out (disable_model, explicit use_model=false, or adaptive_reasoning=false) -> $0 static_only.
+//  1. Hard opt-out (disable_model, explicit use_model=false, or adaptive_reasoning=false without use_model=true) -> $0 static_only.
 //  2. Explicit use_model=true -> explicit_model (fail-closed on policy/egress/budget).
 //  3. Explicit adaptive_reasoning=true (or operator config defaults.adaptive_project_reasoning=true when unset)
 //     -> task-adaptive escalation with graceful degradation to static_only_degraded when providers are unavailable.
@@ -894,7 +897,7 @@ func ResolveProjectReasoningPolicy(in ProjectReasoningPolicyInput) ProjectReason
 		MaxModelCalls: in.MaxModelCalls,
 	}
 
-	// 1. Hard opt-out unconditionally wins (unless caller violated validation earlier).
+	// 1. Hard opt-out unconditionally wins (contradictory disable_model + use_model is rejected by request validation).
 	if in.DisableModel || in.UseModelExplicitFalse || (in.AdaptiveReasoning != nil && !*in.AdaptiveReasoning && !in.UseModel) {
 		out.SkipReason = "disabled_by_caller"
 		return out
@@ -916,6 +919,7 @@ func ResolveProjectReasoningPolicy(in ProjectReasoningPolicyInput) ProjectReason
 		out.AllowDegrade = allowDegrade
 
 		wantMulti := depth == types.WorkflowDepthDeep || in.ExplicitModelsCount >= 2
+		highBlastUpgrade := false
 		if in.Plan != nil {
 			if in.Plan.RecommendMultiModelDiscussion {
 				wantMulti = true
@@ -923,6 +927,7 @@ func ResolveProjectReasoningPolicy(in ProjectReasoningPolicyInput) ProjectReason
 			// Feature extension / refactoring escalates to multi-model when blast radius is high.
 			if in.HighBlastRadius && (in.Plan.TaskType == types.TaskFeatureExtension || in.Plan.TaskType == types.TaskRefactoring) {
 				wantMulti = true
+				highBlastUpgrade = true
 			}
 		}
 
@@ -936,21 +941,102 @@ func ResolveProjectReasoningPolicy(in ProjectReasoningPolicyInput) ProjectReason
 			maxTurns = 1
 		}
 
-		// Apply explicit MaxModelCalls budget cleanly to scheduled layers.
-		if in.MaxModelCalls > 0 {
-			if in.MaxModelCalls == 1 {
+		primarySlots := targetCount
+		rebuttalSlots := 0
+		if allowRebuttal {
+			rebuttalSlots = 1
+		}
+		retryMargin := 0
+		maxModelCalls := in.MaxModelCalls
+
+		switch {
+		case in.MaxModelCalls == 1:
+			targetCount = 1
+			allowRebuttal = false
+			maxTurns = 1
+			primarySlots = 1
+			rebuttalSlots = 0
+			retryMargin = 0
+		case in.MaxModelCalls == 2:
+			allowRebuttal = false
+			maxTurns = 1
+			rebuttalSlots = 0
+			if wantMulti {
+				targetCount = 2
+				primarySlots = 2
+				retryMargin = 0
+			} else {
+				targetCount = 1
+				primarySlots = 1
+				retryMargin = 1
+			}
+		case in.MaxModelCalls == 3:
+			if wantMulti {
+				targetCount = 2
+				allowRebuttal = true
+				maxTurns = 1
+				primarySlots = 2
+				rebuttalSlots = 1
+				retryMargin = 0
+			} else {
 				targetCount = 1
 				allowRebuttal = false
-				maxTurns = 1
-			} else if in.MaxModelCalls == 2 {
+				primarySlots = 1
+				rebuttalSlots = 0
+				retryMargin = 2
+			}
+		case in.MaxModelCalls >= 4:
+			if wantMulti {
+				targetCount = 2
+				allowRebuttal = true
+				primarySlots = 2
+				rebuttalSlots = 1
+				retryMargin = in.MaxModelCalls - 3
+			} else {
+				targetCount = 1
 				allowRebuttal = false
+				primarySlots = 1
+				rebuttalSlots = 0
+				retryMargin = in.MaxModelCalls - 1
+			}
+		case triggerMode == "adaptive":
+			// Bounded adaptive default call ceilings when caller omitted max_model_calls:
+			//  - moderate single-model: Primary=1, Rebuttal=0, RetryMargin=1, MaxModelCalls=2
+			//  - high-blast standard escalation: Primary=2, Rebuttal=1, RetryMargin=0, MaxModelCalls=3
+			//  - deep / architecture / product / 2+ explicit models: Primary=2, Rebuttal=1, RetryMargin=1, MaxModelCalls=4
+			if !wantMulti {
+				targetCount = 1
+				allowRebuttal = false
+				primarySlots = 1
+				rebuttalSlots = 0
+				retryMargin = 1
+				maxModelCalls = 2
+			} else if highBlastUpgrade && depth != types.WorkflowDepthDeep && (in.Plan == nil || !in.Plan.RecommendMultiModelDiscussion) && in.ExplicitModelsCount < 2 {
+				targetCount = 2
+				allowRebuttal = true
 				maxTurns = 1
+				primarySlots = 2
+				rebuttalSlots = 1
+				retryMargin = 0
+				maxModelCalls = 3
+			} else {
+				targetCount = 2
+				allowRebuttal = true
+				maxTurns = 2
+				primarySlots = 2
+				rebuttalSlots = 1
+				retryMargin = 1
+				maxModelCalls = 4
 			}
 		}
 
 		out.TargetCount = targetCount
 		out.AllowRebuttal = allowRebuttal
 		out.MaxTurnsPerCall = maxTurns
+		out.MaxModelCalls = maxModelCalls
+		out.PrimarySlots = primarySlots
+		out.RebuttalSlots = rebuttalSlots
+		out.RetryMargin = retryMargin
 		return out
 	}
 
@@ -971,7 +1057,8 @@ func ResolveProjectReasoningPolicy(in ProjectReasoningPolicyInput) ProjectReason
 		out.SkipReason = "no_task_context"
 		return out
 	}
-	if !in.Plan.RecommendModelReasoning && in.ExplicitDepth != types.WorkflowDepthDeep {
+	lowBlastRefactoring := in.Plan.TaskType == types.TaskRefactoring && !in.HighBlastRadius
+	if (!in.Plan.RecommendModelReasoning || lowBlastRefactoring) && in.ExplicitDepth != types.WorkflowDepthDeep {
 		out.SkipReason = "task_type_static_sufficient"
 		return out
 	}

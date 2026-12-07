@@ -1,0 +1,984 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"crossverify/internal/collab"
+	"crossverify/internal/config"
+	"crossverify/internal/pathutil"
+	"crossverify/internal/persistence"
+	"crossverify/internal/sandbox"
+	"crossverify/internal/session"
+	"crossverify/internal/transport"
+	"crossverify/internal/types"
+)
+
+func (tc *tasksCoordinator) executeTaskAttempt(
+	ctx context.Context,
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode string,
+	opKey string,
+	idempFP string,
+	isResume bool,
+) (*transport.TasksResponse, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+
+	preCS, err := tc.loadAndLazyIngest(auditID, sess)
+	if err != nil {
+		return nil, err
+	}
+	if replayedTask, ok, rerr := checkTasksReplayOp(preCS, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+		return nil, rerr
+	} else if ok {
+		var activeOut *types.TaskExecutionAttempt
+		var confReq bool
+		if replayedTask.ActiveExecution != nil {
+			cp := types.CloneTaskExecutionAttempt(*replayedTask.ActiveExecution)
+			activeOut = &cp
+			confReq = cp.Status == types.TaskExecAwaitingConfirmation && cp.ConfirmationRequired
+		}
+		return buildExecTasksResponse(auditID, preCS, replayedTask, detailMode, true, nil, nil, activeOut, confReq, nil), nil
+	}
+
+	// 1. Operator & Audit Autonomy Ceiling (F-011): fail closed BEFORE touching workspace, leases, or store dirs.
+	effectiveMode, err := resolveEffectiveTaskAutonomyMode(tc.cfg, sess, req.AutonomyMode)
+	if err != nil {
+		return nil, err
+	}
+	if effectiveMode == config.AutonomyModeAdvisory {
+		return nil, fmt.Errorf("task execution denied in Read-only (%q) autonomy mode: workspace writes require collaborative or autonomous mode", effectiveMode)
+	}
+	if !tc.cfg.Autonomy.AllowWrites {
+		return nil, errors.New("task execution denied: autonomy.allow_writes must be true in operator global config")
+	}
+
+	// 2. Policy & Sandbox.
+	ws := session.ResolveSessionWorkspace(sess)
+	if ws == "" {
+		return nil, fmt.Errorf("audit %s has no workspace_path for task execution", auditID)
+	}
+	sessionsDir := tc.effectiveSessionsDir()
+	if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessionsDir); err != nil {
+		return nil, err
+	}
+	sb, pol, trustedCmds, warnings, err := buildStrictWorkspaceSandboxForTasks(ws, tc.cfg)
+	if err != nil {
+		return nil, err
+	}
+	wsHash := pol.WorkspaceHash
+
+	// 3. Load Task & Check DAG + CAS.
+	if preCS.ActiveAttempt != nil {
+		return nil, fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, preCS.ActiveAttempt.AttemptID, preCS.ActiveAttempt.Kind)
+	}
+	idx := findTaskIdxByID(preCS.Tasks, taskID)
+	if idx < 0 {
+		return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+	}
+	targetTask := preCS.Tasks[idx]
+
+	if isResume {
+		if targetTask.ActiveExecution == nil {
+			return nil, fmt.Errorf("task %s has no active execution attempt to resume", targetTask.ID)
+		}
+		st := targetTask.ActiveExecution.Status
+		if st != types.TaskExecPaused && st != types.TaskExecAwaitingConfirmation {
+			return nil, fmt.Errorf("task %s active execution %s has status %s and cannot be resumed (expected PAUSED or AWAITING_CONFIRMATION)",
+				targetTask.ID, targetTask.ActiveExecution.AttemptID, st)
+		}
+		if reqAtt := strings.TrimSpace(req.AttemptID); reqAtt != "" && targetTask.ActiveExecution.AttemptID != reqAtt {
+			return nil, fmt.Errorf("task %s active execution attempt_id %q does not match requested %q",
+				targetTask.ID, targetTask.ActiveExecution.AttemptID, reqAtt)
+		}
+		if req.ExpectedRevision > 0 && targetTask.Revision != req.ExpectedRevision {
+			return nil, fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, targetTask.ID, targetTask.Revision, req.ExpectedRevision)
+		}
+	} else {
+		if req.ExpectedRevision == 0 || targetTask.Revision != req.ExpectedRevision {
+			return nil, fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, targetTask.ID, targetTask.Revision, req.ExpectedRevision)
+		}
+		if targetTask.ActiveExecution != nil {
+			switch targetTask.ActiveExecution.Status {
+			case types.TaskExecPromotionInterrupted:
+				return nil, fmt.Errorf("%w: task %s has interrupted promotion (%s); rollback or reconcile before executing", session.ErrWorkspaceLeaseQuarantined, targetTask.ID, targetTask.ActiveExecution.Status)
+			case types.TaskExecPromoting:
+				return nil, fmt.Errorf("%w: task %s has active promotion in progress (%s); rollback or reconcile before executing", session.ErrWorkspaceLeaseBusy, targetTask.ID, targetTask.ActiveExecution.Status)
+			}
+		}
+	}
+
+	if !isExecutableTaskStatus(targetTask.Status) {
+		return nil, fmt.Errorf("task %s status %s does not permit execution", targetTask.ID, targetTask.Status)
+	}
+	if err := validateTaskDependenciesVerified(preCS.Tasks, targetTask); err != nil {
+		return nil, err
+	}
+	expectedTaskRev := targetTask.Revision
+
+	// Fail closed immediately if this workspace has an active QUARANTINED execution lease.
+	execLease := tc.effectiveExecLeaseStore()
+	if execLease != nil {
+		if lease, lerr := execLease.LoadLeaseArtifactFree(wsHash); lerr == nil && lease != nil && lease.Status == types.WorkspaceLeaseQuarantined {
+			return nil, fmt.Errorf("%w: workspace %s (%s)", session.ErrWorkspaceLeaseQuarantined, wsHash, lease.QuarantinedReason)
+		}
+	}
+
+	// 4. Optional Out-of-Band Collaborative Task Pre-Approval (F-011).
+	// By default in collaborative mode (once operator enables allow_writes=true), ordinary
+	// scoped source edits and local tests proceed without repeated manual pre-approval prompts,
+	// while consequential operations (destructive deletes, irreversible migrations, major
+	// architecture changes, external publish/deploy, or scope expansion) still require
+	// patch-bound `crossverify tasks confirm`. Operators who want mandatory per-task
+	// pre-approval even for routine edits set `autonomy.require_task_approval: true`.
+	affDigest := session.ComputeAffectedFilesDigest(targetTask.AffectedFiles)
+	var approvalID string
+	if effectiveMode == config.AutonomyModeCollaborative {
+		requirePreApproval := tc.cfg != nil && tc.cfg.Autonomy.RequireTaskApproval != nil && *tc.cfg.Autonomy.RequireTaskApproval
+		approval, aerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
+		if aerr != nil {
+			if requirePreApproval {
+				return nil, fmt.Errorf("lookup task approval: %w", aerr)
+			}
+		} else if approval != nil {
+			approvalID = approval.ApprovalID
+		}
+		if requirePreApproval && approval == nil {
+			return nil, fmt.Errorf("collaborative task approval required before executing task %s (rev %d): run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
+				targetTask.ID, expectedTaskRev, auditID, targetTask.ID)
+		}
+	}
+
+	// 5. Validate Edits & Compute Manifest/Patch SHA.
+	rawEdits := req.Edits
+	if len(rawEdits) == 0 && canReuseTaskAttemptID(targetTask.ActiveExecution) {
+		rawEdits = targetTask.ActiveExecution.Edits
+	}
+	normEdits, targetPaths, err := sandbox.ValidateAndNormalizeFileEdits(sb, rawEdits)
+	if err != nil {
+		return nil, err
+	}
+	baseManifestSHA, stagedPatchSHA, preWriteHashes, expectedPostHashes, err := sandbox.ComputeBaseManifestAndStagedPatchSHA(sb, normEdits)
+	if err != nil {
+		return nil, err
+	}
+
+	verifyCmdIDs := normalizeCommandIDList(req.VerifyCommandIDs)
+	if len(verifyCmdIDs) == 0 && canReuseTaskAttemptID(targetTask.ActiveExecution) {
+		verifyCmdIDs = normalizeCommandIDList(targetTask.ActiveExecution.VerifyCommandIDs)
+	}
+	if len(verifyCmdIDs) == 0 {
+		verifyCmdIDs = normalizeCommandIDList(targetTask.VerifyCommandIDs)
+	}
+	if err := validateRequestedCommandIDs(verifyCmdIDs, trustedCmds); err != nil {
+		return nil, err
+	}
+
+	maxDiag := req.MaxDiagnosisIterations
+	if maxDiag == 0 && targetTask.ActiveExecution != nil {
+		maxDiag = targetTask.ActiveExecution.MaxDiagnosisIterations
+	}
+	startedAt := time.Now().UTC()
+
+	// 6. Acquire Workspace Execution Lease (F-013).
+	var attemptID string
+	if canReuseTaskAttemptID(targetTask.ActiveExecution) {
+		attemptID = strings.TrimSpace(targetTask.ActiveExecution.AttemptID)
+		if !targetTask.ActiveExecution.StartedAt.IsZero() {
+			startedAt = targetTask.ActiveExecution.StartedAt
+		}
+	}
+	if reqAtt := strings.TrimSpace(req.AttemptID); reqAtt != "" && attemptID != "" && attemptID != reqAtt {
+		return nil, fmt.Errorf("attempt_id %q does not match active execution %q", reqAtt, attemptID)
+	}
+	if attemptID == "" {
+		attemptID, err = newExecutionAttemptID()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	acquiredLease, err := execLease.AcquireLease(wsHash, pol.CanonicalWorkspace, auditID, targetTask.ID, attemptID, defaultExecutionLeaseTTLSeconds)
+	if err != nil {
+		return nil, err
+	}
+	ownerToken := acquiredLease.OwnerToken
+	leaseReleased := false
+	leaseKeepHeld := false
+	var leaseLost atomic.Bool
+	var leaseLostMu sync.Mutex
+	var leaseLostErr error
+	// Register lease release defer FIRST so LIFO executes staging cleanup BEFORE releasing the lease.
+	defer func() {
+		if leaseReleased || leaseKeepHeld || leaseLost.Load() {
+			return
+		}
+		_ = execLease.ReleaseLease(wsHash, attemptID, ownerToken)
+	}()
+
+	if hookErr := tc.runOnAfterExecLeaseAcquire(auditID, targetTask.ID, attemptID); hookErr != nil {
+		return nil, hookErr
+	}
+
+	// Re-verify task revision and active execution state under collab lock after acquiring
+	// the workspace execution lease so a concurrent cancel/pause cannot race into staging.
+	recheckCS, lerr := tc.collab.Load(auditID)
+	if lerr != nil {
+		return nil, fmt.Errorf("recheck task state after acquiring workspace lease: %w", lerr)
+	}
+	if recheckCS.ActiveAttempt != nil {
+		return nil, fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, recheckCS.ActiveAttempt.AttemptID, recheckCS.ActiveAttempt.Kind)
+	}
+	recheckIdx := findTaskIdxByID(recheckCS.Tasks, taskID)
+	if recheckIdx < 0 {
+		return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+	}
+	recheckTask := recheckCS.Tasks[recheckIdx]
+	if recheckTask.Revision != expectedTaskRev {
+		return nil, fmt.Errorf("%w: task %s revision changed from %d to %d before staging", collab.ErrTaskRevisionMismatch, recheckTask.ID, expectedTaskRev, recheckTask.Revision)
+	}
+	if !isExecutableTaskStatus(recheckTask.Status) {
+		return nil, fmt.Errorf("task %s status %s does not permit execution", recheckTask.ID, recheckTask.Status)
+	}
+	if isResume {
+		if recheckTask.ActiveExecution == nil || recheckTask.ActiveExecution.AttemptID != attemptID ||
+			(recheckTask.ActiveExecution.Status != types.TaskExecPaused && recheckTask.ActiveExecution.Status != types.TaskExecAwaitingConfirmation) {
+			statusDesc := "<nil>"
+			if recheckTask.ActiveExecution != nil {
+				statusDesc = string(recheckTask.ActiveExecution.Status)
+			}
+			return nil, fmt.Errorf("%w: task %s active execution changed (status=%s) before staging", collab.ErrTaskRevisionMismatch, recheckTask.ID, statusDesc)
+		}
+	} else {
+		if recheckTask.ActiveExecution != nil {
+			switch recheckTask.ActiveExecution.Status {
+			case types.TaskExecPromotionInterrupted:
+				return nil, fmt.Errorf("%w: task %s has interrupted promotion (%s); rollback or reconcile before executing", session.ErrWorkspaceLeaseQuarantined, recheckTask.ID, recheckTask.ActiveExecution.Status)
+			case types.TaskExecPromoting:
+				return nil, fmt.Errorf("%w: task %s has active promotion in progress (%s); rollback or reconcile before executing", session.ErrWorkspaceLeaseBusy, recheckTask.ID, recheckTask.ActiveExecution.Status)
+			}
+		}
+		if canReuseTaskAttemptID(targetTask.ActiveExecution) &&
+			(recheckTask.ActiveExecution == nil || recheckTask.ActiveExecution.AttemptID != attemptID || !canReuseTaskAttemptID(recheckTask.ActiveExecution)) {
+			statusDesc := "<nil>"
+			if recheckTask.ActiveExecution != nil {
+				statusDesc = string(recheckTask.ActiveExecution.Status)
+			}
+			return nil, fmt.Errorf("%w: task %s active execution changed to %s before staging", collab.ErrTaskRevisionMismatch, recheckTask.ID, statusDesc)
+		}
+	}
+
+	// 7. Stage & Run Uniform Confined Tests (F-012).
+	stagingRoot := filepath.Join(sessionsDir, "staging", attemptID)
+	if pathutil.IsWithinCanonicalRoot(sb.Root(), stagingRoot) || pathutil.IsWithinCanonicalRoot(stagingRoot, sb.Root()) {
+		return nil, fmt.Errorf("staging root %q overlaps workspace root %q", stagingRoot, sb.Root())
+	}
+	stagingCleaned := false
+	cleanupStaging := func() {
+		if stagingCleaned || leaseLost.Load() {
+			return
+		}
+		stagingCleaned = true
+		_ = os.RemoveAll(stagingRoot)
+	}
+	_ = os.RemoveAll(stagingRoot)
+	defer cleanupStaging()
+
+	stagingDir, stagingTmpDir, err := sandbox.StageWorkspaceForExecution(sb, stagingRoot, normEdits)
+	if err != nil {
+		return nil, fmt.Errorf("stage workspace for execution: %w", err)
+	}
+
+	hbCtx, hbCancel := context.WithCancel(ctx)
+	cmdCtx, cmdCancel := context.WithCancel(ctx)
+	hbDone := make(chan struct{})
+	if len(verifyCmdIDs) > 0 {
+		hbInterval := tc.effectiveLeaseHeartbeatInterval()
+		go func() {
+			defer close(hbDone)
+			ticker := time.NewTicker(hbInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-ticker.C:
+					if _, herr := execLease.HeartbeatLease(wsHash, attemptID, ownerToken); herr != nil {
+						if errors.Is(herr, session.ErrWorkspaceLeaseMismatch) ||
+							errors.Is(herr, session.ErrLeaseOwnerMismatch) ||
+							errors.Is(herr, session.ErrWorkspaceLeaseQuarantined) ||
+							errors.Is(herr, session.ErrWorkspaceLeaseNotFound) {
+							leaseLostMu.Lock()
+							leaseLostErr = fmt.Errorf("workspace execution lease lost during verification: %w", herr)
+							leaseLostMu.Unlock()
+							leaseLost.Store(true)
+							cmdCancel()
+							return
+						}
+					}
+				}
+			}
+		}()
+	} else {
+		close(hbDone)
+	}
+	stopHeartbeat := func() {
+		hbCancel()
+		<-hbDone
+		cmdCancel()
+	}
+	defer stopHeartbeat()
+
+	var cmdResults []types.ExecutedCommandResult
+	var execFailureErr error
+	for _, cmdID := range verifyCmdIDs {
+		execRes, cmdWarnings, rerr := sb.RunVerifyCommandConfined(cmdCtx, cmdID, sandbox.ConfinedExecOptions{
+			StagingDir:           stagingDir,
+			StagingTmpDir:        stagingTmpDir,
+			Wrapper:              tc.cfg.Autonomy.ExecSandboxWrapper,
+			AllowUnconfined:      tc.cfg.Autonomy.AllowUnconfinedTestSubprocesses,
+			RequireExecutionSafe: true,
+		})
+		warnings = appendUniqueWarnings(warnings, cmdWarnings...)
+		if rerr != nil {
+			execFailureErr = fmt.Errorf("run confined verify command %q: %w", cmdID, rerr)
+			break
+		}
+		cmdResults = append(cmdResults, types.ExecutedCommandResult{
+			CommandID: execRes.CommandID,
+			Command:   slices.Clone(execRes.Command),
+			Status:    execRes.Status,
+			ExitCode:  execRes.ExitCode,
+			Output:    execRes.Output,
+			Reason:    execRes.Reason,
+		})
+		if execRes.Status != "executed" || execRes.ExitCode != 0 {
+			execFailureErr = fmt.Errorf("confined verify command %q failed (status=%s, exit_code=%d): %s",
+				cmdID, execRes.Status, execRes.ExitCode, strings.TrimSpace(execRes.Reason))
+			break
+		}
+		if ierr := verifyStagedTargetsIntegrity(stagingDir, normEdits, expectedPostHashes); ierr != nil {
+			execFailureErr = fmt.Errorf("staged target integrity verification failed after command %q: %w", cmdID, ierr)
+			break
+		}
+	}
+	stopHeartbeat()
+	if leaseLost.Load() {
+		leaseLostMu.Lock()
+		lerr := leaseLostErr
+		leaseLostMu.Unlock()
+		if lerr == nil {
+			lerr = session.ErrLeaseOwnerMismatch
+		}
+		return nil, lerr
+	}
+
+	redactedCmdResults := redactCommandResults(cmdResults)
+	consequentialReasons := detectConsequentialOperationsWithRestricted(normEdits, targetPaths, targetTask.AffectedFiles, tc.cfg.Autonomy.RequireConfirmationFor, tc.cfg.Autonomy.RestrictedPaths)
+
+	failStagedAttempt := func(cause error) (*transport.TasksResponse, error) {
+		failAt := time.Now().UTC()
+		redactedErrMsg := redactSecretString(cause.Error())
+		failedAttempt := types.TaskExecutionAttempt{
+			AttemptID:              attemptID,
+			TaskID:                 targetTask.ID,
+			TaskRevision:           int(expectedTaskRev),
+			AutonomyMode:           effectiveMode,
+			Status:                 types.TaskExecFailed,
+			StagingDir:             stagingDir,
+			BaseManifestSHA256:     baseManifestSHA,
+			StagedPatchSHA256:      stagedPatchSHA,
+			TargetFiles:            slices.Clone(targetPaths),
+			Edits:                  types.CloneFileEditOps(normEdits),
+			VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
+			CommandResults:         redactedCmdResults,
+			MaxDiagnosisIterations: maxDiag,
+			ConsequentialReasons:   slices.Clone(consequentialReasons),
+			ConfirmationRequired:   len(consequentialReasons) > 0,
+			ApprovalID:             approvalID,
+			Warnings:               types.CloneStringSlice(warnings),
+			LastError:              redactedErrMsg,
+			StartedAt:              startedAt,
+			UpdatedAt:              failAt,
+			CompletedAt:            &failAt,
+		}
+		if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
+			cIdx := findTaskIdxByID(st.Tasks, taskID)
+			if cIdx < 0 {
+				return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+			}
+			t := &st.Tasks[cIdx]
+			if t.Revision != expectedTaskRev {
+				return fmt.Errorf("%w: task %s revision changed from %d to %d", collab.ErrTaskRevisionMismatch, t.ID, expectedTaskRev, t.Revision)
+			}
+			cp := types.CloneTaskExecutionAttempt(failedAttempt)
+			t.ActiveExecution = &cp
+			t.ExecutionHistory = append(t.ExecutionHistory, types.CloneTaskExecutionAttempt(failedAttempt))
+			t.UpdatedAt = failAt
+			return nil
+		}); uerr != nil {
+			return nil, fmt.Errorf("%w (also failed persisting failed attempt: %v)", cause, uerr)
+		}
+		cleanupStaging()
+		if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr == nil {
+			leaseReleased = true
+		}
+		return nil, cause
+	}
+
+	if execFailureErr != nil {
+		return failStagedAttempt(execFailureErr)
+	}
+
+	// 8. Immutable Patch-Bound Consequential Confirmation (F-011).
+	targetPathsDigest := session.ComputeAffectedFilesDigest(targetPaths)
+	var confirmationID string
+	if len(consequentialReasons) > 0 {
+		conf, cerr := execLease.FindValidConsequentialConfirmation(
+			wsHash,
+			auditID,
+			targetTask.ID,
+			int(expectedTaskRev),
+			attemptID,
+			baseManifestSHA,
+			stagedPatchSHA,
+			targetPathsDigest,
+			time.Time{},
+		)
+		if cerr != nil {
+			return nil, fmt.Errorf("lookup consequential confirmation: %w", cerr)
+		}
+		if conf == nil {
+			now := time.Now().UTC()
+			confirmWarn := fmt.Sprintf(
+				"consequential operation confirmation required (%s): run `crossverify tasks confirm --audit %s --task %s --attempt %s --patch-sha %s --base-sha %s --reason \"...\"`",
+				strings.Join(consequentialReasons, ", "),
+				auditID,
+				targetTask.ID,
+				attemptID,
+				stagedPatchSHA,
+				baseManifestSHA,
+			)
+			warnings = appendUniqueWarnings(warnings, confirmWarn)
+			awaitingAttempt := types.TaskExecutionAttempt{
+				AttemptID:              attemptID,
+				TaskID:                 targetTask.ID,
+				TaskRevision:           int(expectedTaskRev),
+				AutonomyMode:           effectiveMode,
+				Status:                 types.TaskExecAwaitingConfirmation,
+				StagingDir:             stagingDir,
+				BaseManifestSHA256:     baseManifestSHA,
+				StagedPatchSHA256:      stagedPatchSHA,
+				TargetFiles:            slices.Clone(targetPaths),
+				Edits:                  types.CloneFileEditOps(normEdits),
+				VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
+				CommandResults:         redactedCmdResults,
+				MaxDiagnosisIterations: maxDiag,
+				ConsequentialReasons:   slices.Clone(consequentialReasons),
+				ConfirmationRequired:   true,
+				ApprovalID:             approvalID,
+				Warnings:               types.CloneStringSlice(warnings),
+				StartedAt:              startedAt,
+				UpdatedAt:              now,
+			}
+			var updatedTask *types.ImprovementTask
+			var replayed bool
+			updatedCS, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+				if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+					return err
+				}
+				if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+					return rerr
+				} else if ok {
+					updatedTask = replayT
+					replayed = true
+					return nil
+				}
+				cIdx := findTaskIdxByID(st.Tasks, taskID)
+				if cIdx < 0 {
+					return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+				}
+				t := &st.Tasks[cIdx]
+				if t.Revision != expectedTaskRev {
+					return fmt.Errorf("%w: task %s revision changed from %d to %d", collab.ErrTaskRevisionMismatch, t.ID, expectedTaskRev, t.Revision)
+				}
+				cp := types.CloneTaskExecutionAttempt(awaitingAttempt)
+				t.ActiveExecution = &cp
+				t.UpdatedAt = now
+				if opKey != "" {
+					if st.AppliedOpIDs == nil {
+						st.AppliedOpIDs = map[string]types.OpReceipt{}
+					}
+					st.AppliedOpIDs[opKey] = types.OpReceipt{
+						Key:                opKey,
+						RequestFingerprint: idempFP,
+						ResourceID:         t.ID,
+						Status:             "applied",
+						RecordedAt:         now,
+					}
+				}
+				cpT := types.CloneImprovementTask(*t)
+				updatedTask = &cpT
+				return nil
+			})
+			if uerr != nil {
+				return nil, uerr
+			}
+			cleanupStaging()
+			if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr != nil {
+				return nil, fmt.Errorf("release execution lease while awaiting confirmation: %w", rerr)
+			}
+			leaseReleased = true
+			activeOut := awaitingAttempt
+			if updatedTask != nil && updatedTask.ActiveExecution != nil {
+				activeOut = types.CloneTaskExecutionAttempt(*updatedTask.ActiveExecution)
+			}
+			return buildExecTasksResponse(auditID, updatedCS, updatedTask, detailMode, replayed, warnings, nil, &activeOut, true, nil), nil
+		}
+		confirmationID = conf.ConfirmationID
+	}
+
+	// 9. Revalidate approvals + Pre-Promotion Durable Intent + Verified Backup Bundle + Atomic Promotion (F-013).
+	requirePreApproval := tc.cfg != nil && tc.cfg.Autonomy.RequireTaskApproval != nil && *tc.cfg.Autonomy.RequireTaskApproval
+	if effectiveMode == config.AutonomyModeCollaborative && (requirePreApproval || approvalID != "") {
+		reApp, rerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
+		if rerr != nil {
+			return nil, fmt.Errorf("revalidate task approval: %w", rerr)
+		}
+		if reApp == nil {
+			return nil, fmt.Errorf("collaborative task approval expired or invalidated before promotion for task %s (rev %d)", targetTask.ID, expectedTaskRev)
+		}
+		approvalID = reApp.ApprovalID
+	}
+	if len(consequentialReasons) > 0 {
+		reConf, rerr := execLease.FindValidConsequentialConfirmation(
+			wsHash,
+			auditID,
+			targetTask.ID,
+			int(expectedTaskRev),
+			attemptID,
+			baseManifestSHA,
+			stagedPatchSHA,
+			targetPathsDigest,
+			time.Time{},
+		)
+		if rerr != nil {
+			return nil, fmt.Errorf("revalidate consequential confirmation: %w", rerr)
+		}
+		if reConf == nil {
+			return nil, fmt.Errorf("consequential confirmation expired or invalidated before promotion for task %s attempt %s", targetTask.ID, attemptID)
+		}
+		confirmationID = reConf.ConfirmationID
+	}
+
+	if ierr := verifyStagedTargetsIntegrity(stagingDir, normEdits, expectedPostHashes); ierr != nil {
+		return failStagedAttempt(fmt.Errorf("staged target integrity verification failed before promotion: %w", ierr))
+	}
+
+	bundlePath := filepath.Join(sessionsDir, "backups", attemptID+".bundle.json")
+	bundlePreHashes, bundleSHA256, err := sandbox.CreateVerifiedBackupBundle(sb, targetPaths, bundlePath)
+	if err != nil {
+		return nil, fmt.Errorf("create verified backup bundle: %w", err)
+	}
+	if !fileHashMapsEqual(bundlePreHashes, preWriteHashes) {
+		return nil, errors.New("live workspace files drifted between staging validation and backup bundle creation; aborting before promotion")
+	}
+	expectedPostModes, err := sandbox.ComputeExpectedPostWriteModes(sb, normEdits)
+	if err != nil {
+		return nil, fmt.Errorf("compute expected post-write modes: %w", err)
+	}
+
+	promNow := time.Now().UTC()
+	intent := types.PromotionIntent{
+		AttemptID:               attemptID,
+		WorkspaceHash:           wsHash,
+		AuditID:                 auditID,
+		TaskID:                  targetTask.ID,
+		TaskRevision:            int(expectedTaskRev),
+		OwnerPID:                os.Getpid(),
+		Status:                  types.PromotionIntentPromoting,
+		TargetFiles:             slices.Clone(targetPaths),
+		PreWriteHashes:          types.CloneStringMap(bundlePreHashes),
+		ExpectedPostWriteHashes: types.CloneStringMap(expectedPostHashes),
+		ExpectedPostWriteModes:  expectedPostModes,
+		BackupBundlePath:        bundlePath,
+		BackupBundleSHA256:      bundleSHA256,
+		StartedAt:               promNow,
+		UpdatedAt:               promNow,
+	}
+
+	leaseWithIntent, err := execLease.BeginPromotionIntent(wsHash, attemptID, ownerToken, intent)
+	if err != nil {
+		return nil, fmt.Errorf("begin durable promotion intent: %w", err)
+	}
+	leaseKeepHeld = true
+
+	promotingAttempt := types.TaskExecutionAttempt{
+		AttemptID:              attemptID,
+		TaskID:                 targetTask.ID,
+		TaskRevision:           int(expectedTaskRev),
+		AutonomyMode:           effectiveMode,
+		Status:                 types.TaskExecPromoting,
+		StagingDir:             stagingDir,
+		BaseManifestSHA256:     baseManifestSHA,
+		StagedPatchSHA256:      stagedPatchSHA,
+		TargetFiles:            slices.Clone(targetPaths),
+		Edits:                  types.CloneFileEditOps(normEdits),
+		VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
+		CommandResults:         redactedCmdResults,
+		MaxDiagnosisIterations: maxDiag,
+		ConsequentialReasons:   slices.Clone(consequentialReasons),
+		ConfirmationRequired:   len(consequentialReasons) > 0,
+		ConfirmationID:         confirmationID,
+		ApprovalID:             approvalID,
+		PromotionIntent:        types.ClonePromotionIntent(leaseWithIntent.PromotionIntent),
+		Warnings:               types.CloneStringSlice(warnings),
+		StartedAt:              startedAt,
+		UpdatedAt:              promNow,
+	}
+
+	markPromotionInterruptedInCollab := func(reason string) {
+		_, _ = tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
+			cIdx := findTaskIdxByID(st.Tasks, taskID)
+			if cIdx < 0 {
+				return nil
+			}
+			t := &st.Tasks[cIdx]
+			if t.ActiveExecution != nil && t.ActiveExecution.AttemptID == attemptID {
+				intNow := time.Now().UTC()
+				t.ActiveExecution.Status = types.TaskExecPromotionInterrupted
+				t.ActiveExecution.LastError = reason
+				t.ActiveExecution.UpdatedAt = intNow
+				if t.ActiveExecution.PromotionIntent != nil {
+					t.ActiveExecution.PromotionIntent.Status = types.PromotionIntentInterrupted
+					t.ActiveExecution.PromotionIntent.UpdatedAt = intNow
+				}
+				t.UpdatedAt = intNow
+			}
+			return nil
+		})
+	}
+
+	if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+		}
+		cIdx := findTaskIdxByID(st.Tasks, taskID)
+		if cIdx < 0 {
+			return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		t := &st.Tasks[cIdx]
+		if t.Revision != expectedTaskRev {
+			return fmt.Errorf("%w: task %s revision changed from %d to %d before promotion", collab.ErrTaskRevisionMismatch, t.ID, expectedTaskRev, t.Revision)
+		}
+		cp := types.CloneTaskExecutionAttempt(promotingAttempt)
+		t.ActiveExecution = &cp
+		t.UpdatedAt = promNow
+		return nil
+	}); uerr != nil {
+		// Zero live workspace bytes were touched yet: release unused intent cleanly.
+		cleanupStaging()
+		if _, cerr := execLease.CommitPromotionIntent(wsHash, attemptID, ownerToken); cerr == nil {
+			if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr == nil {
+				leaseReleased = true
+				leaseKeepHeld = false
+			}
+		}
+		return nil, uerr
+	}
+
+	// Apply edits atomically to the live workspace.
+	if applyErr := sandbox.ApplyEditsToWorkspaceAtomic(sb, normEdits, bundlePreHashes); applyErr != nil {
+		redactedApplyErr := redactSecretString(applyErr.Error())
+		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactedApplyErr, types.PromotionIntentInterrupted)
+		markPromotionInterruptedInCollab(redactedApplyErr)
+		return nil, fmt.Errorf("atomic workspace promotion failed (workspace quarantined): %w", applyErr)
+	}
+
+	// Keep PROMOTING intent recoverable until TaskImplemented + post-write snapshot are durably saved in CollabStore.
+	implSnap, snapErr := captureWorkspaceSnapshot(sb, targetTask.AffectedFiles)
+	if snapErr != nil {
+		redactedSnapErr := redactSecretString(snapErr.Error())
+		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactedSnapErr, types.PromotionIntentInterrupted)
+		markPromotionInterruptedInCollab(redactedSnapErr)
+		return nil, fmt.Errorf("capture post-promotion workspace snapshot (workspace quarantined): %w", snapErr)
+	}
+	if len(targetTask.AffectedFiles) == 0 && (len(targetTask.BaselineFileHashes) > 0 || len(targetTask.ImplementedFileHashes) > 0) {
+		augmentFullHashesWithRecordedDiskPaths(sb, implSnap.fullFileHashes, collectRecordedMapPaths(targetTask.BaselineFileHashes, targetTask.ImplementedFileHashes))
+	}
+	implSnapSHA := computeEffectiveTaskSnapshotSHA(targetTask.AffectedFiles, implSnap.fullSnapshotSHA, implSnap.fullFileHashes)
+	implFileHashes := extractTrackedFileHashes(targetTask.AffectedFiles, implSnap.fullFileHashes)
+	implMetaHashes := extractTrackedMetadataHashes(targetTask.AffectedFiles, implSnap.metadataHashes)
+
+	var updatedTask *types.ImprovementTask
+	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
+		cIdx := findTaskIdxByID(st.Tasks, taskID)
+		if cIdx < 0 {
+			return fmt.Errorf("improvement task %q disappeared after promotion", taskID)
+		}
+		t := &st.Tasks[cIdx]
+		if t.Revision != expectedTaskRev {
+			return fmt.Errorf("%w: task %s revision changed from %d to %d during promotion", collab.ErrTaskRevisionMismatch, t.ID, expectedTaskRev, t.Revision)
+		}
+
+		doneAt := time.Now().UTC()
+		promotedAttempt := types.CloneTaskExecutionAttempt(promotingAttempt)
+		promotedAttempt.Status = types.TaskExecPromoted
+		promotedAttempt.UpdatedAt = doneAt
+		promotedAttempt.CompletedAt = &doneAt
+		if promotedAttempt.PromotionIntent != nil {
+			promotedAttempt.PromotionIntent.Status = types.PromotionIntentCommitted
+			promotedAttempt.PromotionIntent.UpdatedAt = doneAt
+		}
+
+		cpActive := types.CloneTaskExecutionAttempt(promotedAttempt)
+		t.ActiveExecution = &cpActive
+		t.ExecutionHistory = append(t.ExecutionHistory, types.CloneTaskExecutionAttempt(promotedAttempt))
+
+		prevStatus := t.Status
+		// INV-4: Execution promotion ALWAYS transitions task to IMPLEMENTED, NEVER VERIFIED.
+		t.Status = types.TaskImplemented
+		t.ImplementedSnapshotSHA = implSnapSHA
+		t.ImplementedSnapshotFormat = taskSnapshotFormatV2Native
+		t.ImplementedFileHashes = implFileHashes
+		t.ImplementedMetadataHashes = types.CloneStringMap(implMetaHashes)
+		t.DriftDetected = false
+		t.DriftReason = ""
+		t.Revision++
+		t.UpdatedAt = doneAt
+		t.History = append(t.History, types.TaskTransition{
+			FromStatus:   prevStatus,
+			ToStatus:     types.TaskImplemented,
+			TaskRevision: t.Revision,
+			Actor:        "primary",
+			Reason:       fmt.Sprintf("executed and promoted attempt %s", attemptID),
+			SnapshotSHA:  implSnapSHA,
+			RecordedAt:   doneAt,
+		})
+
+		if err := validateCollabTransitionPath(st.CollaborationState, types.CollabImplementationRunning); err == nil {
+			st.CollaborationState = types.CollabImplementationRunning
+		}
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         t.ID,
+				Status:             "applied",
+				RecordedAt:         doneAt,
+			}
+		}
+
+		cpTask := types.CloneImprovementTask(*t)
+		updatedTask = &cpTask
+		return nil
+	})
+	if err != nil {
+		redactedSaveErr := redactSecretString(err.Error())
+		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactedSaveErr, types.PromotionIntentInterrupted)
+		markPromotionInterruptedInCollab(redactedSaveErr)
+		return nil, fmt.Errorf("persist implemented task after workspace promotion (workspace quarantined): %w", err)
+	}
+
+	if cerr := tc.runOnBeforeCommitPromotion(auditID, targetTask.ID, attemptID); cerr != nil {
+		return nil, cerr
+	}
+
+	if _, cerr := execLease.CommitPromotionIntent(wsHash, attemptID, ownerToken); cerr != nil {
+		_, _ = execLease.QuarantineLease(wsHash, attemptID, ownerToken, redactSecretString(cerr.Error()), types.PromotionIntentInterrupted)
+		return nil, fmt.Errorf("commit promotion intent: %w", cerr)
+	}
+
+	cleanupStaging()
+	if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr != nil {
+		return nil, fmt.Errorf("release workspace execution lease after promotion: %w", rerr)
+	}
+	leaseReleased = true
+	leaseKeepHeld = false
+
+	// Strictly AFTER releasing collab.lock and workspace lease: best-effort Knowledge Graph refresh.
+	tc.refreshKnowledgeGraphAfterTaskMutation(ctx, pol, targetPaths, &taskMutationGraphMeta{
+		auditID:    auditID,
+		task:       updatedTask,
+		attemptID:  attemptID,
+		changeKind: "task_promotion",
+		patchSHA:   stagedPatchSHA,
+	})
+
+	var activeOut *types.TaskExecutionAttempt
+	if updatedTask != nil && updatedTask.ActiveExecution != nil {
+		cp := types.CloneTaskExecutionAttempt(*updatedTask.ActiveExecution)
+		activeOut = &cp
+	}
+	return buildExecTasksResponse(auditID, updatedCS, updatedTask, detailMode, false, warnings, nil, activeOut, false, nil), nil
+}
+
+func verifyStagedTargetsIntegrity(stagingDir string, normEdits []types.FileEditOp, expectedPostHashes map[string]string) error {
+	if strings.TrimSpace(stagingDir) == "" {
+		return errors.New("staging directory is empty")
+	}
+	stageInfo, err := os.Lstat(stagingDir)
+	if err != nil {
+		return fmt.Errorf("stat staging directory %q: %w", stagingDir, err)
+	}
+	if stageInfo.Mode()&os.ModeSymlink != 0 || !stageInfo.IsDir() {
+		return fmt.Errorf("staging directory %q is a symlink or not a directory", stagingDir)
+	}
+	canonStaging, err := pathutil.CanonicalizeRoot(stagingDir)
+	if err != nil {
+		return fmt.Errorf("canonicalize staging directory %q: %w", stagingDir, err)
+	}
+
+	for _, edit := range normEdits {
+		rel := strings.TrimSpace(edit.Path)
+		if rel == "" {
+			return errors.New("staged edit has empty path")
+		}
+		expectedPost, ok := expectedPostHashes[rel]
+		if !ok || expectedPost == "" {
+			return fmt.Errorf("missing expected post-write hash for staged target %q", rel)
+		}
+
+		resolvedAbs, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(rel, canonStaging, false)
+		if err != nil {
+			return fmt.Errorf("resolve staged target %q: %w", rel, err)
+		}
+
+		segs := strings.Split(rel, "/")
+		cur := canonStaging
+		var finalLstat os.FileInfo
+		for i, seg := range segs {
+			if seg == "" || seg == "." || seg == ".." {
+				return fmt.Errorf("invalid staged target segment %q in %q", seg, rel)
+			}
+			cur = filepath.Join(cur, seg)
+			linfo, lerr := os.Lstat(cur)
+			isLast := i == len(segs)-1
+
+			if edit.Action == "delete" {
+				if errors.Is(lerr, os.ErrNotExist) {
+					break
+				}
+				if lerr != nil {
+					return fmt.Errorf("stat staged delete target %q: %w", rel, lerr)
+				}
+				if linfo.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("access denied: staged delete target %q is or traverses a symlink", rel)
+				}
+				if isLast {
+					return fmt.Errorf("staged delete target %q still exists (expected %s)", rel, expectedPost)
+				}
+				if !linfo.IsDir() {
+					return fmt.Errorf("access denied: staged delete target %q traverses non-directory %q", rel, cur)
+				}
+				continue
+			}
+
+			if lerr != nil {
+				return fmt.Errorf("stat staged target %q: %w", rel, lerr)
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("access denied: staged target %q is or traverses a symlink", rel)
+			}
+			if !isLast {
+				if !linfo.IsDir() {
+					return fmt.Errorf("access denied: staged target %q traverses non-directory %q", rel, cur)
+				}
+				continue
+			}
+			if !linfo.Mode().IsRegular() {
+				return fmt.Errorf("access denied: staged target %q is not a regular file", rel)
+			}
+			finalLstat = linfo
+		}
+
+		if runtime.GOOS == "windows" {
+			if !strings.EqualFold(relSlash, rel) {
+				return fmt.Errorf("staged target %q resolved to unexpected relative path %q", rel, relSlash)
+			}
+		} else if relSlash != rel {
+			return fmt.Errorf("staged target %q resolved to unexpected relative path %q", rel, relSlash)
+		}
+
+		if edit.Action == "delete" {
+			if !missingOnDisk {
+				return fmt.Errorf("staged delete target %q still exists", rel)
+			}
+			if expectedPost != sandbox.DeletedFileHashMarker {
+				return fmt.Errorf("staged delete target %q has unexpected post-write marker %q", rel, expectedPost)
+			}
+			continue
+		}
+
+		if missingOnDisk {
+			return fmt.Errorf("staged target %q is missing on disk", rel)
+		}
+		if finalLstat == nil {
+			return fmt.Errorf("staged target %q stat info missing", rel)
+		}
+		if finalLstat.Size() > sandbox.MaxReadFileBytes {
+			return fmt.Errorf("staged target %q exceeds maximum readable size (%d bytes)", rel, sandbox.MaxReadFileBytes)
+		}
+		f, oerr := os.Open(resolvedAbs)
+		if oerr != nil {
+			return fmt.Errorf("open staged target %q: %w", rel, oerr)
+		}
+		fdInfo, serr := f.Stat()
+		if serr != nil {
+			_ = f.Close()
+			return fmt.Errorf("stat open staged target %q: %w", rel, serr)
+		}
+		if !fdInfo.Mode().IsRegular() || !os.SameFile(finalLstat, fdInfo) {
+			_ = f.Close()
+			return fmt.Errorf("access denied: staged target %q changed concurrently or is not a regular file", rel)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, sandbox.MaxReadFileBytes+1))
+		_ = f.Close()
+		if rerr != nil {
+			return fmt.Errorf("read staged target %q: %w", rel, rerr)
+		}
+		if int64(len(data)) > sandbox.MaxReadFileBytes {
+			return fmt.Errorf("staged target %q exceeds maximum readable size (%d bytes)", rel, sandbox.MaxReadFileBytes)
+		}
+		postLstat, perr := os.Lstat(cur)
+		if perr != nil {
+			return fmt.Errorf("re-stat staged target %q: %w", rel, perr)
+		}
+		if postLstat.Mode()&os.ModeSymlink != 0 || !postLstat.Mode().IsRegular() || !os.SameFile(postLstat, fdInfo) {
+			return fmt.Errorf("access denied: staged target %q changed concurrently during integrity check", rel)
+		}
+		actualSHA := types.SHA256Hex(data)
+		if actualSHA != expectedPost {
+			return fmt.Errorf("staged target %q integrity mismatch (got %s, expected %s)", rel, actualSHA, expectedPost)
+		}
+	}
+	return nil
+}

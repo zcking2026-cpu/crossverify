@@ -624,8 +624,26 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 		if !strings.Contains(report.Independent.GateCoverage, "Phase 5 Release Gate") || !strings.Contains(strings.ToLower(report.Independent.GateCoverage), "separately") {
 			t.Fatalf("expected independent JSON GateCoverage to explain separation from Phase 5 Release Gate, got %q", report.Independent.GateCoverage)
 		}
+		if report.Independent.CuratedFixtures == nil || report.Independent.CuratedFixtures.ProjectCount != 5 || len(report.Independent.CuratedFixtures.ProjectIDs) != 5 {
+			t.Fatalf("expected CuratedFixtures with 5 projects in Phase 5 JSON, got %+v", report.Independent.CuratedFixtures)
+		}
+		if report.Independent.ExternalRepos == nil || report.Independent.ExternalRepos.ProjectCount != 3 || len(report.Independent.ExternalRepos.ProjectIDs) != 3 {
+			t.Fatalf("expected ExternalRepos with 3 projects in Phase 5 JSON, got %+v", report.Independent.ExternalRepos)
+		}
+		if report.Independent.LiveInternalRepos == nil || report.Independent.LiveInternalRepos.ProjectCount != 2 || len(report.Independent.LiveInternalRepos.ProjectIDs) != 2 {
+			t.Fatalf("expected LiveInternalRepos with 2 projects in Phase 5 JSON, got %+v", report.Independent.LiveInternalRepos)
+		}
+		if report.Independent.ModelAssisted == nil || report.Independent.ModelAssisted.Executed || report.Independent.ModelAssisted.RegressionPairedApplicable {
+			t.Fatalf("expected offline ModelAssisted Executed=false and RegressionPairedApplicable=false, got %+v", report.Independent.ModelAssisted)
+		}
+		if report.Independent.HumanEvaluation == nil || report.Independent.HumanEvaluation.Executed || report.Independent.HumanEvaluation.Status != "not_conducted" {
+			t.Fatalf("expected HumanEvaluation Executed=false Status=not_conducted in Phase 5 JSON, got %+v", report.Independent.HumanEvaluation)
+		}
+		if !strings.Contains(out.String(), `"regression_paired_applicable": false`) {
+			t.Fatalf("expected Phase 5 JSON to explicitly emit regression_paired_applicable: false")
+		}
 
-		// Verify human-readable Phase 5 formatter includes 12/12, subsystem metrics, independent suite, limitations, and labeled gate scope.
+		// Verify human-readable Phase 5 formatter includes 12/12, subsystem metrics, independent suite, separated cohorts, disclosures, limitations, and labeled gate scope.
 		var human bytes.Buffer
 		if err := printPhase5EvalReport(&human, &report, benchDir, false); err != nil {
 			t.Fatalf("printPhase5EvalReport human: %v", err)
@@ -638,6 +656,16 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"Stale evidence:",
 			"Independent Real-World Intelligence Benchmark (10 project(s)):",
 			"Arch prec:",
+			"CuratedFixtures",
+			"(5 project(s)):",
+			"ExternalRepos",
+			"(3 project(s)):",
+			"LiveInternalRepos",
+			"(2 project(s)):",
+			"ModelAssisted:",
+			"regression_paired_applicable=false",
+			"HumanEvaluation:",
+			"executed=false status=not_conducted",
 			"Limitations:",
 			"Phase 5 Release Gate: PASS",
 			"separately from the independent",
@@ -861,9 +889,14 @@ models:
 		for _, want := range []string{
 			"stop=provider_billing_bound_violated",
 			"bound_violated=true",
+			"regression_paired_applicable=false",
 			"cost=$3.0100",
 			"uncertain=$0.0000",
 			"BoundViolation:",
+			"CuratedFixtures",
+			"ExternalRepos",
+			"LiveInternalRepos",
+			"HumanEvaluation: executed=false status=not_conducted",
 		} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("expected live CLI output to contain %q, got:\n%s", want, out.String())
@@ -895,6 +928,117 @@ models:
 			if errOut.Len() == 0 {
 				t.Errorf("args=%v expected stderr diagnostic", args)
 			}
+		}
+	})
+}
+
+func TestPhase7CLIEvalSeparatedCohortsTextAndLiveJSON(t *testing.T) {
+	ctx := context.Background()
+	benchDir := repoBenchmarksDir(t)
+
+	// 1. Offline Phase 5 text renderer displays all 3 real separated static cohorts + ModelAssisted + HumanEvaluation.
+	t.Run("offline_phase5_text_renders_separated_cohorts", func(t *testing.T) {
+		repoRoot := filepath.Dir(filepath.Dir(benchDir))
+		indDir := filepath.Join(filepath.Dir(benchDir), "benchmarks_independent")
+		indRep, err := eval.RunIndependentIntelligenceBenchmark(ctx, indDir, repoRoot)
+		if err != nil {
+			t.Fatalf("RunIndependentIntelligenceBenchmark: %v", err)
+		}
+		var out bytes.Buffer
+		phase5Rep := &eval.Phase5BenchmarkReport{
+			EvaluationMode: "phase5_12d_quality",
+			Metrics:        eval.Phase5QualityMetrics{DimensionsCovered: eval.AllEngineeringDimensions()},
+			Gate:           eval.Phase5ReleaseGateDecision{Passed: true},
+			Independent:    indRep,
+		}
+		if err := printPhase5EvalReport(&out, phase5Rep, benchDir, false); err != nil {
+			t.Fatalf("printPhase5EvalReport: %v", err)
+		}
+		text := out.String()
+		for _, want := range []string{
+			"Separated Static Cohorts (disjoint):",
+			"CuratedFixtures    (5 project(s)):",
+			"ExternalRepos      (3 project(s)):",
+			"LiveInternalRepos  (2 project(s)):",
+			"omission=n/a",
+			"ModelAssisted:    executed=false skip_reason=offline_static_only_mode regression_paired_applicable=false",
+			"HumanEvaluation:  executed=false status=not_conducted",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("offline eval text missing %q:\n%s", want, text)
+			}
+		}
+	})
+
+	// 2. Live --json mode emits separated cohorts, paired deltas, regression_paired_applicable=false, and HumanEvaluation.
+	t.Run("live_json_emits_separated_cohorts_and_disclosures", func(t *testing.T) {
+		tmpRoot := t.TempDir()
+		indDir := filepath.Join(tmpRoot, "ind")
+		orcDir := filepath.Join(tmpRoot, "ind_oracles")
+		pDir := filepath.Join(indDir, "p1_live_json", "pkg")
+		if err := os.MkdirAll(pDir, 0o755); err != nil {
+			t.Fatalf("mkdir pDir: %v", err)
+		}
+		if err := os.MkdirAll(orcDir, 0o755); err != nil {
+			t.Fatalf("mkdir orcDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(indDir, "p1_live_json", "go.mod"), []byte("module example.com/p1\n\ngo 1.22\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pDir, "svc.go"), []byte("package pkg\n\nfunc Run() error { return nil }\n"), 0o600); err != nil {
+			t.Fatalf("write svc.go: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(orcDir, "p1_live_json.json"), []byte(`{"project_id":"p1_live_json","language":"go","description":"CLI live JSON cohort test"}`), 0o600); err != nil {
+			t.Fatalf("write oracle: %v", err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-live-json","choices":[{"index":0,"message":{"role":"assistant","content":"{\"opportunities\":[],\"evolution_risks\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":20,"total_tokens":520}}`))
+		}))
+		defer srv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "live_json_config.yaml")
+		cfgYAML := fmt.Sprintf(`providers:
+  mock:
+    type: openai_compat
+    base_url: %q
+    api_key: "sk-test-live-json"
+models:
+  - alias: mock-gpt
+    family: openai
+    provider: mock
+    model: "gpt-mock"
+    pricing:
+      input_per_1m: 0.5
+      output_per_1m: 0.5
+      fixed_per_call_usd: 0.01
+`, srv.URL)
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"eval", "--live", "--enable-live-runner", "--budget-usd", "0.50", "--benchmarks-dir", indDir, "--json"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("expected exit 0 on live --json, got %d (stdout=%q stderr=%q)", code, out.String(), errOut.String())
+		}
+		var rep eval.IndependentIntelligenceReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal live JSON report: %v\nraw:\n%s", err, out.String())
+		}
+		if rep.CuratedFixtures == nil || rep.CuratedFixtures.ProjectCount != 1 || rep.ExternalRepos == nil || rep.ExternalRepos.ProjectCount != 0 || rep.LiveInternalRepos == nil || rep.LiveInternalRepos.ProjectCount != 0 {
+			t.Fatalf("unexpected live JSON cohorts: curated=%+v external=%+v live=%+v", rep.CuratedFixtures, rep.ExternalRepos, rep.LiveInternalRepos)
+		}
+		if rep.ModelAssisted == nil || !rep.ModelAssisted.Executed || rep.ModelAssisted.RegressionPairedApplicable {
+			t.Fatalf("expected live ModelAssisted Executed=true RegressionPairedApplicable=false, got %+v", rep.ModelAssisted)
+		}
+		if rep.ModelAssisted.RegressionPairedNote != eval.RegressionPairedStaticOnlyNote {
+			t.Fatalf("expected RegressionPairedNote=%q, got %q", eval.RegressionPairedStaticOnlyNote, rep.ModelAssisted.RegressionPairedNote)
+		}
+		if rep.HumanEvaluation == nil || rep.HumanEvaluation.Executed || rep.HumanEvaluation.Status != "not_conducted" {
+			t.Fatalf("expected HumanEvaluation Executed=false Status=not_conducted, got %+v", rep.HumanEvaluation)
 		}
 	})
 }

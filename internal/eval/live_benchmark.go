@@ -96,9 +96,11 @@ func RunLiveIndependentIntelligenceBenchmark(
 
 	_, allPerspectiveStrings := independentDiscoveryPerspectives()
 	liveRep := &ModelAssistedBenchmarkReport{
-		Executed:     true,
-		BudgetCapUSD: budgetUSD,
-		StopReason:   "completed",
+		Executed:                   true,
+		BudgetCapUSD:               budgetUSD,
+		StopReason:                 "completed",
+		RegressionPairedApplicable: false,
+		RegressionPairedNote:       RegressionPairedStaticOnlyNote,
 	}
 	var staticPaired []IndependentProjectResult
 	var modelPaired []IndependentProjectResult

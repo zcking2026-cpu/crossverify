@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,11 +25,12 @@ type MagpieConfig struct {
 }
 
 const (
-	DefaultOptionSelectionMaxTurns = 12
-	DefaultSoftContextBytes        = 524288
-	DefaultHardContextBytes        = 1048576
-	MinOverrideMaxTurns            = 4
-	MaxOverrideMaxTurns            = 40
+	DefaultOptionSelectionMaxTurns       = 12
+	DefaultSoftContextBytes              = 524288
+	DefaultHardContextBytes              = 1048576
+	MinOverrideMaxTurns                  = 4
+	MaxOverrideMaxTurns                  = 40
+	DefaultFreshProjectReasoningBudgetUSD = 0.25
 )
 
 type DefaultsConfig struct {
@@ -46,7 +48,19 @@ type DefaultsConfig struct {
 	ReviewerCount                  int                 `yaml:"reviewer_count"`
 	ReverifyScope                  types.ReverifyScope `yaml:"reverify_scope"`
 	AllowSameFamily                bool                `yaml:"allow_same_family"`
-	AdaptiveProjectReasoning       bool                `yaml:"adaptive_project_reasoning,omitempty"`
+	AdaptiveProjectReasoning       *bool               `yaml:"adaptive_project_reasoning,omitempty"`
+	ProjectReasoningBudgetUSD      float64             `yaml:"project_reasoning_budget_usd,omitempty"`
+}
+
+// BoolPtr returns a newly allocated pointer to v for tri-state YAML config fields.
+func BoolPtr(v bool) *bool {
+	return &v
+}
+
+// EffectiveAdaptiveProjectReasoning returns true only when adaptive_project_reasoning
+// is explicitly configured to true, preserving $0 static-first defaults when omitted (nil).
+func (d DefaultsConfig) EffectiveAdaptiveProjectReasoning() bool {
+	return d.AdaptiveProjectReasoning != nil && *d.AdaptiveProjectReasoning
 }
 
 // ValidateReasoningEffort validates an optional reasoning_effort string ("" = inherit).
@@ -303,6 +317,10 @@ func applyDefaults(cfg *Config) []string {
 	if cfg.Defaults.ReverifyScope == "" {
 		cfg.Defaults.ReverifyScope = types.ScopeFailingOnly
 	}
+	if cfg.Defaults.ProjectReasoningBudgetUSD == 0 {
+		// Normalize -0.0 to positive zero so serialization remains clean.
+		cfg.Defaults.ProjectReasoningBudgetUSD = 0
+	}
 	for i := range cfg.Models {
 		if cfg.Models[i].Provider == "" {
 			if cfg.Models[i].Engine == "" || cfg.Models[i].Engine == "magpie-api" || cfg.Models[i].Engine == ProviderTypeMagpie {
@@ -395,6 +413,10 @@ func (raw *RawConfig) Resolve() (*Config, []string, error) {
 		Models:     cloned.Models,
 		Projects:   cloned.Projects,
 	}
+	if cfg.Defaults.AdaptiveProjectReasoning != nil {
+		v := *cfg.Defaults.AdaptiveProjectReasoning
+		cfg.Defaults.AdaptiveProjectReasoning = &v
+	}
 	if err := validateDefaults(cfg); err != nil {
 		return nil, nil, err
 	}
@@ -423,6 +445,11 @@ func Load(path string) (*Config, error) {
 	return cfg, err
 }
 
+// Validate validates configuration invariants without mutating cfg.
+func Validate(cfg *Config) error {
+	return validateDefaults(cfg)
+}
+
 func validateDefaults(cfg *Config) error {
 	if cfg == nil {
 		return nil
@@ -445,6 +472,9 @@ func validateDefaults(cfg *Config) error {
 	}
 	if d.SoftContextBytes > 0 && d.HardContextBytes > 0 && d.HardContextBytes < d.SoftContextBytes {
 		return fmt.Errorf("defaults.hard_context_bytes (%d) must be >= soft_context_bytes (%d)", d.HardContextBytes, d.SoftContextBytes)
+	}
+	if math.IsNaN(d.ProjectReasoningBudgetUSD) || math.IsInf(d.ProjectReasoningBudgetUSD, 0) || d.ProjectReasoningBudgetUSD < 0 {
+		return fmt.Errorf("defaults.project_reasoning_budget_usd must be finite and >= 0")
 	}
 	var err error
 	if d.DesignReasoningEffort, err = ValidateReasoningEffort(d.DesignReasoningEffort); err != nil {

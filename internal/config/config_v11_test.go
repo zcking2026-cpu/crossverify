@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -105,5 +106,90 @@ models: []
 	_ = os.WriteFile(badOverridePath, []byte("defaults:\n  design_reasoning_effort: minimal\n"), 0o600)
 	if _, err := Load(badOverridePath); err == nil {
 		t.Fatalf("F-007: invalid override key defaults.design_reasoning_effort=minimal must still be rejected")
+	}
+}
+
+func TestTriStateAdaptiveProjectReasoningAndBudgetDefaults(t *testing.T) {
+	// DefaultConfig retains legacy $0 static-first defaults (nil -> false, budget=0).
+	def := DefaultConfig()
+	if def.Defaults.AdaptiveProjectReasoning != nil || def.Defaults.EffectiveAdaptiveProjectReasoning() {
+		t.Fatalf("DefaultConfig().Defaults.AdaptiveProjectReasoning = %v, want nil / false", def.Defaults.AdaptiveProjectReasoning)
+	}
+	if def.Defaults.ProjectReasoningBudgetUSD != 0 {
+		t.Fatalf("DefaultConfig().Defaults.ProjectReasoningBudgetUSD = %v, want 0", def.Defaults.ProjectReasoningBudgetUSD)
+	}
+
+	// DefaultFreshConfig enables adaptive project reasoning with bounded $0.25 default request cap.
+	fresh := DefaultFreshConfig()
+	if fresh.Defaults.AdaptiveProjectReasoning == nil || !*fresh.Defaults.AdaptiveProjectReasoning || !fresh.Defaults.EffectiveAdaptiveProjectReasoning() {
+		t.Fatalf("DefaultFreshConfig().Defaults.AdaptiveProjectReasoning = %v, want *true", fresh.Defaults.AdaptiveProjectReasoning)
+	}
+	if fresh.Defaults.ProjectReasoningBudgetUSD != DefaultFreshProjectReasoningBudgetUSD || DefaultFreshProjectReasoningBudgetUSD != 0.25 {
+		t.Fatalf("DefaultFreshConfig().Defaults.ProjectReasoningBudgetUSD = %v, want 0.25", fresh.Defaults.ProjectReasoningBudgetUSD)
+	}
+
+	// Legacy YAML omitting adaptive_project_reasoning decodes to nil -> EffectiveAdaptiveProjectReasoning() == false.
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "legacy_omitted_adaptive.yaml")
+	if err := os.WriteFile(legacyPath, []byte("defaults:\n  max_rounds: 3\nmodels: []\n"), 0o600); err != nil {
+		t.Fatalf("write legacy: %v", err)
+	}
+	raw, err := LoadRaw(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadRaw legacy: %v", err)
+	}
+	if raw.Defaults.AdaptiveProjectReasoning != nil {
+		t.Fatalf("legacy omitted adaptive_project_reasoning should decode to nil, got %v", *raw.Defaults.AdaptiveProjectReasoning)
+	}
+	resolved, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if resolved.Defaults.AdaptiveProjectReasoning != nil || resolved.Defaults.EffectiveAdaptiveProjectReasoning() {
+		t.Fatalf("resolved legacy adaptive_project_reasoning = %v, want nil / false", resolved.Defaults.AdaptiveProjectReasoning)
+	}
+
+	// Explicit false survives YAML round-trip cleanly (unlike plain bool with omitempty).
+	explicitFalsePath := filepath.Join(dir, "explicit_false.yaml")
+	rawFalse := &RawConfig{
+		Defaults: DefaultsConfig{
+			AdaptiveProjectReasoning:  BoolPtr(false),
+			ProjectReasoningBudgetUSD: 0.40,
+		},
+	}
+	if err := Save(explicitFalsePath, rawFalse); err != nil {
+		t.Fatalf("Save explicit false: %v", err)
+	}
+	reloadedRaw, err := LoadRaw(explicitFalsePath)
+	if err != nil {
+		t.Fatalf("LoadRaw explicit false: %v", err)
+	}
+	if reloadedRaw.Defaults.AdaptiveProjectReasoning == nil || *reloadedRaw.Defaults.AdaptiveProjectReasoning {
+		t.Fatalf("explicit false lost across YAML round-trip: %v", reloadedRaw.Defaults.AdaptiveProjectReasoning)
+	}
+	if reloadedRaw.Defaults.ProjectReasoningBudgetUSD != 0.40 {
+		t.Fatalf("ProjectReasoningBudgetUSD = %v, want 0.40", reloadedRaw.Defaults.ProjectReasoningBudgetUSD)
+	}
+
+	// Validate rejects negative, NaN, and +/-Inf project_reasoning_budget_usd.
+	for _, bad := range []float64{-0.01, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		c := DefaultFreshConfig()
+		c.Defaults.ProjectReasoningBudgetUSD = bad
+		if err := Validate(c); err == nil {
+			t.Fatalf("Validate(%v) unexpectedly succeeded", bad)
+		}
+	}
+	for _, badYAML := range []string{
+		"defaults:\n  project_reasoning_budget_usd: -0.01\n",
+		"defaults:\n  project_reasoning_budget_usd: .nan\n",
+		"defaults:\n  project_reasoning_budget_usd: .inf\n",
+	} {
+		p := filepath.Join(dir, "bad_budget.yaml")
+		if err := os.WriteFile(p, []byte(badYAML), 0o600); err != nil {
+			t.Fatalf("write bad budget YAML: %v", err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatalf("Load(%q) unexpectedly succeeded", badYAML)
+		}
 	}
 }

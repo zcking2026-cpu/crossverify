@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -16,16 +17,31 @@ import (
 	"crossverify/internal/types"
 )
 
+var (
+	phase7IndReportOnce sync.Once
+	phase7IndReport     *IndependentIntelligenceReport
+	phase7IndReportErr  error
+)
+
+func sharedPhase7IndependentReport(t *testing.T) *IndependentIntelligenceReport {
+	t.Helper()
+	phase7IndReportOnce.Do(func() {
+		repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+		if err != nil {
+			phase7IndReportErr = err
+			return
+		}
+		indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
+		phase7IndReport, phase7IndReportErr = RunIndependentIntelligenceBenchmark(context.Background(), indDir, repoRoot)
+	})
+	if phase7IndReportErr != nil {
+		t.Fatalf("RunIndependentIntelligenceBenchmark: %v", phase7IndReportErr)
+	}
+	return phase7IndReport
+}
+
 func TestPhase7ExternalOSSSlicesCrossLanguageAndZeroDenominatorRule(t *testing.T) {
-	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatalf("resolve repo root: %v", err)
-	}
-	indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
-	report, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, repoRoot)
-	if err != nil {
-		t.Fatalf("RunIndependentIntelligenceBenchmark: %v", err)
-	}
+	report := sharedPhase7IndependentReport(t)
 	if len(report.Projects) != 10 {
 		t.Fatalf("expected 10 independent projects (5 synthetic + 3 external MIT/BSD OSS + 2 live internal Go), got %d", len(report.Projects))
 	}
@@ -250,6 +266,18 @@ func TestPhase7LiveBenchmarkSuiteBudgetCeilingAndPairedDelta(t *testing.T) {
 	if ma.DeltaSummary == nil || ma.DeltaSummary.PairedProjectCount != 1 {
 		t.Fatalf("expected DeltaSummary computed strictly over 1 paired project, got %+v", ma.DeltaSummary)
 	}
+	if ma.RegressionPairedApplicable {
+		t.Fatalf("expected ModelAssisted.RegressionPairedApplicable=false, got true")
+	}
+	if ma.RegressionPairedNote != RegressionPairedStaticOnlyNote {
+		t.Fatalf("expected RegressionPairedNote=%q, got %q", RegressionPairedStaticOnlyNote, ma.RegressionPairedNote)
+	}
+	if ma.ModelPaired == nil || ma.ModelPaired.RegressionApplicable || ma.ModelPaired.RegressionDetectionRate != 0.0 {
+		t.Fatalf("expected ModelPaired.RegressionApplicable=false and RegressionDetectionRate=0.0, got %+v", ma.ModelPaired)
+	}
+	if rep.HumanEvaluation == nil || rep.HumanEvaluation.Executed || rep.HumanEvaluation.Status != "not_conducted" {
+		t.Fatalf("expected HumanEvaluation Executed=false Status=not_conducted on live report, got %+v", rep.HumanEvaluation)
+	}
 	if calls.Load() != 1 {
 		t.Fatalf("expected exactly 1 outbound provider call before suite ceiling halted slice 2, got %d", calls.Load())
 	}
@@ -442,6 +470,16 @@ func TestPhase7LiveBenchmarkPairedPerspectiveParity(t *testing.T) {
 		t.Fatalf("expected identical ArchitectureInsightsMatched across arms: static=%d model=%d",
 			rep.Projects[0].ArchitectureInsightsMatched, ma.Projects[0].ArchitectureInsightsMatched)
 	}
+	if ma.RegressionPairedApplicable || ma.RegressionPairedNote != RegressionPairedStaticOnlyNote {
+		t.Fatalf("expected RegressionPairedApplicable=false with static-only disclosure note, got applicable=%t note=%q",
+			ma.RegressionPairedApplicable, ma.RegressionPairedNote)
+	}
+	if ma.StaticPaired == nil || !ma.StaticPaired.RegressionApplicable {
+		t.Fatalf("expected StaticPaired.RegressionApplicable=true on 01_go_invoice_service, got %+v", ma.StaticPaired)
+	}
+	if ma.ModelPaired == nil || ma.ModelPaired.RegressionApplicable || ma.ModelPaired.RegressionDetectionRate != 0.0 {
+		t.Fatalf("expected ModelPaired.RegressionApplicable=false and RegressionDetectionRate=0.0, got %+v", ma.ModelPaired)
+	}
 }
 
 func TestPhase7LiveBenchmarkProviderBillingBoundViolation(t *testing.T) {
@@ -557,5 +595,266 @@ func TestPhase7LiveBenchmarkProviderBillingBoundViolation(t *testing.T) {
 	}
 	if len(ma.SkippedProjectIDs) != 2 {
 		t.Fatalf("expected both projects marked skipped after bound violation on slice 1, got skipped=%v paired=%v", ma.SkippedProjectIDs, ma.PairedProjectIDs)
+	}
+}
+
+func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
+	report := sharedPhase7IndependentReport(t)
+
+	if report.CuratedFixtures == nil || report.ExternalRepos == nil || report.LiveInternalRepos == nil {
+		t.Fatalf("expected all 3 disjoint cohort summaries to be populated, got curated=%+v external=%+v live=%+v",
+			report.CuratedFixtures, report.ExternalRepos, report.LiveInternalRepos)
+	}
+
+	// 1. Exact disjoint membership: 5 curated + 3 external OSS + 2 live internal Go == 10, zero overlap.
+	if report.CuratedFixtures.ProjectCount != 5 || len(report.CuratedFixtures.ProjectIDs) != 5 {
+		t.Fatalf("expected 5 CuratedFixtures projects, got count=%d ids=%v", report.CuratedFixtures.ProjectCount, report.CuratedFixtures.ProjectIDs)
+	}
+	if report.ExternalRepos.ProjectCount != 3 || len(report.ExternalRepos.ProjectIDs) != 3 {
+		t.Fatalf("expected 3 ExternalRepos projects, got count=%d ids=%v", report.ExternalRepos.ProjectCount, report.ExternalRepos.ProjectIDs)
+	}
+	if report.LiveInternalRepos.ProjectCount != 2 || len(report.LiveInternalRepos.ProjectIDs) != 2 {
+		t.Fatalf("expected 2 LiveInternalRepos projects, got count=%d ids=%v", report.LiveInternalRepos.ProjectCount, report.LiveInternalRepos.ProjectIDs)
+	}
+	if sumCount := report.CuratedFixtures.ProjectCount + report.ExternalRepos.ProjectCount + report.LiveInternalRepos.ProjectCount; sumCount != len(report.Projects) || sumCount != 10 {
+		t.Fatalf("expected cohort counts to sum to 10 (len(Projects)=%d), got %d", len(report.Projects), sumCount)
+	}
+
+	byID := make(map[string]IndependentProjectResult, len(report.Projects))
+	for _, p := range report.Projects {
+		byID[p.ProjectID] = p
+	}
+	seenAcrossCohorts := make(map[string]string, len(report.Projects))
+	checkCohort := func(name string, got *IndependentMetricSummary, wantIDs []string, predicate func(IndependentProjectResult) bool) {
+		t.Helper()
+		wantSet := make(map[string]bool, len(wantIDs))
+		for _, id := range wantIDs {
+			wantSet[id] = true
+		}
+		var cohortProjects []IndependentProjectResult
+		for _, id := range got.ProjectIDs {
+			if prev, dup := seenAcrossCohorts[id]; dup {
+				t.Fatalf("cohort overlap detected: project %q appeared in both %s and %s", id, prev, name)
+			}
+			seenAcrossCohorts[id] = name
+			if !wantSet[id] {
+				t.Fatalf("cohort %s contained unexpected project %q (want set %v)", name, id, wantIDs)
+			}
+			p, ok := byID[id]
+			if !ok {
+				t.Fatalf("cohort %s referenced unknown project %q", name, id)
+			}
+			if !predicate(p) {
+				t.Fatalf("cohort %s project %q violated partition predicate (external=%t live=%t)", name, id, p.IsExternalOSSSlice, p.IsLiveProductionCode)
+			}
+			cohortProjects = append(cohortProjects, p)
+		}
+		if len(cohortProjects) != len(wantIDs) {
+			t.Fatalf("cohort %s matched %d projects, want %d", name, len(cohortProjects), len(wantIDs))
+		}
+
+		// Manual raw-count recomputation over this cohort's projects.
+		var (
+			reqTot, reqHit           int
+			funcTot, funcHit         int
+			archTot, archHit         int
+			archEmit, archValid      int
+			blastTot, blastHit       int
+			recTot, recUse, recAcc   int
+			ctrlTot, ctrlFlag        int
+			evTot, evVerified        int
+			regTot, regDet           int
+			costSum                  float64
+			latencySum               int64
+		)
+		for _, p := range cohortProjects {
+			reqTot += p.RequirementOmissionsTotal
+			reqHit += p.RequirementOmissionsMatched
+			funcTot += p.FunctionalGapsTotal
+			funcHit += p.FunctionalGapsMatched
+			archTot += p.ArchitectureInsightsTotal
+			archHit += p.ArchitectureInsightsMatched
+			archEmit += p.ArchitectureInsightsEmitted
+			archValid += p.ArchitectureInsightsValid
+			blastTot += p.BlastRadiusTotal
+			blastHit += p.BlastRadiusMatched
+			recTot += p.EmittedRecommendations
+			recUse += p.UsefulRecommendations
+			recAcc += p.AcceptedRecommendations
+			ctrlTot += p.ControlFilesTotal
+			ctrlFlag += p.ControlFilesFlagged
+			evTot += p.EvidenceRefsTotal
+			evVerified += p.EvidenceRefsVerified
+			regTot += p.RegressionsTotal
+			regDet += p.RegressionsDetected
+			costSum += p.CostUSD
+			latencySum += p.LatencyMs
+		}
+
+		assertRatio := func(metric string, actual float64, num, denom int) {
+			t.Helper()
+			want := 0.0
+			if denom > 0 {
+				want = float64(num) / float64(denom)
+			}
+			if math.Abs(actual-want) > 1e-9 {
+				t.Fatalf("cohort %s %s = %.6f, want %.6f (%d/%d)", name, metric, actual, want, num, denom)
+			}
+		}
+
+		if got.OmissionApplicable != (reqTot > 0) {
+			t.Fatalf("cohort %s OmissionApplicable = %t, want %t (denom=%d)", name, got.OmissionApplicable, reqTot > 0, reqTot)
+		}
+		if got.FunctionalApplicable != (funcTot > 0) {
+			t.Fatalf("cohort %s FunctionalApplicable = %t, want %t (denom=%d)", name, got.FunctionalApplicable, funcTot > 0, funcTot)
+		}
+		if got.ArchPrecisionApplicable != (archEmit > 0) {
+			t.Fatalf("cohort %s ArchPrecisionApplicable = %t, want %t (denom=%d)", name, got.ArchPrecisionApplicable, archEmit > 0, archEmit)
+		}
+		if got.RegressionApplicable != (regTot > 0) {
+			t.Fatalf("cohort %s RegressionApplicable = %t, want %t (denom=%d)", name, got.RegressionApplicable, regTot > 0, regTot)
+		}
+
+		assertRatio("RequirementOmissionRecall", got.RequirementOmissionRecall, reqHit, reqTot)
+		assertRatio("FunctionalCompletenessRecall", got.FunctionalCompletenessRecall, funcHit, funcTot)
+		assertRatio("ArchitectureInsightQuality", got.ArchitectureInsightQuality, archHit, archTot)
+		assertRatio("ArchitectureInsightPrecision", got.ArchitectureInsightPrecision, archValid, archEmit)
+		assertRatio("BlastRadiusRecall", got.BlastRadiusRecall, blastHit, blastTot)
+		assertRatio("UsefulRecommendationPrecision", got.UsefulRecommendationPrecision, recUse, recTot)
+		assertRatio("FalsePositiveRate", got.FalsePositiveRate, ctrlFlag, ctrlTot)
+		assertRatio("EvidenceAccuracy", got.EvidenceAccuracy, evVerified, evTot)
+		assertRatio("RecommendationAcceptanceRate", got.RecommendationAcceptanceRate, recAcc, recTot)
+		assertRatio("RegressionDetectionRate", got.RegressionDetectionRate, regDet, regTot)
+		if math.Abs(got.TotalCostUSD-costSum) > 1e-9 {
+			t.Fatalf("cohort %s TotalCostUSD = %.6f, want %.6f", name, got.TotalCostUSD, costSum)
+		}
+		if got.TotalLatencyMs != latencySum {
+			t.Fatalf("cohort %s TotalLatencyMs = %d, want %d", name, got.TotalLatencyMs, latencySum)
+		}
+	}
+
+	checkCohort("CuratedFixtures", report.CuratedFixtures, []string{
+		"01_go_invoice_service",
+		"02_ts_taskflow_api",
+		"03_py_pipeline_worker",
+		"04_go_multi_module_order_platform",
+		"05_polyglot_workspace_analytics",
+	}, func(p IndependentProjectResult) bool {
+		return !p.IsExternalOSSSlice && !p.IsLiveProductionCode
+	})
+	checkCohort("ExternalRepos", report.ExternalRepos, []string{
+		"08_ext_go_chi",
+		"09_ext_ts_hono",
+		"10_ext_py_starlette",
+	}, func(p IndependentProjectResult) bool {
+		return p.IsExternalOSSSlice
+	})
+	checkCohort("LiveInternalRepos", report.LiveInternalRepos, []string{
+		"06_live_crossverify_core_packages",
+		"07_live_crossverify_intel_collab_packages",
+	}, func(p IndependentProjectResult) bool {
+		return p.IsLiveProductionCode && !p.IsExternalOSSSlice
+	})
+	if len(seenAcrossCohorts) != len(report.Projects) {
+		t.Fatalf("union of 3 cohorts covered %d projects, want %d", len(seenAcrossCohorts), len(report.Projects))
+	}
+
+	// Explicit zero-denominator verification on real cohorts (never vacuous 1.0!).
+	if report.LiveInternalRepos.OmissionApplicable || report.LiveInternalRepos.RequirementOmissionRecall != 0.0 {
+		t.Fatalf("expected LiveInternalRepos OmissionApplicable=false and Recall=0.0 (zero omission targets), got %+v", report.LiveInternalRepos)
+	}
+	if report.ExternalRepos.FunctionalApplicable || report.ExternalRepos.FunctionalCompletenessRecall != 0.0 {
+		t.Fatalf("expected ExternalRepos FunctionalApplicable=false and Recall=0.0 (zero functional_gap targets), got %+v", report.ExternalRepos)
+	}
+	if !report.CuratedFixtures.OmissionApplicable || !report.CuratedFixtures.ArchPrecisionApplicable || !report.CuratedFixtures.RegressionApplicable {
+		t.Fatalf("expected CuratedFixtures applicability flags all true, got %+v", report.CuratedFixtures)
+	}
+	if !report.ExternalRepos.OmissionApplicable || !report.ExternalRepos.ArchPrecisionApplicable || !report.ExternalRepos.RegressionApplicable {
+		t.Fatalf("expected ExternalRepos omission/arch_prec/regression applicability flags true, got %+v", report.ExternalRepos)
+	}
+
+	// 2. Explicit paired-vs-static-only regression label on offline ModelAssisted report.
+	if report.ModelAssisted == nil || report.ModelAssisted.Executed {
+		t.Fatalf("expected offline ModelAssisted Executed=false, got %+v", report.ModelAssisted)
+	}
+	if report.ModelAssisted.RegressionPairedApplicable {
+		t.Fatalf("expected ModelAssisted.RegressionPairedApplicable=false, got true")
+	}
+	if report.ModelAssisted.RegressionPairedNote != RegressionPairedStaticOnlyNote {
+		t.Fatalf("expected ModelAssisted.RegressionPairedNote=%q, got %q", RegressionPairedStaticOnlyNote, report.ModelAssisted.RegressionPairedNote)
+	}
+
+	// 3. 5th disclosure: explicit HumanEvaluationReport.
+	if report.HumanEvaluation == nil {
+		t.Fatalf("expected non-nil HumanEvaluation report")
+	}
+	if report.HumanEvaluation.Executed || report.HumanEvaluation.Status != "not_conducted" {
+		t.Fatalf("expected HumanEvaluation Executed=false Status=not_conducted, got %+v", report.HumanEvaluation)
+	}
+	wantRubric := []string{
+		"requirement_omission_relevance",
+		"business_workflow_accuracy",
+		"architecture_tradeoff_quality",
+		"recommendation_actionability",
+		"false_positive_burden",
+	}
+	if len(report.HumanEvaluation.RubricDimensions) != len(wantRubric) {
+		t.Fatalf("expected %d rubric dimensions, got %v", len(wantRubric), report.HumanEvaluation.RubricDimensions)
+	}
+	for i, dim := range wantRubric {
+		if report.HumanEvaluation.RubricDimensions[i] != dim {
+			t.Fatalf("rubric[%d] = %q, want %q", i, report.HumanEvaluation.RubricDimensions[i], dim)
+		}
+	}
+	lowerDisc := strings.ToLower(report.HumanEvaluation.Disclaimer)
+	if !strings.Contains(lowerDisc, "human") || !strings.Contains(lowerDisc, "do not establish") {
+		t.Fatalf("expected honest HumanEvaluation disclaimer, got %q", report.HumanEvaluation.Disclaimer)
+	}
+
+	// 4. Synthetic zero-denominator check for ArchPrecisionApplicable=false, RegressionApplicable=false, and empty cohorts.
+	zeroRep := &IndependentIntelligenceReport{
+		Projects: []IndependentProjectResult{
+			{
+				ProjectID:                   "synth_zero_denoms",
+				RequirementOmissionsTotal:   0,
+				FunctionalGapsTotal:         0,
+				ArchitectureInsightsEmitted: 0,
+				RegressionsTotal:            0,
+			},
+		},
+	}
+	aggregateIndependentReport(zeroRep)
+	if zeroRep.CuratedFixtures.OmissionApplicable || zeroRep.CuratedFixtures.ArchPrecisionApplicable || zeroRep.CuratedFixtures.RegressionApplicable {
+		t.Fatalf("expected all zero-denominator applicability flags false, got %+v", zeroRep.CuratedFixtures)
+	}
+	if zeroRep.CuratedFixtures.RequirementOmissionRecall != 0.0 ||
+		zeroRep.CuratedFixtures.ArchitectureInsightPrecision != 0.0 ||
+		zeroRep.CuratedFixtures.RegressionDetectionRate != 0.0 {
+		t.Fatalf("zero denominators must never yield vacuous 1.0 ratios, got %+v", zeroRep.CuratedFixtures)
+	}
+	if zeroRep.ExternalRepos.ProjectCount != 0 || zeroRep.LiveInternalRepos.ProjectCount != 0 {
+		t.Fatalf("expected empty ExternalRepos and LiveInternalRepos cohorts, got ext=%+v live=%+v", zeroRep.ExternalRepos, zeroRep.LiveInternalRepos)
+	}
+	if zeroRep.ExternalRepos.RequirementOmissionRecall != 0.0 || zeroRep.ExternalRepos.RegressionDetectionRate != 0.0 {
+		t.Fatalf("empty cohort must emit 0.0 (never vacuous 1.0), got %+v", zeroRep.ExternalRepos)
+	}
+
+	// 5. JSON serialization explicitly emits all new fields including regression_paired_applicable: false.
+	rawJSON, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("json.Marshal(report): %v", err)
+	}
+	jsonText := string(rawJSON)
+	for _, wantKey := range []string{
+		`"curated_fixtures":`,
+		`"external_repos":`,
+		`"live_internal_repos":`,
+		`"human_evaluation":`,
+		`"regression_paired_applicable":false`,
+		`"status":"not_conducted"`,
+	} {
+		if !strings.Contains(jsonText, wantKey) {
+			t.Fatalf("expected report JSON to contain %s", wantKey)
+		}
 	}
 }

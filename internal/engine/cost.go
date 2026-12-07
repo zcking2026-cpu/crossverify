@@ -509,3 +509,38 @@ func (l *CostLedger) Totals() CostLedgerTotals {
 		EntryCount:           len(l.entries),
 	}
 }
+
+// DeduplicateCostLedgers merges primary, secondary, and additional ledgers into a
+// single ordered slice, omitting nil entries and duplicate pointers so each active
+// ledger is charged, rolled back, and settled at most once per outbound request.
+func DeduplicateCostLedgers(primary, secondary *CostLedger, additional []*CostLedger) []*CostLedger {
+	capacity := 2 + len(additional)
+	out := make([]*CostLedger, 0, capacity)
+	seen := make(map[*CostLedger]struct{}, capacity)
+	add := func(l *CostLedger) {
+		if l == nil {
+			return
+		}
+		if _, dup := seen[l]; dup {
+			return
+		}
+		seen[l] = struct{}{}
+		out = append(out, l)
+	}
+	add(primary)
+	add(secondary)
+	for _, l := range additional {
+		add(l)
+	}
+	return out
+}
+
+// AnyLedgerHasBudget reports whether any ledger in ledgers currently enforces a positive USD ceiling.
+func AnyLedgerHasBudget(ledgers []*CostLedger) bool {
+	for _, l := range ledgers {
+		if l != nil && l.BudgetUSD() > 0 {
+			return true
+		}
+	}
+	return false
+}
