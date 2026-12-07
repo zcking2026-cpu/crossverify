@@ -212,6 +212,10 @@ func deriveLongTermMaintenanceBenefit(opp types.DiscoveryOpportunity) int {
 	return score
 }
 
+func isLowValueDiscoveryNoise(opp types.DiscoveryOpportunity) bool {
+	return opp.PriorityScore < 1.15 && opp.UserValue <= 2 && opp.EngineeringImpact <= 2 && opp.Confidence < 0.45
+}
+
 // PruneLowValueOpportunities suppresses low-signal optional/speculative filler while NEVER
 // pruning mandatory corrections, preventing large noisy recommendation lists.
 func PruneLowValueOpportunities(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, int) {
@@ -248,13 +252,13 @@ func PruneLowValueOpportunities(items []types.DiscoveryOpportunity, maxItems int
 		case types.ActionTierMandatoryCorrection:
 			kept = append(kept, it)
 		case types.ActionTierOptionalImprovement:
-			if it.PriorityScore < 1.15 && it.UserValue <= 2 && it.EngineeringImpact <= 2 && it.Confidence < 0.45 {
+			if isLowValueDiscoveryNoise(it) {
 				pruned++
 				continue
 			}
 			kept = append(kept, it)
 		case types.ActionTierSpeculativeIdea:
-			if it.PriorityScore < 1.15 && it.UserValue <= 2 && it.EngineeringImpact <= 2 && it.Confidence < 0.45 {
+			if isLowValueDiscoveryNoise(it) {
 				pruned++
 				continue
 			}
@@ -267,6 +271,28 @@ func PruneLowValueOpportunities(items []types.DiscoveryOpportunity, maxItems int
 		default:
 			kept = append(kept, it)
 		}
+	}
+	if len(kept) > limit {
+		kept = kept[:limit]
+	}
+	return kept, pruned
+}
+
+// PruneLowValueEvolutionRisks suppresses low-signal speculative evolution-risk filler
+// while preserving valid evolution risks up to maxItems.
+func PruneLowValueEvolutionRisks(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, int) {
+	if len(items) == 0 {
+		return nil, 0
+	}
+	limit := discNormalizeMaxItems(maxItems)
+	kept := make([]types.DiscoveryOpportunity, 0, len(items))
+	pruned := 0
+	for _, it := range items {
+		if isLowValueDiscoveryNoise(it) {
+			pruned++
+			continue
+		}
+		kept = append(kept, it)
 	}
 	if len(kept) > limit {
 		kept = kept[:limit]
@@ -669,9 +695,11 @@ func RunDiscovery(
 				rawRisks[i].SourceKind = "static_analysis"
 			}
 		}
-		validRisks, riskRejected := ValidateAndRankOpportunities(sb, g, rawRisks, opts.MaxOpportunities)
-		res.EvolutionRisks = validRisks
+		validRisks, riskRejected := ValidateAndRankOpportunities(sb, g, rawRisks, maxDiscoveryMaxItems)
+		prunedRisks, prunedRiskCount := PruneLowValueEvolutionRisks(validRisks, opts.MaxOpportunities)
+		res.EvolutionRisks = prunedRisks
 		res.RejectedCount += riskRejected
+		prunedCount += prunedRiskCount
 	}
 	res.Summary = BuildDiscoveryRankingSummary(res.Opportunities, res.EvolutionRisks, prunedCount)
 
@@ -1023,13 +1051,15 @@ func MergeModelDiscovery(
 	prunedOpps, prunedCount := PruneLowValueOpportunities(validOpps, opts.MaxOpportunities)
 	var validRisks []types.DiscoveryOpportunity
 	riskRejected := 0
+	prunedRiskCount := 0
 	if opts.IncludeEvolutionRisks {
-		validRisks, riskRejected = ValidateAndRankOpportunities(sb, g, combinedRisks, opts.MaxOpportunities)
+		validRisks, riskRejected = ValidateAndRankOpportunities(sb, g, combinedRisks, maxDiscoveryMaxItems)
+		validRisks, prunedRiskCount = PruneLowValueEvolutionRisks(validRisks, opts.MaxOpportunities)
 	}
 
 	merged.Opportunities = prunedOpps
 	merged.EvolutionRisks = validRisks
-	merged.Summary = BuildDiscoveryRankingSummary(merged.Opportunities, merged.EvolutionRisks, prunedCount)
+	merged.Summary = BuildDiscoveryRankingSummary(merged.Opportunities, merged.EvolutionRisks, prunedCount+prunedRiskCount)
 	merged.RejectedCount = base.RejectedCount + extraRejected + oppRejected + riskRejected
 	return merged, nil
 }
@@ -2527,7 +2557,7 @@ func discEvolutionRisks(
 	}
 
 	// 1. dependency_growth
-	if allow(types.PerspectiveArchitecture) && (len(idx.dependencies) > 0 || len(idx.manifestFiles) > 0) {
+	if allow(types.PerspectiveArchitecture) && len(idx.dependencies) > 0 {
 		refs := discCapRefs(idx.manifestFiles, 2)
 		if len(refs) == 0 {
 			for _, d := range idx.dependencies {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,13 +22,29 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 	indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
 	oracleDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles")
 
-	// Enforce strict separation: ZERO oracle manifest files may reside inside analyzer fixture workspaces.
+	// Enforce strict separation: ZERO oracle manifest files (neither benchmark_manifest.json
+	// nor <project_id>.json) may reside anywhere inside analyzer fixture workspaces.
+	projDirs, err := os.ReadDir(indDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", indDir, err)
+	}
+	forbiddenNames := []string{"benchmark_manifest.json"}
+	for _, entry := range projDirs {
+		if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+			forbiddenNames = append(forbiddenNames, entry.Name()+".json")
+		}
+	}
 	if err := filepath.WalkDir(indDir, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		if !d.IsDir() && strings.EqualFold(d.Name(), "benchmark_manifest.json") {
-			t.Fatalf("oracle leakage: found %s inside analyzer input tree %s (oracles must live strictly in %s)", p, indDir, oracleDir)
+		if d.IsDir() {
+			return nil
+		}
+		for _, want := range forbiddenNames {
+			if strings.EqualFold(d.Name(), want) {
+				t.Fatalf("oracle leakage: found %s inside analyzer input tree %s (oracles must live strictly in %s)", p, indDir, oracleDir)
+			}
 		}
 		return nil
 	}); err != nil {
@@ -43,14 +60,26 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 	}
 
 	gotIDs := map[string]bool{}
+	totalArchEmitted := 0
+	totalArchValid := 0
 	for _, p := range report.Projects {
 		gotIDs[p.ProjectID] = true
-		t.Logf("project=%s lang=%s live=%t files=%d nodes=%d req=%d/%d func=%d/%d arch=%d/%d arch_prec=%d/%d blast=%d/%d rec=%d(useful=%d,acc=%d) ctrl_fp=%d/%d ev=%d/%d reg=%d/%d latency=%dms missed=%v flagged_ctrl=%v",
+		totalArchEmitted += p.ArchitectureInsightsEmitted
+		totalArchValid += p.ArchitectureInsightsValid
+		wantProjArchPrec := safePrecisionRatio(p.ArchitectureInsightsValid, p.ArchitectureInsightsEmitted)
+		if math.Abs(p.ArchitectureInsightPrecision-wantProjArchPrec) > 1e-9 {
+			t.Fatalf("project %s: ArchitectureInsightPrecision=%.6f, want %.6f (%d/%d)",
+				p.ProjectID, p.ArchitectureInsightPrecision, wantProjArchPrec, p.ArchitectureInsightsValid, p.ArchitectureInsightsEmitted)
+		}
+		if p.ArchitectureInsightsEmitted == 0 && p.ArchitectureInsightPrecision != 0.0 {
+			t.Fatalf("project %s: zero emitted arch insights must yield precision 0.0, got %.6f", p.ProjectID, p.ArchitectureInsightPrecision)
+		}
+		t.Logf("project=%s lang=%s live=%t files=%d nodes=%d req=%d/%d func=%d/%d arch=%d/%d arch_prec=%d/%d(%.3f) blast=%d/%d rec=%d(useful=%d,acc=%d) ctrl_fp=%d/%d ev=%d/%d reg=%d/%d latency=%dms missed=%v flagged_ctrl=%v",
 			p.ProjectID, p.Language, p.IsLiveProductionCode, p.IndexedFiles, p.IndexedNodes,
 			p.RequirementOmissionsMatched, p.RequirementOmissionsTotal,
 			p.FunctionalGapsMatched, p.FunctionalGapsTotal,
 			p.ArchitectureInsightsMatched, p.ArchitectureInsightsTotal,
-			p.ArchitectureInsightsValid, p.ArchitectureInsightsEmitted,
+			p.ArchitectureInsightsValid, p.ArchitectureInsightsEmitted, p.ArchitectureInsightPrecision,
 			p.BlastRadiusMatched, p.BlastRadiusTotal,
 			p.EmittedRecommendations, p.UsefulRecommendations, p.AcceptedRecommendations,
 			p.ControlFilesFlagged, p.ControlFilesTotal,
@@ -58,6 +87,14 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 			p.RegressionsDetected, p.RegressionsTotal,
 			p.LatencyMs, p.MissedTargetIDs, p.FlaggedControlFiles,
 		)
+	}
+	if totalArchEmitted <= 0 {
+		t.Fatalf("expected total emitted architecture insights > 0 across independent projects, got %d", totalArchEmitted)
+	}
+	wantAggArchPrec := safePrecisionRatio(totalArchValid, totalArchEmitted)
+	if math.Abs(report.ArchitectureInsightPrecision-wantAggArchPrec) > 1e-9 {
+		t.Fatalf("aggregate ArchitectureInsightPrecision=%.6f, want %.6f (%d/%d)",
+			report.ArchitectureInsightPrecision, wantAggArchPrec, totalArchValid, totalArchEmitted)
 	}
 	for _, wantID := range []string{
 		"01_go_invoice_service",
@@ -279,7 +316,7 @@ func TestIndependentMatchesTargetPerspectiveAndBehaviorAlignment(t *testing.T) {
 		}
 	}
 	if archPY1 == nil {
-		t.Fatalf("ARCH-PY-1 not found in 03_py_pipeline_worker/benchmark_manifest.json")
+		t.Fatalf("ARCH-PY-1 not found in 03_py_pipeline_worker.json")
 	}
 
 	// 1. Functional completeness stub finding on pipeline/worker.py (even with "pipeline/worker.py"
@@ -415,16 +452,215 @@ func TestPhase5SurfacesMalformedIndependentManifestError(t *testing.T) {
 	if err := os.MkdirAll(brokenProj, 0o755); err != nil {
 		t.Fatalf("mkdir malformed independent project: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(brokenProj, "benchmark_manifest.json"), []byte("{not valid json"), 0o600); err != nil {
-		t.Fatalf("write malformed manifest: %v", err)
+	oracleDir := filepath.Join(tmpRoot, "benchmarks_independent_oracles")
+	if err := os.MkdirAll(oracleDir, 0o755); err != nil {
+		t.Fatalf("mkdir malformed oracle dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(oracleDir, "01_malformed_project.json"), []byte("{not valid json"), 0o600); err != nil {
+		t.Fatalf("write malformed oracle manifest: %v", err)
 	}
 
 	report, err := RunPhase5EngineeringQualityBenchmark(context.Background(), dstBench)
 	if err == nil {
 		t.Fatalf("expected RunPhase5EngineeringQualityBenchmark to fail on malformed independent manifest, got nil error (report.Independent=%+v)", report.Independent)
 	}
-	if !strings.Contains(err.Error(), "independent") || !strings.Contains(err.Error(), "parse benchmark_manifest.json") {
-		t.Fatalf("expected malformed independent manifest error details, got: %v", err)
+	if !strings.Contains(err.Error(), "independent") || !strings.Contains(err.Error(), "parse oracle manifest") {
+		t.Fatalf("expected malformed independent oracle manifest error details, got: %v", err)
+	}
+}
+
+func TestIndependentRejectsLeakedProjectNamedOracleInFixture(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	srcFixture := filepath.Join(repoRoot, "testdata", "benchmarks_independent", "03_py_pipeline_worker")
+	srcOracle := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles", "03_py_pipeline_worker.json")
+	oracleBytes, err := os.ReadFile(srcOracle)
+	if err != nil {
+		t.Fatalf("read source oracle: %v", err)
+	}
+
+	setupFixture := func(t *testing.T, writeSiblingOracle bool) (indDir, projDir string) {
+		t.Helper()
+		tmpRoot := t.TempDir()
+		indDir = filepath.Join(tmpRoot, "benchmarks_independent")
+		projDir = filepath.Join(indDir, "03_py_pipeline_worker")
+		if err := copyDirRecursive(srcFixture, projDir); err != nil {
+			t.Fatalf("copy fixture: %v", err)
+		}
+		if writeSiblingOracle {
+			oracleDir := filepath.Join(tmpRoot, "benchmarks_independent_oracles")
+			if err := os.MkdirAll(oracleDir, 0o755); err != nil {
+				t.Fatalf("mkdir oracleDir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(oracleDir, "03_py_pipeline_worker.json"), oracleBytes, 0o600); err != nil {
+				t.Fatalf("write sibling oracle: %v", err)
+			}
+		}
+		return indDir, projDir
+	}
+
+	t.Run("rejects_project_named_oracle_at_fixture_root", func(t *testing.T) {
+		indDir, projDir := setupFixture(t, true)
+		if err := os.WriteFile(filepath.Join(projDir, "03_py_pipeline_worker.json"), oracleBytes, 0o600); err != nil {
+			t.Fatalf("write leaked project oracle: %v", err)
+		}
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, ""); err == nil {
+			t.Fatalf("expected oracle-leakage error when <project>.json resides inside fixture dir, got nil")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") {
+			t.Fatalf("expected oracle leakage error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects_project_named_oracle_in_nested_subdir_case_insensitive", func(t *testing.T) {
+		indDir, projDir := setupFixture(t, true)
+		if err := os.WriteFile(filepath.Join(projDir, "pipeline", "03_PY_PIPELINE_WORKER.JSON"), oracleBytes, 0o600); err != nil {
+			t.Fatalf("write nested leaked oracle: %v", err)
+		}
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, ""); err == nil {
+			t.Fatalf("expected oracle-leakage error when nested <project>.json resides inside fixture dir, got nil")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") {
+			t.Fatalf("expected oracle leakage error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects_in_fixture_benchmark_manifest_with_no_fallback", func(t *testing.T) {
+		indDir, projDir := setupFixture(t, false)
+		if err := os.WriteFile(filepath.Join(projDir, "benchmark_manifest.json"), oracleBytes, 0o600); err != nil {
+			t.Fatalf("write leaked benchmark_manifest.json: %v", err)
+		}
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, ""); err == nil {
+			t.Fatalf("expected oracle-leakage error when benchmark_manifest.json resides inside fixture dir, got nil")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "oracle leakage") {
+			t.Fatalf("expected oracle leakage error, got: %v", err)
+		}
+	})
+
+	t.Run("fails_closed_when_sibling_oracle_missing", func(t *testing.T) {
+		indDir, _ := setupFixture(t, false)
+		if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, ""); err == nil {
+			t.Fatalf("expected error when sibling oracle file is missing, got nil")
+		} else if !strings.Contains(err.Error(), "read oracle manifest") {
+			t.Fatalf("expected read oracle manifest error, got: %v", err)
+		}
+	})
+}
+
+func TestIndependentArchitectureInsightPrecisionAndSymmetry(t *testing.T) {
+	wsDir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("pkg/domain/order.go", "package domain\n\ntype Order struct{}\n")
+	mustWrite("pkg/api/handler.go", "package api\n\nfunc Serve() {}\n")
+
+	sb, err := sandbox.New(wsDir, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	controlSet := map[string]bool{}
+	targets := []IndependentTargetSpec{
+		{
+			ID:                  "ARCH-1",
+			Kind:                "architecture_insight",
+			File:                "pkg/domain/order.go",
+			AllowedPerspectives: []string{string(types.PerspectiveArchitecture), string(types.PerspectivePerformance)},
+			Keywords:            []string{"boundary violation", "hotspot"},
+		},
+	}
+	oracle := []RecommendationOracleRule{
+		{
+			ID:                  "ORC-ARCH-1",
+			File:                "pkg/domain/order.go",
+			AllowedPerspectives: []string{string(types.PerspectiveArchitecture)},
+			Keywords:            []string{"boundary violation"},
+			Useful:              true,
+			Acceptable:          true,
+		},
+	}
+
+	validArch := types.DiscoveryOpportunity{
+		ID:                  "disc:architecture:layer_leak:pkg/domain->pkg/api",
+		Title:               "Architectural boundary violation: pkg/domain imports pkg/api",
+		Perspective:         types.PerspectiveArchitecture,
+		Classification:      types.DiscoveryStronglySupportedOpportunity,
+		EpistemicTier:       types.EpistemicStronglySupported,
+		WhatIsMissing:       "Domain depends on outer api package.",
+		RecommendedSolution: "Invert dependency via interface.",
+		EvidenceRefs:        []string{"pkg/domain/order.go:1"},
+	}
+	unmatchedArch := types.DiscoveryOpportunity{
+		ID:                  "disc:maintainability:spurious:pkg/api",
+		Title:               "Spurious architecture claim in pkg/api",
+		Perspective:         types.PerspectiveMaintainability,
+		Classification:      types.DiscoveryInferredOpportunity,
+		EpistemicTier:       types.EpistemicInferred,
+		WhatIsMissing:       "Unmatched structural observation.",
+		RecommendedSolution: "Refactor handler.",
+		EvidenceRefs:        []string{"pkg/api/handler.go:1"},
+	}
+	perfOpp := types.DiscoveryOpportunity{
+		ID:                  "disc:performance:no_bench:pkg/domain",
+		Title:               "High-density hotspot module pkg/domain lacks benchmarks",
+		Perspective:         types.PerspectivePerformance,
+		Classification:      types.DiscoveryStronglySupportedOpportunity,
+		EpistemicTier:       types.EpistemicConfirmed,
+		WhatIsMissing:       "Zero Benchmark* tests.",
+		RecommendedSolution: "Add benchmarks.",
+		EvidenceRefs:        []string{"pkg/domain/order.go:1"},
+	}
+
+	// (a) An unmatched architecture emission increases ArchitectureInsightsEmitted and lowers precision.
+	emitted1, valid1 := scoreArchitectureInsightPrecision([]types.DiscoveryOpportunity{validArch}, sb, wsDir, controlSet, targets, oracle)
+	if emitted1 != 1 || valid1 != 1 || safePrecisionRatio(valid1, emitted1) != 1.0 {
+		t.Fatalf("expected 1/1 (1.0) for single valid arch insight, got %d/%d (%.3f)", valid1, emitted1, safePrecisionRatio(valid1, emitted1))
+	}
+	emitted2, valid2 := scoreArchitectureInsightPrecision([]types.DiscoveryOpportunity{validArch, unmatchedArch}, sb, wsDir, controlSet, targets, oracle)
+	prec2 := safePrecisionRatio(valid2, emitted2)
+	if emitted2 != 2 || valid2 != 1 || math.Abs(prec2-0.5) > 1e-9 {
+		t.Fatalf("expected unmatched arch emission to raise emitted to 2 and drop precision to 0.5, got %d/%d (%.3f)", valid2, emitted2, prec2)
+	}
+
+	// (b) Zero scored architecture emissions MUST yield ArchitectureInsightPrecision == 0.0 (never 1.0).
+	emitted0, valid0 := scoreArchitectureInsightPrecision([]types.DiscoveryOpportunity{perfOpp}, sb, wsDir, controlSet, targets, oracle)
+	prec0 := safePrecisionRatio(valid0, emitted0)
+	if emitted0 != 0 || valid0 != 0 || prec0 != 0.0 {
+		t.Fatalf("expected zero architecture emissions to yield 0/0 and precision 0.0, got %d/%d (%.3f)", valid0, emitted0, prec0)
+	}
+	emptyReport := &IndependentIntelligenceReport{
+		Projects: []IndependentProjectResult{
+			{
+				ProjectID:                    "empty_arch_project",
+				ArchitectureInsightsEmitted:  0,
+				ArchitectureInsightsValid:    0,
+				ArchitectureInsightPrecision: safePrecisionRatio(0, 0),
+			},
+		},
+	}
+	aggregateIndependentReport(emptyReport)
+	if emptyReport.ArchitectureInsightPrecision != 0.0 {
+		t.Fatalf("expected aggregate ArchitectureInsightPrecision == 0.0 when zero insights emitted, got %.3f", emptyReport.ArchitectureInsightPrecision)
+	}
+	if emptyReport.ArchitectureInsightPrecision >= 0.70 {
+		t.Fatalf("zero emitted architecture insights must never pass a positive precision floor")
+	}
+
+	// (c) Symmetrical perspective enforcement: a Performance opportunity excluded from
+	// ArchitectureInsightPrecision MUST NOT grant recall credit for an architecture_insight target,
+	// even if AllowedPerspectives lists "performance".
+	if matchesIndependentTarget(targets[0], []types.DiscoveryOpportunity{perfOpp}, types.ProjectUnderstanding{}) {
+		t.Fatalf("expected performance-perspective opportunity excluded from precision to NOT grant architecture_insight recall credit")
+	}
+	if !matchesIndependentTarget(targets[0], []types.DiscoveryOpportunity{validArch}, types.ProjectUnderstanding{}) {
+		t.Fatalf("expected architecture-lens opportunity to match architecture_insight target")
 	}
 }
 

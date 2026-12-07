@@ -805,12 +805,12 @@ func TestWorkingModesAndRestrictedPaths(t *testing.T) {
 	}
 	if err := ValidateAutonomy(&AutonomyConfig{
 		Mode:            AutonomyModeCollaborative,
-		RestrictedPaths: []string{"auth/**", "pkg/**/billing_*.go", "deploy/", "*.sql"},
+		RestrictedPaths: []string{"auth/**", "pkg/**/billing_*.go", "deploy/", "services/*/auth/", "**/secrets/", "*.sql"},
 	}); err != nil {
 		t.Fatalf("expected valid restricted_paths to pass, got %v", err)
 	}
 
-	// 4. MatchRestrictedPath handles recursive **, dir prefixes, single-segment globs, and exact paths.
+	// 4. MatchRestrictedPath handles recursive **, dir prefixes (literal and wildcard), single-segment globs, and exact paths.
 	pats := []string{"auth/**", "pkg/**/secret_*.go", "deploy/", "*.sql", "config/prod.yaml"}
 	for _, hit := range []string{
 		"auth/token.go",
@@ -834,6 +834,29 @@ func TestWorkingModesAndRestrictedPaths(t *testing.T) {
 		if MatchRestrictedPath(miss, pats) {
 			t.Fatalf("expected MatchRestrictedPath(%q) = false", miss)
 		}
+	}
+
+	// Wildcard directory prefixes (trailing "/") must match via segment globs uniformly.
+	if !MatchRestrictedPath("services/payments/auth/token.go", []string{"services/*/auth/"}) {
+		t.Fatalf("expected MatchRestrictedPath(services/payments/auth/token.go, [services/*/auth/]) = true")
+	}
+	if !MatchRestrictedPath("services/payments/auth/sub/key.go", []string{"services/*/auth/"}) {
+		t.Fatalf("expected MatchRestrictedPath(services/payments/auth/sub/key.go, [services/*/auth/]) = true")
+	}
+	if !MatchRestrictedPath("services/payments/auth", []string{"services/*/auth/"}) {
+		t.Fatalf("expected MatchRestrictedPath(services/payments/auth, [services/*/auth/]) = true")
+	}
+	if MatchRestrictedPath("services/payments/public/handler.go", []string{"services/*/auth/"}) {
+		t.Fatalf("expected MatchRestrictedPath(services/payments/public/handler.go, [services/*/auth/]) = false")
+	}
+	if MatchRestrictedPath("services/payments/authz/token.go", []string{"services/*/auth/"}) {
+		t.Fatalf("expected MatchRestrictedPath(services/payments/authz/token.go, [services/*/auth/]) = false")
+	}
+	if !MatchRestrictedPath("a/b/auth/sub/key.go", []string{"**/auth/"}) {
+		t.Fatalf("expected MatchRestrictedPath(a/b/auth/sub/key.go, [**/auth/]) = true")
+	}
+	if MatchRestrictedPath("a/b/authz/key.go", []string{"**/auth/"}) {
+		t.Fatalf("expected MatchRestrictedPath(a/b/authz/key.go, [**/auth/]) = false")
 	}
 
 	// 5. YAML round-trip + Resolve deep-copy preserves restricted_paths without mutating RawConfig.

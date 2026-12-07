@@ -14,6 +14,7 @@ import (
 	"crossverify/internal/collab"
 	"crossverify/internal/config"
 	"crossverify/internal/intel"
+	"crossverify/internal/pathutil"
 	"crossverify/internal/persistence"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
@@ -122,12 +123,28 @@ func (dc *decisionCoordinator) Decide(ctx context.Context, req transport.DecideR
 	}
 }
 
+func ensureLiveSessionInStore(store *session.Store, auditID string) error {
+	if store == nil {
+		return errors.New("session store is not initialized")
+	}
+	if _, err := store.LoadArtifactFree(auditID); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("audit %s is no longer active in live store (archived or deleted): %w", auditID, err)
+		}
+		return fmt.Errorf("verify live audit %s: %w", auditID, err)
+	}
+	return nil
+}
+
 func (dc *decisionCoordinator) loadOrDeriveCollab(auditID string, sess *persistence.Session, allowUncreated bool) (*persistence.CollabState, error) {
 	cs, err := dc.collab.Load(auditID)
 	if err == nil && cs != nil {
 		_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
 		if hasFindings && !hasReviewerEnrichments(cs.Enrichments) {
 			updated, uerr := dc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+				if err := ensureLiveSessionInStore(dc.store, auditID); err != nil {
+					return err
+				}
 				if !ensureCollabInitializedWithSession(st, sess, time.Now().UTC()) {
 					return errTxNoChange
 				}
@@ -160,6 +177,9 @@ func (dc *decisionCoordinator) loadOrDeriveCollab(auditID string, sess *persiste
 	_, _, _, hasFindings, _ := extractSessionRoundOutputs(sess)
 	if hasFindings {
 		updated, uerr := dc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(dc.store, auditID); err != nil {
+				return err
+			}
 			if !ensureCollabInitializedWithSession(st, sess, time.Now().UTC()) {
 				return errTxNoChange
 			}
@@ -207,6 +227,9 @@ func (dc *decisionCoordinator) recordDecision(
 	)
 
 	updatedCS, err := dc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(dc.store, auditID); err != nil {
+			return err
+		}
 		if opKey != "" {
 			if prev, exists := st.AppliedOpIDs[opKey]; exists {
 				if prev.RequestFingerprint != idempFP {
@@ -322,8 +345,7 @@ func (dc *decisionCoordinator) recordDecision(
 	// Best-effort knowledge graph indexing STRICTLY AFTER collab.lock release (INV-1 + lock ordering).
 	if !replayed && recorded != nil && updatedCS != nil {
 		ws := session.ResolveSessionWorkspace(sess)
-		candidatePaths := collectDecisionCandidatePaths(updatedCS, *recorded)
-		dc.indexCommittedDecisionInKnowledgeGraph(ws, *recorded, candidatePaths)
+		dc.indexCommittedDecisionInKnowledgeGraph(ws, updatedCS, *recorded)
 	}
 
 	var listOut []types.DecisionRecord
@@ -333,9 +355,87 @@ func (dc *decisionCoordinator) recordDecision(
 	return buildDecideResponse(auditID, updatedCS, recorded, listOut, detailMode, replayed, nil), nil
 }
 
+type decisionCandidatePathResolver struct {
+	resolveFindingIDs             func([]string) []string
+	resolveEvidencePaths          func([]string) []string
+	markMissingProposalUnresolved bool
+}
+
+// collectDecisionTaskAffectedPaths validates each task.AffectedFiles entry for tasks bound
+// to decID individually against sb so planned-but-uncreated in-workspace files do not cause
+// strict validation to reject existing linked paths, while preserving strict containment,
+// denylist, and non-regular file fail-closed checks.
+func collectDecisionTaskAffectedPaths(sb *sandbox.Sandbox, cs *persistence.CollabState, decID string) []string {
+	if cs == nil || decID == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, task := range cs.Tasks {
+		if strings.TrimSpace(task.DecisionID) != decID {
+			continue
+		}
+		for _, af := range task.AffectedFiles {
+			trimmed := strings.TrimSpace(af)
+			if trimmed == "" {
+				continue
+			}
+			cand := intel.ParseCitationPath(trimmed)
+			if cand == "" {
+				out = append(out, trimmed)
+				continue
+			}
+			if sb != nil {
+				absPath, relSlash, missingOnDisk, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+				if err != nil {
+					out = append(out, cand)
+					continue
+				}
+				relNorm := filepath.ToSlash(relSlash)
+				if relNorm == "" || relNorm == "." || sb.IsSensitivePath(relNorm) || sb.IsSensitivePath(cand) {
+					out = append(out, cand)
+					continue
+				}
+				if missingOnDisk {
+					continue
+				}
+				info, lerr := os.Lstat(absPath)
+				if lerr != nil {
+					if errors.Is(lerr, os.ErrNotExist) {
+						continue
+					}
+					out = append(out, cand)
+					continue
+				}
+				if !info.Mode().IsRegular() {
+					out = append(out, cand)
+					continue
+				}
+				cand = relNorm
+			}
+			if _, dup := seen[cand]; dup {
+				continue
+			}
+			seen[cand] = struct{}{}
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
 // collectDecisionCandidatePaths extracts strictly structured candidate paths from a committed
-// DecisionRecord's findings and proposals; unverified free-text Rationale is never inspected.
+// DecisionRecord's findings, proposals, threads, and decision-bound tasks; unverified free-text
+// Rationale is never inspected.
 func collectDecisionCandidatePaths(cs *persistence.CollabState, dec types.DecisionRecord) []string {
+	return collectDecisionCandidatePathsWithSandbox(nil, cs, dec, nil)
+}
+
+func collectDecisionCandidatePathsWithSandbox(
+	sb *sandbox.Sandbox,
+	cs *persistence.CollabState,
+	dec types.DecisionRecord,
+	resolver *decisionCandidatePathResolver,
+) []string {
 	if cs == nil {
 		return nil
 	}
@@ -352,7 +452,27 @@ func collectDecisionCandidatePaths(cs *persistence.CollabState, dec types.Decisi
 		seen[cand] = struct{}{}
 		out = append(out, cand)
 	}
+	addResolvedSlice := func(paths []string) {
+		for _, p := range paths {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				continue
+			}
+			if trimmed == "inline:unresolved" {
+				if _, dup := seen[trimmed]; !dup {
+					seen[trimmed] = struct{}{}
+					out = append(out, trimmed)
+				}
+				continue
+			}
+			addRawPath(trimmed)
+		}
+	}
 	addFindingIDs := func(findingIDs []string) {
+		if resolver != nil && resolver.resolveFindingIDs != nil {
+			addResolvedSlice(resolver.resolveFindingIDs(findingIDs))
+			return
+		}
 		for _, fid := range findingIDs {
 			fid = strings.TrimSpace(fid)
 			if fid == "" {
@@ -373,7 +493,7 @@ func collectDecisionCandidatePaths(cs *persistence.CollabState, dec types.Decisi
 
 	addFindingIDs(dec.FindingIDs)
 
-	if len(dec.ProposalIDs) > 0 && len(cs.Proposals) > 0 {
+	if len(dec.ProposalIDs) > 0 && (len(cs.Proposals) > 0 || (resolver != nil && resolver.markMissingProposalUnresolved)) {
 		propByID := make(map[string]types.TechnicalProposal, len(cs.Proposals))
 		for _, p := range cs.Proposals {
 			propByID[p.ID] = p
@@ -383,10 +503,18 @@ func collectDecisionCandidatePaths(cs *persistence.CollabState, dec types.Decisi
 			if pid == "" {
 				continue
 			}
-			if p, ok := propByID[pid]; ok {
-				for _, af := range p.AffectedFiles {
-					addRawPath(af)
+			p, ok := propByID[pid]
+			if !ok {
+				if resolver != nil && resolver.markMissingProposalUnresolved {
+					addResolvedSlice([]string{"inline:unresolved"})
 				}
+				continue
+			}
+			for _, af := range p.AffectedFiles {
+				addRawPath(af)
+			}
+			if resolver != nil && resolver.resolveEvidencePaths != nil {
+				addResolvedSlice(resolver.resolveEvidencePaths(p.EvidenceRefs))
 			}
 		}
 	}
@@ -402,13 +530,12 @@ func collectDecisionCandidatePaths(cs *persistence.CollabState, dec types.Decisi
 	// that have no blocking findings, preserving INV-10 without parsing free-text rationale).
 	decID := strings.TrimSpace(dec.ID)
 	if decID != "" {
-		for _, task := range cs.Tasks {
-			if strings.TrimSpace(task.DecisionID) != decID {
+		for _, p := range collectDecisionTaskAffectedPaths(sb, cs, decID) {
+			if _, dup := seen[p]; dup {
 				continue
 			}
-			for _, af := range task.AffectedFiles {
-				addRawPath(af)
-			}
+			seen[p] = struct{}{}
+			out = append(out, p)
 		}
 	}
 
@@ -420,10 +547,13 @@ func collectDecisionCandidatePaths(cs *persistence.CollabState, dec types.Decisi
 // creating store directories/locks when no knowledge graph record exists.
 func (dc *decisionCoordinator) indexCommittedDecisionInKnowledgeGraph(
 	ws string,
+	cs *persistence.CollabState,
 	committedDec types.DecisionRecord,
-	candidatePaths []string,
 ) {
-	if dc == nil || dc.knowledge == nil || strings.TrimSpace(ws) == "" || len(candidatePaths) == 0 {
+	if dc == nil || dc.knowledge == nil || strings.TrimSpace(ws) == "" || cs == nil {
+		return
+	}
+	if len(collectDecisionCandidatePaths(cs, committedDec)) == 0 {
 		return
 	}
 	sessionsDir := dc.effectiveSessionsDir()
@@ -436,6 +566,10 @@ func (dc *decisionCoordinator) indexCommittedDecisionInKnowledgeGraph(
 	}
 	sb, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
 	if err != nil || sb == nil {
+		return
+	}
+	candidatePaths := collectDecisionCandidatePathsWithSandbox(sb, cs, committedDec, nil)
+	if len(candidatePaths) == 0 {
 		return
 	}
 

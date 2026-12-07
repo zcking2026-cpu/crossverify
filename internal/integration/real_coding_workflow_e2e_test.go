@@ -35,7 +35,8 @@ import (
 //     selects final solution, writes/repairs source code & tests, and records decisions.
 //   - [CROSSVERIFY]: indexes workspace Knowledge Graph, discovers overlooked requirements
 //     (static + cross-family model reasoning), runs blind option evaluation, stages edits,
-//     executes real confined `go test ./...`, enforces INV-4 (IMPLEMENTED != VERIFIED),
+//     executes real `go test ./...` via staged execution (AllowUnconfinedTestSubprocesses=true; no OS sandbox wrapper),
+//     enforces INV-4 (IMPLEMENTED != VERIFIED),
 //     performs independent cross-family verification, updates Knowledge Graph across
 //     sessions, and tracks remaining improvement tasks.
 func TestPhase6RealEndToEndCodingWorkflow12Steps(t *testing.T) {
@@ -329,6 +330,7 @@ func main() {
 
 	// Configure CrossVerify in Collaborative Development mode with explicit allow_writes=true
 	// and a trusted execution_safe `go test ./...` verification command in operator config.
+	// Uses staged execution (AllowUnconfinedTestSubprocesses=true; no OS sandbox wrapper).
 	sessionsDir := t.TempDir()
 	cfg := config.DefaultConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
@@ -702,7 +704,7 @@ func TestPartialRefundIdempotencyAndOverRefundGuard(t *testing.T) {
 		planResp1.ExecutionPlan.AttemptID, planResp1.ConfirmationRequired)
 
 	// =========================================================================
-	// STEP 8: Run real `go test ./...` in CrossVerify staging -> FAILS on draft 1 [CROSSVERIFY]
+	// STEP 8: Run real `go test ./...` via staged execution (AllowUnconfinedTestSubprocesses=true; no OS sandbox wrapper) -> FAILS on draft 1 [CROSSVERIFY]
 	// =========================================================================
 	_, failExecErr := svc.Tasks(ctx, transport.TasksRequest{
 		Action:           "execute",
@@ -737,7 +739,11 @@ func TestPartialRefundIdempotencyAndOverRefundGuard(t *testing.T) {
 	if !strings.Contains(failedTestOutput, "TestPartialRefundIdempotencyAndOverRefundGuard") {
 		t.Fatalf("Step 8 expected failing test name in real go test output, got:\n%s", failedTestOutput)
 	}
-	t.Logf("Step 8 [CROSSVERIFY] Real confined `go test ./...` caught draft 1 defect (exit=%d) and kept live workspace clean",
+	if !strings.Contains(strings.Join(failedTaskSnap.Task.ActiveExecution.Warnings, "\n"), "unconfined_test_subprocess") {
+		t.Fatalf("Step 8 expected unconfined_test_subprocess warning on staged execution (AllowUnconfinedTestSubprocesses=true; no OS sandbox wrapper), got warnings=%v",
+			failedTaskSnap.Task.ActiveExecution.Warnings)
+	}
+	t.Logf("Step 8 [CROSSVERIFY] Real `go test ./...` via staged execution (AllowUnconfinedTestSubprocesses=true; no OS sandbox wrapper) caught draft 1 defect (exit=%d) and kept live workspace clean",
 		failedTaskSnap.Task.ActiveExecution.CommandResults[0].ExitCode)
 
 	// =========================================================================
@@ -787,9 +793,14 @@ func TestPartialRefundIdempotencyAndOverRefundGuard(t *testing.T) {
 	}
 	if execPassResp.ActiveExecution == nil || len(execPassResp.ActiveExecution.CommandResults) == 0 ||
 		execPassResp.ActiveExecution.CommandResults[0].ExitCode != 0 {
-		t.Fatalf("Step 9 expected exit_code=0 from real confined go test, got %+v", execPassResp.ActiveExecution)
+		t.Fatalf("Step 9 expected exit_code=0 from real `go test ./...` via staged execution (AllowUnconfinedTestSubprocesses=true; no OS sandbox wrapper), got %+v", execPassResp.ActiveExecution)
 	}
-	t.Logf("Step 9 [HOST_CODING_AGENT -> CROSSVERIFY] Host repaired Refund; CrossVerify passed real `go test ./...` and promoted atomically to %s (INV-4 preserved)",
+	if !strings.Contains(strings.Join(execPassResp.Warnings, "\n"), "unconfined_test_subprocess") ||
+		!strings.Contains(strings.Join(execPassResp.ActiveExecution.Warnings, "\n"), "unconfined_test_subprocess") {
+		t.Fatalf("Step 9 expected unconfined_test_subprocess warning in response and ActiveExecution warnings, got resp=%v exec=%v",
+			execPassResp.Warnings, execPassResp.ActiveExecution.Warnings)
+	}
+	t.Logf("Step 9 [HOST_CODING_AGENT -> CROSSVERIFY] Host repaired Refund; CrossVerify passed real `go test ./...` via staged execution (AllowUnconfinedTestSubprocesses=true; no OS sandbox wrapper) and promoted atomically to %s (INV-4 preserved)",
 		execPassResp.Task.Status)
 
 	// =========================================================================
@@ -851,8 +862,32 @@ func TestPartialRefundIdempotencyAndOverRefundGuard(t *testing.T) {
 	if err != nil || decQuery.QueryResult == nil || len(decQuery.QueryResult.Nodes) == 0 {
 		t.Fatalf("Step 11 expected indexed DecisionRecord for pkg/ledger/ledger.go in Knowledge Graph, got resp=%+v err=%v", decQuery, err)
 	}
-	t.Logf("Step 11 [CROSSVERIFY] Knowledge Graph refreshed (files=%d nodes=%d) with cross-session DecisionRecord nodes=%d",
-		resyncResp.GraphSummary.FileCount, resyncResp.GraphSummary.NodeCount, len(decQuery.QueryResult.Nodes))
+	wantDecisionNodeID := "decision:" + optResp.AuditID + ":" + decResp.Decision.ID
+	foundDecisionNode := false
+	for _, n := range decQuery.QueryResult.Nodes {
+		if n.Kind == types.NodeDecision && n.ID == wantDecisionNodeID && n.Metadata["decision_id"] == decResp.Decision.ID {
+			foundDecisionNode = true
+			break
+		}
+	}
+	if !foundDecisionNode {
+		t.Fatalf("Step 11 expected DecisionRecord node %s (decision_id=%s) in QueryResult.Nodes, got %+v",
+			wantDecisionNodeID, decResp.Decision.ID, decQuery.QueryResult.Nodes)
+	}
+	foundDecisionRef := false
+	for _, ref := range decQuery.QueryResult.CrossSessionRefs {
+		if ref.Kind == "decision" && ref.CanonicalID == decResp.Decision.ID && ref.SourceAuditID == optResp.AuditID {
+			foundDecisionRef = true
+			break
+		}
+	}
+	if !foundDecisionRef {
+		t.Fatalf("Step 11 expected DecisionRecord %s (audit=%s) in QueryResult.CrossSessionRefs, got %+v",
+			decResp.Decision.ID, optResp.AuditID, decQuery.QueryResult.CrossSessionRefs)
+	}
+	t.Logf("Step 11 [CROSSVERIFY] Knowledge Graph refreshed (files=%d nodes=%d) with exact DecisionRecord %s (nodes=%d refs=%d)",
+		resyncResp.GraphSummary.FileCount, resyncResp.GraphSummary.NodeCount, decResp.Decision.ID,
+		len(decQuery.QueryResult.Nodes), len(decQuery.QueryResult.CrossSessionRefs))
 
 	// =========================================================================
 	// STEP 12: Record remaining improvement opportunities [HOST_CODING_AGENT -> CROSSVERIFY]

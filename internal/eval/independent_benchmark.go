@@ -22,6 +22,8 @@ import (
 // engineering intelligence benchmark suite.
 const EvaluationModeIndependentRealWorld = "independent_realworld_intelligence_benchmark"
 
+const independentProjectMaxOpportunities = 35
+
 // RunIndependentIntelligenceBenchmark executes CrossVerify's real static intelligence pipeline
 // (SyncGraph -> BuildUnderstanding -> RunDiscovery -> AnalyzeImpact -> incremental regression delta)
 // across all independent project directories in independentDir, plus real production Go packages
@@ -77,34 +79,71 @@ func RunIndependentIntelligenceBenchmark(
 	return report, nil
 }
 
-func resolveIndependentManifestPath(projDir, oracleDir string) string {
+func resolveIndependentManifestPath(projDir, oracleDir string) (string, error) {
+	if strings.TrimSpace(oracleDir) == "" {
+		return "", fmt.Errorf("oracle directory is required for independent project %q", filepath.Base(projDir))
+	}
 	projName := filepath.Base(projDir)
-	if strings.TrimSpace(oracleDir) != "" {
-		sepPath := filepath.Join(oracleDir, projName+".json")
-		if info, err := os.Stat(sepPath); err == nil && !info.IsDir() {
-			return sepPath
+	return filepath.Join(oracleDir, projName+".json"), nil
+}
+
+// verifyNoOracleLeakage walks projDir and fails closed if any file matches
+// benchmark_manifest.json or <projectName>.json (case-insensitive).
+func verifyNoOracleLeakage(projDir string, projectNames ...string) error {
+	forbidden := make([]string, 0, 1+len(projectNames))
+	forbidden = append(forbidden, "benchmark_manifest.json")
+	for _, name := range projectNames {
+		trimmed := strings.TrimSpace(name)
+		if trimmed != "" {
+			forbidden = append(forbidden, trimmed+".json")
 		}
 	}
-	return filepath.Join(projDir, "benchmark_manifest.json")
+	return filepath.WalkDir(projDir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		base := d.Name()
+		for _, want := range forbidden {
+			if strings.EqualFold(base, want) {
+				return fmt.Errorf("oracle leakage: forbidden oracle file %q found inside fixture workspace %q (oracles must reside strictly in the sibling *_oracles directory)", p, projDir)
+			}
+		}
+		return nil
+	})
 }
 
 func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) (IndependentProjectResult, error) {
 	start := time.Now()
-	manifestPath := resolveIndependentManifestPath(projDir, oracleDir)
+	projName := filepath.Base(projDir)
+	if err := verifyNoOracleLeakage(projDir, projName); err != nil {
+		return IndependentProjectResult{}, err
+	}
+	manifestPath, err := resolveIndependentManifestPath(projDir, oracleDir)
+	if err != nil {
+		return IndependentProjectResult{}, err
+	}
 	rawManifest, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return IndependentProjectResult{}, fmt.Errorf("read benchmark_manifest.json (%s): %w", manifestPath, err)
+		return IndependentProjectResult{}, fmt.Errorf("read oracle manifest (%s): %w", manifestPath, err)
 	}
 	var manifest IndependentProjectManifest
 	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
-		return IndependentProjectResult{}, fmt.Errorf("parse benchmark_manifest.json (%s): %w", manifestPath, err)
+		return IndependentProjectResult{}, fmt.Errorf("parse oracle manifest (%s): %w", manifestPath, err)
 	}
 	if manifest.ProjectID == "" {
-		manifest.ProjectID = filepath.Base(projDir)
+		manifest.ProjectID = projName
+	}
+	if !strings.EqualFold(manifest.ProjectID, projName) {
+		if err := verifyNoOracleLeakage(projDir, manifest.ProjectID); err != nil {
+			return IndependentProjectResult{}, err
+		}
 	}
 
-	// Copy project into an isolated temp workspace (excluding benchmark_manifest.json)
-	// so CrossVerify never sees oracle labels and regression mutations never dirty the repo.
+	// Copy project into an isolated temp workspace so regression mutations never dirty the repo.
+	// Oracle separation has already been enforced fail-closed via verifyNoOracleLeakage.
 	wsDir, err := copyIndependentWorkspace(projDir)
 	if err != nil {
 		return IndependentProjectResult{}, err
@@ -129,7 +168,7 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		return IndependentProjectResult{}, fmt.Errorf("BuildUnderstanding: %w", err)
 	}
 	discRes, err := intel.RunDiscovery(sb, graph, intel.DiscoverOptions{
-		MaxOpportunities:      30,
+		MaxOpportunities:      independentProjectMaxOpportunities,
 		IncludeEvolutionRisks: true,
 	})
 	if err != nil {
@@ -191,9 +230,9 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 	sort.Strings(res.FlaggedControlFiles)
 	res.ControlFilesFlagged = len(res.FlaggedControlFiles)
 
-	// 3. Evaluate Requirement Omission, Functional Completeness, and Architecture Insight targets.
-	allDiscItems := append(append([]types.DiscoveryOpportunity{}, discRes.Opportunities...), discRes.EvolutionRisks...)
-
+	// 3. Evaluate Requirement Omission, Functional Completeness, and Architecture Insight targets
+	// strictly against non-speculative discovery opportunities (symmetrical with precision scoring;
+	// speculative EvolutionRisks are excluded from both recall and precision).
 	for _, tgt := range manifest.Targets {
 		switch tgt.Kind {
 		case "requirement_omission":
@@ -203,7 +242,7 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		case "architecture_insight":
 			res.ArchitectureInsightsTotal++
 		}
-		matched := matchesIndependentTarget(tgt, allDiscItems, understanding)
+		matched := matchesIndependentTarget(tgt, discRes.Opportunities, understanding)
 		if matched {
 			switch tgt.Kind {
 			case "requirement_omission":
@@ -243,6 +282,7 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 	res.ArchitectureInsightsEmitted, res.ArchitectureInsightsValid = scoreArchitectureInsightPrecision(
 		discRes.Opportunities, sb, wsDir, controlSet, manifest.Targets, manifest.RecommendationOracle,
 	)
+	res.ArchitectureInsightPrecision = safePrecisionRatio(res.ArchitectureInsightsValid, res.ArchitectureInsightsEmitted)
 
 	// 5. Evaluate Regression Detection via live workspace mutation + incremental sync + impact + discovery delta.
 	baselineIDs := map[string]bool{}
@@ -262,15 +302,15 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 }
 
 type liveGoSliceSpec struct {
-	projectID             string
-	packages              []string
-	impactTarget          string
-	impactProposal        string
-	expectedBlastModules  []string
-	controlFile           string
-	regressionTargetFile  string
-	targets               []IndependentTargetSpec
-	oracle                []RecommendationOracleRule
+	projectID            string
+	packages             []string
+	impactTarget         string
+	impactProposal       string
+	expectedBlastModules []string
+	controlFile          string
+	regressionTargetFile string
+	targets              []IndependentTargetSpec
+	oracle               []RecommendationOracleRule
 }
 
 // evaluateLiveProductionCodebases benchmarks CrossVerify's real intelligence pipeline on two
@@ -416,7 +456,6 @@ func evaluateSingleLiveGoSlice(ctx context.Context, liveRepoDir, goModPath strin
 		}
 	}
 
-	allDiscItems := append(append([]types.DiscoveryOpportunity{}, discRes.Opportunities...), discRes.EvolutionRisks...)
 	for _, tgt := range spec.targets {
 		switch tgt.Kind {
 		case "requirement_omission":
@@ -426,7 +465,7 @@ func evaluateSingleLiveGoSlice(ctx context.Context, liveRepoDir, goModPath strin
 		case "architecture_insight":
 			res.ArchitectureInsightsTotal++
 		}
-		if matchesIndependentTarget(tgt, allDiscItems, understanding) {
+		if matchesIndependentTarget(tgt, discRes.Opportunities, understanding) {
 			switch tgt.Kind {
 			case "requirement_omission":
 				res.RequirementOmissionsMatched++
@@ -474,6 +513,7 @@ func evaluateSingleLiveGoSlice(ctx context.Context, liveRepoDir, goModPath strin
 	res.ArchitectureInsightsEmitted, res.ArchitectureInsightsValid = scoreArchitectureInsightPrecision(
 		discRes.Opportunities, sb, tmpDir, controlSet, spec.targets, spec.oracle,
 	)
+	res.ArchitectureInsightPrecision = safePrecisionRatio(res.ArchitectureInsightsValid, res.ArchitectureInsightsEmitted)
 
 	// Live regression probe on control file copy: inject an unimplemented panic stub.
 	origPath := filepath.Join(tmpDir, filepath.FromSlash(spec.regressionTargetFile))
@@ -549,7 +589,7 @@ func runRegressionDetectionProbe(
 		return false, err
 	}
 	d2, err := intel.RunDiscovery(sb, g2, intel.DiscoverOptions{
-		MaxOpportunities:      30,
+		MaxOpportunities:      independentProjectMaxOpportunities,
 		IncludeEvolutionRisks: true,
 	})
 	if err != nil {
@@ -706,7 +746,7 @@ func liveGoIntelCollabTargets() []IndependentTargetSpec {
 			ID:                  "ARCH-LIVE-IC-2",
 			Kind:                "architecture_insight",
 			File:                "internal/types/",
-			AllowedPerspectives: []string{string(types.PerspectiveArchitecture), string(types.PerspectiveMaintainability), string(types.PerspectivePerformance)},
+			AllowedPerspectives: []string{string(types.PerspectiveArchitecture), string(types.PerspectiveMaintainability)},
 			Keywords:            []string{"hotspot", "fan-in", "safeguard refactoring", "monolithic module", "high code volume"},
 		},
 	}
@@ -789,27 +829,33 @@ func liveGoIntelCollabRecommendationOracle() []RecommendationOracleRule {
 	}
 }
 
-func isArchitectureLensOpportunity(opp types.DiscoveryOpportunity) bool {
-	switch opp.Perspective {
-	case types.PerspectiveArchitecture, types.PerspectiveMaintainability, types.PerspectiveExtensibility:
-		return true
-	default:
-		return false
+// architectureInsightPerspectives defines the single canonical perspective set shared by
+// BOTH architecture_insight target recall and ArchitectureInsightPrecision scoring.
+func architectureInsightPerspectives() []string {
+	return []string{
+		string(types.PerspectiveArchitecture),
+		string(types.PerspectiveMaintainability),
+		string(types.PerspectiveExtensibility),
 	}
 }
 
-// scoreArchitectureInsightPrecision evaluates precision over emitted architectural/structural
-// insights (architecture, maintainability, extensibility) against the separately authored oracle.
+func isArchitectureLensOpportunity(opp types.DiscoveryOpportunity) bool {
+	return perspectiveAllowed(string(opp.Perspective), architectureInsightPerspectives())
+}
+
+// scoreArchitectureInsightPrecision evaluates precision over emitted non-speculative
+// architectural/structural opportunities (architecture, maintainability, extensibility)
+// against the separately authored oracle.
 func scoreArchitectureInsightPrecision(
-	allDiscItems []types.DiscoveryOpportunity,
+	opportunities []types.DiscoveryOpportunity,
 	sb *sandbox.Sandbox,
 	wsDir string,
 	controlSet map[string]bool,
 	targets []IndependentTargetSpec,
 	oracle []RecommendationOracleRule,
 ) (emitted int, valid int) {
-	seen := make(map[string]bool, len(allDiscItems))
-	for _, opp := range allDiscItems {
+	seen := make(map[string]bool, len(opportunities))
+	for _, opp := range opportunities {
 		if !isArchitectureLensOpportunity(opp) {
 			continue
 		}
@@ -909,11 +955,7 @@ func recommendationMatchesOracleRule(opp types.DiscoveryOpportunity, blob string
 func defaultAllowedPerspectivesForTargetKind(kind string) []string {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "architecture_insight":
-		return []string{
-			string(types.PerspectiveArchitecture),
-			string(types.PerspectiveMaintainability),
-			string(types.PerspectivePerformance),
-		}
+		return architectureInsightPerspectives()
 	case "requirement_omission":
 		return []string{
 			"requirement",
@@ -1004,7 +1046,11 @@ func matchesIndependentTarget(
 		allowedPersps = defaultAllowedPerspectivesForTargetKind(tgt.Kind)
 	}
 
+	isArchTarget := strings.EqualFold(strings.TrimSpace(tgt.Kind), "architecture_insight")
 	for _, item := range items {
+		if isArchTarget && !isArchitectureLensOpportunity(item) {
+			continue
+		}
 		if !perspectiveAllowed(string(item.Perspective), allowedPersps) {
 			continue
 		}
@@ -1147,9 +1193,6 @@ func copyIndependentWorkspace(srcDir string) (string, error) {
 		if rel == "." {
 			return nil
 		}
-		if d.Name() == "benchmark_manifest.json" {
-			return nil
-		}
 		dstPath := filepath.Join(dstDir, rel)
 		if d.IsDir() {
 			return os.MkdirAll(dstPath, 0o755)
@@ -1200,17 +1243,26 @@ func safeBenchRatio(num, denom int) float64 {
 	return float64(num) / float64(denom)
 }
 
+// safePrecisionRatio returns 0.0 when denom <= 0 so zero emitted insights can never
+// vacuously satisfy a positive precision floor.
+func safePrecisionRatio(num, denom int) float64 {
+	if denom <= 0 {
+		return 0.0
+	}
+	return float64(num) / float64(denom)
+}
+
 func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 	var (
-		reqTotal, reqHit            int
-		funcTotal, funcHit          int
-		archTotal, archHit          int
-		archEmitted, archValid      int
-		blastTotal, blastHit        int
-		recTotal, recUse, recAcc    int
-		ctrlTotal, ctrlFlag         int
-		evTotal, evVerified         int
-		regTotal, regDetected       int
+		reqTotal, reqHit         int
+		funcTotal, funcHit       int
+		archTotal, archHit       int
+		archEmitted, archValid   int
+		blastTotal, blastHit     int
+		recTotal, recUse, recAcc int
+		ctrlTotal, ctrlFlag      int
+		evTotal, evVerified      int
+		regTotal, regDetected    int
 	)
 	for _, p := range r.Projects {
 		reqTotal += p.RequirementOmissionsTotal
@@ -1238,7 +1290,7 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 	r.RequirementOmissionRecall = safeBenchRatio(reqHit, reqTotal)
 	r.FunctionalCompletenessRecall = safeBenchRatio(funcHit, funcTotal)
 	r.ArchitectureInsightQuality = safeBenchRatio(archHit, archTotal)
-	r.ArchitectureInsightPrecision = safeBenchRatio(archValid, archEmitted)
+	r.ArchitectureInsightPrecision = safePrecisionRatio(archValid, archEmitted)
 	r.BlastRadiusRecall = safeBenchRatio(blastHit, blastTotal)
 	r.UsefulRecommendationPrecision = safeBenchRatio(recUse, recTotal)
 	if ctrlTotal > 0 {

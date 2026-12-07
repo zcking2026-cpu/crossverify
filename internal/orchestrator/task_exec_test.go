@@ -3934,4 +3934,61 @@ func TestPhase6CollaborativeRoutineEditsVsRestrictedPathsConfirmation(t *testing
 	if !strings.Contains(string(diskAuthAfter), `"v2"`) {
 		t.Fatalf("expected confirmed restricted edit on disk, got %q", string(diskAuthAfter))
 	}
+
+	// 2. Wildcard directory-prefix pattern restricted_paths=["services/*/auth/"] MUST also trigger
+	//    AWAITING_CONFIRMATION with consequential_reasons=["restricted_actions"] on nested files.
+	t.Run("wildcard_dir_prefix_restricted_paths", func(t *testing.T) {
+		wcCfg := testConfig()
+		wcCfg.Autonomy.Mode = config.AutonomyModeCollaborative
+		wcCfg.Autonomy.AllowWrites = true
+		wcCfg.Autonomy.RequireConfirmationFor = []string{}
+		wcCfg.Autonomy.RestrictedPaths = []string{"services/*/auth/"}
+
+		wcSvc, _, _, wcWS, wcAuditID, _, _ := setupPhase4AuditAndTask(
+			t, wcCfg, []string{"app.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
+		)
+
+		svcAuthDir := filepath.Join(wcWS, "services", "payments", "auth")
+		if err := os.MkdirAll(svcAuthDir, 0o755); err != nil {
+			t.Fatalf("mkdir services/payments/auth: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(svcAuthDir, "token.go"), []byte("package auth\nfunc Sign() string { return \"v1\" }\n"), 0o600); err != nil {
+			t.Fatalf("write services/payments/auth/token.go: %v", err)
+		}
+
+		wcTaskResp, err := wcSvc.Tasks(ctx, transport.TasksRequest{
+			Action:           "create",
+			AuditID:          wcAuditID,
+			Title:            "Rotate payments auth token helper",
+			Description:      "Update services/payments/auth/token.go covered by services/*/auth/",
+			AffectedFiles:    []string{"services/payments/auth/token.go"},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+		})
+		if err != nil || wcTaskResp.Task == nil {
+			t.Fatalf("Tasks(create wildcard restricted): resp=%+v err=%v", wcTaskResp, err)
+		}
+		wcTask := wcTaskResp.Task
+
+		wcPausedResp, err := wcSvc.Tasks(ctx, transport.TasksRequest{
+			Action:           "execute",
+			AuditID:          wcAuditID,
+			TaskID:           wcTask.ID,
+			ExpectedRevision: wcTask.Revision,
+			Edits: []types.FileEditOp{
+				{Path: "services/payments/auth/token.go", Action: "modify", Content: "package auth\nfunc Sign() string { return \"v2\" }\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Tasks(execute wildcard restricted): %v", err)
+		}
+		if !wcPausedResp.ConfirmationRequired || wcPausedResp.ActiveExecution == nil ||
+			wcPausedResp.ActiveExecution.Status != types.TaskExecAwaitingConfirmation ||
+			!slices.Contains(wcPausedResp.ActiveExecution.ConsequentialReasons, consequentialReasonRestrictedActions) {
+			t.Fatalf("expected AWAITING_CONFIRMATION with %s for services/*/auth/ match, got %+v", consequentialReasonRestrictedActions, wcPausedResp)
+		}
+		diskToken, _ := os.ReadFile(filepath.Join(svcAuthDir, "token.go"))
+		if !strings.Contains(string(diskToken), `"v1"`) {
+			t.Fatalf("wildcard restricted file modified on disk without confirmation: %q", string(diskToken))
+		}
+	})
 }

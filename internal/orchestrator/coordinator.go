@@ -167,13 +167,17 @@ type roundLaunchOptions struct {
 }
 
 func buildStrictWorkspaceSandbox(ws string, auditType types.AuditType, cfg *config.Config) (*sandbox.Sandbox, *config.ResolvedWorkspacePolicy, map[string]types.VerifyCommand, []string, error) {
+	return buildStrictWorkspaceSandboxWithOptions(ws, auditType, cfg, false)
+}
+
+func buildStrictWorkspaceSandboxWithOptions(ws string, auditType types.AuditType, cfg *config.Config, disableCommands bool) (*sandbox.Sandbox, *config.ResolvedWorkspacePolicy, map[string]types.VerifyCommand, []string, error) {
 	pol, err := config.ResolveWorkspacePolicyStrict(cfg, ws)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 	var trustedCmds map[string]types.VerifyCommand
 	var trustWarnings []string
-	if auditType != types.AuditOptionSelection {
+	if auditType != types.AuditOptionSelection && !disableCommands {
 		trustedCmds = pol.TrustedVerifyCommands
 		_, trustWarnings = config.ResolveTrustedCommands(cfg, filepath.FromSlash(pol.CanonicalWorkspace))
 	}
@@ -280,9 +284,13 @@ func buildAdvisoryWorkflowGuidance(wfPlan types.EffectiveWorkflowPlan, hasExplic
 }
 
 func buildWorkspaceSandbox(ws string, auditType types.AuditType, cfg *config.Config) (*sandbox.Sandbox, map[string]types.VerifyCommand, []string, error) {
+	return buildWorkspaceSandboxWithOptions(ws, auditType, cfg, false)
+}
+
+func buildWorkspaceSandboxWithOptions(ws string, auditType types.AuditType, cfg *config.Config, disableCommands bool) (*sandbox.Sandbox, map[string]types.VerifyCommand, []string, error) {
 	var trustedCmds map[string]types.VerifyCommand
 	var trustWarnings []string
-	if auditType != types.AuditOptionSelection {
+	if auditType != types.AuditOptionSelection && !disableCommands {
 		trustedCmds, trustWarnings = config.ResolveTrustedCommands(cfg, ws)
 	}
 	denyGlobs := config.ResolveProjectDenyGlobs(cfg, ws)
@@ -441,8 +449,9 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		egressOverride  *config.EgressPolicy
 		graphDenyDigest string
 	)
+	disableCommands := wfPlan.EffectiveAutonomyMode == config.AutonomyModeAdvisory
 	if useGraph {
-		sb, strictPol, trustedCmds, trustWarnings, err = buildStrictWorkspaceSandbox(normWS, req.AuditType, rc.cfg)
+		sb, strictPol, trustedCmds, trustWarnings, err = buildStrictWorkspaceSandboxWithOptions(normWS, req.AuditType, rc.cfg, disableCommands)
 		if err != nil {
 			return "", nil, err
 		}
@@ -453,7 +462,7 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		egressOverride = &epCopy
 		graphDenyDigest = sb.DenyPolicyDigest()
 	} else {
-		sb, trustedCmds, trustWarnings, err = buildWorkspaceSandbox(normWS, req.AuditType, rc.cfg)
+		sb, trustedCmds, trustWarnings, err = buildWorkspaceSandboxWithOptions(normWS, req.AuditType, rc.cfg, disableCommands)
 		if err != nil {
 			return "", nil, err
 		}
@@ -842,10 +851,14 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 			}
 		}
 		if wfPlan.EnableImpactAnalysis && g != nil && (len(scopePaths) > 0 || strings.TrimSpace(req.Objective) != "") {
+			impactDepth := wfPlan.ImpactMaxDepth
+			if impactDepth <= 0 {
+				impactDepth = 2
+			}
 			if impRep, ierr := intel.AnalyzeImpact(sb, g, intel.ImpactOptions{
 				TargetPaths:    scopePaths,
 				ProposedChange: req.Objective,
-				MaxDepth:       2,
+				MaxDepth:       impactDepth,
 			}); ierr == nil {
 				workflowImpactContext = intel.BuildCompactWorkflowImpactContext(sb, impRep, 1200)
 			}

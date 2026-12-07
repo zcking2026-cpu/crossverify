@@ -96,18 +96,18 @@ type ArchetypeRunInput struct {
 type EngineeringDimension string
 
 const (
-	DimFunctionalCompleteness   EngineeringDimension = "functional_completeness"
-	DimCorrectness              EngineeringDimension = "correctness"
-	DimArchitecture             EngineeringDimension = "architecture"
-	DimMaintainability          EngineeringDimension = "maintainability"
-	DimExtensibility            EngineeringDimension = "extensibility"
-	DimPerformance              EngineeringDimension = "performance"
-	DimReliability              EngineeringDimension = "reliability"
-	DimUserExperience           EngineeringDimension = "user_experience"
-	DimTestQuality              EngineeringDimension = "test_quality"
-	DimCompatibility            EngineeringDimension = "compatibility"
-	DimSecurity                 EngineeringDimension = "security"
-	DimLongTermSustainability   EngineeringDimension = "long_term_sustainability"
+	DimFunctionalCompleteness EngineeringDimension = "functional_completeness"
+	DimCorrectness            EngineeringDimension = "correctness"
+	DimArchitecture           EngineeringDimension = "architecture"
+	DimMaintainability        EngineeringDimension = "maintainability"
+	DimExtensibility          EngineeringDimension = "extensibility"
+	DimPerformance            EngineeringDimension = "performance"
+	DimReliability            EngineeringDimension = "reliability"
+	DimUserExperience         EngineeringDimension = "user_experience"
+	DimTestQuality            EngineeringDimension = "test_quality"
+	DimCompatibility          EngineeringDimension = "compatibility"
+	DimSecurity               EngineeringDimension = "security"
+	DimLongTermSustainability EngineeringDimension = "long_term_sustainability"
 )
 
 // AllEngineeringDimensions returns all 12 blueprint Section 8 engineering quality dimensions.
@@ -217,20 +217,20 @@ type BenchmarkReport struct {
 
 // Phase5QualityMetrics captures all Section 8 (F-017) quantitative release quality inputs.
 type Phase5QualityMetrics struct {
-	DimensionsCovered          []EngineeringDimension `json:"dimensions_covered,omitempty"`
-	DuplicateFindingRate       float64                `json:"duplicate_finding_rate"`
-	UniqueKnownDefectRecallA   float64                `json:"unique_known_defect_recall_a"`
-	UniqueKnownDefectRecallC   float64                `json:"unique_known_defect_recall_c"`
-	UniqueFunctionalGapRecallA float64                `json:"unique_functional_gap_recall_a"`
-	UniqueFunctionalGapRecallC float64                `json:"unique_functional_gap_recall_c"`
-	ConfirmedFindingPrecisionB float64                `json:"confirmed_finding_precision_b"`
-	ConfirmedFindingPrecisionC float64                `json:"confirmed_finding_precision_c"`
-	DiscoveryUsefulnessPrecision float64              `json:"discovery_usefulness_precision"`
-	DiscoveryUngroundedCount   int                    `json:"discovery_ungrounded_count"`
-	ImpactBlastRadiusRecall    float64                `json:"impact_blast_radius_recall"`
-	ImpactPrecision            float64                `json:"impact_precision"`
-	ConflictDetectionRecall    float64                `json:"conflict_detection_recall"`
-	StaleEvidenceRejectionRate float64                `json:"stale_evidence_rejection_rate"`
+	DimensionsCovered            []EngineeringDimension `json:"dimensions_covered,omitempty"`
+	DuplicateFindingRate         float64                `json:"duplicate_finding_rate"`
+	UniqueKnownDefectRecallA     float64                `json:"unique_known_defect_recall_a"`
+	UniqueKnownDefectRecallC     float64                `json:"unique_known_defect_recall_c"`
+	UniqueFunctionalGapRecallA   float64                `json:"unique_functional_gap_recall_a"`
+	UniqueFunctionalGapRecallC   float64                `json:"unique_functional_gap_recall_c"`
+	ConfirmedFindingPrecisionB   float64                `json:"confirmed_finding_precision_b"`
+	ConfirmedFindingPrecisionC   float64                `json:"confirmed_finding_precision_c"`
+	DiscoveryUsefulnessPrecision float64                `json:"discovery_usefulness_precision"`
+	DiscoveryUngroundedCount     int                    `json:"discovery_ungrounded_count"`
+	ImpactBlastRadiusRecall      float64                `json:"impact_blast_radius_recall"`
+	ImpactPrecision              float64                `json:"impact_precision"`
+	ConflictDetectionRecall      float64                `json:"conflict_detection_recall"`
+	StaleEvidenceRejectionRate   float64                `json:"stale_evidence_rejection_rate"`
 }
 
 // ReleaseGateCriterion records the evaluation of a single quantitative release gate floor.
@@ -303,21 +303,21 @@ type StaleEvidenceBenchmarkDetails struct {
 
 // Phase5BenchmarkReport captures full Phase 5D 12-dimension engineering quality evaluation outputs.
 type Phase5BenchmarkReport struct {
-	EvaluationMode    string                        `json:"evaluation_mode"`
-	GeneratedAt       time.Time                     `json:"generated_at"`
-	Metrics           Phase5QualityMetrics          `json:"metrics"`
-	Gate              Phase5ReleaseGateDecision     `json:"gate"`
-	ReplayReport      BenchmarkReport               `json:"replay_report"`
-	Fixture12DMetrics ArchetypeComparison           `json:"fixture_12d_metrics"`
-	PooledConfigA     ConfigRunMetrics              `json:"pooled_config_a"`
-	PooledConfigB     ConfigRunMetrics              `json:"pooled_config_b"`
-	PooledConfigC     ConfigRunMetrics              `json:"pooled_config_c"`
-	DimensionCoverage []DimensionCoverageEntry      `json:"dimension_coverage"`
-	Discovery         DiscoveryBenchmarkDetails     `json:"discovery"`
-	Impact            ImpactBenchmarkDetails        `json:"impact"`
-	Conflicts         ConflictBenchmarkDetails        `json:"conflicts"`
-	StaleEvidence     StaleEvidenceBenchmarkDetails   `json:"stale_evidence"`
-	Independent       *IndependentIntelligenceReport  `json:"independent,omitempty"`
+	EvaluationMode    string                         `json:"evaluation_mode"`
+	GeneratedAt       time.Time                      `json:"generated_at"`
+	Metrics           Phase5QualityMetrics           `json:"metrics"`
+	Gate              Phase5ReleaseGateDecision      `json:"gate"`
+	ReplayReport      BenchmarkReport                `json:"replay_report"`
+	Fixture12DMetrics ArchetypeComparison            `json:"fixture_12d_metrics"`
+	PooledConfigA     ConfigRunMetrics               `json:"pooled_config_a"`
+	PooledConfigB     ConfigRunMetrics               `json:"pooled_config_b"`
+	PooledConfigC     ConfigRunMetrics               `json:"pooled_config_c"`
+	DimensionCoverage []DimensionCoverageEntry       `json:"dimension_coverage"`
+	Discovery         DiscoveryBenchmarkDetails      `json:"discovery"`
+	Impact            ImpactBenchmarkDetails         `json:"impact"`
+	Conflicts         ConflictBenchmarkDetails       `json:"conflicts"`
+	StaleEvidence     StaleEvidenceBenchmarkDetails  `json:"stale_evidence"`
+	Independent       *IndependentIntelligenceReport `json:"independent,omitempty"`
 }
 
 // IndependentTargetSpec declares one labeled ground-truth expectation in an independent project.
@@ -352,7 +352,8 @@ type IndependentRegressionSpec struct {
 	ExpectedSignalKeywords []string `json:"expected_signal_keywords"`
 }
 
-// IndependentProjectManifest is loaded from benchmark_manifest.json inside each independent project.
+// IndependentProjectManifest is loaded strictly from the sibling oracle directory
+// (<independentDir>_oracles/<project_id>.json), never from inside the analyzer fixture tree.
 type IndependentProjectManifest struct {
 	ProjectID            string                      `json:"project_id"`
 	Language             string                      `json:"language"`
@@ -367,34 +368,35 @@ type IndependentProjectManifest struct {
 
 // IndependentProjectResult records measured metrics for one independent real-world project.
 type IndependentProjectResult struct {
-	ProjectID                   string   `json:"project_id"`
-	Language                    string   `json:"language"`
-	IsLiveProductionCode        bool     `json:"is_live_production_code,omitempty"`
-	IndexedFiles                int      `json:"indexed_files"`
-	IndexedNodes                int      `json:"indexed_nodes"`
-	RequirementOmissionsTotal   int      `json:"requirement_omissions_total"`
-	RequirementOmissionsMatched int      `json:"requirement_omissions_matched"`
-	FunctionalGapsTotal         int      `json:"functional_gaps_total"`
-	FunctionalGapsMatched       int      `json:"functional_gaps_matched"`
-	ArchitectureInsightsTotal   int      `json:"architecture_insights_total"`
-	ArchitectureInsightsMatched int      `json:"architecture_insights_matched"`
-	ArchitectureInsightsEmitted int      `json:"architecture_insights_emitted"`
-	ArchitectureInsightsValid   int      `json:"architecture_insights_valid"`
-	BlastRadiusTotal            int      `json:"blast_radius_total"`
-	BlastRadiusMatched          int      `json:"blast_radius_matched"`
-	EmittedRecommendations      int      `json:"emitted_recommendations"`
-	UsefulRecommendations       int      `json:"useful_recommendations"`
-	AcceptedRecommendations     int      `json:"accepted_recommendations"`
-	ControlFilesTotal           int      `json:"control_files_total"`
-	ControlFilesFlagged         int      `json:"control_files_flagged"`
-	EvidenceRefsTotal           int      `json:"evidence_refs_total"`
-	EvidenceRefsVerified        int      `json:"evidence_refs_verified"`
-	RegressionsTotal            int      `json:"regressions_total"`
-	RegressionsDetected         int      `json:"regressions_detected"`
-	CostUSD                     float64  `json:"cost_usd"`
-	LatencyMs                   int64    `json:"latency_ms"`
-	MissedTargetIDs             []string `json:"missed_target_ids,omitempty"`
-	FlaggedControlFiles         []string `json:"flagged_control_files,omitempty"`
+	ProjectID                    string   `json:"project_id"`
+	Language                     string   `json:"language"`
+	IsLiveProductionCode         bool     `json:"is_live_production_code,omitempty"`
+	IndexedFiles                 int      `json:"indexed_files"`
+	IndexedNodes                 int      `json:"indexed_nodes"`
+	RequirementOmissionsTotal    int      `json:"requirement_omissions_total"`
+	RequirementOmissionsMatched  int      `json:"requirement_omissions_matched"`
+	FunctionalGapsTotal          int      `json:"functional_gaps_total"`
+	FunctionalGapsMatched        int      `json:"functional_gaps_matched"`
+	ArchitectureInsightsTotal    int      `json:"architecture_insights_total"`
+	ArchitectureInsightsMatched  int      `json:"architecture_insights_matched"`
+	ArchitectureInsightsEmitted  int      `json:"architecture_insights_emitted"`
+	ArchitectureInsightsValid    int      `json:"architecture_insights_valid"`
+	ArchitectureInsightPrecision float64  `json:"architecture_insight_precision"`
+	BlastRadiusTotal             int      `json:"blast_radius_total"`
+	BlastRadiusMatched           int      `json:"blast_radius_matched"`
+	EmittedRecommendations       int      `json:"emitted_recommendations"`
+	UsefulRecommendations        int      `json:"useful_recommendations"`
+	AcceptedRecommendations      int      `json:"accepted_recommendations"`
+	ControlFilesTotal            int      `json:"control_files_total"`
+	ControlFilesFlagged          int      `json:"control_files_flagged"`
+	EvidenceRefsTotal            int      `json:"evidence_refs_total"`
+	EvidenceRefsVerified         int      `json:"evidence_refs_verified"`
+	RegressionsTotal             int      `json:"regressions_total"`
+	RegressionsDetected          int      `json:"regressions_detected"`
+	CostUSD                      float64  `json:"cost_usd"`
+	LatencyMs                    int64    `json:"latency_ms"`
+	MissedTargetIDs              []string `json:"missed_target_ids,omitempty"`
+	FlaggedControlFiles          []string `json:"flagged_control_files,omitempty"`
 }
 
 // IndependentIntelligenceReport aggregates engineering intelligence metrics across

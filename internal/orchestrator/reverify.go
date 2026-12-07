@@ -190,6 +190,15 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		req.Options = cleanOpts
 	}
 	ws := session.ResolveSessionWorkspace(sess)
+	persistedAutonomy := ""
+	if sess.WorkflowPlan != nil {
+		persistedAutonomy = sess.WorkflowPlan.EffectiveAutonomyMode
+	}
+	effAutonomy, err := intel.TightenAutonomyMode(rc.cfg.Autonomy.Mode, persistedAutonomy)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	disableCommands := effAutonomy == config.AutonomyModeAdvisory
 	graphEnabled := strings.TrimSpace(sess.GraphContextDenyPolicyDigest) != "" || (sess.Request.UseKnowledgeGraph != nil && *sess.Request.UseKnowledgeGraph)
 	var (
 		sb             *sandbox.Sandbox
@@ -200,7 +209,7 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		liveDenyDigest string
 	)
 	if graphEnabled {
-		sb, strictPol, trustedCmds, trustWarnings, err = buildStrictWorkspaceSandbox(ws, sess.AuditType, rc.cfg)
+		sb, strictPol, trustedCmds, trustWarnings, err = buildStrictWorkspaceSandboxWithOptions(ws, sess.AuditType, rc.cfg, disableCommands)
 		if err != nil {
 			return "", nil, nil, err
 		}
@@ -211,7 +220,7 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		egressOverride = &epCopy
 		liveDenyDigest = sb.DenyPolicyDigest()
 	} else {
-		sb, trustedCmds, trustWarnings, err = buildWorkspaceSandbox(ws, sess.AuditType, rc.cfg)
+		sb, trustedCmds, trustWarnings, err = buildWorkspaceSandboxWithOptions(ws, sess.AuditType, rc.cfg, disableCommands)
 		if err != nil {
 			return "", nil, nil, err
 		}

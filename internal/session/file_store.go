@@ -15,11 +15,12 @@ import (
 // fileStoreCore holds the shared directory, metadata labels, and per-key
 // in-process mutex state used by file-backed session stores.
 type fileStoreCore struct {
-	dir       string
-	locks     *KeyedMutex
-	storeName string
-	dirLabel  string // non-empty => validate dir against symlinks/non-directory and MkdirAll on create writes
-	fileLabel string
+	dir               string
+	locks             *KeyedMutex
+	storeName         string
+	dirLabel          string // non-empty => validate dir against symlinks/non-directory and MkdirAll on create writes
+	fileLabel         string
+	beforeAcquireLock func(lockKey string) // unexported test hook invoked before acquireFileLock
 }
 
 func newFileStoreCore(dir, storeName, dirLabel, fileLabel string) fileStoreCore {
@@ -271,20 +272,33 @@ func (c *fileStoreCore) withWriteLock(lockKey, targetPath, lockPath string, opts
 			}
 			return err
 		}
-	} else if c.dirLabel != "" {
-		if err := lstatNoSymlink(targetPath, label); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := os.MkdirAll(c.dir, 0o700); err != nil {
-			return fmt.Errorf("create %s dir %s: %w", c.dirLabel, c.dir, err)
-		}
-		if err := checkNoSymlinkDir(c.dir, c.dirLabel); err != nil {
-			return err
-		}
 	}
 
-	fl, err := acquireFileLock(lockPath)
-	if err != nil {
+	var fl *fileLock
+	for attempt := 0; ; attempt++ {
+		if !opts.requireExisting && c.dirLabel != "" {
+			if err := lstatNoSymlink(targetPath, label); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if err := os.MkdirAll(c.dir, 0o700); err != nil {
+				return fmt.Errorf("create %s dir %s: %w", c.dirLabel, c.dir, err)
+			}
+			if err := checkNoSymlinkDir(c.dir, c.dirLabel); err != nil {
+				return err
+			}
+		}
+		if attempt == 0 && c.beforeAcquireLock != nil {
+			c.beforeAcquireLock(lockKey)
+		}
+		var err error
+		fl, err = acquireFileLock(lockPath)
+		if err == nil {
+			break
+		}
+		// Retry if a concurrent empty-dir cleanup removed c.dir between MkdirAll and acquireFileLock.
+		if !opts.requireExisting && c.dirLabel != "" && errors.Is(err, os.ErrNotExist) && attempt < 7 {
+			continue
+		}
 		return err
 	}
 	defer func() {

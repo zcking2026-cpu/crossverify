@@ -889,13 +889,15 @@ func buildDiscoveryReasoningMerge(
 	validOpps, _ := intel.ValidateAndRankOpportunities(liveSB, graph, combinedOpps, 100)
 	prunedOpps, prunedCount := intel.PruneLowValueOpportunities(validOpps, dOpts.MaxOpportunities)
 	var validRisks []types.DiscoveryOpportunity
+	prunedRiskCount := 0
 	if dOpts.IncludeEvolutionRisks {
-		validRisks, _ = intel.ValidateAndRankOpportunities(liveSB, graph, combinedRisks, dOpts.MaxOpportunities)
+		validRisks, _ = intel.ValidateAndRankOpportunities(liveSB, graph, combinedRisks, 100)
+		validRisks, prunedRiskCount = intel.PruneLowValueEvolutionRisks(validRisks, dOpts.MaxOpportunities)
 	}
 	finalRes := dRes
 	finalRes.Opportunities = prunedOpps
 	finalRes.EvolutionRisks = validRisks
-	finalRes.Summary = intel.BuildDiscoveryRankingSummary(finalRes.Opportunities, finalRes.EvolutionRisks, prunedCount)
+	finalRes.Summary = intel.BuildDiscoveryRankingSummary(finalRes.Opportunities, finalRes.EvolutionRisks, prunedCount+prunedRiskCount)
 
 	staticCount := 0
 	modelCount := 0

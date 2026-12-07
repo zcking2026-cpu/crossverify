@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -417,8 +418,8 @@ func TestPhase5CLIGCCustomSessionsDirRetainsAuthOlderThan480mUnderOperatorPolicy
 	}
 
 	now := time.Now().UTC()
-	nineHoursAgo := now.Add(-9 * time.Hour)         // 540m > 480m default, <= 1440m operator policy
-	twentyFiveHoursAgo := now.Add(-25 * time.Hour)  // 1500m > 1440m operator policy
+	nineHoursAgo := now.Add(-9 * time.Hour)        // 540m > 480m default, <= 1440m operator policy
+	twentyFiveHoursAgo := now.Add(-25 * time.Hour) // 1500m > 1440m operator policy
 	gitCtx := &types.TrustedGitContext{
 		Available:         true,
 		InventoryComplete: true,
@@ -572,8 +573,32 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"07_live_crossverify_intel_collab_packages",
 		}
 		gotProjectIDs := make(map[string]bool, len(report.Independent.Projects))
+		totalArchEmitted := 0
+		totalArchValid := 0
 		for _, p := range report.Independent.Projects {
 			gotProjectIDs[p.ProjectID] = true
+			totalArchEmitted += p.ArchitectureInsightsEmitted
+			totalArchValid += p.ArchitectureInsightsValid
+			wantProjPrec := 0.0
+			if p.ArchitectureInsightsEmitted > 0 {
+				wantProjPrec = float64(p.ArchitectureInsightsValid) / float64(p.ArchitectureInsightsEmitted)
+			}
+			if math.Abs(p.ArchitectureInsightPrecision-wantProjPrec) > 1e-9 {
+				t.Fatalf("project %s: ArchitectureInsightPrecision=%.6f, want %.6f (%d/%d)",
+					p.ProjectID, p.ArchitectureInsightPrecision, wantProjPrec, p.ArchitectureInsightsValid, p.ArchitectureInsightsEmitted)
+			}
+			if p.ArchitectureInsightsValid > 0 && p.ArchitectureInsightPrecision <= 0 {
+				t.Fatalf("project %s: expected ArchitectureInsightPrecision > 0 when valid=%d, got %.6f",
+					p.ProjectID, p.ArchitectureInsightsValid, p.ArchitectureInsightPrecision)
+			}
+		}
+		if totalArchEmitted <= 0 {
+			t.Fatalf("expected total emitted architecture insights > 0 across projects, got %d", totalArchEmitted)
+		}
+		wantAggArchPrec := float64(totalArchValid) / float64(totalArchEmitted)
+		if math.Abs(report.Independent.ArchitectureInsightPrecision-wantAggArchPrec) > 1e-9 {
+			t.Fatalf("aggregate ArchitectureInsightPrecision=%.6f, want %.6f (%d/%d)",
+				report.Independent.ArchitectureInsightPrecision, wantAggArchPrec, totalArchValid, totalArchEmitted)
 		}
 		for _, wantID := range wantProjectIDs {
 			if !gotProjectIDs[wantID] {

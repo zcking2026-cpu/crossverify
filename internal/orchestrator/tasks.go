@@ -651,6 +651,9 @@ func (tc *tasksCoordinator) createTask(
 		)
 
 		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			if opKey != "" {
 				if prev, exists := st.AppliedOpIDs[opKey]; exists {
 					if prev.RequestFingerprint != idempFP {
@@ -844,6 +847,9 @@ func (tc *tasksCoordinator) updateTask(
 		)
 
 		updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
 			if opKey != "" {
 				if prev, exists := st.AppliedOpIDs[opKey]; exists {
 					if prev.RequestFingerprint != idempFP {

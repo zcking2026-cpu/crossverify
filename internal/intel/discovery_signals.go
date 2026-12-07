@@ -27,11 +27,18 @@ var (
 	discPythonBareExcept  = regexp.MustCompile(`(?m)^[ \t]*except(?:\s+Exception)?\s*:\s*(?:#[^\n]*)?\r?\n[ \t]+pass\b`)
 	discTodoMarkerRe      = regexp.MustCompile(`(?i)\b(TODO|FIXME|TBD|NOT IMPLEMENTED|UNIMPLEMENTED)\b`)
 	discCodeTodoCommentRe = regexp.MustCompile(`(?i)\b(TODO|FIXME|TBD)\s*(?:\([^)]*\))?\s*:\s*(.{6,})`)
-	discJSStubRe          = regexp.MustCompile(`(?i)\bthrow\s+new\s+\w*Error\s*\(\s*['"\x60][^'"\x60]*(?:not implemented|unimplemented|todo)[^'"\x60]*['"\x60]`)
-	discPythonStubRe      = regexp.MustCompile(`(?m)\braise\s+NotImplementedError\b`)
-	discPythonConnectRe   = regexp.MustCompile(`(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+connect\s*\(`)
-	discJSConnectRe       = regexp.MustCompile(`(?m)^[ \t]*(?:async[ \t]+)?connect\s*\(`)
-	discTeardownHintRe    = regexp.MustCompile(`(?i)\b(close|disconnect|shutdown|teardown|dispose|__exit__|__aexit__)\b`)
+	discJSStubRe           = regexp.MustCompile(`(?i)\bthrow\s+new\s+\w*Error\s*\(\s*['"\x60][^'"\x60]*(?:not implemented|unimplemented|todo)[^'"\x60]*['"\x60]`)
+	discPythonStubRe       = regexp.MustCompile(`(?m)\braise\s+NotImplementedError\b`)
+	discPyClassRe          = regexp.MustCompile(`^[ \t]*class[ \t]+[A-Za-z_]\w*(?:[ \t]*\([^)]*\))?[ \t]*:`)
+	discPyDefRe            = regexp.MustCompile(`^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)[ \t]*\(`)
+	discPyResourceRe       = regexp.MustCompile(`\b(?:open|create_connection|connect|Client|Session|Pool|cursor|Channel|Connection)\s*\(|\b(?:socket|sqlite3|psycopg|redis|kafka|pika|amqp|aiohttp|httpx|urllib)\b|\brequests\.Session\b`)
+	discJSClassHeadRe      = regexp.MustCompile(`^(?:export[ \t]+(?:default[ \t]+)?)?(?:abstract[ \t]+)?class[ \t]+[A-Za-z_$][\w$]*`)
+	discJSFuncDeclHeadRe   = regexp.MustCompile(`^(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+)?function[ \t]+(connect|close|disconnect|shutdown|teardown|dispose)[ \t]*\(`)
+	discJSMethodDeclHeadRe = regexp.MustCompile(`^(?:(?:public|private|protected|static|override)[ \t]+)*(?:async[ \t]+)?(connect|close|disconnect|shutdown|teardown|dispose)[ \t]*\(`)
+	discJSResourceRe       = regexp.MustCompile(`\b(?:new[ \t]+(?:WebSocket|EventSource)|createConnection|createPool|dgram\.createSocket|(?:net|tls)\.connect|(?:fs\.)?open|connect|Client|Pool)\s*\(`)
+	discPyTeardownNames    = map[string]bool{
+		"close": true, "disconnect": true, "shutdown": true, "teardown": true, "dispose": true, "__exit__": true, "__aexit__": true,
+	}
 	discUncheckedErrFuncs = map[string]bool{
 		"Decode":      true,
 		"Unmarshal":   true,
@@ -887,16 +894,10 @@ func discScanScriptSource(
 		}
 	}
 
-	// 2. Resource/connection lifecycle asymmetry: explicit connect() method without close/teardown hook.
-	if allow(types.PerspectiveArchitecture) && !discTeardownHintRe.MatchString(src) {
-		var connLoc []int
-		if ext == ".py" {
-			connLoc = discPythonConnectRe.FindStringIndex(src)
-		} else {
-			connLoc = discJSConnectRe.FindStringIndex(src)
-		}
-		if connLoc != nil {
-			line := 1 + strings.Count(src[:connLoc[0]], "\n")
+	// 2. Resource/connection lifecycle asymmetry: connect() acquiring a real resource without
+	//    a corresponding teardown method/function in the same class or module scope.
+	if allow(types.PerspectiveArchitecture) {
+		if line, ok := detectScriptConnectionLifecycleAsymmetry(fp, ext, src); ok {
 			ref := discFormatCitation(fp, line)
 			out = append(out, discTaggedSignal{
 				kind: "lifecycle_teardown",
@@ -988,6 +989,575 @@ func discScanScriptSource(
 		}
 	}
 	return out
+}
+
+func detectScriptConnectionLifecycleAsymmetry(fp, ext, src string) (int, bool) {
+	_ = fp
+	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	if strings.EqualFold(ext, ".py") {
+		return detectPythonConnectionLifecycleAsymmetry(norm)
+	}
+	return detectJSConnectionLifecycleAsymmetry(norm)
+}
+
+func pythonLeadingIndent(line string) int {
+	ind := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			ind++
+		case '\t':
+			ind += 4
+		default:
+			return ind
+		}
+	}
+	return ind
+}
+
+func stripPythonCommentsAndStrings(line, activeTriple string) (string, string) {
+	var b strings.Builder
+	b.Grow(len(line))
+	i := 0
+	for i < len(line) {
+		if activeTriple != "" {
+			if strings.HasPrefix(line[i:], activeTriple) {
+				b.WriteString(activeTriple)
+				activeTriple = ""
+				i += 3
+				continue
+			}
+			b.WriteByte(' ')
+			i++
+			continue
+		}
+		ch := line[i]
+		if ch == '#' {
+			break
+		}
+		if strings.HasPrefix(line[i:], `"""`) || strings.HasPrefix(line[i:], `'''`) {
+			triple := line[i : i+3]
+			b.WriteString(triple)
+			activeTriple = triple
+			i += 3
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote := ch
+			b.WriteByte(quote)
+			i++
+			for i < len(line) {
+				if line[i] == '\\' && i+1 < len(line) {
+					b.WriteString("  ")
+					i += 2
+					continue
+				}
+				if line[i] == quote {
+					b.WriteByte(quote)
+					i++
+					break
+				}
+				b.WriteByte(' ')
+				i++
+			}
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String(), activeTriple
+}
+
+func consumePythonDefSignatureTail(line string, startIdx int, parenDepth int) (sigDone bool, nextDepth int, tail string) {
+	for i := startIdx; i < len(line); i++ {
+		switch line[i] {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case ':':
+			if parenDepth == 0 {
+				return true, 0, line[i+1:]
+			}
+		}
+	}
+	return false, parenDepth, ""
+}
+
+func detectPythonConnectionLifecycleAsymmetry(src string) (int, bool) {
+	type pyBlock struct {
+		kind   string
+		indent int
+		id     int
+	}
+	type pyConnectCand struct {
+		scope      string
+		line       int
+		indent     int
+		sigDone    bool
+		parenDepth int
+		body       strings.Builder
+	}
+
+	lines := strings.Split(src, "\n")
+	var stack []pyBlock
+	var cands []*pyConnectCand
+	var active *pyConnectCand
+	hasTeardown := map[string]bool{}
+	nextID := 0
+	activeTriple := ""
+
+	for idx, rawLine := range lines {
+		var clean string
+		clean, activeTriple = stripPythonCommentsAndStrings(rawLine, activeTriple)
+		if strings.TrimSpace(clean) == "" {
+			continue
+		}
+		ind := pythonLeadingIndent(clean)
+		for len(stack) > 0 && stack[len(stack)-1].indent >= ind {
+			stack = stack[:len(stack)-1]
+		}
+		if active != nil && ind <= active.indent {
+			cands = append(cands, active)
+			active = nil
+		}
+
+		if discPyClassRe.MatchString(clean) {
+			nextID++
+			stack = append(stack, pyBlock{kind: "class", indent: ind, id: nextID})
+			continue
+		}
+
+		if m := discPyDefRe.FindStringSubmatchIndex(clean); m != nil {
+			defName := clean[m[2]:m[3]]
+			scope := "module"
+			if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				if top.kind == "class" {
+					scope = fmt.Sprintf("class:%d", top.id)
+				} else {
+					scope = fmt.Sprintf("nested:%d", top.id)
+				}
+			}
+			nextID++
+			stack = append(stack, pyBlock{kind: "def", indent: ind, id: nextID})
+
+			if discPyTeardownNames[defName] && (scope == "module" || strings.HasPrefix(scope, "class:")) {
+				hasTeardown[scope] = true
+			}
+			if defName == "connect" {
+				sigDone, pDepth, tail := consumePythonDefSignatureTail(clean, m[1]-1, 0)
+				cand := &pyConnectCand{
+					scope:      scope,
+					line:       idx + 1,
+					indent:     ind,
+					sigDone:    sigDone,
+					parenDepth: pDepth,
+				}
+				if sigDone && strings.TrimSpace(tail) != "" {
+					cand.body.WriteString(tail)
+					cand.body.WriteByte('\n')
+				}
+				active = cand
+			}
+			continue
+		}
+
+		if active != nil {
+			if !active.sigDone {
+				sigDone, pDepth, tail := consumePythonDefSignatureTail(clean, 0, active.parenDepth)
+				active.sigDone = sigDone
+				active.parenDepth = pDepth
+				if sigDone && strings.TrimSpace(tail) != "" {
+					active.body.WriteString(tail)
+					active.body.WriteByte('\n')
+				}
+			} else {
+				active.body.WriteString(clean)
+				active.body.WriteByte('\n')
+			}
+		}
+	}
+	if active != nil {
+		cands = append(cands, active)
+	}
+
+	for _, cand := range cands {
+		if hasTeardown[cand.scope] {
+			continue
+		}
+		if discPyResourceRe.MatchString(cand.body.String()) {
+			return cand.line, true
+		}
+	}
+	return 0, false
+}
+
+func maskJSTSCommentsAndStrings(src string) string {
+	out := make([]byte, len(src))
+	for i := range out {
+		if src[i] == '\n' {
+			out[i] = '\n'
+		} else {
+			out[i] = ' '
+		}
+	}
+	type tmplState struct {
+		braceDepth int
+	}
+	var tmplStack []tmplState
+	inTemplate := false
+	inBlockComment := false
+	inLineComment := false
+	inQuote := byte(0)
+	inRegex := false
+	inRegexClass := false
+	canStartRegex := true
+
+	isRegexPrefix := func(b byte) bool {
+		switch b {
+		case '(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '~', '^', '+', '-', '*', '%', '<', '>':
+			return true
+		default:
+			return false
+		}
+	}
+
+	for i := 0; i < len(src); i++ {
+		ch := src[i]
+		if ch == '\n' {
+			out[i] = '\n'
+			inLineComment = false
+			if inQuote == '\'' || inQuote == '"' {
+				inQuote = 0
+			}
+			if inRegex {
+				inRegex = false
+				inRegexClass = false
+			}
+			continue
+		}
+		if inLineComment {
+			continue
+		}
+		if inBlockComment {
+			if ch == '*' && i+1 < len(src) && src[i+1] == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if inQuote != 0 {
+			if ch == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			if ch == inQuote {
+				out[i] = ch
+				inQuote = 0
+				canStartRegex = false
+			}
+			continue
+		}
+		if inTemplate {
+			if ch == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			if ch == '`' {
+				out[i] = '`'
+				inTemplate = false
+				canStartRegex = false
+				continue
+			}
+			if ch == '$' && i+1 < len(src) && src[i+1] == '{' {
+				out[i] = '$'
+				out[i+1] = '{'
+				tmplStack = append(tmplStack, tmplState{braceDepth: 1})
+				inTemplate = false
+				canStartRegex = true
+				i++
+				continue
+			}
+			continue
+		}
+		if inRegex {
+			if ch == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			if ch == '[' {
+				inRegexClass = true
+			} else if ch == ']' {
+				inRegexClass = false
+			} else if ch == '/' && !inRegexClass {
+				out[i] = '/'
+				inRegex = false
+				canStartRegex = false
+			}
+			continue
+		}
+
+		if ch == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				inLineComment = true
+				i++
+				continue
+			}
+			if src[i+1] == '*' {
+				inBlockComment = true
+				i++
+				continue
+			}
+			if canStartRegex {
+				out[i] = '/'
+				inRegex = true
+				inRegexClass = false
+				continue
+			}
+		}
+
+		if ch == '\'' || ch == '"' {
+			out[i] = ch
+			inQuote = ch
+			continue
+		}
+		if ch == '`' {
+			out[i] = '`'
+			inTemplate = true
+			continue
+		}
+
+		out[i] = ch
+		if len(tmplStack) > 0 {
+			top := &tmplStack[len(tmplStack)-1]
+			if ch == '{' {
+				top.braceDepth++
+			} else if ch == '}' {
+				top.braceDepth--
+				if top.braceDepth == 0 {
+					tmplStack = tmplStack[:len(tmplStack)-1]
+					inTemplate = true
+					continue
+				}
+			}
+		}
+		if ch != ' ' && ch != '\t' && ch != '\r' {
+			canStartRegex = isRegexPrefix(ch)
+		}
+	}
+	return string(out)
+}
+
+func findMatchingDelim(s string, openIdx int, openCh, closeCh byte) (int, bool) {
+	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != openCh {
+		return -1, false
+	}
+	depth := 0
+	for i := openIdx; i < len(s); i++ {
+		switch s[i] {
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+	}
+	return -1, false
+}
+
+func findJSTSFuncBodyOpenBrace(masked string, closeParenIdx int) (int, bool) {
+	i := closeParenIdx + 1
+	angleDepth := 0
+	parenDepth := 0
+	seenColon := false
+	for i < len(masked) {
+		ch := masked[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
+		if ch == ':' && angleDepth == 0 && parenDepth == 0 && !seenColon {
+			seenColon = true
+			i++
+			continue
+		}
+		if ch == '<' {
+			angleDepth++
+			i++
+			continue
+		}
+		if ch == '>' {
+			if i > 0 && masked[i-1] == '=' && angleDepth == 0 && parenDepth == 0 {
+				return -1, false
+			}
+			if angleDepth > 0 {
+				angleDepth--
+			}
+			i++
+			continue
+		}
+		if ch == '(' {
+			parenDepth++
+			i++
+			continue
+		}
+		if ch == ')' && parenDepth > 0 {
+			parenDepth--
+			i++
+			continue
+		}
+		if ch == '{' && angleDepth == 0 && parenDepth == 0 {
+			if seenColon {
+				if closeBrace, ok := findMatchingDelim(masked, i, '{', '}'); ok {
+					j := closeBrace + 1
+					for j < len(masked) && (masked[j] == ' ' || masked[j] == '\t' || masked[j] == '\r' || masked[j] == '\n') {
+						j++
+					}
+					if j < len(masked) && masked[j] == '{' {
+						return j, true
+					}
+				}
+			}
+			return i, true
+		}
+		if (ch == ';' || ch == '=') && angleDepth == 0 && parenDepth == 0 {
+			if ch == '=' && i+1 < len(masked) && masked[i+1] == '>' {
+				return -1, false
+			}
+			if !seenColon {
+				return -1, false
+			}
+		}
+		if !seenColon {
+			return -1, false
+		}
+		i++
+	}
+	return -1, false
+}
+
+func detectJSConnectionLifecycleAsymmetry(src string) (int, bool) {
+	type jsClassScope struct {
+		id        int
+		bodyDepth int
+	}
+	type jsConnectCand struct {
+		scope string
+		line  int
+		body  string
+	}
+
+	masked := maskJSTSCommentsAndStrings(src)
+	braceDepth := 0
+	var classStack []jsClassScope
+	pendingClassOpen := map[int]int{}
+	hasTeardown := map[string]bool{}
+	var cands []jsConnectCand
+	nextClassID := 0
+
+	isBoundary := true
+	for i := 0; i < len(masked); i++ {
+		ch := masked[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			if ch == '\n' {
+				isBoundary = true
+			}
+			continue
+		}
+
+		if isBoundary {
+			tail := masked[i:]
+			if len(classStack) == 0 && braceDepth == 0 {
+				if loc := discJSClassHeadRe.FindStringIndex(tail); loc != nil {
+					j := i + loc[1]
+					for j < len(masked) && masked[j] != '{' && masked[j] != ';' {
+						j++
+					}
+					if j < len(masked) && masked[j] == '{' {
+						nextClassID++
+						pendingClassOpen[j] = nextClassID
+					}
+				} else if m := discJSFuncDeclHeadRe.FindStringSubmatchIndex(tail); m != nil {
+					name := tail[m[2]:m[3]]
+					openParen := i + m[1] - 1
+					if closeParen, ok := findMatchingDelim(masked, openParen, '(', ')'); ok {
+						if bodyOpen, okB := findJSTSFuncBodyOpenBrace(masked, closeParen); okB {
+							if bodyClose, okC := findMatchingDelim(masked, bodyOpen, '{', '}'); okC {
+								if name == "connect" {
+									line := 1 + strings.Count(masked[:i], "\n")
+									cands = append(cands, jsConnectCand{
+										scope: "module",
+										line:  line,
+										body:  masked[bodyOpen+1 : bodyClose],
+									})
+								} else {
+									hasTeardown["module"] = true
+								}
+							}
+						}
+					}
+				}
+			} else if len(classStack) > 0 && braceDepth == classStack[len(classStack)-1].bodyDepth {
+				scope := fmt.Sprintf("class:%d", classStack[len(classStack)-1].id)
+				if m := discJSMethodDeclHeadRe.FindStringSubmatchIndex(tail); m != nil {
+					name := tail[m[2]:m[3]]
+					openParen := i + m[1] - 1
+					if closeParen, ok := findMatchingDelim(masked, openParen, '(', ')'); ok {
+						if bodyOpen, okB := findJSTSFuncBodyOpenBrace(masked, closeParen); okB {
+							if bodyClose, okC := findMatchingDelim(masked, bodyOpen, '{', '}'); okC {
+								if name == "connect" {
+									line := 1 + strings.Count(masked[:i], "\n")
+									cands = append(cands, jsConnectCand{
+										scope: scope,
+										line:  line,
+										body:  masked[bodyOpen+1 : bodyClose],
+									})
+								} else {
+									hasTeardown[scope] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		switch ch {
+		case '{':
+			braceDepth++
+			if cid, ok := pendingClassOpen[i]; ok {
+				classStack = append(classStack, jsClassScope{id: cid, bodyDepth: braceDepth})
+			}
+			isBoundary = true
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			for len(classStack) > 0 && braceDepth < classStack[len(classStack)-1].bodyDepth {
+				classStack = classStack[:len(classStack)-1]
+			}
+			isBoundary = true
+		case ';':
+			isBoundary = true
+		default:
+			isBoundary = false
+		}
+	}
+
+	for _, cand := range cands {
+		if hasTeardown[cand.scope] {
+			continue
+		}
+		if discJSResourceRe.MatchString(cand.body) {
+			return cand.line, true
+		}
+	}
+	return 0, false
 }
 
 func discFindGoStubLine(fset *token.FileSet, body *ast.BlockStmt) int {

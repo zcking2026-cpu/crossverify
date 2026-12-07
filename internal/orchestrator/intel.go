@@ -190,7 +190,7 @@ func (ic *intelCoordinator) ProjectWithHost(
 				Objective:            normReq.Objective,
 				FocusPaths:           focusPaths,
 				TaskType:             normReq.TaskType,
-				WorkflowDepth:        normReq.ReasoningDepth,
+				WorkflowDepth:        "",
 				OperatorAutonomyMode: opAutonomy,
 			})
 			if perr != nil {
@@ -199,9 +199,11 @@ func (ic *intelCoordinator) ProjectWithHost(
 			if normReq.TaskType == "" {
 				normReq.TaskType = plan.TaskType
 			}
-			if !explicitReasoningDepth {
-				normReq.ReasoningDepth = intel.AdaptiveProjectReasoningDepth(plan, "")
+			var explicitDepth types.WorkflowDepth
+			if explicitReasoningDepth {
+				explicitDepth = normReq.ReasoningDepth
 			}
+			normReq.ReasoningDepth = intel.AdaptiveProjectReasoningDepth(plan, explicitDepth)
 			if normReq.Action == transport.ProjectActionDiscover {
 				if !explicitPersp && len(plan.DiscoveryPerspectives) > 0 {
 					normReq.Perspectives = append([]string(nil), plan.DiscoveryPerspectives...)
@@ -259,7 +261,7 @@ func (ic *intelCoordinator) syncAndCommit(
 	forceFull bool,
 	maxFiles int,
 ) (*persistence.KnowledgeGraphRecord, error) {
-	backfill := ic.collectBackfillCollabArtifactFree(pol.CanonicalWorkspace)
+	backfill := ic.collectBackfillCollabArtifactFree(sb, pol.CanonicalWorkspace)
 	gitSnap := collectGitCodeChangeSnapshot(ctx, sb)
 	ic.runOnAfterInitialBackfillCollect()
 
@@ -524,7 +526,7 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 		}
 	}
 
-	backfill := ic.collectBackfillCollabArtifactFree(pol.CanonicalWorkspace)
+	backfill := ic.collectBackfillCollabArtifactFree(graphSB, pol.CanonicalWorkspace)
 	gitSnap := collectGitCodeChangeSnapshot(ctx, graphSB)
 	ic.runOnAfterInitialBackfillCollect()
 	if (len(backfill.decisions) > 0 || len(backfill.findings) > 0 || len(backfill.tasks) > 0) && rec != nil {
@@ -789,7 +791,7 @@ type backfillCollabBundle struct {
 // collectBackfillCollabArtifactFree scans existing same-workspace sessions and collab sidecars
 // strictly artifact-free (ZERO .lock files created), returning verified DecisionRecords,
 // FindingEnrichments, and ImprovementTasks with candidate paths ready for Knowledge Graph indexing.
-func (ic *intelCoordinator) collectBackfillCollabArtifactFree(canonicalWorkspace string) backfillCollabBundle {
+func (ic *intelCoordinator) collectBackfillCollabArtifactFree(sb *sandbox.Sandbox, canonicalWorkspace string) backfillCollabBundle {
 	var bundle backfillCollabBundle
 	if ic == nil || ic.store == nil || ic.collab == nil || strings.TrimSpace(canonicalWorkspace) == "" {
 		return bundle
@@ -904,7 +906,7 @@ func (ic *intelCoordinator) collectBackfillCollabArtifactFree(canonicalWorkspace
 			if collab.VerifyDecisionDigest(dec) != nil {
 				continue
 			}
-			candidatePaths := collectDecisionCandidatePaths(cs, dec)
+			candidatePaths := collectDecisionCandidatePathsWithSandbox(sb, cs, dec, nil)
 			if len(candidatePaths) == 0 {
 				continue
 			}
@@ -947,8 +949,30 @@ func (ic *intelCoordinator) collectBackfillCollabArtifactFree(canonicalWorkspace
 // collectBackfillDecisionsArtifactFree scans existing same-workspace sessions and collab sidecars
 // strictly artifact-free (ZERO .lock files created), returning verified DecisionRecords with their
 // candidate paths ready for UpsertDecisionInGraph without holding any CAS window open.
-func (ic *intelCoordinator) collectBackfillDecisionsArtifactFree(canonicalWorkspace string) []backfillDecisionEntry {
-	return ic.collectBackfillCollabArtifactFree(canonicalWorkspace).decisions
+func (ic *intelCoordinator) collectBackfillDecisionsArtifactFree(sb *sandbox.Sandbox, canonicalWorkspace string) []backfillDecisionEntry {
+	return ic.collectBackfillCollabArtifactFree(sb, canonicalWorkspace).decisions
+}
+
+func decisionNodeCoversCandidatePaths(existingSourcePaths, candidatePaths []string) bool {
+	if len(candidatePaths) == 0 {
+		return true
+	}
+	have := make(map[string]struct{}, len(existingSourcePaths))
+	for _, p := range existingSourcePaths {
+		if norm := filepath.ToSlash(strings.TrimSpace(p)); norm != "" {
+			have[norm] = struct{}{}
+		}
+	}
+	for _, raw := range candidatePaths {
+		cand := intel.ParseCitationPath(raw)
+		if cand == "" {
+			continue
+		}
+		if _, ok := have[cand]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func applyBackfillCollabToGraph(
@@ -962,7 +986,9 @@ func applyBackfillCollabToGraph(
 	now := time.Now().UTC()
 	for _, entry := range bundle.decisions {
 		nodeID := fmt.Sprintf("decision:%s:%s", strings.TrimSpace(entry.record.AuditID), strings.TrimSpace(entry.record.ID))
-		if existing, ok := graph.Nodes[nodeID]; ok && existing.Kind == types.NodeDecision && existing.Metadata["record_digest"] == strings.TrimSpace(entry.record.RecordDigest) {
+		if existing, ok := graph.Nodes[nodeID]; ok && existing.Kind == types.NodeDecision &&
+			existing.Metadata["record_digest"] == strings.TrimSpace(entry.record.RecordDigest) &&
+			decisionNodeCoversCandidatePaths(existing.SourcePaths, entry.candidatePaths) {
 			continue
 		}
 		intel.UpsertDecisionInGraph(graph, sb, entry.record, entry.candidatePaths, now)
@@ -1077,7 +1103,7 @@ func (ic *intelCoordinator) reconcileDecisionsAfterFirstGraphPublish(
 	if ic == nil || ic.knowledge == nil || pol == nil || sb == nil || publishedRec == nil || publishedRec.Graph == nil {
 		return publishedRec
 	}
-	latestBackfill := ic.collectBackfillDecisionsArtifactFree(pol.CanonicalWorkspace)
+	latestBackfill := ic.collectBackfillDecisionsArtifactFree(sb, pol.CanonicalWorkspace)
 	if len(missingBackfillDecisionsForGraph(publishedRec.Graph, latestBackfill)) == 0 {
 		return publishedRec
 	}
@@ -1282,30 +1308,16 @@ func (ic *intelCoordinator) loadCrossSessionRefsArtifactFree(
 		}
 
 		// Collect verified DecisionRecord entries (F-007: strictly verify canonical digest via collab.VerifyDecisionDigest).
+		decResolver := &decisionCandidatePathResolver{
+			resolveFindingIDs:             collectFindingIDPaths,
+			resolveEvidencePaths:          resolveEvidencePaths,
+			markMissingProposalUnresolved: true,
+		}
 		for _, dec := range cs.Decisions {
 			if err := collab.VerifyDecisionDigest(dec); err != nil {
 				continue
 			}
-			var decPaths []string
-			decPaths = append(decPaths, collectFindingIDPaths(dec.FindingIDs)...)
-			for _, pid := range dec.ProposalIDs {
-				pid = strings.TrimSpace(pid)
-				if pid == "" {
-					continue
-				}
-				prop, ok := propByID[pid]
-				if !ok {
-					decPaths = append(decPaths, "inline:unresolved")
-					continue
-				}
-				decPaths = append(decPaths, prop.AffectedFiles...)
-				decPaths = append(decPaths, resolveEvidencePaths(prop.EvidenceRefs)...)
-			}
-			if len(dec.FindingIDs) == 0 && len(dec.ProposalIDs) == 0 && strings.TrimSpace(dec.ThreadID) != "" {
-				if th, ok := threadByID[strings.TrimSpace(dec.ThreadID)]; ok {
-					decPaths = append(decPaths, collectFindingIDPaths(th.FindingIDs)...)
-				}
-			}
+			decPaths := collectDecisionCandidatePathsWithSandbox(sb, cs, dec, decResolver)
 
 			decCopy := types.CloneDecisionRecord(dec)
 			rawRecords = append(rawRecords, intel.RawCrossSessionRecord{

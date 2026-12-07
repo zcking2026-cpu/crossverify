@@ -1286,15 +1286,51 @@ const Topic = "events"
 import "example.com/signals/pkg/api"
 func EventTopic() string { return api.Topic }
 `,
-		"worker/client.py": `class StreamClient:
+		// (a) Python boolean-only connect() -> ZERO lifecycle finding.
+		"worker/bool_only_client.py": `class BoolOnlyClient:
     def connect(self):
+        self.connected = True
         return True
 `,
-		"worker/clean_client.py": `class CleanClient:
+		// (b) Python real resource + "# close later" comment -> EMITS lifecycle finding.
+		"worker/sock_comment_client.py": `import socket
+
+class SockCommentClient:
     def connect(self):
-        return True
+        # close later
+        self._sock = socket.create_connection(("127.0.0.1", 8080))
+        return self._sock
+`,
+		// (c) Python class with real resource connect() + separate unrelated class with close() -> EMITS finding.
+		"worker/split_classes.py": `import socket
+
+class LeakyClient:
+    def connect(self):
+        self._sock = socket.create_connection(("127.0.0.1", 8080))
+
+class UnrelatedCleaner:
     def close(self):
         return None
+`,
+		// (d) Python class with real resource connect() AND close() -> ZERO finding.
+		"worker/clean_client.py": `import socket
+
+class CleanClient:
+    def connect(self):
+        self._sock = socket.create_connection(("127.0.0.1", 8080))
+        return True
+    def close(self):
+        self._sock.close()
+`,
+		// (e) JS bare connect("db") call site -> ZERO finding; export async function connect() -> EMITS finding.
+		"web/call_only.js": `connect("db");
+`,
+		"web/net_client.js": `import net from "net";
+// close later
+export async function connect() {
+  const s = net.connect(80);
+  return s;
+}
 `,
 	})
 	sb := newTestSandbox(t, ws, nil)
@@ -1313,25 +1349,153 @@ func EventTopic() string { return api.Topic }
 	if err != nil {
 		t.Fatalf("RunDiscovery: %v", err)
 	}
-	var sawLayerLeak, sawLifecycle, sawCleanFalsePos bool
+	var sawLayerLeak, sawBoolFalsePos, sawSockComment, sawSplitClasses, sawCleanFalsePos, sawJSCallFalsePos, sawJSDecl bool
 	for _, opp := range res.Opportunities {
 		if strings.Contains(opp.ID, "layer_leak:pkg/domain->pkg/api") {
 			sawLayerLeak = true
 		}
-		if strings.Contains(opp.ID, "lifecycle_teardown:worker/client.py") {
-			sawLifecycle = true
+		if strings.Contains(opp.ID, "lifecycle_teardown:worker/bool_only_client.py") {
+			sawBoolFalsePos = true
+		}
+		if strings.Contains(opp.ID, "lifecycle_teardown:worker/sock_comment_client.py") {
+			sawSockComment = true
+		}
+		if strings.Contains(opp.ID, "lifecycle_teardown:worker/split_classes.py") {
+			sawSplitClasses = true
 		}
 		if strings.Contains(opp.ID, "lifecycle_teardown:worker/clean_client.py") {
 			sawCleanFalsePos = true
+		}
+		if strings.Contains(opp.ID, "lifecycle_teardown:web/call_only.js") {
+			sawJSCallFalsePos = true
+		}
+		if strings.Contains(opp.ID, "lifecycle_teardown:web/net_client.js") {
+			sawJSDecl = true
 		}
 	}
 	if !sawLayerLeak {
 		t.Fatalf("expected pkg/domain -> pkg/api layer leak finding, got %+v", res.Opportunities)
 	}
-	if !sawLifecycle {
-		t.Fatalf("expected lifecycle_teardown finding on worker/client.py, got %+v", res.Opportunities)
+	if sawBoolFalsePos {
+		t.Fatalf("did not expect lifecycle_teardown finding on boolean-only worker/bool_only_client.py, got %+v", res.Opportunities)
+	}
+	if !sawSockComment {
+		t.Fatalf("expected lifecycle_teardown finding on worker/sock_comment_client.py despite '# close later' comment, got %+v", res.Opportunities)
+	}
+	if !sawSplitClasses {
+		t.Fatalf("expected lifecycle_teardown finding on worker/split_classes.py when close() is on an unrelated class, got %+v", res.Opportunities)
 	}
 	if sawCleanFalsePos {
 		t.Fatalf("did not expect lifecycle_teardown finding on worker/clean_client.py which implements close()")
+	}
+	if sawJSCallFalsePos {
+		t.Fatalf("did not expect lifecycle_teardown finding on bare JS call site web/call_only.js, got %+v", res.Opportunities)
+	}
+	if !sawJSDecl {
+		t.Fatalf("expected lifecycle_teardown finding on export async function connect() in web/net_client.js, got %+v", res.Opportunities)
+	}
+}
+
+func TestPruneLowValueEvolutionRisksAndZeroDependencyRisk(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/zerodep\n\ngo 1.24\n",
+		"pkg/app/app.go": `package app
+func Run() int { return 1 }
+`,
+	})
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "zero-dep-prune-test",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+
+	staticRes, err := RunDiscovery(sb, g, DiscoverOptions{
+		Perspectives:          []types.DiscoveryPerspective{types.PerspectiveArchitecture},
+		IncludeEvolutionRisks: true,
+		MaxOpportunities:      20,
+	})
+	if err != nil {
+		t.Fatalf("RunDiscovery: %v", err)
+	}
+	for _, risk := range staticRes.EvolutionRisks {
+		if risk.ID == "risk:dependency_growth:workspace" || risk.EvolutionCategory == types.RiskDependencyGrowth {
+			t.Fatalf("did not expect bogus dependency_growth risk on zero-dependency go.mod: %+v", risk)
+		}
+	}
+
+	rawModelJSON := `{
+  "opportunities": [],
+  "evolution_risks": [
+    {
+      "id": "risk:low-filler",
+      "title": "Low-value speculative filler risk",
+      "perspective": "architecture",
+      "evolution_category": "scalability",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Minor speculative scalability note.",
+      "why_it_matters": "Low likelihood future edge case.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:2"],
+      "consequence_if_unresolved": "Negligible impact.",
+      "recommended_solution": "Defer until needed.",
+      "estimated_cost": "High (5 days).",
+      "expected_benefit": "Minimal gain.",
+      "assumptions": ["Unlikely future traffic spike"],
+      "user_value": 1,
+      "engineering_impact": 1,
+      "implementation_cost": 5,
+      "technical_risk": 5,
+      "confidence": 0.1
+    },
+    {
+      "id": "risk:high-value",
+      "title": "Substantive concurrency evolution risk",
+      "perspective": "architecture",
+      "evolution_category": "concurrency",
+      "epistemic_tier": "SPECULATIVE",
+      "what_is_missing": "Shared state synchronization plan.",
+      "why_it_matters": "Future parallel callers could race.",
+      "affected_workflow": "App execution.",
+      "evidence_refs": ["pkg/app/app.go:2"],
+      "consequence_if_unresolved": "Data races under concurrency.",
+      "recommended_solution": "Isolate mutable state behind mutex or worker.",
+      "estimated_cost": "Low (0.5 day).",
+      "expected_benefit": "Prevents future race bugs.",
+      "assumptions": ["Concurrent callers will be introduced"],
+      "user_value": 4,
+      "engineering_impact": 5,
+      "implementation_cost": 2,
+      "technical_risk": 2,
+      "confidence": 0.8
+    }
+  ]
+}`
+
+	merged, err := MergeModelDiscovery(staticRes, rawModelJSON, sb, g, DiscoverOptions{
+		IncludeEvolutionRisks: true,
+		MaxOpportunities:      10,
+	})
+	if err != nil {
+		t.Fatalf("MergeModelDiscovery: %v", err)
+	}
+	if merged.Summary == nil || merged.Summary.PrunedLowValueCount < 1 {
+		t.Fatalf("expected Summary.PrunedLowValueCount >= 1 after pruning low-value evolution risk, got %+v", merged.Summary)
+	}
+	var sawHigh bool
+	for _, risk := range merged.EvolutionRisks {
+		if risk.Title == "Low-value speculative filler risk" {
+			t.Fatalf("low-value evolution risk should have been pruned: %+v", risk)
+		}
+		if risk.Title == "Substantive concurrency evolution risk" {
+			sawHigh = true
+		}
+	}
+	if !sawHigh {
+		t.Fatalf("expected substantive evolution risk to be preserved, got %+v", merged.EvolutionRisks)
 	}
 }

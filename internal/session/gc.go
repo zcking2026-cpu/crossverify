@@ -468,6 +468,11 @@ func verifyArchivedBundleDecodes(sessionsDir, auditID string) (*ArchivedAuditBun
 
 var errSessionBecamePinned = errors.New("session became retained/pinned under lock")
 
+var (
+	beforeGCCollabLockHook func(auditID string)
+	insideGCCollabLockHook func(auditID string)
+)
+
 func withAuditAndCollabLock(
 	store *Store,
 	collabStore *CollabStore,
@@ -483,32 +488,54 @@ func withAuditAndCollabLock(
 		if err != nil {
 			return err
 		}
-		var (
-			collabRaw []byte
-			hasCollab bool
-		)
-		if lerr := lstatNoSymlink(collabPath, "collab"); lerr == nil {
-			err = collabStore.withWriteLock(auditID, collabPath, collabStore.lockPath(auditID), writeLockOpts{
-				requireExisting: true,
-				ignoreMissing:   true,
-				fastPathMissing: true,
-			}, func() error {
-				raw, rerr := readFileNoSymlink(collabPath, "collab")
-				if rerr != nil {
-					if errors.Is(rerr, os.ErrNotExist) {
-						return fn(sessRaw, nil, false)
-					}
-					return rerr
-				}
-				collabRaw = raw
-				hasCollab = true
-				return fn(sessRaw, collabRaw, true)
-			})
-			return err
+
+		collabDirExisted := false
+		if derr := checkExistingNoSymlinkDir(collabStore.dir, "collab"); derr == nil {
+			collabDirExisted = true
+		} else if !errors.Is(derr, os.ErrNotExist) {
+			return derr
+		}
+
+		collabLockPath := collabStore.lockPath(auditID)
+		collabLockExisted := false
+		if lerr := lstatNoSymlink(collabLockPath, "collab lock"); lerr == nil {
+			collabLockExisted = true
 		} else if !errors.Is(lerr, os.ErrNotExist) {
 			return lerr
 		}
-		return fn(sessRaw, nil, hasCollab)
+
+		if beforeGCCollabLockHook != nil {
+			beforeGCCollabLockHook(auditID)
+		}
+
+		// Always serialize destructive GC operations with the per-audit collab lock even
+		// when collab/<auditID>.json does not yet exist so concurrent CollabStore.UpdateTx
+		// writers cannot publish/strand a sidecar while the session is archived or deleted.
+		var hasCollab bool
+		err = collabStore.withWriteLock(auditID, collabPath, collabLockPath, writeLockOpts{}, func() error {
+			if insideGCCollabLockHook != nil {
+				insideGCCollabLockHook(auditID)
+			}
+			raw, rerr := readFileNoSymlink(collabPath, "collab")
+			if rerr != nil {
+				if !errors.Is(rerr, os.ErrNotExist) {
+					return rerr
+				}
+				hasCollab = false
+				return fn(sessRaw, nil, false)
+			}
+			hasCollab = true
+			return fn(sessRaw, raw, true)
+		})
+		if err == nil && !hasCollab && !collabLockExisted {
+			// Clean up transient lock artifacts created solely to serialize an absent sidecar;
+			// single-shot os.Remove avoids retry stalls if a writer holds an open lock handle.
+			_ = os.Remove(collabLockPath)
+			if !collabDirExisted {
+				_ = os.Remove(collabStore.dir)
+			}
+		}
+		return err
 	})
 }
 
@@ -1307,10 +1334,10 @@ func scanExecutionLeasesArtifactFree(
 	return nil
 }
 
-func scanKnowledgeGraphsArtifactFree(
+func forEachKnowledgeGraphArtifactFree(
 	sessionsDir string,
-	pinAudit func(auditID, reason string),
 	report *GCReport,
+	fn func(graph *types.ProjectKnowledgeGraph) (stop bool),
 ) error {
 	ks := NewKnowledgeStore(sessionsDir)
 	if err := checkExistingNoSymlinkDir(ks.dir, "knowledge"); err != nil {
@@ -1346,22 +1373,126 @@ func scanKnowledgeGraphsArtifactFree(
 			if strings.Contains(strings.ToLower(kerr.Error()), "symlink") {
 				return kerr
 			}
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipping unreadable knowledge graph %s: %v", wsHash, kerr))
+			if report != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipping unreadable knowledge graph %s: %v", wsHash, kerr))
+			}
 			continue
 		}
 		if rec == nil || rec.Graph == nil {
 			continue
 		}
-		for _, node := range rec.Graph.Nodes {
-			if node.Kind != types.NodeDecision && node.Kind != types.NodeFinding {
-				continue
-			}
-			if srcAuditID := strings.TrimSpace(node.Metadata["source_audit_id"]); validateID(srcAuditID) == nil {
-				pinAudit(srcAuditID, "root3:knowledge_graph")
-			}
+		if fn(rec.Graph) {
+			return nil
 		}
 	}
 	return nil
+}
+
+// shouldPinKnowledgeGraphFindingNode reports whether a historical NodeFinding in the Knowledge
+// Graph should keep its source audit pinned: ONLY when cs exists and either has durable
+// decisions or at least one non-terminal (not VERIFIED/DEFERRED) task referencing the finding
+// (by canonical or raw ID, or any non-terminal task when finding_id metadata is empty).
+func shouldPinKnowledgeGraphFindingNode(node types.KnowledgeNode, cs *persistence.CollabState) bool {
+	if cs == nil {
+		return false
+	}
+	if len(cs.Decisions) > 0 {
+		return true
+	}
+	findingID := strings.TrimSpace(node.Metadata["finding_id"])
+	if findingID == "" {
+		for _, task := range cs.Tasks {
+			if task.Status != types.TaskVerified && task.Status != types.TaskDeferred {
+				return true
+			}
+		}
+		return false
+	}
+
+	matchIDs := map[string]bool{findingID: true}
+	for _, k := range []string{"raw_finding_id", "raw_id"} {
+		if rawMeta := strings.TrimSpace(node.Metadata[k]); rawMeta != "" {
+			matchIDs[rawMeta] = true
+		}
+	}
+	for _, enr := range cs.Enrichments {
+		canon := strings.TrimSpace(enr.FindingID)
+		lineageCanon := strings.TrimSpace(enr.Lineage.CanonicalID)
+		rawID := strings.TrimSpace(enr.Lineage.RawID)
+		priorCanon := strings.TrimSpace(enr.Lineage.PriorCanonicalID)
+		if canon == findingID || lineageCanon == findingID || rawID == findingID || priorCanon == findingID {
+			for _, candidate := range []string{canon, lineageCanon, rawID, priorCanon} {
+				if candidate != "" {
+					matchIDs[candidate] = true
+				}
+			}
+		}
+	}
+
+	for _, task := range cs.Tasks {
+		if task.Status == types.TaskVerified || task.Status == types.TaskDeferred {
+			continue
+		}
+		for _, fid := range task.FindingIDs {
+			if matchIDs[strings.TrimSpace(fid)] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAuditPinnedByKnowledgeGraphArtifactFree(
+	sessionsDir, auditID string,
+	cs *persistence.CollabState,
+) (bool, error) {
+	pinned := false
+	err := forEachKnowledgeGraphArtifactFree(sessionsDir, nil, func(graph *types.ProjectKnowledgeGraph) bool {
+		for _, node := range graph.Nodes {
+			if strings.TrimSpace(node.Metadata["source_audit_id"]) != auditID {
+				continue
+			}
+			switch node.Kind {
+			case types.NodeDecision:
+				pinned = true
+				return true
+			case types.NodeFinding:
+				if shouldPinKnowledgeGraphFindingNode(node, cs) {
+					pinned = true
+					return true
+				}
+			}
+		}
+		return false
+	})
+	return pinned, err
+}
+
+func scanKnowledgeGraphsArtifactFree(
+	sessionsDir string,
+	liveCollabs map[string]*persistence.CollabState,
+	pinAudit func(auditID, reason string),
+	report *GCReport,
+) error {
+	return forEachKnowledgeGraphArtifactFree(sessionsDir, report, func(graph *types.ProjectKnowledgeGraph) bool {
+		for _, node := range graph.Nodes {
+			if node.Kind != types.NodeDecision && node.Kind != types.NodeFinding {
+				continue
+			}
+			srcAuditID := strings.TrimSpace(node.Metadata["source_audit_id"])
+			if validateID(srcAuditID) != nil {
+				continue
+			}
+			if node.Kind == types.NodeDecision {
+				pinAudit(srcAuditID, "root3:knowledge_graph")
+				continue
+			}
+			if shouldPinKnowledgeGraphFindingNode(node, liveCollabs[srcAuditID]) {
+				pinAudit(srcAuditID, "root3:knowledge_graph")
+			}
+		}
+		return false
+	})
 }
 
 // RunSessionGC performs 4-root pinned retention analysis and crash-safe archival (or deletion)
@@ -1469,7 +1600,7 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 	if err := scanExecutionLeasesArtifactFree(sessionsDir, pinAudit, report); err != nil {
 		return nil, err
 	}
-	if err := scanKnowledgeGraphsArtifactFree(sessionsDir, pinAudit, report); err != nil {
+	if err := scanKnowledgeGraphsArtifactFree(sessionsDir, liveCollabs, pinAudit, report); err != nil {
 		return nil, err
 	}
 	baselines, err := scanBaselinesArtifactFree(sessionsDir, now, opts.MaxAge, retainedBaselineIDs, report)
@@ -1691,11 +1822,13 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 			if humanPin, _ := hasEligibleUnexpiredHumanApprovalWithTTL(cand, now, freshAuthTTL); humanPin {
 				return errSessionBecamePinned
 			}
+			var freshCS *persistence.CollabState
 			if hasCollab {
-				freshCS, cerr := decodeCollabState(collabRaw, auditID)
+				decodedCS, cerr := decodeCollabState(collabRaw, auditID)
 				if cerr != nil {
 					return cerr
 				}
+				freshCS = decodedCS
 				if freshCS.ActiveAttempt != nil {
 					return errSessionBecamePinned
 				}
@@ -1713,6 +1846,11 @@ func RunSessionGC(sessionsDir string, opts GCOptions) (*GCReport, error) {
 						return errSessionBecamePinned
 					}
 				}
+			}
+			if kgPinned, kerr := isAuditPinnedByKnowledgeGraphArtifactFree(sessionsDir, auditID, freshCS); kerr != nil {
+				return kerr
+			} else if kgPinned {
+				return errSessionBecamePinned
 			}
 			return nil
 		}

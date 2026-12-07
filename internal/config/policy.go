@@ -664,7 +664,11 @@ func MatchRestrictedPath(relPath string, patterns []string) bool {
 			continue
 		}
 		if isDirPrefix {
-			if normPath == normPat || strings.HasPrefix(normPath, normPat+"/") {
+			patSegs := strings.Split(normPat, "/")
+			if matchGlobSegments(patSegs, pathSegs) {
+				return true
+			}
+			if patSegs[len(patSegs)-1] != "**" && matchGlobSegments(append(patSegs, "**"), pathSegs) {
 				return true
 			}
 			continue

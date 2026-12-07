@@ -532,9 +532,25 @@ func TestSessionGCRoot3ProvenanceTransitiveClosureAndKnowledgeGraph(t *testing.T
 		t.Fatalf("SaveNew bsl_r3_stale_self: %v", err)
 	}
 
-	// Knowledge Graph NodeDecision and NodeFinding source_audit_id must pin old sessions artifact-free.
+	// Knowledge Graph NodeDecision and active NodeFinding source_audit_id must pin old sessions artifact-free.
 	saveGCSessionFixture(t, store, "aud_r3_kg_decision", types.JobCompleted, types.VerdictFail, old)
 	saveGCSessionFixture(t, store, "aud_r3_kg_finding", types.JobCompleted, types.VerdictFail, old)
+	if _, err := collab.UpdateTx("aud_r3_kg_finding", func(cs *persistence.CollabState) error {
+		cs.CollaborationState = types.CollabImprovementPending
+		cs.Tasks = []types.ImprovementTask{{
+			ID:               "task_kg_f1",
+			AuditID:          "aud_r3_kg_finding",
+			Revision:         1,
+			Title:            "Fix f_1",
+			FindingIDs:       []string{"f_1"},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+			Status:           types.TaskOpen,
+		}}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateTx aud_r3_kg_finding: %v", err)
+	}
+	_ = os.Remove(filepath.Join(sessionsDir, "collab", "aud_r3_kg_finding.lock"))
 	sum := sha256.Sum256([]byte("ws-gc-kg"))
 	wsHash := hex.EncodeToString(sum[:])
 	graph := &types.ProjectKnowledgeGraph{
@@ -548,10 +564,13 @@ func TestSessionGCRoot3ProvenanceTransitiveClosureAndKnowledgeGraph(t *testing.T
 				Metadata: map[string]string{"source_audit_id": "aud_r3_kg_decision"},
 			},
 			"finding:aud_r3_kg_finding:f_1": {
-				ID:       "finding:aud_r3_kg_finding:f_1",
-				Kind:     types.NodeFinding,
-				Name:     "Finding f_1",
-				Metadata: map[string]string{"source_audit_id": "aud_r3_kg_finding"},
+				ID:   "finding:aud_r3_kg_finding:f_1",
+				Kind: types.NodeFinding,
+				Name: "Finding f_1",
+				Metadata: map[string]string{
+					"source_audit_id": "aud_r3_kg_finding",
+					"finding_id":      "f_1",
+				},
 			},
 		},
 	}
@@ -2209,6 +2228,271 @@ func TestArchiveAuditSessionSyncsParentDirOnFirstArchiveDirCreation(t *testing.T
 }
 
 func TestSessionGCReverifyProtectsConcurrentDecisionWrite(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-45 * 24 * time.Hour)
+
+	runWriterWinsBeforeGCCollabLock := func(t *testing.T, seedExistingCollab bool) {
+		t.Helper()
+		isolateGCOperatorConfigEnv(t)
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		collab := NewCollabStore(sessionsDir)
+		collab.now = func() time.Time { return old }
+
+		const auditID = "aud_gc_writer_wins"
+		saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, old)
+		if seedExistingCollab {
+			if _, err := collab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+				cs.CollaborationState = types.CollabFindingsAvailable
+				return nil
+			}); err != nil {
+				t.Fatalf("seed collab: %v", err)
+			}
+		}
+
+		collab.now = func() time.Time { return now }
+		writerInsideTx := make(chan struct{})
+		gcBeforeCollabLock := make(chan struct{})
+		var writerOnce, gcOnce sync.Once
+
+		origBeforeHook := beforeGCCollabLockHook
+		beforeGCCollabLockHook = func(id string) {
+			if id == auditID {
+				gcOnce.Do(func() { close(gcBeforeCollabLock) })
+			}
+		}
+		t.Cleanup(func() { beforeGCCollabLockHook = origBeforeHook })
+
+		writerErrCh := make(chan error, 1)
+		go func() {
+			_, uerr := collab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+				writerOnce.Do(func() { close(writerInsideTx) })
+				<-gcBeforeCollabLock
+				if _, lerr := store.LoadArtifactFree(auditID); lerr != nil {
+					return lerr
+				}
+				cs.Decisions = append(cs.Decisions, types.DecisionRecord{
+					ID:        "dec_concurrent_1",
+					AuditID:   auditID,
+					Outcome:   types.DecisionAccept,
+					Rationale: "Concurrent decision recorded before GC collab lock",
+					CreatedAt: now,
+				})
+				return nil
+			})
+			writerErrCh <- uerr
+		}()
+
+		select {
+		case <-writerInsideTx:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for UpdateTx callback under collab lock")
+		}
+
+		gcDone := make(chan *GCReport, 1)
+		gcErr := make(chan error, 1)
+		go func() {
+			rep, rerr := RunSessionGC(sessionsDir, GCOptions{
+				MaxAge:  30 * 24 * time.Hour,
+				Archive: true,
+				Now:     now,
+			})
+			if rerr != nil {
+				gcErr <- rerr
+				return
+			}
+			gcDone <- rep
+		}()
+
+		select {
+		case uerr := <-writerErrCh:
+			if uerr != nil {
+				t.Fatalf("concurrent UpdateTx failed: %v", uerr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for UpdateTx completion")
+		}
+
+		select {
+		case rerr := <-gcErr:
+			t.Fatalf("RunSessionGC: %v", rerr)
+		case rep := <-gcDone:
+			if slices.Contains(rep.Archived, auditID) {
+				t.Fatalf("audit %s with concurrently recorded decision must NOT be archived: %+v", auditID, rep)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for RunSessionGC")
+		}
+
+		if _, err := store.Load(auditID); err != nil {
+			t.Fatalf("expected audit %s to remain live after concurrent decision write, got %v", auditID, err)
+		}
+		gotCS, err := collab.Load(auditID)
+		if err != nil {
+			t.Fatalf("collab.Load(%s): %v", auditID, err)
+		}
+		if len(gotCS.Decisions) != 1 || gotCS.Decisions[0].ID != "dec_concurrent_1" {
+			t.Fatalf("expected recorded decision dec_concurrent_1 preserved, got %+v", gotCS.Decisions)
+		}
+		if _, err := LoadArchivedAuditBundle(sessionsDir, auditID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no archive bundle when concurrent decision arrived, got err=%v", err)
+		}
+	}
+
+	runGCWinsWriterRechecksAndAborts := func(t *testing.T, seedExistingCollab bool, archive bool) {
+		t.Helper()
+		isolateGCOperatorConfigEnv(t)
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		seedCollab := NewCollabStore(sessionsDir)
+		seedCollab.now = func() time.Time { return old }
+
+		const auditID = "aud_gc_wins_writer_aborts"
+		saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, old)
+		if seedExistingCollab {
+			if _, err := seedCollab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+				cs.CollaborationState = types.CollabFindingsAvailable
+				return nil
+			}); err != nil {
+				t.Fatalf("seed collab: %v", err)
+			}
+		}
+
+		writerCollab := NewCollabStore(sessionsDir)
+		writerCollab.now = func() time.Time { return now }
+
+		gcInsideCollabLock := make(chan struct{})
+		writerReadyToLock := make(chan struct{})
+		var gcOnce, writerOnce sync.Once
+
+		writerCollab.beforeAcquireLock = func(lockKey string) {
+			if lockKey == auditID {
+				writerOnce.Do(func() { close(writerReadyToLock) })
+			}
+		}
+		origInsideHook := insideGCCollabLockHook
+		insideGCCollabLockHook = func(id string) {
+			if id == auditID {
+				gcOnce.Do(func() { close(gcInsideCollabLock) })
+				<-writerReadyToLock
+			}
+		}
+		t.Cleanup(func() { insideGCCollabLockHook = origInsideHook })
+
+		gcDone := make(chan *GCReport, 1)
+		gcErr := make(chan error, 1)
+		go func() {
+			rep, rerr := RunSessionGC(sessionsDir, GCOptions{
+				MaxAge:  30 * 24 * time.Hour,
+				Archive: archive,
+				Now:     now,
+			})
+			if rerr != nil {
+				gcErr <- rerr
+				return
+			}
+			gcDone <- rep
+		}()
+
+		select {
+		case <-gcInsideCollabLock:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for GC to acquire collab lock")
+		}
+
+		writerErrCh := make(chan error, 1)
+		go func() {
+			_, uerr := writerCollab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
+				if _, lerr := store.LoadArtifactFree(auditID); lerr != nil {
+					return lerr
+				}
+				cs.Decisions = append(cs.Decisions, types.DecisionRecord{
+					ID:        "dec_should_abort",
+					AuditID:   auditID,
+					Outcome:   types.DecisionAccept,
+					Rationale: "Must abort once live session was archived/deleted",
+					CreatedAt: now,
+				})
+				return nil
+			})
+			writerErrCh <- uerr
+		}()
+
+		select {
+		case rerr := <-gcErr:
+			t.Fatalf("RunSessionGC: %v", rerr)
+		case rep := <-gcDone:
+			if archive {
+				if !slices.Contains(rep.Archived, auditID) {
+					t.Fatalf("expected %s in Archived, got %+v", auditID, rep)
+				}
+			} else if !slices.Contains(rep.Deleted, auditID) {
+				t.Fatalf("expected %s in Deleted, got %+v", auditID, rep)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for RunSessionGC")
+		}
+
+		select {
+		case uerr := <-writerErrCh:
+			if !errors.Is(uerr, os.ErrNotExist) {
+				t.Fatalf("expected UpdateTx after GC win to abort with os.ErrNotExist, got %v", uerr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for UpdateTx")
+		}
+
+		if _, err := store.Load(auditID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("live session %s must be removed after GC, got err=%v", auditID, err)
+		}
+		if _, err := writerCollab.LoadArtifactFree(auditID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("live collab sidecar %s must NOT be stranded after GC win, got err=%v", auditID, err)
+		}
+		if archive {
+			bundle, err := LoadArchivedAuditBundle(sessionsDir, auditID)
+			if err != nil {
+				t.Fatalf("LoadArchivedAuditBundle(%s): %v", auditID, err)
+			}
+			if seedExistingCollab {
+				archCS, cerr := writerCollab.LoadWithArchiveFallback(auditID)
+				if cerr != nil {
+					t.Fatalf("LoadWithArchiveFallback(%s): %v", auditID, cerr)
+				}
+				if len(archCS.Decisions) != 0 {
+					t.Fatalf("archived collab should have 0 decisions, got %+v", archCS.Decisions)
+				}
+			} else if len(bundle.CollabJSON) != 0 {
+				t.Fatalf("absent-sidecar archive bundle unexpectedly has CollabJSON: %s", string(bundle.CollabJSON))
+			}
+		} else if _, err := writerCollab.LoadWithArchiveFallback(auditID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("deleted audit collab fallback expected os.ErrNotExist, got %v", err)
+		}
+	}
+
+	t.Run("absent_sidecar_decision_writer_wins_before_gc_collab_lock", func(t *testing.T) {
+		runWriterWinsBeforeGCCollabLock(t, false)
+	})
+	t.Run("absent_sidecar_gc_archive_wins_writer_rechecks_and_aborts", func(t *testing.T) {
+		runGCWinsWriterRechecksAndAborts(t, false, true)
+	})
+	t.Run("absent_sidecar_gc_delete_wins_writer_rechecks_and_aborts", func(t *testing.T) {
+		runGCWinsWriterRechecksAndAborts(t, false, false)
+	})
+	t.Run("existing_sidecar_decision_writer_wins_before_gc_collab_lock", func(t *testing.T) {
+		runWriterWinsBeforeGCCollabLock(t, true)
+	})
+	t.Run("existing_sidecar_gc_archive_wins_writer_rechecks_and_aborts", func(t *testing.T) {
+		runGCWinsWriterRechecksAndAborts(t, true, true)
+	})
+}
+
+func TestSessionGCKnowledgeGraphHistoricalFindingUnpinnedAfterTaskDeferredOrVerified(t *testing.T) {
 	isolateGCOperatorConfigEnv(t)
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
@@ -2216,79 +2500,296 @@ func TestSessionGCReverifyProtectsConcurrentDecisionWrite(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	collab := NewCollabStore(sessionsDir)
+	knowledge := NewKnowledgeStore(sessionsDir)
 
-	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
 	old := now.Add(-45 * 24 * time.Hour)
 	collab.now = func() time.Time { return old }
+	knowledge.now = func() time.Time { return old }
 
-	const auditID = "aud_gc_toctou_dec"
-	saveGCSessionFixture(t, store, auditID, types.JobCompleted, types.VerdictFail, old)
-	if _, err := collab.UpdateTx(auditID, func(cs *persistence.CollabState) error {
-		cs.CollaborationState = types.CollabFindingsAvailable
+	const (
+		auditDefer    = "aud_kg_hist_defer"
+		auditVerify   = "aud_kg_hist_verify"
+		auditNoCollab = "aud_kg_hist_nocollab"
+		auditDecision = "aud_kg_hist_decision"
+	)
+	saveGCSessionFixture(t, store, auditDefer, types.JobCompleted, types.VerdictFail, old)
+	saveGCSessionFixture(t, store, auditVerify, types.JobCompleted, types.VerdictFail, old)
+	saveGCSessionFixture(t, store, auditNoCollab, types.JobCompleted, types.VerdictFail, old)
+	saveGCSessionFixture(t, store, auditDecision, types.JobCompleted, types.VerdictFail, old)
+
+	// 1. Seed auditDefer with enrichment (canonical + raw ID) and an OPEN task referencing raw ID "F-1", NO decisions.
+	const canonDefer = "fnd:r1:codex:F-1#1"
+	if _, err := collab.UpdateTx(auditDefer, func(cs *persistence.CollabState) error {
+		cs.CollaborationState = types.CollabImprovementPending
+		cs.Enrichments = map[string]types.FindingEnrichment{
+			canonDefer: {
+				FindingID: canonDefer,
+				Lineage: types.FindingLineage{
+					CanonicalID: canonDefer,
+					RawID:       "F-1",
+				},
+			},
+		}
+		cs.Tasks = []types.ImprovementTask{{
+			ID:               "task_defer",
+			AuditID:          auditDefer,
+			Revision:         1,
+			Title:            "Address F-1",
+			FindingIDs:       []string{"F-1"},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+			Status:           types.TaskOpen,
+		}}
 		return nil
 	}); err != nil {
-		t.Fatalf("seed collab: %v", err)
+		t.Fatalf("seed %s: %v", auditDefer, err)
 	}
 
-	// Simulate a concurrent writer appending a fresh DecisionRecord while holding the collab lock
-	// just before archival runs: RunSessionGC's reverifyUnderLock must detect the new decision and abort archival.
-	collab.now = func() time.Time { return now }
-	fl, err := acquireFileLock(collab.lockPath(auditID))
-	if err != nil {
-		t.Fatalf("acquire collab lock: %v", err)
+	// 2. Seed auditVerify with an OPEN task referencing canonical ID, NO decisions.
+	const canonVerify = "fnd:r1:codex:F-2#1"
+	if _, err := collab.UpdateTx(auditVerify, func(cs *persistence.CollabState) error {
+		cs.CollaborationState = types.CollabImprovementPending
+		cs.Tasks = []types.ImprovementTask{{
+			ID:               "task_verify",
+			AuditID:          auditVerify,
+			Revision:         1,
+			Title:            "Address F-2",
+			FindingIDs:       []string{canonVerify},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+			Status:           types.TaskOpen,
+		}}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed %s: %v", auditVerify, err)
 	}
-	gcDone := make(chan *GCReport, 1)
-	gcErr := make(chan error, 1)
-	go func() {
-		rep, rerr := RunSessionGC(sessionsDir, GCOptions{
-			MaxAge:  30 * 24 * time.Hour,
-			Archive: true,
-			Now:     now,
-		})
-		if rerr != nil {
-			gcErr <- rerr
-			return
-		}
-		gcDone <- rep
-	}()
 
-	// Wait briefly so GC completes Step 3 scan (seeing 0 decisions) and blocks on Step 4 collab lock.
-	time.Sleep(80 * time.Millisecond)
-	cs, lerr := collab.LoadArtifactFree(auditID)
-	if lerr != nil {
-		_ = fl.Unlock()
-		t.Fatalf("LoadArtifactFree: %v", lerr)
+	// 3. Seed auditDecision with a DEFERRED task AND a DecisionRecord + NodeDecision in KG.
+	if _, err := collab.UpdateTx(auditDecision, func(cs *persistence.CollabState) error {
+		cs.CollaborationState = types.CollabUnresolved
+		cs.Decisions = []types.DecisionRecord{{
+			ID:        "dec_keep_1",
+			AuditID:   auditDecision,
+			Outcome:   types.DecisionDefer,
+			Rationale: "Deferred intentionally",
+			CreatedAt: old,
+		}}
+		cs.Tasks = []types.ImprovementTask{{
+			ID:               "task_dec_deferred",
+			AuditID:          auditDecision,
+			Revision:         1,
+			Title:            "Deferred task under decision",
+			FindingIDs:       []string{"F-3"},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+			Status:           types.TaskDeferred,
+		}}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed %s: %v", auditDecision, err)
 	}
-	cs.Decisions = append(cs.Decisions, types.DecisionRecord{
-		ID:        "dec_concurrent_1",
-		AuditID:   auditID,
-		Outcome:   types.DecisionAccept,
-		Rationale: "Concurrent decision recorded before GC archive lock",
-		CreatedAt: now,
+
+	sum := sha256.Sum256([]byte("ws-kg-historical-finding"))
+	wsHash := hex.EncodeToString(sum[:])
+	graph := &types.ProjectKnowledgeGraph{
+		WorkspaceHash: wsHash,
+		WorkspacePath: "/repo/gc_demo",
+		Nodes: map[string]types.KnowledgeNode{
+			"finding:" + auditDefer + ":" + canonDefer: {
+				ID:   "finding:" + auditDefer + ":" + canonDefer,
+				Kind: types.NodeFinding,
+				Name: "Finding F-1",
+				Metadata: map[string]string{
+					"source_audit_id": auditDefer,
+					"finding_id":      canonDefer,
+				},
+			},
+			"finding:" + auditVerify + ":" + canonVerify: {
+				ID:   "finding:" + auditVerify + ":" + canonVerify,
+				Kind: types.NodeFinding,
+				Name: "Finding F-2",
+				Metadata: map[string]string{
+					"source_audit_id": auditVerify,
+					"finding_id":      canonVerify,
+				},
+			},
+			"finding:" + auditNoCollab + ":f_orphan": {
+				ID:   "finding:" + auditNoCollab + ":f_orphan",
+				Kind: types.NodeFinding,
+				Name: "Orphan finding",
+				Metadata: map[string]string{
+					"source_audit_id": auditNoCollab,
+					"finding_id":      "f_orphan",
+				},
+			},
+			"decision:" + auditDecision + ":dec_keep_1": {
+				ID:   "decision:" + auditDecision + ":dec_keep_1",
+				Kind: types.NodeDecision,
+				Name: "Decision dec_keep_1",
+				Metadata: map[string]string{
+					"source_audit_id": auditDecision,
+				},
+			},
+			"finding:" + auditDecision + ":F-3": {
+				ID:   "finding:" + auditDecision + ":F-3",
+				Kind: types.NodeFinding,
+				Name: "Finding F-3",
+				Metadata: map[string]string{
+					"source_audit_id": auditDecision,
+					"finding_id":      "F-3",
+				},
+			},
+		},
+	}
+	if _, err := knowledge.CommitGraphCAS(wsHash, "/repo/gc_demo", 0, graph); err != nil {
+		t.Fatalf("CommitGraphCAS: %v", err)
+	}
+
+	// Pass 1: while tasks on auditDefer and auditVerify are OPEN, both stay pinned by root3:knowledge_graph.
+	// auditNoCollab has no collab/decisions/active tasks, so it is archived immediately.
+	rep1, err := RunSessionGC(sessionsDir, GCOptions{
+		MaxAge:  30 * 24 * time.Hour,
+		Archive: true,
+		Now:     now,
 	})
-	cs.UpdatedAt = now
-	raw, merr := json.MarshalIndent(cs, "", "  ")
-	if merr != nil {
-		_ = fl.Unlock()
-		t.Fatalf("marshal collab: %v", merr)
+	if err != nil {
+		t.Fatalf("RunSessionGC pass 1: %v", err)
 	}
-	if werr := os.WriteFile(filepath.Join(sessionsDir, "collab", auditID+".json"), raw, 0o600); werr != nil {
-		_ = fl.Unlock()
-		t.Fatalf("write updated collab: %v", werr)
-	}
-	_ = fl.Unlock()
-
-	select {
-	case rerr := <-gcErr:
-		t.Fatalf("RunSessionGC: %v", rerr)
-	case rep := <-gcDone:
-		if slices.Contains(rep.Archived, auditID) {
-			t.Fatalf("audit %s with concurrently recorded decision must NOT be archived: %+v", auditID, rep)
+	for _, pinnedID := range []string{auditDefer, auditVerify, auditDecision} {
+		if !store.SessionExists(pinnedID) {
+			t.Fatalf("pass 1: expected %s to stay live while pinned", pinnedID)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for RunSessionGC")
+		assertPinnedHasReasonPrefix(t, rep1, pinnedID, "root3:knowledge_graph")
 	}
-	if _, err := store.Load(auditID); err != nil {
-		t.Fatalf("expected audit %s to remain live after concurrent decision write, got %v", auditID, err)
+	if store.SessionExists(auditNoCollab) || !slices.Contains(rep1.Archived, auditNoCollab) {
+		t.Fatalf("pass 1: expected %s without collab/tasks to be archived, Archived=%v", auditNoCollab, rep1.Archived)
+	}
+
+	// Transition auditDefer's task to DEFERRED and auditVerify's task to VERIFIED,
+	// leaving the historical NodeFinding nodes untouched in the Knowledge Graph.
+	if _, err := collab.UpdateTx(auditDefer, func(cs *persistence.CollabState) error {
+		cs.Tasks[0].Status = types.TaskDeferred
+		cs.Tasks[0].Revision++
+		return nil
+	}); err != nil {
+		t.Fatalf("defer task on %s: %v", auditDefer, err)
+	}
+	if _, err := collab.UpdateTx(auditVerify, func(cs *persistence.CollabState) error {
+		cs.Tasks[0].Status = types.TaskVerified
+		cs.Tasks[0].Revision++
+		return nil
+	}); err != nil {
+		t.Fatalf("verify task on %s: %v", auditVerify, err)
+	}
+
+	// Pass 2: historical NodeFinding nodes must NO LONGER pin auditDefer or auditVerify,
+	// while auditDecision remains pinned by NodeDecision / DecisionRecord.
+	rep2, err := RunSessionGC(sessionsDir, GCOptions{
+		MaxAge:  30 * 24 * time.Hour,
+		Archive: true,
+		Now:     now,
+	})
+	if err != nil {
+		t.Fatalf("RunSessionGC pass 2: %v", err)
+	}
+	for _, p := range rep2.Pinned {
+		if p.AuditID == auditDefer || p.AuditID == auditVerify {
+			t.Fatalf("pass 2: terminal-task audit %s must not be pinned: %+v", p.AuditID, p)
+		}
+	}
+	for _, archID := range []string{auditDefer, auditVerify} {
+		if store.SessionExists(archID) {
+			t.Fatalf("pass 2: expected %s to be archived off live store", archID)
+		}
+		if !slices.Contains(rep2.Archived, archID) {
+			t.Fatalf("pass 2: expected %s in Archived, got %v", archID, rep2.Archived)
+		}
+		if _, err := LoadArchivedAuditBundle(sessionsDir, archID); err != nil {
+			t.Fatalf("pass 2: expected verified archive bundle for %s: %v", archID, err)
+		}
+	}
+	if !store.SessionExists(auditDecision) {
+		t.Fatalf("pass 2: expected %s with DecisionRecord + NodeDecision to remain live", auditDecision)
+	}
+	assertPinnedHasReasonPrefix(t, rep2, auditDecision, "root3:knowledge_graph")
+
+	// Historical NodeFinding nodes remain preserved in the Knowledge Graph for queries.
+	kgAfter, err := knowledge.Load(wsHash)
+	if err != nil || kgAfter == nil || kgAfter.Graph == nil {
+		t.Fatalf("knowledge.Load after pass 2: rec=%+v err=%v", kgAfter, err)
+	}
+	if _, ok := kgAfter.Graph.Nodes["finding:"+auditDefer+":"+canonDefer]; !ok {
+		t.Fatalf("historical NodeFinding for %s must remain preserved in KG", auditDefer)
+	}
+	if _, ok := kgAfter.Graph.Nodes["finding:"+auditVerify+":"+canonVerify]; !ok {
+		t.Fatalf("historical NodeFinding for %s must remain preserved in KG", auditVerify)
+	}
+
+	// Pass 3: verify reverifyUnderLock consistency if a DEFERRED task linked to a KG NodeFinding
+	// is concurrently reopened before Step 4 acquires the collab lock (even with old UpdatedAt).
+	const auditReopen = "aud_kg_reopen_race"
+	saveGCSessionFixture(t, store, auditReopen, types.JobCompleted, types.VerdictFail, old)
+	if _, err := collab.UpdateTx(auditReopen, func(cs *persistence.CollabState) error {
+		cs.CollaborationState = types.CollabVerified
+		cs.Tasks = []types.ImprovementTask{{
+			ID:               "task_reopen",
+			AuditID:          auditReopen,
+			Revision:         1,
+			Title:            "Deferred then reopened",
+			FindingIDs:       []string{"F-reopen"},
+			VerificationMode: types.TaskVerifyIndependentReviewOnly,
+			Status:           types.TaskDeferred,
+		}}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed %s: %v", auditReopen, err)
+	}
+	if _, err := knowledge.CommitGraphCAS(wsHash, "/repo/gc_demo", kgAfter.Generation, &types.ProjectKnowledgeGraph{
+		WorkspaceHash: wsHash,
+		WorkspacePath: "/repo/gc_demo",
+		Nodes: map[string]types.KnowledgeNode{
+			"finding:" + auditReopen + ":F-reopen": {
+				ID:   "finding:" + auditReopen + ":F-reopen",
+				Kind: types.NodeFinding,
+				Name: "Finding F-reopen",
+				Metadata: map[string]string{
+					"source_audit_id": auditReopen,
+					"finding_id":      "F-reopen",
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CommitGraphCAS reopen: %v", err)
+	}
+
+	var reopenOnce sync.Once
+	origBeforeHook := beforeGCCollabLockHook
+	beforeGCCollabLockHook = func(id string) {
+		if id == auditReopen {
+			reopenOnce.Do(func() {
+				_, uerr := collab.UpdateTx(auditReopen, func(cs *persistence.CollabState) error {
+					cs.Tasks[0].Status = types.TaskRegressed
+					cs.Tasks[0].Revision++
+					return nil
+				})
+				if uerr != nil {
+					t.Errorf("concurrent task reopen failed: %v", uerr)
+				}
+			})
+		}
+	}
+	t.Cleanup(func() { beforeGCCollabLockHook = origBeforeHook })
+
+	rep3, err := RunSessionGC(sessionsDir, GCOptions{
+		MaxAge:  30 * 24 * time.Hour,
+		Archive: true,
+		Now:     now,
+	})
+	if err != nil {
+		t.Fatalf("RunSessionGC pass 3: %v", err)
+	}
+	if slices.Contains(rep3.Archived, auditReopen) {
+		t.Fatalf("pass 3: reopened task linked to KG NodeFinding must abort archival in reverifyUnderLock: %+v", rep3)
+	}
+	if !store.SessionExists(auditReopen) {
+		t.Fatalf("pass 3: expected %s to remain live after task reopened under lock", auditReopen)
 	}
 }
